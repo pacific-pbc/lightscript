@@ -1,0 +1,1433 @@
+// The B-tree on pages: btree.c at 3.54.0 over the pager. This file is the
+// Btree's state and its cursors' movement and reading; the writing side
+// comes in its own files.
+//
+// A cursor keeps the page numbers and cell indexes of its path from the
+// root, as BtCursor's apPage and aiIdx, and a copy of the page it is on.
+// The copy is good while the Btree's `gen` is the one it was read at;
+// every page write moves `gen`, and the cursor reads its page again. A
+// write through one cursor first saves the others on the same tree
+// (saveAllCursors), so none of them keeps a position the write changed.
+import os
+import pager
+import varint
+
+// BTCURSOR_MAX_DEPTH.
+fn maxDepth() -> int in 20..20:
+  20
+
+// The cursor states (btreeInt.h).
+fn cursorValid() -> int:
+  0
+
+fn cursorInvalid() -> int:
+  1
+
+fn cursorSkipNext() -> int:
+  2
+
+fn cursorRequireSeek() -> int:
+  3
+
+fn cursorFault() -> int:
+  4
+
+struct Level:
+  pgno: int
+  ix: int
+
+struct PCur:
+  root: int
+  write: bool
+  int_key: bool
+  order: KeyOrder | null
+  // Its serial (see Btree.cursors); 0 in a free slot.
+  serial: int
+  mut state: int
+  // CURSOR_SKIPNEXT's direction, or CURSOR_FAULT's code.
+  mut skip_next: int
+  // The pages above the current one, root first, with the index of the
+  // cell the path goes down through.
+  mut up: List<Level>
+  mut page: Page
+  mut ix: int
+  mut gen: int
+  mut at_last: bool
+  // A saved position (CURSOR_REQUIRESEEK): the rowid, or the whole key.
+  mut n_key: int
+  mut key: Bytes
+  // BTREE_BULKLOAD (sqlite3BtreeCursorHintFlags): keys come in sorted order,
+  // so balancing leaves the left pages full.
+  mut bulk: bool
+
+fn noPage() -> Page:
+  Page(
+    pgno: 0
+    data: Bytes.withCapacity(0)
+    hdr: 0
+    flags: 0
+    leaf: true
+    int_key: false
+    int_key_leaf: false
+    child: 0
+    max_local: 0
+    min_local: 0
+    cell_offset: 0
+    n_cell: 0
+    n_free: -1
+    ovfl: []
+    ovfl_at: []
+  )
+
+// Slots per serial in a Cursor's id: at most this many cursors open at
+// once.
+fn cursorSlots() -> int in 1048576..1048576:
+  1048576
+
+// What a free cursor slot holds.
+fn freeCur() -> PCur:
+  PCur(
+    root: 0
+    write: false
+    int_key: false
+    order: null
+    serial: 0
+    state: cursorInvalid()
+    skip_next: 0
+    up: []
+    page: noPage()
+    ix: 0
+    gen: -1
+    at_last: false
+    n_key: 0
+    key: Bytes.withCapacity(0)
+    bulk: false
+  )
+
+pub struct Btree:
+  mut pg: pager.Pager
+  mut g: Geometry
+  // The database's size in pages (BtShared.nPage).
+  mut n_page: int
+  // 0: no transaction; 1: read; 2: write.
+  mut trans: int
+  mut gen: int
+  mut read_only: bool
+  mut auto_vacuum: bool
+  mut incr_vacuum: bool
+  // The cursors, in slots: a closed cursor's slot holds freeCur() and a
+  // serial of 0, and a new cursor takes the first free slot. A Cursor's
+  // id is its serial times cursorSlots() plus its slot, and serials are
+  // never reused, so a Cursor kept after its close stays an error (rule
+  // 14.3). A walk over the cursors costs the slots, which are as many as
+  // were ever open at once, not as many as were ever opened.
+  mut cursors: List<PCur>
+  mut serials: List<int>
+  // The root of the cursor in each slot, 0 in a free one: saveAllCursors
+  // reads it before it copies a cursor out.
+  mut roots: List<int>
+  mut n_open: int
+  mut next_serial: int
+  // Page 1 as last written or read (pPage1): getMeta reads it without
+  // the pager.
+  mut page1: Bytes
+  // Pages freed as freelist leaves in this transaction (pHasContent), and
+  // the database size when the first was, or -1.
+  mut has_content: Map<int, bool>
+  mut hc_size: int
+  // The pages the running write holds, as SQLite holds references to
+  // them: the write cursor's path, root first, the pages a balance has
+  // loaded, and the pages clearPage is inside (inUse). busy_serial is the
+  // write cursor's serial, or 0: its slot still holds its path from
+  // before the write.
+  mut busy: List<int>
+  mut busy_serial: int
+  // BTS_NO_WAL: set while setVersion(1) runs, so a read version of 2 does
+  // not open the log.
+  mut no_wal: bool
+  // The reserved bytes a setPageSize asked for (nReserveWanted).
+  mut reserve_wanted: int
+  // BTS_PAGESIZE_FIXED: page 1 was read or made, so the page size and
+  // auto-vacuum mode hold, even after a rollback to no page.
+  mut size_fixed: bool
+
+  // A change to the pager goes through `pg` itself
+  // (`now self.pg.put(...)`), so the method works on the field in place:
+  // the pager's maps have one holder, a write changes them in place, and
+  // the pager's fields are not retained or released. A copy
+  // (`mut p = self.pg` ... `now self.pg = p`) shares the maps while `pg`
+  // still holds them, so each write to a map copies all of it: with the
+  // dirty pages of a transaction, a statement that writes N pages took time
+  // in N squared. lockBtree, reread and the truncateImage path still copy,
+  // at most one map copy a statement.
+
+  // Page `pgno`, decoded (getAndInitPage). Rc(11) past the end.
+  fn fetch(mut self, pgno: int) -> Page | Rc:
+    if pgno < 1 or pgno > self.n_page: return Rc(code: 11)
+    c = self.pg.cached(pgno)
+    if c is Bytes: return decodePage(self.g, pgno, c)
+    d = now self.pg.get(pgno)
+    if d is os.Rc: return Rc(code: d.code)
+    decodePage(self.g, pgno, d)
+
+  // The page bytes alone, for an overflow page.
+  fn raw(mut self, pgno: int) -> Bytes | Rc:
+    if pgno < 1 or pgno > self.n_page: return Rc(code: 11)
+    c = self.pg.cached(pgno)
+    if c is Bytes: return c
+    d = now self.pg.get(pgno)
+    if d is os.Rc: return Rc(code: d.code)
+    d
+
+  // lockBtree: a read lock, then page 1's header read and checked.
+  fn lockBtree(mut self) -> null | Rc:
+    s = now self.pg.sharedLock()
+    if s is os.Rc: return Rc(code: s.code)
+    mut p2 = self.pg
+    n_file = p2.pageCount()
+    let page1 = Bytes.withCapacity(0)
+    if n_file > 0:
+      d = now p2.get(1)
+      if d is os.Rc:
+        now self.pg = p2
+        return Rc(code: d.code)
+      now page1 = d
+    now self.pg = p2
+    h = readHeader(page1, n_file)
+    if h is Rc: return h
+    if h.wal and not self.no_wal and not self.pg.walOn():
+      // A read version of 2 opens the log (sqlite3PagerOpenWal), and page
+      // 1 is read again from it, as lockBtree's caller loops. In memory
+      // the pager keeps no log, and the file reads as a rollback one.
+      mut pw = self.pg
+      o = now pw.openLog()
+      if o is os.Rc:
+        now pw.unlock()
+        now self.pg = pw
+        return Rc(code: o.code)
+      now self.pg = pw
+      if self.pg.walOn(): return now self.lockBtree()
+    if h.n_page > 0 and h.page_size != self.g.page_size:
+      // As lockBtree does, a second pass: the pager takes the file's page
+      // size, and page 1 and the file's size are read again in it.
+      r = now self.pg.setPageSize(h.page_size)
+      if r is os.Rc: return Rc(code: r.code)
+      now self.g = geometry(h.page_size, h.reserve)
+      return now self.lockBtree()
+    // A header that says the database is larger than the file (btree.c
+    // 3435; SQLite allows it only under writable_schema).
+    if h.n_page > n_file:
+      return Rc(code: 11)
+    if h.n_page > 0:
+      now self.g = geometry(h.page_size, h.reserve)
+      now self.size_fixed = true
+    now self.n_page = h.n_page
+    // BTS_READ_ONLY: a file opened read-only, or one whose write version
+    // is newer than this engine's.
+    now self.read_only = h.read_only or self.pg.readOnly()
+    now self.auto_vacuum = h.auto_vacuum
+    now self.incr_vacuum = h.incr_vacuum
+    now self.page1 = Bytes.withCapacity(0)
+    if h.n_page > 0:
+      d1 = now self.pg.get(1)
+      if d1 is os.Rc: return Rc(code: d1.code)
+      now self.page1 = d1
+    null
+
+  // ---- cursors ----
+
+  fn cur(self, c: Cursor) -> PCur | Rc:
+    slot = c.id % cursorSlots()
+    if c.id < 0 or (self.serials.get(slot) ?: 0) != c.id / cursorSlots() or c.id < cursorSlots():
+      return Rc(code: 21)
+    self.cursors.get(slot) ?: Rc(code: 21)
+
+  fn setCur(mut self, c: Cursor, pc: PCur):
+    setCurAt(mut self, c.id % cursorSlots(), pc)
+
+  fn openCursor(
+    mut self
+    root: int
+    write: bool
+    int_key: bool
+    order: KeyOrder | null
+  ) -> Cursor | Rc:
+    if root < 1: return Rc(code: 21)
+    if write and (self.trans < 2 or self.read_only): return Rc(code: 21)
+    if self.trans < 1: return Rc(code: 21)
+    // The root must hold a tree of the cursor's kind (rule 11), and a
+    // root that holds none is corrupt (rule 14), checked here rather than
+    // at the first move as SQLite does. Root 1 is sqlite_schema, a table,
+    // even before page 1 is written.
+    if root == 1 and not int_key:
+      return Rc(code: 21)
+    if root > 1 or self.n_page > 0:
+      p = now self.fetch(root)
+      if p is Rc: return p
+      if p.int_key != int_key: return Rc(code: 21)
+    let slot = 0
+    while slot < self.serials.length() and (self.serials.get(slot) ?: 0) != 0:
+      now slot = slot + 1
+    if slot >= cursorSlots(): return Rc(code: 21)
+    serial = self.next_serial
+    now self.next_serial = serial.add(1, saturate)
+    pc = PCur(
+      root: root
+      write: write
+      int_key: int_key
+      order: order
+      serial: serial
+      state: cursorInvalid()
+      skip_next: 0
+      up: []
+      page: noPage()
+      ix: 0
+      gen: -1
+      at_last: false
+      n_key: 0
+      key: Bytes.withCapacity(0)
+      bulk: false
+    )
+    mut cs = self.cursors
+    mut ss = self.serials
+    mut rs = self.roots
+    now self.cursors = []
+    now self.serials = []
+    now self.roots = []
+    if slot >= 0 and slot < cs.length() and slot < ss.length() and slot < rs.length():
+      now cs[slot] = pc
+      now ss[slot] = serial
+      now rs[slot] = root
+    else:
+      now cs.push(pc)
+      now ss.push(serial)
+      now rs.push(root)
+    now self.cursors = cs
+    now self.serials = ss
+    now self.roots = rs
+    now self.n_open = self.n_open.add(1, saturate)
+    Cursor(id: serial.mul(cursorSlots(), saturate).add(slot, saturate))
+
+  fn tableCursor(mut self, root: int, write: bool) -> Cursor | Rc:
+    now self.openCursor(root, write, true, null)
+
+  fn indexCursor(mut self, root: int, write: bool, order: KeyOrder) -> Cursor | Rc:
+    now self.openCursor(root, write, false, order)
+
+  // sqlite3BtreeCursorHintFlags with BTREE_BULKLOAD, as OP_OpenWrite
+  // gives it for OPFLAG_BULKCSR: an index cursor whose inserts come in
+  // sorted order (VACUUM's copy, CREATE INDEX).
+  fn cursorHint(mut self, c: Cursor, bulk: bool):
+    pc = self.cur(c)
+    if pc is Rc: return
+    mut p = pc
+    now p.bulk = bulk
+    now self.setCur(c, p)
+
+  fn closeCursor(mut self, c: Cursor):
+    pc = self.cur(c)
+    if pc is Rc: return
+    slot = c.id % cursorSlots()
+    mut cs = self.cursors
+    mut ss = self.serials
+    mut rs = self.roots
+    now self.cursors = []
+    now self.serials = []
+    now self.roots = []
+    if slot >= 0 and slot < cs.length(): now cs[slot] = freeCur()
+    if slot >= 0 and slot < ss.length(): now ss[slot] = 0
+    if slot >= 0 and slot < rs.length(): now rs[slot] = 0
+    now self.cursors = cs
+    now self.serials = ss
+    now self.roots = rs
+    now self.n_open = self.n_open.sub(1, saturate)
+
+  // The cursor's current page, read again if a write has happened since.
+  fn current(mut self, mut c: PCur) -> null | Rc:
+    if c.gen == self.gen: return null
+    p = now self.fetch(c.page.pgno)
+    if p is Rc: return p
+    now c.page = p
+    now c.gen = self.gen
+    null
+
+  // moveToChild.
+  fn moveToChild(mut self, mut c: PCur, pgno: int) -> null | Rc:
+    if c.up.length() >= maxDepth() - 1: return Rc(code: 11)
+    p = now self.fetch(pgno)
+    if p is Rc: return p
+    if p.n_cell < 1 or p.int_key != c.int_key: return Rc(code: 11)
+    mut ups = c.up
+    now c.up = []
+    now ups.push(Level(pgno: c.page.pgno, ix: c.ix))
+    now c.up = ups
+    now c.page = p
+    now c.gen = self.gen
+    now c.ix = 0
+    null
+
+  // moveToParent.
+  fn moveToParent(mut self, mut c: PCur) -> null | Rc:
+    n = c.up.length()
+    top = c.up.get(n.sub(1, saturate)) ?: return Rc(code: 11)
+    p = now self.fetch(top.pgno)
+    if p is Rc: return p
+    now c.up = c.up.slice(0, n.sub(1, saturate)) ?: []
+    now c.page = p
+    now c.gen = self.gen
+    now c.ix = top.ix
+    null
+
+  // moveToRoot. Rc(101), SQLITE_DONE here for SQLITE_EMPTY, when the tree
+  // is empty; the cursor is then invalid.
+  fn moveToRoot(mut self, mut c: PCur) -> null | Rc:
+    if c.state == cursorFault(): return Rc(code: c.skip_next)
+    // Root 1 of a database with no pages yet: an empty table, as
+    // sqlite3BtreeCursor opens it at root 0.
+    if c.root == 1 and self.n_page == 0:
+      now c.up = []
+      now c.page = noPage()
+      now c.state = cursorInvalid()
+      return Rc(code: 101)
+    p = now self.fetch(c.root)
+    if p is Rc:
+      now c.state = cursorInvalid()
+      return p
+    if p.int_key != c.int_key: return Rc(code: 11)
+    now c.up = []
+    now c.page = p
+    now c.gen = self.gen
+    now c.ix = 0
+    now c.at_last = false
+    if p.n_cell > 0:
+      now c.state = cursorValid()
+      return null
+    if not p.leaf:
+      if p.pgno != 1: return Rc(code: 11)
+      now c.state = cursorValid()
+      return now self.moveToChild(mut c, rightChild(p))
+    now c.state = cursorInvalid()
+    Rc(code: 101)
+
+  fn moveToLeftmost(mut self, mut c: PCur) -> null | Rc:
+    let steps = 0
+    while not c.page.leaf and steps < maxDepth():
+      r = now self.moveToChild(mut c, childAt(c.page, cellAt(self.g, c.page, c.ix)))
+      if r is Rc: return r
+      now steps = steps.add(1, saturate)
+    null
+
+  fn moveToRightmost(mut self, mut c: PCur) -> null | Rc:
+    let steps = 0
+    while not c.page.leaf and steps < maxDepth():
+      now c.ix = c.page.n_cell
+      r = now self.moveToChild(mut c, rightChild(c.page))
+      if r is Rc: return r
+      now steps = steps.add(1, saturate)
+    now c.ix = c.page.n_cell - 1
+    null
+
+  // ---- moving ----
+
+  fn first(mut self, c: Cursor) -> bool | Rc:
+    pc = self.cur(c)
+    if pc is Rc: return pc
+    mut q = pc
+    r = now self.moveToRoot(mut q)
+    let out: bool | Rc = true
+    if r is Rc:
+      (if r.code == 101: now out = false else: now out = r)
+    else:
+      m = now self.moveToLeftmost(mut q)
+      if m is Rc: now out = m
+    now self.setCur(c, q)
+    out
+
+  // sqlite3BtreeLast: a cursor still on the last entry (BTCF_AtLast) stays
+  // there. at_last holds only while nothing has moved the cursor or
+  // changed its tree: moveToRoot, a step, a save and a delete clear it,
+  // and an insert keeps it only for a cell put last (insertAt).
+  fn last(mut self, c: Cursor) -> bool | Rc:
+    pc = self.cur(c)
+    if pc is Rc: return pc
+    if pc.state == cursorValid() and pc.at_last: return true
+    mut q = pc
+    r = now self.moveToRoot(mut q)
+    let out: bool | Rc = true
+    if r is Rc:
+      (if r.code == 101: now out = false else: now out = r)
+    else:
+      m = now self.moveToRightmost(mut q)
+      if m is Rc: now out = m else: now q.at_last = true
+    now self.setCur(c, q)
+    out
+
+  fn eof(self, c: Cursor) -> bool:
+    pc = self.cur(c)
+    if pc is Rc: return true
+    pc.state != cursorValid()
+
+  // btreeNext: false past the end.
+  fn stepNext(mut self, mut c: PCur) -> bool | Rc:
+    if c.state != cursorValid():
+      r = now self.restore(mut c)
+      if r is Rc: return r
+      if c.state == cursorInvalid(): return false
+      if c.state == cursorSkipNext():
+        now c.state = cursorValid()
+        if c.skip_next > 0: return true
+    cr = now self.current(mut c)
+    if cr is Rc: return cr
+    now c.at_last = false
+    now c.ix = c.ix.add(1, saturate)
+    if c.ix >= c.page.n_cell:
+      if not c.page.leaf:
+        m = now self.moveToChild(mut c, rightChild(c.page))
+        if m is Rc: return m
+        l = now self.moveToLeftmost(mut c)
+        if l is Rc: return l
+        return true
+      let steps = 0
+      while c.ix >= c.page.n_cell:
+        if c.up.length() == 0:
+          now c.state = cursorInvalid()
+          return false
+        u = now self.moveToParent(mut c)
+        if u is Rc: return u
+        now steps = steps.add(1, saturate)
+        if steps > maxDepth(): return Rc(code: 11)
+      if c.page.int_key: return now self.stepNext(mut c)
+      return true
+    if c.page.leaf: return true
+    l = now self.moveToLeftmost(mut c)
+    if l is Rc: return l
+    true
+
+  // btreePrevious: false before the start.
+  fn stepPrev(mut self, mut c: PCur) -> bool | Rc:
+    if c.state != cursorValid():
+      r = now self.restore(mut c)
+      if r is Rc: return r
+      if c.state == cursorInvalid(): return false
+      if c.state == cursorSkipNext():
+        now c.state = cursorValid()
+        if c.skip_next < 0: return true
+    cr = now self.current(mut c)
+    if cr is Rc: return cr
+    now c.at_last = false
+    if not c.page.leaf:
+      m = now self.moveToChild(mut c, childAt(c.page, cellAt(self.g, c.page, c.ix)))
+      if m is Rc: return m
+      r2 = now self.moveToRightmost(mut c)
+      if r2 is Rc: return r2
+      return true
+    let steps = 0
+    while c.ix == 0:
+      if c.up.length() == 0:
+        now c.state = cursorInvalid()
+        return false
+      u = now self.moveToParent(mut c)
+      if u is Rc: return u
+      now steps = steps.add(1, saturate)
+      if steps > maxDepth(): return Rc(code: 11)
+    now c.ix = c.ix.sub(1, saturate)
+    if c.page.int_key and not c.page.leaf: return now self.stepPrev(mut c)
+    true
+
+  fn next(mut self, c: Cursor) -> bool | Rc:
+    pc = self.cur(c)
+    if pc is Rc: return pc
+    mut q = pc
+    r = now self.stepNext(mut q)
+    now self.setCur(c, q)
+    r
+
+  fn prev(mut self, c: Cursor) -> bool | Rc:
+    pc = self.cur(c)
+    if pc is Rc: return pc
+    mut q = pc
+    r = now self.stepPrev(mut q)
+    now self.setCur(c, q)
+    r
+
+  // The rowid of table cell i on page p: the key after the payload size
+  // (table leaves) or after the child pointer (table interiors).
+  fn cellKey(self, p: Page, i: int) -> int:
+    cell = cellAt(self.g, p, i)
+    let at = cell.add(p.child, saturate)
+    if p.int_key_leaf:
+      let steps = 0
+      while (p.data.get(at) ?: uint8(0)) >= uint8(0x80) and steps < 9:
+        now at = at.add(1, saturate)
+        now steps = steps.add(1, saturate)
+      now at = at.add(1, saturate)
+    kv = varint.getVarint(p.data, at) ?: (0, 1)
+    (k, _) = kv
+    k
+
+  // sqlite3BtreeTableMoveto, without the bias: pRes as rule 1.
+  fn seekRowid(mut self, mut c: PCur, rowid: int) -> int | Rc:
+    r = now self.moveToRoot(mut c)
+    if r is Rc:
+      if r.code == 101: return -1
+      return r
+    let depth = 0
+    while depth < maxDepth():
+      p = c.page
+      let lwr = 0
+      let upr = p.n_cell - 1
+      let idx = upr / 2
+      let res = 0
+      let found = false
+      while true:
+        k = self.cellKey(p, idx)
+        if k < rowid:
+          now lwr = idx.add(1, saturate)
+          if lwr > upr:
+            now res = -1
+            break
+        elif k > rowid:
+          now upr = idx.sub(1, saturate)
+          if lwr > upr:
+            now res = 1
+            break
+        else:
+          now c.ix = idx
+          if p.leaf: return 0
+          now lwr = idx
+          now found = true
+          break
+        now idx = lwr.add(upr, saturate) / 2
+      if p.leaf and not found:
+        now c.ix = idx
+        return res
+      child = if lwr >= p.n_cell: rightChild(p) else: childAt(p, cellAt(self.g, p, lwr))
+      now c.ix = lwr
+      m = now self.moveToChild(mut c, child)
+      if m is Rc: return m
+      now depth = depth.add(1, saturate)
+    Rc(code: 11)
+
+  fn tableMoveto(mut self, c: Cursor, rowid: int) -> int | Rc:
+    pc = self.cur(c)
+    if pc is Rc: return pc
+    if not pc.int_key: return Rc(code: 21)
+    mut q = pc
+    r = now self.seekRowid(mut q, rowid)
+    now self.setCur(c, q)
+    r
+
+  // The whole payload of the cell the cursor is on, overflow included.
+  fn cellPayload(mut self, c: PCur) -> Bytes | Rc:
+    p = c.page
+    if c.ix >= p.n_cell: return Rc(code: 11)
+    cell = cellAt(self.g, p, c.ix)
+    info = parseCell(self.g, p, cell)
+    now self.payloadOf(p, cell, info, 0, info.n_payload)
+
+  // accessPayload for a read: bytes [offset, offset + n) of a cell's
+  // payload, following its overflow chain.
+  fn payloadOf(mut self, p: Page, cell: int, info: CellInfo, offset: int, n: int) -> Bytes | Rc:
+    if offset < 0 or n < 0 or offset.add(n, saturate) > info.n_payload: return Rc(code: 11)
+    if info.payload.add(info.n_local, saturate) > self.g.usable: return Rc(code: 11)
+    // A range on the page itself, the common case, is one copy.
+    if offset.add(n, saturate) <= info.n_local:
+      return (
+        p.data.slice(
+          info.payload.add(offset, saturate)
+          info.payload.add(offset, saturate).add(n, saturate)
+        )
+        ?: Rc(code: 11)
+      )
+    // A range larger than the file is corrupt, before anything is reserved
+    // for it (sqlite3VdbeMemFromBtree's test against
+    // sqlite3BtreeMaxRecordSize, the file's size).
+    if offset.add(n, saturate) > self.g.page_size.mul(self.n_page, saturate):
+      return Rc(code: 11)
+    mut out = Bytes.withCapacity(n)
+    let off = offset
+    let amt = n
+    if off < info.n_local:
+      a = amt.min(info.n_local.sub(off, saturate))
+      piece = (
+        p.data.slice(
+          info.payload.add(off, saturate)
+          info.payload.add(off, saturate).add(a, saturate)
+        )
+        ?: return Rc(code: 11)
+      )
+      now out.append(piece)
+      now off = 0
+      now amt = amt.sub(a, saturate)
+    else:
+      now off = off.sub(info.n_local, saturate)
+    let next = if amt > 0: overflowPage(p, cell, info) else: 0
+    ovfl = self.g.usable - 4
+    let steps = 0
+    while amt > 0 and next != 0:
+      if next > self.n_page: return Rc(code: 11)
+      d = now self.raw(next)
+      if d is Rc: return d
+      now steps = steps.add(1, saturate)
+      if steps > self.n_page: return Rc(code: 11)
+      if off >= ovfl:
+        now off = off.sub(ovfl, saturate)
+      else:
+        a = amt.min(ovfl.sub(off, saturate))
+        piece = (
+          d.slice(off.add(4, saturate), off.add(4, saturate).add(a, saturate))
+          ?: return Rc(code: 11)
+        )
+        now out.append(piece)
+        now off = 0
+        now amt = amt.sub(a, saturate)
+      now next = u32At(d, 0)
+    if amt > 0: return Rc(code: 11)
+    out
+
+  fn onEntry(mut self, c: Cursor) -> PCur | Rc:
+    pc = self.cur(c)
+    if pc is Rc: return pc
+    // The common case, a cursor on its entry with its page current,
+    // changes nothing, so nothing is put back.
+    if pc.state == cursorValid() and pc.gen == self.gen:
+      return pc
+    mut q = pc
+    if q.state != cursorValid():
+      r = now self.restore(mut q)
+      now self.setCur(c, q)
+      if r is Rc: return r
+      if q.state != cursorValid(): return Rc(code: 21)
+    cr = now self.current(mut q)
+    if cr is Rc: return cr
+    now self.setCur(c, q)
+    q
+
+  fn rowid(mut self, c: Cursor) -> int | Rc:
+    q = now self.onEntry(c)
+    if q is Rc: return q
+    if not q.int_key: return Rc(code: 21)
+    self.cellKey(q.page, q.ix)
+
+  fn payloadSize(mut self, c: Cursor) -> int | Rc:
+    q = now self.onEntry(c)
+    if q is Rc: return q
+    parseCell(self.g, q.page, cellAt(self.g, q.page, q.ix)).n_payload
+
+  fn payload(mut self, c: Cursor, offset: int, n: int) -> Bytes | Rc:
+    q = now self.onEntry(c)
+    if q is Rc: return q
+    cell = cellAt(self.g, q.page, q.ix)
+    info = parseCell(self.g, q.page, cell)
+    now self.payloadOf(q.page, cell, info, offset, n)
+
+  // The whole payload of the entry under the cursor (seam v5.3):
+  // payloadSize, then payload(c, 0, n), in one call.
+  fn record(mut self, c: Cursor) -> Bytes | Rc:
+    q = now self.onEntry(c)
+    if q is Rc: return q
+    cell = cellAt(self.g, q.page, q.ix)
+    info = parseCell(self.g, q.page, cell)
+    now self.payloadOf(q.page, cell, info, 0, info.n_payload)
+
+  // The cursor's saved position found again (restoreCursorPosition):
+  // REQUIRESEEK seeks the saved key; if it is gone, the cursor stands
+  // where it would be, with skip_next saying which way the next step must
+  // not move.
+  fn restore(mut self, mut c: PCur) -> null | Rc:
+    if c.state == cursorFault(): return Rc(code: c.skip_next)
+    if c.state != cursorRequireSeek(): return null
+    now c.state = cursorInvalid()
+    let res: int | Rc = 0
+    if c.int_key:
+      now res = now self.seekRowid(mut c, c.n_key)
+    else:
+      now res = now self.seekKey(mut c, c.key)
+    if res is Rc: return res
+    now c.key = Bytes.withCapacity(0)
+    if res != 0: now c.skip_next = res
+    if c.skip_next != 0 and c.state == cursorValid(): now c.state = cursorSkipNext()
+    null
+
+  // An index seek by a whole saved key, through the cursor's KeyOrder.
+  fn seekKey(mut self, mut c: PCur, key: Bytes) -> int | Rc:
+    o = c.order
+    if o is null: return Rc(code: 21)
+    r = now self.moveToRoot(mut c)
+    if r is Rc:
+      if r.code == 101: return -1
+      return r
+    let depth = 0
+    while depth < maxDepth():
+      p = c.page
+      let lwr = 0
+      let upr = p.n_cell - 1
+      let idx = upr / 2
+      let res = 0
+      while true:
+        cell = cellAt(self.g, p, idx)
+        info = parseCell(self.g, p, cell)
+        entry = now self.payloadOf(p, cell, info, 0, info.n_payload)
+        if entry is Rc: return entry
+        cmp = o.compareRecords(entry, key)
+        if cmp is Rc: return cmp
+        now res = cmp
+        if cmp < 0:
+          now lwr = idx.add(1, saturate)
+        elif cmp > 0:
+          now upr = idx.sub(1, saturate)
+        else:
+          now c.ix = idx
+          return 0
+        if lwr > upr: break
+        now idx = lwr.add(upr, saturate) / 2
+      if p.leaf:
+        now c.ix = idx
+        return res
+      child = if lwr >= p.n_cell: rightChild(p) else: childAt(p, cellAt(self.g, p, lwr))
+      now c.ix = lwr
+      m = now self.moveToChild(mut c, child)
+      if m is Rc: return m
+      now depth = depth.add(1, saturate)
+    Rc(code: 11)
+
+  // sqlite3BtreeIndexMoveto, from the root: pRes as rule 1. The compare
+  // gets each cell's whole record, overflow included.
+  fn indexMoveto<K: UnpackedRecord>(mut self, c: Cursor, mut key: K) -> int | Rc:
+    pc = self.cur(c)
+    if pc is Rc: return pc
+    if pc.int_key: return Rc(code: 21)
+    mut q = pc
+    r = now self.moveToRoot(mut q)
+    if r is Rc:
+      now self.setCur(c, q)
+      if r.code == 101: return -1
+      return r
+    let depth = 0
+    let out: int | Rc = Rc(code: 11)
+    while depth < maxDepth():
+      p = q.page
+      let lwr = 0
+      let upr = p.n_cell - 1
+      let idx = upr / 2
+      let res = 0
+      let done = false
+      while true:
+        cell = cellAt(self.g, p, idx)
+        info = parseCell(self.g, p, cell)
+        entry = now self.payloadOf(p, cell, info, 0, info.n_payload)
+        if entry is Rc:
+          now out = entry
+          now done = true
+          break
+        cmp = now key.compare(entry)
+        if key.corrupt():
+          now out = Rc(code: 11)
+          now done = true
+          break
+        now res = cmp
+        if cmp < 0:
+          now lwr = idx.add(1, saturate)
+        elif cmp > 0:
+          now upr = idx.sub(1, saturate)
+        else:
+          now q.ix = idx
+          now out = 0
+          now done = true
+          break
+        if lwr > upr: break
+        now idx = lwr.add(upr, saturate) / 2
+      if done: break
+      if p.leaf:
+        now q.ix = idx
+        now out = res
+        break
+      child = if lwr >= p.n_cell: rightChild(p) else: childAt(p, cellAt(self.g, p, lwr))
+      now q.ix = lwr
+      m = now self.moveToChild(mut q, child)
+      if m is Rc:
+        now out = m
+        break
+      now depth = depth.add(1, saturate)
+    now self.setCur(c, q)
+    out
+
+  // sqlite3BtreeCount: the entries of the cursor's tree, one page at a
+  // time; the cursor is left at the root, as SQLite leaves it.
+  fn count(mut self, c: Cursor) -> int | Rc:
+    pc = self.cur(c)
+    if pc is Rc: return pc
+    mut q = pc
+    out = now self.countTree(mut q)
+    now self.setCur(c, q)
+    out
+
+  fn countTree(mut self, mut c: PCur) -> int | Rc:
+    r = now self.moveToRoot(mut c)
+    if r is Rc:
+      if r.code == 101: return 0
+      return r
+    let n = 0
+    let pages = 0
+    while true:
+      p = c.page
+      if p.leaf or not p.int_key: now n = n.add(p.n_cell, saturate)
+      if p.leaf:
+        while true:
+          if c.up.length() == 0:
+            r2 = now self.moveToRoot(mut c)
+            if r2 is Rc and r2.code != 101: return r2
+            return n
+          u = now self.moveToParent(mut c)
+          if u is Rc: return u
+          if c.ix < c.page.n_cell: break
+        now c.ix = c.ix.add(1, saturate)
+      child = if c.ix == c.page.n_cell:
+        rightChild(c.page)
+      else:
+        childAt(c.page, cellAt(self.g, c.page, c.ix))
+      m = now self.moveToChild(mut c, child)
+      if m is Rc: return m
+      now pages = pages.add(1, saturate)
+      if pages > self.n_page: return Rc(code: 11)
+    Rc(code: 11)
+  // ---- transactions ----
+
+  // sqlite3BtreeBeginTrans: a read transaction takes the shared lock and
+  // reads page 1 (lockBtree); a write one takes RESERVED, makes page 1 of
+  // an empty database (newDatabase), and puts the header's size right.
+  fn beginTrans(mut self, write: bool) -> null | Rc:
+    now self.beginTransWith(write, false)
+
+  // The same with wrflag 2 when `exclusive` (BEGIN EXCLUSIVE, VACUUM,
+  // sqlite3BtreeSetVersion): the pager takes EXCLUSIVE too (exFlag).
+  //
+  // With no transaction open, a begin refused with SQLITE_BUSY drops the
+  // lock it took (unlockBtreeIfUnused), sleeps in the busy handler and
+  // runs again (btree.c 3771). So a write waits out another connection's
+  // RESERVED. Inside a read transaction, a refused RESERVED is
+  // SQLITE_BUSY at once, as in SQLite.
+  fn beginTransWith(mut self, write: bool, exclusive: bool) -> null | Rc:
+    if self.trans != 0: return now self.beginOnce(write, exclusive)
+    while true:
+      r = now self.beginOnce(write, exclusive)
+      if r is Rc and r.code.bitAnd(0xFF) == 5 and self.n_open == 0:
+        if self.trans != 0: now self.endTrans()
+        again = now self.pg.invokeBusy()
+        if not again: return r
+      else:
+        return r
+    null
+
+  fn beginOnce(mut self, write: bool, exclusive: bool) -> null | Rc:
+    if self.trans == 0:
+      l = now self.lockBtree()
+      if l is Rc: return l
+      now self.trans = 1
+    if not write or self.trans == 2: return null
+    if self.read_only or self.auto_vacuum: return Rc(code: 8)
+    b = now self.pg.beginWith(exclusive)
+    if b is os.Rc: return Rc(code: b.code)
+    now self.trans = 2
+    if self.n_page == 0:
+      w = store(
+        mut self
+        1
+        newPage1(self.g.page_size, (self.g.page_size - self.g.usable).max(0).min(255), false, false)
+      )
+      if w is Rc: return w
+      now self.n_page = 1
+      now self.size_fixed = true
+    if u32At(self.page1, 28) != self.n_page:
+      mut d = self.page1
+      put32(mut d, 28, self.n_page)
+      w2 = store(mut self, 1, d)
+      if w2 is Rc: return w2
+    null
+
+  // The end of a transaction (btreeEndTransaction): with no cursor open
+  // the lock goes too; otherwise a read transaction stays.
+  fn endTrans(mut self):
+    now self.has_content = Map<int, bool>()
+    now self.hc_size = -1
+    if self.n_open > 0:
+      now self.trans = 1
+      return
+    now self.pg.unlock()
+    now self.trans = 0
+
+  // Page 1 as the pager has it now, and the database size from its
+  // header, or from the pager when the header's is 0 (btreeSetNPage).
+  fn reread(mut self) -> null | Rc:
+    now self.gen = self.gen.add(1, saturate)
+    mut p = self.pg
+    n_file = p.pageCount()
+    let page1 = Bytes.withCapacity(0)
+    if n_file > 0:
+      d = now p.get(1)
+      if d is os.Rc:
+        now self.pg = p
+        return Rc(code: d.code)
+      now page1 = d
+    now self.pg = p
+    now self.page1 = page1
+    let n = u32At(page1, 28)
+    if n == 0: now n = n_file
+    now self.n_page = n
+    null
+
+  fn commit(mut self) -> null | Rc:
+    if self.trans == 2:
+      r = now self.pg.commit()
+      if r is os.Rc: return Rc(code: r.code)
+      rr = now self.reread()
+      if rr is Rc: return rr
+    now self.endTrans()
+    null
+
+  // sqlite3BtreeRollback: cursors tripped with trip_code (rule 9.1), or
+  // saved when it is 0; the pager's transaction rolled back. It returns
+  // the last error of these three, as SQLite does. A pager in the ERROR
+  // state returns its error and stays in it, so page 1 is not read again
+  // (btree.c ignores that failure), and the cursors still open read the
+  // error, until endTrans unlocks the pager with none open.
+  fn rollback(mut self, trip_code: int, write_only: bool) -> null | Rc:
+    let code = trip_code
+    let only = write_only
+    let out: null | Rc = null
+    if code == 0:
+      s = saveAllCursors(mut self, 0, -1)
+      if s is Rc:
+        now code = s.code
+        now only = false
+        now out = s
+    if code != 0:
+      t = now self.tripAllCursors(code, only)
+      if t is Rc: now out = t
+    if self.trans == 2:
+      r = now self.pg.rollback()
+      if r is os.Rc: now out = Rc(code: r.code)
+      rr = now self.reread()
+    now self.endTrans()
+    out
+
+  // sqlite3BtreeTripAllCursors.
+  fn tripAllCursors(mut self, code: int, write_only: bool) -> null | Rc:
+    if code == 0: return null
+    let slot = 0
+    while slot < self.serials.length():
+      now slot = slot + 1
+      if (self.serials.get(slot - 1) ?: 0) == 0: continue
+      pc = self.cursors.get(slot - 1) ?: continue
+      mut q = pc
+      if write_only and not q.write:
+        (
+          if q.state == cursorValid() or q.state == cursorSkipNext():
+            s = saveCursor(mut self, mut q)
+            if s is Rc:
+              t = now self.tripAllCursors(s.code, false)
+              return s
+        )
+      else:
+        now q.state = cursorFault()
+        now q.skip_next = code
+        now q.key = Bytes.withCapacity(0)
+      now q.up = []
+      setCurAt(mut self, slot - 1, q)
+    null
+
+  // sqlite3BtreeSavepoint and the pager's, numbered as rule 10 says.
+  // Rolling back saves every cursor first.
+  fn savepoint(mut self, op: SavepointOp, n: int) -> null | Rc:
+    if op is Begin:
+      if self.trans != 2: return Rc(code: 21)
+      r = now self.pg.openSavepoint(n)
+      if r is os.Rc: return Rc(code: r.code)
+      return null
+    if self.trans != 2: return null
+    rollback = op is RollbackTo
+    if rollback:
+      s = saveAllCursors(mut self, 0, -1)
+      if s is Rc: return s
+    r = now self.pg.savepoint(rollback, n)
+    if r is os.Rc: return Rc(code: r.code)
+    if rollback:
+      rr = now self.reread()
+      if rr is Rc: return rr
+      if self.n_page == 0:
+        w = store(
+          mut self
+          1
+          newPage1(
+            self.g.page_size,
+            (self.g.page_size - self.g.usable).max(0).min(255)
+            false
+            false
+          )
+        )
+        if w is Rc: return w
+        now self.n_page = 1
+    null
+
+  // ---- trees ----
+
+  fn createTable(mut self, table: bool) -> int | Rc:
+    createTree(mut self, table)
+
+  fn dropTable(mut self, root: int) -> int | Rc:
+    dropTree(mut self, root)
+
+  fn clearTable(mut self, root: int) -> int | Rc:
+    clearTree(mut self, root)
+
+  // sqlite3BtreeGetMeta: meta value idx, read as OP_ReadCookie reads it,
+  // a signed 32-bit number. 15, BTREE_DATA_VERSION, is not in the file:
+  // it changes when another connection commits, which none does yet.
+  fn getMeta(self, idx: int) -> int:
+    if idx < 0 or idx > 14: return 0
+    v = u32At(self.page1, 36 + 4 * idx)
+    if v >= 2147483648: return v - 4294967296
+    v
+
+  fn updateMeta(mut self, idx: int, value: int) -> null | Rc:
+    if self.trans != 2 or idx < 1 or idx > 15: return Rc(code: 21)
+    mut d = self.page1
+    put32(mut d, 36 + 4 * idx, value.bitAnd(0xffffffff))
+    w = store(mut self, 1, d)
+    if w is Rc: return w
+    if idx == 7: now self.incr_vacuum = value != 0
+    null
+
+  // ---- writing ----
+
+  fn tableInsert(
+    mut self
+    c: Cursor
+    rowid: int
+    data: Bytes
+    n_zero: int
+    flags: InsertFlags
+  ) -> null | Rc:
+    tableInsert(mut self, c, rowid, data, n_zero, flags)
+
+  // sqlite3BtreeInsert into an index tree: `key` is the whole entry and
+  // `place` its unpacked form, for the seek. An entry that compares equal
+  // is replaced.
+  fn indexInsert<K: UnpackedRecord>(
+    mut self
+    c: Cursor
+    key: Bytes
+    mut place: K
+    flags: InsertFlags
+  ) -> null | Rc:
+    w = writer(mut self, c)
+    if w is Rc: return w
+    if w.int_key: return Rc(code: 21)
+    let mut q = w
+    let loc = 0
+    if not (flags.save_position and q.state == cursorValid()):
+      now self.setCur(c, q)
+      s = now self.indexMoveto(c, mut place)
+      if s is Rc: return s
+      now loc = s
+      back = self.cur(c)
+      if back is Rc: return back
+      now q = back
+    if loc == 0:
+      f = freshPage(mut self, mut q)
+      if f is Rc: return f
+      if q.ix < 0 or q.ix >= q.page.n_cell: return Rc(code: 11)
+      info = parseCell(self.g, q.page, cellAt(self.g, q.page, q.ix))
+      if info.n_payload == key.length():
+        r = overwriteCell(mut self, mut q, key, 0)
+        now self.setCur(c, q)
+        return r
+    insertAt(mut self, c, mut q, loc, 0, key, 0, flags.save_position)
+
+  fn delete(mut self, c: Cursor, flags: DeleteFlags) -> null | Rc:
+    deleteEntry(mut self, c, flags)
+
+  // sqlite3BtreeCursorHasMoved, after sqlite3BtreeCursorRestore: true
+  // unless the cursor stands on its entry (rule 9.3).
+  fn moved(mut self, c: Cursor) -> bool | Rc:
+    pc = self.cur(c)
+    if pc is Rc: return pc
+    // A cursor on its entry has not moved, and restoring it would change
+    // nothing: sqlite3BtreeCursorHasMoved reads only eState.
+    if pc.state == cursorValid():
+      return false
+    mut q = pc
+    r = now self.restore(mut q)
+    now self.setCur(c, q)
+    if r is Rc: return r
+    q.state != cursorValid()
+
+  // sqlite3BtreeIntegrityCheck (integrity.lsc), in a read or write
+  // transaction: Rc(21) outside one.
+  fn integrityCheck(mut self, roots: List<int>, mx_err: int) -> Integrity | Rc:
+    integrityCheck(mut self, roots, mx_err)
+
+  // ---- the pager's settings, for the PRAGMAs (seam v5.5) ----
+
+  // sqlite3PagerGetJournalMode: 0 delete, 1 persist, 2 off, 3 truncate,
+  // 4 memory, 5 wal.
+  fn journalMode(self) -> int:
+    self.pg.journalMode()
+
+  // The mode OP_JournalMode aims for: `mode`, or the current one for -1,
+  // while the pager may not change it (sqlite3PagerOkToChangeJournalMode),
+  // or for a mode the pager does not keep: DELETE and WAL on a file, all
+  // but OFF and MEMORY in memory.
+  fn journalModeFor(self, mode: int) -> int:
+    if mode == -1 or not self.pg.okToChangeJournalMode() or not self.pg.keepsJournalMode(mode):
+      return self.pg.journalMode()
+    mode
+
+  // The rest of OP_JournalMode: the mode in force after it. A change into
+  // or out of WAL first closes the log (sqlite3PagerCloseWal: a
+  // checkpoint, then the log cut to nothing), or goes from MEMORY through
+  // OFF, and then sets page 1's versions (setVersion). On an error the
+  // mode stays as it was, and the error is returned.
+  fn setJournalMode(mut self, mode: int) -> int | Rc:
+    old = self.pg.journalMode()
+    let rc: null | Rc = null
+    if mode != old and (old == 5 or mode == 5):
+      if old == 5:
+        c = now self.pg.closeLog()
+        if c is os.Rc: now rc = Rc(code: c.code) else: m0 = now self.pg.setJournalMode(mode)
+      elif old == 4:
+        m1 = now self.pg.setJournalMode(2)
+      if rc == null: now rc = now self.setVersion(if mode == 5: 2 else: 1)
+    want = if rc is Rc: old else: mode
+    m = now self.pg.setJournalMode(want)
+    if rc is Rc: return rc
+    m
+
+  // sqlite3BtreeSetVersion: bytes 18 and 19 of page 1 set to `v`, 1 for
+  // the rollback journal and 2 for WAL, in a write transaction that uses
+  // the rollback journal. Under 1 the log is not opened, though the file
+  // says 2 (BTS_NO_WAL). SQLite commits it at the statement's end; here
+  // it commits at once, as OP_JournalMode is the statement's last write.
+  fn setVersion(mut self, v: int) -> null | Rc:
+    now self.no_wal = v == 1
+    let rc: null | Rc = now self.beginTrans(false)
+    if rc == null and (u8At(self.page1, 18) != v or u8At(self.page1, 19) != v):
+      now rc = now self.beginTransWith(true, true)
+      if rc == null:
+        mut d = self.page1
+        put8(mut d, 18, v)
+        put8(mut d, 19, v)
+        now rc = store(mut self, 1, d)
+    if rc == null: now rc = now self.commit() else: rb = now self.rollback(0, false)
+    now self.no_wal = false
+    rc
+
+  // sqlite3BtreeCheckpoint: SQLITE_LOCKED inside a transaction; else
+  // busy, the log's frames and those in the database, as PRAGMA
+  // wal_checkpoint gives them, or 0, -1, -1 outside WAL mode. A WAL mode
+  // set but not yet in force (no read since the PRAGMA) is put in force
+  // first, as sqlite3PagerCheckpoint does with a PRAGMA table_list.
+  fn checkpoint(mut self, mode: int) -> List<int> | Rc:
+    if self.trans != 0: return Rc(code: 6)
+    if self.pg.journalMode() == 5 and not self.pg.walOn():
+      b = now self.beginTrans(false)
+      c = now self.commit()
+    r = now self.pg.checkpoint(mode)
+    if r is os.Rc: return Rc(code: r.code)
+    r
+
+  // sqlite3PagerWalCallback: the log's frames at the last commit, once,
+  // or 0.
+  fn walCallback(mut self) -> int:
+    n = now self.pg.walCallback()
+    n
+
+  // sqlite3_wal_autocheckpoint's frame count; 0 is never.
+  fn setAutocheckpoint(mut self, n: int):
+    now self.pg.setAutocheckpoint(n)
+
+  fn autocheckpoint(self) -> int:
+    self.pg.autocheckpoint()
+
+  // sqlite3PagerLockingMode: -1 asks. A file stays in normal mode (0)
+  // until EXCLUSIVE is in the pager; an in-memory database is in
+  // exclusive mode (1), whatever is asked.
+  fn lockingMode(mut self, mode: int) -> int:
+    self.pg.lockingMode()
+
+  // sqlite3BtreeSetPagerFlags: the synchronous level in bits 0-2 (1 OFF,
+  // 2 NORMAL, 3 FULL, 4 EXTRA), 0x08 FULLFSYNC, 0x10 CKPT_FULLFSYNC (no
+  // WAL, so nothing) and 0x20 CACHESPILL (nothing: the pager never
+  // spills).
+  fn setPagerFlags(mut self, flags: int):
+    now self.pg.setFlags(flags)
+
+  // sqlite3BtreeSetCacheSize: n > 0 pages, n < 0 KiB.
+  fn setCacheSize(mut self, n: int):
+    now self.pg.setCacheSize(n)
+
+  // sqlite3_busy_timeout: how long, in ms, a lock that is not granted
+  // sleeps and tries again; 0 or less for none (pager.waitOnLock).
+  fn setBusyTimeout(mut self, ms: int):
+    now self.pg.setBusyTimeout(ms)
+
+  // What the busy handler sleeps with (os.Sleeper); the close closes it.
+  fn setSleeper(mut self, s: os.Sleeper | null):
+    now self.pg.setSleeper(s)
+
+  // The busy handler's count from 0, at each step (vdbe.c 958).
+  fn resetBusy(mut self):
+    now self.pg.resetBusy()
+
+  // SQLITE_CellSizeCk. Nothing yet: a page's cells are not checked as it
+  // is read.
+  fn setCellSizeCheck(mut self, on: bool):
+    pass
+
+  // sqlite3BtreeGetFilename: "" in memory.
+  fn filename(self) -> str:
+    self.pg.filename()
+
+  // ---- page size, auto-vacuum and copy (v5.6) ----
+
+  // sqlite3BtreeGetPageSize.
+  fn pageSize(self) -> int:
+    self.g.page_size
+
+  // sqlite3BtreeSetPageSize: a page size, a power of two from 512 to
+  // 65536 (0 keeps the size), with `reserve` bytes left unused at the end
+  // of each page, taken until page 1 is read or made (BTS_PAGESIZE_FIXED).
+  // After that, only the size and reserve in force are taken; anything
+  // else is Rc(8). A reserve smaller than the one in force keeps that one.
+  // `fix` sets BTS_PAGESIZE_FIXED now.
+  fn setPageSize(mut self, size: int, reserve: int, fix: bool) -> null | Rc:
+    want = reserve.max(0).min(255)
+    now self.reserve_wanted = want
+    x = self.g.page_size - self.g.usable
+    if x == want and (size == 0 or size == self.g.page_size): return null
+    let n_res = want.max(x)
+    if self.size_fixed: return Rc(code: 8)
+    let n = self.g.page_size
+    if size >= 512 and size <= 65536 and size.bitAnd(size - 1) == 0:
+      now n = size
+      if n_res > 32 and n == 512: now n_res = 32
+    r = now self.pg.setPageSize(n)
+    if r is os.Rc: return Rc(code: r.code)
+    now self.g = geometry(n.max(512).min(65536), n_res.max(0).min(255))
+    if fix: now self.size_fixed = true
+    null
+
+  // sqlite3BtreeGetRequestedReserve: the reserved bytes asked for, or
+  // those in force if more.
+  fn reserve(self) -> int:
+    self.reserve_wanted.max(self.g.page_size - self.g.usable)
+
+  // sqlite3BtreeGetAutoVacuum: 0 none, 1 full, 2 incremental.
+  fn autoVacuum(self) -> int:
+    if not self.auto_vacuum: return 0
+    if not self.incr_vacuum: return 1
+    2
+
+  // sqlite3BtreeSetAutoVacuum: mode 0, 1 or 2, until page 1 is read or
+  // made; after that only the mode in force (by its on or off) is
+  // taken, and anything else is Rc(8). Writes to an auto-vacuum database
+  // fail with Rc(8) until pointer maps are kept.
+  fn setAutoVacuum(mut self, mode: int) -> null | Rc:
+    on = mode != 0
+    if self.size_fixed and on != self.auto_vacuum: return Rc(code: 8)
+    now self.auto_vacuum = on
+    now self.incr_vacuum = mode == 2
+    null
+
+  // sqlite3BtreeLastPage: the database's size in pages.
+  fn lastPage(self) -> int:
+    self.n_page
+
+  // sqlite3BtreeCopyFile, in a write transaction, from a database of the
+  // same page size, as backup.c copies one: every page of `from` but the
+  // lock-byte page, page 1 with `from`'s size at offset 28; the size cut
+  // to `from`'s; the schema cookie one more than this database's was;
+  // then the commit. Two page sizes are Rc(8) until the pager writes
+  // pages of another size (backup.c 460-560).
+  fn copyFile(mut self, mut from: Btree) -> null | Rc:
+    if self.trans != 2: return Rc(code: 21)
+    if from.g.page_size != self.g.page_size: return Rc(code: 8)
+    cookie = self.getMeta(1)
+    n = from.n_page
+    pending = pendingPage(self.g)
+    let pgno = 1
+    while pgno <= n:
+      if pgno != pending:
+        d = now from.raw(pgno)
+        if d is Rc: return d
+        mut page = d
+        if pgno == 1: put32(mut page, 28, n)
+        w = store(mut self, pgno, page)
+        if w is Rc: return w
+      now pgno = pgno.add(1, saturate)
+    mut p = self.pg
+    if p.pageCount() > n:
+      t = now p.truncateImage(n)
+      if t is os.Rc:
+        now self.pg = p
+        return Rc(code: t.code)
+    now self.pg = p
+    now self.n_page = n
+    now self.g = from.g
+    um = now self.updateMeta(1, cookie.add(1, saturate))
+    if um is Rc: return um
+    return now self.commit()
+
+  // sqlite3_serialize: the database file's bytes, its committed state.
+  fn serialize(mut self) -> Bytes | Rc:
+    r = now self.pg.image()
+    if r is os.Rc: return Rc(code: r.code)
+    r
+
+  fn close(mut self):
+    if self.trans == 2: r = now self.rollback(0, false)
+    now self.cursors = []
+    now self.serials = []
+    now self.roots = []
+    now self.n_open = 0
+    now self.pg.close()
+    now self.trans = 0
+    // The metas and the size are read from page 1, which the close drops.
+    now self.page1 = Bytes.withCapacity(0)
+    now self.n_page = 0
+
+fn unopened(p: pager.Pager) -> Btree:
+  Btree(
+    pg: p
+    g: geometry(p.pageSize(), 0)
+    n_page: 0
+    trans: 0
+    gen: 0
+    read_only: false
+    auto_vacuum: false
+    incr_vacuum: false
+    cursors: []
+    serials: []
+    roots: []
+    n_open: 0
+    next_serial: 1
+    page1: Bytes.withCapacity(0)
+    has_content: Map<int, bool>()
+    hc_size: -1
+    busy: []
+    busy_serial: 0
+    no_wal: false
+    reserve_wanted: 0
+    size_fixed: false
+  )
+
+pub fn openPaged(p: pager.Pager) -> Btree | Rc:
+  mut bt = unopened(p)
+  r = now bt.lockBtree()
+  if r is Rc:
+    // The pager's lock and files go with it, as unlockBtreeIfUnused
+    // drops the lock after a failed lockBtree.
+    now bt.close()
+    return r
+  now bt.trans = 1
+  bt

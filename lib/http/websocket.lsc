@@ -1,0 +1,314 @@
+// WebSocket frames (RFC 6455 section 5), for either side, after the
+// handshake in server.lsc or handshake.lsc: a reader that takes the other
+// side's bytes in any pieces and gives its messages, pings, pongs and
+// close; the writers of the server's frames; and `webSocketMask`, which
+// makes any of them a client's frame. The reader does no I/O. Its checks
+// are those of `Peer` in note-lead's apps/note-server/host/websocket.mjs:
+// 1. Every client frame is masked, and no server frame is (section 5.1).
+//    A frame the other way is a 1002 fault, as are reserved bits (no
+//    extension is agreed), an unknown opcode, a continuation with no
+//    message, a new message inside one, a control frame over 125 bytes or
+//    fragmented, and a close payload of one byte or with a code no peer
+//    may send.
+// 2. A text message is UTF-8 (section 8.1), else 1007; so is a close
+//    reason.
+// 3. A message over the reader's cap is a 1009 fault as soon as a frame
+//    header says so, before its payload is buffered; a 64-bit length
+//    included.
+
+// What the reader gives, in order.
+// 1. "text": a whole text message, in `text`.
+// 2. "binary": a whole binary message, in `data`.
+// 3. "ping" and "pong": the payload, in `data`. Answer a ping with
+//    `webSocketPong(event.data)`.
+// 4. "close": the other side's close. `code` is its status code, or 1005
+//    when it sent none, and `reason` its reason. Answer with
+//    `webSocketCloseReply(event)`, then close the connection.
+// 5. "fault": the other side broke the protocol. `code` is 1002, 1007 or
+//    1009, and `reason` says which rule. Send `webSocketCloseReply(event)`,
+//    then close the connection.
+// A "close" or a "fault" is the last event; the reader ignores the bytes
+// after it.
+pub struct WebSocketEvent:
+  kind: str
+  text: str
+  data: Bytes
+  code: int
+  reason: str
+
+fn wsEvent(kind: str, text: str, data: Bytes) -> WebSocketEvent:
+  WebSocketEvent(kind: kind, text: text, data: data, code: 0, reason: "")
+
+fn wsFault(code: int, reason: str) -> WebSocketEvent:
+  WebSocketEvent(kind: "fault", text: "", data: noBytes(), code: code, reason: reason)
+
+// A frame's header: what it says, and where its mask and payload start.
+// An unmasked frame's payload starts at `mask_at`.
+struct FrameHead:
+  fin: bool
+  opcode: int
+  length: int
+  mask_at: int
+  payload_at: int
+  masked: bool
+
+// Reads the other side's frames from bytes fed in any pieces: a client's,
+// which are masked, when `masked`; else a server's, which are not. A
+// message may take `max_message` bytes, over all its frames.
+pub struct WebSocketReader:
+  buf: Bytes
+  parts: Bytes
+  kind: int
+  max_message: int
+  ended: bool
+  masked: bool
+
+  fn feed(mut self, data: Bytes) -> List<WebSocketEvent>:
+    mut out: List<WebSocketEvent> = []
+    if self.ended: return out
+    mut buf = self.buf
+    // The field lets go of the buffer, so the append can grow it in place.
+    now self.buf = noBytes()
+    now buf.append(data)
+    let at = 0
+    while not self.ended:
+      found = frameHead(buf, at, self.max_message, self.parts.length(), self.masked)
+      if found is null: break
+      if found is WebSocketEvent:
+        now out.push(found)
+        now self.ended = true
+        break
+      end = found.payload_at.add(found.length, saturate)
+      if buf.length() < end: break
+      payload = unmasked(buf, found)
+      now at = end
+      taken = now self.take(found, payload)
+      if taken is WebSocketEvent:
+        now out.push(taken)
+        if taken.kind == "close" or taken.kind == "fault": now self.ended = true
+    // A frame still arriving keeps its buffer, uncopied, until it is whole.
+    if self.ended:
+      return out
+    if at == 0: now self.buf = buf else: now self.buf = buf.slice(at, buf.length()) ?: noBytes()
+    out
+
+  // One whole frame: an event, or null for a part of a message.
+  fn take(mut self, head: FrameHead, payload: Bytes) -> WebSocketEvent | null:
+    op = head.opcode
+    if op >= 8: return controlEvent(op, payload)
+    if op == 0:
+      (if self.kind == 0: return wsFault(1002, "a continuation with no message"))
+    else:
+      if self.kind != 0: return wsFault(1002, "a new message inside a message")
+      if op != 1 and op != 2: return wsFault(1002, "an unknown opcode")
+      now self.kind = op
+    mut parts = self.parts
+    now self.parts = noBytes()
+    now parts.append(payload)
+    if not head.fin:
+      now self.parts = parts
+      return null
+    kind = self.kind
+    now self.kind = 0
+    if kind == 2: return wsEvent("binary", "", parts)
+    text = parts.text()
+    if text is str: return wsEvent("text", text, noBytes())
+    wsFault(1007, "a text message is UTF-8")
+
+// A server's reader of a client's frames, whose messages may take 1 MiB,
+// the note server's cap (its wire reader's, docs/ot.md).
+pub fn webSocketReader() -> WebSocketReader:
+  webSocketReaderWith(1048576)
+
+pub fn webSocketReaderWith(max_message: int) -> WebSocketReader:
+  frameReader(max_message, true)
+
+// A client's reader of a server's frames, whose messages may take 1 MiB.
+// An unmasked frame is the rule here, and a masked one the 1002 fault.
+pub fn webSocketClientReader() -> WebSocketReader:
+  webSocketClientReaderWith(1048576)
+
+pub fn webSocketClientReaderWith(max_message: int) -> WebSocketReader:
+  frameReader(max_message, false)
+
+fn frameReader(max_message: int, masked: bool) -> WebSocketReader:
+  WebSocketReader(
+    buf: noBytes()
+    parts: noBytes()
+    kind: 0
+    max_message: max_message
+    ended: false
+    masked: masked
+  )
+
+// The header of the frame at `at`: null until all of it is here, or a
+// fault. `buffered` bytes of the message came in earlier frames. The
+// frame is a client's when `masked`, else a server's.
+fn frameHead(
+  b: Bytes
+  at: int
+  max: int
+  buffered: int
+  masked: bool
+) -> FrameHead | WebSocketEvent | null:
+  if b.length() < at.add(2, saturate): return null
+  first = byteAt(b, at)
+  second = byteAt(b, at.add(1, saturate))
+  fin = first >= 128
+  opcode = first % 16
+  if first % 128 >= 16: return wsFault(1002, "no extension was agreed")
+  if masked and second < 128: return wsFault(1002, "a client frame is masked")
+  if not masked and second >= 128: return wsFault(1002, "a server frame is not masked")
+  let length = second % 128
+  let mask_at = at.add(2, saturate)
+  if length == 126:
+    wide = b.u16Be(mask_at) ?: return null
+    now length = int(wide)
+    now mask_at = at.add(4, saturate)
+  elif length == 127:
+    long = b.u64Be(mask_at) ?: return null
+    // A length past 2^63 is past every cap.
+    size = long.to(int, checked) ?: return wsFault(1009, "the message is too large")
+    if size > max: return wsFault(1009, "the message is too large")
+    now length = size
+    now mask_at = at.add(10, saturate)
+  control = opcode >= 8
+  if control and (length > 125 or not fin):
+    return wsFault(1002, "a control frame is short and whole")
+  if not control and buffered.add(length, saturate) > max:
+    return wsFault(1009, "the message is too large")
+  key_size = if masked: 4 else: 0
+  FrameHead(
+    fin: fin
+    opcode: opcode
+    length: length
+    mask_at: mask_at
+    payload_at: mask_at.add(key_size, saturate)
+    masked: masked
+  )
+
+// The frame's payload, unmasked (section 5.3).
+fn unmasked(b: Bytes, head: FrameHead) -> Bytes:
+  if not head.masked:
+    return b.slice(head.payload_at, head.payload_at.add(head.length, saturate)) ?: noBytes()
+  mut out = Bytes.withCapacity(head.length)
+  let i = 0
+  while i < head.length:
+    key = byteAt(b, head.mask_at.add(i % 4, saturate))
+    c = byteAt(b, head.payload_at.add(i, saturate))
+    now out.push(c.bitXor(key).bitAnd(255).to(uint8, wrap))
+    now i = i.add(1, saturate)
+  out
+
+fn controlEvent(op: int, payload: Bytes) -> WebSocketEvent:
+  if op == 9: return wsEvent("ping", "", payload)
+  if op == 10: return wsEvent("pong", "", payload)
+  if op != 8: return wsFault(1002, "an unknown control opcode")
+  if payload.length() == 0:
+    return WebSocketEvent(kind: "close", text: "", data: noBytes(), code: 1005, reason: "")
+  if payload.length() == 1: return wsFault(1002, "a close payload has a code")
+  code = int(payload.u16Be(0) ?: uint16(0))
+  if not isCloseCode(code): return wsFault(1002, "a close code a peer may send")
+  reason = (payload.slice(2, payload.length()) ?: noBytes()).text()
+  if reason is str:
+    return WebSocketEvent(kind: "close", text: "", data: noBytes(), code: code, reason: reason)
+  wsFault(1007, "a close reason is UTF-8")
+
+// A close code an endpoint may send (section 7.4): 1000 to 1003, 1007 to
+// 1011, and 3000 to 4999. 1005 and 1006 only report that none came.
+pub fn isCloseCode(code: int) -> bool:
+  (
+    (code >= 1000 and code <= 1003)
+    or (code >= 1007 and code <= 1011)
+    or (code >= 3000 and code <= 4999)
+  )
+
+// A server frame: FIN set and no mask (section 5.1).
+fn serverFrame(opcode: int, payload: Bytes) -> Bytes:
+  n = payload.length()
+  mut out = Bytes.withCapacity(n.add(10, saturate))
+  now out.push(opcode.add(128, saturate).to(uint8, wrap))
+  if n < 126:
+    now out.push(n.to(uint8, wrap))
+  elif n < 65536:
+    now out.push(uint8(126))
+    now out.pushU16Be(n.to(uint16, wrap))
+  else:
+    now out.push(uint8(127))
+    now out.pushU64Be(n.to(uint64, wrap))
+  now out.append(payload)
+  out
+
+// One text message in one frame.
+pub fn webSocketText(text: str) -> Bytes:
+  serverFrame(1, text.bytes())
+
+// One binary message in one frame.
+pub fn webSocketBinary(data: Bytes) -> Bytes:
+  serverFrame(2, data)
+
+// A ping, whose payload the client echoes in its pong; at most 125 bytes.
+pub fn webSocketPing(data: Bytes) -> Bytes | HttpError:
+  if data.length() > 125: return fail("a ping payload is longer than 125 bytes")
+  serverFrame(9, data)
+
+// The answer to a ping: its payload, at most 125 bytes.
+pub fn webSocketPong(data: Bytes) -> Bytes | HttpError:
+  if data.length() > 125: return fail("a pong payload is longer than 125 bytes")
+  serverFrame(10, data)
+
+// A close frame with `code` and a reason of at most 123 bytes.
+pub fn webSocketClose(code: int, reason: str) -> Bytes | HttpError:
+  if not isCloseCode(code): return fail(f'${code} is not a close code an endpoint may send')
+  said = reason.bytes()
+  if said.length() > 123: return fail("a close reason is longer than 123 bytes")
+  mut payload = Bytes.withCapacity(said.length().add(2, saturate))
+  now payload.pushU16Be(code.to(uint16, wrap))
+  now payload.append(said)
+  serverFrame(8, payload)
+
+// The close frame that answers `event`: for a "close", the client's code
+// echoed (section 5.5.1), with no code for 1005; for a "fault", its code
+// and reason. For any other event, a close with no code.
+pub fn webSocketCloseReply(event: WebSocketEvent) -> Bytes:
+  if event.kind == "fault" or (event.kind == "close" and event.code != 1005):
+    reason = if event.kind == "fault": event.reason else: ""
+    encoded = webSocketClose(event.code, reason)
+    if encoded is Bytes: return encoded
+  serverFrame(8, noBytes())
+
+// `frame`, one whole frame from the writers above, as a client sends it
+// (section 5.3): the mask bit set, `key` after the length, and the payload
+// XORed with it. A client masks every frame, each with a fresh key of 4
+// bytes from a strong source (section 10.3), as `random.bytes(4)` gives:
+// lsc/websocket does. Refused: a key of another length, a frame masked
+// already, and a frame whose length is not its header's.
+pub fn webSocketMask(frame: Bytes, key: Bytes) -> Bytes | HttpError:
+  if key.length() != 4: return fail("a mask key is 4 bytes")
+  second = byteAt(frame, 1)
+  if second < 0: return fail("the frame is shorter than its header")
+  if second >= 128: return fail("the frame is masked already")
+  let head = 2
+  let length = second
+  if second == 126:
+    wide = frame.u16Be(2) ?: return fail("the frame is shorter than its header")
+    now head = 4
+    now length = int(wide)
+  elif second == 127:
+    long = frame.u64Be(2) ?: return fail("the frame is shorter than its header")
+    now head = 10
+    now length = long.to(int, checked) ?: return fail("the frame's length is not its header's")
+  if frame.length().sub(head, saturate) != length:
+    return fail("the frame's length is not its header's")
+  mut out = Bytes.withCapacity(frame.length().add(4, saturate))
+  now out.push(frame.get(0) ?: uint8(0))
+  now out.push(second.add(128, saturate).to(uint8, wrap))
+  if head > 2: now out.append(frame.slice(2, head) ?: noBytes())
+  now out.append(key)
+  let i = 0
+  while i < length:
+    c = byteAt(frame, head.add(i, saturate))
+    m = byteAt(key, i % 4)
+    now out.push(c.bitXor(m).bitAnd(255).to(uint8, wrap))
+    now i = i.add(1, saturate)
+  out

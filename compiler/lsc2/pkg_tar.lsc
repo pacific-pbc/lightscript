@@ -1,0 +1,867 @@
+// A release's deterministic tar, and the commands built on it ("pkg tar
+// v1"): a Bazel build that cannot reach the registry
+// downloads each release a deps.lock pins from a by-hash mirror, as
+// `sha256-<tree hex>.tar`, checks the tar's sha256 against deps.lock's
+// `tar` line, unpacks it and checks the folder's tree hash with `lsc pkg
+// verify`. Any machine rebuilds the tar byte for byte from the tree, so
+// its sha256 is a fixed function of the tree:
+//
+// 1. POSIX ustar (magic `ustar`, NUL, version `00`), uncompressed;
+// 2. one entry per file, in byte order of the paths (the tree hash's
+//    order), named by the tree's path; no folder, link or device entry,
+//    and no pax or GNU header;
+// 3. a path longer than 100 bytes is split at the last `/` that leaves a
+//    name of at most 100 bytes and a prefix of at most 155 (the longest
+//    prefix that fits); a path with no such `/` is refused;
+// 4. every header the same apart from name, size and checksum: mode
+//    0644, uid and gid 0, empty user and group names, mtime 0, type `0`,
+//    device numbers 0, numeric fields in zero-padded octal ending in NUL,
+//    and the checksum as six octal digits, a NUL and a space;
+// 5. each file padded with zeros to a 512-byte block, then exactly two
+//    zero blocks.
+//
+// A change to any rule is a new format, under a new object name, so the
+// objects old locks name never change. tests/registry.rs pins the sha256
+// of a fixed tree's tar (`a_tar_is_deterministic`).
+//
+//   lsc pkg tar <tree-dir> -o <file>     the tar of one tree; prints its sha256
+//   lsc pkg tar <dir> --out <folder>     each release <dir>/deps.lock selects,
+//                                        from the cache, as <folder>/sha256-<tree hex>.tar
+//   lsc pkg verify --tree <hex> <folder> the folder's tree hash against <hex>, offline
+//   lsc pkg mirror <dir> | --release <pkg>@<version> [--registry <reg>]
+//                --to <folder | s3://bucket/prefix> [--check]
+//                                        each selected release's tar into the mirror,
+//                                        never replacing an object; `--check` only reads,
+//                                        and takes an http(s):// or file:// base URL too
+//   lsc pkg fetch <dir>, LSC_PKG_MIRRORS set
+//                                        each release deps.lock lists that the cache
+//                                        lacks, from the first mirror base that serves
+//                                        its checked tar; no registry is read
+import sha256
+
+// `n` zero bytes.
+fn pkgTarZeros(n: int) -> Bytes:
+  mut out = Bytes.withCapacity(n.max(0))
+  let i = 0
+  while i < n:
+    now out.push(0)
+    now i = i.add(1, saturate)
+  out
+
+// `text` in a field of `len` bytes, NUL-padded; null where it does not fit.
+fn pkgTarField(text: str, len: int) -> Bytes | null:
+  raw = text.bytes()
+  if raw.length() > len: return null
+  raw + pkgTarZeros(len - raw.length())
+
+// `n` in octal, zero-padded to `width` digits.
+fn pkgTarOctal(n: int, width: int) -> str:
+  let digits = ""
+  let rest = n.max(0)
+  while rest > 0:
+    now digits = (rest % 8).text() + digits
+    now rest = rest / 8
+  if digits.length() >= width: return digits
+  "0".repeat(width - digits.length()) + digits
+
+// A path in ustar's prefix and name fields: the name alone where it fits
+// in 100 bytes, else split at the last `/` that leaves a name of at most
+// 100 bytes and a prefix of at most 155.
+fn pkgTarSplit(path: str) -> (str, str) | CompileError:
+  if path.bytes().length() <= 100: return ("", path)
+  parts = path.split("/")
+  let i = parts.length() - 1
+  while i > 0:
+    prefix = joinTexts(parts.slice(0, i) ?: [], "/")
+    name = joinTexts(parts.slice(i, parts.length()) ?: [], "/")
+    if prefix.bytes().length() <= 155 and name.bytes().length() <= 100: return (prefix, name)
+    now i = i - 1
+  CompileError(
+    message: f'`${path}` does not fit a tar header (a 100-byte name and a 155-byte prefix): a release in the mirror needs shorter paths'
+  )
+
+// Fields, each NUL-padded to its length, one after another; null where
+// one does not fit.
+fn pkgTarFields(parts: List<(str, int)>) -> Bytes | null:
+  mut out = Bytes.withCapacity(512)
+  for part in parts:
+    (text, len) = part
+    now out.append(pkgTarField(text, len) ?: return null)
+  out
+
+// The 512-byte header of a regular file at `path` of `size` bytes: name,
+// mode, uid, gid, size and mtime; the checksum; then type, link name,
+// magic, version, user and group names, device numbers, prefix and the
+// padding to 512.
+fn pkgTarHeader(path: str, size: int) -> Bytes | CompileError:
+  split = pkgTarSplit(path)!
+  (prefix, name) = split
+  bad = CompileError(message: f'`${path}` does not fit a tar header')
+  head = [
+    (name, 100),
+    ("0000644", 8),
+    ("0000000", 8),
+    ("0000000", 8),
+    (pkgTarOctal(size, 11), 12),
+    ("00000000000", 12)
+  ]
+  tail = [
+    ("0", 1),
+    ("", 100),
+    ("ustar", 6),
+    ("00", 2),
+    ("", 32),
+    ("", 32),
+    ("0000000", 8),
+    ("0000000", 8),
+    (prefix, 155),
+    ("", 12)
+  ]
+  before = pkgTarFields(head) ?: return bad
+  after = pkgTarFields(tail) ?: return bad
+  let sum = 0
+  for c in before + "        ".bytes() + after:
+    now sum = sum.add(int(c), saturate)
+  check = pkgTarFields([(pkgTarOctal(sum, 6), 7), (" ", 1)]) ?: return bad
+  before + check + after
+
+// The tar of `snap` by "pkg tar v1".
+fn pkgTar(snap: PkgSnapshot) -> Bytes | CompileError:
+  files = snap.files.sortedWith(
+    (a, b) => pkgBytesCompare(pkgFilePath(a).bytes(), pkgFilePath(b).bytes())
+  )
+  let total = 1024
+  for file in files:
+    (_, bytes) = file
+    n = bytes.length()
+    now total = total.add(512, saturate).add(n, saturate).add((512 - n % 512) % 512, saturate)
+  mut out = Bytes.withCapacity(total)
+  for file in files:
+    (path, bytes) = file
+    now out.append(pkgTarHeader(path, bytes.length())!)
+    now out.append(bytes)
+    now out.append(pkgTarZeros((512 - bytes.length() % 512) % 512))
+  now out.append(pkgTarZeros(1024))
+  out
+
+// `sha256:<hex>` of `bytes`.
+fn pkgSha256Of(bytes: Bytes) -> str:
+  f'sha256:${sha256.sha256Hex(bytes)}'
+
+// The sha256 of `snap`'s tar, as deps.lock's `tar` line records it.
+fn pkgTarSha(snap: PkgSnapshot) -> str | CompileError:
+  tar = pkgTar(snap)!
+  pkgSha256Of(tar)
+
+// The mirror's name for the tar of tree `tree`: `sha256-<tree hex>.tar`.
+fn pkgTarName(tree: str) -> str | CompileError:
+  f'sha256-${pkgCacheKey(tree)!}.tar'
+
+// The lock entry a deps.lsc row selects: the selected release of its
+// package on its minimum's line; null where the lock has none.
+fn depsRowEntry(row: ManifestDep, lock: PkgLock) -> PkgLocked | null:
+  req = pkgRegistryRequirement(row) ?: return null
+  line = pkgVersionLine(req.req.min)
+  for p in lock.packages:
+    if p.only_requirements or p.name != req.name: continue
+    if pkgSameLine(pkgLockedLine(p), line): return p
+  null
+
+// The entries of `lock` a mirror holds: each selected release.
+fn depsMirrored(lock: PkgLock) -> List<PkgLocked>:
+  mut out: List<PkgLocked> = []
+  for p in lock.packages:
+    if p.only_requirements: continue
+    if p.origin is PkgPathOrigin: continue
+    now out.push(p)
+  out
+
+// The first line of every deps.lock.bzl.
+fn depsBazelHeader() -> str:
+  "# deps.lock.bzl: written by lsc pkg lock from deps.lock; do not edit"
+
+// A Starlark string literal of `text`, which holds no `"` or `\`.
+fn depsStarlarkString(text: str) -> str:
+  "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+// The text of deps.lock.bzl: for each registry row of `rows`, by name,
+// its release's tree hash and its tar's sha256, each in bare hex, and
+// nothing else. The Bazel rule holds the mirror's base URL and fetches
+// `<base>/sha256-<tree hex>.tar`, checked by the tar's sha256; then
+// `lsc pkg verify` checks the unpacked tree.
+//
+// Its entries are the rows, so it serves a lock only where each release
+// deps.lock holds is a row's selected release: a release one of them
+// needs, or a version the selection read and did not select, would have
+// no entry, and a build from it could not get its bytes. Such a lock is
+// refused, naming the release, rather than written as a file that cannot
+// build.
+fn depsBazelText(rows: DepsRows, lock: PkgLock) -> str | CompileError:
+  mut served: List<str> = []
+  for row in rows.rows:
+    if entry := depsRowEntry(row, lock): now served.push(f'${entry.name} ${entry.tree}')
+  for p in lock.packages:
+    if p.origin is PkgPathOrigin: continue
+    if served.contains(f'${p.name} ${p.tree}') and not p.only_requirements: continue
+    if p.only_requirements:
+      return CompileError(
+        message: f'deps.lock.bzl lists the rows of deps.lsc, and deps.lock also holds `${p.name}` ${pkgLockedText(p)}, a version the selection read and did not select, whose requirements a build reads: deps.lock.bzl cannot serve it; lower the row that selects a later `${p.name}` to that version, or remove deps.lock.bzl'
+      )
+    return CompileError(
+      message: f'deps.lock.bzl lists the rows of deps.lsc, and deps.lock also holds `${p.name}` ${pkgLockedText(p)}, which no row selects: a Bazel build from it could not fetch that release; add a row for it to deps.lsc'
+    )
+  mut out: List<str> = [depsBazelHeader(), "\n", "LSC_REGISTRY_DEPS = {\n"]
+  for row in rows.rows.sortedWith((a, b) => a.name.compare(b.name)):
+    entry = (
+      depsRowEntry(row, lock)
+      ?: return CompileError(message: f'deps.lock selects no release for the row `${row.name}`')
+    )
+    tar = (
+      entry.tar
+      ?: return CompileError(message: f'deps.lock has no `tar` line for `${entry.name}`')
+    )
+    now out.push(f'    ${depsStarlarkString(row.name)}: {\n')
+    // allow: hand-json: Starlark for deps.lock.bzl, not JSON
+    now out.push(f'        "tree": ${depsStarlarkString(pkgCacheKey(entry.tree)!)},\n')
+    // allow: hand-json: Starlark for deps.lock.bzl, not JSON
+    now out.push(f'        "sha256": ${depsStarlarkString(tar.slice(7, tar.length()) ?: "")},\n')
+    now out.push("    },\n")
+  now out.push("}\n")
+  joinTexts(out, "")
+
+// The deps.lock in `dir`, parsed, or an error that names the fix.
+fn depsLockAt[fs.read](dir: str) -> PkgLock | CompileError:
+  root = shownPath(dir)
+  file = under(dir, "deps.lock")
+  read <= fs.readTextStrict(file)
+  if read is IoError:
+    return CompileError(message: f'${shownPath(file)} does not exist: ${depsLockFix(root)}')
+  parsed = depsLockParse(read)
+  if parsed is CompileError: return CompileError(message: f'${root}: ${parsed.message}')
+  parsed
+
+// `lsc pkg tar <tree-dir> -o <file>`: the tar of the tree in `dir`, read
+// under the package rules (`pkgSnapshot`), written through a rename; its
+// sha256 on standard output.
+fn pkgTarTreeTool[fs.read, fs.write, log, random](dir: str, file: str) -> int in 0..255 | null:
+  snap <= pkgSnapshot(dir)
+  if snap is CompileError: return await pkgFailed(f'${dir}: ${snap.message}')
+  tar = pkgTar(snap)
+  if tar is CompileError: return await pkgFailed(tar.message)
+  written <= pkgWriteAtomic(file, tar)
+  if written is CompileError: return await pkgFailed(f'cannot write ${file}: ${written.message}')
+  _ <= log.out(pkgSha256Of(tar))
+  null
+
+// One selected release of a deps.lock, read from the cache and checked,
+// with its tar and the tar's sha256, which must be the lock's `tar` line
+// where it has one.
+struct DepsTar:
+  entry: PkgLocked
+  name: str
+  tar: Bytes
+  sha: str
+
+// The tar of each release `dir`'s deps.lock selects, from the cache.
+fn depsTars[env, fs.read](dir: str) -> List<DepsTar> | CompileError:
+  root = shownPath(dir)
+  lock <= depsLockAt(dir)!
+  cache = pkgCacheDir()!
+  mut out: List<DepsTar> = []
+  for entry in depsMirrored(lock):
+    snap <= pkgReadCached(cache, entry.tree)
+    if snap is CompileError:
+      return CompileError(
+        message: snap.message.replace("`lsc pkg fetch`", f'`lsc pkg fetch ${root}`')
+      )
+    tar = pkgTar(snap)!
+    sha = pkgSha256Of(tar)
+    if want := entry.tar:
+      if sha != want:
+        return CompileError(
+          message: f'`${entry.name}` ${pkgLockedText(entry)}: its tar has sha256 ${sha}, but deps.lock records ${want}: this lsc writes another tar format than the lsc that wrote the lock'
+        )
+    now out.push(DepsTar(entry: entry, name: pkgTarName(entry.tree)!, tar: tar, sha: sha))
+  out
+
+// A locked entry's version as text, or `path`.
+fn pkgLockedText(entry: PkgLocked) -> str:
+  version = pkgLockedVersion(entry) ?: return "path"
+  pkgVersionText(version)
+
+// `lsc pkg verify --tree <hex> <folder>`: the folder's tree hash, read
+// under the package rules (`pkgSnapshot`), against `tree`, bare hex or
+// `sha256:<hex>`, offline: no lock, cache or registry is read. A Bazel
+// rule runs it on each release it unpacks, with the tree deps.lock.bzl
+// gives.
+fn pkgVerifyTool[fs.read, log](tree: str, folder: str) -> int in 0..255 | null:
+  want = if tree.startsWith("sha256:"): tree else: f'sha256:${tree}'
+  if not pkgIsSha256(want):
+    return await pkgFailed(f'`--tree ${tree}` is not a tree hash: give 64 lowercase hex digits')
+  snap <= pkgSnapshot(folder)
+  if snap is CompileError: return await pkgFailed(f'${folder}: ${snap.message}')
+  if snap.hash != want:
+    return await pkgFailed(
+      f'`${folder}` has tree hash ${snap.hash}, but the lock records ${want}: its files are not the locked release'
+    )
+  _ <= log.out(f'${folder} ${want} ok')
+  null
+
+// The `aws` CLI with `args`, with this process's environment, so its
+// profile is whichever the environment names.
+fn pkgAws[env, proc](args: List<str>) -> ProcessOutput | CompileError:
+  out <= proc.output("aws", args: args, inherit: true, timeout_ms: pkg_curl_ms, max_bytes: 1048576)
+  if out is IoError: return CompileError(message: pkgCannotRun("aws", out))
+  out
+
+// Whether `aws s3 cp`'s words say the object does not exist.
+// S3 answers a missing key with a 404 to `aws s3 cp`'s HeadObject; a
+// missing bucket answers the same, so `pkgMirrorTool` checks the bucket
+// first (`pkgAwsBucket`).
+fn pkgAwsMissing(said: str) -> bool:
+  said.contains("(404)") and said.contains("HeadObject")
+
+// An error unless the bucket of `to`, `s3://<bucket>/<prefix>`, exists and
+// answers this environment's profile, so a misspelled bucket is named
+// rather than read as a mirror missing every object. It lists at most one
+// key under `<prefix>/`, not HeadBucket: S3 answers HeadBucket only for an
+// s3:ListBucket grant with no prefix condition, and a mirror key may be
+// granted ListBucket on its prefix alone (pkg-mirror-fill-r1's 403, Nov
+// 29). A missing bucket still fails, with NoSuchBucket.
+fn pkgAwsBucket[env, proc](to: str) -> null | CompileError:
+  rest = to.stripPrefix("s3://") ?: to
+  bucket = rest.split("/").get(0) ?: ""
+  if bucket == "":
+    return CompileError(message: f'`${to}` names no bucket: write `s3://<bucket>/<prefix>`')
+  under = rest.stripPrefix(bucket + "/") ?: ""
+  prefix = under.stripSuffix("/") ?: under
+  mut args = ["s3api", "list-objects-v2", "--bucket", bucket, "--max-keys", "1"]
+  if prefix != "":
+    now args.push("--prefix")
+    now args.push(prefix + "/")
+  out <= pkgAws(args)
+  if out is CompileError: return out
+  if out.status != 0:
+    return CompileError(
+      message: f'the bucket `${bucket}` of `${to}` cannot be read: ${pkgTrimmedText(out.stderr)}'
+    )
+  null
+
+// The bytes of mirror object `name` at `to`, or null where it is not
+// there: a folder, an `s3://` location (through `aws s3 cp`), or an
+// `http://`, `https://` or `file://` base URL (through curl). Any other
+// failure is an error: an outage must never read as "missing".
+fn pkgMirrorRead[clock, env, fs.read, fs.write, log, proc](
+  to: str
+  name: str
+  scratch: str
+) -> Bytes | null | CompileError:
+  local = under(scratch, name)
+  if to.startsWith("s3://"):
+    out <= pkgAws(["s3", "cp", "--only-show-errors", f'${to}/${name}', local])
+    if out is CompileError: return out
+    if out.status != 0:
+      said = pkgTrimmedText(out.stderr)
+      if pkgAwsMissing(said): return null
+      return CompileError(message: f'cannot read `${to}/${name}`: ${said}')
+    bytes <= fs.readBytes(local)
+    if bytes is IoError: return CompileError(message: f'cannot read `${local}`: ${bytes.message}')
+    _ <= fs.remove(local)
+    return bytes
+  web = to.startsWith("http://") or to.startsWith("https://") or to.startsWith("file://")
+  if web:
+    url = f'${to}/${name}'
+    args = [
+      "--silent"
+      "--show-error"
+      "--location"
+      "--proto"
+      "=http,https,file"
+      "--max-filesize"
+      pkg_mirror_max.text()
+      "--write-out"
+      "%{http_code}"
+      "--output"
+      local
+      "--"
+      url
+    ]
+    out <= pkgCurl(url, args, 1048576, 0)
+    if out is CompileError: return out
+    if url.startsWith("file://") and out.status == 37: return null
+    if out.status != 0:
+      return CompileError(message: f'cannot read `${url}`: ${pkgTrimmedText(out.stderr)}')
+    code = pkgTrimmedText(out.stdout)
+    if code == "404": return null
+    if code != "000" and code != "200":
+      return CompileError(message: f'cannot read `${url}`: the server answered HTTP ${code}')
+    bytes <= fs.readBytes(local)
+    if bytes is IoError: return CompileError(message: f'cannot read `${local}`: ${bytes.message}')
+    _ <= fs.remove(local)
+    return bytes
+  path = under(to, name)
+  bytes <= fs.readBytes(path)
+  if bytes is IoError:
+    missing <= missingFile(path, bytes)
+    if missing: return null
+    reason <= pkgOsReason(path, bytes)
+    return CompileError(message: f'cannot read `${path}`: ${reason}')
+  bytes
+
+// The largest tar the mirror's `http://`, `https://` and `file://` reads
+// take, 1 GiB, so a
+// wrong or broken server cannot fill the disk: a larger object fails the
+// read with curl's error.
+const pkg_mirror_max = 1073741824
+
+// Writes one tar to mirror `to`, a folder or an `s3://` location, where
+// no object of its name is there; then reads it back and checks its
+// sha256. An object already there is checked, never replaced. No tag or
+// metadata is written: the bucket's lifecycle rule expires objects
+// tagged `use=lsc-prebuilt`, which a mirror object must never carry.
+// Returns whether it wrote.
+fn pkgMirrorPut[clock, env, fs.read, fs.write, log, proc, random](
+  to: str
+  one: DepsTar
+  scratch: str
+) -> bool | CompileError:
+  there <= pkgMirrorRead(to, one.name, scratch)
+  if there is CompileError: return there
+  if there is Bytes:
+    pkgMirrorSame(to, one, there)!
+    return false
+  if to.startsWith("s3://"):
+    local = under(scratch, f'put-${one.name}')
+    wrote <= fs.writeBytes(local, one.tar)
+    if wrote is IoError: return CompileError(message: f'cannot write `${local}`: ${wrote.message}')
+    out <= pkgAws(["s3", "cp", "--only-show-errors", local, f'${to}/${one.name}'])
+    if out is CompileError: return out
+    _ <= fs.remove(local)
+    if out.status != 0:
+      return CompileError(
+        message: f'cannot write `${to}/${one.name}`: ${pkgTrimmedText(out.stderr)}'
+      )
+  else:
+    written <= pkgWriteAtomic(under(to, one.name), one.tar)
+    if written is CompileError: return written
+  back <= pkgMirrorRead(to, one.name, scratch)
+  if back is CompileError: return back
+  read = (
+    back
+    ?: return CompileError(message: f'`${to}/${one.name}` is not there after it was written')
+  )
+  pkgMirrorSame(to, one, read)!
+  true
+
+// An error where the mirror's bytes for `one` are not its tar.
+fn pkgMirrorSame(to: str, one: DepsTar, bytes: Bytes) -> null | CompileError:
+  got = pkgSha256Of(bytes)
+  if got == one.sha: return null
+  CompileError(
+    message: f'`${to}/${one.name}` (${one.entry.name} ${pkgLockedText(one.entry)}) has sha256 ${got}, but its tar has ${one.sha}: the mirror holds other bytes; it is never overwritten, so remove that object by hand once you know why'
+  )
+
+// `lsc pkg mirror <dir> --to <dest> [--check]`: each release `dir`'s
+// deps.lock selects, as its tar, into the mirror; with `--check`, only
+// read, and list each one missing or wrong.
+fn pkgMirrorTool[clock, env, fs.read, fs.write, log, proc, random](
+  dir: str
+  to_flag: str | null
+  check: bool
+) -> int in 0..255 | null:
+  given = (
+    to_flag
+    ?: return await pkgFailed(
+      "`lsc pkg mirror` needs `--to <folder or s3://bucket/prefix>`, or with `--check` also an `http://`, `https://` or `file://` base URL"
+    )
+  )
+  to = pkgTrimSlashes(given)
+  web = to.startsWith("http://") or to.startsWith("https://") or to.startsWith("file://")
+  if web and not check:
+    return await pkgFailed(
+      f'`${to}` is read-only here: `lsc pkg mirror` writes to a folder or an `s3://` location'
+    )
+  tars <= depsTars(dir)
+  if tars is CompileError: return await pkgFailed(tars.message)
+  if to.startsWith("s3://"):
+    bucket <= pkgAwsBucket(to)
+    if bucket is CompileError: return await pkgFailed(bucket.message)
+  scratch <= pkgScratch("lsc-mirror")
+  if scratch is CompileError: return await pkgFailed(scratch.message)
+  done <= pkgMirrorAll(to, tars, check, scratch)
+  await pkgScratchDone(scratch)
+  done
+
+fn pkgMirrorAll[clock, env, fs.read, fs.write, log, proc, random](
+  to: str
+  tars: List<DepsTar>
+  check: bool
+  scratch: str
+) -> int in 0..255 | null:
+  let missing = 0
+  for one in tars:
+    what = f'${one.entry.name} ${pkgLockedText(one.entry)}'
+    if check:
+      there <= pkgMirrorRead(to, one.name, scratch)
+      if there is CompileError: return await pkgFailed(there.message)
+      if there is null:
+        _ <= log.out(f'missing ${what} ${to}/${one.name}')
+        now missing = missing + 1
+        continue
+      same = pkgMirrorSame(to, one, there)
+      if same is CompileError:
+        _ <= log.err(errorLine(same.message))
+        now missing = missing + 1
+        continue
+      _ <= log.out(f'ok ${what} ${to}/${one.name}')
+      continue
+    put <= pkgMirrorPut(to, one, scratch)
+    if put is CompileError: return await pkgFailed(put.message)
+    word = if put: "wrote" else: "present"
+    _ <= log.out(f'${word} ${what} ${to}/${one.name} ${one.sha}')
+  if missing > 0:
+    return await pkgFailed(
+      f'${missing} of ${tars.length()} locked releases are not in the mirror `${to}`: fill it with `lsc pkg mirror <dir> --to <s3 location>` on a host that can reach the registry and write the mirror'
+    )
+  null
+
+// `lsc pkg mirror --release <pkg>@<version> [--registry <reg>] --to
+// <dest> [--check]`: one published release and the releases it needs,
+// as a one-row deps.lsc in a scratch folder locks them (`depsLock`:
+// resolved from the registry's log, fetched into the cache and checked),
+// into the mirror. The registry is `--registry`, else the one lsc pins.
+// For a publish job, and for filling the mirror with releases no
+// checked-in lock names yet.
+fn pkgMirrorReleaseTool[clock, env, fs.read, fs.write, log, proc, random](
+  release: str
+  registry: str | null
+  to: str | null
+  check: bool
+) -> int in 0..255 | null:
+  at = (
+    release.lastIndexOf("@")
+    ?: return await pkgFailed(f'`--release ${release}` is not `<owner/name>@<version>`')
+  )
+  pkg = release.slice(0, at) ?: ""
+  version = release.slice(at.add(1, saturate), release.length()) ?: ""
+  parsed = pkgVersionParse(version)
+  if parsed is CompileError: return await pkgFailed(f'`--release ${release}`: ${parsed.message}')
+  if pkg == "" or not pkg.contains("/") or pkg.contains("\"") or pkg.contains("\\"):
+    return await pkgFailed(f'`--release ${release}` is not `<owner/name>@<version>`')
+  let rows = ""
+  if reg := registry:
+    let where = reg
+    if not (reg.contains("://") or reg.startsWith("/")):
+      cwd = env.cwd()
+      if cwd is str: now where = under(cwd, reg)
+    if where.contains("\"") or where.contains("\\"):
+      return await pkgFailed(f'`--registry ${reg}` has a quote or a backslash')
+    now rows = f'  Registry(at: "${where}")\n'
+  scratch <= pkgScratch("lsc-mirror-release")
+  if scratch is CompileError: return await pkgFailed(scratch.message)
+  text = f'[\n${rows}  Dep(name: "release", pkg: "${pkg}", version: "${pkgVersionText(parsed)}")\n]\n'
+  wrote <= fs.writeText(under(scratch, "deps.lsc"), text)
+  if wrote is IoError:
+    await pkgScratchDone(scratch)
+    return await pkgFailed(f'cannot write `${scratch}/deps.lsc`: ${wrote.message}')
+  locked <= depsLock(scratch, false)
+  if locked is CompileError:
+    await pkgScratchDone(scratch)
+    return await pkgFailed(f'`${release}`: ${locked.message}')
+  if locked is Diagnostic:
+    await pkgScratchDone(scratch)
+    return await pkgFailed(f'`${release}`: ${locked.message}')
+  done <= pkgMirrorTool(scratch, to, check)
+  await pkgScratchDone(scratch)
+  done
+
+// `lsc pkg tar <dir> --out <folder>`: each release `dir`'s deps.lock
+// selects, as `<folder>/sha256-<tree hex>.tar`: a local mirror, for a
+// machine that reaches the registry and not the mirror.
+fn pkgTarDepsTool[clock, env, fs.read, fs.write, log, proc, random](
+  dir: str
+  folder: str
+) -> int in 0..255 | null:
+  done <= pkgMirrorTool(dir, folder, false)
+  done
+
+// The mirror base URLs in `LSC_PKG_MIRRORS`, comma-separated, in the
+// order they are tried, with spaces and trailing slashes trimmed; null
+// where it is unset. Set but naming no base (empty, or only commas and
+// spaces) is an error naming the variable, so a mistyped CI setting shows
+// as a mirror error, not a silent fall back to the registry. It is the variable the mirror's Bazel
+// rule reads (`--repo_env`), set on the host, never in a lock or a
+// deps.lsc. Only `http://`, `https://` and `file://` bases: a build host
+// holds no AWS key, so an `s3://` base is refused, as is a bare folder,
+// which `file://` spells.
+fn pkgMirrorBases[env]() -> List<str> | null | CompileError:
+  raw = env.getRaw("LSC_PKG_MIRRORS")?.textLossy() ?: return null
+  mut out: List<str> = []
+  for part in raw.split(","):
+    base = pkgTrimSlashes(part.trim())
+    if base == "": continue
+    web = base.startsWith("http://") or base.startsWith("https://") or base.startsWith("file://")
+    if not web:
+      return CompileError(
+        message: f'LSC_PKG_MIRRORS names `${base}`, which is not an `http://`, `https://` or `file://` base URL: give each mirror as one, comma-separated, such as `https://mirror.example/pkg-mirror`'
+      )
+    now out.push(base)
+  if out.length() == 0:
+    return CompileError(
+      message: "LSC_PKG_MIRRORS is set but names no mirror base URL: give one or more `http://`, `https://` or `file://` bases, comma-separated, or unset it to fetch from the registry"
+    )
+  out
+
+// Whether all 512 bytes of tar block `block` are zero: the end of a tar.
+fn pkgTarZeroBlock(block: Bytes) -> bool:
+  for b in block:
+    if int(b) != 0: return false
+  true
+
+// The NUL-padded text field `field` of `len` bytes at `at` in tar header
+// `head`, up to its first NUL; an error where a byte other than NUL follows
+// that NUL (a NUL inside the text) or it is not UTF-8.
+fn pkgTarTextAt(head: Bytes, at: int, len: int, field: str) -> str | CompileError:
+  limit = at.add(len, saturate)
+  let end = at
+  while end < limit and byteAt(head, end) != 0:
+    now end = end.add(1, saturate)
+  let rest = end
+  while rest < limit:
+    if byteAt(head, rest) != 0:
+      return CompileError(message: f'its tar header\'s ${field} field holds a NUL inside its text')
+    now rest = rest.add(1, saturate)
+  piece = (
+    head.slice(at, end)
+    ?: return CompileError(message: f'its tar header\'s ${field} field does not read')
+  )
+  text = piece.text()
+  if text is Utf8Error:
+    return CompileError(message: f'its tar header\'s ${field} field is not UTF-8')
+  text
+
+// The octal number field `field` of `len` bytes at `at` in tar header
+// `head`: octal digits, then only NULs and spaces to the field's end; an
+// error where it holds no digit, a byte that is not an octal digit before
+// that end, a digit after it, or a number no `int` holds.
+fn pkgTarOctalAt(head: Bytes, at: int, len: int, field: str) -> int | CompileError:
+  bad = CompileError(message: f'its tar header\'s ${field} field is not an octal number')
+  limit = at.add(len, saturate)
+  let i = at
+  let n = 0
+  let digits = 0
+  let ended = false
+  while i < limit:
+    c = byteAt(head, i)
+    if c == 0 or c == 32:
+      now ended = true
+    elif ended or c < 48 or c > 55:
+      return bad
+    else:
+      eights = n.mul(8, checked) ?: return bad
+      now n = eights.add(c - 48, checked) ?: return bad
+      now digits = digits.add(1, saturate)
+    now i = i.add(1, saturate)
+  if digits == 0: return bad
+  n
+
+// Why a tar entry's path is not one a package may hold, or null: empty,
+// absolute, with a backslash, or with an empty, `.` or `..` segment. The
+// tree hash refuses such paths as well (`pkgHashFiles`); the reader
+// refuses them first, so no later step depends on that.
+fn pkgTarPathProblem(path: str) -> str | null:
+  if path == "": return "is empty"
+  if path.startsWith("/"): return "is absolute"
+  if path.contains("\\"): return "holds a backslash"
+  for part in path.split("/"):
+    if part == "": return "has an empty segment"
+    if part == "." or part == "..": return "has a `.` or `..` segment"
+  null
+
+// The word for tar entry type `kind`, which the reader refuses: every
+// type but a regular file. "pkg tar v1" writes no folder, so a folder
+// entry is refused too.
+fn pkgTarKindWord(kind: int) -> str:
+  if kind == 49: return "a hard link"
+  if kind == 50: return "a symbolic link"
+  if kind == 53: return "a folder"
+  f'of tar type ${kind}'
+
+// The files of `bytes` read as a tar, in its order, each path as its
+// prefix and name fields give it; an error where it is not a tar "pkg tar
+// v1" could have written: an entry that is not a regular file (a link,
+// a hard link, a folder or any other type), a text field with a NUL
+// inside it or not UTF-8, a numeric field (mode, owner, group, size, time
+// or checksum) that is not octal, a path that is empty, absolute, holds a
+// backslash or an empty, `.` or `..` segment, paths out of byte order or
+// repeated, or bytes that run out before the zero block that ends it.
+// The values of the fields "pkg tar v1" fixes (mode, owner, times) are not
+// compared here: the caller writes the tar of the files again and compares
+// its sha256 (`pkgMirrorUnpack`), so only the canonical tar of a tree
+// passes. The caller runs it only on bytes whose sha256 is the lock's.
+fn pkgUntar(bytes: Bytes) -> List<(str, Bytes)> | CompileError:
+  mut files: List<(str, Bytes)> = []
+  let last: Bytes | null = null
+  let at = 0
+  while at.add(512, saturate) <= bytes.length():
+    head = (
+      bytes.slice(at, at.add(512, saturate))
+      ?: return CompileError(message: "its tar does not read")
+    )
+    if pkgTarZeroBlock(head): return files
+    name = pkgTarTextAt(head, 0, 100, "name")!
+    for field in [
+      ("mode", 100, 8),
+      ("owner", 108, 8),
+      ("group", 116, 8),
+      ("time", 136, 12),
+      ("checksum", 148, 8)
+    ]:
+      (word, off, len) = field
+      read = pkgTarOctalAt(head, off, len, word)
+      if read is CompileError: return read
+    size = pkgTarOctalAt(head, 124, 12, "size")!
+    prefix = pkgTarTextAt(head, 345, 155, "prefix")!
+    path = if prefix == "": name else: prefix + "/" + name
+    kind = byteAt(head, 156)
+    if kind != 48 and kind != 0:
+      return CompileError(
+        message: f'its tar entry `${path}` is ${pkgTarKindWord(kind)}: a release holds only regular files'
+      )
+    if problem := pkgTarPathProblem(path):
+      return CompileError(message: f'its tar entry `${path}` ${problem}')
+    if previous := last:
+      if pkgBytesCompare(previous, path.bytes()) >= 0:
+        return CompileError(message: f'its tar entry `${path}` is out of byte order or repeated')
+    start = at.add(512, saturate)
+    if size > bytes.length().sub(start, saturate):
+      return CompileError(message: f'its tar entry `${path}` runs past the end of the tar')
+    end = start.add(size, saturate)
+    content = (
+      bytes.slice(start, end)
+      ?: return CompileError(message: f'its tar entry `${path}` does not read')
+    )
+    now files.push((path, content))
+    now last = path.bytes()
+    now at = end.add((512 - size % 512) % 512, saturate)
+  CompileError(message: "its tar ends before the zero block that ends a tar")
+
+// The release `entry` names, from mirror bytes `bytes`, checked: their
+// sha256 must be deps.lock's `tar` line, they must read as a tar whose
+// files hash to deps.lock's `tree` line, and writing those files' tar
+// again must give the same sha256. Every check runs in memory, before
+// anything is written. The error says what the bytes are, for a line of
+// the miss message that names their URL.
+fn pkgMirrorUnpack(bytes: Bytes, entry: PkgLocked) -> PkgSnapshot | CompileError:
+  want = entry.tar ?: return CompileError(message: "deps.lock has no `tar` line for it")
+  got = pkgSha256Of(bytes)
+  if got != want: return CompileError(message: f'has sha256 ${got}, but deps.lock records ${want}')
+  // Only bytes the lock pins reach the tar reader.
+  files = pkgUntar(bytes)
+  if files is CompileError:
+    return CompileError(message: f'has the sha256 deps.lock records, but ${files.message}')
+  sorted = files.sortedWith((a, b) => pkgFilePath(a).compare(pkgFilePath(b)))
+  hash = pkgHashFiles(sorted)
+  if hash is CompileError:
+    return CompileError(message: f'has the sha256 deps.lock records, but ${hash.message}')
+  if hash != entry.tree:
+    return CompileError(
+      message: f'has the sha256 deps.lock records, but its files have tree hash ${hash}, not the ${entry.tree} deps.lock records: the lock\'s `tar` and `tree` lines disagree'
+    )
+  snap = PkgSnapshot(files: sorted, hash: hash)
+  again = pkgTarSha(snap)
+  if again is CompileError:
+    return CompileError(message: f'has the sha256 deps.lock records, but ${again.message}')
+  if again != want:
+    return CompileError(
+      message: f'has the sha256 deps.lock records, but is not the pkg tar v1 tar of its own files, which has ${again}'
+    )
+  snap
+
+// The error for a deps.lock entry a mirror fetch cannot check: one with
+// no `tar` line, from an lsc before lsc wrote them,
+// or one locked only for its requirements, which never has one.
+fn depsMirrorUnchecked(root: str, entry: PkgLocked) -> CompileError:
+  what = f'`${entry.name}` ${pkgLockedText(entry)}'
+  if entry.only_requirements:
+    return CompileError(
+      message: f'${root}/deps.lock holds ${what}, a version the selection read and did not select, which has no `tar` line, so LSC_PKG_MIRRORS cannot fetch it checked: lower the row that selects a later `${entry.name}` to that version, then run `lsc pkg lock ${root}` on a host that reaches the registry'
+    )
+  CompileError(
+    message: f'${root}/deps.lock has no `tar` line for ${what}, so LSC_PKG_MIRRORS cannot fetch it checked, and lsc fetches nothing unchecked: run `lsc pkg lock ${root}` with an lsc that writes `tar` lines on a host that reaches the registry, and commit deps.lock'
+  )
+
+// `lsc pkg fetch <dir>` with LSC_PKG_MIRRORS set: each release `lock`
+// lists that `cache` lacks, from the first base in `bases` that serves
+// its tar, `<base>/sha256-<tree hex>.tar`, checked by `pkgMirrorUnpack`,
+// then written to the cache. A release already in the cache is not
+// fetched. No registry is read: only `lsc pkg lock` reaches the registry.
+// An entry that needs a fetch and has no `tar` line fails the whole
+// fetch before any download.
+fn depsFetchMirrored[clock, env, fs.read, fs.write, log, proc, random](
+  dir: str
+  lock: PkgLock
+  cache: str
+  bases: List<str>
+) -> null | CompileError:
+  root = shownPath(dir)
+  mut wanted: List<PkgLocked> = []
+  for entry in lock.packages:
+    if entry.origin is PkgPathOrigin: continue
+    target = pkgPathJoin(cache, pkgCacheKey(entry.tree)!)
+    there <= pkgExists(target)
+    if there: continue
+    if entry.only_requirements or entry.tar is null: return depsMirrorUnchecked(root, entry)
+    now wanted.push(entry)
+  if wanted.length() == 0: return null
+  scratch <= pkgScratch("lsc-mirror-fetch")
+  if scratch is CompileError: return scratch
+  for entry in wanted:
+    got <= depsMirrorFetchOne(root, entry, cache, bases, scratch)
+    if got is CompileError:
+      await pkgScratchDone(scratch)
+      return got
+  await pkgScratchDone(scratch)
+  null
+
+// One release from the mirrors into the cache: each base in order, until
+// one serves bytes `pkgMirrorUnpack` accepts. A base that lacks it, fails
+// or serves other bytes is passed over; a miss on every base names each
+// URL tried and what it gave, as the mirror's Bazel rule does.
+fn depsMirrorFetchOne[clock, env, fs.read, fs.write, log, proc, random](
+  root: str
+  entry: PkgLocked
+  cache: str
+  bases: List<str>
+  scratch: str
+) -> null | CompileError:
+  name = pkgTarName(entry.tree)!
+  what = f'`${entry.name}` ${pkgLockedText(entry)}'
+  mut tried: List<str> = []
+  for base in bases:
+    url = f'${base}/${name}'
+    read <= pkgMirrorRead(base, name, scratch)
+    if read is CompileError:
+      now tried.push(f'  ${url}: ${read.message}')
+      continue
+    if read is null:
+      now tried.push(f'  ${url}: not there')
+      continue
+    snap = pkgMirrorUnpack(read, entry)
+    if snap is CompileError:
+      now tried.push(f'  ${url}: ${snap.message}')
+      continue
+    written <= pkgWriteAtomically(snap, pkgPathJoin(cache, pkgCacheKey(entry.tree)!))
+    if written is CompileError: return written
+    _ <= log.out(f'fetched ${entry.name} ${pkgLockedText(entry)} ${url}')
+    return null
+  mut lines: List<str> = [
+    f'Could not get registry package ${what} (tree ${entry.tree}) from the by-hash mirror, from:'
+  ]
+  for line in tried:
+    now lines.push(line)
+  now lines.push(f'  tar ${entry.tar ?: ""} (${root}/deps.lock)')
+  now lines.push(
+    f'LSC_PKG_MIRRORS names these bases, and lsc reads no registry while it is set. Each line above gives the reason: the mirror lacks the release (`lsc pkg mirror ${root} --check --to <base>` lists what it lacks, and `lsc pkg mirror ${root} --to <s3 location>` fills it on a host that reaches the registry), the mirror is unreachable from this host, or it serves other bytes.'
+  )
+  CompileError(message: joinTexts(lines, "\n"))

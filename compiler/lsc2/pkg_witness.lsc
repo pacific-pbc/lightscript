@@ -1,0 +1,323 @@
+// P5a: witnesses: a client's check of cosignatures and
+// `lsc pkg witness-status`, and a witness's `cosign`, `lsc pkg witness`.
+//
+// A witness cosigns a registry log's checkpoint after it checks that the checkpoint extends the
+// last one it cosigned, so a log cannot show two histories to two clients without a signed proof of
+// it. A cosignature is a statement of its own kind, signed in the namespace `lightscript-witness`,
+// with the witness's time in it, so an old cosignature cannot freeze a client on an old history:
+//
+//   lightscript-cosignature v1
+//   witness SHA256:...
+//   time 1790000000
+//   <the checkpoint's three lines>
+//
+//   <the armored SSHSIG>
+import sha256
+
+// The namespace of a cosignature's signature (`witness::NAMESPACE`).
+fn pkgWitnessNamespace() -> str:
+  "lightscript-witness"
+
+// How far in the future a cosignature's time may be, for clock skew, in
+// seconds (`witness::MAX_SKEW`).
+fn pkgWitnessMaxSkew() -> uint64:
+  300
+
+// A cosignature, as a client reads it.
+struct PkgCosignature:
+  // The witness key's `ssh-keygen -l` fingerprint.
+  witness: str
+  // The Unix time the witness signed.
+  time: uint64
+  checkpoint: PkgCheckpoint
+  sig: str
+
+// The text a witness signs.
+fn pkgWitnessStatement(witness: str, time: uint64, checkpoint: PkgCheckpoint) -> str:
+  f'lightscript-cosignature v1\nwitness ${witness}\ntime ${time}\n${pkgCheckpointText(checkpoint)}'
+
+// Where a registry serves a witness's cosignature: `log/witness/<name>`,
+// the name from the witness key's
+// fingerprint, safe as a file name.
+fn pkgWitnessFileName(fingerprint: str) -> str:
+  sha256.sha256Hex(fingerprint.bytes()).slice(0, 32) ?: ""
+
+// Parses a cosignature file.
+fn pkgWitnessParse(text: str) -> PkgCosignature | CompileError:
+  pair = text.cut("\n\n") ?: return CompileError(message: "a cosignature has no signature")
+  (body, sig) = pair
+  lines = body.lines()
+  if (lines.get(0) ?: "\n") != "lightscript-cosignature v1":
+    return CompileError(message: "a cosignature starts with `lightscript-cosignature v1`")
+  witness = (
+    (lines.get(1) ?: "").stripPrefix("witness ")
+    ?: return CompileError(message: "a cosignature needs `witness`")
+  )
+  time_text = (
+    (lines.get(2) ?: "").stripPrefix("time ")
+    ?: return CompileError(message: "a cosignature needs a `time`")
+  )
+  time = pkgParseUnsigned(time_text) ?: return CompileError(message: "a cosignature needs a `time`")
+  rest = lines.slice(3, lines.length()) ?: []
+  checkpoint = pkgCheckpointParse(joinTexts(rest, "\n") + "\n")!
+  c = PkgCosignature(witness: witness, time: time, checkpoint: checkpoint, sig: sig)
+  if pkgWitnessStatement(c.witness, c.time, c.checkpoint) + "\n" + c.sig != text:
+    return CompileError(message: "a cosignature is not in its canonical form")
+  c
+
+// Checks a cosignature against the
+// witness key it should be from.
+fn pkgWitnessVerify[env, fs.write, proc, random](
+  c: PkgCosignature
+  witness_key: str
+) -> null | CompileError:
+  fingerprint <= pkgSignFingerprint(witness_key)
+  if fingerprint is CompileError: return fingerprint
+  if fingerprint != c.witness: return CompileError(message: "the cosignature names another witness")
+  statement = pkgWitnessStatement(c.witness, c.time, c.checkpoint)
+  verified <= pkgSignVerify(witness_key, pkgWitnessNamespace(), statement.bytes(), c.sig)
+  verified
+
+// One witness's cosignature of `checkpoint`: found, well formed, by that
+// witness, of exactly this checkpoint, and within `max_age` of `at`, the
+// Unix time now.
+fn pkgWitnessCheckOne[clock, env, fs.read, fs.write, log, proc, random](
+  registry: PkgLocation
+  checkpoint: PkgCheckpoint
+  key: str
+  fp: str
+  max_age: uint64
+  at: uint64
+) -> PkgCosignature | CompileError:
+  rel = f'log/witness/${pkgWitnessFileName(fp)}'
+  read <= pkgLocationReadOptionalMax(registry, rel, 65536)
+  if read is CompileError: return read
+  bytes = read ?: return CompileError(message: "no cosignature")
+  text = bytes.text()
+  if text is Utf8Error: return CompileError(message: "not text")
+  c = pkgWitnessParse(text)!
+  verified <= pkgWitnessVerify(c, key)
+  if verified is CompileError: return verified
+  if not pkgCheckpointEqual(c.checkpoint, checkpoint):
+    return CompileError(
+      message: f'cosigned the log at size ${c.checkpoint.size}, not ${checkpoint.size}'
+    )
+  if c.time > at.add(pkgWitnessMaxSkew(), wrap):
+    // A time in the future would read as fresh for longer than `max_age`.
+    return CompileError(
+      message: f'its cosignature is dated ${c.time.sub(at, wrap)} seconds in the future'
+    )
+  age = at.sub(c.time, saturate)
+  if age > max_age:
+    return CompileError(message: f'its cosignature is ${age} seconds old, more than ${max_age}')
+  c
+
+// What `lsc pkg witness-status` found: one line per witness, and whether
+// all cosigned the log's checkpoint within the maximum age.
+struct PkgWitnessStatus:
+  lines: List<str>
+  ok: bool
+
+// `lsc pkg witness-status` (P5c): one line per witness, and
+// whether all cosigned the log's checkpoint within `max_age`.
+// The operator runs it on a schedule, as the alert for a
+// witness that stopped cosigning. With no witness it is an error, since a check of
+// nothing reads as healthy.
+fn pkgWitnessStatus[clock, env, fs.read, fs.write, log, proc, random](
+  registry: PkgLocation
+  witnesses: List<str>
+  max_age: uint64
+  at: uint64
+) -> PkgWitnessStatus | CompileError:
+  if witnesses.length() == 0:
+    return CompileError(message: "no witness is pinned for this registry: nothing to check")
+  checkpoint <= pkgLogCheckpoint(pkgLogOf(registry))
+  if checkpoint is CompileError: return checkpoint
+  mut lines: List<str> = []
+  let ok = true
+  mut seen: List<str> = []
+  for key in witnesses:
+    fp <= pkgSignFingerprint(key)
+    if fp is CompileError: return fp
+    if seen.contains(fp): continue
+    now seen.push(fp)
+    checked <= pkgWitnessCheckOne(registry, checkpoint, key, fp, max_age, at)
+    if checked is CompileError:
+      now ok = false
+      now lines.push(f'${fp}: STALE: ${checked.message}')
+    else:
+      age = at.sub(checked.time, saturate)
+      now lines.push(f'${fp}: ok, cosigned size ${checked.checkpoint.size} ${age} seconds ago')
+  PkgWitnessStatus(lines: lines, ok: ok)
+
+// The client's check (P5a): at least `quorum` of the pinned
+// witnesses cosigned exactly this checkpoint, within `max_age`
+// seconds of `at`. A publish therefore waits for the quorum:
+// the strict default the reviewers chose.
+fn pkgWitnessCheckQuorum[clock, env, fs.read, fs.write, log, proc, random](
+  registry: PkgLocation
+  checkpoint: PkgCheckpoint
+  witnesses: List<str>
+  quorum: int
+  max_age: uint64
+  at: uint64
+) -> null | CompileError:
+  if quorum == 0: return null
+  let good = 0
+  mut problems: List<str> = []
+  // Each witness counts once, however often it is pinned.
+  mut counted: List<str> = []
+  for key in witnesses:
+    fp <= pkgSignFingerprint(key)
+    if fp is CompileError: return fp
+    if counted.contains(fp): continue
+    now counted.push(fp)
+    checked <= pkgWitnessCheckOne(registry, checkpoint, key, fp, max_age, at)
+    if checked is CompileError:
+      now problems.push(f'${fp}: ${checked.message}')
+    else:
+      now good = good + 1
+  if good >= quorum: return null
+  CompileError(
+    message: f'the registry\'s checkpoint has ${good} of the ${quorum} witness cosignatures it needs: ${joinTexts(problems, "; ")}'
+  )
+
+// `lsc pkg witness`: cosigns the log's current checkpoint. The log key is
+// given pinned, never taken from the log.
+// The checkpoint must extend the last one this witness cosigned, kept in
+// `state`; with no state, only `first` lets it start, so a wiped witness
+// never cosigns a forked history on first use.
+// `at` is the Unix time now. Gives
+// the cosignature file's text.
+fn pkgWitnessCosign[clock, env, fs.read, fs.write, log, proc, random](
+  registry: PkgLocation
+  log_key: str
+  witness_key: str
+  state: str
+  first: bool
+  at: uint64
+) -> str | CompileError:
+  // One run at a time per witness state.
+  if state != "":
+    made <= fs.makeDirs(state)
+    if made is IoError:
+      return CompileError(message: f'cannot create `${state}`: ${pkgWriteReason(made)}')
+  // The registry's write lock, with the holder's pid and start time, so
+  // a lock left by a killed run says so.
+  lock <= pkgWriteLockAt(pkgPathJoin(state, "lock"))
+  if lock is CompileError: return lock
+  text <= pkgWitnessCosignLocked(registry, log_key, witness_key, state, first, at)
+  await pkgWriteLockRelease(lock)
+  text
+
+// `pkgWitnessCosign`'s steps under the witness state's lock.
+fn pkgWitnessCosignLocked[clock, env, fs.read, fs.write, log, proc, random](
+  registry: PkgLocation
+  log_key: str
+  witness_key: str
+  state: str
+  first: bool
+  at: uint64
+) -> str | CompileError:
+  registry_log = pkgLogOf(registry)
+  received <= pkgLogReceivedCheckpoint(registry_log)
+  if received is CompileError: return received
+  (checkpoint, sig, bytes) = received
+  checked <= pkgLogReadChecked(registry_log, checkpoint)
+  if checked is CompileError: return checked
+  (raw, hashes) = checked
+  // The pinned key, followed through the log's rotations (P5b).
+  key <= pkgLogKeyFor(raw, checkpoint.origin, log_key)
+  if key is CompileError: return key
+  verified <= pkgSignVerify(key, pkgSignCheckpoint(), pkgCheckpointText(checkpoint).bytes(), sig)
+  if verified is CompileError:
+    return CompileError(
+      message: f'the log\'s checkpoint is not signed by its pinned log key: ${verified.message}'
+    )
+  this_one = PkgReceived(key: key, bytes: bytes)
+  last <= pkgWitnessLastReceived(state)
+  if last is CompileError: return last
+  if kept := last:
+    (old_checkpoint, old) = kept
+    extended = pkgLogExtends(old_checkpoint, checkpoint, hashes)
+    if extended is CompileError:
+      // Keep both, exactly as received, and refuse (P5c).
+      none: List<Bytes> = []
+      leaves = if checkpoint.size > old_checkpoint.size: hashes else: none
+      path <= pkgWitnessWriteFork(state, PkgForkReport(old: old, new: this_one, leaves: leaves))
+      if path is CompileError: return path
+      return CompileError(
+        message: f'${extended.message}: this witness refuses to cosign; `lsc pkg report-fork ${path}` prints the proof'
+      )
+  elif not first:
+    return CompileError(
+      message: f'`${state}` holds no last checkpoint: pass `--first` only for a new witness, never to recover a lost state'
+    )
+  public <= pkgSignPublicKey(witness_key)
+  if public is CompileError: return public
+  witness <= pkgSignFingerprint(public)
+  if witness is CompileError: return witness
+  text = pkgWitnessStatement(witness, at, checkpoint)
+  cosig <= pkgSignSign(witness_key, pkgWitnessNamespace(), text.bytes())
+  if cosig is CompileError: return cosig
+  // The signed checkpoint as received, then the plain one beside it.
+  kept_this <= pkgForkKeep(pkgPathJoin(state, "received"), this_one)
+  if kept_this is CompileError: return kept_this
+  written <= pkgWriteAtomic(pkgPathJoin(state, "checkpoint"), pkgCheckpointText(checkpoint).bytes())
+  if written is CompileError: return written
+  text + "\n" + cosig
+
+// The last checkpoint this witness cosigned, and how it was received:
+// `<state>/received` (P5c), or the plain `<state>/checkpoint` of an older
+// state, which kept no signature;
+// null for a state with neither.
+fn pkgWitnessLastReceived[fs.read](
+  state: str
+) -> (PkgCheckpoint, PkgReceived) | null | CompileError:
+  kept <= pkgForkLoad(pkgPathJoin(state, "received"))
+  if kept is CompileError: return kept
+  if found := kept: return found
+  path = pkgPathJoin(state, "checkpoint")
+  text <= fs.readTextStrict(path)
+  if text is IoError:
+    missing <= missingFile(path, text)
+    if missing: return null
+    reason <= pkgOsReason(path, text)
+    return CompileError(message: f'cannot read `${path}`: ${reason}')
+  checkpoint = pkgCheckpointParse(text)!
+  (checkpoint, PkgReceived(key: "none", bytes: text.bytes()))
+
+// Writes a fork report as `<state>/fork`, or `fork.2`, `fork.3` and so
+// on: the first report is the evidence, and a later one never replaces it.
+// The same fork seen again reuses its report, and a
+// new one is put in place only if the name is free, so no run can
+// overwrite one. Gives the report's
+// path. The Rust lsc links the new report into place
+// (`hard_link`); lsc2 renames it there without replacing
+// (`noReplace`), which refuses a taken name the same way.
+fn pkgWitnessWriteFork[fs.read, fs.write, random](
+  state: str
+  report: PkgForkReport
+) -> str | CompileError:
+  bytes = pkgForkWrite(report)
+  let n = 1
+  while true:
+    path = if n == 1: pkgPathJoin(state, "fork") else: pkgPathJoin(state, f'fork.${n}')
+    existing <= fs.readBytes(path)
+    if existing is IoError:
+      missing <= missingFile(path, existing)
+      if not missing:
+        reason <= pkgOsReason(path, existing)
+        return CompileError(message: f'cannot read `${path}`: ${reason}')
+      temp = pkgPathJoin(state, "fork.new")
+      written <= pkgWriteAtomic(temp, bytes)
+      if written is CompileError: return written
+      placed <= fs.rename(temp, path, noReplace: true)
+      if placed is null: return path
+      _ <= fs.remove(temp)
+      if ioKindWord(placed) != "exists":
+        return CompileError(message: f'cannot write `${path}`: ${pkgWriteReason(placed)}')
+    elif existing == bytes:
+      return path
+    now n = n.add(1, saturate)
+  ""

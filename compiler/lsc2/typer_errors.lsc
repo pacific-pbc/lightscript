@@ -1,0 +1,1113 @@
+// lsc2's checker: `!`, `?:`, `catch`, walrus and pipes.
+// The split tool moved these items here from typer.lsc, whose head
+// lists the files; `Typer`'s methods became functions of `self: Typer`.
+
+// `value!`: the error members
+// return, the rest is the value.
+fn bubble(mut self: Typer, mut env: Env, id: int) -> Typing | Diagnostic:
+  e = self.nodeAt(id)
+  // `.then!` bubbles the task's result, which may hold no error.
+  on_task = e.kind == "then-bubble"
+  label = if on_task: ".then" else: e.text
+  t = (now self.expr(mut env, self.kid(id, 0), -1))!
+  members = env.members(t.ty)
+  let mut errors: List<Declared> = []
+  mut rest: List<Declared> = []
+  for m in members:
+    if env.isError(m.ty): now errors.push(m) else: now rest.push(m)
+  if errors.length() == 0:
+    if on_task: return t
+    nothing = self.at(id, f'nothing to bubble: `${label}` has no error type')
+    // A `T | null` has nothing for `!` to pass up either: its `null` takes
+    // a value or a way out with `?:`, which `lsc fix` cannot choose. Any
+    // other value cannot fail, and `lsc fix` drops the `!`
+    // (fix_repairs.lsc, `fxDropBang`).
+    // A value that is only `null`, as a `-> null` function's, cannot fail
+    // either: its `!` goes like any other.
+    if rest.length() > 1:
+      for m in rest:
+        if m.ty == tyNull(): return withHelp(nothing, nullBangHelp(label))
+    let cannot = withHelp(
+      withHelp(
+        nothing
+        f'`${label}` cannot fail, so the `!` after it has nothing to pass up: write `${label}` alone'
+      )
+      fixMakesEdit()
+    )
+    // `Bytes` here is most often a read
+    // of bytes where text was meant.
+    if rest.length() == 1 and (rest.get(0) ?: env.plain(tyNull())).ty == tyBytes():
+      now cannot = withHelp(cannot, textReadHelp())
+    return cannot
+  // A closure returns its errors as part of its own result; a generator
+  // returns them through its items.
+  last_frame = self.closure_returns.length().sub(1, saturate)
+  if frame := self.closure_returns.get(last_frame):
+    mut frames = self.closure_returns
+    now self.closure_returns = []
+    mut own = frame
+    for failure in errors:
+      now own.push(failure)
+    if last_frame >= 0 and last_frame < frames.length(): now frames[last_frame] = own
+    now self.closure_returns = frames
+    now errors = []
+  elif self.in_test:
+    // A test passes up any error: the check infers its errors.
+    mut found = self.test_errors
+    now self.test_errors = []
+    for failure in errors:
+      now found.push(failure)
+    now self.test_errors = found
+    now errors = []
+  returned = if env.kind(self.ret.ty) == "Seq": env.part(self.ret.ty, 0).ty else: self.ret.ty
+  // Every error the return type lacks (nit).
+  mut missing: List<str> = []
+  mut missing_types: List<int> = []
+  for failure in errors:
+    if not env.fits(returned, failure.ty):
+      now missing.push(env.text(failure.ty))
+      now missing_types.push(failure.ty)
+  if missing.length() > 0:
+    listed = joinTexts(missing, " | ")
+    cannot = self.at(
+      id
+      f'the function cannot return `${listed}` from `${label}!`; add it to the return type'
+    )
+    return self.bubbleHelp(env, id, cannot, listed, missing_types, rest)
+  let range = rangeEmpty()
+  for m in rest:
+    now range = range.union(m.range)
+  result = now env.union(rest)
+  if result == tyNever(): now self.flow = deadFlow()
+  // Past a name's `x!`, the path has returned any error `x` held.
+  if not on_task:
+    now self.markHandled(self.kid(id, 0))
+  Typing(ty: result, range: range)
+
+// The start of a branch written for an error: the tests that chose it
+// leave a binding of `tested` holding only error members, as the
+// then-branch of `x is IoError`, the `else:` (or `elif`) of
+// `x is Bytes`, an `| is TimedOut:` case or an `| else:` case after the
+// success cases.
+fn markErrorBranch(mut self: Typer, env: Env, tested: List<int>):
+  for id in tested:
+    if not self.flow.live: return
+    let ty = -1
+    if t := self.flow.narrowed.get(id): now ty = t elif b := self.bindingOf(id): now ty = b.ty
+    if ty < 0: continue
+    members = env.members(ty)
+    let all = members.length() > 0
+    for m in members:
+      if not env.isError(m.ty): now all = false
+    if all:
+      mut flow = self.flow
+      now self.flow = deadFlow()
+      now flow.setHandled(id, true)
+      now self.flow = flow
+
+// Whether the block `id` ends the round of the loop it is in: its last
+// line is `continue`,
+// `break` or `return`.
+fn leavesRound(self: Typer, id: int) -> bool:
+  if id < 0: return false
+  b = self.nodeAt(id)
+  last = b.kids.get(b.kids.length().sub(1, saturate)) ?: return false
+  k = self.kindAt(last)
+  k == "continue" or k == "break" or k == "return"
+
+// The binding that the test subject `value` names: `x`, or a pipe
+// subject's `x <:= f()`.
+fn subjectId(self: Typer, value: int) -> int:
+  name = self.narrowedName(value) ?: return -1
+  local = self.lookup(name) ?: return -1
+  local.id
+
+// `ids` with each binding that an `is` in `cond` tests, through `and`,
+// `or` and `not`.
+fn testedIds(self: Typer, cond: int, ids: List<int>) -> List<int>:
+  c = self.nodeAt(cond)
+  if c.kind == "is":
+    id = self.subjectId(self.kid(cond, 0))
+    if id < 0: return ids
+    mut out = ids
+    now out.push(id)
+    return out
+  if c.kind == "not": return self.testedIds(self.kid(cond, 0), ids)
+  if c.kind == "binary" and (c.text == "and" or c.text == "or"):
+    left = self.testedIds(self.kid(cond, 0), ids)
+    return self.testedIds(self.kid(cond, 1), left)
+  ids
+
+// Past a name's `x!`, the path has
+// returned any error the name held.
+fn markHandled(mut self: Typer, value: int):
+  if not self.flow.live or self.kindAt(value) != "name": return
+  if local := self.lookup(self.nodeTextAt(value)):
+    mut flow = self.flow
+    now self.flow = deadFlow()
+    now flow.setHandled(local.id, true)
+    now self.flow = flow
+
+// lsc's help lines under "the function cannot return `E`
+// from `x!`": the declaration with `listed`, the errors
+// missing, added to its return type, `main`'s own as a
+// model copies it; then the lossy alternative for a
+// `Utf8Error`, and what `json.decode<T>`'s `DecodeError`
+// is. `rest` is what the value holds besides its errors.
+fn bubbleHelp(
+  self: Typer
+  env: Env
+  id: int
+  d: Diagnostic
+  listed: str
+  missing_types: List<int>
+  rest: List<Declared>
+) -> Diagnostic:
+  // A generator's errors go in its `Seq`. The declared text keeps a
+  // range, as `main`'s exit status `int in 0..255` needs.
+  unit = self.ret.ty == tyUnit() or self.ret.ty == tyNull()
+  declared = if:
+    | env.kind(self.ret.ty) == "Seq": f'Seq<${env.text(env.part(self.ret.ty, 0).ty)} | ${listed}>'
+    | unit: f'null | ${listed}'
+    | else: f'${self.ret.text} | ${listed}'
+  let help = f'end the declaration with `-> ${declared}:`'
+  // A `main` whose last line is this value must then end in `null`; one
+  // that returns an exit status takes that line as the status.
+  let tail = ""
+  if self.function_name == "main":
+    let nothing = false
+    if o := rest.get(0): now nothing = rest.length() == 1 and (o.ty == tyNull() or o.ty == tyUnit())
+    // Where this value is the last line and leaves more than `null`, or
+    // where the body ends in another value: `main-signature` writes the
+    // `null` too. `nothing` is about this value alone.
+    ends_in_value = if self.main_tail == id: not nothing else: self.mainEndsInValue()
+    if ends_in_value and unit: now tail = ", and the body with a line `null`"
+    list = if self.capabilities.length() == 0: "" else: f'[${joinTexts(self.capabilities, ", ")}]'
+    // `lsc fix`'s `main-signature` rule writes this declaration, and the
+    // closing `null` where the help asks for it (fix_main_signature.lsc),
+    // so the help says so, and a failed build runs that fix itself (61 of
+    // 108 programs in a survey that built after `lsc fix` but not after the
+    // build's own fix stopped here, its fix never run). A declaration that
+    // would need a module's name is replaced below with a help that
+    // promises the edit only where `main-signature` can spell the type by
+    // the file's imports (case 3). A closing `null` for a body on the
+    // header's own line, as `fn main(): f()!`, gets no promise either: the
+    // rule leaves it (fix_main_signature.lsc).
+    fixes = if tail != "" and self.mainBodyOnHeader(): "" else: fxMainFixSays()
+    now help = f'end `main`\'s declaration with `-> ${declared}:`, as in `fn main${list}() -> ${declared}:`${tail}${fixes}'
+  elif self.ret.ty == tyUnit():
+    // Only `main` may end in a statement once it returns a value.
+    now help = f'end the declaration with `-> ${declared}:`, and the body with a line `null`'
+  elif self.topLevelHeader():
+    // `main-signature` writes another top-level function's declaration
+    // too (fix_main_signature.lsc, case 4; in a survey, 24 of
+    // 108 programs both arms left).
+    now help = help + fxMainFixSays()
+  // A declaration that would need a module's name, as `lsc/json.DecodeError`,
+  // is left out: the file's own `import` binds that name, maybe under an
+  // alias (`typeTextAnywhere`).
+  if typeTextAnywhere(declared) is null:
+    ending = if tail == "": "" else: ", and end the body with a line `null`"
+    // `main-signature` writes the type as the file names it, by its import
+    // (fix_main_signature.lsc, case 3; 47 of the 108), where the help asks
+    // for nothing more; `json.decode`'s `DecodeError` is
+    // `json-decode-error`'s.
+    let held_fix = ""
+    if self.function_name == "main" and ending == "" and not fxJsonDecodeNamed(listed):
+      if self.importsSpell(listed): now held_fix = fxMainFixSays()
+    // Another top-level function with a return type: `main-signature`'s
+    // case 5 writes it the same way (6 of the 9 module-type programs
+    // it left in a replay).
+    let other_fix = ""
+    if (
+      self.function_name != "main"
+      and self.ret.ty != tyUnit()
+      and env.kind(self.ret.ty) != "Seq"
+      and self.topLevelHeader()
+      and not fxJsonDecodeNamed(listed)
+    ):
+      if self.importsSpell(listed): now other_fix = fxMainFixSays()
+    now help = (
+      // A generator's errors go in its `Seq`'s items: `Seq<T> | E` would
+      // fail the generator check.
+      if env.kind(self.ret.ty) == "Seq":
+        f'make the generator\'s item type inside `Seq` hold `${listed}`'
+      elif self.ret.ty == tyUnit() and self.function_name != "main":
+        f'make the function\'s return type hold `${listed}`, and end the body with a line `null`'
+      elif self.function_name == "main":
+        f'make `main`\'s return type hold `${listed}`${ending}${held_fix}'
+      else:
+        f'make the function\'s return type hold `${listed}`${other_fix}'
+    )
+  let helped = withHelp(d, help)
+  // `b.text()` names bad bytes with `Utf8Error`; `b.textLossy()`
+  // gives none.
+  if listed.split(" | ").contains("Utf8Error"):
+    // The reads that give text with
+    // no `Utf8Error`, first.
+    now helped = withHelpFirst(helped, textReadHelp())
+    now helped = withHelp(
+      helped
+      "or replace bad bytes instead of failing: `b.textLossy()` gives a `str`, with U+FFFD in place of each invalid UTF-8 sequence"
+    )
+  for ty in missing_types:
+    if env.kind(ty) == "adt" and lscJsonType(env.info(ty).name) == "DecodeError":
+      return withHelp(helped, decodeErrorHelp(writtenName(env.info(ty).name)))
+  helped
+
+// `value ?: fallback`, or `value catch fallback`, which replaces the
+// error members instead of `null`.
+fn coalesce(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | Diagnostic:
+  value = self.kid(id, 0)
+  fallback = self.kid(id, 1)
+  catching = self.nodeTextAt(id) == "catch"
+  t = (now self.expr(mut env, value, expected))!
+  if not catching: now self.noteFallbackHint(env, id, value, t.ty, fallback)
+  let replaced = tyNull()
+  if catching:
+    mut errors: List<Declared> = []
+    for m in env.members(t.ty):
+      if env.isError(m.ty): now errors.push(m)
+    // A call may give a type parameter an error type, which `catch`
+    // would replace too.
+    for m in env.members(t.ty):
+      if env.kind(m.ty) == "param":
+        refused = self.at(
+          id
+          f'`catch` cannot tell which members of `${env.text(t.ty)}` are errors: a call may give `${env.text(m.ty)}` an error type'
+        )
+        return withHelp(refused, self.catchParamHelp(env, value, fallback, m.ty, errors))
+    if errors.length() == 0:
+      refused = self.at(
+        id
+        f'`catch` replaces an error, and this value is never one: it is `${env.text(t.ty)}`'
+      )
+      if env.fits(t.ty, tyNull()):
+        return withHelp(refused, "`?:` replaces `null`: write `v ?: fallback`")
+      return withHelp(refused, "remove `catch` and its fallback: `lsc fix <file>` does it")
+    now replaced = now env.union(errors)
+  inner = now env.without(t.ty, replaced)
+  before = self.flow
+  now self.flow = now self.narrowType(mut env, value, before, replaced, true)
+  context = if expected >= 0: expected elif inner != tyNever(): inner else: -1
+  f = (now self.expr(mut env, fallback, context))!
+  after_fallback = now self.takeFlow()
+  skipped = now self.narrowType(mut env, value, before, replaced, false)
+  now self.flow = now self.typerJoin(mut env, skipped, after_fallback)
+  inner_range = if env.kind(t.ty) == "union": env.memberRange(t.ty, inner) else: t.range
+  result = now env.union([env.declared(inner, inner_range), env.declared(f.ty, f.range)])
+  // `m.get(k) ?: 0` takes no unit for `0` from the value, nor does
+  // `v catch 0`.
+  operator = if catching: "catch" else: "?:"
+  coalesceUnits(self, mut env, inner, fallback, f.ty, result, expected, operator)!
+  Typing(ty: result, range: inner_range.union(f.range))
+
+// Records the help for `value ?: fallback`, node `id`, whose `value` of
+// type `ty` may be an error, for `failure` to put first under an error
+// at the `?:`: the accessor's
+// `...Or` call, else `catch`.
+fn noteFallbackHint(mut self: Typer, env: Env, id: int, value: int, ty: int, fallback: int):
+  let hint: FallbackHint | null = null
+  if accessor := self.accessorFallback(env, value, ty, fallback):
+    now hint = FallbackHint(text: accessor, plain: false)
+  elif caught := self.catchHint(env, value, ty, fallback):
+    now hint = FallbackHint(text: caught, plain: true)
+  if found := hint:
+    n = self.nodeAt(id)
+    mut hints = self.fallback_hints
+    now self.fallback_hints = Map<str, FallbackHint>()
+    now hints[f'${n.line}:${n.col}'] = found
+    now self.fallback_hints = hints
+
+// The help for `v ?: fallback` where `v` can be an error, which `?:`
+// keeps: `v catch fallback` replaces
+// it.
+fn catchHint(self: Typer, env: Env, value: int, ty: int, fallback: int) -> str | null:
+  members = env.members(ty)
+  // `catch` refuses a type parameter member (`catchParamHelp`).
+  for m in members:
+    if env.kind(m.ty) == "param": return null
+  let kept = ""
+  for m in members:
+    if kept == "" and env.kind(m.ty) == "adt" and env.isError(m.ty):
+      now kept = writtenName(env.info(m.ty).name)
+  if kept == "": return null
+  source = self.writtenSource(value) ?: "v"
+  alternative = self.writtenSource(fallback) ?: "fallback"
+  for m in members:
+    if m.ty == tyNull():
+      return f'`?:` replaces only `null`, and `${source}` may be the error `${kept}`: write `${source} catch ${alternative} ?: ${alternative}` to replace the error and `null`'
+  f'`?:` replaces only `null`, and `${source}` is never `null` but may be the error `${kept}`: write `${source} catch ${alternative}`, which replaces the error'
+
+// The help for `v ?: fallback` where `v` is an accessor call that can
+// give an error, as `doc.getString(i, key) ?: ""`: `?:` replaces only
+// `null`, so the error stays. An accessor
+// `getX` or `optX` whose type also has `getXOr` (as
+// lsc/json's `Doc` has) gets that call, written with this call's own
+// arguments, and `optX(...)! ?: fallback`, which keeps the error for a
+// value of another kind.
+fn accessorFallback(self: Typer, env: Env, value: int, ty: int, fallback: int) -> str | null:
+  v = self.nodeAt(value)
+  if v.kind != "method": return null
+  let failing = false
+  for m in env.members(ty):
+    if env.isError(m.ty): now failing = true
+  if not failing: return null
+  // A function method only: a derived or an interface method is noted
+  // as "".
+  callee = self.method_callees.get(value) ?: return null
+  method = v.text
+  if callee == "" or not callee.endsWith(method): return null
+  let getter = true
+  let x = ""
+  if method.startsWith("get"):
+    now x = method.slice(3, method.length()) ?: ""
+  elif method.startsWith("opt"):
+    now getter = false
+    now x = method.slice(3, method.length()) ?: ""
+  else:
+    return null
+  first = x.slice(0, 1) ?: ""
+  if first == "" or not "ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(first) or x.endsWith("Or"):
+    return null
+  owner = callee.slice(0, callee.length().sub(method.length(), saturate)) ?: return null
+  or_name = f'get${x}Or'
+  opt_name = f'opt${x}'
+  if not self.sigs.has(owner + or_name): return null
+  has_opt = self.sigs.has(owner + opt_name)
+  receiver = self.writtenSource(self.kid(value, 0)) ?: "v"
+  mut written: List<str> = []
+  let every = true
+  for arg in v.kids.slice(1, v.kids.length()) ?: []:
+    if a := self.writtenSource(arg): now written.push(a) else: now every = false
+  arguments = if every: joinTexts(written, ", ") else: "..."
+  alternative = self.writtenSource(fallback) ?: "fallback"
+  call = f'${receiver}.${method}(${arguments})'
+  with_or = f'`${receiver}.${or_name}(${arguments}, ${alternative})`'
+  with_opt = f'`${receiver}.${opt_name}(${arguments})! ?: ${alternative}`'
+  shown = env.text(ty)
+  if getter:
+    keep = if has_opt:
+      f'; to pass up the error for a value of another kind, write ${with_opt}'
+    else:
+      ""
+    return f'`?:` replaces only `null`, and `${call}` is `${shown}`: write `${call} catch ${alternative}`, which replaces the error, or, for `${alternative}` wherever `${method}` gives an error or finds `null`, write ${with_or}${keep}'
+  f'`?:` replaces only `null`, and `${call}` is `${shown}`: pass the error up first, as in ${with_opt}, or write ${with_or}, which gives `${alternative}` for a value of another kind too'
+
+// The help under `catch` refused on a value with a type parameter
+// member: the test by name of its first error, with the value's name,
+// or a name to bind or
+// wait for it with.
+fn catchParamHelp(
+  self: Typer
+  env: Env
+  value: int
+  fallback: int
+  param: int
+  errors: List<Declared>
+) -> str:
+  first = (
+    errors.get(0)
+    ?: return (
+      "test for the error you expect by name, as in `if v is IoError:`, after writing it in `v`'s type, as in `"
+      + env.text(param)
+      + " | IoError`"
+    )
+  )
+  named = writtenErrorName(env, first.ty)
+  alternative = self.writtenSource(fallback) ?: "fallback"
+  more = if errors.length() > 1: "; test each error type the same way" else: ""
+  node = self.nodeAt(value)
+  if node.kind == "name":
+    return f'test for the error by name with `is`: `if ${node.text} is ${named}: ${alternative} else: ${node.text}`${more}'
+  test = f'`if x is ${named}: ${alternative} else: x`${more}'
+  if node.kind == "wait":
+    return (
+      "wait for the value with a name, `x <= ...`, then test for the error by name with `is`: "
+      + test
+    )
+  "bind the value to a name, `x = ...`, then test for the error by name with `is`: " + test
+
+// `id` as a program writes it, for a help line, when it is short: a
+// name, a field, a literal, or a method
+// call of those, as `doc.root()`.
+fn writtenSource(self: Typer, id: int) -> str | null:
+  writtenSourceIn(self.program.nodes, id)
+
+// `now x ?= value`.
+fn coalesceAssign(mut self: Typer, mut env: Env, id: int) -> null | Diagnostic:
+  s = self.nodeAt(id)
+  if self.cond_depth > 0:
+    return self.at(id, "`now` cannot appear inside a condition or an `and`/`or` operand")
+  local = self.lookup(s.text) ?: return self.unknownName(id, s.text)
+  now self.recordBinding(id, local.id)
+  if self.inBlock(): callerTask(self, mut env, id, s.text, local.ty)!
+  // The first line as `assign` gives it: a `mut` binding is told
+  // `let mut`, not that it is immutable.
+  if not local.mutable and local.mut_value:
+    return self.atDeclaration(
+      env
+      self.at(
+        id
+        f'cannot reassign `${s.text}`: it is a `mut` binding, not `let`; use `let mut` to allow both'
+      )
+      local
+      "let mut",
+      -1
+    )
+  if not local.mutable:
+    return self.atDeclaration(
+      env
+      self.at(id, f'cannot reassign `${s.text}`: it is an immutable binding; declare it with `let`')
+      local
+      "let",
+      -1
+    )
+  before = self.flow
+  value = self.kid(id, 0)
+  t = (now self.expr(mut env, value, local.ty))!
+  self.valueFits(env, value, env.plain(local.ty), t.ty, t.range)!
+  state = now self.takeFlow()
+  now self.flow = now self.typerJoin(mut env, before, state)
+  was_detached = self.flow.live and self.flow.detached.contains(local.id)
+  now self.invalidateAt(local.id, self.afterPos(value), self.nodeLineAt(id))
+  now self.bindDetachedProcess(s.text, value)
+  if was_detached:
+    mut flow = self.flow
+    now self.flow = deadFlow()
+    now flow.setDetached(local.id, true)
+    now self.flow = flow
+  null
+
+// `name := value` and its patterns,
+// in an `if` or `while` head.
+fn walrus(mut self: Typer, mut env: Env, id: int) -> Typing | Diagnostic:
+  e = self.nodeAt(id)
+  operator = if e.value == 1: "<:=" else: ":="
+  if self.cond_depth == 0:
+    return self.at(id, f'`${operator}` can only bind in an `if` or `while` head')
+  if self.allowed_walrus != id:
+    return self.at(id, f'a `${operator}` binding must be the whole head or the left side of `and`')
+  value = self.kid(id, 0)
+  found = now self.expr(mut env, value, -1)
+  if found is Diagnostic:
+    // `<:=` waits: the wait's own diagnostic names that operator.
+    let wait = value
+    while self.kindAt(wait) == "bubble":
+      now wait = self.kid(wait, 0)
+    w = self.nodeAt(wait)
+    if e.value == 1 and not isAside(found) and found.line == w.line and found.col == w.col:
+      return diagnostic(found.line, found.col, found.message.replace("`<=`", "`<:=`"))
+    return found
+  t = found
+  names = self.program.names.get(id) ?: []
+  none = rangeEmpty()
+  if e.text == "name":
+    name = names.get(0) ?: return aside("a `:=` binding without a name")
+    checked_ok = now self.declare(mut env, name, id, env.plain(t.ty), t.range, false, false)
+    checked_ok!
+    now self.bindDetachedProcess(name, value)
+    return t
+  inner = now env.without(t.ty, tyNull())
+  if e.text == "fields":
+    for name in names:
+      field = (now self.typerFieldOf(mut env, inner, name, id, null))!
+      checked_ok = now self.declare(mut env, name, id, field, field.range, false, false)
+      checked_ok!
+    return Typing(ty: tyBool(), range: none)
+  if env.kind(inner) != "List":
+    return self.at(id, f'list destructuring requires a list, found `${env.text(t.ty)}`')
+  element = env.part(inner, 0)
+  let count = names.length()
+  if e.text == "items-rest": now count = count.sub(1, saturate)
+  let i = 0
+  for name in names:
+    if i < count:
+      checked_ok = now self.declare(mut env, name, id, element, element.range, false, false)
+      checked_ok!
+    else:
+      checked_ok = now self.declare(mut env, name, id, env.plain(inner), none, false, false)
+      checked_ok!
+    now i = i.add(1, saturate)
+  Typing(ty: tyBool(), range: none)
+
+// A comparison case of a pipe `if`: `subject op value`, checked as a
+// condition and recorded at the case.
+fn compareCondition(
+  mut self: Typer
+  mut env: Env
+  at: int
+  op: str
+  subject: int
+  value: int
+) -> Typing | Diagnostic:
+  now self.cond_depth = self.cond_depth.add(1, saturate)
+  if self.flow.live: now self.dead_narrowed = self.flow.narrowed
+  result = now self.binaryParts(mut env, at, op, subject, value, -1)
+  now self.cond_depth = self.cond_depth.sub(1, saturate)
+  let t = result!
+  if t.ty == tyString() and t.range.isEmpty() and self.flow.live:
+    now t = Typing(ty: t.ty, range: env.full(tyString()))
+  now self.record(at, t.ty, t.range)
+
+fn setOverride(mut self: Typer, id: int, t: Typing | null):
+  mut overrides = self.overrides
+  now self.overrides = Map<int, Typing>()
+  if value := t: now overrides[id] = value else: now overrides.remove(id)
+  now self.overrides = overrides
+
+// `if subject:` with
+// `| case: body` lines.
+fn pipeIf(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | Diagnostic:
+  e = self.nodeAt(id)
+  // A statement `if` whose value is dropped drops its cases' values.
+  dropped = self.statement_task == id
+  // Whether each case checked so far ends with a bubbling `task f(x)!`,
+  // for the help of a mismatch (`taskBranchesHelp`).
+  mut tails: List<bool> = []
+  outer_dead = self.dead_narrowed
+  seen = self.factRevisions(outer_dead)
+  now self.pushScope()
+  subject = if e.value == 1: self.kid(id, 0) else: -1
+  let remaining = tyNever()
+  if subject >= 0:
+    previous = self.allowed_walrus
+    previous_spine = self.head_spine
+    now self.allowed_walrus = self.headWalrus(subject)
+    now self.head_spine = self.headSpineOf(subject)
+    now self.cond_depth = self.cond_depth.add(1, saturate)
+    pushReceiver(mut self, valueFrame(env))
+    result = now self.inspectExpr(mut env, subject)
+    popReceiver(mut self)
+    now self.cond_depth = self.cond_depth.sub(1, saturate)
+    now self.allowed_walrus = previous
+    now self.head_spine = previous_spine
+    now remaining = result!.ty
+  // A family is open: a case for each member it has today does not
+  // handle it, so it takes `| is <family>:` or `| else:`.
+  original_union = env.kind(remaining) == "union" or env.familyOf(remaining) != null
+  subject_type = remaining
+  // Cases (cases.lsc): each `| == .read` covers its case, and a type of
+  // cases is covered once each of its cases is.
+  let exhaustive = original_union or caseHolders(env, subject_type).length() > 0
+  mut covered: List<(int, int)> = []
+  // The bindings that the cases test with `is`, whose error a later case
+  // may be written for: the subject, or what the conditions of a pipe
+  // with no subject test.
+  let tested: List<int> = []
+  if subject >= 0:
+    subject_id = self.subjectId(subject)
+    if subject_id >= 0: now tested = [subject_id]
+  let pending = self.flow
+  let pending_dead = self.dead_narrowed
+  let after = deadFlow()
+  let result_ty = tyNever()
+  let ranges = rangeEmpty()
+  let has_else = false
+  let first_case = 0
+  if subject >= 0: now first_case = 1
+  // A case's permits are not its later siblings'
+  // (select.lsc).
+  mut permits = permitBranches(self, not pending.live)
+  let k = 0
+  for case in e.kids:
+    now k = k.add(1, saturate)
+    if k <= first_case: continue
+    c = self.nodeAt(case)
+    if has_else:
+      let label = "else"
+      if c.text == "is":
+        resolved = (now env.resolveWith(self.kid(case, 0), self.type_scope))!
+        now label = env.text(resolved.ty)
+      return self.at(case, f'unreachable case: `${label}` is already handled')
+    now self.flow = pending
+    now self.dead_narrowed = pending_dead
+    mut case_types = self.case_types
+    now self.case_types = Map<int, int>()
+    now case_types[case] = remaining
+    now self.case_types = case_types
+    let selected = remaining
+    if c.text == "else":
+      now has_else = true
+      now pending = deadFlow()
+      // A pipe whose value is used gives one on every path, so its
+      // `| else:` is written for the error only when it leaves the
+      // round.
+      if dropped or self.leavesRound(c.kids.get(c.kids.length().sub(1, saturate)) ?: -1):
+        now self.markErrorBranch(env, tested)
+    elif c.text == "is":
+      if subject < 0: return self.at(case, "a type case requires a subject")
+      target = (now self.typeTestTarget(mut env, self.kid(case, 0)))!
+      negated = c.value == 1
+      self.familyInterfaceTest(env, subject_type, target, case)!
+      inside = self.lookedInsideFor(mut env, remaining, target)
+      self.neverInside(mut env, subject, remaining, target, inside, case)!
+      looked = now self.lookInside(mut env, subject, remaining, target, inside, negated, case)
+      looked!
+      looks = self.testLooksInside(mut env, subject, subject_type, target)
+      if looks or genericMayLookInside(env, remaining, target): now self.looks_inside = true
+      now selected = now self.selectedType(mut env, remaining, target, not negated)
+      if selected == tyNever():
+        // `| is TimedOutError:` beside the item `lsc fix` renamed from it, as
+        // `deadTypeTest` has it for `is` (`renamedTest`).
+        if renamed := self.renamedTest(env, subject, subject_type, target, negated, case):
+          return renamed
+        unreachable = self.at(case, f'unreachable case: `${env.text(target)}` is already handled')
+        // `| is json.JsonError:` on what `json.decode<T>` gives, as
+        // `deadTypeTest` has it for `is`.
+        decoded = decodeErrorIn(env, subject_type)
+        if not jsonErrorType(env, target) or decoded == "": return unreachable
+        return withHelp(
+          withHelp(
+            unreachable
+            f'test `| is ${decoded}:`, or run `lsc fix`, which rewrites the case'
+          )
+          decodeErrorHelp(decoded)
+        )
+      now self.flow = now self.narrowType(mut env, subject, pending, target, not negated)
+      now self.markErrorBranch(env, tested)
+      now pending_dead = now self.lexicalType(mut env, subject, pending_dead, target, negated)
+      now self.dead_narrowed = now self.lexicalType(
+        mut env
+        subject
+        self.dead_narrowed
+        target,
+        not negated
+      )
+      now pending = now self.narrowType(mut env, subject, pending, target, negated)
+      now remaining = now self.selectedType(mut env, remaining, target, negated)
+    elif c.text == "compare":
+      if subject < 0: return self.at(case, "a comparison case requires a subject")
+      op = (self.program.names.get(case) ?: []).get(0) ?: "=="
+      value = self.kid(case, 0)
+      now self.setOverride(
+        subject
+        Typing(ty: remaining, range: env.memberRange(remaining, remaining))
+      )
+      pushReceiver(mut self, valueFrame(env))
+      checked = now self.compareCondition(mut env, case, op, subject, value)
+      popReceiver(mut self)
+      now self.setOverride(subject, null)
+      checked!
+      now self.flow = now self.narrowComparison(mut env, op, subject, value, pending, true)
+      now self.dead_narrowed = now self.lexicalComparison(
+        mut env
+        op
+        subject
+        value
+        pending_dead
+        true
+      )
+      now pending_dead = now self.lexicalComparison(
+        mut env
+        op
+        subject
+        value
+        pending_dead
+        false
+      )
+      now pending = now self.narrowComparison(mut env, op, subject, value, pending, false)
+      vk = self.kindAt(value)
+      if (vk == "null" or vk == "end") and (op == "==" or op == "!="):
+        sentinel = if vk == "end": tyEnd() else: tyNull()
+        now selected = now self.selectedType(mut env, remaining, sentinel, op == "==")
+        if selected == tyNever():
+          return self.at(case, f'unreachable case: `${env.text(sentinel)}` is already handled')
+        now remaining = now self.selectedType(mut env, remaining, sentinel, op != "==")
+      if op == "==":
+        (
+          if index := self.case_values.get(value):
+            holder = self.typeAt(value) ?: -1
+            if caseHolders(env, remaining).contains(holder):
+              if coveredCase(covered, holder, index):
+                shown = caseShown(env, subject_type, holder, index)
+                return self.at(case, f'unreachable case: `${shown}` is already handled')
+              now covered.push((holder, index))
+              let count = 0
+              if cases := caseTypeOf(env, holder): now count = cases.names.length()
+              if coveredCount(covered, holder) == count:
+                now remaining = now self.selectedType(mut env, remaining, holder, false)
+        )
+    else:
+      cond = self.kid(case, 0)
+      t = (now self.headCondition(mut env, cond))!
+      self.expect(env, cond, tyBool(), t.ty)!
+      now tested = self.testedIds(cond, tested)
+      before = self.flow
+      now self.flow = now self.narrow(mut env, cond, before, true)
+      now self.markErrorBranch(env, tested)
+      now self.dead_narrowed = now self.lexicalNarrow(mut env, cond, pending_dead, true)
+      now pending_dead = now self.lexicalNarrow(mut env, cond, pending_dead, false)
+      now pending = now self.narrow(mut env, cond, before, false)
+    body = c.kids.get(c.kids.length().sub(1, saturate)) ?: -1
+    now self.discard_tail = dropped
+    v = (now self.block(mut env, body, expected))!
+    state = now self.takeFlow()
+    permitBranchEnd(mut self, mut permits, state.live)
+    now after = now self.typerJoin(mut env, after, state)
+    if result_ty == tyUnit() or v.ty == tyUnit():
+      now result_ty = tyUnit()
+    else:
+      merged = now self.branchMerge(
+        mut env
+        env.declared(result_ty, ranges)
+        env.declared(v.ty, v.range)
+        expected
+      )
+      if m := merged:
+        now result_ty = m
+      else:
+        differ = self.at(
+          case
+          f'`if` branches have different types: `${env.text(result_ty)}` and `${env.text(v.ty)}`'
+        )
+        ends = self.endsBubbling(body)
+        let other = ends
+        for tail in tails:
+          if tail != ends: now other = not ends
+        help = self.taskBranchesHelp(mut env, dropped, result_ty, v.ty, other, ends)
+        if help != "": return withHelp(differ, help)
+        return differ
+    now tails.push(self.endsBubbling(body))
+    now ranges = ranges.union(v.range)
+  if exhaustive and not has_else and remaining != tyNever():
+    missing = (env.members(remaining).get(0) ?: env.plain(remaining)).ty
+    if refused := uncoveredCase(self, env, id, subject_type, missing, covered): return refused
+    unhandled = self.at(id, f'`if` does not handle `${env.text(missing)}`')
+    let cased = unhandled
+    if env.familyOf(missing) != null:
+      // A family is open, so naming each member it has today is not
+      // enough.
+      now cased = withHelp(
+        unhandled
+        f'`${env.text(missing)}` is an error family, and a package may add members to it: add `| is ${env.text(missing)}: ...`, or end with `| else: ...`'
+      )
+    else:
+      now cased = withHelp(
+        unhandled
+        f'add a case for it, as in `| is ${env.text(missing)}: ...`, or end with `| else: ...`'
+      )
+    // `b.text()`'s `Utf8Error` has a lossy alternative.
+    if env.text(missing) == "Utf8Error":
+      return withHelp(cased, methodLossyHelp())
+    return cased
+  permitBranchesJoin(mut self, permits)
+  if has_else or exhaustive:
+    now self.flow = after
+  else:
+    now self.flow = now self.typerJoin(mut env, after, pending)
+  now self.dead_narrowed = self.keepUnassigned(outer_dead, seen)
+  now self.popScope()
+  if not has_else and not exhaustive: now result_ty = tyUnit()
+  Typing(ty: result_ty, range: ranges)
+
+// `d`, a mismatch whose value may be one error that the function's return
+// type lacks, with its help line about that error saying so: `v!` cannot
+// pass the error up from this function, so the line gives the two ways
+// that work: adding the missing error to the return type, then `v!`, or
+// handling it first. The signature advice avoids reproducing the existing
+// return type; it still names the non-generic error and preserves
+// `mismatchHelp`'s explanatory suffix. Rendering complete source types
+// remains `typeWritten`'s work. So it says "add `| E` to its
+// return type" (or inside its `Seq<...>` for a generator), and spells out
+// `-> null | E:` only where the function writes no type, `unit` or `null`,
+// a fixed text. In a generator, which refuses `return` with a value, its
+// handling example is a bare `return`, which ends the generator. A
+// generic error, one with type arguments, keeps `mismatchHelp`'s line:
+// its `is` example needs those arguments, which `typeWritten` will give.
+// So does an error named with a module, `json.JsonError` or
+// `geo.Missing`: `writtenName` gives the module's own name, but this file
+// may bind the error under another (`import lsc/json as j`,
+// `import lsc/json.{JsonError}`, or none inside `geo` itself), and the
+// typer does not read the file's imports here. Only an error of the root
+// module or a built-in one, named with no module, is specialized.
+// A function other than `main` that returns no value also needs a closing
+// line `null`. When `main` changes from `unit` to `null | E`, it needs a
+// closing `null` if its body ends in a non-null value, and a statement
+// with no value needs none: the tail's type is not known here, so the line
+// says both. `mismatchHelp`'s line, "pass it up with `v!` in a function
+// that returns `E`", read the same whether or not this function returns
+// `E`, and agents wrote `v!` where it could not go, then met "the function
+// cannot return `E` from `v!`". In the Nov 15 sweep, "expected X, found Y"
+// was the costliest error in an agent host's transcripts; about 30 of its 119
+// hits were a String or int given an IoError union. Count every member
+// recognized by `env.isError`, including user-defined error families and
+// the expected type; specialize only when that count is one. Values with
+// more error members keep the existing help, as does one whose error the
+// function returns. So does a value in a closure or a test, where `v!`
+// does pass it up (`bubble`), and one outside a function with a
+// declaration: a struct's field defaults and a service's fields, checked
+// under a name with no signature, and a computed constant's or a default's
+// hidden function.
+fn passUpHelp(self: Typer, env: Env, d: Diagnostic, expected: int, found: int) -> Diagnostic:
+  parts = self.passUpParts(env, expected, found) ?: return d
+  one = parts.error
+  old = f'  help: the value may be the error `${one}`: pass it up with `v!` in a function that returns `${one}`, or handle it first, as in `if v is ${one}: return ...`'
+  mut lines: List<str> = []
+  let changed = false
+  for line in d.message.split("\n"):
+    if not changed and line.startsWith(old):
+      after = line.slice(old.length(), line.length()) ?: ""
+      now lines.push(
+        f'  help: the value may be the error `${one}`, and ${parts.subject}, so `v!` cannot pass it up here: ${parts.fix}, or handle it first, as in ${parts.handle}${after}'
+      )
+      now changed = true
+    else:
+      now lines.push(line)
+  if not changed: return d
+  Diagnostic(...d, message: joinTexts(lines, "\n"))
+
+// Why `v!` cannot pass the one error of a value of type `found` up from
+// the function being checked, and what would let it (`passUpHelp`,
+// `methodPassUpHelp`): null where it can, or where the value holds more
+// than one error.
+struct PassUp:
+  error: str
+  subject: str
+  fix: str
+  handle: str
+
+fn passUpParts(self: Typer, env: Env, expected: int, found: int) -> PassUp | null:
+  if env.kind(found) != "union": return null
+  if self.closure_returns.length() > 0 or self.in_test: return null
+  if self.sigs.get(self.function_name) is null: return null
+  if computedConstOf(self.function_name) is str or isDefaultFunction(self.function_name):
+    return null
+  returned = if env.kind(self.ret.ty) == "Seq": env.part(self.ret.ty, 0).ty else: self.ret.ty
+  // `mismatchHelp` excludes the expected type, and counts error structs
+  // and `IoError` but not error families, so its singular line does not
+  // prove that the value contains only one error: count every member
+  // `env.isError` recognizes, as `bubble` does, and `IoError`.
+  let errors = 0
+  let one = ""
+  let generic = false
+  for m in env.members(found):
+    if env.isError(m.ty) or isIoError(env, m.ty):
+      now errors = errors.add(1, saturate)
+      if m.ty != expected and not env.fits(returned, m.ty):
+        now one = writtenName(env.info(m.ty).name)
+        now generic = env.parts(m.ty).length() > 0
+  if errors != 1 or one == "" or generic or one.contains("."): return null
+  // A function with no `-> T` has the unit type, as one that writes
+  // `-> unit` has; only the first declares none.
+  fid = self.checkedFunction()
+  declares = fid >= 0 and returnTypeNode(self.program, fid) >= 0
+  unit = self.ret.ty == tyUnit()
+  subject = if:
+    | unit and not declares: f'`${self.function_name}` declares no return type'
+    | unit: f'`${self.function_name}` returns no value'
+    | else: f'`${self.function_name}`\'s return type does not hold it'
+  body = if:
+    | unit and self.function_name == "main":
+      " (and, if the body ends in a value, a closing line `null`)"
+    | unit: " and the body with a line `null`,"
+    | else: ""
+  fix = if:
+    | unit or self.ret.ty == tyNull():
+      f'end the declaration with `-> null | ${one}:`${body} and write `v!`'
+    | env.kind(self.ret.ty) == "Seq": f'add `| ${one}` inside its `Seq<...>` and write `v!`'
+    | else: f'add `| ${one}` to its return type and write `v!`'
+  // A generator refuses `return` with a value; a bare `return` ends it.
+  // Said in so many words: models wrote `if line is IoError: return line`
+  // from "`if line is IoError: return`, which ends the generator"
+  // (seen in 3 of 57 model tries).
+  handle = if env.kind(self.ret.ty) == "Seq":
+    f'`if v is ${one}: return` (a bare `return`: a generator returns no value)'
+  else:
+    f'`if v is ${one}: return ...`'
+  PassUp(error: one, subject: subject, fix: fix, handle: handle)
+
+// `d`, "unknown method `m` for `E | T`", with its "pass it up with
+// `name!`" help line rewritten where the function can't pass `E` up: as
+// `passUpHelp` writes it for a mismatch, with the receiver's own name
+// (in a replay of model-written programs, 58 programs stop on `line.trim()` in a
+// `main` that returns an exit code, told to write `line!`, which can't
+// compile there). Where the line it rewrites showed the call, as
+// `line!.trim(...)` (method_help.lsc: only where `!` leaves one type that
+// has the method), the fix writes the `!` in place in that call: a bare
+// "write `line!`" was read as a statement of its own, or put after the
+// call, as in `inputBytes.text()!` (2 tries).
+// Elsewhere it stays "write `line!`".
+fn methodPassUpHelp(
+  self: Typer
+  env: Env
+  d: Diagnostic
+  found: int
+  named: str
+  method: str
+) -> Diagnostic:
+  parts = self.passUpParts(env, -1, found) ?: return d
+  one = parts.error
+  prefix = f'  help: the value may be the error `${one}`: pass it up with `${named}!`'
+  mut lines: List<str> = []
+  let changed = false
+  for line in d.message.split("\n"):
+    if not changed and line.startsWith(prefix):
+      call = f'`${named}!.${method}(...)`'
+      shown = line.startsWith(f'${prefix}, as in ${call}')
+      fix = parts.fix.replace("`v!`", if shown: call else: f'`${named}!`')
+      handle = parts.handle.replace("`if v is", f'`if ${named} is')
+      now lines.push(
+        f'  help: the value may be the error `${one}`, and ${parts.subject}, so `${named}!` cannot pass it up here: ${fix}, or handle it first, as in ${handle}'
+      )
+      now changed = true
+    else:
+      now lines.push(line)
+  if not changed: return d
+  Diagnostic(...d, message: joinTexts(lines, "\n"))
+
+// The help under `!` on a `T | null` (`bubble`): `null` is no error, so
+// the `!` passes nothing up, and `?:` is what handles a `null`.
+fn nullBangHelp(label: str) -> str:
+  f'`!` passes up an error, and `null` is none: give the `null` a value with `?:`, as in `${label} ?: fallback`, or leave with `${label} ?: return`'
+
+// Whether node `id` is a value of a sure `json.encode<T>`: a call of an
+// encode entry (typer.lsc, `codecEntryNumber`: `typedEncodeText<n>`,
+// `typedEncodeSpacedText<n>`, `typedEncodeIndentText<n>`) whose type holds
+// no error, which only a sure entry's `str` does (json_codec.lsc,
+// `codecEncodeSure`), or a name bound to one by a plain `x =...` or a
+// `let`, whose declared type holds no error. The `String` test's warning
+// (redundant_coalesce.lsc) takes only these: every other value keeps its
+// error.
+fn sureEncodeValue(
+  nodes: List<Node>
+  named: Map<int, int>
+  locals: Map<int, LocalInfo>
+  env: Env
+  types: Map<int, int>
+  id: int
+) -> bool:
+  n = nodes.get(id) ?: return false
+  if n.kind == "name":
+    local = named.get(id) ?: return false
+    info = locals.get(local) ?: return false
+    return sureEncodeBinding(nodes, env, types, info.node, info.declared)
+  sureEncodeCall(nodes, env, types, id)
+
+// Whether `lsc fix` may write an edit at node `id`: only under a plain `lsc
+// fix`, not `--errors-only` (`Program.fix_bridge`, which keeps a run to the
+// build's errors), and only in a module the fix writes: not in one it
+// carries from lsc's home (`Program.fix_kept_modules`), and not at a node
+// of no module (`slotModuleOf` below 0: a generic instance's copy or a
+// codec's). In an unlinked program (`linked_nodes` 0) every node is the
+// program's own. Read for a `String` test of a sure encode
+// (typer_type_tests.lsc), which is legal and warns, and becomes an error
+// only where `lsc fix` settles it.
+fn fixWrites(self: Typer, id: int) -> bool:
+  if not self.program.fix or self.program.fix_bridge: return false
+  if self.program.linked_nodes <= 0: return true
+  m = slotModuleOf(self.program, id)
+  m >= 0 and not self.program.fix_kept_modules.contains(m)
+
+// `sureEncodeValue` in the check, where a name is read through the scope
+// (`lookup`): a name the check has not recorded yet, as `t` in
+// `send((t catch "").bytes())`, is still found.
+fn sureEncodeHere(self: Typer, env: Env, id: int) -> bool:
+  n = self.nodeAt(id)
+  if n.kind == "name":
+    b = self.lookup(n.text) ?: return false
+    d = self.program.nodes.get(b.node) ?: return false
+    value = d.kids.get(1) ?: return false
+    seen = self.sureTypesUnder(value)
+    return sureEncodeBinding(self.program.nodes, env, seen, b.node, b.ty)
+  sureEncodeCall(self.program.nodes, env, self.sureTypesUnder(id), id)
+
+// The recorded types of node `root` and the nodes under it, read through a
+// probe's layers (`typeAt`): inside a probe, as the receiver probe of `(x
+// catch "").bytes()`, `self.types` holds only what the probe recorded, and
+// a binding's arms were recorded in a layer under it. Only the subtree a
+// bridge decision reads is copied.
+fn sureTypesUnder(self: Typer, root: int) -> Map<int, int>:
+  mut out = Map<int, int>()
+  mut todo: List<int> = [root]
+  while todo.length() > 0:
+    id = (now todo.pop()) ?: break
+    if ty := self.typeAt(id): now out[id] = ty
+    n = self.program.nodes.get(id) ?: continue
+    for k in n.kids:
+      if k >= 0: now todo.push(k)
+  out
+
+// Whether declaration `decl`, of declared type `declared`, binds a sure encode's value: a plain `x =
+// ...` or a `let x = ...`, whose later values keep its declared type, which holds no error, of an
+// expression whose result is a sure encode (sureEncodeResult): the call itself, or each arm of an
+// `if` or `if v:` with cases a sure encode, a string literal or a value whose type holds no error,
+// and at least one a sure encode. `x = json.encode<P>(p).length()`, or a fallible encode under
+// `catch`, is not one.
+fn sureEncodeBinding(
+  nodes: List<Node>
+  env: Env
+  types: Map<int, int>
+  decl: int
+  declared: int
+) -> bool:
+  d = nodes.get(decl) ?: return false
+  if d.kind != "decl" or d.value > 1: return false
+  for m in env.members(declared):
+    if env.isError(m.ty): return false
+  value = d.kids.get(1) ?: return false
+  sureEncodeResult(nodes, env, types, value, true) == 2
+
+// 2 where the result of the expression at `id` is a sure encode on every
+// path, with at least one: a sure encode call (sureEncodeCall), or an `if`
+// expression, an `if v:` with cases or a block whose results are each a
+// sure encode, a string literal or a value whose type holds no error; 1
+// for a string literal or an error-free value alone; 0 for anything else.
+// `bound`: in a binding whose declared type holds no error, where a call
+// of an encode entry is a sure one by that type alone; the check may not
+// have recorded the call's own type yet (`self.types`), as in
+// `send((t catch "").bytes())`.
+fn sureEncodeResult(
+  nodes: List<Node>
+  env: Env
+  types: Map<int, int>
+  id: int
+  bound: bool = false
+) -> int:
+  n = nodes.get(id) ?: return 0
+  if n.kind == "call":
+    if bound and encodeEntryCall(n): return 2
+    if sureEncodeCall(nodes, env, types, id): return 2
+  if n.kind == "string": return 1
+  mut parts: List<int> = []
+  if n.kind == "if":
+    now parts.push(n.kids.get(1) ?: -1)
+    now parts.push(n.kids.get(2) ?: -1)
+  elif n.kind == "pipe-if":
+    first = if n.value == 1: 1 else: 0
+    for case in n.kids.slice(first, n.kids.length()) ?: []:
+      c = nodes.get(case) ?: return 0
+      now parts.push(c.kids.get(c.kids.length().sub(1, saturate)) ?: -1)
+  elif n.kind == "block":
+    now parts.push(n.kids.get(n.kids.length().sub(1, saturate)) ?: -1)
+  else:
+    // Any other arm whose type holds no error, as a name `x` already
+    // narrowed to `str` or a plain call `label(x)` that gives a `str`,
+    // gives the released lsc's `if` no `JsonError` either, so it counts as
+    // a string literal does.
+    ty = types.get(id) ?: return 0
+    for m in env.members(ty):
+      if env.isError(m.ty): return 0
+    return 1
+  let best = 0
+  for p in parts:
+    r = sureEncodeResult(nodes, env, types, p, bound)
+    if r == 0: return 0
+    if r > best: now best = r
+  best
+
+// Whether call node `n` calls an encode entry (typer.lsc,
+// `codecEntryNumber`), sure or not.
+fn encodeEntryCall(n: Node) -> bool:
+  last = n.text.split("::").last() ?: n.text
+  last.startsWith("typedEncode") and codecEntryNumber(n.text) >= 0
+
+fn sureEncodeCall(nodes: List<Node>, env: Env, types: Map<int, int>, id: int) -> bool:
+  n = nodes.get(id) ?: return false
+  if n.kind != "call": return false
+  last = n.text.split("::").last() ?: n.text
+  if not last.startsWith("typedEncode") or codecEntryNumber(n.text) < 0: return false
+  ty = types.get(id) ?: return false
+  for m in env.members(ty):
+    if env.isError(m.ty): return false
+  true

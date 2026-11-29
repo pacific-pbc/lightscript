@@ -1,0 +1,1029 @@
+import http
+import jobs
+import json
+import svc
+import testing
+
+// The worker's loop (`jobs.work`) against a fake jobs server on a free
+// loopback port, which answers the protocol by a Plan and passes each
+// call it took to the test: a job fetched, started, run and reported; a
+// `lost` beat cancels the body and reports nothing; a `cancel` beat
+// reports Cancel; a deadline reports Retry; beats that go unanswered cut
+// the body off; `/v1/start`'s `cancel` and `lost`; the worker file
+// written on an answer that changes its units, not on one that would
+// change only its time, and never on a 409. Then the `unit` kind
+// through the loop with a fake systemctl (lib/svc/tests's `fakeRuns`,
+// which also writes the run's outcome into the record as `jobs.backstop`
+// would), and the notice kinds with a fake po. Each worker ends as it
+// would on a new build: the test rewrites its `binary`.
+
+// A call the fake took: its path, and what it answered or was told, as
+// "job 1", "ok", "409" or, for `/v1/end`, the outcome's kind and why.
+struct Call:
+  path: str
+  text: str
+
+// What the fake answers. Each fetch leases the next of `leases`, then
+// none (after `idle_ms`); the first `refusals` fetches get a 409 instead.
+// `/v1/start` answers `start`; the beats answer `beats` in turn, the last
+// again after that ("503" refuses one). Fetches list `fetch_units`, a
+// start's and a beat's answer `pulse_units`, so the worker file shows
+// which answer wrote it.
+struct Plan:
+  leases: List<jobs.WireJob> = []
+  refusals: int = 0
+  start: str = "ok"
+  // How many of the first `/v1/start` calls get no answer: the fake holds
+  // each one's connection open, unanswered, until the test ends, and lists
+  // it as "/v1/start hung" when it arrives.
+  start_hangs: int in 0..10 = 0
+  // The status the other `/v1/start` calls get: 200 answers `start`;
+  // another sends a Refusal with it, listed as that number.
+  start_status: int in 200..599 = 200
+  // How long `drive` waits for its steps.
+  limit_ms: int in 1000..30000 = 10_000
+  // What `/v1/started` (the start report) answers, and after how long:
+  // a late answer is sent from a task of its own, so the worker's next
+  // calls are not held behind it, and its call is listed when it is sent.
+  started: str = "ok"
+  started_delay_ms: int in 0..5000 = 0
+  beats: List<str> = ["ok"]
+  fetch_units: List<str> = ["u1", "u9"]
+  pulse_units: List<str> = ["u2", "u9"]
+  idle_ms: int in 0..1000 = 20
+
+fn answerText(js: List<jobs.WireJob>, units: List<str>) -> str:
+  json.encode<jobs.FetchAnswer>(jobs.FetchAnswer(proto: 1, jobs: js, units: units))
+
+fn pulseText(pulse: str, units: List<str>) -> str:
+  json.encode<jobs.PulseAnswer>(jobs.PulseAnswer(proto: 1, pulse: pulse, units: units))
+
+fn reply(conn: Stream, status: int, body: str):
+  let c = conn
+  headers = [http.Header(name: "Content-Type", value: "application/json")]
+  bytes = http.encodeResponse(status, http.reasonPhrase(status), headers, body.bytes())
+  if bytes is Bytes: _ <= c.write(bytes)
+  now c.close()
+
+fn serveFake[clock, task](l: Listener, plan: Plan, calls: Channel<Call>):
+  // Late start-report answers run as tasks of this block, which the
+  // test cancels with the rest.
+  tasks.all:
+    let fetches = 0
+    let leased = 0
+    let beats = 0
+    let starts = 0
+    while true:
+      c <= l.accept(timeout_ms: 60_000)
+      if c is IoError: continue
+      conn = c
+      got <= http.readRequest(conn, Bytes.withCapacity(0), http.requestLimits())
+      if got is not http.ServerRequest:
+        let gone = conn
+        now gone.close()
+        continue
+      path = got.head.target
+      let status = 200
+      let answer = ""
+      let summary = ""
+      if path == "/v1/fetch":
+        now fetches = fetches.add(1, saturate)
+        next = plan.leases.get(leased)
+        if fetches <= plan.refusals:
+          now status = 409
+          refused = jobs.Refusal(proto: 3, error: "protocol versions 3 and 1 are two apart")
+          now answer = json.encode<jobs.Refusal>(refused)
+          now summary = "409"
+        elif next is jobs.WireJob:
+          now leased = leased.add(1, saturate)
+          now answer = answerText([next], plan.fetch_units)
+          now summary = f'job ${next.id}'
+        else:
+          await clock.sleepMs(plan.idle_ms)
+          now answer = answerText([], plan.fetch_units)
+          now summary = "none"
+      elif path == "/v1/start":
+        now starts = starts.add(1, saturate)
+        if starts <= plan.start_hangs:
+          task holdUnanswered(conn)
+          _ <= calls.send(Call(path: path, text: "hung"))
+          continue
+        if plan.start_status != 200:
+          now status = plan.start_status
+          now answer = json.encode<jobs.Refusal>(jobs.Refusal(proto: 1, error: "busy"))
+          now summary = plan.start_status.text()
+        else:
+          now answer = pulseText(plan.start, plan.pulse_units)
+          now summary = plan.start
+      elif path == "/v1/started":
+        sent = json.decode<jobs.LeaseRequest>(got.body.text() catch "")
+        if sent is jobs.LeaseRequest and sent.id > 0:
+          now answer = pulseText(plan.started, plan.pulse_units)
+          now summary = plan.started
+          if plan.started_delay_ms > 0:
+            task lateReply(
+              conn
+              plan.started_delay_ms
+              answer
+              calls
+              Call(path: path, text: summary)
+            )
+            continue
+        else:
+          now status = 400
+          now answer = json.encode<jobs.Refusal>(jobs.Refusal(proto: 1, error: "unreadable"))
+          now summary = "unreadable"
+      elif path == "/v1/beat":
+        last = plan.beats.get(plan.beats.length().sub(1, saturate)) ?: "ok"
+        pulse = plan.beats.get(beats) ?: last
+        now beats = beats.add(1, saturate)
+        now summary = pulse
+        if pulse == "503":
+          now status = 503
+          now answer = json.encode<jobs.Refusal>(jobs.Refusal(proto: 1, error: "busy"))
+        else:
+          now answer = pulseText(pulse, plan.pulse_units)
+      elif path == "/v1/end":
+        sent = json.decode<jobs.EndRequest>(got.body.text() catch "")
+        if sent is jobs.EndRequest:
+          now summary = (sent.outcome.kind + " " + sent.outcome.why).trim()
+        else:
+          now summary = "unreadable"
+        now answer = json.encode<jobs.EndAnswer>(jobs.EndAnswer(proto: 1, pulse: "ok"))
+      else:
+        now status = 404
+        now answer = "{}"
+      await reply(conn, status, answer)
+      _ <= calls.send(Call(path: path, text: summary))
+
+// Holds `conn` open with no answer until the test cancels the fake.
+fn holdUnanswered[clock](conn: Stream):
+  await clock.sleepMs(60_000)
+  let c = conn
+  now c.close()
+
+// A start report's answer, `delay_ms` late, listed once it is sent.
+fn lateReply[clock](conn: Stream, delay_ms: int, answer: str, calls: Channel<Call>, said: Call):
+  await clock.sleepMs(delay_ms)
+  await reply(conn, 200, answer)
+  _ <= calls.send(said)
+
+struct Bound:
+  listener: Listener
+  port: int in 1..65535
+
+// lsc/testing's free port, drawn below the ephemeral range, its
+// listener kept, so the port stays held for the server the case starts on
+// it.
+fn bindTcp[listen, random]() -> Bound | IoError:
+  got <= testing.listenFree()
+  if got is IoError: return got
+  (l, p) = got
+  n = p.number
+  if n < 1: return OtherIoError(message: "listenFree gave port 0")
+  Bound(listener: l, port: n)
+
+// A body for each test kind: `quick` is done at once, `fails` returns an
+// IoError, `slow` sleeps 30 s, far past each case's wait, so only a
+// cancel ends it in time. Each start, end and `ended` goes on `ran`.
+struct TestKinds impl jobs.Runner:
+  units: List<str>
+  ran: Channel<str>
+
+  fn runJob[proc, fs, clock, env](self, job: jobs.JobCtx) -> jobs.Outcome | IoError:
+    _ <= self.ran.trySend("start " + job.key())
+    if job.kind == "fails": return OtherIoError(message: "the disk is full")
+    if job.kind == "slow":
+      await clock.sleepMs(30_000)
+      _ <= self.ran.trySend("finished " + job.key())
+    jobs.Done()
+
+  fn ended[fs, clock](
+    self
+    job: jobs.JobCtx
+    outcome: jobs.Outcome | null
+    recorded: bool
+  ) -> null | IoError:
+    let shown = "nothing"
+    if o := outcome: now shown = outcomeText(o)
+    _ <= self.ran.trySend(f'ended ${job.key()}: ${shown}, recorded ${recorded}')
+    null
+
+fn leaseOf(id: int, kind: str, timeout_ms: int, args: str) -> jobs.WireJob:
+  jobs.WireJob(
+    id: id
+    kind: kind
+    queue: "host/mac"
+    args: args
+    attempt: 1
+    max_attempts: 10
+    timeout_ms: timeout_ms
+    created_ms: 1_795_300_000_000
+    lease: Secret(f'lease-${id}')
+  )
+
+// What a drive saw: each call the fake took, in order; whether the worker
+// returned null on its new build within 10 s; the worker file read just
+// after the call `peek_at`, if any.
+struct Drove:
+  calls: List<str>
+  returned: bool
+  peeked: str
+  // Whether every step of `until` came within the plan's limit_ms, and
+  // how long from the start until the last of them came (or the limit).
+  reached: bool
+  took_ms: int
+  // The peeked worker file's inode (0 for none): each write renames a new
+  // file over the old one, so a file not written since has the same.
+  peeked_inode: int = 0
+
+fn stateDirOf(dir: str) -> str:
+  dir + "/state"
+
+// Runs a worker with `runner` against a fake with `plan` until the fake
+// has taken calls starting with each of `until`, in order (at most 10 s),
+// then gives the worker a new build and waits for it to end.
+fn drive[fs, clock, net, listen, random, task, proc, env, log](
+  dir: str
+  plan: Plan
+  runner: jobs.Runner
+  until: List<str>
+  peek_at: str
+) -> Drove | IoError:
+  await fs.makeDirs(dir)!
+  binary = dir + "/binary"
+  await fs.writeText(binary, "build 1\n")!
+  bound <= bindTcp()
+  b = bound!
+  calls = Channel<Call>(capacity: 1024)
+  cfg = jobs.WorkerConfig(
+    client: jobs.Client(url: f'http://127.0.0.1:${b.port}', token: Secret("not-a-real-token"))
+    host: "mac"
+    queues: ["host/mac"]
+    kinds: ["quick", "slow", "fails", "unit"]
+    slots: 1
+    state_dir: stateDirOf(dir)
+    binary: binary
+    wait_ms: 200
+    beat_ms: 40
+    cut_off_ms: 400
+    reconnect_first_ms: 10
+    reconnect_most_ms: 40
+  )
+  srv = task serveFake(b.listener, plan, calls)
+  w = task jobs.work(cfg, runner)
+  mut seen: List<str> = []
+  let peeked = ""
+  let peeked_inode = 0
+  let want = 0
+  began = clock.monoMs()
+  deadline = began.add(plan.limit_ms, saturate)
+  while want < until.length() and clock.monoMs() < deadline:
+    got <= calls.receive(timeout_ms: 200)
+    if got is Call:
+      line = (got.path + " " + got.text).trim()
+      now seen.push(line)
+      if peek_at != "" and peeked == "" and line.startsWith(peek_at):
+        await clock.sleepMs(30)
+        p <= fs.readTextStrict(cfg.state_dir + "/worker")
+        now peeked = p catch "(no worker file)"
+        pi <= fs.info(cfg.state_dir + "/worker")
+        if pi is FileInfo: now peeked_inode = pi.inode
+      step = until.get(want) ?: ""
+      if step != "" and line.startsWith(step): now want = want.add(1, saturate)
+  reached = want >= until.length()
+  took_ms = clock.monoMs().sub(began, saturate)
+  // A new build: the worker ends at its next turn with no job running.
+  _ <= fs.writeText(binary, "build 2, a longer one\n")
+  let returned = false
+  select:
+    r <= w:
+      now returned = r == null
+    await clock.sleepMs(10_000):
+      _ <= w.cancel()
+  let more = true
+  while more:
+    got <= calls.tryReceive()
+    if got is Call: now seen.push((got.path + " " + got.text).trim()) else: now more = false
+  _ <= srv.cancel()
+  let l = b.listener
+  now l.close()
+  Drove(
+    calls: seen
+    returned: returned
+    peeked: peeked
+    reached: reached
+    took_ms: took_ms
+    peeked_inode: peeked_inode
+  )
+
+// Everything on `ran` now.
+fn drained(ran: Channel<str>) -> List<str>:
+  mut out: List<str> = []
+  let more = true
+  while more:
+    got <= ran.tryReceive()
+    if got is str: now out.push(got) else: now more = false
+  out
+
+fn has(xs: List<str>, prefix: str) -> bool:
+  xs.any(x => x.startsWith(prefix))
+
+// How many of `xs` start with `prefix`.
+fn countStarting(xs: List<str>, prefix: str) -> int:
+  let n = 0
+  for x in xs:
+    if x.startsWith(prefix): now n = n + 1
+  n
+
+// The calls as one line each, for a failure's message.
+fn listed(xs: List<str>) -> str:
+  "[" + xs.join("; ") + "]"
+
+// Whether `want` appear in `xs` in this order (others between them).
+fn inOrder(xs: List<str>, want: List<str>) -> bool:
+  let i = 0
+  for x in xs:
+    w = want.get(i) ?: ""
+    if w != "" and x.startsWith(w): now i = i.add(1, saturate)
+  i >= want.length()
+
+fn workerLoopCases[fs, proc, clock, net, listen, random, task, env, log](
+  mut run: Run
+) -> null | IoError:
+  made <= fs.makeTempDir("lsc-jobs-worker-")
+  base = made!
+  await bodyCases(mut run, base)!
+  await unitLoopCases(mut run, base)!
+  await noticeKindCases(mut run, base)!
+  _ <= fs.removeTree(base)
+  null
+
+fn testKinds(ran: Channel<str>) -> jobs.Runner:
+  TestKinds(units: ["u1", "u2"], ran: ran) as jobs.Runner
+
+fn bodyCases[fs, proc, clock, net, listen, random, task, env, log](
+  mut run: Run
+  base: str
+) -> null | IoError:
+  // Fetched, started, run, reported; the worker file lists the server's
+  // units this worker starts, from the last answer (the fetch after the
+  // report: u1, where a start's or a beat's lists u2).
+  ran1 = Channel<str>(capacity: 64)
+  d1 <= drive(
+    base + "/quick"
+    Plan(leases: [leaseOf(1, "quick", 10_000, "{}")])
+    testKinds(ran1),
+    ["/v1/end", "/v1/fetch"]
+    ""
+  )!
+  check(
+    mut run
+    inOrder(d1.calls, ["/v1/fetch job 1", "/v1/start ok", "/v1/end done"]),
+    "a job is fetched, started and reported done: " + listed(d1.calls)
+  )
+  check(
+    mut run
+    inOrder(d1.calls, ["/v1/start ok", "/v1/started ok"]),
+    "the start report goes after the start's ok: " + listed(d1.calls)
+  )
+  check(mut run, d1.returned, "the worker returns on a new build")
+  r1 <= drained(ran1)
+  check(
+    mut run
+    inOrder(r1, ["start job-1", "ended job-1: done, recorded true"]),
+    "the body ran, then ended heard it was recorded: " + listed(r1)
+  )
+  file1 <= fs.readTextStrict(stateDirOf(base + "/quick") + "/worker")
+  w1 = jobs.readWorker(file1 catch null)
+  if w1 is jobs.WorkerFile:
+    sameText(
+      mut run,
+      w1.host + " " + w1.units.join(",")
+      "mac u1"
+      "a fetch's answer writes the worker file: host and units"
+    )
+    same(mut run, w1.proto, 1, "the worker file: the protocol the answer used")
+  else:
+    check(mut run, false, "the worker file is there and reads")
+
+  // Every answer lists the same units: the fetch's answer writes the
+  // worker file, and the start's, the start report's, the end's and the
+  // next fetches', which would change only `written_ms`, write nothing
+  // (worker_refresh_ms is 20 s): the file read after the last fetch is
+  // the one the first fetch wrote, the same inode and text.
+  ran_same = Channel<str>(capacity: 64)
+  d_same <= drive(
+    base + "/same-units"
+    Plan(leases: [leaseOf(11, "quick", 10_000, "{}")], fetch_units: ["u1"], pulse_units: ["u1"])
+    testKinds(ran_same),
+    ["/v1/end", "/v1/fetch", "/v1/fetch"]
+    "/v1/fetch job 11"
+  )!
+  file_same <= fs.readTextStrict(stateDirOf(base + "/same-units") + "/worker")
+  info_same <= fs.info(stateDirOf(base + "/same-units") + "/worker")
+  inode_same = if info_same is FileInfo: info_same.inode else: -1
+  check(
+    mut run
+    inOrder(d_same.calls, ["/v1/fetch job 11", "/v1/start ok", "/v1/end done", "/v1/fetch none"]),
+    "same units: the job ran and more fetches were answered: " + listed(d_same.calls)
+  )
+  check(
+    mut run,
+    (
+      d_same.peeked_inode > 0
+      and inode_same == d_same.peeked_inode
+      and (file_same catch "") == d_same.peeked
+    )
+    f'answers that change only written_ms leave the worker file as the first fetch wrote it: inode ${d_same.peeked_inode} then ${inode_same}, "${d_same.peeked.trim()}" then "${(file_same catch "").trim()}"'
+  )
+
+  // A body's error is a Retry with its message.
+  ran2 = Channel<str>(capacity: 64)
+  d2 <= drive(
+    base + "/fails"
+    Plan(leases: [leaseOf(2, "fails", 10_000, "{}")])
+    testKinds(ran2),
+    ["/v1/end"]
+    ""
+  )!
+  check(
+    mut run
+    has(d2.calls, "/v1/end retry the disk is full"),
+    "an error is a Retry: " + listed(d2.calls)
+  )
+
+  // A beat that answers lost: the body is cancelled, nothing reported.
+  ran3 = Channel<str>(capacity: 64)
+  d3 <= drive(
+    base + "/lost"
+    Plan(leases: [leaseOf(3, "slow", 60_000, "{}")], beats: ["lost"])
+    testKinds(ran3),
+    ["/v1/beat lost", "/v1/fetch"]
+    ""
+  )!
+  r3 <= drained(ran3)
+  check(mut run, not has(d3.calls, "/v1/end"), "a lost lease reports nothing: " + listed(d3.calls))
+  check(mut run, d3.returned, "and the worker goes on, then returns")
+  check(
+    mut run,
+    has(r3, "start job-3") and not has(r3, "finished job-3"),
+    "a lost beat cancels the body: " + listed(r3)
+  )
+  check(
+    mut run
+    has(r3, "ended job-3: nothing, recorded false"),
+    "and ended hears of it: " + listed(r3)
+  )
+
+  // A beat that answers cancel: the body is cancelled and Cancel reported.
+  ran4 = Channel<str>(capacity: 64)
+  d4 <= drive(
+    base + "/cancel"
+    Plan(leases: [leaseOf(4, "slow", 60_000, "{}")], beats: ["ok", "cancel"])
+    testKinds(ran4),
+    ["/v1/end"]
+    ""
+  )!
+  check(
+    mut run
+    has(d4.calls, "/v1/end cancel jobs cancel, while it ran"),
+    "a cancel pulse reports Cancel: " + listed(d4.calls)
+  )
+  check(mut run, not has(drained(ran4).await, "finished job-4"), "and the body was cancelled")
+
+  // The deadline: Retry, "timed out after 300 ms". While it ran, the
+  // start's answer wrote the worker file (its units, u2; a beat's answer
+  // lists the same, so it writes nothing).
+  ran5 = Channel<str>(capacity: 64)
+  d5 <= drive(
+    base + "/deadline"
+    Plan(leases: [leaseOf(5, "slow", 300, "{}")])
+    testKinds(ran5),
+    ["/v1/end"]
+    "/v1/beat"
+  )!
+  check(
+    mut run
+    has(d5.calls, "/v1/end retry timed out after 300 ms"),
+    "a deadline reports Retry: " + listed(d5.calls)
+  )
+  check(mut run, not has(drained(ran5).await, "finished job-5"), "and the body was cancelled")
+  w5 = jobs.readWorker(d5.peeked)
+  if w5 is jobs.WorkerFile:
+    sameText(mut run, w5.units.join(","), "u2", "a start's answer writes the worker file")
+  else:
+    check(mut run, false, "a worker file after a beat: " + d5.peeked)
+
+  // Beats that go unanswered: the body is cut off, nothing reported.
+  ran6 = Channel<str>(capacity: 64)
+  d6 <= drive(
+    base + "/cutoff"
+    Plan(leases: [leaseOf(6, "slow", 60_000, "{}")], beats: ["503"])
+    testKinds(ran6),
+    ["/v1/start", "/v1/fetch"]
+    ""
+  )!
+  r6 <= drained(ran6)
+  check(mut run, has(d6.calls, "/v1/beat 503"), "the beats were refused: " + listed(d6.calls))
+  check(
+    mut run,
+    not has(d6.calls, "/v1/end"),
+    "a body cut off reports nothing: " + listed(d6.calls)
+  )
+  check(
+    mut run,
+    has(r6, "start job-6") and not has(r6, "finished job-6"),
+    "and was cancelled: " + listed(r6)
+  )
+
+  // A start report answered late: the outcome waits for it, so it lands
+  // while the lease is live (the server reads the cross-host start latency
+  // from it).
+  ran_sl = Channel<str>(capacity: 64)
+  d_sl <= drive(
+    base + "/started-late"
+    Plan(leases: [leaseOf(18, "quick", 10_000, "{}")], started_delay_ms: 300)
+    testKinds(ran_sl),
+    ["/v1/end"]
+    ""
+  )!
+  check(
+    mut run
+    inOrder(d_sl.calls, ["/v1/started ok", "/v1/end done"]),
+    "the outcome waits for a late start report: " + listed(d_sl.calls)
+  )
+
+  // The start report answers lost: the body is stopped and nothing is
+  // reported, as a beat's lost does.
+  ran_lo = Channel<str>(capacity: 64)
+  d_lo <= drive(
+    base + "/started-lost"
+    Plan(leases: [leaseOf(19, "slow", 10_000, "{}")], started: "lost")
+    testKinds(ran_lo),
+    ["/v1/started lost", "/v1/fetch"]
+    ""
+  )!
+  check(
+    mut run,
+    not has(d_lo.calls, "/v1/end"),
+    "a lost start report reports nothing: " + listed(d_lo.calls)
+  )
+  r_lo <= drained(ran_lo)
+  check(mut run, not has(r_lo, "finished job-19"), "and the body was stopped: " + listed(r_lo))
+  check(
+    mut run
+    has(r_lo, "ended job-19: nothing, recorded false"),
+    "and ended hears of it: " + listed(r_lo)
+  )
+
+  // The start report answers cancel: the body is stopped and Cancel
+  // reported, as a beat's cancel does.
+  ran_sc = Channel<str>(capacity: 64)
+  d_sc <= drive(
+    base + "/started-cancel"
+    Plan(leases: [leaseOf(17, "slow", 10_000, "{}")], started: "cancel")
+    testKinds(ran_sc),
+    ["/v1/end"]
+    ""
+  )!
+  check(
+    mut run
+    has(d_sc.calls, "/v1/end cancel"),
+    "a start report that answers cancel reports Cancel: " + listed(d_sc.calls)
+  )
+  check(mut run, not has(drained(ran_sc).await, "finished job-17"), "and the body was stopped")
+
+  // `/v1/start` answers cancel: Cancel reported, the body never runs.
+  ran7 = Channel<str>(capacity: 64)
+  d7 <= drive(
+    base + "/start-cancel"
+    Plan(leases: [leaseOf(7, "quick", 10_000, "{}")], start: "cancel")
+    testKinds(ran7),
+    ["/v1/end"]
+    ""
+  )!
+  check(
+    mut run
+    has(d7.calls, "/v1/end cancel cancelled before it started"),
+    "a start that answers cancel reports Cancel: " + listed(d7.calls)
+  )
+  check(mut run, not has(drained(ran7).await, "start job-7"), "without running the body")
+
+  // The first `/v1/start` gets no answer: the worker gives that try up
+  // after start_try_ms (2.5 s, its connection and answer together) and
+  // starts again, inside the server's 10 s start window (drive gives up
+  // at 10 s, counted from before the fetch).
+  ran_h = Channel<str>(capacity: 64)
+  d_h <= drive(
+    base + "/start-hung"
+    Plan(leases: [leaseOf(20, "quick", 10_000, "{}")], start_hangs: 1)
+    testKinds(ran_h),
+    ["/v1/start hung", "/v1/start ok", "/v1/end done"]
+    ""
+  )!
+  check(
+    mut run,
+    d_h.reached and inOrder(d_h.calls, ["/v1/start hung", "/v1/start ok", "/v1/end done"]),
+    "an unanswered start is tried again within 10 s: " + listed(d_h.calls)
+  )
+  check(mut run, has(drained(ran_h).await, "start job-20"), "and the body ran")
+
+  // No start is ever answered: three tries, each given up after its whole
+  // 2.5 s (the connection is quick, so the answer gets nearly all of it),
+  // so the last ends at about 9 s, the budget; then the job is dropped
+  // (the server leases it again), no fourth try, no body. drive gets 15 s
+  // here, so the 9 s and the next fetch fit with room on a loaded host.
+  ran_h3 = Channel<str>(capacity: 64)
+  d_h3 <= drive(
+    base + "/start-hung-all"
+    Plan(leases: [leaseOf(21, "quick", 10_000, "{}")], start_hangs: 10, limit_ms: 15_000)
+    testKinds(ran_h3),
+    ["/v1/start hung", "/v1/start hung", "/v1/start hung", "/v1/fetch"]
+    ""
+  )!
+  check(
+    mut run,
+    d_h3.reached and countStarting(d_h3.calls, "/v1/start") == 3,
+    "a start never answered is tried three times: " + listed(d_h3.calls)
+  )
+  check(
+    mut run,
+    d_h3.took_ms >= 8_000
+    f'and its tries use the 9 s budget, not less: the next fetch came at ${d_h3.took_ms} ms'
+  )
+  check(mut run, not has(d_h3.calls, "/v1/end"), "and nothing is reported")
+  check(mut run, not has(drained(ran_h3).await, "start job-21"), "and the body never ran")
+
+  // Every start is refused busy (503): three tries, no more, no body.
+  ran_b = Channel<str>(capacity: 64)
+  d_b <= drive(
+    base + "/start-busy"
+    Plan(leases: [leaseOf(22, "quick", 10_000, "{}")], start_status: 503)
+    testKinds(ran_b),
+    ["/v1/start 503", "/v1/start 503", "/v1/start 503", "/v1/fetch"]
+    ""
+  )!
+  check(
+    mut run,
+    d_b.reached and countStarting(d_b.calls, "/v1/start") == 3,
+    "a start refused busy is tried three times: " + listed(d_b.calls)
+  )
+  check(mut run, not has(drained(ran_b).await, "start job-22"), "and the body never ran")
+
+  // `/v1/start` answers lost: dropped, the body never runs.
+  ran8 = Channel<str>(capacity: 64)
+  d8 <= drive(
+    base + "/start-lost"
+    Plan(leases: [leaseOf(8, "quick", 10_000, "{}")], start: "lost")
+    testKinds(ran8),
+    ["/v1/start lost", "/v1/fetch"]
+    ""
+  )!
+  check(mut run, not has(d8.calls, "/v1/end"), "a lost start reports nothing: " + listed(d8.calls))
+  check(mut run, not has(drained(ran8).await, "start job-8"), "and runs no body")
+
+  // A 409 (versions two apart) writes no worker file, and the worker
+  // keeps asking.
+  ran9 = Channel<str>(capacity: 64)
+  d9 <= drive(
+    base + "/refused"
+    Plan(refusals: 1_000_000)
+    testKinds(ran9),
+    ["/v1/fetch 409", "/v1/fetch 409", "/v1/fetch 409"]
+    ""
+  )!
+  check(
+    mut run
+    inOrder(d9.calls, ["/v1/fetch 409", "/v1/fetch 409", "/v1/fetch 409"]),
+    "refused fetches: " + listed(d9.calls)
+  )
+  none <= fs.exists(stateDirOf(base + "/refused") + "/worker")
+  check(mut run, none is bool and not none, "a 409 writes no worker file")
+  check(mut run, d9.returned, "a refused worker still returns on a new build")
+  null
+
+// ---- the unit kind, through the loop ----------------------------------
+
+fn joinLines(lines: List<str>) -> str:
+  lines.join("\n") + "\n"
+
+// What `systemctl --user show` prints for svc.start's properties.
+fn unitShow(active: str, sub: str, code: int, status: int, id: str) -> str:
+  joinLines(
+    [
+      "LoadState=loaded",
+      "ActiveState=" + active,
+      "SubState=" + sub
+      "MainPID=0",
+      "ExecMainCode=" + code.text(),
+      "ExecMainStatus=" + status.text(),
+      "InvocationID=" + id
+    ]
+  )
+
+// lib/svc/tests's fakeRuns for systemctl: `show` answers `before-<n>.txt`
+// until `start`, then `after-<n>.txt`, the last again once they run
+// out. Its `start` also copies `outcome.json`, when there is one, over
+// the unit's record, as the run's `jobs.backstop` would write its outcome.
+fn fakeSystemctl(record: str) -> str:
+  [
+    "#!/bin/sh"
+    "d=\${0%/*}"
+    "count() { if [ -f \"$d/$1\" ]; then read n < \"$d/$1\"; else n=0; fi; }"
+    "printf '%s\\n' \"$*\" >> \"$d/calls\""
+    "[ \"$1\" = --user ] || { echo 'not --user' >&2; exit 64; }"
+    "shift"
+    "[ \"$1\" = --no-block ] && shift"
+    "case \"$1\" in"
+    "show)"
+    "  if [ -f \"$d/started\" ]; then p=after; else p=before; fi"
+    "  count $p-n; n=$((n+1)); echo $n > \"$d/$p-n\""
+    "  if [ -f \"$d/$p-$n.txt\" ]; then /bin/cp \"$d/$p-$n.txt\" \"$d/$p-now.txt\"; fi"
+    "  /bin/cat \"$d/$p-now.txt\"; exit 0 ;;"
+    "start)"
+    "  : > \"$d/started\"",
+    "  if [ -f \"$d/outcome.json\" ]; then /bin/cp \"$d/outcome.json\" '" + record + "'; fi"
+    "  exit 0 ;;"
+    "esac"
+    "echo \"unknown subcommand $1\" >&2; exit 64"
+    ""
+  ].join("\n")
+
+// A fake systemctl in `dir`/fake for the unit lsc-follow, whose run
+// starts and exits 0.
+fn fakeUnit[fs](dir: str) -> str | IoError:
+  fake = dir + "/fake"
+  await fs.makeDirs(fake)!
+  tool = fake + "/systemctl"
+  await fs.writeText(tool, fakeSystemctl(stateDirOf(dir) + "/lsc-follow"), mode: 0o755)!
+  a = "0123456789abcdef0123456789abcdef"
+  b = "fedcba9876543210fedcba9876543210"
+  await fs.writeText(fake + "/before-1.txt", unitShow("inactive", "dead", 1, 0, a))!
+  await fs.writeText(fake + "/after-1.txt", unitShow("inactive", "dead", 1, 0, a))!
+  await fs.writeText(fake + "/after-2.txt", unitShow("inactive", "dead", 1, 0, b))!
+  tool
+
+fn hostKinds(dir: str, tool: str) -> jobs.Runner:
+  m = svc.Systemd(dir: dir + "/units", runtime_dir: "/run/user/1000", tool: tool)
+  jobs.HostKinds(manager: m, units: ["lsc-follow"], state_dir: stateDirOf(dir)) as jobs.Runner
+
+fn recordAt[fs](dir: str) -> jobs.UnitRecord | null:
+  text <= fs.readTextStrict(stateDirOf(dir) + "/lsc-follow")
+  r = jobs.readRecord(text catch null)
+  if r is jobs.UnitRecord: return r
+  null
+
+fn unitLoopCases[fs, proc, clock, net, listen, random, task, env, log](
+  mut run: Run
+  base: str
+) -> null | IoError:
+  follow_args = "{\"unit\": \"lsc-follow\"}"
+
+  // Exit 0 and no outcome written: Done, and the record is done.
+  ok_dir = base + "/unit-ok"
+  ok_tool <= fakeUnit(ok_dir)
+  d1 <= drive(
+    ok_dir
+    Plan(leases: [leaseOf(10, "unit", 10_000, follow_args)])
+    hostKinds(ok_dir, ok_tool!),
+    ["/v1/end"]
+    ""
+  )!
+  check(
+    mut run
+    has(d1.calls, "/v1/end done"),
+    "a unit's run that exits 0 is Done: " + listed(d1.calls)
+  )
+  ran1 <= fs.readTextStrict(ok_dir + "/fake/calls")
+  started = ran1 catch "(no calls)"
+  check(
+    mut run
+    started.contains("--no-block start lsc-follow.service"),
+    "the unit kind starts the unit: " + started
+  )
+  rec1 <= recordAt(ok_dir)
+  if r := rec1:
+    sameText(mut run, f'${r.job_id} ${r.state.text()}', "10 done", "the record after a Done")
+    same(mut run, r.timeout_ms, 10_000, "the record holds the job's timeout")
+    same(mut run, r.enqueued_ms, 1_795_300_000_000, "and its enqueue time")
+  else:
+    check(mut run, false, "the unit's record is there and reads")
+
+  // Exit 0 with an outcome of ok false for this job: Retry, and the
+  // record is retryable, its outcome kept.
+  bad_dir = base + "/unit-failed"
+  bad_tool <= fakeUnit(bad_dir)
+  said = jobs.UnitRecord(
+    v: 1
+    job_id: 11
+    enqueued_ms: 1_795_300_000_000
+    timeout_ms: 10_000
+    written_ms: 1_795_300_000_500
+    state: .open
+    outcome: jobs.RunOutcome(job_id: 11, ok: false, at_ms: 1_795_300_000_900, why: "smoke failed")
+  )
+  await fs.writeText(bad_dir + "/fake/outcome.json", (jobs.encodeRecord(said) catch "") + "\n")!
+  d2 <= drive(
+    bad_dir
+    Plan(leases: [leaseOf(11, "unit", 10_000, follow_args)])
+    hostKinds(bad_dir, bad_tool!),
+    ["/v1/end"]
+    ""
+  )!
+  check(
+    mut run
+    has(d2.calls, "/v1/end retry lsc-follow: its run exited 0 and says it failed: smoke failed"),
+    "ok false wins over exit 0: " + listed(d2.calls)
+  )
+  rec2 <= recordAt(bad_dir)
+  if r := rec2:
+    sameText(mut run, f'${r.job_id} ${r.state.text()}', "11 retryable", "the record after a Retry")
+    sameText(mut run, r.outcome?.why ?: "(none)", "smoke failed", "and its outcome is kept")
+  else:
+    check(mut run, false, "the failed unit's record is there and reads")
+
+  // A unit off the allow list: Retry, and nothing starts.
+  off_dir = base + "/unit-off"
+  off_tool <= fakeUnit(off_dir)
+  d3 <= drive(
+    off_dir
+    Plan(leases: [leaseOf(12, "unit", 10_000, "{\"unit\": \"control-sync\"}")])
+    hostKinds(off_dir, off_tool!),
+    ["/v1/end"]
+    ""
+  )!
+  check(
+    mut run
+    has(d3.calls, "/v1/end retry \"control-sync\" is not one of the units this worker starts"),
+    "a unit off the allow list is a Retry: " + listed(d3.calls)
+  )
+  none <= fs.exists(off_dir + "/fake/calls")
+  check(mut run, none is bool and not none, "and runs no systemctl")
+  null
+
+// ---- the notice kinds --------------------------------------------------
+
+// A fake po: writes each argument as `[arg]`, a line each, to `argv`;
+// says `stderr` on standard error, and exits `status` (0 without one).
+fn fakePo() -> str:
+  [
+    "#!/bin/sh"
+    "d=\${0%/*}"
+    "printf '[%s]\\n' \"$@\" > \"$d/argv\""
+    "if [ -f \"$d/stderr\" ]; then /bin/cat \"$d/stderr\" >&2; fi"
+    "if [ -f \"$d/status\" ]; then read s < \"$d/status\"; exit $s; fi"
+    "exit 0"
+    ""
+  ].join("\n")
+
+fn noticeJob(kind: str, args: str) -> jobs.JobCtx:
+  jobs.JobCtx(
+    id: 20
+    kind: kind
+    queue: "host/worker-1"
+    args: args
+    attempt: 1
+    max_attempts: 10
+    timeout_ms: 60_000
+    created_ms: 0
+  )
+
+fn noticeKindCases[fs, proc, clock, env](mut run: Run, base: str) -> null | IoError:
+  dir = base + "/notice"
+  await fs.makeDirs(dir)!
+  po = dir + "/po"
+  await fs.writeText(po, fakePo(), mode: 0o755)!
+  m = svc.Systemd(dir: dir + "/units", runtime_dir: "/run/user/1000", tool: dir + "/no-systemctl")
+  host = jobs.HostKinds(manager: m, units: [], state_dir: dir, po: po, po_timeout_ms: 10_000)
+  args = "{\"to\": \"owner-a\", \"subject\": \"jobs: 2 discarded\", \"body\": \"job 7: unit lsc-follow\\nout of attempts\"}"
+
+  sent <= host.runJob(noticeJob("discard-notice", args))
+  sameText(
+    mut run
+    outcomeText(sent catch jobs.Retry(message: "error"))
+    "done"
+    "a notice po sends is Done"
+  )
+  argv <= fs.readTextStrict(dir + "/argv")
+  sameText(
+    mut run,
+    argv catch ""
+    "[send]\n[--to]\n[owner-a]\n[--subject]\n[jobs: 2 discarded]\n[--body]\n[job 7: unit lsc-follow\nout of attempts]\n"
+    "po send gets the notice as argv, each part one argument"
+  )
+
+  await fs.writeText(dir + "/status", "3\n")!
+  queued <= host.runJob(noticeJob("flood-notice", args))
+  sameText(
+    mut run
+    outcomeText(queued catch jobs.Retry(message: "error"))
+    "done"
+    "a notice po queued (exit 3) is Done"
+  )
+
+  await fs.writeText(dir + "/status", "1\n")!
+  await fs.writeText(dir + "/stderr", "po: no such mailbox\n")!
+  failed <= host.runJob(noticeJob("discard-notice", args))
+  sameText(
+    mut run
+    outcomeText(failed catch jobs.Retry(message: "error"))
+    "retry: po send exited 1: po: no such mailbox"
+    "a notice po fails is a Retry"
+  )
+
+  await fs.remove(dir + "/argv")!
+  flag = "{\"to\": \"--as\", \"subject\": \"s\", \"body\": \"b\"}"
+  refused <= host.runJob(noticeJob("discard-notice", flag))
+  shown = outcomeText(refused catch jobs.Retry(message: "error"))
+  check(
+    mut run
+    shown.startsWith("cancel: a notice's to is not a mailbox"),
+    "a to po would read as a flag is cancelled: " + shown
+  )
+  ran <= fs.exists(dir + "/argv")
+  check(mut run, ran is bool and not ran, "and po never runs")
+
+  nopo = jobs.HostKinds(manager: m, units: [], state_dir: dir)
+  away <= nopo.runJob(noticeJob("discard-notice", args))
+  shown_away = outcomeText(away catch jobs.Retry(message: "error"))
+  check(
+    mut run
+    shown_away.startsWith("retry: this worker has no po"),
+    "a worker with no po retries a notice: " + shown_away
+  )
+
+  // A ping is Done at once, on a worker with no po and no units too.
+  pinged <= nopo.runJob(noticeJob(jobs.ping_kind, "{}"))
+  sameText(
+    mut run
+    outcomeText(pinged catch jobs.Retry(message: "error"))
+    "done"
+    "a ping is done at once"
+  )
+
+  other <= host.runJob(noticeJob("rebuild", "{}"))
+  sameText(
+    mut run
+    outcomeText(other catch jobs.Retry(message: "error"))
+    "retry: this worker has no kind \"rebuild\""
+    "a kind this worker lacks is a Retry"
+  )
+
+  // A worker whose main left a capability out of the call: a Retry that
+  // names what is missing, and no unit run, no po run and no record.
+  unit_host = jobs.HostKinds(manager: m, units: ["lsc-follow"], state_dir: dir)
+  unit_job = noticeJob(jobs.unit_kind, "{\"unit\": \"lsc-follow\"}")
+  no_proc <= unit_host.runJob[fs, clock, env](unit_job)
+  sameText(
+    mut run
+    outcomeText(no_proc catch jobs.Retry(message: "error"))
+    "retry: this worker holds no proc: a unit job needs proc, fs and clock"
+    "a unit job without proc is a Retry that names it"
+  )
+  no_two <= unit_host.runJob[proc, env](unit_job)
+  sameText(
+    mut run
+    outcomeText(no_two catch jobs.Retry(message: "error"))
+    "retry: this worker holds no fs and clock: a unit job needs proc, fs and clock"
+    "a unit job without fs and clock is a Retry that names both"
+  )
+  no_env <= host.runJob[proc, fs, clock](noticeJob("discard-notice", args))
+  sameText(
+    mut run
+    outcomeText(no_env catch jobs.Retry(message: "error"))
+    "retry: this worker holds no env: a notice needs proc and env"
+    "a notice without env is a Retry that names it"
+  )
+  sent_none <= fs.exists(dir + "/argv")
+  check(mut run, sent_none is bool and not sent_none, "and po never runs")
+  // `ended` without fs leaves the job's open record as it is; with fs it
+  // settles it, so the first check could fail.
+  seeded = (
+    jobs.encodeRecord(
+      jobs.UnitRecord(
+        job_id: unit_job.id
+        enqueued_ms: 0
+        timeout_ms: 60_000
+        written_ms: 1
+        state: .open
+        outcome: null
+      )
+    )
+    catch ""
+  )
+  await fs.writeText(dir + "/lsc-follow", seeded + "\n")!
+  settled <= unit_host.ended[clock](unit_job, jobs.Done(), true)
+  check(mut run, settled == null, "ended without fs settles nothing")
+  kept <= fs.readTextStrict(dir + "/lsc-follow")
+  sameText(mut run, kept catch "", seeded + "\n", "and leaves the job's open record as it was")
+  done <= unit_host.ended(unit_job, jobs.Done(), true)
+  check(mut run, done == null, "ended with fs settles the record")
+  after <= fs.readTextStrict(dir + "/lsc-follow")
+  after_text = after catch ""
+  check(
+    mut run
+    after_text.contains("\"done\""),
+    "and with fs the record becomes done: " + after_text
+  )
+  null

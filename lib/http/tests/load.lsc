@@ -1,0 +1,528 @@
+// A load test shaped like git smart-HTTP traffic: many clones at once,
+// each a POST to `git-upload-pack` answered with one large pack, streamed
+// in pieces. Some clients read slowly, some hang up partway, and some
+// stop reading without hanging up. main runs a small round with the unit
+// cases; `load` runs one of any size, `load-serve <port>` and
+// `load-drive <port>` run the two halves in their own processes, so each
+// one's memory is its own:
+//
+//   lsc run lib/http/tests -- load --conns 100 --mb 200 --slow 10 --cut 10 --stall 2
+//
+// It prints the throughput; the p50 and p99 of the time to each response
+// head, from the round's start, and of each normal clone's body, from its
+// head; the peak resident memory; and every connection that did not end
+// as its kind should. A round with any such problem exits with a failure.
+// Cut and stalled clients ask for a body of at least 64 MiB, so that the
+// server cannot finish it into socket buffers.
+
+import http
+import testing
+
+// What one round does.
+// 1. `conns` clients connect at once, each for one response of `bytes`.
+// 2. The server writes the body `chunk` bytes at a time. `mode` says how:
+//    "buffered" makes the whole body and writes it with one
+//    `encodeResponse`; "stream" writes the head, then each piece, through
+//    `http.responseWriter`.
+// 3. `cut` clients hang up after `cut_after` bytes, `slow` clients pause
+//    `slow_pause_ms` after each read, and `stall` clients read the head
+//    and then nothing for `stall_ms`, then hang up.
+// 4. Each server write waits at most `write_timeout_ms` (null: as long as
+//    the client), and each client read `read_timeout_ms`.
+struct LoadConfig:
+  conns: int
+  bytes: int
+  chunk: int
+  slow: int
+  slow_pause_ms: int
+  cut: int
+  cut_after: int
+  stall: int
+  stall_ms: int
+  mode: str
+  write_timeout_ms: int | null
+  read_timeout_ms: int
+
+fn smallLoad() -> LoadConfig:
+  LoadConfig(
+    conns: 24
+    bytes: 4194304
+    chunk: 65536
+    slow: 4
+    slow_pause_ms: 2
+    cut: 4
+    cut_after: 1048576
+    stall: 2
+    stall_ms: 8000
+    mode: "stream"
+    write_timeout_ms: 2000
+    read_timeout_ms: 20000
+  )
+
+// The body a cut or stalled client asks for: 64 MiB, or the round's size
+// when that is larger. It is far more than any socket buffers hold, so
+// the server's side cannot finish it before the client hangs up or its
+// write deadline passes, whatever the host's buffer sizes.
+fn heldBackBytes(cfg: LoadConfig) -> int:
+  cfg.bytes.max(67108864)
+
+// The body a client of `kind` asks for.
+fn bytesFor(cfg: LoadConfig, kind: str) -> int:
+  if kind == "cut" or kind == "stall": return heldBackBytes(cfg)
+  cfg.bytes
+
+// The client's kind, which it names in its request's target.
+fn kindIn(target: str) -> str:
+  for k in ["cut", "slow", "stall"]:
+    if target.endsWith("?kind=" + k): return k
+  "normal"
+
+// How the server's side of one connection ended: the client's `kind`,
+// `sent` body bytes, in `ms` from its accept, and the error that ended it
+// ("" when the body went out whole).
+struct ServerEnd:
+  kind: str
+  sent: int
+  ms: int
+  error: str
+
+// How one client's clone ended: `head_ms` after the round began, its
+// response head came (-1 when none did), and `ms` after that the clone
+// ended.
+struct ClientEnd:
+  kind: str
+  got: int
+  head_ms: int
+  ms: int
+  error: str
+
+fn kindOf(i: int, cfg: LoadConfig) -> str:
+  if i < cfg.cut: return "cut"
+  if i < cfg.cut.add(cfg.slow, saturate): return "slow"
+  if i < cfg.cut.add(cfg.slow, saturate).add(cfg.stall, saturate): return "stall"
+  "normal"
+
+fn elapsedMs[clock](start: int) -> int:
+  clock.monoNs().sub(start, saturate) / 1000000
+
+// The error, led by its member for an `IoError`, which the judge reads:
+// "ClosedError: ..." for a client that hung up, "TimedOutError: ...".
+fn errorText(e: IoError | http.HttpError) -> str:
+  if e is http.HttpError: return "HttpError: " + e.message
+  ioText(e)
+
+fn ioText(e: IoError) -> str:
+  if e is ClosedError: return "ClosedError: " + e.message
+  if e is TimedOutError: return "TimedOutError: " + e.message
+  "OtherIoError: " + e.message
+
+// The server's side of one clone: the request, then the pack.
+fn serveClone[clock](conn: Stream, cfg: LoadConfig) -> ServerEnd:
+  start = clock.monoNs()
+  let c = conn
+  got <= http.readRequest(c, noBytes(), http.requestLimits())
+  if got is not http.ServerRequest:
+    now c.close()
+    shown = if got is null:
+      "closed before a request"
+    elif got is http.RequestError:
+      got.message
+    else:
+      got.message
+    return ServerEnd(kind: "?", sent: 0, ms: elapsedMs(start), error: "request: " + shown)
+  kind = kindIn(got.head.target)
+  size = bytesFor(cfg, kind)
+  headers: List<http.Header> = [
+    http.Header(name: "Content-Type", value: "application/x-git-upload-pack-result")
+    http.Header(name: "Cache-Control", value: "no-cache")
+    http.Header(name: "Connection", value: "close")
+  ]
+  if cfg.mode == "buffered":
+    body = Bytes(size: size.max(0).min(2147483647), fill: 0x50)
+    wire = http.encodeResponse(200, "OK", headers, body)
+    if wire is http.HttpError:
+      now c.close()
+      return ServerEnd(kind: kind, sent: 0, ms: elapsedMs(start), error: wire.message)
+    done <= writeAll(c, wire, cfg.write_timeout_ms)
+    now c.close()
+    if done is IoError:
+      return ServerEnd(kind: kind, sent: 0, ms: elapsedMs(start), error: ioText(done))
+    return ServerEnd(kind: kind, sent: size, ms: elapsedMs(start), error: "")
+  started = http.responseWriter(http.plain(c), 200, "OK", headers, size, cfg.write_timeout_ms)
+  if started is not http.ResponseWriter:
+    now c.close()
+    return ServerEnd(
+      kind: kind
+      sent: 0
+      ms: elapsedMs(start)
+      error: "head: " + errorText(started)
+    )
+  mut w = started
+  piece = Bytes(size: cfg.chunk.max(1).min(16777216), fill: 0x50)
+  while w.sent < size:
+    n = piece.length().min(size.sub(w.sent, saturate))
+    data = if n == piece.length(): piece else: piece.slice(0, n) ?: noBytes()
+    wrote = now w.write(data)
+    if wrote is not null:
+      now c.close()
+      return ServerEnd(kind: kind, sent: w.sent, ms: elapsedMs(start), error: errorText(wrote))
+  ended = now w.finish()
+  now c.close()
+  if ended is not null:
+    return ServerEnd(kind: kind, sent: w.sent, ms: elapsedMs(start), error: errorText(ended))
+  ServerEnd(kind: kind, sent: w.sent, ms: elapsedMs(start), error: "")
+
+fn writeAll(conn: Stream, data: Bytes, timeout_ms: int | null) -> null | IoError:
+  let c = conn
+  if timeout_ms is null:
+    done <= c.write(data)
+    return done
+  timed <= c.write(data, timeout_ms: timeout_ms)
+  timed
+
+// Accepts `cfg.conns` connections, each served by its own task, and gives
+// how each ended, in the order they were accepted.
+fn serveRound[clock, task](l: Listener, cfg: LoadConfig) -> List<ServerEnd>:
+  let listener = l
+  mut handles: List<Task<ServerEnd>> = []
+  let accepted = 0
+  let failed = ""
+  while accepted < cfg.conns and failed == "":
+    c <= listener.accept(timeout_ms: 60000)
+    if c is IoError:
+      now failed = "accept: " + c.message
+    else:
+      now handles.push(task serveClone(c, cfg))
+      now accepted = accepted.add(1, saturate)
+  mut ends: List<ServerEnd> = []
+  for h in handles:
+    e <= h
+    now ends.push(e)
+  if failed != "": now ends.push(ServerEnd(kind: "?", sent: 0, ms: 0, error: failed))
+  ends
+
+// One clone, as a client of `kind` makes it.
+fn clone[net, clock](port: Port, cfg: LoadConfig, kind: str, round: int) -> ClientEnd:
+  let start = clock.monoNs()
+  let head_ms = -1
+  s <= net.connect("127.0.0.1", port, timeout_ms: 30000)
+  if s is IoError:
+    return ClientEnd(
+      kind: kind
+      got: 0
+      head_ms: -1
+      ms: elapsedMs(start)
+      error: "connect: " + s.message
+    )
+  req = (
+    http.request(
+      "POST"
+      http.authority("127.0.0.1", port),
+      "/repo.git/git-upload-pack?kind=" + kind
+    ).header(
+      "Content-Type"
+      "application/x-git-upload-pack-request"
+    ).withBody("0014command=fetch\n0000".bytes()).withReadTimeout(cfg.read_timeout_ms)
+  )
+  sent <= http.send(s, req)
+  if sent is not http.Response:
+    return ClientEnd(
+      kind: kind
+      got: 0
+      head_ms: -1
+      ms: elapsedMs(start)
+      error: "head: " + errorText(sent)
+    )
+  now head_ms = elapsedMs(round)
+  now start = clock.monoNs()
+  mut body = sent.body
+  if kind == "stall":
+    await clock.sleepMs(cfg.stall_ms)
+    now body.close()
+    return ClientEnd(kind: kind, got: 0, head_ms: head_ms, ms: elapsedMs(start), error: "")
+  let got = 0
+  while true:
+    piece <= now body.read()
+    if piece is null: break
+    if piece is not Bytes:
+      return ClientEnd(
+        kind: kind
+        got: got
+        head_ms: head_ms
+        ms: elapsedMs(start)
+        error: errorText(piece)
+      )
+    now got = got.add(piece.length(), saturate)
+    if kind == "slow": await clock.sleepMs(cfg.slow_pause_ms)
+    if kind == "cut" and got >= cfg.cut_after:
+      now body.close()
+      return ClientEnd(kind: kind, got: got, head_ms: head_ms, ms: elapsedMs(start), error: "")
+  if got != cfg.bytes:
+    return ClientEnd(
+      kind: kind
+      got: got
+      head_ms: head_ms
+      ms: elapsedMs(start)
+      error: f'short: ${got} of ${cfg.bytes} bytes'
+    )
+  ClientEnd(kind: kind, got: got, head_ms: head_ms, ms: elapsedMs(start), error: "")
+
+// Every client at once; how each clone ended.
+fn driveRound[net, clock, task](port: Port, cfg: LoadConfig) -> List<ClientEnd>:
+  round = clock.monoNs()
+  mut handles: List<Task<ClientEnd>> = []
+  let i = 0
+  while i < cfg.conns:
+    now handles.push(task clone(port, cfg, kindOf(i, cfg), round))
+    now i = i.add(1, saturate)
+  mut ends: List<ClientEnd> = []
+  for h in handles:
+    e <= h
+    now ends.push(e)
+  ends
+
+// What a round measured, and the lines that say what went wrong.
+struct LoadReport:
+  wall_ms: int
+  received: int
+  p50_ms: int
+  p99_ms: int
+  head_p50_ms: int
+  head_p99_ms: int
+  peak_rss: int
+  problems: List<str>
+
+fn percentile(sorted: List<int>, pct: int) -> int:
+  if sorted.length() == 0: return 0
+  at = (sorted.length().sub(1, saturate).mul(pct, saturate) / 100)
+  sorted.get(at) ?: 0
+
+// Checks each end against what its kind should do; the server's side of
+// each connection knows its client's kind from the request.
+fn judge(cfg: LoadConfig, clients: List<ClientEnd>, servers: List<ServerEnd>) -> List<str>:
+  mut problems: List<str> = []
+  for c in clients:
+    if c.error != "": now problems.push(f'client ${c.kind}: ${c.error}')
+  problems.concat(serverProblems(cfg, servers))
+
+// The server's side of each kind:
+// 1. normal and slow: the body goes out whole.
+// 2. cut: the client hangs up partway through a body larger than any
+//    socket buffers, so the next write fails as a hang-up: a
+//    `ClosedError`, on native and on node alike.
+// 3. stall: with a write deadline shorter than the stall, the server
+//    gives up with a `TimedOutError` while the client is still there,
+//    less than `stall_ms` after the accept (the client's stall starts
+//    later, once it has the head). Without one, or with a longer one, it
+//    ends as a hang-up once the client goes.
+fn serverProblems(cfg: LoadConfig, servers: List<ServerEnd>) -> List<str>:
+  mut problems: List<str> = []
+  if servers.length() != cfg.conns:
+    now problems.push(f'the server saw ${servers.length()} connections, not ${cfg.conns}')
+  deadline = cfg.write_timeout_ms
+  times_out = (if deadline is int: deadline < cfg.stall_ms else: false)
+  for s in servers:
+    hung_up = s.error.startsWith("ClosedError: ")
+    timed = s.error.startsWith("TimedOutError: ")
+    at = f'server ${s.kind}, ${s.sent} bytes after ${s.ms} ms'
+    if s.kind == "normal" or s.kind == "slow":
+      if s.error != "": now problems.push(f'${at}: ${s.error}')
+    elif s.kind == "cut":
+      if not hung_up: now problems.push(f'${at}: ended "${s.error}", not as a hang-up')
+    elif s.kind == "stall" and times_out:
+      if not timed:
+        now problems.push(f'${at}: ended "${s.error}", not with its write deadline')
+      elif s.ms >= cfg.stall_ms:
+        now problems.push(f'${at}: timed out only once its client was gone')
+    elif s.kind == "stall":
+      (if not hung_up: now problems.push(f'${at}: ended "${s.error}", not as a hang-up'))
+    else:
+      now problems.push(f'${at}: ${s.error}')
+  problems
+
+fn report[clock, mem](
+  cfg: LoadConfig
+  start: int
+  clients: List<ClientEnd>
+  problems: List<str>
+) -> LoadReport:
+  wall = elapsedMs(start)
+  let received = 0
+  mut times: List<int> = []
+  mut heads: List<int> = []
+  for c in clients:
+    now received = received.add(c.got, saturate)
+    if c.kind == "normal" and c.error == "": now times.push(c.ms)
+    if c.head_ms >= 0: now heads.push(c.head_ms)
+  sorted = times.sorted()
+  sorted_heads = heads.sorted()
+  r <= mem.resident()
+  peak = if r is IoError: -1 else: r.peakBytes
+  LoadReport(
+    wall_ms: wall
+    received: received
+    p50_ms: percentile(sorted, 50)
+    p99_ms: percentile(sorted, 99)
+    head_p50_ms: percentile(sorted_heads, 50)
+    head_p99_ms: percentile(sorted_heads, 99)
+    peak_rss: peak
+    problems: problems
+  )
+
+fn mib(n: int) -> str:
+  (n / 1048576).text() + " MiB"
+
+fn showReport(cfg: LoadConfig, r: LoadReport) -> str:
+  rate = if r.wall_ms > 0: (r.received / 1048576).mul(1000, saturate) / r.wall_ms else: 0
+  head = f'load ${cfg.mode}: ${cfg.conns} conns x ${mib(cfg.bytes)} (chunk ${cfg.chunk}, slow ${cfg.slow}, cut ${cfg.cut}, stall ${cfg.stall}, write timeout ${cfg.write_timeout_ms ?: -1} ms)'
+  body = f'  wall ${r.wall_ms} ms, received ${mib(r.received)}, ${rate} MiB/s, head after p50 ${r.head_p50_ms} ms p99 ${r.head_p99_ms} ms, body p50 ${r.p50_ms} ms p99 ${r.p99_ms} ms, peak RSS ${mib(r.peak_rss)}'
+  mut lines: List<str> = [head, body]
+  for p in r.problems:
+    now lines.push("  problem: " + p)
+  lines.join("\n")
+
+// A round in one process: the server's tasks and the clients' tasks.
+fn loadRound[net, listen, clock, random, task, mem](cfg: LoadConfig) -> LoadReport | IoError:
+  bound <= bindLoad()!
+  start = clock.monoNs()
+  served = task serveRound(bound.listener, cfg)
+  clients <= driveRound(bound.port, cfg)
+  servers <= served
+  let l = bound.listener
+  now l.close()
+  await report(cfg, start, clients, judge(cfg, clients, servers))
+
+struct LoadBound:
+  listener: Listener
+  port: Port
+
+// Drawn below the ephemeral range by lsc/testing.
+fn bindLoad[listen, random]() -> LoadBound | IoError:
+  got <= testing.listenFree()
+  if got is IoError: return got
+  (l, p) = got
+  LoadBound(listener: l, port: p)
+
+// The small round main runs with the unit cases: it fails on any problem,
+// with the round's report. It prints nothing itself, since its timings
+// vary and main's output is compared whole (tests/l6_http.rs).
+fn loadCases[net, listen, clock, random, task, mem]() -> int | TestFailure | IoError:
+  cfg = smallLoad()
+  r <= loadRound(cfg)!
+  if r.problems.length() > 0: return TestFailure(message: showReport(cfg, r))
+  1
+
+// `--name value` flags over the small round's settings.
+fn loadConfigFrom(argv: List<str>) -> LoadConfig | TestFailure:
+  mut cfg = smallLoad()
+  let i = 1
+  while i < argv.length():
+    name = argv[i]
+    value = argv.get(i.add(1, saturate)) ?: return TestFailure(message: f'${name} needs a value')
+    now i = i.add(2, saturate)
+    if name == "--mode":
+      if value != "stream" and value != "buffered":
+        return TestFailure(message: f'--mode: "stream" or "buffered", not "${value}"')
+      now cfg.mode = value
+      continue
+    n = parseCount(value) ?: return TestFailure(message: f'${name}: not a number: ${value}')
+    if name == "--conns":
+      now cfg.conns = n
+    elif name == "--mb":
+      now cfg.bytes = n.mul(1048576, saturate)
+    elif name == "--kb":
+      now cfg.bytes = n.mul(1024, saturate)
+    elif name == "--chunk":
+      now cfg.chunk = n
+    elif name == "--slow":
+      now cfg.slow = n
+    elif name == "--slow-pause-ms":
+      now cfg.slow_pause_ms = n
+    elif name == "--cut":
+      now cfg.cut = n
+    elif name == "--cut-after-kb":
+      now cfg.cut_after = n.mul(1024, saturate)
+    elif name == "--stall":
+      now cfg.stall = n
+    elif name == "--stall-ms":
+      now cfg.stall_ms = n
+    elif name == "--write-timeout-ms":
+      now cfg.write_timeout_ms = (if n == 0: null else: n)
+    elif name == "--read-timeout-ms":
+      now cfg.read_timeout_ms = n
+    else:
+      return TestFailure(message: "unknown flag: " + name)
+  cfg
+
+fn parseCount(s: str) -> int | null:
+  if s == "": return null
+  let n = 0
+  for b in s.bytes():
+    d = int(b) - 48
+    if d < 0 or d > 9: return null
+    now n = n.mul(10, saturate).add(d, saturate)
+  n
+
+// `load [flags]`: one round in this process.
+fn loadMain[args, net, listen, clock, random, task, mem, log]() -> null | TestFailure | IoError:
+  cfg = loadConfigFrom(args.list())!
+  r <= loadRound(cfg)!
+  _ <= log.out(showReport(cfg, r))
+  if r.problems.length() > 0: return TestFailure(message: f'load: ${r.problems.length()} problems')
+  null
+
+// `load-serve <port> [flags]`: the server's half; its report has the
+// server's own peak memory.
+fn loadServeMain[args, listen, clock, task, mem, log]() -> null | TestFailure | IoError:
+  argv = args.list()
+  port = parsePort(argv.get(1) ?: "")
+  // `Port(0)` is `parsePort`'s "not a port": refuse it, since
+  // `listen.tcp(Port(0))` would listen on a port load-drive can't know.
+  if port.number == 0:
+    return TestFailure(message: "load-serve: bad port")
+  rest = [argv.get(0) ?: ""].concat(argv.slice(2, argv.length()) ?: [])
+  cfg = loadConfigFrom(rest)!
+  l <= listen.tcp(port)
+  let listener = l!
+  _ <= log.out("listening")
+  start = clock.monoNs()
+  servers <= serveRound(listener, cfg)
+  now listener.close()
+  let sent = 0
+  let cut = 0
+  let stalled = 0
+  mut whole: List<int> = []
+  for s in servers:
+    now sent = sent.add(s.sent, saturate)
+    if s.kind == "normal" and s.error == "": now whole.push(s.ms)
+    if s.kind == "cut": now cut = cut.add(1, saturate)
+    if s.kind == "stall": now stalled = stalled.add(1, saturate)
+  times = whole.sorted()
+  problems = serverProblems(cfg, servers)
+  r <= mem.resident()
+  peak = if r is IoError: -1 else: r.peakBytes
+  _ <= log.out(
+    f'load-serve ${cfg.mode}: ${servers.length()} conns (${cut} cut and ${stalled} stalled, as asked), sent ${mib(sent)} in ${elapsedMs(start)} ms, normal responses whole after p50 ${percentile(times, 50)} ms p99 ${percentile(times, 99)} ms, peak RSS ${mib(peak)}'
+  )
+  for p in problems:
+    _ <= log.out("  problem: " + p)
+  if problems.length() > 0:
+    return TestFailure(message: f'load-serve: ${problems.length()} problems')
+  null
+
+// `load-drive <port> [flags]`: the clients' half.
+fn loadDriveMain[args, net, clock, task, mem, log]() -> null | TestFailure | IoError:
+  argv = args.list()
+  port = parsePort(argv.get(1) ?: "")
+  rest = [argv.get(0) ?: ""].concat(argv.slice(2, argv.length()) ?: [])
+  cfg = loadConfigFrom(rest)!
+  start = clock.monoNs()
+  clients <= driveRound(port, cfg)
+  mut problems: List<str> = []
+  for c in clients:
+    if c.error != "": now problems.push(f'client ${c.kind}: ${c.error}')
+  r <= report(cfg, start, clients, problems)
+  _ <= log.out(showReport(cfg, r))
+  if problems.length() > 0:
+    return TestFailure(message: f'load-drive: ${problems.length()} problems')
+  null

@@ -1,0 +1,112 @@
+import jobs
+
+// A replay's cost at size, with the jobs ending in a realistic order:
+// n ended jobs, enqueued 50 ms apart, as a
+// snapshot writes them (id order), where most end within 5 s of their
+// enqueue, 10% end after retries up to 30 minutes later, 2% were
+// scheduled up to a day ahead, and 1% are long units of up to 2 hours,
+// so end order differs from id order as it does on a server. It times
+// the snapshot's replay into an empty state, applied in place as the log
+// store does, and reads the process's resident memory before and after.
+// It uses only API that main has too, so the same program measures main
+// for the comparison. Run it on a build host:
+// `lsc run lib/jobs/harness/replaybench/ -- [sizes...]`.
+
+fn kind() -> jobs.Kind:
+  jobs.Kind(name: "noop", timeout_ms: 60_000, max_attempts: 3)
+
+fn endedJob(id: int, r: int) -> jobs.Job:
+  enq = id.mul(50, saturate).add(1_000_000, saturate)
+  pick = r % 100
+  let delay = r / 100 % 5_000
+  let state: jobs.JobState = .completed
+  if pick < 10:
+    now delay = r / 100 % 1_800_000
+    if pick < 3: now state = .discarded
+  elif pick < 12:
+    now delay = r / 100 % 86_400_000
+  elif pick < 13:
+    now delay = r / 100 % 7_200_000
+  jobs.Job(
+    id: id
+    kind: "noop"
+    queue: "default"
+    args: "{}"
+    state: state
+    attempt: 1
+    max_attempts: 3
+    timeout_ms: 60_000
+    created_ms: enq
+    due_ms: enq
+    attempted_ms: enq
+    finished_ms: enq.add(delay, saturate)
+  )
+
+fn records(n: int) -> List<jobs.Change>:
+  mut cs: List<jobs.Change> = [
+    jobs.Began(version: jobs.logVersion(), next_id: n.add(1, saturate), at_ms: 0)
+  ]
+  let seed = 7
+  let id = 1
+  while id <= n:
+    now seed = seed.mul(48271, saturate) % 2147483647
+    now cs.push(jobs.Enqueued(job: endedJob(id, seed)))
+    now id = id.add(1, saturate)
+  cs
+
+fn rssKb[fs]() -> int:
+  text = fs.readTextStrict("/proc/self/status").await catch return -1
+  for line in text.split("\n"):
+    if line.startsWith("VmRSS:"):
+      digits = (line.slice(6) ?: "").trim().split(" ").first() ?: ""
+      return int.parse(digits) catch -1
+  -1
+
+fn sizes[args]() -> List<int>:
+  given = [for a in args.list(): if n := (int.parse(a) catch null): n]
+  if given.length() > 0: return given
+  [200_000, 1_200_000]
+
+fn main[args, log, fs, clock]():
+  for n in sizes():
+    cs = records(n)
+    before <= rssKb()
+    t = clock.monoNs()
+    mut st = jobs.emptyState()
+    for c in cs:
+      now st.apply(c, 0)
+    took = clock.monoNs().sub(t, saturate) / 1_000_000
+    after <= rssKb()
+    _ <= log.out(
+      f'replay n=${n}: ${took} ms; resident ${before / 1024} MB before, ${after / 1024} MB after (+${after.sub(before, saturate) / 1024} MB); ${st.jobs.length()} jobs'
+    )
+    // Then 1,000 worker rounds on that state, in place: an enqueue, its
+    // lease, start and Done, each timed with its apply.
+    let enq_w = 0
+    let fin_w = 0
+    let fin_sum = 0
+    let r = 0
+    while r < 1000:
+      let t1 = clock.monoNs()
+      e = jobs.enqueueJob(st, jobs.EnqueueRequest(kind: "noop"), kind(), 2_000_000_000)
+      for c in e.changes:
+        now st.apply(c, 0)
+      now enq_w = enq_w.max(clock.monoNs().sub(t1, saturate) / 1000)
+      f = jobs.fetchJobs(st, "w", ["default"], ["noop"], ["h"], 2_000_000_000)
+      for c in f.changes:
+        now st.apply(c, 0)
+      for j in f.jobs:
+        b = jobs.startRun(st, j.id, "h", 2_000_000_000)
+        for c in b.changes:
+          now st.apply(c, 0)
+        now t1 = clock.monoNs()
+        d = jobs.finishRun(st, j.id, "h", jobs.Done(), 2_000_000_000, 0)
+        for c in d.changes:
+          now st.apply(c, 0)
+        us = clock.monoNs().sub(t1, saturate) / 1000
+        now fin_w = fin_w.max(us)
+        now fin_sum = fin_sum.add(us, saturate)
+      now r = r + 1
+    _ <= log.out(
+      f'rounds n=${n}: enqueue worst ${enq_w} us; finish worst ${fin_w} us, mean ${fin_sum / 1000} us'
+    )

@@ -1,0 +1,2034 @@
+// disk_test: the database on real files (docs/file-layer.md, "os" and
+// "Tests", items 1, 4 and 5). UnixFile reads, writes, truncates and syncs
+// as os_unix.c does; disk.openFiles opens the database and its journal with
+// SQLite's flags; a database written, committed and reopened reads back;
+// the hot journal a real sqlite3 left when it was killed mid-transaction is
+// rolled back; and a database over 1 GiB that a real sqlite3 wrote reads
+// back, around the lock-byte page. `ci` runs it natively and `ci_node` on
+// node. On node every lock succeeds (lightscript docs/file-handle.md,
+// "Node", item 2), so there it checks the lock levels only; os_test checks
+// the byte ranges, and tests/twoproc_test the OS locks across two
+// processes.
+import sqlite/api
+import sqlite/btree
+import sqlite/os
+import sqlite/pager
+import sqlite/record
+import sqlite/value
+import check
+import disk
+import registry
+
+pub fn run[log, fs, task, random, clock](dir: str) -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  now counts <= fileCases(counts, dir)
+  now counts <= openCases(counts, dir)
+  now counts <= roundTrip(counts, dir)
+  now counts <= hotJournal(counts, dir)
+  now counts <= bigFile(counts, dir)
+  now counts <= databaseCases(counts, dir)
+  now counts <= formatCases(counts, dir)
+  now counts <= vacuumCases(counts, dir)
+  now counts <= walCases(counts, dir)
+  now counts <= lockCases(counts, dir)
+  now counts <= busyCases(counts, dir)
+  now counts <= sharedLogCases(counts, dir)
+  now counts <= sharedTruncateCases(counts, dir)
+  now counts <= readOnlyLogCases(counts, dir)
+  now counts <= staleLogCases(counts, dir)
+  now counts <= indexUpdateCases(counts, dir)
+  now counts <= companionModeCases(counts, dir)
+  now counts <= readOnlyWalModeCases(counts, dir)
+  now counts <= linkedWalFitCases(counts, dir)
+  counts
+
+fn same[log](counts: check.Counts, name: str, got: str, want: str) -> check.Counts:
+  check.tally(counts, check.same("disk", name, got, want).await)
+
+fn rw() -> int:
+  disk.openReadWrite()
+
+fn rwc() -> int:
+  disk.openReadWrite().bitOr(disk.openCreate())
+
+fn osText(r: null | os.Rc) -> str:
+  if r is os.Rc: return "rc " + r.code.text()
+  "ok"
+
+fn btText(r: null | btree.Rc) -> str:
+  if r is btree.Rc: return "rc " + r.code.text()
+  "ok"
+
+fn sizeText(s: int | os.Rc) -> str:
+  if s is os.Rc: return "rc " + s.code.text()
+  s.text()
+
+fn readResult(r: os.Read | os.Rc) -> str:
+  if r is os.Rc: return "rc " + r.code.text()
+  r.data.hex() + (if r.short: " short" else: "")
+
+fn openText(r: disk.Files | os.Rc) -> str:
+  if r is os.Rc: return "rc " + r.code.text()
+  "opened"
+
+fn reservedText(r: bool | os.Rc) -> str:
+  if r is os.Rc: return "rc " + r.code.text()
+  r.text()
+
+// Each path's size, or why it has none ("not found"), joined by ", ".
+fn infos[fs](paths: List<str>) -> str:
+  let out = ""
+  for path in paths:
+    i <= fs.info(path)
+    t = if i is IoError: i.message else: i.size.text()
+    now out = if out == "": t else: out + ", " + t
+  out
+
+fn bytesOf(s: str) -> Bytes:
+  Bytes.fromHex(s) ?: Bytes.withCapacity(0)
+
+// UnixFile on a new file.
+fn fileCases[log, fs](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  opened <= disk.openFiles(dir + "/a.db", rwc())
+  if opened is os.Rc: return await same(counts, "file: open", osText(opened), "ok")
+  mut f = opened.db
+  mut j = opened.journal
+  now counts <= same(
+    counts
+    "file: both files made",
+    sizeText((now f.size()).await) + " " + sizeText(now j.size()) + " " + opened.read_only.text()
+    "0 0 false"
+  )
+  w <= now f.write(4096, bytesOf("61626364"))
+  now counts <= same(
+    counts
+    "file: a write past the end",
+    osText(w) + " " + sizeText((now f.size()).await)
+    "ok 4100"
+  )
+  now counts <= same(
+    counts
+    "file: a read past the end is zero-filled"
+    readResult((now f.read(4096, 8)).await)
+    "6162636400000000 short"
+  )
+  now counts <= same(
+    counts
+    "file: the gap reads as zeros"
+    readResult((now f.read(0, 4)).await)
+    "00000000"
+  )
+  t <= now f.truncate(4098)
+  now counts <= same(
+    counts
+    "file: truncate",
+    osText(t) + " " + sizeText((now f.size()).await) + " " + readResult((now f.read(4096, 4)).await)
+    "ok 4098 61620000 short"
+  )
+  now counts <= same(
+    counts
+    "file: sync",
+    osText((now f.sync(os.syncNormal())).await) + " " + osText((now f.sync(os.syncFull())).await)
+    "ok ok"
+  )
+  // RESERVED needs SHARED first, and PENDING is never asked for alone.
+  now counts <= same(
+    counts
+    "file: RESERVED from no lock",
+    osText(now f.lock(os.reservedLock())) + " " + f.level.text()
+    "rc 15 0"
+  )
+  l1 = osText(now f.lock(os.sharedLock())) + f.level.text()
+  c1 = reservedText((now f.checkReservedLock()).await)
+  l2 = osText(now f.lock(os.reservedLock())) + f.level.text()
+  c2 = reservedText((now f.checkReservedLock()).await)
+  l3 = osText(now f.lock(os.exclusiveLock())) + f.level.text()
+  u1 = osText(now f.unlock(os.sharedLock())) + f.level.text()
+  u2 = osText(now f.unlock(os.noLock())) + f.level.text()
+  now counts <= same(
+    counts
+    "file: lock moves"
+    f'${l1} ${c1} ${l2} ${c2} ${l3} ${u1} ${u2}'
+    "ok1 false ok2 true ok4 ok1 ok0"
+  )
+  now counts <= same(
+    counts
+    "file: sector size, characteristics",
+    f.sectorSize().text() + " " + f.characteristics().text()
+    "4096 4096"
+  )
+  now counts <= same(
+    counts
+    "file: a negative offset"
+    readResult((now f.read(-1, 4)).await)
+    "rc 266"
+  )
+  held = now f.lock(os.sharedLock())
+  now f.close()
+  now counts <= same(
+    counts
+    "file: after close",
+    (
+      readResult((now f.read(0, 4)).await)
+      + " "
+      + osText((now f.write(0, bytesOf("00"))).await)
+      + " "
+      + sizeText((now f.size()).await)
+    )
+    "rc 266 rc 778 rc 1802"
+  )
+  now j.close()
+  counts
+
+// disk.openFiles' flags, and what it makes.
+fn openCases[log, fs](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  m1 <= disk.openFiles(dir + "/missing.db", rw())
+  m2 <= disk.openFiles(dir + "/missing.db", disk.openReadOnly())
+  m3 <= disk.openFiles(dir, rwc())
+  now counts <= same(
+    counts
+    "open: missing, missing read-only, a directory",
+    openText(m1) + ", " + openText(m2) + ", " + openText(m3)
+    "rc 14, rc 14, rc 14"
+  )
+  i1 <= infos([dir + "/missing.db", dir + "/missing.db-journal"])
+  now counts <= same(counts, "open: nothing made", i1, "not found, not found")
+  // A database with no journal: read-only, it makes none, and its journal
+  // is empty; read-write, the journal is made, empty.
+  wrote <= fs.writeBytes(dir + "/b.db", bytesOf("00112233"))
+  ro <= disk.openFiles(dir + "/b.db", disk.openReadOnly())
+  if ro is os.Rc: return await same(counts, "open: read-only", osText(ro), "ok")
+  mut rf = ro.db
+  mut rj = ro.journal
+  i2 <= infos([dir + "/b.db-journal"])
+  now counts <= same(
+    counts
+    "open: read-only",
+    (
+      ro.read_only.text()
+      + " "
+      + readResult((now rf.read(0, 4)).await)
+      + " "
+      + osText((now rf.write(0, bytesOf("ff"))).await)
+      + " "
+      + sizeText(now rj.size())
+      + " "
+      + i2
+    )
+    "true 00112233 rc 778 0 not found"
+  )
+  now rf.close()
+  now rj.close()
+  wr <= disk.openFiles(dir + "/b.db", rw())
+  if wr is os.Rc: return await same(counts, "open: read-write", osText(wr), "ok")
+  mut wf = wr.db
+  mut wj = wr.journal
+  w3 = osText((now wf.write(4, bytesOf("44"))).await)
+  i3 <= infos([dir + "/b.db", dir + "/b.db-journal"])
+  now counts <= same(
+    counts
+    "open: read-write makes the journal",
+    wr.read_only.text() + " " + w3 + " " + i3
+    "false ok 5, 0"
+  )
+  now wf.close()
+  now wj.close()
+  counts
+
+fn fileOptions(read_only: bool) -> pager.Options:
+  pager.Options(
+    memory: false
+    no_sync: false
+    full_sync: true
+    seed: 11
+    cache_pages: 8
+    omit_journal: false
+    read_only: read_only
+  )
+
+fn openBtree[fs](path: str, flags: int, page_size: int) -> btree.Btree | str:
+  files <= disk.openFiles(path, flags)
+  if files is os.Rc: return "open: rc " + files.code.text()
+  p = pager.open(files.db as os.File, files.journal, fileOptions(files.read_only), page_size)
+  bt = btree.openPaged(p)
+  if bt is btree.Rc: return "btree: rc " + bt.code.text()
+  bt
+
+// Row i of the round trip: "row i", then i's digits repeated, (i % 4) *
+// 500 characters long, so a quarter of the rows spill onto overflow
+// pages of 1024 bytes.
+fn wantRow(i: int) -> List<value.Value>:
+  digits = i.text()
+  let c = ""
+  while c.length() < (i % 4) * 500:
+    now c = c + digits
+  c2 = c.slice(0, (i % 4) * 500) ?: c
+  [value.SqlText(v: ("row " + i.text()).bytes()), value.SqlText(v: c2.bytes())]
+
+fn valueText(v: value.Value) -> str:
+  if v is value.SqlText:
+    t = v.v.text()
+    if t is str: return t
+  "?"
+
+fn rowText(r: List<value.Value>) -> str:
+  let s = ""
+  for v in r:
+    now s = s + (if s == "": "" else: "|") + valueText(v)
+  s
+
+// A table walked in order: rowids 1 to n, each row as want has it, or the
+// first difference.
+fn walkRows(mut bt: btree.Btree, root: int, n: int) -> str:
+  c = now bt.tableCursor(root, false)
+  if c is btree.Rc: return "cursor: rc " + c.code.text()
+  let k = 0
+  let more = now bt.first(c)
+  while more is bool and more:
+    now k = k.add(1, saturate)
+    id = now bt.rowid(c)
+    rec = now bt.record(c)
+    if id != k: return f'row ${k}: rowid ${if id is int: id.text() else: "rc"}'
+    if rec is btree.Rc: return f'row ${k}: rc ${rec.code}'
+    got = rowText(record.decodeRecord(rec) ?: [])
+    want = rowText(wantRow(k))
+    if got != want: return f'row ${k}: ${got.slice(0, 40) ?: got}'
+    now more = now bt.next(c)
+  now bt.closeCursor(c)
+  if more is btree.Rc: return "next: rc " + more.code.text()
+  if k != n: return f'${k} rows, want ${n}'
+  "ok"
+
+fn integrityText(mut bt: btree.Btree, roots: List<int>) -> str:
+  r = now bt.integrityCheck(roots, 100)
+  if r is btree.Rc: return "rc " + r.code.text()
+  if r.n_err == 0: return "ok"
+  r.message
+
+// A database made, filled and committed here, then read back by a new
+// connection, and refused a write when opened read-only.
+fn roundTrip[log, fs](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  path = dir + "/round.db"
+  made <= openBtree(path, rwc(), 1024)
+  if made is str: return await same(counts, "round trip: open", made, "a Btree")
+  mut bt = made
+  b = now bt.beginTrans(true)
+  root = now bt.createTable(true)
+  if root is btree.Rc:
+    return await same(counts, "round trip: create", "rc " + root.code.text(), "a root")
+  c = now bt.tableCursor(root, true)
+  if c is btree.Rc:
+    return await same(counts, "round trip: cursor", "rc " + c.code.text(), "a cursor")
+  let i = 1
+  let bad = ""
+  while i <= 300 and bad == "":
+    r = now bt.tableInsert(
+      c
+      i
+      record.encodeRecord(wantRow(i))
+      0
+      btree.InsertFlags(append: true, save_position: false)
+    )
+    if r is btree.Rc: now bad = f'insert ${i}: rc ${r.code}'
+    now i = i.add(1, saturate)
+  now bt.closeCursor(c)
+  cm = now bt.commit()
+  now counts <= same(
+    counts
+    "round trip: write and commit",
+    btText(b) + " " + root.text() + " " + bad + btText(cm)
+    "ok 2 ok"
+  )
+  now bt.close()
+  // The file: SQLite's header, and the journal truncated at the commit.
+  i4 <= infos([path + "-journal"])
+  now counts <= same(counts, "round trip: the journal after commit", i4, "0")
+  hf <= disk.openFiles(path, disk.openReadOnly())
+  if hf is disk.Files:
+    mut h = hf.db
+    head <= now h.read(0, 18)
+    now counts <= same(
+      counts
+      "round trip: the header"
+      readResult(head),
+      "53514c69746520666f726d6174203300" + "0400"
+    )
+    now h.close()
+    mut hj = hf.journal
+    now hj.close()
+  again <= openBtree(path, rw(), 4096)
+  if again is str: return await same(counts, "round trip: reopen", again, "a Btree")
+  mut bt2 = again
+  b2 = now bt2.beginTrans(false)
+  now counts <= same(
+    counts
+    "round trip: read back",
+    btText(b2) + " " + walkRows(mut bt2, 2, 300) + " " + integrityText(mut bt2, [1, 2])
+    "ok ok ok"
+  )
+  now bt2.close()
+  ro <= openBtree(path, disk.openReadOnly(), 4096)
+  if ro is str: return await same(counts, "round trip: read-only", ro, "a Btree")
+  mut bt3 = ro
+  b3 = now bt3.beginTrans(false)
+  now counts <= same(
+    counts
+    "round trip: read-only",
+    btText(b3) + " " + walkRows(mut bt3, 2, 300) + " " + btText(now bt3.beginTrans(true))
+    "ok ok rc 8"
+  )
+  now bt3.close()
+  counts
+
+// The bytes of a fixture kept as `xxd -p` hex text.
+fn fixture[fs](name: str) -> Bytes | str:
+  path = "lib/sqlite/tests/testdata/files/" + name
+  text <= fs.readTextStrict(path)
+  if text is IoError: return path + ": " + text.message
+  Bytes.fromHex(text.replace("\n", "")) ?: path + ": not hex"
+
+// hot-4096: table t at root 2, 400 rows; index tb on b at root 20.
+fn oldRows(mut bt: btree.Btree) -> str:
+  c = now bt.tableCursor(2, false)
+  if c is btree.Rc: return "cursor: rc " + c.code.text()
+  let k = 0
+  let more = now bt.first(c)
+  while more is bool and more:
+    now k = k.add(1, saturate)
+    rec = now bt.record(c)
+    if rec is btree.Rc: return f'row ${k}: rc ${rec.code}'
+    r = record.decodeRecord(rec) ?: []
+    b = valueText(r.get(1) ?: value.SqlNull())
+    want = "old " + (if k < 10: "000" elif k < 100: "00" elif k < 1000: "0" else: "") + k.text()
+    if b != want: return f'row ${k}: ${b}'
+    now more = now bt.next(c)
+  now bt.closeCursor(c)
+  if k != 400: return f'${k} rows'
+  "ok"
+
+// A hot journal, one way: a database and the hot journal a real sqlite3
+// left when it was killed mid-transaction
+// (tests/testdata/files/hot-4096.sql), after it had written changed pages
+// into the file. Read-only, the open is SQLITE_READONLY_ROLLBACK;
+// read-write, the journal is played back: every row is old again, the file
+// is SQLite's size, and the journal is truncated.
+fn hotJournal[log, fs](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  db <= fixture("hot-4096.hex")
+  if db is str: return await same(counts, "hot: fixture", db, "bytes")
+  jr <= fixture("hot-4096-journal.hex")
+  if jr is str: return await same(counts, "hot: fixture", jr, "bytes")
+  path = dir + "/hot.db"
+  w1 <= fs.writeBytes(path, db)
+  w2 <= fs.writeBytes(path + "-journal", jr)
+  ro <= openBtree(path, disk.openReadOnly(), 4096)
+  now counts <= same(counts, "hot: read-only", if ro is str: ro else: "a Btree", "btree: rc 776")
+  if ro is btree.Btree:
+    mut r = ro
+    now r.close()
+  opened <= openBtree(path, rw(), 4096)
+  if opened is str: return await same(counts, "hot: open", opened, "a Btree")
+  mut bt = opened
+  b = now bt.beginTrans(false)
+  now counts <= same(
+    counts
+    "hot: rolled back",
+    btText(b) + " " + oldRows(mut bt) + " " + integrityText(mut bt, [1, 2, 20])
+    "ok ok ok"
+  )
+  now bt.close()
+  i5 <= infos([path, path + "-journal"])
+  now counts <= same(counts, "hot: the files after", i5, "90112, 0")
+  // A journal that is there but does not open, here a directory at its
+  // path, is hot, as hasHotJournal's SQLITE_CANTOPEN branch has it: the
+  // open is SQLITE_READONLY_ROLLBACK over the half-written database, read
+  // only or read-write, and no error over an empty database.
+  odd = dir + "/unopened.db"
+  w3 <= fs.writeBytes(odd, db)
+  d1 <= fs.makeDir(odd + "-journal", mode: 0o700)
+  u1 <= openBtree(odd, disk.openReadOnly(), 4096)
+  u2 <= openBtree(odd, rw(), 4096)
+  empty = dir + "/unopened-empty.db"
+  w4 <= fs.writeBytes(empty, Bytes.withCapacity(0))
+  d2 <= fs.makeDir(empty + "-journal", mode: 0o700)
+  u3 <= openBtree(empty, disk.openReadOnly(), 4096)
+  t1 = if u1 is str: u1 else: "a Btree"
+  t2 = if u2 is str: u2 else: "a Btree"
+  t3 = if u3 is str: u3 else: "a Btree"
+  for u in [u1, u2, u3]:
+    if u is btree.Btree:
+      mut x = u
+      now x.close()
+  now counts <= same(
+    counts
+    "hot: a journal that does not open",
+    t1 + ", " + t2 + ", " + t3
+    "btree: rc 776, btree: rc 776, a Btree"
+  )
+  counts
+
+// A dump kept as `xxd -a -c 256 -g 0` lines, "offset: hex", with only
+// the lines that hold a nonzero byte and the last line (big-65536.sql),
+// written back into path at each line's offset. Writes past the end
+// leave holes, so the file is sparse; its size is the last line's end.
+fn unsparse[fs](name: str, path: str) -> str:
+  src = "lib/sqlite/tests/testdata/files/" + name
+  text <= fs.readTextStrict(src)
+  if text is IoError: return src + ": " + text.message
+  opened <= disk.openFiles(path, rwc())
+  if opened is os.Rc: return "open: rc " + opened.code.text()
+  mut f = opened.db
+  mut j = opened.journal
+  let bad = ""
+  for line in text.split("\n"):
+    if line != "" and bad == "":
+      at = Bytes.fromHex(line.slice(0, 8) ?: "")
+      data = Bytes.fromHex(line.slice(10, line.length()) ?: "")
+      if at is Bytes and at.length() == 4 and data is Bytes and line.slice(8, 10) == ": ":
+        w <= now f.write(btree.u32At(at, 0), data)
+        if w is os.Rc: now bad = f'write: rc ${w.code}'
+      else:
+        now bad = src + ": not a dump line: " + (line.slice(0, 20) ?: line)
+  size = sizeText((now f.size()).await)
+  now f.close()
+  now j.close()
+  if bad != "": return bad
+  size
+
+// Row 3 of big-65536: the numbers 1 to 16716, eight digits each.
+fn bigRow() -> Bytes:
+  let s = ""
+  let i = 1
+  while i <= 16716:
+    d = i.text()
+    now s = s + ("0000000".slice(0, 8 - d.length()) ?: "") + d
+    now i = i.add(1, saturate)
+  s.bytes()
+
+// The read side of a big file: a database over 1 GiB that a real sqlite3
+// wrote (tests/testdata/files/big-65536.sql), rebuilt here as a sparse file
+// from its dump. Page 16385 holds the byte at 1 GiB, the lock-byte page:
+// row 3's overflow chain goes from 16384 to 16386 around it, sqlite3 never
+// wrote it, and no B-tree or the freelist names it. The other 16381 pages
+// are on the freelist, zeroed by secure_delete.
+fn bigFile[log, fs](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  path = dir + "/big.db"
+  made <= unsparse("big-65536.dump", path)
+  now counts <= same(counts, "big: the file, 16386 pages of 65536", made, "1073872896")
+  opened <= openBtree(path, disk.openReadOnly(), 4096)
+  if opened is str: return await same(counts, "big: open", opened, "a Btree")
+  mut bt = opened
+  b = now bt.beginTrans(false)
+  now counts <= same(
+    counts
+    "big: integrity, the freelist",
+    btText(b) + " " + integrityText(mut bt, [1, 2]) + " " + bt.getMeta(0).text()
+    "ok ok 16381"
+  )
+  c = now bt.tableCursor(2, false)
+  if c is btree.Rc: return await same(counts, "big: cursor", "rc " + c.code.text(), "a cursor")
+  let got = ""
+  f = now bt.first(c)
+  id = now bt.rowid(c)
+  rec = now bt.record(c)
+  if f is btree.Rc:
+    now got = "first: rc " + f.code.text()
+  elif rec is btree.Rc:
+    now got = "record: rc " + rec.code.text()
+  else:
+    r = record.decodeRecord(rec) ?: []
+    v = r.get(1) ?: value.SqlNull()
+    now got = if v is value.SqlBlob:
+      (if v.v == bigRow(): "the numbers" else: f'${v.v.length()} bytes, not the numbers')
+    else:
+      "not a blob"
+    now got = (if id is int: id.text() else: "rc") + " " + got
+  n = now bt.next(c)
+  now bt.closeCursor(c)
+  now counts <= same(
+    counts
+    "big: row 3 across the lock-byte page",
+    got + " " + (if n is bool: n.text() else: "rc")
+    "3 the numbers false"
+  )
+  now bt.close()
+  counts
+
+fn errText(e: api.SqlError) -> str:
+  f'${api.errorCode(e)}: ${api.errorMessage(e)}'
+
+fn execText(r: null | api.SqlError) -> str:
+  if r is api.SqlError: return errText(r)
+  "ok"
+
+// Each row's columns as text, joined by commas, rows by spaces.
+fn rowsText(r: api.Rows | api.SqlError) -> str:
+  if r is api.SqlError: return errText(r)
+  mut rows: List<str> = []
+  for row in r.rows:
+    let s = ""
+    let i = 0
+    while i < row.length():
+      t = row.text(i) ?: "NULL"
+      now s = if i == 0: t else: s + "," + t
+      now i = i.add(1, saturate)
+    now rows.push(s)
+  if rows.length() == 0: return "no rows"
+  let out = ""
+  for s in rows:
+    now out = if out == "": s else: out + " " + s
+  out
+
+// disk.openDatabase, through the api (docs/api.md, "Files"): a database
+// written, closed and opened again read-only; the errors for a missing
+// file and one that is not a database; and two files SQLite 3.54.0
+// wrote, read through SQL, schema format 4's descending index included.
+fn databaseCases[log, fs, random](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  path = dir + "/api.db"
+  d <= disk.openDatabase(path, disk.options())
+  if d is api.SqlError: return await same(counts, "database: open", errText(d), "a database")
+  mut db = d
+  w = now db.exec(
+    "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT); INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')"
+  )
+  q = now db.query("SELECT a, b FROM t WHERE b <> ? ORDER BY a", [api.text("one")])
+  now db.close()
+  now counts <= same(
+    counts
+    "database: written",
+    execText(w) + " " + rowsText(q)
+    "ok 2,two 3,three"
+  )
+  i1 <= infos([path, path + "-journal"])
+  now counts <= same(counts, "database: the files after", i1, "8192, 0")
+  mut ro = disk.options()
+  now ro.read_only = true
+  d2 <= disk.openDatabase(path, ro)
+  if d2 is api.SqlError: return await same(counts, "database: reopen", errText(d2), "a database")
+  mut db2 = d2
+  c = now db2.query("SELECT count(*), group_concat(b) FROM t", [])
+  ins = now db2.exec("INSERT INTO t VALUES (4, 'four')")
+  now db2.close()
+  now counts <= same(
+    counts
+    "database: read-only",
+    rowsText(c) + "; " + execText(ins)
+    "3,one,two,three; 8: attempt to write a readonly database"
+  )
+  // Each open seeds random() from the OS (disk.randomSeed), so two
+  // connections give two sequences, where unseeded ones give the same.
+  r1 <= disk.openDatabase(path, ro)
+  r2 <= disk.openDatabase(path, ro)
+  let seeded = "an open failed"
+  if r1 is api.Database:
+    if r2 is api.Database:
+      mut x = r1
+      mut y = r2
+      bx = rowsText(now x.query("SELECT hex(randomblob(16))", []))
+      by = rowsText(now y.query("SELECT hex(randomblob(16))", []))
+      now x.close()
+      now y.close()
+      now seeded = if bx != by and bx.length() == 32 and by.length() == 32:
+        "differ"
+      else:
+        bx + " " + by
+  now counts <= same(counts, "database: seeded from the OS", seeded, "differ")
+  drawn <= disk.randomSeed()
+  seed_length = if drawn is Bytes: f'${drawn.length()}' else: "a failed draw"
+  now counts <= same(counts, "database: a seed's length", seed_length, "44")
+  mut nc = disk.options()
+  now nc.create = false
+  m <= disk.openDatabase(dir + "/missing.db", nc)
+  now counts <= same(
+    counts
+    "database: missing"
+    if m is api.SqlError: errText(m) else: "a database"
+    "14: unable to open database file"
+  )
+  junk = dir + "/junk.db"
+  wj <= fs.writeText(
+    junk
+    "This is not a database. It is text, long enough to be read as a header, and more.\n"
+  )
+  j <= disk.openDatabase(junk, disk.options())
+  now counts <= same(
+    counts
+    "database: not a database"
+    if j is api.SqlError: errText(j) else: "a database"
+    "26: file is not a database"
+  )
+  for name in ["read-4096", "format4-1024"]:
+    bytes <= fixture(name + ".hex")
+    if bytes is str: return await same(counts, "database: fixture", bytes, "bytes")
+    fpath = dir + "/" + name + ".db"
+    wf <= fs.writeBytes(fpath, bytes)
+    fd <= disk.openDatabase(fpath, ro)
+    if fd is api.SqlError: return await same(counts, "database: " + name, errText(fd), "a database")
+    mut fdb = fd
+    sql = if name == "read-4096":
+      "SELECT count(*), max(b), sum(replace(c, '0' || a, '') = '') FROM t1"
+    else:
+      "SELECT c FROM t6 WHERE b = 1 AND c > 'row 90' ORDER BY c DESC"
+    r = now fdb.query(sql, [])
+    now fdb.close()
+    want = if name == "read-4096": "600,row 99,6" else: "row 98 row 94"
+    now counts <= same(counts, "database: " + name, rowsText(r), want)
+  counts
+
+// A file of schema format 1 (format1-1024, see its .sql), read and written
+// through SQL. Its index t6b on (b DESC, c) is in ascending order, as below
+// format 4 SQLite ignores DESC; a new index does too; and a record stores 0
+// and 1 as serial type 1 (one byte), not types 8 and 9. After four writes
+// the file is byte for byte 3.54.0's.
+fn formatCases[log, fs, random](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  bytes <= fixture("format1-1024.hex")
+  if bytes is str: return await same(counts, "format 1: the fixture", bytes, "bytes")
+  want <= fixture("format1-1024.after.hex")
+  if want is str: return await same(counts, "format 1: the fixture after", want, "bytes")
+  path = dir + "/format1.db"
+  wf <= fs.writeBytes(path, bytes)
+  d <= disk.openDatabase(path, disk.options())
+  if d is api.SqlError: return await same(counts, "format 1: open", errText(d), "a database")
+  mut db = d
+  zeros = now db.query("SELECT count(*) FROM t6 WHERE b = 0", [])
+  ones = now db.query("SELECT c FROM t6 WHERE b = 1 AND c > 'row 90' ORDER BY c DESC", [])
+  w = now db.exec(
+    "INSERT INTO t6 VALUES(301, 0, 'row 301'); INSERT INTO t6 VALUES(302, 1, 'row 302'); UPDATE t6 SET b = 1 - b WHERE a % 50 = 0; CREATE VIEW v1 AS SELECT a FROM t6"
+  )
+  now db.close()
+  h <= fileHex(path)
+  now counts <= same(
+    counts
+    "format 1: reads, then writes as 3.54.0 writes them",
+    rowsText(zeros) + "; " + rowsText(ones) + "; " + execText(w) + " " + (h == want.hex()).text()
+    "75; row 98 row 94; ok true"
+  )
+  d2 <= disk.openDatabase(path, disk.options())
+  if d2 is api.SqlError: return await same(counts, "format 1: reopen", errText(d2), "a database")
+  mut db2 = d2
+  ix = now db2.exec("CREATE INDEX t6c ON t6(c DESC)")
+  asc = now db2.query("SELECT c FROM t6 INDEXED BY t6c WHERE c > 'row 97'", [])
+  ok = now db2.query("PRAGMA integrity_check", [])
+  now db2.close()
+  await same(
+    counts
+    "format 1: CREATE INDEX ignores DESC",
+    execText(ix) + "; " + rowsText(asc) + "; " + rowsText(ok)
+    "ok; row 98 row 99; ok"
+  )
+
+// Two connections to one file in one process, with one lock registry
+// (docs/file-layer.md, "The lock registry"): the second writer is BUSY
+// until the first commits. The second opens the file by another spelling
+// of its path, and the key, its device and inode, is still the same.
+fn lockCases[log, fs, random](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  r = registry.newRegistry()
+  mut o = disk.options()
+  now o.locks = registry.table(r) as os.LockTable
+  path = dir + "/locks.db"
+  first <= disk.openDatabase(path, o)
+  if first is api.SqlError: return await same(counts, "locks: open", errText(first), "a database")
+  mut a = first
+  made = now a.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+  second <= disk.openDatabase(dir + "/./locks.db", o)
+  if second is api.SqlError:
+    return await same(counts, "locks: a second open", errText(second), "a database")
+  mut b = second
+  began = now a.exec("BEGIN; INSERT INTO t VALUES(2)")
+  w1 = now b.exec("INSERT INTO t VALUES(3)")
+  done = now a.exec("COMMIT")
+  w2 = now b.exec("INSERT INTO t VALUES(3)")
+  rows = rowsText(now b.query("SELECT a FROM t ORDER BY a", []))
+  now a.close()
+  now b.close()
+  n <= r.count()
+  setup = execText(made) + " " + execText(began) + " " + execText(done)
+  writes = execText(w1) + "; " + execText(w2)
+  now counts <= same(
+    counts
+    "locks: a second writer here is busy until the first commits",
+    setup + "; " + writes + "; " + rows + "; " + n.text() + " locked"
+    "ok ok ok; 5: database is locked; ok; 1 2 3; 0 locked"
+  )
+  // Anything but a file at the path is refused before anything is opened
+  // or made (disk.keyBefore): here a directory, with no journal made
+  // beside it. Node has no fs.symlink, so a link at the path waits for the
+  // native disk tests.
+  sub = dir + "/adir.db"
+  md <= fs.makeDir(sub, mode: 0o700)
+  refused <= disk.openDatabase(sub, o)
+  let got = "a database"
+  if refused is api.SqlError:
+    now got = errText(refused)
+  else:
+    mut rdb = refused
+    now rdb.close()
+  j <= infos([sub + "-journal"])
+  now counts <= same(
+    counts
+    "locks: a directory at the path is refused",
+    got + "; " + j
+    "14: unable to open database file; not found"
+  )
+  counts
+
+// The busy wait: with busy_timeout set, a lock that is not granted sleeps
+// and is tried again, as sqliteDefaultBusyCallback does. Another task holds
+// the lock in a connection of its own. The sleeper is a fake that does not
+// sleep: it keeps the delays asked for, and at the `at`-th lets the holder
+// release its lock first, so each case runs the same way each time. One
+// case sleeps for real (registry.sleepLoop).
+fn busyCases[log, fs, task, random, clock](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  r = registry.newRegistry()
+  mut o = disk.options()
+  now o.locks = registry.table(r) as os.LockTable
+  path = dir + "/busy.db"
+  first <= disk.openDatabase(path, o)
+  if first is api.SqlError: return await same(counts, "busy: open", errText(first), "a database")
+  mut a = first
+  made = now a.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+  now a.close()
+  now counts <= same(counts, "busy: setup", execText(made), "ok")
+  // NO_LOCK to SHARED (pager.c 5334): a read waits out BEGIN EXCLUSIVE.
+  got <= busyRun(
+    path
+    o
+    1000
+    ""
+    "BEGIN EXCLUSIVE; INSERT INTO t VALUES(2)"
+    "COMMIT",
+    ["SELECT a FROM t ORDER BY a"]
+    3
+  )
+  now counts <= same(
+    counts
+    "busy: a read waits out BEGIN EXCLUSIVE"
+    got
+    "1 2; delays 1 2 5; held ok ok; rows 1 2"
+  )
+  // A whole begin again (btree.c 3771): RESERVED is refused, the begin
+  // drops SHARED, sleeps and runs again.
+  got2 <= busyRun(
+    path
+    o
+    1000
+    ""
+    "BEGIN IMMEDIATE; INSERT INTO t VALUES(3)"
+    "COMMIT",
+    ["INSERT INTO t VALUES(4)"]
+    2
+  )
+  now counts <= same(
+    counts
+    "busy: a write waits out another's RESERVED"
+    got2
+    "ok; delays 1 2; held ok ok; rows 1 2 3 4"
+  )
+  // RESERVED to EXCLUSIVE at the commit (pager.c 6495): another reader's
+  // SHARED is waited out.
+  got3 <= busyRun(
+    path
+    o
+    1000
+    ""
+    "BEGIN; SELECT count(*) FROM t"
+    "COMMIT",
+    ["INSERT INTO t VALUES(5)"]
+    2
+  )
+  now counts <= same(
+    counts
+    "busy: a commit waits for EXCLUSIVE"
+    got3
+    "ok; delays 1 2; held ok ok; rows 1 2 3 4 5"
+  )
+  // BEGIN EXCLUSIVE waits for EXCLUSIVE too (pager.c 6020).
+  got4 <= busyRun(
+    path
+    o
+    1000
+    ""
+    "BEGIN; SELECT count(*) FROM t"
+    "COMMIT",
+    ["BEGIN EXCLUSIVE", "INSERT INTO t VALUES(6)", "COMMIT"]
+    1
+  )
+  now counts <= same(
+    counts
+    "busy: BEGIN EXCLUSIVE waits for EXCLUSIVE"
+    got4
+    "ok, ok, ok; delays 1; held ok ok; rows 1 2 3 4 5 6"
+  )
+  // The timeout runs out: 1, 2, 5, 10, 15, 20, 25, then the 22 ms left of
+  // 100. The count starts again at the next statement.
+  got5 <= busyRun(
+    path
+    o
+    100
+    ""
+    "BEGIN EXCLUSIVE"
+    "COMMIT",
+    ["SELECT count(*) FROM t", "SELECT count(*) FROM t"]
+    0
+  )
+  timed = "5: database is locked, 5: database is locked; delays 1 2 5 10 15 20 25 22 1 2 5 10 15 20 25 22; held ok ok; rows 1 2 3 4 5 6"
+  now counts <= same(counts, "busy: the timeout runs out, in each statement", got5, timed)
+  // SHARED to RESERVED in a read transaction is SQLITE_BUSY at once, as
+  // in SQLite: waiting could not help while this connection holds SHARED.
+  got6 <= busyRun(
+    path
+    o
+    1000
+    "BEGIN; SELECT count(*) FROM t"
+    "BEGIN IMMEDIATE"
+    "COMMIT",
+    ["INSERT INTO t VALUES(7)", "ROLLBACK"]
+    0
+  )
+  now counts <= same(
+    counts
+    "busy: no wait inside a read transaction"
+    got6
+    "5: database is locked, ok; delays ; held ok ok; rows 1 2 3 4 5 6"
+  )
+  // No sleeper: busy_timeout waits for nothing.
+  got7 <= busyRun(path, o, 1000, "", "BEGIN EXCLUSIVE", "COMMIT", ["SELECT count(*) FROM t"], -1)
+  now counts <= same(
+    counts
+    "busy: with no sleeper, no wait"
+    got7
+    "5: database is locked; delays ; held ok ok; rows 1 2 3 4 5 6"
+  )
+  // busy_timeout=0 turns the wait off.
+  got8 <= busyRun(path, o, 0, "", "BEGIN EXCLUSIVE", "COMMIT", ["SELECT count(*) FROM t"], 0)
+  now counts <= same(
+    counts
+    "busy: busy_timeout=0, no wait"
+    got8
+    "5: database is locked; delays ; held ok ok; rows 1 2 3 4 5 6"
+  )
+  // VACUUM begins its write with no transaction open (vacuum.c 268), so it
+  // waits out another's RESERVED as a write does.
+  got9 <= busyRun(path, o, 1000, "", "BEGIN IMMEDIATE", "COMMIT", ["VACUUM"], 2)
+  now counts <= same(
+    counts
+    "busy: VACUUM waits out another's RESERVED"
+    got9
+    "ok; delays 1 2; held ok ok; rows 1 2 3 4 5 6"
+  )
+  // The real sleeper: 1, 2, 5, 10 and the 12 ms left of 30.
+  slept <= realBusy(path, o)
+  now counts <= same(
+    counts
+    "busy: registry.sleepLoop sleeps out the timeout"
+    slept
+    "5: database is locked; slept 5; held ok ok"
+  )
+  n <= r.count()
+  now counts <= same(counts, "busy: no lock is left", n.text(), "0")
+  counts
+
+// One busy wait. The waiter opens first, as an open reads the header
+// under SHARED; it sets busy_timeout and runs `pre`. Then the holder
+// takes its lock with `hold`, and the waiter runs `waits`. A sleeper at
+// `at` -1 is none, and 0 never lets the holder go. Gives what `waits`
+// gave, the delays, the holder's two statements and the rows after.
+fn busyRun[fs, task, random](
+  path: str
+  o: disk.OpenOptions
+  timeout: int
+  pre: str
+  hold: str
+  release: str
+  waits: List<str>
+  at: int
+) -> str:
+  req = Channel<int>(capacity: 1)
+  reply = Channel<int>(capacity: 1)
+  held = Channel<int>(capacity: 1)
+  go = Channel<int>(capacity: 1)
+  done = Channel<int>(capacity: 1)
+  mut ow = o
+  if at >= 0: now ow.sleeper = os.ChannelSleeper(req: req, reply: reply) as os.Sleeper
+  sl = task fakeSleeper(req, reply, at, go, done)
+  if at < 0: now req.close()
+  opened <= disk.openDatabase(path, ow)
+  if opened is api.SqlError:
+    gone <= sl
+    return "open: " + errText(opened)
+  mut b = opened
+  t = now b.exec(f'PRAGMA busy_timeout=${timeout}')
+  let p: null | api.SqlError = null
+  if pre != "": now p = now b.exec(pre)
+  hh = task holder(path, o, hold, release, held, go, done)
+  h <= held.receive()
+  let outs = ""
+  for w in waits:
+    let one = ""
+    if w.startsWith("SELECT"):
+      now one = rowsText(now b.query(w, []))
+    else:
+      now one = execText(now b.exec(w))
+    now outs = if outs == "": one else: outs + ", " + one
+  now b.close()
+  delays <= sl
+  if at <= 0 or delays.length() < at:
+    s <= go.send(1)
+    d <= done.receive()
+  hs <= hh
+  let ds = ""
+  for x in delays:
+    now ds = if ds == "": x.text() else: ds + " " + x.text()
+  after <= rowsAfter(path, o)
+  let out = outs + "; delays " + ds + "; held " + hs + "; rows " + after
+  if t is api.SqlError: now out = out + "; pragma " + errText(t)
+  if p is api.SqlError: now out = out + "; pre " + errText(p)
+  out
+
+// The rows of t, from a connection of its own.
+fn rowsAfter[fs, random](path: str, o: disk.OpenOptions) -> str:
+  opened <= disk.openDatabase(path, o)
+  if opened is api.SqlError: return errText(opened)
+  mut c = opened
+  rows = rowsText(now c.query("SELECT a FROM t ORDER BY a", []))
+  now c.close()
+  rows
+
+// A connection that holds a lock, in a task of its own: it runs `hold`,
+// says so on `held`, waits for `go`, runs `release`, closes and says so
+// on `done`. Gives what its two statements gave.
+fn holder[fs, random](
+  path: str
+  o: disk.OpenOptions
+  hold: str
+  release: str
+  held: Channel<int>
+  go: Channel<int>
+  done: Channel<int>
+) -> str:
+  opened <= disk.openDatabase(path, o)
+  if opened is api.SqlError:
+    s <= held.send(0)
+    g <= go.receive()
+    d <= done.send(0)
+    return errText(opened)
+  mut a = opened
+  h = now a.exec(hold)
+  s1 <= held.send(1)
+  g1 <= go.receive()
+  rl = now a.exec(release)
+  now a.close()
+  s2 <= done.send(1)
+  execText(h) + " " + execText(rl)
+
+// A sleeper that does not sleep: it keeps each delay asked for, and at the
+// `at`-th lets the holder release and close (`go`, `done`) before it
+// replies. It ends when `req` closes, and gives the delays.
+fn fakeSleeper(
+  req: Channel<int>
+  reply: Channel<int>
+  at: int
+  go: Channel<int>
+  done: Channel<int>
+) -> List<int>:
+  mut delays: List<int> = []
+  while ms <:= req.receive():
+    now delays.push(ms)
+    if delays.length() == at:
+      s <= go.send(1)
+      d <= done.receive()
+    r <= reply.send(ms)
+  delays
+
+// busy_timeout=30 with registry.sleepLoop against BEGIN EXCLUSIVE: the
+// read gives up after five real sleeps.
+fn realBusy[fs, task, random, clock](path: str, o: disk.OpenOptions) -> str:
+  req = Channel<int>(capacity: 1)
+  reply = Channel<int>(capacity: 1)
+  held = Channel<int>(capacity: 1)
+  go = Channel<int>(capacity: 1)
+  done = Channel<int>(capacity: 1)
+  mut ow = o
+  now ow.sleeper = os.ChannelSleeper(req: req, reply: reply) as os.Sleeper
+  sl = task registry.sleepLoop(req, reply)
+  opened <= disk.openDatabase(path, ow)
+  if opened is api.SqlError:
+    gone <= sl
+    return "open: " + errText(opened)
+  mut b = opened
+  t = now b.exec("PRAGMA busy_timeout=30")
+  hh = task holder(path, o, "BEGIN EXCLUSIVE", "COMMIT", held, go, done)
+  h <= held.receive()
+  got = rowsText(now b.query("SELECT count(*) FROM t", []))
+  now b.close()
+  n <= sl
+  s <= go.send(1)
+  d <= done.receive()
+  hs <= hh
+  got + "; slept " + n.text() + "; held " + hs
+
+// A file's bytes as hex, read through openFiles, or what went wrong.
+fn fileHex[fs](path: str) -> str:
+  files <= disk.openFiles(path, disk.openReadOnly())
+  if files is os.Rc: return "open: rc " + files.code.text()
+  mut f = files.db
+  mut j = files.journal
+  n <= now f.size()
+  let out = "size: rc"
+  if n is int:
+    r <= now f.read(0, n)
+    now out = if r is os.Rc: "read: rc " + r.code.text() else: r.data.hex()
+  now f.close()
+  now j.close()
+  // A read-only open makes the -wal of a WAL database, as SQLite's does;
+  // a read of the bytes leaves none.
+  mut l = files.log
+  now l.close()
+  if files.log_created: gone <= fs.remove(path + "-wal")
+  out
+
+// disk.vacuumInto (sqlite3RunVacuum with an output name), on real files:
+// tests/testdata/files/vacuum-1024.sql run on a database file, then VACUUM
+// INTO a new file, gives byte for byte the file SQLite 3.54.0's VACUUM
+// INTO wrote (vacuum-into-1024.hex, as tests/vacuum_test checks in memory),
+// and leaves no journal beside it. An empty file is written the same; a
+// file with any bytes is "output file already exists" and stays as it
+// was.
+fn vacuumCases[log, fs, random](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  script <= fs.readTextStrict("lib/sqlite/tests/testdata/files/vacuum-1024.sql")
+  if script is IoError: return await same(counts, "vacuum: the script", script.message, "read")
+  want <= fixture("vacuum-into-1024.hex")
+  if want is str: return await same(counts, "vacuum: the fixture", want, "bytes")
+  opened <= disk.openDatabase(dir + "/vsrc.db", disk.options())
+  if opened is api.SqlError:
+    return await same(counts, "vacuum: open", errText(opened), "a database")
+  mut db = opened
+  for line in script.split("\n"):
+    if line == "" or line.startsWith("--"): continue
+    e = now db.exec(line)
+    if e is api.SqlError: return await same(counts, "vacuum: " + line, errText(e), "ok")
+  out = dir + "/vout.db"
+  v1 <= disk.vacuumInto(mut db, out)
+  h1 <= fileHex(out)
+  i1 <= infos([out + "-journal"])
+  now counts <= same(
+    counts
+    "vacuum: VACUUM INTO a new file",
+    execText(v1) + " " + (h1 == want.hex()).text() + " " + i1
+    "ok true not found"
+  )
+  empty = dir + "/vempty.db"
+  w <= fs.writeBytes(empty, Bytes.withCapacity(0))
+  v2 <= disk.vacuumInto(mut db, empty)
+  h2 <= fileHex(empty)
+  now counts <= same(
+    counts
+    "vacuum: VACUUM INTO an empty file",
+    execText(v2) + " " + (h2 == want.hex()).text()
+    "ok true"
+  )
+  // A journal left over an empty file is not hot (pager.c's
+  // hasHotJournal), so the copy writes over it. It was there before, so
+  // it stays, empty: it may be another connection's. SQLite deletes it.
+  stale = dir + "/vstale.db"
+  w6 <= fs.writeBytes(stale, Bytes.withCapacity(0))
+  w7 <= fs.writeBytes(stale + "-journal", bytesOf("6a756e6b6a756e6b"))
+  v7 <= disk.vacuumInto(mut db, stale)
+  h7 <= fileHex(stale)
+  i7 <= infos([stale + "-journal"])
+  now counts <= same(
+    counts
+    "vacuum: VACUUM INTO an empty file with a stale journal",
+    execText(v7) + " " + (h7 == want.hex()).text() + " " + i7
+    "ok true 0"
+  )
+  // A -wal beside an empty file is stale: SQLite deletes it when it opens
+  // the output, so its frames never land over the copy.
+  tail_db <= fixture("wal-tail-1024.db.hex")
+  if tail_db is str: return await same(counts, "vacuum: the fixture", tail_db, "bytes")
+  tail_log <= fixture("wal-tail-1024.wal.hex")
+  if tail_log is str: return await same(counts, "vacuum: the fixture", tail_log, "bytes")
+  stale_wal = dir + "/vstalewal.db"
+  ws1 <= fs.writeBytes(stale_wal, Bytes.withCapacity(0))
+  ws2 <= fs.writeBytes(stale_wal + "-wal", tail_log)
+  vs1 <= disk.vacuumInto(mut db, stale_wal)
+  hs1 <= fileHex(stale_wal)
+  is1 <= infos([stale_wal + "-wal"])
+  now counts <= same(
+    counts
+    "vacuum: VACUUM INTO an empty file with a stale -wal",
+    execText(vs1) + " " + (hs1 == want.hex()).text() + " " + is1
+    "ok true not found"
+  )
+  // The same at 0444, which the open can read only: the 3.54.0 shell writes
+  // the output and deletes the -wal (recorded 11:28 UTC Oct 13 2026).
+  stale_ro = dir + "/vstalewal-ro.db"
+  sr1 <= fs.writeBytes(stale_ro, Bytes.withCapacity(0))
+  sr2 <= fs.writeBytes(stale_ro + "-wal", tail_log)
+  sr3 <= fs.chmod(stale_ro + "-wal", mode: 0o444)
+  vs4 <= disk.vacuumInto(mut db, stale_ro)
+  hs4 <= fileHex(stale_ro)
+  is4 <= infos([stale_ro + "-wal"])
+  now counts <= same(
+    counts
+    "vacuum: VACUUM INTO an empty file with a stale 0444 -wal",
+    execText(vs4) + " " + (hs4 == want.hex()).text() + " " + is4
+    "ok true not found"
+  )
+  // A WAL database with no -wal: "already exists", and the -wal the open
+  // made is removed.
+  wal_out = dir + "/vwal.db"
+  ws3 <= fs.writeBytes(wal_out, tail_db)
+  vs2 <= disk.vacuumInto(mut db, wal_out)
+  hs2 <= fileHex(wal_out)
+  is2 <= infos([wal_out + "-wal", wal_out + "-journal"])
+  now counts <= same(
+    counts
+    "vacuum: VACUUM INTO a WAL database with no -wal",
+    execText(vs2) + " " + (hs2 == tail_db.hex()).text() + " " + is2
+    "1: output file already exists true not found, not found"
+  )
+  v3 <= disk.vacuumInto(mut db, out)
+  h3 <= fileHex(out)
+  i3 <= infos([out + "-journal"])
+  now counts <= same(
+    counts
+    "vacuum: VACUUM INTO a file with bytes",
+    execText(v3) + " " + (h3 == want.hex()).text() + " " + i3
+    "1: output file already exists true not found"
+  )
+  // SQLite's ATTACH reads the output's schema before the size test.
+  junk = dir + "/vjunk.db"
+  w3 <= fs.writeBytes(junk, bytesOf("616263"))
+  v4 <= disk.vacuumInto(mut db, junk)
+  h4 <= fileHex(junk)
+  i4 <= infos([junk + "-journal"])
+  now counts <= same(
+    counts
+    "vacuum: VACUUM INTO a file that is not a database",
+    execText(v4) + " " + h4 + " " + i4
+    "26: file is not a database 616263 not found"
+  )
+  // Read-only outputs: a database is still "already exists"; an empty
+  // file fails at the first write.
+  ro = dir + "/vro.db"
+  w4 <= fs.writeBytes(ro, want)
+  m4 <= fs.chmod(ro, mode: 0o444)
+  v5 <= disk.vacuumInto(mut db, ro)
+  ro_empty = dir + "/vroempty.db"
+  w5 <= fs.writeBytes(ro_empty, Bytes.withCapacity(0))
+  m5 <= fs.chmod(ro_empty, mode: 0o444)
+  v6 <= disk.vacuumInto(mut db, ro_empty)
+  i6 <= infos([ro + "-journal", ro_empty, ro_empty + "-journal"])
+  now counts <= same(
+    counts
+    "vacuum: VACUUM INTO a read-only file",
+    execText(v5) + "; " + execText(v6) + "; " + i6
+    "1: output file already exists; 8: attempt to write a readonly database; not found, 0, not found"
+  )
+  // A refusal leaves a journal it did not make: here the source's own,
+  // which its open connection holds.
+  src = dir + "/vsrc.db"
+  v8 <= disk.vacuumInto(mut db, src)
+  i8 <= infos([src + "-journal"])
+  // Inside a transaction, VACUUM INTO fails before it opens the output.
+  began = now db.exec("BEGIN")
+  tx = dir + "/vtx.db"
+  v9 <= disk.vacuumInto(mut db, tx)
+  ended = now db.exec("ROLLBACK")
+  i9 <= infos([tx, tx + "-journal"])
+  now counts <= same(
+    counts
+    "vacuum: VACUUM INTO the open source, and inside a transaction",
+    execText(v8) + ", " + i8 + "; " + execText(v9) + ", " + i9
+    "1: output file already exists, 0; 1: cannot VACUUM from within a transaction, not found, not found"
+  )
+  now db.close()
+  // A database the engine does not copy yet leaves no output file, and no
+  // journal. SQLite 3.54.0 copies both.
+  for name in ["autovacuum-1024", "exprindex-1024"]:
+    source <= fixture(name + ".hex")
+    if source is str: return await same(counts, "vacuum: the fixture", source, "bytes")
+    from = dir + "/" + name + ".db"
+    wr <= fs.writeBytes(from, source)
+    o <= disk.openDatabase(from, disk.options())
+    if o is api.SqlError:
+      return await same(counts, "vacuum: open " + name, errText(o), "a database")
+    mut refused_db = o
+    target = dir + "/" + name + "-out.db"
+    vr <= disk.vacuumInto(mut refused_db, target)
+    ir <= infos([target, target + "-journal"])
+    now refused_db.close()
+    label = "vacuum: VACUUM INTO from " + name
+    now counts <= same(counts, label, execText(vr) + ", " + ir, refusalOf(name))
+  counts
+
+fn refusalOf(name: str) -> str:
+  if name == "autovacuum-1024":
+    return "1: VACUUM of an auto-vacuum database is not supported yet, not found, not found"
+  "1: indexes on expressions are not supported yet: t_lb, not found, not found"
+
+// WAL files on disk (docs/wal.md, "Tests", item 5.1). The database and
+// -wal that SQLite 3.54.0 left with page 1 in the log's last frame
+// (wal-tail-1024) open read-write, read, and close, which checkpoints and
+// cuts the -wal to nothing. With the -wal removed, as SQLite's clean close
+// leaves a WAL database, a read-only open reads the database file in WAL
+// mode and makes an empty -wal, as SQLite's does; so does a read-write
+// open.
+fn walCases[log, fs, random](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  db_bytes <= fixture("wal-tail-1024.db.hex")
+  if db_bytes is str: return await same(counts, "wal: fixture", db_bytes, "bytes")
+  lg_bytes <= fixture("wal-tail-1024.wal.hex")
+  if lg_bytes is str: return await same(counts, "wal: fixture", lg_bytes, "bytes")
+  path = dir + "/tail.db"
+  w1 <= fs.writeBytes(path, db_bytes)
+  w2 <= fs.writeBytes(path + "-wal", lg_bytes)
+  d <= disk.openDatabase(path, disk.options())
+  if d is api.SqlError: return await same(counts, "wal: open", errText(d), "a database")
+  mut db = d
+  v = now db.query("PRAGMA user_version", [])
+  a = now db.query("SELECT a FROM t", [])
+  m = now db.query("PRAGMA journal_mode", [])
+  now db.close()
+  i1 <= infos([path, path + "-wal"])
+  now counts <= same(
+    counts
+    "wal: page 1 in the log's last frame",
+    rowsText(v) + "; " + rowsText(a) + "; " + rowsText(m) + "; " + i1
+    "7; 1; wal; 2048, 0"
+  )
+  rm <= fs.remove(path + "-wal")
+  mut ro = disk.options()
+  now ro.read_only = true
+  d2 <= disk.openDatabase(path, ro)
+  if d2 is api.SqlError: return await same(counts, "wal: read-only open", errText(d2), "a database")
+  mut db2 = d2
+  m2 = now db2.query("PRAGMA journal_mode", [])
+  a2 = now db2.query("SELECT a FROM t", [])
+  ins = now db2.exec("INSERT INTO t VALUES (2)")
+  k1 = now db2.query("PRAGMA wal_checkpoint(noop)", [])
+  k2 = now db2.query("PRAGMA wal_checkpoint", [])
+  k3 = now db2.query("PRAGMA wal_checkpoint(FULL)", [])
+  k4 = now db2.query("PRAGMA wal_checkpoint(RESTART)", [])
+  k5 = now db2.query("PRAGMA wal_checkpoint(TRUNCATE)", [])
+  j1 = now db2.query("PRAGMA journal_mode=delete", [])
+  j2 = now db2.query("PRAGMA journal_mode=truncate", [])
+  j4 = now db2.query("PRAGMA journal_mode=persist", [])
+  j5 = now db2.query("PRAGMA journal_mode=memory", [])
+  j3 = now db2.query("PRAGMA journal_mode", [])
+  a2b = now db2.query("SELECT a FROM t", [])
+  now db2.close()
+  i2 <= infos([path, path + "-wal"])
+  now counts <= same(
+    counts
+    "wal: read-only, with no -wal",
+    rowsText(m2) + "; " + rowsText(a2) + "; " + execText(ins) + "; " + i2
+    "wal; 1; 8: attempt to write a readonly database; 2048, 0"
+  )
+  s1 = rowsText(k1) + "; " + rowsText(k2) + "; " + rowsText(k3)
+  s2 = s1 + "; " + rowsText(k4) + "; " + rowsText(k5)
+  s3 = rowsText(j1) + "; " + rowsText(j2) + "; " + rowsText(j4) + "; " + rowsText(j5)
+  now counts <= same(
+    counts
+    "wal: read-only, checkpoints and journal modes",
+    s2 + "; " + s3 + "; " + rowsText(j3) + "; " + rowsText(a2b)
+    "0,0,0; 0,0,0; 0,0,0; 0,0,0; 0,0,0; wal; 3850: disk I/O error; 3850: disk I/O error; 3850: disk I/O error; wal; 1"
+  )
+  d3 <= disk.openDatabase(path, disk.options())
+  if d3 is api.SqlError:
+    return await same(counts, "wal: read-write open", errText(d3), "a database")
+  mut db3 = d3
+  ins3 = now db3.exec("INSERT INTO t VALUES (2)")
+  i3 <= infos([path, path + "-wal"])
+  a3 = now db3.query("SELECT a FROM t", [])
+  now db3.close()
+  i4 <= infos([path, path + "-wal"])
+  now counts <= same(
+    counts
+    "wal: read-write, with no -wal",
+    execText(ins3) + "; " + i3 + "; " + rowsText(a3) + "; " + i4
+    "ok; 2048, 1080; 1 2; 2048, 0"
+  )
+  // Read-only over a log with frames: refused at the first read, as SQLite
+  // in exclusive locking mode refuses it (SQLITE_IOERR_LOCK: EXCLUSIVE on
+  // a file open read-only), and nothing changes. SQLite in normal mode
+  // reads the frames through its -shm.
+  w4 <= fs.writeBytes(path, db_bytes)
+  w5 <= fs.writeBytes(path + "-wal", lg_bytes)
+  d4 <= disk.openDatabase(path, ro)
+  let t4 = "opened"
+  if d4 is api.SqlError:
+    now t4 = errText(d4)
+  else:
+    mut db4 = d4
+    now db4.close()
+  i5 <= infos([path, path + "-wal"])
+  now counts <= same(
+    counts
+    "wal: read-only, with frames in the -wal",
+    t4 + "; " + i5
+    "3850: disk I/O error; 1024, 4224"
+  )
+  // pagerOpenWalIfPresent (pager.c 3404 to 3413): a -wal with frames beside
+  // a database whose bytes 18 and 19 are 1 opens WAL mode. The close's
+  // checkpoint writes page 1 from the log, which says 2.
+  path5 = dir + "/tail-v1.db"
+  mut v1 = db_bytes.slice(0, 18) ?: db_bytes
+  now v1.append(bytesOf("0101"))
+  now v1.append(db_bytes.slice(20, db_bytes.length()) ?: db_bytes)
+  w6 <= fs.writeBytes(path5, v1)
+  w7 <= fs.writeBytes(path5 + "-wal", lg_bytes)
+  d5 <= disk.openDatabase(path5, disk.options())
+  if d5 is api.SqlError:
+    return await same(counts, "wal: open over versions 1 1", errText(d5), "a database")
+  mut db5 = d5
+  m5 = now db5.query("PRAGMA journal_mode", [])
+  v5 = now db5.query("PRAGMA user_version", [])
+  a5 = now db5.query("SELECT a FROM t", [])
+  now db5.close()
+  i6 <= infos([path5, path5 + "-wal"])
+  h5 <= versionsOf(path5)
+  now counts <= same(
+    counts
+    "wal: a -wal with frames beside versions 1 1",
+    rowsText(m5) + "; " + rowsText(v5) + "; " + rowsText(a5) + "; " + i6 + "; " + h5
+    "wal; 7; 1; 2048, 0; 0202"
+  )
+  // The same over an empty database: the -wal is removed at the open, as
+  // SQLite deletes it at the first read (pager.c 3409 to 3410), and the
+  // mode stays the rollback journal's (TRUNCATE here, docs/file-layer.md;
+  // DELETE in SQLite).
+  path6 = dir + "/empty-wal.db"
+  w8 <= fs.writeBytes(path6, Bytes.withCapacity(0))
+  w9 <= fs.writeBytes(path6 + "-wal", lg_bytes)
+  d6 <= disk.openDatabase(path6, disk.options())
+  if d6 is api.SqlError:
+    return await same(counts, "wal: open over an empty database", errText(d6), "a database")
+  mut db6 = d6
+  n6 = now db6.query("SELECT count(*) FROM sqlite_master", [])
+  i7 <= infos([path6, path6 + "-wal"])
+  m6 = now db6.query("PRAGMA journal_mode", [])
+  now db6.close()
+  now counts <= same(
+    counts
+    "wal: a -wal with frames beside an empty database",
+    rowsText(n6) + "; " + i7 + "; " + rowsText(m6)
+    "0; 0, not found; truncate"
+  )
+  // A -wal that is there and can't be opened: SQLITE_CANTOPEN, at the open
+  // here, at the first statement in SQLite.
+  path7 = dir + "/dir-wal.db"
+  w10 <= fs.writeBytes(path7, db_bytes)
+  md <= fs.makeDir(path7 + "-wal", mode: 0o700)
+  d7 <= disk.openDatabase(path7, disk.options())
+  let t7 = "opened"
+  if d7 is api.SqlError:
+    now t7 = errText(d7)
+  else:
+    mut db7 = d7
+    now db7.close()
+  now counts <= same(
+    counts
+    "wal: a directory at the -wal's path"
+    t7
+    "14: unable to open database file"
+  )
+  // A directory that refuses the -wal's create (EACCES): 1544 in either
+  // mode, at the open here, at the first read in the 3.54.0 shell
+  // (recorded 16:53 and 16:57 UTC Oct 12 2026; os_unix.c 6680-6684). With
+  // no -journal, the read-write open falls back to read-only; an empty
+  // -journal there keeps it read-write.
+  rodir = dir + "/rodir"
+  mr <= fs.makeDir(rodir, mode: 0o700)
+  path9 = rodir + "/t.db"
+  w11 <= fs.writeBytes(path9, db_bytes)
+  c9 <= fs.chmod(rodir, mode: 0o500)
+  d9 <= disk.openDatabase(path9, disk.options())
+  let t9 = "opened"
+  if d9 is api.SqlError:
+    now t9 = errText(d9)
+  else:
+    mut db9 = d9
+    now db9.close()
+  d10 <= disk.openDatabase(path9, ro)
+  let t10 = "opened"
+  if d10 is api.SqlError:
+    now t10 = errText(d10)
+  else:
+    mut db10 = d10
+    now db10.close()
+  c10 <= fs.chmod(rodir, mode: 0o700)
+  w12 <= fs.writeBytes(path9 + "-journal", Bytes.withCapacity(0))
+  c11 <= fs.chmod(rodir, mode: 0o500)
+  d11 <= disk.openDatabase(path9, disk.options())
+  let t11 = "opened"
+  if d11 is api.SqlError:
+    now t11 = errText(d11)
+  else:
+    mut db11 = d11
+    now db11.close()
+  c12 <= fs.chmod(rodir, mode: 0o700)
+  i10 <= infos([path9 + "-wal", path9 + "-journal"])
+  now counts <= same(
+    counts
+    "wal: a read-only directory and no -wal",
+    t9 + "; " + t10 + "; " + t11 + "; " + i10
+    "1544: attempt to write a readonly database; 1544: attempt to write a readonly database; 1544: attempt to write a readonly database; not found, 0"
+  )
+  // OpenOptions.wal (openWal, 0x80000) makes the -wal at the open, so a new
+  // database can enter WAL mode.
+  path8 = dir + "/new-wal.db"
+  mut wo = disk.options()
+  now wo.wal = true
+  d8 <= disk.openDatabase(path8, wo)
+  if d8 is api.SqlError:
+    return await same(counts, "wal: open with OpenOptions.wal", errText(d8), "a database")
+  mut db8 = d8
+  j8 = now db8.query("PRAGMA journal_mode=WAL", [])
+  e8 = now db8.exec("CREATE TABLE t(a)")
+  e9 = now db8.exec("INSERT INTO t VALUES (1)")
+  i8 <= infos([path8, path8 + "-wal"])
+  a8 = now db8.query("SELECT a FROM t", [])
+  now db8.close()
+  i9 <= infos([path8, path8 + "-wal"])
+  s8 = rowsText(j8) + "; " + execText(e8) + "; " + execText(e9)
+  await same(
+    counts
+    "wal: a new database with OpenOptions.wal",
+    s8 + "; " + i8 + "; " + rowsText(a8) + "; " + i9
+    "wal; ok; ok; 4096, 12392; 1; 8192, 0"
+  )
+
+// Bytes 18 and 19 of the database at path, the read and write versions,
+// in hex.
+fn versionsOf[fs](path: str) -> str:
+  opened <= disk.openFiles(path, disk.openReadOnly())
+  if opened is os.Rc: return "rc " + opened.code.text()
+  mut f = opened.db
+  mut j = opened.journal
+  mut l = opened.log
+  r <= now f.read(18, 2)
+  now f.close()
+  now j.close()
+  now l.close()
+  readResult(r)
+
+// A read-only connection that opens a WAL database with no -wal, as
+// SQLite's clean close leaves one, through the registry, then a writer
+// beside it. The reader makes the -wal, as sqlite3WalOpen does for every
+// connection, so both read one log, as two connections of the 3.54.0
+// shell do (`.open --readonly` first, recorded 16:16 UTC Oct 12 2026).
+// The reader reads each commit, also after the writer's close; neither
+// close checkpoints, and the next writer's close empties the log.
+fn sharedLogCases[log, fs, random](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  path = dir + "/ro-first.db"
+  mut o0 = disk.options()
+  now o0.wal = true
+  setup <= disk.openDatabase(path, o0)
+  if setup is api.SqlError:
+    return await same(counts, "shared log: setup", errText(setup), "a database")
+  mut s = setup
+  made = now s.exec("PRAGMA page_size=512; CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+  mode = now s.query("PRAGMA journal_mode=WAL", [])
+  now s.close()
+  rm <= fs.remove(path + "-wal")
+  i0 <= infos([path + "-wal"])
+  r = registry.newRegistry()
+  mut ro = disk.options()
+  now ro.read_only = true
+  now ro.locks = registry.table(r) as os.LockTable
+  first <= disk.openDatabase(path, ro)
+  if first is api.SqlError:
+    return await same(counts, "shared log: read-only open", errText(first), "a database")
+  mut rd = first
+  all = "SELECT group_concat(a, ' ') FROM t"
+  r1 = now rd.query(all, [])
+  i1 <= infos([path + "-wal"])
+  mut o = disk.options()
+  now o.locks = registry.table(r) as os.LockTable
+  second <= disk.openDatabase(path, o)
+  if second is api.SqlError:
+    return await same(counts, "shared log: writer open", errText(second), "a database")
+  mut w = second
+  w2 = now w.exec("INSERT INTO t VALUES(2)")
+  r2 = now rd.query(all, [])
+  w3 = now w.exec("INSERT INTO t VALUES(3)")
+  now w.close()
+  r3 = now rd.query(all, [])
+  now rd.close()
+  i2 <= infos([path + "-wal"])
+  n <= r.count()
+  now counts <= same(
+    counts
+    "shared log: a read-only connection first, then a writer",
+    (
+      execText(made)
+      + "; "
+      + rowsText(mode)
+      + "; "
+      + i0
+      + "; "
+      + rowsText(r1)
+      + "; "
+      + i1
+      + "; "
+      + execText(w2)
+      + "; "
+      + rowsText(r2)
+      + "; "
+      + execText(w3)
+      + "; "
+      + rowsText(r3)
+      + "; "
+      + i2
+      + "; "
+      + n.text()
+      + " locked"
+    )
+    "ok; wal; not found; 1; 0; ok; 1 2; ok; 1 2 3; 1104; 0 locked"
+  )
+  third <= disk.openDatabase(path, disk.options())
+  if third is api.SqlError:
+    return await same(counts, "shared log: after", errText(third), "a database")
+  mut c = third
+  f1 = now c.query(all, [])
+  f2 = now c.query("PRAGMA integrity_check", [])
+  now c.close()
+  i3 <= infos([path + "-wal"])
+  await same(
+    counts
+    "shared log: the next writer's close",
+    rowsText(f1) + "; " + rowsText(f2) + "; " + i3
+    "1 2 3; ok; 0"
+  )
+
+// A read-only connection opens a -wal that is there read-write, as
+// sqlite3WalOpen does (wal.c 1757-1761), so its TRUNCATE over a log
+// whose frames are all copied empties it, as in the 3.54.0 shell
+// (`.open --readonly`, recorded 17:14 UTC Oct 12 2026).
+fn sharedTruncateCases[log, fs, random](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  path = dir + "/ro-truncate.db"
+  r = registry.newRegistry()
+  mut o = disk.options()
+  now o.wal = true
+  now o.locks = registry.table(r) as os.LockTable
+  first <= disk.openDatabase(path, o)
+  if first is api.SqlError:
+    return await same(counts, "shared log, TRUNCATE: writer open", errText(first), "a database")
+  mut w = first
+  made = now w.exec("PRAGMA page_size=512; CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+  mode = now w.query("PRAGMA journal_mode=WAL", [])
+  w2 = now w.exec("INSERT INTO t VALUES(2)")
+  k1 = now w.query("PRAGMA wal_checkpoint", [])
+  mut ro = disk.options()
+  now ro.read_only = true
+  now ro.locks = registry.table(r) as os.LockTable
+  second <= disk.openDatabase(path, ro)
+  if second is api.SqlError:
+    return await same(counts, "shared log, TRUNCATE: read-only open", errText(second), "a database")
+  mut rd = second
+  k2 = now rd.query("PRAGMA wal_checkpoint(TRUNCATE)", [])
+  i1 <= infos([path + "-wal"])
+  r1 = now rd.query("SELECT group_concat(a, ' ') FROM t", [])
+  now rd.close()
+  now w.close()
+  n <= r.count()
+  s1 = execText(made) + "; " + rowsText(mode) + "; " + execText(w2) + "; " + rowsText(k1)
+  await same(
+    counts
+    "shared log: a read-only TRUNCATE over a copied log",
+    s1 + "; " + rowsText(k2) + "; " + i1 + "; " + rowsText(r1) + "; " + n.text() + " locked"
+    "ok; wal; ok; 0,1,1; 0,0,0; 0; 1 2; 0 locked"
+  )
+
+// A -wal that refuses read-write opens read-only for each later connection,
+// as unixOpen's fallback opens it for sqlite3WalOpen (wal.c 1757-1761,
+// os_unix.c 6685-6700): WAL_RDONLY. Reads see its frame; a write and each
+// wal_checkpoint mode are SQLITE_READONLY (wal.c 3803 and 4412), and
+// journal_mode=TRUNCATE beside the writer is "database is locked", as in
+// the 3.54.0 shell over a 0444 -wal, read-write and then `--readonly`, with
+// the writer open (recorded 09:30 UTC Oct 13 2026). The writer opened the
+// -wal before the chmod, so it still reads both rows. At its close SQLite
+// deletes the -wal, and the engine truncates it.
+fn readOnlyLogCases[log, fs, random](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  path = dir + "/ro-log.db"
+  r = registry.newRegistry()
+  mut o = disk.options()
+  now o.wal = true
+  now o.locks = registry.table(r) as os.LockTable
+  first <= disk.openDatabase(path, o)
+  if first is api.SqlError:
+    return await same(counts, "read-only log: the writer's open", errText(first), "a database")
+  mut w = first
+  made = now w.exec("PRAGMA page_size=512; CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+  mode = now w.query("PRAGMA journal_mode=WAL", [])
+  w2 = now w.exec("INSERT INTO t VALUES(2)")
+  i0 <= infos([path + "-wal"])
+  ro_mode <= fs.chmod(path + "-wal", mode: 0o444)
+  chmodded = if ro_mode is IoError: ro_mode.message else: "ok"
+  s1 = execText(made) + "; " + rowsText(mode) + "; " + execText(w2) + "; " + i0 + "; " + chmodded
+  all = "SELECT group_concat(a, ' ') FROM t"
+  second <= disk.openDatabase(path, o)
+  if second is api.SqlError:
+    return await same(counts, "read-only log: a read-write open", errText(second), "a database")
+  mut c = second
+  r1 = now c.query(all, [])
+  e1 = now c.exec("INSERT INTO t VALUES(3)")
+  r2 = now c.query(all, [])
+  k1 = now c.query("PRAGMA wal_checkpoint", [])
+  k2 = now c.query("PRAGMA wal_checkpoint(TRUNCATE)", [])
+  j1 = now c.query("PRAGMA journal_mode=TRUNCATE", [])
+  j2 = now c.query("PRAGMA journal_mode", [])
+  now c.close()
+  s2 = (
+    rowsText(r1)
+    + "; "
+    + execText(e1)
+    + "; "
+    + rowsText(r2)
+    + "; "
+    + rowsText(k1)
+    + "; "
+    + rowsText(k2)
+  )
+  mut ro = disk.options()
+  now ro.read_only = true
+  now ro.locks = registry.table(r) as os.LockTable
+  third <= disk.openDatabase(path, ro)
+  if third is api.SqlError:
+    return await same(counts, "read-only log: a read-only open", errText(third), "a database")
+  mut rd = third
+  r3 = now rd.query(all, [])
+  e2 = now rd.exec("INSERT INTO t VALUES(3)")
+  let s3 = rowsText(r3) + "; " + execText(e2)
+  for m in ["PASSIVE", "TRUNCATE", "RESTART", "FULL"]:
+    k = now rd.query("PRAGMA wal_checkpoint(" + m + ")", [])
+    now s3 = s3 + "; " + rowsText(k)
+  now rd.close()
+  r4 = now w.query(all, [])
+  i1 <= infos([path, path + "-wal"])
+  now w.close()
+  i2 <= infos([path, path + "-wal"])
+  // The next read-write open gives the 0-byte 0444 -wal the database's mode
+  // (fitLog), and writes. In the 3.54.0 shell the writer's close deletes
+  // the -wal, and the next connection makes one with the database's mode
+  // and writes `3` (recorded 11:28 UTC Oct 13 2026).
+  fourth <= disk.openDatabase(path, o)
+  let s5 = "opened"
+  if fourth is api.SqlError:
+    now s5 = errText(fourth)
+  else:
+    mut nx = fourth
+    e3 = now nx.exec("INSERT INTO t VALUES(3)")
+    r5 = now nx.query(all, [])
+    now nx.close()
+    now s5 = execText(e3) + "; " + rowsText(r5)
+  di <= fs.info(path)
+  li <= fs.info(path + "-wal")
+  let fit = "not found"
+  if di is FileInfo and li is FileInfo:
+    now fit = (if di.mode == li.mode: "the database's mode" else: li.mode.text())
+  now counts <= same(
+    counts
+    "read-only log: the next read-write open, after the writer's close",
+    s5 + "; " + fit
+    "ok; 1 2 3; the database's mode"
+  )
+  rw_mode <= fs.chmod(path + "-wal", mode: 0o644)
+  n <= r.count()
+  s4 = rowsText(r4) + "; " + i1 + "; " + i2 + "; " + n.text() + " locked"
+  ro_err = "8: attempt to write a readonly database"
+  await same(
+    counts
+    "read-only log: a 0444 -wal, read-write and read-only, beside the writer",
+    s1 + " | " + s2 + "; " + rowsText(j1) + "; " + rowsText(j2) + " | " + s3 + " | " + s4,
+    (
+      "ok; wal; ok; 568; ok | 1 2; "
+      + ro_err
+      + "; 1 2; "
+      + ro_err
+      + "; "
+      + ro_err
+      + "; 5: database is locked; wal | 1 2; "
+      + ro_err
+      + "; "
+      + ro_err
+      + "; "
+      + ro_err
+      + "; "
+      + ro_err
+      + "; "
+      + ro_err
+      + " | 1 2; 1024, 568; 1024, 0; 0 locked"
+    )
+  )
+
+// A -wal with frames beside an empty database is stale: SQLite deletes it
+// at the first read (pagerOpenWalIfPresent, pager.c 3404-3410), the engine
+// at the open, for a read-write and a read-only connection, at 0444 too.
+// The mode stays the rollback journal's (TRUNCATE here, DELETE in SQLite).
+// An unlink that a 0500 directory refuses, and a directory at the -wal's
+// path, are SQLITE_IOERR_DELETE (2570), at the open here, at the first read
+// as "disk I/O error" in the 3.54.0 shell. A 0-byte 0444 -wal is not there
+// to SQLite (unixAccess), and stays; the engine gives it the database's
+// mode (fitLog), and both write (recorded 11:28 UTC Oct 13 2026).
+fn staleLogCases[log, fs, random](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  lg_bytes <= fixture("wal-tail-1024.wal.hex")
+  if lg_bytes is str: return await same(counts, "stale log: fixture", lg_bytes, "bytes")
+  mut ro = disk.options()
+  now ro.read_only = true
+  let got = ""
+  for read_only in [false, true]:
+    p = dir + "/stale-" + read_only.text() + ".db"
+    w1 <= fs.writeBytes(p, Bytes.withCapacity(0))
+    w2 <= fs.writeBytes(p + "-wal", lg_bytes)
+    c1 <= fs.chmod(p + "-wal", mode: 0o444)
+    d <= disk.openDatabase(p, if read_only: ro else: disk.options())
+    let t = ""
+    if d is api.SqlError:
+      now t = errText(d)
+    else:
+      mut db = d
+      n = now db.query("SELECT count(*) FROM sqlite_master", [])
+      m = now db.query("PRAGMA journal_mode", [])
+      now db.close()
+      now t = rowsText(n) + ", " + rowsText(m)
+    i <= infos([p + "-wal"])
+    now got = if got == "": t + ", " + i else: got + "; " + t + ", " + i
+  now counts <= same(
+    counts
+    "stale log: a 0444 -wal with frames beside an empty database, read-write and read-only"
+    got
+    "0, truncate, not found; 0, truncate, not found"
+  )
+  rodir = dir + "/stale-rodir"
+  mr <= fs.makeDir(rodir, mode: 0o700)
+  p3 = rodir + "/t.db"
+  w3 <= fs.writeBytes(p3, Bytes.withCapacity(0))
+  w4 <= fs.writeBytes(p3 + "-wal", lg_bytes)
+  c3 <= fs.chmod(rodir, mode: 0o500)
+  d3 <= disk.openDatabase(p3, disk.options())
+  d4 <= disk.openDatabase(p3, ro)
+  c4 <= fs.chmod(rodir, mode: 0o700)
+  i3 <= infos([p3 + "-wal"])
+  p5 = dir + "/stale-dir.db"
+  w5 <= fs.writeBytes(p5, Bytes.withCapacity(0))
+  md <= fs.makeDir(p5 + "-wal", mode: 0o700)
+  d5 <= disk.openDatabase(p5, disk.options())
+  io = "2570: disk I/O error"
+  now counts <= same(
+    counts
+    "stale log: an unlink refused, by a 0500 directory, read-write and read-only, and for a directory",
+    openedText(d3) + "; " + openedText(d4) + "; " + i3 + "; " + openedText(d5),
+    io + "; " + io + "; 4224; " + io
+  )
+  // Beside a rollback database, a 0-byte 0444 -wal opens read-write too,
+  // so journal_mode=WAL and an INSERT work. The 3.54.0 shell's INSERT
+  // there gives "attempt to write a readonly database": its open of the
+  // -wal stays read-only (docs/wal.md, differences, item 8).
+  p7 = dir + "/stale-rollback.db"
+  d7 <= disk.openDatabase(p7, disk.options())
+  if d7 is api.SqlError:
+    return await same(counts, "stale log: a rollback database", errText(d7), "a database")
+  mut db7 = d7
+  e7 = now db7.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+  now db7.close()
+  w8 <= fs.writeBytes(p7 + "-wal", Bytes.withCapacity(0))
+  c8 <= fs.chmod(p7 + "-wal", mode: 0o444)
+  d8 <= disk.openDatabase(p7, disk.options())
+  if d8 is api.SqlError:
+    return await same(
+      counts
+      "stale log: a rollback database's 0-byte 0444 -wal"
+      errText(d8)
+      "a database"
+    )
+  mut db8 = d8
+  m8 = now db8.query("PRAGMA journal_mode=WAL", [])
+  e8 = now db8.exec("INSERT INTO t VALUES(2)")
+  a8 = now db8.query("SELECT group_concat(a, ' ') FROM t", [])
+  now db8.close()
+  now counts <= same(
+    counts
+    "stale log: a 0-byte 0444 -wal beside a rollback database, then journal_mode=WAL",
+    execText(e7) + "; " + rowsText(m8) + "; " + execText(e8) + "; " + rowsText(a8)
+    "ok; wal; ok; 1 2"
+  )
+  p6 = dir + "/stale-empty.db"
+  w6 <= fs.writeBytes(p6, Bytes.withCapacity(0))
+  w7 <= fs.writeBytes(p6 + "-wal", Bytes.withCapacity(0))
+  c6 <= fs.chmod(p6 + "-wal", mode: 0o444)
+  d6 <= disk.openDatabase(p6, disk.options())
+  if d6 is api.SqlError:
+    return await same(counts, "stale log: a 0-byte 0444 -wal", errText(d6), "a database")
+  mut db6 = d6
+  n6 = now db6.query("SELECT count(*) FROM sqlite_master", [])
+  e6 = now db6.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+  a6 = now db6.query("SELECT a FROM t", [])
+  now db6.close()
+  i6 <= infos([p6 + "-wal"])
+  await same(
+    counts
+    "stale log: a 0-byte 0444 -wal beside an empty database",
+    rowsText(n6) + "; " + execText(e6) + "; " + rowsText(a6) + "; " + i6
+    "0; ok; 1; 0"
+  )
+
+// "opened", closing it, or the error.
+fn openedText(d: api.Database | api.SqlError) -> str:
+  if d is api.SqlError: return errText(d)
+  mut db = d
+  now db.close()
+  "opened"
+
+// An UPDATE keeps each index in step with its table. On node, lsc lost the
+// change that an argument's call made to a `mut` value passed in the same
+// call, so the UPDATE deleted no old index entry, and integrity_check gave
+// "row 1 missing from index i0". Rows and check as the 3.54.0 shell gives
+// them (recorded 19:12 UTC Oct 12 2026).
+fn indexUpdateCases[log, fs, random](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  path = dir + "/index-update.db"
+  opened <= disk.openDatabase(path, disk.options())
+  if opened is api.SqlError:
+    return await same(counts, "index update: open", errText(opened), "a database")
+  mut c = opened
+  made = now c.exec(
+    (
+      "CREATE TABLE t(a INTEGER, b TEXT); CREATE INDEX i0 ON t(a); CREATE INDEX i1 ON t(b); "
+      + "INSERT INTO t VALUES(1,'One'),(2,'Two'),(3,'Three'); UPDATE t SET a = 11 WHERE rowid = 1; "
+      + "UPDATE t SET b = 'x' WHERE a = 2"
+    )
+  )
+  by_a = now c.query("SELECT a, b FROM t INDEXED BY i0 WHERE a > 0 ORDER BY a", [])
+  by_b = now c.query("SELECT b FROM t INDEXED BY i1 WHERE b > ''", [])
+  checked = now c.query("PRAGMA integrity_check", [])
+  now c.close()
+  await same(
+    counts
+    "index update",
+    execText(made) + "; " + rowsText(by_a) + "; " + rowsText(by_b) + "; " + rowsText(checked)
+    "ok; 2,x 3,Three 11,One; One Three x; ok"
+  )
+
+// A journal and a -wal take the database's permission bits (disk.lsc,
+// dbMode, openCompanion; findCreateFileMode and robust_open, os_unix.c):
+// created with them; an empty one at other bits given them; and a database
+// reached through a link gives its own. 0700 is a mode no umask makes of
+// fs.open's default, so each case fails without the rule.
+fn companionModeCases[log, fs, random](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  let got = ""
+  for kind in ["new", "link", "empty 0644"]:
+    db = dir + "/companion-" + kind.replace(" ", "-") + ".db"
+    w <= fs.writeBytes(db, Bytes.withCapacity(0))
+    c <= fs.chmod(db, mode: 0o700)
+    let open_path = db
+    let setup = (
+      (if w is IoError: "write: " + w.message else: "")
+      + (if c is IoError: "chmod: " + c.message else: "")
+    )
+    if kind == "link":
+      now open_path = dir + "/companion-link-name.db"
+      l <= fs.symlink(db, open_path)
+      if l is IoError: now setup = setup + "symlink: " + l.message
+    if kind == "empty 0644":
+      for companion in [db + "-journal", db + "-wal"]:
+        e <= fs.writeBytes(companion, Bytes.withCapacity(0))
+        m <= fs.chmod(companion, mode: 0o644)
+        if e is IoError or m is IoError: now setup = setup + "companion setup failed"
+    mut o = disk.options()
+    now o.wal = true
+    d <= disk.openDatabase(open_path, o)
+    let t = setup
+    if d is api.SqlError:
+      now t = t + errText(d)
+    else:
+      mut opened = d
+      e = now opened.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+      now opened.close()
+      now t = t + execText(e)
+    for name in [open_path + "-journal", open_path + "-wal"]:
+      i <= fs.info(name)
+      now t = t + " " + (if i is FileInfo: i.mode.bitAnd(0o777).text(radix: 8) else: "missing")
+    now got = if got == "": kind + ": " + t else: got + "; " + kind + ": " + t
+  await same(
+    counts
+    "companion files take the database's mode"
+    got
+    "new: ok 700 700; link: ok 700 700; empty 0644: ok 700 700"
+  )
+
+// A read-only open of a WAL database kept at 0444, with no -wal, makes one
+// it can write, at 444: the create adds the owner's read and write and the
+// exact bits come after, as open(O_CREAT) gives its creator a read-write
+// handle.
+fn readOnlyWalModeCases[log, fs, random](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  db_bytes <= fixture("wal-1024.db.hex")
+  if db_bytes is str: return await same(counts, "0444 wal database: fixture", db_bytes, "bytes")
+  p = dir + "/companion-ro-wal.db"
+  w <= fs.writeBytes(p, db_bytes)
+  c <= fs.chmod(p, mode: 0o444)
+  let t = (
+    (if w is IoError: "write: " + w.message else: "")
+    + (if c is IoError: "chmod: " + c.message else: "")
+  )
+  mut ro = disk.options()
+  now ro.read_only = true
+  d <= disk.openDatabase(p, ro)
+  if d is api.SqlError:
+    now t = t + errText(d)
+  else:
+    mut opened = d
+    n = now opened.query("SELECT count(*) FROM sqlite_master", [])
+    now opened.close()
+    now t = t + (if n is api.SqlError: errText(n) else: "ok")
+  i <= fs.info(p + "-wal")
+  now t = t + " " + (if i is FileInfo: i.mode.bitAnd(0o777).text(radix: 8) else: "missing")
+  await same(counts, "a 0444 wal database, read-only, makes its -wal", t, "ok 444")
+
+// An empty -wal at 0444 beside a database reached through a link, opened
+// read-write, takes the database's bits and opens read-write (robust_open),
+// as it does beside one that is not a link: the bits come from the
+// database's open handle, not from fs.info of its path, which sees the link.
+// Without that the -wal stays read-only and the insert is refused.
+fn linkedWalFitCases[log, fs, random](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  db_bytes <= fixture("wal-1024.db.hex")
+  if db_bytes is str: return await same(counts, "linked wal database: fixture", db_bytes, "bytes")
+  real = dir + "/fitlog-real.db"
+  name = dir + "/fitlog-link.db"
+  w <= fs.writeBytes(real, db_bytes)
+  c <= fs.chmod(real, mode: 0o600)
+  l <= fs.symlink(real, name)
+  e <= fs.writeBytes(name + "-wal", Bytes.withCapacity(0))
+  m <= fs.chmod(name + "-wal", mode: 0o444)
+  let t = ""
+  for r in [w, c, l, e, m]:
+    if r is IoError: now t = t + "setup: " + r.message + " "
+  d <= disk.openDatabase(name, disk.options())
+  if d is api.SqlError:
+    now t = t + errText(d)
+  else:
+    mut opened = d
+    x = now opened.exec("CREATE TABLE fit(a); INSERT INTO fit VALUES(1)")
+    now opened.close()
+    now t = t + execText(x)
+  i <= fs.info(name + "-wal")
+  now t = t + " " + (if i is FileInfo: i.mode.bitAnd(0o777).text(radix: 8) else: "missing")
+  await same(counts, "an empty 0444 -wal beside a linked database takes its bits", t, "ok 600")

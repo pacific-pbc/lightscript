@@ -1,0 +1,842 @@
+// Balancing, as btree.c has it at 3.54.0: balance, balance_deeper,
+// balance_quick and balance_nonroot, with editPage, rebuildPage,
+// pageInsertArray, pageFreeArray and copyNodeContent.
+//
+// Pages are values here. The cells being balanced are copied out of
+// their pages first, so the order SQLite updates the siblings in (each
+// one only after the cells it gives away have been read) is not needed,
+// and each page goes to the pager once it is done. A page keeps its
+// overflow cells in its Page value, as a MemPage keeps apOvfl, so the
+// pages that carry them are passed along, never read again.
+//
+// Page 1 is special in one way: allocatePage and freePage change its
+// header. A Page value for page 1 held across either is written first
+// and read again after (allocateHeld, freeHeld).
+
+import varint
+
+fn setAt<T>(mut xs: List<T>, i: int, v: T):
+  if i >= 0 and i < xs.length(): now xs[i] = v
+
+fn intAt(xs: List<int>, i: int) -> int:
+  xs.get(i) ?: 0
+
+fn noBytes() -> Bytes:
+  Bytes.withCapacity(0)
+
+// A page with other bytes: to parse a cell that is not on it.
+fn onBytes(p: Page, d: Bytes) -> Page:
+  Page(
+    pgno: p.pgno
+    data: d
+    hdr: p.hdr
+    flags: p.flags
+    leaf: p.leaf
+    int_key: p.int_key
+    int_key_leaf: p.int_key_leaf
+    child: p.child
+    max_local: p.max_local
+    min_local: p.min_local
+    cell_offset: p.cell_offset
+    n_cell: p.n_cell
+    n_free: p.n_free
+    ovfl: p.ovfl
+    ovfl_at: p.ovfl_at
+  )
+
+// The same page under another number (sqlite3PagerRekey). Never page 1.
+fn relabel(p: Page, pgno: int) -> Page:
+  Page(
+    pgno: pgno
+    data: p.data
+    hdr: p.hdr
+    flags: p.flags
+    leaf: p.leaf
+    int_key: p.int_key
+    int_key_leaf: p.int_key_leaf
+    child: p.child
+    max_local: p.max_local
+    min_local: p.min_local
+    cell_offset: p.cell_offset
+    n_cell: p.n_cell
+    n_free: p.n_free
+    ovfl: p.ovfl
+    ovfl_at: p.ovfl_at
+  )
+
+// The size of a cell held apart from any page, as page p would hold it.
+fn cellSizeOf(g: Geometry, p: Page, cell: Bytes) -> int:
+  cellSize(g, onBytes(p, cell), 0)
+
+// The cell at `at` on p, `sz` bytes of it.
+fn cellBytes(p: Page, at: int, sz: int) -> Bytes:
+  p.data.slice(at, at.add(sz, saturate)) ?: noBytes()
+
+// btreeComputeFreeSpace into n_free, if it is not known.
+fn withFree(g: Geometry, p: Page) -> Page | Rc:
+  if p.n_free >= 0: return p
+  f = freeSpace(g, p)
+  if f is Rc: return f
+  mut q = p
+  now q.n_free = f
+  q
+
+// zeroPage on a page value: its header reset to an empty page of type
+// `flags`; the rest of its bytes stay as they were.
+fn zeroed(g: Geometry, p: Page, flags: int in 0..255) -> Page | Rc:
+  mut d = p.data
+  zeroPage(mut d, p.hdr, flags, g.usable)
+  z = decodePage(g, p.pgno, d)
+  if z is Rc: return z
+  mut q = z
+  now q.n_free = g.usable - q.cell_offset
+  q
+
+// The page read again, keeping what it carries that the bytes don't.
+fn reloadHeld(mut bt: Btree, mut held: Page) -> null | Rc:
+  d = now bt.raw(held.pgno)
+  if d is Rc: return d
+  now held.data = d
+  null
+
+fn allocateHeld(mut bt: Btree, nearby: int, mut held: Page) -> Alloc | Rc:
+  if held.pgno == 1:
+    w = storePage(mut bt, held)
+    if w is Rc: return w
+  r = allocatePage(mut bt, nearby)
+  if held.pgno == 1:
+    l = reloadHeld(mut bt, mut held)
+    if l is Rc: return l
+  r
+
+fn freeHeld(mut bt: Btree, pgno: int, mut held: Page) -> null | Rc:
+  if held.pgno == 1:
+    w = storePage(mut bt, held)
+    if w is Rc: return w
+  r = freePage(mut bt, pgno)
+  if r is Rc: return r
+  if held.pgno == 1: return reloadHeld(mut bt, mut held)
+  null
+
+// CellArray: the cells being balanced, in order, each with its size and,
+// while it is still in place on one of the old pages, that page's index
+// among them and the cell's offset there (-1 for a divider or an
+// overflow cell).
+struct CellArr:
+  cells: List<Bytes>
+  sizes: List<int>
+  src: List<int>
+  at: List<int>
+
+// rebuildPage: page p holds cells [first, first + n) and nothing else,
+// packed at the end of the page in order.
+fn rebuildPage(g: Geometry, mut p: Page, arr: CellArr, first: int, n: int) -> null | Rc:
+  hdr = p.hdr
+  mut d = p.data
+  now p.data = noBytes()
+  let top = g.usable
+  let ptr = p.cell_offset
+  let i = first
+  end = first.add(n, saturate)
+  while i < end:
+    sz = intAt(arr.sizes, i)
+    now top = top.sub(sz, saturate)
+    put16(mut d, ptr, top)
+    now ptr = ptr.add(2, saturate)
+    if top < ptr:
+      now p.data = d
+      return Rc(code: 11)
+    putBytes(mut d, top, arr.cells.get(i) ?: noBytes())
+    now i = i + 1
+  put16(mut d, hdr + 1, 0)
+  put16(mut d, hdr + 3, n)
+  put16(mut d, hdr + 5, top)
+  put8(mut d, hdr + 7, 0)
+  now p.data = d
+  now p.n_cell = n.max(0).min(65535)
+  now p.ovfl = []
+  now p.ovfl_at = []
+  null
+
+// pageInsertArray: cells [first, first + n) written onto p, each into a
+// freeblock that fits or else below the content area, their pointers at
+// `ptr` on. The new top of the content area, or -1 when they don't fit
+// above `begin`, the end of the cell-pointer array to be.
+fn insertArray(
+  g: Geometry
+  mut p: Page
+  begin: int
+  top_in: int
+  ptr_in: int
+  first: int
+  n: int
+  arr: CellArr
+) -> int:
+  let top = top_in
+  let ptr = ptr_in
+  hdr = p.hdr
+  mut d = p.data
+  now p.data = noBytes()
+  let i = first
+  end = first.add(n, saturate)
+  while i < end:
+    sz = intAt(arr.sizes, i)
+    let slot = 0
+    if u8At(d, hdr + 1) != 0 or u8At(d, hdr + 2) != 0:
+      s = findSlot(g, hdr, mut d, sz)
+      if s is int: now slot = s
+    if slot == 0:
+      if top.sub(begin, saturate) < sz:
+        now p.data = d
+        return -1
+      now top = top.sub(sz, saturate)
+      now slot = top
+    putBytes(mut d, slot, arr.cells.get(i) ?: noBytes())
+    put16(mut d, ptr, slot)
+    now ptr = ptr.add(2, saturate)
+    now i = i + 1
+  now p.data = d
+  top
+
+// pageFreeArray: the space of each cell in [first, first + n) that is in
+// place on p (old page `ident`) given back, runs of adjacent cells as one
+// freeblock, ten runs at a time. How many cells were on p.
+fn freeArray(g: Geometry, mut p: Page, ident: int, first: int, n: int, arr: CellArr) -> int:
+  if ident < 0: return 0
+  let n_ret = 0
+  let mut ofst: List<int> = []
+  let mut after: List<int> = []
+  let i = first
+  end = first.add(n, saturate)
+  while i < end:
+    if intAt(arr.src, i) == ident:
+      sz = intAt(arr.sizes, i)
+      o = intAt(arr.at, i)
+      a = o.add(sz, saturate)
+      let j = 0
+      let merged = false
+      while j < ofst.length():
+        if intAt(ofst, j) == a:
+          setAt(mut ofst, j, o)
+          now merged = true
+          break
+        if intAt(after, j) == o:
+          setAt(mut after, j, a)
+          now merged = true
+          break
+        now j = j + 1
+      if not merged:
+        if ofst.length() >= 10:
+          let k = 0
+          while k < ofst.length():
+            r = freeSlot(g, mut p, intAt(ofst, k), intAt(after, k).sub(intAt(ofst, k), saturate))
+            now k = k + 1
+          now ofst = []
+          now after = []
+        if a > g.usable: return 0
+        now ofst.push(o)
+        now after.push(a)
+      now n_ret = n_ret.add(1, saturate)
+    now i = i + 1
+  let k = 0
+  while k < ofst.length():
+    r = freeSlot(g, mut p, intAt(ofst, k), intAt(after, k).sub(intAt(ofst, k), saturate))
+    now k = k + 1
+  n_ret
+
+// Two bytes per pointer, [from, from + n) moved to `to` in p's
+// cell-pointer array.
+fn movePointers(mut p: Page, to: int, from: int, n: int):
+  mut d = p.data
+  now p.data = noBytes()
+  moveBytes(mut d, to, from, n)
+  now p.data = d
+
+// editPage: page p held cells [i_old, i_old + its count) and is to hold
+// [i_new, i_new + n_new). Cells leaving from either end are freed, cells
+// joining are added, and its overflow cells put in place; if they will
+// not fit, the page is rebuilt.
+fn editPage(
+  g: Geometry
+  mut p: Page
+  ident: int
+  i_old: int
+  i_new: int
+  n_new: int
+  arr: CellArr
+) -> null | Rc:
+  hdr = p.hdr
+  idx = p.cell_offset
+  begin = idx.add(n_new.mul(2, saturate), saturate)
+  let n_cell = p.n_cell
+  i_old_end = i_old.add(p.n_cell, saturate).add(p.ovfl.length(), saturate)
+  i_new_end = i_new.add(n_new, saturate)
+  let ok = true
+  if i_old < i_new:
+    n_shift = freeArray(g, mut p, ident, i_old, i_new.sub(i_old, saturate), arr)
+    if n_shift > n_cell: return Rc(code: 11)
+    movePointers(mut p, idx, idx.add(n_shift.mul(2, saturate), saturate), n_cell.mul(2, saturate))
+    now n_cell = n_cell.sub(n_shift, saturate)
+  if i_new_end < i_old_end:
+    n_tail = freeArray(g, mut p, ident, i_new_end, i_old_end.sub(i_new_end, saturate), arr)
+    now n_cell = n_cell.sub(n_tail, saturate)
+  let top = u16At(p.data, hdr + 5)
+  if top < begin or top > g.page_size: now ok = false
+  if ok and i_new < i_old:
+    n_add = n_new.min(i_old.sub(i_new, saturate))
+    movePointers(mut p, idx.add(n_add.mul(2, saturate), saturate), idx, n_cell.mul(2, saturate))
+    t = insertArray(g, mut p, begin, top, idx, i_new, n_add, arr)
+    if t < 0:
+      now ok = false
+    else:
+      now top = t
+      now n_cell = n_cell.add(n_add, saturate)
+  if ok:
+    let k = 0
+    while k < p.ovfl_at.length():
+      i_cell = i_old.add(intAt(p.ovfl_at, k), saturate).sub(i_new, saturate)
+      if i_cell >= 0 and i_cell < n_new:
+        ptr = idx.add(i_cell.mul(2, saturate), saturate)
+        if n_cell > i_cell:
+          movePointers(
+            mut p
+            ptr.add(2, saturate)
+            ptr
+            n_cell.sub(i_cell, saturate).mul(2, saturate)
+          )
+        now n_cell = n_cell.add(1, saturate)
+        t = insertArray(g, mut p, begin, top, ptr, i_cell.add(i_new, saturate), 1, arr)
+        if t < 0:
+          now ok = false
+          break
+        now top = t
+      now k = k + 1
+  if ok:
+    ptr = idx.add(n_cell.mul(2, saturate), saturate)
+    t = insertArray(
+      g
+      mut p
+      begin
+      top
+      ptr
+      i_new.add(n_cell, saturate)
+      n_new.sub(n_cell, saturate)
+      arr
+    )
+    if t < 0: now ok = false else: now top = t
+  if ok:
+    mut d = p.data
+    now p.data = noBytes()
+    put16(mut d, hdr + 3, n_new)
+    put16(mut d, hdr + 5, top)
+    now p.data = d
+    now p.n_cell = n_new.max(0).min(65535)
+    now p.ovfl = []
+    now p.ovfl_at = []
+    return null
+  if n_new < 1: return Rc(code: 11)
+  rebuildPage(g, mut p, arr, i_new, n_new)
+
+// copyNodeContent: the B-tree node on `from` copied onto `to`, whose
+// header may sit at another offset (page 1's). `to` is decoded again.
+fn copyNode(g: Geometry, from: Page, to: Page) -> Page | Rc:
+  i_data = u16At(from.data, from.hdr + 5)
+  to_hdr = hdrOffset(to.pgno)
+  mut d = to.data
+  putBytes(mut d, i_data, from.data.slice(i_data, g.usable) ?: noBytes())
+  n = from.cell_offset.add(from.n_cell.mul(2, saturate), saturate)
+  putBytes(mut d, to_hdr, from.data.slice(from.hdr, from.hdr.add(n, saturate)) ?: noBytes())
+  q = decodePage(g, to.pgno, d)
+  if q is Rc: return q
+  withFree(g, q)
+
+// balance_deeper: the root's cells, overflow included, move to a new
+// child, and the root becomes an interior page over it alone. The root
+// and the child, which keeps the overflow cells.
+fn balanceDeeper(mut bt: Btree, root_in: Page) -> (Page, Page) | Rc:
+  g = bt.g
+  mut root = root_in
+  a = allocateHeld(mut bt, root.pgno, mut root)
+  if a is Rc: return a
+  child_pgno = a.pgno
+  c = copyNode(g, root, relabel(onBytes(root, a.data), child_pgno))
+  if c is Rc: return c
+  mut child = c
+  if child.n_cell != root.n_cell: return Rc(code: 11)
+  now child.ovfl = root.ovfl
+  now child.ovfl_at = root.ovfl_at
+  z = zeroed(g, root, child.flags.bitAnd(0xf7).max(0).min(255))
+  if z is Rc: return z
+  mut r = z
+  mut rd = r.data
+  now r.data = noBytes()
+  put32(mut rd, r.hdr + 8, child_pgno)
+  now r.data = rd
+  w1 = storePage(mut bt, r)
+  if w1 is Rc: return w1
+  w2 = storePage(mut bt, child)
+  if w2 is Rc: return w2
+  return (r, child)
+
+// balance_quick: `page`, the right-most leaf of a table, has one overflow
+// cell that goes after all its others. It goes alone onto a new page to
+// the right, and the parent gets a divider for `page`.
+fn balanceQuick(mut bt: Btree, parent_in: Page, page: Page) -> Page | Rc:
+  g = bt.g
+  let mut parent = parent_in
+  if page.n_cell == 0: return Rc(code: 11)
+  a = allocatePage(mut bt, 0)
+  if a is Rc: return a
+  new_pgno = a.pgno
+  cell = page.ovfl.get(0) ?: return Rc(code: 11)
+  sz = cellSizeOf(g, page, cell)
+  z = zeroed(g, relabel(onBytes(page, a.data), new_pgno), tableLeaf())
+  if z is Rc: return z
+  mut np = z
+  arr = CellArr(cells: [cell], sizes: [sz], src: [-1], at: [-1])
+  rb = rebuildPage(g, mut np, arr, 0, 1)
+  if rb is Rc: return rb
+  now np.n_free = (g.usable - np.cell_offset - 2).sub(sz, saturate)
+  w = storePage(mut bt, np)
+  if w is Rc: return w
+  // The divider: the child pointer, then the largest rowid on `page`,
+  // its varint copied as it stands.
+  last = cellAt(g, page, page.n_cell - 1)
+  let at = last
+  let steps = 0
+  while u8At(page.data, at) >= 0x80 and steps < 8:
+    now at = at.add(1, saturate)
+    now steps = steps + 1
+  now at = at.add(1, saturate)
+  mut div = Bytes.withCapacity(13)
+  appendZeros(mut div, 4)
+  let m = 0
+  while m < 9:
+    b = u8At(page.data, at.add(m, saturate))
+    now div.push(uint8(b))
+    now m = m + 1
+    if b < 0x80: break
+  ins = insertCell(g, mut parent, parent.n_cell, div, page.pgno, false)
+  if ins is Rc: return ins
+  mut pd = parent.data
+  now parent.data = noBytes()
+  put32(mut pd, parent.hdr + 8, new_pgno)
+  now parent.data = pd
+  w2 = storePage(mut bt, parent)
+  if w2 is Rc: return w2
+  parent
+
+// A new sibling for balance_nonroot: a page allocated near `near`, made
+// an empty page of type `flags`.
+fn newSibling(
+  mut bt: Btree
+  near: int
+  mut parent: Page
+  ref: Page
+  flags: int in 0..255
+) -> Page | Rc:
+  a = allocateHeld(mut bt, near, mut parent)
+  if a is Rc: return a
+  zeroed(bt.g, relabel(onBytes(ref, a.data), a.pgno), flags)
+
+// balance_nonroot: the child at index `idx` of `parent`, which is `page`,
+// and up to two of its siblings have their cells spread again over as
+// many pages as they need, about evenly. The dividers in the parent
+// change to match; it may be left with overflow cells, for the next step
+// up. The parent, written.
+fn balanceNonroot(
+  mut bt: Btree
+  parent_in: Page
+  idx: int
+  page: Page
+  is_root: bool
+  bulk: bool
+) -> Page | Rc:
+  g = bt.g
+  let mut parent = parent_in
+  if parent.ovfl.length() > 1: return Rc(code: 11)
+  if parent.ovfl.length() == 1 and intAt(parent.ovfl_at, 0) != idx: return Rc(code: 11)
+  // The siblings, and the dividers between them, which leave the parent.
+  // Under BTREE_BULKLOAD, two siblings, the page and the one to its left.
+  b = if bulk: 1 else: 0
+  let n_ovfl = parent.ovfl.length()
+  let i = n_ovfl.add(parent.n_cell, saturate)
+  let nx_div = 0
+  if i >= 2:
+    if idx == 0:
+      now nx_div = 0
+    elif idx == i:
+      now nx_div = i - 2 + b
+    else:
+      now nx_div = idx.sub(1, saturate)
+    now i = 2 - b
+  n_old = i + 1
+  let right_at = 0
+  if i.add(nx_div, saturate).sub(n_ovfl, saturate) == parent.n_cell:
+    now right_at = parent.hdr + 8
+  else:
+    now right_at = cellAt(g, parent, i.add(nx_div, saturate).sub(n_ovfl, saturate))
+  let pgno = u32At(parent.data, right_at)
+  mut olds: List<Page> = [page, page, page]
+  mut divs: List<Bytes> = [noBytes(), noBytes()]
+  mut sz_new: List<int> = [0, 0, 0, 0, 0, 0]
+  while true:
+    let o: Page | Rc = page
+    if pgno != page.pgno: now o = now bt.fetch(pgno)
+    if o is Rc: return o
+    of = withFree(g, o)
+    if of is Rc: return of
+    setAt(mut olds, i, of)
+    if i == 0: break
+    now i = i - 1
+    if n_ovfl > 0 and i.add(nx_div, saturate) == intAt(parent.ovfl_at, 0):
+      dv = parent.ovfl.get(0) ?: return Rc(code: 11)
+      setAt(mut divs, i, dv)
+      now pgno = u32At(dv, 0)
+      setAt(mut sz_new, i, cellSizeOf(g, parent, dv))
+      now n_ovfl = 0
+      now parent.ovfl = []
+      now parent.ovfl_at = []
+    else:
+      at = i.add(nx_div, saturate).sub(n_ovfl, saturate)
+      cell = cellAt(g, parent, at)
+      sz = cellSize(g, parent, cell)
+      setAt(mut divs, i, cellBytes(parent, cell, sz))
+      now pgno = u32At(parent.data, cell)
+      setAt(mut sz_new, i, sz)
+      dr = dropCell(g, mut parent, at.max(0).min(65535), sz)
+      if dr is Rc: return dr
+  if parent.ovfl.length() > 0: return Rc(code: 11)
+  // The siblings are held, as apOld is, while new ones are allocated.
+  let h = 0
+  while h < n_old:
+    holdMore(mut bt, (olds.get(h) ?: page).pgno)
+    now h = h + 1
+  // Every cell, in order: each old page's, overflow cells in place, and
+  // between pages the divider, unless this is a table's leaves.
+  ref = olds.get(0) ?: page
+  leaf_corr = if ref.leaf: 4 else: 0
+  leaf_data = ref.int_key_leaf
+  not_ld = if leaf_data: 0 else: 1
+  mut cells: List<Bytes> = []
+  mut sizes: List<int> = []
+  mut src: List<int> = []
+  mut ats: List<int> = []
+  mut cnt_old: List<int> = [0, 0, 0, 0, 0, 0]
+  let oi = 0
+  while oi < n_old:
+    o = olds.get(oi) ?: page
+    if o.flags != ref.flags: return Rc(code: 11)
+    let limit = o.n_cell
+    let j = 0
+    if o.ovfl.length() > 0:
+      first_ov = intAt(o.ovfl_at, 0)
+      if limit < first_ov: return Rc(code: 11)
+      now limit = first_ov
+      while j < limit:
+        cell = cellAt(g, o, j)
+        sz = cellSize(g, o, cell)
+        now cells.push(cellBytes(o, cell, sz))
+        now sizes.push(sz)
+        now src.push(oi)
+        now ats.push(cell)
+        now j = j + 1
+      for ov in o.ovfl:
+        now cells.push(ov)
+        now sizes.push(cellSizeOf(g, o, ov))
+        now src.push(-1)
+        now ats.push(-1)
+    while j < o.n_cell:
+      cell = cellAt(g, o, j)
+      sz = cellSize(g, o, cell)
+      now cells.push(cellBytes(o, cell, sz))
+      now sizes.push(sz)
+      now src.push(oi)
+      now ats.push(cell)
+      now j = j + 1
+    setAt(mut cnt_old, oi, cells.length())
+    if oi < n_old - 1 and not leaf_data:
+      sz = intAt(sz_new, oi)
+      dv = divs.get(oi) ?: noBytes()
+      mut c = dv.slice(leaf_corr, sz) ?: return Rc(code: 11)
+      let s = sz.sub(leaf_corr, saturate)
+      if not o.leaf:
+        rc_child = rightChild(o)
+        put32(mut c, 0, rc_child)
+      else:
+        while s < 4:
+          now c.push(uint8(0))
+          now s = s + 1
+      now cells.push(c)
+      now sizes.push(s)
+      now src.push(-1)
+      now ats.push(-1)
+    now oi = oi + 1
+  n_cells = cells.length()
+  arr = CellArr(cells: cells, sizes: sizes, src: src, at: ats)
+  // How many pages, and which cells on each: as full as they go from the
+  // left, then evened out from the right.
+  usable_space = g.usable - 12 + leaf_corr
+  mut cnt_new: List<int> = [0, 0, 0, 0, 0, 0]
+  now oi = 0
+  while oi < n_old:
+    o = olds.get(oi) ?: page
+    let s = usable_space.sub(o.n_free, saturate)
+    for ov in o.ovfl:
+      now s = s.add(cellSizeOf(g, o, ov).add(2, saturate), saturate)
+    setAt(mut sz_new, oi, s)
+    setAt(mut cnt_new, oi, intAt(cnt_old, oi))
+    now oi = oi + 1
+  let k = n_old
+  now i = 0
+  while i < k:
+    while intAt(sz_new, i) > usable_space:
+      if i + 1 >= k:
+        now k = i.add(2, saturate)
+        if k > 5: return Rc(code: 11)
+        setAt(mut sz_new, k.sub(1, saturate), 0)
+        setAt(mut cnt_new, k.sub(1, saturate), n_cells)
+      cn = intAt(cnt_new, i)
+      if cn <= 0: return Rc(code: 11)
+      let sz = intAt(sizes, cn - 1).add(2, saturate)
+      setAt(mut sz_new, i, intAt(sz_new, i).sub(sz, saturate))
+      if not leaf_data: now sz = (if cn < n_cells: intAt(sizes, cn).add(2, saturate) else: 0)
+      setAt(mut sz_new, i + 1, intAt(sz_new, i + 1).add(sz, saturate))
+      setAt(mut cnt_new, i, cn - 1)
+    while intAt(cnt_new, i) < n_cells:
+      cn = intAt(cnt_new, i)
+      let sz = intAt(sizes, cn).add(2, saturate)
+      if intAt(sz_new, i).add(sz, saturate) > usable_space: break
+      setAt(mut sz_new, i, intAt(sz_new, i).add(sz, saturate))
+      setAt(mut cnt_new, i, cn.add(1, saturate))
+      if not leaf_data:
+        now sz = (
+          if cn.add(1, saturate) < n_cells:
+            intAt(sizes, cn.add(1, saturate)).add(2, saturate)
+          else:
+            0
+        )
+      setAt(mut sz_new, i + 1, intAt(sz_new, i + 1).sub(sz, saturate))
+    if intAt(cnt_new, i) >= n_cells:
+      now k = i + 1
+    elif intAt(cnt_new, i) <= (if i > 0: intAt(cnt_new, i - 1) else: 0):
+      return Rc(code: 11)
+    now i = i + 1
+  now i = k - 1
+  while i > 0:
+    let sz_right = intAt(sz_new, i)
+    let sz_left = intAt(sz_new, i - 1)
+    let r = intAt(cnt_new, i - 1).sub(1, saturate)
+    let d = r.add(not_ld, saturate)
+    while true:
+      sz_r = intAt(sizes, r)
+      sz_d = intAt(sizes, d)
+      if (
+        sz_right != 0
+        and (
+          bulk
+          or sz_right.add(sz_d, saturate).add(2, saturate)
+          > sz_left.sub(sz_r.add(if i == k - 1: 0 else: 2, saturate), saturate)
+        )
+      ):
+        break
+      now sz_right = sz_right.add(sz_d.add(2, saturate), saturate)
+      now sz_left = sz_left.sub(sz_r.add(2, saturate), saturate)
+      setAt(mut cnt_new, i - 1, r)
+      now r = r.sub(1, saturate)
+      now d = d.sub(1, saturate)
+      if r < 0: break
+    setAt(mut sz_new, i, sz_right)
+    setAt(mut sz_new, i - 1, sz_left)
+    if intAt(cnt_new, i - 1) <= (if i > 1: intAt(cnt_new, i - 2) else: 0): return Rc(code: 11)
+    now i = i - 1
+  // The new pages: the old ones again, then new ones, each allocated
+  // near the one before, or near page 1 under BTREE_BULKLOAD.
+  page_flags = ref.flags
+  mut news: List<Page> = []
+  let near = if bulk: 1 else: pgno
+  now i = 0
+  while i < k:
+    if i < n_old:
+      now news.push(olds.get(i) ?: page)
+    else:
+      z = newSibling(mut bt, near, mut parent, ref, page_flags)
+      if z is Rc: return z
+      // `is Page`, not the narrowing from the return above: inside an if
+      // inside a loop, the lsc pinned here loses it.
+      if z is Page:
+        now near = if bulk: 1 else: z.pgno
+        now news.push(z)
+      setAt(mut cnt_old, i, n_cells)
+    now i = i + 1
+  n_new = news.length()
+  // Page numbers in ascending order: the pages keep their bytes and swap
+  // numbers, as sqlite3PagerRekey does.
+  now i = 0
+  while i < n_new - 1:
+    let ib = i
+    let j = i + 1
+    while j < n_new:
+      if (news.get(j) ?: page).pgno < (news.get(ib) ?: page).pgno: now ib = j
+      now j = j + 1
+    if ib != i:
+      pa = news.get(i) ?: page
+      pb = news.get(ib) ?: page
+      setAt(mut news, i, relabel(pa, pb.pgno))
+      setAt(mut news, ib, relabel(pb, pa.pgno))
+    now i = i + 1
+  last_new = news.get(n_new - 1) ?: page
+  mut pd = parent.data
+  now parent.data = noBytes()
+  put32(mut pd, right_at, last_new.pgno)
+  now parent.data = pd
+  if page_flags.bitAnd(8) == 0 and n_old != n_new:
+    old_right = rightChild(olds.get(n_old - 1) ?: page)
+    mut ln = last_new
+    mut ld = ln.data
+    now ln.data = noBytes()
+    put32(mut ld, 8, old_right)
+    now ln.data = ld
+    setAt(mut news, n_new - 1, ln)
+  // The new dividers, into the parent.
+  now i = 0
+  while i < n_new - 1:
+    nw = news.get(i) ?: page
+    let j = intAt(cnt_new, i)
+    let div = noBytes()
+    if not nw.leaf:
+      cell = arr.cells.get(j) ?: noBytes()
+      mut nn = nw
+      mut nd = nn.data
+      now nn.data = noBytes()
+      put32(mut nd, 8, u32At(cell, 0))
+      now nn.data = nd
+      setAt(mut news, i, nn)
+      now div = cell
+    elif leaf_data:
+      now j = j.sub(1, saturate)
+      info = parseCell(g, onBytes(nw, arr.cells.get(j) ?: noBytes()), 0)
+      mut dd = Bytes.withCapacity(13)
+      appendZeros(mut dd, 4)
+      varint.putVarint(mut dd, info.key)
+      now div = dd
+    else:
+      let mut dd = Bytes.withCapacity(intAt(sizes, j).add(4, saturate))
+      appendZeros(mut dd, 4)
+      now dd.append(arr.cells.get(j) ?: noBytes())
+      if intAt(sizes, j) == 4:
+        real = cellSizeOf(g, parent, dd)
+        now dd = dd.slice(0, real) ?: dd
+      now div = dd
+    ins = insertCell(g, mut parent, nx_div.add(i, saturate).max(0).min(65535), div, nw.pgno, false)
+    if ins is Rc: return ins
+    now i = i + 1
+  // Each new page gets its cells.
+  now i = 0
+  while i < n_new:
+    let io = 0
+    let inew = 0
+    let nn_cell = intAt(cnt_new, 0)
+    if i > 0:
+      now io = if i < n_old: intAt(cnt_old, i - 1).add(not_ld, saturate) else: n_cells
+      now inew = intAt(cnt_new, i - 1).add(not_ld, saturate)
+      now nn_cell = intAt(cnt_new, i).sub(inew, saturate)
+    mut pg = news.get(i) ?: page
+    ident = if i < n_old: i else: -1
+    e = editPage(g, mut pg, ident, io, inew, nn_cell, arr)
+    if e is Rc: return e
+    now pg.n_free = usable_space.sub(intAt(sz_new, i), saturate)
+    setAt(mut news, i, pg)
+    now i = i + 1
+  for done in news:
+    w = storePage(mut bt, done)
+    if w is Rc: return w
+  // A root left with no cells takes its one child's place.
+  first_new = news.get(0) ?: page
+  if is_root and parent.n_cell == 0 and parent.hdr <= first_new.n_free:
+    mut only = first_new
+    df = defragment(g, mut only, -1)
+    if df is Rc: return df
+    w0 = storePage(mut bt, only)
+    if w0 is Rc: return w0
+    cp = copyNode(g, only, parent)
+    if cp is Rc: return cp
+    now parent = cp
+    f = freeHeld(mut bt, only.pgno, mut parent)
+    if f is Rc: return f
+  now i = n_new
+  while i < n_old:
+    f = freeHeld(mut bt, (olds.get(i) ?: page).pgno, mut parent)
+    if f is Rc: return f
+    now i = i + 1
+  w = storePage(mut bt, parent)
+  if w is Rc: return w
+  parent
+
+// balance: from the cursor's page up, each page that overflows, or is
+// more than two-thirds empty and not the root, is balanced, until one is
+// neither. `held` are pages on the cursor's path that carry overflow
+// cells of their own (a delete's interior page). The cursor is left at
+// the level where balancing stopped.
+fn balance(mut bt: Btree, mut c: PCur, held: List<Page>) -> null | Rc:
+  g = bt.g
+  let page = c.page
+  let mut spare = held
+  let steps = 0
+  while true:
+    pf = withFree(g, page)
+    if pf is Rc: return pf
+    now page = pf
+    if page.ovfl.length() == 0 and page.n_free.mul(3, saturate) <= g.usable * 2: break
+    // As SQLite's cursor holds apPage[0..iPage] at each level.
+    holdPath(mut bt, c.serial, c.up, page.pgno)
+    depth = c.up.length()
+    if depth == 0:
+      if page.ovfl.length() == 0: break
+      deeper = balanceDeeper(mut bt, page)
+      if deeper is Rc: return deeper
+      (root, child) = deeper
+      now c.up = [Level(pgno: root.pgno, ix: 0)]
+      now page = child
+      now c.ix = 0
+    else:
+      for lv in c.up:
+        if lv.pgno == page.pgno: return Rc(code: 11)
+      lv = c.up.get(depth - 1) ?: return Rc(code: 11)
+      // A held page serves as a parent once. What balancing makes of it is
+      // stored, and a later level with its number (a new root's, after
+      // balance_deeper) reads that.
+      let parent: Page | Rc = Rc(code: 11)
+      let found = false
+      let mut rest: List<Page> = []
+      for h in spare:
+        if h.pgno == lv.pgno:
+          now parent = h
+          now found = true
+        else:
+          now rest.push(h)
+      now spare = rest
+      if not found: now parent = now bt.fetch(lv.pgno)
+      if parent is Rc: return parent
+      pw = withFree(g, parent)
+      if pw is Rc: return pw
+      let next: Page | Rc = Rc(code: 11)
+      if (
+        page.int_key_leaf
+        and page.ovfl.length() == 1
+        and intAt(page.ovfl_at, 0) == page.n_cell
+        and pw.pgno != 1
+        and pw.n_cell == lv.ix
+      ):
+        now next = balanceQuick(mut bt, pw, page)
+      else:
+        now next = balanceNonroot(mut bt, pw, lv.ix, page, depth == 1, c.bulk)
+      if next is Rc: return next
+      now c.up = c.up.slice(0, depth - 1) ?: []
+      now page = next
+      now c.ix = lv.ix
+    now steps = steps.add(1, saturate)
+    if steps > 2 * maxDepth(): return Rc(code: 11)
+  now c.page = page
+  now c.gen = bt.gen
+  null

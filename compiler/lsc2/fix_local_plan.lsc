@@ -1,0 +1,384 @@
+// Remember one proposed output per canonical source before any write. Equal
+// aliases are one write; disagreeing aliases refuse the whole writer batch.
+fn fxLocalOutput(
+  real: str
+  file: str
+  output: str
+  mut outputs: Map<str, str>
+) -> bool | CompileError:
+  if previous := outputs.get(real):
+    if previous != output:
+      return CompileError(
+        message: f'conflicting repairs of the same local source ${shownPath(file)} through dependency aliases; no files changed'
+      )
+    return false
+  now outputs[real] = output
+  true
+
+// Only the invoking root's deps.lsc participates. Validate declaration errors
+// even for an import-free lone source, before the partial-repair fallback.
+fn fxLocalDeclarations[fs.read](paths: List<str>, deps: List<(str, str)>) -> CompileError | null:
+  root <= packageRoot(paths)
+  declared <= folderDeps(root, deps)
+  if declared is CompileError: return declared
+  if declared is Diagnostic: return CompileError(message: declared.message)
+  mut names = Map<str, str>()
+  for dep in declared:
+    (name, dir) = dep
+    exists <= linkedDirectory(dir)
+    if not exists:
+      return CompileError(
+        message: f'lsc fix: --dep ${name}=${dir} is not a directory; wrote no sources'
+      )
+    real <= fs.realPath(dir)
+    if real is IoError:
+      return CompileError(message: f'lsc fix: cannot follow --dep ${name}=${dir}; wrote no sources')
+    if earlier := names.get(name):
+      if earlier != real:
+        return CompileError(
+          message: f'lsc fix: conflicting local dependency ${name}; wrote no sources'
+        )
+    now names[name] = real
+  null
+
+// Planning runs the ordinary rewrite pipeline, intercepting its first write
+// boundary. No source bytes survive into the later locked reload.
+struct FxLocalPlanState:
+  enabled: bool = false
+  files: List<str> = []
+  fast_lone: bool = false
+  fast_own: bool = false
+  completed: bool = false
+  held_locks: List<FileLock> = []
+
+fn fxLocalRecordPlan(files: List<str>, mut report: FixReport) -> bool:
+  if not report.plan_only: return false
+  // The complete writer's empty set needs no lock and no later replay.
+  // Only the initial pass may finish this way, never locked rediscovery.
+  if report.fast_lone and files.length() == 0:
+    now report.plan_only = false
+    now report.lock_dirs = []
+    return false
+  now report.plan_ready = true
+  now report.planned_files = files
+  true
+
+// Only the initial complete multi-file writer knows every proposed output.
+// Reuse that checked candidate when it writes no declared dependency folder.
+// A dependency write anywhere in the batch declines here: fxWriteFiles then
+// tries fxLocalDirectReady, else keeps the locked reload route. Neither a
+// per-file writer nor locked rediscovery can take either shortcut.
+fn fxLocalOwnReady[env, fs.read, fs.write](
+  files: List<str>
+  mut report: FixReport
+) -> CompileError | null:
+  if not report.plan_only or not report.fast_own: return null
+  for file in files:
+    parent = parentDir(file)
+    folder <= fs.realPath(if parent == "": "." else: parent)
+    if folder is IoError:
+      return CompileError(message: f'cannot resolve ${shownPath(file)} before writing')
+    for dependency_dir in report.local_dependency_dirs:
+      if fxPathUnder(folder, dependency_dir): return null
+  declared <= folderDeps(report.local_root, report.local_bindings)
+  if declared is CompileError: return declared
+  if declared is Diagnostic: return CompileError(message: declared.message)
+  mut names: List<str> = []
+  mut dirs: List<str> = []
+  for binding in declared:
+    (name, dir) = binding
+    real <= fs.realPath(dir)
+    if real is IoError:
+      return CompileError(message: f'cannot resolve local dependency ${name} before writing')
+    now names.push(name)
+    now dirs.push(real)
+  if (
+    not fxLocalSameDirs(names, report.local_dependency_names)
+    or not fxLocalSameDirs(dirs, report.local_dependency_dirs)
+  ):
+    return CompileError(
+      message: "lsc fix: local dependency declarations changed during repair; wrote no sources; retry the command"
+    )
+  if not report.check: await fixAttemptReport(true, "")
+  now report.plan_only = false
+  now report.own_completed = true
+  // This is an ordinary own-source write, not an empty allowed-lock set.
+  now report.lock_dirs = null
+  null
+
+// What the whole-program candidate depended on besides the text of each file
+// it loaded (`raws`), recorded right after its load, before the pipeline: the
+// package.lsc, deps.lsc, package.lock and read-overrides files a build of the
+// program reads (`buildManifestReads`), whether each was there and its text;
+// the entries of each folder a loaded file is in (and of the package folder
+// `lsc fix <package>` also fixes the unreached modules of), which a new
+// sibling module changes; the text of each `.lsc` file in those folders, the
+// unreached modules among them; and the brace-placeholder policy of each
+// folder (`fxPlaceholdersAllowed`), which the lone route rechecks too. The
+// loaded files with no file to read (a carried or registry package's, held in memory) are
+// left out of the comparison of `raws` and of the folder and policy records.
+// The record's own read follows the loader's by a moment, not by a pipeline's
+// 30 minutes.
+struct FxDirectSnapshot:
+  reads: List<(str, bool, str)>
+  folders: List<(str, List<str>)>
+  extras: List<(str, str)>
+  placeholders: List<(str, bool)>
+  unreadable: List<str>
+
+// A folder's entries as the record keeps them: sorted, and without the hidden
+// ones, among them the `.lightscript` folder the locks themselves create.
+fn fxDirectNames(names: List<str>) -> List<str>:
+  [for name in names.sorted(): if not name.startsWith("."): name]
+
+fn fxDirectSnapshot[fs.read](found: LoadedDirectory, unreached_dir: str | null) -> FxDirectSnapshot:
+  mut reads: List<(str, bool, str)> = []
+  mut seen_reads = Map<str, bool>()
+  for path in buildManifestReads(found.root, found):
+    if seen_reads.get(path) ?: false: continue
+    now seen_reads[path] = true
+    text <= fs.readTextStrict(path)
+    if text is str: now reads.push((path, true, text)) else: now reads.push((path, false, ""))
+  mut dirs: List<str> = []
+  mut policy_folders: List<str> = []
+  mut unreadable: List<str> = []
+  for file in found.loaded.files:
+    info <= fs.info(file)
+    if info is IoError:
+      // No file on disk (a carried or registry file held in memory): it has
+      // no folder to list and no text to compare, so it adds neither.
+      now unreadable.push(file)
+      continue
+    parent = parentDir(file)
+    dir = if parent == "": "." else: parent
+    if not dirs.contains(dir): now dirs.push(dir)
+    folder <= migrateFolderOf(file)
+    if not policy_folders.contains(folder): now policy_folders.push(folder)
+  if package := unreached_dir:
+    if not dirs.contains(package): now dirs.push(package)
+  mut folders: List<(str, List<str>)> = []
+  mut extras: List<(str, str)> = []
+  for dir in dirs:
+    names <= fs.list(dir)
+    if names is IoError:
+      now folders.push((dir, ["<unreadable>"]))
+      continue
+    sorted = fxDirectNames(names)
+    now folders.push((dir, sorted))
+    for name in sorted:
+      if not name.endsWith(".lsc"): continue
+      path = migrateJoin(dir, name)
+      text <= fs.readTextStrict(path)
+      if text is str: now extras.push((path, text))
+  mut placeholders: List<(str, bool)> = []
+  for folder in policy_folders:
+    allowed <= fxPlaceholdersAllowed(folder)
+    now placeholders.push((folder, allowed))
+  FxDirectSnapshot(
+    reads: reads
+    folders: folders
+    extras: extras
+    placeholders: placeholders
+    unreadable: unreadable
+  )
+
+// "" where everything `fxDirectSnapshot` recorded still reads the same, else
+// the first thing that differs.
+fn fxDirectSnapshotSame[fs.read](snap: FxDirectSnapshot) -> str:
+  for entry in snap.reads:
+    (path, present, text) = entry
+    again <= fs.readTextStrict(path)
+    if present:
+      if again is IoError or again != text: return f'${shownPath(path)} changed since the load'
+    elif again is str:
+      return f'${shownPath(path)} appeared since the load'
+  for entry in snap.folders:
+    (dir, names) = entry
+    again <= fs.list(dir)
+    if again is IoError: return f'${shownPath(dir)} cannot be listed again'
+    if fxDirectNames(again) != names:
+      return f'the files of ${shownPath(dir)} changed since the load'
+  for entry in snap.extras:
+    (path, text) = entry
+    again <= fs.readTextStrict(path)
+    if again is IoError or again != text: return f'${shownPath(path)} changed since the load'
+  for entry in snap.placeholders:
+    (folder, allowed) = entry
+    again <= fxPlaceholdersAllowed(folder)
+    if again != allowed:
+      return f'the placeholder policy of ${shownPath(folder)} changed since the load'
+  ""
+
+// "" where each loaded file still has the text the candidate was checked on
+// (`inputs`), the rest of the record still reads the same, and the declared
+// dependency names and roots are the ones the candidate loaded; else the first
+// thing that differs. Called under the folder locks.
+fn fxDirectUnchanged[fs.read](
+  inputs: List<(str, str)>
+  snapshot: FxDirectSnapshot
+  report: FixReport
+) -> str:
+  for input in inputs:
+    (path, raw) = input
+    again <= fs.readTextStrict(path)
+    if again is IoError: return f'${shownPath(path)} cannot be read again'
+    if again != raw: return f'${shownPath(path)} changed since it was checked'
+  changed <= fxDirectSnapshotSame(snapshot)
+  if changed != "": return changed
+  declared <= folderDeps(report.local_root, report.local_bindings)
+  if declared is CompileError or declared is Diagnostic:
+    return "the dependency declarations cannot be read again"
+  mut names: List<str> = []
+  mut roots: List<str> = []
+  for binding in declared:
+    (name, dir) = binding
+    real <= fs.realPath(dir)
+    if real is IoError: return f'the dependency ${name} cannot be resolved again'
+    now names.push(name)
+    now roots.push(real)
+  if (
+    not fxLocalSameDirs(names, report.local_dependency_names)
+    or not fxLocalSameDirs(roots, report.local_dependency_dirs)
+  ):
+    return "the dependency declarations changed"
+  ""
+
+// A whole-program candidate whose writes reach a declared dependency folder
+// used to be discarded and found twice more, under the folder locks:
+// three full pipelines. Instead take those locks now and compare what the
+// candidate depended on with the disk: each loaded file's text (`inputs`) and
+// the rest of `FxDirectSnapshot`, and the declared dependency names and roots.
+// Where all still hold, the candidate's outputs are what the locked replay
+// would find, and they are written from here. Where any differs or cannot be
+// read, release the locks and return the reason: the caller keeps the locked
+// reload, as before. `LSC_FIX_DIRECT_APPLY=off` (lsc_switches.lsc) keeps that
+// route always. Returns "" where the candidate is accepted, holding the locks.
+fn fxLocalDirectReady[clock, env, fs.read, fs.write, log](
+  files: List<str>
+  inputs: List<(str, str)>
+  mut report: FixReport
+) -> CompileError | str:
+  snapshot = report.direct_snapshot ?: return "no record of what the candidate read"
+  dirs <= fxLocalLockPaths(files)
+  if dirs is CompileError: return dirs
+  // An automatic repair's refusals (another checkout) come
+  // before any lock, as in the locked route, which words them: keep that route.
+  if paths := report.automatic_paths:
+    refused <= fxLocalAutomaticAllowed(paths, dirs)
+    if refused is CompileError: return "automatic repair refuses this batch"
+  acquired <= fxLocalLocks(dirs)
+  if acquired is CompileError: return acquired
+  mut locks = acquired
+  // One place releases the locks of a refusal.
+  changed <= fxDirectUnchanged(inputs, snapshot, report)
+  if changed != "":
+    fxCloseLocalLocks(mut locks)
+    return changed
+  now report.held_locks = locks
+  now report.lock_dirs = dirs
+  now report.plan_only = false
+  now report.own_completed = true
+  if not report.check: await fixAttemptReport(true, "")
+  ""
+
+// The loaded files and the text each was checked on, for `fxLocalDirectReady`
+// to read again: all but the ones with no file to read (`FxDirectSnapshot`).
+fn fxDirectInputs(
+  files: List<str>
+  raws: List<str>
+  carried: List<bool>
+  unreadable: List<str>
+) -> List<(str, str)>:
+  mut inputs: List<(str, str)> = []
+  let i = 0
+  for file in files:
+    raw = raws.get(i) ?: ""
+    held = carried.get(i) ?: false
+    now i = i.add(1, saturate)
+    if held or unreadable.contains(file): continue
+    now inputs.push((file, raw))
+  inputs
+
+fn fxLocalSameDirs(a: List<str>, b: List<str>) -> bool:
+  if a.length() != b.length(): return false
+  let i = 0
+  for dir in a:
+    if (b.get(i) ?: "") != dir: return false
+    now i = i.add(1, saturate)
+  true
+
+// A final identity check before the first write catches a loader result that
+// changed again after the locked rediscovery. Fail closed, never write unlocked.
+fn fxLocalWritesLocked[fs.read](files: List<str>, mut report: FixReport) -> CompileError | null:
+  planning = fxLocalRecordPlan(files, mut report)
+  if planning: return CompileError(message: "lsc fix: internal read-only plan boundary")
+  if report.check or files.length() == 0: return null
+  // A run's fix in a copy writes none of the batch where one file is
+  // outside the copy (fix_on_build.lsc, `fxCopyRefusal`).
+  outside <= fxCopyRefusal(report.copy_top, files)
+  if failure := outside: return failure
+  if paths := report.automatic_paths:
+    dirs <= fxLocalLockPaths(files)
+    if dirs is CompileError: return dirs
+    refused <= fxLocalAutomaticAllowed(paths, dirs)
+    if failure := refused: return failure
+  if dirs := report.lock_dirs:
+    needed <= fxLocalLockPaths(files)
+    if needed is CompileError: return needed
+    for dir in needed:
+      if not dirs.contains(dir):
+        return CompileError(
+          message: f'lsc fix: source folders changed after discovery (${dir}); wrote no sources; retry the command'
+        )
+  null
+
+// The import-free lone route has a small input set: its own bytes,
+// target name, absence of package/dependency context, and migration policy.
+// Take the shared writer lock before rechecking those inputs. A mismatch
+// discards this candidate and sends the caller through conservative planning.
+fn fxLocalLoneReady[clock, env, fs.read, fs.write, log](
+  path: str
+  raw: str
+  placeholders: bool
+  mut report: FixReport
+) -> CompileError | null:
+  // Retain the proposed write even if its lock cannot be acquired, so an
+  // empty fallback cannot turn the original refusal into an empty-plan gate.
+  now report.planned_files = [path]
+  dirs <= fxLocalLockPaths([path])
+  if dirs is CompileError: return dirs
+  acquired <= fxLocalLocks(dirs)
+  if acquired is CompileError: return acquired
+  now report.held_locks = acquired
+  now report.lock_dirs = dirs
+  again <= fs.readTextStrict(path)
+  real <= fs.realPath(path)
+  package <= enclosingPackage(path)
+  root <= packageRoot([path])
+  declared <= folderDeps(root, [])
+  folder <= migrateFolderOf(path)
+  allowed <= fxPlaceholdersAllowed(folder)
+  log_dir <= fxLogDir(report.log_given)
+  if parentDir(log_dir) != report.origin_root:
+    now report.plan_ready = true
+    now report.planned_files = [path]
+    return CompileError(message: "lsc fix: internal lone project changed; rediscover")
+  let same = (
+    again is str
+    and again == raw
+    and real is str
+    and real == report.lone_identity
+    and package is null
+    and allowed == placeholders
+  )
+  if declared is CompileError or declared is Diagnostic:
+    now same = false
+  else:
+    if declared.length() != 0: now same = false
+  if not same:
+    now report.plan_ready = true
+    now report.planned_files = [path]
+    return CompileError(message: "lsc fix: internal lone input changed; rediscover")
+  now report.plan_only = false
+  await fixAttemptReport(true, "")
+  null

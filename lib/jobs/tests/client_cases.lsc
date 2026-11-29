@@ -1,0 +1,163 @@
+import http
+import jobs
+import testing
+
+// The client (client.lsc): parseUrl, retryable, the wire form of an
+// enqueue, and `jobs.enqueue` against a fake server on a loopback port:
+// two 503s then 200 (it retries 0.5 s, then 1 s apart, and gives the
+// job), a 403 (it stops at once), and no server at all (it gives up at its
+// deadline, naming the last failure).
+
+// One answer the fake server gives: its status and body.
+struct Canned:
+  status: int
+  body: str
+
+// Answers each connection on `l` with the next of `answers`, then closes
+// it; sends each request's path on `seen`. Ends after the last answer.
+fn fakeServer[clock](l: Listener, answers: List<Canned>, seen: Channel<str>):
+  let server = l
+  for a in answers:
+    accepted <= server.accept(timeout_ms: 10_000)
+    if accepted is IoError: break
+    let s = accepted
+    req <= http.readRequest(s, Bytes(), http.requestLimits())
+    path = if req is http.ServerRequest: req.head.target else: "?"
+    _ <= seen.send(path)
+    enc = http.encodeAnswer("POST", a.status, http.reasonPhrase(a.status), [], a.body.bytes())
+    if enc is http.ResponseBytes: _ <= s.write(enc.bytes)
+    now s.close()
+  now server.close()
+
+// A free loopback port bound for the fake server: lsc/testing's, drawn
+// below the ephemeral range and drawn again when taken.
+fn bindAny[listen, random]() -> (Listener, int) | IoError:
+  got <= testing.listenFree()
+  if got is IoError: return got
+  (l, p) = got
+  (l, p.number)
+
+fn benchNoop() -> jobs.EnqueueRequest:
+  jobs.EnqueueRequest(kind: "noop", queue: "bench")
+
+fn clientCases[clock, listen, net, random, task](mut run: Run) -> null | IoError:
+  // parseUrl
+  ok = jobs.parseUrl("http://192.0.2.10:8492")
+  if ok is IoError:
+    check(mut run, false, "parseUrl of a host and port: " + ok.message)
+  else:
+    (host, port0) = ok
+    check(mut run, host == "192.0.2.10" and port0 == 8492, "parseUrl of a host and port")
+  check(mut run, jobs.parseUrl("https://x:1") is IoError, "parseUrl refuses https")
+  check(mut run, jobs.parseUrl("http://x") is IoError, "parseUrl refuses a url with no port")
+  check(mut run, jobs.parseUrl("http://:80") is IoError, "parseUrl refuses a url with no host")
+  check(mut run, jobs.parseUrl("http://x:0") is IoError, "parseUrl refuses port 0")
+  check(mut run, jobs.parseUrl("http://x:65536") is IoError, "parseUrl refuses port 65536")
+
+  // retryable
+  check(
+    mut run,
+    jobs.retryable(429) and jobs.retryable(500) and jobs.retryable(503)
+    "429 and 5xx are worth another try"
+  )
+  check(
+    mut run,
+    (
+      not jobs.retryable(400)
+      and not jobs.retryable(401)
+      and not jobs.retryable(403)
+      and not jobs.retryable(409)
+    )
+    "400, 401, 403 and 409 are not"
+  )
+
+  // The wire form
+  w = jobs.enqueueWire(
+    jobs.EnqueueRequest(
+      kind: "noop"
+      queue: "bench"
+      unique: jobs.Unique(key: "k", preset: .once, period_s: 60)
+    )
+  )
+  check(
+    mut run,
+    (
+      w.proto == jobs.proto_version
+      and w.kind == "noop"
+      and w.queue == "bench"
+      and w.unique_key == "k"
+      and w.unique == "once"
+      and w.unique_period_s == 60
+    )
+    "enqueueWire carries the kind, queue, key, preset and period"
+  )
+
+  // Two 503s, then 200: three tries, about 0.5 + 1 s apart.
+  bound <= bindAny()
+  (l, port) = bound!
+  seen = Channel<str>(capacity: 8)
+  answers = [
+    Canned(status: 503, body: "{\"proto\":1,\"error\":\"the log writer is busy; try again\"}")
+    Canned(status: 503, body: "{\"proto\":1,\"error\":\"the log writer is busy; try again\"}")
+    Canned(status: 200, body: "{\"proto\":1,\"id\":7,\"deduped\":false}")
+  ]
+  fake = task fakeServer(l, answers, seen)
+  c = jobs.Client(url: f'http://127.0.0.1:${port}', token: Secret("client-test-token-0123456789"))
+  t0 = clock.monoMs()
+  got <= jobs.enqueue(c, benchNoop(), 20_000)
+  took = clock.monoMs() - t0
+  await fake
+  check(
+    mut run,
+    got is jobs.Queued and got.id == 7 and not got.deduped
+    "enqueue gives the job after two 503s"
+  )
+  check(mut run, took >= 1400 and took < 6000, f'two waits of 0.5 and 1 s: took ${took} ms')
+  mut paths: List<str> = []
+  while p <:= seen.tryReceive():
+    if p is ChannelClosed: break
+    now paths.push(p)
+  sameText(
+    mut run
+    paths.join(",")
+    "/v1/enqueue,/v1/enqueue,/v1/enqueue"
+    "three POSTs to /v1/enqueue"
+  )
+
+  // A 403: no retry.
+  bound2 <= bindAny()
+  (l2, port2) = bound2!
+  seen2 = Channel<str>(capacity: 8)
+  fake2 = task fakeServer(
+    l2,
+    [Canned(status: 403, body: "{\"proto\":1,\"error\":\"this token may not enqueue noop\"}")]
+    seen2
+  )
+  c2 = jobs.Client(url: f'http://127.0.0.1:${port2}', token: Secret("client-test-token-0123456789"))
+  refused <= jobs.enqueue(c2, benchNoop(), 20_000)
+  await fake2
+  check(
+    mut run,
+    (
+      refused is jobs.EnqueueError
+      and refused.message.contains("HTTP 403: this token may not enqueue noop")
+    )
+    "a 403 stops at once, naming the refusal"
+  )
+
+  // No server: gives up at its deadline.
+  bound3 <= bindAny()
+  (l3, port3) = bound3!
+  let closing = l3
+  now closing.close()
+  c3 = jobs.Client(url: f'http://127.0.0.1:${port3}', token: Secret("client-test-token-0123456789"))
+  t1 = clock.monoMs()
+  lost <= jobs.enqueue(c3, benchNoop(), 1200)
+  waited = clock.monoMs() - t1
+  check(
+    mut run,
+    lost is jobs.EnqueueError and lost.message.contains("no answer in 1200 ms")
+    "no server: an EnqueueError at the deadline"
+  )
+  check(mut run, waited < 4000, f'no server: gave up after ${waited} ms')
+  null

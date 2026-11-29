@@ -1,0 +1,583 @@
+// The wal-index's memory and its eight locks: sqlite3_io_methods' xShmMap,
+// xShmLock and xShmUnmap, after os_unix.c's unixShmMap, unixShmLock and
+// unixShmUnmap (docs/wal.md, "The shared index"). LightScript has no mmap,
+// so the index is not the -shm file: it is held in the process, by the
+// lock registry, and each connection reads copies of its 32 KiB blocks.
+
+// One connection's view of a database file's wal-index.
+pub interface Shm:
+  // unixOpenSharedMemory: this connection maps the file's index. While
+  // any connection in the process has it mapped and pinned, the process
+  // holds EXCLUSIVE on the database file's OS locks, so no other process
+  // reads or writes the file (docs/wal.md, takeaway 2.3). The first
+  // connection to pin takes that lock, which can fail: SQLITE_BUSY while
+  // another process holds a lock, SQLITE_IOERR_LOCK on a file open read-
+  // only. With `need_pin` false, such a failure maps the index unpinned
+  // instead, for a read-only connection over an empty log.
+  fn map(mut self, need_pin: bool) -> null | Rc
+  // xShmMap: a copy of 32 KiB block i as it is now. A block that does not
+  // exist yet is made, zeroed, under `extend`, and is null without it.
+  fn region(mut self, i: int, extend: bool) -> Bytes | null | Rc
+  // The bytes of block i from `offset` replaced by `data`.
+  fn write(mut self, i: int, offset: int, data: Bytes) -> null | Rc
+  // The first 136 bytes of block 0 as they are now: the two header copies
+  // and the checkpoint information (WALINDEX_HDR_SIZE), all the Wal reads
+  // fresh at each of wal.c's reread points. Null if there is no block 0.
+  // The real -shm reads these bytes alone, not the 32 KiB block.
+  fn head(mut self) -> Bytes | null | Rc
+  // xShmLock: locks offset to offset + n - 1 of the eight, under the flags
+  // below. SQLITE_BUSY when another connection holds one that conflicts.
+  fn lock(mut self, offset: int, n: int, flags: int) -> null | Rc
+  // xShmUnmap: this connection's locks go, and with the last connection
+  // the index goes too, whatever `delete` says (SQLite deletes the -shm
+  // file only under it, but the next first connection rebuilds the index
+  // from the -wal either way).
+  fn unmap(mut self, delete: bool)
+
+// xShmLock's flags (sqlite3.h).
+pub fn shmUnlock() -> int:
+  1
+
+pub fn shmLock() -> int:
+  2
+
+pub fn shmShared() -> int:
+  4
+
+pub fn shmExclusive() -> int:
+  8
+
+// SQLITE_SHM_NLOCK, and the size of a block (WALINDEX_PGSZ).
+pub fn shmNLock() -> int in 1..8:
+  8
+
+pub fn shmBlockSize() -> int in 1..32768:
+  32768
+
+// The Shm of heap-memory mode (WAL_HEAPMEMORY_MODE), where the Wal holds
+// the index itself and takes no lock: nothing to map, and every call
+// succeeds.
+pub struct NoShm impl Shm:
+  fn map(mut self, need_pin: bool) -> null | Rc:
+    null
+
+  fn head(mut self) -> Bytes | null | Rc:
+    null
+
+  fn region(mut self, i: int, extend: bool) -> Bytes | null | Rc:
+    null
+
+  fn write(mut self, i: int, offset: int, data: Bytes) -> null | Rc:
+    null
+
+  fn lock(mut self, offset: int, n: int, flags: int) -> null | Rc:
+    null
+
+  fn unmap(mut self, delete: bool):
+    return
+
+// unixShmNode: one database file's index and its locks, which every
+// connection to the file in the process shares. The lock registry keeps
+// one per file; these functions change it as unixShmLock does, with the
+// shmNode mutex held.
+pub struct ShmNode:
+  blocks: List<Bytes>
+  // aLock: for each of the eight locks, how many connections hold it
+  // SHARED, or -1 when one holds it EXCLUSIVE.
+  locks: List<int>
+  // The connections that have the index mapped, by id: the locks each
+  // holds (unixShm's sharedMask and exclMask), and whether it pins.
+  conns: Map<int, ShmConn>
+  next_id: int
+  // How many mapped connections pin the file.
+  pins: int
+
+pub struct ShmConn:
+  shared_mask: int
+  excl_mask: int
+  pinned: bool
+
+pub fn newShmNode() -> ShmNode:
+  ShmNode(
+    blocks: []
+    locks: [0, 0, 0, 0, 0, 0, 0, 0]
+    conns: Map<int, ShmConn>()
+    next_id: 1
+    pins: 0
+  )
+
+// What shmNodeLock leaves: the node and the error, or null.
+pub struct ShmStep:
+  node: ShmNode
+  rc: Rc | null
+
+// unixShmLock without the OS lock on the -shm file, which no other
+// process shares here: connection `id` takes or drops locks offset to
+// offset + n - 1. A SHARED lock is one lock at a time. Taking one that
+// another connection holds EXCLUSIVE, or EXCLUSIVE one that another holds
+// at all, is SQLITE_BUSY. A lock the connection already holds SHARED is
+// not counted twice, and an unlock of one it does not hold does nothing.
+pub fn shmNodeLock(node: ShmNode, id: int, offset: int, n: int, flags: int) -> ShmStep:
+  c = node.conns.get(id)
+  if c == null: return ShmStep(node: node, rc: Rc(code: 5130))
+  if offset < 0 or n < 1 or offset.add(n, saturate) > shmNLock():
+    return ShmStep(node: node, rc: Rc(code: 5130))
+  mask = maskOf(offset, n)
+  keep = mask.bitXor(0xff)
+  mut ls = node.locks
+  mut out = node
+  if flags.bitAnd(shmUnlock()) != 0:
+    // Case (a): an unlock of locks this connection holds.
+    if c.excl_mask.bitOr(c.shared_mask).bitAnd(mask) == 0:
+      return ShmStep(node: node, rc: null)
+    let excl_mask = c.excl_mask
+    if flags.bitAnd(shmShared()) != 0 and (ls.get(offset) ?: 0) > 1:
+      // Others here hold it SHARED too: one fewer.
+      setAt(mut ls, offset, (ls.get(offset) ?: 0).sub(1, saturate))
+    else:
+      let i = offset
+      while i < offset.add(n, saturate):
+        setAt(mut ls, i, 0)
+        now i = i.add(1, saturate)
+      now excl_mask = excl_mask.bitAnd(keep)
+    shared_mask = c.shared_mask.bitAnd(keep)
+    now out.locks = ls
+    now out.conns = withConn(
+      node.conns
+      id
+      ShmConn(shared_mask: shared_mask, excl_mask: excl_mask, pinned: c.pinned)
+    )
+    return ShmStep(node: out, rc: null)
+  if flags.bitAnd(shmShared()) != 0:
+    // Case (b): one lock, SHARED.
+    if c.shared_mask.bitAnd(mask) != 0:
+      return ShmStep(node: node, rc: null)
+    held = ls.get(offset) ?: 0
+    if held < 0: return ShmStep(node: node, rc: Rc(code: 5))
+    setAt(mut ls, offset, held.add(1, saturate))
+    now out.locks = ls
+    now out.conns = withConn(
+      node.conns
+      id
+      ShmConn(shared_mask: c.shared_mask.bitOr(mask), excl_mask: c.excl_mask, pinned: c.pinned)
+    )
+    return ShmStep(node: out, rc: null)
+  // Case (c): EXCLUSIVE, if no other connection holds any of them. SQLite
+  // never asks for one it holds already.
+  let i = offset
+  while i < offset.add(n, saturate):
+    if (ls.get(i) ?: 0) != 0: return ShmStep(node: node, rc: Rc(code: 5))
+    now i = i.add(1, saturate)
+  now i = offset
+  while i < offset.add(n, saturate):
+    setAt(mut ls, i, -1)
+    now i = i.add(1, saturate)
+  now out.locks = ls
+  now out.conns = withConn(
+    node.conns
+    id
+    ShmConn(shared_mask: c.shared_mask, excl_mask: c.excl_mask.bitOr(mask), pinned: c.pinned)
+  )
+  ShmStep(node: out, rc: null)
+
+// A new connection to the index: its id, and the node with it. The first
+// pin covers the connections mapped unpinned before it too: the process
+// then holds the write lock for each, so the pin stays until the last of
+// them unmaps.
+pub fn shmNodeOpen(node: ShmNode, pinned: bool) -> (int, ShmNode):
+  id = node.next_id
+  mut out = node
+  now out.next_id = id.add(1, saturate)
+  let mut conns = node.conns
+  if pinned and node.pins == 0:
+    for k in node.conns.keys():
+      c = node.conns.get(k) ?: continue
+      now conns = withConn(
+        conns
+        k
+        ShmConn(shared_mask: c.shared_mask, excl_mask: c.excl_mask, pinned: true)
+      )
+    now out.pins = node.conns.length()
+  now out.conns = withConn(conns, id, ShmConn(shared_mask: 0, excl_mask: 0, pinned: pinned))
+  if pinned: now out.pins = out.pins.add(1, saturate)
+  return (id, out)
+
+// unixShmUnmap: connection `id`'s locks dropped, and the connection gone.
+pub fn shmNodeClose(node: ShmNode, id: int) -> ShmNode:
+  c = node.conns.get(id)
+  if c == null: return node
+  let mut out = node
+  let i = 0
+  while i < shmNLock():
+    bit = maskOf(i, 1)
+    if c.excl_mask.bitAnd(bit) != 0:
+      now out = shmNodeLock(out, id, i, 1, shmUnlock().bitOr(shmExclusive())).node
+    elif c.shared_mask.bitAnd(bit) != 0:
+      now out = shmNodeLock(out, id, i, 1, shmUnlock().bitOr(shmShared())).node
+    now i = i.add(1, saturate)
+  mut cs = out.conns
+  now cs.remove(id)
+  now out.conns = cs
+  if c.pinned: now out.pins = out.pins.sub(1, saturate).max(0)
+  out
+
+// Block i of the node, made if `extend` and missing: the node, and the
+// block or null.
+pub fn shmNodeRegion(node: ShmNode, i: int, extend: bool) -> (ShmNode, Bytes | null):
+  if i < 0: return (node, null)
+  b = node.blocks.get(i)
+  if b != null: return (node, b)
+  if not extend: return (node, null)
+  mut bs = node.blocks
+  while bs.length() <= i:
+    now bs.push(zeroBlock())
+  mut out = node
+  now out.blocks = bs
+  return (out, bs.get(i))
+
+// The bytes of block i from `offset` replaced by `data`; SQLITE_IOERR_SHMMAP
+// (5386) for a block that does not exist or a range outside it.
+pub fn shmNodeWrite(node: ShmNode, i: int, offset: int, data: Bytes) -> ShmNode | Rc:
+  b = node.blocks.get(i)
+  if b == null: return Rc(code: 5386)
+  if offset < 0 or offset.add(data.length(), saturate) > shmBlockSize(): return Rc(code: 5386)
+  mut bs = node.blocks
+  if i >= 0 and i < bs.length(): now bs[i] = spliced(b, offset, data)
+  mut out = node
+  now out.blocks = bs
+  out
+
+// A block of zeros.
+pub fn zeroBlock() -> Bytes:
+  mut b = Bytes.withCapacity(shmBlockSize())
+  while b.length() < shmBlockSize():
+    now b.pushU64Le(uint64(0))
+  b
+
+// b with the bytes from `at` replaced by `data`, which must fit. Short
+// writes go in place; longer ones are built from slices, as on node each
+// write into a Bytes copies it.
+pub fn spliced(b: Bytes, at: int, data: Bytes) -> Bytes:
+  n = data.length()
+  mut out = b
+  if n == 2:
+    ok = now out.setU16Le(at, data.u16Le(0) ?: uint16(0))
+    return out
+  if n == 4:
+    ok = now out.setU32Le(at, data.u32Le(0) ?: uint32(0))
+    return out
+  mut built = Bytes.withCapacity(b.length())
+  now built.append(b.slice(0, at) ?: Bytes.withCapacity(0))
+  now built.append(data)
+  now built.append(b.slice(at.add(n, saturate), b.length()) ?: Bytes.withCapacity(0))
+  built
+
+// The bits of locks offset to offset + n - 1, as unixShmLock's mask.
+fn maskOf(offset: int, n: int) -> int:
+  let m = 0
+  let i = offset
+  while i < offset.add(n, saturate) and i < shmNLock():
+    now m = m.bitOr([1, 2, 4, 8, 16, 32, 64, 128].get(i) ?: 0)
+    now i = i.add(1, saturate)
+  m
+
+fn withConn(conns: Map<int, ShmConn>, id: int, c: ShmConn) -> Map<int, ShmConn>:
+  mut m = conns
+  now m[id] = c
+  m
+
+fn setAt(mut xs: List<int>, i: int, v: int):
+  if i >= 0 and i < xs.length(): now xs[i] = v
+
+// A connection's Shm through the process's LockTable (the registry), for
+// the database file `key`, whose OS locks are `ranges`.
+pub struct TableShm impl Shm:
+  mut table: LockTable
+  key: str
+  ranges: RangeLocks
+  // The connection's id in the table's node; 0 while not mapped.
+  mut id: int
+
+  fn map(mut self, need_pin: bool) -> null | Rc:
+    if self.id != 0: return null
+    got = now self.table.shmMap(self.key, self.ranges, need_pin)
+    if got is Rc: return got
+    now self.id = got
+    null
+
+  fn region(mut self, i: int, extend: bool) -> Bytes | null | Rc:
+    if self.id == 0: return Rc(code: 5386)
+    r = now self.table.shmRegion(self.key, i, extend)
+    r
+
+  fn head(mut self) -> Bytes | null | Rc:
+    if self.id == 0: return Rc(code: 5386)
+    r = now self.table.shmHead(self.key)
+    r
+
+  fn write(mut self, i: int, offset: int, data: Bytes) -> null | Rc:
+    if self.id == 0: return Rc(code: 5386)
+    r = now self.table.shmWrite(self.key, i, offset, data)
+    r
+
+  fn lock(mut self, offset: int, n: int, flags: int) -> null | Rc:
+    if self.id == 0: return Rc(code: 5130)
+    r = now self.table.shmLock(self.key, self.id, offset, n, flags)
+    r
+
+  fn unmap(mut self, delete: bool):
+    if self.id == 0: return
+    now self.table.shmUnmap(self.key, self.id, self.ranges)
+    now self.id = 0
+
+pub fn tableShm(table: LockTable, key: str, ranges: RangeLocks) -> TableShm:
+  TableShm(table: table, key: key, ranges: ranges, id: 0)
+
+// ---- the real -shm file ----
+//
+// A read-only connection opened with OpenOptions.shared_index joins
+// another process's wal-index as `sqlite3 -readonly` does: the database
+// read-only, its -shm read-write, and SQLite's own protocol over it
+// (os_unix.c unixOpenSharedMemory, unixLockSharedMemory, unixShmLock).
+// LightScript has no mmap, so the blocks are read with pread and written
+// with pwrite; Linux's page cache and macOS's unified buffer cache make
+// them the pages the other process maps. The locks are POSIX byte-range
+// locks at SQLite's bytes: lock i at 120 + i (WRITE 120, CKPT 121,
+// RECOVER 122, READ(i) 123 + i), and DMS at 128.
+
+// UNIX_SHM_BASE and UNIX_SHM_DMS.
+pub fn shmLockBase() -> int:
+  120
+
+pub fn shmDms() -> int:
+  128
+
+// What the lock registry gives a map over the real -shm: the connection's
+// id, and whether the table kept the caller's file (the first map in the
+// process) or not (a later one, whose file the caller closes).
+pub struct FileMapped:
+  id: int
+  kept: bool
+
+// unixLockSharedMemory, with a non-blocking write lock standing in for
+// its F_GETLK test: got means no connection in any process has the index
+// open, so this is the first; the file goes to 3 bytes, as SQLite
+// truncates it, and the lock down to a read lock, before any recovery.
+// Not got: a read lock, which joins; not got either means another
+// process's first connection holds it write-locked from its lock until its
+// step down to a read lock after the truncate, SQLITE_BUSY, which the open retries. DMS stays read-locked
+// while the file is mapped.
+pub fn fileShmJoin<L: RangeLocks>(mut file: File, mut ranges: L) -> null | Rc:
+  first = now ranges.lockRange(shmDms(), 1, false)
+  if first is Rc: return Rc(code: 5130)
+  if first:
+    cut = now file.truncate(3)
+    if cut is Rc:
+      undone = now ranges.unlockRange(shmDms(), 1)
+      return Rc(code: 4618)
+    down = now ranges.lockRange(shmDms(), 1, true)
+    if down is Rc or not (down is bool and down):
+      undone = now ranges.unlockRange(shmDms(), 1)
+      return Rc(code: 5130)
+    return null
+  joined = now ranges.lockRange(shmDms(), 1, true)
+  if joined is Rc: return Rc(code: 5130)
+  if not joined: return Rc(code: 5)
+  null
+
+// Block i of the real -shm, read fresh. Block 0 is read in one fixed order
+// that gives every caller wal.c's: the checkpoint information and the hash
+// data (bytes 96 on) first, then both header copies in one read.
+// tryBeginRead after its READ(i) lock needs nBackfill before the header
+// compare (wal.c walTryBeginRead); tryHdr needs the two copies, which one
+// read of 96 bytes takes as close together as a read can, so that a writer
+// mid-update shows as copies that differ as seldom as possible. A block
+// past the file's end is null, as unixShmMap gives, unless `extend`, which
+// a connection holding the write lock asks: then the file grows with zeros
+// to hold it.
+pub fn fileShmRegion<F: File>(mut file: F, i: int, extend: bool) -> Bytes | null | Rc:
+  if i < 0: return null
+  size = shmBlockSize()
+  base = i.mul(size, saturate)
+  end = base.add(size, saturate)
+  // Only `extend`, which a connection holding the write lock asks (a
+  // writer's first read of a block, or a recovery), needs the size first;
+  // otherwise a short read says the block is past the end, with no fstat
+  // per read.
+  if extend:
+    have = now file.size()
+    if have is Rc: return Rc(code: 4618)
+    if have < end:
+      from = have.max(base)
+      mut zeros = Bytes.withCapacity(end.sub(from, saturate))
+      while zeros.length() < end.sub(from, saturate):
+        now zeros.push(uint8(0))
+      grown = now file.write(from, zeros)
+      if grown is Rc: return Rc(code: 4618)
+  if i != 0:
+    r = now file.read(base, size)
+    if r is Rc: return Rc(code: 4618)
+    if r.short: return (if extend: Rc(code: 4618) else: null)
+    return r.data
+  rest = now file.read(96, size.sub(96, saturate))
+  if rest is Rc: return Rc(code: 4618)
+  if rest.short: return (if extend: Rc(code: 4618) else: null)
+  hdr = now file.read(0, 96)
+  if hdr is Rc or hdr.short: return Rc(code: 4618)
+  mut b = Bytes.withCapacity(size)
+  now b.append(hdr.data)
+  now b.append(rest.data)
+  b
+
+// The first 136 bytes of the real -shm (Shm.head), in the order
+// fileShmRegion reads block 0's: the checkpoint information (bytes 96 to
+// 135) first, then both header copies in one read; two small reads in
+// place of the whole 32 KiB block. Null where fileShmRegion(0, false)
+// is: the bytes are always a prefix of that block.
+pub fn fileShmHead<F: File>(mut file: F) -> Bytes | null | Rc:
+  // The size first, not a short read: C's unixShmMap grows the file a page
+  // at a time, so a file of 4 to 28 KiB is real, and must read as null,
+  // as block 0 does, not as its zeroed header.
+  have = now file.size()
+  if have is Rc: return Rc(code: 4618)
+  // Null exactly where fileShmRegion(0, false) is: a file shorter than
+  // its 32 KiB block 0, as unixShmMap gives, such as one a first
+  // connection has cut to 3 bytes and not yet grown.
+  if have < shmBlockSize():
+    return null
+  info = now file.read(96, 40)
+  if info is Rc or info.short: return Rc(code: 4618)
+  hdr = now file.read(0, 96)
+  if hdr is Rc or hdr.short: return Rc(code: 4618)
+  mut b = Bytes.withCapacity(136)
+  now b.append(hdr.data)
+  now b.append(info.data)
+  b
+
+// A write into block i of the real -shm. A write over block 0's header
+// copies goes as walIndexWriteHdr stores them: copy 2 (bytes 48 to 95)
+// first, then copy 1, then whatever else it covers.
+pub fn fileShmWrite(mut file: File, i: int, offset: int, data: Bytes) -> null | Rc:
+  if offset < 0 or offset.add(data.length(), saturate) > shmBlockSize(): return Rc(code: 5386)
+  base = i.mul(shmBlockSize(), saturate).add(offset, saturate)
+  if i == 0 and offset == 0 and data.length() >= 96:
+    two = now file.write(48, data.slice(48, 96) ?: Bytes.withCapacity(0))
+    if two is Rc: return Rc(code: 778)
+    one = now file.write(0, data.slice(0, 48) ?: Bytes.withCapacity(0))
+    if one is Rc: return Rc(code: 778)
+    if data.length() > 96:
+      more = now file.write(96, data.slice(96, data.length()) ?: Bytes.withCapacity(0))
+      if more is Rc: return Rc(code: 778)
+    return null
+  w = now file.write(base, data)
+  if w is Rc: return Rc(code: 778)
+  null
+
+// Whether the -shm and -wal a connection holds still have their names
+// (os.FileTableShm.map). A last close in another process unlinks both
+// (unixShmUnmap and sqlite3WalClose), and a connection that maps after that
+// would take its locks and write its commits on files nobody else sees, so
+// that map is refused. `refusal` is 0 while both have their names;
+// otherwise SQLITE_BUSY (5) during the open, which the open retries with
+// new handles, and SQLITE_CANTOPEN (14) once the open has finished: the
+// connection must be opened again.
+pub interface ShmNames:
+  fn refusal(mut self) -> int
+
+// A connection's Shm over the real -shm: the registry holds the file for
+// every connection to it in the process, with their in-process lock
+// counts; the OS locks are on the file (registry.shmMapFile).
+pub struct FileTableShm impl Shm:
+  mut table: LockTable
+  key: str
+  // The -shm this connection opened. It is kept for the connection's life,
+  // not closed at an unmap; each map first checks, through `names`, that it
+  // and the -wal still have their names, since C SQLite opens its -shm
+  // again by path and a last close elsewhere may have removed both. It
+  // closes when the connection's last copy goes.
+  mut file: File | null
+  ranges: RangeLocks
+  mut id: int
+  // The -shm's handle this connection reads and writes through once mapped:
+  // its own `file`, open for the connection's life. The reads and writes
+  // need no shared state, so they go to the file directly, not through the
+  // registry's service: each would be a round-trip there. Locks still go
+  // through the registry, which counts the process's holders.
+  mut io: File | null
+  // The check of the files' names before each map; null where the files
+  // can't be unlinked under the connection (a test's in-memory files).
+  mut names: ShmNames | null
+
+  fn map(mut self, need_pin: bool) -> null | Rc:
+    if self.id != 0: return null
+    f = self.file ?: return Rc(code: 4618)
+    // Where another process's last close has removed the -shm or the -wal,
+    // this connection's handles can't reach the files at the paths now.
+    // During the open, SQLITE_BUSY, which the open retries with new handles
+    // (as disk's check after the first read does); once the open has
+    // finished, SQLITE_CANTOPEN: the connection must be opened again.
+    nm = self.names
+    if nm is ShmNames:
+      mut n = nm
+      code = now n.refusal()
+      now self.names = n
+      if code != 0: return Rc(code: code)
+    got = now self.table.shmMapFile(self.key, f, self.ranges)
+    if got is Rc: return got
+    // Kept: the registry holds a copy of this handle for the process's
+    // locks until the last unmap, and drops it then. Not kept: the
+    // registry has another connection's. Either way this connection keeps
+    // its own, which disk's check after the first read reads, and takes no
+    // lock through it; the runtime holds a close back while the process
+    // holds a lock on the file, so no close drops one.
+    now self.io = f
+    now self.id = got.id
+    null
+
+  fn region(mut self, i: int, extend: bool) -> Bytes | null | Rc:
+    if self.id == 0: return Rc(code: 5386)
+    mut f = self.io ?: return Rc(code: 5386)
+    r = fileShmRegion(mut f, i, extend)
+    r
+
+  fn head(mut self) -> Bytes | null | Rc:
+    if self.id == 0: return Rc(code: 5386)
+    mut f = self.io ?: return Rc(code: 5386)
+    r = fileShmHead(mut f)
+    r
+
+  fn write(mut self, i: int, offset: int, data: Bytes) -> null | Rc:
+    if self.id == 0: return Rc(code: 5386)
+    mut f = self.io ?: return Rc(code: 5386)
+    r = fileShmWrite(mut f, i, offset, data)
+    r
+
+  fn lock(mut self, offset: int, n: int, flags: int) -> null | Rc:
+    if self.id == 0: return Rc(code: 5130)
+    r = now self.table.shmLock(self.key, self.id, offset, n, flags)
+    r
+
+  fn unmap(mut self, delete: bool):
+    now self.io = null
+    if self.id == 0: return
+    now self.table.shmUnmap(self.key, self.id, self.ranges)
+    now self.id = 0
+
+pub fn fileTableShm(table: LockTable, key: str, file: File, ranges: RangeLocks) -> FileTableShm:
+  FileTableShm(table: table, key: key, file: file, ranges: ranges, id: 0, io: null, names: null)
+
+// fileTableShm with a check of the files' names before each map.
+pub fn fileTableShmNamed(
+  table: LockTable
+  key: str
+  file: File
+  ranges: RangeLocks
+  names: ShmNames
+) -> FileTableShm:
+  FileTableShm(table: table, key: key, file: file, ranges: ranges, id: 0, io: null, names: names)
+
+// A test seam (lib/sqlite/tests/xproc_test): wraps the Shm a connection
+// opened with OpenOptions.shm_wrap uses, so that a test can act between
+// the Wal's calls. Production opens leave it null.
+pub interface ShmWrap:
+  fn wrap(mut self, shm: Shm) -> Shm

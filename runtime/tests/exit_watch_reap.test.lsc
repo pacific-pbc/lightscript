@@ -1,0 +1,219 @@
+// The readiness thread tries to reap a child that has an exit watch (a
+// pidfd, Linux) only once that watch has fired (runtime/processes.lsc,
+// `exitDue`), not with a wait4 on every pass as before. These tests check
+// that every child is still reaped, with its status, and promptly:
+// - 100 children held until all have started, then let go together by
+//   one flag file, so more than one pass's 64 exit events can be ready
+//   at once: each seen;
+// - children ending one at a time while another task's pingpong over a
+//   Unix socket keeps the readiness thread waking, each wait ending well
+//   inside its bound; the pingpong is stopped once they are reaped;
+// - the same for children that lead a process group (`group: true`) and
+//   for contained ones (`contain: true`), which wait for the same watch
+//   before their waitid or wait4. The contained case is skipped
+//   where a contained child can't start (no cgroup v2 of our own, macOS).
+// Native only, as the rest of this folder.
+// targets: native
+import lsc/testing.{expect}
+
+fn many() -> int:
+  100
+
+it "children let go at once are each reaped with their status" [fs, proc, clock]:
+  dir <= fs.makeTempDir("lsc-exit-watch-at-once-")
+  flag = dir! + "/go"
+  // Each child waits for the flag, then exits 7. It gives up after about
+  // 30 s (3000 sleeps of 10 ms), past the test's 15 s deadline, so a flag
+  // never written still fails the test but leaves no child looping.
+  script = "n=0; while [ ! -e \"$1\" ] && [ $n -lt 3000 ]; do sleep 0.01; n=$((n+1)); done; exit 7"
+  mut children: List<Process> = []
+  let i = 0
+  while i < many():
+    started <= proc.start(
+      "/bin/sh"
+      args: ["-c", script, "sh", flag]
+      stdout: "/dev/null"
+      stderr: "/dev/null"
+    )
+    if started is Process: now children.push(started)
+    now i = i.add(1, saturate)
+  wrote <= fs.writeText(flag, "")
+  let sevens = 0
+  // One 15 s deadline for them all, so a child never reaped fails the
+  // test in 15 s, not 100 waits' worth.
+  deadline = clock.monoMs().add(15000, saturate)
+  for c in children:
+    let p = c
+    left = deadline.sub(clock.monoMs(), saturate)
+    got <= p.wait(timeout_ms: if left > 1: left else: 1)
+    if got is int and got == 7: now sevens = sevens.add(1, saturate)
+  _ <= fs.removeTree(dir!)
+  expect(wrote is null, "the flag file was written")!
+  expect(children.length() == many(), "children started: " + children.length().text())!
+  expect(sevens == many(), sevens.text() + " of " + many().text() + " children ended with 7")!
+
+// One end of a Unix socket pair: answers each byte it reads with one byte,
+// until the end.
+fn echo(stream: Stream) -> null:
+  let s = stream
+  while true:
+    got <= s.read(max: 1, timeout_ms: 20000)
+    if got is not Bytes or got.length() == 0: break
+    _ <= s.write(got)
+  now s.close()
+  null
+
+// The other end: one-byte round trips until `stop` gets a value (or
+// `rounds` are done), and how many it made; -1 when a write or read
+// failed or met the end first, so a count above 0 means it was stopped
+// (or ran its rounds) with the socket alive.
+fn ping(stream: Stream, rounds: int, stop: Channel<int>) -> int:
+  let s = stream
+  let done = 0
+  while done < rounds:
+    asked <= stop.tryReceive()
+    if asked is int: break
+    _ <= s.write("p".bytes())
+    got <= s.read(max: 1, timeout_ms: 20000)
+    if got is not Bytes or got.length() == 0:
+      now s.close()
+      return -1
+    now done = done.add(1, saturate)
+  now s.close()
+  done
+
+it "a child is reaped promptly while other descriptors keep waking the thread" [
+  fs
+  net
+  listen
+  task
+  clock
+  proc
+]:
+  dir <= fs.makeTempDir("lsc-exit-watch-")
+  path = dir! + "/s.sock"
+  made <= listen.unix(path)
+  let l = made!
+  dialed <= net.unix(path)
+  client = dialed!
+  accepted <= l.accept(timeout_ms: 10000)
+  served = accepted!
+  server = task echo(served)
+  stop = Channel<int>(capacity: 1)
+  pinger = task ping(client, 1000000, stop)
+  let slow = 0
+  let ok = 0
+  let i = 0
+  while i < 20:
+    start = clock.monoMs()
+    started <= proc.start(
+      "/bin/sh"
+      args: ["-c", "exit 3"]
+      stdout: "/dev/null"
+      stderr: "/dev/null"
+    )
+    if started is Process:
+      let p = started
+      got <= p.wait(timeout_ms: 3000)
+      if got is int and got == 3: now ok = ok.add(1, saturate)
+      if clock.monoMs() - start > 2000: now slow = slow.add(1, saturate)
+    now i = i.add(1, saturate)
+  _ <= stop.send(1)
+  pinged <= pinger
+  _ <= server
+  now l.close()
+  _ <= fs.removeTree(dir!)
+  expect(ok == 20, ok.text() + " of 20 children ended with 3")!
+  expect(slow == 0, slow.text() + " children took over 2 s from start to reaped")!
+  expect(pinged > 0, f'the pingpong ran beside the children and was stopped: ${pinged} rounds')!
+
+// `kind` 1: a group's leader (`group: true`); 2: contained (`contain:
+// true`). 20 children ending one at a time beside a pingpong that keeps
+// the readiness thread waking. The result is 1000000 where the pingpong
+// ran, plus how many ended with 3, times 10000, plus how many failed to
+// start, times 100, plus how many took over 2 s; -1 only when the first
+// contained child can't start (no cgroup v2 of our own here). Any other
+// failed start counts as a failed child, so the test names it.
+fn kindRun[fs, net, listen, task, clock, proc](kind: int) -> int | IoError:
+  dir <= fs.makeTempDir("lsc-exit-watch-kind-")
+  path = dir! + "/s.sock"
+  made <= listen.unix(path)
+  let l = made!
+  dialed <= net.unix(path)
+  client = dialed!
+  accepted <= l.accept(timeout_ms: 10000)
+  served = accepted!
+  server = task echo(served)
+  stop = Channel<int>(capacity: 1)
+  pinger = task ping(client, 1000000, stop)
+  let slow = 0
+  let ok = 0
+  let failed = 0
+  let skipped = false
+  let i = 0
+  while i < 20:
+    start = clock.monoMs()
+    started <= proc.start(
+      "/bin/sh"
+      args: ["-c", "exit 3"]
+      stdout: "/dev/null"
+      stderr: "/dev/null"
+      group: kind == 1
+      contain: kind == 2
+    )
+    if started is IoError:
+      if kind == 2 and i == 0:
+        now skipped = true
+        break
+      now failed = failed.add(1, saturate)
+      now i = i.add(1, saturate)
+      continue
+    let p = started
+    got <= p.wait(timeout_ms: 3000)
+    if got is int and got == 3: now ok = ok.add(1, saturate)
+    if clock.monoMs() - start > 2000: now slow = slow.add(1, saturate)
+    now i = i.add(1, saturate)
+  _ <= stop.send(1)
+  pinged <= pinger
+  _ <= server
+  now l.close()
+  _ <= fs.removeTree(dir!)
+  ran = if pinged > 0: 1000000 else: 0
+  if skipped:
+    -1
+  else:
+    ran.add(
+      ok.mul(10000, saturate)
+      saturate
+    ).add(failed.mul(100, saturate), saturate).add(slow, saturate)
+
+it "a group's leader is seen ended promptly while other descriptors keep waking the thread" [
+  fs
+  net
+  listen
+  task
+  clock
+  proc
+]:
+  ran <= kindRun(1)
+  got = ran!
+  expect(
+    got == 1200000
+    f'want the pingpong run and 20 group leaders started, ended with 3 and none over 2 s; got pingpong ${got / 1000000}, ${got / 10000 % 100} ended, ${got / 100 % 100} failed to start, ${got % 100} slow'
+  )!
+
+it "a contained child is reaped promptly while other descriptors keep waking the thread" [
+  fs
+  net
+  listen
+  task
+  clock
+  proc
+]:
+  ran <= kindRun(2)
+  got = ran!
+  if got < 0: return null
+  expect(
+    got == 1200000
+    f'want the pingpong run and 20 contained children started, ended with 3 and none over 2 s; got pingpong ${got / 1000000}, ${got / 10000 % 100} ended, ${got / 100 % 100} failed to start, ${got % 100} slow'
+  )!

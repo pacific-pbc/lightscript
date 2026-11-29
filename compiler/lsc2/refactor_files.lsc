@@ -1,0 +1,1345 @@
+// `lsc2 refactor rename`: the command around refactor.lsc, as
+// in lsc. It
+// loads the program, asks refactor.lsc for a proven rename, prints
+// each edit as `lsc fix` prints its edits, or one JSON object with
+// `--json`. It prints what `lsc refactor` prints, on the same streams
+// and with the same exit status. Where lsc2 stands aside, it prints
+// `<source>: stands aside: <what>` on standard output and exits 2
+// (`standsAside`): at a program the checker does not type in full; at
+// a file name or real path that may not be the file's own, as
+// `projectNames` and `fs.realPath` give bytes that are not UTF-8 as
+// U+FFFD (modules.lsc, `unclearName` and `clearRealPath`); and at a
+// write of a file with a set-user-ID, set-group-ID or sticky bit, or
+// that its owner may not read (`rfModeAside`). It writes each file as
+// lsc does, by `fs.swap`, so that a save made while it writes is
+// never lost, and writes nothing where it cannot swap (`rfWriteAll`).
+import sha256
+
+fn refactorUsage() -> str:
+  joinTexts(
+    [
+      "usage: lsc refactor rename [--check] [--json] [--dep <name>=<dir>]... <symbol> <new name> [<file | dir>...]"
+      ""
+      "Renames a function, constant, struct, type, interface, service, field or"
+      "method of the program's own, with every use, in every file of the program"
+      "(the files given, `.` by default, a folder's test files, and what they"
+      "import). Only identifier tokens change. The program must check before and"
+      "after, every use must resolve as before, and a rename that could change"
+      "what the program does is refused. Nothing is written unless every file can be."
+      ""
+      "<symbol> is `name`, `module.name` (`geometry.dot`, `http/router.Route`),"
+      "`Type.member` for a field or method (`geometry.Point.x`), or a place,"
+      "`file:line:col`, at the declaration or any use. A local binding (a local,"
+      "parameter, loop name or closure parameter) is named by its place alone."
+      ""
+      "  --check   prove the rename and print its edits; write nothing. Exits 0"
+      "            when the rename would work, 1 when it is refused"
+      "  --json    print one JSON object: the edits, with byte ranges and each"
+      "            file's sha256, or the error"
+      ""
+      "`lsc doc refactoring` says more. Later: move, signature, extract."
+    ]
+    "\n"
+  )
+
+// The words of the command line without its `--dep`s, and each
+// dependency they name, with its directory, as lsc's `take_deps` takes
+// them: `--dep name=dir` only, and every word from `--` on kept.
+struct RfDeps:
+  rest: List<str>
+  deps: List<(str, str)>
+
+fn rfTakeDeps[fs.read](given: List<str>) -> RfDeps | str | RfAside:
+  needs = "--dep needs name=dir, e.g. --dep http=../http"
+  mut rest: List<str> = []
+  mut deps: List<(str, str)> = []
+  let i = 0
+  while i < given.length():
+    word = given.get(i) ?: ""
+    now i = i.add(1, saturate)
+    if word == "--":
+      for kept in given.slice(i.sub(1, saturate), given.length()) ?: []:
+        now rest.push(kept)
+      break
+    if word != "--dep":
+      now rest.push(word)
+      continue
+    value = given.get(i) ?: return needs
+    now i = i.add(1, saturate)
+    split = value.cut("=") ?: return needs
+    (name, dir) = split
+    if not dependencyName(name):
+      return f'`${name}` is not a dependency name: use lowercase letters, digits and `_`'
+    for dep in deps:
+      (seen, _) = dep
+      if seen == name: return f'the dependency `${name}` is given twice: give each name once'
+    folder <= clearDirectory(dir)
+    if folder is Diagnostic: return RfAside(what: folder.message)
+    if not folder: return f'the dependency `${name}` names `${dir}`, which is not a directory'
+    now deps.push((name, dir))
+  RfDeps(rest: rest, deps: deps)
+
+// Where lsc2 stands aside, and at what. `source` is the named source, or
+// the file, it stood aside at; its line is labelled with it, or with the
+// first source where it is "" (a stand-aside before the sources are read,
+// at the one source, or one that names no source, such as the checker's).
+struct RfAside:
+  what: str
+  source: str = ""
+
+// `aside`, labelled with the source it stood aside at.
+fn rfAsideAt(aside: RfAside, source: str) -> RfAside:
+  RfAside(what: aside.what, source: source)
+
+// The source that the words after `rename` name, for a stand-aside before
+// they are all read: the third word that is no flag, past each `--dep`'s
+// value, or `.`.
+fn rfSourceOf(words: List<str>) -> str:
+  mut positional: List<str> = []
+  let i = 0
+  while i < words.length():
+    word = words.get(i) ?: ""
+    now i = i.add(1, saturate)
+    if word == "--dep":
+      now i = i.add(1, saturate)
+    elif not word.startsWith("-"):
+      now positional.push(word)
+  positional.get(2) ?: "."
+
+// A refused rename: the error as lsc prints one, and its parts for
+// `--json`. `file` is "" for an error with no place.
+struct RfFailure:
+  file: str
+  line: int
+  col: int
+  message: str
+  help: List<str>
+
+fn rfPlain(message: str) -> RfFailure:
+  RfFailure(file: "", line: 0, col: 0, message: message, help: [])
+
+// The program's modules, its files, and the joined line each file starts
+// on.
+struct RfLoaded:
+  units: List<ModuleUnit>
+  files: List<str>
+  starts: List<int>
+
+// One file the rename changes: its name as lsc shows it, its path as
+// read, its text before and after, and each token edit: line and column
+// (characters, from 1) in the file, byte range in `before`, old and new
+// text.
+struct RfFileEdit:
+  line: int
+  col: int
+  start: int
+  end: int
+  old_text: str
+  new_text: str
+
+struct RfChanged:
+  file: str
+  path: str
+  before: str
+  after: str
+  edits: List<RfFileEdit>
+
+// A file the program was read from: its path as read, its
+// name as lsc shows it, the text read, and whether it is
+// on disk, which a file of a carried package is not.
+struct RfInput:
+  path: str
+  file: str
+  text: str
+  on_disk: bool
+
+struct RfDone:
+  kind: str
+  old_name: str
+  new_name: str
+  declared_file: str
+  declared_line: int
+  declared_col: int
+  files: List<RfChanged>
+  notes: List<str>
+
+// `lsc2 refactor [rename ...]`: what `lsc refactor` prints, and its exit
+// status. `pid`, this process's id, names the files it stages, as lsc's
+// names do.
+fn refactorTool[args, env, fs.read, fs.write, log, task](
+  given: List<str>
+  pid: int
+) -> int in 0..255:
+  usage = refactorUsage()
+  if given.length() <= 1:
+    let help_only = true
+    for a in given:
+      if a != "--help" and a != "-h" and a != "rename": now help_only = false
+    if help_only:
+      _ <= log.out(usage)
+      return if given.length() == 0: 1 else: 0
+  op = given.get(0) ?: ""
+  if op == "--help" or op == "-h":
+    _ <= log.out(usage)
+    return 0
+  // lsc2's own (rewrite_tool.lsc): the Rust lsc's names this command.
+  if op == "rewrite":
+    rewritten <= rewriteTool(given.slice(1, given.length()) ?: [], pid)
+    return rewritten
+  if op == "move" or op == "signature" or op == "extract":
+    _ <= log.err(
+      errorLine(
+        ("`lsc refactor " + op + "` is planned, not built yet; `lsc refactor rename` is built")
+      )
+    )
+    return 1
+  if op != "rename":
+    _ <= log.err(errorLine("`" + op + "` is no refactor: use `lsc refactor rename`\n\n" + usage))
+    return 1
+  rest = given.slice(1, given.length()) ?: []
+  if rest.contains("--help") or rest.contains("-h"):
+    _ <= log.out(usage)
+    return 0
+  // With `--json`, a bad argument is a JSON error too.
+  json = rest.contains("--json")
+  taken <= rfTakeDeps(rest)
+  if taken is str: return await rfUsage(json, taken)
+  if taken is RfAside:
+    _ <= log.out(f'${rfSourceOf(rest)}: stands aside: ${taken.what}')
+    return standsAside()
+  let check = false
+  let seen_json = false
+  mut positional: List<str> = []
+  for arg in taken.rest:
+    if arg == "--check" and not check:
+      now check = true
+    elif arg == "--json" and not seen_json:
+      now seen_json = true
+    elif arg.startsWith("-"):
+      return await rfUsage(json, "`" + arg + "` is not a flag of `lsc refactor rename`")
+    else:
+      now positional.push(arg)
+  if positional.length() < 2:
+    return await rfUsage(json, "`lsc refactor rename` takes a symbol and a new name")
+  symbol = positional.get(0) ?: ""
+  fresh = positional.get(1) ?: ""
+  let paths = positional.slice(2, positional.length()) ?: []
+  if paths.length() == 0: now paths = ["."]
+  path = paths.get(0) ?: "."
+  done <= rfRun(symbol, fresh, paths, taken.deps, check, pid)
+  if done is RfAside:
+    at = if done.source == "": path else: done.source
+    _ <= log.out(f'${at}: stands aside: ${done.what}')
+    return standsAside()
+  if done is RfFailure:
+    if json: _ <= log.out(rfFailureJson(done)) else: _ <= log.err(errorLine(rfFailureText(done)))
+    return 1
+  if json: _ <= log.out(rfDoneJson(done, check)) else: _ <= log.out(rfDoneText(done, check))
+  0
+
+// A bad argument: with `--json`, a JSON error on standard output; else
+// the message and the usage on standard error. Exit status 1.
+fn rfUsage[log](json: bool, message: str) -> int in 0..255:
+  if json:
+    _ <= log.out(rfFailureJson(rfPlain(message)))
+  else:
+    _ <= log.err(errorLine(message + "\n\n" + refactorUsage()))
+  1
+
+// The program a rename reads from `paths`, as lsc loads it with `--dep`'s
+// `deps`: one file alone as `rfLoad` reads it; a folder, alone or among
+// several sources, with its test files, and named files as they are, as
+// `lsc build --tests` reads them (driver.lsc, `loadSources`), so that a
+// rename of a folder reaches the tests that use the name, which no second
+// rename could once the rest is renamed.
+fn rfLoadSources[args, env, fs.read, log, task](
+  paths: List<str>
+  deps: List<(str, str)>
+) -> RfLoaded | RfFailure | RfAside:
+  first = paths.get(0) ?: "."
+  if paths.length() == 1:
+    directory <= clearDirectory(first)
+    if directory is Diagnostic: return RfAside(what: directory.message)
+    if not directory:
+      loaded <= rfLoad(first, deps)
+      return loaded
+  found <= loadSources(paths, deps, true)
+  if found is Diagnostic:
+    source <= rfAsideSource(paths)
+    return RfAside(what: found.message, source: source)
+  if found is CompileError: return rfPlain(found.message)
+  if found is IoError:
+    message <= unreadable(first, found)
+    return rfPlain(message)
+  RfLoaded(units: found.loaded.units, files: found.loaded.files, starts: found.loaded.starts)
+
+// The program at `path`, a file or a directory, as lsc loads it with
+// `--dep`'s `deps`.
+fn rfLoad[args, env, fs.read, log, task](
+  path: str
+  deps: List<(str, str)>
+) -> RfLoaded | RfFailure | RfAside:
+  directory <= clearDirectory(path)
+  if directory is Diagnostic: return RfAside(what: directory.message)
+  if directory:
+    found <= loadDirectory(path, deps)
+    if found is Diagnostic: return RfAside(what: found.message)
+    if found is CompileError: return rfPlain(found.message)
+    if found is IoError:
+      message <= unreadable(path, found)
+      return rfPlain(message)
+    return RfLoaded(
+      units: found.loaded.units
+      files: found.loaded.files
+      starts: found.loaded.starts
+    )
+  package <= enclosingPackage(path)
+  if package is str:
+    found <= readPackageFile(path, package, deps, false, "native", false)
+    if found is Diagnostic: return RfAside(what: found.message)
+    if found is CompileError: return rfPlain(found.message)
+    if found is IoError:
+      message <= unreadable(path, found)
+      return rfPlain(message)
+    return RfLoaded(
+      units: found.loaded.units
+      files: found.loaded.files
+      starts: found.loaded.starts
+    )
+  read <= readSource(path)
+  if read is CompileError: return rfPlain(read.message)
+  if read is IoError:
+    message <= unreadable(path, read)
+    return rfPlain(message)
+  loaded <= loadUnits(path, read, null, deps)
+  if loaded is Diagnostic:
+    if isAside(loaded): return RfAside(what: loaded.message)
+    return rfPlain(f'${shownPath(path)}:${loaded.line}:${loaded.col}: error: ${loaded.message}')
+  if loaded is CompileError: return rfPlain(loaded.message)
+  if loaded is IoError:
+    message <= unreadable(path, loaded)
+    return rfPlain(message)
+  RfLoaded(units: loaded.units, files: loaded.files, starts: loaded.starts)
+
+// The file joined line `line` is in, as lsc shows it, and the line within
+// it.
+fn rfLocate(files: List<str>, starts: List<int>, line: int) -> (str, int):
+  let file = files.get(0) ?: ""
+  let start = starts.get(0) ?: 1
+  let i = 0
+  for s in starts:
+    if s <= line:
+      now file = files.get(i) ?: file
+      now start = s
+    now i = i.add(1, saturate)
+  (shownPath(file), line.sub(start, saturate).add(1, saturate))
+
+// The joined lines of file `i`: its first, and how many. A module's last
+// file ends where its module's text does, before the gap the module's
+// slot leaves (modules.lsc, `moduleSlot`), and a file of a module whose
+// files take line slots after its own lines (`ModuleUnit.file_sizes`).
+fn rfFileLines(units: List<ModuleUnit>, starts: List<int>, total: int, i: int) -> (int, int):
+  start = starts.get(i) ?: 1
+  let at = 0
+  for unit in units:
+    count = unit.files.length()
+    if i < at.add(count, saturate):
+      if unit.file_sizes.length() == count and count > 0:
+        return (start, unit.file_sizes.get(i.sub(at, saturate)) ?: 0)
+      break
+    now at = at.add(count, saturate)
+  let next = starts.get(i.add(1, saturate)) ?: total.add(1, saturate)
+  end = moduleEndAt(units, start)
+  if end > start and end < next: now next = end
+  (start, next.sub(start, saturate))
+
+// `d` as lsc's command reports it: at its file's line, or with no place
+// at line 0; its `help:` lines apart.
+fn rfFailureOf(files: List<str>, starts: List<int>, d: Diagnostic) -> RfFailure:
+  parts = d.message.split("\n  help: ")
+  message = parts.get(0) ?: ""
+  help = parts.slice(1, parts.length()) ?: []
+  if d.line == 0: return RfFailure(file: "", line: 0, col: 0, message: message, help: help)
+  (file, line) = rfLocate(files, starts, d.line)
+  RfFailure(file: file, line: line, col: d.col, message: message, help: help)
+
+// A number as Rust's `u32::from_str` reads one, or -1.
+fn rfU32(text: str) -> int:
+  bytes = text.bytes()
+  let i = 0
+  if byteAt(bytes, 0) == 43: now i = 1
+  if i >= bytes.length(): return -1
+  let value = 0
+  while i < bytes.length():
+    c = byteAt(bytes, i)
+    if c < 48 or c > 57: return -1
+    now value = value.mul(10, saturate).add(c.sub(48, saturate), saturate)
+    if value > 4294967295: return -1
+    now i = i.add(1, saturate)
+  value
+
+// `symbol`: a place, `file:line:col`, in the joined program, or a path.
+fn rfTarget[fs.read](
+  symbol: str
+  units: List<ModuleUnit>
+  files: List<str>
+  starts: List<int>
+  total: int
+) -> RfTarget | RfFailure | RfAside:
+  path = RfTarget(path: symbol, line: 0, col: 0)
+  last = symbol.lastIndexOf(":") ?: return path
+  head = symbol.slice(0, last) ?: ""
+  middle = head.lastIndexOf(":") ?: return path
+  file = head.slice(0, middle) ?: ""
+  line = rfU32(head.slice(middle.add(1, saturate)) ?: "")
+  col = rfU32(symbol.slice(last.add(1, saturate)) ?: "")
+  if line < 0 or col < 0: return path
+  // Two files' real paths with U+FFFD may read the same (`clearRealPath`).
+  wanted <= clearRealPath(file)
+  if wanted is Diagnostic: return RfAside(what: wanted.message, source: file)
+  if wanted is IoError:
+    message <= unreadable(file, wanted)
+    return rfPlain(message)
+  let i = 0
+  while i < files.length():
+    name = files.get(i) ?: ""
+    real <= clearRealPath(name)
+    if real is Diagnostic: return RfAside(what: real.message, source: shownPath(name))
+    if real is str and real == wanted:
+      (start, count) = rfFileLines(units, starts, total, i)
+      most = if count < 1: 1 else: count
+      if line == 0 or line > most or col == 0:
+        return rfPlain(f'${symbol}: ${file} has no line ${line}, column ${col}')
+      return RfTarget(path: "", line: start.add(line, saturate).sub(1, saturate), col: col)
+    now i = i.add(1, saturate)
+  rfPlain(f'${file} is not part of the program: give it, or a folder that holds it, as a source')
+
+// The `.lsc` files in `dir`, and with `deep` in the folders under it,
+// leaving out hidden folders, `target`, `node_modules`, `vendor` and
+// another package's folder, by name: an entry
+// as it is, not where a link leads. lsc2 stands
+// aside at a name that may not be the entry's
+// own (`unclearName`) where lsc may read it: a
+// `.lsc` file, or a folder it enters.
+fn rfLscFilesIn[fs.read](dir: str, deep: bool) -> List<str> | RfAside:
+  mut out: List<str> = []
+  listed <= projectNames(dir)
+  if listed is IoError: return out
+  for name in listed.sorted():
+    skipped = name.startsWith(".") or name == "target" or name == "node_modules" or name == "vendor"
+    if unclearName(name) and (name.endsWith(".lsc") or (deep and not skipped)):
+      return RfAside(what: unclearNameAside())
+    file = under(dir, name)
+    info <= fs.info(file)
+    if info is IoError: continue
+    if info.kind == "file" and name.endsWith(".lsc") and name != "package.lsc":
+      now out.push(file)
+      continue
+    if not deep or info.kind != "dir" or skipped: continue
+    package <= clearFile(under(file, "package.lsc"))
+    if package is Diagnostic: return RfAside(what: package.message)
+    if package: continue
+    deeper <= rfLscFilesIn(file, true)
+    if deeper is RfAside: return deeper
+    for found in deeper:
+      now out.push(found)
+  out
+
+// Whether `dir` holds a `.lsc` file of its own; lsc2 stands aside at a
+// `.lsc` name that may not be the entry's own (`unclearName`).
+fn rfHoldsLsc[fs.read](dir: str) -> bool | RfAside:
+  listed <= projectNames(dir)
+  if listed is IoError: return false
+  let holds = false
+  for name in listed:
+    if not name.endsWith(".lsc") or name == ".lsc": continue
+    if unclearName(name): return RfAside(what: unclearNameAside())
+    info <= fs.info(under(dir, name))
+    if info is IoError: continue
+    if info.kind == "file": now holds = true
+  holds
+
+// The folders of the package in `dir` that hold `.lsc` files, the root's
+// own aside, as paths under `dir`, in byte order: each a module of the
+// package. lsc2 stands aside at a name it may enter
+// that may not be the entry's own (`unclearName`).
+fn rfModuleDirs[fs.read](dir: str) -> List<str> | RfAside:
+  mut out: List<str> = []
+  listed <= projectNames(dir)
+  if listed is IoError: return out
+  for name in listed.sorted():
+    if name.startsWith(".") or name == "target" or name == "node_modules" or name == "vendor":
+      continue
+    if unclearName(name): return RfAside(what: unclearNameAside())
+    folder = under(dir, name)
+    info <= fs.info(folder)
+    if info is IoError: continue
+    if info.kind != "dir": continue
+    package <= clearFile(under(folder, "package.lsc"))
+    if package is Diagnostic: return RfAside(what: package.message)
+    if package: continue
+    holds <= rfHoldsLsc(folder)
+    if holds is RfAside: return holds
+    if holds: now out.push(folder)
+    deeper <= rfModuleDirs(folder)
+    if deeper is RfAside: return deeper
+    for found in deeper:
+      now out.push(found)
+  out
+
+// The named source that a load of several stood aside at: the first that,
+// read alone, stands aside at its own name or at a `.lsc` name in its
+// folder or the folders under it (`clearDirectory`, `rfLscFilesIn`), as
+// `loadSources` reads them; else "", for the first.
+fn rfAsideSource[fs.read](paths: List<str>) -> str:
+  for path in paths:
+    directory <= clearDirectory(path)
+    if directory is Diagnostic: return path
+    if directory:
+      files <= rfLscFilesIn(path, true)
+      if files is RfAside: return path
+  ""
+
+// The real path of each file, as a set, or a stand-aside where one holds
+// U+FFFD (`clearRealPath`).
+fn rfRealPaths[fs.read](files: List<str>) -> Map<str, bool> | RfAside:
+  mut out = Map<str, bool>()
+  for file in files:
+    real <= clearRealPath(file)
+    if real is Diagnostic: return RfAside(what: real.message, source: shownPath(file))
+    if real is str: now out[real] = true
+  out
+
+// Whether the path `path` is the directory `dir` or under it, as Rust's
+// `Path::starts_with` compares whole components: the root, `/`, holds
+// every path, and a `dir` that ends in `/` is the same directory.
+fn rfWithin(path: str, dir: str) -> bool:
+  let base = dir
+  while base.length() > 1 and base.endsWith("/"):
+    now base = base.slice(0, base.length().sub(1, saturate)) ?: "/"
+  if path == base: return true
+  prefix = if base.endsWith("/"): base else: base + "/"
+  path.startsWith(prefix)
+
+// The files of the program of `units` (`files`, from the joined lines
+// `starts`, `total` lines in all, read as `inputs`) that `renamed`
+// changes, each with its edits.
+fn rfChangedOf(
+  units: List<ModuleUnit>
+  files: List<str>
+  starts: List<int>
+  total: int
+  inputs: List<RfInput>
+  renamed: RfRenamed
+) -> List<RfChanged>:
+  after_bytes = renamed.text.bytes()
+  after_starts = rfLineStarts(after_bytes)
+  mut changed: List<RfChanged> = []
+  let i = 0
+  for file in files:
+    (start, lines) = rfFileLines(units, starts, total, i)
+    before = (inputs.get(i) ?: RfInput(path: file, file: "", text: "", on_disk: false)).text
+    now i = i.add(1, saturate)
+    end = start.add(lines, saturate)
+    first = start.sub(1, saturate)
+    last = first.add(lines, saturate)
+    mut mine: List<RfEdit> = []
+    for e in renamed.edits:
+      if e.line >= start and e.line < end: now mine.push(e)
+    if mine.length() == 0: continue
+    let after = sliceText(
+      after_bytes,
+      after_starts.get(first) ?: after_bytes.length(),
+      after_starts.get(last) ?: after_bytes.length()
+    )
+    if not before.endsWith("\n") and after.endsWith("\n"):
+      now after = after.slice(0, after.length().sub(1, saturate)) ?: after
+    if after == before: continue
+    before_bytes = before.bytes()
+    line_starts = rfLineStarts(before_bytes)
+    mut edits: List<RfFileEdit> = []
+    for e in mine:
+      line = e.line.sub(start, saturate).add(1, saturate)
+      byte = rfByteOf(before_bytes, line_starts, line, e.col)
+      now edits.push(
+        RfFileEdit(
+          line: line
+          col: e.col
+          start: byte
+          end: byte.add(e.old_text.length(), saturate)
+          old_text: e.old_text
+          new_text: e.new_text
+        )
+      )
+    now changed.push(
+      RfChanged(file: shownPath(file), path: file, before: before, after: after, edits: edits)
+    )
+  changed
+
+// The real path of `path`, or `path` where it has none.
+fn rfRealOr[fs.read](path: str) -> str:
+  real <= clearRealPath(path)
+  if real is str: return real
+  path
+
+// What `rfTestsPass` renames: each file it changes, and the files it
+// read, which must not change before the write.
+struct RfTestsPass:
+  changed: List<RfChanged>
+  inputs: List<RfInput>
+  notes: List<str>
+
+// A package's own tests program, renamed with the package (the rename
+// sweep's fix C): `tests/` in a source folder that holds a `package.lsc`,
+// with a `package.lsc` of its own, takes the package as a dependency, as
+// lib/ot/tests and lib/flags/tests do. A dependency's items are not that
+// program's own, so the package's rename did not reach its uses there.
+// This renames the same declaration again, as that program names it
+// (`rfShownIn`), with the package's modules its own (`rfRenameOwning`),
+// and the program checks after it as any rename's does. It is skipped
+// where the declaration is in a test file (a dependency's test files are
+// not loaded), where the tests program does not load the package or the
+// declaration's module (a submodule only the package's test files
+// import), and, with a note, where the tests program does not load.
+fn rfTestsPass[args, env, fs.read, log, task](
+  paths: List<str>
+  deps: List<(str, str)>
+  renamed: RfRenamed
+  fresh: str
+  declared_file: str
+) -> RfTestsPass | RfFailure | RfAside:
+  mut changed: List<RfChanged> = []
+  mut inputs: List<RfInput> = []
+  mut notes: List<str> = []
+  if isTestFile(declared_file): return RfTestsPass(changed: changed, inputs: inputs, notes: notes)
+  for path in paths:
+    is_dir <= clearDirectory(path)
+    if is_dir is Diagnostic: return RfAside(what: is_dir.message, source: path)
+    if not is_dir: continue
+    manifest <= clearFile(under(path, "package.lsc"))
+    if manifest is Diagnostic: return RfAside(what: manifest.message, source: path)
+    if not manifest: continue
+    tests = under(path, "tests")
+    tests_manifest <= clearFile(under(tests, "package.lsc"))
+    if tests_manifest is Diagnostic: return RfAside(what: tests_manifest.message, source: tests)
+    if not tests_manifest: continue
+    root <= clearRealPath(path)
+    if root is Diagnostic: return RfAside(what: root.message, source: path)
+    if root is IoError: continue
+    tests_root <= clearRealPath(tests)
+    if tests_root is Diagnostic: return RfAside(what: tests_root.message, source: tests)
+    if tests_root is IoError: continue
+    loading <= rfLoadSources([tests], deps)
+    if loading is RfFailure or loading is RfAside:
+      now notes.push(
+        f'${shownPath(tests)}: the package\'s tests program does not load, so it is not renamed; `lsc check` it'
+      )
+      continue
+    loaded = loading
+    // The package's key in that program: the package of its units read
+    // from `path`, not from `tests`.
+    let key = ""
+    for unit in loaded.units:
+      if unit.package == "": continue
+      for file in unit.files:
+        real <= clearRealPath(file)
+        if real is str and rfWithin(real, root) and not rfWithin(real, tests_root):
+          now key = unit.package
+    if key == "": continue
+    total = sourceLines(rfJoined(loaded.units))
+    joined_bytes = rfJoined(loaded.units).bytes()
+    noting <= rfInputs(
+      loaded.units
+      loaded.files
+      loaded.starts
+      total
+      joined_bytes
+      rfLineStarts(joined_bytes)
+    )
+    if noting is RfAside: return noting
+    target = RfTarget(path: rfShownIn(renamed.symbol, key), line: 0, col: 0)
+    // The declaration's module, as that program links it. A dependency
+    // loads its root and what its modules import, never its test files, so
+    // a submodule only the package's test files import is not loaded there
+    // and cannot be used: that program is skipped (test
+    // `a_submodule_only_the_packages_test_file_imports_skips_the_tests_program`).
+    // Where the module is loaded, the rename must succeed there, or nothing
+    // is written.
+    module = key + "::" + modulePrefixOf(rfSymbolName(renamed.symbol))
+    let reached = false
+    for unit in loaded.units:
+      if unit.package == key and key + "::" + modulePrefix(unit.path) == module: now reached = true
+    if not reached: continue
+    renaming <= rfRenameOwning(loaded.units, loaded.files, loaded.starts, target, fresh, [key])
+    if renaming is Diagnostic:
+      return RfFailure(
+        file: ""
+        line: 0
+        col: 0
+        message: f'cannot rename `${renamed.old_name}`: in the package\'s tests program, ${shownPath(tests)}: ${renaming.message}'
+        help: [f'run `lsc refactor rename` on `${shownPath(tests)}` to see the error in place']
+      )
+    for c in rfChangedOf(loaded.units, loaded.files, loaded.starts, total, noting, renaming):
+      now changed.push(c)
+    for input in noting:
+      now inputs.push(input)
+    // Its notes, as that program sees the symbol (that it prints a renamed
+    // struct, say), but for `pub`, which concerns the package's importers
+    // and which the first rename gives.
+    for d in renaming.notes:
+      if d.message.contains("is `pub`: a package that imports this one"): continue
+      (file, line) = rfLocate(loaded.files, loaded.starts, d.line)
+      now notes.push(f'${file}:${line}: ${d.message}')
+  RfTestsPass(changed: changed, inputs: inputs, notes: notes)
+
+// The rename `symbol` to `fresh` of the program at `path`, proven, and
+// without `check` written (`rfWriteAll`).
+fn rfRun[args, env, fs.read, fs.write, log, task](
+  symbol: str
+  fresh: str
+  paths: List<str>
+  deps: List<(str, str)>
+  check: bool
+  pid: int
+) -> RfDone | RfFailure | RfAside:
+  loading <= rfLoadSources(paths, deps)
+  if loading is RfFailure: return loading
+  if loading is RfAside: return loading
+  loaded = loading
+  files = loaded.files
+  starts = loaded.starts
+  joined = rfJoined(loaded.units)
+  total = sourceLines(joined)
+  joined_bytes = joined.bytes()
+  joined_starts = rfLineStarts(joined_bytes)
+  // Every file the rename is planned from, which must not change before
+  // it is written, noted before the proof, as lsc notes them.
+  noting <= rfInputs(loaded.units, files, starts, total, joined_bytes, joined_starts)
+  if noting is RfAside: return noting
+  inputs = noting
+  targeting <= rfTarget(symbol, loaded.units, files, starts, total)
+  if targeting is RfFailure: return targeting
+  if targeting is RfAside: return targeting
+  renaming <= rfRename(loaded.units, files, starts, targeting, fresh)
+  if renaming is Diagnostic:
+    if isAside(renaming): return RfAside(what: renaming.message)
+    return rfFailureOf(files, starts, renaming)
+  renamed = renaming
+  old = rfBare(renamed.old_name)
+  // The files that the rename changes, each with its edits.
+  mut changed = rfChangedOf(loaded.units, files, starts, total, inputs, renamed)
+  // A package's own tests program, renamed with it (`rfTestsPass`). A
+  // file both renames change must come out the same; files are matched by
+  // their real paths, as `rfWriteAll` writes them.
+  (first_file, _) = rfLocate(files, starts, renamed.declared_line)
+  // A local is its function's alone: no other program names it, so
+  // there is no tests program to rename it in and nothing the program
+  // doesn't reach to warn of (refactor_locals.lsc).
+  local = renamed.kind == "local"
+  let testing: RfTestsPass | RfFailure | RfAside = RfTestsPass(changed: [], inputs: [], notes: [])
+  if not local: now testing <= rfTestsPass(paths, deps, renamed, fresh, first_file)
+  if testing is RfFailure: return testing
+  if testing is RfAside: return testing
+  mut all_inputs = inputs
+  for c in testing.changed:
+    theirs <= rfRealOr(c.path)
+    let same = false
+    for mine in changed:
+      ours <= rfRealOr(mine.path)
+      if ours == theirs:
+        if mine.after != c.after:
+          return rfPlain(
+            f'cannot rename `${renamed.old_name}`: the package\'s tests program renames ${c.file} differently from the package itself'
+          )
+        now same = true
+    if not same: now changed.push(c)
+  for input in testing.inputs:
+    theirs <= rfRealOr(input.path)
+    let known = false
+    for mine in all_inputs:
+      ours <= rfRealOr(mine.path)
+      if ours == theirs: now known = true
+    if not known: now all_inputs.push(input)
+  // lsc refactor writes only the program's own files, as `lsc fix` does,
+  // and its package's tests program's (`rfTestsPass`).
+  mut dependency_dirs: List<str> = []
+  for dep in deps:
+    (_, dir) = dep
+    real <= clearRealPath(dir)
+    if real is Diagnostic: return RfAside(what: real.message, source: dir)
+    if real is str: now dependency_dirs.push(real)
+  for c in changed:
+    real <= clearRealPath(c.path)
+    if real is Diagnostic: return RfAside(what: real.message, source: c.file)
+    if real is IoError:
+      message <= unreadable(c.file, real)
+      return rfPlain(message)
+    for dir in dependency_dirs:
+      if rfWithin(real, dir):
+        return rfPlain(
+          f'cannot rename `${renamed.old_name}`: ${c.file} is a dependency\'s file, which lsc refactor does not write'
+        )
+  mut notes: List<str> = []
+  for d in renamed.notes:
+    (file, line) = rfLocate(files, starts, d.line)
+    now notes.push(f'${file}:${line}: ${d.message}')
+  for note in testing.notes:
+    now notes.push(note)
+  // What the program does not reach.
+  loaded_files <= rfRealPaths(files)
+  if loaded_files is RfAside: return loaded_files
+  // Each source's package and folder: what the program does not reach.
+  reach: List<str> = if local: [] else: paths
+  for path in reach:
+    manifest <= clearFile(under(path, "package.lsc"))
+    if manifest is Diagnostic: return RfAside(what: manifest.message, source: path)
+    if manifest:
+      modules <= rfModuleDirs(path)
+      if modules is RfAside: return rfAsideAt(modules, path)
+      for module in modules:
+        in_module <= rfLscFilesIn(module, false)
+        if in_module is RfAside: return rfAsideAt(in_module, path)
+        for file in in_module:
+          real <= clearRealPath(file)
+          if real is Diagnostic: return RfAside(what: real.message, source: path)
+          if real is IoError: continue
+          if loaded_files.has(real): continue
+          text <= fs.readTextStrict(file)
+          if text is IoError: continue
+          if not rfNamesWord(text, old): continue
+          shown = shownPath(module)
+          return RfFailure(
+            file: ""
+            line: 0
+            col: 0
+            message: f'cannot rename `${renamed.old_name}`: `${shown}` is a module of the package that the program does not import, and ${shownPath(file)} says `${old}`; lsc refactor does not check that module yet'
+            help: [
+              f'run `lsc refactor rename` on `${shown}` too, or import it from the package\'s root'
+            ]
+          )
+    is_dir <= clearDirectory(path)
+    if is_dir is Diagnostic: return RfAside(what: is_dir.message, source: path)
+    let dir = path
+    if not is_dir: now dir = parentDir(path)
+    if dir == "": now dir = "."
+    others <= rfLscFilesIn(dir, is_dir)
+    if others is RfAside: return rfAsideAt(others, path)
+    for file in others:
+      real <= clearRealPath(file)
+      if real is Diagnostic: return RfAside(what: real.message, source: path)
+      if real is str and loaded_files.has(real): continue
+      text <= fs.readTextStrict(file)
+      if text is IoError: continue
+      if rfNamesWord(text, old):
+        now notes.push(
+          f'${shownPath(file)}: says `${old}`, but is not part of the program renamed; `lsc check` it'
+        )
+  mut kept: List<str> = []
+  for note in notes:
+    if not kept.contains(note): now kept.push(note)
+  (declared_file, declared_line) = rfLocate(files, starts, renamed.declared_line)
+  done = RfDone(
+    kind: renamed.kind
+    old_name: renamed.old_name
+    new_name: renamed.new_name
+    declared_file: declared_file
+    declared_line: declared_line
+    declared_col: renamed.declared_col
+    files: changed
+    notes: kept
+  )
+  if not check:
+    wrote <= rfWriteAll(changed, all_inputs, pid)
+    if wrote is RfFailure: return wrote
+    if wrote is RfAside: return wrote
+  done
+
+// Each file of the program as read (lsc's `inputs`): the text it was
+// joined from, and whether it is on disk, as `Path::is_file` tells,
+// following links. A file's last line may end with no line feed, which
+// the joined text adds; a file that changed since the load keeps the
+// joined text, so the write finds it changed, as lsc would.
+fn rfInputs[fs.read](
+  units: List<ModuleUnit>
+  files: List<str>
+  starts: List<int>
+  total: int
+  joined_bytes: Bytes
+  joined_starts: List<int>
+) -> List<RfInput> | RfAside:
+  mut inputs: List<RfInput> = []
+  let i = 0
+  for file in files:
+    (start, lines) = rfFileLines(units, starts, total, i)
+    now i = i.add(1, saturate)
+    first = start.sub(1, saturate)
+    last = first.add(lines, saturate)
+    joined_text = sliceText(
+      joined_bytes,
+      joined_starts.get(first) ?: joined_bytes.length(),
+      joined_starts.get(last) ?: joined_bytes.length()
+    )
+    let text = joined_text
+    raw <= fs.readTextStrict(file)
+    if raw is str:
+      if raw == joined_text or raw + "\n" == joined_text: now text = raw
+    on_disk <= clearFile(file)
+    if on_disk is Diagnostic: return RfAside(what: on_disk.message, source: shownPath(file))
+    now inputs.push(RfInput(path: file, file: shownPath(file), text: text, on_disk: on_disk))
+  inputs
+
+// A staged file: its path, the device and inode that a no-follow
+// `fs.info` gave just after lsc2 made it, and the mode lsc2 gives it.
+struct RfStaged:
+  path: str
+  device: int
+  inode: int
+  mode: int
+
+// A file swapped: its index among the changed files, and the staged name
+// that now holds what it held.
+struct RfReplaced:
+  n: int
+  held: str
+
+// Writes every changed file, or none, and never loses a file's text, as
+// lsc's `write_all` does: a file that a swap displaces is removed
+// only when it holds a text the rename knows, the one read or the
+// one written. Every file the program was read from must still hold
+// the text read, before the new texts are staged and again after.
+// Each new text goes to a file beside its file's real path
+// (`rfStage`), which is read back just before it is swapped with its
+// file in one step (`fs.swap`); then the file swapped out must hold
+// the text read. If it does not, or a swap fails, every file swapped
+// so far is swapped back (`rfRollBack`). Where a file's mode stops
+// lsc2, it stands aside before it stages any file (`rfModeAside`).
+fn rfWriteAll[fs.read, fs.write](
+  files: List<RfChanged>
+  inputs: List<RfInput>
+  pid: int
+) -> null | RfFailure | RfAside:
+  same <= rfUnchanged(inputs)
+  if same is RfFailure: return same
+  mut targets: List<str> = []
+  for c in files:
+    real <= clearRealPath(c.path)
+    if real is Diagnostic: return RfAside(what: real.message, source: c.file)
+    if real is IoError:
+      return rfPlain(f'cannot read ${c.file}: ${rfReason(real)}; lsc refactor wrote nothing')
+    now targets.push(real)
+  let at = 0
+  for target in targets:
+    info <= followedInfo(target)
+    if info is FileInfo:
+      if aside := rfModeAside(info.mode):
+        shown = if changed := files.get(at): changed.file else: target
+        return RfAside(what: aside, source: shown)
+    now at = at.add(1, saturate)
+  mut staged: List<RfStaged> = []
+  let n = 0
+  for c in files:
+    made <= rfStage(targets.get(n) ?: "", c.after, n, pid)
+    if made is IoError:
+      await rfDropStaged(staged, 0)
+      return rfPlain(f'cannot write ${c.file}: ${rfReason(made)}; lsc refactor wrote nothing')
+    if made is DriverError:
+      await rfDropStaged(staged, 0)
+      return rfPlain(f'cannot write ${c.file}: ${made.message}; lsc refactor wrote nothing')
+    now staged.push(made)
+    now n = n.add(1, saturate)
+  again <= rfUnchanged(inputs)
+  if again is RfFailure:
+    await rfDropStaged(staged, 0)
+    return again
+  mut replaced: List<RfReplaced> = []
+  now n = 0
+  for c in files:
+    target = targets.get(n) ?: ""
+    s = staged.get(n) ?: break
+    read_back <= rfStillStaged(s, c.after)
+    if not read_back:
+      await rfDropStaged(staged, n.add(1, saturate))
+      message = f'cannot replace ${c.file}: ${s.path}, where lsc refactor staged the new text, changed before the swap, so it left that file there'
+      refused <= rfRollBack(files, targets, replaced, message)
+      return refused
+    swapped <= fs.swap(s.path, target)
+    if swapped is IoError:
+      await rfDropStaged(staged, n)
+      failed <= rfRollBack(
+        files
+        targets
+        replaced
+        f'cannot replace ${c.file}: ${rfSwapReason(swapped)}'
+      )
+      return failed
+    now replaced.push(RfReplaced(n: n, held: s.path))
+    held <= rfHolds(s.path, c.before)
+    if not held:
+      await rfDropStaged(staged, n.add(1, saturate))
+      changed_now <= rfRollBack(
+        files
+        targets
+        replaced
+        f'${c.file} changed since lsc refactor read it'
+      )
+      return changed_now
+    now n = n.add(1, saturate)
+  // A write through a handle opened before the swap went to the file
+  // swapped out. One made after this check is lost with it, as with every
+  // replace by rename (`lsc fix`, `lsc fmt --write`, an editor's save).
+  for r in replaced:
+    c = files.get(r.n) ?: continue
+    still <= rfHolds(r.held, c.before)
+    if not still:
+      during <= rfRollBack(
+        files
+        targets
+        replaced
+        f'${c.file} changed while lsc refactor replaced it'
+      )
+      return during
+  for r in replaced:
+    _ <= fs.remove(r.held)
+  null
+
+// Why lsc2 stands aside at a file of mode `mode`, or null. lsc keeps a
+// set-user-ID, set-group-ID or sticky bit, which lsc2 does not carry to
+// the new file yet (`fs.chmod` can set them);
+// and lsc2 reads back each file it stages by path, which a mode that
+// denies its owner read would stop (only a file of another user's, which
+// lsc read through its group or other bits).
+fn rfModeAside(mode: int) -> str | null:
+  if mode > 0o777: return setuidAside()
+  if mode.bitAnd(0o400) == 0:
+    return "a file whose mode denies its owner read, which lsc2's read-back of the new file needs"
+  null
+
+// lsc's error where a file the program was read from changed or went
+// away since the rename was planned (`unchanged`), or null.
+fn rfUnchanged[fs.read](inputs: List<RfInput>) -> null | RfFailure:
+  for input in inputs:
+    if not input.on_disk: continue
+    held <= rfHolds(input.path, input.text)
+    if not held:
+      return rfPlain(
+        f'${input.file} changed since lsc refactor read it, so it wrote nothing: run the rename again'
+      )
+  null
+
+// Whether the file at `path` holds exactly `text` (`holds`).
+fn rfHolds[fs.read](path: str, text: str) -> bool:
+  read <= fs.readTextStrict(path)
+  read is str and read == text
+
+// A file of this run beside `target`: `.lsc-refactor-<pid>-<n>.tmp`
+// (`beside`).
+fn rfBeside(target: str, n: int, pid: int) -> str:
+  let dir = parentDir(target)
+  if dir == "": now dir = "."
+  under(dir, f'.lsc-refactor-${pid}-${n}.tmp')
+
+// `text` in a new file beside `target` with `target`'s mode, read with
+// links followed as Rust's `fs::metadata` reads it (`followedInfo`,
+// fmt_write.lsc), synced, as lsc's `stage` makes one, but by path, as
+// `pinWriteTemp` (pin.lsc) does:
+// made 0600 by an exclusive create, then opened while it is still 0600,
+// so a mode that its owner may not write does not stop the sync, and
+// checked between the steps to be the file lsc2 made. A name that was
+// there first is left as it is; a file lsc2 made is removed when a later
+// step fails. `fs.writeText` does not say whether it made the file before
+// another failure, so then the name goes only where it holds a regular
+// file of the user's.
+fn rfStage[fs.read, fs.write](
+  target: str
+  text: str
+  n: int
+  pid: int
+) -> RfStaged | IoError | DriverError:
+  wanted <= followedInfo(target)
+  if wanted is IoError: return wanted
+  temp = rfBeside(target, n, pid)
+  wrote <= fs.writeText(temp, text, createNew: true, mode: 0o600)
+  if wrote is IoError:
+    if ioKindWord(wrote) == "exists": return wrote
+    left <= fs.info(temp)
+    if left is FileInfo and left.kind == "file" and left.mine: _ <= fs.remove(temp)
+    return wrote
+  // A name lsc2 cannot inspect, or that holds no regular file of the
+  // user's, may be another's now, so it stays.
+  made <= fs.info(temp)
+  if made is IoError: return made
+  if made.kind != "file" or not made.mine: return rfNotStaged(temp)
+  staged = RfStaged(path: temp, device: made.device, inode: made.inode, mode: wanted.mode)
+  opened <= fs.open(temp, write: true, create: false, noFollow: true)
+  if opened is IoError:
+    await rfDropStaged([staged], 0)
+    return opened
+  file = opened
+  finished <= rfFinishStage(file, staged)
+  now file.close()
+  if finished is null: return staged
+  await rfDropStaged([staged], 0)
+  finished
+
+// The mode and the sync of the staged file `s`, through `file`, open on
+// it. The mode is set by path, so only while a no-follow `fs.info` still
+// shows the file lsc2 made. `fs.chmod` does not follow a link, but before
+// Linux 6.6 its last fallback sets the mode by name after a check, which
+// a link swapped in between would redirect (runtime/io.lsc,
+// `setFileMode`).
+fn rfFinishStage[fs.read, fs.write](file: FileHandle, s: RfStaged) -> null | IoError | DriverError:
+  ours <= rfIsStaged(s)
+  if not ours: return rfNotStaged(s.path)
+  moded <= fs.chmod(s.path, mode: s.mode)
+  if moded is IoError: return moded
+  synced <= file.sync()
+  synced
+
+// The error where the name lsc2 staged at no longer holds the file it
+// made there. An lsc2 `DriverError`, as lsc2 can't make an IoError in a
+// form both the pinned seed and this tree's lsc accept.
+fn rfNotStaged(path: str) -> DriverError:
+  DriverError(message: f'${path} is no longer the file lsc refactor made there')
+
+// Whether `info`, a no-follow `fs.info`, shows the regular file of the
+// user's that lsc2 staged as `s`.
+fn rfSameFile(info: FileInfo, s: RfStaged) -> bool:
+  info.kind == "file" and info.mine and info.device == s.device and info.inode == s.inode
+
+// Whether the name of the staged file `s` still holds the file lsc2 made.
+fn rfIsStaged[fs.read](s: RfStaged) -> bool:
+  info <= fs.info(s.path)
+  if info is IoError: return false
+  rfSameFile(info, s)
+
+// The read-back just before a swap: the name of the staged file `s`
+// still holds the file lsc2 made, with the mode it set and `text`'s size,
+// and its text read back is `text`.
+fn rfStillStaged[fs.read](s: RfStaged, text: str) -> bool:
+  info <= fs.info(s.path)
+  if info is IoError: return false
+  if not rfSameFile(info, s): return false
+  if info.mode != s.mode or info.size != text.bytes().length(): return false
+  held <= rfHolds(s.path, text)
+  held
+
+// Removes each staged file of `staged` from index `from` on whose name
+// still holds the file lsc2 made, and leaves a name that does not.
+fn rfDropStaged[fs.read, fs.write](staged: List<RfStaged>, from: int):
+  for s in staged.slice(from, staged.length()) ?: []:
+    ours <= rfIsStaged(s)
+    if ours: _ <= fs.remove(s.path)
+
+// Puts back each file of `replaced`, the last first, by swapping it with
+// the file that holds what it held, and gives the error that says what
+// happened (`roll_back`). The text swapped out is removed only when it is
+// the rename's own: a file someone changed after lsc2 wrote it keeps that
+// text in the file swapped out, which the error names.
+fn rfRollBack[fs.read, fs.write](
+  files: List<RfChanged>
+  targets: List<str>
+  replaced: List<RfReplaced>
+  message: str
+) -> RfFailure:
+  mut restored: List<str> = []
+  mut kept: List<str> = []
+  let i = replaced.length()
+  while i > 0:
+    now i = i.sub(1, saturate)
+    r = replaced.get(i) ?: continue
+    c = files.get(r.n) ?: continue
+    swapped <= fs.swap(r.held, targets.get(r.n) ?: "")
+    if swapped is IoError:
+      now kept.push(
+        f'could not put back ${c.file} (${rfReason(swapped)}): its old text is in ${r.held}'
+      )
+      continue
+    back <= rfHolds(r.held, c.after)
+    if not back:
+      now kept.push(
+        f'${c.file} has its old text back, and its text from after the rename, with a later change, is in ${r.held}'
+      )
+      continue
+    _ <= fs.remove(r.held)
+    now restored.push(c.file)
+  let said = message
+  if kept.length() == 0:
+    now said = said + "; lsc refactor wrote nothing"
+    if restored.length() > 0:
+      now said = said + ", and put back the old text of " + joinTexts(restored, ", ")
+  else:
+    if restored.length() > 0:
+      now said = said + "; put back the old text of " + joinTexts(restored, ", ")
+    now said = said + "; " + joinTexts(kept, "; ")
+  rfPlain(said)
+
+// Why an `fs` call failed, as lsc shows Rust's `std::io::Error`: the
+// usual number's text for each kind (`updateReason`, update.lsc), and for
+// `fs.swap`'s `unsupported` the code a file system that cannot swap gives
+// most, `EINVAL` on Linux and `ENOTSUP` on macOS. These stand in for the
+// number the system gave, which an `IoError` does not carry.
+fn rfReason(failure: IoError) -> str:
+  darwin = env.platform == "darwin"
+  if ioKindWord(failure) == "crossDevice":
+    return (
+      if darwin: "Cross-device link (os error 18)" else: "Invalid cross-device link (os error 18)"
+    )
+  if ioKindWord(failure) == "unsupported":
+    return (
+      if darwin: "Operation not supported (os error 45)" else: "Invalid argument (os error 22)"
+    )
+  updateReason(failure)
+
+// Why a swap failed, as lsc's `replace` says it: where the file system
+// cannot swap, why lsc refactor needs it and what to do instead.
+fn rfSwapReason(failure: IoError) -> str:
+  if ioKindWord(failure) != "unsupported": return rfReason(failure)
+  f'this file system cannot swap two files in one step (${rfReason(failure)}), which lsc refactor needs so that a save made while it writes is never lost; apply the edits that `lsc refactor rename --check --json` lists instead'
+
+fn rfFailureText(failure: RfFailure) -> str:
+  let help = ""
+  for h in failure.help:
+    now help = help + "\n  help: " + h
+  if failure.file != "":
+    return f'${failure.file}:${failure.line}:${failure.col}: error: ${failure.message}' + help
+  "lsc refactor: " + failure.message + help
+
+fn rfFailureJson(failure: RfFailure) -> str:
+  let place = ""
+  if failure.file != "":
+    now place = (
+      "\"file\": "
+      + jsonText(failure.file)
+      + f', "line": ${failure.line}, "column": ${failure.col}, '
+    )
+  mut help: List<str> = []
+  for h in failure.help:
+    now help.push(jsonText(h))
+  json = (
+    "{\"command\": \"rename\", \"error\": {"
+    + place
+    + "\"message\": "
+    + jsonText(failure.message)
+    + ", \"help\": ["
+    + joinTexts(help, ", ")
+    + "]}}"
+  )
+  json
+
+fn rfPlural(n: int, noun: str) -> str:
+  if n == 1: return "1 " + noun
+  f'${n} ${noun}s'
+
+// `chars` from `first` characters before the change to `last` after it,
+// with 30 characters on each side and `...` where text is left out.
+fn rfCutChars(chars: List<str>, first: int, last: int) -> str:
+  size = chars.length()
+  start = if first > 30: first.sub(30, saturate) else: 0
+  let end = (if size > last: size.sub(last, saturate) else: 0).add(30, saturate)
+  if end > size: now end = size
+  if end < start: now end = start
+  let text = joinTexts(chars.slice(start, end) ?: [], "")
+  if start > 0: now text = "..." + text
+  if end < size: now text = text + "..."
+  text
+
+// A changed line pair as the report shows it: without the indentation
+// they share and, past 100 characters, only the change with 30
+// characters on each side.
+fn rfShownChange(before: str, after: str) -> (str, str):
+  b_text = before.trimStart()
+  a_text = after.trimStart()
+  b = b_text.chars()
+  a = a_text.chars()
+  if b.length() <= 100 and a.length() <= 100: return (b_text, a_text)
+  let first = 0
+  while first < b.length() and first < a.length() and (b.get(first) ?: "") == (a.get(first) ?: ""):
+    now first = first.add(1, saturate)
+  let last = 0
+  while last < b.length() and last < a.length():
+    from_b = b.get(b.length().sub(1, saturate).sub(last, saturate)) ?: ""
+    from_a = a.get(a.length().sub(1, saturate).sub(last, saturate)) ?: ""
+    if from_b != from_a: break
+    now last = last.add(1, saturate)
+  (rfCutChars(b, first, last), rfCutChars(a, first, last))
+
+// The report, as `lsc fix` prints its edits: each file's line, each
+// changed line, the notes, and a count; without its last line feed.
+fn rfDoneText(done: RfDone, check: bool) -> str:
+  verb = if check: "would rename" else: "renamed"
+  make = if check: "would make" else: "made"
+  mut out: List<str> = []
+  let edits = 0
+  for c in done.files:
+    now out.push(f'${c.file}: ${verb}')
+    before = c.before.lines()
+    after = c.after.lines()
+    let i = 0
+    while i < before.length() and i < after.length():
+      b = before.get(i) ?: ""
+      a = after.get(i) ?: ""
+      now i = i.add(1, saturate)
+      if b == a: continue
+      now edits = edits.add(1, saturate)
+      (shown_b, shown_a) = rfShownChange(b, a)
+      now out.push(f'${c.file}:${i}: `${shown_b}` -> `${shown_a}`')
+  for note in done.notes:
+    now out.push("note: " + note)
+  now out.push(
+    f'lsc refactor: ${verb} ${done.kind} `${done.old_name}` to `${done.new_name}`: ${make} ${rfPlural(edits, "edit")} in ${rfPlural(done.files.length(), "file")}'
+  )
+  joinTexts(out, "\n")
+
+fn rfDoneJson(done: RfDone, check: bool) -> str:
+  mut files: List<str> = []
+  for c in done.files:
+    lines = c.before.lines()
+    new_lines = c.after.lines()
+    mut edits: List<str> = []
+    for e in c.edits:
+      i = e.line.sub(1, saturate)
+      entry = (
+        f'{"line": ${e.line}, "column": ${e.col}, "start": ${e.start}, "end": ${e.end}, "old": '
+        + jsonText(e.old_text)
+        + ", \"new\": "
+        + jsonText(e.new_text)
+        + ", \"before\": "
+        + jsonText(lines.get(i) ?: "")
+        + ", \"after\": "
+        + jsonText(new_lines.get(i) ?: "")
+        + "}"
+      )
+      now edits.push(entry)
+    digest = sha256.sha256Hex(c.before.bytes())
+    file_json = (
+      "{\"file\": "
+      + jsonText(c.file)
+      + ", \"sha256\": \""
+      + digest
+      + "\", \"edits\": ["
+      + joinTexts(edits, ", ")
+      + "]}"
+    )
+    now files.push(file_json)
+  mut notes: List<str> = []
+  for note in done.notes:
+    now notes.push(jsonText(note))
+  written = if check: "false" else: "true"
+  json = (
+    "{\"command\": \"rename\", \"kind\": \""
+    + done.kind
+    + "\", \"symbol\": "
+    + jsonText(done.old_name)
+    + ", \"new\": "
+    + jsonText(done.new_name)
+    + ", \"declared\": {\"file\": "
+    + jsonText(done.declared_file)
+    + f', "line": ${done.declared_line}, "column": ${done.declared_col}}, "written": '
+    + written
+    + ", \"files\": ["
+    + joinTexts(files, ", ")
+    + "], \"notes\": ["
+    + joinTexts(notes, ", ")
+    + "]}"
+  )
+  json

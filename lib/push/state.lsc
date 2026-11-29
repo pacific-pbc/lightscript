@@ -1,0 +1,306 @@
+// The server's push state, shared by its requests (subscribe, the
+// settings page, the service worker's fetch) and the one task that
+// delivers pushes and saves the device file. Requests change memory only;
+// that task is the device file's one writer (`persist`), so two requests
+// never write it out of order and a slow disk never holds a request up.
+
+// One device's due push: the newest topic and urgency asked for it since
+// its last push.
+pub struct Delivery:
+  device: Device
+  topic: str
+  urgency: Urgency
+
+// Why a subscription dropped another device: `.cap`, the owner's 12-device
+// cap (`maxDevices`); `.same_browser`, another owner's device on the same
+// endpoint (a shared browser, now used by the caller).
+pub type EvictCause = .cap | .same_browser
+
+// A device a subscription dropped: its id, label and host, never its
+// endpoint, and why, for the app to log or show.
+pub struct Evicted:
+  id: str
+  label: str
+  host: str
+  cause: EvictCause = .cap
+
+  // One log line: which device went, and why.
+  fn logLine(self) -> str:
+    if self.cause == .same_browser:
+      return f'push: dropped a device (${self.label} at ${self.host}) whose browser another owner subscribed'
+    f'push: dropped the oldest device (${self.label} at ${self.host}) past ${maxDevices()} devices'
+
+// What `upsert` gives: the device as kept, and any device the cap dropped.
+pub struct Upserted:
+  device: Device
+  evicted: List<Evicted>
+
+// What `Push.record` did with a push service's answer.
+pub type Recorded = .removed | .kept | .stale
+
+struct Wanted:
+  topic: str
+  urgency: Urgency
+
+pub service Push:
+  let path = ""
+  let public_key = ""
+  let spacing_ms = 8000
+  let default_owner = ""
+  let devices: List<Device> = []
+  let dirty = false
+  let mut wanted = Map<str, Wanted>()
+  let mut next_push = Map<str, int>()
+  let mut tokens = Map<str, Jwt>()
+
+  // Turns push on: `file` is the device file, `key` the VAPID public key
+  // (`Keys.public_key`), `loaded` what `loadDevices` read, and
+  // `spacing_ms` the least time between two pushes to one device (Note's
+  // is 8000): notices meanwhile ride along with the next. `owner` is the
+  // default owner, the app's name for whoever owns a device the file
+  // names no owner for (`loadDevices`, `encodeDevices`; Note's one owner).
+  // Push stays off while `file` or `key` is "".
+  fn setup(file: str, key: str, loaded: List<Device>, spacing: int in 0..3_600_000, owner: str):
+    now path = file
+    now public_key = key
+    now devices = loaded
+    now spacing_ms = spacing
+    now default_owner = owner
+
+  fn defaultOwner() -> str:
+    default_owner
+
+  fn enabled() -> bool:
+    path != "" and public_key != ""
+
+  fn key() -> str:
+    public_key
+
+  fn file() -> str:
+    path
+
+  // Every owner's devices, for the app's own use (a sender, an admin).
+  fn list() -> List<Device>:
+    devices
+
+  // The devices of `owner`.
+  fn listFor(owner: str) -> List<Device>:
+    [for device in devices: if device.owner == owner: device]
+
+  // Device `id` if it is `owner`'s, else null, as for no such device.
+  fn findFor(owner: str, id: str) -> Device | null:
+    if id == "": return null
+    for device in devices:
+      if device.id == id and device.owner == owner: return device
+    null
+
+  fn find(id: str) -> Device | null:
+    if id == "": return null
+    for device in devices:
+      if device.id == id: return device
+    null
+
+  // A device subscribing again (the same id, or the same endpoint under
+  // another id) replaces its old record, keeping its `created_at` and
+  // `cursor` when the owner is the same. The same endpoint under another
+  // owner is the same browser, now used by the caller: the other owner's
+  // record goes, named in `evicted` (`.same_browser`). Past `maxDevices()`
+  // of one owner, that owner's oldest goes, named in `evicted` (`.cap`);
+  // the cap never drops another owner's device.
+  fn upsert(device: Device) -> Upserted:
+    let kept = device
+    let mut next: List<Device> = []
+    mut evicted: List<Evicted> = []
+    for prior in devices:
+      if prior.id == device.id or prior.endpoint == device.endpoint:
+        if prior.owner != device.owner:
+          now evicted.push(
+            Evicted(id: prior.id, label: prior.label, host: prior.host, cause: .same_browser)
+          )
+        if prior.owner == device.owner:
+          now kept = Device(...device, created_at: prior.created_at, cursor: prior.cursor)
+        if prior.id != device.id or prior.owner != device.owner:
+          now wanted.remove(prior.id)
+          now next_push.remove(prior.id)
+        continue
+      now next.push(prior)
+    now next.push(kept)
+    let owned = 0
+    for d in next:
+      if d.owner == device.owner: now owned = owned.add(1, saturate)
+    over = owned.sub(maxDevices(), saturate)
+    let mut trimmed: List<Device> = []
+    let dropped = 0
+    for d in next:
+      if d.owner == device.owner and dropped < over:
+        now wanted.remove(d.id)
+        now next_push.remove(d.id)
+        now evicted.push(Evicted(id: d.id, label: d.label, host: d.host))
+        now dropped = dropped.add(1, saturate)
+        continue
+      now trimmed.push(d)
+    now devices = trimmed
+    now dirty = true
+    Upserted(device: kept, evicted: evicted)
+
+  // Removes the device `id`, and any device on `endpoint` ("" matches
+  // nothing); true when one went. Every way a device goes also forgets
+  // its asked-for push and its spacing window, so an id that comes back
+  // (the same cookie subscribing again) starts clean.
+  fn remove(id: str, endpoint: str) -> bool:
+    let mut next: List<Device> = []
+    for device in devices:
+      if (id != "" and device.id == id) or (endpoint != "" and device.endpoint == endpoint):
+        now wanted.remove(device.id)
+        now next_push.remove(device.id)
+        continue
+      now next.push(device)
+    removed = next.length() != devices.length()
+    if removed:
+      now devices = next
+      now dirty = true
+    removed
+
+  // `remove`, for `owner`'s devices alone: another owner's device on that
+  // id or endpoint stays, as an unknown one would.
+  fn removeFor(owner: str, id: str, endpoint: str) -> bool:
+    let mut next: List<Device> = []
+    for device in devices:
+      mine = device.owner == owner
+      if (
+        mine
+        and ((id != "" and device.id == id) or (endpoint != "" and device.endpoint == endpoint))
+      ):
+        now wanted.remove(device.id)
+        now next_push.remove(device.id)
+        continue
+      now next.push(device)
+    removed = next.length() != devices.length()
+    if removed:
+      now devices = next
+      now dirty = true
+    removed
+
+  // Sets device `id`'s `cursor` (the app's); false for no such device.
+  fn setCursor(id: str, cursor: int) -> bool:
+    let found = false
+    mut next: List<Device> = []
+    for device in devices:
+      if device.id == id:
+        now found = true
+        now next.push(Device(...device, cursor: cursor))
+      else:
+        now next.push(device)
+    if found:
+      now devices = next
+      now dirty = true
+    found
+
+  // Asks for a push to device `id`, or to every device for "": the newest
+  // topic and urgency asked win, and each device gets one push per
+  // spacing window (`due`). An invalid topic asks for nothing.
+  fn want(id: str, topic: str, urgency: Urgency) -> int:
+    if not validTopic(topic): return 0
+    let count = 0
+    for device in devices:
+      if id == "" or device.id == id:
+        now wanted[device.id] = Wanted(topic: topic, urgency: urgency)
+        now count = count.add(1, saturate)
+    count
+
+  // Asks for a push to every device of `owner`: one user's devices.
+  fn wantOwner(owner: str, topic: str, urgency: Urgency) -> int:
+    if not validTopic(topic): return 0
+    let count = 0
+    for device in devices:
+      if device.owner == owner:
+        now wanted[device.id] = Wanted(topic: topic, urgency: urgency)
+        now count = count.add(1, saturate)
+    count
+
+  // The devices whose push is due now: each asked for, and past its
+  // spacing window, which starts again here.
+  fn due(now_ms: int) -> List<Delivery>:
+    mut out: List<Delivery> = []
+    for device in devices:
+      asked = wanted.get(device.id) ?: continue
+      if now_ms < (next_push.get(device.id) ?: 0): continue
+      now wanted.remove(device.id)
+      now next_push[device.id] = now_ms.add(spacing_ms, saturate)
+      now out.push(Delivery(device: device, topic: asked.topic, urgency: asked.urgency))
+    out
+
+  // The push service's answer for device `id`'s push to `endpoint`.
+  // 404 and 410 mean that subscription is gone, so the device goes; any
+  // other status is kept, with `failures` counting the failed pushes in a
+  // row, for a settings page. Only while the device still has `endpoint`:
+  // a browser that subscribed again while the push was out (an expired
+  // subscription is when a 410 comes) keeps its new one, and an answer
+  // about the old endpoint changes nothing.
+  //
+  // It says what it did: `.removed` (a 404 or 410 took the device),
+  // `.kept` (the answer is on the device) or `.stale` (no device `id` has
+  // `endpoint` now, so the answer changed nothing).
+  fn record(id: str, endpoint: str, status: int, now_ms: int) -> Recorded:
+    let found = false
+    let gone = false
+    let mut next: List<Device> = []
+    for device in devices:
+      if device.id != id or device.endpoint != endpoint:
+        now next.push(device)
+        continue
+      now found = true
+      if status == 404 or status == 410:
+        now wanted.remove(device.id)
+        now next_push.remove(device.id)
+        now gone = true
+        continue
+      ok = status >= 200 and status < 300
+      now next.push(
+        Device(
+          ...device
+          status: status
+          status_at: now_ms
+          failures: if ok: 0 else: device.failures.add(1, saturate)
+        )
+      )
+    if not found: return .stale
+    now devices = next
+    now dirty = true
+    if gone: .removed else: .kept
+
+  // The token kept for `aud`, while it may be reused.
+  fn token(aud: str, now_ms: int) -> Jwt | null:
+    kept = tokens.get(aud) ?: return null
+    if now_ms >= kept.reuse_until_ms: return null
+    kept
+
+  fn putToken(jwt: Jwt):
+    now tokens[jwt.audience] = jwt
+
+  fn dropToken(aud: str):
+    now tokens.remove(aud)
+
+  // The devices to write, once per change.
+  fn takeDirty() -> List<Device> | null:
+    if not dirty: return null
+    now dirty = false
+    devices
+
+  // A write that failed: the next `persist` tries again.
+  fn markDirty():
+    now dirty = true
+
+// Writes the device file after a change. Call it from the one task that
+// writes it (the one that calls `deliver`).
+pub fn persist[fs.write](push: Push) -> null | PushError:
+  file <= push.file()
+  if file == "": return null
+  changed <= push.takeDirty()
+  if changed is null: return null
+  owner <= push.defaultOwner()
+  saved <= saveDevices(file, changed, owner)
+  if saved is PushError:
+    await push.markDirty()
+    return saved
+  null

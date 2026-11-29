@@ -1,0 +1,125 @@
+// A response whose body goes out in pieces as the server makes them, such
+// as a git pack of hundreds of MB, so the server never holds the whole
+// body (`encodeResponse` takes it whole). Each write has a deadline, so a
+// client that stops reading cannot hold the server's task for ever.
+
+// A response being written: the head is out, and `write` sends the body.
+// With a length, the body is `length` bytes under a Content-Length; with
+// none, it is chunked (RFC 9112 section 7.1) and `finish` writes the last
+// chunk. `sent` counts the body bytes written, not the chunk framing.
+//
+// Each write of the connection, one piece with its framing, must finish
+// within `timeout_ms` (null: as long as the client takes), or it gives a
+// `TimedOutError`. The deadline covers the whole piece, not a pause
+// between bytes: a client has to take a piece of P bytes within T ms, so
+// one slower than about P / T is cut even if it never stops reading.
+// Choose the two together: 64 KiB pieces with 30 s need a client to
+// take more than 2.2 KiB/s, so one of 4 KiB/s finishes each piece in
+// 16 s with room to spare, and one that stops reading goes after 30 s.
+//
+// After an error the response has ended, and the connection is in no
+// state for another response: close it. After a good `finish` the body
+// is whole, and the connection is as `encodeResponse`'s answer leaves it.
+pub struct ResponseWriter:
+  conn: Conn
+  chunked: bool
+  length: int
+  sent: int
+  timeout_ms: int | null
+  ended: bool
+
+  // Writes `data` as the next piece of the body. Refused: a write after
+  // the end, and one that would pass the Content-Length. An empty piece
+  // writes nothing (in a chunked body it would be the last chunk).
+  fn write(mut self, data: Bytes) -> null | IoError | HttpError:
+    if self.ended: return fail("the response has ended")
+    size = data.length()
+    if size == 0: return null
+    after = self.sent.add(size, saturate)
+    if not self.chunked and after > self.length:
+      now self.ended = true
+      return fail(f'the body is longer than its Content-Length of ${self.length} bytes')
+    let wire = data
+    if self.chunked:
+      mut framed = (size.text(radix: 16) + "\r\n").bytes()
+      now framed.append(data)
+      now framed.append("\r\n".bytes())
+      now wire = framed
+    done = self.conn.write(wire, self.timeout_ms)
+    if done is IoError:
+      now self.ended = true
+      return done
+    now self.sent = after
+    null
+
+  // Gives the response up without its end: the response has ended and the
+  // connection is closed, so a client that waits for the rest, as one does
+  // for a chunked body's last chunk or a sized body's missing bytes, sees
+  // a cut-off body and not a whole one. Nothing is written. For a server
+  // whose source of the body failed.
+  fn abort(mut self):
+    now self.ended = true
+    self.conn.close()
+
+  // Ends the body: a chunked one with its last chunk; a sized one must
+  // have had every byte of its Content-Length, or the client would wait
+  // for the rest, so a short one is refused (close the connection).
+  fn finish(mut self) -> null | IoError | HttpError:
+    if self.ended: return fail("the response has ended")
+    now self.ended = true
+    if self.chunked:
+      done = self.conn.write("0\r\n\r\n".bytes(), self.timeout_ms)
+      if done is IoError: return done
+      return null
+    if self.sent < self.length:
+      return fail(f'the body ended after ${self.sent} of its ${self.length} bytes')
+    null
+
+// Writes the head of a response whose body follows in pieces, and gives
+// the writer for the body. `length` is the body's size, sent as
+// Content-Length, or null for a chunked body. The head is
+// `encodeResponse`'s, with its checks; refused as well: a status that
+// has no body (1xx, 204, 205, 304: use `encodeAnswer`), a negative length, and
+// a caller's Content-Length or Transfer-Encoding header (the writer sets
+// the framing). A refusal writes nothing, so the connection can still
+// take an answer. The head's write has `timeout_ms`, as each body write
+// does. Two answers are the caller's to choose: one to HEAD has no body
+// (send it with `encodeAnswer`), and one to an HTTP/1.0 request
+// (`RequestHead.version`) cannot be chunked, since a 1.0 client reads
+// the chunk framing as body bytes: give it a length.
+pub fn responseWriter(
+  conn: Conn
+  status: int
+  reason: str
+  headers: List<Header>
+  length: int | null
+  timeout_ms: int | null
+) -> ResponseWriter | HttpError | IoError:
+  if status < 100 or status > 599: return fail(f'the status is not between 100 and 599: ${status}')
+  if status < 200 or status == 204 or status == 205 or status == 304:
+    return fail(f'a ${status} response has no body; send it with encodeAnswer')
+  if (
+    findHeader(headers, "content-length") != null
+    or findHeader(headers, "transfer-encoding") != null
+  ):
+    return fail("the writer sets the body's framing; pass the length, not a header")
+  mut sent = headers
+  if length is int:
+    if length < 0: return fail(f'the body length is negative: ${length}')
+    now sent.push(Header(name: "Content-Length", value: length.text()))
+  let head = encodeResponse(status, reason, sent, null)!
+  if length is null:
+    // `encodeResponse` refuses Transfer-Encoding from a caller, so the
+    // writer adds it after the last header, before the blank line.
+    cut = head.slice(0, head.length().sub(2, saturate)) ?: head
+    now head = cut + "Transfer-Encoding: chunked\r\n\r\n".bytes()
+  done = conn.write(head, timeout_ms)
+  if done is IoError: return done
+  ResponseWriter(
+    conn: conn
+    chunked: length == null
+    length: length ?: 0
+    sent: 0
+    timeout_ms: timeout_ms
+    ended: false
+  )

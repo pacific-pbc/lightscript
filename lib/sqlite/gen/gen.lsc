@@ -1,0 +1,599 @@
+// The code generator: one statement's tree, compiled against a schema into
+// a program for vm. SQLite does this in parse.y's actions, with build.c,
+// select.c, insert.c, expr.c, resolve.c and where.c; this module keeps
+// their errors and their programs' meaning, and writes simpler programs
+// where the results are the same.
+
+import schema
+import ops
+import parse
+import value
+import parse.{Ast}
+
+// A compile error: SQLite's code and message, as sqlite3_prepare gives it.
+pub error struct GenError:
+  code: int
+  message: str
+
+fn fail(message: str) -> GenError:
+  GenError(code: 1, message: message)
+
+// The builder. Each list is moved into a local to change it, since a
+// changing method needs a `mut` binding (see `emit`).
+struct G:
+  s: schema.Schema
+  mut ast: Ast  // the tree being compiled; a table's own, for its defaults and CHECKs
+  mut code: List<ops.Op>
+  mut n_mem: int
+  mut n_cursor: int
+  mut n_once: int
+  mut labels: List<int>  // label -1 - i resolves to labels[i]; -1 while unresolved
+  mut params: List<str>  // parameter i + 1's name, "" for a nameless one
+  mut param_at: Map<int, int>  // each parameter node's number, given in the order they are written
+  mut scopes: List<Scope>  // the SELECTs being compiled, outermost first
+  mut aggs: List<AggCall>
+  mut wins: List<WinCall>  // the window calls of the row being shown, with their registers
+  mut agg_cols: List<AggCol>
+  mut ref_depth: int  // the outermost scope a column reference has reached
+  mut type_reach: int  // the same for a typing, which keeps it (recursiveTyped)
+  mut type_floor: int  // while a FROM query is typed late, its own scope: a WITH table or FROM query below it is untyped (late); -1 for none
+  mut eager_types: bool  // the FROM query being typed is flattened (typedEager): its outer columns keep their types
+  mut rec_core: int  // the select core of a recursive WITH table's setup or recursive term being coded (generateWithRecursiveQuery), whose FROM reads as SF_Compound; or -1
+  mut rec_term: bool  // that core is a recursive term (SF_Recursive)
+  mut write: bool  // the statement writes to the database
+  mut names_schema: bool  // it names a table, view or virtual table (sqlite3CodeVerifySchema)
+  mut names_temp: bool  // it codes a TEMP view's query as a FROM item of its own (sqlite3CodeVerifySchema of database 1)
+  mut multi_write: bool  // it may write more than one entry (pParse->isMultiWrite)
+  mut may_abort: bool  // it may halt with ABORT part way (pParse->mayAbort)
+  mut names: List<str>  // the result columns' names
+  mut views: List<str>  // the views being compiled, outermost first, by folded name
+  mut skip_limits: bool  // the next core is a query flattenSubquery takes into the FROM around it, whose limits that FROM has (querySource)
+  mut dup_sel: bool  // the query coded is a copy (sqlite3SelectDup), as an IN's is, so each FROM in it has an nAlloc of its items (fromLimits)
+  // The views whose queries prep found clean, as sqlite3ViewGetColumnNames resolves a view once.
+  mut prepped: List<str>
+  mut covers: List<Cover>  // index levels whose table may be read through the index alone
+  mut query_loop: int  // how often the WHERE being planned runs, as a LogEst (pParse->nQueryLoop)
+  mut gen_depth: int  // the VIRTUAL columns being computed, one inside another
+  mut write_schema: bool  // CREATE may take a reserved name, as under SQLITE_WriteSchema (VACUUM's copy)
+  mut ddl: bool  // compiling a table's own DEFAULT, CHECK or generated column
+  mut view_temp: bool  // the innermost view is a TEMP view, whose FROM is not fixed to main
+  mut withs: List<WithFrame>  // the WITH clauses in force, innermost last (pParse->pWith)
+  mut with_serial: int  // the number the next WithFrame takes
+  // A WITH table's error while its query is walked (Cte.zCteErr), by cteKey.
+  mut cte_errs: Map<str, str>
+  mut recs: List<RecFrame>  // the recursive WITH tables being compiled, innermost last
+  mut n_tab: int  // the cursors sqlite3SelectExpand has given FROM items so far (pParse->nTab)
+  mut nest_sel: int  // the WITH tables being expanded, one inside another (pParse->nNestSel)
+  // The cursors each view's query takes when a walk expands it, by the key of G.prepped.
+  mut view_tabs: Map<str, int>
+  mut view_use: int  // the view_tabs of the view viewSource made last, which expandCore adds
+  // The SELECT numbers of the views' copies, by path and node (numberViews).
+  mut view_ids: Map<str, int>
+  mut view_path: str  // the FROM items that reached the view being compiled, or "" (numberViews)
+  // The FilterAdd and CREATE BLOOM FILTER lines of the IN set being filled (inSetFill).
+  mut bloom_at: List<int>
+  mut bloom_quiet: bool  // a VALUES row that continues a co-routine: its set shows no second CREATE BLOOM FILTER (one loop yields the co-routine's rows)
+  mut in_same: bool  // the IN coded next is a jump's test where NULL goes where FALSE does (destIfFalse == destIfNull), so its Bloom filter is tested
+  mut outer_on: bool  // the expression coded is EP_OuterON: an outer join's ON term, or a copy flattenSubquery or pushDownWhereTerms marks (G.query_on); no literal in it is always true or false
+  mut flat_on: OnMarks  // what of the query selectInto codes next lands under EP_OuterON (querySource)
+  mut query_on: OnMarks  // what of the query being coded lands under EP_OuterON (selectInto)
+  // What each item of the FROM core() makes carries under EP_OuterON (itemOns).
+  mut from_ons: List<ItemOn>
+  mut item_on: ItemOn  // the same, for the item being made (fromSources)
+  // FROM subqueries whose items a FROM around them gave cursors (assignCursors).
+  mut tab_pre: List<TabPre>
+  mut rec_types: Map<str, RecTyped>  // recursive tables typed so far, by recTypeKey
+  // The one fill of each WITH table its later uses read (Cte.pUse), by cteKey.
+  mut cte_uses: Map<str, CteUse>
+  mut from_ctx: FromCtx  // the query whose FROM items core() is making, as the flattener reads it
+  mut from_at: int  // the place in that FROM of the item being made
+  mut flat_memo: Map<str, bool>  // loopReaches' answers for a compound at a place (placeKey)
+  mut flat_core: int  // the select core of the query being coded that flattenSubquery takes into the query around it (eager_types), in this tree; or -1
+  mut flat_root: FromCtx  // the query whose FROM loop takes them in (fromLoop), where it is in this tree and followed; else core -1
+  mut count_arms: int  // the compound whose arms are being coded that countOfViewOptimization takes apart (select.c 7252), in this tree; or -1
+  mut unordered: int  // the FROM compound whose ORDER BY sqlite3Select drops as doing nothing (tag-select-0230), in this tree; or -1
+  mut sub_sel: int  // the SELECT of the subquery expression being coded, whose last core resolve.c marks SF_Correlated (1435), in this tree; or -1
+  explain: int  // 1 under EXPLAIN, 2 under EXPLAIN QUERY PLAN, else 0
+  mut explain_parent: int  // the OP_Explain the next one is a child of (pParse->addrExplain), 0 for none
+  mut self_ref: int  // coding a CHECK, a generated column or a partial index's WHERE: func.pureCheck() and its kin, else 0 (NC_SelfRef)
+  mut sel_offset: int  // what this tree's SELECTs are numbered after (selId): 0, or the count before a view's query
+  mut sel_next: int  // the next view query's sel_offset
+  mut const_ok: bool  // a constant may be coded once, where the program starts (Parse.okConstFactor): not inside such a constant that calls a function, nor in an IN's left side
+  mut misused_later: bool  // a constant that sqlite3FinishCoding codes holds a row value misused, which it reports only if no other error came first
+  // Which tree g.ast holds: setAst adds one at each swap, so a node number
+  // kept for one tree is never read against another.
+  mut ast_serial: int
+  // constantExpr's memo for the tree it was last asked about (memoFor): the
+  // nodes known not constant with no lookup on the way, and each node's
+  // determinism. Codegen asks constantExpr at each level of a nested call,
+  // so without it a call nested n deep cost n squared to prepare.
+  mut memo_tree: int  // the ast_serial the memo is for, -1 for none
+  mut memo_steps: int  // nodes constantExpr's walks visited (Program.walk_steps)
+  mut memo_not_constant: Map<int, bool>
+  mut memo_deterministic: Map<int, bool>
+  mut memo_lookups: int  // lookupName calls constantBelow made, so a result that took one is not kept
+  // The SELECT cores being coded, innermost last, with the columns constant propagation fixes in each one's WHERE.
+  mut props: List<PropCore>
+  // The FROM contexts of the queries whose FROM items are being coded, outermost first (core).
+  mut from_up: List<FromCtx>
+  // Triggers (trigger.lsc). A trigger's body is coded in line at each place
+  // its trigger fires (SQLite codes it as a sub-program), with NEW and OLD
+  // in the registers of scope 0.
+  mut triggers_on: bool  // open option `triggers`: false refuses a write that a trigger would fire on
+  mut trig_stack: List<
+    str,
+  >  // the triggers being coded, by folded name, outermost first: one is not entered again while it runs (recursive_triggers off)
+  mut trig_active: bool  // scope 0 holds a trigger's NEW and OLD, which only a qualified name reaches
+  mut trig_ignore: int  // the label RAISE(IGNORE) jumps to: the end of the row the trigger fired for
+  mut trig_orconf: int  // the OR action of the statement that fired the trigger being coded (OE_Default 0): it replaces the steps' own
+  mut cur_orconf: int  // the OR action as written of the INSERT, UPDATE or DELETE being coded (0 for none)
+  mut trig_count: int  // trigger bodies coded in this program, which a limit bounds
+
+// A FROM subquery's last SELECT core, in the tree whose text is `text`.
+struct TabPre:
+  node: int
+  text: str
+
+fn newG(s: schema.Schema, ast: Ast, explain: int) -> G:
+  G(
+    s: s
+    ast: ast
+    code: []
+    n_mem: 0
+    n_cursor: 0
+    n_once: 0
+    labels: []
+    params: []
+    param_at: Map<int, int>()
+    scopes: []
+    aggs: []
+    wins: []
+    agg_cols: []
+    ref_depth: 1000000
+    type_reach: 1000000
+    type_floor: -1
+    eager_types: false
+    rec_core: -1
+    rec_term: false
+    write: false
+    names_schema: false
+    names_temp: false
+    multi_write: false
+    may_abort: false
+    names: []
+    views: []
+    skip_limits: false
+    dup_sel: false
+    prepped: []
+    covers: []
+    query_loop: 0
+    gen_depth: 0
+    write_schema: false
+    ddl: false
+    view_temp: false
+    withs: []
+    with_serial: 0
+    cte_errs: Map<str, str>()
+    recs: []
+    n_tab: 0
+    nest_sel: 0
+    view_tabs: Map<str, int>()
+    view_use: 0
+    view_ids: Map<str, int>()
+    view_path: ""
+    bloom_at: []
+    bloom_quiet: false
+    in_same: false
+    outer_on: false
+    flat_on: noMarks()
+    query_on: noMarks()
+    from_ons: []
+    item_on: noItemOn()
+    tab_pre: []
+    rec_types: Map<str, RecTyped>()
+    cte_uses: Map<str, CteUse>()
+    from_ctx: noFromCtx()
+    from_at: 0
+    flat_memo: Map<str, bool>()
+    flat_core: -1
+    flat_root: noFromCtx()
+    count_arms: -1
+    unordered: -1
+    sub_sel: -1
+    explain: explain
+    explain_parent: 0
+    self_ref: 0
+    sel_offset: 0
+    sel_next: if explain == 2: selsBefore(ast, ast.nodes.length(), false) else: 0
+    const_ok: true
+    misused_later: false
+    ast_serial: 0
+    memo_tree: -1
+    memo_steps: 0
+    memo_not_constant: Map<int, bool>()
+    memo_deterministic: Map<int, bool>()
+    memo_lookups: 0
+    props: []
+    from_up: []
+    triggers_on: true
+    trig_stack: []
+    trig_active: false
+    trig_ignore: -1
+    trig_orconf: 0
+    cur_orconf: 0
+    trig_count: 0
+  )
+
+// The program for statement `stmt` of `ast`. With `write_schema`, CREATE
+// may take a name that starts with "sqlite_", as sqlite3CheckObjectName
+// allows under SQLITE_WriteSchema. Without `triggers` (SQLITE_DBCONFIG_
+// ENABLE_TRIGGER off, here the open option), a write that a trigger would
+// fire on is refused.
+pub fn compile(
+  s: schema.Schema
+  ast: Ast
+  stmt: int
+  write_schema: bool
+  triggers: bool
+) -> ops.Program | GenError:
+  // EXPLAIN compiles its statement as usual, to be listed (sqlite3VdbeList).
+  explain = if ast.kind(stmt) != parse.nkExplain(): 0 elif ast.flags(stmt) == 1: 2 else: 1
+  mut g = newG(s, dropLagFrames(ast), explain)
+  now g.write_schema = write_schema
+  now g.triggers_on = triggers
+  r = compileIn(mut g, s, ast, stmt, explain)
+  // sqlite3FinishCoding codes the constants sqlite3ExprCodeRunJustOnce put
+  // off, only when no error came before. A refusal of this port's ("not
+  // supported yet") is no error of 3.54.0's, which goes on to that point.
+  if g.misused_later:
+    if r is ops.Program: return fail("row value misused")
+    if r is GenError and r.message.contains("not supported yet"): return fail("row value misused")
+  r
+
+fn compileIn(
+  mut g: G
+  s: schema.Schema
+  ast: Ast
+  stmt: int
+  explain: int
+) -> ops.Program | GenError:
+  node = if explain > 0: ast.kid(stmt, 0) else: stmt
+  numberParams(mut g, node)!
+  if explain == 2: numberViews(mut g, node)
+  valuesParseError(g, node)!
+  k0 = ast.kind(node)
+  // BEGIN, PRAGMA and VACUUM set neither flag (a PRAGMA's write is
+  // sqlite3BeginWriteOperation with setStatement 0, or its own OP_Transaction).
+  if k0 == parse.nkBegin() or k0 == parse.nkCommit() or k0 == parse.nkRollback():
+    transaction(mut g, node)!
+    finishLabels(mut g)
+    return ops.Program(
+      ops: g.code
+      n_mem: g.n_mem
+      n_cursor: g.n_cursor
+      n_once: g.n_once
+      column_names: listedNames(g, [])
+      param_names: g.params
+      sql: ast.span(stmt)
+      cookie: s.cookie
+      explain: explain
+      stmt_journal: false
+      count_changes: false
+      walk_steps: g.memo_steps
+    )
+  if k0 == parse.nkPragma():
+    pragmaStatement(mut g, node)!
+    finishLabels(mut g)
+    return ops.Program(
+      ops: g.code
+      n_mem: g.n_mem
+      n_cursor: g.n_cursor
+      n_once: g.n_once
+      column_names: listedNames(g, g.names)
+      param_names: g.params
+      sql: ast.span(stmt)
+      cookie: s.cookie
+      explain: explain
+      stmt_journal: false
+      count_changes: false
+      walk_steps: g.memo_steps
+    )
+  if k0 == parse.nkVacuum():
+    vacuumStatement(mut g, node)!
+    finishLabels(mut g)
+    return ops.Program(
+      ops: g.code
+      n_mem: g.n_mem
+      n_cursor: g.n_cursor
+      n_once: g.n_once
+      column_names: []
+      param_names: g.params
+      sql: ast.span(stmt)
+      cookie: s.cookie
+      explain: explain
+      stmt_journal: false
+      count_changes: false
+      walk_steps: g.memo_steps
+    )
+  op(mut g, ops.opInit(), 0, 1, 0)
+  tx = emit(mut g, ops.opTransaction(), 0, 0, s.cookie, ops.NoP4(), 1)
+  k = ast.kind(node)
+  if:
+    | k == parse.nkSelect(): selectStatement(mut g, node)!
+    | k == parse.nkCreateTable(): createTable(mut g, node)!
+    | k == parse.nkCreateIndex(): createIndex(mut g, node)!
+    | k == parse.nkCreateView(): createView(mut g, node)!
+    | k == parse.nkCreateTrigger(): createTrigger(mut g, node)!
+    | k == parse.nkReindex(): reindexStatement(g, node)!
+    | k == parse.nkInsert(): insertStatement(mut g, node)!
+    | k == parse.nkDrop(): dropStatement(mut g, node)!
+    | k == parse.nkDelete(): deleteStatement(mut g, node)!
+    | k == parse.nkUpdate(): updateStatement(mut g, node)!
+    | else: return fail(f'this statement is not supported yet: ${firstWord(ast.span(node))}')
+  if k == parse.nkInsert() or k == parse.nkDelete() or k == parse.nkUpdate():
+    refuseExprIndexes(g, node)!
+  op(mut g, ops.opHalt(), 0, 0, 0)
+  if g.write: setP2(mut g, tx, 1)
+  // sqlite3FinishCoding codes OP_Transaction only for a database the
+  // statement names (cookieMask), so a SELECT of no table, view or virtual
+  // table has none, and its error ends no transaction (Vdbe.bIsReader).
+  // One that names only a TEMP view's query has database 1's alone, so it
+  // takes no lock on main.
+  if k == parse.nkSelect() and not g.write and not g.names_schema and not opensCursor(g.code):
+    if g.names_temp: setP1(mut g, tx, 1) else: noop(mut g, tx)
+  elif g.names_temp:
+    // Beside main's, database 1's comes after the program, where
+    // sqlite3FinishCoding codes each database's in turn: Init jumps to it,
+    // and it goes on to main's.
+    at = g.code.length()
+    emit(mut g, ops.opTransaction(), 1, 0, 0, ops.NoP4(), 1)
+    op(mut g, ops.opGoto(), 0, tx, 0)
+    setP2(mut g, 0, at)
+  applyCovers(mut g)
+  finishLabels(mut g)
+  // sqlite3VdbeMakeReady: usesStmtJournal = isMultiWrite && mayAbort.
+  ops.Program(
+    ops: g.code
+    n_mem: g.n_mem
+    n_cursor: g.n_cursor
+    n_once: g.n_once
+    column_names: listedNames(g, g.names)
+    param_names: g.params
+    sql: ast.span(stmt)
+    cookie: s.cookie
+    explain: explain
+    stmt_journal: g.multi_write and g.may_abort
+    count_changes: k == parse.nkInsert() or k == parse.nkDelete() or k == parse.nkUpdate()
+    walk_steps: g.memo_steps
+  )
+
+// The result columns: a statement's own, or what EXPLAIN and EXPLAIN
+// QUERY PLAN list (azExplainColNames).
+fn listedNames(g: G, names: List<str>) -> List<str>:
+  if g.explain == 1: return ["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"]
+  if g.explain == 2: return ["id", "parent", "notused", "detail"]
+  names
+
+// A line of EXPLAIN QUERY PLAN (sqlite3VdbeExplain): an OP_Explain with its
+// own address, its parent's and the text; its address, or -1. With `push`
+// it is the parent of the lines after it, until explainPop. Other
+// programs have none.
+fn explainLine(mut g: G, push: bool, text: str) -> int:
+  if g.explain != 2: return -1
+  at = addr(g)
+  emit(mut g, ops.opExplain(), at, g.explain_parent, 0, ops.P4Str(v: text), 0)
+  if push: now g.explain_parent = at
+  at
+
+// The text of the line at `at`, once what it says is known (CORRELATED).
+fn explainRetext(mut g: G, at: int, text: str):
+  o = g.code.get(at)
+  if o is ops.Op:
+    patch(
+      mut g
+      at
+      ops.Op(code: o.code, p1: o.p1, p2: o.p2, p3: o.p3, p4: ops.P4Str(v: text), p5: o.p5)
+    )
+
+// The parent before the last push (sqlite3VdbeExplainPop).
+fn explainPop(mut g: G):
+  if g.explain != 2: return
+  o = g.code.get(g.explain_parent)
+  now g.explain_parent = if o is ops.Op: o.p2 else: 0
+
+// BEGIN, COMMIT and ROLLBACK (sqlite3BeginTransaction, sqlite3EndTransaction):
+// OP_AutoCommit, which changes the mode and ends the statement. BEGIN
+// IMMEDIATE and EXCLUSIVE take the write transaction first; a plain or
+// DEFERRED BEGIN takes nothing until a later statement reads or writes.
+fn transaction(mut g: G, node: int) -> null | GenError:
+  ast = g.ast
+  k = ast.kind(node)
+  if k == parse.nkRollback() and ast.kid(node, 1) >= 0:
+    return fail("this statement is not supported yet: ROLLBACK TO")
+  op(mut g, ops.opInit(), 0, 1, 0)
+  if k == parse.nkBegin():
+    kind = ast.flags(node).bitAnd(3)
+    if kind == 2 or kind == 3: op(mut g, ops.opTransaction(), 0, kind.sub(1, saturate), g.s.cookie)
+    op(mut g, ops.opAutoCommit(), 0, 0, 0)
+  else:
+    op(mut g, ops.opAutoCommit(), 1, if k == parse.nkRollback(): 1 else: 0, 0)
+  op(mut g, ops.opHalt(), 0, 0, 0)
+  null
+
+// VACUUM [schema] [INTO expr] (sqlite3Vacuum): OP_Vacuum, which runs its
+// own transactions, so the program takes none. The INTO name is resolved
+// with no table in scope and computed first. VACUUM temp does nothing.
+fn vacuumStatement(mut g: G, node: int) -> null | GenError:
+  ast = g.ast
+  op(mut g, ops.opInit(), 0, 1, 0)
+  db = ast.kid(node, 0)
+  if db >= 0:
+    d = schema.foldName(ast.name(db))
+    if d == "temp":
+      op(mut g, ops.opHalt(), 0, 0, 0)
+      return null
+    if d != "main": return fail(f'unknown database ${ast.span(db)}')
+  let into = 0
+  e = ast.kid(node, 1)
+  if e >= 0:
+    now into = newReg(mut g)
+    expr(mut g, e, into)!
+  op(mut g, ops.opVacuum(), 0, into, 0)
+  op(mut g, ops.opHalt(), 0, 0, 0)
+  null
+
+fn firstWord(s: str) -> str:
+  w = s.split(" ")
+  first = w.get(0) ?: s
+  first.upper()
+
+// ---------------------------------------------------------------------
+// Emitting.
+
+fn emit(mut g: G, code: int, p1: int, p2: int, p3: int, p4: ops.P4, p5: int) -> int:
+  mut c = g.code
+  now g.code = []
+  addr = c.length()
+  now c.push(ops.Op(code: code, p1: p1, p2: p2, p3: p3, p4: p4, p5: p5))
+  now g.code = c
+  addr
+
+fn op(mut g: G, code: int, p1: int, p2: int, p3: int) -> int:
+  emit(mut g, code, p1, p2, p3, ops.NoP4(), 0)
+
+// sqlite3MultiWrite: the statement may write more than one entry (rows of
+// a SELECT, a row and its index entries after a delete), so an abort after
+// some of them must undo them. Both flags are the statement's own, as
+// sqlite3ParseToplevel gives a nested parse's to the statement.
+fn multiWrite(mut g: G):
+  now g.multi_write = true
+
+// sqlite3MayAbort: the statement may halt with ABORT before its end.
+fn mayAbort(mut g: G):
+  now g.may_abort = true
+
+// The address the next op will have.
+fn addr(g: G) -> int:
+  g.code.length()
+
+fn patch(mut g: G, at: int, o: ops.Op):
+  mut c = g.code
+  now g.code = []
+  put(mut c, at, o)
+  now g.code = c
+
+fn setP2(mut g: G, at: int, p2: int):
+  o = g.code.get(at) ?: return
+  patch(mut g, at, ops.Op(code: o.code, p1: o.p1, p2: p2, p3: o.p3, p4: o.p4, p5: o.p5))
+
+fn setP1(mut g: G, at: int, p1: int):
+  o = g.code.get(at) ?: return
+  patch(mut g, at, ops.Op(code: o.code, p1: p1, p2: o.p2, p3: o.p3, p4: o.p4, p5: o.p5))
+
+// Turns the op at `at` into a Noop.
+fn noop(mut g: G, at: int):
+  patch(mut g, at, ops.Op(code: ops.opNoop(), p1: 0, p2: 0, p3: 0, p4: ops.NoP4(), p5: 0))
+
+// It opens a cursor on a database's btree or a virtual table.
+fn opensCursor(code: List<ops.Op>) -> bool:
+  for o in code:
+    if o.code == ops.opOpenRead() or o.code == ops.opOpenWrite() or o.code == ops.opVOpen():
+      return true
+  false
+
+fn newReg(mut g: G) -> int:
+  now g.n_mem = g.n_mem.add(1, saturate)
+  g.n_mem
+
+// `n` consecutive registers; the first.
+fn newRegs(mut g: G, n: int) -> int:
+  first = g.n_mem.add(1, saturate)
+  now g.n_mem = g.n_mem.add(n.max(0), saturate)
+  first
+
+fn newCursor(mut g: G) -> int:
+  c = g.n_cursor
+  now g.n_cursor = c.add(1, saturate)
+  c
+
+fn newOnce(mut g: G) -> int:
+  o = g.n_once
+  now g.n_once = o.add(1, saturate)
+  o
+
+// A label for a jump not yet placed: a negative number, which jumps carry
+// in p2 until finishLabels replaces it with the address.
+fn newLabel(mut g: G) -> int:
+  mut ls = g.labels
+  now g.labels = []
+  now ls.push(-1)
+  n = ls.length()
+  now g.labels = ls
+  0 - n
+
+// Places `label` at the next op.
+fn place(mut g: G, label: int):
+  mut ls = g.labels
+  now g.labels = []
+  put(mut ls, label.mul(-1, saturate).sub(1, saturate), addr(g))
+  now g.labels = ls
+
+fn finishLabels(mut g: G):
+  mut c = g.code
+  now g.code = []
+  let i = 0
+  while i < c.length():
+    o = c.get(i) ?: break
+    if o.p2 < 0 and o.p2 > -1000000000:
+      target = g.labels.get(o.p2.mul(-1, saturate).sub(1, saturate)) ?: 0
+      put(mut c, i, ops.Op(code: o.code, p1: o.p1, p2: target, p3: o.p3, p4: o.p4, p5: o.p5))
+    now i = i.add(1, saturate)
+  now g.code = c
+
+// ---------------------------------------------------------------------
+// Names.
+
+// SQLite's name for a collation, or "" when it has none of that name.
+fn collationCode(name: str) -> int:
+  n = schema.foldName(name)
+  if:
+    | n == "binary": value.collBinary()
+    | n == "nocase": value.collNocase()
+    | n == "rtrim": value.collRtrim()
+    | else: -1
+
+fn collationName(code: int) -> str:
+  if:
+    | code == value.collNocase(): "NOCASE"
+    | code == value.collRtrim(): "RTRIM"
+    | else: "BINARY"
+
+// "1st", "2nd", "3rd", "4th", ... as sqlite3's %r prints them.
+fn ordinal(n: int) -> str:
+  m100 = n % 100
+  m10 = n % 10
+  suffix = if m100 >= 11 and m100 <= 13:
+    "th"
+  elif m10 == 1:
+    "st"
+  elif m10 == 2:
+    "nd"
+  elif m10 == 3:
+    "rd"
+  else:
+    "th"
+  f'${n}${suffix}'
+
+// The parts, with `sep` between each two.
+fn joinWith(parts: List<str>, sep: str) -> str:
+  let out = ""
+  let first = true
+  for p in parts:
+    if not first: now out = out + sep
+    now out = out + p
+    now first = false
+  out
+
+// xs[i] = v, when i is in range.
+fn put<T>(mut xs: List<T>, i: int, v: T):
+  if i >= 0 and i < xs.length(): now xs[i] = v

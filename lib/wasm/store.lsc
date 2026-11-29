@@ -1,0 +1,325 @@
+// The store: every function, table, memory, global and segment that the
+// instances in it own, by address, as the spec's store holds them
+// (https://webassembly.github.io/spec/core/exec/runtime.html). An instance
+// maps its module's indexes to addresses, so instances share what one
+// exports and another imports. The run state of the one call in flight
+// lives here too, so a call can stop (out of fuel, or at a host import)
+// and go on later.
+
+// A reference value: a function's address, an extern's number, or null.
+pub const null_ref = -9223372036854775808
+
+// The limits a store holds its code to.
+pub struct VmLimits:
+  // The most wasm frames in flight; one more is the trap "call stack
+  // exhausted".
+  call_depth: int in 1..1000000 = 10000
+  // The most pages all the store's memories may hold together (64 KiB
+  // each; 256 MiB by default), below each module's own maximum and the
+  // 32,767 pages one Bytes can hold. Past it `memory.grow` returns -1,
+  // and a module whose memory starts bigger doesn't link.
+  memory_pages: int in 0..1000000 = 4096
+  // The most elements all the store's tables may hold together, so a
+  // module can't make the host allocate without bound.
+  table_elements: int in 0..100000000 = 1000000
+  // The most operand and local slots of all frames in flight, 8 bytes
+  // each; past it a call is the trap "call stack exhausted".
+  stack_slots: int in 1..100000000 = 4000000
+
+// A function in the store: a module's, compiled at its first call, or the
+// embedder's, which a call reaches through `HostCall`. Where its code
+// starts and how much operand room it takes are in `Store.calls`.
+struct FuncInst:
+  type: FuncType
+  // The instance whose memory, globals and tables the code uses; -1 for a
+  // host function.
+  instance: int
+  host: bool
+  module: str = ""
+  name: str = ""
+  // Locals past the params, initialized to zero for numeric types and null
+  // for reference types.
+  extra_locals: int = 0
+  // The function type's id in the store (`Store.typeId`): two functions
+  // of one structure have one id, so `call_indirect` compares ints.
+  type_id: int = -1
+  // Those locals, as the module declares them: each starts at its
+  // type's default.
+  local_runs: List<LocalRun> = []
+  // What compiles its body at its first call (`compileFunc`): its
+  // instance's `Linking` in `Store.links`, and its index among the
+  // module's own functions; -1 for a host function.
+  link: int = -1
+  body: int = -1
+  // The instance's memory, or -1.
+  memory: int = -1
+
+struct TableInst:
+  elem: int
+  max: int | null
+  mut refs: List<int64>
+
+struct MemInst:
+  max: int | null
+  mut data: Bytes
+
+struct GlobalInst:
+  type: GlobalType
+  mut value: int64
+
+// What an instance exports, or an import is given: a kind and an address.
+pub struct Extern:
+  kind: int
+  address: int
+
+pub struct Instance:
+  types: List<FuncType>
+  // The store's id of each type, by the module's type index.
+  type_ids: List<int> = []
+  funcs: List<int>
+  tables: List<int>
+  memories: List<int>
+  globals: List<int>
+  elems: List<int>
+  datas: List<int>
+  exports: Map<str, Extern>
+  // The start function's address, for the embedder to `invoke` after
+  // `instantiate`, or null.
+  start: int | null
+
+// A call that ended: its results, as slots (`Value`'s encoding).
+pub struct Returned:
+  values: List<int64>
+
+// A call that trapped: the spec's message for the trap.
+pub error struct Trapped:
+  message: str
+
+// A call suspended for fuel; `resume` continues it.
+pub struct OutOfFuel {}
+
+// A call that reached a host function: the embedder runs it, then
+// `answer`s with its results (or `answerTrap`).
+pub struct HostCall:
+  func: int
+  module: str
+  name: str
+  args: List<int64>
+
+pub type Outcome = Returned | Trapped | OutOfFuel | HostCall
+
+// Why `instantiate` refused: an import that doesn't fit, as the spec's
+// link errors name it, or a trap while it placed a segment.
+pub error struct LinkError:
+  message: str
+
+// A frame the run loop will go back to.
+struct CallFrame:
+  func: int
+  pc: int
+  fp: int
+
+pub struct Store:
+  limits: VmLimits = VmLimits()
+  funcs: List<FuncInst> = []
+  tables: List<TableInst> = []
+  memories: List<MemInst> = []
+  globals: List<GlobalInst> = []
+  elems: List<List<int64>> = []
+  datas: List<Bytes> = []
+  instances: List<Instance> = []
+  // The call in flight: its operand stack and locals, its frames, and
+  // where it stopped.
+  stack: List<int64> = []
+  frames: List<CallFrame> = []
+  // The elements the store's tables hold, against `limits.table_elements`.
+  table_elements_used: int = 0
+  // Each function type's structure, as text, to its id (`typeId`).
+  type_keys: Map<str, int> = Map<str, int>()
+  // The pages the store's memories hold, against `limits.memory_pages`.
+  memory_pages_used: int = 0
+  running: bool = false
+  // Fuel charged past what a call (`invoke`, `resume` or `answer`) had:
+  // the first frame's setup that `invoke` adds before the run, a
+  // size-based charge (a nested call's setup, a branch's or a return's
+  // values, a bulk operation), or a bulk operation or straight-line run
+  // dearer than what the call has left, which starts under the
+  // first-operation overspend exception. The first-operation overspend
+  // exception requires positive fuel after debt; a run permits no
+  // intervening charge, and a bulk operation permits at most one unit
+  // spent. The next call's fuel pays the debt first, before it executes
+  // an instruction; a call whose fuel doesn't cover it runs nothing.
+  fuel_debt: int = 0
+  // The fuel supplied to the last invoke, resume or answer that remains
+  // unspent. Entering the run loop deducts debt, including initial-frame
+  // setup, even if no instruction executes. Direct host calls, direct host
+  // answers and refusals before the run loop leave their supplied fuel
+  // unspent. Each VM call incurs `given - fuel_left + debt_after -
+  // debt_before` new fuel charges, using the signed change in debt.
+  fuel_left: int = 0
+  waiting_host: int = -1
+  pc: int = 0
+  sp: int = 0
+  fp: int = 0
+  func: int = -1
+  // The run loop's `acc` (compile.lsc, `acc_slot`): a value one
+  // instruction made for the next, kept here when a call stops between
+  // the two.
+  acc: int64 = 0
+  // Every compiled function's code, one after another, in the order of
+  // their first calls (`call_entry`). Branch targets are from the
+  // function's entry. The run loop lets go of it while it compiles a
+  // function, so the append copies nothing.
+  code: List<int64> = []
+  // What each instance's functions compile against (`compileFunc`), by
+  // `FuncInst.link`.
+  links: List<Linking> = []
+  // What a call needs of each function, `call_stride` ints by address
+  // (`call_entry` and on), so a call reads ints and copies no `FuncInst`.
+  calls: List<int> = []
+
+  // A host function's address: a call to it returns `HostCall`, naming
+  // `module` and `name`.
+  fn hostFunc(mut self, func_type: FuncType, module: str, name: str) -> int:
+    id = now self.typeId(func_type)
+    now self.funcs.push(
+      FuncInst(type: func_type, instance: -1, host: true, module: module, name: name, type_id: id)
+    )
+    pushCallInfo(mut self, CallInfo(entry: -1, params: func_type.params.length(), memory: -1))
+    self.funcs.length() - 1
+
+  // The id of a function type's structure: one per distinct (params,
+  // results) in the store, found by its text, which costs the type's size
+  // once, when a module is linked, not at each call.
+  fn typeId(mut self, t: FuncType) -> int:
+    key = typeKey(t)
+    if found := self.type_keys.get(key): return found
+    id = self.type_keys.length()
+    // Taken out and put back, so the write changes the one map in place.
+    mut keys = self.type_keys
+    now self.type_keys = Map<str, int>()
+    now keys[key] = id
+    now self.type_keys = keys
+    id
+
+  fn addTable(mut self, table_type: TableType) -> int | LinkError:
+    size = table_type.limits.min
+    left = self.limits.table_elements.sub(self.table_elements_used, saturate)
+    if size < 0 or size > left: return LinkError(message: "table size is past the store's limit")
+    now self.table_elements_used = self.table_elements_used.add(size, saturate)
+    now self.tables.push(
+      TableInst(elem: table_type.elem, max: table_type.limits.max, refs: filledRefs(size))
+    )
+    self.tables.length() - 1
+
+  fn addMemory(mut self, limits: SizeLimits) -> int | LinkError:
+    pages = limits.min
+    left = self.limits.memory_pages.sub(self.memory_pages_used, saturate)
+    if pages < 0 or pages > left or pages > 32767:
+      return LinkError(message: "memory size is past the store's limit")
+    bytes = pages * 65536
+    if bytes > 2147483647: return LinkError(message: "memory size is past the store's limit")
+    now self.memory_pages_used = self.memory_pages_used.add(pages, saturate)
+    now self.memories.push(MemInst(max: limits.max, data: zeroPages(pages)))
+    self.memories.length() - 1
+
+  fn addGlobal(mut self, global_type: GlobalType, value: int64) -> int:
+    // Kept as a slot of its type, as `invoke` keeps args.
+    slot = (normalized([value], [global_type.value]).get(0)) ?: value
+    now self.globals.push(GlobalInst(type: global_type, value: slot))
+    self.globals.length() - 1
+
+  // The type of the function at `address`.
+  fn funcType(self, address: int) -> FuncType | null:
+    self.funcs.get(address)?.type
+
+  fn globalValue(self, address: int) -> int64 | null:
+    self.globals.get(address)?.value
+
+  // An export of `instance`, or null.
+  fn export(self, instance: int, name: str) -> Extern | null:
+    self.instances.get(instance)?.exports?.get(name)
+
+  // The bytes of the memory at `address`.
+  fn memoryBytes(self, address: int) -> Bytes | null:
+    self.memories.get(address)?.data
+
+// What a call needs of a function, as `Store.calls` keeps it.
+struct CallInfo:
+  // Where its code starts in `Store.code`, -1 for a host function, or
+  // `not_compiled` until its first call compiles it.
+  entry: int
+  params: int
+  extra_locals: int = 0
+  max_height: int = 0
+  // Its instance's memory, or -1.
+  memory: int
+  // Whether every local past the params starts at 0 (none is a
+  // reference, which starts null).
+  zero_locals: bool = true
+
+// The ints of `Store.calls` per function, and where each field is.
+const call_stride = 6
+const call_entry = 0
+const call_params = 1
+const call_extra_locals = 2
+const call_max_height = 3
+const call_memory = 4
+const call_zero_locals = 5
+
+// The `call_entry` of a module's function not compiled yet: its
+// `call_max_height` is 0 until `compileFunc` sets both.
+const not_compiled = -2
+
+fn pushCallInfo(mut s: Store, c: CallInfo):
+  now s.calls.push(c.entry)
+  now s.calls.push(c.params)
+  now s.calls.push(c.extra_locals)
+  now s.calls.push(c.max_height)
+  now s.calls.push(c.memory)
+  now s.calls.push(if c.zero_locals: 1 else: 0)
+
+// `count` null references.
+fn filledRefs(count: int) -> List<int64>:
+  mut refs: List<int64> = []
+  let i = 0
+  while i < count:
+    now refs.push(null_ref)
+    now i = i + 1
+  refs
+
+// An instance the embedder makes from what it holds in the store, such as
+// the host functions, tables, memories and globals it exports for modules
+// to import.
+pub fn hostInstance(mut store: Store, exports: Map<str, Extern>) -> int:
+  now store.instances.push(
+    Instance(
+      types: []
+      funcs: []
+      tables: []
+      memories: []
+      globals: []
+      elems: []
+      datas: []
+      exports: exports
+      start: null
+    )
+  )
+  store.instances.length() - 1
+
+// Writes `bytes` into the memory at `address` from offset `at`, as a host
+// function's answer does; false, and no change, when they don't fit.
+pub fn writeMemory(mut store: Store, address: int, at: int, bytes: Bytes) -> bool:
+  if address < 0 or address >= store.memories.length(): return false
+  mut memories = store.memories
+  now store.memories = []
+  mut data = takeMemory(mut memories, address)
+  ok = now data.setBytes(at, bytes)
+  putMemory(mut memories, address, data)
+  now store.memories = memories
+  ok
+
+// A function type's structure as text: its params, then its results, each
+// value type's byte, the key `Store.typeId` interns.
+fn typeKey(t: FuncType) -> str:
+  t.params.map(p => p.text()).join(",") + ">" + t.results.map(r => r.text()).join(",")

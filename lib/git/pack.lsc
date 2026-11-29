@@ -1,0 +1,780 @@
+// Pack files (`.pack`), versions 2 and 3: `PACK`, the version and the
+// number of objects, each a big-endian uint32; then each object's entry;
+// then the SHA-1 of everything before it. An entry's header packs its type
+// in bits 4 to 6 of its first byte and its length, before compression, in
+// the low four bits and in seven more bits from each byte that follows
+// while the top bit is set. Then come the zlib-compressed bytes: the
+// object, or for a delta (type 6, OFS_DELTA, or 7, REF_DELTA) the delta,
+// after where its base is: for OFS_DELTA a distance back to the base's
+// entry, for REF_DELTA the base's 20-byte id.
+
+import gzip
+import sha1
+
+// The entry types of a pack that are deltas: an OFS_DELTA names its base
+// by a distance back, a REF_DELTA by its id. Types 1 to 4 are objects,
+// as `kindOfCode` and `codeOfKind` give them; 0 and 5 are unused.
+pub const ofs_delta = 6
+pub const ref_delta = 7
+
+// The header and position of one entry of a pack.
+pub struct PackEntry:
+  // Where the entry starts.
+  offset: int
+  // Its type: 1 to 4, an object's (`kindOfCode`), or `ofs_delta` or
+  // `ref_delta`.
+  code: int
+  // The length of its bytes once inflated: the object's, or the delta's.
+  size: int
+  // Where its zlib data starts.
+  data_start: int
+  // Where an OFS_DELTA's base starts; null for any other entry.
+  base_offset: int | null
+  // A REF_DELTA's base's id; null for any other entry.
+  base_id: Bytes | null
+
+  // Whether the entry is a delta, OFS_DELTA or REF_DELTA.
+  fn isDelta(self) -> bool:
+    self.code == ofs_delta or self.code == ref_delta
+
+// The kind of an entry whose type is `code`, or null for a delta.
+pub fn kindOfCode(code: int) -> Kind | null:
+  if code == 1: return .commit
+  if code == 2: return .tree
+  if code == 3: return .blob
+  if code == 4: return .tag
+  null
+
+// The entry type of an object of `kind`.
+pub fn codeOfKind(kind: Kind) -> int in 1..4:
+  if kind:
+    | == .commit: 1
+    | == .tree: 2
+    | == .blob: 3
+    | == .tag: 4
+
+// The number of objects in `pack`, once its header and trailing SHA-1 are
+// checked.
+pub fn checkPack(pack: Bytes) -> int | ParseError:
+  n = pack.length()
+  if n < 32: return bad(message: "too short for a pack, which is at least 32 bytes", at: n)
+  if n > object_limit:
+    return bad(message: f'the pack is ${n} bytes, over the ${object_limit} lsc/git reads', at: 0)
+  if (pack.slice(0, 4) ?: Bytes()) != "PACK".bytes():
+    return bad(message: "not a pack: it does not start with `PACK`", at: 0)
+  version = int(pack.u32Be(4) ?: 0)
+  if version != 2 and version != 3:
+    return bad(message: f'the pack is version ${version}; only 2 and 3 are read', at: 4)
+  want = sha1.sha1(pack.slice(0, n - 20) ?: Bytes())
+  if (pack.slice(n - 20, n) ?: Bytes()) != want:
+    return bad(message: "the pack's SHA-1 does not match its bytes", at: n - 20)
+  int(pack.u32Be(8) ?: 0)
+
+// The header of the entry at `pack[offset]`.
+pub fn readEntry(pack: Bytes, offset: int) -> PackEntry | ParseError:
+  n = pack.length()
+  if offset < 12 or offset >= n:
+    return bad(message: f'no pack entry starts at ${offset}', at: offset.max(0))
+  let c = int(pack.get(offset) ?: 0)
+  code = c.shiftRight(4).bitAnd(7)
+  let size = c.bitAnd(15)
+  let shift = 4
+  let at = offset + 1
+  while c.bitAnd(0x80) != 0:
+    if at >= n: return bad(message: "a pack entry's header runs past the end", at: offset)
+    if shift > 56: return bad(message: "a pack entry's length is too large", at: offset)
+    now c = int(pack.get(at) ?: 0)
+    now size = size.bitOr(c.bitAnd(0x7f).shiftLeft(shift, wrap))
+    now shift = shift + 7
+    now at = at + 1
+  if code == 0 or code == 5:
+    return bad(message: f'a pack entry has the unused type ${code}', at: offset)
+  if code == ofs_delta:
+    if at >= n: return bad(message: "an OFS_DELTA's distance runs past the end", at: at)
+    let b = int(pack.get(at) ?: 0)
+    now at = at + 1
+    let distance = b.bitAnd(0x7f)
+    while b.bitAnd(0x80) != 0:
+      if at >= n: return bad(message: "an OFS_DELTA's distance runs past the end", at: at)
+      // The next step makes at least (distance + 1) * 128; past the
+      // entry's own offset it can only reach before the pack, so stop
+      // here, before the shift could overflow.
+      if distance >= offset.shiftRight(7):
+        return bad(
+          message: f'an OFS_DELTA at ${offset} reaches back before the first entry'
+          at: offset
+        )
+      now b = int(pack.get(at) ?: 0)
+      now at = at + 1
+      now distance = (distance + 1).shiftLeft(7, wrap).bitOr(b.bitAnd(0x7f))
+    base = offset.sub(distance, saturate)
+    if distance <= 0 or base < 12:
+      return bad(
+        message: f'an OFS_DELTA at ${offset} reaches back ${distance} bytes, before the first entry'
+        at: offset
+      )
+    return PackEntry(
+      offset: offset
+      code: code
+      size: size
+      data_start: at
+      base_offset: base
+      base_id: null
+    )
+  if code == ref_delta:
+    if n - at < 20: return bad(message: "a REF_DELTA's base id runs past the end", at: at)
+    id = pack.slice(at, at + 20) ?: Bytes()
+    return PackEntry(
+      offset: offset
+      code: code
+      size: size
+      data_start: at + 20
+      base_offset: null
+      base_id: id
+    )
+  PackEntry(
+    offset: offset
+    code: code
+    size: size
+    data_start: at
+    base_offset: null
+    base_id: null
+  )
+
+// The inflated bytes of an entry, which must be the length its header
+// says, and where the next entry starts.
+fn inflateEntry(pack: Bytes, e: PackEntry) -> gzip.Unzlibbed | ParseError | IoError:
+  z = gzip.unzlibAt(pack, e.data_start, e.size)!
+  if z.bytes.length() != e.size:
+    return bad(
+      message: f'the pack entry at ${e.offset} says ${e.size} bytes, but inflates to ${z.bytes.length()}'
+      at: e.data_start
+    )
+  z
+
+// A delta waiting to be resolved, with its base's bytes and type code.
+struct Pending:
+  m: int
+  base: Bytes
+  code: int
+
+// The deltas whose base is entry `m`, whose id is `id`.
+fn deltasOn(
+  first_child: List<int>
+  next_sibling: List<int>
+  ref_first: Map<str, int>
+  m: int
+  id: Bytes
+) -> List<int>:
+  mut out: List<int> = []
+  for start in [first_child.get(m) ?: -1, ref_first.get(id.hex()) ?: -1]:
+    let c = start
+    let steps = 0
+    while c >= 0 and steps <= next_sibling.length():
+      now out.push(c)
+      now c = next_sibling.get(c) ?: -1
+      now steps = steps + 1
+  out
+
+// The index of `pack`, made as `git index-pack` makes it: every entry read
+// and inflated, every delta resolved, and every object hashed, so that its
+// ids are the objects' own. No object, once resolved, may be over
+// `max_object_bytes`. A REF_DELTA whose base is not in the pack (a thin
+// pack) is an error. `encodeIndex(index.entries, index.pack_checksum, max_bytes)`
+// gives the `.idx` git writes for the pack.
+pub fn indexPack(pack: Bytes, max_object_bytes: int) -> PackIndex | ParseError | IoError:
+  walkPack(pack, max_object_bytes, false)!.index
+
+// What `walkPack` gives: the pack's index, for each entry in pack order
+// its id and its kind's code (1 to 4), and, when asked for, the objects
+// the pack's objects name (`Wants`).
+struct Walked:
+  index: PackIndex
+  ids: List<Bytes>
+  codes: List<int>
+  wants: Wants
+
+// An object that one of a pack's objects names: the type code it must
+// have, and the first object that named it (`by`) and how (`name`).
+struct Want:
+  code: int
+  by: Bytes
+  name: str
+
+// The objects a pack's objects name, each once, in the order first
+// named. Each must be in the pack, so more of them than the pack's
+// `count` objects is refused at once: at least one is missing. That
+// keeps this to at most `count` entries, however many links the objects
+// hold, as when thousands of deltas each make a large tree again.
+struct Wants:
+  count: int
+  by_id: Map<str, Want>
+  order: List<str>
+
+  // Takes the links of object `by`, from the entry at `pack[at]`. An id
+  // named as two kinds is refused, since one of them must be wrong.
+  fn add(mut self, links: List<Link>, by: Bytes, at: int) -> null | ParseError:
+    for link in links:
+      key = link.id.hex()
+      had = self.by_id.get(key)
+      if had is Want:
+        if had.code != link.code:
+          return bad(
+            message: f'${key} is named as a ${codeName(had.code)}, the ${had.name} of ${had.by.hex()}, and as a ${codeName(link.code)}, the ${link.name} of ${by.hex()}'
+            at: at
+          )
+        continue
+      if self.order.length() >= self.count:
+        return bad(
+          message: f'the objects of the pack name more than its ${self.count} objects, so not all are in it: ${key}, the ${link.name} of ${by.hex()}, is one too many'
+          at: at
+        )
+      // Each field is emptied before the write, as in `PackWriter.add`,
+      // so the write changes the one copy in place, not a copy of it.
+      mut by_id = self.by_id
+      now self.by_id = Map<str, Want>()
+      now by_id[key] = Want(code: link.code, by: by, name: link.name)
+      now self.by_id = by_id
+      mut order = self.order
+      now self.order = []
+      now order.push(key)
+      now self.order = order
+    null
+
+// `indexPack`'s walk, which, when `keep_wants` is true, also keeps each
+// object the pack's objects name, once, in `Wants`: the links are read
+// from each object's bytes as the walk resolves it, so taking them
+// inflates nothing beyond what indexing does.
+fn walkPack(pack: Bytes, max_object_bytes: int, keep_wants: bool) -> Walked | ParseError | IoError:
+  count = checkPack(pack)!
+  n = pack.length()
+  mut entries: List<PackEntry> = []
+  mut crcs: List<uint32> = []
+  mut ids: List<Bytes> = []
+  mut codes: List<int> = []
+  mut by_offset = Map<int, int>()
+  // The deltas on each entry, as lists linked through `next_sibling`:
+  // `first_child` for OFS_DELTAs, by the base's index, and `ref_first`
+  // for REF_DELTAs, by the base's id in hex.
+  mut first_child: List<int> = []
+  mut next_sibling: List<int> = []
+  mut ref_first = Map<str, int>()
+  mut wants = Wants(count: count, by_id: Map<str, Want>(), order: [])
+  let at = 12
+  let k = 0
+  while k < count:
+    if at >= n - 20:
+      return bad(message: f'the pack says ${count} objects, but ends after ${k}', at: at)
+    e = readEntry(pack, at)!
+    limit = if e.isDelta():
+      capped(max_object_bytes.mul(2, saturate).add(64, saturate))
+    else:
+      capped(max_object_bytes)
+    if e.size > limit:
+      return bad(
+        message: f'the pack entry at ${at} is ${e.size} bytes, over the limit of ${limit}'
+        at: at
+      )
+    z = inflateEntry(pack, e)!
+    now crcs.push(gzip.crc32(pack.slice(at, z.end) ?: Bytes()))
+    now by_offset[at] = k
+    now first_child.push(-1)
+    kind = kindOfCode(e.code)
+    if kind is Kind:
+      id = objectId(kind, z.bytes)
+      now ids.push(id)
+      now codes.push(e.code)
+      now next_sibling.push(-1)
+      if keep_wants:
+        added = now wants.add(linksAt(e.code, z.bytes, id, at)!, id, at)
+        if added is ParseError: return added
+    else:
+      now ids.push(Bytes())
+      now codes.push(0)
+      base_offset = e.base_offset
+      base_id = e.base_id
+      if base_offset is int:
+        b = (
+          by_offset.get(base_offset)
+          ?: return bad(
+            message: f'the OFS_DELTA at ${at} names a base at ${base_offset}, where no entry starts'
+            at: at
+          )
+        )
+        now next_sibling.push(first_child.get(b) ?: -1)
+        if b >= 0 and b < first_child.length(): now first_child[b] = k
+      elif base_id is Bytes:
+        key = base_id.hex()
+        now next_sibling.push(ref_first.get(key) ?: -1)
+        now ref_first[key] = k
+    now entries.push(e)
+    now at = z.end
+    now k = k + 1
+  if at != n - 20:
+    return bad(message: "bytes follow the pack's last entry, before its SHA-1", at: at)
+  // Resolve the deltas as git does: from each entry that is no delta,
+  // depth first down the deltas on it, so each base and each delta is
+  // inflated once more and only one chain's bytes are held at a time. A
+  // REF_DELTA waits under its base's id, so its base may come later in
+  // the pack, or be a delta itself.
+  let left = 0
+  for c in codes:
+    if c == 0: now left = left + 1
+  mut stack: List<Pending> = []
+  let r = 0
+  while r < count:
+    // Only an entry that is no delta starts a walk: `codes` also gives
+    // resolved deltas their base's code, and they were walked already.
+    root_code = codes.get(r) ?: 0
+    root_id = ids.get(r) ?: Bytes()
+    if not (entries.get(r)?.isDelta() ?: true) and root_code != 0:
+      on_root = deltasOn(first_child, next_sibling, ref_first, r, root_id)
+      if on_root.length() > 0:
+        root = entries.get(r) ?: return bad(message: "a pack entry is missing", at: 0)
+        root_data = inflateEntry(pack, root)!.bytes
+        for d in on_root:
+          now stack.push(Pending(m: d, base: root_data, code: root_code))
+        while true:
+          p = now stack.pop() ?: break
+          e = entries.get(p.m) ?: return bad(message: "a pack entry is missing", at: 0)
+          if (codes.get(p.m) ?: 1) != 0:
+            return bad(message: "a pack's delta is reached twice", at: e.offset)
+          delta = inflateEntry(pack, e)!.bytes
+          data = applyDelta(p.base, delta, max_object_bytes)!
+          kind = (
+            kindOfCode(p.code)
+            ?: return bad(message: "a delta's base has no kind", at: e.offset)
+          )
+          id = objectId(kind, data)
+          m = p.m
+          if m >= 0 and m < ids.length() and m < codes.length():
+            now ids[m] = id
+            now codes[m] = p.code
+          if keep_wants:
+            added = now wants.add(linksAt(p.code, data, id, e.offset)!, id, e.offset)
+            if added is ParseError: return added
+          now left = left.sub(1, saturate)
+          for d in deltasOn(first_child, next_sibling, ref_first, p.m, id):
+            now stack.push(Pending(m: d, base: data, code: p.code))
+    now r = r + 1
+  if left > 0:
+    return bad(
+      message: f'${left} deltas name bases that are not in the pack (a thin pack) or form a cycle'
+      at: 12
+    )
+  mut out: List<IndexEntry> = []
+  let q = 0
+  while q < count:
+    now out.push(
+      IndexEntry(
+        id: ids.get(q) ?: Bytes()
+        offset: entries.get(q)?.offset ?: 0
+        crc: crcs.get(q) ?: uint32(0)
+      )
+    )
+    now q = q + 1
+  sorted = out.sortedWith((a, b) => compareBytes(a.id, b.id))
+  now r = 1
+  while r < sorted.length():
+    if (sorted.get(r)?.id ?: Bytes()) == (sorted.get(r - 1)?.id ?: Bytes()):
+      return bad(
+        message: f'the pack holds object ${(sorted.get(r)?.id ?: Bytes()).hex()} twice'
+        at: 12
+      )
+    now r = r + 1
+  Walked(
+    index: PackIndex(entries: sorted, pack_checksum: pack.slice(n - 20, n) ?: Bytes())
+    ids: ids
+    codes: codes
+    wants: wants
+  )
+
+// One object that another names: its id, the type code it must have (1
+// to 4), and how the other names it (`tree`, `parent 2`, `entry <name>`,
+// `object`).
+struct Link:
+  id: Bytes
+  code: int
+  name: str
+
+// The objects that object `id`, of type `code`, with bytes `data`, from
+// the entry at `pack[at]`, names: a commit its tree and parents, a tree
+// its entries but gitlinks (mode 160000, a submodule's commit, which git
+// does not look for either), a tag its object. A blob names none.
+fn linksAt(code: int, data: Bytes, id: Bytes, at: int) -> List<Link> | ParseError:
+  mut out: List<Link> = []
+  if code == 1:
+    c = parseCommit(data)
+    if c is ParseError: return bad(message: f'the commit ${id.hex()}: ${c.message}', at: at)
+    if c is Commit:
+      now out.push(Link(id: idFromHex(c.tree())!, code: 2, name: "tree"))
+      let i = 0
+      for p in c.parents():
+        now i = i + 1
+        now out.push(Link(id: idFromHex(p)!, code: 1, name: f'parent ${i}'))
+  elif code == 2:
+    t = parseTree(data)
+    if t is ParseError: return bad(message: f'the tree ${id.hex()}: ${t.message}', at: at)
+    if t is List<TreeEntry>:
+      for e in t:
+        kind = e.names() ?: continue
+        now out.push(Link(id: e.id, code: codeOfKind(kind), name: f'entry ${shown(e.name)}'))
+  elif code == 4:
+    g = parseTag(data)
+    if g is ParseError: return bad(message: f'the tag ${id.hex()}: ${g.message}', at: at)
+    if g is Tag:
+      kind = (
+        kindNamed(g.kindName())
+        ?: return bad(
+          message: f'the tag ${id.hex()} names a kind git has not, ${shown(g.kindName().bytes())}'
+          at: at
+        )
+      )
+      now out.push(Link(id: idFromHex(g.object())!, code: codeOfKind(kind), name: "object"))
+  out
+
+// Bytes from a pack, as a message shows them: in backticks, at most the
+// first 40 bytes, each byte outside printable ASCII (and a backtick or
+// backslash) as `\xNN`, then `...` if there were more. So a hostile name
+// can put no newline, terminal escape or megabytes into a message.
+fn shown(b: Bytes) -> str:
+  mut out = Bytes.withCapacity(48)
+  now out.push(uint8(0x60))
+  let i = 0
+  while i < b.length() and i < 40:
+    c = b[i]
+    if c >= 0x20 and c < 0x7f and c != 0x60 and c != 0x5c:
+      now out.push(c)
+    else:
+      mut one = Bytes()
+      now one.push(c)
+      now out.append("\\x".bytes())
+      now out.append(one.hex().bytes())
+    now i = i + 1
+  now out.push(uint8(0x60))
+  if b.length() > 40: now out.append("...".bytes())
+  out.textLossy()
+
+// The name of the kind whose type code is `code`.
+fn codeName(code: int) -> str:
+  kind = kindOfCode(code)
+  if kind is Kind: return kindName(kind)
+  "delta"
+
+// Checks that `pack` is whole, as `git index-pack --strict` checks a pack
+// it takes in: every object any of its objects names is in it, of the
+// kind the naming object says (a commit names its tree and parents, a
+// tree its entries, a tag its object), and so is each of `tips`. So
+// everything reachable from the tips is in the pack. Gives the pack's
+// index, as `indexPack` does, from the same pass: the links come from
+// the objects as indexing resolves them, with no inflating beyond what
+// indexing does (which inflates a delta's base and delta again as it
+// resolves it). A missing object, or one of the wrong kind, is a
+// `ParseError` naming it and the object that named it. Every commit,
+// tree and tag in the pack must parse, as git requires; one that does
+// not, or a tag of a kind git has not, is a `ParseError` naming it. A
+// tree entry's kind is read from its mode as git reads it (`TreeEntry.names`).
+//
+// Memory: besides the index, it keeps each object named once, at most
+// as many as the pack holds (`Wants`), however many links the objects
+// hold.
+pub fn checkConnected(
+  pack: Bytes
+  tips: List<Bytes>
+  max_object_bytes: int
+) -> PackIndex | ParseError | IoError:
+  w = walkPack(pack, max_object_bytes, true)!
+  mut at_of = Map<str, int>()
+  let m = 0
+  while m < w.ids.length():
+    now at_of[(w.ids.get(m) ?: Bytes()).hex()] = m
+    now m = m + 1
+  for tip in tips:
+    if at_of.get(tip.hex()) == null:
+      return bad(message: f'the tip ${tip.hex()} is not in the pack', at: 0)
+  for key in w.wants.order:
+    want = w.wants.by_id.get(key) ?: continue
+    q = (
+      at_of.get(key)
+      ?: return bad(
+        message: f'${key}, the ${want.name} of ${want.by.hex()}, is not in the pack'
+        at: 0
+      )
+    )
+    have = w.codes.get(q) ?: 0
+    if have != want.code:
+      return bad(
+        message: f'${key}, the ${want.name} of ${want.by.hex()}, is a ${codeName(have)}, not a ${codeName(want.code)}'
+        at: 0
+      )
+  w.index
+
+// Checks that every object of `pack` hashes to the id `index` gives it, at
+// the offset and with the CRC-32 it gives, and that the index names the
+// pack's checksum and every object in it, as `git verify-pack` does.
+pub fn verifyPack(
+  pack: Bytes
+  index: PackIndex
+  max_object_bytes: int
+) -> null | ParseError | IoError:
+  made = indexPack(pack, max_object_bytes)!
+  if made.pack_checksum != index.pack_checksum:
+    return bad(message: "the index is for another pack: its pack SHA-1 differs", at: 0)
+  if made.entries.length() != index.entries.length():
+    return bad(
+      message: f'the pack holds ${made.entries.length()} objects, but the index lists ${index.entries.length()}'
+      at: 0
+    )
+  let i = 0
+  while i < made.entries.length():
+    a = made.entries.get(i) ?: return null
+    b = index.entries.get(i) ?: return null
+    if a.id != b.id:
+      return bad(
+        message: f'the index lists ${b.id.hex()}, but the pack\'s objects hash to ${a.id.hex()}'
+        at: 0
+      )
+    if a.offset != b.offset:
+      return bad(
+        message: f'the index puts ${a.id.hex()} at ${b.offset}, but it is at ${a.offset}'
+        at: 0
+      )
+    if a.crc != b.crc:
+      return bad(
+        message: f'the index\'s CRC-32 of ${a.id.hex()} does not match its entry'
+        at: a.offset
+      )
+    now i = i + 1
+  null
+
+// The object whose entry starts at `pack[offset]`, its deltas applied; a
+// REF_DELTA's base is found through `index`. The object, and each base on
+// the way, may be at most `max_bytes` long.
+pub fn objectAt(
+  pack: Bytes
+  index: PackIndex
+  offset: int
+  max_bytes: int
+) -> Object | ParseError | IoError:
+  mut chain: List<PackEntry> = []
+  let at = offset
+  let base = Bytes()
+  let base_code = 0
+  while true:
+    if chain.length() > 10000:
+      return bad(message: "a chain of deltas is over 10,000 long, or a cycle", at: offset)
+    e = readEntry(pack, at)!
+    if not e.isDelta():
+      if e.size > capped(max_bytes):
+        return bad(
+          message: f'the object at ${at} is ${e.size} bytes, over the limit of ${capped(max_bytes)}'
+          at: at
+        )
+      now base = inflateEntry(pack, e)!.bytes
+      now base_code = e.code
+      break
+    if e.size > capped(max_bytes.mul(2, saturate).add(64, saturate)):
+      return bad(message: f'the delta at ${at} is ${e.size} bytes, over the limit', at: at)
+    now chain.push(e)
+    base_offset = e.base_offset
+    base_id = e.base_id
+    if base_offset is int:
+      now at = base_offset
+    elif base_id is Bytes:
+      now at = (
+        index.find(base_id)
+        ?: return bad(
+          message: f'the REF_DELTA at ${e.offset} names ${base_id.hex()}, which the index does not list'
+          at: e.offset
+        )
+      )
+    else:
+      return bad(message: "a delta names no base", at: e.offset)
+  kind = kindOfCode(base_code) ?: return bad(message: "a delta's base has no kind", at: offset)
+  let data = base
+  let c = chain.length() - 1
+  while c >= 0:
+    e = chain.get(c) ?: return bad(message: "a delta is missing", at: offset)
+    delta = inflateEntry(pack, e)!.bytes
+    now data = applyDelta(data, delta, max_bytes)!
+    now c = c - 1
+  Object(kind: kind, data: data)
+
+// The object `id`, from `pack` through `index`, or null when the pack has
+// none.
+pub fn findObject(
+  pack: Bytes
+  index: PackIndex
+  id: Bytes
+  max_bytes: int
+) -> Object | null | ParseError | IoError:
+  offset = index.find(id) ?: return null
+  objectAt(pack, index, offset, max_bytes)!
+
+// An entry's header: its type and its inflated length.
+pub fn entryHeader(code: int in 1..7, size: int) -> Bytes:
+  mut out = Bytes.withCapacity(10)
+  let s = size.max(0)
+  let c = code.shiftLeft(4, wrap).bitOr(s.bitAnd(15))
+  now s = s.shiftRight(4)
+  while s > 0:
+    now out.push(c.bitOr(0x80).to(uint8, wrap))
+    now c = s.bitAnd(0x7f)
+    now s = s.shiftRight(7)
+  now out.push(c.to(uint8, wrap))
+  out
+
+// A pack written by `encodePack`, and its index.
+pub struct WrittenPack:
+  pack: Bytes
+  index: PackIndex
+
+// A version 2 pack of `objects`, each stored whole (no deltas), its zlib
+// data at `level`, in the order given, an object given twice written once.
+// `git index-pack` and `git fsck` take it; its bytes are not git's, which
+// depend on git's choice of deltas. A pack of more than `max_bytes` bytes
+// (kept to `object_limit`) is a `TooLargeError`, given as the entry that
+// passes it is compressed (`gzip.zlibWithin`), not after, and so is an
+// entry whose zlib data would pass `gzip.zlib_limit`.
+pub fn encodePack(
+  objects: List<Object>
+  level: int in 0..9
+  max_bytes: int
+) -> WrittenPack | IoError:
+  limit = capped(max_bytes)
+  mut seen = Map<str, bool>()
+  mut ids: List<Bytes> = []
+  mut kept: List<Object> = []
+  for o in objects:
+    // An object over `object_limit` could be written, but no reader here
+    // would take it back.
+    if o.data.length() > object_limit:
+      return tooLarge("an object's data", o.data.length(), object_limit)
+    id = objectId(o.kind, o.data)
+    key = id.hex()
+    if not seen.has(key):
+      now seen[key] = true
+      now ids.push(id)
+      now kept.push(o)
+  mut out = Bytes.withCapacity(4096)
+  now out.append("PACK".bytes())
+  now out.pushU32Be(uint32(2))
+  now out.pushU32Be(kept.length().to(uint32, saturate))
+  mut entries: List<IndexEntry> = []
+  let i = 0
+  while i < kept.length():
+    o = kept[i]
+    start = out.length()
+    mut entry = entryHeader(codeOfKind(o.kind), o.data.length())
+    // What the zlib data may take: the pack's limit, less the pack so
+    // far, this header and the trailing SHA-1.
+    room = limit.sub(start, saturate).sub(entry.length(), saturate).sub(20, saturate)
+    // `zlibWithin` keeps `room` to `gzip.zlib_limit`; past that, the
+    // error names the limit that cut it.
+    over = (
+      if room > gzip.zlib_limit:
+        tooLargeBy(f'entry ${i}\'s zlib data', gzip.zlib_limit)
+      else:
+        tooLargeBy(f'the pack, at entry ${i},', limit)
+    )
+    z = gzip.zlibWithin(o.data, level, room) catch over
+    now entry.append(z!)
+    now out.append(entry)
+    now entries.push(IndexEntry(id: ids.get(i) ?: Bytes(), offset: start, crc: gzip.crc32(entry)))
+    now i = i + 1
+  total = out.length().add(20, saturate)
+  if total > limit: return tooLarge("the pack", total, limit)
+  checksum = sha1.sha1(out)
+  now out.append(checksum)
+  sorted = entries.sortedWith((a, b) => compareBytes(a.id, b.id))
+  WrittenPack(pack: out, index: PackIndex(entries: sorted, pack_checksum: checksum))
+
+// A version 2 pack written a piece at a time, for one too large to hold
+// whole, such as a repository's whole history: `packWriter(count)` gives
+// the writer, whose `header()` is the pack's first 12 bytes; each
+// `w.add(o, level)` gives the bytes of one entry, stored whole as
+// `encodePack` stores it; and `w.finish()` gives the trailing SHA-1 and
+// the pack's index. The caller writes the pieces in order wherever it
+// likes (a file, a socket), so the writer holds only the index entries,
+// never the pack. The pack has no size limit; each object's data is kept
+// to `object_limit`, and its zlib data to `gzip.zlib_limit`.
+//
+// `count` is the number of objects the header promises, so the caller
+// knows them, or at least how many, before it starts. An `add` past
+// `count`, an object added twice (git's `index-pack` refuses a pack that
+// holds one twice), and a `finish` short of `count` are an `InvalidError`.
+pub struct PackWriter:
+  count: int
+  // The bytes given so far, and so where the next entry starts.
+  offset: int
+  hash: sha1.Sha1
+  entries: List<IndexEntry>
+  seen: Map<str, bool>
+
+  // The pack's first 12 bytes: `PACK`, version 2 and `count`.
+  fn header(self) -> Bytes:
+    mut out = Bytes.withCapacity(12)
+    now out.append("PACK".bytes())
+    now out.pushU32Be(uint32(2))
+    now out.pushU32Be(self.count.to(uint32, saturate))
+    out
+
+  // The bytes of `o`'s entry, its zlib data at `level`.
+  fn add(mut self, o: Object, level: int in 0..9) -> Bytes | IoError:
+    n = self.entries.length()
+    if n >= self.count:
+      return InvalidError(message: f'the pack holds ${self.count} objects, all added')
+    if o.data.length() > object_limit:
+      return tooLarge("an object's data", o.data.length(), object_limit)
+    id = objectId(o.kind, o.data)
+    key = id.hex()
+    if self.seen.has(key): return InvalidError(message: f'object ${key} is in the pack already')
+    mut entry = entryHeader(codeOfKind(o.kind), o.data.length())
+    z = (
+      gzip.zlibWithin(o.data, level, gzip.zlib_limit)
+      catch tooLargeBy(f'entry ${n}\'s zlib data', gzip.zlib_limit)
+    )
+    now entry.append(z!)
+    mut seen = self.seen
+    now self.seen = Map<str, bool>()
+    now seen[key] = true
+    now self.seen = seen
+    mut entries = self.entries
+    now self.entries = []
+    now entries.push(IndexEntry(id: id, offset: self.offset, crc: gzip.crc32(entry)))
+    now self.entries = entries
+    now self.hash.add(entry)
+    now self.offset = self.offset.add(entry.length(), saturate)
+    entry
+
+  // The pack's last 20 bytes, its SHA-1, and its index, once every object
+  // is added.
+  fn finish(self) -> WrittenTail | IoError:
+    n = self.entries.length()
+    if n < self.count:
+      return InvalidError(message: f'the pack holds ${self.count} objects, ${n} added')
+    checksum = self.hash.digest()
+    sorted = self.entries.sortedWith((a, b) => compareBytes(a.id, b.id))
+    WrittenTail(checksum: checksum, index: PackIndex(entries: sorted, pack_checksum: checksum))
+
+// What `PackWriter.finish` gives: the pack's trailing SHA-1, and its index.
+pub struct WrittenTail:
+  checksum: Bytes
+  index: PackIndex
+
+// A `PackWriter` of a pack of `count` objects, from 0 to 4294967295 (the
+// most its header can say).
+pub fn packWriter(count: int) -> PackWriter | IoError:
+  if count < 0 or count > 4294967295:
+    return InvalidError(message: f'a pack holds from 0 to 4294967295 objects, not ${count}')
+  mut w = PackWriter(
+    count: count
+    offset: 0
+    hash: sha1.sha1Start()
+    entries: []
+    seen: Map<str, bool>()
+  )
+  h = w.header()
+  now w.hash.add(h)
+  now w.offset = h.length()
+  w

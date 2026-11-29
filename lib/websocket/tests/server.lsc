@@ -1,0 +1,199 @@
+// The server that the client cases talk to, made of lsc/http's server
+// side: one connection at a time, each answered by its request's target.
+// It notes what it reads, so a case can check what the client sent.
+
+import http
+
+// What the server noted on a connection, and whether it was the last.
+struct Served:
+  quit: bool
+  lines: List<str>
+
+// The connections on `l` in turn, until a request for /quit: the lines
+// the server noted, in order.
+fn serve(l: Listener) -> List<str> | IoError:
+  mut lines: List<str> = []
+  while true:
+    c <= l.accept(timeout_ms: 60000)
+    served <= connection(c!)
+    for line in served.lines:
+      now lines.push(line)
+    if served.quit: return lines
+  lines
+
+fn noted(quit: bool, lines: List<str>) -> Served:
+  Served(quit: quit, lines: lines)
+
+// Reads one request, and answers it by its target:
+// 1. /quit: 200, and the server stops.
+// 2. /status: 404. /bad-accept: a 101 with another key's accept value.
+// 3. /hang: no answer; it reads until the client hangs up.
+// 4. Any other: the WebSocket handshake, choosing "chat" if the client
+//    offers it, then the frames of `opening`, then `echo`; /eof closes
+//    with no frame at all.
+fn connection(conn: Stream) -> Served:
+  let c = conn
+  got <= http.readRequest(c, noBytes(), http.requestLimits())
+  if got is null:
+    now c.close()
+    return noted(false, ["closed before a request"])
+  if got is IoError:
+    now c.close()
+    return noted(false, ["read: " + got.message])
+  if got is http.RequestError:
+    now c.close()
+    return noted(false, [f'refused ${got.status}: ${got.message}'])
+  target = got.head.target
+  mut lines = ["request " + target]
+  if target == "/quit" or target == "/status":
+    status = if target == "/quit": 200 else: 404
+    reason = if target == "/quit": "OK" else: "Not Found"
+    text = [http.Header(name: "Content-Type", value: "text/plain")]
+    answer = http.encodeResponse(status, reason, text, (target + "\n").bytes())
+    if answer is Bytes:
+      _ <= c.write(answer, timeout_ms: 10000)
+    else:
+      now lines.push("refused to encode: " + answer.message)
+    now c.close()
+    return noted(target == "/quit", lines)
+  if target == "/hang":
+    now lines.push(drain(c).await)
+    now c.close()
+    return noted(false, lines)
+  if target == "/bad-accept":
+    upgrade = [
+      http.Header(name: "Upgrade", value: "websocket")
+      http.Header(name: "Connection", value: "Upgrade")
+      http.Header(name: "Sec-WebSocket-Accept", value: http.webSocketAccept("not the client's key"))
+    ]
+    answer = http.encodeResponse(101, "Switching Protocols", upgrade, null)
+    if answer is Bytes:
+      _ <= c.write(answer, timeout_ms: 10000)
+    else:
+      now lines.push("refused to encode: " + answer.message)
+    now c.close()
+    return noted(false, lines)
+  upgrade = http.webSocketUpgrade(got.head)
+  if upgrade is http.RequestError:
+    _ <= c.write(http.encodeRefusal(upgrade), timeout_ms: 10000)
+    now c.close()
+    now lines.push(f'refused ${upgrade.status}: ${upgrade.message}')
+    return noted(false, lines)
+  let protocol: str | null = null
+  for offered in upgrade.protocols:
+    if offered == "chat": now protocol = offered
+  now lines.push("protocol " + (protocol ?: "-"))
+  answer = http.webSocketResponse(upgrade, protocol)
+  // A refused handshake is noted, and no echo loop starts without one.
+  if answer is http.HttpError:
+    now c.close()
+    now lines.push("refused to encode the handshake: " + answer.message)
+    return noted(false, lines)
+  _ <= c.write(answer + opening(target), timeout_ms: 10000)
+  if target != "/eof":
+    for line in echo(c, got.rest, target).await:
+      now lines.push(line)
+  now c.close()
+  noted(false, lines)
+
+// The bytes a target's server sends right after its 101.
+fn opening(target: str) -> Bytes:
+  if target == "/fragments":
+    // A text in three frames, with a ping between the first two.
+    return (
+      unmaskedFrame(1, "Hel".bytes())
+      + unmaskedFrame(137, "p".bytes())
+      + unmaskedFrame(0, "l".bytes())
+      + unmaskedFrame(128, "o".bytes())
+    )
+  if target == "/close":
+    closing = http.webSocketClose(1001, "going away")
+    if closing is Bytes: return closing
+  if target == "/big": return http.webSocketBinary(Bytes(size: 2000, fill: 98))
+  // RFC 6455 section 5.7's masked text, which only a client may send.
+  if target == "/masked":
+    return Bytes.fromHex("818537fa213d7f9f4d5158") ?: noBytes()
+  // The first 3 of the 6 bytes of a text, "late": the rest follows the
+  // client's first message.
+  if target == "/stall":
+    return stalled().slice(0, 3) ?: noBytes()
+  noBytes()
+
+fn stalled() -> Bytes:
+  http.webSocketText("late")
+
+// A frame of a server's: `first` is its first byte, FIN and opcode.
+fn unmaskedFrame(first: int, payload: Bytes) -> Bytes:
+  mut out = Bytes.withCapacity(payload.length().add(2, saturate))
+  now out.push(first.to(uint8, wrap))
+  now out.push(payload.length().to(uint8, wrap))
+  now out.append(payload)
+  out
+
+// Reads until the client hangs up.
+fn drain(c: Stream) -> str:
+  "hang: " + drained(c).await
+
+// Reads until the client hangs up: what came first, if anything.
+fn drained(c: Stream) -> str:
+  let got = noBytes()
+  while true:
+    chunk <= c.read(max: 65536, timeout_ms: 10000)
+    if chunk is IoError: return chunk.message
+    if chunk is null:
+      if got.length() > 0: return f'${got.length()} bytes, then the client closed'
+      return "the client closed"
+    now got = got + chunk
+  "the client closed"
+
+fn closingFrames() -> Bytes:
+  ping = http.webSocketPing("p".bytes())
+  if ping is Bytes: return ping + http.webSocketText("late")
+  noBytes()
+
+// The client's frames from `start` on, each noted: a text or a binary
+// echoed (on /stall, the first text sends the rest of the stalled frame
+// instead), a ping answered, and a close or a fault answered, after which
+// the connection ends.
+fn echo(c: Stream, start: Bytes, target: str) -> List<str>:
+  mut lines: List<str> = []
+  mut reader = http.webSocketReader()
+  let stalling = target == "/stall"
+  let data = start
+  while true:
+    events = now reader.feed(data)
+    for e in events:
+      now lines.push(shownEvent(e))
+      let reply = noBytes()
+      if e.kind == "text" and stalling:
+        now reply = stalled().slice(3, stalled().length()) ?: noBytes()
+        now stalling = false
+      elif e.kind == "text":
+        now reply = http.webSocketText(e.text)
+      elif e.kind == "binary":
+        now reply = http.webSocketBinary(e.data)
+      elif e.kind == "ping":
+        pong = http.webSocketPong(e.data)
+        if pong is Bytes: now reply = pong
+      elif e.kind == "close" or e.kind == "fault":
+        // On /close-ping, a ping and a text come before the answer: the
+        // client drops both, and sends nothing more.
+        if target == "/close-ping":
+          _ <= c.write(closingFrames(), timeout_ms: 10000)
+        _ <= c.write(http.webSocketCloseReply(e), timeout_ms: 10000)
+        if target == "/close-ping": now lines.push("after the close: " + drained(c).await)
+        return lines
+      if reply.length() > 0:
+        wrote <= c.write(reply, timeout_ms: 10000)
+        if wrote is IoError:
+          now lines.push("write: " + wrote.message)
+          return lines
+    chunk <= c.read(max: 65536, timeout_ms: 10000)
+    if chunk is IoError:
+      now lines.push("read: " + chunk.message)
+      return lines
+    if chunk is null:
+      now lines.push("the client closed")
+      return lines
+    now data = chunk
+  lines

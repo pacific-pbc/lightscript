@@ -1,0 +1,328 @@
+// The program of tests/l8_tls_handshake.rs's test of the client's wipes
+// (docs/l8-tls.md, "Risks", item 11; the certificates and crypto audit's
+// issue 1): lib/tls_client's own files, `pub` dropped, with ../handshake's
+// stubbed hooks, trace and test server, and this file. It runs RFC
+// 8448's connection over a Unix socket, the trace's server in a task, and
+// stops eleven times, each time printing a line and waiting for one on
+// stdin, while the test reads the process's memory for the trace's
+// secrets and for the P-256 key the first client draws as `connect`
+// does:
+//
+// 0. `drawn <hex>`: the key is drawn, and in memory once (`wipeClient`);
+// 1. `connected`: the handshake is done, so its traffic keys and the
+//    X25519 and P-256 private keys are wiped, and the application keys
+//    are in use;
+// 2. `closed`: `close` has wiped the application keys too;
+// 3. `failed`: a second connect, whose server sends its ServerHello and
+//    closes, has given the `Stream`'s `IoError` after the client made its
+//    handshake keys, and has wiped them and the private key (docs/l8-tls.md,
+//    "Integration", decision 20).
+//
+// Then three more connects that end early, each on the trace's offer with
+// RFC 5903's P-256 key:
+//
+// 4. `hello unsent`: the client's Stream is closed before the connect, so
+//    the ClientHello's write fails, and the client has wiped its private
+//    keys (`connectWith`'s first `wipeAbandoned`);
+// 5. `read failed`: the server sends its ServerHello and then nothing, and
+//    the connect's read times out (the configuration's `withTimeout`), so
+//    the client has wiped the handshake keys it made and its private keys;
+// 6. `stopped`: the same server, and a connect that `within` stops while
+//    it waits for the server's next record, as lsc/https stops one: the
+//    stopped task runs none of the client's wipes, so the program zeroes
+//    what the connect held in its `Keys` (`wipeKeys`), as lsc/https does.
+//
+// Then two connects to servers with no X25519, which answer on
+// secp256r1, so the client runs `crypto.p256Ecdh`:
+//
+// 7. `p256 drawn <hex>`: a third client's P-256 key, drawn as `connect`
+//    draws it, in memory once;
+// 8. `p256 connected`: the handshake on secp256r1 is done, so its X25519
+//    and P-256 private keys are wiped;
+// 9. `p256 closed`: closed, the keys still wiped;
+// 10. `p256 refused`: a fourth connect, whose server's secp256r1 key share
+//     is (0, 0), off the curve, has given illegal_parameter and has wiped
+//     both private keys.
+//
+// Each client connects through `connectWiping`, as `connect` does, and
+// holds its offer through its stops, so the offer's private key is in a
+// live buffer when the test reads the memory: zeroed, or found if the
+// zeroing was skipped (one that zeroes a copy is "Risks", item 11.6, in
+// docs/l8-tls.md). The first client once dropped an offer that
+// nothing zeroed, and the test found its key in the freed buffer
+// whenever no allocation had reused it yet: 75 of 1,400 runs on a
+// loaded build host.
+
+import tls.{TlsError}
+
+// The trace's server: its handshake, then whatever the client sends, its
+// close_notify, until the client ends the connection.
+fn quietServer(conn: Stream) -> null | TestFailure:
+  let c = conn
+  await traceHandshake(c)!
+  result <= quiet(c)
+  result
+
+// Whatever the client sends, until it ends the connection.
+fn quiet(conn: Stream) -> null | TestFailure:
+  let reads = 0
+  while reads < 1000:
+    got <= conn.read(max: 4096, timeout_ms: 60000)
+    if got is IoError or got is null: return null
+    now reads = reads + 1
+  null
+
+// One record from the client: its header, then its fragment.
+fn clientRecord(conn: Stream) -> Bytes | TestFailure:
+  head <= readExactly(conn, 5)!
+  body <= readExactly(conn, int(head.u16Be(3) ?: uint16(0)))!
+  head + body
+
+// A server with no X25519: `serverFlightTo`'s flight on secp256r1, to the
+// client's second key share, then whatever the client sends, until it
+// ends the connection.
+fn p256Server(conn: Stream) -> null | TestFailure:
+  let c = conn
+  record <= clientRecord(c)!
+  hello = record.slice(5, record.length()) ?: noBytes()
+  peer = peerOf(hello, 23)!
+  flight = serverFlightTo(
+    hello
+    peer.public_key
+    peer.session_id
+    Answer(...answer(4865, 2052), p256: true)
+  )!
+  await send(c, flight.records)!
+  result <= quiet(c)
+  result
+
+// A server with no X25519 whose ServerHello's secp256r1 key share is
+// (0, 0), off the curve; it reads the client's alert, then ends the
+// connection.
+fn badPointServer(conn: Stream) -> null | TestFailure:
+  let c = conn
+  record <= clientRecord(c)!
+  hello = record.slice(5, record.length()) ?: noBytes()
+  peer = peerOf(hello, 23)!
+  share = hexBytes("0017004104") + filled(0, 64)
+  exts = ext(43, hexBytes("0304")) + ext(51, share)
+  await send(c, rawRecord(22, serverHelloOf(771, filled(90, 32), peer.session_id, 4865, exts)))!
+  _ <= clientRecord(c)!
+  now c.close()
+  null
+
+// The trace's server for a connect that fails: the ServerHello's record
+// alone, then the end of the connection, so the client has its handshake
+// keys when its read finds the close (stream.lsc, `connectWith`).
+fn closingServer(conn: Stream) -> null | TestFailure:
+  let c = conn
+  await expectFrom(c, traceClientHelloRecord(), "ClientHello record")!
+  await send(c, hexBytes(traceServerHelloRecord()))!
+  now c.close()
+  null
+
+// The trace's server for a connect that waits: the ServerHello's record
+// alone, then whatever the client sends, until it ends the connection, so
+// the client has its handshake keys while it waits for the server's next
+// record.
+fn silentServer(conn: Stream) -> null | TestFailure:
+  let c = conn
+  await expectFrom(c, traceClientHelloRecord(), "ClientHello record")!
+  await send(c, hexBytes(traceServerHelloRecord()))!
+  result <= quiet(c)
+  result
+
+// Prints `line`, then waits for a line on stdin.
+fn pause[log, stdio](line: str) -> null | TestFailure:
+  _ <= log.out(line)
+  answer <= stdio.prompt("")
+  if answer is IoError: return TestFailure(message: "stdin: " + answer.message)
+  null
+
+// Whether `offer`'s private key reads as zeros, as `connectWiping` leaves
+// it. Each client calls it after its last stop, so its offer, and the
+// buffer the wipe zeroed in place, lives while the test reads the memory.
+fn wiped(offer: Offer) -> null | TestFailure:
+  expect(offer.private_key == Bytes(size: 32), "the offer's private key is not zeroed")!
+  expect(offer.p256_private_key == Bytes(size: 32), "the offer's P-256 private key is not zeroed")
+
+// The trace's offer with a P-256 private key too, as `connect` gives
+// one, for the connect that fails: RFC 5903 section 8.1's i, which
+// tests/l8_tls_handshake.rs looks for. The trace's ClientHello goes out
+// as it is, so the handshake only makes the key's public point, and then
+// must zero the key.
+fn wipeOffer() -> Offer:
+  Offer(
+    ...traceOffer(maxRecordsPerKey())
+    p256_private_key: hexBytes("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433")
+  )
+
+// The client's side, as `connect` runs it, in one body: the offer is
+// built as `connect` builds it, the P-256 key drawn with `connect`'s own
+// `drawP256Key` straight into the field, with no binding of its own (a
+// binding would share the buffer, which `Bytes.wipe` zeroes too). Then it
+// stops as `drawn <hex>`, where the test must find the key exactly once,
+// and at each later stop, where the wipe must have reached it; then
+// connect, stop, close, stop. A draw that fails is its own error.
+fn wipeClient[log, stdio, random](s: Stream) -> null | TestFailure | TlsError | IoError:
+  mut offer = Offer(...traceOffer(maxRecordsPerKey()), p256_private_key: drawP256Key().await!)
+  await pause("drawn " + offer.p256_private_key.hex())!
+  made <= connectWiping(s, "server", testConfig(), mut offer)
+  if made is TlsError:
+    return TestFailure(message: "connect: " + alertName(made.alert) + ": " + made.message)
+  if made is IoError: return TestFailure(message: "connect: " + made.message)
+  await pause("connected")!
+  await made.close()
+  await pause("closed")!
+  wiped(offer)
+
+// The client's side of the connect that fails, as `connect` runs it, so
+// the test sees what the handshake leaves. Then it stops.
+fn failingClient[log, stdio](s: Stream) -> null | TestFailure:
+  mut offer = wipeOffer()
+  made <= connectWiping(s, "server", testConfig(), mut offer)
+  if made is TlsError:
+    return TestFailure(message: "connect: " + alertName(made.alert) + ": " + made.message)
+  if made is IoError:
+    if made is not ClosedError: return TestFailure(message: "connect: not closed: " + made.message)
+    await pause("failed")!
+    return wiped(offer)
+  TestFailure(message: "the connect passed, where the server closed after its ServerHello")
+
+// The client of a connect whose ClientHello can't be written: its Stream
+// is closed first. The connect must give an `IoError`, and then the keys
+// must be zeroed.
+fn unsentClient[log, stdio](s: Stream) -> null | TestFailure:
+  let c = s
+  now c.close()
+  mut offer = wipeOffer()
+  made <= connectWiping(c, "server", testConfig(), mut offer)
+  if made is TlsError:
+    return TestFailure(message: "hello unsent: " + alertName(made.alert) + ": " + made.message)
+  if made is IoError:
+    await pause("hello unsent")!
+    return wiped(offer)
+  TestFailure(message: "the connect passed on a closed Stream")
+
+// The client of `silentServer` whose read times out after the
+// ServerHello: the connect must give the `TimedOutError`, and then the
+// keys must be zeroed.
+fn timedOutClient[log, stdio](s: Stream) -> null | TestFailure:
+  mut offer = wipeOffer()
+  made <= connectWiping(s, "server", testConfig().withTimeout(500), mut offer)
+  let c = s
+  now c.close()
+  if made is TlsError:
+    return TestFailure(message: "read failed: " + alertName(made.alert) + ": " + made.message)
+  if made is IoError:
+    if made is not TimedOutError:
+      return TestFailure(message: "read failed: not timed out: " + made.message)
+    await pause("read failed")!
+    return wiped(offer)
+  TestFailure(message: "the connect passed, where the server sent only its ServerHello")
+
+// The client of `silentServer` that `within` stops while the connect waits
+// for the server's next record, as lsc/https's `within` stops one. Nothing
+// in the stopped task wipes: the program zeroes what the connect held in
+// `k` (`wipeKeys`), the handshake keys it made among them, which stay
+// without it (tests/l8_tls_handshake.rs). The private keys the client
+// zeroed itself once it took the ServerHello.
+fn stoppedClient[log, stdio, task, clock](s: Stream) -> null | TestFailure:
+  offer = wipeOffer()
+  k = keys()
+  made <= within(ms: 2000, connectWith(s, "server", testConfig(), offer, k))
+  let c = s
+  now c.close()
+  if made is not TimedOutError:
+    return TestFailure(message: "the connect ended before `within` stopped it")
+  await wipeKeys(k)
+  await pause("stopped")!
+  wiped(offer)
+
+// The trace's offer with no ClientHello of its own, so the client writes
+// one with both key shares, as `connect` does, and `p256_private_key`.
+fn wipeP256Offer(p256_private_key: Bytes) -> Offer:
+  Offer(...traceOffer(maxRecordsPerKey()), hello: null, p256_private_key: p256_private_key)
+
+// `wipeClient` for a server with no X25519: the P-256 key drawn as
+// `connect` draws it, straight into the field; it stops as `p256 drawn
+// <hex>`, then connects on secp256r1, stops, closes and stops.
+fn p256Client[log, stdio, random](s: Stream) -> null | TestFailure | TlsError | IoError:
+  mut offer = wipeP256Offer(drawP256Key().await!)
+  await pause("p256 drawn " + offer.p256_private_key.hex())!
+  made <= connectWiping(s, "server", testConfig(), mut offer)
+  if made is TlsError:
+    return TestFailure(message: "p256 connect: " + alertName(made.alert) + ": " + made.message)
+  if made is IoError: return TestFailure(message: "p256 connect: " + made.message)
+  await pause("p256 connected")!
+  await made.close()
+  await pause("p256 closed")!
+  wiped(offer)
+
+// The client of `badPointServer`, with RFC 5903 section 8.1's i as its
+// P-256 key, which tests/l8_tls_handshake.rs looks for: the connect must
+// give illegal_parameter, and then the keys must be zeroed.
+fn refusedClient[log, stdio](s: Stream) -> null | TestFailure:
+  mut offer = wipeP256Offer(
+    hexBytes("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433")
+  )
+  made <= connectWiping(s, "server", testConfig(), mut offer)
+  if made is TlsError:
+    if made.alert != 47:
+      return TestFailure(message: "p256 refused: " + alertName(made.alert) + ": " + made.message)
+    await pause("p256 refused")!
+    return wiped(offer)
+  if made is IoError: return TestFailure(message: "p256 refused: " + made.message)
+  TestFailure(
+    message: "the connect passed, where the server's secp256r1 key share is off the curve"
+  )
+
+fn main[log, net, listen, task, args, stdio, random, clock]() -> null | TestFailure:
+  path = args.list().get(0) ?: return TestFailure(message: "give the path of a Unix socket")
+  l <= listen.unix(path)
+  if l is IoError: return TestFailure(message: "listen.unix: " + l.message)
+  pair <= connected(l, path)!
+  server = task quietServer(pair.server)
+  client <= wipeClient(pair.client)
+  served <= server
+  if client is TlsError: return TestFailure(message: "drawP256Key: " + client.message)
+  if client is IoError: return TestFailure(message: "drawP256Key: " + client.message)
+  client!
+  served!
+  closing <= connected(l, path)!
+  closer = task closingServer(closing.server)
+  failing <= failingClient(closing.client)
+  closed <= closer
+  failing!
+  closed!
+  unsent_pair <= connected(l, path)!
+  unsent <= unsentClient(unsent_pair.client)
+  let unsent_server = unsent_pair.server
+  now unsent_server.close()
+  unsent!
+  timing <= connected(l, path)!
+  timer = task silentServer(timing.server)
+  timed_out <= timedOutClient(timing.client)
+  timer_done <= timer
+  timed_out!
+  timer_done!
+  stopping <= connected(l, path)!
+  stopper = task silentServer(stopping.server)
+  stopped <= stoppedClient(stopping.client)
+  stopper_done <= stopper
+  stopped!
+  stopper_done!
+  p256 <= connected(l, path)!
+  p256_server = task p256Server(p256.server)
+  p256_client <= p256Client(p256.client)
+  p256_served <= p256_server
+  if p256_client is TlsError: return TestFailure(message: "drawP256Key: " + p256_client.message)
+  if p256_client is IoError: return TestFailure(message: "drawP256Key: " + p256_client.message)
+  p256_client!
+  p256_served!
+  refusing <= connected(l, path)!
+  refuser = task badPointServer(refusing.server)
+  refused <= refusedClient(refusing.client)
+  refuser_done <= refuser
+  refused!
+  refuser_done!

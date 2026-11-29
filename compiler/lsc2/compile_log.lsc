@@ -1,0 +1,294 @@
+// Terminal-only compile request ledger. No command words, source names or
+// target fingerprints belong here. A request is a submitted source group,
+// including a compiled-program cache hit, never an individual module.
+// The existing diagnostics opt-out suppresses ID generation and all IO.
+import sha256
+
+struct CompileTrace:
+  id: str
+  root: str
+  kind: str
+
+fn compileRootVariable() -> str:
+  "LSC_COMPILE_ROOT"
+
+fn compileRoot[clock, env, proc]() -> str:
+  if diagPath() is null: return ""
+  inherited = diagValue(compileRootVariable()) ?: ""
+  // Compiler children have already checked their parent identity before
+  // dispatch. This is local same-user telemetry, not an authenticated
+  // audit protocol: an owner who edits their environment/files can forge it.
+  parent = diagValue(parentIdentityVariable()) ?: ""
+  if parent != "" and lowerHex(inherited, 64): return inherited
+  sha256.sha256Hex(f'${proc.selfPid()}:${clock.nowMs()}:${clock.monoNs()}'.bytes())
+
+fn compileBegin[clock, env](root: str, kind: str) -> CompileTrace | null:
+  if root == "" or diagPath() is null: return null
+  CompileTrace(id: sha256.sha256Hex(f'${root}:${clock.monoNs()}'.bytes()), root: root, kind: kind)
+
+// An overridden diagnostics filename still puts the ledger beside it.
+// Never append a second schema into the diagnostics file itself.
+fn compilePath(path: str) -> str | null:
+  parent = parentDir(path)
+  sibling = diagJoin(parent, "compiles.jsonl")
+  if sibling == path: return null
+  sibling
+
+// Independent rotation keeps successful requests out of diagnostic history.
+fn compileFixPath(path: str) -> str | null:
+  sibling = diagJoin(parentDir(path), "fix-outcomes.jsonl")
+  if sibling == path: return null
+  sibling
+
+fn compileLine[clock](
+  trace: CompileTrace
+  commit: str
+  digest: str
+  cache: str
+  result: str
+  errors: int
+) -> str:
+  let out = diagNum("{", "v", 1)
+  now out = diagNum(out, "time", (clock.nowMs() / 1000).max(0))
+  now out = diagStr(out, "compile_id", trace.id)
+  now out = diagStr(out, "root_compile_id", trace.root)
+  now out = diagStr(out, "commit", commit)
+  now out = diagStr(out, "code_digest", digest)
+  now out = diagStr(out, "kind", trace.kind)
+  now out = diagStr(out, "cache", cache)
+  now out = diagStr(out, "compiler_result", result)
+  diagFinish(diagNum(out, "error_rows", errors))
+
+// Best effort, normal completion only. A failed write is not a census
+// entry; the diagnostics and ledger files are not one atomic transaction.
+fn compileFinish[args, clock, env, fs.read, fs.write](
+  trace: CompileTrace | null
+  cache: str
+  result: str
+  errors: int
+  fix_gate: DiagFixGate | null = null
+  fix_attempted: bool = false
+  stopping_rule: str = ""
+  defer_fix: bool = false
+) -> null:
+  request = trace ?: return null
+  diagnostics = diagPath() ?: return null
+  if path := compilePath(diagnostics):
+    commit <= compileCommit()
+    found = codeDigest()
+    digest = if found is str: found else: "dev"
+    _ <= diagWrite(path, compileLine(request, commit, digest, cache, result, errors))
+  if not defer_fix:
+    await compileFixFinish(
+      request,
+      fix_gate ?: fixGateNow(false)
+      fix_attempted,
+      result == "success"
+      stopping_rule
+    )
+  null
+
+// Counts serialized error rows, not warnings, edits or successful repairs.
+// It deliberately mirrors diagRecord's positioned / unpositioned split.
+fn compileErrorRows(failure: str | null) -> int:
+  message = failure ?: return 0
+  let count = 0
+  for line in message.lines():
+    if at := diagPosition(line, "error"):
+      if at.file.endsWith(".lsc"): now count = count.add(1, saturate)
+  count.max(1)
+
+fn compileOutcome(result: int | null | Usage | CompileError | IoError | LayoutError) -> str:
+  if result is null: return "success"
+  if result is int:
+    if result == 0: return "success"
+    if result == standsAside(): return "stands_aside"
+  "error"
+
+// The only outcome strings serialized for a completed repair observation.
+struct DiagFixNotRun {}
+
+struct DiagFixCleared {}
+
+struct DiagFixStopped {}
+
+type DiagFixOutcome = DiagFixNotRun | DiagFixCleared | DiagFixStopped
+
+fn compileFixOutcome(attempted: bool, cleared: bool) -> DiagFixOutcome:
+  if not attempted: return DiagFixNotRun()
+  if cleared: return DiagFixCleared()
+  DiagFixStopped()
+
+fn compileFixOutcomeName(outcome: DiagFixOutcome) -> str:
+  if outcome is DiagFixCleared: return "cleared"
+  if outcome is DiagFixStopped: return "stopped"
+  "not_run"
+
+// Accept only identifiers compiled into the fix-rule table, never diagnostic text.
+fn compileFixRule(rule: str) -> str:
+  if migrateRule(rule) is MigrateRule: return rule
+  ""
+
+fn compileFixLine[clock](
+  trace: CompileTrace
+  build: str
+  gate: DiagFixGate
+  outcome: DiagFixOutcome
+  stopping_rule: str = ""
+  limit_hit: bool = false
+) -> str:
+  let line = diagNum("{", "v", 1)
+  now line = diagNum(line, "time", (clock.nowMs() / 1000).max(0))
+  now line = diagStr(line, "compile_id", trace.id)
+  now line = diagStr(line, "root_compile_id", trace.root)
+  now line = diagStr(line, "build", build)
+  now line = diagStr(line, "kind", trace.kind)
+  now line = diagStr(line, "fix_gate", diagFixGateName(gate))
+  now line = diagStr(line, "fix_outcome", compileFixOutcomeName(outcome))
+  if outcome is DiagFixStopped:
+    rule = compileFixRule(stopping_rule)
+    if rule != "": now line = diagStr(line, "stopping_rule", rule)
+  // The build ended its fix child at its limit before it wrote
+  // (fix_on_build.lsc, `fixWriteLimit`), so a capped fix reads apart
+  // from one that never started.
+  if limit_hit:
+    now line = diagStr(line, "fix_limit", "hit")
+  diagFinish(line)
+
+// One best-effort terminal observation per request, only on normal completion.
+// An outer repair orchestrator owns deferred requests; it calls this once when
+// the repair and recheck settle, without delaying any diagnostic or summary.
+fn compileFixFinish[args, clock, env, fs.read, fs.write](
+  trace: CompileTrace | null
+  gate: DiagFixGate
+  attempted: bool
+  cleared: bool
+  stopping_rule: str = ""
+  observed: bool = true
+  limit_hit: bool = false
+) -> null:
+  if not observed: return null
+  request = trace ?: return null
+  diagnostics = diagPath() ?: return null
+  path = compileFixPath(diagnostics) ?: return null
+  handoff = diagValue("LSC_FIX_OUTCOME_HANDOFF") ?: ""
+  if handoff != "" and not (not attempted and cleared):
+    _ <= fs.appendText(
+      handoff
+      compileFixPendingLine(CompileFixPending(trace: request, gate: gate, successful: cleared))
+      mode: 0o600
+    )
+    return null
+  build <= diagBuild()
+  _ <= diagWrite(
+    path
+    compileFixLine(
+      request
+      build
+      gate
+      compileFixOutcome(attempted, cleared)
+      stopping_rule
+      limit_hit
+    )
+  )
+  null
+
+// Original child requests whose outer command still owns repair/recheck.
+// Scratch handoff is distinct from both retained logs and carries IDs/enums only.
+struct CompileFixPending:
+  trace: CompileTrace
+  gate: DiagFixGate
+  successful: bool
+
+fn compileFixPendingLine(pending: CompileFixPending) -> str:
+  let line = diagStr("{", "compile_id", pending.trace.id)
+  now line = diagStr(line, "root_compile_id", pending.trace.root)
+  now line = diagStr(line, "kind", pending.trace.kind)
+  now line = diagStr(line, "fix_gate", diagFixGateName(pending.gate))
+  diagFinish(diagStr(line, "successful", if pending.successful: "yes" else: "no"))
+
+fn compileFixPendingOf(line: str) -> CompileFixPending | null:
+  parsed = diagParse(line) ?: return null
+  id = diagField(parsed, parsed.root, "compile_id")
+  root = diagField(parsed, parsed.root, "root_compile_id")
+  kind = diagField(parsed, parsed.root, "kind")
+  if not lowerHex(id, 64) or not lowerHex(root, 64): return null
+  if (
+    not [
+      "build"
+      "build_child"
+      "check"
+      "check_raw"
+      "layout"
+      "lower"
+      "codecs"
+      "check_unit"
+      "caps"
+      "node_build"
+      "page_build"
+      "run_cache"
+      "test_cache"
+      "fix_check"
+      "fix_recheck"
+    ].contains(kind)
+  ):
+    return null
+  gate = diagField(parsed, parsed.root, "fix_gate")
+  let observed: DiagFixGate = DiagFixOn()
+  if gate == "off_flag":
+    now observed = DiagFixOffFlag()
+  elif gate == "off_lsc_fix":
+    now observed = DiagFixOffLsc()
+  elif gate == "off_ci":
+    now observed = DiagFixOffCi()
+  elif gate != "on":
+    return null
+  successful = diagField(parsed, parsed.root, "successful")
+  if successful != "yes" and successful != "no": return null
+  CompileFixPending(
+    trace: CompileTrace(id: id, root: root, kind: kind)
+    gate: observed
+    successful: successful == "yes"
+  )
+
+fn compileFixTake[fs.read](path: str) -> List<CompileFixPending>:
+  if path == "": return []
+  info <= fs.info(path)
+  if info is IoError: return []
+  if info.kind != "file" or not info.mine or info.size > 1048576: return []
+  text <= fs.readTextStrict(path)
+  if text is IoError: return []
+  mut out: List<CompileFixPending> = []
+  mut seen: List<str> = []
+  for line in text.lines():
+    pending = compileFixPendingOf(line) ?: continue
+    if seen.contains(pending.trace.id): continue
+    now seen.push(pending.trace.id)
+    now out.push(pending)
+  out
+
+fn compileFixComplete[args, clock, env, fs.read, fs.write](
+  pending: List<CompileFixPending>
+  attempted: bool
+  cleared: bool
+  stopping_rule: str = ""
+  observed: bool = true
+  limit_hit: bool = false
+) -> null:
+  if not observed: return null
+  for original in pending:
+    await compileFixFinish[
+      args
+      clock
+      fs.read
+      fs.write
+      env.with(["LSC_FIX_OUTCOME_HANDOFF="])
+    ](
+      original.trace
+      original.gate,
+      attempted and not original.successful
+      cleared
+      stopping_rule
+      limit_hit: limit_hit
+    )
+  null

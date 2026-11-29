@@ -1,0 +1,210 @@
+// Forks and proofs (docs/crdt.md, "Forks and proofs"): the versions of one
+// forked id, their resolution (the reference's `resolve.rs`), the proof
+// (`fork.rs`) and the cut (`cut.rs`), from the reference implementation
+// (commit 44a9777e). LightScript has no Ed25519, so a proof here is data the caller
+// already verified; nothing in this file reads a signature.
+
+import sha256
+
+// One op with its canonical text and hash. Two ops with one id and one
+// canonical text are one version.
+pub struct Version:
+  op: Op
+  hash: str
+  canonical: str
+
+pub fn versionOf(op: Op) -> Version:
+  canonical = opCanonical(op)
+  Version(op: op, hash: sha256.sha256Text(canonical), canonical: canonical)
+
+// Version order: by hash, then by canonical text, as the reference's
+// `version_order`. Hashes are 64 hex digits, so one key sorts both.
+fn versionKey(v: Version) -> str:
+  v.hash + v.canonical
+
+// Sort into version order and drop repeated canonical texts.
+pub fn sortVersions(versions: List<Version>) -> List<Version>:
+  mut out: List<Version> = []
+  let last = ""
+  for v in versions.sortedBy(item => versionKey(item)):
+    if out.length() == 0 or v.canonical != last: now out.push(v)
+    now last = v.canonical
+  out
+
+// Rule 2, every version a map op: the lowest version wins; the losers are
+// dropped. A replica that applied a loser rebuilds.
+pub struct MapWinner:
+  winner: str
+  needs_rebuild_if_applied: List<str>
+
+// Rule 3, every version a `seq.insert` with one `left` and one `right`:
+// the element keeps its place and takes the lowest version's value.
+pub struct SeqValueWinner:
+  winner: str
+  replace_if_applied: List<str>
+
+// Rule 4, every version a `seq.insert` and some `left` or `right` differ:
+// the element is a tombstone at the lowest version's place.
+pub struct SeqHide:
+  left: Id | null
+  right: Id | null
+  needs_rebuild_if_applied: List<str>
+
+// Rule 4 for deletes, every version a `seq.delete`: every target is hidden.
+pub struct SeqDeleteAll:
+  targets: List<Id>
+
+// Rule 5, anything else: every version, and every op that names the id,
+// is rejected.
+pub struct Poison:
+  hashes: List<str>
+
+pub type Resolution = MapWinner | SeqValueWinner | SeqHide | SeqDeleteAll | Poison
+
+fn isMapOp(op: Op) -> bool:
+  if op:
+    | is MapSet: true
+    | is MapDelete: true
+    | else: false
+
+fn hashesOf(versions: List<Version>) -> List<str>:
+  mut out: List<str> = []
+  for v in versions:
+    now out.push(v.hash)
+  out
+
+// Resolve every version seen for one id, exactly `resolve.rs`. The order
+// of `versions` and repeats in it do not matter.
+pub fn resolveFork(versions: List<Version>) -> Resolution | CrdtError:
+  set = sortVersions(versions)
+  lowest = set.get(0) ?: return CrdtError(message: "same bytes: a fork needs two versions")
+  if set.length() < 2: return CrdtError(message: "same bytes: a fork needs two versions")
+  mut rest: List<Version> = []
+  let at = 1
+  while at < set.length():
+    later = set.get(at)
+    if later is Version: now rest.push(later)
+    now at = at.add(1, saturate)
+  low_id = opId(lowest.op)
+  for other in rest:
+    id = opId(other.op)
+    if id.replica != low_id.replica:
+      return CrdtError(message: "different replica: " + idText(id) + " and " + idText(low_id))
+    if id.counter != low_id.counter:
+      return CrdtError(message: "different id: " + idText(id) + " and " + idText(low_id))
+  let all_map = true
+  let all_insert = true
+  let all_delete = true
+  for v in set:
+    if not isMapOp(v.op): now all_map = false
+    if v.op is not SeqInsert: now all_insert = false
+    if v.op is not SeqDelete: now all_delete = false
+  if all_map: return MapWinner(winner: lowest.hash, needs_rebuild_if_applied: hashesOf(rest))
+  low_op = lowest.op
+  if all_insert and low_op is SeqInsert:
+    mut moved: List<str> = []
+    for v in rest:
+      other = v.op
+      if other is SeqInsert:
+        if other.left != low_op.left or other.right != low_op.right: now moved.push(v.hash)
+    if moved.length() == 0:
+      return SeqValueWinner(winner: lowest.hash, replace_if_applied: hashesOf(rest))
+    return SeqHide(left: low_op.left, right: low_op.right, needs_rebuild_if_applied: moved)
+  if all_delete:
+    mut targets: List<Id> = []
+    for v in set:
+      del = v.op
+      if del is SeqDelete: now targets.push(del.target)
+    return SeqDeleteAll(targets: targets)
+  Poison(hashes: hashesOf(set))
+
+// Two versions of one id, `a` the lower. The caller checked both
+// signatures under the replica's bound key, for example with the reference implementation.
+pub struct ForkProof:
+  id: Id
+  a: Version
+  b: Version
+
+  fn forked(self) -> Id:
+    self.id
+
+  // Whether this proof alone rejects `id`: the forked replica's op with a
+  // greater counter, `fork.rs`'s `ForkProof::rejects`.
+  fn rejects(self, id: Id) -> bool:
+    id.replica == self.id.replica and id.counter > self.id.counter
+
+// Build a proof from two ops: both valid, one id, different canonical text.
+pub fn proof(x: Op, y: Op) -> ForkProof | CrdtError:
+  validate(x)!
+  validate(y)!
+  id = opId(x)
+  other = opId(y)
+  if other != id: return CrdtError(message: "different id: " + idText(id) + " and " + idText(other))
+  sorted = sortVersions([versionOf(x), versionOf(y)])
+  a = sorted.get(0) ?: return CrdtError(message: "same bytes: " + idText(id))
+  b = sorted.get(1) ?: return CrdtError(message: "same bytes: " + idText(id))
+  ForkProof(id: id, a: a, b: b)
+
+// The cut for `replica` over a set of forks: the lowest forked counter of
+// that replica, or null when none is forked.
+pub fn cutOf(forks: Map<Id, List<Version>>, replica: str) -> int | null:
+  let cut = -1
+  for id in forks.keys():
+    if id.replica == replica:
+      if cut < 0 or id.counter < cut: now cut = id.counter
+  if cut < 0: return null
+  cut
+
+// Every replica's cut.
+fn cutsOf(forks: Map<Id, List<Version>>) -> Map<str, int>:
+  mut cuts = Map<str, int>()
+  for id in forks.keys():
+    current = cuts.get(id.replica)
+    let lower = true
+    if current is int:
+      if id.counter >= current: now lower = false
+    if lower: now cuts[id.replica] = id.counter
+  cuts
+
+// Whether `id` is above its replica's cut.
+pub fn cutRejects(cuts: Map<str, int>, id: Id) -> bool:
+  cut = cuts.get(id.replica)
+  if cut is int: return id.counter > cut
+  false
+
+// `cut.rs`'s `rejected_with_poison`: the sorted ids of every op in `log`
+// above its replica's cut, every poisoned id at a cut, and every op that
+// names one of those as `left`, `right` or `target`, transitively, judged
+// by id whether or not the named op is in `log`.
+pub fn rejectedWithPoison(forks: Map<Id, List<Version>>, log: List<Op>) -> List<Id>:
+  cuts = cutsOf(forks)
+  mut poisoned = Map<Id, bool>()
+  for id in forks.keys():
+    cut = cuts.get(id.replica)
+    if cut is int:
+      if cut == id.counter:
+        resolved = resolveFork(forks.get(id) ?: [])
+        if resolved is Poison: now poisoned[id] = true
+  mut out = Map<Id, bool>()
+  for op in log.sortedBy(op => opId(op)):
+    id = opId(op)
+    names_rejected = if op:
+      | is SeqInsert:
+        condemned(poisoned, cuts, out, op.left) or condemned(poisoned, cuts, out, op.right)
+      | is SeqDelete: condemned(poisoned, cuts, out, op.target)
+      | else: false
+    if condemned(poisoned, cuts, out, id) or names_rejected: now out[id] = true
+  for id in poisoned.keys():
+    now out[id] = true
+  out.keys().sortedBy(id => id)
+
+// Whether an origin or target is poisoned, above its cut, or already
+// rejected. An absent origin is not.
+fn condemned(
+  poisoned: Map<Id, bool>
+  cuts: Map<str, int>
+  out: Map<Id, bool>
+  id: Id | null
+) -> bool:
+  if id is Id: return poisoned.has(id) or cutRejects(cuts, id) or out.has(id)
+  false

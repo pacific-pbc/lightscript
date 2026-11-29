@@ -1,0 +1,268 @@
+// fault: Files for crash and I/O-error tests. The state lives in a Disk
+// service that the test holds too, so the test can see what the disk
+// holds after the pager has stopped.
+//
+// A Disk holds three files, 0 the database, 1 its journal and 2 its -wal,
+// with one count of operations over all three. For each file it keeps what is durable
+// (as of that file's last sync), what the program sees, and the writes
+// and truncates since the last sync. Operation n (counted from 1, over
+// every read, write, truncate, sync and size) can fail with SQLITE_IOERR,
+// once or from then on; or the power can go at it: it and every later
+// operation do nothing and fail. afterCrash(which, seed) then gives what
+// the disk holds: the durable image, with each later write kept, dropped,
+// or torn at a 512-byte boundary, by a seeded choice.
+import sqlite/os
+
+struct Pending:
+  truncate: bool
+  offset: int
+  data: Bytes
+  size: int
+
+pub service Disk:
+  let durable: List<os.MemFile> = [os.memFile(), os.memFile(), os.memFile()]
+  let current: List<os.MemFile> = [os.memFile(), os.memFile(), os.memFile()]
+  let pending: List<List<Pending>> = [[], [], []]
+  let ops: int = 0
+  let fail_at: int = -1
+  let fail_on: bool = false
+  let crash_at: int = -1
+  let crashed: bool = false
+  // Lock levels from this one up fail with SQLITE_BUSY, as if another
+  // connection held the file; 5: none.
+  let refuse_from: int = 5
+
+  // Fail operation n with SQLITE_IOERR; with `persistent`, every one
+  // after it too. -1: never.
+  fn failAt(n: int, persistent: bool):
+    now fail_at = n
+    now fail_on = persistent
+
+  // The power goes at operation n. -1: never.
+  fn crashAt(n: int):
+    now crash_at = n
+
+  // Lock levels from `level` up fail with SQLITE_BUSY. 5: none.
+  fn refuseFrom(level: int):
+    now refuse_from = level
+
+  fn refuses(level: int) -> bool:
+    level >= refuse_from
+
+  fn count() -> int:
+    ops
+
+  fn read(which: int, offset: int, n: int) -> os.Read | os.Rc:
+    now ops = ops.add(1, saturate)
+    (c, cr) = stepCode(ops, crashed, crash_at, fail_at, fail_on, 266)
+    now crashed = cr
+    if c != 0: return os.Rc(code: c)
+    mut f = current.get(which) ?: os.memFile()
+    r = now f.read(offset, n)
+    r
+
+  fn write(which: int, offset: int, data: Bytes) -> null | os.Rc:
+    now ops = ops.add(1, saturate)
+    (c, cr) = stepCode(ops, crashed, crash_at, fail_at, fail_on, 778)
+    now crashed = cr
+    if c != 0: return os.Rc(code: c)
+    mut f = current.get(which) ?: os.memFile()
+    r = now f.write(offset, data)
+    now current = setFile(current, which, f)
+    now pending = addPending(
+      pending
+      which
+      Pending(truncate: false, offset: offset, data: data, size: 0)
+    )
+    r
+
+  fn truncate(which: int, size: int) -> null | os.Rc:
+    now ops = ops.add(1, saturate)
+    (c, cr) = stepCode(ops, crashed, crash_at, fail_at, fail_on, 1546)
+    now crashed = cr
+    if c != 0: return os.Rc(code: c)
+    mut f = current.get(which) ?: os.memFile()
+    r = now f.truncate(size)
+    now current = setFile(current, which, f)
+    now pending = addPending(
+      pending
+      which
+      Pending(truncate: true, offset: 0, data: Bytes.withCapacity(0), size: size)
+    )
+    r
+
+  fn sync(which: int) -> null | os.Rc:
+    now ops = ops.add(1, saturate)
+    (c, cr) = stepCode(ops, crashed, crash_at, fail_at, fail_on, 1034)
+    now crashed = cr
+    if c != 0: return os.Rc(code: c)
+    now durable = setFile(durable, which, current.get(which) ?: os.memFile())
+    mut ps = pending
+    now pending = []
+    if which >= 0 and which < ps.length(): now ps[which] = []
+    now pending = ps
+    null
+
+  fn size(which: int) -> int | os.Rc:
+    now ops = ops.add(1, saturate)
+    (c, cr) = stepCode(ops, crashed, crash_at, fail_at, fail_on, 1802)
+    now crashed = cr
+    if c != 0: return os.Rc(code: c)
+    mut f = current.get(which) ?: os.memFile()
+    s = now f.size()
+    s
+
+  // What file `which` holds after the power went: its durable image,
+  // then each later write or truncate kept, dropped or torn, in order.
+  fn afterCrash(which: int, seed: int) -> os.MemFile:
+    let mut img = durable.get(which) ?: os.memFile()
+    let x = seed.mul(2654435761, wrap).add(which, wrap).to(uint64, wrap).bitOr(uint64(1))
+    for p in pending.get(which) ?: []:
+      now x = next(x)
+      choice = x.shiftRight(33).bitAnd(uint64(3)).to(int, wrap)
+      if p.truncate:
+        if choice != 0: r = now img.truncate(p.size)
+        continue
+      if choice == 0: continue
+      if choice == 1 and p.data.length() > 512:
+        // Torn: only the sectors before a seeded boundary land.
+        now x = next(x)
+        sectors = p.data.length() / 512
+        keep = x.shiftRight(33).to(int, wrap) % sectors.max(1)
+        part = p.data.slice(0, keep.mul(512, saturate)) ?: Bytes.withCapacity(0)
+        if part.length() > 0: r = now img.write(p.offset, part)
+        continue
+      r = now img.write(p.offset, p.data)
+    img
+
+  // What file `which` holds now, as the program sees it.
+  fn image(which: int) -> os.MemFile:
+    current.get(which) ?: os.memFile()
+
+  // Starts over from these images, durable, with no faults armed, and an
+  // empty -wal.
+  fn reset(db: os.MemFile, jrnl: os.MemFile):
+    now durable = [db, jrnl, os.memFile()]
+    now current = [db, jrnl, os.memFile()]
+    now pending = [[], [], []]
+    now ops = 0
+    now fail_at = -1
+    now fail_on = false
+    now crash_at = -1
+    now crashed = false
+    now refuse_from = 5
+
+  // reset, with a -wal image too.
+  fn resetWithLog(db: os.MemFile, jrnl: os.MemFile, log: os.MemFile):
+    now durable = [db, jrnl, log]
+    now current = [db, jrnl, log]
+    now pending = [[], [], []]
+    now ops = 0
+    now fail_at = -1
+    now fail_on = false
+    now crash_at = -1
+    now crashed = false
+    now refuse_from = 5
+
+fn setFile(fs: List<os.MemFile>, which: int, f: os.MemFile) -> List<os.MemFile>:
+  mut out = fs
+  if which >= 0 and which < out.length(): now out[which] = f
+  out
+
+fn addPending(ps: List<List<Pending>>, which: int, p: Pending) -> List<List<Pending>>:
+  mut out = ps
+  if which >= 0 and which < out.length():
+    mut l = out.get(which) ?: []
+    now l.push(p)
+    now out[which] = l
+  out
+
+// Operation `ops`: the code it fails with, or 0, and whether the power
+// has gone.
+fn stepCode(
+  ops: int
+  crashed: bool
+  crash_at: int
+  fail_at: int
+  fail_on: bool
+  code: int
+) -> (int, bool):
+  if crashed: return (code, true)
+  if crash_at > 0 and ops >= crash_at: return (code, true)
+  if fail_at > 0 and (ops == fail_at or (fail_on and ops > fail_at)): return (code, false)
+  return (0, false)
+
+fn next(x0: uint64) -> uint64:
+  let x = x0
+  now x = x.bitXor(x.shiftLeft(13, wrap))
+  now x = x.bitXor(x.shiftRight(7))
+  now x = x.bitXor(x.shiftLeft(17, wrap))
+  x
+
+// File `which` of a Disk. Locks succeed, but for the levels the Disk
+// refuses; the lock protocol has its own tests (os_test). Its device
+// characteristics are `caps`: 0, unless powersafe() set
+// SQLITE_IOCAP_POWERSAFE_OVERWRITE, as a unix file has by default.
+pub struct FaultFile impl os.File:
+  disk: Disk
+  which: int
+  mut level: int in 0..4
+  caps: int
+
+  fn read(mut self, offset: int, n: int) -> os.Read | os.Rc:
+    r <= self.disk.read(self.which, offset, n)
+    r
+
+  fn write(mut self, offset: int, data: Bytes) -> null | os.Rc:
+    r <= self.disk.write(self.which, offset, data)
+    r
+
+  fn truncate(mut self, size: int) -> null | os.Rc:
+    r <= self.disk.truncate(self.which, size)
+    r
+
+  fn sync(mut self, flags: int) -> null | os.Rc:
+    r <= self.disk.sync(self.which)
+    r
+
+  fn size(mut self) -> int | os.Rc:
+    r <= self.disk.size(self.which)
+    r
+
+  fn lock(mut self, level: int) -> null | os.Rc:
+    refused <= self.disk.refuses(level)
+    if refused and level > self.level: return os.Rc(code: 5)
+    if level > self.level: now self.level = level.max(0).min(4)
+    null
+
+  fn unlock(mut self, level: int) -> null | os.Rc:
+    if level < self.level: now self.level = level.max(0).min(4)
+    null
+
+  fn checkReservedLock(mut self) -> bool | os.Rc:
+    false
+
+  fn sectorSize(self) -> int:
+    512
+
+  fn characteristics(self) -> int:
+    self.caps
+
+  fn close(mut self):
+    pass
+
+pub fn newDisk() -> Disk:
+  Disk()
+
+pub fn database(d: Disk) -> FaultFile:
+  FaultFile(disk: d, which: 0, level: 0, caps: 0)
+
+pub fn journal(d: Disk) -> FaultFile:
+  FaultFile(disk: d, which: 1, level: 0, caps: 0)
+
+pub fn log(d: Disk) -> FaultFile:
+  FaultFile(disk: d, which: 2, level: 0, caps: 0)
+
+// `f`, with SQLITE_IOCAP_POWERSAFE_OVERWRITE.
+pub fn powersafe(f: FaultFile) -> FaultFile:
+  FaultFile(disk: f.disk, which: f.which, level: f.level, caps: os.iocapPowersafeOverwrite())

@@ -1,0 +1,199 @@
+// A channel's `send` or `receive` lets the worker's other tasks run once
+// in each 64 operations (runtime/tasks.lsc, `taskChannelTurn`), not before
+// each one, as tokio's budget does; a wait gives the worker away anyway.
+// The compiler adds no yield of its own before one (compiler/lsc2's
+// lower_tasks.lsc, `turnsItself`), so in a loop of operations that never
+// wait, the budget is the only thing that lets a ready task run before
+// the 10 ms preempting tick. A select answered at once takes the same
+// turn. Of the four budget cases, the first two and the fourth fail with
+// the budget taken out; the third holds either way (its comment says
+// why). Each of those four runs on one CPU worker, where no other
+// worker can run the task that waits: it runs itself again as a child
+// with LSC_CPU_WORKERS=1 and `--name` its own name, and the child does
+// the work. Under node, whose main thread (/proc/self/comm) reads node or
+// node-MainThread (`turnsUnderNode`), there are no workers to count, and
+// on macOS there is no /proc: both skip. The last test checks only
+// `turnsUnderNode`, with no child and no capability.
+import lsc/testing.{expect, TestFailure}
+
+// Whether this run is the child on one worker.
+fn turnsOneWorker[env]() -> bool:
+  (env.get("LSC_CPU_WORKERS") catch null) == "1"
+
+// Whether `comm`, the text of /proc/self/comm, names a node process. As
+// observed: CI's node 22 reads "node", node v26.4.0 reads
+// "node-MainThread". Which release first changed it was not checked.
+fn turnsUnderNode(comm: str) -> bool:
+  name = comm.trim()
+  name == "node" or name == "node-MainThread"
+
+// Runs this test program again on one worker, with `--name` the test's
+// name, and expects it to pass; or does nothing where it can't (the
+// comment at the top).
+fn turnsAgainOnOneWorker[env, fs, proc](name: str) -> null | TestFailure:
+  comm <= fs.readTextStrict("/proc/self/comm")
+  if comm is IoError: return null
+  if turnsUnderNode(comm): return null
+  got <= proc.output(
+    "/proc/self/exe"
+    args: ["--name", name]
+    inherit: true
+    env: ["LSC_CPU_WORKERS=1"]
+    timeout_ms: 60000
+  )
+  if got is IoError: return expect(false, f'${name}: ${got.message}')
+  expect(
+    got.status == 0
+    f'${name} on one worker: ${got.stdout.textLossy()}${got.stderr.textLossy()}'
+  )
+
+// Sends 0 to `count - 1` to `log`, which has room for them all, so no send
+// waits.
+fn turnsFill(log: Channel<int>, count: int) -> int:
+  let i = 0
+  while i < count:
+    _ <= log.send(i)
+    now i = i.add(1, saturate)
+  i
+
+// Sends -1 to `log`, as it runs.
+fn turnsMark(log: Channel<int>) -> int:
+  _ <= log.send(-1)
+  1
+
+// `mark` is ready from the start, in the shared queue, and `fill`, spawned
+// last, runs first from the worker's next slot (`makeNext`). `fill` yields
+// within its first 64 sends, and again within the next 64; the worker
+// takes its own queue and the shared one in turn, so `mark` runs at one of
+// those yields, and its -1 comes after at most 128 of `fill`'s numbers.
+// Without the budget, `fill`'s 1,000 sends take far less than a tick, and
+// the -1 comes last.
+it "a ready task runs within two budgets of a loop that never waits" [env, fs, proc, task]:
+  if not turnsOneWorker():
+    again <= turnsAgainOnOneWorker(
+      "a ready task runs within two budgets of a loop that never waits"
+    )
+    again!
+    return null
+  log = Channel<int>(capacity: 1001)
+  m = task turnsMark(log)
+  f = task turnsFill(log, 1000)
+  x <= f
+  y <= m
+  now log.close()
+  let at = 0
+  let mark = -1
+  while v <:= log.receive():
+    if v < 0: now mark = at
+    now at = at.add(1, saturate)
+  expect(x == 1000 and y == 1 and at == 1001, "both tasks sent all they had")!
+  expect(mark >= 0 and mark <= 128, f'the mark came after ${mark} of 1,000 sends, not within 128')!
+
+fn turnsTalk(name: str, rounds: int, done: Channel<str>) -> int:
+  ch = Channel<int>(capacity: 1)
+  let i = 0
+  while i < rounds:
+    _ <= ch.send(i)
+    _ <= ch.receive()
+    now i = i.add(1, saturate)
+  _ <= done.send(name)
+  i
+
+// `counter` is spawned first and `chatter` last, so `chatter` runs first,
+// from the worker's next slot (`makeNext`). It makes 40,000 operations on
+// its own channel, none of which waits, in a few milliseconds, less than
+// the preempting tick; `counter`, ready behind it, makes 200 and still
+// ends first, since the budget gives it the worker every 64 or so of
+// `chatter`'s operations. Without the budget's yields `chatter` would end
+// first.
+it "a channel loop that never waits lets a ready task run" [env, fs, proc, task]:
+  if not turnsOneWorker():
+    again <= turnsAgainOnOneWorker("a channel loop that never waits lets a ready task run")
+    again!
+    return null
+  done = Channel<str>(capacity: 2)
+  c = task turnsTalk("counter", 100, done)
+  h = task turnsTalk("chatter", 20000, done)
+  x <= c
+  y <= h
+  first <= done.receive()
+  expect(x.add(y, saturate) == 20100, "both loops ran to the end")!
+  expect(first == "counter", f'${first ?: "none"} ended first, not counter')!
+
+fn turnsChatter() -> int:
+  ch = Channel<int>(capacity: 1)
+  let i = 0
+  while i >= 0:
+    _ <= ch.send(1)
+    _ <= ch.receive()
+    now i = i.add(1, saturate)
+  i
+
+// A task in an endless loop of `send` and `receive` that never wait,
+// whose waits yield nowhere but in the budget, stops when asked.
+// This one does not need the budget: without it the preempting tick gives
+// the test its turn after 10 ms. It holds the loop to stopping, which
+// would hang the child until its timeout if the stop never came.
+it "a channel loop that never waits stops when asked" [env, fs, proc, task, clock]:
+  if not turnsOneWorker():
+    again <= turnsAgainOnOneWorker("a channel loop that never waits stops when asked")
+    again!
+    return null
+  h = task turnsChatter()
+  await clock.sleepMs(20)
+  r <= h.cancel()
+  expect(r is CancelledError, "the loop stopped")!
+
+// Sends 0 to `count - 1` to `log`, which has room for them all, through a
+// select's send arm, so every select is answered at once; `never` is
+// empty and stays so.
+fn turnsSelectFill(log: Channel<int>, never: Channel<int>, count: int) -> int:
+  let i = 0
+  while i < count:
+    select:
+      r <= log.send(i):
+        pass
+      v <= never.receive():
+        pass
+    now i = i.add(1, saturate)
+  i
+
+// A select answered at once takes a channel turn, as `send` and `receive`
+// do (runtime/channels.lsc, `selectArms`): it need not yield every time,
+// but a loop of such selects still lets a ready task run within its
+// budget. As in the first test, `mark` waits in the shared queue and
+// `fill` runs first from the worker's next slot; the worker takes its own
+// queue and the shared one in turn, so `mark` runs at one of `fill`'s
+// first two budget yields, and its -1 comes after at most 128 of the
+// select loop's 1,000 values. With no yield on the select's ready path the
+// loop takes far less than a tick, and the -1 comes last.
+it "a ready task runs within two budgets of a select loop" [env, fs, proc, task]:
+  if not turnsOneWorker():
+    again <= turnsAgainOnOneWorker("a ready task runs within two budgets of a select loop")
+    again!
+    return null
+  log = Channel<int>(capacity: 1001)
+  never = Channel<int>(capacity: 1)
+  m = task turnsMark(log)
+  f = task turnsSelectFill(log, never, 1000)
+  x <= f
+  y <= m
+  now log.close()
+  let at = 0
+  let mark = -1
+  while v <:= log.receive():
+    if v < 0: now mark = at
+    now at = at.add(1, saturate)
+  expect(x == 1000 and y == 1 and at == 1001, "both tasks sent all they had")!
+  expect(
+    mark >= 0 and mark <= 128
+    f'the mark came after ${mark} of 1,000 selects, not within 128'
+  )!
+
+// The skip above knows node by both names its main thread has been seen
+// with, and only by those.
+it "node's main thread is known by either name":
+  expect(turnsUnderNode("node\n"), "node 22, as in CI")!
+  expect(turnsUnderNode("node-MainThread\n"), "node v26.4.0")!
+  expect(not turnsUnderNode("channel_turns\n"), "a native test program")!
+  expect(not turnsUnderNode("nodejs\n"), "another name")!

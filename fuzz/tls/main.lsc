@@ -1,0 +1,404 @@
+// lsc/tls's fuzzer (docs/l8-tls.md, part 8): a seeded, deterministic
+// mutation fuzzer of lib/tls_client's handshake and session and of
+// lib/tls's certificate, PEM, CertificateVerify and X25519 code. Every
+// input must end in a value or a TlsError, never a crash or a hang, and
+// each target's checks must hold (handshake.lsc, certs.lsc).
+//
+// tests/l8_tls_fuzz.rs builds it, as tests/l8_tls_handshake.rs builds its
+// harness: lib/tls_client's files with `pub` dropped and its two hooks
+// renamed `realServerPublicKey` and `realVerify` (hooks.lsc takes their
+// places), lib/tls_client/harness/handshake's common.lsc, trace.lsc and
+// server.lsc, harness/real's pki.lsc, and this directory's files, with
+// lib/tls as the dependency `tls`. It writes cases.txt, the corpus: every
+// x509-limbo case and each chain of fuzz/tls/corpus.
+//
+// Its modes:
+//
+//   run <cases.txt> <target> <seed> <first> <count> <seconds> [v]
+//     iterations first.. of target (hs, chain, limbo, resign, der, pem,
+//     cv, x or all), `count` of them, or as many as `seconds` allow when
+//     `count` is 0. Each iteration draws from a generator seeded by the
+//     seed and its own number. It prints `i <n> <ms>` after each, its
+//     outcome too with `v`, `VIOLATION <n> <what>` for each check that
+//     fails, and a summary whose digest, the SHA-256 of every outcome,
+//     native and node must agree on;
+//   dump <cases.txt> <target> <seed> <n>
+//     iteration n's input, one field a line (`key hex`), which replay
+//     reads, then its outcome;
+//   input <cases.txt> <target> <seed> <n>
+//     the same input made without running it, for an input that crashes
+//     or hangs: a handshake's plan without its session, which the
+//     handshake's result decides;
+//   replay <input>
+//     the input of a file dump wrote, and its outcome.
+
+import tls.{TlsError, safeText}
+
+struct FzStats:
+  mut hs_done: int
+  // Those of `hs_done` whose server answered on secp256r1.
+  mut hs_p256_done: int
+  mut sess_runs: int
+  mut sess_data: int
+  mut chains_ok: int
+
+// What one iteration fed the code under test, for `dump` and `replay`.
+struct FzHsInput:
+  plan: FzHsPlan
+  session: FzSessPlan | null
+
+struct FzPemInput:
+  pems: List<Bytes>
+
+type FzInput = FzHsInput | FzChainInput | FzPemInput | FzCvInput | FzXInput | null
+
+struct FzDone:
+  target: str
+  outcome: str
+  input: FzInput
+
+fn fzTargets() -> List<str>:
+  ["hs", "chain", "limbo", "resign", "der", "pem", "cv", "x"]
+
+// The target of an `all` iteration: weighted towards the slow and deep.
+fn fzPickTarget(mut r: FzRng) -> str:
+  n = below(mut r, 100)
+  if n < 30: return "hs"
+  if n < 40: return "chain"
+  if n < 55: return "limbo"
+  if n < 70: return "resign"
+  if n < 80: return "der"
+  if n < 90: return "pem"
+  if n < 95: return "cv"
+  "x"
+
+fn fzIteration(
+  target: str
+  seed: int
+  i: int
+  corpus: FzCorpus
+  pki: FzPki
+  mut stats: FzStats
+  dry: bool
+) -> FzDone:
+  mut r = fzRng(seed, i)
+  t = if target == "all": fzPickTarget(mut r) else: target
+  if t == "hs":
+    c = fzHandshakeCase(mut r, mut stats, pki, dry)
+    return FzDone(target: t, outcome: c.outcome, input: FzHsInput(plan: c.plan, session: c.session))
+  if t == "chain" or t == "limbo":
+    c = fzChainCase(mut r, mut stats, corpus, t == "limbo", dry)
+    return FzDone(target: t, outcome: c.outcome, input: c.input)
+  if t == "resign":
+    c = fzResignCase(mut r, mut stats, corpus, pki, dry)
+    return FzDone(target: t, outcome: c.outcome, input: c.input)
+  if t == "der" or t == "pem":
+    pems = if t == "der": fzDerCase(mut r, corpus) else: fzPemCase(mut r, corpus)
+    if dry: return FzDone(target: t, outcome: "dry", input: FzPemInput(pems: pems))
+    return FzDone(target: t, outcome: fzRunPem(pems), input: FzPemInput(pems: pems))
+  if t == "cv":
+    c = fzCvCase(mut r, corpus, dry)
+    return FzDone(target: t, outcome: c.outcome, input: c.input)
+  if t == "x":
+    input = fzXCase(mut r)
+    if dry: return FzDone(target: t, outcome: "dry", input: input)
+    return FzDone(target: t, outcome: fzRunX(input), input: input)
+  FzDone(target: t, outcome: "no target " + t, input: null)
+
+// ---------------------------------------------------------------------
+// Inputs as text: one field a line, its key, a space, its value in hex.
+
+struct FzField:
+  key: str
+  value: Bytes
+
+fn fzLine(key: str, value: Bytes) -> str:
+  key + " " + value.hex() + "\n"
+
+fn fzNumber(n: int) -> Bytes:
+  n.text().bytes()
+
+fn fzWrite(target: str, input: FzInput) -> str:
+  let out = fzLine("target", target.bytes())
+  if input is FzHsInput:
+    plan = input.plan
+    now out = (
+      out
+      + fzLine("real", fzNumber(if plan.real: 1 else: 0))
+      + fzLine("host", plan.host.bytes())
+    )
+    for a in plan.alpn:
+      now out = out + fzLine("alpn", a.bytes())
+    now out = (
+      out
+      + fzLine("random", plan.offer.random)
+      + fzLine("session_id", plan.offer.session_id)
+    )
+    now out = (
+      out
+      + fzLine("key", plan.offer.private_key)
+      + fzLine("limit", fzNumber(plan.offer.record_limit))
+    )
+    // The offer's P-256 key, when it holds one; an input
+    // without the line offers X25519 alone.
+    if offersP256(plan.offer):
+      now out = out + fzLine("p256key", plan.offer.p256_private_key)
+    for c in plan.chunks:
+      now out = out + fzLine("hs", c)
+    s = input.session
+    if s is FzSessPlan:
+      for c in s.chunks:
+        now out = out + fzLine("sess", c)
+      for t in s.takes:
+        now out = out + fzLine("take", fzNumber(t))
+      for w in s.writes:
+        now out = out + fzLine("write", w)
+  elif input is FzChainInput:
+    now out = out + fzLine("host", input.host.bytes()) + fzLine("now", fzNumber(input.now_ms))
+    for der in input.roots:
+      now out = out + fzLine("root", der)
+    for der in input.chain:
+      now out = out + fzLine("chain", der)
+  elif input is FzPemInput:
+    for p in input.pems:
+      now out = out + fzLine("pem", p)
+  elif input is FzCvInput:
+    now out = out + fzLine("spki", input.spki) + fzLine("scheme", fzNumber(input.scheme))
+    now out = out + fzLine("message", input.message) + fzLine("signature", input.signature)
+  elif input is FzXInput:
+    now out = out + fzLine("k", input.k) + fzLine("u", input.u)
+  out
+
+fn fzFields(text: str) -> List<FzField>:
+  mut out: List<FzField> = []
+  for line in text.split("\n"):
+    space = line.indexOf(" ")
+    if space is int and not line.startsWith("#"):
+      key = line.slice(0, space) ?: ""
+      value = fzHex(line.slice(space.add(1, saturate), line.length()) ?: "")
+      now out.push(FzField(key: key, value: value))
+  out
+
+fn fzAll(fields: List<FzField>, key: str) -> List<Bytes>:
+  mut out: List<Bytes> = []
+  for f in fields:
+    if f.key == key: now out.push(f.value)
+  out
+
+fn fzOne(fields: List<FzField>, key: str) -> Bytes:
+  fzAll(fields, key).get(0) ?: fzNone()
+
+fn fzText(fields: List<FzField>, key: str) -> str:
+  fzOne(fields, key).textLossy()
+
+fn fzInt(fields: List<FzField>, key: str, fallback: int) -> int:
+  n = int.parse(fzText(fields, key))
+  if n is ParseError: return fallback
+  n
+
+fn fzRead(fields: List<FzField>) -> FzInput:
+  target = fzText(fields, "target")
+  if target == "hs":
+    real = fzText(fields, "real") == "1"
+    offer = Offer(
+      random: fzOne(fields, "random")
+      session_id: fzOne(fields, "session_id")
+      private_key: fzOne(fields, "key")
+      p256_private_key: fzOne(fields, "p256key")
+      hello: null
+      record_limit: fzInt(fields, "limit", maxRecordsPerKey()).max(2).min(16777216)
+      now_ms: fzOfferNow(real)
+    )
+    plan = FzHsPlan(
+      offer: offer
+      host: fzText(fields, "host")
+      alpn: [for a in fzAll(fields, "alpn"): a.textLossy()]
+      real: real
+      chunks: fzAll(fields, "hs")
+    )
+    mut take_list: List<int> = []
+    for t in fzAll(fields, "take"):
+      n = int.parse(t.textLossy())
+      if n is int: now take_list.push(n)
+    session = FzSessPlan(
+      chunks: fzAll(fields, "sess")
+      takes: take_list
+      writes: fzAll(fields, "write")
+    )
+    return FzHsInput(plan: plan, session: session)
+  if target == "chain" or target == "limbo" or target == "resign":
+    return FzChainInput(
+      host: fzText(fields, "host")
+      now_ms: fzInt(fields, "now", 0)
+      roots: fzAll(fields, "root")
+      chain: fzAll(fields, "chain")
+    )
+  if target == "der" or target == "pem": return FzPemInput(pems: fzAll(fields, "pem"))
+  if target == "cv":
+    return FzCvInput(
+      spki: fzOne(fields, "spki")
+      scheme: fzInt(fields, "scheme", 0).max(0).min(65535)
+      message: fzOne(fields, "message")
+      signature: fzOne(fields, "signature")
+    )
+  if target == "x": return FzXInput(k: fzOne(fields, "k"), u: fzOne(fields, "u"))
+  null
+
+// An input's outcome, with no model: what replay prints.
+fn fzExecute(input: FzInput, pki: FzPki) -> str:
+  if input is FzHsInput:
+    started = fzStart(input.plan, pki)
+    if started is TlsError: return "S" + started.alert.text() + ":" + started.message
+    mut hs = started
+    takeOutput(mut hs)
+    run = fzRunHandshake(mut hs, input.plan)
+    session = input.session
+    if run.outcome != "D" or session is null: return run.outcome
+    // The plan's chunks start with those the handshake left, as the run
+    // that made it gave them.
+    done = fzRunSession(run.hs, session)
+    return "D/" + done.result + "/" + done.got.length().text()
+  if input is FzChainInput: return fzOutcomeOf(fzRunChain(input))
+  if input is FzPemInput: return fzRunPem(input.pems)
+  if input is FzCvInput:
+    checked = fzRunCv(input)
+    if checked is TlsError: return "E" + checked.alert.text() + ":" + checked.message
+    return "V" + input.scheme.text()
+  if input is FzXInput: return fzRunX(input)
+  "no input"
+
+// ---------------------------------------------------------------------
+
+fn fzUsage[log]() -> int in 0..255:
+  _ <= log.err("usage: run <cases.txt> <target> <seed> <first> <count> <seconds> [v]")
+  _ <= log.err("       dump <cases.txt> <target> <seed> <n>")
+  _ <= log.err("       input <cases.txt> <target> <seed> <n>")
+  _ <= log.err("       replay <input>")
+  2
+
+fn fzLoad[fs.read, log](path: str, pki: FzPki) -> FzCorpus | null:
+  read <= fs.readTextStrict(path)
+  if read is IoError:
+    _ <= log.err("cannot read " + path + ": " + read.message)
+    return null
+  fzCorpus(read, pki)
+
+fn main[log, args, clock, random, fs.read]() -> int in 0..255:
+  // lib/tls_client declares `random` and `clock`, which `connect` uses;
+  // the fuzzer never connects, and uses `random` once here (`clock` times
+  // the run).
+  _ <= random.bytes(1)
+  list = args.list()
+  mode = list.get(0) ?: ""
+  pki = fzPki()
+  if mode == "replay":
+    read <= fs.readTextStrict(list.get(1) ?: "")
+    if read is IoError:
+      _ <= log.err("cannot read the input: " + read.message)
+      return 2
+    input = fzRead(fzFields(read))
+    outcome = fzExecute(input, pki)
+    _ <= log.out("outcome " + safeText(outcome.bytes(), 2000))
+    return 0
+  if mode != "run" and mode != "dump" and mode != "input": return await fzUsage()
+  corpus_path = list.get(1) ?: ""
+  target = list.get(2) ?: "all"
+  if target != "all" and not fzTargets().contains(target): return await fzUsage()
+  seed = int.parse(list.get(3) ?: "1")
+  first = int.parse(list.get(4) ?: "0")
+  if seed is ParseError or first is ParseError: return await fzUsage()
+  let corpus = fzCorpus("", pki)
+  if target != "hs" and target != "x":
+    loaded <= fzLoad(corpus_path, pki)
+    if loaded is null: return 3
+    now corpus = loaded
+  mut stats = FzStats(hs_done: 0, hs_p256_done: 0, sess_runs: 0, sess_data: 0, chains_ok: 0)
+  if mode == "dump" or mode == "input":
+    done = fzIteration(target, seed, first, corpus, pki, mut stats, mode == "input")
+    _ <= log.out(
+      fzWrite(done.target, done.input) + "# outcome " + safeText(done.outcome.bytes(), 2000)
+    )
+    return 0
+  count = int.parse(list.get(5) ?: "100")
+  seconds = int.parse(list.get(6) ?: "0")
+  if count is ParseError or seconds is ParseError: return await fzUsage()
+  verbose = (list.get(7) ?: "") == "v"
+  mut digest = hash.sha256()
+  mut counts = Map<str, int>()
+  // Each target's iterations and milliseconds, for `all`.
+  mut runs = Map<str, int>()
+  mut times = Map<str, int>()
+  start = clock.monoNs()
+  deadline = start.add(seconds.max(0).min(100000000).mul(1000000000, saturate), saturate)
+  let violations = 0
+  let slowest = 0
+  let slowest_at = first
+  let i = first
+  let ran = 0
+  while (count == 0 or ran < count) and ran < 1000000000:
+    t0 = clock.monoNs()
+    if seconds > 0 and t0 > deadline: break
+    done = fzIteration(target, seed, i, corpus, pki, mut stats, false)
+    ms = clock.monoNs().sub(t0, saturate) / 1000000
+    if ms > slowest:
+      now slowest = ms
+      now slowest_at = i
+    now digest.update((i.text() + " " + done.target + " " + done.outcome + "\n").bytes())
+    head = done.outcome.split(":").get(0) ?: ""
+    word = head.split(" ").get(0) ?: ""
+    kind_of = done.target + " " + (if word.length() > 24: word.slice(0, 24) ?: word else: word)
+    now counts[kind_of] = (counts.get(kind_of) ?: 0).add(1, saturate)
+    now runs[done.target] = (runs.get(done.target) ?: 0).add(1, saturate)
+    now times[done.target] = (times.get(done.target) ?: 0).add(ms, saturate)
+    _ <= log.out("i " + i.text() + " " + ms.text())
+    if verbose:
+      _ <= log.out("o " + i.text() + " " + done.target + " " + safeText(done.outcome.bytes(), 4000))
+    if done.outcome.startsWith("VIOLATION") or done.outcome.contains("/VIOLATION"):
+      now violations = violations.add(1, saturate)
+      _ <= log.out(
+        "VIOLATION " + i.text() + " " + done.target + " " + safeText(done.outcome.bytes(), 4000)
+      )
+    now i = i.add(1, saturate)
+    now ran = ran + 1
+  elapsed = clock.monoNs().sub(start, saturate) / 1000000
+  let tally = ""
+  for k, v in counts:
+    now tally = tally + k.replace(" ", ":") + "=" + v.text() + " "
+  _ <= log.out(
+    (
+      "summary target "
+      + target
+      + " seed "
+      + seed.text()
+      + " first "
+      + first.text()
+      + " iterations "
+      + ran.text()
+      + " ms "
+      + elapsed.text()
+      + " violations "
+      + violations.text()
+      + " slowest_ms "
+      + slowest.text()
+      + " at "
+      + slowest_at.text()
+      + " handshakes_done "
+      + stats.hs_done.text()
+      + " handshakes_p256_done "
+      + stats.hs_p256_done.text()
+      + " sessions "
+      + stats.sess_runs.text()
+      + " session_bytes "
+      + stats.sess_data.text()
+      + " chains_ok "
+      + stats.chains_ok.text()
+      + " digest "
+      + digest.finish().hex()
+    )
+  )
+  _ <= log.out("counts " + tally)
+  let per_target = ""
+  for k, v in runs:
+    now per_target = per_target + k + "=" + v.text() + "/" + (times.get(k) ?: 0).text() + "ms "
+  _ <= log.out("targets " + per_target)
+  0

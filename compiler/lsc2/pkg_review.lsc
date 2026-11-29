@@ -1,0 +1,331 @@
+// Ports the Rust lsc's review code, and `lsc pkg review`, which
+// signs a record and writes it. P4c part 2: review records (modeled on
+// cargo-vet). A record is a statement
+// that a reviewer read a package at a tree hash, or the change
+// from one tree hash to another, and that it meets criteria:
+//
+//   lightscript-review v1
+//   origin pkg.lightscript.org
+//   package lsc/json
+//   tree sha256:…
+//   from sha256:…            (a diff record only)
+//   criteria does-what-it-says safe-to-run
+//   key ssh-ed25519 AAAA…
+//   sig <hex>
+//
+// Trust comes from keys, not from write access to a repository: a record
+// counts only when its key's fingerprint is in the root manifest's
+// `reviewers:` and its signature, in the namespace `lightscript-review`,
+// verifies. A diff record from A to B counts for B only when A has a
+// record that counts, for the same criteria.
+import sha256
+
+// The criteria a record may state.
+// `safe-to-build` is always true here, since
+// nothing in a package runs at build time.
+fn pkgReviewCriteria() -> List<str>:
+  ["does-what-it-says", "safe-to-run"]
+
+// A review record. `from` is the tree a diff record
+// starts from, null for a whole one; `criteria` are
+// sorted, distinct, each one of `pkgReviewCriteria()`.
+struct PkgReviewRecord:
+  origin: str
+  package: str
+  tree: str
+  from: str | null
+  criteria: List<str>
+  key: str
+  sig: str
+
+// The text the
+// reviewer's key signs.
+fn pkgReviewStatement(r: PkgReviewRecord) -> str:
+  let text = f'lightscript-review v1\norigin ${r.origin}\npackage ${r.package}\ntree ${r.tree}\n'
+  if from := r.from: now text = text + f'from ${from}\n'
+  text + f'criteria ${joinTexts(r.criteria, " ")}\nkey ${r.key}\n'
+
+// The record file: the statement, then its signature, the signature's
+// text in lowercase hex.
+fn pkgReviewText(r: PkgReviewRecord) -> str:
+  pkgReviewStatement(r) + f'sig ${r.sig.bytes().hex()}\n'
+
+// `tree` is `sha256:` and
+// 64 lowercase hex digits.
+fn pkgReviewCheckTree(tree: str) -> null | CompileError:
+  digits = tree.stripPrefix("sha256:") ?: ""
+  if lowerHex(digits, 64): return null
+  CompileError(message: f'`${debugEscaped(tree)}` is not a tree hash')
+
+// `criteria` are one or more of `pkgReviewCriteria()`, sorted and
+// distinct.
+fn pkgReviewCheckCriteria(criteria: List<str>) -> null | CompileError:
+  known = pkgReviewCriteria()
+  let ok = criteria.length() > 0
+  let previous: str | null = null
+  for c in criteria:
+    if not known.contains(c): now ok = false
+    if before := previous:
+      if before >= c: now ok = false
+    now previous = c
+  if ok: return null
+  CompileError(
+    message: f'the criteria are one or more of ${joinTexts(known, ", ")}, sorted and distinct'
+  )
+
+// The value of field `key` on
+// `line`, the text after `<key> `.
+fn pkgReviewField(line: str | null, key: str) -> str | CompileError:
+  missing = CompileError(message: f'a review record needs `${key}`')
+  given = line ?: return missing
+  given.stripPrefix(key + " ") ?: missing
+
+// The bytes a `sig` line's hex spells, two characters each, or
+// null. Each pair is what Rust's `u8::from_str_radix(pair, 16)`
+// takes: two hex digits of either case, or `+` and one digit;
+// the canonical form then refuses all but lowercase.
+fn pkgReviewUnhex(hexed: str) -> Bytes | null:
+  bytes = hexed.bytes()
+  mut out = Bytes.withCapacity(bytes.length() / 2)
+  let i = 0
+  while i < bytes.length():
+    next = i.add(1, saturate)
+    if next >= bytes.length(): return null
+    low = pkgJsonHexDigit(byteAt(bytes, next))
+    if low < 0: return null
+    first = byteAt(bytes, i)
+    let value: int = low
+    if first != 43:
+      high = pkgJsonHexDigit(first)
+      if high < 0: return null
+      now value = high * 16 + low
+    now out.push(value.to(uint8, wrap))
+    now i = i.add(2, saturate)
+  out
+
+// Parses a record file,
+// in its one byte form.
+fn pkgReviewParse(text: str) -> PkgReviewRecord | CompileError:
+  lines = textLines(text)
+  if (lines.get(0) ?: "") != "lightscript-review v1":
+    return CompileError(message: "a review record starts with `lightscript-review v1`")
+  origin = pkgReviewField(lines.get(1), "origin")!
+  package = pkgReviewField(lines.get(2), "package")!
+  tree = pkgReviewField(lines.get(3), "tree")!
+  pkgReviewCheckTree(tree)!
+  from = lines.get(4)?.stripPrefix("from ")
+  if given := from: pkgReviewCheckTree(given)!
+  next = if from is str: 5 else: 4
+  criteria = pkgReviewField(lines.get(next), "criteria")!.split(" ")
+  pkgReviewCheckCriteria(criteria)!
+  key = pkgReviewField(lines.get(next + 1), "key")!
+  pkgSignCheckKey(key)!
+  hexed = pkgReviewField(lines.get(next + 2), "sig")!
+  bytes = pkgReviewUnhex(hexed) ?: return CompileError(message: "a review record's `sig` is hex")
+  sig = bytes.text()
+  if sig is Utf8Error: return CompileError(message: "a review record's `sig` is text")
+  if lines.length() > next + 3:
+    return CompileError(message: "a review record ends with its `sig` line")
+  record = PkgReviewRecord(
+    origin: origin
+    package: package
+    tree: tree
+    from: from
+    criteria: criteria
+    key: key
+    sig: sig
+  )
+  if pkgReviewText(record) != text:
+    return CompileError(message: "a review record is not in its canonical form")
+  record
+
+// The criteria met for `package` at `tree` under `origin`, by the records
+// of `records` that count, with `reviewers` the trusted key fingerprints:
+// each one signed by a trusted key, whole or as a diff from a tree that
+// itself has a counting record
+// for the same criteria.
+fn pkgReviewCriteriaMet[env, fs.write, proc, random](
+  records: List<PkgReviewRecord>
+  reviewers: List<str>
+  origin: str
+  package: str
+  tree: str
+) -> List<str> | CompileError:
+  // The trusted, verified records for this package and origin.
+  mut trusted: List<PkgReviewRecord> = []
+  for r in records:
+    if r.package != package or r.origin != origin: continue
+    fingerprint <= pkgSignFingerprint(r.key)
+    if fingerprint is CompileError: return fingerprint
+    if not reviewers.contains(fingerprint): continue
+    verified <= pkgSignVerify(r.key, pkgSignReview(), pkgReviewStatement(r).bytes(), r.sig)
+    if verified is CompileError: continue
+    now trusted.push(r)
+  pkgReviewCriteriaOf(trusted, tree)
+
+// The criteria that `trusted`, records whose keys and signatures
+// `pkgReviewCriteriaMet` checked, meet for `tree`: for each criterion, the
+// trees with a whole record that states it, then each tree a diff record
+// that states it reaches from one of
+// those, until nothing new is found.
+fn pkgReviewCriteriaOf(trusted: List<PkgReviewRecord>, tree: str) -> List<str>:
+  mut met: List<str> = []
+  for c in pkgReviewCriteria():
+    // Trees that meet `c`: whole records first, then diffs from a tree
+    // already known, until nothing new is found.
+    mut good: List<str> = []
+    for r in trusted:
+      if r.from is null and r.criteria.contains(c): now good.push(r.tree)
+    while true:
+      before = good.length()
+      for r in trusted:
+        if from := r.from:
+          if r.criteria.contains(c) and good.contains(from) and not good.contains(r.tree):
+            now good.push(r.tree)
+      if good.length() == before: break
+    if good.contains(tree): now met.push(c)
+  met
+
+// Each file of `files` parsed as a review record.
+fn pkgReviewParseAll(files: List<PkgFeedFile>) -> List<PkgReviewRecord> | CompileError:
+  mut out: List<PkgReviewRecord> = []
+  for f in files:
+    now out.push(pkgReviewParse(f.text)!)
+  out
+
+// `lsc pkg fetch`'s copy of a record repository into the cache (a feed:
+// see pkg_feed.lsc). Returns
+// how many records it holds.
+fn pkgReviewMirror[clock, env, fs.read, fs.write, log, proc, random](
+  cache: str
+  source: PkgLocation
+) -> int | CompileError:
+  mirrored <= pkgFeedMirror(cache, "reviews", source)
+  mirrored
+
+// The records the cache holds for a repository, from its last
+// `pkgReviewMirror`. One
+// never mirrored is an error.
+fn pkgReviewCached[clock, env, fs.read, fs.write, log, proc, random](
+  cache: str
+  source: PkgLocation
+) -> List<PkgReviewRecord> | CompileError:
+  found <= pkgFeedCached(cache, "reviews", source)
+  if found is CompileError: return found
+  (files, _) = found
+  pkgReviewParseAll(files)
+
+// Signs a record with the reviewer's key: the criteria sorted
+// and each once, then checked, and the statement signed in
+// the review namespace by the private key in `key`.
+fn pkgReviewSign[env, fs.read, proc](
+  origin: str
+  package: str
+  tree: str
+  from: str | null
+  criteria: List<str>
+  key: str
+) -> PkgReviewRecord | CompileError:
+  pkgReviewCheckTree(tree)!
+  if f := from: pkgReviewCheckTree(f)!
+  stated = criteria.sorted().unique()
+  pkgReviewCheckCriteria(stated)!
+  public <= pkgSignPublicKey(key)
+  record = PkgReviewRecord(
+    origin: origin
+    package: package
+    tree: tree
+    from: from
+    criteria: stated
+    key: public!
+    sig: ""
+  )
+  sig <= pkgSignSign(key, pkgSignReview(), pkgReviewStatement(record).bytes())
+  PkgReviewRecord(...record, sig: sig!)
+
+// Writes `record` into the record repository `dir` and adds it to its
+// index, as `lsc pkg review` does, and gives its file's name: the
+// package with `_` for each `/`, a `-`, the first 16 hex digits of the
+// record's SHA-256, and `.review`.
+fn pkgReviewWrite[fs.read, fs.write, random](
+  dir: str
+  record: PkgReviewRecord
+) -> str | CompileError:
+  // Rust's `fs::create_dir_all`, which takes "" as made.
+  if dir != "":
+    made <= fs.makeDirs(dir)
+    if made is IoError:
+      return CompileError(message: f'cannot create `${dir}`: ${pkgWriteReason(made)}')
+  text = pkgReviewText(record)
+  digest = sha256.sha256Text(text)
+  name = f'${record.package.replace("/", "_")}-${digest.slice(0, 16) ?: digest}.review'
+  written <= pkgWriteAtomic(pkgPathJoin(dir, name), text.bytes())
+  written!
+  index_path = pkgPathJoin(dir, "index")
+  // Only a missing index is empty; one that cannot be read is an error,
+  // so a rewrite never drops its entries.
+  read <= fs.readTextStrict(index_path)
+  let index = ""
+  if read is IoError:
+    missing <= missingFile(index_path, read)
+    if not missing:
+      reason <= pkgOsReason(index_path, read)
+      return CompileError(message: f'cannot read `${index_path}`: ${reason}')
+  else:
+    now index = read
+  let listed = false
+  for line in textLines(index):
+    if line.trim() == name: now listed = true
+  if not listed:
+    now index = index + name + "\n"
+    rewritten <= pkgWriteAtomic(index_path, index.bytes())
+    rewritten!
+  name
+
+// `lsc pkg review` (P4c): signs a review record for `pkg` at
+// `version`, or for the change from `from` to it, with the
+// reviewer's key in `key`, and adds it to the record repository
+// `records`; gives the record's file name. Both versions pass
+// `lock`'s checks (pkg_source_diff.lsc, `pkgReleaseSnapshot`),
+// so the record names the trees the registry's log states, and
+// the origin of the checkpoint this client verified.
+fn pkgReviewRelease[clock, env, fs.read, fs.write, log, proc, random](
+  dir: str
+  pkg: str
+  version: str
+  from: str | null
+  criteria: List<str>
+  key: str
+  records: str
+) -> str | CompileError | Diagnostic:
+  text <= fs.readTextStrict(under(dir, "package.lsc"))
+  if text is IoError: return CompileError(message: f'`${dir}` has no package.lsc')
+  manifest = manifestAt(text, "package.lsc")
+  if manifest is Diagnostic or manifest is CompileError: return manifest
+  registry_text = (
+    manifest.registry
+    ?: return CompileError(
+      message: f'${dir}/package.lsc names no `registry:`, where `${pkg}` comes from'
+    )
+  )
+  registry = pkgLocationParse(registry_text, dir)!
+  logged <= pkgHasLogAt(registry)
+  if not logged:
+    return CompileError(
+      message: f'`${registry_text}` has no log: a review record names a log\'s origin'
+    )
+  cache = pkgCacheDir()!
+  v = pkgVersionParse(version)!
+  got <= pkgReleaseSnapshot(registry, cache, pkg, v)
+  (snapshot, _) = got!
+  let from_tree: str | null = null
+  if f := from:
+    fv = pkgVersionParse(f)!
+    got_from <= pkgReleaseSnapshot(registry, cache, pkg, fv)
+    (from_snapshot, _) = got_from!
+    now from_tree = from_snapshot.hash
+  seen <= pkgSeenOrigin(cache, registry)
+  origin = (seen ?: return CompileError(message: f'`${registry_text}` has no verified checkpoint'))
+  record <= pkgReviewSign(origin, pkg, snapshot.hash, from_tree, criteria, key)
+  written <= pkgReviewWrite(records, record!)
+  written

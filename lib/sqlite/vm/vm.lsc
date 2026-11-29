@@ -1,0 +1,895 @@
+// The engine behind the api–engine seam: a connection (Db) and the
+// statements run on it (Run). prepare compiles one statement with gen;
+// start binds its parameters; step runs its program (exec.lsc) to the next
+// row or the end, as sqlite3_prepare_v2, sqlite3_bind_* and sqlite3_step
+// do. Autocommit transactions begin at OP_Transaction and end when a
+// statement halts, inside step.
+
+import ops
+import btree
+import func
+import schema
+import parse
+import gen
+import record
+import os
+import value.{Value, SqlInt, SqlText, SqlNull}
+
+// SQLite's result code, extended included (19, 2067, 1...), and its message.
+pub error struct EngineError:
+  code: int
+  message: str
+
+// One statement compiled from `sql` at offset `at`; `tail` is where the
+// next statement starts.
+pub struct Prepared:
+  program: ops.Program
+  tail: int
+
+pub struct Row:
+  values: List<Value>
+
+// The statement finished; `changes` is sqlite3_changes for it.
+pub struct Done:
+  changes: int
+
+// A connection. Its Btrees and function context are null only while step
+// runs, which holds them in locals (a changing method needs a `mut` binding).
+pub struct Db:
+  mut main: btree.Btree | null
+  mut temp: (
+    btree.Btree
+    | null  // ephemeral tables, one root each
+  )
+  mut ctx: func.Context | null
+  mut schema: schema.Schema
+  // Counts the changes of `schema`, each by setSchema: a statement
+  // compiled at another count may be stale (compileStamp).
+  mut schema_gen: int = 0
+  mut last_rowid: int
+  mut total_changes: int
+  mut autocommit: bool
+  mut active: int  // runs that have stepped and not ended
+  // Writes through any cursor, and rollbacks: each may move a cursor off its
+  // entry. A cursor's sure_at is checked against it.
+  mut writes: int
+  mut writers: int  // runs that began a write transaction and have not ended
+  mut trans_cookie: int  // the schema cookie when BEGIN ran
+  // The settings SQLite keeps on the connection and sqlite3Pragma changes:
+  // the busy timeout in ms, the safety level 1 to 4 (OFF, NORMAL, FULL,
+  // EXTRA), the cache size, the flag PRAGMAs' bits (ops.flag*), and the
+  // default locking mode (dfltLockMode).
+  mut busy_timeout: int
+  mut safety_level: int
+  mut cache_size: int
+  mut flags: int
+  mut lock_mode: int
+  // sqlite3_progress_handler: the handler (db->xProgress) and its period
+  // in ops (db->nProgressOps), null and 0 for none.
+  mut progress: os.Progress | null
+  mut progress_ops: int
+
+// A connection on `main`, with the schema read from its root 1. A failure
+// closes main, its lock and files with it.
+pub fn newDb(main: btree.Btree) -> Db | EngineError:
+  openDb(main, true)
+
+// newDb; `close` says whether a failure closes main, its lock and files
+// with it. VACUUM INTO's copy stays open, for vacuumInto's caller to close.
+fn openDb(main: btree.Btree, close: bool) -> Db | EngineError:
+  mut bt = main
+  mut temp = btree.memory(btree.OpenFlags(omit_journal: true, single: false, unordered: false))
+  began = now temp.beginTrans(true)
+  if began is btree.Rc:
+    if close: now bt.close()
+    return rcError(began.code)
+  // A file another connection holds (SQLITE_BUSY), or one that can't be
+  // read, fails here.
+  reading = now bt.beginTrans(false)
+  if reading is btree.Rc:
+    if close: now bt.close()
+    return rcError(reading.code)
+  loaded = loadSchema(mut bt)
+  // sqlite3InitOne: the cache size from meta 3, BTREE_DEFAULT_CACHE_SIZE.
+  m3 = bt.getMeta(3).max(-2147483647).min(2147483647)
+  dflt_cache = if m3 < 0: 0 - m3 else: m3
+  cache_size = if dflt_cache == 0: -2000 else: dflt_cache
+  now bt.commit()
+  if loaded is EngineError:
+    if close: now bt.close()
+    return loaded
+  now bt.setCacheSize(cache_size)
+  Db(
+    main: bt
+    temp: temp
+    ctx: func.newContext(Bytes.withCapacity(0))
+    schema: loaded
+    last_rowid: 0
+    total_changes: 0
+    autocommit: true
+    active: 0
+    writes: 0
+    writers: 0
+    trans_cookie: 0
+    busy_timeout: 0
+    safety_level: 3
+    cache_size: cache_size
+    // Triggers are off in a new connection: a caller turns them on (setTriggers).
+    flags: ops.flagTrustedSchema().bitOr(ops.flagNoTriggers())
+    lock_mode: 0
+    progress: null
+    progress_ops: 0
+  )
+
+// One statement from byte `at` of `sql`; null when only spaces, comments
+// or semicolons remain.
+pub fn prepare(mut db: Db, sql: str, at: int) -> Prepared | null | EngineError:
+  one = parse.parseOne(sql, at)
+  if one is parse.SyntaxError: return EngineError(code: 1, message: one.message)
+  if one == null: return null
+  o = one ?: return null
+  program = gen.compile(
+    db.schema
+    o.ast
+    o.stmt,
+    db.flags.bitAnd(ops.flagWriteSchema()) != 0,
+    db.flags.bitAnd(ops.flagNoTriggers()) == 0
+  )
+  if program is gen.GenError: return EngineError(code: program.code, message: program.message)
+  Prepared(program: program, tail: o.tail)
+
+// What a compiled program depends on besides its SQL: the schema, by its
+// count of changes, and the two flags gen reads: SQLITE_WriteSchema and
+// whether triggers are on. A program compiled at one stamp is what prepare gives at that stamp, so
+// a caller may keep it and run it again while the stamp holds (the api's
+// statement cache). A schema another connection changed is seen only at
+// OP_Transaction, whose cookie check reads it and reprepares the run, and
+// the stamp moves with it.
+pub fn compileStamp(db: Db) -> int:
+  ws = if db.flags.bitAnd(ops.flagWriteSchema()) != 0: 1 else: 0
+  nt = if db.flags.bitAnd(ops.flagNoTriggers()) != 0: 2 else: 0
+  db.schema_gen.mul(4, saturate).add(ws, saturate).add(nt, saturate)
+
+// Whether the connection has triggers off.
+pub fn triggersOff(db: Db) -> bool:
+  db.flags.bitAnd(ops.flagNoTriggers()) != 0
+
+// Turns trigger firing on or off for the connection (the open option
+// `triggers`), and moves compileStamp: a statement kept from before was
+// compiled for the other setting.
+pub fn setTriggers(mut db: Db, on: bool):
+  now db.flags = if on:
+    db.flags.bitAnd(ops.flagNoTriggers().bitNot())
+  else:
+    db.flags.bitOr(ops.flagNoTriggers())
+
+// Replaces the connection's schema, and moves compileStamp.
+pub fn setSchema(mut db: Db, s: schema.Schema):
+  now db.schema = s
+  now db.schema_gen = db.schema_gen.add(1, saturate)
+
+// sqlite3_column_name, for each result column.
+pub fn columnNames(p: ops.Program) -> List<str>:
+  p.column_names
+
+// sqlite3_bind_parameter_count: the largest parameter number.
+pub fn paramCount(p: ops.Program) -> int:
+  p.param_names.length()
+
+// sqlite3_bind_parameter_name: the name of parameter `i` (from 1), with its
+// prefix, or null for a nameless one or one out of range.
+pub fn paramName(p: ops.Program, i: int) -> str | null:
+  name = p.param_names.get(i.sub(1, saturate)) ?: return null
+  if name == "": return null
+  name
+
+pub fn lastInsertRowid(db: Db) -> int:
+  db.last_rowid
+
+pub fn totalChanges(db: Db) -> int:
+  db.total_changes
+
+pub fn autocommit(db: Db) -> bool:
+  db.autocommit
+
+// What the VFS gives SQLite, from the caller, as lsc/sqlite holds no
+// capability: the seed of random() and randomblob() (xRandomness, 44
+// bytes), which starts their PRNG again, and the time that 'now' reads
+// (xCurrentTimeInt64), a julian day number in milliseconds, 0 for none.
+pub fn seedRandom(mut db: Db, seed: Bytes):
+  mut ctx = db.ctx ?: return
+  now db.ctx = null
+  func.seed(mut ctx, seed)
+  now db.ctx = ctx
+
+pub fn setTime(mut db: Db, julian_ms: int):
+  mut ctx = db.ctx ?: return
+  now db.ctx = null
+  now ctx.now_ms = julian_ms.max(0)
+  now db.ctx = ctx
+
+// sqlite3_close: a transaction still open rolls back, then main closes,
+// then temp. Calling it again does nothing, since both are null after it.
+pub fn close(mut db: Db):
+  m = db.main
+  if m is btree.Btree:
+    mut main = m
+    now db.main = null
+    if not db.autocommit: r = now main.rollback(0, false)
+    now main.close()
+  t = db.temp
+  if t is btree.Btree:
+    mut temp = t
+    now db.temp = null
+    now temp.close()
+  now db.autocommit = true
+  setProgress(mut db, 0, null)
+
+// A statement's run: its program, its parameters, and the machine's state.
+pub struct Run:
+  mut program: ops.Program
+  mut split: Split  // its ops, split, for the loop
+  params: List<Value>
+  mut pc: int
+  mut state: int  // 0 ready, 1 running, 2 ended
+  mut regs: List<Value>
+  // The registers that have a subtype (MEM_Subtype), and its value.
+  mut subs: Map<int, int>
+  mut curs: List<VCursor>
+  // Each cursor's KeyInfo, cached record and its header, at its number.
+  mut infos: List<record.KeyInfo>
+  mut rows: List<Bytes>
+  mut hdrs: List<List<int>>
+  mut sorters: List<Sorter>
+  mut scans: List<null | func.JsonEachCursor | PragmaScan>  // each virtual table cursor's scan
+  mut accs: Map<int, func.Acc>
+  mut once: List<bool>
+  mut cache_ctr: int
+  mut changes: int
+  // Rows a trigger's body changed: they count toward total_changes, not
+  // changes() (sqlite3VdbeSetChanges, as a sub-program ends).
+  mut trigger_changes: int
+  mut wrote: bool  // it began a write transaction
+  mut savepoint: int  // its statement savepoint's depth, or 0
+  mut min_format: int  // the least schema format it opened to write, or 255 (minWriteFileFormat)
+  // Ops run while a progress handler was set (aCounter[VM_STEP], which
+  // SQLite counts always), and the count at which the handler is next
+  // called (nProgressLimit). Both stay 0 with no handler.
+  mut vm_steps: int
+  mut progress_limit: int
+
+// A run of `p` with `params` bound: params[0] is ?1. A missing or extra
+// parameter is NULL or unused.
+pub fn start(p: ops.Program, params: List<Value>) -> Run:
+  startSplit(p, split(p), params)
+
+// start, with `sp` the program's split (splitOf), kept from an earlier run.
+pub fn startSplit(p: ops.Program, sp: Split, params: List<Value>) -> Run:
+  Run(
+    program: p
+    split: sp
+    params: params
+    pc: 0
+    state: 0
+    regs: []
+    subs: Map<int, int>()
+    curs: []
+    infos: []
+    rows: []
+    hdrs: []
+    sorters: []
+    scans: []
+    accs: Map<int, func.Acc>()
+    once: []
+    cache_ctr: 0
+    changes: 0
+    trigger_changes: 0
+    wrote: false
+    savepoint: 0
+    min_format: 255
+    vm_steps: 0
+    progress_limit: 0
+  )
+
+// Ends a run that has not reached Done (sqlite3_reset and
+// sqlite3_finalize): its cursors close, and its transaction ends as if it
+// had halted. A run that ended already needs nothing, except an EXPLAIN,
+// which is in progress until it ends here. A caller that drops a run ends
+// it here. Start the statement again with `start`.
+pub fn finish(mut db: Db, run: Run):
+  if run.state != 1: return
+  mut main = db.main ?: return
+  now db.main = null
+  mut temp = takeTemp(mut db)
+  for vc in run.curs:
+    btClose(mut main, mut temp, vc)
+  ended = endStatement(
+    mut db
+    mut main
+    run.split.reader
+    run.wrote
+    run.savepoint
+    Stop(code: 0, message: "", action: 2)
+  )
+  now db.main = main
+  now db.temp = temp
+  // sqlite3VdbeHalt at the reset: an EXPLAIN of an INSERT, UPDATE or
+  // DELETE sets changes() to the 0 changes it made.
+  if run.program.explain > 0 and run.program.count_changes:
+    c = db.ctx
+    if c is func.Context:
+      mut cc = c
+      now cc.changes = 0
+      now db.ctx = cc
+
+// sqlite3_progress_handler: `p` is called every `n` ops of each statement
+// this connection runs, and a true from it ends the statement with
+// SQLITE_INTERRUPT. `n` below 1, or no handler, turns it off, as SQLite's
+// nOps < 1 does. The handler this replaces is closed.
+pub fn setProgress(mut db: Db, n: int, p: os.Progress | null):
+  old = db.progress
+  if old is os.Progress:
+    mut o = old
+    now db.progress = null
+    now o.close()
+  if n > 0 and p is os.Progress:
+    now db.progress = p
+    now db.progress_ops = n
+  else:
+    if p is os.Progress:
+      mut q = p
+      now q.close()
+    now db.progress_ops = 0
+
+// check_for_interrupt's progress loop (vdbe.c): while the run's ops have
+// reached the limit, the limit moves on by the period and the handler is
+// asked; true when it says stop, and the limit then goes out of reach, as
+// SQLite sets nProgressLimit to LARGEST_UINT64.
+pub fn progressStop(mut db: Db, mut run: Run) -> bool:
+  n = db.progress_ops
+  if n < 1: return false
+  while run.vm_steps >= run.progress_limit:
+    now run.progress_limit = run.progress_limit.add(n, saturate)
+    h = db.progress
+    if h is os.Progress:
+      mut handler = h
+      now db.progress = null
+      stop = now handler.stop()
+      now db.progress = handler
+      if stop:
+        now run.progress_limit = 9223372036854775807
+        return true
+    else:
+      return false
+  false
+
+// The Stop an interrupted statement ends with (abort_due_to_interrupt).
+pub fn interrupted() -> Stop:
+  Stop(code: 9, message: "interrupted", action: 2)
+
+// The next row, or the end, or the error that stopped the statement.
+pub fn step(mut db: Db, mut run: Run) -> Row | Done | EngineError:
+  if run.program.explain > 0: return listNext(mut db, mut run)
+  if run.state == 2: reset(mut run)
+  let tries = 0
+  while true:
+    r = stepOnce(mut db, mut run)
+    if r is Reprepare:
+      now tries = tries.add(1, saturate)
+      failed = reprepare(mut db, mut run, run.program.sql, tries)
+      if failed is EngineError: return failed
+      continue
+    if r is Row: return r
+    if r is Done: return r
+    if r is EngineError: return r
+  EngineError(code: 1, message: "unreachable")
+
+// A run stepped to its end: its rows (if kept), and the end it reached,
+// Done or the error that stopped it.
+pub struct Ran:
+  rows: List<List<Value>>
+  out: Done | EngineError
+
+// step to the end: as step called until it gives Done or an error, but
+// with the connection's Btrees and function context taken out of `db`
+// once for the whole run, not once a step (stepOnce). Each take copies
+// the Btrees out, which retains and then releases every refcounted
+// field of each Btree and its Pagers: on a write-heavy service's commit
+// about 30 of 50 such copies were stepOnce's (callgrind, Nov 26). The rows
+// are kept if `keep`. EXPLAIN lists through step.
+pub fn runAll(mut db: Db, mut run: Run, keep: bool) -> Ran:
+  mut rows: List<List<Value>> = []
+  if run.program.explain > 0:
+    while true:
+      s = step(mut db, mut run)
+      if s is Row:
+        if keep: now rows.push(s.values)
+        continue
+      if s is Done: return Ran(rows: rows, out: s)
+      if s is EngineError: return Ran(rows: rows, out: s)
+  if run.state == 2: reset(mut run)
+  mut main = db.main ?: return Ran(rows: rows, out: misuseError())
+  now db.main = null
+  mut temp = takeTemp(mut db)
+  mut ctx = db.ctx ?: func.newContext(Bytes.withCapacity(0))
+  now db.ctx = null
+  let tries = 0
+  let out: Done | EngineError = EngineError(code: 1, message: "unreachable")
+  while true:
+    r = stepWith(mut db, mut run, mut main, mut temp, mut ctx)
+    if r is Row:
+      if keep: now rows.push(r.values)
+      continue
+    if r is Reprepare:
+      // prepare reads only the schema and flags, which stay in `db`.
+      now tries = tries.add(1, saturate)
+      failed = reprepare(mut db, mut run, run.program.sql, tries)
+      if failed is EngineError:
+        now out = failed
+        break
+      continue
+    if r is Done:
+      now out = r
+      break
+    if r is EngineError:
+      now out = r
+      break
+  now db.main = main
+  now db.temp = temp
+  now db.ctx = ctx
+  Ran(rows: rows, out: out)
+
+fn misuseError() -> EngineError:
+  EngineError(code: 21, message: "bad parameter or other API misuse")
+
+// EXPLAIN and EXPLAIN QUERY PLAN list the program instead of running it
+// (sqlite3VdbeList): EXPLAIN each op as addr, opcode, p1, p2, p3, p4, p5
+// and comment; EXPLAIN QUERY PLAN each OP_Explain as id, parent, notused
+// and detail. The run is a statement in progress from its first step
+// until `finish`, as sqlite3Step counts it (nVdbeActive): sqlite3VdbeList
+// does not halt, so a step after the end is Done again.
+fn listNext(mut db: Db, mut run: Run) -> Row | Done:
+  if run.state == 0:
+    now run.state = 1
+    now db.active = db.active.add(1, saturate)
+  while true:
+    at = run.pc
+    o = run.program.ops.get(at) ?: break
+    now run.pc = at.add(1, saturate)
+    if run.program.explain != 2:
+      return Row(
+        values: [
+          SqlInt(v: at)
+          SqlText(v: ops.opName(o.code).bytes())
+          SqlInt(v: o.p1)
+          SqlInt(v: o.p2)
+          SqlInt(v: o.p3)
+          p4Value(o.p4)
+          SqlInt(v: o.p5)
+          SqlNull()
+        ]
+      )
+    if o.code == ops.opExplain():
+      return Row(values: [SqlInt(v: o.p1), SqlInt(v: o.p2), SqlInt(v: o.p3), p4Value(o.p4)])
+  Done(changes: 0)
+
+// An op's P4 as EXPLAIN shows it: text, or NULL for none.
+fn p4Value(p4: ops.P4) -> Value:
+  if p4 is ops.P4Str: return SqlText(v: p4.v.bytes())
+  if p4 is ops.P4Int: return SqlText(v: f'${p4.v}'.bytes())
+  if p4 is ops.P4Real: return SqlText(v: realText(p4.v).bytes())
+  if p4 is ops.P4Bytes: return SqlText(v: f'x\'${p4.v.hex()}\''.bytes())
+  if p4 is ops.P4Key: return SqlText(v: f'k(${p4.v.colls.length()})'.bytes())
+  if p4 is ops.P4Table: return SqlText(v: p4.name.bytes())
+  if p4 is ops.P4Ints: return SqlText(v: f'intarray(${p4.v.length()})'.bytes())
+  if p4 is ops.P4Func: return SqlText(v: f'func(${p4.f.n_args})'.bytes())
+  SqlNull()
+
+// A ready run of the same program.
+fn reset(mut run: Run):
+  now run.pc = 0
+  now run.state = 0
+  now run.regs = []
+  now run.subs = Map<int, int>()
+  now run.curs = []
+  now run.infos = []
+  now run.rows = []
+  now run.hdrs = []
+  now run.sorters = []
+  now run.scans = []
+  now run.accs = Map<int, func.Acc>()
+  now run.once = []
+  now run.changes = 0
+  now run.trigger_changes = 0
+  now run.wrote = false
+  now run.savepoint = 0
+  now run.min_format = 255
+
+// The schema changed under the program: prepare it again.
+struct Reprepare {}
+
+// What a statement run inside another's step gives: its rows, the error of
+// its prepare, or the error that ended it after the rows.
+struct Nested:
+  rows: List<List<Value>>
+  prep: null | EngineError
+  err: null | EngineError
+
+// `sql` prepared and run to its end as a statement of its own, inside the
+// step that holds the connection's `main`, `temp` and `ctx`, as a pragma
+// table's xFilter runs its PRAGMA (sqlite3_prepare_v2 and sqlite3_step on
+// the same connection). The outer statement is still active, so the inner
+// one ends no transaction. The counts of changes stay the outer
+// statement's.
+fn nestedRows(
+  mut db: Db
+  mut main: btree.Btree
+  mut temp: btree.Btree
+  mut ctx: func.Context
+  sql: str
+) -> Nested:
+  changes = ctx.changes
+  total = ctx.total_changes
+  out = nestedRun(mut db, mut main, mut temp, mut ctx, sql)
+  now ctx.changes = changes
+  now ctx.total_changes = total
+  out
+
+fn nestedRun(
+  mut db: Db
+  mut main: btree.Btree
+  mut temp: btree.Btree
+  mut ctx: func.Context
+  sql: str
+) -> Nested:
+  mut rows: List<List<Value>> = []
+  p = prepare(mut db, sql, 0)
+  if p is EngineError: return Nested(rows: rows, prep: p, err: null)
+  prep = p ?: return Nested(rows: rows, prep: null, err: null)
+  mut run = start(prep.program, [])
+  let tries = 0
+  while true:
+    r = stepWith(mut db, mut run, mut main, mut temp, mut ctx)
+    if r is Row:
+      now rows.push(r.values)
+    elif r is EngineError:
+      return Nested(rows: rows, prep: null, err: r)
+    elif r is Reprepare:
+      now tries = tries.add(1, saturate)
+      failed = reprepare(mut db, mut run, sql, tries)
+      if failed is EngineError: return Nested(rows: rows, prep: null, err: failed)
+    else:
+      break
+  Nested(rows: rows, prep: null, err: null)
+
+// The Reprepare step that step, runAll and nestedRun share: `sql` compiled
+// again and the run started again on it, null when it was. `tries` counts
+// this run's Reprepares so far; past 50 it is SQLITE_SCHEMA, as is a
+// compile that finds no statement. A compile error is given as it is.
+fn reprepare(mut db: Db, mut run: Run, sql: str, tries: int) -> EngineError | null:
+  if tries > 50: return schemaChanged()
+  again = prepare(mut db, sql, 0)
+  if again is EngineError: return again
+  if again is Prepared:
+    now run.program = again.program
+    now run.split = split(again.program)
+    reset(mut run)
+    return null
+  schemaChanged()
+
+fn schemaChanged() -> EngineError:
+  EngineError(code: 17, message: "database schema has changed")
+
+// The connection's temp Btree, out of `db` for the caller to put back, or
+// a new empty one when it has none (finish, stepOnce, runAll). Not
+// `db.temp ?: btree.memory(...)`: with disk linked the call yields, and
+// node refuses a `?:` fallback that does.
+fn takeTemp(mut db: Db) -> btree.Btree:
+  t = db.temp
+  now db.temp = null
+  if t is btree.Btree: return t
+  btree.memory(btree.OpenFlags(omit_journal: true, single: false, unordered: false))
+
+// One step, with the machine's state moved into locals and back.
+fn stepOnce(mut db: Db, mut run: Run) -> Row | Done | EngineError | Reprepare:
+  mut main = db.main ?: return EngineError(code: 21, message: "bad parameter or other API misuse")
+  now db.main = null
+  mut temp = takeTemp(mut db)
+  mut ctx = db.ctx ?: func.newContext(Bytes.withCapacity(0))
+  now db.ctx = null
+  out = stepWith(mut db, mut run, mut main, mut temp, mut ctx)
+  now db.main = main
+  now db.temp = temp
+  now db.ctx = ctx
+  out
+
+// One step of `run` on the connection's Btrees and function context, which
+// the caller holds.
+fn stepWith(
+  mut db: Db
+  mut run: Run
+  mut main: btree.Btree
+  mut temp: btree.Btree
+  mut ctx: func.Context
+) -> Row | Done | EngineError | Reprepare:
+  // db->busyHandler.nBusy = 0, as each sqlite3VdbeExec begins (vdbe.c 958).
+  now main.resetBusy()
+  if run.state == 0:
+    now run.regs = nulls(run.program.n_mem.add(1, saturate))
+    now run.subs = Map<int, int>()
+    mut cs: List<VCursor> = []
+    while cs.length() < run.program.n_cursor:
+      now cs.push(closedCursor())
+    now run.curs = cs
+    mut infos: List<record.KeyInfo> = []
+    mut rows: List<Bytes> = []
+    mut hdrs: List<List<int>> = []
+    while infos.length() < run.program.n_cursor:
+      now infos.push(noKeyInfo())
+      now rows.push(Bytes.withCapacity(0))
+      now hdrs.push([])
+    now run.infos = infos
+    now run.rows = rows
+    now run.hdrs = hdrs
+    mut on: List<bool> = []
+    while on.length() < run.program.n_once:
+      now on.push(false)
+    now run.once = on
+    now run.state = 1
+    now db.active = db.active.add(1, saturate)
+  mut regs = run.regs
+  now run.regs = []
+  mut subs = run.subs
+  now run.subs = Map<int, int>()
+  let mut curs = run.curs
+  now run.curs = []
+  let mut infos = run.infos
+  now run.infos = []
+  let mut rows = run.rows
+  now run.rows = []
+  let mut hdrs = run.hdrs
+  now run.hdrs = []
+  let mut sorters = run.sorters
+  now run.sorters = []
+  let mut scans = run.scans
+  now run.scans = []
+  let mut accs = run.accs
+  now run.accs = Map<int, func.Acc>()
+  mut once = run.once
+  now run.once = []
+  // sqlite3VdbeExec's start: the limit is the next multiple of the period
+  // above the ops this statement has run.
+  k = db.progress_ops
+  if k > 0: now run.progress_limit = run.vm_steps.add(k.sub(run.vm_steps % k, saturate), saturate)
+  r0 = exec(
+    mut db
+    mut run
+    mut main
+    mut temp
+    mut ctx
+    mut regs
+    mut subs
+    mut curs
+    mut infos
+    mut rows
+    mut hdrs
+    mut sorters
+    mut scans
+    mut accs
+    mut once
+  )
+  // vdbe_return: a row, or the end, with the ops past the limit asks the
+  // handler once more, and a stop there ends the statement interrupted.
+  let r: Row | Stop | Reprepare = r0
+  if db.progress_ops > 0:
+    if r0 is Row or (r0 is Stop and r0.code == 0):
+      stopped = progressStop(mut db, mut run)
+      if stopped: now r = interrupted()
+  let out: Row | Done | EngineError | Reprepare = Done(changes: 0)
+  if r is Row:
+    now out = r
+  else:
+    // The statement ended: close its cursors and end its transaction.
+    for vc in curs:
+      btClose(mut main, mut temp, vc)
+    now curs = []
+    now infos = []
+    now rows = []
+    now hdrs = []
+    now sorters = []
+    now scans = []
+    now accs = Map<int, func.Acc>()
+    if r is Stop:
+      ended = endStatement(mut db, mut main, run.split.reader, run.wrote, run.savepoint, r)
+      now run.state = 2
+      // sqlite3VdbeHalt: an INSERT, UPDATE or DELETE sets changes() as it
+      // ends, to 0 if its statement or transaction was rolled back. Any
+      // other statement leaves it.
+      if run.program.count_changes:
+        now ctx.changes = (if ended.code == 0 or ended.action == 3: run.changes else: 0)
+      if ended.code == 0:
+        now db.total_changes = db.total_changes.add(
+          run.changes
+          saturate
+        ).add(run.trigger_changes, saturate)
+        now out = Done(changes: run.changes)
+        if db.autocommit: autoCheckpoint(mut main)
+      else:
+        if ended.action == 3:
+          now db.total_changes = db.total_changes.add(
+            run.changes
+            saturate
+          ).add(run.trigger_changes, saturate)
+        now out = EngineError(code: ended.code, message: ended.message)
+    else:
+      ended = endStatement(
+        mut db
+        mut main
+        run.split.reader
+        run.wrote
+        run.savepoint
+        Stop(code: 0, message: "", action: 2)
+      )
+      now run.state = 0
+      now out = Reprepare()
+  now ctx.total_changes = db.total_changes
+  now run.regs = regs
+  now run.subs = subs
+  now run.curs = curs
+  now run.infos = infos
+  now run.rows = rows
+  now run.hdrs = hdrs
+  now run.sorters = sorters
+  now run.scans = scans
+  now run.accs = accs
+  now run.once = once
+  out
+
+// A statement's transaction, as sqlite3VdbeHalt ends it after the stop
+// `r`. In autocommit mode its writes commit, or roll back on an error; in
+// a transaction its statement savepoint is released, or rolled back to, or
+// on an error whose action is ROLLBACK the whole transaction goes. NOMEM,
+// IOERR, INTERRUPT and FULL may leave the cache unlike the file, so they
+// roll back even under OR FAIL: the statement savepoint for NOMEM or FULL
+// if there is one, else the whole transaction; a read-only statement that
+// was interrupted has nothing to undo. The last run to end in autocommit
+// mode ends the read transaction. A program that reads no database
+// (`reader` false: Split.reader) ends no transaction on an error, so an
+// "out of memory" in `SELECT concat_ws(...)` keeps the open one, as
+// sqlite3VdbeHalt tests p->bIsReader (vdbeaux.c 3356). It returns how the
+// statement ended: `r`, or the error of a commit or savepoint that failed,
+// with action ROLLBACK (1) when its changes went, so that none of them
+// count.
+fn endStatement(
+  mut db: Db
+  mut main: btree.Btree
+  reader: bool
+  wrote: bool
+  savepoint: int
+  r: Stop
+) -> Stop:
+  // A rollback can take away the entry another statement's cursor is on.
+  now db.writes = db.writes.add(1, saturate)
+  now db.active = db.active.sub(1, saturate).max(0)
+  if wrote: now db.writers = db.writers.sub(1, saturate).max(0)
+  mrc = r.code.bitAnd(255)
+  special = reader and (mrc == 7 or mrc == 9 or mrc == 10 or mrc == 13) and (wrote or mrc != 9)
+  ok = r.code == 0 or (r.action == 3 and not special)
+  // After a special error some or all of its changes went: none count.
+  let out = if special: Stop(code: r.code, message: r.message, action: 1) else: r
+  if reader and not db.autocommit and not ok:
+    stmt_only = if special: (mrc == 7 or mrc == 13) and savepoint > 0 else: r.action == 2
+    if not stmt_only:
+      rollbackAll(mut db, mut main, 516)
+      now out = Stop(code: r.code, message: r.message, action: 1)
+  if db.autocommit:
+    if wrote:
+      let undo = not ok
+      if ok:
+        c = now main.commit()
+        if c is btree.Rc:
+          // vdbeCommit failed: the statement takes its code, and the
+          // transaction rolls back (sqlite3RollbackAll with SQLITE_OK). An
+          // OR FAIL constraint's message stays, as p->zErrMsg does.
+          msg = if r.code == 0: errorText(c.code) else: r.message
+          now out = Stop(code: c.code, message: msg, action: 1)
+          now undo = true
+      if undo:
+        rb = now main.rollback(0, false)
+        reloaded = reloadIfChanged(mut db, mut main)
+    if db.active == 0: e = now main.commit()
+    return out
+  if savepoint > 0:
+    depth = savepoint.sub(1, saturate)
+    let s: null | btree.Rc = null
+    if not ok:
+      now s = now main.savepoint(btree.RollbackTo(), depth)
+      reloaded = reloadIfChanged(mut db, mut main)
+    if s == null: now s = now main.savepoint(btree.Release(), depth)
+    if s is btree.Rc:
+      // sqlite3VdbeCloseStatement failed: its error replaces none or a
+      // constraint's, and the whole transaction goes.
+      code = if r.code == 0 or mrc == 19: s.code else: r.code
+      message = if r.code == 0 or mrc == 19: errorText(s.code) else: r.message
+      rollbackAll(mut db, mut main, 516)
+      now out = Stop(code: code, message: message, action: 1)
+  out
+
+// doWalCallbacks with sqlite3WalDefaultHook, after a statement ends in
+// autocommit mode: a PASSIVE checkpoint once the log held this many frames
+// at the last commit (wal_autocheckpoint). Its errors are ignored.
+fn autoCheckpoint(mut main: btree.Btree):
+  n = now main.walCallback()
+  limit = main.autocheckpoint()
+  if n > 0 and limit > 0 and n >= limit: c = now main.checkpoint(0)
+
+// sqlite3RollbackAll, for ROLLBACK or an error that ends the transaction:
+// every change since BEGIN goes, and autocommit mode is back. With `trip`
+// SQLITE_ABORT_ROLLBACK (516), other runs' write cursors trip with it, and
+// their read cursors too if the schema changed; with 0 (a failed COMMIT)
+// they are saved.
+fn rollbackAll(mut db: Db, mut main: btree.Btree, trip: int):
+  changed = main.getMeta(1) != db.trans_cookie
+  rb = now main.rollback(trip, not changed)
+  reloaded = reloadIfChanged(mut db, mut main)
+  now db.writes = db.writes.add(1, saturate)
+  now db.autocommit = true
+
+// After a rollback: read the schema again if a rolled-back statement had
+// changed it, in a read transaction, as sqlite3Init reads it. A rollback
+// with no cursor open has ended the transaction (btreeEndTransaction);
+// endStatement's commit ends the one begun here. On an error the old
+// schema stays, with its cookie unlike the file's, so the next
+// statement's OP_Transaction reads it again and reports the error.
+fn reloadIfChanged(mut db: Db, mut main: btree.Btree) -> null | EngineError:
+  if main.getMeta(1) == db.schema.cookie: return null
+  began = now main.beginTrans(false)
+  if began is btree.Rc: return rcError(began.code)
+  loaded = loadSchema(mut main)
+  if loaded is EngineError: return loaded
+  setSchema(mut db, withTemp(loaded, db.schema.temp_tables))
+  null
+
+fn nulls(n: int) -> List<Value>:
+  mut out: List<Value> = []
+  while out.length() < n:
+    now out.push(SqlNull())
+  out
+
+// SQLite's message for a result code (sqlite3ErrStr).
+pub fn rcError(code: int) -> EngineError:
+  EngineError(code: code, message: errorText(code))
+
+// SQLite's own text for a result code (sqlite3ErrStr, main.c): the
+// extended codes take their primary code's text.
+pub fn errorText(code: int) -> str:
+  if code == 516: return "abort due to ROLLBACK"
+  if code == 100: return "another row available"
+  if code == 101: return "no more rows available"
+  if:
+    | code.bitAnd(255) == 0: "not an error"
+    | code.bitAnd(255) == 1: "SQL logic error"
+    | code.bitAnd(255) == 3: "access permission denied"
+    | code.bitAnd(255) == 4: "query aborted"
+    | code.bitAnd(255) == 5: "database is locked"
+    | code.bitAnd(255) == 6: "database table is locked"
+    | code.bitAnd(255) == 7: "out of memory"
+    | code.bitAnd(255) == 8: "attempt to write a readonly database"
+    | code.bitAnd(255) == 9: "interrupted"
+    | code.bitAnd(255) == 10: "disk I/O error"
+    | code.bitAnd(255) == 11: "database disk image is malformed"
+    | code.bitAnd(255) == 12: "unknown operation"
+    | code.bitAnd(255) == 13: "database or disk is full"
+    | code.bitAnd(255) == 14: "unable to open database file"
+    | code.bitAnd(255) == 15: "locking protocol"
+    | code.bitAnd(255) == 17: "database schema has changed"
+    | code.bitAnd(255) == 18: "string or blob too big"
+    | code.bitAnd(255) == 19: "constraint failed"
+    | code.bitAnd(255) == 20: "datatype mismatch"
+    | code.bitAnd(255) == 21: "bad parameter or other API misuse"
+    | code.bitAnd(255) == 23: "authorization denied"
+    | code.bitAnd(255) == 25: "column index out of range"
+    | code.bitAnd(255) == 26: "file is not a database"
+    | code.bitAnd(255) == 27: "notification message"
+    | code.bitAnd(255) == 28: "warning message"
+    | else: "unknown error"

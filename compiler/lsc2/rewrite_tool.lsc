@@ -1,0 +1,587 @@
+// `lsc2 refactor rewrite`: typed tree rewrite rules. It runs a rule, the compiler's own
+// (compiler/lsc2/rules/, carried in rewrite_builtin.lsc) or a project's (`--rules <file.lscq>`), on
+// the program at a source, proves the edits (rewrite_edit.lsc, `rwProve`), formats each file it
+// edits that was formatted, and writes them as `lsc refactor rename` does (`rfWriteAll`). The Rust
+// lsc has no rewrite: its `lsc refactor rewrite` names this command.
+import sha256
+
+fn rewriteUsage() -> str:
+  joinTexts(
+    [
+      "usage: lsc refactor rewrite [--check | --diff] [--json] [--exit-changed] [--rules <file.lscq>]... <rule> [<file | dir>]"
+      "       lsc refactor rewrite --list [--rules <file.lscq>]..."
+      "       lsc refactor rewrite --test <file.lscq>..."
+      ""
+      "Runs a rewrite rule on the program (the file or folder given, `.` by"
+      "default). A rule's match is LightScript code with holes, matched by"
+      "type and resolution; its rewrite keeps the code each hole matched, and"
+      "the comments in it. The program must check before and after, every"
+      "name kept must read the binding it read, every type kept must stay,"
+      "and no warning may be added, or the edit is left and the reason"
+      "printed. Each file that was formatted is formatted after."
+      ""
+      "  --check         print each match and its rewrite; write nothing"
+      "  --diff          print a unified diff of the files; write nothing"
+      "  --json          print one JSON object: the matches and the files"
+      "  --exit-changed  exit 1 when there is a match"
+      "  --rules <file>  add a rule file's rules"
+      "  --list          list every rule, with its kind and message"
+      "  --test <file>   run each rule's examples in a rule file"
+    ]
+    "\n"
+  )
+
+// One match: where, the rule, the code matched and its rewrite, or why
+// it is left (`left`), or "" for both where the rule only finds.
+struct RwFinding:
+  file: str
+  line: int
+  col: int
+  rule: str
+  message: str
+  before: str
+  after: str
+  left: str
+
+// A run's matches, and each file it changes.
+struct RwOutcome:
+  findings: List<RwFinding>
+  changed: List<RfChanged>
+
+// An edit planned in file `file`, for finding `finding`.
+struct RwPlanned:
+  file: int
+  edit: RwEdit
+  finding: int
+
+// The rules of each of the compiler's rule files, then of each of
+// `extra`'s, compiled; or why one cannot be.
+fn rwLoadRules[fs.read](extra: List<str>) -> List<RwCompiled> | str:
+  mut sources: List<(str, str)> = rwBuiltinRuleFiles()
+  for path in extra:
+    read <= fs.readTextStrict(path)
+    if read is IoError:
+      message <= unreadable(path, read)
+      return message
+    now sources.push((shownPath(path), read))
+  mut out: List<RwCompiled> = []
+  mut seen = Map<str, str>()
+  for source in sources:
+    (file, text) = source
+    rules = rwReadRules(file, text)
+    if rules is RwBadRule: return rules.message
+    for rule in rules:
+      if other := seen.get(rule.id):
+        return f'${file}:${rule.line}: the rule `${rule.id}` is in ${other} already'
+      now seen[rule.id] = file
+      compiled = rwCompile(rule)
+      if compiled is RwBadRule: return compiled.message
+      now out.push(compiled)
+  out
+
+// The index of the module that joined line `line` is in, or -1.
+fn rwUnitOf(units: List<ModuleUnit>, line: int) -> int:
+  let found = -1
+  let best = 0
+  let i = 0
+  for unit in units:
+    if unit.first_line <= line and unit.first_line >= best:
+      now found = i
+      now best = unit.first_line
+    now i = i.add(1, saturate)
+  found
+
+// `text` on one line, as a report shows a match: its lines joined by
+// ` / `, without their indentation.
+fn rwOneLine(text: str) -> str:
+  mut parts: List<str> = []
+  for line in text.split("\n"):
+    part = line.trimStart()
+    if part != "": now parts.push(part)
+  joinTexts(parts, " / ")
+
+// The edits of `planned`, each file's made, for the proof.
+fn rwFileEditsOf(texts: List<str>, planned: List<RwPlanned>) -> List<RwFileEdits>:
+  mut by_file = Map<int, List<RwEdit>>()
+  mut order: List<int> = []
+  for p in planned:
+    if not by_file.has(p.file): now order.push(p.file)
+    mut edits = by_file.get(p.file) ?: []
+    now edits.push(p.edit)
+    now by_file[p.file] = edits
+  mut out: List<RwFileEdits> = []
+  for i in order:
+    (after, kept, starts, _) = rwApply(texts.get(i) ?: "", by_file.get(i) ?: [])
+    now out.push(RwFileEdits(index: i, edits: kept, after: after, starts: starts))
+  out
+
+// Notes that finding `at` is left, and why.
+fn rwLeave(mut findings: List<RwFinding>, at: int, why: str):
+  f = findings.get(at) ?: return
+  if at >= 0 and at < findings.length(): now findings[at] = RwFinding(...f, left: why)
+
+// The rules `rules` run on the program of modules `units`, whose files
+// `files` start on the joined lines `starts` and hold `texts`; `own` says
+// which files are the program's own, which alone it edits.
+fn rwEngine[args, fs.read, task](
+  rules: List<RwCompiled>
+  units: List<ModuleUnit>
+  files: List<str>
+  starts: List<int>
+  texts: List<str>
+  own: List<bool>
+) -> RwOutcome | RfFailure | RfAside:
+  checking <= rfCheck(units, files, starts)
+  if checking is RfFailed:
+    d = checking.d
+    if isAside(d): return RfAside(what: d.message)
+    failure = rfFailureOf(files, starts, d)
+    return RfFailure(
+      ...failure
+      message: "lsc refactor rewrite needs a program that checks: " + failure.message
+    )
+  checked = checking
+  limit = rwOwnLimit(checked, units.length())
+  mut findings: List<RwFinding> = []
+  mut planned: List<RwPlanned> = []
+  let i = 0
+  for file in files:
+    index = i
+    now i = i.add(1, saturate)
+    if not (own.get(index) ?: false): continue
+    text = texts.get(index) ?: ""
+    parsed = rwTree(text)
+    if parsed is Diagnostic: continue
+    tree = parsed
+    target = RwTarget(
+      tree: tree
+      typed: checked.typed
+      checked: rwPair(tree, checked.program, limit, starts.get(index) ?: 1)
+      comments: rwComments(text)
+    )
+    for rule in rules:
+      for m in rwMatches(rule, target):
+        first = m.nodes.get(0) ?: continue
+        last = m.nodes.get(m.nodes.length().sub(1, saturate)) ?: first
+        start = tree.startOf(first)
+        n = tree.node(first)
+        let line = n.line
+        let col = n.col
+        if start >= 0:
+          (line_at, col_at) = rwLineCol(tree.bytes, tree.lines, start)
+          now line = line_at
+          now col = col_at
+        before = if start >= 0: tree.between(start, tree.endOf(last)) else: ""
+        let after = ""
+        let left = ""
+        if rule.rewrite_code is RwPattern:
+          made = rwRender(rule, m, target)
+          if made is RwRefused:
+            now left = made.message
+          else:
+            now after = made.text
+            now planned.push(RwPlanned(file: index, edit: made, finding: findings.length()))
+        now findings.push(
+          RwFinding(
+            file: shownPath(file)
+            line: line
+            col: col
+            rule: rule.rule.id
+            message: rule.rule.message
+            before: before
+            after: after
+            left: left
+          )
+        )
+  // Overlapping edits: the first in each file is kept.
+  mut kept: List<RwPlanned> = []
+  for p in planned:
+    let overlaps = false
+    for k in kept:
+      if k.file == p.file and p.edit.start < k.edit.end and k.edit.start < p.edit.end:
+        now overlaps = true
+    if overlaps:
+      rwLeave(mut findings, p.finding, "it overlaps another match: run the rule again")
+      continue
+    now kept.push(p)
+  // The proof, of all the edits together, else of each alone.
+  let accepted: List<RwPlanned> = []
+  if kept.length() > 0:
+    together <= rwProve(units, files, starts, texts, checked, rwFileEditsOf(texts, kept))
+    if together is null:
+      now accepted = kept
+    else:
+      let mut passed: List<RwPlanned> = []
+      for p in kept:
+        let why = together
+        if kept.length() > 1:
+          alone <= rwProve(units, files, starts, texts, checked, rwFileEditsOf(texts, [p]))
+          if alone is null:
+            now passed.push(p)
+            continue
+          now why = alone
+        rwLeave(mut findings, p.finding, why)
+      if passed.length() > 1:
+        again <= rwProve(units, files, starts, texts, checked, rwFileEditsOf(texts, passed))
+        if again is str:
+          for p in passed:
+            rwLeave(mut findings, p.finding, "with the other edits: " + again)
+          now passed = []
+      now accepted = passed
+  // Each file changed: its edits made, then formatted if it was.
+  mut changed: List<RfChanged> = []
+  for f in rwFileEditsOf(texts, accepted):
+    before = texts.get(f.index) ?: ""
+    let after = f.after
+    formatted = format(before)
+    if formatted is str and formatted == before:
+      again = format(after)
+      if again is str: now after = again
+    if after == before: continue
+    bytes = before.bytes()
+    lines = rfLineStarts(bytes)
+    mut edits: List<RfFileEdit> = []
+    for e in f.edits:
+      (line, col) = rwLineCol(bytes, lines, e.start)
+      now edits.push(
+        RfFileEdit(
+          line: line
+          col: col
+          start: e.start
+          end: e.end
+          old_text: sliceText(bytes, e.start, e.end)
+          new_text: e.text
+        )
+      )
+    path = files.get(f.index) ?: ""
+    now changed.push(
+      RfChanged(file: shownPath(path), path: path, before: before, after: after, edits: edits)
+    )
+  RwOutcome(findings: findings, changed: changed)
+
+// The examples of `rule`: null when each gives what it says, else what
+// went wrong.
+fn rwRunExample[args, fs.read, task](rule: RwCompiled, example: RwExample) -> null | str:
+  file = example.name + ".lsc"
+  units = [
+    ModuleUnit(
+      package: ""
+      path: []
+      deps: []
+      files: [file]
+      text: joinedText(example.before)
+      first_line: 1
+    )
+  ]
+  ran <= rwEngine([rule], units, [file], [1], [example.before], [true])
+  if ran is RfFailure: return "before: " + rfFailureText(ran)
+  if ran is RfAside: return "lsc2 stands aside: " + ran.what
+  let got = example.before
+  for c in ran.changed:
+    now got = c.after
+  wanted = if example.unchanged: example.before else: example.after
+  if got == wanted: return null
+  let left = ""
+  for f in ran.findings:
+    if f.left != "": now left = f'\n  left at line ${f.line}: ${f.left}'
+  f'gave\n${got}wanted\n${wanted}' + left
+
+// `--test`: each example of each rule in `paths`, with its result.
+fn rwTest[args, fs.read, log, task](paths: List<str>, json: bool) -> int in 0..255:
+  let failed = 0
+  let passed = 0
+  mut lines: List<str> = []
+  for path in paths:
+    read <= fs.readTextStrict(path)
+    if read is IoError:
+      message <= unreadable(path, read)
+      _ <= log.err(errorLine(message))
+      return 1
+    rules = rwReadRules(shownPath(path), read)
+    if rules is RwBadRule:
+      _ <= log.err(errorLine(rules.message))
+      return 1
+    for rule in rules:
+      compiled = rwCompile(rule)
+      if compiled is RwBadRule:
+        _ <= log.err(errorLine(compiled.message))
+        return 1
+      for example in rule.examples:
+        result <= rwRunExample(compiled, example)
+        name = f'${rule.id}/${example.name}'
+        if result is str:
+          now failed = failed.add(1, saturate)
+          now lines.push(f'${shownPath(path)}:${example.line}: ${name}: failed: ${result}')
+        else:
+          now passed = passed.add(1, saturate)
+          now lines.push(f'${name}: ok')
+  now lines.push(
+    f'lsc refactor rewrite --test: ${rfPlural(passed, "example")} passed, ${failed} failed'
+  )
+  _ <= log.out(joinTexts(lines, "\n"))
+  if failed > 0: return 1
+  0
+
+// A unified diff of `before` and `after`, one hunk from the first line
+// that differs to the last.
+fn rwDiff(file: str, before: str, after: str) -> str:
+  old = before.lines()
+  new = after.lines()
+  let head = 0
+  while (
+    head < old.length()
+    and head < new.length()
+    and (old.get(head) ?: "") == (new.get(head) ?: "")
+  ):
+    now head = head.add(1, saturate)
+  let tail = 0
+  while (
+    tail < old.length().sub(head, saturate)
+    and tail < new.length().sub(head, saturate)
+    and (old.get(old.length().sub(1, saturate).sub(tail, saturate)) ?: "")
+    == (new.get(new.length().sub(1, saturate).sub(tail, saturate)) ?: "")
+  ):
+    now tail = tail.add(1, saturate)
+  old_count = old.length().sub(head, saturate).sub(tail, saturate)
+  new_count = new.length().sub(head, saturate).sub(tail, saturate)
+  mut out = [
+    f'--- a/${file}'
+    f'+++ b/${file}'
+    f'@@ -${head.add(1, saturate)},${old_count} +${head.add(1, saturate)},${new_count} @@'
+  ]
+  let i = head
+  while i < head.add(old_count, saturate):
+    now out.push("-" + (old.get(i) ?: ""))
+    now i = i.add(1, saturate)
+  now i = head
+  while i < head.add(new_count, saturate):
+    now out.push("+" + (new.get(i) ?: ""))
+    now i = i.add(1, saturate)
+  joinTexts(out, "\n")
+
+// The report of a run, as `lsc fix` prints its edits; without its last
+// line feed.
+fn rwOutcomeText(outcome: RwOutcome, rule: str, check: bool) -> str:
+  mut out: List<str> = []
+  let edits = 0
+  let left = 0
+  for f in outcome.findings:
+    at = f'${f.file}:${f.line}: ${f.rule}'
+    if f.left != "":
+      now left = left.add(1, saturate)
+      now out.push(f'${at}: left: ${f.left}')
+    elif f.after == "":
+      now out.push(f'${at}: ${f.message}')
+    else:
+      now edits = edits.add(1, saturate)
+      (b, a) = rfShownChange(rwOneLine(f.before), rwOneLine(f.after))
+      now out.push(f'${at}: `${b}` -> `${a}`')
+  if outcome.findings.length() == 0:
+    now out.push(f'lsc refactor rewrite: no match of `${rule}`')
+    return joinTexts(out, "\n")
+  verb = if check: "would make" else: "made"
+  let summary = f'lsc refactor rewrite: ${rule}: ${verb} ${rfPlural(edits, "edit")} in ${rfPlural(outcome.changed.length(), "file")}'
+  if left > 0: now summary = summary + f'; left ${rfPlural(left, "match")}'
+  now out.push(summary)
+  joinTexts(out, "\n")
+
+fn rwOutcomeJson(outcome: RwOutcome, rule: str, written: bool) -> str:
+  mut matches: List<str> = []
+  for f in outcome.findings:
+    now matches.push(
+      (
+        "{\"file\": "
+        + jsonText(f.file)
+        + f', "line": ${f.line}, "column": ${f.col}, "rule": '
+        + jsonText(f.rule)
+        + ", \"message\": "
+        + jsonText(f.message)
+        + ", \"old\": "
+        + jsonText(f.before)
+        + ", \"new\": "
+        + jsonText(f.after)
+        + ", \"left\": "
+        + jsonText(f.left)
+        + "}"
+      )
+    )
+  mut files: List<str> = []
+  for c in outcome.changed:
+    mut edits: List<str> = []
+    for e in c.edits:
+      now edits.push(
+        (
+          f'{"line": ${e.line}, "column": ${e.col}, "start": ${e.start}, "end": ${e.end}, "old": '
+          + jsonText(e.old_text)
+          + ", \"new\": "
+          + jsonText(e.new_text)
+          + "}"
+        )
+      )
+    now files.push(
+      (
+        "{\"file\": "
+        + jsonText(c.file)
+        + ", \"sha256\": \""
+        + sha256.sha256Hex(c.before.bytes())
+        + "\", \"edits\": ["
+        + joinTexts(edits, ", ")
+        + "]}"
+      )
+    )
+  (
+    "{\"command\": \"rewrite\", \"rule\": "
+    + jsonText(rule)
+    + ", \"matches\": ["
+    + joinTexts(matches, ", ")
+    + "], \"files\": ["
+    + joinTexts(files, ", ")
+    + "], \"written\": "
+    + (if written: "true" else: "false")
+    + "}"
+  )
+
+// `lsc2 refactor rewrite ...`: `given` are the words after `rewrite`.
+// `pid` names the files it stages, as `lsc refactor rename`'s do.
+fn rewriteTool[args, env, fs.read, fs.write, log, task](
+  given: List<str>
+  pid: int
+) -> int in 0..255:
+  if given.contains("--help") or given.contains("-h"):
+    _ <= log.out(rewriteUsage())
+    return 0
+  let check = false
+  let diff = false
+  let json = false
+  let exit_changed = false
+  let list = false
+  mut rule_files: List<str> = []
+  mut tests: List<str> = []
+  mut positional: List<str> = []
+  let i = 0
+  while i < given.length():
+    arg = given.get(i) ?: ""
+    now i = i.add(1, saturate)
+    if arg == "--check":
+      now check = true
+    elif arg == "--diff":
+      now diff = true
+    elif arg == "--json":
+      now json = true
+    elif arg == "--exit-changed":
+      now exit_changed = true
+    elif arg == "--list":
+      now list = true
+    elif arg == "--rules" or arg == "--test":
+      value = given.get(i) ?: ""
+      now i = i.add(1, saturate)
+      if value == "":
+        _ <= log.err(errorLine(f'`${arg}` takes a rule file\n\n${rewriteUsage()}'))
+        return 1
+      if arg == "--rules": now rule_files.push(value) else: now tests.push(value)
+    elif arg.startsWith("-"):
+      _ <= log.err(
+        errorLine(f'`${arg}` is not a flag of `lsc refactor rewrite`\n\n${rewriteUsage()}')
+      )
+      return 1
+    else:
+      now positional.push(arg)
+  if tests.length() > 0:
+    tested <= rwTest(tests, json)
+    return tested
+  loaded_rules <= rwLoadRules(rule_files)
+  if loaded_rules is str:
+    _ <= log.err(errorLine(loaded_rules))
+    return 1
+  rules = loaded_rules
+  if list:
+    mut lines: List<str> = []
+    for r in rules:
+      now lines.push(f'${r.rule.id}  ${r.rule.kind}  ${r.rule.message}  (${r.rule.file})')
+    _ <= log.out(joinTexts(lines, "\n"))
+    return 0
+  id = positional.get(0) ?: ""
+  if id == "":
+    _ <= log.err(
+      errorLine(
+        (
+          "`lsc refactor rewrite` takes a rule: `lsc refactor rewrite --list` lists them\n\n"
+          + rewriteUsage()
+        )
+      )
+    )
+    return 1
+  let picked: List<RwCompiled> = []
+  for r in rules:
+    if r.rule.id == id: now picked = [r]
+  if picked.length() == 0:
+    _ <= log.err(errorLine(f'there is no rule `${id}`: `lsc refactor rewrite --list` lists them'))
+    return 1
+  path = positional.get(1) ?: "."
+  if positional.length() > 2:
+    _ <= log.out(f'${path}: stands aside: more than one source')
+    return standsAside()
+  loading <= rfLoad(path, [])
+  if loading is RfAside:
+    _ <= log.out(f'${path}: stands aside: ${loading.what}')
+    return standsAside()
+  if loading is RfFailure:
+    _ <= log.err(errorLine(rfFailureText(loading)))
+    return 1
+  loaded = loading
+  joined = rfJoined(loaded.units)
+  total = sourceLines(joined)
+  joined_bytes = joined.bytes()
+  noting <= rfInputs(
+    loaded.units
+    loaded.files
+    loaded.starts
+    total
+    joined_bytes
+    rfLineStarts(joined_bytes)
+  )
+  if noting is RfAside:
+    _ <= log.out(f'${path}: stands aside: ${noting.what}')
+    return standsAside()
+  inputs = noting
+  mut texts: List<str> = []
+  mut own: List<bool> = []
+  let k = 0
+  for input in inputs:
+    now texts.push(input.text)
+    u = rwUnitOf(loaded.units, loaded.starts.get(k) ?: 1)
+    now own.push((loaded.units.get(u) ?: noModuleUnit()).package == "" and input.on_disk)
+    now k = k.add(1, saturate)
+  ran <= rwEngine(picked, loaded.units, loaded.files, loaded.starts, texts, own)
+  if ran is RfAside:
+    _ <= log.out(f'${path}: stands aside: ${ran.what}')
+    return standsAside()
+  if ran is RfFailure:
+    if json:
+      // `rename`'s failure object, named for this command.
+      shown = rfFailureJson(ran).replace("{\"command\": \"rename\",", "{\"command\": \"rewrite\",")
+      _ <= log.out(shown)
+    else:
+      _ <= log.err(errorLine(rfFailureText(ran)))
+    return 1
+  outcome = ran
+  writes = not check and not diff
+  if writes and outcome.changed.length() > 0:
+    wrote <= rfWriteAll(outcome.changed, inputs, pid)
+    if wrote is RfAside:
+      _ <= log.out(f'${path}: stands aside: ${wrote.what}')
+      return standsAside()
+    if wrote is RfFailure:
+      _ <= log.err(errorLine(rfFailureText(wrote)))
+      return 1
+  if json:
+    _ <= log.out(rwOutcomeJson(outcome, id, writes))
+  elif diff:
+    mut parts: List<str> = []
+    for c in outcome.changed:
+      now parts.push(rwDiff(c.file, c.before, c.after))
+    if parts.length() > 0: _ <= log.out(joinTexts(parts, "\n"))
+  else:
+    _ <= log.out(rwOutcomeText(outcome, id, not writes))
+  if exit_changed and outcome.findings.length() > 0: return 1
+  0

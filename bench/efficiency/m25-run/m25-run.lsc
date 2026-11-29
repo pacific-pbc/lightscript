@@ -1,0 +1,596 @@
+#!/usr/bin/env -S lsc run
+// Usage, from the repository root, after `cargo build --release`:
+//   lsc run bench/efficiency/m25-run -- [runs]
+// The port of bench/efficiency/m25-run.mjs, the M25 benchmark (see
+// docs/m25-generators.md). It builds m25-generator.lsc and m25-while.lsc
+// with target/release/lsc into a new temporary folder, beside each one's IR
+// (`lsc ir`) and the IR that clang -O2 makes of it. It runs each executable
+// 3 times to warm it, then takes `runs` samples (21 by default, at least 3)
+// in pairs, alternating which one runs first, each sample one run timed by
+// `clock.monoNs()`, as m25-run.mjs timed one run by `process.hrtime`; each
+// run must print 49999995000000. It prints the machine, the median wall time of each, the
+// generator's overhead over the while loop, and the folder, and writes the
+// samples and medians to results.json there. It prints the same lines as
+// m25-run.mjs and writes the same files.
+//
+// Gaps, with the behaviour kept:
+// 1. A program cannot learn where its source lives: the repository root is
+//    `PWD`, which the shell exports, so the port runs from the root.
+//    m25-run.mjs found the root from its own path.
+// 2. The machine line comes from commands, where node asked the system
+//    itself. `uname -sm` gives the platform and the architecture, with
+//    node's names for them (aarch64 is arm64, x86_64 is x64). On macOS,
+//    `sysctl` gives the model, the CPU count, and the raw load averages, so
+//    the loads are node's exact values. On Linux, the model is the first
+//    `model name` line of /proc/cpuinfo (node may name ARM CPUs otherwise),
+//    the count is `getconf _NPROCESSORS_ONLN`, and the loads are
+//    /proc/loadavg's. If a command fails, the model is `unknown`, the count
+//    0 and each load 0.
+// 3. A failure prints `Error: <message>` and exits 1, as node did, but
+//    without node's source line and stack trace. Where the system refused a
+//    step (a program that cannot start, a file that cannot be written), the
+//    message is lsc's, not node's.
+// 4. node stopped a command after 1 MiB of output (spawnSync's maxBuffer);
+//    the port reads all of it. The .ll files hold `lsc ir`'s bytes as they
+//    are; node decoded them as UTF-8 first, which changed only bytes that
+//    were not UTF-8.
+// 5. The folder is `fs.makeTempDir`'s: `TMPDIR` resolved to its real path,
+//    and 16 random letters and digits after `lsc-m25-benchmark-`, where node
+//    kept `TMPDIR` as it was and added 6.
+// 6. The runs argument is read as JavaScript's `Number` reads it, except
+//    that only ASCII white space around it is ignored, and a value of 2^63
+//    or more is refused.
+
+struct Failure:
+  message: str
+
+// For a byte that leads a UTF-8 sequence: the count of bytes that follow
+// it, and the range the first of them must be in. `need` is 0 for a byte
+// that cannot lead one.
+struct Lead:
+  need: int
+  low: int
+  high: int
+
+fn names() -> List<str>:
+  ["m25-generator", "m25-while"]
+
+// What each run must print.
+fn expected() -> str:
+  "49999995000000\n"
+
+// The byte at `at`, or -1 past either end.
+fn byteAt(bytes: Bytes, at: int) -> int:
+  b = bytes.get(at)
+  if b is null: return -1
+  int(b)
+
+fn part(bytes: Bytes, from: int, to: int) -> Bytes:
+  bytes.slice(from, to) ?: "".bytes()
+
+fn lead(b: int) -> Lead:
+  if b >= 194 and b <= 223: return Lead(need: 1, low: 128, high: 191)
+  if b == 224: return Lead(need: 2, low: 160, high: 191)
+  if b == 237: return Lead(need: 2, low: 128, high: 159)
+  if b >= 225 and b <= 239: return Lead(need: 2, low: 128, high: 191)
+  if b == 240: return Lead(need: 3, low: 144, high: 191)
+  if b >= 241 and b <= 243: return Lead(need: 3, low: 128, high: 191)
+  if b == 244: return Lead(need: 3, low: 128, high: 143)
+  Lead(need: 0, low: 0, high: 0)
+
+// `bytes` as node's UTF-8 decoding read them: each longest start of a
+// sequence that is not UTF-8, or a byte that cannot start one, becomes
+// U+FFFD.
+fn lossyText(bytes: Bytes) -> str:
+  mut out = Bytes.withCapacity(bytes.length())
+  let i = 0
+  while i < bytes.length():
+    b = byteAt(bytes, i)
+    l = lead(b)
+    let j = i.add(1, saturate)
+    let low = l.low
+    let high = l.high
+    let got = 0
+    while got < l.need:
+      c = byteAt(bytes, j)
+      if c < low or c > high: break
+      now j = j.add(1, saturate)
+      now got = got.add(1, saturate)
+      now low = 128
+      now high = 191
+    if b < 128 or (l.need > 0 and got == l.need):
+      now out.append(part(bytes, i, j))
+    else:
+      now out.append("�".bytes())
+    now i = j
+  text = out.text()
+  if text is str: return text
+  ""
+
+// JSON.stringify of a string: `"` and `\` escaped, \b, \f, \n, \r and \t
+// by name, and every other control character as \u00XX.
+fn jsonString(text: str) -> str:
+  hex = "0123456789abcdef"
+  let out = "\""
+  for c in text.chars():
+    code = byteAt(c.bytes(), 0)
+    if c == "\"":
+      now out = out + "\\\""
+    elif c == "\\":
+      now out = out + "\\\\"
+    elif c == "\u{8}":
+      now out = out + "\\b"
+    elif c == "\u{c}":
+      now out = out + "\\f"
+    elif c == "\n":
+      now out = out + "\\n"
+    elif c == "\r":
+      now out = out + "\\r"
+    elif c == "\t":
+      now out = out + "\\t"
+    elif code >= 0 and code < 32:
+      high = hex.slice(code / 16, code / 16 + 1) ?: "0"
+      low = hex.slice(code % 16, code % 16 + 1) ?: "0"
+      now out = out + "\\u00" + high + low
+    else:
+      now out = out + c
+  out + "\""
+
+// `n` zeros.
+fn zeros(n: int) -> str:
+  let text = ""
+  let i = 0
+  while i < n:
+    now text = text + "0"
+    now i = i.add(1, saturate)
+  text
+
+// A whole number in decimal, with an optional `-`; 0 for anything else.
+fn wholeNumber(text: str) -> int:
+  let digits = text
+  negative = text.startsWith("-")
+  if negative: now digits = text.slice(1, text.length()) ?: ""
+  let n = 0
+  for c in digits.chars():
+    d = "0123456789".indexOf(c)
+    if d is null: return 0
+    now n = n.mul(10, saturate).add(d, saturate)
+  if negative: 0.sub(n, saturate) else: n
+
+// JavaScript's `String(x)` for a number: the shortest digits that read
+// back as x, which lsc's `text()` gives too, written out from 1e-6 up to
+// below 1e21, and with an exponent (`1e+21`, `1e-7`) outside that range.
+fn jsNumber(x: float64) -> str:
+  if x.isNan(): return "NaN"
+  if x == 0.0: return "0"
+  sign = if x < 0.0: "-" else: ""
+  magnitude = if x < 0.0: -x else: x
+  if magnitude.isInfinite(): return sign + "Infinity"
+  shown = magnitude.text()
+  let mantissa = shown
+  let exponent = 0
+  e_at = shown.indexOf("e")
+  if e_at is int:
+    now mantissa = shown.slice(0, e_at) ?: ""
+    now exponent = wholeNumber(shown.slice(e_at.add(1, saturate), shown.length()) ?: "")
+  let whole = mantissa
+  let fraction = ""
+  point = mantissa.indexOf(".")
+  if point is int:
+    now whole = mantissa.slice(0, point) ?: ""
+    now fraction = mantissa.slice(point.add(1, saturate), mantissa.length()) ?: ""
+  // x is 0.<digits> * 10^n.
+  let digits = whole + fraction
+  let n = whole.length().add(exponent, saturate)
+  while digits.startsWith("0"):
+    now digits = digits.slice(1, digits.length()) ?: ""
+    now n = n.sub(1, saturate)
+  while digits.endsWith("0"):
+    now digits = digits.slice(0, digits.length() - 1) ?: ""
+  k = digits.length()
+  if k <= n and n <= 21: return sign + digits + zeros(n - k)
+  if n > 0 and n <= 21: return sign + (digits.slice(0, n) ?: "") + "." + (digits.slice(n, k) ?: "")
+  if n > -6 and n <= 0: return sign + "0." + zeros(0 - n) + digits
+  power = n.sub(1, saturate)
+  power_text = if power >= 0: "+" + power.text() else: power.text()
+  if k == 1: return sign + digits + "e" + power_text
+  sign + (digits.slice(0, 1) ?: "") + "." + (digits.slice(1, k) ?: "") + "e" + power_text
+
+// A number in results.json: JSON.stringify writes NaN and the infinities
+// as null.
+fn jsonNumber(x: float64) -> str:
+  if x.isNan() or x.isInfinite(): return "null"
+  jsNumber(x)
+
+// JavaScript's `x.toFixed(digits)`: the exact binary value rounded to
+// `digits` decimals, a tie to the larger value, with `-` before a value
+// below 0; from 1e21 up, the number as `String(x)` writes it. lsc has no
+// fixed-point formatting, so this works on the bits: x is m * 2^e, and
+// m * 10^digits * 2^e is rounded to a whole number in uint128 arithmetic.
+// Below 1e21, m * 10^digits * 2^e stays below 2^90 for digits up to 6.
+fn toFixed(x: float64, digits: int in 0..6) -> str:
+  if x.isNan(): return "NaN"
+  sign = if x < 0.0: "-" else: ""
+  magnitude = if x < 0.0: -x else: x
+  if magnitude >= 1e21: return sign + jsNumber(magnitude)
+  bits = magnitude.bits()
+  biased = int(bits.shiftRight(52).bitAnd(2047))
+  fraction = uint128(bits.bitAnd(4503599627370495))
+  let mantissa: uint128 = fraction
+  let exponent = -1074
+  if biased > 0:
+    now mantissa = fraction + 4503599627370496
+    now exponent = biased - 1075
+  let scaled: uint128 = mantissa
+  let i = 0
+  while i < digits:
+    now scaled = scaled.mul(10, saturate)
+    now i = i + 1
+  let n: uint128 = 0
+  if exponent >= 0:
+    now n = scaled.shiftLeft(exponent, wrap)
+  else:
+    shift = 0 - exponent
+    // Below 2^-100, x * 10^digits is under one half: it rounds to 0.
+    if shift <= 100:
+      one: uint128 = 1
+      quotient = scaled.shiftRight(shift)
+      rest = scaled.sub(quotient.shiftLeft(shift, wrap), wrap)
+      half = one.shiftLeft(shift - 1, wrap)
+      now n = quotient
+      if rest >= half: now n = quotient.add(1, saturate)
+  let text = n.text()
+  if digits == 0: return sign + text
+  while text.length() <= digits:
+    now text = "0" + text
+  cut = text.length() - digits
+  sign + (text.slice(0, cut) ?: "") + "." + (text.slice(cut, text.length()) ?: "")
+
+fn isSpace(c: str) -> bool:
+  c == " " or c == "\t" or c == "\n" or c == "\r" or c == "\u{b}" or c == "\u{c}"
+
+fn trimmed(text: str) -> str:
+  chars = text.chars()
+  let from = 0
+  let to = chars.length()
+  while from < to and isSpace(chars.get(from) ?: ""):
+    now from = from + 1
+  while to > from and isSpace(chars.get(to - 1) ?: ""):
+    now to = to - 1
+  let out = ""
+  let i = from
+  while i < to:
+    now out = out + (chars.get(i) ?: "")
+    now i = i + 1
+  out
+
+// The digits of `text` in base `radix` (2, 8 or 16), as JavaScript reads
+// `0b`, `0o` and `0x` numbers; NaN for any other character.
+fn radixValue(text: str, radix: int) -> float64:
+  if text == "": return 0.0 / 0.0
+  let value = 0.0
+  for c in text.lower().chars():
+    d = "0123456789abcdef".indexOf(c)
+    if d is null or d >= radix: return 0.0 / 0.0
+    now value = value * radix.to(float64, nearest) + d.to(float64, nearest)
+  value
+
+// A JavaScript decimal number without its sign: digits with an optional
+// fraction and exponent, at least one digit before the exponent, or
+// `Infinity`; NaN for anything else.
+fn decimalValue(text: str) -> float64:
+  if text == "Infinity": return 1.0 / 0.0
+  let whole = ""
+  let fraction = ""
+  let power = ""
+  let power_sign = ""
+  let place = 0
+  let seen_point = false
+  for c in text.chars():
+    is_digit = "0123456789".indexOf(c) is int
+    if place == 0 and is_digit:
+      if seen_point: now fraction = fraction + c else: now whole = whole + c
+    elif place == 0 and c == "." and not seen_point:
+      now seen_point = true
+    elif place == 0 and (c == "e" or c == "E") and (whole != "" or fraction != ""):
+      now place = 1
+    elif place == 1 and (c == "+" or c == "-"):
+      now power_sign = if c == "-": "-" else: ""
+      now place = 2
+    elif place >= 1 and is_digit:
+      now power = power + c
+      now place = 2
+    else:
+      return 0.0 / 0.0
+  if whole == "" and fraction == "": return 0.0 / 0.0
+  if place == 1 or (place == 2 and power == ""): return 0.0 / 0.0
+  if whole == "": now whole = "0"
+  if fraction == "": now fraction = "0"
+  let exponent = ""
+  if power != "": now exponent = "e" + power_sign + power
+  parsed = float64.fromText(whole + "." + fraction + exponent)
+  if parsed is float64: return parsed
+  // float64.fromText refuses a value that overflows or underflows.
+  if power_sign == "-":
+    0.0
+  else:
+    1.0 / 0.0
+
+// JavaScript's `Number(text)`: white space around it is ignored, and empty
+// text is 0.
+fn numberOf(text: str) -> float64:
+  t = trimmed(text)
+  if t == "": return 0.0
+  prefix = (t.slice(0, 2) ?: "").lower()
+  rest = t.slice(2, t.length()) ?: ""
+  if prefix == "0x": return radixValue(rest, 16)
+  if prefix == "0o": return radixValue(rest, 8)
+  if prefix == "0b": return radixValue(rest, 2)
+  if t.startsWith("-"): return -decimalValue(t.slice(1, t.length()) ?: "")
+  if t.startsWith("+"): return decimalValue(t.slice(1, t.length()) ?: "")
+  decimalValue(t)
+
+// The runs argument as m25-run.mjs read it, `Number(process.argv[2] ?? 21)`,
+// or null when it is not a whole number of at least 3.
+fn runsOf(given: str | null) -> int | null:
+  if given is null: return 21
+  value = numberOf(given)
+  if value.isNan() or value.isInfinite() or value < 3.0: return null
+  whole = value.to(int, truncate, saturate)
+  if whole.to(float64, nearest) != value: return null
+  whole
+
+fn drain(stream: Stream) -> Bytes | IoError:
+  mut bytes = Bytes.withCapacity(65536)
+  while true:
+    chunk <= stream.read(max: 65536)
+    if chunk is IoError: return chunk
+    if chunk is not Bytes: break
+    now bytes.append(chunk)
+  bytes
+
+fn joined(parts: List<str>) -> str:
+  let text = ""
+  let first = true
+  for p in parts:
+    if not first: now text = text + " "
+    now text = text + p
+    now first = false
+  text
+
+// Runs `program` with `arguments` and this program's environment, its
+// standard input closed, as node's spawnSync did, and gives its standard
+// output. A program that cannot start, or a status other than 0, is
+// node's failure: `<program> <arguments>: <standard error>`.
+fn command[env, proc, task](program: str, arguments: List<str>) -> Bytes | Failure:
+  called = program + " " + joined(arguments) + ": "
+  started <= proc.start(program, args: arguments, inherit: true)
+  if started is IoError: return Failure(message: called + started.message)
+  child = started
+  now child.stdin.close()
+  errors = task drain(child.stderr)
+  out <= drain(child.stdout)
+  err <= errors
+  code <= child.wait()
+  if out is IoError: return Failure(message: called + out.message)
+  if err is IoError: return Failure(message: called + err.message)
+  if code is IoError: return Failure(message: called + code.message)
+  if code != 0: return Failure(message: called + lossyText(err))
+  out
+
+// One timed run of the executable `name` in `out`, in seconds, by the
+// monotonic clock; its output must be `expected()`. The output is checked
+// after the clock stops, as m25-run.mjs checked it.
+fn measure[env, proc, task, clock](out: str, name: str) -> float64 | Failure:
+  started = clock.monoNs()
+  output <= command(out + "/" + name, [])
+  ended = clock.monoNs()
+  if output is Failure: return output
+  got = lossyText(output)
+  if got != expected():
+    return Failure(
+      message: name + ": expected " + jsonString(expected()) + ", got " + jsonString(got)
+    )
+  took = ended - started
+  took.to(float64, nearest) / 1000000000.0
+
+fn compareNumbers(a: float64, b: float64) -> int:
+  if a < b: return -1
+  if a > b: return 1
+  0
+
+// The middle value, or the mean of the middle two.
+fn median(values: List<float64>) -> float64:
+  sorted = values.sortedWith((a, b) => compareNumbers(a, b))
+  middle = sorted.length() / 2
+  upper = sorted.get(middle) ?: 0.0
+  if sorted.length() % 2 == 1: return upper
+  lower = sorted.get(middle - 1) ?: 0.0
+  total = lower + upper
+  total / 2.0
+
+// The fields of `text` between runs of white space.
+fn fields(text: str) -> List<str>:
+  mut out: List<str> = []
+  for word in text.replace("\t", " ").replace("\n", " ").split(" "):
+    if word != "": now out.push(word)
+  out
+
+fn chomp(text: str) -> str:
+  let s = text
+  while s.endsWith("\n"):
+    now s = s.slice(0, s.length() - 1) ?: ""
+  s
+
+// node's name for the architecture that `uname -m` gives.
+fn nodeArch(machine: str) -> str:
+  if machine == "aarch64": return "arm64"
+  if machine == "x86_64" or machine == "amd64": return "x64"
+  if machine == "i386" or machine == "i686": return "ia32"
+  if machine.startsWith("armv"): return "arm"
+  if machine == "ppc64le": return "ppc64"
+  machine
+
+// The little-endian unsigned number in `size` bytes of `bytes` at `at`.
+fn littleEndian(bytes: Bytes, at: int, size: int) -> int:
+  let n = 0
+  let i = size
+  while i > 0:
+    now i = i - 1
+    now n = n.mul(256, saturate).add(int(bytes.get(at.add(i, saturate)) ?: 0), saturate)
+  n
+
+// libuv's load averages on macOS, from `sysctl -b vm.loadavg`: a
+// `struct loadavg`, three 32-bit `ldavg` values and, after 4 bytes of
+// padding, a 64-bit `fscale`; each load is ldavg / fscale.
+fn macLoads(raw: Bytes) -> List<float64>:
+  if raw.length() != 24: return [0.0, 0.0, 0.0]
+  scale = littleEndian(raw, 16, 8)
+  if scale == 0: return [0.0, 0.0, 0.0]
+  mut loads: List<float64> = []
+  for at in [0, 4, 8]:
+    now loads.push(littleEndian(raw, at, 4).to(float64, nearest) / scale.to(float64, nearest))
+  loads
+
+// A number in /proc/loadavg, which always has a fraction.
+fn decimal(text: str) -> float64:
+  parsed = float64.fromText(text)
+  if parsed is float64: return parsed
+  0.0
+
+// The first line m25-run.mjs printed: `${platform()} ${arch()};
+// ${cpus()[0]?.model}; ${cpus().length} CPUs; load ${loadavg().join(', ')}`.
+fn machine[env, fs, proc, task]() -> str:
+  let platform = ""
+  let arch = ""
+  named <= command("uname", ["-sm"])
+  if named is Bytes:
+    parts = fields(lossyText(named))
+    now platform = (parts.get(0) ?: "").lower()
+    now arch = nodeArch(parts.get(1) ?: "")
+  let model = "unknown"
+  let cpus = "0"
+  let loads = [0.0, 0.0, 0.0]
+  if platform == "darwin":
+    brand <= command("sysctl", ["-n", "machdep.cpu.brand_string"])
+    if brand is Bytes: now model = chomp(lossyText(brand))
+    count <= command("sysctl", ["-n", "hw.ncpu"])
+    if count is Bytes: now cpus = chomp(lossyText(count))
+    raw <= command("sysctl", ["-b", "vm.loadavg"])
+    if raw is Bytes: now loads = macLoads(raw)
+  else:
+    info <= fs.readTextStrict("/proc/cpuinfo")
+    if info is str:
+      for line in info.split("\n"):
+        marker = "model name\t: "
+        if line.startsWith(marker):
+          now model = line.slice(marker.length(), line.length()) ?: ""
+          break
+    count <= command("getconf", ["_NPROCESSORS_ONLN"])
+    if count is Bytes: now cpus = chomp(lossyText(count))
+    averages <= fs.readTextStrict("/proc/loadavg")
+    if averages is str:
+      parts = fields(averages)
+      if parts.length() >= 3:
+        now loads = [
+          decimal(parts.get(0) ?: "")
+          decimal(parts.get(1) ?: "")
+          decimal(parts.get(2) ?: "")
+        ]
+  let shown = ""
+  for load in loads:
+    if shown != "": now shown = shown + ", "
+    now shown = shown + jsNumber(load)
+  platform + " " + arch + "; " + model + "; " + cpus + " CPUs; load " + shown
+
+// The samples of one program in results.json, as JSON.stringify(..., null,
+// 2) indents them.
+fn jsonList(values: List<float64>) -> str:
+  if values.length() == 0: return "[]"
+  let text = "["
+  let first = true
+  for v in values:
+    now text = text + (if first: "\n" else: ",\n") + "      " + jsonNumber(v)
+    now first = false
+  text + "\n    ]"
+
+fn fail[log](failure: Failure) -> int in 0..255:
+  _ <= log.err("Error: " + failure.message)
+  1
+
+fn main[args, env, fs, proc, log, task, clock]() -> int in 0..255:
+  root = env.getRaw("PWD")?.textLossy() ?: "."
+  here = root + "/bench/efficiency"
+  compiler = root + "/target/release/lsc"
+  runs = runsOf(args.list().get(0))
+  if runs is null: return await fail(Failure(message: "runs must be an integer of at least 3"))
+  made <= fs.makeTempDir("lsc-m25-benchmark-")
+  if made is IoError: return await fail(Failure(message: made.message))
+  out = made
+
+  for name in names():
+    source = here + "/" + name + ".lsc"
+    ir <= command(compiler, ["ir", source])
+    if ir is Failure: return await fail(ir)
+    built <= command(compiler, ["build", source, "-o", out + "/" + name])
+    if built is Failure: return await fail(built)
+    // lsc build removes its temporary .ll beside the binary when linking ends.
+    ll = out + "/" + name + ".ll"
+    wrote <= fs.writeBytes(ll, ir)
+    if wrote is IoError: return await fail(Failure(message: wrote.message))
+    optimized = out + "/" + name + ".optimized.ll"
+    clang <= command(
+      "clang",
+      ["-O2", "-Wno-override-module", "-S", "-emit-llvm", ll, "-o", optimized]
+    )
+    if clang is Failure: return await fail(clang)
+
+  // Warm both binaries before paired measurements; alternate which runs first.
+  let warm = 0
+  while warm < 3:
+    for name in names():
+      took <= measure(out, name)
+      if took is Failure: return await fail(took)
+    now warm = warm + 1
+  mut generator_samples: List<float64> = []
+  mut while_samples: List<float64> = []
+  let i = 0
+  while i < runs:
+    order = if i % 2 == 1: ["m25-while", "m25-generator"] else: names()
+    for name in order:
+      took <= measure(out, name)
+      if took is Failure: return await fail(took)
+      if name == "m25-generator":
+        now generator_samples.push(took)
+      else:
+        now while_samples.push(took)
+    now i = i + 1
+  generator = median(generator_samples)
+  baseline = median(while_samples)
+  described <= machine()
+  _ <= log.out(described)
+  sum = chomp(expected())
+  _ <= log.out(
+    runs.text() + " paired runs; 3 warmups each; wall time includes process startup; sum " + sum
+  )
+  _ <= log.out("generator median: " + toFixed(generator, 6) + " s")
+  _ <= log.out("while median: " + toFixed(baseline, 6) + " s")
+  overhead = toFixed((generator / baseline - 1.0) * 100.0, 2)
+  _ <= log.out("generator overhead: " + overhead + "%; target <= 5%")
+  _ <= log.out("IR and executables: " + out)
+  results = (
+    "{\n  \"runs\": "
+    + runs.text()
+    + ",\n  \"samples\": {\n    \"m25-generator\": "
+    + jsonList(generator_samples)
+    + ",\n    \"m25-while\": "
+    + jsonList(while_samples)
+    + "\n  },\n  \"generator\": "
+    + jsonNumber(generator)
+    + ",\n  \"baseline\": "
+    + jsonNumber(baseline)
+    + "\n}\n"
+  )
+  saved <= fs.writeBytes(out + "/results.json", results.bytes())
+  if saved is IoError: return await fail(Failure(message: saved.message))
+  0

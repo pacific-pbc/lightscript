@@ -1,0 +1,2201 @@
+// Common table expressions: WITH (select.c's sqlite3WithPush, searchWith
+// and resolveFromTermToCte).
+//
+// A WITH is in force for the SELECT, INSERT, UPDATE or DELETE it begins,
+// the subqueries inside included. A FROM name with no schema that a table
+// of a WITH in force has is that table, innermost WITH first, before any
+// table or view of the schema; a view's query sees its own WITH only
+// (With.bView). The table is its query in that FROM, compiled where it is
+// named, as a (select) there would be, in the scopes around that FROM: so
+// the query can read a column of an outer query, as SQLite's copy of it
+// can. The engine has no flattener and no co-routines: each use fills an
+// ephemeral table. Where SQLite materializes the table, its uses share one
+// fill (CteUse), so a write between two uses does not change the rows the
+// second reads; where it flattens the table, or reads it as a co-routine,
+// each use fills one of its own (cteShared).
+//
+// A recursive table (generateWithRecursiveQuery) is filled to the end of
+// its queue before the query that names it reads a row. SQLite reads it
+// through a co-routine where it can, so one that only the outer query's
+// LIMIT ends stops there in SQLite and never ends here.
+
+import schema
+import parse
+import ops
+import value
+import record
+import parse.{Ast}
+
+// A WITH in force: its node, in its own tree, and a number of its own,
+// which keys its tables' errors.
+struct WithFrame:
+  ast: Ast
+  node: int
+  serial: int
+
+// A FROM name that is a WITH table: its WITH's place in g.withs, its nkCte
+// node in that WITH's tree, and its place in its WITH.
+struct CteHit:
+  frame: int
+  cte: int
+  index: int
+
+// What cteEnter changed, for cteLeave.
+struct CteSaved:
+  ast: Ast
+  withs: List<WithFrame>
+  key: str
+  err: (
+    str
+    | null  // the table's error before, if it had one
+  )
+
+// sqlite3WithPush for the WITH `with_node` of g.ast, or -1 for none: the
+// depth for popWith. The WITH on top already is not pushed again, as a
+// SELECT statement pushes its WITH for its names and its code both.
+fn pushWith(mut g: G, with_node: int) -> int:
+  n = g.withs.length()
+  if with_node < 0: return n
+  top = g.withs.get(n.sub(1, saturate))
+  if top is WithFrame and top.node == with_node and top.ast.text == g.ast.text: return n
+  mut ws = g.withs
+  now g.withs = []
+  now ws.push(WithFrame(ast: g.ast, node: with_node, serial: g.with_serial))
+  now g.withs = ws
+  now g.with_serial = g.with_serial.add(1, saturate)
+  n
+
+// sqlite3SelectPopWith: the WITHs above depth `n` dropped.
+fn popWith(mut g: G, n: int):
+  mut ws = g.withs
+  now g.withs = []
+  while ws.length() > n:
+    now ws.pop()
+  now g.withs = ws
+
+// searchWith: the WITH table named `name`, innermost WITH first, or null.
+fn findCte(g: G, name: str) -> CteHit | null:
+  if g.withs.length() == 0: return null
+  key = schema.foldName(name)
+  let f = g.withs.length().sub(1, saturate)
+  while f >= 0:
+    w = g.withs.get(f) ?: break
+    let i = 0
+    for cte in w.ast.kidsFrom(w.node, 0):
+      if schema.foldName(w.ast.name(w.ast.kid(cte, 0))) == key:
+        return CteHit(frame: f, cte: cte, index: i)
+      now i = i.add(1, saturate)
+    now f = f.sub(1, saturate)
+  null
+
+// The WITH table a FROM item names: a table or a table-valued function
+// with no schema (resolveFromTermToCte), or null.
+fn cteOfItem(g: G, item: int) -> CteHit | null:
+  ast = g.ast
+  k = ast.kind(item)
+  if k != parse.nkTableRef() and k != parse.nkTableFunction(): return null
+  if ast.kid(item, 0) >= 0: return null
+  findCte(g, ast.name(ast.kid(item, 1)))
+
+fn cteKey(g: G, hit: CteHit) -> str:
+  w = g.withs.get(hit.frame) ?: return ""
+  f'${w.serial}.${hit.index}'
+
+fn cteName(g: G, hit: CteHit) -> str:
+  w = g.withs.get(hit.frame) ?: return ""
+  w.ast.name(w.ast.kid(hit.cte, 0))
+
+// The table's query.
+fn cteQuery(g: G, hit: CteHit) -> int:
+  w = g.withs.get(hit.frame) ?: return -1
+  w.ast.kid(hit.cte, 2)
+
+// resolveFromTermToCte's errors before the table's query is walked: a
+// table named inside its own query (Cte.zCteErr), one called as a function
+// (cannotBeFunction), and INDEXED BY on one.
+fn cteRefError(g: G, hit: CteHit, item: int) -> null | GenError:
+  ast = g.ast
+  err = g.cte_errs.get(cteKey(g, hit))
+  if err is str: return fail(err)
+  if ast.kind(item) == parse.nkTableFunction():
+    return fail(f'\'${ast.name(ast.kid(item, 1))}\' is not a function')
+  ib = ast.kid(item, 3)
+  if ib >= 0: return fail(f'no such index: "${ast.name(ib)}"')
+  null
+
+// Into a WITH table's query, as resolveFromTermToCte walks it: its tree,
+// the WITHs from its own outward, and `message` as the error of naming the
+// table again inside it.
+fn cteEnter(mut g: G, hit: CteHit, message: str) -> CteSaved:
+  key = cteKey(g, hit)
+  saved = CteSaved(ast: g.ast, withs: g.withs, key: key, err: g.cte_errs.get(key))
+  w = g.withs.get(hit.frame) ?: return saved
+  mut errs = g.cte_errs
+  now g.cte_errs = Map<str, str>()
+  now errs[key] = message
+  now g.cte_errs = errs
+  setAst(mut g, w.ast)
+  popWith(mut g, hit.frame.add(1, saturate))
+  saved
+
+fn cteLeave(mut g: G, saved: CteSaved):
+  setAst(mut g, saved.ast)
+  now g.withs = saved.withs
+  mut errs = g.cte_errs
+  now g.cte_errs = Map<str, str>()
+  was = saved.err
+  if was is str: now errs[saved.key] = was else: now errs.remove(saved.key)
+  now g.cte_errs = errs
+
+// The FROM item `item`, which names the WITH table `hit`, as a table: its
+// query's rows (querySource), its columns named by the WITH's list of
+// names if it has one (sqlite3ColumnsFromExprList on pCte->pCols), each
+// with the type its query gives.
+fn cteSource(mut g: G, hit: CteHit, item: int, alloc: bool) -> Source | GenError:
+  cteRefError(g, hit, item)!
+  ast = g.ast
+  alias = ast.kid(item, if ast.kind(item) == parse.nkTableFunction(): 3 else: 2)
+  name = if alias >= 0: ast.name(alias) else: ast.name(ast.kid(item, 1))
+  // MATERIALIZE shows the name the FROM item gives the table, not its
+  // alias (%!S).
+  label = ast.name(ast.kid(item, 1))
+  cte_name = cteName(g, hit)
+  at = cteAt(g, item)
+  // Whether a flattened query around the item takes it in too, read before
+  // the table is entered: the arms of a compound around it may name it.
+  let reach = false
+  if not at.known and g.eager_types: now reach = loopReaches(mut g, at.ctx, item)
+  saved = cteEnter(mut g, hit, f'circular reference: ${cte_name}')
+  // Each use of a WITH table is a copy of its own to numberViews.
+  saved_path = g.view_path
+  if g.explain == 2: now g.view_path = g.view_path + "/w" + f'${item}'
+  r = cteQuerySource(mut g, hit, name, label, alloc, alias >= 0, at, reach)
+  cteLeave(mut g, saved)
+  now g.view_path = saved_path
+  r
+
+// Where a WITH table is named, as the flattener and
+// fromClauseTermCanBeCoroutine read it.
+struct CteAt:
+  known: bool  // core() is making the FROM the item is in
+  node: int  // the item
+  ctx: FromCtx
+  at: int  // the item's place in the FROM
+  join: int  // its join
+  next_join: int  // the join of the item after it, or 0
+  same_after: bool  // an item after it names the same table (isSelfJoinView)
+
+// No place in a FROM: a view read for its columns alone.
+fn noCteAt() -> CteAt:
+  CteAt(known: false, node: -1, ctx: noFromCtx(), at: 0, join: 0, next_join: 0, same_after: false)
+
+fn cteAt(g: G, item: int) -> CteAt:
+  ast = g.ast
+  ctx = g.from_ctx
+  at = g.from_at
+  key = schema.foldName(ast.name(ast.kid(item, 1)))
+  let known = false
+  let join = 0
+  let next_join = 0
+  let same_after = false
+  let i = 0
+  for it in ctx.items:
+    // The joins after strength reduction, except the next one's, which
+    // sqlite3Select has not reduced when it flattens this item.
+    simple = ctx.joins.get(i) ?: it.join
+    if i == at:
+      now known = it.node == item
+      now join = simple
+    if i == at.add(1, saturate): now next_join = it.join
+    if (
+      i > at
+      and ast.kind(it.node) == parse.nkTableRef()
+      and ast.kid(it.node, 0) < 0
+      and schema.foldName(ast.name(ast.kid(it.node, 1))) == key
+    ):
+      now same_after = true
+    now i = i.add(1, saturate)
+  CteAt(
+    known: known
+    node: item
+    ctx: ctx
+    at: at
+    join: join
+    next_join: next_join
+    same_after: same_after
+  )
+
+// Whether a NOT MATERIALIZED WITH table at `at` reads its own rows (a
+// co-routine, or its query flattened in place) rather than the shared
+// fill, after sqlite3Select's FROM loop (tag-select-0200) has done its
+// flattenings: fromClauseTermCanBeCoroutine (1c-i) and (1c-ii), read on
+// the FROM the loop leaves. A view, a compound, or a query with its own
+// WITH is taken not to flatten.
+fn freshAfterLoop(mut g: G, at: CteAt) -> bool:
+  st = fromLoop(mut g, at.ctx, false, false)
+  let p = -1
+  let i = 0
+  for e in st.entries:
+    if e.lv == 0 and e.idx == at.at: now p = i
+    now i = i.add(1, saturate)
+  if p <= 0: return true
+  outer_cross = parse.jtLeft().bitOr(parse.jtOuter()).bitOr(parse.jtCross())
+  now i = 0
+  for e in st.entries:
+    if i <= p and e.join.bitAnd(outer_cross) != 0: return false  // (1c-ii)
+    if i < p and e.sub: return false  // (1c-i)
+    now i = i.add(1, saturate)
+  true
+
+// One item of the FROM as sqlite3Select's loop changes it: the FROM item
+// it is, as the item `idx` of query `lv`, its join flags now, and whether
+// it is a subquery (SrcItem.fg.isSubquery).
+struct Entry:
+  node: int
+  lv: int
+  idx: int
+  join: int
+  sub: bool
+
+// A query of the FROM loop: the one that names the WITH table (0), or one
+// flattened into it, from item `from_idx` of query `from_lv`. `names` is
+// the column list of the WITH table it is, or -1; `outer` says that its
+// WHERE is an ON term of its first item, as it came from the right side
+// of a LEFT JOIN (flattenSubquery's isOuterJoin).
+struct Merged:
+  core: int
+  items: List<FromItem>
+  names: int
+  from_lv: int
+  from_idx: int
+  outer: bool
+
+struct FromLoop:
+  levels: List<Merged>
+  entries: List<Entry>
+  where: bool  // the WHERE the loop leaves has a term
+  ctx: FromCtx  // the query's clauses as the loop leaves them (`moves`)
+  too_many: bool  // a flattening grew the FROM past its limit (fromLimits)
+
+// sqlite3Select's FROM loop (tag-select-0200) on `c`: at each item, OUTER
+// JOIN strength reduction by the WHERE as it is then (tag-select-0220),
+// then a flattening (tag-select-0240), after which the loop starts again
+// at the first item. The WHERE of a flattened query goes before the
+// query's (flattenSubquery's sqlite3PExprAnd). With `moves`, its LIMIT
+// and its ORDER BY go up too (select.c 4786 and 4741), the ORDER BY with
+// no term a result column (iOrderByCol 0), unless sqlite3Select dropped
+// it first (tag-select-0230), and later flattenings read them.
+fn fromLoop(mut g: G, c: FromCtx, own_with: bool, moves: bool) -> FromLoop:
+  loopOf(mut g, c, own_with, moves, -1)
+
+// fromLoop, with `alloc` the FROM list's nAlloc, or -1. With one, the loop
+// runs to its end, and each flattening of a query with more than one item
+// grows the list as sqlite3SrcListEnlarge does (sqlite3.c 131590): past
+// nAlloc, to 2*nSrc+nExtra but at most 200, and refused once nSrc+nExtra
+// reaches 200.
+fn loopOf(mut g: G, c: FromCtx, own_with: bool, moves: bool, alloc: int) -> FromLoop:
+  ast = g.ast
+  mut levels: List<Merged> = [
+    Merged(core: c.core, items: c.items, names: -1, from_lv: -1, from_idx: -1, outer: false)
+  ]
+  let mut entries: List<Entry> = []
+  let i = 0
+  for it in c.items:
+    now entries.push(
+      Entry(node: it.node, lv: 0, idx: i, join: it.join, sub: not plainItem(g, it.node))
+    )
+    now i = i.add(1, saturate)
+  // The queries whose WHERE and ON terms the WHERE holds, last flattened
+  // first.
+  let mut order: List<int> = [0]
+  let where = c.where
+  let flats = 0
+  let n_alloc = alloc
+  let cur = c
+  left_outer = parse.jtLeft().bitOr(parse.jtOuter())
+  now i = 0
+  while i < entries.length():
+    e = entries.get(i) ?: break
+    if e.join.bitAnd(parse.jtLeft()) != 0:
+      hit = loopImplies(g, levels, order, entries, i)
+      if hit and i < entries.length():
+        now entries[
+          i
+        ] = Entry(
+          node: e.node
+          lv: e.lv
+          idx: e.idx
+          join: e.join.bitAnd(left_outer.bitNot())
+          sub: e.sub
+        )
+    let next = i.add(1, saturate)
+    if e.sub and (flats < 32 or alloc >= 0):
+      m = loopFlattens(mut g, levels, entries, i, cur, where, own_with)
+      if m is Merged:
+        if moves: now cur = movedUp(g, cur, m.core, entries.length())
+        extra = m.items.length().sub(1, saturate)
+        n_src = entries.length()
+        if alloc >= 0 and extra > 0 and n_src.add(extra, saturate) > n_alloc:
+          if n_src.add(extra, saturate) >= 200:
+            return FromLoop(
+              levels: levels
+              entries: entries
+              where: where
+              ctx: cur
+              too_many: true
+            )
+          now n_alloc = n_src.mul(2, saturate).add(extra, saturate).min(200)
+        lv = levels.length()
+        now levels.push(m)
+        now entries = spliceEntries(g, entries, i, lv, m.items)
+        mut o: List<int> = [lv]
+        for x in order:
+          now o.push(x)
+        now order = o
+        if ast.kid(m.core, 2) >= 0: now where = true
+        for s in m.items:
+          if s.on >= 0: now where = true
+        now flats = flats.add(1, saturate)
+        now next = 0
+    now i = next
+  FromLoop(levels: levels, entries: entries, where: where, ctx: cur, too_many: false)
+
+// `c` once flattenSubquery takes query `core` from a FROM of `n` items:
+// the query's LIMIT, and its ORDER BY where cteFlattens keeps it.
+fn movedUp(g: G, c: FromCtx, core: int, n: int) -> FromCtx:
+  ast = g.ast
+  limited = ast.kid(core, 7) >= 0
+  let order = ast.kid(core, 6) >= 0
+  if order and (c.order or n.add(c.extra, saturate) > 1) and not limited and not c.order_agg:
+    now order = false
+  FromCtx(
+    items: c.items
+    joins: c.joins
+    limit: c.limit or limited
+    where: c.where
+    order: c.order or order
+    order_cols: if order: false else: c.order_cols
+    agg: c.agg
+    order_agg: c.order_agg
+    distinct: c.distinct
+    compound: c.compound
+    recursive: c.recursive
+    complex: c.complex
+    counted: c.counted
+    core: c.core
+    extra: c.extra
+  )
+
+// Whether countOfViewOptimization (select.c 7252) takes apart compound
+// `body`, a FROM query's or a view's, where it is the one FROM item that
+// the FROM loop leaves to query `c`, a count(*) alone. Each arm then is a
+// count(*) query of its own (fromCtx), and the compound leaves no FROM
+// item. The compound is all UNION ALL, with no WHERE, ON, LIMIT,
+// aggregate or DISTINCT in an arm; a WITH table is not taken (SF_CopyCte).
+fn countsArms(g: G, c: FromCtx, body: int) -> bool:
+  ast = g.ast
+  if not c.counted or c.where or c.order or c.items.length().add(c.extra, saturate) != 1:
+    return false
+  if ast.kind(body) != parse.nkCompound(): return false
+  let b = body
+  while ast.kind(b) == parse.nkCompound():
+    if ast.flags(b) != 2: return false
+    now b = ast.kid(b, 0)
+  for arm in armsOf(ast, body):
+    if ast.kind(arm) != parse.nkSelectCore(): continue
+    if ast.kid(arm, 2) >= 0 or ast.kid(arm, 3) >= 0 or ast.kid(arm, 4) >= 0 or ast.kid(arm, 7) >= 0:
+      return false
+    if ast.flags(arm).bitAnd(1) != 0: return false
+    items = fromItems(g, ast.kid(arm, 1))
+    if items is GenError: return false
+    for it in items:
+      if it.on >= 0: return false
+    let mut calls: List<int> = []
+    for rc in ast.kidsFrom(ast.kid(arm, 0), 0):
+      if ast.kind(rc) != parse.nkResultColumn(): continue
+      r = collectAggs(g, ast.kid(rc, 0), mut calls)
+      if r is GenError: return false
+    if calls.length() > 0: return false
+  true
+
+// Whether count(*) query `c` is SF_Correlated, which countOfViewOptimization
+// leaves whole (select.c 7274): it is the last core of a subquery
+// expression's SELECT (pExpr->x.pSelect), and a name in that SELECT is a
+// column of a query around it (resolve.c 1435). The names are found by a
+// dry walk (prepare) on a copy of G, from the scopes around the SELECT.
+fn correlatedCount(g: G, c: FromCtx) -> bool:
+  sel = g.sub_sel
+  if sel < 0: return false
+  ast = g.ast
+  body = ast.kid(sel, 1)
+  last = if ast.kind(body) == parse.nkCompound(): ast.kid(body, 1) else: body
+  if last != c.core: return false
+  mut h = g
+  now h.ref_depth = 1000000
+  // The walk makes the FROM items again; this test is not made there.
+  now h.sub_sel = -1
+  mut st = newWalk(true)
+  mut errs: List<GenError> = []
+  prepare(mut h, mut st, mut errs, sel)
+  h.ref_depth <= depth(g)
+
+// The compound whose arms are coded with no ORDER BY (G.unordered), for
+// FROM query or WITH table `sel` at `at`: its body, where sqlite3Select
+// drops its ORDER BY (dropsOrder), unless flattenSubquery then takes it
+// into a query with an ORDER BY (17), which its arms take; else -1. The
+// FROM loop tests the item in the FROM of the merged query, where the
+// query around it is flattened (loopViewPlace), as for a view.
+fn unorderedBody(mut g: G, sel: int, shape: RecShape, at: CteAt) -> int:
+  body = g.ast.kid(sel, 1)
+  if g.ast.kind(body) != parse.nkCompound() or not at.known: return -1
+  let dp: CteAt | null = at
+  if g.eager_types and at.ctx.core == g.flat_core and g.flat_core >= 0:
+    now dp = loopViewPlace(mut g, g.flat_root, at.node)
+  if dp is CteAt:
+    if not dropsOrder(g, dp.ctx, body): return -1
+    if not dp.ctx.order: return body
+    flat = cteFlattens(mut g, sel, shape, dp)
+    if not flat: return body
+  -1
+
+// Whether FROM query or WITH table `sel`, which flattenSubquery takes in at
+// its place `at`, stays a FROM item once the query around it is flattened
+// too: sqlite3Select's FROM loop tries it again in the merged query
+// (loopViewPlace), where it may be on a LEFT JOIN's right (spliceEntries)
+// or in a join, and keep it, as (17f), (8) and (19) do.
+fn staysMerged(mut g: G, sel: int, shape: RecShape, at: CteAt) -> bool:
+  if not g.eager_types or not at.known or at.ctx.core != g.flat_core or g.flat_core < 0:
+    return false
+  dp = loopViewPlace(mut g, g.flat_root, at.node) ?: return false
+  not cteFlattens(mut g, sel, shape, dp)
+
+// tag-select-0230: sqlite3Select drops the ORDER BY of compound `body`, a
+// FROM query's or a view's in query `c`, as one that does nothing: `c` has
+// an ORDER BY of its own or another FROM item, the compound has no LIMIT,
+// and `c` has no aggregate that needs the order (SF_OrderByReqd). It does
+// not when the compound's last SELECT is an aggregate, which sqlite3Select
+// passes by first (select.c 7957). unorderedArms gives the arms then coded
+// with no ORDER BY.
+fn dropsOrder(g: G, c: FromCtx, body: int) -> bool:
+  ast = g.ast
+  if ast.kind(body) != parse.nkCompound(): return false
+  last = ast.kid(body, 1)
+  if ast.kind(last) != parse.nkSelectCore() or ast.kid(last, 6) < 0 or ast.kid(last, 7) >= 0:
+    return false
+  agg = coreAggregate(g, last)
+  if agg is GenError or agg: return false
+  if c.order_agg: return false
+  c.order or c.items.length().add(c.extra, saturate) > 1
+
+// The FROM with entry `at` replaced by the items of query `lv`; the first
+// takes the replaced item's join flags.
+fn spliceEntries(
+  g: G
+  entries: List<Entry>
+  at: int
+  lv: int
+  items: List<FromItem>
+) -> List<Entry>:
+  mut out: List<Entry> = []
+  let i = 0
+  for e in entries:
+    if i == at:
+      let k = 0
+      for s in items:
+        join = if k == 0: e.join else: s.join
+        now out.push(Entry(node: s.node, lv: lv, idx: k, join: join, sub: not plainItem(g, s.node)))
+        now k = k.add(1, saturate)
+    else:
+      now out.push(e)
+    now i = i.add(1, saturate)
+  out
+
+// The query that entry `at` flattens to, if flattenSubquery takes it at
+// its place in the FROM as it is now; or null.
+fn loopFlattens(
+  mut g: G
+  levels: List<Merged>
+  entries: List<Entry>
+  at: int
+  c: FromCtx
+  where: bool
+  own_with: bool
+) -> Merged | null:
+  ast = g.ast
+  e = entries.get(at) ?: return null
+  q = loopQuery(g, e.node, own_with) ?: return null
+  body = ast.kid(q.sel, 1)
+  if ast.kind(body) != parse.nkSelectCore(): return null
+  shape = recShape(g, q.sel, q.name)
+  if shape is GenError: return null
+  place = loopPlace(levels, entries, at, c, where) ?: return null
+  flat = cteFlattens(mut g, q.sel, shape, place)
+  if not flat: return null
+  sub_items = fromItems(g, ast.kid(body, 1))
+  if sub_items is GenError: return null
+  Merged(
+    core: body
+    items: sub_items
+    names: q.names
+    from_lv: e.lv
+    from_idx: e.idx
+    outer: e.join.bitAnd(parse.jtLeft()) != 0
+  )
+
+// The query of a FROM item that flattenSubquery may take: a FROM subquery,
+// or a WITH table not AS MATERIALIZED, with its name and column list. One
+// with a WITH of its own is left out unless `own_with`: the items it
+// splices in may name its WITH tables.
+struct LoopQuery:
+  sel: int
+  name: str
+  names: int
+
+fn loopQuery(g: G, node: int, own_with: bool) -> LoopQuery | null:
+  ast = g.ast
+  let sel = -1
+  let name = ""
+  let names = -1
+  if ast.kind(node) == parse.nkFromSubquery():
+    now sel = ast.kid(node, 0)
+  else:
+    hit = cteOfItem(g, node) ?: return null
+    if ast.flags(hit.cte) == 1: return null
+    now sel = ast.kid(hit.cte, 2)
+    now name = cteName(g, hit)
+    now names = ast.kid(hit.cte, 1)
+  if ast.kid(sel, 0) >= 0 and not own_with: return null
+  LoopQuery(sel: sel, name: name, names: names)
+
+// Entry `at` as cteFlattens reads it, in the FROM as it is now.
+fn loopPlace(
+  levels: List<Merged>
+  entries: List<Entry>
+  at: int
+  c: FromCtx
+  where: bool
+) -> CteAt | null:
+  e = entries.get(at) ?: return null
+  mut items: List<FromItem> = []
+  mut joins: List<int> = []
+  for x in entries:
+    q = levels.get(x.lv) ?: return null
+    it = q.items.get(x.idx) ?: return null
+    now items.push(FromItem(node: x.node, join: x.join, on: it.on, group: it.group))
+    now joins.push(x.join)
+  ctx = FromCtx(
+    items: items
+    joins: joins
+    limit: c.limit
+    where: where
+    order: c.order
+    order_cols: c.order_cols
+    agg: c.agg
+    order_agg: c.order_agg
+    distinct: c.distinct
+    compound: c.compound
+    recursive: c.recursive
+    complex: c.complex
+    counted: c.counted
+    core: c.core
+    extra: c.extra
+  )
+  after = entries.get(at.add(1, saturate))
+  next_join = if after is Entry: after.join else: 0
+  CteAt(
+    known: true
+    node: e.node
+    ctx: ctx
+    at: at
+    join: e.join
+    next_join: next_join
+    same_after: false
+  )
+
+// Whether a FROM item is no subquery: a table, a virtual table, or a
+// table-valued function.
+fn plainItem(g: G, item: int) -> bool:
+  ast = g.ast
+  k = ast.kind(item)
+  if k == parse.nkTableFunction(): return true
+  if k != parse.nkTableRef() or cteOfItem(g, item) != null: return false
+  name = ast.name(ast.kid(item, 1))
+  t = schema.findTable(g.s, name)
+  if t is schema.Table: return t.view < 0
+  schema.moduleNamed(name) > 0
+
+// sqlite3ExprImpliesNonNullRow for entry `at` on the WHERE of the loop:
+// the WHERE and ON terms of each query in `order`, each query's ANDed
+// before the next one's. A query's terms are the left side of an AND,
+// read in full, but the last query's, when one term alone, which is the
+// right side and walked. An ON term of a LEFT JOIN not yet reduced proves
+// nothing (EP_OuterON, until unsetJoinExpr).
+fn loopImplies(g: G, levels: List<Merged>, order: List<int>, entries: List<Entry>, at: int) -> bool:
+  ast = g.ast
+  e = entries.get(at) ?: return false
+  me = levels.get(e.lv) ?: return false
+  mut nodes: List<int> = []
+  mut lvs: List<int> = []
+  mut owners: List<int> = []
+  mut full: List<bool> = []
+  let trees = 0
+  for l in order:
+    q = levels.get(l) ?: return false
+    let first = true
+    w = if q.core >= 0: ast.kid(q.core, 2) else: -1
+    if w >= 0:
+      now nodes.push(w)
+      now lvs.push(l)
+      now owners.push(if q.outer: 0 else: -1)
+      now full.push(first)
+      now first = false
+    let i = 0
+    for it in q.items:
+      if it.on >= 0:
+        now nodes.push(it.on)
+        now lvs.push(l)
+        now owners.push(i)
+        now full.push(first)
+        now first = false
+      now i = i.add(1, saturate)
+    if not first: now trees = trees.add(1, saturate)
+  end = nodes.length().sub(1, saturate)
+  lone = full.get(end) ?: false
+  if trees > 1 and lone and end >= 0 and end < full.length(): now full[end] = false
+  let vtab = false
+  for q in levels:
+    if anyVtab(g, q.items): now vtab = true
+  let k = 0
+  for p in nodes:
+    lv = lvs.get(k) ?: 0
+    owner = owners.get(k) ?: -1
+    let outer = false
+    if owner >= 0:
+      j = ownerJoin(levels, entries, lv, owner)
+      now outer = j.bitAnd(parse.jtLeft()) != 0
+    if not outer:
+      r = RowOf(items: me.items, at: e.idx, vtab: vtab, levels: levels, level: lv, tlv: e.lv)
+      whole = full.get(k) ?: false
+      hit = if whole: impliesNonNullRow(g, r, p) else: andChain(g, r, p)
+      if hit: return true
+    now k = k.add(1, saturate)
+  false
+
+// The join flags now of item `idx` of query `lv`, or of the first item of
+// the query it flattened to, which took its flags.
+fn ownerJoin(levels: List<Merged>, entries: List<Entry>, lv: int, idx: int) -> int:
+  let l = lv
+  let x = idx
+  let n = 0
+  while n <= levels.length():
+    for e in entries:
+      if e.lv == l and e.idx == x: return e.join
+    m = flattenedFrom(levels, l, x)
+    if m < 0: return 0
+    now l = m
+    now x = 0
+    now n = n.add(1, saturate)
+  0
+
+// The query that item `idx` of query `lv` flattened to, or -1.
+fn flattenedFrom(levels: List<Merged>, lv: int, idx: int) -> int:
+  let i = 0
+  for q in levels:
+    if q.from_lv == lv and q.from_idx == idx and i > 0: return i
+    now i = i.add(1, saturate)
+  -1
+
+// OUTER JOIN strength reduction (tag-select-0220), which sqlite3Select
+// makes on each FROM item before it flattens one or plans a co-routine: a
+// LEFT JOIN becomes an inner join when the WHERE, with the ON terms that
+// sqlite3ProcessJoin ANDs onto it in order, can be true only if a column of
+// the item is not NULL (sqlite3ExprImpliesNonNullRow). Each item's join
+// flags after it. A LEFT JOIN's own ON terms prove nothing (EP_OuterON).
+fn simplifiedJoins(g: G, core: int, items: List<FromItem>) -> List<int>:
+  ast = g.ast
+  mut parts: List<int> = []
+  mut outer: List<bool> = []
+  w = ast.kid(core, 2)
+  if w >= 0:
+    now parts.push(w)
+    now outer.push(false)
+  for it in items:
+    if it.on >= 0:
+      now parts.push(it.on)
+      now outer.push(it.join.bitAnd(parse.jtLeft()) != 0)
+  vtab = anyVtab(g, items)
+  left_outer = parse.jtLeft().bitOr(parse.jtOuter())
+  mut out: List<int> = []
+  let i = 0
+  for it in items:
+    let join = it.join
+    if join.bitAnd(parse.jtLeft()) != 0:
+      r = RowOf(items: items, at: i, vtab: vtab, levels: [], level: 0, tlv: 0)
+      let k = 0
+      for p in parts:
+        if not (outer.get(k) ?: true):
+          // The first part is the AND tree's leftmost leaf, read in full;
+          // each later one is the right side of an AND, walked.
+          hit = if k == 0: impliesNonNullRow(g, r, p) else: andChain(g, r, p)
+          if hit: now join = join.bitAnd(left_outer.bitNot())
+        now k = k.add(1, saturate)
+    now out.push(join)
+    now i = i.add(1, saturate)
+  out
+
+// The question impliesNotNullRow asks: is the row of item `at` the NULL row?
+struct RowOf:
+  items: List<FromItem>
+  at: int
+  vtab: bool  // a virtual table among the items, whose x=NULL may hold
+  levels: List<Merged>  // the queries of sqlite3Select's FROM loop (fromLoop), or [] for one query
+  level: int  // the query whose names the expression reads
+  tlv: int  // the query whose item `at` is
+
+fn impliesNonNullRow(g: G, r: RowOf, p: int) -> bool:
+  ast = g.ast
+  e = skipCollateLikely(ast, p)
+  if e < 0: return false
+  nn = notNullOperand(ast, e)
+  if nn >= 0: return nullRowWalk(g, r, nn)
+  andChain(g, r, e)
+
+// sqlite3ExprImpliesNonNullRow's loop: the left side of each AND of a
+// chain in full, then the last right side walked.
+fn andChain(g: G, r: RowOf, p: int) -> bool:
+  ast = g.ast
+  let e = p
+  while e >= 0 and ast.kind(e) == parse.nkBinary() and ast.flags(e) == parse.opAnd():
+    if impliesNonNullRow(g, r, ast.kid(e, 0)): return true
+    now e = ast.kid(e, 1)
+  nullRowWalk(g, r, e)
+
+// The operand of x NOTNULL, x NOT NULL, x IS NOT NULL and x IS DISTINCT
+// FROM NULL, which the parser makes TK_NOTNULL; or -1.
+fn notNullOperand(ast: Ast, e: int) -> int:
+  k = ast.kind(e)
+  if k == parse.nkNullTest() and ast.flags(e) != 1: return ast.kid(e, 0)
+  if k != parse.nkBinary() or ast.kind(ast.kid(e, 1)) != parse.nkNull(): return -1
+  o = ast.flags(e)
+  if o == parse.opIsNot() or o == parse.opIsDistinct(): return ast.kid(e, 0)
+  -1
+
+// impliesNotNullRow's walk: whether `e` is NULL or false when each column
+// of item r.at is NULL. Calls, CASE, row values, IS and NULL tests stop it.
+fn nullRowWalk(g: G, r: RowOf, e: int) -> bool:
+  if e < 0: return false
+  ast = g.ast
+  k = ast.kind(e)
+  if k == parse.nkColumn(): return columnRow(g, r, e)
+  if k == parse.nkUnary() or k == parse.nkCast() or k == parse.nkCollate():
+    return nullRowWalk(g, r, ast.kid(e, 0))
+  if k == parse.nkInList(): return ast.count(e) > 1 and nullRowWalk(g, r, ast.kid(e, 0))
+  if k == parse.nkBetween():
+    if nullRowWalk(g, r, ast.kid(e, 0)): return true
+    return nullRowWalk(g, r, ast.kid(e, 1)) and nullRowWalk(g, r, ast.kid(e, 2))
+  if k != parse.nkBinary(): return false
+  o = ast.flags(e)
+  left = ast.kid(e, 0)
+  right = ast.kid(e, 1)
+  if o == parse.opAnd() or o == parse.opOr():
+    return nullRowWalk(g, r, left) and nullRowWalk(g, r, right)
+  if o >= parse.opIs() and o <= parse.opIsNotDistinct(): return false
+  compare = o == parse.opEq() or o == parse.opNe() or (o >= parse.opLt() and o <= parse.opGe())
+  if (
+    compare
+    and r.vtab
+    and (ast.kind(left) == parse.nkColumn() or ast.kind(right) == parse.nkColumn())
+  ):
+    return false
+  if nullRowWalk(g, r, left): return true
+  nullRowWalk(g, r, right)
+
+// Whether column reference `e`, read in query r.level of the loop, is a
+// column of item r.at of query r.tlv: through each flattened item, the
+// result column it names, as substExpr puts it in the name's place.
+fn columnRow(g: G, r: RowOf, e: int) -> bool:
+  if r.levels.length() == 0: return columnOfItem(g, r, e)
+  q = r.levels.get(r.level) ?: return false
+  ast = g.ast
+  n = ast.count(e)
+  name = schema.foldName(ast.name(ast.kid(e, n.sub(1, saturate))))
+  table = if n >= 2: schema.foldName(ast.name(ast.kid(e, n.sub(2, saturate)))) else: ""
+  idx = itemOf(g, q.items, table, name)
+  if idx < 0:
+    if r.level == r.tlv: return columnOfItem(g, r, e)
+    return false
+  nameRow(g, r, r.level, idx, name)
+
+// Whether column `name` of item `idx` of query `lv` is a column of item
+// r.at of query r.tlv.
+fn nameRow(g: G, r: RowOf, lv: int, idx: int, name: str) -> bool:
+  if idx < 0: return false
+  if lv == r.tlv and idx == r.at: return true
+  down = flattenedFrom(r.levels, lv, idx)
+  if down < 0: return false
+  next = r.levels.get(down) ?: return false
+  ast = g.ast
+  sub = RowOf(items: r.items, at: r.at, vtab: r.vtab, levels: r.levels, level: down, tlv: r.tlv)
+  results = ast.kidsFrom(ast.kid(next.core, 0), 0)
+  if next.names >= 0:
+    let pos = -1
+    let i = 0
+    for nm in ast.kidsFrom(next.names, 0):
+      if pos < 0 and schema.foldName(ast.name(nm)) == name: now pos = i
+      now i = i.add(1, saturate)
+    if pos < 0: return false
+    now i = 0
+    for rc in results:
+      if ast.kind(rc) != parse.nkResultColumn(): return false
+      if i == pos: return nullRowWalk(g, sub, ast.kid(rc, 0))
+      now i = i.add(1, saturate)
+    return false
+  for rc in results:
+    if ast.kind(rc) == parse.nkStar():
+      table = if ast.count(rc) > 0: schema.foldName(ast.name(ast.kid(rc, 0))) else: ""
+      j = itemOf(g, next.items, table, name)
+      if j >= 0 and (table == "" or hasColumn(g, next.items, j, name)):
+        return nameRow(g, r, down, j, name)
+      if j < 0 and table == "": return false
+      continue
+    if ast.kind(rc) != parse.nkResultColumn(): continue
+    x = ast.kid(rc, 0)
+    alias = ast.kid(rc, 1)
+    if alias >= 0:
+      if schema.foldName(ast.name(alias)) == name: return nullRowWalk(g, sub, x)
+    elif ast.kind(x) == parse.nkColumn():
+      if schema.foldName(ast.name(ast.kid(x, ast.count(x).sub(1, saturate)))) == name:
+        return nullRowWalk(g, sub, x)
+  false
+
+// The item of `items` that column `name` of table `table`, or of no table
+// (""), names: the first with that name, or with a column of that name;
+// -1 if none, or if an item before it has columns not known here.
+fn itemOf(g: G, items: List<FromItem>, table: str, name: str) -> int:
+  let i = 0
+  for it in items:
+    if table != "":
+      (if itemName(g, it.node) == table: return i)
+    else:
+      cols = expandedColumns(g, it.node, 0) ?: return -1
+      for c in cols:
+        if c == name: return i
+    now i = i.add(1, saturate)
+  -1
+
+// The columns of FROM item `item` as a `*` gives them: itemColumns, or,
+// for a query whose results have a `*`, the columns of each item that
+// the `*` names.
+fn expandedColumns(g: G, item: int, depth: int) -> List<str> | null:
+  known = itemColumns(g, item)
+  if known is List<str>: return known
+  if depth > 4: return null
+  ast = g.ast
+  let sel = -1
+  if ast.kind(item) == parse.nkFromSubquery():
+    now sel = ast.kid(item, 0)
+  else:
+    hit = cteOfItem(g, item) ?: return null
+    if ast.kid(hit.cte, 1) >= 0: return null
+    now sel = ast.kid(hit.cte, 2)
+  let body = ast.kid(sel, 1)
+  while ast.kind(body) == parse.nkCompound():
+    now body = ast.kid(body, 0)
+  if ast.kind(body) != parse.nkSelectCore(): return null
+  items = fromItems(g, ast.kid(body, 1))
+  if items is GenError: return null
+  mut out: List<str> = []
+  for rc in ast.kidsFrom(ast.kid(body, 0), 0):
+    if ast.kind(rc) == parse.nkStar():
+      table = if ast.count(rc) > 0: schema.foldName(ast.name(ast.kid(rc, 0))) else: ""
+      for it in items:
+        if table == "" or itemName(g, it.node) == table:
+          cols = expandedColumns(g, it.node, depth.add(1, saturate)) ?: return null
+          for c in cols:
+            now out.push(c)
+      continue
+    if ast.kind(rc) != parse.nkResultColumn(): return null
+    alias = ast.kid(rc, 1)
+    x = ast.kid(rc, 0)
+    if alias >= 0:
+      now out.push(schema.foldName(ast.name(alias)))
+    elif ast.kind(x) == parse.nkColumn():
+      now out.push(schema.foldName(ast.name(ast.kid(x, ast.count(x).sub(1, saturate)))))
+    else:
+      now out.push("")
+  out
+
+fn hasColumn(g: G, items: List<FromItem>, at: int, name: str) -> bool:
+  it = items.get(at) ?: return false
+  cols = expandedColumns(g, it.node, 0) ?: return false
+  for c in cols:
+    if c == name: return true
+  false
+
+// Whether column reference `e` names item r.at: its table, as the item's
+// alias or name, or, with no table, a column of the item's table. A column
+// of a WITH table, a view or a subquery named with no table is not followed.
+fn columnOfItem(g: G, r: RowOf, e: int) -> bool:
+  ast = g.ast
+  it = r.items.get(r.at) ?: return false
+  n = ast.count(e)
+  if n >= 2:
+    return schema.foldName(ast.name(ast.kid(e, n.sub(2, saturate)))) == itemName(g, it.node)
+  t = itemTable(g, it.node) ?: return false
+  name = schema.foldName(ast.name(ast.kid(e, 0)))
+  for c in t.columns:
+    if c.key == name: return true
+  not t.without_rowid and (name == "rowid" or name == "oid" or name == "_rowid_")
+
+// The name a FROM item's columns are qualified with: its alias, else the
+// table's name; "" for a query with no alias.
+fn itemName(g: G, item: int) -> str:
+  ast = g.ast
+  k = ast.kind(item)
+  if k == parse.nkFromSubquery():
+    alias = ast.kid(item, 1)
+    return if alias >= 0: schema.foldName(ast.name(alias)) else: ""
+  if k != parse.nkTableRef() and k != parse.nkTableFunction(): return ""
+  alias = ast.kid(item, if k == parse.nkTableFunction(): 3 else: 2)
+  schema.foldName(ast.name(if alias >= 0: alias else: ast.kid(item, 1)))
+
+// The table a FROM item names, when it is neither a WITH table nor a view.
+fn itemTable(g: G, item: int) -> schema.Table | null:
+  ast = g.ast
+  if ast.kind(item) != parse.nkTableRef() or cteOfItem(g, item) != null: return null
+  t = schema.findTable(g.s, ast.name(ast.kid(item, 1))) ?: return null
+  if t.view >= 0: return null
+  t
+
+fn anyVtab(g: G, items: List<FromItem>) -> bool:
+  ast = g.ast
+  for it in items:
+    k = ast.kind(it.node)
+    if k == parse.nkTableFunction(): return true
+    if k == parse.nkTableRef() and cteOfItem(g, it.node) == null:
+      t = schema.findTable(g.s, ast.name(ast.kid(it.node, 1)))
+      if t == null or t.vtab != 0: return true
+  false
+
+// The fill of a WITH table that its later uses call (CteUse): the
+// subroutine's address and return register, the cursor it fills, and the
+// table it makes.
+struct CteUse:
+  fill: int
+  ret: int
+  cursor: int
+  table: schema.Table
+
+// cteSource in the WITH's own tree. Where its uses share the table's rows,
+// the first use fills it in a subroutine (sqlite3Select's materialization
+// of a FROM item: OP_Goto over it, OP_Once in it unless correlated,
+// OP_Return, then OP_Gosub to it), and each later use calls that.
+fn cteQuerySource(
+  mut g: G
+  hit: CteHit
+  name: str
+  label: str
+  alloc: bool
+  aliased: bool
+  at: CteAt
+  reach: bool
+) -> Source | GenError:
+  sel = g.ast.kid(hit.cte, 2)
+  shape = recShape(g, sel, cteName(g, hit))!
+  // sqlite3Select drops the ORDER BY of a WITH table as of a FROM query
+  // (tag-select-0230), but not of an AS MATERIALIZED or recursive one.
+  unordered = if g.ast.flags(hit.cte) != 1 and shape.terms.length() == 0:
+    unorderedBody(mut g, sel, shape, at)
+  else:
+    -1
+  saved = g.eager_types
+  // AS MATERIALIZED is never flattened.
+  let eager = false
+  if g.ast.flags(hit.cte) != 1:
+    if at.known: now eager = cteFlattens(mut g, sel, shape, at) else: now eager = reach
+  saved_core = g.flat_core
+  saved_root = g.flat_root
+  saved_on = g.item_on
+  if eager:
+    stays = staysMerged(mut g, sel, shape, at)
+    now g.item_on = stayingOn(g.item_on, stays)
+  enterFlat(mut g, at, eager, sel)
+  now g.eager_types = eager
+  saved_unordered = g.unordered
+  now g.unordered = unordered
+  r = cteQueryShared(mut g, hit, sel, shape, name, label, alloc, aliased, at)
+  now g.eager_types = saved
+  now g.item_on = saved_on
+  now g.flat_core = saved_core
+  now g.flat_root = saved_root
+  now g.unordered = saved_unordered
+  r
+
+fn cteQueryShared(
+  mut g: G
+  hit: CteHit
+  sel: int
+  shape: RecShape
+  name: str
+  label: str
+  alloc: bool
+  aliased: bool
+  at: CteAt
+) -> Source | GenError:
+  if not alloc: return cteRows(mut g, hit, shape, name, label, alloc, aliased)
+  shared = cteShared(mut g, hit, sel, shape, at)
+  if not shared: return cteRows(mut g, hit, shape, name, label, alloc, aliased)
+  key = cteKey(g, hit)
+  use = g.cte_uses.get(key)
+  if use is CteUse: return cteReuse(mut g, use, name, aliased)
+  skip = newLabel(mut g)
+  op(mut g, ops.opGoto(), 0, skip, 0)
+  fill = addr(g)
+  // Uses that share the rows take no ON term in (pushDownWhereTerms' caller,
+  // select.c 8166).
+  saved_on = g.item_on
+  now g.item_on = noItemOn()
+  src = cteRows(mut g, hit, shape, name, label, alloc, aliased)!
+  now g.item_on = saved_on
+  ret = newReg(mut g)
+  op(mut g, ops.opReturn(), ret, 0, 0)
+  place(mut g, skip)
+  op(mut g, ops.opGosub(), ret, fill, 0)
+  // A correlated table is filled again for each outer row, for this use
+  // alone.
+  if src.table.root != -2:
+    mut uses = g.cte_uses
+    now g.cte_uses = Map<str, CteUse>()
+    now uses[key] = CteUse(fill: fill, ret: ret, cursor: src.cursor, table: src.table)
+    now g.cte_uses = uses
+  src
+
+// A later use of a WITH table whose uses share its rows: the fill called,
+// which fills it once, and a cursor of its own on it (OP_OpenDup).
+fn cteReuse(mut g: G, use: CteUse, name: str, aliased: bool) -> Source:
+  cursor = newCursor(mut g)
+  op(mut g, ops.opGosub(), use.ret, use.fill, 0)
+  op(mut g, ops.opOpenDup(), cursor, use.cursor, 0)
+  t = use.table
+  Source(
+    name: name
+    table: schema.Table(
+      name: name
+      root: t.root
+      columns: t.columns
+      rowid_alias: -1
+      without_rowid: true
+      checks: []
+      ast: t.ast
+      sql: ""
+      view: -1
+      strict: false
+      autoinc: false
+      vtab: 0
+    )
+    cursor: cursor
+    regs: -1
+    aliased: aliased
+    late: true
+    enames: []
+    temp_view: false
+  )
+
+// Whether this use of a WITH table reads the rows its other uses read.
+// SQLite materializes the table (sqlite3Select), and its later uses read
+// that (CteUse), unless it flattens the table into the query that names it
+// (flattenSubquery) or, for AS NOT MATERIALIZED, reads it as a co-routine
+// (fromClauseTermCanBeCoroutine). Those read the tables of the WITH
+// table's query at the use, as a fill of the use's own does. Two uses or
+// more make no co-routine but AS NOT MATERIALIZED; one use alone shares
+// with none.
+fn cteShared(mut g: G, hit: CteHit, sel: int, shape: RecShape, at: CteAt) -> bool:
+  if not at.known: return false
+  hint = g.ast.flags(hit.cte)
+  if hint == 1: return true
+  flat = cteFlattens(mut g, sel, shape, at)
+  if flat: return false
+  // fromClauseTermCanBeCoroutine (1), (3) and (5), with no RIGHT JOIN and
+  // no UPDATE FROM here.
+  if hint != 2 or at.same_after:
+    return true
+  fresh = freshAfterLoop(mut g, at)
+  not fresh
+
+// Whether flattenSubquery takes query `sel`, at its FROM item, into the
+// query around it. Its columns are then read as its expressions, typed
+// where they are used. A query left as it is keeps the types
+// sqlite3SelectAddTypeInfo gave it, before the FROM around it had any
+// (lateRef). A query in the FROM of a flattened query being typed is read
+// as its expressions only if the FROM loop of the query that uses them
+// flattens it too, once its parent's items are in that FROM.
+fn typedEager(mut g: G, sel: int, shape: RecShape, at: CteAt) -> bool:
+  if at.known: return cteFlattens(mut g, sel, shape, at)
+  if not g.eager_types: return false
+  loopReaches(mut g, at.ctx, at.node)
+
+// Where flattenSubquery takes FROM query `sel` at `at` into the query
+// around it (`eager`), its select core, and the query whose FROM loop
+// takes it in: the query around it, or, where that one is flattened too
+// through a query followed here, the same loop's. A query with a WITH of
+// its own, or a compound, is not followed: the loop reads names in its
+// FROM that the queries around it do not have, or makes it a compound.
+fn enterFlat(mut g: G, at: CteAt, eager: bool, sel: int):
+  ast = g.ast
+  body = ast.kid(sel, 1)
+  let root = noFromCtx()
+  if eager and at.known and ast.kind(body) == parse.nkSelectCore() and ast.kid(sel, 0) < 0:
+    if not g.eager_types:
+      now root = at.ctx
+    elif at.ctx.core == g.flat_core and g.flat_core >= 0:
+      now root = g.flat_root
+  now g.flat_root = root
+  now g.flat_core = if root.core >= 0: body else: -1
+
+// The place of view item `node`, in the flattened query being coded, in
+// the FROM that the FROM loop on `c` leaves: sqlite3Select tries the view
+// again there, on the merged query (its loop starts again at i = -1,
+// select.c 8031). Null if the loop does not bring the view in, if a view
+// comes before it, or if a FROM query or WITH table of the FROM is a
+// compound: the loop here splices in neither, and SQLite may. The
+// recursive table, in its own recursive term, is a table there.
+fn loopViewPlace(mut g: G, c: FromCtx, node: int) -> CteAt | null:
+  ast = g.ast
+  st = fromLoop(mut g, c, true, true)
+  let at = -1
+  let i = 0
+  for e in st.entries:
+    if e.node == node:
+      now at = i
+    elif e.sub and recOfItem(g, e.node) == null:
+      q = loopQuery(g, e.node, true)
+      if q is LoopQuery:
+        if ast.kind(ast.kid(q.sel, 1)) == parse.nkCompound(): return null
+      elif at < 0 and cteOfItem(g, e.node) == null:
+        return null
+    now i = i.add(1, saturate)
+  if at < 0: return null
+  loopPlace(st.levels, st.entries, at, st.ctx, st.where)
+
+// Whether sqlite3Select's FROM loop on `c` flattens FROM item `node`: once
+// the items of the queries around it are spliced in, or in an arm of a
+// compound that flattenSubquery takes (17). The loop takes no compound
+// into the FROM: it makes the query a compound, whose arms each run the
+// loop again (multiSelect). A compound is read at its place in the FROM the
+// loop leaves.
+fn loopReaches(mut g: G, c: FromCtx, node: int) -> bool:
+  ast = g.ast
+  st = fromLoop(mut g, c, true, false)
+  for m in st.levels:
+    p = st.levels.get(m.from_lv) ?: continue
+    it = p.items.get(m.from_idx) ?: continue
+    if it.node == node: return true
+  let i = 0
+  for e in st.entries:
+    at = i
+    now i = i.add(1, saturate)
+    q = loopQuery(g, e.node, true) ?: continue
+    body = ast.kid(q.sel, 1)
+    if ast.kind(body) != parse.nkCompound(): continue
+    place = loopPlace(st.levels, st.entries, at, c, st.where) ?: continue
+    shape = recShape(g, q.sel, q.name)
+    if shape is GenError: continue
+    key = placeKey(g, q.sel, place)
+    flat = memoFlattens(mut g, "f" + key, q.sel, shape, place)
+    if e.node == node: return flat
+    if not flat: continue
+    n = pushWith(mut g, ast.kid(q.sel, 0))
+    arms = armsOf(ast, body)
+    let hit = false
+    for arm in arms:
+      now hit = armReaches(mut g, place, arm, node)
+      if hit: break
+    // The engine reads one type for each column of the compound, where
+    // SQLite types each arm's copy at its use. If an arm reads a FROM query
+    // that its own loop flattens, every arm is read typed, as if each did.
+    if not hit and myWithin(ast, q.sel, node):
+      now hit = anyArmReaches(mut g, "a" + key, place, arms)
+    popWith(mut g, n)
+    return hit
+  false
+
+// The place of view item `node` in the FROM that the FROM loop on `c`
+// leaves, once the queries around it are spliced in, as loopReaches reads
+// a FROM query's: in the arm of a compound that the loop leaves and
+// flattenSubquery takes (17), in that arm's own loop. Null if no loop
+// brings it in. The loop takes no view into the FROM.
+fn viewPlace(mut g: G, c: FromCtx, node: int) -> CteAt | null:
+  ast = g.ast
+  st = fromLoop(mut g, c, true, false)
+  let i = 0
+  for e in st.entries:
+    if e.node == node: return loopPlace(st.levels, st.entries, i, c, st.where)
+    now i = i.add(1, saturate)
+  now i = 0
+  for e in st.entries:
+    at = i
+    now i = i.add(1, saturate)
+    q = loopQuery(g, e.node, true) ?: continue
+    body = ast.kid(q.sel, 1)
+    if ast.kind(body) != parse.nkCompound() or not myWithin(ast, q.sel, node): continue
+    place = loopPlace(st.levels, st.entries, at, c, st.where) ?: return null
+    shape = recShape(g, q.sel, q.name)
+    if shape is GenError: return null
+    flat = memoFlattens(mut g, "f" + placeKey(g, q.sel, place), q.sel, shape, place)
+    if not flat: return null
+    n = pushWith(mut g, ast.kid(q.sel, 0))
+    arms = armsOf(ast, body)
+    // The engine reads one type for each column of the compound, where
+    // SQLite types each arm at its use. If some views and FROM queries of
+    // the arms flatten there and others do not, every arm is read typed (as
+    // loopReaches does), and the view is typed as the query around it.
+    let r: CteAt | null = null
+    mixed = armsMixed(mut g, "m" + placeKey(g, q.sel, place), place, arms)
+    if not mixed:
+      for arm in arms:
+        if not myWithin(ast, arm, node): continue
+        ctx = armCtx(g, place, arm)
+        if ctx is FromCtx: now r = viewPlace(mut g, ctx, node)
+        break
+    popWith(mut g, n)
+    return r
+  null
+
+// cteFlattens for a compound at `place`, once for each place (G.flat_memo):
+// its (17h) test types every arm, which loopReaches would do again for
+// each FROM query in them.
+fn memoFlattens(mut g: G, key: str, sel: int, shape: RecShape, place: CteAt) -> bool:
+  known = g.flat_memo.get(key)
+  if known is bool: return known
+  flat = cteFlattens(mut g, sel, shape, place)
+  mut memo = g.flat_memo
+  now g.flat_memo = Map<str, bool>()
+  now memo[key] = flat
+  now g.flat_memo = memo
+  flat
+
+// Whether an arm of the compound flattened at `place` reads a FROM query
+// that its own FROM loop flattens; once for each place.
+fn anyArmReaches(mut g: G, key: str, place: CteAt, arms: List<int>) -> bool:
+  known = g.flat_memo.get(key)
+  if known is bool: return known
+  ast = g.ast
+  let any = false
+  for arm in arms:
+    items = fromItems(g, ast.kid(arm, 1))
+    if items is GenError: continue
+    for it in items:
+      if plainItem(g, it.node): continue
+      now any = armReaches(mut g, place, arm, it.node)
+      if any: break
+    if any: break
+  mut memo = g.flat_memo
+  now g.flat_memo = Map<str, bool>()
+  now memo[key] = any
+  now g.flat_memo = memo
+  any
+
+// Node `node` lies inside node `outer`'s text.
+fn myWithin(ast: Ast, outer: int, node: int) -> bool:
+  o = ast.node(outer)
+  n = ast.node(node)
+  o.start <= n.start and n.end <= o.end
+
+// A key for query `sel` at `place`: the tree, the query, and every part of
+// the place that cteFlattens reads.
+fn placeKey(g: G, sel: int, place: CteAt) -> str:
+  c = place.ctx
+  flags = [
+    c.limit
+    c.where
+    c.order
+    c.order_cols
+    c.agg
+    c.order_agg
+    c.distinct
+    c.compound
+    c.recursive
+    c.complex
+  ]
+  let k = f'${g.ast.text.length()}.${g.ast.nodes.length()}.${g.ast.root}:${sel}@${place.at}.${place.join}.${place.next_join}:${c.core}.${c.extra}:'
+  for f in flags:
+    now k = k + (if f: "1" else: "0")
+  for it in c.items:
+    now k = k + f',${it.node}.${it.join}.${it.on}'
+  for j in c.joins:
+    now k = k + f';${j}'
+  k
+
+// Whether, of the views and FROM queries that the arms of the compound
+// flattened at `place` name, some flatten in their arm and some do not;
+// once for each place.
+fn armsMixed(mut g: G, key: str, place: CteAt, arms: List<int>) -> bool:
+  known = g.flat_memo.get(key)
+  if known is bool: return known
+  ast = g.ast
+  let flat = false
+  let kept = false
+  // A view or FROM query that flattens into its arm, with views or FROM
+  // queries of its own, which flatten or not at their places in the arm.
+  // Unless every arm is the same text, and so typed the same, the arms are
+  // taken as mixed.
+  let deep = false
+  let same = true
+  first = ast.span(arms.get(0) ?: -1)
+  for arm in arms:
+    if ast.span(arm) != first: now same = false
+    items = fromItems(g, ast.kid(arm, 1))
+    if items is GenError: continue
+    for it in items:
+      if plainItem(g, it.node): continue
+      v = itemView(g, it.node)
+      let f = false
+      if v is schema.Table:
+        now f = armViewFlattens(mut g, place, arm, it.node)
+        nests = viewNests(mut g, v)
+        if f and nests: now deep = true
+      else:
+        now f = armReaches(mut g, place, arm, it.node)
+        if f and queryNests(g, g.ast, it.node): now deep = true
+      if f: now flat = true else: now kept = true
+  mixed = (flat and kept) or (deep and not same)
+  mut memo = g.flat_memo
+  now g.flat_memo = Map<str, bool>()
+  now memo[key] = mixed
+  now g.flat_memo = memo
+  mixed
+
+// Whether view item `node` of arm `arm` of the compound flattened at `place`
+// flattens at its place in the arm's FROM loop (cteFlattens, read in the
+// view's own tree). A compound view is left out: its (17h) test would read
+// its arms in the scopes of this tree.
+fn armViewFlattens(mut g: G, place: CteAt, arm: int, node: int) -> bool:
+  v = itemView(g, node) ?: return false
+  sel = v.ast.kid(v.view, 2)
+  if v.ast.kind(v.ast.kid(sel, 1)) != parse.nkSelectCore(): return false
+  ctx = armCtx(g, place, arm) ?: return false
+  at = viewPlace(mut g, ctx, node) ?: return false
+  saved = g.ast
+  setAst(mut g, v.ast)
+  shape = recShape(g, sel, "")
+  let flat = false
+  if shape is RecShape: now flat = cteFlattens(mut g, sel, shape, at)
+  setAst(mut g, saved)
+  flat
+
+// Whether a view's query has a view or a FROM query in its FROM, or is no
+// single SELECT.
+fn viewNests(mut g: G, v: schema.Table) -> bool:
+  sel = v.ast.kid(v.view, 2)
+  body = v.ast.kid(sel, 1)
+  if v.ast.kind(body) != parse.nkSelectCore(): return true
+  saved = g.ast
+  saved_withs = g.withs
+  // A view sees no WITH around it.
+  setAst(mut g, v.ast)
+  now g.withs = []
+  nests = queryNests(g, v.ast, sel)
+  setAst(mut g, saved)
+  now g.withs = saved_withs
+  nests
+
+// Whether query `node` (an nkSelect, or a FROM item of a query) has a view
+// or a FROM query in its FROM, or is no single SELECT.
+fn queryNests(g: G, ast: Ast, node: int) -> bool:
+  let sel = node
+  if ast.kind(node) == parse.nkFromSubquery(): now sel = ast.kid(node, 0)
+  if ast.kind(sel) != parse.nkSelect(): return true
+  body = ast.kid(sel, 1)
+  if ast.kind(body) != parse.nkSelectCore(): return true
+  items = fromItems(g, ast.kid(body, 1))
+  if items is GenError: return true
+  for it in items:
+    if not plainItem(g, it.node): return true
+  false
+
+// The view a FROM item names, if it names one and no WITH table.
+fn itemView(g: G, item: int) -> schema.Table | null:
+  ast = g.ast
+  if ast.kind(item) != parse.nkTableRef() or cteOfItem(g, item) != null: return null
+  t = schema.findTable(g.s, ast.name(ast.kid(item, 1)))
+  if t is schema.Table and t.view >= 0: return t
+  null
+
+// loopReaches in arm `arm` of the compound flattened at `place`.
+fn armReaches(mut g: G, place: CteAt, arm: int, node: int) -> bool:
+  ctx = armCtx(g, place, arm) ?: return false
+  loopReaches(mut g, ctx, node)
+
+// The FROM around the compound flattened at `place`, as arm `arm` sees it:
+// the compound's place taken by the arm's items, the first with the
+// compound's join, and the arm's WHERE added (flattenSubquery's copy of
+// the outer query for each arm).
+fn armCtx(g: G, place: CteAt, arm: int) -> FromCtx | null:
+  ast = g.ast
+  arm_items = fromItems(g, ast.kid(arm, 1))
+  if arm_items is GenError: return null
+  c = place.ctx
+  mut items: List<FromItem> = []
+  mut joins: List<int> = []
+  let where = c.where or ast.kid(arm, 2) >= 0
+  let i = 0
+  for it in c.items:
+    if i == place.at:
+      let k = 0
+      for s in arm_items:
+        join = if k == 0: place.join else: s.join
+        now items.push(FromItem(node: s.node, join: join, on: s.on, group: s.group))
+        now joins.push(join)
+        if s.on >= 0: now where = true
+        now k = k.add(1, saturate)
+    else:
+      now items.push(it)
+      now joins.push(c.joins.get(i) ?: it.join)
+    now i = i.add(1, saturate)
+  FromCtx(
+    items: items
+    joins: joins
+    limit: c.limit
+    where: where
+    order: c.order
+    order_cols: c.order_cols
+    agg: c.agg
+    order_agg: c.order_agg
+    distinct: c.distinct
+    compound: true
+    recursive: c.recursive
+    complex: c.complex
+    counted: c.counted
+    core: c.core
+    extra: c.extra
+  )
+
+// Whether flattenSubquery, and the tests sqlite3Select makes before it,
+// flatten the WITH table's query `sel` at `at`. What the flattening of an
+// earlier item does to the query (its WHERE, its FROM) is not followed.
+// The engine has no RIGHT JOIN, whose restrictions are left out. A window
+// call in the query that names the table is not followed: SQLite flattens
+// into the subquery sqlite3WindowRewrite makes of it.
+fn cteFlattens(mut g: G, sel: int, shape: RecShape, at: CteAt) -> bool:
+  if shape.terms.length() > 0: return false  // (22)
+  ast = g.ast
+  c = at.ctx
+  n_src = c.items.length().add(c.extra, saturate)
+  body = ast.kid(sel, 1)
+  compound = ast.kind(body) == parse.nkCompound()
+  sub = if compound: ast.kid(body, 1) else: body
+  // A VALUES row has no FROM (7).
+  if ast.kind(sub) != parse.nkSelectCore():
+    return false
+  // An error in the query is querySource's to give, in its order.
+  agg = coreAggregate(g, sub)
+  if agg is GenError or agg: return false
+  if coreWindowed(g, sub): return false  // (25)
+  lim = ast.kid(sub, 7)
+  limited = lim >= 0
+  // tag-select-0230: an ORDER BY that does nothing is dropped.
+  let order = ast.kid(sub, 6) >= 0
+  if order and (c.order or n_src > 1) and not limited and not c.order_agg: now order = false
+  outer_cross = parse.jtLeft().bitOr(parse.jtOuter()).bitOr(parse.jtCross())
+  if order and at.at == 0 and c.complex and (n_src == 1 or at.next_join.bitAnd(outer_cross) != 0):
+    return false
+  if limited and (c.limit or ast.kid(lim, 1) >= 0 or c.compound): return false  // (13), (14), (15)
+  sub_items = fromItems(g, ast.kid(sub, 1))
+  if sub_items is GenError: return false
+  if sub_items.length() == 0 or ast.flags(sub).bitAnd(1) != 0: return false  // (7), (4)
+  if limited and (n_src > 1 or c.agg or c.where or c.distinct):
+    return false  // (8), (9), (19), (21)
+  if order and (c.order or c.agg): return false  // (11), (16)
+  outer = at.join.bitAnd(parse.jtLeft().bitOr(parse.jtOuter())) != 0
+  if outer and (sub_items.length() > 1 or c.distinct): return false  // (3a), (3d)
+  if not compound: return true
+  // (17): a UNION ALL of SELECTs that are not aggregate or DISTINCT, each
+  // with a FROM.
+  if order or c.agg or c.distinct or outer:
+    return false  // (20), (17d), (17f)
+  let b = body
+  while ast.kind(b) == parse.nkCompound():
+    if ast.flags(b) != 2: return false
+    now b = ast.kid(b, 0)
+  arms = armsOf(ast, body)
+  for arm in arms:
+    if (
+      ast.kind(arm) != parse.nkSelectCore()
+      or ast.kid(arm, 1) < 0
+      or ast.flags(arm).bitAnd(1) != 0
+    ):
+      return false
+    arm_agg = coreAggregate(g, arm)
+    if arm_agg is GenError or arm_agg: return false
+    if coreWindowed(g, arm): return false  // (17e)
+  if c.order and not c.order_cols: return false  // (18)
+  if c.recursive: return false  // (23)
+  // (17h): compoundHasDifferentAffinities, which reads the arms at code
+  // time: a column of the FROM around them typed, a FROM query of an arm
+  // as sqlite3SelectAddTypeInfo left it, as nothing has flattened it yet.
+  n = pushWith(mut g, ast.kid(sel, 0))
+  saved = g.eager_types
+  saved_ctx = g.from_ctx
+  now g.eager_types = true
+  now g.from_ctx = noFromCtx()
+  info = armsInfo(mut g, arms, false)
+  now g.eager_types = saved
+  now g.from_ctx = saved_ctx
+  popWith(mut g, n)
+  if info is GenError: return false
+  first = info.get(0) ?: []
+  let i = 0
+  while i < first.length():
+    aff = armAff(info, 0, i)
+    let j = 1
+    while j < info.length():
+      if armAff(info, j, i) != aff: return false
+      now j = j.add(1, saturate)
+    now i = i.add(1, saturate)
+  true
+
+// A WITH table's rows for one use: its query filled into an ephemeral
+// table (querySource, or recursiveSource for a recursive one).
+fn cteRows(
+  mut g: G
+  hit: CteHit
+  shape: RecShape
+  name: str
+  label: str
+  alloc: bool
+  aliased: bool
+) -> Source | GenError:
+  ast = g.ast
+  cte_name = cteName(g, hit)
+  sel = ast.kid(hit.cte, 2)
+  names = ast.kid(hit.cte, 1)
+  if shape.terms.length() > 0:
+    n_with = pushWith(mut g, ast.kid(sel, 0))
+    r = recursiveSource(mut g, hit, shape, name, label, alloc, aliased)
+    popWith(mut g, n_with)
+    return r
+  // Its declared column names are what the query around it reads.
+  saved_on = g.item_on
+  if names >= 0: now g.item_on = namedOn(g.item_on, withNames(ast, names))
+  got = querySource(mut g, sel, name, label, alloc, false)
+  now g.item_on = saved_on
+  src = got!
+  t = src.table
+  if names < 0:
+    return Source(
+      name: src.name
+      table: t
+      cursor: src.cursor
+      regs: -1
+      aliased: aliased
+      late: true
+      enames: []
+      temp_view: false
+    )
+  n = ast.count(names)
+  if n != t.columns.length():
+    return fail(f'table ${cte_name} has ${t.columns.length()} values for ${n} columns')
+  col_names = withNames(ast, names)
+  mut columns: List<schema.Column> = []
+  let i = 0
+  for c in t.columns:
+    nm = col_names.get(i) ?: c.name
+    now columns.push(
+      schema.Column(
+        name: nm
+        key: schema.foldName(nm)
+        type_name: c.type_name
+        affinity: c.affinity
+        not_null: false
+        default_node: -1
+        collation: c.collation
+        primary_key: false
+        generated: 0
+        gen_node: -1
+      )
+    )
+    now i = i.add(1, saturate)
+  Source(
+    name: src.name
+    table: schema.Table(
+      name: t.name
+      root: t.root
+      columns: columns
+      rowid_alias: -1
+      without_rowid: true
+      checks: []
+      ast: t.ast
+      sql: ""
+      view: -1
+      strict: false
+      autoinc: false
+      vtab: 0
+    )
+    cursor: src.cursor
+    regs: -1
+    aliased: aliased
+    late: true
+    enames: []
+    temp_view: false
+  )
+
+// The names a WITH gives its table's columns (pCte->pCols), as
+// sqlite3ColumnsFromExprList makes them unique.
+fn withNames(ast: Ast, names: int) -> List<str>:
+  mut raw: List<str> = []
+  for nm in ast.kidsFrom(names, 0):
+    now raw.push(ast.name(nm))
+  uniqueNames(raw)
+
+// ---------------------------------------------------------------------
+// Recursive WITH tables (resolveFromTermToCte's isRecursive items, and
+// select.c's generateWithRecursiveQuery).
+
+// A WITH table whose query is being compiled, if it is recursive: the FROM
+// items of its recursive terms that name it, each bound to the table's one
+// row of the moment, which its Current table holds.
+struct RecFrame:
+  ast: Ast
+  items: List<int>
+  table: schema.Table
+  cursor: int  // the Current table, or -1 where no code is made
+
+// A WITH table's query as resolveFromTermToCte splits it. Its recursive
+// terms are the SELECTs on the right of its last UNION or UNION ALL, and of
+// each one before it under the same operator, whose FROM names the table,
+// once each; the setup is the query to their left. With no such SELECT,
+// the query has no terms.
+struct RecShape:
+  sel: int
+  body: int
+  setup: int
+  terms: List<int>  // left to right
+  items: List<int>
+  op: int  // the compound's operator: 1 UNION, 2 UNION ALL
+
+// The shape of the query `sel` of the WITH table `name`, in g.ast.
+fn recShape(g: G, sel: int, name: str) -> RecShape | GenError:
+  ast = g.ast
+  body = ast.kid(sel, 1)
+  op = if ast.kind(body) == parse.nkCompound(): ast.flags(body) else: 0
+  key = schema.foldName(name)
+  mut terms: List<int> = []
+  mut items: List<int> = []
+  let cur = body
+  while (op == 1 or op == 2) and ast.kind(cur) == parse.nkCompound() and ast.flags(cur) == op:
+    arm = ast.kid(cur, 1)
+    let found = -1
+    if ast.kind(arm) == parse.nkSelectCore():
+      for node in recFromItems(g, ast.kid(arm, 1)):
+        k = ast.kind(node)
+        named = k == parse.nkTableRef() or k == parse.nkTableFunction()
+        if named and ast.kid(node, 0) < 0 and schema.foldName(ast.name(ast.kid(node, 1))) == key:
+          if found >= 0: return fail(f'multiple references to recursive table: ${name}')
+          now found = node
+    if found < 0: break
+    now terms.insert(0, arm)
+    now items.push(found)
+    now cur = ast.kid(cur, 0)
+  RecShape(sel: sel, body: body, setup: cur, terms: terms, items: items, op: op)
+
+// The FROM items that resolveFromTermToCte scans in a term (select.c
+// 5874-5895): the items of the term's own FROM list, as the parser leaves
+// it (parse.y 777-779). A parenthesized list that comes first, with no
+// alias, ON or USING, is spliced in its place; one that holds a single
+// item is that item; any other is a subquery, which stays one item and
+// whose items are not scanned.
+fn recFromItems(g: G, from: int) -> List<int>:
+  mut out: List<int> = []
+  if from >= 0: recSplice(g, from, mut out)
+  out
+
+fn recSplice(g: G, from: int, mut out: List<int>):
+  ast = g.ast
+  let first = true
+  for item in ast.kidsFrom(from, 0):
+    if ast.kind(item) != parse.nkFromParen():
+      now out.push(item)
+    else:
+      mut inner: List<int> = []
+      recSplice(g, ast.kid(item, 0), mut inner)
+      if first and ast.kid(item, 1) < 0 and ast.kid(item, 2) < 0:
+        for it in inner:
+          now out.push(it)
+      elif inner.length() == 1:
+        now out.push(inner.get(0) ?: item)
+      else:
+        now out.push(item)
+    now first = false
+
+// The recursive table that FROM item `item` of g.ast is, or null.
+fn recOfItem(g: G, item: int) -> RecFrame | null:
+  let f = g.recs.length().sub(1, saturate)
+  while f >= 0:
+    r = g.recs.get(f) ?: break
+    if r.items.contains(item) and r.ast.text == g.ast.text: return r
+    now f = f.sub(1, saturate)
+  null
+
+// The FROM item `item` that is the recursive table `r`. Its table has no
+// index and is no function, which the planner finds (no query solution;
+// sqlite3WhereTabFuncArgs) where code is made.
+fn recSource(g: G, r: RecFrame, item: int, alloc: bool) -> Source | GenError:
+  ast = g.ast
+  is_func = ast.kind(item) == parse.nkTableFunction()
+  if alloc and is_func: return fail(f'\'${ast.name(ast.kid(item, 1))}\' is not a function')
+  if alloc and not is_func and ast.kid(item, 3) >= 0: return fail("no query solution")
+  alias = ast.kid(item, if is_func: 3 else: 2)
+  name = if alias >= 0: ast.name(alias) else: ast.name(ast.kid(item, 1))
+  Source(
+    name: name
+    table: r.table
+    cursor: r.cursor
+    regs: -1
+    aliased: alias >= 0
+    late: false
+    enames: []
+    temp_view: false
+  )
+
+fn pushRec(mut g: G, r: RecFrame):
+  mut rs = g.recs
+  now g.recs = []
+  now rs.push(r)
+  now g.recs = rs
+
+fn popRec(mut g: G):
+  mut rs = g.recs
+  now g.recs = []
+  now rs.pop()
+  now g.recs = rs
+
+// The innermost recursive table's columns and cursor replaced.
+fn setRec(mut g: G, columns: List<schema.Column>, cursor: int):
+  mut rs = g.recs
+  now g.recs = []
+  top = now rs.pop()
+  if top is RecFrame:
+    t = top.table
+    now rs.push(
+      RecFrame(
+        ast: top.ast
+        items: top.items
+        table: recTable(t.name, columns, t.ast)
+        cursor: cursor
+      )
+    )
+  now g.recs = rs
+
+// A recursive table, as resolveFromTermToCte makes it: no rowid, and no
+// automatic index (root -2, as a query in FROM that reads an outer row).
+fn recTable(name: str, columns: List<schema.Column>, ast: Ast) -> schema.Table:
+  schema.Table(
+    name: name
+    root: -2
+    columns: columns
+    rowid_alias: -1
+    without_rowid: true
+    checks: []
+    ast: ast
+    sql: ""
+    view: -1
+    strict: false
+    autoinc: false
+    vtab: 0
+  )
+
+// Cte.zCteErr of the table `key` replaced.
+fn setCteErr(mut g: G, key: str, message: str):
+  mut errs = g.cte_errs
+  now g.cte_errs = Map<str, str>()
+  now errs[key] = message
+  now g.cte_errs = errs
+
+// cteSource for a recursive WITH table, under its query's own WITH. The
+// setup names the columns, unless the WITH does, and is compiled first, as
+// resolveFromTermToCte walks it; then naming the table again, other than
+// once in each recursive term's FROM, is "multiple recursive references".
+fn recursiveSource(
+  mut g: G
+  hit: CteHit
+  shape: RecShape
+  name: str
+  label: str
+  alloc: bool
+  aliased: bool
+) -> Source | GenError:
+  ast = g.ast
+  cte_name = cteName(g, hit)
+  // Whether the typing reads a column of a scope around the table
+  // (recursiveTyped), the setup's included.
+  saved_reach = g.type_reach
+  now g.type_reach = 1000000
+  enclosing = depth(g)
+  info = armsInfo(mut g, armsOf(ast, shape.setup), false)
+  setup_reach = g.type_reach <= enclosing
+  now g.type_reach = saved_reach.min(g.type_reach)
+  setup_info = info!
+  col_names = recNames(g, hit, setup_info)!
+  setCteErr(mut g, cteKey(g, hit), f'multiple recursive references: ${cte_name}')
+  key = recTypeKey(g, hit)
+  pushRec(
+    mut g
+    RecFrame(
+      ast: ast
+      items: shape.items
+      table: recTable(cte_name, recColumnsAt(col_names, [], -1), ast)
+      cursor: -1
+    )
+  )
+  plain = cteKey(g, hit) + (if g.eager_types: "!" else: "")
+  r = recursiveTyped(
+    mut g
+    shape
+    setup_info
+    col_names
+    key
+    if setup_reach: key else: plain
+    name
+    label
+    alloc
+    aliased
+  )
+  popRec(mut g)
+  r
+
+// What a recursive table's typing (recColumns) depends on: the table, and
+// the tables of the scopes in force, whose columns its query may read as
+// an enclosing query's: the type, affinity and collation of each. A FROM
+// query or WITH table among them is marked, as its columns have none in
+// the typing (lateRef). A recursive table among them has the affinities
+// it has so far. Nested WITH tables would otherwise be typed again for
+// each column of each table around them. A table that a flattened query
+// reads (G.eager_types) reads them typed.
+fn recTypeKey(g: G, hit: CteHit) -> str:
+  let key = cteKey(g, hit) + (if g.eager_types: "!" else: "")
+  for sc in g.scopes:
+    now key = key + ";"
+    for s in sc.sources:
+      now key = key + f'|${s.name.length()}:${s.name}'
+      // A FROM query or WITH table around it is untyped (lateRef).
+      if s.late:
+        now key = key + "~"
+      for c in s.table.columns:
+        now key = key + f',${c.type_name.length()}:${c.type_name}:${c.affinity}:${c.collation}'
+  key
+
+// A recursive table's typing, kept in G.rec_types, and the outermost scope
+// it read a column of (G.type_reach), or 1000000 if none around it.
+struct RecTyped:
+  columns: List<schema.Column>
+  reach: int
+
+fn recursiveTyped(
+  mut g: G
+  shape: RecShape
+  setup_info: List<List<ArmCol>>
+  col_names: List<str>
+  key: str
+  plain: str
+  name: str
+  label: str
+  alloc: bool
+  aliased: bool
+) -> Source | GenError:
+  // A typing that read no column of a scope around the table, in its
+  // setup or its recursive terms, does not depend on them, and is kept by
+  // the table alone (`plain`; recursiveSource passes `key` there if the
+  // setup read one). So a table read in each recursive term of another is
+  // typed once, not once for each column of that table as recColumns
+  // types it. A hit reads out as far as the typing it keeps did, for the
+  // typings around this one.
+  known = g.rec_types.get(plain) ?: g.rec_types.get(key)
+  let columns: List<schema.Column> = []
+  if known is RecTyped:
+    now columns = known.columns
+    now g.type_reach = g.type_reach.min(known.reach)
+  else:
+    saved_reach = g.type_reach
+    now g.type_reach = 1000000
+    enclosing = depth(g)
+    typed = recColumns(mut g, shape, setup_info, col_names)
+    reach = g.type_reach
+    reached = reach <= enclosing
+    now g.type_reach = saved_reach.min(reach)
+    now columns = typed!
+    mut types = g.rec_types
+    now g.rec_types = Map<str, RecTyped>()
+    // Under `key` the scopes are the same at each hit, so the depth holds.
+    now types[
+      (if reached: key else: plain)
+    ] = RecTyped(columns: columns, reach: if reached: reach else: 1000000)
+    now g.rec_types = types
+  setRec(mut g, columns, -1)
+  n = columns.length()
+  if not alloc:
+    return Source(
+      name: name
+      table: schema.Table(
+        name: name
+        root: -1
+        columns: columns
+        rowid_alias: -1
+        without_rowid: true
+        checks: []
+        ast: g.ast
+        sql: ""
+        view: -1
+        strict: false
+        autoinc: false
+        vtab: 0
+      )
+      cursor: -1
+      regs: -1
+      aliased: aliased
+      late: true
+      enames: []
+      temp_view: false
+    )
+  cursor = newCursor(mut g)
+  filled = newLabel(mut g)
+  once_n = newOnce(mut g)
+  once_at = op(mut g, ops.opOnce(), once_n, filled, 0)
+  op(mut g, ops.opOpenEphemeral(), cursor, n, 0)
+  saved = g.ref_depth
+  now g.ref_depth = 1000000
+  enclosing = depth(g)
+  explainLine(mut g, true, "MATERIALIZE " + label)
+  recursiveInto(mut g, shape, DestTable(cursor: cursor), columns)!
+  explainPop(mut g)
+  correlated = g.ref_depth <= enclosing
+  now g.ref_depth = saved.min(g.ref_depth)
+  if correlated: noop(mut g, once_at)
+  place(mut g, filled)
+  Source(
+    name: name
+    table: schema.Table(
+      name: name
+      root: if correlated: -2 else: -1
+      columns: columns
+      rowid_alias: -1
+      without_rowid: true
+      checks: []
+      ast: g.ast
+      sql: ""
+      view: -1
+      strict: false
+      autoinc: false
+      vtab: 0
+    )
+    cursor: cursor
+    regs: -1
+    aliased: aliased
+    late: true
+    enames: []
+    temp_view: false
+  )
+
+// The recursive table's columns while sqlite3SubqueryColumnTypes types
+// them: those before the one being typed have their affinity (`affs`), the
+// one being typed has `now` (or none for -1), and the rest none yet.
+fn recColumnsAt(names: List<str>, affs: List<int>, now_aff: int) -> List<schema.Column>:
+  mut out: List<schema.Column> = []
+  let i = 0
+  for nm in names:
+    aff = if i < affs.length():
+      affs.get(i) ?: 0
+    elif i == affs.length() and now_aff >= 0:
+      now_aff
+    else:
+      0
+    now out.push(
+      schema.Column(
+        name: nm
+        key: schema.foldName(nm)
+        type_name: ""
+        affinity: aff
+        not_null: false
+        default_node: -1
+        collation: ""
+        primary_key: false
+        generated: 0
+        gen_node: -1
+      )
+    )
+    now i = i.add(1, saturate)
+  out
+
+// sqlite3SubqueryColumnTypes on a recursive query, whose recursive terms
+// read the table being typed: column by column, each term seeing the
+// affinity its column has at that point. While the affinity is looked
+// for, the column has none; after, the data types of the later terms see
+// the one found.
+fn recColumns(
+  mut g: G
+  shape: RecShape
+  setup_info: List<List<ArmCol>>
+  names: List<str>
+) -> List<schema.Column> | GenError:
+  left = setup_info.get(0) ?: []
+  mut affs: List<int> = []
+  let i = 0
+  while i < names.length():
+    setRec(mut g, recColumnsAt(names, affs, -1), -1)
+    info = joinInfo(setup_info, armsInfo(mut g, shape.terms, false)!)
+    step = firstAffinity(info, i)
+    c = left.get(i)
+    cast = if c is ArmCol: c.cast else: false
+    let aff = step.aff
+    if aff >= value.affText():
+      setRec(mut g, recColumnsAt(names, affs, aff), -1)
+      later = joinInfo(setup_info, armsInfo(mut g, shape.terms, false)!)
+      now aff = laterAffinity(later, i, step, cast)
+    now affs.push(aff)
+    now i = i.add(1, saturate)
+  typedColumns(left, names, affs)
+
+fn joinInfo(a: List<List<ArmCol>>, b: List<List<ArmCol>>) -> List<List<ArmCol>>:
+  mut out: List<List<ArmCol>> = []
+  for x in a:
+    now out.push(x)
+  for x in b:
+    now out.push(x)
+  out
+
+// Whether a SELECT is an aggregate query (SF_Aggregate): a GROUP BY, or an
+// aggregate call among its result columns.
+fn coreAggregate(g: G, core: int) -> bool | GenError:
+  ast = g.ast
+  if ast.kind(core) != parse.nkSelectCore(): return false
+  if ast.kid(core, 3) >= 0: return true
+  mut calls: List<int> = []
+  for rc in ast.kidsFrom(ast.kid(core, 0), 0):
+    if ast.kind(rc) == parse.nkResultColumn(): collectAggs(g, ast.kid(rc, 0), mut calls)!
+  calls.length() > 0
+
+// generateWithRecursiveQuery: the setup's rows into a queue; then, while
+// the queue has a row, the first one taken out, shown (to `dest`, under
+// the query's LIMIT and OFFSET), and made the one row of the recursive
+// table, and the recursive terms' rows into the queue. With ORDER BY the
+// queue is kept in its order, else in the order the rows came; for UNION a
+// row once queued is not queued again.
+fn recursiveInto(
+  mut g: G
+  shape: RecShape
+  dest: Dest
+  columns: List<schema.Column>
+) -> null | GenError:
+  ast = g.ast
+  n = columns.length()
+  last = ast.kid(shape.body, 1)
+  brk = newLabel(mut g)
+  lim = limitOf(mut g, ast.kid(last, 7), brk, false)!
+  order = ast.kid(last, 6)
+  current = newCursor(mut g)
+  op(mut g, ops.opOpenEphemeral(), current, n, 0)
+  setRec(mut g, columns, current)
+  queue = newCursor(mut g)
+  mut keys: List<int> = []
+  if order >= 0:
+    terms = compoundOrder(mut g, shape.body, order, n)!
+    mut colls: List<int> = []
+    mut flags: List<int> = []
+    for t in terms:
+      now keys.push(t.col)
+      now colls.push(t.coll)
+      now flags.push(t.flags)
+    now colls.push(value.collBinary())
+    now flags.push(0)
+    emit(
+      mut g
+      ops.opOpenEphemeral()
+      queue
+      keys.length().add(1, saturate).add(n, saturate)
+      0
+      ops.P4Key(v: record.KeyInfo(colls: colls, sort_flags: flags))
+      0
+    )
+  else:
+    op(mut g, ops.opOpenEphemeral(), queue, n, 0)
+  let distinct = -1
+  if shape.op == 1:
+    now distinct = newCursor(mut g)
+    info = compoundKeyInfo(mut g, shape.body, n)!
+    emit(mut g, ops.opOpenEphemeral(), distinct, n, 0, ops.P4Key(v: info), 0)
+  // generateWithRecursiveQuery refuses the last recursive SELECT's window
+  // calls before any recursive SELECT's aggregate.
+  last_arm = shape.terms.get(shape.terms.length().sub(1, saturate))
+  if last_arm is int and coreWindowed(g, last_arm):
+    return fail("cannot use window functions in recursive queries")
+  for arm in shape.terms:
+    if coreAggregate(g, arm)!: return fail("recursive aggregate queries not supported")
+  qd = DestQueue(cursor: queue, distinct: distinct, keys: keys)
+  // Each SELECT of the compound is SF_Compound, and each recursive term
+  // SF_Recursive (resolveFromTermToCte), which flattenSubquery reads (15),
+  // (23) as each is coded alone (sqlite3Select).
+  saved_core = g.rec_core
+  saved_term = g.rec_term
+  now g.rec_core = shape.setup
+  now g.rec_term = false
+  explainLine(mut g, true, "SETUP")
+  set_up = bodyInto(mut g, shape.setup, qd, true, noLim())
+  now g.rec_core = saved_core
+  now g.rec_term = saved_term
+  if set_up is GenError: return set_up
+  explainPop(mut g)
+  top = addr(g)
+  op(mut g, ops.opRewind(), queue, brk, 0)
+  skip = if order >= 0: keys.length().add(1, saturate) else: 0
+  row = newRegs(mut g, n)
+  let i = 0
+  while i < n:
+    op(mut g, ops.opColumn(), queue, skip.add(i, saturate), row.add(i, saturate))
+    now i = i.add(1, saturate)
+  op(mut g, ops.opDelete(), queue, 0, 0)
+  r = newReg(mut g)
+  op(mut g, ops.opMakeRecord(), row, n, r)
+  one = newReg(mut g)
+  op(mut g, ops.opInteger(), 1, one, 0)
+  op(mut g, ops.opInsert(), current, r, one)
+  cont = newLabel(mut g)
+  codeOffset(mut g, lim, cont)
+  emitRow(mut g, dest, row, n)
+  codeLimit(mut g, lim, brk)
+  place(mut g, cont)
+  explainLine(mut g, true, "RECURSIVE STEP")
+  for arm in shape.terms:
+    now g.rec_core = arm
+    now g.rec_term = true
+    stepped = bodyInto(mut g, arm, qd, false, noLim())
+    now g.rec_core = saved_core
+    now g.rec_term = saved_term
+    if stepped is GenError: return stepped
+  explainPop(mut g)
+  op(mut g, ops.opGoto(), 0, top, 0)
+  place(mut g, brk)
+  null
+
+// The recursive table's column names: its setup's, or the WITH's, which
+// must be as many.
+fn recNames(g: G, hit: CteHit, setup_info: List<List<ArmCol>>) -> List<str> | GenError:
+  ast = g.ast
+  left = setup_info.get(0) ?: []
+  names = ast.kid(hit.cte, 1)
+  if names < 0: return resultNames(left)
+  n = ast.count(names)
+  if n != left.length():
+    return fail(f'table ${cteName(g, hit)} has ${left.length()} values for ${n} columns')
+  withNames(ast, names)
+
+// The recursive table as resolveFromTermToCte binds it, once its setup is
+// walked: its columns named, not yet typed.
+fn recFrame(mut g: G, hit: CteHit, shape: RecShape) -> RecFrame | GenError:
+  ast = g.ast
+  setup_info = armsInfo(mut g, armsOf(ast, shape.setup), false)!
+  col_names = recNames(g, hit, setup_info)!
+  RecFrame(
+    ast: ast
+    items: shape.items
+    table: recTable(cteName(g, hit), recColumnsAt(col_names, [], -1), ast)
+    cursor: -1
+  )

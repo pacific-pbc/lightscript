@@ -1,0 +1,1932 @@
+// The wasm32 target: the ops of `Code`, the
+// same ops target_x86_64.lsc and target_arm64.lsc encode, as one
+// WebAssembly module (compiler/wasm), which node's engine runs today and
+// our own VM runs next.
+//
+// The module's shape:
+// - Every value is an i64 local, and every function of the program is
+//   `(i64 x params) -> i64`. A float is its bits in an i64, as in the ops.
+// - One memory, exported as `memory`, of which addresses are the low 32
+//   bits of a value (memory32, so every browser runs it).
+// - Imports `lsc:print` `write` and `error`, each `(i32 ptr, i32 len) ->
+//   ()`: bytes to standard output and to standard error; and `lsc:random`
+//   `fill`, the same shape, random bytes for a map's seed. Nothing else:
+//   no WASI.
+// - Export `main`, `() -> i32`: the program's exit status.
+//
+// Control flow in the ops is labels and jumps. A function whose jumps nest
+// in at most `planLimit()` constructs becomes WebAssembly's own `block` and
+// `loop` with `br` and `br_if` (`structuredPlan`, `emitStructured`); any
+// other, one whose jumps don't nest, such as a jump into a loop's middle or
+// two loops that cross, or one that would need more constructs, is a
+// `loop` around a `br_table` over its blocks, one block for each place a
+// label is (`emitFunction`'s dispatch loop).
+//
+// Until a runtime/wasm.lsc is written, the program's runtime units are lowered as
+// for x86_64 Linux, and each system call, an op `Syscall` or a unit's
+// `asm` block that is only `syscall`, calls the module's own `sys`, which
+// answers the few calls a program with no capabilities makes: `write` to
+// descriptors 1 and 2 through the imports, `mmap` by growing memory,
+// `munmap` as done, `getpid` as 1, `getrandom` from the
+// host, `kill` with SIGKILL, `exit` and `exit_group` as a trap, and every
+// other call `-ENOSYS`. The string search's SSE2 scan (runtime/strings.lsc,
+// `pairScan`) scans nothing here, so its word loop does the search.
+// The module traps (`unreachable`) in four places, each where it can't go
+// on as native code does: a program whose frames outgrow the shadow
+// stack, after it says so (`stackOutRoutine`), where native code grows
+// its stack; the heap's own SIGKILL, which ends a native program too;
+// `exit` and `exit_group`, which end a native program with a status, but
+// a module can end itself only by a trap, so the status is lost; and a
+// copy or print of more than 4 GiB, which no memory32 module holds, though
+// a 64-bit native process may (`lengthFits`).
+// Addresses are the low 32 bits of a value: every address a module makes
+// (data, frames, `mmap`) is below 2^32, as the ops' own bounds keep a
+// pointer inside its object.
+//
+// Memory, from address 0: 16 zero bytes, so no item is at 0; the shadow
+// stack, `stackBytes()`, which `FrameAddr` takes frames from, downwards;
+// the data items, the thread-local items (one thread, so each is a plain
+// item), the strings `print` prints and the print routines' own bytes,
+// each on 16 bytes; then the heap, from a page boundary, which `mmap`
+// grows.
+import wasm
+
+// The bytes of the shadow stack: frames that `FrameAddr` addresses.
+fn stackBytes() -> int:
+  1024 * 1024
+
+// The shadow stack's lowest address: below it, the 16 zero bytes at 0.
+fn stackFloor() -> int:
+  16
+
+// What a program whose frames outgrow the shadow stack writes to standard
+// error before it stops.
+fn stackOutText() -> str:
+  "lsc: the wasm32 shadow stack is exhausted (1 MiB); a later version gives it room to grow\n"
+
+// The functions' indexes: the three imports, then the module's own
+// routines, then the program's functions, in their order.
+fn importWrite() -> int:
+  0
+
+fn importError() -> int:
+  1
+
+// `lsc:random` `fill`, `(i32 ptr, i32 len) -> ()`: `len` random bytes at
+// `ptr`, from the host's secure source (node's and a browser's
+// `crypto.getRandomValues`). A map's hash seed takes them (getrandom(2)),
+// so it never falls back to a guessable one.
+fn importRandom() -> int:
+  2
+
+fn routineSys() -> int:
+  3
+
+fn routinePrintInt() -> int:
+  4
+
+fn routineMain() -> int:
+  5
+
+fn routineStackOut() -> int:
+  6
+
+// The index of the program's function 0.
+fn firstFunction() -> int:
+  7
+
+// The types' indexes: the imports', `printInt`'s, the export `main`'s,
+// then `(i64 x n) -> i64` for each `n` from 0 at `arityType(n)`.
+fn typeImport() -> int:
+  0
+
+fn typePrintInt() -> int:
+  1
+
+fn typeMain() -> int:
+  2
+
+fn arityType(n: int) -> int:
+  n.add(3, saturate)
+
+// The global that holds the shadow stack's pointer.
+fn globalStack() -> int:
+  0
+
+// Where everything is in memory (the head comment).
+struct Layout:
+  data: List<int>
+  tls: List<int>
+  strings: List<int>
+  true_at: int
+  false_at: int
+  newline_at: int
+  // `printInt`'s 32-byte buffer.
+  digits_at: int
+  // The block a Linux program's start reads at its first stack pointer
+  // (compiler/lsc2/lower_io.lsc, `startupOps`): argc, argv, envp.
+  start_at: int
+  stack_top: int
+  // `stackOutText()`'s bytes.
+  stack_out_at: int
+  pages: int
+  segments: List<wasm.Data>
+
+fn align16(n: int) -> int:
+  n.add(15, saturate).bitAnd(-16)
+
+fn layout(c: Code) -> Layout | CodegenError:
+  // The shadow stack first, so that it is never above anything it could
+  // overrun; a frame that would reach below its floor stops the program
+  // (`stackOutRoutine`).
+  stack_top = align16(stackFloor().add(stackBytes(), saturate))
+  let at = stack_top
+  mut segments: List<wasm.Data> = [wasm.Data(at: stack_top, bytes: stackOutText().bytes())]
+  stack_out_at = stack_top
+  now at = align16(at.add(stackOutText().length(), saturate).add(1, saturate))
+  mut data: List<int> = []
+  for item in c.data:
+    now data.push(at)
+    if item.length() > 0: now segments.push(wasm.Data(at: at, bytes: item))
+    now at = align16(at.add(item.length(), saturate).add(1, saturate))
+  // The thread-local items as one block laid out as every native target's
+  // thread block is (`tlsImage`): each item on 8 bytes, one after another.
+  mut tls: List<int> = []
+  if c.tls.length() > 0:
+    image = tlsImage(c.tls)
+    for offset in image.offsets:
+      now tls.push(at.add(offset, saturate))
+    now segments.push(wasm.Data(at: at, bytes: image.bytes))
+    now at = align16(at.add(image.bytes.length(), saturate).add(1, saturate))
+  mut strings: List<int> = []
+  for item in c.strings:
+    now strings.push(at)
+    if item.length() > 0: now segments.push(wasm.Data(at: at, bytes: item))
+    now at = align16(at.add(item.length(), saturate).add(1, saturate))
+  true_at = at
+  now segments.push(wasm.Data(at: true_at, bytes: "true\n".bytes()))
+  false_at = true_at.add(16, saturate)
+  now segments.push(wasm.Data(at: false_at, bytes: "false\n".bytes()))
+  newline_at = false_at.add(16, saturate)
+  now segments.push(wasm.Data(at: newline_at, bytes: "\n".bytes()))
+  digits_at = newline_at.add(16, saturate)
+  // The start's block, as Linux's initial stack holds them: argc 1, argv's
+  // one pointer and its null, no environment (envp's null), then argv[0]'s
+  // text, `main.wasm`.
+  start_at = digits_at.add(32, saturate)
+  name_at = start_at.add(32, saturate)
+  mut start = Bytes.withCapacity(48)
+  for word in [1, name_at, 0, 0]:
+    let k = 0
+    while k < 8:
+      now start.push(word.shiftRight(k * 8).bitAnd(255).to(uint8, wrap))
+      now k = k + 1
+  now start.append("main.wasm".bytes())
+  now start.push(0)
+  now segments.push(wasm.Data(at: start_at, bytes: start))
+  now at = name_at.add(16, saturate)
+  page = 65536
+  pages = at.add(page - 1, saturate) / page
+  // memory32 holds 65,536 pages, 4 GiB: an image past them would wrap its
+  // segments' 32-bit addresses while `DataAddr` keeps the full ones, so the
+  // build stops, as `frameBytes` stops a frame past the shadow stack.
+  if pages > 65536:
+    return CodegenError(
+      message: f'the wasm32 target refuses a program whose data takes ${at} bytes, past the 4 GiB a WebAssembly memory32 module holds'
+    )
+  Layout(
+    data: data
+    tls: tls
+    strings: strings
+    true_at: true_at
+    false_at: false_at
+    newline_at: newline_at
+    digits_at: digits_at
+    start_at: start_at
+    stack_top: stack_top
+    stack_out_at: stack_out_at
+    pages: pages
+    segments: segments
+  )
+
+// What a function's code needs as it is emitted: its locals past its
+// values, and the blocks of its labels.
+struct Frame:
+  // The first of three i64 scratch locals.
+  scratch: int
+  // The i32 local of the block to run next, which only the dispatch loop
+  // reads (a structured function declares it and never uses it), and of
+  // the frame's base.
+  pc: int
+  base: int
+  // The bytes of the function's frame, which `FrameAddr` addresses: 0 for
+  // none.
+  frame_bytes: int
+  // Each label placed in the function, by number: its block.
+  blocks: Map<int, int>
+  // How many blocks the function has: 0 when it has no label.
+  count: int
+
+fn refusal(what: str) -> CodegenError:
+  CodegenError(message: f'the wasm32 target has no code for ${what} yet')
+
+// `value` on the stack as an i64.
+fn operand(mut out: Bytes, value: Operand):
+  if value is Lit: wasm.i64Const(mut out, value.value) else: wasm.withIndex(mut out, 0x20, value)
+
+// The top of the stack, an i64, into value `dst`.
+fn setValue(mut out: Bytes, dst: int):
+  wasm.withIndex(mut out, 0x21, dst)
+
+// `value` as an i32, its low 32 bits: an address, or a length.
+fn operand32(mut out: Bytes, value: Operand):
+  if value is Lit:
+    wasm.i32Const(mut out, value.value)
+  else:
+    wasm.withIndex(mut out, 0x20, value)
+    wasm.op(mut out, 0xA7)
+
+// A byte count that `operand32` will narrow: past 32 bits, unsigned, no
+// memory32 module holds that many bytes, though a 64-bit native process
+// may, so the program stops there with a trap rather than copy or print a
+// wrapped, smaller count. A constant past them is refused.
+fn lengthFits(mut out: Bytes, value: Operand) -> null | CodegenError:
+  if value is Lit:
+    if value.value < 0 or value.value > 0xFFFFFFFF:
+      return refusal(f'a byte count of ${value.value}')
+    return null
+  operand(mut out, value)
+  wasm.i64Const(mut out, 0xFFFFFFFF)
+  wasm.op(mut out, 0x56)
+  wasm.structured(mut out, 0x04, null)
+  wasm.op(mut out, 0x00)
+  wasm.op(mut out, 0x0B)
+  null
+
+// The top of the stack, an i32 0 or 1, as an i64 into value `dst`.
+fn setFlag(mut out: Bytes, dst: int):
+  wasm.op(mut out, 0xAD)
+  setValue(mut out, dst)
+
+// `value`, a float's bits, on the stack as an f64 (`width` 8) or an f32.
+fn floatOperand(mut out: Bytes, value: Operand, width: int):
+  operand(mut out, value)
+  if width == 4:
+    wasm.op(mut out, 0xA7)
+    wasm.op(mut out, 0xBE)
+  else:
+    wasm.op(mut out, 0xBF)
+
+// The float on the stack, as its bits, into value `dst`.
+fn setFloat(mut out: Bytes, dst: int, width: int):
+  if width == 4:
+    wasm.op(mut out, 0xBC)
+    wasm.op(mut out, 0xAD)
+  else:
+    wasm.op(mut out, 0xBD)
+  setValue(mut out, dst)
+
+fn arithCode(op: str) -> int:
+  if op == "+": return 0x7C
+  if op == "-": return 0x7D
+  if op == "*": return 0x7E
+  if op == "/": return 0x7F
+  if op == "/u": return 0x80
+  if op == "%": return 0x81
+  if op == "%u": return 0x82
+  if op == "&": return 0x83
+  if op == "|": return 0x84
+  if op == "^": return 0x85
+  if op == "<<": return 0x86
+  if op == ">>": return 0x87
+  if op == ">>>": return 0x88
+  if op == "rotl": return 0x89
+  -1
+
+fn compareCode(op: str) -> int:
+  if op == "==": return 0x51
+  if op == "!=": return 0x52
+  if op == "<": return 0x53
+  if op == "<u": return 0x54
+  if op == ">": return 0x55
+  if op == ">u": return 0x56
+  if op == "<=": return 0x57
+  if op == "<=u": return 0x58
+  if op == ">=": return 0x59
+  if op == ">=u": return 0x5A
+  -1
+
+// `int`'s maximum, whose bits are `int`'s minimum's flipped.
+fn intMax() -> int:
+  0x7FFFFFFFFFFFFFFF
+
+// The least `int`.
+fn intMin() -> int:
+  -0x7FFFFFFFFFFFFFFF - 1
+
+fn getLocal(mut out: Bytes, n: int):
+  wasm.withIndex(mut out, 0x20, n)
+
+fn setLocal(mut out: Bytes, n: int):
+  wasm.withIndex(mut out, 0x21, n)
+
+// `+sat` and `-sat`: the wrapped result, or on overflow `int`'s maximum
+// or minimum on `a`'s side of zero, `(a >> 63) ^ max`.
+fn wasmSaturating(mut out: Bytes, op: Arith, f: Frame):
+  a = f.scratch
+  b = f.scratch.add(1, saturate)
+  r = f.scratch.add(2, saturate)
+  operand(mut out, op.a)
+  setLocal(mut out, a)
+  operand(mut out, op.b)
+  setLocal(mut out, b)
+  getLocal(mut out, a)
+  getLocal(mut out, b)
+  wasm.op(mut out, if op.op == "+sat": 0x7C else: 0x7D)
+  setLocal(mut out, r)
+  // The saturated value, the wrapped one, then whether it overflowed.
+  getLocal(mut out, a)
+  wasm.i64Const(mut out, 63)
+  wasm.op(mut out, 0x87)
+  wasm.i64Const(mut out, intMax())
+  wasm.op(mut out, 0x85)
+  getLocal(mut out, r)
+  overflowTest(mut out, op.op == "+sat", a, b, r)
+  wasm.op(mut out, 0x1B)
+  setValue(mut out, op.dst)
+
+// One step of `EqualBytes`' loops: the `width` bytes (8 or 1) at locals
+// `a` and `b` compared; where they differ, `dst` becomes 0 and a `br` of
+// `out_depth` leaves the op (from inside the `if`); else both addresses
+// step on by `width` and `n` down by it.
+fn equalStep(
+  mut out: Bytes
+  dst: int
+  a: int
+  b: int
+  n: int
+  width: int
+  out_depth: int
+) -> null | CodegenError:
+  getLocal(mut out, a)
+  wasm.op(mut out, 0xA7)
+  emitLoadCode(mut out, width, false)!
+  getLocal(mut out, b)
+  wasm.op(mut out, 0xA7)
+  emitLoadCode(mut out, width, false)!
+  wasm.op(mut out, 0x52)
+  wasm.structured(mut out, 0x04, null)
+  wasm.i64Const(mut out, 0)
+  setValue(mut out, dst)
+  wasm.withIndex(mut out, 0x0C, out_depth)
+  wasm.op(mut out, 0x0B)
+  for local in [a, b]:
+    getLocal(mut out, local)
+    wasm.i64Const(mut out, width)
+    wasm.op(mut out, 0x7C)
+    setLocal(mut out, local)
+  getLocal(mut out, n)
+  wasm.i64Const(mut out, width)
+  wasm.op(mut out, 0x7D)
+  setLocal(mut out, n)
+  null
+
+// Whether `r`, `a` + `b` (`add`) or `a` - `b` wrapped, overflowed, as an
+// i32 on the stack: for `+`, `((a ^ r) & (b ^ r)) < 0`; for `-`,
+// `((a ^ b) & (a ^ r)) < 0`.
+fn overflowTest(mut out: Bytes, add: bool, a: int, b: int, r: int):
+  if add:
+    getLocal(mut out, a)
+    getLocal(mut out, r)
+    wasm.op(mut out, 0x85)
+    getLocal(mut out, b)
+    getLocal(mut out, r)
+    wasm.op(mut out, 0x85)
+  else:
+    getLocal(mut out, a)
+    getLocal(mut out, b)
+    wasm.op(mut out, 0x85)
+    getLocal(mut out, a)
+    getLocal(mut out, r)
+    wasm.op(mut out, 0x85)
+  wasm.op(mut out, 0x83)
+  wasm.i64Const(mut out, 0)
+  wasm.op(mut out, 0x53)
+
+// `Checked`: the wrapped result, and its flag, 1 where the exact result
+// does not fit in 64 bits (ops.lsc, `Checked`). For `mul`
+// it overflowed when `a` is -1 and `b` the least `int`, or when `a` is
+// neither 0 nor -1 and `r / a` is not `b`; the division runs by 1 in the
+// other cases, so it never traps.
+fn emitChecked(mut out: Bytes, op: Checked, f: Frame) -> null | CodegenError:
+  a = f.scratch
+  b = f.scratch.add(1, saturate)
+  r = f.scratch.add(2, saturate)
+  operand(mut out, op.a)
+  setLocal(mut out, a)
+  operand(mut out, op.b)
+  setLocal(mut out, b)
+  getLocal(mut out, a)
+  getLocal(mut out, b)
+  if op.op == "add":
+    wasm.op(mut out, 0x7C)
+    setLocal(mut out, r)
+    overflowTest(mut out, true, a, b, r)
+  elif op.op == "sub":
+    wasm.op(mut out, 0x7D)
+    setLocal(mut out, r)
+    overflowTest(mut out, false, a, b, r)
+  elif op.op == "mul":
+    wasm.op(mut out, 0x7E)
+    setLocal(mut out, r)
+    // a == -1 and b == min
+    getLocal(mut out, a)
+    wasm.i64Const(mut out, -1)
+    wasm.op(mut out, 0x51)
+    getLocal(mut out, b)
+    wasm.i64Const(mut out, intMin())
+    wasm.op(mut out, 0x51)
+    wasm.op(mut out, 0x71)
+    // r / (a in {0, -1} ? 1 : a) != b, and a not in {0, -1}
+    getLocal(mut out, r)
+    getLocal(mut out, a)
+    wasm.i64Const(mut out, 1)
+    unitDivisor(mut out, a)
+    wasm.op(mut out, 0x1B)
+    wasm.op(mut out, 0x7F)
+    getLocal(mut out, b)
+    wasm.op(mut out, 0x52)
+    unitDivisor(mut out, a)
+    wasm.op(mut out, 0x71)
+    wasm.op(mut out, 0x72)
+  else:
+    return refusal(f'the checked op `${op.op}`')
+  setFlag(mut out, op.flag)
+  getLocal(mut out, r)
+  setValue(mut out, op.dst)
+  null
+
+// Whether local `a` is a fit divisor, neither 0 nor -1, as an i32: true
+// leaves `select` the divisor `a`.
+fn unitDivisor(mut out: Bytes, a: int):
+  getLocal(mut out, a)
+  wasm.op(mut out, 0x50)
+  getLocal(mut out, a)
+  wasm.i64Const(mut out, -1)
+  wasm.op(mut out, 0x51)
+  wasm.op(mut out, 0x72)
+  wasm.op(mut out, 0x45)
+
+fn emitUnary(mut out: Bytes, op: Unary) -> null | CodegenError:
+  if op.op == "-":
+    wasm.i64Const(mut out, 0)
+    operand(mut out, op.a)
+    wasm.op(mut out, 0x7D)
+  elif op.op == "not":
+    operand(mut out, op.a)
+    wasm.op(mut out, 0x50)
+    wasm.op(mut out, 0xAD)
+  elif op.op == "zx8" or op.op == "zx16" or op.op == "zx32":
+    operand(mut out, op.a)
+    mask = if op.op == "zx8": 0xFF elif op.op == "zx16": 0xFFFF else: 0xFFFFFFFF
+    wasm.i64Const(mut out, mask)
+    wasm.op(mut out, 0x83)
+  elif op.op == "sx8" or op.op == "sx16" or op.op == "sx32":
+    operand(mut out, op.a)
+    wasm.op(mut out, if op.op == "sx8": 0xC2 elif op.op == "sx16": 0xC3 else: 0xC4)
+  elif op.op == "ctz" or op.op == "ctznz" or op.op == "clz":
+    // `i64.ctz` and `i64.clz`, each 64 for 0.
+    operand(mut out, op.a)
+    wasm.op(mut out, if op.op == "clz": 0x79 else: 0x7A)
+  else:
+    return refusal(f'the unary op `${op.op}`')
+  setValue(mut out, op.dst)
+  null
+
+fn floatArithCode(op: str, width: int) -> int:
+  base = if width == 4: 0x92 else: 0xA0
+  if op == "+": return base
+  if op == "-": return base + 1
+  if op == "*": return base + 2
+  if op == "/": return base + 3
+  -1
+
+fn floatCompareCode(op: str, width: int) -> int:
+  base = if width == 4: 0x5B else: 0x61
+  if op == "==": return base
+  if op == "!=": return base + 1
+  if op == "<": return base + 2
+  if op == ">": return base + 3
+  if op == "<=": return base + 4
+  if op == ">=": return base + 5
+  -1
+
+fn wasmFloatConvert(mut out: Bytes, op: FloatConvert) -> null | CodegenError:
+  k = op.op
+  if k == "sqrt64":
+    floatOperand(mut out, op.a, 8)
+    wasm.op(mut out, 0x9F)
+    setFloat(mut out, op.dst, 8)
+  elif k == "sqrt32":
+    floatOperand(mut out, op.a, 4)
+    wasm.op(mut out, 0x91)
+    setFloat(mut out, op.dst, 4)
+  elif k == "f32>f64":
+    floatOperand(mut out, op.a, 4)
+    wasm.op(mut out, 0xBB)
+    setFloat(mut out, op.dst, 8)
+  elif k == "f64>f32":
+    floatOperand(mut out, op.a, 8)
+    wasm.op(mut out, 0xB6)
+    setFloat(mut out, op.dst, 4)
+  elif k == "s>f64" or k == "u>f64":
+    operand(mut out, op.a)
+    wasm.op(mut out, if k == "s>f64": 0xB9 else: 0xBA)
+    setFloat(mut out, op.dst, 8)
+  elif k == "s>f32" or k == "u>f32":
+    operand(mut out, op.a)
+    wasm.op(mut out, if k == "s>f32": 0xB4 else: 0xB5)
+    setFloat(mut out, op.dst, 4)
+  elif k == "f64>s" or k == "f64>u":
+    floatOperand(mut out, op.a, 8)
+    wasm.prefixed(mut out, if k == "f64>s": 6 else: 7)
+    setValue(mut out, op.dst)
+  elif k == "f32>s" or k == "f32>u":
+    floatOperand(mut out, op.a, 4)
+    wasm.prefixed(mut out, if k == "f32>s": 4 else: 5)
+    setValue(mut out, op.dst)
+  else:
+    return refusal(f'the float conversion `${k}`')
+  null
+
+// `addr + offset` on the stack as one i32, for a load or store whose
+// memarg offset is 0. The sum is taken in 64 bits and then narrowed, as
+// the ops' address is `addr + offset` (ops.lsc, `Load`): a memarg offset
+// adds to the narrowed base without wrapping, so a base whose high bits
+// the offset carries away (`p - k` with offset `k`) would land past
+// memory.
+fn address(mut out: Bytes, addr: Operand, offset: int):
+  if offset == 0:
+    operand32(mut out, addr)
+    return
+  operand(mut out, addr)
+  wasm.i64Const(mut out, offset)
+  wasm.op(mut out, 0x7C)
+  wasm.op(mut out, 0xA7)
+
+// A load of `width` bytes at the i32 address on the stack, the whole
+// address (`address` adds any offset first), extended to i64 with copies
+// of the top bit if `signed`.
+fn emitLoadCode(mut out: Bytes, width: int, signed: bool) -> null | CodegenError:
+  if width == 8:
+    wasm.memory(mut out, 0x29, 0)
+  elif width == 4:
+    wasm.memory(mut out, if signed: 0x34 else: 0x35, 0)
+  elif width == 2:
+    wasm.memory(mut out, if signed: 0x32 else: 0x33, 0)
+  elif width == 1:
+    wasm.memory(mut out, if signed: 0x30 else: 0x31, 0)
+  else:
+    return refusal(f'a load of ${width} bytes')
+  null
+
+// A store of the low `width` bytes of the i64 on the stack, at the whole
+// i32 address under it.
+fn emitStoreCode(mut out: Bytes, width: int) -> null | CodegenError:
+  if width == 8:
+    wasm.memory(mut out, 0x37, 0)
+  elif width == 4:
+    wasm.memory(mut out, 0x3E, 0)
+  elif width == 2:
+    wasm.memory(mut out, 0x3D, 0)
+  elif width == 1:
+    wasm.memory(mut out, 0x3C, 0)
+  else:
+    return refusal(f'a store of ${width} bytes')
+  null
+
+// `CompareSwap` and `AtomicUpdate`, on one thread: a plain load and store.
+// Scratch 1 holds the address, scratch 0 what was there.
+fn emitCompareSwap(mut out: Bytes, op: CompareSwap, f: Frame) -> null | CodegenError:
+  old = f.scratch
+  at = f.scratch.add(1, saturate)
+  operand(mut out, op.addr)
+  setLocal(mut out, at)
+  getLocal(mut out, at)
+  wasm.op(mut out, 0xA7)
+  emitLoadCode(mut out, op.width, false)!
+  setLocal(mut out, old)
+  getLocal(mut out, old)
+  operand(mut out, op.expected)
+  if op.width < 8:
+    mask = if op.width == 1: 0xFF elif op.width == 2: 0xFFFF else: 0xFFFFFFFF
+    wasm.i64Const(mut out, mask)
+    wasm.op(mut out, 0x83)
+  wasm.op(mut out, 0x51)
+  wasm.structured(mut out, 0x04, wasm.i64Type())
+  getLocal(mut out, at)
+  wasm.op(mut out, 0xA7)
+  operand(mut out, op.new)
+  emitStoreCode(mut out, op.width)!
+  wasm.i64Const(mut out, 1)
+  wasm.op(mut out, 0x05)
+  wasm.i64Const(mut out, 0)
+  wasm.op(mut out, 0x0B)
+  setValue(mut out, op.dst)
+  null
+
+fn emitAtomicUpdate(mut out: Bytes, op: AtomicUpdate, f: Frame) -> null | CodegenError:
+  old = f.scratch
+  at = f.scratch.add(1, saturate)
+  operand(mut out, op.addr)
+  setLocal(mut out, at)
+  getLocal(mut out, at)
+  wasm.op(mut out, 0xA7)
+  emitLoadCode(mut out, op.width, false)!
+  setLocal(mut out, old)
+  getLocal(mut out, at)
+  wasm.op(mut out, 0xA7)
+  if op.op == "swap":
+    operand(mut out, op.value)
+  elif op.op == "+" or op.op == "-":
+    getLocal(mut out, old)
+    operand(mut out, op.value)
+    wasm.op(mut out, if op.op == "+": 0x7C else: 0x7D)
+  else:
+    return refusal(f'the atomic update `${op.op}`')
+  emitStoreCode(mut out, op.width)!
+  getLocal(mut out, old)
+  setValue(mut out, op.dst)
+  null
+
+// Writes the `length` bytes at `addr`, two constants, to standard output.
+fn writeOut(mut out: Bytes, addr: int, length: int):
+  wasm.i32Const(mut out, addr)
+  wasm.i32Const(mut out, length)
+  wasm.withIndex(mut out, 0x10, importWrite())
+
+// Goes to block `block`: sets the block to run and branches to the
+// dispatch loop, `depth` levels out.
+fn goTo(mut out: Bytes, f: Frame, block: int, depth: int):
+  wasm.i32Const(mut out, block)
+  setLocal(mut out, f.pc)
+  wasm.withIndex(mut out, 0x0C, depth)
+
+// The depth of the dispatch loop from the code of block `block`.
+fn loopDepth(f: Frame, block: int) -> int:
+  f.count.sub(1, saturate).sub(block, saturate)
+
+fn blockOf(f: Frame, label: int) -> int | CodegenError:
+  f.blocks.get(label) ?: missing(f'label ${label} in its function')
+
+// Restores the shadow stack's pointer before a return.
+fn leaveFrame(mut out: Bytes, f: Frame):
+  if f.frame_bytes > 0:
+    getLocal(mut out, f.base)
+    wasm.i32Const(mut out, f.frame_bytes)
+    wasm.op(mut out, 0x6A)
+    wasm.withIndex(mut out, 0x24, globalStack())
+
+// The offset `op` takes in rcx, when `op` is runtime/strings.lsc's
+// `pairScan` block or its `byteScan` block, line for line, giving an
+// offset in rcx and marks in rax; null for any other block. A change to
+// `pairScan`'s or `byteScan`'s lines makes this null, and the wasm32
+// build of every program that searches or splits a string refuses, so
+// tests/golden_wasm.rs fails until it is changed here too.
+fn scanStart(op: Asm) -> Operand | null:
+  lines = [
+    "movq %rdx, %xmm0"
+    "punpcklqdq %xmm0, %xmm0"
+    "movq %r8, %xmm1"
+    "punpcklqdq %xmm1, %xmm1"
+    ".balign 64"
+    "1:"
+    "movdqu (%rdi,%rcx), %xmm2"
+    "movdqu (%rsi,%rcx), %xmm3"
+    "pcmpeqb %xmm0, %xmm2"
+    "pcmpeqb %xmm1, %xmm3"
+    "pand %xmm3, %xmm2"
+    "pmovmskb %xmm2, %eax"
+    "testq %rax, %rax"
+    "jne 2f"
+    "addq $16, %rcx"
+    "cmpq %r9, %rcx"
+    "jle 1b"
+    "2:"
+  ]
+  // runtime/strings.lsc's `byteScan`, `splitByte`'s one-byte scan.
+  one = [
+    "movq %rdx, %xmm0"
+    "punpcklqdq %xmm0, %xmm0"
+    ".balign 64"
+    "1:"
+    "movdqu (%rdi,%rcx), %xmm1"
+    "movdqu 16(%rdi,%rcx), %xmm2"
+    "movdqu 32(%rdi,%rcx), %xmm3"
+    "movdqu 48(%rdi,%rcx), %xmm4"
+    "pcmpeqb %xmm0, %xmm1"
+    "pcmpeqb %xmm0, %xmm2"
+    "pcmpeqb %xmm0, %xmm3"
+    "pcmpeqb %xmm0, %xmm4"
+    "pmovmskb %xmm1, %eax"
+    "pmovmskb %xmm2, %r8d"
+    "pmovmskb %xmm3, %r10d"
+    "pmovmskb %xmm4, %r11d"
+    "shlq $16, %r8"
+    "shlq $32, %r10"
+    "shlq $48, %r11"
+    "addq %r8, %rax"
+    "addq %r10, %rax"
+    "addq %r11, %rax"
+    "testq %rax, %rax"
+    "jne 2f"
+    "addq $64, %rcx"
+    "cmpq %r9, %rcx"
+    "jle 1b"
+    "2:"
+  ]
+  text = op.lines.join("\n")
+  if (text != lines.join("\n") and text != one.join("\n")) or op.results.length() != 2: return null
+  for r in op.results:
+    if r.register != "rcx" and r.register != "rax": return null
+  for u in op.uses:
+    if u.register == "rcx": return u.value
+  null
+
+// Whether `op`, an `Asm` block, is only a Linux system call as
+// runtime/linux.lsc's `call0` to `call6` make them on x86_64: `syscall`,
+// with the number in rax, the arguments in rdi, rsi, rdx, r10, r8 and r9,
+// and the result in rax.
+fn systemCallArgs(op: Asm) -> List<Operand> | null:
+  if op.lines.length() != 1 or (op.lines.get(0) ?: "") != "syscall": return null
+  order = ["rax", "rdi", "rsi", "rdx", "r10", "r8", "r9"]
+  for use in op.uses:
+    if not order.contains(use.register): return null
+  for r in op.results:
+    if r.register != "rax": return null
+  mut args: List<Operand> = []
+  let given = false
+  for name in order:
+    let value: Operand = Lit(value: 0)
+    for use in op.uses:
+      if use.register == name:
+        now value = use.value
+        if name == "rax": now given = true
+    now args.push(value)
+  if not given: return null
+  args
+
+// A call of `sys` with `args`, the number then six arguments, into `dst`.
+fn emitSys(mut out: Bytes, args: List<Operand>, dst: int | null) -> null | CodegenError:
+  let n = 0
+  for a in args:
+    operand(mut out, a)
+    now n = n.add(1, saturate)
+  while n < 7:
+    wasm.i64Const(mut out, 0)
+    now n = n.add(1, saturate)
+  if n > 7: return refusal("a system call of more than six arguments")
+  wasm.withIndex(mut out, 0x10, routineSys())
+  if dst is int: setValue(mut out, dst) else: wasm.op(mut out, 0x1A)
+  null
+
+// The code of `op`, in block `block` of the function `f` describes.
+fn wasmOp(
+  mut out: Bytes
+  op: Op
+  at_op: int
+  f: Frame
+  block: int
+  l: Layout
+  c: Code
+) -> null | CodegenError:
+  if op is Copy:
+    operand(mut out, op.src)
+    setValue(mut out, op.dst)
+  elif op is Arith:
+    if op.op == "+sat" or op.op == "-sat":
+      wasmSaturating(mut out, op, f)
+      return null
+    if op.op == "rotl32":
+      // `i32.rotl` of both operands' low 32 bits (`i32.wrap_i64`), which
+      // counts mod 32, extended with zeros (`i64.extend_i32_u`).
+      operand(mut out, op.a)
+      wasm.op(mut out, 0xA7)
+      operand(mut out, op.b)
+      wasm.op(mut out, 0xA7)
+      wasm.op(mut out, 0x77)
+      wasm.op(mut out, 0xAD)
+      setValue(mut out, op.dst)
+      return null
+    code = arithCode(op.op)
+    if code < 0: return refusal(f'the arithmetic op `${op.op}`')
+    operand(mut out, op.a)
+    operand(mut out, op.b)
+    wasm.op(mut out, code)
+    setValue(mut out, op.dst)
+  elif op is Compare:
+    code = compareCode(op.op)
+    if code < 0: return refusal(f'the comparison `${op.op}`')
+    operand(mut out, op.a)
+    operand(mut out, op.b)
+    wasm.op(mut out, code)
+    setFlag(mut out, op.dst)
+  elif op is Checked:
+    emitChecked(mut out, op, f)!
+  elif op is Unary:
+    emitUnary(mut out, op)!
+  elif op is FloatArith:
+    if op.width != 4 and op.width != 8: return refusal(f'a float op of width ${op.width}')
+    code = floatArithCode(op.op, op.width)
+    if code < 0: return refusal(f'the float op `${op.op}`')
+    floatOperand(mut out, op.a, op.width)
+    floatOperand(mut out, op.b, op.width)
+    wasm.op(mut out, code)
+    setFloat(mut out, op.dst, op.width)
+  elif op is FloatCompare:
+    if op.width != 4 and op.width != 8: return refusal(f'a float comparison of width ${op.width}')
+    code = floatCompareCode(op.op, op.width)
+    if code < 0: return refusal(f'the float comparison `${op.op}`')
+    floatOperand(mut out, op.a, op.width)
+    floatOperand(mut out, op.b, op.width)
+    wasm.op(mut out, code)
+    setFlag(mut out, op.dst)
+  elif op is FloatConvert:
+    wasmFloatConvert(mut out, op)!
+  elif op is Select:
+    operand(mut out, op.b)
+    operand(mut out, op.a)
+    operand(mut out, op.cond)
+    wasm.op(mut out, 0x50)
+    wasm.op(mut out, 0x1B)
+    setValue(mut out, op.dst)
+  elif op is Place:
+    pass
+  elif op is Jump:
+    target = blockOf(f, op.label)!
+    // A jump to a label right after it, with only labels between, falls
+    // there anyway (`jumpsToNext`).
+    if not jumpsToNext(c.ops, at_op, op.label):
+      goTo(mut out, f, target, loopDepth(f, block))
+  elif op is Branch:
+    target = blockOf(f, op.label)!
+    operand(mut out, op.cond)
+    if op.when:
+      wasm.i64Const(mut out, 0)
+      wasm.op(mut out, 0x52)
+    else:
+      wasm.op(mut out, 0x50)
+    wasm.structured(mut out, 0x04, null)
+    goTo(mut out, f, target, loopDepth(f, block).add(1, saturate))
+    wasm.op(mut out, 0x0B)
+  elif op is Call:
+    if op.callee < 0 or op.callee >= c.funcs: return missing(f'callee ${op.callee}')
+    for a in op.args:
+      operand(mut out, a)
+    wasm.withIndex(mut out, 0x10, firstFunction().add(op.callee, saturate))
+    // A call that keeps gives no result (ops.lsc, `Call`): `dst` keeps
+    // what it held.
+    if op.keeps:
+      wasm.op(mut out, 0x1A)
+    else:
+      setValue(mut out, op.dst)
+  elif op is CallAddr:
+    for a in op.args:
+      operand(mut out, a)
+    operand32(mut out, op.target)
+    wasm.callIndirect(mut out, arityType(op.args.length()))
+    setValue(mut out, op.dst)
+  elif op is FuncAddr:
+    if op.callee < 0 or op.callee >= c.funcs: return missing(f'callee ${op.callee}')
+    // Table index `callee + 1`: 0 stays null, as no function's address is.
+    wasm.i64Const(mut out, op.callee.add(1, saturate))
+    setValue(mut out, op.dst)
+  elif op is Return:
+    operand(mut out, op.value)
+    leaveFrame(mut out, f)
+    wasm.op(mut out, 0x0F)
+  elif op is Load:
+    address(mut out, op.addr, op.offset)
+    emitLoadCode(mut out, op.width, op.signed)!
+    setValue(mut out, op.dst)
+  elif op is Store:
+    address(mut out, op.addr, op.offset)
+    operand(mut out, op.value)
+    emitStoreCode(mut out, op.width)!
+  elif op is LoadAcquire:
+    operand32(mut out, op.addr)
+    emitLoadCode(mut out, op.width, false)!
+    setValue(mut out, op.dst)
+  elif op is StoreRelease:
+    operand32(mut out, op.addr)
+    operand(mut out, op.value)
+    emitStoreCode(mut out, op.width)!
+  elif op is CompareSwap:
+    emitCompareSwap(mut out, op, f)!
+  elif op is AtomicUpdate:
+    emitAtomicUpdate(mut out, op, f)!
+  elif op is FrameAddr:
+    at = op.at.mul(8, saturate)
+    bytes = op.words.mul(8, saturate)
+    // An area written whole right after (`zeroed` false) keeps its bytes
+    // as they are: no `memory.fill`.
+    if op.zeroed:
+      getLocal(mut out, f.base)
+      wasm.i32Const(mut out, at)
+      wasm.op(mut out, 0x6A)
+      wasm.i32Const(mut out, 0)
+      wasm.i32Const(mut out, bytes)
+      wasm.prefixed(mut out, 11)
+    getLocal(mut out, f.base)
+    wasm.i32Const(mut out, at)
+    wasm.op(mut out, 0x6A)
+    wasm.op(mut out, 0xAD)
+    setValue(mut out, op.dst)
+  elif op is DataAddr:
+    at = l.data.get(op.index) ?: return missing(f'data item ${op.index}')
+    wasm.i64Const(mut out, at)
+    setValue(mut out, op.dst)
+  elif op is ThreadAddr:
+    at = l.tls.get(op.index) ?: return missing(f'thread-local item ${op.index}')
+    wasm.i64Const(mut out, at)
+    setValue(mut out, op.dst)
+  elif op is CopyBytes:
+    // A copy of no bytes touches nothing, as natively, wherever its
+    // pointers are: `memory.copy` would trap on one past memory's end.
+    bytes = op.bytes
+    if bytes is Lit:
+      if bytes.value == 0: return null
+    lengthFits(mut out, op.bytes)!
+    operand(mut out, op.bytes)
+    wasm.i64Const(mut out, 0)
+    wasm.op(mut out, 0x52)
+    wasm.structured(mut out, 0x04, null)
+    operand32(mut out, op.to)
+    operand32(mut out, op.from)
+    operand32(mut out, op.bytes)
+    wasm.prefixed(mut out, 10)
+    wasm.op(mut out, 0x0B)
+  elif op is EqualBytes:
+    // 8 bytes a step while 8 are left, then a byte a step, in the
+    // function's three scratch locals: the two addresses and the bytes
+    // left. `dst` starts as 1 and becomes 0 at the first word or byte
+    // that differs. No load reads past either side's `bytes`th byte, and
+    // none at all for 0 bytes. WebAssembly's loads take any alignment.
+    a = f.scratch
+    b = f.scratch.add(1, saturate)
+    n = f.scratch.add(2, saturate)
+    operand(mut out, op.a)
+    setLocal(mut out, a)
+    operand(mut out, op.b)
+    setLocal(mut out, b)
+    operand(mut out, op.bytes)
+    setLocal(mut out, n)
+    wasm.i64Const(mut out, 1)
+    setValue(mut out, op.dst)
+    // The exit block, then the words' block and loop.
+    wasm.structured(mut out, 0x02, null)
+    wasm.structured(mut out, 0x02, null)
+    wasm.structured(mut out, 0x03, null)
+    getLocal(mut out, n)
+    wasm.i64Const(mut out, 8)
+    wasm.op(mut out, 0x54)
+    wasm.withIndex(mut out, 0x0D, 1)
+    equalStep(mut out, op.dst, a, b, n, 8, 3)!
+    wasm.withIndex(mut out, 0x0C, 0)
+    wasm.op(mut out, 0x0B)
+    wasm.op(mut out, 0x0B)
+    // The bytes left.
+    wasm.structured(mut out, 0x03, null)
+    getLocal(mut out, n)
+    wasm.op(mut out, 0x50)
+    wasm.withIndex(mut out, 0x0D, 1)
+    equalStep(mut out, op.dst, a, b, n, 1, 2)!
+    wasm.withIndex(mut out, 0x0C, 0)
+    wasm.op(mut out, 0x0B)
+    wasm.op(mut out, 0x0B)
+  elif op is Syscall:
+    mut args: List<Operand> = [Lit(value: op.number)]
+    for a in op.args:
+      now args.push(a)
+    emitSys(mut out, args, op.dst)!
+  elif op is Asm:
+    args = systemCallArgs(op)
+    if args is List<Operand>:
+      let dst: int | null = null
+      for r in op.results:
+        if r.register == "rax": now dst = r.dst
+      emitSys(mut out, args, dst)!
+    elif (
+      op.lines.length() == 1
+      and (op.lines.get(0) ?: "") == "pause"
+      and op.uses.length() == 0
+      and op.results.length() == 0
+    ):
+      // A spin-wait hint: one thread, so nothing.
+      pass
+    elif (
+      op.lines.length() == 1
+      and (op.lines.get(0) ?: "") == "movq %rbp, %rax"
+      and op.uses.length() == 0
+      and op.results.length() == 1
+      and (op.results.get(0)?.register ?: "") == "rax"
+    ):
+      // The frame pointer, which the heap's stop reads to find the site
+      // that ran out (compiler/lsc2/heap.lsc, `framePointer`): wasm's
+      // frames are the engine's, so address 0, whose 16 bytes stay zero,
+      // a record with no caller and no return address, and the walk
+      // finds no site.
+      for r in op.results:
+        wasm.i64Const(mut out, 0)
+        setValue(mut out, r.dst)
+    else:
+      // The string search's 16 offsets a step and split's 64
+      // (runtime/strings.lsc, `pairScan` and `byteScan`): wasm32 scans
+      // nothing and gives back the offset it was given, with no marks, so
+      // the word loop does the whole search or split, as on arm64.
+      start = scanStart(op) ?: return refusal(f'the asm block `${op.lines.join("; ")}`')
+      for r in op.results:
+        if r.register == "rcx": operand(mut out, start) else: wasm.i64Const(mut out, 0)
+        setValue(mut out, r.dst)
+  elif op is PrintString:
+    at = l.strings.get(op.index) ?: return missing(f'string ${op.index}')
+    text = c.strings.get(op.index) ?: return missing(f'string ${op.index}')
+    writeOut(mut out, at, text.length())
+  elif op is PrintBytes:
+    lengthFits(mut out, op.length)!
+    operand32(mut out, op.addr)
+    operand32(mut out, op.length)
+    wasm.withIndex(mut out, 0x10, importWrite())
+    writeOut(mut out, l.newline_at, 1)
+  elif op is PrintInt:
+    operand(mut out, op.value)
+    wasm.withIndex(mut out, 0x10, routinePrintInt())
+  elif op is PrintBool:
+    wasm.i32Const(mut out, l.true_at)
+    wasm.i32Const(mut out, l.false_at)
+    operand(mut out, op.value)
+    wasm.op(mut out, 0x50)
+    wasm.op(mut out, 0x45)
+    wasm.op(mut out, 0x1B)
+    wasm.i32Const(mut out, 5)
+    wasm.i32Const(mut out, 6)
+    operand(mut out, op.value)
+    wasm.op(mut out, 0x50)
+    wasm.op(mut out, 0x45)
+    wasm.op(mut out, 0x1B)
+    wasm.withIndex(mut out, 0x10, importWrite())
+  elif op is StackCheck:
+    return refusal("a checked entry's stack test (StackCheck)")
+  elif op is Enter:
+    return refusal("an Enter inside a function")
+  null
+
+// The bytes of the frame of the function whose ops are `ops[from..to)`:
+// what its `FrameAddr`s address, on 16 bytes.
+// A frame past the shadow stack, or a `FrameAddr` with a negative word,
+// is refused here, before any size is narrowed to 32 bits, where it would
+// wrap and let two frame regions share bytes.
+fn frameBytes(ops: List<Op>, from: int, to: int) -> int | CodegenError:
+  let words = 0
+  let i = from
+  while i < to:
+    op = ops.get(i) ?: break
+    if op is FrameAddr:
+      if op.at < 0 or op.words < 0:
+        return CodegenError(
+          message: f'internal error: lsc2 gave a FrameAddr at word ${op.at} of ${op.words} words; this is a bug in lsc2'
+        )
+      end = op.at.add(op.words, saturate)
+      if end > words: now words = end
+    now i = i.add(1, saturate)
+  bytes = align16(words.mul(8, saturate))
+  if bytes > stackBytes():
+    return CodegenError(
+      message: f'the wasm32 target refuses a frame of ${bytes} bytes, more than the shadow stack\'s ${stackBytes()} bytes, until a later version makes the stack grow'
+    )
+  bytes
+
+// The values `op` writes and reads, by number: each must be one of its
+// function's, `0` up to `Enter.values`. One just past them would name one
+// of the function's scratch locals, which validation accepts, so the
+// value would silently share it; one further on makes a module the engine
+// refuses at load (`checkShape`).
+fn wasmValuesOf(op: Op) -> List<int>:
+  let mut out: List<int> = []
+  let mut read: List<Operand> = []
+  if op is Copy:
+    now out.push(op.dst)
+    now read.push(op.src)
+  elif op is Arith:
+    now out.push(op.dst)
+    now read = [op.a, op.b]
+  elif op is Compare:
+    now out.push(op.dst)
+    now read = [op.a, op.b]
+  elif op is Checked:
+    now out = [op.dst, op.flag]
+    now read = [op.a, op.b]
+  elif op is Unary:
+    now out.push(op.dst)
+    now read.push(op.a)
+  elif op is FloatArith:
+    now out.push(op.dst)
+    now read = [op.a, op.b]
+  elif op is FloatCompare:
+    now out.push(op.dst)
+    now read = [op.a, op.b]
+  elif op is FloatConvert:
+    now out.push(op.dst)
+    now read.push(op.a)
+  elif op is Select:
+    now out.push(op.dst)
+    now read = [op.cond, op.a, op.b]
+  elif op is Branch:
+    now read.push(op.cond)
+  elif op is Call:
+    // A call that keeps writes no `dst` (`wasmOp`).
+    if not op.keeps:
+      now out.push(op.dst)
+    now read = op.args
+  elif op is CallAddr:
+    now out.push(op.dst)
+    now read = op.args.concat([op.target])
+  elif op is Load:
+    now out.push(op.dst)
+    now read.push(op.addr)
+  elif op is Store:
+    now read = [op.addr, op.value]
+  elif op is LoadAcquire:
+    now out.push(op.dst)
+    now read.push(op.addr)
+  elif op is StoreRelease:
+    now read = [op.addr, op.value]
+  elif op is CompareSwap:
+    now out.push(op.dst)
+    now read = [op.addr, op.expected, op.new]
+  elif op is AtomicUpdate:
+    now out.push(op.dst)
+    now read = [op.addr, op.value]
+  elif op is FrameAddr:
+    now out.push(op.dst)
+  elif op is DataAddr:
+    now out.push(op.dst)
+  elif op is ThreadAddr:
+    now out.push(op.dst)
+  elif op is FuncAddr:
+    now out.push(op.dst)
+  elif op is CopyBytes:
+    now read = [op.to, op.from, op.bytes]
+  elif op is EqualBytes:
+    now out.push(op.dst)
+    now read = [op.a, op.b, op.bytes]
+  elif op is Syscall:
+    now out.push(op.dst)
+    now read = op.args
+  elif op is Asm:
+    for u in op.uses:
+      now read.push(u.value)
+    for r in op.results:
+      now out.push(r.dst)
+  elif op is PrintBytes:
+    now read = [op.addr, op.length]
+  elif op is PrintInt:
+    now read.push(op.value)
+  elif op is PrintBool:
+    now read.push(op.value)
+  elif op is Return:
+    now read.push(op.value)
+  for operand_value in read:
+    if operand_value is int: now out.push(operand_value)
+  out
+
+// An internal error where `op`, in function `enter`, names a value its
+// function hasn't, or calls a function with other than its parameters'
+// count (`params`, each function's by index): bugs in lsc2. Unchecked, a
+// bad value number would either alias a scratch local, silently, or make
+// a module the engine refuses at load; a bad count, a module it refuses.
+fn checkShape(op: Op, enter: Enter, params: Map<int, int>) -> null | CodegenError:
+  for v in wasmValuesOf(op):
+    if v < 0 or v >= enter.values:
+      return CodegenError(
+        message: f'internal error: lsc2 named value ${v} in function ${enter.index}, which has ${enter.values}; this is a bug in lsc2'
+      )
+  if op is Call:
+    // A callee with no function of its own is `wasmOp`'s error, which
+    // names it as missing.
+    want = params.get(op.callee) ?: return null
+    if want != op.args.length():
+      return CodegenError(
+        message: f'internal error: lsc2 called function ${op.callee} with ${op.args.length()} arguments in function ${enter.index}, where it takes ${want}; this is a bug in lsc2'
+      )
+  null
+
+// Structured control flow. A function's blocks (block 0 its entry, then one
+// at each label placed, `Frame.blocks`) become WebAssembly's own nesting
+// where it can: a `loop` at each block a jump goes back to, from it to the
+// last block that jumps back, and a `block` that ends at each block a jump
+// goes forward to, begun at or before the first block that jumps there.
+// That is the stackifier of LLVM's WebAssembly back end, in short. Where
+// the ops' jumps make no such nesting (a jump into the middle of a loop,
+// or two loops that cross), or the nesting needs more than `planLimit()`
+// constructs, `emitFunction` keeps the dispatch loop.
+
+// A `loop` or a `block`, around the code of blocks `start` up to `end`,
+// not including `end`. A `br` to a loop goes to `start`; to a block, to
+// `end`.
+struct Construct:
+  is_loop: bool
+  start: int
+  end: int
+
+// The block of each op of `ops[from..to)`, by its place in `ops`.
+fn blockOfOps(ops: List<Op>, from: int, to: int, f: Frame) -> Map<int, int>:
+  mut placed = Map<int, int>()
+  let block = 0
+  let i = from
+  while i < to:
+    op = ops.get(i) ?: break
+    if op is Place: now block = f.blocks.get(op.label) ?: block
+    now placed[i] = block
+    now i = i.add(1, saturate)
+  placed
+
+// Whether constructs `a` and `b` cross: one of them starts strictly inside
+// the other's span and ends strictly past it. Spans that share an edge
+// nest.
+fn crosses(a: Construct, b: Construct) -> bool:
+  first = a.start < b.start and b.start < a.end and a.end < b.end
+  second = b.start < a.start and a.start < b.end and b.end < a.end
+  first or second
+
+// The most constructs that `structuredPlan` nests (a `loop` for each block
+// a jump goes back to and a `block` for each one a jump goes forward to,
+// so a block jumped to both ways counts twice):
+// its passes compare each pair, so 512 is at most about 262,000
+// comparisons a round. A function past it, as a generated one with
+// thousands of labels may be, keeps the dispatch loop.
+fn planLimit() -> int:
+  512
+
+// The constructs of the function `f` describes, ordered as they open, or
+// null where it keeps the dispatch loop: its jumps nest in no such way,
+// it needs more than `planLimit()` constructs, or (by design never) the
+// crossing passes pass 1000 rounds or the close check fails.
+fn structuredPlan(ops: List<Op>, from: int, to: int, f: Frame) -> List<Construct> | null:
+  placed = blockOfOps(ops, from, to, f)
+  // Each forward target's first source, and each back target's last.
+  mut first_source = Map<int, int>()
+  mut last_source = Map<int, int>()
+  let i = from
+  while i < to:
+    op = ops.get(i) ?: break
+    let label = -1
+    if op is Jump:
+      if not jumpsToNext(ops, i, op.label): now label = op.label
+    if op is Branch: now label = op.label
+    if label >= 0:
+      source = placed.get(i) ?: return null
+      target = f.blocks.get(label) ?: return null
+      if target > source:
+        known = first_source.get(target) ?: source
+        now first_source[target] = if source < known: source else: known
+      else:
+        known = last_source.get(target) ?: source
+        now last_source[target] = if source > known: source else: known
+    now i = i.add(1, saturate)
+  mut all = Map<int, Construct>()
+  let n = 0
+  for header, last in last_source:
+    now all[n] = Construct(is_loop: true, start: header, end: last.add(1, saturate))
+    now n = n.add(1, saturate)
+  for target, source in first_source:
+    now all[n] = Construct(is_loop: false, start: source, end: target)
+    now n = n.add(1, saturate)
+  // The passes below compare every pair of constructs, so a function with
+  // more than `planLimit()` of them keeps the dispatch loop, whose cost is
+  // linear, rather than make the build quadratic in its labels.
+  if n > planLimit():
+    return null
+  // A block that crosses another construct begins earlier, until none
+  // does: at the other's start, where the other began first. Where the
+  // other is a loop that begins inside the block and ends past it (the
+  // jump enters the loop's middle), or both are loops (loops never move),
+  // no nesting holds them, and the function keeps the dispatch loop.
+  let a = 0
+  let rounds = 0
+  let changed = true
+  while changed:
+    now changed = false
+    now rounds = rounds.add(1, saturate)
+    if rounds > 1000: return null
+    now a = 0
+    while a < n:
+      x = all.get(a) ?: return null
+      let b = 0
+      while b < n:
+        y = all.get(b) ?: return null
+        if a != b and crosses(x, y):
+          if not x.is_loop and y.start < x.start:
+            now all[a] = Construct(is_loop: false, start: y.start, end: x.end)
+            now changed = true
+            break
+          if not y.is_loop and x.start < y.start:
+            now all[b] = Construct(is_loop: false, start: x.start, end: y.end)
+            now changed = true
+            break
+          return null
+        now b = b.add(1, saturate)
+      now a = a.add(1, saturate)
+  // In the order they open: by start, the one that ends last first, a
+  // block before a loop of the same span.
+  mut list: List<Construct> = []
+  now a = 0
+  while a < n:
+    now list.push(all.get(a) ?: return null)
+    now a = a.add(1, saturate)
+  ordered = list.sortedWith((x, y) => openOrder(x, y))
+  // Each closes where its span ends, innermost first, or the plan fails.
+  mut stack: List<Construct> = []
+  let at = 0
+  let next = 0
+  while at <= f.count:
+    while (stack.last()?.end ?: -1) == at:
+      _ = now stack.pop()
+    for open in stack:
+      if open.end <= at: return null
+    while next < ordered.length():
+      opened = ordered.get(next) ?: return null
+      if opened.start != at: break
+      now stack.push(opened)
+      now next = next.add(1, saturate)
+    now at = at.add(1, saturate)
+  if stack.length() > 0 or next < ordered.length(): return null
+  ordered
+
+// `x` before `y` (-1), after (1) or level (0), as `structuredPlan` opens
+// them.
+fn openOrder(x: Construct, y: Construct) -> int:
+  if x.start != y.start: return (if x.start < y.start: -1 else: 1)
+  if x.end != y.end: return (if x.end > y.end: -1 else: 1)
+  if x.is_loop == y.is_loop: return 0
+  if x.is_loop: 1 else: -1
+
+// The depth of the `br` from inside `stack`, innermost last, to the block
+// of `target`: the loop that starts there for a jump back from `source`,
+// or the block that ends there.
+fn branchDepth(stack: List<Construct>, source: int, target: int) -> int | CodegenError:
+  let depth = 0
+  let k = stack.length().sub(1, saturate)
+  while k >= 0 and stack.length() > 0:
+    open = stack.get(k) ?: break
+    if target <= source and open.is_loop and open.start == target: return depth
+    if target > source and not open.is_loop and open.end == target: return depth
+    now depth = depth.add(1, saturate)
+    if k == 0: break
+    now k = k.sub(1, saturate)
+  CodegenError(
+    message: f'internal error: lsc2\'s wasm32 target found no construct for a jump from block ${source} to block ${target}; this is a bug in lsc2'
+  )
+
+// The code of the ops `ops[from..to)` with `plan`'s constructs.
+fn emitStructured(
+  mut out: Bytes
+  ops: List<Op>
+  from: int
+  to: int
+  f: Frame
+  plan: List<Construct>
+  l: Layout
+  c: Code
+) -> null | CodegenError:
+  mut stack: List<Construct> = []
+  let next = 0
+  let block = 0
+  // What starts at the entry, block 0.
+  while next < plan.length():
+    opened = plan.get(next) ?: break
+    if opened.start != 0: break
+    wasm.structured(mut out, if opened.is_loop: 0x03 else: 0x02, null)
+    now stack.push(opened)
+    now next = next.add(1, saturate)
+  // At each later block, and at the end, closes what ends there and opens
+  // what starts there.
+  let i = from
+  while i <= to:
+    op = ops.get(i)
+    let starts = false
+    if op is Place:
+      now block = f.blocks.get(op.label) ?: block
+      now starts = true
+    if i == to:
+      now block = f.count
+      now starts = true
+    if starts:
+      while (stack.last()?.end ?: -1) == block:
+        _ = now stack.pop()
+        wasm.op(mut out, 0x0B)
+      while next < plan.length():
+        opened = plan.get(next) ?: break
+        if opened.start != block: break
+        wasm.structured(mut out, if opened.is_loop: 0x03 else: 0x02, null)
+        now stack.push(opened)
+        now next = next.add(1, saturate)
+    if i == to: break
+    if op is Jump:
+      if not jumpsToNext(ops, i, op.label):
+        target = f.blocks.get(op.label) ?: return missing(f'label ${op.label} in its function')
+        depth = branchDepth(stack, block, target)!
+        wasm.withIndex(mut out, 0x0C, depth)
+    elif op is Branch:
+      target = f.blocks.get(op.label) ?: return missing(f'label ${op.label} in its function')
+      depth = branchDepth(stack, block, target)!
+      operand(mut out, op.cond)
+      if op.when:
+        wasm.i64Const(mut out, 0)
+        wasm.op(mut out, 0x52)
+      else:
+        wasm.op(mut out, 0x50)
+      wasm.withIndex(mut out, 0x0D, depth)
+    elif op is Place:
+      pass
+    elif op is Op:
+      wasmOp(mut out, op, i, f, block, l, c)!
+    now i = i.add(1, saturate)
+  if stack.length() > 0:
+    return CodegenError(
+      message: "internal error: lsc2's wasm32 target left a construct open; this is a bug in lsc2"
+    )
+  null
+
+// The function whose `Enter` is `enter`, with its ops `ops[from..to)`.
+fn emitFunction(
+  enter: Enter
+  ops: List<Op>
+  from: int
+  to: int
+  l: Layout
+  c: Code
+  params: Map<int, int>
+) -> wasm.Func | CodegenError:
+  // Every op names only its function's values and calls with the right
+  // count (`checkShape`), before any code is written.
+  let check_at = from
+  while check_at < to:
+    checked = ops.get(check_at) ?: break
+    checkShape(checked, enter, params)!
+    now check_at = check_at.add(1, saturate)
+  // Its locals: its values past its parameters, three scratch i64s, the
+  // block to run and the frame's base.
+  mut locals: List<int> = []
+  let i = enter.params
+  while i < enter.values:
+    now locals.push(wasm.i64Type())
+    now i = i.add(1, saturate)
+  scratch = if enter.values > enter.params: enter.values else: enter.params
+  now locals.push(wasm.i64Type())
+  now locals.push(wasm.i64Type())
+  now locals.push(wasm.i64Type())
+  now locals.push(wasm.i32Type())
+  now locals.push(wasm.i32Type())
+  // A block starts at each label placed, and block 0 at the entry.
+  mut blocks = Map<int, int>()
+  let count = 1
+  now i = from
+  while i < to:
+    op = ops.get(i) ?: break
+    if op is Place:
+      // A label placed twice would give a block two numbers and its
+      // branches the wrong depths: a bug in lsc2, so the build stops.
+      if blocks.has(op.label):
+        return CodegenError(
+          message: f'internal error: lsc2 placed label ${op.label} twice in function ${enter.index}; this is a bug in lsc2'
+        )
+      now blocks[op.label] = count
+      now count = count.add(1, saturate)
+    now i = i.add(1, saturate)
+  if count == 1: now count = 0
+  f = Frame(
+    scratch: scratch
+    pc: scratch.add(3, saturate)
+    base: scratch.add(4, saturate)
+    frame_bytes: frameBytes(ops, from, to)!
+    blocks: blocks
+    count: count
+  )
+  mut out = Bytes.withCapacity(256)
+  if f.frame_bytes > 0:
+    // base = sp - frame; a base under the floor, as a signed i32, stops
+    // the program (`stackOutRoutine`) before anything is written.
+    wasm.withIndex(mut out, 0x23, globalStack())
+    wasm.i32Const(mut out, f.frame_bytes)
+    wasm.op(mut out, 0x6B)
+    wasm.withIndex(mut out, 0x22, f.base)
+    wasm.i32Const(mut out, stackFloor())
+    wasm.op(mut out, 0x48)
+    wasm.structured(mut out, 0x04, null)
+    wasm.withIndex(mut out, 0x10, routineStackOut())
+    wasm.op(mut out, 0x1A)
+    wasm.op(mut out, 0x0B)
+    getLocal(mut out, f.base)
+    wasm.withIndex(mut out, 0x24, globalStack())
+  plan = if f.count > 0: structuredPlan(ops, from, to, f) else: null
+  if plan is List<Construct>:
+    emitStructured(mut out, ops, from, to, f, plan, l, c)!
+    wasm.i64Const(mut out, 0)
+    leaveFrame(mut out, f)
+    return wasm.Func(type_index: arityType(enter.params), locals: locals, code: out)
+  if f.count > 0:
+    // loop; block x count; local.get pc; br_table 0..count-1.
+    wasm.structured(mut out, 0x03, null)
+    let k = 0
+    while k < f.count:
+      wasm.structured(mut out, 0x02, null)
+      now k = k.add(1, saturate)
+    getLocal(mut out, f.pc)
+    mut targets: List<int> = []
+    now k = 0
+    while k < f.count:
+      now targets.push(k)
+      now k = k.add(1, saturate)
+    wasm.brTable(mut out, targets, f.count.sub(1, saturate))
+    wasm.op(mut out, 0x0B)
+  let block = 0
+  now i = from
+  while i < to:
+    op = ops.get(i) ?: break
+    if op is Place:
+      // The end of the block whose code follows.
+      now block = blocks.get(op.label) ?: block
+      wasm.op(mut out, 0x0B)
+    else:
+      wasmOp(mut out, op, i, f, block, l, c)!
+    now i = i.add(1, saturate)
+  if f.count > 0:
+    // The loop's end.
+    wasm.op(mut out, 0x0B)
+  // Code that falls off its end returns 0; the ops' functions all return.
+  wasm.i64Const(mut out, 0)
+  leaveFrame(mut out, f)
+  wasm.Func(type_index: arityType(enter.params), locals: locals, code: out)
+
+// `sys(number, a, b, c, d, e, f) -> i64`: the system calls a program with
+// no capabilities makes (the head comment), as Linux on x86_64 numbers
+// them.
+fn sysRoutine() -> wasm.Func:
+  mut out = Bytes.withCapacity(256)
+  // write(fd, buffer, length): descriptors 1 and 2, of a buffer inside
+  // memory, else EFAULT.
+  sysCase(mut out, 1)
+  // Linux's order: a descriptor other than 1 or 2 is EBADF first, then a
+  // write of no bytes is 0 wherever its buffer is, then a buffer outside
+  // memory is EFAULT.
+  getLocal(mut out, 1)
+  wasm.i64Const(mut out, 1)
+  wasm.op(mut out, 0x51)
+  getLocal(mut out, 1)
+  wasm.i64Const(mut out, 2)
+  wasm.op(mut out, 0x51)
+  wasm.op(mut out, 0x72)
+  wasm.op(mut out, 0x45)
+  wasm.structured(mut out, 0x04, null)
+  wasm.i64Const(mut out, -9)
+  wasm.op(mut out, 0x0F)
+  wasm.op(mut out, 0x0B)
+  getLocal(mut out, 3)
+  wasm.op(mut out, 0x50)
+  wasm.structured(mut out, 0x04, null)
+  wasm.i64Const(mut out, 0)
+  wasm.op(mut out, 0x0F)
+  wasm.op(mut out, 0x0B)
+  faultUnlessInside(mut out, 2, 3)
+  getLocal(mut out, 1)
+  wasm.i64Const(mut out, 1)
+  wasm.op(mut out, 0x51)
+  wasm.structured(mut out, 0x04, null)
+  getLocal(mut out, 2)
+  wasm.op(mut out, 0xA7)
+  getLocal(mut out, 3)
+  wasm.op(mut out, 0xA7)
+  wasm.withIndex(mut out, 0x10, importWrite())
+  getLocal(mut out, 3)
+  wasm.op(mut out, 0x0F)
+  wasm.op(mut out, 0x0B)
+  getLocal(mut out, 1)
+  wasm.i64Const(mut out, 2)
+  wasm.op(mut out, 0x51)
+  wasm.structured(mut out, 0x04, null)
+  getLocal(mut out, 2)
+  wasm.op(mut out, 0xA7)
+  getLocal(mut out, 3)
+  wasm.op(mut out, 0xA7)
+  wasm.withIndex(mut out, 0x10, importError())
+  getLocal(mut out, 3)
+  wasm.op(mut out, 0x0F)
+  wasm.op(mut out, 0x0B)
+  // The descriptor was 1 or 2, so one of those returned.
+  wasm.op(mut out, 0x0B)
+  // mmap(address, length, ...): grow memory by the pages that hold
+  // `length`; its old end is the mapping, zeroed, or -ENOMEM. A length
+  // past what memory32 can hold, unsigned, is -ENOMEM before the page
+  // count is narrowed to 32 bits, which would wrap it to a small grow.
+  sysCase(mut out, 9)
+  // A length of 0 is EINVAL, as Linux gives it.
+  getLocal(mut out, 2)
+  wasm.op(mut out, 0x50)
+  wasm.structured(mut out, 0x04, null)
+  wasm.i64Const(mut out, -22)
+  wasm.op(mut out, 0x0F)
+  wasm.op(mut out, 0x0B)
+  getLocal(mut out, 2)
+  wasm.i64Const(mut out, 0xFFFF0000)
+  wasm.op(mut out, 0x56)
+  wasm.structured(mut out, 0x04, null)
+  wasm.i64Const(mut out, -12)
+  wasm.op(mut out, 0x0F)
+  wasm.op(mut out, 0x0B)
+  getLocal(mut out, 2)
+  wasm.i64Const(mut out, 65535)
+  wasm.op(mut out, 0x7C)
+  wasm.i64Const(mut out, 16)
+  wasm.op(mut out, 0x88)
+  wasm.op(mut out, 0xA7)
+  wasm.op(mut out, 0x40)
+  now out.push(0)
+  wasm.withIndex(mut out, 0x22, 7)
+  wasm.i32Const(mut out, -1)
+  wasm.op(mut out, 0x46)
+  wasm.structured(mut out, 0x04, null)
+  wasm.i64Const(mut out, -12)
+  wasm.op(mut out, 0x0F)
+  wasm.op(mut out, 0x0B)
+  wasm.withIndex(mut out, 0x20, 7)
+  wasm.op(mut out, 0xAD)
+  wasm.i64Const(mut out, 16)
+  wasm.op(mut out, 0x86)
+  wasm.op(mut out, 0x0F)
+  wasm.op(mut out, 0x0B)
+  // munmap: done, though the memory stays (a later step reuses it). madvise is
+  // ENOSYS: a MADV_DONTNEED caller would expect zeroed pages.
+  sysCase(mut out, 11)
+  wasm.i64Const(mut out, 0)
+  wasm.op(mut out, 0x0F)
+  wasm.op(mut out, 0x0B)
+  // getpid
+  sysCase(mut out, 39)
+  wasm.i64Const(mut out, 1)
+  wasm.op(mut out, 0x0F)
+  wasm.op(mut out, 0x0B)
+  // exit(status) and exit_group(status) never return; a module can't end
+  // itself but by a trap, so it traps rather than run on past them. No
+  // program with no capabilities calls them today: the export `main` calls
+  // the program's `main` directly.
+  for number in [60, 231]:
+    sysCase(mut out, number)
+    wasm.op(mut out, 0x00)
+    wasm.op(mut out, 0x0B)
+  // kill(pid, SIGKILL): the heap's stop, after it reports a shortage it
+  // can't recover from (compiler/lsc2/heap.lsc, `heapStopOps`), which
+  // retries the call until it ends the program. A module can't end itself
+  // but by a trap, so `unreachable`, the SIGKILL of wasm; any other kill
+  // is ENOSYS below.
+  sysCase(mut out, 62)
+  getLocal(mut out, 2)
+  wasm.i64Const(mut out, 9)
+  wasm.op(mut out, 0x51)
+  wasm.structured(mut out, 0x04, null)
+  wasm.op(mut out, 0x00)
+  wasm.op(mut out, 0x0B)
+  wasm.op(mut out, 0x0B)
+  // getrandom(buffer, length, flags): all of it, from the host.
+  sysCase(mut out, 318)
+  // No bytes: 0, wherever the buffer is.
+  getLocal(mut out, 2)
+  wasm.op(mut out, 0x50)
+  wasm.structured(mut out, 0x04, null)
+  wasm.i64Const(mut out, 0)
+  wasm.op(mut out, 0x0F)
+  wasm.op(mut out, 0x0B)
+  faultUnlessInside(mut out, 1, 2)
+  getLocal(mut out, 1)
+  wasm.op(mut out, 0xA7)
+  getLocal(mut out, 2)
+  wasm.op(mut out, 0xA7)
+  wasm.withIndex(mut out, 0x10, importRandom())
+  getLocal(mut out, 2)
+  wasm.op(mut out, 0x0F)
+  wasm.op(mut out, 0x0B)
+  // ENOSYS
+  wasm.i64Const(mut out, -38)
+  wasm.Func(type_index: arityType(7), locals: [wasm.i32Type()], code: out)
+
+// In `sys`: returns -EFAULT unless the `length` bytes at `buffer`, its
+// i64 parameters, lie inside memory, as Linux answers a buffer outside
+// the process; so the host never gets a count narrowed to 32 bits, nor a
+// range past memory's end. `buffer + length` can't wrap: each is checked
+// below 2^32 first.
+fn faultUnlessInside(mut out: Bytes, buffer: int, length: int):
+  getLocal(mut out, length)
+  wasm.i64Const(mut out, 0xFFFFFFFF)
+  wasm.op(mut out, 0x56)
+  getLocal(mut out, buffer)
+  wasm.i64Const(mut out, 0xFFFFFFFF)
+  wasm.op(mut out, 0x56)
+  wasm.op(mut out, 0x72)
+  getLocal(mut out, buffer)
+  getLocal(mut out, length)
+  wasm.op(mut out, 0x7C)
+  // memory.size, in bytes
+  wasm.op(mut out, 0x3F)
+  now out.push(0)
+  wasm.op(mut out, 0xAD)
+  wasm.i64Const(mut out, 16)
+  wasm.op(mut out, 0x86)
+  wasm.op(mut out, 0x56)
+  wasm.op(mut out, 0x72)
+  wasm.structured(mut out, 0x04, null)
+  wasm.i64Const(mut out, -14)
+  wasm.op(mut out, 0x0F)
+  wasm.op(mut out, 0x0B)
+
+// `if number == n:`, closed by the case's own `end`.
+fn sysCase(mut out: Bytes, n: int):
+  getLocal(mut out, 0)
+  wasm.i64Const(mut out, n)
+  wasm.op(mut out, 0x51)
+  wasm.structured(mut out, 0x04, null)
+
+// `printInt(v)`: `v` in decimal and a line feed, from the end of the
+// 32-byte buffer back. Local 1 is the magnitude, as unsigned; local 2 the
+// next byte's address.
+fn printIntRoutine(l: Layout) -> wasm.Func:
+  mut out = Bytes.withCapacity(128)
+  end = l.digits_at.add(31, saturate)
+  wasm.i32Const(mut out, end)
+  wasm.i32Const(mut out, 10)
+  wasm.memory(mut out, 0x3A, 0)
+  wasm.i32Const(mut out, end)
+  setLocal(mut out, 2)
+  // magnitude = v < 0 ? 0 - v : v
+  wasm.i64Const(mut out, 0)
+  getLocal(mut out, 0)
+  wasm.op(mut out, 0x7D)
+  getLocal(mut out, 0)
+  getLocal(mut out, 0)
+  wasm.i64Const(mut out, 0)
+  wasm.op(mut out, 0x53)
+  wasm.op(mut out, 0x1B)
+  setLocal(mut out, 1)
+  wasm.structured(mut out, 0x03, null)
+  getLocal(mut out, 2)
+  wasm.i32Const(mut out, 1)
+  wasm.op(mut out, 0x6B)
+  wasm.withIndex(mut out, 0x22, 2)
+  getLocal(mut out, 1)
+  wasm.i64Const(mut out, 10)
+  wasm.op(mut out, 0x82)
+  wasm.i64Const(mut out, 48)
+  wasm.op(mut out, 0x7C)
+  wasm.memory(mut out, 0x3C, 0)
+  getLocal(mut out, 1)
+  wasm.i64Const(mut out, 10)
+  wasm.op(mut out, 0x80)
+  wasm.withIndex(mut out, 0x22, 1)
+  wasm.i64Const(mut out, 0)
+  wasm.op(mut out, 0x52)
+  wasm.withIndex(mut out, 0x0D, 0)
+  wasm.op(mut out, 0x0B)
+  getLocal(mut out, 0)
+  wasm.i64Const(mut out, 0)
+  wasm.op(mut out, 0x53)
+  wasm.structured(mut out, 0x04, null)
+  getLocal(mut out, 2)
+  wasm.i32Const(mut out, 1)
+  wasm.op(mut out, 0x6B)
+  wasm.withIndex(mut out, 0x22, 2)
+  wasm.i32Const(mut out, 45)
+  wasm.memory(mut out, 0x3A, 0)
+  wasm.op(mut out, 0x0B)
+  getLocal(mut out, 2)
+  wasm.i32Const(mut out, l.digits_at.add(32, saturate))
+  getLocal(mut out, 2)
+  wasm.op(mut out, 0x6B)
+  wasm.withIndex(mut out, 0x10, importWrite())
+  wasm.Func(type_index: typePrintInt(), locals: [wasm.i64Type(), wasm.i32Type()], code: out)
+
+// The export `main`: calls the program's `main`, whose result is the exit
+// status when `c.status` holds, else 0. A `main` that takes a parameter is
+// lsc2's start (`startupOps`), which takes Linux's first stack pointer: it
+// gets the layout's start block, and any other parameter 0.
+fn mainRoutine(c: Code, l: Layout, params: int) -> wasm.Func:
+  mut out = Bytes.withCapacity(16)
+  let k = 0
+  while k < params:
+    wasm.i64Const(mut out, if k == 0: l.start_at else: 0)
+    now k = k.add(1, saturate)
+  wasm.withIndex(mut out, 0x10, firstFunction().add(c.main, saturate))
+  if c.status:
+    wasm.op(mut out, 0xA7)
+  else:
+    wasm.op(mut out, 0x1A)
+    wasm.i32Const(mut out, 0)
+  wasm.Func(type_index: typeMain(), locals: [], code: out)
+
+// `stackOut() -> i32`: writes `stackOutText()` to standard error and stops
+// the program with `unreachable`, one of the module's traps (the head
+// comment lists them all): frames past
+// the shadow stack have nowhere to go until a later step makes the stack grow, and
+// writing below its floor would change memory silently. Never returns.
+fn stackOutRoutine(l: Layout) -> wasm.Func:
+  mut out = Bytes.withCapacity(16)
+  wasm.i32Const(mut out, l.stack_out_at)
+  wasm.i32Const(mut out, stackOutText().length())
+  wasm.withIndex(mut out, 0x10, importError())
+  wasm.op(mut out, 0x00)
+  wasm.Func(type_index: typeMain(), locals: [], code: out)
+
+// The WebAssembly module of `c`.
+pub fn wasm32Module(c: Code) -> Bytes | CodegenError:
+  if c.imports.length() > 0: return refusal("a program that imports from Apple's libraries")
+  if c.first >= 0: return refusal("a first function before the start")
+  if c.bare: return refusal("bare metal")
+  l = layout(c)!
+  // Each function's `Enter`, in index order, and where its ops end.
+  mut enters = Map<int, int>()
+  mut callee_params = Map<int, int>()
+  mut ends = Map<int, int>()
+  let most_args = 7
+  let current = -1
+  let i = 0
+  while i < c.ops.length():
+    op = c.ops.get(i) ?: break
+    if op is Enter:
+      if current >= 0: now ends[current] = i
+      if op.index < 0 or op.index >= c.funcs: return missing(f'function ${op.index}')
+      now enters[op.index] = i
+      now callee_params[op.index] = op.params
+      now current = op.index
+      if op.params > most_args: now most_args = op.params
+    if op is CallAddr:
+      if op.args.length() > most_args: now most_args = op.args.length()
+    now i = i.add(1, saturate)
+  if current >= 0: now ends[current] = c.ops.length()
+  mut types: List<wasm.FuncType> = [
+    wasm.FuncType(params: [wasm.i32Type(), wasm.i32Type()], results: [])
+    wasm.FuncType(params: [wasm.i64Type()], results: [])
+    wasm.FuncType(params: [], results: [wasm.i32Type()])
+  ]
+  let n = 0
+  while n <= most_args:
+    mut params: List<int> = []
+    let k = 0
+    while k < n:
+      now params.push(wasm.i64Type())
+      now k = k.add(1, saturate)
+    now types.push(wasm.FuncType(params: params, results: [wasm.i64Type()]))
+    now n = n.add(1, saturate)
+  let main_params = 0
+  main_op = c.ops.get(enters.get(c.main) ?: -1) ?: return missing("the ops of `main`")
+  if main_op is Enter: now main_params = main_op.params
+  mut funcs: List<wasm.Func> = [
+    sysRoutine()
+    printIntRoutine(l)
+    mainRoutine(c, l, main_params)
+    stackOutRoutine(l)
+  ]
+  mut table: List<int> = []
+  now i = 0
+  while i < c.funcs:
+    at = enters.get(i) ?: -1
+    if at < 0: return missing(f'the ops of function ${i}')
+    enter_op = c.ops.get(at) ?: return missing(f'the ops of function ${i}')
+    if enter_op is Enter:
+      func = emitFunction(
+        enter_op
+        c.ops
+        at.add(1, saturate),
+        ends.get(i) ?: at
+        l
+        c
+        callee_params
+      )!
+      now funcs.push(func)
+    now table.push(firstFunction().add(i, saturate))
+    now i = i.add(1, saturate)
+  wasm.encodeModule(
+    wasm.Module(
+      types: types
+      imports: [
+        wasm.FuncImport(module: "lsc:print", name: "write", type_index: typeImport())
+        wasm.FuncImport(module: "lsc:print", name: "error", type_index: typeImport())
+        wasm.FuncImport(module: "lsc:random", name: "fill", type_index: typeImport())
+      ]
+      funcs: funcs
+      table: table
+      table_at: 1
+      pages: l.pages
+      max_pages: null
+      globals: [wasm.Global(start: l.stack_top)]
+      exports: [wasm.Export(name: "main", func: routineMain())]
+      data: l.segments
+    )
+  )

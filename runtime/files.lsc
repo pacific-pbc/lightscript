@@ -1,0 +1,3887 @@
+// The file handle's native half (docs/file-handle.md, "Native"): `fs.open`,
+// `fs.syncDir` and a `FileHandle`'s methods, for codegen/files.rs. A program
+// that opens a file gets this unit in its own module, as a program with a
+// service gets runtime/services.lsc.
+//
+// Each export fills an %lsc.m8_result: the tag at 0, 0 done or 1 failed;
+// the handle at 8; a number at 16, which is a failure's code (`failed`),
+// the size, or the answer of `lock`, `flock` or `linked`; and Bytes at 24, the
+// buffer, then at 32 its length. Each system call runs off the task's
+// segment, with its arguments in a packet in the caller's frame: on an
+// I/O thread (`lsc_system_call`), but a reading open, `d.infoAt` and a
+// reading handle's close run on the task's worker (`workerCall`); on
+// Linux a `readAt` of 64 KiB or less runs on the task's own segment, on
+// its worker (`readChunk`).
+//
+// A handle's data: the descriptor at 0, whether it writes at 8, at 16 its
+// state: the top bit once it is closed, and below it how many of its
+// operations are running; then its file's device at 24 and inode at 32,
+// and at 40 (int32) 1 once a direct read on it was refused (`readChunk`),
+// at 44 (int32) 1 where one plain read in `plainTimeEvery()` is timed
+// (`plainReadWork`);
+// at 48 its map of the pages a probe found cached, 0 for none, and at 56
+// its plain reads since the last probe (`plainAfterProbe`).
+// A close while some run leaves the descriptor open until the last one ends
+// (item 11 of "The handle").
+
+// A text's second word is `(offset << 32) | length`: its
+// bytes start `offset` bytes into its buffer's data, and both are at most
+// 2147483647. A word with a larger offset or length is no text, so these
+// stop the program on one.
+fn textLength(word: int) -> int in 0..2147483647:
+  n = word.bitAnd(4294967295)
+  if n < 0 or n > 2147483647 or word < 0:
+    rt.must(rt.null())
+    return 0
+  n
+
+// The data of the text whose buffer is `buffer` and second word `word`.
+// It checks nothing: its reader also takes the same word's `textLength`,
+// the one check that stops the program on a word that is no text.
+fn textData(buffer: Addr, word: int) -> Addr:
+  rt.data(buffer).offset(word.shiftRight(32))
+
+@extern("lsc_system_call")
+fn systemCall(callback: Addr, packet: Addr)
+
+// Runtime 3's rule (runtime/io.lsc, `workerCall`) for handles: an open
+// that only reads, of a file or a directory (`fs.open`, `fs.openDir`,
+// `d.open`, `d.openDir` without `write` or `create`, `d.openBeneath`, and
+// `d.openDirBeneath` on a handle that does not write), `d.infoAt`, which is
+// `fs.info` in a held directory, `d.readLink`, which is `fs.readLink` in
+// one, and the close of a handle that does not write, run on the task's
+// own worker. Each is a few system calls on one name, or, for
+// `openBeneath` and `openDirBeneath`, one openat2 of a path of at most
+// 4,095 bytes, which never wait for another program or the
+// network (O_NONBLOCK keeps a FIFO's open from waiting for a writer, and
+// only a regular file or a directory is kept), so the hand-off to the I/O
+// pool and back, two thread wakeups, cost more than the calls: a cached
+// `lsc run` of one program opened and closed 338 sources to check
+// they could still be read, 680 hand-offs, about 6 ms of its 12.8.
+// A create, a sync, a writing handle's close and
+// a read or write of more than 64 KiB, which can wait on the disk, stay on
+// the I/O threads; on Linux a `readAt` of 64 KiB or less tries the worker
+// first (`readChunk`), a `writeAt` of 64 KiB or less runs there as a plain
+// pwrite (`writeChunk`), and an fstat, a LOCK_NB flock and, where the lock
+// table's guards are free, an F_SETLK lock run there (`statusOn`,
+// `flockOn`, `setLock`). A close goes through the lock table, whose guard
+// another thread may hold across a slow close(2) of a written file; on the
+// worker a close only tries the guard, and hands itself to an I/O thread
+// where it is taken (`closeQuickly`, `closeKept`), so a worker never spins
+// behind another file's close. A stall of the file the call itself names
+// still holds the worker, as for `fs.info`.
+@extern("lsc_system_call_worker")
+fn workerCall(callback: Addr, packet: Addr)
+
+// `callback(packet)` on the task's worker where `quick`, else on an I/O
+// thread.
+fn callOn(quick: bool, callback: Addr, packet: Addr):
+  if quick: workerCall(callback, packet) else: systemCall(callback, packet)
+
+// An open's `callback` (`openWork`, `atWork`, `beneathWork`) by `callOn`,
+// with the word at `at` in its packet saying where it runs: 1 on the
+// task's worker, else 0 (`closeKept`, `closeUnknownKept`).
+fn openOn(quick: bool, callback: Addr, packet: Addr, at: int):
+  packet.offset(at).store(int, if quick: 1 else: 0)
+  callOn(quick, callback, packet)
+
+// An open's close of the descriptor it does not keep (a failed fstat, or
+// another kind than it wants). On an I/O thread (0 at `at`), through the
+// lock table as before. On the task's worker (1 at `at`), only where the
+// lock table's guard is free, which another thread may hold across a slow
+// close(2) (`lsc.io.try_close`); else nothing is closed and 2 is left at
+// `at`, and the caller closes it on an I/O thread (`closeLeft`).
+fn closeKept(packet: Addr, at: int, fd: int32, device: uint64, inode: uint64):
+  if packet.offset(at).load(int) == 0:
+    closeOn(fd, device, inode)
+    return
+  if ioTryClose(fd, device, inode) == busyGuard(): packet.offset(at).store(int, 2)
+
+// After an open by `openOn`: the descriptor at `fd_at` that its callback
+// left to close (2 at `at`, `closeKept`), closed on an I/O thread, with
+// the file's device and inode from the `struct stat` at `status_at` where
+// the fstat whose answer is at `r_at` succeeded.
+fn closeLeft(packet: Addr, at: int, fd_at: int, status_at: int, r_at: int):
+  // 3: a descriptor with no name whose close `keptKind` left to an I/O
+  // thread (`closeUnknownKept`).
+  if packet.offset(at).load(int) == 3:
+    systemCall(rt.function(unknownCloseWork), packet.offset(fd_at))
+    return
+  if packet.offset(at).load(int) != 2: return
+  status = packet.offset(status_at)
+  stated = packet.offset(r_at).load(int) >= 0
+  device = if stated: deviceOf(status) else: uint64(0)
+  inode = if stated: inodeOf(status) else: uint64(0)
+  closeQuickly(false, packet.offset(fd_at).load(int), device, inode)
+
+@extern("lsc_lock")
+fn spinLock(word: Addr)
+
+@extern("lsc_unlock")
+fn spinUnlock(word: Addr)
+
+// runtime/io.lsc's lock table ("Native", item 5), on Linux and macOS
+// alike: io.lsc alone exports these, as it does each `lsc.io.` call below.
+@extern("lsc.io.lock_count")
+fn ioLockCount(device: uint64, inode: uint64, delta: int) -> int
+
+// The lock table's guard for a lock made on the worker (`lockRun`): 1
+// taken, 0 busy, 2 a change that could close a descriptor; then the count
+// under it, and the guard let go.
+@extern("lsc.io.lock_count_try")
+fn ioLockCountTry(device: uint64, inode: uint64, delta: int) -> int
+
+@extern("lsc.io.lock_count_held")
+fn ioLockCountHeld(device: uint64, inode: uint64, delta: int) -> int
+
+@extern("lsc.io.lock_count_done")
+fn ioLockCountDone()
+
+// runtime/stdio-status.lsc's `namedText`: "I/O failed: input/output
+// error (EIO)" for error number 5, a new buffer, or null.
+@extern("lsc.io.named_text")
+fn ioNamedText(number: int) -> Addr
+
+@extern("lsc.io.close")
+fn ioClose(fd: int32, device: uint64, inode: uint64) -> int
+
+// `lsc.io.close` and `lsc.io.close_result` where the lock table's guard
+// is free, else 2 and nothing done (`busyGuard`).
+@extern("lsc.io.try_close")
+fn ioTryClose(fd: int32, device: uint64, inode: uint64) -> int
+
+@extern("lsc.io.try_close_result")
+fn ioTryCloseResult(fd: int32, device: uint64, inode: uint64) -> int
+
+// The close of a descriptor whose file could not be named (its fstat
+// failed): at once while this process holds no lock on any file, else
+// held back until it holds none, or, with no memory left to record it,
+// left open until the process exits (runtime/io.lsc, `closeUnknown`); the
+// try form gives 2 and does nothing where the lock table's guard is taken.
+@extern("lsc.io.close_unknown")
+fn ioCloseUnknown(fd: int32) -> int
+
+@extern("lsc.io.try_close_unknown")
+fn ioTryCloseUnknown(fd: int32) -> int
+
+// runtime/io.lsc's check under a narrowing ("Native", item 7): -1 when
+// `path` lies under each narrowing of `cap`, with its parent's real path
+// and its last name in `canonical`; else an error's kind, 4 under a
+// narrowing.
+@extern("lsc.io.authorized")
+fn ioAuthorized(cap: Addr, path: Span, canonical: Addr) -> int32
+
+// runtime/io.lsc's realpath(3), its own on Linux and macOS alike, of the
+// path `ioAuthorized` just checked on this thread, into `out`: 0, or the
+// error number. The folder's links, which the check followed, count toward
+// the 40 (`resolveChecked`), so 41 links in all fail with ELOOP, as Linux's
+// kernel fails them.
+@extern("lsc.io.resolve_checked")
+fn ioResolveChecked(path: Span, out: Addr) -> int
+
+// runtime/io.lsc's `failsInside`: whether `path`, which did not resolve,
+// fails inside each narrowing of `cap`, as a missing file does.
+@extern("lsc.io.fails_inside")
+fn ioFailsInside(cap: Addr, path: Span) -> bool
+
+@extern("lsc_task_must")
+fn taskMust(buffer: Addr) -> Addr
+
+@extern("lsc_sys_openat")
+fn systemOpenat(dir: int32, path: Addr, flags: int32, mode: int32) -> int
+
+@extern("lsc_sys_close")
+fn systemClose(fd: int32) -> int
+
+// openat2(2), Linux 5.6 on (runtime/linux.lsc): `d.openBeneath`'s.
+@extern("lsc_sys_openat2")
+@target("linux-x86_64", "linux-arm64")
+fn systemOpenat2(dir: int32, path: Addr, how: Addr, size: uint64) -> int
+
+@extern("lsc_sys_fstat")
+fn systemFstat(fd: int32, status: Addr) -> int
+
+@extern("lsc_sys_pread")
+fn systemPread(fd: int32, at: Addr, n: int, offset: int) -> int
+
+@extern("lsc_sys_pwrite")
+fn systemPwrite(fd: int32, at: Addr, n: int, offset: int) -> int
+
+@extern("lsc_sys_ftruncate")
+fn systemFtruncate(fd: int32, length: int) -> int
+
+@extern("lsc_sys_fsync")
+fn systemFsync(fd: int32) -> int
+
+@extern("lsc_sys_fcntl")
+fn systemFcntl(fd: int32, command: int32, argument: int) -> int
+
+// flock(2): a whole-file lock that belongs to the open file description,
+// not to the process (runtime/linux.lsc and runtime/darwin.lsc).
+@extern("lsc_sys_flock")
+fn systemFlock(fd: int32, operation: int32) -> int
+
+@extern("lsc_sys_fstatat")
+fn systemFstatat(dir: int32, path: Addr, status: Addr, flags: int32) -> int
+
+@extern("lsc_sys_mkdirat")
+fn systemMkdirat(dir: int32, path: Addr, mode: int32) -> int
+
+@extern("lsc_sys_fchmod")
+fn systemFchmod(fd: int32, mode: int32) -> int
+
+@extern("lsc_sys_fchown")
+fn systemFchown(fd: int32, owner: int, group: int) -> int
+
+// renameat2(2) with no flags is renameat(2); on macOS runtime/darwin.lsc
+// makes it renameatx_np(2) with none.
+@extern("lsc_sys_renameat2")
+fn systemRenameat2(from_dir: int32, from: Addr, to_dir: int32, to: Addr, flags: uint32) -> int
+
+@extern("lsc_sys_unlinkat")
+fn systemUnlinkat(dir: int32, path: Addr, flags: int32) -> int
+
+// runtime/io.lsc's reading of a directory, as `fs.list` reads it: the
+// names at the result's 24 and their count at 32; 0, 1 when the memory
+// budget refuses them, 2 at a name that is not UTF-8, or a negated error
+// number.
+@extern("lsc.io.names_of")
+fn ioNamesOf(out: Addr, fd: int32) -> int
+
+// `ioNamesOf` with each name's exact bytes, as `fs.listRaw` reads them:
+// never 2.
+@extern("lsc.io.raw_names_of")
+fn ioRawNamesOf(out: Addr, fd: int32) -> int
+
+// runtime/io.lsc's readlinkat of one name in a directory: the link's text
+// at the result's 24 and 32; 0, 1 when the memory budget refuses it, 2
+// when it is not UTF-8, 3 when it may be cut short, or a negated error
+// number.
+@extern("lsc.io.link_text_at")
+fn ioLinkTextAt(out: Addr, dir: int32, name: Addr) -> int
+
+// A waited close gives the worker to other tasks while operations still
+// run on the handle (`closeWaited`).
+@extern("lsc_task_yield")
+fn taskYield()
+
+// preadv2(2) of one iovec with flags (runtime/linux.lsc), for the direct
+// reads (`readChunk`).
+@extern("lsc_sys_preadv2")
+@target("linux-x86_64", "linux-arm64")
+fn systemPreadv2(fd: int32, at: Addr, n: int, offset: int, flags: int) -> int
+
+// clock_gettime, 0 or -1 (runtime/linux.lsc): the C library's where it
+// is linked, otherwise the vDSO's that the kernel maps, so no system call
+// where there is a vDSO, about 20 ns. The scheduler's clock, and on the
+// task's own segment the same call `clock.monoNs()` makes there; not the
+// waits' clock (`lsc.mono_ns`), so a test build's clock hook doesn't
+// count it.
+@extern("lsc.clock_read")
+@target("linux-x86_64", "linux-arm64")
+fn clockRead(clock: int32, time: Addr) -> int32
+
+// The scheduler's call of `callback` as it stops, after its workers
+// joined (runtime/tasks.lsc): `LSC_IO_DIRECT_LOG=1`'s line.
+@extern("lsc_scheduler_on_exit_log")
+@target("linux-x86_64", "linux-arm64")
+fn schedulerOnExitLog(callback: Addr)
+
+@extern("lsc.environment_value")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn environmentValue(name: Addr) -> Addr
+
+@extern("lsc_sys_write")
+fn systemWrite(fd: int32, data: Addr, length: uint64) -> int
+
+// runtime/io.lsc's: a whole `FileInfo`, as `fs.info` gives it, from a
+// `struct stat` (lower_io.lsc, `fileInfo`).
+@extern("lsc.io.fill_info")
+fn fillInfo(info: Addr, status: Addr)
+
+// runtime/io.lsc's lock-table close that says when it held the close back
+// (1), else the close's own result: 0, or a negated error number.
+@extern("lsc.io.close_result")
+fn ioCloseResult(fd: int32, device: uint64, inode: uint64) -> int
+
+// The failures, numbered as codegen/files.rs's MESSAGES.
+fn notFound() -> int:
+  1
+
+fn isDirectory() -> int:
+  2
+
+fn notRegular() -> int:
+  3
+
+fn isLink() -> int:
+  4
+
+fn notDirectory() -> int:
+  5
+
+fn denied() -> int:
+  6
+
+fn closed() -> int:
+  7
+
+fn readOnly() -> int:
+  8
+
+fn negative() -> int:
+  9
+
+fn lockLength() -> int:
+  10
+
+fn lockRange() -> int:
+  11
+
+fn outOfBudget() -> int:
+  12
+
+fn ioFailed() -> int:
+  13
+
+// A narrowing's refusal, `denied`'s text, "permission denied", but
+// of kind `sandbox`.
+fn sandboxed() -> int:
+  14
+
+// `ioFailed`'s text, "I/O failed", for an empty path, which names no
+// file, of kind `notFound`.
+fn emptyPath() -> int:
+  15
+
+// A waited close, held back by this process's locks on the file
+// ("Native", item 5), so its own result cannot be known.
+fn lockHeld() -> int:
+  16
+
+// EIO and EINTR from a close: the descriptor is gone, and whether what
+// was written landed is unknown (`UncertainError`).
+fn uncertainIo() -> int:
+  17
+
+fn uncertainInterrupted() -> int:
+  18
+
+// ENOSPC and EDQUOT from a close: a deferred write failed.
+fn noSpace() -> int:
+  19
+
+fn overQuota() -> int:
+  20
+
+fn existsAlready() -> int:
+  21
+
+fn dirClosed() -> int:
+  22
+
+fn dirReadOnly() -> int:
+  23
+
+fn notSingle() -> int:
+  24
+
+// `d.makeDir`: mkdirat made the directory, but the open after it found
+// something else at the name.
+fn madeThenGone() -> int:
+  25
+
+// `d.open`'s exclusive create made the file, but fchown or fchmod on it
+// failed; the file stays.
+fn ownerNotSet() -> int:
+  26
+
+fn modeNotSet() -> int:
+  27
+
+// A rename's ENOTEMPTY, EXDEV and EROFS ("Names in a held directory").
+// 28, `I/O failed: input/output error (EIO)`, has no producer since
+// a handle's errno was named through `failed` (`messageWritten`); it
+// stays in compiler/lsc2/lower_io.lsc's `fileMessages` so that the codes
+// after it keep their numbers.
+fn notEmpty() -> int:
+  29
+
+fn crossDevice() -> int:
+  30
+
+fn readOnlyFileSystem() -> int:
+  31
+
+// `d.makeDir`: mkdirat made the directory, but the openat after it
+// failed with EACCES or EPERM, as for a mode without the owner's read
+// bit; a `PermissionError`, and the directory stays.
+fn madeNotOpened() -> int:
+  32
+
+// `d.list`: a name in the directory is not UTF-8, so the listing fails,
+// as `fs.list`'s does, rather than give it with U+FFFD; an
+// `InvalidDataError`.
+fn nameNotUtf8() -> int:
+  33
+
+// `d.makeDir`: mkdirat made the directory, but the openat after it
+// failed with another errno, as EMFILE or ENOMEM; an `OtherIoError`, and
+// the directory stays.
+fn madeOpenFailed() -> int:
+  34
+
+// `d.readLink`: the name holds no link (readlinkat's EINVAL), `not a
+// link`, an `InvalidError`, as `fs.readLink` says it.
+fn notLink() -> int:
+  35
+
+// `d.readLink`: the link's text is not UTF-8, so the call fails rather
+// than give it with U+FFFD; an `InvalidDataError`.
+fn linkNotUtf8() -> int:
+  36
+
+// `d.openBeneath` and `d.openDirBeneath` (docs/file-handle.md, "Opening
+// beneath a held directory"). 37: the path is not names joined by "/"
+// (`namesChecked`), an `InvalidError`. 38: it left the held directory,
+// by a rename under the walk, or crossed a mount point (EXDEV), a
+// `SandboxError`. 39: a name on it is a symbolic link (ELOOP), an
+// `IsLinkError`. 40: no openat2, on Linux before 5.6 (ENOSYS) and on
+// macOS, an `UnsupportedError`. 41: openat2 exhausted its 16 EAGAIN
+// retries, an `OtherIoError`; EINTR retries are separate.
+fn notNames() -> int:
+  37
+
+fn leavesTree() -> int:
+  38
+
+fn linkOnPath() -> int:
+  39
+
+fn noOpenat2() -> int:
+  40
+
+fn againExhausted() -> int:
+  41
+
+// 42: `fs.open` or a `DirHandle`'s `open` of a regular file under
+// another process's lease that conflicts with the access (fcntl
+// F_SETLEASE, as nfsd and Samba take). Every such open is O_NONBLOCK, so
+// Linux fails it at once with EWOULDBLOCK (open(2)) rather than waiting
+// for the holder to let go (`openedUnderLease`; docs/file-handle.md,
+// "Opening", item 4.3). An `OtherIoError` whose message still begins
+// `I/O failed`, the text it had before.
+fn leaseConflict() -> int:
+  42
+
+// 43: `d.openBeneath` or `d.openDirBeneath` on Linux where
+// openat2 gave EPERM and so did an openat2 that the kernel itself would
+// refuse with EINVAL before any path or permission check
+// (`refusedBySeccomp`): a seccomp filter that refuses openat2 itself, as
+// container profiles written before Linux 5.6 do, rather than a
+// permission on the path. An `UnsupportedError`, as `noOpenat2` is.
+fn seccompRefused() -> int:
+  43
+
+// `ioFailed` for the path `path` that `cString` refused: `emptyPath` when
+// it is empty.
+fn noPath(path: Addr) -> int:
+  if textLength(path.offset(8).load(int)) == 0: return emptyPath()
+  ioFailed()
+
+// The error numbers this unit tells apart, negated. EPERM (1), ENOENT (2),
+// EINTR (4), EIO (5), EACCES (13), ENOTDIR (20) and EISDIR (21) are the
+// same on Linux and macOS. EINTR is retried; EAGAIN and EACCES from a lock
+// call are a lock that another process holds, and EAGAIN from an open is
+// a lease (`openedUnderLease`) or, for openat2, a try to repeat
+// (`beneathTries`).
+fn errorInterrupted() -> int:
+  -4
+
+@target("linux-x86_64")
+fn errorAgain() -> int:
+  -11
+
+@target("linux-arm64")
+fn errorAgain() -> int:
+  -11
+
+@target("macos-arm64")
+fn errorAgain() -> int:
+  -35
+
+fn errorAccess() -> int:
+  -13
+
+// ENOSYS: 38 on Linux, 78 on macOS.
+@target("linux-x86_64", "linux-arm64")
+fn errorNoSystem() -> int:
+  -38
+
+@target("macos-arm64")
+fn errorNoSystem() -> int:
+  -78
+
+// ENOMEM, 12 on both.
+fn errorNoMemory() -> int:
+  -12
+
+// ELOOP.
+@target("linux-x86_64")
+fn errorLoop() -> int:
+  -40
+
+@target("linux-arm64")
+fn errorLoop() -> int:
+  -40
+
+@target("macos-arm64")
+fn errorLoop() -> int:
+  -62
+
+// EDQUOT: 122 on Linux, 69 on macOS. EIO (5), ENOSPC (28) and EEXIST (17)
+// are the same on both.
+@target("linux-x86_64", "linux-arm64")
+fn errorQuota() -> int:
+  -122
+
+@target("macos-arm64")
+fn errorQuota() -> int:
+  -69
+
+// O_EXCL: 0x80 on Linux, 0x800 on macOS.
+@target("linux-x86_64", "linux-arm64")
+fn exclusiveFlag() -> int in 128..2048:
+  128
+
+@target("macos-arm64")
+fn exclusiveFlag() -> int in 128..2048:
+  2048
+
+// AT_SYMLINK_NOFOLLOW: 0x100 on Linux, 0x20 on macOS.
+@target("linux-x86_64", "linux-arm64")
+fn symlinkNoFollowAt() -> int32:
+  256
+
+@target("macos-arm64")
+fn symlinkNoFollowAt() -> int32:
+  32
+
+// ENOTEMPTY: 39 on Linux, 66 on macOS. EXDEV (18) and EROFS (30) are the
+// same on both.
+@target("linux-x86_64", "linux-arm64")
+fn errorNotEmpty() -> int:
+  -39
+
+@target("macos-arm64")
+fn errorNotEmpty() -> int:
+  -66
+
+// The message for a failed call's negated error number, as runtime-io's
+// io_errno_text: ENOENT and ENOTDIR are not found, EISDIR is a
+// directory, EPERM and EACCES are denied.
+fn errorCode(number: int) -> int:
+  if number == -2 or number == -20: return notFound()
+  if number == -21: return isDirectory()
+  if number == -1 or number == -13: return denied()
+  if number < 0 and number > -4096: return namedBase().sub(number, wrap)
+  ioFailed()
+
+// A failure code above every message's (`fileMessages`)
+// that carries the error number no message names, `namedBase()` plus it,
+// until `failed` turns it into its text, "I/O failed: input/output error
+// (EIO)", as runtime/io.lsc names an `fs` call's. The runtime's own
+// refusals, such as a write that wrote nothing (`noErrno`), stay `ioFailed`.
+fn namedBase() -> int:
+  1048576
+
+// The stand-in error number of a failure that no system call gave, as
+// runtime/io.lsc's `noErrno`: above every errno, so `errorCode` never names
+// it.
+fn noErrno() -> int:
+  4097
+
+// The code `failed` stores for a failure whose message it has written at
+// the slot's offset 24: compiler/lsc2/lower_io.lsc's `lowerFileResult`
+// keeps that message, and its kind is the message's.
+fn messageWritten() -> int:
+  -1
+
+// EOPNOTSUPP: Linux's ENOTSUP, 95; macOS's own, 102.
+@target("linux-x86_64", "linux-arm64")
+fn errorNotSupported() -> int:
+  -95
+
+@target("macos-arm64")
+fn errorNotSupported() -> int:
+  -102
+
+// An open's: ELOOP at the last name, under O_NOFOLLOW, is a link there.
+fn openErrorCode(number: int) -> int:
+  if number == errorLoop(): return isLink()
+  errorCode(number)
+
+// Whether a regular file's open (`fs.open`, a `DirHandle`'s `open`) that
+// failed with `number` was refused a name that is no regular file, before
+// any fstat could see it: ENXIO (6: a socket on Linux, a device with no
+// driver), ENODEV (19) and EOPNOTSUPP (a socket on macOS; on Linux, also
+// a file system that refuses the open). It is `not a regular file`, as an
+// fstat that finds a FIFO or a device says it, and as fs.copyFile's open
+// says it (runtime/io.lsc, `copyOpenFailure`; docs/file-handle.md). Only
+// those two opens and `d.openBeneath`'s (`beneathErrorCode`): a
+// directory's open, `d.openDirBeneath`, a `makeDir` and `fs.syncDir` keep
+// `openErrorCode` and `createErrorCode`.
+fn nameNotRegular(number: int) -> bool:
+  number == -6 or number == -19 or number == errorNotSupported()
+
+// Whether a regular file's open (`fs.open`, a `DirHandle`'s `open`) that
+// failed with `number` met another process's lease: EAGAIN (EWOULDBLOCK),
+// the one cause open(2) documents for an O_NONBLOCK open; a FUSE file
+// system's own EAGAIN is named a lease too. On macOS, `openedUnderLease`
+// returns false, leaving EAGAIN to `errorCode`, which names it.
+// `d.openBeneath` answers its own EAGAIN first (`beneathErrorCode`): it retries, since a rename can
+// give it EAGAIN too.
+@target("linux-x86_64", "linux-arm64")
+fn openedUnderLease(number: int) -> bool:
+  number == errorAgain()
+
+@target("macos-arm64")
+fn openedUnderLease(number: int) -> bool:
+  false
+
+// `fs.open`'s: `openErrorCode`'s, with `nameNotRegular`'s and
+// `openedUnderLease`'s.
+fn fileOpenErrorCode(number: int) -> int:
+  if nameNotRegular(number): return notRegular()
+  if openedUnderLease(number): return leaseConflict()
+  openErrorCode(number)
+
+fn done(slot: Addr):
+  slot.store(int, 0)
+
+fn failed(slot: Addr, code: int):
+  slot.store(int, 1)
+  if code > namedBase():
+    text = ioNamedText(code.sub(namedBase(), wrap))
+    if not text.isNull():
+      slot.offset(16).store(int, messageWritten())
+      slot.offset(24).store(Addr, text)
+      slot.offset(32).store(int, text.offset(32).load(int))
+      return
+    slot.offset(16).store(int, ioFailed())
+    return
+  slot.offset(16).store(int, code)
+
+fn closedBit() -> uint64:
+  9223372036854775808
+
+// An operation starts: false once the handle is closed.
+fn enter(data: Addr) -> bool:
+  state = data.offset(16)
+  while true:
+    s = state.loadAcquire(uint64)
+    if s >= closedBit(): return false
+    if state.compareSwap(uint64, s, s.add(1, wrap)): return true
+  false
+
+// An operation ends: the last one after a close releases the descriptor.
+fn leave(data: Addr):
+  state = data.offset(16)
+  while true:
+    s = state.loadAcquire(uint64)
+    n = s.sub(1, wrap)
+    if state.compareSwap(uint64, s, n):
+      if n == closedBit(): release(data)
+      return
+
+fn descriptor(data: Addr) -> int32:
+  data.load(int).to(int32, wrap)
+
+// The packet: the descriptor at 0, the device at 16 and the inode at 24;
+// close's answer at 8. The handle's flock goes first (LOCK_UN, which does
+// nothing where it holds none): the lock table may hold the close back
+// while the process holds an fcntl lock on the file, and the descriptor's
+// flock would stay with it ("Whole-file locks"), as runtime/file-locks.lsc's
+// `releaseFile` unlocks before its close.
+fn closeWork(packet: Addr):
+  fd = packet.load(int).to(int32, wrap)
+  unflockCall(fd)
+  closed = closeOn(fd, packet.offset(16).load(uint64), packet.offset(24).load(uint64))
+  packet.offset(8).store(int, closed)
+
+// `closeWork` on the task's worker, which never spins on the lock table's
+// guard: where another thread holds it, as across a slow close(2) of a
+// written file, nothing is closed and 1 is left at 32, and the caller
+// hands `closeWork` to an I/O thread (`lsc.io.try_close`).
+fn tryCloseWork(packet: Addr):
+  fd = packet.load(int).to(int32, wrap)
+  unflockCall(fd)
+  closed = ioTryClose(fd, packet.offset(16).load(uint64), packet.offset(24).load(uint64))
+  if closed == busyGuard():
+    packet.offset(32).store(int, 1)
+    return
+  packet.offset(8).store(int, closed)
+
+// The answer of `lsc.io.try_close` and `lsc.io.try_close_result` where
+// the guard was taken.
+fn busyGuard() -> int:
+  2
+
+// The close of descriptor `fd` on the file `device` and `inode`, through
+// the lock table: on the task's worker where `quick` and the guard is
+// free (`tryCloseWork`), else on an I/O thread (`closeWork`).
+fn closeQuickly(quick: bool, fd: int, device: uint64, inode: uint64):
+  packet = rt.frame(int, 5)
+  packet.store(int, fd)
+  packet.offset(16).store(uint64, device)
+  packet.offset(24).store(uint64, inode)
+  packet.offset(32).store(int, 0)
+  if quick:
+    workerCall(rt.function(tryCloseWork), packet)
+    if packet.offset(32).load(int) == 0: return
+  systemCall(rt.function(closeWork), packet)
+
+fn release(data: Addr):
+  closeQuickly(
+    data.offset(8).load(int) == 0
+    data.load(int)
+    data.offset(24).load(uint64)
+    data.offset(32).load(uint64)
+  )
+
+// A handle dropped without a close: nothing of it runs, since each
+// operation holds the handle. Its close runs where an explicit one does
+// (`release`: on the task's worker for a handle that does not write, else
+// on an I/O thread), off the task's segment, as runtime/streams.lsc's drop
+// runs its close.
+fn handleDrop(data: Addr, ignored: uint64, pending: Addr):
+  if data.offset(16).loadAcquire(uint64) < closedBit(): release(data)
+  // The page map (`probed`), which no operation holds any more.
+  map = rt.address(data.offset(48).loadAcquire(uint64))
+  if not map.isNull(): rt.release(map)
+
+// A close of a descriptor on the file `device` and `inode`. It goes
+// through the lock table, which holds it back while this process holds a
+// lock on the file, since POSIX drops every lock the process holds on a
+// file at any close of it ("Native", item 5).
+fn closeOn(fd: int32, device: uint64, inode: uint64) -> int:
+  ioClose(fd, device, inode)
+
+// Adds `delta` to the table's count of this process's locks on the file:
+// the new count, or -1 when no memory is left.
+fn countLocks(device: uint64, inode: uint64, delta: int) -> int:
+  ioLockCount(device, inode, delta)
+
+// The check and realpath(3), for a walk under a narrowing.
+fn checkPath(cap: Addr, path: Span, canonical: Addr) -> int32:
+  ioAuthorized(cap, path, canonical)
+
+fn checkedRealPath(path: Span, out: Addr) -> int:
+  ioResolveChecked(path, out)
+
+// runtime/io.lsc's `failsInside`, which `lsc.io.fails_inside` exports.
+fn failsInside(cap: Addr, path: Span) -> bool:
+  ioFailsInside(cap, path)
+
+// pread64 until `n` bytes, the end of the file, or an error: the packet
+// holds the descriptor, the address, `n` and the offset, and gets the
+// count read, or a negated error number.
+fn readWork(packet: Addr):
+  fd = packet.load(int).to(int32, wrap)
+  at = packet.offset(8).load(Addr)
+  n = packet.offset(16).load(int)
+  offset = packet.offset(24).load(int)
+  let got = 0
+  while got < n:
+    r = systemPread(fd, at.offset(got), n.sub(got, saturate), offset.add(got, saturate))
+    if r == errorInterrupted(): continue
+    if r < 0:
+      packet.offset(32).store(int, r)
+      return
+    if r == 0: break
+    now got = got.add(r, saturate)
+  packet.offset(32).store(int, got)
+
+// pwrite64 until every byte is written: the same packet, and 0 or a
+// negated error number. A write of no bytes is a failure with no errno
+// (`noErrno`), a bare "I/O failed".
+fn writeWork(packet: Addr):
+  fd = packet.load(int).to(int32, wrap)
+  at = packet.offset(8).load(Addr)
+  n = packet.offset(16).load(int)
+  offset = packet.offset(24).load(int)
+  let put = 0
+  while put < n:
+    r = systemPwrite(fd, at.offset(put), n.sub(put, saturate), offset.add(put, saturate))
+    if r == errorInterrupted(): continue
+    if r < 0:
+      packet.offset(32).store(int, r)
+      return
+    if r == 0:
+      packet.offset(32).store(int, 0.sub(noErrno(), wrap))
+      return
+    now put = put.add(r, saturate)
+  packet.offset(32).store(int, 0)
+
+// The largest offset, 2^63 - 1.
+fn maxOffset() -> int:
+  9223372036854775807
+
+// The largest Bytes: 2147483647.
+fn bytesMax() -> int:
+  2147483647
+
+// A read's first buffer, at most; a larger `n` grows it as bytes come.
+fn firstChunk() -> int:
+  1048576
+
+// A small read of a handle's regular file (every `FileHandle`'s, as
+// `fs.open` keeps no other kind) runs on the task's worker, on the task's
+// own stack (`readChunk`), with RWF_NOWAIT, in place of the hand-off to an
+// I/O thread and back, about 8 futex calls a call: a 136-byte `readAt`
+// took 21 µs, where the system call takes 0.34 µs. RWF_NOWAIT never waits
+// on the disk: data not in the page cache gives EAGAIN, and that call
+// takes the I/O thread as before, so a cold read never holds a worker. A
+// refusal of the call or the flag is
+// remembered on the handle (40), which then always reads on the I/O
+// thread: EOPNOTSUPP (a file system without it, or a kernel before 4.14,
+// which doesn't know the flag), ENOSYS (before 4.6, no preadv2), and
+// EPERM or EINVAL, which a seccomp filter may give for a call it doesn't
+// allow; the I/O thread's pread then gives what it gave before. Up to
+// `directLimit` bytes a call; `LSC_IO_DIRECT=off` keeps every call on
+// the I/O thread. macOS has no such flag and keeps the hand-off. Writes go
+// on the worker too, as plain pwrite, with their own switch (`writeChunk`).
+fn directLimit() -> int:
+  65536
+
+// Whether a read of `n` bytes of the handle `data` goes direct first. The
+// word at 40 is read and written relaxed: tasks on other workers share the
+// handle, and a refusal seen late costs one more refused call.
+fn directFirst(data: Addr, n: int) -> bool:
+  n <= directLimit() and data.offset(40).load(int32, relaxed) == 0 and directOn()
+
+// readWork's packet read: direct first where `directFirst`, then on an
+// I/O thread where the direct read would have waited or was refused.
+//
+// A task reading in a loop still lets its worker's other tasks run, as
+// the hand-off did, with no count of its own: the program yields before
+// each waited call that does I/O (compiler/lsc2's lower_tasks.lsc,
+// `lowerIoWait`), and `readChunk` gives way after the call where another
+// task waits for the worker (`taskYield`). On the worker-call path these
+// replace, with one worker, a ping-pong pair beside 200,000 direct reads
+// made 1,600,005 rounds, 800,005 with the first yield taken out, and 9
+// with both, the preemption tick alone (tests/file_direct_io.rs).
+fn readChunk(data: Addr, packet: Addr):
+  if directFirst(data, packet.offset(16).load(int)):
+    if inPlaceReads():
+      (
+        // On the task's own stack: one preadv2 a pass, with no switch to the
+        // worker's stack and back (`workerCallInPlace`), then a give-way
+        // where another task waits for the worker, as the worker call gave
+        // (`taskYield`). Signals run on the thread's signal stack
+        // (SA_ONSTACK, runtime/linux.lsc), and `directReadWork`'s own entry
+        // check grows the segment where it is short.
+        // With `LSC_IO_PLAIN_READ=off` no page map is kept or read, so the
+        // read costs what it did before the valve: the handle's count holds
+        // `plainOff()` from its open (`madeHandle`), one load of a word the
+        // read's line already holds.
+        if data.offset(56).load(uint64, relaxed) == plainOff():
+          directReadWork(packet)
+          taskYield()
+        elif plainReadFits(data, packet):
+          plainReadWork(data, packet)
+          taskYield()
+          return
+        else:
+          directReadWork(packet)
+          taskYield()
+          probed(data, packet)
+      )
+    else:
+      workerCall(rt.function(directReadWork), packet)
+    if directAnswered(data, packet.offset(32).load(int)): return
+  systemCall(rt.function(readWork), packet)
+
+// Whether a direct read runs on the task's own stack (`readChunk`); false
+// puts back the worker call.
+fn inPlaceReads() -> bool:
+  true
+
+// A probed handle's plain reads (`readChunk`). preadv2 with RWF_NOWAIT
+// costs about 185 ns a read more than pread64 in the kernel (read_at on
+// a bench host: the vectored path and its extra page-cache walk), so
+// a read whose every page a NOWAIT read on this handle found cached is a
+// plain pread64 (`plainReadWork`), on the task's own stack too. The handle
+// keeps a map of those pages at 48, a bit for each 4 KiB page of the
+// file's first 64 MiB (`pageMapBytes`), made at the first probe that gets
+// bytes (`probed`), and the plain reads since the last probe at 56
+// (`madeHandle`); both are hints, read and written relaxed, so a race costs
+// a probe or a plain read, never other bytes. So a plain read reads only
+// pages a probe proved cached: one that the system dropped since then
+// waits on the disk once, and that read caches it again. A read past
+// 64 MiB, or of a page no probe found, probes, as does the read after
+// each `plainProbeEvery()` plain reads; a probe's EAGAIN clears the map,
+// so that read and the ones after it take an I/O thread until probes find
+// pages again. Where
+// `LSC_IO_DIRECT_LOG=1`, one plain read in `plainTimeEvery()` is timed
+// (`slowPlainReads`): a run of plain reads that waited on the disk for
+// dropped pages shows there. Two vDSO clock reads cost about 40 ns, 4% of
+// a cached 4 KiB read, and the nightly runs every program with the line,
+// so a timed read is a sample, not each one; the handle holds 1 at 44 from
+// its open where the line was asked for (`madeHandle`). A probe's EAGAIN
+// on a page the map held counts in `plainDrops`, for the same line: how
+// often the system drops mapped pages, not a plain read that waited.
+// `LSC_IO_PLAIN_READ=off`, read once, makes every read probe, a kill switch
+// for binaries already built; any value but `on` and `off` writes one line
+// on stderr, once, and leaves it on, as `LSC_IO_DIRECT_WRITE`'s does.
+fn plainAfterProbe() -> bool:
+  state = plainReadState().load(int32, relaxed)
+  if state != 0: return state == 1
+  value = environmentValue(plainReadName())
+  let on = true
+  if not value.isNull():
+    if sameDirectText(value, directOff()):
+      now on = false
+    elif (
+      not sameDirectText(value, directOnText())
+      and plainReadSaid().compareSwap(int32, 0, 1, relaxed)
+    ):
+      _ = systemWrite(2, plainReadRefused(), 61)
+  plainReadState().store(int32, if on: 1 else: 2, relaxed)
+  on
+
+// `LSC_IO_PLAIN_READ`: 0 not yet read, 1 on, 2 off.
+fn plainReadState() -> Addr:
+  rt.global(int32, 1, "lsc.files.io_plain_read")
+
+// Set once `LSC_IO_PLAIN_READ`'s stray-value line went out.
+fn plainReadSaid() -> Addr:
+  rt.global(int32, 1, "lsc.files.io_plain_read_said")
+
+// "LSC_IO_PLAIN_READ" and a 0 byte.
+fn plainReadName() -> Addr:
+  rt.table(uint8, [76, 83, 67, 95, 73, 79, 95, 80, 76, 65, 73, 78, 95, 82, 69, 65, 68, 0])
+
+// "lsc: LSC_IO_PLAIN_READ is not on or off; plain reads stay on"
+// and a line feed, 61 bytes.
+fn plainReadRefused() -> Addr:
+  rt.table(
+    uint8,
+    [
+      108
+      115
+      99
+      58
+      32
+      76
+      83
+      67
+      95
+      73
+      79
+      95
+      80
+      76
+      65
+      73
+      78
+      95
+      82
+      69
+      65
+      68
+      32
+      105
+      115
+      32
+      110
+      111
+      116
+      32
+      111
+      110
+      32
+      111
+      114
+      32
+      111
+      102
+      102
+      59
+      32
+      112
+      108
+      97
+      105
+      110
+      32
+      114
+      101
+      97
+      100
+      115
+      32
+      115
+      116
+      97
+      121
+      32
+      111
+      110
+      10
+    ]
+  )
+
+fn plainProbeEvery() -> uint64:
+  64
+
+// Where `LSC_IO_DIRECT_LOG=1`, the plain reads for each one timed
+// (`plainReadWork`): a power of 2 that divides `plainProbeEvery()`, so
+// each probe's run of plain reads times the same ones.
+fn plainTimeEvery() -> uint64:
+  16
+
+// A handle's count (at 56) where `LSC_IO_PLAIN_READ=off`: every read
+// probes, and no page map is made (`readChunk`, `madeHandle`).
+fn plainOff() -> uint64:
+  uint64(0).sub(1, wrap)
+
+// The page map's bytes: a bit for each 4 KiB page of a file's first
+// 64 MiB. A read that reaches past them always probes.
+fn pageMapBytes() -> int:
+  2048
+
+// Whether the read in `packet` takes a plain pread64 (`plainAfterProbe`):
+// each of its pages is in the handle's page map, and fewer than
+// `plainProbeEvery()` plain reads ran since the last probe. It counts the
+// plain read where it does.
+fn plainReadFits(data: Addr, packet: Addr) -> bool:
+  word = data.offset(48).loadAcquire(uint64)
+  if word == 0: return false
+  offset = packet.offset(24).load(int)
+  n = packet.offset(16).load(int)
+  if offset < 0 or n <= 0: return false
+  last = offset.add(n, saturate).sub(1, saturate).shiftRight(12)
+  if last >= pageMapBytes().mul(8, saturate): return false
+  count = data.offset(56).load(uint64, relaxed)
+  if count >= plainProbeEvery(): return false
+  bytes = rt.data(rt.address(word))
+  let page = offset.shiftRight(12)
+  // Most reads are of one page: one word's bit.
+  if page == last:
+    bits = bytes.offset(page.shiftRight(6).mul(8, wrap)).load(uint64, relaxed)
+    if bits.shiftRight(page.bitAnd(63)).bitAnd(1) == 0: return false
+    data.offset(56).store(uint64, count.add(1, wrap), relaxed)
+    return true
+  while page <= last:
+    held = bytes.offset(page.shiftRight(6).mul(8, wrap)).load(uint64, relaxed)
+    if held.shiftRight(page.bitAnd(63)).bitAnd(1) == 0: return false
+    now page = page.add(1, wrap)
+  data.offset(56).store(uint64, count.add(1, wrap), relaxed)
+  true
+
+// After a probe (`directReadWork`), where `plainAfterProbe()` is on: the
+// pages of the bytes it got are cached, so they go into the handle's page
+// map, made here at the first such probe, and the count starts again;
+// EAGAIN (-11) clears the map, and counts in `plainDrops` where the map
+// held the read's first page.
+fn probed(data: Addr, packet: Addr):
+  r = packet.offset(32).load(int)
+  offset = packet.offset(24).load(int)
+  pages = pageMapBytes().mul(8, saturate)
+  if r == -11:
+    map = rt.address(data.offset(48).loadAcquire(uint64))
+    if map.isNull(): return
+    bytes = rt.data(map)
+    if offset >= 0 and offset.shiftRight(12) < pages:
+      first = offset.shiftRight(12)
+      word = bytes.offset(first.shiftRight(6).mul(8, wrap)).load(uint64, relaxed)
+      if word.shiftRight(first.bitAnd(63)).bitAnd(1) == 1: plainDrops().add(uint64, 1, relaxed)
+    clearPageMap(bytes)
+    return
+  data.offset(56).store(uint64, 0, relaxed)
+  if r <= 0 or offset < 0 or offset.shiftRight(12) >= pages: return
+  let map = rt.address(data.offset(48).loadAcquire(uint64))
+  if map.isNull():
+    made = rt.tryAlloc(pageMapBytes().to(uint64, wrap), rt.null())
+    if made.isNull(): return
+    clearPageMap(rt.data(made))
+    if data.offset(48).compareSwap(uint64, uint64(0), made.word(), release):
+      now map = made
+    else:
+      rt.release(made)
+      now map = rt.address(data.offset(48).loadAcquire(uint64))
+  bytes = rt.data(map)
+  let page = offset.shiftRight(12)
+  last = offset.add(r, saturate).sub(1, saturate).shiftRight(12)
+  while page <= last and page < pages:
+    at = bytes.offset(page.shiftRight(6).mul(8, wrap))
+    word = at.load(uint64, relaxed)
+    bit = uint64(1).shiftLeft(page.bitAnd(63), wrap)
+    // A page already in the map, as most are, is not written again.
+    if word.bitAnd(bit) == 0:
+      at.store(uint64, word.bitOr(bit), relaxed)
+    now page = page.add(1, wrap)
+
+// Every bit of a page map at `bytes` cleared.
+fn clearPageMap(bytes: Addr):
+  let at = 0
+  while at < pageMapBytes():
+    bytes.offset(at).store(uint64, 0, relaxed)
+    now at = at.add(8, wrap)
+
+// The probes that got EAGAIN on a page a handle's map held (`probed`):
+// pages a probe found dropped again before any plain read had read them
+// since the drop, so no plain read waited on them; the map is cleared.
+// They show how often the system drops pages under the map, not stalls,
+// which `slowPlainReads` counts.
+fn plainDrops() -> Addr:
+  rt.global(uint64, 1, "lsc.files.plain_drops")
+
+// Where `LSC_IO_DIRECT_LOG=1` (`plainReadWork`): the plain reads that took
+// over 1 ms at 0, the slowest's ns at 8, and the plain reads timed at 16.
+fn slowPlainReads() -> Addr:
+  rt.global(uint64, 3, "lsc.files.slow_plain_reads")
+
+// writeWork's packet written: on Linux, a write of up to `directLimit`
+// bytes is a plain pwrite on the task's worker (`plainWriteWork`), where
+// direct calls are on and `LSC_IO_DIRECT_WRITE` isn't `off`; else on an
+// I/O thread, as before. A buffered write goes to the page cache, but can
+// stall on dirty-page throttling, so each one over 1 ms counts
+// (`slowWrites`), and `LSC_IO_DIRECT_LOG=1` prints the count at exit. No
+// RWF_NOWAIT: ext4 and tmpfs on Linux 6.8 refuse it for buffered writes.
+// No handle is O_SYNC or O_DSYNC (`fs.open` sets
+// neither), and `sync` keeps the hop.
+fn writeChunk(data: Addr, packet: Addr):
+  if packet.offset(16).load(int) <= directLimit() and plainWritesOn():
+    workerCall(rt.function(plainWriteWork), packet)
+    return
+  systemCall(rt.function(writeWork), packet)
+
+// writeWork on the task's worker, timed: one over 1 ms counts in
+// `slowWrites`, and the slowest is kept beside it, for
+// `LSC_IO_DIRECT_LOG=1`'s line at exit (`logDirectWrites`).
+@target("linux-x86_64", "linux-arm64")
+fn plainWriteWork(packet: Addr):
+  before = monotonicNs()
+  writeWork(packet)
+  took = monotonicNs().sub(before, wrap)
+  slow = slowWrites()
+  if took > 1000000: slow.add(uint64, 1, relaxed)
+  let most = slow.offset(8).load(uint64, relaxed)
+  while took > most:
+    if slow.offset(8).compareSwap(uint64, most, took, relaxed): return
+    now most = slow.offset(8).load(uint64, relaxed)
+
+// The plain direct writes that took over 1 ms (`plainWriteWork`) since the
+// process began, at 0, and the slowest write's ns at 8.
+fn slowWrites() -> Addr:
+  rt.global(uint64, 2, "lsc.files.slow_writes")
+
+// CLOCK_MONOTONIC (1) in nanoseconds, or 0 where it can't be read, by
+// the vDSO (`clockRead`). Not the waits' clock (`lsc.mono_ns`), which a
+// test build's clock hook counts. This was once the
+// clock_gettime system call, about 600 ns on a bench host, which made
+// read_at's nightly row 2.9x Rust under `LSC_IO_DIRECT_LOG=1`.
+@target("linux-x86_64", "linux-arm64")
+fn monotonicNs() -> uint64:
+  time = rt.scratch(uint64, 2)
+  if clockRead(1, time) != 0: return uint64(0)
+  time.load(uint64).mul(1000000000, wrap).add(time.offset(8).load(uint64), wrap)
+
+// Whether a direct read's result `r` is its answer: not EAGAIN (11), which
+// asks for the I/O thread this once, nor EOPNOTSUPP (95), ENOSYS (38),
+// EPERM (1) or EINVAL (22), which the handle remembers (40) and asks for it
+// always (`directLimit`).
+fn directAnswered(data: Addr, r: int) -> bool:
+  if r == -11: return false
+  if r == -95 or r == -38 or r == -1 or r == -22:
+    data.offset(40).store(int32, 1, relaxed)
+    return false
+  true
+
+// readWork with RWF_NOWAIT (8), on the task's worker.
+@target("linux-x86_64", "linux-arm64")
+fn directReadWork(packet: Addr):
+  fd = packet.load(int).to(int32, wrap)
+  at = packet.offset(8).load(Addr)
+  n = packet.offset(16).load(int)
+  offset = packet.offset(24).load(int)
+  let got = 0
+  while got < n:
+    r = systemPreadv2(fd, at.offset(got), n.sub(got, saturate), offset.add(got, saturate), 8)
+    if r == errorInterrupted(): continue
+    if r < 0:
+      packet.offset(32).store(int, r)
+      return
+    if r == 0: break
+    now got = got.add(r, saturate)
+  packet.offset(32).store(int, got)
+
+// readWork on the task's own stack, for a read of pages a probe found
+// cached (`plainReadFits`): no RWF_NOWAIT, so a page dropped since then
+// waits on the disk here, once. Where the handle holds 1 at 44
+// (`LSC_IO_DIRECT_LOG=1`), one in `plainTimeEvery()` is timed
+// (`slowPlainReads`): the one whose count since the last probe (56, which
+// `plainReadFits` has just raised) is a multiple of it.
+@target("linux-x86_64", "linux-arm64")
+fn plainReadWork(data: Addr, packet: Addr):
+  if (
+    data.offset(44).load(int32) == 0
+    or data.offset(56).load(uint64, relaxed).bitAnd(plainTimeEvery().sub(1, wrap)) != 0
+  ):
+    readWork(packet)
+    return
+  before = monotonicNs()
+  readWork(packet)
+  took = monotonicNs().sub(before, wrap)
+  slow = slowPlainReads()
+  slow.offset(16).add(uint64, 1, relaxed)
+  if took > 1000000: slow.add(uint64, 1, relaxed)
+  let most = slow.offset(8).load(uint64, relaxed)
+  while took > most:
+    if slow.offset(8).compareSwap(uint64, most, took, relaxed): return
+    now most = slow.offset(8).load(uint64, relaxed)
+
+@target("macos-arm64")
+fn plainReadWork(data: Addr, packet: Addr):
+  readWork(packet)
+
+// macOS keeps the hand-off: `directOn` is false there, so these never run.
+@target("macos-arm64")
+fn directReadWork(packet: Addr):
+  readWork(packet)
+
+@target("macos-arm64")
+fn plainWriteWork(packet: Addr):
+  writeWork(packet)
+
+// Whether a small write is a plain pwrite on the worker (`writeChunk`):
+// direct calls on, and `LSC_IO_DIRECT_WRITE` not `off`, read once. Any
+// value but `on` and `off` writes one line on stderr, once, and leaves
+// them on, as `LSC_IO_DIRECT`'s does.
+@target("linux-x86_64", "linux-arm64")
+fn plainWritesOn() -> bool:
+  if not directOn(): return false
+  state = plainWriteState().load(int32, relaxed)
+  if state != 0: return state == 1
+  value = environmentValue(plainWriteName())
+  let on = true
+  if not value.isNull():
+    if sameDirectText(value, directOff()):
+      now on = false
+    elif (
+      not sameDirectText(value, directOnText())
+      and plainSaid().compareSwap(int32, 0, 1, relaxed)
+    ):
+      _ = systemWrite(2, plainRefused(), 68)
+  plainWriteState().store(int32, if on: 1 else: 2, relaxed)
+  on
+
+// Set once `LSC_IO_DIRECT_WRITE`'s stray-value line went out.
+fn plainSaid() -> Addr:
+  rt.global(int32, 1, "lsc.files.io_direct_write_said")
+
+@target("macos-arm64")
+fn plainWritesOn() -> bool:
+  false
+
+// `LSC_IO_DIRECT_WRITE`: 0 not yet read, 1 on, 2 off.
+fn plainWriteState() -> Addr:
+  rt.global(int32, 1, "lsc.files.io_direct_write")
+
+// "LSC_IO_DIRECT_WRITE" and a 0 byte.
+fn plainWriteName() -> Addr:
+  rt.table(uint8, [76, 83, 67, 95, 73, 79, 95, 68, 73, 82, 69, 67, 84, 95, 87, 82, 73, 84, 69, 0])
+
+// `LSC_IO_DIRECT`: 0 not yet read, 1 on, 2 off.
+fn directState() -> Addr:
+  rt.global(int32, 1, "lsc.files.io_direct")
+
+// Whether direct calls are on: unless `LSC_IO_DIRECT=off`, read once. Any
+// value but `on` and `off` writes one line on stderr and leaves them on.
+@target("linux-x86_64", "linux-arm64")
+fn directOn() -> bool:
+  state = directState().load(int32, relaxed)
+  if state != 0: return state == 1
+  value = environmentValue(directName())
+  let on = true
+  if not value.isNull():
+    if sameDirectText(value, directOff()):
+      now on = false
+    elif (
+      not sameDirectText(value, directOnText())
+      and directSaid().compareSwap(int32, 0, 1, relaxed)
+    ):
+      _ = systemWrite(2, directRefused(), 58)
+  // `LSC_IO_DIRECT_LOG=1`, and only `1`, asks for the plain writes' line
+  // at exit, once; it is a reading aid, so another value is no switch.
+  logging = environmentValue(directLogName())
+  if (
+    not logging.isNull()
+    and sameDirectText(logging, directOne())
+    and directLogged().compareSwap(int32, 0, 1, relaxed)
+  ):
+    schedulerOnExitLog(rt.function(logDirectWrites))
+  directState().store(int32, if on: 1 else: 2, relaxed)
+  on
+
+// Set once the stray value's line went out, and once the exit line was
+// asked for: two workers reading the switch at once say each only once.
+fn directSaid() -> Addr:
+  rt.global(int32, 1, "lsc.files.io_direct_said")
+
+fn directLogged() -> Addr:
+  rt.global(int32, 1, "lsc.files.io_direct_logged")
+
+// "LSC_IO_DIRECT_LOG" and a 0 byte.
+fn directLogName() -> Addr:
+  rt.table(uint8, [76, 83, 67, 95, 73, 79, 95, 68, 73, 82, 69, 67, 84, 95, 76, 79, 71, 0])
+
+// "1" and a 0 byte.
+fn directOne() -> Addr:
+  rt.table(uint8, [49, 0])
+
+// `LSC_IO_DIRECT_LOG=1`'s line on stderr as the scheduler stops:
+// `lsc: io direct slow-writes=<n> slowest-us=<µs> slow-plain-reads=<n>
+// slowest-plain-us=<µs> plain-drops=<n> timed-plain-reads=<n>`, the plain
+// writes over 1 ms and the slowest plain write (`plainWriteWork`), the
+// plain reads over 1 ms and the slowest of them (`plainReadWork`), the
+// probes that found a mapped page dropped (`plainDrops`), and the plain
+// reads timed, one in `plainTimeEvery()`, for the nightly sqlite and
+// efficiency runs to show a stall. At most 228 bytes.
+@target("linux-x86_64", "linux-arm64")
+fn logDirectWrites(ignored: Addr):
+  slow = slowWrites()
+  line = rt.scratch(uint64, 32)
+  let at = putText(line, 0, directLogWords(), 27)
+  now at = putDecimal(line, at, slow.load(uint64, relaxed).to(int, wrap))
+  now at = putText(line, at, directLogWords().offset(27), 12)
+  now at = putDecimal(line, at, (slow.offset(8).load(uint64, relaxed) / 1000).to(int, wrap))
+  plain = slowPlainReads()
+  now at = putText(line, at, plainLogWords(), 18)
+  now at = putDecimal(line, at, plain.load(uint64, relaxed).to(int, wrap))
+  now at = putText(line, at, plainLogWords().offset(18), 18)
+  now at = putDecimal(line, at, (plain.offset(8).load(uint64, relaxed) / 1000).to(int, wrap))
+  now at = putText(line, at, plainLogWords().offset(36), 13)
+  now at = putDecimal(line, at, plainDrops().load(uint64, relaxed).to(int, wrap))
+  now at = putText(line, at, plainLogWords().offset(49), 19)
+  now at = putDecimal(line, at, plain.offset(16).load(uint64, relaxed).to(int, wrap))
+  line.offset(at).store(uint8, 10)
+  _ = systemWrite(2, line, at.add(1, wrap).to(uint64, wrap))
+
+// " slow-plain-reads=" (18 bytes), " slowest-plain-us=" (18),
+// " plain-drops=" (13) and " timed-plain-reads=" (19), for
+// `logDirectWrites`.
+fn plainLogWords() -> Addr:
+  rt.table(
+    uint8,
+    [
+      32
+      115
+      108
+      111
+      119
+      45
+      112
+      108
+      97
+      105
+      110
+      45
+      114
+      101
+      97
+      100
+      115
+      61
+      32
+      115
+      108
+      111
+      119
+      101
+      115
+      116
+      45
+      112
+      108
+      97
+      105
+      110
+      45
+      117
+      115
+      61
+      32
+      112
+      108
+      97
+      105
+      110
+      45
+      100
+      114
+      111
+      112
+      115
+      61
+      32
+      116
+      105
+      109
+      101
+      100
+      45
+      112
+      108
+      97
+      105
+      110
+      45
+      114
+      101
+      97
+      100
+      115
+      61
+    ]
+  )
+
+// "lsc: io direct slow-writes=" (27 bytes) and " slowest-us=" (12).
+fn directLogWords() -> Addr:
+  rt.table(
+    uint8,
+    [
+      108
+      115
+      99
+      58
+      32
+      105
+      111
+      32
+      100
+      105
+      114
+      101
+      99
+      116
+      32
+      115
+      108
+      111
+      119
+      45
+      119
+      114
+      105
+      116
+      101
+      115
+      61
+      32
+      115
+      108
+      111
+      119
+      101
+      115
+      116
+      45
+      117
+      115
+      61
+    ]
+  )
+
+// `n` bytes of `text` copied to `line` at `at`; the place after them.
+fn putText(line: Addr, at: int, text: Addr, n: int) -> int:
+  rt.copy(line.offset(at), text, n.to(uint64, wrap))
+  at.add(n, wrap)
+
+// `n`, 0 or more, in decimal at `line`'s `at`; the place after it.
+fn putDecimal(line: Addr, at: int, n: int) -> int:
+  digits = rt.scratch(uint64, 3)
+  let i = 24
+  let rest = n
+  if rest < 0: now rest = 0
+  while true:
+    now i = i.sub(1, wrap)
+    digits.offset(i).store(uint8, (rest % 10).to(uint8, wrap).add(48, wrap))
+    now rest = rest / 10
+    if rest == 0 or i == 0: break
+  putText(line, at, digits.offset(i), 24.sub(i, wrap))
+
+@target("macos-arm64")
+fn directOn() -> bool:
+  false
+
+// Whether the NUL-terminated `value` is the NUL-terminated `text`.
+fn sameDirectText(value: Addr, text: Addr) -> bool:
+  let at = 0
+  while value.offset(at).load(uint8) == text.offset(at).load(uint8):
+    if value.offset(at).load(uint8) == 0: return true
+    now at = at.add(1, wrap)
+  false
+
+// "LSC_IO_DIRECT" and a 0 byte.
+fn directName() -> Addr:
+  rt.table(uint8, [76, 83, 67, 95, 73, 79, 95, 68, 73, 82, 69, 67, 84, 0])
+
+// "off" and a 0 byte.
+fn directOff() -> Addr:
+  rt.table(uint8, [111, 102, 102, 0])
+
+// "on" and a 0 byte.
+fn directOnText() -> Addr:
+  rt.table(uint8, [111, 110, 0])
+
+// "lsc: LSC_IO_DIRECT is not on or off; direct calls stay on" and a line
+// feed, 58 bytes.
+fn directRefused() -> Addr:
+  rt.table(
+    uint8,
+    [
+      108
+      115
+      99
+      58
+      32
+      76
+      83
+      67
+      95
+      73
+      79
+      95
+      68
+      73
+      82
+      69
+      67
+      84
+      32
+      105
+      115
+      32
+      110
+      111
+      116
+      32
+      111
+      110
+      32
+      111
+      114
+      32
+      111
+      102
+      102
+      59
+      32
+      100
+      105
+      114
+      101
+      99
+      116
+      32
+      99
+      97
+      108
+      108
+      115
+      32
+      115
+      116
+      97
+      121
+      32
+      111
+      110
+      10
+    ]
+  )
+
+// "lsc: LSC_IO_DIRECT_WRITE is not on or off; small writes stay direct"
+// and a line feed, 68 bytes.
+fn plainRefused() -> Addr:
+  rt.table(
+    uint8,
+    [
+      108
+      115
+      99
+      58
+      32
+      76
+      83
+      67
+      95
+      73
+      79
+      95
+      68
+      73
+      82
+      69
+      67
+      84
+      95
+      87
+      82
+      73
+      84
+      69
+      32
+      105
+      115
+      32
+      110
+      111
+      116
+      32
+      111
+      110
+      32
+      111
+      114
+      32
+      111
+      102
+      102
+      59
+      32
+      115
+      109
+      97
+      108
+      108
+      32
+      119
+      114
+      105
+      116
+      101
+      115
+      32
+      115
+      116
+      97
+      121
+      32
+      100
+      105
+      114
+      101
+      99
+      116
+      10
+    ]
+  )
+
+@export("lsc_file_read_at")
+fn fileReadAt(slot: Addr, handle: Addr, offset: int, n: int):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, closed())
+  if offset < 0 or n < 0:
+    leave(data)
+    return failed(slot, negative())
+  // No byte lies at or past the largest offset, and Linux refuses a read
+  // whose range ends past it: such a read stops there, as at the end.
+  let count = n
+  if count > maxOffset().sub(offset, saturate): now count = maxOffset().sub(offset, saturate)
+  packet = rt.frame(int, 5)
+  packet.store(int, data.load(int))
+  let buffer = rt.null()
+  let size = 0
+  let total = 0
+  while total < count:
+    if total == size:
+      if size >= bytesMax():
+        leave(data)
+        if not buffer.isNull(): rt.release(buffer)
+        return failed(slot, outOfBudget())
+      let grow = if size == 0: firstChunk() else: size
+      if grow > count.sub(total, saturate): now grow = count.sub(total, saturate)
+      if grow > bytesMax().sub(size, saturate): now grow = bytesMax().sub(size, saturate)
+      next = rt.tryAlloc(size.add(grow, saturate).to(uint64, saturate), rt.null())
+      if next.isNull():
+        leave(data)
+        if not buffer.isNull(): rt.release(buffer)
+        return failed(slot, outOfBudget())
+      if total > 0: rt.copy(rt.data(next), rt.data(buffer), uint64(total))
+      if not buffer.isNull(): rt.release(buffer)
+      now buffer = next
+      now size = size.add(grow, saturate)
+    want = size.sub(total, saturate)
+    packet.offset(8).store(Addr, rt.data(buffer).offset(total))
+    packet.offset(16).store(int, want)
+    packet.offset(24).store(int, offset.add(total, saturate))
+    readChunk(data, packet)
+    r = packet.offset(32).load(int)
+    if r < 0:
+      leave(data)
+      rt.release(buffer)
+      return failed(slot, errorCode(r))
+    now total = total.add(r, saturate)
+    // readWork reads on after a short read, so fewer is the end.
+    if r < want:
+      break
+  leave(data)
+  if not buffer.isNull(): rt.setLength(buffer, uint64(total))
+  done(slot)
+  slot.offset(24).store(Addr, buffer)
+  slot.offset(32).store(int, total)
+
+@export("lsc_file_write_at")
+fn fileWriteAt(slot: Addr, handle: Addr, offset: int, bytes: Addr):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, closed())
+  code = writeAt(data, offset, bytes)
+  leave(data)
+  if code != 0: return failed(slot, code)
+  done(slot)
+
+fn writeAt(data: Addr, offset: int, bytes: Addr) -> int:
+  if offset < 0: return negative()
+  if data.offset(8).load(int) == 0: return readOnly()
+  word = bytes.offset(8).load(int)
+  n = textLength(word)
+  if n == 0: return 0
+  if offset > maxOffset().sub(n, saturate): return ioFailed()
+  packet = rt.frame(int, 5)
+  packet.store(int, data.load(int))
+  packet.offset(8).store(Addr, textData(bytes.load(Addr), word))
+  packet.offset(16).store(int, n)
+  packet.offset(24).store(int, offset)
+  writeChunk(data, packet)
+  r = packet.offset(32).load(int)
+  if r < 0: return errorCode(r)
+  0
+
+// fsync, or with `full` (the packet's word at 16) a full sync: the
+// descriptor at 0, and 0 or a negated error number at 8.
+fn syncWork(packet: Addr):
+  fd = packet.load(int).to(int32, wrap)
+  full = packet.offset(16).load(int) != 0
+  let r = if full: fullSync(fd) else: systemFsync(fd)
+  while r == errorInterrupted():
+    now r = if full: fullSync(fd) else: systemFsync(fd)
+  packet.offset(8).store(int, r)
+
+// `full:` makes no difference on Linux.
+@target("linux-x86_64")
+fn fullSync(fd: int32) -> int:
+  systemFsync(fd)
+
+@target("linux-arm64")
+fn fullSync(fd: int32) -> int:
+  systemFsync(fd)
+
+// On macOS, fcntl's F_FULLFSYNC (51), and fsync if that fails, as SQLite's
+// unixSync does: some file systems refuse F_FULLFSYNC.
+@target("macos-arm64")
+fn fullSync(fd: int32) -> int:
+  r = systemFcntl(fd, 51, 0)
+  if r >= 0: return 0
+  systemFsync(fd)
+
+@export("lsc_file_sync")
+fn fileSync(slot: Addr, handle: Addr, full: int):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, closed())
+  packet = rt.frame(int, 3)
+  packet.store(int, data.load(int))
+  packet.offset(16).store(int, full)
+  systemCall(rt.function(syncWork), packet)
+  r = packet.offset(8).load(int)
+  leave(data)
+  if r < 0: return failed(slot, errorCode(r))
+  done(slot)
+
+fn truncateWork(packet: Addr):
+  fd = packet.load(int).to(int32, wrap)
+  size = packet.offset(8).load(int)
+  let r = systemFtruncate(fd, size)
+  while r == errorInterrupted():
+    now r = systemFtruncate(fd, size)
+  packet.offset(16).store(int, r)
+
+@export("lsc_file_truncate")
+fn fileTruncate(slot: Addr, handle: Addr, size: int):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, closed())
+  if size < 0:
+    leave(data)
+    return failed(slot, negative())
+  if data.offset(8).load(int) == 0:
+    leave(data)
+    return failed(slot, readOnly())
+  packet = rt.frame(int, 3)
+  packet.store(int, data.load(int))
+  packet.offset(8).store(int, size)
+  systemCall(rt.function(truncateWork), packet)
+  r = packet.offset(16).load(int)
+  leave(data)
+  if r < 0: return failed(slot, errorCode(r))
+  done(slot)
+
+// `statusWork` on the task's worker where direct calls are on: fstat of
+// an open descriptor never waits on the disk (SQLite's shared commits
+// made about 9 a commit, each a hand-off).
+fn statusOn(packet: Addr):
+  callOn(directOn(), rt.function(statusWork), packet)
+
+// fstat into the 144-byte `struct stat` after the packet's first two
+// words: the descriptor, then the answer.
+fn statusWork(packet: Addr):
+  packet.offset(8).store(int, systemFstat(packet.load(int).to(int32, wrap), packet.offset(16)))
+
+@export("lsc_file_size")
+fn fileSize(slot: Addr, handle: Addr):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, closed())
+  packet = rt.frame(int, 20)
+  packet.store(int, data.load(int))
+  statusOn(packet)
+  r = packet.offset(8).load(int)
+  size = packet.offset(16 + sizeAt()).load(int)
+  leave(data)
+  if r < 0: return failed(slot, errorCode(r))
+  done(slot)
+  slot.offset(16).store(int, size)
+
+// `f.linked()`: whether the file still has a name, `st_nlink` above 0, as
+// SQLite's unix VFS checks a file it keeps open (`verifyDbFile`), 1 or 0.
+@export("lsc_file_linked")
+fn fileLinked(slot: Addr, handle: Addr):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, closed())
+  packet = rt.frame(int, 20)
+  packet.store(int, data.load(int))
+  statusOn(packet)
+  r = packet.offset(8).load(int)
+  links = linksOf(packet.offset(16))
+  leave(data)
+  if r < 0: return failed(slot, errorCode(r))
+  done(slot)
+  slot.offset(16).store(int, if links > 0: 1 else: 0)
+
+// The checks `lock` and `unlock` share: 0, or a failure's code. (Node
+// refuses both at compile time.)
+fn rangeCode(start: int, length: int) -> int:
+  if start < 0 or length < 0: return negative()
+  if length == 0: return lockLength()
+  if start > maxOffset().sub(length.sub(1, saturate), saturate): return lockRange()
+  0
+
+// The ranges this process holds locked on each file, through any handle
+// ("Native", item 5.4.3): POSIX keeps one set of locks per process and
+// file, so a handle's F_UNLCK can drop a range that another handle took.
+// The io table's count for the file is 1 while this set is not empty. A
+// file's entry, 40 bytes: 0 the next entry, 8 the device, 16 the inode, 24
+// the first range, 32 its own buffer. A range, 32 bytes: 0 the next, 8
+// its first byte, 16 the byte after its last, 24 its own buffer. A file's
+// ranges are disjoint and never touch, and an entry exists only while it
+// has one. The kinds of lock are POSIX's to keep; this set is the bytes
+// locked at all. The guard is held over each F_SETLK, which never waits,
+// so a count and its file's locks change together.
+fn rangeGuard() -> Addr:
+  rt.global(int32, 1, "lsc.files.range_guard")
+
+fn lockedFiles() -> Addr:
+  rt.global(Addr, 1, "lsc.files.locked")
+
+// The entry for `device` and `inode`, or null. Under the guard.
+fn rangesOf(device: uint64, inode: uint64) -> Addr:
+  let at = lockedFiles().load(Addr)
+  while not at.isNull():
+    if at.offset(8).load(uint64) == device and at.offset(16).load(uint64) == inode: return at
+    now at = at.load(Addr)
+  rt.null()
+
+// A buffer of `size` bytes for an entry or a range: its data, with the
+// buffer itself at `own`, or null when no memory is left.
+fn newNode(size: uint64, own: int) -> Addr:
+  buffer = rt.tryAlloc(size, rt.null())
+  if buffer.isNull(): return rt.null()
+  node = rt.data(buffer)
+  node.offset(own).store(Addr, buffer)
+  node
+
+// Unlinks `node` from the list whose first link is at `head`, and frees
+// it; `own` is where its buffer is.
+fn dropNode(head: Addr, node: Addr, own: int):
+  let link = head
+  while not link.load(Addr).same(node):
+    now link = link.load(Addr)
+  link.store(Addr, node.load(Addr))
+  rt.release(node.offset(own).load(Addr))
+
+// Adds [start, end) to `entry`'s ranges, with `spare` (a range, not yet
+// linked) for it: true if the spare was used. Ranges it overlaps or
+// touches merge into one, so that each range stays apart.
+fn addRange(entry: Addr, start: int, end: int, spare: Addr) -> bool:
+  head = entry.offset(24)
+  let s = start
+  let e = end
+  let merged = true
+  while merged:
+    now merged = false
+    let at = head.load(Addr)
+    while not at.isNull():
+      next = at.load(Addr)
+      a = at.offset(8).load(int)
+      b = at.offset(16).load(int)
+      if a <= s and e <= b: return false
+      if a <= e and s <= b:
+        now s = s.min(a)
+        now e = e.max(b)
+        dropNode(head, at, 24)
+        now merged = true
+      now at = next
+  spare.offset(8).store(int, s)
+  spare.offset(16).store(int, e)
+  spare.store(Addr, head.load(Addr))
+  head.store(Addr, spare)
+  true
+
+// Takes [start, end) out of `entry`'s ranges, with `spare` for the part
+// after it of a range it splits: true if the spare was used. Since the
+// ranges are apart, at most one splits.
+fn removeRange(entry: Addr, start: int, end: int, spare: Addr) -> bool:
+  head = entry.offset(24)
+  let used = false
+  let at = head.load(Addr)
+  while not at.isNull():
+    next = at.load(Addr)
+    a = at.offset(8).load(int)
+    b = at.offset(16).load(int)
+    if a < end and start < b:
+      if start <= a and b <= end:
+        dropNode(head, at, 24)
+      elif a < start and end < b:
+        at.offset(16).store(int, start)
+        spare.offset(8).store(int, end)
+        spare.offset(16).store(int, b)
+        spare.store(Addr, head.load(Addr))
+        head.store(Addr, spare)
+        now used = true
+      elif a < start:
+        at.offset(16).store(int, start)
+      else:
+        at.offset(8).store(int, end)
+    now at = next
+  used
+
+// F_SETLK, retried on EINTR, with the `struct flock` at `lock`.
+fn setLockCall(fd: int32, lock: Addr) -> int:
+  let r = systemFcntl(fd, setLockCommand(), lock.word().to(int, wrap))
+  while r == errorInterrupted():
+    now r = systemFcntl(fd, setLockCommand(), lock.word().to(int, wrap))
+  r
+
+// The packet: the descriptor at 0, the `struct flock` from 16, the kind at
+// 48, the range's first byte at 56 and the byte after it at 64, the device
+// at 72 and the inode at 80; F_SETLK's answer, or a negated error number,
+// at 8. Under the guard, the io table counts the process's first lock on
+// the file before its F_SETLK, and drops the count after the F_UNLCK that
+// leaves none, or after that first F_SETLK fails. The nodes it may need
+// are made before, so a lock taken is always recorded.
+fn lockWork(packet: Addr):
+  lockRun(packet, false)
+
+// `lockWork` on the task's worker (`setLock`), which never waits: the
+// range guard and, where the call changes the file's count, the lock
+// table's guard are only tried, and a count that would close a descriptor
+// held back for the locks is left to an I/O thread, as a close is. 1 goes
+// at the packet's 88 where it did nothing for that, and the caller hands
+// it to an I/O thread.
+fn lockDirectWork(packet: Addr):
+  lockRun(packet, true)
+
+// The lock or unlock of `lockWork`, on the worker where `direct`.
+fn lockRun(packet: Addr, direct: bool):
+  fd = packet.load(int).to(int32, wrap)
+  lock = packet.offset(16)
+  unlocking = packet.offset(48).load(int) == unlockKind()
+  start = packet.offset(56).load(int)
+  end = packet.offset(64).load(int)
+  device = packet.offset(72).load(uint64)
+  inode = packet.offset(80).load(uint64)
+  let fresh = newNode(40, 32)
+  spare = newNode(32, 24)
+  if fresh.isNull() or spare.isNull():
+    if not fresh.isNull(): rt.release(fresh.offset(32).load(Addr))
+    if not spare.isNull(): rt.release(spare.offset(24).load(Addr))
+    return packet.offset(8).store(int, errorNoMemory())
+  let spare_used = false
+  if direct and not rangeGuard().compareSwap(int32, 0, 1, acquire):
+    return lockBusy(packet, fresh, spare)
+  if not direct: spinLock(rangeGuard())
+  let entry = rangesOf(device, inode)
+  // Where the call changes the count (a first lock on the file, or an
+  // unlock of every range left), the lock table's guard, held to the end.
+  let counting = false
+  if direct and (if unlocking: coveredBy(entry, start, end) else: entry.isNull()):
+    if ioLockCountTry(device, inode, if unlocking: -1 else: 1) != 1:
+      spinUnlock(rangeGuard())
+      return lockBusy(packet, fresh, spare)
+    now counting = true
+  let r = 0
+  if unlocking:
+    now r = setLockCall(fd, lock)
+    if r >= 0 and not entry.isNull():
+      now spare_used = removeRange(entry, start, end, spare)
+      if entry.offset(24).load(Addr).isNull():
+        dropNode(lockedFiles(), entry, 32)
+        countBy(counting, device, inode, -1)
+  elif entry.isNull() and countBy(counting, device, inode, 1) < 0:
+    now r = errorNoMemory()
+  else:
+    now r = setLockCall(fd, lock)
+    if r >= 0:
+      if entry.isNull():
+        fresh.offset(8).store(uint64, device)
+        fresh.offset(16).store(uint64, inode)
+        fresh.offset(24).store(Addr, rt.null())
+        fresh.store(Addr, lockedFiles().load(Addr))
+        lockedFiles().store(Addr, fresh)
+        now entry = fresh
+        now fresh = rt.null()
+      now spare_used = addRange(entry, start, end, spare)
+    elif entry.isNull():
+      countBy(counting, device, inode, -1)
+  if counting: ioLockCountDone()
+  spinUnlock(rangeGuard())
+  if not fresh.isNull(): rt.release(fresh.offset(32).load(Addr))
+  if not spare_used: rt.release(spare.offset(24).load(Addr))
+  packet.offset(8).store(int, r)
+  packet.offset(88).store(int, 0)
+
+// A worker's lock that found a guard busy, or a count that could close: the
+// nodes let go, and 1 at 88 for the caller to hand it to an I/O thread.
+fn lockBusy(packet: Addr, fresh: Addr, spare: Addr):
+  if not fresh.isNull(): rt.release(fresh.offset(32).load(Addr))
+  if not spare.isNull(): rt.release(spare.offset(24).load(Addr))
+  packet.offset(88).store(int, 1)
+
+// The count's change by `delta`, under the lock table's guard where
+// `counting` (`lockRun`), else taking it.
+fn countBy(counting: bool, device: uint64, inode: uint64, delta: int) -> int:
+  if counting: ioLockCountHeld(device, inode, delta) else: countLocks(device, inode, delta)
+
+// Whether the file's entry `entry` (null for none) has ranges, each of
+// them inside `start` to `end`, so an unlock of those drops the entry.
+fn coveredBy(entry: Addr, start: int, end: int) -> bool:
+  if entry.isNull(): return false
+  let at = entry.offset(24).load(Addr)
+  if at.isNull(): return false
+  while not at.isNull():
+    if at.offset(8).load(int) < start or at.offset(16).load(int) > end: return false
+    now at = at.load(Addr)
+  true
+
+// A lock of `kind` (readLock, writeLock or unlockKind) on `length` bytes
+// from `start`: the answer, or a negated error number.
+fn setLock(data: Addr, kind: int, start: int, length: int) -> int:
+  packet = rt.frame(int, 12)
+  packet.store(int, data.load(int))
+  fillLock(packet.offset(16), kind, start, length)
+  packet.offset(48).store(int, kind)
+  packet.offset(56).store(int, start)
+  packet.offset(64).store(int, start.add(length, saturate))
+  packet.offset(72).store(uint64, data.offset(24).load(uint64))
+  packet.offset(80).store(uint64, data.offset(32).load(uint64))
+  packet.offset(88).store(int, 0)
+  if directOn():
+    workerCall(rt.function(lockDirectWork), packet)
+    if packet.offset(88).load(int) == 0: return packet.offset(8).load(int)
+  systemCall(rt.function(lockWork), packet)
+  packet.offset(8).load(int)
+
+// Linux: F_SETLK 6; F_RDLCK 0, F_WRLCK 1, F_UNLCK 2; a `struct flock` of
+// `l_type` (2 bytes) at 0, `l_whence` at 2, `l_start` at 8, `l_len` at 16
+// and `l_pid` at 24, the same on x86_64 and arm64.
+@target("linux-x86_64")
+fn setLockCommand() -> int32:
+  6
+
+@target("linux-arm64")
+fn setLockCommand() -> int32:
+  6
+
+@target("linux-x86_64")
+fn readLock() -> int:
+  0
+
+@target("linux-arm64")
+fn readLock() -> int:
+  0
+
+@target("linux-x86_64")
+fn writeLock() -> int:
+  1
+
+@target("linux-arm64")
+fn writeLock() -> int:
+  1
+
+@target("linux-x86_64")
+fn fillLock(lock: Addr, kind: int, start: int, length: int):
+  lock.store(int16, kind.to(int16, wrap))
+  lock.offset(2).store(int16, 0)
+  lock.offset(8).store(int, start)
+  lock.offset(16).store(int, length)
+
+@target("linux-arm64")
+fn fillLock(lock: Addr, kind: int, start: int, length: int):
+  lock.store(int16, kind.to(int16, wrap))
+  lock.offset(2).store(int16, 0)
+  lock.offset(8).store(int, start)
+  lock.offset(16).store(int, length)
+
+// macOS (sys/fcntl.h): F_SETLK 8; F_RDLCK 1, F_UNLCK 2, F_WRLCK 3; a
+// `struct flock` of `l_start` at 0, `l_len` at 8, `l_pid` (4 bytes) at
+// 16, `l_type` (2 bytes) at 20 and `l_whence` at 22.
+@target("macos-arm64")
+fn setLockCommand() -> int32:
+  8
+
+@target("macos-arm64")
+fn readLock() -> int:
+  1
+
+@target("macos-arm64")
+fn writeLock() -> int:
+  3
+
+@target("macos-arm64")
+fn fillLock(lock: Addr, kind: int, start: int, length: int):
+  lock.store(int, start)
+  lock.offset(8).store(int, length)
+  lock.offset(16).store(int32, 0)
+  lock.offset(20).store(int16, kind.to(int16, wrap))
+  lock.offset(22).store(int16, 0)
+
+// F_UNLCK, 2 on both.
+fn unlockKind() -> int:
+  2
+
+@export("lsc_file_lock")
+fn fileLock(slot: Addr, handle: Addr, start: int, length: int, shared: int):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, closed())
+  let code = rangeCode(start, length)
+  if code == 0 and shared == 0 and data.offset(8).load(int) == 0: now code = readOnly()
+  if code != 0:
+    leave(data)
+    return failed(slot, code)
+  r = setLock(data, if shared == 0: writeLock() else: readLock(), start, length)
+  leave(data)
+  if r == errorAgain() or r == errorAccess():
+    done(slot)
+    return slot.offset(16).store(int, 0)
+  if r < 0: return failed(slot, errorCode(r))
+  done(slot)
+  slot.offset(16).store(int, 1)
+
+@export("lsc_file_unlock")
+fn fileUnlock(slot: Addr, handle: Addr, start: int, length: int):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, closed())
+  code = rangeCode(start, length)
+  if code != 0:
+    leave(data)
+    return failed(slot, code)
+  r = setLock(data, unlockKind(), start, length)
+  leave(data)
+  if r < 0: return failed(slot, errorCode(r))
+  done(slot)
+
+// flock(2)'s operations, the same on Linux and macOS: LOCK_SH 1, LOCK_EX
+// 2, LOCK_NB 4 and LOCK_UN 8. A lock always takes LOCK_NB, so it never
+// waits.
+fn flockShared() -> int32:
+  5
+
+fn flockExclusive() -> int32:
+  6
+
+fn flockUnlock() -> int32:
+  8
+
+// flock(2) of the descriptor at the packet's 0 with the operation at 8:
+// 0 or a negated error number at 16. EINTR is retried: with LOCK_NB the
+// call never waits, so nothing can have changed when it is interrupted.
+fn flockWork(packet: Addr):
+  fd = packet.load(int).to(int32, wrap)
+  operation = packet.offset(8).load(int).to(int32, wrap)
+  let r = systemFlock(fd, operation)
+  while r == errorInterrupted():
+    now r = systemFlock(fd, operation)
+  packet.offset(16).store(int, r)
+
+// LOCK_UN on `fd`, on the thread the close already runs on; its answer
+// is dropped, as the close's own is.
+fn unflockCall(fd: int32):
+  let r = systemFlock(fd, flockUnlock())
+  while r == errorInterrupted():
+    now r = systemFlock(fd, flockUnlock())
+
+fn flockOn(data: Addr, operation: int32) -> int:
+  packet = rt.frame(int, 3)
+  packet.store(int, data.load(int))
+  packet.offset(8).store(int, int(operation))
+  // LOCK_NB: flock(2) never waits, so it runs on the worker as `setLock`'s
+  // F_SETLK does.
+  callOn(directOn(), rt.function(flockWork), packet)
+  packet.offset(16).load(int)
+
+// `f.flock(shared: b)`: 1 when flock(2) takes the lock, 0 when another
+// open file description holds one that conflicts (EWOULDBLOCK). An
+// exclusive lock needs a handle that writes, as `lock`'s does.
+@export("lsc_file_flock")
+fn fileFlock(slot: Addr, handle: Addr, shared: int):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, closed())
+  if shared == 0 and data.offset(8).load(int) == 0:
+    leave(data)
+    return failed(slot, readOnly())
+  r = flockOn(data, if shared == 0: flockExclusive() else: flockShared())
+  leave(data)
+  if r == errorAgain():
+    done(slot)
+    return slot.offset(16).store(int, 0)
+  if r < 0: return failed(slot, errorCode(r))
+  done(slot)
+  slot.offset(16).store(int, 1)
+
+// `f.unflock()`: LOCK_UN, which succeeds where the handle holds no flock.
+@export("lsc_file_unflock")
+fn fileUnflock(slot: Addr, handle: Addr):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, closed())
+  r = flockOn(data, flockUnlock())
+  leave(data)
+  if r < 0: return failed(slot, errorCode(r))
+  done(slot)
+
+// `now f.close()` as a statement: a second close does nothing, and the
+// close's own result is dropped, as at a handle's drop ("Closing").
+@export("lsc_file_close")
+fn fileClose(handle: Addr):
+  closeQuiet(rt.data(handle))
+
+// `now d.close()` as a statement, as `fileClose`.
+@export("lsc_dir_close")
+fn dirClose(handle: Addr):
+  closeQuiet(rt.data(handle))
+
+fn closeQuiet(data: Addr):
+  state = data.offset(16)
+  while true:
+    s = state.loadAcquire(uint64)
+    if s >= closedBit(): return
+    n = s.bitOr(closedBit())
+    if state.compareSwap(uint64, s, n):
+      if n == closedBit(): release(data)
+      return
+
+// A waited close sets this beside the closed bit, so the last running
+// operation's `leave` does not release the descriptor: the close waits
+// for it (`closeWaited`) and makes the close itself, to give its result.
+fn closerBit() -> uint64:
+  4611686018427387904
+
+// The count of running operations in a handle's state, below both bits.
+fn runningOf(s: uint64) -> uint64:
+  s.bitAnd(4611686018427387903)
+
+// `closed <= now f.close()`: the close's own result ("Closing"). The
+// first close of the handle marks it closed, so no operation starts
+// after it, waits for those running to end, then makes the one close(2)
+// and gives its error: EIO and EINTR as `UncertainError`, never retried
+// (the descriptor is gone on Linux and macOS); a close the lock table
+// holds back as its own error. A second close gives null; the first one's
+// result was its caller's.
+@export("lsc_file_close_result")
+fn fileCloseResult(slot: Addr, handle: Addr):
+  closeWaited(slot, rt.data(handle))
+
+@export("lsc_dir_close_result")
+fn dirCloseResult(slot: Addr, handle: Addr):
+  closeWaited(slot, rt.data(handle))
+
+fn closeWaited(slot: Addr, data: Addr):
+  state = data.offset(16)
+  while true:
+    s = state.loadAcquire(uint64)
+    if s >= closedBit():
+      done(slot)
+      return
+    if state.compareSwap(uint64, s, s.bitOr(closedBit()).bitOr(closerBit())): break
+  while runningOf(state.loadAcquire(uint64)) != 0:
+    taskYield()
+  packet = rt.frame(int, 5)
+  packet.store(int, data.load(int))
+  packet.offset(16).store(uint64, data.offset(24).load(uint64))
+  packet.offset(24).store(uint64, data.offset(32).load(uint64))
+  packet.offset(32).store(int, 0)
+  // A waited close of a handle that does not write runs where `release`
+  // runs its close: on the task's worker, unless the lock table's guard
+  // is taken (`tryCloseResultWork`).
+  let handed = data.offset(8).load(int) != 0
+  if not handed:
+    workerCall(rt.function(tryCloseResultWork), packet)
+    now handed = packet.offset(32).load(int) != 0
+  if handed: systemCall(rt.function(closeResultWork), packet)
+  r = packet.offset(8).load(int)
+  if r == 0: return done(slot)
+  failed(slot, closeCode(r))
+
+// The packet: the descriptor at 0, the device at 16 and the inode at 24;
+// the close's result at 8: 0, a negated error number, or 1 where the lock
+// table held it back.
+fn closeResultWork(packet: Addr):
+  fd = packet.load(int).to(int32, wrap)
+  // The handle's flock goes first, as in `closeWork` ("Whole-file locks").
+  unflockCall(fd)
+  closed = ioCloseResult(fd, packet.offset(16).load(uint64), packet.offset(24).load(uint64))
+  packet.offset(8).store(int, closed)
+
+// `closeResultWork` on the task's worker, which never spins on the lock
+// table's guard, as `tryCloseWork`: 1 at 32 where it was taken.
+fn tryCloseResultWork(packet: Addr):
+  fd = packet.load(int).to(int32, wrap)
+  unflockCall(fd)
+  closed = ioTryCloseResult(fd, packet.offset(16).load(uint64), packet.offset(24).load(uint64))
+  if closed == busyGuard():
+    packet.offset(32).store(int, 1)
+    return
+  packet.offset(8).store(int, closed)
+
+// A waited close's failure: `closeResultWork`'s answer `r`.
+fn closeCode(r: int) -> int:
+  if r == 1: return lockHeld()
+  if r == -5: return uncertainIo()
+  if r == errorInterrupted(): return uncertainInterrupted()
+  if r == -28: return noSpace()
+  if r == errorQuota(): return overQuota()
+  errorCode(r)
+
+// `f.info()`: fstat of the held descriptor, never of a path, as one
+// `FileInfo` ("Held identity").
+@export("lsc_file_info")
+fn fileInfo(slot: Addr, handle: Addr, info: Addr):
+  heldInfo(slot, rt.data(handle), info, closed())
+
+// fstat of `data`'s descriptor into the `FileInfo` at `info`; `gone` is
+// the failure once the handle is closed.
+fn heldInfo(slot: Addr, data: Addr, info: Addr, gone: int):
+  if not enter(data): return failed(slot, gone)
+  packet = rt.frame(int, 20)
+  packet.store(int, data.load(int))
+  statusOn(packet)
+  r = packet.offset(8).load(int)
+  leave(data)
+  if r < 0: return failed(slot, errorCode(r))
+  fillInfo(info, packet.offset(16))
+  done(slot)
+
+// The open flags beside O_RDWR, which is 2 everywhere. Linux: O_CREAT 64,
+// O_NONBLOCK 2048 and O_CLOEXEC 524288 on x86_64 and arm64 alike;
+// O_NOFOLLOW and O_DIRECTORY differ. macOS (sys/fcntl.h): O_NONBLOCK 4,
+// O_NOFOLLOW 0x100, O_CREAT 0x200, O_DIRECTORY 0x100000 and O_CLOEXEC
+// 0x1000000.
+@target("linux-x86_64")
+fn createFlag() -> int in 64..512:
+  64
+
+@target("linux-arm64")
+fn createFlag() -> int in 64..512:
+  64
+
+@target("macos-arm64")
+fn createFlag() -> int in 64..512:
+  512
+
+@target("linux-x86_64")
+fn nonBlockFlag() -> int in 4..2048:
+  2048
+
+@target("linux-arm64")
+fn nonBlockFlag() -> int in 4..2048:
+  2048
+
+@target("macos-arm64")
+fn nonBlockFlag() -> int in 4..2048:
+  4
+
+@target("linux-x86_64")
+fn closeOnExecFlag() -> int in 524288..16777216:
+  524288
+
+@target("linux-arm64")
+fn closeOnExecFlag() -> int in 524288..16777216:
+  524288
+
+@target("macos-arm64")
+fn closeOnExecFlag() -> int in 524288..16777216:
+  16777216
+
+@target("linux-x86_64")
+fn noFollowFlag() -> int in 256..131072:
+  131072
+
+@target("linux-arm64")
+fn noFollowFlag() -> int in 256..131072:
+  32768
+
+@target("macos-arm64")
+fn noFollowFlag() -> int in 256..131072:
+  256
+
+@target("linux-x86_64")
+fn directoryFlag() -> int in 16384..1048576:
+  65536
+
+@target("linux-arm64")
+fn directoryFlag() -> int in 16384..1048576:
+  16384
+
+@target("macos-arm64")
+fn directoryFlag() -> int in 16384..1048576:
+  1048576
+
+// O_PATH, 0x200000 on both Linux targets, for the walk's directories, so
+// that a directory that may be searched and not read is walked, as open(2)
+// walks it. macOS has no O_PATH; its O_EXEC (0x40000000), which with
+// O_DIRECTORY is O_SEARCH (macOS 13 and later), opens a directory for
+// search only, which is what the walk needs.
+@target("linux-x86_64")
+fn pathFlag() -> int in 0..1073741824:
+  2097152
+
+@target("linux-arm64")
+fn pathFlag() -> int in 0..1073741824:
+  2097152
+
+@target("macos-arm64")
+fn pathFlag() -> int in 0..1073741824:
+  1073741824
+
+// AT_FDCWD: openat's working directory.
+@target("linux-x86_64")
+fn workingDirectory() -> int in -100..-2:
+  -100
+
+@target("linux-arm64")
+fn workingDirectory() -> int in -100..-2:
+  -100
+
+@target("macos-arm64")
+fn workingDirectory() -> int in -100..-2:
+  -2
+
+// The kernel's `struct stat`. Linux: `st_dev` (8 bytes) at 0, `st_ino` at
+// 8, `st_mode` at 24 on x86_64 and 16 on arm64, `st_size` at 48. macOS's
+// 64-bit-inode `struct stat` (fstat64): `st_dev` (4 bytes) at 0,
+// `st_mode` (2 bytes) at 4, `st_ino` at 8, `st_size` at 96. A mode read
+// as 4 bytes keeps its type bits on both, as they are the low 16.
+@target("linux-x86_64")
+fn modeAt() -> int in 4..24:
+  24
+
+@target("linux-arm64")
+fn modeAt() -> int in 4..24:
+  16
+
+@target("macos-arm64")
+fn modeAt() -> int in 4..24:
+  4
+
+@target("linux-x86_64")
+fn sizeAt() -> int in 48..96:
+  48
+
+@target("linux-arm64")
+fn sizeAt() -> int in 48..96:
+  48
+
+@target("macos-arm64")
+fn sizeAt() -> int in 48..96:
+  96
+
+@target("linux-x86_64")
+fn deviceOf(status: Addr) -> uint64:
+  status.load(uint64)
+
+@target("linux-arm64")
+fn deviceOf(status: Addr) -> uint64:
+  status.load(uint64)
+
+@target("macos-arm64")
+fn deviceOf(status: Addr) -> uint64:
+  uint64(status.load(uint32))
+
+// `st_ino`, at 8 on all three.
+fn inodeOf(status: Addr) -> uint64:
+  status.offset(8).load(uint64)
+
+// `st_nlink`: 8 bytes at 16 on x86_64 Linux, 4 bytes at 20 on arm64 Linux
+// (asm-generic/stat.h), and 2 bytes at 6 on macOS.
+@target("linux-x86_64")
+fn linksOf(status: Addr) -> uint64:
+  status.offset(16).load(uint64)
+
+@target("linux-arm64")
+fn linksOf(status: Addr) -> uint64:
+  uint64(status.offset(20).load(uint32))
+
+@target("macos-arm64")
+fn linksOf(status: Addr) -> uint64:
+  uint64(status.offset(6).load(uint16))
+
+// The path as a C string in a new buffer, or null: an empty path, one of
+// 4096 bytes or more, or one with a zero byte in it opens nothing, so it
+// is `I/O failed`, as node's `$fsPathOk` refuses it.
+fn cString(path: Addr) -> Addr:
+  word = path.offset(8).load(int)
+  n = textLength(word)
+  if n == 0 or n >= 4096: return rt.null()
+  name = taskMust(rt.alloc(n.add(1, saturate).to(uint64, saturate), rt.null()))
+  at = rt.data(name)
+  from = textData(path.load(Addr), word)
+  let i = 0
+  while i < n:
+    byte = from.offset(i).load(uint8)
+    if byte == 0:
+      rt.release(name)
+      return rt.null()
+    at.offset(i).store(uint8, byte)
+    now i = i.add(1, saturate)
+  at.offset(n).store(uint8, 0)
+  name
+
+// The length of the NUL-terminated text at `at`.
+fn cLength(at: Addr) -> int:
+  let n = 0
+  while at.offset(n).load(uint8) != 0:
+    now n = n.add(1, saturate)
+  n
+
+// Whether the NUL-terminated texts at `a` and `b` are the same.
+fn sameText(a: Addr, b: Addr) -> bool:
+  let n = 0
+  while true:
+    byte = a.offset(n).load(uint8)
+    if byte != b.offset(n).load(uint8): return false
+    if byte == 0: return true
+    now n = n.add(1, saturate)
+  false
+
+// A walk's block, 56 bytes inside a packet: the path's sequence at 0,
+// `fs.read`'s capability at 8 and `fs.write`'s at 16, either of them null,
+// at 24 whether the last name is followed, at 32 whether the open
+// creates; then what the walk gives: at 40 a failure's code when it
+// refuses the path, and at 48 the offset of the last name in the checked
+// path.
+fn refuse(walk: Addr, code: int) -> int:
+  walk.offset(40).store(int, code)
+  -1
+
+// The failure of a path that the check could not resolve: `not
+// found`, as with no narrowing, when it fails inside each narrowing of the
+// walk's capabilities, as a missing file does (runtime/io.lsc,
+// `failsInside`); else the narrowing's refusal.
+fn missing(walk: Addr, path: Span) -> int:
+  read_cap = walk.offset(8).load(Addr)
+  write_cap = walk.offset(16).load(Addr)
+  if not read_cap.isNull() and not failsInside(read_cap, path): return sandboxed()
+  if not write_cap.isNull() and not failsInside(write_cap, path): return sandboxed()
+  notFound()
+
+// The failure of a narrowing's check (`lsc.io.authorized`) that gave
+// `kind`: 5, the narrowing's refusal, or a path that did not resolve.
+fn checkFailure(walk: Addr, path: Span, kind: int32) -> int:
+  if kind == 5: return sandboxed()
+  missing(walk, path)
+
+// A walk's failure: a directory gone since the check is `not found`, as on
+// node. A link where the check found a directory, or a directory that may
+// not be searched, is `permission denied`: the narrowing's refusal for the
+// link, the system's for the directory. ENOTDIR is `notDirectoryAt`'s.
+fn walkFailure(number: int) -> int:
+  if number == -2: return notFound()
+  if number == -20 or number == errorLoop(): return sandboxed()
+  if number == -13 or number == -1: return denied()
+  errorCode(number)
+
+// ENOTDIR from the walk's openat of `name` in `dir`: a link swapped in
+// since the check is `permission denied`. So is a directory there now:
+// the openat met a link or a file in its place, so the name was swapped
+// and swapped back since (fs_under_swap's syncDir, whose escaped answer is
+// `not a directory`). Anything else is a file where the path goes on,
+// which the check passes, since it resolves only the parent. That is `not
+// a directory`, which `fs.open` gives as `not found`, as each call does
+// without a narrowing and as node's walk tells them apart with lstat.
+// O_PATH | O_NOFOLLOW opens the name itself, link or not,
+// and fstat gives its type.
+@target("linux-x86_64", "linux-arm64")
+fn notDirectoryAt(dir: int32, name: Addr) -> int:
+  flags = (pathFlag() + noFollowFlag() + closeOnExecFlag()).to(int32, wrap)
+  fd = systemOpenat(dir, name, flags, 0)
+  if fd < 0: return sandboxed()
+  status = rt.scratch(uint64, 18)
+  r = systemFstat(fd.to(int32, wrap), status)
+  systemClose(fd.to(int32, wrap))
+  if r < 0 or swappedKind(status): return sandboxed()
+  notDirectory()
+
+// macOS has no O_PATH, and an open of the name could wait on a FIFO or
+// need its read bit, so fstatat with AT_SYMLINK_NOFOLLOW (0x20) reads the
+// name's own type, a link's too, as node's lstat does.
+@target("macos-arm64")
+fn notDirectoryAt(dir: int32, name: Addr) -> int:
+  status = rt.scratch(uint64, 18)
+  r = systemFstatat(dir, name, status, 32)
+  if r < 0 or swappedKind(status): return denied()
+  notDirectory()
+
+// `notDirectoryAt`'s: a link (S_IFLNK) or a directory (S_IFDIR) where the
+// walk's openat with O_DIRECTORY | O_NOFOLLOW gave ENOTDIR.
+fn swappedKind(status: Addr) -> bool:
+  kind = int(status.offset(modeAt()).load(uint32)).bitAnd(61440)
+  kind == 40960 or kind == 16384
+
+// Under a narrowing ("Opening", item 3.3; "Native", item 7), the check
+// and then the walk: the directory that holds the checked path's last
+// name, or -1 with the failure in the block. `checked` (4,096 bytes) gets
+// the checked path. Off the task's segment: on an I/O thread, or on the
+// task's worker for a reading open (`callOn`).
+//
+// The check is the io unit's, as node's is: the path's parent is resolved
+// and its last name kept (`lsc.io.authorized`), and that path must lie
+// under each narrowing of each capability. When the last name is
+// followed, the path is resolved whole first (`lsc.io.resolve_checked`,
+// counting the links the check followed), or, for a
+// create of a missing file, its parent; the real path is the one checked.
+// A path that cannot be resolved is `permission denied`, of kind sandbox,
+// unless it is missing (ENOENT or ENOTDIR) and fails inside each
+// narrowing, as a missing file does: then it is `not found`, as with no
+// narrowing (`missing`).
+//
+// The walk then opens each directory of the checked path from the root,
+// each relative to the one before, with O_DIRECTORY | O_NOFOLLOW, as the
+// io unit's `parentOf` does where its one openat2 fails. The checked path has no link left in it, so a
+// link the walk meets is a directory swapped since the check: O_DIRECTORY
+// refuses the link itself (ENOTDIR), and the open is `permission denied`,
+// never followed out; a file there is `not a directory` (`notDirectoryAt`).
+// One openat both checks and enters each directory, so
+// nothing can change between the two, and no device and inode check is
+// needed, as node's walk needs between its lstat and its chdir.
+fn walkChecked(walk: Addr, checked: Addr) -> int:
+  sequence = walk.load(Addr)
+  word = sequence.offset(8).load(int)
+  path = Span(data: textData(sequence.load(Addr), word), length: textLength(word))
+  whole = rt.scratch(uint64, 512)
+  real = rt.scratch(uint64, 512)
+  let target = path
+  if walk.offset(24).load(int) != 0:
+    if checkPath(rt.null(), path, whole) >= 0: return refuse(walk, missing(walk, path))
+    resolved = checkedRealPath(Span(data: whole, length: cLength(whole)), real)
+    if resolved == 0:
+      now target = Span(data: real, length: cLength(real))
+    elif walk.offset(32).load(int) != 0:
+      now target = Span(data: whole, length: cLength(whole))
+    elif resolved == 2 or resolved == 20:
+      // ENOENT or ENOTDIR, the same on Linux and macOS: a missing name.
+      return refuse(walk, missing(walk, path))
+    else:
+      // Any other failure (ELOOP past 40 links in all, among them) is the
+      // narrowing's refusal, as the io unit's calls give it under a
+      // narrowing: `missing` would take an existing name for one made
+      // since and say `not found`.
+      return refuse(walk, sandboxed())
+  read_cap = walk.offset(8).load(Addr)
+  write_cap = walk.offset(16).load(Addr)
+  if not read_cap.isNull():
+    read_check = checkPath(read_cap, target, checked)
+    if read_check >= 0: return refuse(walk, checkFailure(walk, target, read_check))
+  // Each check resolves the parent again. With both, the write check's
+  // path must be the read check's, byte for byte: a link swapped between
+  // the two would otherwise pass the read check on one path while the walk
+  // opens the other, as node never does, since it checks one path against
+  // both.
+  second = rt.scratch(uint64, 512)
+  if not write_cap.isNull():
+    into = if read_cap.isNull(): checked else: second
+    write_check = checkPath(write_cap, target, into)
+    if write_check >= 0: return refuse(walk, checkFailure(walk, target, write_check))
+    if not read_cap.isNull() and not sameText(checked, second): return refuse(walk, sandboxed())
+  root = rt.scratch(uint8, 2)
+  root.store(uint8, 47)
+  root.offset(1).store(uint8, 0)
+  directory = pathFlag() + directoryFlag() + closeOnExecFlag()
+  let fd = systemOpenat(workingDirectory().to(int32, wrap), root, directory.to(int32, wrap), 0)
+  if fd < 0: return refuse(walk, walkFailure(fd))
+  length = cLength(checked)
+  // For "/" itself the name is "/", which openat takes as the root.
+  if length == 1:
+    walk.offset(48).store(int, 0)
+    return fd
+  let last = length
+  while checked.offset(last.sub(1, wrap)).load(uint8) != 47:
+    now last = last.sub(1, wrap)
+  walk.offset(48).store(int, last)
+  // Each directory between: its name ends at the next "/", which is a NUL
+  // for the call and a "/" again after it.
+  inner = (directory + noFollowFlag()).to(int32, wrap)
+  let at = 1
+  while at < last:
+    let end = at
+    while checked.offset(end).load(uint8) != 47:
+      now end = end.add(1, wrap)
+    checked.offset(end).store(uint8, 0)
+    next = systemOpenat(fd.to(int32, wrap), checked.offset(at), inner, 0)
+    let code = 0
+    if next == -20:
+      now code = notDirectoryAt(fd.to(int32, wrap), checked.offset(at))
+    elif next < 0:
+      now code = walkFailure(next)
+    checked.offset(end).store(uint8, 47)
+    systemClose(fd.to(int32, wrap))
+    if next < 0: return refuse(walk, code)
+    now fd = next
+    now at = end.add(1, wrap)
+  fd
+
+// openat, then fstat: the packet holds the name's address and the flags,
+// and gets the descriptor or a negated error number at 16, fstat's answer
+// at 24, and the `struct stat` from 32. Under a narrowing, 1 at 176 and
+// a walk's block from 184: the name is the checked path's last name,
+// opened in the walk's last directory. Else it is opened from the
+// working directory. A descriptor that is not a regular file's, or whose
+// fstat failed, is closed here, through `closeOn`; with no
+// `struct stat`, its device and inode are unknown, and the close is plain.
+fn openWork(packet: Addr):
+  narrowed = packet.offset(176).load(int) != 0
+  // 1 at 240 for `fs.openDir`, which keeps a directory; else a regular
+  // file is kept. Read before the fstat, whose `struct stat` fills 32 to
+  // 176.
+  wanted = if packet.offset(240).load(int) == 1: 16384 else: 32768
+  walk = packet.offset(184)
+  flags = packet.offset(8).load(int).to(int32, wrap)
+  checked = rt.scratch(uint64, 512)
+  let dir = workingDirectory()
+  let name = packet.load(Addr)
+  if narrowed:
+    now dir = walkChecked(walk, checked)
+    if dir < 0: return
+    now name = checked.offset(walk.offset(48).load(int))
+  let fd = systemOpenat(dir.to(int32, wrap), name, flags, 420)
+  while fd == errorInterrupted():
+    now fd = systemOpenat(dir.to(int32, wrap), name, flags, 420)
+  if narrowed: systemClose(dir.to(int32, wrap))
+  packet.offset(16).store(int, fd)
+  if fd < 0: return
+  status = packet.offset(32)
+  r = systemFstat(fd.to(int32, wrap), status)
+  packet.offset(24).store(int, r)
+  if r < 0:
+    closeKept(packet, 248, fd.to(int32, wrap), 0, 0)
+  elif int(status.offset(modeAt()).load(uint32)).bitAnd(61440) != wanted:
+    closeKept(packet, 248, fd.to(int32, wrap), deviceOf(status), inodeOf(status))
+
+// `fs.open(path, write: w, create: c, noFollow: n)`: `read_cap` is
+// `fs.read`'s capability, and `write_cap` `fs.write`'s for a handle that
+// writes, else null. A capability with no narrowing is null. A path that
+// ends in "/" names a directory, so it is `not a directory` before any
+// check, as on node.
+@export("lsc_file_open")
+fn fileOpen(
+  slot: Addr
+  path: Addr
+  write: int
+  create: int
+  no_follow: int
+  read_cap: Addr
+  write_cap: Addr
+):
+  word = path.offset(8).load(int)
+  length = textLength(word)
+  if length > 0 and textData(path.load(Addr), word).offset(length.sub(1, wrap)).load(uint8) == 47:
+    return failed(slot, notDirectory())
+  capped = not read_cap.isNull() or not write_cap.isNull()
+  let flags = nonBlockFlag() + closeOnExecFlag()
+  if write != 0: now flags = flags.bitOr(2)
+  if create != 0: now flags = flags.bitOr(createFlag())
+  if no_follow != 0 or capped: now flags = flags.bitOr(noFollowFlag())
+  packet = rt.frame(int, 32)
+  packet.offset(8).store(int, flags)
+  packet.offset(240).store(int, 0)
+  if capped:
+    packet.offset(176).store(int, 1)
+    walk = packet.offset(184)
+    walk.store(Addr, path)
+    walk.offset(8).store(Addr, read_cap)
+    walk.offset(16).store(Addr, write_cap)
+    walk.offset(24).store(int, if no_follow != 0: 0 else: 1)
+    walk.offset(32).store(int, create)
+    openOn(write == 0 and create == 0, rt.function(openWork), packet, 248)
+    closeLeft(packet, 248, 16, 32, 24)
+    // A file where the path goes on: ENOTDIR, which an open gives as
+    // `not found` (`errorCode`, `notDirectoryAt`).
+    refused = walk.offset(40).load(int)
+    if refused == notDirectory(): return failed(slot, notFound())
+    if refused != 0: return failed(slot, refused)
+  else:
+    name = cString(path)
+    if name.isNull(): return failed(slot, noPath(path))
+    packet.store(Addr, rt.data(name))
+    openOn(write == 0 and create == 0, rt.function(openWork), packet, 248)
+    closeLeft(packet, 248, 16, 32, 24)
+    rt.release(name)
+  fd = packet.offset(16).load(int)
+  if fd < 0: return failed(slot, fileOpenErrorCode(fd))
+  // `openWork` closed the descriptor of anything but a regular file.
+  status = packet.offset(24).load(int)
+  if status < 0: return failed(slot, errorCode(status))
+  kind = int(packet.offset(32 + modeAt()).load(uint32)).bitAnd(61440)
+  if kind != 32768: return failed(slot, if kind == 16384: isDirectory() else: notRegular())
+  madeHandle(slot, fd, write != 0, packet.offset(32))
+
+// A new handle on descriptor `fd`, whose `struct stat` is at `status`,
+// into the result at `slot`: a `FileHandle`'s or a `DirHandle`'s, whose
+// data are the same (the descriptor at 0, whether it writes at 8, the
+// state at 16, the device at 24, the inode at 32, at 40 1 once a
+// direct read on it was refused, `readChunk`, at 44 1 where one plain
+// read in `plainTimeEvery()` is timed, `plainReadWork`, at 48 its page
+// map, 0 for none, and at 56 the plain reads since the last probe, `plainReadFits`).
+fn madeHandle(slot: Addr, fd: int, write: bool, status: Addr):
+  handle = taskMust(rt.alloc(64, rt.function(handleDrop)))
+  data = rt.data(handle)
+  data.store(int, fd)
+  data.offset(8).store(int, if write: 1 else: 0)
+  data.offset(16).store(uint64, 0)
+  data.offset(24).store(uint64, deviceOf(status))
+  data.offset(32).store(uint64, inodeOf(status))
+  data.offset(40).store(int32, 0)
+  // Plain reads sampled for timing where `LSC_IO_DIRECT_LOG=1`
+  // (`plainReadWork`).
+  data.offset(
+    44
+  ).store(int32, if directOn() and directLogged().load(int32, relaxed) == 1: 1 else: 0)
+  data.offset(48).store(uint64, 0)
+  data.offset(56).store(uint64, if plainAfterProbe(): uint64(0) else: plainOff())
+  rt.setLength(handle, 1)
+  done(slot)
+  slot.offset(8).store(Addr, handle)
+
+// O_DIRECTORY | O_NOFOLLOW, fsync, close: the packet holds the name's
+// address, and gets 0 or a negated error number at 8, and at 16 whether
+// the open failed. Under a narrowing, 1 at 24 and a walk's block from
+// 32: the name is the checked path's last name, as for `openWork`.
+fn syncDirWork(packet: Addr):
+  narrowed = packet.offset(24).load(int) != 0
+  walk = packet.offset(32)
+  flags = (directoryFlag() + noFollowFlag() + closeOnExecFlag()).to(int32, wrap)
+  checked = rt.scratch(uint64, 512)
+  let dir = workingDirectory()
+  let name = packet.load(Addr)
+  if narrowed:
+    now dir = walkChecked(walk, checked)
+    if dir < 0: return
+    now name = checked.offset(walk.offset(48).load(int))
+  let fd = systemOpenat(dir.to(int32, wrap), name, flags, 0)
+  while fd == errorInterrupted():
+    now fd = systemOpenat(dir.to(int32, wrap), name, flags, 0)
+  if narrowed: systemClose(dir.to(int32, wrap))
+  if fd < 0:
+    packet.offset(8).store(int, fd)
+    packet.offset(16).store(int, 1)
+    return
+  let r = directorySync(fd.to(int32, wrap))
+  while r == errorInterrupted():
+    now r = directorySync(fd.to(int32, wrap))
+  systemClose(fd.to(int32, wrap))
+  packet.offset(8).store(int, r)
+
+// `fs.syncDir`'s sync ("The handle", item 12). On Linux, fsync, which
+// makes the entries last: ext4, xfs and btrfs flush the device's cache.
+// On macOS fsync only hands them to the device, whose cache can lose them
+// at a power cut, so it is F_FULLFSYNC, falling back to fsync as
+// `fullSync` does. A directory sync is made once per atomic replace, not
+// once per write, so its cost (about 2 ms on an Apple SSD, against a few
+// microseconds) buys what the call is for; node's on macOS is the same,
+// as libuv's fsync is F_FULLFSYNC there.
+@target("linux-x86_64", "linux-arm64")
+fn directorySync(fd: int32) -> int:
+  systemFsync(fd)
+
+@target("macos-arm64")
+fn directorySync(fd: int32) -> int:
+  fullSync(fd)
+
+// `fs.syncDir(path)`, with `fs.write`'s capability. O_DIRECTORY with
+// O_NOFOLLOW refuses a link to a directory as ENOTDIR on Linux and on
+// macOS 27; a macOS that refuses it as ELOOP gives `is a symbolic link`
+// (docs/file-handle.md, "The handle", item 12). Under a narrowing the
+// path is checked and walked as `fs.open`'s with `noFollow: true` is.
+@export("lsc_fs_sync_dir")
+fn syncDir(slot: Addr, path: Addr, cap: Addr):
+  packet = rt.frame(int, 11)
+  if cap.isNull():
+    name = cString(path)
+    if name.isNull(): return failed(slot, noPath(path))
+    packet.store(Addr, rt.data(name))
+    systemCall(rt.function(syncDirWork), packet)
+    rt.release(name)
+  else:
+    packet.offset(24).store(int, 1)
+    walk = packet.offset(32)
+    walk.store(Addr, path)
+    walk.offset(16).store(Addr, cap)
+    systemCall(rt.function(syncDirWork), packet)
+    refused = walk.offset(40).load(int)
+    if refused != 0: return failed(slot, refused)
+  r = packet.offset(8).load(int)
+  if r == -20: return failed(slot, notDirectory())
+  if r < 0:
+    if packet.offset(16).load(int) != 0: return failed(slot, openErrorCode(r))
+    return failed(slot, errorCode(r))
+  done(slot)
+
+// Directory handles (docs/file-handle.md, "Directory handles"): a
+// directory held open, and names opened, made and read relative to it,
+// one name at a time and never followed (but `openBeneath` and
+// `openDirBeneath`, a path of names in one openat2), so no path is resolved again
+// from the root. A `DirHandle`'s data are a `FileHandle`'s (`madeHandle`).
+
+// `fs.openDir(path, write: w, search: s)`: O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+// O_CLOEXEC, the last name never followed (a link there is `not a
+// directory`, ENOTDIR, or `is a symbolic link` where the system gives
+// ELOOP). Trailing slashes are dropped first, but for "/" itself, since
+// "link/" would follow the link. Under a narrowing the path is checked and
+// walked as `fs.open`'s with `noFollow: true` is ("Native", item 7).
+// `read_cap` and `write_cap` are as `fileOpen`'s. With `search` not 0 the
+// directory is held for search only (`dirFlags`).
+@export("lsc_dir_open")
+fn dirOpen(slot: Addr, path: Addr, write: int, search: int, read_cap: Addr, write_cap: Addr):
+  buffer = path.load(Addr)
+  word = path.offset(8).load(int)
+  from = textData(buffer, word)
+  let length = textLength(word)
+  while length > 1 and from.offset(length.sub(1, wrap)).load(uint8) == 47:
+    now length = length.sub(1, wrap)
+  // The path without its trailing slashes: its own 16 bytes, which the
+  // walk's block may hold, as a frame's may not be. It keeps the path's
+  // offset, the high half of its second word, with the
+  // shorter length.
+  header = taskMust(rt.alloc(16, rt.null()))
+  trimmed = rt.data(header)
+  trimmed.store(Addr, buffer)
+  trimmed.offset(8).store(int, word.shiftRight(32).shiftLeft(32, wrap).bitOr(length))
+  dirOpenPath(slot, trimmed, write, search, read_cap, write_cap)
+  rt.release(header)
+
+// The flags of a directory handle's open: O_DIRECTORY | O_NOFOLLOW |
+// O_CLOEXEC, and for `search: true` O_PATH on Linux, O_SEARCH (O_EXEC
+// with O_DIRECTORY) on macOS (`pathFlag`, as the narrowed walk opens its
+// directories): a directory that may be searched and not read, mode
+// 0o111, is held, and the `*at` calls work relative to it; reading its
+// names (`list`) still needs read permission, and an fsync of an O_PATH
+// descriptor fails (docs/file-handle.md, "Directory handles", item 1.5).
+fn dirFlags(search: int) -> int:
+  base = directoryFlag() + noFollowFlag() + closeOnExecFlag()
+  if search != 0: return base + pathFlag()
+  base
+
+// `dirOpen` of the path whose 16 bytes are at `trimmed`.
+fn dirOpenPath(slot: Addr, trimmed: Addr, write: int, search: int, read_cap: Addr, write_cap: Addr):
+  capped = not read_cap.isNull() or not write_cap.isNull()
+  flags = dirFlags(search)
+  packet = rt.frame(int, 32)
+  packet.offset(8).store(int, flags)
+  packet.offset(240).store(int, 1)
+  if capped:
+    packet.offset(176).store(int, 1)
+    walk = packet.offset(184)
+    walk.store(Addr, trimmed)
+    walk.offset(8).store(Addr, read_cap)
+    walk.offset(16).store(Addr, write_cap)
+    walk.offset(24).store(int, 0)
+    walk.offset(32).store(int, 0)
+    openOn(write == 0, rt.function(openWork), packet, 248)
+    closeLeft(packet, 248, 16, 32, 24)
+    refused = walk.offset(40).load(int)
+    if refused != 0: return failed(slot, refused)
+  else:
+    packet.offset(176).store(int, 0)
+    name = cString(trimmed)
+    if name.isNull(): return failed(slot, noPath(trimmed))
+    packet.store(Addr, rt.data(name))
+    openOn(write == 0, rt.function(openWork), packet, 248)
+    closeLeft(packet, 248, 16, 32, 24)
+    rt.release(name)
+  fd = packet.offset(16).load(int)
+  if fd < 0: return failed(slot, dirOpenErrorCode(fd))
+  status = packet.offset(24).load(int)
+  if status < 0: return failed(slot, errorCode(status))
+  kind = int(packet.offset(32 + modeAt()).load(uint32)).bitAnd(61440)
+  if kind != 16384: return failed(slot, notDirectory())
+  madeHandle(slot, fd, write != 0, packet.offset(32))
+
+// An open of a directory that failed: ENOTDIR is `not a directory`, as
+// `fs.syncDir` gives it, and ELOOP a link at the last name.
+fn dirOpenErrorCode(number: int) -> int:
+  if number == -20: return notDirectory()
+  openErrorCode(number)
+
+// Whether the name at `name` (a String's 16 bytes) is one name that
+// `openat` resolves in the directory itself: 0, or `notSingle`'s code for
+// one that is empty, ".", "..", or holds a "/" or a NUL byte.
+fn singleName(name: Addr) -> int:
+  word = name.offset(8).load(int)
+  n = textLength(word)
+  if n == 0: return notSingle()
+  at = textData(name.load(Addr), word)
+  if n == 1 and at.load(uint8) == 46: return notSingle()
+  if n == 2 and at.load(uint8) == 46 and at.offset(1).load(uint8) == 46: return notSingle()
+  let i = 0
+  while i < n:
+    byte = at.offset(i).load(uint8)
+    if byte == 47 or byte == 0: return notSingle()
+    now i = i.add(1, saturate)
+  0
+
+// The checks a directory handle's call on a name makes after `enter`:
+// one name, and a handle that writes where the call writes. 0, or a
+// failure's code.
+fn nameChecked(data: Addr, name: Addr, writes: bool) -> int:
+  bad = singleName(name)
+  if bad != 0: return bad
+  if writes and data.offset(8).load(int) == 0: return dirReadOnly()
+  0
+
+// openat in a held directory, then fstat: the packet holds the directory
+// at 0, the name's address at 8, the flags at 16, the mode at 24 and at
+// 32 the kind kept, 1 a directory, 0 a regular file; it gets the
+// descriptor or a negated error number at 40, fstat's answer at 48, at 56
+// the kind found where it is not the one kept (the descriptor is then
+// closed), and the `struct stat` from 64.
+fn atWork(packet: Addr):
+  dir = packet.load(int).to(int32, wrap)
+  name = packet.offset(8).load(Addr)
+  flags = packet.offset(16).load(int).to(int32, wrap)
+  mode = packet.offset(24).load(int).to(int32, wrap)
+  // An exclusive create is never retried after EINTR: a retry that met
+  // the file the first try made would say `already exists` for a file
+  // this call made (`createErrorCode` gives the EINTR as uncertain).
+  exclusive = int(flags).bitAnd(exclusiveFlag()) != 0
+  // macOS's openat with O_CREAT gives ENOENT when the name it found is
+  // unlinked under it, or another create of the same new name races it,
+  // where Linux's kernel looks the name up again itself. runtime/darwin.lsc's
+  // `lsc_sys_openat` tries a non-exclusive create's ENOENT again. An
+  // exclusive create's is tried again here, up to 8 times, as before
+  // darwin's retry: ENOENT means nothing was made, so a retry is safe, and
+  // a name that stays missing (the held directory removed) says `not
+  // found` after the last try. On macOS 27 a probe never saw an exclusive
+  // create give ENOENT, racing or not, so this may never fire there.
+  creates = int(flags).bitAnd(createFlag()) != 0
+  let vanished = 0
+  let fd = systemOpenat(dir, name, flags, mode)
+  while (
+    (fd == errorInterrupted() and not exclusive)
+    or (fd == -2 and creates and exclusive and vanished < 8)
+  ):
+    if fd == -2: now vanished = vanished.add(1, saturate)
+    now fd = systemOpenat(dir, name, flags, mode)
+  packet.offset(40).store(int, fd)
+  packet.offset(56).store(int, 0)
+  if fd < 0: return
+  status = packet.offset(64)
+  r = systemFstat(fd.to(int32, wrap), status)
+  packet.offset(48).store(int, r)
+  if r < 0:
+    closeKept(packet, 208, fd.to(int32, wrap), 0, 0)
+    return
+  kind = int(status.offset(modeAt()).load(uint32)).bitAnd(61440)
+  wanted = if packet.offset(32).load(int) == 1: 16384 else: 32768
+  if kind != wanted:
+    packet.offset(56).store(int, kind)
+    closeKept(packet, 208, fd.to(int32, wrap), deviceOf(status), inodeOf(status))
+
+// `d.openDir(name, search: s)`: O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+// O_CLOEXEC relative to the held directory, with O_PATH or O_SEARCH for
+// `search: true` (`dirFlags`); the new handle writes where `d` does.
+@export("lsc_dir_open_dir")
+fn dirOpenDir(slot: Addr, handle: Addr, name: Addr, search: int):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, dirClosed())
+  bad = nameChecked(data, name, false)
+  if bad != 0:
+    leave(data)
+    return failed(slot, bad)
+  c = cString(name)
+  if c.isNull():
+    leave(data)
+    return failed(slot, notSingle())
+  packet = rt.frame(int, 27)
+  packet.store(int, data.load(int))
+  packet.offset(8).store(Addr, rt.data(c))
+  packet.offset(16).store(int, dirFlags(search))
+  packet.offset(24).store(int, 0)
+  packet.offset(32).store(int, 1)
+  openOn(data.offset(8).load(int) == 0, rt.function(atWork), packet, 208)
+  closeLeft(packet, 208, 40, 64, 48)
+  rt.release(c)
+  writes = data.offset(8).load(int) != 0
+  leave(data)
+  fd = packet.offset(40).load(int)
+  if fd < 0: return failed(slot, dirOpenErrorCode(fd))
+  r = packet.offset(48).load(int)
+  if r < 0: return failed(slot, errorCode(r))
+  if packet.offset(56).load(int) != 0: return failed(slot, notDirectory())
+  madeHandle(slot, fd, writes, packet.offset(64))
+
+// `d.openBeneath(path)` and `d.openDirBeneath(path)` (docs/file-handle.md,
+// "Opening beneath a held directory"): a relative path of names, each a
+// single name as `d.open`'s ("Directory handles", item 2), joined by "/",
+// opened beneath the held directory, on Linux only. There one openat2(2)
+// with RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV follows no
+// symbolic link, crosses no mount point, and checks at its walk's end that
+// what it found is still beneath the held directory (fs/namei.c,
+// `complete_walk`), so a directory on the path renamed out of the tree
+// during the walk is refused, never followed out. macOS refuses the call
+// (its `beneathWork`).
+@export("lsc_dir_open_beneath")
+fn dirOpenBeneath(slot: Addr, handle: Addr, path: Addr):
+  openBeneath(slot, handle, path, false)
+
+@export("lsc_dir_open_dir_beneath")
+fn dirOpenDirBeneath(slot: Addr, handle: Addr, path: Addr):
+  openBeneath(slot, handle, path, true)
+
+// The open of `path` beneath the held directory of `handle`: a regular
+// file's `FileHandle` that only reads, or, where `dirs`, a directory's
+// `DirHandle` that writes where the held one does, as `d.openDir`'s.
+fn openBeneath(slot: Addr, handle: Addr, path: Addr, dirs: bool):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, dirClosed())
+  bad = if beneathDotdotHook() == 0: namesChecked(path) else: 0
+  if bad != 0:
+    leave(data)
+    return failed(slot, bad)
+  c = cString(path)
+  if c.isNull():
+    leave(data)
+    return failed(slot, notNames())
+  packet = rt.frame(int, 28)
+  packet.store(int, data.load(int))
+  packet.offset(8).store(Addr, rt.data(c))
+  packet.offset(16).store(int, if dirs: 1 else: 0)
+  packet.offset(216).store(int, 0)
+  // One openat2 that only reads, of a path of at most 4,095 bytes, runs
+  // on the task's worker as `d.openDir`'s does on a handle that does not
+  // write; through a handle that writes, `openDirBeneath` goes to an I/O
+  // thread, as `d.openDir` does there.
+  openOn(not (dirs and data.offset(8).load(int) != 0), rt.function(beneathWork), packet, 208)
+  closeLeft(packet, 208, 40, 64, 48)
+  rt.release(c)
+  writes = data.offset(8).load(int) != 0
+  leave(data)
+  refused = packet.offset(216).load(int)
+  if refused != 0: return failed(slot, refused)
+  fd = packet.offset(40).load(int)
+  if fd < 0: return failed(slot, beneathErrorCode(fd, dirs))
+  r = packet.offset(48).load(int)
+  if r < 0: return failed(slot, errorCode(r))
+  kind = packet.offset(56).load(int)
+  if kind != 0:
+    if dirs: return failed(slot, notDirectory())
+    return failed(slot, if kind == 16384: isDirectory() else: notRegular())
+  madeHandle(slot, fd, dirs and writes, packet.offset(64))
+
+// tests/open_beneath.rs's hook (`a_renamed_child_never_leads_out`), so the
+// test reaches RESOLVE_BENEATH's refusal with no race: 0, or, where
+// LSC_TEST_BENEATH_DOTDOT is set, 1, which skips `namesChecked` so a path
+// with ".." or a leading "/" reaches openat2 as it is, or 2 where its
+// value is "2", which also takes RESOLVE_BENEATH out of the resolve word
+// (`beneathWork`), the test's control. Only a build with the test-only
+// `--test-clock-hook` (`lsc.test_clock_hook` 1, as runtime/io.lsc's
+// `renameHookErrno`) reads it; every other build returns 0 at its first
+// test.
+fn beneathDotdotHook() -> int:
+  if rt.setting(int, "lsc.test_clock_hook") == 0: return 0
+  // "LSC_TEST_BENEATH_DOTDOT", by `environmentValue`.
+  name = rt.table(
+    uint8,
+    [76, 83, 67, 95, 84, 69, 83, 84, 95, 66, 69, 78, 69, 65, 84, 72, 95, 68, 79, 84, 68, 79, 84, 0]
+  )
+  value = environmentValue(name)
+  if value.isNull(): return 0
+  if value.load(uint8) == 50 and value.offset(1).load(uint8) == 0: return 2
+  1
+
+// Whether the text at `path` (a String's 16 bytes) is a path of names: 0,
+// or `notNames`' code for one that is empty, starts or ends with "/",
+// holds "//", a name "." or "..", or a NUL byte. So nothing in it can name
+// the held directory's parent or the root, and each step goes down one
+// name.
+fn namesChecked(path: Addr) -> int:
+  word = path.offset(8).load(int)
+  n = textLength(word)
+  at = textData(path.load(Addr), word)
+  let start = 0
+  let i = 0
+  while i <= n:
+    byte = if i < n: int(at.offset(i).load(uint8)) else: 47
+    if byte == 0: return notNames()
+    if byte == 47:
+      length = i.sub(start, wrap)
+      if length == 0: return notNames()
+      if length == 1 and at.offset(start).load(uint8) == 46: return notNames()
+      if (
+        length == 2
+        and at.offset(start).load(uint8) == 46
+        and at.offset(start.add(1, wrap)).load(uint8) == 46
+      ):
+        return notNames()
+      now start = i.add(1, wrap)
+    now i = i.add(1, wrap)
+  0
+
+// A failed openat2: ELOOP is a link on the path (RESOLVE_NO_SYMLINKS
+// refuses one at any name, the last too), EXDEV a path that left the held directory or crossed a
+// mount point, ENOSYS a kernel before Linux 5.6, and EAGAIN, after the
+// last retry, `againExhausted`. A directory's other failures are
+// `d.openDir`'s, a file's `fs.open`'s and `d.open`'s (`fileOpenErrorCode`):
+// ENOTDIR, a file where the path goes on, is `not a directory` for a
+// directory and `not found` for a file, and a socket (ENXIO), a device
+// that is not there (ENODEV) or EOPNOTSUPP is `not a regular file` for a
+// file, as `fs.openDir`, `fs.open` and `d.open` give them.
+fn beneathErrorCode(number: int, dirs: bool) -> int:
+  if number == errorLoop(): return linkOnPath()
+  if number == -18: return leavesTree()
+  if number == errorNoSystem(): return noOpenat2()
+  if number == errorAgain(): return againExhausted()
+  if dirs: return dirOpenErrorCode(number)
+  fileOpenErrorCode(number)
+
+// How many times an openat2 that gave EAGAIN is tried again. EAGAIN can
+// arise from a conflicting file lease under O_NONBLOCK even for a fixed
+// path of names (open(2), EWOULDBLOCK; runtime/io.lsc's `leaseHeld`
+// documents this), as well as from a rename or a mount racing a scoped
+// walk's ".." step (fs/namei.c, `handle_dots`). It is retried up to 16
+// times, then reported as OtherIoError (`againExhausted`), never as a
+// weaker walk; EINTR retries are separate.
+fn beneathTries() -> int:
+  16
+
+// After the open in `beneathWork`: fstat of the descriptor at the
+// packet's 40 into its 64, the answer at 48, and at 56 the kind found
+// where it is not the one kept (16 is 1 for a directory, else a regular
+// file); a descriptor of another kind is closed through the lock table,
+// by its device and inode, as `atWork` closes it.
+//
+// An fstat of a descriptor just opened can fail, for example with EIO on
+// a failing disk, EACCES from a security module, ENOMEM, or by a seccomp
+// filter. A descriptor whose fstat failed has no device and inode, so the lock
+// table cannot tell whether this process holds a POSIX lock on its file
+// through another handle, and a plain close(2) would drop every such lock.
+// It goes to
+// `lsc.io.close_unknown` (`closeUnknownKept`): closed at once while the
+// process holds no lock on any file, else held back until it holds none
+// (or, with no memory left to record it, left open until the process
+// exits: a descriptor lost, never a lock).
+// `fs.open`'s and `d.open`'s same path still close it plainly (`openWork`,
+// `atWork`).
+fn keptKind(packet: Addr):
+  packet.offset(56).store(int, 0)
+  fd = packet.offset(40).load(int)
+  if fd < 0: return
+  status = packet.offset(64)
+  r = systemFstat(fd.to(int32, wrap), status)
+  packet.offset(48).store(int, r)
+  if r < 0:
+    closeUnknownKept(packet, 208, fd.to(int32, wrap))
+    return
+  kind = int(status.offset(modeAt()).load(uint32)).bitAnd(61440)
+  wanted = if packet.offset(16).load(int) == 1: 16384 else: 32768
+  if kind != wanted:
+    packet.offset(56).store(int, kind)
+    closeKept(packet, 208, fd.to(int32, wrap), deviceOf(status), inodeOf(status))
+
+// `keptKind`'s close of `fd`, whose fstat failed, as `closeKept` closes
+// one it can name: on an I/O thread (0 at `at`) through
+// `lsc.io.close_unknown`; on the task's worker (1 at `at`) only where the
+// lock table's guard is free, else 3 is left at `at` and `closeLeft`
+// hands the close to an I/O thread (`unknownCloseWork`).
+fn closeUnknownKept(packet: Addr, at: int, fd: int32):
+  if packet.offset(at).load(int) == 0:
+    ioCloseUnknown(fd)
+    return
+  if ioTryCloseUnknown(fd) == busyGuard(): packet.offset(at).store(int, 3)
+
+// On an I/O thread: `lsc.io.close_unknown` of the descriptor at the
+// packet's 0 (`closeLeft`).
+fn unknownCloseWork(packet: Addr):
+  ioCloseUnknown(packet.load(int).to(int32, wrap))
+
+// The open of `openBeneath`: the packet holds the held directory at 0,
+// the path's C string at 8 and 1 at 16 for a directory; it gets the
+// descriptor or a negated error number at 40, then `keptKind`'s answers,
+// and at 216 a refusal's code, 0 for none: macOS's `beneathWork` sets
+// `noOpenat2`, Linux's `seccompRefused` where `refusedBySeccomp` holds.
+//
+// Linux: one openat2 with `struct open_how` {flags, mode 0, resolve:
+// RESOLVE_NO_XDEV 1 | RESOLVE_NO_SYMLINKS 4 | RESOLVE_BENEATH 8}. EINTR is
+// tried again; EAGAIN up to `beneathTries` times. EPERM is probed
+// (`refusedBySeccomp`). No O_NOFOLLOW:
+// RESOLVE_NO_SYMLINKS refuses a link at the last name too, with ELOOP,
+// where O_NOFOLLOW with O_DIRECTORY would leave the link unfollowed and
+// give ENOTDIR, `not a directory`, for it.
+@target("linux-x86_64", "linux-arm64")
+fn beneathWork(packet: Addr):
+  dir = packet.load(int).to(int32, wrap)
+  path = packet.offset(8).load(Addr)
+  packet.offset(216).store(int, 0)
+  let flags = nonBlockFlag() + closeOnExecFlag()
+  if packet.offset(16).load(int) == 1: now flags = flags.bitOr(directoryFlag())
+  how = rt.scratch(uint64, 3)
+  how.store(int, flags)
+  how.offset(8).store(int, 0)
+  // RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH, or, in a
+  // `--test-clock-hook` build whose `beneathDotdotHook` gives 2, without
+  // RESOLVE_BENEATH: tests/open_beneath.rs's control.
+  how.offset(16).store(int, if beneathDotdotHook() == 2: 5 else: 13)
+  let again = 0
+  let fd = systemOpenat2(dir, path, how, 24)
+  while fd == errorInterrupted() or (fd == errorAgain() and again < beneathTries()):
+    if fd == errorAgain(): now again = again.add(1, saturate)
+    now fd = systemOpenat2(dir, path, how, 24)
+  if fd == -1 and refusedBySeccomp(dir): packet.offset(216).store(int, seccompRefused())
+  packet.offset(40).store(int, fd)
+  keptKind(packet)
+
+// Whether openat2's EPERM is a seccomp filter refusing the call itself:
+// an openat2 with a `size` of 0, which the kernel refuses with EINVAL at
+// the call's entry (fs/open.c, `SYSCALL_DEFINE4(openat2)`: `usize <
+// OPEN_HOW_SIZE_VER0`), before it reads `struct open_how`, walks any path
+// or calls any security module, gives EPERM too. The held directory and
+// the "." it passes are never read: the size check comes first. A seccomp
+// filter runs before that check, so its EPERM comes first; anything else, EINVAL
+// above all, leaves the first EPERM `permission denied`, the path's own
+// or not. Nothing opens (a descriptor that somehow did is closed). A
+// filter that refuses openat2 only for a `size` of 24, or only at some
+// address, can still tell the two calls apart; its EPERM then reads
+// `permission denied`, as before this check.
+@target("linux-x86_64", "linux-arm64")
+fn refusedBySeccomp(dir: int32) -> bool:
+  how = rt.scratch(uint64, 3)
+  how.store(int, 0)
+  how.offset(8).store(int, 0)
+  how.offset(16).store(int, 0)
+  dot = rt.scratch(uint8, 2)
+  dot.store(uint8, 46)
+  dot.offset(1).store(uint8, 0)
+  let r = systemOpenat2(dir, dot, how, 0)
+  while r == errorInterrupted():
+    now r = systemOpenat2(dir, dot, how, 0)
+  if r >= 0: systemClose(r.to(int32, wrap))
+  r == -1
+
+// macOS: no open there stays beneath a directory under a concurrent
+// rename. xnu's O_RESOLVE_BENEATH checks only "..", absolute paths and
+// absolute links, with no check at the walk's end (bsd/vfs/vfs_lookup.c),
+// and a walk of one openat per name, checked afterwards by climbing ".."
+// or by F_GETPATH, is not atomic with the open: a deep path and two
+// renames beat it. So the call
+// is `noOpenat2`'s refusal, an `UnsupportedError`, never a weaker walk.
+@target("macos-arm64")
+fn beneathWork(packet: Addr):
+  packet.offset(40).store(int, -1)
+  packet.offset(216).store(int, noOpenat2())
+
+// `d.open(name, write: w, create: c, exclusive: e, mode: m, owner: u,
+// group: g)`: openat relative to the held directory, always with
+// O_NOFOLLOW, O_NONBLOCK and O_CLOEXEC, and O_RDWR, O_CREAT and O_EXCL as
+// asked. `mode`, `owner` and `group` are -1 when left out. Only a regular
+// file opens, as for `fs.open`. Only an exclusive create, whose O_EXCL
+// proves this call made the file, sets its owner and group (fchown) and
+// then its exact mode (fchmod, where the umask took bits), each on the
+// held descriptor; a failure of either leaves the file and says it was
+// made. The checker refuses `mode:`, `owner:` and `group:` without
+// `exclusive: true`; the unit holds to it again.
+//
+// `createMode` (`createMode: m`, -1 when left out) is the mode
+// openat asks for on a create, with or without O_EXCL, and nothing after:
+// the kernel narrows it by the umask or a default ACL, as it narrows
+// `fs.appendText`'s and `fs.writeText`'s 0o666. With it given, `mode`,
+// `owner` and `group` are left alone (the parser fills them with 0 and
+// names the call `$open:createMode`; the checker takes 8 operands only for
+// that name, typer_operations.lsc, `dirHandleMethod`). Without either mode
+// option, a new file is requested with 0o644.
+@export("lsc_dir_open_file")
+fn dirOpenFile(
+  slot: Addr
+  handle: Addr
+  name: Addr
+  write: int
+  create: int
+  exclusive: int
+  mode: int
+  owner: int
+  group: int
+  createMode: int
+):
+  // The checker holds `owner:` and `group:` to 0..4294967294; the unit
+  // holds to it again, before anything is made, since fchown would take
+  // a larger one modulo 2^32 and 4294967295 as "leave it as it is".
+  if owner > 4294967294 or group > 4294967294:
+    return failed(slot, ioFailed())
+  // `createMode:`, which the checker holds to 0..0o777, needs `create:`.
+  asked = createMode >= 0
+  if createMode > 511 or (asked and create == 0): return failed(slot, ioFailed())
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, dirClosed())
+  bad = nameChecked(data, name, write != 0 or create != 0)
+  if bad != 0:
+    leave(data)
+    return failed(slot, bad)
+  c = cString(name)
+  if c.isNull():
+    leave(data)
+    return failed(slot, notSingle())
+  let flags = nonBlockFlag() + closeOnExecFlag() + noFollowFlag()
+  if write != 0: now flags = flags.bitOr(2)
+  if create != 0: now flags = flags.bitOr(createFlag())
+  made = exclusive != 0 and create != 0
+  fixed = made and not asked
+  if made: now flags = flags.bitOr(exclusiveFlag())
+  packet = rt.frame(int, 27)
+  packet.store(int, data.load(int))
+  packet.offset(8).store(Addr, rt.data(c))
+  packet.offset(16).store(int, flags)
+  // Made with the permission bits only: the set-user-ID, set-group-ID and
+  // sticky bits come from the fchmod after the fchown, so the file never
+  // holds them under the creator's ids.
+  let requested = 420
+  if asked:
+    now requested = createMode
+  elif fixed and mode >= 0 and mode <= 4095:
+    now requested = mode.bitAnd(511)
+  packet.offset(24).store(int, requested)
+  packet.offset(32).store(int, 0)
+  openOn(write == 0 and create == 0, rt.function(atWork), packet, 208)
+  closeLeft(packet, 208, 40, 64, 48)
+  rt.release(c)
+  leave(data)
+  fd = packet.offset(40).load(int)
+  if fd < 0: return failed(slot, fileCreateErrorCode(fd))
+  r = packet.offset(48).load(int)
+  if r < 0: return failed(slot, errorCode(r))
+  kind = packet.offset(56).load(int)
+  if kind != 0: return failed(slot, if kind == 16384: isDirectory() else: notRegular())
+  status = packet.offset(64)
+  if fixed and (owner >= 0 or group >= 0 or mode >= 0):
+    fix = rt.frame(int, 8)
+    fix.store(int, fd)
+    fix.offset(8).store(int, owner)
+    fix.offset(16).store(int, group)
+    fix.offset(24).store(int, mode)
+    fix.offset(32).store(int, int(status.offset(modeAt()).load(uint32)).bitAnd(4095))
+    fix.offset(48).store(uint64, deviceOf(status))
+    fix.offset(56).store(uint64, inodeOf(status))
+    systemCall(rt.function(madeWork), fix)
+    code = fix.offset(40).load(int)
+    if code != 0: return failed(slot, code)
+  madeHandle(slot, fd, write != 0, status)
+
+// On a file `d.open` just made under O_EXCL: the packet holds the
+// descriptor at 0, the owner at 8 and the group at 16 (-1 for neither),
+// the mode at 24 (-1 for none), the mode the file has at 32, and its
+// device and inode at 48 and 56; it gets 0 or a failure's code at 40, and
+// on a failure the descriptor is closed here, on the I/O thread. fchown
+// comes first, since it may clear the set-user-ID bits that fchmod then
+// sets.
+fn madeWork(packet: Addr):
+  fd = packet.load(int).to(int32, wrap)
+  owner = packet.offset(8).load(int)
+  group = packet.offset(16).load(int)
+  mode = packet.offset(24).load(int)
+  packet.offset(40).store(int, 0)
+  // After a fchown the mode read before it may be stale (a fchown can
+  // clear the set-user-ID and set-group-ID bits), so fchmod runs then.
+  chowned = owner >= 0 or group >= 0
+  if chowned and systemFchown(fd, owner, group) < 0:
+    packet.offset(40).store(int, ownerNotSet())
+  elif mode >= 0 and (chowned or mode != packet.offset(32).load(int)):
+    if systemFchmod(fd, mode.to(int32, wrap)) < 0: packet.offset(40).store(int, modeNotSet())
+  if packet.offset(40).load(int) != 0:
+    closeOn(fd, packet.offset(48).load(uint64), packet.offset(56).load(uint64))
+
+// A `DirHandle`'s `open`'s: `createErrorCode`'s, with `nameNotRegular`'s
+// and `openedUnderLease`'s.
+fn fileCreateErrorCode(number: int) -> int:
+  if nameNotRegular(number): return notRegular()
+  if openedUnderLease(number): return leaseConflict()
+  createErrorCode(number)
+
+// A failed open in a held directory: EEXIST is `already exists` (an
+// exclusive create over anything, a link too), ELOOP a link at the name.
+fn createErrorCode(number: int) -> int:
+  if number == -17: return existsAlready()
+  // An exclusive create's or a mkdirat's EINTR, never retried: whether it
+  // made the name is unknown.
+  if number == errorInterrupted():
+    return uncertainInterrupted()
+  openErrorCode(number)
+
+// `d.makeDir(name, mode: m)`: mkdirat with `m`, which the umask narrows
+// as mkdir(2)'s; nothing changes the mode after. EEXIST, a link at the
+// name too, is `already exists`. The handle holds what the name holds at
+// the openat after it (O_DIRECTORY | O_NOFOLLOW), the directory made
+// unless a writer of the parent changed the name between the two calls;
+// a name that then holds no directory is `madeThenGone`'s failure, and
+// nothing is removed.
+@export("lsc_dir_make_dir")
+fn dirMakeDir(slot: Addr, handle: Addr, name: Addr, mode: int):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, dirClosed())
+  bad = nameChecked(data, name, true)
+  if bad != 0:
+    leave(data)
+    return failed(slot, bad)
+  c = cString(name)
+  if c.isNull():
+    leave(data)
+    return failed(slot, notSingle())
+  packet = rt.frame(int, 28)
+  packet.store(int, data.load(int))
+  packet.offset(8).store(Addr, rt.data(c))
+  packet.offset(16).store(int, if mode >= 0 and mode <= 4095: mode else: 448)
+  systemCall(rt.function(makeDirWork), packet)
+  rt.release(c)
+  leave(data)
+  made = packet.offset(24).load(int)
+  if made < 0: return failed(slot, createErrorCode(made))
+  fd = packet.offset(32).load(int)
+  if fd == -2 or fd == -20 or fd == errorLoop(): return failed(slot, madeThenGone())
+  if fd == -1 or fd == -13: return failed(slot, madeNotOpened())
+  if fd < 0: return failed(slot, madeOpenFailed())
+  r = packet.offset(40).load(int)
+  if r < 0: return failed(slot, errorCode(r))
+  madeHandle(slot, fd, true, packet.offset(48))
+
+// mkdirat, then openat and fstat: the packet holds the directory at 0,
+// the name's address at 8 and the mode at 16; it gets mkdirat's answer at
+// 24, the descriptor or a negated error number at 32, fstat's answer at
+// 40, and the `struct stat` from 48.
+fn makeDirWork(packet: Addr):
+  dir = packet.load(int).to(int32, wrap)
+  name = packet.offset(8).load(Addr)
+  made = systemMkdirat(dir, name, packet.offset(16).load(int).to(int32, wrap))
+  packet.offset(24).store(int, made)
+  if made < 0: return
+  flags = (directoryFlag() + noFollowFlag() + closeOnExecFlag()).to(int32, wrap)
+  let fd = systemOpenat(dir, name, flags, 0)
+  while fd == errorInterrupted():
+    now fd = systemOpenat(dir, name, flags, 0)
+  packet.offset(32).store(int, fd)
+  if fd < 0: return
+  r = systemFstat(fd.to(int32, wrap), packet.offset(48))
+  packet.offset(40).store(int, r)
+  if r < 0: closeOn(fd.to(int32, wrap), 0, 0)
+
+// `d.info()`: fstat of the held directory.
+@export("lsc_dir_info")
+fn dirInfo(slot: Addr, handle: Addr, info: Addr):
+  heldInfo(slot, rt.data(handle), info, dirClosed())
+
+// `d.infoAt(name)`: fstatat with AT_SYMLINK_NOFOLLOW in the held
+// directory, what the name holds now, a link's own info for a link. With
+// `d.info()` of a handle opened at that name, it tells whether the name
+// still holds the directory held (device and inode).
+@export("lsc_dir_info_at")
+fn dirInfoAt(slot: Addr, handle: Addr, name: Addr, info: Addr):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, dirClosed())
+  bad = nameChecked(data, name, false)
+  if bad != 0:
+    leave(data)
+    return failed(slot, bad)
+  c = cString(name)
+  if c.isNull():
+    leave(data)
+    return failed(slot, notSingle())
+  packet = rt.frame(int, 22)
+  packet.store(int, data.load(int))
+  packet.offset(8).store(Addr, rt.data(c))
+  workerCall(rt.function(statAtWork), packet)
+  rt.release(c)
+  leave(data)
+  r = packet.offset(16).load(int)
+  if r < 0: return failed(slot, errorCode(r))
+  fillInfo(info, packet.offset(24))
+  done(slot)
+
+// fstatat without following: the packet holds the directory at 0 and
+// the name's address at 8, and gets the answer at 16 and the `struct
+// stat` from 24.
+fn statAtWork(packet: Addr):
+  dir = packet.load(int).to(int32, wrap)
+  r = systemFstatat(dir, packet.offset(8).load(Addr), packet.offset(24), symlinkNoFollowAt())
+  packet.offset(16).store(int, r)
+
+// `d.readLink(name)`: readlinkat in the held directory, the link's text
+// as stored, never resolved, never followed (docs/file-handle.md,
+// "Directory handles"). It reads, so it runs on the task's worker, as
+// `d.infoAt` does, and needs no `write: true`.
+@export("lsc_dir_read_link")
+fn dirReadLink(slot: Addr, handle: Addr, name: Addr):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, dirClosed())
+  bad = nameChecked(data, name, false)
+  if bad != 0:
+    leave(data)
+    return failed(slot, bad)
+  c = cString(name)
+  if c.isNull():
+    leave(data)
+    return failed(slot, notSingle())
+  packet = rt.frame(int, 4)
+  packet.store(int, data.load(int))
+  packet.offset(8).store(Addr, rt.data(c))
+  packet.offset(16).store(Addr, slot)
+  workerCall(rt.function(readLinkWork), packet)
+  rt.release(c)
+  leave(data)
+  r = packet.offset(24).load(int)
+  if r == 1: return failed(slot, outOfBudget())
+  if r == 2: return failed(slot, linkNotUtf8())
+  if r == 3: return failed(slot, ioFailed())
+  // EINVAL, 22 on Linux and macOS: the name holds something else.
+  if r == -22:
+    return failed(slot, notLink())
+  if r < 0: return failed(slot, errorCode(r))
+  done(slot)
+
+// readlinkat of one name: the packet holds the directory at 0, the
+// name's address at 8 and the result's at 16, and gets the io unit's
+// answer at 24 (`ioLinkTextAt`). It is not tried again on EINTR, which
+// is `I/O failed: interrupted system call (EINTR)`, as `d.infoAt`'s
+// fstatat is not: a readlinkat of a
+// local file system does not wait, so nothing interrupts it.
+fn readLinkWork(packet: Addr):
+  dir = packet.load(int).to(int32, wrap)
+  name = packet.offset(8).load(Addr)
+  out = packet.offset(16).load(Addr)
+  packet.offset(24).store(int, ioLinkTextAt(out, dir, name))
+
+// `d.sync()`: the held directory's sync, `fs.syncDir`'s: fsync on Linux,
+// F_FULLFSYNC on macOS, falling back to fsync (`directorySync`).
+@export("lsc_dir_sync")
+fn dirSync(slot: Addr, handle: Addr):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, dirClosed())
+  packet = rt.frame(int, 2)
+  packet.store(int, data.load(int))
+  systemCall(rt.function(dirSyncWork), packet)
+  r = packet.offset(8).load(int)
+  leave(data)
+  if r < 0: return failed(slot, errorCode(r))
+  done(slot)
+
+fn dirSyncWork(packet: Addr):
+  fd = packet.load(int).to(int32, wrap)
+  let r = directorySync(fd)
+  while r == errorInterrupted():
+    now r = directorySync(fd)
+  packet.offset(8).store(int, r)
+
+// A DirHandle's `rename`, `remove` and `list` (docs/file-handle.md, "Names
+// in a held directory"), each on single names in the held directory,
+// through its descriptor.
+
+// The failure of a renameat(2) or unlinkat(2) that ran, from its negated
+// error number: EIO and EINTR are `uncertain`, since the kernel may have
+// changed the name before it failed; every other errno is definite.
+fn nameCallCode(number: int) -> int:
+  if number == -5: return uncertainIo()
+  if number == errorInterrupted(): return uncertainInterrupted()
+  if number == -2: return notFound()
+  if number == -20: return notDirectory()
+  if number == -21: return isDirectory()
+  if number == -1 or number == -13: return denied()
+  if number == -17: return existsAlready()
+  if number == errorNotEmpty(): return notEmpty()
+  if number == -18: return crossDevice()
+  if number == -28: return noSpace()
+  if number == errorQuota(): return overQuota()
+  if number == -30: return readOnlyFileSystem()
+  errorCode(number)
+
+// renameat(2) of `from` to `to`, both in the held directory: the packet
+// holds its descriptor at 0 and the names, C strings, at 8 and 16, and
+// gets 0 or a negated error number at 24. It runs once and is never
+// retried, EINTR included: an interrupted rename may have renamed.
+fn renameWork(packet: Addr):
+  dir = packet.load(int).to(int32, wrap)
+  from = packet.offset(8).load(Addr)
+  to = packet.offset(16).load(Addr)
+  packet.offset(24).store(int, systemRenameat2(dir, from, dir, to, uint32(0)))
+
+// Whether the `struct stat` at `status` is a directory's.
+fn directoryStatus(status: Addr) -> bool:
+  int(status.offset(modeAt()).load(uint32)).bitAnd(61440) == 16384
+
+// `remove`'s: fstatat(2) of the name with AT_SYMLINK_NOFOLLOW, retried on
+// EINTR since it changes nothing, then, for anything but a directory,
+// unlinkat(2) with no flags, once, never retried. The packet: the held
+// directory's descriptor at 0 and the name at 8; at 16 the answer, 0 or a
+// negated error number, -21 (EISDIR) for a directory; at 24 1 once
+// unlinkat ran; a `struct stat` from 32. macOS's unlinkat refuses a
+// directory with EPERM where Linux's gives EISDIR, so after an EPERM a
+// directory at the name is EISDIR too: that second fstatat changes
+// nothing either, so it is retried on EINTR too, or an
+// interrupted one would call a directory "permission denied".
+fn removeWork(packet: Addr):
+  dir = packet.load(int).to(int32, wrap)
+  name = packet.offset(8).load(Addr)
+  status = packet.offset(32)
+  packet.offset(24).store(int, 0)
+  let r = systemFstatat(dir, name, status, symlinkNoFollowAt())
+  while r == errorInterrupted():
+    now r = systemFstatat(dir, name, status, symlinkNoFollowAt())
+  if r < 0: return packet.offset(16).store(int, r)
+  if directoryStatus(status): return packet.offset(16).store(int, -21)
+  packet.offset(24).store(int, 1)
+  removed = systemUnlinkat(dir, name, 0)
+  if removed == -1:
+    let again = systemFstatat(dir, name, status, symlinkNoFollowAt())
+    while again == errorInterrupted():
+      now again = systemFstatat(dir, name, status, symlinkNoFollowAt())
+    if again >= 0 and directoryStatus(status): return packet.offset(16).store(int, -21)
+  packet.offset(16).store(int, removed)
+
+// `d.rename(from, to)`: renameat in the held directory, which replaces an
+// existing `to` in one step. It needs a handle that writes.
+@export("lsc_dir_rename")
+fn dirRename(slot: Addr, handle: Addr, from: Addr, to: Addr):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, dirClosed())
+  let bad = nameChecked(data, from, true)
+  if bad == 0: now bad = nameChecked(data, to, true)
+  if bad != 0:
+    leave(data)
+    return failed(slot, bad)
+  from_name = cString(from)
+  to_name = cString(to)
+  if from_name.isNull() or to_name.isNull():
+    leave(data)
+    if not from_name.isNull(): rt.release(from_name)
+    if not to_name.isNull(): rt.release(to_name)
+    return failed(slot, notSingle())
+  packet = rt.frame(int, 4)
+  packet.store(int, data.load(int))
+  packet.offset(8).store(Addr, rt.data(from_name))
+  packet.offset(16).store(Addr, rt.data(to_name))
+  systemCall(rt.function(renameWork), packet)
+  rt.release(from_name)
+  rt.release(to_name)
+  leave(data)
+  r = packet.offset(24).load(int)
+  if r < 0: return failed(slot, nameCallCode(r))
+  done(slot)
+
+// `d.remove(name)`: a file, or a link itself, never a directory. It needs
+// a handle that writes. The fstatat's failures come before anything
+// changes, so they are definite.
+@export("lsc_dir_remove")
+fn dirRemove(slot: Addr, handle: Addr, name: Addr):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, dirClosed())
+  bad = nameChecked(data, name, true)
+  if bad != 0:
+    leave(data)
+    return failed(slot, bad)
+  c = cString(name)
+  if c.isNull():
+    leave(data)
+    return failed(slot, notSingle())
+  packet = rt.frame(int, 22)
+  packet.store(int, data.load(int))
+  packet.offset(8).store(Addr, rt.data(c))
+  systemCall(rt.function(removeWork), packet)
+  rt.release(c)
+  leave(data)
+  r = packet.offset(16).load(int)
+  if r >= 0: return done(slot)
+  if r == -21: return failed(slot, isDirectory())
+  if packet.offset(24).load(int) == 1: return failed(slot, nameCallCode(r))
+  failed(slot, errorCode(r))
+
+// `list`'s: a new open file description of the held directory,
+// openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC), never a dup, so
+// the held descriptor's offset never moves; then the io unit's reading of
+// it (`lsc.io.names_of`) into the result at the packet's 8, and its close.
+// The close goes through the lock table, as every close of this unit
+// does (`closeOn`), with the held directory's device at 24 and inode at
+// 32, which "." opens again: POSIX drops each lock the process holds on
+// an inode at any close of it. At 16 the answer: 0, 1 when the memory
+// budget refused the names, 2 at a name that is not UTF-8, or a negated
+// error number. At 40, 1 for `listRaw`'s reading (`lsc.io.raw_names_of`),
+// which keeps each name's bytes and never gives 2.
+fn listWork(packet: Addr):
+  dir = packet.load(int).to(int32, wrap)
+  dot = rt.scratch(uint64, 1)
+  dot.store(uint64, 46)
+  flags = (directoryFlag() + closeOnExecFlag()).to(int32, wrap)
+  let fd = systemOpenat(dir, dot, flags, 0)
+  while fd == errorInterrupted():
+    now fd = systemOpenat(dir, dot, flags, 0)
+  if fd < 0: return packet.offset(16).store(int, fd)
+  out = packet.offset(8).load(Addr)
+  raw = packet.offset(40).load(int) != 0
+  got = if raw: ioRawNamesOf(out, fd.to(int32, wrap)) else: ioNamesOf(out, fd.to(int32, wrap))
+  closeOn(fd.to(int32, wrap), packet.offset(24).load(uint64), packet.offset(32).load(uint64))
+  packet.offset(16).store(int, got)
+
+// `d.list()`: the names in the held directory, sorted, never . or .., as
+// `fs.list` gives them.
+@export("lsc_dir_list")
+fn dirList(slot: Addr, handle: Addr):
+  dirNames(slot, handle, false)
+
+// `d.listRaw()`: `d.list()`'s names, read from the held
+// directory in the same way, each as its exact bytes, as `fs.listRaw`
+// gives them; a name that is not UTF-8 lists too, so a caller can skip it
+// alone and open the others through the handle.
+@export("lsc_dir_list_raw")
+fn dirListRaw(slot: Addr, handle: Addr):
+  dirNames(slot, handle, true)
+
+// `d.list()`'s and `d.listRaw()`'s call, with `raw` for the bytes.
+fn dirNames(slot: Addr, handle: Addr, raw: bool):
+  data = rt.data(handle)
+  if not enter(data): return failed(slot, dirClosed())
+  slot.offset(24).store(Addr, rt.null())
+  slot.offset(32).store(int, 0)
+  packet = rt.frame(int, 6)
+  packet.store(int, data.load(int))
+  packet.offset(8).store(Addr, slot)
+  packet.offset(24).store(uint64, data.offset(24).load(uint64))
+  packet.offset(32).store(uint64, data.offset(32).load(uint64))
+  packet.offset(40).store(int, if raw: 1 else: 0)
+  systemCall(rt.function(listWork), packet)
+  leave(data)
+  r = packet.offset(16).load(int)
+  if r == 1: return failed(slot, outOfBudget())
+  if r == 2: return failed(slot, nameNotUtf8())
+  if r < 0: return failed(slot, errorCode(r))
+  done(slot)

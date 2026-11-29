@@ -1,0 +1,639 @@
+// Verifying a log, and server fork proofs (docs/ot.md, "Verifying a log"
+// and "Signed heads"). Every check takes `doc`, the note id the checker
+// holds, and signs over it.
+
+// A log that does not verify. `kind` is an error kind: a statement kind
+// (`wrong-document`, `unknown-server`, `wrong-server-key`,
+// `retroactive-rotation`, `bad-signature`) for the key record and the
+// signatures; `unreadable` for entries that do not form whole batches; the
+// replay's refusal kind; or `head-mismatch` when the replay gives another
+// entry. `message` says which entry or rotation, and why.
+pub error struct VerifyError:
+  kind: str
+  message: str
+
+fn keyFault(label: str, fault: KeyError) -> VerifyError:
+  VerifyError(kind: fault.kind, message: label + ": " + fault.kind + ": " + fault.message)
+
+// Replays a log from its signed bodies alone and checks that it gives the
+// same log back (docs/ot.md, "Verifying a log"), in the reference's order:
+// 1. The key record starts as `genesis`, the record the genesis head binds,
+//    with its forgotten keys. Each rotation statement is applied in order:
+//    one at revision 0 is refused first, as `wrong-server-key`; each other
+//    must verify with the log's heads up to the revision before it as the
+//    signed heads, and must not start past the revision after the log's
+//    last (`wrong-server-key`).
+// 2. Each entry's signed head, its `server_key` included, is checked
+//    against the record at its revision, and each author signature on its
+//    body.
+// 3. Each body's `batch_size` groups the entries into batches, whose bodies
+//    must be those of one message; the batches go, in log order, to a fresh
+//    server at `initial`, which must accept each; and the replay's entries
+//    must have the log's transformed ops, revisions, `prev` values and
+//    hashes.
+pub fn verifyLog(
+  doc: str
+  initial: Tree
+  genesis: KeyRecord
+  rotations: List<Rotation>
+  log: List<Entry>
+  verifier: Verifier
+  statements: StatementVerifier
+) -> null | VerifyError:
+  first_range = (
+    genesis.ranges.get(0)
+    ?: return VerifyError(kind: "unknown-server", message: "the genesis record holds no key")
+  )
+  if genesis.ranges.length() != 1 or first_range.from_revision != 0:
+    return VerifyError(
+      kind: "wrong-server-key"
+      message: "the genesis record holds more than its first key"
+    )
+  genesis_key = first_range.key
+  if not isHex(genesis_key):
+    return VerifyError(
+      kind: "wrong-server-key"
+      message: "the genesis key " + clip(genesis_key) + " is not 64 lowercase hex digits"
+    )
+  mut record = genesis
+  for r in rotations:
+    label = "the rotation at revision " + r.revision.text()
+    if r.revision <= 0:
+      return VerifyError(
+        kind: "wrong-server-key"
+        message: label + ": the genesis binds the first key"
+      )
+    rotated = now record.rotate(doc, r, statements, r.revision.sub(1, saturate))
+    if rotated is KeyError: return keyFault(label, rotated)
+    if r.revision > log.length().add(1, saturate):
+      return VerifyError(
+        kind: "wrong-server-key"
+        message: label + ": it starts past the log's end"
+      )
+  for entry in log:
+    label = "entry " + entry.revision.text()
+    stated = record.verifyHead(
+      doc
+      statementOf(doc, entry.revision, entry.signedHead())
+      statements
+    )
+    if stated is KeyError: return keyFault(label + ": its signed head", stated)
+    if not verifier.verify(entry.body.author, entry.replica_key, bodyBytes(entry.body), entry.sig):
+      return VerifyError(
+        kind: "bad-signature"
+        message: label + ": the author's signature does not verify"
+      )
+  // One pass over the log: the replay server signs nothing, and each batch
+  // is transformed only past the entries after its base.
+  opened = replayServer(doc, genesis_key, initial)
+  if opened is OtError:
+    return VerifyError(kind: opened.kind, message: "the initial tree: " + opened.message)
+  mut server = opened
+  let i = 0
+  while i < log.length():
+    label = "entry " + i.add(1, saturate).text()
+    first = log.get(i) ?: return VerifyError(kind: "unreadable", message: label)
+    size = first.body.batch_size
+    if size < 1 or i.add(size, saturate) > log.length():
+      return VerifyError(kind: "unreadable", message: label + ": its batch runs past the log")
+    mut ops: List<BatchOp> = []
+    mut bodies: List<Body> = []
+    let j = i
+    while j < i.add(size, saturate):
+      entry = log.get(j) ?: return VerifyError(kind: "unreadable", message: label)
+      now ops.push(
+        BatchOp(
+          id: entry.body.id
+          op: entry.body.op
+          prov: entry.body.prov
+          time: entry.body.time
+          replica_key: entry.replica_key
+          sig: entry.sig
+        )
+      )
+      now bodies.push(entry.body)
+      now j = j.add(1, saturate)
+    message = Message(
+      author: first.body.author
+      base: first.body.base
+      base_head: first.body.base_head
+      doc: first.body.doc
+      ops: ops
+    )
+    if message.bodies() != bodies:
+      return VerifyError(kind: "unreadable", message: label + ": the batch's bodies do not match")
+    reply = now server.receive(message, verifier, PassAll() as Validator)
+    if reply is Refused:
+      return VerifyError(
+        kind: reply.kind
+        message: label + ": the replay refuses it: " + clip(replyJson(doc, reply))
+      )
+    if reply is Duplicate:
+      return VerifyError(
+        kind: "op-id-reused"
+        message: label + ": the replay takes it as a duplicate"
+      )
+    now i = j
+  if server.log.length() != log.length():
+    return VerifyError(kind: "head-mismatch", message: "the replay gives a different log")
+  let k = 0
+  while k < log.length():
+    a = (
+      server.log.get(k)
+      ?: return VerifyError(kind: "head-mismatch", message: "the replay gives a different log")
+    )
+    b = (
+      log.get(k)
+      ?: return VerifyError(kind: "head-mismatch", message: "the replay gives a different log")
+    )
+    if (
+      a.body != b.body
+      or a.op != b.op
+      or a.prev != b.prev
+      or a.revision != b.revision
+      or a.hash != b.hash
+    ):
+      return VerifyError(
+        kind: "head-mismatch"
+        message: "entry " + b.revision.text() + ": the replay gives a different entry"
+      )
+    now k = k.add(1, saturate)
+  null
+
+// Two head statements, each valid under the key whose range holds its
+// revision, that name one note and one revision with different heads: the
+// server showed two histories. The proof keeps the key record, its
+// forgotten keys included, that held when it was found, and is checked
+// against that record, never a later one (docs/ot.md, "Signed heads",
+// item 6).
+pub struct ServerForkProof:
+  a: HeadStatement
+  b: HeadStatement
+  record: KeyRecord
+
+// A rotation fork (docs/ot.md, "Signed heads"): a key K of the record
+// that signed a rotation, and then signed what that rotation rules out.
+// `kind` is `rotation-then-head`, where `head` is a head K signed for a
+// revision at or above the rotation's; or `two-rotations`, where `other`
+// is a second rotation by K for the note with another `new_key` or
+// revision, as when the server moves K to K2 for one client and to K3 for
+// another. K must be a key of `record`, and not forgotten, and every
+// rotation must verify against `record` (`KeyRecord.verifyRotationBy`), so
+// that no fresh key can make a proof. The proof keeps its record, and is
+// checked against it.
+pub struct RotationForkProof:
+  kind: str
+  rotation: Rotation
+  head: HeadStatement | null
+  other: Rotation | null
+  record: KeyRecord
+
+// A proof that the server showed two histories.
+pub type ForkProof = ServerForkProof | RotationForkProof
+
+// Whether two statements about the note `doc` are a fork under `record`.
+pub fn isServerFork(
+  doc: str
+  a: HeadStatement
+  b: HeadStatement
+  record: KeyRecord
+  verifier: StatementVerifier
+) -> bool:
+  if a.doc != doc or b.doc != doc or a.revision != b.revision or a.head == b.head: return false
+  if record.verifyHead(doc, a, verifier) is KeyError: return false
+  if record.verifyHead(doc, b, verifier) is KeyError: return false
+  true
+
+// A proof from two statements under `record`, which it keeps, or null when
+// they are no fork.
+pub fn serverForkProof(
+  doc: str
+  a: HeadStatement
+  b: HeadStatement
+  record: KeyRecord
+  verifier: StatementVerifier
+) -> ServerForkProof | null:
+  if not isServerFork(doc, a, b, record, verifier): return null
+  ServerForkProof(a: a, b: b, record: record)
+
+// A `rotation-then-head` proof, or null when the rotation and the head are
+// no rotation fork of the note `doc` under `record`.
+pub fn rotationHeadProof(
+  doc: str
+  rotation: Rotation
+  head: HeadStatement
+  record: KeyRecord
+  verifier: StatementVerifier
+) -> RotationForkProof | null:
+  if record.verifyRotationBy(doc, rotation, verifier) is KeyError: return null
+  if head.server_key != rotation.server_key or head.revision < rotation.revision: return null
+  if not headSigned(doc, head, verifier): return null
+  RotationForkProof(
+    kind: "rotation-then-head"
+    rotation: rotation
+    head: head
+    other: null
+    record: record
+  )
+
+// A `two-rotations` proof, or null when the two rotations are no rotation
+// fork of the note `doc` under `record`.
+pub fn twoRotationsProof(
+  doc: str
+  rotation: Rotation
+  other: Rotation
+  record: KeyRecord
+  verifier: StatementVerifier
+) -> RotationForkProof | null:
+  if other.server_key != rotation.server_key: return null
+  if other.new_key == rotation.new_key and other.revision == rotation.revision: return null
+  if record.verifyRotationBy(doc, rotation, verifier) is KeyError: return null
+  if record.verifyRotationBy(doc, other, verifier) is KeyError: return null
+  RotationForkProof(
+    kind: "two-rotations"
+    rotation: rotation
+    head: null
+    other: other
+    record: record
+  )
+
+// Whether a kept proof holds for the note `doc`, under the record it keeps.
+// The stored record counts only for the client that kept it; a proof sent
+// to others is a `SharedProof`, checked by `checkSharedProof`.
+pub fn checkForkProof(doc: str, proof: ForkProof, verifier: StatementVerifier) -> bool:
+  if proof is ServerForkProof: return isServerFork(doc, proof.a, proof.b, proof.record, verifier)
+  if proof is RotationForkProof:
+    head = proof.head
+    other = proof.other
+    if proof.kind == "rotation-then-head" and head is HeadStatement:
+      return rotationHeadProof(doc, proof.rotation, head, proof.record, verifier) != null
+    if proof.kind == "two-rotations" and other is Rotation:
+      return twoRotationsProof(doc, proof.rotation, other, proof.record, verifier) != null
+  false
+
+// One side of an author `ForkProof` (docs/ot.md, Signing, item 6.1): a
+// signed body, and the evidence that a server key of the note logged it.
+// `entries` is a run of log entries from the one that holds the body to
+// any later entry of the body's batch, and `statement` is the signed head
+// of the run's last revision. A signed body alone proves nothing about
+// acceptance: an author may sign a body it never sends, and a server
+// refuses a second body for a used id (Signing, item 6).
+pub struct AcceptedBody:
+  signed: SignedOp
+  entries: List<LoggedEntry>
+  statement: HeadStatement
+
+// A side as one member sends it to another (Signing, item 6.7.2): the side
+// and `chain`, the signed rotations from the genesis key, in order, that
+// bind its statement's key; empty for a statement by the genesis key.
+pub struct SharedSide:
+  chain: List<Rotation>
+  side: AcceptedBody
+
+// A shared author `ForkProof` (Signing, item 6.7): `{"a","b","kind"}`, with
+// `kind` `author-fork`. The two sides may come from two histories, and
+// each is checked under its own record (item 6.6).
+pub struct AuthorForkProof:
+  a: SharedSide
+  b: SharedSide
+
+// A kept author `ForkProof` (Signing, item 6.10): each side with the
+// record, and its forgotten keys, that it was checked against. The stored
+// records count only for the client that kept the proof; a proof sent to
+// others is the `AuthorForkProof`, whose chains a receiver checks.
+pub struct KeptAuthorFork:
+  proof: AuthorForkProof
+  a_record: KeyRecord
+  b_record: KeyRecord
+
+// A fault in an author fork proof. `kind` is one of Signing, item 6:
+// `different-document`, `wrong-document`, `different-author`,
+// `different-id`, `different-key`, `bad-signature`, `same-bytes`,
+// `not-accepted` or `entry-hash`; or a kind of `KeyRecord.verifyHead` for a
+// statement, or of the rotation that fails in a side's chain.
+fn forkFault(kind: str, message: str) -> VerifyError:
+  VerifyError(kind: kind, message: message)
+
+// The author of an author fork: both bodies name it.
+pub fn forkAuthor(proof: AuthorForkProof) -> str:
+  proof.a.side.signed.body.author
+
+// Two bodies of one batch, in order (docs/ot.md, Messages, item 3): the
+// second's `after` is the digest of the first, and they share what a batch
+// shares.
+fn nextInBatch(first: Body, next: Body) -> bool:
+  after = next.after
+  if after is str:
+    return (
+      after == bodyDigest(first)
+      and next.author == first.author
+      and next.doc == first.doc
+      and next.base == first.base
+      and next.base_head == first.base_head
+      and next.batch_size == first.batch_size
+    )
+  false
+
+// Whether one side's evidence shows that a server key of the note `doc`,
+// under `record`, logged its body (docs/ot.md, Signing, item 6.2). The
+// checks run in the order of item 6.2, and the first that fails is the
+// result. The author's signature is `checkPair`'s.
+pub fn checkAccepted(
+  doc: str
+  side: AcceptedBody
+  record: KeyRecord
+  statements: StatementVerifier
+) -> null | VerifyError:
+  // 6.2.1: 1 to `batch_size` entries, `batch_size` from the first body.
+  first = side.entries.get(0) ?: return forkFault("not-accepted", "the evidence holds no log entry")
+  if side.entries.length() > first.body.batch_size:
+    return forkFault(
+      "not-accepted",
+      "the run is longer than its batch of " + first.body.batch_size.text()
+    )
+  // 6.2.2: each entry's hash is its own.
+  for entry in side.entries:
+    if entry.hash != entryHash(entry.body, entry.op, entry.prev, entry.revision):
+      return forkFault("entry-hash", "entry " + entry.revision.text() + " is not its hash")
+  // 6.2.3: the first entry holds the signed body.
+  if first.body != side.signed.body:
+    return forkFault("not-accepted", "the first entry holds another body")
+  // 6.2.4: the entries chain by hash and revision.
+  let prev: LoggedEntry | null = null
+  for entry in side.entries:
+    if prev is LoggedEntry:
+      if entry.prev != prev.hash or entry.revision != prev.revision.add(1, saturate):
+        return forkFault(
+          "not-accepted",
+          "entry " + entry.revision.text() + " does not chain from the entry before it"
+        )
+    now prev = entry
+  // 6.2.5: each later entry is the next op of the body's batch.
+  let before: LoggedEntry | null = null
+  for entry in side.entries:
+    if before is LoggedEntry:
+      if not nextInBatch(before.body, entry.body):
+        return forkFault(
+          "not-accepted",
+          "entry " + entry.revision.text() + " is not the next op of the body's batch"
+        )
+    now before = entry
+  last = prev ?: return forkFault("not-accepted", "the evidence holds no log entry")
+  // 6.2.6 to 6.2.8: the statement is for this note, verifies under the
+  // record, and is the head of the run's last entry.
+  if side.statement.doc != doc:
+    return forkFault("not-accepted", "the signed head is for " + clip(side.statement.doc))
+  stated = record.verifyHead(doc, side.statement, statements)
+  if stated is KeyError:
+    return keyFault("the signed head of revision " + side.statement.revision.text(), stated)
+  if side.statement.revision != last.revision or side.statement.head != last.hash:
+    return forkFault("not-accepted", "the signed head is not the head of the run's last entry")
+  null
+
+// The checks on the two signed bodies, before any evidence (docs/ot.md,
+// Signing, items 6.5.1 to 6.5.7), in order. `verifier` checks each author
+// signature under the replica key bound to the author. They name no side,
+// so swapping the two does not change which one fails first.
+pub fn checkPair(doc: str, x: SignedOp, y: SignedOp, verifier: Verifier) -> null | VerifyError:
+  bx = x.body
+  by = y.body
+  if bx.doc != by.doc: return forkFault("different-document", "the bodies are for two notes")
+  if bx.doc != doc: return forkFault("wrong-document", "the bodies are for " + clip(bx.doc))
+  if bx.author != by.author: return forkFault("different-author", "the bodies have two authors")
+  if bx.id != by.id: return forkFault("different-id", "the bodies have two ids")
+  if x.replica_key != y.replica_key:
+    return forkFault("different-key", "the bodies are signed under two replica keys")
+  if not verifier.verify(bx.author, x.replica_key, bodyBytes(bx), x.sig):
+    return forkFault("bad-signature", "the author's signature on side a does not verify")
+  if not verifier.verify(by.author, y.replica_key, bodyBytes(by), y.sig):
+    return forkFault("bad-signature", "the author's signature on side b does not verify")
+  if bodyJson(bx) == bodyJson(by): return forkFault("same-bytes", "the two bodies are one")
+  null
+
+// Whether two sides are an author fork of the note `doc` (docs/ot.md,
+// Signing, item 6.5), side `a` under `a_record` and side `b` under
+// `b_record`: the pair checks, then side a, then side b. When both sides
+// fail, the result is side a's error (item 6.5.8), so the check is
+// deterministic.
+pub fn checkAuthorFork(
+  doc: str
+  a: AcceptedBody
+  b: AcceptedBody
+  a_record: KeyRecord
+  b_record: KeyRecord
+  verifier: Verifier
+  statements: StatementVerifier
+) -> null | VerifyError:
+  checkPair(doc, a.signed, b.signed, verifier)!
+  checkAccepted(doc, a, a_record, statements)!
+  checkAccepted(doc, b, b_record, statements)
+
+// The record a shared side is checked under (docs/ot.md, Signing, item
+// 6.6.3): from the receiver's genesis key and the side's own chain, with
+// the receiver's forgotten keys, as for a shared proof (Signed heads, item
+// 8). A rotation that fails gives its own kind.
+pub fn recordFromChain(
+  doc: str
+  genesis_key: str
+  chain: List<Rotation>
+  forgotten: List<str>
+  statements: StatementVerifier
+) -> KeyRecord | KeyError:
+  if not isHex(genesis_key):
+    return KeyError(
+      kind: "wrong-server-key"
+      message: "the genesis key " + clip(genesis_key) + " is not 64 lowercase hex digits"
+    )
+  mut record = newKeyRecord(genesis_key)
+  for key in forgotten:
+    now record.forget(key)
+  for r in chain:
+    rotated = now record.rotate(doc, r, statements, 0)
+    if rotated is KeyError: return rotated
+  record
+
+// A shared author fork checked by a receiver of the note `doc` with its own
+// genesis key and forgotten keys (docs/ot.md, Signing, items 6.5 and 6.6):
+// the pair checks first; then each side, `a` then `b`, its chain and then
+// its evidence under the record built from that chain. A side's record is
+// built before item 6.2's checks run on that side (item 6.6.3), so a chain
+// fault outranks any run fault on the same side, in either order of the
+// sides (`a-bad-chain-outranks-a-gap-in-the-run`). When both sides fail,
+// the result is side a's error. The result keeps each side's record (item
+// 6.10).
+pub fn keepAuthorFork(
+  doc: str
+  genesis_key: str
+  forgotten: List<str>
+  proof: AuthorForkProof
+  verifier: Verifier
+  statements: StatementVerifier
+) -> KeptAuthorFork | VerifyError:
+  checkPair(doc, proof.a.side.signed, proof.b.side.signed, verifier)!
+  a_record = recordFromChain(doc, genesis_key, proof.a.chain, forgotten, statements)
+  if a_record is KeyError: return keyFault("side a's chain", a_record)
+  checkAccepted(doc, proof.a.side, a_record, statements)!
+  b_record = recordFromChain(doc, genesis_key, proof.b.chain, forgotten, statements)
+  if b_record is KeyError: return keyFault("side b's chain", b_record)
+  checkAccepted(doc, proof.b.side, b_record, statements)!
+  KeptAuthorFork(proof: proof, a_record: a_record, b_record: b_record)
+
+// Whether a shared author fork holds for a receiver (`keepAuthorFork`):
+// null, or the first check that fails.
+pub fn verifyAuthorFork(
+  doc: str
+  genesis_key: str
+  forgotten: List<str>
+  proof: AuthorForkProof
+  verifier: Verifier
+  statements: StatementVerifier
+) -> null | VerifyError:
+  kept = keepAuthorFork(doc, genesis_key, forgotten, proof, verifier, statements)
+  if kept is VerifyError: return kept
+  null
+
+// Whether a kept author fork holds for the note `doc`, each side under the
+// record it keeps (docs/ot.md, Signing, item 6.6.2).
+pub fn checkKeptAuthorFork(
+  doc: str
+  kept: KeptAuthorFork
+  verifier: Verifier
+  statements: StatementVerifier
+) -> bool:
+  (
+    checkAuthorFork(
+      doc
+      kept.proof.a.side
+      kept.proof.b.side
+      kept.a_record
+      kept.b_record
+      verifier
+      statements
+    )
+    == null
+  )
+
+// A shared side's text: `{"chain","entries","signed","statement"}`.
+pub fn sharedSideJson(shared: SharedSide) -> str:
+  let chain = "["
+  for r in shared.chain:
+    if chain != "[": now chain = chain + ","
+    now chain = chain + signedRotationJson(r)
+  let entries = "["
+  for e in shared.side.entries:
+    if entries != "[": now entries = entries + ","
+    now entries = entries + loggedEntryJson(e)
+  joined_text = (
+    "{\"chain\":"
+    + chain
+    + "],\"entries\":"
+    + entries
+    + "],\"signed\":"
+    + signedOpJson(shared.side.signed)
+    + ",\"statement\":"
+    + statementJson(shared.side.statement)
+    + "}"
+  )
+  joined_text
+
+// A shared author fork's text, as JCS: `{"a","b","kind"}`.
+pub fn authorForkJson(proof: AuthorForkProof) -> str:
+  (
+    "{\"a\":"
+    + sharedSideJson(proof.a)
+    + ",\"b\":"
+    + sharedSideJson(proof.b)
+    + ",\"kind\":\"author-fork\"}"
+  )
+
+// A proof as it is sent to others. A kept proof's stored record counts
+// only for the client that kept it: a shared proof carries instead the
+// signed rotation chain from the genesis key, every rotation its sender
+// took, in order.
+pub struct SharedProof:
+  proof: ForkProof
+  chain: List<Rotation>
+
+// The proof `proof` to send, with the rotations its sender took.
+pub fn shareProof(proof: ForkProof, chain: List<Rotation>) -> SharedProof:
+  SharedProof(proof: proof, chain: chain)
+
+// A shared proof's text, as JCS: `{"a","b","chain","kind"}` (docs/ot.md,
+// Signed heads, item 8.4), as the reference's `shared_proof_json` writes
+// it. The proof's stored record is not sent. A `RotationForkProof` is
+// `malformed-proof` unless its `kind` names the member that holds its `b`:
+// `head` for `rotation-then-head`, `other` for `two-rotations`. Such a
+// proof has no text, since its `b` would be missing or of the wrong shape.
+pub fn sharedProofJson(shared: SharedProof) -> str | VerifyError:
+  let chain = "["
+  for r in shared.chain:
+    if chain != "[": now chain = chain + ","
+    now chain = chain + signedRotationJson(r)
+  let a = ""
+  let b = ""
+  let kind = ""
+  proof = shared.proof
+  if proof is ServerForkProof:
+    now a = statementJson(proof.a)
+    now b = statementJson(proof.b)
+    now kind = "server-fork"
+  if proof is RotationForkProof:
+    now a = signedRotationJson(proof.rotation)
+    now kind = proof.kind
+    head = proof.head
+    other = proof.other
+    if kind == "rotation-then-head" and head is HeadStatement: now b = statementJson(head)
+    if kind == "two-rotations" and other is Rotation: now b = signedRotationJson(other)
+    if b == "":
+      return VerifyError(
+        kind: "malformed-proof"
+        message: (
+          "a "
+          + jsonText(kind)
+          + " rotation fork with no "
+          + (if kind == "two-rotations": "other rotation" else: "head")
+        )
+      )
+  "{\"a\":" + a + ",\"b\":" + b + ",\"chain\":" + chain + "],\"kind\":" + jsonText(kind) + "}"
+
+// Rebuilds a key record from the receiver's own genesis key, with the
+// receiver's own forgotten keys: each rotation of `chain` is applied under
+// the rotation rules, apart from the retroactive one. Null when a rotation
+// does not verify, or is signed by a key the receiver forgot.
+pub fn rebuildRecord(
+  doc: str
+  genesis_key: str
+  chain: List<Rotation>
+  forgotten: List<str>
+  verifier: StatementVerifier
+) -> KeyRecord | null:
+  // The receiver's forgotten keys hold from the start, as in the
+  // reference's `record_from_chain`: a rotation signed by a key it forgot
+  // stops the chain, since `rotate` refuses a forgotten current key. A
+  // genesis key that is not 64 lowercase hex digits builds no record.
+  record = recordFromChain(doc, genesis_key, chain, forgotten, verifier)
+  if record is KeyError: return null
+  record
+
+// Whether a shared proof holds for a receiver of the note `doc` whose
+// genesis key is `genesis_key` and who forgets `forgotten`. The proof's own
+// stored record is ignored: the proof is checked against the record
+// rebuilt from the receiver's genesis key and the proof's chain.
+pub fn checkSharedProof(
+  doc: str
+  shared: SharedProof
+  genesis_key: str
+  forgotten: List<str>
+  verifier: StatementVerifier
+) -> bool:
+  record = rebuildRecord(doc, genesis_key, shared.chain, forgotten, verifier) ?: return false
+  proof = shared.proof
+  if proof is ServerForkProof: return isServerFork(doc, proof.a, proof.b, record, verifier)
+  if proof is RotationForkProof:
+    head = proof.head
+    other = proof.other
+    if proof.kind == "rotation-then-head" and head is HeadStatement:
+      return rotationHeadProof(doc, proof.rotation, head, record, verifier) != null
+    if proof.kind == "two-rotations" and other is Rotation:
+      return twoRotationsProof(doc, proof.rotation, other, record, verifier) != null
+  false

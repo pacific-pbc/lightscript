@@ -1,0 +1,1215 @@
+// lock_test: connections to one database in one process, through the lock
+// registry (registry/registry.lsc). Each connection's database file is an
+// os.SharedFile over the same fault.Disk file, with the registry's Table,
+// so they exclude each other by unixLock's rules over unixInodeInfo, as
+// two processes do over the OS's locks. The journal is the Disk's one
+// journal file, as on a file system.
+import sqlite/api
+import sqlite/btree
+import sqlite/os
+import sqlite/pager
+import check
+import fault
+import registry
+
+pub fn run[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  now counts <= writerCases(counts)
+  now counts <= readerCases(counts)
+  now counts <= reservedCases(counts)
+  now counts <= exclusiveCases(counts)
+  now counts <= walSwitchCases(counts)
+  now counts <= closeCases(counts)
+  now counts <= walCases(counts)
+  now counts <= walFailCases(counts)
+  now counts <= sharedCases(counts)
+  now counts <= sharedReadOnlyCases(counts)
+  now counts <= sharedReadOnlyCkptCases(counts)
+  now counts <= sharedPinCases(counts)
+  now counts <= closeLogFailCases(counts)
+  now counts <= restartFailCases(counts)
+  now counts <= progressCases(counts)
+  counts
+
+fn same[log](counts: check.Counts, name: str, got: str, want: str) -> check.Counts:
+  check.tally(counts, check.same("lock", name, got, want).await)
+
+// A small cache, so statements read pages again from the file.
+fn options() -> pager.Options:
+  pager.Options(
+    memory: false
+    no_sync: false
+    full_sync: true
+    seed: 7
+    cache_pages: 8
+    omit_journal: false
+    read_only: false
+  )
+
+fn shared(d: fault.Disk, t: registry.Table) -> os.SharedFile:
+  os.sharedFile(
+    fault.database(d) as os.File,
+    os.NoRanges() as os.RangeLocks,
+    t as os.LockTable
+    "db"
+  )
+
+fn connect(d: fault.Disk, t: registry.Table) -> api.Database | api.SqlError:
+  opened = btree.openPaged(
+    pager.open(shared(d, t) as os.File, fault.journal(d) as os.File, options(), 512)
+  )
+  if opened is btree.Rc: return api.errorOf(opened.code, api.errorText(opened.code))
+  api.openOn(opened)
+
+// connect, with the Disk's log file as the -wal.
+fn connectWal(d: fault.Disk, t: registry.Table) -> api.Database | api.SqlError:
+  opened = btree.openPaged(
+    pager.openWithLog(
+      shared(d, t) as os.File,
+      fault.journal(d) as os.File,
+      fault.log(d) as os.File
+      options()
+      512
+    )
+  )
+  if opened is btree.Rc: return api.errorOf(opened.code, api.errorText(opened.code))
+  api.openOn(opened)
+
+// connectWal over the registry's wal-index (pager.openWithShm), so that
+// the connections share WAL mode (docs/wal.md, "The shared index"). The
+// database file is powersafe, as a unix file is by default, so that the
+// log's size and frame counts are the shell's.
+fn connectShared(d: fault.Disk, t: registry.Table) -> api.Database | api.SqlError:
+  connectSharedWith(d, t, options())
+
+fn connectSharedWith(
+  d: fault.Disk
+  t: registry.Table
+  opts: pager.Options
+) -> api.Database | api.SqlError:
+  connectSharedOn(d, t as os.LockTable, opts, os.NoRanges() as os.RangeLocks)
+
+// connectSharedWith through any LockTable, with `ranges` as the file's OS
+// locks.
+fn connectSharedOn(
+  d: fault.Disk
+  t: os.LockTable
+  opts: pager.Options
+  ranges: os.RangeLocks
+) -> api.Database | api.SqlError:
+  db = os.sharedFile(fault.powersafe(fault.database(d)) as os.File, ranges, t, "db")
+  opened = btree.openPaged(
+    pager.openWithShm(
+      db as os.File,
+      fault.journal(d) as os.File,
+      fault.log(d) as os.File,
+      os.tableShm(t, "db", ranges) as os.Shm
+      opts
+      512
+    )
+  )
+  if opened is btree.Rc: return api.errorOf(opened.code, api.errorText(opened.code))
+  api.openOn(opened)
+
+fn errText(e: api.SqlError) -> str:
+  f'${api.errorCode(e)}: ${api.errorMessage(e)}'
+
+fn execText(r: null | api.SqlError) -> str:
+  if r is api.SqlError: return errText(r)
+  "ok"
+
+// Each row's columns as text, joined by commas, rows by spaces.
+fn rowsText(r: api.Rows | api.SqlError) -> str:
+  if r is api.SqlError: return errText(r)
+  let out = ""
+  for row in r.rows:
+    let s = ""
+    let i = 0
+    while i < row.length():
+      t = row.text(i) ?: "NULL"
+      now s = if i == 0: t else: s + "," + t
+      now i = i.add(1, saturate)
+    now out = if out == "": s else: out + " " + s
+  out
+
+// The parts, joined by "; ".
+fn joined(parts: List<str>) -> str:
+  let out = ""
+  for s in parts:
+    now out = if out == "": s else: out + "; " + s
+  out
+
+fn sizeText(s: int | os.Rc) -> str:
+  if s is os.Rc: return "rc " + s.code.text()
+  s.text()
+
+fn readText(r: os.Read | os.Rc) -> str:
+  if r is os.Rc: return "rc " + r.code.text()
+  r.data.hex()
+
+fn reservedText(r: bool | os.Rc) -> str:
+  if r is os.Rc: return "rc " + r.code.text()
+  r.text()
+
+fn rcText(r: null | os.Rc) -> str:
+  if r is os.Rc: return "rc " + r.code.text()
+  "ok"
+
+fn query(mut db: api.Database, sql: str) -> str:
+  rowsText(now db.query(sql, []))
+
+// A Disk with table t(a) holding 1, a Registry, and two connections.
+struct Pair:
+  d: fault.Disk
+  r: registry.Registry
+  a: api.Database
+  b: api.Database
+
+fn pair() -> Pair | str:
+  d = fault.newDisk()
+  r = registry.newRegistry()
+  t = registry.table(r)
+  first = connect(d, t)
+  if first is api.SqlError: return "open: " + errText(first)
+  mut a = first
+  made = now a.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+  if made is api.SqlError: return "create: " + errText(made)
+  second = connect(d, t)
+  if second is api.SqlError: return "open: " + errText(second)
+  Pair(d: d, r: r, a: a, b: second)
+
+// How many files the registry holds a lock on.
+fn heldText(r: registry.Registry) -> str:
+  n <= r.count()
+  n.text() + " locked"
+
+// A writer here holds RESERVED: a second writer is SQLITE_BUSY, and gets
+// in once the first commits. Readers beside it read the committed rows.
+fn writerCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  p = pair()
+  if p is str: return await same(counts, "writers: setup", p, "ok")
+  mut a = p.a
+  mut b = p.b
+  began = now a.exec("BEGIN; INSERT INTO t VALUES(2)")
+  w1 = now b.exec("INSERT INTO t VALUES(3)")
+  r1 = query(mut b, "SELECT a FROM t ORDER BY a")
+  done = now a.exec("COMMIT")
+  w2 = now b.exec("INSERT INTO t VALUES(3)")
+  r2 = query(mut a, "SELECT a FROM t ORDER BY a")
+  now counts <= same(
+    counts
+    "writers: a second writer is busy until the first commits"
+    joined([execText(began), execText(w1), r1, execText(done), execText(w2), r2])
+    "ok; 5: database is locked; 1; ok; ok; 1 2 3"
+  )
+  now a.close()
+  now b.close()
+  h <= heldText(p.r)
+  now counts <= same(counts, "writers: closed, no lock is left", h, "0 locked")
+  counts
+
+// A reader here, in a read transaction, holds off a writer's commit, as
+// a reader in another process does: the writer stops at PENDING, which
+// holds off new readers, so it gets in once the reader ends.
+fn readerCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  p = pair()
+  if p is str: return await same(counts, "readers: setup", p, "ok")
+  mut a = p.a
+  mut b = p.b
+  t = registry.table(p.r)
+  third = connect(p.d, t)
+  if third is api.SqlError:
+    return await same(counts, "readers: a third connection", errText(third), "a Database")
+  mut c = third
+  began = now a.exec("BEGIN")
+  read = query(mut a, "SELECT count(*) FROM t")
+  // An autocommit write whose commit is busy rolls back (sqlite3VdbeHalt).
+  w1 = now b.exec("INSERT INTO t VALUES(2)")
+  after1 = query(mut c, "SELECT count(*) FROM t")
+  now counts <= same(
+    counts
+    "readers: an autocommit write beside a reader is busy, and rolls back"
+    joined([execText(began), read, execText(w1), after1])
+    "ok; 1; 5: database is locked; 1"
+  )
+  // A COMMIT that is busy keeps the transaction, at PENDING.
+  w2 = now b.exec("BEGIN; INSERT INTO t VALUES(2)")
+  c1 = now b.exec("COMMIT")
+  kept = b.inTransaction()
+  r1 = query(mut c, "SELECT count(*) FROM t")
+  ended = now a.exec("COMMIT")
+  c2 = now b.exec("COMMIT")
+  r2 = query(mut c, "SELECT a FROM t ORDER BY a")
+  now counts <= same(
+    counts
+    "readers: a busy COMMIT keeps its transaction at PENDING, which holds off a new reader"
+    joined([execText(w2), execText(c1) + " " + kept.text(), r1, execText(ended), execText(c2), r2])
+    "ok; 5: database is locked true; 5: database is locked; ok; ok; 1 2"
+  )
+  r3 = query(mut a, "SELECT a FROM t ORDER BY a")
+  now counts <= same(counts, "readers: the first reader sees the commit", r3, "1 2")
+  now a.close()
+  now b.close()
+  now c.close()
+  h <= heldText(p.r)
+  now counts <= same(counts, "readers: closed, no lock is left", h, "0 locked")
+  counts
+
+// A writer here at RESERVED, with its journal on disk: another
+// connection's checkReservedLock sees it through the registry, as
+// unixCheckReservedLock sees pInode->eFileLock, and a reader reads the
+// committed rows and leaves the journal alone. The journal's header is
+// still zero until the commit, so the pager's hot-journal test would pass
+// it over without the registry too; the probe is what tells them apart.
+fn reservedCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  p = pair()
+  if p is str: return await same(counts, "reserved: setup", p, "ok")
+  mut a = p.a
+  mut b = p.b
+  began = now a.exec("BEGIN; INSERT INTO t VALUES(2)")
+  mut probe = shared(p.d, registry.table(p.r))
+  seen = now probe.checkReservedLock()
+  now probe.close()
+  before <= p.d.size(1)
+  head <= p.d.read(1, 0, 8)
+  r1 = query(mut b, "SELECT a FROM t ORDER BY a")
+  after <= p.d.size(1)
+  done = now a.exec("COMMIT")
+  r2 = query(mut b, "SELECT a FROM t ORDER BY a")
+  now counts <= same(
+    counts
+    "reserved: a reader beside a writer's journal reads the committed rows"
+    joined(
+      [
+        execText(began),
+        sizeText(before) + " " + readText(head)
+        reservedText(seen)
+        r1
+        sizeText(after)
+        execText(done)
+        r2
+      ]
+    )
+    "ok; 1032 0000000000000000; true; 1; 1032; ok; 1 2"
+  )
+  now a.close()
+  now b.close()
+  h <= heldText(p.r)
+  now counts <= same(counts, "reserved: closed, no lock is left", h, "0 locked")
+  counts
+
+// BEGIN EXCLUSIVE takes EXCLUSIVE in rollback mode (sqlite3PagerBegin's
+// exFlag), so another connection neither reads nor writes; beside a
+// reader it is busy, and lets go of every lock. A write transaction takes
+// EXCLUSIVE at commit even with no page written (vdbeCommit's
+// sqlite3PagerExclusiveLock), and VACUUM at its start. As the 3.54.0
+// shell gives them, with .connection (recorded 14:40 UTC Oct 13 2026).
+fn exclusiveCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  p = pair()
+  if p is str: return await same(counts, "exclusive: setup", p, "ok")
+  mut a = p.a
+  mut b = p.b
+  third = connect(p.d, registry.table(p.r))
+  if third is api.SqlError:
+    return await same(counts, "exclusive: a third connection", errText(third), "a Database")
+  mut c = third
+  began = now a.exec("BEGIN EXCLUSIVE")
+  r1 = query(mut b, "SELECT a FROM t ORDER BY a")
+  w1 = now b.exec("INSERT INTO t VALUES(3)")
+  done = now a.exec("INSERT INTO t VALUES(2); COMMIT")
+  r2 = query(mut b, "SELECT a FROM t ORDER BY a")
+  now counts <= same(
+    counts
+    "exclusive: BEGIN EXCLUSIVE holds off a reader and a writer"
+    joined([execText(began), r1, execText(w1), execText(done), r2])
+    "ok; 5: database is locked; 5: database is locked; ok; 1 2"
+  )
+  rb = now b.exec("BEGIN")
+  read = query(mut b, "SELECT count(*) FROM t")
+  ex = now a.exec("BEGIN EXCLUSIVE")
+  in_ex = a.inTransaction()
+  rc = query(mut c, "SELECT count(*) FROM t")
+  im = now a.exec("BEGIN IMMEDIATE; ROLLBACK")
+  eb = now b.exec("COMMIT")
+  now counts <= same(
+    counts
+    "exclusive: BEGIN EXCLUSIVE beside a reader is busy, and keeps no lock"
+    joined([execText(rb), read, execText(ex) + " " + in_ex.text(), rc, execText(im), execText(eb)])
+    "ok; 2; 5: database is locked false; 2; ok; ok"
+  )
+  rb2 = now b.exec("BEGIN")
+  read2 = query(mut b, "SELECT count(*) FROM t")
+  u1 = now a.exec("UPDATE t SET a = 5 WHERE 0")
+  in_u1 = a.inTransaction()
+  u2 = now a.exec("BEGIN; UPDATE t SET a = 5 WHERE 0")
+  c1 = now a.exec("COMMIT")
+  kept = a.inTransaction()
+  rc2 = query(mut c, "SELECT count(*) FROM t")
+  eb2 = now b.exec("COMMIT")
+  c2 = now a.exec("COMMIT")
+  now counts <= same(
+    counts
+    "exclusive: a write that changed no page is busy at commit beside a reader"
+    joined(
+      [
+        execText(rb2)
+        read2,
+        execText(u1) + " " + in_u1.text()
+        execText(u2),
+        execText(c1) + " " + kept.text()
+        rc2
+        execText(eb2)
+        execText(c2)
+      ]
+    )
+    "ok; 2; 5: database is locked false; ok; 5: database is locked true; 5: database is locked; ok; ok"
+  )
+  rb3 = now b.exec("BEGIN")
+  read3 = query(mut b, "SELECT count(*) FROM t")
+  i1 = now a.exec("BEGIN IMMEDIATE")
+  c3 = now a.exec("COMMIT")
+  eb3 = now b.exec("COMMIT")
+  c4 = now a.exec("COMMIT")
+  rb4 = now b.exec("BEGIN")
+  read4 = query(mut b, "SELECT count(*) FROM t")
+  v1 = now a.exec("VACUUM")
+  eb4 = now b.exec("COMMIT")
+  v2 = now a.exec("VACUUM")
+  now counts <= same(
+    counts
+    "exclusive: BEGIN IMMEDIATE's COMMIT and VACUUM are busy beside a reader"
+    joined(
+      [
+        execText(rb3)
+        read3
+        execText(i1)
+        execText(c3)
+        execText(eb3)
+        execText(c4)
+        execText(rb4)
+        read4
+        execText(v1)
+        execText(eb4)
+        execText(v2)
+      ]
+    )
+    "ok; 2; ok; 5: database is locked; ok; ok; ok; 2; 5: database is locked; ok; ok"
+  )
+  now a.close()
+  now b.close()
+  now c.close()
+  h <= heldText(p.r)
+  now counts <= same(counts, "exclusive: closed, no lock is left", h, "0 locked")
+  counts
+
+// PRAGMA journal_mode=WAL sets page 1's versions in a transaction that
+// takes EXCLUSIVE at once (sqlite3BtreeSetVersion, wrflag 2). Beside a
+// reader it is busy, and the mode and autocommit stay as they were; once
+// the reader commits it goes into WAL. Recorded against the 3.54.0 shell
+// at 16:07 UTC Oct 13 2026: 2, database is locked, delete, 2, wal, 2. The
+// engine's mode on a file is TRUNCATE where SQLite's is DELETE, until a
+// delete call on the os seam. The last read comes after the first
+// connection closes, as here a connection in WAL mode holds EXCLUSIVE
+// (walCases).
+fn walSwitchCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  d = fault.newDisk()
+  r = registry.newRegistry()
+  t = registry.table(r)
+  first = connectWal(d, t)
+  if first is api.SqlError: return await same(counts, "wal switch: setup", errText(first), "ok")
+  mut a = first
+  made = now a.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1),(2)")
+  second = connectWal(d, t)
+  if second is api.SqlError: return await same(counts, "wal switch: setup", errText(second), "ok")
+  mut b = second
+  rb = now b.exec("BEGIN")
+  read = query(mut b, "SELECT count(*) FROM t")
+  w1 = query(mut a, "PRAGMA journal_mode=WAL")
+  in_w1 = a.inTransaction()
+  m1 = query(mut a, "PRAGMA journal_mode")
+  read2 = query(mut b, "SELECT count(*) FROM t")
+  eb = now b.exec("COMMIT")
+  w2 = query(mut a, "PRAGMA journal_mode=WAL")
+  now a.close()
+  read3 = query(mut b, "SELECT count(*) FROM t")
+  now b.close()
+  h <= heldText(r)
+  await same(
+    counts
+    "exclusive: PRAGMA journal_mode=WAL beside a reader is busy, and keeps the mode"
+    joined(
+      [
+        execText(made)
+        execText(rb)
+        read,
+        w1 + " " + in_w1.text()
+        m1
+        read2
+        execText(eb)
+        w2
+        read3
+        h
+      ]
+    )
+    "ok; ok; 2; 5: database is locked false; truncate; 2; ok; wal; 2; 0 locked"
+  )
+
+// A switch a test turns on: from then on, Flaky's unlocks fail.
+service Switch:
+  let on: bool = false
+
+  fn set(v: bool):
+    now on = v
+
+  fn get() -> bool:
+    on
+
+fn newSwitch() -> Switch:
+  Switch()
+
+// Range locks that every lock call grants, as NoRanges does, and whose
+// unlocks fail with SQLITE_IOERR once the switch is on, as fcntl's can.
+struct Flaky impl os.RangeLocks:
+  s: Switch
+
+  fn lockRange(mut self, start: int, length: int, shared: bool) -> bool | os.Rc:
+    true
+
+  fn unlockRange(mut self, start: int, length: int) -> null | os.Rc:
+    on <= self.s.get()
+    if on: return os.Rc(code: 10)
+    null
+
+// unixClose after a failed unlock. A connection at RESERVED whose OS
+// unlock fails keeps its level in the inode while another connection has
+// the file open, so that one still can't write, as unixInodeInfo keeps
+// eFileLock. The last close drops the inode (releaseInodeInfo), so no
+// lock is left with no connection to hold it. A second close of one
+// connection counts once, as sqlite3OsClose closes a file once.
+fn closeCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  d = fault.newDisk()
+  r = registry.newRegistry()
+  s = newSwitch()
+  mut a = os.sharedFile(
+    fault.database(d) as os.File,
+    Flaky(s: s) as os.RangeLocks,
+    registry.table(r) as os.LockTable
+    "db"
+  )
+  mut b = shared(d, registry.table(r))
+  l1 = now a.lock(os.sharedLock())
+  l2 = now a.lock(os.reservedLock())
+  await s.set(true)
+  u1 = now a.unlock(os.noLock())
+  now a.close()
+  h1 <= heldText(r)
+  l3 = now b.lock(os.sharedLock())
+  l4 = now b.lock(os.reservedLock())
+  u2 = now b.unlock(os.noLock())
+  h2 <= heldText(r)
+  now b.close()
+  h3 <= heldText(r)
+  now counts <= same(
+    counts
+    "close: a failed unlock holds the others off until the last close"
+    joined(
+      [
+        rcText(l1) + " " + rcText(l2)
+        rcText(u1)
+        h1,
+        rcText(l3) + " " + rcText(l4) + " " + rcText(u2)
+        h2
+        h3
+      ]
+    )
+    "ok ok; rc 2058; 1 locked; ok rc 5 ok; 1 locked; 0 locked"
+  )
+  mut c = shared(d, registry.table(r))
+  mut e = shared(d, registry.table(r))
+  l5 = now c.lock(os.sharedLock())
+  l6 = now e.lock(os.sharedLock())
+  now c.close()
+  now c.close()
+  h4 <= heldText(r)
+  l7 = now e.lock(os.reservedLock())
+  now e.close()
+  h5 <= heldText(r)
+  now counts <= same(
+    counts
+    "close: a second close counts once"
+    joined([rcText(l5) + " " + rcText(l6), h4, rcText(l7), h5])
+    "ok ok; 1 locked; ok; 0 locked"
+  )
+  counts
+
+// WAL mode until the registry holds the wal-index (docs/wal.md, takeaway
+// 2): a connection in WAL mode holds EXCLUSIVE on the database file, so
+// another connection here is SQLITE_BUSY, to read and to write, until the
+// first closes. That close checkpoints the log, and the other connection
+// then reads every row, in WAL mode too. SQLite with a -shm lets both in;
+// this keeps the one index safe until the registry shares it.
+fn walCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  d = fault.newDisk()
+  r = registry.newRegistry()
+  t = registry.table(r)
+  first = connectWal(d, t)
+  if first is api.SqlError: return await same(counts, "wal: setup", errText(first), "ok")
+  mut a = first
+  made = now a.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+  second = connectWal(d, t)
+  if second is api.SqlError: return await same(counts, "wal: setup", errText(second), "ok")
+  mut b = second
+  mode = query(mut a, "PRAGMA journal_mode=WAL")
+  w = now a.exec("INSERT INTO t VALUES(2)")
+  r1 = query(mut b, "SELECT a FROM t ORDER BY a")
+  w1 = now b.exec("INSERT INTO t VALUES(3)")
+  now a.close()
+  r2 = query(mut b, "SELECT a FROM t ORDER BY a")
+  m2 = query(mut b, "PRAGMA journal_mode")
+  w2 = now b.exec("INSERT INTO t VALUES(3)")
+  r3 = query(mut b, "SELECT a FROM t ORDER BY a")
+  now b.close()
+  h <= heldText(r)
+  await same(
+    counts
+    "wal: a second connection is busy until the WAL connection closes"
+    joined([execText(made), mode, execText(w), r1, execText(w1), r2, m2, execText(w2), r3, h])
+    "ok; wal; ok; 5: database is locked; 5: database is locked; 1 2; wal; ok; 1 2 3; 0 locked"
+  )
+
+// A failed read of the database's size in WAL mode ends the read and keeps
+// EXCLUSIVE, as pager_unlock does: the second connection is still busy,
+// and the first reads again once the disk works.
+fn walFailCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  d = fault.newDisk()
+  r = registry.newRegistry()
+  t = registry.table(r)
+  first = connectWal(d, t)
+  if first is api.SqlError: return await same(counts, "wal fail: setup", errText(first), "ok")
+  mut a = first
+  made = now a.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+  second = connectWal(d, t)
+  if second is api.SqlError: return await same(counts, "wal fail: setup", errText(second), "ok")
+  mut b = second
+  mode = query(mut a, "PRAGMA journal_mode=WAL")
+  w = now a.exec("INSERT INTO t VALUES(2)")
+  // The SELECT's one operation is the size read (SQLITE_IOERR_FSTAT).
+  n <= d.count()
+  await d.failAt(n.add(1, saturate), false)
+  r1 = query(mut a, "SELECT a FROM t ORDER BY a")
+  m <= d.count()
+  await d.failAt(-1, false)
+  r2 = query(mut b, "SELECT a FROM t ORDER BY a")
+  r3 = query(mut a, "SELECT a FROM t ORDER BY a")
+  now a.close()
+  r4 = query(mut b, "SELECT a FROM t ORDER BY a")
+  now b.close()
+  h <= heldText(r)
+  await same(
+    counts
+    "wal fail: a failed size read keeps the lock"
+    joined([execText(made), mode, execText(w), f'${m.sub(n, saturate)} ops', r1, r2, r3, r4, h])
+    "ok; wal; ok; 1 ops; 1802: disk I/O error; 5: database is locked; 1 2; 1 2; 0 locked"
+  )
+
+// Two connections in WAL mode over the registry's wal-index, step by step
+// as two connections of the 3.54.0 shell give them on one file of 512-byte
+// pages (`.connection 1`, recorded Oct 12 2026, docs/wal.md, "Tests",
+// item 6).
+fn sharedCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  d = fault.newDisk()
+  r = registry.newRegistry()
+  t = registry.table(r)
+  first = connectShared(d, t)
+  if first is api.SqlError: return await same(counts, "shared wal: setup", errText(first), "ok")
+  mut a = first
+  made = now a.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+  second = connectShared(d, t)
+  if second is api.SqlError: return await same(counts, "shared wal: setup", errText(second), "ok")
+  mut b = second
+  all = "SELECT group_concat(a, ' ') FROM t"
+  b0 = query(mut b, "SELECT count(*) FROM t")
+  mode = query(mut a, "PRAGMA journal_mode=WAL")
+  w2 = now a.exec("INSERT INTO t VALUES(2)")
+  r1 = query(mut b, all)
+  m1 = query(mut b, "PRAGMA journal_mode")
+  w3 = now b.exec("INSERT INTO t VALUES(3)")
+  r2 = query(mut a, all)
+  lm = query(mut a, "PRAGMA locking_mode")
+  now counts <= same(
+    counts
+    "shared wal: both connections read and write"
+    joined([execText(made), b0, mode, execText(w2), r1, m1, execText(w3), r2, lm])
+    "ok; 1; wal; ok; 1 2; wal; ok; 1 2 3; normal"
+  )
+  // A reader keeps its snapshot while the other connection commits.
+  s1 = now b.exec("BEGIN")
+  s2 = query(mut b, all)
+  w4 = now a.exec("INSERT INTO t VALUES(4)")
+  s3 = query(mut b, all)
+  s4 = now b.exec("COMMIT")
+  s5 = query(mut b, all)
+  now counts <= same(
+    counts
+    "shared wal: a reader keeps its snapshot"
+    joined([execText(s1), s2, execText(w4), s3, execText(s4), s5])
+    "ok; 1 2 3; ok; 1 2 3; ok; 1 2 3 4"
+  )
+  // One writer at a time (WAL_WRITE_LOCK).
+  x1 = now a.exec("BEGIN; INSERT INTO t VALUES(5)")
+  x2 = now b.exec("INSERT INTO t VALUES(6)")
+  x3 = now a.exec("COMMIT")
+  x4 = now b.exec("INSERT INTO t VALUES(6)")
+  now counts <= same(
+    counts
+    "shared wal: a second writer is busy"
+    joined([execText(x1), execText(x2), execText(x3), execText(x4)])
+    "ok; 5: database is locked; ok; ok"
+  )
+  // A write from a snapshot that another commit passed is
+  // SQLITE_BUSY_SNAPSHOT.
+  y1 = now b.exec("BEGIN")
+  y2 = query(mut b, "SELECT count(*) FROM t")
+  y3 = now a.exec("INSERT INTO t VALUES(7)")
+  y4 = now b.exec("INSERT INTO t VALUES(8)")
+  y5 = now b.exec("ROLLBACK")
+  now counts <= same(
+    counts
+    "shared wal: a write from an old snapshot"
+    joined([execText(y1), y2, execText(y3), execText(y4), execText(y5)])
+    "ok; 6; ok; 517: database is locked; ok"
+  )
+  // A checkpoint stops at a reader's mark; RESTART waits for no reader.
+  z1 = now b.exec("BEGIN")
+  z2 = query(mut b, "SELECT count(*) FROM t")
+  z3 = now a.exec("INSERT INTO t VALUES(9)")
+  c1 = query(mut a, "PRAGMA wal_checkpoint")
+  c2 = query(mut a, "PRAGMA wal_checkpoint(RESTART)")
+  z4 = now b.exec("COMMIT")
+  c3 = query(mut a, "PRAGMA wal_checkpoint(RESTART)")
+  z5 = now a.exec("INSERT INTO t VALUES(10)")
+  c4 = query(mut a, "PRAGMA wal_checkpoint(NOOP)")
+  c5 = query(mut a, "PRAGMA wal_checkpoint(TRUNCATE)")
+  now counts <= same(
+    counts
+    "shared wal: checkpoints beside a reader"
+    joined([execText(z1), z2, execText(z3), c1, c2, execText(z4), c3, execText(z5), c4, c5])
+    "ok; 7; ok; 0,7,6; 1,7,6; ok; 0,7,7; ok; 0,1,0; 0,0,0"
+  )
+  // Leaving WAL needs the file to itself. A connection that closes beside
+  // another leaves the log as it is; the last one checkpoints it and cuts
+  // it to nothing.
+  l1 = query(mut a, "PRAGMA journal_mode=TRUNCATE")
+  l2 = now a.exec("INSERT INTO t VALUES(11)")
+  now a.close()
+  l3 = query(mut b, all)
+  l4 = query(mut b, "PRAGMA wal_checkpoint(NOOP)")
+  mut lf = fault.log(d)
+  size1 <= now lf.size()
+  now b.close()
+  size2 <= now lf.size()
+  h <= heldText(r)
+  mapped <= r.shmCount()
+  now counts <= same(
+    counts
+    "shared wal: closes"
+    joined([l1, execText(l2), l3, l4, sizeText(size1), sizeText(size2), h, f'${mapped} mapped'])
+    "5: database is locked; ok; 1 2 3 4 5 6 7 9 10 11; 0,1,0; 568; 0; 0 locked; 0 mapped"
+  )
+  // A fresh connection reads every row from the database file.
+  fresh = connectWal(d, t)
+  if fresh is api.SqlError: return await same(counts, "shared wal: fresh", errText(fresh), "ok")
+  mut c = fresh
+  f1 = query(mut c, all)
+  f2 = query(mut c, "PRAGMA journal_mode")
+  f3 = query(mut c, "PRAGMA integrity_check")
+  now c.close()
+  await same(counts, "shared wal: fresh", joined([f1, f2, f3]), "1 2 3 4 5 6 7 9 10 11; wal; ok")
+
+// A read-only connection beside a writer, over the registry's index, as
+// the 3.54.0 shell gives it with `.open --readonly` (recorded Oct 12
+// 2026): it joins the index the writer pins, reads its commits, and
+// writes nothing. Neither close checkpoints: the writer's is beside a
+// reader, and the reader's is read-only. The next writer's close does.
+fn sharedReadOnlyCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  d = fault.newDisk()
+  r = registry.newRegistry()
+  t = registry.table(r)
+  first = connectShared(d, t)
+  if first is api.SqlError:
+    return await same(counts, "shared wal, read-only: setup", errText(first), "ok")
+  mut a = first
+  made = now a.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+  mode = query(mut a, "PRAGMA journal_mode=WAL")
+  w2 = now a.exec("INSERT INTO t VALUES(2)")
+  mut ro = options()
+  now ro.read_only = true
+  second = connectSharedWith(d, t, ro)
+  if second is api.SqlError:
+    return await same(counts, "shared wal, read-only: setup", errText(second), "ok")
+  mut b = second
+  all = "SELECT group_concat(a, ' ') FROM t"
+  r1 = query(mut b, all)
+  w3 = now a.exec("INSERT INTO t VALUES(3)")
+  r2 = query(mut b, all)
+  w4 = now b.exec("INSERT INTO t VALUES(4)")
+  now a.close()
+  r3 = query(mut b, all)
+  mut lf = fault.log(d)
+  size1 <= now lf.size()
+  now b.close()
+  size2 <= now lf.size()
+  h <= heldText(r)
+  mapped <= r.shmCount()
+  now counts <= same(
+    counts
+    "shared wal, read-only: beside a writer"
+    joined(
+      [
+        execText(made)
+        mode
+        execText(w2)
+        r1
+        execText(w3)
+        r2
+        execText(w4)
+        r3
+        sizeText(size1)
+        sizeText(size2)
+        h
+        f'${mapped} mapped'
+      ]
+    )
+    "ok; wal; ok; 1 2; ok; 1 2 3; 8: attempt to write a readonly database; 1 2 3; 1104; 1104; 0 locked; 0 mapped"
+  )
+  third = connectShared(d, t)
+  if third is api.SqlError:
+    return await same(counts, "shared wal, read-only: after", errText(third), "ok")
+  mut c = third
+  f1 = query(mut c, all)
+  f2 = query(mut c, "PRAGMA integrity_check")
+  now c.close()
+  size3 <= now lf.size()
+  await same(
+    counts
+    "shared wal, read-only: the next writer's close"
+    joined([f1, f2, sizeText(size3)])
+    "1 2 3; ok; 0"
+  )
+
+// A read-only connection's checkpoints take the CKPT and WRITE locks, as
+// wal.c's do (lines 4428 and 4444-4450): beside a writer's open
+// transaction, FULL, RESTART and TRUNCATE are busy, and the commit keeps
+// its row. Over a log with every frame copied, its TRUNCATE empties the
+// log. Every row is the 3.54.0 shell's, the reader opened with
+// `.open --readonly` (recorded 17:08 UTC Oct 12 2026).
+fn sharedReadOnlyCkptCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  d = fault.newDisk()
+  r = registry.newRegistry()
+  t = registry.table(r)
+  first = connectShared(d, t)
+  if first is api.SqlError:
+    return await same(counts, "shared wal, read-only checkpoints: setup", errText(first), "ok")
+  mut a = first
+  mode = query(mut a, "PRAGMA journal_mode=WAL")
+  made = now a.exec("CREATE TABLE t(a, b)")
+  i1 = now a.exec("INSERT INTO t VALUES(1, 'x')")
+  i2 = now a.exec("INSERT INTO t VALUES(2, 'y')")
+  k0 = query(mut a, "PRAGMA wal_checkpoint")
+  b1 = now a.exec("BEGIN")
+  i3 = now a.exec("INSERT INTO t VALUES(3, 'z')")
+  mut ro = options()
+  now ro.read_only = true
+  second = connectSharedWith(d, t, ro)
+  if second is api.SqlError:
+    return await same(counts, "shared wal, read-only checkpoints: setup", errText(second), "ok")
+  mut b = second
+  n1 = query(mut b, "SELECT count(*) FROM t")
+  k1 = query(mut b, "PRAGMA wal_checkpoint(FULL)")
+  k2 = query(mut b, "PRAGMA wal_checkpoint(RESTART)")
+  k3 = query(mut b, "PRAGMA wal_checkpoint(TRUNCATE)")
+  c1 = now a.exec("COMMIT")
+  n2 = query(mut a, "SELECT count(*) FROM t")
+  mut lf = fault.log(d)
+  size1 <= now lf.size()
+  s1 = joined([mode, execText(made), execText(i1), execText(i2), k0, execText(b1), execText(i3)])
+  now counts <= same(
+    counts
+    "shared wal, read-only: checkpoints beside a write"
+    joined([s1, n1, k1, k2, k3, execText(c1), n2, sizeText(size1)])
+    "wal; ok; ok; ok; 0,4,4; ok; ok; 2; 1,4,4; 1,4,4; 1,4,4; ok; 3; 2176"
+  )
+  k4 = query(mut a, "PRAGMA wal_checkpoint")
+  k5 = query(mut b, "PRAGMA wal_checkpoint(TRUNCATE)")
+  size2 <= now lf.size()
+  n3 = query(mut b, "SELECT count(*) FROM t")
+  i4 = now a.exec("INSERT INTO t VALUES(4, 'w')")
+  n4 = query(mut a, "SELECT count(*) FROM t")
+  ic = query(mut a, "PRAGMA integrity_check")
+  now b.close()
+  now a.close()
+  h <= heldText(r)
+  mapped <= r.shmCount()
+  await same(
+    counts
+    "shared wal, read-only: TRUNCATE over a copied log"
+    joined([k4, k5, sizeText(size2), n3, execText(i4), n4, ic, h, f'${mapped} mapped'])
+    "0,1,1; 0,0,0; 0; 3; ok; 4; ok; 0 locked; 0 mapped"
+  )
+
+// The calls a test's range locks make, in order. A service, as the
+// registry keeps each connection's RangeLocks by value.
+service Calls:
+  let calls: List<str> = []
+
+  fn add(c: str):
+    mut cs = calls
+    now cs.push(c)
+    now calls = cs
+
+  fn text() -> str:
+    let out = ""
+    for c in calls:
+      now out = if out == "": c else: out + " " + c
+    out
+
+fn newCalls() -> Calls:
+  Calls()
+
+// Range locks that grant each call and record it under the connection's
+// name, as os_test's FakeLocks names the ranges: S the shared range, P
+// the pending byte, R the reserved byte. Where `read_only`, a write lock
+// fails, as fcntl refuses one on a file open read-only (EBADF), which
+// unixLock gives as SQLITE_IOERR_LOCK.
+struct Recorder impl os.RangeLocks:
+  c: Calls
+  who: str
+  read_only: bool
+
+  fn lockRange(mut self, start: int, length: int, shared: bool) -> bool | os.Rc:
+    await self.c.add(self.who + ":" + (if shared: "r" else: "w") + rangeName(start, length))
+    if self.read_only and not shared: return os.Rc(code: 10)
+    true
+
+  fn unlockRange(mut self, start: int, length: int) -> null | os.Rc:
+    await self.c.add(self.who + ":u" + rangeName(start, length))
+    null
+
+fn rangeName(start: int, length: int) -> str:
+  if start == os.pendingByte() and length == 1: return "P"
+  if start == os.pendingByte() and length == 2: return "PR"
+  if start == os.reservedByte() and length == 1: return "R"
+  if start == os.sharedFirst() and length == os.sharedSize(): return "S"
+  if start == os.pendingByte() and length == os.sharedSize().add(2, saturate): return "A"
+  start.text() + "+" + length.text()
+
+// A read-only connection that maps the index first, over an empty log,
+// then a writer that pins it, as the 3.54.0 shell gives them with
+// `.open --readonly` first (recorded 16:16 UTC Oct 12 2026). The reader
+// reads each commit. Leaving WAL is 3850 and a checkpoint over frames is
+// 778, and the mode stays WAL. Neither close checkpoints, so the -wal
+// stays 1,104 bytes; the next writer's close empties it.
+//
+// The pin: the reader's own pin fails, so it maps unpinned and holds
+// SHARED through the OS. The writer's pin covers the reader too, so the
+// writer's close leaves it, and the reader's close drops it.
+fn sharedPinCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  d = fault.newDisk()
+  r = registry.newRegistry()
+  t = registry.table(r)
+  setup = connectShared(d, t)
+  if setup is api.SqlError:
+    return await same(counts, "shared wal, pin: setup", errText(setup), "ok")
+  mut s = setup
+  made = now s.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+  mode = query(mut s, "PRAGMA journal_mode=WAL")
+  now s.close()
+  calls = newCalls()
+  mut ro = options()
+  now ro.read_only = true
+  first = connectSharedOn(
+    d,
+    t as os.LockTable
+    ro,
+    Recorder(c: calls, who: "r", read_only: true) as os.RangeLocks
+  )
+  if first is api.SqlError:
+    return await same(counts, "shared wal, pin: setup", errText(first), "ok")
+  mut rd = first
+  all = "SELECT group_concat(a, ' ') FROM t"
+  r1 = query(mut rd, all)
+  c1 <= calls.text()
+  second = connectSharedOn(
+    d,
+    t as os.LockTable
+    options(),
+    Recorder(c: calls, who: "w", read_only: false) as os.RangeLocks
+  )
+  if second is api.SqlError:
+    return await same(counts, "shared wal, pin: setup", errText(second), "ok")
+  mut w = second
+  w2 = now w.exec("INSERT INTO t VALUES(2)")
+  r2 = query(mut rd, all)
+  w3 = now w.exec("INSERT INTO t VALUES(3)")
+  now w.close()
+  c2 <= calls.text()
+  r3 = query(mut rd, all)
+  mut lf = fault.log(d)
+  size1 <= now lf.size()
+  leave = query(mut rd, "PRAGMA journal_mode=TRUNCATE")
+  m = query(mut rd, "PRAGMA journal_mode")
+  r4 = query(mut rd, all)
+  ck = query(mut rd, "PRAGMA wal_checkpoint")
+  now rd.close()
+  c3 <= calls.text()
+  size2 <= now lf.size()
+  h <= heldText(r)
+  mapped <= r.shmCount()
+  now counts <= same(
+    counts
+    "shared wal, pin: a reader first, then a writer"
+    joined([execText(made), mode, r1, execText(w2), r2, execText(w3), r3, sizeText(size1)])
+    "ok; wal; 1; ok; 1 2; ok; 1 2 3; 1104"
+  )
+  now counts <= same(
+    counts
+    "shared wal, pin: read-only refusals"
+    joined([leave, m, r4, ck, sizeText(size2), h, f'${mapped} mapped'])
+    "3850: disk I/O error; wal; 1 2 3; 778: disk I/O error; 1104; 0 locked; 0 mapped"
+  )
+  now counts <= same(
+    counts
+    "shared wal, pin: the reader's OS locks, alone"
+    c1
+    "r:rP r:rS r:uP r:wS"
+  )
+  now counts <= same(
+    counts
+    "shared wal, pin: the writer pins, and its close leaves the pin"
+    c2
+    "r:rP r:rS r:uP r:wS w:wS"
+  )
+  now counts <= same(
+    counts
+    "shared wal, pin: the reader's close drops it"
+    c3
+    "r:rP r:rS r:uP r:wS w:wS r:rS r:uPR r:uA"
+  )
+  third = connectShared(d, t)
+  if third is api.SqlError:
+    return await same(counts, "shared wal, pin: after", errText(third), "ok")
+  mut c = third
+  f1 = query(mut c, all)
+  f2 = query(mut c, "PRAGMA integrity_check")
+  now c.close()
+  size3 <= now lf.size()
+  await same(
+    counts
+    "shared wal, pin: the next writer's close"
+    joined([f1, f2, sizeText(size3)])
+    "1 2 3; ok; 0"
+  )
+
+// A checkpoint that fails while leaving WAL, here at its first write to
+// the database file, keeps WAL mode and drops the connection to SHARED
+// (sqlite3PagerCloseWal, pager.c line 7778), so another connection here
+// reads and writes after it.
+fn closeLogFailCases[log](start: check.Counts) -> check.Counts:
+  d = fault.newDisk()
+  r = registry.newRegistry()
+  t = registry.table(r)
+  first = connectShared(d, t)
+  if first is api.SqlError:
+    return await same(start, "shared wal, failed checkpoint: setup", errText(first), "ok")
+  mut a = first
+  made = now a.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+  mode = query(mut a, "PRAGMA journal_mode=WAL")
+  w2 = now a.exec("INSERT INTO t VALUES(2)")
+  // Operation 4 of the change: after the log's sync, the database's size
+  // and the frame's read, the checkpoint's first write to the database.
+  n <= d.count()
+  await d.failAt(n.add(4, saturate), false)
+  leave = query(mut a, "PRAGMA journal_mode=TRUNCATE")
+  await d.failAt(-1, false)
+  m = query(mut a, "PRAGMA journal_mode")
+  second = connectShared(d, t)
+  if second is api.SqlError:
+    return await same(
+      start
+      "shared wal, failed checkpoint: setup"
+      joined([leave, m, errText(second)])
+      "ok"
+    )
+  mut b = second
+  all = "SELECT group_concat(a, ' ') FROM t"
+  r1 = query(mut b, all)
+  w3 = now b.exec("INSERT INTO t VALUES(3)")
+  r2 = query(mut a, all)
+  now b.close()
+  now a.close()
+  h <= heldText(r)
+  await same(
+    start
+    "shared wal, failed checkpoint: WAL stays, and the lock drops to SHARED"
+    joined([execText(made), mode, execText(w2), leave, m, r1, execText(w3), r2, h])
+    "ok; wal; ok; 778: disk I/O error; wal; 1 2; ok; 1 2 3; 0 locked"
+  )
+
+// The registry's Table, but a SHARED lock on read mark 1 of the index
+// fails with SQLITE_IOERR_SHMLOCK (5130) while the switch is on.
+struct FailingTable impl os.LockTable:
+  t: registry.Table
+  s: Switch
+
+  fn lock(mut self, key: str, ranges: os.RangeLocks, held: int, want: int) -> os.InodeStep:
+    mut t = self.t
+    await now t.lock(key, ranges, held, want)
+
+  fn unlock(mut self, key: str, ranges: os.RangeLocks, held: int, want: int) -> os.InodeStep:
+    mut t = self.t
+    await now t.unlock(key, ranges, held, want)
+
+  fn checkReserved(mut self, key: str, ranges: os.RangeLocks) -> bool | os.Rc:
+    mut t = self.t
+    await now t.checkReserved(key, ranges)
+
+  fn open(mut self, key: str):
+    mut t = self.t
+    await now t.open(key)
+
+  fn close(mut self, key: str):
+    mut t = self.t
+    await now t.close(key)
+
+  fn shmMap(mut self, key: str, ranges: os.RangeLocks, need_pin: bool) -> int | os.Rc:
+    mut t = self.t
+    await now t.shmMap(key, ranges, need_pin)
+
+  fn shmRegion(mut self, key: str, i: int, extend: bool) -> Bytes | null | os.Rc:
+    mut t = self.t
+    await now t.shmRegion(key, i, extend)
+
+  fn shmWrite(mut self, key: str, i: int, offset: int, data: Bytes) -> null | os.Rc:
+    mut t = self.t
+    await now t.shmWrite(key, i, offset, data)
+
+  fn shmLock(mut self, key: str, id: int, offset: int, n: int, flags: int) -> null | os.Rc:
+    on <= self.s.get()
+    if on and offset == 4 and n == 1 and flags == os.shmLock().bitOr(os.shmShared()):
+      return os.Rc(code: 5130)
+    mut t = self.t
+    await now t.shmLock(key, id, offset, n, flags)
+
+  fn shmUnmap(mut self, key: str, id: int, ranges: os.RangeLocks):
+    mut t = self.t
+    await now t.shmUnmap(key, id, ranges)
+
+  fn shmKind(mut self, key: str) -> str:
+    mut t = self.t
+    await now t.shmKind(key)
+
+  fn shmHead(mut self, key: str) -> Bytes | null | os.Rc:
+    mut t = self.t
+    await now t.shmHead(key)
+
+  fn shmMapFile(mut self, key: str, file: os.File, ranges: os.RangeLocks) -> os.FileMapped | os.Rc:
+    mut t = self.t
+    await now t.shmMapFile(key, file, ranges)
+
+// An error in restartLog, at read mark 1 after the log starts over, ends
+// the write as well as the read (pager_unlock in PAGER_ERROR, pager.c
+// lines 1903-1911), so another connection here writes after it.
+fn restartFailCases[log](start: check.Counts) -> check.Counts:
+  d = fault.newDisk()
+  r = registry.newRegistry()
+  t = registry.table(r)
+  sw = newSwitch()
+  first = connectSharedOn(
+    d,
+    FailingTable(t: t, s: sw) as os.LockTable
+    options(),
+    os.NoRanges() as os.RangeLocks
+  )
+  if first is api.SqlError:
+    return await same(start, "shared wal, restart error: setup", errText(first), "ok")
+  mut a = first
+  made = now a.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+  mode = query(mut a, "PRAGMA journal_mode=WAL")
+  w2 = now a.exec("INSERT INTO t VALUES(2)")
+  second = connectShared(d, t)
+  if second is api.SqlError:
+    return await same(start, "shared wal, restart error: setup", errText(second), "ok")
+  mut b = second
+  ck = query(mut a, "PRAGMA wal_checkpoint")
+  // The commit restarts the log, as every frame is in the database.
+  await sw.set(true)
+  w3 = now a.exec("INSERT INTO t VALUES(3)")
+  await sw.set(false)
+  w4 = now b.exec("INSERT INTO t VALUES(4)")
+  all = "SELECT group_concat(a, ' ') FROM t"
+  r1 = query(mut b, all)
+  now a.close()
+  now b.close()
+  h <= heldText(r)
+  await same(
+    start
+    "shared wal, restart error: the write lock goes"
+    joined([execText(made), mode, execText(w2), ck, execText(w3), execText(w4), r1, h])
+    "ok; wal; ok; 0,1,1; 5130: disk I/O error; ok; 1 2 4; 0 locked"
+  )
+
+// A progress handler that stops a statement at its first ask.
+struct StopNow impl os.Progress:
+  fn stop(mut self) -> bool:
+    true
+
+  fn close(mut self):
+    pass
+
+// An interrupted read ends its read transaction as any statement that
+// halts in autocommit mode does (sqlite3VdbeHalt), so it keeps no read
+// mark: the writer's TRUNCATE checkpoint beside it then empties the log
+// (0,0,0, not busy), and the reader reads on afterwards.
+fn progressCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  d = fault.newDisk()
+  r = registry.newRegistry()
+  t = registry.table(r)
+  first = connectShared(d, t)
+  if first is api.SqlError: return await same(counts, "progress: setup", errText(first), "ok")
+  mut a = first
+  mode = query(mut a, "PRAGMA journal_mode=WAL")
+  made = now a.exec("CREATE TABLE t(a); INSERT INTO t VALUES (1), (2), (3)")
+  second = connectShared(d, t)
+  if second is api.SqlError: return await same(counts, "progress: setup", errText(second), "ok")
+  mut b = second
+  now b.setProgress(10, StopNow() as os.Progress)
+  q = query(
+    mut b
+    "SELECT count(*) FROM t, (WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i < 100000) SELECT i FROM r)"
+  )
+  inside = b.inTransaction()
+  k = query(mut a, "PRAGMA wal_checkpoint(TRUNCATE)")
+  now b.setProgress(0, null)
+  n = query(mut b, "SELECT count(*) FROM t")
+  now b.close()
+  now a.close()
+  h <= heldText(r)
+  await same(
+    counts
+    "progress: an interrupted read keeps no read mark"
+    joined([mode, execText(made), q, f'${inside}', k, n, h])
+    "wal; ok; 9: interrupted; false; 0,0,0; 3; 0 locked"
+  )

@@ -1,0 +1,2484 @@
+// heap: the allocator, in place of src/runtime.ll's (docs/runtime-in-
+// lightscript.md, section 8). Each function keeps the IR's symbol and
+// types: generated code, the other units and the task and I/O modules call
+// them by symbol, as the Rust lsc's runtime text did until it went, and
+// tests read the globals by name. Each `if` tests what the IR's branch
+// tested.
+//
+// Every buffer starts with a 40-byte header: the reference count, the byte
+// capacity, the free link, the drop callback and the number of initialized
+// elements, at 0, 8, 16, 24 and 32 (`%lsc.header`). Sequence lengths count
+// elements. A header is 8-byte aligned, so each field's access is
+// `loadAligned` or `storeAligned`.
+//
+// Bit 63 of the count word marks provenance (E2): set for a block taken,
+// whole or split, from the generic free tree, clear for one bumped from
+// virgin arena space. lsc.drain reads it back to decide whether a freed,
+// cache-eligible block may join the per-worker cache (a bumped block always;
+// a generic one only while its cell has room, `genericFits`) or must return
+// to the generic free tree to stay mergeable. No live count nears 2^63, so
+// it never collides with counting; every test of the plain count masks the
+// bit off first.
+
+@extern("lsc_sys_mmap")
+fn systemMap(
+  address: Addr
+  length: uint64
+  protection: int32
+  flags: int32
+  fd: int32
+  offset: int
+) -> int
+
+@extern("lsc_sys_getrlimit")
+fn systemGetLimit(resource: int32, limits: Addr) -> int
+
+@extern("lsc_sys_poll")
+fn systemPoll(fds: Addr, count: uint64, timeout: int32) -> int
+
+@extern("lsc_sys_getpid")
+fn systemProcess() -> int
+
+@extern("lsc_sys_kill")
+fn systemKill(process: int, signal: int32) -> int
+
+// Null on Linux where the C library is not linked:
+// its buffers are then empty. A macOS arm64 program
+// runs no libSystem code, so it has none to flush.
+@extern("fflush")
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "none-arm64")
+fn flushAll(stream: Addr) -> int32
+
+@target("macos-arm64")
+fn flushAll(stream: Addr) -> int32:
+  int32(0)
+
+@extern("lsc_sys_futex_wait")
+@target("linux-x86_64", "linux-arm64")
+fn systemFutexWait(word: Addr, expected: int32, deadline: Addr) -> int
+
+@extern("lsc_sys_futex_wake")
+@target("linux-x86_64", "linux-arm64")
+fn systemFutexWake(word: Addr, count: int32) -> int
+
+// macOS's wait on an address (runtime/darwin.lsc): ulock_wait sleeps while a
+// 32-bit word holds a value, for a time in microseconds, 0 meaning forever.
+@extern("lsc_sys_ulock_wait")
+@target("macos-arm64")
+fn systemWordWait(operation: uint32, word: Addr, value: uint64, timeout: uint32) -> int
+
+@extern("lsc_sys_ulock_wake")
+@target("macos-arm64")
+fn systemWordWake(operation: uint32, word: Addr, value: uint64) -> int
+
+@extern("lsc_sys_clock_gettime")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn systemClock(clock: int32, time: Addr) -> int
+
+@extern("lsc.write_fd")
+fn writeAll(fd: int32, data: Addr, length: int)
+
+// The machine's memory in bytes, or 0 when the query fails: each target's
+// system unit exports it (runtime/linux.lsc, darwin.lsc and
+// freestanding.lsc).
+@extern("lsc.physical_memory")
+fn physicalMemory() -> uint64
+
+// This thread's cache slot: runtime/worker.lsc, or the per-core block's
+// `cpu_index` in the freestanding build.
+@extern("lsc.worker_slot_get")
+fn workerSlot() -> uint64
+
+// The arena: its base, the bytes bumped so far, and its capacity. lsc.init
+// stores the build's budget (`lsc.budget_bytes`); lsc.init_freestanding
+// (`--target aarch64-none`) stores its boot-time budget instead, so both
+// share one allocator body.
+fn arena() -> Addr:
+  rt.global(Addr, 1, "lsc.arena")
+
+fn used() -> Addr:
+  rt.global(uint64, 1, "lsc.used")
+
+// Under `--memory`, the bytes bumped from the room that `mem.request`
+// mapped past the arena (`raiseBudget`), and the rest of each such room
+// that a later request retired. `used` stays the arena's own bump offset.
+fn requestUsed() -> Addr:
+  rt.global(uint64, 1, "lsc.request_used")
+
+fn budget() -> Addr:
+  rt.global(uint64, 1, "lsc.budget")
+
+// The arena's own size, as mapped: the budget it started with. The budget
+// can grow past it (`mem.request`, `raiseBudget`), so the arena's bounds
+// read this, never `budget()`. 0 for the growable default.
+fn arenaSize() -> Addr:
+  rt.global(uint64, 1, "lsc.arena_size")
+
+// The bytes a growable heap (budget 0) has mapped from the operating
+// system, segment descriptors included (`growHeap`). It only grows: a
+// segment stays mapped until the process exits.
+fn grown() -> Addr:
+  rt.global(uint64, 1, "lsc.heap_grown")
+
+// `mem.budget()` and `mem.taken()`. The budget is the arena's capacity in
+// bytes, plus the bytes each `mem.request` added (`raiseBudget`), or 0 for
+// the growable default, which has no cap. `used` is the bytes bumped from
+// the arena and from those requests' room (`requestUsed`) so far, block
+// headers included. A growable heap has no arena, so `used` stays 0: it
+// bumps from one segment instead, the one with the most room left
+// (`growHeap`, `bumpSegment`), which `used` does not count, and counts
+// each segment it maps, 64 MiB or more, in `grown`. Either count only
+// grows: a freed block goes back to a free list or a cache for reuse, and
+// never lowers it. lsc.init stores the budget before `main` runs. Each
+// count is written under the allocator lock and read here with a relaxed
+// load and no lock, so a read never marks the lock contended
+// (`lsc.allocator_contended`).
+@export("lsc.mem_budget")
+fn memBudget() -> int:
+  budget().load(uint64, relaxed).to(int, wrap)
+
+@export("lsc.mem_used")
+fn memUsed() -> int:
+  arena_used = used().load(uint64, relaxed).add(requestUsed().load(uint64, relaxed), wrap)
+  arena_used.add(grown().load(uint64, relaxed), wrap).to(int, wrap)
+
+// The generic free blocks: an AVL tree ordered by address, in which each
+// node also holds the largest capacity in its subtree. So the first block
+// by address that fits a request is found in O(log n) steps, where the
+// address-ordered list before took O(n), and blocks are placed exactly as
+// that list placed them. A free block: the free marker plus its height in
+// the tree at 0, its capacity at 8, its left and right subtrees at 16 and
+// 24, and the largest capacity in its subtree at 32. Growable hosted heaps
+// own disjoint mappings. Each immutable descriptor is the first 16 bytes
+// of its mapping: next mapping and total mapped bytes. Published under the
+// allocator lock with release; caches may read with acquire. Mappings stay
+// alive until process exit, so existing pointers never move.
+fn segments() -> Addr:
+  rt.global(Addr, 1, "lsc.segments")
+
+// Only a successful search of the published segment list writes this hint.
+// Descriptors remain immutable and their mappings stay alive until process exit.
+// A different thread may replace it; each reader still checks the full bounds.
+fn segmentHint() -> Addr:
+  rt.global(Addr, 1, "lsc.segment_hint")
+
+fn freeRoot() -> Addr:
+  rt.global(Addr, 1, "lsc.free_root")
+
+// The links of the last descent of the tree, the root's first: each the
+// address of the word that holds a node. Only the allocator lock's holder
+// uses it, so no allocation needs it on its stack. An AVL tree of n nodes
+// is at most 1.44 log2(n + 2) high: 84 for the 2^58 free blocks that the
+// largest address space could hold (no two free blocks touch, and each is
+// 40 bytes or more).
+fn freePath() -> Addr:
+  rt.global(Addr, 96, "lsc.free_path")
+
+// A free block's count word, with its height in the low 8 bits. No live
+// block's count reaches 2^62, and a block that waits in a drain or a cache
+// has count 0, so only a free block holds it. A string literal's static
+// buffer and an lsc2 data item have 2^62 + 2^61 (`staticCount`) outside
+// the arena. A computed constant's kept value has it on arena blocks
+// (`markStatic`), which are never freed, and `freeBlock` finds a block's
+// neighbours through the tree, never by reading the word past a block, so
+// no walk of the free tree meets a static block either.
+fn freeMarker() -> uint64:
+  4611686018427387904
+
+fn allocatorLock() -> Addr:
+  rt.global(int32, 1, "lsc.allocator_lock")
+
+// Set, and never cleared, the first time an allocator lock request finds
+// another thread holding the lock. A program whose threads never contend,
+// such as any single-threaded program, never sets it. lsc.drain reads it to
+// decide whether a generic block may wait in an empty cache cell.
+fn allocatorContended() -> Addr:
+  rt.global(int32, 1, "lsc.allocator_contended")
+
+// Why lsc.must stops. 0 until the heap allocator refuses a request
+// (lsc.alloc_unlocked_reclaiming sets 1). A refused fallible request
+// (`tryPush`, an I/O call's "out of memory budget") also sets 1, and nothing
+// clears it but a deadlock (lsc.deadlock), which names its own cause.
+fn heapRefused() -> Addr:
+  rt.global(int32, 1, "lsc.heap_refused")
+
+// 1 once a task's stack could not grow, or a new task found no room for
+// its first segment (lsc.stack_spent). It names the stop before a refused
+// heap request does, which may be an old, handled one.
+fn stackRefused() -> Addr:
+  rt.global(int32, 1, "lsc.stack_refused")
+
+// 1 once a stopping thread has claimed the stop's line (lsc.must).
+fn lineClaimed() -> Addr:
+  rt.global(int32, 1, "lsc.stop_line_claimed")
+
+// The emergency reserve: memory the heap holds back so that an allocation
+// that cannot fail still succeeds once the OS or a `--memory` cap refuses
+// it. It starts as a mapping of its own that nothing touches, so it costs
+// address space and no resident memory (`reserveMapping`). Once spent, a
+// fallible point takes a new one: a fresh mapping again, or a block held
+// from the heap (`reserveHeld`). At most one of the two is set. Only the
+// allocator lock's holder writes them.
+fn reserveMapping() -> Addr:
+  rt.global(Addr, 1, "lsc.reserve_mapping")
+
+fn reserveHeld() -> Addr:
+  rt.global(Addr, 1, "lsc.reserve_held")
+
+// The bytes of `reserveMapping`, as mapped: `reserveBytes()` reads the
+// budget, which `mem.request` will be able to raise after the mapping.
+fn reserveSize() -> Addr:
+  rt.global(uint64, 1, "lsc.reserve_size")
+
+// 1 while the reserve is spent: the heap is short. Each fallible point
+// (`lsc.heap_ready`) then takes a new reserve before it goes on, or
+// fails. Written under the allocator lock; read without it.
+fn heapShort() -> Addr:
+  rt.global(int32, 1, "lsc.heap_short")
+
+// The reserve's size: 4 MiB for the growable default; under `--memory`,
+// a sixteenth of the cap, page-aligned, at most 4 MiB, and none below a
+// 64 KiB cap, where 4 KiB could not carry a program to its next fallible
+// point anyway.
+fn reserveBytes() -> uint64:
+  cap = budget().loadAligned(uint64)
+  if cap == 0: return 4194304
+  share = cap.shiftRight(4).bitAnd(18446744073709547520)
+  if share < 4096: return 0
+  if share > 4194304: return 4194304
+  share
+
+// The I/O module's cleanup before a fatal SIGKILL: it restores inherited
+// terminal modes. Null without the I/O module. The runtime text defines it,
+// since runtime-io.c sets it by symbol (`io_stop_hook`).
+fn stopHook() -> Addr:
+  rt.external(Addr, "lsc.stop_hook")
+
+// `stdio.readSecret`'s cleanup before a fatal SIGKILL, and before the
+// cleanup thread's run on a signal it caught (runtime/cleanups.lsc,
+// `catchMain`). While a secret read has the terminal's echo off, it puts
+// the settings back (runtime/capabilities.lsc). Null until a program's
+// first secret read. A slot of its own beside `lsc.stop_hook`, which the
+// I/O module sets when it first saves the descriptor modes.
+@export("lsc.terminal_hook")
+fn terminalHook() -> Addr:
+  rt.global(Addr, 1, "lsc.heap.terminal_hook")
+
+// `proc.exec` (runtime/processes.lsc, `execNow`) and the steps that must
+// not overlap its last checks: a cleanup's registration
+// (runtime/cleanups.lsc, `push`), which the exec would leave unrun; a
+// start's clone or fork and its parent-side close-on-exec pass
+// (runtime/processes.lsc, `spawn`, `startCall`), which could hand a child
+// `secret_fd:`'s descriptor or mark it close-on-exec; and, on macOS, a new
+// descriptor's creation, whose close-on-exec flag is set after the
+// descriptor exists (runtime/darwin.lsc), so the exec could pass it to the
+// new program. 1 while an exec holds them; the count of such
+// steps under way. The order is the readiness lock (`guard`), then the
+// hold: an exec takes the lock first, so a step that begins under the
+// lock (an accept on the readiness thread) has ended before the exec
+// holds, and every other step ends without the lock.
+fn execHold() -> Addr:
+  rt.global(int32, 1, "lsc.heap.exec_hold")
+
+fn execSteps() -> Addr:
+  rt.global(int, 1, "lsc.heap.exec_steps")
+
+// The process id of the exec that holds, so a process forked meanwhile
+// (a start's child, before its own exec; runtime/processes.lsc,
+// `spawnSteps`), which inherits a copy of the hold that nobody will let
+// go, never waits on it: no exec can run in that child.
+fn execHolder() -> Addr:
+  rt.global(int, 1, "lsc.heap.exec_holder")
+
+fn execStepsAdd(delta: int):
+  let old = execSteps().load(int, acquire)
+  while not execSteps().compareSwap(int, old, old.add(delta, wrap), acquireRelease):
+    now old = execSteps().load(int, acquire)
+
+// A step begins: it counts itself first, then waits while an exec holds,
+// so an exec that holds after this sees it and waits for its end.
+@export("lsc.exec_step_begin")
+fn execStepBegin():
+  while true:
+    execStepsAdd(1)
+    if execHold().load(int32, acquire) == 0: return
+    // A copy of another process's hold: this one is a forked child.
+    if execHolder().load(int, acquire) != systemProcess():
+      return
+    execStepsAdd(-1)
+    while execHold().load(int32, acquire) != 0:
+      pass
+
+@export("lsc.exec_step_end")
+fn execStepEnd():
+  execStepsAdd(-1)
+
+// `proc.exec` holds: no step begins from here on, and each under way ends
+// first. A held exec either replaces the process or lets go
+// (`execLetGo`).
+@export("lsc.exec_hold")
+fn execHoldSteps():
+  execHolder().store(int, systemProcess(), release)
+  while not execHold().compareSwap(int32, 0, 1, acquireRelease):
+    pass
+  while execSteps().load(int, acquire) != 0:
+    pass
+
+@export("lsc.exec_let_go")
+fn execLetGo():
+  execHold().store(int32, 0, release)
+
+// `stdio.readSecret`'s take-over of a signal (runtime/capabilities.lsc,
+// `takeOverSignal`), a function of the signal's number. It stays
+// installed while a secret read has the terminal's echo off, and after
+// one whose restore failed (`secretKept`), until `proc.exec`
+// (`secretExecRestore`) or a later read successfully puts the saved
+// settings back; null otherwise. A read sets its handler only on a signal
+// whose action is the default, so one that `signals.capture("quit")` held
+// when the read began has none; where SIGQUIT's default would come back,
+// at `signals.stop()` or at the last `terminal:` child's reap
+// (runtime/signals.lsc, `signalStop` and `terminalLeave`), this installs
+// the read's handler instead, in one step.
+@export("lsc.secret_catch_hook")
+fn secretCatchHook() -> Addr:
+  rt.global(Addr, 1, "lsc.heap.secret_catch_hook")
+
+// `stdio.readSecret`'s retry of a failed restore before `proc.exec`
+// replaces the program (runtime/capabilities.lsc, `secretExecRestore`;
+// runtime/processes.lsc, `execNow`): it puts back the settings a read
+// could not, so the new program does not get the quiet terminal; the exec
+// proceeds even if both of its attempts fail. Null until a read installs
+// it, at the program's first secret read.
+@export("lsc.secret_exec_hook")
+fn secretExecHook() -> Addr:
+  rt.global(Addr, 1, "lsc.heap.secret_exec_hook")
+
+// The one-at-a-time slot of `stdio.readSecret` (runtime/capabilities.lsc,
+// `secretBusy`): 1 while a secret read or `proc.exec` holds it, and 0
+// otherwise; a read releases it after successful completion or
+// restoration failure (a failed restore keeps its settings marked by
+// `secretKept`, runtime/capabilities.lsc). Here, beside the read's other
+// hooks, so that `proc.exec` in the core unit (runtime/processes.lsc,
+// `execNow`) takes the same slot.
+@export("lsc.secret_busy")
+fn secretBusySlot() -> Addr:
+  rt.global(int32, 1, "lsc.heap.secret_busy")
+
+// 1 when the runtime, not the program's start, blocked SIGQUIT in every
+// thread but `signals`' delivery thread (runtime/signals.lsc,
+// `signalsInit`), so its capture can run there once asked; 0 otherwise.
+// A secret read that sends SIGQUIT to its own thread
+// (runtime/capabilities.lsc, `takeSignal`) unblocks it there first, so
+// the default action still ends the program inside the read, as before.
+@export("lsc.quit_held")
+fn quitHeld() -> Addr:
+  rt.global(int32, 1, "lsc.heap.quit_held")
+
+// One lock around each change of a signal's action that the `signals`
+// captures (runtime/signals.lsc) and a secret read (runtime/capabilities.lsc)
+// both make, so a read's look-then-set of its handler and a capture's or a
+// stop's never interleave: a read's setup (the take-over hook, then its
+// handlers) and its teardown (the hook gone, then its handlers) are each one
+// step under it, and so is each change of SIGQUIT's action on the `signals`
+// side, and each change of SIGINT's and SIGQUIT's at a `terminal:` child's
+// start and last reap (runtime/signals.lsc, `terminalEnter` and
+// `terminalLeave`), so a read's look at SIGINT's action and its kill are one
+// step against those. The `signals` side, a `terminal:` child's start and
+// last reap, and `proc.exec`'s retry of a failed read's restore
+// (`secretExecRestore`, runtime/capabilities.lsc) take it while they hold the
+// readiness lock; a read takes it alone, never the readiness lock, so the
+// order is one way. No signal handler takes it.
+fn signalActionLock() -> Addr:
+  rt.global(int32, 1, "lsc.heap.signal_action_lock")
+
+@export("lsc.signal_action_take")
+fn signalActionTake():
+  while not signalActionLock().compareSwap(int32, 0, 1, acquireRelease):
+    pass
+
+@export("lsc.signal_action_give")
+fn signalActionGive():
+  signalActionLock().store(int32, 0, release)
+
+// The cleanups' run on an abort (runtime/cleanups.lsc), after the abort's
+// line and before the SIGKILL. Null until a program's first cleanup. The
+// run ends the program itself, with SIGKILL.
+@export("lsc.cleanup_hook")
+fn cleanupHook() -> Addr:
+  rt.global(Addr, 1, "lsc.heap.cleanup_hook")
+
+// The cleanup thread's signal handler (runtime/cleanups.lsc,
+// `catchHandler`), once `cleanupsInit` has set it as an action; null
+// before. A secret read whose ^C sends SIGINT compares SIGINT's action in
+// force with it (runtime/capabilities.lsc, `readSecret`): where it is the
+// cleanup thread's, the signal ends the program and the read waits for
+// that; where it is not, the read does not wait: the default action ends
+// the program at the kill, and an action that leaves it running (a
+// `signals` capture, or a `terminal:` child's ignore) gets "interrupted".
+@export("lsc.cleanup_handler")
+fn cleanupHandler() -> Addr:
+  rt.global(Addr, 1, "lsc.heap.cleanup_handler")
+
+// 1 once the program is ending by a signal the cleanup thread catches, and
+// never 0 again. The thread sets it under `lsc.terminal_lock`, which it
+// always waits for, before it puts a secret read's terminal settings back;
+// a read looks at it under the lock before it applies its quiet settings,
+// so they are on before that restore, or never (runtime/capabilities.lsc,
+// `readSecret`). The termination mark does not prove that the cleanup
+// thread has received the signal: a secret read sets it too. A read whose
+// ^C sent a SIGINT that the cleanup thread catches sets it itself before it
+// lets another change of SIGINT's action in, so a `terminal:` child's start
+// sets no ignore that could discard that SIGINT (runtime/signals.lsc,
+// `terminalEnter`).
+@export("lsc.terminal_ending")
+fn terminalEnding() -> Addr:
+  rt.global(int32, 1, "lsc.heap.terminal_ending")
+
+// The lock around a secret read's look at `lsc.terminal_ending` and its
+// quiet settings, and around the cleanup thread's store of it and its
+// restore of the terminal: 0 free, 1 held. Neither holds it for more than
+// those steps, and no signal handler takes it.
+@export("lsc.terminal_lock")
+fn terminalLock() -> Addr:
+  rt.global(int32, 1, "lsc.heap.terminal_lock")
+
+// E2: a per-worker cache of small size-class free lists, carved from the
+// same budget arena. Each OS thread claims a slot once (lsc.worker_slot_get);
+// the cells are a shared array, so a rare cross-thread reclaim can drain any
+// slot. Sixteen classes cover capacities 0, 8, .. 120 bytes, indexed by
+// capacity/8 (every capacity here is a multiple of 8). 512 slots bound the
+// array; a thread that claims slot 512 or beyond skips the cache.
+//
+// A slot's row is 16 cells, 128 bytes, and the array is aligned to 128
+// bytes (the cache line of Apple's arm64 cores; two lines on x86_64), so no
+// two workers' rows share a cache line.
+@export("lsc.cache_cell")
+fn cacheCell(slot: uint64, class: uint64) -> Addr:
+  cells = rt.alignedGlobal(Addr, 8192, "lsc.worker_cache", 128)
+  cells.offset(slot.mul(128, wrap).add(class.mul(8, wrap), wrap).to(int, wrap))
+
+// The settings the build fills in (compiler/lsc2/lower_io.lsc,
+// `settingValue`, as the Rust lsc's runtime did): the heap
+// budget in bytes, RLIMIT_AS's resource number, mmap's
+// private-anonymous flags, and the out-of-memory line's length.
+fn budgetBytes() -> uint64:
+  rt.setting(uint64, "lsc.budget_bytes")
+
+fn addressSpaceLimit() -> int32:
+  rt.setting(int32, "lsc.rlimit_as")
+
+fn mapFlags() -> int32:
+  rt.setting(int32, "lsc.mmap_flags")
+
+// The line lsc.must writes before SIGKILL when the heap budget ran out: a
+// constant, so the write allocates nothing. The build fills in the line,
+// with the build's budget, padded to 128 bytes (lower_io.lsc,
+// `heapExternalBytes` and `spentLineBytes`), and its length plus its line
+// feed, for every target (lower_io.lsc, `settingValue`). The Rust lsc gave
+// the length 0 for `--target aarch64-none`, whose `kill` already reports
+// "memory budget exhausted".
+fn heapSpentLine() -> Addr:
+  rt.external(uint8, 128, "lsc.heap_spent_line")
+
+fn heapSpentLength() -> int:
+  rt.setting(int, "lsc.heap_spent_length")
+
+// Where in the line ` in <location>` goes: the length of the line's first
+// part, before `; build with a larger --memory` (or before the line feed
+// of the operating system's refusal).
+fn heapSpentCut() -> int:
+  rt.setting(int, "lsc.heap_spent_cut")
+
+// The program's location table, `@lsc.locations` (each entry a text's
+// address, then its length), and its count. lsc2 sets the count to 0
+// (lower_io.lsc, `settingValue`), so a line this unit writes names no
+// place; the Rust lsc's `finish` filled both in for a program. A build
+// with no program, such as a runtime component test, keeps null and 0.
+fn locationTable() -> Addr:
+  rt.external(Addr, "lsc.location_table")
+
+fn locationCount() -> uint64:
+  rt.setting(uint64, "lsc.location_count")
+
+// The line for the stack budget, in the same form: the build fills in the
+// line, with the build's `--stack`, and its length, for every target
+// (lower_io.lsc, `heapExternalBytes`, `spentLineBytes` and
+// `settingValue`). The Rust lsc gave the length 0 for `--target
+// aarch64-none`, whose stack arena stops with its own panic.
+fn stackSpentLine() -> Addr:
+  rt.external(uint8, 128, "lsc.stack_spent_line")
+
+fn stackSpentLength() -> int:
+  rt.setting(int, "lsc.stack_spent_length")
+
+// The other lines, as constants: "deadlock: every task is waiting", and
+// lsc.init's three refusals.
+fn deadlockMessage() -> Addr:
+  rt.external(uint8, 32, "lsc.deadlock_message")
+
+fn physicalError() -> Addr:
+  rt.external(uint8, 43, "lsc.physical_error")
+
+fn limitError() -> Addr:
+  rt.external(uint8, 37, "lsc.limit_error")
+
+fn queryError() -> Addr:
+  rt.external(uint8, 36, "lsc.query_error")
+
+// The count word's provenance bit, and the count without it.
+fn provenanceBit() -> uint64:
+  9223372036854775808
+
+fn countMask() -> uint64:
+  9223372036854775807
+
+// Short arena critical sections never invoke a destructor or a C library
+// call. The task and I/O modules take their own spin locks with these.
+// The uncontended path is the one exchange it always was; a waiter that
+// finds the word held goes out of line to `lockWait`.
+@export("lsc_lock")
+fn spinLock(lock: Addr):
+  if lock.exchange(int32, 1, acquire) == 0: return
+  lockWait(lock)
+
+// A contended `lsc_lock`: the waiter spins, then naps, as the allocator's
+// lock does (`allocatorWait`), unless LSC_LOCK_SPIN=pure set `lockPure` at
+// the start (`lsc.lock_spin_pure`). Before, a waiter only spun.
+// `core.submit` takes this lock first, and with many_waiters' 64 workers on
+// 4 CPUs a waiter spun through whole time slices while the holder sat
+// descheduled: one dead branch in `channels.sendWaiting` shifted that
+// timing and raised its CPU 55%. The cost a nap can bring: `lsc_lock`
+// guards I/O and task queues, and no release wakes a napper, so a waiter
+// that went to sleep wakes at its deadline (8 to 256 microseconds, plus
+// Linux's timer slack) even when the lock was let go sooner. A waiter naps
+// only after `allocatorSpins` reads of a held word, so a short hold never
+// meets it; the I/O benchmarks, jsonbench and the build-time arms gate
+// it.
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn lockWait(lock: Addr):
+  if lockPure().load(int32, relaxed) != 0:
+    lockSpin(lock)
+    return
+  allocatorWait(lock)
+
+// x86_64 macOS has no wait on a word of ours, and bare metal no clock to
+// nap by: a waiter only spins there, as before.
+@target("macos-x86_64", "none-arm64")
+fn lockWait(lock: Addr):
+  lockSpin(lock)
+
+// The wait before the nap: read the word until it is free, then try
+// again.
+fn lockSpin(lock: Addr):
+  while true:
+    while lock.load(int32, relaxed) != 0:
+      continue
+    if lock.exchange(int32, 1, acquire) == 0: return
+
+// 1 when LSC_LOCK_SPIN=pure, the kill switch, keeps `lsc_lock`'s waiters
+// spinning; 0, the default, lets them nap.
+fn lockPure() -> Addr:
+  rt.global(int32, 1, "lsc.lock_pure")
+
+// Called by `lsc.start` (runtime/linux.lsc, runtime/darwin.lsc) when the
+// environment holds LSC_LOCK_SPIN=pure. A program that never runs
+// `lsc.start` (an unscheduled arm64 macOS one, or bare metal) keeps the
+// default.
+@export("lsc.lock_spin_pure")
+fn lockSpinPure():
+  lockPure().store(int32, 1, relaxed)
+
+// The allocator's lock: a waiter spins, then naps. The word stays a spin
+// lock's (0 free, 1 held), and a release stays one store (`spinUnlock`),
+// so a holder never makes a system call to let go. A waiter reads the word
+// up to `allocatorSpins` times and takes the lock when it reads 0; then it
+// sleeps in the kernel on the word while it reads 1, for a nap that
+// doubles from `allocatorFirstNap` to `allocatorLastNap`, and spins again.
+// No release wakes a napper: it wakes at its deadline. Before, a waiter
+// only spun: with tasks on 64 workers, stage 1's build of a small program
+// used 14 s of CPU, against 4 s without them, most of the 10 in waiters'
+// spins. A sleeping mutex that a release wakes (Rust's std Mutex) cut that
+// CPU less and made the build slower by the clock: under that contention
+// most releases made a wake call, and the time went into the kernel's
+// futex.
+@export("lsc.allocator_acquire")
+fn allocatorAcquire():
+  lock = allocatorLock()
+  if lock.compareSwap(int32, 0, 1, acquire): return
+  allocatorContended().store(int32, 1, relaxed)
+  allocatorWait(lock)
+
+// The most times a waiter reads the word before it naps: a few
+// microseconds with no pause hint, which serves most holds.
+fn allocatorSpins() -> int:
+  4096
+
+// The first nap and the longest, in nanoseconds. Linux adds its timer
+// slack (50 microseconds by default) to each.
+fn allocatorFirstNap() -> uint64:
+  8000
+
+fn allocatorLastNap() -> uint64:
+  256000
+
+// The wait, once a first try found the lock held. The freestanding image
+// takes the host's heap unit over runtime/freestanding.lsc, whose clock
+// reads 0 and whose wait returns at once, so there a waiter only spins.
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn allocatorWait(lock: Addr):
+  let nap = allocatorFirstNap()
+  while true:
+    let spins = 0
+    while spins != allocatorSpins():
+      if lock.load(int32, relaxed) == 0 and lock.compareSwap(int32, 0, 1, acquire): return
+      now spins = spins.add(1, wrap)
+    allocatorNap(lock, nap)
+    if nap < allocatorLastNap(): now nap = nap.mul(2, wrap)
+
+// A sleep of about `nanoseconds` while the word reads 1 (an absolute
+// CLOCK_MONOTONIC deadline, as `wordWait` takes). No release wakes it: it
+// ends at the deadline, or at once when the word is not 1 by then. When
+// the clock cannot be read, there is no deadline, and no nap: the waiter
+// spins again.
+@target("linux-x86_64", "linux-arm64")
+fn allocatorNap(lock: Addr, nanoseconds: uint64):
+  time = rt.frame(uint64, 2)
+  if systemClock(1, time) != 0: return
+  sum = time.offset(8).load(uint64).add(nanoseconds, wrap)
+  time.store(uint64, time.load(uint64).add(sum / 1000000000, wrap))
+  time.offset(8).store(uint64, sum % 1000000000)
+  wordWait(lock, 1, time)
+
+// ulock takes the time in microseconds, rounded up here.
+@target("macos-arm64")
+fn allocatorNap(lock: Addr, nanoseconds: uint64):
+  systemWordWait(1, lock, 1, (nanoseconds.add(999, wrap) / 1000).to(uint32, wrap))
+
+// x86_64 macOS has no wait on a word of ours: it spins, as before. A
+// build of this unit for `none-arm64` alone takes this one too.
+@target("macos-x86_64", "none-arm64")
+fn allocatorWait(lock: Addr):
+  lockSpin(lock)
+
+@export("lsc_unlock")
+fn spinUnlock(lock: Addr):
+  lock.store(int32, 0, release)
+
+// Sleeping locks over the kernel's wait on a word, in place of the C
+// library's pthread mutex and condition (plan item 5.7): a waiter sleeps in
+// the kernel, as for a pthread mutex, where a spin lock's waiter spins. Linux
+// waits with futex(2), and arm64 macOS with ulock (runtime/darwin.lsc).
+// x86_64 macOS keeps pthread's.
+//
+// A mutex is a 32-bit word: 0 free, 1 held, 2 held and maybe waited for.
+// This is glibc's lock for a default mutex (Drepper, "Futexes Are Tricky",
+// mutex 2): no spinning, and an unlock makes a system call only when the
+// word was 2. A zeroed word is a free mutex.
+@export("lsc.mutex_lock")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn mutexLock(mutex: Addr):
+  if mutex.compareSwap(int32, 0, 1, acquire): return
+  while mutex.exchange(int32, 2, acquire) != 0:
+    wordWait(mutex, 2, rt.null())
+
+// 1 when the lock was taken, 0 when it was held.
+@export("lsc.mutex_trylock")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn mutexTryLock(mutex: Addr) -> int32:
+  if mutex.compareSwap(int32, 0, 1, acquire): 1 else: 0
+
+@export("lsc.mutex_unlock")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn mutexUnlock(mutex: Addr):
+  if mutex.exchange(int32, 0, release) == 2: wordWake(mutex, false)
+
+// A condition is two 32-bit words: 0 a sequence that each signal bumps, 4
+// the number of threads in a wait. A zeroed pair is a new condition.
+// 1. A waiter reads the sequence before it unlocks the mutex, and sleeps
+//    only while the word still holds that value. So a signal between the
+//    unlock and the sleep is never lost.
+// 2. A signal with no waiter makes no system call. Every caller signals
+//    with the mutex held, as every waiter counts itself with it held.
+// 3. A wait can return with no signal, as pthread's can: each caller
+//    checks its state again in a loop.
+@export("lsc.condition_wait")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn conditionWait(condition: Addr, mutex: Addr):
+  conditionWaitUntil(condition, mutex, rt.null())
+
+// The wait, with `deadline` an absolute CLOCK_MONOTONIC time (seconds, then
+// nanoseconds) or null. 1 when the deadline passed, else 0.
+@export("lsc.condition_wait_until")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn conditionWaitUntil(condition: Addr, mutex: Addr, deadline: Addr) -> int32:
+  waiters = condition.offset(4)
+  waiters.store(int32, waiters.load(int32, relaxed).add(1, wrap), relaxed)
+  sequence = condition.load(int32, relaxed)
+  mutexUnlock(mutex)
+  passed = wordWait(condition, sequence, deadline)
+  mutexLock(mutex)
+  waiters.store(int32, waiters.load(int32, relaxed).sub(1, wrap), relaxed)
+  if passed: 1 else: 0
+
+@export("lsc.condition_signal")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn conditionSignal(condition: Addr):
+  condition.add(int32, 1, relaxed)
+  if condition.offset(4).load(int32, relaxed) != 0: wordWake(condition, false)
+
+@export("lsc.condition_broadcast")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn conditionBroadcast(condition: Addr):
+  condition.add(int32, 1, relaxed)
+  if condition.offset(4).load(int32, relaxed) != 0: wordWake(condition, true)
+
+// The sleep while the word at `word` holds `expected`, until a wake, a
+// signal or `deadline` (as for conditionWaitUntil). true when the deadline
+// passed. It can return early with false, as futex(2) can.
+@target("linux-x86_64", "linux-arm64")
+fn wordWait(word: Addr, expected: int32, deadline: Addr) -> bool:
+  systemFutexWait(word, expected, deadline) == -110
+
+// ulock takes the time left in microseconds, so the deadline becomes that,
+// rounded up so that a wait never ends before it. A time past the 32-bit
+// limit (71 minutes) waits the limit and returns false: the caller checks
+// again. The kernel compares the word with `value` as an unsigned 32 bits.
+@target("macos-arm64")
+fn wordWait(word: Addr, expected: int32, deadline: Addr) -> bool:
+  value = uint64(expected.to(uint32, wrap))
+  if deadline.isNull():
+    systemWordWait(1, word, value, 0)
+    return false
+  left = microsecondsUntil(deadline)
+  if left == 0: return true
+  if left > 4294967295:
+    systemWordWait(1, word, value, 4294967295)
+    return false
+  systemWordWait(1, word, value, left.to(uint32, wrap)) == -60
+
+// The microseconds from now until an absolute CLOCK_MONOTONIC (6) time,
+// rounded up, or 0 when it passed.
+@target("macos-arm64")
+fn microsecondsUntil(deadline: Addr) -> uint64:
+  time = rt.frame(uint64, 2)
+  systemClock(6, time)
+  current = time.load(uint64).mul(1000000000, wrap).add(time.offset(8).load(uint64), wrap)
+  until = deadline.load(uint64).mul(1000000000, wrap).add(deadline.offset(8).load(uint64), wrap)
+  if current >= until: return 0
+  until.sub(current, wrap).add(999, wrap) / 1000
+
+// The wake of one waiter on `word`, or of all of them.
+@target("linux-x86_64", "linux-arm64")
+fn wordWake(word: Addr, all: bool):
+  count = if all: int32(2147483647) else: int32(1)
+  systemFutexWake(word, count)
+
+// UL_COMPARE_AND_WAIT (1), with ULF_WAKE_ALL (0x100) for all.
+@target("macos-arm64")
+fn wordWake(word: Addr, all: bool):
+  operation = if all: uint32(257) else: uint32(1)
+  systemWordWake(operation, word, 0)
+
+// The last resort of an allocation that cannot fail is SIGKILL: it comes
+// here only once the emergency reserve is spent or too small for it
+// (`spendReserve`).
+//
+// `must` stops with no site. The Rust lsc's hosted build replaced it (its
+// `system_stacks`) with a check whose cold branch stopped through
+// `lsc.abort_here`, which finds the site from return addresses (`siteOf`
+// below) and then stops; its freestanding build ran this body. In lsc2,
+// this unit's own calls of `must` below run it, unreplaced, in a program
+// that links this unit (a scheduled one: compiler/lsc2/units.lsc,
+// `scheduledUnits`); a runtime unit's `rt.must` lowers instead to an
+// inline check whose null branch calls lsc2's own heap stop
+// (compiler/lsc2/lower_runtime.lsc; compiler/lsc2/heap.lsc,
+// `heapStopHelper`).
+@export("lsc.must")
+fn must(buffer: Addr) -> Addr:
+  if not buffer.isNull(): return buffer
+  heapStop(0)
+  buffer
+
+// `must` for an allocation the program's own code makes, with its
+// location: `site` is the location's index in the table plus 1. The Rust
+// lsc's hosted build replaced it as it did `must`, and passed `site` to
+// the stop in the cold branch only. Nothing in lsc2 calls it: lsc2 passes
+// an allocation's site to its own allocation helpers
+// (compiler/lsc2/lower_traces.lsc, `allocSite`), whose stops take it
+// (compiler/lsc2/heap.lsc, `stopSiteOps`).
+@export("lsc.must_at")
+fn mustAt(buffer: Addr, site: uint64) -> Addr:
+  if not buffer.isNull(): return buffer
+  heapStop(site)
+  buffer
+
+// When the heap allocator refused a request (lsc.heap_refused), one line
+// on standard error names the cause before the kill: the heap budget ran
+// out, and `lsc build --memory` raises it. When the stack budget ran out
+// (lsc.stack_refused), the line names it and `--stack` instead. An abort's
+// order is: flush, restore the terminal (the stop hook's descriptor modes,
+// then the terminal hook's settings), the line, SIGKILL. One thread claims
+// the line (0 to 1); another thread that stops with a cause to name waits
+// in poll for the claimer's SIGKILL, so one line is written, and a kill by
+// a second thread cannot cut it off. A thread that did not claim it, the
+// claimer too on a second pass, waits the same way.
+//
+// `site` is a location's index in the program's table plus 1, or 0
+// for none. With a site the heap's line names it, ` in <function>
+// (<file>:<line>)`, before `; build with a larger --memory` (`writeSpent`);
+// the stack's line names no place yet. Nothing here allocates. A hosted
+// build runs this on the worker's system stack.
+@export("lsc.heap_stop")
+fn heapStop(site: uint64):
+  while true:
+    if not rt.function(flushAll).isNull(): flushAll(rt.null())
+    cleanup = stopHook().load(Addr, acquire)
+    if not cleanup.isNull(): cleanup.call(unit)
+    settings = terminalHook().load(Addr, acquire)
+    if not settings.isNull(): settings.call(unit)
+    stack = stackRefused().load(int32, relaxed) != 0
+    if stack or heapRefused().load(int32, relaxed) != 0:
+      if not lineClaimed().compareSwap(int32, 0, 1, relaxed):
+        while true:
+          systemPoll(rt.null(), 0, -1)
+      if stack: writeAll(2, stackSpentLine(), stackSpentLength()) else: writeSpent(site)
+    cleanups = cleanupHook().load(Addr, acquire)
+    if not cleanups.isNull(): cleanups.call(unit)
+    systemKill(systemProcess(), 9)
+
+// The out-of-memory line, with the location of `site` when the table has
+// it. The line is built in a 512-byte frame buffer and written at once, so
+// another thread's output cannot split it; a location too long for the
+// buffer goes out in pieces instead. Control bytes in the location are
+// escaped as `lsc.main_trace` escapes them, so the line stays one line.
+fn writeSpent(site: uint64):
+  table = locationTable().loadAligned(Addr)
+  if site == 0 or site > locationCount() or table.isNull() or heapSpentLength() == 0:
+    writeAll(2, heapSpentLine(), heapSpentLength())
+    return
+  entry = table.offset(site.sub(1, wrap).mul(16, wrap).to(int, wrap))
+  text = entry.loadAligned(Addr)
+  length = entry.offset(8).loadAligned(int)
+  cut = heapSpentCut()
+  line = rt.scratch(uint8, 512)
+  rt.copy(line, heapSpentLine(), cut.to(uint64, wrap))
+  let at = cut
+  line.offset(at).store(uint8, 32)
+  line.offset(at.add(1, wrap)).store(uint8, 105)
+  line.offset(at.add(2, wrap)).store(uint8, 110)
+  line.offset(at.add(3, wrap)).store(uint8, 32)
+  now at = at.add(4, wrap)
+  rest = heapSpentLength().sub(cut, wrap)
+  let index = 0
+  while index < length and at.add(rest, wrap).add(4, wrap) <= 512:
+    now at = escapeInto(line, at, text.offset(index).load(uint8))
+    now index = index.add(1, wrap)
+  if index == length:
+    rt.copy(line.offset(at), heapSpentLine().offset(cut), rest.to(uint64, wrap))
+    writeAll(2, line, at.add(rest, wrap))
+    return
+  // Too long for the buffer: what is built so far, the rest of the
+  // location byte by escaped byte, then the line's end.
+  writeAll(2, line, at)
+  while index < length:
+    end = escapeInto(line, 0, text.offset(index).load(uint8))
+    writeAll(2, line, end)
+    now index = index.add(1, wrap)
+  writeAll(2, heapSpentLine().offset(cut), rest)
+
+// `c` into `line` at `at`, escaped when it is a control byte (`\n`, `\t`
+// or `\xHH`): the index after it. At most 4 bytes.
+fn escapeInto(line: Addr, at: int, c: uint8) -> int:
+  if c >= 32 and c != 127:
+    line.offset(at).store(uint8, c)
+    return at.add(1, wrap)
+  line.offset(at).store(uint8, 92)
+  if c == 10:
+    line.offset(at.add(1, wrap)).store(uint8, 110)
+    return at.add(2, wrap)
+  if c == 9:
+    line.offset(at.add(1, wrap)).store(uint8, 116)
+    return at.add(2, wrap)
+  line.offset(at.add(1, wrap)).store(uint8, 120)
+  line.offset(at.add(2, wrap)).store(uint8, hexDigit(c.shiftRight(4)))
+  line.offset(at.add(3, wrap)).store(uint8, hexDigit(c.bitAnd(15)))
+  at.add(4, wrap)
+
+fn hexDigit(value: uint8) -> uint8:
+  if value < 10: value.add(48, wrap) else: value.add(87, wrap)
+
+// The site of a stop in a runtime helper's `must`, from exact
+// return addresses only, or 0. `here` is where the check called
+// `lsc.abort_here`: in the function whose code holds the check. `outer`
+// is that function's own return address on x86_64, and null elsewhere.
+// The answer is the tag of the first of the two functions that is the
+// program's own. Every function the compiler emits has a 16-byte marker
+// before its entry: the magic, then its tag. Only code between
+// `lsc.code_first` and `lsc.code_last` is read, and each loop is bounded
+// by that range.
+@export("lsc.site_of")
+fn siteOf(here: Addr, outer: Addr) -> uint64:
+  low = codeBounds().loadAligned(uint64)
+  high = codeBounds().offset(8).loadAligned(uint64)
+  entry = entryBefore(here.word(), low, high)
+  if entry == 0: return 0
+  tag = rt.address(entry.sub(8, wrap)).load(uint64)
+  if tag != 0: return siteIn(tag)
+  at = outer.word()
+  if outer.isNull() or at < low.add(21, wrap) or at >= high: return 0
+  // `outer` counts only right after a direct call (`call rel32`) of this
+  // very function. After a tail call it is the return address of a
+  // function that called another, which this does not name.
+  if rt.address(at.sub(5, wrap)).load(uint8) != 232:
+    return 0
+  offset = rt.address(at.sub(4, wrap)).load(int32)
+  if at.add(offset.to(uint64, wrap), wrap) != entry: return 0
+  caller = entryBefore(at, low, high)
+  if caller == 0: return 0
+  siteIn(rt.address(caller.sub(8, wrap)).load(uint64))
+
+// The code's bounds: the addresses of `lsc.code_first` and
+// `lsc.code_last`, or zeros in a build with no program.
+fn codeBounds() -> Addr:
+  rt.external(Addr, 2, "lsc.code_bounds")
+
+// `tag` when it names a location of the table, else 0.
+fn siteIn(tag: uint64) -> uint64:
+  if tag > locationCount() or locationTable().loadAligned(Addr).isNull(): return 0
+  tag
+
+// The entry of the function that holds `at`, a return address between
+// `low` and `high`: just after the nearest marker before it, found byte by
+// byte (an arm64 marker is 4-byte aligned, an x86_64 one 16); 0 when there
+// is none in the range.
+fn entryBefore(at: uint64, low: uint64, high: uint64) -> uint64:
+  if at < low.add(16, wrap) or at >= high: return 0
+  let marker = at.sub(16, wrap)
+  while marker >= low:
+    if markerAt(rt.address(marker)): return marker.add(16, wrap)
+    if marker == low: return 0
+    now marker = marker.sub(1, wrap)
+  0
+
+// Whether `place` holds the marker's
+// magic, read as two halves.
+fn markerAt(place: Addr) -> bool:
+  place.load(uint32) == 3647686897 and place.offset(4).load(uint32) == 2050773474
+
+// The tasks unit's stop when the stack budget ran out (`stackMust`), on
+// the task's worker's system stack, as every fatal stop runs.
+@export("lsc.stack_spent")
+fn stackSpent():
+  stackRefused().store(int32, 1, relaxed)
+  must(rt.null())
+
+// Called only on the scheduler's system stack, outside its mutex. Every task
+// waits, so none can be allocating: clearing lsc.heap_refused keeps a
+// refused fallible request from earlier off this stop's report.
+@export("lsc.deadlock")
+fn deadlock():
+  if not rt.function(flushAll).isNull(): flushAll(rt.null())
+  writeAll(2, deadlockMessage(), 32)
+  heapRefused().store(int32, 0, relaxed)
+  must(rt.null())
+
+// A stop that names its cause in one line on standard error, `length` bytes
+// at `line`, as the deadlock's does: `s.repeat(n)` or `xs.repeat(n)` past
+// the longest String or List, whose count may come from the program's
+// input.
+@export("lsc.stop_line")
+fn stopLine(line: Addr, length: int):
+  if not rt.function(flushAll).isNull(): flushAll(rt.null())
+  writeAll(2, line, length)
+  heapRefused().store(int32, 0, relaxed)
+  must(rt.null())
+
+// Refuse an impossible budget before reserving or touching arena pages.
+//
+// The budget is a cap, not a commitment. The anonymous private mapping
+// reserves the budget's address space; the OS supplies each zero-filled page
+// on its first write, so resident memory follows the allocator's high-water
+// mark. Nothing here touches, populates or zeroes the region. The limit
+// itself is lsc.alloc_unlocked's bump test against the budget, which never
+// depended on residency.
+@export("lsc.init")
+fn init() -> bool:
+  // Zero is the internal sentinel for no user-supplied heap cap. Ask the OS
+  // for mappings only as allocations need them; physical RAM is not a cap.
+  if budgetBytes() == 0:
+    return true
+  physical = physicalMemory()
+  if physical == 0:
+    writeAll(2, queryError(), 36)
+    return false
+  if budgetBytes() > physical:
+    writeAll(2, physicalError(), 43)
+    return false
+  // getrlimit fills both words; the soft limit is read only when it
+  // returns 0.
+  limits = rt.scratch(uint64, 2)
+  if systemGetLimit(addressSpaceLimit(), limits) != 0:
+    writeAll(2, queryError(), 36)
+    return false
+  if budgetBytes() > limits.loadAligned(uint64):
+    writeAll(2, limitError(), 37)
+    return false
+  if not reserve(budgetBytes(), mapFlags()): return false
+  // The emergency reserve, outside the cap: the growable default maps its
+  // own with the heap's first segment (`growHeap`).
+  mapReserve()
+  true
+
+// The mapping both entries make: the arena, or lsc.must's stop when mmap
+// refuses it.
+fn reserve(bytes: uint64, flags: int32) -> bool:
+  mapped = systemMap(rt.null(), bytes, 3, flags, -1, 0)
+  checked = if mapped.to(uint64, wrap) >= 18446744073709547521:
+    rt.null()
+  else:
+    rt.address(mapped.to(uint64, wrap))
+  reserved = must(checked)
+  budget().store(uint64, bytes)
+  arenaSize().store(uint64, bytes)
+  arena().store(Addr, reserved)
+  true
+
+// M1 phase 2a (`--target aarch64-none`): the freestanding budget setup that
+// `lsc.entry` calls in place of lsc.init. There is no host OS to
+// ask for physical memory or RLIMIT_AS, so this skips both
+// queries: the freestanding `lsc_sys_mmap`
+// (runtime/freestanding.lsc) hands out pages from the /memory
+// region the boot stub found, past the image's own end, and
+// returns -12 (ENOMEM) once that region is exhausted, which
+// lsc.must reports as a hosted allocation failure would. `budget`
+// is `--memory` if given, else `lscbare_region_size()` (the whole
+// region); `lsc.entry` resolves that before calling here.
+@export("lsc.init_freestanding")
+fn initFreestanding(bytes: uint64) -> bool:
+  reserve(bytes, 0)
+
+// A Treiber stack through the free link (16), which no live buffer uses.
+// Safe against a concurrent lsc.cache_drain_cell of the same cell: a losing
+// compare-and-swap retries, reading whatever the cell holds next.
+//
+// The publishing compare-and-swap is release: it makes this buffer's link
+// store visible to whichever thread's lsc.cache_drain_cell next takes the
+// chain. A reclaim runs on the allocator-lock holder, often another thread
+// than the cell's owner, and on a weak memory model (arm64) a relaxed one
+// could let it see the new head but a stale link (lsc.free_batch_locked
+// reads every node's link). lsc.cache_pop's stays
+// relaxed: only the cell's owning thread pushes and pops its own slot.
+//
+// A waiting block's length word (32), which lsc.alloc rewrites when it pops
+// the block, holds the bytes of the generic blocks from it to the chain's
+// end, headers included (`heldBelow`). So the head tells lsc.drain how much
+// generic memory the cell holds, in one load. Only the owner pushes, and a
+// reclaim only empties the cell, so a compare-and-swap that succeeds on
+// `old` puts the buffer on the chain whose count it read.
+@export("lsc.cache_push")
+fn cachePush(cell: Addr, buffer: Addr):
+  link = buffer.offset(16)
+  held = buffer.offset(32)
+  generic = buffer.loadAligned(uint64).bitAnd(provenanceBit()) != 0
+  own = if generic: buffer.offset(8).loadAligned(uint64).add(40, wrap) else: uint64(0)
+  while true:
+    old = cell.load(Addr, relaxed)
+    link.store(Addr, old, relaxed)
+    held.store(uint64, heldBelow(old).add(own, wrap), relaxed)
+    if cell.compareSwap(Addr, old, buffer, release): return
+
+// The generic bytes that a cell's chain holds, read from its head (null for
+// an empty cell). A reclaim that takes the chain at the same moment can make
+// this read stale; the caller's compare-and-swap then fails, or the caller
+// only picks the other destination for one block, as for the lock word in
+// lsc.drain.
+fn heldBelow(head: Addr) -> uint64:
+  if head.isNull(): return 0
+  head.offset(32).load(uint64, relaxed)
+
+@export("lsc.cache_pop")
+fn cachePop(cell: Addr) -> Addr:
+  while true:
+    old = cell.load(Addr, relaxed)
+    if old.isNull(): return rt.null()
+    // This can race a concurrent lsc.cache_drain_cell reclaiming `old` out
+    // from under this cell and, on a later free, reusing it with a fresh
+    // link before this load runs. That is harmless: if the reclaim won, the
+    // compare-and-swap fails on `old` no longer being the head, and the loop
+    // retries against whatever the cell holds, discarding the stale `next`.
+    next = old.offset(16).load(Addr, relaxed)
+    if cell.compareSwap(Addr, old, next, relaxed): return old
+  rt.null()
+
+// Take a cell's whole chain, for a reclaim under the global lock. Acquire
+// pairs with lsc.cache_push's release: it makes every node's link store
+// visible here before lsc.free_batch_locked walks the chain. A relaxed
+// exchange would order only the head pointer.
+@export("lsc.cache_drain_cell")
+fn cacheDrainCell(cell: Addr) -> Addr:
+  cell.exchange(Addr, rt.null(), acquire)
+
+// Every worker's every class cache, and the rest of its chunk
+// (`chunkReclaim`), freed into the generic free tree. Called only while
+// holding the allocator lock, right before declaring an allocation failure,
+// so memory idle in another worker's cache or chunk never makes a program
+// fail or be killed while room exists.
+@export("lsc.cache_reclaim_all")
+fn cacheReclaimAll():
+  let slot = uint64(0)
+  while slot != 512:
+    let class = uint64(0)
+    while class != 16:
+      chain = cacheDrainCell(cacheCell(slot, class))
+      if not chain.isNull(): freeBatchLocked(chain)
+      now class = class.add(1, wrap)
+    chunkReclaim(chunkRow(slot))
+    now slot = slot.add(1, wrap)
+
+// One locked reservation attempt; on failure, reclaim every worker's cache
+// and retry once before giving up. The caller holds the allocator lock.
+//
+// Reclaiming is a last resort, not a prefix: it lets a large allocation
+// recover memory idle in another worker's cache once the generic search and
+// a fresh bump have both failed. A cache cell holds a block this search
+// cannot see (it left the generic free tree on the class's last free, per
+// lsc.drain), so a real failure is reclaim's only trigger: draining every
+// slot on every call would disturb cells a same-class cache hit was about to
+// use lock-free. Reclaiming here still recovers every idle byte when it is
+// needed, so the budget's reuse guarantees stay exact.
+//
+// Every heap allocation reaches this function (lsc.alloc's slow path and
+// lsc.cache_refill), so a failed retry is the one place the heap budget
+// refuses a request. It marks lsc.heap_refused (0 to 1), so a stop in
+// lsc.must can say why.
+@export("lsc.alloc_unlocked_reclaiming")
+fn allocUnlockedReclaiming(bytes: uint64, drop: Addr) -> Addr:
+  reclaiming(bytes, drop, false)
+
+// lsc.alloc_unlocked_reclaiming, for a caller that handles null when
+// `fallible`: its refusal never spends the emergency reserve.
+fn reclaiming(bytes: uint64, drop: Addr, fallible: bool) -> Addr:
+  first = allocUnlocked(bytes, drop)
+  if not first.isNull(): return first
+  cacheReclaimAll()
+  retry = allocUnlocked(bytes, drop)
+  if not retry.isNull(): return retry
+  if budget().loadAligned(uint64) == 0:
+    if growHeap(bytes): return allocUnlocked(bytes, drop)
+  // The emergency reserve: an allocation that cannot fail spends it and
+  // goes on, and the heap is short until a fallible point takes a new one
+  // (`lsc.heap_ready`). A fallible request (`lsc.alloc_fallible`) never
+  // spends it: it gives null, as before.
+  if not fallible and spendReserve(bytes):
+    spent = allocUnlocked(bytes, drop)
+    if not spent.isNull(): return spent
+  heapRefused().compareSwap(int32, 0, 1, relaxed)
+  rt.null()
+
+// Under the lock, for an allocation of `bytes` that cannot fail and that
+// the free blocks, the cap and the OS all refused: the reserve joins the
+// free blocks and the heap is short. false when there is no reserve, or
+// when the request is larger than it: spending it then would not save the
+// program, and would leave nothing for the next refusal. A fresh reserve
+// becomes a segment of its own first, as `growHeap` makes one, so its
+// block never merges past its mapping and `heapContains` finds it.
+fn spendReserve(bytes: uint64) -> bool:
+  // What allocUnlocked refuses; at the very top, the rounded capacity
+  // would wrap to 0 and pass the size check below.
+  if bytes > 9223372036854775759:
+    return false
+  capacity = bytes.add(7, wrap).bitAnd(18446744073709551608)
+  held = reserveHeld().loadAligned(Addr)
+  if not held.isNull():
+    if capacity > held.offset(8).loadAligned(uint64): return false
+    reserveHeld().storeAligned(Addr, rt.null())
+    freeBlock(held)
+    heapShort().store(int32, 1, relaxed)
+    return true
+  mapping = reserveMapping().loadAligned(Addr)
+  if mapping.isNull(): return false
+  size = reserveSize().loadAligned(uint64)
+  if capacity > size.sub(64, wrap): return false
+  reserveMapping().storeAligned(Addr, rt.null())
+  addSegment(mapping, size)
+  // The descriptor's 16 bytes, the block's 40-byte header, and 8 bytes
+  // left unused at the end: a capped heap's arena has no descriptor, and
+  // the OS may map it right after the reserve, so without the gap the
+  // reserve's block could merge with the arena's first block.
+  block = mapping.offset(16)
+  block.offset(8).storeAligned(uint64, size.sub(64, wrap))
+  freeBlock(block)
+  heapShort().store(int32, 1, relaxed)
+  true
+
+// The emergency reserve's mapping, when the heap holds no reserve: one
+// that nothing touches until it is spent. A refusal leaves the heap without
+// one, which only means that an allocation that cannot fail stops where it
+// stopped before. The caller holds the allocator lock, or is lsc.init.
+fn mapReserve() -> bool:
+  if not reserveMapping().loadAligned(Addr).isNull(): return true
+  if not reserveHeld().loadAligned(Addr).isNull(): return true
+  bytes = reserveBytes()
+  if bytes == 0: return false
+  mapped = systemMap(rt.null(), bytes, 3, mapFlags(), -1, 0)
+  if mapped.to(uint64, wrap) >= 18446744073709547521: return false
+  reserveMapping().storeAligned(Addr, rt.address(mapped.to(uint64, wrap)))
+  reserveSize().storeAligned(uint64, bytes)
+  true
+
+// Under the lock: a new reserve, so that the heap is no longer short. With
+// no cap, a fresh mapping first, which touches nothing; else, or when the
+// OS refuses it, a block held from the heap's own free blocks or, under a
+// cap, its arena. false when neither has room: the heap stays short.
+fn restoreReserve() -> bool:
+  if heapShort().load(int32, relaxed) == 0: return true
+  bytes = reserveBytes()
+  if budget().loadAligned(uint64) == 0 and mapReserve():
+    heapShort().store(int32, 0, relaxed)
+    return true
+  // The capacity a spent mapping's block has (spendReserve: its size less
+  // 64), so that block, once freed whole, can be the reserve again.
+  capacity = bytes.sub(64, wrap)
+  let held = allocUnlocked(capacity, rt.null())
+  if held.isNull():
+    cacheReclaimAll()
+    now held = allocUnlocked(capacity, rt.null())
+  if held.isNull(): return false
+  reserveHeld().storeAligned(Addr, held)
+  heapShort().store(int32, 0, relaxed)
+  true
+
+// Whether a fallible point may go on: true unless the heap is short and
+// cannot take a new reserve now. One relaxed load while the heap is not
+// short. `mem.request` asks it first, and lsc.alloc_fallible (the try
+// forms and the I/O reads) makes the same check under its own lock hold,
+// so the program hears of a spent reserve where its code already handles
+// a failure, before an allocation that cannot fail meets the shortage.
+@export("lsc.heap_ready")
+fn heapReady() -> bool:
+  if heapShort().load(int32, relaxed) == 0: return true
+  allocatorAcquire()
+  ready = restoreReserve()
+  spinUnlock(allocatorLock())
+  if not ready: heapRefused().compareSwap(int32, 0, 1, relaxed)
+  ready
+
+// lsc.alloc for a caller that handles null: `Bytes.tryWithCapacity`,
+// `tryPush` and the I/O calls that read into a new buffer (`rt.tryAlloc`).
+// Null when the heap is short and has no room for a new reserve, or when
+// the request is refused; a refusal never spends the reserve. It takes the
+// allocator lock even for a small request, with no cache-cell fast path:
+// these requests are rare, and the flag then passes by parameter, so no
+// thread, whatever its slot, can spend the reserve from a fallible point.
+@export("lsc.alloc_fallible")
+fn allocFallible(bytes: uint64, drop: Addr) -> Addr:
+  allocatorAcquire()
+  // Under the same lock hold as the allocation, so no other thread can
+  // spend the reserve between the check and the allocation.
+  if not restoreReserve():
+    spinUnlock(allocatorLock())
+    heapRefused().compareSwap(int32, 0, 1, relaxed)
+    return rt.null()
+  result = reclaiming(bytes, drop, true)
+  spinUnlock(allocatorLock())
+  result
+
+// A growable heap's bump region: the unbumped tail of one segment, from
+// `growthNext` to `growthEnd`. lsc.alloc_unlocked bumps fresh blocks from
+// it, with provenance 0, as it bumps `used()` in a fixed arena. Both are
+// null before the first segment. Under `--memory`, the room the last
+// `mem.request` mapped (`raiseBudget`), which lsc.alloc_unlocked bumps
+// once the arena is full. Only the allocator lock's holder uses them.
+fn growthNext() -> Addr:
+  rt.global(Addr, 1, "lsc.growth_next")
+
+fn growthEnd() -> Addr:
+  rt.global(Addr, 1, "lsc.growth_end")
+
+// One growable segment. The 64 MiB floor is the arena that a hosted program
+// reserved before; it is never a cap, and the OS supplies its pages only as
+// they are touched. With a 1 MiB floor, a list that doubled to 8 MiB left a
+// chain of 1, 2 and 4 MiB mappings whose freed buffers could not merge, so
+// its copy needed fresh pages: bench/efficiency's cow_copy took 47% more
+// page faults and 31% more time than with `--memory 64_mib`.
+// A failed larger mapping is retried at the exact request size, so the floor
+// cannot itself turn an otherwise satisfiable allocation into a failure.
+// Only the allocator lock holder calls this; no destructor runs here.
+fn growHeap(bytes: uint64) -> bool:
+  if bytes > 9223372036854775759: return false
+  // The emergency reserve comes with the first segment (`mapReserve`).
+  if segments().load(Addr, relaxed).isNull():
+    mapReserve()
+  capacity = bytes.add(7, wrap).bitAnd(18446744073709551608)
+  required = capacity.add(56, wrap)
+  let mapped_bytes = if required < 67108864: uint64(67108864) else: required
+  let mapped = systemMap(rt.null(), mapped_bytes, 3, mapFlags(), -1, 0)
+  if mapped.to(uint64, wrap) >= 18446744073709547521:
+    if mapped_bytes == required: return false
+    now mapped_bytes = required
+    now mapped = systemMap(rt.null(), mapped_bytes, 3, mapFlags(), -1, 0)
+    if mapped.to(uint64, wrap) >= 18446744073709547521: return false
+  segment = rt.address(mapped.to(uint64, wrap))
+  addSegment(segment, mapped_bytes)
+  // The old bump region and the new payload: the one with more room left
+  // after this request becomes the bump region, and the other joins the
+  // free tree, where lsc.alloc_unlocked finds this request or a later one.
+  // A mapping of the request's own size has no room left, so its payload
+  // joins the tree. A tail shorter than a block header stays unused.
+  old_next = growthNext().loadAligned(Addr)
+  old_room = growthEnd().loadAligned(Addr).word().sub(old_next.word(), wrap)
+  let spare = segment.offset(16)
+  let room = mapped_bytes.sub(16, wrap)
+  if mapped_bytes.sub(required, wrap) > old_room:
+    growthNext().storeAligned(Addr, spare)
+    growthEnd().storeAligned(Addr, segment.offset(mapped_bytes.to(int, wrap)))
+    now spare = old_next
+    now room = old_room
+  if room >= 40:
+    spare.offset(8).storeAligned(uint64, room.sub(40, wrap))
+    freeBlock(spare)
+  true
+
+// A new mapping of `bytes` joins the heap's segments: its first 16 bytes
+// are its immutable descriptor, the next mapping and its size. Published
+// with release; caches read the list with acquire. A growable heap counts
+// it for `mem.taken()`, which reads `grown` with no lock (`memUsed`).
+fn addSegment(segment: Addr, bytes: uint64):
+  segment.storeAligned(Addr, segments().load(Addr, relaxed))
+  segment.offset(8).storeAligned(uint64, bytes)
+  segments().store(Addr, segment, release)
+  if budget().loadAligned(uint64) == 0:
+    grown().store(uint64, grown().load(uint64, relaxed).add(bytes, wrap), relaxed)
+
+// `mem.request(n)`, room for n more bytes now. 0 when the heap has it or
+// has made it; 1 when the heap is short and cannot take its reserve back
+// (`lsc.heap_ready`); 2 when the operating system refuses the mapping.
+// Each is an `OutOfMemory` message in the Rust lsc's checker
+// (`MEM_REQUEST_REFUSALS`). A refusal changes nothing. The checker proved
+// `bytes` 0 or more.
+@export("lsc.mem_request")
+fn memRequest(bytes: int) -> int:
+  if not heapReady(): return 1
+  if bytes <= 0: return 0
+  wanted = bytes.to(uint64, wrap)
+  allocatorAcquire()
+  granted = if budget().loadAligned(uint64) == 0: growRoom(wanted) else: raiseBudget(wanted)
+  spinUnlock(allocatorLock())
+  if granted: 0 else: 2
+
+// The `mem` capability as a value. Null is all of `mem`;
+// else a `mem.split(n)` node, a `%lsc.cap`: its parent
+// `mem` at 0, a heap block whose one word counts the
+// bytes its requests took at 8 (`lsc.cap.clone` retains
+// it, so a task or a closure that holds the split shares
+// the count), and its size n at 24.
+fn splitParent(cap: Addr) -> Addr:
+  cap.loadAligned(Addr)
+
+fn splitTaken(cap: Addr) -> Addr:
+  rt.data(cap.offset(8).loadAligned(Addr))
+
+fn splitSize(cap: Addr) -> uint64:
+  cap.offset(24).loadAligned(uint64)
+
+// `mem.budget()`: the heap's budget, or the split's size.
+@export("lsc.mem_budget_in")
+fn memBudgetIn(cap: Addr) -> int:
+  if cap.isNull(): return memBudget()
+  splitSize(cap).to(int, wrap)
+
+// `mem.used()`: the heap's count, or the bytes the split's requests took.
+@export("lsc.mem_used_in")
+fn memUsedIn(cap: Addr) -> int:
+  if cap.isNull(): return memUsed()
+  splitTaken(cap).load(uint64, relaxed).to(int, wrap)
+
+// `mem.request(n)` under `cap`: each split from `cap` up takes n from
+// what it has left, or none does and the request gives 3; then the heap
+// (`lsc.mem_request`), whose refusal gives each split its n back. Splits
+// count with compare-and-swap, so tasks that share one never take more
+// than its size together.
+@export("lsc.mem_request_in")
+fn memRequestIn(cap: Addr, bytes: int) -> int:
+  if cap.isNull(): return memRequest(bytes)
+  wanted = bytes.to(uint64, wrap)
+  let at = cap
+  while not at.isNull():
+    if not takeFromSplit(at, wanted):
+      giveBack(cap, at, wanted)
+      return 3
+    now at = splitParent(at)
+  code = memRequest(bytes)
+  if code != 0: giveBack(cap, rt.null(), wanted)
+  code
+
+// Whether split `cap` had `bytes` left, and now counts them as taken.
+fn takeFromSplit(cap: Addr, bytes: uint64) -> bool:
+  taken = splitTaken(cap)
+  size = splitSize(cap)
+  while true:
+    old = taken.load(uint64, relaxed)
+    if old > size or bytes > size.sub(old, wrap): return false
+    if taken.compareSwap(uint64, old, old.add(bytes, wrap), relaxed): return true
+  false
+
+// Each split from `cap` up to `stop`, which keeps its count, gives
+// `bytes` back.
+fn giveBack(cap: Addr, stop: Addr, bytes: uint64):
+  let at = cap
+  while at.word() != stop.word():
+    splitTaken(at).sub(uint64, bytes, relaxed)
+    now at = splitParent(at)
+
+// Under the lock, without a cap: room for `bytes`, unless the bump region
+// or a free block already has it, from a new segment (`growHeap`, at
+// least 64 MiB). Only the OS's refusal gives false.
+fn growRoom(bytes: uint64) -> bool:
+  if bytes > 9223372036854775759: return false
+  capacity = bytes.add(7, wrap).bitAnd(18446744073709551608)
+  room = growthEnd().loadAligned(Addr).word().sub(growthNext().loadAligned(Addr).word(), wrap)
+  if room >= capacity.add(40, wrap): return true
+  if findFree(capacity) >= 0: return true
+  growHeap(bytes)
+
+// Under the lock, under `--memory`: `bytes` more of budget, mapped now as a
+// segment of its own (`addSegment`), whose room becomes the bump region
+// that lsc.alloc_unlocked takes once the arena is full; the old region's
+// rest joins the free blocks, and `requestUsed` counts it, so `mem.taken()`
+// never passes the budget. The room is `bytes` rounded down to 8, block
+// headers included, as `mem.taken()` counts them. It ends 8 bytes short of the
+// mapping, which the arena may follow at once: the arena has no
+// descriptor, so a free block at the mapping's very end could merge with
+// the arena's first one. false, and nothing changes, when the OS refuses.
+fn raiseBudget(bytes: uint64) -> bool:
+  if bytes > 9223372036854775759: return false
+  room = bytes.bitAnd(18446744073709551608)
+  mapped_bytes = room.add(4119, wrap).bitAnd(18446744073709547520)
+  mapped = systemMap(rt.null(), mapped_bytes, 3, mapFlags(), -1, 0)
+  if mapped.to(uint64, wrap) >= 18446744073709547521: return false
+  segment = rt.address(mapped.to(uint64, wrap))
+  addSegment(segment, mapped_bytes)
+  old_next = growthNext().loadAligned(Addr)
+  old_room = growthEnd().loadAligned(Addr).word().sub(old_next.word(), wrap)
+  if old_room >= 40:
+    old_next.offset(8).storeAligned(uint64, old_room.sub(40, wrap))
+    freeBlock(old_next)
+  requestUsed().store(uint64, requestUsed().loadAligned(uint64).add(old_room, wrap), relaxed)
+  growthNext().storeAligned(Addr, segment.offset(16))
+  growthEnd().storeAligned(Addr, segment.offset(room.add(16, wrap).to(int, wrap)))
+  budget().store(uint64, budget().loadAligned(uint64).add(bytes, wrap), relaxed)
+  true
+
+// Whether a whole block belongs to heap storage. In growable mode every
+// segment is immutable after publication and none can disappear during a
+// cache's lock-free read. Stack segments have their own mapping and fail this.
+fn heapSegmentContains(segment: Addr, block: Addr, bytes: uint64) -> bool:
+  base = segment.word().add(16, wrap)
+  limit = segment.word().add(segment.offset(8).loadAligned(uint64), wrap)
+  block.word() >= base and block.word() < limit and bytes <= limit.sub(block.word(), wrap)
+
+//
+// A capped heap's arena comes first. Its segments, the spent reserve's and
+// those `mem.request` adds, are on the same list as a growable heap's, which
+// stays empty until one of them exists.
+fn heapContains(block: Addr, bytes: uint64) -> bool:
+  size = arenaSize().loadAligned(uint64)
+  if size != 0:
+    base = arena().loadAligned(Addr).word()
+    limit = base.add(size, wrap)
+    if block.word() >= base and block.word() < limit and bytes <= limit.sub(block.word(), wrap):
+      return true
+  hint = segmentHint().load(Addr, acquire)
+  if not hint.isNull() and heapSegmentContains(hint, block, bytes): return true
+  let segment = segments().load(Addr, acquire)
+  while not segment.isNull():
+    if heapSegmentContains(segment, block, bytes):
+      // Release carries the list's acquire publication to later hint readers.
+      segmentHint().store(Addr, segment, release)
+      return true
+    now segment = segment.loadAligned(Addr)
+  false
+
+// A cache-cell miss takes a class-sized block from the shared address-
+// ordered free tree first, the same reused-first, reclaim-on-failure search
+// a huge or out-of-range allocation uses, and bumps fresh arena space only
+// when no free block fits (lsc.alloc_unlocked's own fallback). Filling a
+// miss from the free tree first reuses holes it already has, such as the
+// remainder a split leaves, instead of leaving them while the bump pointer
+// climbs past (docs/e2-allocator.md).
+//
+// A slab taken from the free tree this way carries the provenance bit, so
+// lsc.drain routes it back to the generic tree on free, where it stays
+// mergeable with its neighbours, once its cell holds its share of generic
+// blocks (`genericFits`). A bump-sourced block always recycles through the
+// cache. So searching first strands at most that share of search-cut gaps,
+// and lsc.cache_reclaim_all returns them before any allocation fails.
+@export("lsc.cache_refill_alloc")
+fn cacheRefillAlloc(capacity: uint64) -> Addr:
+  allocUnlockedReclaiming(capacity, rt.null())
+
+// Refill on a cache-cell miss: one locked reservation for the caller's own
+// request (lsc.cache_refill_alloc). It never allocates more than the caller
+// asked for: only real frees fill the cache (lsc.drain), never speculative
+// bump allocation, so a tight --memory budget is never eaten by capacity
+// nobody has asked for yet.
+@export("lsc.cache_refill")
+fn cacheRefill(capacity: uint64) -> Addr:
+  allocatorAcquire()
+  result = cacheRefillAlloc(capacity)
+  spinUnlock(allocatorLock())
+  result
+
+// Address-ordered first fit splits reusable blocks; release merges
+// neighbours. A small request (capacity 0 to 120 bytes) first tries this
+// thread's own class cache, lock-free; only an empty cell takes the lock.
+@export("lsc.alloc")
+fn alloc(bytes: uint64, drop: Addr) -> Addr:
+  if bytes <= 9223372036854775759:
+    capacity = bytes.add(7, wrap).bitAnd(18446744073709551608)
+    class = capacity / 8
+    if class <= 15:
+      slot = workerSlot()
+      if slot < 512:
+        cached = cachePop(cacheCell(slot, class))
+        if not cached.isNull():
+          // Keep the provenance bit, so a generic block that lsc.drain
+          // parked in this cache still returns to the generic tree on a
+          // later free, unless this cell has room for it then.
+          provenance = cached.loadAligned(uint64).bitAnd(provenanceBit())
+          // An atomic store: a free under the lock may read this word as its
+          // right neighbour's (freeBlock) while this thread writes it.
+          cached.store(uint64, provenance.bitOr(1), relaxed)
+          cached.offset(24).storeAligned(Addr, drop)
+          rt.setLength(cached, 0)
+          return cached
+        // Once the program's threads have contended for the lock, a block
+        // the cache does not hold comes from this thread's chunk, with no
+        // lock (`chunkAlloc`). A program whose threads never contend, or
+        // whose budget is under 16 MiB (`chunkLimit`), places every block
+        // as before.
+        if allocatorContended().load(int32, relaxed) != 0 and chunkLimit() != 0:
+          return chunkAlloc(slot, capacity, drop)
+        filled = cacheRefill(capacity)
+        if filled.isNull(): return rt.null()
+        // E2: no count store here: lsc.cache_refill already set the count
+        // word, provenance bit included, which says where the block returns.
+        filled.offset(24).storeAligned(Addr, drop)
+        rt.setLength(filled, 0)
+        return filled
+  allocatorAcquire()
+  result = allocUnlockedReclaiming(bytes, drop)
+  spinUnlock(allocatorLock())
+  result
+
+// The thread chunks. Once the program's threads have contended for the
+// allocator lock (`allocatorContended`), a small block (capacity 120
+// bytes or less, the cache's classes) that the thread's cache cell does
+// not hold is bumped from a chunk the thread holds, with no lock. Only a
+// new chunk takes the lock. Each slot has a row of 128 bytes, as the
+// cache has (`cacheCell`), so no two threads' rows share a cache line:
+// the chunk's next address at 0, its end at 8, and the size its thread
+// last asked for at 16, each 0 until the thread's first chunk.
+fn chunkRow(slot: uint64) -> Addr:
+  rows = rt.alignedGlobal(Addr, 8192, "lsc.worker_chunks", 128)
+  rows.offset(slot.mul(128, wrap).to(int, wrap))
+
+// A thread's first chunk is 4 KiB, and each next one twice the last, up
+// to `chunkLimit()`, so a thread that makes few blocks holds little.
+fn firstChunkBytes() -> uint64:
+  4096
+
+// The largest chunk: 64 KiB, or under `--memory` a 4,096th of the budget,
+// as a cache cell's share of generic blocks is (`genericShare`). 0, no
+// chunks, below a 16 MiB budget, where a thread's 4 KiB would be more than
+// that share: such a program places every block as before. Relaxed, as
+// `genericShare` reads it: `mem.request` may raise the budget.
+fn chunkLimit() -> uint64:
+  cap = budget().load(uint64, relaxed)
+  if cap == 0: return 65536
+  share = cap.shiftRight(12).bitAnd(18446744073709551608)
+  if share < firstChunkBytes(): return 0
+  if share > 65536: return 65536
+  share
+
+// A block of `capacity` bytes, 120 or less, for the thread of `slot`: the
+// next of its chunk (`chunkBump`), else, under one hold of the lock, the
+// first of a new chunk, or the block alone where the heap has no room for
+// a chunk (`chunkRefill`). A block from a chunk has no provenance bit, as a
+// bumped block, so its release puts it in the releasing thread's cache
+// cell (lsc.drain) and takes no lock, except a chunk's last block of 128
+// to 152 bytes, past the cache's classes, which goes to the tree under the
+// lock. Null only where the heap refuses the block, as lsc.cache_refill's
+// null.
+fn chunkAlloc(slot: uint64, capacity: uint64, drop: Addr) -> Addr:
+  row = chunkRow(slot)
+  fresh = chunkBump(row, capacity.add(40, wrap))
+  if fresh.isNull(): return chunkRefill(slot, row, capacity, drop)
+  initialize(fresh, 0, drop)
+
+// The next `total` bytes of the chunk at `row`, with its capacity set; null
+// when the chunk has less room. A rest too short for a block's 40-byte
+// header goes with the block, as a capacity larger than asked for, so a
+// chunk never leaves bytes that no block can take. Only the row's thread
+// bumps it, but a reclaim under the lock can take the chunk's rest at any
+// time (`chunkReclaim`), so the bump is a compare-and-swap on the next
+// address, which then fails and reads the chunk empty.
+fn chunkBump(row: Addr, total: uint64) -> Addr:
+  while true:
+    next = row.load(Addr, relaxed)
+    room = row.offset(8).loadAligned(Addr).word().sub(next.word(), wrap)
+    if total > room: return rt.null()
+    taken = if room.sub(total, wrap) < 40: room else: total
+    if row.compareSwap(Addr, next, next.offset(taken.to(int, wrap)), relaxed):
+      next.offset(8).storeAligned(uint64, taken.sub(40, wrap))
+      return next
+  rt.null()
+
+// The locked half of `chunkAlloc`, out of line: the first block of a new
+// chunk (`takeChunk`), else the block alone, by the path a cache miss took
+// before the chunks (lsc.cache_refill), which reclaims, grows, spends the
+// reserve or refuses as it did. One hold of the lock either way.
+@noinline
+fn chunkRefill(slot: uint64, row: Addr, capacity: uint64, drop: Addr) -> Addr:
+  total = capacity.add(40, wrap)
+  allocatorAcquire()
+  let block = rt.null()
+  if takeChunk(slot, row, total):
+    now block = initialize(chunkBump(row, total), 0, drop)
+  else:
+    now block = allocUnlockedReclaiming(capacity, drop)
+  spinUnlock(allocatorLock())
+  block
+
+// Under the lock: a new chunk for the thread of `slot` and `row` that holds
+// `total` bytes or more; false, with nothing changed, when the heap has no
+// room for one without growing. Its size is the thread's next
+// (`firstChunkBytes`, doubling to `chunkLimit`), taken from the first free
+// block by address of `firstChunkBytes()` or more, which it may use whole,
+// or split as `allocUnlocked` splits one; else bumped from the arena, then
+// from the room the last `mem.request` mapped (a capped heap's), or from a
+// growable heap's bump region, where it may be shorter, down to `total`. A
+// bumped chunk counts whole, in `used` or `requestUsed`, as the thread
+// takes it, and its blocks add nothing, so `mem.taken()` never reads below
+// the bytes bumped, and the budget's room test, which runs here, never
+// allows more than the budget. The old chunk's rest, 40 bytes or more since
+// `chunkBump` never leaves less, becomes a block in this thread's cache
+// cell of its class.
+fn takeChunk(slot: uint64, row: Addr, total: uint64) -> bool:
+  limit = chunkLimit()
+  if limit == 0: return false
+  let size = row.offset(16).loadAligned(uint64).mul(2, wrap)
+  if size < firstChunkBytes(): now size = firstChunkBytes()
+  if size > limit: now size = limit
+  asked = size
+  let start = rt.null()
+  at = findFree(firstChunkBytes().sub(40, wrap))
+  if at >= 0:
+    block = pathAt(at).loadAligned(Addr)
+    held = block.offset(8).loadAligned(uint64).add(40, wrap)
+    if held < size: now size = held
+    spare = held.sub(size, wrap)
+    if spare >= 48:
+      remainder = block.offset(size.to(int, wrap))
+      remainder.offset(8).storeAligned(uint64, spare.sub(40, wrap))
+      replaceAt(at, block, remainder)
+    else:
+      removeAt(at, block)
+      now size = held
+    now start = block
+  else:
+    capped = budget().loadAligned(uint64) != 0
+    if capped:
+      bumped = used().loadAligned(uint64)
+      room = arenaSize().loadAligned(uint64).sub(bumped, wrap).bitAnd(18446744073709551608)
+      if room >= total:
+        if room < size: now size = room
+        now start = arena().loadAligned(Addr).offset(bumped.to(int, wrap))
+        used().store(uint64, bumped.add(size, wrap), relaxed)
+    if start.isNull():
+      next = growthNext().loadAligned(Addr)
+      end = growthEnd().loadAligned(Addr)
+      room = end.word().sub(next.word(), wrap).bitAnd(18446744073709551608)
+      if room >= total:
+        if room < size: now size = room
+        now start = next
+        growthNext().storeAligned(Addr, next.offset(size.to(int, wrap)))
+        if capped:
+          requestUsed().store(uint64, requestUsed().loadAligned(uint64).add(size, wrap), relaxed)
+  if start.isNull(): return false
+  rest = row.load(Addr, relaxed)
+  rest_bytes = row.offset(8).loadAligned(Addr).word().sub(rest.word(), wrap)
+  if rest_bytes >= 40:
+    capacity = rest_bytes.sub(40, wrap)
+    rest.storeAligned(uint64, 0)
+    rest.offset(8).storeAligned(uint64, capacity)
+    class = capacity / 8
+    if class <= 15: cachePush(cacheCell(slot, class), rest) else: freeBlock(rest)
+  row.offset(16).storeAligned(uint64, asked)
+  row.offset(8).storeAligned(Addr, start.offset(size.to(int, wrap)))
+  row.store(Addr, start, relaxed)
+  true
+
+// Under the lock: the rest of the chunk at `row`, which its thread may be
+// bumping from now, joins the free tree, and the chunk is left empty. The
+// exchange of its next address for its end makes the thread's next bump
+// fail and refill (`chunkBump`); a bump that won first keeps its block, and
+// the rest starts past it. `chunkBump` never leaves a rest under 40 bytes.
+fn chunkReclaim(row: Addr):
+  end = row.offset(8).loadAligned(Addr)
+  if row.load(Addr, relaxed).same(end): return
+  rest = row.exchange(Addr, end, relaxed)
+  rest_bytes = end.word().sub(rest.word(), wrap)
+  if rest_bytes < 40: return
+  rest.storeAligned(uint64, 0)
+  rest.offset(8).storeAligned(uint64, rest_bytes.sub(40, wrap))
+  freeBlock(rest)
+
+// The first free block by address that fits (`findFree`), split when the
+// rest can hold a block of 8 bytes or more, which takes its place in the
+// tree; else fresh arena space, bumped. Null when neither fits.
+@export("lsc.alloc_unlocked")
+fn allocUnlocked(bytes: uint64, drop: Addr) -> Addr:
+  if bytes > 9223372036854775759: return rt.null()
+  capacity = bytes.add(7, wrap).bitAnd(18446744073709551608)
+  at = findFree(capacity)
+  if at < 0:
+    total = capacity.add(40, wrap)
+    if budget().loadAligned(uint64) == 0: return bumpSegment(capacity, total, drop)
+    // The arena's own size, not the budget, which `mem.request` raises:
+    // past the arena, the room the last request mapped (`raiseBudget`).
+    bumped = used().loadAligned(uint64)
+    if total > arenaSize().loadAligned(uint64).sub(bumped, wrap):
+      requested = bumpSegment(capacity, total, drop)
+      if not requested.isNull():
+        requestUsed().store(uint64, requestUsed().loadAligned(uint64).add(total, wrap), relaxed)
+      return requested
+    fresh = arena().loadAligned(Addr).offset(bumped.to(int, wrap))
+    used().store(uint64, bumped.add(total, wrap), relaxed)
+    fresh.offset(8).storeAligned(uint64, capacity)
+    return initialize(fresh, 0, drop)
+  block = pathAt(at).loadAligned(Addr)
+  spare = block.offset(8).loadAligned(uint64).sub(capacity, wrap)
+  if spare >= 48:
+    remainder = block.offset(capacity.add(40, wrap).to(int, wrap))
+    remainder.offset(8).storeAligned(uint64, spare.sub(40, wrap))
+    replaceAt(at, block, remainder)
+    block.offset(8).storeAligned(uint64, capacity)
+  else:
+    removeAt(at, block)
+  initialize(block, provenanceBit(), drop)
+
+// A growable heap's bump: fresh space from its bump region (`growthNext`),
+// with provenance 0. So a small block recycles through its cache cell, as
+// one bumped from a fixed arena does. Before this, every growable block
+// came from the free tree with the provenance bit, a cell held 16 KiB of
+// them (`genericFits`), and the rest took the lock and the tree: 80 rounds
+// of 200,000 short strings took 14 to 22% longer than with `--memory 64_mib`.
+// Null when the region is too short.
+fn bumpSegment(capacity: uint64, total: uint64, drop: Addr) -> Addr:
+  fresh = growthNext().loadAligned(Addr)
+  if total > growthEnd().loadAligned(Addr).word().sub(fresh.word(), wrap): return rt.null()
+  growthNext().storeAligned(Addr, fresh.offset(total.to(int, wrap)))
+  fresh.offset(8).storeAligned(uint64, capacity)
+  initialize(fresh, 0, drop)
+
+// A new block's count word (1, with its provenance bit), drop callback and
+// length.
+fn initialize(buffer: Addr, provenance: uint64, drop: Addr) -> Addr:
+  buffer.storeAligned(uint64, provenance.bitOr(1))
+  buffer.offset(24).storeAligned(Addr, drop)
+  rt.setLength(buffer, 0)
+  buffer
+
+// A static buffer's count, 2^62 + 2^61, which a string literal's buffer
+// has. No count of retains gets there, and a free block's marker
+// (`freeMarker`) has bit 61 clear. lsc2's data items have it too
+// (`dataCount`, compiler/lsc2/heap.lsc), and lsc2's own retains and
+// releases leave it alone as these do. So do the arena blocks of a
+// computed constant's kept value, which `markStatic` gives it.
+fn staticCount() -> uint64:
+  6917529027641081856
+
+// Whether `buffer` is static. Retain and release leave a static count
+// alone, so tasks on many cores that use one literal never write its
+// cache line (`literal_parallel` 21 times fewer cycles, 2 to 4% more
+// where retains and releases are most of the work).
+fn isStatic(buffer: Addr) -> bool:
+  buffer.load(uint64, relaxed).bitAnd(staticCount()) == staticCount()
+
+// Makes `buffer` static, keeping its provenance bit. False when it is null
+// or static already, so a walk of a value need not go below it. Only a
+// computed constant's first read calls it, on the value it has won the
+// claim for, before the release store that publishes it
+// (compiler/lsc2/lower_constants.lsc), so no reader sees a count change.
+// No other thread holds a buffer of that value that is not static yet: the
+// constant's value takes no parameter, uses no capability and never waits,
+// so each buffer it gives is one it made, or a static one (a literal, or
+// another constant's kept value). So a store does, with no
+// read-modify-write.
+//
+// Once static, a block is never freed: no release counts it down, so it
+// stays in `mem.taken()` for good, and the free tree, the drain and the
+// caches never meet it. Where another live value shares the buffer, that
+// holder's release no longer counts down either, and its first change
+// copies, as `lsc.unique` and the others see a count above 1: nothing
+// reads a wrong value.
+@export("lsc.mark_static")
+fn markStatic(buffer: Addr) -> bool:
+  if buffer.isNull() or isStatic(buffer): return false
+  provenance = buffer.load(uint64, relaxed).bitAnd(provenanceBit())
+  buffer.store(uint64, provenance.bitOr(staticCount()), relaxed)
+  true
+
+@export("lsc.retain")
+fn retain(buffer: Addr):
+  if buffer.isNull() or isStatic(buffer): return
+  buffer.add(uint64, 1, relaxed)
+
+// M26: a release never recurses. A buffer whose count reaches zero joins a
+// pending list P through its free link, which no live buffer uses. The
+// drain pops P, calls drop(data, length, &P), which links children into P
+// with lsc.release_into, and collects the parent into a freed list F. P and
+// F live in the releasing frame, so a callback that parks the task is
+// harmless, and a nested lsc.release has lists of its own.
+@export("lsc.release")
+fn release(buffer: Addr):
+  if buffer.isNull() or isStatic(buffer): return
+  // E2: the provenance bit rides in the count word, so it is masked off
+  // before the test for the last reference.
+  old = buffer.sub(uint64, 1, acquireRelease)
+  if old.bitAnd(countMask()) != 1: return
+  released(buffer)
+
+// The last reference's work, out of line, so that a release that is not the
+// last saves no register.
+//
+// A buffer with no drop callback has no children, so it skips the pending
+// list and the drain's loop. Most frees are such buffers: the corpus's
+// frame codec frees 8 a round, all without one.
+@noinline
+fn released(buffer: Addr):
+  if not buffer.offset(24).loadAligned(Addr).isNull():
+    releaseChildren(buffer)
+    return
+  onFree(buffer)
+  class = buffer.offset(8).loadAligned(uint64) / 8
+  if small(buffer, class) and cacheable(buffer, class, workerSlot()): return
+  freeAlone(buffer)
+
+// lsc.release's drain, out of line: inlined, its registers made every
+// release save six of them, the last reference or not.
+@noinline
+fn releaseChildren(buffer: Addr):
+  buffer.offset(16).storeAligned(Addr, rt.null())
+  // The drain's pending list: the store below fills it.
+  pending = rt.scratch(Addr, 1)
+  pending.storeAligned(Addr, buffer)
+  drain(pending)
+
+// One block to the free tree, or to the stack arena, out of line as
+// releaseChildren is.
+@noinline
+fn freeAlone(buffer: Addr):
+  buffer.offset(16).storeAligned(Addr, rt.null())
+  freeBatch(buffer)
+
+// Called only by drop callbacks: a buffer whose count reaches zero joins the
+// caller's pending list, and its callback runs later in the caller's drain.
+@export("lsc.release_into")
+fn releaseInto(buffer: Addr, pending: Addr):
+  if buffer.isNull() or isStatic(buffer): return
+  old = buffer.sub(uint64, 1, acquireRelease)
+  if old.bitAnd(countMask()) != 1: return
+  buffer.offset(16).storeAligned(Addr, pending.loadAligned(Addr))
+  pending.storeAligned(Addr, buffer)
+
+// An error's trace (docs/reference.md, "Error traces"). A trace is a buffer
+// with no drop callback whose 136 bytes hold the count of locations it kept
+// (1 to 32) at 0, the count it dropped at 4, and the kept location ids from 8,
+// each a uint32 into the program's location table. Past 32 it keeps the first
+// 16 and the last 16. lsc.trace_add takes the error's reference to `trace`, or
+// null for none, and gives the trace with `id` added last: unchanged when its
+// last location is `id` already, and a copy when another value shares it (copy
+// on write). A refused allocation gives `trace` unchanged, one location
+// short: a trace never stops a program.
+@export("lsc.trace_add")
+fn traceAdd(trace: Addr, id: uint32) -> Addr:
+  if trace.isNull():
+    made = alloc(136, rt.null())
+    if made.isNull(): return made
+    fresh = rt.data(made)
+    fresh.store(uint32, 1)
+    fresh.offset(4).store(uint32, 0)
+    fresh.offset(8).store(uint32, id)
+    return made
+  let kept = rt.data(trace)
+  count = kept.load(uint32).to(int, wrap)
+  if kept.offset(count.mul(4, wrap).add(4, wrap)).load(uint32) == id: return trace
+  let owned = trace
+  // Acquire, as lsc.release's decrement: a copy that another task
+  // released last is ours to write only after its accesses.
+  if trace.load(uint64, acquire).bitAnd(countMask()) != 1:
+    copy = alloc(136, rt.null())
+    if copy.isNull(): return trace
+    target = rt.data(copy)
+    let word = 0
+    while word < 136:
+      target.offset(word).storeAligned(uint64, kept.offset(word).loadAligned(uint64))
+      now word = word.add(8, wrap)
+    release(trace)
+    now owned = copy
+    now kept = target
+  if count < 32:
+    kept.offset(count.mul(4, wrap).add(8, wrap)).store(uint32, id)
+    kept.store(uint32, count.add(1, wrap).to(uint32, wrap))
+    return owned
+  // Volatile, so that LLVM does not make the shift a call to memmove,
+  // which the freestanding runtime does not define (copy.lsc).
+  let at = 16
+  while at < 31:
+    moved = kept.offset(at.mul(4, wrap).add(12, wrap)).loadVolatile(uint32)
+    kept.offset(at.mul(4, wrap).add(8, wrap)).storeVolatile(uint32, moved)
+    now at = at.add(1, wrap)
+  kept.offset(132).store(uint32, id)
+  dropped = kept.offset(4).load(uint32)
+  kept.offset(4).store(uint32, dropped.add(1, saturate))
+  owned
+
+// Drop elements outside a release, such as a replaced map value: run the
+// three-argument callback with a local pending list, then drain it.
+@export("lsc.drop_now")
+fn dropNow(drop: Addr, data: Addr, length: int):
+  pending = rt.frame(Addr, 1)
+  if drop.isNull(): return
+  drop.call(unit, data, length, pending)
+  drain(pending)
+
+// Every 4,096 buffers, F goes to lsc.free_batch, so one lock hold covers at
+// most 4,096 inserts and other workers can allocate between batches.
+//
+// E2: a cache-eligible block bumped from virgin arena space (provenance bit
+// clear) always rejoins the per-worker cache. One carved from the generic
+// free tree joins it only while its cell has room (`genericFits`), and
+// otherwise returns to that tree, so it stays mergeable with its
+// neighbours: a slab cut from a larger free block can become part of that
+// block again, instead of stranding a gap.
+//
+// The slot is asked for after each callback, never held across one: see
+// runtime/worker.lsc.
+@export("lsc.drain")
+fn drain(pending: Addr):
+  let freed = rt.null()
+  let count = 0
+  while true:
+    buffer = pending.loadAligned(Addr)
+    if buffer.isNull(): break
+    link = buffer.offset(16)
+    pending.storeAligned(Addr, link.loadAligned(Addr))
+    drop = buffer.offset(24).loadAligned(Addr)
+    if not drop.isNull():
+      length = buffer.offset(32).loadAligned(int)
+      drop.call(unit, rt.data(buffer), length, pending)
+    onFree(buffer)
+    class = buffer.offset(8).loadAligned(uint64) / 8
+    if small(buffer, class) and cacheable(buffer, class, workerSlot()): continue
+    link.storeAligned(Addr, freed)
+    now freed = buffer
+    now count = count.add(1, wrap)
+    if count == 4096:
+      freeBatch(buffer)
+      now freed = rt.null()
+      now count = 0
+  freeBatch(freed)
+
+// Whether a freed block may wait in a cache cell: a heap block of class 15
+// or less.
+//
+// E2: a freed block this small could be a task stack segment routed
+// through this same pending list (the heap and stack split happens later,
+// in lsc.free_batch). Stack segments live in their own mapping, never
+// inside the arena, so this bounds test keeps them off the heap-only cache.
+fn small(buffer: Addr, class: uint64) -> bool:
+  if class > 15: return false
+  heapContains(buffer, 40)
+
+// Whether lsc.drain put `small` block `buffer` in this thread's cache, with
+// `slot` this thread's: a slot below 512, and either a bumped block or a
+// generic one that fits its cell (`genericFits`).
+fn cacheable(buffer: Addr, class: uint64, slot: uint64) -> bool:
+  from_bump = buffer.loadAligned(uint64).bitAnd(provenanceBit()) == 0
+  if slot >= 512: return false
+  cell = cacheCell(slot, class)
+  if not from_bump and not genericFits(cell, class): return false
+  cachePush(cell, buffer)
+  true
+
+// Whether a freed generic block of `class` may wait in `cell`. Without
+// this, an allocation whose cell missed once (its refill took a generic
+// block) misses on every later round too, so each small allocation in a
+// loop takes the global lock twice.
+//
+// Once the program's threads contend for the allocator lock (some lock
+// request ever found it held, lsc.allocator_contended), a generic block
+// joins only an empty cell. So 18 workers stop spinning on the lock, and a
+// cell holds at most one generic block: later generic frees see it
+// non-empty and take the generic tree, until an allocation pops it. That is
+// at most 16 per worker, 1,600 bytes with headers. An empty cell takes one
+// too while another thread holds the lock now. The lock state alone is not
+// enough: a free that finds the lock free sends the block back to the
+// tree, and the next allocation takes the lock again (a build with that
+// test alone stayed at 2.7 s).
+//
+// In a program whose threads do not contend, such as every single-threaded
+// program, a cell holds generic blocks up to its share (`genericShare`),
+// headers included: 16 KiB a cell and 256 KiB a worker in a growable heap
+// or a 64 MiB capped one. Before this, the corpus's JSON canonicalizer
+// (jcs) took 97% of its allocations through the lock and the tree. A
+// generic block in a cell cannot merge with its free neighbours, so it
+// moves where later live blocks go, and tight budgets fail when that drift
+// grows: caching generic blocks unconditionally made the 64 KiB file-read
+// test in the Rust lsc's runtime tests fail on about half its runs. The
+// bound keeps the drift to that share of the budget. Below 160 KiB of
+// budget no generic block fits, so a tiny budget places every block as
+// first fit alone does.
+//
+// The lock word, the flag and the head's count are read without the lock:
+// a stale read only picks the other, equally safe, destination. Only the
+// owning thread pushes to its cells; a reclaim only empties them. And
+// lsc.cache_reclaim_all returns every cached block to the free tree before
+// any allocation fails.
+fn genericFits(cell: Addr, class: uint64) -> bool:
+  head = cell.load(Addr, relaxed)
+  if allocatorContended().load(int32, relaxed) != 0: return head.isNull()
+  if head.isNull() and allocatorLock().load(int32, relaxed) != 0: return true
+  size = class.mul(8, wrap).add(40, wrap)
+  heldBelow(head).add(size, wrap) <= genericShare()
+
+// The generic bytes one cell may hold while the program's threads do not
+// contend: 1/4,096 of a capped heap's budget (`--memory`). A growable heap
+// (budget zero, the hosted default) has no budget to take a share of, so it
+// keeps the share of the 64 MiB cap that was the default before it: 16 KiB.
+// Its drift cannot fail an allocation, since a miss reclaims every cache
+// before the heap grows (lsc.alloc_unlocked_reclaiming), so the bound only
+// caps the memory a cell strands. A contended program, capped or growable,
+// still holds one generic block per empty cell.
+fn genericShare() -> uint64:
+  // Relaxed: lsc.drain reads it with no lock while `mem.request` may
+  // raise the budget (`raiseBudget`).
+  cap = budget().load(uint64, relaxed)
+  if cap == 0: return 16384
+  cap.shiftRight(12)
+
+// Called on each buffer lsc.drain frees, after its drop callback. It does
+// nothing, and -O2 drops the call. The poisoned test build
+// (codegen::generate_poisoned) defines it to overwrite the buffer's data, so
+// a read through a borrow that outlived its owner reads garbage at once.
+@export("lsc.on_free")
+fn onFree(buffer: Addr):
+  return
+
+// Sort a list linked at 16 by address: a bottom-up merge sort whose bin i
+// holds a sorted run of 2^i blocks. It allocates nothing. Sixteen bins keep
+// the frame small on a task segment: a drain batch has at most 4,096 blocks
+// (bin 12), and the last bin absorbs any longer list. A list of zero or one
+// block is already sorted and returns at once: the bins' 16 clears and 16
+// merges cost more than most drains free. The task unit's stack arena keeps
+// an address-ordered free list and sorts each batch with this; the generic
+// free tree needs no order.
+@export("lsc.sort_blocks")
+fn sortBlocks(list: Addr) -> Addr:
+  if list.isNull(): return list
+  if list.offset(16).loadAligned(Addr).isNull(): return list
+  // Zeroed: every bin starts empty.
+  bins = rt.frame(Addr, 16)
+  let item = list
+  while not item.isNull():
+    link = item.offset(16)
+    rest = link.loadAligned(Addr)
+    link.storeAligned(Addr, rt.null())
+    let run = item
+    let level = 0
+    while true:
+      bin = bins.offset(level.mul(8, wrap))
+      held = bin.loadAligned(Addr)
+      if held.isNull() or level == 15:
+        bin.storeAligned(Addr, mergeBlocks(held, run))
+        break
+      bin.storeAligned(Addr, rt.null())
+      now run = mergeBlocks(held, run)
+      now level = level.add(1, wrap)
+    now item = rest
+  let sorted = rt.null()
+  let j = 0
+  while j != 16:
+    now sorted = mergeBlocks(bins.offset(j.mul(8, wrap)).loadAligned(Addr), sorted)
+    now j = j.add(1, wrap)
+  sorted
+
+@export("lsc.merge_blocks")
+fn mergeBlocks(a: Addr, b: Addr) -> Addr:
+  // The merged list's head: the first store through `tail` fills it,
+  // before the load that returns it.
+  head = rt.scratch(Addr, 1)
+  let tail = head
+  let x = a
+  let y = b
+  while true:
+    if x.isNull():
+      tail.storeAligned(Addr, y)
+      break
+    if y.isNull():
+      tail.storeAligned(Addr, x)
+      break
+    x_first = x.word() < y.word()
+    chosen = if x_first: x else: y
+    tail.storeAligned(Addr, chosen)
+    now tail = chosen.offset(16)
+    after = tail.loadAligned(Addr)
+    if x_first: now x = after else: now y = after
+  head.loadAligned(Addr)
+
+// Free each block of F under one hold of the lock. Each free costs O(log
+// n) for n free blocks, and F needs no order. Where the tasks unit
+// joined, the Rust lsc's runtime renamed this `lsc.heap_free_batch`, and
+// the calls here reached the tasks unit's `lsc.free_batch`, which sends
+// each block of the stack arena to that arena's free list
+// (runtime/tasks.lsc, `freeBatch`). lsc2 sends such a block there itself
+// (lower_runtime.lsc).
+@export("lsc.free_batch")
+fn freeBatch(list: Addr):
+  if list.isNull(): return
+  allocatorAcquire()
+  freeBatchLocked(list)
+  spinUnlock(allocatorLock())
+
+// The lock-already-held half of lsc.free_batch: free each block of a list
+// linked at 16. lsc.cache_reclaim_all uses it too.
+@export("lsc.free_batch_locked")
+fn freeBatchLocked(list: Addr):
+  let block = list
+  while not block.isNull():
+    rest = block.offset(16).loadAligned(Addr)
+    freeBlock(block)
+    now block = rest
+
+// Under the lock: `block` joins its free neighbours in the tree. The
+// predecessor and successor are neighbours only when their extents touch.
+// Looking them up in the tree is safe across disjoint growable mappings.
+// One descent by `block`'s address passes both: each is the last node
+// passed on that side. A block that joins its left neighbour grows that
+// node, and one that joins only its right neighbour takes that node's
+// place: no free block lies between them, so the order holds.
+fn freeBlock(block: Addr):
+  capacity = block.offset(8).loadAligned(uint64)
+  let link = freeRoot()
+  let count = 0
+  let before = -1
+  let after = -1
+  while not link.loadAligned(Addr).isNull():
+    pathSet(count, link)
+    node = link.loadAligned(Addr)
+    if block.word() < node.word():
+      now after = count
+      now link = node.offset(16)
+    else:
+      now before = count
+      now link = node.offset(24)
+    now count = count.add(1, wrap)
+  // Find the right neighbour in the tree, never by reading past a block:
+  // the following address may belong to another mapping or be unmapped.
+  let right = rt.null()
+  if after >= 0: now right = pathAt(after).loadAligned(Addr)
+  right_free = not right.isNull() and blockEnd(block) == right.word()
+  let left = rt.null()
+  if before >= 0: now left = pathAt(before).loadAligned(Addr)
+  left_free = not left.isNull() and blockEnd(left) == block.word()
+  if left_free:
+    let grown = left.offset(8).loadAligned(uint64).add(40, wrap).add(capacity, wrap)
+    if right_free:
+      now grown = grown.add(40, wrap).add(right.offset(8).loadAligned(uint64), wrap)
+      removeAt(after, right)
+      now before = descendTo(left)
+    left.offset(8).storeAligned(uint64, grown)
+    resizePath(before.add(1, wrap))
+  elif right_free:
+    block.offset(
+      8
+    ).storeAligned(uint64, capacity.add(40, wrap).add(right.offset(8).loadAligned(uint64), wrap))
+    replaceAt(after, right, block)
+    right.storeAligned(uint64, 0)
+  else:
+    block.offset(16).storeAligned(Addr, rt.null())
+    block.offset(24).storeAligned(Addr, rt.null())
+    update(block)
+    link.storeAligned(Addr, block)
+    rebalancePath(count, count)
+
+// Whether a count word is a free block's: the free marker and a height.
+fn isFree(word: uint64) -> bool:
+  word.shiftRight(8) == freeMarker().shiftRight(8)
+
+// The address word just past `block`'s capacity.
+fn blockEnd(block: Addr) -> uint64:
+  block.word().add(40, wrap).add(block.offset(8).loadAligned(uint64), wrap)
+
+fn leftOf(node: Addr) -> Addr:
+  node.offset(16).loadAligned(Addr)
+
+fn rightOf(node: Addr) -> Addr:
+  node.offset(24).loadAligned(Addr)
+
+// A subtree's height, 0 for none.
+fn heightOf(node: Addr) -> uint64:
+  if node.isNull(): return 0
+  node.loadAligned(uint64).bitAnd(255)
+
+// The largest capacity in a subtree, 0 for none.
+fn largestOf(node: Addr) -> uint64:
+  if node.isNull(): return 0
+  node.offset(32).loadAligned(uint64)
+
+// The `index`th link of the last descent (`freePath`).
+fn pathAt(index: int) -> Addr:
+  freePath().offset(index.mul(8, wrap)).loadAligned(Addr)
+
+fn pathSet(index: int, link: Addr):
+  freePath().offset(index.mul(8, wrap)).storeAligned(Addr, link)
+
+// The first free block by address whose capacity is `capacity` or more:
+// down the tree, into the left subtree while it holds a block that fits.
+// The index in `freePath` of the link that holds it, or -1 for none.
+fn findFree(capacity: uint64) -> int:
+  let link = freeRoot()
+  let node = link.loadAligned(Addr)
+  if node.isNull() or largestOf(node) < capacity: return -1
+  let count = 0
+  while true:
+    pathSet(count, link)
+    left = leftOf(node)
+    if not left.isNull() and largestOf(left) >= capacity:
+      now link = node.offset(16)
+    elif node.offset(8).loadAligned(uint64) >= capacity:
+      return count
+    else:
+      now link = node.offset(24)
+    now node = link.loadAligned(Addr)
+    now count = count.add(1, wrap)
+  -1
+
+// The links from the root down to the free block `target`, into
+// `freePath`: the index of the link that holds `target`.
+fn descendTo(target: Addr) -> int:
+  let link = freeRoot()
+  let count = 0
+  while true:
+    pathSet(count, link)
+    node = link.loadAligned(Addr)
+    if node.isNull() or node.same(target): return count
+    now count = count.add(1, wrap)
+    now link = if target.word() < node.word(): node.offset(16) else: node.offset(24)
+  count
+
+// `node`'s height and largest capacity, from its children's.
+fn update(node: Addr):
+  left = leftOf(node)
+  right = rightOf(node)
+  left_height = heightOf(left)
+  right_height = heightOf(right)
+  height = if left_height > right_height: left_height else: right_height
+  node.storeAligned(uint64, freeMarker().bitOr(height.add(1, wrap)))
+  let largest = node.offset(8).loadAligned(uint64)
+  if largestOf(left) > largest: now largest = largestOf(left)
+  if largestOf(right) > largest: now largest = largestOf(right)
+  node.offset(32).storeAligned(uint64, largest)
+
+// `node`'s left child in its place: the subtree's new root.
+fn rotateRight(node: Addr) -> Addr:
+  left = leftOf(node)
+  node.offset(16).storeAligned(Addr, rightOf(left))
+  left.offset(24).storeAligned(Addr, node)
+  update(node)
+  update(left)
+  left
+
+fn rotateLeft(node: Addr) -> Addr:
+  right = rightOf(node)
+  node.offset(24).storeAligned(Addr, leftOf(right))
+  right.offset(16).storeAligned(Addr, node)
+  update(node)
+  update(right)
+  right
+
+// `node`, whose subtrees are balanced, updated and balanced: the subtree's
+// root.
+fn balance(node: Addr) -> Addr:
+  update(node)
+  left_height = heightOf(leftOf(node))
+  right_height = heightOf(rightOf(node))
+  if left_height > right_height.add(1, wrap):
+    left = leftOf(node)
+    if heightOf(rightOf(left)) > heightOf(leftOf(left)):
+      node.offset(16).storeAligned(Addr, rotateLeft(left))
+    return rotateRight(node)
+  if right_height > left_height.add(1, wrap):
+    right = rightOf(node)
+    if heightOf(leftOf(right)) > heightOf(rightOf(right)):
+      node.offset(24).storeAligned(Addr, rotateRight(right))
+    return rotateLeft(node)
+  node
+
+// Each node that the first `count` links of `freePath` hold, from the
+// deepest up, updated and balanced in its place. From link `keep - 1` up,
+// it stops at the first subtree whose height and largest capacity stay as
+// they were: no node above it changes. The links from `keep` down hold
+// nodes whose stored height or largest capacity cannot be trusted.
+fn rebalancePath(count: int, keep: int):
+  let index = count
+  while index > 0:
+    now index = index.sub(1, wrap)
+    link = pathAt(index)
+    node = link.loadAligned(Addr)
+    word = node.loadAligned(uint64)
+    largest = node.offset(32).loadAligned(uint64)
+    root = balance(node)
+    link.storeAligned(Addr, root)
+    if index < keep and root.loadAligned(uint64) == word and largestOf(root) == largest: return
+
+// Each node that the first `count` links of `freePath` hold, from the
+// deepest up, after a capacity among them changed and no subtree's shape
+// did: its largest capacity, again. It stops at the first that stays as it
+// was, since no node above it changes then.
+fn resizePath(count: int):
+  let index = count
+  while index > 0:
+    now index = index.sub(1, wrap)
+    node = pathAt(index).loadAligned(Addr)
+    let largest = node.offset(8).loadAligned(uint64)
+    if largestOf(leftOf(node)) > largest: now largest = largestOf(leftOf(node))
+    if largestOf(rightOf(node)) > largest: now largest = largestOf(rightOf(node))
+    if largest == node.offset(32).loadAligned(uint64): return
+    node.offset(32).storeAligned(uint64, largest)
+
+// Under the lock: the free block that link `at` of `freePath` holds leaves
+// the tree, and its count word clears. With two subtrees, the next block
+// by address, the leftmost of its right subtree, takes its place, with its
+// height and largest capacity for the stop test.
+fn removeAt(at: int, block: Addr):
+  left = leftOf(block)
+  right = rightOf(block)
+  if left.isNull() or right.isNull():
+    pathAt(at).storeAligned(Addr, if left.isNull(): right else: left)
+    rebalancePath(at, at)
+  else:
+    let count = at.add(1, wrap)
+    let link = block.offset(24)
+    while not leftOf(link.loadAligned(Addr)).isNull():
+      pathSet(count, link)
+      now count = count.add(1, wrap)
+      now link = link.loadAligned(Addr).offset(16)
+    next = link.loadAligned(Addr)
+    link.storeAligned(Addr, rightOf(next))
+    next.offset(16).storeAligned(Addr, left)
+    next.offset(24).storeAligned(Addr, rightOf(block))
+    next.storeAligned(uint64, block.loadAligned(uint64))
+    next.offset(32).storeAligned(uint64, block.offset(32).loadAligned(uint64))
+    pathAt(at).storeAligned(Addr, next)
+    // The link after `block`'s own was its right one: it is `next`'s now.
+    if count > at.add(1, wrap):
+      pathSet(at.add(1, wrap), next.offset(24))
+    rebalancePath(count, at.add(1, wrap))
+  block.storeAligned(uint64, 0)
+
+// Under the lock: `fresh`, with its capacity set, takes the place of `old`,
+// the free block that link `at` of `freePath` holds. No free block may lie
+// between the two by address.
+fn replaceAt(at: int, old: Addr, fresh: Addr):
+  fresh.offset(16).storeAligned(Addr, leftOf(old))
+  fresh.offset(24).storeAligned(Addr, rightOf(old))
+  fresh.storeAligned(uint64, old.loadAligned(uint64))
+  fresh.offset(32).storeAligned(uint64, old.offset(32).loadAligned(uint64))
+  pathAt(at).storeAligned(Addr, fresh)
+  resizePath(at.add(1, wrap))
+
+// For tests: the first free block by address, or null when none is free.
+@export("lsc.free_head")
+fn freeHead() -> Addr:
+  let node = freeRoot().loadAligned(Addr)
+  if node.isNull(): return node
+  while not leftOf(node).isNull():
+    now node = leftOf(node)
+  node
+
+// For tests, with no other thread allocating: 0 when the free tree holds
+// its invariants and no free block before `below` by address has
+// `capacity` bytes or more (first fit); else the first failed check:
+// 1 a node without the free marker, 2 a height or a balance, 3 a largest
+// capacity, 4 two free blocks that touch, overlap or are out of address
+// order, 5 a free block outside mapped heap storage (or past a capped
+// arena's bump pointer), 6 a fit before `below`.
+@export("lsc.free_check")
+fn freeCheck(below: Addr, capacity: uint64) -> int:
+  root = freeRoot().loadAligned(Addr)
+  shape = checkShape(root)
+  if shape >= 256: return shape.sub(256, wrap).to(int, wrap)
+  last = checkOrder(root, 1)
+  if last == 0: return 4
+  if not checkBounds(root): return 5
+  if fitsBefore(root, below.word(), capacity): return 6
+  0
+
+// Every free extent must fit wholly inside one mapped payload. In a capped
+// arena it must also fit below the bump pointer; in a growable heap it must
+// stay out of the bump region.
+fn checkBounds(node: Addr) -> bool:
+  if node.isNull(): return true
+  if not heapContains(node, node.offset(8).loadAligned(uint64).add(40, wrap)): return false
+  if arenaSize().loadAligned(uint64) != 0:
+    base = arena().loadAligned(Addr).word()
+    top = base.add(used().loadAligned(uint64), wrap)
+    in_arena = node.word() >= base and node.word() < base.add(arenaSize().loadAligned(uint64), wrap)
+    if in_arena and blockEnd(node) > top: return false
+  // The bump region: a growable heap's, or under `--memory` the room the
+  // last `mem.request` mapped.
+  if (
+    node.word() < growthEnd().loadAligned(Addr).word()
+    and blockEnd(node) > growthNext().loadAligned(Addr).word()
+  ):
+    return false
+  checkBounds(leftOf(node)) and checkBounds(rightOf(node))
+
+// The height of the subtree at `node`, or 256 plus the number of a failed
+// check (`freeCheck`).
+fn checkShape(node: Addr) -> uint64:
+  if node.isNull(): return 0
+  word = node.loadAligned(uint64)
+  if not isFree(word): return 257
+  left = checkShape(leftOf(node))
+  if left >= 256: return left
+  right = checkShape(rightOf(node))
+  if right >= 256: return right
+  high = if left > right: left else: right
+  low = if left > right: right else: left
+  if high.sub(low, wrap) > 1 or word.bitAnd(255) != high.add(1, wrap): return 258
+  let largest = node.offset(8).loadAligned(uint64)
+  if largestOf(leftOf(node)) > largest: now largest = largestOf(leftOf(node))
+  if largestOf(rightOf(node)) > largest: now largest = largestOf(rightOf(node))
+  if largest != largestOf(node): return 259
+  high.add(1, wrap)
+
+// The address word where the last block of the subtree at `node` ends, in
+// address order after `after`, where the block before it ends. 0 when two
+// blocks touch, overlap or are out of order.
+fn checkOrder(node: Addr, after: uint64) -> uint64:
+  if node.isNull(): return after
+  before = checkOrder(leftOf(node), after)
+  if before == 0 or node.word() <= before: return 0
+  checkOrder(rightOf(node), blockEnd(node))
+
+// Whether a free block of the subtree at `node` starts before `below` and
+// has `capacity` bytes or more.
+fn fitsBefore(node: Addr, below: uint64, capacity: uint64) -> bool:
+  if node.isNull(): return false
+  if node.word() >= below: return fitsBefore(leftOf(node), below, capacity)
+  if node.offset(8).loadAligned(uint64) >= capacity: return true
+  fitsBefore(leftOf(node), below, capacity) or fitsBefore(rightOf(node), below, capacity)

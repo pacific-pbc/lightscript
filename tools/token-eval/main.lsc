@@ -1,0 +1,1171 @@
+#!/usr/bin/env -S lsc run
+// token-eval: counts the tokens a model spends to reach a working
+// LightScript program, so that changes to the docs and the error messages
+// can be judged by their effect (AGENTS.md design goal 4).
+//
+// For each task of tools/token-eval/tasks.json it asks the model, through
+// the `claude` CLI with no tools, for the whole program; builds it with
+// `lsc build`; runs each case; and sends back each failure as a developer
+// would see it, until every case passes or after --attempts tries. Every
+// token of every call counts: input, cache reads, cache writes and output.
+//
+// Usage, from the root of a lightscript checkout:
+//   lsc run tools/token-eval/main.lsc -- --lsc <lsc> [--out <dir>]
+//     [--docs both|guide|skill|none] [--model <model>] [--runs <n>]
+//     [--attempts <n>] [--jobs <n>] [--task <name>]... [--max-usd <dollars>]
+//     [--claude <claude>] [--tasks <tasks.json>] [--reference <dir>]
+//     [--export <manifest.json> | --replay <manifest.json> --receipts <receipts.jsonl>]
+//     [--generation-settings <json-file>] [--compiler-pin <pin>] [--corpus-pin <pin>]
+//
+//   --lsc       the lsc under test: it builds each program, and its
+//               `lsc doc guide` is the guide the model is given.
+//   --out       where each run's replies, programs and cases go, and
+//               report.json and summary.txt (default: a new temp dir).
+//   --docs      what the system prompt holds: the guide, the `lightscript`
+//               skill (.claude/skills/lightscript/SKILL.md), both
+//               (the default) or none.
+//   --model     the `claude --model` value (default: sonnet).
+//   --runs      runs of each task (default 3); the report gives medians.
+//   --attempts  the model's tries per run (default 6).
+//   --jobs      runs at once (default 4).
+//   --task      run only the named task; give it again for more.
+//   --max-usd   no new batch of --jobs runs starts once the calls have
+//               cost this much, as the CLI reports it (default 10); the
+//               batch under way finishes, so a run can pass it by one
+//               batch. Unknown cost also stops the next batch.
+//   --claude    the claude CLI (default: claude, from PATH).
+//   --tasks     the task set (default: tools/token-eval/tasks.json).
+//   --reference asks no model: it judges each task's reference solution,
+//               `<dir>/<task>.lsc`, as it judges a model's answer, and
+//               skips a task with none; with no --task, a `.lsc` file
+//               there that names no task fails. This repo's references
+//               are in tools/token-eval/reference.
+//
+// Live mode needs `claude`, logged in. `--export` and `--replay` make no
+// model call and need no `claude`; docs/token-eval-offline.md. Builds and
+// tests run on a build host. runner.test.lsc exercises --reference.
+// docs/token-eval.md has how to read the report and the rounds so far.
+import lsc/flags
+import lsc/json
+import lsc/sha256
+import reporting as report
+
+// tasks.json is written by hand, so a key that names no field is an
+// error rather than ignored.
+@wire(unknown: reject)
+struct Case:
+  args: List<str>
+  stdin: str
+  files: Map<str, str>
+  stdout: str
+  exit: int
+
+// `uses` is text the program must hold, as `ui.html(` for a task that
+// measures `lsc/ui`, so a program that prints the same output another way
+// does not pass.
+@wire(unknown: reject)
+struct Problem:
+  name: str
+  prompt: str
+  uses: List<str> = []
+  cases: List<Case>
+
+@wire(unknown: reject)
+struct TaskSet:
+  tasks: List<Problem>
+
+struct Ran:
+  status: int
+  out: str
+
+struct Report:
+  model: str
+  docs: str
+  lsc: str
+  runs: List<report.Run>
+
+struct Options:
+  lsc: str
+  out: str
+  docs: str
+  model: str
+  runs: int
+  attempts: int
+  jobs: int
+  only: List<str>
+  max_usd: float64
+  claude: str
+  tasks_file: str
+  reference: str
+  export_file: str = ""
+  replay_file: str = ""
+  receipts_file: str = ""
+  generation_settings: str = ""
+  compiler_pin: str = ""
+  corpus_pin: str = ""
+
+struct Job:
+  task: Problem
+  run: int
+
+// The command line, declared once with lsc/flags (docs/l8-flags.md):
+// `--help`, and a refusal that names the word at fault and what to write
+// instead, then the usage line. Modes: live (the default), --reference,
+// --export and --replay, which are exclusive.
+fn commandLine() -> flags.Command:
+  flags.command(
+    "lsc run tools/token-eval/main.lsc --"
+    "Count the tokens a model spends to reach a working LightScript program (docs/token-eval.md). Modes: live (the default), --reference <dir>, --export <manifest.json> (its sole artifact; no --out) and --replay <manifest.json> --receipts <receipts.jsonl>, which uses the manifest's prompts, tasks and settings; they are exclusive."
+  ).flag(
+    flags.stringFlag("lsc", "", "the lsc under test").valueName("lsc").required()
+  ).flag(
+    flags.stringFlag("out", "", "the output folder (default: a new temporary one)").valueName("dir")
+  ).flag(
+    flags.stringFlag(
+      "docs"
+      "both"
+      "the docs the model gets"
+    ).choices(["both", "guide", "skill", "none"])
+  ).flag(
+    flags.stringFlag("model", "sonnet", "the model").valueName("model")
+  ).flag(
+    flags.intFlag("runs", 3, "runs per task").min(1).max(100)
+  ).flag(
+    flags.listFlag("task", "only this task").valueName("name")
+  ).flag(
+    flags.stringFlag(
+      "tasks"
+      "tools/token-eval/tasks.json"
+      "the tasks file"
+    ).valueName("tasks.json")
+  ).flag(
+    flags.intFlag("attempts", 6, "attempts per run").min(1).max(100)
+  ).flag(
+    flags.intFlag("jobs", 4, "runs at once").min(1).max(100)
+  ).flag(
+    flags.stringFlag(
+      "max-usd"
+      "10"
+      "stop once the spend passes this many dollars"
+    ).valueName("dollars")
+  ).flag(
+    flags.stringFlag("claude", "claude", "the claude program").valueName("claude")
+  ).flag(
+    flags.stringFlag(
+      "reference"
+      ""
+      "reference mode: score the programs in this folder"
+    ).valueName("dir")
+  ).flag(
+    flags.stringFlag(
+      "export"
+      ""
+      "export mode: write the frozen manifest here"
+    ).valueName("manifest.json")
+  ).flag(
+    flags.stringFlag(
+      "replay"
+      ""
+      "replay mode: score this frozen manifest's receipts"
+    ).valueName("manifest.json")
+  ).flag(
+    flags.stringFlag("receipts", "", "with --replay: the receipts").valueName("receipts.jsonl")
+  ).flag(
+    flags.stringFlag(
+      "generation-settings"
+      ""
+      "with --export: the generation settings"
+    ).valueName("json-file")
+  ).flag(
+    flags.stringFlag(
+      "compiler-pin"
+      ""
+      "with --export or --replay: the compiler pin"
+    ).valueName("pin")
+  ).flag(
+    flags.stringFlag("corpus-pin", "", "with --export or --replay: the corpus pin").valueName("pin")
+  )
+
+// The words after the program's name: what they ask for, or the `Exit`
+// for `--help` (standard output, 0) or a refusal (standard error, 2).
+// `lsc run tool.lsc -- <args>` may pass its `--` on: a first `--` goes.
+fn readOptions(argv: List<str>) -> Options | flags.Exit:
+  words = if (argv.get(0) ?: "") == "--": argv.slice(1, argv.length()) ?: [] else: argv
+  got = flags.read(commandLine(), words)
+  if got is flags.Exit: return got
+  o = optionsOf(got)
+  if o is flags.FlagError: return flags.refusal(o)
+  if o is str: return got.refuse(o)
+  o
+
+// `readOptions`, with a refusal (its line and the usage line) or help as
+// its text, for the tests.
+fn parseOptions(argv: List<str>) -> Options | str:
+  got = readOptions(argv)
+  if got is flags.Exit: return (if got.stderr != "": got.stderr else: got.stdout)
+  got
+
+// What the flags don't check: --max-usd's number, and the modes' rules.
+fn optionsOf(p: flags.Parsed) -> Options | str | flags.FlagError:
+  f = float64.fromText(p.getString("max-usd")!)
+  if f is ParseError or not f.isFinite() or f <= 0.0:
+    return "--max-usd takes a positive number of dollars"
+  max_usd = f
+  mut supplied: List<str> = []
+  for name in [
+    "out"
+    "docs"
+    "model"
+    "tasks"
+    "max-usd"
+    "claude"
+    "generation-settings"
+    "compiler-pin"
+    "corpus-pin"
+  ]:
+    if p.optString(name)! is str: now supplied.push("--" + name)
+  for name in ["runs", "attempts", "jobs"]:
+    if p.optInt(name)! is int: now supplied.push("--" + name)
+  if p.getList("task")!.length() > 0: now supplied.push("--task")
+  lsc = p.getString("lsc")!
+  // An empty --lsc (an unset shell variable) is refused, as before.
+  if lsc == "":
+    return "--lsc is required: the lsc under test, not \"\""
+  out = p.getString("out")!
+  docs = p.getString("docs")!
+  model = p.getString("model")!
+  runs = p.getInt("runs")!
+  attempts = p.getInt("attempts")!
+  jobs = p.getInt("jobs")!
+  only = p.getList("task")!
+  claude = p.getString("claude")!
+  tasks_file = p.getString("tasks")!
+  reference = p.getString("reference")!
+  export_file = p.getString("export")!
+  replay_file = p.getString("replay")!
+  receipts_file = p.getString("receipts")!
+  generation_settings = p.getString("generation-settings")!
+  compiler_pin = p.getString("compiler-pin")!
+  corpus_pin = p.getString("corpus-pin")!
+  if export_file != "" and replay_file != "": return "--export and --replay are exclusive"
+  if reference != "" and (export_file != "" or replay_file != ""):
+    return "--reference cannot be combined with --export or --replay"
+  if replay_file != "" and receipts_file == "": return "--replay requires --receipts"
+  if receipts_file != "" and replay_file == "": return "--receipts requires --replay"
+  if export_file == "" and replay_file == "":
+    for flag in ["--generation-settings", "--compiler-pin", "--corpus-pin"]:
+      if supplied.contains(flag): return flag + " requires --export or --replay"
+  if replay_file != "":
+    for flag in [
+      "--generation-settings"
+      "--model"
+      "--docs"
+      "--runs"
+      "--task"
+      "--tasks"
+      "--attempts"
+      "--jobs"
+      "--max-usd"
+      "--claude"
+    ]:
+      if supplied.contains(flag): return flag + " cannot be used with --replay"
+  if export_file != "":
+    for flag in ["--out", "--attempts", "--jobs", "--max-usd", "--claude"]:
+      if supplied.contains(flag):
+        // --out gets the reason: the old usage text's line said it.
+        if flag == "--out":
+          return "--out cannot be used with --export: --export names the sole artifact; do not supply --out"
+        return flag + " cannot be used with --export"
+  Options(
+    export_file: export_file
+    replay_file: replay_file
+    receipts_file: receipts_file
+    generation_settings: generation_settings
+    compiler_pin: compiler_pin
+    corpus_pin: corpus_pin
+    lsc: lsc
+    out: out
+    docs: docs
+    model: model
+    runs: runs
+    attempts: attempts
+    jobs: jobs
+    only: only
+    max_usd: max_usd
+    claude: claude
+    tasks_file: tasks_file
+    reference: reference
+  )
+
+// `path` from the working directory; a bare name, as `claude`, stays one,
+// for the child's PATH.
+fn absolute[env](path: str) -> str | IoError:
+  if path == "" or path.startsWith("/") or not path.contains("/"): return path
+  cwd = env.cwd()!
+  cwd + "/" + path
+
+// What the docs under test give the model.
+fn systemPrompt[fs, proc, env](o: Options) -> str | IoError:
+  if o.docs == "none": return "You write programs in LightScript, a new programming language.\n"
+  let text = "You write programs in LightScript, a new programming language. The documentation below is what you know of it.\n"
+  if o.docs == "both" or o.docs == "skill":
+    skill <= fs.readTextStrict(".claude/skills/lightscript/SKILL.md")!
+    now text = text + "\n" + skill
+  if o.docs == "both" or o.docs == "guide":
+    g <= proc.output(o.lsc, args: ["doc", "guide"], inherit: true, timeout_ms: 60_000)!
+    if g.status != 0:
+      return OtherIoError(
+        message: o.lsc + " doc guide exited " + g.status.text() + ": " + g.stderr.textLossy()
+      )
+    now text = text + "\n" + g.stdout.textLossy()
+  text
+
+// One call of the model, in print mode with no tools, settings, MCP
+// servers or commands: the system prompt and the conversation are all it
+// sees. A `session` continues that conversation. The CLI's JSON goes to
+// `dir`/reply.json.
+fn ask[fs, proc, env](
+  o: Options
+  dir: str
+  system_file: str
+  session: str
+  message: str
+) -> report.Reply | IoError:
+  mut argv: List<str> = [
+    "-p"
+    "--tools"
+    ""
+    "--strict-mcp-config"
+    "--setting-sources"
+    ""
+    "--disable-slash-commands"
+    "--output-format"
+    "json"
+    "--model"
+    o.model
+    "--system-prompt-file"
+    system_file
+  ]
+  if session != "":
+    now argv.push("--resume")
+    now argv.push(session)
+  r <= proc.output(
+    o.claude
+    args: argv
+    inherit: true
+    cwd: dir
+    input: message.bytes()
+    timeout_ms: 900_000
+    max_bytes: 16_777_216
+  )!
+  await fs.writeBytes(dir + "/reply.json", r.stdout)!
+  reply = report.readReply(r.stdout.textLossy())
+  if reply is json.JsonError:
+    return OtherIoError(
+      message: (
+        o.claude
+        + " exited "
+        + r.status.text()
+        + ": "
+        + r.stderr.textLossy().trim()
+        + " "
+        + r.stdout.textLossy().trim()
+      )
+    )
+  reply
+
+// The program in a reply: its longest ```lsc block, else its longest
+// fenced block. A fence opens on a line that starts with ``` and closes on
+// the next line that starts with ```, so a ``` inside a sentence or a
+// string is not one.
+fn program(reply: str) -> str | null:
+  let best = ""
+  let best_lsc = ""
+  let inside = false
+  let info = ""
+  let body = ""
+  for line in reply.split("\n"):
+    if not line.trimStart().startsWith("```"):
+      if inside: now body = body + line + "\n"
+      continue
+    if not inside:
+      now inside = true
+      now info = line.trim().stripPrefix("```") ?: ""
+      now body = ""
+      continue
+    now inside = false
+    if info.trim() == "lsc" or info.trim() == "lightscript":
+      if body.length() > best_lsc.length(): now best_lsc = body
+    elif body.length() > best.length():
+      now best = body
+  if best_lsc != "": return best_lsc
+  if best != "": return best
+  null
+
+// The first line of the first error in `lsc build`'s output, without its
+// place, so that the same error in two programs counts once.
+fn firstError(out: str) -> str:
+  for line in out.lines():
+    if pair := line.cut("error: "):
+      (_, message) = pair
+      return "error: " + message.trim()
+  for line in out.lines():
+    if line.trim() != "": return line.trim()
+  "(no output)"
+
+fn clip(text: str, max: int) -> str:
+  if text.length() <= max: return text
+  head = text.slice(0, max) ?: text
+  head + "\n... (" + text.length().sub(max, saturate).text() + " more bytes)\n"
+
+fn fenced(text: str) -> str:
+  body = if text == "" or text.endsWith("\n"): text else: text + "\n"
+  "```\n" + clip(body, 4000) + "```\n"
+
+fn again() -> str:
+  "\nReply with the whole corrected program in one ```lsc block."
+
+fn firstMessage(t: Problem) -> str:
+  (
+    "Write a LightScript program, one file named main.lsc, that does this:\n\n"
+    + t.prompt
+    + "\n\n"
+    + "It is built with `lsc build main.lsc -o main` and run as `./main <arguments>`, in a folder that holds "
+    + "any files the task names. Reply with the whole program in one ```lsc block."
+  )
+
+fn build[proc, env](o: Options, dir: str, log_path: str) -> Ran | IoError:
+  r <= proc.output(
+    o.lsc
+    args: ["build", "main.lsc", "-o", "main"]
+    inherit: true
+    env: ["LSC_DIAGNOSTICS_LOG=" + log_path]
+    cwd: dir
+    timeout_ms: 600_000
+    max_bytes: 16_777_216
+  )!
+  Ran(status: r.status, out: r.stdout.textLossy() + r.stderr.textLossy())
+
+// `s` without the line breaks at its end.
+fn withoutBreaks(s: str) -> str:
+  let out = s
+  while out.endsWith("\n"):
+    now out = out.stripSuffix("\n") ?: out
+    now out = out.stripSuffix("\r") ?: out
+  out
+
+fn quoted(xs: List<str>) -> str:
+  "[" + xs.map(x => json.quote(x)).join(", ") + "]"
+
+// Runs one case in a new folder `dir`, and gives what a developer would
+// see when it fails, or "" when it passes.
+fn runCase[fs, proc](dir: str, binary: str, c: Case) -> str | IoError:
+  await fs.makeDirs(dir)!
+  for name, text in c.files.entries():
+    await fs.writeText(dir + "/" + name, text)!
+  r <= proc.output(
+    binary
+    args: c.args
+    cwd: dir
+    input: c.stdin.bytes()
+    timeout_ms: 20_000
+    max_bytes: 1_048_576
+  )
+  if r is IoError:
+    return (
+      "The program built, but running it with the arguments "
+      + quoted(c.args)
+      + " failed: "
+      + r.message
+      + "\n"
+    )
+  got = r.stdout.textLossy()
+  // Only the trailing line breaks may differ.
+  if withoutBreaks(got) == withoutBreaks(c.stdout) and r.status == c.exit:
+    return ""
+  let text = "The program built, but a case failed.\n\nArguments: " + quoted(c.args) + "\n"
+  if c.stdin != "": now text = text + "\nStandard input:\n" + fenced(c.stdin)
+  for name, content in c.files.entries():
+    now text = text + "\nThe file " + name + ":\n" + fenced(content)
+  now text = (
+    text
+    + "\nExpected standard output, and exit status "
+    + c.exit.text()
+    + ":\n"
+    + fenced(c.stdout)
+  )
+  now text = (
+    text
+    + "\nGot standard output, and exit status "
+    + r.status.text()
+    + ":\n"
+    + fenced(got)
+  )
+  err = r.stderr.textLossy()
+  if err != "": now text = text + "\nStandard error:\n" + fenced(err)
+  text
+
+// What one program did: "" when every case passed; else why it failed,
+// for the report, and the message that tells the model.
+struct Verdict:
+  failure: str
+  message: str
+
+// Saves the attempt's program, builds it in the run's one folder `work`, so
+// that the diagnostics log pairs a failure with the build that fixed it,
+// and runs each case.
+fn judge[fs, proc, env](
+  o: Options
+  t: Problem
+  adir: str
+  work: str
+  code: str
+  log_path: str
+) -> Verdict | IoError:
+  await fs.writeText(adir + "/main.lsc", code)!
+  for word in t.uses:
+    if not code.contains(word):
+      return Verdict(
+        failure: "does not use " + word
+        message: "The program does not use `" + word + "`, which the task asks for." + again()
+      )
+  await fs.writeText(work + "/main.lsc", code)!
+  // An earlier attempt's binary goes first, so only this build's `main`
+  // counts below.
+  _ <= fs.remove(work + "/main")
+  b <= build(o, work, log_path)!
+  await fs.writeText(adir + "/build.txt", b.out)!
+  // Exit 3 with this build's binary written is a build that passed only
+  // after lsc's own fix edited main.lsc (runner.test.lsc, "a build that
+  // exits 3"): it is built,
+  // as an exit 0 was before lsc's fix could exit 3, so tokens to a working program
+  // measure the same.
+  let built = b.status == 0
+  if b.status == 3:
+    has <= fs.exists(work + "/main")
+    if has is bool: now built = has
+  if not built:
+    return Verdict(
+      failure: firstError(b.out)
+      message: "`lsc build main.lsc -o main` failed:\n\n" + fenced(b.out) + again()
+    )
+  let k = 0
+  while k < t.cases.length():
+    c = t.cases.get(k) ?: break
+    got <= runCase(adir + "/case-" + k.text(), work + "/main", c)!
+    if got != "": return Verdict(failure: "wrong output", message: got + again())
+    now k = k.add(1, saturate)
+  Verdict(failure: "", message: "")
+
+// One run of a task: the conversation until every case passes or the
+// attempts run out. A failure of the eval itself (the CLI, the disk, a
+// model error such as an overload) ends the run as an eval error. The report
+// lists it separately but counts it as a non-pass in the pass rate and the
+// medians. A model error keeps the accounting its reply reported; a failed
+// CLI call makes the run's accounting unknown, since it may have sent a
+// billable request.
+fn runTask[fs, proc, env](o: Options, job: Job, system_file: str, log_path: str) -> report.Run:
+  t = job.task
+  dir = o.out + "/" + t.name + "/run-" + job.run.text()
+  work = dir + "/work"
+  let used = report.noUsage()
+  mut failures: List<str> = []
+  let eval_error = ""
+  let session = ""
+  let message = firstMessage(t)
+  let attempt = 0
+  let passed = false
+  made <= fs.makeDirs(work)
+  if made is IoError: now eval_error = made.message
+  while eval_error == "" and attempt < o.attempts and not passed:
+    now attempt = attempt.add(1, saturate)
+    adir = dir + "/attempt-" + attempt.text()
+    a <= fs.makeDirs(adir)
+    m <= fs.writeText(adir + "/message.md", message)
+    if a is IoError or m is IoError:
+      now eval_error = "cannot write " + adir
+      break
+    reply <= ask(o, adir, system_file, session, message)
+    if reply is IoError:
+      // The process may have sent a billable request before failing.
+      now used = report.plus(used, report.unknownUsage())
+      now eval_error = reply.message
+      break
+    now used = report.plus(used, reply.usage)
+    _ <= fs.writeText(adir + "/reply.md", reply.text)
+    if reply.failed:
+      now eval_error = "model error: " + firstError(reply.text)
+      break
+    now session = reply.session
+    code = program(reply.text)
+    if code is null:
+      now failures.push("no program")
+      now message = "Your reply has no ```lsc block." + again()
+      continue
+    v <= judge(o, t, adir, work, code, log_path)
+    if v is IoError:
+      now eval_error = v.message
+      break
+    if v.failure == "":
+      now passed = true
+    else:
+      now failures.push(v.failure)
+      now message = v.message
+  report.Run(
+    task: t.name
+    run: job.run
+    passed: passed
+    attempts: attempt
+    tokens: report.tokens(used)
+    input: used.input
+    cache_read: used.cache_read
+    cache_write: used.cache_write
+    output: used.output
+    cost_usd: used.cost_usd
+    failures: failures
+    eval_error: eval_error
+  )
+
+// --reference: judges each chosen task's reference solution,
+// `<dir>/<task>.lsc`, as `runTask` judges a model's answer (its `uses`,
+// its build and every case), with no model, and skips a task with none.
+// With no --task, a `.lsc` file in `<dir>` that names no task fails, so a
+// renamed task can't drop its reference's check. 0 when each one found
+// passes; 1 when one fails, one names no task, or none is found.
+fn checkReferences[fs, proc, env, log](
+  o: Options
+  chosen: List<Problem>
+) -> int in 0..255 | IoError:
+  log_path = o.out + "/diagnostics/diagnostics.jsonl"
+  let found = 0
+  let failed = 0
+  if o.only.isEmpty():
+    names <= fs.list(o.reference)!
+    for name in names:
+      if name.endsWith(".lsc") and not chosen.any(t => t.name + ".lsc" == name):
+        now failed = failed.add(1, saturate)
+        _ <= log.err(o.reference + "/" + name + " names no task in " + o.tasks_file)
+  for t in chosen:
+    path = o.reference + "/" + t.name + ".lsc"
+    there <= fs.exists(path)!
+    if not there: continue
+    code <= fs.readTextStrict(path)!
+    adir = o.out + "/" + t.name + "/reference"
+    work = adir + "/work"
+    await fs.makeDirs(work)!
+    v <= judge(o, t, adir, work, code, log_path)!
+    now found = found.add(1, saturate)
+    if v.failure == "":
+      _ <= log.out(t.name + ": its reference passes")
+    else:
+      now failed = failed.add(1, saturate)
+      why = v.message.stripSuffix(again()) ?: v.message
+      _ <= log.err(t.name + ": its reference fails (" + v.failure + "): " + path + "\n\n" + why)
+  if found == 0:
+    _ <= log.err("token-eval: no task has a reference in " + o.reference)
+    return 1
+  if failed == 0: 0 else: 1
+
+// Offline composition only: no credential, provider call, retry or repair.
+// Google native usage overlaps; never add it into Claude accounting buckets.
+@wire(unknown: reject)
+struct FrozenTrial:
+  id: str
+  problem: Problem
+  run: int
+  user_prompt: str
+  user_sha256: str
+  request_json: str
+  request_sha256: str
+
+@wire(unknown: reject)
+struct FrozenManifest:
+  schema: str
+  model: str
+  docs: str
+  compiler_pin: str
+  corpus_pin: str
+  system_prompt: str
+  system_sha256: str
+  generation_settings_json: str
+  planned_trials: int
+  trials: List<FrozenTrial>
+
+@wire(unknown: reject)
+struct OfflineReceipt:
+  trial_id: str
+  request_sha256: str
+  exit_status: int
+  stdout: str
+  stderr: str = ""
+  consumer_pin: str = ""
+  started_at: str = ""
+  finished_at: str = ""
+
+struct OfflineAnswer:
+  status: str
+  http_status: int | null = null
+  text: str = ""
+  model_version: str = ""
+  finish_reason: str = ""
+  block_reason: str = ""
+  native_usage_json: str = "null"
+  raw_candidates_json: str = "null"
+  prompt_tokens: int | null = null
+  cached_tokens: int | null = null
+  candidate_tokens: int | null = null
+  thought_tokens: int | null = null
+  total_tokens: int | null = null
+
+struct OfflineRow:
+  trial_id: str
+  task: str
+  run: int
+  status: str
+  passed: bool
+  failure: str
+  judge_message: str
+  // The original receipt includes raw stdout/stderr, even on transport error.
+  receipt: OfflineReceipt | null
+  answer: OfflineAnswer
+  normalized_usage: report.Usage
+  transport_uncertain: bool
+
+struct OfflineReport:
+  lsc: str
+  compiler_pin: str
+  corpus_pin: str
+  schema: str
+  manifest: FrozenManifest
+  receipt_errors: List<str>
+  runs: List<OfflineRow>
+
+fn offlineHash(text: str) -> str:
+  sha256.sha256Hex(text.bytes())
+
+fn offlineString(text: str) -> str:
+  encoded = json.encode<str>(text)
+  encoded
+
+// The endpoint's model is not part of Google's request body, so bind it
+// explicitly in the digest. Exact input is model + LF + request_json.
+fn offlineRequestHash(model: str, request: str) -> str:
+  offlineHash(model + "\n" + request)
+
+fn offlineRequest(system: str, user: str, settings: str) -> str:
+  (
+    "{\"systemInstruction\":{\"parts\":[{\"text\":"
+    + offlineString(system)
+    + "}]},\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":"
+    + offlineString(user)
+    + "}]}],\"generationConfig\":"
+    + settings
+    + "}"
+  )
+
+fn frozenTrials(
+  chosen: List<Problem>
+  runs: int
+  model: str
+  system: str
+  settings: str
+) -> List<FrozenTrial>:
+  mut trials: List<FrozenTrial> = []
+  let r = 1
+  while r <= runs:
+    for t in chosen:
+      user = firstMessage(t)
+      request = offlineRequest(system, user, settings)
+      now trials.push(
+        FrozenTrial(
+          id: offlineHash(t.name) + "-" + r.text()
+          problem: t
+          run: r
+          user_prompt: user
+          user_sha256: offlineHash(user)
+          request_json: request
+          request_sha256: offlineRequestHash(model, request)
+        )
+      )
+    now r = r.add(1, saturate)
+  trials
+
+fn manifestError(m: FrozenManifest) -> str:
+  if m.schema != "token-eval-offline-v1": return "unsupported manifest schema"
+  if m.planned_trials != m.trials.length(): return "planned denominator mismatch"
+  if m.system_sha256 != offlineHash(m.system_prompt): return "system prompt hash mismatch"
+  settings = json.parse(m.generation_settings_json)
+  if settings is json.JsonError: return "invalid generation settings"
+  if settings.kind(settings.root()) != "object": return "generation settings must be an object"
+  mut ids: List<str> = []
+  for t in m.trials:
+    if ids.contains(t.id): return "duplicate manifest trial id: " + t.id
+    now ids.push(t.id)
+    if t.run < 1 or t.id != offlineHash(t.problem.name) + "-" + t.run.text():
+      return "unstable manifest trial id: " + t.id
+    if t.user_prompt != firstMessage(t.problem) or t.user_sha256 != offlineHash(t.user_prompt):
+      return "user prompt mismatch: " + t.id
+    if t.request_json != offlineRequest(m.system_prompt, t.user_prompt, m.generation_settings_json):
+      return "request bytes mismatch: " + t.id
+    if t.request_sha256 != offlineRequestHash(m.model, t.request_json):
+      return "request hash mismatch: " + t.id
+  ""
+
+fn exportOffline[fs](o: Options, chosen: List<Problem>, system: str) -> int in 0..255 | IoError:
+  let settings = "{}"
+  if o.generation_settings != "":
+    text <= fs.readTextStrict(o.generation_settings)!
+    now settings = text.trim()
+  trials = frozenTrials(chosen, o.runs, o.model, system, settings)
+  m = FrozenManifest(
+    schema: "token-eval-offline-v1"
+    model: o.model
+    docs: o.docs
+    compiler_pin: o.compiler_pin
+    corpus_pin: o.corpus_pin
+    system_prompt: system
+    system_sha256: offlineHash(system)
+    generation_settings_json: settings
+    planned_trials: trials.length()
+    trials: trials
+  )
+  invalid = manifestError(m)
+  if invalid != "": return OtherIoError(message: invalid)
+  encoded = json.encode<FrozenManifest>(m)
+  await fs.writeText(o.export_file, encoded + "\n")!
+  0
+
+fn nativeCount(doc: json.Doc, usage: int, key: str) -> int | null:
+  n = doc.get(usage, key) ?: return null
+  if doc.kind(n) != "number": return null
+  value = doc.int(n)
+  if value is json.JsonError or value < 0: return null
+  value
+
+// secret-run gcp call prints HTTP <status> then a newline and JSON.
+// Bare JSON is not the supported consumer contract. Exit 4 is a pre-read
+// refusal only with no stdout; an answer followed by any failing exit is
+// still an answered/uncertain transport, never an unstarted free trial.
+fn offlineAnswer(r: OfflineReceipt) -> OfflineAnswer:
+  if r.exit_status == 4 and r.stdout == "": return OfflineAnswer(status: "pre_read_refusal")
+  if r.exit_status != 0 and r.stdout == "": return OfflineAnswer(status: "transport_error")
+  lines = r.stdout.split("\n")
+  first = lines.get(0) ?: ""
+  if not first.startsWith("HTTP "): return OfflineAnswer(status: "invalid_http_envelope")
+  status = int.parse(first.stripPrefix("HTTP ") ?: "")
+  if status is ParseError or status < 100 or status > 599:
+    return OfflineAnswer(status: "invalid_http_envelope")
+  if status != 200: return OfflineAnswer(status: "http_error", http_status: status)
+  doc = json.parse(lines.drop(1).join("\n"))
+  if doc is json.JsonError: return OfflineAnswer(status: "invalid_json", http_status: status)
+  root = doc.root()
+  if doc.kind(root) != "object": return OfflineAnswer(status: "invalid_json", http_status: status)
+  candidates = doc.get(root, "candidates")
+  raw_candidates = if candidates is int: doc.text(candidates) else: "null"
+  usage = doc.get(root, "usageMetadata")
+  raw_usage = if usage is int: doc.text(usage) else: "null"
+  u = if usage is int and doc.kind(usage) == "object": usage else: null
+  feedback = doc.get(root, "promptFeedback")
+  block = if feedback is int: doc.getStringOr(feedback, "blockReason", "") else: ""
+  // Only candidate index zero. Never cherry-pick another candidate's code.
+  candidate = if candidates is int: doc.items(candidates).get(0) else: null
+  finish = if candidate is int: doc.getStringOr(candidate, "finishReason", "") else: ""
+  let text = ""
+  if candidate is int:
+    content = doc.get(candidate, "content")
+    parts = if content is int: doc.get(content, "parts") else: null
+    if parts is int:
+      for part in doc.items(parts):
+        // Only explicit non-thought or missing thought; malformed flags
+        // are not treated as permission to expose internal thought text.
+        thought = doc.get(part, "thought")
+        if thought is int:
+          flag = doc.bool(thought)
+          if flag is json.JsonError or flag: continue
+        now text = text + doc.getStringOr(part, "text", "")
+  result = if block != "":
+    "blocked"
+  elif finish == "MAX_TOKENS":
+    "truncated"
+  elif finish != "" and finish != "STOP":
+    "finish_error"
+  elif text == "":
+    "no_text"
+  else:
+    "answered"
+  OfflineAnswer(
+    status: result
+    http_status: status
+    text: text
+    model_version: doc.getStringOr(root, "modelVersion", "")
+    finish_reason: finish
+    block_reason: block
+    native_usage_json: raw_usage
+    raw_candidates_json: raw_candidates
+    prompt_tokens: if u is int: nativeCount(doc, u, "promptTokenCount") else: null
+    cached_tokens: if u is int: nativeCount(doc, u, "cachedContentTokenCount") else: null
+    candidate_tokens: if u is int: nativeCount(doc, u, "candidatesTokenCount") else: null
+    thought_tokens: if u is int: nativeCount(doc, u, "thoughtsTokenCount") else: null
+    total_tokens: if u is int: nativeCount(doc, u, "totalTokenCount") else: null
+  )
+
+fn judgeOffline[fs, proc, env](o: Options, t: FrozenTrial, code: str) -> Verdict | IoError:
+  dir = o.out + "/" + t.id
+  await fs.makeDirs(dir + "/work")!
+  return await judge(
+    o
+    t.problem
+    dir,
+    dir + "/work"
+    code,
+    o.out + "/diagnostics/diagnostics.jsonl"
+  )
+
+fn replayInputFailure[log](message: str) -> int in 0..255:
+  _ <= log.err(
+    (
+      "token-eval: replay input: "
+      + message
+      + "\nNo new replay report was written for this attempt; correct the replay inputs and try again."
+    )
+  )
+  3
+
+fn replayOffline[fs, proc, env, log](o: Options) -> int in 0..255 | IoError:
+  source <= fs.readTextStrict(o.replay_file)
+  if source is IoError:
+    return await replayInputFailure(
+      "cannot read --replay manifest " + o.replay_file + ": " + source.message
+    )
+  m = json.decode<FrozenManifest>(source)
+  if m is json.DecodeError:
+    return await replayInputFailure("invalid manifest " + o.replay_file + ": " + m.message)
+  invalid = manifestError(m)
+  if invalid != "":
+    return await replayInputFailure("invalid manifest " + o.replay_file + ": " + invalid)
+  if o.compiler_pin != m.compiler_pin:
+    return await replayInputFailure(
+      "compiler pin mismatch: --compiler-pin must match the manifest compiler_pin"
+    )
+  if o.corpus_pin != m.corpus_pin:
+    return await replayInputFailure(
+      "corpus pin mismatch: --corpus-pin must match the manifest corpus_pin"
+    )
+  receipt_text <= fs.readTextStrict(o.receipts_file)
+  if receipt_text is IoError:
+    return await replayInputFailure(
+      "cannot read --receipts file " + o.receipts_file + ": " + receipt_text.message
+    )
+  // Keep the exact input, including malformed lines, for audit/reprocessing.
+  await fs.writeText(o.out + "/receipts.jsonl", receipt_text)!
+  mut receipts: List<OfflineReceipt> = []
+  mut errors: List<str> = []
+  let line_number = 0
+  for line in receipt_text.split("\n"):
+    now line_number = line_number.add(1, saturate)
+    if line.trim() == "": continue
+    r = json.decode<OfflineReceipt>(line)
+    if r is json.DecodeError:
+      now errors.push("invalid receipt line " + line_number.text() + ": " + r.message)
+      continue
+    if not m.trials.any(t => t.id == r.trial_id):
+      now errors.push("unknown receipt trial id: " + r.trial_id)
+    now receipts.push(r)
+  mut rows: List<OfflineRow> = []
+  for t in m.trials:
+    matches = receipts.filter(r => r.trial_id == t.id)
+    let receipt: OfflineReceipt | null = matches.get(0)
+    let answer = OfflineAnswer(status: "missing_receipt")
+    let failure = ""
+    let judge_message = ""
+    let passed = false
+    if matches.length() > 1:
+      now answer = OfflineAnswer(status: "duplicate_receipt")
+    elif receipt is OfflineReceipt:
+      if receipt.request_sha256 != t.request_sha256:
+        now answer = OfflineAnswer(status: "request_hash_mismatch")
+      else:
+        now answer = offlineAnswer(receipt)
+        if answer.status == "answered":
+          code = program(answer.text)
+          if code is null:
+            now answer = OfflineAnswer(...answer, status: "no_code")
+          else:
+            verdict <= judgeOffline(o, t, code)
+            if verdict is IoError:
+              now answer = OfflineAnswer(...answer, status: "infrastructure_error")
+              now failure = verdict.message
+            else:
+              now passed = verdict.failure == ""
+              now failure = verdict.failure
+              now judge_message = verdict.message
+              now answer = OfflineAnswer(
+                ...answer
+                status: if passed: "passed" else: "judge_failed"
+              )
+    now rows.push(
+      OfflineRow(
+        trial_id: t.id
+        task: t.problem.name
+        run: t.run
+        status: answer.status
+        passed: passed
+        failure: failure
+        judge_message: judge_message
+        receipt: receipt
+        answer: answer
+        transport_uncertain: (
+          receipt is OfflineReceipt
+          and receipt.exit_status != 0
+          and answer.http_status == 200
+        )
+        normalized_usage: report.unknownUsage()
+      )
+    )
+  encoded = json.encode<OfflineReport>(
+    OfflineReport(
+      lsc: o.lsc
+      compiler_pin: o.compiler_pin
+      corpus_pin: o.corpus_pin
+      schema: "token-eval-offline-report-v1"
+      manifest: m
+      receipt_errors: errors
+      runs: rows
+    )
+  )
+  if encoded is json.JsonError: return OtherIoError(message: encoded.message)
+  await fs.writeText(o.out + "/offline-report.json", encoded + "\n")!
+  // Invalid or incomplete replay inputs are not answered model/judge nonpasses.
+  if (
+    not errors.isEmpty()
+    or rows.any(
+      r => ["missing_receipt", "duplicate_receipt", "request_hash_mismatch"].contains(r.status)
+    )
+  ):
+    return 3
+  if rows.all(r => r.passed and not r.transport_uncertain): 0 else: 1
+
+fn main[args, env, fs, proc, log, task]() -> int in 0..255 | IoError:
+  parsed = readOptions(args.list())
+  if parsed is flags.Exit:
+    if parsed.stdout != "": _ <= log.out(parsed.stdout)
+    if parsed.stderr != "": _ <= log.err(parsed.stderr)
+    return parsed.code
+  given = parsed
+  lsc = absolute(given.lsc)!
+  let out = ""
+  if given.export_file == "":
+    now out = absolute(given.out)!
+    if out == "":
+      made <= fs.makeTempDir("token-eval-")
+      now out = made!
+    await fs.makeDirs(out)!
+  o = Options(...given, lsc: lsc, out: out)
+  if o.replay_file != "": return await replayOffline(o)
+  set_text <= fs.readTextStrict(o.tasks_file)!
+  set = json.decode<TaskSet>(set_text)
+  if set is json.DecodeError: return OtherIoError(message: o.tasks_file + ": " + set.message)
+  chosen = if o.only.isEmpty(): set.tasks else: set.tasks.filter(t => o.only.contains(t.name))
+  for name in o.only:
+    if not set.tasks.any(t => t.name == name):
+      return OtherIoError(message: "no task named " + name + " in " + o.tasks_file)
+  if o.reference != "":
+    checked <= checkReferences(o, chosen)!
+    return checked
+  system <= systemPrompt(o)!
+  if o.export_file != "": return await exportOffline(o, chosen, system)
+  system_file = out + "/system-prompt.md"
+  await fs.writeText(system_file, system)!
+  // lsc refuses a log whose folder others can read, so it makes this one.
+  log_path = out + "/diagnostics/diagnostics.jsonl"
+  start = (
+    "token-eval: "
+    + chosen.length().text()
+    + " tasks, "
+    + o.runs.text()
+    + " runs each, model "
+    + o.model
+    + ", docs "
+    + o.docs
+    + " ("
+    + report.grouped(system.length())
+    + " bytes), into "
+    + out
+  )
+  _ <= log.out(start)
+  mut jobs: List<Job> = []
+  let r = 1
+  while r <= o.runs:
+    for t in chosen:
+      now jobs.push(Job(task: t, run: r))
+    now r = r.add(1, saturate)
+  mut runs: List<report.Run> = []
+  let spent: float64 | null = 0.0
+  let i = 0
+  while i < jobs.length():
+    reason = report.budgetReason(spent, o.max_usd)
+    if reason != "":
+      _ <= log.out(
+        (
+          "token-eval: stopped: "
+          + reason
+          + "; "
+          + jobs.length().sub(i, saturate).text()
+          + " runs not started"
+        )
+      )
+      for job in jobs.drop(i):
+        now runs.push(report.notStarted(job.task.name, job.run, reason))
+      break
+    batch = jobs.drop(i).take(o.jobs)
+    mut handles: List<Task<report.Run>> = []
+    for job in batch:
+      now handles.push(task runTask(o, job, system_file, log_path))
+    for h in handles:
+      done <= h
+      now runs.push(done)
+      now spent = report.addCost(spent, done.cost_usd)
+      outcome = (
+        if done.eval_error != "":
+          "EVAL ERROR (" + done.eval_error + ")"
+        elif done.passed:
+          "passed in " + done.attempts.text() + " attempts"
+        else:
+          "FAILED (" + done.failures.join("; ") + ")"
+      )
+      line = (
+        done.task
+        + " run "
+        + done.run.text()
+        + ": "
+        + outcome
+        + ", "
+        + report.grouped(done.tokens)
+        + " tokens, "
+        + report.grouped(done.output)
+        + " output, "
+        + report.dollars(done.cost_usd)
+      )
+      _ <= log.out(line)
+    now i = i.add(o.jobs, saturate)
+  encoded = json.encode<Report>(Report(model: o.model, docs: o.docs, lsc: o.lsc, runs: runs))
+  if encoded is json.JsonError:
+    _ <= log.err("token-eval: report.json not written: " + encoded.message)
+    return 1
+  await fs.writeText(out + "/report.json", encoded + "\n")!
+  text = report.summary(o.model, o.docs, o.lsc, runs, chosen.map(t => t.name))
+  diag <= proc.output(
+    o.lsc
+    args: ["diagnostics", "summary", "--top", "15"]
+    inherit: true
+    env: ["LSC_DIAGNOSTICS_LOG=" + log_path]
+    timeout_ms: 60_000
+  )
+  full = if diag is ProcessOutput:
+    text + "\nlsc diagnostics summary:\n" + diag.stdout.textLossy()
+  else:
+    text
+  await fs.writeText(out + "/summary.txt", full)!
+  _ <= log.out("")
+  _ <= log.out(full)
+  if runs.all(run => run.passed): 0 else: 1

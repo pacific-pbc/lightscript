@@ -1,0 +1,188 @@
+// The client side of the jobs server's protocol (protocol.lsc): one HTTP
+// call with the caller's token in a header, never in argv, a URL or a
+// log; and `jobs.enqueue`, which retries a call the server refused for
+// now or never answered.
+
+import http
+import json
+
+// A jobs server and the token its caller speaks with. `url` is
+// `http://<host>:<port>`: loopback, or a tailnet address (the tailnet
+// carries it, so no TLS). The token comes from the host's credential route (a
+// systemd credential on Linux, 1Password on the Mac) and stays in this
+// Secret, so no text form shows it.
+pub struct Client:
+  url: str
+  token: Secret<str>
+
+// What one call got: its status and its body's text.
+pub struct Answer:
+  status: int
+  text: str
+
+// "http://192.0.2.10:8492" as a host and a port. Only http:// with a
+// port: the tailnet carries the protocol.
+pub fn parseUrl(url: str) -> (str, int in 1..65535) | IoError:
+  rest = (
+    url.stripPrefix("http://")
+    ?: return InvalidError(message: f'jobs server url "${url}": only http://host:port')
+  )
+  hostport = rest.stripSuffix("/") ?: rest
+  pair = (
+    hostport.cut(":")
+    ?: return InvalidError(message: f'jobs server url "${url}": it needs a port')
+  )
+  (host, p) = pair
+  port = int.parse(p)
+  if port is ParseError or port < 1 or port > 65535:
+    return InvalidError(message: f'jobs server url "${url}": the port is not 1 to 65535')
+  if host == "": return InvalidError(message: f'jobs server url "${url}": no host')
+  (host, port)
+
+// One `POST path` with JSON `body` and the caller's token, waiting at
+// most `timeout_ms` for each read of the answer (a long-poll fetch passes
+// its wait plus a margin) and 5 s for the connection.
+pub fn call[net](c: Client, path: str, body: str, timeout_ms: int in 1..600000) -> Answer | IoError:
+  (host, port) = parseUrl(c.url)!
+  conn <= net.connect(host, Port(port), timeout_ms: 5000)
+  got <= exchange(c, host, port, path, body, timeout_ms, conn!)
+  got
+
+// `call` within `within_ms` in all for its connection and each read: the
+// connection may take all of it, and each read gets what the connection
+// left (at least 1 ms). A caller with a deadline of its own (the worker's
+// start, inside the server's start window) passes what it has left.
+pub fn callWithin[net, clock](
+  c: Client
+  path: str
+  body: str
+  within_ms: int in 1..600000
+) -> Answer | IoError:
+  (host, port) = parseUrl(c.url)!
+  began = clock.monoMs()
+  conn <= net.connect(host, Port(port), timeout_ms: within_ms)
+  s = conn!
+  left = within_ms.sub(clock.monoMs().sub(began, saturate), saturate).clamp(1, 600000)
+  got <= exchange(c, host, port, path, body, left, s)
+  got
+
+// Sends the call on `conn`, an open connection to `host`:`port`, waiting at
+// most `read_ms` for each read of the answer, and closes it.
+fn exchange(
+  c: Client
+  host: str
+  port: int in 1..65535
+  path: str
+  body: str
+  read_ms: int in 1..600000
+  conn: Stream
+) -> Answer | IoError:
+  at = http.authority(host, Port(port))
+  let req = http.request("POST", at, path)
+  now req = req.header("Authorization", "Bearer " + c.token.reveal())
+  now req = req.header("Content-Type", "application/json").withBody(body.bytes())
+  now req = req.withReadTimeout(read_ms)
+  let s = conn
+  sent <= http.send(s, req)
+  if sent is http.HttpError:
+    now s.close()
+    return OtherIoError(message: "http: " + sent.message)
+  if sent is IoError:
+    now s.close()
+    return sent
+  mut b = sent.body
+  all <= now b.readAll()
+  now s.close()
+  if all is http.HttpError: return OtherIoError(message: "http: " + all.message)
+  bytes = all!
+  text = bytes.text()
+  if text is Utf8Error: return InvalidDataError(message: "the jobs server's answer is not UTF-8")
+  Answer(status: sent.status, text: text)
+
+// What a refused answer says: its Refusal's error, or its status alone.
+pub fn refusalText(a: Answer) -> str:
+  got = json.decode<Refusal>(a.text)
+  if got is Refusal: return f'HTTP ${a.status}: ${got.error}'
+  f'HTTP ${a.status}'
+
+// A job the server holds for an enqueue: its id, and whether the enqueue
+// was folded into a job already waiting with the same unique key.
+pub struct Queued:
+  id: int
+  deduped: bool
+
+// An enqueue that didn't commit by its deadline, or that the server
+// refused for good (a token without that kind, a request it can't read):
+// the last failure, for the caller's log. The caller's backstop finds the
+// work then.
+pub error struct EnqueueError:
+  message: str
+
+// The first wait between two tries of an enqueue, and the longest.
+const enqueue_first_wait_ms = 500
+const enqueue_longest_wait_ms = 10000
+
+// Whether an answer of `status` may be worth another try: the server
+// busy (503: its log writer full, or it can't commit), a flood limit
+// (429), another 5xx. A 4xx otherwise (no token, a kind it may not
+// enqueue, a request it can't read, versions two apart) gets the same
+// answer next time.
+pub fn retryable(status: int) -> bool:
+  status == 429 or status >= 500
+
+// The wire form of `req`, at this build's protocol version.
+pub fn enqueueWire(req: EnqueueRequest) -> EnqueueWire:
+  let key: str | null = null
+  let preset: str | null = null
+  let period: int | null = null
+  if u := req.unique:
+    now key = u.key
+    now preset = u.preset.text()
+    now period = u.period_s
+  EnqueueWire(
+    proto: proto_version
+    kind: req.kind
+    queue: req.queue
+    args: req.args
+    unique_key: key
+    unique: preset
+    unique_period_s: period
+    run_at_ms: req.run_at_ms
+  )
+
+// Enqueues `req`, trying again at 0.5, 1, 2 ... up to 10 s apart until
+// `timeout_ms` has passed, when the call failed or the server answered
+// 429 or 5xx. With a unique key, a try after one that did commit is
+// deduped, not doubled. An EnqueueError names the last failure; the caller
+// logs it.
+pub fn enqueue[net, clock](
+  c: Client
+  req: EnqueueRequest
+  timeout_ms: int in 1..3600000
+) -> Queued | EnqueueError:
+  body = json.encode<EnqueueWire>(enqueueWire(req))
+  deadline = clock.monoMs().add(timeout_ms, saturate)
+  let wait_ms = enqueue_first_wait_ms
+  let last = "no try made"
+  let tries = 0
+  while clock.monoMs() < deadline:
+    now tries = tries.add(1, saturate)
+    left = deadline.sub(clock.monoMs(), saturate).max(1).min(enqueue_longest_wait_ms)
+    got <= call(c, "/v1/enqueue", body, left)
+    if got is Answer:
+      (
+        if got.status == 200:
+          a = json.decode<EnqueueAnswer>(got.text)
+          if a is EnqueueAnswer: return Queued(id: a.id, deduped: a.deduped)
+          now last = "the server's answer does not read: " + a.message
+        else:
+          now last = refusalText(got)
+          if not retryable(got.status): return EnqueueError(message: last)
+      )
+    else:
+      now last = got.message
+    rest = deadline.sub(clock.monoMs(), saturate)
+    if rest <= 0: break
+    await clock.sleepMs(rest.min(wait_ms))
+    now wait_ms = wait_ms.add(wait_ms, saturate).min(enqueue_longest_wait_ms)
+  EnqueueError(message: f'no answer in ${timeout_ms} ms after ${tries} tries: ${last}')

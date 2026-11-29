@@ -1,0 +1,153 @@
+// Signed cursors (standard, section 8.5). A cursor is unpadded base64url
+// text (the built-in `b.base64Url()`) of these fields, then an HMAC-SHA-256
+// tag:
+//   1. a format byte (2) and a key id (1);
+//   2. the principal id and the tenant id, each a uint16 length and bytes;
+//   3. the Catalog major version (1);
+//   4. the operation's path, a uint16 length and bytes;
+//   5. a SHA-256 of the canonical filters (JCS);
+//   6. the position, a type byte and its value: 0 and an int as a uint64
+//      (two's complement), or 1 and a String as a uint16 length and bytes.
+//      It is the index of the next row, or the surrogate an operation's
+//      `Page<T>` gave, such as the last item's row id; never a row's
+//      content;
+//   7. the expiry, Unix milliseconds.
+// Format 1 held the position as a uint64 alone. A key lives for one launch,
+// so no format 1 cursor can still verify.
+// The tag covers the domain prefix `lsc-web/cursor/v1`, a zero byte, and
+// the fields. The key is 32 bytes drawn at launch, used only for cursors.
+
+fn cursorPrefix() -> Bytes:
+  mut prefix = "lsc-web/cursor/v1".bytes()
+  now prefix.push(uint8(0))
+  prefix
+
+// stdio serves one local user: the principal is fixed, and there is no
+// tenant. The fields are kept so the format is the standard's.
+pub fn principalId() -> str:
+  "local"
+
+fn cursorDayMs() -> int:
+  86400000
+
+// `position` is null when `code` is not "".
+pub struct CursorCheck:
+  position: int | str | null
+  code: str
+
+// A uint16 length, then the bytes. A string over 65,535 bytes has no
+// encoding, so it is refused, never written with a wrong length.
+fn lengthPrefixed(s: str) -> Bytes | null:
+  bytes = s.bytes()
+  length = bytes.length().to(uint16, checked) ?: return null
+  mut out = Bytes.withCapacity(bytes.length().add(2, saturate))
+  now out.pushU16Be(length)
+  now out.append(bytes)
+  out
+
+fn positionBytes(position: int | str) -> Bytes | null:
+  mut out = Bytes.withCapacity(16)
+  if position is int:
+    now out.push(uint8(0))
+    now out.pushU64Be(position.to(uint64, wrap))
+    return out
+  now out.push(uint8(1))
+  now out.append(lengthPrefixed(position) ?: return null)
+  out
+
+fn cursorFields(op: str, filters: str, position: int | str, expiry: int) -> Bytes | null:
+  mut out = Bytes.withCapacity(128)
+  now out.push(uint8(2))
+  now out.push(uint8(1))
+  now out.append(lengthPrefixed(principalId()) ?: return null)
+  now out.append(lengthPrefixed("") ?: return null)
+  now out.push(uint8(1))
+  now out.append(lengthPrefixed(op) ?: return null)
+  now out.append(sha256Text(filters))
+  now out.append(positionBytes(position) ?: return null)
+  now out.pushU64Be(expiry.to(uint64, checked) ?: return null)
+  out
+
+fn cursorTag(key: Bytes, fields: Bytes) -> Bytes:
+  mut message = cursorPrefix()
+  now message.append(fields)
+  hmacSha256(key, message)
+
+// The longest cursor text that `openCursor` reads.
+fn maxCursorChars() -> int:
+  1024
+
+// A signed cursor, or null when the position cannot be encoded: a String
+// position that makes the text longer than 1,024 characters (768 bytes),
+// which is over 679 bytes less the operation path's length in bytes.
+pub fn makeCursor(
+  key: Bytes
+  op: str
+  filters: str
+  position: int | str
+  now_ms: int
+) -> str | null:
+  fields = cursorFields(op, filters, position, now_ms.add(cursorDayMs(), saturate)) ?: return null
+  mut out = fields
+  now out.append(cursorTag(key, fields))
+  text = out.base64Url()
+  if text.length() > maxCursorChars(): return null
+  text
+
+fn cursorText(data: Bytes, at: int) -> (str, int) | null:
+  n = data.u16Be(at) ?: return null
+  start = at.add(2, saturate)
+  end = start.add(int(n), saturate)
+  part = data.slice(start, end) ?: return null
+  text = part.text()
+  if text is Utf8Error: return null
+  return (text, end)
+
+// The position a cursor holds, or the problem code: `invalid_cursor` for a
+// bad tag, an unknown key id, or another principal, tenant, major version
+// or operation (one code, so a caller learns nothing about whose cursor it
+// holds); `cursor_mismatch` for other filters; `cursor_expired`.
+pub fn openCursor(key: Bytes, op: str, filters: str, text: str, now_ms: int) -> CursorCheck:
+  bad_cursor = CursorCheck(position: null, code: "invalid_cursor")
+  if text.length() > maxCursorChars(): return bad_cursor
+  data = Bytes.fromBase64Url(text)
+  if data is ParseError: return bad_cursor
+  if data.length() < 33: return bad_cursor
+  split = data.length().sub(32, saturate)
+  fields = data.slice(0, split) ?: return bad_cursor
+  tag = data.slice(split, data.length()) ?: return bad_cursor
+  if not tag.equalSecret(cursorTag(key, fields)): return bad_cursor
+  // The tag is good, so these fields are ours; check them all the same.
+  if (fields.get(0) ?: uint8(0)) != uint8(2) or (fields.get(1) ?: uint8(0)) != uint8(1):
+    return bad_cursor
+  pair_principal = cursorText(fields, 2) ?: return bad_cursor
+  (principal, after_principal) = pair_principal
+  pair_tenant = cursorText(fields, after_principal) ?: return bad_cursor
+  (tenant, after_tenant) = pair_tenant
+  major = fields.get(after_tenant) ?: return bad_cursor
+  pair_path = cursorText(fields, after_tenant.add(1, saturate)) ?: return bad_cursor
+  (path, after_path) = pair_path
+  if principal != principalId() or tenant != "" or major != uint8(1) or path != op:
+    return bad_cursor
+  hash = fields.slice(after_path, after_path.add(32, saturate)) ?: return bad_cursor
+  at_position = after_path.add(32, saturate)
+  kind = fields.get(at_position) ?: return bad_cursor
+  let position: int | str = 0
+  let after_position = at_position.add(9, saturate)
+  if kind == uint8(0):
+    raw = fields.u64Be(at_position.add(1, saturate)) ?: return bad_cursor
+    now position = raw.to(int, wrap)
+  elif kind == uint8(1):
+    pair_position = cursorText(fields, at_position.add(1, saturate)) ?: return bad_cursor
+    (text_position, end) = pair_position
+    now position = text_position
+    now after_position = end
+  else:
+    return bad_cursor
+  expiry = fields.u64Be(after_position) ?: return bad_cursor
+  if fields.length() != after_position.add(8, saturate): return bad_cursor
+  if not hash.equalSecret(sha256Text(filters)):
+    return CursorCheck(position: null, code: "cursor_mismatch")
+  expiry_ms = expiry.to(int, checked) ?: return bad_cursor
+  if expiry_ms < now_ms: return CursorCheck(position: null, code: "cursor_expired")
+  CursorCheck(position: position, code: "")

@@ -1,0 +1,372 @@
+// The server's side for tests/l8_tls_handshake.rs's program: records
+// sealed and opened here with `crypto` directly, apart from record.lsc,
+// and a server's first flight made from the key schedule, for the suites
+// and the paths RFC 8448's trace does not take (ChaCha20-Poly1305, ALPN,
+// a CertificateRequest, compatibility mode's change_cipher_spec).
+
+import tls
+import tls.{TlsError}
+
+fn noBytes() -> Bytes:
+  Bytes.withCapacity(0)
+
+fn hexBytes(text: str) -> Bytes:
+  Bytes.fromHex(text) ?: noBytes()
+
+// `count` bytes, each `b`.
+fn filled(b: int in 0..255, count: int in 0..70000) -> Bytes:
+  mut out = Bytes.withCapacity(count)
+  while out.length() < count:
+    now out.push(b.to(uint8, wrap))
+  out
+
+// A record's header and fragment, written out.
+fn rawRecord(kind: int in 0..255, fragment: Bytes) -> Bytes:
+  mut out = Bytes.withCapacity(fragment.length().add(5, saturate))
+  now out.push(kind.to(uint8, wrap))
+  now out.pushU16Be(uint16(771))
+  now out.pushU16Be(fragment.length().to(uint16, wrap))
+  now out.append(fragment)
+  out
+
+// The nonce of record `seq`: the IV, its last 8 bytes XOR the number.
+fn testNonce(iv: Bytes, seq: int in 0..1000000) -> Bytes:
+  mut nonce = Bytes.withCapacity(12)
+  let i = 0
+  while i < 12:
+    a = iv.get(i) ?: uint8(0)
+    shift = (11 - i) * 8
+    b = if i < 4: uint8(0) else: seq.shiftRight(shift.max(0).min(63)).to(uint8, wrap)
+    now nonce.push(a.bitXor(b))
+    now i = i + 1
+  nonce
+
+// A record the server seals: `content` of type `kind`, then `padding`
+// zero bytes, under `key` and `iv` as record `seq`, with AES-128-GCM for a
+// 16-byte key and ChaCha20-Poly1305 for a 32-byte one.
+fn sealPadded(
+  key: Bytes
+  iv: Bytes
+  seq: int in 0..1000000
+  kind: int in 0..255
+  content: Bytes
+  padding: int in 0..70000
+) -> Bytes:
+  mut inner = Bytes.withCapacity(content.length().add(padding + 1, saturate))
+  now inner.append(content)
+  now inner.push(kind.to(uint8, wrap))
+  now inner.append(filled(0, padding))
+  mut header = Bytes.withCapacity(5)
+  now header.push(uint8(23))
+  now header.pushU16Be(uint16(771))
+  now header.pushU16Be(inner.length().add(16, saturate).to(uint16, wrap))
+  sealed = if key.length() == 16:
+    crypto.aes128GcmSeal(key, testNonce(iv, seq), header, inner)
+  else:
+    crypto.chacha20Poly1305Seal(key, testNonce(iv, seq), header, inner)
+  if sealed is crypto.CryptoError: return noBytes()
+  header + sealed
+
+fn seal(
+  key: Bytes
+  iv: Bytes
+  seq: int in 0..1000000
+  kind: int in 0..255
+  content: Bytes
+) -> Bytes:
+  sealPadded(key, iv, seq, kind, content, 0)
+
+// The plaintext of a record the client sealed, its content type last, or
+// a failure. `record` must be one whole record.
+fn openSealed(key: Bytes, iv: Bytes, seq: int in 0..1000000, record: Bytes) -> Bytes | TestFailure:
+  header = record.slice(0, 5) ?: return TestFailure(message: "a record shorter than its header")
+  body = (
+    record.slice(5, record.length())
+    ?: return TestFailure(message: "a record shorter than its header")
+  )
+  if int(record.u16Be(3) ?: uint16(0)) != body.length():
+    return TestFailure(message: "a record's length is not its fragment's: " + record.hex())
+  opened = if key.length() == 16:
+    crypto.aes128GcmOpen(key, testNonce(iv, seq), header, body)
+  else:
+    crypto.chacha20Poly1305Open(key, testNonce(iv, seq), header, body)
+  if opened is crypto.CryptoError:
+    return TestFailure(message: "a client record does not open: " + opened.message)
+  opened
+
+// The records of `bytes`, each whole, in order.
+fn splitRecords(bytes: Bytes) -> List<Bytes>:
+  mut out: List<Bytes> = []
+  let at = 0
+  while at < bytes.length() and at < 100000000:
+    length = int(bytes.u16Be(at + 3) ?: uint16(0))
+    end = at + 5 + length
+    record = bytes.slice(at, end) ?: return out
+    now out.push(record)
+    now at = end
+  out
+
+// What a test server's first flight leaves for the rest of a test: the
+// records it sends, the client's flight it expects back, and the
+// application keys.
+struct Flight:
+  records: Bytes
+  // The plaintext of the client's sealed flight: an empty Certificate
+  // when the server asked for one, then its Finished, then the content
+  // type 22.
+  client_flight: Bytes
+  client_handshake: tls.TrafficKeys
+  client_app: tls.TrafficKeys
+  server_app: tls.TrafficKeys
+  server_app_secret: Bytes
+  client_app_secret: Bytes
+
+// How a test server answers.
+struct Answer:
+  suite: int in 0..65535
+  // The ALPN protocol it chooses, or null for none.
+  alpn: str | null
+  // Whether it sends a CertificateRequest.
+  request: bool
+  // Whether it sends a change_cipher_spec record after its ServerHello.
+  ccs: bool
+  // The CertificateVerify's scheme.
+  scheme: int in 0..65535
+  // The leaf certificate's bytes.
+  leaf: Bytes
+  // The certificates the Certificate message carries after the leaf.
+  chain: List<Bytes>
+  // The Ed25519 seed that signs the CertificateVerify, as a real server's
+  // key does (the real hooks' cases, harness/real); null signs with
+  // `testSignature`, which the stub of signature.lsc checks.
+  seed: Bytes | null
+  // Whether it answers on secp256r1, as a server with no X25519 does,
+  // rather than X25519.
+  p256: bool = false
+
+// An extension, written out.
+fn ext(kind: int in 0..65535, data: Bytes) -> Bytes:
+  mut out = Bytes.withCapacity(data.length().add(4, saturate))
+  now out.pushU16Be(uint16(kind))
+  now out.pushU16Be(data.length().to(uint16, wrap))
+  now out.append(data)
+  out
+
+// `body` after its length in two bytes.
+fn len16(body: Bytes) -> Bytes:
+  mut out = Bytes.withCapacity(body.length().add(2, saturate))
+  now out.pushU16Be(body.length().to(uint16, wrap))
+  now out.append(body)
+  out
+
+// `body` after its length in one byte.
+fn len8(body: Bytes) -> Bytes:
+  mut out = Bytes.withCapacity(body.length().add(1, saturate))
+  now out.push(body.length().to(uint8, wrap))
+  now out.append(body)
+  out
+
+// `body` after its length in three bytes.
+fn len24(body: Bytes) -> Bytes:
+  mut out = Bytes.withCapacity(body.length().add(3, saturate))
+  now out.push(body.length().shiftRight(16).to(uint8, wrap))
+  now out.pushU16Be(body.length().to(uint16, wrap))
+  now out.append(body)
+  out
+
+// A ServerHello message from its parts; `exts` null leaves the extensions
+// out, as a TLS 1.2 server may.
+fn serverHelloOf(
+  version: int in 0..65535
+  random: Bytes
+  session_id: Bytes
+  suite: int in 0..65535
+  exts: Bytes | null
+) -> Bytes:
+  mut body = Bytes.withCapacity(128)
+  now body.pushU16Be(uint16(version))
+  now body.append(random)
+  now body.append(len8(session_id))
+  now body.pushU16Be(uint16(suite))
+  now body.push(uint8(0))
+  if exts is Bytes: now body.append(len16(exts))
+  handshakeMessage(2, body)
+
+// The test server's X25519 private key.
+fn serverScalar() -> Bytes:
+  filled(66, 32)
+
+// The flight of a test server that answers `client_hello` (a message,
+// with its header) as `answer` says: the ServerHello, a change_cipher_spec
+// record if asked, and EncryptedExtensions, CertificateRequest,
+// Certificate, CertificateVerify (with a test signature, or an Ed25519
+// one when `answer.seed` is set) and Finished in one record.
+fn serverFlight(client_hello: Bytes, offer: Offer, answer: Answer) -> Flight | TestFailure:
+  if answer.p256:
+    point = crypto.p256PublicKey(offer.p256_private_key)
+    if point is crypto.CryptoError: return TestFailure(message: point.message)
+    return serverFlightTo(client_hello, point, offer.session_id, answer)
+  client_public = tls.x25519Base(offer.private_key)
+  if client_public is tls.X25519Error: return TestFailure(message: client_public.message)
+  serverFlightTo(client_hello, client_public, offer.session_id, answer)
+
+// The test server's P-256 private key.
+fn serverP256Scalar() -> Bytes:
+  filled(67, 32)
+
+// The test server's key share, its group and public key, and the shared
+// secret with the client's public key `client_public` on that group.
+struct ServerShare:
+  share: Bytes
+  shared: Bytes
+
+fn serverShare(client_public: Bytes, answer: Answer) -> ServerShare | TestFailure:
+  mut share = Bytes.withCapacity(69)
+  if answer.p256:
+    server_public = crypto.p256PublicKey(serverP256Scalar())
+    if server_public is crypto.CryptoError: return TestFailure(message: server_public.message)
+    now share.pushU16Be(uint16(23))
+    now share.append(len16(server_public))
+    shared = crypto.p256Ecdh(serverP256Scalar(), client_public)
+    if shared is crypto.CryptoError: return TestFailure(message: shared.message)
+    return ServerShare(share: share, shared: shared)
+  server_public = tls.x25519Base(serverScalar())
+  if server_public is tls.X25519Error: return TestFailure(message: server_public.message)
+  now share.pushU16Be(uint16(29))
+  now share.append(len16(server_public))
+  shared = tls.x25519(serverScalar(), client_public)
+  if shared is tls.X25519Error: return TestFailure(message: shared.message)
+  ServerShare(share: share, shared: shared)
+
+// A client's key share, X25519 or secp256r1, and its legacy_session_id,
+// as its ClientHello (a message, with its header) carries them.
+struct Peer:
+  public_key: Bytes
+  session_id: Bytes
+
+// The key share on `group` (29 X25519, 23 secp256r1) and the session ID
+// of `client_hello`, which `connect` drew at random, so that a server
+// can answer it as `serverFlight` answers an offer it knows.
+fn peerOf(client_hello: Bytes, group: int) -> Peer | TestFailure:
+  mut c = cursor(client_hello, "the ClientHello")
+  head = (now c.take(38))
+  if head is TlsError: return TestFailure(message: head.message)
+  session_id = (now c.vector8())
+  if session_id is TlsError: return TestFailure(message: session_id.message)
+  suites = (now c.vector16())
+  if suites is TlsError: return TestFailure(message: suites.message)
+  compression = (now c.vector8())
+  if compression is TlsError: return TestFailure(message: compression.message)
+  block = (now c.vector16())
+  if block is TlsError: return TestFailure(message: block.message)
+  exts = extensionsOf(block, "the ClientHello")
+  if exts is TlsError: return TestFailure(message: exts.message)
+  shares = (
+    findExtension(exts, 51)
+    ?: return TestFailure(message: "the ClientHello has no key_share")
+  )
+  mut k = cursor(shares.data, "the key_share")
+  list = (now k.vector16())
+  if list is TlsError: return TestFailure(message: list.message)
+  mut entries = cursor(list, "the key_share's list")
+  // Each entry takes at least 4 bytes, so the loop ends.
+  while entries.left() > 0:
+    entry = (now entries.u16())
+    if entry is TlsError: return TestFailure(message: entry.message)
+    key = (now entries.vector16())
+    if key is TlsError: return TestFailure(message: key.message)
+    if entry == group: return Peer(public_key: key, session_id: session_id)
+  TestFailure(message: "the ClientHello has no key share on group " + group.text())
+
+// `serverFlight` for the client whose public key is `client_public`, on
+// X25519, or on secp256r1 when `answer.p256` says, and whose
+// legacy_session_id is `session_id`.
+fn serverFlightTo(
+  client_hello: Bytes
+  client_public: Bytes
+  session_id: Bytes
+  answer: Answer
+) -> Flight | TestFailure:
+  agreed = serverShare(client_public, answer)!
+  exts = ext(43, hexBytes("0304")) + ext(51, agreed.share)
+  sh = serverHelloOf(771, filled(90, 32), session_id, answer.suite, exts)
+  mut transcript = hash.sha256(client_hello)
+  now transcript.update(sh)
+  secrets = tls.handshakeSecrets(agreed.shared, transcript.finish())
+  if secrets is tls.KeyScheduleError: return TestFailure(message: secrets.message)
+  key_length = if answer.suite == 4865: 16 else: 32
+  server_hs = tls.trafficKeys(secrets.server, key_length)
+  if server_hs is tls.KeyScheduleError: return TestFailure(message: server_hs.message)
+  client_hs = tls.trafficKeys(secrets.client, key_length)
+  if client_hs is tls.KeyScheduleError: return TestFailure(message: client_hs.message)
+
+  let ee_exts = ext(0, noBytes())
+  chosen = answer.alpn
+  if chosen is str: now ee_exts = ee_exts + ext(16, len16(len8(chosen.bytes())))
+  mut flight = handshakeMessage(8, len16(ee_exts))
+  if answer.request:
+    request = len8(noBytes()) + len16(ext(13, len16(hexBytes("0807"))))
+    now flight.append(handshakeMessage(13, request))
+  mut entries = len24(answer.leaf) + len16(noBytes())
+  for der in answer.chain:
+    now entries.append(len24(der) + len16(noBytes()))
+  certificate = handshakeMessage(11, len8(noBytes()) + len24(entries))
+  now flight.append(certificate)
+  now transcript.update(flight)
+  content = certificateVerifyContent(transcript.finish())
+  seed = answer.seed
+  let signature = testSignature(answer.leaf, answer.scheme, content)
+  if seed is Bytes:
+    key = ed25519.key(seed)
+    if key is Ed25519Error: return TestFailure(message: "the test server's seed: " + key.message)
+    now signature = key.sign(content)
+  mut verify_body = Bytes.withCapacity(100)
+  now verify_body.pushU16Be(uint16(answer.scheme))
+  now verify_body.append(len16(signature))
+  certificate_verify = handshakeMessage(15, verify_body)
+  now transcript.update(certificate_verify)
+  now flight.append(certificate_verify)
+  server_verify = tls.finishedData(secrets.server, transcript.finish())
+  if server_verify is tls.KeyScheduleError: return TestFailure(message: server_verify.message)
+  server_finished = handshakeMessage(20, server_verify)
+  now transcript.update(server_finished)
+  now flight.append(server_finished)
+  app = tls.appSecrets(secrets.master, transcript.finish())
+  if app is tls.KeyScheduleError: return TestFailure(message: app.message)
+
+  mut client_flight = Bytes.withCapacity(48)
+  if answer.request:
+    empty = handshakeMessage(11, hexBytes("00000000"))
+    now transcript.update(empty)
+    now client_flight.append(empty)
+  client_verify = tls.finishedData(secrets.client, transcript.finish())
+  if client_verify is tls.KeyScheduleError: return TestFailure(message: client_verify.message)
+  now client_flight.append(handshakeMessage(20, client_verify))
+  now client_flight.push(uint8(22))
+
+  mut records = rawRecord(22, sh)
+  if answer.ccs: now records.append(rawRecord(20, hexBytes("01")))
+  now records.append(seal(server_hs.key, server_hs.iv, 0, 22, flight))
+  client_app = tls.trafficKeys(app.client, key_length)
+  if client_app is tls.KeyScheduleError: return TestFailure(message: client_app.message)
+  server_app = tls.trafficKeys(app.server, key_length)
+  if server_app is tls.KeyScheduleError: return TestFailure(message: server_app.message)
+  Flight(
+    records: records
+    client_flight: client_flight
+    client_handshake: client_hs
+    client_app: client_app
+    server_app: server_app
+    server_app_secret: app.server
+    client_app_secret: app.client
+  )
+
+// The test signature of `message` under the key `spki`, by `algorithm`:
+// the SHA-256 of the key, the scheme as two bytes and the message, which
+// the stub of signature.lsc accepts.
+fn testSignature(spki: Bytes, algorithm: int in 0..65535, message: Bytes) -> Bytes:
+  mut input = Bytes.withCapacity(spki.length().add(message.length(), saturate).add(2, saturate))
+  now input.append(spki)
+  now input.pushU16Be(uint16(algorithm))
+  now input.append(message)
+  hash.sha256(input).finish()

@@ -1,0 +1,224 @@
+// Sending: one empty POST per due device, its outcome recorded, and one
+// log line per failure naming the push service's host and status alone.
+
+import https
+import tls
+
+// One push request as it leaves: what a `Poster` sends.
+pub struct PushRequest:
+  method: str
+  url: str
+  headers: List<Header>
+  body: Bytes
+
+// What sends a push request: `HttpsPoster` for real, `FakePoster` in
+// tests. `post` gives the push service's status, or 0 when it could not be
+// reached. Nothing it does logs.
+pub interface Poster:
+  fn post[net, clock, random, fs.read, env, task](self, request: PushRequest) -> int
+
+// Posts over HTTPS with lsc/https (TLS, the system's roots read at each
+// post unless `roots` names others, no redirect followed), each post
+// within `timeout_ms`, with `User-Agent: <user_agent>` (Note's is
+// `note-messages`).
+pub struct HttpsPoster impl Poster:
+  roots: tls.Roots | null = null
+  timeout_ms: int in 1000..120000 = 15000
+  user_agent: str = "lsc-push"
+
+  fn post[net, clock, random, fs.read, env, task](self, request: PushRequest) -> int:
+    status <= httpsPost(self, request)
+    status
+
+// The request `HttpsPoster` sends for `request`: its headers after
+// `User-Agent`, its body, the poster's timeout and roots, at most 64 KiB
+// of answer.
+pub fn httpsRequest(poster: HttpsPoster, request: PushRequest) -> https.FetchRequest:
+  let asked = https.request(request.method, request.url).withBody(request.body)
+  now asked = asked.withTimeout(
+    poster.timeout_ms
+  ).withMaxBytes(65536).header("User-Agent", poster.user_agent)
+  for header in request.headers:
+    now asked = asked.header(header.name, header.value)
+  if trusted := poster.roots: now asked = asked.withRoots(trusted)
+  asked
+
+// One POST over HTTPS, as `HttpsPoster` makes it.
+pub fn httpsPost[net, clock, random, fs.read, env, task](
+  poster: HttpsPoster
+  request: PushRequest
+) -> int:
+  answer <= https.fetch(httpsRequest(poster, request))
+  if answer is https.FetchResponse: return answer.status
+  0
+
+// What came of one device's push: `Sent` (a 2xx), `Gone` (404 or 410 for
+// the subscription the device still had, so the device was removed),
+// `Failed` (any other status, 0 for no answer, or a token that did not
+// sign: counted on the device and kept), `Ignored` (a failure for a
+// subscription no longer on file: one the device replaced, or a device
+// removed, while the push was out, as a browser subscribing again when its
+// old one expired or a user turning notifications off: nothing changes,
+// and nothing is counted).
+pub struct Sent:
+  status: int
+
+pub struct Gone:
+  status: int
+
+pub struct Failed:
+  status: int
+
+pub struct Ignored:
+  status: int
+
+pub type Outcome = Sent | Gone | Failed | Ignored
+
+// One device's push: the device's id, the push service's host (the one
+// part of an endpoint that may be shown) and what came of it.
+pub struct Result:
+  device: str
+  host: str
+  outcome: Outcome
+
+  // The log line for a failure, naming the host and status only; null for
+  // a push that was sent.
+  fn logLine(self) -> str | null:
+    outcome = self.outcome
+    if outcome:
+      | is Sent: null
+      | is Gone: f'push: ${self.host} answered ${outcome.status}; subscription removed'
+      | is Ignored:
+        f'push: ${self.host} answered ${outcome.status} for a subscription no longer on file; ignored'
+      | is Failed:
+        if outcome.status == 0:
+          f'push: ${self.host} did not answer'
+        else:
+          f'push: ${self.host} answered ${outcome.status}'
+
+fn hostOf(aud: str) -> str:
+  aud.slice(8, aud.length()) ?: ""
+
+// Sends every due push (`Push.due`): an empty POST with `pushHeaders`, its
+// JWT reused per audience until an hour before it ends, `ttl_s` the TTL
+// header (the caller's: Note's is 21600). A 401 or 403 drops the audience's
+// token, so the next push signs a fresh one. Each result is recorded on its
+// device (`Push.record`) before the next push.
+pub fn deliver[net, clock, random, fs.read, env, task](
+  push: Push
+  vapid: Vapid
+  poster: Poster
+  ttl_s: int in 0..2_419_200
+  now_ms: int
+) -> List<Result>:
+  due <= push.due(now_ms)
+  mut results: List<Result> = []
+  for delivery in due:
+    device = delivery.device
+    aud = audience(device.endpoint)
+    let jwt <= push.token(aud, now_ms)
+    if jwt is null:
+      now jwt = signJwt(vapid, aud, now_ms)
+      if made := jwt: await push.putToken(made)
+    if not (jwt is Jwt):
+      await push.record(device.id, device.endpoint, 0, now_ms)
+      now results.push(Result(device: device.id, host: hostOf(aud), outcome: Failed(status: 0)))
+      continue
+    headers = pushHeaders(
+      authorization(jwt.token, vapid.publicKey())
+      delivery.topic
+      ttl_s
+      delivery.urgency
+    )
+    status <= poster.post(
+      PushRequest(method: "POST", url: device.endpoint, headers: headers, body: Bytes())
+    )
+    did <= push.record(device.id, device.endpoint, status, now_ms)
+    if status == 401 or status == 403: await push.dropToken(aud)
+    outcome: Outcome = if status >= 200 and status < 300:
+      Sent(status: status)
+    elif did == .stale:
+      Ignored(status: status)
+    elif did == .removed:
+      Gone(status: status)
+    else:
+      Failed(status: status)
+    now results.push(Result(device: device.id, host: hostOf(aud), outcome: outcome))
+  results
+
+// The log lines of `deliver`'s results: one per failure.
+pub fn logLines(results: List<Result>) -> List<str>:
+  mut lines: List<str> = []
+  for result in results:
+    if line := result.logLine(): now lines.push(line)
+  lines
+
+// ---- A push service in memory, for tests ----------------------------------
+
+// One request as a push service received it: the method, the endpoint's
+// host and path, the headers with the JWT's signature masked (`*`), and
+// the body.
+pub struct Received:
+  method: str
+  host: str
+  path: str
+  headers: List<Header>
+  body: Bytes
+
+// The token with its signature masked: `header.claims.*`.
+pub fn maskedAuthorization(value: str) -> str:
+  t_at = value.indexOf("t=") ?: return value
+  comma = value.indexOf(",") ?: return value
+  token = value.slice(t_at.add(2, saturate), comma) ?: return value
+  parts = token.split(".")
+  if parts.length() != 3: return value
+  masked = (parts.get(0) ?: "") + "." + (parts.get(1) ?: "") + ".*"
+  (value.slice(0, t_at.add(2, saturate)) ?: "") +
+  masked +
+  (value.slice(comma, value.length()) ?: "")
+
+// A push service in memory: it keeps every request it gets (`received`)
+// and answers each with the status set for its host (`answer`), 201 by
+// default. Tests, and an app's own tests, read what was sent here instead
+// of reaching Apple, Google or Mozilla.
+pub service FakePushService:
+  mut kept: List<Received> = []
+  mut tokens: List<str> = []
+  mut statuses = Map<str, int>()
+
+  // Answers every later request to `host` with `status`.
+  fn answer(host: str, status: int):
+    now statuses[host] = status
+
+  fn take(request: PushRequest) -> int:
+    rest = request.url.slice(8, request.url.length()) ?: ""
+    slash = rest.indexOf("/") ?: rest.length()
+    host = rest.slice(0, slash) ?: ""
+    path = rest.slice(slash, rest.length()) ?: ""
+    mut headers: List<Header> = []
+    for header in request.headers:
+      if header.name == "Authorization":
+        now tokens.push(header.value)
+        now headers.push(Header(name: header.name, value: maskedAuthorization(header.value)))
+      else:
+        now headers.push(header)
+    now kept.push(
+      Received(method: request.method, host: host, path: path, headers: headers, body: request.body)
+    )
+    statuses.get(host) ?: 201
+
+  fn received() -> List<Received>:
+    kept
+
+  // The `Authorization` values as sent, signatures and all, so a test can
+  // check a signature with the public key. Never print them.
+  fn authorizations() -> List<str>:
+    tokens
+
+// A `Poster` that hands each request to a `FakePushService`.
+pub struct FakePoster impl Poster:
+  server: FakePushService
+
+  fn post(self, request: PushRequest) -> int:
+    status <= self.server.take(request)
+    status

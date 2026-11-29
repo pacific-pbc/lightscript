@@ -1,0 +1,1090 @@
+import jobs
+
+fn follow() -> jobs.Kind:
+  jobs.Kind(name: "unit", timeout_ms: 600_000, max_attempts: 10, max_backoff_s: 300)
+
+fn plain() -> jobs.Kind:
+  jobs.Kind(name: "noop", timeout_ms: 1000, max_attempts: 3)
+
+fn req(kind: str, key: str | null, preset: jobs.Uniqueness) -> jobs.EnqueueRequest:
+  if k := key:
+    return jobs.EnqueueRequest(
+      kind: kind
+      queue: "host/mac"
+      unique: jobs.Unique(key: k, preset: preset)
+    )
+  jobs.EnqueueRequest(kind: kind, queue: "host/mac")
+
+// One enqueue, applied: the state after and what enqueue answered.
+fn put(
+  st: jobs.State
+  r: jobs.EnqueueRequest
+  k: jobs.Kind
+  now_ms: int
+) -> (jobs.State, jobs.Enqueue):
+  e = jobs.enqueueJob(st, r, k, now_ms)
+  (applied(st, e.changes, now_ms), e)
+
+// A fetch for the Mac's worker of every kind here, one slot per hash,
+// applied at monotonic time 0.
+fn take(st: jobs.State, hashes: List<str>, now_ms: int) -> (jobs.State, jobs.Fetched):
+  f = jobs.fetchJobs(st, "mac", ["host/mac", "default"], ["unit", "noop"], hashes, now_ms)
+  (applied(st, f.changes, 0), f)
+
+// A fetch, its first heartbeat and an outcome, applied.
+fn runOnce(st: jobs.State, hash: str, outcome: jobs.Outcome, now_ms: int) -> (jobs.State, int):
+  (a, f) = take(st, [hash], now_ms)
+  j = f.jobs.first() ?: return (a, 0)
+  b = jobs.startRun(a, j.id, hash, now_ms)
+  c = applied(a, b.changes, now_ms)
+  done = jobs.finishRun(c, j.id, hash, outcome, now_ms, 0)
+  (applied(c, done.changes, now_ms), j.id)
+
+fn stateOf(st: jobs.State, id: int) -> str:
+  if j := st.job(id): return j.state.text()
+  "pruned"
+
+fn modelCases(mut run: Run):
+  enqueueCases(mut run)
+  fetchCases(mut run)
+  runCases(mut run)
+  backoffCases(mut run)
+  rescueCases(mut run)
+  adminCases(mut run)
+  snapshotCases(mut run)
+  chunkCases(mut run)
+  indexCases(mut run)
+  tieCases(mut run)
+  headCases(mut run)
+  healthCases(mut run)
+  pruneIndexCases(mut run)
+
+// The health file's reading (healthOf): the oldest due job's wait, the
+// runs past their limit, and the counts.
+fn healthCases(mut run: Run):
+  empty = jobs.healthOf(jobs.emptyState(), 1000, 0)
+  check(
+    mut run,
+    (
+      empty.oldest_queued_ms == 0
+      and empty.held == 0
+      and empty.running == 0
+      and empty.overdue_runs == 0
+    )
+    "an empty queue's health is all zero"
+  )
+  (a, _) = put(jobs.emptyState(), req("noop", null, .coalesce), plain(), 1000)
+  waited = jobs.healthOf(a, 61_000, 0)
+  same(
+    mut run
+    waited.oldest_queued_ms
+    60_000
+    "a job due at 1 s and still waiting at 61 s has waited 60 s"
+  )
+  same(mut run, waited.held, 1, "one job held")
+  same(mut run, waited.at_ms, 61_000, "the health is taken at now")
+  (b, f) = take(a, ["h1"], 61_000)
+  j = f.jobs.first() ?: return check(mut run, false, "the job was leased")
+  s = jobs.startRun(b, j.id, "h1", 61_000)
+  c = applied(b, s.changes, 61_000)
+  fresh = jobs.healthOf(c, 61_000, 61_000)
+  check(
+    mut run,
+    fresh.oldest_queued_ms == 0 and fresh.running == 1 and fresh.overdue_runs == 0
+    "a run just started: nothing waits and nothing is overdue"
+  )
+  quiet = jobs.healthOf(c, 61_000, 61_000 + 3_600_000)
+  same(mut run, quiet.overdue_runs, 1, "a run quiet for an hour is overdue until a rescue commits")
+  sameText(mut run, waited.oldest_queue, "host/mac", "the oldest due job's queue is named")
+  // A scheduled job counts once it is due, and not before.
+  later = jobs.EnqueueRequest(kind: "noop", queue: "host/mac", run_at_ms: 100_000)
+  (t, _) = put(jobs.emptyState(), later, plain(), 1000)
+  same(
+    mut run
+    jobs.healthOf(t, 50_000, 0).oldest_queued_ms
+    0
+    "a scheduled job not yet due hasn't waited"
+  )
+  same(
+    mut run
+    jobs.healthOf(t, 160_000, 0).oldest_queued_ms
+    60_000
+    "a scheduled job due at 100 s has waited 60 s at 160 s"
+  )
+  // A coalesce job waiting for its key's run is passed by, as fetch does:
+  // it waits on purpose, so it doesn't count.
+  (k1, _) = put(jobs.emptyState(), req("unit", "unit-a", .coalesce), follow(), 1000)
+  (k2, kf) = take(k1, ["h2"], 1000)
+  kj = kf.jobs.first() ?: return check(mut run, false, "the keyed job was leased")
+  ks = jobs.startRun(k2, kj.id, "h2", 1000)
+  k3 = applied(k2, ks.changes, 1000)
+  (k4, _) = put(k3, req("unit", "unit-a", .coalesce), follow(), 2000)
+  behind = jobs.healthOf(k4, 2000 + 900_000, 2000)
+  check(
+    mut run,
+    behind.oldest_queued_ms == 0 and behind.held == 1
+    f'a coalesce job behind its key\'s run hasn\'t waited: ${behind.oldest_queued_ms} ms, ${behind.held} held'
+  )
+
+fn enqueueCases(mut run: Run):
+  s0 = jobs.emptyState()
+  (s1, e1) = put(s0, req("noop", null, .coalesce), plain(), 1000)
+  same(mut run, e1.id, 1, "the first job's id")
+  check(mut run, not e1.deduped, "a job with no key is never deduped")
+  sameText(mut run, stateOf(s1, 1), "available", "a job with no run_at is available")
+  (s2, e2) = put(s1, jobs.EnqueueRequest(kind: "noop", run_at_ms: 5000), plain(), 1000)
+  same(mut run, e2.id, 2, "ids count up")
+  sameText(mut run, stateOf(s2, 2), "scheduled", "a job with a later run_at is scheduled")
+  same(mut run, (s2.job(2)?.due_ms) ?: -1, 5000, "a scheduled job's due time")
+
+  // coalesce: a burst makes one job; a trigger during a run makes one more
+  // after it, and a third joins that one.
+  (c1, a) = put(s0, req("unit", "lsc-follow", .coalesce), follow(), 1000)
+  (c2, b) = put(c1, req("unit", "lsc-follow", .coalesce), follow(), 1001)
+  check(
+    mut run,
+    b.deduped and b.id == a.id and b.changes.length() == 0
+    "a coalesce burst makes one job"
+  )
+  (c3, _) = take(c2, ["h1"], 1002)
+  sameText(mut run, stateOf(c3, a.id), "running", "the fetch leases it")
+  (c4, d) = put(c3, req("unit", "lsc-follow", .coalesce), follow(), 1003)
+  check(mut run, not d.deduped and d.id != a.id, "a trigger during a run makes one more job")
+  (_, e) = put(c4, req("unit", "lsc-follow", .coalesce), follow(), 1004)
+  check(
+    mut run,
+    e.deduped and e.id == d.id
+    "a later trigger joins the waiting one, not the running one"
+  )
+  (_, other) = put(c4, req("unit", "lsc-fleet", .coalesce), follow(), 1004)
+  check(mut run, not other.deduped, "another key is another job")
+  (_, other_kind) = put(c4, req("noop", "lsc-follow", .coalesce), plain(), 1004)
+  check(mut run, not other_kind.deduped, "the same key of another kind is another job")
+
+  // once: deduped in every state, until pruned.
+  (o1, first) = put(s0, req("noop", "ev-1", .once), plain(), 1000)
+  (o2, done_id) = runOnce(o1, "h", jobs.Done(), 2000)
+  sameText(mut run, stateOf(o2, done_id), "completed", "the run completes the job")
+  (_, again) = put(o2, req("noop", "ev-1", .once), plain(), 3000)
+  check(mut run, again.deduped and again.id == first.id, "a once key dedupes onto a completed job")
+  later = 2000 + jobs.keepDoneMs()
+  o3 = applied(o2, jobs.pruneJobs(o2, later), later)
+  sameText(mut run, stateOf(o3, first.id), "pruned", "a completed job is pruned after 24 hours")
+  (_, fresh) = put(o3, req("noop", "ev-1", .once), plain(), later)
+  check(mut run, not fresh.deduped, "a once key is free once its job is pruned")
+
+  // A dedupe onto a retryable job makes it available now.
+  (r1, rj) = put(s0, req("unit", "control-sync", .coalesce), follow(), 1000)
+  (r2, _) = runOnce(r1, "h", jobs.Retry(message: "follow failed"), 2000)
+  sameText(mut run, stateOf(r2, rj.id), "retryable", "a failed run is retryable")
+  same(mut run, (r2.job(rj.id)?.due_ms) ?: -1, 3000, "attempt 1 waits 1 s")
+  (r3, push) = put(r2, req("unit", "control-sync", .coalesce), follow(), 2500)
+  check(mut run, push.deduped and push.id == rj.id, "a later push dedupes onto the retryable job")
+  sameText(mut run, stateOf(r3, rj.id), "available", "and makes it available at once")
+  same(mut run, (r3.job(rj.id)?.due_ms) ?: -1, 2500, "due now")
+
+  // ByPeriod: one job a period.
+  hourly = jobs.EnqueueRequest(
+    kind: "noop"
+    unique: jobs.Unique(key: "k", preset: .once, period_s: 3600)
+  )
+  (p1, h1) = put(s0, hourly, plain(), 3_600_000)
+  (p2, h2) = put(p1, hourly, plain(), 7_199_999)
+  (_, h3) = put(p2, hourly, plain(), 7_200_000)
+  check(
+    mut run,
+    h2.deduped and h2.id == h1.id and not h3.deduped
+    "a period key makes one job a period"
+  )
+  // A caller's literal key can't pass for another's period:
+  // `k:period=<start>` with no period, enqueued first, holds nothing
+  // of `k`'s period at 7_200_000.
+  mimic = jobs.EnqueueRequest(
+    kind: "noop"
+    queue: "host/mac"
+    unique: jobs.Unique(key: "k:period=7200000", preset: .once)
+  )
+  (m1, _) = put(s0, mimic, plain(), 7_200_000)
+  (_, h4) = put(m1, hourly, plain(), 7_200_000)
+  check(mut run, not h4.deduped, "a literal key that spells a period takes no caller's period")
+
+fn fetchCases(mut run: Run):
+  s0 = jobs.emptyState()
+  (a1, j1) = put(s0, jobs.EnqueueRequest(kind: "noop", queue: "default"), plain(), 1000)
+  (
+    a2,
+    j2,
+  ) = put(a1, jobs.EnqueueRequest(kind: "noop", queue: "default", run_at_ms: 900), plain(), 1000)
+  (
+    a3,
+    j3,
+  ) = put(a2, jobs.EnqueueRequest(kind: "noop", queue: "default", run_at_ms: 5000), plain(), 1000)
+  (a4, _) = put(a3, jobs.EnqueueRequest(kind: "other", queue: "default"), plain(), 1000)
+  (a5, _) = put(a4, jobs.EnqueueRequest(kind: "noop", queue: "host/build-1"), plain(), 1000)
+  none = jobs.fetchJobs(a5, "mac", ["default"], ["noop"], [], 1000)
+  check(
+    mut run,
+    none.changes.length() == 0 and none.jobs.length() == 0
+    "a fetch with no free slot leases nothing"
+  )
+  f = jobs.fetchJobs(a5, "mac", ["default"], ["noop"], ["x", "y", "z"], 1000)
+  ids = f.jobs.map(j => j.id)
+  check(
+    mut run,
+    ids == [j1.id, j2.id]
+    f'a fetch takes only due jobs of its queues and kinds: got ${ids.map(i => i.text()).join(",")}'
+  )
+  same(mut run, f.changes.length(), 2, "one Leased record a job")
+  g = jobs.fetchJobs(a5, "mac", ["default"], ["noop"], ["x", "y"], 6000)
+  gids = g.jobs.map(j => j.id)
+  check(
+    mut run,
+    gids == [j1.id, j2.id]
+    f'a fetch takes the earliest due first, up to one a hash: got ${gids.map(i => i.text()).join(",")}'
+  )
+  check(mut run, g.jobs.all(j => j.state == .running), "a leased job is running")
+  sameText(
+    mut run,
+    (g.jobs.first()?.lease?.token_hash) ?: ""
+    "x"
+    "the first job takes the first hash"
+  )
+  h = jobs.fetchJobs(a5, "mac", ["default"], ["noop"], ["x", "y", "z"], 6000)
+  same(mut run, (h.jobs.last()?.id) ?: -1, j3.id, "a scheduled job is fetched once due")
+
+  // A coalesce job waits while its key runs.
+  (c1, _) = put(s0, req("unit", "lsc-follow", .coalesce), follow(), 1000)
+  (c2, _) = take(c1, ["h1"], 1001)
+  (c3, second) = put(c2, req("unit", "lsc-follow", .coalesce), follow(), 1002)
+  (_, blocked) = take(c3, ["h2"], 1003)
+  same(mut run, blocked.jobs.length(), 0, "a coalesce job is not fetched while its key runs")
+  first = c2.running.toList().first() ?: 0
+  (c4, _) = runOnceLeased(c3, first, "h1", jobs.Done(), 1004)
+  (_, freed) = take(c4, ["h3"], 1005)
+  same(mut run, (freed.jobs.first()?.id) ?: -1, second.id, "it is fetched once the run ends")
+
+// The first heartbeat and outcome of a job already leased with `hash`.
+fn runOnceLeased(
+  st: jobs.State
+  id: int
+  hash: str
+  outcome: jobs.Outcome
+  now_ms: int
+) -> (jobs.State, int):
+  b = jobs.startRun(st, id, hash, now_ms)
+  c = applied(st, b.changes, now_ms)
+  done = jobs.finishRun(c, id, hash, outcome, now_ms, 0)
+  (applied(c, done.changes, now_ms), id)
+
+fn runCases(mut run: Run):
+  s0 = jobs.emptyState()
+  (a1, e) = put(s0, jobs.EnqueueRequest(kind: "noop"), plain(), 1000)
+  (a2, _) = take(a1, ["tok"], 1000)
+  check(
+    mut run,
+    jobs.startRun(a2, e.id, "wrong", 1000).pulse == .lost
+    "a heartbeat with another lease's hash is lost"
+  )
+  lost_finish = jobs.finishRun(a2, e.id, "tok", jobs.Done(), 1000, 0)
+  check(
+    mut run,
+    lost_finish.pulse == .lost and lost_finish.changes.length() == 0
+    "an outcome before the first heartbeat changes nothing"
+  )
+  b = jobs.startRun(a2, e.id, "tok", 1100)
+  check(mut run, b.pulse == .ok and b.changes.length() == 1, "the first heartbeat starts the run")
+  a3 = applied(a2, b.changes, 1100)
+  same(mut run, (a3.job(e.id)?.attempt) ?: -1, 1, "the first heartbeat counts the attempt")
+  again = jobs.startRun(a3, e.id, "tok", 1200)
+  check(
+    mut run,
+    again.pulse == .ok and again.changes.length() == 0
+    "a second start records nothing"
+  )
+  check(mut run, jobs.beatRun(a3, e.id, "tok") == .ok, "a heartbeat on the lease is ok")
+  check(mut run, jobs.beatRun(a3, e.id, "nope") == .lost, "a heartbeat on another hash is lost")
+
+  // Snooze takes the attempt back.
+  sn = jobs.finishRun(a3, e.id, "tok", jobs.Snooze(ms: 60_000), 2000, 0)
+  a4 = applied(a3, sn.changes, 2000)
+  sameText(mut run, stateOf(a4, e.id), "scheduled", "a snoozed job is scheduled")
+  same(mut run, (a4.job(e.id)?.attempt) ?: -1, 0, "a snooze takes back the attempt")
+  same(mut run, (a4.job(e.id)?.due_ms) ?: -1, 62_000, "after its ms")
+
+  // Cancel, and out of attempts.
+  ca = jobs.finishRun(a3, e.id, "tok", jobs.Cancel(reason: "no such PR"), 2000, 0)
+  a5 = applied(a3, ca.changes, 2000)
+  sameText(mut run, stateOf(a5, e.id), "cancelled", "Cancel cancels")
+  check(mut run, ((a5.job(e.id)?.errors) ?: []).length() == 1, "with its reason kept")
+  late = jobs.finishRun(a5, e.id, "tok", jobs.Done(), 2100, 0)
+  check(mut run, late.pulse == .lost, "a second outcome is lost")
+  let st = a1
+  let i = 0
+  while i < 3:
+    (n, _) = runOnce(st, f'h${i}', jobs.Retry(message: "boom"), 10_000_000 * (i + 1))
+    now st = n
+    now i = i + 1
+  sameText(mut run, stateOf(st, e.id), "discarded", "a noop job is discarded after its 3 attempts")
+  kept = jobs.finishRun(a3, e.id, "tok", jobs.Retry(message: "x"), 3000, 0)
+  same(
+    mut run
+    jobs.discardedIn(kept.changes).length()
+    0
+    "a retry with attempts left discards nothing"
+  )
+  errs = (st.job(e.id)?.errors) ?: []
+  sameText(mut run, errs.last() ?: "", "attempt 3: boom", "each error names its attempt")
+
+fn backoffCases(mut run: Run):
+  same(mut run, jobs.backoffMs(1, null, 0), 1000, "attempt 1: 1 s")
+  same(mut run, jobs.backoffMs(2, null, 0), 16_000, "attempt 2: 16 s")
+  same(mut run, jobs.backoffMs(3, null, 0), 81_000, "attempt 3: 1m21s")
+  same(mut run, jobs.backoffMs(3, null, 100), 89_100, "+10%")
+  same(mut run, jobs.backoffMs(3, null, -100), 72_900, "-10%")
+  same(mut run, jobs.backoffMs(9, 300, 100), 300_000, "the cap holds after the jitter")
+  // The unit kind, 10 attempts capped at its timer's 300 s, discards about
+  // 31 minutes after its first run: 1 + 16 + 81 + 256 + 5 x 300 s.
+  let total = 0
+  let a = 1
+  while a < 10:
+    now total = total.add(jobs.backoffMs(a, 300, 0), saturate)
+    now a = a + 1
+  same(mut run, total, 1_854_000, "the unit kind's retries span about 31 minutes")
+  // Uncapped, 10 attempts span about 4.3 hours.
+  let open = 0
+  let b = 1
+  while b < 10:
+    now open = open.add(jobs.backoffMs(b, null, 0), saturate)
+    now b = b + 1
+  same(mut run, open, 15_333_000, "an uncapped kind's 10 attempts span about 4.3 hours")
+
+fn rescueCases(mut run: Run):
+  s0 = jobs.emptyState()
+  long = jobs.Kind(name: "noop", timeout_ms: 600_000, max_attempts: 3)
+  (a1, e) = put(s0, jobs.EnqueueRequest(kind: "noop"), long, 1000)
+  // Leased at mono 0 and never started: freed after the 10 s start
+  // window, no attempt.
+  (a2, _) = take(a1, ["tok"], 1000)
+  same(mut run, jobs.rescueRuns(a2, 1000, 9_999).length(), 0, "no rescue inside the start window")
+  same(
+    mut run,
+    jobs.nextWakeInMs(a2, 1000, 0) ?: -1
+    10_000
+    "the timer wakes at the start window's end"
+  )
+  r = jobs.rescueRuns(a2, 11_000, 10_000)
+  a3 = applied(a2, r, 10_000)
+  sameText(mut run, stateOf(a3, e.id), "available", "an unstarted lease is freed")
+  same(mut run, (a3.job(e.id)?.attempt) ?: -1, 0, "and counts no attempt")
+  same(mut run, (a3.job(e.id)?.due_ms) ?: -1, 11_000, "with no backoff")
+  check(
+    mut run,
+    ((a3.job(e.id)?.errors) ?: ["x"]).length() == 0
+    "and keeps no error, since no run failed"
+  )
+  check(mut run, jobs.startRun(a3, e.id, "tok", 11_000).pulse == .lost, "its old lease is lost")
+
+  // Started, then quiet: the attempt counted, available again, after the
+  // full 30 s lease, not the start window.
+  b = jobs.startRun(a2, e.id, "tok", 1000)
+  a4 = applied(a2, b.changes, 0)
+  same(
+    mut run
+    jobs.rescueRuns(a4, 11_000, 10_000).length()
+    0
+    "a started run keeps its 30 s lease"
+  )
+  a5 = applied(a4, jobs.rescueRuns(a4, 31_000, 30_000), 30_000)
+  sameText(mut run, stateOf(a5, e.id), "available", "a quiet started run is freed")
+  same(mut run, (a5.job(e.id)?.attempt) ?: -1, 1, "its attempt counted")
+
+  // A heartbeat keeps it.
+  mut beaten = a4
+  now beaten.heard(e.id, 25_000)
+  same(mut run, jobs.rescueRuns(beaten, 41_000, 40_000).length(), 0, "a heartbeat renews the lease")
+  same(
+    mut run
+    jobs.rescueRuns(beaten, 41_000, 55_000).length()
+    1
+    "30 s after the last heartbeat it is freed"
+  )
+
+  // Past its timeout plus 30 s it goes, though it beats.
+  (t1, te) = put(s0, jobs.EnqueueRequest(kind: "noop"), plain(), 1000)
+  (t2, _) = take(t1, ["t"], 1000)
+  mut busy = applied(t2, jobs.startRun(t2, te.id, "t", 1000).changes, 0)
+  now busy.heard(te.id, 30_000)
+  same(mut run, jobs.rescueRuns(busy, 32_000, 30_999).length(), 0, "inside its timeout plus 30 s")
+  same(mut run, jobs.rescueRuns(busy, 32_000, 31_000).length(), 1, "past its timeout plus 30 s")
+
+  // Out of attempts: discarded.
+  k1 = jobs.Kind(name: "noop", timeout_ms: 1000, max_attempts: 1)
+  (d1, de) = put(s0, jobs.EnqueueRequest(kind: "noop"), k1, 1000)
+  (d2, _) = take(d1, ["t"], 1000)
+  d3 = applied(d2, jobs.startRun(d2, de.id, "t", 1000).changes, 0)
+  rd = jobs.rescueRuns(d3, 40_000, 40_000)
+  same(mut run, jobs.discardedIn(rd).length(), 1, "a rescue out of attempts discards")
+
+  // After a replay every running job gets a full lease from the replay.
+  replayed = applied(jobs.emptyState(), d3.snapshot(), 500_000)
+  same(
+    mut run
+    jobs.rescueRuns(replayed, 40_000, 529_999).length()
+    0
+    "a replay gives running jobs a fresh lease"
+  )
+  same(
+    mut run
+    jobs.rescueRuns(replayed, 40_000, 530_000).length()
+    1
+    "which ends 30 s after the replay"
+  )
+
+  // The due-time timer.
+  check(mut run, jobs.nextWakeInMs(s0, 0, 0) == null, "nothing to wake for")
+  (w1, _) = put(s0, jobs.EnqueueRequest(kind: "noop", run_at_ms: 9000), plain(), 1000)
+  same(mut run, jobs.nextWakeInMs(w1, 1000, 0) ?: -1, 8000, "wake when a scheduled job falls due")
+  same(mut run, jobs.nextWakeInMs(a4, 1000, 10_000) ?: -1, 20_000, "wake at a started lease's end")
+  check(
+    mut run,
+    jobs.nextWakeInMs(a5, 1000, 30_000) == null
+    "an available job needs no timer: a fetch takes it"
+  )
+  (f1, _) = runOnce(a1, "z", jobs.Done(), 2000)
+  same(
+    mut run,
+    jobs.nextWakeInMs(f1, 2000, 0) ?: -1
+    60_000
+    "while a job has ended, a minute for pruning"
+  )
+
+fn adminCases(mut run: Run):
+  s0 = jobs.emptyState()
+  (a1, e) = put(s0, jobs.EnqueueRequest(kind: "noop"), plain(), 1000)
+  c = jobs.cancelJob(a1, e.id, 2000)
+  a2 = applied(a1, c.changes, 0)
+  sameText(mut run, stateOf(a2, e.id), "cancelled", "cancel of a waiting job cancels it at once")
+  check(mut run, not jobs.cancelJob(a1, 99, 2000).found, "cancel of no such job says so")
+  (b1, _) = take(a1, ["t"], 1000)
+  b2 = applied(b1, jobs.startRun(b1, e.id, "t", 1000).changes, 0)
+  b3 = applied(b2, jobs.cancelJob(b2, e.id, 2000).changes, 0)
+  sameText(mut run, stateOf(b3, e.id), "running", "cancel of a running job asks it")
+  check(mut run, jobs.beatRun(b3, e.id, "t") == .cancel, "and its next heartbeat says cancel")
+
+  // A leased job whose body hasn't started is cancelled at once, so its
+  // worker's first heartbeat is lost and the body never starts.
+  (l1, _) = take(a1, ["t"], 1000)
+  l2 = applied(l1, jobs.cancelJob(l1, e.id, 1500).changes, 0)
+  sameText(
+    mut run
+    stateOf(l2, e.id)
+    "cancelled"
+    "cancel of a leased, unstarted job cancels it at once"
+  )
+  sameText(
+    mut run,
+    ((l2.job(e.id)?.errors) ?: []).last() ?: ""
+    "cancelled before its run started"
+    "its error names no attempt, since none ran"
+  )
+  check(
+    mut run,
+    jobs.startRun(l2, e.id, "t", 1600).pulse == .lost
+    "and its first heartbeat is lost"
+  )
+  same(mut run, jobs.rescueRuns(l2, 100_000, 100_000).length(), 0, "and no rescue brings it back")
+  // A started run asked to cancel, whose worker then goes quiet: cancelled.
+  q1 = applied(b3, jobs.rescueRuns(b3, 100_000, 100_000), 100_000)
+  sameText(
+    mut run
+    stateOf(q1, e.id)
+    "cancelled"
+    "a run asked to cancel whose worker goes quiet ends cancelled"
+  )
+  // A worker may cancel a leased job without running it (its arguments
+  // don't decode): cancelled, no attempt counted.
+  w1 = jobs.finishRun(l1, e.id, "t", jobs.Cancel(reason: "bad args"), 1500, 0)
+  w2 = applied(l1, w1.changes, 0)
+  check(mut run, w1.pulse == .ok, "a Cancel on an unstarted lease is taken")
+  sameText(mut run, stateOf(w2, e.id), "cancelled", "and ends the job cancelled")
+  same(mut run, (w2.job(e.id)?.attempt) ?: -1, 0, "counting no attempt")
+  check(
+    mut run,
+    jobs.finishRun(l1, e.id, "t", jobs.Done(), 1500, 0).pulse == .lost
+    "any other outcome before the first heartbeat is lost"
+  )
+
+  // A run asked to cancel whose body reports Retry or Snooze before its
+  // next heartbeat ends cancelled, not retried.
+  ra = jobs.finishRun(b3, e.id, "t", jobs.Retry(message: "x"), 2100, 0)
+  sameText(
+    mut run
+    stateOf(applied(b3, ra.changes, 0), e.id)
+    "cancelled"
+    "a run asked to cancel that reports Retry ends cancelled"
+  )
+  sn = jobs.finishRun(b3, e.id, "t", jobs.Snooze(ms: 60_000), 2100, 0)
+  sameText(
+    mut run
+    stateOf(applied(b3, sn.changes, 0), e.id)
+    "cancelled"
+    "and one that reports Snooze"
+  )
+  dn = jobs.finishRun(b3, e.id, "t", jobs.Done(), 2100, 0)
+  sameText(
+    mut run
+    stateOf(applied(b3, dn.changes, 0), e.id)
+    "completed"
+    "a run asked to cancel that finished anyway is completed"
+  )
+
+  // Retry of a discarded job.
+  k1 = jobs.Kind(name: "noop", timeout_ms: 1000, max_attempts: 1)
+  (d1, de) = put(s0, jobs.EnqueueRequest(kind: "noop"), k1, 1000)
+  (d2, _) = runOnce(d1, "t", jobs.Retry(message: "x"), 2000)
+  sameText(mut run, stateOf(d2, de.id), "discarded", "out of attempts")
+  d3 = applied(d2, jobs.retryJob(d2, de.id, 3000).changes, 0)
+  sameText(mut run, stateOf(d3, de.id), "available", "jobs retry makes it available")
+  same(mut run, (d3.job(de.id)?.max_attempts) ?: -1, 2, "with one attempt more")
+  check(mut run, (d3.job(de.id)?.finished_ms) == null, "and no longer finished")
+
+  // Pruning: completed after a day, discarded after a week.
+  day = jobs.keepDoneMs()
+  same(mut run, jobs.pruneJobs(d2, 2000 + day).length(), 0, "a discarded job stays a day on")
+  same(
+    mut run
+    jobs.pruneJobs(d2, 2000 + jobs.keepDiscardedMs()).length()
+    1
+    "and goes after a week"
+  )
+
+  // The trigger switch.
+  check(mut run, jobs.triggersOn(s0, "lsc-follow"), "triggers start on")
+  t1 = applied(s0, jobs.switchTriggers(s0, "lsc-follow", false, 1000), 0)
+  check(
+    mut run,
+    not jobs.triggersOn(t1, "lsc-follow") and jobs.triggersOn(t1, "lsc-fleet")
+    "one follower off"
+  )
+  same(
+    mut run
+    jobs.switchTriggers(t1, "lsc-follow", false, 1000).length()
+    0
+    "off again records nothing"
+  )
+  t2 = applied(t1, jobs.switchTriggers(t1, "*", false, 1000), 0)
+  check(mut run, not jobs.triggersOn(t2, "lsc-fleet"), "* switches every trigger off")
+  t3 = applied(t2, jobs.switchTriggers(t2, "*", true, 1000), 0)
+  check(
+    mut run,
+    jobs.triggersOn(t3, "lsc-fleet") and not jobs.triggersOn(t3, "lsc-follow")
+    "* on leaves a follower's own switch"
+  )
+
+fn snapshotCases(mut run: Run):
+  s0 = jobs.emptyState()
+  (a1, _) = put(s0, jobs.EnqueueRequest(kind: "noop", run_at_ms: 99_000), plain(), 1000)
+  (a2, running) = put(a1, req("unit", "lsc-follow", .coalesce), follow(), 1000)
+  (a3, _) = take(a2, ["u"], 1000)
+  (a4, _) = put(a3, jobs.EnqueueRequest(kind: "noop"), plain(), 2000)
+  (a5, done) = runOnce(a4, "t", jobs.Done(), 2000)
+  a6 = applied(a5, jobs.switchTriggers(a5, "lsc-fleet", false, 3000), 0)
+  mut a7 = a6
+  now a7.apply(jobs.Marked(schedule: "nightly", period_ms: 86_400_000), 0)
+  pruned = applied(a7, jobs.pruneJobs(a7, 2000 + jobs.keepDoneMs()), 0)
+  check(mut run, pruned.job(done) == null, "the newest job is pruned")
+  sameText(mut run, stateOf(pruned, running.id), "running", "one job is running")
+  back = applied(jobs.emptyState(), pruned.snapshot(), 0)
+  check(mut run, back.jobs == pruned.jobs, "a snapshot replays to the same jobs")
+  same(
+    mut run
+    back.next_id
+    pruned.next_id
+    "and the same next id, though the newest job is pruned"
+  )
+  same(mut run, back.next_id, 4, "the next id stays past the pruned job")
+  check(
+    mut run,
+    back.marks == pruned.marks and back.off == pruned.off
+    "and the same marks and switches"
+  )
+  check(
+    mut run,
+    back.waiting == pruned.waiting and back.running == pruned.running
+    "and the same indexes"
+  )
+
+// `cs` noted by the build `b`, then applied to `st`, as the server's
+// commit does while a snapshot is built.
+fn noted(mut b: jobs.SnapshotBuild, st: jobs.State, cs: List<jobs.Change>) -> jobs.State:
+  now b.note(st, cs)
+  applied(st, cs, 0)
+
+// The first index where two record lists differ, or -1.
+fn firstDiff(a: List<jobs.Change>, b: List<jobs.Change>) -> int:
+  let i = 0
+  while i < a.length() or i < b.length():
+    if a.get(i) != b.get(i): return i
+    now i = i.add(1, saturate)
+  -1
+
+// A snapshot built a chunk at a time (SnapshotBuild) holds exactly
+// State.snapshot()'s records at its start, record for record, though
+// enqueues, leases, starts, ends, cancels, prunes, marks and switches
+// apply between its chunks, to jobs it has built and to jobs it has not;
+// those changes, as the compaction's tail after it, replay to the state
+// after them.
+fn chunkCases(mut run: Run):
+  let mut st = jobs.emptyState()
+  let i = 0
+  while i < 40:
+    at = 1000 + i
+    r = if i % 3 == 0:
+      jobs.EnqueueRequest(kind: "noop", run_at_ms: 99_000)
+    else:
+      jobs.EnqueueRequest(kind: "noop")
+    (s, _) = put(st, r, plain(), at)
+    now st = s
+    now i = i.add(1, saturate)
+  // Some run and end, some run on, one is cancelled; a switch and a mark.
+  let k = 0
+  while k < 6:
+    (s, _) = runOnce(st, f'h${k}', jobs.Done(), 2000)
+    now st = s
+    now k = k.add(1, saturate)
+  for h in ["r1", "r2"]:
+    (s1, f1) = take(st, [h], 2100)
+    now st = s1
+    for j in f1.jobs:
+      now st = applied(st, jobs.startRun(st, j.id, h, 2100).changes, 0)
+  now st = applied(st, jobs.switchTriggers(st, "lsc-fleet", false, 2200), 0)
+  now st.apply(jobs.Marked(schedule: "nightly", period_ms: 86_400_000), 0)
+  want = st.snapshot()
+
+  mut b = jobs.startSnapshot(st)
+  let cur = st
+  mut tail: List<jobs.Change> = []
+  let steps = 0
+  while not b.done():
+    now b.step(cur, 7)
+    now steps = steps.add(1, saturate)
+    t = steps.add(3000, saturate)
+    // Between chunks: one new job, a fetch and a start, an end with an
+    // error (twice applied it would count twice), a cancel, a prune of
+    // the jobs that ended, a mark and a switch.
+    e = jobs.enqueueJob(cur, jobs.EnqueueRequest(kind: "noop"), plain(), t)
+    now cur = noted(mut b, cur, e.changes)
+    for c in e.changes:
+      now tail.push(c)
+    f = jobs.fetchJobs(cur, "mac", ["host/mac", "default"], ["noop"], [f's${steps}'], t)
+    now cur = noted(mut b, cur, f.changes)
+    for c in f.changes:
+      now tail.push(c)
+    for j in f.jobs:
+      sr = jobs.startRun(cur, j.id, f's${steps}', t)
+      now cur = noted(mut b, cur, sr.changes)
+      for c in sr.changes:
+        now tail.push(c)
+      fin = jobs.finishRun(cur, j.id, f's${steps}', jobs.Retry(message: "boom"), t, 0)
+      now cur = noted(mut b, cur, fin.changes)
+      for c in fin.changes:
+        now tail.push(c)
+    if steps == 2:
+      // A waiting job the build has not reached yet, cancelled.
+      cn = jobs.cancelJob(cur, 39, 3100)
+      now cur = noted(mut b, cur, cn.changes)
+      for c in cn.changes:
+        now tail.push(c)
+      pr = jobs.pruneJobs(cur, 2000 + jobs.keepDoneMs())
+      now cur = noted(mut b, cur, pr)
+      for c in pr:
+        now tail.push(c)
+      sw = jobs.switchTriggers(cur, "lsc-follow", false, 3100)
+      now cur = noted(mut b, cur, sw)
+      for c in sw:
+        now tail.push(c)
+      mk: List<jobs.Change> = [jobs.Marked(schedule: "weekly", period_ms: 604_800_000)]
+      now cur = noted(mut b, cur, mk)
+      for c in mk:
+        now tail.push(c)
+  got = now b.take()
+  check(mut run, steps >= 5, f'the build took several chunks: ${steps}')
+  check(mut run, tail.length() > 20, f'and changes applied between them: ${tail.length()}')
+  same(mut run, got.length(), want.length(), "the chunked snapshot has the one-shot one's records")
+  same(mut run, firstDiff(got, want), -1, "record for record")
+  back = applied(applied(jobs.emptyState(), got, 0), tail, 0)
+  check(
+    mut run,
+    back.jobs == cur.jobs
+    "the snapshot, then the changes since, replay to the jobs now"
+  )
+  same(mut run, back.next_id, cur.next_id, "and the next id")
+  check(mut run, back.marks == cur.marks and back.off == cur.off, "and the marks and switches")
+  check(
+    mut run,
+    back.waiting == cur.waiting and back.running == cur.running and back.finals == cur.finals
+    "and the indexes"
+  )
+  // The build started on an empty state is a Began alone, as snapshot().
+  mut e0 = jobs.startSnapshot(jobs.emptyState())
+  check(mut run, e0.done(), "an empty state's build has nothing to step")
+  e0got = now e0.take()
+  same(
+    mut run
+    firstDiff(e0got, jobs.emptyState().snapshot()),
+    -1
+    "and gives snapshot()'s records"
+  )
+
+// The old fetch, kept as the reference the due index must match: every
+// due waiting job of the queues and kinds, sorted by (due_ms, id), then
+// leased in turn, passing a coalesce job whose key is taken or running.
+fn refFetch(st: jobs.State, queues: List<str>, kinds: List<str>, n: int, now_ms: int) -> List<int>:
+  mut due: List<jobs.Job> = []
+  for id in st.waiting:
+    if j := st.job(id):
+      if jobs.isDue(j, now_ms) and queues.contains(j.queue) and kinds.contains(j.kind):
+        now due.push(j)
+  order = due.sortedWith(
+    (a, b) => if a.due_ms != b.due_ms: a.due_ms.compare(b.due_ms) else: a.id.compare(b.id)
+  )
+  mut out: List<int> = []
+  mut taken = Set<str>()
+  for j in order:
+    if out.length() >= n: break
+    let skip = false
+    if k := j.unique_key:
+      if j.unique_preset == .coalesce:
+        if taken.has(k) or refKeyRunning(st, k): now skip = true
+      if not skip: now taken.add(k)
+    if not skip: now out.push(j.id)
+  out
+
+fn refKeyRunning(st: jobs.State, key: str) -> bool:
+  for id in st.keyed.getOr(key, []):
+    if j := st.job(id):
+      if j.state == .running: return true
+  false
+
+// Whether the due index holds exactly the waiting jobs, each once, under
+// its own due time, in (due_ms, id) order.
+fn indexMatches(st: jobs.State) -> bool:
+  let n = 0
+  for _, sl in st.ready:
+    let prev: jobs.Slot | null = null
+    for x in sl.live():
+      j = st.job(x.id) ?: return false
+      if j.state != .available or j.due_ms != x.due_ms: return false
+      if p := prev:
+        if p.due_ms > x.due_ms or (p.due_ms == x.due_ms and p.id >= x.id): return false
+      now prev = x
+      now n = n.add(1, saturate)
+  for _, sl in st.timed:
+    let prev: jobs.Slot | null = null
+    for x in sl.live():
+      j = st.job(x.id) ?: return false
+      if not jobs.isWaiting(j.state) or j.state == .available or j.due_ms != x.due_ms: return false
+      if p := prev:
+        if p.due_ms > x.due_ms or (p.due_ms == x.due_ms and p.id >= x.id): return false
+      now prev = x
+      now n = n.add(1, saturate)
+  n == st.waiting.length()
+
+// A long mixed run of enqueues (some scheduled, some coalesce-keyed),
+// fetches, outcomes, rescues, cancels and prunes: after each step the
+// index holds the waiting jobs exactly, and each fetch leases what the
+// old scan-and-sort would have.
+fn indexCases(mut run: Run):
+  ks = [plain(), follow()]
+  queues = ["host/mac", "default", "other"]
+  let st = jobs.emptyState()
+  let seed = 12345
+  let now_ms = 1_000_000
+  let mono = 0
+  let bad_index = 0
+  let bad_fetch = 0
+  let fetched = 0
+  let step = 0
+  while step < 1500:
+    now seed = (seed.mul(1103515245, wrap).add(12345, wrap)) % 2147483648
+    r = seed.max(0)
+    op = r % 7
+    now now_ms = now_ms.add(r % 4000, saturate)
+    now mono = mono.add(r % 4000, saturate)
+    if op <= 1:
+      k = ks.get(r % 2) ?: plain()
+      q = queues.get((r / 7) % 3) ?: "default"
+      let unique: jobs.Unique | null = null
+      if (r / 21) % 3 == 0: now unique = jobs.Unique(key: f'k${(r / 63) % 4}', preset: .coalesce)
+      let at: int | null = null
+      if (r / 252) % 3 == 0: now at = now_ms.add((r / 756) % 20_000, saturate)
+      rq = jobs.EnqueueRequest(kind: k.name, queue: q, unique: unique, run_at_ms: at)
+      e = jobs.enqueueJob(st, rq, k, now_ms)
+      now st = applied(st, e.changes, mono)
+    elif op == 2 or op == 3:
+      want = 1 + (r / 7) % 3
+      qs = if (r / 21) % 2 == 0: ["host/mac", "default"] else: ["other"]
+      kinds = if (r / 42) % 2 == 0: ["unit", "noop"] else: ["noop"]
+      hashes = [for i in [0, 1, 2]: if i < want: f'h${step}-${i}']
+      f = jobs.fetchJobs(st, "w", qs, kinds, hashes, now_ms)
+      if f.jobs.map(j => j.id) != refFetch(st, qs, kinds, want, now_ms):
+        now bad_fetch = bad_fetch.add(1, saturate)
+      now fetched = fetched.add(f.jobs.length(), saturate)
+      now st = applied(st, f.changes, mono)
+      for j in f.jobs:
+        if (r / 84) % 2 == 0:
+          hash = (j.lease?.token_hash) ?: ""
+          b = jobs.startRun(st, j.id, hash, now_ms)
+          now st = applied(st, b.changes, mono)
+          o: jobs.Outcome = if (r / 168) % 2 == 0: jobs.Done() else: jobs.Retry(message: "x")
+          d = jobs.finishRun(st, j.id, hash, o, now_ms, 0)
+          now st = applied(st, d.changes, mono)
+    elif op == 4:
+      now st = applied(st, jobs.rescueRuns(st, now_ms, mono.add(40_000, saturate)), mono)
+    elif op == 5:
+      id = 1 + r % st.next_id.max(1)
+      now st = applied(st, jobs.cancelJob(st, id, now_ms).changes, mono)
+    else:
+      now st = applied(st, jobs.pruneJobs(st, now_ms.add(90_000_000, saturate)), mono)
+    if not indexMatches(st): now bad_index = bad_index.add(1, saturate)
+    now step = step.add(1, saturate)
+  same(mut run, bad_index, 0, "the due index holds the waiting jobs exactly, after every step")
+  same(mut run, bad_fetch, 0, "every fetch leases what the old scan and sort would have")
+  check(mut run, fetched > 100, f'and the run leased enough jobs to mean something: ${fetched}')
+
+// Jobs of two kinds, all due at the same time, sit in two lists of the
+// index; one fetch across both kinds takes them by id, alternating between
+// the lists, as the old scan and sort did. Then the same for available
+// jobs and run_at jobs (the timed lists) due at one time.
+fn tieCases(mut run: Run):
+  let st = jobs.emptyState()
+  let i = 0
+  while i < 6:
+    k = if i % 2 == 0: plain() else: follow()
+    e = jobs.enqueueJob(st, jobs.EnqueueRequest(kind: k.name, queue: "default"), k, 1000)
+    now st = applied(st, e.changes, 0)
+    now i = i.add(1, saturate)
+  hashes = ["a", "b", "c", "d"]
+  f = jobs.fetchJobs(st, "w", ["default"], ["noop", "unit"], hashes, 5000)
+  got = f.jobs.map(j => j.id)
+  sameText(
+    mut run
+    got.map(x => x.text()).join(",")
+    "1,2,3,4"
+    "same-time jobs in two lists are fetched by id"
+  )
+  ref = refFetch(st, ["default"], ["noop", "unit"], 4, 5000)
+  sameText(
+    mut run
+    ref.map(x => x.text()).join(",")
+    "1,2,3,4"
+    "as the old scan and sort fetches them"
+  )
+
+  let st2 = jobs.emptyState()
+  let n = 0
+  while n < 4:
+    // Even n timed (run_at 3000, enqueued at 1000), odd n available
+    // (enqueued at 3000), so the ids alternate between the two lists: a
+    // ready-first tie would give 2,4,1,3 and a timed-first one 1,3,2,4.
+    k = if n % 2 == 0: follow() else: plain()
+    timed = n % 2 == 0
+    let at: int | null = null
+    if timed: now at = 3000
+    rq = jobs.EnqueueRequest(kind: k.name, queue: "default", run_at_ms: at)
+    e = jobs.enqueueJob(st2, rq, k, if timed: 1000 else: 3000)
+    now st2 = applied(st2, e.changes, 0)
+    now n = n.add(1, saturate)
+  f2 = jobs.fetchJobs(st2, "w", ["default"], ["noop", "unit"], hashes, 5000)
+  got2 = f2.jobs.map(j => j.id)
+  sameText(
+    mut run
+    got2.map(x => x.text()).join(",")
+    "1,2,3,4"
+    "available and timed jobs due at one time, by id"
+  )
+  ref2 = refFetch(st2, ["default"], ["noop", "unit"], 4, 5000)
+  sameText(
+    mut run
+    ref2.map(x => x.text()).join(",")
+    "1,2,3,4"
+    "as the old scan and sort fetches them"
+  )
+
+// Fetching from a long queue one job at a time takes each in order and
+// keeps the index exact past the point where the taken head slots are
+// dropped (64, and half the list).
+fn headCases(mut run: Run):
+  let st = jobs.emptyState()
+  let i = 0
+  while i < 300:
+    e = jobs.enqueueJob(st, jobs.EnqueueRequest(kind: "noop"), plain(), 1000 + i)
+    now st = applied(st, e.changes, 0)
+    now i = i.add(1, saturate)
+  let in_order = true
+  let exact = true
+  let k = 0
+  while k < 250:
+    f = jobs.fetchJobs(st, "w", ["default"], ["noop"], [f'h${k}'], 5000)
+    got = (f.jobs.first()?.id) ?: -1
+    if got != k + 1: now in_order = false
+    now st = applied(st, f.changes, 0)
+    if not indexMatches(st): now exact = false
+    now k = k.add(1, saturate)
+  check(mut run, in_order, "a long queue's jobs are fetched one by one in order")
+  check(mut run, exact, "and the index stays exact as its head is taken and dropped")
+  same(mut run, st.waiting.length(), 50, "the rest still wait")
+
+  // A steady queue: one enqueue for each fetch, past several drops. The
+  // order holds, the index stays exact, and the taken slots never pile up
+  // (at most 63 before the head, or no more than the live ones).
+  let st2 = jobs.emptyState()
+  let n = 0
+  while n < 200:
+    e = jobs.enqueueJob(st2, jobs.EnqueueRequest(kind: "noop"), plain(), 1000 + n)
+    now st2 = applied(st2, e.changes, 0)
+    now n = n.add(1, saturate)
+  let next = 1
+  let steady_order = true
+  let steady_exact = true
+  let bounded = true
+  let m = 0
+  while m < 1000:
+    f = jobs.fetchJobs(st2, "w", ["default"], ["noop"], [f's${m}'], 9_000_000)
+    if ((f.jobs.first()?.id) ?: -1) != next: now steady_order = false
+    now next = next.add(1, saturate)
+    now st2 = applied(st2, f.changes, 0)
+    e = jobs.enqueueJob(st2, jobs.EnqueueRequest(kind: "noop"), plain(), 2000 + m)
+    now st2 = applied(st2, e.changes, 0)
+    if not indexMatches(st2): now steady_exact = false
+    for _, sl in st2.ready:
+      if sl.head >= 64 and sl.head.mul(2, saturate) >= sl.xs.length(): now bounded = false
+    now m = m.add(1, saturate)
+  check(mut run, steady_order, "a steady queue's jobs are fetched in order past every drop")
+  check(mut run, steady_exact, "with the index exact after each fetch and enqueue")
+  check(mut run, bounded, "and the taken slots before the head never reach 64 and half the list")
+
+  // A slot taken from near the head (a fetch passing a running coalesce
+  // key's job) moves the head side, and the index stays exact.
+  let st3 = jobs.emptyState()
+  let q = 0
+  while q < 100:
+    e = jobs.enqueueJob(st3, req("noop", null, .coalesce), plain(), 1000 + q)
+    now st3 = applied(st3, e.changes, 0)
+    now q = q.add(1, saturate)
+  let picked = st3
+  // Cancel the 3rd and the 90th waiting jobs: one near the head, one near
+  // the tail.
+  now picked = applied(picked, jobs.cancelJob(picked, 3, 5000).changes, 0)
+  now picked = applied(picked, jobs.cancelJob(picked, 90, 5000).changes, 0)
+  check(
+    mut run
+    indexMatches(picked)
+    "a slot taken near the head or the tail leaves the index exact"
+  )
+  f3 = jobs.fetchJobs(picked, "w", ["host/mac"], ["noop"], ["a", "b", "c"], 9_000_000)
+  check(mut run, f3.jobs.map(j => j.id) == [1, 2, 4], "and fetches pass the cancelled job")
+
+// The prune's index (done_by, discarded_by): on random histories of
+// enqueues, runs that complete, fail or are discarded, cancels, admin
+// retries of ended jobs and prunes, over about five weeks, pruneJobs
+// prunes exactly the jobs pruneJobsByWalk (the walk it replaces) does,
+// a day, a week and now from each step, in records of at most
+// pruneBatch() ids; and a replay of the state's snapshot rebuilds both
+// lists equal. Then 2,500 ended jobs pruned at once: three records of at
+// most pruneBatch() ids, the walk's ids.
+fn pruneIndexCases(mut run: Run):
+  fragile = jobs.Kind(name: "noop", timeout_ms: 1000, max_attempts: 1)
+  let seed = 20261122
+  let mismatches = 0
+  let oversize = 0
+  let compared = 0
+  let pruned_total = 0
+  let st = jobs.emptyState()
+  let t = 1_000_000
+  let ids: List<int> = []
+  let step = 0
+  while step < 600:
+    now seed = seed.mul(48271, saturate) % 2147483647
+    r = seed % 10
+    now t = t.add((seed / 10 % 4).mul(3_600_000, saturate), saturate)
+    if r <= 2:
+      k = if seed % 3 == 0: fragile else: plain()
+      (s, _) = put(st, jobs.EnqueueRequest(kind: "noop"), k, t)
+      now st = s
+      now ids = [for j in st.jobs.keys(): j]
+    elif r <= 4:
+      (s, _) = runOnce(st, f'h${step}', jobs.Done(), t)
+      now st = s
+    elif r == 5:
+      (s, _) = runOnce(st, f'h${step}', jobs.Retry(message: "boom"), t)
+      now st = s
+    elif r == 6:
+      if id := ids.get(seed / 7 % (ids.length().max(1))):
+        now st = applied(st, jobs.cancelJob(st, id, t).changes, 0)
+    elif r == 7:
+      if id := ids.get(seed / 7 % (ids.length().max(1))):
+        now st = applied(st, jobs.retryJob(st, id, t).changes, 0)
+    for at in [t, t.add(jobs.keepDoneMs(), saturate), t.add(jobs.keepDiscardedMs(), saturate)]:
+      got = jobs.pruneJobs(st, at)
+      want = jobs.pruneJobsByWalk(st, at)
+      if prunedIds(got) != prunedIds(want): now mismatches = mismatches.add(1, saturate)
+      for c in got:
+        if c is jobs.Pruned:
+          if c.ids.length() > jobs.pruneBatch(): now oversize = oversize.add(1, saturate)
+      now compared = compared.add(1, saturate)
+    if r >= 8:
+      cs = jobs.pruneJobs(st, t)
+      now pruned_total = pruned_total.add(prunedIds(cs).length(), saturate)
+      now st = applied(st, cs, 0)
+    now step = step + 1
+  same(
+    mut run
+    mismatches
+    0
+    f'pruneJobs prunes what the walk does, ${compared} times on random histories'
+  )
+  same(mut run, oversize, 0, "in records of at most pruneBatch() ids")
+  check(mut run, pruned_total > 0, f'and the histories pruned jobs on the way: ${pruned_total}')
+  back = applied(jobs.emptyState(), st.snapshot(), 0)
+  check(
+    mut run,
+    back.done_by == st.done_by and back.discarded_by == st.discarded_by
+    f'a replay of the snapshot rebuilds both lists equal: ${st.done_by.size()} done, ${st.discarded_by.size()} discarded'
+  )
+
+  // More than one batch: 2,500 jobs completed an hour apart, all old a
+  // day after the last.
+  let big = jobs.emptyState()
+  let b = 0
+  while b < 2500:
+    at = b.mul(3_600_000, saturate).add(1_000_000, saturate)
+    (s1, _) = put(big, jobs.EnqueueRequest(kind: "noop"), plain(), at)
+    (s2, _) = runOnce(s1, f'b${b}', jobs.Done(), at)
+    now big = s2
+    now b = b.add(1, saturate)
+  later = jobs.keepDoneMs().add(2500 * 3_600_000 + 1_000_000, saturate)
+  got = jobs.pruneJobs(big, later)
+  sizes = [for c in got: if c is jobs.Pruned: c.ids.length()]
+  check(
+    mut run,
+    sizes == [1000, 1000, 500]
+    f'2,500 old jobs prune in records of 1,000, 1,000 and 500: ${sizes.length()} records'
+  )
+  check(
+    mut run,
+    (
+      prunedIds(got) == prunedIds(jobs.pruneJobsByWalk(big, later))
+      and prunedIds(got).length() == 2500
+    )
+    "and they are the walk's 2,500"
+  )
+
+// The ids of `cs`' Pruned records, in order of id.
+fn prunedIds(cs: List<jobs.Change>) -> List<int>:
+  mut out: List<int> = []
+  for c in cs:
+    if c is jobs.Pruned:
+      for id in c.ids:
+        now out.push(id)
+  out.sortedWith((a, b) => a.compare(b))

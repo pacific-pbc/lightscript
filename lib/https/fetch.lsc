@@ -1,0 +1,876 @@
+// lsc/https: one request to an `http:` or `https:` URL in one call, under
+// one deadline, with the system's roots (`fetch`), and a TLS connection
+// with the system's roots for a streaming call (`connect`). The HTTP is
+// lsc/http's and the TLS lsc/tls_client's. This package holds the
+// capabilities that lsc/http does not, so that a program that imports
+// only lsc/http still needs no grant:
+//
+//   r <= https.fetch(https.get("https://api.github.com/"))!
+//   log.out(r.status)
+//   log.out(r.body.textLossy())
+
+import http
+import tls
+import tls_client
+import tls_roots
+import url
+
+// The deadline of a fetch by default: 30 seconds for the whole request.
+fn defaultTimeout() -> int:
+  30000
+
+// The most bytes of a body a fetch reads by default: 16 MiB, as a
+// Reader's `readAll` takes.
+fn defaultMaxBytes() -> int:
+  16777216
+
+// A request, as `fetch` makes it: `request(method, url)` or `get(url)`,
+// then a copy with one more header, a body, another deadline, another
+// cap, redirects followed, or roots of the caller's.
+pub struct FetchRequest:
+  method: str
+  url: str
+  headers: List<http.Header>
+  body: Bytes | null
+  // One deadline, in milliseconds, for the whole request: the connection,
+  // the TLS handshake, the request, every redirect and the whole body.
+  timeout_ms: int
+  // The most bytes of the response's body.
+  max_bytes: int
+  // The most redirects to follow; 0 gives a 3xx as the answer.
+  redirects: int
+  // The roots an https URL's server must chain to; null for the
+  // system's, read at each fetch.
+  roots: tls.Roots | null
+  // Whether a redirect given as the answer (past `redirects`, or with
+  // `redirects` 0) comes with no body, unread, as a followed one does.
+  skip_redirect_body: bool = false
+
+  // A copy with one more header. `fetch` writes `Host`,
+  // `Connection: close` and `Content-Length` itself, `User-Agent:
+  // lsc-https` and `Accept-Encoding: identity` unless given here.
+  fn header(self, name: str, value: str) -> FetchRequest:
+    mut headers = self.headers
+    now headers.push(http.Header(name: name, value: value))
+    FetchRequest(...self, headers: headers)
+
+  // A copy that sends `body`, with its `Content-Length`.
+  fn withBody(self, body: Bytes) -> FetchRequest:
+    FetchRequest(...self, body: body)
+
+  // A copy whose whole request must end within `ms` milliseconds.
+  fn withTimeout(self, ms: int) -> FetchRequest:
+    FetchRequest(...self, timeout_ms: ms)
+
+  // A copy that reads at most `bytes` bytes of body.
+  fn withMaxBytes(self, bytes: int) -> FetchRequest:
+    FetchRequest(...self, max_bytes: bytes)
+
+  // A copy that follows at most `count` redirects.
+  fn withRedirects(self, count: int) -> FetchRequest:
+    FetchRequest(...self, redirects: count)
+
+  // A copy that gives a redirect answer with an empty body, never read:
+  // for a caller that follows redirects itself (`withRedirects(0)`), so a
+  // slow or large redirect body can't hold it up or exceed its cap.
+  fn withoutRedirectBody(self) -> FetchRequest:
+    FetchRequest(...self, skip_redirect_body: true)
+
+  // A copy whose https servers must chain to `roots`, from
+  // `tls.parseRoots`, in place of the system's.
+  fn withRoots(self, roots: tls.Roots) -> FetchRequest:
+    FetchRequest(...self, roots: roots)
+
+// A request with `method` for `target`, an `http:` or `https:` URL: no
+// header or body of the caller's, 30 seconds, 16 MiB, no redirect, and
+// the system's roots.
+pub fn request(method: str, target: str) -> FetchRequest:
+  FetchRequest(
+    method: method
+    url: target
+    headers: []
+    body: null
+    timeout_ms: defaultTimeout()
+    max_bytes: defaultMaxBytes()
+    redirects: 0
+    roots: null
+  )
+
+// A GET of `target`.
+pub fn get(target: str) -> FetchRequest:
+  request("GET", target)
+
+// The answer to a fetch: the URL that gave it (another than the request's
+// after a redirect), its status line and headers, and its whole body, as
+// the server sent it: no `Content-Encoding` is undone, and
+// `headers.get("content-encoding")` names one a server sent anyway.
+pub struct FetchResponse:
+  url: str
+  version: str
+  status: int
+  reason: str
+  headers: http.Headers
+  body: Bytes
+
+// Makes the request and reads its whole answer, all within
+// `req.timeout_ms`: past it, a `TimedOutError`. Errors:
+// `ParseError` for a URL that does not parse; `http.HttpError` for a URL
+// that is not http or https, holds a user name, or has no host, a
+// response that breaks HTTP/1.1, and a redirect that is refused (from
+// https to http, past `req.redirects`, or to a Location that is not a
+// URL); `tls.TlsError` for the TLS handshake, its `alert` the one
+// sent or received; and `IoError` for the network, a TLS connection cut
+// without close_notify where only the close would end the body, a body
+// past `req.max_bytes` (a `TooLargeError`), and the system's CA bundle.
+//
+// An https URL goes through the CONNECT proxy that `https_proxy` or
+// `HTTPS_PROXY` names, unless `no_proxy` or `NO_PROXY` lists its host
+// (`proxyFromEnv`, `bypassesProxy`); each redirect's host is checked
+// again and tunnels on its own connection. The variables are read at the
+// first https hop, and the proxy's value is parsed only for a hop that
+// goes through it. HTTP hops do not read proxy variables. An HTTPS host
+// matched by the selected bypass list skips proxy URL parsing, including
+// malformed URLs. Errors from env.get propagate before bypass matching.
+// Native reads reject non-UTF-8 values; Node may return replacement
+// characters when raw environment bytes are unavailable. Through a
+// proxy: a value that is not
+// `http://<host>[:<port>]` is an `InvalidError` naming its variable,
+// before any connection; a host that is not a DNS name is the
+// `tls.TlsError` lsc/tls_client gives, before any connection; an error
+// connecting to the proxy, or writing CONNECT or reading its answer,
+// keeps its IoError member, its message starting "the proxy at
+// <host>:<port> (<variable>): ", the port always written, but for a
+// time-out once connected, which is "timed out", as the deadline is; a
+// proxy that answers CONNECT with an HTTP/1.x status other than 2xx is a
+// `RefusedError` with its status line, whatever body follows; an answer
+// cut short is a `ClosedError`; and an answer whose head is past 8 KiB,
+// with no HTTP/1.x status line, or a 2xx with bytes after its head is an
+// `InvalidDataError`.
+pub fn fetch[net, clock, random, fs.read, env, task](
+  req: FetchRequest
+) -> FetchResponse | http.HttpError | IoError | tls.TlsError | ParseError:
+  got <= fetchWith(req, null)
+  answer = got!
+  answer.response
+
+// The answer to `fetchInto`: its `response`, with an empty `body`, and
+// the `size` and SHA-256 of the body it wrote to the file.
+pub struct FetchedInto:
+  response: FetchResponse
+  size: int
+  sha256: Bytes
+
+// Makes the request as `fetch` does, with the same deadline, cap,
+// redirects, proxy and errors, but writes the answer's body to `f` as it
+// comes, from offset 0, hashing it as it goes, so a body up to
+// `req.max_bytes` is never held in memory whole. `f` is a handle opened
+// with `write: true`, best a new, empty file: `fetchInto` neither
+// truncates nor syncs it. The body written is the answer's, whatever its
+// status, so check `response.status` before trusting the file; a
+// redirect followed (or skipped by `withoutRedirectBody`) writes nothing.
+// On an error, `f` may hold part of a body: remove it. A write to `f`
+// that fails is that `IoError`.
+pub fn fetchInto[net, clock, random, fs.read, env, task](
+  req: FetchRequest
+  f: FileHandle
+) -> FetchedInto | http.HttpError | IoError | tls.TlsError | ParseError:
+  got <= fetchWith(req, f)
+  got
+
+// `fetch`'s loop: with `sink`, the body goes to it (`fetchInto`).
+fn fetchWith[net, clock, random, fs.read, env, task](
+  req: FetchRequest
+  sink: FileHandle | null
+) -> FetchedInto | http.HttpError | IoError | tls.TlsError | ParseError:
+  if req.timeout_ms < 0:
+    return invalid(f'a fetch takes a timeout of 0 or more milliseconds, not ${req.timeout_ms}')
+  if req.max_bytes < 0:
+    return invalid(f'a fetch takes a body cap of 0 or more bytes, not ${req.max_bytes}')
+  if req.redirects < 0: return invalid(f'a fetch follows 0 or more redirects, not ${req.redirects}')
+  deadline = deadlineAfter(req.timeout_ms)
+  let current = url.parse(req.url)!
+  checkUrl(current)!
+  let method = req.method
+  let headers = req.headers
+  let body = req.body
+  let roots = req.roots
+  // The proxy variables, read at the first https hop: a fetch that stays
+  // on http URLs never reads them.
+  let proxy_env: ProxyEnv | null = null
+  let env_read = false
+  let followed = 0
+  while true:
+    if current.scheme == "https":
+      if roots is null:
+        found <= systemRoots()
+        now roots = found!
+      if not env_read:
+        now proxy_env = proxyFromEnv()!
+        now env_read = true
+    follow = followed < req.redirects
+    // The hop skips a redirect's body when it will follow it, or when the
+    // caller asked for none.
+    skip = follow or req.skip_redirect_body
+    got <= hop(
+      current
+      method
+      headers
+      body
+      roots
+      req.max_bytes
+      skip
+      proxy_env
+      sink
+      deadline
+    )
+    fetched = got!
+    answer = fetched.response
+    location = answer.headers.get("location")
+    if not isRedirect(answer.status) or location is null: return fetched
+    if req.redirects == 0: return fetched
+    if not follow:
+      return http.HttpError(
+        message: f'the server redirected more than ${req.redirects} times, the last time to ${quoted(location)}'
+      )
+    next = current.resolve(location)
+    if next is ParseError:
+      return http.HttpError(
+        message: f'the redirect to ${quoted(location)} is not a URL: ${next.message}'
+      )
+    checkUrl(next)!
+    if current.scheme == "https" and next.scheme == "http":
+      return http.HttpError(
+        message: f'the server redirected from https to http, to ${quoted(location)}: lsc/https does not drop TLS'
+      )
+    // 303, and 301 or 302 after a POST, become a GET with no body, as the
+    // Fetch standard has them; HEAD stays HEAD.
+    s = answer.status
+    if (s == 303 and method != "HEAD") or ((s == 301 or s == 302) and method == "POST"):
+      now method = "GET"
+      now body = null
+      now headers = without(headers, bodyHeaders())
+    if current.origin() != next.origin(): now headers = headers.filter(h => not originBound(h.name))
+    now current = next
+    now followed = followed.add(1, saturate)
+  http.HttpError(message: "lsc/https: the redirect loop ended")
+
+// A TLS connection to `host` and `port` with the system's roots, offering
+// `alpn` (as `["http/1.1"]`; none when empty), within `timeout_ms`
+// milliseconds for the TCP connection and the whole handshake: past it,
+// a `TimedOutError`. `host` is a DNS name. The connection is
+// `t as http.Conn` for `http.send` and lsc/websocket, and `t.alpn` is the
+// protocol the server chose; its reads and writes take their own
+// timeouts, and `t.close()` waits at most `timeout_ms` to send
+// close_notify to a server that reads nothing. It goes through the
+// CONNECT proxy that `https_proxy` or `HTTPS_PROXY` names unless
+// `no_proxy` or `NO_PROXY` lists `host`, as `fetch` does, with the same
+// errors: the tunnel runs within `timeout_ms` too. The connection keeps
+// the `Keys` this gives its handshake (lsc/tls_client's keys.lsc), so a
+// caller that stops a later `read` or `write` with `within`, whose task
+// runs none of the stream's own wipes, calls `t.wipeSecrets()` after the
+// stop: it zeroes every secret the connection made and closes it.
+pub fn connect[net, clock, random, fs.read, env, task](
+  host: str
+  port: Port
+  alpn: List<str>
+  timeout_ms: int
+) -> tls_client.TlsStream | IoError | tls.TlsError:
+  if timeout_ms < 0:
+    return invalid(f'a connect takes a timeout of 0 or more milliseconds, not ${timeout_ms}')
+  deadline = deadlineAfter(timeout_ms)
+  found <= systemRoots()
+  roots = found!
+  proxy_env = proxyFromEnv()!
+  via = proxyFor(proxy_env, true, host)!
+  // The host goes to the proxy only once lsc/tls takes it as a DNS name,
+  // so a line break in it can never add a header to the CONNECT request.
+  let name = host
+  if via is Proxy: now name = tls.normalizeHost(host)!
+  s <= dial(host, port, via, deadline)
+  stream = s!
+  // The stop leaves the handshake's secrets in the stopped task, which
+  // runs none of the client's own wipes: `keys` holds them too, so they
+  // are zeroed here (lsc/tls_client's keys.lsc).
+  keys = tls_client.keys()
+  shaken <= within(
+    ms: msLeft(deadline)
+    startTls(stream, host, port, via, name, alpn, roots, timeout_ms, deadline, keys)
+  )
+  if shaken is TimedOutError:
+    await tls_client.wipeKeys(keys)
+    let c = stream
+    now c.close()
+    return timedOut()
+  shaken
+
+// On `s`, the connection `dial` gave: the tunnel to `name` and `port`
+// through `via` when there is one, then the TLS handshake for `host`. A
+// tunnel that fails closes `s`.
+fn startTls[random, clock](
+  s: Stream
+  host: str
+  port: Port
+  via: Proxy | null
+  name: str
+  alpn: List<str>
+  roots: tls.Roots
+  bound_ms: int | null
+  deadline: int
+  keys: tls_client.Keys
+) -> tls_client.TlsStream | IoError | tls.TlsError:
+  if via is Proxy:
+    opened <= tunnel(s, via, name, port, deadline)
+    if opened is IoError:
+      let c = s
+      now c.close()
+      return opened
+  await handshake(s, host, alpn, roots, bound_ms, keys)
+
+// The TLS handshake on `s`, a connection to `host`. `bound_ms`, when not
+// null, bounds each read of the handshake and the close_notify write of
+// the connection's `close` (lsc/tls_client's `withTimeout`); `fetch`
+// passes null, since `within` and its own close of the socket bound both.
+// Every secret the connection makes is held in `keys` too, for the caller
+// that stops this task to zero.
+fn handshake[random, clock](
+  s: Stream
+  host: str
+  alpn: List<str>
+  roots: tls.Roots
+  bound_ms: int | null
+  keys: tls_client.Keys
+) -> tls_client.TlsStream | IoError | tls.TlsError:
+  let cfg = tls_client.config(roots).withAlpn(alpn)
+  if bound_ms is int: now cfg = cfg.withTimeout(bound_ms)
+  await tls_client.connect(s, host, cfg, keys: keys)
+
+// The TCP connection for `host` and `port` within `deadline`: to `via`,
+// the proxy, when there is one, else straight to the host. An error
+// connecting to the proxy keeps its IoError member and names the proxy
+// and its variable first.
+fn dial[net, clock](host: str, port: Port, via: Proxy | null, deadline: int) -> Stream | IoError:
+  left = msLeft(deadline)
+  if left <= 0: return timedOut()
+  if via is Proxy:
+    at = via.endpoint
+    s <= net.connect(at.host ?: "", at.portOrDefault() ?: Port(80), timeout_ms: left)
+    if s is IoError: return prefixed(s, via.who() + ": ")
+    return s
+  await net.connect(host, port, timeout_ms: left)
+
+// The CONNECT proxy a connection goes through: its URL, from
+// `parseProxy`, and the variable that named it.
+struct Proxy:
+  endpoint: url.Url
+  variable: str
+
+  // The proxy as its errors name it, its port always written: "the proxy
+  // at 127.0.0.1:8080 (HTTPS_PROXY)", and "the proxy at proxy.example:80
+  // (https_proxy)" for `http://proxy.example`, whose URL holds no port.
+  fn who(self) -> str:
+    at = self.endpoint
+    let shown = at.authority()
+    if at.port is null: now shown = shown + ":80"
+    f'the proxy at ${shown} (${self.variable})'
+
+// The proxy variables as the environment holds them: the variable that
+// names the proxy, its value, not yet parsed, and the value of the
+// variable that lists the hosts that go straight ("" for none).
+struct ProxyEnv:
+  variable: str
+  value: str
+  no_proxy: str
+
+// The proxy variables for https URLs, or null for none: the first of
+// `https_proxy` and `HTTPS_PROXY` that is set and not empty, lowercase
+// first, as curl and Python read them, and with it the first of
+// `no_proxy` and `NO_PROXY` that is set and not empty (`bypassesProxy`).
+// `HTTP_PROXY` and `ALL_PROXY` are not read. Errors from env.get
+// propagate unchanged. Native reads reject non-UTF-8 values; Node may
+// return replacement characters when raw environment bytes are
+// unavailable. The proxy's value is parsed only for a connection that
+// goes through it (`proxyFor`), and a value that is not
+// `http://<host>[:<port>]` then fails it: never a silent direct
+// connection. This is the convention curl and most clients follow, so a
+// program run behind such a proxy needs no change.
+fn proxyFromEnv[env]() -> ProxyEnv | null | IoError:
+  for name in ["https_proxy", "HTTPS_PROXY"]:
+    value = env.get(name)!
+    if value is str and value != "":
+      straight = noProxyFromEnv()!
+      return ProxyEnv(variable: name, value: value, no_proxy: straight)
+  null
+
+// The first of `no_proxy` and `NO_PROXY` that is set and not empty, or "".
+fn noProxyFromEnv[env]() -> str | IoError:
+  for name in ["no_proxy", "NO_PROXY"]:
+    value = env.get(name)!
+    if value is str and value != "": return value
+  ""
+
+// `text`, the value of the variable `variable`, as a CONNECT proxy's URL:
+// `http://<host>[:<port>]` (port 80 when none is given) and nothing more:
+// no path past `/`, query or fragment, and no `https:` proxy, which
+// lsc/https does not speak TLS to, or `socks5:` one. A value with an `@`
+// holds a user name or password, which lsc/https does not send: it is
+// refused first, with a message that names the variable and never the
+// value, which may hold a secret; so the URL that parses holds no user
+// info. url.parse refuses an `http:` URL with no host. Any other value
+// refused is in its message only through `quoted()`: not url.parse's own
+// message, which repeats the value unescaped.
+fn parseProxy(variable: str, text: str) -> url.Url | IoError:
+  if text.contains("@"):
+    return invalid(f'${variable} holds a user name or password, which lsc/https does not send')
+  u = url.parse(text)
+  if u is ParseError: return invalid(f'${variable} is not a URL: ${quoted(text)}')
+  if u.scheme != "http" or u.path != "/" or u.query is str or u.fragment is str:
+    return invalid(
+      f'${variable} must be http://<host>[:<port>] and nothing more, not ${quoted(text)}'
+    )
+  u
+
+// The proxy for a connection to `host`: for an https connection
+// (`secure`) whose host the `no_proxy` list of `found` does not name, the
+// proxy its value gives (`parseProxy`, whose `InvalidError` fails the
+// connection), else null, a straight connection. So a value that is not
+// a proxy's URL fails only a connection that would go through it.
+fn proxyFor(found: ProxyEnv | null, secure: bool, host: str) -> Proxy | null | IoError:
+  if not secure: return null
+  p = found ?: return null
+  if bypassesProxy(p.no_proxy, host): return null
+  endpoint = parseProxy(p.variable, p.value)!
+  Proxy(endpoint: endpoint, variable: p.variable)
+
+// Whether `no_proxy`, the value of `no_proxy` or `NO_PROXY`, sends `host`
+// straight rather than through the proxy. It is a comma-separated list,
+// each entry's spaces trimmed. An entry `*` sends every host straight. A
+// name entry names the host itself and every host under it, on a label
+// boundary: `example.com` and `.example.com` both match `example.com` and
+// `api.example.com`, never `badexample.com`; case and one trailing dot
+// are ignored, on the entry and the host alike. An IP address entry
+// (IPv4, or IPv6 bare or in brackets) matches only that address. There
+// are no CIDR ranges or other wildcards, and an entry with a port, as
+// `example.com:443`, is ignored.
+pub fn bypassesProxy(no_proxy: str, host: str) -> bool:
+  name = noProxyKey(host)
+  for item in no_proxy.split(","):
+    entry = item.trim()
+    if entry == "*": return true
+    if name != "" and noProxyEntryMatches(entry, name): return true
+  false
+
+// `host` as NO_PROXY compares it: lowercase, without one trailing dot or
+// the brackets of an IPv6 address.
+fn noProxyKey(host: str) -> str:
+  let name = host.lower()
+  if name.endsWith("."): now name = name.slice(0, name.length().sub(1, saturate)) ?: name
+  if name.startsWith("[") and name.endsWith("]"):
+    now name = name.slice(1, name.length().sub(1, saturate)) ?: name
+  name
+
+// Whether the NO_PROXY entry `entry` names `host`, a `noProxyKey`.
+fn noProxyEntryMatches(entry: str, host: str) -> bool:
+  let e = entry.lower()
+  if e.startsWith("["):
+    // An IPv6 address in brackets; with a port after them, ignored.
+    if not e.endsWith("]"):
+      return false
+    return host == (e.slice(1, e.length().sub(1, saturate)) ?: "")
+  colons = e.split(":").length().sub(1, saturate)
+  // One colon is a port, ignored; more is a bare IPv6 address.
+  if colons == 1:
+    return false
+  if colons > 1: return host == e
+  if e.endsWith("."): now e = e.slice(0, e.length().sub(1, saturate)) ?: e
+  if ipv4Like(e): return host == e
+  if e.startsWith("."): now e = e.slice(1) ?: e
+  if e == "": return false
+  host == e or host.endsWith("." + e)
+
+// Whether `text` is digits and dots with a dot, as an IPv4 address is.
+fn ipv4Like(text: str) -> bool:
+  if not text.contains("."): return false
+  for b in text.bytes():
+    if b != 46 and (b < 48 or b > 57): return false
+  true
+
+// The tunnel to `name` and `port` through `via` on `s`, a connection to
+// the proxy, within `deadline`: `CONNECT <name>:<port>` with a matching
+// `Host`, the name unresolved, since the proxy resolves it; then the
+// answer's head, read from the socket itself to its blank line, at most
+// 8 KiB. HTTP/1.0 or HTTP/1.1 and any 2xx status opens the tunnel, its
+// headers ignored, Content-Length and Transfer-Encoding too, and the TLS
+// handshake then runs on `s`. Otherwise an IoError naming the proxy and
+// its variable: a `RefusedError` for another status, its line quoted
+// (and for 407, that lsc/https sends no credentials), whatever body
+// follows the head, which is not read; a `ClosedError` for a head cut
+// short; an `InvalidDataError` for a head past 8 KiB, a first line that
+// is no HTTP/1.x status line, or a 2xx with bytes after its head, since a
+// TLS server never speaks first; and the write's or a read's own error,
+// its member kept and its message starting with the proxy (`fromProxy`).
+// `name` is the host as `tls.normalizeHost` gave it, so it holds no line
+// break. The caller closes `s`.
+fn tunnel[clock](s: Stream, via: Proxy, name: str, port: Port, deadline: int) -> null | IoError:
+  who = via.who()
+  target = name + ":" + port.number.text()
+  left = msLeft(deadline)
+  if left <= 0: return timedOut()
+  ask = f'CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n'
+  sent <= s.write(ask.bytes(), timeout_ms: left)
+  if sent is IoError: return fromProxy(sent, who)
+  mut head = Bytes.withCapacity(0)
+  while true:
+    end = head.indexOf("\r\n\r\n".bytes())
+    if end is int:
+      size = end.add(4, saturate)
+      if size > maxProxyHead(): return overLong(who, target)
+      // The status first: a refusal's body may come with its head.
+      status = proxyStatus(who, target, head.slice(0, end) ?: head)
+      if status is IoError: return status
+      if head.length() > size:
+        return InvalidDataError(message: f'${who} sent bytes past its answer to CONNECT ${target}')
+      return null
+    if head.length() >= maxProxyHead(): return overLong(who, target)
+    wait_ms = msLeft(deadline)
+    if wait_ms <= 0: return timedOut()
+    piece <= s.read(max: 1024, timeout_ms: wait_ms)
+    if piece is null:
+      return ClosedError(
+        message: f'${who} closed the connection before it answered CONNECT ${target}'
+      )
+    if piece is IoError: return fromProxy(piece, who)
+    now head.append(piece)
+  InvalidDataError(message: f'${who}: the CONNECT answer loop ended')
+
+// The most bytes of a proxy's answer to CONNECT, its blank line included.
+fn maxProxyHead() -> int:
+  8192
+
+// A head past `maxProxyHead`, whether its blank line came in the read
+// that crossed the cap or none came by then.
+fn overLong(who: str, target: str) -> IoError:
+  InvalidDataError(message: f'the answer of ${who} to CONNECT ${target} is over 8 KiB')
+
+// An error writing CONNECT to the proxy at `who` or reading its answer:
+// the same member, its message starting with the proxy, as `dial`'s do.
+// A time-out stays as it is: the tunnel runs inside `within` in `hop` and
+// `connect`, which give a time-out there as "timed out" whatever it says.
+fn fromProxy(e: IoError, who: str) -> IoError:
+  if e is TimedOutError: return e
+  prefixed(e, who + ": ")
+
+// What the head of `who`'s answer to `CONNECT <target>`, before its blank
+// line, says: null for a 2xx, else the IoError that ends the tunnel.
+fn proxyStatus(who: str, target: str, head: Bytes) -> null | IoError:
+  line_end = head.indexOf("\r\n".bytes()) ?: head.length()
+  line = (head.slice(0, line_end) ?: head).textLossy()
+  parts = line.split(" ", limit: 3)
+  version = parts.get(0) ?: ""
+  code = parts.get(1) ?: ""
+  if (version != "HTTP/1.0" and version != "HTTP/1.1") or not threeDigits(code):
+    return InvalidDataError(
+      message: f'${who} answered CONNECT ${target} with no HTTP/1.x status line: ${quoted(line)}'
+    )
+  if code.startsWith("2"): return null
+  refused = f'${who} refused CONNECT ${target}: ${quoted(line)}'
+  if code == "407":
+    return RefusedError(
+      message: refused + "; the proxy wants credentials, which lsc/https does not send"
+    )
+  RefusedError(message: refused)
+
+// Whether `code` is three ASCII digits, as a status code is.
+fn threeDigits(code: str) -> bool:
+  if code.length() != 3: return false
+  for b in code.bytes():
+    if b < 48 or b > 57: return false
+  true
+
+// `e` with `prefix` before its message, the same member: an error
+// connecting to the proxy keeps the member the connection gave.
+fn prefixed(e: IoError, prefix: str) -> IoError:
+  m = prefix + e.message
+  if e is NotFoundError: return NotFoundError(message: m)
+  if e is ExistsError: return ExistsError(message: m)
+  if e is PermissionError: return PermissionError(message: m)
+  if e is SandboxError: return SandboxError(message: m)
+  if e is IsDirError: return IsDirError(message: m)
+  if e is NotDirError: return NotDirError(message: m)
+  if e is NotEmptyError: return NotEmptyError(message: m)
+  if e is IsLinkError: return IsLinkError(message: m)
+  if e is CrossDeviceError: return CrossDeviceError(message: m)
+  if e is UnsupportedError: return UnsupportedError(message: m)
+  if e is InvalidError: return InvalidError(message: m)
+  if e is TooLargeError: return TooLargeError(message: m)
+  if e is TimedOutError: return TimedOutError(message: m)
+  if e is RefusedError: return RefusedError(message: m)
+  if e is ClosedError: return ClosedError(message: m)
+  if e is UnreachableError: return UnreachableError(message: m)
+  if e is AddressInUseError: return AddressInUseError(message: m)
+  if e is HostNotFoundError: return HostNotFoundError(message: m)
+  if e is InvalidDataError: return InvalidDataError(message: m)
+  if e is UncertainError: return UncertainError(message: m)
+  OtherIoError(message: m)
+
+// One request on its own connection, within `deadline`: the TCP
+// connection (to the proxy, when this hop's host goes through one, by
+// `proxyFor` on `proxy_env`), then the tunnel, the handshake, the request
+// and the body as one task that `within` stops at the deadline. The
+// socket is closed here whatever the end, since node keeps a stopped
+// task's sockets open.
+fn hop[net, clock, random, task](
+  u: url.Url
+  method: str
+  headers: List<http.Header>
+  body: Bytes | null
+  roots: tls.Roots | null
+  max_bytes: int
+  follow: bool
+  proxy_env: ProxyEnv | null
+  sink: FileHandle | null
+  deadline: int
+) -> FetchedInto | http.HttpError | IoError | tls.TlsError:
+  host = u.host ?: ""
+  port = u.portOrDefault() ?: Port(0)
+  via = proxyFor(proxy_env, u.scheme == "https", host)!
+  // As in `connect`: only a DNS name, as lsc/tls takes it, reaches the
+  // proxy.
+  let name = host
+  if via is Proxy: now name = tls.normalizeHost(host)!
+  s <= dial(host, port, via, deadline)
+  stream = s!
+  // A stop leaves the connection's secrets in the stopped task, which runs
+  // none of the client's own wipes, and an exchange that ends drops its
+  // connection unclosed: either way the connection is done with here, so
+  // every secret it made, which `keys` holds too, is zeroed
+  // (lsc/tls_client's keys.lsc).
+  keys = tls_client.keys()
+  r <= within(
+    ms: msLeft(deadline)
+    exchange(
+      stream
+      u
+      method
+      headers
+      body
+      roots
+      max_bytes
+      follow
+      via
+      name
+      sink
+      deadline
+      keys
+    )
+  )
+  await tls_client.wipeKeys(keys)
+  let c = stream
+  now c.close()
+  if r is TimedOutError: return timedOut()
+  r
+
+// The request and its answer on `s`: the tunnel through `via` to `name`
+// first when there is one, then TLS for an https URL. With `follow`, a
+// redirect's body is not read. With `sink`, the body is written to it
+// and hashed, not kept.
+fn exchange[random, clock](
+  s: Stream
+  u: url.Url
+  method: str
+  headers: List<http.Header>
+  body: Bytes | null
+  roots: tls.Roots | null
+  max_bytes: int
+  follow: bool
+  via: Proxy | null
+  name: str
+  sink: FileHandle | null
+  deadline: int
+  keys: tls_client.Keys
+) -> FetchedInto | http.HttpError | IoError | tls.TlsError:
+  if via is Proxy: await tunnel(s, via, name, u.portOrDefault() ?: Port(0), deadline)!
+  let conn = http.plain(s)
+  if u.scheme == "https":
+    trusted = roots ?: return InvalidError(message: "lsc/https: no roots for an https URL")
+    t <= handshake(s, u.host ?: "", ["http/1.1"], trusted, null, keys)
+    if t is tls.TlsError: return t
+    if t is IoError: return t
+    now conn = t as http.Conn
+  let req = http.request(method, u.authority(), u.target())
+  for h in headers:
+    now req = req.header(h.name, h.value)
+  if not named(headers, "user-agent"): now req = req.header("User-Agent", "lsc-https")
+  if not named(headers, "accept-encoding"): now req = req.header("Accept-Encoding", "identity")
+  if body is Bytes: now req = req.withBody(body)
+  got <= http.send(conn, req)
+  if got is http.HttpError: return got
+  if got is IoError: return got
+  response = got
+  mut reader = response.body
+  if follow and isRedirect(response.status) and response.headers.has("location"):
+    now reader.close()
+    if sink is FileHandle:
+      // Nothing written: the digest of no bytes, as for any empty body.
+      return FetchedInto(
+        response: answered(u, response, Bytes.withCapacity(0))
+        size: 0
+        sha256: hash.sha256().finish()
+      )
+    return whole(answered(u, response, Bytes.withCapacity(0)))
+  // A Content-Length past the cap fails before a byte of the body. HEAD,
+  // 1xx, 204 and 304 carry none, whatever it says.
+  if carriesBody(method, response.status):
+    declared = response.headers.get("content-length")
+    if declared is str:
+      size = int.parse(declared)
+      if size is int and size > max_bytes:
+        now reader.close()
+        return tooLarge(max_bytes)
+  mut out = Bytes.withCapacity(0)
+  mut digest = hash.sha256()
+  let written = 0
+  while true:
+    piece <= now reader.read()
+    if piece is null:
+      if sink is FileHandle:
+        return FetchedInto(
+          response: answered(u, response, Bytes.withCapacity(0))
+          size: written
+          sha256: digest.finish()
+        )
+      return whole(answered(u, response, out))
+    if piece is Bytes:
+      if piece.length() > max_bytes.sub(written, saturate):
+        now reader.close()
+        return tooLarge(max_bytes)
+      if sink is FileHandle:
+        wrote <= sink.writeAt(written, piece)
+        if wrote is IoError:
+          now reader.close()
+          return wrote
+        now digest.update(piece)
+      else:
+        now out.append(piece)
+      now written = written.add(piece.length(), saturate)
+    else:
+      return piece
+  whole(answered(u, response, out))
+
+// The system's roots: lsc/tls_roots's bundle, through `tls.parseRoots`.
+fn systemRoots[fs.read, env]() -> tls.Roots | IoError:
+  pems <= tls_roots.systemPem()
+  if pems is IoError: return pems
+  roots = tls.parseRoots(pems)
+  if roots is tls.TlsError:
+    return InvalidDataError(message: "lsc/https: the system's CA bundle: " + roots.message)
+  roots
+
+// A `fetch` answer, its body held: no file, so no digest.
+fn whole(r: FetchResponse) -> FetchedInto:
+  FetchedInto(response: r, size: r.body.length(), sha256: Bytes.withCapacity(0))
+
+fn answered(u: url.Url, response: http.Response, body: Bytes) -> FetchResponse:
+  FetchResponse(
+    url: u.text()
+    version: response.version
+    status: response.status
+    reason: response.reason
+    headers: response.headers
+    body: body
+  )
+
+// Whether `u` is a URL that fetch takes.
+fn checkUrl(u: url.Url) -> null | http.HttpError:
+  if u.scheme != "http" and u.scheme != "https":
+    return http.HttpError(message: f'lsc/https fetches http and https URLs, not ${u.scheme}:')
+  if u.username != "" or u.password != "":
+    return http.HttpError(
+      message: "the URL holds a user name or password: send them in an Authorization header instead"
+    )
+  host = u.host ?: ""
+  if host == "": return http.HttpError(message: "the URL has no host")
+  null
+
+// The statuses a redirect follows.
+fn isRedirect(status: int) -> bool:
+  status == 301 or status == 302 or status == 303 or status == 307 or status == 308
+
+// Whether the answer to `method` with `status` has a body (RFC 9112,
+// section 6.3).
+fn carriesBody(method: str, status: int) -> bool:
+  if method == "HEAD": return false
+  if status >= 100 and status < 200: return false
+  status != 204 and status != 304
+
+// The headers that describe a request's body, dropped with it.
+fn bodyHeaders() -> List<str>:
+  ["content-length", "content-type", "content-encoding", "content-language", "content-location"]
+
+// The headers that stay with an origin: dropped on a redirect to another.
+fn originHeaders() -> List<str>:
+  ["authorization", "cookie", "proxy-authorization", "host"]
+
+// Whether a header named `name` stays with its origin: one of
+// `originHeaders`, or one whose name holds a credential's word, as
+// `X-Api-Key`, `Private-Token` or `X-Auth-Token`, by ASCII case (a caller's
+// own credential header must not reach another origin).
+fn originBound(name: str) -> bool:
+  lower = name.lower()
+  if originHeaders().contains(lower): return true
+  for word in ["key", "token", "secret", "auth", "session", "password", "credential"]:
+    if lower.contains(word): return true
+  false
+
+// `headers` without those named in `names` (lower case), by ASCII case.
+fn without(headers: List<http.Header>, names: List<str>) -> List<http.Header>:
+  mut out: List<http.Header> = []
+  for h in headers:
+    if not names.contains(h.name.lower()): now out.push(h)
+  out
+
+// Whether `headers` has one named `name` (lower case), by ASCII case.
+fn named(headers: List<http.Header>, name: str) -> bool:
+  for h in headers:
+    if h.name.lower() == name: return true
+  false
+
+// A server's text in a message: quoted, at most 200 bytes, each byte
+// outside printable ASCII, `"` and `\` written `\xHH`.
+fn quoted(text: str) -> str:
+  digits = "0123456789abcdef".bytes()
+  b = text.bytes()
+  mut out = "\"".bytes()
+  let i = 0
+  for x in b:
+    if i >= 200: break
+    if x >= uint8(32) and x <= uint8(126) and x != uint8(34) and x != uint8(92):
+      now out.push(x)
+    else:
+      now out.append("\\x".bytes())
+      now out.push(digits.get(int(x) / 16) ?: uint8(63))
+      now out.push(digits.get(int(x) % 16) ?: uint8(63))
+    now i = i.add(1, saturate)
+  if b.length() > 200: now out.append("...".bytes())
+  now out.append("\"".bytes())
+  out.textLossy()
+
+fn invalid(message: str) -> IoError:
+  InvalidError(message: message)
+
+fn timedOut() -> IoError:
+  TimedOutError(message: "timed out")
+
+fn tooLarge(max_bytes: int) -> IoError:
+  TooLargeError(message: f'the response body is over ${max_bytes} bytes')
+
+// When `timeout_ms` from now passes, on `clock.monoNs()`.
+fn deadlineAfter[clock](timeout_ms: int) -> int:
+  clock.monoNs().add(timeout_ms.mul(1000000, saturate), saturate)
+
+// The milliseconds left before `deadline`, rounded up so that a wait does
+// not end before it, and 0 once it has passed.
+fn msLeft[clock](deadline: int) -> int:
+  left_ns = deadline.sub(clock.monoNs(), saturate)
+  if left_ns <= 0: return 0
+  whole = left_ns.sub(1, saturate) / 1000000
+  whole.add(1, saturate)

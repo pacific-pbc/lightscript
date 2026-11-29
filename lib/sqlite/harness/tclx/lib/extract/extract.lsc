@@ -1,0 +1,1348 @@
+// Extracts the SQL cases of one of SQLite's Tcl test files: each
+// `do_execsql_test`, `do_catchsql_test` and `do_test` whose SQL and expected
+// result are literal, with the database state they run against. Nothing is
+// evaluated: a command it can't follow marks the state unknown until the next
+// `reset_db`, and the cases in between are counted, not extracted.
+import tcl
+import tsv
+import effects
+
+// The three commands whose cases are counted. Others (do_eqp_test,
+// do_faultsim_test...) are counted by name in the survey.
+fn isCase(name: str) -> bool:
+  name == "do_execsql_test" or name == "do_catchsql_test" or name == "do_test"
+
+struct Scope:
+  mut taint: str  // why the database state is unknown, or "" when it is known
+  mut prefix: str
+  mut has_prefix: bool
+  mut stopped: bool  // a `return` ran at the file's top level
+  mut open: bool  // `db` is open on test.db
+  mut deleted: bool  // test.db was deleted while `db` was closed
+  mut memory: bool  // `db` is open, on a new database that is not test.db (`sqlite3 db ""`)
+  mut test_dirty: bool  // test.db may hold what Tcl wrote, unrecorded: an `open` ended a taint
+  mut aux_dirty: bool  // the other files may hold what Tcl wrote, unrecorded
+
+pub struct FileResult:
+  records: List<str>
+  counts: Map<str, int>
+
+fn bump(mut counts: Map<str, int>, key: str):
+  now counts[key] = (counts.get(key) ?: 0).add(1, saturate)
+
+fn wordAt(c: tcl.Command, i: int) -> tcl.Word | null:
+  c.words.get(i)
+
+fn nameOf(c: tcl.Command) -> str:
+  w = c.words.get(0)
+  if w is null: return ""
+  if not w.literal: return ""
+  w.value
+
+fn needsWith(needs: List<str>, cond: str) -> List<str>:
+  mut out = needs
+  now out.push(cond)
+  out
+
+fn negate(cond: str) -> str:
+  // `!name` negates to `name`; anything else is wrapped.
+  if cond.startsWith("!"):
+    rest = cond.slice(1, cond.length()) ?: ""
+    b = rest.bytes()
+    let simple = b.length() > 0
+    let i = 0
+    while i < b.length():
+      c = int(b.get(i) ?: uint8(0))
+      if not ((c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95):
+        now simple = false
+      now i = i.add(1, saturate)
+    if simple: return rest
+  "!(" + cond + ")"
+
+// Tcl's do_test treats an expected value of the form /RE/, ~/RE/, #/.../,
+// *GLOB* or ~*GLOB* as a pattern (tester.tcl, do_test).
+fn isPattern(e: str) -> bool:
+  let s = e
+  if s.startsWith("~") or s.startsWith("#"): now s = s.slice(1, s.length()) ?: ""
+  if s.length() >= 2 and s.startsWith("/") and s.endsWith("/"): return true
+  let g = e
+  if g.startsWith("~"): now g = g.slice(1, g.length()) ?: ""
+  g.length() >= 2 and g.startsWith("*") and g.endsWith("*")
+
+fn byteAt(b: Bytes, i: int) -> int in 0..255:
+  int(b.get(i) ?: uint8(0))
+
+fn isLetter(c: int) -> bool:
+  (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+
+fn isAlnum(c: int) -> bool:
+  isLetter(c) or (c >= 48 and c <= 57)
+
+// A file name a `delete` record may carry: letters, digits, `.`, `_` and
+// `-`, after an optional `./`, other than `.` and `..`, and not starting
+// with `-`, which a shell command would take as an option (`./--db`
+// starts with `.`). With no `@`, it holds no address (DESIGN.md, "What is
+// extracted", rule 6). A runner deletes it in its case directory only
+// ("The data file"). Any other name makes the state unknown instead.
+fn plainName(name: str) -> bool:
+  if name.startsWith("-"): return false
+  let s = name
+  if s.startsWith("./"): now s = s.slice(2, s.length()) ?: ""
+  if s == "" or s == "." or s == "..": return false
+  b = s.bytes()
+  let i = 0
+  while i < b.length():
+    c = byteAt(b, i)
+    if not (isAlnum(c) or c == 46 or c == 95 or c == 45): return false
+    now i = i.add(1, saturate)
+  true
+
+// Whether `text` holds an email address: a name of letters, digits and
+// `._%+-`, then `@`, then a domain of letters, digits, `.` and `-` whose
+// last label is two letters or more. An address is a person's data, which
+// stays out of the data file: fts3ac.test's corpus is a mailbox, and
+// autoindex1.test:438 names an account.
+fn holdsAddress(text: str) -> bool:
+  b = text.bytes()
+  n = b.length()
+  let i = 1
+  while i < n:
+    p = i
+    now i = i.add(1, saturate)
+    if byteAt(b, p) != 64: continue
+    c = byteAt(b, p.sub(1, saturate))
+    if not (isAlnum(c) or c == 46 or c == 95 or c == 37 or c == 43 or c == 45): continue
+    start = p.add(1, saturate)
+    let end = start
+    while end < n and (isAlnum(byteAt(b, end)) or byteAt(b, end) == 46 or byteAt(b, end) == 45):
+      now end = end.add(1, saturate)
+    while end > start and byteAt(b, end.sub(1, saturate)) == 46:
+      now end = end.sub(1, saturate)
+    // The last label: letters back from the end, after a dot that has
+    // something before it.
+    let k = end
+    while k > start and isLetter(byteAt(b, k.sub(1, saturate))):
+      now k = k.sub(1, saturate)
+    if (
+      end.sub(k, saturate) >= 2
+      and k > start.add(1, saturate)
+      and byteAt(b, k.sub(1, saturate)) == 46
+    ):
+      return true
+  false
+
+// A word as a script. A braced word is parsed from its source text, not
+// its value: the value has each backslash-newline folded into one space,
+// so the lines after one would be numbered short (json102-1130). Parsing
+// the source gives the same commands and words.
+fn scriptOf(w: tcl.Word) -> List<tcl.Command> | tcl.TclError:
+  tcl.parseScript(if w.braced: w.raw else: w.value, w.line)
+
+// The cases inside a command's words, at any depth. A braced argument is
+// read as a script, as most commands that take one run it (`if`, `foreach`,
+// `proc`). Any other word runs only its command substitutions (`[...]`):
+// `eval [string map {...} {...}]` (upfrom2.test), `[time {...}]`
+// (amatch1.test). A quoted string that is evaluated later is not read
+// (malloc3.test's `TEST $id "do_test ..."`).
+fn countNested(c: tcl.Command, kind: str, mut counts: Map<str, int>):
+  let i = 0
+  while i < c.words.length():
+    w = c.words.get(i)
+    first = i == 0
+    now i = i.add(1, saturate)
+    if w is null: continue
+    if w.braced:
+      if not first: countScript(tcl.parseScript(w.raw, w.line), kind, mut counts)
+      continue
+    if w.literal: continue
+    for s in tcl.substitutions(w.raw):
+      countScript(tcl.parseScript(s, w.line), kind, mut counts)
+
+// The cases in a script. `[list do_test ...]` counts as the case it makes,
+// as `uplevel [list do_test ...]` runs it (e_changes.test).
+fn countScript(sub: List<tcl.Command> | tcl.TclError, kind: str, mut counts: Map<str, int>):
+  if sub is tcl.TclError: return
+  for s in sub:
+    n = nameOf(s)
+    if isCase(n):
+      bump(mut counts, f'${n}\tskipped: ${kind}')
+    elif n == "list" and isCase(literalAt(s, 1)):
+      bump(mut counts, f'${literalAt(s, 1)}\tskipped: ${kind}')
+    countNested(s, kind, mut counts)
+
+fn testName(st: Scope, w: tcl.Word) -> str:
+  name = if w.literal: w.value else: w.raw
+  if not st.has_prefix: return name
+  first = name.slice(0, 1) ?: ""
+  if first == "" or (first >= "0" and first <= "9"): return f'${st.prefix}-${name}'
+  name
+
+fn needsText(needs: List<str>) -> str:
+  tcl.listString(needs)
+
+// A literal SQL word: braced, or quoted or bare with nothing to substitute
+// but variables set to literals at the top level.
+fn literalSql(w: tcl.Word | null, env: Map<str, str>) -> str | null:
+  if w is null: return null
+  if w.literal: return w.value
+  if w.braced: return null
+  tcl.substitute(w.raw, env)
+
+// One step of a do_test body or the top level that runs SQL on `db`:
+// `execsql SQL ?db?`, `catchsql SQL ?db?` or `db eval SQL`. Returns the
+// mode and the SQL, or null if the command is not one of those, with
+// literal SQL, on `db`. SQL that binds a Tcl variable is literal text,
+// but what it runs is not: `binds` names the first such parameter.
+struct SqlStep:
+  mode: str  // "execsql" or "catchsql"
+  sql: str
+  binds: str  // the first `$name`, `:name` or `@name` in sql, or ""
+
+fn sqlStep(c: tcl.Command, env: Map<str, str>) -> SqlStep | null:
+  n = nameOf(c)
+  if n == "execsql" or n == "catchsql":
+    if c.words.length() < 2 or c.words.length() > 3: return null
+    if c.words.length() == 3:
+      d = c.words.get(2)
+      if d is null: return null
+      if not d.literal or d.value != "db": return null
+    sql = literalSql(c.words.get(1), env)
+    if sql is null: return null
+    return SqlStep(mode: n, sql: sql, binds: effects.parameter(sql))
+  if n == "db" and c.words.length() == 3:
+    sub = c.words.get(1)
+    if sub is null: return null
+    if not sub.literal or sub.value != "eval": return null
+    sql = literalSql(c.words.get(2), env)
+    if sql is null: return null
+    return SqlStep(mode: "execsql", sql: sql, binds: effects.parameter(sql))
+  null
+
+fn isReopen(c: tcl.Command) -> bool:
+  n = nameOf(c)
+  if n != "sqlite3" or c.words.length() != 3: return false
+  d = c.words.get(1)
+  f = c.words.get(2)
+  if d is null or f is null: return false
+  d.literal and d.value == "db" and f.literal and (f.value == "test.db" or f.value == "./test.db")
+
+fn isDbClose(c: tcl.Command) -> bool:
+  if nameOf(c) != "db" or c.words.length() != 2: return false
+  w = c.words.get(1)
+  if w is null: return false
+  w.literal and w.value == "close"
+
+struct Walker:
+  mut st: Scope
+  mut records: List<str>
+  mut counts: Map<str, int>
+  procs: Map<str, effects.Proc>
+  mut env: Map<str, str>  // top-level variables with a known literal value
+  mut tcl_names: List<str>  // SQL functions and collations written in Tcl, upper-cased
+  mut conditional: int  // how many `ifcapable` bodies the walk is inside
+  mut cond_sets: List<str>  // the variables set inside them, to forget when each ends
+  mut clean: List<str>  // files deleted (`delete` records) since the other files became dirty
+  mut fts_funcs: List<str>  // functions fts4 tables call (`compress=`), upper-cased
+  // Process-wide changes that a reset keeps, each with why: a default VFS
+  // by its command name, a C-linked variable by its name.
+  mut sticky_keys: List<str>
+  mut sticky_why: List<str>
+  // `set saved $linked`, made while `linked` was as it starts.
+  mut linked_saves: Map<str, str>
+  // `set x [sqlite3_test_control_pending_byte V]` while the byte was as it starts.
+  mut pending_saves: List<str>
+  sticky_procs: List<str>  // the procs whose body makes a change a reset keeps
+
+  fn nested(mut self, c: tcl.Command, kind: str):
+    mut m = self.counts
+    now self.counts = Map<str, int>()
+    countNested(c, kind, mut m)
+    now self.counts = m
+
+  fn count(mut self, key: str):
+    mut m = self.counts
+    now self.counts = Map<str, int>()
+    bump(mut m, key)
+    now self.counts = m
+
+  fn emit(mut self, fields: List<str>):
+    mut r = self.records
+    now self.records = []
+    now r.push(tsv.record(fields))
+    now self.records = r
+
+  fn taint(mut self, line: int, why: str):
+    if self.st.taint != "": return
+    now self.emit(["taint", line.text(), why])
+    now self.st.taint = why
+    // What Tcl does from here can write any file, not only test.db, and a
+    // reset deletes test.db alone.
+    now self.st.aux_dirty = true
+    now self.clean = []
+
+  fn reset(mut self, line: int):
+    now self.tcl_names = []
+    now self.fts_funcs = []
+    now self.emit(["reset", line.text()])
+    now self.st.taint = ""
+    now self.st.open = true
+    now self.st.deleted = false
+    now self.st.memory = false
+    now self.st.test_dirty = false
+    now self.restick(line)
+
+  // A process-wide change a reset keeps leaves the state unknown after it
+  // (sort5-1.0).
+  fn restick(mut self, line: int):
+    w = self.sticky_why.get(0)
+    if w is str: now self.taint(line, w)
+
+  // `sqlite3 db test.db`: the same file again, or a new, empty one if it
+  // was deleted while `db` was closed. The same at the top level and in a
+  // do_test body.
+  fn reopen(mut self, line: int):
+    if self.st.deleted:
+      now self.reset(line)
+      return
+    now self.emit(["reopen", line.text()])
+    now self.tcl_names = []
+    now self.st.open = true
+    now self.st.memory = false
+    if self.st.test_dirty: now self.taint(line, "test.db, which Tcl may have changed")
+
+  // `sqlite3 db ""` or `sqlite3 db :memory:`: a new, empty database that
+  // is not test.db, which stays as it is (triggerupfrom-2.4 attaches it
+  // after `sqlite3 db ""`). It ends a taint as a reset does, but what Tcl
+  // may have written is still in test.db and the other files.
+  fn openOther(mut self, line: int, name: str):
+    if self.st.taint != "": now self.st.test_dirty = true
+    now self.emit(["open", line.text(), name])
+    now self.tcl_names = []
+    now self.st.taint = ""
+    now self.st.open = true
+    now self.st.memory = true
+    now self.restick(line)
+
+  // Whether a file the SQL attaches may hold what Tcl wrote, unrecorded.
+  fn dirtyFile(self, name: str) -> bool:
+    if name == "" or name == ":memory:": return false
+    if name == "test.db" or name == "./test.db": return self.st.test_dirty or self.st.deleted
+    if name == "?": return self.st.aux_dirty or self.st.test_dirty
+    self.st.aux_dirty and not self.clean.contains(name)
+
+  // The first file `sql` attaches that may hold what Tcl wrote, or "".
+  fn dirtyAttach(self, sql: str) -> str:
+    for n in effects.attachedNames(sql):
+      if self.dirtyFile(n): return (if n == "?": "a file it names by an expression" else: n)
+    ""
+
+  // The first file `sql` writes with VACUUM INTO that may hold what Tcl
+  // wrote, or "": whether it is there decides VACUUM INTO's result
+  // ("output file already exists").
+  fn dirtyVacuumInto(self, sql: str) -> str:
+    for n in effects.vacuumIntoNames(sql):
+      if self.dirtyFile(n): return (if n == "?": "a file it names by an expression" else: n)
+    ""
+
+  fn noteFts(mut self, sql: str):
+    fs = effects.ftsFunctions(sql)
+    if fs.length() == 0: return
+    mut l = self.fts_funcs
+    now self.fts_funcs = []
+    for f in fs:
+      if not l.contains(f): now l.push(f)
+    now self.fts_funcs = l
+
+  // A setup step from the top level or a do_test body.
+  fn sqlSetup(mut self, s: SqlStep, line: int, needs: List<str>):
+    if s.binds != "":
+      now self.bound(s.sql, s.binds, line)
+      return
+    now self.step(stepKind(s.mode), line, needs, s.sql)
+
+  // SQL that binds a Tcl variable (`binds`) runs what the runner can't
+  // know. If it could change the state, the state is unknown after it; if
+  // not, it changes nothing, and is left out.
+  fn bound(mut self, sql: str, binds: str, line: int):
+    if effects.sqlEffect(sql) != "": now self.taint(line, f'SQL binds ${binds}')
+
+  // A case is extracted only if the state before it is known.
+  fn known(mut self, kind: str) -> bool:
+    if self.st.taint != "":
+      now self.count(f'${kind}\tskipped: after a Tcl state change')
+      now self.count(f'state change\t${self.st.taint}')
+      return false
+    true
+
+  // And only if `db` is open, unless a do_test body opens it first.
+  fn caseState(mut self, kind: str) -> bool:
+    k = now self.known(kind)
+    if not k: return false
+    if not self.st.open:
+      now self.count(f'${kind}\tskipped: db is closed')
+      return false
+    true
+
+  fn doExecsql(mut self, c: tcl.Command, needs: List<str>):
+    kind = "do_execsql_test"
+    let args: List<tcl.Word> = c.words.slice(1, c.words.length()) ?: []
+    first = args.get(0)
+    if first is tcl.Word:
+      if not first.literal:
+        now self.count(f'${kind}\tskipped: arguments not literal')
+        now self.taint(c.line, "do_execsql_test with dynamic arguments")
+        return
+      if first.value == "-db":
+        dbw = args.get(1)
+        if dbw is null or not dbw.literal or dbw.value != "db":
+          now self.count(f'${kind}\tskipped: another connection')
+          now self.taintBy(c)
+          return
+        now args = args.slice(2, args.length()) ?: []
+    if args.length() < 2 or args.length() > 3:
+      now self.count(f'${kind}\tskipped: wrong number of arguments')
+      now self.taint(c.line, "do_execsql_test with odd arguments")
+      return
+    ready = now self.caseState(kind)
+    if not ready: return
+    nw = args.get(0)
+    sw = args.get(1)
+    if nw is null or sw is null: return
+    sql = literalSql(sw, self.env)
+    if sql is null:
+      now self.count(f'${kind}\tskipped: SQL not literal')
+      now self.taintBy(c)
+      return
+    p = effects.parameter(sql)
+    if p != "":
+      now self.count(f'${kind}\tskipped: SQL binds a Tcl variable')
+      now self.bound(sql, p, c.line)
+      return
+    rw = args.get(2)
+    let expected = ""
+    if rw is tcl.Word:
+      rv = literalSql(rw, self.env)
+      if rv is null:
+        now self.count(f'${kind}\tskipped: result not literal')
+        now self.step("sql", c.line, needs, sql)
+        return
+      elems = tcl.parseList(rv)
+      if elems is tcl.TclError:
+        now self.count(f'${kind}\tskipped: result not a list')
+        now self.step("sql", c.line, needs, sql)
+        return
+      now expected = tcl.listString(elems)
+    if isPattern(expected):
+      now self.count(f'${kind}\tskipped: result is a pattern')
+      now self.step("sql", c.line, needs, sql)
+      return
+    now self.caseRec(
+      kind
+      c.line
+      needsText(needs)
+      testName(self.st, nw)
+      "execsql"
+      sql
+      expected
+    )
+
+  fn doCatchsql(mut self, c: tcl.Command, needs: List<str>):
+    kind = "do_catchsql_test"
+    if c.words.length() != 4:
+      now self.count(f'${kind}\tskipped: wrong number of arguments')
+      now self.taint(c.line, "do_catchsql_test with odd arguments")
+      return
+    ready = now self.caseState(kind)
+    if not ready: return
+    nw = c.words.get(1)
+    sql = literalSql(c.words.get(2), self.env)
+    rw = c.words.get(3)
+    if nw is null or rw is null: return
+    if sql is null:
+      now self.count(f'${kind}\tskipped: SQL not literal')
+      now self.taintBy(c)
+      return
+    p = effects.parameter(sql)
+    if p != "":
+      now self.count(f'${kind}\tskipped: SQL binds a Tcl variable')
+      now self.bound(sql, p, c.line)
+      return
+    rv = literalSql(rw, self.env)
+    if rv is null:
+      now self.count(f'${kind}\tskipped: result not literal')
+      now self.step("try", c.line, needs, sql)
+      return
+    if isPattern(rv):
+      now self.count(f'${kind}\tskipped: result is a pattern')
+      now self.step("try", c.line, needs, sql)
+      return
+    now self.caseRec(kind, c.line, needsText(needs), testName(self.st, nw), "catchsql", sql, rv)
+
+  fn doTest(mut self, c: tcl.Command, needs: List<str>):
+    kind = "do_test"
+    if c.words.length() != 4:
+      now self.count(f'${kind}\tskipped: wrong number of arguments')
+      now self.nested(c, "in Tcl logic")
+      now self.taint(c.line, "do_test with odd arguments")
+      return
+    nw = c.words.get(1)
+    bw = c.words.get(2)
+    rw = c.words.get(3)
+    if nw is null or bw is null or rw is null: return
+    if not bw.literal:
+      now self.count(f'${kind}\tskipped: body is Tcl')
+      now self.taintBy(c)
+      return
+    body = scriptOf(bw)
+    if body is tcl.TclError:
+      now self.count(f'${kind}\tskipped: body is Tcl')
+      now self.taintBy(c)
+      return
+    // Every command must be a SQL step on db, a close or a reopen; the last
+    // must be a SQL step, whose result is the case's.
+    let ok = body.length() > 0
+    let i = 0
+    while i < body.length() and ok:
+      b = body.get(i)
+      now i = i.add(1, saturate)
+      if b is null: continue
+      s = sqlStep(b, self.env)
+      if s is null and not isDbClose(b) and not isReopen(b): now ok = false
+    last = body.get(body.length().sub(1, saturate))
+    if last is null or sqlStep(last, self.env) is null: now ok = false
+    if not ok:
+      now self.count(f'${kind}\tskipped: body is Tcl')
+      now self.nested(c, "in Tcl logic")
+      now self.taintBy(c)
+      return
+    // `db` may be closed here: a body can open it before its SQL
+    // (`sqlite3 db test.db`), and each step below checks it.
+    ready = now self.known(kind)
+    if not ready: return
+    let k = 0
+    while k < body.length().sub(1, saturate):
+      b = body.get(k)
+      now k = k.add(1, saturate)
+      if b is null: continue
+      s = sqlStep(b, self.env)
+      if s is SqlStep:
+        if not self.st.open:
+          now self.count(f'${kind}\tskipped: db is closed')
+          now self.taint(c.line, "SQL on a closed db")
+          return
+        now self.sqlSetup(s, b.line, needs)
+      elif isDbClose(b):
+        now self.st.open = false
+      elif isReopen(b):
+        now self.reopen(b.line)
+    if last is null: return
+    s = sqlStep(last, self.env)
+    if s is null: return
+    if not self.st.open:
+      now self.count(f'${kind}\tskipped: db is closed')
+      now self.taint(c.line, "SQL on a closed db")
+      return
+    // A setup step above may have made the state unknown, with SQL that
+    // uses a Tcl function (tkt3718-1.2) or binds a Tcl variable: then the
+    // case is not extracted.
+    still = now self.caseState(kind)
+    if not still: return
+    if s.binds != "":
+      now self.count(f'${kind}\tskipped: SQL binds a Tcl variable')
+      now self.bound(s.sql, s.binds, last.line)
+      return
+    rv = literalSql(rw, self.env)
+    if rv is null:
+      now self.count(f'${kind}\tskipped: result not literal')
+      now self.step(stepKind(s.mode), last.line, needs, s.sql)
+      return
+    if isPattern(rv):
+      now self.count(f'${kind}\tskipped: result is a pattern')
+      now self.step(stepKind(s.mode), last.line, needs, s.sql)
+      return
+    now self.caseRec(kind, c.line, needsText(needs), testName(self.st, nw), s.mode, s.sql, rv)
+
+  // An `if` whose every branch only ends the file is assumed not taken:
+  // tester.tcl's plain run has no permutation, and these guard unusual
+  // builds (`if {[permutation]=="mmap"} {finish_test; return}`).
+  fn onlyReturns(self, c: tcl.Command) -> bool:
+    let i = 2
+    let bodies = 0
+    while i < c.words.length():
+      w = c.words.get(i)
+      now i = i.add(1, saturate)
+      if w is null: continue
+      if w.literal and (w.value == "else" or w.value == "elseif" or w.value == "then"): continue
+      if not w.braced: return false
+      sub = scriptOf(w)
+      if sub is tcl.TclError: return false
+      now bodies = bodies.add(1, saturate)
+      for s in sub:
+        n = nameOf(s)
+        if n != "finish_test" and n != "return" and n != "puts": return false
+    bodies > 0
+
+  // The walk is split into small methods: one long `elif` chain made the
+  // compiler take two minutes over this file.
+  fn walk(mut self, cmds: List<tcl.Command>, needs_in: List<str>):
+    let needs = needs_in
+    for c in cmds:
+      now needs = now self.command(c, needs)
+
+  // One command at the level the walk is on. Returns the needs of the
+  // commands after it, which an `ifcapable ... {return}` adds to.
+  fn command(mut self, c: tcl.Command, needs: List<str>) -> List<str>:
+    name = nameOf(c)
+    // Under a taint, a command may write any file, unrecorded; deleting,
+    // closing, reopening and resetting write none.
+    if (
+      self.st.taint != ""
+      and self.clean.length() > 0
+      and not (
+        name == "forcedelete"
+        or name == "delete_file"
+        or name == "reset_db"
+        or name == "do_not_use_codec"
+      )
+      and not (isDbClose(c) or isReopen(c) or isMemoryOpen(c))
+    ):
+      now self.clean = []
+    if self.st.stopped:
+      if isCase(name): now self.count(f'${name}\tskipped: after return')
+      now self.nested(c, "after return")
+      return needs
+    if name == "do_execsql_test":
+      now self.doExecsql(c, needs)
+      return needs
+    if name == "do_catchsql_test":
+      now self.doCatchsql(c, needs)
+      return needs
+    if name == "do_test":
+      now self.doTest(c, needs)
+      return needs
+    if name == "ifcapable":
+      r = now self.ifcapable(c, needs)
+      return r
+    done = now self.connection(c, name, needs)
+    if done: return needs
+    done2 = now self.setting(c, name, needs)
+    if done2: return needs
+    now self.other(c, name)
+    needs
+
+  fn ifcapable(mut self, c: tcl.Command, needs_in: List<str>) -> List<str>:
+    let needs = needs_in
+    cw = c.words.get(1)
+    bw = c.words.get(2)
+    if cw is null or bw is null or not cw.literal or not bw.braced:
+      now self.nested(c, "in Tcl logic")
+      now self.taint(c.line, "ifcapable not literal")
+      return needs
+    body = scriptOf(bw)
+    if body is tcl.TclError:
+      now self.nested(c, "in Tcl logic")
+      now self.taint(c.line, "ifcapable body does not parse")
+      return needs
+    // A variable set inside a body has that value only under the body's
+    // condition: the cases in the body may use it, and it is forgotten when
+    // the body ends (securedel-1.0's DEFAULT_SECDEL, set by capability).
+    mark = self.cond_sets.length()
+    now self.conditional = self.conditional.add(1, saturate)
+    now self.walk(body, needsWith(needs, cw.value))
+    now self.forgetSince(mark)
+    if self.st.stopped:
+      now self.st.stopped = false
+      now needs = needsWith(needs, negate(cw.value))
+    ew = c.words.get(3)
+    xw = c.words.get(4)
+    if ew is tcl.Word and xw is tcl.Word and ew.literal and ew.value == "else" and xw.braced:
+      eb = scriptOf(xw)
+      if eb is List<tcl.Command>:
+        now self.walk(eb, needsWith(needs, negate(cw.value)))
+        now self.forgetSince(mark)
+        if self.st.stopped:
+          now self.st.stopped = false
+          now needs = needsWith(needs, cw.value)
+    now self.conditional = self.conditional.sub(1, saturate)
+    needs
+
+  // Forgets the variables set inside `ifcapable` bodies since `mark`.
+  fn forgetSince(mut self, mark: int):
+    mut names = self.cond_sets
+    now self.cond_sets = []
+    for n in names.slice(mark.max(0).min(names.length()), names.length()) ?: []:
+      now self.setVar(n, null)
+    now self.cond_sets = names.slice(0, mark.max(0).min(names.length())) ?: []
+
+  // Commands that run SQL at the top level, or open, close or delete the
+  // database. True if `c` was one.
+  fn connection(mut self, c: tcl.Command, name: str, needs: List<str>) -> bool:
+    if name == "reset_db" or name == "do_not_use_codec":
+      now self.reset(c.line)
+      return true
+    if name == "return":
+      now self.st.stopped = true
+      return true
+    s = sqlStep(c, self.env)
+    if s is SqlStep:
+      if self.st.taint == "":
+        if not self.st.open:
+          now self.taint(c.line, "SQL on a closed db")
+        else:
+          now self.sqlSetup(s, c.line, needs)
+      return true
+    if (
+      isDbClose(c)
+      or (name == "catch" and c.words.length() == 2 and literalAt(c, 1).trim() == "db close")
+    ):
+      now self.st.open = false
+      return true
+    if isReopen(c):
+      now self.reopen(c.line)
+      return true
+    if isMemoryOpen(c):
+      now self.openOther(c.line, literalAt(c, 2))
+      return true
+    if name == "forcedelete" or name == "delete_file":
+      now self.forcedelete(c)
+      return true
+    false
+
+  // Deleting test.db while `db` is closed, or open on another database,
+  // makes the next `sqlite3 db test.db` a reset. Any other file it deletes
+  // gets a `delete` record (pragma4-4.2.1 deletes test.db2), and is clean
+  // from then on. Under a taint too: the delete runs whatever came before
+  // (e_resolve.test deletes file.db, then reopens test.db).
+  fn forcedelete(mut self, c: tcl.Command):
+    let touches_db = false
+    let dynamic = false
+    mut others: List<str> = []
+    for w in c.words.slice(1, c.words.length()) ?: []:
+      if not w.literal:
+        now dynamic = true
+      elif w.value == "test.db" or w.value == "./test.db":
+        now touches_db = true
+      elif not plainName(w.value):
+        now self.taint(c.line, "forcedelete of a name that is not plain")
+        return
+      elif not others.contains(w.value):
+        now others.push(w.value)
+    if dynamic or (touches_db and self.st.open and not self.st.memory):
+      now self.taint(c.line, "forcedelete while db is open, or of a dynamic name")
+      return
+    if touches_db:
+      now self.st.deleted = true
+      now self.st.test_dirty = false
+    mut clean = self.clean
+    now self.clean = []
+    for n in others:
+      now self.emit(["delete", c.line.text(), n])
+      if not clean.contains(n): now clean.push(n)
+    now self.clean = clean
+
+  // Commands that set something on the connection that the runner can
+  // set too, and `integrity_check`. True if `c` was one.
+  fn setting(mut self, c: tcl.Command, name: str, needs: List<str>) -> bool:
+    w1 = literalAt(c, 1)
+    if (
+      name == "db"
+      and (w1 == "nullvalue" or w1 == "null")
+      and c.words.length() == 3
+      and literalWord(c, 2)
+    ):
+      if self.st.taint == "": now self.emit(["nullvalue", c.line.text(), literalAt(c, 2)])
+      return true
+    if (
+      name == "db"
+      and (w1 == "func" or w1 == "function" or w1 == "collate")
+      and literalAt(c, 2) != ""
+    ):
+      // Cases that use it are skipped (`skipped: uses a Tcl function or
+      // collation`); the rest of the file still runs.
+      now self.addTclName(literalAt(c, 2), c.line)
+      return true
+    if name == "load_static_extension" and w1 == "db" and c.words.length() >= 3:
+      now self.load(c)
+      return true
+    if (
+      name == "sqlite3_db_config"
+      and c.words.length() == 4
+      and w1 == "db"
+      and literalAt(c, 2) != ""
+      and literalAt(c, 3) != ""
+      and not literalAt(c, 2).contains("RESET_DB")
+    ):
+      op = literalAt(c, 2)
+      short = if op.startsWith("SQLITE_DBCONFIG_"): op.slice(16, op.length()) ?: op else: op
+      if self.st.taint == "": now self.emit(["config", c.line.text(), short, literalAt(c, 3)])
+      return true
+    if (
+      name == "optimization_control"
+      and c.words.length() == 4
+      and w1 == "db"
+      and literalAt(c, 2) != ""
+      and literalAt(c, 3) != ""
+    ):
+      if self.st.taint == "":
+        now self.emit(["optimization", c.line.text(), literalAt(c, 2), literalAt(c, 3)])
+      return true
+    if name == "integrity_check" and c.words.length() == 2:
+      nw = c.words.get(1)
+      if nw is tcl.Word:
+        ready = now self.caseState("integrity_check")
+        if ready:
+          now self.caseRec(
+            "integrity_check"
+            c.line
+            needsText(needsWith(needs, "integrityck"))
+            testName(self.st, nw)
+            "execsql"
+            "PRAGMA integrity_check"
+            "ok"
+          )
+      return true
+    if name == "set":
+      now self.set(c)
+      return true
+    false
+
+  fn load(mut self, c: tcl.Command):
+    let all_literal = true
+    for w in c.words.slice(2, c.words.length()) ?: []:
+      if not w.literal: now all_literal = false
+    if not all_literal:
+      now self.taint(c.line, "load_static_extension of a dynamic name")
+      return
+    if self.st.taint != "": return
+    for w in c.words.slice(2, c.words.length()) ?: []:
+      now self.emit(["load", c.line.text(), w.value])
+
+  fn set(mut self, c: tcl.Command):
+    vw = c.words.get(1)
+    xw = c.words.get(2)
+    if (
+      vw is tcl.Word
+      and vw.literal
+      and (vw.value == "testprefix" or vw.value == "::testprefix")
+      and xw is tcl.Word
+    ):
+      now self.st.prefix = if xw.literal: xw.value else: xw.raw
+      now self.st.has_prefix = true
+    if vw is tcl.Word and vw.literal and c.words.length() == 3 and xw is tcl.Word:
+      now self.linked(vw.value, xw)
+      now self.setVar(vw.value, if xw.literal: xw.value else: null)
+      // Inside an `ifcapable` body the value holds only until the body
+      // ends (ifcapable).
+      if self.conditional > 0:
+        mut l = self.cond_sets
+        now self.cond_sets = []
+        now l.push(vw.value)
+        now self.cond_sets = l
+    now self.taintByEffect(c)
+
+  // Anything else: Tcl logic, whose cases are counted, not extracted. It
+  // makes the state unknown unless the effects check finds it changes
+  // nothing.
+  fn other(mut self, c: tcl.Command, name: str):
+    if name == "proc":
+      now self.nested(c, "in a proc")
+      return
+    if name == "if" and self.onlyReturns(c):
+      now self.count("if\tassumed not taken (only finish_test and return)")
+      // Its conditions still run. One that only loads a static extension,
+      // and is false when that works, is a load (decimal.test); any other
+      // change makes the state unknown (dbdata.test's load_extension()).
+      ld = conditionLoad(c)
+      if ld is tcl.Command:
+        now self.load(ld)
+        return
+      e = effects.conditionEffect(c, self.procs, effects.Env(vars: self.env, calls: []))
+      if e != "": now self.taint(c.line, e)
+      return
+    if name == "if" and literalAt(c, 1) == "0":
+      now self.nested(c, "dead code (if 0)")
+      return
+    now self.nested(c, "in Tcl logic")
+    now self.taintBy(c)
+
+  // A setup step. One that uses a Tcl function or collation cannot run on
+  // the engine, so the state after it is unknown.
+  fn step(mut self, kind: str, line: int, needs: List<str>, sql: str):
+    if self.st.taint != "": return
+    m = effects.mentions(sql, self.tcl_names)
+    if m != "":
+      now self.taint(line, f'SQL uses ${m}, a Tcl function or collation')
+      return
+    // SQL that holds an email address is left out; if it could write, the
+    // state is unknown after it.
+    if holdsAddress(sql):
+      if effects.sqlEffect(sql) != "": now self.taint(line, "SQL holds an email address")
+      return
+    d = self.dirtyAttach(sql)
+    if d != "":
+      now self.taint(line, f'SQL attaches ${d}, which Tcl may have changed')
+      return
+    // VACUUM INTO a file that may hold what Tcl wrote is left out. Alone
+    // it changes no connection, and the file stays unknown either way;
+    // beside other SQL, which runs whatever VACUUM INTO gives, the state
+    // is unknown after it.
+    v = self.dirtyVacuumInto(sql)
+    if v != "":
+      if not effects.vacuumAlone(sql):
+        now self.taint(line, f'SQL vacuums into ${v}, which Tcl may have changed')
+      return
+    now self.noteFts(sql)
+    now self.emit([kind, line.text(), needsText(needs), sql])
+
+  fn caseRec(
+    mut self
+    kind: str
+    line: int
+    needs: str
+    name: str
+    mode: str
+    sql: str
+    expected: str
+  ):
+    m = effects.mentions(sql, self.tcl_names)
+    if m != "":
+      now self.count(f'${kind}\tskipped: uses a Tcl function or collation')
+      if effects.sqlEffect(sql) != "":
+        now self.taint(line, f'SQL uses ${m}, a Tcl function or collation')
+      return
+    if holdsAddress(sql) or holdsAddress(expected):
+      now self.count(f'${kind}\tskipped: holds an email address')
+      if effects.sqlEffect(sql) != "": now self.taint(line, "SQL holds an email address")
+      return
+    // Its ATTACH stays on the connection, so the cases after it are not
+    // known either (attach2-2.1).
+    d = self.dirtyAttach(sql)
+    if d != "":
+      now self.count(f'${kind}\tskipped: attaches a file Tcl may have changed')
+      now self.taint(line, f'SQL attaches ${d}, which Tcl may have changed')
+      return
+    v = self.dirtyVacuumInto(sql)
+    if v != "":
+      now self.count(f'${kind}\tskipped: vacuums into a file Tcl may have changed')
+      if not effects.vacuumAlone(sql):
+        now self.taint(line, f'SQL vacuums into ${v}, which Tcl may have changed')
+      return
+    now self.noteFts(sql)
+    now self.count(f'${kind}\textracted')
+    now self.emit(["case", line.text(), needs, name, mode, sql, expected])
+
+  fn addTclName(mut self, name: str, line: int):
+    up = name.upper()
+    mut l = self.tcl_names
+    now self.tcl_names = []
+    now l.push(up)
+    now self.tcl_names = l
+    // An fts4 table made before calls it by name from now on, in SQL that
+    // never names it (fts3comp1-4.1).
+    if self.fts_funcs.contains(up):
+      now self.taint(line, f'an fts4 table calls ${name}, now a Tcl function')
+
+  // After Tcl logic, the top-level variables it may assign are no longer
+  // known, nor any variable at all if it calls a proc that can reach them.
+  fn forgetAssigned(mut self, c: tcl.Command):
+    if self.env.length() == 0: return
+    let text = commandText(c)
+    for w in c.words:
+      p = self.procs.get(if w.literal: w.value else: "")
+      if p is effects.Proc:
+        if p.body.contains("uplevel") or p.body.contains("upvar"):
+          now self.env = Map<str, str>()
+          return
+        now text = text + " " + p.body
+    if text.contains("uplevel") or text.contains("upvar"):
+      now self.env = Map<str, str>()
+      return
+    for n in writtenNames(text, self.env.keys()):
+      now self.setVar(n, null)
+
+  // A saved pending byte or linked variable that Tcl logic may write
+  // (`incr`, an `if` or a do_test body) is saved no longer. A top-level
+  // `set` is handled by setVar and linked. The text read is the command's
+  // own and the body of each proc that one of its words names. A proc
+  // called inside a braced script, or by another proc, is not read, so
+  // its writes are missed. Unlike forgetAssigned, an
+  // `uplevel` or `upvar` forgets nothing by itself: do_test's own
+  // `uplevel` runs the body that is in the command's text.
+  fn forgetSaves(mut self, c: tcl.Command):
+    mut saves = self.pending_saves
+    for k in self.linked_saves.keys():
+      if not saves.contains(k): now saves.push(k)
+    if saves.length() == 0: return
+    let text = commandText(c)
+    for w in c.words:
+      p = self.procs.get(if w.literal: w.value else: "")
+      if p is effects.Proc: now text = text + " " + p.body
+    gone = writtenNames(text, saves)
+    if gone.length() == 0: return
+    mut s: List<str> = []
+    for x in self.pending_saves:
+      if not gone.contains(x): now s.push(x)
+    now self.pending_saves = s
+    mut m = self.linked_saves
+    now self.linked_saves = Map<str, str>()
+    for n in gone:
+      now m.remove(n)
+    now self.linked_saves = m
+
+  fn taintBy(mut self, c: tcl.Command):
+    now self.forgetSaves(c)
+    now self.taintByEffect(c)
+    now self.forgetAssigned(c)
+
+  fn stick(mut self, key: str, why: str):
+    if self.sticky_keys.contains(key): return
+    mut k = self.sticky_keys
+    mut w = self.sticky_why
+    now self.sticky_keys = []
+    now self.sticky_why = []
+    now k.push(key)
+    now w.push(why)
+    now self.sticky_keys = k
+    now self.sticky_why = w
+
+  fn unstick(mut self, key: str):
+    mut k: List<str> = []
+    mut w: List<str> = []
+    let i = 0
+    while i < self.sticky_keys.length():
+      if (self.sticky_keys.get(i) ?: "") != key:
+        now k.push(self.sticky_keys.get(i) ?: "")
+        now w.push(self.sticky_why.get(i) ?: "")
+      now i = i.add(1, saturate)
+    now self.sticky_keys = k
+    now self.sticky_why = w
+
+  // Process-wide changes that reset_db keeps (stickyEvents): a VFS made
+  // the default until it is deleted (sort5-1.0), a fault callback until
+  // it is removed (walrestart-1.2), a moved pending byte until it is back.
+  fn noteSticky(mut self, c: tcl.Command):
+    text = commandText(c)
+    let look = (
+      text.contains("testvfs")
+      or text.contains("sqlite3_test_control_")
+      or (self.sticky_keys.length() > 0 and text.contains("delete"))
+    )
+    for p in self.sticky_procs:
+      if not look and text.contains(p): now look = true
+    if not look: return
+    mut ev: List<str> = []
+    stickyEvents(c, self.procs, self.sticky_procs, 0, mut ev)
+    for e in ev:
+      v = e.slice(1, e.length()) ?: "?"
+      if e.startsWith("="):
+        // The value saved is the byte before this command moves it.
+        mut s: List<str> = []
+        for x in self.pending_saves:
+          if x != v: now s.push(x)
+        if not self.sticky_keys.contains(pendingKey()): now s.push(v)
+        now self.pending_saves = s
+      elif e.startsWith("~"):
+        if self.pending_saves.contains(v):
+          now self.unstick(pendingKey())
+        else:
+          now self.stick(pendingKey(), stickyWhy(pendingKey()))
+      elif e.startsWith("+"):
+        now self.stick(v, stickyWhy(v))
+      else:
+        now self.unstick(v)
+
+  // A C-linked variable (`set sqlite_fts3_enable_parentheses 1`) keeps its
+  // value through reset_db. Setting it to 0, or back to a value saved
+  // while it was as a file starts it, ends that (fts3corrupt4.test's
+  // `set saved $sqlite_fts3_enable_parentheses`, then `set ... $saved`).
+  fn linked(mut self, name: str, xw: tcl.Word):
+    n = unscoped(name)
+    from = if xw.raw.startsWith("$"): unscoped(xw.raw.slice(1, xw.raw.length()) ?: "") else: ""
+    if effects.isLinkedSetting(n):
+      saved = self.linked_saves.get(from)
+      if (xw.literal and xw.value == "0") or (saved is str and saved == n):
+        now self.unstick(n)
+      else:
+        now self.stick(n, f'set ${n}, which reset_db keeps')
+      return
+    mut m = self.linked_saves
+    now self.linked_saves = Map<str, str>()
+    if effects.isLinkedSetting(from) and not self.sticky_keys.contains(from):
+      now m[n] = from
+    else:
+      now m.remove(n)
+    now self.linked_saves = m
+
+  fn taintByEffect(mut self, c: tcl.Command):
+    e = effects.effectOf(c, self.procs, effects.Env(vars: self.env, calls: []))
+    if e != "": now self.taint(c.line, e)
+    now self.noteSticky(c)
+
+  fn setVar(mut self, name: str, value: str | null):
+    n = if name.startsWith("::"): name.slice(2, name.length()) ?: name else: name
+    mut m = self.env
+    now self.env = Map<str, str>()
+    if value is str: now m[n] = value else: now m.remove(n)
+    now self.env = m
+    // A saved pending byte is saved no longer (noteSticky saves it again
+    // when this `set` is the save).
+    if self.pending_saves.contains(n):
+      mut s: List<str> = []
+      for x in self.pending_saves:
+        if x != n: now s.push(x)
+      now self.pending_saves = s
+
+// The cases of one test file. `procs` holds the procs of the helper files
+// (tester.tcl and the rest of test/*.tcl); the file's own are added to them.
+pub fn extractFile(
+  path: str
+  text: str
+  procs: Map<str, effects.Proc>
+) -> FileResult | tcl.TclError:
+  cmds = tcl.parseScript(text, 1)
+  if cmds is tcl.TclError: return cmds
+  mut all = procs
+  effects.collectProcs(cmds, mut all)
+  mut sticky_procs: List<str> = []
+  for k in all.keys().sorted():
+    p = all.get(k)
+    if (
+      p is effects.Proc
+      and (p.body.contains("testvfs") or p.body.contains("sqlite3_test_control_"))
+    ):
+      now sticky_procs.push(k)
+  // So does a proc whose body names one of those: an `outer_vfs` that
+  // calls an `inner_vfs` that runs `testvfs tv -default 1`. A name found
+  // inside a longer word only makes stickyEvents read one proc more.
+  let fresh = sticky_procs
+  while fresh.length() > 0:
+    mut next: List<str> = []
+    for k in all.keys().sorted():
+      if sticky_procs.contains(k): continue
+      p = all.get(k)
+      if p is effects.Proc:
+        for s in fresh:
+          if p.body.contains(s):
+            now next.push(k)
+            break
+    for k in next:
+      now sticky_procs.push(k)
+    now fresh = next
+  mut w = Walker(
+    st: Scope(
+      taint: ""
+      prefix: ""
+      has_prefix: false
+      stopped: false
+      open: true
+      deleted: false
+      memory: false
+      test_dirty: false
+      aux_dirty: false
+    )
+    records: []
+    counts: Map<str, int>()
+    procs: all
+    env: Map<str, str>()
+    tcl_names: []
+    conditional: 0
+    cond_sets: []
+    clean: []
+    fts_funcs: []
+    sticky_keys: []
+    sticky_why: []
+    linked_saves: Map<str, str>()
+    pending_saves: []
+    sticky_procs: sticky_procs
+  )
+  now w.emit(["file", path])
+  now w.walk(cmds, [])
+  FileResult(records: w.records, counts: w.counts)
+
+// A line of the counts: `prefix`, then a count's key as two fields,
+// command and outcome, then `n`, written as a data-file record (tsv/). An
+// outcome can hold a tab or a newline, since a taint reason may quote Tcl.
+pub fn countRecord(prefix: List<str>, key: str, n: int) -> str:
+  command = key.split("\t").get(0) ?: key
+  outcome = key.slice(command.length().add(1, saturate).min(key.length()), key.length()) ?: ""
+  mut fields = prefix
+  now fields.push(command)
+  now fields.push(outcome)
+  now fields.push(n.text())
+  tsv.record(fields)
+
+fn literalAt(c: tcl.Command, i: int) -> str:
+  w = c.words.get(i)
+  if w is null: return ""
+  if not w.literal: return ""
+  w.value
+
+// A setup step from catchsql may fail; one from execsql must succeed.
+fn stepKind(mode: str) -> str:
+  if mode == "catchsql": return "try"
+  "sql"
+
+fn literalWord(c: tcl.Command, i: int) -> bool:
+  w = c.words.get(i)
+  if w is null: return false
+  w.literal
+
+// `sqlite3 db :memory:` or `sqlite3 db ""`: a new, empty database.
+fn isMemoryOpen(c: tcl.Command) -> bool:
+  if nameOf(c) != "sqlite3" or c.words.length() != 3 or literalAt(c, 1) != "db": return false
+  literalWord(c, 2) and (literalAt(c, 2) == ":memory:" or literalAt(c, 2) == "")
+
+fn isNameByte(c: int) -> bool:
+  (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
+
+// The names in `text` that appear as a whole word not read through `$`:
+// each one may be assigned (`set x`, `foreach x`, `catch {...} x`, `global x`).
+fn writtenNames(text: str, names: List<str>) -> List<str>:
+  b = text.bytes()
+  n = b.length()
+  mut out: List<str> = []
+  let i = 0
+  while i < n:
+    c = int(b.get(i) ?: uint8(0))
+    if not isNameByte(c):
+      now i = i.add(1, saturate)
+      continue
+    let j = i
+    while j < n and isNameByte(int(b.get(j) ?: uint8(0))):
+      now j = j.add(1, saturate)
+    word = text.slice(i, j) ?: ""
+    prev = if i > 0: int(b.get(i.sub(1, saturate)) ?: uint8(0)) else: 0
+    prev2 = if i > 1: int(b.get(i.sub(2, saturate)) ?: uint8(0)) else: 0
+    read = (
+      prev == 36
+      or (prev == 123 and prev2 == 36)
+      or (prev == 58 and prev2 == 58 and i > 2 and int(b.get(i.sub(3, saturate)) ?: uint8(0)) == 36)
+    )
+    if not read and names.contains(word) and not out.contains(word): now out.push(word)
+    now i = j
+  out
+
+fn commandText(c: tcl.Command) -> str:
+  let s = ""
+  for w in c.words:
+    now s = s + " " + (if w.braced: w.value else: w.raw)
+  s
+
+// A variable's name without a leading `::`.
+fn unscoped(name: str) -> str:
+  if name.startsWith("::"): return name.slice(2, name.length()) ?: name
+  name
+
+// The keys of the process-wide changes stickyEvents finds, beside VFS
+// names.
+fn faultKey() -> str:
+  "(fault callback)"
+
+fn pendingKey() -> str:
+  "(pending byte)"
+
+// A chain of sticky procs deeper than stickyEvents follows: what the procs
+// past the cap change is not known, and nothing ends it.
+fn deepKey() -> str:
+  "(deep proc chain)"
+
+fn stickyWhy(key: str) -> str:
+  if key == faultKey(): return "sqlite3_test_control_fault_install, which reset_db keeps"
+  if key == pendingKey(): return "sqlite3_test_control_pending_byte, which reset_db keeps"
+  if key == deepKey():
+    return "a chain of more than four procs, which may make a change reset_db keeps"
+  f'testvfs ${key} -default, which reset_db keeps'
+
+// The process-wide changes a command makes, in order, at any depth and in
+// the procs it calls that make one: `+key` when one starts, `-key` when it
+// ends. A VFS's key is its name, `?` if that is not literal: `+tv` for
+// `testvfs tv -default 1`, `-tv` for `tv delete`. A fault callback starts
+// with `sqlite3_test_control_fault_install proc` and ends with the command
+// alone. The pending byte moves with `sqlite3_test_control_pending_byte
+// V`, and is back with tester.tcl's 0x0010000. At the top level, `=x`
+// is `set x [sqlite3_test_control_pending_byte V]`, which saves the byte
+// before V, and `~x` sets the byte to `$x`; noteSticky knows whether x
+// holds the starting byte. `$sqlite_pending_byte` is the byte as it is,
+// so setting it changes nothing. A proc the command defines is not run,
+// so is not read.
+fn stickyEvents(
+  c: tcl.Command
+  procs: Map<str, effects.Proc>
+  sticky_procs: List<str>
+  depth: int
+  mut out: List<str>
+):
+  n = nameOf(c)
+  if n == "proc": return
+  if n == "testvfs":
+    v = if literalWord(c, 1): literalAt(c, 1) else: "?"
+    let i = 2
+    while i < c.words.length():
+      if literalAt(c, i) == "-default":
+        d = literalAt(c, i.add(1, saturate))
+        if not (d == "0" or d == "false" or d == "no" or d == "off"): now out.push(f'+${v}')
+      now i = i.add(1, saturate)
+  elif c.words.length() == 2 and literalAt(c, 1) == "delete":
+    now out.push(if literalWord(c, 0): f'-${n}' else: "-?")
+  elif n == "sqlite3_test_control_fault_install":
+    now out.push((if c.words.length() > 1: "+" else: "-") + faultKey())
+  elif n == "sqlite3_test_control_pending_byte" and c.words.length() == 2:
+    vw = c.words.get(1)
+    v = literalAt(c, 1)
+    raw = if vw is tcl.Word: vw.raw else: ""
+    if raw == "$sqlite_pending_byte" or raw == "$::sqlite_pending_byte":
+      pass
+    elif raw.startsWith("$") and depth == 0:
+      now out.push("~" + unscoped(raw.slice(1, raw.length()) ?: ""))
+    elif v == "0x0010000" or v == "0x10000" or v == "65536":
+      now out.push("-" + pendingKey())
+    else:
+      now out.push("+" + pendingKey())
+  elif n == "set" and c.words.length() == 3 and depth == 0:
+    vw = c.words.get(2)
+    if vw is tcl.Word and vw.raw.startsWith("[sqlite3_test_control_pending_byte "):
+      now out.push("=" + unscoped(literalAt(c, 1)))
+  if depth >= 4 and sticky_procs.contains(n):
+    now out.push("+" + deepKey())
+  elif sticky_procs.contains(n):
+    p = procs.get(n)
+    if p is effects.Proc:
+      body = tcl.parseScript(p.body, p.line)
+      if body is List<tcl.Command>:
+        for s in body:
+          stickyEvents(s, procs, sticky_procs, depth.add(1, saturate), mut out)
+  let i = 1
+  while i < c.words.length():
+    w = c.words.get(i)
+    now i = i.add(1, saturate)
+    if w is null: continue
+    if w.literal and not w.braced: continue
+    for src in (if w.braced: [w.raw] else: tcl.substitutions(w.raw)):
+      sub = tcl.parseScript(src, w.line)
+      if sub is List<tcl.Command>:
+        for s in sub:
+          stickyEvents(s, procs, sticky_procs, depth, mut out)
+
+// The load in `if {[catch {load_static_extension db X} error]} {...}`: the
+// condition's only command, or null for any other condition.
+fn conditionLoad(c: tcl.Command) -> tcl.Command | null:
+  cw = c.words.get(1)
+  if cw is null or not cw.braced or c.words.length() != 3: return null
+  t = cw.value.trim()
+  if not (t.startsWith("[") and t.endsWith("]")): return null
+  subs = tcl.substitutions(t)
+  if subs.length() != 1: return null
+  outer = tcl.parseScript(subs.get(0) ?: "", cw.line)
+  if outer is tcl.TclError: return null
+  if outer.length() != 1: return null
+  k = outer.get(0)
+  if k is null or nameOf(k) != "catch" or k.words.length() < 2 or k.words.length() > 3: return null
+  bw = k.words.get(1)
+  if bw is null or not bw.braced: return null
+  inner = scriptOf(bw)
+  if inner is tcl.TclError: return null
+  if inner.length() != 1: return null
+  ld = inner.get(0)
+  if ld is null or nameOf(ld) != "load_static_extension" or literalAt(ld, 1) != "db": return null
+  if ld.words.length() < 3: return null
+  ld

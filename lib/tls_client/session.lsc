@@ -1,0 +1,383 @@
+// The connection after the handshake, with no I/O (docs/l8-tls.md, part
+// 4): `Receiving` reads the server's records, and `Sending` seals the
+// client's. stream.lsc keeps each in a channel of its own and does the
+// I/O.
+//
+// 1. Application data is given as it opens.
+// 2. A NewSessionTicket is checked (RFC 8446, section 4.6.1) and dropped:
+//    there is no resumption.
+// 3. A KeyUpdate (RFC 8446, section 4.6.3) changes the server's key at
+//    once; when it asks for one back, the client owes a KeyUpdate, which
+//    stream.lsc sends before anything else under the client's key.
+// 4. What carries no application data is bounded. An empty
+//    application_data record, a user_canceled alert, a NewSessionTicket,
+//    a KeyUpdate, and a handshake record that ends no message each count
+//    one; the 33rd in a row is unexpected_message (10), and only
+//    application data starts the count again. Go's crypto/tls bounds
+//    the same things (maxUselessRecords, 16, which counts post-handshake
+//    messages too), and BoringSSL its empty records and KeyUpdates at 32.
+// 5. A key protects at most `limit` records, 2^24 (docs/l8-tls.md, part
+//    3, item 7). The client sends a KeyUpdate before its own count gets
+//    there. When the server's count gets there, the client asks the
+//    server for a KeyUpdate, which the server must send before its next
+//    application data (RFC 8446, section 4.6.3); past a quarter more
+//    records under the same key it is unexpected_message (10).
+// 6. close_notify ends the data, and nothing after it is read (RFC 8446,
+//    section 6.1); user_canceled is let pass, as item 4 counts it; any
+//    other alert ends the connection.
+// 7. Any other handshake message, a change_cipher_spec record, or a
+//    record of another type inside a message split across records is
+//    unexpected_message.
+// 8. No byte is copied over and over: `input` and `plain` are read from
+//    an offset, and the bytes left are moved to the front once per read
+//    of the Stream and once per record; a record's handshake messages are
+//    read from an offset too.
+
+import tls.{TlsError}
+
+// The read half.
+struct Receiving:
+  mut read: Protection
+  // Bytes from the server; those before `input_at` are taken, and the
+  // rest are not a whole record yet.
+  mut input: Bytes
+  mut input_at: int in 0..16777216
+  // Handshake bytes that are not a whole message yet.
+  mut pending: Bytes
+  // Application data; what comes before `plain_at` has been given to the
+  // caller.
+  mut plain: Bytes
+  mut plain_at: int in 0..16777216
+  // The server's close_notify came.
+  mut ended: bool
+  // The connection failed: every later read gives this.
+  mut failure: IoError | null
+  // The records and messages in a row that carry no application data
+  // (item 4).
+  mut idle: int in 0..64
+  // The client asked for a KeyUpdate under the server's current key.
+  mut asked: bool
+  // The KeyUpdate the client owes: 0 none, 1 one that asks for none back,
+  // 2 one that asks the server for a KeyUpdate.
+  mut owe: int in 0..2
+  // A KeyUpdate of the server's keys went into the connection's `Keys`
+  // (stream.lsc, keys.lsc's `dropRetired`).
+  mut updated: bool = false
+
+// The write half.
+struct Sending:
+  mut write: Protection
+  // close_notify went out.
+  mut closed: bool
+  // The connection failed: every later write gives this.
+  mut failure: IoError | null
+  // A KeyUpdate of the client's keys went into the connection's `Keys`
+  // (stream.lsc, keys.lsc's `dropRetired`).
+  mut updated: bool = false
+
+fn receiving(read: Protection, input: Bytes) -> Receiving:
+  Receiving(
+    read: read
+    input: input
+    input_at: 0
+    pending: Bytes.withCapacity(0)
+    plain: Bytes.withCapacity(0)
+    plain_at: 0
+    ended: false
+    failure: null
+    idle: 0
+    asked: false
+    owe: 0
+  )
+
+fn sending(write: Protection) -> Sending:
+  Sending(write: write, closed: false, failure: null)
+
+// The most records under the server's key once the client has asked for
+// a KeyUpdate: a quarter more than the limit, below the 2^24.5 records of
+// RFC 8446 section 5.5.
+fn readLimit(limit: int in 2..16777216) -> int:
+  limit + limit / 4
+
+// Takes `chunk`, the next bytes from the server: the bytes of `input` not
+// yet taken move to the front, and `chunk` goes after them.
+fn received(mut rx: Receiving, chunk: Bytes):
+  // The field is cleared first, so that the local is the buffer's only
+  // holder and the append does not copy it (docs/l1-json.md, item 7).
+  let mut input = rx.input
+  now rx.input = Bytes.withCapacity(0)
+  at = rx.input_at
+  if at > 0:
+    now input = input.slice(at, input.length()) ?: Bytes.withCapacity(0)
+    now rx.input_at = 0
+  now input.append(chunk)
+  now rx.input = input
+
+// At most `max` bytes, 1 or more, of the application data not yet given
+// to the caller, or null when there is none.
+fn takePlain(mut rx: Receiving, max: int) -> Bytes | null:
+  plain = rx.plain
+  at = rx.plain_at
+  if plain.length() <= at: return null
+  end = at + plain.length().sub(at, saturate).min(max.max(1))
+  if end < plain.length():
+    now rx.plain_at = end.min(16777216).max(0)
+    return plain.slice(at, end) ?: Bytes.withCapacity(0)
+  now rx.plain = Bytes.withCapacity(0)
+  now rx.plain_at = 0
+  if at == 0: return plain
+  plain.slice(at, end) ?: Bytes.withCapacity(0)
+
+// Counts one record or message that carries no application data, `what`
+// (item 4): the 33rd in a row is unexpected_message.
+fn spendIdle(mut rx: Receiving, what: str) -> null | TlsError:
+  idle = rx.idle
+  if idle >= maxIdleRecords():
+    return TlsError(
+      alert: alertUnexpectedMessage()
+      message: (
+        "the server sent "
+        + (maxIdleRecords() + 1).text()
+        + " records and messages in a row with no application data, the last "
+        + what
+      )
+    )
+  now rx.idle = idle + 1
+  null
+
+// Takes the next whole record of `rx.input`, if there is one, and says
+// whether there was. The caller sends what `rx.owe` says after each.
+fn advance(mut rx: Receiving) -> bool | TlsError | ServerAlert:
+  start = rx.input_at
+  found = recordAt(rx.input, start, true)!
+  if found is null: return false
+  next = (start + 5 + found.fragment.length()).min(16777216)
+  if next >= rx.input.length():
+    now rx.input = Bytes.withCapacity(0)
+    now rx.input_at = 0
+  else:
+    now rx.input_at = next
+  if found.kind == contentChangeCipherSpec():
+    return TlsError(
+      alert: alertUnexpectedMessage()
+      message: "the server sent a change_cipher_spec record after the handshake"
+    )
+  opened = openRecord(rx.read, found)!
+  now rx.read = counted(rx.read)
+  read = rx.read
+  if read.seq > readLimit(read.limit):
+    return TlsError(
+      alert: alertUnexpectedMessage()
+      message: (
+        "the server sent "
+        + read.seq.text()
+        + " records under one key without the KeyUpdate the client asked for"
+      )
+    )
+  if read.seq >= read.limit and not rx.asked:
+    now rx.asked = true
+    now rx.owe = 2
+  kind = opened.kind
+  content = opened.content
+  if rx.pending.length() > 0 and kind != contentHandshake():
+    return TlsError(
+      alert: alertUnexpectedMessage()
+      message: (
+        "the server sent a record of content type "
+        + kind.text()
+        + " inside a handshake message split across records"
+      )
+    )
+  if kind == contentApplicationData():
+    if content.length() == 0:
+      spendIdle(mut rx, "an empty application_data record")!
+      return true
+    now rx.idle = 0
+    if rx.plain.length() <= rx.plain_at:
+      // Nothing is left to give: the record's content is the data.
+      now rx.plain = content
+      now rx.plain_at = 0
+      return true
+    let mut plain = rx.plain
+    now rx.plain = Bytes.withCapacity(0)
+    at = rx.plain_at
+    if at > 0:
+      now plain = plain.slice(at, plain.length()) ?: Bytes.withCapacity(0)
+      now rx.plain_at = 0
+    now plain.append(content)
+    now rx.plain = plain
+    return true
+  if kind == contentAlert():
+    if content.length() == 0: return emptyAlertRecord()
+    if content.length() != 2:
+      return TlsError(
+        alert: alertDecodeError()
+        message: "the server sent an alert record of " + bytesText(content.length()) + ", not 2"
+      )
+    alert = int(content.get(1) ?: uint8(0))
+    if alert == alertCloseNotify():
+      now rx.ended = true
+      return true
+    if alert == alertUserCanceled():
+      spendIdle(mut rx, "a user_canceled alert")!
+      return true
+    return ServerAlert(alert: alert, message: "the server sent the alert " + alertName(alert))
+  if content.length() == 0:
+    return TlsError(
+      alert: alertUnexpectedMessage()
+      message: "the server sent an empty handshake record"
+    )
+  // The record's handshake bytes after those left from the last: each
+  // whole message is read from an offset, and what is left after the
+  // last whole one is kept for the next record.
+  mut pending = rx.pending
+  now rx.pending = Bytes.withCapacity(0)
+  now pending.append(content)
+  let at = 0
+  while pending.length().sub(at, saturate) >= 4:
+    kind_of = int(pending.get(at) ?: uint8(0))
+    length = int(pending.get(at + 1) ?: uint8(0)) * 65536 + int(pending.u16Be(at + 2) ?: uint16(0))
+    if length > maxHandshakeMessage():
+      return TlsError(
+        alert: alertIllegalParameter()
+        message: (
+          "the server's "
+          + messageName(kind_of)
+          + " is "
+          + length.text()
+          + " bytes, over the limit of "
+          + maxHandshakeMessage().text()
+        )
+      )
+    end = at + 4 + length
+    if end > pending.length(): break
+    body = pending.slice(at + 4, end) ?: Bytes.withCapacity(0)
+    now at = end.min(16777216)
+    takePostHandshake(mut rx, kind_of, body, at == pending.length())!
+  if at == 0:
+    // A record that ends no message carries nothing yet: item 4.
+    spendIdle(mut rx, "a handshake record that ends no message")!
+    now rx.pending = pending
+  elif at < pending.length():
+    now rx.pending = pending.slice(at, pending.length()) ?: Bytes.withCapacity(0)
+  true
+
+// A handshake message after the handshake, of type `kind`: a
+// NewSessionTicket, checked and dropped, or a KeyUpdate, which must end
+// its record (`last`), since the keys change after it. Each counts
+// against item 4's bound.
+fn takePostHandshake(
+  mut rx: Receiving
+  kind: int in 0..255
+  body: Bytes
+  last: bool
+) -> null | TlsError:
+  if kind == handshakeNewSessionTicket():
+    spendIdle(mut rx, "a NewSessionTicket")!
+    return checkNewSessionTicket(body)
+  if kind != handshakeKeyUpdate():
+    return TlsError(
+      alert: alertUnexpectedMessage()
+      message: "the server sent " + aMessage(kind) + " after the handshake"
+    )
+  spendIdle(mut rx, "a KeyUpdate")!
+  if body.length() != 1:
+    return TlsError(
+      alert: alertDecodeError()
+      message: "the server's KeyUpdate is " + body.length().text() + " bytes, not 1"
+    )
+  request = int(body.get(0) ?: uint8(0))
+  if request > 1:
+    return TlsError(
+      alert: alertIllegalParameter()
+      message: "the server's KeyUpdate has request_update " + request.text()
+    )
+  if not last:
+    return TlsError(
+      alert: alertUnexpectedMessage()
+      message: "the server's KeyUpdate does not end its record, and the keys change after it"
+    )
+  next = updated(rx.read)!
+  // The server's previous key, retired (RFC 8446, section 7.2).
+  wipeProtection(rx.read)
+  now rx.read = next
+  now rx.asked = false
+  if request == 1 and rx.owe == 0: now rx.owe = 1
+  null
+
+// The checks of a NewSessionTicket's body (RFC 8446, section 4.6.1), which
+// the client then drops: ticket_lifetime and ticket_age_add, 4 bytes
+// each, ticket_nonce<0..255>, ticket<1..2^16-1> and
+// extensions<0..2^16-2>, so 13 bytes at least. One that does not parse is
+// decode_error (50). Its extensions follow RFC 8446 section 4.2, one of a
+// type (illegal_parameter, 47, as in every block); early_data, the one
+// that section puts here, holds 4 bytes, and the others are ignored, as
+// Go's crypto/tls does.
+fn checkNewSessionTicket(body: Bytes) -> null | TlsError:
+  mut c = cursor(body, "the server's NewSessionTicket")
+  fixed = (now c.take(8))!
+  nonce = (now c.vector8())!
+  ticket = (now c.vector16())!
+  block = (now c.vector16())!
+  c.finish()!
+  if ticket.length() == 0:
+    return TlsError(
+      alert: alertDecodeError()
+      message: "the server's NewSessionTicket has an empty ticket"
+    )
+  exts = extensionsOf(block, "the server's NewSessionTicket")!
+  early = findExtension(exts, extEarlyData())
+  if early is Extension and early.data.length() != 4:
+    return TlsError(
+      alert: alertDecodeError()
+      message: (
+        "the server's NewSessionTicket has an early_data extension of "
+        + bytesText(early.data.length())
+        + ", not 4"
+      )
+    )
+  null
+
+// The records of `data`, application data of any length, under the
+// client's key: pieces of at most 2^14 bytes. When the key's count comes
+// to its last record, that record is a KeyUpdate, and the rest go under
+// the next key.
+fn sealData(mut tx: Sending, data: Bytes) -> Bytes | TlsError:
+  mut out = Bytes.withCapacity(data.length().add(data.length() / 16384 * 22 + 64, saturate))
+  let at = 0
+  while at < data.length():
+    end = at.add(maxFragment(), saturate).min(data.length())
+    piece = data.slice(at, end) ?: Bytes.withCapacity(0)
+    now out.append(sealOne(mut tx, contentApplicationData(), piece)!)
+    now at = end
+  out
+
+// One record of `content`, with a KeyUpdate before it when the key's
+// count is at its last record.
+fn sealOne(mut tx: Sending, kind: int in 0..255, content: Bytes) -> Bytes | TlsError:
+  mut out = Bytes.withCapacity(content.length().add(64, saturate))
+  write = tx.write
+  if write.seq.add(1, saturate) >= write.limit: now out.append(sealKeyUpdate(mut tx, false)!)
+  now out.append(sealRecord(tx.write, kind, content)!)
+  now tx.write = counted(tx.write)
+  out
+
+// A KeyUpdate under the client's key, which then changes (RFC 8446,
+// section 4.6.3). `requested` asks the server for one back.
+fn sealKeyUpdate(mut tx: Sending, requested: bool) -> Bytes | TlsError:
+  mut body = Bytes.withCapacity(1)
+  now body.push(if requested: uint8(1) else: uint8(0))
+  record = sealRecord(tx.write, contentHandshake(), handshakeMessage(handshakeKeyUpdate(), body))!
+  next = updated(tx.write)!
+  // The client's previous key, retired (RFC 8446, section 7.2).
+  wipeProtection(tx.write)
+  now tx.write = next
+  record
+
+// An alert under the client's key: close_notify at the warning level, as
+// a closure alert goes, and any other at the fatal level.
+fn sealAlert(mut tx: Sending, alert: int in 0..255) -> Bytes | TlsError:
+  mut body = Bytes.withCapacity(2)
+  now body.push(if alert == alertCloseNotify(): uint8(1) else: uint8(2))
+  now body.push(alert.to(uint8, wrap))
+  sealOne(mut tx, contentAlert(), body)

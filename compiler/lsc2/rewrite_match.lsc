@@ -1,0 +1,1232 @@
+// `lsc refactor rewrite`'s matcher: a rule's code compiled, and matched against a file's tree, with
+// the checked program's types and resolution.
+//
+// A rule's `match:` is one expression, matched against every expression
+// of the file, or statements, matched against that many statements in a
+// row in any block. A hole matches any expression, or, where a name is
+// declared or assigned, any name; a hole written twice matches the same
+// code twice, and a name hole the same binding, by the checker's
+// resolution: two locals spelled alike in two scopes are two
+// bindings. `x = e` in a pattern also matches `let x = e` and
+// `let x: T = e`. A pattern's names resolve where the code is
+// written: a method call matches only a built-in method, not one of
+// the program's own functions, and a function's or a capability's name,
+// called or read, only that function or capability, never a local of
+// the name; a name the pattern itself declares matches by its spelling.
+// A sequence hole, `$...rest`, matches zero or more
+// statements, arguments, list items or struct fields, in order among the
+// others; a block of a pattern then matches a block with its statements
+// and any around them, and one without matches exactly its statements.
+// A named pattern is expanded by the reader (`rwExpandRule`); in
+// `where:`, `$x.matches(<n>, ...)` tests what `$x` matched against the
+// rule's `<n>`th matcher, the pattern's code and conditions, binding its
+// own holes apart from the match's.
+
+// The code of `match:`, `rewrite:` or `where:`, parsed: its tree, its
+// statements, and whether it is one expression rather than statements.
+struct RwPattern:
+  tree: RwTree
+  roots: List<int>
+  expression: bool
+
+// A rule ready to run. `names` holds each hole that `match:` writes where
+// a name is declared, assigned or iterated (`$out` in `$out = []`, `$x` in
+// `for $x in $xs:`): it matches a name, and reading it does nothing, so
+// the rewrite may write it any number of times.
+struct RwCompiled:
+  rule: RwRule
+  match_code: RwPattern
+  rewrite_code: RwPattern | null
+  conditions: RwPattern | null
+  names: Map<str, bool>
+  matchers: List<RwMatcher>
+
+// A named pattern that `where:` tests a hole against, with `matches`: its
+// code, with the use's holes, and its conditions.
+struct RwMatcher:
+  pattern: RwPattern
+  conditions: RwPattern | null
+
+// What a hole matched: the target node of an expression hole, or -1 and
+// the name of a name hole; the binding a name hole's name stands for
+// (`RwTarget.bindingKey`), or ""; or, for a sequence hole, its nodes.
+struct RwBound:
+  node: int
+  name: str
+  binding: str = ""
+  seq: RwSeq | null = null
+
+// What a sequence hole matched: its nodes, each one's label as written,
+// and the bytes they span, from the first's start (its label's, or the
+// comment lines just above a statement) to the last's end; -1 for none.
+struct RwSeq:
+  items: List<int>
+  labels: List<str>
+  from: int
+  to: int
+
+// A file to match in, with the checked program's facts about it:
+// `checked` gives each of the file's nodes, by its index, the checked
+// program's node at the same place, or -1. `comments` are the file's
+// comments, each as its byte offset and its text (`rwComments`), or the
+// lexer's error where they could not be read, which leaves every rewrite
+// in the file.
+struct RwTarget:
+  tree: RwTree
+  typed: Typed
+  checked: List<int>
+  comments: List<(int, str)> | Diagnostic
+
+  fn typeText(self, id: int) -> str:
+    cid = self.checked.get(id) ?: -1
+    if cid < 0: return ""
+    ty = self.typed.types.get(cid) ?: return ""
+    self.typed.env.text(ty)
+
+  // Whether method call `id` reaches one of the program's own functions,
+  // or an interface's, rather than a built-in method.
+  fn ownMethod(self, id: int) -> bool:
+    cid = self.checked.get(id) ?: -1
+    if cid < 0: return true
+    if self.typed.calls.has(cid): return true
+    resolved = self.typed.methods.get(cid) ?: ""
+    resolved.startsWith("Function|") or resolved.startsWith("MutFunction|")
+
+  // The binding name `id` reads, as the checker resolved it, or -1.
+  fn bindingOf(self, id: int) -> int:
+    cid = self.checked.get(id) ?: -1
+    if cid < 0: return -1
+    self.typed.named.get(cid) ?: -1
+
+  // The binding that the name `name` at node `id` stands for, as the node
+  // that declares it and its name (`LocalInfo`), which stay the same over
+  // a loop's passes: the binding a name, a change, a `mut` argument or a
+  // call of a local reads (`Typed.named`), or the one a declaration, a
+  // loop, a closure or a binding statement makes. "" where the checker
+  // resolved none, as for a function's or a capability's name.
+  fn bindingKey(self, id: int, name: str) -> str:
+    cid = self.checked.get(id) ?: -1
+    if cid < 0: return ""
+    if local := self.typed.named.get(cid):
+      info = self.typed.locals.get(local) ?: return ""
+      return f'${info.node}:${info.name}'
+    if rwDeclares(self.tree.node(id).kind): return f'${cid}:${name}'
+    ""
+
+// One match: the target nodes (the expression, or the statements in
+// order) and what each hole matched.
+struct RwMatch:
+  nodes: List<int>
+  bound: Map<str, RwBound>
+
+// The kinds of node that are statements, never expressions.
+fn rwIsStatement(kind: str) -> bool:
+  (
+    kind == "decl"
+    or kind == "assign"
+    or kind == "index-assign"
+    or kind == "coalesce-assign"
+    or kind == "for"
+    or kind == "while"
+    or kind == "if"
+    or kind == "return"
+    or kind == "break"
+    or kind == "continue"
+    or kind == "yield"
+    or kind == "tuple-bind"
+    or kind == "wait-bind"
+    or kind == "tasks"
+    or kind == "block"
+  )
+
+// The kinds of node whose `text` is a name the node declares or assigns,
+// which a hole there matches.
+fn rwNamesAtText(kind: str) -> bool:
+  (
+    kind == "decl"
+    or kind == "assign"
+    or kind == "index-assign"
+    or kind == "coalesce-assign"
+    or kind == "for"
+    or kind == "collection-for"
+    or kind == "mut-arg"
+  )
+
+// The kinds of node whose `names` are names they declare.
+fn rwNamesInList(kind: str) -> bool:
+  (
+    kind == "closure"
+    or kind == "trailing-block"
+    or kind == "for"
+    or kind == "collection-for"
+    or kind == "tuple-bind"
+    or kind == "wait-bind"
+  )
+
+// The kinds of node that declare the names they hold, rather than change
+// a binding declared before (`assign`, `mut-arg` and the like).
+fn rwDeclares(kind: str) -> bool:
+  (
+    kind == "decl"
+    or kind == "for"
+    or kind == "collection-for"
+    or kind == "closure"
+    or kind == "trailing-block"
+    or kind == "tuple-bind"
+    or kind == "wait-bind"
+  )
+
+// Whether `pattern` declares or changes the name `name` itself, written
+// out rather than as a hole: `k` in `$xs.map(k => k)`. Such a name is a
+// local of the code matched, and matches by its spelling.
+fn rwPatternDeclares(pattern: RwTree, name: str) -> bool:
+  let id = 0
+  for n in pattern.program.nodes:
+    here = id
+    now id = id.add(1, saturate)
+    if rwNamesAtText(n.kind) and n.text == name: return true
+    if rwNamesInList(n.kind) and pattern.names(here).contains(name): return true
+  false
+
+// `code`, the lines of a section that starts on line `line` of `file`,
+// parsed with its holes.
+fn rwParsePattern(file: str, line: int, code: List<str>, what: str) -> RwPattern | RwBadRule:
+  (holed, unnamed) = rwHoled(joinTexts(code, "\n"))
+  if unnamed >= 0:
+    return rwBad(
+      file
+      line.add(unnamed, saturate)
+      "a sequence hole takes a name, as `$...rest`: `$..._` would match code that no rewrite could write"
+    )
+  parsed = rwTree(rwSeqFields(rwWrapped(holed.split("\n"))))
+  if parsed is Diagnostic:
+    // The wrapper's first line is not the rule's.
+    at = line.add(parsed.line.sub(2, saturate), saturate)
+    return rwBad(file, at, f'`${what}` does not parse: ${parsed.message}')
+  roots = rwBody(parsed)
+  if roots.length() == 0: return rwBad(file, line, f'`${what}` holds no code')
+  root = roots.get(0) ?: -1
+  first = parsed.node(root)
+  // `$...rest` alone on a line is statements, not an expression.
+  expression = (
+    roots.length() == 1
+    and not rwIsStatement(first.kind)
+    and rwSeqName(parsed, root) == ""
+  )
+  RwPattern(tree: parsed, roots: roots, expression: expression)
+
+// The kinds of node whose kids a sequence hole may stand among: a block's
+// statements, a call's or a method's arguments, a list's items and a
+// struct literal's fields.
+fn rwHoldsElements(kind: str) -> bool:
+  (
+    kind == "block"
+    or kind == "call"
+    or kind == "method"
+    or kind == "optional-method-call"
+    or kind == "list"
+    or kind == "struct-lit"
+  )
+
+// The sequence hole that node `id` is, as a statement, an argument, an
+// item or a field (`hole_seq__rest: hole_seq__rest`, or the unlabeled
+// field of a call written with labels); else "".
+fn rwSeqName(tree: RwTree, id: int) -> str:
+  if id < 0: return ""
+  n = tree.node(id)
+  if n.kind == "name" and rwIsSeqHole(n.text): return n.text
+  if n.kind == "field-init":
+    if rwIsSeqHole(n.text): return n.text
+    if n.text == "":
+      kid = tree.node(n.kids.get(0) ?: -1)
+      if kid.kind == "name" and rwIsSeqHole(kid.text): return kid.text
+  ""
+
+// The elements of node `id` that a sequence hole may stand among, each
+// with its label as written ("" for none) and the byte it starts at: its
+// label's, for a labeled argument.
+struct RwElements:
+  ids: List<int>
+  labels: List<str>
+  starts: List<int>
+
+fn rwElements(tree: RwTree, id: int) -> RwElements:
+  n = tree.node(id)
+  let first = 0
+  if n.kind == "method" or n.kind == "optional-method-call": now first = 1
+  written = tree.program.call_labels.get(id) ?: []
+  mut ids: List<int> = []
+  mut labels: List<str> = []
+  mut starts: List<int> = []
+  let i = first
+  while i < n.kids.length():
+    kid = n.kids.get(i) ?: -1
+    label = written.get(i.sub(first, saturate)) ?: CallLabel(name: "", line: 0, col: 0)
+    now ids.push(kid)
+    now labels.push(label.name)
+    if label.name != "" and label.line >= 1:
+      now starts.push(tree.offsetAt(label.line, label.col))
+    else:
+      now starts.push(tree.startOf(kid))
+    now i = i.add(1, saturate)
+  RwElements(ids: ids, labels: labels, starts: starts)
+
+// Whether a sequence hole stands among node `id`'s elements.
+fn rwHasSeq(tree: RwTree, id: int) -> bool:
+  if not rwHoldsElements(tree.node(id).kind): return false
+  for e in rwElements(tree, id).ids:
+    if rwSeqName(tree, e) != "": return true
+  false
+
+// Where each sequence hole of `p` stands, by its name: "statements" in a
+// block, or "items" of a call, a list or a struct literal; or a refusal
+// of one that stands anywhere else, or in both kinds of place.
+fn rwSeqPlaces(p: RwPattern, file: str, line: int, what: str) -> Map<str, str> | RwBadRule:
+  tree = p.tree
+  mut places = Map<str, str>()
+  mut placed = Map<int, bool>()
+  let id = 0
+  for n in tree.program.nodes:
+    here = id
+    now id = id.add(1, saturate)
+    if not rwHoldsElements(n.kind): continue
+    place = if n.kind == "block": "statements" else: "items"
+    for e in rwElements(tree, here).ids:
+      name = rwSeqName(tree, e)
+      if name == "": continue
+      now placed[e] = true
+      for kid in tree.node(e).kids:
+        now placed[kid] = true
+      if seen := places.get(name):
+        if seen != place:
+          return rwBad(
+            file
+            line
+            f'`${what}` writes ${rwHoleShown(name)} for statements and for items: give each its own name'
+          )
+      now places[name] = place
+  now id = 0
+  for n in tree.program.nodes:
+    here = id
+    now id = id.add(1, saturate)
+    if placed.has(here): continue
+    if (n.kind == "name" or n.kind == "field-init") and rwIsSeqHole(n.text):
+      shown = rwHoleShown(n.text)
+      one = "$" + (shown.stripPrefix("$...") ?: shown)
+      return rwBad(
+        file
+        line
+        f'`${what}` writes ${shown} where one node goes: a sequence hole stands for statements, arguments, list items or struct fields; write `${one}` for one node'
+      )
+  places
+
+// Each hole in the subtree of `id`, in order, with whether it stands
+// where an expression goes (`true`) or where a name is declared.
+fn rwHolesIn(tree: RwTree, id: int, mut out: List<(str, bool)>, depth: int):
+  if id < 0 or depth > 10000: return
+  n = tree.node(id)
+  // A sequence hole is written once and run in order, as an expression's
+  // is.
+  if (
+    (n.kind == "name" and (rwIsHole(n.text) or rwIsSeqHole(n.text)))
+    or (n.kind == "field-init" and rwIsSeqHole(n.text))
+  ):
+    now out.push((n.text, true))
+    return
+  if rwNamesAtText(n.kind) and rwIsHole(n.text): now out.push((n.text, false))
+  if rwNamesInList(n.kind):
+    for name in tree.names(id):
+      if rwIsHole(name): now out.push((name, false))
+  for kid in n.kids:
+    rwHolesIn(tree, kid, mut out, depth.add(1, saturate))
+
+fn rwPatternHoles(p: RwPattern) -> List<(str, bool)>:
+  mut out: List<(str, bool)> = []
+  for root in p.roots:
+    rwHolesIn(p.tree, root, mut out, 0)
+  out
+
+// The first `$_` in the subtree of `id` that stands where an expression
+// goes, as `rwHolesIn` tells one, or -1.
+fn rwAnyIn(tree: RwTree, id: int, depth: int) -> int:
+  if id < 0 or depth > 10000: return -1
+  n = tree.node(id)
+  if n.kind == "name":
+    if n.text == rwHolePrefix() + "_": return id
+    return -1
+  for kid in n.kids:
+    found = rwAnyIn(tree, kid, depth.add(1, saturate))
+    if found >= 0: return found
+  -1
+
+// The line of the rule file that `p`'s first `$_` where an expression
+// goes is on, `p` being the section that starts on line `line`; or -1.
+fn rwAnyLine(p: RwPattern, line: int) -> int:
+  for root in p.roots:
+    found = rwAnyIn(p.tree, root, 0)
+    if found < 0: continue
+    // The wrapper's first line is not the rule's.
+    at = p.tree.node(found).line
+    if at < 2: return line
+    return line.add(at.sub(2, saturate), saturate)
+  -1
+
+// The predicates `where:` may call on a hole, each with how many holes it
+// takes as arguments.
+fn rwPredicateArity(name: str) -> int:
+  if name == "uses" or name == "matches": return 1
+  if name == "safeInClosure" or name == "isName" or name == "isLiteral": return 0
+  -1
+
+// A refusal of condition `id`, or null: each condition is `and`, `or`,
+// `not`, `$x is T` or a predicate called on a hole.
+fn rwCheckCondition(tree: RwTree, id: int, file: str, line: int) -> null | RwBadRule:
+  n = tree.node(id)
+  if n.kind == "binary" and (n.text == "and" or n.text == "or"):
+    for kid in n.kids:
+      rwCheckCondition(tree, kid, file, line)!
+    return null
+  if n.kind == "not":
+    for kid in n.kids:
+      rwCheckCondition(tree, kid, file, line)!
+    return null
+  if n.kind == "is":
+    subject = tree.node(n.kids.get(0) ?: -1)
+    if subject.kind == "name" and rwIsSeqHole(subject.text):
+      return rwBad(
+        file
+        line
+        f'`is` tests one node\'s type, and ${rwHoleShown(subject.text)} is a sequence: test it with `.uses($x)` or `.safeInClosure()`'
+      )
+    if subject.kind != "name" or not rwIsHole(subject.text):
+      return rwBad(file, line, "`is` in `where:` tests a hole: write `$x is T`")
+    return null
+  if n.kind == "method":
+    subject = tree.node(n.kids.get(0) ?: -1)
+    if subject.kind != "name" or not (rwIsHole(subject.text) or rwIsSeqHole(subject.text)):
+      return rwBad(
+        file
+        line
+        f'`.${n.text}()` in `where:` is called on a hole: write `$x.${n.text}()`'
+      )
+    arity = rwPredicateArity(n.text)
+    if arity < 0:
+      return rwBad(
+        file
+        line
+        f'`${n.text}` is no predicate of `where:`: use `uses`, `safeInClosure`, `isName`, `isLiteral` or `matches`'
+      )
+    // `$x.matches($name(...))`, as the reader writes it: the matcher's
+    // index, then the holes the use passes.
+    if n.text == "matches":
+      index = tree.node(n.kids.get(1) ?: -1)
+      if index.kind != "int":
+        return rwBad(
+          file
+          line
+          "`.matches` takes a named pattern, as `$x.matches($emptyList($out))`"
+        )
+      let i = 2
+      while i < n.kids.length():
+        arg = tree.node(n.kids.get(i) ?: -1)
+        if arg.kind != "name" or not (rwIsHole(arg.text) or rwIsSeqHole(arg.text)):
+          return rwBad(file, line, "a named pattern takes holes, as `$x` or `$...xs`")
+        now i = i.add(1, saturate)
+      return null
+    if rwIsSeqHole(subject.text) and (n.text == "isName" or n.text == "isLiteral"):
+      return rwBad(
+        file
+        line
+        f'`.${n.text}()` tests one node, and ${rwHoleShown(subject.text)} is a sequence: test it with `.uses($x)` or `.safeInClosure()`'
+      )
+    if n.kids.length() != arity.add(1, saturate):
+      return rwBad(file, line, f'`.${n.text}` takes ${rfPlural(arity, "hole")}')
+    let i = 1
+    while i < n.kids.length():
+      arg = tree.node(n.kids.get(i) ?: -1)
+      if arg.kind != "name" or not (rwIsHole(arg.text) or rwIsSeqHole(arg.text)):
+        return rwBad(file, line, f'`.${n.text}` takes holes, as `$out`')
+      now i = i.add(1, saturate)
+    return null
+  rwBad(
+    file
+    line
+    "a condition in `where:` is `$x is T`, a predicate such as `$ys.uses($out)`, or `and`, `or` or `not` of them"
+  )
+
+// A refusal of a `matches` in conditions `tree` that names none of the
+// rule's `count` matchers, as one written by hand as `.matches(0)` would,
+// or null.
+fn rwCheckMatchers(tree: RwTree, count: int, file: str, line: int) -> null | RwBadRule:
+  for n in tree.program.nodes:
+    if n.kind != "method" or n.text != "matches": continue
+    index = tree.node(n.kids.get(1) ?: -1)
+    if index.kind != "int" or index.value < 0 or index.value >= count:
+      return rwBad(
+        file
+        line
+        "`.matches` takes a named pattern, as `$x.matches($emptyList($out))`"
+      )
+  null
+
+// `rule` compiled, or why it cannot run: its code must parse, its rewrite and conditions may name
+// only holes its match has, and its rewrite must write each expression hole exactly as its match
+// does, once each and in the same order. A rule that rewrites may not match with `$_`
+// where an expression goes: the edit replaces the whole match, so the code `$_` matched, effects
+// and all, would not run. The design lets a rewrite drop a hole whose `where:` says `pure()`; `$_`
+// binds nothing for `where:` to test, and `pure()` is not built, so every such `$_` is refused, and
+// the message says to name the hole and write it.
+fn rwCompile(rule: RwRule) -> RwCompiled | RwBadRule:
+  match_code = (rwParsePattern(rule.file, rule.match_line, rule.match_code, "match:"))!
+  places = (rwSeqPlaces(match_code, rule.file, rule.match_line, "match:"))!
+  let only_sequences = true
+  for root in match_code.roots:
+    if rwSeqName(match_code.tree, root) == "": now only_sequences = false
+  if only_sequences:
+    return rwBad(
+      rule.file
+      rule.match_line
+      "`match:` of only sequence holes matches any statements: write the code they stand around"
+    )
+  mut names = Map<str, bool>()
+  mut in_match = Map<str, bool>()
+  mut expressions: List<str> = []
+  for hole in rwPatternHoles(match_code):
+    (name, expression) = hole
+    now in_match[name] = true
+    if not expression: now names[name] = true
+  for hole in rwPatternHoles(match_code):
+    (name, expression) = hole
+    if expression and not names.has(name) and name != rwHolePrefix() + "_":
+      now expressions.push(name)
+  let rewrite_code: RwPattern | null = null
+  if rule.rewrite_code.length() > 0:
+    dropped = rwAnyLine(match_code, rule.match_line)
+    if dropped >= 0:
+      return rwBad(
+        rule.file
+        dropped
+        "`$_` here stands for code that `rewrite:` would drop, effects and all: name the hole, as `$x`, and write `$x` in `rewrite:` where that code should run"
+      )
+    parsed = (rwParsePattern(rule.file, rule.rewrite_line, rule.rewrite_code, "rewrite:"))!
+    if parsed.expression != match_code.expression:
+      return rwBad(
+        rule.file
+        rule.rewrite_line
+        "`rewrite:` must be an expression where `match:` is one, and statements where it is statements"
+      )
+    rewrite_places = (rwSeqPlaces(parsed, rule.file, rule.rewrite_line, "rewrite:"))!
+    mut written: List<str> = []
+    for hole in rwPatternHoles(parsed):
+      (name, expression) = hole
+      if name == rwHolePrefix() + "_":
+        return rwBad(
+          rule.file
+          rule.rewrite_line
+          "`rewrite:` cannot write `$_`, which matches without a name"
+        )
+      if not in_match.has(name):
+        return rwBad(
+          rule.file
+          rule.rewrite_line
+          f'`rewrite:` writes ${rwHoleShown(name)}, which `match:` does not have'
+        )
+      if rwIsSeqHole(name):
+        let so_far = 0
+        for w in written:
+          if w == name: now so_far = so_far.add(1, saturate)
+        let matched = 0
+        for e in expressions:
+          if e == name: now matched = matched.add(1, saturate)
+        if so_far >= matched:
+          shown = rwHoleShown(name)
+          if matched == 1:
+            return rwBad(
+              rule.file
+              rule.rewrite_line
+              f'`rewrite:` writes ${shown} twice, which would run its code twice: write it once'
+            )
+          return rwBad(
+            rule.file
+            rule.rewrite_line
+            f'`rewrite:` writes ${shown} more often than `match:` does, which would run its code again: write it as often as `match:` does'
+          )
+        if (rewrite_places.get(name) ?: "") != (places.get(name) ?: ""):
+          return rwBad(
+            rule.file
+            rule.rewrite_line
+            f'${rwHoleShown(name)} stands for ${places.get(name) ?: "items"} in `match:`: write it for the same in `rewrite:`'
+          )
+      if expression and not names.has(name): now written.push(name)
+    for e in expressions:
+      let kept = false
+      for w in written:
+        if w == e: now kept = true
+      if e.contains("__of__") and not kept:
+        return rwBad(
+          rule.file
+          rule.rewrite_line
+          f'`rewrite:` drops the code that ${rwHoleShown(e)} matched, which would not run it: make it a parameter of the pattern, and write it in `rewrite:`'
+        )
+    if joinTexts(written, " ") != joinTexts(expressions, " "):
+      return rwBad(
+        rule.file
+        rule.rewrite_line
+        "`rewrite:` must write each expression hole of `match:` once, in the same order: a copy would run its code twice, a drop would not run it"
+      )
+    now rewrite_code = parsed
+  let conditions: RwPattern | null = null
+  if rule.where_code.length() > 0:
+    parsed = (rwParsePattern(rule.file, rule.where_line, rule.where_code, "where:"))!
+    let k = 0
+    for root in parsed.roots:
+      rwCheckCondition(parsed.tree, root, rule.file, rule.where_line.add(k, saturate))!
+      now k = k.add(1, saturate)
+    for hole in rwPatternHoles(parsed):
+      (name, _) = hole
+      if not in_match.has(name):
+        return rwBad(
+          rule.file
+          rule.where_line
+          f'`where:` names ${rwHoleShown(name)}, which `match:` does not have'
+        )
+    now conditions = parsed
+  // Each named pattern that `where:` tests a hole against. The reader
+  // checked each pattern's own conditions against its code.
+  count = rule.matchers.length()
+  if c := conditions: rwCheckMatchers(c.tree, count, rule.file, rule.where_line)!
+  mut matchers: List<RwMatcher> = []
+  for m in rule.matchers:
+    code = (rwParsePattern(rule.file, m.line, m.code, "match:"))!
+    _ = (rwSeqPlaces(code, rule.file, m.line, "match:"))!
+    let tests: RwPattern | null = null
+    if m.where_code.length() > 0:
+      parsed = (rwParsePattern(rule.file, m.where_line, m.where_code, "where:"))!
+      for root in parsed.roots:
+        rwCheckCondition(parsed.tree, root, rule.file, m.where_line)!
+      rwCheckMatchers(parsed.tree, count, rule.file, m.where_line)!
+      now tests = parsed
+    now matchers.push(RwMatcher(pattern: code, conditions: tests))
+  RwCompiled(
+    rule: rule
+    match_code: match_code
+    rewrite_code: rewrite_code
+    conditions: conditions
+    names: names
+    matchers: matchers
+  )
+
+// Whether `a` and `b` hold the same bytes.
+fn rwSameBytes(a: Bytes, b: Bytes) -> bool:
+  if a.length() != b.length(): return false
+  let i = 0
+  while i < a.length():
+    if byteAt(a, i) != byteAt(b, i): return false
+    now i = i.add(1, saturate)
+  true
+
+// Whether target nodes `a` and `b` are the same code: the same tree, with
+// each node that reads a binding (`Typed.named`: a name, a call of a
+// local, a `mut` argument or a change) reading the same one. A node that
+// reads a local is never the same code as one that reads none, such as a
+// constant or a function spelled alike, or as one that reads another
+// local, because the proof holds a hole's later copies to what its first
+// occurrence read.
+fn rwSame(target: RwTarget, a: int, b: int, depth: int) -> bool:
+  if a < 0 or b < 0: return a < 0 and b < 0
+  if depth > 10000: return false
+  x = target.tree.node(a)
+  y = target.tree.node(b)
+  if x.kind != y.kind or x.text != y.text or x.value != y.value: return false
+  if not rwSameBytes(x.data, y.data): return false
+  if joinTexts(target.tree.names(a), ",") != joinTexts(target.tree.names(b), ","): return false
+  if target.bindingOf(a) >= 0 or target.bindingOf(b) >= 0:
+    ba = target.bindingKey(a, x.text)
+    bb = target.bindingKey(b, y.text)
+    if ba != bb: return false
+  if x.kids.length() != y.kids.length(): return false
+  let i = 0
+  while i < x.kids.length():
+    if not rwSame(target, x.kids.get(i) ?: -1, y.kids.get(i) ?: -1, depth.add(1, saturate)):
+      return false
+    now i = i.add(1, saturate)
+  true
+
+// Binds name hole `hole` to the name `name` at target node `id`, or
+// checks that it is bound to the same binding: where the
+// hole matched before, the checker must have resolved both to one
+// binding, so two locals spelled alike in two scopes never match one
+// hole. A hole that first matched a name read, as in `f($x)` before
+// `now $x = ...`, matches its binding here too.
+fn rwBindName(
+  target: RwTarget
+  hole: str
+  id: int
+  name: str
+  mut bound: Map<str, RwBound>
+) -> bool:
+  if hole == rwHolePrefix() + "_": return true
+  if name == "": return false
+  key = target.bindingKey(id, name)
+  if b := bound.get(hole):
+    if b.node >= 0:
+      read = target.tree.node(b.node)
+      if read.kind != "name": return false
+      return read.text == name and key != "" and target.bindingKey(b.node, read.text) == key
+    return b.name == name and key != "" and b.binding == key
+  now bound[hole] = RwBound(node: -1, name: name, binding: key)
+  true
+
+// Binds expression hole `hole` to target node `id`, or checks that it
+// matched the same code before.
+fn rwBindExpression(target: RwTarget, hole: str, id: int, mut bound: Map<str, RwBound>) -> bool:
+  if hole == rwHolePrefix() + "_": return true
+  if id < 0: return false
+  t = target.tree.node(id)
+  if b := bound.get(hole):
+    if b.node >= 0: return rwSame(target, b.node, id, 0)
+    // A name hole read as an expression: the same name, reading the
+    // binding the hole matched.
+    return (
+      t.kind == "name"
+      and t.text == b.name
+      and b.binding != ""
+      and target.bindingKey(id, t.text) == b.binding
+    )
+  // A node with no place in the file cannot be carried.
+  if not target.tree.spanned(id):
+    return false
+  let name = ""
+  if t.kind == "name": now name = t.text
+  now bound[hole] = RwBound(node: id, name: name)
+  true
+
+// The start of the comment lines just above the statement that starts at
+// byte `at`, indented as it is, with nothing between them and it, or
+// `at`. A comment indented otherwise stays where it is, so a copy never
+// moves the statements by its indentation, and a statement that shares
+// its line with a block's head, `for x in xs: f(x)`, has none.
+fn rwLeadStart(tree: RwTree, at: int) -> int:
+  if not tree.firstOnLine(at): return at
+  let start = at
+  let line = tree.lineOf(at)
+  indent = tree.indentOf(line).length()
+  while line > 1:
+    above = line.sub(1, saturate)
+    if tree.indentOf(above).length() != indent: break
+    first = tree.lineStart(above).add(tree.indentOf(above).length(), saturate)
+    if byteAt(tree.bytes, first) != 47 or byteAt(tree.bytes, first.add(1, saturate)) != 47: break
+    now start = first
+    now line = above
+  start
+
+// Binds sequence hole `hole` to `run`'s target elements from index
+// `first` to before `past`, or checks that it matched the same code
+// before, element by element.
+fn rwBindSeq(
+  target: RwTarget
+  hole: str
+  run: RwRun
+  first: int
+  past: int
+  mut bound: Map<str, RwBound>
+) -> bool:
+  mut items: List<int> = []
+  mut labels: List<str> = []
+  let i = first
+  while i < past:
+    id = run.target.ids.get(i) ?: -1
+    if not target.tree.spanned(id): return false
+    now items.push(id)
+    now labels.push(run.target.labels.get(i) ?: "")
+    now i = i.add(1, saturate)
+  if b := bound.get(hole):
+    seen = b.seq ?: return false
+    if seen.items.length() != items.length(): return false
+    if joinTexts(seen.labels, ",") != joinTexts(labels, ","): return false
+    let k = 0
+    while k < items.length():
+      if not rwSame(target, seen.items.get(k) ?: -1, items.get(k) ?: -1, 0): return false
+      now k = k.add(1, saturate)
+    return true
+  let start = -1
+  let end = -1
+  if items.length() > 0:
+    now start = run.target.starts.get(first) ?: -1
+    if run.leads: now start = rwLeadStart(target.tree, start)
+    now end = target.tree.endOf(items.get(items.length().sub(1, saturate)) ?: -1)
+  seq = RwSeq(items: items, labels: labels, from: start, to: end)
+  now bound[hole] = RwBound(node: -1, name: "", seq: seq)
+  true
+
+// A pattern's elements against a target's, to match in order: a block's
+// statements, or a call's arguments, a list's items or a struct literal's
+// fields. `leads` says that a sequence of statements carries the comment
+// lines just above its first.
+struct RwRun:
+  pattern: RwElements
+  target: RwElements
+  leads: bool
+
+// The end of a match of `run`'s pattern elements from `pi` on against its
+// target elements from `ti` on, and the holes bound; or null. Every
+// target element must be matched when `must_end` says so. A sequence hole
+// takes as few elements as it can, except the last one of a run that
+// must end, which takes the rest.
+struct RwRunEnd:
+  end: int
+  bound: Map<str, RwBound>
+
+fn rwMatchRun(
+  pattern: RwTree
+  run: RwRun
+  pi: int
+  target: RwTarget
+  ti: int
+  must_end: bool
+  bound: Map<str, RwBound>
+  depth: int
+) -> RwRunEnd | null:
+  if depth > 10000: return null
+  count = run.target.ids.length()
+  if pi >= run.pattern.ids.length():
+    if must_end and ti < count: return null
+    return RwRunEnd(end: ti, bound: bound)
+  pid = run.pattern.ids.get(pi) ?: -1
+  seq = rwSeqName(pattern, pid)
+  if seq != "":
+    left = count.sub(ti, saturate)
+    let take = 0
+    if must_end and pi.add(1, saturate) == run.pattern.ids.length(): now take = left
+    while take <= left:
+      mut trial = bound
+      upto = ti.add(take, saturate)
+      taken = rwBindSeq(target, seq, run, ti, upto, mut trial)
+      if taken:
+        next = rwMatchRun(
+          pattern
+          run
+          pi.add(1, saturate)
+          target
+          upto
+          must_end
+          trial
+          depth.add(1, saturate)
+        )
+        if next is RwRunEnd: return next
+      now take = take.add(1, saturate)
+    return null
+  if ti >= count: return null
+  if (run.pattern.labels.get(pi) ?: "") != (run.target.labels.get(ti) ?: ""): return null
+  mut trial = bound
+  matched = rwMatchNode(
+    pattern
+    pid
+    target,
+    run.target.ids.get(ti) ?: -1
+    mut trial
+    depth.add(1, saturate)
+  )
+  if not matched: return null
+  rwMatchRun(
+    pattern
+    run
+    pi.add(1, saturate)
+    target
+    ti.add(1, saturate)
+    must_end
+    trial
+    depth.add(1, saturate)
+  )
+
+// Whether pattern node `pid`'s elements, among which a sequence hole
+// stands, match target node `tid`'s, all of them, in order.
+fn rwMatchElements(
+  pattern: RwTree
+  pid: int
+  target: RwTarget
+  tid: int
+  mut bound: Map<str, RwBound>
+  depth: int
+) -> bool:
+  p = pattern.node(pid)
+  t = target.tree.node(tid)
+  if p.kind == "method" or p.kind == "optional-method-call":
+    receiver = rwMatchNode(
+      pattern,
+      p.kids.get(0) ?: -1
+      target,
+      t.kids.get(0) ?: -1
+      mut bound
+      depth.add(1, saturate)
+    )
+    if not receiver: return false
+  run = RwRun(
+    pattern: rwElements(pattern, pid)
+    target: rwElements(target.tree, tid)
+    leads: p.kind == "block"
+  )
+  ended = rwMatchRun(pattern, run, 0, target, 0, true, bound, depth.add(1, saturate))
+  if ended is null: return false
+  for name, b in ended.bound:
+    now bound[name] = b
+  true
+
+fn rwLabels(program: Program, id: int) -> str:
+  mut out: List<str> = []
+  for label in program.call_labels.get(id) ?: []:
+    now out.push(label.name)
+  joinTexts(out, ",")
+
+// Whether pattern node `pid` matches target node `tid`, binding holes.
+fn rwMatchNode(
+  pattern: RwTree
+  pid: int
+  target: RwTarget
+  tid: int
+  mut bound: Map<str, RwBound>
+  depth: int
+) -> bool:
+  if pid < 0 or tid < 0: return pid < 0 and tid < 0
+  if depth > 10000: return false
+  p = pattern.node(pid)
+  t = target.tree.node(tid)
+  if p.kind == "name" and rwIsHole(p.text):
+    bound_here = rwBindExpression(target, p.text, tid, mut bound)
+    return bound_here
+  if p.kind != t.kind: return false
+  if rwNamesAtText(p.kind) and rwIsHole(p.text):
+    named = rwBindName(target, p.text, tid, t.text, mut bound)
+    if not named: return false
+  elif p.text != t.text:
+    return false
+  // A function's or a capability's name, read or called, names that
+  // function or capability where the code is: a local of the name, as a
+  // closure `twice` beside a function `twice`, is another thing. A name the pattern declares itself is a
+  // local.
+  if (
+    (p.kind == "name" or p.kind == "call")
+    and target.bindingOf(tid) >= 0
+    and not rwPatternDeclares(pattern, p.text)
+  ):
+    return false
+  // `x = e` matches `let x = e` and `let x: T = e` too.
+  if p.kind == "decl":
+    if p.value != 0 and p.value != t.value: return false
+    ptype = p.kids.get(0) ?: -1
+    if ptype >= 0:
+      typed = rwMatchNode(
+        pattern
+        ptype
+        target,
+        t.kids.get(0) ?: -1
+        mut bound
+        depth.add(1, saturate)
+      )
+      if not typed: return false
+    valued = rwMatchNode(
+      pattern,
+      p.kids.get(1) ?: -1
+      target,
+      t.kids.get(1) ?: -1
+      mut bound
+      depth.add(1, saturate)
+    )
+    return valued
+  if p.value != t.value: return false
+  if not rwSameBytes(p.data, t.data): return false
+  pnames = pattern.names(pid)
+  tnames = target.tree.names(tid)
+  if pnames.length() != tnames.length(): return false
+  let i = 0
+  while i < pnames.length():
+    pn = pnames.get(i) ?: ""
+    tn = tnames.get(i) ?: ""
+    if rwNamesInList(p.kind) and rwIsHole(pn):
+      named = rwBindName(target, pn, tid, tn, mut bound)
+      if not named: return false
+    elif pn != tn:
+      return false
+    now i = i.add(1, saturate)
+  if (p.kind == "method" or p.kind == "optional-method-call") and target.ownMethod(tid):
+    return false
+  // Elements among which a sequence hole stands: matched in order, the
+  // hole taking any number of them.
+  if rwHasSeq(pattern, pid):
+    elements = rwMatchElements(pattern, pid, target, tid, mut bound, depth)
+    return elements
+  if rwLabels(pattern.program, pid) != rwLabels(target.tree.program, tid): return false
+  if p.kids.length() != t.kids.length(): return false
+  now i = 0
+  while i < p.kids.length():
+    kid = rwMatchNode(
+      pattern,
+      p.kids.get(i) ?: -1
+      target,
+      t.kids.get(i) ?: -1
+      mut bound
+      depth.add(1, saturate)
+    )
+    if not kid: return false
+    now i = i.add(1, saturate)
+  true
+
+// The type text `id` names in a condition, holes and `_` as written.
+fn rwTypeText(tree: RwTree, id: int) -> str:
+  n = tree.node(id)
+  if n.kind != "type": return tree.spelled(id)
+  mut parts: List<str> = []
+  for kid in n.kids:
+    now parts.push(rwTypeText(tree, kid))
+  if n.text == "|": return joinTexts(parts, " | ")
+  if parts.length() == 0: return n.text
+  n.text + "<" + joinTexts(parts, ", ") + ">"
+
+// Whether a type the checker wrote as `actual` is the type `wanted` a
+// condition names: the same, or, where `wanted` is a bare name such as
+// `List` or names `_` for its arguments, any instance of it.
+// `str` and `String` name one type, so each is
+// read with the string type spelled `String` (`legacyTypeText`).
+fn rwTypeFits(shown: str, written: str) -> bool:
+  if shown == "": return false
+  actual = legacyTypeText(shown)
+  wanted = legacyTypeText(written)
+  if actual == wanted: return true
+  head = wanted.split("<").get(0) ?: wanted
+  any = wanted == head or wanted == head + "<_>" or wanted == head + "<_, _>"
+  any and actual.startsWith(head + "<")
+
+// Whether the subtree of target node `id` reads the name `name`, of the
+// binding `binding` (`RwTarget.bindingKey`): a name spelled so that the
+// checker resolved to another binding is not a read of it, and one it
+// resolved to none, or where `binding` is "", is.
+fn rwReads(target: RwTarget, id: int, name: str, binding: str, depth: int) -> bool:
+  if id < 0 or depth > 10000: return false
+  n = target.tree.node(id)
+  if (
+    (
+      n.kind == "name"
+      or n.kind == "call"
+      or n.kind == "assign"
+      or n.kind == "mut-arg"
+      or n.kind == "coalesce-assign"
+      or n.kind == "index-assign"
+    )
+    and n.text == name
+  ):
+    key = if binding == "": "" else: target.bindingKey(id, name)
+    if key == "" or key == binding: return true
+  for kid in n.kids:
+    if rwReads(target, kid, name, binding, depth.add(1, saturate)): return true
+  false
+
+// Whether moving the subtree of target node `id` into a closure keeps what
+// it does: it holds no `!`, no `return`, `break`,
+// `continue` or `yield`, no wait or task, and changes no binding.
+fn rwSafeInClosure(target: RwTarget, id: int, depth: int) -> bool:
+  if id < 0: return true
+  if depth > 10000: return false
+  n = target.tree.node(id)
+  k = n.kind
+  if (
+    k == "bubble"
+    or k == "then-bubble"
+    or k == "return"
+    or k == "break"
+    or k == "continue"
+    or k == "yield"
+    or k == "wait"
+    or k == "await"
+    or k == "task"
+    or k == "tasks"
+    or k == "now"
+    or k == "assign"
+    or k == "index-assign"
+    or k == "coalesce-assign"
+    or k == "mut-arg"
+    or k == "walrus"
+  ):
+    return false
+  for kid in n.kids:
+    if not rwSafeInClosure(target, kid, depth.add(1, saturate)): return false
+  true
+
+// Whether what hole `b` matched matches `m`'s code, with the holes bound
+// so far, and `m`'s conditions hold. The code's own holes bind apart, and
+// are dropped after.
+fn rwMatcherHolds(
+  m: RwMatcher
+  b: RwBound
+  target: RwTarget
+  bound: Map<str, RwBound>
+  matchers: List<RwMatcher>
+  depth: int
+) -> bool:
+  // Matchers nest only as deep as the patterns that the reader expanded,
+  // a bounded number (`rwMostUses`), so this guard is never reached.
+  if depth > 10000:
+    return false
+  p = m.pattern
+  let mut trial = bound
+  if s := b.seq:
+    // A sequence: the pattern's statements, or its one expression,
+    // against the sequence's nodes, all of them.
+    run = RwRun(
+      pattern: RwElements(ids: p.roots, labels: [], starts: [])
+      target: RwElements(ids: s.items, labels: s.labels, starts: [])
+      leads: false
+    )
+    ended = rwMatchRun(p.tree, run, 0, target, 0, true, bound, 0)
+    if ended is null: return false
+    now trial = ended.bound
+  else:
+    if b.node < 0 or p.roots.length() != 1: return false
+    matched = rwMatchNode(p.tree, p.roots.get(0) ?: -1, target, b.node, mut trial, 0)
+    if not matched: return false
+  if conditions := m.conditions:
+    for root in conditions.roots:
+      if not rwHolds(conditions.tree, root, target, trial, matchers, depth.add(1, saturate)):
+        return false
+  true
+
+// Whether condition `id` holds for a match.
+fn rwHolds(
+  conditions: RwTree
+  id: int
+  target: RwTarget
+  bound: Map<str, RwBound>
+  matchers: List<RwMatcher>
+  depth: int
+) -> bool:
+  n = conditions.node(id)
+  deeper = depth.add(1, saturate)
+  if n.kind == "binary" and n.text == "and":
+    return (
+      rwHolds(conditions, n.kids.get(0) ?: -1, target, bound, matchers, deeper)
+      and rwHolds(conditions, n.kids.get(1) ?: -1, target, bound, matchers, deeper)
+    )
+  if n.kind == "binary" and n.text == "or":
+    return (
+      rwHolds(conditions, n.kids.get(0) ?: -1, target, bound, matchers, deeper)
+      or rwHolds(conditions, n.kids.get(1) ?: -1, target, bound, matchers, deeper)
+    )
+  if n.kind == "not":
+    return not rwHolds(conditions, n.kids.get(0) ?: -1, target, bound, matchers, deeper)
+  subject = conditions.node(n.kids.get(0) ?: -1)
+  b = bound.get(subject.text) ?: return false
+  if n.kind == "method" and n.text == "matches":
+    index = conditions.node(n.kids.get(1) ?: -1).value
+    m = matchers.get(index) ?: return false
+    return rwMatcherHolds(m, b, target, bound, matchers, depth)
+  if s := b.seq:
+    // A sequence uses a name if any of its nodes does, and is safe in a
+    // closure if all of them are.
+    if n.kind != "method":
+      return false
+    if n.text == "safeInClosure":
+      for item in s.items:
+        if not rwSafeInClosure(target, item, 0): return false
+      return true
+    if n.text == "uses":
+      other = conditions.node(n.kids.get(1) ?: -1)
+      o = bound.get(other.text) ?: return false
+      if o.name == "": return true
+      let binding = o.binding
+      if o.node >= 0: now binding = target.bindingKey(o.node, o.name)
+      for item in s.items:
+        if rwReads(target, item, o.name, binding, 0): return true
+      return false
+    return false
+  if n.kind == "is":
+    holds = (
+      b.node >= 0
+      and rwTypeFits(target.typeText(b.node), rwTypeText(conditions, n.kids.get(1) ?: -1))
+    )
+    if n.value == 1: return not holds
+    return holds
+  if n.kind != "method": return false
+  if n.text == "isName": return b.node >= 0 and target.tree.node(b.node).kind == "name"
+  if n.text == "isLiteral":
+    if b.node < 0: return false
+    k = target.tree.node(b.node).kind
+    return k == "int" or k == "float" or k == "string" or k == "bool" or k == "null"
+  if n.text == "safeInClosure": return b.node >= 0 and rwSafeInClosure(target, b.node, 0)
+  if n.text == "uses":
+    other = conditions.node(n.kids.get(1) ?: -1)
+    o = bound.get(other.text) ?: return false
+    if o.name == "": return true
+    let binding = o.binding
+    if o.node >= 0: now binding = target.bindingKey(o.node, o.name)
+    return rwReads(target, b.node, o.name, binding, 0)
+  false
+
+// Every match of `rule` in `target`, in the order of the file, none
+// overlapping one before it.
+fn rwMatches(rule: RwCompiled, target: RwTarget) -> List<RwMatch>:
+  mut out: List<RwMatch> = []
+  pattern = rule.match_code
+  tree = target.tree
+  count = tree.program.nodes.length()
+  let id = 0
+  while id < count:
+    here = id
+    n = tree.node(here)
+    now id = id.add(1, saturate)
+    mut found: List<RwMatch> = []
+    if pattern.expression:
+      if rwIsStatement(n.kind) or n.kind == "slot": continue
+      root = pattern.roots.get(0) ?: -1
+      mut bound = Map<str, RwBound>()
+      matched = rwMatchNode(pattern.tree, root, target, here, mut bound, 0)
+      if matched: now found.push(RwMatch(nodes: [here], bound: bound))
+    elif n.kind == "block":
+      // The statements match in a row anywhere in the block; a match is
+      // the run from the first matched to the last, and one that ends
+      // with a sequence hole runs to the block's end.
+      roots = pattern.roots
+      run = RwRun(
+        pattern: RwElements(ids: roots, labels: [], starts: [])
+        target: rwElements(tree, here)
+        leads: false
+      )
+      to_end = rwSeqName(pattern.tree, roots.get(roots.length().sub(1, saturate)) ?: -1) != ""
+      let start = 0
+      while start < n.kids.length():
+        ended = rwMatchRun(pattern.tree, run, 0, target, start, to_end, Map<str, RwBound>(), 0)
+        if ended is RwRunEnd and ended.end > start:
+          mut nodes: List<int> = []
+          let j = start
+          while j < ended.end:
+            now nodes.push(n.kids.get(j) ?: -1)
+            now j = j.add(1, saturate)
+          now found.push(RwMatch(nodes: nodes, bound: ended.bound))
+          now start = ended.end
+        else:
+          now start = start.add(1, saturate)
+    for m in found:
+      if conditions := rule.conditions:
+        let all = true
+        for root in conditions.roots:
+          if not rwHolds(conditions.tree, root, target, m.bound, rule.matchers, 0): now all = false
+        if not all: continue
+      now out.push(m)
+  out
+
+// Each of `tree`'s nodes paired with the checked program's node at the
+// same place: its kind, and its line and column, the line `first` lines
+// on in the joined text. The checked program's own modules' nodes are
+// those below `limit`. Where nodes share a place on both sides, they pair
+// in id order (`rwPaired`); -1 where none can.
+fn rwPair(tree: RwTree, program: Program, limit: int, first: int) -> List<int>:
+  at = rwPlaceKeys(program, limit)
+  mut keys: List<str> = []
+  for n in tree.program.nodes:
+    if n.line < 1:
+      now keys.push("")
+      continue
+    line = n.line.add(first, saturate).sub(1, saturate)
+    now keys.push(f'${line}:${n.col}:${n.kind}')
+  mut out: List<int> = []
+  for found in rwPaired(keys, at):
+    now out.push(if found < 0: -1 else: found)
+  out

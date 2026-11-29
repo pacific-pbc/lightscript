@@ -1,0 +1,957 @@
+// package.lock for a program with a manifest. Ported
+// from the Rust lsc's lock and pick code, which was deleted with
+// the rest of the Rust lsc; this file is now the code itself.
+//
+// `lsc pkg lock <dir>` writes it: each dependency's name, where it is, its
+// tree hash (64 zeros for a path package, `pkgPathTree`) and its declared
+// capabilities. A build reads it and fails when the set of packages or any
+// package's capabilities differ, so a widening is a reviewed diff of the
+// lock file. Path packages are edited in place: `lsc pkg lock` and
+// `--check` walk their files for a link or a skipped folder, but neither a
+// build nor `--check` compares a hash of them.
+
+// What `lsc pkg add` and `lsc pkg update` bring to the lock they run.
+// `lsc pkg lock` itself passes none of it: `accept`, the
+// acceptances the command itself makes (`add`'s `NewPackage` for the
+// package it adds, whose new `Dep` line, with its explicit grant, is that
+// review); `yanked`, the yanked versions the command names, which this
+// one lock may select; `age_at`, the clock for the age rule on every
+// release new to the lock, for `add` and `update`; and `named`, the exact
+// versions the command names, which the age rule skips.
+struct PkgImplied:
+  accept: List<PkgAccept> = []
+  yanked: List<(str, PkgVersion)> = []
+  age_at: uint64 | null = null
+  named: List<(str, PkgVersion)> = []
+
+// How old a release must be before `add` or `update` picks it unnamed:
+// three days, in seconds.
+const pkg_min_age = 259200
+
+// A release's age, as a person reads it.
+fn pkgPickAge(published: uint64 | null, at_time: uint64) -> str:
+  time = published ?: return "has no publish time, so its age is unknown"
+  if time > at_time: return "was stamped after this machine's clock, so it counts as new"
+  secs = at_time.sub(time, saturate)
+  let n: uint64 = 0
+  let unit = "day"
+  if secs < 3600:
+    now n = secs / 60
+    now unit = "minute"
+  elif secs < 172800:
+    now n = secs / 3600
+    now unit = "hour"
+  else:
+    now n = secs / 86400
+  plural = if n == 1: "" else: "s"
+  f'was published ${n} ${unit}${plural} ago'
+
+// Whether the release is at least `pkg_min_age` old by `at_time`; one with
+// no time, or stamped after `at_time`, is not.
+fn pkgPickOldEnough(published: uint64 | null, at_time: uint64) -> bool:
+  time = published ?: return false
+  if time > at_time: return false
+  at_time.sub(time, saturate) >= pkg_min_age
+
+// The root manifest's `registry:`, as written.
+fn pkgRegistryText(set: PackageSet) -> str:
+  for m in set.manifests:
+    if m.package == "": return m.manifest.registry ?: ""
+  ""
+
+// A release's origin: its log entry when its registry has a log,
+// else the local registry directory.
+fn pkgReleaseOrigin(set: PackageSet, version: PkgVersion, logged: PkgRelease | null) -> PkgOrigin:
+  pkgReleaseOriginAt(pkgRegistryText(set), version, logged)
+
+// `pkgReleaseOrigin` from the registry as the lock records it, `registry`:
+// a package.lsc's `registry:`, or a deps.lsc's (deps_lock.lsc).
+fn pkgReleaseOriginAt(registry: str, version: PkgVersion, logged: PkgRelease | null) -> PkgOrigin:
+  if r := logged:
+    return PkgRegistryOrigin(
+      version: version
+      owner: pkgOwnerOf(r.name)
+      key: r.key
+      log: registry
+      index: r.index.to(uint64, saturate)
+    )
+  PkgLocalOrigin(version: version, registry: registry)
+
+// The tree package.lock records for every path dependency: 64 zeros, not
+// its files' hash. A build never compared that hash, so it
+// changed every dependent's lock on each edit of the dependency and made compiler PRs conflict.
+// The zeros keep the `tree` line, which every bootstrap seed's parser
+// requires.
+pub fn pkgPathTree() -> str:
+  "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+// The lock that `set`'s manifests describe now: each dependency, by its
+// release's snapshot, or, for a path dependency, the zero tree after its
+// directory is walked (`pkgPathTree`), then each version resolution only
+// visited.
+fn pkgCurrentLock[fs.read](set: PackageSet) -> PkgLock | CompileError | Diagnostic:
+  mut packages: List<PkgLocked> = []
+  for m in set.manifests:
+    if m.package == "": continue
+    caps = m.manifest.capabilities.sorted()
+    if release := m.release:
+      now packages.push(
+        PkgLocked(
+          name: m.manifest.name
+          tree: release.snapshot.hash
+          caps: caps
+          origin: pkgReleaseOrigin(set, release.version, m.logged)
+          only_requirements: false
+        )
+      )
+      continue
+    // A path dependency's tree is walked, so a link in it or a skipped
+    // folder at its root is refused as before, but recorded as zeros
+    // (`pkgPathTree`).
+    walked <= pathTreeHash(m.dir)
+    if walked is CompileError: return CompileError(message: f'${m.dir}: ${walked.message}')
+    here <= lockedPathOf(set.root, m)
+    if here is Diagnostic: return here
+    if here is CompileError: return here
+    now packages.push(
+      PkgLocked(
+        name: m.manifest.name
+        tree: pkgPathTree()
+        caps: caps
+        origin: PkgPathOrigin(path: here)
+        only_requirements: false
+      )
+    )
+  for v in set.visited:
+    now packages.push(
+      PkgLocked(
+        name: v.name
+        tree: v.snapshot.hash
+        caps: []
+        origin: pkgReleaseOrigin(set, v.version, v.logged)
+        only_requirements: true
+      )
+    )
+  PkgLock(packages: packages)
+
+// Refuses a new lock that takes a package the old lock has from a log out
+// of that log: a registry that stops showing its log is a downgrade.
+fn pkgRefuseDowngrade(old: PkgLock, new: PkgLock) -> null | CompileError:
+  for p in new.packages:
+    origin = p.origin
+    if origin is PkgLocalOrigin:
+      for o in old.packages:
+        before = o.origin
+        if o.name == p.name and before is PkgRegistryOrigin and before.log == origin.registry:
+          return CompileError(
+            message: f'package.lock has `${p.name}` from the log of `${origin.registry}`, but the registry now shows no log: the registry may be hiding its log, so the lock is unchanged'
+          )
+  null
+
+// The locked entry of `name` at `version` that is not only for its
+// requirements, or null.
+fn pkgLockedAt(lock: PkgLock, name: str, version: PkgVersion) -> PkgLocked | null:
+  shown = pkgVersionText(version)
+  for p in lock.packages:
+    if p.only_requirements or p.name != name: continue
+    if v := pkgLockedVersion(p):
+      if pkgVersionText(v) == shown: return p
+  null
+
+// Whether `list` names `name` at `version`.
+fn pkgNamedIn(list: List<(str, PkgVersion)>, name: str, version: PkgVersion) -> bool:
+  shown = pkgVersionText(version)
+  for pair in list:
+    (n, v) = pair
+    if n == name and pkgVersionText(v) == shown: return true
+  false
+
+// Yanks and owner changes against the old lock. A yanked version is
+// never a new selection, but one the old lock already selects stays, with
+// a warning. An owner whose keys changed after the old lock's entry gets
+// a notice; the lock's `key` lines show the change as a diff.
+fn pkgJudgeMarks[log](set: PackageSet, old: PkgLock, implied: PkgImplied) -> null | CompileError:
+  for m in set.manifests:
+    release = m.release ?: continue
+    logged = m.logged ?: continue
+    judged <= pkgJudgeMark(m.manifest.name, release.version, logged, old, implied)
+    judged!
+  null
+
+// `pkgJudgeMarks` for one release of the build: `logged` is its log
+// entry. deps.lock's lock reads it for each release it selects
+// (deps_lock.lsc, `depsLock`).
+fn pkgJudgeMark[log](
+  name: str
+  release_version: PkgVersion
+  logged: PkgRelease
+  old: PkgLock
+  implied: PkgImplied
+) -> null | CompileError:
+  version = pkgVersionText(release_version)
+  locked = pkgLockedAt(old, name, release_version)
+  if reason := logged.yanked:
+    // A yanked version the command names may be taken, loudly.
+    named = pkgNamedIn(implied.yanked, name, release_version)
+    if locked is null and not named:
+      return CompileError(
+        message: f'`${name}` ${version} is yanked: ${reason}: require a version that is not yanked'
+      )
+    _ <= log.err(f'warning: `${name}` ${version} is yanked: ${reason}; the lock keeps it')
+  let earlier = false
+  for p in old.packages:
+    origin = p.origin
+    if (
+      p.name == name
+      and origin is PkgRegistryOrigin
+      and origin.index.to(int, saturate) < logged.owner_since
+    ):
+      now earlier = true
+  if earlier:
+    _ <= log.err(
+      f'notice: the owner `${pkgOwnerOf(name)}` changed its keys at log entry ${logged.owner_since}, after this lock\'s entry for `${name}`: review the `key` lines in the diff'
+    )
+  null
+
+// The signing key of a locked package, or null for one with no log.
+fn pkgLockedKey(p: PkgLocked) -> str | null:
+  origin = p.origin
+  if origin is PkgRegistryOrigin: return origin.key
+  null
+
+// The registry packages of `lock` that a build compiles: a path package
+// is code in this repository, whose changes, and the grant that allows
+// them, are reviewed with it.
+fn pkgGatedPackages(lock: PkgLock) -> List<PkgLocked>:
+  mut out: List<PkgLocked> = []
+  for p in lock.packages:
+    if p.only_requirements or p.origin is PkgPathOrigin: continue
+    now out.push(p)
+  out
+
+// Whether the acceptance `a` covers the change `c`.
+fn pkgAcceptCovers(a: PkgAccept, c: PkgAccept) -> bool:
+  if a.kind != c.kind or a.pkg != c.pkg: return false
+  if a.kind == "NewKey": return a.key == c.key
+  if a.kind == "MoreCaps":
+    for x in c.caps:
+      if not a.caps.contains(x): return false
+  true
+
+// The update gates. Against the old
+// lock, `lsc pkg lock` fails until the root manifest's `accept:` names:
+// 1. a signing key new for a package (`NewKey`); an owner transfer is
+//    always one, since the owner is part of the package name;
+// 2. a package new to the build that holds capabilities (`NewPackage`);
+// 3. a package that declares capabilities its locked version did not
+//    (`MoreCaps`).
+//
+// An acceptance that the new lock already records is stale: a warning
+// names it, so CI's `lock --check` stays green after an update lands. One
+// that names a change that did not happen is an error. With no old lock,
+// nothing is gated, and the audit of every package with capabilities is
+// printed instead: `lock --check` in CI is the gate with force there.
+fn pkgGates[clock, env, fs.read, fs.write, log, proc, random](
+  set: PackageSet
+  old: PkgLock | null
+  new: PkgLock
+  implied: PkgImplied
+) -> null | CompileError:
+  let root: Manifest | null = null
+  for m in set.manifests:
+    if m.package == "" and root is null: now root = m.manifest
+  manifest = root ?: return CompileError(message: "no package.lsc")
+  gated <= pkgGateChanges(
+    set.root
+    PkgGateFile(
+      lock: "package.lock"
+      manifest: shownPath(under(set.root, "package.lsc"))
+      where: f'`accept:` in ${shownPath(under(set.root, "package.lsc"))}'
+      drop: "`accept:`"
+      add_pre: ""
+      add_post: ""
+    )
+    manifest
+    old
+    new
+    implied
+  )
+  gated
+
+// Where the gates' messages point: the lock file's name, the manifest
+// file's path, and where an acceptance is written (`where`). package.lsc
+// has `accept:`; deps.lsc has one `Accept(accept: [...])` entry in its list
+// (deps_lock.lsc). `drop` is where a stale acceptance is removed from;
+// `add_pre` and `add_post` wrap the line to add in the error.
+struct PkgGateFile:
+  lock: str
+  manifest: str
+  where: str
+  drop: str
+  add_pre: str
+  add_post: str
+
+// `pkgGates` over the manifest whose `accept` holds the acceptances (and,
+// for the audit of a new lock, whose `deps` hold the grants).
+fn pkgGateChanges[clock, env, fs.read, fs.write, log, proc, random](
+  root_dir: str
+  file: PkgGateFile
+  manifest: Manifest
+  old: PkgLock | null
+  new: PkgLock
+  implied: PkgImplied
+) -> null | CompileError:
+  // The manifest's acceptances, and those `add` makes itself.
+  mut accepts: List<PkgAccept> = []
+  for a in manifest.accept:
+    now accepts.push(a)
+  for a in implied.accept:
+    now accepts.push(a)
+  manifest_path = file.manifest
+  new_pkgs = pkgGatedPackages(new)
+  previous = old ?: PkgLock(packages: [])
+  old_pkgs = pkgGatedPackages(previous)
+  if old is null:
+    mut capable: List<PkgLocked> = []
+    for p in new_pkgs:
+      if p.caps.length() > 0: now capable.push(p)
+    if capable.length() > 0:
+      // A deps.lsc program grants no package, so its audit has no grant.
+      grants = file.lock == "package.lock"
+      _ <= log.err(
+        f'${file.lock} is new, so the update gates have nothing to compare; these packages hold capabilities:'
+      )
+      audit <= pkgAuditPackages(root_dir, PkgLock(packages: capable), manifest, false, grants)
+      let text = audit!.text
+      // The text ends with its own line break, which `log.err` adds.
+      if text.endsWith("\n"):
+        now text = text.slice(0, text.length().sub(1, saturate)) ?: text
+      _ <= log.err(text)
+    return null
+  // Each change the gates see, as the acceptance line that covers it.
+  mut whys: List<str> = []
+  mut changes: List<PkgAccept> = []
+  for p in new_pkgs:
+    // Every locked version of the package: a lock can hold two lines.
+    mut before: List<PkgLocked> = []
+    for o in old_pkgs:
+      if o.name == p.name: now before.push(o)
+    if before.length() == 0:
+      if p.caps.length() > 0:
+        now whys.push(f'`${p.name}` is new to the build and holds ${joinTexts(p.caps, " ")}')
+        now changes.push(PkgAccept(kind: "NewPackage", pkg: p.name))
+      continue
+    key = pkgLockedKey(p)
+    if k := key:
+      // A key that no locked version of the package was signed by.
+      let known = false
+      for o in before:
+        if (pkgLockedKey(o) ?: "") == k and pkgLockedKey(o) is str: now known = true
+      if not known:
+        fp <= pkgSignFingerprint(k)
+        found_fp = fp!
+        now whys.push(f'`${p.name}` is signed by a key new to ${file.lock}, ${found_fp}')
+        now changes.push(PkgAccept(kind: "NewKey", pkg: p.name, key: found_fp))
+    else:
+      // A signed package that now comes from a registry with no
+      // log: the loss of a signature is gated.
+      let signed = false
+      for o in before:
+        if pkgLockedKey(o) is str: now signed = true
+      if signed:
+        now whys.push(f'`${p.name}` was signed, and now comes unsigned from a registry with no log')
+        now changes.push(PkgAccept(kind: "Unsigned", pkg: p.name))
+    // Against every locked version's capabilities together.
+    mut added: List<str> = []
+    for c in p.caps:
+      let had = false
+      for o in before:
+        if o.caps.contains(c): now had = true
+      if not had: now added.push(c)
+    if added.length() > 0:
+      now whys.push(
+        f'`${p.name}` now declares ${joinTexts(added, " ")}, which no locked version did'
+      )
+      now changes.push(PkgAccept(kind: "MoreCaps", pkg: p.name, caps: added))
+  mut lines: List<str> = []
+  let i = 0
+  for c in changes:
+    why = whys.get(i) ?: ""
+    now i = i.add(1, saturate)
+    let accepted = false
+    for a in accepts:
+      if pkgAcceptCovers(a, c): now accepted = true
+    if not accepted:
+      now lines.push(
+        f'  ${why}: if you accept it, add ${file.add_pre}${pkgAcceptText(c)}${file.add_post}'
+      )
+  if lines.length() > 0:
+    return CompileError(
+      message: f'the update needs review; each change below is accepted by one line in ${file.where}:\n${joinTexts(lines, "\n")}'
+    )
+  // Acceptances that match no change: stale, or naming none that happened.
+  for a in manifest.accept:
+    let matched = false
+    for c in changes:
+      if pkgAcceptCovers(a, c): now matched = true
+    if matched: continue
+    let current: PkgLocked | null = null
+    for p in new_pkgs:
+      if current is null and p.name == a.pkg: now current = p
+    let recorded = false
+    if found := current:
+      if a.kind == "NewKey":
+        if k := pkgLockedKey(found):
+          fp <= pkgSignFingerprint(k)
+          if fp is str: now recorded = fp == a.key
+      elif a.kind == "NewPackage":
+        now recorded = true
+      elif a.kind == "Unsigned":
+        now recorded = pkgLockedKey(found) is null
+      else:
+        let all = true
+        for c in a.caps:
+          if not found.caps.contains(c): now all = false
+        now recorded = all
+    if recorded:
+      _ <= log.err(
+        f'warning: ${manifest_path}: `${pkgAcceptText(a)}` is recorded in ${file.lock} now; remove it from ${file.drop}'
+      )
+    else:
+      return CompileError(
+        message: f'${manifest_path}:${a.line}: `${pkgAcceptText(a)}` names a change the build does not have: remove it, or check the package and key'
+      )
+  null
+
+// A capability set as an audit shows it: `none`, or widest first.
+fn pkgAuditWords(caps: List<str>) -> str:
+  if caps.length() == 0: return "none"
+  joinTexts(pkgAuditSorted(caps), " ")
+
+// An audit's report, and what fails it, counted as the report is
+// written, never parsed back out of its text: `advisories`, the advisory
+// hits; `missing`, the packages missing a review that `require_review`
+// asks for.
+struct PkgAudit:
+  text: str
+  advisories: int
+  missing: int
+
+// `lsc pkg audit <dir>`: every package in the lock, the widest
+// capabilities first, with its grant, its origin and key, and
+// its yank or block as the trust record last saw it. It reads only the
+// lock, the manifests on disk and the cache: no network.
+fn pkgAudit[clock, env, fs.read, fs.write, log, proc, random](
+  dir: str
+) -> PkgAudit | CompileError | Diagnostic:
+  lock_file = under(dir, "package.lock")
+  read <= fs.readTextStrict(lock_file)
+  if read is IoError:
+    return CompileError(
+      message: f'${shownPath(lock_file)} does not exist: run `lsc pkg lock ${dir}`'
+    )
+  parsed = pkgLockParse(read)
+  if parsed is CompileError: return CompileError(message: f'${dir}: ${parsed.message}')
+  text <= fs.readTextStrict(under(dir, "package.lsc"))
+  if text is IoError: return CompileError(message: f'`${dir}` has no package.lsc')
+  manifest = manifestAt(text, "package.lsc")
+  if manifest is Diagnostic or manifest is CompileError: return manifest
+  audit <= pkgAuditPackages(dir, parsed, manifest, true, true)
+  audit
+
+// The audit of the packages in `lock` for the root package in `root`:
+// each package, the widest capabilities first, then by name, with its
+// grant, its origin, its key and its yank or block as the trust record
+// last saw it (with `with_grants` false, as for a deps.lsc, whose
+// programs grant no package, the grant line says so). With
+// `with_advisories`, as `lsc pkg audit` runs it, the
+// advisories and the review records the cache holds count too: the
+// criteria that records by `reviewers:` meet, a review `require_review`
+// asks for and that is missing, and each advisory that affects a
+// package's version. Without, as `pkgGates` prints it for a new lock,
+// neither is read. Every line is escaped (pkg_audit.lsc,
+// `pkgAuditPrintable`).
+fn pkgAuditPackages[clock, env, fs.read, fs.write, log, proc, random](
+  root: str
+  lock: PkgLock
+  manifest: Manifest
+  with_advisories: bool
+  with_grants: bool
+) -> PkgAudit | CompileError:
+  // The advisories the cache holds, from the last `lsc pkg fetch`, each
+  // source on its own: no source can shadow another's advisory by
+  // reusing its id.
+  cache = pkgCacheDir()!
+  mut advisories: List<(str, PkgAdvisory)> = []
+  // The review records the cache holds, from every repository.
+  mut records: List<PkgReviewRecord> = []
+  if with_advisories:
+    for source in pkgAdvisorySources(root, manifest)!:
+      cached <= pkgOsvCached(cache, source)
+      (list, _) = cached!
+      for a in list:
+        now advisories.push((pkgLocationDisplay(source), a))
+    for source in manifest.audits:
+      held <= pkgReviewCached(cache, pkgLocationParse(source, root)!)
+      for r in held!:
+        now records.push(r)
+  // The grant of each direct dependency, by package name.
+  mut grants: List<(str, List<str>)> = []
+  for dep in manifest.deps:
+    if dep.pkg != "":
+      now grants.push((dep.pkg, dep.grant))
+      continue
+    text <= readManifestText(under(under(root, dep.path), "package.lsc"))
+    if found := text:
+      parsed = parseManifest(found)
+      if parsed is Manifest: now grants.push((parsed.name, dep.grant))
+  mut packages: List<PkgLocked> = []
+  for p in lock.packages:
+    if not p.only_requirements: now packages.push(p)
+  sorted = packages.sortedWith((a, b) => pkgAuditOrder(a, b))
+  let out = ""
+  let hits = 0
+  let missing = 0
+  for p in sorted:
+    let version = ""
+    if v := pkgLockedVersion(p): now version = " " + pkgVersionText(v)
+    now out = out + f'${p.name}${version}\n'
+    now out = out + f'  caps     ${pkgAuditWords(p.caps)}\n'
+    let grant = "through a dependency's grant"
+    if not with_grants: now grant = "no grant layer: a deps.lsc program grants no package"
+    let granted = not with_grants
+    for g in grants:
+      (n, given) = g
+      if not granted and n == p.name:
+        now grant = pkgAuditWords(given)
+        now granted = true
+    now out = out + f'  grant    ${grant}\n'
+    origin = p.origin
+    if origin is PkgPathOrigin:
+      now out = out + f'  origin   path ${origin.path}\n'
+    elif origin is PkgLocalOrigin:
+      now out = out + f'  origin   registry ${origin.registry}, with no log: unsigned\n'
+    elif origin is PkgRegistryOrigin:
+      fp <= pkgSignFingerprint(origin.key)
+      shown_key = if fp is str: fp else: origin.key
+      now out = out + f'  origin   registry ${origin.log}, log entry ${origin.index}\n'
+      now out = out + f'  signed   owner ${origin.owner}, key ${shown_key}\n'
+      let state = "no yank or block recorded"
+      location = pkgLocationParse(origin.log, root)
+      if location is PkgDir or location is PkgUrl:
+        status <= pkgLoadStatus(cache, location)
+        if mark := pkgStatusMark(status, p.name, origin.version):
+          (_, message) = mark
+          now state = message
+      now out = out + f'  state    ${state}\n'
+    // Review records, when the manifest asks for them: the
+    // criteria that records by `reviewers:` meet for this tree.
+    asked = manifest.audits.length() > 0 or manifest.require_review.length() > 0
+    if with_advisories and asked:
+      let seen: str | null = null
+      if origin is PkgRegistryOrigin:
+        log_at = pkgLocationParse(origin.log, root)
+        if log_at is PkgDir or log_at is PkgUrl:
+          verified <= pkgSeenOrigin(cache, log_at)
+          now seen = verified
+      let met: List<str> = []
+      if o := seen:
+        counted <= pkgReviewCriteriaMet(records, manifest.reviewers, o, p.name, p.tree)
+        now met = counted!
+      mut needs: List<str> = []
+      for c in p.caps:
+        if pkgReviewNeeded(manifest.require_review, c): now needs.push(c)
+      if origin is PkgPathOrigin:
+        // A path package is code in this repository, reviewed with it,
+        // as the gates treat it.
+        now out = out + "  review   path: reviewed with this repository\n"
+      else:
+        if met.length() == 0:
+          now out = out + "  review   none\n"
+        else:
+          now out = out + f'  review   ${joinTexts(met, " ")}\n'
+        if needs.length() > 0 and not met.contains("safe-to-run"):
+          now out = (
+            out
+            + f'  review   missing: a `safe-to-run` record by a listed reviewer, which `require_review` asks for ${joinTexts(needs, " ")}\n'
+          )
+          now missing = missing.add(1, saturate)
+    if locked := pkgLockedVersion(p):
+      for entry in advisories:
+        (source, a) = entry
+        if hit := pkgAdvisoryAffects(a, p.name, locked):
+          let fix = "no fixed version named"
+          if fixed := hit.fixed: now fix = f'fixed in ${pkgVersionText(fixed)}'
+          // Escaped before it joins the report, so a newline in a
+          // summary cannot forge a line.
+          line = f'advisory ${a.id}: ${a.summary} (${fix}; from ${source})'
+          now out = out + f'  ${pkgAuditPrintable(line)}\n'
+          now hits = hits.add(1, saturate)
+  // Every line may hold text from a package or a registry: escape it.
+  let text = ""
+  for line in textLines(out):
+    now text = text + pkgAuditPrintable(line) + "\n"
+  PkgAudit(text: text, advisories: hits, missing: missing)
+
+// Whether `require_review` asks for a review of a package that declares
+// `cap`: an entry names it, either written with or without `?` (a
+// granted `proc?` is `proc`), or one names
+// a capability it holds part of or that holds part of it, as `fs` and
+// `fs.write`, so no spelling of a capability the policy names escapes it.
+fn pkgReviewNeeded(require_review: List<str>, cap: str) -> bool:
+  plain = plainCapability(cap)
+  for r in require_review:
+    asked = plainCapability(r)
+    if covers(asked, plain) or covers(plain, asked): return true
+  false
+
+// The audit's order: the widest capabilities first, then by name.
+fn pkgAuditOrder(a: PkgLocked, b: PkgLocked) -> int:
+  wa = pkgAuditWidest(a.caps)
+  wb = pkgAuditWidest(b.caps)
+  if wa < wb: return -1
+  if wa > wb: return 1
+  if a.name < b.name: return -1
+  if a.name > b.name: return 1
+  0
+
+// The age rule on what `add` and `update` resolve: each
+// release from a log that is new to the lock must be at least 3 days old,
+// dependencies of dependencies included, unless the command names it
+// (each exact `@<version>` of an `add` with several packages). Minimal
+// Version Selection can select more than the command picked.
+fn pkgOldEnough(
+  set: PackageSet
+  old: PkgLock
+  at_time: uint64
+  named: List<(str, PkgVersion)>
+) -> null | CompileError:
+  mut young: List<str> = []
+  for m in set.manifests:
+    release = m.release ?: continue
+    logged = m.logged ?: continue
+    name = m.manifest.name
+    locked = pkgLockedAt(old, name, release.version) is PkgLocked
+    is_named = pkgNamedIn(named, name, release.version)
+    if locked or is_named or pkgPickOldEnough(logged.published, at_time): continue
+    mut by: List<str> = []
+    for o in set.manifests:
+      for d in o.manifest.deps:
+        if d.pkg == name:
+          now by.push(o.manifest.name)
+          break
+    now young.push(
+      f'  `${name}` ${pkgVersionText(release.version)}, which ${joinTexts(by, " and ")} requires, ${pkgPickAge(logged.published, at_time)}'
+    )
+  if young.length() == 0: return null
+  CompileError(
+    message: f'the build would take releases younger than 3 days, which `lsc pkg add` and `update` take only when the command names them:\n${joinTexts(young, "\n")}\nwait until they are 3 days old, or name each with `lsc pkg add` or `lsc pkg update` and its version'
+  )
+
+// `lsc pkg lock [--check]`: the lock the manifests describe now, against
+// the old lock, which must parse; then the downgrade check, the yank
+// marks, the update gates and, for `add` and `update`, the age rule; with
+// `check`, an error where the file differs from it, else the file written
+// through a rename, after every check, so a failure leaves the old lock.
+fn pkgWriteLock[clock, env, fs.read, fs.write, log, proc, random](
+  set: PackageSet
+  check: bool
+  implied: PkgImplied
+) -> null | CompileError | Diagnostic:
+  file = under(set.root, "package.lock")
+  path = shownPath(file)
+  current <= pkgCurrentLock(set)
+  // A Diagnostic from pkgCurrentLock returns from pkgWriteLock before
+  // that function reads or replaces package.lock, so the existing lock
+  // remains unchanged (`lockedPathOf`). So does a path the lock cannot
+  // hold (`pkgLockablePath`), through `current!` below.
+  if current is Diagnostic:
+    return current
+  new = current!
+  // No old lock means no file. A file that does not parse is an error, so
+  // one bad edit never turns the gates off.
+  read <= fs.readTextStrict(file)
+  let old: PkgLock | null = null
+  let found = ""
+  if read is IoError:
+    // Only a missing file is no lock; one that cannot be read
+    // fails.
+    missing <= missingFile(file, read)
+    if not missing:
+      reason <= osReason(file, read)
+      return CompileError(message: f'cannot read ${path}: ${reason}')
+  else:
+    parsed = pkgLockParse(read)
+    if parsed is CompileError:
+      return CompileError(
+        message: f'${path}: ${parsed.message}: fix it, or restore it from version control'
+      )
+    now old = parsed
+    now found = read
+  old_lock = old ?: PkgLock(packages: [])
+  pkgRefuseDowngrade(old_lock, new)!
+  judged <= pkgJudgeMarks(set, old_lock, implied)
+  judged!
+  gated <= pkgGates(set, old, new, implied)
+  gated!
+  if age_at := implied.age_at: pkgOldEnough(set, old_lock, age_at, implied.named)!
+  text = pkgLockWrite(new)
+  if check:
+    if found != text:
+      return CompileError(
+        message: f'${path} is not current: run `lsc pkg lock ${shownPath(set.root)}` and review the diff'
+      )
+    return null
+  written <= pkgWriteAtomic(file, text.bytes())
+  if written is CompileError:
+    return CompileError(message: f'cannot write ${path}: ${written.message}')
+  null
+
+// Where a build's advisories come from: its registry's
+// `advisories/`, and each source in the root manifest's `advisories:`.
+fn pkgAdvisorySources(root: str, manifest: Manifest) -> List<PkgLocation> | CompileError:
+  mut out: List<PkgLocation> = []
+  if r := manifest.registry: now out.push(pkgLocationJoin(pkgLocationParse(r, root)!, "advisories"))
+  for s in manifest.advisories:
+    now out.push(pkgLocationParse(s, root)!)
+  out
+
+// `lsc pkg fetch <dir>`: each locked registry package from the registry
+// into the cache, checked against the lock's tree hash; a logged release
+// in the log, signed, and with the locked tree, entry, owner and key.
+// Then the advisories and the review records, into the cache, so `lsc pkg
+// audit` needs no network.
+fn pkgFetchLocked[clock, env, fs.read, fs.write, log, proc, random](
+  dir: str
+) -> null | CompileError | Diagnostic:
+  lock_file = under(dir, "package.lock")
+  read <= fs.readTextStrict(lock_file)
+  if read is IoError:
+    return CompileError(
+      message: f'${shownPath(lock_file)} does not exist: run `lsc pkg lock ${dir}`'
+    )
+  parsed = pkgLockParse(read)
+  if parsed is CompileError: return CompileError(message: f'${dir}: ${parsed.message}')
+  cache = pkgCacheDir()!
+  entries <= pkgFetchEntries(dir, parsed, cache)
+  if entries is Diagnostic or entries is CompileError: return entries
+  // A manifest that does not parse is an error, as in `lock`, never a
+  // skipped mirror.
+  text <= fs.readTextStrict(under(dir, "package.lsc"))
+  if text is IoError: return CompileError(message: f'`${dir}` has no package.lsc')
+  manifest = (manifestAt(text, "package.lsc"))!
+  for source in pkgAdvisorySources(dir, manifest)!:
+    mirrored <= pkgOsvMirror(cache, source)
+    mirrored!
+  for source in manifest.audits:
+    mirrored <= pkgReviewMirror(cache, pkgLocationParse(source, dir)!)
+    mirrored!
+  null
+
+// Each registry package of `lock`, the lock beside `dir` (package.lock,
+// or deps.lock: deps_lock.lsc), from its registry into `cache`,
+// checked against the lock: a logged release in the log, signed, and
+// with the locked tree, entry, owner and key.
+fn pkgFetchEntries[clock, env, fs.read, fs.write, log, proc, random](
+  dir: str
+  lock: PkgLock
+  cache: str
+) -> null | CompileError | Diagnostic:
+  for p in lock.packages:
+    origin = p.origin
+    if origin is PkgRegistryOrigin:
+      version = pkgVersionText(origin.version)
+      registry = pkgLocationParse(origin.log, dir)!
+      trust <= pkgLoadTrust(cache, registry)
+      verified <= pkgVerifyRelease(registry, trust!, p.name, origin.version)
+      (release, seen) = verified!
+      if release.tree != p.tree or release.index != origin.index.to(int, saturate):
+        return CompileError(
+          message: f'`${p.name}` ${version} in the registry\'s log states tree ${release.tree} at entry ${release.index}, but the lock records ${p.tree} at entry ${origin.index}: run `lsc pkg lock ${dir}` and review the diff'
+        )
+      if pkgOwnerOf(p.name) != origin.owner or release.key != origin.key:
+        return CompileError(
+          message: f'`${p.name}` ${version} in the registry\'s log is signed by `${release.key}` of the owner `${pkgOwnerOf(p.name)}`, but the lock records `${origin.key}` of `${origin.owner}`: run `lsc pkg lock ${dir}` and review the diff'
+        )
+      saved <= pkgSaveSeen(cache, registry, seen)
+      saved!
+      status <= pkgSaveStatus(cache, registry, release, seen.checkpoint)
+      status!
+      if reason := release.blocked:
+        return CompileError(
+          message: f'`${p.name}` ${version} is blocked: ${reason}: require another version, then run `lsc pkg lock ${dir}`'
+        )
+      if reason := release.yanked:
+        if not p.only_requirements:
+          _ <= log.err(f'warning: `${p.name}` ${version} is yanked: ${reason}')
+      fetched <= pkgStoreFetchAt(registry, cache, p.name, origin.version, p.tree)
+      fetched!
+    if origin is PkgLocalOrigin:
+      // `Path::join`: an absolute path replaces the directory.
+      local = if origin.registry.startsWith("/"): origin.registry else: under(dir, origin.registry)
+      fetched <= pkgStoreFetch(local, cache, p.name, origin.version, p.tree)
+      fetched!
+  null
+
+// `lsc pkg vendor <dir>`: each registry package of the build into
+// `<dir>/vendor/<tree hash>/`, from its checked snapshot, the visited
+// versions too, since an offline build re-runs the selection over them;
+// then each tree the lock no longer lists goes, so vendor/ holds exactly
+// the build.
+fn pkgVendor[fs.read, fs.write, proc](set: PackageSet) -> null | CompileError:
+  mut snapshots: List<PkgSnapshot> = []
+  for m in set.manifests:
+    if release := m.release: now snapshots.push(release.snapshot)
+  for v in set.visited:
+    now snapshots.push(v.snapshot)
+  vendor = under(set.root, "vendor")
+  mut written: List<str> = []
+  for snapshot in snapshots:
+    hex = if snapshot.hash.startsWith("sha256:"):
+      sliceText(snapshot.hash.bytes(), 7, snapshot.hash.bytes().length())
+    else:
+      snapshot.hash
+    now written.push(hex)
+    target = under(vendor, hex)
+    there <= pkgFollowedExists(target)
+    if not there:
+      stored <= pkgWriteAtomically(snapshot, target)
+      stored!
+  // `projectNames`, so a name that is not UTF-8, never a snapshot's,
+  // is passed over alone; `fs.list` would fail the folder and prune none.
+  listed <= projectNames(vendor)
+  if listed is IoError: return null
+  for name in listed:
+    if not lowerHex(name, 64) or written.contains(name): continue
+    target = under(vendor, name)
+    // Rust's `remove_dir_all` unlinks a link and removes a directory, but
+    // leaves any other entry and fails.
+    info <= fs.info(target)
+    if info is IoError:
+      reason <= osReason(target, info)
+      return CompileError(message: f'cannot remove ${target}: ${reason}')
+    if info.kind != "dir" and info.kind != "link":
+      return CompileError(message: f'cannot remove ${target}: Not a directory (os error 20)')
+    removed <= fs.removeTree(target)
+    if removed is TreeError:
+      return CompileError(message: f'cannot remove ${target}: ${removed.message}')
+  null
+
+// Whether anything is at `path` once links are followed, as Rust's
+// `Path::exists` tests it.
+fn pkgFollowedExists[fs.read](path: str) -> bool:
+  real <= fs.realPath(path)
+  if real is IoError: return false
+  info <= fs.info(real)
+  info is FileInfo
+
+// What package.lock records for the path package `m`: its folder as the
+// manifests spell it (`pkgSpelledPath`) where that spelling names the
+// folder read (`pkgTrustedSpelling`), else by real paths.
+// A Diagnostic from the spelling check propagates before package.lock is
+// replaced, preserving the old lock when that check encounters U+FFFD.
+// An unrepresentable spelling falls back to the
+// real path; if that path contains a space or newline or ends in a
+// carriage return, locking fails before replacing package.lock
+// (`pkgLockablePath`).
+fn lockedPathOf[fs.read](root: str, m: ReadManifest) -> str | CompileError | Diagnostic:
+  trusted <= pkgTrustedSpelling(root, m.dir, m.spelled)
+  if trusted is Diagnostic: return trusted
+  if trusted != "": return trusted
+  real <= relativePath(root, m.dir)
+  if not pkgLockablePath(real):
+    return CompileError(
+      message: f'package.lock cannot record `${m.manifest.name}` in `${real}`: a path containing a space or newline, or ending in a carriage return, does not round-trip; move or rename its folder'
+    )
+  real
+
+// Capabilities as the lock's messages show them.
+fn capsShown(caps: List<str>) -> str:
+  if caps.length() == 0: return "nothing"
+  joinTexts(caps, " ")
+
+// Where an origin is, as `verifyLock`'s message shows it.
+fn pkgOriginShown(o: PkgOrigin) -> str:
+  if o is PkgPathOrigin: return o.path
+  if o is PkgRegistryOrigin: return o.log
+  f'${o.registry} ${pkgVersionText(o.version)}'
+
+// Checks package.lock against the manifests, on every build: the lock
+// must exist when there are dependencies and must match their package
+// names, recorded origins and capabilities; a path origin is compared as
+// its spelling where that names the folder read (`pkgTrustedSpelling`),
+// else by real paths. Two major lines of one
+// package are two entries; the same name from another place is another
+// package. A registry entry's tree is checked when it is fetched or read
+// from the cache, and a path entry's is zeros (`pkgPathTree`), so no tree
+// is the build's to compare.
+fn verifyLock[fs.read](set: PackageSet) -> null | CompileError | Diagnostic:
+  root = shownPath(set.root)
+  file = under(set.root, "package.lock")
+  path = shownPath(file)
+  fix = f'run `lsc pkg lock ${root}` and review the diff'
+  mut deps: List<ReadManifest> = []
+  for m in set.manifests:
+    if m.package != "": now deps.push(m)
+  // `fs.readTextStrict` fails on a file that is not UTF-8 as on a missing
+  // one.
+  read <= fs.readTextStrict(file)
+  let text: str | null = null
+  if read is str: now text = read
+  if text is null:
+    if deps.length() == 0: return null
+    return CompileError(message: f'${path} does not exist: ${fix}, then commit it')
+  parsed = pkgLockParse(text)
+  if parsed is CompileError: return CompileError(message: f'${root}: ${parsed.message}')
+  lock = parsed
+  for p in lock.packages:
+    valid = validateCapabilities(p.caps, 0, 0)
+    if valid is Diagnostic:
+      return CompileError(message: f'${path}: `${p.name}`: ${valid.message}: ${fix}')
+  for m in deps:
+    name = m.manifest.name
+    let line: str | null = null
+    if release := m.release: now line = pkgLineText(pkgVersionLine(release.version))
+    let entry: PkgLocked | null = null
+    for p in lock.packages:
+      if entry is PkgLocked or p.only_requirements or p.name != name: continue
+      let locked_line: str | null = null
+      if v := pkgLockedVersion(p): now locked_line = pkgLineText(pkgVersionLine(v))
+      if locked_line == line: now entry = p
+    found = (
+      entry
+      ?: return CompileError(message: f'`${name}` is a new dependency, not in ${path}: ${fix}')
+    )
+    let here: PkgOrigin = PkgPathOrigin(path: "")
+    if release := m.release:
+      now here = pkgReleaseOrigin(set, release.version, m.logged)
+    else:
+      // The spelling only where it names the folder read
+      // (`pkgTrustedSpelling`); else real paths, as before.
+      trusted <= pkgTrustedSpelling(set.root, m.dir, m.spelled)
+      if trusted is Diagnostic: return trusted
+      let relative = trusted
+      if relative == "":
+        real <= clearRelativePath(set.root, m.dir)
+        if real is Diagnostic: return real
+        now relative = real
+      now here = PkgPathOrigin(path: relative)
+    if not pkgSameOrigin(found.origin, here):
+      return CompileError(
+        message: f'`${name}` is now in `${pkgOriginShown(here)}`, but ${path} records `${pkgOriginShown(found.origin)}`: ${fix}'
+      )
+    caps = m.manifest.capabilities.sorted()
+    if caps != found.caps:
+      return CompileError(
+        message: f'`${name}` declares ${capsShown(caps)}, but ${path} records ${capsShown(found.caps)}: ${fix}'
+      )
+  for p in lock.packages:
+    if p.only_requirements: continue
+    let listed = false
+    for m in deps:
+      if m.manifest.name == p.name: now listed = true
+    if not listed:
+      return CompileError(
+        message: f'${path} lists `${p.name}`, which is no longer a dependency: ${fix}'
+      )
+  null

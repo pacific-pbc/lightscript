@@ -1,0 +1,2514 @@
+// The walk from the checked tree to compiler/codegen's ops, once for every
+// target.
+//
+// Each binding is the value its frame slot numbers: check.lsc gives the
+// parameters the first slots, as the ops want them. An expression's
+// result is an operand: a literal is a constant, a name is its binding's
+// value, and anything else writes a temporary value after the slots.
+// Temporaries are a stack: once an op has read its operands' values, they
+// are free, and the op's own result may take the first of them. A
+// statement frees every temporary it made.
+
+import codegen
+
+// The innermost loop's condition and end, and the lengths of
+// `Lowering.held`, `Lowering.pins` and `Lowering.task_scopes` as its body
+// begins: `break` and `continue` release the bindings and the pins from
+// there on (lower_frees.lsc, `leaveLoop`), and join the task scopes
+// (lower_tasks.lsc, `joinTasks`).
+struct Frame:
+  top: int
+  end: int
+  held: int
+  pins: int
+  task_scopes: int
+  // The checker's types, as `Lowering.facts` held them when the frame was
+  // made (`bodyFrame`, `withFacts`), which each node's steps read here
+  // rather than bind (`lowerNodeAs`). A frame is made again where
+  // `l.facts` changes (lower_typed.lsc, `lowerOptionalCall`) and where a
+  // frame kept for later is used (lower_regions.lsc), so it always holds
+  // what `l.facts` holds.
+  facts: TypeFacts | null
+
+// The frame of a body that no loop is around: a function's, a closure's,
+// a generator's or a task's.
+fn bodyFrame(l: Lowering) -> Frame:
+  Frame(top: -1, end: -1, held: 0, pins: 0, task_scopes: 0, facts: l.facts)
+
+// Frame `f`, with the checker's types as `l.facts` holds them now.
+fn withFacts(l: Lowering, f: Frame) -> Frame:
+  Frame(...f, facts: l.facts)
+
+// The walk from the tree to the ops.
+struct Lowering:
+  nodes: List<Node>
+  checked: Checked
+  // The index in `Code.strings` of each string that `print` prints, by
+  // node.
+  strings: Map<int, int>
+  // The checker's types, on the typed path (lower_typed.lsc). `x?.m()`
+  // lowers `m` with facts of its own (`lowerOptionalCall`).
+  mut facts: TypeFacts | null
+  // The index of the first of heap.lsc's helper functions, after the
+  // program's own, on the typed path.
+  helpers: int
+  // The data items: heap.lsc's, then string literals'. In a job of a
+  // stage of several (lower_jobs.lsc, `lowerJobs`), only the items the
+  // job made: the stage's own come before them, `data_first` of them.
+  mut data: List<Bytes>
+  // How many data items come before `data`'s first: 0, but in a job,
+  // the stage's count as it began. The next item's index is
+  // `dataIndex`, never `data.length()` (`a writer reads only dataIndex`).
+  data_first: int
+  // Each `assign` node's field path.
+  paths: Map<int, List<str>>
+  // Each function's return type and parameter types, by index, on the
+  // typed path.
+  returns: List<int>
+  params: List<List<int>>
+  // Whether each function takes each of its parameters as `mut`, `mut
+  // self` among them, by index.
+  takes: List<List<bool>>
+  // Whether each function owns each of its parameters, by index, on the
+  // typed path (lower_moves.lsc).
+  owns: List<List<bool>>
+  // The function being walked, the type it returns (a closure's function
+  // returns what its literal does, which no index gives), the next free
+  // word of its frame area, and the value that holds its result's address,
+  // or -1.
+  mut func: int
+  mut result: int
+  mut area: int
+  mut sret: int
+  // The struct literal node that `lowerNode` builds straight at `sret`
+  // (lower_lists.lsc, `returnsInPlace`), or -1; and whether it just
+  // did, for `returnValue`, which then stores nothing.
+  mut into_sret: int
+  mut sret_built: bool
+  mut ops: List<codegen.Op>
+  mut labels: int
+  // The function's slot count, its next free value, and the most values
+  // it has used.
+  mut slots: int
+  mut values: int
+  mut most: int
+  // The values below every temporary that is in use at a call or a print:
+  // `Enter.kept`. The temporaries are a stack, so none from here on is in
+  // use at any call.
+  mut kept: int
+  // The slots of the bindings that a `decl` of the function made, whose
+  // references the function may give its result (lower_lists.lsc).
+  mut owned: Map<int, bool>
+  // Whether the function's places release what they hold; the bindings
+  // that hold references, innermost last; the copies that operands pin,
+  // which the nodes being walked release as they end; the nodes whose
+  // value took references of its own as their pins ended; the function's
+  // body; and the statement of a block being walked (lower_frees.lsc).
+  frees: bool
+  // Whether the function is the program's `main`, whose return ends the
+  // process, so it leaves its bindings of plain data unreleased
+  // (lower_frees.lsc, `releaseAll`).
+  ending: bool
+  mut held: List<HeldSlot>
+  mut pins: List<Pin>
+  mut counted: Map<int, bool>
+  // Each node's parent, on the typed path, and the new values that a pin
+  // holds as their parent reads them (`holdTemporary`, lower_frees.lsc).
+  parents: List<int>
+  mut temps: Map<int, bool>
+  mut body: int
+  mut stmt: int
+  // The node being lowered (`lowerNodeAs`), or -1, whose location
+  // each allocation names as its site (`allocSite`).
+  mut at: int
+  // Each function's index, by name, on the typed path: `rt.function`'s
+  // callee in a runtime unit (lower_runtime.lsc).
+  functions: Map<str, int>
+  // The target the ops are for, `x86_64-linux`, `arm64-linux` or
+  // `arm64-macos`: a system call's number is the target's own.
+  target: str
+  // The build's heap and stack budgets (`--memory`, `--stack`), which the
+  // heap unit's settings, a scheduled program's start and `mem` read.
+  budgets: Budgets
+  // The function each runtime unit export a program calls is, by symbol
+  // (units.lsc).
+  exports: Map<str, int>
+  // The functions lsc2 makes as it lowers, which follow heap.lsc's helpers,
+  // each one's place in `made` by its key (`madeFunctionKey`), and the frame word
+  // of the function's `==` work record, or -1; and, while lsc2 makes an
+  // `eq.T` that `==` calls with no work record (`opensFrames`), its type
+  // `T`, else -1 (lower_equality.lsc).
+  mut made: List<Made>
+  mut made_at: Map<str, int>
+  mut work: int
+  mut workless: int
+  // The cache value of each loop-invariant test of the loops being walked,
+  // by node (lower_invariants.lsc).
+  mut invariants: Map<int, int>
+  // The data address less the header of each invariant `Bytes` binding that
+  // a loop reads by index, by the name node of the read's receiver, worked
+  // out once before the loop (lower_invariants.lsc, `invariantBases`).
+  mut bases: Map<int, int>
+  // In a drops function that heap.lsc's `release` runs as it drains, such
+  // as a list buffer's `drops.T` (lower_frees.lsc, `lowerDrops`), the value
+  // of the buffer being dropped, whose releases go to `releaseInto`
+  // (`releaseBuffer`); else -1.
+  mut dropping: int
+  // While `xs.get(i) ?: fallback` lowers `xs.get(i)`, the `coalesce`
+  // node, which `listGet` then lowers whole, and the value it gives the
+  // result in (lower_lists.lsc, `listGetOr`), as `lowerBytesRead` lowers
+  // `b.u32Le(at) ?: fallback` (lower_bytes.lsc, `bytesReadOr`); `get_or`
+  // is -1 for none and -2 once one of them took it.
+  mut get_or: int
+  mut get_into: int
+  // While a take-and-null's decl lowers its `?:`, that `coalesce` node: its
+  // present side keeps the field's place, with no copy and no retain
+  // (lower_moves.lsc, item 6; lower_typed.lsc, `lowerCoalesce`); else -1.
+  mut null_take: int
+  // While a `decl` that borrows its element lowers its
+  // `r.get(i) ?: fallback`, that `coalesce` node: the present side gives
+  // the element where it lies and neither side takes references
+  // (borrow_fields.lsc, element locals; lower_lists.lsc, `getOrElement`);
+  // -1 for none; `borrow_given` is that node once `getOrElement` gave the
+  // element so. Under `LSC_BORROW_ELEMENTS=check`, `borrow_check` is the
+  // checked `decl`'s `coalesce`, and `borrow_slot` the frame word, in words
+  // from the frame's start, that its present side writes the element's
+  // address into (0 where the fallback was taken).
+  mut borrow_get: int = -1
+  mut borrow_given: int = -1
+  mut borrow_check: int = -1
+  mut borrow_slot: int = -1
+  // The `+` node that `now s = s + x` last lowered in place, writing the
+  // result into `s`'s own place, so that its `now` stores nothing
+  // (lower_strings.lsc, `appendedInPlace`); else -1.
+  mut in_place: int
+  // A bool binding's read that the `if` right after it branches on, by
+  // the read's name node, and the binding's value node, which that `if`
+  // branches on in its place (`substitutedHead`, `lowerBranch`).
+  mut substitutes: Map<int, int> = Map<int, int>()
+  // Each function's body, by index, the generator whose sequence
+  // function is being walked, or null, and the loops that each
+  // generator's `yield`s leave suspended, by function
+  // (lower_generators.lsc).
+  bodies: List<int>
+  mut gen: GenState | null
+  mut suspended: Map<int, List<Suspension>>
+  // The data item of each `rt.global` and `rt.external` symbol a runtime
+  // unit names, by symbol (lower_io.lsc).
+  mut named: Map<str, int>
+  // The value of each node that is lowered already: `x?.m()`'s receiver,
+  // without null, as `m` reads it, and a task's operands, as its run
+  // function reads them from its packet (lower_tasks.lsc).
+  mut given: Map<int, codegen.Operand>
+  // The thread-local item of each `rt.threadLocal` symbol a runtime unit
+  // names, by symbol, and each item's bytes as every thread's start
+  // (lower_runtime.lsc, `threadAddress`).
+  mut threads: Map<str, int>
+  mut tls: List<Bytes>
+  // The value that holds the marker of each open task scope, innermost
+  // last (lower_tasks.lsc).
+  mut task_scopes: List<int>
+  // Whether the function or closure being walked hands the tasks of its
+  // own scope (`task_scopes`' first) to its caller as it returns a value,
+  // since its result type holds a task (lower_tasks.lsc, `handsUp`).
+  mut hands_up: bool
+  // S1-13 (lower_cancel.lsc): the code that can wait; whether the
+  // function being walked checks for a stop after each wait; the markers
+  // among `task_scopes` of its `tasks.all:` blocks; and the site of
+  // each `task f(x)!` in its block, by `task` node.
+  waiting: Waiting
+  // Which `decl`s borrow their field's place (borrow_fields.lsc).
+  borrow_fields: BorrowFields
+  mut unwind: bool
+  mut stopping: List<int>
+  mut bubble_sites: Map<int, int>
+  // The labels of the steps of the function's stop exits, by step, and
+  // those placed already (lower_cancel.lsc, `stopExit`).
+  mut stop_exits: Map<str, int>
+  mut stop_placed: Map<int, bool>
+  // (stop_takes.lsc): each field of a `mut` parameter that
+  // the function being walked takes out for a change and has not stored
+  // back yet, and the refusal of the first stop check placed while one
+  // is out, which the function's lowering returns as it ends.
+  mut taken_out: List<TakenOut>
+  mut stop_take: codegen.CodegenError | null
+  // Where the program narrows a capability, the values it passes
+  // (lower_io.lsc, `passedCapabilities`): the capabilities each function
+  // takes values for, by index (`carriedNames`); the value of each one the
+  // function being walked holds, or null in a body that holds none, a
+  // closure's or a task's; such a body's, by function index, where the
+  // body that made it held each capability whole, as `main` does
+  // (`wholeCapabilities`); each explicit list's values, by call; the
+  // calls and operations that passed theirs, and those in the copies of a
+  // shared block that no code lowers, which pass theirs in the one copy
+  // that is lowered (lower_regions.lsc, `copiesPassed`); and, by call, how many values
+  // the packet of a task carries from a body that held a narrowed one
+  // (lower_tasks.lsc, `taskPacket`). `holds` is each function's
+  // capabilities, by index, in its order, whose values a generator's
+  // sequence function loads from its state (lower_generators.lsc).
+  // `splits` is whether the program splits `mem` anywhere (`splitsMemory`).
+  // `env_values` is `envValues`' scan: bit 1 where it makes an
+  // `env.with`, so that `env` is a value; bit 2 where it makes a
+  // `log.into`, so that `log` is (lower_io.lsc, `scanValue`).
+  carried: bool
+  carries: List<List<str>>
+  holds: List<List<str>>
+  splits: bool
+  env_values: int
+  mut caps: List<codegen.Operand> | null
+  mut whole: Map<int, List<codegen.Operand>>
+  mut explicit: Map<int, List<codegen.Operand>>
+  mut passed: Map<int, bool>
+  // L3.3: the program's location table of error traces, and the function
+  // each node's location names (lower_traces.lsc).
+  mut traces: Traces
+  mut tasked: Map<int, int>
+  // The block call's region whose code is being walked, or 0 for
+  // the function's own, and what each open region's exits and blocks
+  // need, by its number (lower_regions.lsc).
+  mut region: int
+  mut regions: Map<int, RegionView>
+  // A big block that its region's calls share, by the region's number,
+  // and, while the shared body's code is walked, where its stop goes
+  // (lower_regions.lsc, `SharedBlock`).
+  mut shared: Map<int, SharedBlock>
+  mut sharing: SharingBody | null
+  // Whether the nodes' lines are the program's, which a refusal names
+  // (`placedRefusal`): not a runtime unit's, which are its own files'.
+  program_lines: bool
+  // The build's types by what they are, which the lowering cache's keys
+  // and a kept job's callees' facts write them by (lower_types_key.lsc),
+  // or off, by id.
+  type_names: TypeNames = noTypeNames()
+  // S2-18 (lower_select.lsc, `permitMark`): the value that holds
+  // the permit mark of the call being walked, or -1, and the mark of each
+  // loop pass that takes a permit, by the loop's end label.
+  mut permit_call: int
+  mut permit_passes: Map<int, int>
+  // How many `cpu.noYield:` blocks the code being walked is inside, whose
+  // loops have no safe point (lower_tasks.lsc, `safePoint`).
+  mut no_yield: int
+  // Under `LSC_LOWER_FORMS` (lower_forms.lsc), each merged job's
+  // functions' kept leaf facts, placed, by function index (`mergeJob`).
+  form_leaves: Map<int, FormLeaf> = Map<int, FormLeaf>()
+  // How many merged functions had no kept leaf facts that `keepFormLeaves`
+  // could place, which `LSC_LOWER_FORMS=verify` fails a build on.
+  form_gaps: int = 0
+
+  // A call of heap.lsc's `alloc`, `tryAlloc`, `grow`, `tryGrow`,
+  // `growRest` or `appendRest` gets its site here, as its last argument
+  // (`allocSite`, lower_traces.lsc's `allocSitePlace`), so no call the
+  // lowering makes goes without one.
+  fn add(mut self, operation: codegen.Op):
+    let op = operation
+    // `x * 1`, as an index into bytes scaled by their size, 1, is `x`: a
+    // copy, not an `imul` on every access. Every site that scales by a
+    // size puts the size in `b`; `1 * x` is left to later folding.
+    if operation is codegen.Arith and operation.op == "*" and litOne(operation.b):
+      now op = codegen.Copy(dst: operation.dst, src: operation.a)
+    if operation is codegen.Call:
+      args = allocSiteArgs(mut self, operation)
+      if args is List<codegen.Operand>: now op = codegen.Call(...operation, args: args)
+    calls = (
+      op is codegen.Call
+      or op is codegen.CallAddr
+      or op is codegen.PrintString
+      or op is codegen.PrintBytes
+      or op is codegen.PrintInt
+      or op is codegen.PrintBool
+      or op is codegen.Asm
+    )
+    if calls and self.values > self.kept: now self.kept = self.values
+    mut ops = self.ops
+    now self.ops = []
+    now ops.push(op)
+    now self.ops = ops
+
+  // The ops of the function just walked, which leave `ops` empty for the
+  // next one. Each function's ops are a list of their own until
+  // `lowerParts` joins them, so that what rewrites one function's ops
+  // (`writeBack`, `closeFields`, `finishMade`) copies only those.
+  fn takeOps(mut self) -> List<codegen.Op>:
+    ops = self.ops
+    now self.ops = []
+    ops
+
+  fn fresh(mut self) -> int:
+    label = self.labels
+    now self.labels = label.add(1, saturate)
+    label
+
+  // A temporary value.
+  fn value(mut self) -> int:
+    v = self.values
+    now self.values = v.add(1, saturate)
+    if self.values > self.most: now self.most = self.values
+    v
+
+  // Frees every temporary from `mark` on.
+  fn release(mut self, mark: int):
+    now self.values = mark
+
+  fn slotOf(self, id: int) -> int:
+    self.checked.slots.get(id) ?: 0
+
+  fn own(mut self, slot: int):
+    mut owned = self.owned
+    now self.owned = Map<int, bool>()
+    now owned[slot] = true
+    now self.owned = owned
+
+// What a statement leaves: no code reads it.
+fn nothing() -> codegen.Operand:
+  codegen.Lit(value: 0)
+
+// Whether the code of node `id` may change a binding: an assignment
+// (`now x = v`, `now xs[i] = v`, `now x ?= v`, the parser's `assign`,
+// `index-assign` and `coalesce-assign`), a `mut` argument, or a `now`
+// call. Then an operand before it that names a binding must be copied
+// first (tests/programs/operand-later-writes.lsc).
+fn assigns(l: Lowering, id: int) -> bool:
+  node = l.nodes.get(id) ?: return false
+  k = node.kind
+  if k == "assign" or k == "index-assign" or k == "coalesce-assign" or k == "mut-arg" or k == "now":
+    return true
+  for kid in node.kids:
+    if assigns(l, kid): return true
+  false
+
+// Operand `operand` of node `id`, or a temporary copy of it when it is a
+// binding's value, or, on the typed path, an aggregate, a map or a
+// handle, which a later operand may release. An aggregate's copy is of
+// its bytes, and holds a reference to each buffer they hold
+// (lower_lists.lsc), as a map's copy holds one to its buffer, and a
+// task's or a channel's to its handle. The node that reads the copy
+// releases them as it ends (`releasePins`, lower_frees.lsc).
+fn pinned(mut l: Lowering, id: int, operand: codegen.Operand) -> codegen.Operand:
+  facts = l.facts
+  if facts is TypeFacts:
+    ty = typeOfNode(facts, l.nodes, id) ?: tyNever()
+    if isAggregate(facts, ty):
+      at = l.area
+      copy = areaFor(mut l, facts, ty)
+      size = codegen.Lit(value: sizeOf(facts, ty))
+      now l.add(codegen.CopyBytes(to: copy, from: operand, bytes: size))
+      countRefs(mut l, facts, copy, ty, 1)
+      pin(mut l, facts, at, ty)
+      return copy
+    // A map or a handle, a binding's or not: a later operand may release
+    // what holds it, such as a map's entry that a set replaces
+    // (lower_maps.lsc, `setEntry`).
+    if selfCounted(facts, ty) and operand is int and (operand < l.slots or l.frees):
+      v = now l.value()
+      now l.add(codegen.Copy(dst: v, src: operand))
+      countSelf(mut l, facts, v, ty, 1)
+      if frees(l):
+        // The map or the handle, in a frame word for its release.
+        at = l.area
+        word = now l.value()
+        area(mut l, word, 8)
+        now l.add(codegen.Store(addr: word, offset: 0, value: v, width: 8))
+        now l.release(word)
+        pin(mut l, facts, at, ty)
+      return v
+  if operand is int and operand < l.slots:
+    v = now l.value()
+    now l.add(codegen.Copy(dst: v, src: operand))
+    return v
+  operand
+
+// The operands of `ids`, in order. A binding's value that a later one may
+// assign is copied first.
+fn lowerOperands(
+  mut l: Lowering
+  f: Frame
+  ids: List<int>
+) -> List<codegen.Operand> | codegen.CodegenError:
+  lowerArguments(mut l, f, ids, [])
+
+// The operands of arguments `ids`, of which the callee takes those that
+// `taken` marks as `mut`, in order. Such an argument is its binding, so
+// the callee's writes reach the caller. Any other is its value as passed:
+// a copy when a later argument may assign its binding, or when an earlier
+// one is taken `mut`, which the callee may write while it reads this one.
+fn lowerArguments(
+  mut l: Lowering
+  f: Frame
+  ids: List<int>
+  taken: List<bool>
+) -> List<codegen.Operand> | codegen.CodegenError:
+  lowerArgumentsAfter(mut l, f, ids, taken, false)
+
+// `lowerArguments`, where `after_mut` says the callee takes an operand
+// that comes before `ids` as `mut`, as an interface's `mut self` method
+// takes its receiver (lower_interfaces.lsc, `lowerInterfaceMethod`):
+// then each argument is a copy, as after an earlier `mut` one, so
+// `now t.sink.absorb(t.sink)` passes the receiver's value from before
+// the call.
+fn lowerArgumentsAfter(
+  mut l: Lowering
+  f: Frame
+  ids: List<int>
+  taken: List<bool>
+  after_mut: bool
+) -> List<codegen.Operand> | codegen.CodegenError:
+  mut operands: List<codegen.Operand> = []
+  let written = after_mut
+  let i = 0
+  for id in ids:
+    let operand: codegen.Operand = nothing()
+    if taken.get(i) ?: false:
+      now operand = takenArgument(mut l, f, id)!
+    else:
+      now operand = lowerNode(mut l, f, id)!
+    let later = false
+    let j = i.add(1, saturate)
+    while j < ids.length():
+      if assigns(l, ids.get(j) ?: -1): now later = true
+      now j = j.add(1, saturate)
+    if taken.get(i) ?: false:
+      now operands.push(operand)
+      now written = true
+    elif (later or written) and (after_mut or reachedByWrites(l, l.facts, ids, taken, i)):
+      now operands.push(pinned(mut l, id, operand))
+    else:
+      now operands.push(operand)
+    now i = i.add(1, saturate)
+  operands
+
+// Whether a write that call `ids` may make, whose callee takes the
+// arguments that `taken` marks `mut`, may reach argument `i`'s value while
+// the call reads it, so that `lowerArgumentsAfter` copies it first
+// (`pinned`). It cannot where argument `i` names a binding whose bytes are
+// its own, or a field of a struct under one, as `f.facts` (`pathRoot`),
+// whose bytes are the binding's, and each argument that may write, a
+// taken one before `i` or one after it that `assigns`, is `mut y` or a
+// `now` call's receiver `y`, naming another binding: a `mut` argument
+// hands the callee only the binding it names. A binding's bytes are its
+// own where a `decl` of the function made it or the function holds a copy
+// in it (`Lowering.owned`), or where it is a parameter of a function that
+// is not a service's or a kernel's. A parameter not taken `mut` is lent:
+// its caller copied it beside any `mut` argument of its own, unless it
+// was such a binding or field there too, so nothing the call can write
+// holds its bytes. A parameter taken `mut` holds the place its caller
+// passed, which no other binding here holds: the checker refuses
+// one binding passed `mut` twice in a call, a `mut` argument is a whole
+// binding, a field receiver's call takes no argument that writes its root
+// (typer.lsc, `placeReceiver`), and an interface's `mut self` method gets
+// a copy of the payload of its own (lower_interfaces.lsc). What either
+// holds has a holder outside the call, so a write through the other
+// binding copies it first. A struct read inside an interface value
+// (`readsBindingInside`) and any other argument that may write, such as a
+// closure that assigns or a field's `now a.b.f()`, keep every copy.
+fn reachedByWrites(
+  l: Lowering
+  facts: TypeFacts | null
+  ids: List<int>
+  taken: List<bool>
+  i: int
+) -> bool:
+  arg = ids.get(i) ?: return true
+  id = pathRoot(l, facts, arg) ?: return true
+  node = l.nodes.get(id) ?: return true
+  if node.kind != "name" or l.given.has(id): return true
+  if facts is TypeFacts:
+    if facts.services.has(l.func) or facts.kernels.has(l.func): return true
+    if readsBindingInside(facts, id): return true
+  slot = l.slotOf(id)
+  if not l.owned.has(slot):
+    params = l.takes.get(l.func) ?: return true
+    if slot < 0 or slot >= params.length(): return true
+  let j = 0
+  for other in ids:
+    writes = if j < i: taken.get(j) ?: false else: j > i and assigns(l, other)
+    if writes:
+      o = l.nodes.get(other) ?: return true
+      names = o.kind == "mut-arg" or (o.kind == "name" and (taken.get(j) ?: false))
+      if not names or l.given.has(other) or l.slotOf(other) == slot: return true
+    now j = j.add(1, saturate)
+  false
+
+// The node at the root of argument `id`: `id` itself, or, under a path of
+// fields, as `f.facts`, the binding whose bytes hold them, so that what
+// can write the binding is all that can write the field. Null
+// where a step is anything but a struct's field, read as its type stores
+// it: a receiver that `lowerOptionalCall` gives, a field that a test
+// narrowed, which may read inside an interface value, or a field of an
+// interface, a union, a `Process` or a value with no binding, such as
+// `stdio` (lower_typed.lsc, `lowerTyped`); and every path off the typed
+// path.
+fn pathRoot(l: Lowering, facts: TypeFacts | null, id: int) -> int | null:
+  let at = id
+  let steps = 0
+  while steps < l.nodes.length():
+    node = l.nodes.get(at) ?: return null
+    if node.kind != "field": return at
+    if l.given.has(at): return null
+    let next = -1
+    if facts is TypeFacts:
+      base = node.kids.get(0) ?: return null
+      base_ty = facts.types.get(base) ?: return null
+      if kindOf(facts, base_ty) != "adt": return null
+      stored = storedFieldType(facts, base_ty, node.text) ?: return null
+      if (facts.types.get(at) ?: -1) != stored: return null
+      now next = base
+    if next < 0: return null
+    now at = next
+    now steps = steps.add(1, saturate)
+  null
+
+// The type that field `name` of struct type `ty` stores, from its layout.
+fn storedFieldType(facts: TypeFacts, ty: int, name: str) -> int | null:
+  shape = facts.shapes.get(ty) ?: return null
+  let i = 0
+  for field in shape.names:
+    if field == name: return shape.types.get(i)
+    now i = i.add(1, saturate)
+  null
+
+// Argument `id`, which the callee takes `mut`: its binding, whose value a
+// struct's is its address. A map or a set, which a change may copy to a
+// new buffer, goes as the address of a word that holds it (`mutMaps`): a
+// `mut m` argument's (lower_typed.lsc) or a receiver binding's, as in `now
+// m.f()`, a frame word that the call reads back (`readBack`); a field's,
+// as in `now w.m.f()`, its own word, which the call changes in place
+// (lower_maps.lsc, `fieldPlace`).
+fn takenArgument(mut l: Lowering, f: Frame, id: int) -> codegen.Operand | codegen.CodegenError:
+  facts = l.facts
+  node = l.nodes.get(id) ?: noNode()
+  if facts is TypeFacts:
+    if through := familyNarrowedRoot(l, facts, id): return familyNarrowedRefusal(through)
+    if node.kind == "name" and isMapKind(kindOf(facts, facts.declared.get(id) ?: tyNever())):
+      return mapWord(mut l, l.slotOf(id))
+    if node.kind == "field" and isMapKind(kindOf(facts, facts.types.get(id) ?: tyNever())):
+      return fieldPlace(mut l, f, facts, id)
+  lowerNode(mut l, f, id)
+
+// The union, as text, when node `id`, a place that a call takes `mut` (a
+// `mut self` method's receiver, as in `now x.c.bump()`, or a `mut`
+// argument), is a binding or a field path under a binding that a test
+// narrowed from a union that holds an error family, as `x` after `if x is
+// Failure: return`; else null. `narrowed` reads such a binding as a copy
+// of its struct, with no references of its own (lower_families.lsc,
+// `familyConvert`), so a change through it would write the copy and
+// release what the binding still holds: a use-after-free once interface
+// payloads are counted, and a read of freed text for a
+// struct's `mut self` method (`now x.inner.grow()`). The checker stands
+// aside there first (typer.lsc, `placeReceiver`), so lsc refuses the
+// program (front.lsc); this is the lowering's own guard, as for
+// `now x.c = ...` there (lower_typed.lsc).
+fn familyNarrowedRoot(l: Lowering, facts: TypeFacts, id: int) -> str | null:
+  let at = id
+  let steps = 0
+  while steps < 1000:
+    node = l.nodes.get(at) ?: return null
+    if node.kind != "field" and node.kind != "name": return null
+    if node.kind == "name":
+      declared = facts.declared.get(at) ?: return null
+      seen = facts.types.get(at) ?: declared
+      if seen == declared or kindOf(facts, declared) != "union": return null
+      if not holdsFamily(facts, declared): return null
+      return facts.env.text(declared)
+    now at = node.kids.get(0) ?: return null
+    now steps = steps.add(1, saturate)
+  null
+
+// lsc2's refusal of a call that takes a place `mut` through a binding
+// narrowed from the family union `through` (familyNarrowedRoot).
+fn familyNarrowedRefusal(through: str) -> codegen.CodegenError:
+  codegen.CodegenError(
+    message: gapText(
+      f'lsc2 has no `mut` call on a place through a `${through}` that a test narrowed yet'
+    )
+  )
+
+// The ops of expression or statement `id`; the operand that holds its
+// result.
+fn lowerNode(mut l: Lowering, f: Frame, id: int) -> codegen.Operand | codegen.CodegenError:
+  // A negated literal that check.lsc folded: its value, not its kids; of a
+  // 128-bit type, its words (lower_int128.lsc).
+  if value := l.checked.constants.get(id):
+    wide = int128Constant(mut l, id, value)
+    if wide is int: return wide
+    return codegen.Lit(value: value)
+  if value := l.given.get(id): return value
+  if cache := l.invariants.get(id): return cachedTest(mut l, f, id, cache)
+  lowerNodeAs(mut l, f, id, l.nodes.get(id) ?: noNode())
+
+// `lowerNodeWith`, with node `id` the one being lowered (`Lowering.at`)
+// until it returns, so the allocations its code makes name its line
+// (heap.lsc, `siteOffset`).
+fn lowerNodeAs(
+  mut l: Lowering
+  f: Frame
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  outer = l.at
+  now l.at = id
+  value = lowerNodeWith(mut l, f, id, node)
+  now l.at = outer
+  value
+
+// The code for node `id`, as the node `node`, then the releases of the
+// copies that its operands pinned (`pinned`). Its value first takes
+// references of its own, as it may read what a pin holds (`ownResult`).
+// A new value that the node's parent only reads is then held by a pin of
+// its own, which the parent releases (`holdTemporary`, lower_frees.lsc).
+//
+// The checker's types come from the frame, `f.facts`, which each step
+// below takes as an argument. A local bound to `l.facts` takes a
+// reference to each buffer in `TypeFacts`, about 96 with `Env` and its
+// `Program` inline, in an atomic step each, and releases them all as the
+// function returns. The lowering jobs share one `TypeFacts`
+// (lower_jobs.lsc), so those counts were one set of cache lines that every
+// worker wrote for each node it lowered, and 16 jobs lowered no faster
+// than one. A field of a parameter passed beside `mut l` takes none
+// (`reachedByWrites`). The frame holds what `l.facts` holds (`Frame`).
+fn lowerNodeWith(
+  mut l: Lowering
+  f: Frame
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  pins = l.pins.length()
+  if l.counted.has(id): uncount(mut l, id)
+  if l.temps.has(id): untemp(mut l, id)
+  code = lowerNodeCode(mut l, f, f.facts, id, node)
+  if code is codegen.CodegenError: return placedRefusal(l, id, node, code)
+  // S1-13: after a wait, or a call of code that can wait, the task stops
+  // if it was asked to (lower_cancel.lsc), before the trace below reads
+  // the result. A call that stopped gives a zero value,
+  // whose error family, if its tag names one, has no
+  // table to find its member's trace through.
+  unwindAfter(mut l, f.facts, id, node, code)
+  // L3.3: an error made here, or that crossed from another task here,
+  // takes this location into its trace (lower_traces.lsc).
+  traced = tracedValue(mut l, f.facts, id, node, code)
+  if traced is codegen.CodegenError: return placedRefusal(l, id, node, traced)
+  value = traced
+  if l.pins.length() <= pins:
+    holdTemporary(mut l, f.facts, id, value)
+    return value
+  owned = ownResult(mut l, f.facts, id, value)
+  releasePins(mut l, f.facts, pins, owned)
+  holdTemporary(mut l, f.facts, id, owned)
+  owned
+
+// `e`, a refusal that came out of node `id`, `node`, at the node's place
+// where no node inside it gave one: so a refusal names the innermost node
+// it came out of. A runtime unit's nodes, and a hidden module's,
+// have their own files' lines, which a place in the program would
+// misname, so a refusal there keeps none (`program_lines`,
+// `inHiddenModule`).
+fn placedRefusal(l: Lowering, id: int, node: Node, e: codegen.CodegenError) -> codegen.CodegenError:
+  if e.line > 0 or node.line <= 0 or not l.program_lines: return e
+  if inHiddenModule(l, id): return e
+  codegen.CodegenError(message: e.message, line: node.line, col: node.col)
+
+// Whether node `id` is in a function of a hidden module, such as
+// `ed25519`'s, whose name is linked as `lsc-builtin::<module>::<name>`
+// (main.lsc, `checkWithHidden`): the `fn` node its parents lead to. A
+// generic function's instance has a copy of its body with no `fn` node
+// above it (instances.lsc, `instantiate`), so where the parents end at a
+// body, the function is the one whose body it is. Without parents, on
+// N5's path, nothing is linked in.
+fn inHiddenModule(l: Lowering, id: int) -> bool:
+  let at = id
+  let top = id
+  let steps = 0
+  while at >= 0 and steps < l.nodes.length():
+    node = l.nodes.get(at) ?: return false
+    if node.kind == "fn": return node.text.startsWith("lsc-builtin::")
+    now top = at
+    now at = l.parents.get(at) ?: -1
+    now steps = steps.add(1, saturate)
+  for name, index in l.functions:
+    if (l.bodies.get(index) ?: -1) == top: return name.startsWith("lsc-builtin::")
+  false
+
+// The code for node `id`, as the node `node`, with `facts`, the
+// checker's types as `l.facts` holds them (`lowerNodeAs`).
+fn lowerNodeCode(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts | null
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  handled = lowerTyped(mut l, f, facts, id, node)
+  if handled is codegen.CodegenError: return handled
+  if handled is int: return handled
+  if handled is codegen.Lit: return handled
+  k = node.kind
+  kids = node.kids
+  mark = l.values
+  if k == "int" or k == "bool": return codegen.Lit(value: node.value)
+  if k == "name":
+    // A name the checker bound to no slot must never compile: `slotOf`
+    // would read slot 0, which is a parameter's or another local's word
+    // (a bare `OutOfRange` read as a pointer). The build fails
+    // instead, at the name.
+    if not l.checked.slots.has(id):
+      return codegen.CodegenError(
+        message: f'internal: unbound name `${node.text}`: no binding'
+        line: node.line
+        col: node.col
+      )
+    // A substituted binding (`substitutedHead`) has no slot written: a
+    // read that is not `lowerBranch`'s runs its value here.
+    if value := l.substitutes.get(id):
+      return lowerNode(mut l, f, value)
+    return l.slotOf(id)
+  if k == "decl" or k == "assign":
+    v = lowerNode(mut l, f, kids.get(if k == "decl": 1 else: 0) ?: -1)!
+    now l.add(codegen.Copy(dst: l.slotOf(id), src: v))
+    now l.release(mark)
+    return nothing()
+  if k == "call":
+    if node.text == "print": return lowerPrint(mut l, f, kids.get(0) ?: -1)
+    return lowerCall(mut l, f, facts, id, kids)
+  if k == "method":
+    // `x.add(y, mode)` of an integer; a struct's own `add` is a call.
+    if isOverflowMethod(node.text) and not l.checked.callees.has(id):
+      return lowerOverflow(mut l, f, node)
+    return lowerCall(mut l, f, facts, id, kids)
+  if k == "neg" or k == "not":
+    a = lowerNode(mut l, f, kids.get(0) ?: -1)!
+    now l.release(mark)
+    v = now l.value()
+    now l.add(codegen.Unary(dst: v, op: if k == "neg": "-" else: "not", a: a))
+    return v
+  if k == "binary": return lowerBinary(mut l, f, id, node)
+  if k == "if":
+    // Only a supported lsc.text_offset comparison selects a branch during
+    // lowering (lower_runtime.lsc, settingCondition).
+    if taken := settingCondition(l, kids.get(0) ?: -1):
+      side = if taken != 0: kids.get(1) ?: -1 else: kids.get(2) ?: -1
+      if side < 0: return nothing()
+      value = branchValue(mut l, f, id, side)!
+      if (kids.get(2) ?: -1) < 0: return nothing()
+      return value
+    v = now l.value()
+    otherwise = now l.fresh()
+    end = now l.fresh()
+    held = l.held.length()
+    heads = holdHeads(mut l, id, kids.get(0) ?: -1)
+    lowerBranch(mut l, f, kids.get(0) ?: -1, otherwise, false)!
+    now l.release(v.add(1, saturate))
+    then_id = kids.get(1) ?: -1
+    other = kids.get(2) ?: -1
+    then = branchValue(mut l, f, id, then_id)!
+    // An `if` with no `else` has no value (`branchValue`), so `v` takes
+    // none: a copy on one path only kept `v` alive from whatever wrote its
+    // number before, such as the head's last compare, whose `bool` the
+    // code then made beside the branch on it (compiler/codegen
+    // target_x86_64.lsc, `writeSkipped`).
+    if other >= 0:
+      now l.add(codegen.Copy(dst: v, src: then))
+    now l.release(v.add(1, saturate))
+    now l.add(codegen.Jump(label: end))
+    now l.add(codegen.Place(label: otherwise))
+    if other >= 0:
+      value = branchValue(mut l, f, id, other)!
+      now l.add(codegen.Copy(dst: v, src: value))
+      now l.release(v.add(1, saturate))
+    now l.add(codegen.Place(label: end))
+    if heads:
+      releaseHeads(mut l, held)
+      now l.held = l.held.slice(0, held) ?: []
+    if other < 0: return nothing()
+    return v
+  if k == "block":
+    start = l.held.length()
+    // A take and its store-back are in one block (stop_takes.lsc).
+    taken = l.taken_out.length()
+    let last = nothing()
+    let i = 0
+    for stmt in kids:
+      before = l.values
+      now l.stmt = stmt
+      // A bool binding that only the `if` after it reads is that `if`'s
+      // head instead (`substitutedHead`): it makes no 1 or 0.
+      if head := substitutedHead(l, kids, i):
+        mut substitutes = l.substitutes
+        now l.substitutes = Map<int, int>()
+        now substitutes[head] = (l.nodes.get(stmt) ?: noNode()).kids.get(1) ?: -1
+        now l.substitutes = substitutes
+        now last = nothing()
+        now i = i.add(1, saturate)
+        continue
+      now last = lowerNode(mut l, f, stmt)!
+      now i = i.add(1, saturate)
+      if i < kids.length():
+        discardTask(mut l, stmt, last)
+        discardFresh(mut l, stmt, last)
+        now l.release(before)
+    endTakenOut(mut l, taken)
+    return endBlock(mut l, id, kids, start, last)
+  if k == "return":
+    value = kids.get(0) ?: -1
+    facts_now = l.facts
+    // The body's tail literal may still be waiting for its turn
+    // (`lowerFunctionCode`): this return marks its own literal, then
+    // puts the tail's mark back.
+    pending = l.into_sret
+    if facts_now is TypeFacts and value >= 0 and returnsInPlace(l, facts_now, value):
+      now l.into_sret = value
+    v = if value >= 0: lowerNode(mut l, f, value)! else: nothing()
+    now l.into_sret = pending
+    returnValue(mut l, v, value)!
+    now l.release(mark)
+    return nothing()
+  if k == "break":
+    joinTasks(mut l, f.task_scopes)
+    permitsLeavePass(mut l, f)
+    stopAfterJoins(mut l, f.task_scopes)
+    leaveLoop(mut l, f)
+    now l.add(codegen.Jump(label: f.end))
+    return nothing()
+  if k == "continue":
+    joinTasks(mut l, f.task_scopes)
+    permitsLeavePass(mut l, f)
+    stopAfterJoins(mut l, f.task_scopes)
+    leaveLoop(mut l, f)
+    now l.add(codegen.Jump(label: f.top))
+    return nothing()
+  // `unit`, which `pass` is: no code reads it, so it lowers to nothing.
+  if k == "unit":
+    return nothing()
+  if k == "while":
+    top = now l.fresh()
+    end = now l.fresh()
+    held = l.held.length()
+    // The caches of the loop's invariant tests live through the loop, below
+    // its passes' temporaries (lower_invariants.lsc).
+    tests = beginInvariants(mut l, f, id)
+    passes = l.values
+    // Where the test's ops start and end, and where the pass's `Jump` back
+    // is, for `rotateLoop` below.
+    test_from = l.ops.length()
+    now l.add(codegen.Place(label: top))
+    safePoint(mut l)
+    heads = holdHeads(mut l, id, kids.get(0) ?: -1)
+    // With bindings that `holdHeads` held, the loop leaves at `exit`, which
+    // releases them, as the end of each pass does.
+    exit = if heads: now l.fresh() else: end
+    lowerBranch(mut l, f, kids.get(0) ?: -1, exit, false)!
+    test_to = l.ops.length()
+    now l.release(passes)
+    body_id = kids.get(1) ?: -1
+    inner = Frame(
+      top: top
+      end: end
+      held: held
+      pins: l.pins.length()
+      task_scopes: l.task_scopes.length()
+      facts: l.facts
+    )
+    // S2-18: a pass whose body takes a permit gives it back as it
+    // ends (lower_select.lsc, `permitPass`).
+    pass_mark = permitPass(mut l, inner, body_id)
+    body = lowerNode(mut l, inner, body_id)!
+    discardTask(mut l, body_id, body)
+    discardFresh(mut l, body_id, body)
+    permitPassOver(mut l, inner, pass_mark)
+    now l.release(passes)
+    if heads: releaseHeads(mut l, held)
+    back = l.ops.length()
+    now l.add(codegen.Jump(label: top))
+    rotateLoop(mut l, test_from, test_to, back, top, exit)
+    if heads:
+      now l.add(codegen.Place(label: exit))
+      releaseHeads(mut l, held)
+      now l.held = l.held.slice(0, held) ?: []
+    now l.add(codegen.Place(label: end))
+    endInvariants(mut l, tests)
+    now l.release(mark)
+    return nothing()
+  // The checker accepted a kind that has no case above: stop, rather than
+  // emit nothing for it. lsc builds it, so it is a gap of lsc2's.
+  codegen.CodegenError(message: gapText(f'lsc2 has no code for a `${k}` node yet'))
+
+// A `while` loop with its test at the bottom: lowering lays the loop out as
+//
+//   Place top; <test: safe point, heads, branches to exit when false>;
+//   <body>; Jump top
+//
+// with the test at ops `from` to `to` and the `Jump` at op `back`, the
+// last op so far. Where the test's last op is the one `Branch` to `exit`
+// when false, the loop becomes
+//
+//   Jump top; Place body; <body>; <test, its last branch now to body
+//   when true>
+//
+// so each pass runs the body and then the test, with one jump, the taken
+// branch back to the body, where it had a branch past the body and a
+// jump back. Control flows exactly as before: the loop is entered at the
+// test, as before; `continue` still jumps to `top`, the test; the test's
+// other branches to `exit` stay; and falling out of the last branch
+// reaches `exit`, which the ops after `back` place (the heads' release,
+// then the loop's end). Only the order of the ops changes. A test with no
+// such last branch keeps the first layout. `while true:` has one, a
+// `Branch` on the constant 1, so it rotates too, with the same control
+// flow: its final branch to the body is always taken.
+fn rotateLoop(mut l: Lowering, from: int, to: int, back: int, top: int, exit: int):
+  if from < 0 or to <= from or back < to or back.add(1, saturate) != l.ops.length(): return
+  last = l.ops.get(to.sub(1, saturate)) ?: return
+  if not (last is codegen.Branch): return
+  if last.label != exit or last.when: return
+  // `l.ops` is replaced only once the rotated list is whole.
+  ops = l.ops
+  mut rotated: List<codegen.Op> = ops.slice(0, from) ?: return
+  body = now l.fresh()
+  now rotated.push(codegen.Jump(label: top))
+  now rotated.push(codegen.Place(label: body))
+  let i = to
+  while i < back:
+    now rotated.push(ops.get(i) ?: return)
+    now i = i.add(1, saturate)
+  now i = from
+  while i < to.sub(1, saturate):
+    now rotated.push(ops.get(i) ?: return)
+    now i = i.add(1, saturate)
+  now rotated.push(codegen.Branch(cond: last.cond, label: body, when: true))
+  now l.ops = rotated
+
+// The branch an `if`, a `while` or a collection's `if` takes on its head,
+// node `id`: to label `label` when the head is true, if `when`, or when
+// it is false. A head of `and`, `or` and `not` becomes branches, one for
+// each operand that is none of the three, in the order they run, rather
+// than a value that a branch then tests: `not a` is `a`'s branch the other
+// way; `a and b` jumping when false, and `a or b` jumping when true, is
+// `a`'s branch then `b`'s, both to `label`; and the other two are `a`'s
+// branch the other way past `b`'s, then `b`'s to `label`. So `b` runs only
+// when `a` does not decide, as `lowerBinary` has it, and each comparison
+// meets its branch, which a target takes from the comparison's flags
+// (compiler/codegen/target_x86_64.lsc, `fusedCc`). Any other head, and one
+// that `plainLogic` keeps out, is its value and a branch on it.
+fn lowerBranch(
+  mut l: Lowering
+  f: Frame
+  id: int
+  label: int
+  when: bool
+) -> null | codegen.CodegenError:
+  node = l.nodes.get(id) ?: noNode()
+  // A bool binding's value, read only here (`substitutedHead`).
+  if node.kind == "name":
+    if value := l.substitutes.get(id): return lowerBranch(mut l, f, value, label, when)
+  if plainLogic(l, id, node):
+    a = node.kids.get(0) ?: -1
+    if node.kind == "not": return lowerBranch(mut l, f, a, label, not when)
+    b = node.kids.get(1) ?: -1
+    if (node.text == "or") == when:
+      lowerBranch(mut l, f, a, label, when)!
+      return lowerBranch(mut l, f, b, label, when)
+    past = now l.fresh()
+    lowerBranch(mut l, f, a, past, not when)!
+    lowerBranch(mut l, f, b, label, when)!
+    now l.add(codegen.Place(label: past))
+    return null
+  branched = branchesOnEqual(mut l, f, id, node, label, when)!
+  if branched: return null
+  mark = l.values
+  cond = lowerNode(mut l, f, id)!
+  now l.add(codegen.Branch(cond: cond, label: label, when: when))
+  now l.release(mark)
+  null
+
+// The name node of the `if` head that statement `at` of a block, `kids`,
+// can be substituted into, or null. Statement `at` is `x = e`, a binding
+// that is not `let`, of a `bool`, where `e` is a condition with no call,
+// write or wait (`pureCondition`); the next statement is an `if` whose
+// head is `x` itself; and no other node in the rest of the block names
+// `x`, a closure's capture included. Then the `if` branches on `e` where
+// it read `x` (`lowerBranch`), which runs `e` at the same point, as the
+// binding did, and makes no 1 or 0 for `x` that the branch then tests
+// (`ok = a == b and c; if ok:`, small_eq's eq_by_hand, Nov 28 2026).
+// `LSC_BRANCH_VALUES=off`, the kill switch of branching on conditions,
+// keeps the binding (`branchValuesWanted`).
+fn substitutedHead(l: Lowering, kids: List<int>, at: int) -> int | null:
+  if not l.budgets.branch_values: return null
+  stmt = kids.get(at) ?: return null
+  next = kids.get(at.add(1, saturate)) ?: return null
+  decl = l.nodes.get(stmt) ?: return null
+  if decl.kind != "decl" or decl.value != 0: return null
+  value = decl.kids.get(1) ?: return null
+  if value < 0 or not l.checked.slots.has(stmt): return null
+  facts = l.facts ?: return null
+  if kindOf(facts, facts.types.get(value) ?: tyNever()) != "bool": return null
+  if not pureCondition(l, value, 0): return null
+  branch = l.nodes.get(next) ?: return null
+  if branch.kind != "if": return null
+  head = branch.kids.get(0) ?: return null
+  read = l.nodes.get(head) ?: return null
+  if read.kind != "name" or read.text != decl.text: return null
+  if (l.checked.slots.get(head) ?: -1) != (l.checked.slots.get(stmt) ?: -2): return null
+  let reads = 0
+  let k = at.add(1, saturate)
+  while k < kids.length():
+    now reads = reads.add(namesIn(l, kids.get(k) ?: -1, decl.text), saturate)
+    if reads > 1: return null
+    now k = k.add(1, saturate)
+  if reads != 1: return null
+  head
+
+// How many `name` nodes under node `id`, itself included, read `text`.
+fn namesIn(l: Lowering, id: int, text: str) -> int:
+  node = l.nodes.get(id) ?: return 0
+  let count = if node.kind == "name" and node.text == text: 1 else: 0
+  for kid in node.kids:
+    now count = count.add(namesIn(l, kid, text), saturate)
+  count
+
+// Whether node `id` is a condition that only reads (`onlyReads`, with a
+// list's `length()` and `get(i)` and `?:`) under `and`, `or` and `not`:
+// no call, write or wait, so running it at the `if` right after its
+// binding gives what the binding gave. `depth` bounds the walk.
+fn pureCondition(l: Lowering, id: int, depth: int) -> bool:
+  if depth > 8: return false
+  node = l.nodes.get(id) ?: return false
+  if l.counted.has(id) or l.temps.has(id) or l.given.has(id): return false
+  if node.kind == "not" or (node.kind == "binary" and (node.text == "and" or node.text == "or")):
+    for kid in node.kids:
+      if not pureCondition(l, kid, depth.add(1, saturate)): return false
+    return node.kids.length() >= 1
+  onlyReads(l, id, depth, true)
+
+// Whether `lowerBranch` takes node `id`, `node`, apart: a `not` or a
+// `binary` `and` or `or`, with all its operands, that the checker did not
+// fold to a constant, that no step gave a value of its own (`l.given`),
+// and that holds no counted or temporary value (`l.counted`, `l.temps`),
+// so that `lowerNodeAs` would add nothing around the value `lowerBinary`
+// or the `not` makes: such a node is a `bool`, which holds no buffer to
+// pin or free, and runs no wait to check after.
+fn plainLogic(l: Lowering, id: int, node: Node) -> bool:
+  if id < 0: return false
+  if l.checked.constants.has(id) or l.given.has(id): return false
+  if l.counted.has(id) or l.temps.has(id): return false
+  // A loop-invariant test reads its cache (lower_invariants.lsc).
+  if l.invariants.has(id):
+    return false
+  if node.kind == "not": return node.kids.length() == 1
+  if node.kind == "binary" and (node.text == "and" or node.text == "or"):
+    return node.kids.length() == 2
+  false
+
+fn lowerBinary(
+  mut l: Lowering
+  f: Frame
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  op = node.text
+  mark = l.values
+  if (op == "and" or op == "or") and l.budgets.branch_values and plainLogic(l, id, node):
+    // As a head's branches (`lowerBranch`), each comparison meeting its
+    // own branch, then 1 or 0 at the two exits: no comparison is first
+    // made a value that a branch then tests. The operands run as below,
+    // `b` only when `a` does not decide. `LSC_BRANCH_VALUES=off`, the
+    // kill switch, lowers as below (`branchValuesWanted`).
+    v = now l.value()
+    no = now l.fresh()
+    end = now l.fresh()
+    lowerBranch(mut l, f, id, no, false)!
+    now l.add(codegen.Copy(dst: v, src: codegen.Lit(value: 1)))
+    now l.add(codegen.Jump(label: end))
+    now l.add(codegen.Place(label: no))
+    now l.add(codegen.Copy(dst: v, src: codegen.Lit(value: 0)))
+    now l.add(codegen.Place(label: end))
+    return v
+  if op == "and" or op == "or":
+    // The right operand runs only when the left does not decide.
+    v = now l.value()
+    end = now l.fresh()
+    left = lowerNode(mut l, f, node.kids.get(0) ?: -1)!
+    now l.add(codegen.Copy(dst: v, src: left))
+    now l.release(v.add(1, saturate))
+    now l.add(codegen.Branch(cond: v, label: end, when: op == "or"))
+    right = lowerNode(mut l, f, node.kids.get(1) ?: -1)!
+    now l.add(codegen.Copy(dst: v, src: right))
+    now l.release(v.add(1, saturate))
+    now l.add(codegen.Place(label: end))
+    return v
+  operands = lowerOperands(mut l, f, [node.kids.get(0) ?: -1, node.kids.get(1) ?: -1])!
+  a = operands.get(0) ?: nothing()
+  b = operands.get(1) ?: nothing()
+  now l.release(mark)
+  v = now l.value()
+  if isComparison(op):
+    now l.add(codegen.Compare(dst: v, op: op, a: a, b: b))
+  else:
+    now l.add(codegen.Arith(dst: v, op: op, a: a, b: b))
+  v
+
+// `a.add(b, mode)`, `a.sub(b, mode)` or `a.mul(b, mode)`, as the Rust
+// `lsc` lowers them: `wrap` is the plain op; `saturate` is `+sat` or
+// `-sat`, or for `mul` the overflow flag picks `int`'s maximum, or its
+// minimum when the signs of `a` and `b` differ.
+fn lowerOverflow(mut l: Lowering, f: Frame, node: Node) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  operands = lowerOperands(mut l, f, [node.kids.get(0) ?: -1, node.kids.get(1) ?: -1])!
+  a = operands.get(0) ?: nothing()
+  b = operands.get(1) ?: nothing()
+  mode = (l.nodes.get(node.kids.get(2) ?: -1) ?: noNode()).text
+  op = node.text
+  if mode != "saturate" or op != "mul":
+    symbol = if:
+      | op == "add": "+"
+      | op == "sub": "-"
+      | else: "*"
+    now l.release(mark)
+    v = now l.value()
+    now l.add(
+      codegen.Arith(dst: v, op: if mode == "saturate": symbol + "sat" else: symbol, a: a, b: b)
+    )
+    return v
+  product = now l.value()
+  overflowed = now l.value()
+  now l.add(codegen.Checked(dst: product, flag: overflowed, op: "mul", a: a, b: b))
+  a_negative = now l.value()
+  now l.add(codegen.Compare(dst: a_negative, op: "<", a: a, b: codegen.Lit(value: 0)))
+  b_negative = now l.value()
+  now l.add(codegen.Compare(dst: b_negative, op: "<", a: b, b: codegen.Lit(value: 0)))
+  now l.add(codegen.Arith(dst: a_negative, op: "^", a: a_negative, b: b_negative))
+  max = codegen.Lit(value: 9223372036854775807)
+  min = codegen.Lit(value: -9223372036854775808)
+  now l.add(codegen.Select(dst: a_negative, cond: a_negative, a: min, b: max))
+  now l.release(mark)
+  v = now l.value()
+  now l.add(codegen.Select(dst: v, cond: overflowed, a: a_negative, b: product))
+  v
+
+// A call of the program's function: `f(args)`, or `x.f(args)`, whose
+// receiver is the first of `args`.
+fn lowerCall(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts | null
+  id: int
+  args: List<int>
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  callee = (
+    l.checked.callees.get(id)
+    ?: return codegen.missing(f'a call of `${(l.nodes.get(id) ?: noNode()).text}`')
+  )
+  if facts is TypeFacts: return lowerTypedCall(mut l, f, facts, id, callee, args)
+  operands = lowerOperands(mut l, f, args)!
+  now l.release(mark)
+  v = now l.value()
+  now l.add(codegen.Call(dst: v, callee: callee, args: operands))
+  v
+
+fn lowerPrint(mut l: Lowering, f: Frame, arg: int) -> codegen.Operand | codegen.CodegenError:
+  let t = l.checked.types.get(arg) ?: "int"
+  facts = l.facts
+  if facts is TypeFacts:
+    // A scheduled program writes the line through lsc2's
+    // own unit, whole and off its worker (lower_io.lsc, `printLine`).
+    if routed := l.exports.get(printExport()):
+      return printLine(mut l, f, facts, arg, routed)
+    printed = lowerTypedPrint(mut l, f, facts, arg)
+    if printed is codegen.CodegenError: return printed
+    if printed is int: return printed
+    if printed is codegen.Lit: return printed
+    now t = printKind(facts, arg, l.nodes)!
+  if t == "string":
+    index = l.strings.get(arg) ?: return codegen.missing("a string")
+    now l.add(codegen.PrintString(index: index))
+    return nothing()
+  mark = l.values
+  v = lowerNode(mut l, f, arg)!
+  now l.add(if t == "bool": codegen.PrintBool(value: v) else: codegen.PrintInt(value: v))
+  now l.release(mark)
+  nothing()
+
+// The parameters of function `index` that are maps or sets it takes
+// `mut`, by index: each is the address of the caller's word that holds
+// the map.
+fn mutMaps(l: Lowering, facts: TypeFacts, index: int) -> List<int>:
+  types = l.params.get(index) ?: []
+  mut out: List<int> = []
+  let i = 0
+  for taken in l.takes.get(index) ?: []:
+    if taken and isMapKind(kindOf(facts, types.get(i) ?: tyNever())): now out.push(i)
+    now i = i.add(1, saturate)
+  out
+
+// `ops`, with a store before each `Return` of the function whose `Enter`
+// is at `enter`: the map in each slot of `boxed`, written back to the
+// caller's word, whose address is in slot `slots` and on.
+fn writeBack(ops: List<codegen.Op>, enter: int, boxed: List<int>, slots: int) -> List<codegen.Op>:
+  mut out: List<codegen.Op> = []
+  let i = 0
+  for op in ops:
+    if i > enter and op is codegen.Return:
+      let b = 0
+      for p in boxed:
+        now out.push(codegen.Store(addr: slots.add(b, saturate), offset: 0, value: p, width: 8))
+        now b = b.add(1, saturate)
+    now out.push(op)
+    now i = i.add(1, saturate)
+  out
+
+// The ops of `program`: as `check` accepted it as `checked`, on the N5
+// path, or as `bind` bound it, on the typed path, for `target`. The
+// functions of `units` come after the program's own, before the helpers;
+// units.lsc links them in. `budgets` gives the split (`--lower-jobs`).
+fn lower[task](
+  program: Program
+  checked: Checked
+  bindings: Bindings | null
+  target: str
+  units: UnitSlots
+  budgets: Budgets
+) -> codegen.Code | codegen.CodegenError:
+  lowered <= lowerParts(program, checked, bindings, target, budgets, units, noPlaces())!
+  lowered.code
+
+// A program's or a unit's ops, with the data item and the thread-local
+// item of each symbol its `rt.*` forms name, by symbol, for units.lsc to
+// merge across units; and the functions that get checked entries where
+// the program is scheduled (stacks.lsc). With the lowering cache
+// (lower_cache.lsc), `runs` holds what each of `LowerReuse.runs` lowered
+// afresh, to keep, and null for one whose kept entry it took; else it is
+// empty.
+struct Lowered:
+  code: codegen.Code
+  named: Map<str, int>
+  threads: Map<str, int>
+  checked: List<int>
+  runs: List<JobDone | null>
+  // The names of the helpers and functions lsc2 made for the program, by
+  // function index, where its build names its functions (`madeNames`);
+  // empty otherwise, and for a runtime unit, which makes none. Not in
+  // `code.names`: linking keeps the program's, and a bare build then takes
+  // them for the names it has to make (units.lsc, `functionNames`).
+  made_names: List<str> = []
+  // `Lowering.form_leaves`, for `LSC_LOWER_FORMS`'s check (units.lsc,
+  // `inlinedRuns`), and `Lowering.form_gaps`.
+  form_leaves: Map<int, FormLeaf> = Map<int, FormLeaf>()
+  form_gaps: int = 0
+
+fn lowerParts[task](
+  program: Program
+  checked: Checked
+  bindings: Bindings | null
+  target: str
+  budgets: Budgets
+  units: UnitSlots
+  places: SourcePlaces
+) -> Lowered | codegen.CodegenError:
+  await lowerPartsReusing(
+    program
+    checked
+    bindings
+    target
+    budgets
+    units
+    places
+    noReuse()
+    null
+  )
+
+// `lowerParts`, with the modules' kept lowerings of `reuse`, from `start`
+// where it is given (`startLowering`), which the keys were made from.
+fn lowerPartsReusing[task](
+  program: Program
+  checked: Checked
+  bindings: Bindings | null
+  target: str
+  budgets: Budgets
+  units: UnitSlots
+  places: SourcePlaces
+  reuse: LowerReuse
+  start: LoweringStart | null
+) -> Lowered | codegen.CodegenError:
+  // A job can fail where the serial walk does not: the first use of an
+  // `rt.global` or `rt.threadLocal` symbol works out its item, and a job
+  // cannot see that a job before it made the item. So where lsc2 picked
+  // the split (`defaultLowerJobs`), a split that fails lowers again as one
+  // job, and the error is the serial walk's. A split that `--lower-jobs`
+  // asked for returns its own error (the build then goes to N5's path, as
+  // after any lowering error here), so that the tests comparing splits
+  // see a split that fails. The serial walk takes
+  // nothing from the lowering cache and keeps nothing.
+  picked = budgets.lower_jobs < 0
+  jobs = if picked: defaultLowerJobs() else: budgets.lower_jobs
+  lowered <= lowerInJobs(
+    program
+    checked
+    bindings
+    target
+    budgets
+    units
+    places
+    jobs
+    reuse
+    start
+  )
+  // For tests alone (`lowerSplitTestFail`): the split lsc2 picked fails,
+  // as one whose job could not see another job's item does.
+  let got = lowered
+  if reuse.test_split_fail and picked and jobs != 1 and got is Lowered:
+    now got = codegen.CodegenError(
+      message: "lsc2: LSC_TEST_LOWER_SPLIT_FAIL failed the split lowering"
+    )
+  if retryAsOneJob(got, picked, jobs):
+    return await lowerInJobs(
+      program
+      checked
+      bindings
+      target
+      budgets
+      units
+      places
+      1
+      noReuse()
+      null
+    )
+  got
+
+// `LSC_TEST_LOWER_SPLIT_FAIL=1`, for tests alone: a split lowering that
+// lsc2 picked fails (`lowerPartsReusing`), so the lowering runs again as one
+// job (`retryAsOneJob`), which keeps no runs: what a job that cannot see
+// another job's `rt.global` item does, and no program can be made to do.
+// False where it is unset or anything else.
+fn lowerSplitTestFail[env]() -> bool:
+  (env.getRaw("LSC_TEST_LOWER_SPLIT_FAIL")?.textLossy() ?: "") == "1"
+
+// The lowering as its first stage begins, and the strings `print`
+// prints (`Code.strings`): what each job of the program's own functions
+// starts from (lower_jobs.lsc), and what the lowering cache's keys are
+// made of (lower_cache.lsc).
+struct LoweringStart:
+  l: Lowering
+  strings: List<Bytes>
+
+// Whether a split lowering that gave `lowered` lowers again as one job
+// (`lowerPartsReusing`): where it failed and lsc2 picked the split of
+// `jobs` jobs, but not where `verify`'s guard found a run whose key leaves
+// out a type it reads (lower_cache.lsc, `guardedRuns`), which the serial
+// walk, keeping nothing, would hide.
+fn retryAsOneJob(lowered: Lowered | codegen.CodegenError, picked: bool, jobs: int) -> bool:
+  lowered is codegen.CodegenError and picked and jobs != 1 and not keyGuardError(lowered)
+
+// `lowerParts`, with each stage in about `jobs` jobs (lower_jobs.lsc).
+fn lowerInJobs[task](
+  program: Program
+  checked: Checked
+  bindings: Bindings | null
+  target: str
+  budgets: Budgets
+  units: UnitSlots
+  places: SourcePlaces
+  jobs: int
+  reuse: LowerReuse
+  start: LoweringStart | null
+) -> Lowered | codegen.CodegenError:
+  let begun_start: LoweringStart | null = start
+  if begun_start == null:
+    made_start <= startLowering(program, checked, bindings, target, budgets, units, places)
+    now begun_start = made_start
+  begun = begun_start ?: return codegen.missing("the lowering's start")
+  mut l = begun.l
+  strings = begun.strings
+  facts = l.facts
+  returns = l.returns
+  // `main`, and whether its result is the exit status.
+  let main = 0
+  let named = false
+  let status = false
+  let index = 0
+  // A bare-metal program starts at `osMain` (bare.lsc).
+  bare = target == bareTarget()
+  entry_name = if bare: bareEntryName() else: "main"
+  for func in program.funcs:
+    if func.name == entry_name:
+      now main = index
+      now named = true
+      now status = func.ret == "int"
+      if facts is TypeFacts:
+        // The checked type, not the text: an alias of an int is an int.
+        result = returns.get(index) ?: tyUnit()
+        now status = kindOf(facts, result) == "int"
+    now index = index.add(1, saturate)
+  // Each function's ops, in order, with where a job's numbers go
+  // (lower_jobs.lsc).
+  mut parts: List<OpsPart> = []
+  // With the lowering cache, each module's run of functions is a job of
+  // its own, from a kept entry where it has one (lower_cache.lsc). The
+  // serial walk (one job) takes none.
+  let runs: List<JobDone | null> = []
+  if reuse.on and jobs != 1 and facts is TypeFacts:
+    reused <= lowerReusing(mut l, mut parts, program, facts, reuse, jobs)
+    now runs = reused!
+  else:
+    await lowerJobs(mut l, mut parts, program, facts, functionJobs(program, jobs))!
+  let funcs = program.funcs.length().add(units.count, saturate)
+  // The functions that get checked entries in a scheduled program
+  // (stacks.lsc): the program's own, those lsc2 made, and those that run
+  // in the first task before `main`.
+  mut entries: List<int> = []
+  if facts is TypeFacts:
+    let own = 0
+    for func in program.funcs:
+      // On bare metal an `[irq]` function runs on the exception stack,
+      // outside the task's segments, so it has no checked entry: its
+      // prologue checks that stack's bound instead (target_arm64.lsc,
+      // `emitArm64ExceptionBound`).
+      if not (bare and bareIrqFunction(program, func)):
+        now entries.push(own)
+      now own = own.add(1, saturate)
+    heap_fault = addHelpers(mut l, funcs)
+    if heap_fault != "": return codegen.CodegenError(message: heap_fault)
+    // A program whose heap trims links its kill switch's reader
+    // (heap.lsc, `heapTrims`; units.lsc, `planAsked`): one whose link
+    // lacks it is refused here, never built with trims that cannot be
+    // turned off.
+    trims = heapTrims(l.target, l.budgets)
+    if trims and not program.runtime_unit and not l.exports.has("lsc.environment_value"):
+      return codegen.missing(
+        "the runtime's `lsc.environment_value`, which the heap's trims read LSC_HEAP_TRIM through"
+      )
+    // So does one whose `tryAlloc` has the cached front, for
+    // LSC_TRY_ALLOC_CACHE (heap.lsc, `tryCacheSwitched`).
+    switched = l.exports.has("lsc_scheduler_run") and tryCacheSwitched(l.target, l.budgets)
+    if switched and not program.runtime_unit and not l.exports.has("lsc.environment_value"):
+      return codegen.missing(
+        "the runtime's `lsc.environment_value`, which the cached tryAlloc reads LSC_TRY_ALLOC_CACHE through"
+      )
+    helpers = now l.takeOps()
+    now parts.push(serialPart(helpers))
+    now funcs = funcs.add(helperCount(l.budgets), saturate)
+    // S2-06: the exit flush, where the program links the hidden `stream`
+    // module's Writers (lower_streams.lsc), made first so that each `main`
+    // below calls it.
+    let flush = -1
+    if l.functions.has(streamPrefix() + "flushAtExit"):
+      now l.caps = null
+      now flush = madeFunction(mut l, "stream.exit", -1)
+    // The functions that write the fields of `main`'s error, which the
+    // function that reports it calls (`mainResultOps`).
+    if named and not program.runtime_unit:
+      now l.caps = null
+      mainFieldMades(mut l, facts, returns.get(main) ?: tyUnit())
+    // The functions lsc2 made as it lowered, each of which may make more:
+    // in waves, each of the functions the wave before it made.
+    let k = 0
+    while k < l.made.length():
+      wave = l.made.length()
+      await lowerJobs(mut l, mut parts, program, facts, madeJobs(l.made, k, wave, jobs))!
+      now k = wave
+    // No made function is being lowered any more, so no `==` from here on
+    // is inside an `eq.T` that has no work record.
+    now l.workless = -1
+    unlowered = if l.carried: blockBodies(program) else: Map<int, bool>()
+    unpassedCapability(l, facts, unlowered)!
+    now k = 0
+    while k < l.made.length():
+      now entries.push(funcs.add(k, saturate))
+      now k = k.add(1, saturate)
+    now funcs = funcs.add(l.made.length(), saturate)
+    // A `main` that returns a struct, a union or an error family: its
+    // status, through a function of its own after the helpers and the
+    // made functions.
+    // A runtime unit has no `main`: its first function stands in, whose
+    // result is no error to report.
+    // `osMain` returns its code to the boot stub, which prints it: there
+    // is no error to report, no exit status of standard output's writes,
+    // and no arguments or environment to hand over.
+    reports = named and not program.runtime_unit and not bare
+    // S1-13: a `main` that can wait may stop at a wait, and its root
+    // reports it (heap.lsc, `rootOps`).
+    let stopped: MainStop | null = null
+    unwinding = units.exports.get("lsc.task_unwinding") ?: -1
+    if reports and unwinding >= 0 and l.waiting.functions.has(main):
+      at = dataIndex(l)
+      mut data = l.data
+      now l.data = []
+      now data.push("CancelledError".bytes())
+      now data.push(literalBuffer("cancelled".bytes()))
+      now l.data = data
+      go = now l.fresh()
+      now stopped = MainStop(
+        unwinding: unwinding
+        report: l.helpers.add(mainErrorHelper(), saturate)
+        name: at
+        message: at.add(1, saturate)
+        length: 9
+        go: go
+      )
+    wrapper = mainResultOps(
+      mut l
+      facts
+      funcs
+      main,
+      returns.get(main) ?: tyUnit()
+      reports
+      flush
+      stopped
+    )!
+    if wrapper is List<codegen.Op>:
+      for op in wrapper:
+        now l.add(op)
+      now main = funcs
+      now entries.push(main)
+      now status = true
+      now funcs = funcs.add(1, saturate)
+    elif flush >= 0:
+      // Another `main`, with the exit flush: its status through a function
+      // of its own too. A `main` that stopped at a wait flushes, then
+      // reports `CancelledError` there (lower_streams.lsc, `flushAfterStop`).
+      stop_ops = flushAfterStop(mut l, stopped, flush, 1, 2, 0)
+      for op in streamMainOps(funcs, main, flush, status, stop_ops):
+        now l.add(op)
+      now main = funcs
+      now entries.push(main)
+      now status = true
+      now funcs = funcs.add(1, saturate)
+    // The exit status covers every write: `main`'s status, then the runtime's record of a
+    // failed write of standard output or error (runtime/stdio-status.lsc),
+    // through a function of its own that runs where `main` does, as the
+    // Rust lsc's root calls `lsc.stdio_exit_status` after `main`.
+    // It wraps the exit flush's function, if any, so the writes at
+    // exit are recorded first, as lsc's root orders them. Where no
+    // scheduler starts the program, this function fills a closed
+    // descriptor 0, 1 or 2 first (heap.lsc, `stdioStatusOps`).
+    exit_status = units.exports.get("lsc.stdio_exit_status") ?: -1
+    if reports and exit_status >= 0:
+      scheduled = (units.exports.get("lsc_scheduler_run") ?: -1) >= 0
+      fill = if scheduled: -1 else: (units.exports.get("lsc_stdio_fill") ?: -1)
+      unfilled = now l.fresh()
+      for op in stdioStatusOps(funcs, main, status, exit_status, fill, unfilled):
+        now l.add(op)
+      now main = funcs
+      now entries.push(main)
+      now status = true
+      now funcs = funcs.add(1, saturate)
+    // A `main` that takes `args` or `env`, or a program whose units call
+    // `getenv`: `_start` calls a function that hands over the arguments
+    // and the environment first (lower_io.lsc).
+    init = units.exports.get("lsc_startup_init") ?: -1
+    keep = units.exports.get("lsc2_keep_environment") ?: -1
+    if init >= 0 or keep >= 0:
+      for op in startupOps(funcs, main, init, keep, takesCapability(program, "args")):
+        now l.add(op)
+      now main = funcs
+      now entries.push(main)
+      now funcs = funcs.add(1, saturate)
+    // In a scheduled program, `_start` calls a function that starts the
+    // runtime, and the tasks unit's scheduler runs `main` as the first
+    // task (heap.lsc, `startOps`).
+    calls = StartCalls(
+      start: units.exports.get("lsc.start") ?: -1
+      fill: units.exports.get("lsc_stdio_fill") ?: -1
+      init: units.exports.get("lsc.init") ?: -1
+      stacks: units.exports.get("lsc_stack_init") ?: -1
+      scheduler: units.exports.get("lsc_scheduler_run") ?: -1
+      signals: units.exports.get("lsc_signals_init") ?: -1
+      cleanups: (
+        units.exports.get("lsc_cleanups_init")
+        ?: units.exports.get("lsc_cleanups_init_scrub") ?: -1
+      )
+      cleanups_exit: units.exports.get("lsc_cleanups_exit") ?: -1
+      contain_exit: units.exports.get("lsc.contain_exit_sweep") ?: -1
+      leaks: if budgets.heap.on: l.helpers.add(heapLeaksHelper(), saturate) else: -1
+    )
+    if bare and named and not program.runtime_unit:
+      // The boot stub calls `lsc.entry` (bare.lsc, `bareEntryOps`), which
+      // runs `osMain` as the first task (`bareRootOps`). A runtime unit,
+      // lowered on its own, has no `osMain` and no entry.
+      bare_calls = BareCalls(
+        stacks: calls.stacks
+        scheduler: calls.scheduler
+        flush: units.exports.get("fflush") ?: -1
+      )
+      for pair in [
+        ("lsc_stack_init", bare_calls.stacks),
+        ("lsc_scheduler_run", bare_calls.scheduler),
+        ("fflush", bare_calls.flush)
+      ]:
+        (entry_symbol, entry_callee) = pair
+        if entry_callee < 0:
+          return codegen.missing(f'the runtime\'s `${entry_symbol}`, which `lsc.entry` calls')
+      failed = now l.fresh()
+      root = funcs.add(1, saturate)
+      for op in bareEntryOps(funcs, root, bare_calls, failed, budgets.stack):
+        now l.add(op)
+      for op in bareRootOps(root, main):
+        now l.add(op)
+      now main = funcs
+      now status = true
+      now funcs = funcs.add(2, saturate)
+    elif calls.scheduler >= 0:
+      failed = now l.fresh()
+      refused = now l.fresh()
+      root = funcs.add(1, saturate)
+      for op in startOps(funcs, root, calls, failed, refused, budgets.stack):
+        now l.add(op)
+      for op in rootOps(root, main, status, stopped):
+        now l.add(op)
+      now main = funcs
+      now status = true
+      now funcs = funcs.add(2, saturate)
+  sites = programSites(mut l, program)
+  fillTraceTable(mut l)
+  last = now l.takeOps()
+  now parts.push(serialPart(last))
+  // The helpers' and the made functions' names, for a build that names
+  // its functions (units.lsc, `functionNames`): one with a symbol table
+  // (`--symbols`, `--no-traps`, `--plant-trap`), so a profile names them,
+  // or bare metal's, whose refusals name functions.
+  traps = l.budgets.traps
+  // A runtime unit's are never read (units.lsc reads the program's), so
+  // it makes none.
+  named_symbols = l.budgets.symbols or traps.on or traps.plant != "" or l.target == bareTarget()
+  made_names = if named_symbols and not program.runtime_unit: madeNames(l, facts) else: []
+  code = codegen.Code(
+    ops: joinedOps(parts)
+    labels: l.labels
+    funcs: funcs
+    main: main
+    status: status
+    strings: strings
+    data: l.data
+    tls: l.tls
+    write_failed: units.exports.get("lsc.stdio_failed") ?: -1
+    entries: false
+    sites: sites
+  )
+  Lowered(
+    code: code
+    named: l.named
+    threads: l.threads
+    checked: entries
+    runs: runs
+    made_names: made_names
+    form_leaves: l.form_leaves
+    form_gaps: l.form_gaps
+  )
+
+// The names of the functions lsc2 made for a program, by function index,
+// "" for each before them: heap.lsc's helpers as `lsc2.<helper>`
+// (`helperNames`), from `l.helpers`, then each made function as
+// `lsc2.<kind>.<type>`, from `madeBase(l)` as `madeEntry` numbers them,
+// with `.<interface>.<entry>` for an interface table's entry (`Made`), the
+// type as its marker names it (`Env.markerName`), so a profile tells
+// `lsc2.drops.List<Node>` from `lsc2.release`, where it named both
+// `lsc2.<index>` (Nov 22: a callgrind of `lsc check` whose
+// hot functions were `lsc2.13549`, `lsc2.13552` and `lsc2.13568`). A name
+// that two made functions would share, as two types that their markers
+// name alike, gets `#<index>` on each after the first, so every name is
+// one function's.
+fn madeNames(l: Lowering, facts: TypeFacts | null) -> List<str>:
+  mut out: List<str> = []
+  while out.length() < l.helpers:
+    now out.push("")
+  helpers = helperNames()
+  let k = 0
+  while k < helperCount(l.budgets):
+    now out.push("lsc2." + (helpers.get(k) ?: k.text()))
+    now k = k.add(1, saturate)
+  while out.length() < madeBase(l):
+    now out.push("")
+  mut seen = Map<str, bool>()
+  for m in l.made:
+    let name = "lsc2." + m.kind
+    if m.ty >= 0: now name = name + "." + madeTypeName(facts, m.ty)
+    if m.of >= 0: now name = name + "." + madeTypeName(facts, m.of) + "." + m.entry.text()
+    if seen.has(name): now name = name + "#" + out.length().text()
+    now seen[name] = true
+    now out.push(name)
+  out
+
+// Type `ty` as its marker names it, with no spaces, for a symbol; its
+// number where there are no facts.
+fn madeTypeName(facts: TypeFacts | null, ty: int) -> str:
+  if found := facts: return found.env.markerName(ty).replace(" ", "")
+  ty.text()
+
+// The lowering of `program` as its first stage begins (`LoweringStart`).
+// Four of its walks of the whole program (`waitingOf`, `ownedParameters`,
+// `parentsOf`, `tracesOf`) are pure and read only its inputs, so each runs
+// in a task of its own while the rest of the start is made; each result is
+// taken where it was made before, so the start is the same. They took
+// about 0.08 s of an edit build of a large program one after another
+// (Nov 13 2026).
+fn startLowering[task](
+  program: Program
+  checked: Checked
+  bindings: Bindings | null
+  target: str
+  budgets: Budgets
+  units: UnitSlots
+  places: SourcePlaces
+) -> LoweringStart:
+  let facts: TypeFacts | null = null
+  let returns: List<int> = []
+  let params: List<List<int>> = []
+  let functions = Map<str, int>()
+  if bindings is Bindings:
+    now facts = bindings.facts
+    now returns = bindings.returns
+    now params = bindings.params
+    now functions = bindings.functions
+  waiting_walk = task startWaiting(program, facts, checked, returns, units)
+  owns_walk = task startOwns(program, facts, returns, params)
+  parents_walk = task startParents(program, facts)
+  traces_walk = task startTraces(program, facts, places)
+  // Each string `print` prints, in the order of the tree.
+  mut strings: List<Bytes> = []
+  mut indexes = Map<int, int>()
+  mut printed = Map<int, bool>()
+  for node in program.nodes:
+    if node.kind == "call" and node.text == "print":
+      if arg := node.kids.get(0): now printed[arg] = true
+  let id = 0
+  while id < program.nodes.length():
+    node = program.nodes.get(id) ?: break
+    is_printed = if bindings is Bindings:
+      printed.has(id)
+    else:
+      (checked.types.get(id) ?: "") == "string"
+    if node.kind == "string" and is_printed:
+      now indexes[id] = strings.length()
+      mut text = node.data
+      now text.push(10)
+      now strings.push(text)
+    now id = id + 1
+  mut takes: List<List<bool>> = []
+  mut bodies: List<int> = []
+  for func in program.funcs:
+    now bodies.push(func.body)
+    mut taken: List<bool> = []
+    for kid in (program.nodes.get(func.node) ?: noNode()).kids:
+      param = program.nodes.get(kid) ?: noNode()
+      if param.kind == "param": now taken.push(param.value == 1)
+    now takes.push(taken)
+  // Where a capability is narrowed, at a call or by an `--grant`
+  // of `main`'s (launch_grants.lsc, `grantsNarrow`), each function but
+  // `main` takes its runtime capabilities' values (lower_io.lsc,
+  // `carriedCount`), and `main` makes its own (`grantLinks`).
+  narrowed = (
+    facts is TypeFacts
+    and (narrowsIn(program.nodes, program.names) or grantsNarrow(program))
+  )
+  mut carries: List<List<str>> = []
+  mut holds: List<List<str>> = []
+  env_values = envValues(program)
+  for func in program.funcs:
+    now carries.push(carriedNames(program, func, narrowed, env_values))
+    // With its mask last, where its list has an optional item
+    // (lower_optional.lsc).
+    now holds.push(heldWithMask(program.more.get(func.node) ?: []))
+  // The parents, and the field-read `decl`s the same pass found, which
+  // the field borrows start from (borrow_fields.lsc), beside the walks
+  // still running.
+  scan <= parents_walk
+  parents = scan.parents
+  borrows_walk = task startBorrowFields(program, facts, checked, returns, budgets, scan)
+  // The parameters that each function owns (lower_moves.lsc).
+  owns <= owns_walk
+  // The code that can wait, in a scheduled program (lower_cancel.lsc).
+  waiting <= waiting_walk
+  borrow_fields <= borrows_walk
+  traces <= traces_walk
+  mut l = Lowering(
+    nodes: program.nodes
+    checked: checked
+    strings: indexes
+    facts: facts
+    paths: program.names
+    helpers: program.funcs.length().add(units.count, saturate)
+    data: if facts is TypeFacts: heapData(budgets.memory) else: []
+    data_first: 0
+    returns: returns
+    params: params
+    takes: takes
+    owns: owns
+    func: 0
+    result: tyNever()
+    area: 0
+    sret: -1
+    into_sret: -1
+    sret_built: false
+    ops: []
+    labels: 0
+    slots: 0
+    values: 0
+    most: 0
+    kept: 0
+    owned: Map<int, bool>()
+    frees: facts is TypeFacts and not program.runtime_unit
+    ending: false
+    held: []
+    pins: []
+    counted: Map<int, bool>()
+    parents: parents
+    temps: Map<int, bool>()
+    body: -1
+    stmt: -1
+    at: -1
+    functions: functions
+    target: target
+    budgets: budgets
+    exports: units.exports
+    made: []
+    made_at: Map<str, int>()
+    work: -1
+    workless: -1
+    invariants: Map<int, int>()
+    bases: Map<int, int>()
+    dropping: -1
+    get_or: -1
+    null_take: -1
+    get_into: -1
+    in_place: -1
+    bodies: bodies
+    gen: null
+    suspended: Map<int, List<Suspension>>()
+    named: Map<str, int>()
+    given: Map<int, codegen.Operand>()
+    threads: Map<str, int>()
+    tls: []
+    task_scopes: []
+    hands_up: false
+    waiting: waiting
+    borrow_fields: borrow_fields
+    unwind: false
+    stopping: []
+    bubble_sites: Map<int, int>()
+    stop_exits: Map<str, int>()
+    stop_placed: Map<int, bool>()
+    taken_out: []
+    stop_take: null
+    carried: narrowed
+    carries: carries
+    holds: holds
+    splits: splitsMemory(program)
+    env_values: env_values
+    caps: null
+    whole: Map<int, List<codegen.Operand>>()
+    explicit: Map<int, List<codegen.Operand>>()
+    passed: Map<int, bool>()
+    traces: traces
+    tasked: Map<int, int>()
+    region: noRegion()
+    regions: Map<int, RegionView>()
+    shared: Map<int, SharedBlock>()
+    sharing: null
+    program_lines: not program.runtime_unit
+    permit_call: -1
+    permit_passes: Map<int, int>()
+    no_yield: 0
+  )
+  LoweringStart(l: l, strings: strings)
+
+// `startLowering`'s walks, each as it made it: the code that can wait in a
+// scheduled program (lower_cancel.lsc), the parameters each function owns
+// (lower_moves.lsc), each node's parent (lower_frees.lsc) and the error
+// traces' places (lower_traces.lsc); each nothing where the start had
+// none.
+fn startWaiting[task](
+  program: Program
+  facts: TypeFacts | null
+  checked: Checked
+  returns: List<int>
+  units: UnitSlots
+) -> Waiting:
+  if facts is TypeFacts and not program.runtime_unit and units.exports.has("lsc.task_unwinding"):
+    return await waitingOf(program, facts, checked, returns)
+  noWaiting()
+
+// The program's field borrows (borrow_fields.lsc), on the typed path of
+// a program, not a runtime unit's, where `LSC_BORROW_FIELDS` is not `off`.
+fn startBorrowFields[task](
+  program: Program
+  facts: TypeFacts | null
+  checked: Checked
+  returns: List<int>
+  budgets: Budgets
+  scan: ParentsScan
+) -> BorrowFields:
+  if facts is TypeFacts and (budgets.borrow_fields != "off" or budgets.borrow_elements != "off"):
+    return await borrowFieldsOf(
+      program
+      facts
+      checked
+      returns
+      scan,
+      budgets.borrow_fields != "off",
+      budgets.borrow_elements != "off",
+      budgets.heap.plant == "borrow-writes",
+      budgets.borrow_elements != "off" and budgets.borrow_chained != "off"
+    )
+  noBorrowFields()
+
+fn startOwns(
+  program: Program
+  facts: TypeFacts | null
+  returns: List<int>
+  params: List<List<int>>
+) -> List<List<bool>>:
+  if facts is TypeFacts and not program.runtime_unit:
+    return ownedParameters(program, facts, returns, params)
+  []
+
+fn startParents(program: Program, facts: TypeFacts | null) -> ParentsScan:
+  if facts is TypeFacts and not program.runtime_unit: return parentsScanOf(program.nodes)
+  ParentsScan(parents: [], field_decls: [])
+
+fn startTraces(program: Program, facts: TypeFacts | null, places: SourcePlaces) -> Traces:
+  if facts is TypeFacts: return tracesOf(program, places)
+  noTraces()
+
+// The ops of the program's function `index`, lowered from `l` as the
+// function before it left it (`lowerFunctionCode`). A refusal that no node
+// of its body placed, such as of a service method that is a generator, is
+// at the function's own place, as `placedRefusal` places one in its body.
+// A refusal in a hidden module's function keeps no place, as its lines are
+// its own file's: `refusedPlace`.
+fn lowerFunctionAt(
+  mut l: Lowering
+  program: Program
+  facts: TypeFacts | null
+  index: int
+) -> List<codegen.Op> | codegen.CodegenError:
+  ops = lowerFunctionCode(mut l, program, facts, index, index)
+  if ops is codegen.CodegenError:
+    func = program.funcs.get(index) ?: return ops
+    return refusedPlace(func, ops, l.program_lines)
+  ops
+
+// `e`, a refusal out of lowering function `func`, at the place it names:
+// none in a hidden module's function, such as an instance of
+// `lsc-builtin::rng::Rng.shuffle`, whose lines and whose body's lines are
+// its own file's (`inHiddenModule`); else the place a node of the body
+// gave it, else the function's own where its lines are the program's.
+fn refusedPlace(func: Func, e: codegen.CodegenError, program_lines: bool) -> codegen.CodegenError:
+  if func.name.startsWith("lsc-builtin::"): return codegen.CodegenError(message: e.message)
+  if e.line > 0 or func.line <= 0 or not program_lines: return e
+  codegen.CodegenError(message: e.message, line: func.line, col: func.col)
+
+// The ops of the program's function `index`, whose `Enter` names function
+// `entered`: `index` itself, or the function lsc2 makes for a computed
+// constant's value, whose code is its hidden function's body. Natively
+// the hidden function is the read of the kept value
+// (lower_constants.lsc).
+fn lowerFunctionCode(
+  mut l: Lowering
+  program: Program
+  facts: TypeFacts | null
+  index: int
+  entered: int
+) -> List<codegen.Op> | codegen.CodegenError:
+  func = program.funcs.get(index) ?: return codegen.missing("a function to lower")
+  if facts is TypeFacts and entered == index and keepsConstant(program, func):
+    return lowerConstantRead(mut l, facts, func, index)
+  let count = func.params.length()
+  startFunction(mut l, index)
+  now l.ending = endsProcess(l, func)
+  now l.result = l.returns.get(index) ?: tyNever()
+  now l.body = func.body
+  // The slot of a service method's state, its last parameter, or -1
+  // (lower_services.lsc).
+  let state = -1
+  if facts is TypeFacts:
+    if isAggregate(facts, l.returns.get(index) ?: tyNever()):
+      now l.sret = count
+      now count = count.add(1, saturate)
+    if takesFault(facts, index): now count = count.add(1, saturate)
+    // Its capabilities' values, where the program narrows one, come
+    // next (lower_io.lsc, `carriedCount`).
+    carried = (l.carries.get(index) ?: []).length()
+    now l.caps = heldCapabilities(l.holds.get(index) ?: [], carried, count, l.env_values)
+    now count = count.add(carried, saturate)
+    now state = stateParam(facts, index, count)
+    if state >= 0: now count = count.add(1, saturate)
+  // The slots come first, then a word's address for each map parameter
+  // taken `mut`; `Enter` learns the count of values once the body is
+  // walked.
+  boxed: List<int> = if facts is TypeFacts: mutMaps(l, facts, index) else: []
+  slots = l.checked.frames.get(index) ?: count
+  // A function that holds `task` keeps its task scope's marker in the
+  // word after those, where the tasks unit is linked (lower_tasks.lsc).
+  scoped = holdsTasks(program, func) and l.exports.has("lsc_task_mark")
+  marker = slots.add(boxed.length(), saturate)
+  after_marker = if scoped: marker.add(1, saturate) else: marker
+  // S2-18: a function that takes or releases a Semaphore's permit
+  // keeps its call's permit mark in the word after those
+  // (lower_select.lsc, `permitMark`).
+  let permitted = false
+  if facts is TypeFacts: now permitted = marksPermits(l, facts, func.body)
+  permit_word = after_marker
+  words = if permitted: after_marker.add(1, saturate) else: after_marker
+  now l.task_scopes = []
+  now l.hands_up = false
+  now l.stopping = []
+  // S1-13: the hidden `stream` module's functions make no stop check of
+  // their own; the task stops at their caller's (lower_streams.lsc,
+  // `runsToItsEnd`).
+  startUnwinding(mut l, not runsToItsEnd(func.name))
+  now l.slots = words
+  now l.values = words
+  now l.most = words
+  now l.kept = words
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: entered, params: count, values: 0, kept: 0, noinline: false))
+  // On bare metal an `[irq]` function runs on the exception stack with
+  // interrupts masked: it has no safe point, and no task's stop
+  // check, as it runs in no task. Its `Enter` checks the exception
+  // stack's bound before it takes the frame (bare.lsc,
+  // `bareStubLinked`; target_arm64.lsc, `emitArm64ExceptionBound`).
+  if l.target == bareTarget() and not program.runtime_unit and bareIrqFunction(program, func):
+    now l.no_yield = 1
+    now l.unwind = false
+  // Such a parameter is the address of the caller's word that holds the
+  // map (`lowerTypedCall`): its slot holds the map while the body runs,
+  // and each return writes it back (`writeBack`).
+  let b = 0
+  for p in boxed:
+    word = slots.add(b, saturate)
+    now l.add(codegen.Copy(dst: word, src: p))
+    now l.add(codegen.Load(dst: p, addr: word, offset: 0, width: 8, signed: false))
+    now b = b.add(1, saturate)
+  // `main` counts its calls in flight (lower_frees.lsc, `enterMain`).
+  if l.ending:
+    enterMain(mut l)
+  // A service method's fields: each slot from the state, and each scalar
+  // stored back at each return (`closeFields`).
+  if facts is TypeFacts and state >= 0:
+    openFields(mut l, facts, index, state)
+  // A generator's body is its sequence's function's; its own makes the
+  // sequence (lower_generators.lsc).
+  // An `@extern` function's body is another unit's export, which
+  // units.lsc links each call to, so it drops this stub; or, for one of
+  // the keychain unit's imports on arm64 macOS, a call through the word
+  // dyld binds (lower_keychain.lsc, `importThunk`), which the unit keeps
+  // as its own function (units.lsc, `planChecked`).
+  symbol = if program.runtime_unit: externSymbol(program, func.node) else: null
+  external = symbol is str
+  if symbol is str:
+    if keychainImport(symbol, l.target) is str:
+      (
+        if facts is TypeFacts:
+          importThunk(mut l, facts, symbol, func.params.length())
+        else:
+          return codegen.missing(f'the types of the import `${symbol}`')
+      )
+    else:
+      now l.add(codegen.Return(value: codegen.Lit(value: 0)))
+  let generator = false
+  if facts is TypeFacts:
+    now generator = isGenerator(program, func, kindOf(facts, l.returns.get(index) ?: tyNever()))
+    if generator: lowerGeneratorCall(mut l, facts, index)!
+  // typer.lsc refuses every parameter a generator takes `mut`;
+  // this stays as a backstop for any other way one reaches
+  // lowering.
+  if generator and boxed.length() > 0:
+    return codegen.CodegenError(
+      message: gapText(f'lsc2 has no generator that takes a map `mut` yet: `${func.name}`')
+    )
+  if generator and state >= 0:
+    return codegen.CodegenError(
+      message: gapText(f'lsc2 has no service method that is a generator yet: `${func.name}`')
+    )
+  // A generator's state holds its own copy of each narrowing it holds
+  // (lower_generators.lsc, `ownedCapability`). A `mem.split`'s link
+  // counts what its requests took in its own word, which a copy would
+  // not share, so a generator that holds `mem` is refused where the
+  // program splits it.
+  // `mem?` too (lower_optional.lsc).
+  carried_mem = plainCapabilities(l.carries.get(index) ?: []).contains("mem")
+  if generator and carried_mem and splitsMemory(program):
+    return codegen.CodegenError(
+      message: gapText(f'lsc2 has no `mem.split` that a generator holds yet: `${func.name}`')
+    )
+  // `==`, `<`, a map's key and a text piece call a type's own `equals`,
+  // `compare`, `hash` or `text` with no capability values
+  // (lower_equality.lsc, lower_order.lsc, lower_maps.lsc and
+  // lower_interfaces.lsc), so its hidden ones would be unset.
+  // One that takes them is
+  // refused, even where only a call by name reaches it.
+  if implicitMethod(func.name) and (l.carries.get(index) ?: []).length() > 0:
+    return codegen.CodegenError(
+      message: gapText(
+        f'lsc2 has no narrowed capability in a method that an operator, a map key or a text piece calls yet: `${func.name}`'
+      )
+    )
+  // The hidden `stream` module's `registry` and `standardStream`, and in
+  // a program that starts a task `stopping` and `writeSome`, get bodies of
+  // their own (lower_streams.lsc).
+  let streamed = false
+  if facts is TypeFacts and not generator and not external:
+    now streamed = lowerStreamBody(mut l, facts, func.name)!
+  if not generator and not external and not streamed:
+    if scoped:
+      now l.add(codegen.Call(dst: marker, callee: taskExport(l, "lsc_task_mark")!, args: []))
+      now l.task_scopes = [marker]
+      if facts is TypeFacts: now l.hands_up = handsUpHere(l, facts, l.result)
+    if permitted: permitMark(mut l, permit_word)!
+    holdOwned(mut l)
+    // A constant parameter whose fields the body changes gets a
+    // copy of its own (lower_moves.lsc).
+    if facts is TypeFacts:
+      ownCopies(mut l, facts, program, func)!
+    // `--plant-heap-bug <kind>`, for tests of the checked heap only
+    // (checked_heap.lsc, `plantHeapOps`).
+    if facts is TypeFacts and func.name == "main" and not program.runtime_unit:
+      plantHeapOps(mut l)
+      // `--grant`: `main`'s narrowed capabilities' links
+      // (lower_io.lsc, `grantLinks`).
+      granted = grantLinks(mut l, facts, program, index)
+      if granted is codegen.CodegenError: return granted
+    frame = bodyFrame(l)
+    // A body that ends in a literal of
+    // the result's type builds it at the result address. The body's
+    // block hands its last value on unchanged (`endBlock`, `l.body`).
+    if facts is TypeFacts and not fallsToNull(l, facts, func.name, func.body):
+      body_node = l.nodes.get(func.body) ?: noNode()
+      if body_node.kind == "block":
+        tail = body_node.kids.get(body_node.kids.length().sub(1, saturate)) ?: -1
+        if tail >= 0 and returnsInPlace(l, facts, tail): now l.into_sret = tail
+    body = lowerNode(mut l, frame, func.body)!
+    if facts is TypeFacts and fallsToNull(l, facts, func.name, func.body):
+      returnNull(mut l, facts, func.body)!
+    else:
+      returnValue(mut l, body, func.body)!
+  // A stop check placed while a `mut` parameter's field was out
+  // (stop_takes.lsc, `refuseTakenOut`).
+  if refused := l.stop_take:
+    return refused
+  walked = now l.takeOps()
+  let mut ops = if boxed.length() > 0: writeBack(walked, enter, boxed, slots) else: walked
+  if facts is TypeFacts and state >= 0: now ops = closeFields(ops, enter, facts, index, state)
+  safe_point = l.exports.get(safePointExport(l.target)) ?: -1
+  // A value a block computes twice is computed once (compiler/codegen/
+  // values.lsc), unless `LSC_REUSE_VALUES=off` (`reuseValuesWanted`).
+  if l.budgets.reuse_values:
+    reused = codegen.reuseValues(ops, l.most)
+    now ops = reused.ops
+    if reused.values > l.most: now l.most = reused.values
+  // A frame area the ops right after write whole is not zeroed first
+  // (compiler/codegen/zeroing.lsc), unless `LSC_ZERO_AREAS=on`
+  // (`zeroAreasWanted`).
+  if not l.budgets.zero_areas:
+    now ops = codegen.unzeroedAreas(ops)
+  // Then an `if` that only picks a value is a select, and each loop's
+  // invariant ops run once before it (compiler/codegen/hoist.lsc), in
+  // new values that live across its safe point.
+  hoisted = codegen.hoistInvariants(codegen.selectDiamonds(ops), safe_point, l.most, l.kept)
+  now ops = hoisted.ops
+  if hoisted.values > l.most: now l.most = hoisted.values
+  if hoisted.kept > l.kept: now l.kept = hoisted.kept
+  // Small loops that make no call run two passes a trip
+  // (compiler/codegen/unroll.lsc), a counted one two or four with one test
+  // for them (unroll_counted.lsc), whose bound lives across the loop's safe
+  // point: so the function's values all count as kept across a call.
+  unrolled = codegen.unrollLoops(ops, safe_point, l.labels, values: l.most)
+  now ops = unrolled.ops
+  now l.labels = unrolled.labels
+  if unrolled.values > l.most:
+    now l.most = unrolled.values
+    now l.kept = unrolled.values
+  // A runtime unit's `@noinline` function stays out of line
+  // (compiler/codegen/inline.lsc).
+  if enter < ops.length():
+    now ops[
+      enter
+    ] = codegen.Enter(
+      index: entered
+      params: count
+      values: l.most
+      kept: l.kept
+      noinline: program.runtime_unit and isNoinline(program, func.node)
+    )
+  // Jumps to jumps, branches over jumps and code no jump reaches, after
+  // the loops are rotated (`rotateLoop`) and unrolled
+  // (compiler/codegen/jumps.lsc).
+  now ops = codegen.cleanJumps(ops)
+  ops
+
+// Whether a str `==` or `!=` that a branch takes compares the bytes in
+// place, each word's compare meeting its own branch, rather than through
+// the `equal` helper's answer (lower_equality.lsc, `bytesEqualOr`): yes,
+// unless `LSC_BRANCH_EQUAL` is `off`, its kill switch (small_eq, Nov 27
+// 2026). The build child reads it (main.lsc, driver.lsc) into
+// `Budgets.branch_equal`, and the lowering, build, run and runtime units
+// keys carry it where it is off (`branchEqualKeyWords`).
+fn branchEqualWanted[env]() -> bool:
+  raw = env.getRaw("LSC_BRANCH_EQUAL") ?: return branchEqualOf(null)
+  branchEqualOf(raw.textLossy())
+
+// `branchEqualWanted` of `LSC_BRANCH_EQUAL`'s text, null where it is
+// unset: only `off` turns it off.
+fn branchEqualOf(text: str | null) -> bool:
+  if given := text: return given != "off"
+  true
+
+// What the build, run, units and lowering keys carry for it: nothing where
+// it is on, the default, and `LSC_BRANCH_EQUAL=off` where it is off.
+fn branchEqualKeyWords(on: bool) -> List<str>:
+  if on: return []
+  ["LSC_BRANCH_EQUAL=off"]
+
+// Whether an `and` or `or` that gives a value lowers as branches, each
+// comparison meeting its own (`lowerBinary`): yes, unless
+// `LSC_BRANCH_VALUES` is `off`, its kill switch (small_eq, Nov 27 2026).
+// The build child reads it (main.lsc, driver.lsc) into
+// `Budgets.branch_values`, and the lowering, build, run and runtime units
+// keys carry it where it is off (`branchValuesKeyWords`).
+fn branchValuesWanted[env]() -> bool:
+  raw = env.getRaw("LSC_BRANCH_VALUES") ?: return branchValuesOf(null)
+  branchValuesOf(raw.textLossy())
+
+// `branchValuesWanted` of `LSC_BRANCH_VALUES`'s text, null where it is
+// unset: only `off` turns it off.
+fn branchValuesOf(text: str | null) -> bool:
+  if given := text: return given != "off"
+  true
+
+// What the build, run, units and lowering keys carry for it: nothing where
+// it is on, the default, and `LSC_BRANCH_VALUES=off` where it is off, so a
+// cached build, unit or lowered run of the other kind is never reused.
+fn branchValuesKeyWords(on: bool) -> List<str>:
+  if on: return []
+  ["LSC_BRANCH_VALUES=off"]
+
+// Whether lowering reuses a value a block computes twice
+// (compiler/codegen/values.lsc, `reuseValues`): yes, unless
+// `LSC_REUSE_VALUES` is `off`, its kill switch. It was on by default, then off
+// while tests/programs/tasks-spare-dynamic.lsc's
+// arm64 crash was traced, and on again once that crash was fixed (a
+// stack overflow in the runtime's segment switch): 400 runs each with it
+// on and off, interleaved, 8 at a time under QEMU on a PR host, crashed 0
+// times either way (Nov 24 2026). The build child reads it (main.lsc,
+// driver.lsc) into `Budgets.reuse_values`, and the lowering, build, run
+// and runtime units keys carry it where it is off (`reuseValuesKeyWords`).
+fn reuseValuesWanted[env]() -> bool:
+  raw = env.getRaw("LSC_REUSE_VALUES") ?: return reuseValuesOf(null)
+  reuseValuesOf(raw.textLossy())
+
+// `reuseValuesWanted` of `LSC_REUSE_VALUES`'s text, null where it is
+// unset: only `off` turns value reuse off.
+fn reuseValuesOf(text: str | null) -> bool:
+  if given := text: return given != "off"
+  true
+
+// `LSC_REUSE_VALUES=off`'s words, in the keys.
+fn reuseValuesOff() -> str:
+  "LSC_REUSE_VALUES=off"
+
+// What the build, run, units and lowering keys carry for value reuse
+// (`on`, `Budgets.reuse_values` or `reuseValuesWanted`): nothing where it
+// is on, the default, and `reuseValuesOff`'s words where it is off, so a
+// cached build, unit or lowered run of the other kind is never reused
+// (build_cache.lsc, run.lsc, units_cache.lsc, lower_cache.lsc).
+fn reuseValuesKeyWords(on: bool) -> List<str>:
+  if on: return []
+  [reuseValuesOff()]
+
+// Whether every frame area is zeroed, as before Nov 24 2026: only where
+// `LSC_ZERO_AREAS` is `on`, the kill switch of compiler/codegen/
+// zeroing.lsc's `unzeroedAreas`. The build child reads it (main.lsc,
+// driver.lsc) into `Budgets.zero_areas`, and the lowering, build, run and
+// runtime units keys carry it where it is on (`zeroAreasKeyWords`).
+fn zeroAreasWanted[env]() -> bool:
+  raw = env.getRaw("LSC_ZERO_AREAS") ?: return false
+  raw.textLossy() == "on"
+
+// What the build, run, units and lowering keys carry for it (`on`,
+// `Budgets.zero_areas` or `zeroAreasWanted`): nothing where it is off, so
+// every other key stays as it was, and its words where it is on, so a
+// cached build, unit or lowered run of the other kind is never reused.
+fn zeroAreasKeyWords(on: bool) -> List<str>:
+  if not on: return []
+  ["LSC_ZERO_AREAS=on"]
+
+// Whether every x86_64 function starts on a 64-byte line
+// (compiler/codegen/target_x86_64.lsc, `funcAlign`): yes, unless
+// `LSC_FUNC_ALIGN` is `off`, its kill switch, which starts them on 32 as
+// before. The build child reads it (main.lsc, driver.lsc) into
+// `Budgets.func_align`, which reaches the encoder through
+// `codegen.Code.func_align`; the build and run keys carry it where it is
+// off (`funcAlignKeyWords`), and the encode cache's unit keys always
+// (codegen's `x86KeepPrefix`), so a flip never reuses the other's bytes.
+// The lowering and units keys don't, as it changes no op; the units cache
+// keeps it in each entry's code (units_cache.lsc).
+fn funcAlignWanted[env]() -> bool:
+  raw = env.getRaw("LSC_FUNC_ALIGN") ?: return funcAlignOf(null)
+  funcAlignOf(raw.textLossy())
+
+// `funcAlignWanted` of `LSC_FUNC_ALIGN`'s text, null where it is unset:
+// only `off` turns it off.
+fn funcAlignOf(text: str | null) -> bool:
+  if given := text: return given != "off"
+  true
+
+// What the build and run keys carry for it: nothing where it is on, the
+// default, and `LSC_FUNC_ALIGN=off` where it is off.
+fn funcAlignKeyWords(on: bool) -> List<str>:
+  if on: return []
+  ["LSC_FUNC_ALIGN=off"]
+
+// Whether an append to a field, or a chain of appends, takes its place
+// (lower_strings.lsc, `chainTakes`): yes, unless `LSC_APPEND_CHAINS` is `off`, its kill switch,
+// which lowers each `+` as before. The build child reads it (main.lsc,
+// driver.lsc) into `Budgets.append_chains`, and the lowering, build, run
+// and runtime units keys carry it where it is off (`appendChainsKeyWords`).
+fn appendChainsWanted[env]() -> bool:
+  raw = env.getRaw("LSC_APPEND_CHAINS") ?: return appendChainsOf(null)
+  appendChainsOf(raw.textLossy())
+
+// `appendChainsWanted` of `LSC_APPEND_CHAINS`'s text, null where it is
+// unset: only `off` turns it off.
+fn appendChainsOf(text: str | null) -> bool:
+  if given := text: return given != "off"
+  true
+
+// What the build, run, units and lowering keys carry for it (`on`,
+// `Budgets.append_chains` or `appendChainsWanted`): nothing where it is
+// on, the default, so every other key stays as it was, and its words
+// where it is off, so a cached build, unit or lowered run of the other
+// kind is never reused.
+fn appendChainsKeyWords(on: bool) -> List<str>:
+  if on: return []
+  ["LSC_APPEND_CHAINS=off"]
+
+// What `x = p.f` binds (borrow_fields.lsc): `on`, the default, borrows the field's place where nothing
+// in `x`'s scope can write it; `off`, its kill switch, copies as before;
+// `check` copies as before and traps at the scope's end where the field no
+// longer holds what was copied. The build child reads it (main.lsc,
+// driver.lsc) into `Budgets.borrow_fields`, and the lowering, build, run
+// and runtime units keys carry it where it is not `on`
+// (`borrowFieldsKeyWords`).
+fn borrowFieldsWanted[env]() -> str:
+  raw = env.getRaw("LSC_BORROW_FIELDS") ?: return borrowFieldsMode(null)
+  borrowFieldsMode(raw.textLossy())
+
+// `borrowFieldsWanted` of `LSC_BORROW_FIELDS`'s text, null where it is
+// unset: `off` and `check` as given, `on` otherwise.
+fn borrowFieldsMode(text: str | null) -> str:
+  if given := text:
+    if given == "off" or given == "check": return given
+  "on"
+
+// What the build, run, units and lowering keys carry for it: nothing where
+// it is `on`, the default, and its words otherwise, so a cached build, unit
+// or lowered run of another mode is never reused.
+fn borrowFieldsKeyWords(mode: str) -> List<str>:
+  if mode == "on": return []
+  [f'LSC_BORROW_FIELDS=${mode}']
+
+// What `x = r.get(i) ?: fallback` binds (borrow_fields.lsc, element
+// locals), a switch of its
+// own so that turning it off leaves the field locals': `on`, the
+// default, borrows the element where the list holds it, where nothing in
+// `x`'s scope can write the list; `off`, its kill switch, copies as
+// before; `check` copies as before and traps at the scope's end where the
+// element no longer holds what was copied. The build child reads it
+// (main.lsc, driver.lsc) into `Budgets.borrow_elements`, and the lowering,
+// build, run and runtime units keys carry it where it is not `on`
+// (`borrowElementsKeyWords`).
+fn borrowElementsWanted[env]() -> str:
+  raw = env.getRaw("LSC_BORROW_ELEMENTS") ?: return borrowFieldsMode(null)
+  borrowFieldsMode(raw.textLossy())
+
+// What the keys carry for it, as `borrowFieldsKeyWords`.
+fn borrowElementsKeyWords(mode: str) -> List<str>:
+  if mode == "on": return []
+  [f'LSC_BORROW_ELEMENTS=${mode}']
+
+// Element locals whose list's root is a plain local of the function
+// ("chained roots", borrow_fields.lsc, `rootLocalKind`): `on` borrows
+// them as any element local; `off`, its kill switch, copies them as
+// before; `check` copies them and traps at the scope's end where the
+// element no longer holds what was copied, as `LSC_BORROW_ELEMENTS=check`
+// does. They borrow only where `LSC_BORROW_ELEMENTS` is `on`. Unset, it is
+// `check` where `fixInCiOf` reads a CI, and `on` elsewhere, our runners
+// and our other build hosts included (check in CI for 14
+// days, to Dec 12, 2026). The keys carry it where it is not `on`
+// (`borrowChainedKeyWords`).
+fn borrowChainedWanted[env]() -> str:
+  raw = env.getRaw("LSC_BORROW_CHAINED")
+  ci = fixInCiOf(
+    fixVariable("CI")
+    fixVariable("JENKINS_URL")
+    fixVariable("TF_BUILD")
+    fixVariable("TEAMCITY_VERSION")
+  )
+  borrowChainedMode(if r := raw: r.textLossy() else: "", ci)
+
+// `borrowChainedWanted` of the switch's text (empty where unset) and
+// whether this is CI.
+fn borrowChainedMode(text: str, ci: bool) -> str:
+  if text == "on" or text == "off" or text == "check": return text
+  if ci: "check" else: "on"
+
+// What the keys carry for it, as `borrowFieldsKeyWords`.
+fn borrowChainedKeyWords(mode: str) -> List<str>:
+  if mode == "on": return []
+  [f'LSC_BORROW_CHAINED=${mode}']
+
+// `LSC_JOB_DATA`: whether each job of a stage of several starts with no
+// data items of its own and counts the stage's as `data_first`
+// (lower_jobs.lsc, `lowerJobs`), so it copies and frees none it
+// inherited. `off`, its kill switch, starts each job with the stage's
+// items, as before.
+// Unset, it is `verify` where `fixInCiOf` reads a CI, and `on`
+// elsewhere, until a follow-up turns CI to `on` on Dec 12, 2026
+// (decided Nov 28), as `LSC_REACHED_TASKS`'s check (reach.lsc,
+// `reachedTasksMode`). The merged output is the same in every mode, so no
+// key carries `on` or `off`; `verify`, set or CI's, is in the run and
+// build keys as every verify mode is (lsc_switches.lsc, `verifyKeyWords`).
+fn jobDataMode[env]() -> str:
+  raw = env.getRaw("LSC_JOB_DATA")
+  ci = fixInCiOf(
+    fixVariable("CI")
+    fixVariable("JENKINS_URL")
+    fixVariable("TF_BUILD")
+    fixVariable("TEAMCITY_VERSION")
+  )
+  jobDataModeOf(if r := raw: r.textLossy() else: "", ci)
+
+// `jobDataMode` of the switch's text (empty where unset) and whether
+// this is CI.
+fn jobDataModeOf(text: str, ci: bool) -> str:
+  if text == "on" or text == "off" or text == "verify": return text
+  if ci: "verify" else: "on"
+
+fn jobDataWanted(budgets: Budgets) -> bool:
+  budgets.job_data != "off"
+
+// The index the next data item of `l` takes: the items before `l.data`
+// (`Lowering.data_first`, a job's stage's), then `l.data`'s own.
+fn dataIndex(l: Lowering) -> int:
+  l.data_first.add(l.data.length(), saturate)
+
+// Whether the JS target holds a range-typed `int` within +-(2^53 - 1) as a
+// `number` where it is a parameter or a return value (js_gen.lsc,
+// `JsGen.fnNums`): yes, unless
+// `LSC_JS_NUMBER_INTS` is `off`, its kill switch, which gives every range
+// type its `bigint` as before. The node, library and page builds read it
+// (node_build.lsc, driver.lsc, page.lsc), and the build and run keys carry
+// it where it is off (`numberIntsKeyWords`).
+fn numberIntsWanted[env]() -> bool:
+  raw = env.getRaw("LSC_JS_NUMBER_INTS") ?: return numberIntsOf(null)
+  numberIntsOf(raw.textLossy())
+
+// `numberIntsWanted` of `LSC_JS_NUMBER_INTS`'s text, null where it is
+// unset: only `off` turns it off.
+fn numberIntsOf(text: str | null) -> bool:
+  if given := text: return given != "off"
+  true
+
+// What the build and run keys carry for it (`on`, `Budgets.number_ints` or
+// `numberIntsWanted`): nothing where it is on, the default, so every other
+// key stays as it was, and its words where it is off. Only native builds and
+// runs are cached, so today these words guard no JS output; a later JS path asks for them.
+fn numberIntsKeyWords(on: bool) -> List<str>:
+  if on: return []
+  ["LSC_JS_NUMBER_INTS=off"]

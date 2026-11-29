@@ -1,0 +1,158 @@
+// `LSC_TEST_BUILD_POOL=<slots>:<folder>`: one pool of test builds that
+// every `lsc test` naming the same folder shares (a CI job sets it per pull slice).
+//
+// The harm it prevents: each `lsc test` sizes its `--jobs` alone, so the
+// tool unit-test cases of one CI pull slice, which reserved 32 CPUs,
+// could build 216 tests at once, each with a check child and a build
+// child (about 1.95 GiB the pair at the medians). In a replay of the
+// slice that a CI host lost one morning, 108 builds ran at the peak and the slice held 194
+// GiB, nearly all of it those compilers' heaps: the reason a 503 GiB host
+// took 2 pull runs, not 3.
+//
+// With a pool, a test whose build misses the run cache takes one of the
+// pool's slots before it starts its compilers and gives it back once both
+// have ended, before the test runs (tester.lsc, `pooledTestBuild`). A hit
+// takes none, and neither does a program a test builds itself. When every
+// slot is held, the build waits, holding no compiler memory, and a stop
+// of `lsc test` ends the wait at once (each pause is a wait on its stop);
+// the wait is not part of the test's deadline, which starts once it is
+// built. A build that has waited 3 s says so on standard error, and again
+// each 30 s (`buildSlotWaitLine`), so a run a caller's timeout kills while
+// it queues shows why it was quiet; each test's verdict line says how
+// long its build waited, and where some build waited a second or more,
+// `lsc test` ends with how long its builds waited in all
+// (`buildPoolLine`), so a pool too small for its host shows in the logs.
+//
+// A slot is `fs.tryLock` of `<folder>/slot.<i>`, i from 0 below `<slots>`
+// (docs/file-lock.md): the kernel frees it when its holder ends, SIGKILL
+// included, with no pid file to go stale, and its descriptor is
+// close-on-exec, so neither the compilers nor the test hold it. A nested
+// `lsc test`, run by a test, inherits the variable and queues on the same
+// pool, which can't deadlock: no test runs while its own build holds a
+// slot. Unset or empty: no pool, as before. Any other value that does not
+// parse refuses at the start (`buildPoolOf`), never an unbounded run.
+
+// The pool a value names (`buildPoolOf`).
+struct BuildPool:
+  slots: int
+  folder: str
+
+// The variable that names the pool.
+fn buildPoolVar() -> str:
+  "LSC_TEST_BUILD_POOL"
+
+// The most slots a pool may have: past any host's CPUs and past lsc
+// test's own `--jobs` limit of 256 (`maxJobs`), so a bigger pool would
+// limit nothing; a count above it refuses, as a likely typo.
+fn buildPoolMost() -> int:
+  1024
+
+// What the variable takes, for a refusal.
+fn buildPoolForm() -> str:
+  f'`${buildPoolVar()}` takes `<slots>:<folder>`, slots a whole number from 1 to ${buildPoolMost()} and the folder an absolute path, such as `32:/srv/build-pool`; unset or empty, lsc test builds with no pool'
+
+// The pool `value` names, where `value` is the variable's text: null for
+// "" (no pool); the pool; or lsc test's refusal, naming the variable, the
+// value and the form. The first `:` ends the count, so the folder may hold
+// one.
+fn buildPoolOf(value: str) -> BuildPool | null | str:
+  if value == "": return null
+  wrong = f'${buildPoolVar()}=${value} is not a pool: ${buildPoolForm()}'
+  cut = value.cut(":")
+  if cut is (str, str):
+    (count, folder) = cut
+    if not allDigits(count) or count.length() > 4: return wrong
+    if not folder.startsWith("/"): return wrong
+    n = int.parse(count)
+    if n is int and n >= 1 and n <= buildPoolMost(): return BuildPool(slots: n, folder: folder)
+  wrong
+
+// The pool lsc test's environment names (`buildPoolOf`), or its refusal;
+// a value that is not UTF-8 refuses too.
+fn buildPoolFromEnv[env]() -> BuildPool | null | str:
+  raw = env.getRaw(buildPoolVar()) ?: return null
+  text = raw.text()
+  if text is str: return buildPoolOf(text)
+  f'${buildPoolVar()} is not UTF-8 text: ${buildPoolForm()}'
+
+// The file of slot `index` of `pool`.
+fn buildSlotPath(pool: BuildPool, index: int) -> str:
+  under(pool.folder, f'slot.${index}')
+
+// The longest pause between a full pool's tries, in ms: short beside a
+// build (seconds to minutes), so a freed slot idles at most this long.
+fn buildSlotPauseMostMs() -> int:
+  400
+
+// A slot taken from a pool: its lock, and how long its build waited.
+struct BuildSlot:
+  lock: FileLock
+  waited_ms: int
+
+// A wait for a slot that `stop` ended, and how long it had waited.
+struct BuildSlotStopped:
+  waited_ms: int
+
+// The first free slot of `pool` for the build of test `who`, trying each
+// in turn; while all are held, trying again after 25 ms, then 50,
+// doubling to `buildSlotPauseMostMs`, and saying so on standard error
+// (`buildSlotWaitLine`). Each pause waits on `stop`, so closing it ends
+// the wait at once. A folder that can't be made, or a slot file that
+// can't be opened, is lsc test's error, with its path.
+fn takeBuildSlot[clock, fs.write, log](
+  pool: BuildPool
+  who: str
+  stop: Channel<bool>
+) -> BuildSlot | BuildSlotStopped | str:
+  started = clock.monoMs()
+  made <= fs.makeDirs(pool.folder, mode: 0o700)
+  if made is IoError:
+    return f'cannot make ${buildPoolVar()}\'s folder ${pool.folder}: ${made.message}'
+  let pause = 25
+  let say_at = cacheFlightSayMs()
+  while true:
+    let index = 0
+    while index < pool.slots:
+      got <= fs.tryLock(buildSlotPath(pool, index))
+      if got is IoError:
+        return f'cannot take a build slot (${buildPoolVar()}): ${buildSlotPath(pool, index)}: ${got.message}'
+      if lock := got: return BuildSlot(lock: lock, waited_ms: clock.monoMs().sub(started, saturate))
+      now index = index + 1
+    elapsed = clock.monoMs().sub(started, saturate)
+    if elapsed >= say_at:
+      _ <= log.err(buildSlotWaitLine(pool, who, elapsed))
+      now say_at = elapsed.add(cacheFlightSayEveryMs(), saturate)
+    // The pause is a wait on `stop`, so a stop ends it at once: `null` is
+    // `stop` closed (`watchStops` only closes it), a `TimedOutError` the
+    // pause run out.
+    stopped <= stop.receive(timeout_ms: pause)
+    if stopped is null: return BuildSlotStopped(waited_ms: clock.monoMs().sub(started, saturate))
+    now pause = if pause.mul(2, saturate) > buildSlotPauseMostMs():
+      buildSlotPauseMostMs()
+    else:
+      pause.mul(2, saturate)
+  BuildSlotStopped(waited_ms: clock.monoMs().sub(started, saturate))
+
+// A slot wait as a count of ms to take off a build's time: 0 for -1,
+// no slot.
+fn slotWaited(slot_ms: int) -> int:
+  if slot_ms > 0: slot_ms else: 0
+
+// What a build that waits for a slot says on standard error after 3 s,
+// and each 30 s after (cache.lsc's `cacheFlightSayMs` and
+// `cacheFlightSayEveryMs`, as a build waiting for another build of the
+// same program says it), so a run held up by a full pool, or killed by a
+// caller's timeout while queued, shows why it is quiet.
+fn buildSlotWaitLine(pool: BuildPool, who: str, elapsed_ms: int) -> str:
+  f'lsc test: ${who} waits for a build slot: all ${pool.slots} of ${buildPoolVar()}\'s slots in ${pool.folder} are taken (${elapsed_ms / 1000} s so far)'
+
+// What `lsc test` says on standard error at its end where a pool is set
+// and some build waited a second or more for its slot (tester.lsc):
+// how long its `builds` builds that took a slot and made a program waited
+// for their slots in all (`total_ms`; a build that failed is not
+// counted), the longest one wait, and the pool's size, so a pool too
+// small for its host shows.
+fn buildPoolLine(pool: BuildPool, builds: int, total_ms: int, longest_ms: int) -> str:
+  noun = if builds == 1: "build" else: "builds"
+  slots = if pool.slots == 1: "slot" else: "slots"
+  f'lsc test: ${builds} ${noun} waited ${shownMs(total_ms)} in all for ${buildPoolVar()}\'s ${pool.slots} ${slots} (the longest ${shownMs(longest_ms)})'

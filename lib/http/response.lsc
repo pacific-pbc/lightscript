@@ -1,0 +1,273 @@
+// The response head: the status line and the headers, parsed as bytes
+// arrive, so that any line can be split across any two reads.
+
+// The response headers in arrival order. Names keep their case; lookups
+// ignore ASCII case. A repeated header keeps each line.
+pub struct Headers:
+  list: List<Header>
+
+  // The first value of `name`, or null.
+  fn get(self, name: str) -> str | null:
+    findHeader(self.list, name)
+
+  // Every value of `name`, in order.
+  fn values(self, name: str) -> List<str>:
+    want = asciiLower(name)
+    mut found: List<str> = []
+    for h in self.list:
+      if asciiLower(h.name) == want: now found.push(h.value)
+    found
+
+  fn has(self, name: str) -> bool:
+    findHeader(self.list, name) != null
+
+// A status line and its headers. `version` is "HTTP/1.1" or "HTTP/1.0";
+// `reason` is the text after the code, possibly "".
+pub struct Head:
+  version: str
+  status: int
+  reason: str
+  headers: Headers
+
+// The most bytes a response head may take: the status line, the headers
+// and the blank line.
+fn headLimit() -> int:
+  1048576
+
+// Reads a response head from bytes fed in any pieces. `feed` gives the
+// head once its blank line arrives, and `rest` then holds the bytes after
+// it: the start of the body. A line ends with CRLF, or with a bare LF
+// (RFC 9112 section 2.2).
+pub struct HeadParser:
+  buf: Bytes
+  line_start: int
+  scan: int
+  rest: Bytes
+
+  fn feed(mut self, data: Bytes) -> Head | null | HttpError:
+    mut buf = self.buf
+    // The field lets go of the buffer, so the append below can grow it in
+    // place rather than copy it.
+    now self.buf = noBytes()
+    now buf.append(data)
+    let start = self.line_start
+    let i = self.scan
+    while i < buf.length():
+      if byteAt(buf, i) == 10:
+        let end = i
+        if end > start and byteAt(buf, end.sub(1, saturate)) == 13: now end = end.sub(1, saturate)
+        if end == start:
+          head = parseHead(buf.slice(0, start) ?: noBytes())!
+          now self.rest = buf.slice(i.add(1, saturate), buf.length()) ?: noBytes()
+          now self.buf = noBytes()
+          return head
+        now start = i.add(1, saturate)
+      now i = i.add(1, saturate)
+    if buf.length() > headLimit(): return fail("the response head is longer than 1 MiB")
+    now self.buf = buf
+    now self.line_start = start
+    now self.scan = i
+    null
+
+pub fn headParser() -> HeadParser:
+  HeadParser(buf: noBytes(), line_start: 0, scan: 0, rest: noBytes())
+
+// The most interim heads one response may send before its final head. RFC
+// 9110 section 15.2 sets no number; a server sends one or two, such as a
+// `100 Continue` and a `103 Early Hints`. A server that sends them without
+// end is refused at the ninth.
+fn interimLimit() -> int:
+  8
+
+// Past `headLimit()`: one head, or a head with the interim heads before it.
+fn headsTooLong(interim: int) -> HttpError:
+  if interim == 0: return fail("the response head is longer than 1 MiB")
+  fail("the response heads, interim ones included, are longer than 1 MiB")
+
+// Reads the heads of one response from bytes fed in any pieces, as
+// `HeadParser` does, and skips each interim 1xx head but 101 (RFC 9110
+// section 15.2). `feed` gives the final head, a 101 included, and `rest`
+// then holds the bytes after it: the start of the body, or the first bytes
+// of the protocol a 101 switches to. A feed after that, or after an error,
+// is refused, and leaves `rest` as it was: the error again, or "the
+// response parser has given the final head already".
+// Refused: a malformed head, more than 8 interim heads, and heads longer
+// than 1 MiB in all: the interim heads and the final head share the one
+// head's limit. The parser does no I/O, so a caller that holds `clock`
+// bounds the whole head by a deadline (docs/l6-http.md, "Scope", item 3.6).
+pub struct ResponseParser:
+  head: HeadParser
+  fed: int
+  used: int
+  interim: int
+  rest: Bytes
+  ended: HttpError | null
+
+  fn feed(mut self, data: Bytes) -> Head | null | HttpError:
+    ended = self.ended
+    if ended != null: return ended
+    found = now self.feedHeads(data)
+    if found is HttpError: now self.ended = found
+    if found is Head: now self.ended = fail("the response parser has given the final head already")
+    found
+
+  fn feedHeads(mut self, data: Bytes) -> Head | null | HttpError:
+    let mut parser = self.head
+    // A stand-in until the write below: the field lets go of the partial
+    // head, so its appends grow it in place.
+    now self.head = headParser()
+    let piece = data
+    // The bytes fed to `parser`, and those of the interim heads before.
+    let fed = self.fed.add(data.length(), saturate)
+    let used = self.used
+    let interim = self.interim
+    while true:
+      found = now parser.feed(piece)
+      if found is HttpError: return found
+      if found is null:
+        if used.add(fed, saturate) > headLimit(): return headsTooLong(interim)
+        now self.head = parser
+        now self.fed = fed
+        now self.used = used
+        now self.interim = interim
+        return null
+      after = parser.rest
+      now used = used.add(fed.sub(after.length(), saturate), saturate)
+      if used > headLimit(): return headsTooLong(interim)
+      if found.status >= 200 or found.status == 101:
+        now self.rest = after
+        return found
+      now interim = interim.add(1, saturate)
+      if interim > interimLimit():
+        return fail(f'the response has more than ${interimLimit()} interim heads')
+      now parser = headParser()
+      now piece = after
+      now fed = after.length()
+    null
+
+// A parser for the heads of one response, for a caller that reads the
+// connection itself; `responseFrom` then makes the `Response`.
+pub fn responseParser() -> ResponseParser:
+  ResponseParser(head: headParser(), fed: 0, used: 0, interim: 0, rest: noBytes(), ended: null)
+
+// The lines of `b`, each without its LF and a CR before it.
+fn splitLines(b: Bytes) -> List<Bytes>:
+  mut lines: List<Bytes> = []
+  let start = 0
+  let i = 0
+  while i < b.length():
+    if b[i] == uint8(10):
+      let end = i
+      if end > start and byteAt(b, end.sub(1, saturate)) == 13: now end = end.sub(1, saturate)
+      now lines.push(b.slice(start, end) ?: noBytes())
+      now start = i.add(1, saturate)
+    now i = i.add(1, saturate)
+  if start < b.length(): now lines.push(b.slice(start, b.length()) ?: noBytes())
+  lines
+
+fn digitAt(b: Bytes, at: int) -> int in -1..9:
+  c = byteAt(b, at)
+  if c >= char'0' and c <= char'9': return c - char'0'
+  -1
+
+// `HTTP/1.x SP code [SP reason]`. A missing reason, with or without its
+// space, is "".
+fn parseStatusLine(line: Bytes) -> Head | HttpError:
+  shown = lossyText(line)
+  bad = fail(f'malformed status line: "${shown}"')
+  prefix = "HTTP/1.".bytes()
+  if line.length() < 12: return bad
+  let i = 0
+  while i < prefix.length():
+    if byteAt(line, i) != byteAt(prefix, i): return bad
+    now i = i.add(1, saturate)
+  minor = digitAt(line, 7)
+  if minor < 0 or byteAt(line, 8) != 32: return bad
+  d1 = digitAt(line, 9)
+  d2 = digitAt(line, 10)
+  d3 = digitAt(line, 11)
+  if d1 < 1 or d2 < 0 or d3 < 0: return bad
+  status = d1 * 100 + d2 * 10 + d3
+  let reason = ""
+  if line.length() > 12:
+    if byteAt(line, 12) != 32: return bad
+    now reason = lossyText(line.slice(13, line.length()) ?: noBytes())
+  version = lossyText(line.slice(0, 8) ?: noBytes())
+  Head(version: version, status: status, reason: reason, headers: Headers(list: []))
+
+// Parses the head's lines: the status line, then `name: value` lines. A
+// line that starts with a space or a tab continues the previous value
+// (obs-fold, RFC 9112 section 5.2), joined with one space.
+fn parseHead(b: Bytes) -> Head | HttpError:
+  lines = splitLines(b)
+  first = lines.get(0) ?: return fail("malformed status line: \"\"")
+  status = parseStatusLine(first)!
+  mut headers: List<Header> = []
+  let i = 1
+  while i < lines.length():
+    line = lines[i]
+    now i = i.add(1, saturate)
+    c = byteAt(line, 0)
+    if isOws(c):
+      last = now headers.pop() ?: return fail("a header line starts with white space")
+      folded = trimOws(lossyText(line))
+      now headers.push(Header(name: last.name, value: last.value + " " + folded))
+      continue
+    let colon = -1
+    let j = 0
+    while j < line.length():
+      if line[j] == uint8(58):
+        now colon = j
+        break
+      now j = j.add(1, saturate)
+    name_bytes = (
+      line.slice(0, colon)
+      ?: return fail(f'malformed header line: "${lossyText(line)}"')
+    )
+    name = lossyText(name_bytes)
+    if not isToken(name): return fail(f'malformed header line: "${lossyText(line)}"')
+    value = lossyText(line.slice(colon.add(1, saturate), line.length()) ?: noBytes())
+    now headers.push(Header(name: name, value: trimOws(value)))
+  Head(
+    version: status.version
+    status: status.status
+    reason: status.reason
+    headers: Headers(list: headers)
+  )
+
+// The comma-separated items of every value of `name`, trimmed, without the
+// empty ones.
+fn listItems(headers: Headers, name: str) -> List<str>:
+  mut items: List<str> = []
+  for value in headers.values(name):
+    for item in value.split(","):
+      trimmed = trimOws(item)
+      if trimmed != "": now items.push(trimmed)
+  items
+
+// How the body of a response to `method` with this head is framed (RFC
+// 9112 section 6.3): none for HEAD, 1xx, 204 and 304; chunked when
+// Transfer-Encoding is `chunked`; Content-Length bytes; else until the
+// connection closes. Transfer-Encoding wins over Content-Length. Refused:
+// a transfer coding other than one `chunked`, and a Content-Length that is
+// not digits or whose repeats disagree.
+pub fn bodyDecoder(head: Head, method: str) -> BodyDecoder | HttpError:
+  status = head.status
+  if method == "HEAD" or (status >= 100 and status < 200) or status == 204 or status == 304:
+    return emptyBody()
+  codings = listItems(head.headers, "transfer-encoding")
+  if codings.length() > 0:
+    if codings.length() == 1 and asciiLower(codings.get(0) ?: "") == "chunked": return chunkedBody()
+    let shown = ""
+    for coding in codings:
+      if shown != "": now shown = shown + ", "
+      now shown = shown + coding
+    return fail(f'unsupported Transfer-Encoding: ${shown}')
+  lengths = listItems(head.headers, "content-length")
+  if head.headers.has("content-length"):
+    first = lengths.get(0) ?: return fail("invalid Content-Length: \"\"")
+    for item in lengths:
+      if item != first: return fail(f'Content-Length values disagree: ${first} and ${item}')
+    size = parseDecimal(first) ?: return fail(f'invalid Content-Length: "${first}"')
+    return lengthBody(size)
+  closeBody()

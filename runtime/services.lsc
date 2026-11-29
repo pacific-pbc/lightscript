@@ -1,0 +1,167 @@
+// A service's handles and its runner, in place of src/runtime-services.ll
+// (docs/runtime-in-lightscript.md, section 8). A program that declares a
+// service gets this unit in its own module, as it got the .ll.
+//
+// A handle's data is the queue, a channel of request addresses. The
+// runner's is the queue, then at 8 the state. The runner's task owns the
+// queue and the state until the last handle closes the queue and the
+// runner drains it. A request is codegen/services.rs's
+// %lsc.service.request: the callback, at 8 the state the runner lends it,
+// and at 16 whether it is done (a byte, `run`), then its arguments and
+// result.
+// Every pointer field here is 8-byte aligned: an `rt.data` payload, an
+// `rt.frame` slot, or the request's first two fields. So each goes through
+// `loadAligned` and `storeAligned`, which aarch64-none does not split into
+// byte accesses.
+
+@extern("lsc_task_must")
+fn taskMust(buffer: Addr) -> Addr
+
+// The task module's spawn of the runner: `run(packet)`, then
+// `dropPacket(packet)`. Its cancel calls `cancel(cancelData)`.
+@extern("lsc_service_spawn")
+fn serviceSpawn(run: Addr, packet: Addr, drop_packet: Addr, cancel: Addr, cancel_data: Addr) -> Addr
+
+@extern("lsc.retain")
+fn retain(buffer: Addr)
+
+// A task's handle goes through the tasks unit, whose release gives its block
+// back to the stacks; this unit's `rt.release` would free it into the heap.
+@extern("lsc_task_release")
+fn taskRelease(handle: Addr)
+
+@extern("lsc.channel_new")
+fn channelNew(capacity: uint64, element_bytes: uint64, drop_elements: Addr) -> Addr
+
+// The send that does not give up when the caller is asked to stop:
+// the request lives in the caller's frame until the runner is done with it.
+@extern("lsc.channel_send_always")
+fn channelSendAlways(handle: Addr, source: Addr) -> bool
+
+@extern("lsc.task_current_record")
+fn taskCurrentRecord() -> Addr
+
+// The running runner takes `caller`'s worker as its own before it parks
+// again, where that worker isn't busy (runtime/tasks.lsc).
+@extern("lsc.task_follow")
+fn taskFollow(caller: Addr)
+
+@extern("lsc.channel_receive")
+fn channelReceive(handle: Addr, destination: Addr) -> bool
+
+@extern("lsc.channel_close")
+fn channelClose(handle: Addr)
+
+@extern("lsc.event_wait")
+fn eventWait(key: Addr, epoch: uint64)
+
+@extern("lsc.event_notify")
+fn eventNotify(key: Addr)
+
+// The caller of a method that stopped stops in turn.
+@extern("lsc.task_stop_current")
+fn taskStopCurrent()
+
+// The runner counts the request it serves, so a stop of this one kills
+// only the children this one starts (runtime/tasks.lsc).
+@extern("lsc.task_next_request")
+fn taskNextRequest()
+
+// Whether the method stopped, and the runner's stop undone.
+@extern("lsc.task_unstop")
+fn taskUnstop() -> bool
+
+// A handle's drop: the runner drains what is queued, then stops.
+fn handleDrop(data: Addr, ignored: uint64, pending: Addr):
+  queue = data.loadAligned(Addr)
+  channelClose(queue)
+  rt.releaseInto(queue, pending)
+
+fn runnerDrop(data: Addr, ignored: uint64, pending: Addr):
+  rt.releaseInto(data.loadAligned(Addr), pending)
+  rt.releaseInto(data.offset(8).loadAligned(Addr), pending)
+
+fn packetDrop(packet: Addr):
+  rt.release(packet)
+
+// The runner's task: one request at a time, until the queue is closed and
+// empty. A request's done byte is 1 once its result is in it, or 2 once its
+// method stopped and left none. A method that waits for a task that
+// stopped stops in turn, and the runner's task with it (runtime/tasks.lsc,
+// `taskWait`). The runner then undoes that stop, so it serves the requests
+// after this one as before, rather than giving each a zero result and ending
+// at its next receive, and the method's caller stops instead (`serviceCall`).
+// Each request's slot carries its caller's task record (8), from the caller's
+// own frame; the runner keeps the last one here, its own, and when five
+// requests in a row come from the same task it follows that task to its
+// worker (`taskFollow`): one steady caller gets the runner on its worker, and
+// callers in turn leave it where it is. No caller writes anything shared for
+// it. Five, not two: with 32 callers on 4 workers, runs of two from one
+// caller come often enough that following them cost 21% wall and 29% CPU
+// against no moves (61 rounds on a bench host), while a lone
+// caller makes its five within its first calls.
+fn run(packet: Addr):
+  slot = rt.frame(Addr, 2)
+  data = rt.data(packet)
+  queue = data.loadAligned(Addr)
+  state = rt.data(data.offset(8).loadAligned(Addr))
+  let last = rt.null()
+  let streak = 0
+  while channelReceive(queue, slot):
+    request = slot.loadAligned(Addr)
+    caller = slot.offset(8).loadAligned(Addr)
+    if not caller.isNull() and caller.same(last):
+      now streak = streak.add(1, saturate)
+      if streak >= 4: taskFollow(caller)
+    else:
+      now streak = 0
+    now last = caller
+    request.offset(8).storeAligned(Addr, state)
+    taskNextRequest()
+    request.loadAligned(Addr).call(unit, request)
+    stopped = taskUnstop()
+    done = request.offset(16)
+    done.store(uint8, if stopped: uint8(2) else: uint8(1), release)
+    eventNotify(done)
+
+@export("lsc.service_new")
+fn serviceNew(state: Addr) -> Addr:
+  queue = channelNew(64, 16, rt.null())
+  runner = taskMust(rt.alloc(16, rt.function(runnerDrop)))
+  runner_data = rt.data(runner)
+  runner_data.storeAligned(Addr, queue)
+  runner_data.offset(8).storeAligned(Addr, state)
+  rt.setLength(runner, 1)
+  handle = taskMust(rt.alloc(8, rt.function(handleDrop)))
+  retain(queue)
+  rt.data(handle).storeAligned(Addr, queue)
+  rt.setLength(handle, 1)
+  drop_packet = rt.function(packetDrop)
+  cancel = rt.function(channelClose)
+  runner_task = serviceSpawn(rt.function(run), runner, drop_packet, cancel, queue)
+  taskRelease(runner_task)
+  handle
+
+// The waiting caller keeps its request and the handle alive. The caller's
+// request holds the arguments, which the method borrows; the caller
+// releases an argument made for the call once the runner marks the request
+// done (compiler/lsc2/lower_frees.lsc). The runner moves the result back
+// before it marks the request done. Nothing is allocated per call,
+// and the queue is bounded. A method that stopped left no result, so the
+// caller is asked to stop, and stops at the program's check after the
+// call, before it reads the result.
+@export("lsc.service_call")
+fn serviceCall(handle: Addr, request: Addr):
+  slot = rt.frame(Addr, 2)
+  slot.storeAligned(Addr, request)
+  slot.offset(8).storeAligned(Addr, taskCurrentRecord())
+  done = request.offset(16)
+  done.store(uint8, 0, release)
+  channelSendAlways(rt.data(handle).loadAligned(Addr), slot)
+  while true:
+    epoch = rt.external(uint64, "lsc.event_epoch").load(uint64, acquire)
+    answer = done.load(uint8, acquire)
+    if answer != 0:
+      if answer == 2: taskStopCurrent()
+      return
+    eventWait(done, epoch)

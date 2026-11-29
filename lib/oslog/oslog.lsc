@@ -1,0 +1,861 @@
+// lsc/oslog: the system log as records. On macOS it runs Apple's
+// `/usr/bin/log` with `--style ndjson`; on Linux the systemd journal's
+// `/usr/bin/journalctl` with `-o json`. Both give the same `Entry`. It
+// reads only those machine formats: a line it cannot read is an
+// `InvalidDataError` that names the tool and the line, never a zero or a
+// dropped record.
+//
+// The importer grants the one tool: `oslog.show[proc.only("/usr/bin/log")]`.
+
+import json
+import time
+
+// One record of the system log.
+pub struct Entry:
+  // Milliseconds since 1970-01-01T00:00:00Z.
+  time_ms: int
+  // The process's name: on macOS the last part of `processImagePath`
+  // ("kernel" for the kernel); on Linux `_COMM`, else `SYSLOG_IDENTIFIER`.
+  process: str
+  // `processID` on macOS (0 for the kernel); `_PID` on Linux, null where
+  // the entry has none, as the kernel's.
+  pid: int | null
+  // macOS's `subsystem`; on Linux the unit, `_SYSTEMD_UNIT`, else
+  // `_SYSTEMD_USER_UNIT`. Empty where there is none.
+  subsystem: str
+  // The OS's own word for the level, lower case. macOS: "default",
+  // "info", "debug", "error" or "fault". Linux: "emerg", "alert",
+  // "crit", "err", "warning", "notice", "info" or "debug".
+  level: str
+  // The level as a syslog priority, 0 (most severe) to 7, so the two OSes
+  // compare: macOS's fault is 2, error 3, default 5, info 6, debug 7.
+  priority: int in 0..7
+  // `eventMessage` on macOS, `MESSAGE` on Linux; empty where the record
+  // has none.
+  message: str
+  // Every field of the record but those the fields above hold unchanged,
+  // a string as it is and any other value as its JSON text: macOS's
+  // `category`, `eventType` and `threadID`, and the whole
+  // `processImagePath`, `timestamp` (with its microseconds and zone) and
+  // `messageType`; the journal's `_HOSTNAME`, `SYSLOG_IDENTIFIER` and
+  // `__REALTIME_TIMESTAMP` (microseconds).
+  raw: Map<str, str>
+
+// What to read. `level:` is required: the least severe level kept,
+// "debug", "info", "default", "error" or "fault" (priorities 7, 6, 5, 3
+// and 2). On Linux most services write at info, so "default" (notice and
+// above) leaves their ordinary lines out.
+pub struct Query:
+  level: str
+  // "darwin" reads `log`'s ndjson, "linux" `journalctl`'s JSON. This
+  // program's OS by default.
+  os: str = thisOs()
+  // The tool to run; empty means `/usr/bin/log` on darwin and
+  // `/usr/bin/journalctl` on linux. A test passes a fake.
+  tool: str = ""
+  // darwin only: an NSPredicate, as `log --predicate` takes it.
+  predicate: str = ""
+  // linux only: units, each `journalctl -u`.
+  units: List<str> = []
+  // linux only: journal matches, each `FIELD=value`, as `journalctl`
+  // takes them after its options.
+  matches: List<str> = []
+  // `show` only, one of the two: the records of the last `last_ms`
+  // milliseconds, or those from `start_ms` (milliseconds since 1970) on.
+  // On darwin `log --last` takes it as days, hours, minutes or seconds,
+  // the largest unit that divides it, else seconds rounded up.
+  last_ms: int = 0
+  start_ms: int | null = null
+
+// This program's OS, "darwin" or "linux".
+pub fn thisOs() -> str:
+  env.platform
+
+// The tool `q` runs.
+pub fn toolOf(q: Query) -> str:
+  if q.tool != "": return q.tool
+  if q.os == "darwin": return "/usr/bin/log"
+  "/usr/bin/journalctl"
+
+// The priority a level word of `Query.level` keeps down to.
+fn levelPriority(level: str) -> int in 0..7 | null:
+  if level == "debug": return 7
+  if level == "info": return 6
+  if level == "default": return 5
+  if level == "error": return 3
+  if level == "fault": return 2
+  null
+
+fn invalid(tool: str, message: str) -> InvalidError:
+  InvalidError(message: tool + ": " + message, path: tool)
+
+// `ms` milliseconds as `log --last` takes it: days, hours or minutes when
+// one divides it, else seconds, rounded up.
+fn lastText(tool: str, ms: int) -> str | InvalidError:
+  if ms <= 0: return invalid(tool, f'last_ms ${ms} is not above 0')
+  if ms % 86_400_000 == 0: return f'${ms / 86_400_000}d'
+  if ms % 3_600_000 == 0: return f'${ms / 3_600_000}h'
+  if ms % 60_000 == 0: return f'${ms / 60_000}m'
+  // Seconds, rounded up, so the window never shrinks.
+  f'${ms.add(999, saturate) / 1000}s'
+
+// Whether `name` can be a journal field's name: upper-case letters,
+// digits and `_`, as journald's own fields are. So a match can never be
+// read as an option of journalctl's, such as `--vacuum-time=1s`.
+fn journalField(name: str) -> bool:
+  if name == "": return false
+  for c in name.chars():
+    if not ((c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_"): return false
+  true
+
+// The checks both verbs share: a known OS and level, and no option of the
+// other OS.
+fn checkQuery(q: Query) -> null | InvalidError:
+  tool = toolOf(q)
+  if q.os != "darwin" and q.os != "linux":
+    return invalid(tool, f'os "${q.os}" is neither "darwin" nor "linux"')
+  if levelPriority(q.level) is null:
+    return invalid(tool, f'level "${q.level}" is none of debug, info, default, error and fault')
+  if q.os == "darwin" and (q.units.length() > 0 or q.matches.length() > 0):
+    return invalid(tool, "units and matches are the journal's (linux); use predicate on darwin")
+  if q.os == "linux" and q.predicate != "":
+    return invalid(tool, "predicate is `log`'s (darwin); use units or matches on linux")
+  for m in q.matches:
+    eq = m.indexOf("=") ?: return invalid(tool, f'match "${m}" is not FIELD=value')
+    if not journalField(m.slice(0, eq) ?: ""):
+      return invalid(
+        tool
+        f'match "${m}" is not FIELD=value: a field is upper-case letters, digits and _'
+      )
+  if q.last_ms < 0: return invalid(tool, f'last_ms ${q.last_ms} is below 0')
+  null
+
+// The predicate `log` gets: the query's own, and for error and fault the
+// message types kept.
+fn darwinPredicate(q: Query) -> str:
+  types = if q.level == "error":
+    "messageType == error OR messageType == fault"
+  elif q.level == "fault":
+    "messageType == fault"
+  else:
+    ""
+  if types == "": return q.predicate
+  if q.predicate == "": return types
+  "(" + q.predicate + ") AND (" + types + ")"
+
+// `show`'s arguments for `q`, after `checkQuery`.
+pub fn showArgs(q: Query) -> List<str> | InvalidError:
+  checkQuery(q)!
+  tool = toolOf(q)
+  has_start = q.start_ms is int
+  if q.last_ms > 0 and has_start: return invalid(tool, "give last_ms or start_ms, not both")
+  if q.last_ms == 0 and not has_start:
+    return invalid(tool, "show needs last_ms or start_ms; without one it reads the whole log")
+  mut args: List<str> = []
+  if q.os == "darwin":
+    now args.push("show")
+    now args.push("--style")
+    now args.push("ndjson")
+    if q.level == "info" or q.level == "debug": now args.push("--info")
+    if q.level == "debug": now args.push("--debug")
+    p = darwinPredicate(q)
+    if p != "":
+      now args.push("--predicate")
+      now args.push(p)
+    if start := q.start_ms:
+      now args.push("--start")
+      now args.push(time.fromMs(start).strftime("%Y-%m-%d %H:%M:%S") + "+0000")
+    else:
+      now args.push("--last")
+      now args.push(lastText(tool, q.last_ms)!)
+    return args
+  now args.push("-o")
+  now args.push("json")
+  now args.push("--all")
+  now args.push("-q")
+  now args.push("--no-pager")
+  for a in journalFilters(q):
+    now args.push(a)
+  if start := q.start_ms:
+    now args.push(f'--since=@${floorSeconds(start)}')
+  else:
+    now args.push(f'--since=-${q.last_ms.add(999, saturate) / 1000}s')
+  // `--` ends the options: what follows is matches alone.
+  if q.matches.length() > 0:
+    now args.push("--")
+  for m in q.matches:
+    now args.push(m)
+  args
+
+// `ms` in whole seconds, toward the past.
+fn floorSeconds(ms: int) -> int:
+  if ms >= 0: return ms / 1000
+  ms.sub(999, saturate) / 1000
+
+// The journal's level and unit options; matches come last, after them.
+fn journalFilters(q: Query) -> List<str>:
+  mut args: List<str> = []
+  p = levelPriority(q.level) ?: 7
+  // Priority 7 keeps every priority; `-p 7` would drop an entry with no
+  // PRIORITY field, which journald writes for some transports.
+  if p < 7:
+    now args.push("-p")
+    now args.push(p.text())
+  for u in q.units:
+    now args.push("-u")
+    now args.push(u)
+  args
+
+// `stream`'s arguments for `q`, after `checkQuery`. A stream starts now:
+// `last_ms` and `start_ms` are `show`'s.
+pub fn streamArgs(q: Query) -> List<str> | InvalidError:
+  checkQuery(q)!
+  tool = toolOf(q)
+  if q.last_ms > 0 or q.start_ms is int:
+    return invalid(tool, "last_ms and start_ms are show's; a stream starts now")
+  mut args: List<str> = []
+  if q.os == "darwin":
+    now args.push("stream")
+    now args.push("--style")
+    now args.push("ndjson")
+    if q.level == "info" or q.level == "debug":
+      now args.push("--level")
+      now args.push(q.level)
+    p = darwinPredicate(q)
+    if p != "":
+      now args.push("--predicate")
+      now args.push(p)
+    return args
+  now args.push("-f")
+  now args.push("-n")
+  now args.push("0")
+  now args.push("-o")
+  now args.push("json")
+  now args.push("--all")
+  now args.push("-q")
+  now args.push("--no-pager")
+  for a in journalFilters(q):
+    now args.push(a)
+  // `--` ends the options: what follows is matches alone.
+  if q.matches.length() > 0:
+    now args.push("--")
+  for m in q.matches:
+    now args.push(m)
+  args
+
+// The first line of `text` that is not empty, for an error message, cut
+// to 300 bytes.
+fn firstLine(text: str) -> str:
+  for line in text.lines():
+    t = line.trim()
+    if t != "": return t.takeBytes(300)
+  ""
+
+// The records of the log that `q` picks, oldest first, by running the
+// tool to its end: `timeout_ms:` bounds the whole run (`log show --last
+// 1h` has taken 90 s), and `max_bytes:` its output (default 64 MiB).
+// Past either it is the `TimedOutError` or `TooLargeError` of
+// `proc.output`, and the tool is killed. A tool that exits other than 0
+// is an `OtherIoError` with its status and its first line of standard
+// error.
+pub fn show[proc](
+  q: Query
+  timeout_ms: int
+  max_bytes: int in 1..2147483647 = 67_108_864
+) -> List<Entry> | IoError:
+  args = showArgs(q)!
+  tool = toolOf(q)
+  if timeout_ms < 1: return invalid(tool, f'timeout_ms ${timeout_ms} is below 1')
+  out <= proc.output(tool, args: args, timeout_ms: timeout_ms, max_bytes: max_bytes)
+  o = out!
+  if o.status != 0:
+    return OtherIoError(
+      message: f'${tool} exited with status ${o.status}: ${firstLine(o.stderr.textLossy())}'
+      path: tool
+    )
+  text = o.stdout.text()
+  if text is Utf8Error:
+    return InvalidDataError(
+      message: f'${tool}: its output is not UTF-8 at byte ${text.validUpTo}'
+      path: tool
+    )
+  entries = parseAll(q.os, tool, text)!
+  if start := q.start_ms: return entries.filter(e => e.time_ms >= start)
+  entries
+
+// Every record in `text`, the whole output of `tool` for `os`.
+pub fn parseAll(os: str, tool: str, text: str) -> List<Entry> | InvalidDataError:
+  mut entries: List<Entry> = []
+  let n = 0
+  let closed = 0
+  for line in text.lines():
+    now n = n.add(1, saturate)
+    t = line.trimEnd()
+    if t == "": continue
+    if closed > 0:
+      return lineError(tool, n, f'a record after log\'s closing record on line ${closed}', t)
+    e = parseLine(os, tool, n, line)!
+    if e is Entry: now entries.push(e) elif os == "darwin" and closing(t): now closed = n
+  entries
+
+// Whether a line of `log`'s ndjson is its closing record, which it writes
+// after the last event: an object with a `finished` member and no
+// `timestamp` (log(1), "ndjson").
+fn closing(line: str) -> bool:
+  doc = json.parse(line)
+  if doc is json.JsonError: return false
+  root = doc.root()
+  doc.kind(root) == "object" and
+  doc.get(root, "finished") is int and
+  doc.get(root, "timestamp") is null
+
+// One line of `tool`'s output: its record, or null for a line that holds
+// none: an empty line, `log stream`'s first line, "Filtering the log
+// data using ...", and `log`'s closing record (`parseAll` takes it only as
+// the last). `n` is the line's number, from 1, for the error.
+pub fn parseLine(os: str, tool: str, n: int, line: str) -> Entry | null | InvalidDataError:
+  t = line.trimEnd()
+  if t == "": return null
+  if os == "darwin" and n == 1 and t.startsWith("Filtering the log data"): return null
+  doc = json.parse(t)
+  if doc is json.JsonError: return lineError(tool, n, "not JSON: " + doc.message, t)
+  root = doc.root()
+  if doc.kind(root) != "object": return lineError(tool, n, "not a JSON object", t)
+  if os == "darwin":
+    if doc.get(root, "finished") is int and doc.get(root, "timestamp") is null: return null
+    return darwinEntry(doc, tool, n, t)
+  journalEntry(doc, tool, n, t)
+
+fn lineError(tool: str, n: int, why: str, line: str) -> InvalidDataError:
+  shown = if line.length() > 200: line.takeBytes(200) + "..." else: line
+  InvalidDataError(message: f'${tool}: line ${n}: ${why}: ${shown}', path: tool)
+
+// Each member of the record's object, as `Entry.raw` holds it, but those in
+// `taken`.
+fn rawFields(doc: json.Doc, taken: List<str>) -> Map<str, str>:
+  mut raw = Map<str, str>()
+  root = doc.root()
+  keys = doc.keys(root)
+  items = doc.items(root)
+  let i = 0
+  for key in keys:
+    item = items.get(i) ?: -1
+    now i = i.add(1, saturate)
+    if item < 0: continue
+    // A field an `Entry` field holds as it is stays out (`taken` lists
+    // only those); one it changed, such as the journal's array of bytes or
+    // of repeated values, stays in, as its JSON, so nothing of the record
+    // is lost.
+    kind = doc.kind(item)
+    if taken.contains(key) and (kind == "string" or kind == "number"): continue
+    value = if doc.kind(item) == "string":
+      doc.string(item) catch doc.text(item)
+    else:
+      doc.text(item)
+    now raw[key] = value
+  raw
+
+// A member that must be a string when it is there: its text, "" when it
+// is missing or null, or the error.
+fn optText(doc: json.Doc, key: str, tool: str, n: int, line: str) -> str | InvalidDataError:
+  root = doc.root()
+  i = doc.get(root, key) ?: return ""
+  if doc.isNull(i): return ""
+  if doc.kind(i) != "string":
+    return lineError(tool, n, f'"${key}" is a ${doc.kind(i)}, not a string', line)
+  doc.string(i) catch lineError(tool, n, f'"${key}" is not a JSON string', line)
+
+// The members of a `log` record that `Entry`'s own fields hold unchanged.
+// `timestamp` (to the microsecond, with its zone), `processImagePath` (the
+// whole path) and `messageType` (its case) stay in `raw`, as `time_ms`,
+// `process` and `level` keep only part of each.
+fn darwinTaken() -> List<str>:
+  ["processID", "subsystem", "eventMessage"]
+
+fn darwinEntry(doc: json.Doc, tool: str, n: int, line: str) -> Entry | InvalidDataError:
+  root = doc.root()
+  stamp = optText(doc, "timestamp", tool, n, line)!
+  if stamp == "": return lineError(tool, n, "no \"timestamp\"", line)
+  ms = (
+    darwinTime(stamp)
+    ?: return lineError(
+      tool
+      n
+      f'"timestamp" "${stamp}" is not log\'s YYYY-MM-DD hh:mm:ss.ffffff+zzzz'
+      line
+    )
+  )
+  image = optText(doc, "processImagePath", tool, n, line)!
+  slash = image.lastIndexOf("/")
+  process = if slash is int: image.slice(slash + 1) ?: image else: image
+  let pid: int | null = null
+  if i := doc.get(root, "processID"):
+    p = doc.int(i)
+    if p is json.JsonError: return lineError(tool, n, "\"processID\" is not an integer", line)
+    now pid = p
+  kind = optText(doc, "messageType", tool, n, line)!.lower()
+  level = if kind == "": "default" else: kind
+  priority = (
+    darwinPriority(level)
+    ?: return lineError(
+      tool
+      n
+      f'"messageType" "${kind}" is none of Default, Info, Debug, Error and Fault'
+      line
+    )
+  )
+  Entry(
+    time_ms: ms
+    process: process
+    pid: pid
+    subsystem: optText(doc, "subsystem", tool, n, line)!
+    level: level
+    priority: priority
+    message: optText(doc, "eventMessage", tool, n, line)!
+    raw: rawFields(doc, darwinTaken())
+  )
+
+fn darwinPriority(level: str) -> int in 0..7 | null:
+  if level == "fault": return 2
+  if level == "error": return 3
+  if level == "default": return 5
+  if level == "info": return 6
+  if level == "debug": return 7
+  null
+
+// `log`'s `2026-11-09 05:46:55.788421-0500` as milliseconds since 1970, or
+// null for any other text.
+pub fn darwinTime(stamp: str) -> int | null:
+  // The date, a space, the time with its fraction, and +hhmm or -hhmm.
+  if stamp.length() < 24:
+    return null
+  at = stamp.length() - 5
+  zone = stamp.slice(at) ?: return null
+  sign = zone.slice(0, 1) ?: return null
+  if sign != "+" and sign != "-": return null
+  if (stamp.slice(10, 11) ?: "") != " ": return null
+  day = stamp.slice(0, 10) ?: return null
+  clock_text = stamp.slice(11, at) ?: return null
+  hours = zone.slice(1, 3) ?: return null
+  minutes = zone.slice(3, 5) ?: return null
+  rfc = day + "T" + clock_text + sign + hours + ":" + minutes
+  parsed = time.parseMs(rfc)
+  if parsed is ParseError: return null
+  parsed
+
+// The journal fields that `Entry`'s own fields hold unchanged (`_PID` and
+// `PRIORITY` as their numbers). `SYSLOG_IDENTIFIER` and
+// `_SYSTEMD_USER_UNIT` stay in `raw` too, as each fills a field only when
+// another is missing, and `__REALTIME_TIMESTAMP`, whose microseconds
+// `time_ms` drops.
+fn journalTaken() -> List<str>:
+  ["_COMM", "_PID", "_SYSTEMD_UNIT", "PRIORITY", "MESSAGE"]
+
+// The journal's priorities' names, 0 to 7.
+fn journalLevels() -> List<str>:
+  ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"]
+
+// A journal field's value as text: a string; an array of byte values,
+// which journalctl writes for a value that is not UTF-8 or holds control
+// characters, as UTF-8 with U+FFFD for each bad sequence (`raw` keeps the
+// array); and for a field given more than once, an array of those, the
+// first. "" when missing or null.
+fn journalText(doc: json.Doc, key: str, tool: str, n: int, line: str) -> str | InvalidDataError:
+  root = doc.root()
+  i = doc.get(root, key) ?: return ""
+  journalValue(doc, i, key, tool, n, line, true)
+
+fn journalValue(
+  doc: json.Doc
+  i: int
+  key: str
+  tool: str
+  n: int
+  line: str
+  nested: bool
+) -> str | InvalidDataError:
+  kind = doc.kind(i)
+  if kind == "null": return ""
+  if kind == "string":
+    return doc.string(i) catch lineError(tool, n, f'"${key}" is not a JSON string', line)
+  if kind != "list": return lineError(tool, n, f'"${key}" is a ${kind}', line)
+  items = doc.items(i)
+  first = items.get(0) ?: return ""
+  if doc.kind(first) != "number":
+    // A field given more than once: each value must read, and the first
+    // is the field's.
+    if not nested:
+      return lineError(tool, n, f'"${key}" nests too deep', line)
+    let value = ""
+    let k = 0
+    for item in items:
+      v = journalValue(doc, item, key, tool, n, line, false)!
+      if k == 0: now value = v
+      now k = 1
+    return value
+  mut bytes: List<uint8> = []
+  for item in items:
+    b = doc.int(item)
+    if b is json.JsonError or b < 0 or b > 255:
+      return lineError(tool, n, f'"${key}" holds a value that is not a byte', line)
+    now bytes.push(b.to(uint8, wrap))
+  Bytes(bytes).textLossy()
+
+fn journalEntry(doc: json.Doc, tool: str, n: int, line: str) -> Entry | InvalidDataError:
+  stamp = journalText(doc, "__REALTIME_TIMESTAMP", tool, n, line)!
+  if stamp == "": return lineError(tool, n, "no \"__REALTIME_TIMESTAMP\"", line)
+  us = int.parse(stamp)
+  if us is ParseError:
+    return lineError(tool, n, f'"__REALTIME_TIMESTAMP" "${stamp}" is not an integer', line)
+  comm = journalText(doc, "_COMM", tool, n, line)!
+  ident = journalText(doc, "SYSLOG_IDENTIFIER", tool, n, line)!
+  pid_text = journalText(doc, "_PID", tool, n, line)!
+  let pid: int | null = null
+  if pid_text != "":
+    p = int.parse(pid_text)
+    if p is ParseError or p < 1:
+      return lineError(tool, n, f'"_PID" "${pid_text}" is not a process id', line)
+    now pid = p
+  unit = journalText(doc, "_SYSTEMD_UNIT", tool, n, line)!
+  user_unit = journalText(doc, "_SYSTEMD_USER_UNIT", tool, n, line)!
+  prio_text = journalText(doc, "PRIORITY", tool, n, line)!
+  // An entry with no PRIORITY (some transports write none) reads as info,
+  // journald's own default for a service's output.
+  let priority: int in 0..7 = 6
+  if prio_text != "" or doc.get(doc.root(), "PRIORITY") is int:
+    p = int.parse(prio_text)
+    if p is ParseError or p < 0 or p > 7:
+      return lineError(tool, n, f'"PRIORITY" "${prio_text}" is not 0 to 7', line)
+    now priority = p
+  Entry(
+    time_ms: if us >= 0: us / 1000 else: us.sub(999, saturate) / 1000
+    process: if comm != "": comm else: ident
+    pid: pid
+    subsystem: if unit != "": unit else: user_unit
+    level: journalLevels().get(priority) ?: "info"
+    priority: priority
+    message: journalText(doc, "MESSAGE", tool, n, line)!
+    raw: rawFields(doc, journalTaken())
+  )
+
+// A running `log stream` or `journalctl -f`: `e <= now f.nextEntry(timeout_ms:
+// t)` gives each record as it comes, and `stopped <= now f.stop()` ends it.
+pub struct Follow:
+  child: Process
+  out: Reader
+  // The tool's standard error, read as it comes in raw pieces, so a last
+  // line with no line end is never held back.
+  err: Stream
+  // The bytes after its last line end so far: a line still coming; at most
+  // 4,096 bytes of it are kept.
+  err_tail: Bytes
+  // Whether its standard error has ended.
+  err_done: bool
+  os: str
+  tool: str
+  // Lines read so far, for an error's line number.
+  lines: int
+  // The last line the tool wrote to standard error, for its exit's error.
+  last_err: str
+  // Set once the stream has ended or failed: every later `nextEntry` gives it.
+  over: End | IoError | null
+  // When the tool closed its output (`clock.monoMs()`), while its exit is
+  // awaited; null before.
+  closed_ms: int | null
+  // The tool's exit status once it exited, while the rest of its standard
+  // error is read; null before.
+  exit_status: int | null
+  // When that exit was seen (`clock.monoMs()`); null before.
+  exited_ms: int | null
+  // The line of `log`'s closing record, once read; 0 before. A record
+  // after it is an error, as in `parseAll`.
+  closing_line: int
+  // Whether an error ended the stream before its call's bound let the
+  // tool be stopped: `stop` finishes stopping it.
+  stop_pending: bool
+  // The failure of the last try to stop the tool, which `stop` gives
+  // until a later try succeeds; null when none failed.
+  stop_failed: IoError | null
+
+  // The next record: an `Entry`; `TimedOutError` when none came within
+  // `timeout_ms`, which bounds the whole call (the stream has not ended:
+  // call again); an `InvalidError` for a `timeout_ms` below 0, which reads
+  // nothing (the stream runs on too); `End` once the tool exited 0; or an
+  // `IoError` that ends the stream: a line it cannot read, a record after
+  // `log`'s closing record, the tool's exit with another status, with its
+  // last line of standard error, or an `OtherIoError` for a tool that
+  // closed its output but had not exited 10 s later (counted across
+  // calls). After `End` or such an error, every call gives it again. On
+  // such an error the tool gets SIGTERM, and SIGKILL 2 s later, as far as
+  // the call's bound allows; `stop` finishes that and says whether it
+  // worked. A `TimedOutError` never ends the stream.
+  fn nextEntry[clock](mut self, timeout_ms: int) -> Entry | End | IoError:
+    if done := self.over: return done
+    if timeout_ms < 0: return invalid(self.tool, f'timeout_ms ${timeout_ms} is below 0')
+    deadline = clock.monoMs().add(timeout_ms, saturate)
+    while true:
+      await now self.drainErr()
+      if self.closed_ms is int: return await now self.awaitExit(deadline)
+      // Standard output is read in turns of at most 100 ms, standard error
+      // drained between them, so a tool that fills its error pipe while it
+      // writes no record is never held by it.
+      left = deadline.sub(clock.monoMs(), saturate)
+      step = if left > 100: 100 elif left > 0: left else: 0
+      line <= self.out.readLine(timeout_ms: step)
+      if line is TimedOutError:
+        if clock.monoMs() >= deadline:
+          return TimedOutError(
+            message: f'${self.tool}: no record within ${timeout_ms} ms'
+            path: self.tool
+          )
+        continue
+      if line is End:
+        // The tool closed its output: its exit says how the stream ended.
+        now self.closed_ms = clock.monoMs()
+        return await now self.awaitExit(deadline)
+      if line is IoError:
+        // A line that isn't UTF-8 or is over 1 MiB names the tool and line.
+        at = f'${self.tool}: line ${self.lines.add(1, saturate)}: '
+        let failed: IoError = line
+        if line is InvalidDataError:
+          now failed = InvalidDataError(message: at + line.message, path: self.tool)
+        elif line is TooLargeError:
+          now failed = TooLargeError(message: at + line.message, path: self.tool)
+        return await now self.fail(failed, deadline)
+      now self.lines = self.lines.add(1, saturate)
+      got = parseLine(self.os, self.tool, self.lines, line)
+      if got is InvalidDataError: return await now self.fail(got, deadline)
+      t = line.trimEnd()
+      if self.closing_line > 0 and t != "":
+        return await now self.fail(
+          lineError(
+            self.tool
+            self.lines
+            f'a record after log\'s closing record on line ${self.closing_line}'
+            t
+          )
+          deadline
+        )
+      if got is Entry: return got
+      if self.os == "darwin" and t != "" and closing(t): now self.closing_line = self.lines
+      if clock.monoMs() >= deadline:
+        return TimedOutError(
+          message: f'${self.tool}: no record within ${timeout_ms} ms'
+          path: self.tool
+        )
+    End
+
+  // The tool's exit, once it closed its output, waited for until
+  // `deadline`, draining its standard error meanwhile so a full pipe can't
+  // hold it: `End` for 0, an `OtherIoError` with its status and last line of
+  // standard error, `TimedOutError` while it may still exit (or its last
+  // standard error is still coming), and an `OtherIoError` once it has not
+  // exited 10 s after it closed its output, when it is stopped.
+  fn awaitExit[clock](mut self, deadline: int) -> End | IoError:
+    if self.exit_status is int: return await now self.finishExit(deadline)
+    closed = self.closed_ms ?: clock.monoMs()
+    give_up = closed.add(10_000, saturate)
+    while true:
+      now_ms = clock.monoMs()
+      until = if give_up < deadline: give_up else: deadline
+      left = until.sub(now_ms, saturate)
+      step = if left > 100: 100 elif left > 0: left else: 0
+      status <= self.child.wait(timeout_ms: step)
+      if status is int:
+        now self.exit_status = status
+        now self.exited_ms = clock.monoMs()
+        return await now self.finishExit(deadline)
+      await now self.drainErr()
+      if status is not TimedOutError: return await now self.fail(status, deadline)
+      after = clock.monoMs()
+      if after >= give_up:
+        return await now self.fail(
+          OtherIoError(
+            message: f'${self.tool} closed its output but had not exited 10 s later'
+            path: self.tool
+          )
+          deadline
+        )
+      if after >= deadline:
+        return TimedOutError(
+          message: f'${self.tool}: closed its output and has not exited yet'
+          path: self.tool
+        )
+    End
+
+  // After the tool's exit: the rest of its standard error, to its end or
+  // for up to 1 s after the exit was seen (counted across calls), and then
+  // whatever is already there to read; a last line with no line end counts
+  // as a line. So the error names the last line the tool wrote, then how
+  // the stream ended. A child of the tool's that holds the pipe open,
+  // quiet or writing, ends the wait at that second. `TimedOutError` when
+  // `deadline` comes first; the next call goes on from there.
+  fn finishExit[clock](mut self, deadline: int) -> End | IoError:
+    exited = self.exited_ms ?: clock.monoMs()
+    now self.exited_ms = exited
+    grace_end = exited.add(1_000, saturate)
+    while not self.err_done:
+      now_ms = clock.monoMs()
+      if now_ms >= grace_end: break
+      // Read first, without waiting when no time is left, so a pipe already
+      // at its end ends the stream at once whatever the bound.
+      until = if grace_end < deadline: grace_end else: deadline
+      left = until.sub(now_ms, saturate)
+      step = if left > 100: 100 elif left > 0: left else: 0
+      _ <= now self.takeErr(step)
+      if self.err_done: continue
+      // After every read, bytes or none: a child that writes without pause
+      // can't hold the call past its bound.
+      after = clock.monoMs()
+      if after >= deadline and after < grace_end:
+        return TimedOutError(
+          message: f'${self.tool}: exited, its last standard error still coming'
+          path: self.tool
+        )
+    // What is already there, without waiting: at most 64 reads of 64 KiB,
+    // more than a pipe holds, so a writing child can't hold the call.
+    let k = 0
+    while not self.err_done and k < 64:
+      now k = k + 1
+      got <= now self.takeErr(0)
+      if not got: break
+    if self.err_tail.length() > 0:
+      now self.takeLine(self.err_tail)
+      now self.err_tail = Bytes([])
+    status = self.exit_status ?: 0
+    if status == 0:
+      now self.over = End
+      return End
+    failed = OtherIoError(
+      message: f'${self.tool} exited with status ${status}: ${self.last_err}'
+      path: self.tool
+    )
+    now self.over = failed
+    failed
+
+  // Ends the stream with `failed`, and stops the tool within `deadline`:
+  // SIGTERM, then SIGKILL 2 s later. What the bound leaves undone, or a
+  // tool that outlives the SIGKILL, stays `stop_pending`: `stop` tries
+  // again and gives its result.
+  fn fail[clock](mut self, failed: IoError, deadline: int) -> IoError:
+    now self.over = failed
+    now self.stop_pending = true
+    now self.child.kill()
+    termed = clock.monoMs()
+    left = deadline.sub(termed, saturate)
+    code <= self.child.wait(timeout_ms: if left > 2_000: 2_000 elif left > 0: left else: 0)
+    if code is int:
+      now self.stop_pending = false
+      return failed
+    if clock.monoMs().sub(termed, saturate) < 2_000: return failed
+    now self.child.kill(force: true)
+    left2 = deadline.sub(clock.monoMs(), saturate)
+    gone <= self.child.wait(timeout_ms: if left2 > 2_000: 2_000 elif left2 > 0: left2 else: 0)
+    if gone is int: now self.stop_pending = false
+    failed
+
+  // Ends the stream: SIGTERM, then SIGKILL after 2 s, and waits for the
+  // tool; `nextEntry` then gives `End`. On a stream that has already
+  // ended, it gives null; or finishes stopping a tool that an error left
+  // running, or tries again after a stop that failed, and gives that
+  // stop's result. A `TimedOutError` says the tool had not exited 2 s
+  // after its SIGKILL, as one stuck in the kernel; on a stream that had
+  // not ended otherwise, `nextEntry` then gives an `OtherIoError` saying
+  // so, not that `TimedOutError`, which would read as a stream that has
+  // not ended; on one an error ended, it still gives that error.
+  fn stop(mut self) -> null | IoError:
+    if self.over is not null and not self.stop_pending and self.stop_failed is null: return null
+    if self.over is null: now self.over = End
+    halted <= now self.halt()
+    now self.stop_pending = false
+    if halted is IoError:
+      now self.stop_failed = halted
+      if self.over is End:
+        now self.over = OtherIoError(
+          message: f'${self.tool} had not exited 2 s after its SIGKILL: ${halted.message}'
+          path: self.tool
+        )
+      return halted
+    now self.stop_failed = null
+    null
+
+  // SIGTERM, then SIGKILL after 2 s; the wait's error where the tool has
+  // still not exited 2 s after that. A tool already reaped gets no signal.
+  fn halt(mut self) -> null | IoError:
+    now self.child.kill()
+    code <= self.child.wait(timeout_ms: 2_000)
+    if code is int: return null
+    now self.child.kill(force: true)
+    gone <= self.child.wait(timeout_ms: 2_000)
+    if gone is IoError: return gone
+    null
+
+  // What the tool has written to standard error so far, without waiting:
+  // at most 16 reads of 64 KiB a call, so a tool that writes without end
+  // can't hold the caller; only its last line is kept.
+  fn drainErr(mut self):
+    let k = 0
+    while not self.err_done and k < 16:
+      now k = k + 1
+      got <= now self.takeErr(0)
+      if not got: break
+
+  // One read of standard error, waiting up to `timeout_ms`: its complete
+  // lines go to `last_err`, the rest to `err_tail`. Whether it read any
+  // bytes.
+  fn takeErr(mut self, timeout_ms: int in 0..2147483647) -> bool:
+    got <= self.err.read(max: 65_536, timeout_ms: timeout_ms)
+    if got is null:
+      now self.err_done = true
+      return false
+    if got is IoError:
+      if got is not TimedOutError: now self.err_done = true
+      return false
+    pieces = (self.err_tail + got).split(Bytes([10]))
+    let i = 0
+    last = pieces.length().sub(1, saturate)
+    for piece in pieces:
+      if i < last: now self.takeLine(piece) else: now self.err_tail = piece
+      now i = i.add(1, saturate)
+    if self.err_tail.length() > 4_096:
+      // Leading white space, as `trim` reads it, goes first, so the kept
+      // 4,096 bytes start at the line's text, however the reads cut it.
+      // White space is valid UTF-8, so its length in the lossy text is
+      // its length in the bytes; a character cut at the end stays bytes.
+      text = self.err_tail.textLossy()
+      lead = text.length().sub(text.trimStart().length(), saturate)
+      kept = self.err_tail.slice(lead) ?: Bytes([])
+      now self.err_tail = kept.slice(0, 4_096) ?: kept
+    true
+
+  // A line of standard error: the last one that isn't blank is kept, cut
+  // at a character to 300 bytes.
+  fn takeLine(mut self, line: Bytes):
+    t = line.textLossy().trim()
+    if t != "": now self.last_err = t.takeBytes(300)
+
+// Starts following the log that `q` picks, from now: `log stream` or
+// `journalctl -f`. Read it with `nextEntry`, and end it with `stop`.
+pub fn stream[proc](q: Query) -> Follow | IoError:
+  args = streamArgs(q)!
+  tool = toolOf(q)
+  started <= proc.start(tool, args: args)
+  child = started!
+  Follow(
+    child: child
+    out: child.stdout.reader()
+    err: child.stderr
+    err_tail: Bytes([])
+    err_done: false
+    os: q.os
+    tool: tool
+    lines: 0
+    last_err: ""
+    over: null
+    closed_ms: null
+    exit_status: null
+    exited_ms: null
+    closing_line: 0
+    stop_pending: false
+    stop_failed: null
+  )

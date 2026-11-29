@@ -1,0 +1,1412 @@
+// Borrowed field locals: a plain statement `decl` `x = p.f` (not `let`,
+// not `mut`), of a field read down to a binding `p`, borrows the field's
+// place as lower_moves.lsc's item 4 borrows a binding's
+// (`borrowsBinding`): `x`'s slot takes the place's address, with no copy
+// and no counts, and nothing releases it. Before, each such binding copied
+// the field and retained every buffer it held, atomically in a scheduled
+// program, and its block's end released each one. 16 instance jobs that
+// each read `l.facts` so contended on its count words: about 5 s of T2C's
+// user CPU (an A/B on a bench host, Nov 25 2026).
+//
+// It holds where nothing can change `p.f` while `x` lives:
+// 1. `p` is a parameter, or a `let` or `mut` local of the function, read
+//    as its own type (not narrowed, as `op` in an `| is Arith:` arm), never
+//    a plain local, which may itself borrow (item 4, or this rule): a
+//    write to what it borrows would change what `x` reads.
+// 2. Nothing in `x`'s scope, the statements after it in its block, writes
+//    `p.f` or anything under it (`rootWrites`): `now p = v`, `now p.f... =
+//    v`, `now p[i] = v`, a changing method on `p.f...` (a built-in one
+//    under `now`, or one of the program's that takes `mut self`), `mut p`
+//    passed to a call that may write `f`, `mut q = p.f` (which takes the
+//    field out: lower_moves.lsc, items 3 and 5), or a block call whose
+//    body names `p` (blocks run in the caller). A call whose callee can't
+//    be named writes every field, as does any method of no known callee
+//    on `p`.
+// 3. Which fields a call may write is the callee's write summary
+//    (`joinedFrom`, over the functions `borrowFieldsOf` reaches from the
+//    candidates' scopes): for each `mut` parameter, its own writes and,
+//    transitively, its callees'. A fixpoint over the call graph.
+// Shadowing is matched by name, which can only refuse a borrow, never
+// allow a wrong one. Closures capture only constants (docs/reference.md),
+// so a closure that names `p` is a block call's body, and counts as
+// writing every field.
+//
+// The lowering checks the rest where it binds `x` (lower_typed.lsc,
+// `borrowsField`): types, the function's own frame, no owned parameter
+// and no field taken out. `LSC_BORROW_FIELDS` is its switch
+// (`borrowFieldsWanted`): `on`, the default, `off`, today's copy, and
+// `check`, today's copy with a trap at the scope's end where the field no
+// longer holds what was copied.
+//
+// Element locals (`LSC_BORROW_ELEMENTS`, a switch of its own, read as
+// `LSC_BORROW_FIELDS` is): a plain `decl` `x = r.get(i) ?: fallback`,
+// where `r` is a binding or a field path down to one, borrows the element
+// where the list's buffer holds it, by the same rules with the list's path
+// as the path nothing in scope may write (a write of any element, a push
+// or any change of the list counts, as rootWrites reads them), when the
+// `?:` lowers as one branch (lower_lists.lsc, `getOrFits`), the element is
+// of the whole's own type, `i` writes nothing, and the fallback leaves
+// (`return`, `break`, `continue`) or is a static literal, which no release
+// frees (lower_frees.lsc, `staticLiteral`). A fallback that makes a value
+// of its own, such as `noNode()`, keeps the copy: its value would need a
+// release on the missing path alone.
+//
+// Chained roots (`LSC_BORROW_CHAINED`): an element local's list may also be read through a plain
+// local of the function (`xs = s.items`, then `e = xs.get(i) ?: break`),
+// item 1's exception for element locals alone. A plain local's place holds
+// while it lives: nothing assigns a plain binding; what it copied is its
+// own; and what it borrowed (a field, an element, or item 4's binding) its
+// own rule 2 keeps unwritten over a scope that holds the element local's.
+// The one thing that empties it, a store-back `now x.f = xs` (lower_moves
+// .lsc, items 3 and 6), counts as a write of `xs` for every root that is a
+// local of the function (`rootWrites`, `store_backs`); a parameter is
+// never taken. Every aggregate's slot holds its place's address,
+// copied (an area) or borrowed, so the lowering reads the list the same
+// way. No `for` or `:=` binding is a root, and a field local still needs
+// item 1's root.
+
+import codegen
+
+// Which `decl` nodes borrow their field's place (`decls`), each
+// function's write summary by parameter (`writes`, "*" for every field),
+// and the counts the borrows are judged by (`report`).
+struct BorrowFields:
+  decls: Map<int, bool>
+  // Each function's borrowing `decl`s by offset from its node, sorted
+  // (`borrowedDecls`).
+  offsets: Map<int, List<int>>
+  writes: FlatWrites
+  report: BorrowReport
+  // Of `decls`, the element locals whose list's root is a plain local
+  // ("chained roots", `rootLocalKind`), which `LSC_BORROW_CHAINED` copies
+  // or checks where it is not `on` (`borrowsElement`, `checksElement`).
+  chained: Map<int, bool> = Map<int, bool>()
+
+// Criterion 1's counts, over the program's plain `decl`s of a field read
+// down to a binding: `sites` in all, `counted` of a kind that holds
+// buffers and that item 4 could borrow, `borrowed` of those this rule
+// lets borrow, `root_refused` of those whose root is a narrowed root, a
+// plain local or no
+// `decl` of the function, and `written` of those whose scope may write the
+// field. `kinds` and `borrowed_kinds` count `counted` and `borrowed` by
+// the field's kind, and `hot` names the counts of lowering's hot helpers
+// (`hotHelpers`), as `name counted/borrowed`.
+struct BorrowReport:
+  sites: int
+  counted: int
+  borrowed: int
+  root_refused: int
+  written: int
+  kinds: Map<str, int>
+  borrowed_kinds: Map<str, int>
+  hot: List<str>
+  // How many blocks held candidates, and how many functions' own writes
+  // the analysis walked (`borrowFieldsOf`).
+  blocks: int = 0
+  demanded: int = 0
+  // Each step's ms where the analysis had a clock (`borrowFieldsOf`).
+  steps: List<int> = []
+  // The element locals' counts, as `sites`, `counted` and `borrowed`
+  // (the file's header, element locals).
+  element_sites: int = 0
+  element_counted: int = 0
+  element_borrowed: int = 0
+  element_refused: int = 0
+  element_written: int = 0
+  // Of `root_refused` and `element_refused`, those whose root is a plain
+  // local of the function (`rootLocalKind`), which chained roots would
+  // open.
+  root_plain: int = 0
+  element_plain: int = 0
+
+fn noBorrowReport() -> BorrowReport:
+  BorrowReport(
+    sites: 0
+    counted: 0
+    borrowed: 0
+    root_refused: 0
+    written: 0
+    kinds: Map<str, int>()
+    borrowed_kinds: Map<str, int>()
+    hot: []
+  )
+
+fn noBorrowFields() -> BorrowFields:
+  BorrowFields(
+    decls: Map<int, bool>()
+    offsets: Map<int, List<int>>()
+    writes: FlatWrites(base: [], fields: [])
+    report: noBorrowReport()
+  )
+
+// The six lowering helpers whose `Env` and `TypeFacts` releases the
+// profile named.
+fn hotHelpers() -> List<str>:
+  ["discardFresh", "heldTargets", "branchValue", "ownFitted", "returnValue", "fitTo"]
+
+// One binding's writes under some code: the top fields it writes ("*"
+// for all of them), and each call it is passed to whole, `mut` or as a
+// `mut self` receiver.
+struct RootWrites:
+  fields: List<str>
+  passes: List<RootPass>
+
+// A call that takes the binding whole: parameter `at` of function
+// `callee`, or -1 where the callee can't be named.
+struct RootPass:
+  callee: int
+  at: int
+
+// Whether parameter `i` of function `f` is `mut`, read where it lies.
+fn paramIsMut(program: Program, f: int, i: int) -> bool:
+  func = program.funcs.get(f) ?: return false
+  let n = 0
+  for kid in (program.nodes.get(func.node) ?: noNode()).kids:
+    if (program.nodes.get(kid) ?: noNode()).kind == "param":
+      if n == i: return (program.nodes.get(kid) ?: noNode()).value == 1
+      now n = n.add(1, saturate)
+  false
+
+// Each function's parameter names, in order.
+fn paramNames(program: Program, func: Func) -> List<str>:
+  mut names: List<str> = []
+  for kid in (program.nodes.get(func.node) ?: noNode()).kids:
+    param = program.nodes.get(kid) ?: noNode()
+    if param.kind == "param": now names.push(param.text)
+  names
+
+// Whether function `callee` has a rest parameter, whose arguments don't
+// line up with its parameters one to one.
+fn takesRest(program: Program, callee: int) -> bool:
+  func = program.funcs.get(callee) ?: return true
+  for kid in (program.nodes.get(func.node) ?: noNode()).kids:
+    param = program.nodes.get(kid) ?: noNode()
+    if param.kind == "param" and param.value == 2: return true
+  false
+
+// The field of binding `name` that the field path `id` starts with, the
+// one next to the binding: "" where `id` is the binding itself, and null
+// where it is not a field path down to a binding named `name`.
+fn topFieldOf(nodes: List<Node>, id: int, name: str) -> str | null:
+  let at = id
+  let top = ""
+  let steps = 0
+  while steps < nodes.length():
+    node = nodes.get(at) ?: return null
+    if node.kind == "name":
+      if node.text == name: return top
+      return null
+    if node.kind != "field" and node.kind != "optional-field": return null
+    now top = node.text
+    now at = node.kids.get(0) ?: -1
+    now steps = steps.add(1, saturate)
+  null
+
+// The method node that `now` node `id` marks, through a `!` and a
+// capability list (lower_moves.lsc, `callsOnFieldOf`), or -1.
+fn nowMethod(nodes: List<Node>, id: int) -> int:
+  let call = (nodes.get(id) ?: noNode()).kids.get(0) ?: -1
+  if (nodes.get(call) ?: noNode()).kind == "bubble":
+    now call = (nodes.get(call) ?: noNode()).kids.get(0) ?: -1
+  if (nodes.get(call) ?: noNode()).kind == "capabilities":
+    now call = (nodes.get(call) ?: noNode()).kids.get(0) ?: -1
+  if (nodes.get(call) ?: noNode()).kind != "method": return -1
+  call
+
+// What the code under `ids` writes of binding `name` (`RootWrites`), as
+// the file's header, item 2, lists the writes.
+fn rootWrites(
+  program: Program
+  facts: TypeFacts
+  checked: Checked
+  ids: List<int>
+  name: str
+  // `name` is a local of the function, whose place a store-back may empty
+  // (lower_moves.lsc, `storesBack`: an owned local that `takenBack` chose);
+  // a parameter's never is.
+  store_backs: bool = false
+) -> RootWrites:
+  nodes = program.nodes
+  everything = RootWrites(fields: ["*"], passes: [])
+  mut fields: List<str> = []
+  mut passes: List<RootPass> = []
+  mut changing = Map<int, bool>()
+  mut stack: List<int> = []
+  // Whether each node on the stack is inside a block call's body: a
+  // closure (which captures only constants, so one that names `p` is a
+  // block's body, docs/reference.md) or a region inline.lsc made. A block
+  // runs in the caller and may change its bindings, so any mention of
+  // `name` there writes every field, as lower_moves.lsc's `namesBinding`
+  // counts a mention, in this one walk.
+  mut inside: List<bool> = []
+  mentions = ["name", "mut-arg", "call", "assign", "index-assign", "coalesce-assign", "decl"]
+  for id in ids:
+    now stack.push(id)
+    now inside.push(false)
+  while stack.length() > 0:
+    at = now stack.pop() ?: break
+    in_block = now inside.pop() ?: false
+    node = nodes.get(at) ?: continue
+    k = node.kind
+    if in_block:
+      if node.text == name and mentions.contains(k): return everything
+      if k == "for" or k == "tuple-bind" or k == "wait-bind":
+        if node.text == name or (program.names.get(at) ?: []).contains(name): return everything
+    // Every field is the most there is: nothing further can add to it.
+    let all = false
+    // A store-back, `now y.f = name` or `now y = name` (lower_moves.lsc,
+    // items 3 and 6, `storesBack`, `storesBackNull`), may leave zeros in
+    // the place of `name`, where it is a local (`store_backs`), so it
+    // writes every field of `name`: a local borrowed through `name` must
+    // not outlive it.
+    if store_backs and (k == "assign" or k == "coalesce-assign") and node.text != name:
+      value = nodes.get(node.kids.get(0) ?: -1) ?: noNode()
+      if value.kind == "name" and value.text == name: return everything
+    if (k == "assign" or k == "coalesce-assign") and node.text == name:
+      top = (program.names.get(at) ?: []).get(0) ?: "*"
+      now fields.push(top)
+      now all = top == "*"
+    elif k == "index-assign" and node.text == name:
+      now all = true
+    elif k == "decl" and node.value != 0:
+      if top := topFieldOf(nodes, node.kids.get(1) ?: -1, name):
+        now fields.push(if top == "": "*" else: top)
+        now all = top == ""
+    elif k == "now":
+      method = nowMethod(nodes, at)
+      if method >= 0: now changing[method] = true
+    if k == "method":
+      if top := topFieldOf(nodes, node.kids.get(0) ?: -1, name):
+        if callee := checked.callees.get(at):
+          if paramIsMut(program, callee, 0):
+            if top == "":
+              now passes.push(RootPass(callee: callee, at: 0))
+            else:
+              now fields.push(top)
+        elif facts.methods.has(at):
+          (
+            if changing.has(at):
+              now fields.push(if top == "": "*" else: top)
+              now all = top == ""
+          )
+        else:
+          now fields.push(if top == "": "*" else: top)
+          now all = top == ""
+    if all: return everything
+    kids_inside = in_block or k == "closure" or k == "inlined" or k == "inlined-block"
+    let i = 0
+    for kid in node.kids:
+      arg = nodes.get(kid) ?: noNode()
+      if arg.kind == "mut-arg" and arg.text == name:
+        callee = checked.callees.get(at) ?: -1
+        if callee < 0: return everything
+        now passes.push(RootPass(callee: callee, at: i))
+      now stack.push(kid)
+      now inside.push(kids_inside)
+      now i = i.add(1, saturate)
+  RootWrites(fields: fields, passes: passes)
+
+// How many tasks the analysis splits the functions over, as
+// lower_cancel.lsc's `wait_chunks`: function `i` goes to chunk
+// `i % borrow_chunks`.
+const borrow_chunks = 16
+
+// The write summaries, flat: parameter `i` of function `f` is entry
+// `base[f] + i` of `fields`. Its own writes come from the function's body
+// (`rootWrites`); its passes' callees' are joined in by `joinedFrom`.
+struct FlatWrites:
+  base: List<int>
+  fields: List<List<str>>
+
+// Function `index`'s own writes: one `RootWrites` for each parameter, an
+// empty one for a parameter that isn't `mut`.
+fn ownWritesOf(
+  program: Program
+  facts: TypeFacts
+  checked: Checked
+  index: int
+) -> List<RootWrites>:
+  func = program.funcs.get(index) ?: return []
+  mut found: List<RootWrites> = []
+  let i = 0
+  for name in paramNames(program, func):
+    if paramIsMut(program, index, i):
+      now found.push(rootWrites(program, facts, checked, [func.body], name))
+    else:
+      now found.push(RootWrites(fields: [], passes: []))
+    now i = i.add(1, saturate)
+  found
+
+// The summaries from the own writes in `own`, by function: a function not
+// in it has none, which only a function no pass reaches may lack
+// (`borrowFieldsOf` puts every callee a pass names in it).
+fn joinedFrom(program: Program, own: Map<int, List<RootWrites>>) -> FlatWrites:
+  mut rest: List<bool> = []
+  for f in 0.until(program.funcs.length()):
+    now rest.push(own.has(f) and takesRest(program, f))
+  mut base: List<int> = []
+  let mut fields: List<List<str>> = []
+  mut passes: List<List<RootPass>> = []
+  let index = 0
+  for func in program.funcs:
+    now base.push(fields.length())
+    for w in own.get(index) ?: []:
+      mut mine: List<str> = []
+      for field in w.fields:
+        if not mine.contains(field): now mine.push(field)
+      now fields.push(mine)
+      now passes.push(w.passes)
+    now index = index.add(1, saturate)
+  // Each entry's callees' entries; -1 stands for a callee that writes
+  // every field.
+  n = fields.length()
+  mut targets: List<List<int>> = []
+  mut counts: List<int> = []
+  for _ in 0.until(n):
+    now counts.push(0)
+  for given in passes:
+    mut to: List<int> = []
+    for each in given:
+      let target = -1
+      if each.callee >= 0 and not (rest.get(each.callee) ?: true):
+        if start := base.get(each.callee):
+          next = base.get(each.callee.add(1, saturate)) ?: n
+          slot = start.add(each.at, saturate)
+          if slot < next: now target = slot
+      now to.push(target)
+      if target >= 0 and target < counts.length():
+        now counts[target] = (counts.get(target) ?: 0).add(1, saturate)
+    now targets.push(to)
+  // The reverse, who to walk again when an entry grows, in one flat list:
+  // entry `e`'s dependents are `dependents[starts[e]]` up to
+  // `starts[e + 1]`. A map of lists copied each one at each push, which a
+  // `mut self` method called from thousands of functions made quadratic
+  // (1 s of lsc2's build, Nov 25).
+  mut starts: List<int> = [0]
+  let total = 0
+  for c in counts:
+    now total = total.add(c, saturate)
+    now starts.push(total)
+  mut fill: List<int> = starts
+  mut dependents: List<int> = []
+  for _ in 0.until(total):
+    now dependents.push(0)
+  let at = 0
+  for to in targets:
+    for target in to:
+      if target >= 0 and target < fill.length():
+        place = fill.get(target) ?: 0
+        if place >= 0 and place < dependents.length(): now dependents[place] = at
+        now fill[target] = place.add(1, saturate)
+    now at = at.add(1, saturate)
+  // The worklist: each entry with callees once, then each entry whose
+  // callee grew, at most once on the queue at a time.
+  mut queue: List<int> = []
+  mut queued: List<bool> = []
+  let e = 0
+  while e < targets.length():
+    has = (targets.get(e) ?: []).length() > 0
+    if has: now queue.push(e)
+    now queued.push(has)
+    now e = e.add(1, saturate)
+  while queue.length() > 0:
+    entry = now queue.pop() ?: break
+    if entry >= 0 and entry < queued.length(): now queued[entry] = false
+    had = fields.get(entry) ?: continue
+    mut got = had
+    for target in targets.get(entry) ?: []:
+      joined = if target < 0: ["*"] else: fields.get(target) ?: ["*"]
+      for field in joined:
+        if not got.contains(field): now got.push(field)
+    if got.length() > had.length() and entry >= 0 and entry < fields.length():
+      now fields[entry] = got
+      from = starts.get(entry) ?: 0
+      to = starts.get(entry.add(1, saturate)) ?: from
+      let d = from
+      while d < to:
+        dependent = dependents.get(d) ?: -1
+        if dependent >= 0 and dependent < queued.length():
+          if not (queued.get(dependent) ?: true):
+            now queued[dependent] = true
+            now queue.push(dependent)
+        now d = d.add(1, saturate)
+  FlatWrites(base: base, fields: fields)
+
+// The summary of parameter `at` of function `callee`, or null.
+fn summaryOf(writes: FlatWrites, callee: int, at: int) -> List<str> | null:
+  start = writes.base.get(callee) ?: return null
+  next = writes.base.get(callee.add(1, saturate)) ?: writes.fields.length()
+  slot = start.add(at, saturate)
+  if slot >= next: return null
+  writes.fields.get(slot)
+
+// The fields that `w` writes once its passes are read through `writes`,
+// the callees' summaries: "*" where a callee can't be named, takes a rest
+// parameter or lines up no parameter.
+fn resolvedWrites(program: Program, writes: FlatWrites, w: RootWrites) -> List<str>:
+  mut out: List<str> = []
+  for field in w.fields:
+    if not out.contains(field): now out.push(field)
+  for given in w.passes:
+    let got: List<str> = ["*"]
+    if given.callee >= 0 and not takesRest(program, given.callee):
+      if params := summaryOf(writes, given.callee, given.at): now got = params
+    for field in got:
+      if not out.contains(field): now out.push(field)
+  out
+
+// Whether `fields` holds `field` or every field.
+fn writesField(fields: List<str>, field: str) -> bool:
+  fields.contains("*") or fields.contains(field)
+
+// A `decl` the rule might borrow: statement `at` of its block, `kid`,
+// whose field read starts at binding `name` with field `top`, of kind
+// `kind`, in function `func`.
+struct Candidate:
+  at: int
+  kid: int
+  name: str
+  top: str
+  kind: str
+  func: int
+  // An element local (`x = r.get(i) ?: fallback`), not a field local.
+  element: bool = false
+  // Its root is a plain local of the function (`rootLocalKind`).
+  chained: bool = false
+
+// A block that holds candidates, and for each root name its candidates
+// read (`names`), what each statement from the first candidate's on
+// writes of it, unresolved: `writes[n][j]` is statement `first + j`'s
+// writes of `names[n]`.
+struct BlockWork:
+  block: int
+  func: int
+  size: int
+  first: int
+  candidates: List<Candidate>
+  names: List<str>
+  writes: List<List<RootWrites>>
+  // Of `names`, those a candidate's root binds as a local of the function,
+  // not a parameter: only a local's place may be emptied by a store-back
+  // (`rootWrites`, `store_backs`).
+  locals: List<str> = []
+
+// The candidates that `candidatesFrom` finds from the parents pass's
+// field-read `decl`s, and criterion 1's counts so far.
+struct BorrowCandidates:
+  blocks: List<BlockWork>
+  sites: int
+  counted: int
+  root_refused: int
+  kinds: Map<str, int>
+  counted_by: Map<int, int>
+  element_sites: int = 0
+  element_counted: int = 0
+  element_refused: int = 0
+  root_plain: int = 0
+  element_plain: int = 0
+
+// Each node's parent, -1 for a root, and each plain `decl` whose value is
+// a field read: one pass over the nodes, the one the lowering makes for
+// `Lowering.parents` (lower.lsc, `startParents`), so the field borrows
+// find their candidates with no walk of their own. A walk of every body
+// for them cost about 0.5 s of CPU on a large program's 2.8 M nodes.
+struct ParentsScan:
+  parents: List<int>
+  field_decls: List<int>
+  // Each plain `decl` whose value is a `?:` of a `get` call
+  // (`elementGet`), for the element locals.
+  element_decls: List<int> = []
+
+fn parentsScanOf(nodes: List<Node>) -> ParentsScan:
+  mut parents: List<int> = []
+  for _ in nodes:
+    now parents.push(-1)
+  mut field_decls: List<int> = []
+  mut element_decls: List<int> = []
+  let i = 0
+  for node in nodes:
+    for kid in node.kids:
+      if 0 <= kid and kid < parents.length(): now parents[kid] = i
+    if node.kind == "decl" and node.value == 0:
+      value_kind = (nodes.get(node.kids.get(1) ?: -1) ?: noNode()).kind
+      if value_kind == "field":
+        now field_decls.push(i)
+      elif value_kind == "coalesce":
+        now element_decls.push(i)
+    now i = i.add(1, saturate)
+  ParentsScan(parents: parents, field_decls: field_decls, element_decls: element_decls)
+
+// The `get` call of `?:` node `id`, `r.get(i) ?: fallback`, whose list `r`
+// is a binding or a field path down to one, whose index writes nothing,
+// and whose fallback leaves or is a static literal (the file's header,
+// element locals), or null. Its kinds and paths alone: the types are the
+// caller's.
+fn elementGet(nodes: List<Node>, id: int) -> Node | null:
+  whole = nodes.get(id) ?: return null
+  if whole.kind != "coalesce" or whole.text == "catch": return null
+  get = nodes.get(whole.kids.get(0) ?: -1) ?: return null
+  if get.kind != "method" or get.text != "get" or get.kids.length() != 2: return null
+  if fieldRoot(nodes, get.kids.get(0) ?: -1) == null: return null
+  if writesIn(nodes, get.kids.get(1) ?: -1): return null
+  fallback = nodes.get(whole.kids.get(1) ?: -1) ?: return null
+  leaves = ["return", "break", "continue"].contains(fallback.kind)
+  if not leaves and not staticNode(nodes, whole.kids.get(1) ?: -1): return null
+  get
+
+// lower.lsc's `assigns`, on nodes alone: whether the code of node `id` may
+// change a binding.
+fn writesIn(nodes: List<Node>, id: int) -> bool:
+  node = nodes.get(id) ?: return false
+  k = node.kind
+  if k == "assign" or k == "index-assign" or k == "coalesce-assign" or k == "mut-arg" or k == "now":
+    return true
+  for kid in node.kids:
+    if writesIn(nodes, kid): return true
+  false
+
+// lower_frees.lsc's `staticLiteral`, on nodes alone.
+fn staticNode(nodes: List<Node>, id: int) -> bool:
+  node = nodes.get(id) ?: return false
+  if node.kind == "string": return true
+  if node.kind == "block":
+    return node.kids.length() == 1 and staticNode(nodes, node.kids.get(0) ?: -1)
+  if node.kind != "if" or node.kids.length() != 3: return false
+  staticNode(nodes, node.kids.get(1) ?: -1) and staticNode(nodes, node.kids.get(2) ?: -1)
+
+// The function whose own body holds node `id`, by its parents up to a
+// function's body (`bodies`, by body node), or -1 where the way up passes
+// a closure or a region inline.lsc made, whose frames are not the
+// function's.
+fn ownFunctionOf(nodes: List<Node>, parents: List<int>, bodies: Map<int, int>, id: int) -> int:
+  let at = id
+  let steps = 0
+  while at >= 0 and steps < nodes.length():
+    if f := bodies.get(at): return f
+    k = (nodes.get(at) ?: noNode()).kind
+    if k == "closure" or k == "inlined" or k == "inlined-block": return -1
+    now at = parents.get(at) ?: -1
+    now steps = steps.add(1, saturate)
+  -1
+
+// Whether the binding of slot `slot` that `decl` `id` sees is a `let` or
+// `mut` local: the nearest `decl` of that slot among the statements before
+// it, in its block and each block around it up to the function's body. A
+// plain one may itself borrow, and none found is a `for` or `:=` binding:
+// neither is.
+fn owningLocal(
+  nodes: List<Node>
+  parents: List<int>
+  bodies: Map<int, int>
+  checked: Checked
+  id: int
+  slot: int
+) -> bool:
+  rootLocalKind(nodes, parents, bodies, checked, id, slot) == 2
+
+// The binding of slot `slot` that `decl` `id` sees, as `owningLocal`
+// finds it: 2 for a `let` or `mut` local, 1 for a plain one, 0 where no
+// `decl` is found (a `for` or `:=` binding).
+fn rootLocalKind(
+  nodes: List<Node>
+  parents: List<int>
+  bodies: Map<int, int>
+  checked: Checked
+  id: int
+  slot: int
+) -> int:
+  let at = id
+  let steps = 0
+  while steps < nodes.length():
+    up = parents.get(at) ?: -1
+    if up < 0: return 0
+    if (nodes.get(up) ?: noNode()).kind == "block":
+      kids = (nodes.get(up) ?: noNode()).kids
+      let i = kids.length()
+      let seen = false
+      while i > 0:
+        now i = i.sub(1, saturate)
+        kid = kids.get(i) ?: -1
+        if kid == at:
+          now seen = true
+          continue
+        if not seen: continue
+        if (nodes.get(kid) ?: noNode()).kind == "decl" and (checked.slots.get(kid) ?: -1) == slot:
+          return (if (nodes.get(kid) ?: noNode()).value != 0: 2 else: 1)
+    if bodies.has(up): return 0
+    now at = up
+    now steps = steps.add(1, saturate)
+  0
+
+// The candidates (the file's header, items 1 and 2's types and roots), by
+// block, from the field-read `decl`s that `scan` found, with criterion 1's
+// counts. Only those `decl`s are read, and the way up from each.
+fn candidatesFrom(
+  program: Program
+  facts: TypeFacts
+  checked: Checked
+  returns: List<int>
+  scan: ParentsScan
+  fields_on: bool = true
+  elements_on: bool = true
+  chained_on: bool = false
+) -> BorrowCandidates:
+  nodes = program.nodes
+  parents = scan.parents
+  mut bodies = Map<int, int>()
+  let index = 0
+  for func in program.funcs:
+    now bodies[func.body] = index
+    now index = index.add(1, saturate)
+  mut at_block = Map<int, int>()
+  mut blocks: List<BlockWork> = []
+  mut ok_func = Map<int, bool>()
+  mut kinds = Map<str, int>()
+  mut counted_by = Map<int, int>()
+  let sites = 0
+  let counted = 0
+  let root_refused = 0
+  let element_sites = 0
+  let element_counted = 0
+  let element_refused = 0
+  let root_plain = 0
+  let element_plain = 0
+  // Each kind only where its switch is not `off` (`LSC_BORROW_FIELDS`,
+  // `LSC_BORROW_ELEMENTS`).
+  mut all_decls: List<int> = if fields_on: scan.field_decls else: []
+  let field_count = all_decls.length()
+  if elements_on:
+    for kid in scan.element_decls:
+      now all_decls.push(kid)
+  let nth = 0
+  for kid in all_decls:
+    element = nth >= field_count
+    now nth = nth.add(1, saturate)
+    value_id = (nodes.get(kid) ?: noNode()).kids.get(1) ?: continue
+    // The path whose root and top field the rule reads: the field read
+    // itself, or an element local's list.
+    let path = value_id
+    if element:
+      get = elementGet(nodes, value_id) ?: continue
+      now path = get.kids.get(0) ?: continue
+    root = fieldRoot(nodes, path) ?: continue
+    name = (nodes.get(root) ?: noNode()).text
+    top = topFieldOf(nodes, path, name) ?: continue
+    block = parents.get(kid) ?: -1
+    if (nodes.get(block) ?: noNode()).kind != "block": continue
+    f = ownFunctionOf(nodes, parents, bodies, kid)
+    if f < 0: continue
+    func = program.funcs.get(f) ?: continue
+    if not ok_func.has(f):
+      gen = isGenerator(program, func, kindOf(facts, returns.get(f) ?: tyNever()))
+      now ok_func[f] = not (facts.services.has(f) or facts.kernels.has(f) or gen)
+    if not (ok_func.get(f) ?: false): continue
+    ty = facts.types.get(value_id) ?: continue
+    if element:
+      list_ty = facts.types.get(path) ?: continue
+      if kindOf(facts, list_ty) != "List": continue
+      now element_sites = element_sites.add(1, saturate)
+      if listElementOf(facts, list_ty) != ty or not elementBorrowable(facts, ty): continue
+    else:
+      now sites = sites.add(1, saturate)
+    kind = kindOf(facts, ty)
+    if not borrowableKind(facts, ty) or (facts.declared.get(kid) ?: -1) != ty: continue
+    // Criterion 1's columns stay the field locals' (`sites` to `hot`); an
+    // element local counts only in the `element_` ones.
+    if element:
+      now element_counted = element_counted.add(1, saturate)
+    else:
+      now counted = counted.add(1, saturate)
+      now kinds[kind] = (kinds.get(kind) ?: 0).add(1, saturate)
+      now counted_by[f] = (counted_by.get(f) ?: 0).add(1, saturate)
+    slot = checked.slots.get(root) ?: -1
+    params = paramNames(program, func).length()
+    // A root read as a narrower type than its own, as `op` in an
+    // `| is Arith:` arm, lies inside its union's place; its field is
+    // copied as before.
+    narrowed_root = (facts.types.get(root) ?: -1) != (facts.declared.get(root) ?: -2)
+    let refused = narrowed_root or slot < 0
+    let plain = false
+    if not refused and slot >= params:
+      local = rootLocalKind(nodes, parents, bodies, checked, kid, slot)
+      now plain = local == 1
+      // A plain local's place holds while it lives: nothing assigns it,
+      // and what it borrowed, its own rule 2 keeps unwritten over a scope
+      // that holds this one; a store-back that empties it counts as a
+      // write of it (`rootWrites`). So an element local may read through
+      // it ("chained roots", under `LSC_BORROW_CHAINED`). A field local
+      // still may not, and no `for` or `:=` binding is a root.
+      now refused = local == 0 or (local == 1 and not (element and chained_on))
+    if refused:
+      if element:
+        now element_refused = element_refused.add(1, saturate)
+        if plain: now element_plain = element_plain.add(1, saturate)
+      else:
+        now root_refused = root_refused.add(1, saturate)
+        if plain: now root_plain = root_plain.add(1, saturate)
+      continue
+    kids = (nodes.get(block) ?: noNode()).kids
+    let at = 0
+    while at < kids.length():
+      if (kids.get(at) ?: -1) == kid: break
+      now at = at.add(1, saturate)
+    c = Candidate(
+      at: at
+      kid: kid
+      name: name
+      top: top
+      kind: kind
+      func: f
+      element: element
+      chained: plain and slot >= params
+    )
+    if i := at_block.get(block):
+      work = blocks.get(i) ?: continue
+      mut cs = work.candidates
+      now cs.push(c)
+      mut ns = work.names
+      if not ns.contains(name): now ns.push(name)
+      mut ls = work.locals
+      if slot >= params and not ls.contains(name): now ls.push(name)
+      if i >= 0 and i < blocks.length():
+        now blocks[
+          i
+        ] = BlockWork(
+          ...work
+          first: if at < work.first: at else: work.first
+          candidates: cs
+          names: ns
+          locals: ls
+        )
+    else:
+      now at_block[block] = blocks.length()
+      now blocks.push(
+        BlockWork(
+          block: block
+          func: f
+          size: kids.length()
+          first: at
+          candidates: [c]
+          names: [name]
+          writes: []
+          locals: if slot >= params: [name] else: []
+        )
+      )
+  BorrowCandidates(
+    blocks: blocks
+    sites: sites
+    counted: counted
+    root_refused: root_refused
+    kinds: kinds
+    counted_by: counted_by
+    element_sites: element_sites
+    element_counted: element_counted
+    element_refused: element_refused
+    root_plain: root_plain
+    element_plain: element_plain
+  )
+
+// Whether an element of type `ty` is one `getOrElement` gives where it
+// lies (lower_lists.lsc, `wholeElement`): a String, `Bytes`, list, struct
+// or tuple in an area, of no error family.
+fn elementBorrowable(facts: TypeFacts, ty: int) -> bool:
+  if facts.env.familyOf(ty) != null or holdsFamily(facts, ty): return false
+  isAggregate(facts, ty) and ["String", "Bytes", "List", "adt", "tuple"].contains(kindOf(facts, ty))
+
+// `blocks[chunk]`, `blocks[chunk + borrow_chunks]`, ...: each with what
+// each statement from its first candidate's on writes of each root name,
+// unresolved.
+fn blockWritesChunk(
+  program: Program
+  facts: TypeFacts
+  checked: Checked
+  blocks: List<BlockWork>
+  chunk: int
+) -> List<BlockWork>:
+  mut out: List<BlockWork> = []
+  let index = chunk
+  while index < blocks.length():
+    work = blocks.get(index) ?: break
+    now index = index.add(borrow_chunks, saturate)
+    kids = (program.nodes.get(work.block) ?: noNode()).kids
+    mut writes: List<List<RootWrites>> = []
+    for name in work.names:
+      mut per: List<RootWrites> = []
+      let s = work.first
+      while s < kids.length():
+        now per.push(
+          rootWrites(program, facts, checked, [kids.get(s) ?: -1], name, work.locals.contains(name))
+        )
+        now s = s.add(1, saturate)
+      now writes.push(per)
+    now out.push(BlockWork(...work, writes: writes))
+  out
+
+// Function `fs[chunk]`, `fs[chunk + borrow_chunks]`, ...: each one's own
+// writes (`ownWritesOf`), in that order.
+fn ownWritesListChunk(
+  program: Program
+  facts: TypeFacts
+  checked: Checked
+  fs: List<int>
+  chunk: int
+) -> List<List<RootWrites>>:
+  mut out: List<List<RootWrites>> = []
+  let index = chunk
+  while index < fs.length():
+    now out.push(ownWritesOf(program, facts, checked, fs.get(index) ?: -1))
+    now index = index.add(borrow_chunks, saturate)
+  out
+
+// The program's field borrows (`BorrowFields`), demand-driven: the
+// candidates from the field-read `decl`s the lowering's parents pass lists
+// (`candidatesFrom`); what each candidate block's later statements write
+// of its roots, in `borrow_chunks` tasks; then the own writes of only the
+// functions those statements pass a root to, and of the functions those
+// pass it to, a level at a time in `borrow_chunks` tasks, joined by the
+// worklist (`joinedFrom`); and last the borrows. Walking every body three
+// times, as before, cost more on T2C than the borrows saved.
+fn borrowFieldsOf[task, clock?](
+  program: Program
+  facts: TypeFacts
+  checked: Checked
+  returns: List<int>
+  scan: ParentsScan
+  fields_on: bool = true
+  elements_on: bool = true
+  // `--plant-heap-bug borrow-writes` (checked_heap.lsc): field and element
+  // locals borrow whatever their scope writes of the field or the list, for
+  // tests/compiler_lsc2_borrow_reads.rs alone.
+  plant_writes: bool = false
+  // Element locals through a plain local's list (`LSC_BORROW_CHAINED` not
+  // `off`): candidates too (`candidatesFrom`).
+  chained_on: bool = false
+) -> BorrowFields:
+  // Each step's ms where a clock is given (`printBorrowReport`):
+  // candidates, block writes, summaries' walks, join, borrows.
+  mut steps: List<int> = []
+  let t = clock?.monoMs() ?: 0
+  found = candidatesFrom(program, facts, checked, returns, scan, fields_on, elements_on, chained_on)
+  now steps.push((clock?.monoMs() ?: 0).sub(t, saturate))
+  now t = clock?.monoMs() ?: 0
+  mut making: List<Task<List<BlockWork>>> = []
+  let chunk = 0
+  while chunk < borrow_chunks:
+    now making.push(task blockWritesChunk(program, facts, checked, found.blocks, chunk))
+    now chunk = chunk + 1
+  walked <= making
+  mut blocks: List<BlockWork> = []
+  for part in walked:
+    for work in part:
+      now blocks.push(work)
+  now steps.push((clock?.monoMs() ?: 0).sub(t, saturate))
+  now t = clock?.monoMs() ?: 0
+  // The callees the statements pass a root to, and theirs, a level at a
+  // time.
+  mut own = Map<int, List<RootWrites>>()
+  let mut level: List<int> = []
+  mut wanted = Map<int, bool>()
+  for work in blocks:
+    for per in work.writes:
+      for w in per:
+        for given in w.passes:
+          if given.callee >= 0 and not wanted.has(given.callee):
+            now wanted[given.callee] = true
+            now level.push(given.callee)
+  while level.length() > 0:
+    mut own_making: List<Task<List<List<RootWrites>>>> = []
+    let c = 0
+    while c < borrow_chunks:
+      now own_making.push(task ownWritesListChunk(program, facts, checked, level, c))
+      now c = c + 1
+    parts <= own_making
+    mut next: List<int> = []
+    let i = 0
+    for f in level:
+      part = parts.get(i % borrow_chunks) ?: []
+      ws = part.get(i / borrow_chunks) ?: []
+      now own[f] = ws
+      for w in ws:
+        for given in w.passes:
+          if given.callee >= 0 and not wanted.has(given.callee):
+            now wanted[given.callee] = true
+            now next.push(given.callee)
+      now i = i.add(1, saturate)
+    now level = next
+  now steps.push((clock?.monoMs() ?: 0).sub(t, saturate))
+  now t = clock?.monoMs() ?: 0
+  writes = joinedFrom(program, own)
+  now steps.push((clock?.monoMs() ?: 0).sub(t, saturate))
+  now t = clock?.monoMs() ?: 0
+  // The borrows: for each block, each root's writes from each statement
+  // to the block's end, resolved through the summaries, and each
+  // candidate against what the statements after it write.
+  mut decls = Map<int, bool>()
+  mut chained = Map<int, bool>()
+  mut by_func = Map<int, List<int>>()
+  mut borrowed_kinds = Map<str, int>()
+  mut borrowed_by = Map<int, int>()
+  let borrowed = 0
+  let written = 0
+  let element_borrowed = 0
+  let element_written = 0
+  for work in blocks:
+    mut after = Map<str, List<List<str>>>()
+    let n = 0
+    for name in work.names:
+      per = work.writes.get(n) ?: []
+      now n = n.add(1, saturate)
+      // `suffix[j]` is what the last `j + 1` statements write of `name`.
+      mut suffix: List<List<str>> = []
+      let acc: List<str> = []
+      let j = per.length()
+      while j > 0:
+        now j = j.sub(1, saturate)
+        mut grown = acc
+        for field in resolvedWrites(
+          program
+          writes,
+          per.get(j) ?: RootWrites(fields: ["*"], passes: [])
+        ):
+          if not grown.contains(field): now grown.push(field)
+        now acc = grown
+        now suffix.push(acc)
+      now after[name] = suffix
+    for c in work.candidates:
+      suffix = after.get(c.name) ?: []
+      // The statements after `c`'s, `c.at + 1` on: `suffix` holds them last
+      // first, so the last `size - c.at - 1` of them.
+      later_count = work.size.sub(c.at, saturate).sub(1, saturate)
+      let later: List<str> = []
+      if later_count > 0: now later = suffix.get(later_count.sub(1, saturate)) ?: ["*"]
+      planted = plant_writes
+      if (
+        not planted
+        and (writesField(later, c.top) or (c.element and c.top == "" and later.length() > 0))
+      ):
+        if c.element:
+          now element_written = element_written.add(1, saturate)
+        else:
+          now written = written.add(1, saturate)
+        continue
+      now decls[c.kid] = true
+      if c.chained: now chained[c.kid] = true
+      func = program.funcs.get(c.func) ?: continue
+      mut list = by_func.get(c.func) ?: []
+      now list.push(c.kid.sub(func.node, saturate))
+      now by_func[c.func] = list
+      if c.element:
+        now element_borrowed = element_borrowed.add(1, saturate)
+        continue
+      now borrowed = borrowed.add(1, saturate)
+      now borrowed_kinds[c.kind] = (borrowed_kinds.get(c.kind) ?: 0).add(1, saturate)
+      now borrowed_by[c.func] = (borrowed_by.get(c.func) ?: 0).add(1, saturate)
+  mut offsets = Map<int, List<int>>()
+  for f in by_func.keys():
+    now offsets[f] = (by_func.get(f) ?: []).sorted()
+  mut hot_lines: List<str> = []
+  hot = hotHelpers()
+  let index = 0
+  for func in program.funcs:
+    if hot.contains(func.name):
+      now hot_lines.push(
+        f'${func.name} ${found.counted_by.get(index) ?: 0}/${borrowed_by.get(index) ?: 0}'
+      )
+    now index = index.add(1, saturate)
+  report = BorrowReport(
+    sites: found.sites
+    counted: found.counted
+    borrowed: borrowed
+    root_refused: found.root_refused
+    written: written
+    kinds: found.kinds
+    borrowed_kinds: borrowed_kinds
+    hot: hot_lines
+    blocks: blocks.length()
+    demanded: own.length()
+    steps: steps
+    element_sites: found.element_sites
+    element_counted: found.element_counted
+    element_borrowed: element_borrowed
+    element_refused: found.element_refused
+    element_written: element_written
+    root_plain: found.root_plain
+    element_plain: found.element_plain
+  )
+  now steps.push((clock?.monoMs() ?: 0).sub(t, saturate))
+  BorrowFields(
+    decls: decls
+    offsets: offsets
+    writes: writes
+    report: BorrowReport(...report, steps: steps)
+    chained: chained
+  )
+
+// The binding node that field path `id` reads down to, or null where a
+// step is not a plain field read.
+fn fieldRoot(nodes: List<Node>, id: int) -> int | null:
+  let at = id
+  let steps = 0
+  while steps < nodes.length():
+    node = nodes.get(at) ?: return null
+    if node.kind == "name": return at
+    if node.kind != "field": return null
+    now at = node.kids.get(0) ?: -1
+    now steps = steps.add(1, saturate)
+  null
+
+// Whether a value of type `ty` is of a kind item 4 borrows, holds no
+// family and no `mut` field (lower_moves.lsc, `borrowsBinding`).
+fn borrowableKind(facts: TypeFacts, ty: int) -> bool:
+  kinds = ["adt", "union", "tuple", "String", "Bytes", "List"]
+  if not kinds.contains(kindOf(facts, ty)) or holdsFamily(facts, ty): return false
+  not holdsMutField(facts, ty, [])
+
+// The report's lines, as `printBorrowReport` prints them where
+// `LSC_BORROW_FIELDS_REPORT` is set (build.lsc).
+fn borrowReportLines(report: BorrowReport) -> List<str>:
+  mut lines = [
+    f'lsc borrow-fields: ${report.sites} sites, ${report.counted} counted, ${report.borrowed} borrowed, ${report.root_refused} refused by root (${report.root_plain} a plain local), ${report.written} written in scope'
+  ]
+  mut kinds: List<str> = []
+  for kind in report.kinds.keys().sorted():
+    now kinds.push(
+      f'${kind} ${report.kinds.get(kind) ?: 0}/${report.borrowed_kinds.get(kind) ?: 0}'
+    )
+  now lines.push(f'lsc borrow-fields kinds (counted/borrowed): ${kinds.join(", ")}')
+  now lines.push(f'lsc borrow-fields hot (counted/borrowed): ${report.hot.sorted().join(", ")}')
+  now lines.push(
+    f'lsc borrow-fields elements: ${report.element_sites} sites, ${report.element_counted} counted, ${report.element_borrowed} borrowed, ${report.element_refused} refused by root (${report.element_plain} a plain local), ${report.element_written} written in scope'
+  )
+  lines
+
+// Whether `decl` `id`, whose value `value_id` is of type `value_ty` and
+// whose binding is of type `ty`, borrows its field's place (the file's
+// header): `LSC_BORROW_FIELDS` is `on`, the analysis chose it, and the
+// lowering's own checks hold, as item 4's do (lower_moves.lsc,
+// `borrowsBinding`): a statement of the function's own body, outside a
+// generator, a region, a service and a kernel, of the field's own type
+// all the way down (`pathRoot`: no narrowing), with no parameter the
+// function owns at its root (items 1 and 5 take such a parameter's
+// fields) and no field taken out (stop_takes.lsc).
+fn borrowsField(
+  l: Lowering
+  facts: TypeFacts
+  id: int
+  value_id: int
+  ty: int
+  value_ty: int
+) -> bool:
+  l.budgets.borrow_fields == "on" and borrowable(l, facts, id, value_id, ty, value_ty)
+
+// Under `LSC_BORROW_FIELDS=check`: whether `decl` `id` is one `on` would
+// borrow, which is copied as before and checked as it is released.
+fn checksField(
+  l: Lowering
+  facts: TypeFacts
+  id: int
+  value_id: int
+  ty: int
+  value_ty: int
+) -> bool:
+  l.budgets.borrow_fields == "check" and borrowable(l, facts, id, value_id, ty, value_ty)
+
+// `borrowsField`'s checks, whatever the mode.
+fn borrowable(
+  l: Lowering
+  facts: TypeFacts
+  id: int
+  value_id: int
+  ty: int
+  value_ty: int
+) -> bool:
+  if not l.borrow_fields.decls.has(id): return false
+  if not frees(l) or l.stmt != id or ty != value_ty: return false
+  if l.gen is GenState or l.region != 0: return false
+  if l.body < 0 or (l.bodies.get(l.func) ?: -1) != l.body: return false
+  if facts.services.has(l.func) or facts.kernels.has(l.func): return false
+  if l.taken_out.length() > 0 or l.given.has(value_id): return false
+  root = pathRoot(l, facts, value_id) ?: return false
+  if root == value_id or l.given.has(root) or not l.checked.slots.has(root): return false
+  // Read as its own type: a narrowed root lies inside its union's place.
+  if (facts.types.get(root) ?: -1) != (facts.declared.get(root) ?: -2):
+    return false
+  slot = l.slotOf(root)
+  takes = l.takes.get(l.func) ?: return false
+  if slot < takes.length():
+    owns = l.owns.get(l.func) ?: []
+    if owns.get(slot) ?: false: return false
+  true
+
+// Whether `decl` `id`, whose value `value_id` is `r.get(i) ?: fallback`,
+// borrows its element where the list's buffer holds it (the file's
+// header, element locals): `LSC_BORROW_ELEMENTS` is `on`, the analysis
+// chose it, and the lowering's own checks hold (`elementBorrowableAt`).
+fn borrowsElement(
+  l: Lowering
+  facts: TypeFacts
+  id: int
+  value_id: int
+  ty: int
+  value_ty: int
+) -> bool:
+  (
+    l.budgets.borrow_elements == "on"
+    and (l.budgets.borrow_chained == "on" or not l.borrow_fields.chained.has(id))
+    and elementBorrowableAt(l, facts, id, value_id, ty, value_ty)
+  )
+
+// Under `LSC_BORROW_ELEMENTS=check`: whether `decl` `id` is an element local
+// `on` would borrow, which is copied as before and checked as it is
+// released.
+fn checksElement(
+  l: Lowering
+  facts: TypeFacts
+  id: int
+  value_id: int
+  ty: int
+  value_ty: int
+) -> bool:
+  checking = (
+    l.budgets.borrow_elements == "check"
+    or (
+      l.budgets.borrow_elements == "on"
+      and l.budgets.borrow_chained == "check"
+      and l.borrow_fields.chained.has(id)
+    )
+  )
+  checking and elementBorrowableAt(l, facts, id, value_id, ty, value_ty)
+
+// `borrowsElement`'s checks, whatever the mode: `borrowable`'s, with the
+// list's path for the field read, and the `?:` one `listGetOr` lowers whole
+// (`getOrFits`), of a list (not a String's characters or code points,
+// which `listGetOr` makes anew).
+fn elementBorrowableAt(
+  l: Lowering
+  facts: TypeFacts
+  id: int
+  value_id: int
+  ty: int
+  value_ty: int
+) -> bool:
+  if not l.borrow_fields.decls.has(id): return false
+  if not frees(l) or l.stmt != id or ty != value_ty: return false
+  if l.gen is GenState or l.region != 0: return false
+  if l.body < 0 or (l.bodies.get(l.func) ?: -1) != l.body: return false
+  if facts.services.has(l.func) or facts.kernels.has(l.func): return false
+  if l.taken_out.length() > 0 or l.given.has(value_id): return false
+  get = elementGet(l.nodes, value_id) ?: return false
+  get_id = (l.nodes.get(value_id) ?: noNode()).kids.get(0) ?: return false
+  if not getOrFits(l, facts, value_id, get_id): return false
+  receiver = get.kids.get(0) ?: return false
+  if codePointsText(l, facts, receiver) != null or charsText(l, facts, receiver) != null:
+    return false
+  if l.given.has(receiver) or l.given.has(get_id): return false
+  if assigns(l, get.kids.get(1) ?: -1): return false
+  if not elementBorrowable(facts, ty): return false
+  root = pathRoot(l, facts, receiver) ?: return false
+  if l.given.has(root) or not l.checked.slots.has(root): return false
+  if (facts.types.get(root) ?: -1) != (facts.declared.get(root) ?: -2): return false
+  slot = l.slotOf(root)
+  takes = l.takes.get(l.func) ?: return false
+  if slot < takes.length():
+    owns = l.owns.get(l.func) ?: []
+    if owns.get(slot) ?: false: return false
+  true
+
+// The `decl`s of function `index` that borrow their field's place, by
+// their offsets from the function's node, for its run's local digest
+// (lower_cache.lsc, `localDigest`): an edit elsewhere that changes a
+// callee's write summary changes them, and so the run's key.
+fn borrowedDecls(l: Lowering, program: Program, index: int) -> List<int>:
+  l.borrow_fields.offsets.get(index) ?: []
+
+// Marks the binding just held in `slot` as a copy of field read
+// `value_id` to check as it is released (`checkField`); for an element
+// local, `element_at` is the frame word that holds the element's address
+// (`checkElement`), else -1.
+fn markChecked(mut l: Lowering, slot: int, value_id: int, element_at: int = -1):
+  mut held = l.held
+  now l.held = []
+  let i = held.length()
+  while i > 0:
+    now i = i.sub(1, saturate)
+    h = held.get(i) ?: break
+    if h.slot == slot and i < held.length():
+      now held[i] = HeldSlot(...h, field: value_id, element_at: element_at)
+      break
+  now l.held = held
+
+// Under `LSC_BORROW_FIELDS=check`, before held binding `h`, a copy of
+// field read `h.field`, is released: where any word of the field's place
+// differs from the copy's, the program stops with a line that says so.
+// The copy took counts of its own, so a write under the field copied
+// first, and a replaced or changed field shows as a word that moved.
+fn checkField(mut l: Lowering, facts: TypeFacts, h: HeldSlot):
+  if h.element_at >= 0:
+    checkElement(mut l, facts, h)
+    return
+  mark = l.values
+  place = borrowedPlace(mut l, facts, h.field) ?: return
+  words = sizeOf(facts, h.ty) / 8
+  let differs = -1
+  let w = 0
+  while w < words:
+    a = now l.value()
+    b = now l.value()
+    now l.add(codegen.Load(dst: a, addr: h.slot, offset: w * 8, width: 8, signed: false))
+    now l.add(codegen.Load(dst: b, addr: place, offset: w * 8, width: 8, signed: false))
+    ne = compared(mut l, "!=", a, b)
+    if differs < 0:
+      now differs = ne
+    else:
+      now l.add(codegen.Arith(dst: differs, op: "|", a: differs, b: ne))
+    now w = w.add(1, saturate)
+  if differs >= 0:
+    let name = "?"
+    for each in l.functions.keys():
+      if (l.functions.get(each) ?: -1) == l.func: now name = each
+    line = (l.nodes.get(h.field) ?: noNode()).line
+    stopWithLine(
+      mut l
+      differs
+      f'a field changed under its borrowed local in `${name}`, line ${line} (LSC_BORROW_FIELDS=check)'
+    )
+  now l.release(mark)
+
+// Under `LSC_BORROW_ELEMENTS=check`, before held binding `h`, a copy of the
+// element that `r.get(i) ?: fallback` read where the list held it, is
+// released: the frame words at `h.element_at` (in words, from the frame's
+// start; never a generator's) hold the element's address, 0 where the
+// fallback was taken, the list's buffer and the element's index at the
+// hit. A list that holds another buffer now, or no longer that index,
+// stops the program; else where any word there differs from the
+// copy's, the program stops with a line that says so.
+fn checkElement(mut l: Lowering, facts: TypeFacts, h: HeldSlot):
+  mark = l.values
+  get = (l.nodes.get(h.field) ?: noNode()).kids.get(0) ?: -1
+  receiver = (l.nodes.get(get) ?: noNode()).kids.get(0) ?: -1
+  list_ty = facts.types.get(receiver) ?: tyNever()
+  list = borrowedPlace(mut l, facts, receiver) ?: return
+  word = now l.value()
+  now l.add(codegen.FrameAddr(dst: word, at: h.element_at, words: 3, zeroed: false))
+  place = now l.value()
+  now l.add(codegen.Load(dst: place, addr: word, offset: 0, width: 8, signed: false))
+  skip = now l.fresh()
+  absent = compared(mut l, "==", place, lit(0))
+  now l.add(codegen.Branch(cond: absent, label: skip, when: true))
+  let name = "?"
+  for each in l.functions.keys():
+    if (l.functions.get(each) ?: -1) == l.func: now name = each
+  // The message names the function and the line, never a node id: a
+  // kept function's lowered ops are reused where its nodes moved (past a
+  // 2048-node slot), so a node id in the text would make a cached build's
+  // bytes differ from a fresh one's (tests/compiler_lsc2_link_cache.rs,
+  // "past 2048 nodes", under CI's `LSC_BORROW_CHAINED=check`).
+  line = (l.nodes.get(h.field) ?: noNode()).line
+  // The list's buffer now, read again from its root path, as `checkField`
+  // reads its field's place (`borrowedPlace`): a list that grew, or was
+  // replaced or released, holds another buffer (or none), and the saved
+  // address points into a freed one, which no word compare may read.
+  now_buffer = seqBufferOf(mut l, facts, list_ty, list)
+  saved = now l.value()
+  now l.add(codegen.Load(dst: saved, addr: word, offset: 8, width: 8, signed: false))
+  moved = compared(mut l, "!=", now_buffer, saved)
+  stopWithLine(
+    mut l
+    moved
+    f'an element changed under its borrowed local in `${name}`, line ${line}: its list holds another buffer (LSC_BORROW_ELEMENTS=check)'
+  )
+  // The same buffer may hold fewer elements now: a pop or a remove from
+  // its end leaves the element's words in place and moves its references
+  // out, so the element must still lie below the list's length.
+  length = seqLengthOf(mut l, facts, list_ty, list)
+  index = now l.value()
+  now l.add(codegen.Load(dst: index, addr: word, offset: 16, width: 8, signed: false))
+  gone = compared(mut l, ">=u", index, length)
+  stopWithLine(
+    mut l
+    gone
+    f'an element changed under its borrowed local in `${name}`, line ${line}: its list no longer holds the element (LSC_BORROW_ELEMENTS=check)'
+  )
+  words = sizeOf(facts, h.ty) / 8
+  let differs = -1
+  let w = 0
+  while w < words:
+    a = now l.value()
+    b = now l.value()
+    now l.add(codegen.Load(dst: a, addr: h.slot, offset: w * 8, width: 8, signed: false))
+    now l.add(codegen.Load(dst: b, addr: place, offset: w * 8, width: 8, signed: false))
+    ne = compared(mut l, "!=", a, b)
+    if differs < 0:
+      now differs = ne
+    else:
+      now l.add(codegen.Arith(dst: differs, op: "|", a: differs, b: ne))
+    now w = w.add(1, saturate)
+  if differs >= 0:
+    stopWithLine(
+      mut l
+      differs
+      f'an element changed under its borrowed local in `${name}`, line ${line} (LSC_BORROW_ELEMENTS=check)'
+    )
+  now l.add(codegen.Place(label: skip))
+  now l.release(mark)
+
+// The address of the place that field read `id`, a chain of plain field
+// reads down to a binding (`pathRoot`), reads: the binding's place, then
+// each field's offset in its struct's layout.
+fn borrowedPlace(mut l: Lowering, facts: TypeFacts, id: int) -> codegen.Operand | null:
+  mut steps: List<int> = []
+  let at = id
+  while (l.nodes.get(at) ?: noNode()).kind == "field":
+    now steps.push(at)
+    now at = (l.nodes.get(at) ?: noNode()).kids.get(0) ?: -1
+  if (l.nodes.get(at) ?: noNode()).kind != "name": return null
+  let addr: codegen.Operand = l.slotOf(at)
+  let i = steps.length()
+  while i > 0:
+    now i = i.sub(1, saturate)
+    step = l.nodes.get(steps.get(i) ?: -1) ?: return null
+    base_ty = facts.types.get(step.kids.get(0) ?: -1) ?: return null
+    shape = facts.shapes.get(base_ty) ?: return null
+    let index = 0
+    let found = -1
+    for name in shape.names:
+      if name == step.text: now found = index
+      now index = index.add(1, saturate)
+    offset = shape.offsets.get(found) ?: return null
+    now addr = offsetOf(mut l, addr, offset)
+  addr
+
+// `LSC_BORROW_FIELDS_REPORT=1`: the program's criterion 1 counts
+// (`borrowReportLines`) on standard error, as `LSC_ALLOC_REPORT` prints its
+// report (alloc_report.lsc). Nothing, and no walk, where it is unset.
+fn printBorrowReport[env, log, clock, task](program: Program, bindings: Bindings):
+  raw = env.getRaw("LSC_BORROW_FIELDS_REPORT") ?: return
+  if raw.textLossy() == "": return
+  started = clock.monoMs()
+  // The lowering's parents pass, which a build makes anyway, then the
+  // analysis.
+  scan = parentsScanOf(program.nodes)
+  scanned = clock.monoMs()
+  fields <= borrowFieldsOf(
+    program
+    bindings.facts
+    bindings.checked
+    bindings.returns
+    scan
+    true
+    true
+    false,
+    borrowElementsWanted() != "off" and borrowChainedWanted() != "off"
+  )
+  took = clock.monoMs().sub(started, saturate)
+  for line in borrowReportLines(fields.report):
+    _ <= log.err(line)
+  s = fields.report.steps
+  _ <= log.err(
+    f'lsc borrow-fields steps (ms): the parents pass ${scanned.sub(started, saturate)} (the lowering makes it anyway), candidates ${s.get(0) ?: -1}, block writes ${s.get(1) ?: -1}, summaries walked ${s.get(2) ?: -1}, joined ${s.get(3) ?: -1}, borrows ${s.get(4) ?: -1}'
+  )
+  _ <= log.err(
+    f'lsc borrow-fields analysis: ${took} ms (${fields.report.blocks} blocks with candidates, ${fields.report.demanded} functions walked for summaries; ${program.funcs.length()} functions, ${program.nodes.length()} nodes, ${borrow_chunks} tasks)'
+  )

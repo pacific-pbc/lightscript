@@ -1,0 +1,2586 @@
+// The check cache's codec (check_cache.lsc): the values the checker's body loop writes, as bytes, and
+// back. An entry holds them exactly, as `csPut*` writes them with
+// `CsCtx.relative` false; a key's digests hold them as `relative` writes
+// them, where a node id is written as where it sits (`csPutNode`) and a
+// line or a column not at all, so that an edit that moves another
+// module's ids or lines, or a declaration's below the edit, leaves the
+// digest as it was. An int, a bool and Bytes are units_cache.lsc's
+// (`putInt`, `takeInt`): a String is its UTF-8 bytes, a list its length
+// and its items, a Map its length and its pairs, in its order.
+
+// How `csPut*` writes: `relative` for a digest, else exactly.
+struct CsCtx:
+  relative: bool
+  layout: CheckLayout
+  // This build's regions of node ids (`nodeRegionsOf`) where the check
+  // cache relocates kept entries (`LSC_CHECK_RELOCATE` on): each entry
+  // records their digest (`regions_digest`), the set itself a cache entry
+  // of its own (check_cache.lsc, `checkRegionsSetKey`), and a read places
+  // its ids where this build has the same regions (`nodeMovesOf`). Empty, every id is read as it is.
+  regions: NodeRegions = noNodeRegions()
+  // The digest of `regions` (`csRegionsDigest`), which an entry holds in
+  // place of the regions themselves (empty where `regions` is), and how
+  // ids move from each other set an entry this build read names
+  // (check_cache.lsc, `checkRegionsHeld`), by its digest's hex: worked
+  // out once a build, not once an entry (a profile showed the regions were
+  // about 55 KB of every entry, read, parsed and moved once each).
+  regions_digest: Bytes = Bytes.withCapacity(0)
+  // Whether a replay defers its largest tables to the barrier
+  // (check_cache.lsc, `csTakeDelta`, `csApplyDeferred`).
+  defer_big: bool = false
+  moves_by: Map<str, NodeMoves> = Map<str, NodeMoves>()
+
+// A linked program's modules, for `csPutNode`: each module's first node
+// id (`Program.module_bases`), the end of the last module's slot
+// (`Program.linked_nodes`), and each module's top-level items, their node
+// ids ascending, with their kinds and names. `starts`: for each module,
+// where each item's nodes start, the first node after the item before it
+// (or the module's first) that is not a file slot's padding (`noNode`,
+// kind `none`; parser.lsc, `closeFile`), and one more for what follows the
+// last item; so a node of the first item of a file is written by its
+// offset from its file's first node, which a file before it grown past
+// its file slot moves not (the layout's node count).
+struct CheckLayout:
+  bases: List<int>
+  end: int
+  items: List<List<int>>
+  names: List<List<str>>
+  starts: List<List<int>> = []
+  // Each module's name prefix (`Program.module_prefixes`), only under
+  // `LSC_CHECK_RELOCATE` in the check cache: a relative node id then
+  // names its module by prefix, not by index (`csPutNode`), so a module
+  // added or removed before it moves nothing.
+  prefixes: List<str> = []
+  // Each module's files' first node ids, the base first, where its files
+  // have slots of their own (check_cache.lsc, `checkFileRegions`), only
+  // under `LSC_CHECK_RELOCATE` in the check cache: a closure's and a
+  // field's expression id counts from its file's first node id
+  // (parse_parts.lsc, `partNode`), so a relative digest writes it from
+  // there (`csExprBase`), and a file before it that outgrows its slot
+  // moves none.
+  files: List<List<int>> = []
+
+// The id a node `id`'s expression ids count from, from its module's first
+// node: its file's first node id where `l` knows its module's files
+// (`CheckLayout.files`), else 0.
+fn csExprBase(l: CheckLayout, id: int) -> int:
+  if l.files.length() == 0 or id < 0 or id >= l.end: return 0
+  k = csModuleAt(l.bases, id)
+  at = l.files.get(k) ?: []
+  if at.length() < 2: return 0
+  base = l.bases.get(k) ?: 0
+  f = csFirstAtLeast(at, id.add(1, saturate)).sub(1, saturate)
+  (at.get(f) ?: base).sub(base, saturate)
+
+fn noCheckLayout() -> CheckLayout:
+  CheckLayout(bases: [], end: 0, items: [], names: [])
+
+fn exactCs() -> CsCtx:
+  CsCtx(relative: false, layout: noCheckLayout())
+
+// The layout of `program`'s modules.
+fn checkLayoutOf(program: Program) -> CheckLayout:
+  bases = program.module_bases
+  // Each item's module, then each module's items: `program.items` are in
+  // module order and then source order, and a module's ids grow with its
+  // source; an out-of-order module is sorted.
+  mut modules: List<int> = []
+  for id in program.items:
+    now modules.push(if id >= 0 and id < program.linked_nodes: csModuleAt(bases, id) else: -1)
+  mut items: List<List<int>> = []
+  mut names: List<List<str>> = []
+  let k = 0
+  while k < bases.length():
+    mut ids: List<int> = []
+    mut texts: List<str> = []
+    // An item's name is its kind, its name and how many items of the
+    // module before it have both, so no two items share one.
+    mut seen = Map<str, int>()
+    let i = 0
+    for id in program.items:
+      if (modules.get(i) ?: -1) == k:
+        n = program.nodes.get(id) ?: noNode()
+        name = n.kind + " " + n.text
+        count = seen.get(name) ?: 0
+        now seen[name] = count.add(1, saturate)
+        now ids.push(id)
+        now texts.push(f'${name} ${count}')
+      now i = i.add(1, saturate)
+    if csAscending(ids):
+      now items.push(ids)
+      now names.push(texts)
+    else:
+      (sorted_ids, sorted_names) = csSortItems(ids, texts)
+      now items.push(sorted_ids)
+      now names.push(sorted_names)
+    now k = k.add(1, saturate)
+  mut starts: List<List<int>> = []
+  let m = 0
+  for ids in items:
+    let from = bases.get(m) ?: 0
+    mut module_starts: List<int> = []
+    for id in ids.concat([moduleEndOf(bases, m, program.linked_nodes)]):
+      let at = from
+      while at < id and (program.nodes.get(at) ?: noNode()).kind == "none":
+        now at = at.add(1, saturate)
+      now module_starts.push(at)
+      now from = id.add(1, saturate)
+    now starts.push(module_starts)
+    now m = m.add(1, saturate)
+  CheckLayout(bases: bases, end: program.linked_nodes, items: items, names: names, starts: starts)
+
+// The end of module `k`'s slot: the next module's first node, or `end`.
+fn moduleEndOf(bases: List<int>, k: int, end: int) -> int:
+  bases.get(k.add(1, saturate)) ?: end
+
+fn csAscending(ids: List<int>) -> bool:
+  let last = -1
+  for id in ids:
+    if id < last: return false
+    now last = id
+  true
+
+// `ids` sorted, each with its name, for a module whose items are out of
+// order; equal ids keep their order in `ids`. It sorts their places
+// once: the insertion sort it replaced rebuilt both lists for every item,
+// quadratic in a module's items, which was nearly all of the 0.76 s
+// "layout" in the check cache's log of a large tool's build.
+fn csSortItems(ids: List<int>, names: List<str>) -> (List<int>, List<str>):
+  mut places: List<int> = []
+  let i = 0
+  while i < ids.length():
+    now places.push(i)
+    now i = i.add(1, saturate)
+  order = places.sortedWith((a, b) => csItemOrder(ids, a, b))
+  mut out_ids: List<int> = []
+  mut out_names: List<str> = []
+  for at in order:
+    now out_ids.push(ids.get(at) ?: 0)
+    now out_names.push(names.get(at) ?: "")
+  (out_ids, out_names)
+
+// Places `a` and `b` of `ids` by their ids, then by place.
+fn csItemOrder(ids: List<int>, a: int, b: int) -> int:
+  x = ids.get(a) ?: 0
+  y = ids.get(b) ?: 0
+  if x < y: return -1
+  if x > y: return 1
+  if a < b: return -1
+  if a > b: return 1
+  0
+
+// The module whose slot holds node `id`: the last whose first id is at
+// most `id`, or -1 before every module.
+fn csModuleAt(bases: List<int>, id: int) -> int:
+  let lo = 0
+  let hi = bases.length()
+  while lo < hi:
+    mid = lo.add(hi, saturate) / 2
+    if (bases.get(mid) ?: 0) <= id: now lo = mid.add(1, saturate) else: now hi = mid
+  lo.sub(1, saturate)
+
+// The first of `ids`, ascending, that is at least `id`, or `ids.length()`.
+fn csFirstAtLeast(ids: List<int>, id: int) -> int:
+  let lo = 0
+  let hi = ids.length()
+  while lo < hi:
+    mid = lo.add(hi, saturate) / 2
+    if (ids.get(mid) ?: 0) < id: now lo = mid.add(1, saturate) else: now hi = mid
+  lo
+
+fn csText(mut out: Bytes, text: str):
+  putBytes(mut out, text.bytes())
+
+// Node id `id`: exactly, its number; relative, where it sits. A node past
+// every module's slot by how far past the last slot it is; a module's by
+// the module's place, the top-level item at or after it (`kind name`) and
+// how far it is past the item before that one, so an edit moves only the
+// ids of its own item and of what follows it in its module, and those
+// keep their offsets. A negative id, which names no node, as it is.
+fn csPutNode(mut out: Bytes, c: CsCtx, id: int):
+  if not c.relative or id < 0:
+    putInt(mut out, id)
+    return
+  l = c.layout
+  if id >= l.end or l.bases.length() == 0:
+    now out.push(uint8(1))
+    putInt(mut out, id.sub(l.end, saturate))
+    return
+  k = csModuleAt(l.bases, id)
+  ids = l.items.get(k) ?: []
+  i = csFirstAtLeast(ids, id)
+  let from = l.bases.get(k) ?: 0
+  if i > 0: now from = (ids.get(i.sub(1, saturate)) ?: from).add(1, saturate)
+  // Past a file slot's padding before it (`CheckLayout.starts`).
+  if start := (l.starts.get(k) ?: []).get(i):
+    if start <= id: now from = from.max(start)
+  now out.push(uint8(2))
+  if l.prefixes.length() > 0: csText(mut out, l.prefixes.get(k) ?: "") else: putInt(mut out, k)
+  csText(mut out, (l.names.get(k) ?: []).get(i) ?: "")
+  putInt(mut out, id.sub(from, saturate))
+
+fn csPutNodes(mut out: Bytes, c: CsCtx, ids: List<int>):
+  putInt(mut out, ids.length())
+  for id in ids:
+    csPutNode(mut out, c, id)
+
+// A line or a column: exactly, as it is; relative, not at all.
+fn csPutLine(mut out: Bytes, c: CsCtx, line: int):
+  if not c.relative: putInt(mut out, line)
+
+// A name, as a binding's, a closure's parameter's or a node's text:
+// exactly, as it is; relative, a name lsc2 makes from a place, as
+// `$it12_5` (`placeNameStem`), by its stem alone, since its digits are a
+// line and a column, which a relative digest writes not at all. Without
+// this, a comment above an accessor moved its module's cross digest, and
+// every module checked after it missed.
+// The same bytes as `csText` for any other name.
+fn csName(mut out: Bytes, c: CsCtx, name: str):
+  if c.relative:
+    if stem := placeNameStem(name):
+      csText(mut out, stem)
+      return
+  csText(mut out, name)
+
+// A list of names, each as `csName` writes it, as `csPutTexts` writes a
+// list.
+fn csNames(mut out: Bytes, c: CsCtx, names: List<str>):
+  putInt(mut out, names.length())
+  for name in names:
+    csName(mut out, c, name)
+
+fn csPutInts(mut out: Bytes, items: List<int>):
+  putInt(mut out, items.length())
+  for n in items:
+    putInt(mut out, n)
+
+fn csPutTexts(mut out: Bytes, items: List<str>):
+  putInt(mut out, items.length())
+  for text in items:
+    csText(mut out, text)
+
+fn csPutBools(mut out: Bytes, items: List<bool>):
+  putInt(mut out, items.length())
+  for b in items:
+    putBool(mut out, b)
+
+fn csPutU128(mut out: Bytes, n: uint128):
+  putInt(mut out, n.to(uint64, wrap).to(int, wrap))
+  putInt(mut out, n.shiftRight(64).to(uint64, wrap).to(int, wrap))
+
+fn csPutBound(mut out: Bytes, b: Bound):
+  putBool(mut out, b.negative)
+  csPutU128(mut out, b.magnitude)
+  putBool(mut out, b.infinite)
+
+fn csPutRange(mut out: Bytes, r: RangeSet):
+  putInt(mut out, r.pieces.length())
+  for p in r.pieces:
+    csPutBound(mut out, p.lo)
+    csPutBound(mut out, p.hi)
+
+// A declared type: exactly, as it is; relative, its text as `csTypeText`
+// writes it, a closure variable in it (a closure type's parameter's)
+// where its literal sits, so a statement above a closure in its module
+// moves no other declaration's. The same bytes as before for an exact codec.
+fn csPutDeclared(mut out: Bytes, c: CsCtx, d: Declared):
+  csPutType(mut out, d.ty)
+  csPutRange(mut out, d.range)
+  csTypeText(mut out, c, d.text)
+
+fn csPutDeclareds(mut out: Bytes, c: CsCtx, items: List<Declared>):
+  putInt(mut out, items.length())
+  for d in items:
+    csPutDeclared(mut out, c, d)
+
+fn csPutDiagnostic(mut out: Bytes, c: CsCtx, d: Diagnostic):
+  csPutLine(mut out, c, d.line)
+  csPutLine(mut out, c, d.col)
+  csText(mut out, d.message)
+  putInt(mut out, d.also.length())
+  for e in d.also:
+    csPutDiagnostic(mut out, c, e)
+
+fn csPutDiagnostics(mut out: Bytes, c: CsCtx, items: List<Diagnostic>, from: int):
+  putInt(mut out, items.length().sub(from, saturate))
+  let i = from
+  while i < items.length():
+    d = items.get(i) ?: break
+    csPutDiagnostic(mut out, c, d)
+    now i = i.add(1, saturate)
+
+// A local's id, as the codec writes it: exactly, as it is; relative, its
+// function where it sits and its count there. A function's locals count
+// from its node id's `localBase` (typer_functions.lsc), so a statement
+// that moves a later function's node id moved every local id of it,
+// which closure definitions and flows hold. An id below `local_span` is no such
+// local and goes as it is.
+fn csPutLocal(mut out: Bytes, c: CsCtx, id: int):
+  if not c.relative:
+    putInt(mut out, id)
+    return
+  if id < local_span:
+    now out.push(uint8(0))
+    putInt(mut out, id)
+    return
+  fid = (id / local_span).sub(1, saturate)
+  now out.push(uint8(1))
+  csPutNode(mut out, c, fid)
+  putInt(mut out, id.sub(localBase(fid), saturate))
+
+// A list of locals, each as `csPutLocal` writes it.
+fn csPutLocals(mut out: Bytes, c: CsCtx, ids: List<int>):
+  putInt(mut out, ids.length())
+  for id in ids:
+    csPutLocal(mut out, c, id)
+
+fn csPutBinding(mut out: Bytes, c: CsCtx, b: Binding):
+  csName(mut out, c, b.name)
+  csPutLocal(mut out, c, b.id)
+  csPutType(mut out, b.ty)
+  putBool(mut out, b.mutable)
+  putBool(mut out, b.mut_value)
+  csText(mut out, b.declared_text)
+  putInt(mut out, b.depth)
+  csPutNode(mut out, c, b.node)
+
+fn csPutBindings(mut out: Bytes, c: CsCtx, items: List<Binding>):
+  putInt(mut out, items.length())
+  for b in items:
+    csPutBinding(mut out, c, b)
+
+fn csPutIndexFact(mut out: Bytes, c: CsCtx, f: IndexFact):
+  csPutLocal(mut out, c, f.list)
+  csPutLocal(mut out, c, f.local)
+  csPutBound(mut out, f.constant)
+  putBool(mut out, f.inclusive)
+
+// A flow, its locals each as `csPutLocal` writes it.
+fn csPutFlow(mut out: Bytes, c: CsCtx, f: Flow):
+  putBool(mut out, f.live)
+  putInt(mut out, f.ranges.length())
+  for k, v in f.ranges:
+    csPutLocal(mut out, c, k)
+    csPutRange(mut out, v)
+  putInt(mut out, f.narrowed.length())
+  for k, v in f.narrowed:
+    csPutLocal(mut out, c, k)
+    csPutType(mut out, v)
+  csPutLocals(mut out, c, f.locals)
+  csPutLocals(mut out, c, f.consumed)
+  csPutLocals(mut out, c, f.waited)
+  putInt(mut out, f.task_owners.length())
+  for k, v in f.task_owners:
+    csPutLocal(mut out, c, k)
+    csPutLocals(mut out, c, v)
+  putInt(mut out, f.bounds.length())
+  for b in f.bounds:
+    csPutIndexFact(mut out, c, b)
+  putInt(mut out, f.ended.length())
+  for e in f.ended:
+    csPutIndexFact(mut out, c, e.fact)
+    csPutLocal(mut out, c, e.changed)
+    csPutLine(mut out, c, e.at_line)
+    csPutLine(mut out, c, e.at_col)
+    csPutLine(mut out, c, e.line)
+  putInt(mut out, f.lengths.length())
+  for k, v in f.lengths:
+    csPutLocal(mut out, c, k)
+    csPutLocal(mut out, c, v)
+  csPutLocals(mut out, c, f.detached)
+  putInt(mut out, f.fields.length())
+  for fact in f.fields:
+    csPutLocal(mut out, c, fact.root)
+    csText(mut out, fact.path)
+    csPutRange(mut out, fact.range)
+  putInt(mut out, f.relations.length())
+  for r in f.relations:
+    csPutLocal(mut out, c, r.less)
+    csPutLocal(mut out, c, r.more)
+    putBool(mut out, r.strict)
+  csPutLocals(mut out, c, f.handled)
+  csPutTexts(mut out, f.held)
+
+fn csPutCall(mut out: Bytes, c: CsCtx, call: CallInstance):
+  csText(mut out, call.name)
+  csPutDeclareds(mut out, c, call.args)
+
+fn csPutLocalInfo(mut out: Bytes, c: CsCtx, info: LocalInfo):
+  csText(mut out, info.name)
+  csPutNode(mut out, c, info.node)
+  csPutType(mut out, info.declared)
+
+fn csPutRequirements(mut out: Bytes, c: CsCtx, items: List<KeyRequirement>):
+  putInt(mut out, items.length())
+  for k in items:
+    csPutType(mut out, k.ty)
+    csPutLine(mut out, c, k.line)
+    csPutLine(mut out, c, k.col)
+
+fn csPutClosureDefinition(mut out: Bytes, c: CsCtx, d: ClosureDefinition):
+  csNames(mut out, c, d.params)
+  csPutNode(mut out, c, d.body)
+  csPutBindings(mut out, c, d.bindings)
+  putInt(mut out, d.depth)
+  csPutFlow(mut out, c, d.flow)
+
+fn csPutClosureInfo(mut out: Bytes, c: CsCtx, info: ClosureInfo):
+  csNames(mut out, c, info.params)
+  csPutDeclareds(mut out, c, info.param_types)
+  csPutDeclared(mut out, c, info.result)
+  putInt(mut out, info.captures.length())
+  for capture in info.captures:
+    csName(mut out, c, capture.name)
+    csPutDeclared(mut out, c, capture.declared)
+  putBool(mut out, info.waits)
+
+fn csPutGlobalFirst(mut out: Bytes, c: CsCtx, g: GlobalFirst):
+  csText(mut out, g.used.form)
+  csPutType(mut out, g.used.ty)
+  putInt(mut out, g.used.count)
+  csPutBound(mut out, g.used.initial)
+  putInt(mut out, g.used.align)
+  csPutLine(mut out, c, g.line)
+  csPutLine(mut out, c, g.col)
+
+// The end of the closure variable's name that starts at byte `at` of
+// `bytes` (`closure` then its literal's node id, typer_closures.lsc), or
+// -1 where none does: `closure` and one or more digits, with no word byte
+// before it or after it.
+fn closureVariableEnd(bytes: Bytes, at: int) -> int:
+  if at > 0 and isWord(int(bytes.get(at.sub(1, saturate)) ?: 0)): return -1
+  let i = 0
+  for b in "closure".bytes():
+    if int(bytes.get(at.add(i, saturate)) ?: 0) != int(b): return -1
+    now i = i.add(1, saturate)
+  digits = at.add(i, saturate)
+  let end = digits
+  while end < bytes.length() and isDigit(int(bytes.get(end) ?: 0)):
+    now end = end.add(1, saturate)
+  if end == digits: return -1
+  if end < bytes.length() and isWord(int(bytes.get(end) ?: 0)): return -1
+  end
+
+// A type's name or text, as a digest holds it: exactly, as it is;
+// relative, with each closure variable in it (`closure<id>`, named by its
+// literal's node id, typer_closures.lsc) written by where the literal
+// sits (`csPutNode`), so a statement that moves a literal's id moves only
+// what its own declaration holds. Each stretch of text goes in with its length, each literal
+// after a 1, and a 0 ends it.
+fn csTypeText(mut out: Bytes, c: CsCtx, text: str):
+  if not c.relative or not text.contains("closure"):
+    csText(mut out, text)
+    return
+  bytes = text.bytes()
+  let from = 0
+  let at = 0
+  while at < bytes.length():
+    end = closureVariableEnd(bytes, at)
+    if end < 0:
+      now at = at.add(1, saturate)
+      continue
+    putBytes(mut out, bytes.slice(from, at) ?: Bytes.withCapacity(0))
+    let id = 0
+    let k = at.add(7, saturate)
+    while k < end:
+      now id = id.mul(10, saturate).add(int(bytes.get(k) ?: 48).sub(48, saturate), saturate)
+      now k = k.add(1, saturate)
+    now out.push(uint8(1))
+    csPutNode(mut out, c, id)
+    now at = end
+    now from = end
+  putBytes(mut out, bytes.slice(from, bytes.length()) ?: Bytes.withCapacity(0))
+  now out.push(uint8(0))
+
+fn csPutTypeInfo(mut out: Bytes, c: CsCtx, t: TypeInfo):
+  csText(mut out, t.kind)
+  csTypeText(mut out, c, t.name)
+  putBool(mut out, t.signed)
+  putInt(mut out, t.bits)
+  csPutDeclareds(mut out, c, t.parts)
+  putBool(mut out, t.is_error)
+  csPutNode(mut out, c, t.closure)
+  csTypeText(mut out, c, t.text)
+  putBool(mut out, t.params)
+  csText(mut out, t.unit)
+
+fn csPutFieldInfos(mut out: Bytes, c: CsCtx, items: List<FieldInfo>):
+  putInt(mut out, items.length())
+  for f in items:
+    csText(mut out, f.name)
+    csPutDeclared(mut out, c, f.declared)
+    putBool(mut out, f.mutable)
+
+fn csPutHeldCaps(mut out: Bytes, c: CsCtx, items: List<HeldCaps>, from: int):
+  putInt(mut out, items.length().sub(from, saturate))
+  let i = from
+  while i < items.length():
+    h = items.get(i) ?: break
+    csPutNode(mut out, c, h.fid)
+    csPutTexts(mut out, h.held)
+    csPutBools(mut out, h.used)
+    putInt(mut out, h.via.length())
+    for v in h.via:
+      csPutTexts(mut out, v)
+    now i = i.add(1, saturate)
+
+// A Map's pairs from its `from`th on, in its order: its keys, which are
+// node ids where `nodes` holds, and its values. This writer and its
+// siblings below walk the map to its `from`th pair: a copy of every key
+// and a lookup of each written one cost a cold one-worker check of a large
+// program 1.9% of its instructions.
+fn csPutIntInts(mut out: Bytes, c: CsCtx, m: Map<int, int>, from: int, nodes: bool):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      if nodes: csPutNode(mut out, c, k) else: putInt(mut out, k)
+      putInt(mut out, v)
+    now i = i.add(1, saturate)
+
+fn csPutIntTexts(mut out: Bytes, c: CsCtx, m: Map<int, str>, from: int, nodes: bool):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      if nodes: csPutNode(mut out, c, k) else: putInt(mut out, k)
+      csText(mut out, v)
+    now i = i.add(1, saturate)
+
+fn csPutIntBools(mut out: Bytes, c: CsCtx, m: Map<int, bool>, from: int, nodes: bool):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      if nodes: csPutNode(mut out, c, k) else: putInt(mut out, k)
+      putBool(mut out, v)
+    now i = i.add(1, saturate)
+
+fn csPutIntRanges(mut out: Bytes, m: Map<int, RangeSet>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      putInt(mut out, k)
+      csPutRange(mut out, v)
+    now i = i.add(1, saturate)
+
+fn csPutIntLists(mut out: Bytes, c: CsCtx, m: Map<int, List<int>>, from: int, nodes: bool):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      if nodes: csPutNode(mut out, c, k) else: putInt(mut out, k)
+      csPutInts(mut out, v)
+    now i = i.add(1, saturate)
+
+fn csPutIntTextLists(mut out: Bytes, m: Map<int, List<str>>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      putInt(mut out, k)
+      csPutTexts(mut out, v)
+    now i = i.add(1, saturate)
+
+fn csPutIntDiagnostics(mut out: Bytes, c: CsCtx, m: Map<int, Diagnostic>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      putInt(mut out, k)
+      csPutDiagnostic(mut out, c, v)
+    now i = i.add(1, saturate)
+
+fn csPutIntLocals(mut out: Bytes, c: CsCtx, m: Map<int, LocalInfo>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      putInt(mut out, k)
+      csPutLocalInfo(mut out, c, v)
+    now i = i.add(1, saturate)
+
+fn csPutIntCalls(mut out: Bytes, c: CsCtx, m: Map<int, CallInstance>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      putInt(mut out, k)
+      csPutCall(mut out, c, v)
+    now i = i.add(1, saturate)
+
+fn csPutIntDeclaredLists(mut out: Bytes, c: CsCtx, m: Map<int, List<Declared>>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      putInt(mut out, k)
+      csPutDeclareds(mut out, c, v)
+    now i = i.add(1, saturate)
+
+fn csPutIntClosureDefinitions(mut out: Bytes, c: CsCtx, m: Map<int, ClosureDefinition>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      csPutNode(mut out, c, k)
+      csPutClosureDefinition(mut out, c, v)
+    now i = i.add(1, saturate)
+
+fn csPutIntClosures(mut out: Bytes, c: CsCtx, m: Map<int, ClosureInfo>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      csPutNode(mut out, c, k)
+      csPutClosureInfo(mut out, c, v)
+    now i = i.add(1, saturate)
+
+fn csPutTextBools(mut out: Bytes, m: Map<str, bool>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      csText(mut out, k)
+      putBool(mut out, v)
+    now i = i.add(1, saturate)
+
+fn csPutTextInts(mut out: Bytes, m: Map<str, int>, from: int, values_only: bool):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      if not values_only: csText(mut out, k)
+      putInt(mut out, v)
+    now i = i.add(1, saturate)
+
+fn csPutTextTexts(mut out: Bytes, m: Map<str, str>):
+  putInt(mut out, m.length())
+  for k, v in m:
+    csText(mut out, k)
+    csText(mut out, v)
+
+fn csPutTextLists(mut out: Bytes, m: Map<str, List<str>>):
+  putInt(mut out, m.length())
+  for k, v in m:
+    csText(mut out, k)
+    csPutTexts(mut out, v)
+
+fn csPutTextBoolLists(mut out: Bytes, m: Map<str, List<bool>>):
+  putInt(mut out, m.length())
+  for k, v in m:
+    csText(mut out, k)
+    csPutBools(mut out, v)
+
+fn csPutTextDeclareds(mut out: Bytes, c: CsCtx, m: Map<str, Declared>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      csText(mut out, k)
+      csPutDeclared(mut out, c, v)
+    now i = i.add(1, saturate)
+
+fn csPutTextDeclaredLists(mut out: Bytes, c: CsCtx, m: Map<str, List<Declared>>):
+  putInt(mut out, m.length())
+  for k, v in m:
+    csText(mut out, k)
+    csPutDeclareds(mut out, c, v)
+
+fn csPutTextRequirements(mut out: Bytes, c: CsCtx, m: Map<str, List<KeyRequirement>>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      csText(mut out, k)
+      csPutRequirements(mut out, c, v)
+    now i = i.add(1, saturate)
+
+fn csPutTextGlobals(mut out: Bytes, c: CsCtx, m: Map<str, GlobalFirst>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      csText(mut out, k)
+      csPutGlobalFirst(mut out, c, v)
+    now i = i.add(1, saturate)
+
+fn csPutGenericCalls(mut out: Bytes, c: CsCtx, items: List<GenericCall>, from: int):
+  putInt(mut out, items.length().sub(from, saturate))
+  let i = from
+  while i < items.length():
+    g = items.get(i) ?: break
+    csPutNode(mut out, c, g.caller)
+    csPutCall(mut out, c, g.call)
+    now i = i.add(1, saturate)
+
+// Each struct test through a type parameter from `from` on
+// (`Typer.generic_tests`): its subject's and target's types as they are,
+// its texts and its node.
+fn csPutGenericTests(mut out: Bytes, c: CsCtx, items: List<GenericTest>, from: int):
+  putInt(mut out, items.length().sub(from, saturate))
+  let i = from
+  while i < items.length():
+    g = items.get(i) ?: break
+    csText(mut out, g.function)
+    csPutType(mut out, g.subject)
+    csPutType(mut out, g.target)
+    csPutMaybeText(mut out, g.ranged)
+    csText(mut out, g.test)
+    csPutMaybeText(mut out, g.code)
+    csPutNode(mut out, c, g.at)
+    // F4b: an `as` that narrows, which `genericDowncastChanges` refuses
+    // per instance where a test would not be (`narrowingRefusal`).
+    putBool(mut out, g.narrows)
+    now i = i.add(1, saturate)
+
+// Each change in place, from `from` on, of a binding whose declared
+// type holds a type parameter and that a test narrowed
+// (`Typer.generic_changes`), which `genericDowncastChanges` refuses per
+// instance: its function, its binding, its types as the body names them,
+// and its node.
+fn csPutGenericChanges(mut out: Bytes, c: CsCtx, items: List<GenericChange>, from: int):
+  putInt(mut out, items.length().sub(from, saturate))
+  let i = from
+  while i < items.length():
+    g = items.get(i) ?: break
+    csText(mut out, g.function)
+    csText(mut out, g.name)
+    csPutType(mut out, g.declared)
+    csPutType(mut out, g.narrowed)
+    csPutNode(mut out, c, g.at)
+    now i = i.add(1, saturate)
+
+// `text`, or that there is none.
+fn csPutMaybeText(mut out: Bytes, text: str | null):
+  if t := text:
+    putBool(mut out, true)
+    csText(mut out, t)
+  else:
+    putBool(mut out, false)
+
+fn csPutCallSites(mut out: Bytes, c: CsCtx, items: List<CallSite>, from: int):
+  putInt(mut out, items.length().sub(from, saturate))
+  let i = from
+  while i < items.length():
+    s = items.get(i) ?: break
+    csText(mut out, s.caller)
+    csPutCall(mut out, c, s.call)
+    now i = i.add(1, saturate)
+
+// F4b: a call of a struct's method that no call expression shows
+// (`Typer.dispatch`): its receiver is a type, as a call's are.
+fn csPutDispatch(mut out: Bytes, d: Dispatch):
+  csPutType(mut out, d.receiver)
+  csText(mut out, d.method)
+  csText(mut out, d.route)
+
+fn csPutDispatches(mut out: Bytes, items: List<Dispatch>):
+  putInt(mut out, items.length())
+  for d in items:
+    csPutDispatch(mut out, d)
+
+fn csPutDispatchSites(mut out: Bytes, items: List<DispatchSite>, from: int):
+  putInt(mut out, items.length().sub(from, saturate))
+  let i = from
+  while i < items.length():
+    s = items.get(i) ?: break
+    csText(mut out, s.function)
+    csPutDispatch(mut out, s.dispatch)
+    now i = i.add(1, saturate)
+
+fn csPutUndecided(mut out: Bytes, c: CsCtx, items: List<UndecidedWait>, from: int):
+  putInt(mut out, items.length().sub(from, saturate))
+  let i = from
+  while i < items.length():
+    u = items.get(i) ?: break
+    csPutNode(mut out, c, u.id)
+    csText(mut out, u.callee)
+    putBool(mut out, u.no_value)
+    putBool(mut out, u.waited)
+    now i = i.add(1, saturate)
+
+fn csPutTypeInfos(mut out: Bytes, c: CsCtx, items: List<TypeInfo>, from: int):
+  putInt(mut out, items.length().sub(from, saturate))
+  let i = from
+  while i < items.length():
+    t = items.get(i) ?: break
+    csPutTypeInfo(mut out, c, t)
+    now i = i.add(1, saturate)
+
+// A type id, an index of `Env.types`, as it is. Every type id the codec
+// writes goes through `csPutType` or a helper below that writes with it,
+// and reads back through `csTakeType`, so that a replay onto a state
+// whose types the run did not start from can remap each one
+// (`csMapType`). Three
+// tables hold type ids inside their texts instead, as the checker made
+// them: `own_probes`' keys and `resolved_methods`' values, which a
+// remapping read rewrites (`csMapProbe`, `csMapResolved`), and
+// `Env.interned`'s keys, which it makes again from the types
+// (`csTakeTypes`).
+fn csPutType(mut out: Bytes, ty: int):
+  putInt(mut out, ty)
+
+fn csPutTypeList(mut out: Bytes, items: List<int>):
+  putInt(mut out, items.length())
+  for ty in items:
+    csPutType(mut out, ty)
+
+// `csPutIntTypes` of a Map by node id, each key written as `csPutNode`
+// writes it: where it sits in D(first), so a statement that moves the
+// nodes after it in its module moves no key there, and as it is elsewhere.
+fn csPutNodeTypes(mut out: Bytes, c: CsCtx, m: Map<int, int>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      csPutNode(mut out, c, k)
+      csPutType(mut out, v)
+    now i = i.add(1, saturate)
+
+// `csPutIntRanges` of a Map by node id, as `csPutNodeTypes`.
+fn csPutNodeRanges(mut out: Bytes, c: CsCtx, m: Map<int, RangeSet>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      csPutNode(mut out, c, k)
+      csPutRange(mut out, v)
+    now i = i.add(1, saturate)
+
+// A Map from an int that is no type id (a node's or a local's) to a type
+// id, from its `from`th pair on, in its order (`Typer.types`).
+fn csPutIntTypes(mut out: Bytes, m: Map<int, int>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      putInt(mut out, k)
+      csPutType(mut out, v)
+    now i = i.add(1, saturate)
+
+// A Map by type id, from its `from`th pair on (`Env.stored_types` and the
+// other caches of a walk of a type).
+fn csPutTypeBools(mut out: Bytes, m: Map<int, bool>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      csPutType(mut out, k)
+      putBool(mut out, v)
+    now i = i.add(1, saturate)
+
+// `Env.key_types` from its `from`th pair on: each type and the key types
+// of the maps in it.
+fn csPutTypeLists(mut out: Bytes, m: Map<int, List<int>>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      csPutType(mut out, k)
+      csPutTypeList(mut out, v)
+    now i = i.add(1, saturate)
+
+// `Env.field_cache` from its `from`th pair on: each struct instance and
+// its fields.
+fn csPutTypeFields(mut out: Bytes, c: CsCtx, m: Map<int, List<FieldInfo>>, from: int):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      csPutType(mut out, k)
+      csPutFieldInfos(mut out, c, v)
+    now i = i.add(1, saturate)
+
+// `Env.interned` from its `from`th pair on: each key, unless
+// `values_only`, and its type.
+fn csPutTextTypes(mut out: Bytes, m: Map<str, int>, from: int, values_only: bool):
+  putInt(mut out, m.length().sub(from, saturate))
+  if m.length() <= from: return
+  let i = 0
+  for k, v in m:
+    if i >= from:
+      if not values_only: csText(mut out, k)
+      csPutType(mut out, v)
+    now i = i.add(1, saturate)
+
+fn csPutSig(mut out: Bytes, c: CsCtx, program: Program, sig: Sig):
+  csText(mut out, sig.name)
+  csPutLine(mut out, c, sig.line)
+  csPutLine(mut out, c, sig.col)
+  csPutTexts(mut out, sig.type_params)
+  csPutDeclareds(mut out, c, sig.params)
+  csPutTexts(mut out, sig.names)
+  csPutBools(mut out, sig.mutables)
+  csPutDeclared(mut out, c, sig.ret)
+  csPutTexts(mut out, sig.capabilities)
+  putBool(mut out, sig.gpu)
+  putBool(mut out, sig.rest)
+  // A bound's node, and in a digest what it holds, which a caller's check
+  // reads (`T: I` or `T fits I`, and `I`).
+  putInt(mut out, sig.bounds.length())
+  for b in sig.bounds:
+    csPutNode(mut out, c, b)
+    if c.relative: csPutTree(mut out, c, program, b)
+  // What its package never holds.
+  putInt(mut out, sig.withheld.length())
+  for w in sig.withheld:
+    csText(mut out, w.package)
+    csText(mut out, w.capability)
+
+// Node `id` and the nodes under it, depth first: each node's kind,
+// position, text, value, data and kids.
+fn csPutTree(mut out: Bytes, c: CsCtx, program: Program, id: int):
+  mut queue = [id]
+  let i = 0
+  while i < queue.length():
+    at = queue.get(i) ?: break
+    now i = i.add(1, saturate)
+    csPutNode(mut out, c, at)
+    nodes = program.nodes
+    if at < 0 or at >= nodes.length():
+      now out.push(uint8(0))
+      continue
+    now out.push(uint8(1))
+    csPutNodeData(mut out, c, nodes[at])
+    for k in nodes[at].kids:
+      now queue.push(k)
+
+// One node's own fields, its kids by their ids.
+fn csPutNodeData(mut out: Bytes, c: CsCtx, n: Node):
+  csText(mut out, n.kind)
+  csPutLine(mut out, c, n.line)
+  csPutLine(mut out, c, n.col)
+  if heldAsWritten(n.kind): csText(mut out, n.text) else: csName(mut out, c, n.text)
+  putInt(mut out, n.value)
+  putBytes(mut out, n.data)
+  csPutNodes(mut out, c, n.kids)
+
+// Every field of `typer`, in its order, but its program, which the key
+// holds otherwise: for `verify`, which compares a build that reused kept
+// checks with one that checked every function, and for the digest of the
+// state the body loop starts from.
+fn csPutTyper(mut out: Bytes, c: CsCtx, t: Typer):
+  csPutTyperWith(mut out, c, t, false)
+
+// Whether a signature's name is a free function's, one with no `.` that is
+// no test's: a method is `T.m`, and a type's declaration (a struct's, an
+// interface's, a service's or a unit's) holds the methods it declares, so a
+// digest of those declarations says every method's signature, and none of
+// a free function's. A test's
+// stays in D(first), with its body, as before: an edit to a test moves D,
+// so no kept job is merged after it (tests/compiler_lsc2_check_cache.rs,
+// `a_statement_above_a_closure_in_a_test_gives_the_bytes_of_a_build_without_the_cache`).
+fn csFreeName(name: str) -> bool:
+  not name.contains(".") and not isTestFunction(name)
+
+// `csPutTyper`, and with `lean` D(first)'s: the signatures of the free
+// functions left out, and the count of those that are written. A run's
+// key holds the signatures of the free functions its module can look up
+// instead (check_cache.lsc, `checkNameDigests`), so a function added
+// somewhere else moves no run's key.
+// With `jobs`, `body_waits` and `wait_sites` are left out: a kept job's
+// key (`FirstDigest.d_jobs`) holds what its run read of them instead
+// (`checkStartValues`), so a program-wide change to them, such as another
+// program's root, moves only the jobs that read it (cross-program reuse).
+fn csPutTyperWith(mut out: Bytes, c: CsCtx, t: Typer, lean: bool, jobs: bool = false):
+  csPutIntTexts(mut out, c, t.kept_errors, 0, false)
+  csPutIntTexts(mut out, c, t.kept_reads, 0, false)
+  putInt(mut out, t.fallback_hints.length())
+  for k, h in t.fallback_hints:
+    csText(mut out, k)
+    csText(mut out, h.text)
+    putBool(mut out, h.plain)
+  csPutIntInts(mut out, c, t.rest_lists, 0, true)
+  csPutIntTypes(mut out, t.optional_results, 0)
+  csPutIntTexts(mut out, c, t.builtin_names, 0, false)
+  csPutTextDeclareds(mut out, c, t.affine_substitution, 0)
+  if lean:
+    let kept = 0
+    for name, sig in t.sigs:
+      if not csFreeName(name): now kept = kept.add(1, saturate)
+    putInt(mut out, kept)
+    for name, sig in t.sigs:
+      if csFreeName(name): continue
+      csText(mut out, name)
+      csPutSig(mut out, c, t.program, sig)
+  else:
+    putInt(mut out, t.sigs.length())
+    for name, sig in t.sigs:
+      csText(mut out, name)
+      csPutSig(mut out, c, t.program, sig)
+  csPutTextLists(mut out, t.methods)
+  csText(mut out, t.function_name)
+  csPutNode(mut out, c, t.main_tail)
+  csPutTexts(mut out, t.capabilities)
+  csPutBindings(mut out, c, t.bindings)
+  putInt(mut out, t.depth)
+  csPutFlow(mut out, c, t.flow)
+  csPutIntRanges(mut out, t.limits, 0)
+  csPutIntInts(mut out, c, t.revisions, 0, false)
+  csPutIntTexts(mut out, c, t.head_bindings, 0, false)
+  putInt(mut out, t.next_local)
+  csPutDeclared(mut out, c, t.ret)
+  putInt(mut out, t.loops.length())
+  for exits in t.loops:
+    putInt(mut out, exits.breaks.length())
+    for f in exits.breaks:
+      csPutFlow(mut out, c, f)
+    putInt(mut out, exits.continues.length())
+    for f in exits.continues:
+      csPutFlow(mut out, c, f)
+    csText(mut out, exits.each)
+  putInt(mut out, t.cond_depth)
+  // Each node's type and range, by node (`csPutNodeTypes`).
+  csPutNodeTypes(mut out, c, t.types, 0)
+  csPutNodeRanges(mut out, c, t.ranges, 0)
+  putInt(mut out, t.layers.length())
+  for layer in t.layers:
+    csPutNodeTypes(mut out, c, layer.types, 0)
+    csPutNodeRanges(mut out, c, layer.ranges, 0)
+    csPutIntInts(mut out, c, layer.revisions, 0, false)
+    csPutIntLists(mut out, c, layer.capability_passes, 0, false)
+  csPutTextDeclareds(mut out, c, t.type_scope, 0)
+  csPutIntTypes(mut out, t.dead_narrowed, 0)
+  putBool(mut out, t.looks_inside)
+  putInt(mut out, t.marked_method)
+  putInt(mut out, t.waiting)
+  putInt(mut out, t.overrides.length())
+  for k, v in t.overrides:
+    putInt(mut out, k)
+    csPutType(mut out, v.ty)
+    csPutRange(mut out, v.range)
+  putInt(mut out, t.allowed_walrus)
+  putInt(mut out, t.head_spine)
+  putInt(mut out, t.elif_if)
+  csPutInts(mut out, t.elif_tested)
+  putInt(mut out, t.probes.length())
+  for k, found in t.probes:
+    putInt(mut out, k)
+    putInt(mut out, found.length())
+    for p in found:
+      csPutType(mut out, p.ty)
+      csPutRange(mut out, p.range)
+      csPutType(mut out, p.context)
+      putInt(mut out, p.epoch)
+  putInt(mut out, t.probe_epoch)
+  putInt(mut out, t.probe_epochs)
+  csPutTextBools(mut out, t.own_probes, 0)
+  csPutDiagnostics(mut out, c, t.warnings, 0)
+  csPutDiagnostics(mut out, c, t.proof_errors, 0)
+  csPutIntTexts(mut out, c, t.overflow_traps, 0, true)
+  putBool(mut out, t.recording)
+  csPutIntDiagnostics(mut out, c, t.dead_tests, 0)
+  csPutIntBools(mut out, c, t.live_tests, 0, false)
+  csPutInts(mut out, t.loop_tests)
+  putInt(mut out, t.open_loops)
+  csPutIntLocals(mut out, c, t.locals, 0)
+  csPutIntInts(mut out, c, t.named, 0, false)
+  csPutIntCalls(mut out, c, t.calls, 0)
+  csPutGenericCalls(mut out, c, t.generic_calls, 0)
+  putInt(mut out, t.type_bounds.length())
+  // F4b: a type parameter's bounds, joined by `+`.
+  for k, held in t.type_bounds:
+    csText(mut out, k)
+    putInt(mut out, held.length())
+    for b in held:
+      csPutType(mut out, b.ty)
+      putBool(mut out, b.structural)
+  csPutRequirements(mut out, c, t.key_requirements)
+  csPutTextRequirements(mut out, c, t.map_requirements, 0)
+  csPutCallSites(mut out, c, t.function_calls, 0)
+  csPutDispatches(mut out, t.dispatches)
+  putBool(mut out, t.seq_borrow)
+  putBool(mut out, t.yielded)
+  csPutIntCalls(mut out, c, t.all_calls, 0)
+  putInt(mut out, t.closure_depth)
+  putInt(mut out, t.closure_locals.length())
+  for locals in t.closure_locals:
+    csPutInts(mut out, locals)
+  csPutIntBools(mut out, c, t.closure_params, 0, false)
+  csPutBools(mut out, t.closure_task_captures)
+  putInt(mut out, t.closure_returns.length())
+  for returns in t.closure_returns:
+    csPutDeclareds(mut out, c, returns)
+  csPutBools(mut out, t.closure_waits)
+  csPutIntClosureDefinitions(mut out, c, t.closure_definitions, 0)
+  csPutIntClosures(mut out, c, t.closures, 0)
+  csPutIntLists(mut out, c, t.capability_passes, 0, false)
+  csPutIntLists(mut out, c, t.capability_sources, 0, false)
+  csPutIntLists(mut out, c, t.capability_masks, 0, false)
+  csPutIntLists(mut out, c, t.capability_checks, 0, false)
+  csPutIntTextLists(mut out, t.explicit_capabilities, 0)
+  csPutBools(mut out, t.held_used)
+  putInt(mut out, t.held_via.length())
+  for v in t.held_via:
+    csPutTexts(mut out, v)
+  putInt(mut out, t.passed_used.length())
+  for p in t.passed_used:
+    putInt(mut out, p.call)
+    csText(mut out, p.callee)
+    csPutBools(mut out, p.needed)
+  putBool(mut out, t.lint_capabilities)
+  csPutIntDiagnostics(mut out, c, t.passed_unused, 0)
+  putInt(mut out, t.task_call)
+  csPutInts(mut out, t.task_scopes)
+  csPutTexts(mut out, t.task_groups)
+  putInt(mut out, t.next_task_scope)
+  csPutIntLists(mut out, c, t.task_origins, 0, false)
+  csPutDiagnostics(mut out, c, t.deferred_wait_errors, 0)
+  putBool(mut out, t.started_task)
+  putInt(mut out, t.permit_passes.length())
+  for p in t.permit_passes:
+    csPutTexts(mut out, p.permits)
+    putInt(mut out, p.task_depth)
+    putInt(mut out, p.outliving)
+    csText(mut out, p.took)
+    putBool(mut out, p.has_took)
+  csPutTexts(mut out, t.call_permits)
+  csPutTexts(mut out, t.sibling_permits)
+  putBool(mut out, t.service_init)
+  putInt(mut out, t.statement_task)
+  putInt(mut out, t.each_statement)
+  putBool(mut out, t.discard_tail)
+  putBool(mut out, t.discard_stmt)
+  csPutIntBools(mut out, c, t.await_bubbles, 0, false)
+  csPutIntBools(mut out, c, t.waiting_methods, 0, false)
+  csPutIntBools(mut out, c, t.wait_handles, 0, false)
+  csPutIntTexts(mut out, c, t.method_ops, 0, false)
+  csPutIntTexts(mut out, c, t.resolved_methods, 0, false)
+  csPutIntTypes(mut out, t.assignment_roots, 0)
+  csPutIntTypes(mut out, t.place_receivers, 0)
+  csPutIntTypes(mut out, t.place_types, 0)
+  csPutIntTexts(mut out, c, t.method_callees, 0, false)
+  csPutIntBools(mut out, c, t.int_methods, 0, false)
+  csPutIntBools(mut out, c, t.accessors, 0, false)
+  csPutGenericTests(mut out, c, t.generic_tests, 0)
+  csPutDispatchSites(mut out, t.dispatch_sites, 0)
+  csPutGenericChanges(mut out, c, t.generic_changes, 0)
+  csPutIntTypes(mut out, t.case_types, 0)
+  csPutIntInts(mut out, c, t.case_values, 0, false)
+  putInt(mut out, t.closure_captures.length())
+  for captures in t.closure_captures:
+    csPutTextDeclareds(mut out, c, captures, 0)
+  csPutInts(mut out, t.frame_locals)
+  putBool(mut out, t.frame_tail)
+  csPutTextGlobals(mut out, c, t.runtime_globals, 0)
+  csPutIntBools(mut out, c, t.detached_starts, 0, true)
+  csPutIntBools(mut out, c, t.detached_processes, 0, false)
+  putInt(mut out, t.service_fields.length())
+  for name, fields in t.service_fields:
+    csText(mut out, name)
+    putInt(mut out, fields.length())
+    for f in fields:
+      csText(mut out, f.name)
+      csPutNode(mut out, c, f.at)
+      csPutDeclared(mut out, c, f.declared)
+      putBool(mut out, f.mutable)
+      putBool(mut out, f.mut_value)
+  putInt(mut out, t.service_call)
+  putInt(mut out, t.requirement_call)
+  putBool(mut out, t.gpu)
+  csPutIntTexts(mut out, c, t.gpu_methods, 0, false)
+  csPutIntBools(mut out, c, t.labels_matched, 0, false)
+  putInt(mut out, t.receiver_arg)
+  csPutIntDeclaredLists(mut out, c, t.block_params, 0)
+  csPutInts(mut out, t.block_scopes)
+  putBool(mut out, t.in_test)
+  csPutDeclareds(mut out, c, t.test_errors)
+  csPutTextDeclareds(mut out, c, t.test_returns, 0)
+  if jobs: putInt(mut out, -1) else: csPutTextBools(mut out, t.body_waits, 0)
+  csPutUndecided(mut out, c, t.undecided_waits, 0)
+  if jobs: putInt(mut out, -1) else: csPutIntTexts(mut out, c, t.wait_sites, 0, true)
+
+// Every field of `env` but its program, as `csPutTyper` writes a typer's.
+// A digest leaves out `interned`'s keys, which its types give
+// (`Env.addType`), as `typeKey` writes a closure's node id into them.
+// `lean` leaves out its definitions'
+// fields, the field cache and the seven memos of walks over a type's graph:
+// each run's key holds instead the structs its module can reach
+// (check_cache.lsc, `checkTypeReach`). The type table itself stays,
+// so type ids mean the same in every build with the same D(first).
+// With `jobs`, `aliases` is left out, as `csPutTyperWith`'s `jobs` leaves
+// out two of the typer's tables.
+fn csPutEnv(mut out: Bytes, c: CsCtx, env: Env, lean: bool = false, jobs: bool = false):
+  csPutTypeInfos(mut out, c, env.types, 0)
+  csPutTexts(mut out, env.kinds)
+  csPutTextTypes(mut out, env.interned, 0, c.relative)
+  putInt(mut out, env.definitions.length())
+  for d in env.definitions:
+    csText(mut out, d.name)
+    csPutLine(mut out, c, d.line)
+    csPutLine(mut out, c, d.col)
+    csPutTexts(mut out, d.params)
+    if not lean: csPutFieldInfos(mut out, c, d.fields)
+  csPutTextInts(mut out, env.definition_at, 0, false)
+  if jobs:
+    putInt(mut out, -1)
+  else:
+    putInt(mut out, env.aliases.length())
+    for name, id in env.aliases:
+      csText(mut out, name)
+      csPutNode(mut out, c, id)
+      if c.relative: csPutTree(mut out, c, env.program, id)
+  csPutTexts(mut out, env.interfaces)
+  putInt(mut out, env.interface_nodes.length())
+  for name, id in env.interface_nodes:
+    csText(mut out, name)
+    csPutNode(mut out, c, id)
+    if c.relative: csPutTree(mut out, c, env.program, id)
+  csPutTextLists(mut out, env.implementations)
+  // F4a's impl clauses as types (ids into `types`, written above) and
+  // generic-interface facts.
+  putInt(mut out, env.implemented.length())
+  for name, implemented in env.implemented:
+    csText(mut out, name)
+    csPutTypeList(mut out, implemented)
+  putBool(mut out, env.generic_interfaces)
+  csPutTextBoolLists(mut out, env.invariant_params)
+  // F4b: each struct's `bound` nodes, as `interface_nodes` are written.
+  putInt(mut out, env.struct_bounds.length())
+  for name, ids in env.struct_bounds:
+    csText(mut out, name)
+    putInt(mut out, ids.length())
+    for id in ids:
+      csPutNode(mut out, c, id)
+      if c.relative: csPutTree(mut out, c, env.program, id)
+  csPutTextDeclaredLists(mut out, c, env.iterator_items)
+  csPutTextLists(mut out, env.derived)
+  csPutTexts(mut out, env.services)
+  csPutTexts(mut out, env.errors)
+  csPutTexts(mut out, env.builtin_errors)
+  // The field cache and the seven memos of walks over a type's graph: each
+  // holds an answer that follows from the types and the definitions, and
+  // a run asks only of types it reaches, whose definitions are in its key
+  // (as lowering's G leaves them out: lower_cache.lsc, `digEnv`).
+  if not lean:
+    csPutTypeFields(mut out, c, env.field_cache, 0)
+    csPutTypeBools(mut out, env.stored_types, 0)
+    csPutTypeLists(mut out, env.key_types, 0)
+    csPutTypeBools(mut out, env.fitting_keys, 0)
+    csPutTypeBools(mut out, env.seq_types, 0)
+    csPutTypeBools(mut out, env.task_types, 0)
+    csPutTypeBools(mut out, env.storage_types, 0)
+    csPutTypeBools(mut out, env.plain_types, 0)
+  m = env.measures
+  csPutTextTexts(mut out, m.shown)
+  putInt(mut out, m.products.length())
+  for k, powers in m.products:
+    csText(mut out, k)
+    putInt(mut out, powers.length())
+    for p in powers:
+      csText(mut out, p.base)
+      putInt(mut out, p.power)
+  csPutTextTexts(mut out, m.by_key)
+  csPutTextTexts(mut out, m.dimensions)
+  putInt(mut out, m.sizes.length())
+  for k, size in m.sizes:
+    csText(mut out, k)
+    csPutU128(mut out, size)
+  csPutTextInts(mut out, m.places, 0, false)
+  putInt(mut out, env.cases.length())
+  for k, case in env.cases:
+    csText(mut out, k)
+    csText(mut out, case.owner)
+    csText(mut out, case.holder)
+    csPutTexts(mut out, case.names)
+  putBool(mut out, env.casts)
+
+// The reads of an entry, as units_cache.lsc's (`UnitReader`): each gives
+// a zero once the entry stops making sense, and the entry is a miss.
+fn csTakeText(mut r: UnitReader) -> str:
+  bytes = takeBytes(mut r)
+  text = bytes.text()
+  if text is str: return text
+  unitsBad(mut r)
+  ""
+
+fn csTakeInts(mut r: UnitReader) -> List<int>:
+  n = takeCount(mut r)
+  mut out: List<int> = []
+  while out.length() < n and not r.bad:
+    now out.push(takeInt(mut r))
+  out
+
+fn csTakeTexts(mut r: UnitReader) -> List<str>:
+  n = takeCount(mut r)
+  mut out: List<str> = []
+  while out.length() < n and not r.bad:
+    now out.push(csTakeText(mut r))
+  out
+
+fn csTakeBools(mut r: UnitReader) -> List<bool>:
+  n = takeCount(mut r)
+  mut out: List<bool> = []
+  while out.length() < n and not r.bad:
+    now out.push(takeBool(mut r))
+  out
+
+// A `uint128` from its two halves as `csPutU128` writes them.
+fn csU128Of(low: int, high: int) -> uint128:
+  low128 = low.to(uint64, wrap).to(uint128, wrap)
+  high.to(uint64, wrap).to(uint128, wrap).shiftLeft(64, wrap).bitOr(low128)
+
+fn csTakeU128(mut r: UnitReader) -> uint128:
+  low = takeInt(mut r)
+  csU128Of(low, takeInt(mut r))
+
+fn csTakeBound(mut r: UnitReader) -> Bound:
+  csTakeBoundIf(mut r, true) ?: Bound(negative: false, magnitude: 0, infinite: false)
+
+// The one reader of a bound (`csPutBound`). Without `build`, its bytes are
+// read, with every check, and no `Bound` is made: null.
+fn csTakeBoundIf(mut r: UnitReader, build: bool) -> Bound | null:
+  negative = takeBool(mut r)
+  low = takeInt(mut r)
+  high = takeInt(mut r)
+  infinite = takeBool(mut r)
+  if not build: return null
+  Bound(negative: negative, magnitude: csU128Of(low, high), infinite: infinite)
+
+fn csTakeRange(mut r: UnitReader) -> RangeSet:
+  csTakeRangeIf(mut r, true)
+
+// The one reader of a range set (`csPutRange`). Without `build`, as a delta
+// read that adds nothing (`csTakeIntRanges`' `apply`), its bytes are read
+// with every check, so `r.at` and `r.bad` end as with it, and no piece is
+// made (a profile of main: on an edit of a large program, the
+// merge's read and the replay's read of the tables its barrier applies
+// spent about 230 ms in `csTakeIntRanges`, building sets all thrown away;
+// skipping them saved about 40 to 70 ms of typecheck, as the reads stay).
+fn csTakeRangeIf(mut r: UnitReader, build: bool) -> RangeSet:
+  n = takeCount(mut r)
+  mut pieces: List<Piece> = []
+  let i = 0
+  while i < n and not r.bad:
+    lo = csTakeBoundIf(mut r, build)
+    hi = csTakeBoundIf(mut r, build)
+    if a := lo:
+      if b := hi: now pieces.push(Piece(lo: a, hi: b))
+    now i = i.add(1, saturate)
+  RangeSet(pieces: pieces)
+
+fn csTakeDeclared(mut r: UnitReader) -> Declared:
+  ty = csTakeType(mut r)
+  range = csTakeRange(mut r)
+  text = csTakeText(mut r)
+  Declared(ty: ty, range: range, text: csMapClosureText(mut r, text))
+
+fn csTakeDeclareds(mut r: UnitReader) -> List<Declared>:
+  n = takeCount(mut r)
+  mut out: List<Declared> = []
+  while out.length() < n and not r.bad:
+    now out.push(csTakeDeclared(mut r))
+  out
+
+fn csTakeDiagnostic(mut r: UnitReader) -> Diagnostic:
+  line = takeInt(mut r)
+  col = takeInt(mut r)
+  message = csTakeText(mut r)
+  // A message can name a place, as "12:5" or a made name's digits, which
+  // a move would leave behind: where its line moved, the entry is a miss.
+  if r.node_moves.lines_on:
+    moved = csMapLine(mut r, line)
+    if moved != line: unitsBad(mut r)
+  n = takeCount(mut r)
+  mut also: List<Diagnostic> = []
+  while also.length() < n and not r.bad:
+    now also.push(csTakeDiagnostic(mut r))
+  Diagnostic(line: line, col: col, message: message, also: also)
+
+fn csTakeBinding(mut r: UnitReader) -> Binding:
+  name = csTakeText(mut r)
+  id = csTakeNode(mut r)
+  ty = csTakeType(mut r)
+  mutable = takeBool(mut r)
+  mut_value = takeBool(mut r)
+  declared_text = csMapClosureText(mut r, csTakeText(mut r))
+  depth = takeInt(mut r)
+  Binding(
+    name: name
+    id: id
+    ty: ty
+    mutable: mutable
+    mut_value: mut_value
+    declared_text: declared_text
+    depth: depth
+    node: csTakeNode(mut r)
+  )
+
+fn csTakeIndexFact(mut r: UnitReader) -> IndexFact:
+  list = csTakeNode(mut r)
+  local = csTakeNode(mut r)
+  constant = csTakeBound(mut r)
+  IndexFact(list: list, local: local, constant: constant, inclusive: takeBool(mut r))
+
+fn csTakeIntRanges(mut r: UnitReader, mut m: Map<int, RangeSet>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeNode(mut r)
+    v = csTakeRangeIf(mut r, apply)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+fn csTakeIntInts(mut r: UnitReader, mut m: Map<int, int>, apply: bool, ids: bool = false):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeNode(mut r)
+    v = if ids: csTakeNode(mut r) else: takeInt(mut r)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+fn csTakeIntTexts(mut r: UnitReader, mut m: Map<int, str>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeNode(mut r)
+    v = csTakeText(mut r)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+fn csTakeIntBools(mut r: UnitReader, mut m: Map<int, bool>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeNode(mut r)
+    v = takeBool(mut r)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+fn csTakeIntLists(mut r: UnitReader, mut m: Map<int, List<int>>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeNode(mut r)
+    v = csTakeInts(mut r)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+fn csTakeIntTextLists(mut r: UnitReader, mut m: Map<int, List<str>>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeNode(mut r)
+    v = csTakeTexts(mut r)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+fn csTakeIntDiagnostics(mut r: UnitReader, mut m: Map<int, Diagnostic>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeNode(mut r)
+    v = csTakeDiagnostic(mut r)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+fn csTakeIntLocals(mut r: UnitReader, mut m: Map<int, LocalInfo>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeNode(mut r)
+    name = csTakeText(mut r)
+    node = csTakeNode(mut r)
+    v = LocalInfo(name: name, node: node, declared: csTakeType(mut r))
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+fn csTakeCall(mut r: UnitReader) -> CallInstance:
+  name = csTakeText(mut r)
+  CallInstance(name: name, args: csTakeDeclareds(mut r))
+
+fn csTakeIntCalls(mut r: UnitReader, mut m: Map<int, CallInstance>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeNode(mut r)
+    v = csTakeCall(mut r)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+fn csTakeIntDeclaredLists(mut r: UnitReader, mut m: Map<int, List<Declared>>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeNode(mut r)
+    v = csTakeDeclareds(mut r)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+fn csTakeFlow(mut r: UnitReader) -> Flow:
+  live = takeBool(mut r)
+  mut ranges = Map<int, RangeSet>()
+  csTakeIntRanges(mut r, mut ranges, true)
+  mut narrowed = Map<int, int>()
+  csTakeIntTypes(mut r, mut narrowed, true)
+  locals = csTakeNodes(mut r)
+  consumed = csTakeNodes(mut r)
+  waited = csTakeNodes(mut r)
+  mut task_owners = Map<int, List<int>>()
+  csTakeIntLists(mut r, mut task_owners, true)
+  bound_count = takeCount(mut r)
+  mut bounds: List<IndexFact> = []
+  while bounds.length() < bound_count and not r.bad:
+    now bounds.push(csTakeIndexFact(mut r))
+  ended_count = takeCount(mut r)
+  mut ended: List<EndedFact> = []
+  while ended.length() < ended_count and not r.bad:
+    fact = csTakeIndexFact(mut r)
+    changed = csTakeNode(mut r)
+    at_line = csTakeLine(mut r)
+    at_col = takeInt(mut r)
+    now ended.push(
+      EndedFact(
+        fact: fact
+        changed: changed
+        at_line: at_line
+        at_col: at_col
+        line: csTakeLine(mut r)
+      )
+    )
+  mut lengths = Map<int, int>()
+  csTakeIntInts(mut r, mut lengths, true, true)
+  detached = csTakeNodes(mut r)
+  field_count = takeCount(mut r)
+  mut fields: List<FieldFact> = []
+  while fields.length() < field_count and not r.bad:
+    root = csTakeNode(mut r)
+    path = csTakeText(mut r)
+    now fields.push(FieldFact(root: root, path: path, range: csTakeRange(mut r)))
+  relation_count = takeCount(mut r)
+  mut relations: List<Relation> = []
+  while relations.length() < relation_count and not r.bad:
+    less = csTakeNode(mut r)
+    more = csTakeNode(mut r)
+    now relations.push(Relation(less: less, more: more, strict: takeBool(mut r)))
+  handled = csTakeNodes(mut r)
+  held = csTakeTexts(mut r)
+  Flow(
+    live: live
+    ranges: ranges
+    narrowed: narrowed
+    locals: locals
+    consumed: consumed
+    waited: waited
+    task_owners: task_owners
+    bounds: bounds
+    ended: ended
+    lengths: lengths
+    detached: detached
+    fields: fields
+    relations: relations
+    handled: handled
+    held: held
+  )
+
+// Each id it applies is pushed on `applied`, for the typer's
+// `untyped_closures` (check_cache.lsc, `csTakeDelta`).
+fn csTakeIntClosureDefinitions(
+  mut r: UnitReader
+  mut m: Map<int, ClosureDefinition>
+  apply: bool
+  mut applied: List<int>
+):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeNode(mut r)
+    params = csTakeTexts(mut r)
+    body = csTakeNode(mut r)
+    binding_count = takeCount(mut r)
+    mut bindings: List<Binding> = []
+    while bindings.length() < binding_count and not r.bad:
+      now bindings.push(csTakeBinding(mut r))
+    depth = takeInt(mut r)
+    flow = csTakeFlow(mut r)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply:
+      now m[
+        k
+      ] = ClosureDefinition(
+        params: params
+        body: body
+        bindings: bindings
+        depth: depth
+        flow: flow
+      )
+      now applied.push(k)
+    now i = i.add(1, saturate)
+
+// Each id it applies is pushed on `applied`, for the typer's
+// `untyped_closures` (check_cache.lsc, `csTakeDelta`).
+fn csTakeIntClosures(
+  mut r: UnitReader
+  mut m: Map<int, ClosureInfo>
+  apply: bool
+  mut applied: List<int>
+):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeNode(mut r)
+    params = csTakeTexts(mut r)
+    param_types = csTakeDeclareds(mut r)
+    result = csTakeDeclared(mut r)
+    capture_count = takeCount(mut r)
+    mut captures: List<Capture> = []
+    while captures.length() < capture_count and not r.bad:
+      name = csTakeText(mut r)
+      now captures.push(Capture(name: name, declared: csTakeDeclared(mut r)))
+    waits = takeBool(mut r)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply:
+      now m[
+        k
+      ] = ClosureInfo(
+        params: params
+        param_types: param_types
+        result: result
+        captures: captures
+        waits: waits
+      )
+      now applied.push(k)
+    now i = i.add(1, saturate)
+
+fn csTakeTextDeclareds(mut r: UnitReader, mut m: Map<str, Declared>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeText(mut r)
+    v = csTakeDeclared(mut r)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+fn csTakeTextRequirements(mut r: UnitReader, mut m: Map<str, List<KeyRequirement>>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeText(mut r)
+    count = takeCount(mut r)
+    mut items: List<KeyRequirement> = []
+    while items.length() < count and not r.bad:
+      ty = csTakeType(mut r)
+      line = csTakeLine(mut r)
+      now items.push(KeyRequirement(ty: ty, line: line, col: takeInt(mut r)))
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = items
+    now i = i.add(1, saturate)
+
+fn csTakeTextGlobals(mut r: UnitReader, mut m: Map<str, GlobalFirst>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeText(mut r)
+    form = csTakeText(mut r)
+    ty = csTakeType(mut r)
+    count = takeInt(mut r)
+    initial = csTakeBound(mut r)
+    align = takeInt(mut r)
+    line = csTakeLine(mut r)
+    col = takeInt(mut r)
+    used = GlobalUse(form: form, ty: ty, count: count, initial: initial, align: align)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = GlobalFirst(used: used, line: line, col: col)
+    now i = i.add(1, saturate)
+
+fn csTakeDiagnosticsInto(mut r: UnitReader, mut items: List<Diagnostic>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    d = csTakeDiagnostic(mut r)
+    if apply: now items.push(d)
+    now i = i.add(1, saturate)
+
+fn csTakeGenericCallsInto(mut r: UnitReader, mut items: List<GenericCall>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    caller = csTakeNode(mut r)
+    call = csTakeCall(mut r)
+    if apply: now items.push(GenericCall(caller: caller, call: call))
+    now i = i.add(1, saturate)
+
+fn csTakeGenericTestsInto(mut r: UnitReader, mut items: List<GenericTest>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    function = csTakeText(mut r)
+    subject = csTakeType(mut r)
+    target = csTakeType(mut r)
+    ranged = csTakeMaybeText(mut r)
+    test = csTakeText(mut r)
+    code = csTakeMaybeText(mut r)
+    at = csTakeNode(mut r)
+    narrows = takeBool(mut r)
+    if apply:
+      now items.push(
+        GenericTest(
+          function: function
+          subject: subject
+          target: target
+          ranged: ranged
+          test: test
+          code: code
+          at: at
+          narrows: narrows
+        )
+      )
+    now i = i.add(1, saturate)
+
+fn csTakeGenericChangesInto(mut r: UnitReader, mut items: List<GenericChange>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    function = csTakeText(mut r)
+    name = csTakeText(mut r)
+    declared = csTakeType(mut r)
+    narrowed = csTakeType(mut r)
+    at = csTakeNode(mut r)
+    if apply:
+      now items.push(
+        GenericChange(
+          function: function
+          name: name
+          declared: declared
+          narrowed: narrowed
+          at: at
+        )
+      )
+    now i = i.add(1, saturate)
+
+fn csTakeMaybeText(mut r: UnitReader) -> str | null:
+  present = takeBool(mut r)
+  if present: return csTakeText(mut r)
+  null
+
+fn csTakeCallSitesInto(mut r: UnitReader, mut items: List<CallSite>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    caller = csTakeText(mut r)
+    call = csTakeCall(mut r)
+    if apply: now items.push(CallSite(caller: caller, call: call))
+    now i = i.add(1, saturate)
+
+fn csTakeDispatchSitesInto(mut r: UnitReader, mut items: List<DispatchSite>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    function = csTakeText(mut r)
+    receiver = csTakeType(mut r)
+    method = csTakeText(mut r)
+    route = csTakeText(mut r)
+    if apply:
+      d = Dispatch(receiver: receiver, method: method, route: route)
+      now items.push(DispatchSite(function: function, dispatch: d))
+    now i = i.add(1, saturate)
+
+fn csTakeUndecidedInto(mut r: UnitReader, mut items: List<UndecidedWait>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    id = csTakeNode(mut r)
+    callee = csTakeText(mut r)
+    no_value = takeBool(mut r)
+    waited = takeBool(mut r)
+    if apply:
+      now items.push(UndecidedWait(id: id, callee: callee, no_value: no_value, waited: waited))
+    now i = i.add(1, saturate)
+
+fn csTakeHeldCapsInto(mut r: UnitReader, mut items: List<HeldCaps>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    fid = csTakeNode(mut r)
+    held = csTakeTexts(mut r)
+    used = csTakeBools(mut r)
+    mut via: List<List<str>> = []
+    let k = 0
+    kinds = takeCount(mut r)
+    while k < kinds and not r.bad:
+      now via.push(csTakeTexts(mut r))
+      now k = k.add(1, saturate)
+    if apply: now items.push(HeldCaps(fid: fid, held: held, used: used, via: via))
+    now i = i.add(1, saturate)
+
+fn csTakeTypeInfo(mut r: UnitReader) -> TypeInfo:
+  kind = csTakeText(mut r)
+  name = csMapClosureText(mut r, csTakeText(mut r))
+  signed = takeBool(mut r)
+  bits = takeInt(mut r)
+  parts = csTakeDeclareds(mut r)
+  is_error = takeBool(mut r)
+  closure = csTakeNode(mut r)
+  text = csMapClosureText(mut r, csTakeText(mut r))
+  params = takeBool(mut r)
+  TypeInfo(
+    kind: kind
+    name: name
+    signed: signed
+    bits: bits
+    parts: parts
+    is_error: is_error
+    closure: closure
+    text: text
+    params: params
+    unit: csTakeText(mut r)
+  )
+
+// A type id as `csPutType` wrote it, remapped (`csMapType`).
+fn csTakeType(mut r: UnitReader) -> int:
+  ty = takeInt(mut r)
+  csMapType(mut r, ty)
+
+// Type id `ty` as reader `r` remaps it (`UnitReader.types_from`): one from
+// `types_from` on is the id `type_map` holds at its place past
+// `types_from`, and one past the map stops the entry making sense. Any
+// other, and every one where `types_from` is -1, is as it is.
+fn csMapType(mut r: UnitReader, ty: int) -> int:
+  if r.types_from < 0 or ty < r.types_from: return ty
+  mapped = r.type_map.get(ty.sub(r.types_from, saturate)) ?: return unitsBad(mut r)
+  mapped
+
+// Where a kept entry's node ids sat when it was stored and where they sit
+// now: each region's first id then,
+// its end then, and its first id now (-1 where this build has it not).
+// The regions are the modules' slots and the passes' sections past them,
+// in id order. `csMapNode` moves an id in a slot by its module's move and
+// an id in a section past the slots by that section's move; one past the
+// slots in no section moves as the slots' end did only where every section
+// did too (`past_same`).
+struct NodeMoves:
+  on: bool
+  starts: List<int>
+  ends: List<int>
+  to: List<int>
+  after: int
+  to_after: int
+  // Whether every region at or past the slots' end (`after`), the passes'
+  // sections, sits now where the slots' end's move puts it, at its size:
+  // then an id in none of them moves as that end did (`csMapNode`).
+  past_same: bool = true
+  // The lines' moves, as the ids' (`csMapLine`): each file's lines then,
+  // their end then and their first line now (-1 where this build has the
+  // file not, or at another size). Off where no line moved.
+  lines_on: bool = false
+  line_starts: List<int> = []
+  line_ends: List<int> = []
+  line_to: List<int> = []
+
+fn noNodeMoves() -> NodeMoves:
+  NodeMoves(on: false, starts: [], ends: [], to: [], after: 0, to_after: 0)
+
+// The first id of a local's function's numbering (typer_functions.lsc,
+// `localBase`): a local id is `(fid + 1) * 2^24 + k`.
+fn csLocalUnit() -> int:
+  16777216
+
+// Node or local id `id` as reader `r` moves it (`UnitReader.node_moves`):
+// a node id by its region's move; a local id by its function's node's,
+// keeping its number in the function. One before the first
+// slot, in a module's slot this build lacks or resized, or at or past its
+// slot's end, stops the entry making sense. One at or past the slots' end
+// moves by its section's move, and one in a section this build lacks or
+// resized stops the entry making sense; one in no section moves as the
+// slots' end did only where every section did (`past_same`), else stops the
+// entry making sense.
+fn csMapNode(mut r: UnitReader, id: int) -> int:
+  m = r.node_moves
+  if not m.on or id < 0: return id
+  unit = csLocalUnit()
+  if id >= unit:
+    fid = id.shiftRight(24).sub(1, saturate)
+    k = id.bitAnd(unit.sub(1, saturate))
+    moved = csMapNode(mut r, fid)
+    return moved.add(1, saturate).mul(unit, saturate).add(k, saturate)
+  if id >= m.after:
+    // A node a pass appended past the slots moves as its section did
+    // (`NodeRegions`' `s` regions): another program, or a module before it
+    // that appends more or less, moves a section by its own amount, not the
+    // slots' end's (a bug seen once: a kept check of lsc/sha256
+    // typed a rest list's node 256 ids off in another program). One in no
+    // section moves as the end did only where every section did too.
+    if csInRegion(id, m.starts, m.ends):
+      return csMoveIn(mut r, id, m.starts, m.ends, m.to)
+    if not m.past_same: return unitsBad(mut r)
+    return id.sub(m.after, saturate).add(m.to_after, saturate)
+  csMoveIn(mut r, id, m.starts, m.ends, m.to)
+
+// Whether `at` sits in one of the regions (sorted `starts`, each one's
+// `ends`).
+fn csInRegion(at: int, starts: List<int>, ends: List<int>) -> bool:
+  k = csFirstAtLeast(starts, at.add(1, saturate)).sub(1, saturate)
+  k >= 0 and at < (ends.get(k) ?: 0)
+
+// `at` moved by the region it sits in (`RegionMoves`: sorted `starts`,
+// each one's `ends` and `to`); one in no region, or in one with no place
+// now (-1), stops the entry making sense.
+fn csMoveIn(mut r: UnitReader, at: int, starts: List<int>, ends: List<int>, to: List<int>) -> int:
+  let low = 0
+  let high = starts.length()
+  while low < high:
+    middle = low.add(high.sub(low, saturate) / 2, saturate)
+    first = starts.get(middle) ?: break
+    if first <= at: now low = middle.add(1, saturate) else: now high = middle
+  if low == 0: return unitsBad(mut r)
+  k = low.sub(1, saturate)
+  end = ends.get(k) ?: return unitsBad(mut r)
+  if at >= end: return unitsBad(mut r)
+  target = to.get(k) ?: -1
+  if target < 0: return unitsBad(mut r)
+  start = starts.get(k) ?: 0
+  target.add(at.sub(start, saturate), saturate)
+
+// A program's regions of node ids, by what they belong to: each module's slot by its prefix, then each
+// pass's section past the slots by its module's prefix and its ordinal
+// among that module's sections, then the slots' end.
+struct NodeRegions:
+  names: List<str>
+  starts: List<int>
+  ends: List<int>
+  after: int
+  // Its regions of lines: each file's, by its name, from its first line
+  // in the program's text (`Program.file_starts`) to the next file's,
+  // the last file's `csLinesEnd()` past its first: so it is the same size
+  // wherever it starts (a grown last file is its edited module's, whose
+  // runs miss). A file of a module of several
+  // files has a line slot of its own (modules.lsc, `fileLineSlot`), and each
+  // module's lines follow the last one's: a module added, removed or grown
+  // past its line slot moves every later file's lines, which a delta
+  // holds as they are (`csPutLine`).
+  line_names: List<str> = []
+  line_starts: List<int> = []
+  line_ends: List<int> = []
+
+fn noNodeRegions() -> NodeRegions:
+  NodeRegions(names: [], starts: [], ends: [], after: 0)
+
+// A program's regions of node ids: each module's slot, and each section
+// appended past the slots, by name; and each file's lines.
+// A module whose files have slots of their own (`files`: each module's
+// files' first node ids, the base first, and `file_names` their files, as
+// check_cache.lsc's `checkFileRegions` gives them) is a region a file: its
+// first file's under the module's name, each later one's as `f <prefix>
+// <file>`. So a file that outgrows its slot moves the later files' regions
+// whole, and a kept entry of a later file's group reads its ids where they
+// moved, where with one region a module it could not (the group keys held
+// every group's bounds so that such an entry missed: a function added to
+// one file of a large core module missed all its groups, Nov 29).
+fn nodeRegionsOf(
+  program: Program
+  files: List<List<int>> = []
+  file_names: List<List<str>> = []
+  // Each module's end for its last file's region where it has several
+  // files (-1 for its slot's end): where the last file's own slot ends, so
+  // the spare the module's slot keeps past it, which a file before it that
+  // outgrows its slot shrinks, is in no region, and an edit inside the
+  // last file's slot resizes none.
+  file_ends: List<int> = []
+) -> NodeRegions:
+  mut names: List<str> = []
+  mut starts: List<int> = []
+  mut ends: List<int> = []
+  bases = program.module_bases
+  let k = 0
+  for base in bases:
+    prefix = program.module_prefixes.get(k) ?: f'#${k}'
+    end = bases.get(k.add(1, saturate)) ?: program.linked_nodes
+    at = files.get(k) ?: []
+    called = file_names.get(k) ?: []
+    let i = 0
+    let from = base
+    for next in at:
+      if i == 0:
+        now i = 1
+        continue
+      now names.push(
+        if i == 1: "m " + prefix else: f'f ${prefix} ${called.get(i.sub(1, saturate)) ?: f'#${i}'}'
+      )
+      now starts.push(from)
+      now ends.push(next)
+      now from = next
+      now i = i.add(1, saturate)
+    now names.push(
+      if i <= 1: "m " + prefix else: f'f ${prefix} ${called.get(i.sub(1, saturate)) ?: f'#${i}'}'
+    )
+    now starts.push(from)
+    last_end = file_ends.get(k) ?: -1
+    now ends.push(if i > 1 and last_end >= from: last_end else: end)
+    now k = k.add(1, saturate)
+  mut counts = Map<int, int>()
+  for sec in program.appended_sections:
+    n = counts.get(sec.module) ?: 0
+    now counts[sec.module] = n.add(1, saturate)
+    owner = program.module_prefixes.get(sec.module) ?: f'#${sec.module}'
+    now names.push(f's ${owner} ${n}')
+    now starts.push(sec.start)
+    now ends.push(sec.end)
+  mut line_names: List<str> = []
+  mut line_starts: List<int> = []
+  mut line_ends: List<int> = []
+  let f = 0
+  for start in program.file_starts:
+    now line_names.push("l " + (program.files.get(f) ?: f'#${f}'))
+    now line_starts.push(start)
+    now line_ends.push(
+      program.file_starts.get(f.add(1, saturate)) ?: start.add(csLinesEnd(), saturate)
+    )
+    now f = f.add(1, saturate)
+  NodeRegions(
+    names: names
+    starts: starts
+    ends: ends
+    after: program.linked_nodes
+    line_names: line_names
+    line_starts: line_starts
+    line_ends: line_ends
+  )
+
+// How far the last file's lines run (`NodeRegions.line_ends`): past any.
+fn csLinesEnd() -> int:
+  1099511627776
+
+fn csPutRegions(mut out: Bytes, g: NodeRegions):
+  putInt(mut out, g.names.length())
+  let i = 0
+  for name in g.names:
+    csText(mut out, name)
+    putInt(mut out, g.starts.get(i) ?: 0)
+    putInt(mut out, g.ends.get(i) ?: 0)
+    now i = i.add(1, saturate)
+  putInt(mut out, g.after)
+  putInt(mut out, g.line_names.length())
+  now i = 0
+  for name in g.line_names:
+    csText(mut out, name)
+    putInt(mut out, g.line_starts.get(i) ?: 0)
+    putInt(mut out, g.line_ends.get(i) ?: 0)
+    now i = i.add(1, saturate)
+
+// The sha256 of `g` as `csPutRegions` writes it; empty for no regions.
+fn csRegionsDigest(g: NodeRegions) -> Bytes:
+  if g.names.length() == 0: return Bytes.withCapacity(0)
+  mut out = Bytes.withCapacity(65536)
+  csPutRegions(mut out, g)
+  hash.sha256(out).finish()
+
+// `c` placing its ids in `regions`, with how ids move from each of
+// `prior` (`CsCtx.moves_by`; one whose digest is `regions`' moves none).
+fn csCtxRegions(c: CsCtx, regions: NodeRegions, prior: List<NodeRegions>) -> CsCtx:
+  own = csRegionsDigest(regions)
+  mut moves_by = Map<str, NodeMoves>()
+  if own.length() > 0:
+    for then in prior:
+      d = csRegionsDigest(then)
+      if d.length() == 0 or d == own: continue
+      now moves_by[d.hex()] = nodeMovesOf(then, regions)
+  CsCtx(...c, regions: regions, regions_digest: own, moves_by: moves_by)
+
+fn csTakeRegions(mut r: UnitReader) -> NodeRegions:
+  n = takeCount(mut r)
+  mut names: List<str> = []
+  mut starts: List<int> = []
+  mut ends: List<int> = []
+  while names.length() < n and not r.bad:
+    now names.push(csTakeText(mut r))
+    now starts.push(takeInt(mut r))
+    now ends.push(takeInt(mut r))
+  after = takeInt(mut r)
+  line_count = takeCount(mut r)
+  mut line_names: List<str> = []
+  mut line_starts: List<int> = []
+  mut line_ends: List<int> = []
+  while line_names.length() < line_count and not r.bad:
+    now line_names.push(csTakeText(mut r))
+    now line_starts.push(takeInt(mut r))
+    now line_ends.push(takeInt(mut r))
+  NodeRegions(
+    names: names
+    starts: starts
+    ends: ends
+    after: after
+    line_names: line_names
+    line_starts: line_starts
+    line_ends: line_ends
+  )
+
+// How ids stored in regions `then` move to regions `later`: each region by
+// its name, kept only where its size is the same (a region that grew or
+// shrank is the edited module's, whose runs miss anyway); off where
+// nothing moved.
+fn nodeMovesOf(then: NodeRegions, later: NodeRegions) -> NodeMoves:
+  nodes = regionMovesOf(then.names, then.starts, then.ends, later.names, later.starts, later.ends)
+  lines = regionMovesOf(
+    then.line_names
+    then.line_starts
+    then.line_ends
+    later.line_names
+    later.line_starts
+    later.line_ends
+  )
+  if nodes.same and then.after == later.after and lines.same: return noNodeMoves()
+  // Each region past the slots' end, where the end's move puts it.
+  let past_same = true
+  let i = 0
+  for start in nodes.starts:
+    if start >= then.after:
+      want = start.sub(then.after, saturate).add(later.after, saturate)
+      if (nodes.to.get(i) ?: -1) != want: now past_same = false
+    now i = i.add(1, saturate)
+  NodeMoves(
+    on: true
+    starts: nodes.starts
+    ends: nodes.ends
+    to: nodes.to
+    after: then.after
+    to_after: later.after
+    past_same: past_same
+    lines_on: not lines.same
+    line_starts: lines.starts
+    line_ends: lines.ends
+    line_to: lines.to
+  )
+
+// Regions sorted by where they started then, each with its first place
+// now where its name is there at the same size, else -1; `same` where
+// every one sits where it sat and there are as many now.
+struct RegionMoves:
+  starts: List<int>
+  ends: List<int>
+  to: List<int>
+  same: bool
+
+fn regionMovesOf(
+  names: List<str>
+  starts: List<int>
+  ends: List<int>
+  later_names: List<str>
+  later_starts: List<int>
+  later_ends: List<int>
+) -> RegionMoves:
+  mut at = Map<str, int>()
+  let i = 0
+  for name in later_names:
+    now at[name] = i
+    now i = i.add(1, saturate)
+  mut order: List<int> = []
+  let j = 0
+  for _ in names:
+    now order.push(j)
+    now j = j.add(1, saturate)
+  sorted = order.sortedWith((a, b) => (starts.get(a) ?: 0).compare(starts.get(b) ?: 0))
+  mut out_starts: List<int> = []
+  mut out_ends: List<int> = []
+  mut to: List<int> = []
+  let same = names.length() == later_names.length()
+  for k in sorted:
+    start = starts.get(k) ?: 0
+    end = ends.get(k) ?: 0
+    let target = -1
+    if n := at.get(names.get(k) ?: ""):
+      now_start = later_starts.get(n) ?: 0
+      now_end = later_ends.get(n) ?: 0
+      if now_end.sub(now_start, saturate) == end.sub(start, saturate): now target = now_start
+    if target != start: now same = false
+    now out_starts.push(start)
+    now out_ends.push(end)
+    now to.push(target)
+  RegionMoves(starts: out_starts, ends: out_ends, to: to, same: same)
+
+// Line `line` as reader `r` moves it (`NodeMoves.lines_on`): by its file's
+// move. 0 or less, no line, stays; one outside every file, or in a file
+// this build lacks or resized, stops the entry making sense.
+fn csMapLine(mut r: UnitReader, line: int) -> int:
+  m = r.node_moves
+  if not m.lines_on or line <= 0: return line
+  csMoveIn(mut r, line, m.line_starts, m.line_ends, m.line_to)
+
+// A line read from `r`, moved (`csMapLine`).
+fn csTakeLine(mut r: UnitReader) -> int:
+  line = takeInt(mut r)
+  csMapLine(mut r, line)
+
+// A list of node or local ids, each moved (`csMapNode`).
+fn csTakeNodes(mut r: UnitReader) -> List<int>:
+  n = takeCount(mut r)
+  mut out: List<int> = []
+  while out.length() < n and not r.bad:
+    now out.push(csTakeNode(mut r))
+  out
+
+// Text `text` with each closure type variable's name in it,
+// `closure<N>` (typer_closures.lsc), naming its literal's node `N` where
+// reader `r` moves it (`csMapNode`); as it is where nothing moves.
+fn csMapClosureText(mut r: UnitReader, text: str) -> str:
+  if not r.node_moves.on or not text.contains("closure"): return text
+  bytes = text.bytes()
+  mut out = Bytes.withCapacity(bytes.length().add(8, saturate))
+  let from = 0
+  let at = 0
+  while at < bytes.length():
+    end = closureVariableEnd(bytes, at)
+    if end < 0:
+      now at = at.add(1, saturate)
+      continue
+    now out.append(bytes.slice(from, at.add(7, saturate)) ?: Bytes.withCapacity(0))
+    let id = 0
+    let k = at.add(7, saturate)
+    while k < end:
+      now id = id.mul(10, saturate).add(int(bytes.get(k) ?: 48).sub(48, saturate), saturate)
+      now k = k.add(1, saturate)
+    now out.append(csMapNode(mut r, id).text().bytes())
+    now at = end
+    now from = end
+  now out.append(bytes.slice(from, bytes.length()) ?: Bytes.withCapacity(0))
+  out.textLossy()
+
+fn csTakeNode(mut r: UnitReader) -> int:
+  id = takeInt(mut r)
+  csMapNode(mut r, id)
+
+fn csTakeTypeList(mut r: UnitReader) -> List<int>:
+  n = takeCount(mut r)
+  mut out: List<int> = []
+  while out.length() < n and not r.bad:
+    now out.push(csTakeType(mut r))
+  out
+
+fn csTakeIntTypes(mut r: UnitReader, mut m: Map<int, int>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeNode(mut r)
+    v = csTakeType(mut r)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+// `csTakeIntTypes` for the typer's `types`, which also logs each node it
+// writes in `log`, as the typer's `record` does (typer.lsc, `typed_log`),
+// so `resolveClosureAliases`' index reads it.
+fn csTakeIntTypesLogged(mut r: UnitReader, mut m: Map<int, int>, apply: bool, mut log: List<int>):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeNode(mut r)
+    v = csTakeType(mut r)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply:
+      now m[k] = v
+      now log.push(k)
+    now i = i.add(1, saturate)
+
+fn csTakeTypeBools(mut r: UnitReader, mut m: Map<int, bool>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeType(mut r)
+    v = takeBool(mut r)
+    if r.types_from >= 0:
+      if held := m.get(k):
+        if held != v: csCacheDiffers(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+fn csTakeTypeLists(mut r: UnitReader, mut m: Map<int, List<int>>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeType(mut r)
+    v = csTakeTypeList(mut r)
+    if r.types_from >= 0:
+      if held := m.get(k):
+        if held != v: csCacheDiffers(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+fn csTakeTypeFields(mut r: UnitReader, mut m: Map<int, List<FieldInfo>>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeType(mut r)
+    count = takeCount(mut r)
+    mut fields: List<FieldInfo> = []
+    while fields.length() < count and not r.bad:
+      name = csTakeText(mut r)
+      declared = csTakeDeclared(mut r)
+      now fields.push(FieldInfo(name: name, declared: declared, mutable: takeBool(mut r)))
+    if r.types_from >= 0:
+      if held := m.get(k):
+        if not csSameFields(held, fields): csCacheDiffers(mut r)
+    if apply: now m[k] = fields
+    now i = i.add(1, saturate)
+
+fn csTakeTextTypes(mut r: UnitReader, mut m: Map<str, int>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeText(mut r)
+    v = csTakeType(mut r)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+// `Typer.own_probes`, each key's type remapped (`csMapProbe`).
+fn csTakeProbes(mut r: UnitReader, mut m: Map<str, bool>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    written = csTakeText(mut r)
+    k = csMapProbe(mut r, csMapProbeNode(mut r, written))
+    v = takeBool(mut r)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+// An `own_probes` key with its node moved where reader `r` moves ids
+// (`csMapNode`): its second word.
+fn csMapProbeNode(mut r: UnitReader, key: str) -> str:
+  if not r.node_moves.on: return key
+  words = key.split(" ")
+  node = int.parse(words.get(1) ?: "")
+  if node is ParseError:
+    unitsBad(mut r)
+    return key
+  mut out: List<str> = []
+  let i = 0
+  for w in words:
+    now out.push(if i == 1: csMapNode(mut r, node).text() else: w)
+    now i = i.add(1, saturate)
+  out.join(" ")
+
+// An `own_probes` key, `has <node> <method> <type>` or `takes <node>
+// <method> <type>` (typer.lsc, `hasBuiltinMethod`, `ownFunctionTakes`),
+// with its type remapped. A remapping read of a key of another form stops
+// the entry making sense, so a new form fails loudly rather than keeping
+// a stale type id.
+fn csMapProbe(mut r: UnitReader, key: str) -> str:
+  if r.types_from < 0: return key
+  if not key.startsWith("has ") and not key.startsWith("takes "):
+    unitsBad(mut r)
+    return key
+  at = key.lastIndexOf(" ") ?: return key
+  head = key.slice(0, at.add(1, saturate)) ?: ""
+  ty = int.parse(key.slice(at.add(1, saturate), key.length()) ?: "")
+  if ty is ParseError:
+    unitsBad(mut r)
+    return key
+  head + f'${csMapType(mut r, ty)}'
+
+// `Typer.resolved_methods`, each value's type remapped (`csMapResolved`).
+fn csTakeResolved(mut r: UnitReader, mut m: Map<int, str>, apply: bool):
+  n = takeCount(mut r)
+  let i = 0
+  while i < n and not r.bad:
+    k = csTakeNode(mut r)
+    written = csTakeText(mut r)
+    v = csMapResolved(mut r, written)
+    if r.types_from >= 0 and m.has(k): csClash(mut r)
+    if apply: now m[k] = v
+    now i = i.add(1, saturate)
+
+// What a method call resolved to (typer.lsc, `noteResolved`), with the
+// type id that `To|<type>|<mode>`, `NumericConvert|<type>|<mode>|<clamps>`
+// and `ForeignCall|<type>` hold remapped. Every other form holds no type
+// id.
+fn csMapResolved(mut r: UnitReader, text: str) -> str:
+  if r.types_from < 0: return text
+  parts = text.split("|")
+  head = parts.get(0) ?: ""
+  if head != "To" and head != "NumericConvert" and head != "ForeignCall": return text
+  ty = int.parse(parts.get(1) ?: "")
+  if ty is ParseError:
+    unitsBad(mut r)
+    return text
+  mut out = [head, f'${csMapType(mut r, ty)}']
+  for rest in parts.slice(2, parts.length()) ?: []:
+    now out.push(rest)
+  out.join("|")
+
+// The `Env.interned` key of type `info`, as the `Env` method that added
+// it made it (types.lsc): `withUnit`'s, by its text, for an integer with
+// a unit, and `typeKey`'s of its kind, name, closure and parts for any
+// other (`primitive`, `intern`).
+fn csInternKey(info: TypeInfo) -> str:
+  if info.kind == "int" and info.unit != "": return typeKey("int", info.text, -1, [])
+  typeKey(info.kind, info.name, info.closure, info.parts)
+
+// The types a run interned, each with its kind, then their `Env.interned`
+// keys (`csPutTypes`), added to `env` where `apply` holds. A reader that
+// remaps (`UnitReader.types_from`, the run's first new type) interns each
+// type again, its parts remapped: one whose key `env` holds maps to that
+// type, and any other is added and maps to its new id
+// (`UnitReader.type_map`), in the run's order. Each key is made again
+// from the remapped type (`csInternKey`); the key the delta holds must be
+// the one its type gave before the remap, at its place, or the entry
+// stops making sense.
+fn csTakeTypes(mut r: UnitReader, mut env: Env, apply: bool):
+  type_count = takeCount(mut r)
+  if r.types_from < 0:
+    mut env_types = env.types
+    now env.types = []
+    mut kinds = env.kinds
+    now env.kinds = []
+    mut closure_ids = env.closure_ids
+    now env.closure_ids = []
+    let i = 0
+    while i < type_count and not r.bad:
+      info = csTakeTypeInfo(mut r)
+      if apply:
+        now env_types.push(info)
+        now kinds.push(info.kind)
+        now closure_ids.push(info.closure)
+      now i = i.add(1, saturate)
+    now env.types = env_types
+    now env.kinds = kinds
+    now env.closure_ids = closure_ids
+    mut interned = env.interned
+    now env.interned = Map<str, int>()
+    if r.node_moves.on:
+      // Each key names its type's closure literal and closure variables
+      // by node: made again from the type as it was moved.
+      n = takeCount(mut r)
+      let ki = 0
+      while ki < n and not r.bad:
+        _ = csTakeText(mut r)
+        v = csTakeType(mut r)
+        if apply:
+          key = csInternKey(env.types.get(v) ?: noTypeInfo())
+          if r.types_from >= 0 and interned.has(key): csClash(mut r)
+          now interned[key] = v
+        now ki = ki.add(1, saturate)
+    else:
+      csTakeTextTypes(mut r, mut interned, apply)
+    now env.interned = interned
+    return
+  // Each type and key as the run wrote them, its parts' ids its own.
+  types_from = r.types_from
+  now r.types_from = -1
+  mut written: List<TypeInfo> = []
+  while written.length() < type_count and not r.bad:
+    now written.push(csTakeTypeInfo(mut r))
+  key_count = takeCount(mut r)
+  if key_count != type_count: unitsBad(mut r)
+  let k = 0
+  while k < key_count and not r.bad:
+    key = csTakeText(mut r)
+    id = takeInt(mut r)
+    // Where ids moved, the key as written names them as they were; the
+    // key is made again from the moved type below.
+    if id != types_from.add(k, saturate):
+      unitsBad(mut r)
+    elif not r.node_moves.on and key != csInternKey(written.get(k) ?: noTypeInfo()):
+      unitsBad(mut r)
+    now k = k.add(1, saturate)
+  now r.types_from = types_from
+  // Then each again, in order: a part names a type of the start's or one
+  // of the run's before it.
+  mut map: List<int> = []
+  let next = env.types.length()
+  for info in written:
+    if r.bad: break
+    mut parts: List<Declared> = []
+    for p in info.parts:
+      let ty = p.ty
+      if ty >= types_from: now ty = map.get(ty.sub(types_from, saturate)) ?: unitsBad(mut r)
+      now parts.push(Declared(...p, ty: ty))
+    mapped = TypeInfo(...info, parts: parts)
+    key = csInternKey(mapped)
+    if found := env.interned.get(key):
+      // Amendment 1, item 5: a type that shares its key with one the state
+      // holds must be that type, display text and all.
+      if not csSameInfo(mapped, env.info(found)):
+        csTypeDiffers(mut r)
+      now map.push(found)
+      continue
+    if apply: now env.addType(key, mapped)
+    now map.push(next)
+    now next = next.add(1, saturate)
+  now r.type_map = map
+
+// A merge's reasons to check a run again rather than replay its job's
+// delta (check_cache.lsc, `checkMerge`),
+// found as a remapping read (`r.types_from` at 0 or more) reads the delta
+// against the state it goes onto, before any of it is added. The first
+// reason stays in `r.refused`.
+fn csRefuse(mut r: UnitReader, why: str):
+  if r.refused == "": now r.refused = why
+
+// A table's key the state already holds, outside the eight `Env` caches:
+// an earlier run wrote the entry the job wrote.
+fn csClash(mut r: UnitReader):
+  csRefuse(mut r, "a key an earlier run wrote")
+
+// An entry of the eight `Env` caches the state holds at the key, with
+// another value once remapped (amendment 1, check 1.1).
+// "The same value" means the same bytes in the state: the caches hold
+// bools, `key_types` a `List<int>` and `field_cache` a `List<FieldInfo>`,
+// and none holds a Map, a Set or a float, whose `==` can hold where the
+// order or the encoding differs (docs/m26-recursive-types.md). The first
+// two compare with `!=`; the fields compare by their encoding
+// (`csSameFields`), as a type does (`csSameInfo`).
+fn csCacheDiffers(mut r: UnitReader):
+  csRefuse(mut r, "a cache entry with another value (check 1.1)")
+
+// A type the state holds by the key of one the job made, with another
+// `TypeInfo` (amendment 1, item 5).
+fn csTypeDiffers(mut r: UnitReader):
+  csRefuse(mut r, "a type of the same key with another text (item 5)")
+
+fn csSameInfo(a: TypeInfo, b: TypeInfo) -> bool:
+  mut x = Bytes.withCapacity(256)
+  csPutTypeInfo(mut x, exactCs(), a)
+  mut y = Bytes.withCapacity(256)
+  csPutTypeInfo(mut y, exactCs(), b)
+  x == y
+
+fn csSameFields(a: List<FieldInfo>, b: List<FieldInfo>) -> bool:
+  if a.length() != b.length(): return false
+  mut x = Bytes.withCapacity(256)
+  mut y = Bytes.withCapacity(256)
+  for f in a:
+    csText(mut x, f.name)
+    csPutDeclared(mut x, exactCs(), f.declared)
+    putBool(mut x, f.mutable)
+  for f in b:
+    csText(mut y, f.name)
+    csPutDeclared(mut y, exactCs(), f.declared)
+    putBool(mut y, f.mutable)
+  x == y

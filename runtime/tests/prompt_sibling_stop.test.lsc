@@ -1,0 +1,412 @@
+// A task blocked in a sleep or a read stops at once when a sibling's
+// failure, or a wait for a stopped task, not `h.cancel()`, asks it to
+// (prompt_cancel.test.lsc has `h.cancel()`'s own cases and why the stop
+// was slow). Each way the runtime asks other tasks to stop nudges the
+// readiness thread (runtime/tasks.lsc, `stopNudge`); the cases here reach
+// these five:
+//
+// 1. a grouped wait with `!` in a `tasks.all:` block whose other element
+//    fails (`lsc.task_wait_group`, `taskWaitGroup`);
+// 2. a `tasks.all:` block's `task f(x)!` that fails, at the block's end
+//    (`lsc_task_join_bubbling`, `taskJoinBubbling`);
+// 3. a `!` exit from a `tasks.all:` block, which stops the tasks it
+//    started and has not waited for (`lsc_task_cancel_since`,
+//    `taskCancelSince`);
+// 4. the same from a `tasks.settle:` block inside one, which stops only
+//    the outer block's tasks (`lsc_task_cancel_between`,
+//    `taskCancelBetween`);
+// 5. a wait for a task that stopped (`x <= h`), which asks the waiter, and
+//    so the tasks it owns, to stop (`lsc_task_wait`, `stopCurrent`). The
+//    test cancels the stopped task, `b`, itself: `h.cancel()` stops `b`
+//    without stopping its caller, and its own nudge comes before the mark
+//    below. Only then does the waiter take the mark and wait for `b`. The
+//    waiter's own stop then reaches its blocked task through
+//    `cancelLocked`, so the stop's exit from the waiter's `tasks.all:`
+//    block, which calls `taskCancelSince` as a `!` exit does, asks nothing
+//    new and nudges nothing; the test waits for the waiter at a
+//    `tasks.settle:` block's end, which asks nothing either. A service
+//    call whose method stopped asks its caller through the same
+//    `stopCurrent` (`lsc.task_stop_current`).
+//
+// Each blocked task waits 60 s or for a byte that never comes. Before a
+// try starts it, the try puts on a channel how many requests the
+// readiness thread has pending (blocked_poll.lsc, `pollWaiting`); a try
+// whose count failed starts nothing and fails. The side that asks for the
+// stop (the failing task in cases 1 to 4, the waiter in case 5, after the
+// test has stopped `b`) takes that count, sleeps 100 ms, so the blocked
+// task has parked, then waits for blocked_poll.lsc's `pollMark`: the
+// thread is in a wait that began after the mark, after a pass that left
+// more requests pending than before, the blocked task's among them. It
+// puts the mark on the channel and asks (it fails, or waits for the
+// stopped task). The case's time runs from the mark until the block that
+// stops the blocked task has ended. As in prompt_cancel.test.lsc, with
+// nothing else ready, that wait ends within 10 ms of the mark only at a
+// wake, so without a nudge no try takes less than 10 ms, however the
+// tasks and threads are scheduled; and a blocked task waits 60 s, so a
+// try within the bound means it was stopped. The bound and the tries are
+// blocked_poll.lsc's, shared with prompt_cancel.test.lsc for the same
+// reasons: a case passes on its first try under 9 ms, and gives up after
+// 20 (the comment above blocked_poll.lsc's `promptBoundMicros` says why).
+// Native only: these tests are of the native runtime's scheduler and
+// I/O, and none has run on node (`lsc test --target node` skipped this
+// folder whole until each file's own `// targets:` line counted).
+// targets: native
+import lsc/testing.{expect}
+
+// The blocked side: a 60 s sleep, or a read of a socket that never sends.
+fn sleeps[clock]() -> int | IoError:
+  await clock.sleepMs(60000)
+  1
+
+fn reads(stream: Stream) -> int | IoError:
+  let s = stream
+  _ <= s.read(max: 64)
+  1
+
+// The count on `marks`, then 100 ms for the blocked side to park, and the
+// mark on `marks` (-1 if none came, or if there was no count): the asking
+// side's part.
+fn markAfter[fs, clock](marks: Channel<int>):
+  b <= marks.receive()
+  await clock.sleepMs(100)
+  mark <= pollMark(b ?: -1)
+  _ <= marks.send(mark)
+
+// The failing side: the mark, then the failure.
+fn failsNow[fs, clock](marks: Channel<int>) -> int | IoError:
+  await markAfter(marks)
+  InvalidError(message: "failed")
+
+// 1.
+fn groupSleep[fs, clock, task](marks: Channel<int>) -> int | IoError:
+  let total = 0
+  tasks.all:
+    [a, b] <= [sleeps()!, failsNow(marks)!]
+    now total = a.add(b, saturate)
+  total
+
+fn groupRead[fs, clock, task](s: Stream, marks: Channel<int>) -> int | IoError:
+  let total = 0
+  tasks.all:
+    [a, b] <= [reads(s)!, failsNow(marks)!]
+    now total = a.add(b, saturate)
+  total
+
+// 2.
+fn bubbleSleep[fs, clock, task](marks: Channel<int>) -> int | IoError:
+  tasks.all:
+    task sleeps()!
+    task failsNow(marks)!
+  0
+
+fn bubbleRead[fs, clock, task](s: Stream, marks: Channel<int>) -> int | IoError:
+  tasks.all:
+    task reads(s)!
+    task failsNow(marks)!
+  0
+
+// 3.
+fn exitSleep[fs, clock, task](marks: Channel<int>) -> int | IoError:
+  tasks.all:
+    task sleeps()
+    x <= failsNow(marks)!
+    _ = x
+  0
+
+fn exitRead[fs, clock, task](s: Stream, marks: Channel<int>) -> int | IoError:
+  tasks.all:
+    task reads(s)
+    x <= failsNow(marks)!
+    _ = x
+  0
+
+// 4.
+fn betweenSleep[fs, clock, task](marks: Channel<int>) -> int | IoError:
+  tasks.all:
+    task sleeps()
+    tasks.settle:
+      x <= failsNow(marks)!
+      _ = x
+  0
+
+fn betweenRead[fs, clock, task](s: Stream, marks: Channel<int>) -> int | IoError:
+  tasks.all:
+    task reads(s)
+    tasks.settle:
+      x <= failsNow(marks)!
+      _ = x
+  0
+
+// 5. The waiter: it owns the blocked task, and once the test has stopped
+// `b`, notes the mark and waits for `b`.
+fn waitsStoppedSleep[fs, clock, task](
+  b: Task<null>
+  go: Channel<int>
+  marks: Channel<int>
+) -> int | IoError:
+  tasks.all:
+    task sleeps()
+    _ <= go.receive()
+    await markAfter(marks)
+    x <= b
+    _ = x
+  0
+
+fn waitsStoppedRead[fs, clock, task](
+  s: Stream
+  b: Task<null>
+  go: Channel<int>
+  marks: Channel<int>
+) -> int | IoError:
+  tasks.all:
+    task reads(s)
+    _ <= go.receive()
+    await markAfter(marks)
+    x <= b
+    _ = x
+  0
+
+// A task blocked in a channel receive, which `h.cancel()` stops.
+fn receivesNothing(ch: Channel<int>) -> null:
+  _ <= ch.receive()
+  null
+
+// The test's side of case 5: `b` gets 100 ms to park, and the waiter with
+// it; then the test stops `b` and lets the waiter go on.
+fn stoppedWait[fs, clock, task](read: bool, s: Stream, marks: Channel<int>) -> null:
+  ch = Channel<int>(capacity: 1)
+  go = Channel<int>(capacity: 1)
+  b = task receivesNothing(ch)
+  tasks.settle:
+    if read: task waitsStoppedRead(s, b, go, marks) else: task waitsStoppedSleep(b, go, marks)
+    await clock.sleepMs(100)
+    _ <= b.cancel()
+    _ <= go.send(1)
+  null
+
+// The microseconds since the mark on `marks`, or -1 if the mark is -1 or
+// none comes within a second: each case's block has ended by now, and
+// its asking side noted the mark before it asked.
+fn sinceMark[clock](marks: Channel<int>) -> int:
+  m <= marks.receive(timeout_ms: 1000)
+  if m is int and m >= 0: return clock.monoNs().sub(m, saturate) / 1000
+  -1
+
+// A connected pair of Unix sockets on `l` at `path`: the accepted end
+// first. Empty if either fails.
+fn pair[net](l: Listener, path: str) -> List<Stream>:
+  c <= net.unix(path)
+  if c is IoError: return []
+  let ll = l
+  s <= ll.accept(timeout_ms: 10000)
+  if s is IoError:
+    let cc = c
+    now cc.close()
+    return []
+  [s, c]
+
+fn closeEnds(streams: List<Stream>):
+  for s in streams:
+    let d = s
+    now d.close()
+
+// One try of case `kind`, sleeping (`read` false) or reading: the
+// microseconds from the asking side's mark to the end, or -1.
+fn once[fs, clock, task, net](kind: int, read: bool, l: Listener, path: str) -> int:
+  marks = Channel<int>(capacity: 1)
+  ends <= pair(l, path)
+  s = ends.get(0) ?: return -1
+  before <= pollWaiting()
+  if before < 0:
+    closeEnds(ends)
+    return -1
+  _ <= marks.send(before)
+  if kind == 1 and read:
+    _ <= groupRead(s, marks)
+  elif kind == 1:
+    _ <= groupSleep(marks)
+  elif kind == 2 and read:
+    _ <= bubbleRead(s, marks)
+  elif kind == 2:
+    _ <= bubbleSleep(marks)
+  elif kind == 3 and read:
+    _ <= exitRead(s, marks)
+  elif kind == 3:
+    _ <= exitSleep(marks)
+  elif kind == 4 and read:
+    _ <= betweenRead(s, marks)
+  elif kind == 4:
+    _ <= betweenSleep(marks)
+  else:
+    await stoppedWait(read, s, marks)
+  took <= sinceMark(marks)
+  closeEnds(ends)
+  took
+
+// Case `kind`, up to `promptTries()` times, until a try is under the
+// bound (`promptWithin`): each try's microseconds.
+fn tryCase[fs, net, listen, clock, task](kind: int, read: bool) -> List<int>:
+  mut took: List<int> = []
+  dir <= fs.makeTempDir("lsc-sibling-stop-")
+  if dir is IoError: return took
+  path = dir + "/s.sock"
+  bound <= listen.unix(path)
+  if bound is Listener:
+    while took.length() < promptTries():
+      t <= once(kind, read, bound, path)
+      now took.push(t)
+      if promptWithin(took): break
+  _ <= fs.removeTree(dir)
+  took
+
+it "a grouped wait's failed element stops a sibling blocked in a sleep at once" [
+  fs
+  net
+  listen
+  clock
+  task
+  env
+  proc
+]:
+  here <= isolatedHere("a grouped wait's failed element stops a sibling blocked in a sleep at once")
+  if not here!: return null
+  took <= tryCase(1, false)
+  expect(promptWithin(took), promptReport("a grouped wait, a sleep", took))!
+
+it "a grouped wait's failed element stops a sibling blocked in a read at once" [
+  fs
+  net
+  listen
+  clock
+  task
+  env
+  proc
+]:
+  here <= isolatedHere("a grouped wait's failed element stops a sibling blocked in a read at once")
+  if not here!: return null
+  took <= tryCase(1, true)
+  expect(promptWithin(took), promptReport("a grouped wait, a read", took))!
+
+it "a failed task in a tasks.all block stops a sibling blocked in a sleep at once" [
+  fs
+  net
+  listen
+  clock
+  task
+  env
+  proc
+]:
+  here <= isolatedHere(
+    "a failed task in a tasks.all block stops a sibling blocked in a sleep at once"
+  )
+  if not here!: return null
+  took <= tryCase(2, false)
+  expect(promptWithin(took), promptReport("a failed task, a sleep", took))!
+
+it "a failed task in a tasks.all block stops a sibling blocked in a read at once" [
+  fs
+  net
+  listen
+  clock
+  task
+  env
+  proc
+]:
+  here <= isolatedHere(
+    "a failed task in a tasks.all block stops a sibling blocked in a read at once"
+  )
+  if not here!: return null
+  took <= tryCase(2, true)
+  expect(promptWithin(took), promptReport("a failed task, a read", took))!
+
+it "a ! exit from a tasks.all block stops its task blocked in a sleep at once" [
+  fs
+  net
+  listen
+  clock
+  task
+  env
+  proc
+]:
+  here <= isolatedHere("a ! exit from a tasks.all block stops its task blocked in a sleep at once")
+  if not here!: return null
+  took <= tryCase(3, false)
+  expect(promptWithin(took), promptReport("a ! exit, a sleep", took))!
+
+it "a ! exit from a tasks.all block stops its task blocked in a read at once" [
+  fs
+  net
+  listen
+  clock
+  task
+  env
+  proc
+]:
+  here <= isolatedHere("a ! exit from a tasks.all block stops its task blocked in a read at once")
+  if not here!: return null
+  took <= tryCase(3, true)
+  expect(promptWithin(took), promptReport("a ! exit, a read", took))!
+
+it "a ! exit from a settle block stops the outer block's task blocked in a sleep at once" [
+  fs
+  net
+  listen
+  clock
+  task
+  env
+  proc
+]:
+  here <= isolatedHere(
+    "a ! exit from a settle block stops the outer block's task blocked in a sleep at once"
+  )
+  if not here!: return null
+  took <= tryCase(4, false)
+  expect(promptWithin(took), promptReport("a settle block's ! exit, a sleep", took))!
+
+it "a ! exit from a settle block stops the outer block's task blocked in a read at once" [
+  fs
+  net
+  listen
+  clock
+  task
+  env
+  proc
+]:
+  here <= isolatedHere(
+    "a ! exit from a settle block stops the outer block's task blocked in a read at once"
+  )
+  if not here!: return null
+  took <= tryCase(4, true)
+  expect(promptWithin(took), promptReport("a settle block's ! exit, a read", took))!
+
+it "a wait for a stopped task stops the waiter's task blocked in a sleep at once" [
+  fs
+  net
+  listen
+  clock
+  task
+  env
+  proc
+]:
+  here <= isolatedHere(
+    "a wait for a stopped task stops the waiter's task blocked in a sleep at once"
+  )
+  if not here!: return null
+  took <= tryCase(5, false)
+  expect(promptWithin(took), promptReport("a wait for a stopped task, a sleep", took))!
+
+it "a wait for a stopped task stops the waiter's task blocked in a read at once" [
+  fs
+  net
+  listen
+  clock
+  task
+  env
+  proc
+]:
+  here <= isolatedHere(
+    "a wait for a stopped task stops the waiter's task blocked in a read at once"
+  )
+  if not here!: return null
+  took <= tryCase(5, true)
+  expect(promptWithin(took), promptReport("a wait for a stopped task, a read", took))!

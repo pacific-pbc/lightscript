@@ -1,0 +1,1072 @@
+// `lsc build --target dom --callable x.dom.lsc -o x` (docs/j1-js-backend.md, "A
+// callable for CDP"): the program as one JavaScript function expression, `function
+// (op, args, node) {... }`, for CDP's `Runtime.callFunctionOn`, and the sha256 of its
+// bytes. `node` is the one bound `dom.Node` an op may declare.
+//
+// The source has no `main`. It declares `pub struct State` (every field has a
+// default) and `pub fn <op>(mut s: State, a: A) -> R` for each op, among them
+// `read` and `dispose`. The build checks that shape (`callableModel`), then
+// appends to the source one small LightScript dispatcher (`callableDispatcher`)
+// and checks and builds the whole as a library, so that `op` picks an op and
+// `args` is decoded by `json.decode<A>` and the receipt encoded by
+// `json.encode<R>`, the typed decoder and encoder every program uses. The
+// frame (`callableFile`) puts the shaken runtime and the program inside the
+// function, behind a first statement that returns the instance an earlier call
+// made.
+
+import sha256
+
+// An op: its name, the struct of its argument and of its receipt, and
+// whether encoding the receipt may fail (`callableMayFail`), and whether it
+// declares the bound node (`node: dom.Node`, first after the State).
+struct CallableOp:
+  name: str
+  arg: str
+  receipt: str
+  can_fail: bool
+  caps: List<str>
+  node: bool = false
+
+// The ops, and the source's `pub fn event` (whether it has one, and the
+// capabilities it lists).
+struct CallableModel:
+  ops: List<CallableOp>
+  has_event: bool = false
+  event_caps: List<str> = []
+
+// A built callable: its text, the sha256 (lowercase hex) of its bytes, and
+// the warnings of the check, and the files the check loaded (the callable's
+// own and each module it imports), which `migrate` holds to its file rules.
+struct CallableOutput:
+  js: str
+  digest: str
+  warnings: List<str>
+  files: List<str> = []
+
+// The files a build wrote.
+struct CallableWritten:
+  js_path: str
+  digest_path: str
+
+fn callableElsewhere() -> str:
+  "`--callable` builds a callable for CDP's `Runtime.callFunctionOn` from a `.dom.lsc` file: use it with `--target dom`, as `lsc build --target dom --callable obs.dom.lsc -o obs`"
+
+fn callableOneFile() -> str:
+  "`--callable` builds one `.dom.lsc` file, not a folder or several files: put the callable's State, ops and structs in one file (it may import `lsc` libraries and `--dep`s)"
+
+// The type names a callable's argument and receipt structs may hold, apart
+// from structs, enums and unions of them declared in the file, `List` and
+// `| null`.
+fn callableLeafTypes() -> List<str>:
+  [
+    "str"
+    "String"
+    "bool"
+    "int"
+    "int8"
+    "int16"
+    "int32"
+    "int64"
+    "int128"
+    "uint8"
+    "uint16"
+    "uint32"
+    "uint64"
+    "uint128"
+    "float64"
+    "float32"
+    "null"
+    "None"
+  ]
+
+// The alias `name` of `program`, or -1.
+fn callableAlias(program: Program, name: str) -> int:
+  for id in program.aliases:
+    if (program.nodes.get(id) ?: continue).text == name: return id
+  -1
+
+// A field's declared type: its first `type` kid, after its doc comment and
+// annotations.
+fn callableFieldType(program: Program, fd: int) -> int:
+  node = program.nodes.get(fd) ?: return -1
+  for kid in node.kids:
+    if (program.nodes.get(kid) ?: continue).kind == "type": return kid
+  -1
+
+fn callableTypeText(program: Program, ty: int) -> str:
+  sourceTypeText(program, ty)
+
+// The error for a type `ty` that a callable's argument or receipt may not
+// hold, on the way `path` of struct names.
+fn callableBadType(program: Program, ty: int, why: str) -> Diagnostic:
+  t = program.nodes.get(ty) ?: noNode()
+  withHelp(
+    diagnostic(
+      t.line
+      t.col
+      f'a callable\'s argument and receipt structs hold data, and `${callableTypeText(program, ty)}` is not: ${why}'
+    )
+    "use `str`, `int` (with a range), `bool`, `float64`, an enum, a `List`, a type `| null`, or a struct, enum or union declared in this file"
+  )
+
+// The first error in the type `ty`, which an argument (`argument`) or a
+// receipt holds, `path` being the structs and aliases above it: a type that
+// is not data, and for an argument, a struct that loosens its decode.
+fn callableCheckType(
+  program: Program
+  ty: int
+  argument: bool
+  path: List<str>
+) -> Diagnostic | null:
+  t = program.nodes.get(ty) ?: return null
+  if t.text == "|" or t.text == "List":
+    for kid in t.kids:
+      bad = callableCheckType(program, kid, argument, path)
+      if bad is Diagnostic: return bad
+    return null
+  if t.text.startsWith(".") or callableLeafTypes().contains(t.text): return null
+  sid = jsStructNode(program, t.text)
+  if sid >= 0:
+    if path.contains(t.text): return null
+    if (program.names.get(sid) ?: []).length() > 0:
+      return callableBadType(program, ty, "a generic struct has no fixed JSON shape")
+    return callableCheckStruct(program, sid, argument, path.concat([t.text]))
+  alias = callableAlias(program, t.text)
+  if alias >= 0:
+    if path.contains(t.text): return null
+    return callableCheckType(program, typeKid(program, alias), argument, path.concat([t.text]))
+  callableBadType(program, ty, "it is not a struct, enum or union declared in this file")
+
+// The first error in struct `sid`: for an argument, the `@wire` marks that
+// make a decode refuse an extra or an absent field, and none of the labels
+// that loosen one; then each field's type.
+fn callableCheckStruct(
+  program: Program
+  sid: int
+  argument: bool
+  path: List<str>
+) -> Diagnostic | null:
+  n = program.nodes.get(sid) ?: return null
+  if argument:
+    wire = annotationIn(program, metaKids(program, sid), "wire")
+    let strict = false
+    if wire >= 0:
+      now strict = (
+        labeledArg(program, wire, "unknown").raw == "reject"
+        and labeledArg(program, wire, "absent").raw == "reject"
+      )
+    if not strict:
+      return withHelp(
+        diagnostic(
+          n.line
+          n.col
+          f'`${n.text}` is reached by an op\'s argument, and a callable\'s arguments refuse an extra or an absent field: it needs `@wire(unknown: reject, absent: reject)`'
+        )
+        f'write `@wire(unknown: reject, absent: reject)` on the line above `struct ${n.text}:`; every struct an argument reaches needs it'
+      )
+    if wire >= 0 and labeledArg(program, wire, "read").kind != "":
+      arg = labeledArg(program, wire, "read")
+      return withHelp(
+        diagnostic(
+          arg.line
+          arg.col
+          f'`${n.text}` says `@wire(read: lenient)`, which reads an argument without the refusals a callable needs'
+        )
+        "remove `read:` from its `@wire`"
+      )
+  for fd in fieldDecls(program, sid):
+    f = program.nodes.get(fd) ?: continue
+    if argument:
+      fw = annotationIn(program, metaKids(program, fd), "wire")
+      if fw >= 0:
+        for arg in catalogArgs(program, fw):
+          if arg.labeled and ["nested", "items", "omit", "bad"].contains(arg.label):
+            return withHelp(
+              diagnostic(
+                arg.line
+                arg.col
+                f'`${n.text}.${f.text}` says `@wire(${arg.label}:)`, which loosens the decode of an argument: a callable refuses what does not match its struct exactly'
+              )
+              f'remove `${arg.label}:` from the field\'s `@wire`'
+            )
+    ty = callableFieldType(program, fd)
+    if ty >= 0:
+      bad = callableCheckType(program, ty, argument, path)
+      if bad is Diagnostic: return bad
+  null
+
+// Whether `json.encode<T>` may fail for the type `ty`: it holds a float, a
+// `@check`, or itself (`encode`'s own list: `lsc doc json`). A wrong guess
+// that it cannot fail is a type error in the dispatcher, so any doubt says
+// it may.
+fn callableMayFail(program: Program, ty: int, path: List<str>) -> bool:
+  t = program.nodes.get(ty) ?: return true
+  if path.length() > 64: return true
+  if t.text == "float64" or t.text == "float32": return true
+  if t.text == "|" or t.text == "List":
+    for kid in t.kids:
+      if callableMayFail(program, kid, path): return true
+    return false
+  sid = jsStructNode(program, t.text)
+  if sid >= 0:
+    if path.contains(t.text): return true
+    if annotationIn(program, metaKids(program, sid), "check") >= 0: return true
+    for fd in fieldDecls(program, sid):
+      if annotationIn(program, metaKids(program, fd), "check") >= 0: return true
+      fty = callableFieldType(program, fd)
+      if fty >= 0 and callableMayFail(program, fty, path.concat([t.text])): return true
+    return false
+  alias = callableAlias(program, t.text)
+  if alias >= 0:
+    if path.contains(t.text): return true
+    return callableMayFail(program, typeKid(program, alias), path.concat([t.text]))
+  false
+
+// A function's capabilities: `clock` (its `monoMs` and `monoNs`, since no
+// function may wait), `dom.read` and `dom.status` (its reads: `visible`,
+// `focused` and `online`; `dom.status.next()` waits, which no function may).
+fn callableCaps(program: Program) -> Diagnostic | null:
+  for f in program.functions:
+    n = program.nodes.get(f) ?: continue
+    for c in program.more.get(f) ?: []:
+      root = capabilityRoot(c)
+      if root == "clock" or c == "dom.read" or c == "dom.status": continue
+      if root == "task":
+        return withHelp(
+          diagnostic(
+            n.line
+            n.col
+            f'`${n.text}` lists `${c}`, and a callable may not start or wait for a task: its ops run to their end in one call'
+          )
+          "remove `task`; an op that needs a later turn keeps what it needs in `State` and finishes on a later call"
+        )
+      return withHelp(
+        diagnostic(
+          n.line
+          n.col
+          f'`${n.text}` lists `${c}`, and a callable may list `clock` (its `monoMs` and `monoNs`), `dom.read` and `dom.status` only'
+        )
+        "a callable has no other capability: it cannot read files, reach the network, log or write the page"
+      )
+  null
+
+// No function waits: `<=`, `await` and `.await` are refused, since a call
+// answers once (`awaitPromise: false`).
+fn callableWaits(program: Program) -> Diagnostic | null:
+  for n in program.nodes:
+    if n.kind == "wait" or n.kind == "await":
+      return withHelp(
+        diagnostic(
+          n.line
+          n.col
+          "a callable's functions may not wait: an op answers in the call that runs it"
+        )
+        "remove the wait; `clock.monoMs()` and `clock.monoNs()` read the clock without one"
+      )
+  null
+
+// `pub struct State`, with a default for every field.
+fn callableState(program: Program) -> Diagnostic | null:
+  let found = -1
+  for sid in program.structs:
+    if (program.nodes.get(sid) ?: continue).text == "State": now found = sid
+  if found < 0:
+    return withHelp(
+      diagnostic(1, 1, "a callable keeps its state in `pub struct State`, and this file has none")
+      "add `pub struct State:` with a default for every field, as `count: int = 0`"
+    )
+  n = program.nodes.get(found) ?: return null
+  if not program.public.contains("State"):
+    return withHelp(
+      diagnostic(n.line, n.col, "`State` is not `pub`: a callable's State is `pub struct State`")
+      "write `pub struct State:`"
+    )
+  for fd in fieldDecls(program, found):
+    f = program.nodes.get(fd) ?: continue
+    if not program.defaults.has(fd):
+      return withHelp(
+        diagnostic(
+          f.line
+          f.col
+          f'`State.${f.text}` has no default: the first call makes `State()`'
+        )
+        f'give it one, as `${f.text}: int = 0`'
+      )
+    fty = callableFieldType(program, fd)
+    if fty >= 0 and callableReachesNode(program, fty, []):
+      return withHelp(
+        diagnostic(
+          f.line
+          f.col
+          f'`State.${f.text}` holds a `dom.Node`, directly or inside another type, and no node outlives a call'
+        )
+        "keep what you read from a node (its text, a `bool`) in State, not the node: a node a later call holds may have left the page"
+      )
+  null
+
+// Whether the type `ty` reaches a `dom.Node`: it is `dom.Node` or `dom.Found`
+// (whose `nodes` are), or a type it holds does: through `| null`, a `List`,
+// a tuple or other type argument, a struct's fields or a union alias.
+// `path` is the structs and aliases above it.
+fn callableReachesNode(program: Program, ty: int, path: List<str>) -> bool:
+  t = program.nodes.get(ty) ?: return false
+  if t.text == "dom.Node" or t.text == "dom.Found": return true
+  if path.length() > 64: return false
+  for kid in t.kids:
+    if callableReachesNode(program, kid, path): return true
+  sid = jsStructNode(program, t.text)
+  if sid >= 0:
+    if path.contains(t.text): return false
+    for fd in fieldDecls(program, sid):
+      fty = callableFieldType(program, fd)
+      if fty >= 0 and callableReachesNode(program, fty, path.concat([t.text])): return true
+    return false
+  alias = callableAlias(program, t.text)
+  if alias >= 0:
+    if path.contains(t.text): return false
+    return callableReachesNode(program, typeKid(program, alias), path.concat([t.text]))
+  false
+
+// The `dom.read` operations whose first argument is a node, the only places
+// the bound node may appear.
+fn callableNodeOps() -> List<str>:
+  ["text", "attr", "value", "matches", "closest", "has", "inView"]
+
+// Whether node `n` is a call of one of `callableNodeOps`, written
+// `dom.read.<op>(...)`.
+fn callableReadsNode(program: Program, n: Node) -> bool:
+  if n.kind != "method" or not callableNodeOps().contains(n.text): return false
+  receiver = program.nodes.get(n.kids.get(0) ?: -1) ?: return false
+  if receiver.kind != "field" or receiver.text != "read": return false
+  base = program.nodes.get(receiver.kids.get(0) ?: -1) ?: return false
+  base.kind == "name" and base.text == "dom"
+
+// The first use of the bound node `name` in the tree at `id` that is not the
+// node argument of a `dom.read` operation: any other name use (an
+// assignment, a field, a list, a return, a comparison, a call of anything but
+// `dom.read`, an interpolation, a closure) and any binding of the same name.
+fn callableNodeUse(program: Program, id: int, name: str) -> Diagnostic | null:
+  n = program.nodes.get(id) ?: return null
+  help = f'the bound node `${name}` may only be the first argument of a `dom.read` operation, as `dom.read.value(${name})`: read what you need from it there and keep that, not the node'
+  if n.kind == "name" and n.text == name:
+    return withHelp(
+      diagnostic(
+        n.line
+        n.col
+        f'`${name}` is the bound node, and it may only be the first argument of a `dom.read` operation'
+      )
+      help
+    )
+  let binds = (
+    ["decl", "assign", "coalesce-assign", "index-assign", "for", "collection-for"].contains(n.kind)
+    and n.text == name
+  )
+  // Only the kinds that bind names count: `program.names` also holds other lists (a fn's or
+  // struct's type parameters), and a named argument such as `Looked(node: ...)` is no binding.
+  binders = [
+    "walrus"
+    "tuple-bind"
+    "closure"
+    "trailing-block"
+    "wait-bind"
+    "for"
+    "collection-for"
+  ]
+  if binders.contains(n.kind) and (program.names.get(id) ?: []).contains(name): now binds = true
+  if binds:
+    return withHelp(
+      diagnostic(n.line, n.col, f'`${name}` is the bound node: no other name or binding may use it')
+      help
+    )
+  let allowed = -1
+  if callableReadsNode(program, n): now allowed = n.kids.get(1) ?: -1
+  for k in n.kids:
+    if k == allowed:
+      arg = program.nodes.get(k) ?: noNode()
+      if arg.kind == "name" and arg.text == name: continue
+    bad = callableNodeUse(program, k, name)
+    if bad is Diagnostic: return bad
+  null
+
+// Whether the parameter `p` is typed exactly `dom.Node`.
+fn callableIsNodeParam(program: Program, p: int) -> bool:
+  param = program.nodes.get(p) ?: return false
+  t = program.nodes.get(param.kids.get(0) ?: -1) ?: return false
+  t.text == "dom.Node" and t.kids.length() == 0
+
+// The error for `pub fn event` (function `f`) where it is not
+// `pub fn event(mut s: State, e: dom.read.Event) -> null`, else null.
+fn callableEventShape(program: Program, f: int) -> Diagnostic | null:
+  n = program.nodes.get(f) ?: return null
+  help = "`event` is the handler of a callable's page events, written `pub fn event(mut s: State, e: dom.read.Event) -> null`; it is never an op, so rename a `pub fn` that is one"
+  params = paramNodes(program, f)
+  for p in params:
+    if callableIsNodeParam(program, p):
+      pn = program.nodes.get(p) ?: noNode()
+      return withHelp(
+        diagnostic(
+          pn.line
+          pn.col
+          "`pub fn event` takes no `dom.Node`: a bound node belongs to the call that was given it, and an event has no call"
+        )
+        help
+      )
+  if (program.names.get(f) ?: []).length() > 0 or params.length() != 2:
+    return withHelp(
+      diagnostic(
+        n.line
+        n.col
+        "`pub fn event` takes two parameters, the State and a `dom.read.Event`"
+      )
+      help
+    )
+  first = program.nodes.get(params.get(0) ?: -1) ?: noNode()
+  second = program.nodes.get(params.get(1) ?: -1) ?: noNode()
+  first_type = program.nodes.get(first.kids.get(0) ?: -1) ?: noNode()
+  second_type = program.nodes.get(second.kids.get(0) ?: -1) ?: noNode()
+  if first.value != 1 or first_type.text != "State" or first_type.kids.length() != 0:
+    return withHelp(
+      diagnostic(
+        first.line
+        first.col
+        f'the first parameter of `event` is `mut ${first.text}: State`'
+      )
+      help
+    )
+  if second.value != 0 or second_type.text != "dom.read.Event":
+    return withHelp(
+      diagnostic(
+        second.line
+        second.col
+        f'the second parameter of `event` is a `dom.read.Event`, and `${second.text}` is not'
+      )
+      help
+    )
+  ret = returnTypeNode(program, f)
+  ret_type = program.nodes.get(ret) ?: noNode()
+  if ret < 0 or ret_type.text != "null" or ret_type.kids.length() != 0:
+    return withHelp(diagnostic(n.line, n.col, "`pub fn event` returns `null`"), help)
+  null
+
+// The ops: each `pub fn` but the struct methods, in the file's order.
+fn callableOps(program: Program) -> List<CallableOp> | Diagnostic:
+  mut ops: List<CallableOp> = []
+  for f in program.functions:
+    n = program.nodes.get(f) ?: continue
+    if not jsExported(program, n.text): continue
+    if n.text == "event":
+      // The handler of the page's events (`dom.read.watch`, `dom.read.after`),
+      // never an op: an `op` that names it is `unknown_op`.
+      bad_event = callableEventShape(program, f)
+      if bad_event is Diagnostic: return bad_event
+      continue
+    shape = f'pub fn ${n.text}(mut s: State, a: Args) -> Receipt'
+    help = f'an op is written `${shape}`, or `pub fn ${n.text}(mut s: State, node: dom.Node, a: Args) -> Receipt` for one that reads the bound node, with `Args` and `Receipt` structs declared in this file; a callable has no other `pub fn`, so remove `pub` from a helper'
+    params = paramNodes(program, f)
+    mut node_params: List<int> = []
+    for p in params:
+      if callableIsNodeParam(program, p): now node_params.push(p)
+    has_node = node_params.length() > 0
+    if node_params.length() > 1:
+      second_node = program.nodes.get(node_params.get(1) ?: -1) ?: noNode()
+      return withHelp(
+        diagnostic(
+          second_node.line
+          second_node.col
+          f'`pub fn ${n.text}` takes one bound `dom.Node` at most: `${second_node.text}` is a second'
+        )
+        help
+      )
+    if has_node and (params.get(1) ?: -1) != (node_params.get(0) ?: -2):
+      misplaced = program.nodes.get(node_params.get(0) ?: -1) ?: noNode()
+      return withHelp(
+        diagnostic(
+          misplaced.line
+          misplaced.col
+          f'the bound node of op `${n.text}` is its second parameter, right after the State: `${misplaced.text}: dom.Node`'
+        )
+        help
+      )
+    want = if has_node: 3 else: 2
+    which = if has_node: "third" else: "second"
+    count_message = if has_node:
+      f'`pub fn ${n.text}` is not an op: with a bound node it takes three parameters, the State, the `dom.Node` and one struct'
+    else:
+      f'`pub fn ${n.text}` is not an op: it takes two parameters, the State and one struct'
+    if (program.names.get(f) ?: []).length() > 0 or params.length() != want:
+      return withHelp(diagnostic(n.line, n.col, count_message), help)
+    first = program.nodes.get(params.get(0) ?: -1) ?: noNode()
+    second = program.nodes.get(params.get(want - 1) ?: -1) ?: noNode()
+    first_type = program.nodes.get(first.kids.get(0) ?: -1) ?: noNode()
+    second_type = program.nodes.get(second.kids.get(0) ?: -1) ?: noNode()
+    if first.value != 1 or first_type.text != "State" or first_type.kids.length() != 0:
+      return withHelp(
+        diagnostic(
+          first.line
+          first.col
+          f'the first parameter of op `${n.text}` is `mut ${first.text}: State`'
+        )
+        help
+      )
+    if has_node:
+      bound = program.nodes.get(node_params.get(0) ?: -1) ?: noNode()
+      if bound.value != 0:
+        return withHelp(
+          diagnostic(
+            bound.line
+            bound.col
+            f'the bound node `${bound.text}` is a plain `dom.Node` parameter: no `mut` and no `...`'
+          )
+          help
+        )
+      used = callableNodeUse(program, f, bound.text)
+      if used is Diagnostic: return used
+    if (
+      second.value != 0
+      or second_type.kids.length() != 0
+      or jsStructNode(program, second_type.text) < 0
+      or second_type.text == "State"
+    ):
+      return withHelp(
+        diagnostic(
+          second.line
+          second.col
+          f'the ${which} parameter of op `${n.text}` is a struct declared in this file, and `${second.text}` is not'
+        )
+        help
+      )
+    ret = returnTypeNode(program, f)
+    ret_type = program.nodes.get(ret) ?: noNode()
+    if (
+      ret < 0
+      or ret_type.kids.length() != 0
+      or jsStructNode(program, ret_type.text) < 0
+      or ret_type.text == "State"
+    ):
+      return withHelp(
+        diagnostic(
+          n.line
+          n.col
+          f'op `${n.text}` returns one struct declared in this file, its receipt'
+        )
+        help
+      )
+    bad_arg = callableCheckType(program, second.kids.get(0) ?: -1, true, [])
+    if bad_arg is Diagnostic: return bad_arg
+    bad_receipt = callableCheckType(program, ret, false, [])
+    if bad_receipt is Diagnostic: return bad_receipt
+    now ops.push(
+      CallableOp(
+        name: n.text
+        arg: second_type.text
+        receipt: ret_type.text
+        can_fail: callableMayFail(program, ret, [])
+        caps: program.more.get(f) ?: []
+        node: has_node
+      )
+    )
+  for required in ["read", "dispose"]:
+    let present = false
+    for op in ops:
+      if op.name == required: now present = true
+    if not present:
+      return withHelp(
+        diagnostic(
+          1
+          1
+          f'a callable exports `${required}`, and this file has no `pub fn ${required}`'
+        )
+        f'add `pub fn ${required}(mut s: State, a: Args) -> Receipt`: `read` and `dispose` are the two ops that still run once the instance has ended'
+      )
+  ops
+
+// The callable's source rules, on the file as parsed: its ops, or the first
+// error.
+fn callableModel(program: Program) -> CallableModel | Diagnostic:
+  main_id = jsFunctionNode(program, "main")
+  if main_id >= 0:
+    n = program.nodes.get(main_id) ?: noNode()
+    return withHelp(
+      diagnostic(n.line, n.col, "a callable has no `main`: it runs when a call reaches it")
+      "remove `main`; each `pub fn` that takes the State and an argument struct is an op"
+    )
+  for sid in program.services:
+    s = program.nodes.get(sid) ?: continue
+    return withHelp(
+      diagnostic(
+        s.line
+        s.col
+        f'a callable has no `service`, and `${s.text}` is one: its only state is `State`'
+      )
+      "keep what it holds in a field of `pub struct State`"
+    )
+  callableCaps(program)!
+  callableWaits(program)!
+  callableState(program)!
+  ops = callableOps(program)!
+  let has_event = false
+  let event_caps: List<str> = []
+  for f in program.functions:
+    n = program.nodes.get(f) ?: continue
+    if n.text == "event" and jsExported(program, n.text):
+      now has_event = true
+      now event_caps = program.more.get(f) ?: []
+  CallableModel(ops: ops, has_event: has_event, event_caps: event_caps)
+
+// The dispatcher, LightScript appended to the source: `lscCallableNew` makes
+// the State, and `lscCallableCall` runs one op. It returns the call's whole
+// answer as JSON text: `{"ok": receipt}`, or `{"error": kind}` for `ended`,
+// `bad_node`, `bad_args`, `unknown_op`, or `failed` (a receipt that cannot be
+// encoded). The frame gives it the bound node it checked (`node`, or null) and
+// whether one was given that failed the check (`node_bad`): an op that declares
+// a node and has none, and an op that declares none and was given one, answer
+// `bad_node`, after `ended` and before the arguments are decoded.
+// A throw is the frame's (`callableTail`). The names read `raw'...'` so no
+// quote needs a backslash.
+fn callableDispatcher(model: CallableModel) -> str:
+  mut lines: List<str> = []
+  now lines.push("")
+  now lines.push("import lsc/json as callableJson")
+  now lines.push("")
+  now lines.push("fn lscCallableNew() -> State:")
+  now lines.push("  State()")
+  now lines.push("")
+  // The dispatcher holds each capability an op lists (`clock`, `dom.read` and
+  // `dom.status`).
+  mut held: List<str> = []
+  for op in model.ops:
+    for c in op.caps:
+      if not held.contains(c): now held.push(c)
+  list = if held.length() == 0: "" else: "[" + joinTexts(held, ", ") + "]"
+  now lines.push(
+    f'fn lscCallableCall${list}(mut s: State, op: str, body: str, ended: bool, node: dom.Node | null, node_bad: bool) -> str:'
+  )
+  for op in model.ops:
+    now lines.push(f'  if op == "${op.name}":')
+    if op.name != "read" and op.name != "dispose":
+      now lines.push("    if ended: return raw'{\"error\":\"ended\"}'")
+    if op.node:
+      now lines.push("    callable_node = node ?: return raw'{\"error\":\"bad_node\"}'")
+    else:
+      now lines.push("    if node_bad or node is not null: return raw'{\"error\":\"bad_node\"}'")
+    now lines.push(f'    callable_args = callableJson.decode<${op.arg}>(body)')
+    now lines.push(f'    if callable_args is ${op.arg}:')
+    if op.node:
+      now lines.push(f'      callable_receipt = ${op.name}(mut s, callable_node, callable_args)')
+    else:
+      now lines.push(f'      callable_receipt = ${op.name}(mut s, callable_args)')
+    now lines.push(f'      callable_text = callableJson.encode<${op.receipt}>(callable_receipt)')
+    if op.can_fail:
+      now lines.push("      if callable_text is str:")
+      now lines.push("        return raw'{\"ok\":' + callable_text + raw'}'")
+      now lines.push("      return raw'{\"error\":\"failed\"}'")
+    else:
+      now lines.push("      return raw'{\"ok\":' + callable_text + raw'}'")
+    now lines.push("    return raw'{\"error\":\"bad_args\"}'")
+  now lines.push("  raw'{\"error\":\"unknown_op\"}'")
+  now lines.push("")
+  // The page's events, which the runtime delivers through the frame
+  // (`callableTail`): to the source's `pub fn event`, or nowhere.
+  event_list = if model.event_caps.length() == 0:
+    ""
+  else:
+    "[" + joinTexts(model.event_caps, ", ") + "]"
+  now lines.push(f'fn lscCallableEvent${event_list}(mut s: State, e: dom.read.Event) -> null:')
+  if model.has_event:
+    now lines.push("  event(mut s, e)")
+  else:
+    now lines.push("  _ = e")
+    now lines.push("  null")
+  now lines.push("")
+  joinTexts(lines, "\n")
+
+// The JavaScript appended to the generated module, before the shake: the
+// instance (`$callableRun`) that a call goes through, and the store of it in
+// the world's global under the frame's key (non-enumerable, non-writable,
+// non-configurable, by the runtime's captured `Object.defineProperty`).
+// Re-entry gives `busy`, and an answer carries no page text, argument text
+// or stack. The page's events (carried/jsgen-runtime-domread.js) reach
+// `$callableEmit`, and the instance's life follows these rules:
+// 1. An event is stamped (`at_ms`, the floor of `performance.now()`) when
+//    it arrives and delivered at once to the source's `event`, through the
+//    dispatcher's `lscCallableEvent`, unless a call or a delivery is
+//    running: then it waits in a queue of at most 64, in order, until that
+//    returns. One more is an ending with reason "failed". The bound keeps a page that
+//    fires events without end during a call from growing the queue, and the
+//    page's memory, without limit; it ends rather than drops, so a source's
+//    "no match" is never a guess. No event is
+//    delivered after an ending.
+// 2. An ending (`$callableEnd`) happens once: a throw from `event`, a
+//    throw or a `failed` answer of an op, a full queue, or 300,000 ms
+//    (`$callableIdleMs`, the harm: a forgotten observer's page work and held
+// match text) after the last call. It marks the instance ended (every
+//    export but `read` and `dispose` answers `ended` from then on), drops the
+//    queue, runs the runtime's cleanup (`$domReadCleanup`: unwatch, clear
+//    every timer, count what is left) and calls `event` once with an "ended"
+//    item: the reason, "idle" or "failed", and that count in `left`. A call
+//    or delivery that is running first returns, so no event reaches the
+//    source while an op runs, the ended item included.
+// 3. If that last `event` throws, the instance is dead: `read` and `dispose`
+//    answer `ended` too. A failure in `read` or `dispose` after an ending
+//    answers `failed` and ends nothing more.
+fn callableTail() -> str:
+  lines = [
+    "let $callableEnded = false;"
+    "let $callableDead = false;"
+    "let $callableBusy = false;"
+    "let $callableDelivering = false;"
+    "let $callableFinal = null;"
+    "let $callableIdle = null;"
+    "const $callableQueue = [];"
+    "const $callableMaxQueue = 64;"
+    "const $callableIdleMs = 300000;"
+    "const $callableBox = new $Box($f_lscCallableNew());"
+    "const $callableApply = Reflect.apply;"
+    "let $callableNodeType = null;"
+    "let $callableConnected = null;"
+    "let $callableOwner = null;"
+    "let $callableDocument = null;"
+    "try {"
+    "  $callableNodeType = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType').get;"
+    "  $callableConnected = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected').get;"
+    "  $callableOwner = Object.getOwnPropertyDescriptor(Node.prototype, 'ownerDocument').get;"
+    "  $callableDocument = document;"
+    "} catch (err) {"
+    "  $callableNodeType = null;"
+    "}"
+    "function $callableNodeOk(n) {"
+    "  try {"
+    "    if ($callableNodeType === null || $callableDocument === null) return false;"
+    "    if ($callableApply($callableNodeType, n, []) !== 1) return false;"
+    "    if ($callableApply($callableConnected, n, []) !== true) return false;"
+    "    return $callableApply($callableOwner, n, []) === $callableDocument;"
+    "  } catch (err) {"
+    "    return false;"
+    "  }"
+    "}"
+    "function $callableItem(kind, tag, reason, left, trusted) {"
+    "  const e = new $Struct('dom.read.Event');"
+    "  e.kind = kind;"
+    "  e.at_ms = $BigInt($MathTrunc($now()));"
+    "  e.tag = tag;"
+    "  e.reason = reason;"
+    "  e.left = $BigInt(left);"
+    "  e.trusted = trusted;"
+    "  return e;"
+    "}"
+    "function $callableEmit(kind, tag, trusted) {"
+    "  if ($callableEnded) return;"
+    "  if ($callableQueue.length >= $callableMaxQueue) {"
+    "    $callableEnd('failed');"
+    "    return;"
+    "  }"
+    "  $callableQueue.push($callableItem(kind, tag, '', 0, trusted));"
+    "  $callableDrain();"
+    "}"
+    "function $callableDrain() {"
+    "  if ($callableBusy || $callableDelivering) return;"
+    "  $callableDelivering = true;"
+    "  try {"
+    "    while ($callableQueue.length > 0 && !$callableEnded) {"
+    "      const e = $callableQueue.shift();"
+    "      try {"
+    "        $f_lscCallableEvent($callableBox, e);"
+    "      } catch (err) {"
+    "        $callableEnd('failed');"
+    "      }"
+    "    }"
+    "    if ($callableFinal !== null) {"
+    "      const e = $callableFinal;"
+    "      $callableFinal = null;"
+    "      try {"
+    "        $f_lscCallableEvent($callableBox, e);"
+    "      } catch (err) {"
+    "        $callableDead = true;"
+    "      }"
+    "    }"
+    "  } finally {"
+    "    $callableDelivering = false;"
+    "  }"
+    "}"
+    "function $callableEnd(reason) {"
+    "  if ($callableEnded) return;"
+    "  $callableEnded = true;"
+    "  $callableQueue.length = 0;"
+    "  let left = 0;"
+    "  try {"
+    "    if ($callableIdle !== null) $clearTimeout($callableIdle);"
+    "  } catch (err) {"
+    "    left += 1;"
+    "  }"
+    "  $callableIdle = null;"
+    "  if (typeof $domReadCleanup === 'function') {"
+    "    try {"
+    "      left += $domReadCleanup();"
+    "    } catch (err) {"
+    "      left += 1;"
+    "    }"
+    "  }"
+    "  $callableFinal = $callableItem('ended', '', reason, left, true);"
+    "  $callableDrain();"
+    "}"
+    "function $callableIdleFired() {"
+    "  $callableIdle = null;"
+    "  $callableEnd('idle');"
+    "}"
+    "function $callableArm() {"
+    "  if ($callableEnded) return;"
+    "  try {"
+    "    if ($callableIdle !== null) $clearTimeout($callableIdle);"
+    "    $callableIdle = $setTimeout($callableIdleFired, $callableIdleMs);"
+    "  } catch (err) {"
+    "    $callableEnd('failed');"
+    "  }"
+    "}"
+    "function $callableRun(op, args, node) {"
+    "  if ($callableBusy || $callableDelivering) return '{\"error\":\"busy\"}';"
+    "  if (typeof op !== 'string') return '{\"error\":\"unknown_op\"}';"
+    "  if (typeof args !== 'string') args = '';"
+    "  if ($callableDead && (op === 'read' || op === 'dispose')) return '{\"error\":\"ended\"}';"
+    "  $callableBusy = true;"
+    "  try {"
+    "    let given = null;"
+    "    let bad = false;"
+    "    if (node !== undefined && node !== null) {"
+    "      if ($callableNodeOk(node)) given = node; else bad = true;"
+    "    }"
+    "    const out = $f_lscCallableCall($callableBox, op, args, $callableEnded, given, bad);"
+    "    if (out === '{\"error\":\"failed\"}') $callableEnd('failed');"
+    "    return out;"
+    "  } catch (e) {"
+    "    $callableEnd('failed');"
+    "    return '{\"error\":\"failed\"}';"
+    "  } finally {"
+    "    $callableBusy = false;"
+    "    $callableArm();"
+    "    $callableDrain();"
+    "  }"
+    "}"
+    "$ObjectDefineProperty(globalThis, $callableKey, { value: $callableRun, enumerable: false, writable: false, configurable: false });"
+  ]
+  "\n" + joinTexts(lines, "\n") + "\n"
+
+// The callable's file: `body`, the shaken module with the tail, without the
+// build's marker lines (the ready marker among them), inside the frame. Its
+// only comments are licence notices. The first
+// statement binds the slot key, the sha256 (hex) of the file less that
+// statement; the second reads the slot and answers from the instance it
+// holds, before any runtime statement runs.
+fn callableFile(body: str) -> CallableOutput:
+  mut kept: List<str> = []
+  for line in body.split("\n"):
+    // The markers are the build's own. A licence notice stays: the shake
+    // keeps a runtime's `Copyright` run of `//` lines (the `math` runtime's),
+    // and a linked package's licence is a `/*!` comment after the code.
+    if line.startsWith("// ---"):
+      continue
+    now kept.push(line)
+  mut rest: List<str> = [
+    "const $callableSlot = globalThis[$callableKey];"
+    "if ($callableSlot !== undefined) return $callableSlot(op, args, node);"
+    "return (function () {"
+    "\"use strict\";"
+  ]
+  now rest.push(joinTexts(kept, "\n").trimEnd())
+  now rest.push("return $callableRun;")
+  now rest.push("})()(op, args, node);")
+  now rest.push("}")
+  head = "function (op, args, node) {"
+  wrapped = head + "\n" + joinTexts(rest, "\n") + "\n"
+  key = sha256.sha256Hex(wrapped.bytes())
+  js = head + "\n" + f'const $callableKey = "${key}";' + "\n" + joinTexts(rest, "\n") + "\n"
+  CallableOutput(js: js, digest: sha256.sha256Hex(js.bytes()), warnings: [])
+
+// The text the contract forbids a callable, found in `js`, or null: `eval(`,
+// `Function(`, `import(` and `import.meta` where no identifier character
+// comes before them (so a generated `$f_retrieval(` or `toFunction(` is no
+// `eval(` or `Function(`), and a line that starts with `import ` or
+// `export `. Comment lines, the licence notices, are not code.
+fn callableForbidden(js: str) -> str | null:
+  for line in js.split("\n"):
+    if line.startsWith("//") or line.startsWith("/*") or line.startsWith(" *"): continue
+    if line.startsWith("import ") or line.startsWith("export "): return "import or export"
+    for word in ["import.meta", "import(", "eval(", "Function("]:
+      let from = 0
+      while true:
+        at = line.indexOf(word, from: from) ?: break
+        now from = at.add(1, saturate)
+        before = (line.slice(at.sub(1, saturate), at) ?: "").bytes()
+        if at == 0 or before.length() == 0 or not shakeIsWord(byteAt(before, 0)): return word
+  null
+
+// The entry rule of a callable's source (`callableOneFile`), shared by the
+// build, the check, `migrate` and `sources`: `path` is one file outside a
+// package, not a folder. A Diagnostic where the folder check stands aside.
+fn callableEntry[fs.read](path: str) -> CompileError | Diagnostic | null:
+  directory <= clearDirectory(path)
+  if directory is Diagnostic: return directory
+  if directory: return CompileError(message: callableOneFile())
+  package <= enclosingPackage(path)
+  if package is str: return CompileError(message: callableOneFile())
+  null
+
+// `path`'s callable, checked and built: the first error, a stand-aside
+// (null, after the line that says so), or the output. The file must be one
+// source outside a package (`callableOneFile`).
+fn callableOutput[args, clock, env, fs.read, fs.write, log, task](
+  path: str
+  stamps: List<(str, str)>
+  deps: List<(str, str)>
+  hand: BaselineOpts = BaselineOpts()
+) -> CallableOutput | CompileError | IoError | null:
+  entry <= callableEntry(path)
+  if entry is Diagnostic:
+    _ <= log.out(f'${path}: stands aside: ${entry.message}')
+    return null
+  if entry is CompileError: return entry
+  read <= readSource(path)
+  source = read!
+  parsed = syntax(source)
+  if parsed is Diagnostic:
+    return codedError(
+      f'${shownPath(path)}:${parsed.line}:${parsed.col}: error: ${parsed.message}'
+      parsed
+    )
+  model = callableModel(parsed)
+  if model is Diagnostic:
+    return CompileError(
+      message: f'${shownPath(path)}:${model.line}:${model.col}: error: ${model.message}'
+    )
+  separator = if source.endsWith("\n"): "" else: "\n"
+  extended = source + separator + callableDispatcher(model)
+  program = syntax(extended)
+  if program is Diagnostic:
+    return CompileError(
+      message: f'${shownPath(path)}: internal error: the callable\'s dispatcher does not parse: ${program.message}; please report it'
+    )
+  // It keeps no check (check_cache.lsc), and ships, as a page does.
+  mut no_check = CheckCache(...noCheckCache(), ships: true)
+  checked <= checkSource(
+    path
+    extended
+    Program(
+      ...program
+      prod: true
+      stamps: stamps
+      launch_grants: []
+      target: "dom"
+      callable: true
+      files: [path]
+      file_starts: [1]
+    )
+    true
+    deps
+    mut no_check
+  )
+  if not (checked is CheckedSource): return checked
+  // Hand-built JSON is an error after the check (hand_json.lsc). The gate
+  // reads the callable's own file, not the text with its dispatcher added.
+  gated <= buildHandJsonOf(checked.loaded, path, hand)
+  if gated is CompileError: return gated
+  built <= nodeModuleFor(
+    path
+    checked
+    true
+    false,
+    []
+    false
+    numberIntsWanted()
+    false
+    true
+    refusalScansMode()
+  )
+  if built is null: return null
+  if built is CompileError: return built
+  if runtimePart(built.module).contains("const $ed25519Crypto ="):
+    return CompileError(message: domTargetEd25519())
+  if imported := nodeImport(built.module): return CompileError(message: domNodeImport(imported))
+  made = callableFile(built.module)
+  if word := callableForbidden(made.js):
+    return CompileError(
+      message: f'${shownPath(path)}: a callable has no `${word}`, and this one would: if it comes from a string in the source, write the string another way'
+    )
+  shown <= warningLines(path, checked.loaded, checked.linked, checked.program, checked.typed)
+  let loaded_files: List<str> = []
+  if loaded := checked.loaded: now loaded_files = loaded.files
+  // The gate's warnings, of a file the program imports, first.
+  CallableOutput(...made, warnings: gated.concat(shown), files: loaded_files)
+
+// `out` without a callable's extension: `x`, `x.js`, `x.mjs` and
+// `x.callable.js` all name `x`.
+fn callableBase(out: str) -> str:
+  for extension in [".callable.js", ".mjs", ".js"]:
+    if out.endsWith(extension):
+      return out.slice(0, out.length().sub(extension.length(), saturate)) ?: out
+  out
+
+// What `lsc build --target dom --callable <source>` builds and `lsc check
+// --target dom --callable <source>` checks: `callableOutput` of the one
+// source, with the same entry rules and refusals, and `notes` (the
+// diagnostics log's record) set as each command records it (`command` is
+// "build" or "check"). The first error, a stand-aside (null) or the
+// output; it writes no file, and prints no warning: the caller prints
+// `warnings` (`warned`) once it has no refusal of its own.
+fn callableChecked[args, clock, env, fs.read, fs.write, log, task](
+  command: str
+  sources: List<str>
+  stamps: List<(str, str)>
+  deps: List<(str, str)>
+  mut notes: DiagNotes
+  hand: BaselineOpts = BaselineOpts()
+) -> CallableOutput | CompileError | IoError | null:
+  if sources.length() != 1: return CompileError(message: callableOneFile())
+  path = sources.get(0) ?: ""
+  now notes.compile_trace = compileBegin(notes.compile_root, command)
+  now notes.compile_cache = "off"
+  made <= callableOutput(path, stamps, deps, hand)
+  if made is null:
+    now notes.compile_result = "stands_aside"
+    return null
+  if made is CompileError:
+    now notes.failure = made.message
+    now notes.compile_result = "error"
+    return made
+  if made is IoError:
+    now notes.failure = made.message
+    now notes.compile_result = "error"
+    return made
+  now notes.compile_result = "success"
+  made
+
+// `lsc build --target dom --callable <source> [-o <out>]`: writes
+// `<out>.callable.js` and `<out>.callable.sha256` (the digest and a newline).
+// Without `-o`, the source's name less `.lsc`: `obs.dom.lsc` writes
+// `obs.dom.callable.js`. `notes` is the build's record for the diagnostics
+// log, and its warnings print as a build's do.
+fn callableBuild[args, clock, env, fs.read, fs.write, log, task](
+  sources: List<str>
+  out: str | null
+  stamps: List<(str, str)>
+  deps: List<(str, str)>
+  mut notes: DiagNotes
+  hand: BaselineOpts = BaselineOpts()
+) -> CallableWritten | CompileError | IoError | null:
+  path = sources.get(0) ?: ""
+  made <= callableChecked("build", sources, stamps, deps, mut notes, hand)
+  if made is null: return null
+  if made is CompileError: return made
+  if made is IoError: return made
+  base = callableBase(if given := out: given else: withoutLscSuffix(path))
+  js_path = base + ".callable.js"
+  digest_path = base + ".callable.sha256"
+  // Nor does it write over a file the build read.
+  over <= overwrittenSource([js_path, digest_path], [path])
+  if file := over:
+    return CompileError(message: f'building ${file} would overwrite it; pass `-o <out>`')
+  await warned(mut notes, made.warnings)
+  wrote <= fs.writeBytes(js_path, made.js.bytes())
+  if wrote is IoError: return CompileError(message: f'cannot write ${js_path}: ${wrote.message}')
+  wrote_digest <= fs.writeBytes(digest_path, (made.digest + "\n").bytes())
+  if wrote_digest is IoError:
+    return CompileError(message: f'cannot write ${digest_path}: ${wrote_digest.message}')
+  CallableWritten(js_path: js_path, digest_path: digest_path)

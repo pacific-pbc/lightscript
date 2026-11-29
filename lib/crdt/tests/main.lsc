@@ -1,0 +1,1631 @@
+import crdt
+import json
+
+error struct TestFailure:
+  message: str
+
+struct Expected:
+  map: Map<str, str>
+  seq: List<str>
+  rejected: List<crdt.Id>
+
+fn expect(ok: bool, message: str) -> null | TestFailure:
+  if not ok: return TestFailure(message: message)
+  null
+
+fn repeat(s: str, n: int) -> str:
+  let out = ""
+  let i = 0
+  while i < n:
+    now out = out + s
+    now i = i.add(1, saturate)
+  out
+
+fn vectorNames() -> List<str>:
+  [
+    "map-concurrent-set-delete"
+    "map-delete-then-later-set"
+    "map-equal-counters"
+    "map-sequential-sets"
+    "mixed-three-devices"
+    "seq-backward-typing"
+    "seq-concurrent-deletes"
+    "seq-deep-right-origin"
+    "seq-delete-concurrent-insert"
+    "seq-forward-and-backward"
+    "seq-forward-typing"
+    "seq-insert-after-tombstone"
+    "seq-same-position"
+    "seq-sequential-typing"
+    "seq-three-replicas"
+  ]
+
+fn rejectVectorNames() -> List<str>:
+  [
+    "seq-delete-target-is-map-op"
+    "seq-insert-left-is-map-op"
+    "seq-insert-rejected-chain"
+    "seq-insert-right-buffered-before-map-op"
+    "seq-insert-right-is-map-op"
+    "seq-reject-duplicate-delivery"
+    "seq-reject-mixed-with-concurrent-edits"
+  ]
+
+// Canonical JSON text, so values that compare equal get equal text: RFC
+// 8785 JCS (`lib/json/jcs.lsc`), matching the reference's `Op::canonical`
+// (docs/crdt.md, "Canonical text and hash"). This is the same
+// canonicalization `crdt.opCanonical` applies to a stored `value`, so a
+// vector's parsed `value` and the op's own canonical text agree.
+fn canon(doc: json.Doc, node: int) -> str | json.JsonError:
+  json.jcs(doc, node)
+
+fn parseId(doc: json.Doc, node: int) -> crdt.Id | json.JsonError:
+  crdt.Id(counter: doc.getInt(node, "counter")!, replica: doc.getString(node, "replica")!)
+
+fn parseOrigin(doc: json.Doc, node: int, key: str) -> crdt.Id | null | json.JsonError:
+  child = doc.get(node, key) ?: return null
+  if doc.isNull(child): return null
+  parseId(doc, child)
+
+fn member(doc: json.Doc, node: int, key: str) -> int | json.JsonError:
+  doc.get(node, key) ?: json.JsonError(at: 0, message: "missing " + key, path: "")
+
+fn parseOp(doc: json.Doc, node: int) -> crdt.Op | json.JsonError | TestFailure:
+  kind = doc.getString(node, "op")!
+  id = parseId(doc, member(doc, node, "id")!)!
+  if kind == "map.set":
+    value = canon(doc, member(doc, node, "value")!)!
+    return crdt.MapSet(id: id, key: doc.getString(node, "key")!, value: value)
+  if kind == "map.delete": return crdt.MapDelete(id: id, key: doc.getString(node, "key")!)
+  if kind == "seq.insert":
+    left = parseOrigin(doc, node, "left")!
+    right = parseOrigin(doc, node, "right")!
+    value = canon(doc, member(doc, node, "value")!)!
+    return crdt.SeqInsert(id: id, left: left, right: right, value: value)
+  if kind == "seq.delete":
+    target = parseId(doc, member(doc, node, "target")!)!
+    return crdt.SeqDelete(id: id, target: target)
+  TestFailure(message: "unknown op " + kind)
+
+fn parseExpected(doc: json.Doc) -> Expected | json.JsonError:
+  expected = member(doc, doc.root(), "expected")!
+  mut map = Map<str, str>()
+  map_node = doc.get(expected, "map")
+  if map_node is int:
+    for key in doc.keys(map_node):
+      now map[key] = canon(doc, member(doc, map_node, key)!)!
+  mut seq: List<str> = []
+  seq_node = doc.get(expected, "seq")
+  if seq_node is int:
+    list = doc.get(seq_node, "fugue") ?: (doc.get(seq_node, "both") ?: -1)
+    for item in doc.items(list):
+      now seq.push(canon(doc, item)!)
+  rejected_node = doc.get(expected, "rejected")
+  rejected = if rejected_node is int: parseIds(doc, rejected_node)! else: []
+  Expected(map: map, seq: seq, rejected: rejected.sortedBy(id => id))
+
+fn parseIds(doc: json.Doc, node: int) -> List<crdt.Id> | json.JsonError:
+  mut out: List<crdt.Id> = []
+  for item in doc.items(node):
+    now out.push(parseId(doc, item)!)
+  out
+
+// The sorted ids of a list of ops, without repeats.
+fn idsOf(ops: List<crdt.Op>) -> List<crdt.Id>:
+  mut seen = Map<crdt.Id, bool>()
+  for op in ops:
+    now seen[crdt.opId(op)] = true
+  seen.keys().sortedBy(id => id)
+
+fn idsText(ids: List<crdt.Id>) -> str:
+  mut parts: List<str> = []
+  for id in ids:
+    now parts.push(crdt.idText(id))
+  joined(parts)
+
+fn joined(values: List<str>) -> str:
+  let out = "["
+  let first = true
+  for value in values:
+    if not first: now out = out + ","
+    now out = out + value
+    now first = false
+  out + "]"
+
+fn checkState(replica: crdt.CrdtDoc, want: Expected, label: str) -> null | TestFailure:
+  expect(replica.pending() == 0, label + ": " + replica.pending().text() + " ops still buffered")!
+  rejected = idsOf(replica.rejected)
+  expect(
+    rejected == want.rejected,
+    label + ": rejected " + idsText(rejected) + ", expected " + idsText(want.rejected)
+  )!
+  seq = replica.seqValues()
+  expect(seq == want.seq, label + ": seq " + joined(seq) + ", expected " + joined(want.seq))!
+  map = replica.mapState()
+  expect(map == want.map, label + ": map " + entries(map) + ", expected " + entries(want.map))!
+  null
+
+fn entries(map: Map<str, str>) -> str:
+  mut parts: List<str> = []
+  for key in map.keys().sortedBy(key => key):
+    now parts.push(json.quote(key) + ":" + (map.get(key) ?: ""))
+  joined(parts)
+
+fn replay(ops: List<crdt.Op>) -> crdt.CrdtDoc | crdt.CrdtError:
+  mut replica = crdt.Doc()
+  applied = (now replica.applyAll(ops))!
+  replica
+
+fn picked(ops: List<crdt.Op>, order: List<int>) -> List<crdt.Op> | TestFailure:
+  mut out: List<crdt.Op> = []
+  for index in order:
+    op = (
+      ops.get(index)
+      ?: return TestFailure(message: "device index " + index.text() + " out of range")
+    )
+    now out.push(op)
+  out
+
+fn reversed<T>(items: List<T>) -> List<T>:
+  mut out: List<T> = []
+  let at = items.length()
+  while at > 0:
+    now at = at.sub(1, saturate)
+    item = items.get(at)
+    if item is not null: now out.push(item)
+  out
+
+// Every rotation of the list, the list itself first. There is no integer
+// remainder, so the wrapped index uses a comparison (Language gaps item 3).
+fn rotations(ops: List<crdt.Op>) -> List<List<crdt.Op>>:
+  mut out: List<List<crdt.Op>> = []
+  let shift = 0
+  while shift < ops.length():
+    mut rotated: List<crdt.Op> = []
+    let at = 0
+    while at < ops.length():
+      op = ops.get(
+        if at < ops.length().sub(shift, saturate):
+          at.add(shift, saturate)
+        else:
+          at.sub(ops.length().sub(shift, saturate), saturate)
+      )
+      if op is crdt.Op: now rotated.push(op)
+      now at = at.add(1, saturate)
+    now out.push(rotated)
+    now shift = shift.add(1, saturate)
+  out
+
+// Ops grouped by the replica that made them, each group in log order.
+fn byReplica(ops: List<crdt.Op>) -> List<List<crdt.Op>>:
+  mut names: List<str> = []
+  mut groups = Map<str, List<crdt.Op>>()
+  for op in ops:
+    replica = crdt.opId(op).replica
+    mut group = (now groups.remove(replica)) ?: []
+    if group.length() == 0: now names.push(replica)
+    now group.push(op)
+    now groups[replica] = group
+  mut out: List<List<crdt.Op>> = []
+  for name in names:
+    now out.push(groups.get(name) ?: [])
+  out
+
+fn runVector(source: str) -> null | TestFailure | json.JsonError | crdt.CrdtError:
+  doc = json.parseStrict(source)!
+  root = doc.root()
+  want = parseExpected(doc)!
+  mut ops: List<crdt.Op> = []
+  for node in doc.items(member(doc, root, "ops")!):
+    now ops.push(parseOp(doc, node)!)
+  devices = member(doc, root, "devices")!
+  orders = doc.items(devices)
+  let device_index = 0
+  for device in doc.keys(devices):
+    order_node = orders.get(device_index) ?: -1
+    now device_index = device_index.add(1, saturate)
+    mut order: List<int> = []
+    for item in doc.items(order_node):
+      now order.push(doc.int(item)!)
+    replica = replay(picked(ops, order)!)!
+    checkState(replica, want, "device " + device)!
+    history = replica.ops()
+    expect(
+      history.length() == ops.length().sub(want.rejected.length(), saturate),
+      "device " + device + ": history length"
+    )!
+    rebuilt = replay(history)!
+    applied_only = Expected(map: want.map, seq: want.seq, rejected: [])
+    checkState(rebuilt, applied_only, "device " + device + " history replay")!
+  checkState(replay(reversed(ops))!, want, "reverse log order")!
+  let shift = 0
+  for rotated in rotations(ops):
+    checkState(replay(rotated)!, want, "rotation " + shift.text())!
+    now shift = shift.add(1, saturate)
+  logs = byReplica(ops)
+  checkState(crdt.merge(logs)!, want, "merge by replica")!
+  checkState(crdt.merge(reversed(logs))!, want, "merge by replica, reversed")!
+  mut twice = crdt.Doc()
+  for op in ops:
+    first = (now twice.apply(op))!
+    second = (now twice.apply(op))!
+    expect(second is crdt.Duplicate, "second apply is not a duplicate")!
+  again = (now twice.applyAll(ops))!
+  expect(again.count == 0, "reapplied log changed state")!
+  checkState(twice, want, "every op twice")!
+  encoded = crdt.encode(ops)!
+  decoded = crdt.decode(encoded)!
+  expect(decoded == ops, "binary round trip differs")!
+  expect(crdt.encode(decoded)! == encoded, "re-encoded bytes differ")!
+  checkState(replay(decoded)!, want, "binary round trip")!
+  null
+
+fn refused(result: crdt.Outcome | crdt.CrdtError, label: str) -> null | TestFailure:
+  expect(result is crdt.CrdtError, "accepted " + label)
+
+fn undecodable(data: Bytes, label: str) -> null | TestFailure:
+  result = crdt.decode(data)
+  if result is crdt.CrdtError: return null
+  TestFailure(message: "decoded " + label)
+
+// Decoding the hex fails with exactly `want`.
+fn undecodableHex(hex: str, want: str) -> null | TestFailure:
+  data = Bytes.fromHex(hex) ?: return TestFailure(message: "bad hex " + hex)
+  result = crdt.decode(data)
+  if result is crdt.CrdtError:
+    return expect(result.message == want, "decode error " + result.message + ", expected " + want)
+  TestFailure(message: "decoded " + want)
+
+// Every rotation of the ops and of the reversed ops, and a merge of one-op
+// logs in both orders, reach one state: `map`, `seq`, no op buffered, and
+// the ops in `refused` rejected.
+fn converges(
+  ops: List<crdt.Op>
+  map: Map<str, str>
+  seq: List<str>
+  refused: List<crdt.Id>
+  label: str
+) -> null | TestFailure | crdt.CrdtError:
+  mut replicas: List<crdt.CrdtDoc> = []
+  for order in rotations(ops):
+    now replicas.push(replay(order)!)
+  for order in rotations(reversed(ops)):
+    now replicas.push(replay(order)!)
+  mut singles: List<List<crdt.Op>> = []
+  for op in ops:
+    now singles.push([op])
+  now replicas.push(crdt.merge(singles)!)
+  now replicas.push(crdt.merge(reversed(singles))!)
+  let index = 0
+  for replica in replicas:
+    where = label + ", order " + index.text()
+    now index = index.add(1, saturate)
+    expect(replica.pending() == 0, where + ": " + replica.pending().text() + " ops still buffered")!
+    mut ids: List<crdt.Id> = []
+    for op in replica.rejected:
+      now ids.push(crdt.opId(op))
+    expect(ids.sortedBy(id => id) == refused, where + ": rejected ids")!
+    expect(replica.ops().length() == ops.length().sub(refused.length(), saturate), where + ": ops")!
+    values = replica.seqValues()
+    expect(values == seq, where + ": seq " + joined(values) + ", expected " + joined(seq))!
+    state = replica.mapState()
+    expect(state == map, where + ": map " + entries(state) + ", expected " + entries(map))!
+  null
+
+// A map op named as a sequence origin or target gives one result in every
+// order: the op that names it is rejected, with every op that waits on it.
+fn orderCases() -> null | TestFailure | crdt.CrdtError:
+  a1 = crdt.Id(counter: 1, replica: "a")
+  a2 = crdt.Id(counter: 2, replica: "a")
+  a3 = crdt.Id(counter: 3, replica: "a")
+  a4 = crdt.Id(counter: 4, replica: "a")
+  a5 = crdt.Id(counter: 5, replica: "a")
+  a6 = crdt.Id(counter: 6, replica: "a")
+  x = crdt.MapSet(id: a1, key: "j", value: "\"x\"")
+  mut later = Map<str, str>()
+  now later["j"] = "\"x\""
+  now later["k"] = "\"later\""
+  a = crdt.SeqInsert(id: a2, left: a1, right: null, value: "\"a\"")
+  b = crdt.MapSet(id: a3, key: "k", value: "\"later\"")
+  converges([x, a, b], later, [], [a2], "map origin")!
+  c = crdt.SeqInsert(id: a3, left: a2, right: null, value: "\"c\"")
+  d = crdt.SeqDelete(id: a4, target: a3)
+  e = crdt.SeqInsert(id: a5, left: null, right: null, value: "\"e\"")
+  f = crdt.MapSet(id: a6, key: "k", value: "\"later\"")
+  converges([x, a, c, d, e, f], later, ["\"e\""], [a2, a3, a4], "rejected chain")!
+  mut direct = crdt.Doc()
+  set = (now direct.apply(x))!
+  outcome = (now direct.apply(a))!
+  if outcome is crdt.Rejected:
+    expect(outcome.count == 1, "direct rejection count")!
+  else:
+    return TestFailure(message: "a map op as origin was not rejected")
+  mut chained = crdt.Doc()
+  waiting = (now chained.apply(c))!
+  expect(waiting is crdt.Buffered, "insert after an unknown origin is not buffered")!
+  also = (now chained.apply(d))!
+  first = (now chained.apply(x))!
+  last = (now chained.apply(a))!
+  if last is crdt.Rejected:
+    expect(last.count == 3, "transitive rejection count " + last.count.text())!
+  else:
+    return TestFailure(message: "the rejected chain was not rejected")
+  expect(chained.pending() == 0, "rejected chain still buffered")!
+  again = (now chained.apply(c))!
+  expect(again is crdt.Duplicate, "a rejected id is not a duplicate")!
+  null
+
+// Every code point from U+0000 to U+00FF, then multi-byte text.
+fn everyLowPoint() -> str:
+  mut bytes = Bytes.withCapacity(400)
+  let c = 0
+  while c < 256:
+    if c < 128:
+      now bytes.push(c.to(uint8, wrap))
+    else:
+      now bytes.push(c.shiftRight(6).bitOr(192).to(uint8, wrap))
+      now bytes.push(c.bitAnd(63).bitOr(128).to(uint8, wrap))
+    now c = c + 1
+  (bytes.text() catch "") + "é€\u{2028}😀"
+
+// The canonical text and `op_hash` of ops whose key and replica hold every
+// escape a JCS string has (docs/crdt.md, "Canonical text and hash"), pinned
+// to the bytes `opHash` gave before lib/crdt moved onto `json.jcsString`:
+// lower-case hex, `\b` and `\f`, and U+007F and above as they are.
+fn escapeHashCases() -> null | TestFailure:
+  text = everyLowPoint()
+  set = setOf(1, text, text, "1")
+  want_set = "89e13c8107552dae2e47763f71d8229689cb9a0c9fde9bdb984fe94e4e78cbe4"
+  expect(crdt.opHash(set) == want_set, "map.set hash " + crdt.opHash(set))!
+  delete = crdt.MapDelete(id: crdt.Id(counter: 2, replica: text), key: text)
+  want_delete = "62b7c5d4baad9f433b81a1ac7dccd3f5a47c4e2f02c30261554def546a6a04aa"
+  expect(crdt.opHash(delete) == want_delete, "map.delete hash " + crdt.opHash(delete))!
+  canonical = crdt.opCanonical(set)
+  expect(canonical.contains("\\u000b\\f\\r\\u000e"), "lower-case hex and \\f: " + canonical)!
+  expect(canonical.contains("\\b\\t\\n"), "\\b, \\t and \\n: " + canonical)!
+  expect(canonical.contains("\\u001f !\\\"#"), "U+001F, quote: " + canonical)
+
+// Two `map.set`s that share one id (a fork, docs/crdt.md, "The LWW map"
+// items 5-6): the one with the lower `op_hash` wins, in either arrival
+// order. Applied directly through `m.set`, not `CrdtDoc.apply` (item 7:
+// `CrdtDoc` resolves the fork before the map sees one version).
+fn hashTieBreakCases() -> null | TestFailure:
+  id = crdt.Id(counter: 1, replica: "a")
+  x = crdt.MapSet(id: id, key: "k", value: "\"x\"")
+  y = crdt.MapSet(id: id, key: "k", value: "\"y\"")
+  x_hash = crdt.opHash(x)
+  y_hash = crdt.opHash(y)
+  expect(x_hash != y_hash, "the two ops must hash differently for this test to be meaningful")!
+  want = if x_hash.compare(y_hash) < 0: "\"x\"" else: "\"y\""
+  mut forward = crdt.LwwMap()
+  now forward.set(id, "k", "\"x\"")
+  now forward.set(id, "k", "\"y\"")
+  mut backward = crdt.LwwMap()
+  now backward.set(id, "k", "\"y\"")
+  now backward.set(id, "k", "\"x\"")
+  forward_value = forward.get("k") ?: "null"
+  backward_value = backward.get("k") ?: "null"
+  expect(
+    forward_value == want,
+    "forward order: got " + forward_value + ", want " + want + " (lowest hash)"
+  )!
+  expect(
+    backward_value == want,
+    "backward order: got " + backward_value + ", want " + want + " (lowest hash)"
+  )!
+  null
+
+// A delete from `replica` of `target`.
+fn deleteOf(counter: int, replica: str, target: crdt.Id) -> crdt.Op:
+  crdt.SeqDelete(id: crdt.Id(counter: counter, replica: replica), target: target)
+
+// The per-replica and total buffer caps (docs/crdt.md, Scope item 6.2).
+fn capCases() -> null | TestFailure | crdt.CrdtError:
+  expect(crdt.Doc().maxPending() == 100_000, "default maxPending")!
+  expect(crdt.Doc().maxTotalPending() == 1_000_000, "default maxTotalPending")!
+  a9 = crdt.Id(counter: 9, replica: "a")
+  origin = crdt.SeqInsert(id: a9, left: null, right: null, value: "\"x\"")
+  mut small = crdt.DocWith(2)
+  expect(small.maxTotalPending() == 20, "maxTotalPending of DocWith(2)")!
+  for counter in [10, 11]:
+    held = (now small.apply(deleteOf(counter, "a", a9)))!
+    expect(held is crdt.Buffered, "delete " + counter.text() + " is not buffered")!
+  third = deleteOf(12, "a", a9)
+  over = (now small.apply(third))!
+  if over is crdt.Refused:
+    want = "buffer full: 12@a exceeds maxPending 2 for replica a"
+    expect(over.reason == want, "cap reason " + over.reason)!
+  else:
+    return TestFailure(message: "a third buffered op of replica a passed maxPending 2")
+  expect(small.pending() == 2, "the refused op was buffered")!
+  expect(small.refused() == 1, "refused count")!
+  // Replica a is full. An op of replica b still buffers, and releases.
+  other = (now small.apply(deleteOf(13, "b", a9)))!
+  expect(other is crdt.Buffered, "replica b is not buffered while replica a is full")!
+  expect(small.pendingFrom("a") == 2, "pending of replica a")!
+  expect(small.pendingFrom("b") == 1, "pending of replica b")!
+  freed = (now small.apply(origin))!
+  if freed is crdt.Applied:
+    expect(freed.count == 4, "release count " + freed.count.text())!
+  else:
+    return TestFailure(message: "insert under the cap was not applied")
+  expect(small.pending() == 0, "released total")!
+  expect(small.pendingFrom("a") == 0, "released replica a")!
+  // The refused op was not recorded, so it applies now that its target is here.
+  retried = (now small.apply(third))!
+  expect(retried is crdt.Applied, "a refused op was recorded as seen")!
+  // The total cap: DocWith(1) holds 10 ops, one from each of 10 replicas.
+  mut wide = crdt.DocWith(1)
+  let index = 0
+  while index < 10:
+    held = (now wide.apply(deleteOf(10, "r" + index.text(), a9)))!
+    expect(held is crdt.Buffered, "replica r" + index.text() + " is not buffered")!
+    now index = index.add(1, saturate)
+  beyond = (now wide.apply(deleteOf(10, "r10", a9)))!
+  if beyond is crdt.Refused:
+    want = "buffer full: 10@r10 exceeds maxTotalPending 10"
+    expect(beyond.reason == want, "total cap reason " + beyond.reason)!
+  else:
+    return TestFailure(message: "an eleventh buffered op passed maxTotalPending 10")
+  expect(wide.pending() == 10, "total pending")!
+  // A merge with a flooding replica. Replica z sends 5 deletes of 1@q,
+  // which never arrives. The cap buffers 2 and refuses 3; the other logs,
+  // which arrive out of order, still converge.
+  q1 = crdt.Id(counter: 1, replica: "q")
+  mut flood: List<crdt.Op> = []
+  for counter in [2, 3, 4, 5, 6]:
+    now flood.push(deleteOf(counter, "z", q1))
+  a1 = crdt.Id(counter: 1, replica: "a")
+  a2 = crdt.Id(counter: 2, replica: "a")
+  mut typed: List<crdt.Op> = []
+  now typed.push(crdt.SeqInsert(id: a2, left: a1, right: null, value: "2"))
+  now typed.push(crdt.SeqInsert(id: a1, left: null, right: null, value: "1"))
+  b3 = crdt.Id(counter: 3, replica: "b")
+  b4 = crdt.Id(counter: 4, replica: "b")
+  mut later: List<crdt.Op> = []
+  now later.push(crdt.SeqInsert(id: b4, left: b3, right: null, value: "4"))
+  now later.push(crdt.SeqInsert(id: b3, left: a2, right: null, value: "3"))
+  now later.push(crdt.MapSet(id: crdt.Id(counter: 5, replica: "b"), key: "k", value: "\"v\""))
+  mut map = Map<str, str>()
+  now map["k"] = "\"v\""
+  for logs in [[flood, typed, later], [later, typed, flood], [typed, flood, later]]:
+    mut merged = crdt.mergeWith(2, logs)!
+    values = merged.seqValues()
+    expect(values == ["1", "2", "3", "4"], "flooded merge seq " + joined(values))!
+    expect(merged.mapState() == map, "flooded merge map")!
+    expect(merged.pending() == 2, "flooded merge pending " + merged.pending().text())!
+    expect(merged.pendingFrom("z") == 2, "flooded merge pending of replica z")!
+    expect(merged.refused() == 3, "flooded merge refused " + merged.refused().text())!
+    // Once 1@q arrives, the refused ops apply when they come again.
+    arrived = (now merged.apply(crdt.SeqInsert(id: q1, left: null, right: null, value: "\"q\"")))!
+    again = (now merged.applyAll(flood))!
+    expect(again.count == 3, "refused flood ops applied " + again.count.text())!
+    expect(again.refused == 0, "refused flood ops refused again")!
+    expect(merged.pending() == 0, "flood still buffered")!
+  null
+
+// Cross-checks crdt.opCanonical and crdt.opHash against the reference's own
+// signed-op vectors (docs/crdt.md, "Tests" item 7): each op's canonical
+// JCS text and its SHA-256 must match the reference's Op::canonical byte for
+// byte, including the vector whose key sorts differently by UTF-16 code
+// units than by UTF-8 bytes.
+fn signedOpCases(source: str) -> null | TestFailure | json.JsonError:
+  doc = json.parseStrict(source)!
+  root = doc.root()
+  for node in doc.items(member(doc, root, "vectors")!):
+    name = doc.getString(node, "name")!
+    op = parseOp(doc, member(doc, node, "op")!)!
+    want_canonical = doc.getString(node, "canonical")!
+    want_hash = doc.getString(node, "hash")!
+    got_canonical = crdt.opCanonical(op)
+    expect(
+      got_canonical == want_canonical,
+      name + ": canonical " + got_canonical + ", want " + want_canonical
+    )!
+    got_hash = crdt.opHash(op)
+    expect(got_hash == want_hash, name + ": hash " + got_hash + ", want " + want_hash)!
+  null
+
+fn errorCases() -> null | TestFailure | crdt.CrdtError:
+  a1 = crdt.Id(counter: 1, replica: "a")
+  a2 = crdt.Id(counter: 2, replica: "a")
+  a3 = crdt.Id(counter: 3, replica: "a")
+  mut replica = crdt.Doc()
+  zero = crdt.Id(counter: 0, replica: "a")
+  refused(now replica.apply(crdt.MapSet(id: zero, key: "k", value: "1")), "counter 0")!
+  huge = crdt.Id(counter: crdt.maxCounter().add(1, saturate), replica: "a")
+  refused(now replica.apply(crdt.MapSet(id: huge, key: "k", value: "1")), "counter 2^53")!
+  refused(
+    now replica.apply(crdt.SeqInsert(id: a1, left: a2, right: null, value: "1"))
+    "newer left origin"
+  )!
+  refused(
+    now replica.apply(crdt.SeqInsert(id: a3, left: a1, right: a1, value: "1"))
+    "equal origins"
+  )!
+  refused(now replica.apply(crdt.SeqDelete(id: a1, target: a1)), "self delete")!
+  minus = crdt.Id(counter: -1, replica: "a")
+  for bad in [zero, minus]:
+    insert_left = crdt.SeqInsert(id: a2, left: bad, right: null, value: "1")
+    insert_right = crdt.SeqInsert(id: a2, left: null, right: bad, value: "1")
+    delete = crdt.SeqDelete(id: a2, target: bad)
+    for op in [insert_left, insert_right, delete]:
+      expect(crdt.validate(op) is crdt.CrdtError, "validate accepted origin " + crdt.idText(bad))!
+      refused(now replica.apply(op), "origin " + crdt.idText(bad))!
+  // Replica names outside `[a-z0-9-]{1,64}` (Scope item 2.7), on the op's
+  // own id, on an origin, and in `nextId`.
+  for name in ["B", "", "😀", repeat("a", 65)]:
+    named = crdt.Id(counter: 1, replica: name)
+    refused(now replica.apply(crdt.MapSet(id: named, key: "k", value: "1")), "replica " + name)!
+    refused(now replica.apply(crdt.MapDelete(id: named, key: "k")), "replica " + name + " delete")!
+    expect(replica.nextId(name) is crdt.CrdtError, "nextId accepted replica " + name)!
+  expect(replica.nextId("Bad") is crdt.CrdtError, "nextId accepted replica Bad")!
+  x1 = crdt.Id(counter: 1, replica: "X")
+  refused(
+    now replica.apply(crdt.SeqInsert(id: a2, left: x1, right: null, value: "1"))
+    "left origin 1@X"
+  )!
+  refused(
+    now replica.apply(crdt.SeqInsert(id: a2, left: null, right: x1, value: "1"))
+    "right origin 1@X"
+  )!
+  refused(now replica.apply(crdt.SeqDelete(id: a2, target: x1)), "delete target 1@X")!
+  // The size bounds (Scope item 2.8): 1,024 key bytes and 65,536 value
+  // bytes pass; one more byte is refused.
+  long_key = repeat("k", 1_025)
+  refused(now replica.apply(crdt.MapSet(id: a1, key: long_key, value: "1")), "1,025-byte key")!
+  refused(now replica.apply(crdt.MapDelete(id: a1, key: long_key)), "1,025-byte key delete")!
+  expect(
+    crdt.validate(crdt.MapSet(id: a1, key: repeat("k", 1_024), value: "1")) is null
+    "validate refused a 1,024-byte key"
+  )!
+  long_value = "\"" + repeat("v", 65_535) + "\""
+  expect(long_value.bytes().length() == 65_537, "long value length")!
+  refused(now replica.apply(crdt.MapSet(id: a1, key: "k", value: long_value)), "65,537-byte value")!
+  refused(
+    now replica.apply(crdt.SeqInsert(id: a1, left: null, right: null, value: long_value))
+    "65,537-byte insert value"
+  )!
+  full_value = "\"" + repeat("v", 65_534) + "\""
+  expect(
+    crdt.validate(crdt.MapSet(id: a1, key: "k", value: full_value)) is null
+    "validate refused a 65,536-byte value"
+  )!
+  // A value must be its own canonical JSON text (Scope item 2.9).
+  bad_values = [
+    "x"
+    "{\"b\":1,\"a\":2}"
+    "{\"a\":1,\"a\":2}"
+    ""
+    "[1, 2]"
+    "1.5"
+    "\"\\u001B\""
+    "{\"a\":1} "
+  ]
+  for bad_value in bad_values:
+    refused(
+      now replica.apply(crdt.MapSet(id: a1, key: "k", value: bad_value)),
+      "value " + bad_value
+    )!
+    refused(
+      now replica.apply(crdt.SeqInsert(id: a1, left: null, right: null, value: bad_value)),
+      "insert value " + bad_value
+    )!
+  for good_value in ["\"x\"", "{\"a\":2,\"b\":1}", "[1,2]", "null", "true", "-1", "\"\\u001b\""]:
+    expect(
+      crdt.validate(crdt.MapSet(id: a1, key: "k", value: good_value)) is null,
+      "validate refused value " + good_value
+    )!
+    expect(
+      crdt.validate(crdt.SeqInsert(id: a1, left: null, right: null, value: good_value)) is null,
+      "validate refused insert value " + good_value
+    )!
+  expect(replica.history.length() == 0, "refused ops changed state")!
+  expect(replica.pending() == 0, "refused ops were buffered")!
+  waiting = (now replica.apply(crdt.SeqDelete(id: a3, target: a2)))!
+  expect(waiting is crdt.Buffered, "delete of an unknown target is not buffered")!
+  expect(replica.pending() == 1, "buffered count")!
+  expect(replica.missing() == [a2], "missing ids")!
+  inserted = (now replica.apply(crdt.SeqInsert(id: a2, left: null, right: null, value: "\"x\"")))!
+  if inserted is crdt.Applied:
+    expect(inserted.count == 2, "release count")!
+  else:
+    return TestFailure(message: "insert with known origins was not applied")
+  expect(replica.pending() == 0, "released count")!
+  expect(replica.seqValues().length() == 0, "released delete")!
+  next = replica.nextId("b")!
+  expect(next == crdt.Id(counter: 4, replica: "b"), "next id")!
+  mut full = crdt.Doc()
+  top = crdt.Id(counter: crdt.maxCounter(), replica: "a")
+  last = (now full.apply(crdt.MapSet(id: top, key: "k", value: "1")))!
+  expect(full.nextId("a") is crdt.CrdtError, "nextId past maxCounter")!
+  capCases()!
+  mut direct = crdt.Fugue()
+  unknown = now direct.insert(a2, a1, null, "x")
+  expect(unknown is crdt.CrdtError, "Fugue.insert accepted an unknown origin")!
+  good = crdt.encode([crdt.MapSet(id: a1, key: "k", value: "1")])!
+  undecodable(Bytes.fromU32Be(0), "bad magic")!
+  undecodable(good.slice(0, 5) ?: good, "truncated header")!
+  undecodable(good.slice(0, good.length().sub(1, saturate)) ?: good, "truncated op")!
+  mut trailing = good
+  now trailing.push(uint8(0))
+  undecodable(trailing, "trailing byte")!
+  mut version = good
+  now version.setU16Be(4, uint16(2))
+  undecodable(version, "version 2")!
+  mut tag = good
+  now tag.set(10, uint8(4))
+  undecodable(tag, "op tag")!
+  expect(
+    good.hex() == "4c5343520001" + "0101610100000101" + "6b0131",
+    "encoding bytes " + good.hex()
+  )!
+  expect(crdt.encode(crdt.decode(good)!)! == good, "re-encoded example differs")!
+  body = "0100" + "0001016b0131"
+  undecodableHex("4c5343520001" + "0201610161" + body, "at byte 9: duplicate replica name a")!
+  undecodableHex("4c5343520001" + "0201610162" + body, "at byte 19: replica name b is not used")!
+  undecodableHex(
+    "4c5343520001" + "020161016201000101016b0131"
+    "at byte 13: replica index 1 before index 0"
+  )!
+  undecodableHex(
+    "4c5343520001" + "01016101" + "12000100010178"
+    "at byte 10: left origin 1@a is not older than 1@a"
+  )!
+  undecodableHex(
+    "4c5343520001" + "01016101" + "3200030001000101" + "78"
+    "at byte 10: left and right origins are equal in 3@a"
+  )!
+  null
+
+// One text for a resolution, so the reference's JSON and `crdt.resolveFork`
+// compare as strings: `<rule> <field>=<value> ...`, ids as `idText`, lists
+// in brackets, an absent origin as `null`.
+fn resolutionText(resolved: crdt.Resolution | crdt.CrdtError | null) -> str:
+  if resolved:
+    | is crdt.MapWinner:
+      (
+        "map-winner winner="
+        + resolved.winner
+        + " losers="
+        + joined(resolved.needs_rebuild_if_applied)
+      )
+    | is crdt.SeqValueWinner:
+      (
+        "seq-value-winner winner="
+        + resolved.winner
+        + " losers="
+        + joined(resolved.replace_if_applied)
+      )
+    | is crdt.SeqHide:
+      (
+        "seq-hide left="
+        + originText(resolved.left)
+        + " right="
+        + originText(resolved.right)
+        + " moved="
+        + joined(resolved.needs_rebuild_if_applied)
+      )
+    | is crdt.SeqDeleteAll: "seq-delete-all targets=" + idsText(resolved.targets)
+    | is crdt.Poison: "poison hashes=" + joined(resolved.hashes)
+    | is crdt.CrdtError: "error " + resolved.message
+    | else: "none"
+
+fn originText(id: crdt.Id | null) -> str:
+  if id is crdt.Id: crdt.idText(id) else: "null"
+
+fn parseStrings(doc: json.Doc, node: int) -> List<str> | json.JsonError:
+  mut out: List<str> = []
+  for item in doc.items(node):
+    now out.push(doc.string(item)!)
+  out
+
+fn parseOriginText(doc: json.Doc, node: int, key: str) -> str | json.JsonError:
+  origin = parseOrigin(doc, node, key)!
+  originText(origin)
+
+// The text of a resolution in the reference's JSON form, as `resolutionText`
+// writes it.
+fn parseResolutionText(doc: json.Doc, node: int) -> str | json.JsonError:
+  rule = doc.getString(node, "rule")!
+  if rule == "map-winner":
+    losers = parseStrings(doc, member(doc, node, "needs_rebuild_if_applied")!)!
+    return "map-winner winner=" + doc.getString(node, "winner")! + " losers=" + joined(losers)
+  if rule == "seq-value-winner":
+    losers = parseStrings(doc, member(doc, node, "replace_if_applied")!)!
+    return "seq-value-winner winner=" + doc.getString(node, "winner")! + " losers=" + joined(losers)
+  if rule == "seq-hide":
+    moved = parseStrings(doc, member(doc, node, "needs_rebuild_if_applied")!)!
+    return (
+      "seq-hide left="
+      + parseOriginText(doc, node, "left")!
+      + " right="
+      + parseOriginText(doc, node, "right")!
+      + " moved="
+      + joined(moved)
+    )
+  if rule == "seq-delete-all":
+    targets = parseIds(doc, member(doc, node, "targets")!)!
+    return "seq-delete-all targets=" + idsText(targets)
+  if rule == "poison":
+    return "poison hashes=" + joined(parseStrings(doc, member(doc, node, "hashes")!)!)
+  "unknown rule " + rule
+
+fn parseOps(doc: json.Doc, node: int) -> List<crdt.Op> | json.JsonError | TestFailure:
+  mut out: List<crdt.Op> = []
+  for item in doc.items(node):
+    now out.push(parseOp(doc, item)!)
+  out
+
+// A proof on the wire: `{"a", "b", "id", "op": "fork.proof"}`.
+struct Proof:
+  id: crdt.Id
+  a: crdt.Op
+  b: crdt.Op
+
+fn parseProof(doc: json.Doc, node: int) -> Proof | json.JsonError | TestFailure:
+  kind = doc.getString(node, "op")!
+  expect(kind == "fork.proof", "proof op " + kind)!
+  Proof(
+    id: parseId(doc, member(doc, node, "id")!)!
+    a: parseOp(doc, member(doc, node, "a")!)!
+    b: parseOp(doc, member(doc, node, "b")!)!
+  )
+
+fn parseProofs(doc: json.Doc, node: int) -> List<Proof> | json.JsonError | TestFailure:
+  mut out: List<Proof> = []
+  for item in doc.items(node):
+    now out.push(parseProof(doc, item)!)
+  out
+
+fn parseInts(doc: json.Doc, node: int) -> List<int> | json.JsonError:
+  mut out: List<int> = []
+  for item in doc.items(node):
+    now out.push(doc.int(item)!)
+  out
+
+fn versionsOf(ops: List<crdt.Op>) -> List<crdt.Version>:
+  mut out: List<crdt.Version> = []
+  for op in ops:
+    now out.push(crdt.versionOf(op))
+  out
+
+// The version set a list of proofs holds, as `crdt.rejectedWithPoison`
+// and `crdt.cutOf` read it: the reference's `versions_by_id`.
+fn forksOf(proofs: List<Proof>) -> Map<crdt.Id, List<crdt.Version>>:
+  mut out = Map<crdt.Id, List<crdt.Version>>()
+  for proof in proofs:
+    mut versions = (now out.remove(proof.id)) ?: []
+    now versions.push(crdt.versionOf(proof.a))
+    now versions.push(crdt.versionOf(proof.b))
+    now out[proof.id] = crdt.sortVersions(versions)
+  out
+
+fn applyProofs(replica: crdt.CrdtDoc, proofs: List<Proof>) -> crdt.CrdtDoc | crdt.CrdtError:
+  mut out = replica
+  for proof in proofs:
+    outcome = (now out.applyProof(proof.a, proof.b))!
+  out
+
+fn cutText(cut: int | null) -> str:
+  if cut is int: cut.text() else: "null"
+
+// The cut and rejected set after each proof of one arrival order, as pure
+// functions of the proofs so far and the log, and as `CrdtDoc` reaches
+// them when the log arrived before the proofs. `stepwise` is false when
+// the log itself holds a fork, which the replica finds before any proof.
+fn checkCutOrder(
+  doc: json.Doc
+  order: int
+  log: List<crdt.Op>
+  proofs: List<Proof>
+  replica: str
+  stepwise: bool
+  label: str
+) -> null | TestFailure | json.JsonError | crdt.CrdtError:
+  arrival = parseInts(doc, member(doc, order, "arrival")!)!
+  cuts = parseInts(doc, member(doc, order, "cut_after_each")!)!
+  rejected_node = member(doc, order, "rejected_after_each")!
+  mut rejected_after: List<List<crdt.Id>> = []
+  for item in doc.items(rejected_node):
+    now rejected_after.push(parseIds(doc, item)!.sortedBy(id => id))
+  mut so_far: List<Proof> = []
+  mut device = replay(log)!
+  let step = 0
+  for index in arrival:
+    proof = (
+      proofs.get(index)
+      ?: return TestFailure(message: label + ": proof index " + index.text())
+    )
+    now so_far.push(proof)
+    forks = forksOf(so_far)
+    want_cut = cuts.get(step)
+    want_rejected = rejected_after.get(step) ?: []
+    where = label + ", step " + step.text()
+    cut = crdt.cutOf(forks, replica)
+    expect(cut == want_cut, where + ": cutOf " + cutText(cut) + ", expected " + cutText(want_cut))!
+    pure = crdt.rejectedWithPoison(forks, log)
+    expect(
+      pure == want_rejected,
+      where + ": rejectedWithPoison " + idsText(pure) + ", expected " + idsText(want_rejected)
+    )!
+    outcome = (now device.applyProof(proof.a, proof.b))!
+    if stepwise:
+      expect(outcome is crdt.Forked, where + ": proof outcome is not Forked")!
+      got_cut = device.cut(replica)
+      expect(
+        got_cut == want_cut,
+        where + ": cut " + cutText(got_cut) + ", expected " + cutText(want_cut)
+      )!
+      got = idsOf(device.rejected)
+      expect(
+        got == want_rejected,
+        where + ": rejected " + idsText(got) + ", expected " + idsText(want_rejected)
+      )!
+    now step = step.add(1, saturate)
+  // Ops that name a forked id the log lacks wait until its poison proof
+  // arrives; after the last proof nothing waits.
+  expect(device.pending() == 0, label + ": " + device.pending().text() + " ops still buffered")!
+  // The replica that got the proofs first holds the same state.
+  first = applyProofs(crdt.Doc(), so_far)!
+  mut ahead = first
+  applied = (now ahead.applyAll(log))!
+  sameState(ahead, device, label + ", proofs first")!
+  null
+
+// The state two replicas share when they hold the same versions: map,
+// sequence values and element ids, rejected ids, applied ids, forks and
+// cuts, with nothing buffered.
+fn sameState(x: crdt.CrdtDoc, y: crdt.CrdtDoc, label: str) -> null | TestFailure:
+  expect(x.pending() == 0, label + ": " + x.pending().text() + " ops still buffered")!
+  expect(y.pending() == 0, label + ": " + y.pending().text() + " ops still buffered in the other")!
+  x_map = x.mapState()
+  y_map = y.mapState()
+  expect(x_map == y_map, label + ": map " + entries(x_map) + " differs from " + entries(y_map))!
+  x_seq = x.seqValues()
+  y_seq = y.seqValues()
+  expect(x_seq == y_seq, label + ": seq " + joined(x_seq) + " differs from " + joined(y_seq))!
+  x_elements = x.seq.elements()
+  y_elements = y.seq.elements()
+  expect(
+    x_elements == y_elements,
+    label + ": elements " + idsText(x_elements) + " differ from " + idsText(y_elements)
+  )!
+  x_rejected = idsOf(x.rejected)
+  y_rejected = idsOf(y.rejected)
+  expect(
+    x_rejected == y_rejected,
+    label + ": rejected " + idsText(x_rejected) + " differs from " + idsText(y_rejected)
+  )!
+  x_applied = idsOf(x.ops())
+  y_applied = idsOf(y.ops())
+  expect(
+    x_applied == y_applied,
+    label + ": applied " + idsText(x_applied) + " differs from " + idsText(y_applied)
+  )!
+  expect(
+    x.forks() == y.forks(),
+    label + ": forks " + idsText(x.forks()) + " differ from " + idsText(y.forks())
+  )!
+  for id in x.forks():
+    expect(
+      resolutionText(x.resolution(id)) == resolutionText(y.resolution(id)),
+      label + ": resolution of " + crdt.idText(id) + " differs"
+    )!
+    expect(x.cut(id.replica) == y.cut(id.replica), label + ": cut of " + id.replica + " differs")!
+  null
+
+// Cross-checks against the reference's fork vectors (docs/crdt.md, "Tests" item
+// 8): `lib/crdt/tests/fork-vectors.json`, the `forks`, `multi_version`,
+// `cuts`, `poison_cut` and `rejects` sections of
+// the reference implementation's op vectors at commit 44a9777e.
+fn forkVectorCases(source: str) -> null | TestFailure | json.JsonError | crdt.CrdtError:
+  doc = json.parseStrict(source)!
+  root = doc.root()
+  mut by_name = Map<str, List<crdt.Op>>()
+  for node in doc.items(member(doc, root, "forks")!):
+    name = doc.getString(node, "name")!
+    versions = parseOps(doc, member(doc, node, "versions")!)!
+    now by_name[name] = versions
+    hashes = parseStrings(doc, member(doc, node, "hashes")!)!
+    let index = 0
+    for op in versions:
+      want = hashes.get(index) ?: ""
+      expect(crdt.opHash(op) == want, name + ": hash " + index.text() + " " + crdt.opHash(op))!
+      now index = index.add(1, saturate)
+    want_resolution = parseResolutionText(doc, member(doc, node, "resolution")!)!
+    got = resolutionText(crdt.resolveFork(versionsOf(versions)))
+    expect(got == want_resolution, name + ": resolution " + got + ", expected " + want_resolution)!
+    reversed_got = resolutionText(crdt.resolveFork(versionsOf(reversed(versions))))
+    expect(reversed_got == want_resolution, name + ": resolution of the reversed versions")!
+    proof = parseProof(doc, member(doc, node, "proof")!)!
+    built = crdt.proof(proof.a, proof.b)!
+    expect(built.forked() == proof.id, name + ": proof id")!
+    expect(
+      built.a.hash == (hashes.sortedBy(hash => hash).get(0) ?: ""),
+      name + ": proof a is not the lower"
+    )!
+    // The replica reaches the resolution from the ops in either order, or
+    // from the proof alone; then every version and the proof are held.
+    a = versions.get(0) ?: return TestFailure(message: name + ": no versions")
+    b = versions.get(1) ?: return TestFailure(message: name + ": one version")
+    mut forward = crdt.Doc()
+    first = (now forward.apply(a))!
+    second = (now forward.apply(b))!
+    if second is crdt.Forked:
+      expect(second.versions == 2, name + ": forked versions " + second.versions.text())!
+      expect(second.rebuilt, name + ": a fork on an applied id did not rebuild")!
+    else:
+      return TestFailure(message: name + ": the second version was not Forked")
+    expect(
+      resolutionText(forward.resolution(proof.id)) == want_resolution,
+      name + ": forward resolution"
+    )!
+    mut backward = crdt.Doc()
+    third = (now backward.apply(b))!
+    fourth = (now backward.apply(a))!
+    expect(fourth is crdt.Forked, name + ": the first version was not Forked")!
+    mut proved = crdt.Doc()
+    fifth = (now proved.applyProof(proof.a, proof.b))!
+    if fifth is crdt.Forked:
+      expect(not fifth.rebuilt, name + ": a proof on a new id rebuilt")!
+    else:
+      return TestFailure(message: name + ": the proof was not Forked")
+    expect(
+      resolutionText(proved.resolution(proof.id)) == want_resolution,
+      name + ": proof resolution"
+    )!
+    for replica in [forward, backward, proved]:
+      mut again = replica
+      expect((now again.apply(a))! is crdt.Duplicate, name + ": version a is not a Duplicate")!
+      expect((now again.apply(b))! is crdt.Duplicate, name + ": version b is not a Duplicate")!
+      expect((now again.applyProof(a, b))! is crdt.Duplicate, name + ": proof is not a Duplicate")!
+      expect(
+        (now again.applyProof(b, a))! is crdt.Duplicate,
+        name + ": swapped proof is not a Duplicate"
+      )!
+      expect(again.forks() == [proof.id], name + ": forks")!
+      expect(again.versions(proof.id).length() == 2, name + ": versions held")!
+    expect(forward.rebuilds() == 1, name + ": forward rebuilds " + forward.rebuilds().text())!
+    expect(proved.rebuilds() == 0, name + ": proved rebuilds " + proved.rebuilds().text())!
+  for node in doc.items(member(doc, root, "multi_version")!):
+    name = doc.getString(node, "name")!
+    versions = parseOps(doc, member(doc, node, "versions")!)!
+    hashes = parseStrings(doc, member(doc, node, "hashes")!)!
+    let index = 0
+    for op in versions:
+      want = hashes.get(index) ?: ""
+      expect(crdt.opHash(op) == want, name + ": hash " + index.text())!
+      now index = index.add(1, saturate)
+    want_resolution = parseResolutionText(doc, member(doc, node, "resolution")!)!
+    got = resolutionText(crdt.resolveFork(versionsOf(versions)))
+    expect(got == want_resolution, name + ": resolution " + got + ", expected " + want_resolution)!
+    proofs = parseProofs(doc, member(doc, node, "proofs")!)!
+    pairs_node = member(doc, node, "pairs")!
+    pair_resolutions = doc.items(member(doc, node, "pair_resolutions")!)
+    let pair_index = 0
+    for pair_node in doc.items(pairs_node):
+      pair = parseInts(doc, pair_node)!
+      x = versions.get(pair.get(0) ?: -1) ?: return TestFailure(message: name + ": pair index")
+      y = versions.get(pair.get(1) ?: -1) ?: return TestFailure(message: name + ": pair index")
+      want_pair = parseResolutionText(doc, pair_resolutions.get(pair_index) ?: -1)!
+      got_pair = resolutionText(crdt.resolveFork(versionsOf([x, y])))
+      expect(got_pair == want_pair, name + ": pair " + pair_index.text() + " " + got_pair)!
+      proof = proofs.get(pair_index) ?: return TestFailure(message: name + ": proof index")
+      // The proof's `a` is the lower version, whichever the pair lists first.
+      same_pair = (proof.a == x and proof.b == y) or (proof.a == y and proof.b == x)
+      expect(same_pair, name + ": proof " + pair_index.text() + " is not the pair")!
+      built = crdt.proof(x, y)!
+      expect(
+        built.a.op == proof.a and built.b.op == proof.b,
+        name + ": proof " + pair_index.text() + " order"
+      )!
+      now pair_index = pair_index.add(1, saturate)
+    id = crdt.opId(versions.get(0) ?: return TestFailure(message: name + ": no versions"))
+    for order in doc.items(member(doc, node, "orders")!):
+      arrival = parseInts(doc, member(doc, order, "arrival")!)!
+      after = doc.items(member(doc, order, "resolution_after_each")!)
+      mut device = crdt.Doc()
+      let step = 0
+      for proof_index in arrival:
+        proof = proofs.get(proof_index) ?: return TestFailure(message: name + ": arrival index")
+        outcome = (now device.applyProof(proof.a, proof.b))!
+        want_step = parseResolutionText(doc, after.get(step) ?: -1)!
+        got_step = resolutionText(device.resolution(proof.id))
+        expect(
+          got_step == want_step,
+          name + ": after proof " + proof_index.text() + " " + got_step + ", expected " + want_step
+        )!
+        now step = step.add(1, saturate)
+      expect(device.versions(id).length() == 3, name + ": three versions")!
+    for order in permutations(versions):
+      device = replay(order)!
+      got_union = resolutionText(device.resolution(id))
+      expect(got_union == want_resolution, name + ": union " + got_union)!
+      expect(device.versions(id).length() == 3, name + ": union versions")!
+  cuts = member(doc, root, "cuts")!
+  cuts_log = parseOps(doc, member(doc, cuts, "log")!)!
+  cuts_proofs = parseProofs(doc, member(doc, cuts, "proofs")!)!
+  cuts_replica = doc.getString(cuts, "replica")!
+  for order in doc.items(member(doc, cuts, "orders")!):
+    checkCutOrder(doc, order, cuts_log, cuts_proofs, cuts_replica, true, "cuts")!
+  poison = member(doc, root, "poison_cut")!
+  poison_log = parseOps(doc, member(doc, poison, "log")!)!
+  poison_proofs = parseProofs(doc, member(doc, poison, "proofs")!)!
+  poison_replica = doc.getString(poison, "replica")!
+  want_poisoned = parseIds(doc, member(doc, poison, "rejected")!)!.sortedBy(id => id)
+  for order in doc.items(member(doc, poison, "orders")!):
+    checkCutOrder(doc, order, poison_log, poison_proofs, poison_replica, false, "poison_cut")!
+  // The full log holds both versions of the poisoned id, so the replica
+  // finds the fork itself, before any proof.
+  mut local = replay(poison_log)!
+  expect(
+    idsOf(local.rejected) == want_poisoned,
+    "poison_cut: local rejected " + idsText(idsOf(local.rejected))
+  )!
+  expect(local.cut(poison_replica) == 5, "poison_cut: local cut")!
+  with_proofs = applyProofs(local, poison_proofs)!
+  expect(idsOf(with_proofs.rejected) == want_poisoned, "poison_cut: rejected after proofs")!
+  resolutions = doc.items(member(doc, poison, "resolutions")!)
+  let resolution_index = 0
+  for proof in poison_proofs:
+    want_step = parseResolutionText(doc, resolutions.get(resolution_index) ?: -1)!
+    got_step = resolutionText(with_proofs.resolution(proof.id))
+    expect(
+      got_step == want_step,
+      "poison_cut: resolution of " + crdt.idText(proof.id) + " " + got_step
+    )!
+    now resolution_index = resolution_index.add(1, saturate)
+  proof_only = member(doc, poison, "proof_only")!
+  only_log = parseOps(doc, member(doc, proof_only, "log")!)!
+  for order in doc.items(member(doc, proof_only, "orders")!):
+    checkCutOrder(doc, order, only_log, poison_proofs, poison_replica, true, "proof_only")!
+  rejects = member(doc, root, "rejects")!
+  fork_name = doc.getString(rejects, "fork")!
+  fork_versions = (
+    by_name.get(fork_name)
+    ?: return TestFailure(message: "rejects: fork " + fork_name)
+  )
+  x = fork_versions.get(0) ?: return TestFailure(message: "rejects: no versions")
+  y = fork_versions.get(1) ?: return TestFailure(message: "rejects: one version")
+  built = crdt.proof(x, y)!
+  for case in doc.items(member(doc, rejects, "cases")!):
+    id = parseId(doc, member(doc, case, "id")!)!
+    want = doc.getBool(case, "rejected")!
+    expect(built.rejects(id) == want, "rejects: " + crdt.idText(id))!
+  null
+
+// Every permutation of a list.
+fn permutations<T>(items: List<T>) -> List<List<T>>:
+  if items.length() <= 1: return [items]
+  mut out: List<List<T>> = []
+  let i = 0
+  while i < items.length():
+    head = items.get(i)
+    if head is not null:
+      mut rest: List<T> = []
+      let j = 0
+      while j < items.length():
+        if j != i:
+          other = items.get(j)
+          if other is not null: now rest.push(other)
+        now j = j.add(1, saturate)
+      for tail in permutations(rest):
+        mut perm: List<T> = [head]
+        for item in tail:
+          now perm.push(item)
+        now out.push(perm)
+    now i = i.add(1, saturate)
+  out
+
+// One delivery: an op, or a proof as two ops.
+struct Delivery:
+  ops: List<crdt.Op>
+
+fn opDelivery(op: crdt.Op) -> Delivery:
+  Delivery(ops: [op])
+
+fn proofDelivery(a: crdt.Op, b: crdt.Op) -> Delivery:
+  Delivery(ops: [a, b])
+
+fn deliverAll(replica: crdt.CrdtDoc, items: List<Delivery>) -> crdt.CrdtDoc | crdt.CrdtError:
+  mut out = replica
+  for item in items:
+    a = item.ops.get(0) ?: return crdt.CrdtError(message: "empty delivery")
+    b = item.ops.get(1)
+    if b is crdt.Op: outcome = (now out.applyProof(a, b))! else: outcome = (now out.apply(a))!
+  out
+
+fn concat(x: List<crdt.Op>, y: List<crdt.Op>) -> List<crdt.Op>:
+  mut out: List<crdt.Op> = []
+  for op in x:
+    now out.push(op)
+  for op in y:
+    now out.push(op)
+  out
+
+// Every delivery order of the versions and the proofs, with the context
+// ops first or last, and a merge of the per-replica logs in both orders,
+// reach the state of a replica that got the proofs before any op
+// (docs/crdt.md, "Tests" item 9).
+fn forkConverges(
+  context: List<crdt.Op>
+  versions: List<crdt.Op>
+  proofs: List<Delivery>
+  label: str
+) -> null | TestFailure | crdt.CrdtError:
+  mut items: List<Delivery> = []
+  for op in versions:
+    now items.push(opDelivery(op))
+  for proof in proofs:
+    now items.push(proof)
+  mut context_items: List<Delivery> = []
+  for op in context:
+    now context_items.push(opDelivery(op))
+  mut version_items: List<Delivery> = []
+  for op in versions:
+    now version_items.push(opDelivery(op))
+  ahead = deliverAll(deliverAll(deliverAll(crdt.Doc(), proofs)!, context_items)!, version_items)!
+  also = deliverAll(deliverAll(deliverAll(crdt.Doc(), proofs)!, version_items)!, context_items)!
+  sameState(also, ahead, label + ", proofs then versions then context")!
+  let index = 0
+  for order in permutations(items):
+    where = label + ", order " + index.text()
+    now index = index.add(1, saturate)
+    after_context = deliverAll(deliverAll(crdt.Doc(), context_items)!, order)!
+    sameState(after_context, ahead, where + ", context first")!
+    before_context = deliverAll(deliverAll(crdt.Doc(), order)!, context_items)!
+    sameState(before_context, ahead, where + ", context last")!
+  logs = byReplica(concat(context, versions))
+  sameState(crdt.merge(logs)!, ahead, label + ", merge by replica")!
+  sameState(crdt.merge(reversed(logs))!, ahead, label + ", merge by replica, reversed")!
+  null
+
+fn insertOf(
+  counter: int
+  replica: str
+  left: crdt.Id | null
+  right: crdt.Id | null
+  value: str
+) -> crdt.Op:
+  crdt.SeqInsert(
+    id: crdt.Id(counter: counter, replica: replica)
+    left: left
+    right: right
+    value: value
+  )
+
+fn setOf(counter: int, replica: str, key: str, value: str) -> crdt.Op:
+  crdt.MapSet(id: crdt.Id(counter: counter, replica: replica), key: key, value: value)
+
+// Three pairs from three versions, the reference's `pairs` [[0,1],[0,2],[1,2]].
+fn threeProofs(versions: List<crdt.Op>) -> List<Delivery> | TestFailure:
+  x = versions.get(0) ?: return TestFailure(message: "no versions")
+  y = versions.get(1) ?: return TestFailure(message: "one version")
+  z = versions.get(2) ?: return TestFailure(message: "two versions")
+  [proofDelivery(x, y), proofDelivery(x, z), proofDelivery(y, z)]
+
+fn forkOrderCases() -> null | TestFailure | crdt.CrdtError:
+  b1 = crdt.Id(counter: 1, replica: "b")
+  b2 = crdt.Id(counter: 2, replica: "b")
+  b3 = crdt.Id(counter: 3, replica: "b")
+  a5 = crdt.Id(counter: 5, replica: "a")
+  a6 = crdt.Id(counter: 6, replica: "a")
+  b6 = crdt.Id(counter: 6, replica: "b")
+  three_sets = [
+    setOf(5, "a", "title", "\"x\"")
+    setOf(5, "a", "title", "\"y\"")
+    setOf(5, "a", "title", "\"z\"")
+  ]
+  forkConverges([], three_sets, threeProofs(three_sets)!, "three map sets")!
+  list = [insertOf(1, "b", null, null, "\"v\""), insertOf(2, "b", b1, null, "\"w\"")]
+  three_values = [
+    insertOf(5, "a", b1, b2, "\"eggs\"")
+    insertOf(5, "a", b1, b2, "\"milk\"")
+    insertOf(5, "a", b1, b2, "\"flour\"")
+  ]
+  forkConverges(list, three_values, threeProofs(three_values)!, "three insert values")!
+  three_moved = [
+    insertOf(5, "a", b1, b2, "\"eggs\"")
+    insertOf(5, "a", b1, b2, "\"milk\"")
+    insertOf(5, "a", b1, null, "\"eggs\"")
+  ]
+  forkConverges(list, three_moved, threeProofs(three_moved)!, "three inserts, one moved")!
+  three_deletes = [deleteOf(5, "a", b1), deleteOf(5, "a", b2), deleteOf(5, "a", b3)]
+  longer = concat(list, [insertOf(3, "b", b2, null, "\"u\"")])
+  forkConverges(longer, three_deletes, threeProofs(three_deletes)!, "three deletes")!
+  three_kinds = [
+    setOf(5, "a", "title", "\"x\"")
+    insertOf(5, "a", b1, null, "\"eggs\"")
+    deleteOf(5, "a", b1)
+  ]
+  named = concat(list, [insertOf(6, "b", a5, null, "\"after\""), deleteOf(6, "c", a5)])
+  forkConverges(named, three_kinds, threeProofs(three_kinds)!, "three kinds, poison")!
+  // Two versions with ops above the cut and their dependents in the
+  // context: 6@a is above the cut, 7@b names 6@a, 8@c names 5@a (kept).
+  above = [
+    setOf(4, "a", "owner", "\"a\"")
+    insertOf(6, "a", a5, b2, "\"v\"")
+    insertOf(7, "b", a6, b2, "\"v\"")
+    insertOf(8, "c", a5, b2, "\"v\"")
+    setOf(9, "a", "title", "\"x\"")
+  ]
+  cut_context = concat(list, above)
+  two_values = [insertOf(5, "a", b1, b2, "\"eggs\""), insertOf(5, "a", b1, b2, "\"milk\"")]
+  x = two_values.get(0) ?: return TestFailure(message: "no versions")
+  y = two_values.get(1) ?: return TestFailure(message: "one version")
+  forkConverges(cut_context, two_values, [proofDelivery(x, y)], "cut with dependents")!
+  // A three-version fork whose lowest version moves the element, with an
+  // op that names the forked id and one that names an op above the cut.
+  moved_context = concat(
+    list,
+    [insertOf(6, "b", a5, null, "\"after\""), insertOf(7, "a", b1, null, "\"v\"")]
+  )
+  forkConverges(
+    moved_context
+    three_moved
+    threeProofs(three_moved)!
+    "three inserts, moved, with dependents"
+  )!
+  null
+
+// The replica's own fork behavior (docs/crdt.md, "Forks and proofs" item
+// 4): local detection, proofs, `Duplicate`, the effective op of each
+// resolution, the cut, dependents, the rebuild count and the high water.
+fn forkCases() -> null | TestFailure | crdt.CrdtError:
+  a1 = crdt.Id(counter: 1, replica: "a")
+  a2 = crdt.Id(counter: 2, replica: "a")
+  b1 = crdt.Id(counter: 1, replica: "b")
+  b2 = crdt.Id(counter: 2, replica: "b")
+  a5 = crdt.Id(counter: 5, replica: "a")
+  x = setOf(1, "a", "k", "\"x\"")
+  y = setOf(1, "a", "k", "\"y\"")
+  winner = if crdt.opHash(x).compare(crdt.opHash(y)) < 0: "\"x\"" else: "\"y\""
+  loser = if winner == "\"x\"": y else: x
+  // A fork found locally on an applied id rebuilds; the lower hash wins.
+  mut local = crdt.Doc()
+  first = (now local.apply(loser))!
+  expect(first is crdt.Applied, "the first version was not applied")!
+  expect((local.mapState().get("k") ?: "") != winner, "the loser did not apply first")!
+  second = (now local.apply(if loser == x: y else: x))!
+  if second is crdt.Forked:
+    expect(second.id == a1, "forked id")!
+    expect(second.versions == 2, "forked versions")!
+    expect(second.rebuilt, "a fork on an applied id did not rebuild")!
+  else:
+    return TestFailure(message: "the second version was not Forked")
+  expect((local.mapState().get("k") ?: "") == winner, "the winner did not replace the loser")!
+  expect(local.rebuilds() == 1, "rebuild count " + local.rebuilds().text())!
+  expect(local.forks() == [a1], "forks")!
+  expect(local.versions(a1).length() == 2, "versions")!
+  expect(local.resolution(a1) is crdt.MapWinner, "resolution")!
+  expect(local.cut("a") == 1, "cut")!
+  expect(local.cut("b") is null, "cut of an unforked replica")!
+  expect((now local.apply(x))! is crdt.Duplicate, "x again")!
+  expect((now local.apply(y))! is crdt.Duplicate, "y again")!
+  expect((now local.applyProof(x, y))! is crdt.Duplicate, "proof of held versions")!
+  expect(local.rebuilds() == 1, "duplicates rebuilt")!
+  expect(local.ops().length() == 1, "history length " + local.ops().length().text())!
+  // Every later op of replica a is above the cut and rejected at once,
+  // and so is an op that names one that never arrived.
+  late = (now local.apply(setOf(2, "a", "j", "\"late\"")))!
+  if late is crdt.Rejected:
+    expect(late.count == 1, "late count")!
+  else:
+    return TestFailure(message: "an op above the cut was not rejected")
+  expect(local.pending() == 0, "an op above the cut was buffered")!
+  naming = (now local.apply(insertOf(9, "b", crdt.Id(counter: 4, replica: "a"), null, "\"n\"")))!
+  expect(naming is crdt.Rejected, "an op naming an unseen id above the cut was not rejected")!
+  expect(local.pending() == 0, "an op naming an id above the cut was buffered")!
+  expect(idsOf(local.rejected) == [a2, crdt.Id(counter: 9, replica: "b")], "rejected ids")!
+  // The proof's own errors.
+  expect((now local.applyProof(x, x)) is crdt.CrdtError, "a proof of one text is not an error")!
+  expect(
+    (now local.applyProof(x, setOf(2, "a", "k", "\"x\""))) is crdt.CrdtError
+    "a proof of two ids"
+  )!
+  expect(crdt.proof(x, x) is crdt.CrdtError, "crdt.proof of one text")!
+  expect(crdt.resolveFork([crdt.versionOf(x)]) is crdt.CrdtError, "resolveFork of one version")!
+  expect(
+    (
+      crdt.resolveFork([crdt.versionOf(x), crdt.versionOf(setOf(1, "b", "k", "\"x\""))])
+      is crdt.CrdtError
+    )
+    "resolveFork across replicas"
+  )!
+  // A proof on a new id places the winner without a rebuild.
+  mut proved = crdt.Doc()
+  outcome = (now proved.applyProof(y, x))!
+  if outcome is crdt.Forked:
+    expect(not outcome.rebuilt, "a proof on a new id rebuilt")!
+  else:
+    return TestFailure(message: "the proof was not Forked")
+  expect((proved.mapState().get("k") ?: "") == winner, "the proof did not place the winner")!
+  expect(proved.ops().length() == 1, "the proof's version is not in the log")!
+  expect((now proved.apply(loser))! is crdt.Duplicate, "the loser after the proof")!
+  expect(proved.rebuilds() == 0, "the proof rebuilt")!
+  // A fork on a buffered id: the buffered version is found by a scan.
+  mut buffered = crdt.Doc()
+  waiting = (now buffered.apply(insertOf(5, "a", b1, null, "\"eggs\"")))!
+  expect(waiting is crdt.Buffered, "insert with an unknown origin is not buffered")!
+  forked = (now buffered.apply(insertOf(5, "a", b1, null, "\"milk\"")))!
+  expect(forked is crdt.Forked, "a second version of a buffered id is not Forked")!
+  expect(buffered.pending() == 1, "the fork released the buffer")!
+  released = (now buffered.apply(insertOf(1, "b", null, null, "\"v\"")))!
+  expect(buffered.pending() == 0, "the origin did not release the fork")!
+  value_winner = buffered.resolution(a5)
+  if value_winner is crdt.SeqValueWinner:
+    want = if value_winner.winner == crdt.opHash(insertOf(5, "a", b1, null, "\"eggs\"")):
+      "\"eggs\""
+    else:
+      "\"milk\""
+    expect(
+      buffered.seqValues() == ["\"v\"", want],
+      "seq after a value fork " + joined(buffered.seqValues())
+    )!
+  else:
+    return TestFailure(message: "two inserts at one place are not SeqValueWinner")
+  // SeqHide: the element is a tombstone at the lowest version's place, and
+  // still an origin.
+  mut hidden = crdt.Doc()
+  typed = (
+    now hidden.applyAll(
+      [insertOf(1, "b", null, null, "\"p\""), insertOf(2, "b", b1, null, "\"q\"")]
+    )
+  )!
+  placed = (now hidden.apply(insertOf(5, "a", b1, b2, "\"eggs\"")))!
+  moved = (now hidden.apply(insertOf(5, "a", b1, null, "\"eggs\"")))!
+  expect(moved is crdt.Forked, "a moved version is not Forked")!
+  expect(hidden.resolution(a5) is crdt.SeqHide, "two places are not SeqHide")!
+  expect(
+    hidden.seqValues() == ["\"p\"", "\"q\""],
+    "seq after a hide " + joined(hidden.seqValues())
+  )!
+  expect(hidden.seq.has(a5), "the hidden element is not a tombstone")!
+  after = (now hidden.apply(insertOf(6, "c", a5, null, "\"z\"")))!
+  expect(after is crdt.Applied, "an insert after the tombstone was not applied")!
+  expect(
+    hidden.seqValues() == ["\"p\"", "\"z\"", "\"q\""],
+    "seq after the tombstone " + joined(hidden.seqValues())
+  )!
+  // SeqDeleteAll: every target is hidden, and the fork waits for each.
+  mut deletes = crdt.Doc()
+  early = (now deletes.applyProof(deleteOf(6, "a", b1), deleteOf(6, "a", b2)))!
+  expect(early is crdt.Forked, "a delete proof is not Forked")!
+  expect(deletes.pending() == 1, "the delete fork is not buffered")!
+  one = (now deletes.apply(insertOf(1, "b", null, null, "\"p\"")))!
+  expect(deletes.pending() == 1, "the delete fork stopped waiting for its second target")!
+  expect(deletes.seqValues() == ["\"p\""], "seq before the second target")!
+  two = (now deletes.apply(insertOf(2, "b", b1, null, "\"q\"")))!
+  expect(deletes.pending() == 0, "the delete fork did not release")!
+  expect(deletes.seqValues() == [], "seq after a delete fork " + joined(deletes.seqValues()))!
+  expect(
+    deletes.resolution(crdt.Id(counter: 6, replica: "a")) is crdt.SeqDeleteAll
+    "delete resolution"
+  )!
+  // Poison: the id is rejected, and so is every op that names it, whether
+  // it came before or after the fork.
+  mut poison = crdt.Doc()
+  before = (now poison.apply(insertOf(4, "b", crdt.Id(counter: 3, replica: "a"), null, "\"n\"")))!
+  expect(before is crdt.Buffered, "an insert after an unseen id is not buffered")!
+  set = (now poison.apply(setOf(3, "a", "k", "\"x\"")))!
+  expect(set is crdt.Applied, "the map op was not applied")!
+  expect(
+    idsOf(poison.rejected) == [crdt.Id(counter: 4, replica: "b")]
+    "an insert after a map op was not rejected"
+  )!
+  expect(poison.pending() == 0, "an insert after a map op is still buffered")!
+  mixed = (now poison.apply(insertOf(3, "a", null, null, "\"e\"")))!
+  expect(mixed is crdt.Forked, "a version of another kind is not Forked")!
+  expect(poison.resolution(crdt.Id(counter: 3, replica: "a")) is crdt.Poison, "poison resolution")!
+  expect(
+    idsOf(poison.rejected) == [crdt.Id(counter: 3, replica: "a"), crdt.Id(counter: 4, replica: "b")]
+    "poison rejected"
+  )!
+  expect(poison.mapState().length() == 0, "a poisoned map op stayed applied")!
+  after_poison = (now poison.apply(deleteOf(5, "c", crdt.Id(counter: 3, replica: "a"))))!
+  expect(after_poison is crdt.Rejected, "a delete of a poisoned id was not rejected")!
+  expect(poison.pending() == 0, "a delete of a poisoned id was buffered")!
+  // The high water: nextId never issues a counter at or below it.
+  mut signer = crdt.Doc()
+  expect(signer.highWater() == 0, "high water starts at 0")!
+  expect(signer.nextId("a")! == a1, "nextId before any op")!
+  now signer.setHighWater(10)
+  expect(signer.highWater() == 10, "high water set")!
+  expect(signer.nextId("a")! == crdt.Id(counter: 11, replica: "a"), "nextId after the high water")!
+  now signer.setHighWater(5)
+  expect(signer.highWater() == 10, "the high water fell")!
+  applied = (now signer.apply(setOf(20, "b", "k", "\"x\"")))!
+  expect(signer.nextId("a")! == crdt.Id(counter: 21, replica: "a"), "nextId after a higher op")!
+  now signer.setHighWater(30)
+  expect(
+    signer.nextId("a")! == crdt.Id(counter: 31, replica: "a")
+    "nextId after a higher high water"
+  )!
+  now signer.setHighWater(crdt.maxCounter())
+  expect(signer.nextId("a") is crdt.CrdtError, "nextId at maxCounter high water")!
+  // A rebuild keeps the high water and the refusal count.
+  mut kept = crdt.DocWith(1)
+  now kept.setHighWater(7)
+  held = (now kept.apply(deleteOf(10, "z", crdt.Id(counter: 9, replica: "z"))))!
+  refused_op = (now kept.apply(deleteOf(11, "z", crdt.Id(counter: 9, replica: "z"))))!
+  expect(refused_op is crdt.Refused, "the second buffered op was not refused")!
+  kept_first = (now kept.apply(loser))!
+  kept_fork = (now kept.apply(if loser == x: y else: x))!
+  expect(kept_fork is crdt.Forked, "the fork in the kept replica")!
+  expect(kept.rebuilds() == 1, "the kept replica did not rebuild")!
+  expect(kept.highWater() == 7, "the rebuild lost the high water")!
+  expect(kept.refused() == 1, "the rebuild lost the refusal count")!
+  expect(kept.pending() == 1, "the rebuild lost the buffered op")!
+  // A rebuild never lowers the clock, so `nextId` never reissues a
+  // counter this replica signed.
+  z2 = crdt.Id(counter: 2, replica: "z")
+  mut clocked = crdt.Doc()
+  c1 = (now clocked.apply(insertOf(1, "b", null, null, "\"v\"")))!
+  c2 = (now clocked.apply(insertOf(2, "z", b1, null, "\"w\"")))!
+  c3 = (now clocked.apply(insertOf(3, "z", z2, null, "\"u\"")))!
+  z4 = crdt.Id(counter: 4, replica: "z")
+  expect(clocked.nextId("z")! == z4, "nextId before the poison")!
+  clock_proof = (
+    now clocked.applyProof(insertOf(1, "b", null, null, "\"v\""), setOf(1, "b", "k", "\"v\""))
+  )!
+  expect(clock_proof is crdt.Forked, "the poison proof was not Forked")!
+  expect(clocked.rebuilds() == 1, "the poison proof did not rebuild")!
+  expect(clocked.nextId("z")! == z4, "the rebuild lowered the clock")!
+  // A rebuild never refuses an op the replica already held, whatever its
+  // buffer caps. The lower version of 5@a
+  // names 4@e, which has not arrived, so 5@a, 6@c and 7@c all wait.
+  e4 = crdt.Id(counter: 4, replica: "e")
+  c6 = crdt.Id(counter: 6, replica: "c")
+  let low = insertOf(5, "a", e4, null, "\"p0\"")
+  let high = insertOf(5, "a", b1, null, "\"p0\"")
+  let n = 0
+  while crdt.opHash(low).compare(crdt.opHash(high)) > 0:
+    now n = n.add(1, saturate)
+    now low = insertOf(5, "a", e4, null, "\"p" + n.text() + "\"")
+  mut capped = crdt.DocWith(1)
+  d1 = (now capped.apply(insertOf(1, "b", null, null, "\"v\"")))!
+  d5 = (now capped.apply(high))!
+  d6 = (now capped.apply(insertOf(6, "c", a5, null, "\"q\"")))!
+  d7 = (now capped.apply(insertOf(7, "c", c6, null, "\"r\"")))!
+  expect(d7 is crdt.Applied, "7@c did not apply before the proof")!
+  shift_proof = (now capped.applyProof(high, low))!
+  expect(shift_proof is crdt.Forked, "the moved proof was not Forked")!
+  expect(capped.refused() == 0, "the rebuild refused " + capped.refused().text() + " ops")!
+  expect(capped.pending() == 3, "pending after the rebuild " + capped.pending().text())!
+  d4 = (now capped.apply(insertOf(4, "e", null, null, "\"s\"")))!
+  if d4 is crdt.Applied:
+    expect(
+      d4.count == 4,
+      "4@e released " + d4.count.text() + " ops, not 4: an op was lost in the rebuild"
+    )!
+  else:
+    return TestFailure(message: "4@e did not apply")
+  expect(capped.pending() == 0, "pending after 4@e " + capped.pending().text())!
+  null
+
+fn main[args, fs, log]() -> null | IoError | Utf8Error | TestFailure:
+  arguments = args.list()
+  let dir = arguments.get(0) ?: ""
+  if dir == "":
+    // With no argument, as under `lsc test`, the vectors beside this program.
+    here = args.script() ?: return TestFailure(message: "expected the vectors directory")
+    now dir = here + "/vectors"
+  let passed = 0
+  let failed = 0
+  for name in vectorNames():
+    source <= fs.readTextStrict(dir + "/" + name + ".json")!
+    result = runVector(source)
+    message = if result:
+      | is TestFailure: result.message
+      | is json.JsonError: "json: " + result.message
+      | is crdt.CrdtError: "crdt: " + result.message
+      | else: ""
+    if message == "":
+      _ <= log.out("pass " + name)
+      now passed = passed.add(1, saturate)
+    else:
+      _ <= log.out("FAIL " + name + ": " + message)
+      now failed = failed.add(1, saturate)
+  orders = orderCases()
+  if orders is TestFailure:
+    _ <= log.out("FAIL orders: " + orders.message)
+    now failed = failed.add(1, saturate)
+  else:
+    if orders is crdt.CrdtError:
+      _ <= log.out("FAIL orders: crdt: " + orders.message)
+      now failed = failed.add(1, saturate)
+    else:
+      _ <= log.out("pass orders")
+      now passed = passed.add(1, saturate)
+  errors = errorCases()
+  if errors is TestFailure:
+    _ <= log.out("FAIL errors: " + errors.message)
+    now failed = failed.add(1, saturate)
+  else:
+    if errors is crdt.CrdtError:
+      _ <= log.out("FAIL errors: crdt: " + errors.message)
+      now failed = failed.add(1, saturate)
+    else:
+      _ <= log.out("pass errors")
+      now passed = passed.add(1, saturate)
+  escapes = escapeHashCases()
+  if escapes is TestFailure:
+    _ <= log.out("FAIL escape-hash: " + escapes.message)
+    now failed = failed.add(1, saturate)
+  else:
+    _ <= log.out("pass escape-hash")
+    now passed = passed.add(1, saturate)
+  tie_break = hashTieBreakCases()
+  if tie_break is TestFailure:
+    _ <= log.out("FAIL hash-tie-break: " + tie_break.message)
+    now failed = failed.add(1, saturate)
+  else:
+    _ <= log.out("pass hash-tie-break")
+    now passed = passed.add(1, saturate)
+  signed_source <= fs.readTextStrict(dir + "/../signed-ops.json")!
+  signed = signedOpCases(signed_source)
+  if signed is TestFailure:
+    _ <= log.out("FAIL signed-ops: " + signed.message)
+    now failed = failed.add(1, saturate)
+  else:
+    if signed is json.JsonError:
+      _ <= log.out("FAIL signed-ops: json: " + signed.message)
+      now failed = failed.add(1, saturate)
+    else:
+      _ <= log.out("pass signed-ops")
+      now passed = passed.add(1, saturate)
+  // The reject vectors (docs/crdt.md, "Tests" item 8): ops whose
+  // dependencies are wrong for their kind, with the rejected set expected.
+  for name in rejectVectorNames():
+    source <= fs.readTextStrict(dir + "/../reject-vectors/" + name + ".json")!
+    result = runVector(source)
+    message = if result:
+      | is TestFailure: result.message
+      | is json.JsonError: "json: " + result.message
+      | is crdt.CrdtError: "crdt: " + result.message
+      | else: ""
+    if message == "":
+      _ <= log.out("pass reject/" + name)
+      now passed = passed.add(1, saturate)
+    else:
+      _ <= log.out("FAIL reject/" + name + ": " + message)
+      now failed = failed.add(1, saturate)
+  forks = forkCases()
+  fork_message = if forks:
+    | is TestFailure: forks.message
+    | is crdt.CrdtError: "crdt: " + forks.message
+    | else: ""
+  if fork_message == "":
+    _ <= log.out("pass forks")
+    now passed = passed.add(1, saturate)
+  else:
+    _ <= log.out("FAIL forks: " + fork_message)
+    now failed = failed.add(1, saturate)
+  fork_source <= fs.readTextStrict(dir + "/../fork-vectors.json")!
+  vectors = forkVectorCases(fork_source)
+  vectors_message = if vectors:
+    | is TestFailure: vectors.message
+    | is json.JsonError: "json: " + vectors.message
+    | is crdt.CrdtError: "crdt: " + vectors.message
+    | else: ""
+  if vectors_message == "":
+    _ <= log.out("pass fork-vectors")
+    now passed = passed.add(1, saturate)
+  else:
+    _ <= log.out("FAIL fork-vectors: " + vectors_message)
+    now failed = failed.add(1, saturate)
+  fork_orders = forkOrderCases()
+  fork_orders_message = if fork_orders:
+    | is TestFailure: fork_orders.message
+    | is crdt.CrdtError: "crdt: " + fork_orders.message
+    | else: ""
+  if fork_orders_message == "":
+    _ <= log.out("pass fork-orders")
+    now passed = passed.add(1, saturate)
+  else:
+    _ <= log.out("FAIL fork-orders: " + fork_orders_message)
+    now failed = failed.add(1, saturate)
+  _ <= log.out("passed=" + passed.text() + " failed=" + failed.text())
+  if failed > 0: return TestFailure(message: failed.text() + " failed")
+  null

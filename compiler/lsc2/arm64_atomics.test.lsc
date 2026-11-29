@@ -1,0 +1,255 @@
+// The words lsc2 gives an atomic op on arm64 (target_arm64.lsc, `lseAtomics`), at every width, with the
+// register allocator and without: on macOS LSE's one instruction (`casal`, `ldaddal`, `swpal`) and no exclusive
+// pair; on Linux without the LSE flag linked, the exclusive pair `ldaxr`/`stlxr` and no LSE form; and on Linux
+// with it, a load of the flag, a `cbz` to the pair and LSE's words with a `b` past the pair, each branch's
+// target read from a linked copy. Each word is matched exactly, registers and size included, so a wrong
+// condition, size or source register fails here. Before it, only the registers these forms write and the 8-byte
+// exchange (secret_ordering.test.lsc) were checked.
+//
+// `lsc test compiler/lsc2` runs it (tests/compiler_lsc2_unit.rs).
+
+import arm64
+import codegen
+
+// A check of these tests that failed.
+error struct AtomicsCheck:
+  message: str
+
+// Function 0 of `ops` as a hosted program's code: arm64 macOS's or
+// Linux's, as `arm64Image` is told; with `flag`, its one data item is the
+// LSE flag byte (`Code.lse_flag`).
+fn atomicsCode(ops: List<codegen.Op>, flag: bool) -> codegen.Code:
+  codegen.Code(
+    ops: ops
+    labels: 1
+    funcs: 1
+    main: 0
+    status: false
+    strings: []
+    tls: []
+    write_failed: -1
+    entries: false
+    sites: []
+    data: if flag: [Bytes.withCapacity(8)] else: []
+    lse_flag: if flag: 0 else: -1
+  )
+
+// The words from function 0 of `ops` to the image's end.
+fn atomicsWords(ops: List<codegen.Op>, macos: bool, regalloc: bool) -> List<int> | AtomicsCheck:
+  atomicsFlagWords(ops, macos, regalloc, false)
+
+// `atomicsWords`, with the LSE flag byte linked where `flag` is true.
+fn atomicsFlagWords(
+  ops: List<codegen.Op>
+  macos: bool
+  regalloc: bool
+  flag: bool
+) -> List<int> | AtomicsCheck:
+  image = codegen.arm64Image(atomicsCode(ops, flag), macos, regalloc)
+  if image is codegen.CodegenError: return AtomicsCheck(message: image.message)
+  if image is arm64.LabelError: return AtomicsCheck(message: image.message)
+  entry = image.entries.get(0) ?: return AtomicsCheck(message: "no entry of function 0")
+  let at = image.labels.offset(entry) ?: return AtomicsCheck(message: "function 0 is not placed")
+  // The branches' fields are filled only at the link: the data goes on a
+  // page past the code, as compiler/lsc2/image.lsc places it, and a copy
+  // of the code is linked, so each branch's target can be read.
+  mut labels = image.labels
+  data_base = image.code.length().add(4095, saturate).bitAnd(0.sub(4096, wrap))
+  for pair in image.placements:
+    (label, offset) = pair
+    placed = now labels.place(label, data_base.add(offset, saturate))
+    if placed is arm64.LabelError: return AtomicsCheck(message: placed.message)
+  mut code = image.code
+  linked = arm64.link(mut code, labels, 4096)
+  if linked is arm64.LabelError: return AtomicsCheck(message: linked.message)
+  mut words: List<int> = []
+  while at.add(4, saturate) <= code.length():
+    now words.push(bareWordAt(code, at))
+    now at = at.add(4, saturate)
+  words
+
+// The values: 0 the address, 1 the expected value or the operand, 2 the
+// new value, 3 the result.
+fn atomicsOps(op: codegen.Op, kept: int) -> List<codegen.Op>:
+  [
+    codegen.Enter(index: 0, params: 0, values: 4, kept: kept, noinline: false)
+    codegen.Copy(dst: 0, src: codegen.Lit(value: 0x09000000))
+    codegen.Copy(dst: 1, src: codegen.Lit(value: 5))
+    codegen.Copy(dst: 2, src: codegen.Lit(value: 7))
+    op
+    codegen.Return(value: 3)
+  ]
+
+fn compareSwapOp(width: int) -> codegen.Op:
+  codegen.CompareSwap(dst: 3, addr: 0, expected: 1, new: 2, width: width)
+
+fn updateOp(op: str, width: int) -> codegen.Op:
+  codegen.AtomicUpdate(dst: 3, op: op, addr: 0, value: 1, width: width)
+
+// The index of the first run of `run` in `words`, word for word, or -1.
+fn atomicsRun(words: List<int>, run: List<int>) -> int:
+  let i = 0
+  while i.add(run.length(), saturate) <= words.length():
+    let j = 0
+    let all = true
+    while j < run.length():
+      if (words.get(i.add(j, saturate)) ?: -1) != (run.get(j) ?: -2): now all = false
+      now j = j.add(1, saturate)
+    if all: return i
+    now i = i.add(1, saturate)
+  -1
+
+// How many of `words` have `pattern` under `mask`.
+fn atomicsCount(words: List<int>, mask: int, pattern: int) -> int:
+  let n = 0
+  for w in words:
+    if w.bitAnd(mask) == pattern: now n = n.add(1, saturate)
+  n
+
+// The index of the first of `words` with `pattern` under `mask`, or -1.
+fn atomicsFind(words: List<int>, mask: int, pattern: int) -> int:
+  let i = 0
+  while i < words.length():
+    if (words.get(i) ?: 0).bitAnd(mask) == pattern: return i
+    now i = i.add(1, saturate)
+  -1
+
+// A `cbz`'s target, in words from it: its imm19 (bits 5 to 23), signed.
+fn cbzOffset(word: int) -> int:
+  imm = word.shiftRight(5).bitAnd(0x7ffff)
+  if imm >= 0x40000: imm.sub(0x80000, saturate) else: imm
+
+// A `b`'s target, in words from it: its imm26, signed.
+fn bOffset(word: int) -> int:
+  imm = word.bitAnd(0x3ffffff)
+  if imm >= 0x2000000: imm.sub(0x4000000, saturate) else: imm
+
+fn atomicsSame(what: str, actual: str, expected: str) -> null | AtomicsCheck:
+  if actual == expected: return null
+  AtomicsCheck(message: f'${what}: expected ${expected}, got ${actual}')
+
+// The size field of a width: bits 31 and 30.
+fn atomicsSize(width: int) -> int:
+  if:
+    | width == 8: 0xc0000000
+    | width == 4: 0x80000000
+    | width == 2: 0x40000000
+    | else: 0
+
+// How many exclusive-pair words: `ldaxr` of any size and registers, and
+// `stlxr` of any size and registers.
+fn exclusiveCount(words: List<int>) -> int:
+  atomicsCount(
+    words
+    0x3ffffc00
+    0x085ffc00
+  ).add(atomicsCount(words, 0x3fe0fc00, 0x0800fc00), saturate)
+
+// Any `casal`, `ldaddal` or `swpal`, of any size and registers.
+fn lseCount(words: List<int>) -> int:
+  (
+    atomicsCount(
+      words
+      0x3fe0fc00
+      0x08e0fc00
+    ).add(
+      atomicsCount(words, 0x3fe0fc00, 0x38e00000)
+      saturate
+    ).add(atomicsCount(words, 0x3fe0fc00, 0x38e08000), saturate)
+  )
+
+// The macOS words of each op, exactly: `rn` is x1, the address; the
+// operand is x2, or x3 once negated for `-`; the result is x0.
+// - CompareSwap: `mov x0, x2` (0xaa0203e0), `casal` with rs x0, rt x3,
+//   `cmp x0, x2` (0xeb02001f), `cset x0, eq` (0x9a9f17e0).
+// - `+`: `ldaddal` with rs x2, rt x0.
+// - `-`: `neg x3, x2` (0xcb0203e3), then `ldaddal` with rs x3, rt x0.
+// - `swap`: `swpal` with rs x2, rt x0.
+fn macRun(kind: str, width: int) -> List<int>:
+  size = atomicsSize(width)
+  if:
+    | kind == "cas": [0xaa0203e0, 0x08e0fc23 + size, 0xeb02001f, 0x9a9f17e0]
+    | kind == "+": [0x38e20020 + size]
+    | kind == "-": [0xcb0203e3, 0x38e30020 + size]
+    | else: [0x38e28020 + size]
+
+fn kindOp(kind: str, width: int) -> codegen.Op:
+  if:
+    | kind == "cas": compareSwapOp(width)
+    | kind == "+": updateOp("+", width)
+    | kind == "-": updateOp("-", width)
+    | else: updateOp("swap", width)
+
+describe "arm64 atomics by target":
+  it "gives arm64 macOS casal, ldaddal and swpal at each width, word for word, and no exclusive pair":
+    for kind in ["cas", "+", "-", "swap"]:
+      for width in [1, 2, 4, 8]:
+        for kept in [0, 3]:
+          for regalloc in [false, true]:
+            words = atomicsWords(atomicsOps(kindOp(kind, width), kept), true, regalloc)!
+            what = f'macOS ${kind} width ${width}, kept ${kept}, regalloc ${regalloc}'
+            found = atomicsRun(words, macRun(kind, width))
+            atomicsSame(what + ": its LSE words in order", if found >= 0: "yes" else: "no", "yes")!
+            atomicsSame(what + ": exclusive-pair words", exclusiveCount(words).text(), "0")!
+
+  it "keeps arm64 Linux on the exclusive pair at each width, with no LSE form":
+    for kind in ["cas", "+", "-", "swap"]:
+      for width in [1, 2, 4, 8]:
+        for regalloc in [false, true]:
+          words = atomicsWords(atomicsOps(kindOp(kind, width), 0), false, regalloc)!
+          what = f'Linux ${kind} width ${width}, regalloc ${regalloc}'
+          // `ldaxr` of this width into x0, from any address register.
+          load = atomicsCount(words, 0xfffffc1f, 0x085ffc00 + atomicsSize(width))
+          atomicsSame(what + ": an ldaxr of its width", if load >= 1: "yes" else: "no", "yes")!
+          atomicsSame(what + ": LSE words", lseCount(words).text(), "0")!
+
+  // With runtime/linux.lsc's `lsc.lse_atomics` linked, each site loads the
+  // byte (`ldrb w4, [x4]`, 0x39400084) and branches on it (`cbz x4`), then
+  // has LSE's words, the macOS run exactly, a `b` past the exclusive pair,
+  // and the pair. The `cbz` must land on the pair's `ldaxr` of the width,
+  // so a flag of 0 runs the pair alone; the `b` must land just past the
+  // pair (after its `cbnz x4`, or after a compare-and-swap's `movz x0, #0`
+  // where it differed), so a flag of 1 runs LSE's words alone and never the
+  // pair as well. A dropped `b`, a moved label, a wrong register or size
+  // fails here.
+  it "gives arm64 Linux with the LSE flag both LSE's words and the exclusive pair, each branch landing where it should":
+    for kind in ["cas", "+", "-", "swap"]:
+      for width in [1, 2, 4, 8]:
+        for regalloc in [false, true]:
+          words = atomicsFlagWords(atomicsOps(kindOp(kind, width), 0), false, regalloc, true)!
+          what = f'Linux with the flag ${kind} width ${width}, regalloc ${regalloc}'
+          atomicsSame(
+            what + ": a load of the flag"
+            atomicsCount(words, 0xffffffff, 0x39400084).text()
+            "1"
+          )!
+          branch = atomicsFind(words, 0xff00001f, 0xb4000004)
+          atomicsSame(what + ": a cbz on it", if branch >= 0: "yes" else: "no", "yes")!
+          pair = branch.add(cbzOffset(words.get(branch) ?: 0), saturate)
+          ldaxr = (words.get(pair) ?: 0).bitAnd(0xfffffc1f) == 0x085ffc00 + atomicsSize(width)
+          atomicsSame(
+            what + ": the cbz lands on the pair's ldaxr"
+            if ldaxr: "yes" else: "no"
+            "yes"
+          )!
+          found = atomicsRun(words, macRun(kind, width))
+          atomicsSame(what + ": its LSE words in order", if found >= 0: "yes" else: "no", "yes")!
+          jump = found.add(macRun(kind, width).length(), saturate)
+          is_b = (words.get(jump) ?: 0).bitAnd(0xfc000000) == 0x14000000
+          atomicsSame(what + ": a b right after LSE's words", if is_b: "yes" else: "no", "yes")!
+          atomicsSame(
+            what + ": the b comes before the pair"
+            if jump < pair: "yes" else: "no"
+            "yes"
+          )!
+          lands = jump.add(bOffset(words.get(jump) ?: 0), saturate)
+          before = words.get(lands.sub(1, saturate)) ?: 0
+          past = if kind == "cas":
+            before == 0xd2800000
+          else:
+            before.bitAnd(0xff00001f) == 0xb5000004
+          atomicsSame(
+            what + ": the b lands just past the pair"
+            if past and lands > pair: "yes" else: "no"
+            "yes"
+          )!

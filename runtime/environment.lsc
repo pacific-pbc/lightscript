@@ -1,0 +1,535 @@
+// environment: the program's arguments and environment, copied at startup,
+// and the calls that read them, of src/runtime-io.c, in LightScript, on
+// Linux and arm64 macOS. Each export
+// keeps the C function's symbol and types, and
+// `runtime::emit_program_with_io` drops the C's definitions. The C's
+// process start, which stays until 5.6c's last part, reads the copy of the
+// environment as `@lsc.io.environment`, this unit's: `runtime.rs` renames
+// the C's own static to it.
+//
+// A program that reads `args` or `env` calls `lsc_startup_init` in its
+// `main`, before any task runs, so the copies need no lock: every later
+// call only reads them.
+
+// A text's second word is `(offset << 32) | length`: its
+// bytes start `offset` bytes into its buffer's data, and both are at most
+// 2147483647. A word with a larger offset or length is no text, so these
+// stop the program on one.
+fn textLength(word: int) -> int in 0..2147483647:
+  n = word.bitAnd(4294967295)
+  if n < 0 or n > 2147483647 or word < 0:
+    rt.must(rt.null())
+    return 0
+  n
+
+// The data of the text whose buffer is `buffer` and second word `word`.
+// It checks nothing: its reader also takes the same word's `textLength`,
+// the one check that stops the program on a word that is no text.
+fn textData(buffer: Addr, word: int) -> Addr:
+  rt.data(buffer).offset(word.shiftRight(32))
+
+@extern("lsc.io.lossy_string")
+fn lossyString(text: Addr, length: int, out: Addr)
+
+@extern("lsc.retain")
+fn retain(buffer: Addr)
+
+@extern("lsc_task_must")
+fn taskMust(buffer: Addr) -> Addr
+
+@extern("lsc_sys_write")
+fn systemWrite(fd: int32, data: Addr, length: uint64) -> int
+
+// The copies, each a list of strings: a buffer and a length.
+fn arguments() -> Addr:
+  rt.global(uint64, 2, "lsc.io.arguments")
+
+fn environment() -> Addr:
+  rt.global(uint64, 2, "lsc.io.environment")
+
+// L2.4: the environment's entries again, each with its exact bytes, for
+// env.getRaw: entry i is the copy's entry i, the same buffer, retained,
+// where that entry was UTF-8, and its own copy of the bytes where it was
+// not. Every LSC_RUN_SCRIPT entry stays out of both.
+fn rawEnvironment() -> Addr:
+  rt.global(uint64, 2, "lsc.io.environment_raw")
+
+// args.script(): the value of the environment's first LSC_RUN_SCRIPT
+// entry, which `lsc run` sets to the real path of the program's root
+// source (docs/m9-steady-features.md). Every such entry stays out of the
+// environment's copy, so env.get, env.list() and `inherit:` never see it,
+// and no child gets it.
+fn script() -> Addr:
+  rt.global(uint64, 2, "lsc.io.script")
+
+// "LSC_RUN_SCRIPT=", and the line for a full arena; `runtime.rs` defines
+// both.
+fn scriptName() -> Addr:
+  rt.external(uint8, 15, "lsc.io.script_name")
+
+fn fullText() -> Addr:
+  rt.external(uint8, 68, "lsc.io.startup_full")
+
+// The arguments and environment do not fit the heap budget: the line, then
+// the stop.
+fn exhausted():
+  systemWrite(2, fullText(), 68)
+  taskMust(rt.null())
+
+// The NUL-terminated `text` as a new string at `out`, each invalid UTF-8
+// part one U+FFFD: the values come from the caller, not the program, and
+// every String stays valid UTF-8.
+fn startupString(text: Addr, out: Addr):
+  let length = 0
+  while text.offset(length).load(uint8) != 0:
+    now length = length.add(1, wrap)
+  lossyString(text, length, out)
+  if out.load(Addr).isNull(): exhausted()
+
+// Whether the NUL-terminated `entry` starts with "LSC_RUN_SCRIPT=".
+fn scriptEntry(entry: Addr) -> bool:
+  name = scriptName()
+  let at = 0
+  while at < 15:
+    if entry.offset(at).load(uint8) != name.offset(at).load(uint8): return false
+    now at = at.add(1, wrap)
+  true
+
+// A list of strings' drop: each element is a buffer and a length.
+fn dropStrings(data: Addr, length: uint64, pending: Addr):
+  let at = uint64(0)
+  while at < length:
+    rt.releaseInto(data.offset(at.mul(16, wrap).to(int, wrap)).load(Addr), pending)
+    now at = at.add(1, wrap)
+
+// A new list with room for `count` strings, or the stop.
+fn newStrings(count: int) -> Addr:
+  if count.to(uint64, wrap) > 1152921504606846975: exhausted()
+  list = rt.alloc(count.mul(16, wrap).to(uint64, wrap), rt.function(dropStrings))
+  if list.isNull(): exhausted()
+  list
+
+// The NUL-terminated `text`'s exact bytes at `out`, given `copy`, its
+// startupString: `copy`'s own buffer, retained, when the two are the same
+// bytes, as they are for UTF-8; else a copy of its own (L2.4).
+fn rawEntry(text: Addr, copy: Addr, out: Addr):
+  let length = 0
+  while text.offset(length).load(uint8) != 0:
+    now length = length.add(1, wrap)
+  word = copy.offset(8).load(int)
+  if textLength(word) == length and sameBytes(textData(copy.load(Addr), word), text, length):
+    shared(copy, out)
+    return
+  exact = rt.alloc(length.to(uint64, wrap), rt.null())
+  if exact.isNull(): exhausted()
+  rt.copy(rt.data(exact), text, length.to(uint64, wrap))
+  rt.setLength(exact, length.to(uint64, wrap))
+  out.store(Addr, exact)
+  out.offset(8).store(int, length)
+
+// The `count` NUL-terminated strings at `values` as a list at `out`. For
+// the environment, each LSC_RUN_SCRIPT entry stays out, and the first
+// one's value becomes the script; and `rawEnvironment()` gets each entry's
+// exact bytes too.
+fn strings(values: Addr, count: int, environment: bool, out: Addr):
+  if count == 0: return
+  list = newStrings(count)
+  out.store(Addr, list)
+  copies = rt.data(list)
+  let raws = rt.null()
+  if environment:
+    now raws = newStrings(count)
+    rawEnvironment().store(Addr, raws)
+  let made = 0
+  let at = 0
+  while at < count:
+    value = values.offset(at.mul(8, wrap)).load(Addr)
+    if not environment or not scriptEntry(value):
+      copy = copies.offset(made.mul(16, wrap))
+      startupString(value, copy)
+      if environment: rawEntry(value, copy, rt.data(raws).offset(made.mul(16, wrap)))
+      now made = made.add(1, wrap)
+      rt.setLength(list, made.to(uint64, wrap))
+      out.offset(8).store(int, made)
+      if environment:
+        rt.setLength(raws, made.to(uint64, wrap))
+        rawEnvironment().offset(8).store(int, made)
+    elif script().load(Addr).isNull():
+      startupString(value.offset(15), script())
+    now at = at.add(1, wrap)
+
+// The arguments after the program's name, and every entry of the
+// environment, copied. Called once, on the process's own stack, after the
+// heap is set up and before the workers start; no native pointer escapes.
+@export("lsc_startup_init")
+fn startupInit(count: int32, values: Addr, entries: Addr):
+  if count > 1: strings(values.offset(8), count.to(int, wrap).sub(1, wrap), false, arguments())
+  let size = 0
+  if not entries.isNull():
+    while not entries.offset(size.mul(8, wrap)).load(Addr).isNull():
+      now size = size.add(1, wrap)
+  strings(entries, size, true, environment())
+
+// A copy at `from`, retained, at `out`.
+fn shared(from: Addr, out: Addr):
+  buffer = from.load(Addr)
+  out.store(Addr, buffer)
+  out.offset(8).store(int, from.offset(8).load(int))
+  retain(buffer)
+
+@export("lsc_args_list")
+fn argsList(out: Addr):
+  shared(arguments(), out)
+
+// args.script(): 0, with a null string, when the variable was absent or
+// empty.
+@export("lsc_args_script")
+fn argsScript(out: Addr) -> int32:
+  if textLength(script().offset(8).load(int)) == 0:
+    out.store(Addr, rt.null())
+    out.offset(8).store(int, 0)
+    return 0
+  shared(script(), out)
+  1
+
+// 1MD8GY S2: an `env` value is null for the snapshot, or an `env.with`
+// link (compiler/lsc2/lower_io.lsc, `lowerCapabilities`): the `env` it
+// changes at 0, null or another link, and its entries at 8, a list of
+// NAME=value strings. The checker proved that each entry has a name, one
+// or more bytes before its first `=` with no NUL, and that no list names
+// one twice (compiler/lsc2/typer_operations.lsc, `envWithEntries`).
+
+// Whether `env` value `cap` is the deny link of an absent `env?`
+// (compiler/lsc2/lower_optional.lsc, `denyLink`): port -2 at 24, where an
+// `env.with` link has -1. It reads as an empty environment, never the
+// real one, though the checker lets no read reach it.
+fn denied(cap: Addr) -> bool:
+  not cap.isNull() and cap.offset(24).load(int) == -2
+
+// The length of the name of `entry`, a string: the bytes before its first
+// `=`, or -1 where it has none.
+fn nameLength(entry: Addr) -> int:
+  word = entry.offset(8).load(int)
+  size = textLength(word)
+  if size == 0: return -1
+  text = textData(entry.load(Addr), word)
+  let at = 0
+  while at < size:
+    if text.offset(at).load(uint8) == 61: return at
+    now at = at.add(1, wrap)
+  -1
+
+// The entry named by the `length` bytes at `key` that the first `depth`
+// links from `cap` set, the innermost first, or null; all of them where
+// `depth` is negative.
+fn overrideOf(cap: Addr, depth: int, key: Addr, length: int) -> Addr:
+  let link = cap
+  let at = 0
+  while not link.isNull() and (depth < 0 or at < depth):
+    count = link.offset(16).load(int)
+    if count > 0:
+      entries = rt.data(link.offset(8).load(Addr))
+      let index = 0
+      while index < count:
+        entry = entries.offset(index.mul(16, wrap))
+        word = entry.offset(8).load(int)
+        if textLength(word) > length:
+          text = textData(entry.load(Addr), word)
+          if text.offset(length).load(uint8) == 61 and sameBytes(text, key, length): return entry
+        now index = index.add(1, wrap)
+    now link = link.load(Addr)
+    now at = at.add(1, wrap)
+  rt.null()
+
+// The link `depth` steps out from `cap`.
+fn linkAt(cap: Addr, depth: int) -> Addr:
+  let link = cap
+  let at = 0
+  while at < depth and not link.isNull():
+    now link = link.load(Addr)
+    now at = at.add(1, wrap)
+  link
+
+// Entry `entry` at the end of the list whose elements are `data`, `made`
+// of them so far, retained.
+fn keep(entry: Addr, data: Addr, made: int):
+  rt.copy(data.offset(made.mul(16, wrap)), entry, 16)
+  buffer = entry.load(Addr)
+  if not buffer.isNull(): retain(buffer)
+
+// env.list() under `env.with` link `cap`, at `out`: the snapshot's
+// entries that no link sets, in their order, then each link's, the
+// outermost first, less those a link inside it sets, as `proc.start`
+// puts `env:`'s entries after the inherited ones.
+fn mergedList(cap: Addr, out: Addr):
+  out.store(Addr, rt.null())
+  out.offset(8).store(int, 0)
+  count = environment().offset(8).load(int)
+  let total = count
+  let depth = 0
+  let link = cap
+  while not link.isNull():
+    now total = total.add(link.offset(16).load(int), wrap)
+    now depth = depth.add(1, wrap)
+    now link = link.load(Addr)
+  if total <= 0: return
+  list = rt.must(rt.alloc(total.mul(16, wrap).to(uint64, wrap), rt.function(dropStrings)))
+  data = rt.data(list)
+  let made = 0
+  if count > 0:
+    copies = rt.data(environment().load(Addr))
+    raws = rt.data(rawEnvironment().load(Addr))
+    let index = 0
+    while index < count:
+      raw = raws.offset(index.mul(16, wrap))
+      n = nameLength(raw)
+      let kept = n < 0
+      if not kept:
+        now kept = overrideOf(
+          cap,
+          -1
+          textData(raw.load(Addr), raw.offset(8).load(int))
+          n
+        ).isNull()
+      if kept:
+        keep(copies.offset(index.mul(16, wrap)), data, made)
+        now made = made.add(1, wrap)
+      now index = index.add(1, wrap)
+  let d = depth
+  while d > 0:
+    now d = d.sub(1, wrap)
+    at = linkAt(cap, d)
+    entries_count = at.offset(16).load(int)
+    if entries_count > 0:
+      entries = rt.data(at.offset(8).load(Addr))
+      let index = 0
+      while index < entries_count:
+        entry = entries.offset(index.mul(16, wrap))
+        n = nameLength(entry)
+        text = textData(entry.load(Addr), entry.offset(8).load(int))
+        if n > 0 and overrideOf(cap, d, text, n).isNull():
+          keep(entry, data, made)
+          now made = made.add(1, wrap)
+        now index = index.add(1, wrap)
+  rt.setLength(list, made.to(uint64, wrap))
+  out.store(Addr, list)
+  out.offset(8).store(int, made)
+
+// Whether the string `name` could name an entry: one or more bytes, with
+// no NUL and no `=`, as `entryIndex` takes it.
+fn validName(name: Addr) -> bool:
+  word = name.offset(8).load(int)
+  length = textLength(word)
+  if length == 0: return false
+  key = textData(name.load(Addr), word)
+  let at = 0
+  while at < length:
+    byte = key.offset(at).load(uint8)
+    if byte == 0 or byte == 61: return false
+    now at = at.add(1, wrap)
+  true
+
+// The entry of `env` value `cap` that sets the variable `name`, a string,
+// or null for one the snapshot gives.
+fn overrideNamed(cap: Addr, name: Addr) -> Addr:
+  if cap.isNull() or not validName(name): return rt.null()
+  word = name.offset(8).load(int)
+  overrideOf(cap, -1, textData(name.load(Addr), word), textLength(word))
+
+// env.list(): every NAME=value entry of the copy, in the order the
+// environment held them, duplicates included; under `env.with`,
+// `mergedList`'s.
+@export("lsc_env_list")
+fn envList(out: Addr, cap: Addr):
+  if denied(cap):
+    out.store(Addr, rt.null())
+    out.offset(8).store(int, 0)
+    return
+  if not cap.isNull():
+    mergedList(cap, out)
+    return
+  shared(environment(), out)
+
+// env.get(name), into the 40-byte `IoResult` at `out` (compiler/lsc2/
+// lower_io.lsc, `ioResultLayout`): the value of the first entry named
+// `name`, copied, as a String at 24 with tag 0; tag 2, which the program
+// gets as null, where no entry has the name; or tag 1 where that value is
+// not UTF-8, with the message "the value of NAME is not UTF-8" at 24 and
+// the kind code of invalidData (19) at 16, which the program gets as an
+// `InvalidDataError`, never U+FFFD (AGENTS.md, example 10). The name is
+// matched against each entry's exact bytes, as env.getRaw matches it, so
+// an entry whose name is not UTF-8 matches no name, where its U+FFFD once
+// matched. A name that is empty or holds NUL or "=" names no entry.
+// 1MD8GY S2: under `env.with` link `cap`, the entry a link sets comes
+// first; its value is a String, so UTF-8.
+@export("lsc_env_get")
+fn envGet(out: Addr, name: Addr, cap: Addr):
+  out.store(uint64, 0)
+  out.offset(8).store(Addr, rt.null())
+  out.offset(16).store(int, 0)
+  out.offset(24).store(Addr, rt.null())
+  out.offset(32).store(int, 0)
+  if denied(cap):
+    out.store(uint64, 2)
+    return
+  set = overrideNamed(cap, name)
+  if not set.isNull():
+    valueOf(set, textLength(name.offset(8).load(int)), out.offset(24))
+    return
+  index = entryIndex(rawEnvironment(), out.offset(24), name)
+  if index < 0:
+    out.store(uint64, 2)
+    return
+  // `rawEntry` shares the copy's buffer where the entry was UTF-8, and
+  // gives one that was not a buffer of its own. Its name is `name`'s
+  // UTF-8, so the bytes that are not are in its value.
+  // The same text is the same buffer and the same second word, its
+  // offset and length.
+  at = index.mul(16, wrap)
+  raw = rt.data(rawEnvironment().load(Addr)).offset(at)
+  copy = rt.data(environment().load(Addr)).offset(at)
+  if (
+    raw.load(uint64) != copy.load(uint64)
+    or raw.offset(8).load(uint64) != copy.offset(8).load(uint64)
+  ):
+    notUtf8(out, name)
+    return
+  valueAt(rawEnvironment(), index, textLength(name.offset(8).load(int)), out.offset(24))
+
+// The failure of env.get for `name`, whose value is not UTF-8: tag 1, the
+// invalidData kind code and "the value of NAME is not UTF-8" as the
+// message, a new String.
+fn notUtf8(out: Addr, name: Addr):
+  before = startText()
+  after = endText()
+  word = name.offset(8).load(int)
+  length = textLength(word)
+  size = length.add(26, wrap)
+  buffer = rt.must(rt.alloc(size.to(uint64, wrap), rt.null()))
+  data = rt.data(buffer)
+  rt.copy(data, before, uint64(13))
+  rt.copy(data.offset(13), textData(name.load(Addr), word), length.to(uint64, wrap))
+  rt.copy(data.offset(length.add(13, wrap)), after, uint64(13))
+  rt.setLength(buffer, size.to(uint64, wrap))
+  out.store(uint64, 1)
+  out.offset(16).store(int, 19)
+  out.offset(24).store(Addr, buffer)
+  out.offset(32).store(int, size)
+
+// "the value of " and " is not UTF-8", the two ends of `notUtf8`'s
+// message, 13 bytes each; compiler/lsc2/lower_io.lsc's `ioBytes` defines
+// both.
+fn startText() -> Addr:
+  rt.external(uint8, 13, "lsc.io.env_value_start")
+
+fn endText() -> Addr:
+  rt.external(uint8, 13, "lsc.io.env_value_end")
+
+// env.getRaw(name) (L2.4): env.get, from the exact entries: the first
+// whose bytes before its "=" are `name`'s gives its value's exact bytes.
+// Under `env.with`, as env.get.
+@export("lsc_env_get_raw")
+fn envGetRaw(out: Addr, name: Addr, cap: Addr) -> int32:
+  if denied(cap):
+    out.store(Addr, rt.null())
+    out.offset(8).store(int, 0)
+    return 0
+  set = overrideNamed(cap, name)
+  if not set.isNull():
+    valueOf(set, textLength(name.offset(8).load(int)), out)
+    return 1
+  index = entryIndex(rawEnvironment(), out, name)
+  if index < 0: return 0
+  valueAt(rawEnvironment(), index, textLength(name.offset(8).load(int)), out)
+  1
+
+// The index of the first entry of `list` named `name`, or -1, with a null
+// string at `out` either way.
+fn entryIndex(list: Addr, out: Addr, name: Addr) -> int:
+  out.store(Addr, rt.null())
+  out.offset(8).store(int, 0)
+  word = name.offset(8).load(int)
+  length = textLength(word)
+  if length == 0: return -1
+  key = textData(name.load(Addr), word)
+  let at = 0
+  while at < length:
+    byte = key.offset(at).load(uint8)
+    if byte == 0 or byte == 61: return -1
+    now at = at.add(1, wrap)
+  count = list.offset(8).load(int)
+  if count == 0: return -1
+  entries = rt.data(list.load(Addr))
+  let index = 0
+  while index < count:
+    entry = entries.offset(index.mul(16, wrap))
+    entry_word = entry.offset(8).load(int)
+    size = textLength(entry_word)
+    if size > length:
+      text = textData(entry.load(Addr), entry_word)
+      if text.offset(length).load(uint8) == 61 and sameBytes(text, key, length): return index
+    now index = index.add(1, wrap)
+  -1
+
+// The value of entry `index` of `list`, whose name is `length` bytes,
+// copied, at `out`.
+fn valueAt(list: Addr, index: int, length: int, out: Addr):
+  valueOf(rt.data(list.load(Addr)).offset(index.mul(16, wrap)), length, out)
+
+// The value of the string `entry`, whose name is `length` bytes, copied,
+// at `out`.
+fn valueOf(entry: Addr, length: int, out: Addr):
+  word = entry.offset(8).load(int)
+  size = textLength(word)
+  text = textData(entry.load(Addr), word)
+  value = length.add(1, wrap)
+  copy = size.sub(value, wrap)
+  buffer = rt.must(rt.alloc(copy.to(uint64, wrap), rt.null()))
+  rt.copy(rt.data(buffer), text.offset(value), copy.to(uint64, wrap))
+  rt.setLength(buffer, copy.to(uint64, wrap))
+  out.store(Addr, buffer)
+  out.offset(8).store(int, copy)
+
+// S1-17: the value of the copy's first entry named `name`, NUL-ended, for
+// runtime/io.lsc's env.homeDir(), env.tempDir() and env.configDir(): the
+// address of its bytes in the copy, which lives as long as the program,
+// with their count at `length`; or null, with 0 there.
+// 1MD8GY S2: under `env.with` link `cap`, the value a link sets, in its
+// entry's string, which the caller's frame holds for the whole call.
+@export("lsc.io.environment_copy")
+fn environmentCopy(name: Addr, length: Addr, cap: Addr) -> Addr:
+  length.store(int, 0)
+  if denied(cap): return rt.null()
+  let size = 0
+  while name.offset(size).load(uint8) != 0:
+    now size = size.add(1, wrap)
+  if size > 0 and not cap.isNull():
+    set = overrideOf(cap, -1, name, size)
+    if not set.isNull():
+      word = set.offset(8).load(int)
+      value = size.add(1, wrap)
+      length.store(int, textLength(word).sub(value, wrap))
+      return textData(set.load(Addr), word).offset(value)
+  count = environment().offset(8).load(int)
+  if count == 0: return rt.null()
+  entries = rt.data(environment().load(Addr))
+  let index = 0
+  while index < count:
+    entry = entries.offset(index.mul(16, wrap))
+    word = entry.offset(8).load(int)
+    total = textLength(word)
+    if total > size:
+      text = textData(entry.load(Addr), word)
+      if text.offset(size).load(uint8) == 61 and sameBytes(text, name, size):
+        length.store(int, total.sub(size.add(1, wrap), wrap))
+        return text.offset(size.add(1, wrap))
+    now index = index.add(1, wrap)
+  rt.null()
+
+// Whether the `length` bytes at `a` and at `b` are the same.
+fn sameBytes(a: Addr, b: Addr, length: int) -> bool:
+  let at = 0
+  while at < length:
+    if a.offset(at).load(uint8) != b.offset(at).load(uint8): return false
+    now at = at.add(1, wrap)
+  true

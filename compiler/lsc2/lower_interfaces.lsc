@@ -1,0 +1,1103 @@
+// Interface values on the typed
+// path (N9).
+//
+// An interface value is 16 bytes: the address of its payload, then of its
+// table. The payload is a heap buffer (heap.lsc's `alloc`) whose data is a
+// copy of the value. The table is a heap buffer whose data is the address
+// of each of its entries: the first copies the payload, then one reads
+// each of the interface's fields, then one calls each of its methods, in
+// the order of their names (`tableOf`). The Rust lsc's table is a
+// constant; lsc2 has no data that holds a function's address yet, so the
+// first `as` of each type fills one (`lowerInterfaceTable`).
+//
+// Each entry is a function that lsc2 makes as it lowers (lower_equality.lsc's
+// `madeEntry`), for the value's type and the interface. It takes the
+// payload's address, then a method's other arguments, then the result's
+// address where that is an aggregate. A method's entry calls the type's
+// own method with the payload's data as `self`: a struct's, `text` of a
+// String, an integer, a float or a bool, or, where the value is an
+// interface value too, its own table's entry. A method that is a
+// generator returns, through the entry, the sequence that it makes, which
+// holds its own copy of `self` and of each argument (lower_generators.lsc).
+//
+// A payload is counted as an interface value's is: each place
+// that holds an interface value holds a reference to its payload
+// (lower_lists.lsc, `holdsBuffer`), and the last release frees it.
+// Its one element is the value, whose `drops.T` releases what the
+// value holds (`boxInto`). Two interface values may share a payload,
+// as `mut b = a` copies the 16 bytes and retains it. So a `mut self`
+// method through an interface value first gives the value a copy of
+// its payload, through entry 0, changes the copy and releases the
+// payload, as the Rust lsc does. A table is made once for each type
+// and interface, and lives to the end (`lowerInterfaceTable`).
+
+import codegen
+
+// An interface's table: its fields, then its methods by name, each with
+// its signature, whose `Self` is the interface.
+struct Table:
+  fields: List<FieldInfo>
+  methods: List<str>
+  sigs: List<Sig>
+
+// Interface `ty`'s table, its methods read from `index`, the
+// `methodsByType` of `sigs`, where there is one (`methodNamesIn`).
+fn tableOf(
+  mut env: Env
+  sigs: Map<str, Sig>
+  ty: int
+  index: Map<str, List<str>> | null = null
+) -> Table:
+  fields = now env.fields(ty)
+  mut methods: List<str> = []
+  mut found: List<Sig> = []
+  for method in methodNamesIn(env, sigs, index, ty):
+    sig = methodSignature(mut env, sigs, ty, method) ?: continue
+    now methods.push(method)
+    now found.push(sig)
+  Table(fields: fields, methods: methods, sigs: found)
+
+fn tableFor(facts: TypeFacts, ty: int) -> Table | codegen.CodegenError:
+  facts.interfaces.get(ty) ?: codegen.missing(f'the table of `${facts.env.text(ty)}`')
+
+// The index of method `method` in `table`, or -1.
+fn methodIndex(table: Table, method: str) -> int:
+  let i = 0
+  for name in table.methods:
+    if name == method: return i
+    now i = i.add(1, saturate)
+  -1
+
+// Whether method call `id`, a `?.` one too, goes through its receiver's
+// table, as `lowerInterfaceMethod` lowers it: a method of an interface
+// value. Each entry's result holds references of its own, as a
+// function's does (`methodOf`), so the call's value is new
+// (lower_lists.lsc, `isFresh`).
+fn throughTable(l: Lowering, facts: TypeFacts | null, id: int) -> bool:
+  if facts is null: return false
+  node = l.nodes.get(id) ?: return false
+  iface = methodReceiverType(facts, node) ?: return false
+  if kindOf(facts, iface) != "interface": return false
+  table = facts.interfaces.get(iface) ?: return false
+  methodIndex(table, node.text) >= 0
+
+// The index of field `name` in `table`, or -1.
+fn fieldIndex(table: Table, name: str) -> int:
+  let i = 0
+  for field in table.fields:
+    if field.name == name: return i
+    now i = i.add(1, saturate)
+  -1
+
+// The offset of entry `entry` in a table's buffer.
+fn entryOffset(entry: int) -> int:
+  headerBytes().add(entry.mul(8, saturate), saturate)
+
+// The function that is method `method` of struct type `ty`: the struct's
+// own, or its instance for the struct's type arguments (instances.lsc).
+fn implementationName(facts: TypeFacts, ty: int, method: str) -> str:
+  t = facts.env.info(ty)
+  name = t.name + "." + method
+  if t.parts.length() == 0: return name
+  instanceName(CallInstance(name: name, args: t.parts))
+
+// `x as I`: an interface value of `x`'s, or, of an `Iterator`,
+// lower_generators.lsc's.
+fn lowerInterfaceAs(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  target = facts.types.get(id) ?: tyNever()
+  if kindOf(facts, target) == "Iterator": return lowerIteratorAs(mut l, f, facts, id, node)
+  if kindOf(facts, target) == "union": return lowerDowncastAs(mut l, f, facts, id, node, target)
+  if kindOf(facts, target) != "interface":
+    return codegen.CodegenError(
+      message: gapText(f'lsc2 has no `as` of a `${facts.env.text(target)}` yet')
+    )
+  value_id = node.kids.get(0) ?: -1
+  source = facts.types.get(value_id) ?: target
+  v = areaFor(mut l, facts, target)
+  value = lowerNode(mut l, f, value_id)!
+  boxInto(mut l, facts, v, value, source, target, isFresh(l, value_id))!
+  now l.release(v.add(1, saturate))
+  v
+
+// Value `value`, of type `source`, into the 16 bytes at `into` as an
+// interface value of `target`: a value of `target` as it is, a union's as
+// its member's, and any other in a new payload, with its type's table
+// (`tableCell`). A new value, if `fresh`, gives the payload its
+// references; any other is retained. Either way the interface value holds
+// a reference of its own to its payload, so `x as I` is new
+// (lower_lists.lsc, `isFresh`).
+fn boxInto(
+  mut l: Lowering
+  facts: TypeFacts
+  into: codegen.Operand
+  value: codegen.Operand
+  source: int
+  target: int
+  fresh: bool
+) -> null | codegen.CodegenError:
+  if source == target:
+    now l.add(codegen.CopyBytes(to: into, from: value, bytes: lit(16)))
+    keepUnless(mut l, facts, fresh, into, 0, target)
+    return null
+  // A member as its family: its descriptor's table (lower_families.lsc).
+  if facts.env.familyOf(target) != null and kindOf(facts, source) == "adt":
+    mark = l.values
+    boxed = boxedMember(mut l, facts, value, source, target)!
+    now l.add(codegen.CopyBytes(to: into, from: boxed, bytes: lit(16)))
+    now l.release(mark)
+    return null
+  // Only a member, or a union of them, boxes as its family: the checker
+  // refuses an `as` to a family (`familyAs`), and any other value has no
+  // descriptor to box with.
+  if facts.env.familyOf(target) != null and kindOf(facts, source) != "union":
+    held = facts.env.text(source)
+    wanted = facts.env.text(target)
+    return codegen.CodegenError(message: f'lsc2 boxes no `${held}` as the error family `${wanted}`')
+  mark = l.values
+  if kindOf(facts, source) == "union":
+    end = now l.fresh()
+    let i = 0
+    for member in facts.env.parts(source):
+      next = now l.fresh()
+      tag = tagOf(mut l, value)
+      now l.add(codegen.Compare(dst: tag, op: "!=", a: tag, b: lit(i)))
+      now l.add(codegen.Branch(cond: tag, label: next, when: true))
+      now l.release(mark)
+      inner = loadFrom(mut l, facts, value, 8, member.ty)
+      boxInto(mut l, facts, into, inner, member.ty, target, fresh)!
+      now l.release(mark)
+      now l.add(codegen.Jump(label: end))
+      now l.add(codegen.Place(label: next))
+      now i = i.add(1, saturate)
+    now l.add(codegen.Place(label: end))
+    return null
+  tableFor(facts, target)!
+  payload = now l.value()
+  now l.add(
+    codegen.Call(
+      dst: payload
+      callee: l.helpers.add(allocHelper(), saturate)
+      args: [lit(sizeOf(facts, source))]
+    )
+  )
+  storeInto(mut l, facts, payload, headerBytes(), source, value, source)!
+  keepUnless(mut l, facts, fresh, payload, headerBytes(), source)
+  // The payload's one element is the value, whose `drops.T` releases what
+  // it holds as the payload's last release frees it, as lsc's
+  // `interface_value` allocates it with the type's drop callback.
+  boxDrops(mut l, facts, payload, source)
+  entries = now l.value()
+  now l.add(
+    codegen.Call(
+      dst: entries
+      callee: madeEntry(mut l, "interface.table", source, target, -1)
+      args: []
+    )
+  )
+  now l.add(codegen.Store(addr: into, offset: 0, value: payload, width: 8))
+  now l.add(codegen.Store(addr: into, offset: 8, value: entries, width: 8))
+  now l.release(mark)
+  null
+
+// Made function `index`, `interface.table` of type `made.ty` as interface
+// `made.of`: the table of that type's values as that interface, filled at
+// the first box and held in a data cell from then on, as a family
+// member's descriptor is (lower_families.lsc, `lowerFamilyDescriptor`).
+// lsc's table is a constant; lsc2 has no data that holds a function's
+// address yet. Nothing counts a table, so it lives to the end, once for
+// each type and interface, where a table for each box would grow as the
+// program boxes. Two workers of a scheduled program that box at
+// once may each fill one; the cell keeps the last, and the other stays.
+fn lowerInterfaceTable(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  made: Made
+) -> null | codegen.CodegenError:
+  table = tableFor(facts, made.of)!
+  count = entryCount(facts, table)
+  now l.func = index
+  now l.area = 0
+  now l.sret = -1
+  now l.work = -1
+  now l.gen = null
+  now l.owned = Map<int, bool>()
+  now l.slots = 0
+  now l.values = 0
+  now l.most = 0
+  now l.kept = 0
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: 0, values: 0, kept: 0, noinline: false))
+  cell_index = dataIndex(l)
+  mut zeros = Bytes.withCapacity(8)
+  while zeros.length() < 8:
+    now zeros.push(0)
+  mut data = l.data
+  now l.data = []
+  now data.push(zeros)
+  now l.data = data
+  cell = now l.value()
+  now l.add(codegen.DataAddr(dst: cell, index: cell_index))
+  entries = now l.value()
+  // Acquire, so a worker that finds the cell filled reads the entries
+  // stored before it, on arm64 too.
+  now l.add(codegen.LoadAcquire(dst: entries, addr: cell, width: 8))
+  done = now l.fresh()
+  now l.add(codegen.Branch(cond: entries, label: done, when: true))
+  now l.add(
+    codegen.Call(
+      dst: entries
+      callee: l.helpers.add(allocHelper(), saturate)
+      args: [lit(count.mul(8, saturate))]
+    )
+  )
+  code = now l.value()
+  let entry = 0
+  while entry < count:
+    made_entry = madeEntry(mut l, "interface", made.ty, made.of, entry)
+    now l.add(codegen.FuncAddr(dst: code, callee: made_entry))
+    now l.add(codegen.Store(addr: entries, offset: entryOffset(entry), value: code, width: 8))
+    now entry = entry.add(1, saturate)
+  // Release: the entries are stored before the cell names them.
+  now l.add(codegen.StoreRelease(addr: cell, value: entries, width: 8))
+  now l.add(codegen.Place(label: done))
+  now l.add(codegen.Return(value: entries))
+  finishMade(mut l, index, 0, enter)
+
+// A call of function `callee`, or, where it is -1, of the function at
+// `target`, with `passed`, then the result's area where `from` is an
+// aggregate, then the values of capabilities `caps`, as a function takes
+// them (lower_io.lsc, `carriedCount`). Its result, of type `from`, is
+// made type `to`, in the area at `result` where `to` is an aggregate.
+fn called(
+  mut l: Lowering
+  facts: TypeFacts
+  callee: int
+  target: codegen.Operand
+  passed: List<codegen.Operand>
+  from: int
+  to: int
+  result: int
+  caps: List<codegen.Operand>
+) -> codegen.Operand | codegen.CodegenError:
+  mut args = passed
+  if isAggregate(facts, from):
+    now args.push(if from == to and result >= 0: result else: areaFor(mut l, facts, from))
+  for cap in caps:
+    now args.push(cap)
+  v = now l.value()
+  if callee >= 0:
+    now l.add(codegen.Call(dst: v, callee: callee, args: args))
+  else:
+    now l.add(codegen.CallAddr(dst: v, target: target, args: args))
+  if from == to: return v
+  converted = coerce(mut l, facts, v, from, to)!
+  if result < 0: return converted
+  storeInto(mut l, facts, result, 0, to, converted, to)!
+  result
+
+// A call of method `method` of interface `iface` through the interface
+// value at `value`, with `args` and the values `caps` of the method's
+// runtime capabilities, its result made type `to`, in the area at
+// `result` where that is an aggregate. A `mut self` method first gives
+// the value a copy of its payload.
+fn dynamicCall(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  iface: int
+  method: int
+  args: List<codegen.Operand>
+  to: int
+  result: int
+  caps: List<codegen.Operand>
+) -> codegen.Operand | codegen.CodegenError:
+  table = tableFor(facts, iface)!
+  sig = table.sigs.get(method) ?: return codegen.missing("an interface method's signature")
+  payload = now l.value()
+  now l.add(codegen.Load(dst: payload, addr: value, offset: 0, width: 8, signed: false))
+  entries = now l.value()
+  now l.add(codegen.Load(dst: entries, addr: value, offset: 8, width: 8, signed: false))
+  if sig.mutables.get(0) ?: false:
+    copier = now l.value()
+    now l.add(
+      codegen.Load(dst: copier, addr: entries, offset: entryOffset(0), width: 8, signed: false)
+    )
+    // The value holds the copy in place of the payload, whose reference
+    // it releases, as lsc's `interface_dynamic` does.
+    old = now l.value()
+    now l.add(codegen.Copy(dst: old, src: payload))
+    now l.add(codegen.CallAddr(dst: payload, target: copier, args: [payload]))
+    now l.add(codegen.Store(addr: value, offset: 0, value: payload, width: 8))
+    if frees(l): releaseBuffer(mut l, old)
+  code = now l.value()
+  entry = table.fields.length().add(method, saturate).add(1, saturate)
+  now l.add(
+    codegen.Load(dst: code, addr: entries, offset: entryOffset(entry), width: 8, signed: false)
+  )
+  mut passed: List<codegen.Operand> = [payload]
+  for arg in args:
+    now passed.push(arg)
+  called(mut l, facts, -1, code, passed, sig.ret.ty, to, result, caps)
+
+// Field `field` of the interface value at `value`, through its table, in
+// the area at `result` where it is an aggregate.
+fn fieldThrough(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  table: Table
+  field: int
+  result: int
+) -> codegen.Operand | codegen.CodegenError:
+  ty = (table.fields.get(field) ?: return codegen.missing("an interface's field")).declared.ty
+  payload = now l.value()
+  now l.add(codegen.Load(dst: payload, addr: value, offset: 0, width: 8, signed: false))
+  code = now l.value()
+  now l.add(codegen.Load(dst: code, addr: value, offset: 8, width: 8, signed: false))
+  now l.add(
+    codegen.Load(
+      dst: code
+      addr: code
+      offset: entryOffset(field.add(1, saturate))
+      width: 8
+      signed: false
+    )
+  )
+  called(mut l, facts, -1, code, [payload], ty, ty, result, [])
+
+// `x.m(args)`, node `id`, of an interface value `x`: its table's entry,
+// with the values of the method's runtime capabilities where the program
+// narrows one. Null for a method that is not the interface's.
+fn lowerInterfaceMethod(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  receiver_id = node.kids.get(0) ?: -1
+  iface = facts.types.get(receiver_id) ?: return null
+  if kindOf(facts, iface) != "interface": return null
+  table = tableFor(facts, iface)!
+  method = methodIndex(table, node.text)
+  if method < 0: return null
+  sig = table.sigs.get(method) ?: return null
+  // A `mut self` method on a place under a binding narrowed from a family
+  // union would change a copy and release the binding's payload
+  // (familyNarrowedRoot, lower.lsc).
+  if sig.mutables.get(0) ?: false:
+    if through := familyNarrowedRoot(l, facts, receiver_id): return familyNarrowedRefusal(through)
+  mark = l.values
+  ret = sig.ret.ty
+  result = if isAggregate(facts, ret): areaFor(mut l, facts, ret) else: -1
+  receiver = lowerNode(mut l, f, receiver_id)!
+  args = node.kids.slice(1, node.kids.length()) ?: []
+  taken = sig.mutables.slice(1, sig.mutables.length()) ?: []
+  operands = lowerArgumentsAfter(mut l, f, args, taken, sig.mutables.get(0) ?: false)!
+  mut passed: List<codegen.Operand> = []
+  // The boxes that the arguments' `coerce` makes, which the call releases
+  // once it returns, as `lowerTypedCall` does (lower_families.lsc,
+  // `releaseArgumentBoxes`). Until Nov 13 2026 none was released: 4
+  // blocks live per call that boxed a new error member (our
+  // probe, tests/compiler_lsc2_n9/frees-family-calls.lsc).
+  mut boxes: List<ArgumentBox> = []
+  let i = 0
+  for operand in operands:
+    to = (sig.params.get(i.add(1, saturate)) ?: facts.env.plain(tyNever())).ty
+    from = typeOfNode(facts, l.nodes, args.get(i) ?: -1) ?: to
+    converted = coerce(mut l, facts, operand, from, to)!
+    if frees(l) and coercionBoxes(facts, from, to):
+      now boxes.push(ArgumentBox(converted: converted, source: operand, from: from, to: to))
+    now passed.push(converted)
+    now i = i.add(1, saturate)
+  caps = interfaceCapabilities(mut l, facts, id, sig)!
+  v = dynamicCall(mut l, facts, receiver, iface, method, passed, ret, result, caps)!
+  // A map taken `mut` comes back from its word, as after `lowerTypedCall`.
+  readBack(mut l, facts, args, operands, taken)
+  releaseArgumentBoxes(mut l, facts, boxes)
+  if result >= 0:
+    now l.release(result.add(1, saturate))
+    return result
+  settle(mut l, mark, v)
+
+// `x.f` of an interface value `x`: its table's entry for the field.
+fn lowerInterfaceField(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+  iface: int
+) -> codegen.Operand | codegen.CodegenError:
+  table = tableFor(facts, iface)!
+  field = fieldIndex(table, node.text)
+  if field < 0: return codegen.missing(f'field `${node.text}`')
+  ty = (table.fields.get(field) ?: return codegen.missing(f'field `${node.text}`')).declared.ty
+  mark = l.values
+  result = if isAggregate(facts, ty): areaFor(mut l, facts, ty) else: -1
+  base = lowerNode(mut l, f, node.kids.get(0) ?: -1)!
+  got = fieldThrough(mut l, facts, base, table, field, result)!
+  settle(mut l, mark, narrowed(mut l, facts, got, ty, facts.types.get(id) ?: ty)!)
+
+// `x?.f` of a value `x` of interface `iface` or null: null when `x` is,
+// else its field `f` through its table, in a union of its own.
+fn lowerOptionalInterfaceField(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+  iface: int
+) -> codegen.Operand | codegen.CodegenError:
+  table = tableFor(facts, iface)!
+  field = fieldIndex(table, node.text)
+  if field < 0: return codegen.missing(f'field `${node.text}`')
+  field_ty = (
+    table.fields.get(field)
+    ?: return codegen.missing(f'field `${node.text}`')
+  ).declared.ty
+  ty = facts.types.get(id) ?: tyNever()
+  base_id = node.kids.get(0) ?: -1
+  base_ty = facts.types.get(base_id) ?: tyNever()
+  mark = l.values
+  base = lowerNode(mut l, f, base_id)!
+  out = now l.value()
+  absent = now l.fresh()
+  end = now l.fresh()
+  let value = base
+  if kindOf(facts, base_ty) == "union":
+    tag = tagOf(mut l, base)
+    null_tag = memberIndex(facts, base_ty, tyNull())
+    now l.add(codegen.Compare(dst: tag, op: "==", a: tag, b: lit(null_tag)))
+    now l.add(codegen.Branch(cond: tag, label: absent, when: true))
+    now value = offsetOf(mut l, base, 8)
+  result = if isAggregate(facts, field_ty): areaFor(mut l, facts, field_ty) else: -1
+  got = fieldThrough(mut l, facts, value, table, field, result)!
+  now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, got, field_ty, ty)!))
+  now l.release(out.add(1, saturate))
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: absent))
+  now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, nothing(), tyNull(), ty)!))
+  now l.add(codegen.Place(label: end))
+  settle(mut l, mark, out)
+
+// The text of `value`, of a struct type with a `text` method of its own or
+// of an interface with one, as an interpolation
+// gives it: a call of that method. The text is new,
+// as a function's result or an entry's (`methodOf`),
+// and a pin holds it: the node being walked releases
+// it as it ends (`releasePins`, lower_frees.lsc).
+fn textPiece(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  ty: int
+) -> TextPart | codegen.CodegenError:
+  refused = codegen.CodegenError(
+    message: gapText(f'lsc2 has no text for a `${facts.env.text(ty)}` yet')
+  )
+  at = l.area
+  s = areaFor(mut l, facts, tyString())
+  if kindOf(facts, ty) == "interface":
+    table = tableFor(facts, ty)!
+    method = methodIndex(table, "text")
+    if method < 0: return refused
+    dynamicCall(mut l, facts, value, ty, method, [], tyString(), s, [])!
+  else:
+    callee = l.functions.get(implementationName(facts, ty, "text")) ?: return refused
+    ret = l.returns.get(callee) ?: tyString()
+    called(mut l, facts, callee, lit(0), [value], ret, tyString(), s, [])!
+  pin(mut l, facts, at, tyString())
+  stringPiece(mut l, s)
+
+// Entry `made.entry` of the table of type `made.ty`'s values as interface
+// `made.of`, made function `index`: the payload's copy, a field's getter,
+// or a method's call. A method's entry takes the payload, the method's
+// other arguments, the result's area where that is an aggregate, then,
+// where the program narrows a capability, a value for each of the
+// method's runtime capabilities, as `dynamicCall` passes them.
+fn lowerEntry(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  made: Made
+) -> null | codegen.CodegenError:
+  table = tableFor(facts, made.of)!
+  source = made.ty
+  fields = table.fields.length()
+  // The marker's and the bytes' entries come after the methods
+  // (`markerEntry`), and take only the payload.
+  concrete = made.entry >= markerEntry(table)
+  method = if concrete: -1 else: made.entry.sub(fields.add(1, saturate), saturate)
+  let params = 1
+  let ret = tyNever()
+  let required: List<str> = []
+  if method >= 0:
+    sig = table.sigs.get(method) ?: return codegen.missing("an interface method's signature")
+    now params = sig.params.length()
+    now ret = sig.ret.ty
+    if l.carried: now required = valueNames(sig.capabilities, l.env_values)
+  elif made.entry > 0 and not concrete:
+    now ret = (
+      table.fields.get(made.entry.sub(1, saturate))
+      ?: return codegen.missing("an interface's field")
+    ).declared.ty
+  let result = -1
+  if made.entry > 0 and isAggregate(facts, ret):
+    now result = params
+    now params = params.add(1, saturate)
+  // The arguments end where the result's area or the capabilities start.
+  arguments = if result >= 0: result else: params
+  mut caps: List<codegen.Operand> = []
+  for each in required:
+    now caps.push(params)
+    now params = params.add(1, saturate)
+  now l.func = index
+  now l.area = 0
+  now l.sret = -1
+  now l.work = -1
+  now l.gen = null
+  now l.owned = Map<int, bool>()
+  now l.slots = params
+  now l.values = params
+  now l.most = params
+  now l.kept = params
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  data = offsetOf(mut l, 0, headerBytes())
+  if concrete:
+    got = concreteValue(mut l, facts, data, source, made.entry > markerEntry(table))!
+    now l.add(codegen.Return(value: got))
+    return finishMade(mut l, index, params, enter)
+  if made.entry == 0:
+    copy = now l.value()
+    now l.add(
+      codegen.Call(
+        dst: copy
+        callee: l.helpers.add(allocHelper(), saturate)
+        args: [lit(sizeOf(facts, source))]
+      )
+    )
+    value = loadFrom(mut l, facts, data, 0, source)
+    storeInto(mut l, facts, copy, headerBytes(), source, value, source)!
+    keepUnless(mut l, facts, false, copy, headerBytes(), source)
+    // A payload is counted, and releases its value as it is freed
+    // (`boxInto`; lower_families.lsc, `boxDrops`).
+    boxDrops(mut l, facts, copy, source)
+    now l.add(codegen.Return(value: copy))
+    return finishMade(mut l, index, params, enter)
+  if method < 0:
+    field = made.entry.sub(1, saturate)
+    got = fieldOf(mut l, facts, data, source, table, field, ret, result)!
+    now l.add(codegen.Return(value: got))
+    return finishMade(mut l, index, params, enter)
+  mut args: List<codegen.Operand> = []
+  let i = 1
+  while i < arguments:
+    now args.push(i)
+    now i = i.add(1, saturate)
+  got = methodOf(mut l, facts, data, source, table, method, args, result, caps)!
+  now l.add(codegen.Return(value: got))
+  finishMade(mut l, index, params, enter)
+
+// Field `field` of `table`, of type `ty`, of the value of type `source` at
+// `data`, in the area at `result` where `ty` is an aggregate.
+fn fieldOf(
+  mut l: Lowering
+  facts: TypeFacts
+  data: codegen.Operand
+  source: int
+  table: Table
+  field: int
+  ty: int
+  result: int
+) -> codegen.Operand | codegen.CodegenError:
+  name = (table.fields.get(field) ?: return codegen.missing("an interface's field")).name
+  if kindOf(facts, source) == "interface":
+    inner = tableFor(facts, source)!
+    at = fieldIndex(inner, name)
+    inner_ty = (inner.fields.get(at) ?: return codegen.missing(f'field `${name}`')).declared.ty
+    if inner_ty == ty: return fieldThrough(mut l, facts, data, inner, at, result)
+    got = fieldThrough(mut l, facts, data, inner, at, -1)!
+    converted = coerce(mut l, facts, got, inner_ty, ty)!
+    if result < 0: return converted
+    storeInto(mut l, facts, result, 0, ty, converted, ty)!
+    return result
+  shape = (
+    facts.shapes.get(source)
+    ?: return codegen.missing(f'the layout of `${facts.env.text(source)}`')
+  )
+  let found = -1
+  let i = 0
+  for each in shape.names:
+    if each == name: now found = i
+    now i = i.add(1, saturate)
+  offset = shape.offsets.get(found) ?: return codegen.missing(f'field `${name}`')
+  field_ty = shape.types.get(found) ?: ty
+  loaded = loadFrom(mut l, facts, data, offset, field_ty)
+  converted = coerce(mut l, facts, loaded, field_ty, ty)!
+  if result < 0: return converted
+  storeInto(mut l, facts, result, 0, ty, converted, ty)!
+  result
+
+// Method `method` of `table` called on the value of type `source` at
+// `data`, with `args` and `caps`, the values of the method's runtime
+// capabilities, its result in the area at `result` where it is an
+// aggregate: the struct's own method, the builtin `text`, or the entry of
+// the value's own table where it is an interface value too. Each takes
+// the values of its own runtime capabilities, each from the one of
+// `caps` that covers it (`selectCapabilities`). Its result holds
+// references of its own (`throughTable`).
+fn methodOf(
+  mut l: Lowering
+  facts: TypeFacts
+  data: codegen.Operand
+  source: int
+  table: Table
+  method: int
+  args: List<codegen.Operand>
+  result: int
+  caps: List<codegen.Operand>
+) -> codegen.Operand | codegen.CodegenError:
+  sig = table.sigs.get(method) ?: return codegen.missing("an interface method's signature")
+  name = table.methods.get(method) ?: ""
+  ret = sig.ret.ty
+  held: List<str> = if l.carried: valueNames(sig.capabilities, l.env_values) else: []
+  k = kindOf(facts, source)
+  if k == "interface":
+    inner = tableFor(facts, source)!
+    at = methodIndex(inner, name)
+    inner_sig = inner.sigs.get(at) ?: return codegen.missing(f'method `${name}`')
+    mut passed: List<codegen.Operand> = []
+    let i = 0
+    for arg in args:
+      now i = i.add(1, saturate)
+      from = (sig.params.get(i) ?: facts.env.plain(tyNever())).ty
+      to = (inner_sig.params.get(i) ?: facts.env.plain(from)).ty
+      now passed.push(coerce(mut l, facts, arg, from, to)!)
+    wanted: List<str> = (if l.carried: valueNames(inner_sig.capabilities, l.env_values) else: [])
+    selected = selectWithMask(mut l, sig.capabilities, inner_sig.capabilities, held, caps, wanted)!
+    return dynamicCall(mut l, facts, data, source, at, passed, ret, result, selected)
+  receiver = loadFrom(mut l, facts, data, 0, source)
+  if k == "adt":
+    full = implementationName(facts, source, name)
+    callee = l.functions.get(full) ?: return codegen.missing(f'function `${full}`')
+    types = l.params.get(callee) ?: []
+    mut passed: List<codegen.Operand> = [receiver]
+    let i = 0
+    for arg in args:
+      now i = i.add(1, saturate)
+      from = (sig.params.get(i) ?: facts.env.plain(tyNever())).ty
+      now passed.push(coerce(mut l, facts, arg, from, types.get(i) ?: from)!)
+    selected = selectWithMask(
+      mut l
+      sig.capabilities,
+      l.holds.get(callee) ?: []
+      held
+      caps,
+      l.carries.get(callee) ?: []
+    )!
+    // A GPU entry point's fault word comes before its capabilities, and
+    // this call passes none.
+    if selected.length() > 0 and takesFault(facts, callee):
+      return codegen.CodegenError(
+        message: gapText(f'lsc2 has no narrowed capability through `${full}` yet')
+      )
+    from = l.returns.get(callee) ?: ret
+    return called(mut l, facts, callee, lit(0), passed, from, ret, result, selected)
+  textual = k == "String" or k == "int" or k == "bool" or k == "float"
+  if name == "text" and textual:
+    let text = receiver
+    if k != "String": now text = joined(mut l, facts, pieces(mut l, facts, receiver, source)!)
+    if result < 0: return text
+    storeInto(mut l, facts, result, 0, ret, text, tyString())!
+    // The result holds references of its own, as a function's does: a
+    // String's `text` is the payload's String.
+    if k == "String":
+      countRefs(mut l, facts, result, ret, 1)
+    return result
+  codegen.CodegenError(
+    message: gapText(
+      f'lsc2 has no `${name}` of a `${facts.env.text(source)}` through an interface value yet'
+    )
+  )
+
+// A look inside an interface value: `x is State`, `x as State` and a read of
+// a binding that a test narrowed to the struct inside its interface value. In
+// a program that has one (`TypeFacts.looks_inside`), each table ends with two
+// entries after its methods (`markerEntry`): the marker of the concrete type
+// inside the payload, then the address of its bytes, each read through every
+// interface value it is nested in, as lsc's `CONCRETE` entry gives both. A
+// type's marker is the address of a data item named for it, one per type as
+// lsc's marker names it (`Env.markerName`), so a `Box<int in 0..200>` inside
+// has `Box<int>`'s. A test compares markers; a read takes the struct's bytes
+// in the payload, borrowed from the interface value as a union's member is
+// from its union.
+
+// The marker's entry in a table, after its copy, its fields and its
+// methods; the bytes' entry is the next.
+fn markerEntry(table: Table) -> int:
+  table.fields.length().add(table.methods.length(), saturate).add(1, saturate)
+
+// How many entries a table has in this program.
+fn entryCount(facts: TypeFacts, table: Table) -> int:
+  first = markerEntry(table)
+  if facts.looks_inside: first.add(2, saturate) else: first
+
+// The marker of the concrete value of type `source` at `data`, a payload's
+// bytes, or, if `bytes`, its address: a value of an interface is read
+// through its own table.
+fn concreteValue(
+  mut l: Lowering
+  facts: TypeFacts
+  data: codegen.Operand
+  source: int
+  bytes: bool
+) -> codegen.Operand | codegen.CodegenError:
+  if kindOf(facts, source) == "interface":
+    if facts.env.familyOf(source) != null:
+      held = facts.env.text(source)
+      return codegen.CodegenError(
+        message: gapText(f'lsc2 looks inside no `${held}` value inside an interface value yet')
+      )
+    return concreteOf(mut l, facts, data, source, bytes)
+  if bytes: return data
+  typeMarker(mut l, facts, source)
+
+// The marker of the concrete value inside the interface value at `value`,
+// of interface `iface`, or, if `bytes`, the address of its bytes: its
+// table's entry, called with its payload.
+fn concreteOf(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  iface: int
+  bytes: bool
+) -> codegen.Operand | codegen.CodegenError:
+  table = tableFor(facts, iface)!
+  entry = if bytes: markerEntry(table).add(1, saturate) else: markerEntry(table)
+  payload = now l.value()
+  now l.add(codegen.Load(dst: payload, addr: value, offset: 0, width: 8, signed: false))
+  code = now l.value()
+  now l.add(codegen.Load(dst: code, addr: value, offset: 8, width: 8, signed: false))
+  now l.add(
+    codegen.Load(dst: code, addr: code, offset: entryOffset(entry), width: 8, signed: false)
+  )
+  got = now l.value()
+  now l.add(codegen.CallAddr(dst: got, target: code, args: [payload]))
+  got
+
+// The marker of type `ty`: the address of its data item, made on first
+// use.
+fn typeMarker(mut l: Lowering, facts: TypeFacts, ty: int) -> int:
+  symbol = "lsc.type." + facts.env.markerName(ty)
+  let index = l.named.get(symbol) ?: -1
+  if index < 0:
+    mut zeros = Bytes.withCapacity(8)
+    let i = 0
+    while i < 8:
+      now zeros.push(0.to(uint8, wrap))
+      now i = i.add(1, saturate)
+    now index = dataIndex(l)
+    mut data = l.data
+    now l.data = []
+    now data.push(zeros)
+    now l.data = data
+    mut named = l.named
+    now l.named = Map<str, int>()
+    now named[symbol] = index
+    now l.named = named
+  v = now l.value()
+  now l.add(codegen.DataAddr(dst: v, index: index))
+  v
+
+// The structs of `target` that a value of `member` may hold inside it
+// (typer.lsc, `downcastTargets`); none in a program that looks inside no
+// interface value.
+// Only an interface member can hold a struct (`downcastTargets`), so any
+// other returns before `env` is bound: binding a field to a local takes a
+// count of the shared `Env`, and releasing it from the lowering jobs side
+// by side costs CPU.
+fn heldTargets(facts: TypeFacts, member: int, target: int) -> List<int>:
+  if not facts.looks_inside: return []
+  if facts.env.kind(member) != "interface": return []
+  mut env = facts.env
+  downcastTargets(mut env, facts.sigs, member, target)
+
+// Whether a `from` value tested for, or read as, `to` looks inside an
+// interface value: `from`, or a member of it, may hold one of `to`'s
+// structs.
+fn readsInside(facts: TypeFacts, from: int, to: int) -> bool:
+  if heldTargets(facts, from, to).length() > 0: return true
+  if kindOf(facts, from) != "union": return false
+  for m in facts.env.parts(from):
+    if heldTargets(facts, m.ty, to).length() > 0: return true
+  false
+
+// Whether `name` node `id` reads its binding as a struct a test found
+// inside an interface value: a read of the payload's bytes, borrowed, so
+// a return retains it and still releases the binding (`movesOut`), as
+// lsc moves only a read of a binding's stored type. A
+// binding that holds an error family, or read as a type that
+// holds one, is read by `familyConvert` first (`narrowed`):
+// it is one where that reads a member out of a box, a
+// borrowed copy too (lower_families.lsc, `familyUnboxes`).
+// Before Nov 13 2026 that copy retained what it holds and
+// such a return moved the binding out, which left its box
+// live, 4 blocks a pass in our probe.
+fn readsBindingInside(facts: TypeFacts, id: int) -> bool:
+  declared = facts.declared.get(id) ?: return false
+  ty = facts.types.get(id) ?: return false
+  if declared == ty: return false
+  families = holdsFamily(facts, declared) or holdsFamily(facts, ty)
+  if families and familyUnboxes(facts, declared, ty): return true
+  if families and kindOf(facts, declared) == "union": return false
+  readsInside(facts, declared, ty)
+
+// A refusal where a `from` value tested for, or read as, `to` would look
+// inside an interface value in a program whose check found no look
+// inside (`TypeFacts.looks_inside`), as a generic function's instance may:
+// its tables have no marker, so lsc2 refuses rather than test the
+// value's tag alone, as lsc's build does not.
+fn unflaggedInside(facts: TypeFacts, from: int, to: int) -> null | codegen.CodegenError:
+  if facts.looks_inside: return null
+  mut env = facts.env
+  mut members: List<int> = []
+  if kindOf(facts, from) == "union":
+    for m in facts.env.parts(from):
+      now members.push(m.ty)
+  else:
+    now members.push(from)
+  for m in members:
+    if kindOf(facts, m) != "interface": continue
+    held_targets = downcastTargets(mut env, facts.sigs, m, to)
+    if held_targets.length() > 0:
+      wanted = facts.env.text(to)
+      held = facts.env.text(m)
+      return codegen.CodegenError(
+        message: gapText(f'lsc2 has no look inside a `${held}` value for a `${wanted}` here yet')
+      )
+  null
+
+// Whether the interface value at `value`, of interface `iface`, holds one
+// of `targets`, 1 or 0.
+fn heldTest(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  iface: int
+  targets: List<int>
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  result = now l.value()
+  now l.add(codegen.Copy(dst: result, src: lit(0)))
+  marker = concreteOf(mut l, facts, value, iface, false)!
+  for t in targets:
+    expected = typeMarker(mut l, facts, t)
+    now l.add(codegen.Compare(dst: expected, op: "==", a: marker, b: expected))
+    now l.add(codegen.Arith(dst: result, op: "|", a: result, b: expected))
+  settle(mut l, mark, result)
+
+// `value is target`, or `is not` if `negated`, for a `from` value that
+// `readsInside` says may hold one of `target`'s structs inside an
+// interface value, 1 or 0: a member that is the target by its tag, and an
+// interface member that may hold one by its marker, read only where the
+// tag says the member is there. Temporaries from `mark` are freed.
+fn insideTest(
+  mut l: Lowering
+  facts: TypeFacts
+  mark: int
+  value: codegen.Operand
+  from: int
+  target: int
+  negated: bool
+) -> codegen.Operand | codegen.CodegenError:
+  result = now l.value()
+  if kindOf(facts, from) != "union":
+    held = heldTest(mut l, facts, value, from, heldTargets(facts, from, target))!
+    now l.add(codegen.Copy(dst: result, src: held))
+  else:
+    now l.add(codegen.Copy(dst: result, src: lit(0)))
+    tag = tagOf(mut l, value)
+    each = l.values
+    let i = 0
+    for m in facts.env.parts(from):
+      targets = heldTargets(facts, m.ty, target)
+      if facts.env.fits(target, m.ty):
+        same = compared(mut l, "==", tag, lit(i))
+        now l.add(codegen.Arith(dst: result, op: "|", a: result, b: same))
+      elif targets.length() > 0:
+        skip = now l.fresh()
+        now l.add(
+          codegen.Branch(cond: compared(mut l, "==", tag, lit(i)), label: skip, when: false)
+        )
+        now l.release(each)
+        payload = loadFrom(mut l, facts, value, 8, m.ty)
+        held = heldTest(mut l, facts, payload, m.ty, targets)!
+        now l.add(codegen.Arith(dst: result, op: "|", a: result, b: held))
+        now l.add(codegen.Place(label: skip))
+      now l.release(each)
+      now i = i.add(1, saturate)
+  if negated: now l.add(codegen.Arith(dst: result, op: "^", a: result, b: lit(1)))
+  settle(mut l, mark, result)
+
+// `value`, a `from` value, as `to`, the struct or union inside it that a
+// test proved it holds (`readsInside`): for an interface value, the struct
+// inside it, borrowed; for a union, its member's payload, read inside where
+// the member is an interface value that may hold one of `to`'s structs.
+fn readInside(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  from: int
+  to: int
+) -> codegen.Operand | codegen.CodegenError:
+  if kindOf(facts, from) != "union": return downcastInto(mut l, facts, value, from, to)
+  if not isAggregate(facts, to):
+    return codegen.CodegenError(
+      message: gapText(f'lsc2 reads no `${facts.env.text(to)}` inside an interface value yet')
+    )
+  u = areaFor(mut l, facts, to)
+  tag = tagOf(mut l, value)
+  kept = tag.add(1, saturate)
+  end = now l.fresh()
+  let i = 0
+  for m in facts.env.parts(from):
+    next = now l.fresh()
+    now l.add(codegen.Branch(cond: compared(mut l, "==", tag, lit(i)), label: next, when: false))
+    now l.release(kept)
+    targets = heldTargets(facts, m.ty, to)
+    if targets.length() > 0 or facts.env.fits(to, m.ty):
+      payload = loadFrom(mut l, facts, value, 8, m.ty)
+      let got = payload
+      if targets.length() > 0: now got = downcastInto(mut l, facts, payload, m.ty, to)!
+      from_ty = if targets.length() > 0: to else: m.ty
+      storeInto(mut l, facts, u, 0, to, got, from_ty)!
+      now l.release(kept)
+    now l.add(codegen.Jump(label: end))
+    now l.add(codegen.Place(label: next))
+    now i = i.add(1, saturate)
+  now l.add(codegen.Place(label: end))
+  now l.release(u.add(1, saturate))
+  u
+
+// The `to` inside the interface value at `value`, of interface `iface`,
+// that a test proved it holds: the bytes of the one struct of `to` it may
+// hold, or of the one its marker names, made a `to`.
+fn downcastInto(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  iface: int
+  to: int
+) -> codegen.Operand | codegen.CodegenError:
+  targets = heldTargets(facts, iface, to)
+  last = (
+    targets.get(targets.length().sub(1, saturate))
+    ?: return codegen.missing("a struct inside an interface value")
+  )
+  if targets.length() == 1:
+    data = concreteOf(mut l, facts, value, iface, true)!
+    inner = loadFrom(mut l, facts, data, 0, last)
+    return coerce(mut l, facts, inner, last, to)
+  if not isAggregate(facts, to):
+    return codegen.CodegenError(
+      message: gapText(f'lsc2 reads no `${facts.env.text(to)}` inside an interface value yet')
+    )
+  u = areaFor(mut l, facts, to)
+  mark = l.values
+  end = now l.fresh()
+  for t in targets:
+    next = now l.fresh()
+    if t != last:
+      held = heldTest(mut l, facts, value, iface, [t])!
+      now l.add(codegen.Branch(cond: held, label: next, when: false))
+      now l.release(mark)
+    data = concreteOf(mut l, facts, value, iface, true)!
+    inner = loadFrom(mut l, facts, data, 0, t)
+    storeInto(mut l, facts, u, 0, to, inner, t)!
+    now l.release(mark)
+    now l.add(codegen.Jump(label: end))
+    now l.add(codegen.Place(label: next))
+  now l.add(codegen.Place(label: end))
+  u
+
+// Whether `from` is a union with `to` itself among its members, which an
+// `as` gives as it is (`insideTest`, `readInside`).
+fn asMember(facts: TypeFacts, from: int, to: int) -> bool:
+  if kindOf(facts, from) != "union": return false
+  for m in facts.env.parts(from):
+    if facts.env.fits(to, m.ty): return true
+  false
+
+// F4b: the error for an `as` of an instance whose marker cannot tell
+// `wanted` apart, a route the checker's list of instances missed
+// by the checker. Only a narrowing the
+// checker listed (`TypeFacts.narrowing_ids`)
+// is checked; null for any other `as`.
+fn markerRefusal(l: Lowering, facts: TypeFacts, id: int, value_id: int, wanted: int) -> str | null:
+  if not facts.narrowing_ids.has(id): return null
+  mut env = facts.env
+  shown = env.text(wanted)
+  written = writtenSourceIn(l.nodes, value_id)
+  test = if c := written: f'`${c} as ${shown}`' else: f'this `as ${shown}`'
+  owner = l.traces.owners.get(id) ?: ""
+  tail = f'the build of `${writtenName(owner)}` gives it those arguments, on a route the checker does not follow'
+  refused = narrowingRefusal(mut env, test, wanted, tail, l.nodes.get(id) ?: noNode())
+  d = refused ?: return null
+  d.message
+
+// `x as State` (node `id`, of type `result`, `State | null`), with `x`
+// an interface value or a union that holds
+// one: the struct inside, or `null`.
+fn lowerDowncastAs(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+  result: int
+) -> codegen.Operand | codegen.CodegenError:
+  let wanted = -1
+  for part in facts.env.parts(result):
+    if part.ty != tyNull(): now wanted = part.ty
+  value_id = node.kids.get(0) ?: -1
+  source = facts.types.get(value_id) ?: tyNever()
+  // A union that holds `wanted` itself, beside interface values that
+  // cannot hold it, gives that member or
+  // `null`: no look inside, so no marker.
+  inside = readsInside(facts, source, wanted)
+  if wanted < 0 or not (inside or asMember(facts, source, wanted)):
+    return codegen.CodegenError(
+      message: gapText(f'lsc2 has no `as` of a `${facts.env.text(result)}` yet')
+    )
+  refused = markerRefusal(l, facts, id, value_id, wanted)
+  if message := refused: return codegen.CodegenError(message: message)
+  v = areaFor(mut l, facts, result)
+  value = lowerNode(mut l, f, value_id)!
+  mark = l.values
+  held = insideTest(mut l, facts, mark, value, source, wanted, false)!
+  missing = now l.fresh()
+  end = now l.fresh()
+  now l.add(codegen.Branch(cond: held, label: missing, when: false))
+  now l.release(mark)
+  let inner = value
+  if inside:
+    now inner = narrowed(mut l, facts, value, source, wanted)!
+  else:
+    now inner = readInside(mut l, facts, value, source, wanted)!
+  storeInto(mut l, facts, v, 0, result, inner, wanted)!
+  now l.release(mark)
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: missing))
+  storeInto(mut l, facts, v, 0, result, nothing(), tyNull())!
+  now l.add(codegen.Place(label: end))
+  now l.release(v.add(1, saturate))
+  v

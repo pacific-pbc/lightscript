@@ -1,0 +1,583 @@
+// Raw DEFLATE decoding (RFC 1951). It accepts what zlib's inflate accepts
+// and refuses the rest with a `ParseError` whose `at` is the byte offset of
+// the bad bits, and it stops with `TooLargeError` before the
+// output passes the caller's limit. Input it has not got is never read:
+// a stream that ends early is an error, not a wait.
+//
+// The state of a decode is locals of one function, not fields of a struct:
+// node rebuilds a struct on each field it changes. Bits come least
+// significant first in `hold`, a uint32 that each target keeps in a
+// register or a JS number, refilled a byte at a time while it holds 24 bits
+// or fewer. Past the end of the input it is refilled with zero bytes that
+// it counts (`ghost`); a code or extra bits that reach into them are the
+// error "ends early".
+
+// Base lengths of the length codes 257 to 285, and their extra bits.
+fn lengthBase() -> List<int32>:
+  [
+    3
+    4
+    5
+    6
+    7
+    8
+    9
+    10
+    11
+    13
+    15
+    17
+    19
+    23
+    27
+    31
+    35
+    43
+    51
+    59
+    67
+    83
+    99
+    115
+    131
+    163
+    195
+    227
+    258
+  ]
+
+fn lengthExtra() -> List<int32>:
+  [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+
+// Base distances of the distance codes 0 to 29, and their extra bits.
+fn distanceBase() -> List<int32>:
+  [
+    1
+    2
+    3
+    4
+    5
+    7
+    9
+    13
+    17
+    25
+    33
+    49
+    65
+    97
+    129
+    193
+    257
+    385
+    513
+    769
+    1025
+    1537
+    2049
+    3073
+    4097
+    6145
+    8193
+    12289
+    16385
+    24577
+  ]
+
+fn distanceExtra() -> List<int32>:
+  [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
+// The order a dynamic block's header gives the code length code lengths in.
+fn codeLengthOrder() -> List<int32>:
+  [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+// `count` copies of `value`.
+fn filled(count: int, value: int32) -> List<int32>:
+  mut list: List<int32> = []
+  let i: int32 = 0
+  while int(i) < count:
+    now list.push(value)
+    now i = i.add(1, wrap)
+  list
+
+// A Huffman code to decode with. `table` has an entry for each value of
+// the next `bits` bits of input: the symbol times 16 plus its code's
+// length, for a code of at most `bits` bits, or -1, where the code is
+// longer or no code matches. `counts` (codes of each length, 0 to 15) and
+// `symbols` (in code order) decode the longer codes one bit at a time.
+struct Code:
+  table: List<int32>
+  mask: uint32
+  counts: List<int32>
+  symbols: List<int32>
+
+// Which code `makeCode` builds: zlib allows an incomplete code only for
+// literals and lengths or distances, and only of one 1-bit code.
+fn codeLengthsKind() -> int32:
+  0
+
+fn literalsKind() -> int32:
+  1
+
+fn distancesKind() -> int32:
+  2
+
+// The code of the `count` lengths at `lengths[from]`, each 0 (no code) to
+// 15, or null when they are no code zlib takes: over-subscribed, or
+// incomplete where `kind` allows none. A distance code with no codes at all
+// is taken: a distance read with it is the error. The table has `most`
+// bits, or fewer when no code is that long, as zlib's inflate_table sizes
+// it: a block of short codes costs what its symbols do, not a 1,024-entry
+// table. The lengths are read in place, not taken out as a list of their
+// own, which node would copy twice for each dynamic block.
+fn makeCode(
+  lengths: List<int32>
+  from: int32
+  count: int32
+  kind: int32
+  most: int32 in 1..10
+) -> Code | null:
+  mut counts = filled(16, 0)
+  let j: int32 = 0
+  while j < count:
+    k = int(lengths.get(int(from.add(j, wrap))) ?: 0)
+    if k < 0 or k >= counts.length(): return null
+    now counts[k] = counts[k].add(1, saturate)
+    now j = j.add(1, wrap)
+  let left: int32 = 1
+  let longest: int32 = 0
+  let bits = 1
+  while bits < 16:
+    have = counts.get(bits) ?: 0
+    now left = left.mul(2, saturate).sub(have, saturate)
+    if left < 0: return null
+    if have > 0: now longest = int32(bits)
+    now bits = bits + 1
+  if longest == 0 and kind != distancesKind(): return null
+  if longest > 0 and left > 0 and (kind == codeLengthsKind() or longest != 1): return null
+  fast: int32 in 1..10 = if longest < 1: 1 elif longest < most: longest else: most
+  // The symbols in code order: by length, then by symbol.
+  mut offsets = filled(16, 0)
+  let slot_at: int in 1..15 = 1
+  while slot_at < 15:
+    above = slot_at + 1
+    if above < offsets.length():
+      now offsets[above] = (offsets.get(slot_at) ?: 0).add(counts.get(slot_at) ?: 0, saturate)
+    now slot_at = slot_at + 1
+  mut symbols = filled(int(count.max(0)), 0)
+  let symbol: int32 = 0
+  while symbol < count:
+    k = int(lengths.get(int(from.add(symbol, wrap))) ?: 0)
+    if k > 0 and k < offsets.length():
+      slot = int(offsets[k])
+      if slot >= 0 and slot < symbols.length(): now symbols[slot] = symbol
+      now offsets[k] = offsets[k].add(1, saturate)
+    now symbol = symbol.add(1, wrap)
+  // The table: each code of at most `fast` bits, bit-reversed, fills every
+  // entry whose low bits it is.
+  size = 1.shiftLeft(fast, wrap)
+  mut table = filled(size, -1)
+  let code: int32 = 0
+  let index = 0
+  let filling: int in 1..16 = 1
+  while filling <= int(fast) and filling < 16:
+    let n = counts.get(filling) ?: 0
+    while n > 0:
+      s = symbols.get(index) ?: 0
+      let reversed = 0
+      let i: int in 0..16 = 0
+      while i < filling:
+        now reversed = reversed.shiftLeft(1, wrap).bitOr(int(code.shiftRight(int32(i)).bitAnd(1)))
+        now i = i + 1
+      entry = s.mul(16, wrap).add(int32(filling), wrap)
+      step = 1.shiftLeft(filling, wrap)
+      let at = reversed
+      while at >= 0 and at < table.length():
+        now table[at] = entry
+        now at = at.add(step, wrap)
+      now code = code.add(1, wrap)
+      now index = index.add(1, wrap)
+      now n = n.sub(1, wrap)
+    now code = code.shiftLeft(1, wrap)
+    now filling = filling + 1
+  Code(
+    table: table
+    mask: uint32(size.sub(1, wrap).to(uint32, wrap))
+    counts: counts
+    symbols: symbols
+  )
+
+// The code that `hold`'s low bits start, one bit at a time, as zlib's
+// puff.c does: the symbol times 16 plus the code's length, or -1 when no
+// code matches. It reads `code`'s lists in place: a local bound to one
+// would be a copy on node, for each long code read.
+fn slowDecode(code: Code, hold: uint32) -> int32:
+  let value: int32 = 0
+  let first: int32 = 0
+  let index: int32 = 0
+  let length = 1
+  while length < 16:
+    now value = value.bitOr(int32(hold.shiftRight(length.to(int32, wrap).sub(1, wrap)).bitAnd(1)))
+    count = code.counts.get(length) ?: 0
+    if value < first.add(count, wrap):
+      symbol = code.symbols.get(int(index.add(value.sub(first, wrap), wrap))) ?: 0
+      return symbol.mul(16, wrap).add(length.to(int32, wrap), wrap)
+    now index = index.add(count, wrap)
+    now first = first.add(count, wrap).shiftLeft(1, wrap)
+    now value = value.shiftLeft(1, wrap)
+    now length = length + 1
+  -1
+
+// The fixed codes' literal and length code lengths (RFC 1951, 3.2.6).
+fn fixedLiterals() -> List<int32>:
+  mut lengths: List<int32> = []
+  let i = 0
+  while i < 288:
+    now lengths.push(if i < 144: 8 elif i < 256: 9 elif i < 280: 7 else: 8)
+    now i = i + 1
+  lengths
+
+// The fixed codes of a type 1 block: literals and lengths, then distances.
+fn fixedCodes() -> List<Code>:
+  mut codes: List<Code> = []
+  literals = makeCode(fixedLiterals(), 0, 288, literalsKind(), 9)
+  if literals is Code: now codes.push(literals)
+  distances = makeCode(filled(32, 5), 0, 32, distancesKind(), 5)
+  if distances is Code: now codes.push(distances)
+  codes
+
+fn ends(at: int) -> ParseError:
+  ParseError(message: "the deflate data ends early", at: at.max(0).min(2147483647))
+
+// The offset of the byte that holds the next bit to read, with `bits` bits
+// held of which `ghost` bytes are past the end.
+fn place(at: int, bits: int32, ghost: int32) -> Offset:
+  real = int(bits.sub(ghost.mul(8, wrap), wrap)).max(0).min(32)
+  back = (real + 7) / 8
+  at.sub(back, saturate).max(0).min(2147483647)
+
+fn tooLarge(limit: int) -> IoError:
+  TooLargeError(message: f'the output is over the limit of ${limit} bytes')
+
+// Appends `length` bytes, each a copy of the byte `distance` before it,
+// which may be one of the bytes appended: a distance of 1 repeats a byte.
+// The bytes from `distance` back on repeat with that period, so each piece
+// is copied from the same start and is all there is from it, a whole
+// number of periods: `distance`, then twice that, four times, and so on,
+// so a run of one byte takes 9 pieces at most, not 258.
+fn copyBack(mut out: Bytes, distance: int in 1..32768, length: int in 0..258):
+  from: Offset = (out.length() - distance).max(0)
+  let remaining: int in 0..258 = length
+  while remaining > 0:
+    chunk = remaining.min(out.length() - from).max(1)
+    now out.append(out.slice(from, from + chunk) ?: Bytes())
+    now remaining = (remaining - chunk).max(0)
+
+// Decodes the raw DEFLATE stream that starts at `data[start]` onto the end
+// of `out`. A distance may reach back to `out`'s length when it starts,
+// not before, so each gzip member stands alone. `out` may not grow past
+// `limit` bytes. Gives the offset just past the stream's last byte; the
+// bits after the final block in that byte are not read.
+//
+// `fixed` holds the fixed codes once a block has needed them, empty until
+// then; a caller passes the same list to each stream of one call, so that
+// a flood of empty fixed blocks (10 bits each) or of small gzip members
+// builds them once, not once a block.
+//
+// Offsets and counts in the loop are uint32s (`Pos`), which node holds as
+// numbers, and `have` counts `out`'s bytes so the loop never asks.
+fn inflateInto(
+  data: Bytes
+  start: Offset
+  mut out: Bytes
+  limit: Offset
+  mut fixed: List<Code>
+) -> Offset | ParseError | IoError:
+  size: Offset = data.length().max(0).min(2147483647)
+  n: Pos = uint32(size)
+  cap: Pos = uint32(limit)
+  floor: Pos = uint32(out.length().max(0).min(2147483647))
+  let have: Pos = floor
+  length_base = lengthBase()
+  length_extra = lengthExtra()
+  distance_base = distanceBase()
+  distance_extra = distanceExtra()
+  let at: Pos = uint32(start)
+  let hold: uint32 = 0
+  let bits: int32 = 0
+  let ghost: int32 = 0
+  let last = false
+  while not last:
+    // The block header: BFINAL and BTYPE.
+    while bits <= 24:
+      if at < n:
+        now hold = hold.bitOr(uint32(data.get(int(at)) ?: 0).shiftLeft(bits, wrap))
+        now at = at + 1
+      else:
+        now ghost = ghost.add(1, wrap)
+      now bits = bits.add(8, wrap)
+    if bits.sub(3, wrap) < ghost.mul(8, wrap): return ends(size)
+    now last = hold.bitAnd(1) == 1
+    kind = hold.shiftRight(1).bitAnd(3)
+    now hold = hold.shiftRight(3)
+    now bits = bits.sub(3, wrap)
+    if kind == 0:
+      // A stored block: skip to a byte boundary, then LEN and NLEN.
+      real = bits.sub(ghost.mul(8, wrap), wrap)
+      here = (int(at) - int(real.shiftRight(3).max(0).min(4))).max(0)
+      now hold = 0
+      now bits = 0
+      now ghost = 0
+      if size - here < 4: return ends(size)
+      length = int(data.u16Le(here) ?: 0)
+      check = int(data.u16Le(here + 2) ?: 0)
+      if length.bitXor(check) != 0xffff:
+        return ParseError(
+          message: "a stored block's length and its complement do not match"
+          at: off(here)
+        )
+      from = here + 4
+      if length > size - from: return ends(size)
+      if length > int(cap) - int(have): return tooLarge(limit)
+      now out.append(data.slice(from, from + length) ?: Bytes())
+      now have = (have + uint32(length)).min(cap)
+      now at = uint32((from + length).min(2147483647))
+      continue
+    if kind == 3:
+      return ParseError(
+        message: "a block of the reserved type 3"
+        at: place(int(at), bits.add(3, wrap), ghost)
+      )
+    let literals: Code | null = null
+    let distances: Code | null = null
+    if kind == 1:
+      if fixed.length() < 2:
+        for code in fixedCodes():
+          now fixed.push(code)
+      now literals = fixed.get(0)
+      now distances = fixed.get(1)
+    else:
+      // A dynamic block's header: HLIT, HDIST, HCLEN, then the code length
+      // code's lengths, then the run-length coded code lengths.
+      while bits <= 24:
+        if at < n:
+          now hold = hold.bitOr(uint32(data.get(int(at)) ?: 0).shiftLeft(bits, wrap))
+          now at = at + 1
+        else:
+          now ghost = ghost.add(1, wrap)
+        now bits = bits.add(8, wrap)
+      if bits.sub(14, wrap) < ghost.mul(8, wrap): return ends(size)
+      header_at = place(int(at), bits, ghost)
+      literal_count = int(hold.bitAnd(31)) + 257
+      distance_count = int(hold.shiftRight(5).bitAnd(31)) + 1
+      order_count = int(hold.shiftRight(10).bitAnd(15)) + 4
+      now hold = hold.shiftRight(14)
+      now bits = bits.sub(14, wrap)
+      if literal_count > 286 or distance_count > 30:
+        return ParseError(
+          message: "a dynamic block has too many literal, length or distance codes"
+          at: header_at
+        )
+      order = codeLengthOrder()
+      mut code_lengths = filled(19, 0)
+      let k = 0
+      while k < order_count:
+        while bits <= 24:
+          if at < n:
+            now hold = hold.bitOr(uint32(data.get(int(at)) ?: 0).shiftLeft(bits, wrap))
+            now at = at + 1
+          else:
+            now ghost = ghost.add(1, wrap)
+          now bits = bits.add(8, wrap)
+        if bits.sub(3, wrap) < ghost.mul(8, wrap): return ends(size)
+        slot = int(order.get(k) ?: 0)
+        if slot >= 0 and slot < code_lengths.length():
+          now code_lengths[slot] = int32(hold.bitAnd(7))
+        now hold = hold.shiftRight(3)
+        now bits = bits.sub(3, wrap)
+        now k = k + 1
+      runs = (
+        makeCode(code_lengths, 0, 19, codeLengthsKind(), 7)
+        ?: return ParseError(
+          message: "the code length code is not a valid Huffman code"
+          at: header_at
+        )
+      )
+      total = literal_count + distance_count
+      mut lengths: List<int32> = []
+      while lengths.length() < total:
+        while bits <= 24:
+          if at < n:
+            now hold = hold.bitOr(uint32(data.get(int(at)) ?: 0).shiftLeft(bits, wrap))
+            now at = at + 1
+          else:
+            now ghost = ghost.add(1, wrap)
+          now bits = bits.add(8, wrap)
+        symbol_at = place(int(at), bits, ghost)
+        let entry = runs.table.get(int(hold.bitAnd(runs.mask))) ?: -1
+        if entry < 0: now entry = slowDecode(runs, hold)
+        if entry < 0:
+          return ParseError(
+            message: "a code length's code is not in the code length code"
+            at: symbol_at
+          )
+        used = entry.bitAnd(15)
+        if bits.sub(used, wrap) < ghost.mul(8, wrap): return ends(size)
+        now hold = hold.shiftRight(used)
+        now bits = bits.sub(used, wrap)
+        symbol = entry.shiftRight(4)
+        if symbol < 16:
+          now lengths.push(symbol)
+        else:
+          let repeat = 0
+          let value: int32 = 0
+          if symbol == 16:
+            if lengths.length() == 0:
+              return ParseError(
+                message: "a code length repeats before the first one"
+                at: symbol_at
+              )
+            now value = lengths.last() ?: 0
+            now repeat = 3 + int(hold.bitAnd(3))
+            now hold = hold.shiftRight(2)
+            now bits = bits.sub(2, wrap)
+          elif symbol == 17:
+            now repeat = 3 + int(hold.bitAnd(7))
+            now hold = hold.shiftRight(3)
+            now bits = bits.sub(3, wrap)
+          else:
+            now repeat = 11 + int(hold.bitAnd(127))
+            now hold = hold.shiftRight(7)
+            now bits = bits.sub(7, wrap)
+          if bits < ghost.mul(8, wrap): return ends(size)
+          if repeat > total - lengths.length():
+            return ParseError(message: "a code length repeats past the last code", at: symbol_at)
+          while repeat > 0:
+            now lengths.push(value)
+            now repeat = repeat - 1
+      if (lengths.get(256) ?: 0) == 0:
+        return ParseError(message: "a dynamic block has no code for its end", at: header_at)
+      now literals = makeCode(lengths, 0, int32(literal_count), literalsKind(), 10)
+      if literals == null:
+        return ParseError(
+          message: "the literal and length code is not a valid Huffman code"
+          at: header_at
+        )
+      now distances = makeCode(
+        lengths
+        int32(literal_count)
+        int32(distance_count)
+        distancesKind()
+        8
+      )
+      if distances == null:
+        return ParseError(message: "the distance code is not a valid Huffman code", at: header_at)
+    literal_code = literals ?: return ParseError(message: "no literal code", at: start)
+    distance_code = distances ?: return ParseError(message: "no distance code", at: start)
+    // The tables are read in place, `literal_code.table.get(i)`: a local
+    // bound to one would be a copy on node, for every block, which a flood
+    // of empty blocks (10 bits each) would pay for each.
+    literal_mask = literal_code.mask
+    distance_mask = distance_code.mask
+    // The block's symbols, to its end code.
+    while true:
+      while bits <= 24:
+        if at < n:
+          now hold = hold.bitOr(uint32(data.get(int(at)) ?: 0).shiftLeft(bits, wrap))
+          now at = at + 1
+        else:
+          now ghost = ghost.add(1, wrap)
+        now bits = bits.add(8, wrap)
+      let entry = literal_code.table.get(int(hold.bitAnd(literal_mask))) ?: -1
+      if entry < 0:
+        now entry = slowDecode(literal_code, hold)
+        if entry < 0 or entry.shiftRight(4) > 285:
+          return ParseError(
+            message: "a code is not in the literal and length code"
+            at: place(int(at), bits, ghost)
+          )
+      used = entry.bitAnd(15)
+      if bits.sub(used, wrap) < ghost.mul(8, wrap): return ends(size)
+      now hold = hold.shiftRight(used)
+      now bits = bits.sub(used, wrap)
+      symbol = entry.shiftRight(4)
+      if symbol < 256:
+        if have >= cap: return tooLarge(limit)
+        now out.push(uint8(symbol.bitAnd(255)))
+        now have = have + 1
+        continue
+      if symbol == 256: break
+      code = symbol.sub(257, wrap)
+      if code >= 29:
+        return ParseError(
+          message: "a code is not in the literal and length code"
+          at: place(int(at), bits.add(used, wrap), ghost)
+        )
+      extra = length_extra.get(int(code)) ?: 0
+      let length: int32 = length_base.get(int(code)) ?: 0
+      if extra > 0:
+        now length = length.add(
+          hold.bitAnd(1.to(uint32, wrap).shiftLeft(extra, wrap).sub(1, wrap)).to(int32, wrap)
+          wrap
+        )
+        now hold = hold.shiftRight(extra)
+        now bits = bits.sub(extra, wrap)
+      while bits <= 24:
+        if at < n:
+          now hold = hold.bitOr(uint32(data.get(int(at)) ?: 0).shiftLeft(bits, wrap))
+          now at = at + 1
+        else:
+          now ghost = ghost.add(1, wrap)
+        now bits = bits.add(8, wrap)
+      // Where the distance starts, for an error about it.
+      distance_from = at
+      distance_bits = bits
+      distance_ghost = ghost
+      let dentry = distance_code.table.get(int(hold.bitAnd(distance_mask))) ?: -1
+      if dentry < 0:
+        now dentry = slowDecode(distance_code, hold)
+        if dentry < 0 or dentry.shiftRight(4) > 29:
+          return ParseError(
+            message: "a code is not in the distance code"
+            at: place(int(distance_from), distance_bits, distance_ghost)
+          )
+      dused = dentry.bitAnd(15)
+      now hold = hold.shiftRight(dused)
+      now bits = bits.sub(dused, wrap)
+      dcode = dentry.shiftRight(4)
+      if dcode >= 30:
+        return ParseError(
+          message: "a code is not in the distance code"
+          at: place(int(distance_from), distance_bits, distance_ghost)
+        )
+      dextra = distance_extra.get(int(dcode)) ?: 0
+      let distance: int32 = distance_base.get(int(dcode)) ?: 0
+      if dextra > 0:
+        while bits <= 24:
+          if at < n:
+            now hold = hold.bitOr(uint32(data.get(int(at)) ?: 0).shiftLeft(bits, wrap))
+            now at = at + 1
+          else:
+            now ghost = ghost.add(1, wrap)
+          now bits = bits.add(8, wrap)
+        now distance = distance.add(
+          hold.bitAnd(1.to(uint32, wrap).shiftLeft(dextra, wrap).sub(1, wrap)).to(int32, wrap)
+          wrap
+        )
+        now hold = hold.shiftRight(dextra)
+        now bits = bits.sub(dextra, wrap)
+      if bits < ghost.mul(8, wrap): return ends(size)
+      back = uint32(distance.max(1).min(32768))
+      if back > have.sub(floor, wrap):
+        return ParseError(
+          message: f'a distance of ${distance} reaches back before the output starts'
+          at: place(int(distance_from), distance_bits, distance_ghost)
+        )
+      count = uint32(length.max(0).min(258))
+      if count > cap.sub(have, wrap): return tooLarge(limit)
+      copyBack(mut out, int(back), int(count))
+      now have = (have + count).min(cap)
+  real = bits.sub(ghost.mul(8, wrap), wrap)
+  unread = int(real.shiftRight(3).max(0).min(4))
+  end: Offset = (int(at) - unread).max(0).min(2147483647)
+  end

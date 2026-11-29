@@ -1,0 +1,200 @@
+// The jobs server's HTTP protocol: what a worker, an enqueuer and the `jobs` command send, and what
+// the server answers, as JSON bodies.
+//
+// Three listeners, each serving only its own routes:
+// - the worker port (loopback; a systemd socket on the tailnet forwards
+//   to it): `POST /v1/fetch`, `/v1/start`, `/v1/started`, `/v1/beat`,
+//   `/v1/end` and `/v1/enqueue`, each with `Authorization: Bearer <token>`;
+// - the forge port (loopback; the same, admitting only the forge):
+//   `POST /forge`, the forge's webhook as it sends it, no token;
+// - admin, a unix socket in the server's state folder, no port:
+//   `GET /v1/jobs`, `POST /v1/cancel`, `/v1/retry`, `/v1/ping` and
+//   `/v1/triggers`, and `GET /v1/triggers`, for the server's own user (its
+//   peer check).
+//
+// Versions: each side speaks its own protocol version and the one before;
+// a request names the highest its sender speaks (`proto`), and the answer
+// says which one the exchange used. A gap of two is refused (409, with a
+// Refusal naming both), so the server and the workers can take a new
+// build in either order.
+
+// This build's protocol version.
+pub const proto_version = 1
+
+// The oldest version this build still speaks: the one before its own, or
+// 1 for the first.
+pub const proto_oldest = 1
+
+// The version an exchange with a sender at `theirs` uses: the highest
+// both speak, or null when none is (one side is two or more versions
+// ahead).
+pub fn protoUsed(theirs: int) -> int | null:
+  used = theirs.min(proto_version)
+  if used < proto_oldest: return null
+  // The sender speaks only `theirs` and the one before.
+  if used < theirs.sub(1, saturate):
+    return null
+  used
+
+// ---- worker port ------------------------------------------------------------
+
+// `POST /v1/fetch`: lease up to `max` jobs from `queues` of `kinds`,
+// waiting up to `wait_ms` for one when none is available now. The server
+// answers at once when it leases any, else when an enqueue, a due time or a
+// rescue makes one available, else at `wait_ms` with none. A worker may fetch
+// only its own host's queue (`host/<name>`) and the shared queues its token
+// names.
+pub struct FetchRequest:
+  proto: int
+  queues: List<str>
+  kinds: List<str>
+  max: int in 0..64
+  wait_ms: int in 0..60000 = 30000
+
+// One job a fetch leased. `lease` is the token heartbeats and the outcome
+// must carry; the server keeps only its sha256.
+@wire(secrets: send)
+pub struct WireJob:
+  id: int
+  kind: str
+  queue: str
+  // JSON text the kind decodes.
+  args: str
+  // The attempt this run is, counted from 1 once its first heartbeat
+  // (`/v1/start`) is answered.
+  attempt: int
+  max_attempts: int
+  timeout_ms: int
+  // When it was enqueued (`clock.nowMs()`), for the unit record.
+  created_ms: int
+  lease: Secret<str>
+
+// The answer to a fetch, a start and a heartbeat carry `units`: the
+// followers on the caller's host whose triggers are on, for the worker file.
+pub struct FetchAnswer:
+  proto: int
+  jobs: List<WireJob>
+  units: List<str>
+
+// `POST /v1/start` (the first heartbeat: the attempt starts, and the body
+// may run only once it is answered `ok`), `POST /v1/started` (the start
+// report the worker sends as the body starts, which the server records
+// against the job's commit for the cross-host latency measure) and
+// `POST /v1/beat` (every 10 s while the body runs).
+@wire(secrets: send)
+pub struct LeaseRequest:
+  proto: int
+  id: int
+  lease: Secret<str>
+
+// `ok`: carry on. `lost`: the lease is gone (rescued, or never known):
+// stop the body, report nothing. `cancel`: `lsc-jobs cancel` asked: cancel
+// the body and report `cancel`.
+pub struct PulseAnswer:
+  proto: int
+  pulse: str
+  units: List<str>
+
+// A body's outcome on the wire: `done`, `retry` (with `why`, the error),
+// `cancel` (with `why`, the reason) or `snooze` (with `ms`).
+pub struct WireOutcome:
+  kind: str
+  why: str = ""
+  ms: int = 0
+
+// `POST /v1/end`: the outcome of the run the lease is for.
+@wire(secrets: send)
+pub struct EndRequest:
+  proto: int
+  id: int
+  lease: Secret<str>
+  outcome: WireOutcome
+
+// `pulse` is `ok` when the outcome was recorded, `lost` when the lease
+// was already gone (the job was rescued; the run's outcome is dropped).
+pub struct EndAnswer:
+  proto: int
+  pulse: str
+
+// `POST /v1/enqueue`, for a token with enqueue rights for `kind`.
+// `unique` is `coalesce` or `once` with `unique_key`.
+pub struct EnqueueWire:
+  proto: int
+  kind: str
+  queue: str = "default"
+  args: str = "{}"
+  unique_key: str | null = null
+  unique: str | null = null
+  unique_period_s: int | null = null
+  run_at_ms: int | null = null
+
+pub struct EnqueueAnswer:
+  proto: int
+  id: int
+  deduped: bool
+
+// The body of every answer that is not a 2xx: why, in words for a log.
+// `proto` is the server's own version, so a refused worker can say which
+// two versions met.
+pub struct Refusal:
+  proto: int
+  error: str
+
+// ---- admin socket -----------------------------------------------------------
+
+// One job as `lsc-jobs ls` shows it.
+pub struct AdminJob:
+  id: int
+  kind: str
+  queue: str
+  state: str
+  attempt: int
+  max_attempts: int
+  args: str
+  unique_key: str | null
+  created_ms: int
+  due_ms: int | null
+  finished_ms: int | null
+  errors: List<str>
+
+pub struct AdminJobs:
+  proto: int
+  jobs: List<AdminJob>
+
+// `POST /v1/cancel` and `POST /v1/retry`.
+pub struct AdminId:
+  proto: int
+  id: int
+
+// `POST /v1/ping`: one ping job into host/<host>'s queue, answered with
+// its id (AdminId); 404 when no worker token names that host.
+pub struct AdminPing:
+  proto: int
+  host: str
+
+// What a cancel or a retry did: the job's state after it, or why not.
+pub struct AdminDone:
+  proto: int
+  id: int
+  state: str
+  changed: bool
+
+// `POST /v1/triggers`: `name` is a follower's unit, or "*" for all.
+pub struct AdminTriggers:
+  proto: int
+  name: str
+  on: bool
+
+// `GET /v1/triggers` and the answer to a switch.
+pub struct TriggerStates:
+  proto: int
+  // Whether the all-triggers switch is on.
+  all_on: bool
+  // Each follower, and whether its trigger is on (both switches).
+  followers: List<TriggerState>
+  changed: bool = false
+
+pub struct TriggerState:
+  unit: str
+  host: str
+  on: bool

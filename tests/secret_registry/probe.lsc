@@ -1,0 +1,353 @@
+// tests/secret_registry.rs's probe, appended to runtime/secrets.lsc in the
+// test's own copy of runtime/, whose print.lsc hands each
+// `log.errBytes(b)` here in place of writing it (print-probe.lsc). Only
+// that copy has it: a program built with the real runtime can neither
+// register a value of its own nor read the registry.
+//
+// Each `log.errBytes(b)` then registers `b` as `stdio.readSecret`'s line
+// registers (`register`) and writes the registry's state to standard
+// error: `probe entries=E needles=N bytes=B refused=R`, and, while it holds
+// 16 entries or fewer, `probe needle <hex>` for each needle in order. Two
+// values change what it does:
+// 1. `DUMP` registers nothing: it writes the state, then `probe fd3=<r>`,
+//    what `lsc.secret_snapshot_enter` gives for descriptor 3 (0: refused),
+//    and `probe overlaps=<n>`, the scans below that a registration
+//    overlapped.
+// 2. One that starts with `STRESS:` registers between two scans of the
+//    current snapshot, each a scan of descriptor 1 or 2 as the runtime's scan does
+//    (the hazard slot taken inside a lock that stands in for the print
+//    mutex), which checks every entry's plain needle against its hash,
+//    four times over, and counts an overlap when another registration
+//    published a new snapshot while it held its own; then the retired list
+//    is counted. It writes only `probe torn` for a scan that read a
+//    snapshot that was not whole, and `probe retired <n>` for more than two
+//    retired snapshots left, never the state.
+// 3. `FAIL:1`, `FAIL:2` and `FAIL:0` choose which of `registerLocked`'s two
+//    allocations fails from then on, or none (`probeAlloc`); `EMPTY`
+//    registers an empty line, as `readSecret` does for one. Each writes
+//    the state but `FAIL:`.
+// 4. `HOLD` takes a snapshot in descriptor 1's slot and keeps it while
+//    later values register; `DROP` writes whether it stayed whole and how
+//    many publications it outlived, then lets it go (`probeHold`).
+// 5. The state ends with `probe publications=<n>`: how many plain
+//    registrations published a new snapshot (`probePublished`).
+
+@export("lsc.secret_probe")
+fn probeRegister(data: Addr, length: int):
+  if length == 4 and hasPrefix(data, dumpText(), 4):
+    pass
+  elif length == 6 and hasPrefix(data, failText(), 5):
+    // `FAIL:1` and `FAIL:2` make the forms' buffer's or the snapshot's
+    // allocation fail from now on (`probeAlloc`); `FAIL:0` stops that.
+    probeFailing().store(int, int(data.offset(5).load(uint8)).sub(48, wrap))
+    return
+  elif length == 5 and hasPrefix(data, emptyText(), 5):
+    // An empty line, as `readSecret` registers one: no bytes, no data.
+    register(rt.null(), 0)
+  elif length == 4 and hasPrefix(data, holdText(), 4):
+    probeHold()
+    return
+  elif length == 4 and hasPrefix(data, dropText(), 4):
+    probeDrop()
+    return
+  elif length > 7 and hasPrefix(data, stressText(), 7):
+    fd = int32(1).add(int32(length.bitAnd(1)), wrap)
+    probeScan(fd)
+    register(data, length)
+    probeScan(int32(3).sub(fd, wrap))
+    probeRetired()
+    return
+  else:
+    register(data, length)
+    probeHeldCheck()
+    probePublished()
+  probeDump()
+
+// The publications the probe's plain registrations made: 0 the current
+// word last seen, 8 how many times a registration changed it.
+fn probePublications() -> Addr:
+  rt.global(int, 2, "lsc.secrets.probe_publications")
+
+fn probePublished():
+  seen = probePublications()
+  word = currentSlot().load(uint64, acquire)
+  if word != seen.load(uint64):
+    seen.store(uint64, word)
+    seen.offset(8).store(int, seen.offset(8).load(int).add(1, wrap))
+
+fn publicationsText() -> Addr:
+  rt.table(
+    uint8,
+    [112, 114, 111, 98, 101, 32, 112, 117, 98, 108, 105, 99, 97, 116, 105, 111, 110, 115, 61]
+  )
+
+fn hasPrefix(data: Addr, prefix: Addr, count: int) -> bool:
+  sameBytes(data, prefix, count)
+
+fn dumpText() -> Addr:
+  rt.table(uint8, [68, 85, 77, 80])
+
+fn holdText() -> Addr:
+  rt.table(uint8, [72, 79, 76, 68])
+
+fn dropText() -> Addr:
+  rt.table(uint8, [68, 82, 79, 80])
+
+fn heldWholeText() -> Addr:
+  rt.table(uint8, [112, 114, 111, 98, 101, 32, 104, 101, 108, 100, 45, 119, 104, 111, 108, 101, 61])
+
+fn heldPublicationsText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      112
+      114
+      111
+      98
+      101
+      32
+      104
+      101
+      108
+      100
+      45
+      112
+      117
+      98
+      108
+      105
+      99
+      97
+      116
+      105
+      111
+      110
+      115
+      61
+    ]
+  )
+
+// The hold of `HOLD` to `DROP`: 0 the held snapshot's data (or null), 8
+// the current word last seen, 16 the publications seen since the hold, 24
+// 1 once a check found the held snapshot not whole.
+fn probeHeld() -> Addr:
+  rt.global(int, 4, "lsc.secrets.probe_held")
+
+// `HOLD`: a scan of descriptor 1 takes the current snapshot and keeps its
+// hazard slot until `DROP`, as a scan stalled on a full pipe would.
+fn probeHold():
+  held = probeHeld()
+  held.store(Addr, probeEnter(1, rt.frame(uint64, 1)))
+  held.offset(8).store(uint64, currentSlot().load(uint64, acquire))
+  held.offset(16).store(int, 0)
+  held.offset(24).store(int, 0)
+
+// After each registration while a hold lasts: a new publication counted,
+// and the held snapshot still whole, though it was retired.
+fn probeHeldCheck():
+  held = probeHeld()
+  snapshot = held.load(Addr)
+  if snapshot.isNull(): return
+  word = currentSlot().load(uint64, acquire)
+  if word != held.offset(8).load(uint64):
+    held.offset(8).store(uint64, word)
+    held.offset(16).store(int, held.offset(16).load(int).add(1, wrap))
+  if not probeWhole(snapshot): held.offset(24).store(int, 1)
+  probeRetired()
+
+// `DROP`: the hold's results, `probe held-whole=<0 or 1>` and `probe
+// held-publications=<n>`, then the slot let go.
+fn probeDrop():
+  held = probeHeld()
+  snapshot = held.load(Addr)
+  let whole = 0
+  if not snapshot.isNull() and held.offset(24).load(int) == 0 and probeWhole(snapshot):
+    now whole = 1
+  line = rt.scratch(uint8, 64)
+  rt.copy(line, heldWholeText(), 17)
+  probeLine(line, putDecimal(line, 17, whole))
+  rt.copy(line, heldPublicationsText(), 24)
+  probeLine(line, putDecimal(line, 24, held.offset(16).load(int)))
+  snapshotLeave(1)
+  held.store(Addr, rt.null())
+
+fn failText() -> Addr:
+  rt.table(uint8, [70, 65, 73, 76, 58])
+
+fn emptyText() -> Addr:
+  rt.table(uint8, [69, 77, 80, 84, 89])
+
+// Which allocation of `registerLocked` fails: 0 none, 1 the forms'
+// buffer, 2 the new snapshot. tests/secret_registry.rs turns each of
+// those `rt.tryAlloc` calls, in this copy of runtime/secrets.lsc only,
+// into a call of `probeAlloc` with its site.
+fn probeFailing() -> Addr:
+  rt.global(int, 1, "lsc.secrets.probe_failing")
+
+fn probeAlloc(site: int, bytes: uint64, drop: Addr) -> Addr:
+  if probeFailing().load(int) == site: return rt.null()
+  rt.tryAlloc(bytes, drop)
+
+fn stressText() -> Addr:
+  rt.table(uint8, [83, 84, 82, 69, 83, 83, 58])
+
+fn entriesText() -> Addr:
+  rt.table(uint8, [112, 114, 111, 98, 101, 32, 101, 110, 116, 114, 105, 101, 115, 61])
+
+fn needlesText() -> Addr:
+  rt.table(uint8, [32, 110, 101, 101, 100, 108, 101, 115, 61])
+
+fn bytesText() -> Addr:
+  rt.table(uint8, [32, 98, 121, 116, 101, 115, 61])
+
+fn refusedText() -> Addr:
+  rt.table(uint8, [32, 114, 101, 102, 117, 115, 101, 100, 61])
+
+fn needleText() -> Addr:
+  rt.table(uint8, [112, 114, 111, 98, 101, 32, 110, 101, 101, 100, 108, 101, 32])
+
+fn tornText() -> Addr:
+  rt.table(uint8, [112, 114, 111, 98, 101, 32, 116, 111, 114, 110])
+
+fn retiredText() -> Addr:
+  rt.table(uint8, [112, 114, 111, 98, 101, 32, 114, 101, 116, 105, 114, 101, 100, 32])
+
+fn fd3Text() -> Addr:
+  rt.table(uint8, [112, 114, 111, 98, 101, 32, 102, 100, 51, 61])
+
+fn overlapsText() -> Addr:
+  rt.table(uint8, [112, 114, 111, 98, 101, 32, 111, 118, 101, 114, 108, 97, 112, 115, 61])
+
+// How many scans a registration overlapped (`probeScan`).
+fn probeOverlaps() -> Addr:
+  rt.global(int, 1, "lsc.secrets.probe_overlaps")
+
+// The snapshot a scan of `fd` takes, or null for an empty set: a word of
+// the caller's frame takes it from `snapshotEnter`.
+fn probeEnter(fd: int32, held: Addr) -> Addr:
+  if snapshotEnter(fd, held) != 1: return rt.null()
+  held.load(Addr)
+
+// One line to standard error: `count` bytes at `line`, then a line feed,
+// which `line` has room for.
+fn probeLine(line: Addr, count: int):
+  line.offset(count).store(uint8, 10)
+  printLock(2)
+  writeFd(2, line, count.add(1, wrap))
+  printUnlock(2)
+
+// The registry's state, read as a scan of descriptor 2 reads it.
+fn probeDump():
+  snapshot = probeEnter(2, rt.frame(uint64, 1))
+  line = rt.scratch(uint8, 256)
+  let at = 0
+  rt.copy(line, entriesText(), 14)
+  now at = 14
+  let entries = 0
+  let needles = 0
+  let bytes = 0
+  if not snapshot.isNull():
+    now entries = entryCount(snapshot)
+    now needles = needleCount(snapshot)
+    now bytes = needleBytes(snapshot)
+  now at = putDecimal(line, at, entries)
+  rt.copy(line.offset(at), needlesText(), 9)
+  now at = putDecimal(line, at.add(9, wrap), needles)
+  rt.copy(line.offset(at), bytesText(), 7)
+  now at = putDecimal(line, at.add(7, wrap), bytes)
+  rt.copy(line.offset(at), refusedText(), 9)
+  now at = putDecimal(line, at.add(9, wrap), refusedSlot().load(int))
+  probeLine(line, at)
+  if not snapshot.isNull() and entries <= 16:
+    buffer = rt.tryAlloc(8320, rt.null())
+    if not buffer.isNull():
+      out = rt.data(buffer)
+      let i = 0
+      while i < needles:
+        rt.copy(out, needleText(), 13)
+        n = needleLength(snapshot, i)
+        data = needleData(snapshot, i)
+        let j = 0
+        while j < n:
+          b = int(data.offset(j).load(uint8))
+          out.offset(j.mul(2, wrap).add(13, wrap)).store(uint8, hexDigit(b.shiftRight(4), false))
+          out.offset(j.mul(2, wrap).add(14, wrap)).store(uint8, hexDigit(b.bitAnd(15), false))
+          now j = j.add(1, wrap)
+        probeLine(out, n.mul(2, wrap).add(13, wrap))
+        now i = i.add(1, wrap)
+      rt.release(buffer)
+  snapshotLeave(2)
+  rt.copy(line, fd3Text(), 10)
+  probeLine(line, putDecimal(line, 10, int(snapshotEnter(3, rt.frame(uint64, 1)))))
+  rt.copy(line, overlapsText(), 15)
+  probeLine(line, putDecimal(line, 15, probeOverlaps().load(int, acquire)))
+  rt.copy(line, publicationsText(), 19)
+  probeLine(line, putDecimal(line, 19, probePublications().offset(8).load(int)))
+
+// The locks that stand in for the print mutexes of descriptors 1 and 2.
+fn probeLocks() -> Addr:
+  rt.global(int32, 2, "lsc.secrets.probe_locks")
+
+// A scan of descriptor `fd`'s snapshot, as the runtime's scan takes it: every
+// entry's plain needle hashes to the entry's hash, and every needle lies
+// inside the snapshot's bytes.
+fn probeScan(fd: int32):
+  lock = probeLocks().offset(if fd == 1: 0 else: 4)
+  spinLock(lock)
+  held = rt.frame(uint64, 1)
+  snapshot = probeEnter(fd, held)
+  if not snapshot.isNull():
+    let whole = true
+    let round = 0
+    while whole and round < 4:
+      now whole = probeWhole(snapshot)
+      now round = round.add(1, wrap)
+    // Another registration published a new snapshot while this scan held
+    // its own: the race the hazard slot is for.
+    if not snapshotOf(currentSlot().load(uint64, acquire)).same(snapshot):
+      probeOverlaps().add(int, 1, acquireRelease)
+    if not whole:
+      line = rt.scratch(uint8, 16)
+      rt.copy(line, tornText(), 10)
+      probeLine(line, 10)
+  snapshotLeave(fd)
+  spinUnlock(lock)
+
+// Whether `snapshot` reads whole: its magic, every needle inside its
+// bytes, and every entry's plain needle hashing to the entry's hash.
+fn probeWhole(snapshot: Addr) -> bool:
+  if snapshot.load(uint64) != snapshotMagic(): return false
+  entries = entryCount(snapshot)
+  needles = needleCount(snapshot)
+  bytes = needleBytes(snapshot)
+  let i = 0
+  while i < needles:
+    start = needlesAt(snapshot).offset(i.mul(16, wrap)).load(int)
+    n = needleLength(snapshot, i)
+    if start < 0 or n <= 0 or start.add(n, wrap) > bytes: return false
+    now i = i.add(1, wrap)
+  now i = 0
+  while i < entries:
+    entry = entriesAt(snapshot).offset(i.mul(16, wrap))
+    plain = entry.offset(8).load(int)
+    if plain < 0 or plain >= needles: return false
+    n = needleLength(snapshot, plain)
+    if pieceHash(needleData(snapshot, plain), n) != entry.load(uint64): return false
+    now i = i.add(1, wrap)
+  true
+
+// More than two retired snapshots left after a registration: one no slot
+// holds was not freed.
+fn probeRetired():
+  lock = registryLock()
+  spinLock(lock)
+  let held = 0
+  let i = 0
+  while i < retiredCount():
+    if retiredSlots().offset(i.mul(8, wrap)).load(uint64) != 0: now held = held.add(1, wrap)
+    now i = i.add(1, wrap)
+  spinUnlock(lock)
+  if held > 2:
+    line = rt.scratch(uint8, 40)
+    rt.copy(line, retiredText(), 14)
+    probeLine(line, putDecimal(line, 14, held))

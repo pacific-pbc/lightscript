@@ -1,0 +1,177 @@
+// The version 2 pack index (`.idx`), as `git index-pack` writes it: the
+// bytes ff 74 4f 63 and version 2; a fan-out table of 256 big-endian
+// counts, the nth the number of ids whose first byte is n or less; the
+// sorted ids; a CRC-32 of each object's bytes in the pack; a 4-byte offset
+// of each, whose top bit set means "the low 31 bits index the table of
+// 8-byte offsets that follows"; that table; the pack's SHA-1; and the
+// SHA-1 of everything before it. Given the same objects, git and this
+// library write the same bytes.
+
+import sha1
+
+// One object of a pack: its id, where its entry starts, and the CRC-32 of
+// the entry's bytes, header and all.
+pub struct IndexEntry:
+  id: Bytes
+  offset: int
+  crc: uint32
+
+// A parsed index: entries sorted by id, and the pack's checksum.
+pub struct PackIndex:
+  entries: List<IndexEntry>
+  pack_checksum: Bytes
+
+  // The offset in the pack of object `id`, or null when the pack has none.
+  fn find(self, id: Bytes) -> int | null:
+    entries = self.entries
+    let lo = 0
+    let hi = entries.length()
+    while lo < hi:
+      mid = lo + (hi - lo) / 2
+      if mid >= 0 and mid < entries.length():
+        e = entries[mid]
+        c = compareBytes(e.id, id)
+        if c == 0: return e.offset
+        if c < 0: now lo = mid + 1 else: now hi = mid
+      else:
+        return null
+    null
+
+fn idxMagic() -> uint32:
+  uint32(0xff744f63)
+
+// The index of `entries`, in any order, for a pack whose trailing SHA-1 is
+// `pack_checksum`. More than `max_bytes` bytes (kept to `object_limit`)
+// is a `TooLargeError`.
+pub fn encodeIndex(
+  entries: List<IndexEntry>
+  pack_checksum: Bytes
+  max_bytes: int
+) -> Bytes | IoError:
+  limit = capped(max_bytes)
+  // The header and fan-out, then each entry's id, CRC-32 and offset (and
+  // its large offset), then the two checksums.
+  let size = 1032
+  for e in entries:
+    now size = size.add(e.id.length(), saturate).add(8, saturate)
+    if e.offset >= 0x80000000: now size = size.add(8, saturate)
+  now size = size.add(pack_checksum.length(), saturate).add(20, saturate)
+  if size > limit: return tooLarge("the index", size, limit)
+  sorted = entries.sortedWith((a, b) => compareBytes(a.id, b.id))
+  mut out = Bytes.withCapacity(size)
+  now out.pushU32Be(idxMagic())
+  now out.pushU32Be(uint32(2))
+  mut counts: List<int> = []
+  let b = 0
+  while b < 256:
+    now counts.push(0)
+    now b = b + 1
+  for e in sorted:
+    first = int(e.id.get(0) ?: 0)
+    if first >= 0 and first < counts.length():
+      c = counts[first]
+      now counts[first] = c.add(1, saturate)
+  let total = 0
+  for c in counts:
+    now total = total.add(c, saturate)
+    now out.pushU32Be(total.to(uint32, saturate))
+  for e in sorted:
+    now out.append(e.id)
+  for e in sorted:
+    now out.pushU32Be(e.crc)
+  mut large: List<int> = []
+  for e in sorted:
+    if e.offset < 0x80000000:
+      now out.pushU32Be(e.offset.to(uint32, saturate))
+    else:
+      now out.pushU32Be(uint32(0x80000000).bitOr(large.length().to(uint32, saturate)))
+      now large.push(e.offset)
+  for o in large:
+    now out.pushU64Be(o.to(uint64, saturate))
+  now out.append(pack_checksum)
+  now out.append(sha1.sha1(out))
+  out
+
+// The index in `data`, checked: its header, its fan-out against its ids,
+// ids in order, its length against its count, each large offset's place
+// inside the table of large offsets and its value inside `int`, and its
+// own SHA-1. Offsets are not checked against a pack, which it does not
+// see: `verifyPack` does that.
+pub fn parseIndex(data: Bytes) -> PackIndex | ParseError:
+  size = data.length()
+  if size < 8 + 1024 + 40: return bad(message: "too short for a version 2 pack index", at: size)
+  if size > object_limit:
+    return bad(
+      message: f'the index is ${size} bytes, over the ${object_limit} lsc/git reads'
+      at: 0
+    )
+  if data.u32Be(0) != idxMagic():
+    return bad(message: "not a version 2 pack index: it does not start with ff 74 4f 63", at: 0)
+  if data.u32Be(4) != uint32(2): return bad(message: "the pack index is not version 2", at: 4)
+  n = int(data.u32Be(8 + 255 * 4) ?: 0)
+  ids_at = 8 + 1024
+  crcs_at = ids_at + n * 20
+  offsets_at = crcs_at + n * 4
+  large_at = offsets_at + n * 4
+  if large_at + 40 > size:
+    return bad(
+      message: f'the pack index lists ${n} objects but is too short to hold them'
+      at: size
+    )
+  extra = size - large_at - 40
+  if extra % 8 != 0:
+    return bad(message: "the pack index's table of large offsets is not whole", at: large_at)
+  large_count = extra / 8
+  // Git's own bound (packfile.c, check_packed_git_idx): the first object
+  // is at offset 12, so at most each of the others has a large offset.
+  if large_count >(n - 1).max(0):
+    return bad(
+      message: f'the pack index has ${large_count} large offsets, more than its ${n} objects can use'
+      at: large_at
+    )
+  want = sha1.sha1(data.slice(0, size - 20) ?: Bytes())
+  if (data.slice(size - 20, size) ?: Bytes()) != want:
+    return bad(message: "the pack index's SHA-1 does not match its bytes", at: size - 20)
+  mut entries: List<IndexEntry> = []
+  let prev = Bytes()
+  let i = 0
+  while i < n:
+    id = data.slice(ids_at + i * 20, ids_at + i * 20 + 20) ?: Bytes()
+    if i > 0 and compareBytes(prev, id) >= 0:
+      return bad(message: "the pack index's ids are not in order", at: ids_at + i * 20)
+    crc = data.u32Be(crcs_at + i * 4) ?: uint32(0)
+    raw = data.u32Be(offsets_at + i * 4) ?: uint32(0)
+    let offset = int(raw)
+    if raw.bitAnd(uint32(0x80000000)) != uint32(0):
+      k = int(raw.bitAnd(uint32(0x7fffffff)))
+      if k >= large_count:
+        return bad(
+          message: "a pack index offset names a large offset it does not have"
+          at: offsets_at + i * 4
+        )
+      big = data.u64Be(large_at + k * 8) ?: uint64(0)
+      if big > uint64(0x7fffffffffffffff):
+        return bad(
+          message: f'a pack index offset is ${big}, past the largest a pack can have here'
+          at: large_at + k * 8
+        )
+      now offset = big.to(int, saturate)
+    now entries.push(IndexEntry(id: id, offset: offset, crc: crc))
+    now prev = id
+    now i = i + 1
+  // The fan-out must count the ids it says.
+  let first = 0
+  let bucket = 0
+  while bucket < 256:
+    count = int(data.u32Be(8 + bucket * 4) ?: 0)
+    let have = first
+    while have < n and int((entries.get(have)?.id ?: Bytes()).get(0) ?: 0) <= bucket:
+      now have = have + 1
+    if count != have:
+      return bad(
+        message: f'the pack index\'s fan-out for ${bucket} is ${count}, but ${have} ids start with it or less'
+        at: 8 + bucket * 4
+      )
+    now first = have
+    now bucket = bucket + 1
+  PackIndex(entries: entries, pack_checksum: data.slice(size - 40, size - 20) ?: Bytes())

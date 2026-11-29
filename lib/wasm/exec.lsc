@@ -1,0 +1,1377 @@
+// Instantiation and the run loop. `instantiate` links a validated module
+// into a store; `invoke` calls a function and runs it until it returns,
+// traps, spends its fuel or calls the embedder (docs/wasm-vm.md, "The
+// API"). The loop never recurses: wasm frames are `CallFrame`s, so a deep
+// recursion is the trap "call stack exhausted", never a native overflow.
+
+// Whether limits `actual` (an import's current size and maximum) fit a
+// declared `want`.
+fn limitsFit(actual_min: int, actual_max: int | null, want: SizeLimits) -> bool:
+  if actual_min < want.min: return false
+  top = want.max
+  if top is int:
+    am = actual_max ?: return false
+    if am > top: return false
+  true
+
+// The value of a constant expression, in instance `inst`'s index spaces.
+fn evalConst(store: Store, e: ConstExpr, funcs: List<int>, globals: List<int>) -> int64:
+  code = e.code
+  op = code.get(0) ?: 0
+  a = code.get(1) ?: 0
+  if op:
+    | == 0x23: store.globalValue(globals.get(int(a.max(-1).min(2147483647))) ?: -1) ?: 0
+    | == 0xd0: null_ref
+    | == 0xd2: int64(funcs.get(int(a.max(-1).min(2147483647))) ?: -1)
+    | else: a
+
+// Links `m`, which `validate` passed, into `store`, its imports given in
+// order by `imports`; gives the instance's index. Placing an element or
+// data segment out of bounds traps, as the spec says, and the writes
+// before it stay.
+pub fn instantiate(mut store: Store, m: Module, imports: List<Extern>) -> int | LinkError | Trapped:
+  if copiesOnWrite(): return LinkError(message: js_refusal)
+  if imports.length() != m.imports.length(): return LinkError(message: "unknown import")
+  // Each of the module's types as its structure's text (`typeKey`).
+  // Look up the module's type keys without changing the store. Intern its
+  // types after import and allocation-budget checks pass; later segment
+  // traps can retain them.
+  keys = m.types.map(t => typeKey(t))
+  // Each one's id in the store already, or -1: looked up once per type, so
+  // matching an import is one int compare.
+  found_ids = existingIds(store, keys)
+  mut funcs: List<int> = []
+  mut tables: List<int> = []
+  mut memories: List<int> = []
+  mut globals: List<int> = []
+  let i = 0
+  wanted = m.imports
+  while i < wanted.length():
+    im = wanted[i]
+    ex = imports.get(i) ?: return LinkError(message: "unknown import")
+    if ex.kind != im.kind: return LinkError(message: "incompatible import type")
+    if im.kind:
+      | == func_kind:
+        have = (store.funcs.get(ex.address)?.type_id) ?: return LinkError(message: "unknown import")
+        want = found_ids.get(im.type_index) ?: return LinkError(message: "unknown type")
+        // A type the store has never seen matches no function there, whatever
+        // its own id says.
+        if want < 0:
+          return LinkError(message: "incompatible import type")
+        if have != want: return LinkError(message: "incompatible import type")
+        now funcs.push(ex.address)
+      | == table_kind:
+        t = store.tables.get(ex.address) ?: return LinkError(message: "unknown import")
+        if t.elem != im.table.elem: return LinkError(message: "incompatible import type")
+        if not limitsFit(t.refs.length(), t.max, im.table.limits):
+          return LinkError(message: "incompatible import type")
+        now tables.push(ex.address)
+      | == memory_kind:
+        mem = store.memories.get(ex.address) ?: return LinkError(message: "unknown import")
+        if not limitsFit(mem.data.length() / 65536, mem.max, im.memory):
+          return LinkError(message: "incompatible import type")
+        now memories.push(ex.address)
+      | else:
+        g = store.globals.get(ex.address) ?: return LinkError(message: "unknown import")
+        if g.type != im.global: return LinkError(message: "incompatible import type")
+        now globals.push(ex.address)
+    now i = i + 1
+  // The functions' addresses come first, as globals and segments may name
+  // them.
+  base = store.funcs.length()
+  let k = 0
+  while k < m.funcs.length():
+    now funcs.push(base + k)
+    now k = k + 1
+  // Check table and memory requirements before adding anything, so a
+  // refusal by these budget checks leaves the store unchanged.
+  let want_elements = 0
+  for t in m.tables:
+    now want_elements = want_elements.add(t.limits.min.max(0), saturate)
+  let want_pages = 0
+  for mem in m.memories:
+    // One memory holds at most 32,767 pages (the longest Bytes).
+    if mem.min > 32767:
+      return LinkError(message: "memory size is past the store's limit")
+    now want_pages = want_pages.add(mem.min.max(0), saturate)
+  if want_elements > store.limits.table_elements.sub(store.table_elements_used, saturate):
+    return LinkError(message: "table size is past the store's limit")
+  if want_pages > store.limits.memory_pages.sub(store.memory_pages_used, saturate):
+    return LinkError(message: "memory size is past the store's limit")
+  // Import and allocation-budget checks passed; intern the module's types
+  // for indirect-call checks (and for later modules' imports of these
+  // functions).
+  mut type_ids: List<int> = []
+  for t in m.types:
+    now type_ids.push(now store.typeId(t))
+  for t in m.tables:
+    now tables.push((now store.addTable(t))!)
+  for mem in m.memories:
+    now memories.push((now store.addMemory(mem))!)
+  for g in m.globals:
+    value = evalConst(store, g.init, funcs, globals)
+    now globals.push(now store.addGlobal(g.type, value))
+  mut elems: List<int> = []
+  for seg in m.elems:
+    mut refs: List<int64> = []
+    for item in seg.items:
+      now refs.push(evalConst(store, item, funcs, globals))
+    now store.elems.push(refs)
+    now elems.push(store.elems.length() - 1)
+  mut datas: List<int> = []
+  for seg in m.datas:
+    now store.datas.push(seg.bytes)
+    now datas.push(store.datas.length() - 1)
+  mut exports = Map<str, Extern>()
+  for e in m.exports:
+    space = if e.kind:
+      | == func_kind: funcs
+      | == table_kind: tables
+      | == memory_kind: memories
+      | else: globals
+    now exports[e.name] = Extern(kind: e.kind, address: space.get(e.index) ?: -1)
+  start_index = m.start
+  start = if start_index is int: funcs.get(start_index) else: null
+  instance = store.instances.length()
+  now store.instances.push(
+    Instance(
+      types: m.types
+      type_ids: type_ids
+      funcs: funcs
+      tables: tables
+      memories: memories
+      globals: globals
+      elems: elems
+      datas: datas
+      exports: exports
+      start: start
+    )
+  )
+  // The type of each of the module's functions, imports first: what the
+  // loader needs to know of a callee, built from the module alone, so
+  // linking costs the module's size, not the store's. Then the functions,
+  // each compiled at its first call (`compileFunc`): a program that calls
+  // a few of a module's functions compiles only those. `validate` has
+  // checked every body already, so a compile can't fail.
+  mut func_types: List<FuncType> = []
+  for im in m.imports:
+    if im.kind == func_kind:
+      now func_types.push(m.types.get(im.type_index) ?: FuncType(params: [], results: []))
+  for f in m.funcs:
+    now func_types.push(m.types.get(f.type_index) ?: FuncType(params: [], results: []))
+  link = Linking(
+    bodies: m.funcs
+    types: m.types
+    funcs: funcs
+    tables: tables
+    memories: memories
+    globals: globals
+    elems: elems
+    datas: datas
+    func_types: func_types
+  )
+  now store.links.push(link)
+  link_at = store.links.length() - 1
+  let body = 0
+  for f in m.funcs:
+    t = m.types.get(f.type_index) ?: FuncType(params: [], results: [])
+    // Each local past the params starts at its type's default: 0, or
+    // null for a reference.
+    let extra = 0
+    let zero = true
+    for run in f.locals:
+      now extra = extra.add(run.count, saturate)
+      if run.count > 0 and localDefault(run.type) != 0: now zero = false
+    memory = memories.get(0) ?: -1
+    now store.funcs.push(
+      FuncInst(
+        type: t
+        instance: instance
+        host: false
+        extra_locals: extra
+        local_runs: compactRuns(f.locals)
+        link: link_at
+        body: body
+        memory: memory
+        type_id: type_ids.get(f.type_index) ?: -1
+      )
+    )
+    pushCallInfo(
+      mut store
+      CallInfo(
+        entry: not_compiled
+        params: t.params.length()
+        extra_locals: extra
+        max_height: 0
+        memory: memory
+        zero_locals: zero
+      )
+    )
+    now body = body + 1
+  // Active segments, elements first, then each one dropped; declarative
+  // element segments are dropped too.
+  let s = 0
+  segs = m.elems
+  while s < segs.length():
+    seg = segs[s]
+    at = elems.get(s) ?: -1
+    if seg.mode == active_mode:
+      offset = evalConst(store, seg.offset, funcs, globals)
+      table = tables.get(seg.table) ?: -1
+      refs = store.elems.get(at) ?: []
+      ok = storeTableInit(mut store, table, at, int64(asU32(offset)), 0, int64(refs.length()))
+      if not ok: return trap("out of bounds table access")
+    if seg.mode != passive_mode: dropElem(mut store, at)
+    now s = s + 1
+  // The memory is taken out of the store once for all the data
+  // segments, not once per segment.
+  mut mems = store.memories
+  now store.memories = []
+  let held = -1
+  let mut mem = Bytes()
+  let d = 0
+  dsegs = m.datas
+  while d < dsegs.length():
+    seg = dsegs[d]
+    at = datas.get(d) ?: -1
+    if seg.mode == active_mode:
+      offset = evalConst(store, seg.offset, funcs, globals)
+      memory = memories.get(seg.memory) ?: -1
+      if memory != held:
+        putMemory(mut mems, held, mem)
+        now mem = takeMemory(mut mems, memory)
+        now held = memory
+      bytes = store.datas.get(at) ?: Bytes()
+      ok = memoryInitInto(mut mem, bytes, int64(asU32(offset)), 0, int64(bytes.length()))
+      if not ok:
+        putMemory(mut mems, held, mem)
+        now store.memories = mems
+        return trap("out of bounds memory access")
+      dropData(mut store, at)
+    now d = d + 1
+  putMemory(mut mems, held, mem)
+  now store.memories = mems
+  instance
+
+// Compiles the module function at `address`, unless it is compiled
+// already or is a host function: its code goes on the end of
+// `Store.code`, and its `call_entry` and `call_max_height` are set. The
+// caller holds neither `Store.code` nor `Store.calls` while this runs, so
+// neither is copied. Compiling spends no fuel, as instantiating didn't
+// when it compiled every function, and the call's own charges (its locals
+// and operand room) are the same as they were then.
+fn compileFunc(mut store: Store, address: int):
+  info = address.mul(call_stride, saturate)
+  if (store.calls.get(info.add(call_entry, saturate)) ?: -1) != not_compiled: return
+  f = store.funcs.get(address) ?: return
+  link = store.links.get(f.link) ?: return
+  body = link.bodies.get(f.body) ?: return
+  (code, most) = compileBody(link, body)
+  entry = store.code.length()
+  mut all = store.code
+  now store.code = []
+  for word in code:
+    now all.push(word)
+  now store.code = all
+  mut calls = store.calls
+  now store.calls = []
+  e = info.add(call_entry, saturate)
+  h = info.add(call_max_height, saturate)
+  if e >= 0 and e < calls.length(): now calls[e] = entry
+  if h >= 0 and h < calls.length(): now calls[h] = most
+  now store.calls = calls
+
+// Calls the function at `address` with `args` (one slot per param), and
+// runs it on `fuel`: the first frame's setup and any earlier debt come
+// off it first, and size-based charges count too. It runs until it has
+// no fuel for its next straight-line run; what takes it past its fuel (a
+// run or a bulk operation dearer than all of its fuel, at its start, or a
+// size-based charge) is owed (docs/wasm-vm.md, "The API", item 2).
+pub fn invoke(mut store: Store, address: int, args: List<int64>, fuel: int) -> Outcome:
+  // A call that ends before the run loop (a host function, an early trap)
+  // spends none of its fuel; `run` sets this again when it runs.
+  now store.fuel_left = fuel
+  if store.running: return trap("a call is already in flight")
+  f = store.funcs.get(address) ?: return trap("unknown function")
+  if args.length() != f.type.params.length(): return trap("wrong number of arguments")
+  if f.host:
+    now store.running = true
+    now store.waiting_host = address
+    now store.frames = []
+    now store.func = -1
+    return HostCall(
+      func: address
+      module: f.module
+      name: f.name
+      args: normalized(args, f.type.params)
+    )
+  compileFunc(mut store, address)
+  info = address.mul(call_stride, saturate)
+  entry = int((store.calls.get(info.add(call_entry, saturate)) ?: 0).max(0))
+  max_height = int((store.calls.get(info.add(call_max_height, saturate)) ?: 0).max(0))
+  // The first frame is held to the stack limit as every other is.
+  need = args.length().add(f.extra_locals, saturate).add(max_height, saturate).add(8, saturate)
+  if need > store.limits.stack_slots: return trap("call stack exhausted")
+  // The first frame's slots (args, locals and operand room) cost fuel,
+  // one per 16, as setting a call's locals does.
+  now store.fuel_debt = store.fuel_debt.add(need / 16, saturate)
+  now store.stack = firstFrame(normalized(args, f.type.params), f.local_runs, need)
+  now store.frames = []
+  now store.func = address
+  now store.pc = entry
+  now store.fp = 0
+  now store.sp = args.length().add(f.extra_locals, saturate)
+  now store.running = true
+  now store.waiting_host = -1
+  run(mut store, fuel)
+
+// Goes on with a call that ran out of fuel.
+pub fn resume(mut store: Store, fuel: int) -> Outcome:
+  now store.fuel_left = fuel
+  if not store.running or store.waiting_host >= 0: return trap("no call to resume")
+  run(mut store, fuel)
+
+// Answers a `HostCall` with its results, and goes on.
+pub fn answer(mut store: Store, results: List<int64>, fuel: int) -> Outcome:
+  // As in `invoke`: an answer that returns from a host function called
+  // straight from `invoke`, or that traps here, spends none of its fuel.
+  now store.fuel_left = fuel
+  if not store.running or store.waiting_host < 0: return trap("no host call to answer")
+  types = ((store.funcs.get(store.waiting_host)?.type)?.results) ?: []
+  if results.length() != types.length():
+    now store.running = false
+    now store.waiting_host = -1
+    return trap("the host answered with the wrong number of results")
+  now store.waiting_host = -1
+  if store.func < 0:
+    now store.running = false
+    return Returned(values: normalized(results, types))
+  pushResults(mut store, normalized(results, types))
+  run(mut store, fuel)
+
+// Puts a host function's results on the stack. The stack is taken out of
+// the store while they go on, and nothing here holds it after, so neither
+// this nor the run that follows copies it.
+fn pushResults(mut store: Store, results: List<int64>):
+  mut stack = store.stack
+  now store.stack = []
+  let sp = store.sp
+  for v in results:
+    putSlot(mut stack, sp, v)
+    now sp = sp.add(1, saturate)
+  now store.stack = stack
+  now store.sp = sp
+
+// Ends the host call in flight with a trap.
+pub fn answerTrap(mut store: Store, message: str) -> Outcome:
+  // Only a call that waits on the host can be trapped this way; anything
+  // else is left as it is.
+  if not store.running or store.waiting_host < 0:
+    return trap("no host call to answer")
+  now store.running = false
+  now store.waiting_host = -1
+  Trapped(message: message)
+
+fn putSlot(mut stack: List<int64>, at: int, v: int64):
+  if at >= 0 and at < stack.length(): now stack[at] = v elif at == stack.length(): now stack.push(v)
+
+// Makes the stack at least `need` slots long.
+fn ensure(mut stack: List<int64>, need: int):
+  while stack.length() < need:
+    now stack.push(0)
+
+fn memoryOf(store: Store, func: int) -> int:
+  (store.funcs.get(func)?.memory) ?: -1
+
+// The run loop: from the state the store holds, until the call returns,
+// traps, runs out of fuel or reaches a host function. It reads the
+// register code `compileBody` writes: every operand is a slot of the
+// frame, `fp` up, so the loop keeps no operand stack pointer.
+fn run(mut store: Store, fuel: int) -> Outcome:
+  funcs = store.funcs
+  mut stack = store.stack
+  now store.stack = []
+  mut frames = store.frames
+  now store.frames = []
+  mut globals = store.globals
+  now store.globals = []
+  mut tables = store.tables
+  now store.tables = []
+  // The memory of the running function's instance, taken out of the
+  // store while the loop runs, so a store is never a copy of it.
+  let mem_at = memoryOf(store, store.func)
+  mut memories = store.memories
+  now store.memories = []
+  let mut mem = takeMemory(mut memories, mem_at)
+  let pc = store.pc
+  // Where a host call's results go: its first argument's slot.
+  let sp = store.sp
+  let fp = store.fp
+  let func = store.func
+  // Read only, and let go while a call compiles its callee
+  // (`compileFunc`), which appends to them.
+  let code = store.code
+  let calls = store.calls
+  // Where the running function's code starts: branch targets are from
+  // it.
+  let cbase = int(
+    (calls.get(func.mul(call_stride, saturate).add(call_entry, saturate)) ?: 0).max(0)
+  )
+  // What the last call overspent comes off this one's fuel first.
+  let left = fuel.sub(store.fuel_debt, saturate)
+  // On a JS target, taking the stack and the memory out of the store
+  // copies them.
+  if copiesOnWrite():
+    now left = left.sub(stack.length().add(mem.length(), saturate) / 16, saturate)
+  // `run_fuel` is what the call starts with, for the first-operation
+  // overspend (`left == run_fuel`). The first-operation overspend
+  // exception requires
+  // positive fuel after debt; a run permits no intervening charge, and a
+  // bulk operation permits at most one unit spent. A call starting with
+  // zero fuel after debt may continue instructions in an already charged
+  // run, but cannot overspend a new run or bulk-operation charge. So on a
+  // zero balance `run_fuel` is out of reach. Nested-frame setup and
+  // branch/return value moves remain charged without deferral and may
+  // create debt.
+  run_fuel = if left > 0: left else: int.max
+  let outcome: Outcome = OutOfFuel()
+  // A value one instruction makes and the next one reads (slot -1,
+  // `acc_slot`), kept here and not on the stack, and in the store across
+  // a stop between the two.
+  let acc = store.acc
+  // A call whose fuel doesn't cover its debt runs nothing: the fuel goes
+  // to the debt, and the state stays as it was. A call starting with zero
+  // fuel after debt may continue instructions in an already charged run,
+  // but cannot overspend a new run or bulk-operation charge. Nested-frame
+  // setup and branch/return value moves remain charged without deferral
+  // and may create debt. So with exactly nothing left it goes on unless
+  // it stands at a run's `op_fuel`.
+  go = left > 0 or (left == 0 and (code.get(pc) ?: 0).bitAnd(0xffff) != op_fuel)
+  while go:
+    // The common instructions run in `runHot`; it stops at one it leaves
+    // here, which this loop runs before going back to it.
+    hot = runHot(mut stack, mut mem, code, fp, cbase, Hot(pc: pc, left: left, acc: acc))
+    now pc = hot.pc
+    now left = hot.left
+    now acc = hot.acc
+    // The first word holds the opcode. The op_bin, op_bin_imm, op_unary,
+    // op_load, op_select and op_global_get forms pack their opcode,
+    // operation and destination into the first word (`packed`); other
+    // forms use their documented layouts.
+    word = code.get(pc) ?: 0
+    op = word.bitAnd(0xffff)
+    // A branch's immediates (target, cost, keep, from, to) are at `br_at`.
+    let br_at = -1
+    // The integer binary operations that can't trap, the most common
+    // instructions, first: [op/wasm op/d, a, b or value, then the branch
+    // on the result].
+    if op >= op_bin:
+      kind = word.shiftRight(16).bitAnd(0xffff)
+      sa = code.get(pc.add(1, wrap)) ?: 0
+      x = if sa < 0: acc else: stack.get(fp.add(sa, wrap)) ?: 0
+      b = code.get(pc.add(2, wrap)) ?: 0
+      // The `_imm` forms are the odd ones.
+      y = if op.bitAnd(1) != 0: b elif b < 0: acc else: stack.get(fp.add(b, wrap)) ?: 0
+      r = binOp(kind, x, y)
+      if op < op_bin_br_if:
+        d = word.shiftRight(32).sub(1, wrap)
+        if d < 0:
+          now acc = r
+        else:
+          w = fp.add(d, wrap)
+          if w >= 0 and w < stack.length(): now stack[w] = r
+        now pc = pc.add(3, wrap)
+        continue
+      // A fused branch tests the low 32 bits of the arithmetic result; an
+      // elided i32.wrap_i64 can leave its high bits set. A branch pays
+      // for the run it goes to (compile.lsc, `foldFuel`). A run charge
+      // exceeding the remaining fuel stops the call unless the call began
+      // with positive fuel after debt and has spent none of that balance.
+      // A branch stopped that way stops at that run's `op_fuel`.
+      if op >= op_bin_jump_if_false:
+        if asI32(r) == 0:
+          target = code.get(pc.add(3, wrap)) ?: 0
+          cost = code.get(pc.add(4, wrap)) ?: -1
+          now pc = cbase.add(target, wrap)
+          if cost >= 0:
+            if left < cost and left < run_fuel:
+              now pc = pc.sub(2, wrap)
+              now outcome = OutOfFuel()
+              break
+            now left = left.sub(cost, saturate)
+          continue
+        ft = code.get(pc.add(5, wrap)) ?: -1
+        now pc = pc.add(6, wrap)
+        if ft >= 0:
+          if left < ft and left < run_fuel:
+            now outcome = OutOfFuel()
+            break
+          now left = left.sub(ft, saturate)
+          now pc = pc.add(2, wrap)
+        continue
+      if asI32(r) == 0:
+        ft = code.get(pc.add(8, wrap)) ?: -1
+        now pc = pc.add(9, wrap)
+        if ft >= 0:
+          if left < ft and left < run_fuel:
+            now outcome = OutOfFuel()
+            break
+          now left = left.sub(ft, saturate)
+          now pc = pc.add(2, wrap)
+        continue
+      // Taken: a branch that keeps no values is a jump.
+      target = code.get(pc.add(3, wrap)) ?: -1
+      if target >= 0 and (code.get(pc.add(5, wrap)) ?: 0) == 0:
+        cost = code.get(pc.add(4, wrap)) ?: -1
+        now pc = cbase.add(target, wrap)
+        if cost >= 0:
+          if left < cost and left < run_fuel:
+            now pc = pc.sub(2, wrap)
+            now outcome = OutOfFuel()
+            break
+          now left = left.sub(cost, saturate)
+        continue
+      now br_at = pc.add(3, wrap)
+    let call_to = -1
+    let call_base = 0
+    let ret_from = -1
+    let ret_count = 0
+    if op:
+      | == op_fuel:
+        // A run is paid whole before it starts. A run charge exceeding
+        // the remaining fuel stops the call unless the call began with
+        // positive fuel after debt and has spent none of that balance.
+        // The first-operation overspend exception requires positive fuel
+        // after debt; a run permits no intervening charge, and a bulk
+        // operation permits at most one unit spent. What a call
+        // overspends is debt.
+        cost = code.get(pc.add(1, wrap)) ?: 0
+        if left < cost and left < run_fuel:
+          now outcome = OutOfFuel()
+          break
+        now left = left.sub(cost, saturate)
+        now pc = pc.add(2, wrap)
+        continue
+      | == op_br_if:
+        sc = code.get(pc.add(1, wrap)) ?: 0
+        c = if sc < 0: acc else: stack.get(fp.add(sc, wrap)) ?: 0
+        if asI32(c) == 0:
+          ft = code.get(pc.add(7, wrap)) ?: -1
+          now pc = pc.add(8, wrap)
+          if ft >= 0:
+            if left < ft and left < run_fuel:
+              now outcome = OutOfFuel()
+              break
+            now left = left.sub(ft, saturate)
+            now pc = pc.add(2, wrap)
+          continue
+        now br_at = pc.add(2, wrap)
+      | == op_mov:
+        v = stack.get(fp.add(code.get(pc.add(2, wrap)) ?: 0, wrap)) ?: 0
+        w = fp.add(code.get(pc.add(1, wrap)) ?: 0, wrap)
+        if w >= 0 and w < stack.length(): now stack[w] = v
+        now pc = pc.add(3, wrap)
+        continue
+      | == op_load:
+        wop = word.shiftRight(16).bitAnd(0xffff)
+        sa = code.get(pc.add(1, wrap)) ?: 0
+        base = if sa < 0: acc else: stack.get(fp.add(sa, wrap)) ?: 0
+        ea = effective(base, code.get(pc.add(2, wrap)) ?: 0)
+        let v: int64 = 0
+        if wop == 0x28:
+          got = mem.i32Le(ea)
+          if got is int32:
+            now v = int64(got)
+          else:
+            now outcome = oob()
+            break
+        elif wop == 0x29:
+          got = mem.i64Le(ea)
+          if got is int64:
+            now v = got
+          else:
+            now outcome = oob()
+            break
+        else:
+          got = loadValue(mem, wop, ea)
+          if got is Trapped:
+            now outcome = got
+            break
+          now v = got
+        d = word.shiftRight(32).sub(1, wrap)
+        if d < 0:
+          now acc = v
+        else:
+          w = fp.add(d, wrap)
+          if w >= 0 and w < stack.length(): now stack[w] = v
+        now pc = pc.add(3, wrap)
+        continue
+      | == op_store:
+        wop = word.shiftRight(16).bitAnd(0xffff)
+        sa = code.get(pc.add(1, wrap)) ?: 0
+        base = if sa < 0: acc else: stack.get(fp.add(sa, wrap)) ?: 0
+        sv = code.get(pc.add(2, wrap)) ?: 0
+        v = if sv < 0: acc else: stack.get(fp.add(sv, wrap)) ?: 0
+        ea = effective(base, code.get(pc.add(3, wrap)) ?: 0)
+        // On a JS target a write copies the whole memory (cost.js.lsc),
+        // paid before it runs, as the generic path pays.
+        if copiesOnWrite():
+          copy = mem.length() / 16
+          if copy > left and left < run_fuel.sub(1, saturate):
+            now outcome = OutOfFuel()
+            break
+          now left = left.sub(copy, saturate)
+        let ok = false
+        if wop == 0x36:
+          now ok = now mem.setU32Le(ea, v.to(uint32, wrap))
+        elif wop == 0x37:
+          now ok = now mem.setU64Le(ea, v.to(uint64, wrap))
+        else:
+          now ok = (storeValue(mut mem, wop, ea, v)) is null
+        if not ok:
+          now outcome = oob()
+          break
+        now pc = pc.add(4, wrap)
+        continue
+      | == op_const:
+        w = fp.add(code.get(pc.add(1, wrap)) ?: 0, wrap)
+        if w >= 0 and w < stack.length(): now stack[w] = code.get(pc.add(2, wrap)) ?: 0
+        now pc = pc.add(3, wrap)
+        continue
+      | == op_br: now br_at = pc.add(1, wrap)
+      | == op_br_table:
+        si = code.get(pc.add(1, wrap)) ?: 0
+        index = asU32(if si < 0: acc else: stack.get(fp.add(si, wrap)) ?: 0)
+        targets = int((code.get(pc.add(2, wrap)) ?: 0).max(0).min(2147483647))
+        pick = if int(index) < targets: int(index) else: targets
+        now br_at = pc.add(3, wrap).add(pick.mul(5, saturate), saturate)
+      | == op_jump_if_false:
+        sc = code.get(pc.add(1, wrap)) ?: 0
+        c = if sc < 0: acc else: stack.get(fp.add(sc, wrap)) ?: 0
+        if asI32(c) == 0:
+          target = code.get(pc.add(2, wrap)) ?: 0
+          cost = code.get(pc.add(3, wrap)) ?: -1
+          now pc = cbase.add(target, wrap)
+          if cost >= 0:
+            if left < cost and left < run_fuel:
+              now pc = pc.sub(2, wrap)
+              now outcome = OutOfFuel()
+              break
+            now left = left.sub(cost, saturate)
+          continue
+        ft = code.get(pc.add(4, wrap)) ?: -1
+        now pc = pc.add(5, wrap)
+        if ft >= 0:
+          if left < ft and left < run_fuel:
+            now outcome = OutOfFuel()
+            break
+          now left = left.sub(ft, saturate)
+          now pc = pc.add(2, wrap)
+        continue
+      | == op_jump:
+        target = code.get(pc.add(1, wrap)) ?: 0
+        cost = code.get(pc.add(2, wrap)) ?: -1
+        now pc = cbase.add(target, wrap)
+        if cost >= 0:
+          if left < cost and left < run_fuel:
+            now pc = pc.sub(2, wrap)
+            now outcome = OutOfFuel()
+            break
+          now left = left.sub(cost, saturate)
+        continue
+      | == op_call:
+        now call_to = int((code.get(pc.add(1, wrap)) ?: -1).max(-1).min(2147483647))
+        now call_base = int((code.get(pc.add(2, wrap)) ?: 0).max(0).min(2147483647))
+        now pc = pc.add(3, wrap)
+      | == op_return:
+        now ret_from = int((code.get(pc.add(1, wrap)) ?: 0).max(0).min(2147483647))
+        now ret_count = int((code.get(pc.add(2, wrap)) ?: 0).max(0).min(2147483647))
+      | == op_select:
+        sa = code.get(pc.add(1, wrap)) ?: 0
+        a = if sa < 0: acc else: stack.get(fp.add(sa, wrap)) ?: 0
+        sb = code.get(pc.add(2, wrap)) ?: 0
+        b = if sb < 0: acc else: stack.get(fp.add(sb, wrap)) ?: 0
+        sc = code.get(pc.add(3, wrap)) ?: 0
+        c = if sc < 0: acc else: stack.get(fp.add(sc, wrap)) ?: 0
+        v = if asI32(c) != 0: a else: b
+        d = word.shiftRight(32).sub(1, wrap)
+        if d < 0:
+          now acc = v
+        else:
+          w = fp.add(d, wrap)
+          if w >= 0 and w < stack.length(): now stack[w] = v
+        now pc = pc.add(4, wrap)
+        continue
+      | == op_global_get:
+        g = int((code.get(pc.add(1, wrap)) ?: -1).max(-1).min(2147483647))
+        v = (globals.get(g)?.value) ?: 0
+        d = word.shiftRight(32).sub(1, wrap)
+        if d < 0:
+          now acc = v
+        else:
+          w = fp.add(d, wrap)
+          if w >= 0 and w < stack.length(): now stack[w] = v
+        now pc = pc.add(2, wrap)
+        continue
+      | == op_global_set:
+        sv = code.get(pc.add(1, wrap)) ?: 0
+        v = if sv < 0: acc else: stack.get(fp.add(sv, wrap)) ?: 0
+        g = int((code.get(pc.add(2, wrap)) ?: -1).max(-1).min(2147483647))
+        if g >= 0 and g < globals.length(): now globals[g] = GlobalInst(...globals[g], value: v)
+        now pc = pc.add(3, wrap)
+        continue
+      | == op_unary:
+        wop = word.shiftRight(16).bitAnd(0xffff)
+        sx = code.get(pc.add(1, wrap)) ?: 0
+        x = if sx < 0: acc else: stack.get(fp.add(sx, wrap)) ?: 0
+        v = intUnary(wop, x)
+        d = word.shiftRight(32).sub(1, wrap)
+        if d < 0:
+          now acc = v
+        else:
+          w = fp.add(d, wrap)
+          if w >= 0 and w < stack.length(): now stack[w] = v
+        now pc = pc.add(2, wrap)
+        continue
+      | == op_call_indirect:
+        table = tables.get(int((code.get(pc.add(1, wrap)) ?: -1).max(-1).min(2147483647)))
+        type_index = int((code.get(pc.add(2, wrap)) ?: 0).max(-1).min(2147483647))
+        base = int((code.get(pc.add(3, wrap)) ?: 0).max(0).min(2147483647))
+        at = int((code.get(pc.add(4, wrap)) ?: 0).max(0).min(2147483647))
+        index = int(asU32(stack.get(fp.add(at, wrap)) ?: 0))
+        now pc = pc.add(5, wrap)
+        if table is TableInst:
+          refs = table.refs
+          target = refs.get(index) ?: int64.min + 1
+          if target == int64.min + 1:
+            now outcome = trap("undefined element")
+            break
+          if target == null_ref:
+            now outcome = trap("uninitialized element")
+            break
+          // Type ids, interned when each module was linked: one int compare
+          // whatever the types' sizes.
+          want = (
+            (store.instances.get((funcs.get(func)?.instance) ?: -1)?.type_ids?.get(type_index))
+            ?: -2
+          )
+          have = (funcs.get(int(target.max(-1).min(2147483647)))?.type_id) ?: -3
+          if want != have:
+            now outcome = trap("indirect call type mismatch")
+            break
+          now call_to = int(target.max(0).min(2147483647))
+          now call_base = base
+        else:
+          now outcome = trap("undefined element")
+          break
+      // A binary operation's branch, taken: `br_at` is set.
+      | == op_bin_br_if:
+        pass
+      | == op_bin_imm_br_if: pass
+      | else:
+        // The generic path: [op, top, immediates...], the operands on the
+        // stack below slot `top`, as `step` reads them.
+        if op == 0x00:
+          now outcome = trap("unreachable")
+          break
+        now sp = fp.add(code.get(pc.add(1, wrap)) ?: 0, wrap)
+        a = code.get(pc.add(2, wrap)) ?: 0
+        // A bulk operation and memory.grow cost fuel for the bytes or
+        // elements they touch, one per 16, charged after they ran, so fuel
+        // bounds the work.
+        // The operations whose last operand is a size: memory.init, copy and
+        // fill, table.init, copy, grow and fill, and memory.grow.
+        bulk = (
+          op == 0x40
+          or op == prefix_fc + 8
+          or op == prefix_fc + 10
+          or op == prefix_fc + 11
+          or op == prefix_fc + 12
+          or op == prefix_fc + 14
+          or op == prefix_fc + 15
+          or op == prefix_fc + 17
+        )
+        n = if bulk: int(asU32(stack.get(sp.sub(1, saturate)) ?: 0)) else: 0
+        // What it may cost is checked before it runs (and what it did is
+        // charged after): when what is left can't cover it, it runs only
+        // if the call started at it (or has spent at most 1 since) with fuel
+        // after its debt;
+        // otherwise the call stops here and the next one starts with it,
+        // so an operation dearer than all of a call's fuel runs once and
+        // leaves the rest as debt.
+        // At most what the operation can touch: a range past its memory or
+        // table traps at once, and a grow past the store's budget fails.
+        pages_left = store.limits.memory_pages.sub(store.memory_pages_used, saturate).max(0)
+        elements_left = store.limits.table_elements.sub(store.table_elements_used, saturate).max(0)
+        most = if:
+          | op == 0x40: n.min(pages_left).mul(65536, saturate)
+          | op == prefix_fc + 15: n.min(elements_left)
+          | op == prefix_fc + 8 or op == prefix_fc + 10 or op == prefix_fc + 11: n.min(mem.length())
+          | else: n.min(store.limits.table_elements)
+        // On a JS target a write also copies what it changes (cost.js.lsc).
+        copy = if copiesOnWrite():
+          copyCost(op, mem.length(), tables, store, a, code.get(pc.add(3, saturate)) ?: -1)
+        else:
+          0
+        if (
+          (bulk or copy > 0)
+          and (most / 16).add(copy, saturate) > left
+          and left < run_fuel.sub(1, saturate)
+        ):
+          now outcome = OutOfFuel()
+          break
+        before = mem.length()
+        r = step(
+          mut stack
+          mut mem
+          mut tables
+          mut store
+          memories
+          op
+          a
+          code
+          pc.add(1, wrap)
+          sp
+          mem_at
+        )
+        if r is Trapped:
+          now outcome = r
+          break
+        (npc, nsp) = r
+        if bulk:
+          // What it did: the bytes memory.grow added, nothing for a failed
+          // table.grow, n otherwise.
+          let size = n
+          if op == 0x40: now size = mem.length().sub(before, saturate)
+          if op == prefix_fc + 15 and asI32(stack.get(nsp.sub(1, saturate)) ?: 0) == -1:
+            now size = 0
+          now left = left.sub(size / 16, saturate)
+        now left = left.sub(copy, saturate)
+        now pc = npc
+        // A bulk operation that overspends the call's fuel ends the call;
+        // a zero balance can finish the already-paid remainder of its run.
+        if (bulk or copy > 0) and left < 0:
+          now outcome = OutOfFuel()
+          break
+        continue
+    if br_at >= 0:
+      // (target, cost, keep, from, to).
+      target = code.get(br_at) ?: -1
+      keep = int((code.get(br_at.add(2, wrap)) ?: 0).max(0).min(2147483647))
+      from = int((code.get(br_at.add(3, wrap)) ?: 0).max(0).min(2147483647))
+      if target >= 0:
+        if keep > 0:
+          // Moving the kept values costs fuel, one per 16.
+          now left = left.sub(keep / 16, saturate)
+          to = int((code.get(br_at.add(4, wrap)) ?: 0).max(0).min(2147483647))
+          if from != to: moveSlots(mut stack, fp.add(from, wrap), fp.add(to, wrap), keep)
+        // The run it goes to is paid here (compile.lsc, `foldFuel`). A
+        // run charge exceeding the remaining fuel stops the call unless
+        // the call began with positive fuel after debt and has spent none
+        // of that balance. A branch stopped that way stops at that run's
+        // `op_fuel`, the kept values already moved.
+        cost = code.get(br_at.add(1, wrap)) ?: -1
+        now pc = cbase.add(target, wrap)
+        if cost >= 0:
+          if left < cost and left < run_fuel:
+            now pc = pc.sub(2, wrap)
+            now outcome = OutOfFuel()
+            break
+          now left = left.sub(cost, saturate)
+        continue
+      // A branch out of the body returns its values.
+      now ret_from = from
+      now ret_count = keep
+    if ret_from >= 0:
+      // Moving the results costs fuel, one per 16.
+      now left = left.sub(ret_count / 16, saturate)
+      if ret_from != 0: moveSlots(mut stack, fp.add(ret_from, wrap), fp, ret_count)
+      last = frames.length() - 1
+      if last < 0 or last >= frames.length():
+        values = stack.slice(0, ret_count) ?: []
+        now outcome = Returned(values: values)
+        now store.running = false
+        now pc = -1
+        break
+      back = frames[last]
+      _ = now frames.pop()
+      info = back.func.mul(call_stride, saturate)
+      new_mem = int((calls.get(info.add(call_memory, saturate)) ?: -1).max(-1))
+      if new_mem != mem_at:
+        putMemory(mut memories, mem_at, mem)
+        now mem = takeMemory(mut memories, new_mem)
+        if copiesOnWrite(): now left = left.sub(mem.length() / 8, saturate)
+        now mem_at = new_mem
+      now func = back.func
+      now pc = back.pc
+      now fp = back.fp
+      now cbase = int((calls.get(info.add(call_entry, saturate)) ?: 0).max(0))
+      continue
+    if call_to >= 0:
+      callee = call_to
+      // What the call needs, as ints: no `FuncInst` is copied.
+      info = callee.mul(call_stride, saturate)
+      if info >= calls.length():
+        now outcome = trap("unknown function")
+        break
+      let entry = calls.get(info.add(call_entry, saturate)) ?: -1
+      if entry == not_compiled:
+        // The callee's first call compiles it. The loop's own hold on the
+        // code and the call table goes first, so the compile appends to
+        // the store's without copying them.
+        now code = []
+        now calls = []
+        compileFunc(mut store, callee)
+        now code = store.code
+        now calls = store.calls
+        now entry = calls.get(info.add(call_entry, saturate)) ?: -1
+      params = int((calls.get(info.add(call_params, saturate)) ?: 0).max(0))
+      extra_locals = int((calls.get(info.add(call_extra_locals, saturate)) ?: 0).max(0))
+      // The callee's frame starts at its first argument; the return
+      // address, `pc`, is after the call's immediates.
+      new_fp = fp.add(call_base, saturate)
+      max_height = int((calls.get(info.add(call_max_height, saturate)) ?: 0).max(0))
+      frame = params.add(extra_locals, saturate).add(max_height, saturate)
+      need = new_fp.add(frame, saturate).add(8, saturate)
+      // The frames in flight are the suspended callers and the running
+      // one, so a call makes one more than frames.length() + 1.
+      if (
+        frames.length().add(2, saturate) > store.limits.call_depth
+        or need > store.limits.stack_slots
+      ):
+        now outcome = trap("call stack exhausted")
+        break
+      if entry < 0:
+        // A host function: only here is its `FuncInst` read, for names.
+        f = (
+          funcs.get(callee)
+          ?: FuncInst(type: FuncType(params: [], results: []), instance: -1, host: true)
+        )
+        args = stack.slice(new_fp.max(0), new_fp.add(params, saturate).max(0)) ?: []
+        // The answer's results go where the args were.
+        now sp = new_fp
+        now store.waiting_host = callee
+        now outcome = HostCall(func: callee, module: f.module, name: f.name, args: args)
+        break
+      now frames.push(CallFrame(func: func, pc: pc, fp: fp))
+      now fp = new_fp
+      ensure(mut stack, need)
+      let z = fp.add(params, saturate)
+      if (calls.get(info.add(call_zero_locals, saturate)) ?: 1) == 1:
+        top = z.add(extra_locals, saturate)
+        while z < top:
+          if z >= 0 and z < stack.length(): now stack[z] = 0
+          now z = z.add(1, saturate)
+      else:
+        // Some local is a reference, which starts null.
+        runs = (funcs.get(callee)?.local_runs) ?: []
+        for run in runs:
+          v = localDefault(run.type)
+          let k = 0
+          while k < run.count:
+            if z >= 0 and z < stack.length(): now stack[z] = v
+            now z = z.add(1, saturate)
+            now k = k + 1
+      // Setting the locals costs fuel too, one per 16.
+      // The callee's operand room is reserved with them, and costs the same.
+      now left = left.sub(extra_locals.add(max_height, saturate) / 16, saturate)
+      new_mem = int((calls.get(info.add(call_memory, saturate)) ?: -1).max(-1))
+      if new_mem != mem_at:
+        putMemory(mut memories, mem_at, mem)
+        now mem = takeMemory(mut memories, new_mem)
+        if copiesOnWrite(): now left = left.sub(mem.length() / 8, saturate)
+        now mem_at = new_mem
+      now func = callee
+      now cbase = int(entry.max(0))
+      now pc = cbase
+  if outcome is Trapped: now store.running = false
+  now store.fuel_debt = if left < 0: left.mul(-1, saturate) else: 0
+  now store.fuel_left = if left > 0: left else: 0
+  now store.acc = acc
+  putMemory(mut memories, mem_at, mem)
+  now store.memories = memories
+  now store.globals = globals
+  now store.tables = tables
+  now store.stack = stack
+  now store.frames = frames
+  now store.pc = pc
+  now store.sp = sp
+  now store.fp = fp
+  now store.func = func
+  outcome
+
+// A non-trapping integer binary operation (`isPureBinary`) on two slots,
+// the most common first.
+fn binOp(kind: int64, x: int64, y: int64) -> int64:
+  if kind:
+    | == 0x7c: x.add(y, wrap)
+    | == 0x6a: fromI32(asI32(x).add(asI32(y), wrap))
+    | == 0x85: x.bitXor(y)
+    | == 0x53: fromBool(x < y)
+    | == 0x48: fromBool(asI32(x) < asI32(y))
+    | == 0x83: x.bitAnd(y)
+    | == 0x51: fromBool(x == y)
+    | == 0x46: fromBool(asI32(x) == asI32(y))
+    | == 0x52: fromBool(x != y)
+    | == 0x47: fromBool(asI32(x) != asI32(y))
+    | == 0x6b: fromI32(asI32(x).sub(asI32(y), wrap))
+    | == 0x7d: x.sub(y, wrap)
+    | == 0x49: fromBool(asU32(x) < asU32(y))
+    | == 0x54: fromBool(asU64(x) < asU64(y))
+    | == 0x87: x.shiftRight(y.bitAnd(63))
+    | == 0x88: asU64(x).shiftRight(asU64(y).bitAnd(63)).to(int64, wrap)
+    | == 0x86: x.shiftLeft(y.bitAnd(63), wrap)
+    | == 0x71: fromI32(asI32(x).bitAnd(asI32(y)))
+    | == 0x72: fromI32(asI32(x).bitOr(asI32(y)))
+    | == 0x84: x.bitOr(y)
+    | == 0x74: fromI32(asI32(x).shiftLeft(int32(asI32(y).bitAnd(31)), wrap))
+    | == 0x75: fromI32(asI32(x).shiftRight(int32(asI32(y).bitAnd(31))))
+    | == 0x76: fromU32(asU32(x).shiftRight(uint32(asU32(y).bitAnd(31))))
+    | == 0x73: fromI32(asI32(x).bitXor(asI32(y)))
+    | == 0x6c: fromI32(asI32(x).mul(asI32(y), wrap))
+    | == 0x7e: x.mul(y, wrap)
+    | == 0x4a: fromBool(asI32(x) > asI32(y))
+    | == 0x55: fromBool(x > y)
+    | == 0x4c: fromBool(asI32(x) <= asI32(y))
+    | == 0x57: fromBool(x <= y)
+    | == 0x4e: fromBool(asI32(x) >= asI32(y))
+    | == 0x59: fromBool(x >= y)
+    | else: pureBinary(kind, x, y)
+
+// Where the inner loop stopped: the instruction it left for `run`, and
+// the fuel and `acc` then.
+struct Hot:
+  pc: int
+  left: int
+  acc: int64
+
+// The inner loop: runs the common instructions of one function's frame
+// (the integer binary operations and the branches fused with them, moves,
+// constants, `i32.load` and `i64.load`, natively `i32.store` and
+// `i64.store`, select, `op_fuel`, and the branches inside the function
+// that keep no values) until it reaches one it leaves to `run`: the
+// integer unary operations (`op_unary`), `global.get` and `global.set`,
+// every other load and store (and every store on a JS target), a call,
+// `call_indirect`, a return or a branch out of the function, the generic
+// path, a branch that keeps values, a run it can't pay for whole, or a
+// load or store that would trap. It stops before that instruction has
+// done anything, so `run` runs it whole. A small function, so the
+// compiler keeps its state in registers, where `run`'s, a large one,
+// lives in its frame.
+fn runHot(
+  mut stack: List<int64>
+  mut mem: Bytes
+  code: List<int64>
+  fp: int
+  cbase: int
+  start: Hot
+) -> Hot:
+  let pc = start.pc
+  let left = start.left
+  let acc = start.acc
+  while true:
+    word = code.get(pc) ?: 0
+    op = word.bitAnd(0xffff)
+    if op >= op_bin:
+      kind = word.shiftRight(16).bitAnd(0xffff)
+      sa = code.get(pc.add(1, wrap)) ?: 0
+      x = if sa < 0: acc else: stack.get(fp.add(sa, wrap)) ?: 0
+      b = code.get(pc.add(2, wrap)) ?: 0
+      y = if op.bitAnd(1) != 0: b elif b < 0: acc else: stack.get(fp.add(b, wrap)) ?: 0
+      r = if kind:
+        | == 0x7c: x.add(y, wrap)
+        | == 0x6a: fromI32(asI32(x).add(asI32(y), wrap))
+        | == 0x85: x.bitXor(y)
+        | == 0x53: fromBool(x < y)
+        | == 0x48: fromBool(asI32(x) < asI32(y))
+        | == 0x83: x.bitAnd(y)
+        | == 0x51: fromBool(x == y)
+        | == 0x46: fromBool(asI32(x) == asI32(y))
+        | == 0x52: fromBool(x != y)
+        | == 0x47: fromBool(asI32(x) != asI32(y))
+        | == 0x6b: fromI32(asI32(x).sub(asI32(y), wrap))
+        | == 0x7d: x.sub(y, wrap)
+        | == 0x49: fromBool(asU32(x) < asU32(y))
+        | == 0x54: fromBool(asU64(x) < asU64(y))
+        | == 0x87: x.shiftRight(y.bitAnd(63))
+        | == 0x88: asU64(x).shiftRight(asU64(y).bitAnd(63)).to(int64, wrap)
+        | == 0x86: x.shiftLeft(y.bitAnd(63), wrap)
+        | == 0x71: fromI32(asI32(x).bitAnd(asI32(y)))
+        | else: binOp(kind, x, y)
+      if op < op_bin_br_if:
+        d = word.shiftRight(32).sub(1, wrap)
+        if d < 0:
+          now acc = r
+        else:
+          w = fp.add(d, wrap)
+          if w >= 0 and w < stack.length(): now stack[w] = r
+        now pc = pc.add(3, wrap)
+        continue
+      // A branch on the result: [.., target, cost, ft] for
+      // jump-if-false, [.., target, cost, keep, from, to, ft] for br_if.
+      // A fused branch tests the low 32 bits of the arithmetic result; an
+      // elided i32.wrap_i64 can leave its high bits set.
+      jumps = if op >= op_bin_jump_if_false: asI32(r) == 0 else: asI32(r) != 0
+      if jumps:
+        target = code.get(pc.add(3, wrap)) ?: -1
+        cost = code.get(pc.add(4, wrap)) ?: -1
+        keeps = if op >= op_bin_jump_if_false: 0 else: code.get(pc.add(5, wrap)) ?: 0
+        if target < 0 or keeps != 0 or left < cost: break
+        now left = left.sub(cost.max(0), saturate)
+        now pc = cbase.add(target, wrap)
+        continue
+      ft_at = if op >= op_bin_jump_if_false: pc.add(5, wrap) else: pc.add(8, wrap)
+      ft = code.get(ft_at) ?: -1
+      if left < ft: break
+      now left = left.sub(ft.max(0), saturate)
+      now pc = ft_at.add(if ft >= 0: 3 else: 1, wrap)
+      continue
+    if op:
+      | == op_mov:
+        v = stack.get(fp.add(code.get(pc.add(2, wrap)) ?: 0, wrap)) ?: 0
+        w = fp.add(code.get(pc.add(1, wrap)) ?: 0, wrap)
+        if w >= 0 and w < stack.length(): now stack[w] = v
+        now pc = pc.add(3, wrap)
+      | == op_const:
+        w = fp.add(code.get(pc.add(1, wrap)) ?: 0, wrap)
+        if w >= 0 and w < stack.length(): now stack[w] = code.get(pc.add(2, wrap)) ?: 0
+        now pc = pc.add(3, wrap)
+      | == op_fuel:
+        cost = code.get(pc.add(1, wrap)) ?: 0
+        if left < cost: break
+        now left = left.sub(cost, saturate)
+        now pc = pc.add(2, wrap)
+      | == op_br_if:
+        sc = code.get(pc.add(1, wrap)) ?: 0
+        c = if sc < 0: acc else: stack.get(fp.add(sc, wrap)) ?: 0
+        if asI32(c) == 0:
+          ft = code.get(pc.add(7, wrap)) ?: -1
+          if left < ft: break
+          now left = left.sub(ft.max(0), saturate)
+          now pc = pc.add(if ft >= 0: 10 else: 8, wrap)
+        else:
+          target = code.get(pc.add(2, wrap)) ?: -1
+          cost = code.get(pc.add(3, wrap)) ?: -1
+          keep = code.get(pc.add(4, wrap)) ?: 0
+          if target < 0 or keep != 0 or left < cost: break
+          now left = left.sub(cost.max(0), saturate)
+          now pc = cbase.add(target, wrap)
+      | == op_load:
+        wop = word.shiftRight(16).bitAnd(0xffff)
+        if wop != 0x28 and wop != 0x29: break
+        sa = code.get(pc.add(1, wrap)) ?: 0
+        base = if sa < 0: acc else: stack.get(fp.add(sa, wrap)) ?: 0
+        ea = effective(base, code.get(pc.add(2, wrap)) ?: 0)
+        let v: int64 = 0
+        if wop == 0x28:
+          got = mem.i32Le(ea)
+          if not (got is int32): break
+          now v = int64(got)
+        else:
+          got = mem.i64Le(ea)
+          if not (got is int64): break
+          now v = got
+        d = word.shiftRight(32).sub(1, wrap)
+        if d < 0:
+          now acc = v
+        else:
+          w = fp.add(d, wrap)
+          if w >= 0 and w < stack.length(): now stack[w] = v
+        now pc = pc.add(3, wrap)
+      | == op_store:
+        wop = word.shiftRight(16).bitAnd(0xffff)
+        // On a JS target `run` charges what a write copies.
+        if copiesOnWrite() or (wop != 0x36 and wop != 0x37):
+          break
+        sa = code.get(pc.add(1, wrap)) ?: 0
+        base = if sa < 0: acc else: stack.get(fp.add(sa, wrap)) ?: 0
+        sv = code.get(pc.add(2, wrap)) ?: 0
+        v = if sv < 0: acc else: stack.get(fp.add(sv, wrap)) ?: 0
+        ea = effective(base, code.get(pc.add(3, wrap)) ?: 0)
+        // A store that doesn't fit changes nothing: `run` runs it again
+        // and traps.
+        let ok = false
+        if wop == 0x36:
+          now ok = now mem.setU32Le(ea, v.to(uint32, wrap))
+        else:
+          now ok = now mem.setU64Le(ea, v.to(uint64, wrap))
+        if not ok: break
+        now pc = pc.add(4, wrap)
+      | == op_br:
+        target = code.get(pc.add(1, wrap)) ?: -1
+        cost = code.get(pc.add(2, wrap)) ?: -1
+        keep = code.get(pc.add(3, wrap)) ?: 0
+        if target < 0 or keep != 0 or left < cost: break
+        now left = left.sub(cost.max(0), saturate)
+        now pc = cbase.add(target, wrap)
+      | == op_br_table:
+        si = code.get(pc.add(1, wrap)) ?: 0
+        index = asU32(if si < 0: acc else: stack.get(fp.add(si, wrap)) ?: 0)
+        targets = int((code.get(pc.add(2, wrap)) ?: 0).max(0).min(2147483647))
+        pick = if int(index) < targets: int(index) else: targets
+        at = pc.add(3, wrap).add(pick.mul(5, saturate), saturate)
+        target = code.get(at) ?: -1
+        cost = code.get(at.add(1, wrap)) ?: -1
+        keep = code.get(at.add(2, wrap)) ?: 0
+        if target < 0 or keep != 0 or left < cost: break
+        now left = left.sub(cost.max(0), saturate)
+        now pc = cbase.add(target, wrap)
+      | == op_jump_if_false:
+        sc = code.get(pc.add(1, wrap)) ?: 0
+        c = if sc < 0: acc else: stack.get(fp.add(sc, wrap)) ?: 0
+        if asI32(c) == 0:
+          target = code.get(pc.add(2, wrap)) ?: 0
+          cost = code.get(pc.add(3, wrap)) ?: -1
+          if left < cost: break
+          now left = left.sub(cost.max(0), saturate)
+          now pc = cbase.add(target, wrap)
+        else:
+          ft = code.get(pc.add(4, wrap)) ?: -1
+          if left < ft: break
+          now left = left.sub(ft.max(0), saturate)
+          now pc = pc.add(if ft >= 0: 7 else: 5, wrap)
+      | == op_jump:
+        target = code.get(pc.add(1, wrap)) ?: 0
+        cost = code.get(pc.add(2, wrap)) ?: -1
+        if left < cost: break
+        now left = left.sub(cost.max(0), saturate)
+        now pc = cbase.add(target, wrap)
+      | == op_select:
+        sa = code.get(pc.add(1, wrap)) ?: 0
+        a = if sa < 0: acc else: stack.get(fp.add(sa, wrap)) ?: 0
+        sb = code.get(pc.add(2, wrap)) ?: 0
+        b = if sb < 0: acc else: stack.get(fp.add(sb, wrap)) ?: 0
+        sc = code.get(pc.add(3, wrap)) ?: 0
+        c = if sc < 0: acc else: stack.get(fp.add(sc, wrap)) ?: 0
+        v = if asI32(c) != 0: a else: b
+        d = word.shiftRight(32).sub(1, wrap)
+        if d < 0:
+          now acc = v
+        else:
+          w = fp.add(d, wrap)
+          if w >= 0 and w < stack.length(): now stack[w] = v
+        now pc = pc.add(4, wrap)
+      | else: break
+  Hot(pc: pc, left: left, acc: acc)
+
+// Moves `count` slots from `from` to `to`, lowest first: a branch's kept
+// values and a return's results move down the stack.
+fn moveSlots(mut stack: List<int64>, from: int, to: int, count: int):
+  let i = 0
+  while i < count:
+    v = stack.get(from.add(i, saturate)) ?: 0
+    at = to.add(i, saturate)
+    if at >= 0 and at < stack.length(): now stack[at] = v
+    now i = i + 1
+
+// Drops the call in flight, as after `OutOfFuel` or a `HostCall` the
+// embedder won't answer, so the store can take another.
+pub fn cancel(mut store: Store):
+  // The stack goes with the call; `fuel_debt` stays, so the next call
+  // pays what this one overspent. With no call in flight it only frees the
+  // stack.
+  now store.running = false
+  now store.waiting_host = -1
+  now store.frames = []
+  now store.stack = []
+
+// A local's value before anything sets it: 0, or null for a reference.
+fn localDefault(t: int) -> int64:
+  if t == funcref_type or t == externref_type: null_ref else: 0
+
+// The first frame's slots: the args, then each local at its default, with
+// room for `need` slots in all. Built here, so nothing else holds the list
+// when the run changes it.
+fn firstFrame(args: List<int64>, runs: List<LocalRun>, need: int) -> List<int64>:
+  mut stack: List<int64> = []
+  for v in args:
+    now stack.push(v)
+  for run in runs:
+    v = localDefault(run.type)
+    let k = 0
+    while k < run.count:
+      now stack.push(v)
+      now k = k + 1
+  ensure(mut stack, need)
+  stack
+
+// A function's local declarations without the empty ones, and with
+// neighbours of one type joined, so setting the locals at a call takes at
+// most one step per local: a module can't make each call walk a long list
+// of zero-count declarations for no fuel.
+fn compactRuns(runs: List<LocalRun>) -> List<LocalRun>:
+  // Most functions' runs are compact already: they are kept as they are,
+  // with no new list.
+  let compact = true
+  let last_type = -1
+  for run in runs:
+    if run.count <= 0 or run.type == last_type: now compact = false
+    now last_type = run.type
+  if compact: return runs
+  mut out: List<LocalRun> = []
+  for run in runs:
+    if run.count > 0:
+      last = out.length() - 1
+      prev = out.get(last)
+      if prev is LocalRun and prev.type == run.type and last >= 0 and last < out.length():
+        now out[last] = LocalRun(count: prev.count.add(run.count, saturate), type: run.type)
+      else:
+        now out.push(run)
+  out
+
+// Slots as the run loop keeps them, whatever the embedder handed in: an
+// i32 sign-extended from its low 32 bits, an f32's bits zero-extended,
+// and the rest as given.
+fn normalized(values: List<int64>, types: List<int>) -> List<int64>:
+  mut out: List<int64> = []
+  let i = 0
+  for v in values:
+    t = types.get(i) ?: 0
+    if t == i32_type:
+      now out.push(int64(v.to(int32, wrap)))
+    elif t == f32_type:
+      now out.push(v.bitAnd(0xffffffff))
+    else:
+      now out.push(v)
+    now i = i + 1
+  out
+
+// What an operation copies on a JS target, in fuel (one per 16 bytes or
+// list slots): a memory write the whole memory, a table operation the
+// whole table (binding its list copies it), a segment drop the segment
+// list; 0 for the rest.
+fn copyCost(
+  op: int64
+  memory_bytes: int
+  tables: List<TableInst>
+  store: Store
+  a: int64
+  b: int64
+) -> int:
+  table = int(a.max(-1).min(2147483647))
+  if (op == 0x40 or op == prefix_fc + 8 or op == prefix_fc + 10 or op == prefix_fc + 11):
+    return memory_bytes / 16
+  if (
+    op == 0x25
+    or op == 0x26
+    or op == prefix_fc + 12
+    or op == prefix_fc + 15
+    or op == prefix_fc + 17
+  ):
+    return tableSize(tables, table) / 16
+  // table.copy reads its source too: [op, top, destination, source].
+  if op == prefix_fc + 14:
+    return (
+      tableSize(tables, table).add(tableSize(tables, int(b.max(-1).min(2147483647))), saturate)
+      / 16
+    )
+  if op == prefix_fc + 9: return store.datas.length() / 16
+  if op == prefix_fc + 13: return store.elems.length() / 16
+  0
+
+// Each key's id in the store already, or -1. The store's map is read here
+// and let go when this returns, so interning a new type afterwards changes
+// the one map in place instead of copying it.
+fn existingIds(store: Store, keys: List<str>) -> List<int>:
+  known = store.type_keys
+  keys.map(k => known.get(k) ?: -1)

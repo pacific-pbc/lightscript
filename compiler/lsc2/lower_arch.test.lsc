@@ -1,0 +1,213 @@
+// Instruction-shape tests of lower_arch.lsc's `arch` operations on lsc2's
+// own arm64 encodings: the Rust lsc's shapes came from LLVM's atomic
+// loads and inline assembly, and these hold lsc2's to them. Each builds
+// the ops lower_arch.lsc makes into a function, encodes it for bare metal
+// with the register allocator and without it, and reads the words:
+//
+// 1. `arch.cpu.index()`'s load of the core's block's `cpu_index` stays one
+//    8-byte `ldr`, as the Rust lsc's atomic load was, never split or
+//    narrowed;
+// 2. each `arch.mmio` width is one access of that width;
+// 3. a sysreg write ends in `isb` where the Rust lsc put one
+//    (`isb_after_write`), and every register
+//    `arch.sysreg` writes encodes, where the target refuses a write by
+//    the encoding of any other (target_arm64.lsc, `writableEncoding`).
+//
+// The `[irq]` prologue's bound check is read from a real build's image,
+// in tests/lsc2_freestanding.rs. `lsc test compiler/lsc2` runs these
+// (tests/compiler_lsc2_unit.rs).
+
+import arm64
+import codegen
+
+// A check of these tests that failed.
+error struct ShapeCheck:
+  message: str
+
+fn shapeSame(what: str, actual: str, expected: str) -> null | ShapeCheck:
+  if actual == expected: return null
+  ShapeCheck(message: f'${what}: expected ${expected}, got ${actual}')
+
+// Function 0 of `ops` as bare metal's code, with the stub's
+// `lscbare_console_write` as function 1, which `writeAll` needs.
+fn shapeCode(ops: List<codegen.Op>) -> codegen.Code:
+  codegen.Code(
+    ops: ops
+    labels: 0
+    funcs: 2
+    main: 0
+    status: false
+    strings: []
+    data: []
+    tls: []
+    write_failed: -1
+    entries: false
+    sites: []
+    bare: true
+    stub_functions: ["lscbare_console_write"]
+    stub_from: 1
+  )
+
+// The words of function 0 of `ops`, encoded for bare metal with the
+// allocator where `regalloc` holds, or the encoder's error.
+fn shapeWords(ops: List<codegen.Op>, regalloc: bool) -> List<int> | ShapeCheck:
+  image = codegen.arm64Image(shapeCode(ops), false, regalloc)
+  if image is codegen.CodegenError: return ShapeCheck(message: image.message)
+  if image is arm64.LabelError: return ShapeCheck(message: image.message)
+  entry = image.entries.get(0) ?: return ShapeCheck(message: "no entry of function 0")
+  let at = image.labels.offset(entry) ?: return ShapeCheck(message: "function 0 is not placed")
+  mut words: List<int> = []
+  while at.add(4, saturate) <= image.code.length():
+    now words.push(bareWordAt(image.code, at))
+    now at = at.add(4, saturate)
+  words
+
+// The encoder's error for `ops`, or "none".
+fn shapeRefusal(ops: List<codegen.Op>) -> str:
+  image = codegen.arm64Image(shapeCode(ops), false, false)
+  if image is codegen.CodegenError: return image.message
+  if image is arm64.LabelError: return image.message
+  "none"
+
+// Whether `word` is a load or a store (the Arm ARM's encodings with bit 27
+// set and bit 25 clear) whose base is neither sp nor x29: an access of
+// memory that is no slot of the frame.
+fn shapeAccess(word: int) -> bool:
+  if word.shiftRight(25).bitAnd(5) != 4: return false
+  base = word.shiftRight(5).bitAnd(31)
+  base != 31 and base != 29
+
+// Each access of `words` that is no slot's (`shapeAccess`), as decimal
+// words joined by spaces.
+fn shapeAccesses(words: List<int>) -> str:
+  mut found: List<str> = []
+  for word in words:
+    if shapeAccess(word): now found.push(word.text())
+  joinTexts(found, " ")
+
+// Whether `words` hold `add x<d>, x<n>, #<imm>` (64-bit, unshifted).
+fn shapeAdds(words: List<int>, imm: int) -> bool:
+  for word in words:
+    if word.bitAnd(0xfffffc00) == 0x91000000.bitOr(imm.shiftLeft(10, wrap)): return true
+  false
+
+// `Enter` of function 0 with `values` values, `kept` of them in slots
+// without the allocator.
+fn shapeEnter(values: int, kept: int) -> codegen.Op:
+  codegen.Enter(index: 0, params: 0, values: values, kept: kept, noinline: false)
+
+// Function 0 whose one op, an `asm` block that writes `line` from x0, is
+// between its `Enter` and its return.
+fn shapeBlock(line: str) -> List<codegen.Op>:
+  [
+    shapeEnter(0, 0)
+    codegen.Asm(
+      lines: [line]
+      uses: [codegen.AsmUse(register: "x0", value: codegen.Lit(value: 1))]
+      results: []
+      clobbers: ["memory"]
+    )
+    codegen.Return(value: codegen.Lit(value: 0))
+  ]
+
+describe "arch shapes":
+  it "loads cpu_index with one 8-byte ldr":
+    // The block's address plus 40 into a register (`add`), then `ldr
+    // x<t>, [x<n>]`: 64-bit, offset 0, the one access that is no slot's.
+    for kept in [0, 3]:
+      for regalloc in [false, true]:
+        mut ops: List<codegen.Op> = [shapeEnter(3, kept)]
+        for op in cpuIndexOps(1, 2):
+          now ops.push(op)
+        now ops.push(codegen.Return(value: 2))
+        words = shapeWords(ops, regalloc)!
+        what = f'kept ${kept}, regalloc ${regalloc}'
+        mut accesses: List<int> = []
+        for word in words:
+          if shapeAccess(word): now accesses.push(word)
+        shapeSame(what + ": accesses", accesses.length().text(), "1")!
+        load = accesses.get(0) ?: 0
+        shapeSame(what + ": an 8-byte ldr", load.bitAnd(0xfffffc00).text(), 0xf9400000.text())!
+        shapeSame(what + ": at #40", if shapeAdds(words, 40): "yes" else: "no", "yes")!
+
+  it "reads and writes each MMIO width with one access of that width":
+    // ldrb w0, [x0]; ldrh w0, [x0]; ldr w0, [x0]; ldr x0, [x0]; then
+    // strb, strh and str of w1 and str x1 at [x0].
+    for pair in [
+      ("8", 0x39400000, 0x39000001),
+      ("16", 0x79400000, 0x79000001),
+      ("32", 0xb9400000, 0xb9000001),
+      ("64", 0xf9400000, 0xf9000001)
+    ]:
+      (bits, load, store) = pair
+      for regalloc in [false, true]:
+        read = codegen.Asm(
+          lines: [archLoad(bits)]
+          uses: [codegen.AsmUse(register: "x0", value: codegen.Lit(value: 0x09000000))]
+          results: [codegen.AsmResult(dst: 0, register: "x0")]
+          clobbers: ["memory"]
+        )
+        loaded = shapeWords([shapeEnter(1, 1), read, codegen.Return(value: 0)], regalloc)!
+        shapeSame(f'read${bits}, regalloc ${regalloc}', shapeAccesses(loaded), load.text())!
+        write = codegen.Asm(
+          lines: [archStore(bits)]
+          uses: [
+            codegen.AsmUse(register: "x0", value: codegen.Lit(value: 0x09000000))
+            codegen.AsmUse(register: "x1", value: codegen.Lit(value: 65))
+          ]
+          results: []
+          clobbers: ["memory"]
+        )
+        stored = shapeWords(
+          [shapeEnter(0, 0), write, codegen.Return(value: codegen.Lit(value: 0))]
+          regalloc
+        )!
+        shapeSame(f'write${bits}, regalloc ${regalloc}', shapeAccesses(stored), store.text())!
+
+  it "ends a sysreg write in isb where the Rust lsc does":
+    isb = 0xd5033fdf
+    for name in sysregWrites():
+      // The writes that end in an `isb`: VBAR_EL1,
+      // SCTLR_EL1 and every ICC register.
+      wanted = name == "VbarEl1" or name == "SctlrEl1" or name.startsWith("Icc")
+      lines = archWriteLines(name) ?: []
+      shapeSame(f'${name}: lines', lines.length().text(), if wanted: "2" else: "1")!
+      for regalloc in [false, true]:
+        write = codegen.Asm(
+          lines: lines
+          uses: [codegen.AsmUse(register: "x0", value: codegen.Lit(value: 1))]
+          results: []
+          clobbers: ["memory"]
+        )
+        words = shapeWords(
+          [shapeEnter(0, 0), write, codegen.Return(value: codegen.Lit(value: 0))]
+          regalloc
+        )!
+        let after = "no msr"
+        let at = 0
+        for word in words:
+          now at = at.add(1, saturate)
+          if word.bitAnd(0xfff00000) == 0xd5100000:
+            next = words.get(at) ?: 0
+            now after = if next == isb: "isb" else: "no isb"
+            break
+        shapeSame(f'${name}, regalloc ${regalloc}', after, if wanted: "isb" else: "no isb")!
+
+  it "writes a system register by its encoding only as arch.sysreg does":
+    // MPIDR_EL1 and ICC_IAR1_EL1 are read only: MSR to either traps.
+    for pair in [("s3_0_c0_c0_5", "MPIDR_EL1"), ("s3_0_c12_c12_0", "ICC_IAR1_EL1")]:
+      (register, name) = pair
+      line = f'msr ${register}, x0'
+      shapeSame(
+        name
+        shapeRefusal(shapeBlock(line))
+        f'lsc2 writes a system register by its encoding only as bare metal writes one with `arch.sysreg`, not `${register}`, in the `asm` line `${line}`'
+      )!
+    // A read-only register by name, as before.
+    shapeSame(
+      "msr mpidr_el1"
+      shapeRefusal(shapeBlock("msr mpidr_el1, x0"))
+      "lsc2 has no arm64 code for the `asm` line `msr mpidr_el1, x0`"
+    )!
+    shapeSame("ICC_EOIR1_EL1", shapeRefusal(shapeBlock("msr s3_0_c12_c12_1, x0")), "none")!
+    shapeSame("VBAR_EL1 by name", shapeRefusal(shapeBlock("msr vbar_el1, x0")), "none")!

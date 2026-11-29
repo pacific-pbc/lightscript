@@ -1,0 +1,832 @@
+import http
+import jobs
+import json
+
+// The jobs server end to end (serve.lsc, servecore.lsc): `jobs.serve` on
+// two loopback ports and its admin socket in a temporary state folder,
+// driven over HTTP as the forge, a worker and an enqueuer would: a release
+// event's trigger, a fetch, the first heartbeat, a beat, the outcome; a
+// long-poll fetch answered when an enqueue commits; the refusals (no
+// token, a queue the token may not fetch, versions two apart, a kind the
+// token may not enqueue); admin's ls, cancel, retry and the trigger
+// switch over the unix socket; and a second server on the same folder,
+// whose replay of the log holds what the first one answered.
+
+const worker_token = "test-worker-token-0123456789abcdef"
+const enq_token = "test-enqueuer-token-0123456789abcd"
+
+fn serveConfig(
+  dir: str
+  creds: str
+  wp: int in 1..65535
+  fp: int in 1..65535
+  fault: jobs.StoreFault | null
+) -> jobs.ServeConfig:
+  jobs.ServeConfig(
+    state_dir: dir + "/state"
+    worker_port: wp
+    forge_port: fp
+    credentials_dir: creds
+    repo: "acme/lang"
+    branch: "main"
+    followers: [
+      jobs.Follower(
+        unit: "unit-a"
+        host: "test"
+        owner: "jobs-owner"
+        timeout_ms: 60_000
+        max_backoff_s: 300
+        on_release: true
+      )
+    ]
+    callers: [
+      jobs.Caller(name: "worker-test", host: "test", queues: ["bench"], owner: "jobs-owner")
+      jobs.Caller(
+        name: "enq-test"
+        queues: ["bench"]
+        kinds: ["noop", "fragile"]
+        owner: "jobs-owner"
+      )
+      jobs.Caller(name: "worker-absent", host: "absent", owner: "jobs-owner")
+    ]
+    kinds: [
+      jobs.Kind(name: "noop", timeout_ms: 10_000, max_attempts: 3)
+      // One attempt, so one retry discards it (the discard notice).
+      jobs.Kind(name: "fragile", timeout_ms: 10_000, max_attempts: 1)
+    ]
+    notices_queue: "host/test"
+    package_owner: "jobs-owner"
+    health_path: dir + "/run/health.json"
+    // Low enough that the test reaches it (the flood notice).
+    enqueues_per_minute: 30
+    // Short enough that the test waits it out (the fetch bound).
+    fetch_wait_most_ms: 4_000
+    store_fault: fault
+  )
+
+// One HTTP request to 127.0.0.1:`port`, or over the unix socket `sock`
+// when it is not "": its status and body.
+fn send[net](
+  port: int in 1..65535
+  sock: str
+  method: str
+  path: str
+  headers: List<http.Header>
+  body: str
+) -> jobs.Answer | IoError:
+  let conn: Stream | IoError = OtherIoError(message: "not connected")
+  if sock != "":
+    now conn <= net.unix(sock, timeout_ms: 5000)
+  else:
+    now conn <= net.connect("127.0.0.1", Port(port), timeout_ms: 5000)
+  let s = conn!
+  let req = http.request(method, "127.0.0.1", path).withReadTimeout(15_000)
+  for h in headers:
+    now req = req.header(h.name, h.value)
+  if body != "": now req = req.header("Content-Type", "application/json").withBody(body.bytes())
+  sent <= http.send(s, req)
+  if sent is http.HttpError:
+    now s.close()
+    return OtherIoError(message: "http: " + sent.message)
+  if sent is IoError:
+    now s.close()
+    return sent
+  mut answer = sent.body
+  all <= now answer.readAll()
+  now s.close()
+  if all is http.HttpError: return OtherIoError(message: "http: " + all.message)
+  jobs.Answer(status: sent.status, text: all!.textLossy())
+
+fn auth(token: str) -> List<http.Header>:
+  [http.Header(name: "Authorization", value: "Bearer " + token)]
+
+fn statusOf(a: jobs.Answer | IoError) -> int:
+  if a is IoError: return -1
+  a.status
+
+fn textOf(a: jobs.Answer | IoError) -> str:
+  if a is IoError: return "IoError: " + a.message
+  a.text
+
+fn releaseEvent() -> str:
+  "{\"action\": \"published\", \"release\": {\"draft\": false, \"prerelease\": false}, \"repository\": {\"full_name\": \"acme/lang\"}}"
+
+// Tries the worker port 200 times, 100 ms apart (about 20 s; up to 60 s if
+// each connect times out), for a connection: a busy PR host has kept a
+// fresh server from listening for over 5 s (test runs on a PR host saw five
+// failed runs in a row, then four passing runs with nothing changed).
+fn ready[net, clock](port: int in 1..65535) -> bool:
+  let tries = 0
+  while tries < 200:
+    now tries = tries + 1
+    conn <= net.connect("127.0.0.1", Port(port), timeout_ms: 200)
+    if conn is Stream:
+      let s = conn
+      now s.close()
+      return true
+    await clock.sleepMs(100)
+  false
+
+fn fetchBody(max: int, wait_ms: int) -> str:
+  kindsFetch(["unit", "noop"], max, wait_ms)
+
+fn kindsFetch(kinds: List<str>, max: int, wait_ms: int) -> str:
+  json.encode<jobs.FetchRequest>(
+    jobs.FetchRequest(
+      proto: 1
+      queues: ["host/test", "bench"]
+      kinds: kinds
+      max: max.clamp(0, 64)
+      wait_ms: wait_ms.clamp(0, 60_000)
+    )
+  )
+
+fn leaseBody(id: int, lease: Secret<str>) -> str:
+  json.encode<jobs.LeaseRequest>(jobs.LeaseRequest(proto: 1, id: id, lease: lease))
+
+fn endBody(id: int, lease: Secret<str>, kind: str) -> str:
+  json.encode<jobs.EndRequest>(
+    jobs.EndRequest(proto: 1, id: id, lease: lease, outcome: jobs.WireOutcome(kind: kind))
+  )
+
+// The first server, driven over HTTP: gives the id of the trigger job it
+// completed, or 0 when it could not get that far.
+fn driveFirst[clock, net, task](
+  mut run: Run
+  wp: int in 1..65535
+  fp: int in 1..65535
+  sock: str
+) -> int:
+  if not ready(wp).await:
+    check(mut run, false, "the server took no connection in 20 s")
+    return 0
+
+  // A release event wakes unit-a's trigger: deduped onto the one
+  // RunOnStart made.
+  f <= send(
+    fp
+    ""
+    "POST"
+    "/forge",
+    [http.Header(name: "X-Forgejo-Event", value: "release")]
+    releaseEvent()
+  )
+  same(mut run, statusOf(f), 202, "a release event is answered 202: " + textOf(f))
+  ignored <= send(
+    fp
+    ""
+    "POST"
+    "/forge",
+    [http.Header(name: "X-Forgejo-Event", value: "push")]
+    "{\"ref\": \"refs/heads/main\", \"repository\": {\"full_name\": \"acme/lang\"}}"
+  )
+  same(mut run, statusOf(ignored), 200, "a push wakes no follower here: 200 " + textOf(ignored))
+  on_worker_port <= send(wp, "", "POST", "/forge", auth(worker_token), releaseEvent())
+  same(
+    mut run
+    statusOf(on_worker_port)
+    404
+    "the worker port serves no /forge, even with a token"
+  )
+
+  // The worker fetches unit-a's one job, starts it, beats, ends it.
+  got <= send(wp, "", "POST", "/v1/fetch", auth(worker_token), fetchBody(4, 2000))
+  same(mut run, statusOf(got), 200, "a fetch: " + textOf(got))
+  fa = json.decode<jobs.FetchAnswer>(textOf(got))
+  if fa is json.DecodeError:
+    check(mut run, false, "the fetch answer reads: " + fa.message)
+    return 0
+  same(mut run, fa.jobs.length(), 1, "one trigger job for a burst (RunOnStart and the release)")
+  sameText(
+    mut run
+    fa.units.join(",")
+    "unit-a"
+    "the fetch answer lists the host's units whose triggers are on"
+  )
+  j = fa.jobs.first() ?: return 0
+  sameText(mut run, j.args, "{\"unit\":\"unit-a\"}", "the job's args name its unit")
+  st <= send(wp, "", "POST", "/v1/start", auth(worker_token), leaseBody(j.id, j.lease))
+  check(
+    mut run
+    textOf(st).contains("\"pulse\":\"ok\""),
+    "the first heartbeat is ok: " + textOf(st)
+  )
+  sr <= send(wp, "", "POST", "/v1/started", auth(worker_token), leaseBody(j.id, j.lease))
+  check(
+    mut run
+    textOf(sr).contains("\"pulse\":\"ok\""),
+    "the start report is taken: " + textOf(sr)
+  )
+  sr_wrong <= send(
+    wp
+    ""
+    "POST"
+    "/v1/started"
+    auth(worker_token)
+    leaseBody(j.id, Secret("not-the-lease"))
+  )
+  check(
+    mut run
+    textOf(sr_wrong).contains("\"pulse\":\"lost\"")
+    "a start report with another token is lost"
+  )
+  wrong <= send(
+    wp
+    ""
+    "POST"
+    "/v1/beat"
+    auth(worker_token)
+    leaseBody(j.id, Secret("not-the-lease"))
+  )
+  check(
+    mut run
+    textOf(wrong).contains("\"pulse\":\"lost\""),
+    "a beat with another token is lost: " + textOf(wrong)
+  )
+  bt <= send(wp, "", "POST", "/v1/beat", auth(worker_token), leaseBody(j.id, j.lease))
+  check(mut run, textOf(bt).contains("\"pulse\":\"ok\""), "a beat with the lease is ok")
+  en <= send(wp, "", "POST", "/v1/end", auth(worker_token), endBody(j.id, j.lease, "done"))
+  check(mut run, textOf(en).contains("\"pulse\":\"ok\""), "the outcome is recorded: " + textOf(en))
+
+  // A long-poll fetch is answered when an enqueue commits, well before
+  // its 10 s wait.
+  waiting = task send(wp, "", "POST", "/v1/fetch", auth(worker_token), fetchBody(1, 10_000))
+  await clock.sleepMs(300)
+  enq = json.encode<jobs.EnqueueWire>(jobs.EnqueueWire(proto: 1, kind: "noop", queue: "bench"))
+  t0 = clock.monoMs()
+  e <= send(wp, "", "POST", "/v1/enqueue", auth(enq_token), enq)
+  same(mut run, statusOf(e), 200, "an enqueue by a token with the kind: " + textOf(e))
+  polled <= waiting
+  took = clock.monoMs() - t0
+  check(
+    mut run
+    textOf(polled).contains("\"kind\":\"noop\""),
+    "the waiting fetch got the enqueued job: " + textOf(polled)
+  )
+  check(mut run, took < 3000, f'the waiting fetch was answered in ${took} ms, not at its 10 s wait')
+
+  // A fetch asking 10 s for a kind nobody enqueues is answered with no
+  // jobs at the server's bound (4 s here; 15 s in the fleet), so a dead
+  // worker's fetch leaves the line before its runs' rescue.
+  t1 = clock.monoMs()
+  idle <= send(
+    wp
+    ""
+    "POST"
+    "/v1/fetch"
+    auth(worker_token)
+    kindsFetch(["none-such"], 1, 10_000)
+  )
+  idled = clock.monoMs() - t1
+  check(
+    mut run
+    textOf(idle).contains("\"jobs\":[]"),
+    "the bounded fetch has no jobs: " + textOf(idle)
+  )
+  check(
+    mut run,
+    idled >= 3_500 and idled < 7_000
+    f'a fetch asking 10 s was held ${idled} ms, the 4 s bound'
+  )
+
+  // Refusals.
+  same(
+    mut run
+    statusOf(send(wp, "", "POST", "/v1/fetch", [], fetchBody(1, 0)).await)
+    401
+    "no token"
+  )
+  same(
+    mut run
+    statusOf(
+      send(wp, "", "POST", "/v1/fetch", auth("x-unknown-token-0123456789"), fetchBody(1, 0)).await
+    )
+    401
+    "an unknown token"
+  )
+  other_q = json.encode<jobs.FetchRequest>(
+    jobs.FetchRequest(proto: 1, queues: ["host/mac"], kinds: ["unit"], max: 1, wait_ms: 0)
+  )
+  same(
+    mut run
+    statusOf(send(wp, "", "POST", "/v1/fetch", auth(worker_token), other_q).await)
+    403
+    "another host's queue"
+  )
+  far = json.encode<jobs.FetchRequest>(
+    jobs.FetchRequest(proto: 3, queues: ["host/test"], kinds: ["unit"], max: 1, wait_ms: 0)
+  )
+  same(
+    mut run
+    statusOf(send(wp, "", "POST", "/v1/fetch", auth(worker_token), far).await)
+    409
+    "versions two apart"
+  )
+  same(
+    mut run
+    statusOf(send(wp, "", "POST", "/v1/enqueue", auth(worker_token), enq).await)
+    403
+    "a worker token enqueues nothing"
+  )
+
+  // Admin over the unix socket: ls, the trigger switch, cancel, retry.
+  ls <= send(1, sock, "GET", "/v1/jobs?state=completed", [], "")
+  check(
+    mut run
+    textOf(ls).contains(f'"id":${j.id}'),
+    "admin ls lists the completed trigger job: " + textOf(ls)
+  )
+  off_body = json.encode<jobs.AdminTriggers>(jobs.AdminTriggers(proto: 1, name: "*", on: false))
+  off <= send(1, sock, "POST", "/v1/triggers", [], off_body)
+  check(
+    mut run,
+    textOf(off).contains("\"all_on\":false") and textOf(off).contains("\"changed\":true"),
+    "triggers off: " + textOf(off)
+  )
+  later <= send(
+    fp
+    ""
+    "POST"
+    "/forge",
+    [http.Header(name: "X-Forgejo-Event", value: "release")]
+    releaseEvent()
+  )
+  same(mut run, statusOf(later), 202, "a release while switched off is answered")
+  pending <= send(1, sock, "GET", "/v1/jobs?state=available&kind=unit", [], "")
+  check(
+    mut run
+    textOf(pending).contains("\"jobs\":[]"),
+    "switched off, the release made no job: " + textOf(pending)
+  )
+  on_body = json.encode<jobs.AdminTriggers>(jobs.AdminTriggers(proto: 1, name: "*", on: true))
+  _ <= send(1, sock, "POST", "/v1/triggers", [], on_body)
+  queued = json.encode<jobs.EnqueueWire>(jobs.EnqueueWire(proto: 1, kind: "noop", queue: "bench"))
+  q <= send(wp, "", "POST", "/v1/enqueue", auth(enq_token), queued)
+  qa = json.decode<jobs.EnqueueAnswer>(textOf(q))
+  if qa is jobs.EnqueueAnswer:
+    cancel_body = json.encode<jobs.AdminId>(jobs.AdminId(proto: 1, id: qa.id))
+    c <= send(1, sock, "POST", "/v1/cancel", [], cancel_body)
+    check(
+      mut run
+      textOf(c).contains("\"state\":\"cancelled\""),
+      "admin cancel of a waiting job: " + textOf(c)
+    )
+    r <= send(1, sock, "POST", "/v1/retry", [], cancel_body)
+    check(
+      mut run
+      textOf(r).contains("\"state\":\"available\""),
+      "admin retry makes it available: " + textOf(r)
+    )
+  else:
+    check(mut run, false, "an enqueue to bench: " + textOf(q))
+  into_host = json.encode<jobs.EnqueueWire>(
+    jobs.EnqueueWire(proto: 1, kind: "noop", queue: "host/test")
+  )
+  same(
+    mut run
+    statusOf(send(wp, "", "POST", "/v1/enqueue", auth(enq_token), into_host).await)
+    403
+    "an enqueuer may not enqueue into a host's queue"
+  )
+  await pinged(mut run, wp, sock)
+  await notices(mut run, wp, sock)
+  await flood(mut run, wp, sock)
+  j.id
+
+// An admin ping: one ping job into host/test, which the host's worker
+// fetches, starts and completes; a host no token names is 404.
+fn pinged[net](mut run: Run, wp: int in 1..65535, sock: str):
+  nowhere = json.encode<jobs.AdminPing>(jobs.AdminPing(proto: 1, host: "nowhere"))
+  same(
+    mut run
+    statusOf(send(1, sock, "POST", "/v1/ping", [], nowhere).await)
+    404
+    "a ping to a host no token names"
+  )
+  body = json.encode<jobs.AdminPing>(jobs.AdminPing(proto: 1, host: "test"))
+  p <= send(1, sock, "POST", "/v1/ping", [], body)
+  pa = json.decode<jobs.AdminId>(textOf(p))
+  if pa is json.DecodeError:
+    check(mut run, false, "the ping's answer reads: " + textOf(p))
+    return
+  got <= send(wp, "", "POST", "/v1/fetch", auth(worker_token), kindsFetch(["ping"], 1, 2000))
+  fa = json.decode<jobs.FetchAnswer>(textOf(got))
+  if fa is json.DecodeError:
+    check(mut run, false, "the ping's fetch reads: " + textOf(got))
+    return
+  fetched = fa.jobs.first()
+  if fetched == null:
+    check(mut run, false, "the host's worker fetched no ping: " + textOf(got))
+    return
+  j = fetched ?: return
+  check(
+    mut run,
+    j.id == pa.id and j.kind == "ping" and j.queue == "host/test"
+    f'the worker fetched ping job ${pa.id} from host/test'
+  )
+  _ <= send(wp, "", "POST", "/v1/start", auth(worker_token), leaseBody(j.id, j.lease))
+  _ <= send(wp, "", "POST", "/v1/end", auth(worker_token), endBody(j.id, j.lease, "done"))
+  listed <= send(1, sock, "GET", "/v1/jobs?kind=ping", [], "")
+  check(
+    mut run,
+    (
+      textOf(listed).contains(f'"id":${pa.id},')
+      and textOf(listed).contains("\"state\":\"completed\"")
+    ),
+    "admin ls shows the ping completed: " + textOf(listed)
+  )
+
+// Runs one `fragile` job (one attempt) to a retry, which discards it.
+// Gives its id, or 0 when a step failed.
+fn discardOne[net](mut run: Run, wp: int in 1..65535, what: str) -> int:
+  body = json.encode<jobs.EnqueueWire>(jobs.EnqueueWire(proto: 1, kind: "fragile", queue: "bench"))
+  e <= send(wp, "", "POST", "/v1/enqueue", auth(enq_token), body)
+  same(mut run, statusOf(e), 200, what + ": enqueued " + textOf(e))
+  got <= send(wp, "", "POST", "/v1/fetch", auth(worker_token), kindsFetch(["fragile"], 1, 2000))
+  fa = json.decode<jobs.FetchAnswer>(textOf(got))
+  if fa is json.DecodeError:
+    check(mut run, false, what + ": the fetch reads: " + textOf(got))
+    return 0
+  fetched = fa.jobs.first()
+  if fetched == null:
+    check(mut run, false, what + ": fetched no job: " + textOf(got))
+    return 0
+  j = fetched ?: return 0
+  _ <= send(wp, "", "POST", "/v1/start", auth(worker_token), leaseBody(j.id, j.lease))
+  en <= send(wp, "", "POST", "/v1/end", auth(worker_token), endBody(j.id, j.lease, "retry"))
+  check(
+    mut run
+    textOf(en).contains("\"pulse\":\"ok\""),
+    what + ": its retry recorded: " + textOf(en)
+  )
+  j.id
+
+fn countOf(text: str, part: str) -> int:
+  text.split(part).length().sub(1, saturate)
+
+// Two discards of one kind within the hour: one discard-notice job, in the
+// notices queue, naming the first; the second waits for the hour.
+fn notices[net](mut run: Run, wp: int in 1..65535, sock: str):
+  first_id <= discardOne(mut run, wp, "the first fragile job")
+  first <= send(1, sock, "GET", "/v1/jobs?kind=discard-notice", [], "")
+  check(
+    mut run
+    textOf(first).contains("1 fragile job discarded"),
+    "the notice's subject counts one fragile job: " + textOf(first)
+  )
+  check(
+    mut run
+    textOf(first).contains(f'job ${first_id}: kind fragile, follower -, attempt 1/1, last error: '),
+    "the notice lists the job's id, kind, follower, attempts and last error: " + textOf(first)
+  )
+  check(
+    mut run
+    textOf(first).contains("sudo -u lsc-jobs /usr/local/lib/jobs/lsc-jobs retry")
+    "the notice's retry step names the sudo form root runs"
+  )
+  same(
+    mut run
+    countOf(textOf(first), "\"kind\":\"discard-notice\"")
+    1,
+    "a discard enqueues one notice job: " + textOf(first)
+  )
+  check(
+    mut run
+    textOf(first).contains("\"queue\":\"host/test\"")
+    "the notice goes to the notices queue"
+  )
+  check(
+    mut run
+    textOf(first).contains("jobs-owner")
+    "the notice names the package owner as its recipient"
+  )
+  _ <= discardOne(mut run, wp, "the second fragile job")
+  second <= send(1, sock, "GET", "/v1/jobs?kind=discard-notice", [], "")
+  same(
+    mut run
+    countOf(textOf(second), "\"kind\":\"discard-notice\"")
+    1
+    "a second discard within the hour makes no second notice"
+  )
+
+// Enqueues past the per-minute limit: a 429, and one flood-notice job.
+fn flood[net](mut run: Run, wp: int in 1..65535, sock: str):
+  body = json.encode<jobs.EnqueueWire>(jobs.EnqueueWire(proto: 1, kind: "noop", queue: "bench"))
+  let refused = 0
+  let tries = 0
+  while tries < 80 and refused < 2:
+    now tries = tries + 1
+    e <= send(wp, "", "POST", "/v1/enqueue", auth(enq_token), body)
+    if statusOf(e) == 429: now refused = refused + 1
+  same(mut run, refused, 2, "enqueues past the limit are refused 429")
+  notes <= send(1, sock, "GET", "/v1/jobs?kind=flood-notice", [], "")
+  same(
+    mut run
+    countOf(textOf(notes), "\"kind\":\"flood-notice\"")
+    1,
+    "two refusals make one flood notice: " + textOf(notes)
+  )
+
+// The worker port for a test server (the forge port is the next one):
+// `first` when it is not 0, then random ones in 20,000 to 25,998, the
+// first whose two ports both bind now (each is closed again before serve
+// binds it). Below the ephemeral ranges (Linux from 32,768, macOS from
+// 49,152), so no outgoing connection holds one: on main a pick from 20,000 to 59,000 was already in use
+// ("serve ended before it listened (ports 51134, 51135): ... address
+// already in use (EADDRINUSE)"), and main was red. 100 tries, then the
+// last one's error.
+fn servePorts[listen, random](first: int) -> int in 1..65534 | IoError:
+  let last: IoError = OtherIoError(message: "no port tried")
+  let tries = 0
+  while tries < 100:
+    now tries = tries + 1
+    let c = first
+    if tries > 1 or c < 1 or c > 65534:
+      base <= random.int(20_000, 25_998)
+      now c = base!
+    w <= listen.tcp(Port(c))
+    if w is IoError:
+      now last = w
+      continue
+    f <= listen.tcp(Port(c.add(1, saturate)))
+    let wl = w
+    now wl.close()
+    if f is IoError:
+      now last = f
+      continue
+    let fl = f
+    now fl.close()
+    return c
+  last
+
+// A server whose first pick of a worker port is one another process
+// holds still starts, on other ports: on main at b9d4ba83 (3:20 PM ET Nov
+// 23 2026) serve_cases' random port was in use ("serve ended before it
+// listened (ports 51134, 51135): ... address already in use"), and main
+// was red for one run.
+fn portInUseCases[fs, clock, random, listen, net, task, log](
+  mut run: Run
+  root: str
+) -> null | IoError:
+  creds = root + "/creds"
+  await fs.makeDirs(creds)!
+  await fs.writeText(creds + "/worker-test", worker_token + "\n", mode: 0o600)!
+  await fs.writeText(creds + "/enq-test", enq_token, mode: 0o600)!
+  await fs.makeDirs(root + "/run")!
+  let held: Listener | IoError = OtherIoError(message: "no port tried")
+  let port = 0
+  let tries = 0
+  while not (held is Listener) and tries < 50:
+    now tries = tries + 1
+    p <= random.int(20_000, 25_000)
+    now port = p catch 20_000
+    now held <= listen.tcp(Port(port))
+  if held is IoError:
+    check(mut run, false, "a port to hold: " + held.message)
+    return null
+  let l = held
+  picked <= servePorts(port)
+  wp = picked!
+  fp = wp.add(1, saturate)
+  check(mut run, wp != port, f'the worker port is not the held ${port}')
+  h = task jobs.serve(serveConfig(root, creds, wp, fp, null))
+  up <= ready(wp)
+  if not up:
+    select:
+      ended <= h:
+        check(
+          mut run
+          false,
+          f'serve ended before it listened (ports ${wp}, ${fp}): ' + shownEnd(ended)
+        )
+      await clock.sleepMs(1000):
+        check(mut run, false, f'serve still runs but took no connection on ${wp} in 20 s')
+        _ <= h.cancel()
+  else:
+    // A listener on the worker port answers `ready` even when it is the
+    // held one and serve has ended: so serve must still run.
+    select:
+      ended <= h:
+        check(
+          mut run
+          false,
+          f'serve ended after its port answered (ports ${wp}, ${fp}): ' + shownEnd(ended)
+        )
+      await clock.sleepMs(300):
+        check(mut run, true, "serve runs though a port it could have picked is held")
+        _ <= h.cancel()
+  now l.close()
+  null
+
+fn serveCases[fs, clock, random, listen, net, task, log](mut run: Run, root: str) -> null | IoError:
+  creds = root + "/creds"
+  await fs.makeDirs(creds)!
+  await fs.writeText(creds + "/worker-test", worker_token + "\n", mode: 0o600)!
+  await fs.writeText(creds + "/enq-test", enq_token, mode: 0o600)!
+  picked <= servePorts(0)
+  wp = picked!
+  fp = wp.add(1, saturate)
+  cfg = serveConfig(root, creds, wp, fp, null)
+  sock = cfg.state_dir + "/admin.sock"
+  await fs.makeDirs(root + "/run")!
+  h = task jobs.serve(cfg)
+  if not ready(wp).await:
+    // Say why the server isn't there: serve's own error (a port another
+    // process holds, a folder it can't make) or that it still runs.
+    select:
+      ended <= h:
+        check(
+          mut run
+          false,
+          f'serve ended before it listened (ports ${wp}, ${fp}): ' + shownEnd(ended)
+        )
+      await clock.sleepMs(1000):
+        check(mut run, false, f'serve still runs but took no connection on ${wp} in 20 s')
+        _ <= h.cancel()
+    return null
+  first <= driveFirst(mut run, wp, fp, sock)
+  // The timer wrote the health file the host's health check reads.
+  health <= fs.readTextStrict(cfg.health_path)
+  hs = health catch ""
+  check(
+    mut run,
+    (
+      hs.contains("\"v\":1")
+      and hs.contains("\"oldest_queued_ms\":")
+      and hs.contains("\"overdue_runs\":0")
+    ),
+    "the server writes its health file: " + hs
+  )
+  _ <= h.cancel()
+  if first == 0: return null
+  // A second server on the same folder replays what the first answered.
+  // Its health_path is in a folder that doesn't exist: the write fails,
+  // is logged, and the server serves on (the replay check below).
+  // Its log_limit_bytes is 1,000, under the first server's log, so its
+  // first write makes the writer ask for a compaction: the log then
+  // shrinks below the first server's size, which appends alone never do.
+  log_path = cfg.state_dir + "/" + jobs.logName()
+  before <= fs.info(log_path)
+  size0 = (before catch null)?.size ?: 0
+  h2 = task jobs.serve(
+    jobs.ServeConfig(
+      ...cfg
+      health_path: root + "/no-such-folder/health.json"
+      log_limit_bytes: 1000
+    )
+  )
+  await replayed(mut run, wp, sock, first)
+  let size1 = size0
+  let waited = 0
+  while size1 >= size0 and waited < 100:
+    await clock.sleepMs(50)
+    now waited = waited + 1
+    after <= fs.info(log_path)
+    now size1 = (after catch null)?.size ?: size0
+  check(
+    mut run,
+    size0 > 1000 and size1 < size0
+    f'a server with log_limit_bytes 1000 compacts its log: ${size0} bytes to ${size1}'
+  )
+  _ <= h2.cancel()
+  dr <= deferredReadCase(mut run, root, creds, wp, fp)
+  if dr is IoError: check(mut run, false, "the deferred-read case: " + dr.message)
+  // A log whose writes fail stops the server: RunOnStart's trigger can't
+  // sync, the writer is stopped, and serve returns the error for its
+  // unit's restart.
+  broken = serveConfig(root + "/broken", creds, wp, fp, jobs.StoreFault(write_fail: true))
+  await fs.makeDirs(root + "/broken")!
+  h3 = task jobs.serve(broken)
+  select:
+    ended <= h3:
+      check(
+        mut run,
+        ended is IoError and ended.message.contains("write failed (a test's fault)"),
+        "serve returns the error that broke its log, the write fault: " + shownEnd(ended)
+      )
+    await clock.sleepMs(10_000):
+      check(mut run, false, "serve still ran 10 s after its log broke")
+      _ <= h3.cancel()
+  null
+
+fn shownEnd(r: null | IoError) -> str:
+  if r is IoError: return r.message
+  "null"
+
+// The second server, on the first one's folder: its replay of the log holds
+// the job the first one completed. The worker port answering is not
+// enough: serve binds the worker port before admin.sock, so this asks the
+// admin socket itself while it is not there yet (NotFoundError), every
+// 100 ms for up to 5 s (a test run saw ENOENT here once in
+// about six runs). Any other answer, an error included, is checked at once.
+fn replayed[clock, net](mut run: Run, wp: int in 1..65535, sock: str, id: int):
+  if not ready(wp).await:
+    check(mut run, false, "the second server took no connection in 20 s")
+    return
+  deadline = clock.monoMs().add(5000, saturate)
+  first <= send(1, sock, "GET", f'/v1/jobs?state=completed', [], "")
+  let again = first
+  while again is NotFoundError and clock.monoMs() < deadline:
+    await clock.sleepMs(100)
+    got <= send(1, sock, "GET", f'/v1/jobs?state=completed', [], "")
+    now again = got
+  check(
+    mut run
+    textOf(again).contains(f'"id":${id}'),
+    "after a restart the completed job is still there: " + textOf(again)
+  )
+
+// An admin read after a deferred end, over HTTP: a
+// server under the power-loss layer with a sync bound of a minute, so only
+// a barrier syncs a deferred line. A job is enqueued, leased, started and
+// ended Done (its end deferred: noop allows 3 attempts); then `GET
+// /v1/jobs` shows it completed, and the log file, read right after that
+// answer, already holds the end: the read waited for its sync. Without
+// the barrier the end stays in the server's memory and the file's replay
+// shows the job still running.
+fn deferredReadCase[fs, clock, net, task, listen, random, log](
+  mut run: Run
+  root: str
+  creds: str
+  wp: int in 1..65535
+  fp: int in 1..65535
+) -> null | IoError:
+  dir = root + "/deferred-read"
+  await fs.makeDirs(dir)!
+  base = serveConfig(dir, creds, wp, fp, jobs.StoreFault(power_loss: true))
+  cfg = jobs.ServeConfig(...base, sync_within_ms: 60_000, health_path: "")
+  h = task jobs.serve(cfg)
+  id <= deferredReadSteps(mut run, wp, cfg.state_dir)
+  // The power cut right after GET /v1/jobs answered: the file as it was.
+  cut <= fs.readBytes(cfg.state_dir + "/" + jobs.logName() + ".cut")
+  _ <= h.cancel()
+  if id == 0: return null
+  shown <= cutState(dir + "/cut", cut!, id)
+  sameText(
+    mut run
+    shown
+    "completed"
+    "deferred read: the log held the end when GET /v1/jobs answered"
+  )
+  null
+
+// deferredReadCase's calls, with its server running: gives the job's id
+// (0 when a step failed), and copies the log file as it is right after
+// `GET /v1/jobs` answers to `<log>.cut`.
+fn deferredReadSteps[fs, clock, net](mut run: Run, wp: int in 1..65535, state_dir: str) -> int:
+  sock = state_dir + "/admin.sock"
+  if not ready(wp).await:
+    check(mut run, false, "the deferred-read server listened")
+    return 0
+  enq = json.encode<jobs.EnqueueWire>(jobs.EnqueueWire(proto: 1, kind: "noop", queue: "bench"))
+  e <= send(wp, "", "POST", "/v1/enqueue", auth(enq_token), enq)
+  same(mut run, statusOf(e), 200, "deferred read: the enqueue: " + textOf(e))
+  got <= send(wp, "", "POST", "/v1/fetch", auth(worker_token), kindsFetch(["noop"], 1, 2000))
+  fa = json.decode<jobs.FetchAnswer>(textOf(got))
+  if fa is json.DecodeError:
+    check(mut run, false, "deferred read: the fetch answer reads: " + fa.message)
+    return 0
+  if fa.jobs.length() == 0:
+    check(mut run, false, "deferred read: a noop job was leased: " + textOf(got))
+    return 0
+  j = fa.jobs.first() ?: return 0
+  _ <= send(wp, "", "POST", "/v1/start", auth(worker_token), leaseBody(j.id, j.lease))
+  en <= send(wp, "", "POST", "/v1/end", auth(worker_token), endBody(j.id, j.lease, "done"))
+  check(mut run, textOf(en).contains("\"pulse\":\"ok\""), "deferred read: the end: " + textOf(en))
+  log_path = state_dir + "/" + jobs.logName()
+  // Before the read: the end is answered but held (the power-loss layer,
+  // a minute's bound), so the file's replay still shows the job running.
+  pre <= fs.readBytes(log_path)
+  if pre is Bytes:
+    pre_state <= cutState(state_dir + "/pre-cut", pre, j.id)
+    sameText(
+      mut run
+      pre_state
+      "running"
+      "deferred read: before the read, the end is not yet synced"
+    )
+  ls <= send(wp, sock, "GET", "/v1/jobs?state=completed&kind=noop", [], "")
+  now_bytes <= fs.readBytes(log_path)
+  if now_bytes is IoError:
+    check(mut run, false, "deferred read: the log reads: " + now_bytes.message)
+    return 0
+  _ <= fs.writeBytes(log_path + ".cut", now_bytes)
+  check(
+    mut run
+    textOf(ls).contains(f'"id":${j.id},'),
+    "deferred read: GET /v1/jobs shows the job completed: " + textOf(ls)
+  )
+  j.id
+
+// Job `id`'s state in a log holding `bytes`, replayed in folder `copy`:
+// "gone" when it isn't there, "unreadable" when the copy doesn't open.
+fn cutState[fs](copy: str, bytes: Bytes, id: int) -> str:
+  made <= fs.makeDirs(copy)
+  if made is IoError: return "unreadable"
+  w <= fs.writeBytes(copy + "/" + jobs.logName(), bytes)
+  if w is IoError: return "unreadable"
+  opened <= jobs.openLog(copy, 2000, 0)
+  if opened is jobs.Opened:
+    if jb := opened.replayed.state.job(id): return f'${jb.state}'
+    return "gone"
+  "unreadable"

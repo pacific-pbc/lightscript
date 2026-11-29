@@ -1,0 +1,182 @@
+// Jump cleanup on one function's ops:
+// 1. a jump or branch to a label whose next op, past other labels, is a
+//    `Jump` goes to that jump's label instead;
+// 2. a `Branch` over a `Jump` to the label just after it branches the other
+//    way, to the jump's label, and the `Jump` goes;
+// 3. ops after a `Jump` or `Return` up to the next label that some op
+//    still names are never reached, and go, as do labels nothing names,
+//    and a jump or branch to the label just after it.
+// `if c: break` lowered as a branch over a jump to a pad that only jumps on
+// costs two taken jumps a pass where one branch, not taken, does.
+// It moves no op and adds none: a branch keeps its place, so a `Compare`
+// or `Checked` just before it still gives it its flags (`fusedCc`). It
+// leaves alone the branches whose shapes a target matches: a safe point's
+// (`coldSafePoint`) and one past a region that ends in a `Return`
+// (`coldRegion`), see `keptBranch`; and a `Jump` marked `cold_next` keeps
+// its label, as its mark names the ops up to that label (`coldNext`).
+// lsc2 runs it on each function's ops after `unrollLoops`, as the last
+// step of `lowerFunctionCode` (compiler/lsc2/lower.lsc). On
+// bench/efficiency/generator_nested.lsc an `if c: break` and an
+// `if c: continue` in a fused generator's loop took three taken jumps an
+// item; an item that neither breaks nor continues takes none of them now,
+// and the program went from 15.9 to 10.6 ms on a CI host, Rust's 13.5.
+
+pub fn cleanJumps(ops: List<Op>) -> List<Op>:
+  let out = ops
+  let round = 0
+  while round < 4:
+    now round = round.add(1, saturate)
+    // Each pass gives back null when it changes nothing, so a pass, or a
+    // round, that finds nothing to do builds no list (a
+    // profile of lsc2's lower phase: the passes' copies of
+    // every op, three a round, were most of `cleanJumps`' time, and the
+    // last round, which changes nothing, paid for all three).
+    let moved = false
+    if threaded := threadJumps(out):
+      now out = threaded
+      now moved = true
+    if inverted := invertBranches(out):
+      now out = inverted
+      now moved = true
+    if pruned := pruneUnreached(out):
+      now out = pruned
+      now moved = true
+    if not moved: break
+  out
+
+// Where each label is placed: its `Place`'s index.
+fn placedAt(ops: List<Op>) -> Map<int, int>:
+  mut places = Map<int, int>()
+  let at = 0
+  for op in ops:
+    if op is Place: now places[op.label] = at
+    now at = at.add(1, saturate)
+  places
+
+// The label a jump to `label` ends at: past each label whose next op is a
+// `Jump`, at most 8 deep, so a loop of jumps ends.
+fn finalLabel(ops: List<Op>, places: Map<int, int>, label: int) -> int:
+  let at_label = label
+  let depth = 0
+  while depth < 8:
+    now depth = depth.add(1, saturate)
+    let i = places.get(at_label) ?: return at_label
+    let next = -1
+    while i < ops.length():
+      op = ops.get(i) ?: break
+      if op is Place:
+        now i = i.add(1, saturate)
+        continue
+      if op is Jump: now next = op.label
+      break
+    if next < 0 or next == at_label: return at_label
+    now at_label = next
+  at_label
+
+// Whether the `Branch` at `at` is one whose shape target_x86_64.lsc
+// matches, which keeps its label and its `when`: a safe point's
+// (`coldSafePoint`: a `Branch` past a `Call` that keeps, to the label
+// just after the call), or the branch past a region that ends in a
+// `Return`, which it emits out of line (`coldRegion`). It calls the
+// emitter's own tests, so the two agree. `places` is `placedAt(ops)`:
+// `ops` are one function's, with its one `Enter` first, so it holds what
+// the emitter's `functionLabels` gives `coldRegion` for them.
+fn keptBranch(ops: List<Op>, places: Map<int, int>, at: int) -> bool:
+  coldSafePoint(ops, at) or coldRegion(ops, at, places) > at
+
+// `ops` with each jump and branch going to its final label
+// (`finalLabel`), but a `cold_next` jump and a kept branch (`keptBranch`),
+// which keep theirs, or null when none moves. The list is copied from the
+// first op that changes, so a function with nothing to thread costs no
+// copy.
+fn threadJumps(ops: List<Op>) -> List<Op> | null:
+  places = placedAt(ops)
+  let mut out: List<Op> = []
+  let changed = false
+  let at = 0
+  for op in ops:
+    if swap := threadedOp(ops, places, at, op):
+      if not changed:
+        now out = ops.take(at)
+        now changed = true
+      now out.push(swap)
+    elif changed:
+      now out.push(op)
+    now at = at.add(1, saturate)
+  if changed: out else: null
+
+// The op at `at` going to its final label, or null when it keeps its own.
+fn threadedOp(ops: List<Op>, places: Map<int, int>, at: int, op: Op) -> Op | null:
+  // A `cold_next` jump keeps its label: x86_64 moves the ops from the
+  // `Place` after it up to its label's `Place` out of line (`coldNext`),
+  // so a later label would move more than the rare path.
+  if op is Jump and not op.cold_next:
+    label = finalLabel(ops, places, op.label)
+    if label != op.label: return Jump(label: label)
+  elif op is Branch and not keptBranch(ops, places, at):
+    label = finalLabel(ops, places, op.label)
+    if label != op.label: return Branch(...op, label: label)
+  null
+
+// `ops` with each branch that is not kept (`keptBranch`) and goes to the
+// label just after the `Jump` that follows it turned the other way, to
+// that jump's label, with the jump gone, or null when there is none. A
+// `Jump` marked `cold_next` stays, with the branch before it, as
+// `threadJumps` keeps it: its mark moves the ops after it out of line
+// (`coldNext`), and turning the branch would put them back in the hot
+// path: the first `ownBuffer` (lower_lists.lsc) emitted that pair,
+// and its slow call stayed in line with no sign of it.
+fn invertBranches(ops: List<Op>) -> List<Op> | null:
+  places = placedAt(ops)
+  let mut out: List<Op> = []
+  let changed = false
+  let at = 0
+  while at < ops.length():
+    op = ops.get(at) ?: break
+    next = ops.get(at.add(1, saturate))
+    if op is Branch and next is Jump and not next.cold_next and not keptBranch(ops, places, at):
+      if jumpsToNext(ops, at.add(1, saturate), op.label):
+        if not changed:
+          now out = ops.take(at)
+          now changed = true
+        now out.push(Branch(cond: op.cond, label: next.label, when: not op.when))
+        now at = at.add(2, saturate)
+        continue
+    if changed: now out.push(op)
+    now at = at.add(1, saturate)
+  if changed: out else: null
+
+// `ops` without the ops never reached, the labels nothing names, and the
+// jumps and branches to the label just after them, or null when there
+// are none.
+fn pruneUnreached(ops: List<Op>) -> List<Op> | null:
+  mut named = Map<int, bool>()
+  for op in ops:
+    if op is Jump: now named[op.label] = true
+    if op is Branch: now named[op.label] = true
+  let mut out: List<Op> = []
+  let changed = false
+  let dead = false
+  let at = 0
+  while at < ops.length():
+    op = ops.get(at) ?: break
+    let keep = true
+    if op is Place:
+      if named.has(op.label): now dead = false else: now keep = false
+    elif dead:
+      now keep = false
+    // A jump or branch to the label just after it falls there either
+    // way, as a `Branch` and the `Jump` after it to the same label leave
+    // one (`invertBranches`). A kept branch never goes to the next label.
+    elif op is Jump and jumpsToNext(ops, at, op.label):
+      now keep = false
+    elif op is Branch and jumpsToNext(ops, at, op.label):
+      now keep = false
+    if keep:
+      if changed: now out.push(op)
+      if op is Jump or op is Return: now dead = true
+    elif not changed:
+      now out = ops.take(at)
+      now changed = true
+    now at = at.add(1, saturate)
+  if changed: out else: null

@@ -1,0 +1,519 @@
+#!/usr/bin/env -S lsc run
+// install.lsc: puts the pinned Chrome for Testing on this Linux host for the tests that run
+// headless Chrome (tests/support/chrome.rs and, until it moved to
+// another repository on Nov 28 2026, the browser host's cdp.mjs look for /opt/chrome-for-testing/chrome-linux64/chrome).
+//
+// The host fetches the build itself, from Google's CDN, and checks its sha256 against the pin
+// below before it unpacks it. Never stream Chrome from the Mac: its upload is shared with
+// Note's replies, and on Nov 7 2026 three 180 MB copies sent from the Mac at once took it to
+// 24 Mbit/s against a 10 Mbit/s budget. In a checkout on the host:
+//
+//   lsc run tools/chrome-for-testing/install.lsc
+//   lsc run tools/chrome-for-testing/install.lsc -- --root '~/.cache/chrome-for-testing'
+//
+// The tests run it themselves, with the lsc they built, when a host has no pinned Chrome
+// (tests/support/chrome.rs, `fetch_chrome`).
+//
+// The cache is shared and versioned, under <root> (default /opt/chrome-for-testing, written with
+// sudo when this user can't):
+//   <root>/<version>/chrome-linux64/    each build, unpacked once and kept
+//   <root>/chrome-linux64 -> <version>/chrome-linux64    the pinned one, the path the tests use
+//   <root>/.lock    the lock that two runs at once take turns on
+// A run with the pinned build already there downloads nothing. An older install that is a
+// plain folder at <root>/chrome-linux64 stays where it is when it is the pinned version, and
+// otherwise moves to <root>/<its version>/chrome-linux64 before the link replaces it, so
+// nothing is deleted. Two runs at once on one host take turns (`fs.lock` on <root>/.lock, made
+// writable by every user when <root> is root's, so that any user with sudo can take it).
+//
+// Options: --root <dir> (a cache with no sudo; point LSC_CHROME and CHROME at
+// <dir>/chrome-linux64/chrome). It needs curl, and unpacks with unzip, or where there is none
+// (two CI hosts on Nov 7 2026) with its own zip reader, lsc/gzip's inflate. The CFT_*
+// variables are for tools/chrome-for-testing/test_install.lsc: CFT_VERSION, CFT_SHA256 and
+// CFT_URL take the pin's place, and CFT_UNZIP=lsc unpacks with the zip reader even where unzip
+// is. Prints the Chrome it leaves and its version last; exits 1 if it can't, naming the host,
+// and 2 on a usage error.
+
+import lsc/gzip
+import lsc/time
+
+// The pin. To move it: take the version from
+// https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json,
+// fetch its linux64 chrome-linux64.zip on a build host (never on the Mac) and put its sha256
+// here. 155.0.8059.39 is the build a CI host has run since Oct 13 2026; on Nov 7 the CDN's zip
+// unpacked to the same chrome binary, byte for byte (sha256 ed05e73a2cdf8753...).
+// tests/support/chrome.rs reads `pinned_version` from this line as the tests build.
+const pinned_version = "155.0.8059.39"
+const pinned_sha256 = "55672d1f392fd3e7b7a08621b6e804e6bcb39d40cf155504abb74b3a021ea8ea"
+
+// The longest Chrome may take to print its version, and a command its work.
+const version_ms = 60_000
+const command_ms = 600_000
+
+// curl's own limits (3 tries, each at most 300 s, all at most 600 s) and a margin.
+const fetch_ms = 1_200_000
+
+// The temp folders that hold a download, in $TMPDIR, which `sweepTemp` removes once stale.
+const temp_prefix = "cft-install-"
+
+// The largest file the zip reader writes: Chrome's own binary is about 280 MB.
+const entry_max_bytes = 2_000_000_000
+
+error struct Stop:
+  message: str
+
+// What to install: the pin, or the CFT_* variables in its place.
+struct Pin:
+  version: str
+  sha256: str
+  url: str
+
+struct Ran:
+  status: int
+  out: str
+  err: str
+
+fn usage() -> str:
+  "usage: install.lsc [--root <dir>]"
+
+// `s` when it is set and not empty, as the shell's `${v:-...}` reads it.
+fn setTo(s: str | null) -> str | null:
+  if s is str and s != "": return s
+  null
+
+fn pinFrom[env]() -> Pin:
+  version = setTo(env.getRaw("CFT_VERSION")?.textLossy()) ?: pinned_version
+  url = f'https://storage.googleapis.com/chrome-for-testing-public/${version}/linux64/chrome-linux64.zip'
+  Pin(
+    version: version
+    sha256: setTo(env.getRaw("CFT_SHA256")?.textLossy()) ?: pinned_sha256
+    url: setTo(env.getRaw("CFT_URL")?.textLossy()) ?: url
+  )
+
+fn allDigits(s: str) -> bool:
+  for c in s.bytes():
+    if c < 48 or c > 57: return false
+  true
+
+// Four numbers with dots between, as 155.0.8059.39.
+fn isVersion(s: str) -> bool:
+  parts = s.split(".")
+  if parts.length() != 4: return false
+  for p in parts:
+    if p == "" or not allDigits(p): return false
+  true
+
+fn isSha256(s: str) -> bool:
+  if s.length() != 64: return false
+  for c in s.bytes():
+    if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)): return false
+  true
+
+// The folder that holds `path`: `/` for one at the top, `.` for a bare name.
+fn parentOf(path: str) -> str:
+  at = path.lastIndexOf("/")
+  if at is int:
+    if at == 0: return "/"
+    return path.slice(0, at) ?: "."
+  "."
+
+// The last word of `s`, as awk's `$NF`.
+fn lastWord(s: str) -> str:
+  words = [for w in s.split(" "): w.trim()].filter(w => w != "")
+  words.get(words.length() - 1) ?: ""
+
+// `~` and `~/...` under the home folder, as the shell expands them.
+fn expandHome(path: str, home: str) -> str:
+  if path == "~": return home
+  if rest := path.stripPrefix("~/"): return home + "/" + rest
+  path
+
+// The root folder from the arguments, or the usage error. `lsc run install.lsc -- --root x`
+// passes the `--` on.
+fn rootFrom(all: List<str>) -> str | Stop:
+  argv = if (all.get(0) ?: "") == "--": (all.slice(1, all.length()) ?: all) else: all
+  let root = "/opt/chrome-for-testing"
+  let i = 0
+  while i < argv.length():
+    a = argv.get(i) ?: ""
+    if a == "--root":
+      next = argv.get(i + 1) ?: ""
+      if next == "": return Stop(message: "--root needs a folder")
+      now root = next
+      now i = i + 2
+    elif value := a.stripPrefix("--root="):
+      now root = value
+      now i = i + 1
+    else:
+      return Stop(message: usage())
+  root
+
+// Runs `argv` to its end with this program's environment, in at most `timeout_ms`.
+fn run[proc, env](argv: List<str>, timeout_ms: int) -> Ran | IoError:
+  path = argv.get(0) ?: ""
+  rest: List<str> = argv.slice(1, argv.length()) ?: []
+  o <= proc.output(path, args: rest, inherit: true, timeout_ms: timeout_ms, max_bytes: 16_777_216)!
+  Ran(status: o.status, out: o.stdout.textLossy(), err: o.stderr.textLossy())
+
+// Runs `argv`, through `sudo -n` when `sudo`: null, or a Stop that names the command and says
+// what it printed.
+fn op[proc, env](sudo: bool, argv: List<str>) -> null | Stop:
+  full = if sudo: ["sudo", "-n", ...argv] else: argv
+  r <= run(full, command_ms)
+  if r is IoError: return Stop(message: f'${full.join(" ")}: ${r.message}')
+  if r.status != 0: return Stop(message: f'${full.join(" ")} exited ${r.status}: ${r.err.trim()}')
+  null
+
+// What a Chrome prints for --version, its trailing space dropped, or "" when it doesn't run.
+fn chromeVersion[proc, env](chrome: str) -> str:
+  r <= run([chrome, "--version"], version_ms)
+  if r is Ran: return r.out.trimEnd()
+  ""
+
+// Whether this user can write to `dir`, as the shell's `[[ -w dir ]]` asks.
+fn writable[proc, env](dir: str) -> bool:
+  r <= run(["test", "-w", dir], version_ms)
+  r is Ran and r.status == 0
+
+fn isDir[fs](path: str) -> bool:
+  info <= fs.info(path)
+  info is FileInfo and info.kind == "dir"
+
+fn there[fs](path: str) -> bool:
+  found <= fs.exists(path)
+  found is bool and found
+
+// A Stop that names `path` for an IoError, else null.
+fn failed(path: str, r: null | IoError) -> null | Stop:
+  if r is IoError: return Stop(message: f'${path}: ${r.message}')
+  null
+
+// A name in a zip that stays inside the folder it is unpacked in: relative, with no `..`.
+fn safeName(name: str) -> bool:
+  if name == "" or name.startsWith("/") or name.contains("\\"): return false
+  for part in name.split("/"):
+    if part == "..": return false
+  true
+
+// Unpacks the zip `zip` into the folder `into`, which is there, as unzip does: each entry's
+// file, folder or link, with the mode bits the zip gives it. It reads the central directory,
+// then each entry's data, stored or deflated, and checks its CRC-32 and length. It refuses a
+// zip64 archive, an encrypted entry, a name or link that is not UTF-8, and one that leads out
+// of `into`. Mode bits and links are read only from an entry made on Unix, as unzip reads them.
+// The zip and each entry are in memory: about 1.1 GB at most for Chrome's.
+fn unzipInto[fs](zip: Bytes, into: str) -> null | Stop:
+  bad = why => Stop(message: "the zip " + why)
+  // The end of central directory record: its signature, PK 5 6, in the last 22 bytes and the
+  // 64 KiB a comment may take.
+  tail_from = (zip.length() - 65_557).max(0)
+  found = (zip.slice(tail_from) ?: Bytes()).lastIndexOf(Bytes([0x50, 0x4b, 0x05, 0x06]))
+  if found is null: return bad("has no end of central directory record")
+  at = found.add(tail_from, saturate)
+  count = int(zip.u16Le(at.add(10, saturate)) ?: 0)
+  let p = int(zip.u32Le(at.add(16, saturate)) ?: 0)
+  if count == 0xffff or p == 0xffffffff: return bad("is zip64, which this reader doesn't take")
+  let n = 0
+  while n < count:
+    if (zip.u32Le(p) ?: 0) != 0x02014b50: return bad(f'has no central directory entry at byte ${p}')
+    // The high byte of "version made by": 3 is Unix, whose attributes hold the mode.
+    made_on = int(zip.u16Le(p.add(4, saturate)) ?: 0).shiftRight(8)
+    flags = int(zip.u16Le(p.add(8, saturate)) ?: 0)
+    method = int(zip.u16Le(p.add(10, saturate)) ?: 0)
+    crc = zip.u32Le(p.add(16, saturate)) ?: 0
+    packed = int(zip.u32Le(p.add(20, saturate)) ?: 0)
+    size = int(zip.u32Le(p.add(24, saturate)) ?: 0)
+    name_len = int(zip.u16Le(p.add(28, saturate)) ?: 0)
+    extra_len = int(zip.u16Le(p.add(30, saturate)) ?: 0)
+    comment_len = int(zip.u16Le(p.add(32, saturate)) ?: 0)
+    attrs = int(zip.u32Le(p.add(38, saturate)) ?: 0)
+    local = int(zip.u32Le(p.add(42, saturate)) ?: 0)
+    name_at = p.add(46, saturate)
+    name_text = (zip.slice(name_at, name_at.add(name_len, saturate)) ?: Bytes()).text()
+    now p = name_at.add(name_len, saturate).add(extra_len, saturate).add(comment_len, saturate)
+    now n = n + 1
+    if name_text is Utf8Error: return bad(f'names entry ${n} in bytes that are not UTF-8')
+    name = name_text
+    if not safeName(name): return bad(f'names ${name}, which leads out of ${into}')
+    if flags.bitAnd(1) != 0: return bad(f'encrypts ${name}')
+    unix = if made_on == 3: attrs.shiftRight(16) else: 0
+    kind = unix.bitAnd(0o170000)
+    mode = unix.bitAnd(0o777)
+    path = into + "/" + (name.stripSuffix("/") ?: name)
+    if name.endsWith("/") or kind == 0o040000:
+      made <= fs.makeDirs(path, mode: 0o755)
+      failed(path, made)!
+      continue
+    if (zip.u32Le(local) ?: 0) != 0x04034b50: return bad(f'has no local header for ${name}')
+    local_name_len = int(zip.u16Le(local.add(26, saturate)) ?: 0)
+    local_extra_len = int(zip.u16Le(local.add(28, saturate)) ?: 0)
+    data_at = local.add(30, saturate).add(local_name_len, saturate).add(local_extra_len, saturate)
+    raw = zip.slice(data_at, data_at.add(packed, saturate))
+    if raw is null: return bad(f'ends inside ${name}')
+    let body = raw
+    if method == 8:
+      inflated = gzip.inflate(raw, entry_max_bytes)
+      if inflated is ParseError:
+        return bad(f'holds ${name}, which does not inflate: ${inflated.message}')
+      if inflated is IoError:
+        return bad(f'holds ${name}, which does not inflate: ${inflated.message}')
+      now body = inflated
+    elif method != 0:
+      return bad(f'packs ${name} with method ${method}, not stored (0) or deflated (8)')
+    if body.length() != size or gzip.crc32(body) != crc:
+      return bad(f'holds ${name}, whose length or CRC-32 is not its own')
+    above <= fs.makeDirs(parentOf(path), mode: 0o755)
+    failed(parentOf(path), above)!
+    if kind == 0o120000:
+      target_text = body.text()
+      if target_text is Utf8Error: return bad(f'links ${name} to bytes that are not UTF-8')
+      target = target_text
+      if target.startsWith("/") or not safeName(target):
+        return bad(f'links ${name} to ${target}, out of ${into}')
+      linked <= fs.symlink(target, path)
+      failed(path, linked)!
+      continue
+    wrote <= fs.writeBytes(path, body, createNew: true)
+    failed(path, wrote)!
+    if mode != 0:
+      moded <= fs.chmod(path, mode: mode)
+      failed(path, moded)!
+  null
+
+fn main[args, env, fs, proc, clock, log]() -> int in 0..255:
+  _ = proc.umask(0o022)  // the cache is shared and runs Chrome: no group- or world-writable folders
+  host = env.hostname() catch "this host"
+  root = rootFrom(args.list())
+  if root is Stop:
+    _ <= log.err(root.message)
+    return 2
+  r <= install(root)
+  if r is Stop:
+    _ <= log.err(f'chrome-for-testing on ${host}: ${r.message}')
+    return 1
+  _ <= log.out(r)
+  0
+
+fn say[log](what: str):
+  _ <= log.err("chrome-for-testing: " + what)
+
+// Installs the pin under `asked`, the --root as given: the line that names the Chrome it
+// leaves, or why it can't.
+fn install[env, fs, proc, clock, log](asked: str) -> str | Stop:
+  pin = pinFrom()
+  if env.platform != "linux":
+    return Stop(
+      message: "this installs Chrome for Testing on Linux; macOS uses Google Chrome's own app"
+    )
+  if not isVersion(pin.version):
+    return Stop(message: f'the pinned version \'${pin.version}\' is not a version')
+  if not isSha256(pin.sha256): return Stop(message: "the pinned sha256 is not one")
+  for v in ["CFT_VERSION", "CFT_SHA256", "CFT_URL"]:
+    if setTo(env.getRaw(v)?.textLossy()) is str:
+      await say(
+        f'${v} is set: installing ${pin.version} from ${pin.url}, not the pin in this program'
+      )
+  home = env.getRaw("HOME")?.textLossy() ?: ""
+  let root = expandHome(asked, home)
+  want = "Google Chrome for Testing " + pin.version
+
+  // 1. The pinned build already in place: nothing to fetch, lock or write.
+  if chromeVersion(root + "/chrome-linux64/chrome").await == want:
+    return f'${root}/chrome-linux64/chrome: ${want} (already there)'
+
+  // Writes to <root> go through sudo when this user can't make or write it.
+  let parent = root
+  while not there(parent).await and parent != "/" and parent != ".":
+    now parent = parentOf(parent)
+  sudo = not writable(parent).await
+  if sudo:
+    ok <= run(["sudo", "-n", "true"], version_ms)
+    if not (ok is Ran and ok.status == 0):
+      return Stop(
+        message: f'${root} is not writable and sudo needs a password: use --root <dir> for a cache of your own'
+      )
+  await op(sudo, ["mkdir", "-p", root])!
+  real <= fs.realPath(root)
+  if real is IoError: return Stop(message: f'${root}: ${real.message}')
+  now root = real
+  link = root + "/chrome-linux64"
+  // What root writes there must be root's alone: a folder another user can write would let
+  // them put a link where root then writes (/opt/chrome-for-testing is root's, mode 755, on
+  // every host on Nov 7 2026).
+  if sudo:
+    info <= fs.info(root)
+    if not (info is FileInfo and info.rootOwned and info.mode.bitAnd(0o022) == 0):
+      return Stop(
+        message: f'${root} is not root\'s own folder, or others can write to it, so this does not write to it as root: use --root <dir> for a cache of your own'
+      )
+
+  // Take turns with any other run on this host. Under sudo the lock file is made by root and
+  // left writable by every user, so another user with sudo can take it too (also one that
+  // root made 0600 by running this itself). The run that waited finds the build in place.
+  lock_path = root + "/.lock"
+  if sudo and not writable(lock_path).await:
+    await op(true, ["touch", lock_path])!
+    await op(true, ["chmod", "0666", lock_path])!
+  // 20 minutes, longer than one fetch can take, so a stuck run doesn't hold the rest. A
+  // literal: lsc refuses a constant here as an unlabeled deadline.
+  held <= fs.lock(lock_path, timeout_ms: 1_200_000)
+  if held is TimedOutError:
+    return Stop(message: f'another run has held the lock on ${root} for 20 minutes')
+  if held is IoError: return Stop(message: f'${lock_path}: ${held.message}')
+  let lock = held
+  done <= locked(pin, root, link, want, sudo)
+  now lock.close()
+  done
+
+// The rest of `install`, under the lock.
+fn locked[env, fs, proc, clock, log](
+  pin: Pin
+  root: str
+  link: str
+  want: str
+  sudo: bool
+) -> str | Stop:
+  if chromeVersion(link + "/chrome").await == want:
+    return f'${link}/chrome: ${want} (already there)'
+  // Part-unpacked folders of runs that were killed: the lock means none is in use.
+  listed <= fs.list(root)
+  for name in listed catch []:
+    if isDir(root + "/" + name).await:
+      inside <= fs.list(root + "/" + name)
+      for sub in inside catch []:
+        part = root + "/" + name + "/" + sub
+        if sub.startsWith(".part-") and isDir(part).await: await op(sudo, ["rm", "-rf", part])!
+
+  // 2. <root>/<version>/chrome-linux64 appears only whole (the rename at the end of step 3),
+  //    so a build already there was unpacked by an earlier run, and is only linked.
+  dest = f'${root}/${pin.version}/chrome-linux64'
+
+  // 3. Fetch, check and unpack it, into a folder of its own, then rename that into place, so a
+  //    half-unpacked build is never at <root>/<version>/chrome-linux64.
+  if not isDir(dest).await:
+    await sweepTemp()
+    made <= fs.makeTempDir(temp_prefix)
+    if made is IoError: return Stop(message: "a temp folder: " + made.message)
+    part = f'${root}/${pin.version}/.part-${proc.selfPid()}'
+    fetched <= fetchInto(pin, made, part, dest, sudo)
+    _ <= fs.removeTree(made)
+    _ <= op(sudo, ["rm", "-rf", part])
+    fetched!
+
+  ver <= chromeVersion(dest + "/chrome")
+  if ver != want:
+    let missing = ""
+    libs <= run(["ldd", dest + "/chrome"], version_ms)
+    if libs is Ran:
+      for line in libs.out.lines():
+        if line.contains("not found"):
+          now missing = missing + (line.trim().split(" ").get(0) ?: "") + " "
+    shown = if ver == "": "nothing" else: ver
+    why = if missing == "":
+      ""
+    else:
+      f'; missing libraries: ${missing}(the packages are listed in ${dest}/deb.deps)'
+    return Stop(message: f'${dest}/chrome prints \'${shown}\' for --version, not \'${want}\'${why}')
+
+  // 4. Point <root>/chrome-linux64 at it. An older plain folder there moves into the cache
+  //    under its own version first, right before the new link is renamed in; a link is
+  //    replaced in one rename.
+  fresh = f'${link}.new-${proc.selfPid()}'
+  await op(sudo, ["ln", "-sfn", pin.version + "/chrome-linux64", fresh])!
+  if isDir(link).await:
+    let old = lastWord(chromeVersion(link + "/chrome").await)
+    if not isVersion(old): now old = "unknown"
+    let aside = f'${root}/${old}/chrome-linux64'
+    if there(aside).await:
+      now aside = aside + ".moved-" + time.fromMs(clock.nowMs()).strftime("%Y%m%dT%H%M%SZ")
+    await say(f'moving the older ${link} (version ${old}) to ${aside}')
+    await op(sudo, ["mkdir", "-p", parentOf(aside)])!
+    await op(sudo, ["mv", "-T", link, aside])!
+  await op(sudo, ["mv", "-T", fresh, link])!
+  if chromeVersion(link + "/chrome").await != want:
+    return Stop(message: f'${link}/chrome does not run as ${want} after linking it')
+  f'${link}/chrome: ${want} (installed)'
+
+// The temp folders of runs killed before they removed theirs: this user's, named
+// `temp_prefix`, untouched for 2 hours (a fetch takes 20 minutes at most). Each holds a
+// 180 MB zip.
+fn sweepTemp[env, fs, clock]():
+  dir = env.tempDir()
+  listed <= fs.listInfo(dir)
+  for entry in listed catch []:
+    stale = clock.nowMs() - entry.info.modifiedMs > 7_200_000
+    if (
+      entry.name.startsWith(temp_prefix)
+      and entry.info.kind == "dir"
+      and entry.info.mine
+      and stale
+    ):
+      _ <= fs.removeTree(entry.path)
+
+// Fetches the pin's zip into the temp folder `tmp`, checks its sha256, unpacks it into `part`
+// and renames its chrome-linux64 to `dest`. The caller removes `tmp` and `part`.
+fn fetchInto[env, fs, proc, log](
+  pin: Pin
+  tmp: str
+  part: str
+  dest: str
+  sudo: bool
+) -> null | Stop:
+  zip = tmp + "/chrome-linux64.zip"
+  await say("fetching " + pin.url)
+  got <= run(
+    [
+      "curl"
+      "-fsSL"
+      "--retry"
+      "3"
+      "--retry-delay"
+      "5"
+      "--retry-max-time"
+      "600"
+      "--connect-timeout"
+      "30"
+      "--max-time"
+      "300"
+      "-o"
+      zip
+      pin.url
+    ]
+    fetch_ms
+  )
+  if got is IoError:
+    return Stop(
+      message: f'could not fetch ${pin.url}: curl: ${got.message} (sudo apt-get install -y curl)'
+    )
+  if got.status != 0: return Stop(message: f'could not fetch ${pin.url}: ${got.err.trim()}')
+  bytes <= fs.readBytes(zip)
+  if bytes is IoError: return Stop(message: f'${zip}: ${bytes.message}')
+  sum = hash.sha256(bytes).finish().hex()
+  if sum != pin.sha256:
+    return Stop(
+      message: f'the download\'s sha256 is ${sum}, not the pinned ${pin.sha256}: nothing installed'
+    )
+  await op(sudo, ["mkdir", "-p", parentOf(part)])!
+  await op(sudo, ["mkdir", part])!
+  unzip <= run(["unzip", "-v"], version_ms)
+  if (
+    unzip is Ran
+    and unzip.status == 0
+    and (setTo(env.getRaw("CFT_UNZIP")?.textLossy()) ?: "unzip") == "unzip"
+  ):
+    await op(sudo, ["unzip", "-q", zip, "-d", part])!
+  elif sudo:
+    // The reader writes as this user: unpack into the temp folder, then copy in as root.
+    mine = tmp + "/unpacked"
+    made <= fs.makeDirs(mine, mode: 0o755)
+    failed(mine, made)!
+    await unzipInto(bytes, mine)!
+    await op(
+      true,
+      ["cp", "-R", "--preserve=mode,timestamps", mine + "/chrome-linux64", part + "/"]
+    )!
+  else:
+    await unzipInto(bytes, part)!
+  chrome <= fs.info(part + "/chrome-linux64/chrome", follow: true)
+  if not (chrome is FileInfo and chrome.kind == "file" and chrome.mode.bitAnd(0o111) != 0):
+    return Stop(message: "the zip has no chrome-linux64/chrome")
+  await op(sudo, ["mv", "-T", part + "/chrome-linux64", dest])!
+  null

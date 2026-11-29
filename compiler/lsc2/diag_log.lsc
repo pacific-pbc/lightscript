@@ -1,0 +1,1822 @@
+// A2's diagnostics log (docs/a2-diagnostics-log.md), as the Rust lsc
+// kept it: each diagnostic of a compile command, and
+// each success that follows a failure, is one JSON line in a local file. A
+// write never changes the command's output or status, and a write that
+// fails is silent. `diagRecord` logs one command; `diagnosticsTool` is
+// `lsc diagnostics summary [--top <n>] | path`.
+//
+// Where lsc2 cannot do what Rust does, it does the nearest thing:
+// 1. Rust opens the log with O_NOFOLLOW and O_NONBLOCK and then checks the
+//    open file: a regular file this user owns, with the device and inode
+//    the path had. `FileHandle.info` can inspect an opened file (the
+//    timings log uses it, timings_log.lsc), but this diagnostics-log path
+//    still checks the pathname before separate IO: it checks the path with
+//    `fs.info` (lstat), then
+//    appends with `fs.appendText`, which opens with O_NOFOLLOW
+//    (runtime/io.lsc, `openForWrite`), and reads with `fs.readBytes`. A
+//    link at the path is refused at the check and at the append. A file
+//    swapped in between the check and the open, by someone who can write
+//    the log's 0700 directory, is not: an append could go to a hard link
+//    to another file of this user's or wait on a FIFO, and a read could
+//    follow a link.
+// 2. Rust reads a success's last 64 KiB with a seek; lsc2 reads the whole
+//    log, so a log past lsc2's memory budget gets no success record.
+// 3. Rust compares owners with the real user id (`getuid`); `FileInfo`'s
+//    `mine` is the effective one. They differ only in a setuid program.
+// 4. Rust's new directory and file take the umask; lsc2's are exactly
+//    0700 and 0600, the modes lsc corrects them to.
+// 5. `lsc` is Cargo.toml's version, which the Rust lsc wrote
+//    (`diagVersion`).
+// 6. Rust keeps a path's bytes; lsc2 reads the environment with U+FFFD for
+//    bytes that are not UTF-8. A log path with U+FFFD logs nothing and
+//    makes no directory, and `diagnostics summary` stands aside at it.
+
+import sha256
+
+// The commands whose diagnostics are logged: lsc's compile commands (as
+// the Rust lsc's `LOGGED` listed them),
+// and `caps`, `migrate`, `schema` and `sources`, which main.lsc logs too:
+// without them here their records said "unknown command", 12 of them in
+// the 7 days to Nov 21 2026 (a survey of agent hosts).
+fn diagLogged() -> List<str>:
+  ["check", "build", "run", "ir", "fmt", "fix", "catalog", "caps", "migrate", "schema", "sources"]
+
+// A log at or past this size is renamed to `<path>.1` before a write.
+fn diagMaxBytes() -> int:
+  8388608
+
+// How much of the log's end a success reads for its failure.
+fn diagTailBytes() -> int:
+  65536
+
+// The longest excerpt line, `before` or `after` line, in bytes.
+fn diagLineBytes() -> int:
+  160
+
+// The longest message, in bytes.
+fn diagMessageBytes() -> int:
+  400
+
+// The `lsc` field: the version in Cargo.toml, which the Rust lsc wrote
+// (`env!("CARGO_PKG_VERSION")`).
+fn diagVersion() -> str:
+  "0.1.0"
+
+// The `build` the records carry until `diagRecord` knows it writes one:
+// a control character, which no `build` holds, so the swap for the real
+// one (`diagBuild`) touches nothing else; jsonText writes it escaped.
+fn diagBuildPending() -> str:
+  "\u{1}build"
+
+// The `build` field: which compiler wrote the record, so a count can
+// tell errors that an older build gave from a newer one's (tools/diag-families'
+// `--since-release`). A release carries its
+// commit (home.lsc, `carriedCommit`, the one `lsc --version` prints): its
+// id, `lsc-` and the commit's first 8 hex digits, as
+// release-hashes/releases/lsc-<8>.json names it. Any other build carries
+// none, and cannot know its git commit: "dev". A region that cannot be
+// read is "dev" too: the record is still written.
+fn diagBuild[args, fs.read]() -> str:
+  commit <= carriedCommit()
+  if commit is str: return "lsc-" + (commit.slice(0, 8) ?: commit)
+  "dev"
+
+// The kind of an error that names no `.lsc` position. Its message is not
+// logged, only its masked shape (`diagShape`).
+fn diagUnpositioned() -> str:
+  "error with no source position"
+
+// The shape of an error with no `.lsc` position (`diagUnpositioned`), so a
+// survey can tell such errors apart without the log holding their text,
+// which may hold a secret: its first line, without a leading `error: `,
+// each backtick span as `` `_` ``, and each word as `_` unless it is a
+// plain lowercase word of at most 12 letters (`diagShapeWord`), so a path, a
+// number, a key, a `KEY=value` pair, a mixed-case or long name, or any token
+// with a digit or `/`, `=`, `_` or `-` never reaches the log; a plain
+// lowercase word of at most 12 letters, such as a bare argument `foo`, is
+// kept. Punctuation around a word stays, as in `cannot
+// read _: not found`. The survey of Nov 21 2026 found about 96 such
+// errors a week on four agent hosts, with nothing logged to say what
+// they were.
+fn diagShape(message: str) -> str:
+  let first = message.split("\n").get(0) ?: ""
+  if first.startsWith("error: "): now first = first.slice(7, first.length()) ?: ""
+  mut words: List<str> = []
+  let i = 0
+  for part in first.split("`"):
+    if i % 2 == 1:
+      now words.push("`_`")
+    else:
+      for word in part.split(" "):
+        if word == "": continue
+        now words.push(diagShapeWord(word))
+    now i = i.add(1, saturate)
+  joinTexts(words, " ")
+
+// `word` as `diagShape` keeps it: itself where, after any of `,:;.?!()`
+// at its ends, it is 1 to 12 lowercase ASCII letters; else `_` with those
+// ends kept.
+fn diagShapeWord(word: str) -> str:
+  bytes = word.bytes()
+  let start = 0
+  let end = bytes.length()
+  while start < end and diagShapeEdge(int(byteAt(bytes, start))):
+    now start = start.add(1, saturate)
+  while end > start and diagShapeEdge(int(byteAt(bytes, end.sub(1, saturate)))):
+    now end = end.sub(1, saturate)
+  head = word.slice(0, start) ?: ""
+  tail = word.slice(end, word.length()) ?: ""
+  core = word.slice(start, end) ?: ""
+  let plain = core.length() >= 1 and core.length() <= 12
+  for b in core.bytes():
+    c = int(b)
+    if c < 97 or c > 122: now plain = false
+  if plain: return word
+  head + "_" + tail
+
+// Whether byte `c` is punctuation `diagShapeWord` keeps at a word's ends.
+fn diagShapeEdge(c: int) -> bool:
+  [44, 58, 59, 46, 63, 33, 40, 41].contains(c)
+
+// The marker that replaces a token-like run.
+fn diagRedacted() -> str:
+  "[redacted]"
+
+// A closed, value-free observation of the evaluated automatic-fix gate.
+struct DiagFixOn {}
+
+struct DiagFixOffLsc {}
+
+struct DiagFixOffCi {}
+
+struct DiagFixOffFlag {}
+
+type DiagFixGate = DiagFixOn | DiagFixOffLsc | DiagFixOffCi | DiagFixOffFlag
+
+fn diagFixGateName(gate: DiagFixGate) -> str:
+  if gate is DiagFixOffLsc: return "off_lsc_fix"
+  if gate is DiagFixOffCi: return "off_ci"
+  if gate is DiagFixOffFlag: return "off_flag"
+  "on"
+
+// What a command printed that the log records: each warning line, and the
+// text of the error it failed with, as lsc's `Err` holds it, with the code
+// of each of its lines that has one (`DiagCoded`). `no_record`: the
+// command writes no record of its own, as for `lsc check --help`, which
+// checks nothing, and for `lsc check --each`, where it marks entry into
+// the dispatcher, before children start (check_each.lsc).
+struct DiagNotes:
+  mut warnings: List<str>
+  mut failure: str | null
+  mut codes: List<DiagCoded>
+  mut no_record: bool = false
+  compile_root: str = ""
+  mut compile_trace: CompileTrace | null = null
+  mut compile_cache: str = "unknown"
+  mut compile_result: str = ""
+  mut compile_error_rows: int = 0
+  // Each edit `lsc fix --saturate` wrote, one `edit` record each (`diagEditRecord`).
+  mut edits: List<DiagEdit> = []
+  // The `lsc fix` command that a failed `check`, `build`, `run` or `lsc
+  // fix --fluent` names on the line above its errors, with the sources,
+  // `--dep`s and `--target` it was given (tool_output.lsc, `fixCommand`,
+  // `fixCommandOf`); "" where none is set.
+  mut fix_command: str = ""
+  // The folders of its folder dependencies, its `--dep`s and those a
+  // deps.lsc lists (tool_output.lsc, `fixDepFolders`): an error in a file
+  // under one is a dependency's, which `lsc fix` on the program names but
+  // does not write, so it counts toward no line (`fixInDependency`).
+  mut fix_dep_dirs: List<str> = []
+  // The sources it was given: an error in a file under none of them is a
+  // dependency's too, as a package's path dependency's outside the
+  // program's folder (`fixInDependency`).
+  mut fix_roots: List<str> = []
+  // Whether a root's project keeps a `{name}`'s brace (fix.lsc,
+  // `fxBraceKept`): its brace error's `lsc fix` line is dropped
+  // (tool_output.lsc, `noted`).
+  mut brace_kept: bool = false
+  // Whether a failed check fixes and checks again (fix_on_build.lsc,
+  // `fixOnBuild`): `lsc check --each` reads it to fix each program that
+  // failed with errors `lsc fix` repairs, after the children have run.
+  mut fix_on_build: bool = false
+  mut fix_root_only: bool = false
+  // The folder holding the `.lsc-no-autofix` marker that kept the fix off (fix_on_build.lsc).
+  mut fix_marker: str = ""
+  // Whether a failure's lines are held, not printed (tool_output.lsc,
+  // `noted`), and those lines: a build or check whose fix runs prints the
+  // error that still stops it first, and these where the fix does not run
+  // or writes nothing, or before a wait for another command's fix
+  // (`fixTakeLock`) (fix_on_build.lsc, `FixSaid`).
+  mut hold: bool = false
+  // Whether the build's or check's own fix has run before this failure
+  // (main.lsc): a line that says `lsc fix` repairs an error it just left
+  // reads as a broken promise, so the line above the errors goes and each
+  // help that promises an edit says it waits on the other errors
+  // (tool_output.lsc, `fixPromisesLeft`).
+  mut fix_ran: bool = false
+  mut fix_gate: DiagFixGate | null = null
+  mut fix_attempted: bool = false
+  mut fix_stopping_rule: str = ""
+  // Only the extra outcome is deferred; diagnostics and compile summaries stay immediate.
+  mut fix_defer: bool = false
+  // Diagnostic text constructed for output, including held diagnostics.
+  // Never serialized: diagRecord reduces help to booleans.
+  mut rendered_failure: str | null = null
+  mut held: List<str> = []
+
+  fn warn(mut self, line: str):
+    mut lines = self.warnings
+    now self.warnings = []
+    now lines.push(line)
+    now self.warnings = lines
+
+fn diagNotes(compile_root: str = "") -> DiagNotes:
+  DiagNotes(warnings: [], failure: null, codes: [], compile_root: compile_root)
+
+// One edit an opt-in `lsc fix` rule wrote into a file: the rule's id,
+// the file's absolute path, the line there, the commit of the git
+// checkout that holds the file ("" where none is found), and the text
+// written. `lsc fix --saturate` keeps one for each of its edits, so that
+// a later read can follow each site's line from that commit to see
+// whether its author changed the mode.
+struct DiagEdit:
+  rule: str
+  file: str
+  line: int
+  commit: str
+  written: str
+
+// The `edit` record of `e`: no message, kind or excerpt, and the written
+// text redacted and cut as a source line is (`diagLoggedLine`).
+fn diagEditRecord[clock](base: DiagBase, e: DiagEdit) -> str:
+  let r = diagStr(diagStart(base, "edit"), "rule", e.rule)
+  now r = diagStr(r, "file", e.file)
+  now r = diagNum(r, "line", e.line)
+  if e.commit != "": now r = diagStr(r, "commit", e.commit)
+  diagFinish(diagStr(r, "written", diagLoggedLine(e.written)))
+
+// The commit of the git checkout that holds `path`, an absolute file
+// path: the nearest folder above it with a `.git`, a folder or a
+// worktree's `gitdir:` file, whose HEAD names the commit or a branch that
+// does, loose or packed; "" where none of that reads.
+fn diagCommitOf[fs.read](path: str) -> str:
+  let dir = diagParent(path)
+  let rounds = 0
+  while rounds < 256:
+    now rounds = rounds.add(1, saturate)
+    dot = diagJoin(dir, ".git")
+    head <= fs.readTextStrict(diagJoin(dot, "HEAD"))
+    if head is str:
+      commit <= diagCommitAt(dot, head)
+      return commit
+    link <= fs.readTextStrict(dot)
+    if link is str and link.startsWith("gitdir: "):
+      named = (link.slice(8, link.length()) ?: "").trim()
+      gitdir = if named.startsWith("/"): named else: diagJoin(dir, named)
+      linked <= fs.readTextStrict(diagJoin(gitdir, "HEAD"))
+      if linked is str:
+        commit <= diagCommitAt(gitdir, linked)
+        return commit
+      return ""
+    if dir == "/" or dir == ".": return ""
+    now dir = diagParent(dir)
+  ""
+
+// The commit `head`, the text of `gitdir`'s HEAD, names: itself, or its
+// branch's, read from `gitdir`, else from the common folder a worktree's
+// `commondir` names, loose or in `packed-refs`; "" where it does not read.
+fn diagCommitAt[fs.read](gitdir: str, head: str) -> str:
+  text = head.trim()
+  if not text.startsWith("ref: "): return (if diagHexCommit(text): text else: "")
+  ref = (text.slice(5, text.length()) ?: "").trim()
+  mut dirs: List<str> = [gitdir]
+  common <= fs.readTextStrict(diagJoin(gitdir, "commondir"))
+  if common is str:
+    named = common.trim()
+    now dirs.push(if named.startsWith("/"): named else: diagJoin(gitdir, named))
+  for dir in dirs:
+    loose <= fs.readTextStrict(diagJoin(dir, ref))
+    if loose is str and diagHexCommit(loose.trim()): return loose.trim()
+    packed <= fs.readTextStrict(diagJoin(dir, "packed-refs"))
+    if packed is str:
+      for line in packed.lines():
+        if line.endsWith(" " + ref):
+          sha = line.slice(0, line.length().sub(ref.length().add(1, saturate), saturate)) ?: ""
+          if diagHexCommit(sha): return sha
+  ""
+
+// Whether `text` is a commit id: 40 or 64 lowercase hex digits.
+fn diagHexCommit(text: str) -> bool:
+  n = text.length()
+  if n != 40 and n != 64: return false
+  for b in text.bytes():
+    c = int(b)
+    if not isDigit(c) and (c < 97 or c > 102): return false
+  true
+
+// A rendered error line, `file:line:col: error: message`, whose diagnostic
+// carries a code (`Diagnostic.code`), and that code. An error reaches the
+// log as its text, as lsc's `Err` holds it, so its codes go beside the
+// text (`codedError`, `diagCodes`); the text itself never shows one.
+struct DiagCoded:
+  line: str
+  code: str
+
+// The codes of `rendered`, the text of `d` as an error shows it: its
+// first line `d`'s, then a line for each of `d.also`, in order
+// (link.lsc, `alsoLines`). A help line names no position, so it is none
+// of them.
+fn diagCodes(rendered: str, d: Diagnostic) -> List<DiagCoded>:
+  mut out: List<DiagCoded> = []
+  let index = 0
+  for line in rendered.split("\n"):
+    if diagPosition(line, "error") is null: continue
+    let code = d.code
+    if index > 0:
+      now code = ""
+      if also := d.also.get(index.sub(1, saturate)): now code = also.code
+    if code != "": now out.push(DiagCoded(line: line, code: code))
+    now index = index.add(1, saturate)
+  out
+
+// The error `message`, the text of `d` as `--check` and the commands
+// report it, with `d`'s codes for the log (`diagCodes`).
+fn codedError(message: str, d: Diagnostic) -> CompileError:
+  CompileError(message: message, codes: diagCodes(message, d))
+
+// The code of the error line `line` among `codes`, or "".
+fn diagCodeOf(codes: List<DiagCoded>, line: str) -> str:
+  for c in codes:
+    if c.line == line: return c.code
+  ""
+
+// `dir` joined with `name`, as Rust's `Path::join` joins them: `name`
+// itself where it is absolute or `dir` is empty, else with one `/`
+// between.
+fn diagJoin(dir: str, name: str) -> str:
+  if name.startsWith("/") or dir == "": return name
+  if dir.endsWith("/"): return dir + name
+  dir + "/" + name
+
+// The log's path, or null when the log is off.
+// The values are read with U+FFFD for bytes that are not UTF-8, on
+// purpose (`diagValue`), so such a path logs nothing (gap 6).
+fn diagPath[env]() -> str | null:
+  if given := diagValue("LSC_DIAGNOSTICS_LOG"):
+    if given == "off": return null
+    if given != "": return given
+  state = diagValue("XDG_STATE_HOME") ?: ""
+  if state.startsWith("/"): return diagJoin(diagJoin(state, "lightscript"), "diagnostics.jsonl")
+  home = diagValue("HOME") ?: ""
+  if home == "": return null
+  diagJoin(home, ".local/state/lightscript/diagnostics.jsonl")
+
+// `name`'s value with U+FFFD for each part that is not UTF-8, or null:
+// `env.getRaw`'s bytes, decoded lossily on purpose, so that a log path
+// from a value that is not UTF-8 holds U+FFFD, which `diagLossless`
+// refuses, rather than read as unset and send the log to the default
+// path (gap 6).
+fn diagValue[env](name: str) -> str | null:
+  env.getRaw(name)?.textLossy()
+
+// Whether the log's path came from `LSC_DIAGNOSTICS_LOG`.
+fn diagOverride[env]() -> bool:
+  (diagValue("LSC_DIAGNOSTICS_LOG") ?: "") != ""
+
+fn diagRotated(path: str) -> str:
+  path + ".1"
+
+// `path` without the `/` and `.` components at its end, as Rust's
+// `Components::as_path` trims them: `a/b/.` is `a/b`, and `/` and a
+// leading `.` stay.
+fn diagTrimmed(path: str) -> str:
+  let rest = path
+  while true:
+    if rest.length() > 1 and rest.endsWith("/"):
+      now rest = rest.slice(0, rest.length().sub(1, saturate)) ?: ""
+    elif rest.endsWith("/."):
+      now rest = rest.slice(0, rest.length().sub(1, saturate)) ?: ""
+    else:
+      break
+  rest
+
+// The directory `path` is in, as Rust's `Path::parent` gives it, or `.`
+// where that is empty or there is none.
+fn diagParent(path: str) -> str:
+  trimmed = diagTrimmed(path)
+  if trimmed == "/": return "."
+  cut = trimmed.lastIndexOf("/") ?: return "."
+  if cut == 0: return "/"
+  diagTrimmed(trimmed.slice(0, cut) ?: "")
+
+// The caller label: `LSC_AGENT`, cut to a safe label; `claude-code`; or
+// `unknown`. No other environment value is logged.
+fn diagCaller[env]() -> str:
+  if label := (env.getRaw("LSC_AGENT")?.textLossy()):
+    mut out = Bytes.withCapacity(32)
+    for b in docAsciiLower(label).bytes():
+      c = int(b)
+      if out.length() < 32 and (isWord(c) or c == 45 or c == 46): now out.push(b)
+    if out.length() > 0: return textOf(out)
+  if (
+    (env.getRaw("CLAUDECODE")?.textLossy()) is str
+    or (env.getRaw("CLAUDE_CODE_ENTRYPOINT")?.textLossy()) is str
+  ):
+    return "claude-code"
+  "unknown"
+
+// `path` made absolute as Rust's `canonicalize` makes it, else joined to
+// the working directory `cwd`.
+fn diagAbsolute[fs.read](cwd: str, path: str) -> str:
+  real <= fs.realPath(path)
+  if real is str: return real
+  diagJoin(cwd, path)
+
+fn diagCwd[env]() -> str:
+  cwd = env.cwd()
+  if cwd is str: cwd else: ""
+
+// The named sources of a command: `.lsc` files and directories before `--`,
+// each absolute.
+fn diagNamedSources[env, fs.read](rest: List<str>) -> List<str>:
+  cwd = diagCwd()
+  mut out: List<str> = []
+  for a in rest:
+    if a == "--": break
+    if a.startsWith("-"): continue
+    let named = a.endsWith(".lsc")
+    if not named:
+      // `Path::is_dir`, which follows links (modules.lsc).
+      directory <= linkedDirectory(a)
+      now named = directory
+    if named:
+      shown <= diagAbsolute(cwd, a)
+      now out.push(shown)
+  out
+
+// A short lowercase word, such as `compile`: `[a-z][a-z0-9-]{0,19}`.
+fn diagCommandWord(word: str) -> bool:
+  bytes = word.bytes()
+  if bytes.length() == 0 or bytes.length() > 20: return false
+  first = byteAt(bytes, 0)
+  if first < 97 or first > 122: return false
+  for b in bytes:
+    c = int(b)
+    if not ((c >= 97 and c <= 122) or isDigit(c) or c == 45): return false
+  true
+
+// The fields every record starts with.
+struct DiagBase:
+  command: str
+  caller: str
+  target: str
+  // The compiler that wrote the record (`diagBuild`).
+  build: str
+  compile_trace: CompileTrace | null = null
+  fix_gate: DiagFixGate = DiagFixOn()
+
+// `out`, an object being written, with `key` and its `:` after it.
+fn diagKey(out: str, key: str) -> str:
+  comma = if out != "" and not out.endsWith("{"): "," else: ""
+  out + comma + jsonText(key) + ":"
+
+fn diagStr(out: str, key: str, value: str) -> str:
+  diagKey(out, key) + jsonText(value)
+
+fn diagNum(out: str, key: str, value: int) -> str:
+  diagKey(out, key) + value.text()
+
+// A failed guess: its kind, its text and the language it came from.
+struct DiagGuess:
+  kind: str
+  text: str
+  from: str | null
+
+fn diagGuessed(out: str, guess: DiagGuess) -> str:
+  let field = diagKey(out, "guess")
+  now field = (
+    field
+    + "{\"kind\":"
+    + jsonText(guess.kind)
+    + ",\"text\":"
+    + jsonText(diagCut(guess.text, 80))
+  )
+  if from := guess.from: now field = field + ",\"from\":" + jsonText(from)
+  field + "}"
+
+fn diagFinish(out: str) -> str:
+  out + "}\n"
+
+// A record's first fields, up to its outcome.
+fn diagStart[clock](base: DiagBase, outcome: str) -> str:
+  ms = clock.nowMs()
+  time = if ms > 0: ms / 1000 else: 0
+  let r = diagNum("{", "v", 1)
+  now r = diagNum(r, "time", time)
+  now r = diagStr(r, "lsc", diagVersion())
+  now r = diagStr(r, "build", base.build)
+  if trace := base.compile_trace:
+    now r = diagStr(r, "compile_id", trace.id)
+    now r = diagStr(r, "root_compile_id", trace.root)
+  else:
+    now r = r + ",\"compile_id\":null,\"root_compile_id\":null"
+  now r = diagStr(r, "command", base.command)
+  now r = diagStr(r, "caller", base.caller)
+  now r = diagStr(r, "target", base.target)
+  now r = diagStr(r, "outcome", outcome)
+  now r = diagStr(r, "fix_gate", diagFixGateName(base.fix_gate))
+  r
+
+// A record with the message, redacted and cut, and its kind.
+fn diagStartMessage[clock](base: DiagBase, outcome: str, message: str) -> str:
+  diagStartCoded(base, outcome, message, "")
+
+// `diagStartMessage`, with the diagnostic's code after its kind, unless it
+// is "".
+fn diagStartCoded[clock](base: DiagBase, outcome: str, message: str, code: str) -> str:
+  cut = diagCut(diagRedact(message), diagMessageBytes())
+  let r = diagStr(diagStart(base, outcome), "kind", diagKind(cut))
+  if code != "": now r = diagStr(r, "code", code)
+  diagStr(r, "message", cut)
+
+// Whether byte `c` can be part of a token-like run.
+fn diagTokenByte(c: int in 0..255) -> bool:
+  isLetter(c) or isDigit(c) or c == 43 or c == 47 or c == 61 or c == 95 or c == 45
+
+// `s` with each token-like run replaced by `[redacted]`: 24 or more of
+// `A-Z a-z 0-9 + / = _ -` with at least one digit, the shape of a base64,
+// hex or `sk-...` key. Long identifiers without a digit are kept.
+fn diagRedact(s: str) -> str:
+  bytes = s.bytes()
+  mut out = Bytes.withCapacity(bytes.length())
+  let start = 0
+  let digit = false
+  let i = 0
+  while i <= bytes.length():
+    c = byteAt(bytes, i)
+    if i < bytes.length() and diagTokenByte(c):
+      (if isDigit(c): now digit = true)
+    else:
+      run = bytes.slice(start, i) ?: Bytes.withCapacity(0)
+      if run.length() >= 24 and digit:
+        now out.append(diagRedacted().bytes())
+      else:
+        now out.append(run)
+      if i < bytes.length(): now out.push(c.to(uint8, wrap))
+      now start = i.add(1, saturate)
+      now digit = false
+    now i = i.add(1, saturate)
+  textOf(out)
+
+// `s` cut to at most `max` bytes, on a character boundary.
+fn diagCut(s: str, max: int) -> str:
+  bytes = s.bytes()
+  if bytes.length() <= max: return s
+  let end = max
+  while end > 0 and byteAt(bytes, end).bitAnd(192) == 128:
+    now end = end.sub(1, saturate)
+  textOf(bytes.slice(0, end) ?: Bytes.withCapacity(0))
+
+// A source line as the log holds it: redacted, then cut.
+fn diagLoggedLine(line: str) -> str:
+  diagCut(diagRedact(line), diagLineBytes())
+
+// The message with each backtick span as `` `_` `` and each run of digits
+// outside a span as `N`: the stand-in for an error code.
+fn diagKind(message: str) -> str:
+  bytes = message.bytes()
+  mut out = Bytes.withCapacity(bytes.length())
+  let mut span = Bytes.withCapacity(0)
+  let open = false
+  let digits = false
+  for b in bytes:
+    c = int(b)
+    if open:
+      if c == 96:
+        now open = false
+        now out.append("`_`".bytes())
+      else:
+        now span.push(b)
+    elif c == 96:
+      now open = true
+      now span = Bytes.withCapacity(0)
+      now digits = false
+    elif isDigit(c):
+      if not digits: now out.push(78)
+      now digits = true
+    else:
+      now digits = false
+      now out.push(b)
+  if open:
+    now out.push(96)
+    now out.append(span)
+  textOf(out)
+
+// The backtick spans of a message.
+fn diagSpans(message: str) -> List<str>:
+  mut out: List<str> = []
+  let i = 0
+  for part in message.split("`"):
+    if i % 2 == 1: now out.push(part)
+    now i = i.add(1, saturate)
+  out
+
+// An unsigned decimal, as Rust's `parse::<u64>` reads one: an optional
+// `+`, then digits. A value past `max` is null.
+fn diagUnsigned(text: str, max: int) -> int | null:
+  let digits = text
+  if digits.startsWith("+"): now digits = digits.slice(1, digits.length()) ?: ""
+  bytes = digits.bytes()
+  if bytes.length() == 0: return null
+  let n = 0
+  for b in bytes:
+    c = int(b)
+    if not isDigit(c): return null
+    if n > max.sub(c.sub(48, saturate), saturate) / 10: return null
+    now n = n.mul(10, saturate).add(c.sub(48, saturate), saturate)
+  n
+
+// A `u64` or `usize`, as Rust's `parse` reads one: an optional `+`, then
+// at most 18446744073709551615. A value past `int`'s largest is that
+// largest, which no count or size reaches.
+fn diagU64(text: str) -> int | null:
+  let digits = text
+  if digits.startsWith("+"): now digits = digits.slice(1, digits.length()) ?: ""
+  if digits == "": return null
+  for b in digits.bytes():
+    if not isDigit(int(b)): return null
+  while digits.startsWith("0") and digits.length() > 1:
+    now digits = digits.slice(1, digits.length()) ?: ""
+  if digits.length() > 20: return null
+  if digits.length() == 20 and digits > "18446744073709551615": return null
+  diagUnsigned(digits, 9223372036854775807) ?: 9223372036854775807
+
+// A number `diagU64` reads, as its digits before the last nine and its
+// last nine, each of which fits in an `int`.
+struct DiagWide:
+  high: int
+  low: int
+
+fn diagWide(text: str) -> DiagWide:
+  let digits = text
+  if digits.startsWith("+"): now digits = digits.slice(1, digits.length()) ?: ""
+  cut = digits.length().sub(9, saturate).max(0)
+  high = diagUnsigned(digits.slice(0, cut) ?: "", 9223372036854775807) ?: 0
+  low = diagUnsigned(digits.slice(cut, digits.length()) ?: "", 9223372036854775807) ?: 0
+  DiagWide(high: high, low: low)
+
+// `a - b` for two numbers `diagU64` reads, past `int`'s largest too, as
+// Rust's `checked_sub` on `usize`: null when `b` is larger. A gap past
+// `int`'s largest is that largest, which no index reaches.
+fn diagGap(a: str, b: str) -> int | null:
+  x = diagWide(a)
+  y = diagWide(b)
+  gap = x.high.sub(
+    y.high
+    saturate
+  ).mul(1000000000, saturate).add(x.low.sub(y.low, saturate), saturate)
+  if gap < 0: return null
+  gap
+
+// A rendered `path:line:col: <severity>: message` line, split.
+struct DiagAt:
+  file: str
+  line: int
+  col: int
+  message: str
+
+fn diagPosition(line: str, severity: str) -> DiagAt | null:
+  marker = ": " + severity + ": "
+  at = line.indexOf(marker) ?: return null
+  head = line.slice(0, at) ?: return null
+  message = line.slice(at.add(marker.length(), saturate), line.length()) ?: ""
+  last = head.lastIndexOf(":") ?: return null
+  col_text = head.slice(last.add(1, saturate), head.length()) ?: return null
+  rest = head.slice(0, last) ?: return null
+  second = rest.lastIndexOf(":") ?: return null
+  row_text = rest.slice(second.add(1, saturate), rest.length()) ?: return null
+  file = rest.slice(0, second) ?: return null
+  col = diagUnsigned(col_text, 4294967295) ?: return null
+  row = diagUnsigned(row_text, 4294967295) ?: return null
+  if file == "": return null
+  DiagAt(file: file, line: row, col: col, message: message)
+
+// Names from other languages that LightScript does not have, by language.
+fn diagJavaScriptNames() -> List<str>:
+  [
+    "toUpperCase"
+    "toLowerCase"
+    "forEach"
+    "indexOf"
+    "charAt"
+    "charCodeAt"
+    "substring"
+    "substr"
+    "toString"
+    "includes"
+    "trimStart"
+    "trimEnd"
+    "padStart"
+    "splice"
+    "unshift"
+    "length"
+    "undefined"
+    "console"
+    "function"
+    "number"
+    "boolean"
+  ]
+
+fn diagRustNames() -> List<str>:
+  [
+    "to_uppercase"
+    "to_lowercase"
+    "to_string"
+    "to_owned"
+    "unwrap"
+    "expect"
+    "iter"
+    "into_iter"
+    "is_empty"
+    "as_str"
+    "push_str"
+    "clone"
+    "Vec"
+    "Option"
+    "HashMap"
+    "Box"
+    "usize"
+    "isize"
+    "i32"
+    "i64"
+    "f64"
+  ]
+
+fn diagPythonNames() -> List<str>:
+  [
+    "upper"
+    "lower"
+    "strip"
+    "lstrip"
+    "rstrip"
+    "append"
+    "extend"
+    "startswith"
+    "endswith"
+    "items"
+    "None"
+    "True"
+    "False"
+    "def"
+    "str"
+    "dict"
+  ]
+
+// The language `text` comes from, where the table knows it.
+fn diagForeignFrom(text: str) -> str | null:
+  if diagJavaScriptNames().contains(text): return "javascript"
+  if diagRustNames().contains(text): return "rust"
+  if diagPythonNames().contains(text): return "python"
+  if ["nil", "func"].contains(text): return "go"
+  null
+
+// A failed guess named by the message: its kind, text and language.
+fn diagMessageGuess(message: str) -> DiagGuess | null:
+  spans = diagSpans(message)
+  first = spans.get(0)
+  let kind = ""
+  let text: str | null = null
+  if message.startsWith("unknown method "):
+    now kind = "method"
+    now text = first ?: return null
+  elif message.startsWith("unknown name "):
+    now kind = "name"
+    now text = first ?: return null
+  elif message.startsWith("unknown function "):
+    now kind = "function"
+    now text = first ?: return null
+  elif message.startsWith("unknown type "):
+    now kind = "type"
+    now text = first ?: return null
+  elif message.contains(" has no field "):
+    now kind = "field"
+    now text = spans.get(1) ?: return null
+  elif message.startsWith("`import ") and message.contains("` names no module"):
+    now kind = "import"
+    let named = first ?: return null
+    while named.startsWith("import "):
+      now named = named.slice(7, named.length()) ?: ""
+    now text = named
+  elif message.startsWith("expected `fn`, found "):
+    now kind = "keyword"
+    now text = spans.get(1) ?: return null
+  elif message.startsWith("unknown command "):
+    now kind = "command"
+    now text = first ?: return null
+  elif message.startsWith("unknown "):
+    now kind = "unknown"
+    now text = first ?: return null
+  else:
+    return null
+  guessed = text ?: return null
+  DiagGuess(kind: kind, text: guessed, from: diagForeignFrom(guessed))
+
+// One pattern of syntax from another language: its text, whether it is a
+// whole word, the keyword a checker message names, and the language.
+struct DiagSyntax:
+  text: str
+  word: bool
+  key: str
+  from: str
+
+fn diagSyntaxRule(text: str, word: bool, key: str, from: str) -> DiagSyntax:
+  DiagSyntax(text: text, word: word, key: key, from: from)
+
+fn diagSyntax() -> List<DiagSyntax>:
+  [
+    diagSyntaxRule("===", false, "===", "javascript")
+    diagSyntaxRule("!==", false, "!==", "javascript")
+    diagSyntaxRule("console.log", false, "console", "javascript")
+    diagSyntaxRule("function", true, "function", "javascript")
+    diagSyntaxRule("var", true, "var", "javascript")
+    diagSyntaxRule("const", true, "const", "javascript")
+    diagSyntaxRule("let mut", false, "mut", "rust")
+    diagSyntaxRule("&mut", false, "&", "rust")
+    diagSyntaxRule("println!", false, "println", "rust")
+    diagSyntaxRule("::", false, "::", "rust")
+    diagSyntaxRule("def", true, "def", "python")
+    diagSyntaxRule("None", true, "None", "python")
+    diagSyntaxRule("True", true, "True", "python")
+    diagSyntaxRule("False", true, "False", "python")
+    diagSyntaxRule("&&", false, "&", "c-family")
+    diagSyntaxRule("||", false, "||", "c-family")
+    diagSyntaxRule("++", false, "++", "c-family")
+    diagSyntaxRule("func", true, "func", "go")
+    diagSyntaxRule("nil", true, "nil", "go")
+  ]
+
+// Whether `code` holds `text`, as a whole word where `word` holds: each
+// match left to right, none overlapping, as Rust's `match_indices` finds
+// them.
+fn diagHolds(code: str, text: str, word: bool) -> bool:
+  bytes = code.bytes()
+  let from = 0
+  while from <= bytes.length():
+    at = code.indexOf(text, from: from) ?: return false
+    end = at.add(text.length(), saturate)
+    if not word: return true
+    before = at == 0 or not isWord(byteAt(bytes, at.sub(1, saturate)))
+    after = end >= bytes.length() or not isWord(byteAt(bytes, end))
+    if before and after: return true
+    now from = if end > at: end else: at.add(1, saturate)
+  false
+
+// A `syntax` guess from the diagnostic's source line, without its strings
+// and comment. It counts for a lexer or parser error, or when the message
+// names the pattern's keyword.
+fn diagSyntaxGuess(line: str, message: str) -> DiagGuess | null:
+  code = diagCodeOnly(line)
+  parse = message.startsWith("expected") or message.startsWith("unexpected")
+  for rule in diagSyntax():
+    if not (parse or message.contains(rule.key)): continue
+    if diagHolds(code, rule.text, rule.word):
+      return DiagGuess(kind: "syntax", text: rule.text, from: rule.from)
+  null
+
+// A source line with string literals emptied and its `//` or `#` comment
+// removed.
+fn diagCodeOnly(line: str) -> str:
+  bytes = line.bytes()
+  mut out = Bytes.withCapacity(bytes.length())
+  let quoted = false
+  let i = 0
+  while i < bytes.length():
+    c = byteAt(bytes, i)
+    if quoted:
+      if c == 92:
+        now i = i.add(1, saturate)
+      elif c == 34:
+        now quoted = false
+        now out.push(34)
+    elif c == 34:
+      now quoted = true
+      now out.push(34)
+    elif commentStartsAt(bytes, i):
+      break
+    else:
+      now out.push(c.to(uint8, wrap))
+    now i = i.add(1, saturate)
+  textOf(out)
+
+// One error or warning record from a rendered diagnostic line, with the
+// code its diagnostic carries, or "".
+fn diagDiagnostic[clock, env, fs.read](
+  base: DiagBase
+  outcome: str
+  rendered: str
+  code: str
+  fix_flag: str
+  fix_offered: bool | null = null
+) -> str:
+  found = diagPosition(rendered, outcome)
+  if found is null: return diagFinish(diagStr(diagStart(base, outcome), "kind", diagUnpositioned()))
+  at = found
+  let r = diagStartCoded(base, outcome, at.message, code)
+  message = diagRedact(at.message)
+  // `Path::exists`, which follows links: the path resolves.
+  there <= fs.realPath(at.file)
+  let shown = at.file
+  if there is str:
+    absolute <= diagAbsolute(diagCwd(), at.file)
+    now shown = absolute
+  now r = diagStr(r, "file", shown)
+  now r = diagNum(r, "line", at.line)
+  now r = diagNum(r, "col", at.col)
+  read <= fs.readBytes(at.file)
+  let source_line: str | null = null
+  if read is Bytes:
+    now r = diagStr(r, "source_sha256", sha256.sha256Hex(read))
+    lines = read.textLossy().lines()
+    row = at.line
+    if row >= 1 and row <= lines.length():
+      first = row.sub(1, saturate).max(1)
+      last = row.add(1, saturate).min(lines.length())
+      let excerpt = ",\"excerpt\":{\"line\":" + first.text() + ",\"text\":["
+      let n = first
+      while n <= last:
+        if n > first: now excerpt = excerpt + ","
+        now excerpt = excerpt + jsonText(diagLoggedLine(lines.get(n.sub(1, saturate)) ?: ""))
+        now n = n.add(1, saturate)
+      now r = r + excerpt + "]}"
+      now source_line = lines.get(row.sub(1, saturate))
+  let guess: DiagGuess | null = null
+  if line := source_line: now guess = diagSyntaxGuess(line, message)
+  if guess is null: now guess = diagMessageGuess(message)
+  if guessed := guess: now r = diagGuessed(r, guessed)
+  // An error whose help names an `lsc fix` flag that rewrites it, as
+  // `--saturate`'s line does (fix_saturate.lsc, `fxSaturateHelped`): the
+  // read after a release counts the errors that showed it against the
+  // fix runs with that flag.
+  if fix_flag != "":
+    now r = diagStr(r, "fix_flag", fix_flag)
+  if offered := fix_offered: now r = r + ",\"fix_offered\":" + (if offered: "true" else: "false")
+  diagFinish(r)
+
+// A positioned diagnostic's help, never its source excerpt or message.
+// Null means no rendered observation, not an observed negative.
+fn diagFixOfferedAt(rendered: str | null, at: int) -> bool | null:
+  text = rendered ?: return null
+  lines = text.lines()
+  if at < 0 or at >= lines.length(): return null
+  let n = at.add(1, saturate)
+  let offered = false
+  while n < lines.length():
+    line = lines.get(n) ?: break
+    if not line.startsWith("  "): break
+    if help := line.stripPrefix("  help: "):
+      if diagFixHelpOffered(help): now offered = true
+    now n = n.add(1, saturate)
+  offered
+
+// Same refusal/past-rename semantics as automatic repair advice, but an
+// explicitly offered mode (for example --saturate) is still an offer.
+fn diagFixHelpOffered(help: str) -> bool:
+  at = fixPromiseAt(help)
+  if at < 0: return false
+  after = help.slice(at.add(8, saturate), help.length()) ?: ""
+  if not (after.startsWith("`") or after.startsWith(" ")): return false
+  if help.contains("lsc fix` leaves") or help.contains("cannot choose"): return false
+  if help.contains("then `lsc fix`") or help.contains("only where"): return false
+  if help == portHelp(): return false
+  if help.contains(fixWaitsSays()): return false
+  fixRepairsHelp(help) or help.contains("`lsc fix --")
+
+// The `lsc fix` flag that the help lines after the error line at `at` of
+// `lines` name as rewriting it, "counter" where plain `lsc fix` writes it
+// as a counter's step, or "".
+fn diagFixFlagAt(lines: List<str>, at: int) -> str:
+  let n = at.add(1, saturate)
+  while n < lines.length():
+    line = lines.get(n) ?: break
+    if not line.startsWith("  "): break
+    if line == "  help: " + fxSaturateHelpLine(): return "saturate"
+    // A counter's step that plain `lsc fix` writes (fix_saturate.lsc,
+    // `fxCounterHelped`): before a survey of Nov 23 it showed
+    // `--saturate`'s line and its mark in a lone file, and no line in a
+    // flat folder or a program of modules.
+    if line == "  help: " + fxCounterHelpLine():
+      return "counter"
+    now n = n.add(1, saturate)
+  ""
+
+// Whether `path` names what lsc would name. A path with U+FFFD may come
+// from an environment value that is not UTF-8, which lsc2 reads with
+// U+FFFD where lsc keeps its bytes, so it may name another file or
+// directory: such a path logs nothing, and makes no directory.
+fn diagLossless(path: str) -> bool:
+  not path.contains("�")
+
+// Whether `path` can name the file lsc would open. A path that ends in
+// `/`, `.` or `..` names a directory, which lsc never opens, but lsc2's
+// `fs` drops a trailing `/` and would open the file before it.
+fn diagNamesFile(path: str) -> bool:
+  if not diagLossless(path) or path.endsWith("/"): return false
+  name = path.slice((path.lastIndexOf("/") ?: -1).add(1, saturate), path.length()) ?: ""
+  name != "." and name != ".."
+
+// What lsc's `regular` finds at `path`: a regular file this user owns, or
+// nothing there (`DiagMissing`); else it is refused.
+struct DiagMissing:
+  path: str
+
+struct DiagRefused:
+  path: str
+
+fn diagRegular[fs.read](path: str) -> FileInfo | DiagMissing | DiagRefused:
+  if not diagNamesFile(path): return DiagRefused(path: path)
+  info <= fs.info(path)
+  if info is IoError:
+    if ioKindWord(info) == "notFound" or info.message == "not found": return DiagMissing(path: path)
+    return DiagRefused(path: path)
+  if info.kind == "file" and info.mine: return info
+  DiagRefused(path: path)
+
+// The text of the log file at `path`, read as lsc's `open` reads it: only
+// a regular file this user owns, and invalid UTF-8 as U+FFFD.
+fn diagReadLog[fs.read](path: str) -> Bytes | null:
+  found <= diagRegular(path)
+  if found is FileInfo:
+    read <= fs.readBytes(path)
+    if read is Bytes: return read
+  null
+
+// The log's directory must be a directory, not a symlink, owned by this
+// user with mode 0700. lsc corrects a wider mode on the default directory;
+// for a path the user `named` (`LSC_DIAGNOSTICS_LOG`), it refuses to write
+// instead.
+fn diagPrivateDir[fs.read, fs.write](dir: str, named: bool) -> bool:
+  info <= fs.info(dir)
+  if info is IoError: return false
+  if info.kind != "dir" or not info.mine: return false
+  if info.mode.bitAnd(63) != 0:
+    if named: return false
+    changed <= fs.chmod(dir, mode: 0o700)
+    if changed is IoError: return false
+  true
+
+// Appends text through fs.appendText and reports whether it succeeded;
+// short writes may require several system writes.
+fn diagWrite[clock, env, fs.read, fs.write](path: str, text: str) -> bool:
+  written <= diagWriteAt(path, text, diagOverride())
+  written
+
+// `diagWrite` to the log at `path`, which the user `named` or is the
+// default, rotated at `LSC_DIAGNOSTICS_LOG_MAX_BYTES` (8 MiB by default).
+fn diagWriteAt[clock, env, fs.read, fs.write](path: str, text: str, named: bool) -> bool:
+  limit = (
+    diagU64(env.getRaw("LSC_DIAGNOSTICS_LOG_MAX_BYTES")?.textLossy() ?: "")
+    ?: diagMaxBytes()
+  )
+  written <= diagWriteLimited(path, text, named, limit)
+  written
+
+// `diagWriteAt` with the rotation `limit` given. The write is lsc's,
+// by path, as before: the folder is made and checked (`diagPrivateDir`),
+// and the record is appended with `fs.appendText`, which opens with
+// O_APPEND, so a record another writer appends meanwhile, an older lsc's
+// included, is never written over. Only the rotation takes a lock
+// (`diagRotate`).
+fn diagWriteLimited[clock, fs.read, fs.write](
+  path: str
+  text: str
+  named: bool
+  limit: int
+) -> bool:
+  if not diagLossless(path): return false
+  dir = diagParent(path)
+  made <= fs.makeDirs(dir, mode: 0o700)
+  if made is IoError: return false
+  private <= diagPrivateDir(dir, named)
+  if not private: return false
+  before <= diagRegular(path)
+  if before is DiagRefused: return false
+  // An empty log takes the record whatever the limit, so a limit of 0
+  // rotates once per record and never renames an empty log over `.1`.
+  if before is FileInfo and before.size > 0 and before.size >= limit:
+    rotated <= diagRotate(path, limit)
+    if not rotated: return false
+  current <= diagRegular(path)
+  if current is DiagRefused: return false
+  // lsc opens the log for append, then corrects its mode, then writes. An
+  // open that fails (a file its owner may not write, unless lsc is root,
+  // or a running executable's ETXTBSY) changes nothing, while a write
+  // that fails keeps the corrected mode. lsc2's append opens and writes in
+  // one call, so an empty append opens the log first.
+  opened <= fs.appendText(path, "", mode: 0o600)
+  if opened is IoError: return false
+  if current is FileInfo and current.mode.bitAnd(63) != 0:
+    changed <= fs.chmod(path, mode: 0o600)
+    if changed is IoError: return false
+  appended <= fs.appendText(path, text, mode: 0o600)
+  appended is null
+
+// Renames the log at `path` to `.1`, under the lock of `<path>.lock`
+// (`diagRotateLock`), if, once the lock is held, the log is not empty and
+// still at or past `limit`. Whether the write may go on: false where the
+// log, or a `.1` that exists, is not a regular file of this user's, or
+// the rename failed other than for a log already gone. So two
+// writers that both found the log full rotate it once: the second, under
+// the lock, finds the first's new log below its limit and leaves it,
+// rather than renaming it over the full one. Where the lock can't be
+// had (its file can't be opened, or another holds it for half a second),
+// the rotation goes on unlocked, as it did before the lock.
+fn diagRotate[clock, fs.read, fs.write](path: str, limit: int) -> bool:
+  held <= diagRotateLock(path)
+  seen <= diagRegular(path)
+  let go = true
+  if seen is DiagRefused:
+    now go = false
+  elif seen is FileInfo and seen.size > 0 and seen.size >= limit:
+    // `rename` replaces a link at `.1` rather than following it, but
+    // anything other than a regular file there is refused anyway.
+    old <= diagRegular(diagRotated(path))
+    if old is DiagRefused:
+      now go = false
+    else:
+      moved <= fs.rename(path, diagRotated(path))
+      if moved is IoError and ioKindWord(moved) != "notFound" and moved.message != "not found":
+        now go = false
+  if lock := held:
+    _ <= lock.unlock(0, 1)
+    now lock.close()
+  go
+
+// The record lock of the rotation's lock file, `<path>.lock`, made with
+// mode 0644 reduced by the process umask where missing (fs.open's mode;
+// the folder it sits in is the log's checked 0700 one) and never
+// followed, held, or null where it can't be opened or locked
+// (timings_log.lsc, `timingsLock`: 50 tries, 10 ms apart). The file
+// holds nothing; it is the lock every rotating lsc2 shares. One
+// `fs.open` makes it or opens the one there, with `O_NONBLOCK`, and
+// refuses anything but a regular file, so a FIFO at the name can't hang
+// the command (docs/file-handle.md, `fs.open` 4).
+fn diagRotateLock[clock, fs.read, fs.write](path: str) -> FileHandle | null:
+  lock_path = path + ".lock"
+  opened <= fs.open(lock_path, write: true, create: true, noFollow: true)
+  if opened is IoError: return null
+  let handle = opened
+  locked <= timingsLock(handle)
+  if not locked:
+    now handle.close()
+    return null
+  handle
+
+// One JSON value of a log line, as pkg_json.lsc reads it: `kind` is
+// `null`, `bool`, `number`, `string`, `array` or `object`; `text` is a
+// number's or a string's text; `items` are an array's values, or an
+// object's, as indexes into the reader's values, and `names` an object's
+// member names, in order.
+struct DiagJson:
+  kind: str
+  text: str
+  names: List<str>
+  items: List<int>
+
+// A strict JSON reader (RFC 8259), as pkg_json.lsc's `pkgJsonParse` reads: it
+// refuses nesting past 64, input past 1 MiB, a duplicate member name, a
+// lone surrogate and anything after the value. Each value goes into
+// `values` after the values inside it.
+struct DiagReader:
+  bytes: Bytes
+  mut at: int
+  mut values: List<DiagJson>
+
+  fn peek(self) -> int:
+    if self.at < self.bytes.length(): return byteAt(self.bytes, self.at)
+    -1
+
+  fn step(mut self, n: int):
+    now self.at = self.at.add(n, saturate)
+
+  fn space(mut self):
+    while [32, 9, 10, 13].contains(self.peek()):
+      now self.step(1)
+
+  fn eat(mut self, word: str) -> bool:
+    w = word.bytes()
+    if self.at.add(w.length(), saturate) > self.bytes.length(): return false
+    let i = 0
+    while i < w.length():
+      if byteAt(self.bytes, self.at.add(i, saturate)) != byteAt(w, i): return false
+      now i = i.add(1, saturate)
+    now self.step(w.length())
+    true
+
+  fn push(mut self, value: DiagJson) -> int:
+    mut values = self.values
+    now self.values = []
+    index = values.length()
+    now values.push(value)
+    now self.values = values
+    index
+
+  // The index of the value read, or -1 where the text is not JSON.
+  fn value(mut self, depth: int) -> int:
+    if depth > 64: return -1
+    c = self.peek()
+    if c == 123: return now self.object(depth)
+    if c == 91: return now self.array(depth)
+    if c == 34:
+      text = now self.string()
+      if found := text: return now self.push(diagJsonOf("string", found, [], []))
+      return -1
+    if c == 116:
+      word = now self.eat("true")
+      if word: return now self.push(diagJsonOf("bool", "true", [], []))
+    if c == 102:
+      word = now self.eat("false")
+      if word: return now self.push(diagJsonOf("bool", "false", [], []))
+    if c == 110:
+      word = now self.eat("null")
+      if word: return now self.push(diagJsonOf("null", "", [], []))
+    if c == 45 or (c >= 48 and c <= 57): return now self.number()
+    -1
+
+  fn object(mut self, depth: int) -> int:
+    now self.step(1)
+    mut names: List<str> = []
+    mut items: List<int> = []
+    mut seen = Map<str, bool>()
+    now self.space()
+    empty = now self.eat("}")
+    if empty: return now self.push(diagJsonOf("object", "", names, items))
+    while true:
+      now self.space()
+      if self.peek() != 34: return -1
+      read = now self.string()
+      name = read ?: return -1
+      if seen.has(name): return -1
+      now seen[name] = true
+      now self.space()
+      colon = now self.eat(":")
+      if not colon: return -1
+      now self.space()
+      value = now self.value(depth.add(1, saturate))
+      if value < 0: return -1
+      now names.push(name)
+      now items.push(value)
+      now self.space()
+      closed = now self.eat("}")
+      if closed: return now self.push(diagJsonOf("object", "", names, items))
+      comma = now self.eat(",")
+      if not comma: return -1
+    -1
+
+  fn array(mut self, depth: int) -> int:
+    now self.step(1)
+    mut items: List<int> = []
+    now self.space()
+    empty = now self.eat("]")
+    if empty: return now self.push(diagJsonOf("array", "", [], items))
+    while true:
+      now self.space()
+      value = now self.value(depth.add(1, saturate))
+      if value < 0: return -1
+      now items.push(value)
+      now self.space()
+      closed = now self.eat("]")
+      if closed: return now self.push(diagJsonOf("array", "", [], items))
+      comma = now self.eat(",")
+      if not comma: return -1
+    -1
+
+  // Four hex digits, or -1.
+  fn hex4(mut self) -> int:
+    if self.at.add(4, saturate) > self.bytes.length(): return -1
+    let n = 0
+    let i = 0
+    while i < 4:
+      d = hexValue(byteAt(self.bytes, self.at.add(i, saturate)))
+      if d < 0: return -1
+      now n = n.mul(16, saturate).add(d, saturate)
+      now i = i.add(1, saturate)
+    now self.step(4)
+    n
+
+  fn string(mut self) -> str | null:
+    now self.step(1)
+    mut out = Bytes.withCapacity(16)
+    while true:
+      c = self.peek()
+      if c < 0: return null
+      if c == 34:
+        now self.step(1)
+        return textOf(out)
+      if c < 32: return null
+      if c == 92:
+        now self.step(1)
+        e = self.peek()
+        if e < 0: return null
+        now self.step(1)
+        if e == 34 or e == 92 or e == 47:
+          now out.push(e.to(uint8, wrap))
+        elif e == 98:
+          now out.push(8)
+        elif e == 102:
+          now out.push(12)
+        elif e == 110:
+          now out.push(10)
+        elif e == 114:
+          now out.push(13)
+        elif e == 116:
+          now out.push(9)
+        elif e == 117:
+          hi = now self.hex4()
+          if hi < 0: return null
+          let code = hi
+          if hi >= 55296 and hi < 56320:
+            escaped = now self.eat("\\u")
+            if not escaped: return null
+            lo = now self.hex4()
+            if lo < 56320 or lo >= 57344: return null
+            high = hi.sub(55296, saturate).mul(1024, saturate)
+            now code = high.add(lo.sub(56320, saturate), saturate).add(65536, saturate)
+          elif hi >= 56320 and hi < 57344:
+            return null
+          diagPushUtf8(mut out, code)
+        else:
+          return null
+      else:
+        now out.push(c.to(uint8, wrap))
+        now self.step(1)
+    null
+
+  fn digits(mut self) -> int:
+    start = self.at
+    while self.peek() >= 48 and self.peek() <= 57:
+      now self.step(1)
+    self.at.sub(start, saturate)
+
+  fn number(mut self) -> int:
+    start = self.at
+    if self.peek() == 45: now self.step(1)
+    c = self.peek()
+    if c == 48:
+      now self.step(1)
+    elif c >= 49 and c <= 57:
+      whole = now self.digits()
+      if whole == 0: return -1
+    else:
+      return -1
+    if self.peek() == 46:
+      now self.step(1)
+      fraction = now self.digits()
+      if fraction == 0: return -1
+    if self.peek() == 101 or self.peek() == 69:
+      now self.step(1)
+      if self.peek() == 43 or self.peek() == 45: now self.step(1)
+      exponent = now self.digits()
+      if exponent == 0: return -1
+    text = textOf(self.bytes.slice(start, self.at) ?: Bytes.withCapacity(0))
+    now self.push(diagJsonOf("number", text, [], []))
+
+fn diagJsonOf(kind: str, text: str, names: List<str>, items: List<int>) -> DiagJson:
+  DiagJson(kind: kind, text: text, names: names, items: items)
+
+// Byte `b` of a UTF-8 sequence: `lead`, then 6 bits of `code` from bit
+// `shift`.
+fn diagUtf8Byte(lead: int, code: int, shift: int) -> int:
+  lead.bitOr(code.shiftRight(shift).bitAnd(63)).bitAnd(255)
+
+// Appends code point `code`, at most U+10FFFF and no surrogate, as UTF-8.
+fn diagPushUtf8(mut out: Bytes, code: int):
+  if code < 128:
+    now out.push(code.bitAnd(127).to(uint8, wrap))
+  elif code < 2048:
+    now out.push(diagUtf8Byte(192, code.shiftRight(6), 0).to(uint8, wrap))
+    now out.push(diagUtf8Byte(128, code, 0).to(uint8, wrap))
+  elif code < 65536:
+    now out.push(diagUtf8Byte(224, code.shiftRight(12), 0).to(uint8, wrap))
+    now out.push(diagUtf8Byte(128, code, 6).to(uint8, wrap))
+    now out.push(diagUtf8Byte(128, code, 0).to(uint8, wrap))
+  else:
+    now out.push(diagUtf8Byte(240, code.shiftRight(18), 0).to(uint8, wrap))
+    now out.push(diagUtf8Byte(128, code, 12).to(uint8, wrap))
+    now out.push(diagUtf8Byte(128, code, 6).to(uint8, wrap))
+    now out.push(diagUtf8Byte(128, code, 0).to(uint8, wrap))
+
+// A parsed JSON text: its values, and the index of the whole.
+struct DiagParsed:
+  values: List<DiagJson>
+  root: int
+
+// One JSON text (as pkg_json.lsc, `pkgJsonParse`), or null where it is not one.
+fn diagParse(text: str) -> DiagParsed | null:
+  bytes = text.bytes()
+  if bytes.length() > 1048576: return null
+  mut r = DiagReader(bytes: bytes, at: 0, values: [])
+  now r.space()
+  root = now r.value(0)
+  if root < 0: return null
+  now r.space()
+  if r.at != bytes.length(): return null
+  DiagParsed(values: r.values, root: root)
+
+// The member `name` of the object at `at`, by index, or -1.
+fn diagMember(p: DiagParsed, at: int, name: str) -> int:
+  if at < 0: return -1
+  v = p.values.get(at) ?: return -1
+  if v.kind != "object": return -1
+  let i = 0
+  while i < v.names.length():
+    if (v.names.get(i) ?: "") == name: return v.items.get(i) ?: -1
+    now i = i.add(1, saturate)
+  -1
+
+// The string at `at`, or null where it is no string.
+fn diagStringAt(p: DiagParsed, at: int) -> str | null:
+  if at < 0: return null
+  v = p.values.get(at) ?: return null
+  if v.kind != "string": return null
+  v.text
+
+// The member `name` of the object at `at` as a string, or "".
+fn diagField(p: DiagParsed, at: int, name: str) -> str:
+  diagStringAt(p, diagMember(p, at, name)) ?: ""
+
+// The member `name` of the object at `at` as a `usize`: its digits, and
+// its value.
+struct DiagNumber:
+  text: str
+  value: int
+
+fn diagNumberAt(p: DiagParsed, at: int) -> DiagNumber | null:
+  if at < 0: return null
+  v = p.values.get(at) ?: return null
+  if v.kind != "number" or v.text.startsWith("+"): return null
+  value = diagU64(v.text) ?: return null
+  // JSON writes no leading zero, so the text is what `to_string` writes.
+  DiagNumber(text: v.text, value: value)
+
+// The array at `at`'s items, or none where it is no array.
+fn diagItems(p: DiagParsed, at: int) -> List<int>:
+  if at < 0: return []
+  v = p.values.get(at) ?: return []
+  if v.kind != "array": return []
+  v.items
+
+// A success record, when the last error for the target has no success
+// after it in the log's end. `after` is read only from a `.lsc` file that
+// the current command named, never from a path read from the log.
+fn diagSuccess[clock, fs.read](path: str, base: DiagBase, named: List<str>) -> str | null:
+  read <= diagTail(path)
+  tail = read ?: return null
+  let last: DiagParsed | null = null
+  let attempts = 0
+  for line in tail.lines():
+    record = diagParse(line) ?: continue
+    target = diagStringAt(record, diagMember(record, record.root, "target"))
+    if (target ?: "") != base.target or target is null: continue
+    outcome = diagStringAt(record, diagMember(record, record.root, "outcome")) ?: ""
+    if outcome == "ok":
+      now last = null
+      now attempts = 0
+    elif outcome == "error":
+      now attempts = attempts.add(1, saturate)
+      now last = record
+  failure = last ?: return null
+  root = failure.root
+  let fixed = diagStr("", "kind", diagField(failure, root, "kind"))
+  now fixed = diagStr(fixed, "message", diagField(failure, root, "message"))
+  if row := diagNumberAt(failure, diagMember(failure, root, "line")):
+    file = diagField(failure, root, "file")
+    now fixed = diagStr(fixed, "file", file)
+    now fixed = diagKey(fixed, "line") + row.text
+    excerpt = diagMember(failure, root, "excerpt")
+    lines = diagItems(failure, diagMember(failure, excerpt, "text"))
+    if first := diagNumberAt(failure, diagMember(failure, excerpt, "line")):
+      if gap := diagGap(row.text, first.text):
+        if before := diagStringAt(failure, lines.get(gap) ?: -1):
+          now fixed = diagStr(fixed, "before", before)
+    let source: str | null = null
+    for n in named:
+      if source is null and n.endsWith(".lsc") and n == file: now source = n
+    if found := source:
+      bytes <= fs.readBytes(found)
+      if bytes is Bytes and row.value >= 1:
+        if after := bytes.textLossy().lines().get(row.value.sub(1, saturate)):
+          now fixed = diagStr(fixed, "after", diagLoggedLine(after))
+  now fixed = diagNum(fixed, "attempts", attempts)
+  diagFinish(diagStart(base, "ok") + ",\"fixed\":{" + fixed + "}")
+
+// The log's last `diagTailBytes`, from its first whole line.
+fn diagTail[fs.read](path: str) -> str | null:
+  read <= diagReadLog(path)
+  bytes = read ?: return null
+  length = bytes.length()
+  start = length.sub(diagTailBytes(), saturate).max(0)
+  if start == 0: return bytes.textLossy()
+  rest = bytes.slice(start, length) ?: return ""
+  let i = 0
+  while i < rest.length():
+    if byteAt(rest, i) == 10:
+      return (rest.slice(i.add(1, saturate), rest.length()) ?: Bytes.withCapacity(0)).textLossy()
+    now i = i.add(1, saturate)
+  ""
+
+// Records one command: `all` is lsc's arguments, the command first;
+// `warnings` the warning lines it printed;
+// `failure` the text of the error it failed with, as lsc's `Err` holds it,
+// or null where it ended with exit status `status`; `codes` the code of
+// each line of `failure` that has one (`DiagCoded`). Every failure is
+// ignored and prints nothing. A driver calls it once after each command
+// but `doc`, `test`, `update`, `pin`, `--version`, `version`, `--help` and
+// `help`; it skips `pkg`, `diagnostics` and `ast` itself. Returns the
+// error-row count only after a successful append, otherwise zero.
+fn diagRecord[args, clock, env, fs.read, fs.write](
+  all: List<str>
+  warnings: List<str>
+  failure: str | null
+  status: int
+  codes: List<DiagCoded>
+  edits: List<DiagEdit>
+  compile_trace: CompileTrace | null = null
+  rendered_failure: str | null = null
+  fix_gate: DiagFixGate | null = null
+) -> int:
+  command = all.get(0) ?: return 0
+  // `lsc ast` is a test tool: its errors are `lsc check`'s, and a compare
+  // pass over the repository would log each refused file again.
+  if command == "pkg" or command == "diagnostics" or command == "ast":
+    return 0
+  path = diagPath() ?: return 0
+  known = diagLogged().contains(command)
+  let sources: List<str> = []
+  if known:
+    named <= diagNamedSources(all.slice(1, all.length()) ?: [])
+    now sources = named
+  let joined = ""
+  for s in sources:
+    now joined = if joined == "": s else: joined + "\n" + s
+  base = DiagBase(
+    command: if known: command else: "unknown"
+    caller: diagCaller()
+    target: (sha256.sha256Hex(joined.bytes())).slice(0, 16) ?: ""
+    build: diagBuildPending()
+    compile_trace: compile_trace
+    fix_gate: fix_gate ?: fixGateNow(all.contains("--no-fix"))
+  )
+  let out = ""
+  if not known:
+    (
+      // Only a short lowercase word is kept: a mistyped argument can be a
+      // secret, such as a token pasted in the wrong place.
+      if diagCommandWord(command):
+        r = diagStartMessage(base, "error", "unknown command `" + command + "`")
+        now out = diagFinish(diagGuessed(r, DiagGuess(kind: "command", text: command, from: null)))
+      else:
+        now out = diagFinish(diagStartMessage(base, "error", "unknown command"))
+    )
+  else:
+    for e in edits:
+      now out = out + diagEditRecord(base, e)
+    for warning in warnings:
+      line <= diagDiagnostic(base, "warning", warning, "", "", diagFixOfferedAt(warning, 0))
+      now out = out + line
+    if message := failure:
+      // Only the compiler's and checker's diagnostics, which name a
+      // `.lsc` position, are logged with their text. Any other error,
+      // such as a linker, file or process error, is logged as a kind with
+      // no message and its masked `shape` (`diagShape`).
+      mut positioned: List<str> = []
+      mut flags: List<str> = []
+      mut offers: List<bool | null> = []
+      all_lines = message.lines()
+      let i = 0
+      for l in all_lines:
+        if at := diagPosition(l, "error"):
+          if at.file.endsWith(".lsc"):
+            now positioned.push(l)
+            now flags.push(diagFixFlagAt(all_lines, i))
+            now offers.push(diagFixOfferedAt(rendered_failure, i))
+        now i = i.add(1, saturate)
+      if positioned.length() == 0:
+        if message.startsWith("usage:"):
+          now out = out + diagFinish(diagStartMessage(base, "error", "usage"))
+        else:
+          unplaced = diagStr(diagStart(base, "error"), "kind", diagUnpositioned())
+          now out = out + diagFinish(diagStr(unplaced, "shape", diagShape(message)))
+      let k = 0
+      for l in positioned:
+        line <= diagDiagnostic(
+          base
+          "error"
+          l
+          diagCodeOf(codes, l),
+          flags.get(k) ?: "",
+          offers.get(k) ?: null
+        )
+        now out = out + line
+        now k = k.add(1, saturate)
+    elif status == 0 or command == "run":
+      fixed <= diagSuccess(path, base, sources)
+      if line := fixed: now out = out + line
+  if out != "":
+    // Only a command that writes a record reads its build (`diagBuild`):
+    // the region's read costs about 0.01 s,
+    // and most commands, such as a no-op build, write none.
+    built <= diagBuild()
+    pending = jsonText(diagBuildPending())
+    written <= diagWrite(path, out.replace(pending, jsonText(built)))
+    if not written: return 0
+    return compileErrorRows(failure)
+  0
+
+// One count of the summary: a name, and how often it came.
+struct DiagCount:
+  name: str
+  count: int
+
+// Counts in descending order, then by name, at most `top` of them.
+fn diagRanked(counts: Map<str, int>, top: int) -> List<DiagCount>:
+  // Each key is the count's distance below 2^63, in 19 digits, then the
+  // name: sorted bytes put the most first, a tie by name.
+  mut keys: List<str> = []
+  for name, count in counts:
+    gap = 9223372036854775807.sub(count, saturate).text()
+    let padded = gap
+    while padded.length() < 19:
+      now padded = "0" + padded
+    now keys.push(padded + name)
+  mut out: List<DiagCount> = []
+  for key in keys.sorted():
+    if out.length() >= top: break
+    name = key.slice(19, key.length()) ?: ""
+    now out.push(DiagCount(name: name, count: counts.get(name) ?: 0))
+  out
+
+// `n` right-aligned in 4 columns, as `{n:>4}` writes it.
+fn diagWidth4(n: int) -> str:
+  let text = n.text()
+  while text.length() < 4:
+    now text = " " + text
+  text
+
+// `part` of `whole` as a percentage with one decimal, rounded half up, as
+// `25.0%`: `0.0%` of none.
+fn diagShare(part: int, whole: int) -> str:
+  if whole > 0:
+    tenths = part.mul(1000, saturate).add(whole / 2, saturate) / whole
+    return f'${tenths / 10}.${tenths % 10}%'
+  "0.0%"
+
+fn diagCounted(mut counts: Map<str, int>, name: str):
+  now counts[name] = (counts.get(name) ?: 0).add(1, saturate)
+
+// An example of a fix in the summary: its kind, and the lines before and
+// after it.
+struct DiagExample:
+  kind: str
+  before: str
+  after: str
+
+// `lsc diagnostics summary`'s text for the log at `path`.
+fn diagSummary[fs.read](path: str, top: int) -> str:
+  // Each file is read as text on its own, as lsc reads them.
+  let text = ""
+  for file in [diagRotated(path), path]:
+    read <= diagReadLog(file)
+    if bytes := read: now text = text + bytes.textLossy()
+  let records = 0
+  mut outcomes = Map<str, int>()
+  mut callers = Map<str, int>()
+  mut kinds = Map<str, int>()
+  mut guesses = Map<str, int>()
+  mut fixes = Map<str, int>()
+  mut examples: List<DiagExample> = []
+  // Each code's error records, and the targets they name.
+  mut codes = Map<str, int>()
+  mut code_targets = Map<str, List<str>>()
+  for line in text.lines():
+    record = diagParse(line) ?: continue
+    root = record.root
+    outcome = diagField(record, root, "outcome")
+    now records = records.add(1, saturate)
+    diagCounted(mut outcomes, outcome)
+    diagCounted(mut callers, diagField(record, root, "caller"))
+    if outcome == "error" or outcome == "warning":
+      diagCounted(mut kinds, diagField(record, root, "kind"))
+    code = diagField(record, root, "code")
+    if outcome == "error" and code != "":
+      diagCounted(mut codes, code)
+      target = diagField(record, root, "target")
+      mut seen = code_targets.get(code) ?: []
+      if target != "" and not seen.contains(target): now seen.push(target)
+      now code_targets[code] = seen
+    guess = diagMember(record, root, "guess")
+    if guess >= 0:
+      let from = ""
+      if language := diagStringAt(record, diagMember(record, guess, "from")):
+        now from = " (" + language + ")"
+      diagCounted(
+        mut guesses,
+        diagField(record, guess, "kind") + " " + diagField(record, guess, "text") + from
+      )
+    fixed = diagMember(record, root, "fixed")
+    if fixed >= 0:
+      kind = diagField(record, fixed, "kind")
+      diagCounted(mut fixes, kind)
+      let kept = 0
+      for e in examples:
+        if e.kind == kind: now kept = kept.add(1, saturate)
+      if kept < 3 and diagMember(record, fixed, "before") >= 0:
+        now examples.push(
+          DiagExample(
+            kind: kind
+            before: diagField(record, fixed, "before")
+            after: diagField(record, fixed, "after")
+          )
+        )
+  let out = "log: " + path + "\n"
+  errors = outcomes.get("error") ?: 0
+  warned = outcomes.get("warning") ?: 0
+  ok = outcomes.get("ok") ?: 0
+  now out = out + f'records: ${records} (errors ${errors}, warnings ${warned}, fixed ${ok})\n'
+  let listed = ""
+  for c in diagRanked(callers, 9223372036854775807):
+    part = c.name + " " + c.count.text()
+    now listed = if listed == "": part else: listed + ", " + part
+  now out = out + "callers: " + listed + "\n"
+  now out = out + "kinds:\n"
+  for c in diagRanked(kinds, top):
+    now out = out + "  " + diagWidth4(c.count) + "  " + c.name + "\n"
+  // Each code: its error records, their share of all the error records,
+  // and the number of programs (targets) they came from.
+  now out = out + "codes:\n"
+  for c in diagRanked(codes, top):
+    targets = (code_targets.get(c.name) ?: []).length()
+    noun = if targets == 1: "target" else: "targets"
+    now out = (
+      out
+      + "  "
+      + diagWidth4(c.count)
+      + "  "
+      + c.name
+      + "  "
+      + diagShare(c.count, errors)
+      + f' of ${errors} errors, ${targets} ${noun}\n'
+    )
+  now out = out + "guesses:\n"
+  for c in diagRanked(guesses, top):
+    now out = out + "  " + diagWidth4(c.count) + "  " + c.name + "\n"
+  now out = out + "fixes:\n"
+  for c in diagRanked(fixes, top):
+    now out = out + "  " + diagWidth4(c.count) + "  " + c.name + "\n"
+    for e in examples:
+      if e.kind == c.name:
+        now out = (
+          out
+          + "          before: "
+          + e.before.trim()
+          + "\n          after:  "
+          + e.after.trim()
+          + "\n"
+        )
+  out
+
+// `lsc diagnostics path` and `lsc diagnostics summary [--top <n>]`: what
+// lsc prints, and its exit status. A refusal is an error line
+// (`errorLine`), as lsc's `main` prints it.
+fn diagnosticsTool[env, fs.read, log](given: List<str>) -> int in 0..255:
+  usage = "usage:\n  lsc diagnostics path                 print the diagnostics log's path, or `off`\n  lsc diagnostics summary [--top <n>]  the top kinds, codes, failed guesses and fixes in the log"
+  path = diagPath()
+  sub = given.get(0) ?: ""
+  if given.length() == 1 and sub == "path":
+    _ <= log.out(path ?: "off")
+    return 0
+  if given.length() == 0 or sub != "summary":
+    _ <= log.err(usage)
+    return 1
+  let top = 10
+  if given.length() == 3 and (given.get(1) ?: "") == "--top":
+    n = diagU64(given.get(2) ?: "")
+    if n is null:
+      _ <= log.err(errorLine("`--top` needs a number, e.g. `--top 20`\n" + usage))
+      return 1
+    now top = n
+  elif given.length() != 1:
+    _ <= log.err(usage)
+    return 1
+  if found := path:
+    // A path with U+FFFD may name another file than lsc reads (gap 6), so
+    // lsc2 stands aside rather than count that file's records.
+    if not diagLossless(found):
+      _ <= log.out(
+        f'${found}: stands aside: the log path has U+FFFD, which may stand for bytes that are not UTF-8'
+      )
+      return 2
+    text <= diagSummary(found, top)
+    _ <= log.outBytes(text.bytes())
+    return 0
+  _ <= log.err(errorLine("the diagnostics log is off: unset `LSC_DIAGNOSTICS_LOG` to turn it on"))
+  1

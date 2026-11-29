@@ -1,0 +1,226 @@
+// The page tests/dom_queue.rs's measure test runs in headless Chrome (it is
+// `#[ignore]`d: `cargo nextest run --test dom_queue --run-ignored only`):
+// what a page's send queue costs when its text is near `cap`, which the
+// test sets for each build (`outbox.saved_max_units`, and a larger cap to
+// compare). Offline, under alice, it fills a queue with sends of 1,000-unit
+// bodies until one more would pass `cap`, then times, in microseconds of the
+// page's monotonic clock, five times each:
+//
+// - `encode`: `q.encode()` of the full queue, the work an enqueue that
+//   fits does once;
+// - `refused`: an enqueue the full queue refuses (it is past
+//   `outbox.saved_max_units`), which encodes, drops every sent send (none,
+//   offline) and encodes again;
+// - `save`: `page.saveQueue` of a queue that kept no text (its outbox was
+//   filled directly), which encodes once more and writes the text to
+//   IndexedDB;
+// - `fits`: what an app does for a send that fits, on a queue one send
+//   short of full: `q.enqueue`, which encodes, then `page.saveQueue`, which
+//   writes the text the enqueue kept (none past `outbox.saved_max_units`,
+//   where the queue refuses the send);
+// - `load`: `page.loadQueue`, which reads and decodes it; `read`, its
+//   storage read alone, and `restore`, its decode alone;
+// - `reload`: `page.loadQueue` with `known:` the queue that saved the text
+//   it reads, as a page reads its queue again before each claim (none
+//   where `fits` has none);
+// - `settled`: then, online, a claim and its settle, and the `q.keep()`
+//   and `page.saveQueue` after them, which encode the queue the settle
+//   changed once; `reread`: `page.loadQueue` with `known:` that queue, as
+//   the page's next turn reads it; `miss`: the same read with `known:` a
+//   queue that kept no text and is not the one saved, as when another
+//   tab saved it, which encodes the queue known and then decodes (none
+//   where `fits` has none).
+//
+// It writes one line into its root: `measure cap=<cap> sends=<n>
+// units=<u>`, then each measure as `<name>=<us>,<us>,...`, or `measure
+// failed: <why>`.
+
+import lsc/page
+import lsc/outbox
+
+// The text the queue is filled to; tests/dom_queue.rs replaces this line
+// for each cap it measures.
+const cap = 131_072
+
+// Its sends' times: any fixed one, so each send's text is the same length.
+const at = 1_795_300_000_000
+
+fn store() -> page.QueueStore:
+  page.PageStorage() as page.QueueStore
+
+fn body() -> outbox.Post:
+  text = "x".repeat(1000)
+  // allow: hand-json: a fixed test body of plain letters
+  outbox.Post(path: "/api/send", body: f'{"text":"${text}"}')
+
+// The `i`th send, under a key of five digits while `i` is under 90,000, so
+// every send's text is the same length.
+fn send(i: int) -> outbox.Entry<outbox.Post>:
+  p = body()
+  outbox.Entry(
+    key: f'k${i.add(10_000, saturate)}'
+    group: "chat"
+    fingerprint: outbox.fingerprintOf(p)
+    payload: p
+    queued_at: at
+    next_at: at
+  )
+
+// The queue's text's length, or -1 when it does not encode.
+fn units(q: outbox.Queue) -> int:
+  text = q.encode()
+  if text is outbox.QueueError: return -1
+  text.utf16Count()
+
+fn us[clock](start: int) -> int:
+  clock.monoNs().sub(start, saturate) / 1000
+
+fn main[dom, clock, storage]():
+  made = outbox.emptyQueue("alice", false, outbox.pagePolicy())
+  if made is outbox.QueueError:
+    dom.writeText(f'measure failed: ${made.message}')
+    return
+  let mut q = made
+  // Two sends give what one adds (`each`) and what the queue holds
+  // around them (`base`); the rest fill it to `cap` at once.
+  _ = now q.box.offer(send(0))
+  one = units(q)
+  _ = now q.box.offer(send(1))
+  each = units(q).sub(one, saturate)
+  base = one.sub(each, saturate)
+  if each <= 0 or one < 0:
+    dom.writeText("measure failed: the first sends did not encode")
+    return
+  n = cap.sub(base, saturate) / each
+  if n < 2 or n > 80_000:
+    dom.writeText(f'measure failed: ${n} sends for a cap of ${cap}')
+    return
+  let i = 2
+  while i < n:
+    _ = now q.box.offer(send(i))
+    now i = i + 1
+  text = q.encode()
+  if text is outbox.QueueError:
+    dom.writeText(f'measure failed: ${text.message}')
+    return
+  if text.utf16Count() > cap or text.utf16Count().add(each, saturate) <= cap:
+    dom.writeText(f'measure failed: ${text.utf16Count()} units for a cap of ${cap}')
+    return
+  // The same queue one send short, for `fits`, and its last send.
+  mut short = made
+  let j = 0
+  while j < n.sub(1, saturate):
+    _ = now short.box.offer(send(j))
+    now j = j + 1
+  last = send(n.sub(1, saturate))
+  mut encodes: List<int> = []
+  mut sends: List<int> = []
+  mut reads: List<int> = []
+  mut restores: List<int> = []
+  mut reloads: List<int> = []
+  mut settles: List<int> = []
+  mut rereads: List<int> = []
+  mut misses: List<int> = []
+  mut refusals: List<int> = []
+  mut saves: List<int> = []
+  mut loads: List<int> = []
+  let round = 0
+  while round < 5:
+    start = clock.monoNs()
+    _ = q.encode()
+    now encodes.push(us(start))
+    again = clock.monoNs()
+    _ = now q.enqueue("k99999", "chat", body(), clock.nowMs())
+    now refusals.push(us(again))
+    // Lets the last write to IndexedDB finish first, so a save times
+    // its own work, not a commit still going.
+    await clock.sleepMs(200)
+    write = clock.monoNs()
+    saved <= page.saveQueue(store(), "sends", q)
+    now saves.push(us(write))
+    if saved is IoError:
+      dom.writeText(f'measure failed: ${saved.message}')
+      return
+    if saved is outbox.QueueError:
+      dom.writeText(f'measure failed: ${saved.message}')
+      return
+    read = clock.monoNs()
+    loaded <= page.loadQueue(store(), "sends", "alice", false, outbox.pagePolicy())
+    now loads.push(us(read))
+    if not (loaded is outbox.Queue):
+      dom.writeText("measure failed: the saved queue did not load back")
+      return
+    fetch = clock.monoNs()
+    got <= store().get("sends")
+    now reads.push(us(fetch))
+    if not (got is str):
+      dom.writeText("measure failed: the saved queue did not read back")
+      return
+    decode = clock.monoNs()
+    back = outbox.restore(got, "alice", false, outbox.pagePolicy())
+    now restores.push(us(decode))
+    if not (back is outbox.Queue):
+      dom.writeText("measure failed: the saved queue did not restore")
+      return
+    if cap <= outbox.saved_max_units:
+      mut fit = short
+      add = clock.monoNs()
+      took = now fit.enqueue(last.key, "chat", last.payload, clock.nowMs())
+      put <= page.saveQueue(store(), "sends", fit)
+      now sends.push(us(add))
+      if took != outbox.Offered.queued or put != null:
+        dom.writeText("measure failed: the send that fits was not queued and saved")
+        return
+      reread = clock.monoNs()
+      known <= page.loadQueue(store(), "sends", "alice", false, outbox.pagePolicy(), known: fit)
+      now reloads.push(us(reread))
+      if not (known is outbox.Queue):
+        dom.writeText("measure failed: the saved queue did not load back over the one known")
+        return
+      now fit.setOnline(true, clock.nowMs())
+      claimed = now fit.claim(clock.nowMs())
+      first = claimed.get(0)
+      if first == null:
+        dom.writeText("measure failed: the settled queue claimed nothing")
+        return
+      _ = now fit.settle(first.key, outbox.Accepted(), clock.nowMs())
+      // Lets the last write to IndexedDB finish first, so a save times
+      // its own work, not a commit still going.
+      await clock.sleepMs(200)
+      stored = clock.monoNs()
+      _ = now fit.keep()
+      wrote <= page.saveQueue(store(), "sends", fit)
+      now settles.push(us(stored))
+      if wrote != null:
+        dom.writeText("measure failed: the settled queue was not saved")
+        return
+      turn = clock.monoNs()
+      next <= page.loadQueue(store(), "sends", "alice", true, outbox.pagePolicy(), known: fit)
+      now rereads.push(us(turn))
+      if not (next is outbox.Queue):
+        dom.writeText("measure failed: the settled queue did not load back")
+        return
+      // The same read over another queue, the one a send short, which
+      // kept no text: what a page pays when another tab saved the text.
+      other = clock.monoNs()
+      theirs <= page.loadQueue(store(), "sends", "alice", true, outbox.pagePolicy(), known: short)
+      now misses.push(us(other))
+      if not (theirs is outbox.Queue):
+        dom.writeText("measure failed: another tab's queue did not load back")
+        return
+    now round = round + 1
+  line = [
+    f'measure cap=${cap} sends=${n} units=${text.utf16Count()}'
+    f'encode=${encodes.map(x => f'${x}').join(",")}'
+    f'refused=${refusals.map(x => f'${x}').join(",")}'
+    f'save=${saves.map(x => f'${x}').join(",")}'
+    f'load=${loads.map(x => f'${x}').join(",")}'
+    f'fits=${sends.map(x => f'${x}').join(",")}'
+    f'read=${reads.map(x => f'${x}').join(",")}'
+    f'restore=${restores.map(x => f'${x}').join(",")}'
+    f'reload=${reloads.map(x => f'${x}').join(",")}'
+    f'settled=${settles.map(x => f'${x}').join(",")}'
+    f'reread=${rereads.map(x => f'${x}').join(",")}'
+    f'miss=${misses.map(x => f'${x}').join(",")}'
+  ]
+  dom.writeText(line.join(" "))

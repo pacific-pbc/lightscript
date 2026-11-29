@@ -1,0 +1,307 @@
+// lsc/outbox's tests: the rules of an outbox, with the clock passed in.
+//
+//   lsc test lib/outbox
+import retry
+import testing.{expect, expectEqual}
+
+const t0 = 1_795_300_000_000
+
+struct Reply:
+  text: str
+
+fn entry(key: str, group: str, text: str) -> Entry<Reply>:
+  Entry(
+    key: key
+    group: group
+    fingerprint: text
+    payload: Reply(text: text)
+    queued_at: t0
+    next_at: t0
+  )
+
+// Note's reply policy: 1 s, 2 s, 4 s, 8 s, then 15 s; 3 minutes.
+fn policy() -> Policy:
+  Policy(
+    backoff: retry.Backoff(first_ms: 1000, max_ms: 15000)
+    patience_ms: 180_000
+    gave_up: "no answer"
+  )
+
+fn keys(es: List<Entry<Reply>>) -> List<str>:
+  es.map(.key)
+
+describe "offer":
+  it "takes a key once; the same request again is a replay, another a conflict":
+    mut box: Outbox<Reply> = Outbox()
+    expectEqual(now box.offer(entry("e1", "chat-a", "hi")), Offered.queued)!
+    expectEqual(now box.offer(entry("e1", "chat-a", "hi")), Offered.same)!
+    expectEqual(now box.offer(entry("e1", "chat-a", "bye")), Offered.conflict)!
+    expectEqual(now box.offer(entry("e1", "chat-b", "hi")), Offered.conflict)!
+    expectEqual(box.entries.length(), 1)!
+    expectEqual(box.unsent(), 1)!
+
+  it "refuses new keys once closed, and still answers a replay as the same":
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("e1", "a", "hi"))
+    held = now box.close()
+    expectEqual(keys(held), ["e1"])!
+    expectEqual(now box.offer(entry("e2", "a", "x")), Offered.closed)!
+    expectEqual(now box.offer(entry("e1", "a", "hi")), Offered.same)!
+    expectEqual(box.entries.length(), 1)!
+
+  it "keeps a row outside the send order once per key":
+    mut box: Outbox<Reply> = Outbox()
+    refused = Entry(...entry("e1", "a", "hi"), phase: .failed, reason: "too long")
+    expectEqual(now box.keep(refused, t0), true)!
+    expectEqual(now box.keep(entry("e1", "a", "hi"), t0), false)!
+    expectEqual(box.unsent(), 0)!
+    expectEqual(box.due(t0).length(), 0)!
+
+  it "keeps nothing once closed, so close's list has every entry":
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("e1", "a", "hi"))
+    held = now box.close()
+    expectEqual(now box.keep(entry("e2", "a", "late"), t0), false)!
+    expectEqual(keys(held), ["e1"])!
+    expectEqual(keys(box.entries), ["e1"])!
+
+  it "answers a replay after its entry is pruned as the same, and another request as a conflict":
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("e1", "a", "hi"))
+    _ = now box.settle("e1", Accepted(), t0, policy())
+    now box.prune(["e1"], t0 + 1, 3_600_000)
+    expectEqual(box.entries.length(), 0)!
+    expectEqual(now box.offer(entry("e1", "a", "hi")), Offered.same)!
+    expectEqual(now box.offer(entry("e1", "a", "bye")), Offered.conflict)!
+    expectEqual(now box.keep(entry("e1", "a", "hi"), t0), false)!
+    expectEqual(box.entries.length(), 0)!
+
+  it "forgets the oldest pruned keys past remember_max":
+    mut box: Outbox<Reply> = Outbox(remember_max: 2)
+    for k in ["k1", "k2", "k3"]:
+      _ = now box.offer(entry(k, "a", "x"))
+      _ = now box.settle(k, Accepted(), t0, policy())
+    now box.prune(["k1", "k2", "k3"], t0, 3_600_000)
+    expectEqual(box.remembered.map(.key), ["k2", "k3"])!
+    expectEqual(now box.offer(entry("k3", "a", "x")), Offered.same)!
+    expectEqual(now box.offer(entry("k1", "a", "x")), Offered.queued)!
+
+describe "order":
+  it "hands out each group's oldest unsent entry once due, and one claim per group":
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("a1", "a", "1"))
+    _ = now box.offer(entry("a2", "a", "2"))
+    _ = now box.offer(entry("b1", "b", "1"))
+    expectEqual(keys(box.due(t0)), ["a1", "b1"])!
+    claimed = now box.claimDue(t0)
+    expectEqual(keys(claimed), ["a1", "b1"])!
+    expectEqual(keys(now box.claimDue(t0)), [])!
+    now box.release("a")
+    expectEqual(keys(now box.claimDue(t0)), ["a1"])!
+
+  it "waits for a group's retry before its later entries":
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("a1", "a", "1"))
+    _ = now box.offer(entry("a2", "a", "2"))
+    now box.markAttempt("a1")
+    s = now box.settle("a1", NoAnswer(maybe: false), t0 + 10, policy())
+    expectEqual(s?.final, false)!
+    expectEqual(keys(box.due(t0 + 500)), [])!
+    expectEqual(keys(box.due(t0 + 1010)), ["a1"])!
+
+describe "settle":
+  it "sends once accepted; a first attempt's mark is cleared by its answer":
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("e1", "a", "hi"))
+    now box.markAttempt("e1")
+    expectEqual(box.get("e1")?.uncertain, true)!
+    s = now box.settle("e1", Accepted(), t0 + 5, policy())
+    expectEqual(s?.final, true)!
+    got = box.get("e1") ?: entry("x", "x", "x")
+    expectEqual(got.phase, Phase.sent)!
+    expectEqual(got.attempts, 1)!
+    expectEqual(got.settled_at, t0 + 5)!
+    expectEqual(got.uncertain, false)!
+    expectEqual(box.unsent(), 0)!
+    expectEqual(now box.settle("e1", Accepted(), t0 + 6, policy()), null)!
+
+  it "keeps what an earlier attempt left open when a later one is accepted":
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("e1", "a", "hi"))
+    now box.markAttempt("e1")
+    _ = now box.settle("e1", NoAnswer(maybe: true), t0 + 1, policy())
+    now box.markAttempt("e1")
+    s = now box.settle("e1", Accepted(), t0 + 2000, policy())
+    expectEqual(s?.final, true)!
+    got = box.get("e1") ?: entry("x", "x", "x")
+    expectEqual(got.phase, Phase.sent)!
+    expectEqual(got.uncertain, true)!
+    expectEqual(got.attempts, 2)!
+
+  it "counts an attempt marked and never settled, through a stop and a restore":
+    p = Policy(...policy(), uncertain_reason: "may have it")
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("e1", "a", "hi"))
+    now box.markAttempt("e1")
+    held = now box.close()
+    mut next: Outbox<Reply> = Outbox()
+    for e in held:
+      _ = now next.keep(e, t0)
+    now next.markAttempt("e1")
+    s = now next.settle("e1", Accepted(), t0 + 10, p)
+    expectEqual(s?.entry?.uncertain, true)!
+
+  it "takes the uncertain reason after two marks with no settle between":
+    p = Policy(...policy(), uncertain_reason: "may have it")
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("e1", "a", "hi"))
+    now box.markAttempt("e1")
+    now box.markAttempt("e1")
+    s = now box.settle("e1", Refused(status: 409, reason: "taken"), t0, p)
+    expectEqual(s?.entry?.reason, "may have it")!
+
+  it "settles nothing for an unknown key":
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("e1", "a", "hi"))
+    expectEqual(now box.settle("nope", Accepted(), t0, policy()), null)!
+    expectEqual(box.get("e1")?.attempts, 0)!
+
+  it "reads the flag from before the mark, so a definite answer after one mark is certain":
+    p = Policy(...policy(), uncertain_reason: "may have it")
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("e1", "a", "hi"))
+    now box.markAttempt("e1")
+    s = now box.settle("e1", Refused(status: 409, reason: "taken"), t0, p)
+    expectEqual(s?.entry?.reason, "taken")!
+    expectEqual(s?.entry?.uncertain, false)!
+    expectEqual(s?.entry?.marked, false)!
+
+  it "fails at once on a refusal, with its reason":
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("e1", "a", "hi"))
+    s = now box.settle("e1", Refused(status: 404, reason: "gone"), t0, policy())
+    expectEqual(s?.final, true)!
+    expectEqual(box.get("e1")?.phase, Phase.failed)!
+    expectEqual(box.get("e1")?.reason, "gone")!
+    expectEqual(box.get("e1")?.status, 404)!
+
+  it "backs off 1, 2, 4, 8 then 15 s, and gives up after the patience, uncertain if any try may have landed":
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("e1", "a", "hi"))
+    let at = t0
+    for want in [1000, 2000, 4000, 8000, 15000, 15000]:
+      now box.markAttempt("e1")
+      maybe = want == 4000
+      s = now box.settle("e1", NoAnswer(maybe: maybe), at, policy())
+      expectEqual(s?.final, false)!
+      expectEqual(box.get("e1")?.next_at, at.add(want, saturate))!
+      now at = at.add(want, saturate)
+    expectEqual(box.get("e1")?.uncertain, true)!
+    s = now box.settle("e1", NoAnswer(maybe: false), t0 + 180_000, policy())
+    expectEqual(s?.final, true)!
+    got = box.get("e1") ?: entry("x", "x", "x")
+    expectEqual(got.phase, Phase.failed)!
+    expectEqual(got.reason, "no answer")!
+    expectEqual(got.uncertain, true)!
+    expectEqual(got.attempts, 7)!
+
+  it "leaves a cut attempt uncertain and due again at once":
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("e1", "a", "hi"))
+    now box.markAttempt("e1")
+    s = now box.settle("e1", Cut(), t0 + 50, policy())
+    expectEqual(s?.final, false)!
+    got = box.get("e1") ?: entry("x", "x", "x")
+    expectEqual(got.uncertain, true)!
+    expectEqual(got.attempts, 1)!
+    expectEqual(got.phase, Phase.sending)!
+    expectEqual(keys(box.due(t0 + 50)), ["e1"])!
+
+describe "more":
+  it "sends a kept sending entry in its group's order":
+    mut box: Outbox<Reply> = Outbox()
+    expectEqual(now box.keep(entry("r1", "a", "from the spool"), t0), true)!
+    _ = now box.offer(entry("a2", "a", "new"))
+    expectEqual(keys(box.due(t0)), ["r1"])!
+    expectEqual(keys(box.group("a")), ["r1", "a2"])!
+
+  it "holds a group whose oldest entry is not yet due, even when a later one is":
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(Entry(...entry("a1", "a", "1"), next_at: t0 + 5000))
+    _ = now box.offer(entry("a2", "a", "2"))
+    _ = now box.offer(entry("b1", "b", "1"))
+    expectEqual(keys(now box.claimDue(t0)), ["b1"])!
+    expectEqual(keys(now box.claimDue(t0 + 5000)), ["a1"])!
+
+  it "gives up after the patience with the uncertain reason when an attempt may have landed":
+    p = Policy(...policy(), uncertain_reason: "may have it")
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("e1", "a", "hi"))
+    now box.markAttempt("e1")
+    _ = now box.settle("e1", NoAnswer(maybe: true), t0 + 1, p)
+    now box.markAttempt("e1")
+    s = now box.settle("e1", NoAnswer(maybe: false), t0 + 180_000, p)
+    expectEqual(s?.final, true)!
+    expectEqual(s?.entry?.reason, "may have it")!
+
+  it "keeps a cut attempt sending even past the patience, for the next pass to settle":
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("e1", "a", "hi"))
+    now box.markAttempt("e1")
+    s = now box.settle("e1", Cut(), t0 + 200_000, policy())
+    expectEqual(s?.final, false)!
+    expectEqual(box.get("e1")?.phase, Phase.sending)!
+    expectEqual(box.get("e1")?.uncertain, true)!
+
+  it "replaces an entry with put, and only a held one":
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("e1", "a", "hi"))
+    now box.put(Entry(...entry("e1", "a", "hi"), attempts: 3))
+    now box.put(entry("zz", "a", "no"))
+    expectEqual(box.get("e1")?.attempts, 3)!
+    expectEqual(keys(box.entries), ["e1"])!
+
+describe "prune":
+  it "keeps a kept settled row for keep_ms from when it was kept":
+    mut box: Outbox<Reply> = Outbox()
+    refused = Entry(...entry("r1", "a", "hi"), phase: .failed, reason: "no")
+    _ = now box.keep(refused, t0 + 10_000)
+    now box.prune([], t0 + 20_000, 3_600_000)
+    expectEqual(keys(box.entries), ["r1"])!
+    now box.prune([], t0 + 3_610_001, 3_600_000)
+    expectEqual(keys(box.entries), [])!
+
+  it "drops sent entries a read shows and settled ones past the keep, never unsent ones":
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("s1", "a", "1"))
+    _ = now box.offer(entry("s2", "b", "2"))
+    _ = now box.offer(entry("f1", "c", "3"))
+    _ = now box.offer(entry("u1", "d", "4"))
+    for k in ["s1", "s2"]:
+      _ = now box.settle(k, Accepted(), t0, policy())
+    _ = now box.settle("f1", Refused(status: 400, reason: "no"), t0, policy())
+    now box.prune(["s1", "u1"], t0 + 1000, 3_600_000)
+    expectEqual(keys(box.entries), ["s2", "f1", "u1"])!
+    now box.prune([], t0 + 3_600_001, 3_600_000)
+    expectEqual(keys(box.entries), ["u1"])!
+
+describe "policy":
+  it "waits as its backoff does":
+    p = policy()
+    expectEqual(p.waitMs(0), 1000)!
+    expectEqual(p.waitMs(3), 4000)!
+    expectEqual(p.waitMs(99), 15000)!
+
+  it "ends an uncertain failure with the uncertain reason, a certain one with its own":
+    p = Policy(...policy(), uncertain_reason: "may have it")
+    expectEqual(p.failReason("gone", false), "gone")!
+    expectEqual(p.failReason("gone", true), "may have it")!
+    expectEqual(policy().failReason("gone", true), "gone")!
+    mut box: Outbox<Reply> = Outbox()
+    _ = now box.offer(entry("e1", "a", "hi"))
+    now box.markAttempt("e1")
+    _ = now box.settle("e1", NoAnswer(maybe: true), t0 + 1, p)
+    now box.markAttempt("e1")
+    s = now box.settle("e1", Refused(status: 404, reason: "gone"), t0 + 2000, p)
+    expectEqual(s?.entry?.reason, "may have it")!
+    expect(s?.final == true, "a refusal is final")!

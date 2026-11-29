@@ -1,0 +1,435 @@
+// The roots a TLS client trusts (docs/l8-tls.md, part 7): the CERTIFICATE
+// blocks of PEM text (RFC 7468), each parsed as part 5's chain checks read
+// a certificate (x509.lsc). `lsc/tls_roots`'s `systemPem` reads the
+// system's bundle and CA directories, one PEM a file; a caller may also
+// pass its own, as a test passes a throwaway CA. `serverKey` is how a
+// handshake trusts them (part 4's servercert.lsc).
+//
+// The reader is lenient with white space and strict with everything else:
+//
+// 1. text outside a block is passed over, whatever it holds: comments, a
+//    certificate's text as `openssl x509 -text` writes it (macOS's
+//    /etc/ssl/cert.pem holds one beside each root), bytes that are not
+//    UTF-8;
+// 2. a line ends in LF, CR LF or CR (RFC 7468's eol). A boundary line is
+//    `-----BEGIN CERTIFICATE-----` or `-----END CERTIFICATE-----`, alone
+//    on its line but for white space before and after it;
+// 3. inside a block, white space (RFC 7468's W: space, tab, CR, LF, VT
+//    and FF) may stand anywhere, and the rest must be the one canonical
+//    standard base64 of the certificate (RFC 4648, section 4, through
+//    the built-in `Bytes.fromBase64`): `=` padding to a multiple of 4 and only at
+//    the end, and no bits set past the data. No header lines (RFC 1421's
+//    `Proc-Type:`), which are not base64;
+// 4. only blocks labeled CERTIFICATE are read, as Go's
+//    `AppendCertsFromPEM` reads them. A block of another label, such as
+//    `PRIVATE KEY`, `X509 CRL` or OpenSSL's `TRUSTED CERTIFICATE`, is
+//    passed over with the text around it;
+// 5. a CERTIFICATE block that does not decode or parse is left out, and
+//    `Roots.skipped` says which and why: one bad root never fails the
+//    rest. A block with no END line ends at the next BEGIN line or at the
+//    end of the text, so it never hides the blocks after it;
+// 6. a copy of a root already read is dropped, as Go's `CertPool` drops
+//    it: a directory of hash links, as `c_rehash` makes, holds each root
+//    twice;
+// 7. a root of distrust.lsc's list, one that root programs distrusted or
+//    retired, is left out and named, whatever bundle holds it: by its DER
+//    before it is parsed, and by its subject and key after, so that the
+//    same CA issued again with another serial number is left out too;
+// 8. several PEMs, as the files of a CA directory, are each read on their
+//    own, as Go reads each file: a block cannot begin in one and end in
+//    the next, and `skipped` names the file by its place in the list.
+//
+// Bounds, so that any input ends in a `Roots` or a `TlsError`, in time and
+// memory in proportion to its length: at most `maxPemBytes()` of PEM in
+// all, read a line at a time in place; at most `maxRoots()` roots and
+// `maxBlocks()` CERTIFICATE blocks, so `skipped` stays short too; and at
+// most `maxBlockCharacters()` of base64 in one block, a certificate of
+// x509.lsc's 65,535 bytes, white space aside. A message quotes the PEM's
+// own text only through `shown`, clipped and in printable ASCII.
+
+// The most bytes of PEM `parseRoots` reads. A system's bundle takes a few
+// hundred KB: macOS's /etc/ssl/cert.pem, with each certificate's text
+// beside it, is 333,483 bytes.
+fn maxPemBytes() -> int:
+  16777216
+
+// The most roots one `Roots` holds. Mozilla's store holds about 150. The
+// chain search looks at each root at each step (chain.lsc, bound 4).
+fn maxRoots() -> int:
+  4096
+
+// The most CERTIFICATE blocks one PEM may hold, roots and blocks left out
+// together: twice `maxRoots()`. Past it the PEM is refused, as past
+// `maxRoots()`, so that a PEM of 16 MiB of bad blocks does not make
+// 300,000 lines of `skipped` (review round 2).
+fn maxBlocks() -> int:
+  8192
+
+// The base64 characters of a certificate of `maxCertificateLength()`
+// bytes (der.lsc), 65,535: a longer block is left out unread.
+fn maxBlockCharacters() -> int:
+  87380
+
+// The roots a connection trusts, from `parseRoots`.
+pub struct Roots:
+  // Each root's DER, once, in the order of the PEM: the roots a chain may
+  // end at, and the only field the handshake trusts (`serverKey`).
+  certificates: List<Bytes>
+  // One line for each CERTIFICATE block left out, in order: its number
+  // among the CERTIFICATE blocks, the line its BEGIN is on, and why, as
+  // "block 57 at line 3012: malformed certificate: a negative
+  // serialNumber at byte 15", with "file 2, " before it when `parseRoots`
+  // read several PEMs. Its length is the count left out.
+  skipped: List<str>
+
+// The roots of `pem`, the CERTIFICATE blocks of PEM text, as a system's CA
+// bundle holds them, or of several PEMs, as `lsc/tls_roots`'s `systemPem`
+// gives the files it reads, each read on its own. A block that does not
+// decode or parse, or holds a distrusted root, is left out and named in
+// `skipped`. A `TlsError` with alert internal_error (80), as the error is
+// the caller's, when the PEM is longer than 16 MiB, holds more than 4,096
+// roots or more than 8,192 CERTIFICATE blocks, or holds no root at all,
+// the PEMs together when there are several: an empty `Roots` would only
+// make each connection fail later, with unknown_ca.
+pub fn parseRoots(pem: Bytes | List<Bytes>) -> Roots | TlsError:
+  pems: List<Bytes> = if pem is Bytes: [pem] else: pem
+  several = pems.length() > 1
+  let total = 0
+  for text in pems:
+    now total = total.add(text.length(), saturate)
+  if total > maxPemBytes():
+    sizes = if several:
+      "the PEMs are " + total.text() + " bytes in all"
+    else:
+      "the PEM is " + total.text() + " bytes"
+    return rootsError(sizes + ", more than " + maxPemBytes().text())
+  // Local lists, so that each push adds one element: a push onto a list
+  // that a struct still held would copy it whole (docs/l8-tls.md, part 5,
+  // review round 2, item 1).
+  mut certificates: List<Bytes> = []
+  mut skipped: List<str> = []
+  // The SHA-256 of each root's DER, to drop copies, in all the PEMs.
+  mut seen = Map<str, bool>()
+  distrust = distrustIndex()
+  // The CERTIFICATE blocks so far, and the blocks of other labels, in all
+  // the PEMs.
+  let blocks = 0
+  let others = 0
+  dashes = "-----".bytes()
+  begin_head = "-----BEGIN ".bytes()
+  end_head = "-----END ".bytes()
+  certificate = "CERTIFICATE".bytes()
+  let file = 0
+  for pem_text in pems:
+    now file = file.add(1, saturate)
+    n = pem_text.length()
+    // What a line of `skipped` starts with.
+    place = if several: "file " + file.text() + ", block " else: "block "
+    // This PEM's CERTIFICATE blocks so far. Each PEM starts outside a
+    // block (review round 3): two files that each hold half a root hold
+    // no root.
+    let numbered = 0
+    // The block being read: 0 outside one, 1 inside a CERTIFICATE block,
+    // 2 inside a block of another label.
+    let inside = 0
+    let begin_line = 0
+    let mut body = Bytes.withCapacity(0)
+    let too_long = false
+    let line_number = 0
+    // Each line in turn, found in place: a list of every line first would
+    // take about 90 times the PEM's size (review round 2). A line ends in
+    // LF, CR LF or CR (RFC 7468, section 3, eol); the text after the last
+    // line end is a last line, empty when the text ends in one.
+    let start = 0
+    while start <= n:
+      let stop = start
+      while stop < n:
+        x = pem_text.get(stop) ?: uint8(10)
+        if x == uint8(10) or x == uint8(13): break
+        now stop = stop + 1
+      let next = stop.add(1, saturate)
+      if (
+        (pem_text.get(stop) ?: uint8(0)) == uint8(13)
+        and (pem_text.get(stop.add(1, saturate)) ?: uint8(0)) == uint8(10)
+      ):
+        now next = stop.add(2, saturate)
+      line = trimmed(pem_text.slice(start, stop) ?: Bytes.withCapacity(0))
+      now start = next
+      now line_number = line_number.add(1, saturate)
+      dashed = line.startsWith(dashes)
+      begin = if dashed: boundaryLabel(line, begin_head, dashes) else: null
+      end = if dashed and begin is null: boundaryLabel(line, end_head, dashes) else: null
+      if begin is null and end is null:
+        // Junk, or a line of a block's body: most lines take this path. A
+        // body line that starts with dashes is no base64, and leaves its
+        // block out when the block ends. Only base64 characters count
+        // against the bound, as white space may stand anywhere.
+        if inside == 1 and not too_long and line.length() > 0:
+          spaced = hasSpace(line)
+          size = if spaced: nonSpace(line) else: line.length()
+          if body.length().add(size, saturate) > maxBlockCharacters():
+            now too_long = true
+            now body = Bytes.withCapacity(0)
+          elif spaced:
+            for x in line:
+              if not space(x): now body.push(x)
+          else:
+            now body.append(line)
+        continue
+      // Why the CERTIFICATE block that this line ends is left out, or ""
+      // when the line ends none or the block is a root.
+      let why = ""
+      let ended = false
+      if begin is Bytes:
+        if inside == 1:
+          now ended = true
+          now why = "no END line before the BEGIN line at line " + line_number.text()
+      elif end is Bytes:
+        if inside == 1:
+          now ended = true
+          if end != certificate:
+            now why = "it ends with the line " + shown(line, 64)
+          elif too_long:
+            now why = (
+              "more than "
+              + maxBlockCharacters().text()
+              + " base64 characters, a certificate longer than "
+              + maxCertificateLength().text()
+              + " bytes"
+            )
+          else:
+            der = blockDer(body)
+            if der is str:
+              now why = der
+            else:
+              key = hash.sha256(der).finish().hex()
+              if seen.get(key) is null:
+                got = rootOf(der, key, distrust)
+                if got is str:
+                  now why = got
+                else:
+                  if certificates.length() >= maxRoots():
+                    return rootsError(
+                      (
+                        theInput(several, " holds", " hold")
+                        + " more than "
+                        + maxRoots().text()
+                        + " roots"
+                      )
+                    )
+                  now seen[key] = true
+                  now certificates.push(der)
+        now inside = 0
+      if ended and why != "":
+        now skipped.push(place + numbered.text() + " at line " + begin_line.text() + ": " + why)
+      if begin is Bytes:
+        if begin == certificate:
+          if blocks >= maxBlocks():
+            return rootsError(
+              (
+                theInput(several, " holds", " hold")
+                + " more than "
+                + maxBlocks().text()
+                + " CERTIFICATE blocks"
+              )
+            )
+          now inside = 1
+          now blocks = blocks.add(1, saturate)
+          now numbered = numbered.add(1, saturate)
+        else:
+          now inside = 2
+          now others = others.add(1, saturate)
+        now begin_line = line_number
+        now body = Bytes.withCapacity(0)
+        now too_long = false
+    if inside == 1:
+      now skipped.push(place + numbered.text() + " at line " + begin_line.text() + ": no END line")
+  if certificates.length() == 0: return rootsError(noRootsMessage(several, blocks, others, skipped))
+  Roots(certificates: certificates, skipped: skipped)
+
+// "the PEM" and `one` after it, or "the PEMs" and `many`, as `parseRoots`
+// read one PEM or several.
+fn theInput(several: bool, one: str, many: str) -> str:
+  if several: "the PEMs" + many else: "the PEM" + one
+
+// The root of `der`, whose SHA-256 is `der_key`, or why it is left out: it
+// is on distrust.lsc's list, by its DER or, once parsed, by its subject and
+// key (review round 3), or it does not parse.
+fn rootOf(der: Bytes, der_key: str, distrust: DistrustIndex) -> Certificate | str:
+  copy = distrust.by_der.get(der_key)
+  if copy is str: return "distrusted: " + copy
+  got = parseCertificate(der)
+  if got is TlsError: return shown(got.message.bytes(), 200)
+  same_key = distrust.by_key.get(hash.sha256(got.subject + got.spki).finish().hex())
+  if same_key is str: return "distrusted: " + same_key
+  got
+
+// The roots a chain may end at, as `serverKey` reads them:
+// `roots.certificates`, each parsed again on each call, as `parseRoots`
+// parses a block. A `Roots` holds no parsed form that a caller could edit,
+// so the roots trusted are always the ones `certificates` shows, however
+// the `Roots` was made: by `parseRoots`, by hand, or by a spread that
+// narrows or widens it (part 7's reviews, rounds 2 and 3, and the
+// integration's fix of round 3's major: a cache of parsed roots, kept
+// beside `certificates`, could be edited field by field, since a
+// `Certificate` value's fields can be written though its type is not
+// public). A root that does not parse or is distrusted, too many roots,
+// or none, is a `TlsError` with alert 80: a caller who named a root wants
+// to know it is not used. Parsing macOS's 92 roots takes about 20 ms
+// natively.
+fn trustedRoots(roots: Roots) -> List<Certificate> | TlsError:
+  count = roots.certificates.length()
+  if count > maxRoots():
+    return rootsError(
+      "Roots.certificates holds " + count.text() + " roots, more than " + maxRoots().text()
+    )
+  mut out: List<Certificate> = []
+  mut seen = Map<str, bool>()
+  distrust = distrustIndex()
+  let i = 0
+  for der in roots.certificates:
+    now i = i.add(1, saturate)
+    key = hash.sha256(der).finish().hex()
+    if seen.get(key) is null:
+      got = rootOf(der, key, distrust)
+      if got is str:
+        return rootsError("root " + i.text() + " of Roots.certificates is not trusted: " + got)
+      now seen[key] = true
+      now out.push(got)
+  if out.length() == 0: return rootsError("Roots.certificates holds no root")
+  out
+
+// The key that signs the server's CertificateVerify: the
+// SubjectPublicKeyInfo, in DER, of the first certificate of `chain`, the
+// Certificate message's certificates with the leaf first, once a path
+// leads from it to a root of `roots` at the time `now_ms`, in milliseconds
+// since 1970, it names `host`, and its key is one a CertificateVerify can
+// use (signature.lsc's `checkServerKey`). Else the `TlsError` that says
+// why, with the alert a client sends: internal_error (80) for a `Roots`
+// that `trustedRoots` refuses, unknown_ca (48) when no path leads to a
+// root of it, and the others of part 5's `verifyServerChain` (chain.lsc)
+// and of `checkServerKey`.
+//
+// The handshake trusts roots through this function alone (lsc/tls_client's
+// servercert.lsc), so a `Roots` trusts exactly its `certificates`, however
+// it was made, and never a distrusted root: x509.lsc's `Certificate`
+// stays internal, and no parsed root is kept between calls.
+pub fn serverKey(chain: List<Bytes>, host: str, roots: Roots, now_ms: int) -> Bytes | TlsError:
+  trusted = trustedRoots(roots)!
+  leaf = verifyServerChain(chain, host, trusted, now_ms)!
+  checkServerKey(leaf.spki)!
+  leaf.spki
+
+// The DER of a block's base64 `body`, with its white space taken out, or
+// why it is not base64.
+fn blockDer(body: Bytes) -> Bytes | str:
+  text = body.text()
+  if text is Utf8Error: return "not base64: a byte that is not ASCII"
+  der = Bytes.fromBase64(text)
+  if der is ParseError: return "not base64: " + der.message
+  der
+
+fn rootsError(message: str) -> TlsError:
+  TlsError(alert: alertInternalError(), message: message)
+
+// Why a PEM gave no root, or several PEMs together: `blocks` CERTIFICATE
+// blocks, each left out for the reason in `skipped`, and `others` blocks
+// of other labels.
+fn noRootsMessage(several: bool, blocks: int, others: int, skipped: List<str>) -> str:
+  its = if several: "their" else: "its"
+  let passed = ""
+  if others == 1:
+    now passed = (
+      "; "
+      + its
+      + " 1 block of another label, as PRIVATE KEY or TRUSTED CERTIFICATE, is passed over"
+    )
+  elif others > 1:
+    now passed = (
+      "; "
+      + its
+      + " "
+      + others.text()
+      + " blocks of other labels, as PRIVATE KEY or TRUSTED CERTIFICATE, are passed over"
+    )
+  none = theInput(several, " holds", " hold") + " no root: "
+  first = skipped.get(0)
+  if first is null:
+    return none + (if several: "they have" else: "it has") + " no CERTIFICATE block" + passed
+  if blocks == 1: return none + its + " one CERTIFICATE block is left out (" + first + ")" + passed
+  none +
+  "each of " +
+  its +
+  " " +
+  blocks.text() +
+  " CERTIFICATE blocks is left out (the first, " +
+  first +
+  ")" +
+  passed
+
+// RFC 7468's white space: space, tab, LF, VT, FF and CR.
+fn space(x: uint8) -> bool:
+  x == uint8(32) or (x >= uint8(9) and x <= uint8(13))
+
+// Whether `line` holds white space: a body line rarely does, so the
+// common line is appended whole.
+fn hasSpace(line: Bytes) -> bool:
+  for x in line:
+    if space(x): return true
+  false
+
+// The bytes of `line` that are not white space.
+fn nonSpace(line: Bytes) -> int:
+  let count = 0
+  for x in line:
+    if not space(x): now count = count.add(1, saturate)
+  count
+
+// `text`, which a PEM or a certificate holds, as a message may quote it:
+// at most its first `limit` bytes, each one outside printable ASCII, and
+// each backslash, written `\xHH`, and "..." after when it is longer. A
+// log line that prints `Roots.skipped` then holds no control byte and no
+// line of 16 MiB.
+fn shown(text: Bytes, limit: int) -> str:
+  if text.length() <= limit and plain(text): return text.textLossy()
+  digits = "0123456789abcdef".bytes()
+  mut out = Bytes.withCapacity(0)
+  let i = 0
+  for x in text:
+    if i >= limit: break
+    if x >= uint8(32) and x <= uint8(126) and x != uint8(92):
+      now out.push(x)
+    else:
+      now out.append("\\x".bytes())
+      now out.push(digits.get(int(x) / 16) ?: uint8(63))
+      now out.push(digits.get(int(x) % 16) ?: uint8(63))
+    now i = i.add(1, saturate)
+  if text.length() > limit: now out.append("...".bytes())
+  out.textLossy()
+
+// Whether each byte of `text` is printable ASCII and no backslash, so
+// that `shown` gives it as it is: a certificate's message always is.
+fn plain(text: Bytes) -> bool:
+  for x in text:
+    if x < uint8(32) or x > uint8(126) or x == uint8(92): return false
+  true
+
+// `line` without the white space at its ends, so CR LF line ends and
+// trailing spaces are taken.
+fn trimmed(line: Bytes) -> Bytes:
+  n = line.length()
+  let from = 0
+  while from < n and space(line.get(from) ?: uint8(0)):
+    now from = from + 1
+  let to = n
+  while to > from and space(line.get(to.sub(1, saturate)) ?: uint8(0)):
+    now to = to.sub(1, saturate)
+  if from == 0 and to == n: return line
+  line.slice(from, to) ?: Bytes.withCapacity(0)
+
+// The label of a boundary line `<head><label><tail>`, as `-----BEGIN
+// <label>-----` or `-----END <label>-----`, or null.
+fn boundaryLabel(line: Bytes, head: Bytes, tail: Bytes) -> Bytes | null:
+  if line.length() < head.length().add(tail.length(), saturate): return null
+  if not line.startsWith(head) or not line.endsWith(tail): return null
+  line.slice(head.length(), line.length().sub(tail.length(), saturate))

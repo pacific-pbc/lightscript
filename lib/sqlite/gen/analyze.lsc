@@ -1,0 +1,1046 @@
+// The WHERE clause as the planner sees it (whereexpr.c's sqlite3WhereSplit
+// and exprAnalyze): the terms of the WHERE and the ON clauses, split at
+// AND, and the terms the analysis adds for them. A comparison of two
+// columns is added again commuted, so that either side can be looked up; a
+// BETWEEN adds its two bounds; `x IS NOT NULL` adds `x > NULL`; an OR adds
+// an IN when each of its terms compares one column equal to something
+// (exprAnalyzeOrTerm's case 1), and one comparison when its two terms
+// compare the same two things (whereCombineDisjuncts). gen keeps each
+// term's expressions, to code it; plan.Term is what the planner reads.
+//
+// Not here yet: LIKE and GLOB's ranges, likely(), and row values.
+
+import plan
+import parse
+import func
+import tokenize
+import schema
+import value
+import parse.{Ast}
+
+// The operators allowedOp takes, numbered from TK_EQ as operatorMask shifts
+// them; then IS, IS NULL and IN.
+fn aoEq() -> int:
+  1
+
+fn aoGt() -> int:
+  2
+
+fn aoLe() -> int:
+  3
+
+fn aoLt() -> int:
+  4
+
+fn aoGe() -> int:
+  5
+
+fn aoIs() -> int:
+  6
+
+fn aoIsNull() -> int:
+  7
+
+fn aoIn() -> int:
+  8
+
+// The other shapes the analysis looks at.
+fn shBetween() -> int:
+  9
+
+fn shOr() -> int:
+  10
+
+fn shNotNull() -> int:
+  11
+
+fn allowedOp(shape: int) -> bool:
+  shape >= aoEq() and shape <= aoIn()
+
+// operatorMask
+fn opMaskOf(shape: int) -> int:
+  if:
+    | shape == aoIn(): plan.woIn()
+    | shape == aoIs(): plan.woIs()
+    | shape == aoIsNull(): plan.woIsNull()
+    | shape >= aoEq() and shape <= aoGe(): plan.woEq().shiftLeft(shape.sub(1, saturate), wrap)
+    | else: 0
+
+// A term of a WHERE clause (a WhereTerm): its expression in parts, as gen
+// codes it, and what the analysis found.
+struct ATerm:
+  node: int  // the expression the WHERE gave; -1 for a term the analysis made, which is never coded
+  mut shape: int
+  mut lhs: int  // the left side (pLeft): the column, after a commute
+  mut rhs: int  // the right side (pRight); -1 for none, and for the NULL of `x > NULL`
+  rhs_plus: bool  // the right side is `+v`, from `x IN (v)`, which has no affinity
+  items: List<int>  // an IN list's values, or a BETWEEN's bounds
+  sel: int  // an IN (SELECT)'s query, or -1
+  in_coll: int  // the COLLATE an IN made from an OR puts on its left side, or -1
+  mut commuted: bool  // EP_Commuted: the comparison takes its collation from the right side first
+  mut is_op: bool  // TERM_IS
+  mut copied: bool  // TERM_COPIED
+  mut always_false: bool  // `x IS NULL` of a column that is never NULL, now FALSE
+  mut n_child: int
+  mut op: int  // eOperator
+  mut left: int  // leftCursor
+  mut column: int  // leftColumn
+  mut prereq_right: int
+  mut prereq_all: int
+  virtual: bool
+  vnull: bool
+  mut parent: int
+  outer_on: bool  // EP_OuterON: from the ON clause of the LEFT JOIN of table `join`
+  mut join: int
+  mut indexable: int  // an OR: the tables a lookup by each of its terms might serve
+  mut clause: List<ATerm>  // an OR: its terms; a term of an OR that is an AND: the AND's terms
+  mut tvf: int  // a table-valued function's argument, `hidden = +arg` (sqlite3WhereTabFuncArgs): its table, or -1
+
+fn newTerm(
+  node: int
+  shape: int
+  lhs: int
+  rhs: int
+  rhs_plus: bool
+  items: List<int>
+  sel: int
+  in_coll: int
+  virtual: bool
+  vnull: bool
+  outer_on: bool
+  join: int
+) -> ATerm:
+  ATerm(
+    node: node
+    shape: shape
+    lhs: lhs
+    rhs: rhs
+    rhs_plus: rhs_plus
+    items: items
+    sel: sel
+    in_coll: in_coll
+    commuted: false
+    is_op: shape == aoIs()
+    copied: false
+    always_false: false
+    n_child: 0
+    op: 0
+    left: -1
+    column: -2
+    prereq_right: 0
+    prereq_all: 0
+    virtual: virtual
+    vnull: vnull
+    parent: -1
+    outer_on: outer_on
+    join: join
+    indexable: 0
+    clause: []
+    tvf: -1
+  )
+
+// Argument `arg` of the table-valued function that is table `s`, as the
+// term `hidden = +arg` on its hidden column `col` (sqlite3WhereTabFuncArgs):
+// an ON term of its own when the table is a LEFT JOIN's right table.
+fn argTerm(arg: int, s: int, col: int, left: bool) -> ATerm:
+  mut a = newTerm(-1, aoEq(), -1, arg, true, [], -1, -1, false, false, left, if left: s else: -1)
+  now a.tvf = s
+  now a.column = col
+  a
+
+// A term the analysis made from the comparison `lhs op rhs`.
+fn madeTerm(shape: int, lhs: int, rhs: int, outer_on: bool, join: int) -> ATerm:
+  newTerm(-1, shape, lhs, rhs, false, [], -1, -1, true, false, outer_on, join)
+
+// The term `a` copied as exprAnalyze's commuted twin starts out: virtual,
+// and not yet commuted.
+fn dupTerm(a: ATerm) -> ATerm:
+  mut d = newTerm(
+    -1
+    a.shape
+    a.lhs
+    a.rhs
+    a.rhs_plus
+    a.items
+    a.sel
+    a.in_coll
+    true
+    false
+    a.outer_on
+    a.join
+  )
+  now d.commuted = a.commuted
+  d
+
+// A term the WHERE gives (whereClauseInsert), under any COLLATE or
+// likely() at its top, in the shape parse.y gives it: `x IS NULL` and `x IS NOT DISTINCT
+// FROM NULL` are a null test, as their negations are a NOT NULL test, and
+// `x IN (v)` of one constant value is `x = +v`.
+fn baseTerm(g: G, node: int, outer_on: bool, join: int) -> ATerm:
+  ast = g.ast
+  e = skipCollateLikely(ast, node)
+  k = ast.kind(e)
+  f = ast.flags(e)
+  let shape = 0
+  let lhs = -1
+  let rhs = -1
+  let rhs_plus = false
+  let mut items: List<int> = []
+  let sel = -1
+  if k == parse.nkBinary():
+    now lhs = ast.kid(e, 0)
+    now rhs = ast.kid(e, 1)
+    right_null = ast.kind(rhs) == parse.nkNull()
+    is_same = f == parse.opIs() or f == parse.opIsNotDistinct()
+    is_differ = f == parse.opIsNot() or f == parse.opIsDistinct()
+    now shape = if:
+      | f == parse.opEq(): aoEq()
+      | f == parse.opGt(): aoGt()
+      | f == parse.opLe(): aoLe()
+      | f == parse.opLt(): aoLt()
+      | f == parse.opGe(): aoGe()
+      | is_same and right_null: aoIsNull()
+      | is_same: aoIs()
+      | is_differ and right_null: shNotNull()
+      | f == parse.opOr(): shOr()
+      | else: 0
+    if shape == aoIsNull() or shape == shNotNull(): now rhs = -1
+  elif k == parse.nkNullTest():
+    now lhs = ast.kid(e, 0)
+    now shape = if f == 1: aoIsNull() else: shNotNull()
+  elif k == parse.nkBetween() and f.bitAnd(parse.notFlag()) == 0:
+    now lhs = ast.kid(e, 0)
+    now items = [ast.kid(e, 1), ast.kid(e, 2)]
+    now shape = shBetween()
+  elif k == parse.nkInList() and f.bitAnd(parse.notFlag()) == 0:
+    now lhs = ast.kid(e, 0)
+    vals = ast.kidsFrom(e, 1)
+    v = vals.get(0) ?: -1
+    if (
+      vals.length() == 1
+      and ast.kind(lhs) != parse.nkVector()
+      and ast.kind(v) != parse.nkCollate()
+      and constantNode(ast, v)
+    ):
+      now shape = aoEq()
+      now rhs = v
+      now rhs_plus = true
+    elif vals.length() > 0:
+      now shape = aoIn()
+      now items = vals
+  elif k == parse.nkInSelect() and f.bitAnd(parse.notFlag()) == 0:
+    now lhs = ast.kid(e, 0)
+    now sel = ast.kid(e, 1)
+    now shape = aoIn()
+  newTerm(e, shape, lhs, rhs, rhs_plus, items, sel, -1, false, false, outer_on, join)
+
+// sqlite3ExprIsConstant as parse.y calls it, before names are resolved: no
+// column (but TRUE and FALSE), function or subquery.
+fn constantNode(ast: Ast, e: int) -> bool:
+  if e < 0: return true
+  k = ast.kind(e)
+  if k == parse.nkColumn():
+    if ast.count(e) != 1: return false
+    word = ast.span(e).lower()
+    return word == "true" or word == "false"
+  if (
+    k == parse.nkFunction()
+    or k == parse.nkSubquery()
+    or k == parse.nkExists()
+    or k == parse.nkInSelect()
+    or k == parse.nkInTable()
+    or k == parse.nkRaise()
+  ):
+    return false
+  for kid in ast.kidsFrom(e, 0):
+    if not constantNode(ast, kid): return false
+  true
+
+// The terms of `e` split at AND, or at OR when `at_or` (sqlite3WhereSplit),
+// looking through COLLATE and likely().
+fn splitTerms(g: G, e: int, at_or: bool, mut out: List<int>):
+  if e < 0: return
+  ast = g.ast
+  x = skipCollateLikely(ast, e)
+  want = if at_or: parse.opOr() else: parse.opAnd()
+  if ast.kind(x) == parse.nkBinary() and ast.flags(x) == want:
+    splitTerms(g, ast.kid(x, 0), at_or, mut out)
+    splitTerms(g, ast.kid(x, 1), at_or, mut out)
+    return
+  now out.push(e)
+
+// ---------------------------------------------------------------------
+// Columns
+
+// A table column as plan numbers it: the cursor is a table of this scope
+// by its position, or a table of the scope `d` out by 64 + 64 * d + its
+// position; the column is -1 for the rowid and its alias.
+struct Col:
+  cursor: int
+  column: int
+
+// The table column `e` is (exprMightBeIndexed's TK_COLUMN), looking through
+// COLLATE when `skip`. A result column's alias is the expression it names,
+// as resolveAlias makes it.
+fn colOf(mut g: G, e: int, skip: bool) -> Col | null:
+  if e < 0: return null
+  ast = g.ast
+  let x = e
+  if skip:
+    while ast.kind(x) == parse.nkCollate():
+      now x = ast.kid(x, 0)
+  if ast.kind(x) != parse.nkColumn(): return null
+  r = lookupName(mut g, x)
+  if r is GenError: return null
+  if r is AliasRef:
+    was = useAliases(mut g, r.depth, false)
+    c = colOf(mut g, r.expr, skip)
+    useAliases(mut g, r.depth, was)
+    return c
+  if r.source < 0: return null
+  d = depth(g)
+  cursor = if r.depth == d:
+    r.source
+  else:
+    64.add(r.depth.mul(64, saturate), saturate).add(r.source, saturate)
+  column = if r.column < 0 or r.column == r.table.rowid_alias: -1 else: r.column
+  Col(cursor: cursor, column: column)
+
+fn skipCollate(ast: Ast, e: int) -> int:
+  let x = e
+  while x >= 0 and ast.kind(x) == parse.nkCollate():
+    now x = ast.kid(x, 0)
+  x
+
+// sqlite3ExprSkipCollateAndLikely: `e` under any COLLATE, likely(),
+// unlikely() or likelihood(), each of which gives its first argument.
+fn skipCollateLikely(ast: Ast, e: int) -> int:
+  let x = e
+  while x >= 0:
+    k = ast.kind(x)
+    if k == parse.nkCollate():
+      now x = ast.kid(x, 0)
+    elif k == parse.nkFunction() and unlikelyCall(ast, x):
+      now x = ast.kid(ast.kid(x, 1), 0)
+    else:
+      break
+  x
+
+// Whether `e`, a function call, is likely(), unlikely() or likelihood()
+// (EP_Unlikely).
+fn unlikelyCall(ast: Ast, e: int) -> bool:
+  args = ast.kid(e, 1)
+  if args < 0: return false
+  f = func.find(ast.name(ast.kid(e, 0)), ast.count(args))
+  f is func.FuncRef and func.isUnlikely(f)
+
+// sqlite3ExprCanBeNull: a literal under any unary + and - can't; a column
+// can unless it is the rowid, its alias or NOT NULL, and its table is not
+// the right table of a LEFT JOIN (EP_CanBeNull); anything else can. So can
+// a column an aggregate query reads from its registers (TK_AGG_COLUMN):
+// with no rows, those hold NULL.
+fn canBeNullExpr(mut g: G, e: int) -> bool:
+  ast = g.ast
+  let x = e
+  while (
+    ast.kind(x) == parse.nkUnary()
+    and (ast.flags(x) == tokenize.tkPlus() or ast.flags(x) == tokenize.tkMinus())
+  ):
+    now x = ast.kid(x, 0)
+  k = ast.kind(x)
+  if k == parse.nkNumber() or k == parse.nkString() or k == parse.nkBlob(): return false
+  if k != parse.nkColumn(): return true
+  r = lookupName(mut g, x)
+  if r is GenError: return true
+  if r is AliasRef:
+    was = useAliases(mut g, r.depth, false)
+    c = canBeNullExpr(mut g, r.expr)
+    useAliases(mut g, r.depth, was)
+    return c
+  if r.source < 0: return true
+  sc = g.scopes.get(r.depth)
+  if sc is Scope and sc.agg_mode: return true
+  left = if sc is Scope: sc.joins.left else: 0
+  if left.bitAnd(1.shiftLeft(r.source, wrap)) != 0: return true
+  if r.column < 0 or r.column == r.table.rowid_alias: return false
+  col = r.table.columns.get(r.column) ?: return true
+  not col.not_null
+
+// sqlite3BinaryCompareCollSeq, with -1 where SQLite has none.
+fn compareCollNull(mut g: G, left: int, right: int) -> int | GenError:
+  l = exprCollation(mut g, left)!
+  if l.explicit: return l.code
+  r = exprCollation(mut g, right)!
+  if r.explicit: return r.code
+  if l.code >= 0: return l.code
+  r.code
+
+// sqlite3ExprCompareCollSeq of a comparison term, with -1 for none.
+fn termColl(mut g: G, a: ATerm) -> int | GenError:
+  if a.commuted: return compareCollNull(mut g, a.rhs, a.lhs)
+  compareCollNull(mut g, a.lhs, a.rhs)
+
+// The right side's affinity: `+v` has none.
+fn rhsAffinity(mut g: G, a: ATerm) -> int:
+  if a.rhs < 0 or a.rhs_plus: return 0
+  exprAffinity(mut g, a.rhs)
+
+// sqlite3ExprCompare: the same expression, a column being the same column
+// however it is named, and names of functions and collations compared
+// without case. Parameters are the same when they are written the same and
+// have one number, so two anonymous `?` differ; a subquery is never the
+// same (EP_xIsSelect).
+fn sameExpr(mut g: G, x: int, y: int) -> bool:
+  if x < 0 or y < 0: return x < 0 and y < 0
+  ast = g.ast
+  k = ast.kind(x)
+  if k != ast.kind(y): return false
+  if k == parse.nkVariable():
+    n = g.param_at.get(x) ?: -1
+    return n >= 0 and n == (g.param_at.get(y) ?: -1) and ast.span(x) == ast.span(y)
+  if isSubquery(k): return false
+  if k == parse.nkColumn():
+    a = colOf(mut g, x, false)
+    b = colOf(mut g, y, false)
+    if a is Col and b is Col: return a.cursor == b.cursor and a.column == b.column
+    return ast.span(x) == ast.span(y)
+  if k == parse.nkNumber():
+    // Integers by value (EP_IntValue): 0, 00 and an AND folded to 0 match.
+    a = intLiteral(ast, x)
+    b = intLiteral(ast, y)
+    if a is int and b is int: return a == b
+    // TK_TRUEFALSE compares by its token, true or false.
+    tf = parse.numTrueFalse().bitOr(parse.numOne())
+    if ast.flags(x).bitAnd(parse.numTrueFalse()) != 0:
+      return ast.flags(x).bitAnd(tf) == ast.flags(y).bitAnd(tf)
+  if ast.flags(x) != ast.flags(y) or ast.count(x) != ast.count(y): return false
+  if k == parse.nkName(): return schema.foldName(ast.name(x)) == schema.foldName(ast.name(y))
+  if ast.count(x) == 0: return ast.span(x) == ast.span(y)
+  let i = 0
+  while i < ast.count(x):
+    same = sameExpr(mut g, ast.kid(x, i), ast.kid(y, i))
+    if not same: return false
+    now i = i.add(1, saturate)
+  true
+
+fn isSubquery(k: int) -> bool:
+  (
+    k == parse.nkInSelect()
+    or k == parse.nkInTable()
+    or k == parse.nkSubquery()
+    or k == parse.nkExists()
+    or k == parse.nkSelect()
+  )
+
+// ---------------------------------------------------------------------
+// The analysis
+
+// Each term of the clause `ts`, last first (sqlite3WhereExprAnalyze). An
+// AND clause splits a BETWEEN; an OR's own clause doesn't.
+fn analyzeClause(mut g: G, mut ts: List<ATerm>, and_clause: bool, all: int) -> null | GenError:
+  let i = ts.length().sub(1, saturate)
+  while i >= 0:
+    analyzeTerm(mut g, mut ts, i, and_clause, all)!
+    now i = i.sub(1, saturate)
+  null
+
+fn markChild(mut ts: List<ATerm>, child: int, parent: int):
+  mut c = ts.get(child) ?: return
+  now c.parent = parent
+  put(mut ts, child, c)
+  mut p = ts.get(parent) ?: return
+  now p.n_child = p.n_child.add(1, saturate)
+  put(mut ts, parent, p)
+
+// exprAnalyze of term `i`.
+fn analyzeTerm(
+  mut g: G
+  mut ts: List<ATerm>
+  i: int
+  and_clause: bool
+  all: int
+) -> null | GenError:
+  mut a = ts.get(i) ?: return null
+  ast = g.ast
+  if a.tvf >= 0: return analyzeArgTerm(mut g, mut ts, i, all)
+  // x IS TRUE is TK_TRUTH, which allowedOp leaves out.
+  if a.shape == aoIs() and a.node >= 0:
+    tr = truthTest(mut g, skipCollate(ast, a.node))
+    if tr is Truth:
+      now a.shape = 0
+      now a.is_op = false
+  prereq_left = maskOf(mut g, a.lhs, all)!
+  let prereq_right = 0
+  let prereq_all = 0
+  if a.shape == aoIn():
+    if a.sel >= 0:
+      now prereq_right = selectMask(mut g, a.sel, depth(g), all)
+    else:
+      for v in a.items:
+        now prereq_right = prereq_right.bitOr(maskOf(mut g, v, all)!)
+    now prereq_all = prereq_left.bitOr(prereq_right)
+  else:
+    now prereq_right = maskOf(mut g, a.rhs, all)!
+    now prereq_all = if a.node >= 0:
+      maskOf(mut g, a.node, all)!
+    else:
+      prereq_left.bitOr(prereq_right)
+  let extra_right = 0
+  if a.outer_on:
+    x = 1.shiftLeft(a.join, wrap)
+    now prereq_all = prereq_all.bitOr(x)
+    now extra_right = x.sub(1, wrap)
+  now a.prereq_all = prereq_all
+  now a.prereq_right = prereq_right
+  now a.left = -1
+  now a.parent = -1
+  now a.op = 0
+  put(mut ts, i, a)
+  if allowedOp(a.shape):
+    op_mask = if prereq_right.bitAnd(prereq_left) == 0: plan.woAll() else: plan.woEquiv()
+    lc = colOf(mut g, a.lhs, true)
+    if lc is Col:
+      now a.left = lc.cursor
+      now a.column = lc.column
+      now a.op = opMaskOf(a.shape).bitAnd(op_mask)
+      put(mut ts, i, a)
+    rc = if a.rhs >= 0 and not a.rhs_plus: colOf(mut g, a.rhs, true) else: null
+    if rc is Col:
+      let target = i
+      let extra = 0
+      if a.left >= 0:
+        // Both sides are columns: the commuted copy is a child of this
+        // term, and both are equivalences when termIsEquivalence holds.
+        dup = dupTerm(a)
+        j = ts.length()
+        now ts.push(dup)
+        markChild(mut ts, j, i)
+        mut orig = ts.get(i) ?: return null
+        now orig.copied = true
+        equiv = isEquivalence(mut g, dup)!
+        if equiv:
+          now orig.op = orig.op.bitOr(plan.woEquiv())
+          now extra = plan.woEquiv()
+        put(mut ts, i, orig)
+        now target = j
+      mut n = ts.get(target) ?: return null
+      commute(mut g, mut n)!
+      now n.left = rc.cursor
+      now n.column = rc.column
+      now n.prereq_right = prereq_left.bitOr(extra_right)
+      now n.prereq_all = prereq_all
+      now n.op = opMaskOf(n.shape).add(extra, saturate).bitAnd(op_mask)
+      put(mut ts, target, n)
+    elif a.shape == aoIsNull() and not a.outer_on:
+      nullable = canBeNullExpr(mut g, a.lhs)
+      if not nullable:
+        mut n = ts.get(i) ?: return null
+        now n.always_false = true
+        now n.prereq_all = 0
+        now n.op = 0
+        put(mut ts, i, n)
+  elif a.shape == shBetween() and and_clause:
+    let k = 0
+    for bound in a.items:
+      shape = if k == 0: aoGe() else: aoLe()
+      j = ts.length()
+      now ts.push(madeTerm(shape, a.lhs, bound, a.outer_on, a.join))
+      analyzeTerm(mut g, mut ts, j, and_clause, all)!
+      markChild(mut ts, j, i)
+      now k = k.add(1, saturate)
+  elif a.shape == shOr() and not hasCollate(ast, a.node):
+    alt = simplifiedAndOr(mut g, a.node, termOn(g, a))
+    if alt != a.node:
+      mut b = baseTerm(g, alt, a.outer_on, a.join)
+      now b.parent = a.parent
+      now b.n_child = a.n_child
+      put(mut ts, i, b)
+      return analyzeTerm(mut g, mut ts, i, and_clause, all)
+    analyzeOr(mut g, mut ts, i, all)!
+  elif a.shape == shNotNull():
+    lc = colOf(mut g, a.lhs, false)
+    if lc is Col and lc.column >= 0 and not a.outer_on:
+      mut v = newTerm(-1, aoGt(), a.lhs, -1, false, [], -1, -1, true, true, false, -1)
+      now v.left = lc.cursor
+      now v.column = lc.column
+      now v.op = plan.woGt()
+      now v.prereq_all = prereq_all
+      j = ts.length()
+      now ts.push(v)
+      markChild(mut ts, j, i)
+      mut orig = ts.get(i) ?: return null
+      now orig.copied = true
+      put(mut ts, i, orig)
+  // An ON term of a LEFT JOIN can't look up a table to the join's left.
+  mut fin = ts.get(i) ?: return null
+  now fin.prereq_right = fin.prereq_right.bitOr(extra_right)
+  put(mut ts, i, fin)
+  null
+
+// exprAnalyze of a table-valued function's argument term: the hidden
+// column is its left side, and `+arg` is no column, so it has no
+// commuted twin.
+fn analyzeArgTerm(mut g: G, mut ts: List<ATerm>, i: int, all: int) -> null | GenError:
+  mut a = ts.get(i) ?: return null
+  self = 1.shiftLeft(a.tvf, wrap)
+  prereq_right = maskOf(mut g, a.rhs, all)!
+  // A LEFT JOIN's ON term can't look up a table to the join's left.
+  extra_right = if a.outer_on: self.sub(1, wrap) else: 0
+  now a.left = a.tvf
+  now a.op = plan.woEq().bitAnd(
+    if prereq_right.bitAnd(self) == 0: plan.woAll() else: plan.woEquiv()
+  )
+  now a.prereq_right = prereq_right.bitOr(extra_right)
+  now a.prereq_all = prereq_right.bitOr(self)
+  put(mut ts, i, a)
+  null
+
+// exprCommute: the sides swapped and the operator turned to match.
+// EP_Commuted flips when the collation would change with the swap, so
+// that the term keeps comparing under the collation it had.
+fn commute(mut g: G, mut a: ATerm) -> null | GenError:
+  c1 = compareCollNull(mut g, a.lhs, a.rhs)!
+  c2 = compareCollNull(mut g, a.rhs, a.lhs)!
+  if c1 != c2: now a.commuted = not a.commuted
+  l = a.lhs
+  now a.lhs = a.rhs
+  now a.rhs = l
+  now a.shape = if:
+    | a.shape == aoGt(): aoLt()
+    | a.shape == aoLt(): aoGt()
+    | a.shape == aoLe(): aoGe()
+    | a.shape == aoGe(): aoLe()
+    | else: a.shape
+  null
+
+// termIsEquivalence: `x = y` or `x IS y` of two columns, not from a LEFT
+// JOIN's ON and with no COLLATE, whose affinities match or are both
+// numeric, and whose collations match.
+fn isEquivalence(mut g: G, a: ATerm) -> bool | GenError:
+  if a.shape != aoEq() and a.shape != aoIs(): return false
+  if a.outer_on: return false
+  ast = g.ast
+  if a.node >= 0 and hasCollate(ast, a.node): return false
+  if hasCollate(ast, a.lhs) or hasCollate(ast, a.rhs): return false
+  aff1 = exprAffinity(mut g, a.lhs)
+  aff2 = rhsAffinity(mut g, a)
+  if aff1 != aff2 and (aff1 < value.affNumeric() or aff2 < value.affNumeric()): return false
+  c1 = exprCollation(mut g, a.lhs)!
+  c2 = exprCollation(mut g, a.rhs)!
+  normalColl(c1.code) == normalColl(c2.code)
+
+// sqlite3ExprSimplifiedAndOr: an AND or OR with an operand that is always
+// true or false is the other operand, or that one.
+fn simplifiedAndOr(mut g: G, e: int, outer_on: bool) -> int:
+  ast = g.ast
+  if ast.kind(e) != parse.nkBinary(): return e
+  f = ast.flags(e)
+  if f != parse.opAnd() and f != parse.opOr(): return e
+  is_and = f == parse.opAnd()
+  r = simplifiedAndOr(mut g, ast.kid(e, 1), outer_on)
+  l = simplifiedAndOr(mut g, ast.kid(e, 0), outer_on)
+  l_true = alwaysTruth(mut g, l, true, outer_on)
+  r_false = alwaysTruth(mut g, r, false, outer_on)
+  if l_true or r_false: return (if is_and: r else: l)
+  r_true = alwaysTruth(mut g, r, true, outer_on)
+  l_false = alwaysTruth(mut g, l, false, outer_on)
+  if r_true or l_false: return (if is_and: l else: r)
+  e
+
+// ExprAlwaysTrue and ExprAlwaysFalse: TRUE or FALSE, or an integer literal
+// that fits 32 bits (EP_IsTrue, EP_IsFalse), not in an ON clause of a
+// LEFT JOIN. A TRUE or FALSE that names a column is that column
+// (sqlite3ExprIdToTrueFalse runs only when the name resolves to none).
+// A generated column read in an ON term is coded from its own tree
+// (`g.ddl`), whose nodes are not the ON term's.
+fn alwaysTruth(mut g: G, e: int, want: bool, outer_on: bool) -> bool:
+  if outer_on and not g.ddl: return false
+  ast = g.ast
+  k = ast.kind(e)
+  if k == parse.nkColumn() and ast.count(e) == 1:
+    word = ast.span(e).lower()
+    if word != "true" and word != "false": return false
+    r = lookupName(mut g, e)
+    if r is ColRef or r is AliasRef: return false
+    if word == "true": return want
+    return not want
+  if k != parse.nkNumber() or ast.flags(e).bitAnd(3) != 0: return false
+  iv = int32Literal(ast.numberText(e))
+  if iv is null: return false
+  v = iv ?: 0
+  if want: return v != 0
+  v == 0
+
+// sqlite3GetInt32 on an INTEGER token, which sqlite3ExprAlloc tags
+// EP_IsTrue or EP_IsFalse: its value when it fits 31 bits, from decimal
+// digits, or 0x and at most 8 hex digits after its leading zeros.
+fn int32Literal(text: str) -> int | null:
+  b = text.bytes()
+  n = b.length()
+  second = int(b.get(1) ?: uint8(0))
+  let v = 0
+  if n > 2 and int(b.get(0) ?: uint8(0)) == char'0' and (second == char'x' or second == char'X'):
+    let i = 2
+    while i < n and int(b.get(i) ?: uint8(0)) == char'0':
+      now i = i.add(1, saturate)
+    let k = 0
+    while k < 8 and i < n and hexDigit(int(b.get(i) ?: uint8(0))) >= 0:
+      now v = v.mul(16, saturate).add(hexDigit(int(b.get(i) ?: uint8(0))), saturate)
+      now i = i.add(1, saturate)
+      now k = k.add(1, saturate)
+    if v > 2147483647 or i < n: return null
+    return v
+  let i = 0
+  while i < b.length():
+    d = int(b[i]) - 48
+    if d < 0 or d > 9: return null
+    now v = v.mul(10, saturate).add(d, saturate)
+    now i = i.add(1, saturate)
+  if v > 2147483647: return null
+  v
+
+// exprAnalyzeOrTerm, for term `i`, an OR: its terms split at OR into a
+// clause of their own and analyzed; a term that is an AND is split again
+// into a clause of its own. `indexable` is the tables case 2 might serve,
+// and `chng` those case 1 might. The OR keeps its clause and
+// `indexable`, and each AND its own clause, for whereLoopAddOr.
+fn analyzeOr(mut g: G, mut ts: List<ATerm>, i: int, all: int) -> null | GenError:
+  a = ts.get(i) ?: return null
+  mut nodes: List<int> = []
+  splitTerms(g, a.node, true, mut nodes)
+  let mut sub: List<ATerm> = []
+  for n in nodes:
+    now sub.push(baseTerm(g, n, a.outer_on, a.join))
+  analyzeClause(mut g, mut sub, false, all)!
+  n_sub = sub.length()
+  let indexable = -1
+  let chng = -1
+  let mut ands: List<List<ATerm>> = []
+  let k = 0
+  while k < n_sub and indexable != 0:
+    s = sub.get(k) ?: break
+    if s.op.bitAnd(plan.woSingle()) == 0:
+      now chng = 0
+      let mut parts: List<ATerm> = []
+      if s.node >= 0:
+        mut pn: List<int> = []
+        splitTerms(g, s.node, false, mut pn)
+        for n in pn:
+          now parts.push(baseTerm(g, n, a.outer_on, a.join))
+      else:
+        now parts.push(
+          newTerm(
+            -1
+            s.shape
+            s.lhs
+            s.rhs
+            s.rhs_plus
+            s.items
+            s.sel
+            s.in_coll
+            false
+            s.vnull
+            s.outer_on
+            s.join
+          )
+        )
+      analyzeClause(mut g, mut parts, true, all)!
+      let b = 0
+      for t in parts:
+        if allowedOp(t.shape) and not t.always_false and t.left >= 0 and t.left < 64:
+          now b = b.bitOr(1.shiftLeft(t.left, wrap))
+      now indexable = indexable.bitAnd(b)
+      mut s2 = s
+      now s2.op = plan.woAnd()
+      now s2.left = -1
+      now s2.clause = parts
+      put(mut sub, k, s2)
+      now ands.push(parts)
+    elif s.copied:
+      now ands.push([])
+    else:
+      let b = cursorBit(s.left)
+      if s.virtual:
+        p = sub.get(s.parent) ?: s
+        now b = b.bitOr(cursorBit(p.left))
+      now indexable = indexable.bitAnd(b)
+      if s.op.bitAnd(plan.woEq()) == 0: now chng = 0 else: now chng = chng.bitAnd(b)
+      now ands.push([])
+    now k = k.add(1, saturate)
+  mut orterm = ts.get(i) ?: return null
+  now orterm.op = plan.woOr()
+  now orterm.left = -1
+  now orterm.indexable = indexable
+  now orterm.clause = sub
+  put(mut ts, i, orterm)
+  // Case 2: two terms that compare the same two things become one.
+  if indexable != 0 and n_sub == 2:
+    for one in nthSubterms(sub, ands, 0):
+      for two in nthSubterms(sub, ands, 1):
+        combineDisjuncts(mut g, mut ts, one, two, all)!
+  // Case 1: equalities on one column become an IN.
+  if chng != 0:
+    return orToIn(mut g, mut ts, i, sub, chng, all)
+  null
+
+fn cursorBit(c: int) -> int:
+  if c < 0 or c > 63: return 0
+  1.shiftLeft(c, wrap)
+
+// whereNthSubterm: an OR's term, or the terms of its AND.
+fn nthSubterms(sub: List<ATerm>, ands: List<List<ATerm>>, n: int) -> List<ATerm>:
+  s = sub.get(n) ?: return []
+  if s.op != plan.woAnd(): return [s]
+  ands.get(n) ?: []
+
+// whereCombineDisjuncts: `x < 5 OR x = 5` as the virtual term `x <= 5`,
+// when both compare the same two expressions, one way or the other.
+fn combineDisjuncts(
+  mut g: G
+  mut ts: List<ATerm>
+  one: ATerm
+  two: ATerm
+  all: int
+) -> null | GenError:
+  if one.vnull or two.vnull: return null
+  cmp = plan.woEq().bitOr(plan.woLt()).bitOr(plan.woLe()).bitOr(plan.woGt()).bitOr(plan.woGe())
+  if one.op.bitAnd(cmp) == 0 or two.op.bitAnd(cmp) == 0: return null
+  let e_op = one.op.bitOr(two.op)
+  down = plan.woEq().bitOr(plan.woLt()).bitOr(plan.woLe())
+  up = plan.woEq().bitOr(plan.woGt()).bitOr(plan.woGe())
+  if e_op.bitAnd(down) != e_op and e_op.bitAnd(up) != e_op: return null
+  same_left = sameExpr(mut g, one.lhs, two.lhs)
+  if not same_left or one.rhs_plus != two.rhs_plus: return null
+  same_right = sameExpr(mut g, one.rhs, two.rhs)
+  if not same_right: return null
+  if e_op.bitAnd(e_op.sub(1, wrap)) != 0:
+    now e_op = (if e_op.bitAnd(plan.woLt().bitOr(plan.woLe())) != 0: plan.woLe() else: plan.woGe())
+  shape = if:
+    | e_op == plan.woEq(): aoEq()
+    | e_op == plan.woGt(): aoGt()
+    | e_op == plan.woLe(): aoLe()
+    | e_op == plan.woLt(): aoLt()
+    | else: aoGe()
+  mut n = newTerm(
+    -1
+    shape
+    one.lhs
+    one.rhs
+    one.rhs_plus,
+    [],
+    -1,
+    -1
+    true
+    false
+    one.outer_on
+    one.join
+  )
+  now n.commuted = one.commuted
+  j = ts.length()
+  now ts.push(n)
+  analyzeTerm(mut g, mut ts, j, true, all)
+
+// exprAnalyzeOrTerm's case 1: when every term of the OR is `x = v` on one
+// column of one table (tried for two tables at most), with no affinity on
+// v unless it is x's, the virtual term `x IN (v, ...)`, a child of the OR.
+// The IN compares under the first term's collation, which every term must
+// share, put on x when x's own differs.
+fn orToIn(
+  mut g: G
+  mut ts: List<ATerm>
+  i: int
+  sub: List<ATerm>
+  chng: int
+  all: int
+) -> null | GenError:
+  n_sub = sub.length()
+  mut ok_terms: List<bool> = []
+  for s in sub:
+    now ok_terms.push(false)
+  let ok = false
+  let i_col = -1
+  let i_cur = -1
+  let round = 0
+  while round < 2 and not ok:
+    let found = -1
+    let at = 0
+    while at < n_sub:
+      s = sub.get(at) ?: break
+      put(mut ok_terms, at, false)
+      if s.left != i_cur and chng.bitAnd(cursorBit(s.left)) != 0:
+        now i_col = s.column
+        now i_cur = s.left
+        now found = at
+        break
+      now at = at.add(1, saturate)
+    if found < 0: break
+    now ok = true
+    now at = found
+    while at < n_sub and ok:
+      s = sub.get(at) ?: break
+      if s.left != i_cur:
+        put(mut ok_terms, at, false)
+      elif s.column != i_col:
+        now ok = false
+      else:
+        aff_right = rhsAffinity(mut g, s)
+        aff_left = exprAffinity(mut g, s.lhs)
+        if aff_right != 0 and aff_right != aff_left:
+          now ok = false
+        else:
+          put(mut ok_terms, at, true)
+      now at = at.add(1, saturate)
+    now round = round.add(1, saturate)
+  if not ok: return null
+  mut items: List<int> = []
+  let left = -1
+  let coll = -1
+  let at = 0
+  for s in sub:
+    if ok_terms.get(at) ?: false:
+      now items.push(s.rhs)
+      c = termColl(mut g, s)!
+      if left < 0:
+        now left = s.lhs
+        now coll = c
+      elif c != coll:
+        return null
+    now at = at.add(1, saturate)
+  if left < 0: return null
+  own = exprCollation(mut g, left)!
+  in_coll = if own.code != coll and coll >= 0: coll else: -1
+  orterm = ts.get(i) ?: return null
+  j = ts.length()
+  now ts.push(
+    newTerm(
+      -1
+      aoIn()
+      left,
+      -1
+      false
+      items,
+      -1
+      in_coll
+      true
+      false
+      orterm.outer_on
+      orterm.join
+    )
+  )
+  analyzeTerm(mut g, mut ts, j, true, all)!
+  markChild(mut ts, j, i)
+  null
+
+// ---------------------------------------------------------------------
+// What plan reads
+
+// Each term as plan.Term: with the comparison's affinity and collation
+// (comparisonAffinity, sqlite3ExprCompareCollSeq), its right side when that
+// is a column, the columns of this scope it reads, and the conjuncts of
+// `parts` it implies.
+fn planTerms(mut g: G, ts: List<ATerm>, parts: List<PartIndex>) -> List<plan.Term> | GenError:
+  ast = g.ast
+  mut out: List<plan.Term> = []
+  for a in ts:
+    left_aff = exprAffinity(mut g, a.lhs)
+    let aff = 0
+    let coll = value.collBinary()
+    if a.shape == aoIn():
+      if a.sel >= 0:
+        now aff = pairAffinity(inSubqueryAffinity(mut g, a.sel), left_aff)
+      else:
+        now aff = (if left_aff == 0: value.affBlob() else: left_aff)
+      now coll = if a.in_coll >= 0: a.in_coll else: normalColl(exprCollation(mut g, a.lhs)!.code)
+    elif a.shape == aoIsNull():
+      now aff = if left_aff == 0: value.affBlob() else: left_aff
+      // TK_ISNULL looks up no collation, so an unknown name is no error.
+      c = exprCollation(mut g, a.lhs)
+      now coll = if c is GenError: value.collBinary() else: normalColl(c.code)
+    elif allowedOp(a.shape):
+      now aff = pairAffinity(rhsAffinity(mut g, a), left_aff)
+      now coll = normalColl(termColl(mut g, a)!)
+    let rhs_cur = -1
+    let rhs_col = -2
+    let bare = false
+    if allowedOp(a.shape) and a.rhs >= 0 and not a.rhs_plus:
+      rc = colOf(mut g, a.rhs, true)
+      if rc is Col:
+        now rhs_cur = rc.cursor
+        now rhs_col = rc.column
+        now bare = colOf(mut g, a.rhs, false) is Col
+    let small = false
+    if a.rhs >= 0:
+      iv = termInteger(g, a.rhs)
+      if iv is int: now small = iv >= -1 and iv <= 1
+    ra = rhsAffinity(mut g, a)
+    mut refs: List<plan.Ref> = []
+    if a.node >= 0:
+      termRefs(mut g, a.node, mut refs)
+    else:
+      termRefs(mut g, a.lhs, mut refs)
+      termRefs(mut g, a.rhs, mut refs)
+      for v in a.items:
+        termRefs(mut g, v, mut refs)
+    implies = termImplies(mut g, a, parts)
+    now out.push(
+      plan.Term(
+        op: a.op
+        left: a.left
+        column: a.column
+        prereq_right: a.prereq_right
+        prereq_all: a.prereq_all
+        virtual: a.virtual
+        vnull: a.vnull
+        parent: a.parent
+        outer_on: a.outer_on
+        join: a.join
+        aff: aff
+        coll: coll
+        n_in: a.items.length()
+        in_select: a.sel >= 0
+        rhs: rhs_cur
+        rhs_column: rhs_col
+        rhs_bare: bare
+        rhs_small: small
+        ob_aff_ok: ra == 0 or ra == left_aff
+        refs: refs
+        indexable: a.indexable
+        clause: planTerms(mut g, a.clause, parts)!
+        clause_base: baseCount(a.clause)
+        implies: implies
+      )
+    )
+  out
+
+// The terms of a clause before the analysis's, which come after them (nBase).
+fn baseCount(ts: List<ATerm>) -> int:
+  let n = 0
+  let i = 0
+  for a in ts:
+    now i = i.add(1, saturate)
+    if not a.virtual: now n = i
+  n
+
+// The columns of this scope's tables that `e` reads, outside subqueries,
+// the rowid and its alias as -1.
+fn termRefs(mut g: G, e: int, mut out: List<plan.Ref>):
+  if e < 0: return
+  ast = g.ast
+  k = ast.kind(e)
+  if k == parse.nkSubquery() or k == parse.nkExists(): return
+  if k == parse.nkInSelect():
+    termRefs(mut g, ast.kid(e, 0), mut out)
+    return
+  if k == parse.nkName(): return
+  if k == parse.nkColumn():
+    r = lookupName(mut g, e)
+    if r is AliasRef:
+      was = useAliases(mut g, r.depth, false)
+      termRefs(mut g, r.expr, mut out)
+      useAliases(mut g, r.depth, was)
+    elif r is ColRef and r.depth == depth(g) and r.source >= 0:
+      column = if r.column < 0 or r.column == r.table.rowid_alias: -1 else: r.column
+      now out.push(plan.Ref(source: r.source, column: column))
+    return
+  for kid in ast.kidsFrom(e, 0):
+    termRefs(mut g, kid, mut out)

@@ -1,0 +1,178 @@
+// Ports the Rust lsc's feed code. A feed is a source of small
+// files that a static server can serve: an `index`, one file name
+// per line, and the files it names. Advisories and review records
+// are feeds. `lsc pkg fetch` copies each feed into the cache, and
+// `lsc pkg audit` reads only the copy, so an audit is offline.
+//
+// The rules, from review:
+// 1. only a missing `index` (a missing file, or HTTP 404) is an empty feed;
+//    any other failure is an error, and the cache keeps its old copy;
+// 2. a feed never copied is an error in `pkgFeedCached`, so an audit with
+//    no fetch before it never passes as clean;
+// 3. each file is read at most `pkg_feed_max_file` bytes, checked before it
+//    is read whole; an index entry is one file name, never `index` or
+//    `fetched`.
+//
+// Rust's `check` callback is the feed's kind here: `advisories` files
+// must parse as OSV advisories, `reviews` files as review records
+// (`pkgFeedCheck`).
+import sha256
+
+// The largest feed file,
+// and the largest index.
+const pkg_feed_max_file = 1048576
+
+// One file of a feed:
+// its name and its text.
+struct PkgFeedFile:
+  name: str
+  text: str
+
+// Whether `text` is a file a feed of `kind` may hold: an advisory for
+// `advisories`, a review record for `reviews` (the `check` that
+// the advisory and review readers pass to the feed reader).
+fn pkgFeedCheck(kind: str, text: str) -> null | CompileError:
+  if kind == "advisories":
+    advisory = pkgOsvParse(text)
+    if advisory is CompileError: return advisory
+    return null
+  if kind == "reviews":
+    record = pkgReviewParse(text)
+    if record is CompileError: return record
+    return null
+  CompileError(message: f'`${kind}` is not a kind of feed')
+
+// Whether `name`, from an index, is a file name a feed may hold: ASCII
+// letters, digits, `-`, `_` and `.`, not starting with `.`, and neither
+// `index` nor `fetched`.
+fn pkgFeedName(name: str) -> bool:
+  if name.startsWith(".") or name == "index" or name == "fetched": return false
+  bytes = name.bytes()
+  let i = 0
+  while i < bytes.length():
+    c = byteAt(bytes, i)
+    if not (isLetter(c) or isDigit(c) or c == 45 or c == 95 or c == 46): return false
+    now i = i + 1
+  true
+
+// Each file of a feed: its name and its text, after `pkgFeedCheck`
+// accepts it for `kind`.
+fn pkgFeedRead[clock, env, fs.read, fs.write, log, proc, random](
+  source: PkgLocation
+  kind: str
+) -> List<PkgFeedFile> | CompileError:
+  shown = pkgLocationDisplay(source)
+  found <= pkgLocationReadOptionalMax(source, "index", pkg_feed_max_file)
+  if found is CompileError: return found
+  index_bytes = found ?: return []
+  index = index_bytes.text()
+  if index is Utf8Error: return CompileError(message: f'${shown}/index is not text')
+  mut out: List<PkgFeedFile> = []
+  for line in textLines(index):
+    name = line.trim()
+    if name == "" or name.startsWith("#"): continue
+    if not pkgFeedName(name):
+      return CompileError(
+        message: f'${shown}/index names `${debugEscaped(name)}`, which is not a file name'
+      )
+    read <= pkgLocationReadOptionalMax(source, name, pkg_feed_max_file)
+    if read is CompileError: return read
+    bytes = (
+      read
+      ?: return CompileError(message: f'${shown}/index names `${name}`, which does not exist')
+    )
+    text = bytes.text()
+    if text is Utf8Error: return CompileError(message: f'${shown}/${name} is not UTF-8')
+    checked = pkgFeedCheck(kind, text)
+    if checked is CompileError:
+      return CompileError(message: f'${shown}/${name}: ${checked.message}')
+    now out.push(PkgFeedFile(name: name, text: text))
+  out
+
+// Where the cache keeps a feed of `kind` (`advisories`, `reviews`): a
+// folder named for the SHA-256
+// of the source's identity.
+fn pkgFeedCacheOf[fs.read](cache: str, kind: str, source: PkgLocation) -> str:
+  id <= pkgLocationId(source)
+  under(under(cache, kind), sha256.sha256Text(id))
+
+// 16 random bytes in lowercase hex, as Rust's `log::random_hex` reads
+// them from /dev/urandom.
+fn pkgFeedRandomHex[random]() -> str | CompileError:
+  salt <= random.hex(bytes: 16)
+  if salt is IoError: return CompileError(message: f'cannot read /dev/urandom: ${salt.message}')
+  salt
+
+// What the cache of `kind` says when `failure`
+// stops a write, with Rust's `std::io::Error` text.
+fn pkgFeedCacheError(kind: str, failure: IoError) -> CompileError:
+  CompileError(message: f'cannot write the ${kind} cache: ${fxIoReason(failure)}')
+
+// Copies a feed into the cache, whole. The old
+// copy moves aside before the new one takes its
+// place, so a concurrent reader sees one or the
+// other. Returns how many files the copy holds.
+fn pkgFeedMirror[clock, env, fs.read, fs.write, log, proc, random](
+  cache: str
+  kind: str
+  source: PkgLocation
+) -> int | CompileError:
+  files <= pkgFeedRead(source, kind)
+  if files is CompileError: return files
+  dir <= pkgFeedCacheOf(cache, kind, source)
+  // Rust's `Path::with_extension` on a name with no `.`.
+  fresh_salt <= pkgFeedRandomHex()
+  if fresh_salt is CompileError: return fresh_salt
+  fresh = f'${dir}.new-${fresh_salt}'
+  made <= fs.makeDirs(fresh)
+  if made is IoError: return pkgFeedCacheError(kind, made)
+  let index = ""
+  for f in files:
+    written <= fs.writeText(under(fresh, f.name), f.text)
+    if written is IoError: return pkgFeedCacheError(kind, written)
+    now index = index + f.name + "\n"
+  wrote_index <= fs.writeText(under(fresh, "index"), index)
+  if wrote_index is IoError: return pkgFeedCacheError(kind, wrote_index)
+  time = clock.nowMs() / 1000
+  wrote_time <= fs.writeText(under(fresh, "fetched"), f'${time}\n')
+  if wrote_time is IoError: return pkgFeedCacheError(kind, wrote_time)
+  old_salt <= pkgFeedRandomHex()
+  if old_salt is CompileError: return old_salt
+  old = f'${dir}.old-${old_salt}'
+  // Rust's `Path::exists`, which follows a link.
+  there <= followedInfo(dir)
+  if there is FileInfo:
+    aside <= fs.rename(dir, old)
+    if aside is IoError: return pkgFeedCacheError(kind, aside)
+  moved <= fs.rename(fresh, dir)
+  if moved is IoError: return pkgFeedCacheError(kind, moved)
+  _ <= fs.removeTree(old)
+  files.length()
+
+// The Unix time in a cache's `fetched` file, or 0 where it is no number,
+// as Rust's `trim().parse::<u64>().unwrap_or(0)` reads it.
+fn pkgFeedTime(fetched: str) -> int:
+  trimmed = fetched.trim()
+  if trimmed.startsWith("-"): return 0
+  time = int.parse(trimmed)
+  if time is ParseError: return 0
+  time
+
+// The files the cache holds for a feed, from its last `pkgFeedMirror`, and
+// that mirror's Unix time. A feed
+// never mirrored is an error.
+fn pkgFeedCached[clock, env, fs.read, fs.write, log, proc, random](
+  cache: str
+  kind: str
+  source: PkgLocation
+) -> (List<PkgFeedFile>, int) | CompileError:
+  dir <= pkgFeedCacheOf(cache, kind, source)
+  what = if kind == "advisories": "advisory" else: "review record"
+  fetched <= fs.readTextStrict(under(dir, "fetched"))
+  if fetched is IoError:
+    return CompileError(
+      message: f'no ${what} cache for `${pkgLocationDisplay(source)}`: run `lsc pkg fetch` first'
+    )
+  files <= pkgFeedRead(PkgDir(path: dir), kind)
+  if files is CompileError: return files
+  (files, pkgFeedTime(fetched))

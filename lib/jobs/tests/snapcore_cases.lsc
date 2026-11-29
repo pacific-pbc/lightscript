@@ -1,0 +1,343 @@
+import jobs
+
+// The core keeps answering while a compaction's snapshot is built:
+// a JobsCore over 40,000 jobs, its snapshot built 500 jobs a
+// call by serve.lsc's snapshotLoop against a running log writer, while
+// this task enqueues through the core. Enqueues are answered while the
+// build runs, the compaction completes, and the compacted log replays to
+// every job, those enqueued during the build (its tail) included.
+
+fn snapKind() -> jobs.Kind:
+  jobs.Kind(name: "noop", timeout_ms: 60_000, max_attempts: 3)
+
+fn bigState(n: int) -> jobs.State:
+  mut st = jobs.emptyState()
+  let id = 1
+  while id <= n:
+    job = jobs.Job(
+      id: id
+      kind: "noop"
+      queue: "default"
+      args: "{}"
+      state: .available
+      max_attempts: 3
+      timeout_ms: 60_000
+      created_ms: 1000
+      due_ms: 1000
+    )
+    now st.apply(jobs.Enqueued(job: job), 0)
+    now id = id.add(1, saturate)
+  st
+
+fn snapCoreCases[fs, task, clock, log](mut run: Run, root: str) -> null | IoError:
+  dir = root + "/snapcore"
+  await fs.makeDirs(dir)!
+  opened <= jobs.openLog(dir, 1000, 0)
+  o = opened catch return OtherIoError(message: "openLog failed")
+  n = 40_000
+  cfg = jobs.ServeConfig(
+    state_dir: dir
+    worker_port: 8496
+    forge_port: 8497
+    credentials_dir: dir
+    repo: "acme/lang"
+    branch: "main"
+    followers: []
+    callers: []
+    kinds: []
+    notices_queue: "host/worker-1"
+    package_owner: "jobs-owner"
+    enqueues_per_minute: 1_000_000
+    snapshot_chunk: 500
+  )
+  core = jobs.JobsCore()
+  await core.setUp(cfg, bigState(n), o.writer)
+  kick = Channel<bool>(capacity: 1)
+  await core.useSnapshotKick(kick)
+  w = o.writer
+  mut stopper = w
+  sent <= core.compactLog(70_000_000, clock.monoMs())
+  if sent is jobs.Busy: return OtherIoError(message: "the compaction was refused: " + sent.why)
+  ch = sent ?: return OtherIoError(message: "no compaction was sent")
+  h = task w.run(o.replayed.good_bytes)
+  loop = task jobs.snapshotLoop(core, kick)
+  let answered = 0
+  let worst = 0
+  let enqueued = 0
+  let guard = 0
+  while guard < 1_000_000:
+    now guard = guard.add(1, saturate)
+    b <= core.building()
+    if not b: break
+    t0 = clock.monoMs()
+    e <= core.enqueueOne(
+      "t"
+      "jobs-owner"
+      jobs.EnqueueRequest(kind: "noop")
+      snapKind()
+      2000
+      clock.monoMs()
+    )
+    now worst = worst.max(clock.monoMs().sub(t0, saturate))
+    if e is jobs.EnqueuedAt:
+      now answered = answered.add(1, saturate)
+      if e.synced != null: now enqueued = enqueued.add(1, saturate)
+  done <= ch.receive()
+  let closing = kick
+  now closing.close()
+  await loop
+  now stopper.stop()
+  ended <= h
+  check(
+    mut run,
+    answered >= 10
+    f'the core answered enqueues while the snapshot was built: ${answered}, the slowest in ${worst} ms'
+  )
+  check(mut run, done is jobs.Synced, "and the chunked compaction completed")
+  check(mut run, ended == null, "and the writer ended cleanly")
+  back <= jobs.openLog(dir, 2000, 0)
+  bk = back catch return OtherIoError(message: "openLog failed after the compaction")
+  same(
+    mut run
+    bk.replayed.state.jobs.length()
+    n.add(enqueued, saturate)
+    "the compacted log replays to every job, those enqueued during the build included"
+  )
+  same(
+    mut run
+    bk.replayed.state.next_id
+    n.add(enqueued, saturate).add(1, saturate)
+    "and the next id"
+  )
+  check(
+    mut run,
+    bk.replayed.records < n.add(enqueued, saturate).add(10, saturate)
+    "from a compacted log"
+  )
+  null
+
+// The core's wiring of a chunked build, driven by hand
+// with a small snapshot_chunk against a running log writer:
+// 1. commit's note: between snapshotStep calls, jobs the build has not
+//    reached yet are leased, started, ended with an error and cancelled
+//    through the core; the compacted log then replays to the core's jobs,
+//    each equal, so no change lands both in the snapshot and its tail (a
+//    second Ended would keep its error twice; the Ended after a second
+//    Started resets its attempt, so the attempt alone would not show it);
+// 2. failLog during a build: the build stops, the compaction answers no
+//    Synced, and the old log replays whole.
+
+fn wiringConfig(dir: str) -> jobs.ServeConfig:
+  jobs.ServeConfig(
+    state_dir: dir
+    worker_port: 8496
+    forge_port: 8497
+    credentials_dir: dir
+    repo: "acme/lang"
+    branch: "main"
+    followers: []
+    callers: []
+    kinds: []
+    notices_queue: "host/worker-1"
+    package_owner: "jobs-owner"
+    enqueues_per_minute: 1_000_000
+    snapshot_chunk: 5
+  )
+
+// 40 jobs in "default", then 20 in "late", and their records: the build
+// walks the jobs in id order, so the late ones are the last it reaches.
+fn wiringJobs() -> (jobs.State, List<jobs.Change>):
+  mut st = jobs.emptyState()
+  mut cs: List<jobs.Change> = []
+  let i = 0
+  while i < 60:
+    q = if i < 40: "default" else: "late"
+    e = jobs.enqueueJob(st, jobs.EnqueueRequest(kind: "noop", queue: q), snapKind(), 2000)
+    for c in e.changes:
+      now st.apply(c, 0)
+      now cs.push(c)
+    now i = i + 1
+  (st, cs)
+
+// Leases one "late" job through the core, starts it and ends it with an
+// error. Its id, or 0 when a step was refused.
+fn lateRetry(mut core: jobs.CoreState, tag: str, at: int) -> int:
+  token = "wiring-" + tag
+  hash = jobs.tokenHash(token)
+  g <= now core.leaseOrWait(
+    "w",
+    ["late"],
+    ["noop"],
+    [Secret(token)],
+    [hash]
+    at
+    at
+    Channel<jobs.Grant>(capacity: 1)
+  )
+  if g is jobs.Waiting or g is jobs.Busy: return 0
+  j = g.jobs.get(0) ?: return 0
+  b <= now core.firstBeat(j.id, hash, at, at)
+  if b is jobs.Busy: return 0
+  en <= now core.endRun(j.id, hash, jobs.Retry(message: "boom " + tag), at, at, 0)
+  if en is jobs.Busy: return 0
+  j.id
+
+// Case 1's build: a compaction sent, then between snapshotStep calls
+// three late jobs leased, started and failed, and one cancelled, all
+// ahead of the build; then the compaction's answer. "" when every step
+// was taken, else what was refused. Ids of the failed jobs go to
+// `retried`.
+fn buildWithChanges(mut run: Run, mut core: jobs.CoreState, mut retried: List<int>) -> str:
+  sent <= now core.compactLog(70_000_000, 3000)
+  if sent is jobs.Busy: return "the compaction was refused: " + sent.why
+  ch = sent ?: return "no compaction was sent"
+  check(mut run, core.building(), "a chunked compaction starts a build")
+  let steps = 0
+  let cancelled = false
+  let more = true
+  while more and steps < 1000:
+    m <= now core.snapshotStep()
+    now more = m
+    now steps = steps + 1
+    if steps <= 3:
+      id <= lateRetry(mut core, f'${steps}', 3000 + steps)
+      if id == 0: return "a lease, start or end was refused"
+      now retried.push(id)
+    if steps == 2:
+      // A waiting job the build has not reached, cancelled.
+      got <= now core.cancelById(60, 3100, 3100)
+      (cn, _) = got
+      now cancelled = cn.found
+  if not cancelled: return "the cancel found no job 60"
+  done <= ch.receive()
+  check(mut run, done is jobs.Synced, f'the chunked compaction completed in ${steps} steps')
+  ""
+
+// Case 2's build: a compaction sent, one step, a late job failed and an
+// enqueue synced to the old log, then failLog. "" when every step was
+// taken, else what was refused.
+fn failMidBuild(mut run: Run, mut core: jobs.CoreState) -> str:
+  sent <= now core.compactLog(70_000_000, 3000)
+  if sent is jobs.Busy: return "the second compaction was refused: " + sent.why
+  ch = sent ?: return "no second compaction was sent"
+  _ <= now core.snapshotStep()
+  failed_id <= lateRetry(mut core, "f", 3200)
+  if failed_id == 0: return "a lease, start or end was refused before the failure"
+  e <= now core.enqueueOne(
+    "t"
+    "jobs-owner"
+    jobs.EnqueueRequest(kind: "noop")
+    snapKind()
+    3300
+    3300
+  )
+  if e is jobs.EnqueuedAt:
+    s = e.synced ?: return "the enqueue during the build changed nothing"
+    got <= s.receive()
+    check(mut run, got is jobs.Synced, "a change during the build is written to the old log")
+  else:
+    return "the enqueue during the build was refused"
+  await now core.failLog(OtherIoError(message: "a test's log failure"))
+  check(mut run, not core.building(), "failLog stops the build")
+  more <= now core.snapshotStep()
+  check(mut run, not more, "and snapshotStep has nothing left to build")
+  done <= ch.receive()
+  check(mut run, not (done is jobs.Synced), "the compaction answers no Synced")
+  ""
+
+fn snapWiringCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  // 1. The note.
+  dir = root + "/wiring-note"
+  await fs.makeDirs(dir)!
+  opened <= jobs.openLog(dir, 1000, 0)
+  o = opened catch return OtherIoError(message: "openLog failed")
+  (st, seed) = wiringJobs()
+  w = o.writer
+  r0 <= w.submit(seed)
+  mut core = jobs.CoreState(...jobs.newCore(), st: st, cfg: wiringConfig(dir), writer: w)
+  now core.build_kick = Channel<bool>(capacity: 1)
+  mut stopper = w
+  h = task w.run(o.replayed.good_bytes)
+  a0 <= awaitReply(r0)
+  check(mut run, a0 == "synced", "the 60 jobs are written")
+  mut retried: List<int> = []
+  why <= buildWithChanges(mut run, mut core, mut retried)
+  now stopper.stop()
+  _ <= h
+  if why != "": return OtherIoError(message: why)
+  back <= jobs.openLog(dir, 2000, 0)
+  bk = back catch return OtherIoError(message: "openLog failed after the compaction")
+  same(mut run, retried.length(), 3, "three late jobs ran and failed during the build")
+  check(
+    mut run,
+    bk.replayed.state.jobs == core.st.jobs
+    "the compacted log replays to the core's jobs, each equal: the note kept every change out of the snapshot or the tail"
+  )
+  if first := bk.replayed.state.job(retried.get(0) ?: 0):
+    same(
+      mut run
+      first.attempt
+      1
+      "a job leased, started and failed during the build ends on attempt 1"
+    )
+    same(mut run, first.errors.length(), 1, "and keeps one error")
+  else:
+    check(mut run, false, "the first late job is in the compacted log")
+  same(
+    mut run
+    bk.replayed.records
+    71
+    "from a compacted log: a Began and 60 jobs, then the tail's 10 records (uncompacted would be 70)"
+  )
+
+  // 2. failLog during a build.
+  dir2 = root + "/wiring-fail"
+  await fs.makeDirs(dir2)!
+  opened2 <= jobs.openLog(dir2, 1000, 0)
+  o2 = opened2 catch return OtherIoError(message: "openLog failed")
+  (st2, seed2) = wiringJobs()
+  w2 = o2.writer
+  r2 <= w2.submit(seed2)
+  mut core2 = jobs.CoreState(...jobs.newCore(), st: st2, cfg: wiringConfig(dir2), writer: w2)
+  now core2.build_kick = Channel<bool>(capacity: 1)
+  mut stopper2 = w2
+  h2 = task w2.run(o2.replayed.good_bytes)
+  a2 <= awaitReply(r2)
+  check(mut run, a2 == "synced", "the 60 jobs are written again")
+  why2 <= failMidBuild(mut run, mut core2)
+  now stopper2.stop()
+  ended2 <= h2
+  // failLog broke the writer: its run gives an error back, so serve exits
+  // and the unit restarts it. Here the compaction
+  // failLog abandoned fails first, and that is the error run gives.
+  check(mut run, ended2 is IoError, "after failLog, the writer's run gives an error back")
+  if why2 != "": return OtherIoError(message: why2)
+  back2 <= jobs.openLog(dir2, 2000, 0)
+  bk2 = back2 catch return OtherIoError(message: "openLog failed after failLog")
+  check(
+    mut run,
+    bk2.replayed.state.jobs == core2.st.jobs
+    "the old log replays whole: every job as the core held it"
+  )
+  // 3. failLog on a healthy writer, no compaction running: the writer saw
+  // no failure, yet its run gives failLog's error back, so serve exits for
+  // its restart. With stop() it gave null.
+  dir3 = root + "/wiring-faillog"
+  await fs.makeDirs(dir3)!
+  opened3 <= jobs.openLog(dir3, 1000, 0)
+  o3 = opened3 catch return OtherIoError(message: "openLog failed")
+  (st3, seed3) = wiringJobs()
+  w3 = o3.writer
+  r3 <= w3.submit(seed3)
+  mut core3 = jobs.CoreState(...jobs.newCore(), st: st3, cfg: wiringConfig(dir3), writer: w3)
+  h3 = task w3.run(o3.replayed.good_bytes)
+  a3 <= awaitReply(r3)
+  await now core3.failLog(OtherIoError(message: "x"))
+  ended3 <= h3
+  check(mut run, a3 == "synced", "the batch before failLog is synced")
+  check(
+    mut run,
+    ended3 is IoError and ended3.message == "x"
+    "failLog on a healthy writer: its run gives failLog's error back"
+  )
+  null

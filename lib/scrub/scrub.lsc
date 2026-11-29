@@ -1,0 +1,1596 @@
+// lsc/scrub: one deterministic detector for secrets in text. It is to
+// be the detector for the runtime's scrub-on-write (a port of this
+// scan in runtime/secrets.lsc, to be held equal to these patterns by
+// tests/secret_scan.rs).
+//
+//     import lsc/scrub
+//     scrub.text("auth ghp_...")        // unchanged: an abbreviated example
+//                                       // whose token body is below the
+//                                       // minimum
+//     scrub.find(bytes)                 // offsets and kinds, never the bytes
+//     mut l = scrub.lines()             // a stream, fed in chunks
+//     results = now l.feed(chunk)       // the matches it is now sure of
+//     rest = now l.finish()             // the rest, at the stream's end
+//
+// A pattern is a fixed shape, never a regex: one or more literal
+// prefixes, an alphabet for the body, a minimum body length (or an exact
+// one) and a boundary rule. A few special shapes are code: a bearer token
+// (any case, up to 64 KiB of spaces), a PEM or PGP private key, a JSON field that
+// names a token or a bank number, and a card number that passes Luhn
+// (and is not inside a hex digest: `inDigest`). At each byte, a shape
+// either matches, and the scan goes on after it, or
+// fails having read a bounded number of bytes (a PEM label 64 bytes, a
+// JSON field's name and spaces under 200), apart from these runs, each
+// read by a bounded number of starts: a bank or routing field reads its
+// value's whole digit run before it fails, and no later start reads it
+// (a card refuses to start after a digit); a token field whose value is a
+// whole mark reads that value to its closing quote (`isMark`); a bearer
+// token reads the spaces after `bearer`, up to 64 KiB, and no shape starts
+// with a space; and a card's first count reads past spaces and dashes
+// until it has seen 13 digits, so a run of separators is read by at most
+// the 13 digit starts before it. Each PEM search tests closing-line
+// starts within an 8 KiB window, with bounded lookahead to validate a
+// closing line and complete UTF-8; a run of BEGIN lines of one label at one
+// level (`samePemLabel`) is read once (`clear_to`), but BEGIN lines whose
+// labels or levels alternate cost up to `pem_limit` each (a follow-up). So a scan costs time linear in the
+// text, and gives its matches in order with no sort. The list is data a prebuilt guard carries with no
+// file read.
+//
+// The marks `(secret)`, `(secret: <kind>)` and clip do's
+// `[clip-do:redacted]` match no pattern. tests/main.lsc checks
+// idempotence for its fixtures; this is not a guarantee for every input.
+
+// Where a pattern matched: bytes `start` to `end` of the text, and its
+// kind, such as "github-token". Never the matched bytes.
+pub struct Match:
+  kind: str
+  start: int
+  end: int
+
+// The body's alphabet: `.token` is A-Z a-z 0-9 _ -; `.alnum` A-Z a-z
+// 0-9; `.upper_alnum` A-Z 0-9; `.slack` A-Z a-z 0-9 -; `.bearer` A-Z a-z
+// 0-9 . _ ~ + / = - (an HTTP bearer token).
+pub type Alphabet = .token | .alnum | .upper_alnum | .slack | .bearer
+
+// One fixed shape: a literal prefix from `prefixes`, then a run of
+// `alphabet` bytes. The match covers the whole run, however long, when it
+// holds at least `min` bytes, so a long token is never left whole. The run
+// stops early only where a private key's BEGIN line starts inside it
+// (`opensKey`), whose own match covers what follows. With
+// `exact` above 0, the run must be exactly that long (an AWS key id), and
+// a longer run is not this shape. With `boundary`, a match starts only
+// where a token can (`startsToken`): not inside a longer word, as in
+// `xghp_...`.
+pub struct Pattern:
+  kind: str
+  prefixes: List<str>
+  alphabet: Alphabet
+  min: int in 0..4096
+  exact: int in 0..4096 = 0
+  boundary: bool = true
+
+// The fixed-shape patterns, v1. The special shapes (bearer-token,
+// private-key, json-token, bank-account, routing-number, card) are code
+// in this file, so a caller that pins the list pins the module's hash.
+pub fn patterns() -> List<Pattern>:
+  [
+    Pattern(kind: "anthropic-key", prefixes: ["sk-ant-"], alphabet: .token, min: 20)
+    Pattern(kind: "openai-key", prefixes: ["sk-proj-", "sk-"], alphabet: .token, min: 32)
+    Pattern(
+      kind: "github-token"
+      prefixes: ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+      alphabet: .alnum
+      min: 30
+    )
+    Pattern(kind: "github-token", prefixes: ["github_pat_"], alphabet: .token, min: 30)
+    Pattern(kind: "gitlab-token", prefixes: ["glpat-"], alphabet: .token, min: 20)
+    Pattern(
+      kind: "slack-token"
+      prefixes: ["xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-", "xoxe-", "xapp-"]
+      alphabet: .slack
+      min: 10
+    )
+    Pattern(
+      kind: "aws-access-key"
+      prefixes: ["AKIA", "ASIA"]
+      alphabet: .upper_alnum
+      min: 16
+      exact: 16
+    )
+    Pattern(kind: "1password-token", prefixes: ["ops_"], alphabet: .token, min: 40)
+    Pattern(kind: "secret-key", prefixes: ["secret_key_"], alphabet: .alnum, min: 20)
+  ]
+
+// The nominal PEM limit is 8,192 bytes; the match may extend by up to
+// three continuation bytes to finish a UTF-8 character. It stops
+// `pem_limit` bytes after its start when no closing line comes first
+// (`matchPem`), and a closing line that crosses that point is cut there
+// (after the UTF-8 character the cut falls in, `charEnd`). So a text of BEGIN
+// lines with no END costs linear time.
+const pem_limit = 8192
+
+// The most bytes a PEM BEGIN line's label may take before it says
+// `PRIVATE KEY-----` (real ones take a word or two: `PGP ` takes 4 and
+// `ENCRYPTED ` 10).
+const pem_label_limit = 64
+
+// The most bytes a JSON field name may take, quotes aside.
+const json_name_limit = 40
+
+// The most white space a JSON field may have around its colon.
+const json_space_limit = 64
+
+// The fewest bytes a bearer token's body holds, after `bearer` and its
+// spaces.
+const token_min = 30
+
+// The fewest counted units a JSON token field's value holds when a closing
+// quote ends it. The threshold is 20 counted units: each ordinary byte or
+// consumed non-closing backslash pair contributes one; UTF-8 characters
+// and Unicode escapes are not decoded. A shorter value that holds a match
+// or opens a nested field that names a secret, even one followed by
+// `null` or nothing (`holdsMatch`), is covered whole too. A value cut
+// off before its closing quote is covered whatever its length
+// (`matchJsonField`).
+const json_token_min = 20
+
+// The mark for a match of `kind`.
+pub fn mark(kind: str) -> str:
+  f'(secret: ${kind})'
+
+// Whether `b` is in `a`.
+fn inAlphabet(a: Alphabet, b: uint8) -> bool:
+  upper = b >= 65 and b <= 90
+  lower = b >= 97 and b <= 122
+  digit = b >= 48 and b <= 57
+  if a:
+    | == .token: upper or lower or digit or b == 95 or b == 45
+    | == .alnum: upper or lower or digit
+    | == .upper_alnum: upper or digit
+    | == .slack: upper or lower or digit or b == 45
+    | == .bearer:
+      (
+        upper
+        or lower
+        or digit
+        or b == 46
+        or b == 95
+        or b == 126
+        or b == 43
+        or b == 47
+        or b == 61
+        or b == 45
+      )
+
+fn isTokenByte(b: uint8) -> bool:
+  inAlphabet(.token, b)
+
+fn isDigit(b: uint8) -> bool:
+  b >= 48 and b <= 57
+
+fn isHex(b: uint8) -> bool:
+  isDigit(b) or (b >= 97 and b <= 102) or (b >= 65 and b <= 70)
+
+// Whether `b` is an ASCII letter or `_`: what a word that runs on is made of
+// besides digits (`inDigest`).
+fn isWordLetter(b: uint8) -> bool:
+  (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+
+// `b` in lower case, for an ASCII letter.
+fn lowered(b: uint8) -> uint8:
+  if b >= 65 and b <= 90: return b.add(32, wrap)
+  b
+
+// Whether `text` holds `p` at `at`.
+fn hasAt(text: Bytes, at: int, p: Bytes) -> bool:
+  let k = 0
+  while k < p.length():
+    pk = p.get(k) ?: return false
+    tk = text.get(at.add(k, saturate)) ?: return false
+    if pk != tk: return false
+    now k = k.add(1, saturate)
+  true
+
+// The same, with ASCII letters in any case; `p` is lower case.
+fn hasAtFolded(text: Bytes, at: int, p: Bytes) -> bool:
+  let k = 0
+  while k < p.length():
+    pk = p.get(k) ?: return false
+    tk = text.get(at.add(k, saturate)) ?: return false
+    if pk != lowered(tk): return false
+    now k = k.add(1, saturate)
+  true
+
+// 1 when `text` holds `p` at `at` (with ASCII letters in any case when
+// `folded`, `p` lower case), 0 when it doesn't, or -1 when `text` ends
+// inside `p` with every byte so far matching.
+fn prefixAt(text: Bytes, at: int, p: Bytes, folded: bool) -> int:
+  let k = 0
+  while k < p.length():
+    pk = p.get(k) ?: return 0
+    tk = text.get(at.add(k, saturate)) ?: return -1
+    t = if folded: lowered(tk) else: tk
+    if pk != t: return 0
+    now k = k.add(1, saturate)
+  1
+
+// What a shape gives when the text ended before it could decide.
+const undecided = -2
+
+// The answer of a shape that ran out of text before it could decide: in a
+// stream (`Matcher.stream`), `undecided`, so `Lines` holds the text from
+// that shape's start until more comes; otherwise `answer`, what the end
+// of the text decides.
+fn ranOut(tables: Matcher, answer: int) -> int:
+  if tables.stream: return undecided
+  answer
+
+// The match standing for an attempt at `at` that ran out of text in a
+// stream: kind "" and the rest of the text, which `findFrom` holds.
+fn pendingMatch(text: Bytes, at: int) -> Match:
+  Match(kind: "", start: at, end: text.length())
+
+// Whether a whole-token match may start at `at`: at the start of the
+// text, after a byte that is no token byte, or right after an escape that
+// stands for a separator, so a token in already-escaped text is found:
+// JSON's `\n`, `\t` and `\r`, and a URL's `%XX`.
+fn startsToken(text: Bytes, at: int) -> bool:
+  if at <= 0: return true
+  before = text.get(at.sub(1, saturate)) ?: return true
+  if not isTokenByte(before): return true
+  if at >= 2:
+    slash = text.get(at.sub(2, saturate)) ?: 0
+    if slash == 92 and (before == 110 or before == 116 or before == 114): return true
+  if at >= 3:
+    pct = text.get(at.sub(3, saturate)) ?: 0
+    hi = text.get(at.sub(2, saturate)) ?: 0
+    if pct == 37 and isHex(hi) and isHex(before): return true
+  false
+
+// A fixed pattern with its prefixes' bytes.
+struct Shape:
+  pattern: Pattern
+  prefixes: List<Bytes>
+  // The first byte of each prefix, so a scan skips the shape at once
+  // where none starts.
+  firsts: List<int>
+
+// A JSON field name that says its value is a secret, in lower case with
+// `_` and `-` left out, and the kind of that secret.
+struct JsonName:
+  name: Bytes
+  kind: str
+
+// Everything a scan reads besides the text, built once: once per `find`
+// call, and once per stream by `lines()`, so feeding a stream line by line
+// builds nothing per line, and no special shape allocates per byte.
+struct Matcher:
+  shapes: List<Shape>
+  // For each byte value, whether a match can start with it: each prefix's
+  // first byte, `b` and `B` (bearer), `-` (a key), `"` and `\` (a JSON
+  // field) and the digits (a card). A scan tests the rest of a shape only
+  // where one of these is.
+  starts: List<bool>
+  bearer: Bytes
+  begin: Bytes
+  end_mark: Bytes
+  heads: List<Bytes>
+  json_names: List<JsonName>
+  // The marks a JSON value may be whole, which is then no token:
+  // `(secret)`, `[clip-do:redacted]`, and `(secret: ` and `)` around a kind.
+  marks: List<Bytes>
+  mark_open: Bytes
+  // Whether the text is a stream's, with more to come: a shape that runs
+  // out of text before it can decide says so (`ranOut`) instead of
+  // deciding as the end of the text would.
+  stream: bool = false
+  // Whether this is `holdsMatch`'s search inside a short value, which
+  // starts no JSON field, so it never starts another such search.
+  in_value: bool = false
+
+// The tables a scan reads (`Matcher`).
+fn matcher() -> Matcher:
+  fixed = [
+    for p in patterns(): Shape(
+      pattern: p
+      prefixes: [for s in p.prefixes: s.bytes()]
+      firsts: [for s in p.prefixes: int(s.bytes().get(0) ?: 0)]
+    )
+  ]
+  mut table: List<bool> = []
+  let i = 0
+  while i < 256:
+    now table.push(false)
+    now i = i + 1
+  mut firsts: List<int> = [98, 66, 45, 34, 92, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57]
+  for s in fixed:
+    for pb in s.prefixes:
+      if f := pb.get(0): now firsts.push(int(f))
+  for f in firsts:
+    if f >= 0 and f < table.length(): now table[f] = true
+  // The token names `"(access|refresh|id|session)_?token"`, and the
+  // account and routing number rules, in their JSON key form.
+  tokens = ["accesstoken", "refreshtoken", "idtoken", "sessiontoken"]
+  accounts = ["accountnumber", "accountnum", "accountno", "acctnumber", "acctnum", "acctno"]
+  routings = ["routingnumber", "routingnum", "routingno"]
+  token_names = [for n in tokens: JsonName(name: n.bytes(), kind: "json-token")]
+  account_names = [for n in accounts: JsonName(name: n.bytes(), kind: "bank-account")]
+  routing_names = [for n in routings: JsonName(name: n.bytes(), kind: "routing-number")]
+  names = token_names.concat(account_names).concat(routing_names)
+  Matcher(
+    shapes: fixed
+    starts: table
+    bearer: "bearer".bytes()
+    begin: "-----BEGIN ".bytes()
+    end_mark: "-----END ".bytes()
+    heads: ["PRIVATE KEY-----".bytes(), "PRIVATE KEY BLOCK-----".bytes()]
+    json_names: names
+    marks: ["(secret)".bytes(), "[clip-do:redacted]".bytes()]
+    mark_open: "(secret: ".bytes()
+  )
+
+// The end of `s`'s match at `at`, or -1 (or `undecided`, `ranOut`). `free`
+// says a token may start at `at` (the boundary rule, or the end of the
+// match before).
+fn matchShape(text: Bytes, at: int, s: Shape, free: bool, tables: Matcher) -> int:
+  p = s.pattern
+  if p.boundary and not free: return -1
+  len = text.length()
+  for pb in s.prefixes:
+    has = prefixAt(text, at, pb, false)
+    if has < 0 and tables.stream: return undecided
+    if has == 1:
+      let end = at.add(pb.length(), saturate)
+      let n = 0
+      let ran_out = false
+      while p.exact == 0 or n < p.exact:
+        if end >= len:
+          now ran_out = true
+          break
+        b = text.get(end) ?: break
+        if not inAlphabet(p.alphabet, b): break
+        if opensKey(text, end, tables): break
+        now end = end.add(1, saturate)
+        now n = n.add(1, saturate)
+      if p.exact > 0:
+        // Exactly `exact` bytes: shorter, or a longer run, is not this shape.
+        if n < p.exact:
+          return (if ran_out: ranOut(tables, -1) else: -1)
+        next = text.get(end)
+        if next is null: return end
+        if next is uint8 and inAlphabet(p.alphabet, next): return -1
+        return end
+      if n >= p.min: return end
+      if ran_out and tables.stream: return undecided
+  -1
+
+// The end of a bearer token at `at`, or -1 (or `undecided`): `bearer` in
+// any case, one to `bearer_gap_limit` spaces or tabs, then `token_min` or
+// more bearer bytes, covered whole up to a private key's BEGIN line
+// (`opensKey`). A failed match reads its spaces once: no other start is
+// inside them.
+fn matchBearer(text: Bytes, at: int, free: bool, tables: Matcher) -> int:
+  if not free: return -1
+  has = prefixAt(text, at, tables.bearer, true)
+  if has < 0: return ranOut(tables, -1)
+  if has == 0: return -1
+  let i = at.add(6, saturate)
+  let gap = 0
+  while true:
+    b = text.get(i) ?: return ranOut(tables, -1)
+    if b != 32 and b != 9: break
+    now i = i.add(1, saturate)
+    now gap = gap.add(1, saturate)
+    if gap > bearer_gap_limit: return -1
+  if gap == 0: return -1
+  len = text.length()
+  let n = 0
+  let ran_out = false
+  while true:
+    if i >= len:
+      now ran_out = true
+      break
+    b = text.get(i) ?: break
+    if not inAlphabet(.bearer, b): break
+    if opensKey(text, i, tables): break
+    now i = i.add(1, saturate)
+    now n = n.add(1, saturate)
+  if n < token_min: return (if ran_out: ranOut(tables, -1) else: -1)
+  i
+
+// The most spaces or tabs a bearer token may have after `bearer`: 64 KiB.
+// A stream holds such a gap whole until its token comes, so this bound
+// keeps what it holds under `lines_open_limit`.
+const bearer_gap_limit = 65536
+
+// Whether a private key's BEGIN line, as `matchPem` reads it, starts at
+// `at`. A token body stops there even where its alphabet has `-`, so a
+// token glued to a private key never swallows the key's BEGIN line; any
+// other run of dashes is the token's. A BEGIN line the text ends inside is
+// none here: the body goes on, and `reaching` finds the key undecided at
+// its start, so a stream holds the whole chain.
+fn opensKey(text: Bytes, at: int, tables: Matcher) -> bool:
+  if (text.get(at) ?: 0) != 45: return false
+  pemHeaded(text, at, tables) >= 0
+
+// Whether five dashes, as close an armour line, are at `at`.
+fn dashesAt(text: Bytes, at: int) -> bool:
+  let k = 0
+  while k < 5:
+    b = text.get(at.add(k, saturate)) ?: return false
+    if b != 45: return false
+    now k = k.add(1, saturate)
+  true
+
+// The end of a PEM or PGP private key that starts at `at`, or -1: from
+// `-----BEGIN ` to `PRIVATE KEY-----` or `PRIVATE KEY BLOCK-----` on that
+// line, through its closing line, the end of the text or `pem_limit` bytes,
+// whichever comes first. Only a whole closing line ends it (rule v2.1),
+// read at the key's own level, which the BEGIN line's ending sets
+// (`pemEscaped`): at a line's start, `-----END `, the BEGIN line's own
+// label byte for byte, and `-----`, then the line's end. At the raw level a
+// line starts at the text's start or after a raw newline, and ends at a raw
+// newline, a CR or the end of the text. At the escaped level (a key inside
+// a JSON string, its BEGIN line ended by the two bytes `\n` or `\r`) a line
+// starts right after a two-byte `\n` or `\r` escape, and ends at one, at a
+// `"` or at the end of the text. Any other END-like text (another label,
+// `-----END bogus` with no closing dashes, an END line inside an armour
+// header such as `Comment:` even with the key's own label, one not at a
+// line's start, an indented one, one with more on its line, one at the
+// other level) is body, so the key runs on, which over-covers. A key cut at
+// `pem_limit` ends after the character the cut falls in, so its match never
+// splits a UTF-8 character. With it, the offset before which no such
+// closing line starts after the BEGIN line, when the key ran to `pem_limit`
+// without one, or -1. `clear_to`, from such a key with the same label at
+// the same level (`samePemLabel`) that started at or before `at`, says none
+// starts before it either, so the search starts there and a run of such
+// BEGIN lines costs one pass.
+fn matchPem(text: Bytes, at: int, tables: Matcher, clear_to: int) -> (int, int):
+  headed = pemHeaded(text, at, tables)
+  if headed == undecided: return (undecided, -1)
+  if headed < 0: return (-1, -1)
+  limit = at.add(pem_limit, saturate)
+  label_from = at.add(tables.begin.length(), saturate)
+  label_n = headed.sub(5, saturate).sub(label_from, saturate)
+  escaped = pemEscaped(text, headed)
+  let i = headed
+  if clear_to > i: now i = clear_to
+  while i < limit:
+    if text.get(i) is null: return (i, -1)
+    if closesPem(text, i, label_from, label_n, escaped, tables):
+      closed = i.add(tables.end_mark.length(), saturate).add(label_n, saturate).add(5, saturate)
+      // The closing line ends at its dashes. In a stream, a key that ends
+      // where what was fed ends runs to the end, so the stream holds it
+      // until it can tell.
+      if pemLineEnds(text, closed, escaped):
+        // Cover through the closing dashes, capped at the UTF-8 boundary
+        // returned by `charEnd`.
+        return (if closed < limit: closed else: charEnd(text, limit), -1)
+    now i = i.add(1, saturate)
+  (charEnd(text, limit), limit)
+
+// `at`, or past it to the end of the UTF-8 character `at` falls inside:
+// at most 3 continuation bytes (`10xxxxxx`) more.
+fn charEnd(text: Bytes, at: int) -> int:
+  let i = at
+  let k = 0
+  while k < 3:
+    b = text.get(i) ?: return i
+    if int(b).bitAnd(192) != 128: return i
+    now i = i.add(1, saturate)
+    now k = k.add(1, saturate)
+  i
+
+// Whether a key whose BEGIN line's head ends at `headed` is at the escaped
+// level (rule v2.1): its BEGIN line ends with the two bytes `\n` or `\r`,
+// as in a JSON string, not with a raw newline or CR. A text that ends at
+// the head, or at a lone `\` after it, reads as raw: the key then runs to
+// the end, so a stream holds it until more comes.
+fn pemEscaped(text: Bytes, headed: int) -> bool:
+  if (text.get(headed) ?: 0) != 92: return false
+  next = text.get(headed.add(1, saturate)) ?: 0
+  next == 110 or next == 114
+
+// Whether a line starts at `at`, at the key's level: the raw level after a
+// raw newline or at the text's start; the escaped level right after a
+// two-byte `\n` or `\r` escape, whose `\` is not itself escaped.
+fn pemLineStarts(text: Bytes, at: int, escaped: bool) -> bool:
+  if escaped: return escapedLineStart(text, at)
+  at == 0 or (text.get(at.sub(1, saturate)) ?: 0) == 10
+
+// Whether a two-byte `\n` or `\r` escape ends right before `at`: an odd
+// run of `\` before its letter, so `\\n` is no escape. Within one forward
+// PEM search, each backslash run is checked backwards at most once, at the
+// candidate offset after its following `n` or `r`; this check precedes the
+// END-prefix check.
+fn escapedLineStart(text: Bytes, at: int) -> bool:
+  if at < 2: return false
+  letter = text.get(at.sub(1, saturate)) ?: return false
+  if letter != 110 and letter != 114: return false
+  let n = 0
+  let j = at.sub(2, saturate)
+  while j >= 0 and (text.get(j) ?: 0) == 92:
+    now n = n.add(1, saturate)
+    if j == 0: break
+    now j = j.sub(1, saturate)
+  n.bitAnd(1) == 1
+
+// Whether the closing line whose dashes end at `at` ends there, at the
+// key's level: raw, a raw newline, a CR or the end of the text; escaped, a
+// two-byte `\n` or `\r` escape, a `"`, or the end of the text. A lone `\`
+// that ends the text is none, so the key runs on to the end and a stream
+// holds it.
+fn pemLineEnds(text: Bytes, at: int, escaped: bool) -> bool:
+  if escaped: return escapedLineEnd(text, at)
+  after = text.get(at) ?: 10
+  after == 10 or after == 13
+
+// The escaped level's line end at `at` (`pemLineEnds`).
+fn escapedLineEnd(text: Bytes, at: int) -> bool:
+  after = text.get(at) ?: return true
+  if after == 34: return true
+  if after != 92: return false
+  next = text.get(at.add(1, saturate)) ?: 0
+  next == 110 or next == 114
+
+// Whether the closing line of a key whose label is the `label_n` bytes at
+// `label_from` starts at `at`: at a line's start at the key's level
+// (`pemLineStarts`), `-----END `, that label, `-----`. What follows the
+// dashes is `matchPem`'s to check (rule v2.1).
+fn closesPem(
+  text: Bytes
+  at: int
+  label_from: int
+  label_n: int
+  escaped: bool
+  tables: Matcher
+) -> bool:
+  if not pemLineStarts(text, at, escaped): return false
+  if not hasAt(text, at, tables.end_mark): return false
+  from = at.add(tables.end_mark.length(), saturate)
+  let k = 0
+  while k < label_n:
+    got = text.get(from.add(k, saturate)) ?: return false
+    want = text.get(label_from.add(k, saturate)) ?: return false
+    if got != want: return false
+    now k = k.add(1, saturate)
+  dashesAt(text, from.add(label_n, saturate))
+
+// Whether the BEGIN lines at `a` and `b` carry the same label at the same
+// level (`pemEscaped`), so a key at `b` ends at the same closing line as
+// one at `a` would. A raw key and an escaped key with the same label text
+// are different keys (rule v2.1).
+fn samePemLabel(text: Bytes, a: int, b: int, tables: Matcher) -> bool:
+  if a < 0: return false
+  a_head = pemHeaded(text, a, tables)
+  b_head = pemHeaded(text, b, tables)
+  if a_head < 0 or b_head < 0: return false
+  if pemEscaped(text, a_head) != pemEscaped(text, b_head): return false
+  n = a_head.sub(a, saturate)
+  if b_head.sub(b, saturate) != n: return false
+  let k = 0
+  while k < n:
+    if (text.get(a.add(k, saturate)) ?: 0) != (text.get(b.add(k, saturate)) ?: 0): return false
+    now k = k.add(1, saturate)
+  true
+
+// The end of a private key's BEGIN line that starts at `at`, after its
+// `PRIVATE KEY-----` or `PRIVATE KEY BLOCK-----`, or -1 (or `undecided`).
+// The label must say PRIVATE KEY within `pem_label_limit` bytes, before
+// its newline: so a text of BEGINs costs a bounded scan each.
+fn pemHeaded(text: Bytes, at: int, tables: Matcher) -> int:
+  has = prefixAt(text, at, tables.begin, false)
+  if has < 0: return ranOut(tables, -1)
+  if has == 0: return -1
+  let i = at.add(tables.begin.length(), saturate)
+  head_limit = i.add(pem_label_limit, saturate)
+  while i < head_limit:
+    b = text.get(i) ?: return ranOut(tables, -1)
+    if b == 10: return -1
+    for head in tables.heads:
+      got = prefixAt(text, i, head, false)
+      if got == 1: return i.add(head.length(), saturate)
+      if got < 0 and tables.stream: return undecided
+    now i = i.add(1, saturate)
+  -1
+
+// The kind a JSON field's name, bytes `from` to `to` of `text`, says its
+// value is (`Matcher.json_names`), or null. The name is compared in lower
+// case with its `_` and `-` left out, so `access_token`, `accessToken`
+// and `AccessToken` are one name.
+fn jsonKind(text: Bytes, from: int, to: int, tables: Matcher) -> str | null:
+  for jn in tables.json_names:
+    if nameIs(text, from, to, jn.name): return jn.kind
+  null
+
+// Whether bytes `from` to `to` of `text`, in lower case with `_` and `-`
+// left out, are `want`.
+fn nameIs(text: Bytes, from: int, to: int, want: Bytes) -> bool:
+  let k = 0
+  let i = from
+  while i < to:
+    b = text.get(i) ?: return false
+    if b != 95 and b != 45:
+      w = want.get(k) ?: return false
+      if lowered(b) != w: return false
+      now k = k.add(1, saturate)
+    now i = i.add(1, saturate)
+  k == want.length()
+
+// The quote at `at`: 1 for `"`, 2 for an escaped `\"` (JSON inside a JSON
+// string), or 0 for none.
+fn quoteAt(text: Bytes, at: int) -> int:
+  b = text.get(at) ?: return 0
+  if b == 34: return 1
+  if b == 92 and (text.get(at.add(1, saturate)) ?: 0) == 34: return 2
+  0
+
+// Skips JSON white space, and in escaped JSON the `\n`, `\r` and `\t`
+// escapes that stand for it, up to `json_space_limit` bytes, so a failed
+// JSON field reads a bounded number of bytes.
+fn skipJsonSpace(text: Bytes, at: int, escaped: bool) -> int:
+  let i = at
+  limit = at.add(json_space_limit, saturate)
+  while i < limit:
+    b = text.get(i) ?: return i
+    if b == 32 or b == 9 or b == 10 or b == 13:
+      now i = i.add(1, saturate)
+    elif escaped and b == 92:
+      next = text.get(i.add(1, saturate)) ?: return i
+      if next != 110 and next != 114 and next != 116: return i
+      now i = i.add(2, saturate)
+    else:
+      return i
+  i
+
+// The match of a JSON field at `at` whose name says its value is a secret
+// (`jsonKind`), or null. JSON inside a JSON string, with `\"` quotes, is
+// read the same way. The match covers only the value, so the scrubbed
+// text is still JSON and shows which field was redacted:
+// - a token's value is a string of `json_token_min` or more counted units
+//   (each ordinary byte or consumed non-closing backslash pair counts
+//   one; UTF-8 characters and Unicode escapes are not decoded), or a
+//   shorter one that holds a match or opens
+//   a nested field that names a secret, even one followed by `null` or
+//   nothing (`holdsMatch`); the match covers what is between its quotes.
+// - a bank number is 6 to 17 digits, a routing number 9, quoted or not;
+//   the match covers the digits alone, so `"routingNumber": 123456789`
+//   becomes `"routingNumber": (secret: routing-number)`, which is no
+//   longer JSON, but a quoted value stays a string.
+// A value cut off before its closing quote, by the end of the text, a
+// raw control byte (a raw newline, which JSON never holds inside a string,
+// even after a `\`) or, in a nested string, the outer string's bare `"`, is covered to that
+// point whatever its length, as is an unquoted number that the end of the
+// text cuts off: a truncated log line fails closed.
+fn matchJsonField(text: Bytes, at: int, tables: Matcher) -> Match | null:
+  q = quoteAt(text, at)
+  if q == 0:
+    if endsAt(text, at): return ranOutField(text, at, tables)
+    return null
+  escaped = q == 2
+  name_start = at.add(q, saturate)
+  let i = name_start
+  let n = 0
+  while true:
+    if quoteAt(text, i) == q: break
+    if endsAt(text, i): return ranOutField(text, at, tables)
+    b = text.get(i) ?: return null
+    letter = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+    if not letter and b != 95 and b != 45: return null
+    now i = i.add(1, saturate)
+    now n = n.add(1, saturate)
+    if n > json_name_limit: return null
+  kind = jsonKind(text, name_start, i, tables) ?: return null
+  now i = skipJsonSpace(text, i.add(q, saturate), escaped)
+  if endsAt(text, i): return ranOutField(text, at, tables)
+  if (text.get(i) ?: 0) != 58: return null
+  now i = skipJsonSpace(text, i.add(1, saturate), escaped)
+  if endsAt(text, i): return ranOutField(text, at, tables)
+  len = text.length()
+  if kind == "json-token":
+    if quoteAt(text, i) != q: return null
+    start = i.add(q, saturate)
+    (end, chars, closed) = jsonStringEnd(text, i, q) ?: return null
+    // A value the end of the text cut off may still go on: in a stream,
+    // what it is waits for more.
+    cut_at_end = not closed and end >= len
+    if chars == 0 or isMark(text, start, end, tables):
+      return (if cut_at_end: ranOutField(text, at, tables) else: null)
+    if closed and chars < json_token_min:
+      // Too short for a token, unless a match starts inside it or it opens
+      // a nested field that names a secret, even one followed by `null`
+      // (`holdsMatch`). When holdsMatch succeeds, cover the original value
+      // from its start, including any text after a contained card match
+      // (`"id_token": "<a card> abcde"`). An overlapping private-key match
+      // can extend the replacement beyond the closing quote and leave a
+      // suffix.
+      if not holdsMatch(text, start, end, tables):
+        return null
+    return Match(kind: kind, start: start, end: end)
+  vq = quoteAt(text, i)
+  if vq != 0 and vq != q: return null
+  start = i.add(vq, saturate)
+  let j = start
+  let digits = 0
+  while true:
+    b = text.get(j) ?: break
+    if not isDigit(b): break
+    now j = j.add(1, saturate)
+    now digits = digits.add(1, saturate)
+  if digits == 0: return (if j >= len: ranOutField(text, at, tables) else: null)
+  next = text.get(j)
+  cut = if next is uint8: vq != 0 and (next < 32 or (vq == 2 and next == 34)) else: true
+  if not cut:
+    if vq != 0:
+      if quoteAt(text, j) != vq:
+        return (if vq == 2 and endsAt(text, j): ranOutField(text, at, tables) else: null)
+    elif next is uint8 and isTokenByte(next):
+      return null
+    ok = if kind == "routing-number": digits == 9 else: digits >= 6 and digits <= 17
+    if not ok: return null
+  Match(kind: kind, start: start, end: j)
+
+// Whether `text` ends at `at`, or holds only a `\` there, which a `"`
+// after it would make a quote: what a JSON field reads next is still to
+// come.
+fn endsAt(text: Bytes, at: int) -> bool:
+  len = text.length()
+  if at >= len: return true
+  at.add(1, saturate) >= len and (text.get(at) ?: 0) == 92
+
+// The answer of a JSON field at `at` that ran out of text: in a stream, a
+// pending match (`pendingMatch`); otherwise none.
+fn ranOutField(text: Bytes, at: int, tables: Matcher) -> Match | null:
+  if tables.stream: return pendingMatch(text, at)
+  null
+
+// Whether a match starts in bytes `from` to `to` of `text`, or a JSON field
+// that names a secret opens there. The search starts no JSON field itself
+// (`Matcher.in_value`), so it never starts another such search: a nested
+// field is seen by its opener alone (`opensField`), read within the value.
+// Every token, bearer and card it tries stops at the value's closing quote;
+// a private-key match covers at most `pem_limit` plus three bytes, so the
+// work remains bounded. In a stream, an attempt that ran out of text counts
+// as a match: only a key can, and `reaching` tries that key again from the
+// value's start and holds the chain until it is decided.
+//
+// Each matchAt attempt receives the full text, allowing a private-key match
+// to read past the value's closing quote. In the three regressions in
+// tests/main.lsc (see Tests: at the end of this comment), the overlapping
+// matches reach EOF, leaving a whole JSON-token mark that a second scrub
+// preserves. For these three EOF-reaching inputs, every tested single split
+// agrees with the whole-text result, and scrubbing twice equals scrubbing
+// once. Bounding the read to the value was tried and broke idempotence for
+// the two texts with a lead: the key's mark then swallows the closing
+// quote, and the lead (`ab ` or `abc `) is left in a value the text's end
+// cuts off, which a second scrub covers. Tests: `{"id_token": "` then the
+// opener, alone or after `ab `, and the `"id_token":"abc ` text, in
+// tests/main.lsc.
+fn holdsMatch(text: Bytes, from: int, to: int, tables: Matcher) -> bool:
+  inner = Matcher(...tables, in_value: true)
+  let j = from
+  while j < to:
+    b = text.get(j) ?: return false
+    if inner.starts.get(int(b)) ?: false:
+      if m := matchAt(text, j, inner, false): return true
+      q = quoteAt(text, j)
+      if q > 0 and opensField(text, j, q, to, tables): return true
+    now j = j.add(1, saturate)
+  false
+
+// Whether a JSON field whose name says its value is a secret opens at `at`
+// with a quote `q` bytes wide, read no further than `to`: the quote, a
+// name from `Matcher.json_names`, the same quote, spaces and a colon.
+fn opensField(text: Bytes, at: int, q: int, to: int, tables: Matcher) -> bool:
+  // The value is under 20 counted units, so its name is too: no length
+  // limit is needed, and a name that runs to `to` fails at the colon.
+  name_start = at.add(q, saturate)
+  let i = name_start
+  while i < to and quoteAt(text, i) != q:
+    b = text.get(i) ?: return false
+    letter = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+    if not letter and b != 95 and b != 45: return false
+    now i = i.add(1, saturate)
+  if jsonKind(text, name_start, i, tables) is null: return false
+  now i = i.add(q, saturate)
+  // White space as `skipJsonSpace` reads it: raw, or escaped `\n`, `\r`
+  // and `\t`.
+  while i < to:
+    b = text.get(i) ?: return false
+    if b == 32 or b == 9 or b == 10 or b == 13:
+      now i = i.add(1, saturate)
+    elif b == 92 and i.add(1, saturate) < to:
+      next = text.get(i.add(1, saturate)) ?: return false
+      if next != 110 and next != 114 and next != 116: return false
+      now i = i.add(2, saturate)
+    else:
+      break
+  i < to and (text.get(i) ?: 0) == 58
+
+// Whether bytes `from` to `to` of `text` are a whole mark: `(secret)`,
+// `[clip-do:redacted]`, or `(secret: <kind>)` with a kind of lower-case
+// letters, digits and `-`. A value that only starts like one is not.
+fn isMark(text: Bytes, from: int, to: int, tables: Matcher) -> bool:
+  n = to.sub(from, saturate)
+  for whole in tables.marks:
+    if n == whole.length() and hasAt(text, from, whole): return true
+  open_len = tables.mark_open.length()
+  if n <= open_len.add(1, saturate) or not hasAt(text, from, tables.mark_open): return false
+  last = to.sub(1, saturate)
+  if (text.get(last) ?: 0) != 41: return false
+  let i = from.add(open_len, saturate)
+  while i < last:
+    b = text.get(i) ?: return false
+    if not ((b >= 97 and b <= 122) or isDigit(b) or b == 45): return false
+    now i = i.add(1, saturate)
+  true
+
+// The JSON string whose opening quote, of `q` bytes, is at `at`, or null:
+// where its content ends (at its closing quote, or where it was cut off),
+// its count of units (one for each ordinary byte or consumed non-closing
+// backslash pair, nothing decoded), and whether a closing quote ended it.
+// The end of the text or a raw control byte cuts a string off, even
+// right after a `\` (valid JSON never holds one, and a stream's line ends
+// at a raw newline), and so, in an escaped string, does a bare `"`: that
+// is the outer string's end, as a tool that cuts text before it encodes
+// it leaves it.
+// - A plain string (`q` 1): a `\` escapes the byte after it (unless that
+//   is a raw control byte), and the first unescaped `"` closes it.
+// - An escaped string (`q` 2), a JSON string inside a JSON string: each
+//   outer escape is read first (`\\` is an inner `\`, `\"` an inner `"`,
+//   any other `\x` one inner character), then the inner string's own rule.
+//   Backslash pairs update quote and backslash state without decoding
+//   Unicode escapes.
+//   So an inner escaped quote, written `\\\"`, stays inside the value, and
+//   only an inner quote that no inner `\` escapes closes it.
+fn jsonStringEnd(text: Bytes, at: int, q: int) -> (int, int, bool) | null:
+  if quoteAt(text, at) != q: return null
+  len = text.length()
+  let i = at.add(q, saturate)
+  let chars = 0
+  // In an escaped string, whether the last inner character was an inner
+  // `\` that escapes the next one.
+  let inner_escape = false
+  while i < len:
+    b = text.get(i) ?: return (len, chars, false)
+    if b < 32: return (i, chars, false)
+    if q == 2:
+      if b == 92:
+        next = text.get(i.add(1, saturate)) ?: return (len, chars.add(1, saturate), false)
+        // A raw control byte cuts the string even after a `\`: valid JSON
+        // never holds one, and a stream's line ends at a raw newline.
+        if next < 32:
+          return (i.add(1, saturate), chars.add(1, saturate), false)
+        if next == 34 and not inner_escape: return (i, chars, true)
+        now inner_escape = next == 92 and not inner_escape
+        now i = i.add(2, saturate)
+      elif b == 34:
+        return (i, chars, false)
+      else:
+        now inner_escape = false
+        now i = i.add(1, saturate)
+    elif b == 34:
+      return (i, chars, true)
+    elif b == 92:
+      next = text.get(i.add(1, saturate)) ?: return (len, chars.add(1, saturate), false)
+      if next < 32: return (i.add(1, saturate), chars.add(1, saturate), false)
+      now i = i.add(2, saturate)
+    else:
+      now i = i.add(1, saturate)
+    now chars = chars.add(1, saturate)
+  (len, chars, false)
+
+// The end of a card number at `at`, or -1 (or `undecided`): 13 to 19 digits, all run
+// together or in groups of 4 split by one space or dash, not touching
+// another digit or a decimal point after a digit (`0.4111...` is a
+// fraction), with a known issuer prefix, passing Luhn, and, run together,
+// not inside a hex digest (`inDigest`). `free` says the match before ended
+// at `at`, so the bytes before it don't count.
+fn matchCard(text: Bytes, at: int, free: bool, tables: Matcher) -> int:
+  if at > 0 and not free:
+    before = text.get(at.sub(1, saturate)) ?: 0
+    if isDigit(before): return -1
+    if before == 46 and at >= 2 and isDigit(text.get(at.sub(2, saturate)) ?: 0): return -1
+  if tables.stream:
+    // A card reads at most 19 digits, their separators and the byte after:
+    // a run of digits and separators that the text ends within 32 bytes of
+    // its start may still grow into a card, or past one.
+    len = text.length()
+    let r = at
+    while r < len and r.sub(at, saturate) < 32:
+      c = text.get(r) ?: break
+      if not isDigit(c) and c != 32 and c != 45: break
+      now r = r.add(1, saturate)
+    if r >= len: return undecided
+  // A cheap count first, with nothing allocated: fewer than 13 digits in
+  // the run (with its separators) is no card, which is most numbers in a
+  // log line.
+  let seen = 0
+  let k = at
+  while seen < 13:
+    b = text.get(k) ?: break
+    if isDigit(b): now seen = seen.add(1, saturate) elif b != 32 and b != 45: break
+    now k = k.add(1, saturate)
+  if seen < 13: return -1
+  mut digits: List<int in 0..9> = []
+  // The offset after each digit, so a shorter number can be tried.
+  mut ends: List<int> = []
+  let i = at
+  let sep: uint8 = 0
+  let group = 0
+  while digits.length() < 19:
+    b = text.get(i) ?: break
+    if isDigit(b):
+      // A group holds at most 4 digits once a separator was seen: an id that
+      // follows `1234-` is no card's group.
+      if sep != 0 and group >= 4:
+        break
+      d = int(b) - 48
+      if d >= 0 and d <= 9: now digits.push(d)
+      now group = group.add(1, saturate)
+      now i = i.add(1, saturate)
+      now ends.push(i)
+    elif (b == 32 or b == 45) and group == 4 and (sep == 0 or sep == b):
+      next = text.get(i.add(1, saturate)) ?: break
+      if not isDigit(next): break
+      if sep == 0 and digits.length() != 4: break
+      now sep = b
+      now group = 0
+      now i = i.add(1, saturate)
+    else:
+      break
+  // The longest number that fits, then shorter ones, so a card followed
+  // by an expiry, a CVV or an amount (16 digits, then ` 123`) is still
+  // found. A run-together number must be the whole run. A grouped one
+  // ends at a group of 4 or at its last digit, so 4-4-4-4-3, 4-4-4-1 and
+  // a 15-digit number grouped 4-4-4-3 are found whole; Amex's own 4-6-5
+  // grouping is not (it is found run together).
+  // When a grouped card and a short group after it (a CVV or amount)
+  // happen to pass Luhn together, about one time in ten, the match covers
+  // the group too: it over-covers, never under-covers (tests/main.lsc).
+  // Neither may touch another digit.
+  n = digits.length()
+  let len = n
+  while len >= 13:
+    end = ends.get(len - 1) ?: return -1
+    shaped = if sep == 0: len == n else: len % 4 == 0 or len == n
+    after = text.get(end)
+    touching = after is uint8 and isDigit(after)
+    if shaped and not touching:
+      candidate = digits.take(len)
+      if knownIssuer(candidate) and luhn(candidate):
+        if sep == 0:
+          digest = inDigest(text, at, end, free, tables)
+          if digest == undecided: return undecided
+          if digest == 1: return -1
+        return end
+    now len = len - 1
+  -1
+
+// The fewest characters of a hex word (0-9, a-f, A-F) that make a
+// run-together card's digits a digest's or an id's: 32, a message id's, an
+// md5's and a dashless UUID's (a git sha has 40, a sha256 64). With no
+// digest rule a sha256 printed as `...ab(secret: card)a1...`; at 40, about
+// one random 32-hex id in 1,900 had a card-shaped digit run and printed as
+// `...(secret: card)...`, so the id could not be read back. A card on its
+// own, or set apart by a space, dash or any other non-hex byte, is still a
+// card, and so is one glued to a hex word shorter than 32. A hex word whose
+// start `inDigest` sees glued after a letter or `_` needs
+// `digest_glued_hex` instead: an AWS key id glued to a card, `AKIA` and 16
+// hex-looking bytes, is 33 hex bytes after the `I`, and its card is still a
+// card.
+const digest_hex = 32
+
+// What a hex word glued after a letter or `_`, or one that starts where a
+// match ends (`free`), needs to be a digest: 40, as every hex word needed
+// before `digest_hex` was lowered to 32, so a `0x` hash or an `obj_<sha256>`
+// prints whole as it did.
+const digest_glued_hex = 40
+
+// How far back `inDigest` reads for the start of a hex word: no further
+// than the bytes a stream keeps before where its scan goes on
+// (`lines_context`), so `Lines` and `text` judge a card alike wherever the
+// writes are cut. It reaches past an AWS key id's 16-byte body; a word
+// whose start lies further back counts as standing apart.
+const digest_scan = 32
+
+// Whether the run-together digits from `at` to `end` sit inside a hex word
+// of `digest_hex` or more characters, as a git sha's, a sha256's or a
+// message id's do (`digest_glued_hex` when the word's start, seen, follows
+// a letter or `_`, or when a match ended at `at`): 1 yes, 0 no, or `undecided` when a stream's text ends
+// inside the word short of that, since more of it may come (`ranOut`). The
+// bytes before `at` count only when no match ended there (`free`). It reads
+// back at most `digest_scan` bytes, to the hex word's start, which a stream
+// keeps (`lines_context`), and ahead at most `digest_glued_hex`, so a long
+// run of hex costs each card a bounded read.
+fn inDigest(text: Bytes, at: int, end: int, free: bool, tables: Matcher) -> int:
+  let size = end.sub(at, saturate)
+  let b = at
+  // A card that starts where a match ends (`free`) reads nothing back,
+  // so it needs `digest_glued_hex`, as every card needed at first.
+  let need = if free: digest_glued_hex else: digest_hex
+  if not free:
+    let back = 0
+    while b > 0 and back < digest_scan:
+      c = text.get(b.sub(1, saturate)) ?: break
+      if not isHex(c):
+        if isWordLetter(c): now need = digest_glued_hex
+        break
+      now b = b.sub(1, saturate)
+      now back = back.add(1, saturate)
+      now size = size.add(1, saturate)
+  let f = end
+  while size < need:
+    c = text.get(f) ?: return ranOut(tables, 0)
+    if not isHex(c): break
+    now f = f.add(1, saturate)
+    now size = size.add(1, saturate)
+  if size >= need: 1 else: 0
+
+// The issuers whose numbers are cards: Visa 4; Mastercard 51-55 and
+// 2221-2720; Amex 34, 37; Discover 6011, 644-649, 65; JCB 3528-3589;
+// Diners 300-305, 36, 38, 39; UnionPay 62.
+fn knownIssuer(d: List<int in 0..9>) -> bool:
+  a = d.get(0) ?: return false
+  b = d.get(1) ?: return false
+  c = d.get(2) ?: return false
+  e = d.get(3) ?: return false
+  two = a * 10 + b
+  three = two * 10 + c
+  four = three * 10 + e
+  if a == 4: return true
+  if two >= 51 and two <= 55: return true
+  if four >= 2221 and four <= 2720: return true
+  if two == 34 or two == 37: return true
+  if four == 6011 or two == 65 or (three >= 644 and three <= 649): return true
+  if four >= 3528 and four <= 3589: return true
+  if (three >= 300 and three <= 305) or two == 36 or two == 38 or two == 39: return true
+  if two == 62: return true
+  false
+
+fn luhn(d: List<int in 0..9>) -> bool:
+  let sum = 0
+  let double = false
+  let k = d.length()
+  while k > 0:
+    now k = k - 1
+    v = d.get(k) ?: 0
+    let x = v
+    if double:
+      now x = v * 2
+      if x > 9: now x = x - 9
+    now sum = sum.add(x, saturate)
+    now double = not double
+  sum % 10 == 0
+
+// The match that starts at `at`, if any: the longest of those that do.
+// In a stream, an attempt that ran out of text is a pending match
+// (`pendingMatch`). `after_match` says the match before ended at `at`. A JSON field is
+// tried at its name's opening quote, and its match starts at its value.
+fn matchAt(text: Bytes, at: int, tables: Matcher, after_match: bool) -> Match | null:
+  first = int(text.get(at) ?: 0)
+  // Each shape is tried only where its own first byte is, and the
+  // boundary rule is read only once a shape could start here.
+  let free_known = false
+  let free = false
+  let best: Match | null = null
+  for s in tables.shapes:
+    if s.firsts.contains(first):
+      if not free_known:
+        now free = after_match or startsToken(text, at)
+        now free_known = true
+      end = matchShape(text, at, s, free, tables)
+      if end == undecided: return pendingMatch(text, at)
+      if end > at:
+        if best is Match:
+          (if end > best.end: now best = Match(kind: s.pattern.kind, start: at, end: end))
+        else:
+          now best = Match(kind: s.pattern.kind, start: at, end: end)
+  if best is Match: return best
+  if first == 98 or first == 66:
+    bearer = matchBearer(text, at, after_match or startsToken(text, at), tables)
+    if bearer == undecided: return pendingMatch(text, at)
+    if bearer > at: return Match(kind: "bearer-token", start: at, end: bearer)
+  if first == 45:
+    (pem, _) = matchPem(text, at, tables, -1)
+    if pem == undecided: return pendingMatch(text, at)
+    if pem > at: return Match(kind: "private-key", start: at, end: pem)
+  if (first == 34 or first == 92) and not tables.in_value:
+    if field := matchJsonField(text, at, tables): return field
+  if first >= 48 and first <= 57:
+    card = matchCard(text, at, after_match, tables)
+    if card == undecided: return pendingMatch(text, at)
+    if card > at: return Match(kind: "card", start: at, end: card)
+  null
+
+// The furthest each kind of inner start has been tried to, so a run of
+// inner starts inside one long span costs one pass, not one pass each.
+struct Tried:
+  shapes: List<int>
+  bearer: int
+  // How far a key that ended before `pem_limit` reached, and where it
+  // started: a key inside it with the same label at the same level
+  // (`samePemLabel`) ends at the same closing line, so it is not tried;
+  // one with another label, or at the other level, is.
+  pem: int
+  pem_at: int
+  // A key that ran to `pem_limit` without a closing line: where it
+  // started, and the offset before which no closing line of its label at
+  // its level starts (`matchPem`), or -1.
+  pem_clear_at: int
+  pem_clear: int
+
+// A match that starts inside `[from, to)` of `text` and ends after `to`,
+// the longest such, or null: a shape whose start the match before covered
+// but whose end it didn't, as a private key's BEGIN line after a token, or
+// a token whose prefix sits inside a narrower token's run. Each kind is
+// tried from each start only past the furthest point it was tried to.
+// The span's own start is tried too: a JSON value's first byte may start
+// a longer match, such as a private key in a value cut off at its BEGIN
+// line's newline. In a stream, an attempt that ran out of text is given as
+// a pending match. A key that ran to `pem_limit` is not marked as tried to
+// its end: a key that starts inside it may end at a later END line, past
+// it, so each such inner BEGIN is still tried.
+fn reaching(text: Bytes, from: int, to: int, tables: Matcher, mut tried: Tried) -> Match | null:
+  let best: Match | null = null
+  let j = from
+  while j < to:
+    first = int(text.get(j) ?: 0)
+    let k = 0
+    for s in tables.shapes:
+      past = tried.shapes.get(k) ?: -1
+      if j >= past and s.firsts.contains(first):
+        end = matchShape(text, j, s, startsToken(text, j), tables)
+        if end == undecided: return pendingMatch(text, j)
+        if end > j:
+          mut marks = tried.shapes
+          if k < marks.length(): now marks[k] = end
+          now tried.shapes = marks
+          if end > to:
+            if best is Match:
+              (if end > best.end: now best = Match(kind: s.pattern.kind, start: j, end: end))
+            else:
+              now best = Match(kind: s.pattern.kind, start: j, end: end)
+      now k = k.add(1, saturate)
+    if j >= tried.bearer and (first == 98 or first == 66):
+      end = matchBearer(text, j, startsToken(text, j), tables)
+      if end == undecided: return pendingMatch(text, j)
+      if end > j:
+        now tried.bearer = end
+        if end > to and (best is null or end >(best?.end ?: 0)):
+          now best = Match(kind: "bearer-token", start: j, end: end)
+    if first == 45 and (j >= tried.pem or not samePemLabel(text, tried.pem_at, j, tables)):
+      let clear_to = -1
+      if (
+        tried.pem_clear_at >= 0
+        and j >= tried.pem_clear_at
+        and samePemLabel(text, tried.pem_clear_at, j, tables)
+      ):
+        now clear_to = tried.pem_clear
+      (end, clear) = matchPem(text, j, tables, clear_to)
+      if end == undecided: return pendingMatch(text, j)
+      if end > j:
+        if end.sub(j, saturate) < pem_limit:
+          now tried.pem = end
+          now tried.pem_at = j
+        elif clear >= 0:
+          now tried.pem_clear_at = j
+          now tried.pem_clear = clear
+        if end > to and (best is null or end >(best?.end ?: 0)):
+          now best = Match(kind: "private-key", start: j, end: end)
+    now j = j.add(1, saturate)
+  best
+
+// Every match in `text`, in order of their starts: offsets and kinds,
+// never the matched bytes. Matches may overlap where one starts inside
+// another and ends past it (`reaching`); `text()` merges such spans.
+pub fn find(text: Bytes) -> List<Match>:
+  findFrom(text, 0, -1, 0, matcher()).matches
+
+// What `findFrom` gives: the matches it is sure of, in order of their
+// starts, and where a later scan goes on from (`resume`, with whether a
+// token may start there): in a stream, the start of the first chain of
+// matches that the end of the text left undecided (an attempt that ran
+// out of text, or a match that runs to the end); otherwise the end.
+struct Found:
+  matches: List<Match>
+  resume: int
+  resume_free: bool
+
+// The matches that start at or after `from`, reading `text` before `from`
+// only as context. `after` is where a match before `from` ended, or -1;
+// `covered` is how far the matches before `from` reach (`exactBefore`).
+fn findFrom(text: Bytes, from: int, after: int, covered: int, tables: Matcher) -> Found:
+  len = text.length()
+  let mut out: List<Match> = []
+  mut tried = Tried(
+    shapes: [for s in tables.shapes: -1]
+    bearer: -1
+    pem: -1
+    pem_at: -1
+    pem_clear_at: -1
+    pem_clear: -1
+  )
+  let i = from
+  // Where the last match ended: a token may start right there.
+  let last_end = after
+  let resume = -1
+  let resume_free = false
+  while i < len:
+    b = text.get(i) ?: break
+    if tables.starts.get(int(b)) ?: false:
+      if m := matchAt(text, i, tables, i == last_end):
+        chain_from = out.length()
+        let undecided_chain = m.kind == ""
+        if not undecided_chain:
+          now out.push(m)
+          let span_start = m.start
+          let span_end = m.end
+          // A match that starts inside this span and reaches past it, and
+          // any that reaches past that one in turn.
+          while true:
+            next = reaching(text, span_start, span_end, tables, mut tried) ?: break
+            if next.kind == "":
+              now undecided_chain = true
+              break
+            now out.push(next)
+            now span_start = next.start
+            now span_end = next.end
+          if tables.stream and span_end >= len: now undecided_chain = true
+          if not undecided_chain:
+            now i = span_end
+            now last_end = span_end
+            continue
+        // The end of the text left this chain undecided: none of it is
+        // given, and a later scan goes on from here.
+        now out = out.take(chain_from)
+        now resume = i
+        now resume_free = i == last_end
+        break
+    now i = i.add(1, saturate)
+  if resume < 0:
+    now resume = len
+    now resume_free = last_end == len
+  Found(matches: exactBefore(text, out, tables, covered), resume: resume, resume_free: resume_free)
+
+// `found` with each exact-length shape (an AWS key id) that ends right
+// where a match starts. Such a shape is refused while scanning, since its
+// run goes on into the next match's bytes, as `AKIA` + 16 bytes glued to
+// a card number. After the card is replaced it would be found, so it is
+// found now, keeping `text()` idempotent. `found` is in order of starts,
+// and so is the result: each such shape starts after every match before
+// the one it precedes ends, so the two lists merge in one pass.
+fn exactBefore(
+  text: Bytes
+  found: List<Match>
+  tables: Matcher
+  covered_before: int
+) -> List<Match>:
+  mut extra: List<Match> = []
+  // How far the matches before reach: in a stream's later scan, where
+  // those it gave end, so a key id that ends at this scan's first match
+  // is judged as a scan of the whole text judges it.
+  let covered = covered_before
+  for m in found:
+    for s in tables.shapes:
+      p = s.pattern
+      if p.exact > 0:
+        for pb in s.prefixes:
+          at = m.start.sub(pb.length().add(p.exact, saturate), saturate)
+          if (
+            at >= covered
+            and at >= 0
+            and hasAt(text, at, pb)
+            and (at == covered or startsToken(text, at))
+          ):
+            let ok = true
+            let k = at.add(pb.length(), saturate)
+            while k < m.start:
+              b = text.get(k) ?: 0
+              if not inAlphabet(p.alphabet, b): now ok = false
+              now k = k.add(1, saturate)
+            if ok: now extra.push(Match(kind: p.kind, start: at, end: m.start))
+    if m.end > covered: now covered = m.end
+  mut out: List<Match> = []
+  let f = 0
+  let e = 0
+  while f < found.length() or e < extra.length():
+    fm = found.get(f)
+    em = extra.get(e)
+    if em is Match and (fm is null or em.start < (fm?.start ?: 0)):
+      now out.push(em)
+      now e = e.add(1, saturate)
+    elif fm is Match:
+      now out.push(fm)
+      now f = f.add(1, saturate)
+    else:
+      break
+  out
+
+// `text` with each match replaced by its mark, `(secret: <kind>)`.
+// Overlapping matches are one replacement, marked with the first's kind.
+pub fn text(s: str) -> str:
+  b = s.bytes()
+  found = find(b)
+  if found.length() == 0: return s
+  mut out = Bytes.withCapacity(b.length())
+  let copied = 0
+  for m in found:
+    if m.start >= copied:
+      now out.append(b.slice(copied, m.start) ?: Bytes())
+      now out.pushUtf8(mark(m.kind))
+      now copied = m.end
+    elif m.end > copied:
+      now copied = m.end
+  now out.append(b.slice(copied) ?: Bytes())
+  out.textLossy()
+
+// What a stream gives (`Lines`): a group of matches as `text()` replaces
+// it (overlapping matches as one, with the first's kind), its byte offsets
+// from the stream's start (`end` after its last byte), and the line it
+// starts on, from 0. Never the matched bytes.
+pub struct StreamMatch:
+  kind: str
+  start: int
+  end: int
+  line: int
+
+// The bytes a stream keeps before where its next scan starts, which the
+// scan reads only as context: the boundary rule, a card's guards, an AWS
+// key id that ends where a match starts (`exactBefore`, 20 bytes), and
+// `inDigest`'s backward read (`digest_scan`, 32), which this must not be
+// less than.
+const lines_context = 32
+
+// The most a stream holds undecided before it gives up deciding: 128 KiB.
+// What passes it is a chain that runs to the end of what was fed with a
+// long match in it: a match still open (a token or a JSON value with no
+// end yet), a long closed value chained to an attempt still pending, or a
+// JSON value that looks like a mark with no end yet. Every undecided
+// attempt alone fits under it (the longest, a bearer token's word, gap
+// and short body, is about 64 KiB).
+const lines_open_limit = 131072
+
+// The bytes at the end of a line a stream covered whole past the cap in
+// which it tries a private key, the one shape that can go on past the
+// line's raw newline once a field opener is ruled out (`fieldEndsLine`);
+// the main scan starts again at the first key that does (`Lines.scan`).
+// A key's 8 KiB and its BEGIN line.
+const line_tail = 8320
+
+// Whether a JSON field that names a secret opens at the end of the line
+// whose raw newline is at `nl`: its quote, a name from
+// `Matcher.json_names`, the same quote, then only white space (and its
+// colon) to the newline, all within the line's last 173 bytes (two
+// quotes of 2 bytes, a 40-byte name, two 64-byte space runs, a colon), so
+// its value comes after the newline.
+fn fieldEndsLine(text: Bytes, nl: int, tables: Matcher) -> bool:
+  let p = nl.sub(173, saturate)
+  if p < 0: now p = 0
+  while p < nl:
+    q = quoteAt(text, p)
+    if q > 0 and fieldOpenTo(text, p, q, nl, tables): return true
+    now p = p.add(1, saturate)
+  false
+
+// Whether, from the quote of `q` bytes at `at`, a field name from
+// `Matcher.json_names`, the same quote and then only white space (raw, or
+// escaped when `q` is 2) and at most one colon reach `nl`.
+fn fieldOpenTo(text: Bytes, at: int, q: int, nl: int, tables: Matcher) -> bool:
+  name_start = at.add(q, saturate)
+  let i = name_start
+  while i < nl and quoteAt(text, i) != q:
+    b = text.get(i) ?: return false
+    letter = (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+    if not letter and b != 95 and b != 45: return false
+    now i = i.add(1, saturate)
+  if i >= nl or jsonKind(text, name_start, i, tables) is null: return false
+  now i = i.add(q, saturate)
+  let colon = false
+  while i < nl:
+    b = text.get(i) ?: return false
+    // A raw newline too, as `skipJsonSpace` reads it: the opener may hold
+    // a blank line, or its colon may stand on a line of its own.
+    if b == 32 or b == 9 or b == 13 or b == 10:
+      now i = i.add(1, saturate)
+    elif b == 58 and not colon:
+      now colon = true
+      now i = i.add(1, saturate)
+    elif q == 2 and b == 92 and i.add(1, saturate) < nl:
+      next = text.get(i.add(1, saturate)) ?: return false
+      if next != 110 and next != 114 and next != 116: return false
+      now i = i.add(2, saturate)
+    else:
+      return false
+  true
+
+// A stream scanned in chunks, for JSONL transcripts and logs: `feed`
+// gives the matches it can now be sure of, and `finish` the rest.
+//
+// What it gives: one match for each group `text()` replaces (matches that
+// overlap are one, with the first's kind), with offsets from the stream's
+// start and the line it starts on. Fed in any chunks, a stream gives the
+// groups of `find()` over the whole text, so marking them gives `text()`
+// of the whole, as long as nothing it holds passes `lines_open_limit`.
+//
+// How: each feed scans from where the last scan stopped deciding
+// (`hold`): a scan in a stream (`Matcher.stream`) treats every attempt
+// that runs out of text, and every chain of matches that runs to the end,
+// as undecided, gives only what comes before the first such chain, and
+// holds the text from there. `finish` scans what is held as a whole text.
+// So a feed costs about its own bytes, plus what is held.
+//
+// Past `lines_open_limit` the stream fails closed: it covers everything
+// from where it held (raw newlines in what it held included) through the
+// first raw newline after what was fed, or the end of the stream at
+// `finish`, with the kind of the first match there, given in one match per
+// feed, and never gives a later match before that. While a field that
+// names a secret opens at the end of a line, its value still to come, it
+// covers the next line too (`fieldEndsLine`). When the cover stops at a
+// newline, the only shape that can go on past it is a private key, so it
+// tries a key at each `-` in the line's last `line_tail` bytes; when one
+// goes on past the newline, the main scan starts again at that key's
+// start, and otherwise at the newline. No other shape `find()` matches
+// crosses a raw newline, so past the cap a stream is meant to cover every
+// byte `find()` covers, and possibly the whole rest of the line; the
+// tests hold it to that on the texts they list. Its buffer stays under
+// the cap or `line_tail`, plus a chunk.
+pub struct Lines:
+  buf: Bytes
+  // The stream offset of `buf`'s first byte, and its line.
+  base: int
+  base_line: int
+  // The stream offset up to which matches have been given.
+  done: int
+  // The stream offset where the next scan starts, and whether a token may
+  // start there (a match ended there).
+  hold: int
+  hold_free: bool
+  // The kind of the line being covered whole past the cap, or null.
+  carry: str | null
+  tables: Matcher
+
+  fn feed(mut self, chunk: Bytes) -> List<StreamMatch>:
+    now self.buf.append(chunk)
+    now self.scan(false)
+
+  fn finish(mut self) -> List<StreamMatch>:
+    now self.scan(true)
+
+  fn scan(mut self, all: bool) -> List<StreamMatch>:
+    len = self.buf.length()
+    let mut out: List<StreamMatch> = []
+    if kind := self.carry:
+      // Covering the line through its end, and on through the next one's
+      // while a field that names a secret opens at the end of the line, its
+      // value still to come after the newline (`fieldEndsLine`).
+      from_rel = self.done.sub(self.base, saturate)
+      let k = from_rel
+      while true:
+        while k < len and (self.buf.get(k) ?: 0) != 10:
+          now k = k.add(1, saturate)
+        if k < len and fieldEndsLine(self.buf, k, self.tables):
+          now k = k.add(1, saturate)
+          continue
+        break
+      if k > from_rel:
+        line = self.base_line.add(newlines(self.buf, 0, from_rel), saturate)
+        now out.push(
+          StreamMatch(kind: kind, start: self.done, end: self.base.add(k, saturate), line: line)
+        )
+      now self.done = self.base.add(k, saturate)
+      if k >= len and not all:
+        now self.trim(self.base.add(len, saturate).sub(line_tail, saturate))
+        return out
+      // The line ended. Of what started in it, only a private key can go on
+      // past its newline now: a key is tried at each `-` in the line's last
+      // `line_tail` bytes. When one goes on past the newline, decided or
+      // not, the main scan starts again at the first such key's start, so
+      // it gives the key as `find()` does, with any key inside it and any
+      // token glued to its end or reaching past it; what it finds inside
+      // the covered line is already given. When none does, the main scan
+      // starts at the newline.
+      now self.carry = null
+      key_tables = if all: Matcher(...self.tables, stream: false) else: self.tables
+      let first = -1
+      let p = k.sub(line_tail, saturate)
+      if p < 0: now p = 0
+      while p < k and first < 0:
+        if (self.buf.get(p) ?: 0) == 45:
+          // The newline at `k` ends any BEGIN line before it, so the key is
+          // decided: it ends before the newline, runs past it, or runs to
+          // the end of what was fed.
+          (pem_end, _) = matchPem(self.buf, p, key_tables, -1)
+          if pem_end > k: now first = p
+        now p = p.add(1, saturate)
+      now self.hold = if first >= 0: self.base.add(first, saturate) else: self.done
+      now self.hold_free = false
+    tables = if all: Matcher(...self.tables, stream: false) else: self.tables
+    hold_rel = self.hold.sub(self.base, saturate)
+    covered = self.done.sub(self.base, saturate)
+    found = findFrom(self.buf, hold_rel, if self.hold_free: hold_rel else: -1, covered, tables)
+    now out = out.concat(now self.give(found.matches))
+    now self.hold = self.base.add(found.resume, saturate)
+    now self.hold_free = found.resume_free
+    if not all and len.sub(found.resume, saturate) > lines_open_limit:
+      // Held past the cap: cover everything from where it held through the
+      // end of the line, as the first match there would be named.
+      ended = Matcher(...self.tables, stream: false)
+      after = if found.resume_free: found.resume else: -1
+      capped = findFrom(self.buf, found.resume, after, self.done.sub(self.base, saturate), ended)
+      first_kind = if fm := capped.matches.get(0): fm.kind else: "json-token"
+      now out = out.concat(now self.give([Match(kind: first_kind, start: found.resume, end: len)]))
+      now self.carry = first_kind
+      now self.hold = self.base.add(len, saturate)
+      now self.hold_free = false
+      now self.trim(self.base.add(len, saturate).sub(line_tail, saturate))
+      return out
+    if not all: now self.trim(self.hold.sub(lines_context, saturate))
+    out
+
+  // `ms`, in order of their starts, as the groups `text()` replaces, each
+  // given from where the matches before it ended; the line of each from a
+  // cursor, so each newline is counted once.
+  fn give(mut self, ms: List<Match>) -> List<StreamMatch>:
+    mut out: List<StreamMatch> = []
+    let line_at = 0
+    let line_no = self.base_line
+    let g_kind = ""
+    let g_start = 0
+    let g_end = -1
+    let k = 0
+    while k <= ms.length():
+      m = ms.get(k)
+      let flush = m is null
+      if m is Match and g_end >= 0 and m.start >= g_end: now flush = true
+      if flush and g_end >= 0:
+        start = self.base.add(g_start, saturate)
+        end = self.base.add(g_end, saturate)
+        if end > self.done:
+          given = if start > self.done: start else: self.done
+          given_rel = given.sub(self.base, saturate)
+          if given_rel > line_at:
+            now line_no = line_no.add(newlines(self.buf, line_at, given_rel), saturate)
+            now line_at = given_rel
+          now out.push(StreamMatch(kind: g_kind, start: given, end: end, line: line_no))
+          now self.done = end
+        now g_end = -1
+      if m is Match:
+        if g_end < 0:
+          now g_kind = m.kind
+          now g_start = m.start
+          now g_end = m.end
+        elif m.end > g_end:
+          now g_end = m.end
+      now k = k.add(1, saturate)
+    out
+
+  // Drops `buf`'s bytes before stream offset `keep`.
+  fn trim(mut self, keep: int):
+    cut = keep.sub(self.base, saturate)
+    if cut > 0 and cut <= self.buf.length():
+      now self.base_line = self.base_line.add(newlines(self.buf, 0, cut), saturate)
+      now self.buf = self.buf.slice(cut) ?: Bytes()
+      now self.base = self.base.add(cut, saturate)
+
+// The number of newlines in `b` from `from` up to `to`.
+fn newlines(b: Bytes, from: int, to: int) -> int:
+  let n = 0
+  let i = from
+  while i < to:
+    if (b.get(i) ?: 0) == 10: now n = n.add(1, saturate)
+    now i = i.add(1, saturate)
+  n
+
+// A new stream scan.
+pub fn lines() -> Lines:
+  Lines(
+    buf: Bytes()
+    base: 0
+    base_line: 0
+    done: 0
+    hold: 0
+    hold_free: false
+    carry: null
+    tables: Matcher(...matcher(), stream: true)
+  )

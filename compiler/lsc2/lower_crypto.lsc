@@ -1,0 +1,536 @@
+// The `crypto` engines on the typed path (docs/l8-tls.md, part 3a), as
+// the Rust lsc lowered them before it went. Each builds a
+// packet for an entry of the `crypto` unit (runtime/crypto.lsc and
+// its five parts, units.lsc) and runs the entry through
+// `lsc_system_call`, as lower_ed25519.lsc runs the ed25519 unit's: on
+// the worker's system stack in a scheduled program, off the task's
+// small segment (FFI boundary rule 1). Only the hidden `crypto`
+// module, carried/crypto.lsc, calls the engines (typer_receivers.lsc,
+// `cryptoEngine`), after its checks of lengths.
+//
+// 1. Every input crosses by a pointer to its bytes, which the caller
+//    holds for the call (lower_frees.lsc, `readsKid`): a new `Bytes` that
+//    an argument makes is released after it. An empty `Bytes` crosses as
+//    a pointer to a data item, which no entry reads (`bytesData`).
+// 2. The output is a new `Bytes` of the length the algorithm gives, made
+//    before the call. X25519's result, an opened plaintext, P-256's
+//    loaded private key (op 3) and ECDH's shared secret (op 5), a CBC decryption's or Fernet open's
+//    plaintext and a loaded Fernet key (`crypto.engineCbc` ops 2, 3 and
+//    5), and what `crypto.engineRsa` gives but for op 2 (a signature's
+//    buffer held the key's numbers; a decoded PEM and a copied key are a
+//    private key) are secrets: their buffer's drops function,
+//    the made function "crypto.secret" (`lowerSecretDrops`), zeroes its
+//    bytes before the release frees the buffer, as lsc's
+//    `@lsc.crypto.secret.drop` zeroes them with `@bzero`. lsc2's stopgap
+//    heap runs no drop callback (heap.lsc, `releaseOps`), so the zeroing is
+//    a drops function, which every release runs, as a list's `drops.T`.
+//    It zeroes the buffer's whole capacity, not only its length (lsc
+//    zeroes the length: docs/l8-tls.md, "Risks", item 20).
+// 3. An X25519 result that is all zero, or an open whose tag does not
+//    match, gives `null`, and the buffer is released. So does a seal or an
+//    open of an algorithm the unit does not have, or of a length past its
+//    limit, which the hidden module never passes.
+// 4. P-256 (`crypto.engineP256`): op 1 gives a 65-byte public key, op 2 a
+//    64-byte signature, op 3 a 32-byte private key and op 5 ECDH's
+//    32-byte shared secret, a secret too; `null` when the
+//    unit's verdict is 0. `crypto.engineP256Verify` is op 4, and gives the
+//    verdict as a `bool`.
+// 4a. AES-CBC and Fernet (`crypto.engineCbc`): the unit writes the
+//    result's length, which a decryption's padding sets, into the packet,
+//    and the result takes it; `null` when the unit's verdict is 0.
+// 4b. RSA (`crypto.engineRsa`): op 1 signs, op 2 checks a signature, op 3
+//    decodes a PEM's base64 and op 4 copies a key out of a PKCS #8; the
+//    output holds the unit's workspace too, and is a secret's buffer for
+//    every op but 2; the unit writes the result's length; `null` when
+//    the verdict is 0.
+// 5. The verdict and the op are public, so a branch on them leaks
+//    nothing.
+
+import codegen
+
+// The engine that method call `node` runs: "x25519", "seal", "open",
+// "cbc", "rsa", "p256" or "p256Verify", or "" for another method. The engines' receiver
+// is the `crypto` namespace, which has no type.
+fn cryptoOpAt(facts: TypeFacts, nodes: List<Node>, node: Node) -> str:
+  if node.kind != "method": return ""
+  receiver_id = node.kids.get(0) ?: return ""
+  receiver = nodes.get(receiver_id) ?: return ""
+  if receiver.kind != "name" or receiver.text != "crypto" or facts.types.has(receiver_id): return ""
+  if node.text == "engineX25519": return "x25519"
+  if node.text == "engineSeal": return "seal"
+  if node.text == "engineOpen": return "open"
+  if node.text == "engineCbc": return "cbc"
+  if node.text == "engineRsa": return "rsa"
+  if node.text == "engineP256": return "p256"
+  if node.text == "engineP256Verify": return "p256Verify"
+  ""
+
+// The crypto unit's entry that op `op` runs, or "" for none.
+fn cryptoEntry(op: str) -> str:
+  if op == "x25519": return "lsc_crypto_x25519"
+  if op == "seal": return "lsc_crypto_seal"
+  if op == "open": return "lsc_crypto_open"
+  if op == "cbc": return "lsc_crypto_cbc"
+  if op == "rsa": return "lsc_crypto_rsa"
+  if op == "p256" or op == "p256Verify": return "lsc_crypto_p256"
+  ""
+
+// The exports that `program`'s `crypto` engines call, each once: the
+// entries they run, in the order of the tree, then `lsc_system_call`,
+// which runs them.
+fn cryptoExports(program: Program, facts: TypeFacts) -> List<str>:
+  mut out: List<str> = []
+  for node in program.nodes:
+    symbol = cryptoEntry(cryptoOpAt(facts, program.nodes, node))
+    if symbol != "" and not out.contains(symbol): now out.push(symbol)
+  if out.length() == 0: return out
+  now out.push("lsc_system_call")
+  out
+
+// Whether method call `id` is an engine that makes a new buffer, whose
+// reference moves to the place it fills (lower_lists.lsc, `isFresh`).
+fn makesCryptoBuffer(l: Lowering, facts: TypeFacts | null, id: int) -> bool:
+  if facts is null: return false
+  node = l.nodes.get(id) ?: return false
+  op = cryptoOpAt(facts, l.nodes, node)
+  op != "" and op != "p256Verify"
+
+// Whether method call `node` is an engine, whose arguments it only reads
+// (lower_frees.lsc, `readsKid`).
+fn readsCryptoOperands(l: Lowering, facts: TypeFacts, node: Node) -> bool:
+  cryptoOpAt(facts, l.nodes, node) != ""
+
+// The code of engine call `node`, `id`, or null for another method.
+fn lowerCryptoMethod(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  op = cryptoOpAt(facts, l.nodes, node)
+  if op == "": return null
+  mark = l.values
+  // The namespace is no value.
+  operands = lowerOperands(mut l, f, node.kids.slice(1, node.kids.length()) ?: [])!
+  ty = facts.types.get(id) ?: tyNever()
+  if op == "x25519": return settle(mut l, mark, cryptoX25519(mut l, facts, ty, operands)!)
+  if op == "seal" or op == "open":
+    return settle(mut l, mark, cryptoAead(mut l, facts, ty, op, operands)!)
+  if op == "cbc": return settle(mut l, mark, cryptoCbc(mut l, facts, ty, operands)!)
+  if op == "rsa": return settle(mut l, mark, cryptoRsa(mut l, facts, ty, operands)!)
+  if op == "p256": return settle(mut l, mark, cryptoP256(mut l, facts, ty, operands)!)
+  settle(mut l, mark, cryptoP256Verify(mut l, operands)!)
+
+// `crypto.engineX25519(scalar, u)`, with both 32 bytes, checked by the
+// hidden module. The packet: the scalar, the u-coordinate, the result's
+// 32 bytes, then the verdict, 1 when the result is not all zero
+// (runtime/crypto.lsc, `x25519Step`, which reads it).
+fn cryptoX25519(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  operands: List<codegen.Operand>
+) -> codegen.Operand | codegen.CodegenError:
+  scalar = operands.get(0) ?: return codegen.missing("the X25519 scalar")
+  u = operands.get(1) ?: return codegen.missing("the X25519 u-coordinate")
+  buffer = cryptoOutput(mut l, lit(32), lit(1))
+  packet = now l.value()
+  area(mut l, packet, 32)
+  now l.add(codegen.Store(addr: packet, offset: 0, value: bytesData(mut l, scalar), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 8, value: bytesData(mut l, u), width: 8))
+  out = computed(mut l, "+", buffer, lit(headerBytes()))
+  now l.add(codegen.Store(addr: packet, offset: 16, value: out, width: 8))
+  runEntry(mut l, "lsc_crypto_x25519", packet)!
+  verdict = now l.value()
+  now l.add(codegen.Load(dst: verdict, addr: packet, offset: 24, width: 8, signed: false))
+  cryptoResult(mut l, facts, ty, verdict, buffer, lit(32))
+
+// `crypto.engineSeal(algorithm, key, nonce, aad, plaintext)` and
+// `crypto.engineOpen(algorithm, key, nonce, aad, sealed)`, after the
+// hidden module's checks: a sealed output is the input's length plus the
+// 16-byte tag, an opened one the input's length less it, which is a
+// secret. The packet: the algorithm, the key, the nonce, the AAD and its
+// length, the input and its length, the output, then the verdict
+// (runtime/crypto.lsc, `sealStep` and `openStep`, which read it).
+fn cryptoAead(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  op: str
+  operands: List<codegen.Operand>
+) -> codegen.Operand | codegen.CodegenError:
+  algorithm = operands.get(0) ?: return codegen.missing("the AEAD algorithm")
+  key = operands.get(1) ?: return codegen.missing("the AEAD key")
+  nonce = operands.get(2) ?: return codegen.missing("the AEAD nonce")
+  aad = operands.get(3) ?: return codegen.missing("the AEAD's AAD")
+  input = operands.get(4) ?: return codegen.missing("the AEAD input")
+  input_length = lengthOf(mut l, input)
+  length = now l.value()
+  if op == "seal":
+    now l.add(codegen.Arith(dst: length, op: "+", a: input_length, b: lit(16)))
+  else:
+    // The hidden module passes no input shorter than the tag; were one
+    // passed, the output would be empty and the unit's verdict 0, not a
+    // buffer of a negative length.
+    now l.add(codegen.Arith(dst: length, op: "-", a: input_length, b: lit(16)))
+    short = compared(mut l, "<", length, lit(0))
+    now l.add(codegen.Select(dst: length, cond: short, a: lit(0), b: length))
+  buffer = cryptoOutput(mut l, length, lit(if op == "open": 1 else: 0))
+  packet = now l.value()
+  area(mut l, packet, 72)
+  now l.add(codegen.Store(addr: packet, offset: 0, value: algorithm, width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 8, value: bytesData(mut l, key), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 16, value: bytesData(mut l, nonce), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 24, value: bytesData(mut l, aad), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 32, value: lengthOf(mut l, aad), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 40, value: bytesData(mut l, input), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 48, value: input_length, width: 8))
+  out = computed(mut l, "+", buffer, lit(headerBytes()))
+  now l.add(codegen.Store(addr: packet, offset: 56, value: out, width: 8))
+  entry = if op == "seal": "lsc_crypto_seal" else: "lsc_crypto_open"
+  runEntry(mut l, entry, packet)!
+  verdict = now l.value()
+  now l.add(codegen.Load(dst: verdict, addr: packet, offset: 64, width: 8, signed: false))
+  cryptoResult(mut l, facts, ty, verdict, buffer, length)
+
+// `crypto.engineCbc(op, key, iv, input)`, after the hidden module's
+// checks of lengths (runtime/crypto.lsc, `cbcStep`). The output is made
+// for the op's longest result: the input rounded down to a block and one
+// block more for op 1, the input for op 2, the input less 57 for op 3,
+// op 1's and 57 for op 4, and 32 for op 5; those of ops 2, 3 and 5, a
+// plaintext and a key, are secrets. The unit writes the result's length,
+// which for ops 2 and 3 the padding sets, and which is public once the
+// verdict is 1: it goes in the buffer and in the result. The packet: the
+// op, the key and its length, the IV, the input and its length, the
+// output, then the verdict and the result's length.
+fn cryptoCbc(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  operands: List<codegen.Operand>
+) -> codegen.Operand | codegen.CodegenError:
+  op = operands.get(0) ?: return codegen.missing("the CBC op")
+  key = operands.get(1) ?: return codegen.missing("the CBC key")
+  iv = operands.get(2) ?: return codegen.missing("the CBC IV")
+  input = operands.get(3) ?: return codegen.missing("the CBC input")
+  input_length = lengthOf(mut l, input)
+  padded = computed(mut l, "+", computed(mut l, "&", input_length, lit(-16)), lit(16))
+  // Op 3's, the input less the head and the tag; the hidden module
+  // passes no shorter input, and were one passed the unit's verdict
+  // would be 0, not a buffer of a negative length.
+  length = computed(mut l, "-", input_length, lit(57))
+  short = compared(mut l, "<", length, lit(0))
+  now l.add(codegen.Select(dst: length, cond: short, a: lit(0), b: length))
+  encrypts = compared(mut l, "==", op, lit(1))
+  now l.add(codegen.Select(dst: length, cond: encrypts, a: padded, b: length))
+  decrypts = compared(mut l, "==", op, lit(2))
+  now l.add(codegen.Select(dst: length, cond: decrypts, a: input_length, b: length))
+  seals = compared(mut l, "==", op, lit(4))
+  sealed = computed(mut l, "+", padded, lit(57))
+  now l.add(codegen.Select(dst: length, cond: seals, a: sealed, b: length))
+  loads = compared(mut l, "==", op, lit(5))
+  now l.add(codegen.Select(dst: length, cond: loads, a: lit(32), b: length))
+  opens = compared(mut l, "==", op, lit(3))
+  secret = computed(mut l, "|", computed(mut l, "|", decrypts, opens), loads)
+  buffer = cryptoOutput(mut l, length, secret)
+  packet = now l.value()
+  area(mut l, packet, 72)
+  now l.add(codegen.Store(addr: packet, offset: 0, value: op, width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 8, value: bytesData(mut l, key), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 16, value: lengthOf(mut l, key), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 24, value: bytesData(mut l, iv), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 32, value: bytesData(mut l, input), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 40, value: input_length, width: 8))
+  out = computed(mut l, "+", buffer, lit(headerBytes()))
+  now l.add(codegen.Store(addr: packet, offset: 48, value: out, width: 8))
+  runEntry(mut l, "lsc_crypto_cbc", packet)!
+  verdict = now l.value()
+  now l.add(codegen.Load(dst: verdict, addr: packet, offset: 56, width: 8, signed: false))
+  written = now l.value()
+  now l.add(codegen.Load(dst: written, addr: packet, offset: 64, width: 8, signed: false))
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: written, width: 8))
+  cryptoResult(mut l, facts, ty, verdict, buffer, written)
+
+// `crypto.engineRsa(op, key, message, signature)`, after the hidden
+// module's checks (runtime/crypto.lsc, `rsaStep`, has the ops). The
+// output is ten times the key's length and 16,400 bytes more: the k-byte
+// signature and the unit's workspace for op 1 (32 k + 8 bytes in all, at
+// most 16,392, which the 16,400 bytes cover for a DER of any length), the
+// workspace for op 2 (10 k bytes, its key being k + 8), a PEM's decoded
+// base64 for op 3 and a copied key for op 4. The unit zeroes the
+// workspace before it returns. Every op but 2, the check of a signature,
+// which holds no secret, makes a secret's buffer: op 1's held the key's
+// numbers, and ops 3 and 4 give a private key's DER. The unit writes the
+// result's length: k for a signature, 0 for a check, the bytes decoded or
+// copied. tests/compiler_lsc2_secrets.rs's stack probe checks each
+// signature's output holds its 32 k + 8 bytes, a short DER's included.
+// The packet: the op, the key and its length, the message and its
+// length, the signature or layout and its length, the output, then the
+// verdict and the result's length.
+fn cryptoRsa(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  operands: List<codegen.Operand>
+) -> codegen.Operand | codegen.CodegenError:
+  op = operands.get(0) ?: return codegen.missing("the RSA op")
+  key = operands.get(1) ?: return codegen.missing("the RSA key")
+  message = operands.get(2) ?: return codegen.missing("the RSA message")
+  signature = operands.get(3) ?: return codegen.missing("the RSA signature")
+  key_length = lengthOf(mut l, key)
+  // 16,400 more than ten times the key: room for op 1's 32 k + 8 bytes,
+  // 16,392 for a 4096-bit key, whatever its DER's length.
+  length = computed(mut l, "+", computed(mut l, "*", key_length, lit(10)), lit(16400))
+  secret = compared(mut l, "!=", op, lit(2))
+  buffer = cryptoOutput(mut l, length, secret)
+  packet = now l.value()
+  area(mut l, packet, 80)
+  now l.add(codegen.Store(addr: packet, offset: 0, value: op, width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 8, value: bytesData(mut l, key), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 16, value: key_length, width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 24, value: bytesData(mut l, message), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 32, value: lengthOf(mut l, message), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 40, value: bytesData(mut l, signature), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 48, value: lengthOf(mut l, signature), width: 8))
+  out = computed(mut l, "+", buffer, lit(headerBytes()))
+  now l.add(codegen.Store(addr: packet, offset: 56, value: out, width: 8))
+  runEntry(mut l, "lsc_crypto_rsa", packet)!
+  verdict = now l.value()
+  now l.add(codegen.Load(dst: verdict, addr: packet, offset: 64, width: 8, signed: false))
+  written = now l.value()
+  now l.add(codegen.Load(dst: written, addr: packet, offset: 72, width: 8, signed: false))
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: written, width: 8))
+  cryptoResult(mut l, facts, ty, verdict, buffer, written)
+
+// `crypto.engineP256(op, key, message)`, with the key's length checked by
+// the hidden module: the output is 65 bytes for op 1, 64 for op 2, and 32
+// for op 3, whose private key is a secret, and for op 5, ECDH, whose
+// shared x-coordinate is a secret too. The packet: the op, the key,
+// the message and its length, the signature and its length (none here),
+// the output, then the verdict (runtime/crypto.lsc, `p256Step`, which
+// reads it).
+fn cryptoP256(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  operands: List<codegen.Operand>
+) -> codegen.Operand | codegen.CodegenError:
+  op = operands.get(0) ?: return codegen.missing("the P-256 op")
+  key = operands.get(1) ?: return codegen.missing("the P-256 key")
+  message = operands.get(2) ?: return codegen.missing("the P-256 message")
+  public = compared(mut l, "==", op, lit(1))
+  loaded = compared(mut l, "==", op, lit(3))
+  shared = compared(mut l, "==", op, lit(5))
+  // Ops 3 and 5 give a 32-byte secret: a private key, or ECDH's shared
+  // x-coordinate.
+  secret = now l.value()
+  now l.add(codegen.Select(dst: secret, cond: shared, a: lit(1), b: loaded))
+  length = now l.value()
+  now l.add(codegen.Select(dst: length, cond: secret, a: lit(32), b: lit(64)))
+  now l.add(codegen.Select(dst: length, cond: public, a: lit(65), b: length))
+  buffer = cryptoOutput(mut l, length, secret)
+  packet = now l.value()
+  area(mut l, packet, 64)
+  now l.add(codegen.Store(addr: packet, offset: 0, value: op, width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 8, value: bytesData(mut l, key), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 16, value: bytesData(mut l, message), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 24, value: lengthOf(mut l, message), width: 8))
+  out = computed(mut l, "+", buffer, lit(headerBytes()))
+  now l.add(codegen.Store(addr: packet, offset: 48, value: out, width: 8))
+  runEntry(mut l, "lsc_crypto_p256", packet)!
+  verdict = now l.value()
+  now l.add(codegen.Load(dst: verdict, addr: packet, offset: 56, width: 8, signed: false))
+  cryptoResult(mut l, facts, ty, verdict, buffer, length)
+
+// `crypto.engineP256Verify(point, message, signature)`: op 4 of the unit,
+// with the point's and the signature's lengths checked by the hidden
+// module (a signature of 0 bytes checks the point only).
+fn cryptoP256Verify(
+  mut l: Lowering
+  operands: List<codegen.Operand>
+) -> codegen.Operand | codegen.CodegenError:
+  point = operands.get(0) ?: return codegen.missing("the P-256 point")
+  message = operands.get(1) ?: return codegen.missing("the P-256 message")
+  signature = operands.get(2) ?: return codegen.missing("the P-256 signature")
+  packet = now l.value()
+  area(mut l, packet, 64)
+  now l.add(codegen.Store(addr: packet, offset: 0, value: lit(4), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 8, value: bytesData(mut l, point), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 16, value: bytesData(mut l, message), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 24, value: lengthOf(mut l, message), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 32, value: bytesData(mut l, signature), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 40, value: lengthOf(mut l, signature), width: 8))
+  runEntry(mut l, "lsc_crypto_p256", packet)!
+  valid = now l.value()
+  now l.add(codegen.Load(dst: valid, addr: packet, offset: 56, width: 8, signed: false))
+  now l.add(codegen.Compare(dst: valid, op: "!=", a: valid, b: lit(0)))
+  valid
+
+// A new buffer of `length` bytes for an entry to fill, with one reference
+// and its length set. Where `secret` is not 0, its drops function zeroes
+// it before it is freed (`lowerSecretDrops`).
+fn cryptoOutput(mut l: Lowering, length: codegen.Operand, secret: codegen.Operand) -> int:
+  buffer = now l.value()
+  now l.add(
+    codegen.Call(dst: buffer, callee: l.helpers.add(allocHelper(), saturate), args: [length])
+  )
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: length, width: 8))
+  if not l.frees: return buffer
+  if secret is codegen.Lit and secret.value == 0: return buffer
+  mark = l.values
+  drops = now l.value()
+  now l.add(codegen.FuncAddr(dst: drops, callee: madeFunction(mut l, "crypto.secret", tyBytes())))
+  // P-256's and RSA's ops are public, so a select on one leaks nothing.
+  if secret is int:
+    now l.add(codegen.Select(dst: drops, cond: secret, a: drops, b: lit(0)))
+  now l.add(codegen.Store(addr: buffer, offset: 16, value: drops, width: 8))
+  // One more secret made (heap.lsc, `secretsOffset`): once the program
+  // has made one, `main` releases everything at its return, so each
+  // secret, and each copy a list's growth gave its drops, is zeroed
+  // before the process ends (lower_frees.lsc, `releaseAll`).
+  cell = now l.value()
+  now l.add(codegen.DataAddr(dst: cell, index: heapCell()))
+  counted = now l.value()
+  if secret is int:
+    now l.add(codegen.Compare(dst: counted, op: "!=", a: drops, b: lit(0)))
+  else:
+    now l.add(codegen.Copy(dst: counted, src: lit(1)))
+  old = now l.value()
+  now l.add(
+    codegen.AtomicUpdate(
+      dst: old
+      op: "+"
+      addr: offsetOf(mut l, cell, secretsOffset())
+      value: counted
+      width: 8
+    )
+  )
+  now l.release(mark)
+  buffer
+
+// The result of type `ty`, `Bytes | null`: the output `buffer`, of
+// `length` bytes, where `verdict` is not 0, else `null`, with the buffer
+// released.
+fn cryptoResult(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  verdict: codegen.Operand
+  buffer: codegen.Operand
+  length: codegen.Operand
+) -> codegen.Operand | codegen.CodegenError:
+  v = now l.value()
+  absent = now l.fresh()
+  end = now l.fresh()
+  now l.add(codegen.Branch(cond: verdict, label: absent, when: false))
+  bytes = areaFor(mut l, facts, tyBytes())
+  now l.add(codegen.Store(addr: bytes, offset: 0, value: buffer, width: 8))
+  now l.add(codegen.Store(addr: bytes, offset: 8, value: length, width: 8))
+  now l.add(codegen.Copy(dst: v, src: coerce(mut l, facts, bytes, tyBytes(), ty)!))
+  now l.release(v.add(1, saturate))
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: absent))
+  releaseBuffer(mut l, buffer)
+  now l.add(codegen.Copy(dst: v, src: coerce(mut l, facts, nothing(), tyNull(), ty)!))
+  now l.release(v.add(1, saturate))
+  now l.add(codegen.Place(label: end))
+  v
+
+// Made function `index`, "crypto.secret": `drops(buffer)`, the drops
+// function of a secret's buffer (`cryptoOutput`), which a release runs
+// before it frees the buffer (heap.lsc, `releaseOps`). It zeroes the
+// buffer's bytes, a word at a time up to its capacity rounded up to 8,
+// which the block holds: a block is the 40-byte header and the capacity,
+// rounded up to 16. lsc2 merges and drops no stores (lower_runtime.lsc,
+// `plainAccess`), so each store stays, as `@bzero`'s volatile ones do.
+// The header stays as it is: the drain keeps its pending list in the
+// count word.
+fn lowerSecretDrops(mut l: Lowering, index: int) -> null | codegen.CodegenError:
+  params = 1
+  startMade(mut l, index, params)
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  at = now l.value()
+  last = now l.value()
+  top = now l.fresh()
+  done = now l.fresh()
+  now l.add(codegen.Load(dst: last, addr: 0, offset: 8, width: 8, signed: false))
+  now l.add(codegen.Arith(dst: last, op: "+", a: last, b: lit(7)))
+  now l.add(codegen.Arith(dst: last, op: "&", a: last, b: lit(-8)))
+  now l.add(codegen.Arith(dst: at, op: "+", a: 0, b: lit(headerBytes())))
+  now l.add(codegen.Arith(dst: last, op: "+", a: last, b: at))
+  now l.add(codegen.Place(label: top))
+  more = compared(mut l, "<u", at, last)
+  now l.add(codegen.Branch(cond: more, label: done, when: false))
+  now l.add(codegen.Store(addr: at, offset: 0, value: lit(0), width: 8))
+  now l.add(codegen.Arith(dst: at, op: "+", a: at, b: lit(8)))
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: done))
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, params, enter)
+
+// SHA-256 in hardware: the hidden `hash` module's `hardwareFold`
+// (carried/hash.lsc), whose own body gives no bytes, as node, wasm32 and
+// bare metal run it. Where the program's units have runtime/bytes.lsc's
+// `lsc_sha256_blocks` (units.lsc, `askUnits`, on x86_64 and arm64 Linux
+// and arm64 macOS, where the kill switch reaches every program:
+// runtime/bytes.lsc, `switchValue`), each call of it is instead a new
+// 32-byte `Bytes`, a copy of the chaining value `state`, which the entry
+// folds the blocks into in place, its length then 32 where the entry gave
+// 1 and 0 where it gave 0 (no SHA instructions, or the kill switch). The
+// buffer holds the one reference a function's result holds
+// (lower_lists.lsc, `freshIn`); the arguments are only read, as by the
+// function.
+fn sha256FoldName() -> str:
+  "lsc-builtin::hash::hardwareFold"
+
+// The entry `hardwareFold` calls, which `askUnits` asks the bytes unit
+// for where target `target` has SHA-256 instructions to use.
+fn sha256FoldEntry() -> str:
+  "lsc_sha256_blocks"
+
+fn sha256FoldTarget(target: str) -> bool:
+  target == "x86_64-linux" or target == "arm64-linux" or target == "arm64-macos"
+
+// Whether `program` holds `hardwareFold`, so that a build for a target
+// with the instructions asks for its entry (`askUnits`).
+fn foldsInHardware(program: Program, target: str) -> bool:
+  if not sha256FoldTarget(target): return false
+  name = sha256FoldName()
+  program.funcs.any(func => func.name == name)
+
+// The code of call `id` of function `callee`, with arguments `args`,
+// where it is a call of `hardwareFold` and the entry is linked; else null.
+fn lowerSha256Fold(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  callee: int
+  args: List<int>
+) -> codegen.Operand | codegen.CodegenError | null:
+  if (l.functions.get(sha256FoldName()) ?: -1) != callee: return null
+  entry = l.exports.get(sha256FoldEntry()) ?: return null
+  // A parameter the function owned would take a reference the call gives
+  // (lower_moves.lsc): the body reads none, so none is owned.
+  for owned in l.owns.get(callee) ?: []:
+    if owned: return null
+  if args.length() != 4: return null
+  mark = l.values
+  operands = lowerOperands(mut l, f, args)!
+  state = operands.get(0) ?: return codegen.missing("the SHA-256 chaining value")
+  data = operands.get(1) ?: return codegen.missing("the SHA-256 blocks")
+  at = operands.get(2) ?: return codegen.missing("the SHA-256 blocks' offset")
+  blocks = operands.get(3) ?: return codegen.missing("the SHA-256 block count")
+  bytes = newBytes(mut l, facts, 32)
+  buffer = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: bytes, offset: 0, width: 8, signed: false))
+  out = computed(mut l, "+", buffer, lit(headerBytes()))
+  now l.add(codegen.CopyBytes(to: out, from: bytesData(mut l, state), bytes: lit(32)))
+  from = computed(mut l, "+", bytesData(mut l, data), at)
+  done = now l.value()
+  now l.add(codegen.Call(dst: done, callee: entry, args: [out, from, blocks]))
+  length = computed(mut l, "*", done, lit(32))
+  now l.add(codegen.Store(addr: bytes, offset: 8, value: length, width: 8))
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: length, width: 8))
+  settle(mut l, mark, bytes)

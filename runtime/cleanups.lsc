@@ -1,0 +1,1120 @@
+// cleanups: the cleanups `fs.removeOnExit(path)` and `p.stopOnExit()`,
+// in the `core` unit after runtime/processes.lsc, on Linux and arm64 macOS.
+// The two differ in how an abort's or a signal's run writes its line
+// (`boundedWrite`), in how the signal is raised again after the run
+// (`raiseAgain`), and in how a group kill reads a group of zombies
+// (`groupOfZombies`). On both, the cleanup thread waits on the handler's
+// pipe with the three unblocked from its start, and main keeps them
+// unblocked until that thread exists (`cleanupsInit`). So until one of
+// the three is caught, some thread takes it; one that comes while a
+// handler runs (which blocks the three on its thread), or later, may stay
+// pending where it is blocked (on macOS, on main), but by then a signal
+// is already caught and on its way through the pipe to the run that ends
+// the program.
+//
+// The runtime keeps a list and runs it newest first, each cleanup at most
+// once: when main has returned and every task has ended, after the Writers'
+// flush and main's error line (`lsc_cleanups_exit`); on an abort, after its
+// line and before its SIGKILL (`lsc.cleanup_hook`, runtime/heap.lsc); and on
+// SIGHUP, SIGINT or SIGTERM when main does not hold `signals`, before the
+// signal ends the program as it would have (`lsc_cleanups_init`). Never after
+// a SIGKILL from outside. No user code runs, and a run allocates nothing of
+// its own. With scrub-on-write on, allocations come under a print mutex: the
+// exit's failure line, written through `lsc.write_fd_held`, may be stderr's
+// first scrubbed write, which allocates the scrub's buffers
+// (runtime/scrub.lsc, `ensureBuffers`); every standard error release's pattern
+// and rendering passes (`settleStreamRound`, `redactKept`) and every cut's
+// allocate and free temporary buffers, even with no match, and a refused one
+// refuses the release; and a signal's release of the held lines (`catchMain`)
+// allocates a descriptor's owed output, 307,200 bytes, where no Stream write
+// or earlier release made it (scrub.lsc, `releasePaying`, `ensureOwed`), and
+// refuses that descriptor's release where the allocation is refused. A
+// registration allocates its record; its only I/O is the resolve of the path's
+// parent (`registrable`).
+//
+// A remove removes whatever is at the path then, as `fs.remove(path)` would
+// under the capability the program registered it with: the same narrowing
+// check and the same walk from "/" (`lsc.io.remove_now`). A stop sends
+// SIGTERM to the child, or the group it leads, only while the runtime has
+// not reaped it, so a reused pid never gets a signal; it waits up to 1,000
+// ms for the reap, then sends SIGKILL by the same rule. A failed cleanup
+// writes one line on stderr, `lsc: cleanup failed: remove <path>: <message>`
+// or `stop <pid>: ...`, and at the exit a status of 0 becomes 1. With
+// scrub-on-write on, an abort's or a signal's remove line
+// names no path, `lsc: cleanup failed: remove: <message>` (`failedLine`).
+
+@extern("lsc.io.remove_now")
+fn removeNow(out: Addr, path: Addr, cap: Addr)
+
+@extern("lsc.io.under")
+fn underPrefix(path: Addr, prefix: Addr) -> bool
+
+@extern("lsc.io.registered_path")
+fn registeredPath(input: Addr, out: Addr) -> bool
+
+@extern("lsc.cleanup_hook")
+fn cleanupHook() -> Addr
+
+// runtime/heap.lsc's: a secret read's restore of the terminal while echo
+// is off, and this thread's signal handler, for a read to compare a
+// signal's action in force with.
+@extern("lsc.terminal_hook")
+fn terminalHook() -> Addr
+
+@extern("lsc.cleanup_handler")
+fn cleanupHandler() -> Addr
+
+// runtime/heap.lsc's termination mark and the lock that the mark and a
+// secret read's quiet settings take. The termination mark is set by the
+// cleanup thread or by a secret read before releasing the signal-action
+// lock; it does not prove that the cleanup thread has received the
+// signal.
+@extern("lsc.terminal_ending")
+fn terminalEnding() -> Addr
+
+@extern("lsc.terminal_lock")
+fn terminalLock() -> Addr
+
+// The exit's line, under stderr's print mutex (runtime/streams.lsc's
+// `printLock`), through the scrub's choke point (runtime/print.lsc).
+@extern("lsc.write_fd_held")
+fn writeHeld(fd: int32, data: Addr, length: int)
+
+// The exit's cleanup line's unlock: an ordinary holder's, which ends a
+// held sequence and records a refusal at it (runtime/print.lsc,
+// `unlockFor`), not a Stream attempt's (streams.lsc, `printUnlockAttempt`).
+@extern("lsc.print_unlock")
+fn printUnlock(fd: int32)
+
+@extern("lsc.scrub_fatal_write")
+fn scrubFatalWrite(fd: int32, data: Addr, length: int, writer: Addr) -> int
+
+@extern("lsc_sys_poll")
+fn systemPoll(fds: Addr, count: uint64, timeout: int32) -> int
+
+@extern("lsc_sys_getpid")
+fn systemProcessId() -> int
+
+@extern("lsc_sys_sendto")
+@target("linux-x86_64", "linux-arm64")
+fn systemSend(fd: int32, data: Addr, length: uint64, flags: int32) -> int
+
+// The newest cleanup, then each older one through its `next`: a buffer from
+// `newCleanup`. A registration pushes with one compare-and-swap, so it takes
+// no lock, and a run walks the list from any thread.
+fn newest() -> Addr:
+  rt.global(Addr, 1, "lsc.cleanups.newest")
+
+// 1 once a run has the list: the exit's, an abort's or a signal's. Another
+// that comes later waits for that one, which ends the program.
+fn claimed() -> Addr:
+  rt.global(int32, 1, "lsc.cleanups.claimed")
+
+// 1 once the run that has the list is done.
+fn finished() -> Addr:
+  rt.global(int32, 1, "lsc.cleanups.finished")
+
+// The signal the handler took (`catchHandler`), 0 until one comes: once it
+// is set, a signal is on its way to end the program, and main's exit
+// leaves the list to it (`signalOnItsWay`).
+fn caughtSignal() -> Addr:
+  rt.global(int32, 1, "lsc.cleanups.caught")
+
+// A cleanup, 48 bytes, never freed: the list keeps the allocation's
+// reference and each `Cleanup` value one more. 0 the next, older cleanup's
+// buffer, 8 the kind (int32: 1 a remove, 2 a stop), 12 the state (int32: 0
+// armed, 1 taken by a run, 2 cancelled), 16 a remove's path (its buffer,
+// retained, and its length), 32 a remove's capability (an owned copy, null
+// for the whole file system), and 40 a stop's child (its buffer, retained:
+// the cleanup holds the child, never the process, as the reaper does).
+fn newCleanup(kind: int32) -> Addr:
+  buffer = taskMust(rt.alloc(48, rt.null()))
+  record = rt.data(buffer)
+  record.store(Addr, rt.null())
+  record.offset(8).store(int32, kind)
+  record.offset(12).store(int32, 0)
+  record.offset(16).store(Addr, rt.null())
+  record.offset(24).store(int, 0)
+  record.offset(32).store(Addr, rt.null())
+  record.offset(40).store(Addr, rt.null())
+  buffer
+
+// Whether any cleanup is armed or running, that is, not cancelled:
+// `proc.exec` refuses then (runtime/processes.lsc, `execNow`), as its
+// process never exits to run it, or would replace one midway. The exec
+// holds the registrations (`execStepBegin`) while it asks.
+fn cleanupsArmed() -> bool:
+  let buffer = newest().load(Addr, acquire)
+  while not buffer.isNull():
+    record = rt.data(buffer)
+    if record.offset(12).load(int32, acquire) != 2: return true
+    now buffer = record.load(Addr)
+  false
+
+@extern("lsc.exec_step_begin")
+fn execStepBegin()
+
+@extern("lsc.exec_step_end")
+fn execStepEnd()
+
+// The cleanup joins the list, and the `Cleanup` value takes a reference.
+fn push(buffer: Addr):
+  // One step that `proc.exec` waits for (runtime/heap.lsc), so an exec
+  // never misses a cleanup registered while it checks.
+  execStepBegin()
+  cleanupHook().store(Addr, rt.function(abortHook), release)
+  record = rt.data(buffer)
+  let old = newest().load(Addr, acquire)
+  record.store(Addr, old)
+  while not newest().compareSwap(Addr, old, buffer, release):
+    now old = newest().load(Addr, acquire)
+    record.store(Addr, old)
+  retain(buffer)
+  execStepEnd()
+
+// ---------------------------------------------------------------------
+// The check at registration: a path, made absolute against the working
+// directory, with its parent resolved (`lsc.io.registered_path`) and "."
+// and ".." taken out, lies under each narrowing's text, which is its real
+// path, pinned when the narrowing was made. A path whose parent's resolve
+// fails other than for a
+// missing name (as EACCES or a loop of links), or whose result does not
+// fit, is taken by its text alone, as before. The check at the removal is the
+// authoritative one, with links resolved.
+
+// The path components of `length` bytes at `from`, appended to the
+// absolute path of `start` bytes at `out` (4,096 bytes): an empty or "."
+// component goes, and ".." takes the one before. The new length, or -1
+// when it does not fit.
+fn components(from: Addr, length: int, out: Addr, start: int) -> int:
+  let end = start
+  let at = 0
+  while at < length:
+    if from.offset(at).load(uint8) == 47:
+      now at = at.add(1, wrap)
+      continue
+    let stop = at
+    while stop < length and from.offset(stop).load(uint8) != 47:
+      now stop = stop.add(1, wrap)
+    size = stop.sub(at, wrap)
+    dot = from.offset(at).load(uint8) == 46
+    if size == 2 and dot and from.offset(at.add(1, wrap)).load(uint8) == 46:
+      while end > 0 and out.offset(end.sub(1, wrap)).load(uint8) != 47:
+        now end = end.sub(1, wrap)
+      if end > 0: now end = end.sub(1, wrap)
+    elif size != 1 or not dot:
+      if end.add(size, wrap).add(1, wrap) >= 4096: return -1
+      out.offset(end).store(uint8, 47)
+      rt.copy(out.offset(end.add(1, wrap)), from.offset(at), size.to(uint64, wrap))
+      now end = end.add(size, wrap).add(1, wrap)
+    now at = stop
+  end
+
+// `length` bytes at `text` as an absolute, NUL-terminated path at `out`;
+// a relative one is taken from `cwd` (`cwd_length` bytes, or -1 when the
+// working directory is unknown, and then false).
+fn absolutePath(text: Addr, length: int, cwd: Addr, cwd_length: int, out: Addr) -> bool:
+  let end = 0
+  if length == 0 or text.load(uint8) != 47:
+    if cwd_length < 0: return false
+    now end = components(cwd, cwd_length, out, 0)
+    if end < 0: return false
+  now end = components(text, length, out, end)
+  if end < 0: return false
+  if end == 0:
+    out.store(uint8, 47)
+    now end = 1
+  out.offset(end).store(uint8, 0)
+  true
+
+fn hasNul(text: Addr, length: int) -> bool:
+  let at = 0
+  while at < length:
+    if text.offset(at).load(uint8) == 0: return true
+    now at = at.add(1, wrap)
+  false
+
+// Whether the path (`length` bytes at `text`, not empty) may be registered
+// under `cap`'s chain: as `fs.remove`'s check (`underEach`, runtime/io.lsc),
+// a narrowing that is not the file system's or has no text refuses it.
+// Without a working directory, a relative path passes here and meets the
+// check at the removal. The path's parent is resolved (`resolvedPath`), so
+// a path written through a link the narrowing was made through, as
+// `/tmp/x/f` under `fs.under("/tmp/x")` on macOS, lies under the pinned
+// real path, and one through a link in its middle that leads outside is
+// refused here, not at the exit.
+fn registrable(text: Addr, length: int, cap: Addr) -> bool:
+  if length >= 4096 or hasNul(text, length): return false
+  if cap.isNull(): return true
+  cwd = rt.scratch(uint64, 512)
+  let cwd_length = -1
+  if systemGetcwd(cwd, 4096) > 0:
+    now cwd_length = 0
+    while cwd.offset(cwd_length).load(uint8) != 0:
+      now cwd_length = cwd_length.add(1, wrap)
+  path = rt.scratch(uint64, 512)
+  known = resolvedPath(text, length, cwd, cwd_length, path)
+  prefix = rt.scratch(uint64, 512)
+  let at = cap
+  while not at.isNull():
+    word = at.offset(16).load(int)
+    text_length = textLength(word)
+    if at.offset(24).load(int) != -1 or text_length == 0 or text_length >= 4096: return false
+    narrowing = textData(at.offset(8).load(Addr), word)
+    if hasNul(narrowing, text_length): return false
+    if known and absolutePath(narrowing, text_length, cwd, cwd_length, prefix):
+      if not underPrefix(path, prefix): return false
+    now at = at.load(Addr)
+  true
+
+// `length` bytes at `text` as `absolutePath` makes them, at `out`, but with
+// the path's parent resolved first where a prefix of it resolves
+// (`lsc.io.registered_path`), its last name kept as written. The path is
+// first made absolute with its names as written, so a ".." after a link
+// applies to where the link leads, as the removal's own resolve takes it.
+// `@noinline`: its two path buffers stay out of `registrable`'s frame.
+@noinline
+fn resolvedPath(text: Addr, length: int, cwd: Addr, cwd_length: int, out: Addr) -> bool:
+  whole = rt.scratch(uint64, 512)
+  real = rt.scratch(uint64, 512)
+  let end = 0
+  if text.load(uint8) != 47:
+    if cwd_length <= 0: return false
+    rt.copy(whole, cwd, cwd_length.to(uint64, wrap))
+    whole.offset(cwd_length).store(uint8, 47)
+    now end = cwd_length.add(1, wrap)
+  if end.add(length, wrap) >= 4096: return absolutePath(text, length, cwd, cwd_length, out)
+  rt.copy(whole.offset(end), text, length.to(uint64, wrap))
+  whole.offset(end.add(length, wrap)).store(uint8, 0)
+  if not registeredPath(whole, real): return absolutePath(text, length, cwd, cwd_length, out)
+  let size = 0
+  while real.offset(size).load(uint8) != 0:
+    now size = size.add(1, wrap)
+  absolutePath(real, size, cwd, cwd_length, out)
+
+// ---------------------------------------------------------------------
+// Registration.
+
+// `fs.removeOnExit(path)`: an `IoResult` at `out`, the `Cleanup` (tag 0,
+// the handle at 8) or the error `fs.remove` gives for the path: "I/O
+// failed" for a NUL byte, or a narrowing's refusal (kind sandbox). `path`
+// points at a sequence, never empty (codegen refuses an empty one); `cap`
+// is an owned copy of the capability (`lsc.cap.clone`), which the cleanup
+// keeps, or which a refusal drops. The check's path buffers, 12 KiB and
+// the resolve's below them, are beyond a task segment's reserve, so it runs on the worker's system
+// stack (`workerCall`), as `p.kill()` does.
+@export("lsc_cleanup_remove")
+fn cleanupRemove(out: Addr, path: Addr, cap: Addr):
+  packet = rt.frame(uint64, 3)
+  packet.store(Addr, out)
+  packet.offset(8).store(Addr, path)
+  packet.offset(16).store(Addr, cap)
+  workerCall(rt.function(removeRegister), packet)
+
+// The packet: 0 the result, 8 the path, 16 the capability.
+fn removeRegister(packet: Addr):
+  out = packet.load(Addr)
+  path = packet.offset(8).load(Addr)
+  cap = packet.offset(16).load(Addr)
+  clear(out)
+  buffer = path.load(Addr)
+  // The record keeps the text's two words as they are (`removeEntry`
+  // decodes them).
+  length = path.offset(8).load(int)
+  if not registrable(textData(buffer, length), textLength(length), cap):
+    failure(out, not cap.isNull())
+    if not cap.isNull(): rt.release(cap.offset(-40))
+    return
+  cleanup = newCleanup(1)
+  record = rt.data(cleanup)
+  retain(buffer)
+  record.offset(16).store(Addr, buffer)
+  record.offset(24).store(int, length)
+  record.offset(32).store(Addr, cap)
+  push(cleanup)
+  out.offset(8).store(Addr, cleanup)
+
+// `p.stopOnExit()`: the `Cleanup`, a new reference.
+@export("lsc_cleanup_stop")
+fn cleanupStop(handle: Addr) -> Addr:
+  cleanup = newCleanup(2)
+  child = rt.data(handle).load(Addr)
+  retain(child)
+  rt.data(cleanup).offset(40).store(Addr, child)
+  push(cleanup)
+  cleanup
+
+// `now c.cancel()`: an armed cleanup never runs. Once it has run, or a
+// second time, nothing changes.
+@export("lsc_cleanup_cancel")
+fn cleanupCancel(cleanup: Addr):
+  rt.data(cleanup).offset(12).compareSwap(int32, 0, 2, acquireRelease)
+
+// ---------------------------------------------------------------------
+// The run.
+
+fn linePrefix() -> Addr:
+  rt.table(
+    uint8,
+    [108, 115, 99, 58, 32, 99, 108, 101, 97, 110, 117, 112, 32, 102, 97, 105, 108, 101, 100, 58, 32]
+  )
+
+fn removeWord() -> Addr:
+  rt.table(uint8, [114, 101, 109, 111, 118, 101, 32])
+
+fn stopWord() -> Addr:
+  rt.table(uint8, [115, 116, 111, 112, 32])
+
+// `length` bytes at `from` into the line at `line` (4,096 bytes), from `at`;
+// what does not fit is cut. The new length.
+fn append(line: Addr, at: int, from: Addr, length: int) -> int:
+  let count = length
+  if at.add(count, wrap) > 4094: now count = 4094.sub(at, wrap)
+  if count > 0: rt.copy(line.offset(at), from, count.to(uint64, wrap))
+  at.add(count, wrap)
+
+// "/proc/self/fd/2", with its NUL.
+fn selfStderr() -> Addr:
+  rt.table(uint8, [47, 112, 114, 111, 99, 47, 115, 101, 108, 102, 47, 102, 100, 47, 50, 0])
+
+// The line at `line`, `length` bytes, on stderr, without waiting: an
+// abort's or a signal's run must end, so a line that stderr can't take at
+// once is lost rather than waited for. stderr's open file may be blocking
+// and shared with other processes, so its flags stay as they are:
+// - a pipe or FIFO, or a pseudo-terminal (major 136 to 143), is opened
+//   again through /proc/self/fd/2, which gives an open file of this run's
+//   own to the same pipe or terminal, nonblocking (O_WRONLY, O_NONBLOCK,
+//   O_NOCTTY and O_CLOEXEC: 526593 on both), for one write. A terminal's
+//   write has SIGTTOU blocked in this thread, so a background job under
+//   `stty tostop` is not stopped by it. If the open fails, the line is lost;
+// - a socket takes one send with MSG_DONTWAIT and MSG_NOSIGNAL (16448);
+// - a regular file or a block device takes the write, which waits for no
+//   reader;
+// - any other device loses the line: opening one again may not reach the
+//   same place (/dev/tty0, /dev/ptmx), and its write may wait.
+@target("linux-x86_64", "linux-arm64")
+fn boundedWrite(line: Addr, length: int):
+  status = rt.frame(uint64, 18)
+  if systemFstat(2, status) < 0: return
+  kind = status.offset(modeAt()).load(uint32).bitAnd(61440)
+  size = length.to(uint64, wrap)
+  // S_IFREG and S_IFBLK.
+  if kind == 32768 or kind == 24576:
+    systemWrite(2, line, size)
+    return
+  // S_IFSOCK.
+  if kind == 49152:
+    systemSend(2, line, size, 16448)
+    return
+  // S_IFCHR: a pseudo-terminal's major, from st_rdev's bits 8 to 19.
+  terminal = kind == 8192
+  if terminal:
+    major = status.offset(deviceAt()).load(uint64).shiftRight(8).bitAnd(4095)
+    if major < 136 or major > 143: return
+  // S_IFIFO, or the terminal.
+  if not terminal and kind != 4096:
+    return
+  opened = systemOpenat(-100, selfStderr(), 526593, 0)
+  if opened < 0: return
+  fd = opened.to(int32, wrap)
+  // SIGTTOU (22 on both), blocked in this thread for a terminal's write.
+  mask = rt.frame(uint64, 2)
+  mask.store(uint64, 2097152)
+  if terminal: signalMaskChange(blockHow(), mask, mask.offset(8))
+  systemWrite(fd, line, size)
+  if terminal: signalMaskChange(setMaskHow(), mask.offset(8), rt.null())
+  systemClose(fd)
+
+// `struct stat`'s st_rdev: 40 on x86_64, 32 on arm64.
+@target("linux-x86_64")
+fn deviceAt() -> int:
+  40
+
+@target("linux-arm64")
+fn deviceAt() -> int:
+  32
+
+// On macOS, the same bound by other means. /dev/fd/2 there gives this
+// process's open file again, as dup(2) does, not one of its own, and
+// stderr's open file may be shared with other processes (a shell's
+// terminal), so its flags stay as they are, and:
+// - a regular file or a block device takes the write, as on Linux;
+// - anything else, a pipe, a FIFO, a socket, a terminal or another device,
+//   takes one write only when stderr's open file is already nonblocking
+//   (O_NONBLOCK, 4, by F_GETFL), and otherwise loses the line. No check
+//   beforehand bounds a blocking write there: xnu's pipe
+//   answers POLLOUT for PIPE_BUF bytes free of at least 16 KiB
+//   (MAX_PIPESIZE), and a smaller buffer that can't grow (`maxpipekva`)
+//   still makes the write sleep (sys_pipe.c); a socket's MSG_DONTWAIT
+//   only keeps the buffer's lock from waiting, and `sosendcheck` still
+//   waits for room unless the open file is nonblocking (uipc_socket.c);
+//   a terminal's write waits for its reader. A nonblocking write may take
+//   part of a long line. SIGTTOU (22) is blocked in this thread for the
+//   write, as on Linux, so a background job under `stty tostop` is not
+//   stopped by it.
+@target("macos-arm64")
+fn boundedWrite(line: Addr, length: int):
+  status = rt.frame(uint64, 18)
+  if systemFstat(2, status) < 0: return
+  kind = status.offset(modeAt()).load(uint32).bitAnd(61440)
+  size = length.to(uint64, wrap)
+  // S_IFREG and S_IFBLK.
+  if kind == 32768 or kind == 24576:
+    systemWrite(2, line, size)
+    return
+  // F_GETFL (3).
+  flags = systemFcntl(2, 3, 0)
+  if flags < 0 or flags.bitAnd(4) == 0: return
+  mask = rt.frame(uint64, 2)
+  mask.store(uint64, 2097152)
+  signalMaskChange(blockHow(), mask, mask.offset(8))
+  systemWrite(2, line, size)
+  signalMaskChange(setMaskHow(), mask.offset(8), rt.null())
+
+// One line on stderr, "lsc: cleanup failed: <word><subject>: <message>",
+// in a buffer of the caller's. An abort's or a signal's run allocates
+// nothing; at the exit, with the scrub on, the line's scrubbed write
+// allocates: stderr's buffers if it is the first (runtime/scrub.lsc,
+// `ensureBuffers`), and the release's working memory. `bounded`:
+// an abort's or a signal's run (`boundedWrite`); at the exit, the whole
+// line, as any ordinary output: under stderr's print mutex, through the
+// scrub's choke point, line buffer and registered set included.
+fn failedLine(
+  word: Addr
+  word_length: int
+  subject: Addr
+  subject_length: int
+  message: Addr
+  bounded: bool
+):
+  // With the scrub on, the exit's line goes whole, piece by piece under
+  // one lock through the held route, whose line buffer joins the pieces
+  // and scans the line at its end: a path is never cut to the 4,094-byte
+  // line before its scan, so no prefix of a registered value in it is
+  // written.
+  if not bounded and scrubOnFlag() == 1:
+    printLock(2)
+    writeHeld(2, linePrefix(), 21)
+    writeHeld(2, word, word_length)
+    writeHeld(2, subject, subject_length)
+    writeHeld(2, colonSpace(), 2)
+    writeHeld(2, rt.data(message), message.offset(32).load(int))
+    writeHeld(2, colonSpace().offset(2), 1)
+    printUnlock(2)
+    return
+  line = rt.scratch(uint64, 512)
+  let at = append(line, 0, linePrefix(), 21)
+  now at = append(line, at, word, word_length)
+  now at = append(line, at, subject, subject_length)
+  line.offset(at).store(uint8, 58)
+  line.offset(at.add(1, wrap)).store(uint8, 32)
+  // `message` is a shared error text (runtime/io.lsc, `fail`), the
+  // runtime's own at offset 0: its used length is its length.
+  now at = append(line, at.add(2, wrap), rt.data(message), message.offset(32).load(int))
+  line.offset(at).store(uint8, 10)
+  // An abort's or a signal's line takes no lock and can't wait: the
+  // scrub's fatal path, patterns only, writes it piece by piece through
+  // `boundedWrite`. With the scrub on it holds only the runtime's own
+  // text and a pid (`removeEntry`). The exit's line carries a program's
+  // path and is an ordinary write.
+  if bounded:
+    boundedLine(line, at.add(1, wrap))
+  else:
+    // `lsc_cleanups_exit` runs once every task has ended, after the
+    // scheduler, on the process's own stack.
+    printLock(2)
+    writeHeld(2, line, at.add(1, wrap))
+    printUnlock(2)
+
+// ": " and a line feed.
+fn colonSpace() -> Addr:
+  rt.table(uint8, [58, 32, 10])
+
+fn boundedLine(line: Addr, length: int):
+  scrubFatalWrite(2, line, length, rt.function(boundedPiece))
+
+// `boundedWrite` as the scrub's writer: it waits for nothing and names no
+// failure, so its code is 0. A negative length is the caller's bug, never
+// a write: refused as EINVAL before `boundedWrite` makes it a huge count,
+// as print.lsc's `writeCode` refuses it. The fatal path records nothing:
+// it takes no lock.
+fn boundedPiece(fd: int32, data: Addr, length: int) -> int:
+  if length < 0: return -22
+  boundedWrite(data, length)
+  0
+
+// A remove, as `fs.remove` makes it now. A path already gone is no
+// failure.
+fn removeEntry(record: Addr, bounded: bool) -> bool:
+  out = rt.frame(uint64, 5)
+  removeNow(out, record.offset(16), record.offset(32).load(Addr))
+  if out.load(uint64) == 0: return true
+  message = out.offset(24).load(Addr)
+  // The same text is the same buffer and the same second word: the
+  // shared "not found" text.
+  if message.word() == text(7).word() and out.offset(32).load(int) == text(7).offset(32).load(int):
+    return true
+  // With the scrub on, an abort's or a signal's line names no path: it
+  // takes no lock, so the registered set can't scan it, and the path is
+  // the program's string. It reads "lsc: cleanup failed: remove:
+  // <message>". The exit's line, scanned whole, keeps it, as does any
+  // line with the switch off.
+  if bounded and scrubOnFlag() == 1:
+    failedLine(removeWord(), 6, rt.null(), 0, message, bounded)
+    return false
+  failedLine(
+    removeWord()
+    7
+    textData(record.offset(16).load(Addr), record.offset(24).load(int))
+    textLength(record.offset(24).load(int))
+    message
+    bounded
+  )
+  false
+
+// The guard, taken within about `milliseconds`: an abort can come while
+// another thread, or this one, holds it. False when it could not be.
+fn lockWithin(milliseconds: int) -> bool:
+  let tries = 0
+  while guard().exchange(int32, 1, acquire) != 0:
+    if tries >= milliseconds: return false
+    systemPoll(rt.null(), 0, 1)
+    now tries = tries.add(1, wrap)
+  true
+
+// The terminal lock (`lsc.terminal_lock`, runtime/heap.lsc), waiting 1 ms
+// at a time, with no timeout: a secret read holds it only for its look at
+// the mark and one TCSETS (TIOCSETA), which never waits for output to
+// drain, with at most 64 retries on EINTR, and never across another wait
+// (runtime/capabilities.lsc, `readSecret`).
+fn terminalAwait():
+  while not terminalLock().compareSwap(int32, 0, 1, acquireRelease):
+    systemPoll(rt.null(), 0, 1)
+
+// Under the lock: whether the child has ended and been reaped, or, for a
+// `group:`, `session:` or `pty:` child whose Process is still held, ended
+// and kept as a zombie (runtime/processes.lsc, `reapLeader`): a stop then
+// signals neither it nor what is left of its group. One on the children
+// list is the readiness thread's to reap (`reapChildren`, under the same
+// lock). One off it, after the scheduler stopped (`releaseChildren`), is
+// reaped here. So while this is false, no wait has taken the pid, and the
+// kernel cannot have given it to another process.
+fn settled(child: Addr) -> bool:
+  if child.offset(4).load(int32) != 0: return true
+  let at = children().load(Addr)
+  while not at.isNull():
+    if at.word() == child.word(): return false
+    now at = at.offset(24).load(Addr)
+  status = rt.frame(int32, 1)
+  // WNOHANG (1).
+  pid = systemWait(child.load(int32), status, 1)
+  if pid == 0 or pid == interrupted(): return false
+  child.offset(4).store(int32, if pid < 0: -1 else: 1)
+  true
+
+// `signal` to the child, or the group it leads, unless it has been reaped:
+// 1 sent, 0 not (it had ended), or a negated error number (ETIMEDOUT, 110,
+// when the lock could not be taken).
+fn signalUnreaped(child: Addr, signal: int32) -> int:
+  if not lockWithin(1000): return -110
+  let result = 0
+  if not settled(child):
+    pid = int(child.load(int32))
+    sent = systemKill(if child.offset(36).load(int32) != 0: 0.sub(pid, wrap) else: pid, signal)
+    // ESRCH (3): a group none of whose members is left.
+    if sent == 0:
+      now result = 1
+    elif sent != -3 and not groupOfZombies(child, sent):
+      now result = sent
+  unlock(guard())
+  result
+
+// Whether a kill of a group answered as macOS does for a group whose
+// members have all exited but are not reaped yet, the leader among them
+// (a `group:`, `session:` or `pty:` leader is kept a zombie until its
+// Process is released): EPERM (1), where Linux answers 0. xnu's killpg1, with
+// `posix` set, signals no zombie and answers EPERM when it signalled no
+// one. So EPERM for a group whose leader has exited, seen with waitid's
+// WNOWAIT (`exitPeek`), which leaves it a zombie, is a group none of whose
+// members is left. A live member of another user in that group is the one
+// case this reads as none left too.
+@target("linux-x86_64", "linux-arm64")
+fn groupOfZombies(child: Addr, sent: int) -> bool:
+  false
+
+@target("macos-arm64")
+fn groupOfZombies(child: Addr, sent: int) -> bool:
+  if sent != -1 or child.offset(36).load(int32) == 0: return false
+  info = rt.frame(uint64, 16)
+  info.offset(infoPid()).store(int32, 0)
+  got = systemWaitId(child.load(int32), info, exitPeek())
+  got >= 0 and info.offset(infoPid()).load(int32) != 0
+
+// The decimal digits of `number` (not negative) into the line, from `at`.
+fn appendNumber(line: Addr, at: int, number: int) -> int:
+  digits = rt.frame(uint8, 24)
+  let rest = number
+  let count = 0
+  while count == 0 or rest > 0:
+    digits.offset(count).store(uint8, (rest % 10).add(48, wrap).to(uint8, wrap))
+    now rest = rest / 10
+    now count = count.add(1, wrap)
+  let index = 0
+  while index < count:
+    line.offset(
+      at.add(index, wrap)
+    ).store(uint8, digits.offset(count.sub(index, wrap).sub(1, wrap)).load(uint8))
+    now index = index.add(1, wrap)
+  at.add(count, wrap)
+
+// A stop: SIGTERM, up to 1,000 ms for the reap, then SIGKILL, each only to
+// a child not yet reaped.
+fn stopEntry(record: Addr, bounded: bool) -> bool:
+  child = rt.data(record.offset(40).load(Addr))
+  let sent = signalUnreaped(child, 15)
+  let waited = 0
+  while sent == 1 and waited < 100:
+    systemPoll(rt.null(), 0, 10)
+    now waited = waited.add(1, wrap)
+    if lockWithin(10):
+      if settled(child): now sent = 0
+      unlock(guard())
+  if sent == 1: now sent = signalUnreaped(child, 9)
+  if sent >= 0: return true
+  pid = rt.frame(uint8, 24)
+  length = appendNumber(pid, 0, int(child.load(int32)))
+  message = if sent == -110: timedOutText() elif sent == -1: deniedText() else: failedText()
+  failedLine(stopWord(), 5, pid, length, message, bounded)
+  false
+
+// Each armed cleanup, newest first, taken so that it runs at most once and
+// a later cancel changes nothing. Whether every one succeeded. `bounded`:
+// an abort's or a signal's run, whose lines may be lost (`failedLine`).
+fn runList(bounded: bool) -> bool:
+  let ok = true
+  let cleanup = newest().load(Addr, acquire)
+  while not cleanup.isNull():
+    record = rt.data(cleanup)
+    if record.offset(12).compareSwap(int32, 0, 1, acquireRelease):
+      done = if record.offset(8).load(int32) == 1:
+        removeEntry(record, bounded)
+      else:
+        stopEntry(record, bounded)
+      if not done: now ok = false
+    now cleanup = record.load(Addr)
+  ok
+
+// When a run that came first has the list: it ends the program, or, the
+// exit's, lets it end.
+fn awaitRun():
+  while finished().load(int32, acquire) == 0:
+    systemPoll(rt.null(), 0, 10)
+
+// main's call once every task has ended: the list runs, and a failed
+// cleanup makes a status of 0 into 1; another stays. While a signal's run
+// has the list, or a caught signal is on its way to it (`signalOnItsWay`,
+// `signalTaken`), the program waits for that signal to end it. Before,
+// main's exit could claim the list first and end the program 0, the
+// signal's end lost: a ^C that came as a program ended made it exit 0, not
+// 130, so a shell loop or a `set -e` script went on.
+@export("lsc_cleanups_exit")
+fn cleanupsExit(status: int32) -> int32:
+  if signalOnItsWay() and signalTaken(pendingWaitMs()):
+    while true:
+      systemPoll(rt.null(), 0, -1)
+  if not claimed().compareSwap(int32, 0, 1, acquireRelease):
+    while true:
+      systemPoll(rt.null(), 0, -1)
+  ok = runList(false)
+  finished().store(int32, 1, release)
+  // The cleanups' failure lines run after the root's final release
+  // (runtime/stdio-status.lsc, `lsc.stdio_exit_status`), so what the
+  // scrub still holds of them, such as a path's unfinished PEM-shaped
+  // match, goes out here, after the final shutdown writers; a refusal
+  // there makes a status of 0 into 1, its note attempted only when no
+  // stderr write failure has been recorded.
+  stdioReleaseFinal(if not ok and status == 0: int32(1) else: status)
+
+// `lsc.cleanup_hook`, set at the first registration, which runtime/heap.lsc's
+// `must` calls after an abort's line. On a task's segment, the list runs on
+// the worker's system stack (a remove's path buffers are beyond a segment's
+// reserve); elsewhere, on this stack. The program ends there, with SIGKILL as
+// `must` would: the task never runs again, so a lock it holds cannot keep the
+// program from ending.
+fn abortHook():
+  workerCall(rt.function(abortRun), rt.null())
+
+fn abortRun(argument: Addr):
+  if claimed().compareSwap(int32, 0, 1, acquireRelease):
+    runList(true)
+    finished().store(int32, 1, release)
+  else:
+    awaitRun()
+  systemKill(systemProcessId(), 9)
+
+// ---------------------------------------------------------------------
+// The signals, when main does not hold `signals`.
+
+// The pipe from the handler to the cleanup thread.
+fn catchPipe(index: int32) -> Addr:
+  if index == 0:
+    rt.global(int32, 1, "lsc.cleanups.pipe_0", -1)
+  else:
+    rt.global(int32, 1, "lsc.cleanups.pipe_1", -1)
+
+// Whether the cleanup thread is wanted yet: 0 while scrub-on-write's catch
+// waits for its first held byte (`cleanupsInitScrub`), with no thread; 1
+// once a thread is starting or started, which reads the pipe; 3 once a
+// signal came at 0, which then ends the program at its default action.
+// Only these steps: 0 to 1 (`catchStartLazy`, `cleanupsInit`) and 0 to 3
+// (`catchHandler`), each a compare-and-swap, so a held byte and a signal
+// at 0 never both win.
+fn catchState() -> Addr:
+  rt.global(int32, 1, "lsc.cleanups.catch_state")
+
+// The handler. At 0 nothing is held anywhere (the scrub starts the thread
+// before it holds a byte: runtime/scrub.lsc, `catchStart`), so the signal
+// ends the program at its default action at once, as it would with the
+// switch off: the action back to the default, and the signal sent again,
+// which stays pending on this thread until the handler returns (it blocks
+// the three while it runs), or ends the program on another thread first.
+// Otherwise the byte goes through the pipe to the thread, which may still
+// be starting: the pipe keeps it until the thread reads it.
+fn catchHandler(number: int32):
+  caughtSignal().store(int32, number, release)
+  if catchState().compareSwap(int32, 0, 3, acquireRelease):
+    standard = rt.frame(uint64, 4)
+    signalAction(number, standard, rt.null())
+    raiseAgain(number)
+    return
+  byte = rt.frame(uint8, 8)
+  byte.store(uint8, number.to(uint8, wrap))
+  systemWrite(catchPipe(1).load(int32), byte, 1)
+
+// The cleanup thread: it starts with the three unblocked (`cleanupsInit`),
+// so the handler runs here once main blocks them, and waits on the
+// handler's pipe. The first of the three to come runs the list. Then the
+// signal's default action comes back and the signal is sent again, so the
+// program ends by it, as it would have with nothing caught. It waits on
+// the pipe, not in sigsuspend, so a signal whose handler ran on main
+// during the start wakes it too. With scrub-on-write on, the release of
+// the held lines here may allocate each descriptor's owed output (the
+// header above).
+fn catchMain(argument: Addr) -> Addr:
+  // The three unblocked here whatever the thread that made this one had:
+  // a lazy start (`catchStartLazy`) runs on whichever thread holds the
+  // first byte. One that came while every thread blocked it was pending,
+  // and runs the handler here now.
+  caught = rt.frame(uint64, 4)
+  unblocked = caught.offset(maskAt())
+  addSignal(unblocked, 1)
+  addSignal(unblocked, 2)
+  addSignal(unblocked, 15)
+  signalMaskChange(unblockHow(), unblocked, rt.null())
+  byte = rt.frame(uint8, 8)
+  // struct pollfd: the fd, then POLLIN (1) as events.
+  watch = rt.frame(uint64, 1)
+  let number = int32(0)
+  while number == 0:
+    if systemRead(catchPipe(0).load(int32), byte, 1) == 1:
+      now number = int32(byte.load(uint8))
+    else:
+      watch.store(int32, catchPipe(0).load(int32))
+      watch.offset(4).store(int16, int16(1))
+      watch.offset(6).store(int16, int16(0))
+      systemPoll(watch, 1, -1)
+  // SIGTTOU (22 on both) is blocked in this thread from here through the
+  // terminal's restore and the release, as `boundedWrite` blocks it: a
+  // program in a background process group that sets the terminal's
+  // settings (TCSETS, TIOCSETA) or, under `stty tostop`, writes the
+  // terminal is not stopped there, and ends by its signal.
+  ttou = rt.frame(uint64, 2)
+  ttou.store(uint64, 2097152)
+  signalMaskChange(blockHow(), ttou, ttou.offset(8))
+  // A secret read that has the terminal's echo and canonical input off puts
+  // them back first, before the list, the release and the signal's end, as
+  // its own handler would have where no cleanup catches the signal
+  // (runtime/capabilities.lsc, `secretSignal`). Under the terminal lock, the
+  // program is marked as
+  // ending first, for good: a read that has not yet put its quiet settings
+  // on never does, and one that starts later finds the mark too. The thread
+  // always waits for the lock, with no timeout (`terminalAwait`): a read's
+  // quiet settings are on before this restore, which takes them off, or
+  // never applied. Terminal setup and restoration can retry ioctls on EINTR
+  // and have no fixed wall-clock bound; the read's critical section is one
+  // look and one TCSETS with at most 64 EINTR retries, so the wait lasts
+  // that long plus scheduling. This thread's restore retries EINTR without a
+  // bound, SIGTTOU blocked here; one that fails otherwise is tried once
+  // more, then the end goes on (capabilities.lsc, `secretRestore`).
+  terminalAwait()
+  terminalEnding().store(int32, 1, release)
+  settings = terminalHook().load(Addr, acquire)
+  if not settings.isNull(): settings.call(unit)
+  terminalLock().store(int32, 0, release)
+  if claimed().compareSwap(int32, 0, 1, acquireRelease):
+    runList(true)
+    finished().store(int32, 1, release)
+  else:
+    awaitRun()
+  // Scrub-on-write's held partial lines out before the end, within one
+  // deadline for both descriptors, for their mutexes and their room
+  // alike, each write made with O_NONBLOCK where its descriptor is not a
+  // regular file. The deadline bounds readiness and mutex waits;
+  // regular-file writes and device operations that do not honor
+  // O_NONBLOCK can still block in the kernel (runtime/stdio-status.lsc,
+  // `lsc.stdio_release_within`; streams.lsc, `stdioWriteNow`).
+  stdioReleaseWithin(1000)
+  signalMaskChange(setMaskHow(), ttou.offset(8), rt.null())
+  // Under the lock, which a `terminal:` child's start and reap take to
+  // change SIGINT's action (`terminalEnter`, `terminalLeave`), the default
+  // action comes back and the signal is sent again; a thread that has it
+  // unblocked takes it at once (this one, or main if it is still in
+  // `cleanupsInit`: `raiseAgain`), and the program ends by it. A
+  // lock not taken within a second does not hold the end back.
+  lockWithin(1000)
+  standard = rt.frame(uint64, 4)
+  signalAction(number, standard, rt.null())
+  raiseAgain(number)
+  // Never reached while the default action ends the program; SIGKILL
+  // otherwise, so that no signal's end is lost.
+  systemKill(systemProcessId(), 9)
+  rt.null()
+
+// Whether a caught signal is on its way to end the program, for main's
+// exit (`lsc_cleanups_exit`): the handler has run for one (`caughtSignal`),
+// or, on Linux, one of the three is pending at the cleanup thread's
+// handler (`pendingAtCleanup`). The word is read again after the pending
+// look, for one the kernel handed to the thread in between. Known limit:
+// one the kernel has handed over but whose handler has not yet stored the
+// word is in neither place, a few instructions on the cleanup thread; a
+// program that ends in that moment still ends 0.
+@target("linux-x86_64", "linux-arm64")
+fn signalOnItsWay() -> bool:
+  if caughtSignal().load(int32, acquire) != 0: return true
+  if pendingAtCleanup(): return true
+  caughtSignal().load(int32, acquire) != 0
+
+// On macOS only the word: xnu pends a signal sent to the process on the
+// one thread that doesn't block it, here the cleanup thread, where main's
+// sigpending can't see it (runtime/signals.lsc, `takeKernelPending`'s
+// macOS note). Known limit: one pending there and not yet handled is
+// missed, and a program that ends then still ends 0.
+@target("macos-arm64")
+fn signalOnItsWay() -> bool:
+  caughtSignal().load(int32, acquire) != 0
+
+// How long main's exit waits for the cleanup thread to take a signal that
+// was only seen pending (`signalTaken`), in milliseconds on the monotonic
+// clock. Harm the bound prevents: one of the three sent to main's own
+// thread alone (tgkill), which main blocks and the cleanup thread can
+// never take, is pending all the same, and an unbounded wait would hang
+// the program at its end where it used to exit. When hit, main's exit
+// claims the list and the program ends with main's status, as before.
+// Long enough for a loaded host's cleanup thread to wake and run its
+// handler; a 5 s delay at the end is the cost when it is hit.
+fn pendingWaitMs() -> uint64:
+  uint64(5000)
+
+// Whether the cleanup thread has taken the signal on its way: at once once
+// its handler has run (`caughtSignal`), which always ends the program (the
+// list's run and the signal again, or the default action at
+// `catchHandler`'s 0), or once another run has the list. Looked for every
+// millisecond until `milliseconds` have passed on the monotonic clock
+// (`readMillis`) since the wait began, while the signal was only seen
+// pending. False when that time has passed, or when the clock can't be
+// read, which ends the wait at once: main's exit then goes on to claim.
+fn signalTaken(milliseconds: uint64) -> bool:
+  start = rt.frame(uint64, 1)
+  at = rt.frame(uint64, 1)
+  if not readMillis(start): return false
+  while caughtSignal().load(int32, acquire) == 0 and claimed().load(int32, acquire) == 0:
+    if not readMillis(at): return false
+    if at.load(uint64).sub(start.load(uint64), wrap) >= milliseconds: return false
+    systemPoll(rt.null(), 0, 1)
+  true
+
+// Whether SIGHUP, SIGINT or SIGTERM is pending in the kernel (rt_sigpending,
+// which main, blocking them, sees for the process) while its action is the
+// cleanup thread's handler, so that thread takes it once it runs and the
+// signal ends the program. Under the signal action lock
+// (`lsc.signal_action_take`), so no `terminal:` child's start or reap
+// changes SIGINT's action between the look at the action and the answer.
+@target("linux-x86_64", "linux-arm64")
+fn pendingAtCleanup() -> bool:
+  handler = cleanupHandler().load(Addr, acquire)
+  if handler.isNull(): return false
+  pending = rt.frame(uint64, 1)
+  action = rt.frame(uint64, 4)
+  let found = false
+  signalActionTake()
+  if kernelSignalPending(pending) == 0:
+    set = pending.load(uint64)
+    // Bit n - 1 for signal n: SIGHUP (1), SIGINT (2), SIGTERM (15).
+    if set.bitAnd(1) != 0 and actionIs(1, handler, action):
+      now found = true
+    if set.bitAnd(2) != 0 and actionIs(2, handler, action): now found = true
+    if set.bitAnd(16384) != 0 and actionIs(15, handler, action): now found = true
+  signalActionGive()
+  found
+
+// Whether signal `number`'s action now is `handler`, read into `action`.
+@target("linux-x86_64", "linux-arm64")
+fn actionIs(number: int32, handler: Addr, action: Addr) -> bool:
+  signalAction(number, rt.null(), action) == 0 and action.load(Addr).same(handler)
+
+// runtime/linux.lsc's rt_sigpending.
+@extern("lsc_sys_rt_sigpending")
+@target("linux-x86_64", "linux-arm64")
+fn kernelSignalPending(set: Addr) -> int
+
+// The caught signal again, at its default action. On Linux, to the
+// process: the kernel gives it to a thread that doesn't block it, this
+// one, or main if main is still in `cleanupsInit` with them unblocked (a
+// signal of the start can be run that early); either way the default
+// action ends the process.
+@target("linux-x86_64", "linux-arm64")
+fn raiseAgain(number: int32):
+  systemKill(systemProcessId(), number)
+
+// On macOS, to this thread alone (`lsc.raise`, __pthread_kill), which
+// doesn't block it, whatever thread xnu would pick for a process's signal
+// (it may pend one on a thread that blocks it, and main may still be in
+// `cleanupsInit`); as runtime/capabilities.lsc's `takeSignal` does.
+@target("macos-arm64")
+fn raiseAgain(number: int32):
+  threadRaise(number)
+
+@extern("lsc.raise")
+@target("macos-arm64")
+fn threadRaise(number: int32) -> int
+
+// SIG_UNBLOCK.
+@target("linux-x86_64", "linux-arm64")
+fn unblockHow() -> int32:
+  1
+
+@target("macos-arm64")
+fn unblockHow() -> int32:
+  2
+
+// Whether signal `number`'s action is not SIG_IGN (1).
+fn notIgnored(number: int32) -> bool:
+  old = rt.frame(uint64, 4)
+  signalAction(number, rt.null(), old)
+  old.load(Addr).word() != 1
+
+// main's first call when the program registers a cleanup and main does not
+// hold `signals`, before any allocation or thread, as `lsc_signals_init`:
+// every thread after inherits SIGHUP, SIGINT and SIGTERM blocked, and the
+// cleanup thread, made while main still had them unblocked, takes them,
+// waiting on the handler's pipe, on a stack of its own (a task's segment
+// keeps no room for a signal's frame). One pending at the start, or that
+// comes before the thread exists, runs the handler on main, on the
+// process stack, which hands it over; one that comes between the thread's
+// start and main's block may run on either. Before the first
+// registration, a signal still ends the program by that signal, once the
+// empty list has run. A signal this process inherited ignored, as nohup's
+// SIGHUP or a background job's SIGINT, stays ignored and is not caught.
+@export("lsc_cleanups_init")
+fn cleanupsInit():
+  if catchPipe(0).load(int32) >= 0: return
+  action = rt.frame(uint64, 4)
+  if not catchInstall(action): return
+  mask = action.offset(maskAt())
+  catchState().store(int32, 1, release)
+  // The three unblocked on main for the cleanup thread's start, so the
+  // thread is made with them unblocked (a thread starts with its maker's
+  // mask), and a signal already pending at the start (one that came
+  // blocked, as from a parent that blocked it) runs the handler here now,
+  // which hands it to the thread through the pipe; once the thread exists,
+  // one may run on either until main blocks them. Then main blocks them,
+  // and every thread after inherits that; from then on the cleanup thread
+  // is the only one that doesn't block them. So until one of the three is
+  // caught, some thread takes it; one that comes while a handler runs, or
+  // after, may stay pending where it is blocked, but a signal is then
+  // already caught and the run that ends the program is on its way.
+  if signalMaskChange(unblockHow(), mask, rt.null()) != 0:
+    taskMust(rt.null())
+  catchThreadStart()
+  // SIG_BLOCK on main; the cleanup thread keeps them unblocked.
+  if signalMaskChange(blockHow(), mask, rt.null()) != 0:
+    taskMust(rt.null())
+
+// A scheduled hosted program with no cleanup init and no `signals` on main
+// calls this at its start (compiler/lsc2/units.lsc, `askUnits`). With
+// scrub-on-write on it installs the same catch of SIGHUP, SIGINT and
+// SIGTERM, its list empty, but starts no thread: the scrub starts the
+// cleanup thread before it holds its first byte (runtime/scrub.lsc,
+// `catchStart`, through `lsc.scrub_set_catch_hook`), and so does a secret
+// read before it puts its quiet settings on (runtime/capabilities.lsc,
+// `readSecret`), so a held partial line goes out within the signal's
+// deadline before the signal ends the program, and a program that only
+// prints whole lines, or holds nothing, runs on no thread of the scrub's
+// (tests/lazy_threads.rs). Until then a signal ends the program at its
+// default action (`catchHandler`, at 0), with nothing held to lose. No
+// mask changes: every thread keeps the three unblocked, so the handler may
+// run on any of them, on its signal stack (runtime/linux.lsc, "Signal
+// stacks"); once the thread exists, a signal whose handler ran elsewhere
+// may interrupt that thread's wait (EINTR) in the moments before the
+// program ends by it. Off, it returns at once, and the signals keep their
+// actions.
+@export("lsc_cleanups_init_scrub")
+fn cleanupsInitScrub():
+  if scrubOnFlag() != 1: return
+  if catchPipe(0).load(int32) >= 0: return
+  action = rt.frame(uint64, 4)
+  if not catchInstall(action): return
+  setCatchHook(rt.function(catchStartLazy))
+
+// The scrub's start of the cleanup thread, through its hook, at most once:
+// the first caller at 0 starts it; a later one, or one after a signal
+// came at 0 (3, the program ending at its default action), returns. A
+// refused start writes one line on stderr and exits 1, as at a start
+// (`catchThreadStart`), with nothing yet held.
+fn catchStartLazy():
+  if catchState().compareSwap(int32, 0, 1, acquireRelease): catchThreadStart()
+
+// The cleanup thread. A refused start writes one line on stderr and exits
+// 1.
+fn catchThreadStart():
+  thread = rt.frame(uint64, 1)
+  failure = threadCreate(thread, rt.null(), rt.function(catchMain), rt.null())
+  if failure != 0: threadStartFailed(failure)
+
+// The catch's pipe and its handler for each of the three not ignored, in
+// `action` (a `struct sigaction`, whose mask then holds them); false, with
+// nothing done, when all three are ignored.
+fn catchInstall(action: Addr) -> bool:
+  hangup = notIgnored(1)
+  interrupt = notIgnored(2)
+  terminate = notIgnored(15)
+  if not hangup and not interrupt and not terminate: return false
+  mask = action.offset(maskAt())
+  if hangup: addSignal(mask, 1)
+  if interrupt: addSignal(mask, 2)
+  if terminate: addSignal(mask, 15)
+  ends = rt.frame(int32, 2)
+  if systemPipe(ends, closeOnExec().bitOr(nonBlocking())) != 0: taskMust(rt.null())
+  let index = int32(0)
+  while index < 2:
+    fd = aboveRuntime(int(ends.offset(int(index).mul(4, wrap)).load(int32)))
+    catchPipe(index).store(int32, if fd < 0: -1 else: fd.to(int32, wrap))
+    if fd < 0 or not nonblocking(fd): taskMust(rt.null())
+    now index = index.add(1, wrap)
+  action.store(Addr, rt.function(catchHandler))
+  // SA_RESTART.
+  action.offset(flagsAt()).store(int32, restartFlag())
+  if (
+    (hangup and signalAction(1, action, rt.null()) != 0)
+    or (interrupt and signalAction(2, action, rt.null()) != 0)
+    or (terminate and signalAction(15, action, rt.null()) != 0)
+  ):
+    taskMust(rt.null())
+  // The handler, for a secret read's ^C to tell this thread's action from
+  // another (`lsc.cleanup_handler`, runtime/heap.lsc).
+  cleanupHandler().store(Addr, rt.function(catchHandler), release)
+  true
+
+// runtime/scrub.lsc's hook for `catchStartLazy`.
+@extern("lsc.scrub_set_catch_hook")
+fn setCatchHook(start: Addr)

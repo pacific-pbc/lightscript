@@ -1,0 +1,341 @@
+// A `multipart/form-data` body (RFC 7578), as a browser's form sends it
+// with `enctype="multipart/form-data"` (lsc/ui's `ui.form(multipart:
+// true)` and `ui.fileInput`): `web.readMultipart(content_type, body)`
+// gives its plain fields and its files, or a `MultipartRefused` whose
+// `.problem()` is the RFC 9457 answer.
+//
+// It reads only what a browser's form sends, and it is bounded: the body,
+// the number of parts, each part's headers and each plain field's value
+// have a limit (`MultipartLimits`). The defaults are those of the photo
+// upload form this reader was first written for: up to 4 photos of 3.75 MB
+// each and the page's own fields. An app with other needs sets its own.
+//
+// lsc/http refuses a body over the server's `RequestLimits.body_bytes`
+// (1 MB by default) with its own 413 before the app runs, so a route that
+// takes files raises that limit to at least `MultipartLimits.body_bytes`.
+
+import http
+
+// The limits a body is read under. Each harm is a request that costs the
+// server more than the form it stands for.
+pub struct MultipartLimits:
+  // The whole body, in bytes: 4 files of 3,932,160 bytes (3.75 MB) and
+  // 65,536 for the rest. The harm: a body is held in memory whole.
+  body_bytes: int = 15_794_176
+  // Parts, files and plain fields together: 4 files and 12 fields. The
+  // harm: each part costs a header parse and a search for the boundary.
+  parts: int = 16
+  // One part's header lines, in bytes. The harm: a header block is
+  // decoded as text and split into lines.
+  head_bytes: int = 4096
+  // One plain field's value, in bytes. Files have no limit of their own
+  // beyond the body's. The harm: a value is decoded as text and kept.
+  value_bytes: int = 8192
+
+// A file a form sent: the name of its form field (`field`), its file's
+// name as sent (`name`, which the uploader chose: show it escaped, and
+// don't use it as a path), the part's Content-Type ("" when it sent none;
+// the sender's claim, not a check of the bytes) and its bytes.
+pub struct MultipartFile:
+  field: str
+  name: str
+  content_type: str
+  bytes: Bytes
+
+// What a form sent: its plain fields by name, and its files in the order
+// sent. A file input left empty sends a part with an empty file name and
+// no bytes; it is skipped, so an app sees no file rather than an empty one.
+pub struct Multipart:
+  fields: Map<str, str>
+  files: List<MultipartFile>
+
+// Why a body was refused:
+// - `.media_type`: the Content-Type isn't `multipart/form-data` (415);
+// - `.too_large`: the body is over `body_bytes` (413);
+// - `.boundary`: the Content-Type names no usable boundary (400);
+// - `.cut`: the body has no first boundary, or a part with no end (400);
+// - `.parts`: more parts than `parts` (400);
+// - `.head`: a part's headers over `head_bytes`, or not UTF-8 (400);
+// - `.value`: a plain field's value over `value_bytes`, or not UTF-8 (400);
+// - `.disposition`: a part with no `form-data` Content-Disposition naming
+//   it (400);
+// - `.repeated`: a plain field sent twice (400).
+pub type MultipartReason = (
+  .media_type
+  | .too_large
+  | .boundary
+  | .cut
+  | .parts
+  | .head
+  | .value
+  | .disposition
+  | .repeated
+)
+
+// A body `readMultipart` refused: why (`reason`), in words (`message`),
+// the limit that refused it (`limit`, 0 for a reason with none), and the
+// plain field it refused (`field`: for `.value` and `.repeated`, "" for
+// the rest), which `web.decodeRoute`'s `BadRequest.field` carries.
+pub struct MultipartRefused:
+  reason: MultipartReason
+  message: str
+  limit: int = 0
+  field: str = ""
+
+  // The status that answers it: 415, 413 or 400.
+  fn status(self) -> int:
+    if self.reason == .media_type: return 415
+    if self.reason == .too_large: return 413
+    400
+
+  // The RFC 9457 problem that answers it, with its `code`:
+  // `unsupported_media_type` (415), `content_too_large` (413, with
+  // `limit`) or `malformed_multipart` (400, with `reason`, `limit` where a
+  // limit refused it, and `field` where it names one).
+  fn problem(self) -> http.Problem:
+    status = self.status()
+    if status == 415: return problem(415, "unsupported_media_type", self.message)
+    if status == 413: return contentTooLarge(self.limit)
+    bad = problem(400, "malformed_multipart", self.message)
+    let p = bad.withString("reason", multipartReasonText(self.reason))
+    if self.limit > 0: now p = p.withInt("limit", self.limit)
+    if self.field != "": now p = p.withString("field", self.field)
+    p
+
+// The reason's name in a problem's `reason` member, as `MultipartReason`
+// spells it: "boundary", "cut", "parts" and so on (the case's own name).
+pub fn multipartReasonText(reason: MultipartReason) -> str:
+  reason.text()
+
+fn refused(
+  reason: MultipartReason
+  message: str
+  limit: int = 0
+  field: str = ""
+) -> MultipartRefused:
+  MultipartRefused(reason: reason, message: message, limit: limit, field: field)
+
+// Whether `body` holds `prefix` at offset `at`, copying no more than
+// `prefix`'s length.
+fn startsAt(body: Bytes, at: int, prefix: Bytes) -> bool:
+  if at < 0: return false
+  got = body.slice(at, at.add(prefix.length(), saturate)) ?: return false
+  got == prefix
+
+// The first offset at or after `from` where `needle` (not empty) starts in
+// `hay`, or null. It searches windows of 64 KiB (and the needle's length
+// past each, so a match across two windows is found), each a short copy
+// freed before the next, so a search never copies the whole rest of `hay`
+// at once.
+fn indexFrom(hay: Bytes, needle: Bytes, from: int) -> int | null:
+  step = 65536
+  let i = from.max(0)
+  while i < hay.length():
+    stop = i.add(step, saturate).add(needle.length(), saturate).min(hay.length())
+    window = hay.slice(i, stop) ?: return null
+    if (found := window.indexOf(needle)): return i.add(found, saturate)
+    if stop >= hay.length(): return null
+    now i = i.add(step, saturate)
+  null
+
+// The boundary a `multipart/form-data` Content-Type names, quoted or not,
+// in any case, or null when the type is another or names none (RFC 7578;
+// 1 to 70 characters, RFC 2046 section 5.1.1).
+pub fn multipartBoundary(content_type: str) -> str | null:
+  pair = content_type.cut(";")
+  if pair == null: return null
+  (kind, params) = pair
+  if kind.trim().lower() != "multipart/form-data": return null
+  for param in params.split(";"):
+    if (kv := param.cut("=")):
+      (key, value) = kv
+      if key.trim().lower() == "boundary":
+        raw = value.trim()
+        quoted = raw.length() >= 2 and raw.startsWith("\"") and raw.endsWith("\"")
+        b = if quoted: raw.slice(1, raw.length() - 1) ?: "" else: raw
+        if b.length() < 1 or b.length() > 70: return null
+        return b
+  null
+
+// Whether a Content-Type is `multipart/form-data`, with or without
+// parameters.
+fn isFormData(content_type: str) -> bool:
+  semi = content_type.indexOf(";") ?: content_type.length()
+  kind = content_type.slice(0, semi) ?: ""
+  kind.trim().lower() == "multipart/form-data"
+
+// A part's Content-Disposition: its field's name, and its file's name
+// when it is a file (`filename` given, even empty).
+pub struct FormDisposition:
+  name: str
+  filename: str | null = null
+
+// `form-data; name="photo"; filename="porch.jpg"`, as a browser writes it,
+// or null. A browser sends a quote, CR or LF in a name as %22, %0D or %0A
+// (WHATWG HTML, "multipart/form-data encoding algorithm"), so a quoted
+// value ends at the next quote, and a semicolon inside one is kept.
+pub fn formDisposition(value: str) -> FormDisposition | null:
+  head = value.cut(";")
+  if head == null: return null
+  (kind, tail) = head
+  if kind.trim().lower() != "form-data": return null
+  let rest = tail
+  let name: str | null = null
+  let filename: str | null = null
+  while true:
+    now rest = rest.trimStart()
+    if rest == "": break
+    eq = rest.indexOf("=")
+    if eq == null: return null
+    at = eq
+    key = (rest.slice(0, at) ?: "").trim().lower()
+    now rest = (rest.slice(at + 1) ?: "").trimStart()
+    let got = ""
+    if rest.startsWith("\""):
+      close = rest.indexOf("\"", from: 1)
+      if close == null: return null
+      end = close
+      now got = rest.slice(1, end) ?: ""
+      now rest = rest.slice(end + 1) ?: ""
+    else:
+      stop = rest.indexOf(";") ?: rest.length()
+      now got = (rest.slice(0, stop) ?: "").trim()
+      now rest = rest.slice(stop) ?: ""
+    now rest = rest.trimStart()
+    if rest.startsWith(";"): now rest = rest.slice(1) ?: "" elif rest != "": return null
+    if key == "name": now name = got
+    if key == "filename": now filename = got
+  if (n := name): return FormDisposition(name: n, filename: filename)
+  null
+
+// One part's header lines: its Content-Disposition and its Content-Type
+// ("" when none).
+struct PartHead:
+  disposition: FormDisposition | null
+  content_type: str
+
+fn partHead(head: str) -> PartHead:
+  let disposition: FormDisposition | null = null
+  let content_type = ""
+  for line in head.split("\r\n"):
+    if (pair := line.cut(":")):
+      (key, value) = pair
+      k = key.trim().lower()
+      if k == "content-disposition" and disposition == null:
+        now disposition = formDisposition(value)
+      if k == "content-type" and content_type == "": now content_type = value.trim()
+  PartHead(disposition: disposition, content_type: content_type)
+
+// The body of a `multipart/form-data` request, read into its plain fields
+// and its files under `limits`, or why it was refused
+// (`MultipartRefused`, whose `.problem()` answers it). `content_type` is
+// the request's Content-Type header. A part is a file when its
+// Content-Disposition gives a `filename`, even an empty one, and a plain
+// field otherwise; a plain field's value must be UTF-8. Text before the
+// first boundary and after the last is ignored (RFC 2046's preamble and
+// epilogue).
+pub fn readMultipart(
+  content_type: str
+  body: Bytes
+  limits: MultipartLimits = MultipartLimits()
+) -> Multipart | MultipartRefused:
+  if not isFormData(content_type):
+    return refused(.media_type, "send the body as Content-Type: multipart/form-data")
+  boundary = multipartBoundary(content_type)
+  if boundary == null:
+    return refused(.boundary, "the Content-Type names no boundary of 1 to 70 characters")
+  if body.length() > limits.body_bytes:
+    return refused(
+      .too_large
+      f'the body is longer than ${limits.body_bytes} bytes'
+      limit: limits.body_bytes
+    )
+  b = boundary
+  opening = ("--" + b).bytes()
+  closing = ("\r\n--" + b).bytes()
+  crlf = "\r\n".bytes()
+  // The reader walks `body` by offsets (`at`): it copies each part's
+  // content once, and only short windows of the rest (a part's headers,
+  // and the stretches `indexFrom` searches), so a body is held about
+  // twice at most: itself and its parts' contents.
+  first = body.indexOf(opening)
+  if first == null: return refused(.cut, "the body has no boundary line")
+  let at = first.add(opening.length(), saturate)
+  mut fields = Map<str, str>()
+  mut files: List<MultipartFile> = []
+  let parts = 0
+  while true:
+    if startsAt(body, at, "--".bytes()): break
+    if not startsAt(body, at, crlf): return refused(.cut, "a boundary line doesn't end with CRLF")
+    now parts = parts.add(1, saturate)
+    if parts > limits.parts:
+      return refused(.parts, f'the body has more than ${limits.parts} parts', limit: limits.parts)
+    now at = at.add(2, saturate)
+    // A part's headers end at its first blank line, looked for only in the
+    // first head_bytes + 4 bytes, and never past the part's own closing
+    // delimiter: a delimiter ends the part (RFC 2046 §5.1.1), so a header
+    // block can't run into the next part.
+    if startsAt(body, at, crlf):
+      return refused(.disposition, f'part ${parts} has no headers')
+    reach = limits.head_bytes.add(4, saturate)
+    left = body.length().sub(at, saturate)
+    full = left >= reach
+    window = body.slice(at, at.add(reach.min(left), saturate)) ?: Bytes()
+    head_end = window.indexOf("\r\n\r\n".bytes())
+    if head_end == null:
+      if full:
+        return refused(
+          .head
+          f'part ${parts} has more than ${limits.head_bytes} bytes of headers'
+          limit: limits.head_bytes
+        )
+      return refused(.cut, f'part ${parts} has no end to its headers')
+    head_at = head_end
+    // A delimiter that starts before the content does (the blank line's
+    // second CRLF included) ends the part inside its headers.
+    content_at = head_at.add(4, saturate)
+    early_end = at.add(content_at.add(closing.length(), saturate), saturate)
+    early = (body.slice(at, early_end.min(body.length())) ?: Bytes()).indexOf(closing)
+    if (e := early):
+      if e < content_at: return refused(.cut, f'part ${parts} has a boundary inside its headers')
+    head = (window.slice(0, head_at) ?: Bytes()).text()
+    if head is Utf8Error: return refused(.head, f'part ${parts} has headers that are not UTF-8')
+    start = at.add(content_at, saturate)
+    end = indexFrom(body, closing, start)
+    if end == null: return refused(.cut, f'part ${parts} has no boundary after it')
+    end_at = end
+    now at = end_at.add(closing.length(), saturate)
+    read = partHead(head)
+    found = read.disposition
+    if found == null:
+      return refused(
+        .disposition
+        f'part ${parts} has no form-data Content-Disposition with a name'
+      )
+    part = found
+    size = end_at.sub(start, saturate)
+    if (filename := part.filename):
+      if filename == "" and size == 0: continue
+      now files.push(
+        MultipartFile(
+          field: part.name
+          name: filename
+          content_type: read.content_type
+          bytes: body.slice(start, end_at) ?: Bytes()
+        )
+      )
+    else:
+      if size > limits.value_bytes:
+        return refused(
+          .value
+          f'the field "${part.name}" is longer than ${limits.value_bytes} bytes'
+          limit: limits.value_bytes
+          field: part.name
+        )
+      if fields.has(part.name):
+        return refused(.repeated, f'the field "${part.name}" is sent twice', field: part.name)
+      value = (body.slice(start, end_at) ?: Bytes()).text()
+      if value is Utf8Error:
+        return refused(.value, f'the field "${part.name}" is not UTF-8', field: part.name)
+      now fields[part.name] = value
+  Multipart(fields: fields, files: files)

@@ -1,0 +1,1335 @@
+// Block calls on lsc2's native target: inline.lsc made
+// each block call an `inlined` node, its region, and each call
+// of the block parameter in that region an `inlined-block`
+// node, which holds a copy of the caller's block.
+//
+// In a region, `return` and `!` leave the region, with the callee's
+// result, as they would leave the callee, and its capabilities are the
+// ones the call passed (`Typed.capability_passes` of the call, by the
+// callee's list). The caller's loops are out of its reach. In the block,
+// all of that is the caller's again: its `return` and `!` leave the
+// function, or the region, that wrote it, and its `break` and `continue`
+// reach the caller's loop, releasing the region's bindings on the way
+// out, since the region's places lie inside that loop's
+// (lower_frees.lsc, `leaveLoop`). A stop's exit (lower_cancel.lsc,
+// `stopExit`) is the function's in either, except in a block that its
+// region's calls share (`SharedBlock`), where a stop goes first to the
+// call that ran the block, whose own exit is the function's.
+//
+// The view is `Lowering.region`: the region whose code is being walked,
+// or 0 for the function's own. `Lowering.regions` keeps, for each open
+// region, what its exits need and the view of the code around it, which
+// each of its blocks takes while it runs.
+
+import codegen
+
+// An open region.
+struct RegionView:
+  // Its result's type, and the value that holds its result, an
+  // aggregate's address, or -1 for `unit` and `never`.
+  ty: int
+  result: int
+  // The label after the region, where each exit goes.
+  exit: int
+  // How many bindings, pins and task scopes were open as the region
+  // began: an exit releases and joins those from here on.
+  held: int
+  pins: int
+  scopes: int
+  // The permit marks of the loop passes open as the region began, by
+  // their loops' end labels (`Lowering.permit_passes`): an exit gives back
+  // only what the passes it leaves took (`permitsLeaveRegion`).
+  passes: Map<int, int>
+  // The view of the code around it: its region, its capabilities' values
+  // and its loops' frame, which the region's blocks run in.
+  outer: int
+  caps: List<codegen.Operand> | null
+  frame: Frame
+  // A `for` loop over a generator's call that runs the generator in place
+  // (inline.lsc, `fuse`): its blocks are the loop's body (`fusedFrame`).
+  fused: bool
+
+// No region: the function's own code.
+fn noRegion() -> int:
+  0
+
+fn setRegion(mut l: Lowering, region: int, view: RegionView):
+  mut regions = l.regions
+  now l.regions = Map<int, RegionView>()
+  now regions[region] = view
+  now l.regions = regions
+
+fn endRegion(mut l: Lowering, region: int):
+  mut regions = l.regions
+  now l.regions = Map<int, RegionView>()
+  now regions.remove(region)
+  now l.regions = regions
+
+// The region in view, or null in the function's own code.
+fn regionInView(l: Lowering) -> RegionView | null:
+  if l.region == noRegion(): return null
+  l.regions.get(l.region)
+
+// The values of the capabilities of the region of `inlined` node `id`: for
+// each capability its callee holds, in its order, the value the call
+// passes for a runtime capability, or null,
+// as `heldCapabilities` gives a function's.
+fn regionCapabilities(
+  mut l: Lowering
+  facts: TypeFacts
+  id: int
+) -> List<codegen.Operand> | codegen.CodegenError:
+  passed = passedCapabilities(mut l, facts, id)!
+  mut caps: List<codegen.Operand> = []
+  let p = 0
+  for cap in facts.region_caps.get(id) ?: []:
+    // The callee's mask, which the call passes last (lower_optional.lsc).
+    if cap == maskName():
+      mask = passed.get(passed.length().sub(1, saturate))
+      now caps.push(mask ?: return codegen.missing("the mask of a block call's region"))
+      continue
+    if runtimeCapability(cap, l.env_values):
+      now caps.push(passed.get(p) ?: lit(0))
+      now p = p.add(1, saturate)
+    else:
+      now caps.push(lit(0))
+  // The call passes one value for each of the callee's runtime
+  // capabilities, and its mask: any other count would hand one
+  // capability's value to another, as an `fs.read.under` read as whole,
+  // so it is refused, as `lowerTypedCall` refuses a plain call's.
+  masked = (facts.region_caps.get(id) ?: []).contains(maskName())
+  takes = p.add(if masked: 1 else: 0, saturate)
+  if passed.length() != takes:
+    return codegen.CodegenError(
+      message: f'internal error: a block call passes ${passed.length()} capability values where its callee takes ${takes}'
+    )
+  caps
+
+// The statements of a block, `stmts`, from `from` to `to`, with frame
+// `f`, as lower.lsc's `block` walks them: each statement's value that no
+// code reads is released, but the last's, which it gives, with that
+// statement.
+struct Walked:
+  value: codegen.Operand
+  last: int
+
+fn walkStatements(
+  mut l: Lowering
+  f: Frame
+  stmts: List<int>
+  from: int
+  to: int
+  mark: int
+) -> Walked | codegen.CodegenError:
+  let value = nothing()
+  let last = -1
+  let i = from
+  while i < to:
+    stmt = stmts.get(i) ?: break
+    now l.stmt = stmt
+    now value = lowerNode(mut l, f, stmt)!
+    now last = stmt
+    now i = i.add(1, saturate)
+    if i < to:
+      discardTask(mut l, stmt, value)
+      discardFresh(mut l, stmt, value)
+      now l.release(mark)
+  Walked(value: value, last: last)
+
+// A block call's region, `inlined` node `id`: the statements that bind
+// the callee's parameters to the call's arguments run first, in the
+// caller's view, so an argument's capabilities, `!` and loops are the
+// caller's; then the callee's body, in the region's view, with its last
+// statement's value as the region's result.
+// The result has references of its own, as a
+// call's does (lower_lists.lsc, `isFresh`).
+fn lowerInlined(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  ret = facts.types.get(id) ?: tyUnit()
+  caps = regionCapabilities(mut l, facts, id)!
+  saved_stmt = l.stmt
+  held = l.held.length()
+  pins = l.pins.length()
+  scopes = l.task_scopes.length()
+  unit = ret == tyUnit() or kindOf(facts, ret) == "never"
+  let result = -1
+  if not unit and isAggregate(facts, ret):
+    now result = areaFor(mut l, facts, ret)
+  elif not unit:
+    now result = now l.value()
+  stmts = (l.nodes.get(node.kids.get(0) ?: -1) ?: noNode()).kids
+  bound = facts.inline_args.get(id) ?: 0
+  // Its values sit below `mark`, so no statement's release frees them.
+  planShared(mut l, facts, node.value, stmts.slice(bound, stmts.length()) ?: [], isFused(node))
+  mark = l.values
+  // The arguments, in the caller's view.
+  _ = walkStatements(mut l, f, stmts, 0, bound, mark)!
+  now l.release(mark)
+  exit = now l.fresh()
+  view = RegionView(
+    ty: ret
+    result: result
+    exit: exit
+    held: held
+    pins: pins
+    scopes: scopes
+    passes: l.permit_passes
+    outer: l.region
+    caps: l.caps
+    frame: f
+    fused: isFused(node)
+  )
+  setRegion(mut l, node.value, view)
+  now l.region = node.value
+  now l.caps = caps
+  // The callee's body, whose loops are its own.
+  inner = Frame(
+    top: -1
+    end: -1
+    held: l.held.length()
+    pins: l.pins.length()
+    task_scopes: l.task_scopes.length()
+    facts: l.facts
+  )
+  walked = walkStatements(mut l, inner, stmts, bound, stmts.length(), mark)!
+  // A last statement that leaves, as `return` does through `returnValue`,
+  // has made its exit already.
+  last_kind = (l.nodes.get(walked.last) ?: noNode()).kind
+  left = ["return", "break", "continue"].contains(last_kind)
+  if unit:
+    discardTask(mut l, walked.last, walked.value)
+    discardFresh(mut l, walked.last, walked.value)
+    if not left: regionExit(mut l, facts, view, nothing(), tyNever(), -1, -1, false)!
+  elif not left:
+    from = typeOfNode(facts, l.nodes, walked.last) ?: ret
+    regionExit(mut l, facts, view, walked.value, from, walked.last, -1, false)!
+  // Every path above has left by a jump: a shared block's one copy goes
+  // here, where only its calls' jumps reach it.
+  sharedBody(mut l, facts, node.value, view)!
+  now l.add(codegen.Place(label: exit))
+  endRegion(mut l, node.value)
+  now l.region = view.outer
+  now l.caps = view.caps
+  now l.held = l.held.slice(0, held) ?: []
+  now l.pins = l.pins.slice(0, pins) ?: []
+  now l.stmt = saved_stmt
+  if unit:
+    now l.release(mark)
+    return nothing()
+  now l.release(result.add(1, saturate))
+  result
+
+// The end of the region `view` with `value`, of type `from` (`never` for
+// none), the value of node `value_id`: the result takes it, with
+// references of its own unless it moves (lower_lists.lsc, `movesOut`);
+// then the region's bindings and pins are released, as a return releases
+// the function's (`returnValue`), and the code goes on after the region.
+// A failure (`!`, which `bubble` marks) first asks the tasks of the
+// region's `tasks.all:` blocks to
+// stop, and adds the `!`'s place to
+// the error's trace (`returnValueOf`).
+fn regionExit(
+  mut l: Lowering
+  facts: TypeFacts
+  view: RegionView
+  value: codegen.Operand
+  from: int
+  value_id: int
+  bubble: int
+  failure: bool
+) -> null | codegen.CodegenError:
+  if failure: stopFailedGroupsFrom(mut l, view.scopes)
+  joinTasks(mut l, view.scopes)
+  permitsLeaveRegion(mut l, view)
+  ret = view.ty
+  if view.result >= 0 and kindOf(facts, from) != "never":
+    moves = movesOut(l, facts, value_id)
+    if not isAggregate(facts, ret):
+      mark = l.values
+      converted = coerce(mut l, facts, value, from, ret)!
+      now l.add(codegen.Copy(dst: view.result, src: converted))
+      now l.release(mark)
+      if selfCounted(facts, ret) and not moves: countSelf(mut l, facts, view.result, ret, 1)
+    elif bubble >= 0 and boxesError(facts, from, ret):
+      own = tracedCopy(mut l, facts, bubble, value, from, not moves)!
+      storeInto(mut l, facts, view.result, 0, ret, own, from)!
+      if not moves:
+        countRefs(mut l, facts, view.result, ret, 1)
+        // A box that `coerce` made has its one reference already, as in
+        // `returnValueOf` (lower_families.lsc).
+        releaseBoxes(mut l, facts, view.result, own, from, ret)
+      countRefs(mut l, facts, own, from, -1)
+    else:
+      storeInto(mut l, facts, view.result, 0, ret, value, from)!
+      // As `returnValue` (lower_families.lsc, `keepConverted`).
+      keepConverted(mut l, facts, moves, view.result, 0, ret, value, from)
+      traceBubble(mut l, facts, bubble, view.result, ret)!
+  releaseRegion(mut l, facts, view, value_id)
+  now l.add(codegen.Jump(label: view.exit))
+  null
+
+// S2-18: as an exit leaves region `view`, after its tasks are joined, the
+// permits that the passes of the region's own loops took go back, from
+// the outermost of those passes' marks, which covers the inner
+// ones. A pass opens its mark after the marks of the passes
+// around it (`permitPass`), so the outermost is the lowest value.
+// The passes of the loops around the region keep theirs, and a
+// permit taken in the region outside its loops stays the caller's
+// call's, as in lsc. A region's own end has left its loops.
+fn permitsLeaveRegion(mut l: Lowering, view: RegionView):
+  let outermost = -1
+  for end, mark in l.permit_passes:
+    if view.passes.has(end): continue
+    if outermost < 0 or mark < outermost: now outermost = mark
+  if outermost >= 0: permitsTo(mut l, outermost)
+
+// As region `view` ends with node `value_id`'s value: the releases of the
+// bindings it holds, but the one whose references the result took, and
+// of the copies that operands pinned in it (lower_frees.lsc,
+// `releaseAll`). `l.held` and `l.pins` keep them, for the code after the
+// jump.
+// A generator's `l.held` holds only its loops' copies (`holdLoop`), which
+// an exit releases too, as `leaveLoop` does.
+fn releaseRegion(mut l: Lowering, facts: TypeFacts, view: RegionView, value_id: int):
+  if not l.frees: return
+  moved = movedSlot(l, facts, value_id)
+  let i = l.held.length()
+  while i > view.held:
+    now i = i.sub(1, saturate)
+    h = l.held.get(i) ?: break
+    if h.slot != moved: releaseHeld(mut l, facts, h)
+  let j = l.pins.length()
+  while j > view.pins:
+    now j = j.sub(1, saturate)
+    p = l.pins.get(j) ?: break
+    releasePin(mut l, facts, p)
+
+// A call of a block parameter in its region, `inlined-block` node `id`:
+// its arguments, in the callee's view, bind the block's parameters, in
+// the caller's view, where the block's body runs, with the frame of the
+// caller's loops. Each parameter holds references of its own,
+// released as the block ends, so the block's value takes its
+// own (`ownedBlockValue`). When the region's calls share one
+// copy of a big block (`SharedBlock`), the call binds the
+// parameters and jumps to it instead (`sharedCall`).
+fn lowerInlinedBlock(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  view = l.regions.get(node.value) ?: return codegen.missing("the region of a block")
+  if shared := l.shared.get(node.value):
+    if shared.func == l.func: return sharedCall(mut l, f, facts, node, view, shared)
+  target = typeOfNode(facts, l.nodes, id) ?: tyUnit()
+  count = node.kids.length().sub(1, saturate)
+  body = node.kids.get(count) ?: -1
+  args = node.kids.slice(0, count) ?: []
+  types = facts.block_params.get(id) ?: []
+  params = l.paths.get(id) ?: []
+  values = lowerOperands(mut l, f, args)!
+  saved_region = l.region
+  saved_caps = l.caps
+  saved_stmt = l.stmt
+  now l.region = view.outer
+  now l.caps = view.caps
+  held = l.held.length()
+  first = l.slotOf(id)
+  let i = 0
+  for name in params:
+    value = values.get(i) ?: break
+    arg = args.get(i) ?: -1
+    declared = types.get(i) ?: return codegen.missing(f'the type of the block parameter `${name}`')
+    ty = declared.ty
+    slot = first.add(i, saturate)
+    now i = i.add(1, saturate)
+    from = typeOfNode(facts, l.nodes, arg) ?: ty
+    mark = l.values
+    converted = coerce(mut l, facts, value, from, ty)!
+    fresh = isFresh(l, arg)
+    if isAggregate(facts, ty) and coercionBoxes(facts, from, ty):
+      // An error member boxed as its family: the copy takes no references,
+      // and the slot keeps them as a place keeps a boxed value
+      // (lower_families.lsc, `keepConverted`).
+      bindValue(mut l, facts, slot, converted, ty, true)!
+      keepConverted(mut l, facts, fresh, slot, 0, ty, value, from)
+    else:
+      bindValue(mut l, facts, slot, converted, ty, fresh)!
+    if not fresh and selfCounted(facts, ty): countSelf(mut l, facts, slot, ty, 1)
+    now l.release(mark)
+    if frees(l) and holdsBuffer(facts, ty):
+      mut kept = l.held
+      now l.held = []
+      now kept.push(HeldSlot(slot: slot, ty: ty))
+      now l.held = kept
+  now l.stmt = -1
+  // The frame of the loops around the region, with the checker's types as
+  // `l.facts` holds them here (lower.lsc, `Frame`). In a fused loop the
+  // block is the loop's body (`fusedFrame`).
+  let next = -1
+  let leave = -1
+  let frame = withFacts(l, view.frame)
+  // A fused loop's pass gives back the permits its body took, as a
+  // loop's own pass does (`loopBody`, lower_select.lsc `permitPass`): the
+  // mark is keyed by `leave`, so the body's `break` and `continue` give
+  // them back too (`permitsLeavePass`).
+  let pass_mark = -1
+  if view.fused:
+    now next = now l.fresh()
+    now leave = now l.fresh()
+    now frame = fusedFrame(l, next, leave, held)
+    now pass_mark = permitPass(mut l, frame, body)
+  value = lowerNode(mut l, frame, body)!
+  let result = nothing()
+  if target == tyUnit() or kindOf(facts, target) == "never":
+    discardTask(mut l, body, value)
+    discardFresh(mut l, body, value)
+  else:
+    fitted = fitTo(mut l, value, body, id)!
+    now result = ownedBlockValue(mut l, facts, id, body, fitted, value)
+  if view.fused: permitPassOver(mut l, frame, pass_mark)
+  let j = l.held.length()
+  while j > held:
+    now j = j.sub(1, saturate)
+    h = l.held.get(j) ?: break
+    releaseHeld(mut l, facts, h)
+  now l.held = l.held.slice(0, held) ?: []
+  // A fused loop's `break` came here having released the body's places:
+  // it leaves the region as the generator's end would, releasing the
+  // generator's places that this `yield` holds (`regionExit`). A
+  // `continue` goes on after it, as the body's own end does.
+  // A body with no `break` of its own needs no pad, and each item then
+  // goes on with no jump over it (`breaksOut`).
+  if view.fused:
+    if breaksOut(l.nodes, body):
+      now l.add(codegen.Jump(label: next))
+      now l.add(codegen.Place(label: leave))
+      regionExit(mut l, facts, view, nothing(), tyNever(), -1, -1, false)!
+    now l.add(codegen.Place(label: next))
+  now l.region = saved_region
+  now l.caps = saved_caps
+  now l.stmt = saved_stmt
+  result
+
+// A big block that the calls of its block parameter in one region share
+// (Nov 14): inline.lsc copies the caller's block into each
+// call, so `fleet.runLocalReserve(start): step => <70 lines>`, whose
+// callee calls its block parameter (`effect`) at 35 places, made
+// a large program's `reserveLocal` 1.86 MB, past arm64's 1 MiB branch reach. A shared block's code is
+// lowered once, at the region's end (`sharedBody`), from the first call's
+// copy. Each call (`sharedCall`) binds the block's parameters into that
+// copy's slots, sets `index` to its own number and jumps to `entry`; the
+// block puts its value in `result`, and `done` jumps back to the call
+// whose number `index` holds. The block's temporaries are numbered from
+// `depth`, the most values any call holds as it jumps, so none of them is
+// a value that a call needs after the block.
+//
+// The block may wait, but `barsSharing` keeps out what would make its
+// code differ from call to call or leave it by another way than `done`:
+// `return`, `!` and `yield`, which go to the caller's exits; `break` and
+// `continue`, even of a loop inside the block, since `barsSharing` does
+// not tell the two apart; and every node that opens code or a scope of its own,
+// a closure, task, `tasks` block, `within`, `select` or `cpu` block
+// (`cpu.noYield:` and `cpu.cold:`). Nor does a callee with a `cpu` block
+// share (`planShared`), since a call inside its `cpu.noYield:` runs
+// without safe points and one outside with them. When a stop can leave
+// the block (`stops`), a stop during a wait in it (lower_cancel.lsc,
+// `stopExit`) releases what the block's own code holds, sets `stopped`
+// and goes to `done`, and the call then takes its own stop exit; when
+// none can, the calls test nothing. A small block stays copied, as a hot
+// loop's is: only a block of at least `sharedBlockNodes()` nodes is
+// shared.
+struct SharedBlock:
+  func: int
+  first: int
+  body: int
+  entry: int
+  done: int
+  index: int
+  result: int
+  stopped: int
+  returns: List<int>
+  depth: int
+  // The bodies of the other calls' copies, which no code lowers.
+  copies: List<int>
+  // Whether a stop can leave the block (`blockMayStop`): only then does
+  // each call test `stopped` and hold a stop exit of its own.
+  stops: bool
+  // `Lowering.no_yield` where the region opened, which every call shares
+  // (`planShared` refuses a callee with a `cpu` block of its own).
+  no_yield: int
+
+// While a shared block's code is walked: where a stop in it goes, and
+// whether one went there that `stops` did not foresee, which fails the
+// build rather than lose the stop (`sharedBody`).
+struct SharingBody:
+  stopped: int
+  done: int
+  stops: bool
+  missed: bool
+
+// The fewest nodes a block shares in (`SharedBlock`): a block of 60 is
+// about six lines of code, whose copy costs more than a call's jump and
+// dispatch.
+fn sharedBlockNodes() -> int:
+  60
+
+fn setShared(mut l: Lowering, region: int, shared: SharedBlock):
+  mut all = l.shared
+  now l.shared = Map<int, SharedBlock>()
+  now all[region] = shared
+  now l.shared = all
+
+fn endShared(mut l: Lowering, region: int):
+  mut all = l.shared
+  now l.shared = Map<int, SharedBlock>()
+  now all.remove(region)
+  now l.shared = all
+
+// Whether the code under node `id` holds what a shared block may not
+// (`SharedBlock`).
+fn barsSharing(nodes: List<Node>, id: int) -> bool:
+  mut todo: List<int> = [id]
+  while todo.length() > 0:
+    at = (now todo.pop()) ?: break
+    n = nodes.get(at) ?: continue
+    k = n.kind
+    exits = k == "return" or k == "break" or k == "continue" or k == "yield"
+    fails = k == "bubble" or k == "then-bubble"
+    tasks = k == "task" or k == "tasks" or k == "cpu" or k == "select" or k == "closure"
+    if exits or fails or tasks: return true
+    if k == "call" and n.text == "$within": return true
+    for kid in n.kids:
+      now todo.push(kid)
+  false
+
+// The other calls' copies of a shared block, `copies`, run as the one
+// copy that `sharedBody` lowered, which passed their capabilities and
+// masks, so each of their nodes that passes a capability or an optional
+// capability's mask (lower_optional.lsc) counts as passed (lower_io.lsc,
+// `unpassedCapability`), as a block function's own body's do. Only a
+// program whose functions carry their capabilities' values
+// (`Lowering.carried`: one that narrows a capability, takes a port or
+// lists one as optional, `narrowsIn`) checks them; elsewhere this records
+// nothing.
+fn copiesPassed(mut l: Lowering, facts: TypeFacts, copies: List<int>):
+  if copies.length() == 0 or not l.carried: return
+  mut passed = l.passed
+  now l.passed = Map<int, bool>()
+  mut todo = copies
+  while todo.length() > 0:
+    at = (now todo.pop()) ?: break
+    // A call that passes a capability, or a mask (lower_optional.lsc):
+    // `unpassedCapability` checks both.
+    passes = (facts.capability_passes.get(at) ?: []).length() > 0
+    if passes or facts.capability_masks.has(at): now passed[at] = true
+    n = l.nodes.get(at) ?: continue
+    for kid in n.kids:
+      now todo.push(kid)
+  now l.passed = passed
+
+// Whether the code under any of `ids` has a node of kind `kind`.
+fn hasKind(nodes: List<Node>, ids: List<int>, kind: str) -> bool:
+  mut todo = ids
+  while todo.length() > 0:
+    at = (now todo.pop()) ?: break
+    n = nodes.get(at) ?: continue
+    if n.kind == kind: return true
+    for kid in n.kids:
+      now todo.push(kid)
+  false
+
+// Whether a stop can leave the code under node `id` when the function
+// checks for stops (`Lowering.unwind`): whether a node under it gets a
+// stop check, by the tests that place one. A plain wait, `<=` or
+// `await`; a call, or a method call, whose resolved callee can wait, an
+// interface method call whose method can, or a sequence's `next` or
+// `collect` whose resume can (each `mayUnwind`'s, as `unwindAfter` asks
+// it); a wait-bind, a grouped wait among them, which checks after each
+// element (lower_tasks.lsc, `waitBindCheck`); and a `for` loop over a
+// sequence, or a type with a `next` method, whose resume can wait
+// (`mayUnwindResume`). A `for` over a list, map or range checks nothing,
+// nor does a method that cannot wait on a type whose `next` can: unlike
+// `mayStop` (lower_moves.lsc), which takes every method of such a type,
+// this one asks what the call lowers to, as a stop exit at a call that
+// tests nothing would refuse a `mut` parameter's field taken out around
+// it (stop_takes.lsc, `refuseTakenOut`). For that reason this does not
+// ask `waitsItself`, the wait facts' test: a `.then` that passes
+// `barsSharing` (its callback no closure literal) places no check here
+// (`lowerThen`; its callback runs as its own code). A `select`, task or
+// `tasks` block never comes here: each bars sharing (`barsSharing`), and
+// `h.cancel()` is under a `<=` or `await` (`mayUnwind`'s) or a
+// wait-bind. `mayUnwind` reads a `?.` call's receiver
+// as its type with null, which is no interface or sequence, so a `?.`
+// call is read here with its receiver without null
+// (`methodReceiverType`), as `lowerOptionalCall` narrows it before the
+// call checks as a method call does. A stop this did not foresee fails
+// the build (`sharedBody`) rather than being lost.
+fn blockMayStop(l: Lowering, facts: TypeFacts, id: int) -> bool:
+  if not l.unwind: return false
+  mut todo: List<int> = [id]
+  while todo.length() > 0:
+    at = (now todo.pop()) ?: break
+    n = l.nodes.get(at) ?: continue
+    if n.kind == "wait-bind" or mayUnwind(l, facts, at, n): return true
+    if n.kind == "for" or n.kind == "collection-for":
+      if mayUnwindResume(l, facts, n): return true
+    if n.kind == "optional-method-call" and not l.checked.callees.has(at):
+      if readsWait(l, nodeCallReads(facts, n)): return true
+      if givesItems(l, facts, at) and mayUnwindResume(l, facts, n): return true
+    for kid in n.kids:
+      now todo.push(kid)
+  false
+
+// Whether the code under node `id` has at least `least` nodes.
+fn hasNodes(nodes: List<Node>, id: int, least: int) -> bool:
+  let seen = 0
+  mut todo: List<int> = [id]
+  while todo.length() > 0:
+    at = (now todo.pop()) ?: break
+    n = nodes.get(at) ?: continue
+    now seen = seen.add(1, saturate)
+    if seen >= least: return true
+    for kid in n.kids:
+      now todo.push(kid)
+  false
+
+// The `inlined-block` nodes of region `region` under `stmts`, the calls
+// of its block parameter, in the order of the code. A closure's code is
+// a function of its own, so the walk leaves it out.
+fn regionCalls(nodes: List<Node>, stmts: List<int>, region: int) -> List<int>:
+  mut found: List<int> = []
+  mut todo: List<int> = []
+  let i = stmts.length()
+  while i > 0:
+    now i = i.sub(1, saturate)
+    now todo.push(stmts.get(i) ?: -1)
+  while todo.length() > 0:
+    at = (now todo.pop()) ?: break
+    n = nodes.get(at) ?: continue
+    if n.kind == "closure": continue
+    // A call's arguments may call the block too, as `step(step(x))`.
+    if n.kind == "inlined-block" and n.value == region:
+      now found.push(at)
+    let j = n.kids.length()
+    while j > 0:
+      now j = j.sub(1, saturate)
+      now todo.push(n.kids.get(j) ?: -1)
+  found
+
+// Region `region`'s plan to share its block, whose callee's body
+// statements are `stmts` (`SharedBlock`): at least two calls of one
+// type, a block big enough and none of what bars sharing. A fused loop's
+// block is its body, and a generator's frame is no function's own, so
+// neither shares.
+fn planShared(mut l: Lowering, facts: TypeFacts, region: int, stmts: List<int>, fused: bool):
+  if fused or l.gen is GenState: return
+  // A call inside the callee's own `cpu.noYield:` would share code that
+  // other calls run with safe points.
+  if hasKind(l.nodes, stmts, "cpu"):
+    return
+  calls = regionCalls(l.nodes, stmts, region)
+  if calls.length() < 2: return
+  first = calls.get(0) ?: return
+  first_node = l.nodes.get(first) ?: return
+  body = first_node.kids.get(first_node.kids.length().sub(1, saturate)) ?: return
+  if not hasNodes(l.nodes, body, sharedBlockNodes()): return
+  if barsSharing(l.nodes, body): return
+  target = typeOfNode(facts, l.nodes, first) ?: tyUnit()
+  count = first_node.kids.length()
+  for call in calls:
+    if (typeOfNode(facts, l.nodes, call) ?: tyUnit()) != target: return
+    if (l.nodes.get(call) ?: noNode()).kids.length() != count: return
+  let result = -1
+  if target != tyUnit() and kindOf(facts, target) != "never": now result = now l.value()
+  stopped = now l.value()
+  index = now l.value()
+  entry = now l.fresh()
+  done = now l.fresh()
+  setShared(
+    mut l
+    region
+    SharedBlock(
+      func: l.func
+      first: first
+      body: body
+      entry: entry
+      done: done
+      index: index
+      result: result
+      stopped: stopped
+      returns: []
+      depth: 0
+      copies: []
+      stops: blockMayStop(l, facts, body)
+      no_yield: l.no_yield
+    )
+  )
+
+// A call of a shared block, `inlined-block` node `node` (`SharedBlock`):
+// its arguments, in the callee's view, bind the block's parameters, the
+// first call's slots, in the caller's view, as `lowerInlinedBlock` binds
+// them; then it jumps to the block and comes back with its value, or
+// takes its own stop exit where a stop left the block.
+fn sharedCall(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+  view: RegionView
+  planned: SharedBlock
+) -> codegen.Operand | codegen.CodegenError:
+  count = node.kids.length().sub(1, saturate)
+  args = node.kids.slice(0, count) ?: []
+  types = facts.block_params.get(planned.first) ?: []
+  params = l.paths.get(planned.first) ?: []
+  values = lowerOperands(mut l, f, args)!
+  // An argument may call the block too, as `step(step(x))`, which added
+  // its own return to the plan: this call's number comes after it.
+  shared = l.shared.get(node.value) ?: planned
+  saved_region = l.region
+  saved_caps = l.caps
+  now l.region = view.outer
+  now l.caps = view.caps
+  first = l.slotOf(shared.first)
+  let i = 0
+  for name in params:
+    value = values.get(i) ?: break
+    arg = args.get(i) ?: -1
+    declared = types.get(i) ?: return codegen.missing(f'the type of the block parameter `${name}`')
+    ty = declared.ty
+    slot = first.add(i, saturate)
+    now i = i.add(1, saturate)
+    from = typeOfNode(facts, l.nodes, arg) ?: ty
+    mark = l.values
+    converted = coerce(mut l, facts, value, from, ty)!
+    fresh = isFresh(l, arg)
+    if isAggregate(facts, ty) and coercionBoxes(facts, from, ty):
+      bindValue(mut l, facts, slot, converted, ty, true)!
+      keepConverted(mut l, facts, fresh, slot, 0, ty, value, from)
+    else:
+      bindValue(mut l, facts, slot, converted, ty, fresh)!
+    if not fresh and selfCounted(facts, ty): countSelf(mut l, facts, slot, ty, 1)
+    now l.release(mark)
+  number = shared.returns.length()
+  back = now l.fresh()
+  mut returns = shared.returns
+  now returns.push(back)
+  let depth = shared.depth
+  if l.values > depth: now depth = l.values
+  mut copies = shared.copies
+  copy_body = node.kids.get(count) ?: -1
+  if copy_body != shared.body: now copies.push(copy_body)
+  setShared(
+    mut l
+    node.value
+    SharedBlock(...shared, returns: returns, depth: depth, copies: copies)
+  )
+  now l.add(codegen.Copy(dst: shared.index, src: lit(number)))
+  now l.add(codegen.Jump(label: shared.entry))
+  now l.add(codegen.Place(label: back))
+  if shared.stops:
+    go = now l.fresh()
+    now l.add(codegen.Branch(cond: shared.stopped, label: go, when: false))
+    stopExit(mut l, facts)
+    now l.add(codegen.Place(label: go))
+  let result = nothing()
+  if shared.result >= 0:
+    target = typeOfNode(facts, l.nodes, shared.first) ?: tyUnit()
+    if isAggregate(facts, target):
+      // The block's area is the same for each call: the value moves to
+      // an area of this call's own, as the next call writes the block's.
+      copy = areaFor(mut l, facts, target)
+      now l.add(codegen.CopyBytes(to: copy, from: shared.result, bytes: lit(sizeOf(facts, target))))
+      now result = copy
+    else:
+      v = now l.value()
+      now l.add(codegen.Copy(dst: v, src: shared.result))
+      now result = v
+  now l.region = saved_region
+  now l.caps = saved_caps
+  result
+
+// The one copy of region `region`'s shared block, if it has one that a
+// call reached (`SharedBlock`), after the region's code: the block's
+// body in the caller's view, as `lowerInlinedBlock` walks a copy, with
+// its temporaries numbered from the calls' `depth`; then the jump back
+// to the call whose number `index` holds.
+fn sharedBody(
+  mut l: Lowering
+  facts: TypeFacts
+  region: int
+  view: RegionView
+) -> null | codegen.CodegenError:
+  shared = l.shared.get(region) ?: return null
+  endShared(mut l, region)
+  if shared.returns.length() == 0: return null
+  saved_region = l.region
+  saved_caps = l.caps
+  saved_stmt = l.stmt
+  saved_held = l.held
+  saved_pins = l.pins
+  saved_sharing = l.sharing
+  mark = l.values
+  now l.region = view.outer
+  now l.caps = view.caps
+  now l.stmt = -1
+  now l.held = []
+  now l.pins = []
+  if l.values < shared.depth: now l.values = shared.depth
+  saved_no_yield = l.no_yield
+  now l.no_yield = shared.no_yield
+  now l.sharing = SharingBody(
+    stopped: shared.stopped
+    done: shared.done
+    stops: shared.stops
+    missed: false
+  )
+  now l.add(codegen.Place(label: shared.entry))
+  now l.add(codegen.Copy(dst: shared.stopped, src: lit(0)))
+  // The parameters hold references of their own, which the block's end
+  // releases (`lowerInlinedBlock`).
+  types = facts.block_params.get(shared.first) ?: []
+  first = l.slotOf(shared.first)
+  if frees(l):
+    let i = 0
+    for declared in types:
+      if holdsBuffer(facts, declared.ty):
+        mut kept = l.held
+        now l.held = []
+        now kept.push(HeldSlot(slot: first.add(i, saturate), ty: declared.ty))
+        now l.held = kept
+      now i = i.add(1, saturate)
+  frame = withFacts(l, view.frame)
+  value = lowerNode(mut l, frame, shared.body)!
+  copiesPassed(mut l, facts, shared.copies)
+  if walked := l.sharing:
+    if walked.missed:
+      return codegen.missing("a stop in a block shared among its calls, which planned no stop exit")
+  target = typeOfNode(facts, l.nodes, shared.first) ?: tyUnit()
+  if shared.result < 0:
+    discardTask(mut l, shared.body, value)
+    discardFresh(mut l, shared.body, value)
+  else:
+    fitted = fitTo(mut l, value, shared.body, shared.first)!
+    owned = ownedBlockValue(mut l, facts, shared.first, shared.body, fitted, value)
+    now l.add(codegen.Copy(dst: shared.result, src: owned))
+  let j = l.held.length()
+  while j > 0:
+    now j = j.sub(1, saturate)
+    h = l.held.get(j) ?: break
+    releaseHeld(mut l, facts, h)
+  now l.add(codegen.Place(label: shared.done))
+  // The jump back: a test of `index` for each call but the last.
+  last = shared.returns.length().sub(1, saturate)
+  let k = 0
+  for back in shared.returns:
+    if k == last:
+      now l.add(codegen.Jump(label: back))
+    else:
+      test_mark = l.values
+      t = now l.value()
+      now l.add(codegen.Compare(dst: t, op: "==", a: shared.index, b: lit(k)))
+      now l.add(codegen.Branch(cond: t, label: back, when: true))
+      now l.release(test_mark)
+    now k = k.add(1, saturate)
+  now l.region = saved_region
+  now l.caps = saved_caps
+  now l.stmt = saved_stmt
+  now l.held = saved_held
+  now l.pins = saved_pins
+  now l.sharing = saved_sharing
+  now l.no_yield = saved_no_yield
+  now l.release(mark)
+  null
+
+// Whether the code under node `id`, a fused loop's body, may hold a
+// `break` of that loop. Any `break` under it counts, even one inside an
+// inner loop: a block passed to a block function lands inside that
+// function's copied loop yet breaks this one, and a nested loop's input
+// runs in this loop's frame. A body with no `break` at
+// all still needs no pad.
+fn breaksOut(nodes: List<Node>, id: int) -> bool:
+  n = nodes.get(id) ?: return false
+  if n.kind == "break": return true
+  for kid in n.kids:
+    if breaksOut(nodes, kid): return true
+  false
+
+// The frame of a fused loop's body, a block of a region that runs a
+// generator in place (inline.lsc, `fuse`), as the `yield` it stands for
+// runs it: `continue` releases what the body and its binding hold, from
+// `held` on, and goes to `next`, just after the block; `break` does the
+// same and goes to `leave`, where the code leaves the region
+// (`lowerInlinedBlock`). Its loops, pins and task scopes count from here.
+fn fusedFrame(l: Lowering, next: int, leave: int, held: int) -> Frame:
+  Frame(
+    top: next
+    end: leave
+    held: held
+    pins: l.pins.length()
+    task_scopes: l.task_scopes.length()
+    facts: l.facts
+  )
+
+// The value `value` of block `body`, the value of `inlined-block` node
+// `id`, with references of its own, as `ownBranch` gives a branch's: a
+// value that is not new, such as a parameter's, takes them in a copy, so
+// the release of the parameters leaves it whole. `value` is `source`, the
+// body's own value, fitted to the node's type (`fitTo`); where that boxed
+// an error member, it takes its references as `ownConverted`
+// (lower_frees.lsc) has a branch's take them.
+fn ownedBlockValue(
+  mut l: Lowering
+  facts: TypeFacts
+  id: int
+  body: int
+  value: codegen.Operand
+  source: codegen.Operand
+) -> codegen.Operand:
+  if not frees(l): return value
+  ty = typeOfNode(facts, l.nodes, id) ?: return value
+  if from := typeOfNode(facts, l.nodes, body):
+    if coercionBoxes(facts, from, ty):
+      keepConverted(mut l, facts, isFresh(l, body), value, 0, ty, source, from)
+      return value
+  if isFresh(l, body): return value
+  if not holdsBuffer(facts, ty): return value
+  if isAggregate(facts, ty):
+    copy = areaFor(mut l, facts, ty)
+    now l.add(codegen.CopyBytes(to: copy, from: value, bytes: lit(sizeOf(facts, ty))))
+    countRefs(mut l, facts, copy, ty, 1)
+    return copy
+  if selfCounted(facts, ty):
+    v = now l.value()
+    now l.add(codegen.Copy(dst: v, src: value))
+    countSelf(mut l, facts, v, ty, 1)
+    return v
+  value
+
+// Nodes that no code lowers, since each call of a block function is a
+// copy of its body and of the call's block (inline.lsc): each block
+// function's own declaration, and each call's own block, which no node
+// holds once its call is an `inlined` node (`regionNode`). The calls in
+// them pass no capability values (lower_io.lsc, `unpassedCapability`).
+// The copies that a shared block's calls do not lower are not here:
+// `copiesPassed` marks those as it lowers the one it shares.
+fn blockBodies(program: Program) -> Map<int, bool>:
+  // Which nodes some node holds as a kid, by id: a list, not a map, since
+  // every node's kids are looked at, each build (a large program has about
+  // 3M nodes).
+  mut held = [false].repeat(program.nodes.length())
+  for n in program.nodes:
+    for kid in n.kids:
+      if kid >= 0 and kid < held.length(): now held[kid] = true
+  mut out = Map<int, bool>()
+  let id = 0
+  for n in program.nodes:
+    fn_block = n.kind == "fn" and blockParamNode(program, id) >= 0
+    if fn_block or (n.kind == "trailing-block" and not (held.get(id) ?: false)):
+      mut todo: List<int> = [id]
+      while todo.length() > 0:
+        at = (now todo.pop()) ?: break
+        if out.has(at): continue
+        now out[at] = true
+        node = program.nodes.get(at) ?: continue
+        for kid in node.kids:
+          now todo.push(kid)
+    now id = id.add(1, saturate)
+  out
+
+// The program the native target lowers, from `base`, `expandSpreads` of
+// the program the checker read: each call of a rest parameter takes its
+// list (`gatherRestArguments`), and, where `typed` holds a block call's
+// region, each region inline.lsc made is in place (`regionsProgram`, or
+// `withRegions` in steps). The
+// block functions are left out either way: a block
+// function that nothing calls is never built,
+// since its block parameter's closure type
+// has no literal, and so no frame, to lower a call
+// of it with (lower_closures.lsc, `frameOfClosure`).
+fn nativeProgram(base: Program, typed: Typed) -> Program | codegen.CodegenError:
+  if not holdsRegions(typed): return withoutBlockFunctions(gatherRestArguments(base, typed))
+  made = regionsProgram(base, typed)
+  if made is Program: return made
+  if made is codegen.CodegenError: return made
+  regionsProgramInSteps(base, typed)
+
+// `nativeProgram` where `typed` holds regions, one step after another:
+// the way `regionsProgram` stands aside for, and the one its test holds
+// it to (native_regions.test.lsc).
+fn regionsProgramInSteps(base: Program, typed: Typed) -> Program | codegen.CodegenError:
+  expanded = restListsOf(base, typed.rest_lists) ?: restLists(base)
+  // The inliner starts from the program with each accessor its closure
+  // (inline.lsc, `inlineBlocks`), so `base` does too, for the two to line
+  // up (cases.lsc, `accessorClosures`); `wireRestLists`'s own rewrite then
+  // finds each accessor a closure already.
+  merged = withRegions(accessorClosures(expanded.program, typed), typed.env.program)!
+  wireRestLists(merged, expanded.rest_lists, typed)
+
+// `program`, with the checker's ids (`restLists` of `expandSpreads`, as
+// typer.lsc reads it), and with what inline.lsc did to `inlined`, the
+// checker's own program, in place: each block call is its `inlined`
+// node, a wait mark around one is gone, as `Inliner.walk` drops it, the
+// copies follow the program's nodes, with `inlined`'s sections (Program.
+// `appended_sections`), and the block functions, which no code lowers,
+// are left out of its functions. The checker read its
+// program without docs and annotations (`withoutMeta`), which lowering
+// reads, so the rest of `program`'s nodes stay as they are. A node whose
+// kind is not the checker's is refused: the two would not line up.
+fn withRegions(program: Program, inlined: Program) -> Program | codegen.CodegenError:
+  nodes = regionNodes(program.nodes, [], inlined.nodes)!
+  Program(
+    ...program
+    nodes: nodes
+    appended_sections: inlined.appended_sections
+    names: inlined.names
+    more: inlined.more
+    functions: inlined.functions
+    funcs: unblockedFuncs(program)
+  )
+
+// T2 step 7 (Nov 15): `nativeProgram` where `typed` holds
+// regions, in one pass: what `restListsOf`, `withRegions` and
+// `wireRestLists` make one after another, node for node, with no node
+// list between them. Each of the three made a whole node list of its
+// own, and the two lists made on the way were freed after: about 45 ms of
+// the 66 ms `nativeProgram` took of a T2 edit build of a large program, alone on the
+// main thread (perf on a CI host, main 4e506a83). Here the rest lists are
+// made apart (`restListNodes`), the regions are put in place on one list
+// with the lists after the program's nodes (`regionNodes`), and that list,
+// which nothing else holds, takes `wireRestLists`' changes in place
+// (`wireListNodes`, `builtinNamedNodes`, `caseLiteralNodes`).
+//
+// Null where `nativeProgram` makes it the long way: where `typed` has an
+// accessor, which `accessorClosures` writes into the program both before
+// the regions are put in place and after, or where `typed`'s lists do not
+// fit `base` (`restListsOf` is null, and `restLists` gathers them again).
+// With no accessor, `accessorClosures` gives back the program it is
+// given, so the two ways make the same program (native_regions.test.lsc).
+fn regionsProgram(base: Program, typed: Typed) -> Program | codegen.CodegenError | null:
+  if typed.accessors.length() > 0: return null
+  lists = restListNodes(base, typed.rest_lists) ?: return null
+  inlined = typed.env.program
+  mut nodes = regionNodes(base.nodes, lists, inlined.nodes)!
+  wireListNodes(mut nodes, typed.rest_lists, typed)
+  builtinNamedNodes(mut nodes, typed)
+  cased = caseLiteralNodes(mut nodes, typed)
+  // `base`'s funcs, as `withRegions` keeps them from the program with the
+  // lists after `base`'s nodes: a function's node and its parameters are
+  // `base`'s, before the lists (`blockParamNode`). The sections are
+  // `inlined`'s, the lists' among them, as `withRegions` keeps them, and
+  // the case literals' after.
+  Program(
+    ...base
+    nodes: nodes
+    appended_sections: sectionsAfter(inlined, cased)
+    names: inlined.names
+    more: inlined.more
+    functions: inlined.functions
+    funcs: unblockedFuncs(base)
+  )
+
+// `nativeProgram` for the build (build.lsc, `buildLinked`), which hands
+// over `base`, the native spread, as nothing reads it after: where
+// `typed` holds regions, `regionsProgram`'s program, made in `base`'s own
+// node list rather than a copy of it (`regionsInPlace`); else
+// `nativeProgram`'s. Where the program is made in place, `base` keeps the
+// made program's nodes after, so `KeptBuild.spread`, which only holds them
+// to the process's end, holds those; else `base` is as it was.
+fn nativeProgramTaking[task](mut base: Program, typed: Typed) -> Program | codegen.CodegenError:
+  if not holdsRegions(typed): return nativeProgram(base, typed)
+  made <= regionsInPlace(mut base, typed)
+  if made is Program: return made
+  if made is codegen.CodegenError: return made
+  regionsProgramInSteps(base, typed)
+
+// `regionsProgram`, with `base`'s node list changed in place: what
+// `regionNodes` would change is found first, reading the list as it is
+// (`regionChanges`), then the list is taken out of `base` and only the
+// changed nodes are put in, with the lists and `inlined`'s copies after
+// (`applyRegionChanges`), and `wireRestLists`' changes made on it, as
+// `regionsProgram` makes them. The same nodes as `regionsProgram`'s, by
+// construction: each decision reads what `regionNode` reads, and each
+// node not changed is `base`'s own. `regionNodes` pushed a copy of each of
+// the ~260K nodes of a large program into a new list: about 20 ms of its
+// edit build, alone on the main thread (Nov 24).
+fn regionsInPlace[task](mut base: Program, typed: Typed) -> Program | codegen.CodegenError | null:
+  if typed.accessors.length() > 0: return null
+  lists = restListNodes(base, typed.rest_lists) ?: return null
+  inlined = typed.env.program
+  changes <= regionChanges(base.nodes, lists, inlined.nodes)!
+  funcs = unblockedFuncs(base)
+  // The statements between the take and the put back name `base`
+  // nowhere, so the take moves the list out with no copy (lower_moves.lsc,
+  // item 3).
+  mut nodes = base.nodes
+  applyRegionChanges(mut nodes, changes)
+  wireListNodes(mut nodes, typed.rest_lists, typed)
+  builtinNamedNodes(mut nodes, typed)
+  cased = caseLiteralNodes(mut nodes, typed)
+  now base.nodes = nodes
+  Program(
+    ...base
+    appended_sections: sectionsAfter(inlined, cased)
+    names: inlined.names
+    more: inlined.more
+    functions: inlined.functions
+    funcs: funcs
+  )
+
+// What `regionNodes` makes of `base`, as changes to it: each node of
+// `base` it would put in place of `base`'s own, by id, and the nodes that
+// follow `base`'s, the lists' and then the rest of `inlined`'s, in order.
+struct RegionChanges:
+  changed: Map<int, Node>
+  after: List<Node>
+
+// How many tasks `regionChanges` splits `base`'s nodes over. One pass
+// over a large program took about 150 ms of its edit build, alone on the
+// main thread after the spread and the fuse join (`regionMade`,
+// `waitedBlockCall`; perf on a bench host, Nov 27 2026). Each node's
+// decision reads only `base`, `lists` and `inlined`, none of which a
+// decision changes, so the nodes split into stretches made side by side.
+const region_chunks = 16
+
+// `regionNodes`' decisions, one node at a time in its order, as
+// `RegionChanges`: a node of `base` that `regionNode` would push as it is
+// is no change. `base`'s nodes are decided in `region_chunks` stretches in
+// tasks (`regionChunk`), then the lists' after. The first misaligned
+// node's error, as `regionNodes` gives it: the stretches are in id order,
+// and each gives its own first.
+fn regionChanges[task](
+  base: List<Node>
+  lists: List<Node>
+  inlined: List<Node>
+) -> RegionChanges | codegen.CodegenError:
+  size = base.length().add(region_chunks - 1, saturate) / region_chunks
+  mut making: List<Task<RegionChunk | codegen.CodegenError>> = []
+  let from = 0
+  while from < base.length():
+    end = from.add(size, saturate)
+    to = if end < base.length(): end else: base.length()
+    now making.push(task regionChunk(base, lists, inlined, from, to))
+    now from = to
+  chunks <= making
+  mut changed = Map<int, Node>()
+  for chunk in chunks:
+    if chunk is codegen.CodegenError: return chunk
+    ids = chunk.ids
+    let i = 0
+    while i < ids.length():
+      now changed[ids[i]] = chunk.nodes.get(i) ?: noNode()
+      now i = i.add(1, saturate)
+  mut after: List<Node> = []
+  let j = 0
+  while j < lists.length():
+    list_at = base.length().add(j, saturate)
+    n = lists.get(j) ?: noNode()
+    now j = j.add(1, saturate)
+    made = regionMade(base, lists, inlined, list_at, n.kind, n.kids)!
+    if made is Node: now after.push(made) else: now after.push(n)
+  let rest = base.length().add(lists.length(), saturate)
+  while rest < inlined.length():
+    now after.push(inlined.get(rest) ?: noNode())
+    now rest = rest.add(1, saturate)
+  RegionChanges(changed: changed, after: after)
+
+// The changed nodes of one stretch of `base`, ids `from` to `to`, in id
+// order: each id with the node `regionMade` puts in its place.
+struct RegionChunk:
+  ids: List<int>
+  nodes: List<Node>
+
+// `regionMade`'s decision for each node of `base` from `from` up to `to`,
+// as `RegionChunk`; the stretch's first misaligned node's error.
+fn regionChunk(
+  base: List<Node>
+  lists: List<Node>
+  inlined: List<Node>
+  from: int
+  to: int
+) -> RegionChunk | codegen.CodegenError:
+  mut ids: List<int> = []
+  mut nodes: List<Node> = []
+  let at = from
+  while at >= 0 and at < to and at < base.length():
+    made = regionMade(base, lists, inlined, at, base[at].kind, base[at].kids)!
+    if made is Node:
+      now ids.push(at)
+      now nodes.push(made)
+    now at = at.add(1, saturate)
+  RegionChunk(ids: ids, nodes: nodes)
+
+// `regionNode`'s decision for the node at id `at`, of kind `kind` with
+// kids `kids`: the node it would push in its place, or null where it
+// would push the node as it is.
+fn regionMade(
+  base: List<Node>
+  lists: List<Node>
+  inlined: List<Node>
+  at: int
+  kind: str
+  kids: List<int>
+) -> Node | null | codegen.CodegenError:
+  // `at` counts up from 0, so the first test is never true: it is for the
+  // proof of `inlined[at]`.
+  if at < 0 or at >= inlined.length():
+    return regionsMisaligned(at)
+  inlined_kind = inlined[at].kind
+  unswitched = kind == "while" and unswitchedNode(inlined_kind, inlined[at].data)
+  each_loop = inlined_kind == "for" and kind == "method"
+  emptied = (
+    inlined_kind == "trailing-block"
+    and inlined[at].kids.length() == 0
+    and kids.length() > 0
+  )
+  if inlined_kind == "inlined" or unswitched or each_loop or emptied:
+    return inlined.get(at) ?: noNode()
+  if inlined_kind != kind: return regionsMisaligned(at)
+  let marked = false
+  for k in kids:
+    if waitedBlockCall(base, lists, k) >= 0:
+      now marked = true
+      break
+  if not marked: return null
+  mut new_kids: List<int> = []
+  for k in kids:
+    waited = waitedBlockCall(base, lists, k)
+    now new_kids.push(if waited >= 0: waited else: k)
+  n = if at < base.length():
+    base.get(at) ?: noNode()
+  else:
+    lists.get(at.sub(base.length(), saturate)) ?: noNode()
+  Node(...n, kids: new_kids)
+
+// `changes` made to `nodes`, `base`'s list (`regionChanges`): each changed
+// node put in its place, then the nodes that follow pushed.
+fn applyRegionChanges(mut nodes: List<Node>, changes: RegionChanges):
+  for at, n in changes.changed:
+    if at >= 0 and at < nodes.length(): now nodes[at] = n
+  for n in changes.after:
+    now nodes.push(n)
+
+// `withRegions`' nodes: `base`'s, then `lists`, each in its place with
+// `inlined`'s at the same id where inline.lsc put a region there, then the
+// rest of `inlined`'s, the copies it made. `lists` are the rest lists that
+// follow `base`'s nodes (`restListNodes`), or none where `base` holds them
+// already.
+fn regionNodes(
+  base: List<Node>
+  lists: List<Node>
+  inlined: List<Node>
+) -> List<Node> | codegen.CodegenError:
+  mut nodes: List<Node> = []
+  for n in base:
+    failed = regionNode(mut nodes, base, lists, inlined, n)
+    if failed is codegen.CodegenError: return failed
+  for n in lists:
+    failed = regionNode(mut nodes, base, lists, inlined, n)
+    if failed is codegen.CodegenError: return failed
+  let id = nodes.length()
+  while id < inlined.length():
+    now nodes.push(inlined.get(id) ?: noNode())
+    now id = id.add(1, saturate)
+  nodes
+
+// `n`, the node at the id `nodes` has reached, onto `nodes`: `inlined`'s
+// node there where inline.lsc made a region of it, else `n` with each
+// wait mark around a block call gone, as `Inliner.walk` drops it. Kids
+// are read from `base` and then `lists` (`regionNodes`). A block call's
+// test reads `base` alone: it follows kids from a node of `base`, which
+// are `base`'s own, as `lists` came after it.
+fn regionNode(
+  mut nodes: List<Node>
+  base: List<Node>
+  lists: List<Node>
+  inlined: List<Node>
+  n: Node
+) -> null | codegen.CodegenError:
+  id = nodes.length()
+  if id >= inlined.length(): return regionsMisaligned(id)
+  // `inlined`'s node is read in place, and copied only where it is the
+  // one pushed: `inlined.get` would copy each node of the program.
+  kind = inlined[id].kind
+  // An `inlined` node, or a `while` loop unswitched (unswitch.lsc,
+  // `isUnswitched`).
+  unswitched = n.kind == "while" and unswitchedNode(kind, inlined[id].data)
+  // An `.each` statement is its
+  // `for` loop, and its block, emptied, holds none of the loop's lines
+  // (inline.lsc, `eachLoop`).
+  each_loop = kind == "for" and n.kind == "method"
+  emptied = kind == "trailing-block" and inlined[id].kids.length() == 0 and n.kids.length() > 0
+  if kind == "inlined" or unswitched or each_loop or emptied:
+    now nodes.push(inlined[id])
+    return null
+  if kind != n.kind: return regionsMisaligned(id)
+  // Most nodes have no such kid, and are pushed with no new list of kids.
+  let marked = false
+  for k in n.kids:
+    if waitedBlockCall(base, lists, k) >= 0:
+      now marked = true
+      break
+  if not marked:
+    now nodes.push(n)
+    return null
+  mut kids: List<int> = []
+  for k in n.kids:
+    waited = waitedBlockCall(base, lists, k)
+    now kids.push(if waited >= 0: waited else: k)
+  now nodes.push(Node(...n, kids: kids))
+  null
+
+// Where kid `k` is a wait mark around a block call, the call; else -1.
+// `k` is read from `base` and then `lists` (`regionNode`).
+fn waitedBlockCall(base: List<Node>, lists: List<Node>, k: int) -> int:
+  // Read in place: a kid is most often no wait mark, and `get` would copy
+  // it to read its kind.
+  if k < 0:
+    return -1
+  let waited = -1
+  if k < base.length():
+    kind = base[k].kind
+    if kind != "wait" and kind != "await": return -1
+    now waited = base[k].kids.get(0) ?: -1
+  else:
+    at = k.sub(base.length(), saturate)
+    if at < 0 or at >= lists.length(): return -1
+    kind = lists[at].kind
+    if kind != "wait" and kind != "await": return -1
+    now waited = lists[at].kids.get(0) ?: -1
+  if isBlockCall(base, waited): waited else: -1
+
+// `program`'s funcs less its block functions, by inlineBlocks' own test.
+// A linked build's checker holds only the root module's functions, so
+// the checker's funcs cannot say which of `program`'s to keep.
+fn unblockedFuncs(program: Program) -> List<Func>:
+  mut funcs: List<Func> = []
+  for func in program.funcs:
+    if blockParamNode(program, func.node) < 0: now funcs.push(func)
+  funcs
+
+// `program` without its block functions, by inlineBlocks' own test, as
+// `withRegions` leaves them out: its free functions and struct methods,
+// and its `funcs`, less each whose last parameter is a block.
+fn withoutBlockFunctions(program: Program) -> Program:
+  mut functions: List<int> = []
+  for fid in program.functions:
+    if blockParamNode(program, fid) < 0: now functions.push(fid)
+  mut funcs: List<Func> = []
+  for func in program.funcs:
+    if blockParamNode(program, func.node) < 0: now funcs.push(func)
+  Program(...program, functions: functions, funcs: funcs)
+
+fn regionsMisaligned(id: int) -> codegen.CodegenError:
+  codegen.CodegenError(
+    message: gapText(
+      f'lsc2 has no block call in this program yet: its node ${id} is not the one the checker read (lower_regions.lsc, `regionNode`)'
+    )
+  )

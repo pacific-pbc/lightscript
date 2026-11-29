@@ -1,0 +1,370 @@
+// VACUUM and VACUUM INTO (vacuum.c, sqlite3RunVacuum), with no ATTACH.
+// The database is copied into a fresh Btree in SQLite's order, so that the
+// copy has the pages SQLite's has. A second connection over the copy runs
+// the CREATE TABLE statements, then the CREATE INDEX ones, in
+// sqlite_schema's order. Each table's rows, and then its indexes' entries,
+// are copied as xferOptimization copies them under DBFLAG_Vacuum; then
+// come the rows of the views and triggers, and five meta values. VACUUM
+// copies the copy back over main (sqlite3BtreeCopyFile); VACUUM INTO
+// commits it.
+
+import btree
+import schema
+import ops
+import record
+import value
+import value.{Value, SqlText, SqlNull, SqlInt}
+
+// OP_Vacuum: VACUUM, or with `has_name` VACUUM INTO `name`. A statement
+// opens no file (docs/file-layer.md: a path needs `fs`), so INTO takes
+// only ":memory:" and "", whose copies SQLite also drops at once; a file
+// goes through disk.vacuumInto.
+fn vacuumOp(mut db: Db, mut main: btree.Btree, has_name: bool, name: Value) -> null | EngineError:
+  if not db.autocommit:
+    return EngineError(code: 1, message: "cannot VACUUM from within a transaction")
+  if db.active > 1:
+    return EngineError(code: 1, message: "cannot VACUUM - SQL statements in progress")
+  if has_name:
+    if not (name is SqlText): return EngineError(code: 1, message: "non-text filename")
+    file = textOf(name)
+    if file != "" and file != ":memory:":
+      return EngineError(
+        code: 1
+        message: "VACUUM INTO a file is not supported in a statement: use disk.vacuumInto"
+      )
+  r = runVacuum(
+    mut db
+    mut main
+    btree.memory(btree.OpenFlags(omit_journal: false, single: false, unordered: false))
+    has_name
+  )
+  if r is EngineError: return r
+  mut done = r
+  now done.close()
+  null
+
+// VACUUM INTO `into`, a Btree the caller opened over a new file
+// (api.vacuumInto, for disk.vacuumInto). The Btree comes back committed,
+// for the caller to close; on an error the caller closes its own. One that
+// has a page already is "output file already exists", as an output file
+// with any bytes is in SQLite.
+pub fn vacuumInto(mut db: Db, into: btree.Btree) -> btree.Btree | EngineError:
+  refused = vacuumRefused(db)
+  if refused is EngineError: return refused
+  if into.lastPage() > 0: return EngineError(code: 1, message: "output file already exists")
+  mut main = db.main ?: return EngineError(code: 21, message: "bad parameter or other API misuse")
+  now db.main = null
+  r = runVacuum(mut db, mut main, into, true)
+  now db.main = main
+  r
+
+// sqlite3RunVacuum's tests before its ATTACH, for VACUUM INTO from outside
+// a statement: inside a transaction, or with a statement running, it fails
+// before the output is opened.
+pub fn vacuumRefused(db: Db) -> EngineError | null:
+  if not db.autocommit:
+    return EngineError(code: 1, message: "cannot VACUUM from within a transaction")
+  if db.active > 0:
+    return EngineError(code: 1, message: "cannot VACUUM - SQL statements in progress")
+  null
+
+// sqlite3RunVacuum from its BEGIN: main is read (INTO) or written
+// (VACUUM), the copy is filled, then copied back or committed, and comes
+// back for the caller to close. On an error main rolls back, and the
+// copy, never committed, is dropped.
+fn runVacuum(
+  mut db: Db
+  mut main: btree.Btree
+  empty: btree.Btree
+  into: bool
+) -> btree.Btree | EngineError:
+  // sqlite3BtreeBeginTrans(pMain, pOut==0 ? 2 : 0), in two steps, so that
+  // an auto-vacuum database, which this Btree does not write until it keeps
+  // pointer maps (seam v5.6), is refused before the write lock.
+  began = now main.beginTrans(false)
+  if began is btree.Rc: return rcError(began.code)
+  if main.autoVacuum() != 0:
+    now main.rollback(0, false)
+    return EngineError(code: 1, message: "VACUUM of an auto-vacuum database is not supported yet")
+  if not into:
+    // SQLite begins the write with no transaction open (vacuum.c 268), so
+    // a refused RESERVED waits (btree.c 3771): the read ends first, and
+    // the database is checked again under the write.
+    now main.commit()
+    w = now main.beginTransWith(true, true)
+    if w is btree.Rc:
+      now main.rollback(0, false)
+      return rcError(w.code)
+    if main.autoVacuum() != 0:
+      now main.rollback(0, false)
+      return EngineError(code: 1, message: "VACUUM of an auto-vacuum database is not supported yet")
+  filled = fillCopy(mut db, mut main, empty, into)
+  if filled is EngineError:
+    now main.rollback(0, false)
+    return filled
+  mut copy = filled
+  if into:
+    done = now copy.commit()
+    now main.commit()
+    if done is btree.Rc: return rcError(done.code)
+    return copy
+  back = now main.copyFile(mut copy)
+  if back is btree.Rc:
+    now main.rollback(0, false)
+    return rcError(back.code)
+  now copy.commit()
+  // sqlite3ResetAllSchemasOfConnection: main's schema is read again.
+  again = now main.beginTrans(false)
+  if again is btree.Rc: return rcError(again.code)
+  loaded = loadSchema(mut main)
+  now main.commit()
+  if loaded is EngineError: return loaded
+  setSchema(mut db, withTemp(loaded, db.schema.temp_tables))
+  copy
+
+// The copy, made from `empty` as sqlite3RunVacuum makes it, in its write
+// transaction.
+fn fillCopy(
+  mut db: Db
+  mut main: btree.Btree
+  empty: btree.Btree
+  into: bool
+) -> btree.Btree | EngineError:
+  // An index on expressions would be made again from its SQL, which the
+  // engine does not compile.
+  for ix in db.schema.indexes.values():
+    if schema.onExprs(ix):
+      return EngineError(
+        code: 1
+        message: f'indexes on expressions are not supported yet: ${ix.name}'
+      )
+  mut copy = empty
+  sized = now copy.setPageSize(main.pageSize(), main.reserve(), false)
+  if sized is btree.Rc: return rcError(sized.code)
+  av = now copy.setAutoVacuum(main.autoVacuum())
+  if av is btree.Rc: return rcError(av.code)
+  rows = schemaRows(mut main)!
+  mut d = openDb(copy, false)!
+  now d.flags = d.flags.bitOr(ops.flagWriteSchema())
+  execAll(mut d, "BEGIN")!
+  // The tables, but sqlite_sequence and virtual tables; then the indexes
+  // that have SQL. execSql runs only a CREATE or an INSERT.
+  for row in rows:
+    kind = textOf(row.get(0) ?: SqlNull())
+    name = textOf(row.get(1) ?: SqlNull())
+    if kind == "table" and name != "sqlite_sequence" and rootOrOne(row.get(3) ?: SqlNull()) > 0:
+      runSchemaSql(mut d, row.get(4) ?: SqlNull())!
+  for row in rows:
+    if textOf(row.get(0) ?: SqlNull()) == "index": runSchemaSql(mut d, row.get(4) ?: SqlNull())!
+  mut bt = d.main ?: return EngineError(code: 21, message: "bad parameter or other API misuse")
+  now d.main = null
+  // The INSERT into sqlite_schema writes even with no row to add, so the
+  // copy is in a write transaction from here, though no CREATE ran.
+  w = now bt.beginTrans(true)
+  if w is btree.Rc: return rcError(w.code)
+  copyData(mut main, mut bt, db.schema, d.schema, rows, into)!
+  bt
+
+// The copy's tables filled, in its sqlite_schema's order, then the other
+// rows of sqlite_schema and the meta values. Each step is an Rc on error.
+fn copyData(
+  mut main: btree.Btree
+  mut bt: btree.Btree
+  from: schema.Schema
+  to: schema.Schema
+  rows: List<List<Value>>
+  into: bool
+) -> null | EngineError:
+  made = schemaRows(mut bt)!
+  for row in made:
+    if textOf(row.get(0) ?: SqlNull()) == "table" and rootOrOne(row.get(3) ?: SqlNull()) > 0:
+      name = textOf(row.get(1) ?: SqlNull())
+      src = (
+        schema.findMain(from, name)
+        ?: return EngineError(code: 1, message: f'no such table: main.${name}')
+      )
+      dst = (
+        schema.findMain(to, name)
+        ?: return EngineError(code: 1, message: f'no such table: ${name}')
+      )
+      copyTable(mut main, mut bt, from, to, src, dst, into)!
+  others = copyOtherRows(mut bt, rows)
+  if others is btree.Rc: return rcError(others.code)
+  // The meta values sqlite3RunVacuum keeps: the schema cookie plus one,
+  // the default cache size, the text encoding, the user version and the
+  // application id.
+  for idx in [1, 3, 5, 6, 8]:
+    add = if idx == 1: 1 else: 0
+    m = now bt.updateMeta(idx, main.getMeta(idx).add(add, saturate))
+    if m is btree.Rc: return rcError(m.code)
+  null
+
+// One table's rows, then each of its indexes' entries in the order SQLite
+// keeps them (newest first), as xferOptimization copies them. Under
+// VACUUM, not INTO, a table with neither an INTEGER PRIMARY KEY nor an
+// index takes new rowids from 1 (OP_NewRowid).
+fn copyTable(
+  mut main: btree.Btree
+  mut bt: btree.Btree
+  from: schema.Schema
+  to: schema.Schema
+  src: schema.Table
+  dst: schema.Table
+  into: bool
+) -> null | EngineError:
+  indexes = schema.indexesOf(to, dst)
+  renumber = not into and dst.rowid_alias < 0 and indexes.length() == 0
+  sc = now main.tableCursor(src.root, false)
+  if sc is btree.Rc: return rcError(sc.code)
+  dc = now bt.tableCursor(dst.root, true)
+  if dc is btree.Rc:
+    now main.closeCursor(sc)
+    return rcError(dc.code)
+  r = copyRows(mut main, mut bt, sc, dc, renumber)
+  now main.closeCursor(sc)
+  now bt.closeCursor(dc)
+  if r is btree.Rc: return rcError(r.code)
+  for ix in indexes:
+    six = (
+      schema.findIndex(from, ix.name)
+      ?: return EngineError(code: 11, message: f'no such index: ${ix.name}')
+    )
+    info = vacuumKeyInfo(ix)
+    si = now main.indexCursor(six.root, false, (VmOrder(info: info) as btree.KeyOrder))
+    if si is btree.Rc: return rcError(si.code)
+    di = now bt.indexCursor(ix.root, true, (VmOrder(info: info) as btree.KeyOrder))
+    if di is btree.Rc:
+      now main.closeCursor(si)
+      return rcError(di.code)
+    // OPFLAG_BULKCSR on xferOptimization's index cursor.
+    now bt.cursorHint(di, true)
+    e = copyEntries(mut main, mut bt, si, di, info)
+    now main.closeCursor(si)
+    now bt.closeCursor(di)
+    if e is btree.Rc: return rcError(e.code)
+  null
+
+fn copyRows(
+  mut main: btree.Btree
+  mut bt: btree.Btree
+  sc: btree.Cursor
+  dc: btree.Cursor
+  renumber: bool
+) -> null | btree.Rc:
+  flags = btree.InsertFlags(append: true, save_position: false)
+  let n = 0
+  let more = now main.first(sc)
+  while true:
+    if more is btree.Rc: return more
+    if not more: return null
+    rowid = now main.rowid(sc)
+    if rowid is btree.Rc: return rowid
+    data = now main.record(sc)
+    if data is btree.Rc: return data
+    now n = n.add(1, saturate)
+    w = now bt.tableInsert(dc, if renumber: n else: rowid, data, 0, flags)
+    if w is btree.Rc: return w
+    now more = now main.next(sc)
+  null
+
+fn copyEntries(
+  mut main: btree.Btree
+  mut bt: btree.Btree
+  sc: btree.Cursor
+  dc: btree.Cursor
+  info: record.KeyInfo
+) -> null | btree.Rc:
+  flags = btree.InsertFlags(append: true, save_position: false)
+  let more = now main.first(sc)
+  while true:
+    if more is btree.Rc: return more
+    if not more: return null
+    key = now main.record(sc)
+    if key is btree.Rc: return key
+    values = record.decodeRecord(key) ?: return btree.Rc(code: 11)
+    mut place = vmKey(values, values.length(), 0, info)
+    w = now bt.indexInsert(dc, key, mut place, flags)
+    if w is btree.Rc: return w
+    now more = now main.next(sc)
+  null
+
+// The rows of the views, the triggers and the virtual tables, as INSERT
+// INTO vacuum_db.sqlite_schema SELECT * adds them: in main's order, each
+// with the next rowid.
+fn copyOtherRows(mut bt: btree.Btree, rows: List<List<Value>>) -> null | btree.Rc:
+  c = now bt.tableCursor(1, true)
+  if c is btree.Rc: return c
+  r = insertOtherRows(mut bt, c, rows)
+  now bt.closeCursor(c)
+  r
+
+fn insertOtherRows(
+  mut bt: btree.Btree
+  c: btree.Cursor
+  rows: List<List<Value>>
+) -> null | btree.Rc:
+  flags = btree.InsertFlags(append: true, save_position: false)
+  for row in rows:
+    kind = textOf(row.get(0) ?: SqlNull())
+    root = row.get(3) ?: SqlNull()
+    virtual = kind == "table" and root is SqlInt and root.v == 0
+    if kind == "view" or kind == "trigger" or virtual:
+      at_end = now bt.last(c)
+      if at_end is btree.Rc: return at_end
+      let rowid = 1
+      if at_end:
+        last = now bt.rowid(c)
+        if last is btree.Rc: return last
+        now rowid = last.add(1, saturate)
+      w = now bt.tableInsert(c, rowid, record.encodeRecord(row), 0, flags)
+      if w is btree.Rc: return w
+  null
+
+// A row's sql run on the copy's connection, if it is a CREATE or an
+// INSERT (vacuum.c's execSql takes no other statement).
+fn runSchemaSql(mut d: Db, sql: Value) -> null | EngineError:
+  if not (sql is SqlText): return null
+  text = textOf(sql)
+  if not (text.startsWith("CRE") or text.startsWith("INS")): return null
+  execAll(mut d, text)
+
+// Each statement of `sql` run to its end on `d`.
+fn execAll(mut d: Db, sql: str) -> null | EngineError:
+  let at = 0
+  while true:
+    p = prepare(mut d, sql, at)
+    if p is EngineError: return p
+    one = p ?: return null
+    mut run = start(one.program, [])
+    while true:
+      s = step(mut d, mut run)
+      if s is EngineError: return s
+      if s is Done: break
+    now at = one.tail
+  null
+
+// coalesce(rootpage, 1).
+fn rootOrOne(v: Value) -> int:
+  if v is SqlNull: return 1
+  intValue(v)
+
+// An index's KeyInfo: its columns' collations and orders, then the rowid's.
+fn vacuumKeyInfo(ix: schema.Index) -> record.KeyInfo:
+  mut colls: List<int> = []
+  mut flags: List<int> = []
+  let i = 0
+  for c in ix.colls:
+    n = schema.foldName(c)
+    now colls.push(
+      if n == "nocase":
+        value.collNocase()
+      elif n == "rtrim":
+        value.collRtrim()
+      else:
+        value.collBinary()
+    )
+    now flags.push(if ix.desc.get(i) ?: false: record.orderDesc() else: 0)
+    now i = i.add(1, saturate)
+  now colls.push(value.collBinary())
+  now flags.push(0)
+  record.KeyInfo(colls: colls, sort_flags: flags)

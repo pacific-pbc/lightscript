@@ -1,0 +1,340 @@
+// What `lsc test`'s discovery reads of each test file's parse, kept
+// between runs by the file's text (tester.lsc, `discover`).
+//
+// Discovery parses every test file under the paths it is given, though a
+// shard (`--shard k/n`) runs only its share: on a large tool (864 files, 801k
+// lines) that is 8.0 to 8.9 s of every part, and 11.2 to 13.5 s on
+// another large tool, before the first test starts (one part's measured
+// fixed-cost breakdown, Nov 26 2026, a PR host; about 1.6x that on CI
+// hosts). It needs only a few facts of each parse: whether the file parsed,
+// whether it has `it` blocks, whether it declares `fn main`, and its `it`
+// blocks' lines, names and spans (`FileFacts`). So discovery asks
+// `factsFor`, which parses a text only when this run's facts don't hold
+// it:
+//
+// 1. A run reads its facts once before discovery (`readFacts`): the file
+//    `<id>` in `lsc/test-facts/` of the cache home (cache.lsc,
+//    `cacheHomeDir`), `<id>` a digest of lsc's own identity
+//    (build_cache.lsc, `ownIdentity`: a release's code digest, else its
+//    executable's identity), so another lsc's parse is never read; and,
+//    first, the same file in the folder `LSC_TEST_FACTS_READ` names, a
+//    copy it only reads (CI's pull parts can give a pull main's that
+//    way, since a pull keeps no cache of its own). Each entry is keyed by the
+//    sha-256 of the file's text: the same text parses the same way under
+//    the same lsc.
+// 2. Discovery parses only texts it doesn't find, and keeps what it learns
+//    (`FactsMemo.added`); a text it finds is marked used (`touched`).
+// 3. After discovery, the run writes its own file again when it learned
+//    something (`writeFacts`): the newest `factsMax` entries, the used and
+//    learned ones last, through a temporary file of its own and a rename,
+//    so a reader sees a whole file. Two runs that write at once lose only
+//    each other's additions, which the next run parses again. A temporary
+//    file a killed run left is removed by the next write, an hour on. A
+//    file that can't be read or written, a line that doesn't read, or no
+//    cache home (under cargo with no `XDG_CACHE_HOME`, or CI's
+//    `LSC_CI_CACHE=off`), is a miss, never an error: that run parses every
+//    text, as before.
+//
+// Kill switch: `LSC_TEST_FACTS=off` reads and writes no facts file, and
+// discovery parses every file, as before. discovery_facts.test.lsc tests
+// the parts; tests/compiler_lsc2_test.rs's
+// `lsc_test_keeps_discovery_facts` tests the run.
+
+// One `it` block of a test file, as `casesOf` lists it.
+struct FactCase:
+  line: int
+  name: str
+  spans: List<(int, int)>
+
+// What discovery reads of a test file's parse.
+struct FileFacts:
+  // Whether the text parsed (`syntax` gave a Program).
+  parsed: bool
+  // Whether it has `it` blocks (`hasTests`), and declares `fn main`
+  // (`hasMain`); false where it didn't parse.
+  tests: bool
+  main: bool
+  cases: List<FactCase>
+
+// The facts of the texts this run knows, by `factsKey`: those it read, then
+// those it learned (`added`, keys in the order learned).
+struct FactsMemo:
+  known: Map<str, FileFacts>
+  order: List<str>
+  added: List<str>
+  // Whether facts are kept at all (`LSC_TEST_FACTS` not "off").
+  on: bool = true
+  // The keys this run found or learned, in that order, each once
+  // (`touched_set`): a write keeps them as the newest.
+  touched: List<str> = []
+  touched_set: Map<str, bool> = Map<str, bool>()
+
+fn emptyFacts(on: bool = true) -> FactsMemo:
+  FactsMemo(known: Map<str, FileFacts>(), order: [], added: [], on: on)
+
+// `memo` with `key` marked as found or learned this run.
+fn factsTouch(mut memo: FactsMemo, key: str):
+  if memo.touched_set.has(key): return
+  mut set = memo.touched_set
+  now set[key] = true
+  now memo.touched_set = set
+  mut touched = memo.touched
+  now touched.push(key)
+  now memo.touched = touched
+
+// The most entries a facts file keeps: the newest. Harm it prevents: a
+// file that grows with every edit of every test file. When it is hit: the
+// oldest entries go, and a run that meets their texts parses them again.
+fn factsMax() -> int in 1..1_000_000:
+  40_000
+
+// The key of `text`'s facts.
+fn testFactsKey(text: str) -> str:
+  hash.sha256(text.bytes()).finish().hex()
+
+// The facts of parsing `text`.
+fn factsOfText(text: str) -> FileFacts:
+  program = syntax(text)
+  if program is Program:
+    mut cases: List<FactCase> = []
+    for test in program.tests:
+      now cases.push(FactCase(line: test.line, name: test.name, spans: test.spans))
+    return FileFacts(parsed: true, tests: hasTests(program), main: hasMain(program), cases: cases)
+  FileFacts(parsed: false, tests: false, main: false, cases: [])
+
+// `text`'s facts: from `memo` when it knows them, else parsed and kept
+// there.
+fn factsFor(mut memo: FactsMemo, text: str) -> FileFacts:
+  if not memo.on: return factsOfText(text)
+  key = testFactsKey(text)
+  if got := memo.known.get(key):
+    factsTouch(mut memo, key)
+    return got
+  facts = factsOfText(text)
+  mut known = memo.known
+  now known[key] = facts
+  now memo.known = known
+  mut order = memo.order
+  now order.push(key)
+  now memo.order = order
+  mut added = memo.added
+  now added.push(key)
+  now memo.added = added
+  factsTouch(mut memo, key)
+  facts
+
+// Whether `facts` can be written as lines: no case name holds a newline
+// (a line ends each name).
+fn factsWritable(facts: FileFacts) -> bool:
+  facts.cases.all(c => not c.name.contains("\n") and not c.name.contains("\r"))
+
+fn factsFlag(b: bool) -> str:
+  if b: "1" else: "0"
+
+// The facts file's lines of `key`'s `facts`: `F <key> <parsed><tests><main>
+// <cases>`, then one `C <line> <spans> <name>` per case, the spans as
+// `first:last` joined by ',' ("-" for none).
+fn factsLines(key: str, facts: FileFacts) -> List<str>:
+  mut out = [
+    f'F ${key} ${factsFlag(facts.parsed)}${factsFlag(facts.tests)}${factsFlag(facts.main)} ${facts.cases.length()}'
+  ]
+  for c in facts.cases:
+    mut parts: List<str> = []
+    for span in c.spans:
+      (first, last) = span
+      now parts.push(f'${first}:${last}')
+    spans = if parts.length() == 0: "-" else: parts.join(",")
+    now out.push(f'C ${c.line} ${spans} ${c.name}')
+  out
+
+// The first line of a facts file, naming its form.
+fn factsHeader() -> str:
+  "lsc test-facts 1"
+
+// The order a write keeps `memo`'s keys in, oldest first: those this run
+// didn't touch, then those it found or learned (`touched`), so a text in
+// use stays however many others are learned.
+fn factsKeptOrder(memo: FactsMemo) -> List<str>:
+  mut out: List<str> = []
+  for key in memo.order:
+    if not memo.touched_set.has(key): now out.push(key)
+  for key in memo.touched:
+    now out.push(key)
+  out
+
+// The facts file's text for `memo`: its newest `max` entries that can be
+// written (`factsKeptOrder`), oldest first.
+fn factsText(memo: FactsMemo, max: int = factsMax()) -> str:
+  let keys = factsKeptOrder(memo)
+  if keys.length() > max:
+    now keys = keys.slice(keys.length().sub(max, saturate), keys.length()) ?: []
+  mut lines: List<str> = [factsHeader()]
+  for key in keys:
+    if facts := memo.known.get(key):
+      if factsWritable(facts):
+        for line in factsLines(key, facts):
+          now lines.push(line)
+  lines.join("\n") + "\n"
+
+fn factsInt(word: str) -> int | null:
+  if word == "" or word.length() > 9: return null
+  if not word.chars().all(c => "0123456789".contains(c)): return null
+  n = int.parse(word)
+  if n is int: return n
+  null
+
+fn factsSpans(word: str) -> List<(int, int)> | null:
+  if word == "-": return []
+  mut out: List<(int, int)> = []
+  for part in word.split(","):
+    at = part.indexOf(":") ?: return null
+    a = factsInt(part.slice(0, at) ?: "") ?: return null
+    b = factsInt(part.slice(at.add(1, saturate)) ?: "") ?: return null
+    now out.push((a, b))
+  out
+
+// The memo a facts file's `text` gives: every whole entry up to the first
+// line that doesn't read; none for another form's file.
+fn factsOfFile(text: str, on: bool = true) -> FactsMemo:
+  mut memo = emptyFacts(on)
+  lines = text.split("\n")
+  if (lines.get(0) ?: "") != factsHeader(): return memo
+  let i = 1
+  while i < lines.length():
+    line = lines.get(i) ?: break
+    if line == "": break
+    words = line.split(" ")
+    if (words.get(0) ?: "") != "F" or words.length() != 4: break
+    key = words.get(1) ?: ""
+    bits = words.get(2) ?: ""
+    count = factsInt(words.get(3) ?: "") ?: break
+    if key.length() != 64 or bits.length() != 3: break
+    mut cases: List<FactCase> = []
+    let j = 0
+    let ok = true
+    while j < count:
+      c = lines.get(i.add(1, saturate).add(j, saturate)) ?: ""
+      rest = c.stripPrefix("C ") ?: ""
+      sp1 = rest.indexOf(" ") ?: -1
+      if sp1 < 0:
+        now ok = false
+        break
+      after = rest.slice(sp1.add(1, saturate)) ?: ""
+      sp2 = after.indexOf(" ") ?: -1
+      if sp2 < 0:
+        now ok = false
+        break
+      at_line = factsInt(rest.slice(0, sp1) ?: "")
+      spans = factsSpans(after.slice(0, sp2) ?: "")
+      if at_line is int and spans is List<(int, int)>:
+        now cases.push(
+          FactCase(line: at_line, name: after.slice(sp2.add(1, saturate)) ?: "", spans: spans)
+        )
+      else:
+        now ok = false
+        break
+      now j = j.add(1, saturate)
+    if not ok: break
+    mut known = memo.known
+    now known[
+      key
+    ] = FileFacts(
+      parsed: (bits.slice(0, 1) ?: "") == "1"
+      tests: (bits.slice(1, 2) ?: "") == "1"
+      main: (bits.slice(2, 3) ?: "") == "1"
+      cases: cases
+    )
+    now memo.known = known
+    mut order = memo.order
+    now order.push(key)
+    now memo.order = order
+    now i = i.add(1, saturate).add(count, saturate)
+  memo
+
+// Whether facts are kept, from `LSC_TEST_FACTS`'s value: all but "off".
+fn factsOn(value: str) -> bool:
+  value != "off"
+
+// The name of this lsc's facts file in a facts folder, or "" with no
+// identity of its own.
+fn factsName[args, fs.read]() -> str:
+  own <= ownIdentity()
+  if own == "": return ""
+  hash.sha256(own.bytes()).finish().hex().slice(0, 32) ?: ""
+
+// The facts file of this lsc in the cache home, or "" where there is none:
+// no cache home, or no identity of its own.
+fn factsPath[args, env, fs.read]() -> str:
+  dir = cacheHomeDir("test-facts") ?: return ""
+  name <= factsName()
+  if name == "": return ""
+  under(dir, name)
+
+// This lsc's facts file in the folder `LSC_TEST_FACTS_READ` names (`dir`),
+// a copy the run only reads, or "" for none.
+fn factsReadPath[args, fs.read](dir: str) -> str:
+  if dir == "": return ""
+  name <= factsName()
+  if name == "": return ""
+  under(dir, name)
+
+// `more`'s entries added to `base` where it lacks them, in `more`'s order
+// after `base`'s.
+fn factsMerged(base: FactsMemo, more: FactsMemo) -> FactsMemo:
+  mut known = base.known
+  mut order = base.order
+  for key in more.order:
+    if known.has(key): continue
+    if facts := more.known.get(key):
+      now known[key] = facts
+      now order.push(key)
+  FactsMemo(...base, known: known, order: order)
+
+fn factsFileAt[fs.read](path: str, on: bool) -> FactsMemo:
+  if path == "": return emptyFacts(on)
+  read <= fs.readTextStrict(path)
+  if read is IoError: return emptyFacts(on)
+  factsOfFile(read, on)
+
+// The memo a run starts from: `read_path`'s facts (a copy it only reads),
+// then `path`'s, its own; none where a file is missing (a miss), and none
+// at all with `on` false.
+fn readFacts[fs.read](path: str, on: bool, read_path: str = "") -> FactsMemo:
+  if not on: return emptyFacts(false)
+  given <= factsFileAt(read_path, on)
+  own <= factsFileAt(path, on)
+  factsMerged(given, own)
+
+// How old a temporary facts file must be for a write to remove it: a run
+// that left one was killed between its write and its rename (a part's
+// time limit). Harm it prevents: such files kept in a build cache for
+// good. When it is hit: the file goes; a write still under way is never
+// that old.
+fn factsStaleMs() -> int in 1..86_400_000:
+  3_600_000
+
+// Writes `memo` to `path` when the run learned something, through a
+// temporary file of its own (`nonce`) and a rename; a write that fails
+// leaves the file as it was. It first removes the temporary facts files
+// in the folder over `factsStaleMs` old at `now_ms`.
+fn writeFacts[fs.read, fs.write](path: str, memo: FactsMemo, nonce: str, now_ms: int) -> null:
+  if not memo.on or path == "" or memo.added.length() == 0: return null
+  dir = parentDir(path)
+  if dir != "":
+    _ <= fs.makeDirs(dir)
+    names <= fs.list(dir)
+    if names is List<str>:
+      for name in names:
+        if not name.endsWith(".tmp"): continue
+        old = under(dir, name)
+        info <= fs.info(old)
+        if info is IoError: continue
+        age_ms = now_ms.sub(info.modifiedNs / 1_000_000, saturate)
+        if age_ms > factsStaleMs(): _ <= fs.remove(old)
+  text = factsText(memo)
+  writing = path + f'.${nonce}.tmp'
+  wrote <= fs.writeText(writing, text, createNew: true, mode: 0o600)
+  if wrote is IoError: return null
+  moved <= fs.rename(writing, path)
+  if moved is IoError: _ <= fs.remove(writing)
+  null

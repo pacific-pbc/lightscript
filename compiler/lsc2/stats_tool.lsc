@@ -1,0 +1,343 @@
+// `lsc stats` (docs/timings-log.md, "lsc stats"): p50, p90, p99, max and the count of the wall
+// times in the timings log's records (timings_log.lsc), grouped by command and, with `--by`, by
+// repo, host, lane or source. By default it reads the fleet's records, which the hourly collector
+// mirrors into `timings-fleet/` in lsc's state folder; `--local` reads this host's own log, and
+// `--file` the files it names. Every line counts, so two equal records (a no-op command run twice
+// in one second) are two; the collector takes each record once.
+
+fn statsUsage() -> str:
+  "usage: lsc stats [--since <n>m|h|d] [--by command|repo|host|lane|source] [--repo <repo>] [--command <command>] [--local] [--file <file>]...\n  p50, p90, p99, max and n of each command's wall time, in ms, over the fleet's\n  timings records (timings-fleet/ in lsc's state folder), this host's log with\n  --local, or the files given with --file; --since 24h and --by command by default"
+
+// What `lsc stats` was asked for.
+struct StatsOptions:
+  since_s: int
+  since_text: str
+  by: str
+  repo: str
+  command: str
+  local: bool
+  files: List<str>
+
+// `24h`, `90m` or `7d` in seconds, or null where it is none of these.
+fn statsSince(text: str) -> int | null:
+  if text.length() < 2: return null
+  unit = text.slice(text.length().sub(1, saturate), text.length()) ?: ""
+  digits = text.slice(0, text.length().sub(1, saturate)) ?: ""
+  n = diagU64(digits) ?: return null
+  if n < 0 or n > 100000: return null
+  if unit == "m": return n.mul(60, saturate)
+  if unit == "h": return n.mul(3600, saturate)
+  if unit == "d": return n.mul(86400, saturate)
+  null
+
+// The words of `lsc stats`, or what is wrong with them.
+fn statsOptions(given: List<str>) -> StatsOptions | str:
+  let since_s = 86400
+  let since_text = "24h"
+  let by = "command"
+  let repo = ""
+  let command = ""
+  let local = false
+  mut files: List<str> = []
+  let i = 0
+  while i < given.length():
+    word = given.get(i) ?: ""
+    value = given.get(i.add(1, saturate)) ?: ""
+    now i = i.add(1, saturate)
+    if word == "--local":
+      now local = true
+      continue
+    if not ["--since", "--by", "--repo", "--command", "--file"].contains(word):
+      return f'`lsc stats` takes no `${word}`'
+    if i >= given.length(): return f'`${word}` needs a value'
+    now i = i.add(1, saturate)
+    if word == "--since":
+      seconds = (
+        statsSince(value)
+        ?: return f'`--since` takes a number then m, h or d, as `24h`, not `${value}`'
+      )
+      now since_s = seconds
+      now since_text = value
+    elif word == "--by":
+      if not ["command", "repo", "host", "lane", "source"].contains(value):
+        return f'`--by` takes command, repo, host, lane or source, not `${value}`'
+      now by = value
+    elif word == "--repo":
+      now repo = value
+    elif word == "--command":
+      now command = value
+    else:
+      now files.push(value)
+  if local and files.length() > 0: return "give `--local` or `--file`, not both"
+  StatsOptions(
+    since_s: since_s
+    since_text: since_text
+    by: by
+    repo: repo
+    command: command
+    local: local
+    files: files
+  )
+
+// One record's part that `lsc stats` reads.
+struct StatsRecord:
+  time: int
+  command: str
+  group: str
+  repo: str
+  wall_ms: int
+
+// The record a line holds, with its `by` field as its group ("-" where it
+// has none), or null where the line is not an object with a `wall_ms` and
+// a `time`: a record needs both written as unsigned decimal integer
+// digits; fractional, exponent and string forms are skipped.
+fn statsRecord(line: str, by: str) -> StatsRecord | null:
+  p = diagParse(line) ?: return null
+  root = p.values.get(p.root) ?: return null
+  if root.kind != "object": return null
+  wall = diagNumberAt(p, diagMember(p, p.root, "wall_ms")) ?: return null
+  time = diagNumberAt(p, diagMember(p, p.root, "time")) ?: return null
+  command = diagField(p, p.root, "command")
+  let group = ""
+  if by != "command": now group = diagField(p, p.root, by)
+  StatsRecord(
+    time: time.value
+    command: if command == "": "-" else: command
+    group: if group == "": "-" else: group
+    repo: diagField(p, p.root, "repo")
+    wall_ms: wall.value
+  )
+
+// The value at percentile `pct` of `sorted`, by nearest rank: the least
+// value at or above `pct` percent of them; 0 for none.
+fn statsPercentile(sorted: List<int>, pct: int in 1..100) -> int:
+  n = sorted.length()
+  if n == 0: return 0
+  rank = n.mul(pct, saturate).add(99, saturate) / 100
+  at = if rank > 0: rank.sub(1, saturate) else: 0
+  sorted.get(at) ?: (sorted.get(n.sub(1, saturate)) ?: 0)
+
+// One row of the table: its group, its command and its wall times,
+// least first.
+struct StatsRow:
+  group: str
+  command: str
+  walls: List<int>
+
+// Records by group, then command, then wall time.
+fn statsOrder(a: StatsRecord, b: StatsRecord) -> Ordering:
+  by_group = a.group.compare(b.group)
+  if by_group != 0: return by_group
+  by_command = a.command.compare(b.command)
+  if by_command != 0: return by_command
+  a.wall_ms.compare(b.wall_ms)
+
+// The rows of `records`, sorted by group then command, each with its
+// wall times least first: one sort, then each run of one group and
+// command cut off in one pass. Each run's wall-time list remains
+// unshared while it grows, avoiding copies caused by sharing. Capacity
+// growth can still copy its buffer; grouping uses one O(n log n) sort
+// followed by an amortized linear pass.
+fn statsRows(records: List<StatsRecord>) -> List<StatsRow>:
+  sorted = records.sortedWith((a, b) => statsOrder(a, b))
+  mut rows: List<StatsRow> = []
+  let group = ""
+  let command = ""
+  let mut walls: List<int> = []
+  for r in sorted:
+    if walls.length() > 0 and (r.group != group or r.command != command):
+      now rows.push(StatsRow(group: group, command: command, walls: walls))
+      now walls = []
+    now group = r.group
+    now command = r.command
+    now walls.push(r.wall_ms)
+  if walls.length() > 0: now rows.push(StatsRow(group: group, command: command, walls: walls))
+  rows
+
+// `text` and spaces after it to `width`.
+fn statsPad(text: str, width: int) -> str:
+  let out = text
+  while out.length() < width:
+    now out = out + " "
+  out
+
+// The table of `rows`, with the `by` column first where it is not
+// `command`.
+fn statsTable(rows: List<StatsRow>, by: str) -> str:
+  grouped = by != "command"
+  mut lines: List<List<str>> = []
+  mut head: List<str> = []
+  if grouped: now head.push(by)
+  for name in ["command", "n", "p50", "p90", "p99", "max"]:
+    now head.push(name)
+  now lines.push(head)
+  for row in rows:
+    walls = row.walls
+    mut cells: List<str> = []
+    if grouped: now cells.push(row.group)
+    now cells.push(row.command)
+    now cells.push(f'${walls.length()}')
+    now cells.push(f'${statsPercentile(walls, 50)}')
+    now cells.push(f'${statsPercentile(walls, 90)}')
+    now cells.push(f'${statsPercentile(walls, 99)}')
+    now cells.push(f'${walls.get(walls.length().sub(1, saturate)) ?: 0}')
+    now lines.push(cells)
+  mut widths: List<int> = []
+  let column = 0
+  while column < head.length():
+    let width = 0
+    for cells in lines:
+      cell = cells.get(column) ?: ""
+      if cell.length() > width: now width = cell.length()
+    now widths.push(width)
+    now column = column.add(1, saturate)
+  mut out: List<str> = []
+  for cells in lines:
+    mut padded: List<str> = []
+    let c = 0
+    for cell in cells:
+      last = c == cells.length().sub(1, saturate)
+      now padded.push(if last: cell else: statsPad(cell, widths.get(c) ?: 0))
+      now c = c.add(1, saturate)
+    now out.push(padded.join("  "))
+  out.join("\n") + "\n"
+
+// The folder the collector mirrors the fleet's records into: beside the
+// local log's default place.
+fn statsFleetDir[env]() -> str | null:
+  state = diagValue("XDG_STATE_HOME") ?: ""
+  if state.startsWith("/"): return diagJoin(diagJoin(state, "lightscript"), "timings-fleet")
+  home = diagValue("HOME") ?: ""
+  if home == "": return null
+  diagJoin(home, ".local/state/lightscript/timings-fleet")
+
+// Days from 1970-01-01 to the first of `month` in `year`, in the
+// proleptic Gregorian calendar (H. Hinnant's days_from_civil).
+fn statsDaysTo(year: int in 1970..10001, month: int in 1..12) -> int:
+  y = if month <= 2: year - 1 else: year
+  era = y / 400
+  yoe = y - era * 400
+  shifted = if month > 2: month - 3 else: month + 9
+  doy = (153 * shifted + 2) / 5
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+
+// Where the month in a fleet file's name ends, in Unix seconds: the first
+// second of the month after the `-<yyyy>-<mm>` that ends its name before
+// `.jsonl`, as the collector names its files (tools/lsc-telemetry,
+// `<host>.<account>-<yyyy-mm>.jsonl`, `import-<source>-<yyyy-mm>.jsonl`);
+// null for a name with no month.
+fn statsMonthEnd(name: str) -> int | null:
+  if not name.endsWith(".jsonl"): return null
+  stem = name.slice(0, name.length().sub(6, saturate)) ?: return null
+  if stem.length() < 8: return null
+  tail = stem.slice(stem.length().sub(8, saturate), stem.length()) ?: return null
+  bytes = tail.bytes()
+  let at = 0
+  for b in bytes:
+    c = int(b)
+    dash = at == 0 or at == 5
+    if dash and c != 45: return null
+    if not dash and not isDigit(c): return null
+    now at = at.add(1, saturate)
+  year = diagUnsigned(tail.slice(1, 5) ?: "", 10000) ?: return null
+  month = diagUnsigned(tail.slice(6, 8) ?: "", 12) ?: return null
+  // Four digits cannot pass 9999; the check proves `statsDaysTo`'s
+  // range to the compiler.
+  if year < 1970 or year > 9999 or month < 1 or month > 12:
+    return null
+  next = if month == 12: statsDaysTo(year + 1, 1) else: statsDaysTo(year, month + 1)
+  next.mul(86400, saturate)
+
+// Whether `e` says the file or folder is not there, rather than that it
+// cannot be read.
+fn statsMissing(e: IoError) -> bool:
+  ioKindWord(e) == "notFound" or e.message == "not found"
+
+// Whether the fleet file `name` is passed over at `cutoff`: its name's
+// month ended at or before the window's start (`statsMonthEnd`).
+fn statsFleetPassed(name: str, cutoff: int) -> bool:
+  ended = statsMonthEnd(name) ?: return false
+  ended <= cutoff
+
+// The files to read, or what is wrong. A fleet file whose name's month
+// ended at or before `cutoff` (Unix seconds) holds no record in the
+// window, so it is passed over unread (`statsMonthEnd`); a name with no
+// month is read.
+fn statsFiles[env, fs.read](options: StatsOptions, cutoff: int) -> List<str> | str:
+  if options.files.length() > 0: return options.files
+  if options.local:
+    path = timingsPath() ?: return "the timings log is off (`LSC_TIMINGS_LOG=off`)"
+    return [diagRotated(path), path]
+  dir = (
+    statsFleetDir()
+    ?: return "no fleet data: neither XDG_STATE_HOME nor HOME is set; pass `--local` for this host's log"
+  )
+  listed <= fs.list(dir)
+  if listed is IoError:
+    if not statsMissing(listed):
+      return f'cannot list ${dir}: ${listed.message}; pass `--local` for this host\'s log'
+    return f'no fleet data in ${dir}: the folder is missing, so the hourly collector has shipped none here; pass `--local` for this host\'s log'
+  mut files: List<str> = []
+  let passed = 0
+  for name in listed.sorted():
+    if not name.endsWith(".jsonl"): continue
+    if statsFleetPassed(name, cutoff):
+      now passed = passed.add(1, saturate)
+      continue
+    now files.push(diagJoin(dir, name))
+  // Fleet files that are all older than the window give no records, not
+  // a missing collector.
+  if files.length() == 0 and passed == 0:
+    return f'no fleet data in ${dir}: the hourly collector has shipped none here; pass `--local` for this host\'s log'
+  files
+
+fn statsTool[clock, env, fs.read, log](given: List<str>) -> int in 0..255:
+  if given.contains("--help") or given.contains("-h"):
+    _ <= log.out(statsUsage())
+    return 0
+  read_options = statsOptions(given)
+  if read_options is str:
+    _ <= log.err(errorLine(read_options + "\n" + statsUsage()))
+    return 1
+  options = read_options
+  cutoff = (clock.nowMs() / 1000).sub(options.since_s, saturate)
+  found <= statsFiles(options, cutoff)
+  if found is str:
+    _ <= log.err(errorLine(found))
+    return 1
+  mut records: List<StatsRecord> = []
+  let files_read = 0
+  let unread = 0
+  for file in found:
+    read <= fs.readBytes(file)
+    if read is IoError:
+      // Missing local logs, including their rotations, and fleet files
+      // removed after listing are skipped. Other read failures are
+      // reported on stderr and cause exit 1. Every input named with
+      // `--file` must be read.
+      if options.files.length() > 0:
+        _ <= log.err(errorLine(f'cannot read ${file}: ${read.message}'))
+        return 1
+      if not statsMissing(read):
+        _ <= log.err(errorLine(f'cannot read ${file}: ${read.message}; its records are left out'))
+        now unread = unread.add(1, saturate)
+      continue
+    now files_read = files_read.add(1, saturate)
+    for line in read.textLossy().split("\n"):
+      if line == "": continue
+      record = statsRecord(line, options.by) ?: continue
+      if record.time < cutoff: continue
+      if options.repo != "" and record.repo != options.repo: continue
+      if options.command != "" and record.command != options.command: continue
+      now records.push(record)
+  rows = statsRows(records)
+  status = if unread > 0: 1 else: 0
+  if rows.length() == 0:
+    _ <= log.out(f'no records from the last ${options.since_text} in ${files_read} files')
+    return status
+  _ <= log.outBytes(statsTable(rows, options.by).bytes())
+  _ <= log.out(
+    f'${records.length()} records from the last ${options.since_text} in ${files_read} files'
+  )
+  status

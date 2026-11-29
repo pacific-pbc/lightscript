@@ -1,0 +1,700 @@
+// Checked entries (N9): a task
+// starts on an 8 KiB segment of stack
+// (runtime/tasks.lsc), and a call that would
+// overrun the segment runs on a new one instead.
+//
+// A checked function keeps its index as its entry, and its ops move to a
+// new index, its body, which follows the entry. The entry is a function
+// with no frame whose one op is a `codegen.StackCheck`: it reads this
+// thread's worker from the tasks unit's thread-local
+// `lsc.tasks.current_worker` and tests in place, as runtime/tasks.lsc's
+// `stackFits` does, whether the body's bound fits between the stack
+// pointer and the worker's stack limit. If it does, the entry goes on to
+// the body as a tail call goes, so the body runs as if the entry's caller
+// had called it, with no frame or call of the entry's own, as the Rust
+// lsc's entry tail-calls its body once LLVM inlines `lsc_stack_fits` there.
+// If not, it goes on to the function's slow path, which stores
+// the arguments in a packet in its own frame, and `lsc_stack_call` runs
+// the function's adapter on a new segment: the adapter calls the body with
+// the packet's words and stores the result after them, where the slow
+// path reads it.
+//
+// A bound covers the body's own frame and the deepest chain of calls that
+// it makes into functions with no entry: lsc2's helpers and the runtime
+// units' functions, which run on the caller's segment unchecked, as the
+// Rust lsc's runtime functions do. Each frame is estimated high: 16 bytes
+// a value where a target keeps 8, and 256 bytes besides.
+//
+// A call through an address adds nothing to a bound. So each function
+// that runs in place on a task's segment when called through an address
+// has an entry of its own: the program's functions, those lsc2 makes, and
+// the units' `checkedCallbacks`
+//
+// A small function that calls no checked function is a leaf, as the Rust
+// lsc's `leaves` finds them: it keeps no entry, and each caller's bound
+// counts it. Else a call of it near a segment's end would take a segment of
+// its own, twice the size of the last, for a few hundred bytes.
+
+import codegen
+
+// The functions of a program that get entries, and what the entries use
+// of the tasks unit: `lsc_stack_call`, and the thread-local item of
+// `lsc.tasks.current_worker`.
+struct StackPlan:
+  checked: List<int>
+  call: int
+  worker: int
+
+// A runtime unit's function, by the unit's name and its own.
+struct UnitFunction:
+  unit: str
+  name: str
+
+// The units' functions that a unit calls through an address in place, on
+// the caller's task segment, each of which gets a checked entry, as the
+// program's functions do (units.lsc, `lowerDone`):
+//
+// 1. The drop callbacks, which a release calls through a buffer's drop
+//    slot, one inside another where a drop releases more.
+// 2. The tasks unit's `event`, which every channel operation calls
+//    through `eventHook`.
+// 3. `taskJoin`, which `taskStart` calls when a task ends; the channels
+//    unit's `channelClose`, which `serviceSpawn` calls; and services'
+//    `packetDrop`, which `taskDrop` calls.
+// 4. The looks of a select's Watch and signals arms,
+//    `lsc_watch_next_timeout` and `lsc_signals_next_timeout`. The program
+//    puts their addresses in the arms (lower_select.lsc, `selectLook`),
+//    and the channels unit's `selectTry` calls them.
+// 5. The core unit's `stopWake`, which the tasks unit's `stopNudge` calls
+//    after each stop request (`h.cancel()`, a failed sibling's stop, a
+//    failure's exit): it takes the core lock, may make the wake pipe and
+//    writes to it.
+//
+// A name can repeat across units, so each is named with its unit.
+// tests/compiler_lsc2_n9.rs checks the list against runtime/ and lsc2's
+// own unit: every address-taken function is listed there with where it
+// runs, and every drop callback is on this list.
+fn checkedCallbacks() -> List<UnitFunction>:
+  [
+    UnitFunction(unit: "channels", name: "channelDrop")
+    UnitFunction(unit: "channels", name: "channelClose")
+    UnitFunction(unit: "file-locks", name: "lockDrop")
+    UnitFunction(unit: "environment", name: "dropStrings")
+    UnitFunction(unit: "strings", name: "dropStrings")
+    UnitFunction(unit: "files", name: "handleDrop")
+    UnitFunction(unit: "services", name: "handleDrop")
+    UnitFunction(unit: "services", name: "runnerDrop")
+    UnitFunction(unit: "services", name: "packetDrop")
+    UnitFunction(unit: "core", name: "handleDrop")
+    UnitFunction(unit: "core", name: "processDrop")
+    UnitFunction(unit: "core", name: "signalsNextTimeout")
+    UnitFunction(unit: "core", name: "stopWake")
+    UnitFunction(unit: "io", name: "dropNames")
+    UnitFunction(unit: "maps", name: "dropMap")
+    UnitFunction(unit: "tasks", name: "taskDrop")
+    UnitFunction(unit: "tasks", name: "event")
+    UnitFunction(unit: "tasks", name: "taskJoin")
+    UnitFunction(unit: "watch", name: "watchDrop")
+    UnitFunction(unit: "watch", name: "watchNextTimeout")
+    UnitFunction(unit: "lsc2", name: "capDrop")
+    UnitFunction(unit: "lsc2", name: "ed25519KeyDrop")
+  ]
+
+// What the leaves and the bounds read of one function, from one walk of all the ops (`opsFacts`),
+// so that no round of `leaves` and no bound walks its ops again: its `Enter`; how many ops it has,
+// its `Enter` included; its frame's facts (`frameBytes`): the end of its widest frame area and the
+// arguments of its widest call, in words, and whether it has an `Asm` or a `PrintBytes`; whether it
+// calls through an address; and the callee of each of its `Call`s, in order.
+struct FunctionOps:
+  enter: codegen.Enter
+  count: int
+  area: int
+  args: int
+  asm: bool
+  line: bool
+  through: bool
+  calls: List<int>
+
+// Each function of a list of ops, by index (`FunctionOps`), and whether any
+// op calls each index (a `Call`) and whether any takes its address (a
+// `FuncAddr`): by index from 0 up to the program's functions in a list,
+// and any other index, such as a call of no function, in a map
+// (`Flags`).
+struct OpsFacts:
+  functions: Map<int, FunctionOps>
+  called: Flags
+  taken: Flags
+
+// The indexes flagged: each one from 0 up to `below`'s length by its place
+// there, and any other in `beyond`.
+struct Flags:
+  below: List<bool>
+  beyond: Map<int, bool>
+
+// What the checked entries add to a program's ops (`checkedEntries`):
+// each entry's ops and then its body's `Enter`, by the function's index;
+// the adapters and slow paths, which follow every function; and how many
+// functions they add.
+struct CheckedEntries:
+  entries: Map<int, List<codegen.Op>>
+  after: List<codegen.Op>
+  added: int
+  // Each checked function whose slow path, with what
+  // `lsc_stack_call` takes below it, would not fit in the reserve
+  // (`slowFrameBytes`, `stackCallReserve`, `stackReserve`), with its
+  // parameter count, in the order of `plan.checked`.
+  too_wide: List<(int, int)> = []
+  // Each checked function whose own frame is larger than the build's whole stack budget, `--stack`,
+  // with that frame's bytes (`leastFrameBytes`), in the order of `plan.checked`: no segment could
+  // ever hold it, so the build refuses it rather than stop when it is first called, or warns of it
+  // where nothing reaches it (units.lsc, `lowerDone`).
+  too_big: List<(int, int)> = []
+
+// The checked entries of the program whose ops are `runs` joined in order and whose functions are
+// `funcs`: a checked entry, an adapter and a slow path for each function of `plan.checked`. The
+// bodies, adapters and slow paths take new indexes after `funcs`: function `checked[k]`'s body is
+// `funcs` + 3k, its adapter the one after and its slow path the one after that. Each entry comes
+// just before its body, and the adapters and slow paths after every function (`enteredRuns`). Each
+// run is a run of whole functions (`lowerDone`): where there is more than one, each run's facts are
+// found in a task of its own (`runsFacts`). The facts go when this returns, before the runs are
+// joined.
+fn checkedEntries[task](
+  runs: List<List<codegen.Op>>
+  funcs: int
+  plan: StackPlan
+  stack: int = 0
+) -> CheckedEntries:
+  facts <= runsFacts(runs, funcs)
+  functions = facts.functions
+  leaf = leaves(facts, plan.checked)
+  mut checked = Map<int, int>()
+  let k = 0
+  for index in plan.checked:
+    if functions.has(index) and not checked.has(index) and not leaf.has(index):
+      now checked[index] = funcs.add(k.mul(3, saturate), saturate)
+      now k = k.add(1, saturate)
+  // Each entry and its body's `Enter`, by the function's index, and the
+  // adapters and slow paths; in the order of `plan.checked`, in which
+  // `deep` fills.
+  mut deep = Map<int, int>()
+  mut entries = Map<int, List<codegen.Op>>()
+  mut after: List<codegen.Op> = []
+  mut too_big: List<(int, int)> = []
+  mut big = Map<int, bool>()
+  mut too_wide: List<(int, int)> = []
+  for index in plan.checked:
+    f = functions.get(index) ?: continue
+    least = leastFrameBytes(f)
+    if stack > 0 and least > stack and not big.has(index):
+      now big[index] = true
+      now too_big.push((index, least))
+    body = checked.get(index) ?: continue
+    if entries.has(index): continue
+    need = slowFrameBytes(f.enter.params).add(stackCallReserve(), saturate)
+    if need > stackReserve(): now too_wide.push((index, f.enter.params))
+    own = frameBytes(f)
+    below = uncheckedCalls(functions, checked, f, mut deep)
+    bound = roundUp16(own.add(below, saturate))
+    now entries[index] = entryOps(f.enter, body, bound, plan)
+    adapter = body.add(1, saturate)
+    for op in adapterOps(adapter, body, f.enter.params):
+      now after.push(op)
+    for op in slowOps(body.add(2, saturate), adapter, f.enter.params, bound, plan):
+      now after.push(op)
+  CheckedEntries(
+    entries: entries
+    after: after
+    added: checked.length().mul(3, saturate)
+    too_big: too_big
+    too_wide: too_wide
+  )
+
+// `runs` joined in order, as one run, each function of `made.entries` entered through its checked
+// entry: the entry's ops, then its body's `Enter`, in place of its own `Enter`; then `made.after`.
+// This is the tail's one copy of every op that no task shares: at stage 2 `concat` saves little
+// over `push`.
+//
+// This join was the self-build's peak: a stage 1 under the release's
+// 4 GiB `--memory` came within 0.3 GiB of it, as each op is a
+// union held in place in its list. So the joined list is made once, at
+// its whole length (`repeat`), rather than grown by doubling, which
+// holds the old and the new buffer at once and leaves the old ones as
+// gaps; and the caller gives up `runs` (`now runs = enteredRuns(runs,
+// made)`, lower_moves.lsc), so each run's list goes as soon as it is
+// copied.
+fn enteredRuns(runs: List<List<codegen.Op>>, made: CheckedEntries) -> List<List<codegen.Op>>:
+  mut left = runs
+  let total = made.after.length()
+  for run in left:
+    for op in run:
+      if op is codegen.Enter:
+        if entry := made.entries.get(op.index):
+          now total = total.add(entry.length(), saturate)
+          continue
+      now total = total.add(1, saturate)
+  filler: codegen.Op = codegen.Enter(index: -1, params: 0, values: 0, kept: 0, noinline: false)
+  one: List<codegen.Op> = [filler]
+  mut ops = one.repeat(total)
+  let i = 0
+  let at = 0
+  while at < left.length():
+    run = left.get(at) ?: []
+    if at >= 0 and at < left.length(): now left[at] = []
+    for op in run:
+      if op is codegen.Enter:
+        if entry := made.entries.get(op.index):
+          for entered in entry:
+            if i >= 0 and i < ops.length(): now ops[i] = entered
+            now i = i.add(1, saturate)
+          continue
+      if i >= 0 and i < ops.length(): now ops[i] = op
+      now i = i.add(1, saturate)
+    now at = at.add(1, saturate)
+  for op in made.after:
+    if i >= 0 and i < ops.length(): now ops[i] = op
+    now i = i.add(1, saturate)
+  [ops]
+
+// `enteredRuns`' ops, kept as runs: each run of `runs` entered in a task
+// of its own (`enteredRun`), the last with `made.after` after it, so the
+// runs joined in order are `enteredRuns`' one list.
+// The native build encodes each run as a part of its own, so no serial
+// pass copies every op. The tasks are started and given to the caller,
+// which waits for them (`lowerDone`).
+//
+// With `give`, the tasks own what they read: each run's list leaves
+// `runs` as its task starts, and the caller lets go of `made` before it
+// waits, so the last reference to a run's ops is its task's and they are
+// freed on that task's thread, beside the other runs', not on the thread
+// that joins them when its function returns (drop_later.lsc;
+// `LSC_FREE_OFF_PATH=off` keeps them in the caller).
+fn enteringRuns[task](
+  mut runs: List<List<codegen.Op>>
+  made: CheckedEntries
+  give: bool
+) -> List<Task<List<codegen.Op>>>:
+  no_ops: List<codegen.Op> = []
+  mut entering: List<Task<List<codegen.Op>>> = []
+  let after: List<codegen.Op> = made.after
+  let at = 0
+  last = runs.length().sub(1, saturate)
+  while at < runs.length():
+    let run: List<codegen.Op> = runs.get(at) ?: []
+    if give and at >= 0 and at < runs.length(): now runs[at] = []
+    now entering.push(task enteredRun(run, made, if at == last: after else: no_ops))
+    now run = []
+    now at = at.add(1, saturate)
+  entering
+
+// A `CheckedEntries` with nothing in it, what `lowerDone` holds until
+// `checkedEntries` gives its own, and what it holds again, where it gives
+// the runs to their tasks (`off_path`), once `enteringRuns` has started
+// them with the real one.
+fn noChecked() -> CheckedEntries:
+  no_entries = Map<int, List<codegen.Op>>()
+  no_ops: List<codegen.Op> = []
+  CheckedEntries(entries: no_entries, after: no_ops, added: 0)
+
+// How many ops `runs` and `made` (its entries' and its adapters') still
+// hold: what the thread that holds them frees when it lets go.
+// `lowerDone` counts them as it returns on the entered-runs path
+// (`LinkedUnits.held`), which is 0 where it gave them to the entering
+// tasks (`enteringRuns`).
+fn opsHeld(runs: List<List<codegen.Op>>, made: CheckedEntries) -> int:
+  let held = made.after.length()
+  for index in made.entries.keys():
+    if entry := made.entries.get(index): now held = held.add(entry.length(), saturate)
+  for run in runs:
+    now held = held.add(run.length(), saturate)
+  held
+
+// `run`'s ops, each function of `made.entries` entered through its
+// checked entry, as `enteredRuns` enters it, then `after`. The list is
+// made once at its whole length (`repeat`), as `enteredRuns` makes its
+// join, so no run's list doubles while the other runs are held.
+fn enteredRun(
+  run: List<codegen.Op>
+  made: CheckedEntries
+  after: List<codegen.Op>
+) -> List<codegen.Op>:
+  let total = after.length()
+  for op in run:
+    if op is codegen.Enter:
+      if entry := made.entries.get(op.index):
+        now total = total.add(entry.length(), saturate)
+        continue
+    now total = total.add(1, saturate)
+  filler: codegen.Op = codegen.Enter(index: -1, params: 0, values: 0, kept: 0, noinline: false)
+  one: List<codegen.Op> = [filler]
+  mut out = one.repeat(total)
+  let i = 0
+  for op in run:
+    if op is codegen.Enter:
+      if entry := made.entries.get(op.index):
+        for entered in entry:
+          if i >= 0 and i < out.length(): now out[i] = entered
+          now i = i.add(1, saturate)
+        continue
+    if i >= 0 and i < out.length(): now out[i] = op
+    now i = i.add(1, saturate)
+  for op in after:
+    if i >= 0 and i < out.length(): now out[i] = op
+    now i = i.add(1, saturate)
+  out
+
+// `opsFacts` of `runs` joined in order, each run's in a task of its own
+// where there is more than one, then joined: a run is whole functions, so
+// a later function of an index stands, as it does in one walk, and a
+// function is called or taken where any run calls or takes it.
+fn runsFacts[task](runs: List<List<codegen.Op>>, indexes: int) -> OpsFacts:
+  if runs.length() <= 1: return opsFacts(runs.get(0) ?: [], indexes)
+  mut handles: List<Task<OpsFacts>> = []
+  for run in runs:
+    now handles.push(task opsFacts(run, indexes))
+  each <= handles
+  mut functions = Map<int, FunctionOps>()
+  mut called = noFlags(indexes)
+  mut called_beyond = Map<int, bool>()
+  mut taken = noFlags(indexes)
+  mut taken_beyond = Map<int, bool>()
+  for facts in each:
+    for index, f in facts.functions:
+      now functions[index] = f
+    orFlags(mut called, facts.called.below)
+    orFlags(mut taken, facts.taken.below)
+    for index, yes in facts.called.beyond:
+      if yes: now called_beyond[index] = true
+    for index, yes in facts.taken.beyond:
+      if yes: now taken_beyond[index] = true
+  OpsFacts(
+    functions: functions
+    called: Flags(below: called, beyond: called_beyond)
+    taken: Flags(below: taken, beyond: taken_beyond)
+  )
+
+// Each index that `more` flags flagged in `flags` too, which has a place
+// for it: every run's facts hold a list as long (`runsFacts`). A `for`
+// walk, as `get` costs about 110 ns an item at stage 2.
+fn orFlags(mut flags: List<bool>, more: List<bool>):
+  let i = 0
+  for yes in more:
+    if yes and i >= 0 and i < flags.length(): now flags[i] = true
+    now i = i.add(1, saturate)
+
+// The reserve below every checked frame, in bytes: runtime/tasks.lsc's
+// `stackReserve`, which tests/compiler_lsc2_n9.rs checks agrees. When a
+// checked entry's test fails, its slow path and then `lsc_stack_call` run
+// in it.
+fn stackReserve() -> int:
+  2048
+
+// What `lsc_stack_call` may take of the reserve below the slow path that
+// calls it, with the floor it keeps: runtime/tasks.lsc's
+// `stackReserveBudget` (768) and `stackReserveFloor` (256).
+fn stackCallReserve() -> int:
+  1024
+
+// A high estimate of the stack a slow path of a function of `params`
+// parameters takes: 8 bytes for each of its values and each word of its
+// packet (`slowOps`: `params` + 4 values, `params` + 1 words), and 128 for
+// its saved registers, frame record and rounding; measured at 1,080 bytes
+// for 60 parameters on x86_64, under this count's 1,128.
+fn slowFrameBytes(params: int) -> int:
+  params.add(4, saturate).add(params.add(1, saturate), saturate).mul(8, saturate).add(128, saturate)
+
+// Where a worker keeps its stack limit, in bytes: item 4 of the layouts in
+// runtime/tasks.lsc, which `setStackLimit` writes and `stackFits` reads.
+// tests/compiler_lsc2_n9.rs checks that the two agree.
+fn workerLimit() -> int:
+  104
+
+// The functions of `candidates` that keep no entry: each of at most
+// `leafOps` ops, called directly at least once and never by address, that
+// calls through no address and calls only functions with no entry and the
+// leaves found before it, with a bound of at most
+// `leafBytes`. So no function on a cycle of calls
+// is a leaf. Each round tests every candidate
+// against the leaves the rounds before it found.
+fn leaves(facts: OpsFacts, candidates: List<int>) -> Map<int, bool>:
+  mut found = Map<int, bool>()
+  let changed = true
+  while changed:
+    now changed = false
+    mut checked = Map<int, int>()
+    for index in candidates:
+      if not found.has(index): now checked[index] = 0
+    for index in candidates:
+      if found.has(index) or flagged(facts.taken, index) or not flagged(facts.called, index):
+        continue
+      f = facts.functions.get(index) ?: continue
+      if f.count > leafOps(): continue
+      if not callsNoChecked(f, checked): continue
+      mut deep = Map<int, int>()
+      below = uncheckedCalls(facts.functions, checked, f, mut deep)
+      if frameBytes(f).add(below, saturate) > leafBytes(): continue
+      now found[index] = true
+      now changed = true
+  found
+
+// The most ops a leaf has: the Rust lsc's `LEAF_INSTRUCTIONS`.
+fn leafOps() -> int:
+  64
+
+// The largest bound a leaf has, its callees' included: the Rust lsc's
+// `LEAF_BYTES`.
+fn leafBytes() -> int:
+  4096
+
+// Whether function `f` calls through no address and calls no function of
+// `checked`.
+fn callsNoChecked(f: FunctionOps, checked: Map<int, int>) -> bool:
+  if f.through: return false
+  for callee in f.calls:
+    if checked.has(callee): return false
+  true
+
+// Whether `flags` holds `index`.
+fn flagged(flags: Flags, index: int) -> bool:
+  if index >= 0 and index < flags.below.length(): return flags.below.get(index) ?: false
+  flags.beyond.has(index)
+
+// `index` flagged: in `below` where it has a place there, else in
+// `beyond`.
+fn setFlag(mut below: List<bool>, mut beyond: Map<int, bool>, index: int):
+  if index >= 0 and index < below.length():
+    now below[index] = true
+    return
+  now beyond[index] = true
+
+// No index flagged, with room for `n` in the list.
+fn noFlags(n: int) -> List<bool>:
+  mut flags: List<bool> = []
+  while flags.length() < n:
+    now flags.push(false)
+  flags
+
+// Each function of `ops`, by index, and the indexes that `ops` call and
+// take the addresses of, those below `indexes` in a list (`OpsFacts`),
+// from one walk. Ops before the first `Enter` belong to no function, but
+// their calls and addresses count.
+fn opsFacts(ops: List<codegen.Op>, indexes: int) -> OpsFacts:
+  mut functions = Map<int, FunctionOps>()
+  mut called = noFlags(indexes)
+  mut called_beyond = Map<int, bool>()
+  mut taken = noFlags(indexes)
+  mut taken_beyond = Map<int, bool>()
+  let open = false
+  let enter = codegen.Enter(index: -1, params: 0, values: 0, kept: 0, noinline: false)
+  let count = 0
+  let area = 0
+  let args = 0
+  let asm = false
+  let line = false
+  let through = false
+  let mut calls: List<int> = []
+  for op in ops:
+    if op is codegen.Enter:
+      if open:
+        done = FunctionOps(
+          enter: enter
+          count: count
+          area: area
+          args: args
+          asm: asm
+          line: line
+          through: through
+          calls: calls
+        )
+        now functions[enter.index] = done
+      now open = true
+      now enter = op
+      now count = 0
+      now area = 0
+      now args = 0
+      now asm = false
+      now line = false
+      now through = false
+      now calls = []
+    if op is codegen.Call:
+      setFlag(mut called, mut called_beyond, op.callee)
+      if open:
+        now calls.push(op.callee)
+        if op.args.length() > args: now args = op.args.length()
+        // A call that keeps runs through a stub that saves up to 20
+        // registers and its return address below the frame (codegen's
+        // `Call.keeps`): 21 words, counted as the words of a wide call.
+        if op.keeps and args < 21:
+          now args = 21
+    if op is codegen.FuncAddr: setFlag(mut taken, mut taken_beyond, op.callee)
+    if open:
+      now count = count.add(1, saturate)
+      if op is codegen.FrameAddr:
+        end = op.at.add(op.words, saturate)
+        if end > area: now area = end
+      if op is codegen.CallAddr:
+        now through = true
+        if op.args.length() > args: now args = op.args.length()
+      if op is codegen.Asm: now asm = true
+      if op is codegen.PrintBytes: now line = true
+  if open:
+    done = FunctionOps(
+      enter: enter
+      count: count
+      area: area
+      args: args
+      asm: asm
+      line: line
+      through: through
+      calls: calls
+    )
+    now functions[enter.index] = done
+  OpsFacts(
+    functions: functions
+    called: Flags(below: called, beyond: called_beyond)
+    taken: Flags(below: taken, beyond: taken_beyond)
+  )
+
+// A high estimate of the bytes of function `f`'s frame on either target:
+// 16 bytes a value, 8 a word of its frame area and of each argument of
+// its widest call, and 256 bytes for the return address, the saved frame
+// pointer, alignment and the red zone; an `asm` block may push 256 more,
+// and a `PrintBytes`, whose targets copy a line of up to
+// `codegen.printLineLimit()` bytes into a buffer below the frame
+// (`printLine`), `codegen.printLineStack()` more. A `PrintString` never
+// takes that buffer: a literal past the limit goes out from the data, as
+// the text and then its line feed.
+fn frameBytes(f: FunctionOps) -> int:
+  words = f.area.add(f.args, saturate)
+  slots = f.enter.values.mul(16, saturate)
+  let bytes = slots.add(words.mul(8, saturate), saturate).add(256, saturate)
+  if f.asm: now bytes = bytes.add(256, saturate)
+  if f.line: now bytes = bytes.add(codegen.printLineStack(), saturate)
+  bytes
+
+// The fewest bytes function `f`'s own frame takes on any target: 8 a
+// value and 8 a word of its area and arguments, where `frameBytes`
+// estimates high. A frame past the stack budget by this count can never
+// run.
+fn leastFrameBytes(f: FunctionOps) -> int:
+  f.enter.values.add(f.area, saturate).add(f.args, saturate).mul(8, saturate)
+
+// The deepest chain of frames that function `f`'s calls of functions with
+// no entry run below its own: each such callee's frame and the deepest
+// chain below it, by index in `deep` once known. A call back into a
+// function the chain is in counts its frames once, as the Rust lsc's
+// bounds count a runtime unit's own recursion not at all.
+fn uncheckedCalls(
+  functions: Map<int, FunctionOps>
+  checked: Map<int, int>
+  f: FunctionOps
+  mut deep: Map<int, int>
+) -> int:
+  let most = 0
+  for index in f.calls:
+    if not checked.has(index):
+      if callee := functions.get(index):
+        if not deep.has(index):
+          // 0 while the callee's own chain is being walked: a cycle.
+          now deep[index] = 0
+          below = uncheckedCalls(functions, checked, callee, mut deep)
+          now deep[index] = frameBytes(callee).add(below, saturate)
+        chain = deep.get(index) ?: 0
+        if chain > most: now most = chain
+  most
+
+// `n` rounded up to a multiple of 16.
+fn roundUp16(n: int) -> int:
+  n.add(15, saturate).bitAnd(-16)
+
+// The checked entry of the function that `enter` enters, whose ops move to
+// `body`, for a body of `bound` bytes; then the body's `Enter`. The entry
+// is a function with no frame (`codegen.frameless`) whose one op is the
+// test, which goes on to the body or to the slow path, two indexes on.
+fn entryOps(enter: codegen.Enter, body: int, bound: int, plan: StackPlan) -> List<codegen.Op>:
+  [
+    codegen.Enter(
+      index: enter.index
+      params: enter.params
+      values: enter.params
+      kept: enter.params
+      noinline: false
+    )
+    codegen.StackCheck(
+      worker: plan.worker
+      limit: workerLimit()
+      bound: bound
+      body: body
+      slow: body.add(2, saturate)
+    )
+    codegen.Enter(...enter, index: body)
+  ]
+
+// The slow path `index` of a function of `params` parameters whose
+// adapter is `adapter`, for a body of `bound` bytes, where its checked
+// entry goes when the body does not fit: it stores the arguments in a
+// packet in its own frame, `lsc_stack_call` runs the adapter on a new
+// segment, and it returns the result that the adapter stored after them.
+// Values: the parameters; then the answer of the call; the packet; the
+// adapter's address; the result.
+fn slowOps(index: int, adapter: int, params: int, bound: int, plan: StackPlan) -> List<codegen.Op>:
+  answer = params
+  packet = params.add(1, saturate)
+  address = params.add(2, saturate)
+  result = params.add(3, saturate)
+  mut ops: List<codegen.Op> = [
+    codegen.Enter(
+      index: index
+      params: params
+      values: params.add(4, saturate)
+      kept: params.add(4, saturate)
+      noinline: false
+    )
+    codegen.FrameAddr(dst: packet, at: 0, words: params.add(1, saturate))
+  ]
+  let i = 0
+  while i < params:
+    now ops.push(codegen.Store(addr: packet, offset: i.mul(8, saturate), value: i, width: 8))
+    now i = i.add(1, saturate)
+  now ops.push(codegen.FuncAddr(dst: address, callee: adapter))
+  now ops.push(
+    codegen.Call(dst: answer, callee: plan.call, args: [address, packet, codegen.Lit(value: bound)])
+  )
+  now ops.push(
+    codegen.Load(
+      dst: result
+      addr: packet
+      offset: params.mul(8, saturate)
+      width: 8
+      signed: false
+    )
+  )
+  now ops.push(codegen.Return(value: result))
+  ops
+
+// The adapter `index` that `lsc_stack_call` runs on a new segment: it
+// calls `body` with the `params` words of its packet, and stores the
+// result after them. Values: the packet, the arguments, the result.
+fn adapterOps(index: int, body: int, params: int) -> List<codegen.Op>:
+  result = params.add(1, saturate)
+  mut ops: List<codegen.Op> = [
+    codegen.Enter(
+      index: index
+      params: 1
+      values: params.add(2, saturate)
+      kept: params.add(2, saturate)
+      noinline: false
+    )
+  ]
+  mut args: List<codegen.Operand> = []
+  let i = 0
+  while i < params:
+    at = i.add(1, saturate)
+    now ops.push(
+      codegen.Load(dst: at, addr: 0, offset: i.mul(8, saturate), width: 8, signed: false)
+    )
+    now args.push(at)
+    now i = i.add(1, saturate)
+  now ops.push(codegen.Call(dst: result, callee: body, args: args))
+  now ops.push(codegen.Store(addr: 0, offset: params.mul(8, saturate), value: result, width: 8))
+  now ops.push(codegen.Return(value: codegen.Lit(value: 0)))
+  ops

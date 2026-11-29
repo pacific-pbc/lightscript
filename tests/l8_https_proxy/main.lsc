@@ -1,0 +1,583 @@
+// lsc/https's proxy variables, natively (tests/l8_https.rs): each call is
+// given `https_proxy`, `HTTPS_PROXY`, `no_proxy` and `NO_PROXY` through
+// `env.with`, which the node target does not take yet, so these cases are
+// not in lib/https/tests, which tests/l8_https.rs runs on node too. They
+// run against a CONNECT proxy in this program (`proxyServe`) on
+// 127.0.0.1, which also answers as an origin server for the http URLs;
+// then `https.bypassesProxy`'s table. There is no TLS server here, so a
+// case that reaches TLS fails, and what the proxy saw shows how far it
+// got: tests/l8_tls_interop.rs runs whole exchanges through a proxy
+// against `openssl s_server`. lsc/tls refuses IP hosts, so the targets
+// are names.
+
+import http
+import https
+import testing
+import tls
+
+error struct TestFailure:
+  message: str
+
+type Fetched = https.FetchResponse | http.HttpError | IoError | tls.TlsError | ParseError
+
+// A fetch's outcome in one line.
+fn shown(r: Fetched) -> str:
+  if r is https.FetchResponse:
+    at = r.url.indexOf("/", from: 8) ?: 0
+    return f'${r.status} ${r.body.textLossy()} at ${r.url.slice(at, r.url.length()) ?: r.url}'
+  if r is http.HttpError: return "HttpError: " + r.message
+  if r is IoError: return f'IoError(${kindOf(r)}): ${r.message}'
+  if r is ParseError: return "ParseError: " + r.message
+  f'TlsError(${r.alert}): ${r.message}'
+
+// The kind of the IoError members these cases meet, as their lines write it.
+fn kindOf(e: IoError) -> str:
+  if e:
+    | is ClosedError: "closed"
+    | is InvalidError: "invalid"
+    | is InvalidDataError: "invalidData"
+    | is RefusedError: "refused"
+    | is SandboxError: "sandbox"
+    | is TimedOutError: "timedOut"
+    | else: "other"
+
+// Whether a fetch got an answer; there is no TLS server here, so one
+// that reached TLS fails.
+fn outcome(r: Fetched) -> str:
+  if r is https.FetchResponse: "answered" else: "failed"
+
+// Whether a fetch went past the proxy: its error names no proxy.
+fn pastProxy(r: Fetched) -> str:
+  line = shown(r)
+  if line.contains("the proxy at"): return "through the proxy: " + line
+  "not through the proxy"
+
+// An error from the proxy's connection: its member, and whether its
+// message starts with `who`, the proxy and its variable, then ": " (the
+// rest is the system's words, or the narrowing's).
+fn proxyFailure(r: Fetched, who: str) -> str:
+  if r is IoError:
+    if r.message.startsWith(who + ": "): return f'IoError(${kindOf(r)}), naming ${who}'
+    return f'IoError(${kindOf(r)}), not naming the proxy: ${r.message}'
+  shown(r)
+
+// A CONNECT proxy for the proxy cases, on `l`, at `port`: for each of
+// `modes` it takes one connection and notes what it saw, then closes it.
+// "direct" reads one byte: a client that came straight sends a TLS
+// ClientHello, which starts `16`, and no CONNECT. "reset" waits 200 ms
+// and closes with the CONNECT request unread, so the client's read gets a
+// reset. The others read the request's head. As an origin server, for an
+// http URL that came straight: "plain" answers `200 hello`, and
+// "to-proxied" and "to-direct" a 302 to `https://example.test/` and to
+// `https://localhost:<port>/`. As a proxy: "silent" answers nothing and
+// waits for the client to hang up; "cut" closes in the middle of a head;
+// "bigend" answers a 200 head of 8,200 bytes, its blank line included,
+// the last 50 after a pause, so that the read that brings the blank line
+// crosses 8 KiB; and the rest answer `proxyAnswer(mode)` in one write and
+// note the next byte the client sends ("nothing": the client hung up).
+fn proxyServe[clock](l: Listener, modes: List<str>, port: int) -> List<str> | IoError:
+  mut seen: List<str> = []
+  for mode in modes:
+    c <= l.accept(timeout_ms: 10000)
+    conn = c!
+    if mode == "direct":
+      first <= conn.read(max: 1, timeout_ms: 10000)
+      now seen.push(f'a straight connection, its first byte ${byteSeen(first)}')
+    elif mode == "reset":
+      await clock.sleepMs(200)
+      now seen.push("a connection closed with its request unread")
+    else:
+      mut head = Bytes.withCapacity(0)
+      let open = true
+      while open and head.indexOf("\r\n\r\n".bytes()) is null and head.length() < 8192:
+        piece <= conn.read(max: 1024, timeout_ms: 10000)
+        if piece is Bytes: now head.append(piece) else: now open = false
+      asked = f'the proxy saw ${headLines(head)}'
+      line = head.textLossy().lines().get(0) ?: ""
+      if mode == "plain":
+        await conn.write(
+          "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".bytes()
+          timeout_ms: 10000
+        )!
+        now seen.push(f'a straight request, ${line}')
+      elif mode == "to-proxied" or mode == "to-direct":
+        let to = "https://example.test/"
+        if mode == "to-direct": now to = f'https://localhost:${port}/'
+        moved = f'HTTP/1.1 302 Found\r\nLocation: ${to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+        await conn.write(moved.bytes(), timeout_ms: 10000)!
+        now seen.push(f'a straight request, ${line}, answered 302 to ${to}')
+      elif mode == "silent":
+        next <= conn.read(max: 1, timeout_ms: 10000)
+        now seen.push(f'${asked}, answered nothing, then ${byteSeen(next)}')
+      elif mode == "cut":
+        await conn.write("HTTP/1.1 200 Conn".bytes(), timeout_ms: 10000)!
+        now seen.push(f'${asked}, and closed in the middle of its answer')
+      elif mode == "bigend":
+        answer = paddedHead(8200).bytes()
+        await conn.write(answer.slice(0, 8150) ?: answer, timeout_ms: 10000)!
+        await clock.sleepMs(200)
+        await conn.write(answer.slice(8150) ?: answer, timeout_ms: 10000)!
+        next <= conn.read(max: 1, timeout_ms: 10000)
+        now seen.push(
+          f'${asked}, answered a head of 8,200 bytes in two writes, then ${byteSeen(next)}'
+        )
+      else:
+        await conn.write(proxyAnswer(mode).bytes(), timeout_ms: 10000)!
+        next <= conn.read(max: 1, timeout_ms: 10000)
+        now seen.push(f'${asked}${proxyAnswered(mode)}, then ${byteSeen(next)}')
+    let closing = conn
+    now closing.close()
+  seen
+
+// What proxyServe answers CONNECT with in `mode`, in one write.
+fn proxyAnswer(mode: str) -> str:
+  if mode == "403": return "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+  if mode == "407":
+    return "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"p\"\r\nContent-Length: 13\r\n\r\nlog in first."
+  if mode == "extra": return "HTTP/1.1 200 Connection established\r\n\r\nX"
+  if mode == "204": return "HTTP/1.1 204 No Content\r\n\r\n"
+  if mode == "http10": return "HTTP/1.0 200 Connection established\r\n\r\n"
+  if mode == "http2": return "HTTP/2 200 Connection established\r\n\r\n"
+  if mode == "2000": return "HTTP/1.1 2000 OK\r\n\r\n"
+  if mode == "exact": return paddedHead(8192)
+  if mode == "big": return "HTTP/1.1 200 Connection established\r\nX-Pad: " + "a".repeat(9000)
+  "HTTP/1.1 200 Connection established\r\n\r\n"
+
+// How a line names `proxyAnswer(mode)`: nothing for the plain 200.
+fn proxyAnswered(mode: str) -> str:
+  if mode == "403": return ", answered 403"
+  if mode == "407": return ", answered 407 with a body"
+  if mode == "extra": return ", answered 200 and a byte more"
+  if mode == "204": return ", answered 204"
+  if mode == "http10": return ", answered HTTP/1.0 200"
+  if mode == "http2": return ", answered HTTP/2 200"
+  if mode == "2000": return ", answered 2000"
+  if mode == "exact": return ", answered a head of 8,192 bytes"
+  if mode == "big": return ", answered 9,044 bytes and no blank line"
+  ""
+
+// A 200 answer whose head, its blank line included, is `size` bytes (48
+// or more): the status line, one padding header and the blank line.
+fn paddedHead(size: int) -> str:
+  "HTTP/1.1 200 Connection established\r\nX-Pad: " + "a".repeat(size.sub(48, saturate)) + "\r\n\r\n"
+
+// A request head's lines, without its blank line, joined with " | ".
+fn headLines(head: Bytes) -> str:
+  mut kept: List<str> = []
+  for line in head.textLossy().lines():
+    if line != "": now kept.push(line)
+  kept.join(" | ")
+
+// One read of at most a byte, as the proxy writes it: its hex, or
+// "nothing" when the client hung up.
+fn byteSeen(got: Bytes | IoError | null) -> str:
+  if got is Bytes: return got.hex()
+  if got is null: return "nothing"
+  if got is ClosedError: return "nothing"
+  f'IoError(${kindOf(got)})'
+
+// `req` fetched with `proxy` in `HTTPS_PROXY`, `no_proxy` in `NO_PROXY`
+// and their lowercase twins empty, so that the test's own environment
+// changes nothing.
+fn viaWith[net, clock, random, fs.read, env, task](
+  proxy: str
+  no_proxy: str
+  req: https.FetchRequest
+) -> Fetched:
+  await https.fetch[
+    net
+    clock
+    random
+    fs.read
+    env.with(["https_proxy=", f'HTTPS_PROXY=${proxy}', "no_proxy=", f'NO_PROXY=${no_proxy}'])
+    task
+  ](req)
+
+// `req` fetched with `proxy` in `HTTPS_PROXY` and the other three
+// variables empty.
+fn viaUpper[net, clock, random, fs.read, env, task](proxy: str, req: https.FetchRequest) -> Fetched:
+  return await viaWith(proxy, "", req)
+
+// `req` fetched as `viaUpper` does, with `net` narrowed to 127.0.0.1:9,
+// which no case dials: the connection to the proxy, or any other, is a
+// `SandboxError` before a socket opens, whatever listens on the
+// proxy's port.
+fn viaUpperSandboxed[net, clock, random, fs.read, env, task](
+  proxy: str
+  req: https.FetchRequest
+) -> Fetched:
+  return await viaUpper[
+    net.only("127.0.0.1", Port(9))
+    clock
+    random
+    fs.read
+    env
+    task
+  ](proxy, req)
+
+// The proxy cases, each given the variables through `env.with`, against
+// the listener on port `p` (proxyServe's `proxyModes()`, in order): first
+// through the proxy, then cases that must not reach it, among them
+// refusals of a malformed proxy URL, then http URLs, which go straight to
+// the same port, there an origin server, then the proxy's other answers,
+// then redirects from http to https. A case that reached the proxy when
+// it should not would take the next mode's connection, and the lines
+// after it would not match.
+fn proxyCases[net, clock, random, fs.read, env, task](p: int) -> List<str>:
+  mut out: List<str> = []
+  via = "http://127.0.0.1:" + p.text()
+  who = "the proxy at 127.0.0.1:" + p.text() + " (HTTPS_PROXY)"
+  socks = "socks5://127.0.0.1:1080"
+  // In parts, so the leak check does not take it for a real credential.
+  with_user = "http://u:" + "secretpw" + "@127.0.0.1:1080"
+  some = https.get("https://example.test/").withTimeout(5000)
+  r1 <= viaUpper(via, https.get("https://example.test/x").withTimeout(5000))
+  now out.push("an https URL through the proxy: " + outcome(r1))
+  r2 <= viaUpper(via, some)
+  now out.push("a proxy that answers 403: " + shown(r2))
+  r3 <= viaUpper(via, some)
+  now out.push("a proxy that answers 407 with a body: " + shown(r3))
+  t0 = clock.monoNs()
+  r4 <= viaUpper(via, https.get("https://example.test/").withTimeout(300))
+  ms4 = clock.monoNs().sub(t0, saturate) / 1000000
+  now out.push(
+    (
+      "a proxy that never answers, 300 ms: "
+      + shown(r4)
+      + (if ms4 < 3000: " in time" else: f' after ${ms4} ms')
+    )
+  )
+  r5 <= viaUpper(via, some)
+  now out.push("bytes after a 200 head: " + shown(r5))
+  r6 <= viaUpper(via, some)
+  now out.push("a proxy that closes in the middle of its answer: " + shown(r6))
+  r7 <= https.fetch[
+    net
+    clock
+    random
+    fs.read
+    env.with(
+      [f'https_proxy=${via}', "HTTPS_PROXY=http://127.0.0.1:1", "no_proxy=other.test", "NO_PROXY=*"]
+    )
+    task
+  ](https.get("https://lower.test/").withTimeout(5000))
+  now out.push("https_proxy before HTTPS_PROXY, no_proxy before NO_PROXY: " + outcome(r7))
+  c8 <= https.connect[
+    net
+    clock
+    random
+    fs.read
+    env.with(["https_proxy=", f'HTTPS_PROXY=${via}', "no_proxy=", "NO_PROXY="])
+    task
+  ]("example.test", Port(443), ["http/1.1"], 5000)
+  let line8 = "connected"
+  if c8 is IoError: now line8 = "failed"
+  if c8 is tls.TlsError: now line8 = "failed"
+  now out.push("https.connect through the proxy: " + line8)
+  c9 <= https.connect[
+    net
+    clock
+    random
+    fs.read
+    env.with(["https_proxy=", f'HTTPS_PROXY=${via}', "no_proxy=", "NO_PROXY="])
+    task
+  ]("example.test\r\nX-Evil", Port(443), ["http/1.1"], 5000)
+  let line9 = "connected"
+  if c9 is IoError: now line9 = shown(c9)
+  if c9 is tls.TlsError: now line9 = shown(c9)
+  now out.push("a host with a line break, to https.connect: " + line9)
+  r10 <= viaUpperSandboxed("http://127.0.0.1:1", some)
+  now out.push(
+    "a proxy that net.only refuses: " + proxyFailure(r10, "the proxy at 127.0.0.1:1 (HTTPS_PROXY)")
+  )
+  for bad in [
+    with_user
+    "https://127.0.0.1:8443"
+    "http://127.0.0.1:8080/proxy"
+    socks
+    "http://127.0.0.1:8080/?x=1"
+    "http://127.0.0.1:8080#f"
+    "http://:8080"
+    "127.0.0.1:8080"
+    "127.0.0.1:8080\u{1b}[2J\n"
+  ]:
+    r <= viaUpper(bad, some)
+    line = shown(r)
+    now out.push(
+      (
+        "a malformed proxy: "
+        + line
+        + (if line.contains("secretpw"): " (the password shown)" else: "")
+      )
+    )
+  straight = "https://localhost:" + p.text() + "/"
+  r11 <= viaWith(via, "*", https.get(straight).withTimeout(5000))
+  now out.push("NO_PROXY *: " + outcome(r11))
+  r12 <= viaWith(
+    via
+    " other.test , .example.test"
+    https.get("https://api.example.test:1/").withTimeout(2000)
+  )
+  now out.push("NO_PROXY with the host's parent domain: " + pastProxy(r12))
+  r13 <= https.fetch[
+    net
+    clock
+    random
+    fs.read
+    env.with(["https_proxy=", "HTTPS_PROXY=", "no_proxy=", "NO_PROXY="])
+    task
+  ](https.get(straight).withTimeout(5000))
+  now out.push("nothing set: " + outcome(r13))
+  r14 <= viaUpper("http://127.0.0.1:1", https.get(via + "/plain").withTimeout(5000))
+  now out.push("an http URL, a proxy set: " + shown(r14))
+  r15 <= viaUpper(via, some)
+  now out.push("a proxy that answers 204: " + outcome(r15))
+  r16 <= viaUpper(via, some)
+  now out.push("a proxy that answers HTTP/1.0 200: " + outcome(r16))
+  r17 <= viaUpper(via, some)
+  now out.push("a proxy that answers HTTP/2 200: " + shown(r17))
+  r18 <= viaUpper(via, some)
+  now out.push("a proxy that answers 2000: " + shown(r18))
+  r19 <= viaUpper(via, some)
+  now out.push("a head of exactly 8 KiB: " + outcome(r19))
+  r20 <= viaUpper(via, some)
+  now out.push("a head past 8 KiB, its blank line in the last read: " + shown(r20))
+  r21 <= viaUpper(via, some)
+  now out.push("8 KiB with no blank line: " + shown(r21))
+  r22 <= viaUpper(via, some)
+  now out.push("a proxy that resets the connection: " + proxyFailure(r22, who))
+  r23 <= viaUpper(via, https.get("https://127.0.0.1/").withTimeout(5000))
+  now out.push("an https URL with an IP host, a proxy set: " + shown(r23))
+  r24 <= viaUpper(socks, https.get(via + "/plain").withTimeout(5000))
+  now out.push("an http URL, HTTPS_PROXY a socks5 URL: " + shown(r24))
+  r25 <= viaUpper(with_user, https.get(via + "/plain").withTimeout(5000))
+  now out.push("an http URL, HTTPS_PROXY with a user name: " + shown(r25))
+  hops = https.get(via + "/hop").withRedirects(1).withTimeout(5000)
+  r26 <= viaUpper(via, hops)
+  now out.push("an http URL that redirects to https: " + outcome(r26))
+  r27 <= viaWith(via, "localhost", hops)
+  now out.push("an http URL that redirects to an https host NO_PROXY lists: " + outcome(r27))
+  r28 <= viaUpper(socks, hops)
+  now out.push("an http URL that redirects to https, HTTPS_PROXY a socks5 URL: " + shown(r28))
+  r29 <= viaWith(socks, "localhost", https.get(straight).withTimeout(5000))
+  now out.push("an https host NO_PROXY lists, HTTPS_PROXY a socks5 URL: " + outcome(r29))
+  r30 <= viaUpperSandboxed("http://127.0.0.1", some)
+  now out.push(
+    "a proxy URL with no port: " + proxyFailure(r30, "the proxy at 127.0.0.1:80 (HTTPS_PROXY)")
+  )
+  out
+
+// The modes proxyServe answers proxyCases' connections with, in order.
+fn proxyModes() -> List<str>:
+  [
+    "ok"
+    "403"
+    "407"
+    "silent"
+    "extra"
+    "cut"
+    "ok"
+    "ok"
+    "direct"
+    "direct"
+    "plain"
+    "204"
+    "http10"
+    "http2"
+    "2000"
+    "exact"
+    "bigend"
+    "big"
+    "reset"
+    "plain"
+    "plain"
+    "to-proxied"
+    "ok"
+    "to-direct"
+    "direct"
+    "to-proxied"
+    "direct"
+  ]
+
+fn proxyWants() -> List<str>:
+  [
+    "an https URL through the proxy: failed"
+    "a proxy that answers 403: IoError(refused): the proxy at 127.0.0.1:<P> (HTTPS_PROXY) refused CONNECT example.test:443: \"HTTP/1.1 403 Forbidden\""
+    "a proxy that answers 407 with a body: IoError(refused): the proxy at 127.0.0.1:<P> (HTTPS_PROXY) refused CONNECT example.test:443: \"HTTP/1.1 407 Proxy Authentication Required\"; the proxy wants credentials, which lsc/https does not send"
+    "a proxy that never answers, 300 ms: IoError(timedOut): timed out in time"
+    "bytes after a 200 head: IoError(invalidData): the proxy at 127.0.0.1:<P> (HTTPS_PROXY) sent bytes past its answer to CONNECT example.test:443"
+    "a proxy that closes in the middle of its answer: IoError(closed): the proxy at 127.0.0.1:<P> (HTTPS_PROXY) closed the connection before it answered CONNECT example.test:443"
+    "https_proxy before HTTPS_PROXY, no_proxy before NO_PROXY: failed"
+    "https.connect through the proxy: failed"
+    "a host with a line break, to https.connect: TlsError(80): a host that is not a DNS name: example.test\\x0d\\x0aX-Evil"
+    "a proxy that net.only refuses: IoError(sandbox), naming the proxy at 127.0.0.1:1 (HTTPS_PROXY)"
+    "a malformed proxy: IoError(invalid): HTTPS_PROXY holds a user name or password, which lsc/https does not send"
+    "a malformed proxy: IoError(invalid): HTTPS_PROXY must be http://<host>[:<port>] and nothing more, not \"https://127.0.0.1:8443\""
+    "a malformed proxy: IoError(invalid): HTTPS_PROXY must be http://<host>[:<port>] and nothing more, not \"http://127.0.0.1:8080/proxy\""
+    "a malformed proxy: IoError(invalid): HTTPS_PROXY must be http://<host>[:<port>] and nothing more, not \"socks5://127.0.0.1:1080\""
+    "a malformed proxy: IoError(invalid): HTTPS_PROXY must be http://<host>[:<port>] and nothing more, not \"http://127.0.0.1:8080/?x=1\""
+    "a malformed proxy: IoError(invalid): HTTPS_PROXY must be http://<host>[:<port>] and nothing more, not \"http://127.0.0.1:8080#f\""
+    "a malformed proxy: IoError(invalid): HTTPS_PROXY is not a URL: \"http://:8080\""
+    "a malformed proxy: IoError(invalid): HTTPS_PROXY is not a URL: \"127.0.0.1:8080\""
+    "a malformed proxy: IoError(invalid): HTTPS_PROXY is not a URL: \"127.0.0.1:8080\\x1b[2J\\x0a\""
+    "NO_PROXY *: failed"
+    "NO_PROXY with the host's parent domain: not through the proxy"
+    "nothing set: failed"
+    "an http URL, a proxy set: 200 hello at /plain"
+    "a proxy that answers 204: failed"
+    "a proxy that answers HTTP/1.0 200: failed"
+    "a proxy that answers HTTP/2 200: IoError(invalidData): the proxy at 127.0.0.1:<P> (HTTPS_PROXY) answered CONNECT example.test:443 with no HTTP/1.x status line: \"HTTP/2 200 Connection established\""
+    "a proxy that answers 2000: IoError(invalidData): the proxy at 127.0.0.1:<P> (HTTPS_PROXY) answered CONNECT example.test:443 with no HTTP/1.x status line: \"HTTP/1.1 2000 OK\""
+    "a head of exactly 8 KiB: failed"
+    "a head past 8 KiB, its blank line in the last read: IoError(invalidData): the answer of the proxy at 127.0.0.1:<P> (HTTPS_PROXY) to CONNECT example.test:443 is over 8 KiB"
+    "8 KiB with no blank line: IoError(invalidData): the answer of the proxy at 127.0.0.1:<P> (HTTPS_PROXY) to CONNECT example.test:443 is over 8 KiB"
+    "a proxy that resets the connection: IoError(closed), naming the proxy at 127.0.0.1:<P> (HTTPS_PROXY)"
+    "an https URL with an IP host, a proxy set: TlsError(80): an IP address host, which lsc/tls does not take: 127.0.0.1"
+    "an http URL, HTTPS_PROXY a socks5 URL: 200 hello at /plain"
+    "an http URL, HTTPS_PROXY with a user name: 200 hello at /plain"
+    "an http URL that redirects to https: failed"
+    "an http URL that redirects to an https host NO_PROXY lists: failed"
+    "an http URL that redirects to https, HTTPS_PROXY a socks5 URL: IoError(invalid): HTTPS_PROXY must be http://<host>[:<port>] and nothing more, not \"socks5://127.0.0.1:1080\""
+    "an https host NO_PROXY lists, HTTPS_PROXY a socks5 URL: failed"
+    "a proxy URL with no port: IoError(sandbox), naming the proxy at 127.0.0.1:80 (HTTPS_PROXY)"
+    "the proxy saw CONNECT example.test:443 HTTP/1.1 | Host: example.test:443, then 16"
+    "the proxy saw CONNECT example.test:443 HTTP/1.1 | Host: example.test:443, answered 403, then nothing"
+    "the proxy saw CONNECT example.test:443 HTTP/1.1 | Host: example.test:443, answered 407 with a body, then nothing"
+    "the proxy saw CONNECT example.test:443 HTTP/1.1 | Host: example.test:443, answered nothing, then nothing"
+    "the proxy saw CONNECT example.test:443 HTTP/1.1 | Host: example.test:443, answered 200 and a byte more, then nothing"
+    "the proxy saw CONNECT example.test:443 HTTP/1.1 | Host: example.test:443, and closed in the middle of its answer"
+    "the proxy saw CONNECT lower.test:443 HTTP/1.1 | Host: lower.test:443, then 16"
+    "the proxy saw CONNECT example.test:443 HTTP/1.1 | Host: example.test:443, then 16"
+    "a straight connection, its first byte 16"
+    "a straight connection, its first byte 16"
+    "a straight request, GET /plain HTTP/1.1"
+    "the proxy saw CONNECT example.test:443 HTTP/1.1 | Host: example.test:443, answered 204, then 16"
+    "the proxy saw CONNECT example.test:443 HTTP/1.1 | Host: example.test:443, answered HTTP/1.0 200, then 16"
+    "the proxy saw CONNECT example.test:443 HTTP/1.1 | Host: example.test:443, answered HTTP/2 200, then nothing"
+    "the proxy saw CONNECT example.test:443 HTTP/1.1 | Host: example.test:443, answered 2000, then nothing"
+    "the proxy saw CONNECT example.test:443 HTTP/1.1 | Host: example.test:443, answered a head of 8,192 bytes, then 16"
+    "the proxy saw CONNECT example.test:443 HTTP/1.1 | Host: example.test:443, answered a head of 8,200 bytes in two writes, then nothing"
+    "the proxy saw CONNECT example.test:443 HTTP/1.1 | Host: example.test:443, answered 9,044 bytes and no blank line, then nothing"
+    "a connection closed with its request unread"
+    "a straight request, GET /plain HTTP/1.1"
+    "a straight request, GET /plain HTTP/1.1"
+    "a straight request, GET /hop HTTP/1.1, answered 302 to https://example.test/"
+    "the proxy saw CONNECT example.test:443 HTTP/1.1 | Host: example.test:443, then 16"
+    "a straight request, GET /hop HTTP/1.1, answered 302 to https://localhost:<P>/"
+    "a straight connection, its first byte 16"
+    "a straight request, GET /hop HTTP/1.1, answered 302 to https://example.test/"
+    "a straight connection, its first byte 16"
+  ]
+
+// A row of `https.bypassesProxy`'s table: a NO_PROXY value and a host.
+struct Row:
+  list: str
+  host: str
+
+// `https.bypassesProxy` over its table, a line a row: whether the host
+// goes straight or through the proxy.
+fn noProxyCases() -> List<str>:
+  rows = [
+    Row(list: "*", host: "api.example.com")
+    Row(list: "other.test, *", host: "api.example.com")
+    Row(list: "example.com", host: "api.example.com")
+    Row(list: ".example.com", host: "api.example.com")
+    Row(list: "example.com", host: "example.com")
+    Row(list: ".example.com", host: "example.com")
+    Row(list: "example.com", host: "badexample.com")
+    Row(list: ".example.com", host: "badexample.com")
+    Row(list: "api.example.com", host: "example.com")
+    Row(list: "EXAMPLE.com.", host: "Api.Example.COM.")
+    Row(list: " other.test ,  example.com ", host: "api.example.com")
+    Row(list: "example.com:443", host: "example.com")
+    Row(list: "test", host: "example.test")
+    Row(list: "*.example.com", host: "api.example.com")
+    Row(list: "10.0.0.1", host: "10.0.0.1")
+    Row(list: "0.0.1", host: "10.0.0.1")
+    Row(list: "10.0.0.0/8", host: "10.0.0.1")
+    Row(list: "::1", host: "::1")
+    Row(list: "[::1]", host: "[::1]")
+    Row(list: "[::1]:443", host: "::1")
+    Row(list: "", host: "example.com")
+    Row(list: " , ,", host: "example.com")
+  ]
+  rows.map(
+    row => f'[${row.list}] for ${row.host}: ${if https.bypassesProxy(row.list, row.host): "straight" else: "proxy"}'
+  )
+
+fn noProxyWants() -> List<str>:
+  [
+    "[*] for api.example.com: straight"
+    "[other.test, *] for api.example.com: straight"
+    "[example.com] for api.example.com: straight"
+    "[.example.com] for api.example.com: straight"
+    "[example.com] for example.com: straight"
+    "[.example.com] for example.com: straight"
+    "[example.com] for badexample.com: proxy"
+    "[.example.com] for badexample.com: proxy"
+    "[api.example.com] for example.com: proxy"
+    "[EXAMPLE.com.] for Api.Example.COM.: straight"
+    "[ other.test ,  example.com ] for api.example.com: straight"
+    "[example.com:443] for example.com: proxy"
+    "[test] for example.test: straight"
+    "[*.example.com] for api.example.com: proxy"
+    "[10.0.0.1] for 10.0.0.1: straight"
+    "[0.0.1] for 10.0.0.1: proxy"
+    "[10.0.0.0/8] for 10.0.0.1: proxy"
+    "[::1] for ::1: straight"
+    "[[::1]] for [::1]: straight"
+    "[[::1]:443] for ::1: proxy"
+    "[] for example.com: proxy"
+    "[ , ,] for example.com: proxy"
+  ]
+
+// A TCP listener on 127.0.0.1, on a random port that is free.
+struct Bound:
+  listener: Listener
+  port: int
+
+// Drawn below the ephemeral range by lsc/testing.
+fn bindTcp[listen, random]() -> Bound | IoError:
+  got <= testing.listenFree()
+  if got is IoError: return got
+  (l, p) = got
+  Bound(listener: l, port: p.number)
+
+// `line` with the listener's port, `port`, written `<P>`, in the lines of
+// both the cases and the listener.
+fn portShown(line: str, port: str) -> str:
+  by_address = line.replace("127.0.0.1:" + port, "127.0.0.1:<P>")
+  by_address.replace("localhost:" + port, "localhost:<P>")
+
+// How many lines `wants` holds, when `got` is the same; else every line
+// that differs, so that a failing run shows them all.
+fn compare(got: List<str>, wants: List<str>, label: str) -> int | TestFailure:
+  mut wrong: List<str> = []
+  let k = 0
+  while k < wants.length() or k < got.length():
+    g = got.get(k) ?: "-"
+    w = wants.get(k) ?: "-"
+    if g != w: now wrong.push(f'${label}: case ${k.add(1, saturate)}\n  got:  ${g}\n  want: ${w}')
+    now k = k.add(1, saturate)
+  if wrong.length() > 0: return TestFailure(message: wrong.join("\n"))
+  wants.length()
+
+fn main[log, net, listen, clock, random, fs.read, env, task]() -> null | TestFailure | IoError:
+  p <= bindTcp()!
+  hp = task proxyServe(p.listener, proxyModes(), p.port)
+  through <= proxyCases(p.port)
+  seen <= hp
+  let lp = p.listener
+  now lp.close()
+  mut proxied = through
+  if seen is IoError:
+    now proxied.push(f'the proxy failed: ${seen.message}')
+  else:
+    for line in seen:
+      now proxied.push(line)
+  port = p.port.text()
+  lines = proxied.map(line => portShown(line, port))
+  on_proxy = compare(lines, proxyWants(), "the proxy variables")!
+  on_table = compare(noProxyCases(), noProxyWants(), "bypassesProxy")!
+  _ <= log.out(f'https proxy cases passed: proxy ${on_proxy}, no_proxy ${on_table}')
+  null

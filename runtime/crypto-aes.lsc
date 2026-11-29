@@ -1,0 +1,1087 @@
+// ---------------------------------------------------------------------
+// AES-128-GCM (FIPS 197, NIST SP 800-38D), the `crypto` unit's second
+// AEAD, as TLS 1.3's TLS_AES_128_GCM_SHA256 (0x1301) uses it, with a
+// 12-byte nonce and a 16-byte tag only; and AES-128-CBC and AES-256-CBC
+// (SP 800-38A) with PKCS #7's padding, and Fernet's tokens on
+// AES-128-CBC ("CBC", at the end). A port of BearSSL 0.6's constant-time
+// code, taken under the MIT license (Copyright (c) 2016 Thomas Pornin):
+// 1. AES is `aes_ct64` (aes_ct64.c, aes_ct64_enc.c, aes_ct64_dec.c and
+//    aes_ct64_ctr.c): bitsliced, four blocks at a time in eight 64-bit
+//    words, with the S-box as Boyar and Peralta's circuit of 115 logic
+//    gates, 32 of them AND. It has no table, so no memory index comes
+//    from the key or the data. The inverse cipher runs the same circuit
+//    between two inverse affine maps; its InvMixColumns is MixColumns
+//    after a multiply by {04}x^2 + {05}.
+// 2. GHASH is `ghash_ctmul64` (ghash_ctmul64.c): a carry-less multiply
+//    made of integer multiplies, with holes of three zero bits between the
+//    data bits so that no carry reaches a data bit, and Karatsuba.
+// 3. GCM is section 7 of SP 800-38D with a 96-bit IV: J0 is the nonce,
+//    then the 32-bit counter 1; the text runs from counter 2; the tag is
+//    GHASH of the AAD, the ciphertext and their lengths, XOR AES(J0).
+//
+// Constant time: no branch and no memory index from the key, the data,
+// the hash key H or the tag. Loops and branches count blocks and bytes,
+// which are public, and the key schedule's branches count its words. Both
+// targets' 64-bit multiplies take the same time for every operand (BearSSL,
+// "Constant-Time Mul"). Opening compares the whole tag (`tagsEqual`) and
+// masks the plaintext with the verdict through `hiddenMask64`, as
+// ChaCha20-Poly1305 does. tests/compiler_lsc2_secrets.rs's ctgrind run
+// checks the unit for a branch or an index from a secret, with negative
+// controls that put a branch in `aesSbox`, `aesGcmOpen` and `pkcs7Valid`
+// (its `CTGRIND_CONTROLS`; runtime/crypto.lsc, "Constant time").
+//
+// The words: a block's 16 bytes are four little-endian uint32 words, as
+// BearSSL's `br_range_dec32le` reads them, and GHASH's are two big-endian
+// 64-bit halves (`loadBig`).
+//
+// BearSSL's licence (BearSSL/LICENSE.txt, and the head of each file
+// ported):
+//
+// Copyright (c) 2016 Thomas Pornin <pornin@bolet.org>
+//
+// Permission is hereby granted, free of charge, to any person obtaining
+// a copy of this software and associated documentation files (the
+// "Software"), to deal in the Software without restriction, including
+// without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to
+// permit persons to whom the Software is furnished to do so, subject to
+// the following conditions:
+//
+// The above copyright notice and this permission notice shall be
+// included in all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+// EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+// MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+// NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+// BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+// ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+// x with its 8 bytes in the other order.
+fn swap64(x: uint64) -> uint64:
+  let y = x.bitAnd(
+    0x00ff00ff00ff00ff
+  ).shiftLeft(8, wrap).bitOr(x.shiftRight(8).bitAnd(0x00ff00ff00ff00ff))
+  now y = y.bitAnd(
+    0x0000ffff0000ffff
+  ).shiftLeft(16, wrap).bitOr(y.shiftRight(16).bitAnd(0x0000ffff0000ffff))
+  y.shiftLeft(32, wrap).bitOr(y.shiftRight(32))
+
+// x with its 4 bytes in the other order.
+fn swap32(x: uint32) -> uint32:
+  let y = x.bitAnd(0x00ff00ff).shiftLeft(8, wrap).bitOr(x.shiftRight(8).bitAnd(0x00ff00ff))
+  y.shiftLeft(16, wrap).bitOr(y.shiftRight(16))
+
+// The big-endian 64-bit number at a.
+fn loadBig(a: Addr) -> uint64:
+  swap64(a.load(uint64))
+
+// ---------------------------------------------------------------------
+// AES, bitsliced (`aes_ct64`). Four blocks are eight words q[0] to q[7]
+// at q, 8-byte aligned: bit i of the state's bytes of the four blocks is
+// word i, after `aesOrtho`.
+
+// Word i of the eight at q.
+fn lane(q: Addr, i: int) -> uint64:
+  q.offset(i.mul(8, wrap)).loadAligned(uint64)
+
+fn putLane(q: Addr, i: int, x: uint64):
+  q.offset(i.mul(8, wrap)).storeAligned(uint64, x)
+
+// The S-box on the 16 bytes of each of the four blocks at once: BearSSL's
+// `br_aes_ct64_bitslice_Sbox`, Boyar and Peralta's circuit ("A new
+// combinational logic minimization technique with applications to
+// cryptology", 2009). x0 is the high bit, word 7, and x7 the low, word 0.
+// It keeps code of its own, where tests/compiler_lsc2_secrets.rs's
+// negative control puts a branch for its ctgrind run to catch.
+@noinline
+fn aesSbox(q: Addr):
+  x0 = lane(q, 7)
+  x1 = lane(q, 6)
+  x2 = lane(q, 5)
+  x3 = lane(q, 4)
+  x4 = lane(q, 3)
+  x5 = lane(q, 2)
+  x6 = lane(q, 1)
+  x7 = lane(q, 0)
+  // The top linear transformation.
+  y14 = x3.bitXor(x5)
+  y13 = x0.bitXor(x6)
+  y9 = x0.bitXor(x3)
+  y8 = x0.bitXor(x5)
+  t0 = x1.bitXor(x2)
+  y1 = t0.bitXor(x7)
+  y4 = y1.bitXor(x3)
+  y12 = y13.bitXor(y14)
+  y2 = y1.bitXor(x0)
+  y5 = y1.bitXor(x6)
+  y3 = y5.bitXor(y8)
+  t1 = x4.bitXor(y12)
+  y15 = t1.bitXor(x5)
+  y20 = t1.bitXor(x1)
+  y6 = y15.bitXor(x7)
+  y10 = y15.bitXor(t0)
+  y11 = y20.bitXor(y9)
+  y7 = x7.bitXor(y11)
+  y17 = y10.bitXor(y11)
+  y19 = y10.bitXor(y8)
+  y16 = t0.bitXor(y11)
+  y21 = y13.bitXor(y16)
+  y18 = x0.bitXor(y16)
+  // The non-linear section.
+  t2 = y12.bitAnd(y15)
+  t3 = y3.bitAnd(y6)
+  t4 = t3.bitXor(t2)
+  t5 = y4.bitAnd(x7)
+  t6 = t5.bitXor(t2)
+  t7 = y13.bitAnd(y16)
+  t8 = y5.bitAnd(y1)
+  t9 = t8.bitXor(t7)
+  t10 = y2.bitAnd(y7)
+  t11 = t10.bitXor(t7)
+  t12 = y9.bitAnd(y11)
+  t13 = y14.bitAnd(y17)
+  t14 = t13.bitXor(t12)
+  t15 = y8.bitAnd(y10)
+  t16 = t15.bitXor(t12)
+  t17 = t4.bitXor(t14)
+  t18 = t6.bitXor(t16)
+  t19 = t9.bitXor(t14)
+  t20 = t11.bitXor(t16)
+  t21 = t17.bitXor(y20)
+  t22 = t18.bitXor(y19)
+  t23 = t19.bitXor(y21)
+  t24 = t20.bitXor(y18)
+  t25 = t21.bitXor(t22)
+  t26 = t21.bitAnd(t23)
+  t27 = t24.bitXor(t26)
+  t28 = t25.bitAnd(t27)
+  t29 = t28.bitXor(t22)
+  t30 = t23.bitXor(t24)
+  t31 = t22.bitXor(t26)
+  t32 = t31.bitAnd(t30)
+  t33 = t32.bitXor(t24)
+  t34 = t23.bitXor(t33)
+  t35 = t27.bitXor(t33)
+  t36 = t24.bitAnd(t35)
+  t37 = t36.bitXor(t34)
+  t38 = t27.bitXor(t36)
+  t39 = t29.bitAnd(t38)
+  t40 = t25.bitXor(t39)
+  t41 = t40.bitXor(t37)
+  t42 = t29.bitXor(t33)
+  t43 = t29.bitXor(t40)
+  t44 = t33.bitXor(t37)
+  t45 = t42.bitXor(t41)
+  z0 = t44.bitAnd(y15)
+  z1 = t37.bitAnd(y6)
+  z2 = t33.bitAnd(x7)
+  z3 = t43.bitAnd(y16)
+  z4 = t40.bitAnd(y1)
+  z5 = t29.bitAnd(y7)
+  z6 = t42.bitAnd(y11)
+  z7 = t45.bitAnd(y17)
+  z8 = t41.bitAnd(y10)
+  z9 = t44.bitAnd(y12)
+  z10 = t37.bitAnd(y3)
+  z11 = t33.bitAnd(y4)
+  z12 = t43.bitAnd(y13)
+  z13 = t40.bitAnd(y5)
+  z14 = t29.bitAnd(y2)
+  z15 = t42.bitAnd(y9)
+  z16 = t45.bitAnd(y14)
+  z17 = t41.bitAnd(y8)
+  // The bottom linear transformation.
+  t46 = z15.bitXor(z16)
+  t47 = z10.bitXor(z11)
+  t48 = z5.bitXor(z13)
+  t49 = z9.bitXor(z10)
+  t50 = z2.bitXor(z12)
+  t51 = z2.bitXor(z5)
+  t52 = z7.bitXor(z8)
+  t53 = z0.bitXor(z3)
+  t54 = z6.bitXor(z7)
+  t55 = z16.bitXor(z17)
+  t56 = z12.bitXor(t48)
+  t57 = t50.bitXor(t53)
+  t58 = z4.bitXor(t46)
+  t59 = z3.bitXor(t54)
+  t60 = t46.bitXor(t57)
+  t61 = z14.bitXor(t57)
+  t62 = t52.bitXor(t58)
+  t63 = t49.bitXor(t58)
+  t64 = z4.bitXor(t59)
+  t65 = t61.bitXor(t62)
+  t66 = z1.bitXor(t63)
+  s0 = t59.bitXor(t63)
+  s6 = t56.bitXor(t62.bitNot())
+  s7 = t48.bitXor(t60.bitNot())
+  t67 = t64.bitXor(t65)
+  s3 = t53.bitXor(t66)
+  s4 = t51.bitXor(t66)
+  s5 = t47.bitXor(t65)
+  s1 = t64.bitXor(s3.bitNot())
+  s2 = t55.bitXor(t67.bitNot())
+  putLane(q, 7, s0)
+  putLane(q, 6, s1)
+  putLane(q, 5, s2)
+  putLane(q, 4, s3)
+  putLane(q, 3, s4)
+  putLane(q, 2, s5)
+  putLane(q, 1, s6)
+  putLane(q, 0, s7)
+
+// SWAPN of `br_aes_ct64_ortho` on words i and j: bits `low` of word i stay
+// and its bits `high` go down `s` places into word j, and the other way.
+fn swapBits(q: Addr, i: int, j: int, low: uint64, high: uint64, s: int in 1..4):
+  a = lane(q, i)
+  b = lane(q, j)
+  putLane(q, i, a.bitAnd(low).bitOr(b.bitAnd(low).shiftLeft(s, wrap)))
+  putLane(q, j, a.bitAnd(high).shiftRight(s).bitOr(b.bitAnd(high)))
+
+// `br_aes_ct64_ortho`: the transposition that takes four interleaved
+// blocks to bitsliced form, and back, since it is its own inverse.
+fn aesOrtho(q: Addr):
+  swapBits(q, 0, 1, 0x5555555555555555, 0xaaaaaaaaaaaaaaaa, 1)
+  swapBits(q, 2, 3, 0x5555555555555555, 0xaaaaaaaaaaaaaaaa, 1)
+  swapBits(q, 4, 5, 0x5555555555555555, 0xaaaaaaaaaaaaaaaa, 1)
+  swapBits(q, 6, 7, 0x5555555555555555, 0xaaaaaaaaaaaaaaaa, 1)
+  swapBits(q, 0, 2, 0x3333333333333333, 0xcccccccccccccccc, 2)
+  swapBits(q, 1, 3, 0x3333333333333333, 0xcccccccccccccccc, 2)
+  swapBits(q, 4, 6, 0x3333333333333333, 0xcccccccccccccccc, 2)
+  swapBits(q, 5, 7, 0x3333333333333333, 0xcccccccccccccccc, 2)
+  swapBits(q, 0, 4, 0x0f0f0f0f0f0f0f0f, 0xf0f0f0f0f0f0f0f0, 4)
+  swapBits(q, 1, 5, 0x0f0f0f0f0f0f0f0f, 0xf0f0f0f0f0f0f0f0, 4)
+  swapBits(q, 2, 6, 0x0f0f0f0f0f0f0f0f, 0xf0f0f0f0f0f0f0f0, 4)
+  swapBits(q, 3, 7, 0x0f0f0f0f0f0f0f0f, 0xf0f0f0f0f0f0f0f0, 4)
+
+// A 32-bit word spread to the even bytes of a 64-bit one: byte k of w goes
+// to byte 2k, as `br_aes_ct64_interleave_in` spreads each word.
+fn spread(w: uint32) -> uint64:
+  let x = uint64(w)
+  now x = x.bitOr(x.shiftLeft(16, wrap)).bitAnd(0x0000ffff0000ffff)
+  x.bitOr(x.shiftLeft(8, wrap)).bitAnd(0x00ff00ff00ff00ff)
+
+// `br_aes_ct64_interleave_in`: block i's words w0 to w3 into q[i] and
+// q[i + 4].
+fn interleaveIn(q: Addr, i: int in 0..3, w0: uint32, w1: uint32, w2: uint32, w3: uint32):
+  putLane(q, i, spread(w0).bitOr(spread(w2).shiftLeft(8, wrap)))
+  putLane(q, i + 4, spread(w1).bitOr(spread(w3).shiftLeft(8, wrap)))
+
+// The inverse of `spread`: the even bytes of x as a 32-bit word.
+fn gather(x: uint64) -> uint32:
+  let y = x.bitAnd(0x00ff00ff00ff00ff)
+  now y = y.bitOr(y.shiftRight(8)).bitAnd(0x0000ffff0000ffff)
+  y.bitOr(y.shiftRight(16)).to(uint32, wrap)
+
+// `br_aes_ct64_interleave_out`: block i of q[i] and q[i + 4], as its 16
+// bytes at out.
+fn interleaveOut(out: Addr, q: Addr, i: int in 0..3):
+  a = lane(q, i)
+  b = lane(q, i + 4)
+  out.store(uint32, gather(a))
+  out.offset(4).store(uint32, gather(b))
+  out.offset(8).store(uint32, gather(a.shiftRight(8)))
+  out.offset(12).store(uint32, gather(b.shiftRight(8)))
+
+// SubWord of the key schedule: the S-box on each byte of w, through the
+// bitsliced S-box with w in the first block (BearSSL's `sub_word`).
+fn subWord(w: uint32) -> uint32:
+  // rt.frame zeroes the eight words.
+  q = rt.frame(uint64, 8)
+  putLane(q, 0, uint64(w))
+  aesOrtho(q)
+  aesSbox(q)
+  aesOrtho(q)
+  lane(q, 0).to(uint32, wrap)
+
+// The rounds of AES under a key of `words` 32-bit words: 10 for AES-128's
+// 4 and 14 for AES-256's 8 (FIPS 197, section 5, figure 4).
+fn aesRounds(words: int) -> int:
+  if words == 8: return 14
+  10
+
+// The round keys of the key of `words` 32-bit words at key, 4 for
+// AES-128 and 8 for AES-256, in bitsliced form at sk: 8 words a round
+// key, 88 words for AES-128's 11 and 120 for AES-256's 15
+// (`br_aes_ct64_keysched`, then `br_aes_ct64_skey_expand`). The branches
+// count words, which are public, and the key's length, which is public.
+fn aesKeySchedule(sk: Addr, key: Addr, words: int):
+  // FIPS 197 section 5.2's 44 or 60 words, each written before it is
+  // read.
+  w = rt.scratch(uint32, 60)
+  rcon = rt.table(uint8, [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36])
+  rounds = aesRounds(words)
+  total = rounds.add(1, wrap).mul(4, wrap)
+  let i = 0
+  while i < words:
+    w.offset(i.mul(4, wrap)).storeAligned(uint32, key.offset(i.mul(4, wrap)).load(uint32))
+    now i = i.add(1, wrap)
+  let tmp = w.offset(words.sub(1, wrap).mul(4, wrap)).loadAligned(uint32)
+  // j counts the words since the last RotWord, and k the Rcon to use.
+  let j = 0
+  let k = 0
+  while i < total:
+    if j == 0:
+      // RotWord, then SubWord, then Rcon: the round's constant, from its
+      // index, which is public.
+      now tmp = tmp.shiftLeft(24, wrap).bitOr(tmp.shiftRight(8))
+      now tmp = subWord(tmp).bitXor(uint32(rcon.offset(k).load(uint8)))
+    elif words == 8 and j == 4:
+      // AES-256's extra SubWord halfway through each 8 words.
+      now tmp = subWord(tmp)
+    now tmp = tmp.bitXor(w.offset(i.sub(words, wrap).mul(4, wrap)).loadAligned(uint32))
+    w.offset(i.mul(4, wrap)).storeAligned(uint32, tmp)
+    now i = i.add(1, wrap)
+    now j = j.add(1, wrap)
+    if j == words:
+      now j = 0
+      now k = k.add(1, wrap)
+  // Each round key in bitsliced form, copied to all four blocks, then
+  // expanded: `comp_skey` and `br_aes_ct64_skey_expand` in one step.
+  q = rt.scratch(uint64, 8)
+  let round = 0
+  while round <= rounds:
+    at = w.offset(round.mul(16, wrap))
+    interleaveIn(
+      q
+      0
+      at.loadAligned(uint32)
+      at.offset(4).loadAligned(uint32)
+      at.offset(8).loadAligned(uint32)
+      at.offset(12).loadAligned(uint32)
+    )
+    putLane(q, 1, lane(q, 0))
+    putLane(q, 2, lane(q, 0))
+    putLane(q, 3, lane(q, 0))
+    putLane(q, 5, lane(q, 4))
+    putLane(q, 6, lane(q, 4))
+    putLane(q, 7, lane(q, 4))
+    aesOrtho(q)
+    first = lane(q, 0).bitAnd(0x1111111111111111).bitOr(lane(q, 1).bitAnd(0x2222222222222222))
+    low = first.bitOr(
+      lane(q, 2).bitAnd(0x4444444444444444)
+    ).bitOr(lane(q, 3).bitAnd(0x8888888888888888))
+    second = lane(q, 4).bitAnd(0x1111111111111111).bitOr(lane(q, 5).bitAnd(0x2222222222222222))
+    high = second.bitOr(
+      lane(q, 6).bitAnd(0x4444444444444444)
+    ).bitOr(lane(q, 7).bitAnd(0x8888888888888888))
+    expandKey(sk.offset(round.mul(64, wrap)), low)
+    expandKey(sk.offset(round.mul(64, wrap).add(32, wrap)), high)
+    now round = round.add(1, wrap)
+
+// `br_aes_ct64_skey_expand` of one compressed word c, into four words at
+// out: each of c's four bits of a nibble fills its word's nibble.
+fn expandKey(out: Addr, c: uint64):
+  x0 = c.bitAnd(0x1111111111111111)
+  x1 = c.bitAnd(0x2222222222222222).shiftRight(1)
+  x2 = c.bitAnd(0x4444444444444444).shiftRight(2)
+  x3 = c.bitAnd(0x8888888888888888).shiftRight(3)
+  out.storeAligned(uint64, x0.shiftLeft(4, wrap).sub(x0, wrap))
+  out.offset(8).storeAligned(uint64, x1.shiftLeft(4, wrap).sub(x1, wrap))
+  out.offset(16).storeAligned(uint64, x2.shiftLeft(4, wrap).sub(x2, wrap))
+  out.offset(24).storeAligned(uint64, x3.shiftLeft(4, wrap).sub(x3, wrap))
+
+fn addRoundKey(q: Addr, sk: Addr):
+  let i = 0
+  while i < 8:
+    putLane(q, i, lane(q, i).bitXor(lane(sk, i)))
+    now i = i + 1
+
+// ShiftRows on each of the eight words.
+fn shiftRows(q: Addr):
+  let i = 0
+  while i < 8:
+    x = lane(q, i)
+    let y = x.bitAnd(0x000000000000ffff)
+    now y = y.bitOr(x.bitAnd(0x00000000fff00000).shiftRight(4))
+    now y = y.bitOr(x.bitAnd(0x00000000000f0000).shiftLeft(12, wrap))
+    now y = y.bitOr(x.bitAnd(0x0000ff0000000000).shiftRight(8))
+    now y = y.bitOr(x.bitAnd(0x000000ff00000000).shiftLeft(8, wrap))
+    now y = y.bitOr(x.bitAnd(0xf000000000000000).shiftRight(12))
+    now y = y.bitOr(x.bitAnd(0x0fff000000000000).shiftLeft(4, wrap))
+    putLane(q, i, y)
+    now i = i + 1
+
+// x rotated right by 16 bits.
+fn rotr16(x: uint64) -> uint64:
+  x.shiftRight(16).bitOr(x.shiftLeft(48, wrap))
+
+// x rotated by 32 bits.
+fn rotr32(x: uint64) -> uint64:
+  x.shiftLeft(32, wrap).bitOr(x.shiftRight(32))
+
+// MixColumns, BearSSL's `mix_columns`.
+fn mixColumns(q: Addr):
+  q0 = lane(q, 0)
+  q1 = lane(q, 1)
+  q2 = lane(q, 2)
+  q3 = lane(q, 3)
+  q4 = lane(q, 4)
+  q5 = lane(q, 5)
+  q6 = lane(q, 6)
+  q7 = lane(q, 7)
+  r0 = rotr16(q0)
+  r1 = rotr16(q1)
+  r2 = rotr16(q2)
+  r3 = rotr16(q3)
+  r4 = rotr16(q4)
+  r5 = rotr16(q5)
+  r6 = rotr16(q6)
+  r7 = rotr16(q7)
+  q7r7 = q7.bitXor(r7)
+  putLane(q, 0, q7r7.bitXor(r0).bitXor(rotr32(q0.bitXor(r0))))
+  putLane(q, 1, q0.bitXor(r0).bitXor(q7r7).bitXor(r1).bitXor(rotr32(q1.bitXor(r1))))
+  putLane(q, 2, q1.bitXor(r1).bitXor(r2).bitXor(rotr32(q2.bitXor(r2))))
+  putLane(q, 3, q2.bitXor(r2).bitXor(q7r7).bitXor(r3).bitXor(rotr32(q3.bitXor(r3))))
+  putLane(q, 4, q3.bitXor(r3).bitXor(q7r7).bitXor(r4).bitXor(rotr32(q4.bitXor(r4))))
+  putLane(q, 5, q4.bitXor(r4).bitXor(r5).bitXor(rotr32(q5.bitXor(r5))))
+  putLane(q, 6, q5.bitXor(r5).bitXor(r6).bitXor(rotr32(q6.bitXor(r6))))
+  putLane(q, 7, q6.bitXor(r6).bitXor(r7).bitXor(rotr32(q7r7)))
+
+// The `rounds` rounds of AES, 10 or 14, on the four bitsliced blocks at
+// q, under the round keys at sk (`br_aes_ct64_bitslice_encrypt`).
+fn aesEncrypt(q: Addr, sk: Addr, rounds: int):
+  addRoundKey(q, sk)
+  let round = 1
+  while round < rounds:
+    aesSbox(q)
+    shiftRows(q)
+    mixColumns(q)
+    addRoundKey(q, sk.offset(round.mul(64, wrap)))
+    now round = round.add(1, wrap)
+  aesSbox(q)
+  shiftRows(q)
+  addRoundKey(q, sk.offset(rounds.mul(64, wrap)))
+
+// ---------------------------------------------------------------------
+// The inverse cipher (FIPS 197, section 5.3), bitsliced as the cipher is,
+// with no table and no branch on the key or the data. It takes the
+// cipher's round keys, from the last to the first.
+
+// FIPS 197's inverse affine map, x -> M^-1 (x XOR 0x63), on each byte of
+// the bitsliced state: bit i of the result is bits i + 2, i + 5 and i + 7
+// (mod 8) of x XOR 0x63, whose set bits 0, 1, 5 and 6 are the words
+// inverted first (section 5.3.2). Word i holds bit i of every byte.
+fn aesInverseAffine(q: Addr):
+  q0 = lane(q, 0).bitNot()
+  q1 = lane(q, 1).bitNot()
+  q2 = lane(q, 2)
+  q3 = lane(q, 3)
+  q4 = lane(q, 4)
+  q5 = lane(q, 5).bitNot()
+  q6 = lane(q, 6).bitNot()
+  q7 = lane(q, 7)
+  putLane(q, 0, q2.bitXor(q5).bitXor(q7))
+  putLane(q, 1, q3.bitXor(q6).bitXor(q0))
+  putLane(q, 2, q4.bitXor(q7).bitXor(q1))
+  putLane(q, 3, q5.bitXor(q0).bitXor(q2))
+  putLane(q, 4, q6.bitXor(q1).bitXor(q3))
+  putLane(q, 5, q7.bitXor(q2).bitXor(q4))
+  putLane(q, 6, q0.bitXor(q3).bitXor(q5))
+  putLane(q, 7, q1.bitXor(q4).bitXor(q6))
+
+// InvSubBytes (section 5.3.2) through the S-box's own circuit, as
+// BearSSL's `br_aes_ct64_bitslice_invSbox` does it. The S-box is
+// S(x) = A(x^-1) XOR 0x63, so x^-1 = f(S(x)) with f(y) = M^-1 (y XOR
+// 0x63), and S^-1(y) = (f(y))^-1 = f(S(f(y))).
+fn aesInvSbox(q: Addr):
+  aesInverseAffine(q)
+  aesSbox(q)
+  aesInverseAffine(q)
+
+// InvShiftRows (section 5.3.1) on each of the eight words: each move of
+// `shiftRows`, the other way.
+fn invShiftRows(q: Addr):
+  let i = 0
+  while i < 8:
+    x = lane(q, i)
+    let y = x.bitAnd(0x000000000000ffff)
+    now y = y.bitOr(x.bitAnd(0x000000000fff0000).shiftLeft(4, wrap))
+    now y = y.bitOr(x.bitAnd(0x00000000f0000000).shiftRight(12))
+    now y = y.bitOr(x.bitAnd(0x000000ff00000000).shiftLeft(8, wrap))
+    now y = y.bitOr(x.bitAnd(0x0000ff0000000000).shiftRight(8))
+    now y = y.bitOr(x.bitAnd(0x000f000000000000).shiftLeft(12, wrap))
+    now y = y.bitOr(x.bitAnd(0xfff0000000000000).shiftRight(4))
+    putLane(q, i, y)
+    now i = i + 1
+
+// InvMixColumns (section 5.3.3) as MixColumns after a multiply of each
+// column by {04}x^2 + {05}: the inverse's polynomial {0b}x^3 + {0d}x^2 +
+// {09}x + {0e} is MixColumns' {03}x^3 + {01}x^2 + {01}x + {02} times it,
+// mod x^4 + 1. That multiply takes a_i to {05}a_i XOR {04}a_(i+2), which
+// is a_i XOR {04}(a_i XOR a_(i+2)); a word rotated by 32 bits holds each
+// byte's row i + 2 where it held row i, as `mixColumns` uses it. {04} is
+// {02} twice, and {02} moves bit i to bit i + 1 and bit 7 into bits 0, 1,
+// 3 and 4 (x^8 = x^4 + x^3 + x + 1), so {04}c has bits c6, c6 ^ c7,
+// c0 ^ c7, c1 ^ c6, c2 ^ c6 ^ c7, c3 ^ c7, c4 and c5.
+fn invMixColumns(q: Addr):
+  c0 = lane(q, 0).bitXor(rotr32(lane(q, 0)))
+  c1 = lane(q, 1).bitXor(rotr32(lane(q, 1)))
+  c2 = lane(q, 2).bitXor(rotr32(lane(q, 2)))
+  c3 = lane(q, 3).bitXor(rotr32(lane(q, 3)))
+  c4 = lane(q, 4).bitXor(rotr32(lane(q, 4)))
+  c5 = lane(q, 5).bitXor(rotr32(lane(q, 5)))
+  c6 = lane(q, 6).bitXor(rotr32(lane(q, 6)))
+  c7 = lane(q, 7).bitXor(rotr32(lane(q, 7)))
+  putLane(q, 0, lane(q, 0).bitXor(c6))
+  putLane(q, 1, lane(q, 1).bitXor(c6).bitXor(c7))
+  putLane(q, 2, lane(q, 2).bitXor(c0).bitXor(c7))
+  putLane(q, 3, lane(q, 3).bitXor(c1).bitXor(c6))
+  putLane(q, 4, lane(q, 4).bitXor(c2).bitXor(c6).bitXor(c7))
+  putLane(q, 5, lane(q, 5).bitXor(c3).bitXor(c7))
+  putLane(q, 6, lane(q, 6).bitXor(c4))
+  putLane(q, 7, lane(q, 7).bitXor(c5))
+  mixColumns(q)
+
+// The `rounds` rounds of the inverse cipher, 10 or 14, on the four
+// bitsliced blocks at q, under the cipher's round keys at sk (section
+// 5.3, figure 12; `br_aes_ct64_bitslice_decrypt`).
+fn aesDecrypt(q: Addr, sk: Addr, rounds: int):
+  addRoundKey(q, sk.offset(rounds.mul(64, wrap)))
+  let round = rounds.sub(1, wrap)
+  while round > 0:
+    invShiftRows(q)
+    aesInvSbox(q)
+    addRoundKey(q, sk.offset(round.mul(64, wrap)))
+    invMixColumns(q)
+    now round = round.sub(1, wrap)
+  invShiftRows(q)
+  aesInvSbox(q)
+  addRoundKey(q, sk)
+
+// The 64 bytes of key stream at stream, which is 8-byte aligned: the four
+// blocks of the 12-byte nonce and the big-endian counters `counter` to
+// `counter + 3`, each encrypted (the loop of `br_aes_ct64_ctr_run`).
+fn aesStream(stream: Addr, sk: Addr, nonce: Addr, counter: uint32):
+  // interleaveIn writes all eight words.
+  q = rt.scratch(uint64, 8)
+  n0 = nonce.load(uint32)
+  n1 = nonce.offset(4).load(uint32)
+  n2 = nonce.offset(8).load(uint32)
+  interleaveIn(q, 0, n0, n1, n2, swap32(counter))
+  interleaveIn(q, 1, n0, n1, n2, swap32(counter.add(1, wrap)))
+  interleaveIn(q, 2, n0, n1, n2, swap32(counter.add(2, wrap)))
+  interleaveIn(q, 3, n0, n1, n2, swap32(counter.add(3, wrap)))
+  aesOrtho(q)
+  aesEncrypt(q, sk, 10)
+  aesOrtho(q)
+  interleaveOut(stream, q, 0)
+  interleaveOut(stream.offset(16), q, 1)
+  interleaveOut(stream.offset(32), q, 2)
+  interleaveOut(stream.offset(48), q, 3)
+
+// out = input XOR the key stream from counter `first` on, for `size`
+// bytes, each byte ANDed with `mask`: all ones to seal, and the verdict's
+// mask to open (SP 800-38D section 6.5, GCTR). `size` is at most
+// 2^36 - 32 bytes, so the counter, from 2, does not wrap (compiler/lsc2/carried/crypto.lsc
+// checks it).
+fn aesXor(
+  out: Addr
+  input: Addr
+  size: int in 0..68719476704
+  sk: Addr
+  nonce: Addr
+  first: uint32
+  mask: uint64
+):
+  // aesStream writes all 64 bytes before they are read.
+  stream = rt.scratch(uint64, 8)
+  byte_mask = mask.to(uint8, wrap)
+  let done = 0
+  let counter = first
+  while done < size:
+    aesStream(stream, sk, nonce, counter)
+    if size - done >= 64:
+      let i = 0
+      while i < 64:
+        x = input.offset(done + i).load(uint64).bitXor(stream.offset(i).loadAligned(uint64))
+        out.offset(done + i).store(uint64, x.bitAnd(mask))
+        now i = i.add(8, wrap)
+      now done = done + 64
+    else:
+      rest = size - done
+      let i = 0
+      while i < rest:
+        byte = input.offset(done + i).load(uint8).bitXor(stream.offset(i).load(uint8))
+        out.offset(done + i).store(uint8, byte.bitAnd(byte_mask))
+        now i = i.add(1, wrap)
+      now done = size
+    now counter = counter.add(4, wrap)
+
+// ---------------------------------------------------------------------
+// GHASH (SP 800-38D section 6.4), BearSSL's `br_ghash_ctmul64`. A state of
+// 8 uint64 words: the hash so far, y1 (its high half) at 0 and y0 at 8;
+// the key H as h1 at 16 and h0 at 24; then h1r and h0r, the halves with
+// their bits reversed, at 32 and 40; and h2 = h0 XOR h1 at 48 and
+// h2r = h0r XOR h1r at 56.
+
+// The carry-less product of x and y, modulo 2^64: BearSSL's `bmul64`. Each
+// operand is split into four words of every fourth bit, so that each
+// integer product's sums of four bits never carry into the next data bit.
+fn bmul64(x: uint64, y: uint64) -> uint64:
+  x0 = x.bitAnd(0x1111111111111111)
+  x1 = x.bitAnd(0x2222222222222222)
+  x2 = x.bitAnd(0x4444444444444444)
+  x3 = x.bitAnd(0x8888888888888888)
+  y0 = y.bitAnd(0x1111111111111111)
+  y1 = y.bitAnd(0x2222222222222222)
+  y2 = y.bitAnd(0x4444444444444444)
+  y3 = y.bitAnd(0x8888888888888888)
+  let z0 = x0.mul(
+    y0
+    wrap
+  ).bitXor(x1.mul(y3, wrap)).bitXor(x2.mul(y2, wrap)).bitXor(x3.mul(y1, wrap))
+  let z1 = x0.mul(
+    y1
+    wrap
+  ).bitXor(x1.mul(y0, wrap)).bitXor(x2.mul(y3, wrap)).bitXor(x3.mul(y2, wrap))
+  let z2 = x0.mul(
+    y2
+    wrap
+  ).bitXor(x1.mul(y1, wrap)).bitXor(x2.mul(y0, wrap)).bitXor(x3.mul(y3, wrap))
+  let z3 = x0.mul(
+    y3
+    wrap
+  ).bitXor(x1.mul(y2, wrap)).bitXor(x2.mul(y1, wrap)).bitXor(x3.mul(y0, wrap))
+  now z0 = z0.bitAnd(0x1111111111111111)
+  now z1 = z1.bitAnd(0x2222222222222222)
+  now z2 = z2.bitAnd(0x4444444444444444)
+  now z3 = z3.bitAnd(0x8888888888888888)
+  z0.bitOr(z1).bitOr(z2).bitOr(z3)
+
+// x with its 64 bits in the other order: BearSSL's `rev64`.
+fn rev64(x: uint64) -> uint64:
+  let y = x.bitAnd(
+    0x5555555555555555
+  ).shiftLeft(1, wrap).bitOr(x.shiftRight(1).bitAnd(0x5555555555555555))
+  now y = y.bitAnd(
+    0x3333333333333333
+  ).shiftLeft(2, wrap).bitOr(y.shiftRight(2).bitAnd(0x3333333333333333))
+  now y = y.bitAnd(
+    0x0f0f0f0f0f0f0f0f
+  ).shiftLeft(4, wrap).bitOr(y.shiftRight(4).bitAnd(0x0f0f0f0f0f0f0f0f))
+  now y = y.bitAnd(
+    0x00ff00ff00ff00ff
+  ).shiftLeft(8, wrap).bitOr(y.shiftRight(8).bitAnd(0x00ff00ff00ff00ff))
+  now y = y.bitAnd(
+    0x0000ffff0000ffff
+  ).shiftLeft(16, wrap).bitOr(y.shiftRight(16).bitAnd(0x0000ffff0000ffff))
+  y.shiftLeft(32, wrap).bitOr(y.shiftRight(32))
+
+// The state for the hash key, the 16 bytes at h, and an empty hash.
+fn ghashInit(st: Addr, h: Addr):
+  h1 = loadBig(h)
+  h0 = loadBig(h.offset(8))
+  h1r = rev64(h1)
+  h0r = rev64(h0)
+  putLane(st, 0, 0)
+  putLane(st, 1, 0)
+  putLane(st, 2, h1)
+  putLane(st, 3, h0)
+  putLane(st, 4, h1r)
+  putLane(st, 5, h0r)
+  putLane(st, 6, h0.bitXor(h1))
+  putLane(st, 7, h0r.bitXor(h1r))
+
+// y = (y XOR the 16-byte block at block) H in GF(2^128): one round of the
+// loop of `br_ghash_ctmul64`, Karatsuba's three products in each bit order,
+// then the reduction modulo x^128 + x^7 + x^2 + x + 1. It keeps code of its
+// own; tests/compiler_lsc2_secrets.rs's ctgrind run checks it for a branch
+// from H or the data.
+@noinline
+fn ghashMultiply(st: Addr, block: Addr):
+  y1 = lane(st, 0).bitXor(loadBig(block))
+  y0 = lane(st, 1).bitXor(loadBig(block.offset(8)))
+  h1 = lane(st, 2)
+  h0 = lane(st, 3)
+  h1r = lane(st, 4)
+  h0r = lane(st, 5)
+  h2 = lane(st, 6)
+  h2r = lane(st, 7)
+  y0r = rev64(y0)
+  y1r = rev64(y1)
+  y2 = y0.bitXor(y1)
+  y2r = y0r.bitXor(y1r)
+  z0 = bmul64(y0, h0)
+  z1 = bmul64(y1, h1)
+  let z2 = bmul64(y2, h2)
+  let z0h = bmul64(y0r, h0r)
+  let z1h = bmul64(y1r, h1r)
+  let z2h = bmul64(y2r, h2r)
+  now z2 = z2.bitXor(z0).bitXor(z1)
+  now z2h = z2h.bitXor(z0h).bitXor(z1h)
+  now z0h = rev64(z0h).shiftRight(1)
+  now z1h = rev64(z1h).shiftRight(1)
+  now z2h = rev64(z2h).shiftRight(1)
+  let v0 = z0
+  let v1 = z0h.bitXor(z2)
+  let v2 = z1.bitXor(z2h)
+  let v3 = z1h
+  now v3 = v3.shiftLeft(1, wrap).bitOr(v2.shiftRight(63))
+  now v2 = v2.shiftLeft(1, wrap).bitOr(v1.shiftRight(63))
+  now v1 = v1.shiftLeft(1, wrap).bitOr(v0.shiftRight(63))
+  now v0 = v0.shiftLeft(1, wrap)
+  now v2 = v2.bitXor(v0).bitXor(v0.shiftRight(1)).bitXor(v0.shiftRight(2)).bitXor(v0.shiftRight(7))
+  now v1 = v1.bitXor(
+    v0.shiftLeft(63, wrap)
+  ).bitXor(v0.shiftLeft(62, wrap)).bitXor(v0.shiftLeft(57, wrap))
+  now v3 = v3.bitXor(v1).bitXor(v1.shiftRight(1)).bitXor(v1.shiftRight(2)).bitXor(v1.shiftRight(7))
+  now v2 = v2.bitXor(
+    v1.shiftLeft(63, wrap)
+  ).bitXor(v1.shiftLeft(62, wrap)).bitXor(v1.shiftLeft(57, wrap))
+  putLane(st, 0, v3)
+  putLane(st, 1, v2)
+
+// The `size` bytes at data, as blocks of 16, the last padded with zeros
+// (section 7.1, the AAD and the ciphertext each padded to a block).
+fn ghashPadded(st: Addr, data: Addr, size: int in 0..2305843009213693951):
+  let done = 0
+  while done < size:
+    rest = size - done
+    if rest >= 16:
+      ghashMultiply(st, data.offset(done))
+      now done = done + 16
+    else:
+      last = rt.frame(uint64, 2)
+      rt.copy(last, data.offset(done), rest.to(uint64, wrap))
+      ghashMultiply(st, last)
+      now done = size
+
+// The last block: the lengths of the AAD and of the ciphertext in bits,
+// as 64-bit big-endian numbers.
+fn ghashLengths(st: Addr, aad_size: int in 0..2305843009213693951, size: int in 0..68719476704):
+  // Both words are written.
+  lengths = rt.scratch(uint64, 2)
+  lengths.storeAligned(uint64, swap64(uint64(aad_size).shiftLeft(3, wrap)))
+  lengths.offset(8).storeAligned(uint64, swap64(uint64(size).shiftLeft(3, wrap)))
+  ghashMultiply(st, lengths)
+
+// ---------------------------------------------------------------------
+// GCM (SP 800-38D, section 7, with a 96-bit IV).
+
+// The key schedule at sk, the GHASH state at st with H = AES(0^128), and
+// AES(J0) at mask, where J0 is the 12-byte nonce, then the counter 1. H and
+// AES(J0) are the first two of one batch of four blocks, so a call pays
+// for one batch here, not two.
+fn gcmStart(sk: Addr, st: Addr, mask: Addr, key: Addr, nonce: Addr):
+  aesKeySchedule(sk, key, 4)
+  // interleaveIn writes all eight words, and interleaveOut 32 bytes, all
+  // that is read.
+  q = rt.scratch(uint64, 8)
+  blocks = rt.scratch(uint64, 4)
+  interleaveIn(q, 0, 0, 0, 0, 0)
+  interleaveIn(
+    q
+    1
+    nonce.load(uint32)
+    nonce.offset(4).load(uint32)
+    nonce.offset(8).load(uint32)
+    swap32(1)
+  )
+  interleaveIn(q, 2, 0, 0, 0, 0)
+  interleaveIn(q, 3, 0, 0, 0, 0)
+  aesOrtho(q)
+  aesEncrypt(q, sk, 10)
+  aesOrtho(q)
+  interleaveOut(blocks, q, 0)
+  interleaveOut(blocks.offset(16), q, 1)
+  ghashInit(st, blocks)
+  mask.storeAligned(uint64, blocks.offset(16).loadAligned(uint64))
+  mask.offset(8).storeAligned(uint64, blocks.offset(24).loadAligned(uint64))
+
+// The 16-byte tag at mac of `size` bytes of ciphertext at text under the
+// AAD: GHASH, then XOR AES(J0) (section 7.1, steps 5 and 6).
+fn gcmTag(
+  mac: Addr
+  st: Addr
+  mask: Addr
+  aad: Addr
+  aad_size: int in 0..2305843009213693951
+  text: Addr
+  size: int in 0..68719476704
+):
+  ghashPadded(st, aad, aad_size)
+  ghashPadded(st, text, size)
+  ghashLengths(st, aad_size, size)
+  mac.store(uint64, swap64(lane(st, 0)).bitXor(mask.loadAligned(uint64)))
+  mac.offset(8).store(uint64, swap64(lane(st, 1)).bitXor(mask.offset(8).loadAligned(uint64)))
+
+// Seals `size` bytes of plaintext at input into out under the 16-byte key
+// at key and the 12-byte nonce: the ciphertext, then the 16-byte tag.
+fn aesGcmSeal(
+  key: Addr
+  nonce: Addr
+  aad: Addr
+  aad_size: int in 0..2305843009213693951
+  input: Addr
+  size: int in 0..68719476704
+  out: Addr
+):
+  // gcmStart writes all three.
+  sk = rt.scratch(uint64, 88)
+  st = rt.scratch(uint64, 8)
+  mask = rt.scratch(uint64, 2)
+  gcmStart(sk, st, mask, key, nonce)
+  aesXor(out, input, size, sk, nonce, 2, 18446744073709551615)
+  gcmTag(out.offset(size), st, mask, aad, aad_size, out, size)
+
+// Opens the `size` bytes of ciphertext at input, whose tag follows them,
+// into out: 1 if the tag is the ciphertext's, with out the plaintext, and
+// 0 if not, with out all zero. The plaintext is masked with the verdict,
+// so no branch takes it.
+fn aesGcmOpen(
+  key: Addr
+  nonce: Addr
+  aad: Addr
+  aad_size: int in 0..2305843009213693951
+  input: Addr
+  size: int in 0..68719476704
+  out: Addr
+) -> int:
+  // gcmStart writes the first three, and gcmTag all 16 bytes of the tag.
+  sk = rt.scratch(uint64, 88)
+  st = rt.scratch(uint64, 8)
+  mask = rt.scratch(uint64, 2)
+  mac = rt.scratch(uint64, 2)
+  gcmStart(sk, st, mask, key, nonce)
+  gcmTag(mac, st, mask, aad, aad_size, input, size)
+  equal = tagsEqual(mac, input.offset(size))
+  aesXor(out, input, size, sk, nonce, 2, hiddenMask64(equal))
+  equal.to(int, wrap)
+
+// ---------------------------------------------------------------------
+// CBC (NIST SP 800-38A, section 6.2) with PKCS #7's padding (RFC 5652,
+// section 6.3), under AES-128 or AES-256, and Fernet's tokens
+// (https://github.com/fernet/spec, Spec.md): AES-128-CBC under the key's
+// last 16 bytes, then HMAC-SHA-256 under its first 16 of all the token
+// before the tag. Constant time as the rest of the file: no branch and no
+// index from the key, the plaintext, the padding or the tag. Branches
+// count blocks and bytes, which are public. A Fernet token's tag is
+// checked before its ciphertext is decrypted, and the tag's verdict
+// masks the plaintext and the padding's verdict, as GCM's masks its
+// plaintext, so nothing of either comes out unless the tag matched.
+
+// Block i of the four at q: the 16 bytes at block.
+fn blockIn(q: Addr, i: int in 0..3, block: Addr):
+  interleaveIn(
+    q
+    i
+    block.load(uint32)
+    block.offset(4).load(uint32)
+    block.offset(8).load(uint32)
+    block.offset(12).load(uint32)
+  )
+
+// Block i of the four at q: block i of those at blocks while i < count,
+// else zeros.
+fn blockInOrZero(q: Addr, i: int in 0..3, blocks: Addr, count: int):
+  if i < count: blockIn(q, i, blocks.offset(i.mul(16, wrap))) else: interleaveIn(q, i, 0, 0, 0, 0)
+
+// The CBC encryption at out of the `size` bytes at input, then PKCS #7's
+// padding of 1 to 16 bytes, each the padding's length, under the key of
+// `words` 32-bit words at key (4 or 8) and the 16-byte IV at iv. It
+// writes, and gives, `size` rounded down to a block, plus one block.
+// Each block waits on the one before, so each AES call carries one of
+// its four.
+fn aesCbcEncrypt(out: Addr, key: Addr, words: int, iv: Addr, input: Addr, size: int) -> int:
+  // aesKeySchedule writes the round keys it reads, the copy all of
+  // chain, and interleaveIn all of q.
+  sk = rt.scratch(uint64, 120)
+  q = rt.scratch(uint64, 8)
+  chain = rt.scratch(uint64, 2)
+  rounds = aesRounds(words)
+  aesKeySchedule(sk, key, words)
+  rt.copy(chain, iv, 16)
+  total = size.sub(size.bitAnd(15), wrap).add(16, wrap)
+  pad = total.sub(size, wrap).to(uint8, wrap)
+  let done = 0
+  while done < total:
+    // The chain XOR the next block: the input's, then the padding.
+    let i = 0
+    while i < 16:
+      at = done.add(i, wrap)
+      let byte = pad
+      if at < size: now byte = input.offset(at).load(uint8)
+      chain.offset(i).store(uint8, chain.offset(i).load(uint8).bitXor(byte))
+      now i = i.add(1, wrap)
+    blockIn(q, 0, chain)
+    interleaveIn(q, 1, 0, 0, 0, 0)
+    interleaveIn(q, 2, 0, 0, 0, 0)
+    interleaveIn(q, 3, 0, 0, 0, 0)
+    aesOrtho(q)
+    aesEncrypt(q, sk, rounds)
+    aesOrtho(q)
+    interleaveOut(chain, q, 0)
+    rt.copy(out.offset(done), chain, 16)
+    now done = done.add(16, wrap)
+  total
+
+// The CBC decryption at out of the `size` bytes at input, a whole number
+// of blocks, under the round keys at sk and the 16-byte IV at iv, four
+// blocks to an AES call (`br_aes_ct64_cbcdec_run`).
+fn aesCbcDecryptBlocks(out: Addr, sk: Addr, rounds: int, iv: Addr, input: Addr, size: int):
+  // blockInOrZero writes all of q, and interleaveOut all of plain.
+  q = rt.scratch(uint64, 8)
+  plain = rt.scratch(uint64, 8)
+  let done = 0
+  while done < size:
+    let count = size.sub(done, wrap).shiftRight(4)
+    if count > 4: now count = 4
+    at = input.offset(done)
+    blockInOrZero(q, 0, at, count)
+    blockInOrZero(q, 1, at, count)
+    blockInOrZero(q, 2, at, count)
+    blockInOrZero(q, 3, at, count)
+    aesOrtho(q)
+    aesDecrypt(q, sk, rounds)
+    aesOrtho(q)
+    interleaveOut(plain, q, 0)
+    interleaveOut(plain.offset(16), q, 1)
+    interleaveOut(plain.offset(32), q, 2)
+    interleaveOut(plain.offset(48), q, 3)
+    bytes = count.mul(16, wrap)
+    let i = 0
+    while i < bytes:
+      // Each block XOR the ciphertext block before it, or the IV.
+      from = done.add(i, wrap)
+      let before = iv.offset(i.bitAnd(15))
+      if from >= 16: now before = input.offset(from.sub(16, wrap))
+      out.offset(
+        from
+      ).store(uint64, plain.offset(i).loadAligned(uint64).bitXor(before.load(uint64)))
+      now i = i.add(8, wrap)
+    now done = done.add(bytes, wrap)
+
+// 1 if the `size` bytes at text, 16 or more, end in PKCS #7's padding,
+// p bytes that are each p, 1 <= p <= 16; else 0. Each of the last 16
+// bytes is read, and each test is arithmetic, with no branch and no index
+// from the text, so the time does not say where the padding failed. It
+// keeps code of its own.
+@noinline
+fn pkcs7Valid(text: Addr, size: int) -> uint64:
+  last = uint64(text.offset(size.sub(1, wrap)).load(uint8))
+  // last - 1 borrows only when last is 0, and 16 - last only past 16.
+  let bad = last.sub(1, wrap).bitOr(uint64(16).sub(last, wrap)).shiftRight(63)
+  let k = 1
+  while k <= 16:
+    byte = uint64(text.offset(size.sub(k, wrap)).load(uint8))
+    // 1 when k <= last: byte k from the end is padding. last - k borrows
+    // only when k > last.
+    inside = last.sub(k.to(uint64, wrap), wrap).shiftRight(63).bitXor(1)
+    // 1 when the byte is not last: 0 - x borrows only when x is not 0.
+    differs = uint64(0).sub(byte.bitXor(last), wrap).shiftRight(63)
+    now bad = bad.bitOr(differs.bitAnd(inside))
+    now k = k.add(1, wrap)
+  hidden(bad).bitXor(1)
+
+// PKCS #7's check of the `size` bytes of plaintext at text, a whole
+// number of blocks, at least one, under `gate`, 1 or 0: 1 if the gate is
+// 1 and `pkcs7Valid`, with the length less the padding at length; else
+// 0, with the length 0 and all of text zeroed. The text is masked with
+// the verdict, so no branch takes it, and a gate of 0 hides the padding's
+// verdict too.
+fn cbcUnpad(text: Addr, size: int, length: Addr, gate: uint64) -> uint64:
+  verdict = pkcs7Valid(text, size).bitAnd(gate)
+  mask = hiddenMask64(verdict)
+  last = uint64(text.offset(size.sub(1, wrap)).load(uint8))
+  length.store(uint64, size.to(uint64, wrap).sub(last, wrap).bitAnd(mask))
+  let i = 0
+  while i < size:
+    text.offset(i).store(uint64, text.offset(i).load(uint64).bitAnd(mask))
+    now i = i.add(8, wrap)
+  verdict
+
+// The CBC decryption at out of the `size` bytes at input, a whole number
+// of blocks, at least one, under the key of `words` 32-bit words at key
+// and the IV at iv, then PKCS #7's check under `gate` (`cbcUnpad`): 1
+// with the plaintext's length at length, else 0 with out all zero.
+fn aesCbcDecrypt(
+  out: Addr
+  key: Addr
+  words: int
+  iv: Addr
+  input: Addr
+  size: int
+  length: Addr
+  gate: uint64
+) -> uint64:
+  // aesKeySchedule writes the round keys it reads.
+  sk = rt.scratch(uint64, 120)
+  aesKeySchedule(sk, key, words)
+  aesCbcDecryptBlocks(out, sk, aesRounds(words), iv, input, size)
+  cbcUnpad(out, size, length, gate)
+
+// HMAC-SHA-256 (RFC 2104) under the 16-byte key at key of the `size`
+// bytes at data, as 32 bytes at tag. The key, with 16 zeros after it, is
+// the 32-byte key `hmacStart` takes and the same HMAC key: HMAC pads
+// every key to SHA-256's 64-byte block with zeros (RFC 2104, section 2).
+fn hmacOf16(tag: Addr, key: Addr, data: Addr, size: int):
+  // rt.frame zeroes the 32 bytes, then the copy writes the first 16.
+  padded = rt.frame(uint64, 4)
+  rt.copy(padded, key, 16)
+  // hmacStart writes the state.
+  state = rt.scratch(uint64, 14)
+  hmacStart(state, padded)
+  sha256Update(state, data, size)
+  hmacFinish(state, padded, tag)
+
+// The Fernet token at out of the `size` bytes at input (Spec.md, "Token
+// Generation"): the 25 bytes at head, the version 0x80, the 8-byte
+// big-endian time and the 16-byte IV, which the caller made; then the
+// AES-128-CBC encryption of the input, with PKCS #7's padding, under the
+// last 16 bytes of the 32-byte key at key and that IV; then the
+// HMAC-SHA-256 of all of it under the key's first 16. It gives the
+// token's length: 25, the ciphertext, then 32.
+fn fernetSeal(out: Addr, key: Addr, head: Addr, input: Addr, size: int) -> int:
+  rt.copy(out, head, 25)
+  text = aesCbcEncrypt(out.offset(25), key.offset(16), 4, head.offset(9), input, size)
+  signed = text.add(25, wrap)
+  hmacOf16(out.offset(signed), key, out, signed)
+  signed.add(32, wrap)
+
+// Opens the Fernet token of `size` bytes at token, its base64url decoded
+// (Spec.md, "Token Verification"): the version, the time, the 16-byte IV
+// at 9, the ciphertext at 25, a whole number of blocks, at least one, and
+// the 32-byte tag that ends it, which the caller checked the length of.
+// The tag is checked first, under the first 16 bytes of the 32-byte key
+// at key, all 32 bytes of it with no early exit. The ciphertext is then
+// decrypted under the key's last 16 into out, and its padding checked
+// as `aesCbcDecrypt` does, under the tag's verdict as its gate, as
+// `aesGcmOpen` masks its plaintext with its tag's: no byte of the
+// plaintext, and not the padding's verdict, comes out unless the tag
+// matched, and no branch takes the verdict, which derives from the key.
+// 1 with the plaintext at out and its length at length; else 0, with
+// out all zero and the length 0.
+fn fernetOpen(out: Addr, key: Addr, token: Addr, size: int, length: Addr) -> uint64:
+  signed = size.sub(32, wrap)
+  // hmacOf16 writes all 32 bytes.
+  tag = rt.scratch(uint64, 4)
+  hmacOf16(tag, key, token, signed)
+  matched = tagsEqual(
+    tag
+    token.offset(signed)
+  ).bitAnd(tagsEqual(tag.offset(16), token.offset(signed.add(16, wrap))))
+  aesCbcDecrypt(
+    out
+    key.offset(16)
+    4
+    token.offset(9)
+    token.offset(25)
+    signed.sub(25, wrap)
+    length
+    matched
+  )
+
+// A Fernet key at out, its 32 bytes, from the `size` bytes of text at
+// from: 43 characters of base64url (`base64Url32`), the last one's two
+// unused bits 0, then "=" (Spec.md, "Key Format"). 1 if they are, else
+// 0. No branch and no table on a character of the key.
+fn fernetLoadKey(out: Addr, from: Addr, size: int) -> uint64:
+  if size != 44: return 0
+  ok = base64Url32(out, from)
+  // 0 - x borrows only when x is not 0.
+  differs = uint64(0).sub(uint64(from.offset(43).load(uint8)).bitXor(61), wrap).shiftRight(63)
+  ok.bitAnd(hidden(differs).bitXor(1))

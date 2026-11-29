@@ -1,0 +1,792 @@
+// L3.3: error traces on lsc2's native path, as the Rust lsc makes them
+// (docs/reference.md, "Error traces").
+//
+// Every error struct has one more word after its declared fields: its
+// trace, the address of a buffer that lsc2's own unit's `lsc2.trace_add`
+// makes and copies on write (lower_io.lsc, `traceUnitSource`), or 0 for
+// none (layout.lsc, `structFields`). Nothing that reads the declared
+// fields sees it: `==`, `hash`, `print` and JSON walk the fields by name.
+// The ownership walks count and release it (lower_lists.lsc, `countRefs`;
+// lower_frees.lsc, `releaseRefs`). An error family's value takes the places
+// its member would: its descriptor gives the offset of the member's trace
+// word, and its table's copier a copy of the member to add a place to
+// (`familyTraceAdd`).
+//
+// A trace holds ids into the program's location table, a data item of its
+// own (`tableBytes`): for each id, the text `function (file:line)`. Where a
+// location is added: an error struct literal, `E()`, a built-in
+// call whose error the runtime made or that crossed from another
+// task, a wait for a task (`tracedValue`), and each `!` that passes
+// an error up (lower_typed.lsc, `returnValueOf`). `main`'s error
+// report writes the trace's lines under its own (`lsc2.main_trace`,
+// heap.lsc's `mainResultOps`), and `e.trace()` gives it as a
+// `List<String>` (`lsc2.trace_list`, `lowerTraceList`).
+//
+// The runtime's own `lsc.trace_add` and `lsc.main_trace` (runtime/heap.lsc
+// and runtime/print.lsc) are the Rust lsc's: they take runtime/heap.lsc's
+// allocator, which an lsc2 program that is not scheduled does not start,
+// and an lsc2 program's buffers are its stopgap heap's (heap.lsc). So lsc2's
+// own unit has its own copies, which keep the same bytes in a trace.
+
+import codegen
+
+// Where a program's lines are, as `callerLocation()`
+// places them: each source file's name as diagnostics show
+// it, and the line of the joined program on which it
+// starts, in order. With no files, a location is `line N`.
+struct SourcePlaces:
+  files: List<str>
+  starts: List<int>
+
+fn noPlaces() -> SourcePlaces:
+  SourcePlaces(files: [], starts: [])
+
+// The program's location table as lowering fills it: the places of its
+// lines; the name each node's function shows in a location, by node id,
+// "" where a node records none (in a runtime unit, or in the hidden
+// built-in modules), and empty for a runtime unit; whether each function
+// is one of the hidden built-in modules', by index; and each location's
+// text, by id, and each text's id. The table's data item is the one
+// `Lowering.named` holds under `traceTableSymbol`.
+struct Traces:
+  places: SourcePlaces
+  owners: List<str>
+  builtin: Map<int, bool>
+  texts: List<str>
+  ids: Map<str, int>
+
+fn noTraces() -> Traces:
+  Traces(places: noPlaces(), owners: [], builtin: Map<int, bool>(), texts: [], ids: Map<str, int>())
+
+// The name the location table's data item has in `Lowering.named`, which
+// no `rt.global` can take: so where a stage lowers in jobs, each job that
+// needs the table reserves it, and the merge keeps the first, as it keeps
+// a named item (lower_jobs.lsc, `mergeJob`).
+fn traceTableSymbol() -> str:
+  "lsc2 trace table"
+
+// The exports of lsc2's own unit that traces call.
+fn traceAddExport() -> str:
+  "lsc2.trace_add"
+
+fn mainTraceExport() -> str:
+  "lsc2.main_trace"
+
+fn traceListExport() -> str:
+  "lsc2.trace_list"
+
+// The prefix of the linked names of the hidden built-in modules'
+// functions, whose code
+// records no location.
+fn builtinPrefix() -> str:
+  "lsc-builtin::"
+
+// How a location names function `name` of `program`, a linked name: a
+// generic function's instance, `first<12>` (instances.lsc), by the
+// generic's name; "" for a function of the hidden built-in modules, and
+// for a JSON codec's (`Program.codec_functions`), whose lines are lines of
+// the codecs' generated text, not of the program: read as the program's,
+// they named another file's line, which moved with the modules' slots. A source map leaves them out too
+// (js_map.lsc, `jsMappedFunction`).
+fn tracedName(program: Program, name: str) -> str:
+  if name.startsWith(builtinPrefix()): return ""
+  if program.codec_functions.contains(name): return ""
+  // A `!` in a computed constant's value adds the constant's place, never
+  // its hidden function's.
+  if constant := computedConstOf(name):
+    return constant
+  name.split("<").get(0) ?: name
+
+// The traces of `program`, whose lines `places` places: each node of a
+// function's body, a closure's, a task's and a generator's among them,
+// belongs to that function. A
+// runtime unit records none.
+fn tracesOf(program: Program, places: SourcePlaces) -> Traces:
+  if program.runtime_unit: return noTraces()
+  mut owners: List<str> = []
+  for node in program.nodes:
+    now owners.push("")
+  mut builtin = Map<int, bool>()
+  let index = 0
+  for func in program.funcs:
+    if func.name.startsWith(builtinPrefix()): now builtin[index] = true
+    now index = index.add(1, saturate)
+    shown = tracedName(program, func.name)
+    if shown == "": continue
+    mut stack = [func.body]
+    while stack.length() > 0:
+      id = now stack.pop() ?: break
+      node = program.nodes.get(id) ?: continue
+      if id >= 0 and id < owners.length(): now owners[id] = shown
+      for kid in node.kids:
+        now stack.push(kid)
+  none = noTraces()
+  Traces(...none, places: places, owners: owners, builtin: builtin)
+
+// `file:line` for line `line` of the joined program, or `line N` when the
+// files are not known.
+fn placeText(places: SourcePlaces, line: int) -> str:
+  let found = -1
+  let i = 0
+  for start in places.starts:
+    if start <= line: now found = i
+    now i = i.add(1, saturate)
+  file = places.files.get(found) ?: return f'line ${line}'
+  start = places.starts.get(found) ?: 1
+  f'${shownPath(file)}:${line.sub(start, saturate).add(1, saturate)}'
+
+// The id of node `id`'s location, `function (file:line)`, which the table
+// gains the first time; -1 where the node records none.
+fn locationOf(mut l: Lowering, id: int) -> int:
+  owner = l.traces.owners.get(id) ?: return -1
+  if owner == "": return -1
+  node = l.nodes.get(id) ?: return -1
+  text = f'${owner} (${placeText(l.traces.places, node.line)})'
+  locationId(mut l, text)
+
+// The site of an allocation the lowering makes now, as heap.lsc's
+// `alloc` takes it (`siteOffset`): the id of the location of the node
+// being lowered (`Lowering.at`) plus 1, as the Rust lsc's `emit_must`
+// passes `lsc.must_at` the location of the expression it
+// emits; 0 where that node records none, as in a runtime
+// unit or a hidden module's function, or where no node
+// is being lowered, as in a made function's own code.
+fn allocSite(mut l: Lowering) -> codegen.Operand:
+  if l.at < 0: return codegen.Lit(value: 0)
+  codegen.Lit(value: locationOf(mut l, l.at).add(1, saturate))
+
+// Which argument of a call of function `callee` is the site that
+// heap.lsc's `alloc` and `tryAlloc` take after their bytes, `grow`,
+// `tryGrow` and `growRest` after their list, size and count, and
+// `appendRest` after its place, data, length and `unique`, with the
+// helpers from `helpers` on: 1, 3 or 4, or -1 for any other function.
+fn allocSitePlace(callee: int, helpers: int) -> int:
+  if callee < helpers: return -1
+  at = callee.sub(helpers, saturate)
+  if at == allocHelper() or at == tryAllocHelper(): return 1
+  if at == growHelper() or at == tryGrowHelper() or at == growRestHelper(): return 3
+  if at == appendRestHelper(): return 4
+  -1
+
+// The arguments of call `op` with the site of the allocation last
+// (`allocSite`), where `op` calls an allocation helper without it
+// (`allocSitePlace`); else null (`Lowering.add`).
+fn allocSiteArgs(mut l: Lowering, op: codegen.Call) -> List<codegen.Operand> | null:
+  at = allocSitePlace(op.callee, l.helpers)
+  if at < 0 or op.args.length() != at: return null
+  mut args = op.args
+  now args.push(allocSite(mut l))
+  args
+
+// The id of location `text`, which the table gains the first time.
+fn locationId(mut l: Lowering, text: str) -> int:
+  if found := l.traces.ids.get(text): return found
+  mut traces = l.traces
+  now l.traces = noTraces()
+  at = traces.texts.length()
+  mut texts = traces.texts
+  now traces.texts = []
+  now texts.push(text)
+  mut ids = traces.ids
+  now traces.ids = Map<str, int>()
+  now ids[text] = at
+  now l.traces = Traces(...traces, texts: texts, ids: ids)
+  at
+
+// The table's data item, reserved the first time, and filled once every
+// function is lowered (`fillTraceTable`).
+fn traceTable(mut l: Lowering) -> int:
+  if found := l.named.get(traceTableSymbol()): return found
+  at = dataIndex(l)
+  mut data = l.data
+  now l.data = []
+  now data.push(Bytes.withCapacity(0))
+  now l.data = data
+  mut named = l.named
+  now l.named = Map<str, int>()
+  now named[traceTableSymbol()] = at
+  now l.named = named
+  at
+
+// The location table's bytes: a word for each id, the offset from the
+// table's start of its text's buffer, then each text as a literal's buffer
+// (heap.lsc, `literalBuffer`) on an 8-byte boundary, which a String of
+// `e.trace()` holds as a literal's.
+fn tableBytes(texts: List<str>) -> Bytes:
+  mut buffers: List<Bytes> = []
+  for text in texts:
+    mut buffer = literalBuffer(text.bytes())
+    while buffer.length() % 8 != 0:
+      now buffer.push(0)
+    now buffers.push(buffer)
+  mut out = Bytes.withCapacity(0)
+  let offset = texts.length().mul(8, saturate)
+  for buffer in buffers:
+    pushWord(mut out, offset)
+    now offset = offset.add(buffer.length(), saturate)
+  for buffer in buffers:
+    now out.append(buffer)
+  // A table with no location still has a word, so its item is not empty.
+  if out.length() == 0:
+    pushWord(mut out, 0)
+  out
+
+// L3.4: each of the program's functions' site, by index, for its
+// marker (compiler/codegen/ops.lsc, `Code.sites`): the id of its `fn`
+// line's location plus 1, `function (file:line)`, or 0 for a
+// function of the hidden built-in modules. None for a runtime
+// unit, or where the heap's stop reserved no table (heap.lsc,
+// `stopPlace`), so no function gets a marker. Made once every
+// function is lowered, before `fillTraceTable`.
+fn programSites(mut l: Lowering, program: Program) -> List<int>:
+  if l.traces.owners.length() == 0 or not l.named.has(stopLineSymbol()): return []
+  mut sites: List<int> = []
+  for func in program.funcs:
+    shown = tracedName(program, func.name)
+    if shown == "":
+      now sites.push(0)
+      continue
+    at = locationId(mut l, f'${shown} (${placeText(l.traces.places, func.line)})')
+    now sites.push(at.add(1, saturate))
+  sites
+
+// Once every function is lowered: the table's bytes into its data item.
+fn fillTraceTable(mut l: Lowering):
+  at = l.named.get(traceTableSymbol()) ?: return
+  if at < 0: return
+  mut data = l.data
+  now l.data = []
+  if at < data.length(): now data[at] = tableBytes(l.traces.texts)
+  now l.data = data
+
+// Whether node `id`, `node`, adds its location to the trace of an error
+// its value holds: an error struct literal, `E(...)` and `E()`,
+// whose trace starts there; a call of a function of the hidden
+// built-in modules; a built-in method whose error the runtime made
+// or that crossed from another task, but not a read of a value that
+// a list, a map or an iterator holds, nor a call of the program's
+// own function or method, nor `equals`, `hash`, `compare` or an
+// interface's method; and a wait for a task. A call of the program's
+// own function adds nothing: its error has its trace already.
+fn addsLocation(l: Lowering, facts: TypeFacts, id: int, node: Node) -> bool:
+  k = node.kind
+  if k == "call":
+    // `within(ms: n, f(x))` (S1-13), whose `TimedOut` the runtime makes
+    // and whose call's error crosses from its task (`cancel::WITHIN`).
+    if node.text == "$within":
+      return true
+    if callee := l.checked.callees.get(id): return l.traces.builtin.has(callee)
+    // A call of a binding's closure is no constructor.
+    if l.checked.slots.has(id):
+      return false
+    return kindOf(facts, facts.types.get(id) ?: tyNever()) == "adt"
+  // A built-in error named alone,
+  // `TimedOut`, is `TimedOut()` (S1-01).
+  if k == "name":
+    return namesBuiltinError(l, facts, id, node)
+  addsLocationBy(node, facts.methods.get(id), waitsOnTask(facts, id))
+
+// `addsLocation` for every node but a call and a name, which each backend
+// tells apart by its own facts (the node target: js_gen.lsc,
+// `JsGen.addsLocationAt`): an error struct literal; a method call, by
+// `resolved`, the built-in method or function it resolved to, as
+// `Typed.methods` holds it; and a wait, where `waits` says it waits for a
+// task.
+fn addsLocationBy(node: Node, resolved: str | null, waits: bool) -> bool:
+  k = node.kind
+  if k == "struct-lit": return true
+  if k == "wait" or k == "await": return waits
+  if k != "method": return false
+  method = resolved ?: return false
+  parts = method.split("|")
+  kind = parts.get(0) ?: ""
+  if kind == "Function" or kind == "MutFunction":
+    return (parts.get(1) ?: "").startsWith(builtinPrefix())
+  reads = [
+    "Interface"
+    "KeyHash"
+    "KeyEquals"
+    "OrderCompare"
+    "ErrorTrace"
+    "Get"
+    "Pop"
+    "ListFirst"
+    "ListLast"
+    "ListFold"
+    "ListExtreme"
+    "MapGet"
+    "MapLookup"
+    "MapGetOr"
+    "MapRemove"
+    "SeqNext"
+    "IteratorNext"
+  ]
+  not reads.contains(kind)
+
+// Whether name node `id`, `node`, is a struct's value named alone
+// (`namesStructValue`): a built-in error, `TimedOut` for `TimedOut()`, or
+// a struct with no fields, `OutOfRange` or a program's `Empty`, which
+// lower_typed.lsc makes with each field its default.
+fn namesBuiltinError(l: Lowering, facts: TypeFacts, id: int, node: Node) -> bool:
+  if node.kind != "name" or facts.declared.has(id): return false
+  ty = facts.types.get(id) ?: return false
+  if kindOf(facts, ty) != "adt": return false
+  namesStructValue(facts, ty, node.text)
+
+// Whether a name `text` with no binding, of struct type `ty`, is that
+// struct's value: a built-in error named alone, `TimedOut` for
+// `TimedOut()` (S1-01), or a struct with no fields, `OutOfRange` for
+// `OutOfRange()` (before, a bare built-in with no fields read an
+// unbound slot, which crashed where a parameter's word sat there).
+fn namesStructValue(facts: TypeFacts, ty: int, text: str) -> bool:
+  // Through an alias too: `type Oor = OutOfRange` then `Oor`.
+  name = facts.env.aliasTarget(text) ?: text
+  if facts.env.info(ty).name != name: return false
+  if isBuiltinErrorWithDefaults(name): return true
+  shape = facts.shapes.get(ty) ?: return false
+  shape.names.length() == 0
+
+// Node `id`'s value, `value`, with the node's location added to the trace
+// of the error it holds, where it adds one (`addsLocation`). A value that
+// is not new first takes references of its own, in a copy, so the add
+// changes no other place's trace (lower_frees.lsc, `ownResult`).
+fn tracedValue(
+  mut l: Lowering
+  facts: TypeFacts | null
+  id: int
+  node: Node
+  value: codegen.Operand
+) -> codegen.Operand | codegen.CodegenError:
+  if facts is null: return value
+  if l.traces.owners.length() == 0: return value
+  ty = facts.types.get(id) ?: return value
+  if not facts.env.holdsError(ty) or not addsLocation(l, facts, id, node): return value
+  at = locationOf(mut l, id)
+  if at < 0: return value
+  owned = if isFresh(l, id): value else: ownResult(mut l, facts, id, value)
+  traceAddAt(mut l, facts, owned, ty, at)!
+  owned
+
+// Adds location `at` to the trace of the error that the value of type `ty`
+// at `addr` holds, if it holds one, through `lsc2.trace_add`, which gives
+// the trace to store back: the value holds its references. An error
+// family's value takes it in its member (`familyTraceAdd`).
+fn traceAddAt(
+  mut l: Lowering
+  facts: TypeFacts
+  addr: codegen.Operand
+  ty: int
+  at: int
+) -> null | codegen.CodegenError:
+  add = (
+    l.exports.get(traceAddExport())
+    ?: return codegen.CodegenError(message: f'lsc2 linked no `${traceAddExport()}`')
+  )
+  if facts.env.familyOf(ty) != null: return familyTraceAdd(mut l, facts, add, addr, ty, at)
+  if kindOf(facts, ty) != "union":
+    shape = facts.shapes.get(ty) ?: return codegen.missing(f'the layout of `${facts.env.text(ty)}`')
+    if shape.trace >= 0: traceAddWord(mut l, add, addr, shape.trace, at)
+    return null
+  mark = l.values
+  let i = 0
+  for part in facts.env.parts(ty):
+    if facts.env.isError(part.ty):
+      family = facts.env.familyOf(part.ty) != null
+      let offset = -1
+      if not family:
+        shape = (
+          facts.shapes.get(part.ty)
+          ?: return codegen.missing(f'the layout of `${facts.env.text(part.ty)}`')
+        )
+        now offset = shape.trace.add(8, saturate)
+      skip = now l.fresh()
+      tag = tagOf(mut l, addr)
+      now l.add(codegen.Compare(dst: tag, op: "!=", a: tag, b: lit(i)))
+      now l.add(codegen.Branch(cond: tag, label: skip, when: true))
+      now l.release(mark)
+      if family:
+        familyTraceAdd(mut l, facts, add, offsetOf(mut l, addr, 8), part.ty, at)!
+      else:
+        traceAddWord(mut l, add, addr, offset, at)
+      now l.add(codegen.Place(label: skip))
+      now l.release(mark)
+    now i = i.add(1, saturate)
+  now l.release(mark)
+  null
+
+// The trace word at `addr` + `offset` made `lsc2.trace_add`'s result for
+// location `at`.
+fn traceAddWord(mut l: Lowering, add: int, addr: codegen.Operand, offset: int, at: int):
+  mark = l.values
+  trace = now l.value()
+  now l.add(codegen.Load(dst: trace, addr: addr, offset: offset, width: 8, signed: false))
+  now l.add(codegen.Call(dst: trace, callee: add, args: [trace, lit(at)]))
+  now l.add(codegen.Store(addr: addr, offset: offset, value: trace, width: 8))
+  now l.release(mark)
+
+// Location `at` added, through `lsc2.trace_add`, function `add`, to the
+// trace of the member that the value of the error family `family` at
+// `value` holds. The value first takes a copy of its payload from the
+// table's copier, with references of its own, as a `mut self` method's
+// call does (lower_interfaces.lsc, `dynamicCall`), since other copies of
+// the value may share it, and releases its reference to the old payload,
+// as the Rust lsc's `traced` does. The descriptor gives the
+// offset of the member's trace (lower_families.lsc). The
+// location is `traceAddWord`'s literal, which a lowering
+// job's merge renumbers (lower_jobs.lsc, `placedLocation`).
+fn familyTraceAdd(
+  mut l: Lowering
+  facts: TypeFacts
+  add: int
+  value: codegen.Operand
+  family: int
+  at: int
+) -> null | codegen.CodegenError:
+  mark = l.values
+  d = familyDescriptorOf(mut l, facts, value, family)!
+  now l.add(codegen.Load(dst: d, addr: d, offset: descriptorWord(5), width: 8, signed: false))
+  copier = now l.value()
+  now l.add(codegen.Load(dst: copier, addr: value, offset: 8, width: 8, signed: false))
+  now l.add(
+    codegen.Load(dst: copier, addr: copier, offset: entryOffset(0), width: 8, signed: false)
+  )
+  payload = now l.value()
+  now l.add(codegen.Load(dst: payload, addr: value, offset: 0, width: 8, signed: false))
+  old = now l.value()
+  now l.add(codegen.Copy(dst: old, src: payload))
+  now l.add(codegen.CallAddr(dst: payload, target: copier, args: [payload]))
+  now l.add(codegen.Store(addr: value, offset: 0, value: payload, width: 8))
+  if frees(l): releaseBuffer(mut l, old)
+  now l.add(codegen.Arith(dst: payload, op: "+", a: payload, b: d))
+  traceAddWord(mut l, add, payload, headerBytes(), at)
+  now l.release(mark)
+  null
+
+// The location of `!` node `id` added to the error of type `ty` at
+// `addr`, which the function's result or a generator's item now holds,
+// with its references (lower_typed.lsc, `returnValueOf`).
+fn traceBubble(
+  mut l: Lowering
+  facts: TypeFacts
+  id: int
+  addr: codegen.Operand
+  ty: int
+) -> null | codegen.CodegenError:
+  if id < 0 or l.traces.owners.length() == 0 or not facts.env.holdsError(ty): return null
+  at = locationOf(mut l, id)
+  if at < 0: return null
+  traceAddAt(mut l, facts, addr, ty, at)
+
+// Whether returning `from`, an error struct, as `ret` boxes it in an error
+// family of `ret` (lower_families.lsc, `boxedMember`). Its `!` adds the
+// location to the struct before the box is made
+// (`tracedCopy`), rather than to a copy of the
+// box's member after (`familyTraceAdd`).
+fn boxesError(facts: TypeFacts, from: int, ret: int) -> bool:
+  if from == ret or not facts.env.isErrorStruct(from) or not holdsFamily(facts, ret): return false
+  kindOf(facts, ret) != "union" or memberIndex(facts, ret, from) < 0
+
+// A copy of `value`, an error struct of type `from`, in a new area with
+// references of its own (retained when `retain`, else the value's, which
+// moves), with the location of `!` node `id` added. The caller boxes it,
+// which retains them again, then drops the copy's.
+fn tracedCopy(
+  mut l: Lowering
+  facts: TypeFacts
+  id: int
+  value: codegen.Operand
+  from: int
+  retain: bool
+) -> int | codegen.CodegenError:
+  own = areaFor(mut l, facts, from)
+  storeInto(mut l, facts, own, 0, from, value, from)!
+  if retain: countRefs(mut l, facts, own, from, 1)
+  traceBubble(mut l, facts, id, own, from)!
+  own
+
+// The address of the trace of the error of type `ty` at `addr`, an error
+// struct, an error family or a union of them, in a new temporary: 0 for
+// none. A family's is its member's (`familyTraceOf`).
+fn traceOf(
+  mut l: Lowering
+  facts: TypeFacts
+  addr: codegen.Operand
+  ty: int
+) -> int | codegen.CodegenError:
+  trace = now l.value()
+  now l.add(codegen.Copy(dst: trace, src: lit(0)))
+  mark = l.values
+  if facts.env.familyOf(ty) != null:
+    familyTraceOf(mut l, facts, addr, ty, trace)!
+    return trace
+  if kindOf(facts, ty) != "union":
+    shape = facts.shapes.get(ty) ?: return codegen.missing(f'the layout of `${facts.env.text(ty)}`')
+    if shape.trace >= 0:
+      now l.add(codegen.Load(dst: trace, addr: addr, offset: shape.trace, width: 8, signed: false))
+    return trace
+  let i = 0
+  for part in facts.env.parts(ty):
+    if facts.env.isError(part.ty):
+      family = facts.env.familyOf(part.ty) != null
+      let offset = -1
+      if not family:
+        shape = (
+          facts.shapes.get(part.ty)
+          ?: return codegen.missing(f'the layout of `${facts.env.text(part.ty)}`')
+        )
+        now offset = shape.trace.add(8, saturate)
+      skip = now l.fresh()
+      tag = tagOf(mut l, addr)
+      now l.add(codegen.Compare(dst: tag, op: "!=", a: tag, b: lit(i)))
+      now l.add(codegen.Branch(cond: tag, label: skip, when: true))
+      now l.release(mark)
+      if family:
+        familyTraceOf(mut l, facts, offsetOf(mut l, addr, 8), part.ty, trace)!
+      else:
+        now l.add(codegen.Load(dst: trace, addr: addr, offset: offset, width: 8, signed: false))
+      now l.add(codegen.Place(label: skip))
+      now l.release(mark)
+    now i = i.add(1, saturate)
+  now l.release(mark)
+  trace
+
+// The trace of the member that the value of the error family `family` at
+// `value` holds, into temporary `trace`: the word at its descriptor's
+// offset in the member (lower_families.lsc, `lowerFamilyDescriptor`).
+fn familyTraceOf(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  family: int
+  trace: int
+) -> null | codegen.CodegenError:
+  mark = l.values
+  d = familyDescriptorOf(mut l, facts, value, family)!
+  now l.add(codegen.Load(dst: d, addr: d, offset: descriptorWord(5), width: 8, signed: false))
+  now l.add(codegen.Load(dst: trace, addr: value, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Arith(dst: trace, op: "+", a: trace, b: d))
+  now l.add(codegen.Load(dst: trace, addr: trace, offset: headerBytes(), width: 8, signed: false))
+  now l.release(mark)
+  null
+
+// `e.trace()`, method node `node`: a new `List<String>` of the locations of
+// its receiver's trace, with `... <n> more` after the first 16 when it
+// dropped some (`lsc2.trace_list`). Each location is a literal's String in
+// the table.
+fn lowerTraceList(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  list = (
+    l.exports.get(traceListExport())
+    ?: return codegen.CodegenError(message: f'lsc2 linked no `${traceListExport()}`')
+  )
+  receiver_id = node.kids.get(0) ?: -1
+  ty = facts.types.get(receiver_id) ?: tyNever()
+  mark = l.values
+  out = now l.value()
+  area(mut l, out, 16)
+  receiver = lowerNode(mut l, f, receiver_id)!
+  trace = traceOf(mut l, facts, receiver, ty)!
+  table = now l.value()
+  now l.add(codegen.DataAddr(dst: table, index: traceTable(mut l)))
+  done = now l.value()
+  now l.add(codegen.Call(dst: done, callee: list, args: [trace, table, out]))
+  now l.release(out.add(1, saturate))
+  setListDrops(mut l, facts, out, tyString())
+  settle(mut l, mark, out)
+
+// The exports of lsc2's own unit that `program` needs for its traces: the
+// add where any node's value may hold an error, the report where `main`
+// returns one, and the list where it calls `e.trace()`.
+fn traceExports(program: Program, facts: TypeFacts) -> List<str>:
+  if program.runtime_unit: return []
+  mut out: List<str> = []
+  let errors = false
+  for ty in facts.types.values():
+    if facts.env.holdsError(ty):
+      now errors = true
+      break
+  if errors: now out.push(traceAddExport())
+  if errors:
+    for func in program.funcs:
+      if func.name == "main":
+        now out.push(mainTraceExport())
+        break
+  for resolved in facts.methods.values():
+    if resolved == "ErrorTrace":
+      now out.push(traceListExport())
+      break
+  out
+
+// The trace functions of lsc2's own unit (lower_io.lsc, `ownUnitSource`),
+// as runtime/heap.lsc's `lsc.trace_add` and runtime/print.lsc's
+// `lsc.main_trace` are the Rust lsc's, over lsc2's stopgap heap
+// (heap.lsc): `rt.alloc` and `rt.release` are its. A trace is a buffer
+// with no drop callback whose 136 bytes hold the count of locations it
+// kept (1 to 32) at 0, the count it dropped at 4, and the kept location
+// ids from 8, each a uint32. Past 32 it keeps the first 16 and the last 16.
+//
+// `lsc2.trace_add(trace, id)` takes the error's reference to `trace`, or
+// null for none, and gives the trace with `id` added last: unchanged when
+// its last location is `id` already, and a copy when another value shares
+// it (copy on write). It reads the count with acquire, as
+// runtime/heap.lsc's `traceAdd` does: a copy that another task released
+// last is ours to write only after its accesses.
+//
+// `lsc2.main_trace(trace, table)` writes a line `  at <location>` to
+// standard error for each location it kept, and `  ... <n> more` after
+// the first 16 when it dropped some, each control byte escaped as
+// `mainError` escapes it (heap.lsc). `table` is the program's location
+// table (lower_traces.lsc, `tableBytes`): a word for each id, the offset
+// of its text's literal buffer. `lsc2.trace_list(trace, table, list)`
+// writes a new `List<String>` of those lines' locations at `list`, each a
+// String of its literal buffer, and `... <n> more` as the 17th item when
+// it dropped some.
+fn traceUnitSource() -> List<str>:
+  [
+    "@export(\"lsc2.trace_add\")"
+    "fn traceAdd(trace: Addr, id: int) -> Addr:"
+    "  if trace.isNull():"
+    "    made = rt.alloc(136, rt.null())"
+    "    if made.isNull(): return made"
+    "    fresh = rt.data(made)"
+    "    fresh.store(uint32, 1)"
+    "    fresh.offset(4).store(uint32, 0)"
+    "    fresh.offset(8).store(uint32, id.to(uint32, wrap))"
+    "    return made"
+    "  let kept = rt.data(trace)"
+    "  count = kept.load(uint32).to(int, wrap)"
+    "  if kept.offset(count.mul(4, wrap).add(4, wrap)).load(uint32).to(int, wrap) == id: return trace"
+    "  let owned = trace"
+    "  if trace.load(uint64, acquire) != 1:"
+    "    copy = rt.alloc(136, rt.null())"
+    "    if copy.isNull(): return trace"
+    "    target = rt.data(copy)"
+    "    rt.copy(target, kept, 136)"
+    "    rt.release(trace)"
+    "    now owned = copy"
+    "    now kept = target"
+    "  if count < 32:"
+    "    kept.offset(count.mul(4, wrap).add(8, wrap)).store(uint32, id.to(uint32, wrap))"
+    "    kept.store(uint32, count.add(1, wrap).to(uint32, wrap))"
+    "    return owned"
+    "  let at = 16"
+    "  while at < 31:"
+    "    kept.offset(at.mul(4, wrap).add(8, wrap)).store(uint32, kept.offset(at.mul(4, wrap).add(12, wrap)).load(uint32))"
+    "    now at = at.add(1, wrap)"
+    "  kept.offset(132).store(uint32, id.to(uint32, wrap))"
+    "  dropped = kept.offset(4).load(uint32)"
+    "  kept.offset(4).store(uint32, dropped.add(1, saturate))"
+    "  owned"
+    "fn traceText(table: Addr, id: int) -> Addr:"
+    "  table.offset(table.offset(id.mul(8, wrap)).load(int))"
+    "@export(\"lsc2.main_trace\")"
+    "fn mainTrace(trace: Addr, table: Addr):"
+    "  if trace.isNull(): return"
+    "  kept = rt.data(trace)"
+    "  count = kept.load(uint32).to(int, wrap)"
+    "  dropped = kept.offset(4).load(uint32)"
+    "  piece = rt.scratch(uint8, 32)"
+    "  let index = 0"
+    "  while index < count:"
+    "    if index == 16 and dropped > 0:"
+    "      length = traceMore(piece, dropped)"
+    "      piece.offset(length).store(uint8, 10)"
+    "      writeAll(2, piece, length.add(1, wrap))"
+    "    entry = traceText(table, kept.offset(index.mul(4, wrap).add(8, wrap)).load(uint32).to(int, wrap))"
+    "    piece.store(uint8, 32)"
+    "    piece.offset(1).store(uint8, 32)"
+    "    piece.offset(2).store(uint8, 97)"
+    "    piece.offset(3).store(uint8, 116)"
+    "    piece.offset(4).store(uint8, 32)"
+    "    writeAll(2, piece, 5)"
+    "    traceEscaped(piece, rt.data(entry), entry.offset(32).load(int))"
+    "    piece.store(uint8, 10)"
+    "    writeAll(2, piece, 1)"
+    "    now index = index.add(1, wrap)"
+    "fn traceMore(piece: Addr, dropped: uint32) -> int:"
+    "  digits = rt.scratch(uint8, 16)"
+    "  let value = dropped"
+    "  let count = 0"
+    "  while true:"
+    "    digits.offset(15.sub(count, wrap)).store(uint8, (value % 10).to(uint8, wrap).add(48, wrap))"
+    "    now count = count.add(1, wrap)"
+    "    now value = value / 10"
+    "    if value == 0: break"
+    "  piece.store(uint8, 32)"
+    "  piece.offset(1).store(uint8, 32)"
+    "  piece.offset(2).store(uint8, 46)"
+    "  piece.offset(3).store(uint8, 46)"
+    "  piece.offset(4).store(uint8, 46)"
+    "  piece.offset(5).store(uint8, 32)"
+    "  rt.copy(piece.offset(6), digits.offset(16.sub(count, wrap)), count.to(uint64, wrap))"
+    "  end = piece.offset(count.add(6, wrap))"
+    "  end.store(uint8, 32)"
+    "  end.offset(1).store(uint8, 109)"
+    "  end.offset(2).store(uint8, 111)"
+    "  end.offset(3).store(uint8, 114)"
+    "  end.offset(4).store(uint8, 101)"
+    "  count.add(11, wrap)"
+    "fn traceEscaped(piece: Addr, text: Addr, length: int):"
+    "  let start = 0"
+    "  let at = 0"
+    "  while at < length:"
+    "    c = text.offset(at).load(uint8)"
+    "    if c < 32 or c == 127:"
+    "      writeAll(2, text.offset(start), at.sub(start, wrap))"
+    "      piece.store(uint8, 92)"
+    "      if c == 10:"
+    "        piece.offset(1).store(uint8, 110)"
+    "        writeAll(2, piece, 2)"
+    "      elif c == 9:"
+    "        piece.offset(1).store(uint8, 116)"
+    "        writeAll(2, piece, 2)"
+    "      else:"
+    "        piece.offset(1).store(uint8, 120)"
+    "        piece.offset(2).store(uint8, traceHexDigit(c.shiftRight(4)))"
+    "        piece.offset(3).store(uint8, traceHexDigit(c.bitAnd(15)))"
+    "        writeAll(2, piece, 4)"
+    "      now start = at.add(1, wrap)"
+    "    now at = at.add(1, wrap)"
+    "  writeAll(2, text.offset(start), length.sub(start, wrap))"
+    "fn traceHexDigit(value: uint8) -> uint8:"
+    "  if value < 10: value.add(48, wrap) else: value.add(87, wrap)"
+    "@export(\"lsc2.trace_list\")"
+    "fn traceList(trace: Addr, table: Addr, list: Addr):"
+    "  let count = 0"
+    "  let dropped: uint32 = 0"
+    "  let kept = rt.null()"
+    "  if not trace.isNull():"
+    "    now kept = rt.data(trace)"
+    "    now count = kept.load(uint32).to(int, wrap)"
+    "    now dropped = kept.offset(4).load(uint32)"
+    "  let items = count"
+    "  if dropped > 0: now items = items.add(1, wrap)"
+    "  let room = items"
+    "  if room == 0: now room = 1"
+    "  buffer = rt.must(rt.alloc(room.mul(16, wrap).to(uint64, wrap), rt.null()))"
+    "  elements = rt.data(buffer)"
+    "  let index = 0"
+    "  let place = 0"
+    "  while index < count:"
+    "    if index == 16 and dropped > 0:"
+    "      piece = rt.scratch(uint8, 32)"
+    "      length = traceMore(piece, dropped).sub(2, wrap)"
+    "      more = rt.must(rt.alloc(length.to(uint64, wrap), rt.null()))"
+    "      rt.copy(rt.data(more), piece.offset(2), length.to(uint64, wrap))"
+    "      rt.setLength(more, length.to(uint64, wrap))"
+    "      elements.offset(place.mul(16, wrap)).store(Addr, more)"
+    "      elements.offset(place.mul(16, wrap).add(8, wrap)).store(int, length)"
+    "      now place = place.add(1, wrap)"
+    "    entry = traceText(table, kept.offset(index.mul(4, wrap).add(8, wrap)).load(uint32).to(int, wrap))"
+    "    elements.offset(place.mul(16, wrap)).store(Addr, entry)"
+    "    elements.offset(place.mul(16, wrap).add(8, wrap)).store(int, entry.offset(32).load(int))"
+    "    now place = place.add(1, wrap)"
+    "    now index = index.add(1, wrap)"
+    "  rt.setLength(buffer, items.to(uint64, wrap))"
+    "  list.store(Addr, buffer)"
+    "  list.offset(8).store(int, items)"
+  ]

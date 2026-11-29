@@ -1,0 +1,446 @@
+// Bare metal's `arch` operations (`--target aarch64-none`);
+// `[irq]` functions' bound is their `Enter`'s (target_arm64.lsc,
+// `emitArm64ExceptionBound`). The checker resolves each `arch` call to
+// `Capability|Arch|<ArchOp>` (typer_operations.lsc, `archOperationOf`),
+// and each lowers to one of:
+//
+// 1. One `Asm` op, for an operation that is one instruction (two for
+//    `readCntvctEl0`, an `isb` then the `mrs`, and a write that ends in
+//    `isb`): `arch.sysreg`, `arch.mmio`, `arch.barrier`, `arch.irq` and
+//    `arch.cpu.index`. Each `Asm` op names `memory`, so no load or store
+//    moves across it, as the Rust lsc's `sideeffect` and `~{memory}` keep
+//    them in place; MMIO takes a plain base register, never an offset, a
+//    pair or a writeback, so KVM and HVF see a whole access with
+//    `ESR_EL2.ISV` set.
+// 2. A call of a boot stub routine (runtime/boot-aarch64.s; bare.lsc,
+//    `bareStubFunctions`): PSCI's two and `arch.mmu.switchTables`.
+// 3. A call of a runtime unit's export (`archExport`): the preempt word's
+//    two, `arch.panicRegs`, `arch.smp`'s two, and `arch.dma`'s
+//    (runtime/freestanding.lsc and runtime/tasks.lsc).
+// 4. An address the image's link places (bare.lsc, `bareLinkedData`):
+//    `arch.image`'s bounds, `arch.vectors.table()`, and the program's own
+//    zeroed items, the tables and the DMA pool; or a constant, for
+//    `arch.mmu.tablesSize()` and `arch.dma.size()`.
+import codegen
+
+// The runtime export that `arch` operation `op` (the resolved name after
+// `Capability|Arch|`) calls, or null for one that calls none.
+fn archExport(op: str) -> str | null:
+  if op == "PreemptRequest": return "lscbare_preempt_request"
+  if op == "PreemptCount": return "lscbare_preempt_count"
+  if op == "PanicRegs": return "lscbare_panic_regs"
+  if op == "SmpStartCore": return "lscbare_start_core"
+  if op == "SmpCoreOnline": return "lscbare_core_online"
+  if op == "DmaReserve": return "lscbare_dma_reserve"
+  if op == "DmaCopyIn" or op == "DmaCopyOut": return "lscbare_dma_run"
+  for bits in [8, 16, 32, 64]:
+    if op == f'DmaRead${bits}': return f'lscbare_dma_read${bits}'
+    if op == f'DmaWrite${bits}': return f'lscbare_dma_write${bits}'
+  null
+
+// The runtime exports that `program`'s `arch` operations call
+// (`archExport`), which a bare-metal build wants of the units that have
+// them (units.lsc, `askUnits`).
+fn archExports(facts: TypeFacts) -> List<str>:
+  mut out: List<str> = []
+  for _, resolved in facts.methods:
+    if not resolved.startsWith(archResolved()): continue
+    op = resolved.slice(archResolved().length(), resolved.length()) ?: ""
+    if symbol := archExport(op):
+      if not out.contains(symbol): now out.push(symbol)
+  out
+
+// The register that `arch.sysreg`'s `read<Reg>` and `write<Reg>` move, as
+// an `Asm` line names it: by name where the boot stub's assembler knows it
+// (compiler/arm64, `systemRegisterNamed`), else by its encoding,
+// `s<op0>_<op1>_c<CRn>_c<CRm>_<op2>`, from the Arm ARM (D23), which
+// codegen's `systemRegister` reads.
+fn archRegister(name: str) -> str | null:
+  if name == "VbarEl1": return "vbar_el1"
+  if name == "Ttbr0El1": return "ttbr0_el1"
+  if name == "TcrEl1": return "tcr_el1"
+  if name == "MairEl1": return "mair_el1"
+  if name == "SctlrEl1": return "sctlr_el1"
+  if name == "MpidrEl1": return "mpidr_el1"
+  if name == "CntvctEl0": return "cntvct_el0"
+  // CNTFRQ_EL0, CNTV_CTL_EL0 and CNTV_TVAL_EL0.
+  if name == "CntfrqEl0":
+    return "s3_3_c14_c0_0"
+  if name == "CntvCtlEl0": return "s3_3_c14_c3_1"
+  if name == "CntvTvalEl0": return "s3_3_c14_c3_0"
+  // The GICv3 CPU interface's: ICC_SRE_EL1, ICC_PMR_EL1,
+  // ICC_IGRPEN1_EL1, ICC_IAR1_EL1, ICC_EOIR1_EL1 and ICC_CTLR_EL1.
+  if name == "IccSreEl1":
+    return "s3_0_c12_c12_5"
+  if name == "IccPmrEl1": return "s3_0_c4_c6_0"
+  if name == "IccIgrpen1El1": return "s3_0_c12_c12_7"
+  if name == "IccIar1El1": return "s3_0_c12_c12_0"
+  if name == "IccEoir1El1": return "s3_0_c12_c12_1"
+  if name == "IccCtlrEl1": return "s3_0_c12_c12_4"
+  null
+
+// Whether a write of register `name` ends in
+// an `isb`: VBAR_EL1, SCTLR_EL1 and every
+// ICC register, ICC_EOIR1_EL1 among them.
+fn archIsbAfterWrite(name: str) -> bool:
+  [
+    "VbarEl1"
+    "SctlrEl1"
+    "IccSreEl1"
+    "IccPmrEl1"
+    "IccIgrpen1El1"
+    "IccEoir1El1"
+    "IccCtlrEl1"
+  ].contains(name)
+
+// The `Asm` lines of `arch.sysreg.read<name>`, or null for no register of
+// `archRegister`'s: the `mrs` into x0, after an `isb` for CNTVCT_EL0 only,
+// so the counter is not read ahead of the code before it (Linux's
+// `__arch_counter_get_cntvct`).
+fn archReadLines(name: str) -> List<str> | null:
+  register = archRegister(name) ?: return null
+  mut lines: List<str> = []
+  if name == "CntvctEl0": now lines.push("isb")
+  now lines.push(f'mrs x0, ${register}')
+  lines
+
+// The `Asm` lines of `arch.sysreg.write<name>`, or null for no register of
+// `archRegister`'s: the `msr` from x0, then an `isb` where
+// `archIsbAfterWrite` puts one.
+fn archWriteLines(name: str) -> List<str> | null:
+  register = archRegister(name) ?: return null
+  mut lines: List<str> = [f'msr ${register}, x0']
+  if archIsbAfterWrite(name): now lines.push("isb")
+  lines
+
+// `arch.cpu.index()`: TPIDR_EL1, read afresh into value `cpu`, as a task can
+// resume on another core; then the core's block's `cpu_index`, word 40
+// (runtime/freestanding.lsc lists the layout), into value `index`, with one
+// 8-byte load, whole, as the Rust lsc's atomic load was
+// (lower_arch.test.lsc checks its code). The `Asm` names `memory`, as
+// `archAsm`'s do.
+fn cpuIndexOps(cpu: int, index: int) -> List<codegen.Op>:
+  [
+    codegen.Asm(
+      lines: ["mrs x0, tpidr_el1"]
+      uses: []
+      results: [codegen.AsmResult(dst: cpu, register: "x0")]
+      clobbers: ["memory"]
+    )
+    codegen.Load(dst: index, addr: cpu, offset: 40, width: 8, signed: false)
+  ]
+
+// One `Asm` op of `lines` that takes `uses` into x0 and x1, in order, and
+// gives x0 as its result where `result`; its value, or nothing. Each names
+// `memory`, so no memory access moves across it.
+fn archAsm(
+  mut l: Lowering
+  lines: List<str>
+  uses: List<codegen.Operand>
+  result: bool
+) -> codegen.Operand:
+  mut taken: List<codegen.AsmUse> = []
+  let i = 0
+  for value in uses:
+    now taken.push(codegen.AsmUse(register: f'x${i}', value: value))
+    now i = i.add(1, saturate)
+  if not result:
+    now l.add(codegen.Asm(lines: lines, uses: taken, results: [], clobbers: ["memory"]))
+    return nothing()
+  v = now l.value()
+  now l.add(
+    codegen.Asm(
+      lines: lines
+      uses: taken
+      results: [codegen.AsmResult(dst: v, register: "x0")]
+      clobbers: ["memory"]
+    )
+  )
+  v
+
+// The address of the data item that the image's link places for `symbol`
+// (bare.lsc, `bareLinkedData`): one item for each symbol, with no bytes,
+// which the program's functions, the jobs and the units share by its name
+// (units.lsc, `linkUnit`).
+fn bareSymbolAddress(mut l: Lowering, symbol: str) -> codegen.Operand:
+  index = bareSymbolItem(mut l, symbol)
+  v = now l.value()
+  now l.add(codegen.DataAddr(dst: v, index: index))
+  v
+
+fn bareSymbolItem(mut l: Lowering, symbol: str) -> int:
+  if at := l.named.get(symbol): return at
+  index = dataIndex(l)
+  mut data = l.data
+  now l.data = []
+  now data.push(Bytes.withCapacity(0))
+  now l.data = data
+  mut named = l.named
+  now l.named = Map<str, int>()
+  now named[symbol] = index
+  now l.named = named
+  index
+
+// The address of `text` as a constant with a 0 byte after it, as the boot
+// stub's `lscbare_panic` and runtime/freestanding.lsc's `lscbare_panic_regs`
+// read a message: one item for each text, shared by its name, as
+// `bareSymbolAddress`'s.
+fn bareText(mut l: Lowering, text: Bytes) -> codegen.Operand:
+  symbol = "lsc2.text." + bytesText(text)
+  let index = l.named.get(symbol) ?: -1
+  if index < 0:
+    mut bytes = text
+    now bytes.push(0)
+    now index = dataIndex(l)
+    mut data = l.data
+    now l.data = []
+    now data.push(bytes)
+    now l.data = data
+    mut named = l.named
+    now l.named = Map<str, int>()
+    now named[symbol] = index
+    now l.named = named
+  v = now l.value()
+  now l.add(codegen.DataAddr(dst: v, index: index))
+  v
+
+// A call of the boot stub's routine `symbol` (bare.lsc, `bareStubCallee`),
+// with `args`; its value.
+fn stubCall(
+  mut l: Lowering
+  symbol: str
+  args: List<codegen.Operand>
+) -> codegen.Operand | codegen.CodegenError:
+  callee = bareStubCallee(symbol) ?: return codegen.missing(f'the boot stub routine `${symbol}`')
+  v = now l.value()
+  now l.add(codegen.Call(dst: v, callee: callee, args: args))
+  v
+
+// A call of the runtime's export `symbol`, with `args`; its value.
+fn exportCall(
+  mut l: Lowering
+  symbol: str
+  args: List<codegen.Operand>
+) -> codegen.Operand | codegen.CodegenError:
+  callee = l.exports.get(symbol) ?: return codegen.missing(f'the runtime export `${symbol}`')
+  v = now l.value()
+  now l.add(codegen.Call(dst: v, callee: callee, args: args))
+  v
+
+// The code of `arch` operation call `node`, whose resolved operation is
+// `op`.
+fn lowerArch(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+  op: str
+) -> codegen.Operand | codegen.CodegenError:
+  if l.target != bareTarget():
+    return codegen.CodegenError(
+      message: gapText("lsc2 builds the `arch` operations only for `--target aarch64-none`")
+    )
+  mark = l.values
+  args = node.kids.slice(1, node.kids.length()) ?: []
+  if op == "PanicRegs": return lowerPanicRegs(mut l, f, node)
+  if op == "MmuTablesSize": return lit(36864)
+  if op == "DmaSize": return lit(1048576)
+  if op == "DmaCopyIn": return lowerDmaCopyIn(mut l, f, facts, node)
+  if op == "DmaCopyOut": return lowerDmaCopyOut(mut l, f, facts, node)
+  operands = lowerOperands(mut l, f, args)!
+  let v: codegen.Operand = nothing()
+  if op.startsWith("SysregRead|"):
+    name = op.slice(11, op.length()) ?: ""
+    lines = (
+      archReadLines(name)
+      ?: return codegen.missing(f'the register of `arch.sysreg.read${name}`')
+    )
+    now v = archAsm(mut l, lines, [], true)
+  elif op.startsWith("SysregWrite|"):
+    name = op.slice(12, op.length()) ?: ""
+    lines = (
+      archWriteLines(name)
+      ?: return codegen.missing(f'the register of `arch.sysreg.write${name}`')
+    )
+    _ = archAsm(mut l, lines, operands, false)
+  elif op.startsWith("Barrier|"):
+    option = (op.slice(8, op.length()) ?: "").lower()
+    _ = archAsm(mut l, [f'dmb ${option}'], [], false)
+  elif op == "IrqEnable":
+    _ = archAsm(mut l, ["msr daifclr, #2"], [], false)
+  elif op == "IrqDisable":
+    _ = archAsm(mut l, ["msr daifset, #2"], [], false)
+  elif op.startsWith("MmioRead"):
+    now v = archAsm(mut l, [archLoad(op.slice(8, op.length()) ?: "")], operands, true)
+  elif op.startsWith("MmioWrite"):
+    _ = archAsm(mut l, [archStore(op.slice(9, op.length()) ?: "")], operands, false)
+  elif op == "CpuIndex":
+    cpu = now l.value()
+    index = now l.value()
+    for each in cpuIndexOps(cpu, index):
+      now l.add(each)
+    now v = index
+  elif op == "PsciUseSmc":
+    _ = stubCall(mut l, "lscbare_psci_use_smc", operands)!
+  elif op == "PsciVersion":
+    // PSCI 0.2's `PSCI_VERSION` (DEN0022), over the stub's conduit.
+    now v = stubCall(mut l, "lscbare_psci_call", [lit(0x84000000), lit(0), lit(0), lit(0)])!
+  elif op == "MmuSwitchTables":
+    _ = stubCall(mut l, "lscbare_switch_tables", operands)!
+  elif op == "MmuTables":
+    now v = bareSymbolAddress(mut l, "lscbare_os_tables")
+  elif op == "ImageStart":
+    now v = bareSymbolAddress(mut l, "__image_start")
+  elif op == "ImageEnd":
+    now v = bareSymbolAddress(mut l, "__image_end")
+  elif op == "VectorsTable":
+    now v = bareSymbolAddress(mut l, "lscbare_vectors")
+  elif op == "SmpStartCore":
+    // A started core's entry loads TTBR0_EL1 from `lscbare_os_tables`, so
+    // a program that starts one defines them, whether or not it calls
+    // `arch.mmu.tables()`.
+    _ = bareSymbolItem(mut l, "lscbare_os_tables")
+    now v = exportCall(mut l, "lscbare_start_core", operands)!
+  elif op == "SmpCoreOnline":
+    word = exportCall(mut l, "lscbare_core_online", operands)!
+    now v = compared(mut l, "!=", word, lit(0))
+  elif op == "PreemptRequest" or op == "PreemptCount":
+    now v = exportCall(mut l, archExport(op) ?: "", [])!
+  elif op == "DmaReserve":
+    pool = bareSymbolAddress(mut l, "lscbare_os_dma")
+    reserve = "arch.dma.reserve: {} bytes: "
+    empty = bareText(mut l, (reserve + "a run needs at least one byte").bytes())
+    full = bareText(mut l, (reserve + "all 64 runs are taken").bytes())
+    past = bareText(mut l, (reserve + "past the pool's end, with {} bytes left").bytes())
+    reserve_args = [pool, operands.get(0) ?: nothing(), empty, full, past]
+    now v = exportCall(mut l, "lscbare_dma_reserve", reserve_args)!
+  elif op.startsWith("DmaRead") or op.startsWith("DmaWrite"):
+    write = op.startsWith("DmaWrite")
+    bits = op.slice(if write: 8 else: 7, op.length()) ?: ""
+    verb = if write: "write" else: "read"
+    name = "arch.dma." + verb + bits
+    pool = bareSymbolAddress(mut l, "lscbare_os_dma")
+    mut call_args: List<codegen.Operand> = [pool]
+    for operand in operands:
+      now call_args.push(operand)
+    now call_args.push(
+      bareText(mut l, (name + ": address {} is outside the reserved runs").bytes())
+    )
+    if bits != "8":
+      width = archWidth(bits)
+      now call_args.push(
+        bareText(mut l, (name + ": address {} is not a multiple of " + width).bytes())
+      )
+    result = exportCall(mut l, archExport(op) ?: "", call_args)!
+    if not write: now v = result
+  else:
+    return codegen.missing(f'the code of `arch` operation `${op}`')
+  if v is codegen.Lit: return v
+  settle(mut l, mark, v)
+
+// The bytes of an access of `bits` bits, as its message names them.
+fn archWidth(bits: str) -> str:
+  if bits == "16": return "2"
+  if bits == "32": return "4"
+  "8"
+
+// `ldrb w0, [x0]`, `ldrh w0, [x0]`, `ldr w0, [x0]` or `ldr x0, [x0]`: a
+// load of `bits` bits, zero-extended.
+fn archLoad(bits: str) -> str:
+  if bits == "8": return "ldrb w0, [x0]"
+  if bits == "16": return "ldrh w0, [x0]"
+  if bits == "32": return "ldr w0, [x0]"
+  "ldr x0, [x0]"
+
+// The store of `bits` bits of x1 at x0's address.
+fn archStore(bits: str) -> str:
+  if bits == "8": return "strb w1, [x0]"
+  if bits == "16": return "strh w1, [x0]"
+  if bits == "32": return "str w1, [x0]"
+  "str x1, [x0]"
+
+// `arch.panicRegs(text, v0, ..., vk)`: runtime/freestanding.lsc's
+// `lscbare_panic_regs` with the text, a constant with a 0 byte after it, so
+// nothing allocates; the count of values; and the values, each a word,
+// then zeros up to four. It never returns: a loop after it stands for the
+// Rust lsc's `unreachable`.
+fn lowerPanicRegs(mut l: Lowering, f: Frame, node: Node) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  text_node = l.nodes.get(node.kids.get(1) ?: -1) ?: noNode()
+  values = lowerOperands(mut l, f, node.kids.slice(2, node.kids.length()) ?: [])!
+  text = bareText(mut l, text_node.data)
+  mut call_args: List<codegen.Operand> = [text, lit(values.length())]
+  for value in values:
+    now call_args.push(value)
+  while call_args.length() < 6:
+    now call_args.push(lit(0))
+  _ = exportCall(mut l, "lscbare_panic_regs", call_args)!
+  spin = now l.fresh()
+  now l.add(codegen.Place(label: spin))
+  now l.add(codegen.Jump(label: spin))
+  now l.release(mark)
+  nothing()
+
+// `arch.dma.copyIn(addr, length)`: the check that the bytes lie inside one
+// run (`lscbare_dma_run`), then a new `Bytes` of `length` bytes copied from
+// `addr`, as the Rust lsc's `lsc.string` makes one.
+fn lowerDmaCopyIn(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  operands = lowerOperands(mut l, f, node.kids.slice(1, node.kids.length()) ?: [])!
+  addr = operands.get(0) ?: nothing()
+  length = operands.get(1) ?: nothing()
+  dmaRunCheck(mut l, "arch.dma.copyIn", addr, length)!
+  buffer = now l.value()
+  now l.add(
+    codegen.Call(dst: buffer, callee: l.helpers.add(allocHelper(), saturate), args: [length])
+  )
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: length, width: 8))
+  data = computed(mut l, "+", buffer, lit(headerBytes()))
+  now l.add(codegen.CopyBytes(to: data, from: addr, bytes: length))
+  bytes = areaFor(mut l, facts, tyBytes())
+  now l.add(codegen.Store(addr: bytes, offset: 0, value: buffer, width: 8))
+  now l.add(codegen.Store(addr: bytes, offset: 8, value: length, width: 8))
+  settle(mut l, mark, bytes)
+
+// `arch.dma.copyOut(addr, bytes)`: the check, then `bytes`' bytes copied to
+// `addr`. A new value, such as a literal's `Bytes(...)`, is released after.
+fn lowerDmaCopyOut(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  value_id = node.kids.get(2) ?: -1
+  operands = lowerOperands(mut l, f, [node.kids.get(1) ?: -1, value_id])!
+  addr = operands.get(0) ?: nothing()
+  bytes = operands.get(1) ?: nothing()
+  length = lengthOf(mut l, bytes)
+  dmaRunCheck(mut l, "arch.dma.copyOut", addr, length)!
+  data = bytesData(mut l, bytes)
+  now l.add(codegen.CopyBytes(to: addr, from: data, bytes: length))
+  if isFresh(l, value_id): releaseRefs(mut l, facts, bytes, tyBytes())
+  now l.release(mark)
+  nothing()
+
+// `lscbare_dma_run`'s check of the `length` bytes at `addr`, for the copy
+// `name`.
+fn dmaRunCheck(
+  mut l: Lowering
+  name: str
+  addr: codegen.Operand
+  length: codegen.Operand
+) -> null | codegen.CodegenError:
+  pool = bareSymbolAddress(mut l, "lscbare_os_dma")
+  run = name + ": address {} length {}: "
+  negative = bareText(mut l, (run + "the length is negative").bytes())
+  outside = bareText(mut l, (run + "the address is outside the reserved runs").bytes())
+  crosses = bareText(mut l, (run + "the bytes cross the end of their run").bytes())
+  _ = exportCall(mut l, "lscbare_dma_run", [pool, addr, length, negative, outside, crosses])!
+  null

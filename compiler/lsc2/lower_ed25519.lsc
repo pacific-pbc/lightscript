@@ -1,0 +1,238 @@
+// The `ed25519` engines and an `Ed25519Key`'s methods on the typed path
+// (N9), as the Rust lsc lowered them before it went
+// (docs/ed25519.md). `engineKey`, `engineVerify` and `sign`
+// each build a packet for an entry of runtime/ed25519.lsc, the
+// ed25519 unit, and run the entry through `lsc_system_call`: the
+// tasks unit's runs it on the worker's system stack, off the task's
+// small segment (FFI boundary rule 1); `publicKey()` copies the
+// key's bytes, with no entry. Only the hidden `ed25519` module,
+// which sources.lsc's `checkWithHidden` links into a program that
+// names `ed25519`, calls the engines, after its checks.
+//
+// 1. An `Ed25519Key` is the address of a runtime buffer of 64 bytes, the
+//    seed and then the public key, whose drop, `lsc.ed25519.key.drop` in
+//    lsc2's own unit (lower_io.lsc), zeroes them with volatile stores. A
+//    copy of a key in a field, an element or a union holds a reference to
+//    that one buffer (lower_lists.lsc, `countRefs`). The program's
+//    releases free no buffer with a drop (heap.lsc, `releaseOps`), so the
+//    drop never runs yet, and a checked build's leak check counts each
+//    key's buffer live (`keptBlockOps`).
+// 2. The seed, the message and the key cross by a pointer to their bytes,
+//    which the caller holds for the call. No entry keeps a pointer.
+// 3. `publicKey()` and `sign(m)` each give a new `Bytes`.
+
+import codegen
+
+// The `ed25519` op that method call `node` makes, `engineKey`,
+// `engineVerify`, `publicKey` or `sign`, or "" for another method. The
+// engines' receiver is the `ed25519` namespace, which has no type. Linking
+// may have renamed a key's method to the hidden module's function of the
+// same name, `lsc-builtin::ed25519::publicKey` (typer_receivers.lsc,
+// `ed25519KeyMethod`). A key's method through `?.`, `k?.publicKey()` or
+// `k?.sign(m)` on an `Ed25519Key | null`, is the same op: where `k` is
+// present, its value is the method call's (lower_typed.lsc,
+// `lowerOptionalCall`), so its new `Bytes` is new (`makesEd25519Buffer`)
+// and `ed25519Exports` links `?.sign`'s entry.
+fn ed25519OpAt(facts: TypeFacts, nodes: List<Node>, node: Node) -> str:
+  if node.kind != "method" and node.kind != "optional-method-call": return ""
+  receiver_id = node.kids.get(0) ?: return ""
+  receiver = nodes.get(receiver_id) ?: return ""
+  if node.kind == "method" and receiver.kind == "name" and receiver.text == "ed25519":
+    if not facts.types.has(receiver_id):
+      if node.text == "engineKey" or node.text == "engineVerify": return node.text
+      return ""
+  if kindOf(facts, methodReceiverType(facts, node) ?: tyNever()) != "Ed25519Key": return ""
+  parts = node.text.split("::")
+  short = parts.get(parts.length().sub(1, saturate)) ?: node.text
+  if short == "publicKey" or short == "sign": return short
+  ""
+
+// The ed25519 unit's entry that op `op` runs, or "" for `publicKey`,
+// which reads the key's own bytes.
+fn ed25519Entry(op: str) -> str:
+  if op == "engineKey": return "lsc_ed25519_key"
+  if op == "engineVerify": return "lsc_ed25519_verify"
+  if op == "sign": return "lsc_ed25519_sign"
+  ""
+
+// The exports that `program`'s `ed25519` ops call, each once: the entries
+// they run, in the order of the tree, then `lsc_system_call`, which runs
+// them, and the key's drop where a key is made.
+fn ed25519Exports(program: Program, facts: TypeFacts) -> List<str>:
+  mut out: List<str> = []
+  for node in program.nodes:
+    symbol = ed25519Entry(ed25519OpAt(facts, program.nodes, node))
+    if symbol != "" and not out.contains(symbol): now out.push(symbol)
+  if out.length() == 0: return out
+  now out.push("lsc_system_call")
+  if out.contains("lsc_ed25519_key"): now out.push("lsc.ed25519.key.drop")
+  out
+
+// Whether method call `id` makes a new buffer, a key, a public key or a
+// signature, whose reference moves to the place it fills
+// (lower_lists.lsc, `isFresh`).
+fn makesEd25519Buffer(l: Lowering, facts: TypeFacts | null, id: int) -> bool:
+  if facts is null: return false
+  node = l.nodes.get(id) ?: return false
+  op = ed25519OpAt(facts, l.nodes, node)
+  op != "" and op != "engineVerify"
+
+// The code of `ed25519` op call `node`, or null for another method.
+fn lowerEd25519Method(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  op = ed25519OpAt(facts, l.nodes, node)
+  if op == "": return null
+  mark = l.values
+  // A key's method reads the key first; the namespace is no value.
+  ids = if op == "publicKey" or op == "sign":
+    node.kids
+  else:
+    node.kids.slice(1, node.kids.length()) ?: []
+  operands = lowerOperands(mut l, f, ids)!
+  first = operands.get(0) ?: nothing()
+  second = operands.get(1) ?: nothing()
+  if op == "engineKey": return settle(mut l, mark, ed25519Key(mut l, first)!)
+  if op == "engineVerify":
+    third = operands.get(2) ?: nothing()
+    return settle(mut l, mark, ed25519Verify(mut l, first, second, third)!)
+  if op == "publicKey": return settle(mut l, mark, ed25519PublicKey(mut l, facts, first))
+  settle(mut l, mark, ed25519Sign(mut l, facts, first, second)!)
+
+// `ed25519.engineKey(seed)`, with the seed's 32 bytes checked by the
+// hidden module: a new key buffer from the stopgap heap (heap.lsc), which
+// `lsc_ed25519_key` fills (runtime/ed25519.lsc, `keyStep`).
+// The buffer's drop callback, lsc2's own `lsc.ed25519.key.drop`, marks it
+// as the Rust lsc's `lsc.alloc` does. The stopgap heap runs no callback,
+// so it never frees the buffer, and no later buffer reuses its bytes.
+fn ed25519Key(mut l: Lowering, seed: codegen.Operand) -> codegen.Operand | codegen.CodegenError:
+  symbol = "lsc.ed25519.key.drop"
+  drop = l.exports.get(symbol) ?: return codegen.missing(f'the runtime export `${symbol}`')
+  key = now l.value()
+  now l.add(codegen.Call(dst: key, callee: l.helpers.add(allocHelper(), saturate), args: [lit(64)]))
+  callback = now l.value()
+  now l.add(codegen.FuncAddr(dst: callback, callee: drop))
+  now l.add(codegen.Store(addr: key, offset: 24, value: callback, width: 8))
+  now l.add(codegen.Store(addr: key, offset: 32, value: lit(64), width: 8))
+  packet = now l.value()
+  area(mut l, packet, 16)
+  now l.add(codegen.Store(addr: packet, offset: 0, value: bytesData(mut l, seed), width: 8))
+  out = computed(mut l, "+", key, lit(headerBytes()))
+  now l.add(codegen.Store(addr: packet, offset: 8, value: out, width: 8))
+  runEntry(mut l, "lsc_ed25519_key", packet)!
+  key
+
+// `ed25519.engineVerify(publicKey, message, signature)`, after the hidden
+// module's checks: the cofactorless equation's verdict, a word the entry
+// writes last in the packet (runtime/ed25519.lsc, `verifyEntry`).
+fn ed25519Verify(
+  mut l: Lowering
+  public_key: codegen.Operand
+  message: codegen.Operand
+  signature: codegen.Operand
+) -> codegen.Operand | codegen.CodegenError:
+  packet = now l.value()
+  area(mut l, packet, 40)
+  now l.add(codegen.Store(addr: packet, offset: 0, value: bytesData(mut l, public_key), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 8, value: bytesData(mut l, message), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 16, value: lengthOf(mut l, message), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 24, value: bytesData(mut l, signature), width: 8))
+  runEntry(mut l, "lsc_ed25519_verify", packet)!
+  valid = now l.value()
+  now l.add(codegen.Load(dst: valid, addr: packet, offset: 32, width: 8, signed: false))
+  now l.add(codegen.Compare(dst: valid, op: "!=", a: valid, b: lit(0)))
+  valid
+
+// `key.publicKey()`: a copy of the key's last 32 bytes, in a new `Bytes`,
+// made here with no entry (the bytes `keyStep` wrote at 32).
+fn ed25519PublicKey(mut l: Lowering, facts: TypeFacts, key: codegen.Operand) -> codegen.Operand:
+  bytes = newBytes(mut l, facts, 32)
+  data = now l.value()
+  now l.add(codegen.Load(dst: data, addr: bytes, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Arith(dst: data, op: "+", a: data, b: lit(headerBytes())))
+  public = computed(mut l, "+", key, lit(headerBytes().add(32, saturate)))
+  now l.add(codegen.CopyBytes(to: data, from: public, bytes: lit(32)))
+  bytes
+
+// `key.sign(message)`: a new 64-byte signature, which `lsc_ed25519_sign`
+// writes (runtime/ed25519.lsc, `signStep`).
+fn ed25519Sign(
+  mut l: Lowering
+  facts: TypeFacts
+  key: codegen.Operand
+  message: codegen.Operand
+) -> codegen.Operand | codegen.CodegenError:
+  bytes = newBytes(mut l, facts, 64)
+  packet = now l.value()
+  area(mut l, packet, 32)
+  now l.add(
+    codegen.Store(
+      addr: packet
+      offset: 0
+      value: computed(mut l, "+", key, lit(headerBytes()))
+      width: 8
+    )
+  )
+  now l.add(codegen.Store(addr: packet, offset: 8, value: bytesData(mut l, message), width: 8))
+  now l.add(codegen.Store(addr: packet, offset: 16, value: lengthOf(mut l, message), width: 8))
+  out = now l.value()
+  now l.add(codegen.Load(dst: out, addr: bytes, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Arith(dst: out, op: "+", a: out, b: lit(headerBytes())))
+  now l.add(codegen.Store(addr: packet, offset: 24, value: out, width: 8))
+  runEntry(mut l, "lsc_ed25519_sign", packet)!
+  bytes
+
+// A new `Bytes` of `length` bytes, its 16 bytes in an area: a buffer that
+// counts one reference and holds `length` bytes, which the caller writes.
+fn newBytes(mut l: Lowering, facts: TypeFacts, length: int) -> int:
+  buffer = now l.value()
+  now l.add(
+    codegen.Call(dst: buffer, callee: l.helpers.add(allocHelper(), saturate), args: [lit(length)])
+  )
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: lit(length), width: 8))
+  bytes = areaFor(mut l, facts, tyBytes())
+  now l.add(codegen.Store(addr: bytes, offset: 0, value: buffer, width: 8))
+  now l.add(codegen.Store(addr: bytes, offset: 8, value: lit(length), width: 8))
+  bytes
+
+// The length of the `Bytes` or String whose 16 bytes are at `bytes`. A
+// String's second word also holds an offset: `stringLength`
+// reads its low half, a `Bytes`' whole length.
+fn lengthOf(mut l: Lowering, bytes: codegen.Operand) -> int:
+  stringLength(mut l, bytes)
+
+// The address of the bytes of the `Bytes` or String whose 16 bytes are at
+// `bytes`: its buffer's, after the header and the String's offset (a `Bytes` has
+// one too), or, for a value with no buffer, a data item's,
+// as the Rust lsc's `lsc.ed25519.bytes`, gone,
+// gave `lsc.ed25519.empty`.
+fn bytesData(mut l: Lowering, bytes: codegen.Operand) -> int:
+  buffer = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: bytes, offset: 0, width: 8, signed: false))
+  offset = now l.value()
+  now l.add(codegen.Load(dst: offset, addr: bytes, offset: 12, width: 4, signed: false))
+  data = computed(mut l, "+", buffer, offset)
+  now l.add(codegen.Arith(dst: data, op: "+", a: data, b: lit(headerBytes())))
+  empty = dataAddress(mut l, zeroBytes(1))
+  none = compared(mut l, "==", buffer, lit(0))
+  now l.add(codegen.Select(dst: data, cond: none, a: empty, b: data))
+  data
+
+// Runs the ed25519 unit's entry `symbol` on `packet` through
+// `lsc_system_call`, as `call void @lsc_system_call(ptr @lsc_ed25519_key,
+// ptr %packet)` does.
+fn runEntry(mut l: Lowering, symbol: str, packet: codegen.Operand) -> null | codegen.CodegenError:
+  entry = l.exports.get(symbol) ?: return codegen.missing(f'the runtime export `${symbol}`')
+  call = (
+    l.exports.get("lsc_system_call")
+    ?: return codegen.missing("the runtime export `lsc_system_call`")
+  )
+  mark = l.values
+  target = now l.value()
+  now l.add(codegen.FuncAddr(dst: target, callee: entry))
+  now l.add(codegen.Call(dst: target, callee: call, args: [target, packet]))
+  now l.release(mark)
+  null

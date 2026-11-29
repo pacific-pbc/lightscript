@@ -1,0 +1,1464 @@
+// The engine as the writer on the real -shm: a read-write connection with
+// shared_index joins the -shm by SQLite's own protocol, and a real sqlite3
+// in another process reads, backs up and writes beside it. Every database
+// is synthetic.
+import sqlite/api
+import sqlite/os
+import check
+import disk
+import registry
+
+// A read-write engine connection with shared_index over the process's
+// registry `r`, creating the file and its -wal. A failed open closes `z`'s
+// request channel.
+fn openWriter[fs, random](path: str, r: registry.Registry, z: Sleep) -> api.Database | str:
+  mut o = disk.options()
+  now o.read_only = false
+  now o.create = true
+  now o.wal = true
+  now o.locks = registry.table(r) as os.LockTable
+  now o.shared_index = true
+  now o.sleeper = os.ChannelSleeper(req: z.req, reply: z.reply) as os.Sleeper
+  opened <= disk.openDatabase(path, o)
+  if opened is api.SqlError: return "open: " + errText(opened)
+  opened
+
+// `k` commits through the engine, each moving both counters by one: "" or
+// the first error.
+fn engineCommits(mut db: api.Database, k: int) -> str:
+  let i = 0
+  while i < k:
+    e = now db.exec("BEGIN; UPDATE c SET n=n+1 WHERE id=1; UPDATE c SET n=n+1 WHERE id=2; COMMIT")
+    if e is api.SqlError: return "commit " + i.text() + ": " + errText(e)
+    now i = i.add(1, saturate)
+  ""
+
+// The engine's table, as schema() makes it, through the engine.
+fn engineSchema(mut db: api.Database) -> str:
+  execText(
+    now db.exec(
+      "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE c(id INTEGER PRIMARY KEY, n INTEGER, pad BLOB); INSERT INTO c VALUES(1, 0, zeroblob(3000)); INSERT INTO c VALUES(2, 0, zeroblob(3000))"
+    )
+  )
+
+// A file's bytes, or the error.
+fn fileBytes[fs](path: str) -> Bytes | str:
+  got <= fs.readBytes(path)
+  if got is IoError: return path + ": " + got.message
+  got
+
+// The cases, in order.
+pub fn writerCases[log, fs, proc, args, task, random, clock](
+  start: check.Counts
+  dir: str
+) -> check.Counts:
+  let counts = start
+  now counts <= writerSteadyCases(counts, dir + "/wsteady.db")
+  now counts <= writerBytesCases(counts, dir)
+  now counts <= writerBackupCases(counts, dir + "/wbackup.db")
+  now counts <= writerCloseCases(counts, dir)
+  now counts <= twoWriterCases(counts, dir + "/wtwo.db")
+  now counts <= nodeKindCases(counts, dir)
+  now counts <= twoEngineCases(counts, dir)
+  now counts <= engineFirstCases(counts, dir)
+  now counts <= engineCheckpointCases(counts, dir + "/wckpt.db")
+  now counts <= crashCases(counts, dir)
+  now counts <= writerHookCases(counts, dir)
+  now counts <= leftWalCases(counts, dir + "/wleft.db")
+  now counts <= walAfterOpenCases(counts, dir + "/wafter.db")
+  counts
+
+// 5.1: the engine writes the counter pair in a loop; a real sqlite3 reads
+// it in a loop meanwhile and never sees the pair apart or a value go back.
+fn writerSteadyCases[log, fs, proc, task, random, clock](
+  start: check.Counts
+  path: str
+) -> check.Counts:
+  let counts = start
+  r = registry.newRegistry()
+  z = sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  opened <= openWriter(path, r, z)
+  if opened is str:
+    slept <= sl
+    return await same(counts, "5.1 writer: open", opened, "open")
+  mut db = opened
+  made = engineSchema(mut db)
+  started <= startWriter(path)
+  if started is str:
+    now db.close()
+    slept <= sl
+    return await same(counts, "5.1 writer: reader", started, "started")
+  mut rd = started
+  // The reader's script: up to 2,000 reads of the pair, each its own
+  // transaction, paced by a 2 ms sleep so they outlast the engine's 300
+  // commits; the reader is stopped when the engine is done. Unpaced, its
+  // reads ended before the engine's third commit, and the checks below saw
+  // almost no concurrent commits.
+  let script = ""
+  let i = 0
+  while i < 2000:
+    now script = (
+      script
+      + "SELECT (SELECT n FROM c WHERE id=1) || ',' || (SELECT n FROM c WHERE id=2);\n.shell sleep 0.002\n"
+    )
+    now i = i.add(1, saturate)
+  // From a task, so the reader starts at once; its output is read after
+  // each commit (pump), so a small stdout pipe never stops it.
+  feeding = task feed(rd.p, script)
+  mut printed = Bytes.withCapacity(65536)
+  let wrote = ""
+  let k = 0
+  while k < 300:
+    e = now db.exec("BEGIN; UPDATE c SET n=n+1 WHERE id=1; UPDATE c SET n=n+1 WHERE id=2; COMMIT")
+    if e is api.SqlError:
+      now wrote = "commit " + k.text() + ": " + errText(e)
+      break
+    await pump(mut rd, mut printed)
+    now k = k.add(1, saturate)
+  // The reader has done its job: stop it and read what it printed.
+  rerr <= errors(mut rd)
+  gone <= stopWriter(mut rd, false)
+  fed <= feeding
+  while true:
+    chunk <= rd.p.stdout.read(max: 65536, timeout_ms: 300)
+    if chunk is null or chunk is IoError: break
+    now printed.append(chunk)
+  t = printed.text()
+  read = if t is str: t else: ""
+  // A line the kill cut short is left out.
+  whole = read.slice(0, (read.lastIndexOf("\n") ?: -1).add(1, saturate)) ?: ""
+  let apart = 0
+  let back = 0
+  let last = -1
+  // How many of the engine's commits sqlite3's reads saw land.
+  let states = 0
+  for line in whole.trim().split("\n"):
+    parts = line.trim().split(",")
+    a = int.parse(parts.get(0) ?: "x") catch -2
+    b = int.parse(parts.get(1) ?: "y") catch -3
+    if a != b: now apart = apart.add(1, saturate)
+    if a < last: now back = back.add(1, saturate)
+    if a > last: now states = states.add(1, saturate)
+    now last = last.max(a)
+  _ <= log.out(
+    f'xproc overlap writer-steady: sqlite3 saw ${states} states of the engine\'s 300 commits, up to ${last}'
+  )
+  fin = pair(mut db)
+  now db.close()
+  slept <= sl
+  // The floor: the reads saw at least 30 of the 300 commits land, so the
+  // two checks before it ran across concurrent commits.
+  await same(
+    counts
+    "5.1 the engine writes, sqlite3 reads: never apart, never back, across at least 30 commits"
+    f'${made}; ${wrote}; apart ${apart}; back ${back}; ${if states >= 30: "overlap" else: "states " + states.text()}; ${fin}${if rerr == "": "" else: "; reader: " + rerr}'
+    "ok; ; apart 0; back 0; overlap; 300,300"
+  )
+
+// 5.11: after the engine's commits over FileShm, the -shm's index blocks
+// and the header's frame fields equal what a real sqlite3 builds from the
+// same -wal at its first read.
+fn writerBytesCases[log, fs, proc, task, random, clock](
+  start: check.Counts
+  dir: str
+) -> check.Counts:
+  let counts = start
+  path = dir + "/wbytes.db"
+  r = registry.newRegistry()
+  z = sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  opened <= openWriter(path, r, z)
+  if opened is str:
+    slept <= sl
+    return await same(counts, "5.11 index bytes: open", opened, "open")
+  mut db = opened
+  made = engineSchema(mut db)
+  // Enough commits to fill block 0 (4,062 frames) and start block 1.
+  wrote = engineCommits(mut db, 2100)
+  ours <= fileBytes(path + "-shm")
+  // A copy of the database and its -wal, with no -shm: sqlite3 rebuilds
+  // the index from the log at its first read.
+  copy = dir + "/wbytes-copy.db"
+  db_bytes <= fileBytes(path)
+  wal_bytes <= fileBytes(path + "-wal")
+  now db.close()
+  slept <= sl
+  if ours is str or db_bytes is str or wal_bytes is str:
+    return await same(counts, "5.11 index bytes: files", "unread", "read")
+  w1 <= fs.writeBytes(copy, db_bytes)
+  w2 <= fs.writeBytes(copy + "-wal", wal_bytes)
+  started <= startWriter(copy)
+  if started is str: return await same(counts, "5.11 index bytes: sqlite3", started, "started")
+  mut c = started
+  n <= say(mut c, "SELECT n FROM c WHERE id=1;")
+  theirs <= fileBytes(copy + "-shm")
+  gone <= stopWriter(mut c, false)
+  if theirs is str: return await same(counts, "5.11 index bytes: sqlite3's -shm", theirs, "read")
+  await same(
+    counts
+    "5.11 the engine's -shm equals sqlite3's for the same -wal"
+    f'${made}; ${wrote}; ${n}; header ${shmHeaderDiff(ours, theirs)}; index ${shmIndexDiff(ours, theirs)}'
+    "ok; ; 2100; header same; index same"
+  )
+
+// The header fields a rebuild must reproduce (wal.c WalIndexHdr): the
+// version, page size, mxFrame, nPage, the last frame's checksum, the salts
+// and the header checksum's input, for both copies. iChange and isInit
+// differ by history, and the checkpoint information (nBackfill, read
+// marks) by which connection read last, so they are left out.
+fn shmHeaderDiff(got: Bytes, want: Bytes) -> str:
+  // copy 1 at 0, copy 2 at 48: iVersion 0..4, szPage 14..16, mxFrame
+  // 16..20, nPage 20..24, aFrameCksum 24..32, aSalt 32..40.
+  for base in [0, 48]:
+    for span in [[0, 4], [14, 40]]:
+      lo = base.add(span.get(0) ?: 0, saturate)
+      hi = base.add(span.get(1) ?: 0, saturate)
+      g = got.slice(lo, hi)
+      w = want.slice(lo, hi)
+      if g is null or w is null: return "short"
+      if g.hex() != w.hex(): return f'bytes ${lo} to ${hi}: ${g.hex()} for ${w.hex()}'
+  "same"
+
+// Every index block from byte 136 (past the header and checkpoint
+// information) to the end of the shorter file's used blocks.
+fn shmIndexDiff(got: Bytes, want: Bytes) -> str:
+  hi = got.length().min(want.length())
+  let i = 136
+  while i < hi:
+    if (got.get(i) ?: uint8(0)) != (want.get(i) ?: uint8(0)):
+      return f'byte ${i} (block ${i / 32768}): ${(got.get(i) ?: uint8(0)).text()} for ${(want.get(i) ?: uint8(0)).text()}'
+    now i = i.add(1, saturate)
+  if got.length() != want.length():
+    return f'same to ${hi}; ${got.length()} and ${want.length()} bytes'
+  "same"
+
+// 5.2: an online backup. `sqlite3 -readonly db "VACUUM INTO"` while the
+// engine holds a write transaction open and again between commits: it
+// succeeds, and the copy is whole and passes integrity_check.
+fn writerBackupCases[log, fs, proc, task, random, clock](
+  start: check.Counts
+  path: str
+) -> check.Counts:
+  let counts = start
+  r = registry.newRegistry()
+  z = sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  opened <= openWriter(path, r, z)
+  if opened is str:
+    slept <= sl
+    return await same(counts, "5.2 backup: open", opened, "open")
+  mut db = opened
+  made = engineSchema(mut db)
+  wrote = engineCommits(mut db, 20)
+  // Mid-transaction: the backup holds the last commit, 20.
+  b1 = now db.exec("BEGIN; UPDATE c SET n=n+1 WHERE id=1; UPDATE c SET n=n+1 WHERE id=2")
+  inside <= backupOf(path, path + ".copy1")
+  e1 = now db.exec("COMMIT")
+  more = engineCommits(mut db, 5)
+  between <= backupOf(path, path + ".copy2")
+  now db.close()
+  slept <= sl
+  await same(
+    counts
+    "5.2 sqlite3 -readonly VACUUM INTO beside the engine writer: in a transaction, between commits"
+    f'${made}; ${wrote}; ${execText(b1)}; ${inside}; ${execText(e1)}; ${more}; ${between}'
+    "ok; ; ok; ok 20,20; ok; ; ok 26,26"
+  )
+
+// `sqlite3 -readonly src "VACUUM INTO 'to'"`, then the copy's
+// integrity_check and counters: "ok a,b", or what went wrong.
+fn backupOf[proc](src: str, to: str) -> str:
+  ran <= proc.output(
+    sqlite3Path()
+    args: ["-readonly", "-cmd", ".timeout 5000", src, "VACUUM INTO '" + to + "'"]
+    timeout_ms: 60000
+  )
+  if ran is IoError: return "vacuum: " + ran.message
+  if ran.status != 0: return f'vacuum: ${ran.status}: ${(ran.stderr.textLossy()).trim()}'
+  chk <= proc.output(
+    sqlite3Path()
+    args: [
+      "-readonly"
+      to
+      "PRAGMA integrity_check; SELECT (SELECT n FROM c WHERE id=1) || ',' || (SELECT n FROM c WHERE id=2);"
+    ]
+    timeout_ms: 60000
+  )
+  if chk is IoError: return "check: " + chk.message
+  (chk.stdout.textLossy()).trim().replace("\n", " ")
+
+// 5.7: the engine's last close. With a sqlite3 holding the database open
+// it can't take EXCLUSIVE, so the -wal and -shm stay, and the reader's
+// next read is whole. Alone, it checkpoints and truncates, and a sqlite3
+// opening after reads every row.
+fn writerCloseCases[log, fs, proc, task, random, clock](
+  start: check.Counts
+  dir: str
+) -> check.Counts:
+  let counts = start
+  path = dir + "/wclose.db"
+  r = registry.newRegistry()
+  z = sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  opened <= openWriter(path, r, z)
+  if opened is str:
+    slept <= sl
+    return await same(counts, "5.7 close: open", opened, "open")
+  mut db = opened
+  made = engineSchema(mut db)
+  wrote = engineCommits(mut db, 12)
+  started <= startWriter(path)
+  if started is str:
+    now db.close()
+    slept <= sl
+    return await same(counts, "5.7 close: reader", started, "started")
+  mut rd = started
+  before <= say(
+    mut rd
+    "SELECT (SELECT n FROM c WHERE id=1) || ',' || (SELECT n FROM c WHERE id=2);"
+  )
+  now db.close()
+  slept <= sl
+  wal <= fs.info(path + "-wal")
+  shm <= fs.info(path + "-shm")
+  after <= say(
+    mut rd
+    "SELECT (SELECT n FROM c WHERE id=1) || ',' || (SELECT n FROM c WHERE id=2);"
+  )
+  gone <= stopWriter(mut rd, true)
+  // Alone.
+  path2 = dir + "/wclose2.db"
+  r2 = registry.newRegistry()
+  z2 = sleep()
+  sl2 = task registry.sleepLoop(z2.req, z2.reply)
+  o2 <= openWriter(path2, r2, z2)
+  let alone = ""
+  if o2 is str:
+    now alone = o2
+  else:
+    mut db2 = o2
+    m2 = engineSchema(mut db2)
+    w2 = engineCommits(mut db2, 8)
+    now db2.close()
+    wal2 <= fs.info(path2 + "-wal")
+    chk <= proc.output(
+      sqlite3Path()
+      args: [
+        "-readonly"
+        path2
+        "PRAGMA integrity_check; SELECT (SELECT n FROM c WHERE id=1) || ',' || (SELECT n FROM c WHERE id=2);"
+      ]
+      timeout_ms: 60000
+    )
+    now alone = f'${m2}; ${w2}; wal ${if wal2 is FileInfo: wal2.size.text() else: "gone"}; ${if chk is IoError: chk.message else: (chk.stdout.textLossy()).trim().replace("\n", " ")}'
+  slept2 <= sl2
+  await same(
+    counts
+    "5.7 the engine's last close: beside a reader the -wal and -shm stay; alone it checkpoints and truncates"
+    f'${made}; ${wrote}; ${before}; ${if wal is FileInfo: "wal" else: "no wal"}; ${if shm is FileInfo: "shm" else: "no shm"}; ${after} | ${alone}'
+    "ok; ; 12,12; wal; shm; 12,12 | ok; ; wal 0; ok 8,8"
+  )
+
+// 5.4: two writers, the engine and a real sqlite3, commit in turn on one
+// file, each waiting on WRITE. Both counters end at the sum, and
+// integrity_check is ok from both sides.
+fn twoWriterCases[log, fs, proc, task, random, clock](
+  start: check.Counts
+  path: str
+) -> check.Counts:
+  let counts = start
+  r = registry.newRegistry()
+  z = sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  opened <= openWriter(path, r, z)
+  if opened is str:
+    slept <= sl
+    return await same(counts, "5.4 two writers: open", opened, "open")
+  mut db = opened
+  made = engineSchema(mut db)
+  bt = execText(now db.exec("PRAGMA busy_timeout=5000"))
+  started <= startWriter(path)
+  if started is str:
+    now db.close()
+    slept <= sl
+    return await same(counts, "5.4 two writers: sqlite3", started, "started")
+  mut c = started
+  sent <= send(mut c, commits(200))
+  ours = engineCommits(mut db, 200)
+  theirs <= finish(mut c)
+  cerr <= errors(mut c)
+  fin = pair(mut db)
+  ichk = rowsText(now db.query("PRAGMA integrity_check", []))
+  cchk <= say(mut c, "PRAGMA integrity_check;")
+  gone <= stopWriter(mut c, true)
+  now db.close()
+  slept <= sl
+  await same(
+    counts
+    "5.4 the engine and sqlite3 write in turn: the sum, integrity ok both sides"
+    f'${made}; ${bt}; ${ours}; ${theirs}; ${fin}; ${ichk}; ${cchk}${if cerr == "": "" else: "; sqlite3: " + cerr}'
+    "ok; ok; ; ; 400,400; ok; ok"
+  )
+
+// ---- 5.10, node kinds ----
+
+// A database a sqlite3 left in WAL mode with frames, -wal and -shm on disk
+// (killed, so its last close did not checkpoint them away): "" or what
+// went wrong.
+fn crashedDb[proc](path: str) -> str:
+  started <= startWriter(path)
+  if started is str: return started
+  mut w = started
+  made <= say(mut w, schema() + commits(3))
+  killed <= stopWriter(mut w, false)
+  // The script prints journal_mode's answer ("wal") and wal_autocheckpoint's.
+  if not made.startsWith("wal"):
+    return "made: " + made
+  ""
+
+// An engine connection over registry `r`: read-only or read-write, with or
+// without shared_index, with a sleeper.
+fn openKind[fs, random](
+  path: str
+  r: registry.Registry
+  z: Sleep
+  read_only: bool
+  shared_index: bool
+) -> api.Database | str:
+  mut o = disk.options()
+  now o.open_busy_ms = 200
+  now o.read_only = read_only
+  now o.create = false
+  now o.wal = not read_only
+  now o.locks = registry.table(r) as os.LockTable
+  now o.shared_index = shared_index
+  now o.sleeper = os.ChannelSleeper(req: z.req, reply: z.reply) as os.Sleeper
+  opened <= disk.openDatabase(path, o)
+  if opened is api.SqlError: return "open " + errText(opened)
+  opened
+
+// What a connection gives: its read of the pair, or the open's or the
+// read's error code alone.
+fn kindRead(mut db: api.Database) -> str:
+  got = pair(mut db)
+  if got.contains(":"): return "read " + (got.split(":").get(0) ?: got)
+  got
+
+// One order: `first` opens and reads, then `second` opens and reads, in one
+// process. "first; second", each "3,3" or the error code.
+fn kindPair[fs, random, task](path: str, first: List<bool>, second: List<bool>) -> str:
+  r = registry.newRegistry()
+  za = sleep()
+  sla = task instantLoop(za.req, za.reply)
+  a <= openKind(path, r, za, first.get(0) ?: true, first.get(1) ?: true)
+  let out = ""
+  if a is str:
+    now out = (a.split(":").get(0) ?: a) + "; -"
+  else:
+    mut da = a
+    ga = kindRead(mut da)
+    zb = sleep()
+    slb = task instantLoop(zb.req, zb.reply)
+    b <= openKind(path, r, zb, second.get(0) ?: true, second.get(1) ?: true)
+    if b is str:
+      now out = ga + "; " + (b.split(":").get(0) ?: b)
+    else:
+      mut dbb = b
+      now out = ga + "; " + kindRead(mut dbb)
+      now dbb.close()
+    sleptb <= slb
+    now da.close()
+  slepta <= sla
+  out
+
+struct KindCase:
+  name: str
+  first: List<bool>
+  second: List<bool>
+  want: str
+
+// 5.10: each line of item 2.3 in each order. A connection is [read_only,
+// shared_index]. rwS: read-write with the option; rw: without (pinned);
+// roS: read-only with it; ro: read-only without it.
+fn nodeKindCases[log, fs, proc, task, random](start: check.Counts, dir: str) -> check.Counts:
+  let counts = start
+  rwS = [false, true]
+  rw = [false, false]
+  roS = [true, true]
+  ro = [true, false]
+  cases = [
+    KindCase(name: "rwS then rwS: both on the file", first: rwS, second: rwS, want: "3,3; 3,3")
+    KindCase(
+      name: "roS then rwS: the writer joins the file"
+      first: roS
+      second: rwS
+      want: "3,3; 3,3"
+    )
+    KindCase(
+      name: "rwS then roS: the reader joins the file"
+      first: rwS
+      second: roS
+      want: "3,3; 3,3"
+    )
+    KindCase(
+      name: "rwS then ro: a plain reader joins the file"
+      first: rwS
+      second: ro
+      want: "3,3; 3,3"
+    )
+    KindCase(name: "rwS then rw: no pin over the file", first: rwS, second: rw, want: "3,3; open 5")
+    KindCase(name: "rw then rwS: busy beside the pin", first: rw, second: rwS, want: "3,3; open 5")
+    KindCase(
+      name: "rw then roS: the reader joins the pin"
+      first: rw
+      second: roS
+      want: "3,3; 3,3"
+    )
+    KindCase(
+      name: "roS then rw: no pin over the file a reader made"
+      first: roS
+      second: rw
+      want: "3,3; open 5"
+    )
+    KindCase(
+      name: "ro then rwS: a plain reader can't pin over frames, so opens nothing (wal.md item 7.1)"
+      first: ro
+      second: rwS
+      want: "open 3850; -"
+    )
+  ]
+  let i = 0
+  for c in cases:
+    path = dir + "/kind" + i.text() + ".db"
+    made <= crashedDb(path)
+    got <= kindPair(path, c.first, c.second)
+    now counts <= same(counts, "5.10 node kinds: " + c.name, if made == "": got else: made, c.want)
+    now i = i.add(1, saturate)
+  now counts <= unpinnedCase(counts, dir + "/kind-unpinned.db")
+  counts
+
+// 5.10, the "unpinned" kind: a sqlite3 holds the database open in WAL mode
+// with an empty -wal (checkpointed and truncated), so a plain read-only
+// connection here maps the in-process index unpinned (it can't pin while
+// another process holds the file); a read-write shared_index connection
+// beside it gets SQLITE_BUSY at its open (doc item 2.3).
+fn unpinnedCase[log, fs, proc, task, random](start: check.Counts, path: str) -> check.Counts:
+  let counts = start
+  started <= startWriter(path)
+  if started is str: return await same(counts, "5.10 unpinned: sqlite3", started, "started")
+  mut w = started
+  made <= say(mut w, schema() + commits(3) + "PRAGMA wal_checkpoint(TRUNCATE);")
+  if not made.startsWith("wal"):
+    gone0 <= stopWriter(mut w, true)
+    return await same(counts, "5.10 node kinds: unpinned: setup", "made: " + made, "wal …")
+  r = registry.newRegistry()
+  za = sleep()
+  sla = task instantLoop(za.req, za.reply)
+  a <= openKind(path, r, za, true, false)
+  let got = ""
+  if a is str:
+    now got = (a.split(":").get(0) ?: a) + "; -"
+  else:
+    mut da = a
+    ga = kindRead(mut da)
+    zb = sleep()
+    slb = task instantLoop(zb.req, zb.reply)
+    b <= openKind(path, r, zb, false, true)
+    if b is str:
+      now got = ga + "; " + (b.split(":").get(0) ?: b)
+    else:
+      mut dbb = b
+      now got = ga + "; " + kindRead(mut dbb)
+      now dbb.close()
+    sleptb <= slb
+    now da.close()
+  slepta <= sla
+  gone <= stopWriter(mut w, true)
+  await same(
+    counts
+    "5.10 node kinds: ro (unpinned, beside a live sqlite3) then rwS: busy"
+    got
+    "3,3; open 5"
+  )
+
+// ---- engine writer peers (main.lsc --wpeer PATH K) ----
+
+// One shared_index writer in its own process: K commits of the pair (K < 0:
+// until killed), then its read of the pair, printed.
+pub fn writerPeer[log, fs, task, random, clock](path: str, k: int) -> int in 0..255:
+  r = registry.newRegistry()
+  z = sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  opened <= openWriter(path, r, z)
+  let got = ""
+  if opened is str:
+    now got = opened
+  else:
+    mut db = opened
+    bt = now db.exec("PRAGMA busy_timeout=5000")
+    _ <= log.out("started")
+    let i = 0
+    while k < 0 or i < k:
+      e = now db.exec("BEGIN; UPDATE c SET n=n+1 WHERE id=1; UPDATE c SET n=n+1 WHERE id=2; COMMIT")
+      if e is api.SqlError:
+        now got = "commit " + i.text() + ": " + errText(e)
+        break
+      now i = i.add(1, saturate)
+    if got == "": now got = pair(mut db)
+    now db.close()
+  slept <= sl
+  _ <= log.out(got)
+  0
+
+// The first line a peer prints ("started"), or what came instead.
+fn firstLine(p: Process) -> str:
+  mut got = Bytes.withCapacity(64)
+  while true:
+    t = got.textLossy()
+    if t.contains("\n"): return t.split("\n").get(0) ?: ""
+    chunk <= p.stdout.read(max: 4096, timeout_ms: 60000)
+    if chunk is null or chunk is IoError: return "no line: " + t
+    now got.append(chunk)
+  ""
+
+// 5.5: two engine processes, both with shared_index, write one file in
+// turn, each 200 commits, waiting on WRITE. Both counters end at the sum,
+// and integrity_check is ok from the engine and from sqlite3.
+fn twoEngineCases[log, fs, proc, args, task, random, clock](
+  start: check.Counts
+  dir: str
+) -> check.Counts:
+  let counts = start
+  path = dir + "/wtwoeng.db"
+  r = registry.newRegistry()
+  z = sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  opened <= openWriter(path, r, z)
+  if opened is str:
+    slept <= sl
+    return await same(counts, "5.5 two engines: open", opened, "open")
+  mut db = opened
+  made = engineSchema(mut db)
+  bt = now db.exec("PRAGMA busy_timeout=5000")
+  exe = args.executable() ?: ""
+  p <= proc.start(exe, args: ["--wpeer", path, "200"])
+  if p is IoError:
+    now db.close()
+    slept <= sl
+    return await same(counts, "5.5 two engines: peer", p.message, "started")
+  st <= firstLine(p)
+  ours = engineCommits(mut db, 200)
+  code <= p.wait()
+  theirs <= output(p)
+  fin = pair(mut db)
+  ichk = rowsText(now db.query("PRAGMA integrity_check", []))
+  now db.close()
+  slept <= sl
+  chk <= proc.output(
+    sqlite3Path()
+    args: ["-readonly", path, "PRAGMA integrity_check;"]
+    timeout_ms: 60000
+  )
+  cchk = if chk is IoError: chk.message else: chk.stdout.textLossy().trim()
+  await same(
+    counts
+    "5.5 two engine processes write in turn: the sum, integrity ok"
+    f'${made}; ${st}; ${ours}; ${fin}; ${ichk}; ${cchk}; peer ${peerWhole(theirs)}'
+    "ok; started; ; 400,400; ok; ok; peer whole"
+  )
+
+// The peer's last line, its read of the pair when it finished: "whole" when
+// both counters agree (its value depends on which writer finished last).
+fn peerWhole(out: str) -> str:
+  lines = out.split("\n")
+  last = (lines.get(lines.length() - 1) ?: "").split(",")
+  if last.length() == 2 and last.get(0) == last.get(1): return "whole"
+  out.replace("\n", " | ")
+
+// 5.6: the engine first. A sqlite3 crashed and left frames; the -shm is
+// removed, so the engine, opening read-write with shared_index, is the
+// first connection: it takes DMS, makes the -shm and recovers. A sqlite3
+// writer then commits beside it, and the engine reads that commit.
+fn engineFirstCases[log, fs, proc, task, random, clock](
+  start: check.Counts
+  dir: str
+) -> check.Counts:
+  let counts = start
+  path = dir + "/wfirst.db"
+  made <= crashedDb(path)
+  gone <= fs.remove(path + "-shm")
+  r = registry.newRegistry()
+  z = sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  opened <= openWriter(path, r, z)
+  if opened is str:
+    slept <= sl
+    return await same(counts, "5.6 engine first: open", opened, "open")
+  mut db = opened
+  first = pair(mut db)
+  shm <= fs.info(path + "-shm")
+  started <= startWriter(path)
+  let theirs = "no writer"
+  if started is Peer:
+    mut w = started
+    now theirs <= say(mut w, commits(4) + "SELECT n FROM c WHERE id=1;")
+    q <= stopWriter(mut w, true)
+  after = pair(mut db)
+  ours = engineCommits(mut db, 2)
+  fin = pair(mut db)
+  now db.close()
+  slept <= sl
+  await same(
+    counts
+    "5.6 the engine first: recovers into a new -shm; a sqlite3 writer joins; each reads the other"
+    f'${made}; ${first}; ${if shm is FileInfo: "shm" else: "no shm"}; ${theirs}; ${after}; ${ours}; ${fin}'
+    "; 3,3; shm; 7; 7,7; ; 9,9"
+  )
+
+// 5.3: the engine's checkpoints with a sqlite3 reader holding a snapshot.
+// PASSIVE copies what it can; RESTART and TRUNCATE are busy while the
+// reader holds a mark past the backfill, and the reader's snapshot stays
+// whole; once it ends, TRUNCATE empties the -wal.
+fn engineCheckpointCases[log, fs, proc, task, random, clock](
+  start: check.Counts
+  path: str
+) -> check.Counts:
+  let counts = start
+  r = registry.newRegistry()
+  z = sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  opened <= openWriter(path, r, z)
+  if opened is str:
+    slept <= sl
+    return await same(counts, "5.3 checkpoints: open", opened, "open")
+  mut db = opened
+  made = engineSchema(mut db)
+  w1 = engineCommits(mut db, 10)
+  started <= startWriter(path)
+  if started is str:
+    now db.close()
+    slept <= sl
+    return await same(counts, "5.3 checkpoints: reader", started, "started")
+  mut rd = started
+  held <= say(
+    mut rd
+    "BEGIN; SELECT (SELECT n FROM c WHERE id=1) || ',' || (SELECT n FROM c WHERE id=2);"
+  )
+  w2 = engineCommits(mut db, 5)
+  passive = rowsText(now db.query("PRAGMA wal_checkpoint(PASSIVE)", []))
+  restart = rowsText(now db.query("PRAGMA wal_checkpoint(RESTART)", []))
+  truncate = rowsText(now db.query("PRAGMA wal_checkpoint(TRUNCATE)", []))
+  still <= say(
+    mut rd
+    "SELECT (SELECT n FROM c WHERE id=1) || ',' || (SELECT n FROM c WHERE id=2); COMMIT;"
+  )
+  freed = rowsText(now db.query("PRAGMA wal_checkpoint(TRUNCATE)", []))
+  wal <= fs.info(path + "-wal")
+  after <= say(
+    mut rd
+    "SELECT (SELECT n FROM c WHERE id=1) || ',' || (SELECT n FROM c WHERE id=2);"
+  )
+  gone <= stopWriter(mut rd, true)
+  now db.close()
+  slept <= sl
+  await same(
+    counts
+    "5.3 the engine's checkpoints beside a sqlite3 snapshot: busy while held, whole view, truncate after"
+    f'${made}; ${w1}; ${held}; ${w2}; passive ${(passive.split(",").get(0) ?: "")}; restart ${(restart.split(",").get(0) ?: "")}; truncate ${(truncate.split(",").get(0) ?: "")}; ${still}; ${freed}; wal ${if wal is FileInfo: wal.size.text() else: "gone"}; ${after}'
+    "ok; ; 10,10; ; passive 0; restart 1; truncate 1; 10,10; 0,0,0; wal 0; 15,15"
+  )
+
+// 5.8: crash and restart. An engine writer peer committing in a loop is
+// killed; a sqlite3 then opens and reads a whole commit with integrity ok,
+// and the engine reopening reads the same. Then a sqlite3 writer killed
+// mid-loop, with the engine recovering.
+fn crashCases[log, fs, proc, args, task, random, clock](
+  start: check.Counts
+  dir: str
+) -> check.Counts:
+  let counts = start
+  path = dir + "/wcrash.db"
+  r = registry.newRegistry()
+  z = sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  opened <= openWriter(path, r, z)
+  if opened is str:
+    slept <= sl
+    return await same(counts, "5.8 crash: open", opened, "open")
+  mut db = opened
+  made = engineSchema(mut db)
+  now db.close()
+  slept <= sl
+  exe = args.executable() ?: ""
+  let results = ""
+  let round = 0
+  while round < 5:
+    p <= proc.start(exe, args: ["--wpeer", path, "-1"])
+    if p is IoError: return await same(counts, "5.8 crash: peer", p.message, "started")
+    st <= firstLine(p)
+    // Kill at a different point of the loop each round.
+    await clock.sleepMs(20.add(round.mul(37, saturate), saturate))
+    now p.kill()
+    code <= p.wait()
+    chk <= proc.output(
+      sqlite3Path()
+      args: [
+        "-readonly"
+        path
+        "PRAGMA integrity_check; SELECT (SELECT n FROM c WHERE id=1) = (SELECT n FROM c WHERE id=2);"
+      ]
+      timeout_ms: 60000
+    )
+    c = if chk is IoError: chk.message else: chk.stdout.textLossy().trim().replace("\n", " ")
+    r2 = registry.newRegistry()
+    z2 = sleep()
+    sl2 = task registry.sleepLoop(z2.req, z2.reply)
+    o2 <= openWriter(path, r2, z2)
+    let e = ""
+    if o2 is str:
+      now e = o2
+    else:
+      mut d2 = o2
+      got = pair(mut d2)
+      parts = got.split(",")
+      now e = if parts.length() == 2 and parts.get(0) == parts.get(1): "whole" else: got
+      now d2.close()
+    slept2 <= sl2
+    now results = results + (if results == "": "" else: " | ") + f'${st}; ${c}; ${e}'
+    now round = round.add(1, saturate)
+  // A sqlite3 writer killed mid-loop, the engine recovering.
+  started <= startWriter(path)
+  let ce = "no writer"
+  if started is Peer:
+    mut w = started
+    sent <= send(mut w, commits(2000))
+    await clock.sleepMs(50)
+    k <= stopWriter(mut w, false)
+    r3 = registry.newRegistry()
+    z3 = sleep()
+    sl3 = task registry.sleepLoop(z3.req, z3.reply)
+    o3 <= openWriter(path, r3, z3)
+    if o3 is str:
+      now ce = o3
+    else:
+      mut d3 = o3
+      got = pair(mut d3)
+      parts = got.split(",")
+      ic = rowsText(now d3.query("PRAGMA integrity_check", []))
+      now ce = (
+        (if parts.length() == 2 and parts.get(0) == parts.get(1): "whole" else: got)
+        + "; "
+        + ic
+      )
+      now d3.close()
+    slept3 <= sl3
+  await same(
+    counts
+    "5.8 an engine writer killed mid-loop, five times: sqlite3 and the engine each read a whole commit; a killed sqlite3, the engine recovers"
+    f'${made}; ${results}; ${ce}'
+    "ok; started; ok 1; whole | started; ok 1; whole | started; ok 1; whole | started; ok 1; whole | started; ok 1; whole; whole; ok"
+  )
+
+// ---- the measurement ----
+
+// main.lsc --wbench PATH MODE KIND N: N commits on a new database at
+// PATH, opened as MODE ("heap": no registry, as a service opens it today;
+// "pin": the registry's in-process index; "shared": the registry, a
+// sleeper and shared_index), of KIND ("loop": xproc's counter pair;
+// "porter": a read, then BEGIN IMMEDIATE, a conditional UPDATE and an
+// audit INSERT, as a write-heavy service's store code writes a request,
+// at synchronous=NORMAL; "porter-full": the same at FULL; "kg": a read as
+// a read-only reader service runs one, its busy_timeout PRAGMA, then a
+// doc read by a hex-literal id and a meta count, so that two of its three
+// statements are the same text each time; "kg-lit": the PRAGMA and the
+// doc read alone, so that one of its two is new text each time;
+// "kg-param": the same doc read with the id bound as ?1, so that its text
+// is the same each time). Prints "MODE KIND commits_per_s P p99_us Q";
+// for the "kg" kinds P counts requests. "script": each commit one exec of
+// a script, BEGIN, 40 INSERTs and COMMIT, with new values, so new text,
+// each time (about 3 KiB: the cache keeps it); "script-long": the same
+// with 300 INSERTs (over 8 KiB: the cache leaves it, and exec runs as
+// before the cache).
+pub fn writerBench[log, fs, task, random, clock](
+  path: str
+  mode: str
+  kind: str
+  n: int
+) -> int in 0..255:
+  r = registry.newRegistry()
+  z = sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  mut o = disk.options()
+  now o.read_only = false
+  now o.create = true
+  now o.wal = true
+  if mode != "heap":
+    now o.locks = registry.table(r) as os.LockTable
+    now o.sleeper = os.ChannelSleeper(req: z.req, reply: z.reply) as os.Sleeper
+  now o.shared_index = mode == "shared" or mode == "shared-count"
+  // "pin-count" and "shared-count": the same, with the Shm's calls counted.
+  counted = Channel<List<int>>(capacity: 4)
+  if mode == "pin-count" or mode == "shared-count":
+    now o.shm_wrap = CountWrap(report: counted) as os.ShmWrap
+  opened <= disk.openDatabase(path, o)
+  if opened is api.SqlError:
+    if mode == "heap": now z.req.close()
+    slept <= sl
+    _ <= log.out("open: " + errText(opened))
+    return 1
+  mut db = opened
+  sync = if kind == "porter-full": "FULL" else: "NORMAL"
+  setup = if kind == "porter" or kind == "porter-full":
+    (
+      "PRAGMA journal_mode=WAL; PRAGMA synchronous="
+      + sync
+      + "; CREATE TABLE entity(id TEXT PRIMARY KEY, state TEXT, body TEXT); CREATE TABLE audit(id INTEGER PRIMARY KEY, at TEXT, actor TEXT, action TEXT, target TEXT, before TEXT, after TEXT); WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<1000) INSERT INTO entity SELECT 'e' || i, 's0', printf('{\"name\":\"entity %d\",\"pad\":\"%s\"}', i, hex(zeroblob(100))) FROM r"
+    )
+  elif kind == "script" or kind == "script-long":
+    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE audit(id INTEGER PRIMARY KEY, at TEXT, actor TEXT, action TEXT)"
+  elif kind == "kg" or kind == "kg-lit" or kind == "kg-param":
+    (
+      "PRAGMA journal_mode=WAL; CREATE TABLE docs(id TEXT PRIMARY KEY, uri TEXT, body TEXT); CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT); INSERT INTO meta VALUES('scrub_pending', '0'); WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<1000) INSERT INTO docs SELECT 'd' || i, 'notedb:synthetic:' || i, printf('body %d %s', i, hex(zeroblob(200))) FROM r"
+    )
+  else:
+    "PRAGMA journal_mode=WAL; CREATE TABLE c(id INTEGER PRIMARY KEY, n INTEGER, pad BLOB); INSERT INTO c VALUES(1, 0, zeroblob(3000)); INSERT INTO c VALUES(2, 0, zeroblob(3000))"
+  made = now db.exec(setup)
+  if made is api.SqlError:
+    now db.close()
+    if mode == "heap": now z.req.close()
+    slept0 <= sl
+    _ <= log.out("setup: " + errText(made))
+    return 1
+  mut lat: List<int> = []
+  t0 = clock.monoNs()
+  let i = 0
+  let fail = ""
+  while i < n:
+    s = clock.monoNs()
+    if kind == "porter" or kind == "porter-full":
+      id = "e" + (i % 1000 + 1).text()
+      got = now db.query("SELECT state, body FROM entity WHERE id = ?", [api.text(id)])
+      b = now db.exec("BEGIN IMMEDIATE")
+      u = now db.query(
+        "UPDATE entity SET state = ?, body = ? WHERE id = ?",
+        [
+          api.text("s" + i.text())
+          api.text("{\"name\":\"entity\",\"v\":" + i.text() + "}")
+          api.text(id)
+        ]
+      )
+      a = now db.query(
+        "INSERT INTO audit(at, actor, action, target, before, after) VALUES(?, ?, ?, ?, ?, ?)",
+        [
+          api.text("2026-11-26T00:00:00Z")
+          api.text("bench")
+          api.text("entity.update")
+          api.text(id)
+          api.text("{}")
+          api.text("{\"v\":" + i.text() + "}")
+        ]
+      )
+      c = now db.exec("COMMIT")
+      if (
+        got is api.SqlError
+        or b is api.SqlError
+        or u is api.SqlError
+        or a is api.SqlError
+        or c is api.SqlError
+      ):
+        now fail = "commit " + i.text()
+        break
+    elif kind == "script" or kind == "script-long":
+      rows = if kind == "script": 40 else: 300
+      let script = "BEGIN;\n"
+      let j = 0
+      while j < rows:
+        now script = (
+          script
+          + f'INSERT INTO audit(at, actor, action) VALUES (\'${i}\', \'bench\', \'row ${j}\');\n'
+        )
+        now j = j.add(1, saturate)
+      ran = now db.exec(script + "COMMIT;")
+      if ran is api.SqlError:
+        now fail = "script " + i.text() + ": " + errText(ran)
+        break
+    elif kind == "kg" or kind == "kg-lit" or kind == "kg-param":
+      id = "d" + (i % 1000 + 1).text()
+      bt = now db.exec("PRAGMA busy_timeout=5000")
+      d = if kind == "kg-param":
+        now db.query("SELECT uri, body FROM docs WHERE id = ?1;", [api.text(id)])
+      else:
+        now db.query(
+          "SELECT uri, body FROM docs WHERE id = CAST(x'" + hexOf(id) + "' AS TEXT);",
+          []
+        )
+      m = if kind == "kg":
+        now db.query("SELECT count(*) AS n FROM meta WHERE key = 'scrub_pending';", [])
+      else:
+        d
+      if bt is api.SqlError or d is api.SqlError or m is api.SqlError:
+        now fail = "read " + i.text()
+        break
+      if d is api.Rows and d.rows.length() != 1:
+        now fail = "read " + i.text() + ": no row"
+        break
+    else:
+      e = now db.exec("BEGIN; UPDATE c SET n=n+1 WHERE id=1; UPDATE c SET n=n+1 WHERE id=2; COMMIT")
+      if e is api.SqlError:
+        now fail = "commit " + i.text() + ": " + errText(e)
+        break
+    now lat.push((clock.monoNs() - s) / 1000)
+    now i = i.add(1, saturate)
+  total_ns = clock.monoNs() - t0
+  now db.close()
+  if mode == "heap": now z.req.close()
+  slept <= sl
+  if fail != "":
+    _ <= log.out(fail)
+    return 1
+  if mode == "pin-count" or mode == "shared-count":
+    // The setup's statements are counted too: n is large beside them.
+    got <= counted.tryReceive()
+    if got is List<int>:
+      d = n.max(1)
+      per = x => f'${x / d}.${(x % d).mul(10, saturate) / d}'
+      _ <= log.out(
+        f'${mode} ${kind} per commit: lock ${per(got.get(0) ?: 0)} head ${per(got.get(1) ?: 0)} region ${per(got.get(2) ?: 0)} write ${per(got.get(3) ?: 0)}'
+      )
+  sorted = lat.sorted()
+  p99 = sorted.get((sorted.length() * 99) / 100) ?: 0
+  per_s = if total_ns > 0: (n.mul(1000000000, saturate)) / total_ns else: 0
+  _ <= log.out(f'${mode} ${kind} commits_per_s ${per_s} p99_us ${p99}')
+  0
+
+// `s`'s bytes in hex, as a service writes a value into its SQL.
+fn hexOf(s: str) -> str:
+  digits = "0123456789abcdef"
+  let out = ""
+  for byte in s.bytes():
+    b = int(byte)
+    hi = digits.slice(b / 16, b / 16 + 1) ?: ""
+    lo = digits.slice(b % 16, b % 16 + 1) ?: ""
+    now out = out + hi + lo
+  out
+
+// ---- 5.9, hooks for the engine writer's commit-path windows ----
+
+// A Shm around an engine writer's real one. `mode`:
+// "copies": the header write is split, copy 2 first, then a real sqlite3
+// reader reads the pair, then copy 1 (wal.c walIndexWriteHdr's window);
+// "snapshot": the first time the writer takes WRITE, a real sqlite3 writer
+// commits once just before, so the engine's snapshot is stale at its lock.
+// What the sqlite3 peer printed each time goes on `said`.
+struct WriterHookShm impl os.Shm:
+  mut inner: os.Shm
+  p: Process
+  mode: str
+  mut armed: bool
+  said: Channel<str>
+  // The case arms the hook by sending on `arm`, once it is past setup.
+  arm: Channel<bool>
+  // A process that prints nothing (/bin/cat), for "held"'s 300 ms wait.
+  idle: Process
+
+  fn map(mut self, need_pin: bool) -> null | os.Rc:
+    r = now self.inner.map(need_pin)
+    r
+
+  fn checkArm(mut self):
+    got <= self.arm.tryReceive()
+    if got is bool: now self.armed = got
+
+  fn region(mut self, i: int, extend: bool) -> Bytes | null | os.Rc:
+    r = now self.inner.region(i, extend)
+    r
+
+  fn head(mut self) -> Bytes | null | os.Rc:
+    r = now self.inner.head()
+    r
+
+  fn write(mut self, i: int, offset: int, data: Bytes) -> null | os.Rc:
+    await now self.checkArm()
+    // "held": the reader is started in the window without waiting for it,
+    // the writer stays in the window 300 ms, then finishes its commit; the
+    // reader, with its normal 5 s timeout, must then read a whole header.
+    if self.armed and self.mode == "held" and i == 0 and offset == 0 and data.length() >= 96:
+      now self.armed = false
+      second = data.slice(48, 96) ?: Bytes.withCapacity(0)
+      r2 = now self.inner.write(0, 48, second)
+      if r2 is os.Rc: return r2
+      mut pr = Peer(p: self.p, lost: false)
+      sent <= send(
+        mut pr
+        "SELECT (SELECT n FROM c WHERE id=1) || ',' || (SELECT n FROM c WHERE id=2);"
+      )
+      // 300 ms in the window: a read of an idle process's output that
+      // times out.
+      waited <= self.idle.stdout.read(max: 1, timeout_ms: 300)
+      first = data.slice(0, 48) ?: Bytes.withCapacity(0)
+      r1 = now self.inner.write(0, 0, first)
+      if r1 is os.Rc: return r1
+      rest = data.slice(96, data.length())
+      if rest is Bytes and rest.length() > 0:
+        r3 = now self.inner.write(0, 96, rest)
+        return r3
+      return null
+    if self.armed and self.mode == "copies" and i == 0 and offset == 0 and data.length() >= 96:
+      second = data.slice(48, 96) ?: Bytes.withCapacity(0)
+      r2 = now self.inner.write(0, 48, second)
+      if r2 is os.Rc: return r2
+      mut pr = Peer(p: self.p, lost: false)
+      // The two copies differ here, so sqlite3's walIndexReadHdr tries
+      // WRITE to read them again, which this writer holds: it gets busy
+      // and retries, then gives up with an error after its own bound, or
+      // reads a header that is whole. A short timeout keeps the case short.
+      got <= say(
+        mut pr
+        ".timeout 50\nSELECT (SELECT n FROM c WHERE id=1) || ',' || (SELECT n FROM c WHERE id=2);\n.timeout 5000"
+      )
+      sent <= self.said.send(got)
+      first = data.slice(0, 48) ?: Bytes.withCapacity(0)
+      r1 = now self.inner.write(0, 0, first)
+      if r1 is os.Rc: return r1
+      rest = data.slice(96, data.length())
+      if rest is Bytes and rest.length() > 0:
+        r3 = now self.inner.write(0, 96, rest)
+        return r3
+      return null
+    r = now self.inner.write(i, offset, data)
+    r
+
+  fn lock(mut self, offset: int, n: int, flags: int) -> null | os.Rc:
+    await now self.checkArm()
+    if (
+      self.armed
+      and self.mode == "snapshot"
+      and offset == 0
+      and flags == os.shmLock().bitOr(os.shmExclusive())
+    ):
+      now self.armed = false
+      mut pr = Peer(p: self.p, lost: false)
+      got <= say(mut pr, commits(1) + "SELECT n FROM c WHERE id=1;")
+      sent <= self.said.send(got)
+    r = now self.inner.lock(offset, n, flags)
+    r
+
+  fn unmap(mut self, delete: bool):
+    now self.inner.unmap(delete)
+
+struct WriterHook impl os.ShmWrap:
+  p: Process
+  mode: str
+  said: Channel<str>
+  armed: Channel<bool>
+  idle: Process
+
+  fn wrap(mut self, shm: os.Shm) -> os.Shm:
+    h = WriterHookShm(
+      inner: shm
+      p: self.p
+      mode: self.mode
+      armed: false
+      said: self.said
+      arm: self.armed
+      idle: self.idle
+    )
+    h as os.Shm
+
+// 5.9. "copies": over 3 hooked commits, the sqlite3 reader reads between
+// the engine's copy-2 and copy-1 writes and never takes a mixed header: it
+// reads the commit before (n-1) or retries to the one after, always whole.
+// "held": a reader with its normal timeout, started in the same window
+// while the writer stays there 300 ms, waits out the writer and reads the
+// new commit whole.
+// "snapshot": the engine reads in a transaction, a sqlite3 commit lands
+// between its read and its WRITE lock, and its write gets
+// SQLITE_BUSY_SNAPSHOT (517).
+fn writerHookCases[log, fs, proc, task, random, clock](
+  start: check.Counts
+  dir: str
+) -> check.Counts:
+  let counts = start
+  now counts <= writerHookCase(counts, dir + "/whook-copies.db", "copies")
+  now counts <= writerHookCase(counts, dir + "/whook-snap.db", "snapshot")
+  now counts <= writerHookCase(counts, dir + "/whook-held.db", "held")
+  counts
+
+fn writerHookCase[log, fs, proc, task, random, clock](
+  start: check.Counts
+  path: str
+  mode: str
+) -> check.Counts:
+  let counts = start
+  // The database first, unhooked, so the hook's peer can open it.
+  r0 = registry.newRegistry()
+  z0 = sleep()
+  sl0 = task registry.sleepLoop(z0.req, z0.reply)
+  o0 <= openWriter(path, r0, z0)
+  if o0 is str:
+    slept0 <= sl0
+    return await same(counts, "5.9 hooks " + mode + ": make", o0, "open")
+  mut d0 = o0
+  made = engineSchema(mut d0)
+  started <= startWriter(path)
+  if started is str:
+    now d0.close()
+    slept0 <= sl0
+    return await same(counts, "5.9 hooks " + mode + ": sqlite3", started, "started")
+  mut c = started
+  said = Channel<str>(capacity: 64)
+  idle <= proc.start("/bin/cat", args: [])
+  if idle is IoError:
+    gone0 <= stopWriter(mut c, true)
+    now d0.close()
+    slept0 <= sl0
+    return await same(counts, "5.9 hooks " + mode + ": idle", idle.message, "started")
+  hook = WriterHook(p: c.p, mode: mode, said: said, armed: Channel<bool>(capacity: 1), idle: idle)
+  // A second engine connection in this process would share the first's
+  // node, so the hooked one is in a fresh registry after the first closes.
+  now d0.close()
+  slept0 <= sl0
+  r = registry.newRegistry()
+  z = sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  mut o = disk.options()
+  now o.read_only = false
+  now o.create = false
+  now o.wal = true
+  now o.locks = registry.table(r) as os.LockTable
+  now o.shared_index = true
+  now o.sleeper = os.ChannelSleeper(req: z.req, reply: z.reply) as os.Sleeper
+  now o.shm_wrap = hook as os.ShmWrap
+  opened <= disk.openDatabase(path, o)
+  if opened is api.SqlError:
+    gone <= stopWriter(mut c, true)
+    slept <= sl
+    return await same(counts, "5.9 hooks " + mode + ": open", errText(opened), "open")
+  mut db = opened
+  let got = ""
+  if mode == "copies":
+    // Arm: every commit's header write is split from here on.
+    armed <= hook.armed.send(true)
+    wrote = engineCommits(mut db, 3)
+    let mixed = 0
+    let reads = 0
+    while true:
+      one <= said.tryReceive()
+      if not (one is str): break
+      now reads = reads.add(1, saturate)
+      parts = one.trim().split(",")
+      // A read with no row is sqlite3's busy error (on stderr): not mixed.
+      if parts.length() == 2 and parts.get(0) != parts.get(1):
+        now mixed = mixed.add(1, saturate)
+    now got = f'${made}; ${wrote}; reads ${reads}; mixed ${mixed}; ${pair(mut db)}'
+  elif mode == "held":
+    armed <= hook.armed.send(true)
+    t0 = clock.monoMs()
+    wrote = engineCommits(mut db, 1)
+    mut pr = Peer(p: c.p, lost: false)
+    theirs <= finish(mut pr)
+    ms = clock.monoMs() - t0
+    now got = f'${made}; ${wrote}; reader ${theirs}; ${if ms >= 300 and ms < 5000: "waited for the commit" else: ms.text() + " ms"}; ${pair(mut db)}'
+  else:
+    b = now db.exec("BEGIN")
+    before = pair(mut db)
+    armed <= hook.armed.send(true)
+    u = now db.exec("UPDATE c SET n=n+1 WHERE id=1")
+    theirs <= said.tryReceive()
+    rb = now db.exec("ROLLBACK")
+    after = pair(mut db)
+    now got = f'${made}; ${before}; ${if u is api.SqlError: api.errorCode(u).text() else: "ok"}; ${if theirs is str: theirs else: "no hook"}; ${after}'
+  now db.close()
+  slept <= sl
+  gone <= stopWriter(mut c, true)
+  now idle.kill()
+  idled <= idle.wait()
+  want = if mode == "copies":
+    "ok; ; reads 3; mixed 0; 3,3"
+  elif mode == "held":
+    "ok; ; reader 1,1; waited for the commit; 1,1"
+  else:
+    "ok; 0,0; 517; 1; 1,1"
+  await same(counts, "5.9 hooks " + mode + ": the engine writer's commit-path window", got, want)
+
+// ---- Shm calls per commit, by kind ----
+
+// A Shm that counts the Wal's calls into the one it wraps, and sends the
+// counts ("lock", "head", "region", "write") on `report` at unmap.
+struct CountShm impl os.Shm:
+  mut inner: os.Shm
+  mut locks: int
+  mut heads: int
+  mut regions: int
+  mut writes: int
+  report: Channel<List<int>>
+
+  fn map(mut self, need_pin: bool) -> null | os.Rc:
+    r = now self.inner.map(need_pin)
+    r
+
+  fn region(mut self, i: int, extend: bool) -> Bytes | null | os.Rc:
+    now self.regions = self.regions.add(1, saturate)
+    r = now self.inner.region(i, extend)
+    r
+
+  fn head(mut self) -> Bytes | null | os.Rc:
+    now self.heads = self.heads.add(1, saturate)
+    r = now self.inner.head()
+    r
+
+  fn write(mut self, i: int, offset: int, data: Bytes) -> null | os.Rc:
+    now self.writes = self.writes.add(1, saturate)
+    r = now self.inner.write(i, offset, data)
+    r
+
+  fn lock(mut self, offset: int, n: int, flags: int) -> null | os.Rc:
+    now self.locks = self.locks.add(1, saturate)
+    r = now self.inner.lock(offset, n, flags)
+    r
+
+  fn unmap(mut self, delete: bool):
+    now self.inner.unmap(delete)
+    sent <= self.report.send([self.locks, self.heads, self.regions, self.writes])
+
+struct CountWrap impl os.ShmWrap:
+  report: Channel<List<int>>
+
+  fn wrap(mut self, shm: os.Shm) -> os.Shm:
+    c = CountShm(inner: shm, locks: 0, heads: 0, regions: 0, writes: 0, report: self.report)
+    c as os.Shm
+
+// ---- leaving WAL mode, and another process's last close meanwhile ----
+
+// The engine's read-write shared_index connection leaves WAL mode; a
+// sqlite3 then sets WAL mode, commits and closes last, which removes the
+// -wal and the -shm. The engine's next read finds the file in WAL mode
+// again: its -shm and -wal handles are unlinked, so the map is refused
+// (SQLITE_CANTOPEN), not made over files nobody else sees. A fresh sqlite3
+// then reads sqlite3's commit, whole; the engine opened again reads it too,
+// and its commit reaches another sqlite3.
+fn leftWalCases[log, fs, proc, task, random, clock](start: check.Counts, path: str) -> check.Counts:
+  let counts = start
+  made <= crashedDb(path)
+  if made != "": return await same(counts, "left WAL: setup", made, "")
+  r = registry.newRegistry()
+  z = sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  opened <= openWriter(path, r, z)
+  if opened is str:
+    slept <= sl
+    return await same(counts, "left WAL: open", opened, "open")
+  mut db = opened
+  first = pair(mut db)
+  // TRUNCATE: the engine keeps no DELETE mode (pager.keepsJournalMode).
+  left = rowsText(now db.query("PRAGMA journal_mode=truncate", []))
+  // sqlite3 makes the file WAL again, commits once, and closes last.
+  ran <= proc.output(
+    sqlite3Path()
+    args: [path, "PRAGMA journal_mode=WAL; " + commits(1)]
+    timeout_ms: 60000
+  )
+  c1 = if ran is IoError: ran.message else: ran.stdout.textLossy().trim().replace("\n", " ")
+  wal <= fs.info(path + "-wal")
+  shm <= fs.info(path + "-shm")
+  // The engine's next read meets WAL mode again over removed files.
+  again = pair(mut db)
+  now db.close()
+  slept <= sl
+  chk <= proc.output(
+    sqlite3Path()
+    args: [
+      "-readonly"
+      path
+      "PRAGMA integrity_check; SELECT (SELECT n FROM c WHERE id=1) || ',' || (SELECT n FROM c WHERE id=2);"
+    ]
+    timeout_ms: 60000
+  )
+  c2 = if chk is IoError: chk.message else: chk.stdout.textLossy().trim().replace("\n", " ")
+  // Opened again, the engine reads sqlite3's commit and commits beside it.
+  r2 = registry.newRegistry()
+  z2 = sleep()
+  sl2 = task registry.sleepLoop(z2.req, z2.reply)
+  o2 <= openWriter(path, r2, z2)
+  let after = ""
+  if o2 is str:
+    now after = o2
+  else:
+    mut d2 = o2
+    now after = pair(mut d2) + "; " + engineCommits(mut d2, 1)
+    now d2.close()
+  slept2 <= sl2
+  chk2 <= proc.output(
+    sqlite3Path()
+    args: [
+      "-readonly"
+      path
+      "SELECT (SELECT n FROM c WHERE id=1) || ',' || (SELECT n FROM c WHERE id=2);"
+    ]
+    timeout_ms: 60000
+  )
+  c3 = if chk2 is IoError: chk2.message else: chk2.stdout.textLossy().trim()
+  await same(
+    counts
+    "left WAL: another process's last close removed the -wal and -shm; the engine's map is refused, then reopened it sees and is seen"
+    f'${first}; ${left}; ${c1}; ${if wal is FileInfo: "wal" else: "no wal"}, ${if shm is FileInfo: "shm" else: "no shm"}; ${again}; ${c2}; ${after}; ${c3}'
+    "3,3; truncate; wal; no wal, no shm; 14: unable to open database file; ok 4,4; 4,4; ; 5,5"
+  )
+
+// The engine opens a rollback-mode database read-write with shared_index
+// and `wal`; a sqlite3 then sets WAL mode, commits and closes last,
+// removing the -wal and -shm. The engine's next read enters WAL mode after
+// its open over removed files: SQLITE_CANTOPEN, not a busy code a caller
+// would retry forever. A fresh sqlite3 reads the commit.
+fn walAfterOpenCases[log, fs, proc, task, random, clock](
+  start: check.Counts
+  path: str
+) -> check.Counts:
+  let counts = start
+  made <= proc.output(
+    sqlite3Path()
+    args: [
+      path
+      "CREATE TABLE c(id INTEGER PRIMARY KEY, n INTEGER, pad BLOB); INSERT INTO c VALUES(1, 0, zeroblob(3000)); INSERT INTO c VALUES(2, 0, zeroblob(3000));"
+    ]
+    timeout_ms: 60000
+  )
+  if made is IoError: return await same(counts, "WAL after the open: setup", made.message, "made")
+  r = registry.newRegistry()
+  z = sleep()
+  sl = task registry.sleepLoop(z.req, z.reply)
+  opened <= openWriter(path, r, z)
+  if opened is str:
+    slept <= sl
+    return await same(counts, "WAL after the open: open", opened, "open")
+  mut db = opened
+  first = pair(mut db)
+  mode = rowsText(now db.query("PRAGMA journal_mode", []))
+  ran <= proc.output(
+    sqlite3Path()
+    args: [path, "PRAGMA journal_mode=WAL; " + commits(1)]
+    timeout_ms: 60000
+  )
+  c1 = if ran is IoError: ran.message else: ran.stdout.textLossy().trim().replace("\n", " ")
+  wal <= fs.info(path + "-wal")
+  again = pair(mut db)
+  again2 = pair(mut db)
+  now db.close()
+  slept <= sl
+  chk <= proc.output(
+    sqlite3Path()
+    args: [
+      "-readonly"
+      path
+      "PRAGMA integrity_check; SELECT (SELECT n FROM c WHERE id=1) || ',' || (SELECT n FROM c WHERE id=2);"
+    ]
+    timeout_ms: 60000
+  )
+  c2 = if chk is IoError: chk.message else: chk.stdout.textLossy().trim().replace("\n", " ")
+  await same(
+    counts
+    "WAL after the open: removed -wal and -shm give the engine SQLITE_CANTOPEN on every read, not busy; sqlite3 reads the commit"
+    f'${first}; ${mode}; ${c1}; ${if wal is FileInfo: "wal" else: "no wal"}; ${again}; ${again2}; ${c2}'
+    "0,0; truncate; wal; no wal; 14: unable to open database file; 14: unable to open database file; ok 1,1"
+  )

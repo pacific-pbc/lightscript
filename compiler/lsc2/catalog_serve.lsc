@@ -1,0 +1,2421 @@
+// `lsc catalog --serve <out dir> --data <package dir>`
+// (Catalog C1a, docs/c0-catalog.md, "Serve"): the one
+// LightScript module that serves a package's
+// operations with lib/catalog_server. It holds:
+//
+// 1. `ops()`: the `Op` list, from the doc comments, the annotations and
+//    the types;
+// 2. a decoder for each struct, enum and list that an input names, and an
+//    encoder for each that a result names;
+// 3. one `callX` per operation, which decodes `args`, calls the operation
+//    and encodes its result;
+// 4. `dispatch`, which picks the `callX` by the operation's path.
+//
+// It refuses an operation it cannot serve with a message: one in the root
+// module, an argument or result type outside the served set, `env` or
+// `stdio`, and `proc` without one fixed program and an explicit `env:`
+// list. Each function here follows the Rust lsc's one that it names, in
+// the same order of calls, since the order in which the generated module
+// first names a module picks that module's import binding.
+
+// Why a type or an operation is not served: the Rust lsc's `Err(String)`.
+error struct ServeWhy:
+  why: str
+
+// A type the generated code decodes or encodes (the Rust lsc's `Ty`): `base`
+// inside `wraps`, from the outside in, each `List` (`List<T>`) or `Opt`
+// (`T | null`). `base` is `int`, `string`, `bool`, `enum` or `struct`;
+// `name` is an enum's or a struct's linked name, `members` an enum's
+// members by linked name, and an `int` with a range has `ranged`. An enum
+// that gives its JSON tag with `@wire` has `tag`, the tag member's name,
+// and `values`, each member's tag value in the members' order (the Rust lsc's
+// `Tag`); any other has `tag` "".
+struct ServeTy:
+  wraps: List<str>
+  base: str
+  name: str
+  members: List<str>
+  ranged: bool
+  lo: int128
+  hi: int128
+  tag: str
+  values: List<str>
+
+fn serveTy(base: str, name: str, members: List<str>) -> ServeTy:
+  ServeTy(
+    wraps: []
+    base: base
+    name: name
+    members: members
+    ranged: false
+    lo: 0.to(int128, wrap)
+    hi: 0.to(int128, wrap)
+    tag: ""
+    values: []
+  )
+
+// An enum served with its tag `tag`, whose members have the tag values
+// `values` (the Rust lsc's `Ty::Enum` with `Some(Tag)`).
+fn serveTagged(name: str, members: List<str>, tag: str, values: List<str>) -> ServeTy:
+  ServeTy(
+    wraps: []
+    base: "enum"
+    name: name
+    members: members
+    ranged: false
+    lo: 0.to(int128, wrap)
+    hi: 0.to(int128, wrap)
+    tag: tag
+    values: values
+  )
+
+fn serveRanged(lo: int128, hi: int128) -> ServeTy:
+  ServeTy(
+    wraps: []
+    base: "int"
+    name: ""
+    members: []
+    ranged: true
+    lo: lo
+    hi: hi
+    tag: ""
+    values: []
+  )
+
+// `List<inner>` or `inner | null`, as `wrap` says.
+fn serveWrapped(wrap: str, inner: ServeTy) -> ServeTy:
+  mut wraps: List<str> = [wrap]
+  for w in inner.wraps:
+    now wraps.push(w)
+  ServeTy(
+    wraps: wraps
+    base: inner.base
+    name: inner.name
+    members: inner.members
+    ranged: inner.ranged
+    lo: inner.lo
+    hi: inner.hi
+    tag: inner.tag
+    values: inner.values
+  )
+
+// The type inside a `List` or an `Opt`.
+fn serveUnwrapped(ty: ServeTy) -> ServeTy:
+  ServeTy(
+    wraps: ty.wraps.slice(1, ty.wraps.length()) ?: []
+    base: ty.base
+    name: ty.name
+    members: ty.members
+    ranged: ty.ranged
+    lo: ty.lo
+    hi: ty.hi
+    tag: ty.tag
+    values: ty.values
+  )
+
+// The outer wrapper, or "" for a bare base.
+fn serveOuter(ty: ServeTy) -> str:
+  ty.wraps.get(0) ?: ""
+
+fn serveIsOpt(ty: ServeTy) -> bool:
+  serveOuter(ty) == "Opt"
+
+fn serveIsList(ty: ServeTy) -> bool:
+  serveOuter(ty) == "List"
+
+// A bare `base`, with no wrapper.
+fn serveIs(ty: ServeTy, base: str) -> bool:
+  ty.wraps.length() == 0 and ty.base == base
+
+fn serveIsRange(ty: ServeTy) -> bool:
+  serveIs(ty, "int") and ty.ranged
+
+// `Ty::inner`: the type inside one `T | null`, or the type itself.
+fn serveInner(ty: ServeTy) -> ServeTy:
+  if serveIsOpt(ty): serveUnwrapped(ty) else: ty
+
+// A bare enum served with its tag.
+fn serveIsTagged(ty: ServeTy) -> bool:
+  serveIs(ty, "enum") and ty.tag != ""
+
+// `Ty::scalar`. An enum served with its tag is an object.
+fn serveScalar(ty: ServeTy) -> bool:
+  outer = serveOuter(ty)
+  if outer == "Opt": return serveScalar(serveUnwrapped(ty))
+  if outer == "List": return false
+  if serveIsTagged(ty): return false
+  ty.base != "struct"
+
+// One argument of a call: a parameter, or a field of the one struct
+// parameter (the Rust lsc's `Slot`). `verbatim`: the encoder sends it with
+// `jqRaw`, not `jq`.
+struct ServeSlot:
+  name: str
+  ty: ServeTy
+  summary: str | null
+  when: str | null
+  hint: str | null
+  verbatim: bool
+
+// An operation, planned (the Rust lsc's `Plan`), with what `Operation` holds
+// that the module writes. `flatten`: the struct the slots build, when the
+// operation takes one struct. `paged`: a paged operation's page size's
+// maximum and default are `page_max` and `page_default`. `request`: the
+// `PageRequest` parameter of an operation that returns `Page<T>` and cuts
+// its own pages. `success`: the result's success type; `List<T>` for
+// `Page<T>`. `errors`: the error structs of the result, by linked name.
+// `proc` is "", "literal" (the one program `program`) or "host".
+struct ServePlan:
+  path: str
+  fid: int
+  effects: str
+  summary: str
+  when: str
+  why: str
+  how: str
+  idempotent: bool
+  cost: str
+  pagination: str
+  slots: List<ServeSlot>
+  flatten: str | null
+  paged: bool
+  page_max: int
+  page_default: int
+  request: str | null
+  success: ServeTy
+  errors: List<str>
+  proc: str
+  program: str
+
+// The text of one `Field` (the Rust lsc's `FieldText`).
+struct ServeField:
+  name: str
+  kind: str
+  schema: str
+  expected: str
+  summary: str
+  when: str
+  min: str
+  max: str
+  default_json: str
+  hint: str
+
+// Names the generated code binds itself; a module binding never takes one.
+fn serveReserved() -> List<str>:
+  [
+    "json"
+    "catalog_server"
+    "doc"
+    "call"
+    "server"
+    "data"
+    "program"
+    "problems"
+    "args"
+    "keys"
+    "items"
+    "key"
+    "item"
+    "i"
+    "checked"
+    "done"
+    "result"
+    "rows"
+    "row"
+    "filters"
+    "path"
+    "value"
+    "r"
+    "p"
+    "v"
+    "x"
+    "out"
+    "parts"
+    "dispatch"
+    "ops"
+    "node"
+    "catalog"
+    "expected"
+    "hint"
+    "args_object"
+    "Call"
+    "CallResult"
+    "Field"
+    "Invalid"
+    "Op"
+    "Problem"
+    "Server"
+    "checkArgs"
+    "decodeBool"
+    "decodeEnum"
+    "decodeInt"
+    "decodeString"
+    "errorMember"
+    "errorResult"
+    "jarr"
+    "jbool"
+    "jkv"
+    "jobj"
+    "jq"
+    "jqRaw"
+    "missingField"
+    "okResult"
+    "pageResult"
+    "PageRequest"
+    "cutResult"
+    "pointer"
+    "unknownField"
+    "wrongType"
+    "proc"
+  ]
+
+// The capabilities whose holder the caller waits on with `<=` (docs: `fs`
+// and `signals` must, M8 operations may).
+fn serveWaits(capabilities: List<str>) -> bool:
+  for c in capabilities:
+    if c == "fs" or c.startsWith("fs.") or c.startsWith("proc."): return true
+    if ["signals", "proc", "net", "listen", "gpu", "camera"].contains(c): return true
+  false
+
+// A lower-case hexadecimal number, as Rust's `{:x}` writes it.
+fn serveHex(n: int) -> str:
+  if n == 0: return "0"
+  let out = ""
+  let left = n
+  while left > 0:
+    now out = ("0123456789abcdef".slice(left % 16, (left % 16).add(1, saturate)) ?: "") + out
+    now left = left / 16
+  out
+
+// A LightScript string literal of exactly `s` (the Rust lsc's `lit`): another
+// control character, such as a DEL that JSON text may hold raw, U+2028
+// and U+2029 are `\u{..}` escapes, since source text refuses them raw.
+fn serveLit(s: str) -> str:
+  bytes = s.bytes()
+  mut out = Bytes.withCapacity(bytes.length().add(2, saturate))
+  now out.push(34)
+  let i = 0
+  while i < bytes.length():
+    c = byteAt(bytes, i)
+    next = if i.add(1, saturate) < bytes.length(): byteAt(bytes, i.add(1, saturate)) else: 0
+    if c == 34:
+      now out.append("\\\"".bytes())
+    elif c == 92:
+      now out.append("\\\\".bytes())
+    elif c == 36:
+      now out.append("\\$".bytes())
+    elif c == 10:
+      now out.append("\\n".bytes())
+    elif c == 9:
+      now out.append("\\t".bytes())
+    elif c == 13:
+      now out.append("\\r".bytes())
+    elif c < 32 or c == 127:
+      now out.append(f'\\u{${serveHex(c)}}'.bytes())
+    elif c == 194 and next >= 128 and next < 160:
+      // U+0080 to U+009F, the C1 controls, in UTF-8.
+      now out.append(f'\\u{${serveHex(next)}}'.bytes())
+      now i = i.add(1, saturate)
+    elif (
+      c == 226
+      and next == 128
+      and (byteAt(bytes, i.add(2, saturate)) == 168 or byteAt(bytes, i.add(2, saturate)) == 169)
+    ):
+      now out.append(
+        (if byteAt(bytes, i.add(2, saturate)) == 168: "\\u{2028}" else: "\\u{2029}").bytes()
+      )
+      now i = i.add(2, saturate)
+    else:
+      now out.push(c.to(uint8, wrap))
+    now i = i.add(1, saturate)
+  now out.push(34)
+  textOf(out)
+
+// `word` with its first character in upper case (the Rust lsc's `capitalized`).
+fn serveCapitalized(word: str) -> str:
+  let out = ""
+  let first = true
+  for c in word.chars():
+    now out = out + (if first: c.upper() else: c)
+    now first = false
+  out
+
+// `orders::Line` is `OrdersLine`; `fix_pairs` is `FixPairs`.
+fn serveMangle(name: str) -> str:
+  let out = ""
+  for part in name.replace("::", "_").replace(".", "_").split("_"):
+    now out = out + serveCapitalized(part)
+  out
+
+// `diagnostics.fix_pairs` is `callDiagnosticsFixPairs`.
+fn serveCallName(path: str) -> str:
+  "call" + serveMangle(path)
+
+fn serveKey(ty: ServeTy) -> str:
+  outer = serveOuter(ty)
+  if outer == "List": return "List" + serveKey(serveUnwrapped(ty))
+  if outer == "Opt": return "Opt" + serveKey(serveUnwrapped(ty))
+  if ty.base == "int": return "Int"
+  if ty.base == "string": return "String"
+  if ty.base == "bool": return "Bool"
+  serveMangle(ty.name)
+
+// The type as a reader writes it, such as `List<orders.Line>`. A range
+// does not change the generated names, so it is left out.
+fn serveTyText(ty: ServeTy) -> str:
+  outer = serveOuter(ty)
+  if outer == "List": return "List<" + serveTyText(serveUnwrapped(ty)) + ">"
+  if outer == "Opt": return serveTyText(serveUnwrapped(ty)) + " | null"
+  if ty.base == "int": return "int"
+  if ty.base == "string": return stringTypeName()
+  if ty.base == "bool": return "bool"
+  catalogPath(ty.name)
+
+fn serveMemberList(members: List<str>) -> str:
+  mut parts: List<str> = []
+  for m in members:
+    now parts.push("`" + baseTypeName(m) + "`")
+  joinTexts(parts, ", ")
+
+fn serveExpected(ty: ServeTy) -> str:
+  outer = serveOuter(ty)
+  if outer == "List": return "an array"
+  if outer == "Opt": return serveExpected(serveUnwrapped(ty)) + ", or null"
+  if ty.base == "int" and ty.ranged: return f'an integer from ${ty.lo} to ${ty.hi}'
+  if ty.base == "int": return "an integer"
+  if ty.base == "string": return "a string"
+  if ty.base == "bool": return "true or false"
+  if serveIsTagged(ty): return f'an object whose "${ty.tag}" is one of ${serveQuoted(ty.values)}'
+  if ty.base == "enum": return "one of " + serveMemberList(ty.members)
+  "an object"
+
+// Each of `values` in backticks, joined by ", ".
+fn serveQuoted(values: List<str>) -> str:
+  mut parts: List<str> = []
+  for v in values:
+    now parts.push("`" + v + "`")
+  joinTexts(parts, ", ")
+
+fn serveKindWord(ty: ServeTy) -> str:
+  outer = serveOuter(ty)
+  if outer == "List": return "list"
+  if outer == "Opt": return serveKindWord(serveUnwrapped(ty)) + "?"
+  if ty.base == "string": return "string"
+  if ty.base == "struct": return "object"
+  if serveIsTagged(ty): return "object"
+  ty.base
+
+fn serveDefaultHint(name: str, ty: ServeTy) -> str:
+  if serveIsOpt(ty): return f'Send ${serveExpected(serveUnwrapped(ty))}, or leave ${name} out.'
+  f'Send ${serveExpected(ty)}.'
+
+fn serveSlotHint(slot: ServeSlot) -> str:
+  slot.hint ?: serveDefaultHint(slot.name, slot.ty)
+
+// The `@hint("...")` text among `meta`, or null.
+fn serveHintOf(program: Program, meta: List<int>) -> str | null:
+  at = annotationIn(program, meta, "hint")
+  if at < 0: return null
+  first = catalogArgs(program, at).get(0) ?: return null
+  if first.kind == "string": return first.raw
+  null
+
+fn serveRequired(slots: List<ServeSlot>) -> List<ServeSlot>:
+  mut out: List<ServeSlot> = []
+  for slot in slots:
+    if not serveIsOpt(slot.ty): now out.push(slot)
+  out
+
+fn serveCapsText(caps: List<str>) -> str:
+  if caps.length() == 0: return ""
+  "[" + joinTexts(caps, ", ") + "]"
+
+// The module path of a linked name, joined by `/`: `a/b` for `a::b::f`,
+// or null for a root-module name.
+fn serveModuleOf(name: str) -> str | null:
+  parts = name.split("::")
+  if parts.length() < 2: return null
+  joinTexts(parts.slice(0, parts.length().sub(1, saturate)) ?: [], "/")
+
+// The lines after `if key == "x":` that decode the value and keep it, or
+// keep its problems (the Rust lsc's `decoded`).
+fn serveDecoded(indent: str, name: str, call: str, target: str) -> str:
+  (
+    f'${indent}  r_${name} = ${call}\n'
+    + f'${indent}  if r_${name} is Invalid:\n'
+    + f'${indent}    for p in r_${name}.problems:\n'
+    + f'${indent}      now problems.push(p)\n'
+    + f'${indent}  else:\n'
+    + f'${indent}    now ${target} = r_${name}\n'
+    + f'${indent}  continue\n'
+  )
+
+fn serveCursorExpected() -> str:
+  "a string from next_cursor, or null"
+
+fn serveCursorHint() -> str:
+  "Send next_cursor exactly as the previous page gave it, or leave cursor out."
+
+fn servePushFields(label: str, fields: List<ServeField>) -> str:
+  if fields.length() == 0: return f'      ${label}: []\n'
+  mut out: List<str> = [f'      ${label}: [\n']
+  for f in fields:
+    now out.push("        Field(\n")
+    now out.push(f'          name: ${serveLit(f.name)}\n')
+    now out.push(f'          kind: ${serveLit(f.kind)}\n')
+    now out.push(f'          schema: ${serveLit(f.schema)}\n')
+    now out.push(f'          expected: ${serveLit(f.expected)}\n')
+    now out.push(f'          summary: ${serveLit(f.summary)}\n')
+    now out.push(f'          when: ${serveLit(f.when)}\n')
+    now out.push(f'          min: ${f.min}\n')
+    now out.push(f'          max: ${f.max}\n')
+    now out.push(f'          default_json: ${serveLit(f.default_json)}\n')
+    now out.push(f'          hint: ${serveLit(f.hint)}\n')
+    now out.push("        )\n")
+  now out.push("      ]\n")
+  joinTexts(out, "")
+
+// The source text from `line` and `col` to the end of its line
+// (the Rust lsc's `source_at`).
+fn serveSourceAt(units: List<ModuleUnit>, line: int, col: int) -> str:
+  let found = -1
+  let first = 0
+  let i = 0
+  for each in units:
+    if each.first_line <= line and (found < 0 or each.first_line >= first):
+      now found = i
+      now first = each.first_line
+    now i = i.add(1, saturate)
+  part = units.get(found) ?: return ""
+  lines = part.text.split("\n")
+  text = lines.get(unitTextLine(part, line)) ?: ""
+  // `str::lines` drops a `\r` before each line break.
+  plain = if text.endsWith("\r"): text.slice(0, text.length().sub(1, saturate)) ?: text else: text
+  let out = ""
+  let at = 1
+  for c in plain.chars():
+    if at >= col: now out = out + c
+    now at = at.add(1, saturate)
+  out
+
+fn serveWordByte(c: int) -> bool:
+  (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c >= 128
+
+// Whether `text` starts with an argument label, such as `inherit:`.
+fn serveStartsWithLabel(text: str) -> bool:
+  bytes = text.bytes()
+  let end = 0
+  while end < bytes.length() and serveWordByte(byteAt(bytes, end)):
+    now end = end.add(1, saturate)
+  if end == 0: return false
+  first = byteAt(bytes, 0)
+  if first >= 48 and first <= 57: return false
+  rest = (text.slice(end, text.length()) ?: "").trimStart()
+  rest.startsWith(":") and not rest.startsWith("::")
+
+// A `proc.start` call, node `call`, passes an explicit `env:` list, and
+// `inherit:` and `terminal:` are absent or literally `false` (the Rust lsc's
+// `check_start`). A label left out is at its call's `(`.
+fn serveCheckStart(
+  program: Program
+  units: List<ModuleUnit>
+  call: int
+  op: str
+) -> null | Diagnostic:
+  n = program.nodes.get(call) ?: noNode()
+  operands = n.kids.slice(1, n.kids.length()) ?: []
+  let env_given = false
+  if operands.length() >= 3:
+    env_arg = program.nodes.get(operands.get(2) ?: -1) ?: noNode()
+    text = serveSourceAt(units, env_arg.line, env_arg.col)
+    now env_given = not text.startsWith("(") and not serveStartsWithLabel(text)
+  if not env_given:
+    return diagnostic(
+      n.line
+      n.col
+      f'operation `${op}` cannot be served: it calls `proc.start` with no `env:` list; give the child its environment explicitly, such as `env: []`'
+    )
+  if inherit := program.nodes.get(operands.get(4) ?: -1):
+    if not (inherit.kind == "bool" and inherit.value == 0):
+      return diagnostic(
+        inherit.line
+        inherit.col
+        f'operation `${op}` cannot be served: it calls `proc.start` with `inherit:` not `false`; a served operation gives the child only its `env:` list'
+      )
+  if terminal := program.nodes.get(operands.get(12) ?: -1):
+    if not (terminal.kind == "bool" and terminal.value == 0):
+      return diagnostic(
+        terminal.line
+        terminal.col
+        f'operation `${op}` cannot be served: it calls `proc.start` with `terminal:` not `false`; a served operation never hands a child the server\'s standard streams'
+      )
+  null
+
+// Whether node `n` is `proc.exec(...)`.
+fn serveIsProcExec(program: Program, n: Node) -> bool:
+  if n.kind != "method" or n.text != "exec": return false
+  receiver = program.nodes.get(n.kids.get(0) ?: -1) ?: noNode()
+  receiver.kind == "name" and receiver.text == "proc"
+
+// Whether node `n` is `proc.start(...)`.
+fn serveIsProcStart(program: Program, n: Node) -> bool:
+  if n.kind != "method" or n.text != "start": return false
+  receiver = program.nodes.get(n.kids.get(0) ?: -1) ?: noNode()
+  receiver.kind == "name" and receiver.text == "proc"
+
+// Every function and service method a program declares.
+fn serveCallables(program: Program) -> List<int>:
+  mut out: List<int> = []
+  for fid in program.functions:
+    now out.push(fid)
+  for sid in program.services:
+    s = program.nodes.get(sid) ?: continue
+    for kid in s.kids:
+      if (program.nodes.get(kid) ?: noNode()).kind == "fn": now out.push(kid)
+  out
+
+// The first problem in a function that operation `fid` can reach
+// (the Rust lsc's `reach`), for `check` "proc" (`check_proc`: each
+// `proc.start` passes an explicit `env:` list and no `inherit:`) or
+// "print" (`check_print`: no `print`, since standard output carries the
+// protocol, and `print` needs no capability). It follows each call, each
+// function used as a value, and each method call to every method of that
+// name, a service's too. It matches a call by the name `print`, which
+// finds every `print` only while `print` cannot be renamed, used as a
+// value or spread into.
+fn serveReach(
+  program: Program
+  units: List<ModuleUnit>
+  fid: int
+  check: str
+  op: str
+) -> null | Diagnostic:
+  callables = serveCallables(program)
+  mut seen: List<str> = [(program.nodes.get(fid) ?: noNode()).text]
+  let mut queue: List<int> = [fid]
+  while queue.length() > 0:
+    function = queue.get(queue.length().sub(1, saturate)) ?: -1
+    now queue = queue.slice(0, queue.length().sub(1, saturate)) ?: []
+    f = program.nodes.get(function) ?: continue
+    mut calls: List<str> = []
+    mut methods: List<str> = []
+    let problem: Diagnostic | null = null
+    // The body's nodes, each before its kids, in `serveVisitOrder`: the
+    // body is the last kid.
+    let mut stack: List<int> = [f.kids.get(f.kids.length().sub(1, saturate)) ?: -1]
+    while stack.length() > 0:
+      id = stack.get(stack.length().sub(1, saturate)) ?: -1
+      now stack = stack.slice(0, stack.length().sub(1, saturate)) ?: []
+      n = program.nodes.get(id) ?: continue
+      order = serveVisitOrder(program, n)
+      let k = order.length()
+      while k > 0:
+        now k = k.sub(1, saturate)
+        kid = order.get(k) ?: -1
+        if kid >= 0: now stack.push(kid)
+      if problem is null:
+        if check == "print" and n.kind == "call" and n.text == "print":
+          now problem = diagnostic(
+            n.line
+            n.col
+            f'operation `${op}` cannot be served: it calls `print` in `${baseTypeName(f.text)}`, which writes to standard output, the protocol\'s channel; write with `log.err`'
+          )
+        if check == "proc" and serveIsProcStart(program, n):
+          started = serveCheckStart(program, units, id, op)
+          if started is Diagnostic: now problem = started
+        // `proc.exec` would put another program on the server's own
+        // standard streams, the protocol's channel, in the server's place.
+        if check == "proc" and serveIsProcExec(program, n):
+          now problem = diagnostic(
+            n.line
+            n.col
+            f'operation `${op}` cannot be served: it calls `proc.exec`, which would run another program on the server\'s standard streams in its place'
+          )
+      if n.kind == "call" or n.kind == "name":
+        now calls.push(n.text)
+      elif n.kind == "method" and not serveIsProcStart(program, n):
+        now methods.push(n.text)
+      elif n.kind == "optional-method-call":
+        now methods.push(n.text)
+    if found := problem: return found
+    for g in callables:
+      name = (program.nodes.get(g) ?: noNode()).text
+      let hit = calls.contains(name)
+      if not hit and name.contains("."):
+        parts = name.split(".")
+        now hit = methods.contains(parts.get(parts.length().sub(1, saturate)) ?: "")
+      if hit and not seen.contains(name):
+        now seen.push(name)
+        now queue.push(g)
+  null
+
+// The kids of node `n` in the order `serveReach`
+// follows, as the first problem it meets is the one it
+// reports: a task's `stack:` before its call, which
+// lsc2 keeps second; and a `select`'s waits, every
+// arm's, before its bodies, then its `else:` block.
+// Every other kind keeps its kids in that order.
+fn serveVisitOrder(program: Program, n: Node) -> List<int>:
+  if n.kind == "task" and n.kids.length() == 2: return [n.kids.get(1) ?: -1, n.kids.get(0) ?: -1]
+  if n.kind != "select": return n.kids
+  mut waits: List<int> = []
+  mut bodies: List<int> = []
+  for k in n.kids:
+    arm = program.nodes.get(k) ?: continue
+    if arm.kind == "select-arm":
+      now waits.push(arm.kids.get(0) ?: -1)
+      now bodies.push(arm.kids.get(1) ?: -1)
+    else:
+      now bodies.push(k)
+  waits.concat(bodies)
+
+// The integer of `@op`'s argument `label`, or null.
+fn servePageArg(program: Program, at: int, label: str) -> int | null:
+  arg = labeledArg(program, at, label)
+  if arg.kind != "int": return null
+  parsed = int.parse(arg.raw)
+  if parsed is int: return parsed
+  null
+
+// The cost's argument, `@cost`'s or else `@op`'s,
+// when it is a number: its kind is "" for none.
+fn serveCostArg(program: Program, fid: int) -> CatalogArg:
+  meta = metaKids(program, fid)
+  cost = annotationIn(program, meta, "cost")
+  none = CatalogArg(labeled: false, label: "", kind: "", raw: "", items: [], line: 0, col: 0)
+  if cost >= 0:
+    for arg in catalogArgs(program, cost):
+      if not arg.labeled:
+        if arg.kind == "int" or arg.kind == "float": return arg
+        return none
+    return none
+  arg = labeledArg(program, annotationIn(program, meta, "op"), "cost")
+  if arg.kind == "int" or arg.kind == "float": return arg
+  none
+
+// Whether type node `ty` names `IdempotencyKey`.
+fn serveIsKey(program: Program, ty: int) -> bool:
+  baseTypeName((program.nodes.get(ty) ?: noNode()).text) == "IdempotencyKey"
+
+// The struct named `name`, or -1.
+fn serveStruct(program: Program, name: str) -> int:
+  for id in program.structs:
+    if (program.nodes.get(id) ?: noNode()).text == name: return id
+  -1
+
+// The alias named `name`, or -1.
+fn serveAlias(program: Program, name: str) -> int:
+  for id in program.aliases:
+    if (program.nodes.get(id) ?: noNode()).text == name: return id
+  -1
+
+// The JSON text, with a `null` member where `null`
+// holds, of a JSON Schema of `kind`: `{"type":...`,
+// then `keywords`, then `extra`, then `}`.
+fn serveSchemaText(kind: str, nullable: bool, keywords: str, extra: str) -> str:
+  head = if nullable: f'{"type":["${kind}","null"]' else: f'{"type":"${kind}"'
+  head + keywords + extra + "}"
+
+// The generator's state (the Rust lsc's `Gen`). `modules`: the root package's
+// module paths, each joined by `/`. `server_package`: the package key of
+// the root package's `catalog_server` dependency, whose `Page` and
+// `PageRequest` an operation may use; null where the package names no
+// such dependency, and an operation's `Page` and `PageRequest` are then
+// those of `lsc/catalog_server`, the package lsc carries
+// (`serveCarriedServer`). `json_import` and `server_import`: the module
+// paths the generated module imports json and catalog_server by. Both
+// follow `server_package`, since the decoders take the `json.Doc` that
+// catalog_server's `Call` holds: `json` and `catalog_server` where the
+// root package names a `catalog_server` dependency (a copy of the
+// package, as a path dependency), else `lsc/json` and
+// `lsc/catalog_server`. `bindings`: each import binding, by
+// its module path joined by `/` (`/` sorts below every name's
+// characters, so the keys sort as the Rust lsc's paths did). `names`: each
+// generated name (`callX`, `decodeX`, `encodeX`), by its suffix `X`, to
+// the source it came from.
+struct ServeGen:
+  program: Program
+  units: List<ModuleUnit>
+  modules: List<str>
+  server_package: str | null
+  json_import: str
+  server_import: str
+  bindings: Map<str, str>
+  lib: List<str>
+  uses_json: bool
+  decoders: Map<str, str>
+  encoders: Map<str, str>
+  names: Map<str, str>
+
+  fn nodeAt(self, id: int) -> Node:
+    self.program.nodes.get(id) ?: noNode()
+
+  fn putBinding(mut self, key: str, value: str):
+    mut m = self.bindings
+    now self.bindings = Map<str, str>()
+    now m[key] = value
+    now self.bindings = m
+
+  fn putDecoder(mut self, key: str, value: str):
+    mut m = self.decoders
+    now self.decoders = Map<str, str>()
+    now m[key] = value
+    now self.decoders = m
+
+  fn putEncoder(mut self, key: str, value: str):
+    mut m = self.encoders
+    now self.encoders = Map<str, str>()
+    now m[key] = value
+    now self.encoders = m
+
+  fn putName(mut self, key: str, value: str):
+    mut m = self.names
+    now self.names = Map<str, str>()
+    now m[key] = value
+    now self.names = m
+
+  // lib/catalog_server's `name`, which the module imports.
+  fn addLib(mut self, name: str):
+    if not self.lib.contains(name):
+      mut lib = self.lib
+      now self.lib = []
+      now lib.push(name)
+      now self.lib = lib
+
+  fn useLib(mut self, name: str) -> str:
+    now self.addLib(name)
+    name
+
+  fn taken(self, binding: str) -> bool:
+    if serveReserved().contains(binding): return true
+    for key in self.bindings.keys():
+      if (self.bindings.get(key) ?: "") == binding: return true
+    false
+
+  // The import binding of the module at `path`, joined by `/`.
+  fn binding(mut self, path: str) -> str:
+    if known := self.bindings.get(path): return known
+    parts = path.split("/")
+    last = parts.get(parts.length().sub(1, saturate)) ?: ""
+    let binding = last
+    if self.taken(last):
+      let alias = "m_" + joinTexts(parts, "_")
+      while self.taken(alias):
+        now alias = alias + "_"
+      now binding = alias
+    now self.putBinding(path, binding)
+    binding
+
+  // `orders::Line` as the generated code spells it: `orders.Line`.
+  fn codeName(mut self, linked: str) -> str:
+    parts = linked.split("::")
+    if parts.length() < 2: return linked
+    base = parts.get(parts.length().sub(1, saturate)) ?: ""
+    path = joinTexts(parts.slice(0, parts.length().sub(1, saturate)) ?: [], "/")
+    bound = now self.binding(path)
+    bound + "." + base
+
+  fn tyCode(mut self, ty: ServeTy) -> str:
+    outer = serveOuter(ty)
+    if outer == "List":
+      inner = now self.tyCode(serveUnwrapped(ty))
+      return "List<" + inner + ">"
+    if outer == "Opt":
+      inner = now self.tyCode(serveUnwrapped(ty))
+      return inner + " | null"
+    if ty.base == "int": return "int"
+    // The module this writes is committed, so it spells the type `str`,
+    // as a planned flag day will, and its comments `#`: the rewrite
+    // leaves it as this writes it.
+    if ty.base == "string":
+      return "str"
+    if ty.base == "bool": return "bool"
+    now self.codeName(ty.name)
+
+  // Type node `ty` is lib/catalog_server's struct `name`, such as `Page`.
+  fn serverType(self, ty: int, name: str) -> bool:
+    text = self.nodeAt(ty).text
+    if package := self.server_package: return text == package + "::" + name
+    text == serveCarriedServer() + "::" + name
+
+  // The name is declared in a module of the root package.
+  fn local(self, name: str) -> null | ServeWhy:
+    if module := serveModuleOf(name):
+      if self.modules.contains(module): return null
+    ServeWhy(why: f'`${catalogPath(name)}` is not declared in a module of this package')
+
+  fn members(self, ty: int, depth: int) -> List<str>:
+    if depth > 16: return []
+    t = self.nodeAt(ty)
+    if t.text == "|":
+      mut out: List<str> = []
+      for kid in t.kids:
+        now out.push(self.nodeAt(kid).text)
+      return out
+    alias = serveAlias(self.program, t.text)
+    if alias < 0: return []
+    self.members(typeKid(self.program, alias), depth.add(1, saturate))
+
+  // `T | null` among `members`, whose type text is `text`.
+  fn resolveUnion(self, members: List<int>, text: str, depth: int) -> ServeTy | ServeWhy:
+    mut rest: List<int> = []
+    for m in members:
+      if not nullType(self.nodeAt(m)): now rest.push(m)
+    if rest.length() == 1 and rest.length() < members.length():
+      inner = (self.resolve(rest.get(0) ?: -1, depth.add(1, saturate)))!
+      if serveIsOpt(inner): return ServeWhy(why: f'`${text}` is null twice')
+      return serveWrapped("Opt", inner)
+    ServeWhy(
+      why: f'`${text}` is a union; a served type is `T | null`, or an enum named with `type`'
+    )
+
+  fn resolve(self, ty: int, depth: int) -> ServeTy | ServeWhy:
+    text = catalogTypeText(self.program, ty)
+    if depth > 32: return ServeWhy(why: f'`${text}` nests too deep')
+    t = self.nodeAt(ty)
+    if t.text == "|": return self.resolveUnion(t.kids, text, depth)
+    range = bytesText(t.data)
+    if range != "" and t.text != "int": return ServeWhy(why: f'`${text}` is not served')
+    if t.text == "int" and t.kids.length() == 0:
+      if range == "": return serveTy("int", "", [])
+      bounds = (
+        typeRange(t.data)
+        ?: return ServeWhy(why: f'`${text}` has a bound that is not an integer')
+      )
+      (lo, hi) = bounds
+      low = boundI128(lo) ?: return ServeWhy(why: f'`${text}` has a bound that is not an integer')
+      high = boundI128(hi) ?: return ServeWhy(why: f'`${text}` has a bound that is not an integer')
+      return serveRanged(low, high)
+    if isStringName(t.text) and t.kids.length() == 0: return serveTy("string", "", [])
+    if t.text == "bool" and t.kids.length() == 0: return serveTy("bool", "", [])
+    if t.text == "List" and t.kids.length() == 1:
+      item = (self.resolve(t.kids.get(0) ?: -1, depth.add(1, saturate)))!
+      return serveWrapped("List", item)
+    name = t.text
+    alias = serveAlias(self.program, name)
+    if alias >= 0:
+      (self.local(name))!
+      if isEnum(self.program, ty, 0):
+        members = self.members(typeKid(self.program, alias), 0)
+        for member in members:
+          (self.local(member))!
+        // Catalog serves an enum as the name of its member, unless it
+        // gives a tag or a tag value with `@wire`: then as `json.encode`
+        // writes it, so that the two agree.
+        let valued = false
+        for member in members:
+          sid = serveStruct(self.program, member)
+          if sid < 0: continue
+          wire = annotationIn(self.program, metaKids(self.program, sid), "wire")
+          if wire < 0: continue
+          for arg in catalogArgs(self.program, wire):
+            if not arg.labeled: now valued = true
+        // Through each alias to the union, as `type Phase = Status`, whose
+        // own `@wire` counts too.
+        let tagged = false
+        let next = alias
+        let steps = 0
+        while next >= 0 and steps <= self.program.aliases.length():
+          if annotationIn(self.program, metaKids(self.program, next), "wire") >= 0:
+            now tagged = true
+          now next = serveAlias(self.program, self.nodeAt(typeKid(self.program, next)).text)
+          now steps = steps.add(1, saturate)
+        if not tagged and not valued: return serveTy("enum", name, members)
+        mut values: List<str> = []
+        for member in members:
+          sid = serveStruct(self.program, member)
+          // `json.decode` refuses each other member of such a member's
+          // object, which this decoder does not do yet.
+          if rejectsUnknown(self.program, sid):
+            return ServeWhy(
+              why: f'`${text}`\'s member `${catalogPath(member)}` says `@wire(unknown: reject)`, which Catalog does not serve for an enum yet'
+            )
+          value = wireValue(self.program, sid)
+          // Two members with one tag value would read as one, as
+          // `json.encode` refuses at its call.
+          let i = 0
+          for seen in values:
+            if seen == value:
+              first = members.get(i) ?: ""
+              return ServeWhy(
+                why: f'`${text}`\'s members `${catalogPath(first)}` and `${catalogPath(member)}` both have the tag value "${value}": give one its own with `@wire("...")` on its struct'
+              )
+            now i = i.add(1, saturate)
+          now values.push(value)
+        return serveTagged(name, members, unionTag(self.program, alias).tag, values)
+      return self.resolve(typeKid(self.program, alias), depth.add(1, saturate))
+    sid = serveStruct(self.program, name)
+    if sid >= 0:
+      (self.local(name))!
+      s = self.nodeAt(sid)
+      if (self.program.names.get(sid) ?: []).length() > 0 or t.kids.length() > 0:
+        return ServeWhy(why: f'`${text}` is a generic struct')
+      if s.value == 1:
+        return ServeWhy(why: f'`${text}` is an error struct, which goes only in a result')
+      fields = fieldDecls(self.program, sid)
+      if fields.length() == 0: return ServeWhy(why: f'`${text}` is a struct with no fields')
+      // The generated code names each member by its field, so a JSON name
+      // from `@wire` would be dropped silently.
+      wires = wireNames(self.program, sid)
+      let i = 0
+      for fd in fields:
+        if (wires.get(i) ?: "") != self.nodeAt(fd).text:
+          return ServeWhy(
+            why: f'`${text}` gives a field a JSON name with `@wire`, which Catalog does not serve yet'
+          )
+        now i = i.add(1, saturate)
+      return serveTy("struct", name, [])
+    ServeWhy(
+      why: f'`${text}` is not served; a served type is `int`, `str`, `bool`, `List<T>`, `T | null`, an enum or a struct of this package'
+    )
+
+  // The fields of a struct, resolved, with their doc and `@hint`.
+  fn structSlots(self, name: str) -> List<ServeSlot> | ServeWhy:
+    mut out: List<ServeSlot> = []
+    sid = serveStruct(self.program, name)
+    for fd in fieldDecls(self.program, sid):
+      field = self.nodeAt(fd)
+      ty = self.resolve(typeKid(self.program, fd), 0)
+      if ty is ServeWhy:
+        return ServeWhy(why: f'field `${field.text}` of `${catalogPath(name)}`: ${ty.why}')
+      meta = metaKids(self.program, fd)
+      doc = docIn(self.program, meta)
+      let summary: str | null = null
+      let when: str | null = null
+      if doc >= 0:
+        parts = docParts(self.program.names.get(doc) ?: [])
+        now summary = parts.summary
+        now when = parts.when
+      now out.push(
+        ServeSlot(
+          name: field.text
+          ty: ty
+          summary: summary
+          when: when
+          hint: serveHintOf(self.program, meta)
+          verbatim: annotationIn(self.program, meta, "verbatim") >= 0
+        )
+      )
+    out
+
+  // Decoders.
+
+  // Refuses an input type the decoders cannot check, and writes the
+  // decoders it needs.
+  fn input(mut self, ty: ServeTy) -> null | ServeWhy:
+    outer = serveOuter(ty)
+    if outer == "Opt":
+      inner = serveUnwrapped(ty)
+      if serveIsRange(inner):
+        return ServeWhy(why: "an integer range that may be null is not served as input")
+      return now self.input(inner)
+    if outer == "List":
+      inner = serveUnwrapped(ty)
+      if serveIsOpt(inner): return ServeWhy(why: "a list of `T | null` is not served as input")
+      if serveIsRange(inner):
+        return ServeWhy(why: "a list of integer ranges is not served as input")
+      checked = now self.input(inner)
+      checked!
+      return now self.listDecoder(ty, inner)
+    if ty.base == "enum": return now self.enumDecoder(ty)
+    if ty.base == "struct": return now self.structDecoder(ty.name)
+    null
+
+  // The call that decodes the JSON value `node` as `ty`. `path` and
+  // `catalog` are LightScript expressions.
+  fn decodeCall(
+    mut self
+    ty: ServeTy
+    node: str
+    path: str
+    catalog: str
+    expected: str
+    hint: str
+  ) -> str:
+    exp = serveLit(expected)
+    shown = serveLit(hint)
+    if serveIs(ty, "int"):
+      f = now self.useLib("decodeInt")
+      ranged = if ty.ranged: "true" else: "false"
+      zero = 0.to(int128, wrap)
+      lo = if ty.ranged: ty.lo else: zero
+      hi = if ty.ranged: ty.hi else: zero
+      return f'${f}(doc, ${node}, ${path}, ${catalog}, ${ranged}, ${lo}, ${hi}, ${exp}, ${shown})'
+    if serveIs(ty, "string"):
+      f = now self.useLib("decodeString")
+      return f'${f}(doc, ${node}, ${path}, ${catalog}, ${exp}, ${shown})'
+    if serveIs(ty, "bool"):
+      f = now self.useLib("decodeBool")
+      return f'${f}(doc, ${node}, ${path}, ${catalog}, ${exp}, ${shown})'
+    f'decode${serveKey(serveInner(ty))}(doc, ${node}, ${path}, ${catalog}, ${exp}, ${shown})'
+
+  fn decoderHead(mut self, ty: ServeTy) -> str:
+    now self.uses_json = true
+    now self.addLib("Invalid")
+    code = now self.tyCode(ty)
+    f'fn decode${serveKey(ty)}(doc: json.Doc, node: int, path: str, catalog: str, expected: str, hint: str) -> ${code} | Invalid:\n'
+
+  // Records that the generated name `name` comes from `source`, and
+  // refuses two sources with the same generated name, such as the
+  // operations `diag.fix_pairs` and `diag_fix.pairs`.
+  fn claim(mut self, name: str, source: str) -> null | ServeWhy:
+    if first := self.names.get(name):
+      if first != source:
+        return ServeWhy(
+          why: f'${first} and ${source} both become `${name}` in the generated module; rename one of them'
+        )
+      return null
+    now self.putName(name, source)
+    null
+
+  // `claim` for the decoder and encoder names of `ty`, `decodeX` and
+  // `encodeX`.
+  fn claimTy(mut self, ty: ServeTy) -> null | ServeWhy:
+    now self.claim("encode" + serveKey(ty), "type `" + serveTyText(ty) + "`")
+
+  // An enum's decoder: its member's name, or with a tag, an object whose
+  // tag member holds the member's tag value, as `json.decode` reads it;
+  // each other member is left alone, as `json.decode` leaves it.
+  fn enumDecoder(mut self, ty: ServeTy) -> null | ServeWhy:
+    claimed = now self.claimTy(ty)
+    claimed!
+    k = serveKey(ty)
+    if self.decoders.has(k): return null
+    head = now self.decoderHead(ty)
+    mut out: List<str> = [head]
+    f = now self.useLib("decodeEnum")
+    tag = serveLit(ty.tag)
+    at = serveLit("." + ty.tag)
+    one_of = serveLit("one of " + serveQuoted(ty.values))
+    let indent = "  "
+    if ty.tag == "":
+      mut names: List<str> = []
+      for m in ty.members:
+        now names.push(serveLit(baseTypeName(m)))
+      now out.push(
+        f'  r = ${f}(doc, node, path, catalog, [${joinTexts(names, ", ")}], expected, hint)\n'
+      )
+    else:
+      wrong = now self.useLib("wrongType")
+      now self.addLib("pointer")
+      mut values: List<str> = []
+      for v in ty.values:
+        now values.push(serveLit(v))
+      now out.push("  if doc.kind(node) != \"object\":\n")
+      now out.push(f'    return ${wrong}(doc, node, path, catalog, expected, hint)\n')
+      now out.push("  keys = doc.keys(node)\n")
+      now out.push("  items = doc.items(node)\n")
+      now out.push("  let i = 0\n")
+      now out.push("  while i < keys.length() and i < items.length():\n")
+      now out.push("    key = keys[i]\n")
+      now out.push("    item = items[i]\n")
+      now out.push("    now i = i.add(1, saturate)\n")
+      listed = joinTexts(values, ", ")
+      now out.push(f'    if key == ${tag}:\n')
+      now out.push(
+        f'      r = ${f}(doc, item, path + pointer(key), catalog + ${at}, [${listed}], ${one_of}, hint)\n'
+      )
+      now indent = "      "
+    now out.push(f'${indent}if r is Invalid: return r\n')
+    // Inside the loop the last member returns too.
+    last = if ty.tag != "": "return " else: ""
+    let i = 0
+    for member in ty.members:
+      code = now self.codeName(member)
+      if i.add(1, saturate) == ty.members.length():
+        now out.push(f'${indent}${last}${code}()\n')
+      else:
+        now out.push(f'${indent}if r == ${i}: return ${code}()\n')
+      now i = i.add(1, saturate)
+    if ty.tag != "":
+      missing = now self.useLib("missingField")
+      // The tag's name as a JSON Pointer token: `~1` for a `/` in it.
+      now out.push(
+        f'  Invalid(problems: [${missing}(path + pointer(${tag}), catalog + ${at}, ${one_of}, hint)])\n'
+      )
+    now self.putDecoder(k, joinTexts(out, ""))
+    null
+
+  fn listDecoder(mut self, ty: ServeTy, inner: ServeTy) -> null | ServeWhy:
+    claimed = now self.claimTy(ty)
+    claimed!
+    k = serveKey(ty)
+    if self.decoders.has(k): return null
+    head = now self.decoderHead(ty)
+    mut out: List<str> = [head]
+    f = now self.useLib("wrongType")
+    now out.push("  if doc.kind(node) != \"list\":\n")
+    now out.push(f'    return ${f}(doc, node, path, catalog, expected, hint)\n')
+    code = now self.tyCode(inner)
+    now self.addLib("Problem")
+    now out.push(f'  mut out: List<${code}> = []\n')
+    now out.push("  mut problems: List<Problem> = []\n")
+    now out.push("  let i = 0\n")
+    now out.push("  for item in doc.items(node):\n")
+    call = now self.decodeCall(
+      inner
+      "item"
+      "path + \"/\" + i.text()"
+      "catalog"
+      serveExpected(inner)
+      serveDefaultHint("", inner)
+    )
+    now out.push(f'    r = ${call}\n')
+    now out.push("    if r is Invalid:\n")
+    now out.push("      for p in r.problems:\n")
+    now out.push("        now problems.push(p)\n")
+    now out.push("    else:\n")
+    now out.push("      now out.push(r)\n")
+    now out.push("    now i = i.add(1, saturate)\n")
+    now out.push("  if problems.length() > 0: return Invalid(problems: problems)\n")
+    now out.push("  out\n")
+    now self.putDecoder(k, joinTexts(out, ""))
+    null
+
+  fn structDecoder(mut self, name: str) -> null | ServeWhy:
+    ty = serveTy("struct", name, [])
+    claimed = now self.claimTy(ty)
+    claimed!
+    k = serveKey(ty)
+    if self.decoders.has(k): return null
+    // A placeholder first, so a struct that holds itself ends.
+    now self.putDecoder(k, "")
+    slots = (self.structSlots(name))!
+    for slot in slots:
+      checked = now self.input(slot.ty)
+      if checked is ServeWhy:
+        return ServeWhy(why: f'field `${slot.name}` of `${catalogPath(name)}`: ${checked.why}')
+    head = now self.decoderHead(ty)
+    mut out: List<str> = [head]
+    f = now self.useLib("wrongType")
+    now out.push("  if doc.kind(node) != \"object\":\n")
+    now out.push(f'    return ${f}(doc, node, path, catalog, expected, hint)\n')
+    now self.addLib("Problem")
+    now out.push("  mut problems: List<Problem> = []\n")
+    declared = now self.declareSlots(slots, "  ")
+    now out.push(declared)
+    now out.push("  keys = doc.keys(node)\n")
+    now out.push("  items = doc.items(node)\n")
+    now out.push("  let i = 0\n")
+    now out.push("  while i < keys.length() and i < items.length():\n")
+    now out.push("    key = keys[i]\n")
+    now out.push("    item = items[i]\n")
+    now out.push("    now i = i.add(1, saturate)\n")
+    for slot in slots:
+      catalog = "catalog + " + serveLit("." + slot.name)
+      decoded_case = now self.slotCase("    ", slot, "path + pointer(key)", catalog)
+      now out.push(decoded_case)
+    mut names: List<str> = []
+    for slot in slots:
+      now names.push(serveLit(slot.name))
+    unknown = now self.useLib("unknownField")
+    now self.addLib("pointer")
+    now out.push(
+      f'    now problems.push(${unknown}(path + pointer(key), catalog, key, [${joinTexts(names, ", ")}], problems.length()))\n'
+    )
+    for slot in serveRequired(slots):
+      missing = now self.useLib("missingField")
+      now out.push(f'  if not h_${slot.name}:\n')
+      now out.push(
+        f'    now problems.push(${missing}(path + ${serveLit("/" + slot.name)}, catalog + ${serveLit("." + slot.name)}, ${serveLit(serveExpected(slot.ty))}, ${serveLit(serveSlotHint(slot))}))\n'
+      )
+    for slot in slots:
+      now out.push(f'  s_${slot.name} = v_${slot.name}\n')
+    mut cond: List<str> = ["problems.length() > 0"]
+    for slot in serveRequired(slots):
+      now cond.push(f's_${slot.name} is null')
+    now out.push(f'  if ${joinTexts(cond, " or ")}:\n')
+    now out.push("    return Invalid(problems: problems)\n")
+    for slot in slots:
+      if serveIsRange(slot.ty):
+        now out.push(
+          f'  if s_${slot.name} < ${slot.ty.lo} or s_${slot.name} > ${slot.ty.hi}: return Invalid(problems: problems)\n'
+        )
+    code = now self.codeName(name)
+    mut fields: List<str> = []
+    for slot in slots:
+      now fields.push(f'${slot.name}: s_${slot.name}')
+    now out.push(f'  ${code}(${joinTexts(fields, ", ")})\n')
+    now self.putDecoder(k, joinTexts(out, ""))
+    null
+
+  // `let v_x: T | null = null` for each slot, and `let h_x = false` for
+  // each required one: whether the key arrived, so a value that arrived
+  // but did not decode is not also reported missing.
+  fn declareSlots(mut self, slots: List<ServeSlot>, indent: str) -> str:
+    mut out: List<str> = []
+    for slot in slots:
+      code = now self.tyCode(serveInner(slot.ty))
+      now out.push(f'${indent}let v_${slot.name}: ${code} | null = null\n')
+    for slot in serveRequired(slots):
+      now out.push(f'${indent}let h_${slot.name} = false\n')
+    joinTexts(out, "")
+
+  // The `if key == "x":` case of a decoding loop.
+  fn slotCase(mut self, indent: str, slot: ServeSlot, path: str, catalog: str) -> str:
+    name = slot.name
+    let out = f'${indent}if key == ${serveLit(name)}:\n'
+    if serveIsOpt(slot.ty):
+      now out = out + f'${indent}  if doc.kind(item) == "null": continue\n'
+    else:
+      now out = out + f'${indent}  now h_${name} = true\n'
+    now self.addLib("pointer")
+    call = now self.decodeCall(
+      serveInner(slot.ty)
+      "item"
+      path
+      catalog
+      serveExpected(slot.ty)
+      serveSlotHint(slot)
+    )
+    out + serveDecoded(indent, name, call, f'v_${name}')
+
+  // Encoders.
+
+  // A LightScript expression: the JSON text of `e`, a value of `ty`.
+  fn encodeExpr(mut self, ty: ServeTy, e: str) -> str | ServeWhy:
+    outer = serveOuter(ty)
+    if outer == "List":
+      listed = now self.listEncoder(ty, serveUnwrapped(ty))
+      listed!
+      return f'encode${serveKey(ty)}(${e})'
+    if outer == "Opt":
+      optional = now self.optionalEncoder(ty, serveUnwrapped(ty))
+      optional!
+      return f'encode${serveKey(ty)}(${e})'
+    if ty.base == "int": return f'${e}.text()'
+    if ty.base == "string":
+      jq = now self.useLib("jq")
+      return f'${jq}(${e})'
+    if ty.base == "bool":
+      jbool = now self.useLib("jbool")
+      return f'${jbool}(${e})'
+    if ty.base == "enum":
+      enumerated = now self.enumEncoder(ty)
+      enumerated!
+      return f'encode${serveKey(ty)}(${e})'
+    structured = now self.structEncoder(ty.name)
+    structured!
+    jobj = now self.useLib("jobj")
+    f'${jobj}(encode${serveKey(ty)}(${e}))'
+
+  // An enum's encoder: its member's name, or with a tag, the object
+  // `json.encode` writes, as `{"type":"cash"}`.
+  fn enumEncoder(mut self, ty: ServeTy) -> null | ServeWhy:
+    claimed = now self.claimTy(ty)
+    claimed!
+    k = serveKey(ty)
+    if self.encoders.has(k): return null
+    code = now self.tyCode(ty)
+    mut out: List<str> = [f'fn encode${k}(v: ${code}) -> str:\n']
+    let i = 0
+    for member in ty.members:
+      encoded = if ty.tag != "":
+        "{" + jsonText(ty.tag) + ":" + jsonText(ty.values.get(i) ?: "") + "}"
+      else:
+        jsonText(baseTypeName(member))
+      text = serveLit(encoded)
+      if i.add(1, saturate) == ty.members.length():
+        now out.push(f'  ${text}\n')
+      else:
+        member_code = now self.codeName(member)
+        now out.push(f'  if v is ${member_code}: return ${text}\n')
+      now i = i.add(1, saturate)
+    now self.putEncoder(k, joinTexts(out, ""))
+    null
+
+  fn listEncoder(mut self, ty: ServeTy, inner: ServeTy) -> null | ServeWhy:
+    claimed = now self.claimTy(ty)
+    claimed!
+    k = serveKey(ty)
+    if self.encoders.has(k): return null
+    now self.putEncoder(k, "")
+    code = now self.tyCode(ty)
+    item = now self.encodeExpr(inner, "x")
+    if item is ServeWhy: return item
+    f = now self.useLib("jarr")
+    now self.putEncoder(
+      k,
+      (
+        f'fn encode${k}(v: ${code}) -> str:\n'
+        + "  mut items: List<str> = []\n"
+        + "  for x in v:\n"
+        + f'    now items.push(${item})\n'
+        + f'  ${f}(items)\n'
+      )
+    )
+    null
+
+  fn optionalEncoder(mut self, ty: ServeTy, inner: ServeTy) -> null | ServeWhy:
+    claimed = now self.claimTy(ty)
+    claimed!
+    k = serveKey(ty)
+    if self.encoders.has(k): return null
+    now self.putEncoder(k, "")
+    code = now self.tyCode(ty)
+    value = now self.encodeExpr(inner, "v")
+    if value is ServeWhy: return value
+    now self.putEncoder(
+      k
+      f'fn encode${k}(v: ${code}) -> str:\n  if v != null: return ${value}\n  "null"\n'
+    )
+    null
+
+  // A `@verbatim` field's value: `jqRaw` for a `String` (the catalog's
+  // check allows `@verbatim` only on `String` and `String | null`, and
+  // `plan` only in a `sensitive` operation's result).
+  fn encodeField(mut self, slot: ServeSlot, ty: ServeTy, e: str) -> str | ServeWhy:
+    if serveIs(ty, "string") and slot.verbatim:
+      raw = now self.useLib("jqRaw")
+      return f'${raw}(${e})'
+    now self.encodeExpr(ty, e)
+
+  // `encodeX(v) -> List<String>`: the members of a struct's JSON object,
+  // with a null optional field left out. Error structs use it too.
+  fn structEncoder(mut self, name: str) -> null | ServeWhy:
+    claimed = now self.claimTy(serveTy("struct", name, []))
+    claimed!
+    k = serveMangle(name)
+    if self.encoders.has(k): return null
+    now self.putEncoder(k, "")
+    slots = (self.structSlots(name))!
+    code = now self.codeName(name)
+    mut out: List<str> = [f'fn encode${k}(v: ${code}) -> List<str>:\n']
+    if slots.length() == 0:
+      now out.push("  []\n")
+    else:
+      jkv = now self.useLib("jkv")
+      now out.push("  mut parts: List<str> = []\n")
+      for slot in slots:
+        name_lit = serveLit(slot.name)
+        if serveIsOpt(slot.ty):
+          value = now self.encodeField(slot, serveUnwrapped(slot.ty), f'f_${slot.name}')
+          if value is ServeWhy: return value
+          now out.push(f'  f_${slot.name} = v.${slot.name}\n')
+          now out.push(f'  if f_${slot.name} != null:\n')
+          now out.push(f'    now parts.push(${jkv}(${name_lit}, ${value}))\n')
+        else:
+          value = now self.encodeField(slot, slot.ty, f'v.${slot.name}')
+          if value is ServeWhy: return value
+          now out.push(f'  now parts.push(${jkv}(${name_lit}, ${value}))\n')
+      now out.push("  parts\n")
+    now self.putEncoder(k, joinTexts(out, ""))
+    null
+
+  // The first `@verbatim` field that a value of `ty` reaches, as (struct,
+  // field), or null. `seen` holds the structs already looked in.
+  fn verbatimField(self, ty: ServeTy, mut seen: List<str>) -> (str, str) | null:
+    if serveIsList(ty) or serveIsOpt(ty): return self.verbatimField(serveUnwrapped(ty), mut seen)
+    if ty.base != "struct": return null
+    if seen.contains(ty.name): return null
+    now seen.push(ty.name)
+    sid = serveStruct(self.program, ty.name)
+    fields = fieldDecls(self.program, sid)
+    for fd in fields:
+      if annotationIn(self.program, metaKids(self.program, fd), "verbatim") >= 0:
+        return (ty.name, self.nodeAt(fd).text)
+    for fd in fields:
+      field_ty = self.resolve(typeKid(self.program, fd), 0)
+      if field_ty is ServeWhy: continue
+      inner = self.verbatimField(field_ty, mut seen)
+      if found := inner: return found
+    null
+
+  // Plans.
+
+  fn plan(mut self, op: CatalogOp) -> ServePlan | Diagnostic:
+    program = self.program
+    fid = op.fid
+    f = self.nodeAt(fid)
+    path = op.path
+    refuse = f'operation `${path}` cannot be served: '
+    module_path = serveModuleOf(f.text)
+    if module_path is null:
+      return diagnostic(
+        f.line
+        f.col,
+        (
+          refuse
+          + "it is in the root module; move it to a module, such as `orders/orders.lsc`, which the generated module can import"
+        )
+      )
+    if not self.modules.contains(module_path):
+      return diagnostic(f.line, f.col, refuse + "it is not in a module of this package")
+    if (program.names.get(fid) ?: []).length() > 0:
+      return diagnostic(f.line, f.col, refuse + "it has type parameters")
+    cost = serveCostArg(program, fid)
+    if cost.kind == "float":
+      return diagnostic(
+        f.line
+        f.col,
+        refuse + f'its cost ${cost.raw} is not a whole number of units'
+      )
+    at = opAnnotation(program, fid)
+    pagination_word = argWord(program, at, "pagination") ?: ""
+    pagination = if pagination_word == "cursor" or pagination_word == "page":
+      pagination_word
+    else:
+      "none"
+    if pagination == "page":
+      return diagnostic(
+        f.line
+        f.col,
+        refuse + "`pagination: page` is not served; use `pagination: cursor`"
+      )
+    proc_arg = labeledArg(program, at, "proc")
+    let proc_kind = ""
+    let proc_program = ""
+    if proc_arg.kind == "string":
+      now proc_kind = "literal"
+      now proc_program = proc_arg.raw
+    // `catalogCheck` already refused any other bare word.
+    if proc_arg.kind == "word" and proc_arg.raw == "host":
+      now proc_kind = "host"
+    capabilities = program.more.get(fid) ?: []
+    let holds_proc = false
+    for c in capabilities:
+      // `proc.read` reads the process table and `proc.inspect` other
+      // processes' arguments, folders and files; neither starts anything;
+      // nor does `proc.signal`, which signals a held process.
+      reads = c == "proc.read" or c == "proc.inspect" or c == "proc.signal"
+      if c == "proc" or (c.startsWith("proc.") and not reads): now holds_proc = true
+    if holds_proc and proc_kind == "":
+      return diagnostic(
+        f.line
+        f.col,
+        (
+          refuse
+          + "it holds `proc`; name the one program it runs with `@op(proc: \"/absolute/path\")`, and give `proc.start` an explicit `env:` list"
+        )
+      )
+    if not holds_proc and proc_kind != "":
+      return diagnostic(f.line, f.col, refuse + "it has `@op(proc:)` but does not hold `proc`")
+    if holds_proc:
+      started = serveReach(program, self.units, fid, "proc", path)
+      if started is Diagnostic: return started
+    for c in capabilities:
+      if c == "env" or c.startsWith("env."):
+        return diagnostic(
+          f.line
+          f.col,
+          (
+            refuse
+            + "it holds `env`; a served operation takes its settings as arguments, or from the host's `data`"
+          )
+        )
+      if c == "stdio" or c.startsWith("stdio."):
+        return diagnostic(f.line, f.col, refuse + "it holds `stdio`, which carries the protocol")
+      if c == "log" or c == "log.stdout":
+        return diagnostic(
+          f.line
+          f.col,
+          (
+            refuse
+            + f'it holds `${c}`, which writes to standard output, the protocol\'s channel; hold `log.stderr` instead'
+          )
+        )
+    printed = serveReach(program, self.units, fid, "print", path)
+    if printed is Diagnostic: return printed
+    // Pages.
+    page_max = servePageArg(program, at, "page_max")
+    page_default = servePageArg(program, at, "page_default")
+    let paged = false
+    let max = 0
+    let default = 0
+    if pagination == "cursor":
+      now paged = true
+      now max = page_max ?: 100
+      now default = page_default ?: (if max < 10: max else: 10)
+      if default > max:
+        return diagnostic(
+          f.line
+          f.col,
+          refuse + f'`page_default: ${default}` is more than `page_max: ${max}`'
+        )
+    elif page_max is int or page_default is int:
+      return diagnostic(
+        f.line
+        f.col,
+        refuse + "`page_max:` and `page_default:` go with `pagination: cursor`"
+      )
+    // Arguments.
+    params = paramsOf(program, fid)
+    let request: str | null = null
+    mut others: List<int> = []
+    let requests = 0
+    for pid in params:
+      p = self.nodeAt(pid)
+      ty = p.kids.get(0) ?: -1
+      t = self.nodeAt(ty)
+      if p.text == "data" and isStringName(t.text) and t.kids.length() == 0: continue
+      if self.serverType(ty, "PageRequest"):
+        now requests = requests.add(1, saturate)
+        if request is null: now request = p.text
+        continue
+      now others.push(pid)
+    if requests > 1:
+      return diagnostic(f.line, f.col, refuse + "it takes more than one `PageRequest`")
+    if request is str and not paged:
+      return diagnostic(
+        f.line
+        f.col,
+        refuse + "it takes a `PageRequest`, which goes with `pagination: cursor`"
+      )
+    let flatten: str | null = null
+    let mut slots: List<ServeSlot> = []
+    let one_struct = ""
+    if others.length() == 1:
+      only = self.resolve(self.nodeAt(others.get(0) ?: -1).kids.get(0) ?: -1, 0)
+      if only is ServeTy and serveIs(only, "struct"): now one_struct = only.name
+    if one_struct != "":
+      fields = self.structSlots(one_struct)
+      if fields is ServeWhy: return diagnostic(f.line, f.col, refuse + fields.why)
+      now slots = fields
+      now flatten = one_struct
+    else:
+      for pid in others:
+        p = self.nodeAt(pid)
+        ty = self.resolve(p.kids.get(0) ?: -1, 0)
+        if ty is ServeWhy:
+          return diagnostic(f.line, f.col, refuse + f'parameter `${p.text}`: ${ty.why}')
+        now slots.push(
+          ServeSlot(name: p.text, ty: ty, summary: null, when: null, hint: null, verbatim: false)
+        )
+    // `keySlot` finds a key in a struct only when that struct is the one
+    // argument; a key deeper down would be lost, so refuse it.
+    if flatten is null:
+      for pid in others:
+        p = self.nodeAt(pid)
+        sid = serveStruct(program, self.nodeAt(p.kids.get(0) ?: -1).text)
+        if sid < 0: continue
+        for fd in fieldDecls(program, sid):
+          if serveIsKey(program, typeKid(program, fd)):
+            return diagnostic(
+              f.line
+              f.col,
+              (
+                refuse
+                + f'its `IdempotencyKey` field `${self.nodeAt(fd).text}` is inside parameter `${p.text}`; make the key a parameter, or make that struct the one parameter'
+              )
+            )
+    for slot in slots:
+      checked = now self.input(slot.ty)
+      if checked is ServeWhy:
+        return diagnostic(f.line, f.col, refuse + f'argument `${slot.name}`: ${checked.why}')
+      if paged:
+        if slot.name == "page_size" or slot.name == "cursor":
+          return diagnostic(
+            f.line
+            f.col,
+            refuse + f'a paged operation names `${slot.name}` itself'
+          )
+        if not serveScalar(slot.ty):
+          return diagnostic(
+            f.line
+            f.col,
+            (
+              refuse
+              + f'argument `${slot.name}` of a paged operation is not a scalar, so a cursor cannot bind it'
+            )
+          )
+    // The result.
+    ret = returnTypeOf(program, fid)
+    if ret < 0: return diagnostic(f.line, f.col, refuse + "it has no return type")
+    r = self.nodeAt(ret)
+    members = if r.text == "|": r.kids else: [ret]
+    mut errors: List<str> = []
+    mut success_members: List<int> = []
+    for member in members:
+      sid = serveStruct(program, self.nodeAt(member).text)
+      if sid >= 0 and self.nodeAt(sid).value == 1:
+        name = self.nodeAt(sid).text
+        local = self.local(name)
+        if local is ServeWhy: return diagnostic(f.line, f.col, refuse + local.why)
+        encoded = now self.structEncoder(name)
+        if encoded is ServeWhy: return diagnostic(f.line, f.col, refuse + encoded.why)
+        now errors.push(name)
+      else:
+        now success_members.push(member)
+    if success_members.length() == 0:
+      return diagnostic(f.line, f.col, refuse + "its result has no success type")
+    let success_text = ""
+    if success_members.length() == 1:
+      now success_text = catalogTypeText(program, success_members.get(0) ?: -1)
+    else:
+      mut texts: List<str> = []
+      for member in success_members:
+        now texts.push(catalogTypeText(program, member))
+      now success_text = joinTexts(texts, " | ")
+    // `Page<T>` is served as its items, `List<T>`; the dispatch writes the
+    // cursor from its `after`.
+    single = if success_members.length() == 1: success_members.get(0) ?: -1 else: -1
+    cut = single >= 0 and self.serverType(single, "Page") and self.nodeAt(single).kids.length() == 1
+    let success = serveTy("int", "", [])
+    if cut:
+      row = self.resolve(self.nodeAt(single).kids.get(0) ?: -1, 0)
+      if row is ServeWhy: return diagnostic(f.line, f.col, refuse + f'its result: ${row.why}')
+      now success = serveWrapped("List", row)
+    elif single >= 0:
+      resolved = self.resolve(single, 0)
+      if resolved is ServeWhy:
+        return diagnostic(f.line, f.col, refuse + f'its result: ${resolved.why}')
+      now success = resolved
+    else:
+      resolved = self.resolveUnion(success_members, success_text, 0)
+      if resolved is ServeWhy:
+        return diagnostic(f.line, f.col, refuse + f'its result: ${resolved.why}')
+      now success = resolved
+    if cut and not paged:
+      return diagnostic(
+        f.line
+        f.col,
+        refuse + "it returns `Page<T>`, which goes with `pagination: cursor`"
+      )
+    if cut and request is null:
+      return diagnostic(
+        f.line
+        f.col,
+        (
+          refuse
+          + "it returns `Page<T>` and takes no `PageRequest`; take one, which holds where the page starts"
+        )
+      )
+    if not cut:
+      if name := request:
+        return diagnostic(
+          f.line
+          f.col,
+          (
+            refuse
+            + f'it takes `PageRequest` `${name}` and returns `${success_text}`; return `Page<T>`, whose `after` the next page starts from'
+          )
+        )
+    if paged:
+      if not serveIsList(success):
+        return diagnostic(
+          f.line
+          f.col,
+          refuse + f'a paged operation returns `List<T>` or `Page<T>`; it returns `${success_text}`'
+        )
+      encoded = now self.encodeExpr(serveUnwrapped(success), "row")
+      if encoded is ServeWhy: return diagnostic(f.line, f.col, refuse + encoded.why)
+    else:
+      encoded = now self.encodeExpr(success, "result")
+      if encoded is ServeWhy: return diagnostic(f.line, f.col, refuse + encoded.why)
+    // `@verbatim` only in a `sensitive` result: that result goes only
+    // through `call_sensitive`, which a host gates.
+    if op.effects != "sensitive":
+      mut seen: List<str> = []
+      reached = self.verbatimField(success, mut seen)
+      if found := reached:
+        (owner, field) = found
+        return diagnostic(
+          f.line
+          f.col,
+          (
+            refuse
+            + f'its result reaches field `${field}` of `${catalogPath(owner)}`, which is `@verbatim`; `@verbatim` goes only on a `sensitive` operation\'s result, and this operation is `${op.effects}`'
+          )
+        )
+    // Error members stay redacted: `catalogCheck` refuses `@verbatim` on
+    // an error struct's own fields, and this refuses one that reaches it
+    // through a field, whatever the operation's effects. An error member
+    // shares the struct encoders, so it would send the field with
+    // `jqRaw`.
+    for name in errors:
+      mut seen: List<str> = []
+      reached = self.verbatimField(serveTy("struct", name, []), mut seen)
+      if found := reached:
+        (owner, field) = found
+        return diagnostic(
+          f.line
+          f.col,
+          (
+            refuse
+            + f'its error `${catalogPath(name)}` reaches field `${field}` of `${catalogPath(owner)}`, which is `@verbatim`; error members stay redacted'
+          )
+        )
+    let summary = ""
+    let when = ""
+    let why = ""
+    let how = ""
+    doc = docIn(program, metaKids(program, fid))
+    if doc >= 0:
+      parts = docParts(program.names.get(doc) ?: [])
+      now summary = parts.summary ?: ""
+      now when = parts.when ?: ""
+      now why = parts.why ?: ""
+      now how = parts.how ?: ""
+    ServePlan(
+      path: path
+      fid: fid
+      effects: op.effects
+      summary: summary
+      when: when
+      why: why
+      how: how
+      idempotent: argTrue(program, at, "idempotent")
+      cost: if cost.kind == "int": cost.raw else: "1"
+      pagination: pagination
+      slots: slots
+      flatten: flatten
+      paged: paged
+      page_max: max
+      page_default: default
+      request: request
+      success: success
+      errors: errors
+      proc: proc_kind
+      program: proc_program
+    )
+
+  // Emission.
+
+  fn emit(mut self, plans: List<ServePlan>) -> str | ServeWhy:
+    for name in ["Call", "CallResult", "Op", "Server", "errorResult"]:
+      now self.addLib(name)
+    ops = now self.ops(plans)
+    mut calls: List<str> = []
+    for plan in plans:
+      call = now self.callFn(plan)
+      if call is ServeWhy: return call
+      now calls.push(call)
+    dispatch = self.dispatch(plans)
+    mut out: List<str> = [
+      "# Generated by `lsc catalog --serve` (docs/c0-catalog.md, \"Serve\"); do not edit.\n"
+    ]
+    if self.uses_json: now out.push(f'import ${self.json_import}\n')
+    now out.push(f'import ${self.server_import}.{\n')
+    for name in self.lib.sorted():
+      now out.push(f'  ${name}\n')
+    now out.push("}\n")
+    for path in self.bindings.keys().sorted():
+      binding = self.bindings.get(path) ?: ""
+      parts = path.split("/")
+      if (parts.get(parts.length().sub(1, saturate)) ?: "") == binding:
+        now out.push(f'import ${path}\n')
+      else:
+        now out.push(f'import ${path} as ${binding}\n')
+    now out.push("\n")
+    now out.push(ops)
+    for k in self.decoders.keys().sorted():
+      now out.push("\n")
+      now out.push(self.decoders.get(k) ?: "")
+    for k in self.encoders.keys().sorted():
+      now out.push("\n")
+      now out.push(self.encoders.get(k) ?: "")
+    for code in calls:
+      now out.push("\n")
+      now out.push(code)
+    now out.push("\n")
+    now out.push(dispatch)
+    joinTexts(out, "")
+
+  fn ops(mut self, plans: List<ServePlan>) -> str:
+    mut out: List<str> = [
+      "# The operations, for `buildCatalog` and `Server.ops`.\npub fn ops() -> List<Op>:\n  [\n"
+    ]
+    let any_fields = false
+    for plan in plans:
+      mut errors: List<str> = ["invalid_request"]
+      if plan.paged:
+        now errors.push("invalid_cursor")
+        now errors.push("cursor_mismatch")
+        now errors.push("cursor_expired")
+      for e in plan.errors:
+        now errors.push(baseTypeName(e))
+      input = self.inputFields(plan)
+      output = self.outputFields(plan)
+      if input.length() > 0 or output.length() > 0: now any_fields = true
+      now out.push("    Op(\n")
+      now out.push(f'      path: ${serveLit(plan.path)}\n')
+      now out.push(f'      summary: ${serveLit(plan.summary)}\n')
+      now out.push(f'      when: ${serveLit(plan.when)}\n')
+      now out.push(f'      why: ${serveLit(plan.why)}\n')
+      now out.push(f'      how: ${serveLit(plan.how)}\n')
+      now out.push(f'      effects: ${serveLit(plan.effects)}\n')
+      let idempotent = "false"
+      if plan.idempotent: now idempotent = "true"
+      now out.push(f'      idempotent: ${idempotent}\n')
+      now out.push(f'      idempotency_key: ${serveLit(self.keySlot(plan) ?: "")}\n')
+      now out.push(f'      cost: ${plan.cost}\n')
+      now out.push(f'      pagination: ${serveLit(plan.pagination)}\n')
+      now out.push(servePushFields("input", input))
+      now out.push(servePushFields("output", output))
+      mut quoted: List<str> = []
+      for e in errors:
+        now quoted.push(serveLit(e))
+      now out.push(f'      errors: [${joinTexts(quoted, ", ")}]\n')
+      now out.push("    )\n")
+    now out.push("  ]\n")
+    if any_fields: now self.addLib("Field")
+    joinTexts(out, "")
+
+  // The argument of type `IdempotencyKey`: a parameter, or a field of the
+  // one struct parameter (`takesIdempotencyKey` in catalog.lsc).
+  fn keySlot(self, plan: ServePlan) -> str | null:
+    if name := plan.flatten:
+      for fd in fieldDecls(self.program, serveStruct(self.program, name)):
+        if serveIsKey(self.program, typeKid(self.program, fd)): return self.nodeAt(fd).text
+      return null
+    for pid in paramsOf(self.program, plan.fid):
+      p = self.nodeAt(pid)
+      if serveIsKey(self.program, p.kids.get(0) ?: -1): return p.text
+    null
+
+  fn inputFields(self, plan: ServePlan) -> List<ServeField>:
+    mut out: List<ServeField> = []
+    mut path: List<str> = []
+    if name := plan.flatten: now path.push(name)
+    for slot in plan.slots:
+      ranged = serveIsRange(slot.ty)
+      optional = serveIsOpt(slot.ty)
+      now out.push(
+        ServeField(
+          name: slot.name
+          kind: serveKindWord(slot.ty)
+          schema: self.topSchema(slot.ty, path)
+          expected: serveExpected(slot.ty)
+          summary: slot.summary ?: f'The `${slot.name}` argument.'
+          when: slot.when ?: (if optional: "Leave it out for null." else: "Send it on every call.")
+          min: if ranged: f'${slot.ty.lo}' else: "0"
+          max: if ranged: f'${slot.ty.hi}' else: "0"
+          default_json: if optional: "null" else: ""
+          hint: serveSlotHint(slot)
+        )
+      )
+    if plan.paged:
+      max = plan.page_max
+      default = plan.page_default
+      now out.push(
+        ServeField(
+          name: "page_size"
+          kind: "int"
+          schema: serveSchemaText(
+            "integer"
+            false
+            f',"minimum":1,"maximum":${max}'
+            f',"default":${default}'
+          )
+          expected: f'an integer from 1 to ${max}'
+          summary: "How many items to return in this page."
+          when: f'Leave it out for ${default} items. Ask for more to page less often.'
+          min: "1"
+          max: f'${max}'
+          default_json: f'${default}'
+          hint: f'Send an integer from 1 to ${max}, or leave page_size out.'
+        )
+      )
+      now out.push(
+        ServeField(
+          name: "cursor"
+          kind: "string?"
+          schema: serveSchemaText("string", true, "", ",\"default\":null")
+          expected: serveCursorExpected()
+          summary: "The next_cursor of the previous page, to continue a list."
+          when: "Leave it out for the first page. Send the same other arguments with it."
+          min: "0"
+          max: "0"
+          default_json: "null"
+          hint: serveCursorHint()
+        )
+      )
+    out
+
+  fn outputField(self, name: str, schema: str, summary: str, when: str) -> ServeField:
+    ServeField(
+      name: name
+      kind: "output"
+      schema: schema
+      expected: ""
+      summary: summary
+      when: when
+      min: "0"
+      max: "0"
+      default_json: ""
+      hint: ""
+    )
+
+  fn outputFields(self, plan: ServePlan) -> List<ServeField>:
+    if plan.paged:
+      if not serveIsList(plan.success): return []
+      row = serveUnwrapped(plan.success)
+      let summary: str | null = null
+      if serveIs(row, "struct"):
+        doc = docIn(self.program, metaKids(self.program, serveStruct(self.program, row.name)))
+        if doc >= 0: now summary = docParts(self.program.names.get(doc) ?: []).summary
+      items = serveSchemaText(
+        "array"
+        false,
+        ",\"items\":" + self.schemaOf(row, [], false, "", true)
+        ""
+      )
+      return [
+        self.outputField("items", items, summary ?: "The page of rows.", "Read it from the result.")
+        self.outputField(
+          "next_cursor"
+          serveSchemaText("string", true, "", "")
+          "The cursor for the next page; null at the end, and only then."
+          "Read it from the result."
+        )
+      ]
+    if serveIs(plan.success, "struct"):
+      name = plan.success.name
+      slots = self.structSlots(name)
+      mut out: List<ServeField> = []
+      if slots is ServeWhy: return out
+      for slot in slots:
+        summary = slot.summary ?: f'The `${slot.name}` field.'
+        schema = self.schemaOf(serveInner(slot.ty), [name], false, "", true)
+        let when = "Read it from the result."
+        if slot.verbatim:
+          now when = "Read it from the result. It is sent as stored, with no redaction."
+        now out.push(self.outputField(slot.name, schema, summary, when))
+      return out
+    schema = if serveIsOpt(plan.success):
+      self.schemaOf(serveUnwrapped(plan.success), [], true, "", true)
+    else:
+      self.schemaOf(plan.success, [], false, "", true)
+    [self.outputField("result", schema, "The operation's result.", "Read it from the result.")]
+
+  // The JSON Schema of `ty`, with null where `null` holds, and `extra` before
+  // its closing brace (the Rust lsc's `schema_of`), where `path` holds the
+  // structs that enclose it. A struct that encloses itself, such as `Node`
+  // with `children: List<Node>`, is any object where it repeats. A `T | null`
+  // takes null, as the decoder takes it in a struct's field (`slotCase`) and
+  // the encoder writes it in a list; an argument's also has the default null
+  // (`topSchema`). In an `output` schema a struct's `T | null` field is
+  // `T`'s, as the encoder leaves the field out when it is null.
+  fn schemaOf(self, ty: ServeTy, path: List<str>, nullable: bool, extra: str, output: bool) -> str:
+    outer = serveOuter(ty)
+    if outer == "Opt": return self.schemaOf(serveUnwrapped(ty), path, true, extra, output)
+    if outer == "List":
+      items = self.schemaOf(serveUnwrapped(ty), path, false, "", output)
+      return serveSchemaText("array", nullable, ",\"items\":" + items, extra)
+    if ty.base == "int":
+      if ty.ranged:
+        return serveSchemaText(
+          "integer"
+          nullable
+          f',"minimum":${ty.lo},"maximum":${ty.hi}'
+          extra
+        )
+      return serveSchemaText("integer", nullable, "", extra)
+    if ty.base == "string": return serveSchemaText("string", nullable, "", extra)
+    if ty.base == "bool": return serveSchemaText("boolean", nullable, "", extra)
+    if ty.base == "enum" and ty.tag != "":
+      tag = jsonText(ty.tag)
+      mut quoted: List<str> = []
+      for v in ty.values:
+        now quoted.push(jsonText(v))
+      member = serveSchemaText("string", false, ",\"enum\":[" + joinTexts(quoted, ",") + "]", "")
+      return serveSchemaText(
+        "object"
+        nullable
+        f',"properties":{${tag}:${member}},"required":[${tag}]'
+        extra
+      )
+    if ty.base == "enum":
+      mut values: List<str> = []
+      for m in ty.members:
+        now values.push(jsonText(baseTypeName(m)))
+      // `enum` is checked apart from `type`: a schema that takes null
+      // lists it.
+      if nullable:
+        now values.push("null")
+      return serveSchemaText(
+        "string"
+        nullable,
+        ",\"enum\":[" + joinTexts(values, ",") + "]"
+        extra
+      )
+    if path.contains(ty.name): return serveSchemaText("object", nullable, "", extra)
+    mut inside = path
+    now inside.push(ty.name)
+    mut properties: List<str> = []
+    slots = self.structSlots(ty.name)
+    if slots is ServeWhy: return serveSchemaText("object", nullable, ",\"properties\":{}", extra)
+    for slot in slots:
+      field = if output: serveInner(slot.ty) else: slot.ty
+      now properties.push(
+        jsonText(slot.name) + ":" + self.schemaOf(field, inside, false, "", output)
+      )
+    serveSchemaText(
+      "object"
+      nullable,
+      ",\"properties\":{" + joinTexts(properties, ",") + "}"
+      extra
+    )
+
+  // An argument's schema: one that may be null has the default null.
+  // `path` holds the struct whose fields are the arguments, if any.
+  fn topSchema(self, ty: ServeTy, path: List<str>) -> str:
+    if serveIsOpt(ty):
+      return self.schemaOf(serveUnwrapped(ty), path, true, ",\"default\":null", false)
+    self.schemaOf(ty, path, false, "", false)
+
+  fn callFn(mut self, plan: ServePlan) -> str | ServeWhy:
+    program = self.program
+    f = self.nodeAt(plan.fid)
+    input = plan.path + ".input"
+    capabilities = program.more.get(plan.fid) ?: []
+    host_proc = plan.proc == "host"
+    params = if host_proc:
+      "server: Server, call: Call, data: str, program: str"
+    else:
+      "server: Server, call: Call, data: str"
+    mut out: List<str> = [
+      f'fn ${serveCallName(plan.path)}${serveCapsText(capabilities)}(${params}) -> CallResult:\n'
+    ]
+    now self.addLib("Problem")
+    if plan.slots.length() > 0 or plan.paged: now self.addLib("Invalid")
+    now out.push("  doc = call.doc\n")
+    if host_proc:
+      // The host fixes this operation's one program at start-up; a
+      // relative path is refused here, the same as a literal one is
+      // refused when the module is generated.
+      now out.push("  if not program.startsWith(\"/\"):\n")
+      now out.push(
+        "    return errorResult(call, \"InternalError\", \"the host named a relative proc program\")\n"
+      )
+    now out.push("  mut problems: List<Problem> = []\n")
+    declared = now self.declareSlots(plan.slots, "  ")
+    now out.push(declared)
+    if plan.paged:
+      now out.push(f'  let p_page_size = ${plan.page_default}\n')
+      now out.push("  let p_cursor: str | null = null\n")
+    required = serveRequired(plan.slots)
+    any_required = required.length() > 0
+    if any_required: now out.push("  let args_object = true\n")
+    now out.push("  args = call.args\n")
+    now out.push("  if args is int:\n")
+    now out.push("    if doc.kind(args) != \"object\":\n")
+    if any_required: now out.push("      now args_object = false\n")
+    now out.push(
+      f'      now problems.push(Problem(path: "/args", catalog: ${serveLit(input)}, code: "wrong_type", expected: "an object", got: doc.kind(args), hint: "Send args as a JSON object, or leave it out."))\n'
+    )
+    now out.push("    else:\n")
+    now out.push("      keys = doc.keys(args)\n")
+    now out.push("      items = doc.items(args)\n")
+    now out.push("      let i = 0\n")
+    now out.push("      while i < keys.length() and i < items.length():\n")
+    now out.push("        key = keys[i]\n")
+    now out.push("        item = items[i]\n")
+    now out.push("        now i = i.add(1, saturate)\n")
+    mut names: List<str> = []
+    for slot in plan.slots:
+      catalog = serveLit(input + "." + slot.name)
+      decoded_case = now self.slotCase("        ", slot, "\"/args\" + pointer(key)", catalog)
+      now out.push(decoded_case)
+      now names.push(serveLit(slot.name))
+    if plan.paged:
+      max = plan.page_max
+      page = ServeSlot(
+        name: "page_size"
+        ty: serveRanged(1.to(int128, wrap), max.to(int128, wrap))
+        summary: null
+        when: null
+        hint: f'Send an integer from 1 to ${max}, or leave page_size out.'
+        verbatim: false
+      )
+      now out.push("        if key == \"page_size\":\n")
+      size_call = now self.decodeCall(
+        page.ty
+        "item"
+        "\"/args/page_size\""
+        serveLit(input + ".page_size")
+        serveExpected(page.ty)
+        serveSlotHint(page)
+      )
+      now out.push(serveDecoded("        ", "page_size", size_call, "p_page_size"))
+      now out.push("        if key == \"cursor\":\n")
+      now out.push("          if doc.kind(item) == \"null\": continue\n")
+      cursor_call = now self.decodeCall(
+        serveTy("string", "", [])
+        "item"
+        "\"/args/cursor\""
+        serveLit(input + ".cursor")
+        serveCursorExpected()
+        serveCursorHint()
+      )
+      now out.push(serveDecoded("        ", "cursor", cursor_call, "p_cursor"))
+      now names.push(serveLit("page_size"))
+      now names.push(serveLit("cursor"))
+    unknown = now self.useLib("unknownField")
+    now self.addLib("pointer")
+    now out.push(
+      f'        now problems.push(${unknown}("/args" + pointer(key), ${serveLit(input)}, key, [${joinTexts(names, ", ")}], problems.length()))\n'
+    )
+    if any_required:
+      now out.push("  if args_object:\n")
+      for slot in required:
+        missing = now self.useLib("missingField")
+        now out.push(f'    if not h_${slot.name}:\n')
+        now out.push(
+          f'      now problems.push(${missing}(${serveLit("/args/" + slot.name)}, ${serveLit(input + "." + slot.name)}, ${serveLit(serveExpected(slot.ty))}, ${serveLit(serveSlotHint(slot))}))\n'
+        )
+    // The filters a cursor binds: the scalar arguments, in JCS form.
+    checker = now self.useLib("checkArgs")
+    if plan.paged:
+      mut by_name: List<str> = []
+      for slot in plan.slots:
+        now by_name.push(slot.name)
+      sorted_names = by_name.sorted()
+      if sorted_names.length() == 0:
+        now out.push("  filters = \"{}\"\n")
+      else:
+        mut pieces: List<str> = []
+        let i = 0
+        for name in sorted_names:
+          let ty = serveTy("int", "", [])
+          for slot in plan.slots:
+            if slot.name == name: now ty = slot.ty
+          inner = serveInner(ty)
+          let value = ""
+          if serveIs(inner, "string"):
+            now self.uses_json = true
+            now value = f'json.jcsString(f_${name})'
+          else:
+            encoded = now self.encodeExpr(inner, f'f_${name}')
+            if encoded is ServeWhy: return encoded
+            now value = encoded
+          now out.push(f'  let j_${name} = "null"\n')
+          now out.push(f'  f_${name} = v_${name}\n')
+          now out.push(f'  if f_${name} != null: now j_${name} = ${value}\n')
+          sep = if i == 0: "{" else: ","
+          now pieces.push(serveLit(sep + jsonText(name) + ":") + f' + j_${name}')
+          now i = i.add(1, saturate)
+        // A deliberate writer: the generated program's hand-json check
+        // (on by default) would refuse the line unallowed.
+        now out.push(
+          "  // allow: hand-json: the cursor's filters in JCS form, as checkArgs binds them\n"
+        )
+        now out.push(f'  filters = ${joinTexts(pieces, " + ")} + "}"\n')
+      now out.push(f'  checked = ${checker}(server, call, problems, p_cursor, filters)\n')
+    else:
+      now out.push(f'  checked = ${checker}(server, call, problems, null, "{}")\n')
+    now out.push("  done = checked.result\n")
+    now out.push("  if done is CallResult: return done\n")
+    for slot in plan.slots:
+      now out.push(f'  s_${slot.name} = v_${slot.name}\n')
+    mut unset: List<str> = []
+    for slot in required:
+      now unset.push(f's_${slot.name} is null')
+    if unset.length() > 0:
+      now out.push(f'  if ${joinTexts(unset, " or ")}:\n')
+      now out.push(
+        "    return errorResult(call, \"InternalError\", \"an argument was not decoded\")\n"
+      )
+    for slot in plan.slots:
+      if serveIsRange(slot.ty):
+        now out.push(
+          f'  if s_${slot.name} < ${slot.ty.lo} or s_${slot.name} > ${slot.ty.hi}: return errorResult(call, "InternalError", "an argument is out of range")\n'
+        )
+    // The call.
+    let flattened = ""
+    if name := plan.flatten:
+      mut fields: List<str> = []
+      for slot in plan.slots:
+        now fields.push(f'${slot.name}: s_${slot.name}')
+      built = now self.codeName(name)
+      now flattened = f'${built}(${joinTexts(fields, ", ")})'
+    mut call_args: List<str> = []
+    for pid in paramsOf(program, plan.fid):
+      p = self.nodeAt(pid)
+      t = self.nodeAt(p.kids.get(0) ?: -1)
+      if p.text == "data" and isStringName(t.text) and t.kids.length() == 0:
+        now call_args.push("data")
+      elif (plan.request ?: "") == p.text and plan.request is str:
+        request = now self.useLib("PageRequest")
+        now call_args.push(f'${request}(after: checked.position, size: p_page_size)')
+      elif plan.flatten is str:
+        now call_args.push(flattened)
+      else:
+        now call_args.push(f's_${p.text}')
+    callee = now self.codeName(f.text)
+    let narrowed = ""
+    if plan.proc != "":
+      value = if plan.proc == "literal": serveLit(plan.program) else: "program"
+      mut caps: List<str> = []
+      for c in capabilities:
+        now caps.push(if c == "proc": f'proc.only(${value})' else: c)
+      now narrowed = "[" + joinTexts(caps, ", ") + "]"
+    bind = if serveWaits(capabilities): "<=" else: "="
+    now out.push(f'  result ${bind} ${callee}${narrowed}(${joinTexts(call_args, ", ")})\n')
+    for err_name in plan.errors:
+      code = now self.codeName(err_name)
+      member = now self.useLib("errorMember")
+      now out.push(
+        f'  if result is ${code}: return ${member}(call, ${serveLit(baseTypeName(err_name))}, encode${serveMangle(err_name)}(result))\n'
+      )
+    if plan.paged:
+      row = serveUnwrapped(plan.success)
+      value = now self.encodeExpr(row, "row")
+      if value is ServeWhy: return value
+      now out.push("  mut rows: List<str> = []\n")
+      if plan.request is str:
+        cut = now self.useLib("cutResult")
+        now out.push("  for row in result.items:\n")
+        now out.push(f'    now rows.push(${value})\n')
+        now out.push(f'  ${cut}(server, call, rows, result.after, p_page_size, filters)\n')
+      else:
+        page = now self.useLib("pageResult")
+        now out.push("  for row in result:\n")
+        now out.push(f'    now rows.push(${value})\n')
+        now out.push(f'  ${page}(server, call, rows, checked.position, p_page_size, filters)\n')
+    else:
+      ok = now self.useLib("okResult")
+      let value = ""
+      if serveIs(plan.success, "struct"):
+        encoded = now self.encodeExpr(plan.success, "result")
+        if encoded is ServeWhy: return encoded
+        now value = encoded
+      else:
+        encoded = now self.encodeExpr(plan.success, "result")
+        if encoded is ServeWhy: return encoded
+        jobj = now self.useLib("jobj")
+        jkv = now self.useLib("jkv")
+        now value = f'${jobj}([${jkv}("result", ${encoded})])'
+      now out.push(f'  ${ok}(call, ${value})\n')
+    joinTexts(out, "")
+
+  fn dispatch(self, plans: List<ServePlan>) -> str:
+    mut caps: List<str> = []
+    let any_host = false
+    for plan in plans:
+      for c in plainCapabilities(self.program.more.get(plan.fid) ?: []):
+        if not caps.contains(c): now caps.push(c)
+      if plan.proc == "host": now any_host = true
+    // A `proc: host` operation needs the host's one program path; every
+    // other operation, literal `proc` included, does not.
+    params = if any_host:
+      "server: Server, call: Call, data: str, program: str"
+    else:
+      "server: Server, call: Call, data: str"
+    mut out: List<str> = [
+      "# Runs one call: decodes its args, calls the operation, encodes the result.\n"
+      f'pub fn dispatch${serveCapsText(caps)}(${params}) -> CallResult:\n'
+      "  path = call.op.path\n"
+    ]
+    let i = 0
+    for plan in plans:
+      name = serveCallName(plan.path)
+      path = serveLit(plan.path)
+      extra = if plan.proc == "host": ", program" else: ""
+      if serveWaits(self.program.more.get(plan.fid) ?: []):
+        now out.push(f'  if path == ${path}:\n')
+        now out.push(f'    r_${i} <= ${name}(server, call, data${extra})\n')
+        now out.push(f'    return r_${i}\n')
+      else:
+        now out.push(f'  if path == ${path}: return ${name}(server, call, data${extra})\n')
+      now i = i.add(1, saturate)
+    now out.push("  errorResult(call, \"UnknownOperation\", \"no operation is named \" + path)\n")
+    joinTexts(out, "")
+
+// The linked prefix of a type of `lsc/catalog_server`, the package lsc
+// carries, as `serverType` compares it.
+fn serveCarriedServer() -> str:
+  "lsc::catalog_server"
+
+// The generated module for operations `ops` of `program`, whose modules
+// `loaded` read (the Rust lsc's `generate`): the root package's modules
+// (package "", a non-empty path) are the ones whose operations and types
+// it serves. Its refusal, at the operation, or at line 1 for the module.
+fn serveModule(program: Program, loaded: Loaded | null, ops: List<CatalogOp>) -> str | Diagnostic:
+  let units: List<ModuleUnit> = []
+  if found := loaded: now units = found.units
+  mut modules: List<str> = []
+  let server_package: str | null = null
+  for unit in units:
+    if unit.package != "": continue
+    if unit.path.length() > 0:
+      now modules.push(joinTexts(unit.path, "/"))
+    else:
+      for dep in unit.deps:
+        (dep_name, dep_key) = dep
+        if dep_name == "catalog_server" and server_package is null: now server_package = dep_key
+  if ops.length() == 0: return diagnostic(1, 1, "the package has no `@op` function to serve")
+  mut g = ServeGen(
+    program: program
+    units: units
+    modules: modules
+    server_package: server_package
+    json_import: if server_package is null: "lsc/json" else: "json"
+    server_import: if server_package is null: "lsc/catalog_server" else: "catalog_server"
+    bindings: Map<str, str>()
+    lib: []
+    uses_json: false
+    decoders: Map<str, str>()
+    encoders: Map<str, str>()
+    names: Map<str, str>()
+  )
+  mut plans: List<ServePlan> = []
+  for op in ops:
+    f = program.nodes.get(op.fid) ?: noNode()
+    claimed = now g.claim(serveCallName(op.path), f'operation `${op.path}`')
+    if claimed is ServeWhy: return diagnostic(f.line, f.col, claimed.why)
+    plan = now g.plan(op)
+    if plan is Diagnostic: return plan
+    now plans.push(plan)
+  code = now g.emit(plans)
+  if code is ServeWhy: return diagnostic(1, 1, code.why)
+  code
+
+// The reason Rust's `std::io::Error` shows for `failure`, or null where
+// lsc2 cannot tell which it is, and stands aside (`catalogServe`). The
+// runtime gives one kind for several error numbers: "permission" for
+// EPERM and EACCES, and, from `fs.writeText`, "notFound" for ENOENT and
+// ENOTDIR (runtime/io.lsc, `kindCode`). lsc names the number, so at
+// those lsc2 stands aside. `fs.makeDirs` says "not a directory" only
+// for ENOTDIR, and "exists" and "isDir" are one number each.
+fn serveOsReason(failure: IoError) -> str | null:
+  let reason: str | null = null
+  if ioKindWord(failure) == "notDir": now reason = "Not a directory (os error 20)"
+  if ioKindWord(failure) == "exists": now reason = "File exists (os error 17)"
+  if ioKindWord(failure) == "isDir": now reason = "Is a directory (os error 21)"
+  reason
+
+// `lsc catalog --serve <out> --data <data>`: the
+// checks of `catalog --dump` on the package at `data`,
+// then the module, written to `<out>/dispatch.lsc`.
+fn catalogServe[args, env, fs.read, fs.write, log, task](
+  out: str
+  data: str
+) -> int in 0..255 | null | IoError:
+  checked <= catalogChecked(data)
+  if checked is int: return checked
+  found = checked.found
+  code = serveModule(found.program, found.loaded, checked.ops)
+  if code is Diagnostic:
+    if isAside(code):
+      _ <= log.out(f'${data}: stands aside: ${code.message}')
+      return standsAside()
+    let message = code.message
+    if linked := found.linked: now message = shownMessage(linked, message)
+    return await failed(
+      f'${shownAt(data, found.loaded, code.line, code.col)}: error: ${message}'
+      false
+    )
+  // Rust's `create_dir_all` makes nothing for an empty path, and the
+  // module goes to `dispatch.lsc` in the working directory.
+  if out != "":
+    made <= fs.makeDirs(out)
+    if made is IoError:
+      reason = (
+        serveOsReason(made)
+        ?: return await serveAside(out, f'cannot create it: ${made.message}')
+      )
+      return await failed(f'cannot create ${out}: ${reason}', false)
+  file = under(out, "dispatch.lsc")
+  written <= fs.writeText(file, code)
+  if written is IoError:
+    reason = (
+      serveOsReason(written)
+      ?: return await serveAside(file, f'cannot write it: ${written.message}')
+    )
+    return await failed(f'cannot write ${file}: ${reason}', false)
+  null
+
+fn serveAside[log](path: str, why: str) -> int in 0..255:
+  _ <= log.out(f'${path}: stands aside: ${why}')
+  standsAside()

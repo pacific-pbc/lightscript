@@ -1,0 +1,416 @@
+import json
+
+// lsc/store's records: keyed JSON records, each write a new version,
+// compare-and-swap by version.
+//
+// A store is a folder of its own. Key `k` is the file `<folder>/<k>.json`
+// holding an envelope, `{"fmt": 1, "version": <n>, "record": <the record>}`,
+// replaced whole by fs.writeAtomic (a new file, synced, renamed over it),
+// so a reader sees the old record or the new and never half of one.
+// Writes (create, swap, put, remove) take the store's lock (lock.lsc) on
+// `<folder>/.lock`, read the current version under it, then write; reads
+// take no lock.
+//
+// Keys: one or more `/`-separated segments, each 1 to 128 bytes of `a-z`,
+// `0-9`, `-` and `_`, at most 1024 bytes in all (the segment bound keeps
+// `<segment>.json` under a file name's 255-byte limit; the whole-key bound
+// keeps the path well under PATH_MAX, 4096, beside a store's folder; hit: a
+// StoreError naming the key). No `.` (so no key spells a store file's
+// suffix or `..`), no `@`, no empty segment, no leading or trailing `/`.
+// Anything else is a StoreError naming the key, before any file is touched,
+// so no key reaches outside the folder or another key's file.
+//
+// An envelope is any top-level JSON object with a `fmt` field. One whose
+// `fmt` is not an integer from 1 to what this code reads, or that lacks an
+// integer `version` or a `record`, is refused, naming the file. Only an
+// object with no `fmt` field is an unwrapped record (a tool's file before
+// its move), read as version 0, which the next write (a swap at 0, or a
+// put) wraps; a file that is not a JSON object is refused too, so nothing
+// is imported silently.
+
+// Records are JSON text: the caller encodes and decodes its own type at
+// the call site (`json.encode<State>(v)`, `json.decode<State>(got.text)`).
+// `json.decode<T>` refuses a type parameter, so typed records are
+// `Typed<T>` (typed.lsc): a Records plus a `json.Codec<T>`, with
+// this as its untyped layer.
+
+// The envelope's format this code writes and reads.
+pub fn recordsFmt() -> int:
+  1
+
+// A store of records in folder `dir`; makeStoreDir makes the folder.
+pub struct Records:
+  dir: str
+
+// One record, as JSON text, and its version.
+pub struct Got:
+  key: str
+  version: int
+  text: str
+
+// What a write made: the key and its new version.
+pub struct Wrote:
+  key: str
+  version: int
+
+// What a remove took away: the key and the version it held.
+pub struct Removed:
+  key: str
+  version: int
+
+// Nothing is at the key.
+pub error struct Missing:
+  key: str
+
+// A create found a record there, or a swap or remove found another
+// version: the version there now (0 for none, or a record not yet
+// wrapped).
+pub error struct Conflict:
+  key: str
+  version: int
+
+// The key is not one the store takes, a file is not a record of this
+// store, or the disk failed.
+pub error struct StoreError:
+  key: str
+  message: str
+
+// How long a write waits for another writer's lock, by default (each
+// write takes `wait_ms:`). A writer holds it for one read and one atomic
+// write; 30 s covers a slow disk. Hit: the write is a StoreError saying
+// the lock is busy and naming its holder, and nothing is written.
+pub fn writeWaitMs() -> int in 0..86_400_000:
+  30_000
+
+// Makes the store's folder `dir` if it is missing. A store is a value:
+// `s = Records(dir: dir)`.
+pub fn makeStoreDir[fs](dir: str) -> null | StoreError:
+  made <= fs.makeDirs(dir)
+  if made is IoError: return StoreError(key: "", message: f'make ${dir}: ${made.message}')
+  null
+
+// Whether `key` is one a store takes (rule 1 above).
+pub fn isKey(key: str) -> bool:
+  if key == "" or key.length() > 1024: return false
+  for part in key.split("/"):
+    if part == "" or part.length() > 128: return false
+    for c in part.bytes():
+      alnum = (c >= 0x61 and c <= 0x7a) or (c >= 0x30 and c <= 0x39)
+      if not (alnum or c == 0x2d or c == 0x5f): return false
+  true
+
+fn badKey(key: str) -> StoreError:
+  StoreError(
+    key: key
+    message: f'"${key}" is not a key: segments of 1 to 128 bytes of a-z, 0-9, - and _, separated by /, at most 1024 bytes in all'
+  )
+
+fn fileOf(s: Records, key: str) -> str:
+  s.dir + "/" + key + ".json"
+
+fn lockOf(s: Records) -> str:
+  s.dir + "/.lock"
+
+// The record at `key` and its version: Missing when none.
+pub fn get[fs.read](s: Records, key: str) -> Got | Missing | StoreError:
+  if not isKey(key): return badKey(key)
+  got <= read(s, key)
+  got
+
+fn read[fs.read](s: Records, key: str) -> Got | Missing | StoreError:
+  path = fileOf(s, key)
+  text <= fs.readTextStrict(path)
+  if text is NotFoundError: return Missing(key: key)
+  if text is IoError: return StoreError(key: key, message: f'read ${path}: ${text.message}')
+  doc = json.parse(text)
+  if doc is json.JsonError:
+    return StoreError(key: key, message: f'${path} is not JSON: ${doc.message}')
+  root = doc.root()
+  if doc.kind(root) != "object":
+    return StoreError(
+      key: key
+      message: f'${path} is not a JSON object, so neither an envelope nor a record to import: refused'
+    )
+  fmt_node = doc.get(root, "fmt")
+  if fmt_node == null:
+    // No `fmt`: an unwrapped record, version 0.
+    return Got(key: key, version: 0, text: text.trim())
+  fmt = doc.int(fmt_node)
+  if fmt is json.JsonError or fmt < 1:
+    return StoreError(
+      key: key
+      message: f'${path} has a `fmt` that is not an envelope format (an integer from 1): refused; a tool state with its own `fmt` is mapped by its move\'s import'
+    )
+  if fmt > recordsFmt():
+    return StoreError(
+      key: key
+      message: f'${path} has envelope fmt ${fmt}; this lsc/store reads ${recordsFmt()}: refused'
+    )
+  v_node = (
+    doc.get(root, "version")
+    ?: return StoreError(key: key, message: f'${path}: an envelope with no version: refused')
+  )
+  version = doc.int(v_node)
+  if version is json.JsonError or version < 0:
+    return StoreError(
+      key: key
+      message: f'${path}: an envelope whose version is not a count: refused'
+    )
+  r_node = (
+    doc.get(root, "record")
+    ?: return StoreError(key: key, message: f'${path}: an envelope with no record: refused')
+  )
+  Got(key: key, version: version, text: doc.text(r_node))
+
+// The keys whose whole text starts with `prefix`, in byte order, after
+// `after` ("" for the first page), at most `limit` (a page bound so one
+// call's list stays a bounded size; hit: the caller asks again with
+// `after:` set to the last key).
+pub fn list[fs.read](
+  s: Records
+  prefix: str = ""
+  after: str = ""
+  limit: int in 1..100_000 = 1000
+) -> List<str> | StoreError:
+  mut keys: List<str> = []
+  walked <= walk(s.dir, "", mut keys)
+  if walked is StoreError: return walked
+  mut out: List<str> = []
+  for k in keys.sorted():
+    if not k.startsWith(prefix): continue
+    if after != "" and k <= after: continue
+    now out.push(k)
+    if out.length() >= limit: break
+  out
+
+fn walk[fs.read](dir: str, under: str, mut keys: List<str>) -> null | StoreError:
+  listed <= fs.list(dir)
+  if listed is IoError: return StoreError(key: under, message: f'list ${dir}: ${listed.message}')
+  for name in listed:
+    if name.startsWith("."): continue
+    path = dir + "/" + name
+    info <= fs.info(path)
+    if info is IoError:
+      if info is NotFoundError: continue
+      return StoreError(key: under, message: f'stat ${path}: ${info.message}')
+    if info.kind == "dir":
+      if isKey(name):
+        sub = if under == "": name else: under + "/" + name
+        w <= walk(path, sub, mut keys)
+        if w is StoreError: return w
+      continue
+    if info.kind != "file" or not name.endsWith(".json"): continue
+    base = name.slice(0, name.length() - 5) ?: ""
+    if not isKey(base): continue
+    now keys.push(if under == "": base else: under + "/" + base)
+  null
+
+// Writes `record` at `key` only if nothing is there: Conflict with the
+// version there otherwise.
+pub fn create[fs, clock](
+  s: Records
+  key: str
+  record: str
+  writer: str = "records"
+  wait_ms: int in 0..86_400_000 = writeWaitMs()
+) -> Wrote | Conflict | StoreError:
+  if not isKey(key): return badKey(key)
+  held <= takeFor(s, key, writer, wait_ms)
+  if held is StoreError: return held
+  cur <= read(s, key)
+  let out: Wrote | Conflict | StoreError = StoreError(key: key, message: "unwritten")
+  if cur is Got:
+    now out = Conflict(key: key, version: cur.version)
+  elif cur is StoreError:
+    now out = cur
+  else:
+    w <= writeNext(s, key, record, cur)
+    now out = w
+  // The flock goes even if the holder record's removal fails; the next
+  // writer then reports that record as left, which is all it costs.
+  _ <= releaseLock(held)
+  out
+
+// Writes `record` at `key` only if its version is still `version` (0:
+// nothing there, or a record not yet wrapped): Conflict with the version
+// there otherwise.
+pub fn swap[fs, clock](
+  s: Records
+  key: str
+  version: int
+  record: str
+  writer: str = "records"
+  wait_ms: int in 0..86_400_000 = writeWaitMs()
+) -> Wrote | Conflict | StoreError:
+  if not isKey(key): return badKey(key)
+  held <= takeFor(s, key, writer, wait_ms)
+  if held is StoreError: return held
+  cur <= read(s, key)
+  let out: Wrote | Conflict | StoreError = StoreError(key: key, message: "unwritten")
+  if cur is StoreError:
+    now out = cur
+  else:
+    there = if cur is Got: cur.version else: 0
+    if there != version:
+      now out = Conflict(key: key, version: there)
+    else:
+      w <= writeNext(s, key, record, cur)
+      now out = w
+  // The flock goes even if the holder record's removal fails; the next
+  // writer then reports that record as left, which is all it costs.
+  _ <= releaseLock(held)
+  out
+
+// Writes `record` at `key` whatever is there.
+pub fn put[fs, clock](
+  s: Records
+  key: str
+  record: str
+  writer: str = "records"
+  wait_ms: int in 0..86_400_000 = writeWaitMs()
+) -> Wrote | StoreError:
+  if not isKey(key): return badKey(key)
+  held <= takeFor(s, key, writer, wait_ms)
+  if held is StoreError: return held
+  cur <= read(s, key)
+  let out: Wrote | StoreError = StoreError(key: key, message: "unwritten")
+  if cur is StoreError:
+    now out = cur
+  else:
+    w <= writeNext(s, key, record, cur)
+    now out = w
+  // The flock goes even if the holder record's removal fails; the next
+  // writer then reports that record as left, which is all it costs.
+  _ <= releaseLock(held)
+  out
+
+// Removes the record at `key` only if its version is still `version` (0: a
+// record not yet wrapped): Removed with that version; Conflict with the
+// version there otherwise; Missing when nothing is there. Under the
+// store's lock it first writes the version it removes to
+// `<folder>/.removed/<key>.v` (a dot path, so no key spells it and list
+// skips it; the suffix keeps a key's note apart from its children's
+// folder, as `.json` keeps records apart), then removes the file and syncs the folder, so a removal that
+// returned is on disk. The key's versions keep going up across it: the next
+// create, swap at 0 or put of that key writes the removed version plus 1
+// (writeNext), so a caller still holding a version from before the remove
+// gets a Conflict, never a match with a newer record.
+pub fn remove[fs, clock](
+  s: Records
+  key: str
+  version: int
+  writer: str = "records"
+  wait_ms: int in 0..86_400_000 = writeWaitMs()
+) -> Removed | Conflict | Missing | StoreError:
+  if not isKey(key): return badKey(key)
+  held <= takeFor(s, key, writer, wait_ms)
+  if held is StoreError: return held
+  cur <= read(s, key)
+  let out: Removed | Conflict | Missing | StoreError = StoreError(key: key, message: "unremoved")
+  if cur is Got:
+    (
+      if cur.version != version:
+        now out = Conflict(key: key, version: cur.version)
+      else:
+        path = fileOf(s, key)
+        tomb <= writeRemoved(s, key, version)
+        if tomb is StoreError:
+          now out = tomb
+        else:
+          gone <= fs.remove(path)
+          if gone is IoError:
+            now out = StoreError(key: key, message: f'remove ${path}: ${gone.message}')
+          else:
+            synced <= fs.syncDir(dirOfFile(path))
+            now out = (
+              if synced is IoError:
+                StoreError(
+                  key: key
+                  message: f'removed ${path}, but its folder was not synced: ${synced.message}'
+                )
+              else:
+                Removed(key: key, version: version)
+            )
+    )
+  else:
+    now out = cur
+  // The flock goes even if the holder record's removal fails; the next
+  // writer then reports that record as left, which is all it costs.
+  _ <= releaseLock(held)
+  out
+
+// Where a remove leaves the version it removed (remove).
+fn removedOf(s: Records, key: str) -> str:
+  s.dir + "/.removed/" + key + ".v"
+
+// The version the last remove of `key` took away, 0 for none.
+fn removedAt[fs.read](s: Records, key: str) -> int | StoreError:
+  path = removedOf(s, key)
+  text <= fs.readTextStrict(path)
+  if text is NotFoundError: return 0
+  if text is IoError: return StoreError(key: key, message: f'read ${path}: ${text.message}')
+  n = int.parse(text.trim())
+  if n is int and n >= 0: return n
+  StoreError(key: key, message: f'${path} does not hold a version: refused')
+
+fn writeRemoved[fs](s: Records, key: str, version: int) -> null | StoreError:
+  path = removedOf(s, key)
+  made <= fs.makeDirs(dirOfFile(path))
+  if made is IoError:
+    return StoreError(key: key, message: f'make the folder for ${path}: ${made.message}')
+  w <= fs.writeAtomic(path, version.text() + "\n", mode: 0o600)
+  if w is IoError: return StoreError(key: key, message: f'write ${path}: ${w.message}')
+  null
+
+// Writes `record` at `key` as the version after `cur`: the next of the
+// record there, or, with none, the next after the last removed version
+// (removedAt), whose note then goes. A note a crash left between the two
+// is lower than the record's version, so it misleads no one.
+fn writeNext[fs](s: Records, key: str, record: str, cur: Got | Missing) -> Wrote | StoreError:
+  if cur is Got: return await writeEnvelope(s, key, record, cur.version.add(1, saturate))
+  base <= removedAt(s, key)
+  if base is StoreError: return base
+  w <= writeEnvelope(s, key, record, base.add(1, saturate))
+  if w is Wrote and base > 0: _ <= fs.remove(removedOf(s, key))
+  w
+
+fn dirOfFile(path: str) -> str:
+  at = path.lastIndexOf("/") ?: return "."
+  path.slice(0, at) ?: "."
+
+fn takeFor[fs, clock](
+  s: Records
+  key: str
+  writer: str
+  wait_ms: int in 0..86_400_000
+) -> Held | StoreError:
+  got <= takeLock(lockOf(s), writer, timeout_ms: wait_ms)
+  if got:
+    | is Held: got
+    | is Busy:
+      StoreError(
+        key: key
+        message: f'${lockOf(s)} is held by ${holderWords(got.holder)}; nothing written'
+      )
+    | is IoError: StoreError(key: key, message: f'take ${lockOf(s)}: ${got.message}')
+
+fn writeEnvelope[fs](s: Records, key: str, record: str, version: int) -> Wrote | StoreError:
+  path = fileOf(s, key)
+  checked = json.parse(record)
+  if checked is json.JsonError:
+    return StoreError(
+      key: key
+      message: f'the record is not JSON: ${checked.message}; nothing written'
+    )
+  text = f'{"fmt":${recordsFmt()},"version":${version},"record":${record.trim()}}'
+
+  slash = key.lastIndexOf("/")
+  if slash is int:
+    made <= fs.makeDirs(s.dir + "/" + (key.slice(0, slash) ?: ""))
+    if made is IoError:
+      return StoreError(key: key, message: f'make the folder for ${path}: ${made.message}')
+  // Mode 0600, as the lock's own files and the tools' state files are:
+  // a record is the store's user's alone.
+  w <= fs.writeAtomic(path, text + "\n", mode: 0o600)
+  if w is IoError: return StoreError(key: key, message: f'write ${path}: ${w.message}')
+  Wrote(key: key, version: version)

@@ -1,0 +1,610 @@
+// The connection after RFC 8448's handshake: KeyUpdate both ways, the
+// records it drops, the alerts, the checks of each record, the split of
+// a long write, and the limit of records under one key.
+
+import tls
+import tls.{TlsError}
+
+// A record the server seals under the keys of `secret`, as record `seq`,
+// with the trace's suite, AES-128-GCM.
+fn appRecord(secret: Bytes, seq: int in 0..1000000, kind: int in 0..255, content: Bytes) -> Bytes:
+  keys = tls.trafficKeys(secret, 16)
+  if keys is tls.KeyScheduleError: return noBytes()
+  seal(keys.key, keys.iv, seq, kind, content)
+
+// The plaintext, its content type last, of a record the client sealed
+// under the keys of `secret` as record `seq`.
+fn clientOpened(secret: Bytes, seq: int in 0..1000000, record: Bytes) -> Bytes | TestFailure:
+  keys = tls.trafficKeys(secret, 16)
+  if keys is tls.KeyScheduleError: return TestFailure(message: keys.message)
+  openSealed(keys.key, keys.iv, seq, record)
+
+fn keyUpdate(request: int in 0..255) -> Bytes:
+  mut body = Bytes.withCapacity(1)
+  now body.push(request.to(uint8, wrap))
+  handshakeMessage(24, body)
+
+// `content` with its content type after it, as a record's plaintext.
+fn typed(content: Bytes, kind: int in 0..255) -> Bytes:
+  mut out = content
+  now out.push(kind.to(uint8, wrap))
+  out
+
+// The trace's session given `data` from the server.
+struct Drained:
+  rx: Receiving
+  result: null | TlsError | ServerAlert
+
+fn drained(limit: int in 2..16777216, data: Bytes) -> Drained | TestFailure:
+  s = traceSession(limit)!
+  mut rx = s.rx
+  result = drain(mut rx, data)
+  Drained(rx: rx, result: result)
+
+// Checks that the session took `data` with no error and read `want`.
+fn sessionReads[log](name: str, data: Bytes, want: Bytes) -> Receiving | TestFailure:
+  d = drained(maxRecordsPerKey(), data)!
+  result = d.result
+  if result is TlsError:
+    return TestFailure(message: name + ": " + alertName(result.alert) + ": " + result.message)
+  if result is ServerAlert: return TestFailure(message: name + ": " + result.message)
+  expect(d.rx.plain == want, name + ": the data read is " + d.rx.plain.hex())!
+  _ <= log.out(name + ": read " + want.length().text() + " bytes")
+  d.rx
+
+// Checks that the session given `data` fails with `alert`.
+fn sessionFails[log](name: str, data: Bytes, alert: int) -> null | TestFailure:
+  d = drained(maxRecordsPerKey(), data)!
+  result = d.result
+  if result is null: return TestFailure(message: name + ": the connection did not fail")
+  let got = 0
+  let message = ""
+  if result is TlsError:
+    now got = result.alert
+    now message = result.message
+  else:
+    now got = result.alert
+    now message = "(the server's own) " + result.message
+  expect(
+    got == alert,
+    (
+      name
+      + ": "
+      + alertName(got.min(255).max(0))
+      + ", not "
+      + alertName(alert.min(255).max(0))
+      + ": "
+      + message
+    )
+  )!
+  _ <= log.out(name + ": " + alertName(got.min(255).max(0)) + ": " + message)
+  null
+
+// A copy of `secret` in storage of its own: the client zeroes a key that a
+// KeyUpdate retires, and `Bytes.wipe` reaches every holder of its storage
+// (record.lsc, `wipeBytes`), so a case that keeps a key to seal or open
+// with after one keeps a copy.
+fn copied(secret: Bytes) -> Bytes:
+  secret.slice(0) ?: noBytes()
+
+fn sessionCases[log]() -> null | TestFailure:
+  first = traceSession(maxRecordsPerKey())!
+  server = copied(first.rx.read.secret)
+  client = copied(first.tx.write.secret)
+  next_server = tls.nextTrafficSecret(server)
+  data = "a line of the server's".bytes()
+
+  // A KeyUpdate: the server's next record is under its next key.
+  updated_rx <= sessionReads(
+    "a KeyUpdate, then data under the next key",
+    appRecord(server, 0, 22, keyUpdate(0)) + appRecord(next_server, 0, 23, data)
+    data
+  )!
+  expect(updated_rx.owe == 0, "a KeyUpdate that asks for none left the client owing one")!
+  // A KeyUpdate that asks for one back: the client owes a KeyUpdate that
+  // asks for none, and its next records go under its next key.
+  s = traceSession(maxRecordsPerKey())!
+  mut rx = s.rx
+  mut tx = s.tx
+  asked = drain(mut rx, appRecord(server, 0, 22, keyUpdate(1)))
+  if asked is TlsError: return TestFailure(message: asked.message)
+  if asked is ServerAlert: return TestFailure(message: asked.message)
+  expect(rx.owe == 1, "a KeyUpdate that asks for one left the client owing " + rx.owe.text())!
+  answer = sealKeyUpdate(mut tx, false)
+  if answer is TlsError: return TestFailure(message: answer.message)
+  opened = clientOpened(client, 0, answer)!
+  expect(opened.hex() == "180000010016", "the client's KeyUpdate holds " + opened.hex())!
+  sent = sealData(mut tx, data)
+  if sent is TlsError: return TestFailure(message: sent.message)
+  after = clientOpened(tls.nextTrafficSecret(client), 0, sent)!
+  expect(after == typed(data, 23), "the client's data after its KeyUpdate holds " + after.hex())!
+  _ <= log.out(
+    "a KeyUpdate that asks for one: the client's KeyUpdate asks for none, and its data goes under its next key"
+  )
+
+  // 32 KeyUpdates in a row are taken, and the 33rd is unexpected_message.
+  let keys = server
+  let after_32 = server
+  mut updates = Bytes.withCapacity(2000)
+  let k = 0
+  while k < 33:
+    now updates.append(appRecord(keys, 0, 22, keyUpdate(0)))
+    now keys = tls.nextTrafficSecret(keys)
+    if k == 31: now after_32 = keys
+    now k = k + 1
+  await sessionFails("33 KeyUpdates in a row", updates, 10)!
+  thirty_two = updates.slice(0, 32 * 27) ?: noBytes()
+  await sessionReads(
+    "32 KeyUpdates in a row, then data",
+    thirty_two + appRecord(after_32, 0, 23, data)
+    data
+  )!
+
+  // The KeyUpdate's checks.
+  await sessionFails(
+    "a KeyUpdate of 2 bytes"
+    appRecord(server, 0, 22, handshakeMessage(24, hexBytes("0000")))
+    50
+  )!
+  await sessionFails(
+    "a KeyUpdate with request_update 2"
+    appRecord(server, 0, 22, keyUpdate(2))
+    47
+  )!
+  await sessionFails(
+    "a KeyUpdate that does not end its record"
+    appRecord(server, 0, 22, keyUpdate(0) + hexBytes(traceNewSessionTicket()))
+    10
+  )!
+  await sessionFails(
+    "data under the old key after a KeyUpdate",
+    appRecord(server, 0, 22, keyUpdate(0)) + appRecord(server, 1, 23, data)
+    20
+  )!
+
+  // Other messages and records after the handshake.
+  await sessionReads(
+    "two NewSessionTickets in one record, then data",
+    (
+      appRecord(server, 0, 22, hexBytes(traceNewSessionTicket() + traceNewSessionTicket()))
+      + appRecord(server, 1, 23, data)
+    )
+    data
+  )!
+  await sessionFails(
+    "a CertificateRequest after the handshake"
+    appRecord(server, 0, 22, handshakeMessage(13, hexBytes("0000040000000d")))
+    10
+  )!
+  await sessionFails(
+    "a Finished after the handshake"
+    appRecord(server, 0, 22, handshakeMessage(20, filled(0, 32)))
+    10
+  )!
+  await sessionFails("a change_cipher_spec after the handshake", rawRecord(20, hexBytes("01")), 10)!
+  await sessionFails(
+    "application data without protection after the handshake"
+    rawRecord(23, data)
+    20
+  )!
+  await sessionFails(
+    "a handshake record without protection after the handshake"
+    rawRecord(22, hexBytes(traceNewSessionTicket()))
+    10
+  )!
+  await sessionFails(
+    "an alert without protection after the handshake"
+    rawRecord(21, hexBytes("0100"))
+    10
+  )!
+  await sessionFails("a record of content type 24", rawRecord(24, data), 10)!
+  await sessionFails(
+    "a handshake message of 65,537 bytes"
+    appRecord(server, 0, 22, hexBytes("04010001"))
+    47
+  )!
+  await sessionFails("an empty handshake record", appRecord(server, 0, 22, noBytes()), 10)!
+  await sessionFails("an empty alert record", appRecord(server, 0, 21, noBytes()), 10)!
+  await sessionFails(
+    "an alert record of 3 bytes"
+    appRecord(server, 0, 21, hexBytes("010000"))
+    50
+  )!
+  await sessionFails("an alert record of 1 byte", appRecord(server, 0, 21, hexBytes("01")), 50)!
+  ticket = hexBytes(traceNewSessionTicket())
+  await sessionFails(
+    "data inside a NewSessionTicket split across records",
+    (
+      appRecord(server, 0, 22, ticket.slice(0, 10) ?: noBytes())
+      + appRecord(server, 1, 23, data)
+      + appRecord(server, 2, 22, ticket.slice(10, ticket.length()) ?: noBytes())
+    )
+    10
+  )!
+  await sessionReads(
+    "a NewSessionTicket split across two records, then data",
+    (
+      appRecord(server, 0, 22, ticket.slice(0, 10) ?: noBytes())
+      + appRecord(server, 1, 22, ticket.slice(10, ticket.length()) ?: noBytes())
+      + appRecord(server, 2, 23, data)
+    )
+    data
+  )!
+
+  // Empty records: 32 in a row are taken, the 33rd is unexpected_message.
+  mut empties = Bytes.withCapacity(1000)
+  let e = 0
+  while e < 33:
+    now empties.append(appRecord(server, e, 23, noBytes()))
+    now e = e + 1
+  await sessionFails("33 empty records in a row", empties, 10)!
+  await sessionReads(
+    "32 empty records in a row, then data",
+    (empties.slice(0, 32 * 22) ?: noBytes()) + appRecord(server, 32, 23, data)
+    data
+  )!
+
+  // The record checks.
+  await sessionFails(
+    "a data record with a byte flipped"
+    flipped(appRecord(server, 0, 23, data), 9)
+    20
+  )!
+  await sessionFails("a data record sealed as record 1, not 0", appRecord(server, 1, 23, data), 20)!
+  await sessionFails("a sealed record of 16,641 bytes", hexBytes("1703034101"), 22)!
+  keys16 = tls.trafficKeys(server, 16)
+  if keys16 is tls.KeyScheduleError: return TestFailure(message: keys16.message)
+  await sessionFails(
+    "a record of 16,386 bytes of plaintext"
+    sealPadded(keys16.key, keys16.iv, 0, 23, data, paddingTo(data, 16386))
+    22
+  )!
+  await sessionReads(
+    "a record of 16,385 bytes of plaintext"
+    sealPadded(keys16.key, keys16.iv, 0, 23, data, paddingTo(data, 16385))
+    data
+  )!
+  await sessionFails(
+    "a record of padding only"
+    sealPadded(keys16.key, keys16.iv, 0, 0, noBytes(), 8)
+    10
+  )!
+
+  // Alerts.
+  await sessionFails("the alert internal_error", appRecord(server, 0, 21, hexBytes("0250")), 80)!
+  await sessionFails("an alert of 1 byte", appRecord(server, 0, 21, hexBytes("02")), 50)!
+  await sessionReads(
+    "user_canceled, then data",
+    appRecord(server, 0, 21, hexBytes("015a")) + appRecord(server, 1, 23, data)
+    data
+  )!
+  closed <= sessionReads(
+    "data, close_notify, then more data",
+    (
+      appRecord(server, 0, 23, data)
+      + appRecord(server, 1, 21, hexBytes("0100"))
+      + appRecord(server, 2, 23, data)
+    )
+    data
+  )!
+  expect(closed.ended, "close_notify did not end the data")!
+
+  // A long write: records of 16,384, 16,384 and 7,232 bytes.
+  t = traceSession(maxRecordsPerKey())!
+  mut long_tx = t.tx
+  long = filled(120, 40000)
+  records = sealData(mut long_tx, long)
+  if records is TlsError: return TestFailure(message: records.message)
+  pieces = splitRecords(records)
+  expect(pieces.length() == 3, "40,000 bytes went in " + pieces.length().text() + " records")!
+  let at = 0
+  let seq = 0
+  while seq < pieces.length() and seq < 3:
+    plain = clientOpened(client, seq, pieces.get(seq) ?: noBytes())!
+    end = at.add(16384, saturate).min(40000)
+    expect(
+      plain == typed(long.slice(at, end) ?: noBytes(), 23),
+      "record " + seq.text() + " of the long write"
+    )!
+    now at = end
+    now seq = seq + 1
+  _ <= log.out("40,000 bytes of data: records of 16,384, 16,384 and 7,232 bytes")
+  null
+
+// The limit of records under one key, at 4 in place of 2^24.
+fn limitCases[log]() -> null | TestFailure:
+  first = traceSession(4)!
+  server = copied(first.rx.read.secret)
+  client = copied(first.tx.write.secret)
+  data = "x".bytes()
+
+  // The client's side: three records, then a KeyUpdate as the key's
+  // fourth, then the next key.
+  mut tx = first.tx
+  mut all = Bytes.withCapacity(200)
+  let i = 0
+  while i < 4:
+    sent = sealData(mut tx, data)
+    if sent is TlsError: return TestFailure(message: sent.message)
+    now all.append(sent)
+    now i = i + 1
+  records = splitRecords(all)
+  expect(
+    records.length() == 5,
+    "4 writes under a limit of 4 gave " + records.length().text() + " records"
+  )!
+  let seq = 0
+  while seq < 3:
+    plain = clientOpened(client, seq, records.get(seq) ?: noBytes())!
+    expect(plain == typed(data, 23), "the client's record " + seq.text())!
+    now seq = seq + 1
+  update = clientOpened(client, 3, records.get(3) ?: noBytes())!
+  expect(
+    update.hex() == "180000010016",
+    "the client's fourth record under a key holds " + update.hex()
+  )!
+  next = clientOpened(tls.nextTrafficSecret(client), 0, records.get(4) ?: noBytes())!
+  expect(next == typed(data, 23), "the client's record after its KeyUpdate")!
+  _ <= log.out("the client's limit of 4: a KeyUpdate as the fourth record, then the next key")
+
+  // The server's side: after 4 records the client asks for a KeyUpdate,
+  // takes one more, and refuses the sixth.
+  mut four = Bytes.withCapacity(200)
+  let n = 0
+  while n < 6:
+    now four.append(appRecord(server, n, 23, data))
+    now n = n + 1
+  first_four = four.slice(0, 4 * 23) ?: noBytes()
+  d = drained(4, first_four)!
+  if d.result is TlsError: return TestFailure(message: "4 records under a limit of 4 failed")
+  expect(
+    d.rx.owe == 2 and d.rx.asked
+    "after 4 records under a limit of 4 the client does not ask for a KeyUpdate"
+  )!
+  _ <= log.out("the server's limit of 4: after 4 records the client asks for a KeyUpdate")
+  five = drained(4, four.slice(0, 5 * 23) ?: noBytes())!
+  expect(five.result is null, "a fifth record under a limit of 4 failed")!
+  six = drained(4, four)!
+  result = six.result
+  if result is null: return TestFailure(message: "a sixth record under a limit of 4 did not fail")
+  if result is ServerAlert: return TestFailure(message: result.message)
+  expect(result.alert == 10, "a sixth record under a limit of 4: " + alertName(result.alert))!
+  _ <= log.out(
+    (
+      "the server's sixth record under a limit of 4: "
+      + alertName(result.alert)
+      + ": "
+      + result.message
+    )
+  )
+  answered = drained(
+    4,
+    (
+      first_four
+      + appRecord(server, 4, 22, keyUpdate(0))
+      + appRecord(tls.nextTrafficSecret(server), 0, 23, data)
+    )
+  )!
+  expect(
+    answered.result is null and answered.rx.plain.length() == 5 and not answered.rx.asked
+    "the server's KeyUpdate after the client asked failed"
+  )!
+  _ <= log.out(
+    "the server's KeyUpdate after the client asked: taken, and its next key starts a new count"
+  )
+  null
+
+// A NewSessionTicket of the smallest form: a lifetime of 30 seconds, an
+// empty nonce, a ticket of `ticket` bytes and no extensions.
+fn smallTicket(ticket: int in 1..1000) -> Bytes:
+  handshakeMessage(
+    4,
+    hexBytes("0000001e" + "00000000" + "00") + len16(filled(170, ticket)) + hexBytes("0000")
+  )
+
+// `count` copies of `b`, one after another.
+fn repeated(b: Bytes, count: int in 0..10000) -> Bytes:
+  mut out = Bytes.withCapacity(b.length().mul(count, saturate))
+  let i = 0
+  while i < count:
+    now out.append(b)
+    now i = i + 1
+  out
+
+// `message` in `count` handshake records under the server's key, from
+// record `seq`: a byte in each but the last, which holds the rest.
+fn inRecords(secret: Bytes, seq: int in 0..1000, message: Bytes, count: int in 1..1000) -> Bytes:
+  mut out = Bytes.withCapacity(message.length().add(count * 22, saturate))
+  let i = 0
+  while i < count - 1:
+    now out.append(
+      appRecord(secret, seq.add(i, saturate).min(1000000), 22, message.slice(i, i + 1) ?: noBytes())
+    )
+    now i = i + 1
+  now out.append(
+    appRecord(
+      secret
+      seq.add(i, saturate).min(1000000)
+      22,
+      message.slice(i, message.length()) ?: noBytes()
+    )
+  )
+  out
+
+// The records and messages after the handshake that carry no application
+// data: 32 in a row at most, of every kind together, and the
+// NewSessionTicket's checks (docs/l8-tls.md, part 4, "Bounds").
+fn idleCases[log]() -> null | TestFailure:
+  first = traceSession(maxRecordsPerKey())!
+  server = copied(first.rx.read.secret)
+  data = "a line of the server's".bytes()
+  ticket = smallTicket(1)
+
+  // user_canceled alerts.
+  mut canceled = Bytes.withCapacity(2000)
+  let u = 0
+  while u < 33:
+    now canceled.append(appRecord(server, u, 21, hexBytes("015a")))
+    now u = u + 1
+  await sessionFails("33 user_canceled alerts in a row", canceled, 10)!
+  await sessionReads(
+    "32 user_canceled alerts in a row, then data",
+    (canceled.slice(0, 32 * 24) ?: noBytes()) + appRecord(server, 32, 23, data)
+    data
+  )!
+
+  // NewSessionTickets, all in one record.
+  await sessionFails(
+    "33 NewSessionTickets in one record"
+    appRecord(server, 0, 22, repeated(ticket, 33))
+    10
+  )!
+  await sessionReads(
+    "32 NewSessionTickets in one record, then data",
+    appRecord(server, 0, 22, repeated(ticket, 32)) + appRecord(server, 1, 23, data)
+    data
+  )!
+  // A count that data starts again.
+  await sessionReads(
+    "32 NewSessionTickets, data, then 32 more and data",
+    (
+      appRecord(server, 0, 22, repeated(ticket, 32))
+      + appRecord(server, 1, 23, data)
+      + appRecord(server, 2, 22, repeated(ticket, 32))
+      + appRecord(server, 3, 23, data)
+    ),
+    data + data
+  )!
+
+  // Every kind counts against the same 32.
+  let keys = server
+  mut mixed = Bytes.withCapacity(2000)
+  let k = 0
+  while k < 16:
+    now mixed.append(appRecord(keys, 0, 22, keyUpdate(0)))
+    now keys = tls.nextTrafficSecret(keys)
+    now k = k + 1
+  now mixed.append(appRecord(keys, 0, 22, repeated(ticket, 15)))
+  now mixed.append(appRecord(keys, 1, 21, hexBytes("015a")))
+  await sessionReads(
+    "16 KeyUpdates, 15 NewSessionTickets and a user_canceled, then data",
+    mixed + appRecord(keys, 2, 23, data)
+    data
+  )!
+  await sessionFails(
+    "16 KeyUpdates, 15 NewSessionTickets, a user_canceled and an empty record",
+    mixed + appRecord(keys, 2, 23, noBytes())
+    10
+  )!
+
+  // A message split across records: each record that ends no message
+  // counts, then the message.
+  long = smallTicket(100)
+  await sessionReads(
+    "a NewSessionTicket in 32 records, then data",
+    inRecords(server, 0, long, 32) + appRecord(server, 32, 23, data)
+    data
+  )!
+  await sessionFails("a NewSessionTicket in 33 records", inRecords(server, 0, long, 33), 10)!
+
+  // The NewSessionTicket's checks.
+  await sessionFails(
+    "an empty NewSessionTicket"
+    appRecord(server, 0, 22, hexBytes("04000000"))
+    50
+  )!
+  await sessionFails(
+    "4,096 empty NewSessionTickets in one record"
+    appRecord(server, 0, 22, repeated(hexBytes("04000000"), 4096))
+    50
+  )!
+  await sessionFails(
+    "a NewSessionTicket with an empty ticket"
+    appRecord(
+      server
+      0
+      22
+      handshakeMessage(4, hexBytes("0000001e00000000" + "00" + "0000" + "0000"))
+    )
+    50
+  )!
+  await sessionFails(
+    "a NewSessionTicket of 12 bytes"
+    appRecord(server, 0, 22, handshakeMessage(4, hexBytes("0000001e00000000" + "00" + "0001aa")))
+    50
+  )!
+  await sessionFails(
+    "a NewSessionTicket with a byte after its extensions"
+    appRecord(
+      server
+      0
+      22
+      handshakeMessage(4, hexBytes("0000001e00000000" + "00" + "0001aa" + "0000" + "00"))
+    )
+    50
+  )!
+  await sessionFails(
+    "a NewSessionTicket whose nonce runs past its end"
+    appRecord(
+      server
+      0
+      22
+      handshakeMessage(4, hexBytes("0000001e00000000" + "ff" + "0001aa" + "0000"))
+    )
+    50
+  )!
+  await sessionFails(
+    "a NewSessionTicket whose extension runs past its block"
+    appRecord(
+      server
+      0
+      22
+      handshakeMessage(4, hexBytes("0000001e00000000" + "00" + "0001aa" + "0004" + "002a0004"))
+    )
+    50
+  )!
+  await sessionFails(
+    "a NewSessionTicket with an early_data of 3 bytes"
+    appRecord(
+      server
+      0
+      22
+      handshakeMessage(
+        4
+        hexBytes("0000001e00000000" + "00" + "0001aa" + "0007" + "002a0003000004")
+      )
+    )
+    50
+  )!
+  await sessionFails(
+    "a NewSessionTicket with early_data twice"
+    appRecord(
+      server
+      0
+      22
+      handshakeMessage(
+        4
+        hexBytes(
+          "0000001e00000000" + "00" + "0001aa" + "0010" + "002a000400000400" + "002a000400000400"
+        )
+      )
+    )
+    47
+  )!
+  await sessionReads(
+    "a NewSessionTicket with an extension RFC 8446 does not name, then data",
+    (
+      appRecord(
+        server
+        0
+        22
+        handshakeMessage(
+          4
+          hexBytes("0000001e00000000" + "00" + "0001aa" + "0006" + "fafa00020102")
+        )
+      )
+      + appRecord(server, 1, 23, data)
+    )
+    data
+  )!
+  null

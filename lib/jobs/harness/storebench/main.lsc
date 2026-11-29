@@ -1,0 +1,183 @@
+import jobs
+
+// The log store's benchmark: jobs a second through
+// group commit, and a compaction and a replay at the 64 MiB limit, in a
+// temporary folder. Run it on a build host: `lsc run
+// lib/jobs/harness/storebench/ -- [jobs] [in-flight]`. Each job is its
+// four records (Enqueued, Leased, Started, Ended), one batch a job, with
+// `in-flight` batches handed in before their replies are awaited, as that
+// many concurrent calls would.
+
+fn kind() -> jobs.Kind:
+  jobs.Kind(name: "noop", timeout_ms: 60_000, max_attempts: 3)
+
+// Job `id`'s four records.
+fn recordsOf(id: int, now_ms: int) -> List<jobs.Change>:
+  job = jobs.Job(
+    id: id
+    kind: "noop"
+    queue: "default"
+    args: "{}"
+    state: .available
+    max_attempts: 3
+    timeout_ms: 60_000
+    created_ms: now_ms
+    due_ms: now_ms
+  )
+  hash = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+  [
+    jobs.Enqueued(job: job)
+    jobs.Leased(id: id, token_hash: hash, worker: "worker-1", at_ms: now_ms)
+    jobs.Started(id: id, at_ms: now_ms)
+    jobs.Ended(id: id, state: .completed, due_ms: now_ms, attempt: 1, at_ms: now_ms)
+  ]
+
+fn argInt[args](i: int, fallback: int) -> int:
+  a = args.list().get(i) ?: return fallback
+  v = int.parse(a) catch fallback
+  v
+
+struct Loaded:
+  compacted: int
+  rounds: int
+  worst: int
+
+// Hands the writer a compaction of `snap`, then rounds of `in_flight`
+// batches until its reply comes: how long it took, how many rounds went
+// on, and the slowest round's wait.
+fn underLoad[clock](
+  w: jobs.LogWriter
+  snap: List<jobs.Change>
+  first_id: int
+  in_flight: int
+) -> Loaded | IoError:
+  c0 = clock.monoMs()
+  creply <= w.compact(snap)
+  if creply is jobs.Full or creply is jobs.Stopped:
+    return OtherIoError(message: "the compaction was refused")
+  let worst = 0
+  let rounds = 0
+  let sid = first_id
+  while rounds < 100_000:
+    t0 = clock.monoMs()
+    mut waiting: List<Channel<jobs.Synced | IoError>> = []
+    let k = 0
+    while k < in_flight:
+      sr <= w.submit(recordsOf(sid, 1000))
+      if sr is jobs.Full or sr is jobs.Stopped: return OtherIoError(message: "a batch was refused")
+      now waiting.push(sr)
+      now sid = sid.add(1, saturate)
+      now k = k.add(1, saturate)
+    for ch in waiting:
+      got <= ch.receive()
+      if got is IoError: return got
+    now worst = worst.max(clock.monoMs().sub(t0, saturate))
+    now rounds = rounds.add(1, saturate)
+    if creply is Channel<jobs.Synced | IoError>:
+      cg <= creply.tryReceive()
+      if cg is jobs.Synced:
+        return Loaded(compacted: clock.monoMs().sub(c0, saturate), rounds: rounds, worst: worst)
+      if cg is IoError: return cg
+  OtherIoError(message: "the compaction never answered")
+
+struct Pumped:
+  log_bytes: int
+  batches_sum: int
+  syncs: int
+
+// Hands the writer `n` jobs' records, `in_flight` batches at a time, and
+// awaits each round's replies.
+fn pump(w: jobs.LogWriter, n: int, in_flight: int) -> Pumped | IoError:
+  let id = 1
+  let batches_sum = 0
+  let syncs = 0
+  let log_bytes = 0
+  while id <= n:
+    mut waiting: List<Channel<jobs.Synced | IoError>> = []
+    let k = 0
+    while k < in_flight and id <= n:
+      r <= w.submit(recordsOf(id, 1000))
+      if r is jobs.Full: return OtherIoError(message: "refused: " + r.message)
+      if r is jobs.Stopped: return OtherIoError(message: "refused: " + r.message)
+      now waiting.push(r)
+      now id = id.add(1, saturate)
+      now k = k.add(1, saturate)
+    for ch in waiting:
+      got <= ch.receive()
+      if got is jobs.Synced:
+        now log_bytes = got.log_bytes
+        now batches_sum = batches_sum.add(got.batches, saturate)
+        now syncs = syncs.add(1, saturate)
+      elif got is IoError:
+        return got
+  Pumped(log_bytes: log_bytes, batches_sum: batches_sum, syncs: syncs)
+
+fn main[log, fs, task, clock, args]() -> null | IoError | jobs.LogError:
+  n = argInt(0, 20_000).max(1).min(1_000_000)
+  in_flight = argInt(1, 64).max(1).min(10_000)
+  made <= fs.makeTempDir("jobs-storebench-")
+  root = made!
+  dir = root + "/run"
+  await fs.makeDirs(dir)!
+  // The store holds only what it is granted: its folder, as a server
+  // grants its state folder (docs/reference.md, lsc/jobs).
+  o <= jobs.openLog[fs.under(root)](dir, 1000, 0)
+  opened = o!
+  w = opened.writer
+  mut stopper = w
+  h = task w.run[fs.under(root), task, clock](opened.replayed.good_bytes)
+  start = clock.monoMs()
+  pumped <= pump(w, n, in_flight)
+  took = clock.monoMs().sub(start, saturate).max(1)
+  now stopper.stop()
+  ended <= h
+  ended!
+  p = pumped!
+  per_job = p.log_bytes / n
+  _ <= log.out(
+    f'group commit: ${n} jobs (4 records each), ${in_flight} in flight: ${took} ms, ${n.mul(1000, saturate) / took} jobs a second; ${p.log_bytes} bytes, ${per_job} bytes a job; ${p.batches_sum / p.syncs.max(1)} batches a sync on average'
+  )
+
+  // A state whose snapshot is about the 64 MiB limit: completed jobs, as
+  // pruning leaves a day of them.
+  jobs_for_limit = jobs.defaultLimitBytes() / 400
+  mut st = jobs.emptyState()
+  let j = 1
+  while j <= jobs_for_limit:
+    for c in recordsOf(j, 1000):
+      now st.apply(c, 0)
+    now j = j.add(1, saturate)
+  t1 = clock.monoMs()
+  snap = st.snapshot()
+  t2 = clock.monoMs()
+  cdir = root + "/compact"
+  await fs.makeDirs(cdir)!
+  path = cdir + "/" + jobs.logName()
+  size <= jobs.compactLog[fs.under(root)](path, cdir, snap, jobs.StoreFault())
+  t3 = clock.monoMs()
+  r <= jobs.replayLog[fs.under(root)](path, 2000, 0)
+  t4 = clock.monoMs()
+  replayed = r!
+  _ <= log.out(
+    f'compaction: ${jobs_for_limit} jobs, snapshot ${t2.sub(t1, saturate)} ms, compactLog ${t3.sub(t2, saturate)} ms for ${size!} bytes; replayLog ${t4.sub(t3, saturate)} ms for ${replayed.records} records'
+  )
+  // A compaction at the limit while batches go on: the longest a round
+  // of `in-flight` batches waits for its replies (a commit's wait) while
+  // the snapshot is written, against the compaction's own time.
+  sdir = root + "/stall"
+  await fs.makeDirs(sdir)!
+  so <= jobs.openLog[fs.under(root)](sdir, 1000, 0)
+  sopened = so!
+  sw = sopened.writer
+  mut sstopper = sw
+  sh = task sw.run[fs.under(root), task, clock](sopened.replayed.good_bytes)
+  loaded <= underLoad(sw, snap, jobs_for_limit.add(1, saturate), in_flight)
+  now sstopper.stop()
+  sended <= sh
+  sended!
+  l = loaded!
+  _ <= log.out(
+    f'compaction under load: ${jobs_for_limit} jobs, done in ${l.compacted} ms while ${l.rounds} rounds of ${in_flight} batches went on (${l.rounds.mul(in_flight, saturate).mul(1000, saturate) / l.compacted.max(1)} jobs a second); the slowest round waited ${l.worst} ms'
+  )
+  _ <= fs.removeTree(root)
+  null

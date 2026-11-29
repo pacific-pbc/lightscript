@@ -1,0 +1,1721 @@
+// lsc2's register allocator: for one function's ops, its blocks, which
+// values are live into each block, the def-use webs of each value, each
+// web's interval, spill weight and the calls it spans, and then the
+// register of each web, or its frame slot. Each target reads them
+// (target_x86_64.lsc's `x86Allocation`, target_arm64.lsc's
+// `arm64Allocation`).
+//
+// The steps, each in a fixed order so that two runs give the same webs:
+//
+// 1. The ops split into blocks: one starts at the `Enter`, at each `Place`
+//    and after each `Jump`, `Branch`, `Return` and `StackCheck`. A block's
+//    last op gives its successors: a `Jump`'s label, a `Branch`'s next
+//    block and label, none after a `Return` or a `StackCheck`, which goes
+//    to another function, else the next block. A block after a `Return`,
+//    a `StackCheck` or a `Jump` with no `Place` has no predecessor.
+// 2. Liveness, as sets of bits, a word for each 64 values: a value is
+//    live into each block that reads it before any write, and from there
+//    back into each predecessor that does not write it. The blocks go from
+//    last to first until a pass changes nothing; as lowering lays each
+//    loop out in order, from its top down to the jump back, the passes
+//    are about the depth of the deepest nest of loops, plus two.
+// 3. Webs: lowering gives a statement's
+//    temporaries back at its end (compiler/lsc2/lower.lsc, `release`), so
+//    one value number is written and read in almost every statement. Each
+//    write is a node of a union-find, and so is each value live into each
+//    block, but for a block whose only predecessor is the block before it,
+//    which keeps the nodes that block ends with. A read joins the node that
+//    reaches it, and each edge into a block with nodes of its own joins a
+//    value's node at the end of the block to its node at the start of the
+//    next. Each set is one web: the writes and reads of a value that must
+//    share one place. Webs are numbered in the order their first read or
+//    write comes.
+// 4. Op k of the function (its `Enter` is op 0) reads at position 2k and
+//    writes at 2k + 1. A web's interval runs from its first position, or
+//    the start of a block it is live into, to its last, or the end of a
+//    block it is live out of, with no holes; so a web live around a loop's
+//    back edge covers the whole loop. A value read before any write (a
+//    stale read of its slot, as on a path that never set it) is live into
+//    the `Enter`'s block, and its web starts at 0.
+// 5. Loops: a loop is the run of blocks from a jump's target back up to the
+//    jump, in emission order, as lowering lays out each `while` and `for`
+//    (`Place` top, the body, `Jump` top). A block's depth is the count of
+//    loops around it, and a web's spill weight adds 10^depth for each of
+//    its reads and its writes, so a hot loop's value outweighs any other;
+//    a block of a region that runs rarely (cold.lsc, `coldOps`) adds 1
+//    whatever its depth.
+// 6. Web W spans op k, and must survive what op k writes, when W.start <=
+//    2k and W.end >= 2k + 1: it is live before the op reads and after it
+//    writes. `calls` counts the call-like ops it spans (`Call`,
+//    `CallAddr`, `Syscall`, `Asm` and the print ops) at which its value
+//    is live: one in its interval where the value is dead, as in a
+//    sibling branch, does not count, and the web may take a register
+//    that op writes (`liveRanges`, the pairs `across_ks`). A web that ends at
+//    op k's read, or starts at its write, may share a register with what
+//    op k writes, because each target's code for an op writes a register
+//    an operand could be in, its result's included, only once it has read
+//    that operand (target_x86_64.lsc's `emitOp`, target_arm64.lsc's
+//    `emitArm64Op`); its scratch registers that hold no value it may
+//    write at any time. The fixed-register ops load their registers as
+//    one parallel move (`sequenced`), which keeps to that.
+// 7. Linear scan (`linearScan`): the webs by start, then number. A web
+//    inside the interval of the last web of its value to come to the
+//    choice that follows takes that web's register too, while it holds
+//    one, unless it is live across a call and that register is
+//    not one it prefers. Any other takes a free register from
+//    those its target allows it: one it prefers first (`prefer`),
+//    then its hint, then the rest in the target's order; when none is free,
+//    the lightest web that holds an allowed register, with the webs that
+//    share it, goes to its frame slot for its whole interval, if it is
+//    lighter than this one, and else this one does.
+// 8. Splitting around calls, on x86_64 (`reloaded`): a web live across calls tries the registers a
+//    call keeps first (`keptFirst`), and, where its reads and writes
+//    weigh more than reloading it after each of those calls, may take a
+//    register a call changes. After each call it is live across it is
+//    loaded back from its slot (target_x86_64.lsc, `emitSplits`), which
+//    holds its value at the call in one of two ways (`savedAtCalls`): where its
+//    writes, times 8, weigh at least its calls, it is stored to its slot
+//    just before each of those calls (`emitSaves`); else each of its
+//    writes also goes to its slot. Five registers a call keeps held a
+//    loop's values that live across its calls; jsonbench's tape loop had
+//    a dozen, the rest in slots, reloaded at every read.
+//
+// Its cost is about linear in a function's ops, plus the live-in pairs,
+// plus the passes of step 2 over each block's words. Its memory is three
+// sets of values for each block, blocks × ⌈values / 64⌉ words each, and
+// a union-find node for each write and each live-in pair, so a huge
+// generated function, such as 50,000 `let`s each followed by an `if`,
+// would take gigabytes. A function past `liveWords()` or `liveNodes()`
+// gets no webs: its values stay in their frame slots, as with no
+// allocator (`inSlots`), and the rest of the program is allocated as
+// before.
+
+// A def-use web: the writes and reads of value `value` that reach one
+// another, from position `start` to `end` (op k reads at 2k and writes at
+// 2k + 1). `weight` adds its block's weight (10^depth, or 1 in a cold
+// region) for each read and write of it, and `calls` counts the call-like ops its value is
+// live across while this web holds it (`liveRanges`, `precise_calls`), or,
+// on the fallback past `liveNodes()` pairs or where a pair's node has no
+// web, every call-like op in its interval. `call_weight` adds its block's
+// weight (10^depth, or 1 in a cold region) for each of the calls `calls`
+// counts, as `weight` does for a read: what reloading the web after each of them costs
+// (`webRegisters`), 0 on either fallback. `write_weight` adds its block's
+// weight for each of its writes alone, the part of `weight` they make: what storing
+// the web to its slot at each write costs (`savedAtCalls`).
+pub struct Web:
+  value: int
+  start: int
+  end: int
+  weight: int
+  calls: int
+  call_weight: int = 0
+  write_weight: int = 0
+
+// The webs of the function whose `Enter` is op `from` of the ops, with its
+// `count` ops (its `Enter` included). `starts` holds each block's first
+// op and `depths` its loop depth, both by block, each op counted from the
+// `Enter`. Op k's reads are `reads` from `read_at[k]` up to
+// `read_at[k + 1]`, each the value read and `read_webs` its web, in the
+// order the op's fields name them (an `Asm` op's uses in order); and so
+// for its writes, an `Enter`'s parameters in order and an `Asm` op's
+// results in order. So the web of each parameter, which arrives in a
+// register or stack word of its own, is that of its write at the `Enter`,
+// and the web of each `Asm` use and result is that of the register it
+// names. The webs live across call-like op k (`Web.calls`) are
+// `across_webs` from `across_at[k]` up to `across_at[k + 1]`. Both are
+// empty wherever calls are not counted by liveness: on either fallback,
+// past `liveNodes()` pairs or where a pair's node has no web, and for a
+// function whose values all stay in their slots (`inSlots`): one past
+// `liveOps()` ops, `liveWords()` words of liveness or `liveNodes()`
+// union-find nodes. Then no web is reloaded after a call (`reloaded`).
+pub struct LiveRanges:
+  from: int
+  count: int
+  starts: List<int>
+  depths: List<int>
+  // Each block's weight: 10^depth, or 1 in a rarely run region (cold.lsc).
+  scales: List<int> = []
+  reads: List<int>
+  read_at: List<int>
+  read_webs: List<int>
+  writes: List<int>
+  write_at: List<int>
+  write_webs: List<int>
+  webs: List<Web>
+  across_at: List<int> = []
+  across_webs: List<int> = []
+
+// Pushes onto `reads` the value that `operand` names; a constant names
+// none.
+fn pushOperand(mut reads: List<int>, operand: Operand):
+  if operand is int: now reads.push(operand)
+
+// Pushes onto `reads` each value `op` reads, in the order its fields name
+// them, and onto `writes` each value it writes: an `Enter`'s parameters,
+// a `Checked`'s result then its flag, an `Asm` op's results, in order, or
+// the one value `dst`. Every op kind has its arm, so a new kind is a
+// compile error here until it says what it reads and writes: one that
+// read nothing by default would end its operand's web early, and the
+// allocator would give that register away.
+fn pushValues(mut reads: List<int>, mut writes: List<int>, op: Op):
+  if op:
+    | is Enter:
+      let p = 0
+      while p < op.params:
+        now writes.push(p)
+        now p = p + 1
+    | is Return: pushOperand(mut reads, op.value)
+    | is Copy:
+      pushOperand(mut reads, op.src)
+      now writes.push(op.dst)
+    | is Arith:
+      pushOperand(mut reads, op.a)
+      pushOperand(mut reads, op.b)
+      now writes.push(op.dst)
+    | is Compare:
+      pushOperand(mut reads, op.a)
+      pushOperand(mut reads, op.b)
+      now writes.push(op.dst)
+    | is Checked:
+      pushOperand(mut reads, op.a)
+      pushOperand(mut reads, op.b)
+      now writes.push(op.dst)
+      now writes.push(op.flag)
+    | is Unary:
+      pushOperand(mut reads, op.a)
+      now writes.push(op.dst)
+    | is FloatArith:
+      pushOperand(mut reads, op.a)
+      pushOperand(mut reads, op.b)
+      now writes.push(op.dst)
+    | is FloatCompare:
+      pushOperand(mut reads, op.a)
+      pushOperand(mut reads, op.b)
+      now writes.push(op.dst)
+    | is FloatConvert:
+      pushOperand(mut reads, op.a)
+      now writes.push(op.dst)
+    | is Select:
+      pushOperand(mut reads, op.cond)
+      pushOperand(mut reads, op.a)
+      pushOperand(mut reads, op.b)
+      now writes.push(op.dst)
+    | is Place: pass
+    | is Jump: pass
+    | is Branch: pushOperand(mut reads, op.cond)
+    | is Call:
+      for arg in op.args:
+        pushOperand(mut reads, arg)
+      // A call that keeps (ops.lsc, `Call`) gives no result: no target
+      // writes its `dst`.
+      if not op.keeps:
+        now writes.push(op.dst)
+    | is Load:
+      pushOperand(mut reads, op.addr)
+      now writes.push(op.dst)
+    | is Store:
+      pushOperand(mut reads, op.addr)
+      pushOperand(mut reads, op.value)
+    | is LoadAcquire:
+      pushOperand(mut reads, op.addr)
+      now writes.push(op.dst)
+    | is StoreRelease:
+      pushOperand(mut reads, op.addr)
+      pushOperand(mut reads, op.value)
+    | is CompareSwap:
+      pushOperand(mut reads, op.addr)
+      pushOperand(mut reads, op.expected)
+      pushOperand(mut reads, op.new)
+      now writes.push(op.dst)
+    | is AtomicUpdate:
+      pushOperand(mut reads, op.addr)
+      pushOperand(mut reads, op.value)
+      now writes.push(op.dst)
+    | is FrameAddr: now writes.push(op.dst)
+    | is DataAddr: now writes.push(op.dst)
+    | is ThreadAddr: now writes.push(op.dst)
+    | is FuncAddr: now writes.push(op.dst)
+    | is CallAddr:
+      pushOperand(mut reads, op.target)
+      for arg in op.args:
+        pushOperand(mut reads, arg)
+      now writes.push(op.dst)
+    | is CopyBytes:
+      pushOperand(mut reads, op.to)
+      pushOperand(mut reads, op.from)
+      pushOperand(mut reads, op.bytes)
+    | is EqualBytes:
+      pushOperand(mut reads, op.a)
+      pushOperand(mut reads, op.b)
+      pushOperand(mut reads, op.bytes)
+      now writes.push(op.dst)
+    | is Syscall:
+      for arg in op.args:
+        pushOperand(mut reads, arg)
+      now writes.push(op.dst)
+    | is Asm:
+      for u in op.uses:
+        pushOperand(mut reads, u.value)
+      for r in op.results:
+        now writes.push(r.dst)
+    | is PrintString: pass
+    | is PrintBytes:
+      pushOperand(mut reads, op.addr)
+      pushOperand(mut reads, op.length)
+    | is PrintInt: pushOperand(mut reads, op.value)
+    | is PrintBool: pushOperand(mut reads, op.value)
+    | is StackCheck: pass
+
+// The values `op` reads, in the order its fields name them, each once
+// for each operand that names it.
+pub fn readValues(op: Op) -> List<int>:
+  mut reads: List<int> = []
+  mut writes: List<int> = []
+  pushValues(mut reads, mut writes, op)
+  reads
+
+// The values `op` writes, as `pushValues` lists them.
+pub fn writtenValues(op: Op) -> List<int>:
+  mut reads: List<int> = []
+  mut writes: List<int> = []
+  pushValues(mut reads, mut writes, op)
+  writes
+
+// What an op is to the allocator (`opKind`): one that does none of the
+// rest, one that calls out (`callLike`), a `Place`, a `Jump`, a `Branch`,
+// one that leaves the function (`leaveOp`) or an `Enter`. A block's exit
+// is the kind of its last op: a plain op's falls through to the next
+// block.
+fn plainOp() -> int:
+  0
+
+fn callOp() -> int:
+  1
+
+fn placeOp() -> int:
+  2
+
+fn jumpOp() -> int:
+  3
+
+fn branchOp() -> int:
+  4
+
+// An op that leaves the function: a `Return`, or a checked entry's test,
+// which goes on to its body or its slow path.
+fn leaveOp() -> int:
+  5
+
+fn enterOp() -> int:
+  6
+
+// What `op` is, as `plainOp` lists. A call, a system call, an `Asm`
+// block and a print op, which calls the target's print helpers, call
+// out. Every op kind has its arm, as in `pushValues`: a call-like op
+// counted as plain would let a value stay in a register the call changes.
+fn opKind(op: Op) -> int:
+  if op:
+    | is Enter: enterOp()
+    | is Return: leaveOp()
+    | is Copy: plainOp()
+    | is Arith: plainOp()
+    | is Compare: plainOp()
+    | is Checked: plainOp()
+    | is Unary: plainOp()
+    | is FloatArith: plainOp()
+    | is FloatCompare: plainOp()
+    | is FloatConvert: plainOp()
+    | is Select: plainOp()
+    | is Place: placeOp()
+    | is Jump: jumpOp()
+    | is Branch: branchOp()
+    // A call that keeps changes no register a value may be in (ops.lsc,
+    // `Call`), so it is plain.
+    | is Call:
+      (if op.keeps: plainOp() else: callOp())
+    | is Load: plainOp()
+    | is Store: plainOp()
+    | is LoadAcquire: plainOp()
+    | is StoreRelease: plainOp()
+    | is CompareSwap: plainOp()
+    | is AtomicUpdate: plainOp()
+    | is FrameAddr: plainOp()
+    | is DataAddr: plainOp()
+    | is ThreadAddr: plainOp()
+    | is FuncAddr: plainOp()
+    | is CallAddr: callOp()
+    | is CopyBytes: plainOp()
+    | is EqualBytes: plainOp()
+    | is Syscall: callOp()
+    | is Asm: callOp()
+    | is PrintString: callOp()
+    | is PrintBytes: callOp()
+    | is PrintInt: callOp()
+    | is PrintBool: callOp()
+    | is StackCheck: leaveOp()
+
+// Whether `op` calls out, so that a target keeps no value in a register a
+// call may change across it (`opKind`), unless it loads the value back
+// after the call.
+fn callLike(op: Op) -> bool:
+  opKind(op) == callOp()
+
+// Word `at` of `words` becomes `value`; an `at` outside the list changes
+// nothing.
+fn putWord(mut words: List<int>, at: int, value: int):
+  if at >= 0 and at < words.length(): now words[at] = value
+
+// `n` copies of `value`.
+fn filled(n: int, value: int) -> List<int>:
+  mut words: List<int> = []
+  while words.length() < n:
+    now words.push(value)
+  words
+
+// The bit of value `v` in its word of a set of values: bit v % 64 of
+// word v / 64.
+fn valueBit(v: int) -> int:
+  1.shiftLeft(v.bitAnd(63), wrap)
+
+// The root of `node`'s set in the union-find `parent`, halving the path to
+// it on the way. A root's word is its own number, or, once its web is
+// numbered, -1 less that number (`webOf`).
+fn webRoot(mut parent: List<int>, node: int) -> int:
+  let x = node
+  while x >= 0 and x < parent.length():
+    up = parent[x]
+    if up < 0 or up == x: return x
+    above = parent.get(up) ?: return up
+    if above < 0 or above == up: return up
+    now parent[x] = above
+    now x = above
+  x
+
+// The web of root `root` of the union-find `parent`, or -1 while it has
+// none.
+fn webOf(parent: List<int>, root: int) -> int:
+  held = parent.get(root) ?: return -1
+  if held >= 0: return -1
+  (-1).sub(held, saturate)
+
+// Joins the sets of nodes `a` and `b`: `b`'s root goes under `a`'s. The
+// webs' numbers do not depend on which root wins, as `liveRanges` numbers
+// them in op order.
+fn joinWebs(mut parent: List<int>, a: int, b: int):
+  if a < 0 or b < 0: return
+  ra = webRoot(mut parent, a)
+  rb = webRoot(mut parent, b)
+  if ra != rb: putWord(mut parent, rb, ra)
+
+// The error for a value `v` past the `values` of function `index`.
+fn outsideValues(v: int, values: int, index: int) -> CodegenError:
+  CodegenError(message: f'lsc2 found value ${v} outside the ${values} values of function ${index}')
+
+// Each label's block, from the labels a function places and the block of
+// each: when the labels are close together, as lowering numbers them,
+// `dense` holds the block of each label from `low` on, or -1 where no
+// `Place` holds it, and else `sparse` holds them, so a function whose
+// labels lie far apart takes no list as wide as the gap.
+struct LabelBlocks:
+  low: int
+  dense: List<int>
+  sparse: Map<int, int>
+
+fn labelBlocks(labels: List<int>, blocks: List<int>) -> LabelBlocks:
+  let low = labels.get(0) ?: 0
+  let high = low
+  for label in labels:
+    if label < low: now low = label
+    if label > high: now high = label
+  width = high.sub(low, saturate).add(1, saturate)
+  close = width <= labels.length().mul(4, saturate).add(64, saturate)
+  mut dense: List<int> = []
+  mut sparse = Map<int, int>()
+  if close:
+    while dense.length() < width:
+      now dense.push(-1)
+  let p = 0
+  while p < labels.length():
+    label = labels.get(p) ?: 0
+    block = blocks.get(p) ?: 0
+    if close: putWord(mut dense, label.sub(low, saturate), block) else: now sparse[label] = block
+    now p = p + 1
+  LabelBlocks(low: low, dense: dense, sparse: sparse)
+
+// The block that holds label `label`, or -1 where none does.
+fn blockOfLabel(labels: LabelBlocks, label: int) -> int:
+  if labels.dense.length() == 0: return labels.sparse.get(label) ?: -1
+  if label < labels.low: return -1
+  labels.dense.get(label.sub(labels.low, saturate)) ?: -1
+
+// The most words that each of `liveRanges`' three sets of values (`gen`,
+// `kill` and `live`) may take for one function: its blocks × ⌈values /
+// 64⌉, 2^22 words, 32 MiB a set. The largest function of lsc2's own build
+// takes 84,140: 21,035 blocks of 4 words.
+pub fn liveWords() -> int:
+  4194304
+
+// The most union-find nodes `liveRanges` may make for one function, one
+// for each write and each value live into a block with nodes of its own:
+// 2^23, 64 MiB of `parent`, and as many webs at most. The largest
+// function of lsc2's own build makes 261,737.
+pub fn liveNodes() -> int:
+  8388608
+
+// The most ops of a function that the allocator gives webs: 2^30, so that
+// each position, at most 2 × 2^30 - 1, is below 2^31 (`linearScan`'s
+// sort key).
+fn liveOps() -> int:
+  1073741824
+
+// The live ranges of the function whose `Enter` is op `from`, past one of
+// the budgets above: none of its own, so no web is in a register, but its
+// count of ops, so that each target still walks them for the registers
+// they write, which a prologue saves (`Allocation.saved`).
+fn inSlots(ops: List<Op>, from: int) -> LiveRanges:
+  let count = 1
+  while from.add(count, saturate) < ops.length():
+    op = ops.get(from.add(count, saturate)) ?: break
+    if op is Enter: break
+    now count = count.add(1, saturate)
+  LiveRanges(
+    from: from
+    count: count
+    starts: []
+    depths: []
+    reads: []
+    read_at: []
+    read_webs: []
+    writes: []
+    write_at: []
+    write_webs: []
+    webs: []
+  )
+
+// Whether `ranges` are a function's past the budgets (`inSlots`): it has
+// ops, but no block.
+pub fn leftInSlots(ranges: LiveRanges) -> bool:
+  ranges.count > 0 and ranges.starts.length() == 0
+
+// The live ranges of the function whose `Enter` is op `from` of `ops`, up
+// to the next `Enter` (the module comment's steps), or none where it is
+// past `liveWords()`, `liveNodes()` or `liveOps()` (`inSlots`). A jump to
+// a label that no `Place` of the function holds, or a value past the
+// `Enter`'s `values`, is a gap in the ops, and an error.
+pub fn liveRanges(ops: List<Op>, from: int) -> LiveRanges | CodegenError:
+  first = (
+    ops.get(from)
+    ?: return CodegenError(message: f'lsc2 found no op ${from}: the ops end at ${ops.length()}')
+  )
+  let values = -1
+  let index = -1
+  if first is Enter:
+    now values = first.values
+    now index = first.index
+  if values < 0: return CodegenError(message: f'lsc2 found no `Enter` at op ${from}')
+  // A set of values is `words` words, block by block: value v is bit
+  // v % 64 of word v / 64 (`valueBit`).
+  words = values.add(63, saturate) / 64
+  // One pass over the ops, up to the next `Enter`: each op's reads and
+  // writes, and the call-like ops before it; each block's first op, its
+  // exit and the label its exit names; each block's values read before
+  // any write of them (`gen`) and its values written (`kill`); and each
+  // `Place`'s label and block.
+  mut reads: List<int> = []
+  mut read_at: List<int> = []
+  mut writes: List<int> = []
+  mut write_at: List<int> = []
+  mut calls_before: List<int> = []
+  mut starts: List<int> = []
+  mut exits: List<int> = []
+  mut exit_labels: List<int> = []
+  mut gen: List<int> = []
+  mut kill: List<int> = []
+  mut placed_labels: List<int> = []
+  mut placed_blocks: List<int> = []
+  // For `coldMarks`: each label's `Place`, by op, and the ops a rare
+  // region can follow.
+  mut cold_places = Map<int, int>()
+  mut cold_starts: List<int> = []
+  let calls = 0
+  let ended = true
+  let exit = plainOp()
+  let exit_label = 0
+  let base = 0
+  let k = 0
+  let at = from
+  while at >= 0 and at < ops.length():
+    op = ops[at]
+    kind = opKind(op)
+    if k > 0 and kind == enterOp(): break
+    if k >= liveOps(): return inSlots(ops, from)
+    if ended or kind == placeOp():
+      if starts.length().add(1, saturate).mul(words, saturate) > liveWords():
+        return inSlots(ops, from)
+      if k > 0:
+        now exits.push(exit)
+        now exit_labels.push(exit_label)
+      now exit = plainOp()
+      now exit_label = 0
+      now base = gen.length()
+      now starts.push(k)
+      let i = 0
+      while i < words:
+        now gen.push(0)
+        now kill.push(0)
+        now i = i + 1
+    if kind == placeOp():
+      if op is Place:
+        now placed_labels.push(op.label)
+        now placed_blocks.push(starts.length().sub(1, saturate))
+        now cold_places[op.label] = at
+    elif kind == jumpOp() or kind == branchOp():
+      now exit = kind
+      if op is Jump:
+        now exit_label = op.label
+        if op.cold_next: now cold_starts.push(k)
+      if op is Branch:
+        now exit_label = op.label
+        now cold_starts.push(k)
+    elif kind == leaveOp():
+      now exit = kind
+    let r = reads.length()
+    let w = writes.length()
+    now read_at.push(r)
+    now write_at.push(w)
+    now calls_before.push(calls)
+    pushValues(mut reads, mut writes, op)
+    while r >= 0 and r < reads.length():
+      v = reads[r]
+      if v < 0 or v >= values: return outsideValues(v, values, index)
+      word = base.add(v / 64, saturate)
+      bit = valueBit(v)
+      if (kill.get(word) ?: 0).bitAnd(bit) == 0 and word >= 0 and word < gen.length():
+        now gen[word] = gen[word].bitOr(bit)
+      now r = r + 1
+    while w >= 0 and w < writes.length():
+      v = writes[w]
+      if v < 0 or v >= values: return outsideValues(v, values, index)
+      word = base.add(v / 64, saturate)
+      if word >= 0 and word < kill.length(): now kill[word] = kill[word].bitOr(valueBit(v))
+      now w = w + 1
+    now ended = kind == jumpOp() or kind == branchOp() or kind == leaveOp()
+    if kind == callOp(): now calls = calls.add(1, saturate)
+    now k = k.add(1, saturate)
+    now at = at.add(1, saturate)
+  count = k
+  now exits.push(exit)
+  now exit_labels.push(exit_label)
+  now read_at.push(reads.length())
+  now write_at.push(writes.length())
+  now calls_before.push(calls)
+  blocks = starts.length()
+  // Each block's successors, from its exit.
+  labels = labelBlocks(placed_labels, placed_blocks)
+  mut succs: List<int> = []
+  mut succ_at: List<int> = []
+  let b = 0
+  while b < blocks:
+    next = b + 1
+    now succ_at.push(succs.length())
+    ending = exits.get(b) ?: plainOp()
+    if ending == jumpOp() or ending == branchOp():
+      label = exit_labels.get(b) ?: 0
+      target = blockOfLabel(labels, label)
+      if target < 0: return missing(f'label ${label}')
+      if ending == jumpOp():
+        now succs.push(target)
+      else:
+        if next < blocks: now succs.push(next)
+        if target != next or next >= blocks: now succs.push(target)
+    elif ending == plainOp() and next < blocks:
+      now succs.push(next)
+    now b = next
+  now succ_at.push(succs.length())
+  // From the edges: each block that a later block jumps back to heads a
+  // loop that runs to the last such block; and each block's count of
+  // predecessors, and whether the block before it is one.
+  mut loop_end = filled(blocks, -1)
+  mut pred_counts = filled(blocks, 0)
+  mut after_before = filled(blocks, 0)
+  now b = 0
+  while b < blocks:
+    let e = succ_at.get(b) ?: 0
+    while e < (succ_at.get(b + 1) ?: 0):
+      s = succs.get(e) ?: 0
+      known = loop_end.get(s) ?: -1
+      if s <= b and b > known: putWord(mut loop_end, s, b)
+      putWord(mut pred_counts, s, (pred_counts.get(s) ?: 0).add(1, saturate))
+      if s == b + 1: putWord(mut after_before, s, 1)
+      now e = e.add(1, saturate)
+    now b = b + 1
+  // Loop depths, and each block's weight, 10^depth (a cold block's is set
+  // to 1 below).
+  mut delta = filled(blocks.add(1, saturate), 0)
+  now b = 0
+  while b < blocks:
+    end = loop_end.get(b) ?: -1
+    if end >= b:
+      putWord(mut delta, b, (delta.get(b) ?: 0).add(1, saturate))
+      after = end.add(1, saturate)
+      putWord(mut delta, after, (delta.get(after) ?: 0).sub(1, saturate))
+    now b = b + 1
+  mut depths: List<int> = []
+  mut scales: List<int> = []
+  let depth = 0
+  now b = 0
+  while b < blocks:
+    now depth = depth.add(delta.get(b) ?: 0, saturate)
+    now depths.push(depth)
+    let scale = 1
+    let d = 0
+    while d < depth:
+      now scale = scale.mul(10, saturate)
+      now d = d + 1
+    now scales.push(scale)
+    now b = b + 1
+  // A block of a region that runs rarely (cold.lsc, `coldOps`) weighs 1,
+  // as if run once, whatever its loop depth: its reads, writes
+  // and calls then outweigh none of the loop's hot path for a register.
+  // A region begins after the `Branch` or `Jump` that ends a block and
+  // ends before a `Place`, so it is whole blocks, each known by its
+  // first op.
+  cold = coldMarks(ops, from, count, cold_places, cold_starts)
+  now b = 0
+  while b < blocks:
+    if cold.get(starts.get(b) ?: -1) ?: false: putWord(mut scales, b, 1)
+    now b = b + 1
+  // The blocks whose only predecessor is the block before them (1), which
+  // keep the nodes that block ends with, so need no nodes of
+  // their own.
+  mut carries = filled(blocks, 0)
+  now b = 1
+  while b < blocks:
+    if (pred_counts.get(b) ?: 0) == 1 and (after_before.get(b) ?: 0) == 1:
+      putWord(mut carries, b, 1)
+    now b = b + 1
+  // Liveness: a value is live into a block that reads it before any write
+  // of it, or that does not write it and leads to a block it is live
+  // into. The blocks go from last to first until a pass changes nothing.
+  mut live = gen
+  let changed = words > 0
+  while changed:
+    now changed = false
+    now b = blocks.sub(1, saturate)
+    while b >= 0:
+      own = b.mul(words, saturate)
+      first_succ = succ_at.get(b) ?: 0
+      succs_end = succ_at.get(b.add(1, saturate)) ?: 0
+      let i = 0
+      while i < words:
+        let out = 0
+        let e = first_succ
+        while e < succs_end:
+          s = succs.get(e) ?: 0
+          now out = out.bitOr(live.get(s.mul(words, saturate).add(i, saturate)) ?: 0)
+          now e = e.add(1, saturate)
+        x = own.add(i, saturate)
+        was = live.get(x) ?: 0
+        grown = was.bitOr(out.bitAnd((kill.get(x) ?: 0).bitNot()))
+        if grown != was and x >= 0 and x < live.length():
+          now live[x] = grown
+          now changed = true
+        now i = i + 1
+      now b = b - 1
+  // The values each call-like op spans, by liveness rather than by
+  // interval: live after the op and not written by it,
+  // as (op, value) pairs in descending op order, from one backward walk,
+  // last block first, of each block that has such an op, from the values
+  // live out of it; the forward walk below takes them from the end. A
+  // web counts only the calls
+  // where its value is live (`precise_calls`, below), so a local that is
+  // dead at the calls of a sibling branch, which its hole-less interval
+  // covers, may take a register a call changes. Each pair counts for the
+  // one web its value's node at that op belongs to, the web that is live
+  // across the call; another web of the same value whose interval covers
+  // the call is dead there and counts nothing. Past
+  // `liveNodes()` pairs in all, checked as each is made, or where a
+  // pair's node has no web, every web counts the calls in its interval,
+  // as before.
+  mut across_ks: List<int> = []
+  mut across_vs: List<int> = []
+  let precise = calls > 0
+  if precise:
+    mut cur = filled(words, 0)
+    // Blocks last to first, and each block's ops last to first, so the
+    // pairs come in descending op order; a block with no call-like op
+    // makes none and is not walked.
+    now b = blocks.sub(1, saturate)
+    while b >= 0:
+      block_first = starts.get(b) ?: 0
+      block_end = starts.get(b.add(1, saturate)) ?: count
+      if (calls_before.get(block_end) ?: 0) == (calls_before.get(block_first) ?: 0):
+        now b = b - 1
+        continue
+      let i = 0
+      while i < words:
+        let out = 0
+        let e = succ_at.get(b) ?: 0
+        while e < (succ_at.get(b.add(1, saturate)) ?: 0):
+          s = succs.get(e) ?: 0
+          now out = out.bitOr(live.get(s.mul(words, saturate).add(i, saturate)) ?: 0)
+          now e = e.add(1, saturate)
+        putWord(mut cur, i, out)
+        now i = i + 1
+      let kk = block_end.sub(1, saturate)
+      while kk >= block_first and kk >= 0 and precise:
+        let w = write_at.get(kk) ?: 0
+        writes_end = write_at.get(kk.add(1, saturate)) ?: 0
+        while w < writes_end:
+          v = writes.get(w) ?: 0
+          word = v / 64
+          putWord(mut cur, word, (cur.get(word) ?: 0).bitAnd(valueBit(v).bitNot()))
+          now w = w.add(1, saturate)
+        if (calls_before.get(kk.add(1, saturate)) ?: 0) >(calls_before.get(kk) ?: 0):
+          let j = 0
+          while j < words:
+            let set = cur.get(j) ?: 0
+            while set != 0 and precise:
+              if across_ks.length() >= liveNodes():
+                now precise = false
+                break
+              now across_ks.push(kk)
+              now across_vs.push(j.mul(64, saturate).add(set.trailingZeros(), saturate))
+              now set = set.bitAnd(set.sub(1, wrap))
+            now j = j + 1
+        let r = read_at.get(kk) ?: 0
+        reads_end = read_at.get(kk.add(1, saturate)) ?: 0
+        while r < reads_end:
+          v = reads.get(r) ?: 0
+          word = v / 64
+          putWord(mut cur, word, (cur.get(word) ?: 0).bitOr(valueBit(v)))
+          now r = r.add(1, saturate)
+        now kk = kk.sub(1, saturate)
+      if not precise: break
+      now b = b - 1
+  // The union-find: a node for each write, then one for each value live
+  // into each block, block by block, in value order, from `bases[b]` on.
+  // A block whose only predecessor is the block before it has none (-1):
+  // each value it takes in is in the node it had at that block's end.
+  mut bases = filled(blocks, -1)
+  let nodes = writes.length()
+  now b = 0
+  while b < blocks:
+    if (carries.get(b) ?: 0) == 0:
+      putWord(mut bases, b, nodes)
+      own = b.mul(words, saturate)
+      let i = 0
+      while i < words:
+        now nodes = nodes.add((live.get(own.add(i, saturate)) ?: 0).countOnes(), saturate)
+        now i = i + 1
+    now b = b + 1
+  if nodes > liveNodes(): return inSlots(ops, from)
+  mut parent: List<int> = []
+  while parent.length() < nodes:
+    now parent.push(parent.length())
+  // Each read's node: the write before it in its block, else the value's
+  // live-in node, or the node it had at the end of the block before. Each
+  // value live into a successor with nodes of its own joins its node at
+  // the end of the block.
+  mut read_nodes: List<int> = []
+  mut current = filled(values, -1)
+  mut across_nodes: List<int> = []
+  // The op of each of `across_nodes`, in order, and the weight of its
+  // block (`scales`).
+  mut across_node_ks: List<int> = []
+  mut across_scales: List<int> = []
+  let p = across_ks.length()
+  now b = 0
+  now k = 0
+  while b < blocks:
+    let node = bases.get(b) ?: -1
+    if node >= 0:
+      own = b.mul(words, saturate)
+      let i = 0
+      while i < words:
+        let set = live.get(own.add(i, saturate)) ?: 0
+        while set != 0:
+          v = i.mul(64, saturate).add(set.trailingZeros(), saturate)
+          if v >= 0 and v < current.length(): now current[v] = node
+          now node = node.add(1, saturate)
+          now set = set.bitAnd(set.sub(1, wrap))
+        now i = i + 1
+    end = starts.get(b + 1) ?: count
+    while k < end:
+      // The pairs are in descending op order: the next one is the last.
+      while precise and p > 0 and (across_ks.get(p.sub(1, saturate)) ?: -1) == k:
+        now p = p.sub(1, saturate)
+        now across_nodes.push(current.get(across_vs.get(p) ?: 0) ?: -1)
+        now across_node_ks.push(k)
+        now across_scales.push(scales.get(b) ?: 1)
+      let r = read_at.get(k) ?: 0
+      reads_end = read_at.get(k.add(1, saturate)) ?: 0
+      while r < reads_end:
+        now read_nodes.push(current.get(reads.get(r) ?: 0) ?: -1)
+        now r = r.add(1, saturate)
+      let w = write_at.get(k) ?: 0
+      writes_end = write_at.get(k.add(1, saturate)) ?: 0
+      while w < writes_end:
+        v = writes.get(w) ?: 0
+        if v >= 0 and v < current.length(): now current[v] = w
+        now w = w.add(1, saturate)
+      now k = k.add(1, saturate)
+    let e = succ_at.get(b) ?: 0
+    while e < (succ_at.get(b + 1) ?: 0):
+      s = succs.get(e) ?: 0
+      let into = bases.get(s) ?: -1
+      if into >= 0:
+        theirs = s.mul(words, saturate)
+        let i = 0
+        while i < words:
+          let set = live.get(theirs.add(i, saturate)) ?: 0
+          while set != 0:
+            v = i.mul(64, saturate).add(set.trailingZeros(), saturate)
+            joinWebs(mut parent, current.get(v) ?: into, into)
+            now into = into.add(1, saturate)
+            now set = set.bitAnd(set.sub(1, wrap))
+          now i = i + 1
+      now e = e.add(1, saturate)
+    now b = b + 1
+  // The webs, numbered in op order by each set's first read or write; the
+  // positions and weights of each read and write. A web's number goes in
+  // its root's word (`webOf`).
+  mut web_values: List<int> = []
+  mut web_starts: List<int> = []
+  mut web_ends: List<int> = []
+  mut web_weights: List<int> = []
+  mut web_write_weights: List<int> = []
+  mut read_webs: List<int> = []
+  mut write_webs: List<int> = []
+  now b = 0
+  now k = 0
+  while b < blocks:
+    scale = scales.get(b) ?: 1
+    end = starts.get(b + 1) ?: count
+    while k < end:
+      // `webRoot` and `webOf`, with a node that is its own root found
+      // here, and `putWord`, written out: this runs for each read and
+      // write.
+      position = k.mul(2, saturate)
+      let r = read_at.get(k) ?: 0
+      reads_end = read_at.get(k.add(1, saturate)) ?: 0
+      while r < reads_end:
+        node = read_nodes.get(r) ?: -1
+        up = parent.get(node) ?: node
+        root = if up < 0 or up == node: node else: webRoot(mut parent, node)
+        held = parent.get(root) ?: 0
+        let web = if held < 0: (-1).sub(held, saturate) else: -1
+        if web < 0:
+          now web = web_values.length()
+          if root >= 0 and root < parent.length(): now parent[root] = (-1).sub(web, saturate)
+          now web_values.push(reads.get(r) ?: 0)
+          now web_starts.push(position)
+          now web_ends.push(position)
+          now web_weights.push(0)
+          now web_write_weights.push(0)
+        now read_webs.push(web)
+        numbered = web
+        if numbered >= 0 and numbered < web_ends.length(): now web_ends[numbered] = position
+        if numbered >= 0 and numbered < web_weights.length():
+          now web_weights[numbered] = web_weights[numbered].add(scale, saturate)
+        now r = r.add(1, saturate)
+      written = position.add(1, saturate)
+      let w = write_at.get(k) ?: 0
+      writes_end = write_at.get(k.add(1, saturate)) ?: 0
+      while w < writes_end:
+        up = parent.get(w) ?: w
+        root = if up < 0 or up == w: w else: webRoot(mut parent, w)
+        held = parent.get(root) ?: 0
+        let web = if held < 0: (-1).sub(held, saturate) else: -1
+        if web < 0:
+          now web = web_values.length()
+          if root >= 0 and root < parent.length(): now parent[root] = (-1).sub(web, saturate)
+          now web_values.push(writes.get(w) ?: 0)
+          now web_starts.push(written)
+          now web_ends.push(written)
+          now web_weights.push(0)
+          now web_write_weights.push(0)
+        now write_webs.push(web)
+        numbered = web
+        if numbered >= 0 and numbered < web_ends.length(): now web_ends[numbered] = written
+        if numbered >= 0 and numbered < web_weights.length():
+          now web_weights[numbered] = web_weights[numbered].add(scale, saturate)
+        if numbered >= 0 and numbered < web_write_weights.length():
+          now web_write_weights[numbered] = web_write_weights[numbered].add(scale, saturate)
+        now w = w.add(1, saturate)
+      now k = k.add(1, saturate)
+    now b = b + 1
+  // Each web reaches back to the start of each block it is live into, and
+  // on to the end of each block it is live out of. A block with no nodes
+  // of its own needs neither: a web live into it also holds a position at
+  // or before the end of the block before, and one at or after its start,
+  // and an interval has no holes.
+  now b = 0
+  while b < blocks:
+    let node = bases.get(b) ?: -1
+    if node >= 0:
+      start = (starts.get(b) ?: 0).mul(2, saturate)
+      own = b.mul(words, saturate)
+      let i = 0
+      while i < words:
+        let set = live.get(own.add(i, saturate)) ?: 0
+        while set != 0:
+          root = webRoot(mut parent, node)
+          web = webOf(parent, root)
+          if web < 0:
+            v = i.mul(64, saturate).add(set.trailingZeros(), saturate)
+            return CodegenError(
+              message: f'lsc2 found value ${v} live into a block of function ${index} with no read'
+            )
+          if start < (web_starts.get(web) ?: 0): putWord(mut web_starts, web, start)
+          now node = node.add(1, saturate)
+          now set = set.bitAnd(set.sub(1, wrap))
+        now i = i + 1
+    end = (starts.get(b + 1) ?: count).mul(2, saturate).sub(1, saturate)
+    let e = succ_at.get(b) ?: 0
+    while e < (succ_at.get(b + 1) ?: 0):
+      s = succs.get(e) ?: 0
+      let into = bases.get(s) ?: -1
+      if into >= 0:
+        theirs = s.mul(words, saturate)
+        let i = 0
+        while i < words:
+          let set = live.get(theirs.add(i, saturate)) ?: 0
+          while set != 0:
+            up = parent.get(into) ?: into
+            root = if up < 0 or up == into: into else: webRoot(mut parent, into)
+            held = parent.get(root) ?: 0
+            web = if held < 0: (-1).sub(held, saturate) else: -1
+            so_far = web_ends.get(web) ?: end
+            if end > so_far and web >= 0 and web < web_ends.length(): now web_ends[web] = end
+            now into = into.add(1, saturate)
+            now set = set.bitAnd(set.sub(1, wrap))
+          now i = i + 1
+      now e = e.add(1, saturate)
+    now b = b + 1
+  // The call-like ops each web is live across: one for each pair whose
+  // node belongs to it. A pair whose node has no web turns `precise` off,
+  // and then every web counts `spanned`, below: the call-like ops at ops
+  // from (start + 1) / 2 up to (end - 1) / 2, which read at or after its
+  // start and write before its end.
+  mut precise_calls = filled(web_values.length(), 0)
+  mut call_weights = filled(web_values.length(), 0)
+  // The webs live across each call-like op, by op (`LiveRanges.across_at`):
+  // the pairs come in ascending op order.
+  mut across_at: List<int> = []
+  mut across_webs: List<int> = []
+  if precise:
+    let i = 0
+    for node in across_nodes:
+      let web = -1
+      if node >= 0: now web = webOf(parent, webRoot(mut parent, node))
+      if web < 0:
+        now precise = false
+        break
+      putWord(mut precise_calls, web, (precise_calls.get(web) ?: 0).add(1, saturate))
+      scale = across_scales.get(i) ?: 1
+      putWord(mut call_weights, web, (call_weights.get(web) ?: 0).add(scale, saturate))
+      op_k = across_node_ks.get(i) ?: 0
+      while across_at.length() <= op_k:
+        now across_at.push(across_webs.length())
+      now across_webs.push(web)
+      now i = i.add(1, saturate)
+  if precise:
+    while across_at.length() <= count:
+      now across_at.push(across_webs.length())
+  mut webs: List<Web> = []
+  let n = 0
+  while n < web_values.length():
+    start = web_starts.get(n) ?: 0
+    end = web_ends.get(n) ?: 0
+    let spanned = 0
+    if end >= 1:
+      low = start.add(1, saturate) / 2
+      high = end.sub(1, saturate) / 2
+      if high >= low:
+        after = calls_before.get(high.add(1, saturate)) ?: 0
+        before = calls_before.get(low) ?: 0
+        now spanned = after.sub(before, saturate)
+    now webs.push(
+      Web(
+        value: web_values.get(n) ?: 0
+        start: start
+        end: end
+        weight: web_weights.get(n) ?: 0
+        calls: if precise: precise_calls.get(n) ?: spanned else: spanned
+        call_weight: if precise: call_weights.get(n) ?: 0 else: 0
+        write_weight: web_write_weights.get(n) ?: 0
+      )
+    )
+    now n = n.add(1, saturate)
+  LiveRanges(
+    from: from
+    count: count
+    starts: starts
+    depths: depths
+    scales: scales
+    reads: reads
+    read_at: read_at
+    read_webs: read_webs
+    writes: writes
+    write_at: write_at
+    write_webs: write_webs
+    webs: webs
+    across_at: if precise: across_at else: []
+    across_webs: if precise: across_webs else: []
+  )
+
+// The values live into the block that places each label of `labels`, in
+// the function whose `Enter` is op `from` of `ops`, up to the next
+// `Enter`, each list in value order: steps 1 and 2 of the module comment,
+// on the facts `liveRanges` uses (`pushValues`, `opKind`), so a new op kind
+// is a compile error there before it could be missed here. Null where it
+// has no answer: a function past `liveWords()`, a jump to a label that no
+// `Place` of the function holds, a label of `labels` that none holds, or
+// a value past the `Enter`'s `values`. compiler/lsc2/lower_generators.lsc
+// saves at each `yield` the values live at its resume, and every value
+// where this is null. It shares no
+// code with `liveRanges`, whose loops run for every function the
+// allocator places.
+pub fn liveIntoLabels(ops: List<Op>, from: int, labels: List<int>) -> List<List<int>> | null:
+  first = ops.get(from) ?: return null
+  let values = -1
+  if first is Enter: now values = first.values
+  if values < 0: return null
+  words = values.add(63, saturate) / 64
+  // One pass over the ops, as `liveRanges` makes it: each block's first
+  // op, its exit and the label its exit names; each block's values read
+  // before any write (`gen`) and written (`kill`); each `Place`'s label
+  // and block.
+  mut starts: List<int> = []
+  mut exits: List<int> = []
+  mut exit_labels: List<int> = []
+  mut gen: List<int> = []
+  mut kill: List<int> = []
+  mut placed_labels: List<int> = []
+  mut placed_blocks: List<int> = []
+  let ended = true
+  let exit = plainOp()
+  let exit_label = 0
+  let base = 0
+  let k = 0
+  let at = from
+  while at >= 0 and at < ops.length():
+    op = ops[at]
+    kind = opKind(op)
+    if k > 0 and kind == enterOp(): break
+    if ended or kind == placeOp():
+      if starts.length().add(1, saturate).mul(words, saturate) > liveWords(): return null
+      if k > 0:
+        now exits.push(exit)
+        now exit_labels.push(exit_label)
+      now exit = plainOp()
+      now exit_label = 0
+      now base = gen.length()
+      now starts.push(k)
+      let i = 0
+      while i < words:
+        now gen.push(0)
+        now kill.push(0)
+        now i = i + 1
+    if kind == placeOp():
+      if op is Place:
+        now placed_labels.push(op.label)
+        now placed_blocks.push(starts.length().sub(1, saturate))
+    elif kind == jumpOp() or kind == branchOp():
+      now exit = kind
+      if op is Jump: now exit_label = op.label
+      if op is Branch: now exit_label = op.label
+    elif kind == leaveOp():
+      now exit = kind
+    mut reads: List<int> = []
+    mut writes: List<int> = []
+    pushValues(mut reads, mut writes, op)
+    for v in reads:
+      if v < 0 or v >= values: return null
+      word = base.add(v / 64, saturate)
+      bit = valueBit(v)
+      if (kill.get(word) ?: 0).bitAnd(bit) == 0 and word >= 0 and word < gen.length():
+        now gen[word] = gen[word].bitOr(bit)
+    for v in writes:
+      if v < 0 or v >= values: return null
+      word = base.add(v / 64, saturate)
+      if word >= 0 and word < kill.length(): now kill[word] = kill[word].bitOr(valueBit(v))
+    now ended = kind == jumpOp() or kind == branchOp() or kind == leaveOp()
+    now k = k.add(1, saturate)
+    now at = at.add(1, saturate)
+  now exits.push(exit)
+  now exit_labels.push(exit_label)
+  blocks = starts.length()
+  // Each block's successors, from its exit.
+  placed = labelBlocks(placed_labels, placed_blocks)
+  mut succs: List<int> = []
+  mut succ_at: List<int> = []
+  let b = 0
+  while b < blocks:
+    next = b + 1
+    now succ_at.push(succs.length())
+    ending = exits.get(b) ?: plainOp()
+    if ending == jumpOp() or ending == branchOp():
+      target = blockOfLabel(placed, exit_labels.get(b) ?: 0)
+      if target < 0: return null
+      if ending == jumpOp():
+        now succs.push(target)
+      else:
+        if next < blocks: now succs.push(next)
+        if target != next or next >= blocks: now succs.push(target)
+    elif ending == plainOp() and next < blocks:
+      now succs.push(next)
+    now b = next
+  now succ_at.push(succs.length())
+  // Liveness, as `liveRanges` finds it: the blocks from last to first
+  // until a pass changes nothing.
+  mut live = gen
+  let changed = words > 0
+  while changed:
+    now changed = false
+    now b = blocks.sub(1, saturate)
+    while b >= 0:
+      own = b.mul(words, saturate)
+      first_succ = succ_at.get(b) ?: 0
+      succs_end = succ_at.get(b.add(1, saturate)) ?: 0
+      let i = 0
+      while i < words:
+        let out = 0
+        let e = first_succ
+        while e < succs_end:
+          s = succs.get(e) ?: 0
+          now out = out.bitOr(live.get(s.mul(words, saturate).add(i, saturate)) ?: 0)
+          now e = e.add(1, saturate)
+        x = own.add(i, saturate)
+        was = live.get(x) ?: 0
+        grown = was.bitOr(out.bitAnd((kill.get(x) ?: 0).bitNot()))
+        if grown != was and x >= 0 and x < live.length():
+          now live[x] = grown
+          now changed = true
+        now i = i + 1
+      now b = b - 1
+  // The values live into each label's block.
+  mut out: List<List<int>> = []
+  for label in labels:
+    block = blockOfLabel(placed, label)
+    if block < 0: return null
+    own = block.mul(words, saturate)
+    mut found: List<int> = []
+    let i = 0
+    while i < words:
+      let set = live.get(own.add(i, saturate)) ?: 0
+      while set != 0:
+        now found.push(i.mul(64, saturate).add(set.trailingZeros(), saturate))
+        now set = set.bitAnd(set.sub(1, wrap))
+      now i = i + 1
+    now out.push(found)
+  out
+
+// A function's webs; the register each one is in, by number, or -1 where
+// it stays in its frame slot; and the registers a call keeps that its code
+// changes, as a set (bit n for register n), which its prologue saves and
+// each return restores: those its webs are in, and those its ops write.
+pub struct Allocation:
+  ranges: LiveRanges
+  registers: List<int>
+  saved: int
+  // For each web, by number, the frame area word (`FrameAddr.at`) whose
+  // address it always holds, or -1: a web left in its slot whose only
+  // write is a `FrameAddr`, and that no read finds before that write
+  // (it does not start at 0). Its slot still gets the address at that
+  // write, so any read of the slot is right; a target may instead rebuild
+  // the address at a read
+  // (`rebuiltWebs`). Empty: none.
+  rebuilt: List<int> = []
+
+// No allocation: every value in its frame slot.
+pub fn noAllocation() -> Allocation:
+  Allocation(
+    ranges: LiveRanges(
+      from: 0
+      count: 0
+      starts: []
+      depths: []
+      reads: []
+      read_at: []
+      read_webs: []
+      writes: []
+      write_at: []
+      write_webs: []
+      webs: []
+    )
+    registers: []
+    saved: 0
+  )
+
+// For `ranges` and the register of each web (`registers`, -1 for its
+// slot), the frame area word each web always holds the address of, or -1
+// (`Allocation.rebuilt`): a web in its slot with exactly one write, a
+// `FrameAddr`, that does not start at 0, where a read could find its slot
+// as it was before any write. Empty when there is no such web.
+pub fn rebuiltWebs(ops: List<Op>, ranges: LiveRanges, registers: List<int>) -> List<int>:
+  // Integers first: each web's write count and the op of its last write.
+  // An op is looked at only for a web in its slot with one write, as
+  // copying each written op cost 0.4% of building a large program.
+  n = ranges.webs.length()
+  mut writes = filled(n, 0)
+  mut at = filled(n, -1)
+  let k = 0
+  while k < ranges.count:
+    let w = ranges.write_at.get(k) ?: 0
+    end = ranges.write_at.get(k.add(1, saturate)) ?: 0
+    while w < end:
+      web = ranges.write_webs.get(w) ?: -1
+      if web >= 0 and web < n:
+        putWord(mut writes, web, (writes.get(web) ?: 0).add(1, saturate))
+        putWord(mut at, web, k)
+      now w = w.add(1, saturate)
+    now k = k.add(1, saturate)
+  let mut word: List<int> = []
+  let i = 0
+  while i < n:
+    if (writes.get(i) ?: 0) == 1 and (registers.get(i) ?: 0) < 0:
+      op = ops.get(ranges.from.add(at.get(i) ?: -1, saturate))
+      if op is FrameAddr and (ranges.webs.get(i)?.start ?: 0) > 0:
+        if word.length() == 0: now word = filled(n, -1)
+        putWord(mut word, i, op.at)
+    now i = i + 1
+  word
+
+// The web of value `v` where op `k` of the function (its `Enter` is op 0)
+// reads it, or -1.
+pub fn readWeb(a: Allocation, k: int, v: int) -> int:
+  let r = a.ranges.read_at.get(k) ?: 0
+  end = a.ranges.read_at.get(k.add(1, saturate)) ?: 0
+  while r < end:
+    if (a.ranges.reads.get(r) ?: -1) == v: return a.ranges.read_webs.get(r) ?: -1
+    now r = r.add(1, saturate)
+  -1
+
+// The register value `v` is in where op `k` of the function (its `Enter`
+// is op 0) reads it, or -1 for its slot.
+//
+// It and the two below read `a.ranges`' lists through the parameter rather
+// than binding `a.ranges` to a local: lsc2 copies a bound struct, which
+// retains and then releases each of its eleven lists, and the emitters call
+// it and `writeRegister` for every operand of every op.
+pub fn readRegister(a: Allocation, k: int, v: int) -> int:
+  let r = a.ranges.read_at.get(k) ?: 0
+  end = a.ranges.read_at.get(k.add(1, saturate)) ?: 0
+  while r < end:
+    if (a.ranges.reads.get(r) ?: -1) == v:
+      return a.registers.get(a.ranges.read_webs.get(r) ?: -1) ?: -1
+    now r = r.add(1, saturate)
+  -1
+
+// The register op `k`'s write `j` goes into, in the order `pushValues`
+// gives them, or -1 for its value's slot.
+pub fn writeRegister(a: Allocation, k: int, j: int) -> int:
+  w = (a.ranges.write_at.get(k) ?: 0).add(j, saturate)
+  if w >= (a.ranges.write_at.get(k.add(1, saturate)) ?: 0): return -1
+  a.registers.get(a.ranges.write_webs.get(w) ?: -1) ?: -1
+
+// The registers op `k`'s writes go into, as a set: bit n for register n.
+pub fn writtenRegisters(a: Allocation, k: int) -> int:
+  let set = 0
+  let w = a.ranges.write_at.get(k) ?: 0
+  end = a.ranges.write_at.get(k.add(1, saturate)) ?: 0
+  while w < end:
+    r = a.registers.get(a.ranges.write_webs.get(w) ?: -1) ?: -1
+    if r >= 0 and r < 64: now set = set.bitOr(1.shiftLeft(r, wrap))
+    now w = w.add(1, saturate)
+  set
+
+// Whether register `r` is in the set `set`.
+fn holds(set: int, r: int) -> bool:
+  r >= 0 and r < 64 and set.bitAnd(1.shiftLeft(r, wrap)) != 0
+
+// The registers each web of `ranges` may take (`x86Allocation`,
+// `arm64Allocation`): none for a web that starts at 0, live into the
+// `Enter`'s block, whose first read on that path finds its slot as it was,
+// as with no allocator; else `callee` for one live across a call
+// (`Web.calls` > 0), unless it is `reloaded`, or `usable`; less those each
+// marked op in its interval writes, from op (start + 1) / 2 to
+// (end - 1) / 2. `marked` holds the marked ops by place, in order,
+// `marked_sets` what each writes, and `marked_before` how many come before
+// each op, so the first in an interval is a lookup. Once a web's set is
+// empty, no op can take more. A call-like op is marked only with the
+// registers a call keeps that it writes, so a web that may be reloaded
+// keeps the registers a call changes in its set.
+fn webRegisters(
+  ranges: LiveRanges
+  usable: int
+  callee: int
+  marked: List<int>
+  marked_sets: List<int>
+  marked_before: List<int>
+  reload: Reloading
+) -> List<int>:
+  mut allowed: List<int> = []
+  for web in ranges.webs:
+    let set = 0
+    if web.start >= 1:
+      now set = usable
+      if web.calls > 0 and not reloaded(ranges, web, reload): now set = callee
+      low = web.start.add(1, saturate) / 2
+      high = web.end.sub(1, saturate) / 2
+      let i = marked_before.get(low) ?: marked.length()
+      while i < marked.length() and set != 0:
+        place = marked.get(i) ?: break
+        if place > high: break
+        now set = set.bitAnd((marked_sets.get(i) ?: 0).bitNot())
+        now i = i.add(1, saturate)
+    now allowed.push(set)
+  allowed
+
+// Whether a target reloads values after calls, and below which value
+// number (the function's `Enter.kept`) it may: a value at or past it may
+// live below the stack pointer on x86_64 (target_x86_64.lsc,
+// `valueMem`), where nothing is kept across a call.
+pub struct Reloading:
+  on: bool
+  kept: int
+
+// No web is reloaded (arm64, whose ten registers a call keeps hold its
+// loops' values).
+pub fn noReloading() -> Reloading:
+  Reloading(on: false, kept: 0)
+
+// Whether `web`, live across calls, may take a register a call changes:
+// its value's slot then holds its value at each call it is live across,
+// stored there at the call or at each of its writes (`savedAtCalls`), and
+// after the call it is loaded back from there (target_x86_64.lsc,
+// `emitSplits`). Only where
+// the calls it spans are known (`LiveRanges.across_at`), its value is
+// below `kept`, so its slot is in the frame, and its reads and writes
+// weigh more than its reloads (`Web.call_weight`), both counted by block
+// weight (10^depth, or 1 in a cold region):
+// a value read in a loop that calls on some of its paths, not one read
+// once after many calls.
+pub fn reloaded(ranges: LiveRanges, web: Web, reload: Reloading) -> bool:
+  if not reload.on or web.calls <= 0 or ranges.across_at.length() == 0: return false
+  if web.value < 0 or web.value >= reload.kept: return false
+  web.weight > web.call_weight
+
+// Whether `web`, once split around calls (`reloaded`, in a register a
+// call changes), is stored to its slot just before each call it is live
+// across rather than at each of its writes (target_x86_64.lsc,
+// `emitSaves`): where its writes, times 8, weigh at least its calls, both
+// counted by block weight (10^depth, or 1 in a cold region)
+// (`Web.write_weight`, `Web.call_weight`). Either way its
+// slot holds its value at each such call, and it is loaded back after it.
+// A save rides on a call, which costs a `call`, a `ret` and a frame
+// already, so a wrong guess this way costs a store a call; the other way,
+// a store at each write in a loop that may be three instructions long.
+// The 8 leans toward the call: a call inside a loop's inner loop or `if` weighs ten times the
+// loop, though it may run on few of the loop's passes, and with the writes at 1 time the
+// crossings the values written on each pass of such a loop kept a store
+// at each write; callgrind counts of the compare programs at 1 and at 8
+// chose 8 (Nov 21). A loop value written on every pass of a loop that
+// calls on some of its passes is saved at the calls; a value written once
+// before a loop that calls on every pass and read in it is stored at that
+// write.
+pub fn savedAtCalls(web: Web) -> bool:
+  web.write_weight.mul(8, saturate) >= web.call_weight
+
+// The registers to try first for each web (`linearScan`'s `prefer`): for
+// a web live across a call, those a call keeps (`callee`), which it can
+// take with no reload; none for the rest.
+pub fn keptFirst(ranges: LiveRanges, callee: int) -> List<int>:
+  mut prefer: List<int> = []
+  for web in ranges.webs:
+    now prefer.push(if web.calls > 0: callee else: 0)
+  prefer
+
+// The register of each web of `ranges`: `order` lists the
+// registers to give out, in the order to try them; `allowed` holds, for
+// each web, the set of those it may take (0 for its slot); `hints`
+// a register to try first, or -1; and `prefer`, for each web, the
+// registers to try before its hint and the rest of `order` (`keptFirst`),
+// or none. Webs go in order of start, then number.
+//
+// A web whose interval lies inside that of the last web of its value to
+// come to the choice of a register or its slot (its outer web), while
+// the outer web holds a register, takes the same register. Two
+// webs of one value are never live at the same point: a read that one
+// reaches from there would be reached by the other's write too, and they
+// would be one web. The outer web holds its register, from every other
+// web, through its whole interval, which holds the inner one's, so the
+// two share it safely. An interval has no holes, so a value live around a
+// loop's back edge holds its register through the whole loop; a web of
+// that value written and read inside the loop, as `now v = v + w` before
+// a later `now v = ...` of the same pass, would otherwise take a second
+// register and a move each way. A web that shares counts no further: the
+// next web of its value is weighed against the outer one. It shares only
+// a register its own allowed set holds (`holds(mask, shared)`) and, for a
+// web live across a call, one it prefers (`suits`: a register a call
+// keeps): an inner web live across a call, inside an outer web
+// that is dead there and holds a register a call changes, does not share.
+// On arm64 the allowed set alone keeps it off; on x86_64, where a reloaded
+// web's set holds the registers a call changes, `suits` does. If its
+// allowed set holds any register, it uses the ordinary choice below, which
+// may leave it in its slot, and becomes its value's last web, so the next
+// web of the value is weighed against it, not the outer one (tests:
+// `sharedCallOps`). A web whose allowed set is empty stays in its slot
+// before any of this and changes no value's last web.
+//
+// Any other web takes a free register: one is free once the web in it has
+// ended before this one starts. With none free, the lightest web in an
+// allowed register (on a tie, the one that ends last, then the higher
+// number) goes to its slot, if it is lighter than this one; else this one
+// does. A web's weight there adds the weights of the webs that share its
+// register, and when it goes to its slot, so does each of those that is
+// still live.
+pub fn linearScan(
+  ranges: LiveRanges
+  order: List<int>
+  allowed: List<int>
+  hints: List<int>
+  prefer: List<int>
+) -> List<int>:
+  webs = ranges.webs
+  mut registers = filled(webs.length(), -1)
+  // The webs by start, then number. A web starts at its first read or
+  // write, and those come in number order, unless it reaches back to the
+  // start of a block it is live into. So the webs, in number order, that
+  // start no earlier than any kept before them are in order already; the
+  // rest, each as its start and number in one word, are sorted, and the
+  // two lists merge. The word holds a start below 2^31 and a number below
+  // 2^32, which `liveRanges` keeps to (`liveOps`, `liveNodes`: a web is a
+  // set of nodes); ranges past them, which no `liveRanges` gives, leave
+  // every web in its slot.
+  mut moved: List<int> = []
+  let latest = 0
+  let top = -1
+  let n = 0
+  while n >= 0 and n < webs.length():
+    start = webs[n].start
+    if start < 0 or start > 2147483647 or n > 4294967295: return filled(webs.length(), -1)
+    if start < latest: now moved.push(start.shiftLeft(32, wrap).bitOr(n)) else: now latest = start
+    value = webs[n].value
+    if value > top: now top = value
+    now n = n + 1
+  moved_in_order = moved.sorted()
+  // The last web of each value to come to the choice of a register or its
+  // slot, that did not share, or -1 (see above).
+  mut last = filled(top.add(1, saturate), -1)
+  // The webs that share each register's web's register, a list for each
+  // register: entry i of `sharers` is a web, and entry i of
+  // `sharer_before` the entry of the one before it in that register's
+  // list, or -1; `first_sharer` the latest entry, or -1. An entry points
+  // only to an earlier one, so a walk ends. `shared_weight` is the sum of
+  // their weights, 0 where `first_sharer` is -1.
+  mut sharers: List<int> = []
+  mut sharer_before: List<int> = []
+  mut first_sharer = filled(64, -1)
+  mut shared_weight = filled(64, 0)
+  // The web in each register, by number, or -1; `taken`, those of `order`
+  // with a web, as a set.
+  mut holder = filled(64, -1)
+  let taken = 0
+  let in_order = 0
+  for r in order:
+    if r >= 0 and r < 64: now in_order = in_order.bitOr(1.shiftLeft(r, wrap))
+  let m = 0
+  now latest = 0
+  now n = 0
+  while true:
+    // The next web in number order that is not one of the moved.
+    while n >= 0 and n < webs.length():
+      if webs[n].start >= latest: break
+      now n = n + 1
+    let next = -1
+    key = moved_in_order.get(m) ?: -1
+    moved_start = key.shiftRight(32)
+    moved_number = key.bitAnd(4294967295)
+    if n >= 0 and n < webs.length():
+      start = webs[n].start
+      if key < 0 or start < moved_start or (start == moved_start and n < moved_number):
+        now next = n
+        now latest = start
+        now n = n + 1
+    if next < 0:
+      if key < 0: break
+      now next = moved_number
+      now m = m.add(1, saturate)
+    w = next
+    mask = allowed.get(w) ?: 0
+    if mask == 0 or w < 0 or w >= webs.length(): continue
+    web = webs[w]
+    // Inside its outer web's interval, it shares the outer web's register.
+    v = web.value
+    outer = last.get(v) ?: -1
+    if outer >= 0 and outer < webs.length():
+      shared = registers.get(outer) ?: -1
+      // A web live across a call shares only a register it prefers (one
+      // a call keeps): in one a call changes it would be reloaded after
+      // each call, where it can take a register a call keeps of its own.
+      preferred = prefer.get(w) ?: 0
+      suits = preferred == 0 or holds(preferred, shared)
+      if shared >= 0 and holds(mask, shared) and suits and web.end <= webs[outer].end:
+        putWord(mut registers, w, shared)
+        now sharer_before.push(first_sharer.get(shared) ?: -1)
+        putWord(mut first_sharer, shared, sharers.length())
+        now sharers.push(w)
+        weight = (shared_weight.get(shared) ?: 0).add(web.weight, saturate)
+        putWord(mut shared_weight, shared, weight)
+        continue
+    putWord(mut last, v, w)
+    // Each register of `order` whose web has ended before this one starts
+    // is free again; the rest that hold one are busy.
+    let busy = 0
+    let scan = taken
+    while scan != 0:
+      r = scan.trailingZeros()
+      bit = 1.shiftLeft(r, wrap)
+      now scan = scan.bitAnd(bit.bitNot())
+      holding = holder.get(r) ?: -1
+      if holding >= 0 and holding < webs.length():
+        if webs[holding].end < web.start:
+          putWord(mut holder, r, -1)
+          now taken = taken.bitAnd(bit.bitNot())
+        else:
+          now busy = busy.bitOr(bit)
+    free = mask.bitAnd(busy.bitNot())
+    let choice = -1
+    hint = hints.get(w) ?: -1
+    // A web live across a call takes a free register a call keeps before
+    // its hint, which it would have to reload after each call.
+    first = free.bitAnd(prefer.get(w) ?: 0)
+    if holds(free, hint) and (first == 0 or holds(first, hint)):
+      now choice = hint
+    else:
+      for r in order:
+        if holds(first, r):
+          now choice = r
+          break
+      if choice < 0:
+        for r in order:
+          if holds(free, r):
+            now choice = r
+            break
+    if choice < 0:
+      let victim = -1
+      let victim_register = -1
+      let victim_weight = 0
+      for r in order:
+        if not holds(mask, r): continue
+        held = holder.get(r) ?: -1
+        if held < 0 or held >= webs.length(): continue
+        held_weight = webs[held].weight.add(shared_weight.get(r) ?: 0, saturate)
+        if victim < 0 or lighter(webs, held, held_weight, victim, victim_weight):
+          now victim = held
+          now victim_register = r
+          now victim_weight = held_weight
+      if victim >= 0 and victim < webs.length():
+        if denser(web.weight, spanOf(web), victim_weight, spanOf(webs[victim])):
+          putWord(mut registers, victim, -1)
+          // The webs that share its register and are still live go to
+          // their slots with it; those that ended keep it.
+          let i = first_sharer.get(victim_register) ?: -1
+          while i >= 0:
+            s = sharers.get(i) ?: -1
+            if s >= 0 and s < webs.length() and webs[s].end >= web.start:
+              putWord(mut registers, s, -1)
+            before = sharer_before.get(i) ?: -1
+            // Never true (an entry points only to an earlier one); it
+            // shows that the walk ends.
+            if before >= i:
+              break
+            now i = before
+          now choice = victim_register
+    if choice >= 0:
+      putWord(mut registers, w, choice)
+      putWord(mut holder, choice, w)
+      if (first_sharer.get(choice) ?: -1) >= 0:
+        putWord(mut first_sharer, choice, -1)
+        putWord(mut shared_weight, choice, 0)
+      if holds(in_order, choice): now taken = taken.bitOr(1.shiftLeft(choice, wrap))
+  registers
+
+// Whether web `a`, of weight `a_weight` with the webs that share its
+// register, goes to its slot before web `b`, of weight `b_weight`: it
+// weighs less, or as much and ends later, or ends there too and has the
+// higher number.
+fn lighter(webs: List<Web>, a: int, a_weight: int, b: int, b_weight: int) -> bool:
+  if a < 0 or a >= webs.length(): return false
+  if b < 0 or b >= webs.length(): return true
+  a_span = spanOf(webs[a])
+  b_span = spanOf(webs[b])
+  if denser(b_weight, b_span, a_weight, a_span): return true
+  if denser(a_weight, a_span, b_weight, b_span): return false
+  if webs[a].end != webs[b].end: return webs[a].end > webs[b].end
+  a > b
+
+// The positions web `w`'s interval covers, at least 1.
+fn spanOf(w: Web) -> int:
+  span = w.end.sub(w.start, saturate).add(1, saturate)
+  if span < 1: return 1
+  span
+
+// Whether a web of weight `a_weight` over `a_span` positions is denser,
+// more reads and writes for each position it holds a register, than one
+// of `b_weight` over `b_span`: a_weight / a_span > b_weight / b_span,
+// compared as products, so a short web read often outranks a long one
+// read the same number of times. Spill choices weigh this density, as
+// LLVM's spill weights divide by an interval's size: by total weight, a
+// loop's long-lived values took every register from the loop's short
+// temporaries, which then went to their slots one store and one load at
+// a time.
+fn denser(a_weight: int, a_span: int, b_weight: int, b_span: int) -> bool:
+  a_weight.mul(b_span, saturate) > b_weight.mul(a_span, saturate)
+
+// One move of a parallel move, into register `to`: from register `from`,
+// or, where `from` is -1, of `operand`, a constant or a value in its frame
+// slot.
+pub struct Move:
+  to: int
+  from: int
+  operand: Operand
+
+// The moves of the parallel move `moves` one after another: every move reads its
+// register before any move writes it, so a source that is also a target goes first. Where every
+// move left waits on another, they form cycles, and one source goes to `scratch`
+// first, which must be no move's target and free to write. A `scratch` of
+// -1 is none, for moves with no register free: then only cycles are an
+// error. The moves from a constant or a slot read no register, so they go
+// last. Two moves into one register are an error.
+pub fn sequenced(moves: List<Move>, scratch: int) -> List<Move> | CodegenError:
+  let mut pending: List<Move> = []
+  mut loads: List<Move> = []
+  let targets = 0
+  for m in moves:
+    if holds(targets, m.to):
+      return CodegenError(message: f'lsc2 found two moves into register ${m.to}')
+    if m.to < 0 or m.to >= 64 or m.to == scratch:
+      return CodegenError(
+        message: f'lsc2 has no move into register ${m.to} past scratch ${scratch}'
+      )
+    now targets = targets.bitOr(1.shiftLeft(m.to, wrap))
+    if m.from < 0: now loads.push(m) elif m.from != m.to: now pending.push(m)
+  mut out: List<Move> = []
+  while pending.length() > 0:
+    let sources = 0
+    for m in pending:
+      now sources = sources.bitOr(1.shiftLeft(m.from, wrap))
+    let mut waiting: List<Move> = []
+    for m in pending:
+      if holds(sources, m.to): now waiting.push(m) else: now out.push(m)
+    if waiting.length() == pending.length():
+      // Every target is still a source: the moves are cycles. The first
+      // one's source goes to `scratch`, and each move from it reads it
+      // there.
+      if scratch < 0:
+        return CodegenError(message: "lsc2 found moves in a cycle and no register free to break it")
+      first = waiting.get(0) ?: break
+      now out.push(Move(to: scratch, from: first.from, operand: first.operand))
+      mut freed: List<Move> = []
+      for m in waiting:
+        if m.from == first.from:
+          now freed.push(Move(to: m.to, from: scratch, operand: m.operand))
+        else:
+          now freed.push(m)
+      now waiting = freed
+    now pending = waiting
+  out.concat(loads)

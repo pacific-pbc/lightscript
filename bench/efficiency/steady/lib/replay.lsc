@@ -1,0 +1,158 @@
+error struct ReplayFull:
+  capacity: int
+
+error struct BadOffset:
+  offset: uint64
+
+error struct ReplayGap:
+  oldest: uint64
+
+struct Replay:
+  capacity: int
+  mut base: uint64
+  mut end: uint64
+  mut size: int
+  mut head: Data | null
+  mut chunks: Queue<Data>
+
+  fn length(self) -> int:
+    self.size
+
+  fn sent(self) -> uint64:
+    self.end
+
+  fn add(mut self, bytes: Bytes) -> Data | ReplayFull:
+    if bytes.length() > self.capacity.sub(self.size, saturate):
+      return ReplayFull(capacity: self.capacity)
+    offset = self.end
+    end = offset.add(uint64(bytes.length()), checked) ?: return ReplayFull(capacity: self.capacity)
+    frame = Data(offset: offset, bytes: bytes)
+    if bytes.length() > 0:
+      mut incoming = self.chunks.incoming
+      now self.chunks.incoming = []
+      let tail = now incoming.pop()
+      if tail is Data:
+        (
+          if tail.bytes.length().add(bytes.length(), saturate) <= maxData():
+            start = tail.offset
+            let combined = tail.bytes
+            // Pop the tail and release its Data wrapper before concatenation.
+            // concat_owned can then reuse the buffer and grow it geometrically.
+            now tail = null
+            now combined = combined + bytes
+            now incoming.push(Data(offset: start, bytes: combined))
+          else:
+            now incoming.push(tail)
+            now incoming.push(frame)
+        )
+      else:
+        now incoming.push(frame)
+      now self.chunks.incoming = incoming
+    now self.size = self.size.add(bytes.length(), saturate)
+    now self.end = end
+    frame
+
+  fn ack(mut self, offset: uint64) -> null | BadOffset:
+    if offset <= self.base: return null
+    if offset > self.end: return BadOffset(offset: offset)
+    drop = offset.sub(self.base, checked) ?: return BadOffset(offset: offset)
+    count = drop.to(int, checked) ?: return BadOffset(offset: offset)
+    // Copying the entire 16 MiB buffer on Ack/add/resend exhausted the
+    // 64 MiB heap under duplex pressure: silent SIGKILL looked like a stall.
+    // Drop acknowledged chunks; only a partially acknowledged chunk is copied.
+    mut chunks = self.chunks
+    now self.chunks = emptyReplayChunks()
+    let head = self.head
+    if head is null: now head = queuePop(mut chunks)
+    while head is Data:
+      end = head.offset.add(uint64(head.bytes.length()), saturate)
+      if end <= offset:
+        now head = queuePop(mut chunks)
+      else:
+        if head.offset < offset:
+          skip = offset.sub(head.offset, saturate).to(int, checked) ?: 0
+          bytes = head.bytes.slice(skip, head.bytes.length()) ?: "".bytes()
+          now head = Data(offset: offset, bytes: bytes)
+        break
+    now self.head = head
+    now self.chunks = chunks
+    now self.size = self.size.sub(count, saturate)
+    now self.base = offset
+    null
+
+  fn resend(self, from: uint64) -> Bytes | ReplayGap | BadOffset:
+    self.resendChunk(from, self.capacity)
+
+  fn resendChunk(self, from: uint64, maximum: int) -> Bytes | ReplayGap | BadOffset:
+    if from < self.base: return ReplayGap(oldest: self.base)
+    if from > self.end: return BadOffset(offset: from)
+    if maximum < 0: return BadOffset(offset: from)
+    if maximum == 0 or from == self.end: return "".bytes()
+    let bytes = "".bytes()
+    head = self.head
+    if head is Data:
+      if head.offset.add(uint64(head.bytes.length()), saturate) > from:
+        now bytes = replayPart(head, from, maximum)
+    if bytes.length() >= maximum: return bytes
+    // Seek by chunk end in stream order, even though outgoing is reversed.
+    // Seek in O(log(chunks)); visit only chunks that supply output.
+    let index = self.chunks.outgoing.length().sub(
+      replayStart(self.chunks.outgoing, from, true)
+      saturate
+    )
+    while index > 0 and bytes.length() < maximum:
+      now index = index - 1
+      chunk = self.chunks.outgoing.get(index)
+      if chunk is Data:
+        now bytes = bytes + replayPart(chunk, from, maximum.sub(bytes.length(), saturate))
+    if bytes.length() >= maximum: return bytes
+    now index = replayStart(self.chunks.incoming, from, false)
+    while index < self.chunks.incoming.length() and bytes.length() < maximum:
+      chunk = self.chunks.incoming.get(index)
+      if chunk is Data:
+        now bytes = bytes + replayPart(chunk, from, maximum.sub(bytes.length(), saturate))
+      now index = index + 1
+    bytes
+
+// Return the first logical index whose chunk ends after from.
+fn replayStart(chunks: List<Data>, from: uint64, reverse: bool) -> int:
+  let low = 0
+  let high = chunks.length()
+  while low < high:
+    middle = low.add(high.sub(low, saturate) / 2, saturate)
+    index = if reverse: chunks.length().sub(middle.add(1, saturate), saturate) else: middle
+    chunk = chunks.get(index) ?: return chunks.length()
+    if chunk.offset.add(uint64(chunk.bytes.length()), saturate) <= from:
+      now low = middle.add(1, saturate)
+    else:
+      now high = middle
+  low
+
+fn replayPart(chunk: Data, from: uint64, maximum: int) -> Bytes:
+  skip = from.sub(chunk.offset, saturate)
+  if skip >= uint64(chunk.bytes.length()): return "".bytes()
+  start = skip.to(int, checked) ?: return "".bytes()
+  limit = start.add(maximum, saturate)
+  end = if limit < chunk.bytes.length(): limit else: chunk.bytes.length()
+  chunk.bytes.slice(start, end) ?: "".bytes()
+
+fn emptyReplayChunks() -> Queue<Data>:
+  empty: List<Data> = []
+  Queue(incoming: empty, outgoing: empty)
+
+fn newReplay(capacity: int) -> Replay:
+  Replay(capacity: capacity, base: 0, end: 0, size: 0, head: null, chunks: emptyReplayChunks())
+
+struct Inbox:
+  mut received: uint64
+
+  fn accept(mut self, frame: Data) -> Bytes | BadOffset:
+    offset = frame.offset
+    if offset > self.received: return BadOffset(offset: offset)
+    end = offset.add(uint64(frame.bytes.length()), checked) ?: return BadOffset(offset: offset)
+    if end <= self.received: return "".bytes()
+    skip = self.received.sub(offset, checked) ?: return BadOffset(offset: offset)
+    index = skip.to(int, checked) ?: return BadOffset(offset: offset)
+    bytes = frame.bytes.slice(index, frame.bytes.length()) ?: return BadOffset(offset: offset)
+    now self.received = end
+    bytes

@@ -1,0 +1,174 @@
+import codegen
+
+// `lsc2KeepStatic(x)`: a compiler-internal builtin that only lsc2's own
+// source may call. It gives the buffers that the struct `x`'s own fields
+// hold, and those of the fields of each struct that `x` holds inline, the
+// heap's static count (runtime/heap.lsc, `markStatic`; heap.lsc,
+// `dataCount`), so retain and release skip them from then on. Lowering
+// calls it once on its `TypeFacts` before the parallel instance jobs
+// start (lower_cache.lsc, `lowerReusing`): every job retains and releases
+// the buffers that value holds, and 8 to 16 workers contending on those
+// count words cost seconds of CPU in a large program's lowering (T2C).
+//
+// Why a builtin and not a `mem.*` capability operation: it is a hint
+// lsc2 gives its own build, not a feature of the language, and a
+// capability would have to be listed by every function from lowering up
+// to `main`. So it is refused in any file outside compiler/lsc2/, and kept
+// out of `lsc doc`'s names (a program elsewhere may name its own function
+// `lsc2KeepStatic`, which its calls then reach).
+//
+// Why marking is safe while other threads retain and release the same
+// buffers: the marker holds a reference to the value (through `l.facts`)
+// for the whole walk, and marks each buffer with one plain load and one
+// plain store. A retain after the store keeps both static bits; a retain
+// or release between the load and the store is overwritten by it; a
+// release after it clears bit 61 at most, leaving a huge count that never
+// reaches 0, a leak of a value meant to live, never a free. A free during
+// the mark would need the count to reach 0 while `l.facts` holds it,
+// which cannot happen. A marked buffer is never freed, and any later write
+// under it copies first, as a write under a shared buffer does, so the
+// value still behaves as a value.
+//
+// Bootstrap: the seed release that builds lsc2's stage 1 does not know
+// this builtin, so lsc2 declares a function of the name that does nothing
+// (`lsc2KeepStatic` below). The seed's build calls that. A compiler that
+// knows the builtin types each call of the name in compiler/lsc2's files
+// as the builtin, whatever function of the name the program declares, and
+// records it in the call's resolution (`keepStaticResolved`); its native
+// lowering, its frees and its JS target follow that record, not the call's
+// name or callee, so the stand-in, generic or not, is never called there.
+// Once the pinned seed knows the builtin, the
+// declaration can go.
+
+// The builtin's name.
+fn keepStaticName() -> str:
+  "lsc2KeepStatic"
+
+// What the typer records as the resolution of a call it typed as the
+// builtin (typer_scope.lsc, `noteResolved`; `Typed.methods`,
+// `TypeFacts.methods`), which lowering and the JS target follow.
+fn keepStaticResolved() -> str:
+  "KeepStatic"
+
+// Whether the typer typed call `id` as the builtin (`keepStaticResolved`).
+fn isKeepStaticCall(facts: TypeFacts, id: int) -> bool:
+  facts.methods.get(id) == keepStaticResolved()
+
+// The seed's stand-in for the builtin (module doc, "Bootstrap"). Generic,
+// so the seed's build of lsc2's tests, which call it on a struct of their
+// own, checks. A compiler that knows the builtin never calls it from
+// compiler/lsc2.
+fn lsc2KeepStatic<T>(value: T) -> null:
+  null
+
+// Whether `path`, a file of the program as the build names it, is one of
+// lsc2's own: under `compiler/lsc2/` of the tree being built, written
+// from the repository's root (`compiler/lsc2/lower.lsc`, perhaps after
+// `./`) or by a longer path that holds that folder.
+fn keepStaticFile(path: str) -> bool:
+  p = if path.startsWith("./"): path.slice(2, path.length()) ?: path else: path
+  p.startsWith("compiler/lsc2/") or p.contains("/compiler/lsc2/")
+
+// Whether the call at node `id` is in one of lsc2's own files
+// (`keepStaticFile`), found by its line in the joined text. A program
+// whose files are not known is not lsc2.
+fn keepStaticAllowed(self: Typer, id: int) -> bool:
+  files = self.program.files
+  starts = self.program.file_starts
+  if files.length() == 0 or files.length() != starts.length(): return false
+  n = self.nodeAt(id)
+  file = files.get(fileIndexAt(starts, n.line)) ?: return false
+  keepStaticFile(file)
+
+// The help under a refused `lsc2KeepStatic`.
+fn keepStaticHelp() -> str:
+  "`lsc2KeepStatic(x)` is internal to lsc2, the compiler: only its own files, under compiler/lsc2/, may call it; it takes one struct value"
+
+// Types `lsc2KeepStatic(x)` at node `id`: one argument, a struct (not a
+// union, so the walk knows its fields), in one of lsc2's own files; it
+// gives `null`. Elsewhere, where the program declares no function of the
+// name, the call is refused; where it does, the caller calls that
+// function instead (`call`).
+fn typeKeepStatic(mut self: Typer, mut env: Env, id: int, args: List<int>) -> Typing | Diagnostic:
+  if not self.keepStaticAllowed(id):
+    return withHelp(
+      self.at(
+        id
+        "`lsc2KeepStatic` is internal to lsc2: a program outside compiler/lsc2/ cannot call it"
+      )
+      keepStaticHelp()
+    )
+  self.checkWait(id, keepStaticName(), false)!
+  if args.length() != 1:
+    return withHelp(
+      self.at(id, f'`lsc2KeepStatic` takes 1 argument, found ${args.length()}')
+      keepStaticHelp()
+    )
+  arg = args.get(0) ?: -1
+  t = (now self.expr(mut env, arg, -1))!
+  if env.kind(t.ty) != "adt":
+    return withHelp(
+      self.at(
+        arg
+        f'`lsc2KeepStatic` takes a struct, found `${env.text(t.ty)}`; narrow a union first'
+      )
+      keepStaticHelp()
+    )
+  now self.noteResolved(id, keepStaticResolved())
+  Typing(ty: tyUnit(), range: rangeEmpty())
+
+// `lsc2KeepStatic(x)`'s code: `x`, then each buffer its fields hold
+// becomes static (`keepFieldsStatic`, one struct deep). It gives `null`.
+fn lowerKeepStatic(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  arg: int
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  ty = facts.types.get(arg) ?: tyNever()
+  value = lowerNode(mut l, f, arg)!
+  // A struct is an address (`isAggregate`).
+  keepFieldsStatic(mut l, facts, value, ty, 1)
+  now l.release(mark)
+  nothing()
+
+// The buffer of each field of the struct at `addr`, of type `ty`, that
+// holds one directly (a String, Bytes, list, map or set) becomes static
+// (lower_constants.lsc, `markBuffer`); where `depth` is above 0, so does
+// each of a struct field's own, held inline, at `depth - 1`. It goes no
+// deeper: no list's elements, map's entries or index buffers, union's
+// member or error trace, which the jobs reach through these buffers, and
+// whose counts they leave alone unless they copy them out.
+fn keepFieldsStatic(mut l: Lowering, facts: TypeFacts, addr: codegen.Operand, ty: int, depth: int):
+  if kindOf(facts, ty) != "adt": return
+  shape = facts.shapes.get(ty) ?: return
+  let i = 0
+  for field in shape.types:
+    offset = shape.offsets.get(i) ?: 0
+    now i = i.add(1, saturate)
+    k = kindOf(facts, field)
+    mark = l.values
+    if k == "List" or k == "Bytes" or k == "String" or k == "Map" or k == "Set":
+      // A list's, a String's or Bytes' first word is its buffer; a map or
+      // a set is its buffer's address.
+      buffer = now l.value()
+      now l.add(codegen.Load(dst: buffer, addr: addr, offset: offset, width: 8, signed: false))
+      done = now l.fresh()
+      markBuffer(mut l, buffer, done)
+      now l.add(codegen.Place(label: done))
+    elif k == "adt" and depth > 0:
+      keepFieldsStatic(mut l, facts, offsetOf(mut l, addr, offset), field, depth.sub(1, saturate))
+    now l.release(mark)
+
+// How `LSC_KEEP_FACTS_STATIC` asks lowering to mark its `TypeFacts`
+// static before the parallel jobs (`lowerReusing`): on, or nothing,
+// marks; off, the kill switch, does not. Any other value is refused by
+// `main` before any work (lsc_switches.lsc), so a misspelt `off` never
+// leaves it on.
+fn keepFactsStatic[env]() -> bool:
+  keepFactsStaticMode(lscSwitchMode("LSC_KEEP_FACTS_STATIC"))
+
+// `LSC_KEEP_FACTS_STATIC`'s value `mode` as `keepFactsStatic` reads it.
+fn keepFactsStaticMode(mode: str) -> bool:
+  mode != "off"

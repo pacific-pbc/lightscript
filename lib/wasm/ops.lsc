@@ -1,0 +1,401 @@
+// The run loop's helpers: memory, tables, segments and the generic
+// path's dispatch.
+
+fn takeMemory(mut memories: List<MemInst>, at: int) -> Bytes:
+  if at < 0 or at >= memories.length(): return Bytes()
+  m = memories[at]
+  now memories[at] = MemInst(max: m.max, data: Bytes())
+  m.data
+
+fn putMemory(mut memories: List<MemInst>, at: int, data: Bytes):
+  if at >= 0 and at < memories.length():
+    now memories[at] = MemInst(max: memories[at].max, data: data)
+
+// The effective address of an access: the operand as a u32, plus the
+// offset.
+fn effective(base: int64, offset: int64) -> int:
+  int(asU32(base)).add(int(offset.max(0).min(4294967295)), saturate)
+
+fn oob() -> Trapped:
+  trap("out of bounds memory access")
+
+fn tableOob() -> Trapped:
+  trap("out of bounds table access")
+
+// The narrow and float loads, 0x2a to 0x35; the run loop does `i32.load`
+// and `i64.load` itself.
+fn loadValue(mem: Bytes, op: int64, ea: int) -> int64 | Trapped:
+  if op:
+    | == 0x2a: int64(mem.u32Le(ea) ?: return oob())
+    | == 0x2b: (mem.u64Le(ea) ?: return oob()).to(int64, wrap)
+    | == 0x2c: int64((mem.get(ea) ?: return oob()).to(int8, wrap))
+    | == 0x2d: int64(mem.get(ea) ?: return oob())
+    | == 0x2e: int64(mem.i16Le(ea) ?: return oob())
+    | == 0x2f: int64(mem.u16Le(ea) ?: return oob())
+    | == 0x30: int64((mem.get(ea) ?: return oob()).to(int8, wrap))
+    | == 0x31: int64(mem.get(ea) ?: return oob())
+    | == 0x32: int64(mem.i16Le(ea) ?: return oob())
+    | == 0x33: int64(mem.u16Le(ea) ?: return oob())
+    | == 0x34: int64(mem.i32Le(ea) ?: return oob())
+    | else: int64(mem.u32Le(ea) ?: return oob())
+
+// The narrow and float stores, 0x38 to 0x3e; the run loop does
+// `i32.store` and `i64.store` itself.
+fn storeValue(mut mem: Bytes, op: int64, ea: int, v: int64) -> null | Trapped:
+  ok = if op:
+    | == 0x38: now mem.setU32Le(ea, v.to(uint32, wrap))
+    | == 0x39: now mem.setU64Le(ea, v.to(uint64, wrap))
+    | == 0x3a: now mem.set(ea, v.to(uint8, wrap))
+    | == 0x3b: now mem.setU16Le(ea, v.to(uint16, wrap))
+    | == 0x3c: now mem.set(ea, v.to(uint8, wrap))
+    | == 0x3d: now mem.setU16Le(ea, v.to(uint16, wrap))
+    | else: now mem.setU32Le(ea, v.to(uint32, wrap))
+  if not ok: return oob()
+  null
+
+// Whether `at` to `at + n` lies within `size`.
+fn inBounds(at: int64, n: int64, size: int) -> bool:
+  at >= 0 and n >= 0 and at <= int64(size) and n <= int64(size).sub(at, saturate)
+
+// 64 KiB of zeros. `Bytes(size: n)` writes its bytes one at a time (the
+// runtime's memset, about 6 instructions a byte: three quarters of
+// instantiating wasm-w1's hello, a profile on Nov 15), while an append
+// copies 32 bytes at a time; so a 4 KiB piece is made the first way and
+// copied 16 times.
+fn zeroPage() -> Bytes:
+  piece = Bytes(size: 4096)
+  mut page = Bytes.withCapacity(65536)
+  let i = 0
+  while i < 16:
+    now page.append(piece)
+    now i = i + 1
+  page
+
+// `pages` pages of zeros, a new memory's bytes, made as `zeroPage` makes
+// one.
+fn zeroPages(pages: int in 0..32767) -> Bytes:
+  if pages == 0: return Bytes()
+  page = zeroPage()
+  if pages == 1: return page
+  mut out = Bytes.withCapacity(pages * 65536)
+  let i = 0
+  while i < pages:
+    now out.append(page)
+    now i = i + 1
+  out
+
+fn memoryGrow(mut mem: Bytes, max: int | null, limit: int, by: int64) -> int64:
+  pages = mem.length() / 65536
+  if by < 0 or by > 65536: return -1
+  // Growing by nothing allocates nothing.
+  if by == 0:
+    return int64(pages)
+  want = pages + int(by)
+  top = (max ?: 65536).min(limit)
+  if want > top: return -1
+  extra = int(by) * 65536
+  if extra < 0 or extra > 2147483647 or mem.length() > 2147483647 - extra: return -1
+  // A page at a time from one zero page, so growing allocates no second
+  // buffer the size of the growth.
+  zero = zeroPage()
+  let added = 0
+  while added < int(by):
+    now mem.append(zero)
+    now added = added + 1
+  int64(pages)
+
+fn memoryFill(mut mem: Bytes, d: int64, value: int64, n: int64) -> null | Trapped:
+  if not inBounds(d, n, mem.length()): return oob()
+  count = int(n.max(0).min(2147483647))
+  start = int(d.max(0).min(2147483647))
+  // In pieces of at most 64 KiB from one filled buffer, so a fill
+  // allocates no copy of the range.
+  piece = Bytes(size: count.min(chunkBytes()), fill: value.to(uint8, wrap))
+  let done = 0
+  while done < count:
+    len = (count - done).min(chunkBytes())
+    _ = now mem.setBytes(start.add(done, saturate), piece, 0, len)
+    now done = done.add(len, saturate)
+  null
+
+fn memoryCopy(mut mem: Bytes, d: int64, s: int64, n: int64) -> null | Trapped:
+  if not inBounds(d, n, mem.length()) or not inBounds(s, n, mem.length()): return oob()
+  count = int(n.max(0).min(2147483647))
+  from = int(s.max(0).min(2147483647))
+  to = int(d.max(0).min(2147483647))
+  // In pieces of at most 64 KiB, from the end when the ranges overlap
+  // with the destination above, so each piece is read before it is
+  // overwritten and no copy of the whole range is made.
+  let done = 0
+  while done < count:
+    len = (count - done).min(chunkBytes())
+    off = if to > from: count.sub(done, saturate).sub(len, saturate) else: done
+    piece = (
+      mem.slice(from.add(off, saturate), from.add(off, saturate).add(len, saturate))
+      ?: return oob()
+    )
+    _ = now mem.setBytes(to.add(off, saturate), piece)
+    now done = done.add(len, saturate)
+  null
+
+fn memoryInitInto(mut mem: Bytes, data: Bytes, d: int64, s: int64, n: int64) -> bool:
+  if not inBounds(s, n, data.length()) or not inBounds(d, n, mem.length()): return false
+  if n > 0:
+    from = int(s.max(0).min(2147483647))
+    to = from.add(int(n.max(0).min(2147483647)), saturate)
+    _ = now mem.setBytes(int(d.max(0).min(2147483647)), data, from, to)
+  true
+
+fn tableInitInto(mut refs: List<int64>, items: List<int64>, d: int64, s: int64, n: int64) -> bool:
+  if not inBounds(s, n, items.length()) or not inBounds(d, n, refs.length()): return false
+  let i = 0
+  count = int(n.max(0).min(2147483647))
+  from = int(s.max(0).min(2147483647))
+  to = int(d.max(0).min(2147483647))
+  while i < count:
+    at = to.add(i, saturate)
+    if at < refs.length(): now refs[at] = items.get(from.add(i, saturate)) ?: null_ref
+    now i = i + 1
+  true
+
+fn setTable(mut tables: List<TableInst>, at: int, refs: List<int64>):
+  if at >= 0 and at < tables.length():
+    now tables[at] = TableInst(elem: tables[at].elem, max: tables[at].max, refs: refs)
+
+// The store-level forms, for instantiation's active segments.
+fn storeTableInit(mut s: Store, table: int, elem: int, d: int64, from: int64, n: int64) -> bool:
+  items = s.elems.get(elem) ?: []
+  if table < 0 or table >= s.tables.length(): return false
+  if not inBounds(from, n, items.length()) or not inBounds(d, n, tableSize(s.tables, table)):
+    return false
+  mut tables = s.tables
+  now s.tables = []
+  mut refs = takeRefs(mut tables, table)
+  _ = tableInitInto(mut refs, items, d, from, n)
+  setTable(mut tables, table, refs)
+  now s.tables = tables
+  true
+
+fn dropElem(mut s: Store, at: int):
+  if at >= 0 and at < s.elems.length():
+    // Taken out first, so the write changes the one list in place.
+    mut elems = s.elems
+    now s.elems = []
+    if at < elems.length(): now elems[at] = []
+    now s.elems = elems
+
+fn dropData(mut s: Store, at: int):
+  if at >= 0 and at < s.datas.length():
+    mut datas = s.datas
+    now s.datas = []
+    if at < datas.length(): now datas[at] = Bytes()
+    now s.datas = datas
+
+fn slotAt(stack: List<int64>, sp: int, depth: int) -> int64:
+  stack.get(sp.sub(depth, saturate)) ?: 0
+
+// Every operation the run loop doesn't do itself: gives (pc, sp) after it.
+fn step(
+  mut stack: List<int64>
+  mut mem: Bytes
+  mut tables: List<TableInst>
+  mut s: Store
+  memories: List<MemInst>
+  op: int64
+  a: int64
+  code: List<int64>
+  pc: int
+  sp: int
+  mem_at: int
+) -> (int, int) | Trapped:
+  next = pc.add(1, saturate)
+  // The integer operations that can trap, division and remainder; the
+  // rest of the integer operations, loads and stores have register forms
+  // in the run loop (compile.lsc).
+  if op >= 0x6d and op <= 0x70:
+    v = i32Binary(op, slotAt(stack, sp, 2), slotAt(stack, sp, 1))!
+    putSlot(mut stack, sp.sub(2, saturate), v)
+    return (next, sp.sub(1, saturate))
+  if op >= 0x7f and op <= 0x82:
+    v = i64Binary(op, slotAt(stack, sp, 2), slotAt(stack, sp, 1))!
+    putSlot(mut stack, sp.sub(2, saturate), v)
+    return (next, sp.sub(1, saturate))
+  if (op >= 0x5b and op <= 0x60) or (op >= 0x92 and op <= 0x98):
+    putSlot(
+      mut stack
+      sp.sub(2, saturate)
+      f32Binary(op, slotAt(stack, sp, 2), slotAt(stack, sp, 1))
+    )
+    return (next, sp.sub(1, saturate))
+  if (op >= 0x61 and op <= 0x66) or (op >= 0xa0 and op <= 0xa6):
+    putSlot(
+      mut stack
+      sp.sub(2, saturate)
+      f64Binary(op, slotAt(stack, sp, 2), slotAt(stack, sp, 1))
+    )
+    return (next, sp.sub(1, saturate))
+  if op >= 0x8b and op <= 0x91:
+    putSlot(mut stack, sp.sub(1, saturate), f32Unary(op, slotAt(stack, sp, 1)))
+    return (next, sp)
+  if op >= 0x99 and op <= 0x9f:
+    putSlot(mut stack, sp.sub(1, saturate), f64Unary(op, slotAt(stack, sp, 1)))
+    return (next, sp)
+  if (op >= 0xa7 and op <= 0xbf) or (op >= prefix_fc and op <= prefix_fc + 7):
+    v = convert(op, slotAt(stack, sp, 1))!
+    putSlot(mut stack, sp.sub(1, saturate), v)
+    return (next, sp)
+  table = int(a.max(-1).min(2147483647))
+  if op:
+    | == 0x3f:
+      putSlot(mut stack, sp, int64(mem.length() / 65536))
+      (next, sp.add(1, saturate))
+    | == 0x40:
+      max = (memories.get(mem_at)?.max) ?: null
+      if mem_at < 0: return trap("unknown memory")
+      pages = mem.length() / 65536
+      left = s.limits.memory_pages.sub(s.memory_pages_used, saturate).max(0)
+      r = memoryGrow(
+        mut mem
+        max
+        pages.add(left, saturate).min(32767)
+        int64(asU32(slotAt(stack, sp, 1)))
+      )
+      if r >= 0:
+        now s.memory_pages_used = s.memory_pages_used.add(mem.length() / 65536 - pages, saturate)
+      putSlot(mut stack, sp.sub(1, saturate), int64(r.to(int32, wrap)))
+      (next, sp)
+    | == 0xd1:
+      putSlot(mut stack, sp.sub(1, saturate), fromBool(slotAt(stack, sp, 1) == null_ref))
+      (next, sp)
+    | == 0x25:
+      refs = (tables.get(table)?.refs) ?: []
+      i = int(asU32(slotAt(stack, sp, 1)))
+      v = refs.get(i) ?: return tableOob()
+      putSlot(mut stack, sp.sub(1, saturate), v)
+      (pc.add(2, saturate), sp)
+    | == 0x26:
+      i = int(asU32(slotAt(stack, sp, 2)))
+      if i < 0 or i >= tableSize(tables, table): return tableOob()
+      mut refs = takeRefs(mut tables, table)
+      if i < refs.length(): now refs[i] = slotAt(stack, sp, 1)
+      setTable(mut tables, table, refs)
+      (pc.add(2, saturate), sp.sub(2, saturate))
+    | else: stepBulk(mut stack, mut mem, mut tables, mut s, op, a, code, pc, sp)
+
+fn stepBulk(
+  mut stack: List<int64>
+  mut mem: Bytes
+  mut tables: List<TableInst>
+  mut s: Store
+  op: int64
+  a: int64
+  code: List<int64>
+  pc: int
+  sp: int
+) -> (int, int) | Trapped:
+  // The three operands of the bulk operations: (d, s or value, n).
+  x = slotAt(stack, sp, 3)
+  y = slotAt(stack, sp, 2)
+  z = slotAt(stack, sp, 1)
+  ux = int64(asU32(x))
+  uy = int64(asU32(y))
+  uz = int64(asU32(z))
+  table = int(a.max(-1).min(2147483647))
+  if op:
+    | == prefix_fc + 8:
+      data = s.datas.get(table) ?: Bytes()
+      ok = memoryInitInto(mut mem, data, ux, uy, uz)
+      if not ok: return oob()
+      (pc.add(2, saturate), sp.sub(3, saturate))
+    | == prefix_fc + 9:
+      dropData(mut s, table)
+      (pc.add(2, saturate), sp)
+    | == prefix_fc + 10:
+      (memoryCopy(mut mem, ux, uy, uz))!
+      (pc.add(1, saturate), sp.sub(3, saturate))
+    | == prefix_fc + 11:
+      (memoryFill(mut mem, ux, y, uz))!
+      (pc.add(1, saturate), sp.sub(3, saturate))
+    | == prefix_fc + 12:
+      elem = int((code.get(pc.add(2, saturate)) ?: -1).max(-1).min(2147483647))
+      items = s.elems.get(elem) ?: []
+      if not inBounds(uy, uz, items.length()) or not inBounds(ux, uz, tableSize(tables, table)):
+        return tableOob()
+      mut refs = takeRefs(mut tables, table)
+      _ = tableInitInto(mut refs, items, ux, uy, uz)
+      setTable(mut tables, table, refs)
+      (pc.add(3, saturate), sp.sub(3, saturate))
+    | == prefix_fc + 13:
+      dropElem(mut s, table)
+      (pc.add(2, saturate), sp)
+    | == prefix_fc + 14:
+      src = int((code.get(pc.add(2, saturate)) ?: -1).max(-1).min(2147483647))
+      if (
+        not inBounds(uy, uz, tableSize(tables, src))
+        or not inBounds(ux, uz, tableSize(tables, table))
+      ):
+        return tableOob()
+      // A copy of the source range, taken before the destination is: the
+      // same table may be both, and holding its list would copy all of it.
+      chunk = tableSlice(tables, src, uy, uz)
+      mut refs = takeRefs(mut tables, table)
+      _ = tableInitInto(mut refs, chunk, ux, 0, uz)
+      setTable(mut tables, table, refs)
+      (pc.add(3, saturate), sp.sub(3, saturate))
+    | == prefix_fc + 15:
+      // table.grow: (init, n) -> old size or -1.
+      if table < 0 or table >= tables.length():
+        return tableOob()
+      old = tableSize(tables, table)
+      left = s.limits.table_elements.sub(s.table_elements_used, saturate).max(0)
+      top = (tableMax(tables, table) ?: 4294967295).min(old.add(left, saturate))
+      if uz > int64(top.sub(old, saturate)) or uz < 0:
+        putSlot(mut stack, sp.sub(2, saturate), -1)
+        return (pc.add(2, saturate), sp.sub(1, saturate))
+      mut refs = takeRefs(mut tables, table)
+      let i: int64 = 0
+      while i < uz:
+        now refs.push(y)
+        now i = i + 1
+      now s.table_elements_used = s.table_elements_used.add(int(uz.max(0).min(100000000)), saturate)
+      setTable(mut tables, table, refs)
+      putSlot(mut stack, sp.sub(2, saturate), int64(old))
+      (pc.add(2, saturate), sp.sub(1, saturate))
+    | == prefix_fc + 16:
+      size = ((tables.get(table)?.refs)?.length()) ?: 0
+      putSlot(mut stack, sp, int64(size.min(2147483647).to(int32, wrap)))
+      (pc.add(2, saturate), sp.add(1, saturate))
+    | == prefix_fc + 17:
+      if not inBounds(ux, uz, tableSize(tables, table)): return tableOob()
+      mut refs = takeRefs(mut tables, table)
+      let i = 0
+      from = int(ux.max(0).min(2147483647))
+      count = int(uz.max(0).min(2147483647))
+      while i < count:
+        at = from.add(i, saturate)
+        if at < refs.length(): now refs[at] = y
+        now i = i + 1
+      setTable(mut tables, table, refs)
+      (pc.add(2, saturate), sp.sub(3, saturate))
+    | else: trap("illegal opcode")
+
+fn tableSize(tables: List<TableInst>, at: int) -> int:
+  ((tables.get(at)?.refs)?.length()) ?: 0
+
+// A table's references, taken out of the list so that changing them
+// copies nothing; `setTable` puts them back.
+fn takeRefs(mut tables: List<TableInst>, at: int) -> List<int64>:
+  if at < 0 or at >= tables.length(): return []
+  t = tables[at]
+  now tables[at] = TableInst(elem: t.elem, max: t.max, refs: [])
+  t.refs
+
+fn tableMax(tables: List<TableInst>, at: int) -> int | null:
+  tables.get(at)?.max
+
+// Elements `from` to `from + n` of a table, copied; the caller checked the
+// bounds.
+fn tableSlice(tables: List<TableInst>, at: int, from: int64, n: int64) -> List<int64>:
+  refs = (tables.get(at)?.refs) ?: []
+  start = int(from.max(0).min(2147483647))
+  refs.slice(start, start.add(int(n.max(0).min(2147483647)), saturate)) ?: []

@@ -1,0 +1,1637 @@
+// wal: the write-ahead log, after SQLite 3.54.0's wal.c (docs/wal.md).
+//
+// The -wal file is SQLite's: a 32-byte header, then frames of a 24-byte
+// header and one page, each checksummed in a chain from the header. The
+// wal-index is SQLite's too, byte for byte: 32 KiB blocks of hash tables
+// of 8,192 slots over 4,096 frames (4,062 in the first block, after the
+// header and the checkpoint information). It is an os.Shm, which the lock
+// registry holds for every connection to the file in the process, and the
+// eight WAL locks are taken there, as wal.c takes them. A Wal keeps copies
+// of the blocks it reads, drops them when the header changes, and writes
+// each change through. Without a registry the index lives in this value
+// alone, as in SQLite's heap-memory mode (WAL_HEAPMEMORY_MODE): one
+// connection uses the log, the pager holds EXCLUSIVE on the database while
+// it does, and no WAL lock is taken, as walLockShared and the rest return
+// at once in exclusive mode.
+//
+// Names follow wal.c: `frames` is walFrames, `indexAppend` is
+// walIndexAppend, and so on.
+import os
+
+pub fn hdrSize() -> int in 0..32:
+  32
+
+pub fn frameHdrSize() -> int in 0..24:
+  24
+
+// WAL_MAGIC with the little-endian checksum bit clear, as SQLite writes it
+// on x86 and arm64.
+fn walMagic() -> uint32:
+  uint32(0x377f0682)
+
+fn walVersion() -> uint32:
+  uint32(3007000)
+
+// HASHTABLE_NPAGE, HASHTABLE_NPAGE_ONE, HASHTABLE_NSLOT, HASHTABLE_HASH_1.
+fn hashNPage() -> int in 1..4096:
+  4096
+
+fn hashNPageOne() -> int in 1..4096:
+  4062
+
+fn hashNSlot() -> int in 1..8192:
+  8192
+
+fn hashMul() -> int in 1..383:
+  383
+
+// WAL_NREADER, and READMARK_NOT_USED.
+fn nReader() -> int in 1..5:
+  5
+
+fn markNotUsed() -> int:
+  0xffffffff
+
+// The locks (wal.c): WAL_WRITE_LOCK, WAL_CKPT_LOCK, WAL_RECOVER_LOCK and
+// WAL_READ_LOCK(i).
+fn writeLock() -> int:
+  0
+
+fn ckptLock() -> int:
+  1
+
+fn recoverLock() -> int:
+  2
+
+fn readLock(i: int) -> int:
+  i.add(3, saturate)
+
+// WAL_RETRY_PROTOCOL_LIMIT: walTryBeginRead gives SQLITE_PROTOCOL after so
+// many tries.
+fn retryLimit() -> int:
+  100
+
+// Block 0's layout (wal.c lines 300 to 660): two copies of WalIndexHdr,
+// then WalCkptInfo, whose fields are nBackfill, aReadMark[5], aLock[8],
+// nBackfillAttempted and notUsed0 (WALINDEX_HDR_SIZE in all). A block's
+// hash slots start at 16384, after its page numbers.
+fn indexHdrSize() -> int:
+  136
+
+fn nBackfillAt() -> int:
+  96
+
+fn readMarkAt(i: int) -> int:
+  i.mul(4, saturate).add(100, saturate)
+
+fn attemptedAt() -> int:
+  128
+
+fn hashAt() -> int:
+  16384
+
+// The checkpoint modes, SQLITE_CHECKPOINT_NOOP and _PASSIVE to _TRUNCATE.
+pub fn ckptNoop() -> int:
+  -1
+
+pub fn ckptPassive() -> int:
+  0
+
+pub fn ckptFull() -> int:
+  1
+
+pub fn ckptRestart() -> int:
+  2
+
+pub fn ckptTruncate() -> int:
+  3
+
+// The sync flags walFrames takes (pager.c's walSyncFlags): the commit's in
+// bits 0 and 1 (WAL_SYNC_FLAGS), the checkpoint's and the header's in bits
+// 2 and 3 (CKPT_SYNC_FLAGS).
+fn commitSync(flags: int) -> int:
+  flags.bitAnd(3)
+
+fn ckptSync(flags: int) -> int:
+  flags.shiftRight(2).bitAnd(3)
+
+// WalIndexHdr, less iVersion and aCksum, which encodeHdr computes.
+pub struct IndexHdr:
+  mut change: uint32
+  mut is_init: bool
+  // Checksums in big-endian words (magic 0x377f0683).
+  mut big_end: bool
+  mut page_size: int
+  mut mx_frame: int
+  mut n_page: int
+  mut cksum1: uint32
+  mut cksum2: uint32
+  mut salt1: uint32
+  mut salt2: uint32
+
+fn emptyHdr() -> IndexHdr:
+  IndexHdr(
+    change: uint32(0)
+    is_init: false
+    big_end: false
+    page_size: 0
+    mx_frame: 0
+    n_page: 0
+    cksum1: uint32(0)
+    cksum2: uint32(0)
+    salt1: uint32(0)
+    salt2: uint32(0)
+  )
+
+fn sameHdr(a: IndexHdr, b: IndexHdr) -> bool:
+  (
+    a.change == b.change
+    and a.is_init == b.is_init
+    and a.big_end == b.big_end
+    and a.page_size == b.page_size
+    and a.mx_frame == b.mx_frame
+    and a.n_page == b.n_page
+    and a.cksum1 == b.cksum1
+    and a.cksum2 == b.cksum2
+    and a.salt1 == b.salt1
+    and a.salt2 == b.salt2
+  )
+
+// WalIndexHdr's 48 bytes as SQLite keeps them on a little-endian host:
+// iVersion (WALINDEX_MAX_VERSION), the unused word, iChange, isInit,
+// bigEndCksum, szPage (65536 kept as 1), mxFrame, nPage, aFrameCksum,
+// aSalt as the log's header has them (big-endian), and aCksum over the
+// first 40 bytes.
+fn encodeHdr(h: IndexHdr) -> Bytes:
+  mut b = Bytes.withCapacity(48)
+  now b.pushU32Le(uint32(3007000))
+  now b.pushU32Le(uint32(0))
+  now b.pushU32Le(h.change)
+  now b.push(if h.is_init: uint8(1) else: uint8(0))
+  now b.push(if h.big_end: uint8(1) else: uint8(0))
+  sz = h.page_size.bitAnd(0xff00).bitOr(h.page_size.shiftRight(16))
+  now b.pushU16Le(sz.to(uint16, wrap))
+  now b.pushU32Le(h.mx_frame.to(uint32, saturate))
+  now b.pushU32Le(h.n_page.to(uint32, saturate))
+  now b.pushU32Le(h.cksum1)
+  now b.pushU32Le(h.cksum2)
+  now b.pushU32Be(h.salt1)
+  now b.pushU32Be(h.salt2)
+  (k1, k2) = checksum(false, b, 0, 40, uint32(0), uint32(0))
+  now b.pushU32Le(k1)
+  now b.pushU32Le(k2)
+  b
+
+// The header in the first 48 bytes of b.
+fn decodeHdr(b: Bytes) -> IndexHdr:
+  sz = int(b.u16Le(14) ?: uint16(0))
+  IndexHdr(
+    change: b.u32Le(8) ?: uint32(0)
+    is_init: (b.get(12) ?: uint8(0)) != uint8(0)
+    big_end: (b.get(13) ?: uint8(0)) != uint8(0)
+    page_size: sz.bitAnd(0xfe00).add(sz.bitAnd(1).mul(65536, saturate), saturate)
+    mx_frame: int(b.u32Le(16) ?: uint32(0))
+    n_page: int(b.u32Le(20) ?: uint32(0))
+    cksum1: b.u32Le(24) ?: uint32(0)
+    cksum2: b.u32Le(28) ?: uint32(0)
+    salt1: b.u32Be(32) ?: uint32(0)
+    salt2: b.u32Be(36) ?: uint32(0)
+  )
+
+// One frame to write: a page and its number.
+pub struct Page:
+  pgno: int
+  data: Bytes
+
+// What a checkpoint did: SQLite's (busy, log, checkpointed).
+pub struct Ckpt:
+  busy: bool
+  log: int
+  done: int
+
+// What walIndexTryHdr found: a header not to trust (bad), and whether it
+// differs from this connection's.
+struct HdrTry:
+  bad: bool
+  changed: bool
+  version: int
+
+// What walTryBeginRead did: try again (WAL_RETRY), and whether the header
+// changed.
+struct ReadTry:
+  retry: bool
+  changed: bool
+
+// A changed byte range [start, end) of index block `block` (Wal.spans).
+struct Span:
+  block: int
+  start: int
+  end: int
+
+pub struct Wal:
+  mut file: os.File
+  // The index's memory and locks: the registry's, or os.NoShm in heap
+  // mode.
+  mut shm: os.Shm
+  // WAL_HEAPMEMORY_MODE: `blocks` is the index, as no other connection
+  // uses it.
+  heap: bool
+  // exclusiveMode: no WAL lock is taken, in heap mode, and while close
+  // holds EXCLUSIVE on the database file (WAL_EXCLUSIVE_MODE).
+  mut exclusive: bool
+  // apWiData: the index's blocks this connection has, each laid out as
+  // SQLite's; an empty one is not read yet. Outside heap mode they are
+  // copies, and the Shm has each change.
+  mut blocks: List<Bytes>
+  // The blocks whose page numbers or hash slots changed here since the
+  // Shm last got them, each written whole by flush (a recovery's or a
+  // cleanup's).
+  mut dirty: List<int>
+  // The byte ranges a commit's appends changed in blocks not in `dirty`,
+  // which flush writes alone: over the real -shm a commit then writes the
+  // bytes it changed, not 32 KiB a block.
+  mut spans: List<Span>
+  // This connection's copy of the index header (Wal.hdr).
+  mut hdr: IndexHdr
+  // szPage: the log's page size, 0 until known.
+  mut page_size: int
+  // The read mark this connection holds, -1 for none (readLock).
+  mut read_lock: int
+  // writeLock: 1 for a write transaction, 2 while walIndexReadHdr holds
+  // it to recover.
+  mut write_lock: int
+  mut ckpt_lock: bool
+  read_only: bool
+  // WAL_RDONLY: the -wal file is open read-only, as unixOpen falls back to
+  // where read-write is refused (wal.c 1757-1761). Every checkpoint and
+  // every write transaction is then SQLITE_READONLY (wal.c 3803, 4412).
+  mut log_read_only: bool
+  // Frames before this one were checkpointed: read them from the
+  // database (minFrame).
+  mut min_frame: int
+  mut n_ckpt: uint32
+  mut truncate_on_commit: bool
+  // Not under SQLITE_IOCAP_SEQUENTIAL: sync the header of a new log.
+  sync_header: bool
+  // Not under SQLITE_IOCAP_POWERSAFE_OVERWRITE: pad a commit to a sector.
+  pad_to_sector: bool
+  sector: int
+  // The log's frame count at the last commit, for the autocheckpoint
+  // (iCallback); 0 once taken.
+  mut callback: int
+  // journal_size_limit: truncate the log to this at a restart; -1 never.
+  mut size_limit: int
+  mut rng: uint64
+
+  // ---- the index's memory ----
+
+  // walIndexPage: block i, from this connection's copy, else from the
+  // Shm, which makes it under the write lock. In heap mode a missing
+  // block is made here. Null if the Shm has none and none may be made.
+  fn indexPage(mut self, i: int) -> Bytes | null | os.Rc:
+    have = self.blocks.get(i)
+    if have != null and have.length() > 0: return have
+    let blk = os.zeroBlock()
+    if not self.heap:
+      r = now self.shm.region(i, self.write_lock != 0)
+      if r is os.Rc: return r
+      if r == null: return null
+      now blk = r
+    mut bs = self.blocks
+    now self.blocks = []
+    while bs.length() <= i:
+      now bs.push(Bytes.withCapacity(0))
+    if i >= 0 and i < bs.length(): now bs[i] = blk
+    now self.blocks = bs
+    blk
+
+  // Block 0 as it is now, for the header and the checkpoint information,
+  // which other connections change: a fresh copy from the Shm, or in heap
+  // mode this connection's own. Null if the Shm has none yet.
+  fn liveBlock0(mut self) -> Bytes | null | os.Rc:
+    if self.heap: return now self.indexPage(0)
+    r = now self.shm.head()
+    r
+
+  // A WalCkptInfo field (nBackfill, a read mark, nBackfillAttempted) as
+  // it is now: AtomicLoad.
+  fn ckptField(mut self, at: int) -> int | os.Rc:
+    b = now self.liveBlock0()
+    if b is os.Rc: return b
+    if b == null: return 0
+    int(b.u32Le(at) ?: uint32(0))
+
+  // Bytes written into block i at offset, in this connection's copy and
+  // through to the Shm.
+  fn putIndex(mut self, i: int, offset: int, data: Bytes) -> null | os.Rc:
+    if self.heap:
+      made = now self.indexPage(i)
+      if made is os.Rc: return made
+    have = self.blocks.get(i)
+    if have != null and have.length() > 0:
+      mut bs = self.blocks
+      now self.blocks = []
+      if i >= 0 and i < bs.length(): now bs[i] = os.spliced(have, offset, data)
+      now self.blocks = bs
+    if self.heap: return null
+    r = now self.shm.write(i, offset, data)
+    r
+
+  fn putU32(mut self, i: int, offset: int, v: int) -> null | os.Rc:
+    mut b = Bytes.withCapacity(4)
+    now b.pushU32Le(v.to(uint32, wrap))
+    now self.putIndex(i, offset, b)
+
+  // Whether block i is there, made if it may be (indexPage), without a
+  // binding that keeps it: a caller that then takes the block out
+  // (takeBlock) to change it holds its only reference, so the change is in
+  // place. A Bytes bound in the caller would hold a second reference until
+  // the caller's block ends, and every write would copy the 32 KB block
+  // (a measurement showed 7M instructions over 300 commits).
+  fn hasIndexPage(mut self, i: int) -> bool | os.Rc:
+    got = now self.indexPage(i)
+    if got is os.Rc: return got
+    got != null
+
+  // The 4 bytes at `at` of block b in this connection's copy, 0 if it has
+  // none, read without keeping the block.
+  fn indexU32(self, b: int, at: int) -> uint32:
+    blk = self.blocks.get(b) ?: return uint32(0)
+    blk.u32Le(at) ?: uint32(0)
+
+  // Block b out of `blocks`, to change in place; setBlock puts it back
+  // and marks it dirty.
+  fn takeBlock(mut self, b: int) -> Bytes:
+    mut bs = self.blocks
+    now self.blocks = []
+    blk = bs.get(b) ?: Bytes.withCapacity(0)
+    if b >= 0 and b < bs.length(): now bs[b] = Bytes.withCapacity(0)
+    now self.blocks = bs
+    blk
+
+  // Block b back, changed only in [start, end): recorded as a span unless
+  // the whole block is already dirty.
+  fn setBlockSpan(mut self, b: int, blk: Bytes, start: int, end: int):
+    mut bs = self.blocks
+    now self.blocks = []
+    if b >= 0 and b < bs.length(): now bs[b] = blk
+    now self.blocks = bs
+    if not self.heap and not self.dirty.contains(b):
+      now self.spans.push(Span(block: b, start: start, end: end))
+
+  fn setBlock(mut self, b: int, blk: Bytes):
+    mut bs = self.blocks
+    now self.blocks = []
+    if b >= 0 and b < bs.length(): now bs[b] = blk
+    now self.blocks = bs
+    if not self.heap and not self.dirty.contains(b): now self.dirty.push(b)
+
+  // The page numbers and hash slots of each dirty block, written through
+  // to the Shm, as walIndexRecover copies each block it builds. While this
+  // connection holds the write lock, no other changes them.
+  fn flush(mut self) -> null | os.Rc:
+    ds = self.dirty
+    sp = self.spans
+    now self.dirty = []
+    now self.spans = []
+    for b in ds:
+      blk = self.blocks.get(b) ?: continue
+      start = if b == 0: indexHdrSize() else: 0
+      part = blk.slice(start, os.shmBlockSize()) ?: continue
+      r = now self.shm.write(b, start, part)
+      if r is os.Rc: return r
+    // The spans of blocks not written whole, in order, those within 64
+    // bytes of each other written as one.
+    sorted = sp.filter(
+      x => not ds.contains(x.block)
+    ).sortedBy(x => x.block.mul(65536, saturate).add(x.start, saturate))
+    let i = 0
+    while i < sorted.length():
+      first = sorted.get(i) ?: break
+      let end = first.end
+      let k = i.add(1, saturate)
+      while k < sorted.length():
+        nx = sorted.get(k) ?: break
+        if nx.block != first.block or nx.start > end.add(64, saturate): break
+        now end = end.max(nx.end)
+        now k = k.add(1, saturate)
+      blk = self.blocks.get(first.block)
+      if blk is Bytes:
+        lo = first.start.max(if first.block == 0: indexHdrSize() else: 0)
+        part = blk.slice(lo, end.min(os.shmBlockSize()))
+        if part is Bytes and part.length() > 0:
+          r = now self.shm.write(first.block, lo, part)
+          if r is os.Rc: return r
+      now i = k
+    null
+
+  // walIndexWriteHdr: the header every later transaction starts from,
+  // both copies.
+  fn writeIndexHdr(mut self) -> null | os.Rc:
+    let h = self.hdr
+    now h.is_init = true
+    now self.hdr = h
+    one = encodeHdr(h)
+    mut both = Bytes.withCapacity(96)
+    now both.append(one)
+    now both.append(one)
+    now self.putIndex(0, 0, both)
+
+  // ---- the locks ----
+
+  // walLockShared and the rest: nothing in exclusive mode.
+  fn lockShared(mut self, i: int) -> null | os.Rc:
+    if self.exclusive: return null
+    r = now self.shm.lock(i, 1, os.shmLock().bitOr(os.shmShared()))
+    r
+
+  fn unlockShared(mut self, i: int):
+    if self.exclusive: return
+    r = now self.shm.lock(i, 1, os.shmUnlock().bitOr(os.shmShared()))
+
+  fn lockExclusive(mut self, i: int, n: int) -> null | os.Rc:
+    if self.exclusive: return null
+    r = now self.shm.lock(i, n, os.shmLock().bitOr(os.shmExclusive()))
+    r
+
+  fn unlockExclusive(mut self, i: int, n: int):
+    if self.exclusive: return
+    r = now self.shm.lock(i, n, os.shmUnlock().bitOr(os.shmExclusive()))
+
+  // unixOpenSharedMemory, before the first read (os.Shm.map).
+  fn map(mut self, need_pin: bool) -> null | os.Rc:
+    r = now self.shm.map(need_pin)
+    r
+
+  // walIndexClose: the index unmapped, and this connection's copies gone.
+  fn unmap(mut self, delete: bool):
+    now self.shm.unmap(delete)
+    if not self.heap: now self.blocks = []
+    now self.dirty = []
+    now self.spans = []
+
+  // ---- the hash tables ----
+
+  // walCleanupHash: drop the index entries of frames after mx_frame, in
+  // the block that holds it. Later blocks are cleared when reached.
+  fn cleanupHash(mut self) -> null | os.Rc:
+    mx = self.hdr.mx_frame
+    if mx == 0: return null
+    b = framePage(mx)
+    got = now self.hasIndexPage(b)
+    if got is os.Rc: return got
+    if not got: return null
+    zero = blockZero(b)
+    limit = mx.sub(zero, saturate)
+    mut blk = now self.takeBlock(b)
+    let i = 0
+    while i < hashNSlot():
+      at = hashAt().add(i.mul(2, saturate), saturate)
+      if int(blk.u16Le(at) ?: uint16(0)) > limit: ok = now blk.setU16Le(at, uint16(0))
+      now i = i.add(1, saturate)
+    let at2 = pgnoAt(b, limit.add(1, saturate))
+    while at2 < hashAt():
+      ok2 = now blk.setU32Le(at2, uint32(0))
+      now at2 = at2.add(4, saturate)
+    now self.setBlock(b, blk)
+    null
+
+  // walIndexAppend: frame f holds page pgno.
+  fn indexAppend(mut self, f: int, pgno: int) -> null | os.Rc:
+    b = framePage(f)
+    got = now self.hasIndexPage(b)
+    if got is os.Rc: return got
+    if not got: return os.Rc(code: 5386)
+    zero = blockZero(b)
+    idx = f.sub(zero, saturate)
+    if idx == 1:
+      // The block's first entry: clear its page numbers and hash slots.
+      mut clear = now self.takeBlock(b)
+      let at = pgnoAt(b, 1)
+      while at < os.shmBlockSize():
+        ok = now clear.setU64Le(at, uint64(0))
+        now at = at.add(8, saturate)
+      now self.setBlockSpan(b, clear, pgnoAt(b, 1), os.shmBlockSize())
+    // A writer stopped mid-transaction: drop its frames first.
+    if self.indexU32(b, pgnoAt(b, idx)) != uint32(0):
+      c = now self.cleanupHash()
+      if c is os.Rc: return c
+    mut blk = now self.takeBlock(b)
+    let collide = idx
+    let key = hashOf(pgno)
+    while (blk.u16Le(hashAt().add(key.mul(2, saturate), saturate)) ?: uint16(0)) != uint16(0):
+      if collide == 0:
+        now self.setBlock(b, blk)
+        return corrupt()
+      now collide = collide.sub(1, saturate)
+      now key = nextHash(key)
+    ok1 = now blk.setU32Le(pgnoAt(b, idx), pgno.to(uint32, wrap))
+    slot = hashAt().add(key.mul(2, saturate), saturate)
+    ok2 = now blk.setU16Le(slot, idx.to(uint16, wrap))
+    now self.setBlockSpan(b, blk, pgnoAt(b, idx), pgnoAt(b, idx).add(4, saturate))
+    if not self.heap and not self.dirty.contains(b):
+      now self.spans.push(Span(block: b, start: slot, end: slot.add(2, saturate)))
+    null
+
+  // walFindFrame: the newest frame at or before this transaction's
+  // mx_frame, and not before min_frame, that holds pgno; 0 if none.
+  fn findFrame(mut self, pgno: int) -> int | os.Rc:
+    last = self.hdr.mx_frame
+    if last == 0 or self.read_lock == 0: return 0
+    let read = 0
+    min_hash = framePage(self.min_frame)
+    let b = framePage(last)
+    while b >= min_hash:
+      blk = now self.indexPage(b)
+      if blk is os.Rc: return blk
+      if blk == null: return os.Rc(code: 5386)
+      zero = blockZero(b)
+      let collide = hashNSlot()
+      let key = hashOf(pgno)
+      while true:
+        h = int(blk.u16Le(hashAt().add(key.mul(2, saturate), saturate)) ?: uint16(0))
+        if h == 0: break
+        f = h.add(zero, saturate)
+        if (
+          f <= last
+          and f >= self.min_frame
+          and int(blk.u32Le(pgnoAt(b, h)) ?: uint32(0)) == pgno
+        ):
+          now read = f
+        if collide == 0: return corrupt()
+        now collide = collide.sub(1, saturate)
+        now key = nextHash(key)
+      if read != 0: break
+      now b = b.sub(1, saturate)
+    read
+
+  // walFramePgno.
+  fn framePgno(mut self, f: int) -> int | os.Rc:
+    b = framePage(f)
+    blk = now self.indexPage(b)
+    if blk is os.Rc: return blk
+    if blk == null: return 0
+    int(blk.u32Le(pgnoAt(b, f.sub(blockZero(b), saturate))) ?: uint32(0))
+
+  // The index as SQLite's -shm file holds it on a little-endian host
+  // (wal.c lines 300 to 660), from block 0 to the last block this
+  // connection holds: in heap mode, the index itself. The eight lock
+  // bytes are zero; unix locks are not bytes in the file.
+  fn indexBytes(self) -> Bytes:
+    n = self.blocks.length().max(1)
+    mut out = Bytes.withCapacity(n.mul(os.shmBlockSize(), saturate))
+    let b = 0
+    while b < n:
+      blk = self.blocks.get(b) ?: Bytes.withCapacity(0)
+      if blk.length() == os.shmBlockSize(): now out.append(blk) else: now out.append(os.zeroBlock())
+      now b = b.add(1, saturate)
+    out
+
+  // ---- the file ----
+
+  fn fileRead(mut self, offset: int, n: int) -> os.Read | os.Rc:
+    r = now self.file.read(offset, n)
+    r
+
+  fn fileWrite(mut self, offset: int, data: Bytes) -> null | os.Rc:
+    r = now self.file.write(offset, data)
+    r
+
+  // sqlite3OsSync: flags 0 syncs nothing.
+  fn fileSync(mut self, flags: int) -> null | os.Rc:
+    if flags == 0: return null
+    r = now self.file.sync(flags)
+    r
+
+  fn fileSize(mut self) -> int | os.Rc:
+    r = now self.file.size()
+    r
+
+  fn fileTruncate(mut self, size: int) -> null | os.Rc:
+    r = now self.file.truncate(size)
+    r
+
+  fn random32(mut self) -> uint32:
+    let x = self.rng
+    now x = x.bitXor(x.shiftRight(12))
+    now x = x.bitXor(x.shiftLeft(25, wrap))
+    now x = x.bitXor(x.shiftRight(27))
+    now self.rng = x
+    x.mul(uint64(0x2545F4914F6CDD1D), wrap).shiftRight(32).to(uint32, wrap)
+
+  // walDecodeFrame: whether the frame continues the log, with its page
+  // number and commit size. The running checksum moves on in hdr.
+  fn decodeFrame(mut self, frame: Bytes) -> (bool, int, int):
+    if u32At(frame, 8) != self.hdr.salt1 or u32At(frame, 12) != self.hdr.salt2: return (false, 0, 0)
+    pgno = int(u32At(frame, 0))
+    if pgno == 0 or self.page_size == 0: return (false, 0, 0)
+    (a1, a2) = checksum(self.hdr.big_end, frame, 0, 8, self.hdr.cksum1, self.hdr.cksum2)
+    (c1, c2) = checksum(self.hdr.big_end, frame, frameHdrSize(), self.page_size, a1, a2)
+    let h = self.hdr
+    now h.cksum1 = c1
+    now h.cksum2 = c2
+    now self.hdr = h
+    if c1 != u32At(frame, 16) or c2 != u32At(frame, 20): return (false, 0, 0)
+    return (true, pgno, int(u32At(frame, 4)))
+
+  // walEncodeFrame: the frame's header, the running checksum moved on.
+  fn encodeFrame(mut self, pgno: int, n_truncate: int, data: Bytes) -> Bytes:
+    mut fh = Bytes.withCapacity(frameHdrSize())
+    now fh.pushU32Be(pgno.to(uint32, saturate))
+    now fh.pushU32Be(n_truncate.to(uint32, saturate))
+    now fh.pushU32Be(self.hdr.salt1)
+    now fh.pushU32Be(self.hdr.salt2)
+    (a1, a2) = checksum(self.hdr.big_end, fh, 0, 8, self.hdr.cksum1, self.hdr.cksum2)
+    (c1, c2) = checksum(self.hdr.big_end, data, 0, self.page_size, a1, a2)
+    let h = self.hdr
+    now h.cksum1 = c1
+    now h.cksum2 = c2
+    now self.hdr = h
+    now fh.pushU32Be(c1)
+    now fh.pushU32Be(c2)
+    fh
+
+  // ---- recovery and the header ----
+
+  // walIndexRecover: the index rebuilt from the log, under the write lock
+  // the caller holds, and CKPT and RECOVER taken here. The last valid
+  // commit frame ends it; frames after it are ignored. A log whose header
+  // is not valid holds nothing; one of another version can't be opened.
+  fn recover(mut self) -> null | os.Rc:
+    first = if self.ckpt_lock: recoverLock() else: ckptLock()
+    n = readLock(0).sub(first, saturate)
+    got = now self.lockExclusive(first, n)
+    if got is os.Rc: return got
+    r = now self.recoverLocked()
+    now self.unlockExclusive(first, n)
+    r
+
+  fn recoverLocked(mut self) -> null | os.Rc:
+    now self.hdr = emptyHdr()
+    if self.heap: now self.blocks = []
+    now self.dirty = []
+    now self.spans = []
+    let rc: null | os.Rc = null
+    let saved1 = uint32(0)
+    let saved2 = uint32(0)
+    sz = now self.fileSize()
+    if sz is os.Rc: return sz
+    if sz > hdrSize():
+      hr = now self.fileRead(0, hdrSize())
+      if hr is os.Rc: return hr
+      head = hr.data
+      magic = u32At(head, 0)
+      page_size = int(u32At(head, 8))
+      if magic.bitAnd(uint32(0xfffffffe)) == walMagic() and powerOfTwo(page_size, 512, 65536):
+        let h = self.hdr
+        now h.big_end = magic.bitAnd(uint32(1)) == uint32(1)
+        now h.salt1 = u32At(head, 16)
+        now h.salt2 = u32At(head, 20)
+        now self.page_size = page_size
+        now self.n_ckpt = u32At(head, 12)
+        (k1, k2) = checksum(h.big_end, head, 0, 24, uint32(0), uint32(0))
+        now h.cksum1 = k1
+        now h.cksum2 = k2
+        now self.hdr = h
+        if k1 == u32At(head, 24) and k2 == u32At(head, 28):
+          if u32At(head, 4) != walVersion():
+            now rc = os.Rc(code: 14)
+          else:
+            frame_size = page_size.add(frameHdrSize(), saturate)
+            last_frame = sz.sub(hdrSize(), saturate) / frame_size.max(1)
+            let f = 1
+            while f <= last_frame:
+              fr = now self.fileRead(frameOffset(f, page_size), frame_size)
+              if fr is os.Rc:
+                now rc = fr
+                break
+              (valid, pgno, n_truncate) = now self.decodeFrame(fr.data)
+              if not valid: break
+              a = now self.indexAppend(f, pgno)
+              if a is os.Rc:
+                now rc = a
+                break
+              if n_truncate != 0:
+                let c = self.hdr
+                now c.mx_frame = f
+                now c.n_page = n_truncate
+                now c.page_size = page_size
+                now self.hdr = c
+                now saved1 = c.cksum1
+                now saved2 = c.cksum2
+              now f = f.add(1, saturate)
+    if rc is os.Rc: return rc
+    fl = now self.flush()
+    if fl is os.Rc: return fl
+    let done = self.hdr
+    now done.cksum1 = saved1
+    now done.cksum2 = saved2
+    now self.hdr = done
+    w = now self.writeIndexHdr()
+    if w is os.Rc: return w
+    // The checkpoint information: no other writer or checkpointer runs,
+    // and each read mark is set under its own lock, as a reader may hold
+    // one.
+    mut info = Bytes.withCapacity(12)
+    now info.pushU32Le(uint32(0))
+    now info.pushU32Le(uint32(0))
+    i0 = now self.putIndex(0, nBackfillAt(), info)
+    if i0 is os.Rc: return i0
+    i1 = now self.putU32(0, attemptedAt(), self.hdr.mx_frame)
+    if i1 is os.Rc: return i1
+    let i = 1
+    while i < nReader():
+      l = now self.lockExclusive(readLock(i), 1)
+      if l is os.Rc:
+        (if l.code != 5: return l)
+      else:
+        mark = if i == 1 and self.hdr.mx_frame != 0: self.hdr.mx_frame else: markNotUsed()
+        m = now self.putU32(0, readMarkAt(i), mark)
+        now self.unlockExclusive(readLock(i), 1)
+        if m is os.Rc: return m
+      now i = i.add(1, saturate)
+    null
+
+  // walIndexTryHdr: the header, if both copies agree, it is initialised,
+  // and its checksum holds. One that differs from this connection's is
+  // taken, and the copies of blocks made under the old one go.
+  fn tryHdr(mut self) -> HdrTry | os.Rc:
+    b0 = now self.liveBlock0()
+    if b0 is os.Rc: return b0
+    if b0 == null: return HdrTry(bad: true, changed: false, version: 0)
+    h1 = b0.slice(0, 48) ?: Bytes.withCapacity(0)
+    h2 = b0.slice(48, 96) ?: Bytes.withCapacity(0)
+    if h1 != h2: return HdrTry(bad: true, changed: false, version: 0)
+    if (h1.get(12) ?: uint8(0)) == uint8(0): return HdrTry(bad: true, changed: false, version: 0)
+    (k1, k2) = checksum(false, h1, 0, 40, uint32(0), uint32(0))
+    if k1 != (h1.u32Le(40) ?: uint32(0)) or k2 != (h1.u32Le(44) ?: uint32(0)):
+      return HdrTry(bad: true, changed: false, version: 0)
+    h = decodeHdr(h1)
+    version = int(h1.u32Le(0) ?: uint32(0))
+    if sameHdr(self.hdr, h): return HdrTry(bad: false, changed: false, version: version)
+    now self.hdr = h
+    now self.page_size = h.page_size
+    if not self.heap:
+      now self.blocks = []
+      now self.dirty = []
+      now self.spans = []
+    HdrTry(bad: false, changed: true, version: version)
+
+  // walIndexReadHdr: the latest header. If it can't be trusted, the
+  // write lock is taken and it is read again, then rebuilt from the log
+  // (walIndexRecover). Gives whether it changed.
+  fn readHdr(mut self) -> bool | os.Rc:
+    t = now self.tryHdr()
+    if t is os.Rc: return t
+    let bad = t.bad
+    let changed = t.changed
+    let version = t.version
+    // Over another process's index, copies that differ are most often a
+    // writer between storing copy 2 and copy 1: read again, up to three
+    // times, before taking WRITE, so that a reader here does not hold off
+    // that writer's next commit. Only a header that stays bad, as a crash
+    // leaves it, goes on to WRITE and recovery, as wal.c's walIndexReadHdr
+    // does at once.
+    let again = 0
+    while bad and again < 3 and not self.heap:
+      t3 = now self.tryHdr()
+      if t3 is os.Rc: return t3
+      now bad = t3.bad
+      now version = t3.version
+      if t3.changed: now changed = true
+      now again = again.add(1, saturate)
+    if bad:
+      held = self.write_lock != 0
+      if not held:
+        got = now self.lockExclusive(writeLock(), 1)
+        if got is os.Rc: return got
+        now self.write_lock = 2
+      let rc: null | os.Rc = null
+      p = now self.indexPage(0)
+      if p is os.Rc:
+        now rc = p
+      else:
+        t2 = now self.tryHdr()
+        if t2 is os.Rc:
+          now rc = t2
+        else:
+          now bad = t2.bad
+          now version = t2.version
+          if t2.changed: now changed = true
+          if bad:
+            r = now self.recover()
+            now changed = true
+            if r is os.Rc: now rc = r
+      if not held:
+        now self.write_lock = 0
+        now self.unlockExclusive(writeLock(), 1)
+      if rc is os.Rc: return rc
+    if not bad and version != int(walVersion()): return os.Rc(code: 14)
+    changed
+
+  // ---- transactions ----
+
+  // walTryBeginRead: the latest header (unless `use_wal`, from
+  // walRestartLog), then a read lock. READ(0), ignoring the log, when all
+  // of it is in the database; else the largest read mark at or before
+  // mx_frame, or one set to mx_frame. A header that moved meanwhile asks
+  // for another try.
+  fn tryBeginRead(mut self, use_wal: bool, cnt: int) -> ReadTry | os.Rc:
+    if cnt > retryLimit(): return os.Rc(code: 15)
+    let changed = false
+    if not use_wal:
+      r = now self.readHdr()
+      if r is os.Rc:
+        if r.code != 5: return r
+        // Busy: a recovery may be running in another connection. If it
+        // is not, try again; if it is, SQLITE_BUSY_RECOVERY.
+        s = now self.lockShared(recoverLock())
+        if s is os.Rc:
+          if s.code == 5: return os.Rc(code: 261)
+          return s
+        now self.unlockShared(recoverLock())
+        return ReadTry(retry: true, changed: false)
+      now changed = r
+    b0 = now self.liveBlock0()
+    if b0 is os.Rc: return b0
+    info = b0 ?: os.zeroBlock()
+    backfill = int(info.u32Le(nBackfillAt()) ?: uint32(0))
+    mx = self.hdr.mx_frame
+    if not use_wal and backfill == mx:
+      got = now self.lockShared(readLock(0))
+      if got is os.Rc:
+        (if got.code != 5: return got)
+      else:
+        moved = now self.hdrMoved()
+        if moved is os.Rc:
+          now self.unlockShared(readLock(0))
+          return moved
+        if moved:
+          now self.unlockShared(readLock(0))
+          return ReadTry(retry: true, changed: changed)
+        now self.read_lock = 0
+        now self.min_frame = backfill.add(1, saturate)
+        return ReadTry(retry: false, changed: changed)
+    let mark = 0
+    let at = 0
+    let i = 1
+    while i < nReader():
+      m = int(info.u32Le(readMarkAt(i)) ?: uint32(0))
+      if mark <= m and m <= mx:
+        now mark = m
+        now at = i
+      now i = i.add(1, saturate)
+    if mark < mx or at == 0:
+      now i = 1
+      while i < nReader():
+        l = now self.lockExclusive(readLock(i), 1)
+        if l is os.Rc:
+          (if l.code != 5: return l)
+        else:
+          p = now self.putU32(0, readMarkAt(i), mx)
+          now self.unlockExclusive(readLock(i), 1)
+          if p is os.Rc: return p
+          now mark = mx
+          now at = i
+          break
+        now i = i.add(1, saturate)
+    if at == 0: return ReadTry(retry: true, changed: changed)
+    got = now self.lockShared(readLock(at))
+    if got is os.Rc:
+      if got.code == 5: return ReadTry(retry: true, changed: changed)
+      return got
+    // With the lock held: neither the mark nor the header moved.
+    b1 = now self.liveBlock0()
+    if b1 is os.Rc:
+      now self.unlockShared(readLock(at))
+      return b1
+    now1 = b1 ?: os.zeroBlock()
+    now self.min_frame = int(now1.u32Le(nBackfillAt()) ?: uint32(0)).add(1, saturate)
+    if (
+      int(now1.u32Le(readMarkAt(at)) ?: uint32(0)) != mark
+      or not sameHdr(decodeHdr(now1), self.hdr)
+    ):
+      now self.unlockShared(readLock(at))
+      return ReadTry(retry: true, changed: changed)
+    now self.read_lock = at
+    ReadTry(retry: false, changed: changed)
+
+  // Whether the index's header is no longer this connection's.
+  fn hdrMoved(mut self) -> bool | os.Rc:
+    b = now self.liveBlock0()
+    if b is os.Rc: return b
+    if b == null: return true
+    not sameHdr(decodeHdr(b), self.hdr)
+
+  // sqlite3WalBeginReadTransaction: a snapshot of the log. Gives whether
+  // the database changed since this connection's last snapshot, so the
+  // pager drops its cache.
+  fn beginRead(mut self) -> bool | os.Rc:
+    r = now self.beginReadSleeping(null)
+    r
+
+  // beginRead, sleeping between tries as walTryBeginRead does (wal.c):
+  // none for the first five, 1 µs from the sixth, (cnt − 9)² × 39 µs
+  // from the tenth, so that 100 tries span about 10 seconds against
+  // another process's writer, before SQLITE_PROTOCOL. The sleeper sleeps
+  // whole milliseconds, so each sleep is rounded up to one. With no
+  // sleeper, the tries run back to back, which is right within one
+  // process.
+  fn beginReadSleeping(mut self, sleeper: os.Sleeper | null) -> bool | os.Rc:
+    let changed = false
+    let cnt = 0
+    while true:
+      now cnt = cnt.add(1, saturate)
+      t = now self.tryBeginRead(false, cnt)
+      if t is os.Rc: return t
+      if t.changed: now changed = true
+      if not t.retry: break
+      if cnt > 5 and sleeper is os.Sleeper:
+        let us = 1
+        if cnt >= 10:
+          now us = cnt.sub(9, saturate).mul(cnt.sub(9, saturate), saturate).mul(39, saturate)
+        mut z = sleeper
+        slept = now z.sleep((us.add(999, saturate) / 1000).max(1))
+    changed
+
+  // sqlite3WalEndReadTransaction.
+  fn endRead(mut self):
+    if self.read_lock >= 0:
+      now self.endWrite()
+      now self.unlockShared(readLock(self.read_lock))
+      now self.read_lock = -1
+
+  // sqlite3WalDbsize: the database's size in pages in this snapshot, or 0
+  // when the log holds no commit.
+  fn dbSize(self) -> int:
+    if self.read_lock >= 0: return self.hdr.n_page
+    0
+
+  // sqlite3WalBeginWriteTransaction: one writer at a time, and only from
+  // the latest snapshot: another connection's commit since this one's
+  // read began is SQLITE_BUSY_SNAPSHOT.
+  fn beginWrite(mut self) -> null | os.Rc:
+    if self.read_only or self.log_read_only: return os.Rc(code: 8)
+    got = now self.lockExclusive(writeLock(), 1)
+    if got is os.Rc: return got
+    now self.write_lock = 1
+    moved = now self.hdrMoved()
+    if moved is os.Rc:
+      now self.unlockExclusive(writeLock(), 1)
+      now self.write_lock = 0
+      return moved
+    if moved:
+      now self.unlockExclusive(writeLock(), 1)
+      now self.write_lock = 0
+      return os.Rc(code: 517)
+    null
+
+  // sqlite3WalEndWriteTransaction.
+  fn endWrite(mut self):
+    if self.write_lock != 0:
+      now self.unlockExclusive(writeLock(), 1)
+      now self.write_lock = 0
+      now self.truncate_on_commit = false
+
+  // sqlite3WalUndo: back to the snapshot the transaction began from. No
+  // frame is written before commit, so only the header moves back, and
+  // the hash entries of frames a failed commit appended go.
+  fn undo(mut self) -> null | os.Rc:
+    if self.write_lock == 0: return null
+    mx = self.hdr.mx_frame
+    b0 = now self.liveBlock0()
+    if b0 is os.Rc: return b0
+    if b0 != null: now self.hdr = decodeHdr(b0)
+    if mx != self.hdr.mx_frame:
+      c = now self.cleanupHash()
+      if c is os.Rc: return c
+      return now self.flush()
+    null
+
+  // sqlite3WalReadFrame: the page in frame f, as n bytes. A buffer larger
+  // than the log's pages gets the page, then zeros: the pager reads page 1
+  // at 4096 bytes before it knows the page size.
+  // A short read is SQLITE_IOERR_SHORT_READ here, as the pager takes it
+  // as success only from the database file (readDbPage).
+  fn readFrame(mut self, f: int, n: int) -> Bytes | os.Rc:
+    m = n.min(self.page_size)
+    r = now self.fileRead(frameOffset(f, self.page_size).add(frameHdrSize(), saturate), m)
+    if r is os.Rc: return r
+    if r.short: return os.Rc(code: 522)
+    if m == n: return r.data
+    mut out = r.data
+    while out.length() < n:
+      now out.push(uint8(0))
+    out
+
+  // walRestartHdr: the next writer starts the log over at frame 1, under
+  // new salts.
+  fn restartHdr(mut self, salt: uint32) -> null | os.Rc:
+    now self.n_ckpt = self.n_ckpt.add(uint32(1), wrap)
+    let h = self.hdr
+    now h.mx_frame = 0
+    now h.salt1 = h.salt1.add(uint32(1), wrap)
+    now h.salt2 = salt
+    now self.hdr = h
+    w = now self.writeIndexHdr()
+    if w is os.Rc: return w
+    // nBackfill, aReadMark (0, 0, then not used), the lock bytes,
+    // nBackfillAttempted and notUsed0.
+    mut info = Bytes.withCapacity(40)
+    now info.pushU32Le(uint32(0))
+    now info.pushU32Le(uint32(0))
+    now info.pushU32Le(uint32(0))
+    let i = 2
+    while i < nReader():
+      now info.pushU32Le(markNotUsed().to(uint32, wrap))
+      now i = i.add(1, saturate)
+    now info.pushU64Le(uint64(0))
+    now info.pushU32Le(uint32(0))
+    now info.pushU32Le(uint32(0))
+    now self.putIndex(0, nBackfillAt(), info)
+
+  // walRestartLog: before a write, start the log over if a checkpoint
+  // copied all of it into the database and no reader uses it, then hold
+  // a read mark in the log.
+  fn restartLog(mut self) -> null | os.Rc:
+    if self.read_lock != 0: return null
+    backfill = now self.ckptField(nBackfillAt())
+    if backfill is os.Rc: return backfill
+    if backfill > 0:
+      salt = now self.random32()
+      got = now self.lockExclusive(readLock(1), nReader().sub(1, saturate))
+      if got is os.Rc:
+        (if got.code != 5: return got)
+      else:
+        r = now self.restartHdr(salt)
+        now self.unlockExclusive(readLock(1), nReader().sub(1, saturate))
+        if r is os.Rc: return r
+    now self.unlockShared(readLock(0))
+    now self.read_lock = -1
+    let cnt = 0
+    while true:
+      now cnt = cnt.add(1, saturate)
+      t = now self.tryBeginRead(true, cnt)
+      if t is os.Rc: return t
+      if not t.retry: break
+    null
+
+  // walWriteToLog: a write that syncs first at sync_point, if it crosses
+  // it.
+  fn writeToLog(
+    mut self
+    sync_point: int
+    sync_flags: int
+    data: Bytes
+    offset: int
+  ) -> null | os.Rc:
+    end = offset.add(data.length(), saturate)
+    if offset < sync_point and end >= sync_point:
+      first = sync_point.sub(offset, saturate)
+      head = data.slice(0, first) ?: data
+      w = now self.fileWrite(offset, head)
+      if w is os.Rc: return w
+      s = now self.fileSync(commitSync(sync_flags))
+      if s is os.Rc: return s
+      if first >= data.length(): return null
+      tail = data.slice(first, data.length()) ?: Bytes.withCapacity(0)
+      return now self.fileWrite(sync_point, tail)
+    now self.fileWrite(offset, data)
+
+  // walWriteOneFrame.
+  fn writeFrame(
+    mut self
+    sync_point: int
+    sync_flags: int
+    p: Page
+    n_truncate: int
+    offset: int
+  ) -> null | os.Rc:
+    fh = now self.encodeFrame(p.pgno, n_truncate, p.data)
+    w = now self.writeToLog(sync_point, sync_flags, fh, offset)
+    if w is os.Rc: return w
+    now self.writeToLog(sync_point, sync_flags, p.data, offset.add(frameHdrSize(), saturate))
+
+  // walFrames: the pages appended to the log, in page order, the last
+  // marked as the commit with the database's new size. The pager writes
+  // frames only at commit, so none is overwritten and no checksum has to
+  // be redone (iReCksum stays 0).
+  fn frames(
+    mut self
+    page_size: int
+    pages: List<Page>
+    n_truncate: int
+    is_commit: bool
+    sync_flags: int
+  ) -> null | os.Rc:
+    if pages.length() == 0: return null
+    restarted = now self.restartLog()
+    if restarted is os.Rc: return restarted
+    if self.hdr.mx_frame == 0:
+      // The first frame of the log: its header first.
+      if self.n_ckpt == uint32(0):
+        s1 = now self.random32()
+        s2 = now self.random32()
+        let h0 = self.hdr
+        now h0.salt1 = s1
+        now h0.salt2 = s2
+        now self.hdr = h0
+      mut head = Bytes.withCapacity(hdrSize())
+      now head.pushU32Be(walMagic())
+      now head.pushU32Be(walVersion())
+      now head.pushU32Be(page_size.to(uint32, saturate))
+      now head.pushU32Be(self.n_ckpt)
+      now head.pushU32Be(self.hdr.salt1)
+      now head.pushU32Be(self.hdr.salt2)
+      (k1, k2) = checksum(false, head, 0, 24, uint32(0), uint32(0))
+      now head.pushU32Be(k1)
+      now head.pushU32Be(k2)
+      now self.page_size = page_size
+      let h = self.hdr
+      now h.big_end = false
+      now h.cksum1 = k1
+      now h.cksum2 = k2
+      now self.hdr = h
+      now self.truncate_on_commit = true
+      w = now self.fileWrite(0, head)
+      if w is os.Rc: return w
+      if self.sync_header and ckptSync(sync_flags) != 0:
+        s = now self.fileSync(ckptSync(sync_flags))
+        if s is os.Rc: return s
+    if self.page_size != page_size: return corrupt()
+    let f = self.hdr.mx_frame
+    let offset = frameOffset(f.add(1, saturate), page_size)
+    frame_size = page_size.add(frameHdrSize(), saturate)
+    n = pages.length()
+    let i = 0
+    let last = pages.get(0) ?: Page(pgno: 1, data: Bytes.withCapacity(0))
+    for p in pages:
+      now i = i.add(1, saturate)
+      now f = f.add(1, saturate)
+      size = if is_commit and i == n: n_truncate else: 0
+      w = now self.writeFrame(0, sync_flags, p, size, offset)
+      if w is os.Rc: return w
+      now last = p
+      now offset = offset.add(frame_size, saturate)
+    // synchronous=FULL: sync the commit; without powersafe overwrite, pad
+    // it to a sector boundary with copies of its last frame first.
+    let extra = 0
+    if is_commit and commitSync(sync_flags) != 0:
+      let sync = true
+      if self.pad_to_sector:
+        sector = self.sector.max(1)
+        sync_point = (offset.add(sector.sub(1, saturate), saturate) / sector).mul(sector, saturate)
+        now sync = sync_point == offset
+        while offset < sync_point:
+          w = now self.writeFrame(sync_point, sync_flags, last, n_truncate, offset)
+          if w is os.Rc: return w
+          now offset = offset.add(frame_size, saturate)
+          now extra = extra.add(1, saturate)
+      if sync:
+        s = now self.fileSync(commitSync(sync_flags))
+        if s is os.Rc: return s
+    // journal_size_limit: the first commit of a restarted log cuts what is
+    // left of the old one.
+    if is_commit and self.truncate_on_commit and self.size_limit >= 0:
+      let limit = self.size_limit
+      need = frameOffset(f.add(extra, saturate).add(1, saturate), page_size)
+      if need > limit: now limit = need
+      now self.limitSize(limit)
+      now self.truncate_on_commit = false
+    // The index, then the header.
+    let g = self.hdr.mx_frame
+    for p in pages:
+      now g = g.add(1, saturate)
+      a = now self.indexAppend(g, p.pgno)
+      if a is os.Rc: return a
+    while extra > 0:
+      now g = g.add(1, saturate)
+      now extra = extra.sub(1, saturate)
+      a = now self.indexAppend(g, last.pgno)
+      if a is os.Rc: return a
+    fl = now self.flush()
+    if fl is os.Rc: return fl
+    let h = self.hdr
+    now h.page_size = page_size
+    now h.mx_frame = g
+    if is_commit:
+      now h.change = h.change.add(uint32(1), wrap)
+      now h.n_page = n_truncate
+    now self.hdr = h
+    if is_commit:
+      w = now self.writeIndexHdr()
+      if w is os.Rc: return w
+      now self.callback = g
+    null
+
+  // walLimitSize: cut the log to n bytes if it is longer; errors are
+  // ignored, as SQLite logs them.
+  fn limitSize(mut self, n: int):
+    sz = now self.fileSize()
+    if sz is int and sz > n: t = now self.fileTruncate(n)
+
+  // sqlite3WalCallback: the log's frame count at the last commit since the
+  // last call, else 0.
+  fn takeCallback(mut self) -> int:
+    c = self.callback
+    now self.callback = 0
+    c
+
+  // ---- checkpoints ----
+
+  // sqlite3WalCheckpoint: CKPT, and for FULL and above the write lock,
+  // then the latest header, then walCheckpoint. A FULL that can't have
+  // the write lock runs as PASSIVE and reports busy; a CKPT another
+  // connection holds is SQLITE_BUSY, with no counts. No busy handler
+  // waits here yet. A read-only connection takes both locks too (wal.c
+  // lines 4428 and 4444-4450), and its first write to the database file
+  // fails (copyFrames). Over a -wal open read-only, every mode is
+  // SQLITE_READONLY before any lock (wal.c 4412).
+  fn checkpoint(
+    mut self
+    mut db: os.File
+    mode: int
+    sync_flags: int
+    page_size: int
+  ) -> Ckpt | os.Rc:
+    if self.log_read_only: return os.Rc(code: 8)
+    let rc: null | os.Rc = null
+    let mode2 = mode
+    if mode != ckptNoop():
+      got = now self.lockExclusive(ckptLock(), 1)
+      if got is os.Rc:
+        now rc = got
+      else:
+        now self.ckpt_lock = true
+        if mode != ckptPassive():
+          w = now self.lockExclusive(writeLock(), 1)
+          if w is os.Rc:
+            (if w.code == 5: now mode2 = ckptPassive() else: now rc = w)
+          else:
+            now self.write_lock = 1
+    let changed = false
+    let counts = Ckpt(busy: false, log: -1, done: -1)
+    if rc == null:
+      r = now self.readHdr()
+      if r is os.Rc: now rc = r else: now changed = r
+    if rc == null:
+      if self.hdr.mx_frame != 0 and self.page_size != page_size:
+        now rc = corrupt()
+      elif mode2 != ckptNoop():
+        now rc = now self.backfill(mut db, mode2, sync_flags, page_size)
+      if rc == null or (rc is os.Rc and rc.code == 5):
+        done = now self.ckptField(nBackfillAt())
+        if done is os.Rc:
+          now rc = done
+        else:
+          now counts = Ckpt(busy: false, log: self.hdr.mx_frame, done: done)
+    // The pager's cache may be stale: the next read sees a change.
+    if changed:
+      now self.hdr = emptyHdr()
+    now self.endWrite()
+    if self.ckpt_lock:
+      now self.unlockExclusive(ckptLock(), 1)
+      now self.ckpt_lock = false
+    if rc is os.Rc:
+      if rc.code == 5 and counts.log >= 0:
+        return Ckpt(busy: true, log: counts.log, done: counts.done)
+      return rc
+    if mode2 != mode: return Ckpt(busy: true, log: counts.log, done: counts.done)
+    counts
+
+  // walCheckpoint: copy the log's newest frame of each page into the
+  // database, up to the oldest reader's mark (mxSafeFrame), then sync it,
+  // and cut it to the commit's size if all of the log went in. FULL and
+  // above then need every reader past the log's end, or give
+  // SQLITE_BUSY; RESTART and TRUNCATE also need no reader in the log, so
+  // that the next writer can start it over (restartLog). TRUNCATE starts
+  // it over now and cuts it to nothing.
+  fn backfill(
+    mut self
+    mut db: os.File
+    mode: int
+    sync_flags: int
+    page_size: int
+  ) -> null | os.Rc:
+    mx = self.hdr.mx_frame
+    start = now self.ckptField(nBackfillAt())
+    if start is os.Rc: return start
+    let rc: null | os.Rc = null
+    if start < mx:
+      let safe = mx
+      n_page = self.hdr.n_page
+      let i = 1
+      while i < nReader():
+        y = now self.ckptField(readMarkAt(i))
+        if y is os.Rc: return y
+        if safe > y:
+          l = now self.lockExclusive(readLock(i), 1)
+          if l is os.Rc:
+            if l.code != 5: return l
+            now safe = y
+          else:
+            p = now self.putU32(0, readMarkAt(i), if i == 1: safe else: markNotUsed())
+            now self.unlockExclusive(readLock(i), 1)
+            if p is os.Rc: return p
+        now i = i.add(1, saturate)
+      if start < safe:
+        // walIteratorInit: each page's newest frame after nBackfill, up to
+        // mx_frame, in page order.
+        mut newest = Map<int, int>()
+        let f = start.add(1, saturate)
+        while f <= mx:
+          pg = now self.framePgno(f)
+          if pg is os.Rc: return pg
+          if pg != 0: now newest[pg] = f
+          now f = f.add(1, saturate)
+        l0 = now self.lockExclusive(readLock(0), 1)
+        if l0 is os.Rc:
+          now rc = l0
+        else:
+          now rc = now self.copyFrames(mut db, newest, start, safe, n_page, sync_flags, page_size)
+          now self.unlockExclusive(readLock(0), 1)
+      // A reader in the way is not a failure here.
+      if rc is os.Rc and rc.code == 5:
+        now rc = null
+    if rc is os.Rc: return rc
+    if mode != ckptPassive():
+      done = now self.ckptField(nBackfillAt())
+      if done is os.Rc: return done
+      if done < self.hdr.mx_frame: return os.Rc(code: 5)
+      if mode >= ckptRestart():
+        salt = now self.random32()
+        l = now self.lockExclusive(readLock(1), nReader().sub(1, saturate))
+        if l is os.Rc: return l
+        let r: null | os.Rc = null
+        if mode == ckptTruncate():
+          now r = now self.restartHdr(salt)
+          if r == null: now r = now self.fileTruncate(0)
+        now self.unlockExclusive(readLock(1), nReader().sub(1, saturate))
+        if r is os.Rc: return r
+    null
+
+  // The copy itself, under READ(0): only if the log was not started over
+  // since this connection's header (the salts), and only frames after
+  // `start`, up to `safe`, of pages within the database.
+  fn copyFrames(
+    mut self
+    mut db: os.File
+    newest: Map<int, int>
+    start: int
+    safe: int
+    n_page: int
+    sync_flags: int
+    page_size: int
+  ) -> null | os.Rc:
+    b0 = now self.liveBlock0()
+    if b0 is os.Rc: return b0
+    live = decodeHdr(b0 ?: os.zeroBlock())
+    if live.salt1 != self.hdr.salt1 or live.salt2 != self.hdr.salt2: return null
+    a = now self.putU32(0, attemptedAt(), safe)
+    if a is os.Rc: return a
+    s = now self.fileSync(ckptSync(sync_flags))
+    if s is os.Rc: return s
+    want = n_page.mul(page_size, saturate)
+    have = now db.size()
+    if have is os.Rc: return have
+    if (
+      have < want
+      and have.add(65536, saturate).add(self.hdr.mx_frame.mul(page_size, saturate), saturate) < want
+    ):
+      return corrupt()
+    for pg in newest.keys().sorted():
+      fr = newest.get(pg) ?: 0
+      if fr <= start or fr > safe or pg > n_page: continue
+      data = now self.readFrame(fr, page_size)
+      if data is os.Rc: return data
+      // A read-only connection's database file is open read-only, so
+      // the write fails, as unixWrite's does with SQLITE_IOERR_WRITE.
+      if self.read_only:
+        return os.Rc(code: 778)
+      w = now db.write(pg.sub(1, saturate).mul(page_size, saturate), data)
+      if w is os.Rc: return w
+    b1 = now self.liveBlock0()
+    if b1 is os.Rc: return b1
+    if safe == decodeHdr(b1 ?: os.zeroBlock()).mx_frame:
+      t = now db.truncate(want)
+      if t is os.Rc: return t
+      ds = osSync(mut db, ckptSync(sync_flags))
+      if ds is os.Rc: return ds
+    now self.putU32(0, nBackfillAt(), safe)
+
+  // sqlite3WalClose's checkpoint, for a caller that holds EXCLUSIVE on
+  // the database file: no other connection uses the log, so no WAL lock
+  // is needed (WAL_EXCLUSIVE_MODE). A checkpoint, then the log cut to
+  // nothing. SQLite deletes it (docs/wal.md, "What the engine does
+  // differently", item 2), and ignores a failure to, as this ignores a
+  // failed truncate. The pager keeps the file open, for a later
+  // `journal_mode=WAL`, and unmaps the index.
+  fn finish(mut self, mut db: os.File, sync_flags: int, page_size: int) -> null | os.Rc:
+    if self.read_only: return null
+    was = self.exclusive
+    now self.exclusive = true
+    c = now self.checkpoint(mut db, ckptPassive(), sync_flags, page_size)
+    now self.exclusive = was
+    if c is os.Rc: return c
+    t = now self.fileTruncate(0)
+    null
+
+  // The -wal file's size in bytes.
+  fn size(mut self) -> int | os.Rc:
+    now self.fileSize()
+
+  // The -wal file was opened read-only (log_read_only).
+  fn markLogReadOnly(mut self):
+    now self.log_read_only = true
+
+  // The -wal file cut to nothing: the engine's stand-in for SQLite's
+  // delete of it.
+  fn clear(mut self) -> null | os.Rc:
+    now self.fileTruncate(0)
+
+  // The -wal file closed, with no checkpoint, and the index unmapped.
+  fn closeFile(mut self):
+    now self.unmap(false)
+    now self.file.close()
+
+  // sqlite3WalClose: finish if the caller holds EXCLUSIVE on the
+  // database file (`exclusive`); without it, another connection here
+  // uses the log, which stays as it is. Then the index is unmapped and
+  // the file closed.
+  fn close(
+    mut self
+    mut db: os.File
+    sync_flags: int
+    page_size: int
+    exclusive: bool
+  ) -> null | os.Rc:
+    let out: null | os.Rc = null
+    if exclusive: now out = now self.finish(mut db, sync_flags, page_size)
+    now self.unmap(exclusive and out == null and not self.read_only)
+    now self.file.close()
+    out
+
+// sqlite3WalOpen in heap-memory mode, on the open -wal file. `caps` is the
+// database file's characteristics, `sector` the log's sector size.
+pub fn open(file: os.File, read_only: bool, caps: int, sector: int, seed: int) -> Wal:
+  make(file, os.NoShm() as os.Shm, true, read_only, caps, sector, seed)
+
+// sqlite3WalOpen in normal locking mode, over the process's index for the
+// database file (os.TableShm), which `map` maps before the first read.
+pub fn openShared(
+  file: os.File
+  shm: os.Shm
+  read_only: bool
+  caps: int
+  sector: int
+  seed: int
+) -> Wal:
+  make(file, shm, false, read_only, caps, sector, seed)
+
+// A new Wal over w's file and index, in w's mode: what the pager opens
+// at each `journal_mode=WAL`.
+pub fn reopen(w: Wal, read_only: bool, caps: int, sector: int, seed: int) -> Wal:
+  mut out = make(w.file, w.shm, w.heap, read_only, caps, sector, seed)
+  now out.log_read_only = w.log_read_only
+  out
+
+fn make(
+  file: os.File
+  shm: os.Shm
+  heap: bool
+  read_only: bool
+  caps: int
+  sector: int
+  seed: int
+) -> Wal:
+  Wal(
+    file: file
+    shm: shm
+    heap: heap
+    exclusive: heap
+    blocks: []
+    dirty: []
+    spans: []
+    hdr: emptyHdr()
+    page_size: 0
+    read_lock: -1
+    write_lock: 0
+    ckpt_lock: false
+    read_only: read_only
+    log_read_only: false
+    min_frame: 0
+    n_ckpt: uint32(0)
+    truncate_on_commit: false
+    sync_header: caps.bitAnd(os.iocapSequential()) == 0
+    pad_to_sector: caps.bitAnd(os.iocapPowersafeOverwrite()) == 0
+    sector: sectorSize(sector)
+    callback: 0
+    size_limit: -1
+    rng: seed.to(uint64, wrap).bitXor(uint64(0x57414c)).bitOr(uint64(1))
+  )
+
+// walChecksumBytes over n bytes of b from `at`, a multiple of 8, from
+// (s1, s2). Words are little-endian, or big-endian under `big_end`.
+pub fn checksum(
+  big_end: bool
+  b: Bytes
+  at: int
+  n: int
+  s1_in: uint32
+  s2_in: uint32
+) -> (uint32, uint32):
+  let s1 = s1_in
+  let s2 = s2_in
+  let i = at
+  end = at.add(n, saturate)
+  // A range that runs past the bytes, starts before them or is not whole
+  // 8-byte steps: two 4-byte reads a step, each 0 past the end, as
+  // walChecksumBytes reads them, so every input gives what it gave before.
+  if end > b.length() or at < 0 or n % 8 != 0:
+    while i < end:
+      let x = uint32(0)
+      let y = uint32(0)
+      if big_end:
+        now x = b.u32Be(i) ?: uint32(0)
+        now y = b.u32Be(i.add(4, saturate)) ?: uint32(0)
+      else:
+        now x = b.u32Le(i) ?: uint32(0)
+        now y = b.u32Le(i.add(4, saturate)) ?: uint32(0)
+      now s1 = s1.add(x, wrap).add(s2, wrap)
+      now s2 = s2.add(y, wrap).add(s1, wrap)
+      now i = i.add(8, saturate)
+    return (s1, s2)
+  // Otherwise one 8-byte read a step, the two words split from it, and
+  // the byte order chosen once, not each step: the checksum was about 6%
+  // of a write-heavy service's commit instructions (callgrind, Nov 26).
+  if big_end:
+    while i < end:
+      v = b.u64Be(i) ?: uint64(0)
+      now s1 = s1.add(v.shiftRight(32).to(uint32, wrap), wrap).add(s2, wrap)
+      now s2 = s2.add(v.to(uint32, wrap), wrap).add(s1, wrap)
+      now i = i.add(8, saturate)
+  else:
+    while i < end:
+      v = b.u64Le(i) ?: uint64(0)
+      now s1 = s1.add(v.to(uint32, wrap), wrap).add(s2, wrap)
+      now s2 = s2.add(v.shiftRight(32).to(uint32, wrap), wrap).add(s1, wrap)
+      now i = i.add(8, saturate)
+  return (s1, s2)
+
+// walFrameOffset: where frame f (from 1) starts.
+pub fn frameOffset(f: int, page_size: int) -> int:
+  f.sub(1, saturate).mul(page_size.add(frameHdrSize(), saturate), saturate).add(hdrSize(), saturate)
+
+// walFramePage: the hash block that indexes frame f.
+// HASHTABLE_NPAGE - HASHTABLE_NPAGE_ONE - 1 is 33.
+fn framePage(f: int) -> int:
+  f.add(33, saturate) / hashNPage()
+
+// walHashGet's iZero: one less than the first frame block b indexes.
+fn blockZero(b: int) -> int:
+  if b == 0: return 0
+  b.sub(1, saturate).mul(hashNPage(), saturate).add(hashNPageOne(), saturate)
+
+fn blockFrames(b: int) -> int:
+  if b == 0: return hashNPageOne()
+  hashNPage()
+
+// Where block b keeps the page number of its frame idx (from 1): its page
+// numbers end where its hash slots start.
+fn pgnoAt(b: int, idx: int) -> int:
+  hashAt().sub(
+    blockFrames(b).mul(4, saturate)
+    saturate
+  ).add(idx.sub(1, saturate).mul(4, saturate), saturate)
+
+// walHash and walNextHash.
+fn hashOf(pgno: int) -> int:
+  pgno.mul(hashMul(), wrap).bitAnd(hashNSlot() - 1)
+
+fn nextHash(k: int) -> int:
+  k.add(1, saturate).bitAnd(hashNSlot() - 1)
+
+fn corrupt() -> os.Rc:
+  os.Rc(code: 11)
+
+fn u32At(b: Bytes, at: int) -> uint32:
+  b.u32Be(at) ?: uint32(0)
+
+// sqlite3OsSync: flags 0 syncs nothing.
+fn osSync(mut f: os.File, flags: int) -> null | os.Rc:
+  if flags == 0: return null
+  now f.sync(flags)
+
+// A power of two in lo..hi.
+fn powerOfTwo(n: int, lo: int, hi: int) -> bool:
+  if n < lo or n > hi: return false
+  let v = n
+  while v > 1:
+    if v % 2 != 0: return false
+    now v = v / 2
+  true
+
+// sqlite3SectorSize: below 32 means 512, and no more than 64 KiB.
+fn sectorSize(n: int) -> int:
+  if n < 32: return 512
+  n.min(65536)

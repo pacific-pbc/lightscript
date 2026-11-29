@@ -1,0 +1,818 @@
+// The typed path's 128-bit integers: `int128` and
+// `uint128`, as the Rust lsc's LLVM `i128` gives them.
+//
+// A value is the address of its 16 bytes, as an aggregate's is
+// (lower_typed.lsc, `isAggregate`): the low word at offset 0 and the high
+// word at offset 8, as LLVM stores an i128 on both targets. So a binding,
+// a field, an element, a union's payload, a map's key and a copy move the
+// bytes as they move a struct's, and a map hashes and compares a key's 16
+// bytes, as the Rust lsc's maps do. Each operation here works on the two
+// 64-bit words with compiler/codegen's ops, so each target runs it as it
+// is:
+// - `+` and `-` carry from the low words by an unsigned compare;
+// - `*` makes each 64 x 64-bit product from four of 32 x 32 bits;
+// - `/` and `%` divide the magnitudes by shift and subtract, 128 steps,
+//   inline: runtime/numbers.lsc's text divides too, and a unit links no
+//   function that lsc2 makes as it lowers (units.lsc);
+// - the order compares the high words, then the low words unsigned;
+// - `add`, `sub`, `mul`, `to` and the shifts, in each mode, as the Rust
+//   lsc gave them: each result is what it gave, built from the words'
+//   operations above;
+// - text, through runtime/numbers.lsc's `lsc_int128_bytes` (units.lsc), as
+//   the Rust lsc called it.
+
+import codegen
+
+// The two 64-bit words of a 128-bit value.
+struct Halves:
+  low: codegen.Operand
+  high: codegen.Operand
+
+// Whether `ty` is `int128` or `uint128`.
+fn isInt128(facts: TypeFacts, ty: int) -> bool:
+  isInt128Info(facts.env.info(ty))
+
+// Whether `t` is the info of `int128` or `uint128`.
+fn isInt128Info(t: TypeInfo) -> bool:
+  t.kind == "int" and t.bits > 64
+
+// The words of the 128-bit value at `at`, in new temporaries.
+fn halvesAt(mut l: Lowering, at: codegen.Operand) -> Halves:
+  low = now l.value()
+  now l.add(codegen.Load(dst: low, addr: at, offset: 0, width: 8, signed: false))
+  high = now l.value()
+  now l.add(codegen.Load(dst: high, addr: at, offset: 8, width: 8, signed: false))
+  Halves(low: low, high: high)
+
+// The words of `value`, an integer of type `ty`: a 128-bit one's, or a
+// narrower one's word, extended as `ty` is signed or not, as LLVM's
+// `sext` and `zext` widen it.
+fn halvesOf(mut l: Lowering, facts: TypeFacts, value: codegen.Operand, ty: int) -> Halves:
+  if isInt128(facts, ty): return halvesAt(mut l, value)
+  signed = facts.env.info(ty).signed
+  if value is codegen.Lit:
+    return Halves(low: value, high: lit(if signed and value.value < 0: -1 else: 0))
+  if not signed: return Halves(low: value, high: lit(0))
+  Halves(low: value, high: computed(mut l, ">>", value, lit(63)))
+
+// A new 16-byte area that holds `h`; a new temporary that holds its
+// address.
+fn halvesValue(mut l: Lowering, h: Halves) -> int:
+  v = now l.value()
+  area(mut l, v, 16)
+  now l.add(codegen.Store(addr: v, offset: 0, value: h.low, width: 8))
+  now l.add(codegen.Store(addr: v, offset: 8, value: h.high, width: 8))
+  v
+
+// The words `low` and `high`, as literals.
+fn constantHalves(low: int, high: int) -> Halves:
+  Halves(low: lit(low), high: lit(high))
+
+// The least value of integer type `t`, as 128-bit words.
+fn minHalves(t: TypeInfo) -> Halves:
+  if isInt128Info(t): return constantHalves(0, if t.signed: -9223372036854775808 else: 0)
+  constantHalves(intMinWord(t), if t.signed: -1 else: 0)
+
+// The greatest value of integer type `t`, as 128-bit words.
+fn maxHalves(t: TypeInfo) -> Halves:
+  if isInt128Info(t): return constantHalves(-1, if t.signed: 9223372036854775807 else: -1)
+  constantHalves(intMaxWord(t), 0)
+
+// Integer literal `node`, negated if `negated`, as words wrapped to 128
+// bits: the parser gives an `int` node its value, a `bigint` node 2^63,
+// and a `hugeint` or `unit-int` node its decimal digits.
+fn literalHalves(node: Node, negated: bool) -> Halves:
+  let value: uint128 = 0
+  if node.kind == "int":
+    now value = node.value.to(uint128, wrap)
+  elif node.kind == "bigint":
+    now value = 9223372036854775808
+  else:
+    let i = 0
+    while i < node.data.length():
+      digit = (node.data.get(i) ?: 48).to(uint128, wrap).sub(48, wrap)
+      now value = value.mul(10, wrap).add(digit, wrap)
+      now i = i.add(1, saturate)
+  if negated:
+    let zero: uint128 = 0
+    now value = zero.sub(value, wrap)
+  low = value.to(uint64, wrap).to(int, wrap)
+  high = value.shiftRight(64).to(uint64, wrap).to(int, wrap)
+  constantHalves(low, high)
+
+// A literal of a 128-bit type, or its negation: a new area that holds its
+// words.
+fn int128Literal(mut l: Lowering, node: Node, negated: bool) -> int:
+  halvesValue(mut l, literalHalves(node, negated))
+
+// The literal that bind.lsc folded at node `id`, `value`, as a 128-bit
+// type holds it: a new area that holds its words, extended; null when
+// the node's type is no 128-bit integer.
+fn int128Constant(mut l: Lowering, id: int, value: int) -> int | null:
+  facts = l.facts
+  if facts is TypeFacts:
+    if isInt128(facts, facts.types.get(id) ?: tyNever()):
+      return halvesValue(mut l, constantHalves(value, if value < 0: -1 else: 0))
+  null
+
+// `a + b`, wrapped: the low words' sum carries into the high words' when
+// it is below either.
+fn addHalves(mut l: Lowering, a: Halves, b: Halves) -> Halves:
+  low = computed(mut l, "+", a.low, b.low)
+  carry = compared(mut l, "<u", low, a.low)
+  high = computed(mut l, "+", a.high, b.high)
+  now l.add(codegen.Arith(dst: high, op: "+", a: high, b: carry))
+  Halves(low: low, high: high)
+
+// `a - b`, wrapped: the high words' difference lends to the low words'
+// when `b`'s low word is the larger.
+fn subHalves(mut l: Lowering, a: Halves, b: Halves) -> Halves:
+  low = computed(mut l, "-", a.low, b.low)
+  borrow = compared(mut l, "<u", a.low, b.low)
+  high = computed(mut l, "-", a.high, b.high)
+  now l.add(codegen.Arith(dst: high, op: "-", a: high, b: borrow))
+  Halves(low: low, high: high)
+
+// `-a`, wrapped: 0 less `a`, as LLVM's `sub` gives it.
+fn negHalves(mut l: Lowering, a: Halves) -> Halves:
+  subHalves(mut l, constantHalves(0, 0), a)
+
+// `a` if `cond` is not 0, else `b`, in new temporaries.
+fn selectHalves(mut l: Lowering, cond: codegen.Operand, a: Halves, b: Halves) -> Halves:
+  low = now l.value()
+  now l.add(codegen.Select(dst: low, cond: cond, a: a.low, b: b.low))
+  high = now l.value()
+  now l.add(codegen.Select(dst: high, cond: cond, a: a.high, b: b.high))
+  Halves(low: low, high: high)
+
+// `-a` if `cond` is not 0, else `a`.
+fn negatedWhen(mut l: Lowering, a: Halves, cond: codegen.Operand) -> Halves:
+  selectHalves(mut l, cond, negHalves(mut l, a), a)
+
+// 1 if `a`, read as signed, is below 0: its high word's sign.
+fn negativeOf(mut l: Lowering, a: Halves) -> int:
+  compared(mut l, "<", a.high, lit(0))
+
+// The high word of the unsigned product of words `x` and `y`, from the
+// four products of their 32-bit halves, each exact in 64 bits.
+fn productHigh(mut l: Lowering, x: codegen.Operand, y: codegen.Operand) -> int:
+  mark = l.values
+  mask = lit(4294967295)
+  x0 = computed(mut l, "&", x, mask)
+  x1 = computed(mut l, ">>>", x, lit(32))
+  y0 = computed(mut l, "&", y, mask)
+  y1 = computed(mut l, ">>>", y, lit(32))
+  low_low = computed(mut l, "*", x0, y0)
+  low_high = computed(mut l, "*", x0, y1)
+  high_low = computed(mut l, "*", x1, y0)
+  high_high = computed(mut l, "*", x1, y1)
+  // The middle 32-bit column, below 3 * 2^32: the low product's high
+  // half and the cross products' low halves.
+  middle = computed(mut l, ">>>", low_low, lit(32))
+  part = computed(mut l, "&", low_high, mask)
+  now l.add(codegen.Arith(dst: middle, op: "+", a: middle, b: part))
+  now l.add(codegen.Arith(dst: part, op: "&", a: high_low, b: mask))
+  now l.add(codegen.Arith(dst: middle, op: "+", a: middle, b: part))
+  high = computed(mut l, ">>>", middle, lit(32))
+  now l.add(codegen.Arith(dst: high, op: "+", a: high, b: high_high))
+  now l.add(codegen.Arith(dst: part, op: ">>>", a: low_high, b: lit(32)))
+  now l.add(codegen.Arith(dst: high, op: "+", a: high, b: part))
+  now l.add(codegen.Arith(dst: part, op: ">>>", a: high_low, b: lit(32)))
+  now l.add(codegen.Arith(dst: high, op: "+", a: high, b: part))
+  now l.release(mark)
+  out = now l.value()
+  now l.add(codegen.Copy(dst: out, src: high))
+  out
+
+// `a * b`, wrapped: the low words' full product, and the cross products'
+// low words added to its high word.
+fn mulHalves(mut l: Lowering, a: Halves, b: Halves) -> Halves:
+  low = computed(mut l, "*", a.low, b.low)
+  high = productHigh(mut l, a.low, b.low)
+  cross = computed(mut l, "*", a.low, b.high)
+  now l.add(codegen.Arith(dst: high, op: "+", a: high, b: cross))
+  now l.add(codegen.Arith(dst: cross, op: "*", a: a.high, b: b.low))
+  now l.add(codegen.Arith(dst: high, op: "+", a: high, b: cross))
+  Halves(low: low, high: high)
+
+// The product of two unsigned 128-bit values, wrapped, and a temporary
+// that is 1 when the exact product needs more than 128 bits.
+struct Product:
+  value: Halves
+  overflow: int
+
+// `a * b` of unsigned 128-bit values, as `Product`: it overflows when
+// both high words are not 0, when a cross product has a high word, or
+// when the high word's sum carries.
+fn productOf(mut l: Lowering, a: Halves, b: Halves) -> Product:
+  low = computed(mut l, "*", a.low, b.low)
+  base = productHigh(mut l, a.low, b.low)
+  flag = compared(mut l, "!=", a.high, lit(0))
+  test = compared(mut l, "!=", b.high, lit(0))
+  now l.add(codegen.Arith(dst: flag, op: "&", a: flag, b: test))
+  for cross in [productHigh(mut l, a.high, b.low), productHigh(mut l, a.low, b.high)]:
+    now l.add(codegen.Compare(dst: test, op: "!=", a: cross, b: lit(0)))
+    now l.add(codegen.Arith(dst: flag, op: "|", a: flag, b: test))
+  sum = computed(mut l, "*", a.high, b.low)
+  now l.add(codegen.Arith(dst: sum, op: "+", a: base, b: sum))
+  now l.add(codegen.Compare(dst: test, op: "<u", a: sum, b: base))
+  now l.add(codegen.Arith(dst: flag, op: "|", a: flag, b: test))
+  high = computed(mut l, "*", a.low, b.high)
+  now l.add(codegen.Arith(dst: high, op: "+", a: sum, b: high))
+  now l.add(codegen.Compare(dst: test, op: "<u", a: high, b: sum))
+  now l.add(codegen.Arith(dst: flag, op: "|", a: flag, b: test))
+  Product(value: Halves(low: low, high: high), overflow: flag)
+
+// 1 if `a op b`, `op` a comparison, of 128-bit values, compared as signed
+// ones if `signed`: the high words decide unless they are equal, and then
+// the low words do, unsigned.
+fn compareHalves(mut l: Lowering, op: str, a: Halves, b: Halves, signed: bool) -> int:
+  if op == "==" or op == "!=":
+    same = compared(mut l, op, a.low, b.low)
+    other = compared(mut l, op, a.high, b.high)
+    now l.add(codegen.Arith(dst: same, op: if op == "==": "&" else: "|", a: same, b: other))
+    return same
+  strict = if op == "<" or op == "<=": "<" else: ">"
+  decided = compared(mut l, strict + (if signed: "" else: "u"), a.high, b.high)
+  level = compared(mut l, "==", a.high, b.high)
+  low = compared(mut l, op + "u", a.low, b.low)
+  now l.add(codegen.Arith(dst: level, op: "&", a: level, b: low))
+  now l.add(codegen.Arith(dst: decided, op: "|", a: decided, b: level))
+  decided
+
+// A shift's count `n`, of integer type `ty`, as one word: a 128-bit
+// count's low word, or all ones when its high word is not 0, which no
+// width reaches.
+fn countWord(mut l: Lowering, facts: TypeFacts, n: codegen.Operand, ty: int) -> codegen.Operand:
+  if not isInt128(facts, ty): return n
+  h = halvesAt(mut l, n)
+  word = compared(mut l, "!=", h.high, lit(0))
+  now l.add(codegen.Select(dst: word, cond: word, a: lit(-1), b: h.low))
+  word
+
+// `a` shifted left by `count`, from 0 to 127: the high word takes the low
+// word's top bits, or, from 64 on, the low word itself.
+fn shiftedLeft(mut l: Lowering, a: Halves, count: codegen.Operand) -> Halves:
+  small = compared(mut l, "<u", count, lit(64))
+  s = computed(mut l, "&", count, lit(63))
+  back = computed(mut l, "-", lit(63), s)
+  // The low word's top `s` bits, in two steps, so that an `s` of 0 moves
+  // none.
+  carried = computed(mut l, ">>>", a.low, lit(1))
+  now l.add(codegen.Arith(dst: carried, op: ">>>", a: carried, b: back))
+  high = computed(mut l, "<<", a.high, s)
+  now l.add(codegen.Arith(dst: high, op: "|", a: high, b: carried))
+  low = computed(mut l, "<<", a.low, s)
+  now l.add(codegen.Select(dst: high, cond: small, a: high, b: low))
+  now l.add(codegen.Select(dst: low, cond: small, a: low, b: lit(0)))
+  Halves(low: low, high: high)
+
+// `a` shifted right by `count`, from 0 to 127, with copies of the sign bit
+// if `signed`, else with zeros: the low word takes the high word's low
+// bits, or, from 64 on, the high word itself.
+fn shiftedRight(mut l: Lowering, a: Halves, count: codegen.Operand, signed: bool) -> Halves:
+  small = compared(mut l, "<u", count, lit(64))
+  s = computed(mut l, "&", count, lit(63))
+  back = computed(mut l, "-", lit(63), s)
+  carried = computed(mut l, "<<", a.high, lit(1))
+  now l.add(codegen.Arith(dst: carried, op: "<<", a: carried, b: back))
+  low = computed(mut l, ">>>", a.low, s)
+  now l.add(codegen.Arith(dst: low, op: "|", a: low, b: carried))
+  high = computed(mut l, if signed: ">>" else: ">>>", a.high, s)
+  fill: codegen.Operand = if signed: computed(mut l, ">>", a.high, lit(63)) else: lit(0)
+  now l.add(codegen.Select(dst: low, cond: small, a: low, b: high))
+  now l.add(codegen.Select(dst: high, cond: small, a: high, b: fill))
+  Halves(low: low, high: high)
+
+// The quotient and the remainder of a 128-bit division.
+struct Division:
+  quotient: Halves
+  remainder: Halves
+
+// The unsigned quotient and remainder of `a` by `b`, not 0, by shift and
+// subtract. The quotient starts as `a`; each of 128 steps shifts the
+// remainder and the quotient left as one 256-bit value, then takes `b`
+// off the remainder where it fits, which sets the quotient's low bit. A
+// remainder that the shift took past 128 bits always fits.
+fn divideHalves(mut l: Lowering, a: Halves, b: Halves) -> Division:
+  quotient_low = now l.value()
+  now l.add(codegen.Copy(dst: quotient_low, src: a.low))
+  quotient_high = now l.value()
+  now l.add(codegen.Copy(dst: quotient_high, src: a.high))
+  remainder_low = now l.value()
+  now l.add(codegen.Copy(dst: remainder_low, src: lit(0)))
+  remainder_high = now l.value()
+  now l.add(codegen.Copy(dst: remainder_high, src: lit(0)))
+  steps = now l.value()
+  now l.add(codegen.Copy(dst: steps, src: lit(128)))
+  top = now l.fresh()
+  skip = now l.fresh()
+  now l.add(codegen.Place(label: top))
+  mark = l.values
+  past = computed(mut l, ">>>", remainder_high, lit(63))
+  moved = computed(mut l, ">>>", remainder_low, lit(63))
+  now l.add(codegen.Arith(dst: remainder_high, op: "<<", a: remainder_high, b: lit(1)))
+  now l.add(codegen.Arith(dst: remainder_high, op: "|", a: remainder_high, b: moved))
+  now l.add(codegen.Arith(dst: moved, op: ">>>", a: quotient_high, b: lit(63)))
+  now l.add(codegen.Arith(dst: remainder_low, op: "<<", a: remainder_low, b: lit(1)))
+  now l.add(codegen.Arith(dst: remainder_low, op: "|", a: remainder_low, b: moved))
+  now l.add(codegen.Arith(dst: moved, op: ">>>", a: quotient_low, b: lit(63)))
+  now l.add(codegen.Arith(dst: quotient_high, op: "<<", a: quotient_high, b: lit(1)))
+  now l.add(codegen.Arith(dst: quotient_high, op: "|", a: quotient_high, b: moved))
+  now l.add(codegen.Arith(dst: quotient_low, op: "<<", a: quotient_low, b: lit(1)))
+  remainder = Halves(low: remainder_low, high: remainder_high)
+  taken = compareHalves(mut l, ">=", remainder, b, false)
+  now l.add(codegen.Arith(dst: taken, op: "|", a: taken, b: past))
+  now l.add(codegen.Branch(cond: taken, label: skip, when: false))
+  less = subHalves(mut l, remainder, b)
+  now l.add(codegen.Copy(dst: remainder_low, src: less.low))
+  now l.add(codegen.Copy(dst: remainder_high, src: less.high))
+  now l.add(codegen.Arith(dst: quotient_low, op: "|", a: quotient_low, b: lit(1)))
+  now l.add(codegen.Place(label: skip))
+  now l.release(mark)
+  now l.add(codegen.Arith(dst: steps, op: "-", a: steps, b: lit(1)))
+  now l.add(codegen.Branch(cond: steps, label: top, when: true))
+  Division(quotient: Halves(low: quotient_low, high: quotient_high), remainder: remainder)
+
+// `a / b` and `a % b`, `b` not 0, as LLVM's `udiv` and `urem` give them,
+// or, if `signed`, its `sdiv` and `srem`: the magnitudes divided, the
+// quotient negated when the signs differ, and the remainder when `a` is
+// negative.
+fn dividedHalves(mut l: Lowering, a: Halves, b: Halves, signed: bool) -> Division:
+  if not signed: return divideHalves(mut l, a, b)
+  a_negative = negativeOf(mut l, a)
+  b_negative = negativeOf(mut l, b)
+  magnitudes = divideHalves(
+    mut l
+    negatedWhen(mut l, a, a_negative)
+    negatedWhen(mut l, b, b_negative)
+  )
+  apart = computed(mut l, "^", a_negative, b_negative)
+  Division(
+    quotient: negatedWhen(mut l, magnitudes.quotient, apart)
+    remainder: negatedWhen(mut l, magnitudes.remainder, a_negative)
+  )
+
+// `-x` of a 128-bit type: a literal's negation, folded, or `0 - x`,
+// wrapped, as LLVM's `sub` gives it.
+fn lowerInt128Negate(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  operand_id = node.kids.get(0) ?: -1
+  operand = l.nodes.get(operand_id) ?: noNode()
+  if (
+    operand.kind == "int"
+    or operand.kind == "bigint"
+    or operand.kind == "hugeint"
+    or operand.kind == "unit-int"
+  ):
+    return int128Literal(mut l, operand, true)
+  mark = l.values
+  value = lowerNode(mut l, f, operand_id)!
+  a = halvesOf(mut l, facts, value, facts.types.get(operand_id) ?: tyNever())
+  settle(mut l, mark, halvesValue(mut l, negHalves(mut l, a)))
+
+// `a op b` of 128-bit integers of type `ty`: `+`, `-` and `*`, wrapped, as
+// the checker proved them in range, `/` and `%`, or a comparison.
+fn lowerInt128Binary(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+  ty: int
+) -> codegen.Operand | codegen.CodegenError:
+  op = node.text
+  mark = l.values
+  right_id = node.kids.get(1) ?: -1
+  operands = lowerOperands(mut l, f, [node.kids.get(0) ?: -1, right_id])!
+  a = halvesOf(mut l, facts, operands.get(0) ?: nothing(), ty)
+  b = halvesOf(mut l, facts, operands.get(1) ?: nothing(), facts.types.get(right_id) ?: ty)
+  signed = facts.env.info(ty).signed
+  if isComparison(op): return settle(mut l, mark, compareHalves(mut l, op, a, b, signed))
+  if op == "+": return settle(mut l, mark, halvesValue(mut l, addHalves(mut l, a, b)))
+  if op == "-": return settle(mut l, mark, halvesValue(mut l, subHalves(mut l, a, b)))
+  if op == "*": return settle(mut l, mark, halvesValue(mut l, mulHalves(mut l, a, b)))
+  if op == "/" or op == "%":
+    divided = dividedHalves(mut l, a, b, signed)
+    result = if op == "/": divided.quotient else: divided.remainder
+    return settle(mut l, mark, halvesValue(mut l, result))
+  codegen.CodegenError(message: gapText(f'lsc2 has no `${op}` of a `${facts.env.text(ty)}` yet'))
+
+// `a op b`, `op` a comparison, of the 128-bit values of type `ty` at `a`
+// and `b`.
+fn int128Compare(
+  mut l: Lowering
+  facts: TypeFacts
+  op: str
+  a: codegen.Operand
+  b: codegen.Operand
+  ty: int
+) -> int:
+  signed = facts.env.info(ty).signed
+  compareHalves(mut l, op, halvesAt(mut l, a), halvesAt(mut l, b), signed)
+
+// -1, 0 or 1 as the 128-bit value of type `ty` at `a` is below, level
+// with or above the
+// one at `b`.
+fn int128Order(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  a: codegen.Operand
+  b: codegen.Operand
+) -> int:
+  signed = facts.env.info(ty).signed
+  x = halvesAt(mut l, a)
+  y = halvesAt(mut l, b)
+  above = compareHalves(mut l, ">", x, y, signed)
+  below = compareHalves(mut l, "<", x, y, signed)
+  now l.add(codegen.Arith(dst: above, op: "-", a: above, b: below))
+  above
+
+// `T(x)` with a 128-bit integer on either side, where the checker proved
+// that `x` fits: its words, widened as `x`'s type is signed or not, or
+// its low word.
+fn int128Exact(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  value_id: int
+  from: int
+  to: int
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  value = lowerNode(mut l, f, value_id)!
+  if isInt128(facts, from) and isInt128(facts, to): return value
+  x = halvesOf(mut l, facts, value, from)
+  if isInt128(facts, to): return settle(mut l, mark, halvesValue(mut l, x))
+  settle(mut l, mark, x.low)
+
+// The decimal digits of `value`, a 128-bit integer of type `ty`, in a
+// 48-byte frame area, by numbers.lsc's `lsc_int128_bytes`, which takes
+// its two words.
+fn int128Piece(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  ty: int
+) -> TextPart | codegen.CodegenError:
+  callee = (
+    l.exports.get("lsc_int128_bytes")
+    ?: return codegen.missing("the runtime export `lsc_int128_bytes`")
+  )
+  buffer = now l.value()
+  area(mut l, buffer, 48)
+  h = halvesAt(mut l, value)
+  signed = lit(if facts.env.info(ty).signed: 1 else: 0)
+  length = now l.value()
+  now l.add(codegen.Call(dst: length, callee: callee, args: [buffer, h.low, h.high, signed]))
+  TextPart(data: buffer, length: length)
+
+// Whether integer method call `node`, on a receiver of type
+// `receiver_ty`, has a 128-bit integer on a side: its receiver, or the
+// type that its `to` names.
+fn int128Method(l: Lowering, facts: TypeFacts, node: Node, receiver_ty: int) -> bool:
+  if isInt128(facts, receiver_ty): return true
+  if node.text != "to": return false
+  named = l.nodes.get(node.kids.get(1) ?: -1) ?: noNode()
+  target = intTypeId(named.text) ?: return false
+  isInt128(facts, target)
+
+// An integer method with a 128-bit integer on a side (`int128Method`), as
+// `intMethodValue` lowers one of 64 bits.
+fn int128MethodValue(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+  receiver_ty: int
+  mode: str
+) -> codegen.Operand | codegen.CodegenError:
+  m = node.text
+  ty = facts.types.get(id) ?: tyNever()
+  t = facts.env.info(receiver_ty)
+  value = lowerNode(mut l, f, node.kids.get(0) ?: -1)!
+  if m == "to":
+    named = l.nodes.get(node.kids.get(1) ?: -1) ?: noNode()
+    target = intTypeId(named.text) ?: return codegen.missing("the type of a `to`")
+    return int128Convert(mut l, facts, ty, receiver_ty, target, mode, value)
+  a = halvesAt(mut l, value)
+  if m == "bitNot":
+    flipped = Halves(
+      low: computed(mut l, "^", a.low, lit(-1))
+      high: computed(mut l, "^", a.high, lit(-1))
+    )
+    return halvesValue(mut l, flipped)
+  if m == "abs":
+    if not t.signed: return value
+    negative = negativeOf(mut l, a)
+    if mode == "":
+      // The typer proved that the result fits.
+      return halvesValue(mut l, negatedWhen(mut l, a, negative))
+    // `-|a|`, which never overflows; then 0 less it, in the mode.
+    flipped = selectHalves(mut l, negative, a, negHalves(mut l, a))
+    return int128Arith(mut l, facts, ty, receiver_ty, "sub", mode, constantHalves(0, 0), flipped)
+  other_id = node.kids.get(1) ?: -1
+  other = lowerNode(mut l, f, other_id)!
+  other_ty = facts.types.get(other_id) ?: receiver_ty
+  if m == "shiftLeft" or m == "shiftRight":
+    count = countWord(mut l, facts, other, other_ty)
+    return int128Shift(mut l, facts, ty, receiver_ty, m == "shiftLeft", mode, a, count)
+  b = halvesOf(mut l, facts, other, other_ty)
+  if m == "min" or m == "max":
+    first = compareHalves(mut l, if m == "min": "<=" else: ">=", a, b, t.signed)
+    return halvesValue(mut l, selectHalves(mut l, first, a, b))
+  if m == "bitAnd" or m == "bitOr" or m == "bitXor":
+    op = if:
+      | m == "bitAnd": "&"
+      | m == "bitOr": "|"
+      | else: "^"
+    joined = Halves(
+      low: computed(mut l, op, a.low, b.low)
+      high: computed(mut l, op, a.high, b.high)
+    )
+    return halvesValue(mut l, joined)
+  int128Arith(mut l, facts, ty, receiver_ty, m, mode, a, b)
+
+// `a.add(b, mode)`, `a.sub(b, mode)` and `a.mul(b, mode)` of 128-bit
+// integers of type `receiver_ty`: wrapped; or, saturated or
+// checked, with the overflow that `llvm.sadd.with.overflow`
+// and its kin find. A signed product overflows when the
+// product of the magnitudes needs more than 128 bits, or is
+// past 2^127 - 1, but for -2^127 itself, as
+// `overflow_arith`'s 256-bit product finds it.
+fn int128Arith(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  receiver_ty: int
+  op: str
+  mode: str
+  a: Halves
+  b: Halves
+) -> codegen.Operand | codegen.CodegenError:
+  t = facts.env.info(receiver_ty)
+  if mode == "wrap" or mode == "":
+    wrapped = if:
+      | op == "add": addHalves(mut l, a, b)
+      | op == "sub": subHalves(mut l, a, b)
+      | else: mulHalves(mut l, a, b)
+    return halvesValue(mut l, wrapped)
+  let value = constantHalves(0, 0)
+  let failed = 0
+  // Toward the minimum when the exact result is negative, on overflow.
+  let down: codegen.Operand = lit(0)
+  if op == "mul" and t.signed:
+    signed_product = signedProductOf(mut l, t, a, b)
+    now value = signed_product.value
+    now failed = signed_product.overflow
+    now down = signed_product.negative
+  elif op == "mul":
+    product = productOf(mut l, a, b)
+    now value = product.value
+    now failed = product.overflow
+  elif op == "add":
+    now value = addHalves(mut l, a, b)
+    if t.signed:
+      // Both signs the same, and the sum's another.
+      x = computed(mut l, "^", a.high, value.high)
+      y = computed(mut l, "^", b.high, value.high)
+      now l.add(codegen.Arith(dst: x, op: "&", a: x, b: y))
+      now failed = compared(mut l, "<", x, lit(0))
+      now down = negativeOf(mut l, a)
+    else:
+      now failed = compareHalves(mut l, "<", value, a, false)
+  else:
+    now value = subHalves(mut l, a, b)
+    if t.signed:
+      // The signs differ, and the difference's is not `a`'s.
+      x = computed(mut l, "^", a.high, b.high)
+      y = computed(mut l, "^", a.high, value.high)
+      now l.add(codegen.Arith(dst: x, op: "&", a: x, b: y))
+      now failed = compared(mut l, "<", x, lit(0))
+      now down = negativeOf(mut l, a)
+    else:
+      now failed = compareHalves(mut l, "<", a, b, false)
+  if mode == "checked":
+    return checkedValue(mut l, facts, ty, receiver_ty, halvesValue(mut l, value), failed)
+  // Saturate: past the top, the maximum; past the bottom, the minimum. An
+  // unsigned `sub` only goes below.
+  limit = if t.signed:
+    selectHalves(mut l, down, minHalves(t), maxHalves(t))
+  elif op == "sub":
+    minHalves(t)
+  else:
+    maxHalves(t)
+  halvesValue(mut l, selectHalves(mut l, failed, limit, value))
+
+// The product of two signed 128-bit values of type `t`, wrapped; a
+// temporary that is 1 when the exact product does not fit, as
+// `overflow_arith`'s 256-bit product finds it; and one that is 1 when the
+// exact product is negative.
+struct SignedProduct:
+  value: Halves
+  overflow: int
+  negative: int
+
+// `a * b` as `SignedProduct`: the magnitudes' product, which overflows
+// when it needs more than 128 bits, or is past 2^127 - 1, but for -2^127
+// itself.
+fn signedProductOf(mut l: Lowering, t: TypeInfo, a: Halves, b: Halves) -> SignedProduct:
+  a_negative = negativeOf(mut l, a)
+  b_negative = negativeOf(mut l, b)
+  product = productOf(mut l, negatedWhen(mut l, a, a_negative), negatedWhen(mut l, b, b_negative))
+  apart = computed(mut l, "^", a_negative, b_negative)
+  // The magnitude's top bit is past 2^127 - 1, unless the result is
+  // -2^127.
+  top = negativeOf(mut l, product.value)
+  least = compareHalves(mut l, "==", product.value, minHalves(t), false)
+  now l.add(codegen.Arith(dst: least, op: "&", a: least, b: apart))
+  now l.add(codegen.Arith(dst: least, op: "^", a: least, b: lit(1)))
+  now l.add(codegen.Arith(dst: top, op: "&", a: top, b: least))
+  now l.add(codegen.Arith(dst: top, op: "|", a: top, b: product.overflow))
+  SignedProduct(value: negatedWhen(mut l, product.value, apart), overflow: top, negative: apart)
+
+// S2-15: `x.pow(n)` and `x.pow(n, mode)` of a 128-bit integer of type
+// `receiver_ty`, as `intPow`
+// gives it for 64 bits.
+fn int128Pow(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  receiver_ty: int
+  mode: str
+  base: Halves
+  exponent: Halves
+) -> codegen.Operand | codegen.CodegenError:
+  t = facts.env.info(receiver_ty)
+  tracked = mode == "saturate" or mode == "checked"
+  acc_low = now l.value()
+  acc_high = now l.value()
+  acc = PowLeft(low: acc_low, high: acc_high)
+  now l.add(codegen.Copy(dst: acc.low, src: lit(1)))
+  now l.add(codegen.Copy(dst: acc.high, src: lit(0)))
+  square_low = now l.value()
+  square_high = now l.value()
+  square = PowLeft(low: square_low, high: square_high)
+  now l.add(codegen.Copy(dst: square.low, src: base.low))
+  now l.add(codegen.Copy(dst: square.high, src: base.high))
+  left_low = now l.value()
+  left_high = now l.value()
+  left = PowLeft(low: left_low, high: left_high)
+  now l.add(codegen.Copy(dst: left.low, src: exponent.low))
+  now l.add(codegen.Copy(dst: left.high, src: exponent.high))
+  over = now l.value()
+  now l.add(codegen.Copy(dst: over, src: lit(0)))
+  head = now l.fresh()
+  next = now l.fresh()
+  last = now l.fresh()
+  done = now l.fresh()
+  zero = powExponentZero(mut l, left)
+  now l.add(codegen.Branch(cond: zero, label: done, when: true))
+  now l.add(codegen.Place(label: head))
+  mark = l.values
+  more = powMore(mut l, left)
+  now l.add(codegen.Branch(cond: more, label: last, when: false))
+  odd = computed(mut l, "&", left.low, lit(1))
+  now l.add(codegen.Branch(cond: odd, label: next, when: false))
+  int128PowMultiply(mut l, t, tracked, acc, acc, square, over)
+  now l.add(codegen.Place(label: next))
+  powHalve(mut l, left)
+  int128PowMultiply(mut l, t, tracked, square, square, square, over)
+  now l.release(mark)
+  now l.add(codegen.Jump(label: head))
+  now l.add(codegen.Place(label: last))
+  int128PowMultiply(mut l, t, tracked, acc, acc, square, over)
+  now l.release(mark)
+  now l.add(codegen.Place(label: done))
+  value = Halves(low: acc.low, high: acc.high)
+  if not tracked: return halvesValue(mut l, value)
+  if mode == "checked":
+    return checkedValue(mut l, facts, ty, receiver_ty, halvesValue(mut l, value), over)
+  let limit = maxHalves(t)
+  if t.signed:
+    negative = negativeOf(mut l, base)
+    low_bit = computed(mut l, "&", exponent.low, lit(1))
+    now l.add(codegen.Arith(dst: negative, op: "&", a: negative, b: low_bit))
+    now limit = selectHalves(mut l, negative, minHalves(t), maxHalves(t))
+  halvesValue(mut l, selectHalves(mut l, over, limit, value))
+
+// `into = a * b` of the 128-bit integer type `t`, wrapped, and with
+// `tracked`, `over` set when the exact product does not fit.
+fn int128PowMultiply(
+  mut l: Lowering
+  t: TypeInfo
+  tracked: bool
+  into: PowLeft
+  a: PowLeft
+  b: PowLeft
+  over: int
+):
+  x = Halves(low: a.low, high: a.high)
+  y = Halves(low: b.low, high: b.high)
+  let product = constantHalves(0, 0)
+  if not tracked:
+    now product = mulHalves(mut l, x, y)
+  elif t.signed:
+    signed_product = signedProductOf(mut l, t, x, y)
+    now l.add(codegen.Arith(dst: over, op: "|", a: over, b: signed_product.overflow))
+    now product = signed_product.value
+  else:
+    unsigned_product = productOf(mut l, x, y)
+    now l.add(codegen.Arith(dst: over, op: "|", a: over, b: unsigned_product.overflow))
+    now product = unsigned_product.value
+  now l.add(codegen.Copy(dst: into.low, src: product.low))
+  now l.add(codegen.Copy(dst: into.high, src: product.high))
+
+// S2-15: `x.remEuclid(d)` of 128-bit integers of type `t`, `d` not 0: the
+// remainder, with `|d|` added to a negative one (`int_rem_euclid`).
+fn int128RemEuclid(mut l: Lowering, t: TypeInfo, a: Halves, d: Halves) -> codegen.Operand:
+  r = dividedHalves(mut l, a, d, t.signed).remainder
+  if not t.signed: return halvesValue(mut l, r)
+  below = negativeOf(mut l, r)
+  negative = negativeOf(mut l, d)
+  raised = selectHalves(mut l, negative, subHalves(mut l, r, d), addHalves(mut l, r, d))
+  halvesValue(mut l, selectHalves(mut l, below, raised, r))
+
+// `a.shiftLeft(n, mode)` and `a.shiftRight(n)` of a 128-bit integer of
+// type `receiver_ty`, `count` the count as one
+// word (`countWord`): from 128 on, `shiftLeft`
+// gives 0, or fails, checked, and `shiftRight`
+// gives copies of the sign bit, or 0 if unsigned.
+fn int128Shift(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  receiver_ty: int
+  left: bool
+  mode: str
+  a: Halves
+  count: codegen.Operand
+) -> codegen.Operand | codegen.CodegenError:
+  signed = facts.env.info(receiver_ty).signed
+  outside = compared(mut l, ">=u", count, lit(128))
+  safe = now l.value()
+  now l.add(codegen.Select(dst: safe, cond: outside, a: lit(0), b: count))
+  if not left:
+    shifted = shiftedRight(mut l, a, safe, signed)
+    fill: codegen.Operand = if signed: computed(mut l, ">>", a.high, lit(63)) else: lit(0)
+    return halvesValue(mut l, selectHalves(mut l, outside, Halves(low: fill, high: fill), shifted))
+  shifted = shiftedLeft(mut l, a, safe)
+  if mode == "checked":
+    // It fits when shifting back gives `a` again.
+    back = shiftedRight(mut l, shifted, safe, signed)
+    lost = compareHalves(mut l, "!=", back, a, false)
+    now l.add(codegen.Arith(dst: lost, op: "|", a: lost, b: outside))
+    return checkedValue(mut l, facts, ty, receiver_ty, halvesValue(mut l, shifted), lost)
+  halvesValue(mut l, selectHalves(mut l, outside, constantHalves(0, 0), shifted))
+
+// `a.to(T, mode)` with a 128-bit integer on either side: `a`, of type
+// `from_ty`, as integer type `to_ty`. `wrap` keeps the low bits, as
+// LLVM's `trunc`, `sext` and `zext` do. `saturate` clamps to `to_ty` and
+// `checked` fails outside it, comparing
+// as `from_ty` holds its values.
+fn int128Convert(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  from_ty: int
+  to_ty: int
+  mode: str
+  a: codegen.Operand
+) -> codegen.Operand | codegen.CodegenError:
+  from = facts.env.info(from_ty)
+  to = facts.env.info(to_ty)
+  x = halvesOf(mut l, facts, a, from_ty)
+  wide = isInt128Info(to)
+  let value: codegen.Operand = x.low
+  if wide:
+    now value = halvesValue(mut l, x)
+  else:
+    v = now l.value()
+    now l.add(codegen.Copy(dst: v, src: x.low))
+    canonical(mut l, v, to)
+    now value = v
+  if mode == "wrap": return value
+  // Below `to`'s minimum, or above its maximum. A signed value is above
+  // no `uint128`; an unsigned one is below none.
+  let below: codegen.Operand = lit(0)
+  let above: codegen.Operand = lit(0)
+  if from.signed:
+    now below = compareHalves(mut l, "<", x, minHalves(to), true)
+    if to.signed or not wide: now above = compareHalves(mut l, ">", x, maxHalves(to), true)
+  else:
+    now above = compareHalves(mut l, ">", x, maxHalves(to), false)
+  if mode == "checked":
+    failed = computed(mut l, "|", below, above)
+    return checkedValue(mut l, facts, ty, to_ty, value, failed)
+  if wide:
+    raised = selectHalves(mut l, below, minHalves(to), x)
+    return halvesValue(mut l, selectHalves(mut l, above, maxHalves(to), raised))
+  v = now l.value()
+  now l.add(codegen.Select(dst: v, cond: below, a: lit(intMinWord(to)), b: value))
+  now l.add(codegen.Select(dst: v, cond: above, a: lit(intMaxWord(to)), b: v))
+  v

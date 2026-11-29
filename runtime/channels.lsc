@@ -1,0 +1,1630 @@
+// The channels that tasks share, and the events their waits park on, in
+// place of src/runtime-concurrency.ll (docs/runtime-in-lightscript.md,
+// section 8).
+//
+// A channel handle's data is 96 bytes: the lock byte, then at 4 a spare
+// uint32, 8 the capacity, 16 the element size, 24 the head, 32 the count,
+// 40 whether it is closed (a byte), 41 a spare byte, 48 the elements' drop
+// (or null), 56 the ring, a buffer of capacity times element size, and two
+// FIFOs of parked waiters: 64 and 72 the first and last waiting sender, 80
+// and 88 the first and last waiting receiver. The lock guards every field.
+//
+// A `send`, `receive` or timed `receive` that must wait, and each channel
+// arm of a `select` that must wait, queues a waiter (`waiterInit`, 40
+// bytes in the waiting call's frame) at its FIFO's end. A change serves
+// the oldest waiter and hands it the result: a send with a receiver
+// waiting copies its value straight to that receiver's destination, and a
+// receive that frees a place moves the oldest waiting sender's value into
+// it, so the place is never free for a task that did not wait. Plain
+// senders wait only while the ring is full and plain receivers only while
+// it is empty, so at most one FIFO holds plain waiters. A select's waiters
+// share its claim word: the first server to take it serves that arm alone,
+// and a server that finds it taken leaves that waiter in place and serves
+// the next (`waiterPopServable`); the select unlinks its own before it
+// returns. While a select holds its claim, a change it would have taken (a
+// value, a place, a close) stays on the channel, and the select sees it
+// when it gives the claim back (`selectRequeue`). `close` serves every
+// waiter it can with "closed". The ring owns only the values queued in it.
+// The data is 8-byte aligned, so each field is at its natural alignment
+// and goes through `loadAligned` and `storeAligned`: a plain `load` or
+// `store` is align 1, which aarch64-none splits into byte accesses.
+
+@extern("lsc_task_yield")
+fn taskYield()
+
+// The start of a `send` or `receive`, and a select answered at once: now
+// and then a yield (runtime/tasks.lsc, `taskChannelTurn`).
+@extern("lsc.task_channel_turn")
+fn taskChannelTurn()
+
+@extern("lsc.retain")
+fn retain(buffer: Addr)
+
+// Where the current task's list of the permits it holds starts,
+// and at 8 its count of the permits it has taken (runtime/tasks.lsc,
+// `taskPermits`).
+@extern("lsc.task_permits")
+fn taskPermits() -> Addr
+
+// The task runtime's stop on a null buffer.
+@extern("lsc_task_must")
+fn taskMust(buffer: Addr) -> Addr
+
+// Whether the current task was asked to stop. A send or a receive
+// then gives up instead of parking: false, as for a closed channel, and
+// the program's check after the wait stops the task.
+@extern("lsc.task_stopping")
+fn taskStopping() -> bool
+
+// Bumped by each wake. A waiter reads it before its check and parks on that
+// value, so a wake between the check and the park is never lost.
+fn eventEpoch() -> Addr:
+  rt.external(uint64, "lsc.event_epoch")
+
+// The scheduler's park (1) and wake (0), or null where no scheduler runs:
+// then a wait yields. The global is a pointer, so it is 8-byte aligned.
+fn eventHook() -> Addr:
+  rt.external(Addr, "lsc.event_hook")
+
+// Volatile accesses keep these loops loops: the backend cannot turn them
+// into a call of the C library's memcpy on a task stack while the lock is
+// held. Where both ends are 8-byte aligned, as a value's place is and a
+// ring's slot is at an offset that is a multiple of 8, whole words go
+// first, then the bytes left: an `int`
+// channel's value is one word, not eight byte moves. (Volatile accesses
+// are `align 1`, so an unaligned word is defined, but on most targets it
+// costs more than an aligned one; a misaligned end goes by bytes.)
+fn copy(destination: Addr, source: Addr, length: int):
+  let index = 0
+  aligned = destination.word().bitOr(source.word()).bitAnd(7) == 0
+  while aligned and index.add(8, wrap) <= length:
+    destination.offset(index).storeVolatile(uint64, source.offset(index).loadVolatile(uint64))
+    now index = index.add(8, wrap)
+  while index != length:
+    destination.offset(index).storeVolatile(uint8, source.offset(index).loadVolatile(uint8))
+    now index = index.add(1, wrap)
+
+fn lock(data: Addr):
+  while data.exchange(uint8, 1, acquire) != 0:
+    taskYield()
+
+fn unlock(data: Addr):
+  data.store(uint8, 0, release)
+
+// runtime/tasks.lsc's timed event wait and its clock, on the hosted
+// targets: bare metal has no clock to bound a wait by (a timed receive
+// needs `clock`, which aarch64-none refuses).
+@extern("lsc.event_wait_until")
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn eventWaitUntilHook(key: Addr, epoch: uint64, deadline: uint64)
+
+@extern("lsc.event_deadline")
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn eventDeadline(milliseconds: int) -> uint64
+
+// The built-in waits' monotonic clock (runtime/linux.lsc), the
+// scheduler's CLOCK_MONOTONIC but with the test hook that can fail it: 0,
+// or -1 when it could not be read.
+@extern("lsc.wait_clock_read")
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn waitClockRead(time: Addr) -> int32
+
+// The time on `waitClockRead`'s clock in nanoseconds at `out`, or false
+// when it could not be read.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn waitNow(out: Addr) -> bool:
+  time = rt.frame(uint64, 2)
+  if waitClockRead(time) != 0: return false
+  out.store(uint64, time.load(uint64).mul(1000000000, wrap).add(time.offset(8).load(uint64), wrap))
+  true
+
+// The deadline of a timed receive or a select's timeout arm (an acquire's
+// `timeout_ms:`), `milliseconds` from now on `schedulerNow`'s clock, in
+// nanoseconds, as `eventDeadline` gives it; 0, which has passed, for 0 or
+// less, and for a clock that could not be read: a timed receive's or
+// acquire's one error is `TimedOutError`, so it gives that at once rather
+// than guess a deadline; for a `select`'s own sleep arm, `selectArms`
+// keeps `clockLostDeadline` in its place, so that the arm, if taken, says
+// so as a sleep does (`sleepArmClockFailed`).
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn waitDeadline(milliseconds: int) -> uint64:
+  current = rt.frame(uint64, 1)
+  if milliseconds <= 0 or not waitNow(current): return 0
+  amount = milliseconds.to(uint64, wrap)
+  let largest: uint64 = 18446744073709551615
+  if amount > largest.sub(current.load(uint64), wrap) / 1000000: return largest
+  current.load(uint64).add(amount.mul(1000000, wrap), wrap)
+
+// Whether `waitDeadline`'s `deadline` has come: at once for 0, and for a
+// clock that could not be read.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn waitPassed(deadline: uint64) -> bool:
+  if deadline == 0: return true
+  current = rt.frame(uint64, 1)
+  if not waitNow(current): return true
+  current.load(uint64) >= deadline
+
+// `clock.sleepMs`'s line where the clock can't be read, once in the
+// process (runtime/streams.lsc).
+@extern("lsc.sleep_clock_warn")
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn sleepClockWarn()
+
+// A sleep arm (3) whose clock can't be read is ready at once, as a sleep
+// ends at once: a `select`'s `await clock.sleepMs(n)` arm says so with
+// the sleep's line on standard error; a timed acquire's sleep, which the
+// compiler marks with 1 as its object (lower_select.lsc), gives its own
+// `TimedOutError` and says nothing.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn sleepArmClockFailed(arm: Addr):
+  if arm.offset(8).loadAligned(uint64) == 0: sleepClockWarn()
+
+// The value 1 marks a failed sleep-arm deadline read; `selectTry` treats
+// this marker as ready without reading the clock.
+fn clockLostDeadline() -> uint64:
+  1
+
+@export("lsc.event_wait")
+fn eventWait(key: Addr, epoch: uint64):
+  hook = eventHook().loadAligned(Addr)
+  if hook.isNull(): taskYield() else: hook.call(unit, int32(1), key, epoch)
+
+@export("lsc.event_notify")
+fn eventNotify(key: Addr):
+  hook = eventHook().loadAligned(Addr)
+  if not hook.isNull(): hook.call(unit, int32(0), key, uint64(0))
+
+// The handle's drop. The last release cannot overlap an operation: each
+// caller holds a reference until its operation returns.
+fn channelDrop(data: Addr, ignored: uint64, pending: Addr):
+  queue = data.offset(56).loadAligned(Addr)
+  drop = data.offset(48).loadAligned(Addr)
+  if not drop.isNull():
+    count = data.offset(32).loadAligned(uint64)
+    if count != 0:
+      capacity = data.offset(8).loadAligned(uint64)
+      size = data.offset(16).loadAligned(uint64)
+      head = data.offset(24).loadAligned(uint64)
+      first_room = capacity.sub(head, wrap)
+      wraps = count > first_room
+      first_count = if wraps: first_room else: count
+      ring = rt.data(queue)
+      drop.call(unit, ring.offset(head.mul(size, wrap).to(int, wrap)), first_count, pending)
+      if wraps: drop.call(unit, ring, count.sub(first_count, wrap), pending)
+  rt.releaseInto(queue, pending)
+
+@export("lsc.channel_new")
+fn channelNew(capacity: uint64, element_bytes: uint64, drop_elements: Addr) -> Addr:
+  divisor = if element_bytes == 0: uint64(1) else: element_bytes
+  if capacity == 0 or capacity > 9223372036854775759 / divisor:
+    taskMust(rt.null())
+    return rt.null()
+  queue = taskMust(rt.alloc(capacity.mul(element_bytes, wrap), rt.null()))
+  handle = taskMust(rt.alloc(96, rt.function(channelDrop)))
+  data = rt.data(handle)
+  data.storeAligned(uint8, 0)
+  data.offset(4).storeAligned(uint32, 0)
+  data.offset(8).storeAligned(uint64, capacity)
+  data.offset(16).storeAligned(uint64, element_bytes)
+  data.offset(24).storeAligned(uint64, 0)
+  data.offset(32).storeAligned(uint64, 0)
+  data.offset(40).storeAligned(uint8, 0)
+  data.offset(41).storeAligned(uint8, 0)
+  data.offset(48).storeAligned(Addr, drop_elements)
+  data.offset(56).storeAligned(Addr, queue)
+  data.offset(64).storeAligned(Addr, rt.null())
+  data.offset(72).storeAligned(Addr, rt.null())
+  data.offset(80).storeAligned(Addr, rt.null())
+  data.offset(88).storeAligned(Addr, rt.null())
+  handle
+
+@export("lsc.channel_send")
+fn channelSend(handle: Addr, source: Addr) -> bool:
+  sendWaiting(handle, source, true)
+
+// A service call's send of its request (runtime/services.lsc), which must
+// not give up: the request lives in the caller's frame until the runner
+// marks it done.
+@export("lsc.channel_send_always")
+fn channelSendAlways(handle: Addr, source: Addr) -> bool:
+  sendWaiting(handle, source, false)
+
+// A waiter, 40 bytes in the frame of the call that waits (its own
+// `rt.frame`, which lives until that call returns): 0 the next waiter in
+// its FIFO, 8 its state (0 not queued, 1 queued, 2 served: its value moved,
+// 3 the channel closed), 16 its buffer (a sender's source, a receiver's
+// destination), 24 the key its task parks on, which a serve wakes, and 32
+// its select's claim word, or null for a plain `send` or `receive`. A plain
+// waiter parks on its own address.
+fn waiterInit(waiter: Addr, buffer: Addr, key: Addr, claim: Addr):
+  waiter.storeAligned(Addr, rt.null())
+  waiter.offset(8).storeAligned(uint64, 0)
+  waiter.offset(16).storeAligned(Addr, buffer)
+  waiter.offset(24).storeAligned(Addr, key)
+  waiter.offset(32).storeAligned(Addr, claim)
+
+// Under the lock: `waiter` joins the end of the FIFO at `at` (64 senders,
+// 80 receivers).
+fn waiterPush(data: Addr, at: int, waiter: Addr):
+  waiter.storeAligned(Addr, rt.null())
+  waiter.offset(8).storeAligned(uint64, 1)
+  last = data.offset(at.add(8, wrap)).loadAligned(Addr)
+  if last.isNull(): data.offset(at).storeAligned(Addr, waiter) else: last.storeAligned(Addr, waiter)
+  data.offset(at.add(8, wrap)).storeAligned(Addr, waiter)
+
+// Under the lock: the FIFO's first waiter leaves it, or null.
+fn waiterPop(data: Addr, at: int) -> Addr:
+  first = data.offset(at).loadAligned(Addr)
+  if first.isNull(): return first
+  next = first.loadAligned(Addr)
+  data.offset(at).storeAligned(Addr, next)
+  if next.isNull(): data.offset(at.add(8, wrap)).storeAligned(Addr, rt.null())
+  first.storeAligned(Addr, rt.null())
+  first
+
+// Under the lock: the oldest waiter that may be served leaves the FIFO, or
+// null. A plain waiter always may. A select's waiter may only if this
+// server takes its select's claim word first (an atomic exchange: the one
+// that finds it 0 wins). Otherwise the select was served on another arm,
+// or holds the claim itself for a moment: the waiter stays where it is, so
+// the select keeps its place, and the next is tried. The select unlinks
+// every waiter of its own still queued, under each channel's lock, before
+// it returns (`selectSettle`), so no server reads a waiter whose frame is
+// gone.
+fn waiterPopServable(data: Addr, at: int) -> Addr:
+  let previous = rt.null()
+  let waiter = data.offset(at).loadAligned(Addr)
+  while not waiter.isNull():
+    claim = waiter.offset(32).loadAligned(Addr)
+    if claim.isNull() or claim.exchange(uint64, 1, acquire) == 0:
+      next = waiter.loadAligned(Addr)
+      if previous.isNull():
+        data.offset(at).storeAligned(Addr, next)
+      else:
+        previous.storeAligned(Addr, next)
+      if data.offset(at.add(8, wrap)).loadAligned(Addr).same(waiter):
+        data.offset(at.add(8, wrap)).storeAligned(Addr, previous)
+      waiter.storeAligned(Addr, rt.null())
+      return waiter
+    now previous = waiter
+    now waiter = waiter.loadAligned(Addr)
+  waiter
+
+// Under the lock: a queued `waiter` leaves its FIFO (a stop or a timeout).
+fn waiterRemove(data: Addr, at: int, waiter: Addr):
+  let previous = rt.null()
+  let link = data.offset(at).loadAligned(Addr)
+  while not link.isNull() and not link.same(waiter):
+    now previous = link
+    now link = link.loadAligned(Addr)
+  if link.isNull(): return
+  next = waiter.loadAligned(Addr)
+  if previous.isNull():
+    data.offset(at).storeAligned(Addr, next)
+  else:
+    previous.storeAligned(Addr, next)
+  if data.offset(at.add(8, wrap)).loadAligned(Addr).same(waiter):
+    data.offset(at.add(8, wrap)).storeAligned(Addr, previous)
+  waiter.storeAligned(Addr, rt.null())
+  waiter.offset(8).storeAligned(uint64, 0)
+
+// Under the lock, the channel open: the value at `source` goes to the
+// oldest waiting receiver, which `served` gets (its wake is the caller's,
+// after it unlocks), or else into the ring; false, with nothing moved, when
+// the ring is full. A receiver waits only while the ring is empty, so a
+// hand-off keeps the values in order.
+fn sendLocked(data: Addr, source: Addr, served: Addr) -> bool:
+  served.storeAligned(Addr, rt.null())
+  receiver = waiterPopServable(data, 80)
+  if not receiver.isNull():
+    copy(
+      receiver.offset(16).loadAligned(Addr)
+      source
+      data.offset(16).loadAligned(uint64).to(int, wrap)
+    )
+    receiver.offset(8).storeAligned(uint64, 2)
+    served.storeAligned(Addr, receiver)
+    return true
+  putLocked(data, source)
+
+// Under the lock: the ring's first value moves to `destination`, and the
+// place it frees goes at once to the oldest waiting sender, whose value
+// moves in and which `served` gets; false when the ring is empty.
+fn receiveLocked(data: Addr, destination: Addr, served: Addr) -> bool:
+  served.storeAligned(Addr, rt.null())
+  if not takeLocked(data, destination): return false
+  sender = waiterPopServable(data, 64)
+  if not sender.isNull():
+    _ = putLocked(data, sender.offset(16).loadAligned(Addr))
+    sender.offset(8).storeAligned(uint64, 2)
+    served.storeAligned(Addr, sender)
+  true
+
+// After a change that `sendLocked` or `receiveLocked` made: the lock goes,
+// and the waiter it served, if any, wakes. The wake only compares the key
+// (runtime/tasks.lsc, `waitsOn`), so it is safe after the unlock, when the
+// waiter may already have returned.
+fn unlockServed(data: Addr, served: Addr):
+  waiter = served.loadAligned(Addr)
+  if waiter.isNull():
+    unlock(data)
+    return
+  key = waiter.offset(24).loadAligned(Addr)
+  unlock(data)
+  eventNotify(key)
+
+// As `unlockServed`, after a receive that served a waiting sender: that
+// sender's wake may move it to this worker, when its own worker sleeps
+// (runtime/tasks.lsc, `notifyLockedMoving`). A send's wake of a receiver
+// goes through `unlockServed`, which never moves it, so a channel's other
+// wakes pay nothing for the move.
+fn unlockServedReceive(data: Addr, served: Addr):
+  waiter = served.loadAligned(Addr)
+  if waiter.isNull():
+    unlock(data)
+    return
+  key = waiter.offset(24).loadAligned(Addr)
+  unlock(data)
+  if not eventHook().loadAligned(Addr).isNull(): eventNotifyMoving(key)
+
+// runtime/tasks.lsc's wake of the tasks parked on `key` that may move a
+// woken task to the waker's worker; called only where the hook is set.
+@extern("lsc.event_notify_moving")
+fn eventNotifyMoving(key: Addr)
+
+// Under the lock, at a close: every waiter of the FIFO at `at` that may be
+// served is served "closed" and woken. The wake happens under the lock, so
+// that no list of waiters' addresses is needed after it: a waiter marked
+// closed may return once the lock is gone. The lock order is the channel's
+// lock, then the scheduler's mutex inside `eventNotify`; nothing takes a
+// channel's lock while it holds the scheduler's mutex.
+fn closeWaitersLocked(data: Addr, at: int):
+  let waiter = waiterPopServable(data, at)
+  while not waiter.isNull():
+    waiter.offset(8).storeAligned(uint64, 3)
+    eventNotify(waiter.offset(24).loadAligned(Addr))
+    now waiter = waiterPopServable(data, at)
+
+// A queued waiter's wait: it parks on its own address until a change serves
+// it (2), the channel closes (3), or, where `stops`, the task is asked to
+// stop, when it leaves the FIFO at `at`. The state is read under the lock
+// after the epoch, so a wake between the check and the park is never lost.
+fn waiterWait(data: Addr, at: int, waiter: Addr, stops: bool) -> uint64:
+  while true:
+    epoch = eventEpoch().load(uint64, acquire)
+    lock(data)
+    state = waiter.offset(8).loadAligned(uint64)
+    if state != 1:
+      unlock(data)
+      return state
+    if stops and taskStopping():
+      waiterRemove(data, at, waiter)
+      unlock(data)
+      return 0
+    unlock(data)
+    eventWait(waiter, epoch)
+  0
+
+// A `send` or `receive` lets other tasks run first now and then
+// (`taskChannelTurn`), not each time: a value it waits for wakes it, and a
+// wait already gives the worker to the others. That is the only yield
+// before one: the compiler adds none to its `<=` (compiler/lsc2's
+// lower_tasks.lsc, `turnsItself`).
+fn sendWaiting(handle: Addr, source: Addr, stops: bool) -> bool:
+  data = rt.data(handle)
+  taskChannelTurn()
+  served = rt.frame(uint64, 1)
+  waiter = rt.frame(uint64, 5)
+  lock(data)
+  if data.offset(40).loadAligned(uint8) != 0:
+    unlock(data)
+    return false
+  if sendLocked(data, source, served):
+    unlockServed(data, served)
+    return true
+  if stops and taskStopping():
+    unlock(data)
+    return false
+  waiterInit(waiter, source, waiter, rt.null())
+  waiterPush(data, 64, waiter)
+  unlock(data)
+  waiterWait(data, 64, waiter, stops) == 2
+
+@export("lsc.channel_receive")
+fn channelReceive(handle: Addr, destination: Addr) -> bool:
+  data = rt.data(handle)
+  taskChannelTurn()
+  served = rt.frame(uint64, 1)
+  waiter = rt.frame(uint64, 5)
+  lock(data)
+  if receiveLocked(data, destination, served):
+    unlockServedReceive(data, served)
+    return true
+  if data.offset(40).loadAligned(uint8) != 0 or taskStopping():
+    unlock(data)
+    return false
+  waiterInit(waiter, destination, waiter, rt.null())
+  waiterPush(data, 80, waiter)
+  unlock(data)
+  waiterWait(data, 80, waiter, true) == 2
+
+// The ring's first value moves to `destination`, under the lock:
+// true when there was one. A receive's caller (`receiveLocked`) then fills
+// the freed place from the oldest waiting sender.
+fn takeLocked(data: Addr, destination: Addr) -> bool:
+  count = data.offset(32).loadAligned(uint64)
+  if count == 0: return false
+  head = data.offset(24).loadAligned(uint64)
+  capacity = data.offset(8).loadAligned(uint64)
+  size = data.offset(16).loadAligned(uint64)
+  ring = rt.data(data.offset(56).loadAligned(Addr))
+  copy(destination, ring.offset(head.mul(size, wrap).to(int, wrap)), size.to(int, wrap))
+  data.offset(32).storeAligned(uint64, count.sub(1, wrap))
+  next = head.add(1, wrap)
+  data.offset(24).storeAligned(uint64, if next == capacity: uint64(0) else: next)
+  true
+
+// The three calls that can answer at once (`receive(timeout_ms:)`,
+// `tryReceive` and `trySend`) check the channel before they yield, and
+// yield after an answer they give without waiting, as node's
+// (compiler/lsc2/carried/jsgen-runtime-tasks.js) do: the answer is what the channel holds
+// when they look. Unlike node, which runs no other task first, a task
+// started earlier may already be running on another worker by then, so
+// an answer given at once depends on scheduling, and a program must not
+// rely on it (docs/m7-tasks.md, Channels, 2.3). `send` and `receive` let
+// other tasks run first only now and then (`taskChannelTurn`): they wait
+// for their answer, so the order changes no result.
+fn answered(result: int32) -> int32:
+  taskYield()
+  result
+
+// `ch.receive(timeout_ms: t)`: 1 with a value at `destination`, 0
+// once the channel is closed and empty, as `channelReceive`'s false, or 2
+// when no value came within `milliseconds` (0 or less: the channel is
+// checked once). The wait is the scheduler's timed event wait, so a send
+// wakes it at once and the deadline within the supervisor's timed wait. An
+// answer after a wait does not yield again: the wake already queued the
+// task behind those ready before it.
+@export("lsc.channel_receive_until")
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn channelReceiveUntil(handle: Addr, destination: Addr, milliseconds: int) -> int32:
+  deadline = waitDeadline(milliseconds)
+  data = rt.data(handle)
+  served = rt.frame(uint64, 1)
+  waiter = rt.frame(uint64, 5)
+  lock(data)
+  if receiveLocked(data, destination, served):
+    unlockServedReceive(data, served)
+    return answered(1)
+  if data.offset(40).loadAligned(uint8) != 0:
+    unlock(data)
+    return answered(0)
+  // A stopping task's receive gives up as a closed one does; the
+  // check after the call unwinds it.
+  if taskStopping():
+    unlock(data)
+    return 0
+  if waitPassed(deadline):
+    unlock(data)
+    return answered(2)
+  // It queues as a plain receive does, and leaves the FIFO at its
+  // deadline or a stop unless a change served it first.
+  waiterInit(waiter, destination, waiter, rt.null())
+  waiterPush(data, 80, waiter)
+  unlock(data)
+  while true:
+    epoch = eventEpoch().load(uint64, acquire)
+    lock(data)
+    state = waiter.offset(8).loadAligned(uint64)
+    if state == 2:
+      unlock(data)
+      return 1
+    if state == 3:
+      unlock(data)
+      return 0
+    if taskStopping():
+      waiterRemove(data, 80, waiter)
+      unlock(data)
+      return 0
+    if waitPassed(deadline):
+      waiterRemove(data, 80, waiter)
+      unlock(data)
+      return 2
+    unlock(data)
+    hook = eventHook().loadAligned(Addr)
+    if hook.isNull(): taskYield() else: eventWaitUntilHook(waiter, epoch, deadline)
+  int32(2)
+
+// `ch.tryReceive()`: 1 with a value at `destination`, 0 when the
+// channel is empty, 3 once it is closed and empty. It never waits.
+@export("lsc.channel_try_receive")
+fn channelTryReceive(handle: Addr, destination: Addr) -> int32:
+  data = rt.data(handle)
+  served = rt.frame(uint64, 1)
+  lock(data)
+  if receiveLocked(data, destination, served):
+    unlockServedReceive(data, served)
+    return answered(1)
+  closed = data.offset(40).loadAligned(uint8) != 0
+  unlock(data)
+  answered(if closed: 3 else: 0)
+
+// `ch.trySend(v)`: 1 when the value at `source` went into the
+// ring, 0 when the ring is full, 3 when the channel is closed. Only a 1
+// moves the value; on 0 or 3 the caller still owns it. It never waits.
+@export("lsc.channel_try_send")
+fn channelTrySend(handle: Addr, source: Addr) -> int32:
+  data = rt.data(handle)
+  served = rt.frame(uint64, 1)
+  lock(data)
+  if data.offset(40).loadAligned(uint8) != 0:
+    unlock(data)
+    return answered(3)
+  if not sendLocked(data, source, served):
+    unlock(data)
+    return answered(0)
+  unlockServed(data, served)
+  answered(1)
+
+// A `log` write under `log.into(out, err)`. `link` is the narrowing's
+// link (compiler/lsc2/lower_io.lsc, `lowerUnderCapabilities`): the handle
+// of `out` at 8 and of `err` at 16. `fd` is 1 or 2, 257 for a secret's
+// write (`log.outSecret`), with 512 added for `log.outBytes` and
+// `log.errBytes`. The `length` bytes at `data` go, as a new String, to
+// the channel for the descriptor with `trySend`, so the write never
+// waits. It gives 0 when sent, 1 when the channel is full, 2 when it is
+// closed, 3 for bytes that are not UTF-8 and 4 for a secret's write,
+// which is never captured: a `str` channel would hand the caller a
+// `Secret`'s value. The lowering turns a code into the write's `IoError`
+// (`logIntoRefusals`).
+@export("lsc.channel_log_into")
+fn channelLogInto(link: Addr, fd: int, data: Addr, length: int) -> int:
+  descriptor = fd.bitAnd(511)
+  if descriptor == 257: return 4
+  if fd.bitAnd(512) != 0 and not utf8Text(data, length): return 3
+  handle = link.offset(if descriptor == 1: 8 else: 16).load(Addr)
+  element = rt.frame(uint64, 2)
+  let buffer = rt.null()
+  if length > 0:
+    now buffer = taskMust(rt.alloc(length.to(uint64, wrap), rt.null()))
+    copy(rt.data(buffer), data, length)
+    buffer.offset(32).storeAligned(int, length)
+  element.store(Addr, buffer)
+  element.offset(8).store(int, length)
+  code = channelTrySend(handle, element)
+  if code == 1: return 0
+  if not buffer.isNull(): rt.release(buffer)
+  if code == 3: 2 else: 1
+
+// Whether the `length` bytes at `data` are UTF-8, by runtime/bytes.lsc's
+// `validUtf8` rules (no overlong form, no surrogate, nothing above
+// U+10FFFF), a byte at a time: a captured log line is short, and the
+// channels unit links no bytes unit.
+fn utf8Text(data: Addr, length: int) -> bool:
+  let index = 0
+  while index < length:
+    lead = data.offset(index).load(uint8)
+    if lead < 128:
+      now index = index.add(1, wrap)
+      continue
+    if lead < 194 or lead > 244: return false
+    width = if lead < 224: 2 elif lead < 240: 3 else: 4
+    if length.sub(index, wrap) < width: return false
+    three_lower = if lead == 224: uint8(160) else: uint8(128)
+    lower = if lead == 240: uint8(144) else: three_lower
+    three_upper = if lead == 237: uint8(159) else: uint8(191)
+    upper = if lead == 244: uint8(143) else: three_upper
+    second = data.offset(index.add(1, wrap)).load(uint8)
+    if second < lower or second > upper: return false
+    if width >= 3 and data.offset(index.add(2, wrap)).load(uint8).bitAnd(192) != 128: return false
+    if width == 4 and data.offset(index.add(3, wrap)).load(uint8).bitAnd(192) != 128: return false
+    now index = index.add(width, wrap)
+  true
+
+// The value at `source` goes into the ring, under the lock: false,
+// with nothing moved, when the ring is full. A receive's wake is the
+// caller's, after it unlocks.
+fn putLocked(data: Addr, source: Addr) -> bool:
+  capacity = data.offset(8).loadAligned(uint64)
+  count = data.offset(32).loadAligned(uint64)
+  if count == capacity: return false
+  tail = data.offset(24).loadAligned(uint64).add(count, wrap)
+  index = if tail >= capacity: tail.sub(capacity, wrap) else: tail
+  size = data.offset(16).loadAligned(uint64)
+  ring = rt.data(data.offset(56).loadAligned(Addr))
+  copy(ring.offset(index.mul(size, wrap).to(int, wrap)), source, size.to(int, wrap))
+  data.offset(32).storeAligned(uint64, count.add(1, wrap))
+  true
+
+@export("lsc.channel_close")
+fn channelClose(handle: Addr):
+  data = rt.data(handle)
+  lock(data)
+  data.offset(40).storeAligned(uint8, 1)
+  closeWaitersLocked(data, 64)
+  closeWaitersLocked(data, 80)
+  unlock(data)
+
+// ---------------------------------------------------------------------
+// `select:` (docs/m7-tasks.md, "Select"), on the hosted targets:
+// bare metal has no clock, and the checker refuses `select` there.
+//
+// The program passes its arms, 32 bytes each, in its own frame: 0 the
+// kind, 8 the object, 16 the slot and 24 a word. The kinds:
+// 0. `v <= ch.receive()`: the object is the channel and the slot the
+//    value's destination. The word becomes 1 with a value there, or 0
+//    once the channel is closed and empty.
+// 1. `r <= ch.send(x)`: the object is the channel and the slot holds `x`.
+//    The word becomes 1 once `x` is in the ring or handed to a waiting
+//    receiver, or 3 when the channel is closed; then the program still
+//    owns `x`, as it owns each other arm's.
+//    A select that must wait queues a waiter for each arm of kind 0 or 1
+//    in its channel's FIFO, and takes its turn there with the plain sends
+//    and receives (`selectQueue`).
+// 2. `r <= h`: the object is the task's handle. The arm is ready once the
+//    task is done; the program then waits for it as `r <= h` does, at
+//    once.
+// 3. `await clock.sleepMs(n)`: the word is `n`, which the select makes
+//    its deadline, `n` milliseconds from its start.
+// 4. `n <= t.next()`: the object is the Ticker, and the slot gets the
+//    periods since the tick taken last, an `int` (`tickerTake`).
+// 5. `e <= w.next()`: the object is the Watch, the slot an `IoResult` (40
+//    bytes) and then the record of the `WatchEvent`, and the word
+//    the function that looks once (`lsc_watch_next_timeout`).
+// 6. `sig <= signals.next()`: the slot is an `IoResult`, and the word the
+//    function that looks once (`lsc_signals_next_timeout`).
+// 7. `await s.acquire()`: the object is the Semaphore, and the slot the
+//    arm's waiter, 24 bytes in the program's frame (`semaphoreTry`): the
+//    arm parks on it, and a release wakes that waiter alone.
+// A Watch and the signals keep their own queues, outside the events, so a
+// select with such an arm looks again each 10 ms, as their timed waits do.
+//
+// `mode` 1 is a select with `else:`, which never waits; 2 looks at the
+// arms in order, where 0 and 1 shuffle them on each look, so that no
+// arm that is ready as often as another runs more often. The result is
+// the arm that ran; `count` for `else:`; or -1 when the task was asked to
+// stop, before any arm took anything. Before it returns, each acquire arm
+// that did not run leaves its semaphore's queue, and gives back the permit
+// a release gave it meanwhile (`selectLeave`), so no permit is lost.
+//
+// The select's claim word, in its frame, says whether it may still be
+// served: 0 while its channel waiters are queued. A server that takes it
+// (`waiterPopServable`) serves that one arm. A woken select takes the claim
+// itself before it looks at any arm. If no server took it, the select looks
+// at its arms that answer at once (`selectPoll`), gives the claim back
+// (`selectRequeue`), looks at its Watch and signals arms (`selectLook`),
+// and parks again with its waiters still queued. Before it returns, every
+// waiter still queued leaves its FIFO, under its channel's lock
+// (`selectSettle`).
+
+@extern("lsc.event_wait_any")
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn eventWaitAny(keys: Addr, epoch: uint64, deadline: uint64)
+
+// The draws of every select: splitmix64 over one Weyl sequence, gamma
+// 11400714819323198485. Each thread steps its own state, a thread-local,
+// so a draw is a plain load and store: the `lock xadd` on one shared word
+// that each draw took was about a quarter of `lsc.select`'s own time in
+// select_fanin on one worker. A thread's state starts at 0, which no
+// stepped state is, and its first draw takes the next stream: stream `n`,
+// from 1, starts `n * 2^48` steps along the sequence, as gamma times that.
+// Gamma is odd, so times gamma maps distinct step counts to distinct
+// states: thread `n` takes steps `n * 2^48` to `(n + 1) * 2^48 - 1`, and no
+// two threads share a state until one takes 2^48 draws or the process
+// draws on 65,535 threads. Each draw is splitmix64's, as before.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectDraw() -> uint64:
+  state = rt.threadLocal(uint64, "lsc.select.state", 0)
+  let z = state.loadAligned(uint64)
+  if z == 0:
+    n = rt.global(uint64, 1, "lsc.select.streams").add(uint64, 1, relaxed).add(1, wrap)
+    now z = n.shiftLeft(48, wrap).mul(11400714819323198485, wrap)
+  now z = z.add(11400714819323198485, wrap)
+  state.storeAligned(uint64, z)
+  now z = z.bitXor(z.shiftRight(30)).mul(13787848793156543929, wrap)
+  now z = z.bitXor(z.shiftRight(27)).mul(10723151780598845931, wrap)
+  z.bitXor(z.shiftRight(31))
+
+fn selectArm(arms: Addr, index: int) -> Addr:
+  arms.offset(index.mul(32, wrap))
+
+// A Watch's or the signals' look found nothing: its "timed out" error,
+// which the program never sees, goes.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectPolled(out: Addr) -> bool:
+  if out.loadAligned(uint64) != 1: return true
+  rt.release(out.offset(24).loadAligned(Addr))
+  out.storeAligned(uint64, 0)
+  out.offset(24).storeAligned(Addr, rt.null())
+  out.offset(32).storeAligned(uint64, 0)
+  false
+
+// Whether the arm can go on; when it can, its operation is done.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectTry(arm: Addr) -> bool:
+  kind = arm.loadAligned(uint64)
+  object = arm.offset(8).loadAligned(Addr)
+  slot = arm.offset(16).loadAligned(Addr)
+  served = rt.frame(uint64, 1)
+  if kind == 0:
+    data = rt.data(object)
+    lock(data)
+    if receiveLocked(data, slot, served):
+      unlockServedReceive(data, served)
+      arm.offset(24).storeAligned(uint64, 1)
+      return true
+    closed = data.offset(40).loadAligned(uint8) != 0
+    unlock(data)
+    if closed: arm.offset(24).storeAligned(uint64, 0)
+    return closed
+  if kind == 1:
+    data = rt.data(object)
+    lock(data)
+    if data.offset(40).loadAligned(uint8) != 0:
+      unlock(data)
+      arm.offset(24).storeAligned(uint64, 3)
+      return true
+    if not sendLocked(data, slot, served):
+      unlock(data)
+      return false
+    unlockServed(data, served)
+    arm.offset(24).storeAligned(uint64, 1)
+    return true
+  if kind == 2: return rt.data(object).offset(164).load(int32, acquire) != 0
+  if kind == 3:
+    deadline = arm.offset(24).loadAligned(uint64)
+    if deadline == 0: return true
+    current = rt.frame(uint64, 1)
+    if deadline == clockLostDeadline() or not waitNow(current):
+      sleepArmClockFailed(arm)
+      return true
+    return current.load(uint64) >= deadline
+  if kind == 4: return tickerTake(rt.data(object), slot)
+  if kind == 7: return semaphoreTry(object, slot)
+  look = arm.offset(24).loadAligned(Addr)
+  if kind == 5:
+    look.call(unit, slot, slot.offset(40), object, 0)
+    // A stop after the look took an event gives it back and says null
+    // (`keepUnlessStopping`): no end of the watch, so the arm is not
+    // ready, and the select stops (`selectArms`, `selectWaitWith`).
+    if slot.loadAligned(uint64) == 2 and taskStopping():
+      return false
+  else:
+    look.call(unit, slot, 0)
+  selectPolled(slot)
+
+// Each acquire arm but the one that ran (`chosen`, or -1) leaves its
+// semaphore's queue.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectLeave(arms: Addr, count: int, chosen: int):
+  let index = 0
+  while index != count:
+    arm = selectArm(arms, index)
+    if index != chosen and arm.loadAligned(uint64) == 7:
+      semaphoreLeave(arm.offset(8).loadAligned(Addr), arm.offset(16).loadAligned(Addr))
+    now index = index.add(1, wrap)
+
+// The claim word's address as one of the select's keys. The keys are in
+// `selectWait`'s or `selectArms`'s frame and the claim in
+// `selectWaitWith`'s, and the keys are read only while it parks, as the
+// waiters' addresses in the FIFOs are only while they are queued.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectKey(at: Addr, claim: Addr):
+  at.storeAligned(Addr, claim)
+
+// The arm's waiter, 40 bytes each in `waiters`, at the arm's index.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectWaiter(waiters: Addr, index: int) -> Addr:
+  waiters.offset(index.mul(40, wrap))
+
+// The FIFO a channel arm's waiter joins: senders (64) for a send arm,
+// receivers (80) for a receive arm.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectFifo(kind: uint64) -> int:
+  if kind == 1: 64 else: 80
+
+// Each channel arm's waiter joins its channel's FIFO, with the select's
+// claim word as its key and claim, unless its channel can go on at once
+// now: then the result is true, and the select looks again (after
+// `selectSettle`). The look is under the lock that a server takes, so a
+// change after it serves the waiter.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectQueue(arms: Addr, count: int, waiters: Addr, claim: Addr) -> bool:
+  let index = 0
+  while index != count:
+    arm = selectArm(arms, index)
+    waiterInit(selectWaiter(waiters, index), arm.offset(16).loadAligned(Addr), claim, claim)
+    now index = index.add(1, wrap)
+  claim.store(uint64, 0, release)
+  now index = 0
+  while index != count:
+    arm = selectArm(arms, index)
+    kind = arm.loadAligned(uint64)
+    if kind <= 1:
+      data = rt.data(arm.offset(8).loadAligned(Addr))
+      lock(data)
+      if selectReadyLocked(data, kind):
+        unlock(data)
+        return true
+      waiterPush(data, selectFifo(kind), selectWaiter(waiters, index))
+      unlock(data)
+    now index = index.add(1, wrap)
+  false
+
+// Under the lock: whether a channel arm of `kind` could go on at once, so
+// its waiter must not queue: closed, or a value to take (0), or room (1).
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectReadyLocked(data: Addr, kind: uint64) -> bool:
+  if data.offset(40).loadAligned(uint8) != 0: return true
+  count_now = data.offset(32).loadAligned(uint64)
+  if kind == 0: return count_now != 0
+  count_now != data.offset(8).loadAligned(uint64)
+
+// After a wake that served none of its arms, with the claim held, the
+// select gives the claim back, so a change after that serves it, and
+// keeps its place: its waiters stay queued (a server that found the claim
+// held left them where they are, `waiterPopServable`), and only one that
+// is not queued (state 0) joins its FIFO again, at the end. True when one
+// of its channels can go on at once now, as a value, a place or a close
+// that came while the claim was held does: the select then settles and
+// looks again.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectRequeue(arms: Addr, count: int, waiters: Addr, claim: Addr) -> bool:
+  claim.store(uint64, 0, release)
+  let index = 0
+  while index != count:
+    arm = selectArm(arms, index)
+    kind = arm.loadAligned(uint64)
+    if kind <= 1:
+      waiter = selectWaiter(waiters, index)
+      data = rt.data(arm.offset(8).loadAligned(Addr))
+      lock(data)
+      // A value, a place or a close that came while the claim was held
+      // stayed on the channel: whether or not the waiter is still
+      // queued, a ready channel sends the select round again.
+      if selectReadyLocked(data, kind):
+        unlock(data)
+        return true
+      if waiter.offset(8).loadAligned(uint64) == 0: waiterPush(data, selectFifo(kind), waiter)
+      unlock(data)
+    now index = index.add(1, wrap)
+  false
+
+// With the claim held after a wake that served no channel arm, the
+// select's arms that answer at once (a task, a sleep, a Ticker, a
+// Semaphore) are looked at once each, from a drawn start: the first that
+// can go on is the result (its operation done, as `selectTry` does it), or
+// -1. A Watch's and the signals' looks wait for the readiness thread, so
+// they come later, with the claim given back (`selectLook`).
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectPoll(arms: Addr, count: int) -> int:
+  if count <= 0: return -1
+  bound = count.to(uint64, wrap)
+  start = (selectDraw() % (if bound == 0: uint64(1) else: bound)).to(int, wrap)
+  let step = 0
+  while step != count:
+    let at = start.add(step, wrap)
+    if at >= count: now at = at.sub(count, wrap)
+    arm = selectArm(arms, at)
+    kind = arm.loadAligned(uint64)
+    if kind > 1 and kind != 5 and kind != 6 and selectTry(arm): return at
+    now step = step.add(1, wrap)
+  -1
+
+// Test only: in a build with the test-only `--test-clock-hook`
+// (runtime/linux.lsc, `waitClockRead`), LSC_TEST_SELECT_HOLD_MS=<n> spends
+// n ms with the claim held after a wake that served no channel arm, before
+// `selectRequeue`, and LSC_TEST_SELECT_LOOK_MS=<n> spends n ms before each
+// Watch or signals look in `selectLook`, with the claim given back. Each is
+// 1 to 999 ms, in which the select lets the other tasks run (`selectSpin`),
+// so a send, a close or a stop from another task lands in that window:
+// tests/select.rs's give-back cases. Every build without the flag, a prod
+// build included, never reads the variables.
+@extern("lsc.environment_value")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn selectEnvironment(name: Addr) -> Addr
+
+@extern("getenv")
+@target("macos-x86_64")
+fn selectEnvironment(name: Addr) -> Addr
+
+// The test hook's milliseconds from the variable `name`, or 0.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectTestMs(name: Addr) -> int:
+  if rt.setting(int, "lsc.test_clock_hook") == 0: return 0
+  value = selectEnvironment(name)
+  if value.isNull(): return 0
+  let n = 0
+  let at = 0
+  while at < 3:
+    c = value.offset(at).load(uint8)
+    if c < 48 or c > 57: return n
+    now n = n.mul(10, wrap).add(int(c).sub(48, wrap), wrap)
+    now at = at.add(1, wrap)
+  n
+
+// A wait of `milliseconds` on `waitNow`'s clock that lets the worker's
+// other tasks run meanwhile (`taskYield`), so the window is reached on one
+// worker too, deterministically.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectSpin(milliseconds: int):
+  if milliseconds <= 0: return
+  deadline = waitDeadline(milliseconds)
+  while not waitPassed(deadline):
+    taskYield()
+
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectHoldMs() -> int:
+  selectTestMs(
+    rt.table(
+      uint8,
+      [
+        76
+        83
+        67
+        95
+        84
+        69
+        83
+        84
+        95
+        83
+        69
+        76
+        69
+        67
+        84
+        95
+        72
+        79
+        76
+        68
+        95
+        77
+        83
+        0
+      ]
+    )
+  )
+
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectLookMs() -> int:
+  selectTestMs(
+    rt.table(
+      uint8,
+      [
+        76
+        83
+        67
+        95
+        84
+        69
+        83
+        84
+        95
+        83
+        69
+        76
+        69
+        67
+        84
+        95
+        76
+        79
+        79
+        75
+        95
+        77
+        83
+        0
+      ]
+    )
+  )
+
+// After a wake that served no channel arm, with the claim given back and
+// the channel waiters still queued, so a server can still serve the select
+// in its turn while it waits for the readiness thread, each Watch and
+// signals arm looks once, from a drawn start, through the function its arm
+// holds, so a program with no such arm links none of it. A Watch's look is
+// asked, by its handle's low bit, to keep the queue's record of an event
+// it takes (`lsc_watch_next_timeout`, mode 1), which this moves to `raw`
+// and zeroes in the slot. The look's event makes the select take the
+// claim. If it gets it, the arm runs and every waiter leaves its FIFO; the
+// result is the arm. If a server took it first, during the look, the arm
+// that server served runs instead, and the event goes back to the front of
+// its queue, for the next look or `next`, by the same function asked for a
+// give-back (Watch: mode 2; signals: `out`'s low bit): none is lost or
+// doubled. -1 when no look found an event, with the waiters still queued.
+// A look that a stop ends takes nothing (`keepUnlessStopping`), and the
+// caller checks for the stop.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectLook(arms: Addr, count: int, waiters: Addr, claim: Addr) -> int:
+  if count <= 0: return -1
+  raw = rt.frame(uint64, 3)
+  bound = count.to(uint64, wrap)
+  start = (selectDraw() % (if bound == 0: uint64(1) else: bound)).to(int, wrap)
+  let step = 0
+  while step != count:
+    let at = start.add(step, wrap)
+    if at >= count: now at = at.sub(count, wrap)
+    arm = selectArm(arms, at)
+    kind = arm.loadAligned(uint64)
+    if kind == 5 or kind == 6:
+      object = arm.offset(8).loadAligned(Addr)
+      slot = arm.offset(16).loadAligned(Addr)
+      look = arm.offset(24).loadAligned(Addr)
+      selectSpin(selectLookMs())
+      if kind == 5:
+        look.call(unit, slot, slot.offset(40), rt.address(object.word().add(1, wrap)), 0)
+        rt.copy(raw, slot.offset(8), 24)
+        succeedZero(slot)
+      else:
+        look.call(unit, slot, 0)
+      // A stop during a Watch's look gives back the event it took and says
+      // null (`keepUnlessStopping`): not the watch's end, so not ready, as
+      // in `selectTry`.
+      stopped = kind == 5 and slot.loadAligned(uint64) == 2 and taskStopping()
+      if not stopped and selectPolled(slot):
+        if claim.exchange(uint64, 1, acquire) == 0:
+          _ = selectSettle(arms, count, waiters, claim, true)
+          return at
+        if kind == 5:
+          rt.copy(slot.offset(8), raw, 24)
+          look.call(unit, slot, slot.offset(40), rt.address(object.word().add(2, wrap)), 0)
+        else:
+          look.call(unit, rt.address(slot.word().add(1, wrap)), 0)
+        // The server served an arm, so one fired; -2 only if none showed,
+        // with every waiter gone: the caller looks again from the top.
+        fired = selectSettle(arms, count, waiters, claim, false)
+        return if fired >= 0: fired else: -2
+    now step = step.add(1, wrap)
+  -1
+
+// A Watch look's success leaves `slot` + 8 to + 32 zero; mode 1 put the
+// event's record there, which `selectLook` has moved out.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn succeedZero(slot: Addr):
+  if slot.loadAligned(uint64) != 0: return
+  slot.offset(8).storeAligned(uint64, 0)
+  slot.offset(16).storeAligned(uint64, 0)
+  slot.offset(24).storeAligned(uint64, 0)
+
+// The select takes its claim word, so no server serves it from now on, and
+// each of its waiters still queued leaves its FIFO. When a server took the
+// claim first, the arm it served is the result, its word set as `selectTry`
+// would set it; else -1. The server finished the hand-off under its
+// channel's lock, which this takes in turn, so the served arm shows.
+//
+// With `held`, the select already holds the claim (`selectWaitWith`, after a
+// wake): no server served it since, so each waiter just leaves, and the
+// result is -1.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectSettle(arms: Addr, count: int, waiters: Addr, claim: Addr, held: bool) -> int:
+  won = held or claim.exchange(uint64, 1, acquire) == 0
+  let fired = -1
+  let index = 0
+  while index != count:
+    arm = selectArm(arms, index)
+    kind = arm.loadAligned(uint64)
+    if kind <= 1:
+      waiter = selectWaiter(waiters, index)
+      data = rt.data(arm.offset(8).loadAligned(Addr))
+      lock(data)
+      state = waiter.offset(8).loadAligned(uint64)
+      if state == 1:
+        waiterRemove(data, selectFifo(kind), waiter)
+      elif state == 2 and not won:
+        now fired = index
+        arm.offset(24).storeAligned(uint64, 1)
+      elif state == 3 and not won:
+        now fired = index
+        arm.offset(24).storeAligned(uint64, if kind == 0: uint64(0) else: uint64(3))
+      waiter.offset(8).storeAligned(uint64, 0)
+      unlock(data)
+    now index = index.add(1, wrap)
+  fired
+
+@export("lsc.select")
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectArms(arms: Addr, count: int, mode: int) -> int:
+  let index = 0
+  while index != count:
+    arm = selectArm(arms, index)
+    kind = arm.loadAligned(uint64)
+    if kind == 3:
+      milliseconds = arm.offset(24).loadAligned(int)
+      deadline = waitDeadline(milliseconds)
+      // For a positive duration, deadline 0 means the clock read failed;
+      // retain `clockLostDeadline` so `selectTry` reports the failure only
+      // when it chooses this arm.
+      lost = deadline == 0 and milliseconds > 0
+      arm.offset(24).storeAligned(uint64, if lost: clockLostDeadline() else: deadline)
+    if kind == 7:
+      waiter = arm.offset(16).loadAligned(Addr)
+      waiter.storeAligned(Addr, rt.null())
+      waiter.offset(8).storeAligned(uint64, 0)
+    now index = index.add(1, wrap)
+  // The first round zeroes only `order`: a select that some arm answers
+  // at once (300,000 of select_fanin's 300,000 but 4) never zeroes the
+  // queue and park path's frames (declared below for up to 4 arms, in
+  // `selectWait` for more; up to 1.6 KB).
+  order = rt.frame(uint8, 32)
+  if taskStopping():
+    selectLeave(arms, count, -1)
+    return -1
+  // Read before the round, as each of `selectWaitWith`'s rounds reads it: a
+  // change after it wakes the park that follows.
+  epoch = eventEpoch().load(uint64, acquire)
+  now index = 0
+  while index != count:
+    order.offset(index).store(uint8, index.to(uint8, wrap))
+    now index = index.add(1, wrap)
+  if mode.bitAnd(2) == 0:
+    // Fisher-Yates, a draw a step: each order is as likely as another.
+    now index = count.sub(1, wrap)
+    while index > 0:
+      bound = index.add(1, wrap).to(uint64, wrap)
+      other = (selectDraw() % (if bound == 0: uint64(1) else: bound)).to(int, wrap)
+      swap = order.offset(index).load(uint8)
+      order.offset(index).store(uint8, order.offset(other).load(uint8))
+      order.offset(other).store(uint8, swap)
+      now index = index.sub(1, wrap)
+  now index = 0
+  while index != count:
+    at = order.offset(index).load(uint8).to(int, wrap)
+    if selectTry(selectArm(arms, at)):
+      selectLeave(arms, count, at)
+      // An answer at once takes a channel turn (below, in `selectWaitWith`).
+      taskChannelTurn()
+      return at
+    if taskStopping():
+      selectLeave(arms, count, -1)
+      return -1
+    now index = index.add(1, wrap)
+  if mode.bitAnd(1) != 0:
+    selectLeave(arms, count, -1)
+    taskYield()
+    return count
+  // A select of up to 4 arms waits from here, its waiters and keys on
+  // this frame, zeroed only now that it waits: one call fewer on
+  // select_pingpong's park than going through `selectWait`.
+  if count <= 4:
+    waiters = rt.frame(uint64, 20)
+    keys = rt.frame(uint64, 6)
+    return selectWaitWith(arms, count, mode, epoch, order, waiters, keys)
+  selectWait(arms, count, mode, epoch, order)
+
+// The rounds after the first, and the queue and the park between them for
+// a select of more than 4 arms that no arm answered at once; `selectArms`
+// waits for one of up to 4 itself. `order` is the first round's, on
+// `selectArms`'s stack. The channel arms' waiters (40 bytes an arm) and
+// the park's keys (a count, then up to one an arm and the claim) live on
+// the stack of `selectWaitWith`'s caller (`selectArms` for up to 4 arms,
+// this function for more), which the language zeroes where it declares
+// them: 160 and 48 bytes for up to 4 arms, 1,280 and 272 for up to 32.
+@noinline
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectWait(arms: Addr, count: int, mode: int, first_epoch: uint64, order: Addr) -> int:
+  waiters = rt.frame(uint64, 160)
+  keys = rt.frame(uint64, 34)
+  selectWaitWith(arms, count, mode, first_epoch, order, waiters, keys)
+
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn selectWaitWith(
+  arms: Addr
+  count: int
+  mode: int
+  first_epoch: uint64
+  order: Addr
+  waiters: Addr
+  keys: Addr
+) -> int:
+  let index = 0
+  // `selectArms` made the first round's tries, after reading
+  // `first_epoch`: this goes straight to the queue with that epoch.
+  let tried = true
+  claim = rt.frame(uint64, 1)
+  let waited = false
+  while true:
+    // A task asked to stop takes nothing: the program's check after the
+    // select stops it. (The first round checked after its last try.)
+    if not tried and taskStopping():
+      selectLeave(arms, count, -1)
+      return -1
+    let epoch = first_epoch
+    if tried:
+      now tried = false
+      now index = count
+    else:
+      now epoch = eventEpoch().load(uint64, acquire)
+      now index = 0
+      while index != count:
+        order.offset(index).store(uint8, index.to(uint8, wrap))
+        now index = index.add(1, wrap)
+      if mode.bitAnd(2) == 0:
+        // Fisher-Yates, a draw a step: each order is as likely as another.
+        now index = count.sub(1, wrap)
+        while index > 0:
+          bound = index.add(1, wrap).to(uint64, wrap)
+          other = (selectDraw() % (if bound == 0: uint64(1) else: bound)).to(int, wrap)
+          swap = order.offset(index).load(uint8)
+          order.offset(index).store(uint8, order.offset(other).load(uint8))
+          order.offset(other).store(uint8, swap)
+          now index = index.sub(1, wrap)
+      now index = 0
+    while index != count:
+      at = order.offset(index).load(uint8).to(int, wrap)
+      if selectTry(selectArm(arms, at)):
+        selectLeave(arms, count, at)
+        // An answer at once takes a channel turn, as `send` and `receive`
+        // do (`taskChannelTurn`): one in each `channelTurns` on the worker
+        // yields, and the others go straight on. A loop of selects that
+        // are always ready still lets the worker's other tasks run, every
+        // `channelTurns` operations and at each preempting tick. A yield
+        // after each one cost a producer feeding the select a park, a
+        // wake and about four context switches a value
+        // (bench/efficiency/select_fanin.lsc).
+        // A select that waited already gave the worker away.
+        if not waited:
+          taskChannelTurn()
+        return at
+      // A stop meanwhile takes nothing more, no other arm and no `else:`,
+      // as at the round's start: a Watch's look gives back the event it
+      // took for a stop (`selectTry`), and the task stops.
+      if taskStopping():
+        selectLeave(arms, count, -1)
+        return -1
+      now index = index.add(1, wrap)
+    if mode.bitAnd(1) != 0:
+      selectLeave(arms, count, -1)
+      taskYield()
+      return count
+    // The channel arms queue; one whose channel turned ready
+    // meanwhile sends the select round again.
+    if selectQueue(arms, count, waiters, claim):
+      fired = selectSettle(arms, count, waiters, claim, false)
+      if fired >= 0:
+        selectLeave(arms, count, fired)
+        return fired
+      continue
+    // Parked, the select keeps its place in each FIFO until a server
+    // serves one of its channel arms or another arm can go on.
+    let parked = true
+    while parked:
+      let keyed = uint64(0)
+      let deadline = uint64(0)
+      now index = 0
+      while index != count:
+        arm = selectArm(arms, index)
+        kind = arm.loadAligned(uint64)
+        let due = uint64(0)
+        if kind == 2:
+          now keyed = keyed.add(1, wrap)
+          keys.offset(
+            keyed.mul(8, wrap).to(int, wrap)
+          ).storeAligned(Addr, rt.data(arm.offset(8).loadAligned(Addr)))
+        elif kind <= 1:
+          pass
+        elif kind == 7:
+          // The arm's waiter, which `selectTry` queued: a release wakes it.
+          now keyed = keyed.add(1, wrap)
+          keys.offset(
+            keyed.mul(8, wrap).to(int, wrap)
+          ).storeAligned(Addr, arm.offset(16).loadAligned(Addr))
+        elif kind == 3:
+          now due = arm.offset(24).loadAligned(uint64)
+        elif kind == 4:
+          now due = tickerDue(rt.data(arm.offset(8).loadAligned(Addr)))
+        else:
+          now due = eventDeadline(10)
+        if due != 0 and (deadline == 0 or due < deadline): now deadline = due
+        now index = index.add(1, wrap)
+      // A server that takes the claim wakes the select on the claim word.
+      now keyed = keyed.add(1, wrap)
+      selectKey(keys.offset(keyed.mul(8, wrap).to(int, wrap)), claim)
+      keys.storeAligned(uint64, keyed)
+      now waited = true
+      hook = eventHook().loadAligned(Addr)
+      if hook.isNull(): taskYield() else: eventWaitAny(keys, epoch, deadline)
+      // Whatever woke it, the select takes its claim before it looks; an
+      // arm a server served meanwhile runs.
+      if claim.exchange(uint64, 1, acquire) != 0:
+        fired = selectSettle(arms, count, waiters, claim, false)
+        if fired >= 0:
+          selectLeave(arms, count, fired)
+          return fired
+        now parked = false
+      else:
+        // Served on no channel arm: look at the others with the waiters
+        // still queued, and else park again in place. The epoch is read
+        // before the stop check and the look, so a stop or a change after
+        // it wakes the next park.
+        now epoch = eventEpoch().load(uint64, acquire)
+        if taskStopping():
+          _ = selectSettle(arms, count, waiters, claim, true)
+          selectLeave(arms, count, -1)
+          return -1
+        polled = selectPoll(arms, count)
+        if polled >= 0:
+          _ = selectSettle(arms, count, waiters, claim, true)
+          selectLeave(arms, count, polled)
+          return polled
+        // A stop during the look takes nothing more: a Watch's look gives
+        // back the event it took for it and says not ready (`selectTry`),
+        // and the select stops, as at a round's arms.
+        if taskStopping():
+          _ = selectSettle(arms, count, waiters, claim, true)
+          selectLeave(arms, count, -1)
+          return -1
+        selectSpin(selectHoldMs())
+        if selectRequeue(arms, count, waiters, claim):
+          fired = selectSettle(arms, count, waiters, claim, false)
+          if fired >= 0:
+            selectLeave(arms, count, fired)
+            return fired
+          now parked = false
+        else:
+          // The Watch's and the signals' looks, with the claim back, so the
+          // select keeps its turn meanwhile (`selectLook`).
+          looked = selectLook(arms, count, waiters, claim)
+          if looked >= 0:
+            selectLeave(arms, count, looked)
+            return looked
+          if looked == -2:
+            now parked = false
+          elif taskStopping():
+            fired = selectSettle(arms, count, waiters, claim, false)
+            selectLeave(arms, count, fired)
+            return fired
+  -1
+
+// ---------------------------------------------------------------------
+// `clock.tickerMs(n)`. A Ticker's data is 32 bytes: 0 the lock
+// byte, 8 its start and 16 its period, both in nanoseconds on
+// `schedulerNow`'s clock, and 24 the tick taken last, by number: tick `k`
+// is due `k` periods after the start, and 0 is the start. A `next` takes
+// every tick due since the one taken last, and the ticks stay on the
+// start's grid, so a late `next` never moves the ones after it: the
+// ticker does not drift.
+
+@export("lsc.ticker_new")
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn tickerNew(milliseconds: int) -> Addr:
+  handle = taskMust(rt.alloc(32, rt.null()))
+  data = rt.data(handle)
+  data.storeAligned(uint8, 0)
+  data.offset(8).storeAligned(uint64, eventDeadline(0))
+  data.offset(16).storeAligned(uint64, milliseconds.to(uint64, wrap).mul(1000000, wrap))
+  data.offset(24).storeAligned(uint64, 0)
+  handle
+
+// When the next tick is due.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn tickerDue(data: Addr) -> uint64:
+  lock(data)
+  period = data.offset(16).loadAligned(uint64)
+  due = data.offset(
+    8
+  ).loadAligned(
+    uint64
+  ).add(data.offset(24).loadAligned(uint64).add(1, wrap).mul(period, wrap), wrap)
+  unlock(data)
+  due
+
+// Whether a tick is due; then each one due is taken, and their number,
+// at most 1,000,000,000, goes to `out`, an `int`.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn tickerTake(data: Addr, out: Addr) -> bool:
+  current = eventDeadline(0)
+  lock(data)
+  start = data.offset(8).loadAligned(uint64)
+  last = data.offset(24).loadAligned(uint64)
+  period = data.offset(16).loadAligned(uint64)
+  due = current.sub(start, wrap) / (if period == 0: uint64(1) else: period)
+  if due <= last:
+    unlock(data)
+    return false
+  data.offset(24).storeAligned(uint64, due)
+  unlock(data)
+  let ticks = due.sub(last, wrap)
+  if ticks > 1000000000: now ticks = 1000000000
+  out.storeAligned(int, ticks.to(int, wrap))
+  true
+
+// ---------------------------------------------------------------------
+// `Semaphore(permits: n)`. Its data is 40 bytes: 0 the lock byte, 8
+// the permits free, 16 its permits in all, 24 the first waiter and 32 the
+// last. A waiter is 24 bytes in the frame of the program's select or
+// acquire, which `selectArms` takes off the queue before it returns:
+// 0 the next waiter, and 8 its state: 0 not queued, 1 queued, 2 given
+// a permit it has not taken yet. A release gives its permit straight
+// to the first waiter, so a task that releases and acquires again
+// queues behind the tasks that wait: no waiter starves, and while one
+// waits no permit is free. A waiter that leaves the queue having been
+// given a permit gives it to the next (`semaphoreLeave`).
+//
+// A permit belongs to the function call that took it. Each task keeps a
+// stack of the permits it holds (`taskPermits`), newest first, a node of 24
+// bytes for each: 0 the semaphore's handle (a reference), 8 its number, from
+// the task's count of the permits it has taken (`taskPermits` + 8), and 16
+// the next node. A function that takes or releases a permit notes the count
+// as it starts (`lsc.permit_mark`), and so does each pass of a loop whose
+// body takes one; every exit of that call or pass, however it leaves (a
+// return, `!`, `break`, `continue`, its end, or a stop), gives back each
+// permit numbered from its mark on (`lsc.permits_to`). `s.release()` gives
+// back the newest of `s`'s permits that the releasing call took, and the end
+// of a task gives back any it still holds (`lsc.permits_end`). So a permit
+// never outlives the call that took it, and no task gives back more than it
+// took.
+
+@export("lsc.semaphore_new")
+fn semaphoreNew(permits: int) -> Addr:
+  handle = taskMust(rt.alloc(40, rt.null()))
+  data = rt.data(handle)
+  data.storeAligned(uint64, 0)
+  data.offset(8).storeAligned(uint64, permits.to(uint64, wrap))
+  data.offset(16).storeAligned(uint64, permits.to(uint64, wrap))
+  data.offset(24).storeAligned(Addr, rt.null())
+  data.offset(32).storeAligned(Addr, rt.null())
+  handle
+
+// Under the lock: a permit goes to the first waiter, which is the result
+// (its wake is the caller's, after it unlocks), or else back to the free
+// ones, and the result is null.
+fn semaphoreGiveLocked(data: Addr) -> Addr:
+  first = data.offset(24).loadAligned(Addr)
+  if first.isNull():
+    data.offset(8).storeAligned(uint64, data.offset(8).loadAligned(uint64).add(1, wrap))
+    return rt.null()
+  next = first.loadAligned(Addr)
+  data.offset(24).storeAligned(Addr, next)
+  if next.isNull(): data.offset(32).storeAligned(Addr, rt.null())
+  first.storeAligned(Addr, rt.null())
+  first.offset(8).storeAligned(uint64, 2)
+  first
+
+// One permit goes back: to the first waiter, which wakes, or to the free.
+fn semaphoreGive(data: Addr):
+  lock(data)
+  woken = semaphoreGiveLocked(data)
+  unlock(data)
+  if not woken.isNull(): eventNotify(woken)
+
+// Under the lock: `waiter` joins the queue's end.
+fn semaphoreEnqueueLocked(data: Addr, waiter: Addr):
+  waiter.storeAligned(Addr, rt.null())
+  waiter.offset(8).storeAligned(uint64, 1)
+  last = data.offset(32).loadAligned(Addr)
+  if last.isNull(): data.offset(24).storeAligned(Addr, waiter) else: last.storeAligned(Addr, waiter)
+  data.offset(32).storeAligned(Addr, waiter)
+
+// An acquire arm's look: true once it holds a permit, given to its waiter
+// or free while no task waits; else its waiter queues, if it was not.
+fn semaphoreTry(handle: Addr, waiter: Addr) -> bool:
+  data = rt.data(handle)
+  lock(data)
+  state = waiter.offset(8).loadAligned(uint64)
+  if state == 2:
+    waiter.offset(8).storeAligned(uint64, 0)
+    unlock(data)
+    permitHeld(handle)
+    return true
+  if state == 0:
+    free = data.offset(8).loadAligned(uint64)
+    if free != 0:
+      data.offset(8).storeAligned(uint64, free.sub(1, wrap))
+      unlock(data)
+      permitHeld(handle)
+      return true
+    semaphoreEnqueueLocked(data, waiter)
+  unlock(data)
+  false
+
+// The waiter of an acquire arm that did not run leaves the queue; a permit
+// it was given goes on to the next waiter.
+fn semaphoreLeave(handle: Addr, waiter: Addr):
+  data = rt.data(handle)
+  lock(data)
+  state = waiter.offset(8).loadAligned(uint64)
+  let woken = rt.null()
+  if state == 1:
+    let previous = rt.null()
+    let at = data.offset(24).loadAligned(Addr)
+    while not at.isNull() and not at.same(waiter):
+      now previous = at
+      now at = at.loadAligned(Addr)
+    if not at.isNull():
+      next = waiter.loadAligned(Addr)
+      if previous.isNull():
+        data.offset(24).storeAligned(Addr, next)
+      else:
+        previous.storeAligned(Addr, next)
+      if data.offset(32).loadAligned(Addr).same(waiter):
+        data.offset(32).storeAligned(Addr, previous)
+  elif state == 2:
+    now woken = semaphoreGiveLocked(data)
+  waiter.storeAligned(Addr, rt.null())
+  waiter.offset(8).storeAligned(uint64, 0)
+  unlock(data)
+  if not woken.isNull(): eventNotify(woken)
+
+// `s.tryAcquire()`: a free permit, if one is, never waiting. None is free
+// while a task waits, so it never takes a permit before a waiter does.
+@export("lsc.semaphore_try_acquire")
+fn semaphoreTryAcquire(handle: Addr) -> bool:
+  data = rt.data(handle)
+  lock(data)
+  free = data.offset(8).loadAligned(uint64)
+  if free == 0:
+    unlock(data)
+    return false
+  data.offset(8).storeAligned(uint64, free.sub(1, wrap))
+  unlock(data)
+  permitHeld(handle)
+  true
+
+// `s.release()`: the newest of `handle`'s permits that the current task
+// took from `mark` on, the releasing call's, goes back; false, with nothing
+// given back, when that call holds none.
+@export("lsc.semaphore_release")
+fn semaphoreRelease(handle: Addr, mark: uint64) -> bool:
+  let link = taskPermits()
+  while not link.loadAligned(Addr).isNull():
+    held = link.loadAligned(Addr)
+    node = rt.data(held)
+    if node.offset(8).loadAligned(uint64) < mark: return false
+    if node.loadAligned(Addr).same(handle):
+      link.storeAligned(Addr, node.offset(16).loadAligned(Addr))
+      permitGiveBack(held)
+      return true
+    now link = node.offset(16)
+  false
+
+// The current task's count of the permits it has taken: the mark of a call
+// or a loop's pass that takes or releases one.
+@export("lsc.permit_mark")
+fn permitMark() -> uint64:
+  taskPermits().offset(8).loadAligned(uint64)
+
+// The current task now holds one more of `handle`'s permits, numbered by
+// its count.
+fn permitHeld(handle: Addr):
+  list = taskPermits()
+  number = list.offset(8).loadAligned(uint64)
+  held = taskMust(rt.alloc(24, rt.null()))
+  node = rt.data(held)
+  retain(handle)
+  node.storeAligned(Addr, handle)
+  node.offset(8).storeAligned(uint64, number)
+  node.offset(16).storeAligned(Addr, list.loadAligned(Addr))
+  list.storeAligned(Addr, held)
+  list.offset(8).storeAligned(uint64, number.add(1, wrap))
+
+// The exit of a call or a loop's pass: each permit the current task took
+// from `mark` on goes back. They are the newest, at the list's head.
+@export("lsc.permits_to")
+fn permitsTo(mark: uint64):
+  list = taskPermits()
+  while not list.loadAligned(Addr).isNull():
+    held = list.loadAligned(Addr)
+    node = rt.data(held)
+    if node.offset(8).loadAligned(uint64) < mark: return
+    list.storeAligned(Addr, node.offset(16).loadAligned(Addr))
+    permitGiveBack(held)
+
+// A node off the list: its permit goes back, and the node and its
+// reference to the semaphore go.
+fn permitGiveBack(held: Addr):
+  handle = rt.data(held).loadAligned(Addr)
+  semaphoreGive(rt.data(handle))
+  rt.release(handle)
+  rt.release(held)
+
+// A task's end (runtime/tasks.lsc, `taskStart`): every permit on the list
+// at `list` goes back.
+@export("lsc.permits_end")
+fn permitsEnd(list: Addr):
+  while not list.loadAligned(Addr).isNull():
+    held = list.loadAligned(Addr)
+    list.storeAligned(Addr, rt.data(held).offset(16).loadAligned(Addr))
+    permitGiveBack(held)

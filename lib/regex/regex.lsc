@@ -1,0 +1,493 @@
+// The public API: compile, compileBacktracking, Regex, BacktrackRegex,
+// Match, escape.
+
+// On the JS targets, `compile` and `compileBacktracking` keep the regexes
+// they return, by pattern, and give a kept one again
+// (compiler/lsc2/js.lsc's `jsKeptSlot`, by these functions' names). So each
+// must stay a function of its pattern alone, with no capability and no
+// `mut` parameter, and return a struct.
+pub fn compile(pattern: str) -> Regex | RegexError:
+  parser = reParse(pattern, false)!
+  slots = parser.names.length().mul(2, saturate)
+  limit = reMaxProgram()
+  // The VM records the whole match (slots 0 and 1) itself; no save needed.
+  mut prog: List<ReInst> = []
+  mut looks: List<ReLook> = []
+  mut regs: List<int> = []
+  mode = ReMode(backtrack: false, base: slots, limit: limit)
+  reEmit(parser.nodes, parser.root, mut prog, mut looks, mut regs, mode)!
+  now prog.push(ReInst(op: 0, x: 0, y: 0))
+  if reProgramSize(prog, looks) > limit:
+    return RegexError(
+      at: 0
+      message: "pattern too large: its program exceeds " + limit.text() + " instructions"
+    )
+  let tests = 0
+  for inst in prog:
+    if inst.op <= 3: now tests = tests.add(1, saturate)
+  if tests.mul(slots, saturate) > reMaxThreadSlots():
+    return RegexError(
+      at: 0
+      message: (
+        "pattern too large: "
+        + tests.text()
+        + " character tests x "
+        + slots.text()
+        + " capture slots exceeds "
+        + reMaxThreadSlots().text()
+      )
+    )
+  Regex(
+    pattern: pattern
+    program: prog
+    classes: parser.classes
+    first: reFirst(prog, parser.classes)
+    names: parser.names
+    looks: looks
+  )
+
+// A backtracking regex: the syntax of `compile`, plus backreferences (`\1`
+// to `\9`, `\k<name>`, `(?P=name)`) and lookaround of any width. Each
+// search stops with a RegexError after `maxSteps()` steps, 1,000,000 unless
+// set with `withMaxSteps`.
+pub fn compileBacktracking(pattern: str) -> BacktrackRegex | RegexError:
+  parser = reParse(pattern, true)!
+  slots = parser.names.length().mul(2, saturate)
+  limit = reMaxProgram()
+  mut prog: List<ReInst> = []
+  mut looks: List<ReLook> = []
+  mut regs: List<int> = []
+  mode = ReMode(backtrack: true, base: slots, limit: limit)
+  reEmit(parser.nodes, parser.root, mut prog, mut looks, mut regs, mode)!
+  now prog.push(ReInst(op: 0, x: 0, y: 0))
+  if prog.length() > limit:
+    return RegexError(
+      at: 0
+      message: "pattern too large: its program exceeds " + limit.text() + " instructions"
+    )
+  BacktrackRegex(
+    pattern: pattern
+    program: prog
+    classes: parser.classes
+    first: reFirst(prog, parser.classes)
+    names: parser.names
+    looks: looks
+    registers: regs.length()
+    max_steps: reDefaultSteps()
+  )
+
+fn reProgramSize(prog: List<ReInst>, looks: List<ReLook>) -> int:
+  let size = prog.length()
+  for look in looks:
+    now size = size.add(look.program.length(), saturate)
+  size
+
+// `s` with each regex metacharacter escaped, so it matches itself.
+pub fn escape(s: str) -> str:
+  let out = ""
+  for char in s.chars():
+    if "\\.+*?()|[]{}^$".contains(char) and char.length() == 1: now out = out + "\\"
+    now out = out + char
+  out
+
+// One piece of a parsed replacement: literal text, or a group number.
+struct RePart:
+  literal: str
+  group: int
+
+// What a search needs, from either engine.
+struct ReCore:
+  program: List<ReInst>
+  classes: List<ReClass>
+  first: ReClass | null
+  names: List<str>
+  looks: List<ReLook>
+  backtrack: bool
+  registers: int
+  max_steps: int
+
+fn reSpans(core: ReCore, bytes: Bytes, start: int, earliest: bool) -> List<int> | null | RegexError:
+  slots = core.names.length().mul(2, saturate)
+  if core.backtrack:
+    return reBackRun(
+      core.program
+      core.classes
+      core.first
+      core.looks
+      slots
+      slots.add(core.registers, saturate)
+      core.max_steps
+      bytes
+      start
+    )
+  reRun(
+    core.program
+    core.classes
+    core.first
+    slots
+    core.looks
+    bytes
+    start
+    bytes.length()
+    earliest
+  )
+
+fn reFindAt(core: ReCore, text: str, start: int) -> Match | null | RegexError:
+  bytes = text.bytes()
+  if start < 0 or start > bytes.length(): return null
+  // A UTF-8 continuation byte is inside a character.
+  lead = reByte(bytes, start)
+  if start < bytes.length() and lead >= 128 and lead < 192: return null
+  spans = reSpans(core, bytes, start, false)!
+  if spans == null: return null
+  Match(source: text, spans: spans, names: core.names)
+
+// The Pike VM's leftmost-first match that starts at an offset from `start`
+// to `last`.
+fn reFindIn(core: ReCore, text: str, start: int, last: int) -> Match | null:
+  bytes = text.bytes()
+  if start < 0 or start > bytes.length() or last < start: return null
+  lead = reByte(bytes, start)
+  if start < bytes.length() and lead >= 128 and lead < 192: return null
+  slots = core.names.length().mul(2, saturate)
+  spans = reRun(
+    core.program
+    core.classes
+    core.first
+    slots
+    core.looks
+    bytes
+    start
+    last
+    false
+  )
+  if spans == null: return null
+  Match(source: text, spans: spans, names: core.names)
+
+fn reFindAll(core: ReCore, text: str) -> List<Match> | RegexError:
+  mut out: List<Match> = []
+  bytes = text.bytes()
+  n = bytes.length()
+  let pos = 0
+  let previous_end = -1
+  while pos <= n:
+    found = reSpans(core, bytes, pos, false)!
+    spans = found ?: break
+    start = spans.get(0) ?: break
+    end = spans.get(1) ?: break
+    let accept = true
+    if end == pos:
+      if start == previous_end: now accept = false
+      if pos < n:
+        (_, width) = reDecode(bytes, pos)
+        now pos = pos.add(width, saturate)
+      else:
+        now pos = pos.add(1, saturate)
+    else:
+      now pos = end
+    now previous_end = end
+    if accept: now out.push(Match(source: text, spans: spans, names: core.names))
+  out
+
+fn reReplaceAll(core: ReCore, text: str, replacement: str) -> str | RegexError:
+  parts = reTemplate(replacement, core.names)!
+  let out = ""
+  let last = 0
+  for found in reFindAll(core, text)!:
+    now out = out + (text.slice(last, found.start()) ?: "")
+    for part in parts:
+      if part.group < 0:
+        now out = out + part.literal
+      else:
+        now out = out + (found.group(part.group) ?: "")
+    now last = found.end()
+  out + (text.slice(last, text.length()) ?: "")
+
+fn reSplit(core: ReCore, pattern: str, text: str) -> List<str> | RegexError:
+  mut out: List<str> = []
+  if text == "" and pattern != "":
+    now out.push("")
+    return out
+  let begin = 0
+  let end = 0
+  for found in reFindAll(core, text)!:
+    now end = found.start()
+    if found.end() != 0: now out.push(text.slice(begin, end) ?: "")
+    now begin = found.end()
+  if end != text.length(): now out.push(text.slice(begin, text.length()) ?: "")
+  out
+
+pub struct Regex:
+  pattern: str
+  program: List<ReInst>
+  classes: List<ReClass>
+  // The code points that can start a match; null when any can.
+  first: ReClass | null
+  // names[k] is the name of capture group k, or "" when it has none.
+  names: List<str>
+  // The lookarounds, each a separate program the VM runs at an offset.
+  looks: List<ReLook>
+
+  fn core(self) -> ReCore:
+    ReCore(
+      program: self.program
+      classes: self.classes
+      first: self.first
+      names: self.names
+      looks: self.looks
+      backtrack: false
+      registers: 0
+      max_steps: 0
+    )
+
+  // The number of capture groups, not counting group 0 (the whole match).
+  fn groupCount(self) -> int:
+    self.names.length().sub(1, saturate)
+
+  // True when the pattern matches anywhere in `text`. Anchor with `^...$`
+  // to test the whole text.
+  fn matches(self, text: str) -> bool:
+    found = reSpans(self.core(), text.bytes(), 0, true)
+    found is List<int>
+
+  fn find(self, text: str) -> Match | null:
+    self.findAt(text, 0)
+
+  // The leftmost-first match that starts at byte offset `start` or later.
+  // `^`, `\b`, lookbehind and the other assertions still see the text
+  // before `start`. Null when `start` is negative, past the end, or inside
+  // a character.
+  fn findAt(self, text: str, start: int) -> Match | null:
+    // The Pike VM never returns a RegexError.
+    found = reFindAt(self.core(), text, start)
+    if found is Match: found else: null
+
+  // As `findAt`, but only a match that starts at byte offset `last` or
+  // before: the leftmost-first match that starts from `start` to `last`.
+  // The run stops once no match can start, so a search that looks at one
+  // line, `findStartingIn(text, lineStart, lineEnd)`, reads little past it.
+  // Null when `start` is negative, past the end or inside a character, or
+  // when `last` is before `start`.
+  fn findStartingIn(self, text: str, start: int, last: int) -> Match | null:
+    reFindIn(self.core(), text, start, last)
+
+  // The text of each group of the leftmost match, group 0 first; null for
+  // a group that took no part. Null when there is no match.
+  fn captures(self, text: str) -> List<str | null> | null:
+    found = self.find(text) ?: return null
+    reGroups(found)
+
+  // Every successive non-overlapping match, left to right. An empty match
+  // right after the previous match is skipped, as in RE2 and Go.
+  fn findAll(self, text: str) -> List<Match>:
+    found = reFindAll(self.core(), text)
+    if found is RegexError: return []
+    found
+
+  // `text` with every match of findAll replaced by `replacement`, where
+  // `$1` or `${1}` is a group's text, `${name}` a named group's, and `$$`
+  // a dollar sign. An unset group gives "". An unknown group, or a `$`
+  // followed by anything else, is a RegexError at its replacement offset.
+  fn replaceAll(self, text: str, replacement: str) -> str | RegexError:
+    reReplaceAll(self.core(), text, replacement)
+
+  // The text between matches, as Go's Regexp.Split with n = -1: an empty
+  // match at the very start adds no empty first field, and a match that
+  // ends the text adds an empty last field only if it is not empty.
+  fn split(self, text: str) -> List<str>:
+    found = reSplit(self.core(), self.pattern, text)
+    if found is RegexError: return []
+    found
+
+// A regex from compileBacktracking. Its methods are those of Regex, and
+// each search can also return a RegexError when it takes more than
+// `maxSteps()` steps; `at` is then the text offset of the attempt that ran
+// out. For findAll, replaceAll and split, the budget applies to the search
+// for each match.
+pub struct BacktrackRegex:
+  pattern: str
+  program: List<ReInst>
+  classes: List<ReClass>
+  first: ReClass | null
+  names: List<str>
+  // The lookarounds; their bodies are inline in `program`.
+  looks: List<ReLook>
+  // Slots after the capture slots: group starts and loop marks.
+  registers: int
+  max_steps: int
+
+  fn core(self) -> ReCore:
+    ReCore(
+      program: self.program
+      classes: self.classes
+      first: self.first
+      names: self.names
+      looks: self.looks
+      backtrack: true
+      registers: self.registers
+      max_steps: self.max_steps
+    )
+
+  // The same regex with a step budget of `steps` for each search; a value
+  // below 1 counts as 1.
+  fn withMaxSteps(self, steps: int) -> BacktrackRegex:
+    BacktrackRegex(
+      pattern: self.pattern
+      program: self.program
+      classes: self.classes
+      first: self.first
+      names: self.names
+      looks: self.looks
+      registers: self.registers
+      max_steps: steps.max(1)
+    )
+
+  fn maxSteps(self) -> int:
+    self.max_steps
+
+  fn groupCount(self) -> int:
+    self.names.length().sub(1, saturate)
+
+  fn matches(self, text: str) -> bool | RegexError:
+    found = reSpans(self.core(), text.bytes(), 0, true)!
+    found != null
+
+  fn find(self, text: str) -> Match | null | RegexError:
+    reFindAt(self.core(), text, 0)
+
+  fn findAt(self, text: str, start: int) -> Match | null | RegexError:
+    reFindAt(self.core(), text, start)
+
+  fn captures(self, text: str) -> List<str | null> | null | RegexError:
+    found = reFindAt(self.core(), text, 0)!
+    if found == null: return null
+    reGroups(found)
+
+  fn findAll(self, text: str) -> List<Match> | RegexError:
+    reFindAll(self.core(), text)
+
+  fn replaceAll(self, text: str, replacement: str) -> str | RegexError:
+    reReplaceAll(self.core(), text, replacement)
+
+  fn split(self, text: str) -> List<str> | RegexError:
+    reSplit(self.core(), self.pattern, text)
+
+fn reGroups(found: Match) -> List<str | null>:
+  mut out: List<str | null> = []
+  let i = 0
+  while i < found.names.length():
+    now out.push(found.group(i))
+    now i = i.add(1, saturate)
+  out
+
+fn reTemplate(template: str, names: List<str>) -> List<RePart> | RegexError:
+  bytes = template.bytes()
+  n = bytes.length()
+  mut parts: List<RePart> = []
+  let literal_start = 0
+  let at = 0
+  while at < n:
+    if reByte(bytes, at) != 36:
+      now at = at.add(1, saturate)
+      continue
+    dollar = at
+    now parts.push(RePart(literal: template.slice(literal_start, dollar) ?: "", group: -1))
+    c = if at.add(1, saturate) < n: reByte(bytes, at.add(1, saturate)) else: -1
+    let group = -1
+    if c == 36:
+      now parts.push(RePart(literal: "$", group: -1))
+      now at = at.add(2, saturate)
+    else:
+      if c >= 48 and c <= 57:
+        let value = 0
+        now at = at.add(1, saturate)
+        while at < n and reByte(bytes, at) >= 48 and reByte(bytes, at) <= 57:
+          now value = value.mul(10, saturate).add(reByte(bytes, at) - 48, saturate)
+          now at = at.add(1, saturate)
+        now group = value
+      else:
+        if c == 123:
+          close_offset = (
+            (template.slice(dollar, n) ?: "").indexOf("}")
+            ?: return RegexError(at: dollar, message: "missing `}` in replacement")
+          )
+          close = dollar.add(close_offset, saturate)
+          name = template.slice(dollar.add(2, saturate), close) ?: ""
+          let digits = name != ""
+          let value = 0
+          for char in name.chars():
+            code = reSingle(char)
+            if code < 48 or code > 57: now digits = false
+            now value = value.mul(10, saturate).add(code.sub(48, saturate), saturate)
+          if digits:
+            now group = value
+          else:
+            let index = 0
+            let hit = -1
+            for candidate in names:
+              if candidate == name and name != "": now hit = index
+              now index = index.add(1, saturate)
+            if hit < 0:
+              return RegexError(
+                at: dollar
+                message: "replacement names unknown group `" + name + "`"
+              )
+            now group = hit
+          now at = close.add(1, saturate)
+        else:
+          return RegexError(
+            at: dollar
+            message: "`$` in a replacement needs a group number, `{name}`, or `$$`"
+          )
+    if group >= names.length():
+      return RegexError(
+        at: dollar
+        message: (
+          "replacement refers to group "
+          + group.text()
+          + ", but the pattern has "
+          + names.length().sub(1, saturate).text()
+        )
+      )
+    if group >= 0: now parts.push(RePart(literal: "", group: group))
+    now literal_start = at
+  now parts.push(RePart(literal: template.slice(literal_start, n) ?: "", group: -1))
+  parts
+
+// One match: the searched text and the byte offsets of each group.
+pub struct Match:
+  source: str
+  // spans[2k] and spans[2k + 1] are group k's start and end, or -1 when
+  // the group took no part in the match.
+  spans: List<int>
+  names: List<str>
+
+  fn start(self) -> int:
+    self.spans.get(0) ?: -1
+
+  fn end(self) -> int:
+    self.spans.get(1) ?: -1
+
+  // The matched text.
+  fn text(self) -> str:
+    self.group(0) ?: ""
+
+  // Group i's text, or null when group i took no part or does not exist.
+  fn group(self, i: int) -> str | null:
+    (start, end) = self.span(i) ?: return null
+    self.source.slice(start, end)
+
+  fn named(self, name: str) -> str | null:
+    let index = 0
+    for candidate in self.names:
+      if candidate == name and name != "": return self.group(index)
+      now index = index.add(1, saturate)
+    null
+
+  // Group i's byte offsets (start, end), or null.
+  fn span(self, i: int) -> (int, int) | null:
+    if i < 0: return null
+    start = self.spans.get(i.mul(2, saturate)) ?: return null
+    end = self.spans.get(i.mul(2, saturate).add(1, saturate)) ?: return null
+    if start < 0 or end < 0: return null
+    return (start, end)

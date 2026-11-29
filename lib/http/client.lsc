@@ -1,0 +1,283 @@
+// The client: one request on one connection, and its response read as a
+// stream (docs/l6-http.md). The caller connects, since the package holds
+// no capability. A streaming call end to end:
+//
+//   at = http.authority("127.0.0.1", Port(8080))
+//   typed = http.request("POST", at, "/v1/messages").header("Content-Type", "application/json")
+//   s <= net.connect("127.0.0.1", Port(8080))
+//   response <= http.send(s!, typed.withBody(json.bytes()))!
+//   for item in http.events(response.body):
+//     event = item!
+//     if event.event == "content_block_delta": log.out(event.data)
+//
+// Each function takes the connection as a `Stream` or as a `Conn`: a TLS
+// connection is `http.send(t as http.Conn, req)`, and `https.connect`
+// (lsc/https) gives one. A `Stream` reads as it always did.
+
+// The most bytes one read asks of the connection.
+fn readSize() -> int:
+  65536
+
+// One read of the connection; with `timeout_ms`, `IoError("timed out")`
+// when nothing comes for that many milliseconds. A `Conn` gives its own
+// errors: a TLS connection that ends without close_notify is
+// `IoError(kind: "closed")`, never an end, so a body that only the close
+// would end is never cut short silently (RFC 9112, section 9.8).
+fn readSome(s: Stream | Conn, timeout_ms: int | null) -> Bytes | null | IoError:
+  if s is Stream:
+    if timeout_ms is null:
+      chunk <= s.read(max: readSize())
+      return chunk
+    timed <= s.read(max: readSize(), timeout_ms: timeout_ms)
+    return timed
+  s.read(readSize(), timeout_ms)
+
+// Closes `s`: a TLS `Conn` sends close_notify first.
+fn closeConn(s: Stream | Conn):
+  if s is Stream:
+    let c = s
+    now c.close()
+  else:
+    s.close()
+
+// A response body, read from the connection as it arrives. `read` gives
+// the next piece, or null at the end; the connection closes at the end or
+// at an error. `for piece in body:` reads it the same way. Each read waits
+// at most `timeout_ms` for the connection, when it is not null. The fields
+// are the reader's state, not an interface: read the body through its
+// methods. `stream` is the connection as `send` was given it, a `Stream`
+// or a `Conn`.
+pub struct Body impl Iterator<Bytes | HttpError | IoError>:
+  stream: Stream | Conn
+  decoder: BodyDecoder
+  pending: Bytes
+  ended: bool
+  timeout_ms: int | null
+
+  // The next nonempty piece of the body; null at its end. An error ends
+  // the body: later reads give null. The connection closes as soon as the
+  // body's framing says it is complete.
+  fn read(mut self) -> Bytes | null | HttpError | IoError:
+    while not self.ended:
+      mut decoder = self.decoder
+      if decoder.done:
+        // A body with no bytes, such as the answer to HEAD.
+        now self.ended = true
+        closeConn(self.stream)
+        return null
+      let data = self.pending
+      if data.length() > 0:
+        now self.pending = noBytes()
+      else:
+        chunk <= readSome(self.stream, self.timeout_ms)
+        if chunk is IoError:
+          now self.ended = true
+          closeConn(self.stream)
+          return chunk
+        if chunk is null:
+          now self.ended = true
+          closeConn(self.stream)
+          return decoder.finish()
+        now data = chunk
+      piece = now decoder.feed(data)
+      now self.decoder = decoder
+      if piece is HttpError:
+        now self.ended = true
+        closeConn(self.stream)
+        return piece
+      if decoder.done:
+        now self.ended = true
+        closeConn(self.stream)
+        if piece.length() > 0: return piece
+        return null
+      if piece.length() > 0: return piece
+    null
+
+  fn next(mut self) -> Bytes | HttpError | IoError | End:
+    piece <= now self.read()
+    if piece is null: return End
+    piece
+
+  // The rest of the body as one value.
+  fn readAll(mut self) -> Bytes | HttpError | IoError:
+    mut out = noBytes()
+    let more = true
+    while more:
+      piece <= now self.read()
+      if piece is null: now more = false else: now out.append(piece!)
+    out
+
+  // Stops reading and closes the connection.
+  fn close(mut self):
+    now self.ended = true
+    closeConn(self.stream)
+
+// A response: its status line, its headers, and its body to read.
+pub struct Response:
+  version: str
+  status: int
+  reason: str
+  headers: Headers
+  body: Body
+
+// The response whose final head `head` a caller read itself, with
+// `responseParser`: its body is `rest`, the bytes read after the head, and
+// then the rest of `s`. Each read of the body waits at most `timeout_ms`
+// when it is not null. `readResponse` makes its response here too, so both
+// make the same checks: the body's framing, by `bodyDecoder(head,
+// method)`. On an error the connection stays open: the caller closes it.
+// `s` is a `Stream` or a `Conn`, as for `send`.
+pub fn responseFrom(
+  s: Stream | Conn
+  head: Head
+  rest: Bytes
+  method: str
+  timeout_ms: int | null
+) -> Response | HttpError:
+  decoder = bodyDecoder(head, method)!
+  Response(
+    version: head.version
+    status: head.status
+    reason: head.reason
+    headers: head.headers
+    body: Body(stream: s, decoder: decoder, pending: rest, ended: false, timeout_ms: timeout_ms)
+  )
+
+// Reads the response to a request sent with `method` on `s`. Interim 1xx
+// responses other than 101 are read and skipped (RFC 9110 section 15.2),
+// at most 8 of them, and every head's bytes count toward the one head's
+// 1 MiB (`responseParser`). The body is not read yet: read it from
+// `response.body`.
+pub fn readResponse(s: Stream | Conn, method: str) -> Response | HttpError | IoError:
+  await readResponseWithin(s, method, null)
+
+// `readResponse`, with each read bounded by `timeout_ms` when it is not
+// null (`Request.withReadTimeout`). It bounds each read, not the head: a
+// server that sends a byte at a time passes every read. A deadline for the
+// whole head is the caller's, which holds `clock` (docs/l6-http.md,
+// "Scope", item 3.6).
+fn readResponseWithin(
+  s: Stream | Conn
+  method: str
+  timeout_ms: int | null
+) -> Response | HttpError | IoError:
+  mut parser = responseParser()
+  while true:
+    chunk <= readSome(s, timeout_ms)
+    if chunk is null: return fail("the connection closed before the response head ended")
+    found = now parser.feed(chunk!)
+    if found is HttpError: return found
+    if found is Head: return responseFrom(s, found, parser.rest, method, timeout_ms)
+  fail("the connection closed before the response head ended")
+
+// Writes `req` on `s` and reads the response head. On an error the
+// connection is closed. `s` is a `Stream` (`net.connect`, `net.unix`), or
+// a `Conn`: `http.plain(s)`, or a TLS connection, `t as http.Conn`.
+pub fn send(s: Stream | Conn, req: Request) -> Response | HttpError | IoError:
+  written <= writeRequest(s, req)
+  if written is null:
+    response <= readResponseWithin(s, req.method, req.read_timeout_ms)
+    if response is Response: return response
+    closeConn(s)
+    return response
+  closeConn(s)
+  written
+
+// The Host value for a connection to `host` and `port`: "host:port", or
+// "[::1]:port" for an IPv6 address.
+pub fn authority(host: str, port: Port) -> str:
+  named = if host.contains(":"): "[" + host + "]" else: host
+  named + ":" + port.number.text()
+
+// The most bytes one event may hold while it builds, by default: its
+// partial line, its data and its type. A stream past it is an error, not
+// a buffer that grows until the memory budget stops the process.
+fn eventLimit() -> int:
+  16777216
+
+// The server-sent events of a body, read as they arrive:
+// `for event in http.events(response.body):`. Each item is an `Event`, or
+// an error that ends the stream: an I/O error, a framing error of the body,
+// or an event over `limit` bytes.
+pub struct EventReader impl Iterator<Event | HttpError | IoError>:
+  body: Body
+  parser: SseParser
+  queue: List<Event>
+  index: int
+  ended: bool
+  limit: int
+  overflow: HttpError | null
+
+  fn next(mut self) -> Event | HttpError | IoError | End:
+    while true:
+      queue = self.queue
+      k = self.index
+      if k >= 0 and k < queue.length():
+        now self.index = k.add(1, saturate)
+        return queue[k]
+      if self.ended: return End
+      over = self.overflow
+      if over is HttpError:
+        now self.close()
+        return over
+      // Through the field, not taken out of it: a stop at the read
+      // leaves the body in place.
+      piece <= now self.body.read()
+      if piece is null:
+        now self.ended = true
+        return End
+      if piece is Bytes:
+        mut parser = self.parser
+        // A stand-in until the write below: the field lets go of the
+        // parser's partial line, so its appends grow it in place.
+        now self.parser = sseParser()
+        now self.queue = now parser.feed(piece)
+        if parser.buffered() > self.limit:
+          now self.overflow = fail(f'an event is longer than ${self.limit} bytes')
+        now self.parser = parser
+        now self.index = 0
+      else:
+        now self.ended = true
+        return piece
+    End
+
+  // The latest `retry:` value, or null.
+  fn retry(self) -> int | null:
+    self.parser.retry()
+
+  // The last event ID, for a `Last-Event-ID` header on a reconnection.
+  fn lastId(self) -> str:
+    self.parser.lastId()
+
+  // A copy whose events may hold at most `bytes` bytes while they build.
+  // The check runs after each read, so a buffer may pass `bytes` by one
+  // read, at most 64 KiB, before the error.
+  fn withLimit(self, bytes: int) -> EventReader:
+    EventReader(
+      body: self.body
+      parser: self.parser
+      queue: self.queue
+      index: self.index
+      ended: self.ended
+      limit: bytes
+      overflow: self.overflow
+    )
+
+  // Stops reading and closes the connection.
+  fn close(mut self):
+    now self.ended = true
+    // Through the field, not taken out of it: a stop after the close
+    // leaves the body in place.
+    now self.body.close()
+
+// The events of `body`, each at most 16 MiB while it builds.
+pub fn events(body: Body) -> EventReader:
+  EventReader(
+    body: body
+    parser: sseParser()
+    queue: []
+    index: 0
+    ended: false
+    limit: eventLimit()
+    overflow: null
+  )

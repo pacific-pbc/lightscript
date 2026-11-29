@@ -1,0 +1,234 @@
+import http
+import jobs
+import json
+
+// A worker that dies mid-job, against the real server (`jobs.serve`), so
+// the worker file's lack of a sync is shown to lose no job: the server's
+// lease, not the file, carries every job a worker holds. Worker A reaches
+// the server through a relay that passes every call but holds each
+// `/v1/start` after the first one unanswered. Job 1 is fetched and
+// started, and its body blocks; job 2 is fetched and its start hangs in
+// the relay. Then worker A's task is cancelled, as a SIGKILL would end
+// its process: job 1 dies between start and end, job 2 between fetch and
+// start. Worker B starts on the same state folder, straight to the
+// server, and each job must end exactly once: job 2 after the start
+// window's rescue (10 s, no attempt counted), job 1 after the lease's
+// rescue (30 s, as attempt 2). It takes about 32 s, so main runs it
+// beside the other cases.
+
+// Worker A's and B's kinds: `noop` blocks (A) or is done at once (B).
+// Each start and each `ended` goes on `ran`, named by the worker.
+struct CrashKinds impl jobs.Runner:
+  units: List<str>
+  name: str
+  block: bool
+  ran: Channel<str>
+
+  fn runJob[proc, fs, clock, env](self, job: jobs.JobCtx) -> jobs.Outcome | IoError:
+    _ <= self.ran.trySend(f'${self.name} start ${job.id}')
+    if self.block: await clock.sleepMs(120_000)
+    jobs.Done()
+
+  fn ended[fs, clock](
+    self
+    job: jobs.JobCtx
+    outcome: jobs.Outcome | null
+    recorded: bool
+  ) -> null | IoError:
+    _ <= self.ran.trySend(f'${self.name} ended ${job.id} recorded ${recorded}')
+    null
+
+// Passes worker calls from `l` to the server on `wp`, but for each
+// `/v1/start` after the first, which it holds open with no answer and
+// lists on `held`.
+fn crashRelay[net, clock, task](l: Listener, wp: int in 1..65535, held: Channel<str>):
+  tasks.all:
+    let starts = 0
+    while true:
+      c <= l.accept(timeout_ms: 60_000)
+      if c is IoError: continue
+      conn = c
+      got <= http.readRequest(conn, Bytes.withCapacity(0), http.requestLimits())
+      if got is not http.ServerRequest:
+        let gone = conn
+        now gone.close()
+        continue
+      path = got.head.target
+      body = got.body.text() catch ""
+      if path == "/v1/start":
+        now starts = starts.add(1, saturate)
+        if starts > 1:
+          task holdUnanswered(conn)
+          _ <= held.trySend(body)
+          continue
+      task crashPass(conn, wp, path, body)
+
+fn crashPass[net](conn: Stream, wp: int in 1..65535, path: str, body: str):
+  a <= send(wp, "", "POST", path, auth(worker_token), body)
+  if a is IoError:
+    await reply(conn, 502, "{}")
+    return
+  await reply(conn, a.status, a.text)
+
+fn crashWorker(url: str, state_dir: str) -> jobs.WorkerConfig:
+  jobs.WorkerConfig(
+    client: jobs.Client(url: url, token: Secret(worker_token))
+    host: "test"
+    queues: ["bench"]
+    kinds: ["noop"]
+    slots: 2
+    state_dir: state_dir
+    binary: null
+    wait_ms: 2000
+    reconnect_first_ms: 50
+    reconnect_most_ms: 200
+  )
+
+fn crashEnqueue[net](wp: int in 1..65535) -> int:
+  enq = json.encode<jobs.EnqueueWire>(jobs.EnqueueWire(proto: 1, kind: "noop", queue: "bench"))
+  e <= send(wp, "", "POST", "/v1/enqueue", auth(enq_token), enq)
+  q = json.decode<jobs.EnqueueAnswer>(textOf(e))
+  if q is jobs.EnqueueAnswer: return q.id
+  0
+
+// Waits up to `limit_ms` for a line on `ch` that is `want`, keeping every
+// line it takes in `seen`.
+fn crashAwait[clock](ch: Channel<str>, want: str, limit_ms: int, mut seen: List<str>) -> bool:
+  deadline = clock.monoMs().add(limit_ms, saturate)
+  while clock.monoMs() < deadline:
+    got <= ch.receive(timeout_ms: 200)
+    if got is str:
+      now seen.push(got)
+      if got == want: return true
+  false
+
+fn crashCount(xs: List<str>, line: str) -> int:
+  let n = 0
+  for x in xs:
+    if x == line: now n = n + 1
+  n
+
+// The admin listing of the `noop` jobs.
+fn crashJobs[net](sock: str) -> List<jobs.AdminJob>:
+  got <= send(1, sock, "GET", "/v1/jobs?kind=noop", [], "")
+  a = json.decode<jobs.AdminJobs>(textOf(got))
+  if a is jobs.AdminJobs: return a.jobs
+  []
+
+fn crashState(js: List<jobs.AdminJob>, id: int) -> str:
+  j = js.find(x => x.id == id) ?: return "missing"
+  f'${j.state} attempt ${j.attempt}'
+
+pub fn crashCases[fs, clock, random, listen, net, task, proc, env, log]() -> Run:
+  mut run = Run(passed: 0, failed: [])
+  made <= fs.makeTempDir("jobs-crash-")
+  if made is IoError:
+    check(mut run, false, "crash cases: a temporary folder: " + made.message)
+    return run
+  r <= crashRun(mut run, made)
+  if r is IoError: check(mut run, false, "crash cases: " + r.message)
+  _ <= fs.removeTree(made)
+  run
+
+fn crashRun[fs, clock, random, listen, net, task, proc, env, log](
+  mut run: Run
+  root: str
+) -> null | IoError:
+  creds = root + "/creds"
+  await fs.makeDirs(creds)!
+  await fs.makeDirs(root + "/run")!
+  await fs.writeText(creds + "/worker-test", worker_token + "\n", mode: 0o600)!
+  await fs.writeText(creds + "/enq-test", enq_token, mode: 0o600)!
+  picked <= servePorts(0)
+  wp = picked!
+  fp = wp.add(1, saturate)
+  cfg = serveConfig(root, creds, wp, fp, null)
+  sock = cfg.state_dir + "/admin.sock"
+  bound <= bindTcp()
+  b = bound!
+  state_dir = root + "/worker"
+  ran = Channel<str>(capacity: 256)
+  held = Channel<str>(capacity: 16)
+  mut seen: List<str> = []
+  h = task jobs.serve(cfg)
+  if not ready(wp).await:
+    check(mut run, false, f'crash cases: the server took no connection on ${wp}')
+    _ <= h.cancel()
+    return null
+  relay = task crashRelay(b.listener, wp, held)
+  a_kinds = CrashKinds(units: [], name: "A", block: true, ran: ran) as jobs.Runner
+  wa = task jobs.work(crashWorker(f'http://127.0.0.1:${b.port}', state_dir), a_kinds)
+  // Job 1: started, its body blocks.
+  j1 <= crashEnqueue(wp)
+  ran1 <= crashAwait(ran, f'A start ${j1}', 10_000, mut seen)
+  // Job 2: fetched, its start held in the relay.
+  j2 <= crashEnqueue(wp)
+  start2 <= held.receive(timeout_ms: 10_000)
+  hung = start2 is str and start2.contains(f'"id":${j2},')
+  check(mut run, j1 > 0 and j2 > 0, f'crash cases: two jobs enqueued (${j1}, ${j2})')
+  check(mut run, ran1, f'crash cases: worker A runs job ${j1}: ${listed(seen)}')
+  check(mut run, hung, f'crash cases: worker A fetched job ${j2} and its start hangs')
+  // Worker A dies: job 1 between start and end, job 2 between fetch and
+  // start.
+  _ <= wa.cancel()
+  _ <= relay.cancel()
+  let l = b.listener
+  now l.close()
+  file_a <= fs.readTextStrict(state_dir + "/worker")
+  check(
+    mut run,
+    jobs.readWorker(file_a catch null) is jobs.WorkerFile
+    "crash cases: worker A left a worker file that reads"
+  )
+  b_kinds = CrashKinds(units: [], name: "B", block: false, ran: ran) as jobs.Runner
+  wb = task jobs.work(crashWorker(f'http://127.0.0.1:${wp}', state_dir), b_kinds)
+  // Job 2's start window (10 s) and job 1's lease (30 s) run out, and the
+  // server's rescues free both; worker B ends each.
+  _ <= crashAwait(ran, f'B ended ${j1} recorded true', 50_000, mut seen)
+  if crashCount(seen, f'B ended ${j2} recorded true') == 0:
+    _ <= crashAwait(ran, f'B ended ${j2} recorded true', 10_000, mut seen)
+  // Let any second run show itself before the counts.
+  await clock.sleepMs(500)
+  let more = true
+  while more:
+    got <= ran.tryReceive()
+    if got is str: now seen.push(got) else: now more = false
+  js <= crashJobs(sock)
+  _ <= wb.cancel()
+  _ <= h.cancel()
+  for id in [j1, j2]:
+    same(
+      mut run
+      crashCount(
+        seen
+        f'A ended ${id} recorded true'
+      ).add(crashCount(seen, f'B ended ${id} recorded true'), saturate)
+      1
+      f'crash cases: job ${id} ends exactly once: ${listed(seen)}'
+    )
+  sameText(
+    mut run
+    crashState(js, j1)
+    "completed attempt 2"
+    "crash cases: the job killed between start and end ran again and completed"
+  )
+  sameText(
+    mut run
+    crashState(js, j2)
+    "completed attempt 1"
+    "crash cases: the job killed between fetch and start completed, no attempt counted"
+  )
+  same(
+    mut run
+    crashCount(seen, f'A start ${j2}')
+    0
+    "crash cases: worker A never ran the job whose start hung"
+  )
+  file_b <= fs.readTextStrict(state_dir + "/worker")
+  wf = jobs.readWorker(file_b catch null)
+  check(
+    mut run,
+    wf is jobs.WorkerFile and wf.host == "test"
+    "crash cases: worker B's answers wrote the worker file again"
+  )
+  null

@@ -1,0 +1,439 @@
+// Computed constants U3a, natively: a computed constant's value is
+// worked out at its first read and kept for the rest of the process, as
+// the Rust lsc kept
+// it.
+//
+// U1 made each constant `name` a hidden function, `name$const`
+// (modules.lsc, `computedConsts`), and each read a call of it. Natively
+// that function is two, as in the Rust lsc's `name$const` and
+// `name$const$value`:
+//
+// 1. the value: a function lsc2 makes, `const.value` of the hidden
+//    function's index, whose code is the hidden function's own body,
+//    lowered as any function's is (`lowerConstantValue`);
+// 2. the read, at the hidden function's own index, which every read
+//    calls (`lowerConstantRead`). It keeps the value in the constant's
+//    data item: a state word, then the slot, which holds the value as a
+//    binding of its type does, the value itself for a word or its bytes
+//    for an aggregate (lower_typed.lsc). The state is 0 while the slot is
+//    empty, 1 while a read has claimed it, and 2 once it is full.
+//    1. It loads the state with acquire. Full: it gives its caller a copy
+//       of the slot with a reference of its own to each buffer the value
+//       holds (`countRefs`), as any read of a shared value does.
+//    2. Otherwise it runs the value and owns the result. It claims the
+//       slot with a compare and swap, empty to claimed. The winner stores
+//       the value in the slot, which keeps that reference for good, marks
+//       every buffer the value reaches static (U3b, below), sets the
+//       state to full with a release store, and gives its caller one more
+//       reference. A loser, whose swap found the slot claimed or full,
+//       gives its caller its own value, unmarked, which is dropped later
+//       as any value is. No read waits or spins: the claimed state lasts
+//       only while the winner marks and stores a value it already has.
+//
+// U3b: the winner's mark, `const.static.T` for the value's
+// type (`lowerStaticMark`), gives each buffer the value reaches, deep, the
+// static count of a data item (heap.lsc, `dataCount`), and keeps the count
+// word's top bit, a runtime unit's allocator's provenance bit, as it was.
+// Every retain and release leaves a static count alone (`countBuffer`,
+// `releaseFrontOps`), so reads on many threads never write the kept
+// value's count words, and the value is never freed. The mark ends before
+// the release store that publishes the value, and readers load the state
+// with acquire, so no reader sees a count change. A buffer that is static
+// already, a literal's, a data item's or another constant's kept value,
+// is left as it is, and the walk does not go below it, so a buffer the
+// value holds twice is walked once.
+//
+// A buffer marked static that another live value still holds is safe too:
+// that holder's release no longer counts down, so the buffer is never
+// freed, which is what a kept value is anyway, and no uniqueness test
+// finds a static count equal to 1 (`unshareList`, `grow`, `uniqueWith`,
+// the maps unit's `writable`, `lsc2.trace_add`), so a change copies first.
+// Nothing reads a wrong value. The value's own function can hold no such
+// buffer apart from static ones: it has no capability, so it starts no
+// task and reads no other place.
+//
+// The hazard: a read is not a fresh value.
+// lsc2 never changes a buffer in place without reading its count: a
+// list's and `Bytes`' `grow` (lower_lists.lsc, `unshareList`), the bytes
+// unit's edits (runtime/sequences.lsc, `uniqueWith`), a String's append
+// in place, which only the last string made in its buffer takes and only
+// by a compare and swap of the buffer's length (lower_strings.lsc,
+// `appendedText`), the maps unit's `writable` for a map or a set, and
+// `lsc2.trace_add` for a trace (lower_traces.lsc). An owned parameter
+// takes a copy that retains what it holds (lower_moves.lsc,
+// `giveArgument`), and a binding, a returned or yielded read and a
+// field taken out each hold a reference of their own, as with any call's
+// result. So while the slot holds its reference, every other holder of
+// the kept value sees a count of at least 2, and its first change copies.
+//
+// With U3b, a static count also makes every such holder's count test fail,
+// whatever else holds the value.
+//
+// The slot's reference is never released, and the marked blocks are
+// never freed, as a string literal's buffer is never freed. The value
+// counts in `mem.taken()` where the first reader allocated it, for good:
+// the stopgap heap's walks see only the blocks its free lists and caches
+// hold (heap.lsc, `releaseOps`, `reclaimOps`, `heapCache`), which a block
+// that is never freed never joins.
+
+import codegen
+
+// The kind of the function lsc2 makes for a computed constant's value,
+// with the hidden function's index as its `Made.ty`.
+fn constantValueKind() -> str:
+  "const.value"
+
+// The state of a constant whose slot holds its value.
+fn constantFull() -> int:
+  2
+
+// U3b: the kind of the function lsc2 makes to mark static each buffer a
+// kept value of type `Made.ty` reaches, `const.static.T(addr)`, where
+// `addr` is the address of the value's bytes, as `countRefs` takes it: a
+// map's or a set's word, or an aggregate's bytes (`lowerStaticMark`).
+fn constantStaticKind() -> str:
+  "const.static"
+
+// The bits of a count word that a static count keeps: the top bit, a
+// runtime unit's allocator's provenance bit (runtime/heap.lsc,
+// `provenanceBit`), and the two bits `dataCount` sets anyway, 2^63 + 2^62
+// + 2^61 as a signed word.
+fn staticKeptBits() -> int:
+  -2305843009213693952
+
+// Whether `func`, a function of `program`, is a computed constant's
+// hidden function (modules.lsc, `computedConstOf`), which reads the kept
+// value natively. A runtime unit has no computed constant.
+fn keepsConstant(program: Program, func: Func) -> bool:
+  not program.runtime_unit and computedConstOf(func.name) is str
+
+// The name of the data item that holds the state and the slot of the
+// constant whose hidden function is `name`, in `Lowering.named`: no
+// `rt.global` symbol holds a space.
+fn constantSymbol(name: str) -> str:
+  "lsc2 computed constant " + name
+
+// The bytes of a slot that holds a value of type `ty`: its own for an
+// aggregate, rounded up to whole words, or one word.
+fn slotBytes(facts: TypeFacts, ty: int) -> int:
+  if not isAggregate(facts, ty): return 8
+  size = sizeOf(facts, ty)
+  if size <= 8: return 8
+  words = size.add(7, saturate) / 8
+  words.mul(8, saturate)
+
+// The code of the read of the computed constant whose hidden function is
+// `func`, function `index` (1 to 3 above). It takes the address of its
+// result as its one parameter where the value is an aggregate, as each
+// function that returns one does (lower_typed.lsc).
+fn lowerConstantRead(
+  mut l: Lowering
+  facts: TypeFacts
+  func: Func
+  index: int
+) -> List<codegen.Op> | codegen.CodegenError:
+  startFunction(mut l, index)
+  startUnwinding(mut l, false)
+  ty = l.returns.get(index) ?: tyNever()
+  now l.result = ty
+  aggregate = isAggregate(facts, ty)
+  params = if aggregate: 1 else: 0
+  // Value 0, where it is an aggregate: the caller's area for the result.
+  result = 0
+  if aggregate: now l.sret = result
+  now l.slots = params
+  now l.values = params
+  now l.most = params
+  now l.kept = params
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  body = madeFunction(mut l, constantValueKind(), index)
+  size = slotBytes(facts, ty)
+  item = namedZeros(mut l, constantSymbol(func.name), size.add(8, saturate))
+  state = now l.value()
+  now l.add(codegen.DataAddr(dst: state, index: item))
+  slot = now l.value()
+  now l.add(codegen.Arith(dst: slot, op: "+", a: state, b: lit(8)))
+  read = now l.fresh()
+  given = now l.fresh()
+  full = now l.value()
+  now l.add(codegen.LoadAcquire(dst: full, addr: state, width: 8))
+  now l.add(codegen.Compare(dst: full, op: "==", a: full, b: lit(constantFull())))
+  now l.add(codegen.Branch(cond: full, label: read, when: true))
+  // 2: the reader's own value.
+  mut args: List<codegen.Operand> = []
+  if aggregate: now args.push(result)
+  v = now l.value()
+  now l.add(codegen.Call(dst: v, callee: body, args: args))
+  // 3: the claim, and the winner's publish.
+  won = now l.value()
+  now l.add(codegen.CompareSwap(dst: won, addr: state, expected: lit(0), new: lit(1), width: 8))
+  now l.add(codegen.Branch(cond: won, label: given, when: false))
+  // The slot keeps this reference for good.
+  if aggregate:
+    now l.add(codegen.CopyBytes(to: slot, from: v, bytes: lit(sizeOf(facts, ty))))
+  else:
+    now l.add(codegen.Store(addr: slot, offset: 0, value: v, width: 8))
+  // U3b: every buffer the kept value reaches becomes static, before the
+  // release store below lets any other read see it (module doc).
+  //
+  // The budget that pays is the program's root budget. Until
+  // `mem.split` is built, the first reader's budget is the root budget,
+  // so nothing moves here. Once it is, the kept value's bytes move from
+  // the first reader's split to the root budget here, before the publish,
+  // so a split's room is not spent for good on a value every reader
+  // shares.
+  markStatic(mut l, facts, slot, ty)
+  now l.add(codegen.StoreRelease(addr: state, value: lit(constantFull()), width: 8))
+  // The caller's own reference, which a static buffer does not count.
+  if aggregate:
+    countRefs(mut l, facts, v, ty, 1)
+  elif selfCounted(facts, ty):
+    countSelf(mut l, facts, v, ty, 1)
+  now l.add(codegen.Place(label: given))
+  now l.add(codegen.Return(value: v))
+  // 1: the kept value, with references of the caller's own.
+  now l.add(codegen.Place(label: read))
+  if aggregate:
+    now l.add(codegen.CopyBytes(to: result, from: slot, bytes: lit(sizeOf(facts, ty))))
+    countRefs(mut l, facts, result, ty, 1)
+    now l.add(codegen.Return(value: result))
+  else:
+    kept = now l.value()
+    now l.add(codegen.Load(dst: kept, addr: slot, offset: 0, width: 8, signed: false))
+    if selfCounted(facts, ty): countSelf(mut l, facts, kept, ty, 1)
+    now l.add(codegen.Return(value: kept))
+  finishMade(mut l, index, params, enter)!
+  now l.takeOps()
+
+// The code of made function `index`, the value of the computed constant
+// whose hidden function is the program's function `func_index`: that
+// function's own body, as lowered without keeping (`lowerFunctionCode`).
+fn lowerConstantValue(
+  mut l: Lowering
+  program: Program
+  facts: TypeFacts
+  func_index: int
+  index: int
+) -> List<codegen.Op> | codegen.CodegenError:
+  ops = lowerFunctionCode(mut l, program, facts, func_index, index)
+  if ops is codegen.CodegenError:
+    func = program.funcs.get(func_index) ?: return ops
+    return refusedPlace(func, ops, l.program_lines)
+  ops
+
+// U3b: a call of `const.static.T` for the value of type `ty` at `addr`,
+// where the type holds a buffer (`holdsBuffer`); else nothing.
+fn markStatic(mut l: Lowering, facts: TypeFacts, addr: codegen.Operand, ty: int):
+  if not holdsBuffer(facts, ty): return
+  mark = l.values
+  done = now l.value()
+  callee = madeFunction(mut l, constantStaticKind(), ty)
+  now l.add(codegen.Call(dst: done, callee: callee, args: [addr]))
+  now l.release(mark)
+
+// U3b: gives `buffer`, which may be null, the static count, keeping its
+// count word's top bit (`staticKeptBits`), and goes on past the ops it
+// adds; or goes to `label` where the buffer is null or static already, a
+// literal's, a data item's or one this walk or another constant's marked,
+// so the walk does not go below it. The buffer is the winner's alone
+// while it walks (module doc), so a plain load and store do.
+fn markBuffer(mut l: Lowering, buffer: codegen.Operand, label: int):
+  mark = l.values
+  absent = compared(mut l, "==", buffer, lit(0))
+  now l.add(codegen.Branch(cond: absent, label: label, when: true))
+  count = now l.value()
+  now l.add(codegen.Load(dst: count, addr: buffer, offset: 0, width: 8, signed: false))
+  test = now l.value()
+  for op in skipStaticOps(count, test, label):
+    now l.add(op)
+  now l.add(codegen.Arith(dst: count, op: "&", a: count, b: lit(staticKeptBits())))
+  now l.add(codegen.Arith(dst: count, op: "|", a: count, b: lit(dataCount())))
+  now l.add(codegen.Store(addr: buffer, offset: 0, value: count, width: 8))
+  now l.release(mark)
+
+// The ops of made function `index`, `const.static.T(addr)` for type `ty`
+// (`constantStaticKind`): each buffer the value at `addr` reaches becomes
+// static, deep, as its type lays it out, as `countRefs` finds a value's
+// buffers and a list's `drops.T` and a map's `mapdrops.T` its elements
+// and entries (lower_frees.lsc, lower_maps.lsc), and as the Rust lsc's
+// `lsc.static.T` walked it:
+//
+// 1. a list's buffer, then each element up to the list value's length.
+//    Elements past it, which an earlier, longer value left in the buffer,
+//    are no part of the value: no read reaches them, and since the buffer
+//    is never freed they keep the counts they hold;
+// 2. a String's, a `Bytes`' or a trace's buffer, which holds no other;
+// 3. a map's or a set's buffer, its entries and index buffers, which only
+//    it holds, once any growth in progress has finished, so
+//    that it holds one index and no growth record (the maps unit's
+//    `lsc.map_static` marks the same three, after the same finish), then
+//    each live entry's key and value;
+// 4. each field of a struct or a tuple, and an error struct's trace;
+// 5. the member a union or an enum holds;
+// 6. an error family value's box, then the member it holds, found by its
+//    descriptor's id as `eqFamily` finds it.
+//
+// A walk goes below only a buffer it has just marked (`markBuffer`). A
+// type the value of a constant cannot hold (it fits `Equal`, so no
+// closure, sequence, handle or interface other than an error family)
+// marks nothing, and its buffers keep their counts, which the slot's
+// reference holds up for good, as under U3a. A walk goes down one call
+// for each struct, union or buffer it goes into, so a value nested n deep
+// takes n frames.
+fn lowerStaticMark(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  ty: int
+) -> null | codegen.CodegenError:
+  params = 1
+  startMade(mut l, index, params)
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  addr = 0
+  k = kindOf(facts, ty)
+  if k == "List" or k == "Bytes" or k == "String" or isMapKind(k):
+    buffer = now l.value()
+    now l.add(codegen.Load(dst: buffer, addr: addr, offset: 0, width: 8, signed: false))
+    done = now l.fresh()
+    markBuffer(mut l, buffer, done)
+    if k == "List":
+      length = now l.value()
+      now l.add(codegen.Load(dst: length, addr: addr, offset: 8, width: 8, signed: false))
+      markElements(mut l, facts, buffer, length, listElementOf(facts, ty))
+    elif isMapKind(k):
+      markMapBuffers(mut l, buffer)!
+      markEntries(mut l, facts, buffer, ty)
+    now l.add(codegen.Place(label: done))
+  elif k == "interface" and facts.env.familyOf(ty) != null:
+    markFamily(mut l, facts, addr, ty)!
+  elif k == "adt" or k == "tuple":
+    if shape := facts.shapes.get(ty):
+      let i = 0
+      for field in shape.types:
+        offset = shape.offsets.get(i) ?: 0
+        now i = i.add(1, saturate)
+        mark = l.values
+        if holdsBuffer(facts, field): markStatic(mut l, facts, offsetOf(mut l, addr, offset), field)
+        now l.release(mark)
+      // L3.3: an error struct's trace (lower_traces.lsc).
+      if shape.trace >= 0:
+        mark = l.values
+        trace = now l.value()
+        now l.add(
+          codegen.Load(dst: trace, addr: addr, offset: shape.trace, width: 8, signed: false)
+        )
+        done = now l.fresh()
+        markBuffer(mut l, trace, done)
+        now l.add(codegen.Place(label: done))
+        now l.release(mark)
+  elif k == "union":
+    let i = 0
+    for part in facts.env.parts(ty):
+      if holdsBuffer(facts, part.ty):
+        mark = l.values
+        skip = now l.fresh()
+        tag = tagOf(mut l, addr)
+        now l.add(codegen.Compare(dst: tag, op: "!=", a: tag, b: lit(i)))
+        now l.add(codegen.Branch(cond: tag, label: skip, when: true))
+        markStatic(mut l, facts, offsetOf(mut l, addr, 8), part.ty)
+        now l.add(codegen.Place(label: skip))
+        now l.release(mark)
+      now i = i.add(1, saturate)
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, params, enter)
+
+// U3b: each of the first `length` elements, of type `element`, of the list
+// buffer `buffer`, just marked, becomes static (`markStatic`).
+fn markElements(
+  mut l: Lowering
+  facts: TypeFacts
+  buffer: codegen.Operand
+  length: codegen.Operand
+  element: int
+):
+  if not holdsBuffer(facts, element): return
+  mark = l.values
+  at = now l.value()
+  now l.add(codegen.Copy(dst: at, src: lit(0)))
+  top = now l.fresh()
+  done = now l.fresh()
+  now l.add(codegen.Place(label: top))
+  more = compared(mut l, "<u", at, length)
+  now l.add(codegen.Branch(cond: more, label: done, when: false))
+  markStatic(mut l, facts, elementAt(mut l, buffer, at, sizeOf(facts, element)), element)
+  now l.release(at.add(1, saturate))
+  now l.add(codegen.Arith(dst: at, op: "+", a: at, b: lit(1)))
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: done))
+  now l.release(mark)
+
+// U3b: each live entry's key and value of the map or set buffer `map`,
+// just marked, of type `ty`, becomes static, as its `mapdrops.T` walks
+// them (lower_maps.lsc, `lowerMapCounts`).
+fn markEntries(mut l: Lowering, facts: TypeFacts, map: codegen.Operand, ty: int):
+  key = mapPart(facts, ty, 0)
+  value = mapPart(facts, ty, 1)
+  if not holdsBuffer(facts, key) and not holdsBuffer(facts, value): return
+  mark = l.values
+  walk = walkEntries(mut l, map)
+  if holdsBuffer(facts, key): markStatic(mut l, facts, offsetOf(mut l, walk.entry, 8), key)
+  if holdsBuffer(facts, value): markStatic(mut l, facts, entryValue(mut l, map, walk.entry), value)
+  now l.release(walk.entry.add(1, saturate))
+  endWalk(mut l, walk)
+  now l.release(mark)
+
+// U3b: the entries and index buffers of the map or set buffer `map`, just
+// marked, become static, as the maps unit's `lsc.map_static` marks them
+// for the Rust lsc (runtime/maps.lsc). First the map finishes any growth
+// in progress (`lsc_map_finish_growth`), so that it holds
+// one index and no growth record or other index, which would stay
+// non-static inside a static value and leave every miss probing two
+// indexes. The map holds them alone: a copy gets new ones (the maps
+// unit's `writable`), and only the map's own drop releases them, which a
+// static map never reaches.
+fn markMapBuffers(mut l: Lowering, map: codegen.Operand) -> null | codegen.CodegenError:
+  _ = mapCall(mut l, "lsc_map_finish_growth", [map])!
+  for offset in [112, 120]:
+    mark = l.values
+    buffer = now l.value()
+    mapWordInto(mut l, buffer, map, offset)
+    next = now l.fresh()
+    markBuffer(mut l, buffer, next)
+    now l.add(codegen.Place(label: next))
+    now l.release(mark)
+  null
+
+// U3b: the error family value at `addr`, of family `family`, becomes
+// static: its box (the payload, lower_families.lsc), then, where the box
+// was not static yet, the member it holds, found by its descriptor's id
+// as `eqFamily` finds it. A member the build does not hold is no value
+// the box can hold.
+fn markFamily(
+  mut l: Lowering
+  facts: TypeFacts
+  addr: codegen.Operand
+  family: int
+) -> null | codegen.CodegenError:
+  mark = l.values
+  payload = now l.value()
+  now l.add(codegen.Load(dst: payload, addr: addr, offset: 0, width: 8, signed: false))
+  done = now l.fresh()
+  markBuffer(mut l, payload, done)
+  id = familyDescriptorOf(mut l, facts, addr, family)!
+  now l.add(codegen.Load(dst: id, addr: id, offset: descriptorWord(0), width: 8, signed: false))
+  for member in facts.env.knownMembers(facts.env.info(family).name):
+    if holdsBuffer(facts, member):
+      inner = l.values
+      next = now l.fresh()
+      wanted = now l.value()
+      now l.add(codegen.Copy(dst: wanted, src: lit(familyId(facts.env.info(member).name))))
+      now l.add(codegen.Branch(cond: compared(mut l, "==", id, wanted), label: next, when: false))
+      markStatic(mut l, facts, offsetOf(mut l, payload, headerBytes()), member)
+      now l.add(codegen.Jump(label: done))
+      now l.add(codegen.Place(label: next))
+      now l.release(inner)
+  now l.add(codegen.Place(label: done))
+  now l.release(mark)
+  null

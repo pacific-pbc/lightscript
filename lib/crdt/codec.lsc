@@ -1,0 +1,194 @@
+// Binary op log, version 1. See docs/crdt.md, "Binary encoding".
+fn codecMagic() -> uint32:
+  uint32(0x4c534352)
+
+fn codecVersion() -> uint16:
+  uint16(1)
+
+fn opIds(op: Op) -> List<Id>:
+  mut ids: List<Id> = [opId(op)]
+  if op:
+    | is SeqInsert:
+      left = op.left
+      right = op.right
+      if left is Id: now ids.push(left)
+      if right is Id: now ids.push(right)
+    | is SeqDelete: now ids.push(op.target)
+    | else: return ids
+  ids
+
+fn codecUint(n: int) -> uint64:
+  n.to(uint64, checked) ?: uint64(0)
+
+fn codecString(s: str) -> Bytes:
+  data = s.bytes()
+  mut out = Bytes.withCapacity(data.length().add(2, saturate))
+  now out.pushVarint(codecUint(data.length()))
+  now out.append(data)
+  out
+
+fn codecId(slots: Map<str, int>, id: Id) -> Bytes:
+  mut out = Bytes.withCapacity(8)
+  now out.pushVarint(codecUint(slots.get(id.replica) ?: 0))
+  now out.pushVarint(codecUint(id.counter))
+  out
+
+// Encode ops in order. Replica names go in a table, in order of first use.
+pub fn encode(ops: List<Op>) -> Bytes | CrdtError:
+  mut names: List<str> = []
+  mut slots = Map<str, int>()
+  for op in ops:
+    validate(op)!
+    for id in opIds(op):
+      if not slots.has(id.replica):
+        now slots[id.replica] = names.length()
+        now names.push(id.replica)
+  mut out = Bytes.withCapacity(ops.length().mul(16, saturate).add(16, saturate))
+  now out.pushU32Be(codecMagic())
+  now out.pushU16Be(codecVersion())
+  now out.pushVarint(codecUint(names.length()))
+  for name in names:
+    now out.append(codecString(name))
+  now out.pushVarint(codecUint(ops.length()))
+  for op in ops:
+    if op:
+      | is MapSet:
+        now out.push(uint8(0))
+        now out.append(codecId(slots, op.id))
+        now out.append(codecString(op.key))
+        now out.append(codecString(op.value))
+      | is MapDelete:
+        now out.push(uint8(1))
+        now out.append(codecId(slots, op.id))
+        now out.append(codecString(op.key))
+      | is SeqInsert:
+        left = op.left
+        right = op.right
+        let tag = 2
+        if left is Id: now tag = tag.add(16, saturate)
+        if right is Id: now tag = tag.add(32, saturate)
+        now out.push(tag.to(uint8, wrap))
+        now out.append(codecId(slots, op.id))
+        if left is Id: now out.append(codecId(slots, left))
+        if right is Id: now out.append(codecId(slots, right))
+        now out.append(codecString(op.value))
+      | is SeqDelete:
+        now out.push(uint8(3))
+        now out.append(codecId(slots, op.id))
+        now out.append(codecId(slots, op.target))
+  out
+
+// `used` counts the replica slots used so far. Slots must appear in table
+// order, as `encode` writes them.
+struct CodecReader:
+  data: Bytes
+  at: int
+  used: int
+
+  fn fail(self, message: str) -> CrdtError:
+    CrdtError(message: "at byte " + self.at.text() + ": " + message)
+
+  fn byte(mut self) -> int | CrdtError:
+    value = self.data.get(self.at) ?: return self.fail("truncated input")
+    now self.at = self.at.add(1, saturate)
+    value.to(int, checked) ?: 0
+
+  fn number(mut self) -> int | CrdtError:
+    decoded = self.data.varint(self.at) ?: return self.fail("bad varint")
+    (value, next) = decoded
+    n = value.to(int, checked) ?: return self.fail("varint too large")
+    now self.at = next
+    n
+
+  // A count or a length; it cannot exceed the bytes left.
+  fn size(mut self) -> int | CrdtError:
+    start = self.at
+    n = (now self.number())!
+    if n > self.data.length().sub(self.at, saturate):
+      now self.at = start
+      return self.fail("length exceeds input")
+    n
+
+  fn string(mut self) -> str | CrdtError:
+    n = (now self.size())!
+    end = self.at.add(n, saturate)
+    chunk = self.data.slice(self.at, end) ?: return self.fail("truncated string")
+    text = chunk.text()
+    if text is str:
+      now self.at = end
+      return text
+    self.fail("invalid UTF-8")
+
+  fn id(mut self, names: List<str>) -> Id | CrdtError:
+    start = self.at
+    slot = (now self.number())!
+    replica = names.get(slot) ?: return self.fail("unknown replica index")
+    if slot > self.used:
+      now self.at = start
+      return self.fail("replica index " + slot.text() + " before index " + self.used.text())
+    if slot == self.used: now self.used = self.used.add(1, saturate)
+    counter = (now self.number())!
+    if not validCounter(counter):
+      now self.at = start
+      return self.fail("counter out of range")
+    Id(counter: counter, replica: replica)
+
+// Decode a log in the canonical form that `encode` writes. Any defect
+// gives a CrdtError that names the byte offset. Every accepted input
+// re-encodes to the same bytes.
+pub fn decode(data: Bytes) -> List<Op> | CrdtError:
+  mut reader = CodecReader(data: data, at: 0, used: 0)
+  magic = data.u32Be(0) ?: return reader.fail("truncated header")
+  if magic != codecMagic(): return reader.fail("bad magic")
+  version = data.u16Be(4) ?: return reader.fail("truncated header")
+  if version != codecVersion(): return reader.fail("unknown version " + version.text())
+  now reader.at = 6
+  mut names: List<str> = []
+  mut known = Map<str, bool>()
+  replica_count = (now reader.size())!
+  while names.length() < replica_count:
+    name_start = reader.at
+    name = (now reader.string())!
+    if known.has(name):
+      now reader.at = name_start
+      return reader.fail("duplicate replica name " + name)
+    now known[name] = true
+    now names.push(name)
+  op_count = (now reader.size())!
+  mut ops: List<Op> = []
+  while ops.length() < op_count:
+    start = reader.at
+    tag = (now reader.byte())!
+    kind = tag.bitAnd(15)
+    flags = tag.bitAnd(240)
+    if kind > 3 or (kind != 2 and flags != 0) or flags.bitAnd(192) != 0:
+      now reader.at = start
+      return reader.fail("unknown op tag " + tag.text())
+    id = (now reader.id(names))!
+    let op: Op = MapDelete(id: id, key: "")
+    if kind == 0:
+      key = (now reader.string())!
+      value = (now reader.string())!
+      now op = MapSet(id: id, key: key, value: value)
+    if kind == 1:
+      key = (now reader.string())!
+      now op = MapDelete(id: id, key: key)
+    if kind == 2:
+      let left: Id | null = null
+      let right: Id | null = null
+      if flags.bitAnd(16) != 0: now left = (now reader.id(names))!
+      if flags.bitAnd(32) != 0: now right = (now reader.id(names))!
+      value = (now reader.string())!
+      now op = SeqInsert(id: id, left: left, right: right, value: value)
+    if kind == 3:
+      target = (now reader.id(names))!
+      now op = SeqDelete(id: id, target: target)
+    invalid = validate(op)
+    if invalid is CrdtError:
+      now reader.at = start
+      return reader.fail(invalid.message)
+    now ops.push(op)
+  if reader.used < names.length():
+    return reader.fail("replica name " + (names.get(reader.used) ?: "") + " is not used")
+  if reader.at != data.length(): return reader.fail("trailing bytes")
+  ops

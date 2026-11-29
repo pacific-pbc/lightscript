@@ -1,0 +1,2030 @@
+// json_valid and json_extract, and the rows of the json_each and json_tree
+// tables, ported from SQLite 3.54.0's json.c as closely as the engine
+// allows. Line numbers below are json.c's.
+//
+// The pipeline is SQLite's: JSON text becomes JSONB (the binary form,
+// jsonTranslateTextToBlob), a path walks the JSONB (jsonLookupStep), and
+// the element found becomes an SQL value or minified JSON text
+// (jsonReturnFromBlob, jsonTranslateBlobToText). A blob argument that
+// looks like JSONB (jsonArgIsJsonb) is used as it is; any other blob is
+// read as text (tag-20240123-a).
+//
+// json_each and json_tree walk the JSONB with a cursor, as json.c's
+// virtual table does (jsonEachFilter, jsonEachNext, jsonEachColumn); the VM
+// keeps the table side.
+//
+// Gaps:
+// 1. JSON_SUBTYPE on the value column of json_each and json_tree
+//    (jsonEachSubtype) is lost through a FROM subquery, which the engine
+//    always fills as a table; SQLite flattens it and keeps the subtype.
+// 2. The -> and ->> operators (JSON_JSON, JSON_SQL, JSON_ABPATH) wait for
+//    the parser side.
+// 3. The parse cache (JsonCache) is not kept: it saves time, and changes
+//    no result.
+// 4. A "bad JSON path" message is a String: a path that is not UTF-8 has
+//    each byte above 0x7f written as "?" in the message.
+// 5. jsonEachRows reads every row and column at once, so the first error
+//    ends the call with no rows. Only a JSONB blob argument can raise an
+//    error past jsonEachFilter. For such a blob, SQLite gives the rows
+//    before the error, and at any row no error for a column the query
+//    does not read. The cursor functions raise each error where json.c
+//    does.
+
+import value
+
+// JSONB element types (125-137).
+fn jsonbNull() -> int:
+  0
+
+fn jsonbTrue() -> int:
+  1
+
+fn jsonbFalse() -> int:
+  2
+
+fn jsonbInt() -> int:
+  3
+
+fn jsonbInt5() -> int:
+  4
+
+fn jsonbFloat() -> int:
+  5
+
+fn jsonbFloat5() -> int:
+  6
+
+fn jsonbText() -> int:
+  7
+
+fn jsonbTextJ() -> int:
+  8
+
+fn jsonbText5() -> int:
+  9
+
+fn jsonbTextRaw() -> int:
+  10
+
+fn jsonbArray() -> int:
+  11
+
+fn jsonbObject() -> int:
+  12
+
+// JSON_MAX_DEPTH: the deepest nesting the parser, the lookup and the
+// output take.
+fn jsonMaxDepth() -> int:
+  1000
+
+// JSON_INVALID_CHAR: what jsonUnescapeOneChar gives for a bad escape.
+fn jsonInvalidChar() -> int:
+  0x99999
+
+// JsonString.eErr's flags (315-316).
+fn jsonMalformed() -> int:
+  2
+
+fn jsonTooDeep() -> int:
+  4
+
+// jsonLookupStep's errors (3070-3075), as negative numbers here: a
+// result of 0 or more is the index of the element found.
+fn jsonLookupError() -> int:
+  -1
+
+fn jsonLookupNotFound() -> int:
+  -2
+
+fn jsonLookupTooDeep() -> int:
+  -4
+
+fn jsonLookupPathError() -> int:
+  -5
+
+// The byte at i, or 0 past either end, as json.c reads its zero-ended
+// text.
+fn jsonAt(z: Bytes, i: int) -> int in 0..255:
+  int(z.get(i) ?: uint8(0))
+
+fn jsonPush(mut out: Bytes, c: int):
+  now out.push(c.to(uint8, wrap))
+
+// z[from..to], clamped to z.
+fn jsonSlice(z: Bytes, from: int, to: int) -> Bytes:
+  z.slice(from.max(0).min(z.length()), to.max(0).min(z.length())) ?: Bytes.withCapacity(0)
+
+// sqlite3CtypeMap's classes (global.c 118-154), and json.c's own
+// jsonIsspace (153) and jsonIsOk (216).
+fn jsonIsDigit(c: int) -> bool:
+  c >= 0x30 and c <= 0x39
+
+fn jsonIsXdigit(c: int) -> bool:
+  jsonIsDigit(c) or (c >= 0x61 and c <= 0x66) or (c >= 0x41 and c <= 0x46)
+
+fn jsonIsAlpha(c: int) -> bool:
+  (c >= 0x61 and c <= 0x7a) or (c >= 0x41 and c <= 0x5a)
+
+fn jsonIsAlnum(c: int) -> bool:
+  jsonIsAlpha(c) or jsonIsDigit(c)
+
+// sqlite3JsonId1: a letter, "$", "_" or any byte above 0x7f.
+fn jsonId1(c: int) -> bool:
+  jsonIsAlpha(c) or c == 0x24 or c == 0x5f or c >= 0x80
+
+fn jsonId2(c: int) -> bool:
+  jsonId1(c) or jsonIsDigit(c)
+
+fn jsonIsSpace(c: int) -> bool:
+  c == 0x09 or c == 0x0a or c == 0x0d or c == 0x20
+
+fn jsonIsOk(c: int) -> bool:
+  c >= 0x20 and c != 0x22 and c != 0x27 and c != 0x5c
+
+// jsonHexToInt (947): right only for a hex digit, and never an error.
+fn jsonHexToInt(h: int in 0..255) -> int in 0..15:
+  (h + 9 * h.shiftRight(6).bitAnd(1)).bitAnd(0x0f)
+
+fn jsonHexToInt4(z: Bytes, i: int) -> int in 0..65535:
+  (
+    jsonHexToInt(jsonAt(z, i)) * 4096
+    + jsonHexToInt(jsonAt(z, i.add(1, saturate))) * 256
+    + jsonHexToInt(jsonAt(z, i.add(2, saturate))) * 16
+    + jsonHexToInt(jsonAt(z, i.add(3, saturate)))
+  )
+
+fn jsonIs2Hex(z: Bytes, i: int) -> bool:
+  jsonIsXdigit(jsonAt(z, i)) and jsonIsXdigit(jsonAt(z, i.add(1, saturate)))
+
+fn jsonIs4Hex(z: Bytes, i: int) -> bool:
+  jsonIs2Hex(z, i) and jsonIs2Hex(z, i.add(2, saturate))
+
+// jsonIs4HexB (1355): "u" and four hex digits at z[i].
+fn jsonIs4HexB(z: Bytes, i: int) -> bool:
+  jsonAt(z, i) == 0x75 and jsonIs4Hex(z, i.add(1, saturate))
+
+// sqlite3StrNICmp(&z[i], lower, n) == 0, for an ASCII lower-case word.
+fn jsonMatchNoCase(z: Bytes, i: int, lower: str) -> bool:
+  w = lower.bytes()
+  let k = 0
+  while k < w.length():
+    let c = jsonAt(z, i.add(k, saturate))
+    if c >= 0x41 and c <= 0x5a: now c = c.add(0x20, saturate)
+    if c != jsonAt(w, k): return false
+    now k = k.add(1, saturate)
+  true
+
+// strncmp(&z[i], word, n) == 0.
+fn jsonMatch(z: Bytes, i: int, word: str) -> bool:
+  w = word.bytes()
+  let k = 0
+  while k < w.length():
+    if jsonAt(z, i.add(k, saturate)) != jsonAt(w, k): return false
+    now k = k.add(1, saturate)
+  true
+
+// json5Whitespace (1019-1108): how many bytes of JSON5 whitespace and
+// comments start at z[i].
+fn json5Whitespace(z: Bytes, i: int) -> int:
+  let n = i
+  while true:
+    c = jsonAt(z, n)
+    if (c >= 0x09 and c <= 0x0d) or c == 0x20:
+      now n = n.add(1, saturate)
+      continue
+    if c == 0x2f:
+      if jsonAt(z, n.add(1, saturate)) == 0x2a and jsonAt(z, n.add(2, saturate)) != 0:
+        let j = n.add(3, saturate)
+        while jsonAt(z, j) != 0x2f or jsonAt(z, j.sub(1, saturate)) != 0x2a:
+          if jsonAt(z, j) == 0: return n.sub(i, saturate)
+          now j = j.add(1, saturate)
+        now n = j.add(1, saturate)
+        continue
+      if jsonAt(z, n.add(1, saturate)) == 0x2f:
+        let j = n.add(2, saturate)
+        while jsonAt(z, j) != 0:
+          d = jsonAt(z, j)
+          if d == 0x0a or d == 0x0d: break
+          if (
+            d == 0xe2
+            and jsonAt(z, j.add(1, saturate)) == 0x80
+            and (jsonAt(z, j.add(2, saturate)) == 0xa8 or jsonAt(z, j.add(2, saturate)) == 0xa9)
+          ):
+            now j = j.add(2, saturate)
+            break
+          now j = j.add(1, saturate)
+        now n = j
+        if jsonAt(z, n) != 0: now n = n.add(1, saturate)
+        continue
+      return n.sub(i, saturate)
+    if c == 0xc2 and jsonAt(z, n.add(1, saturate)) == 0xa0:
+      now n = n.add(2, saturate)
+      continue
+    if (
+      c == 0xe1
+      and jsonAt(z, n.add(1, saturate)) == 0x9a
+      and jsonAt(z, n.add(2, saturate)) == 0x80
+    ):
+      now n = n.add(3, saturate)
+      continue
+    if c == 0xe2:
+      d = jsonAt(z, n.add(2, saturate))
+      if jsonAt(z, n.add(1, saturate)) == 0x80:
+        if d < 0x80: return n.sub(i, saturate)
+        if d <= 0x8a or d == 0xa8 or d == 0xa9 or d == 0xaf:
+          now n = n.add(3, saturate)
+          continue
+      elif jsonAt(z, n.add(1, saturate)) == 0x81 and d == 0x9f:
+        now n = n.add(3, saturate)
+        continue
+      return n.sub(i, saturate)
+    if (
+      c == 0xe3
+      and jsonAt(z, n.add(1, saturate)) == 0x80
+      and jsonAt(z, n.add(2, saturate)) == 0x80
+    ):
+      now n = n.add(3, saturate)
+      continue
+    if (
+      c == 0xef
+      and jsonAt(z, n.add(1, saturate)) == 0xbb
+      and jsonAt(z, n.add(2, saturate)) == 0xbf
+    ):
+      now n = n.add(3, saturate)
+      continue
+    return n.sub(i, saturate)
+  n.sub(i, saturate)
+
+// sqlite3Utf8ReadLimited (utf.c 204-223): the character at z[i], of at
+// most n bytes, and its size. sqlite3Utf8Trans1 (utf.c 52-61) is the
+// arithmetic on the first byte.
+fn jsonUtf8Read(z: Bytes, i: int, n: int) -> (int, int):
+  let c = jsonAt(z, i)
+  let k = 1
+  if c >= 0xc0:
+    x = c.sub(0xc0, saturate)
+    now c = if:
+      | x < 32: x
+      | x < 48: x.sub(32, saturate)
+      | x < 56: x.sub(48, saturate)
+      | x < 60: x.sub(56, saturate)
+      | x < 62: x.sub(60, saturate)
+      | else: 0
+    m = n.min(4)
+    while k < m and jsonAt(z, i.add(k, saturate)).bitAnd(0xc0) == 0x80:
+      now c = c.shiftLeft(6, wrap).add(jsonAt(z, i.add(k, saturate)).bitAnd(0x3f), saturate)
+      now k = k.add(1, saturate)
+  return (k, c)
+
+// jsonBytesToBypass (2861-2888): the line continuations at z[i], of the
+// n bytes there.
+fn jsonBytesToBypass(z: Bytes, i: int, n: int) -> int:
+  let k = 0
+  while k.add(1, saturate) < n:
+    if jsonAt(z, i.add(k, saturate)) != 0x5c: return k
+    d = jsonAt(z, i.add(k, saturate).add(1, saturate))
+    if d == 0x0a:
+      now k = k.add(2, saturate)
+      continue
+    if d == 0x0d:
+      if k.add(2, saturate) < n and jsonAt(z, i.add(k, saturate).add(2, saturate)) == 0x0a:
+        now k = k.add(3, saturate)
+      else:
+        now k = k.add(2, saturate)
+      continue
+    if (
+      d == 0xe2
+      and k.add(3, saturate) < n
+      and jsonAt(z, i.add(k, saturate).add(2, saturate)) == 0x80
+      and (
+        jsonAt(z, i.add(k, saturate).add(3, saturate)) == 0xa8
+        or jsonAt(z, i.add(k, saturate).add(3, saturate)) == 0xa9
+      )
+    ):
+      now k = k.add(4, saturate)
+      continue
+    break
+  k
+
+// jsonUnescapeOneChar (2899-2982): the escape at z[i], of the n bytes
+// there, as its size and the character; JSON_INVALID_CHAR if it is bad.
+fn jsonUnescapeOneChar(z: Bytes, i: int, n: int) -> (int, int):
+  if n < 2: return (n, jsonInvalidChar())
+  c = jsonAt(z, i.add(1, saturate))
+  if c == 0x75:
+    if n < 6: return (n, jsonInvalidChar())
+    v = jsonHexToInt4(z, i.add(2, saturate))
+    if (
+      v.bitAnd(0xfc00) == 0xd800
+      and n >= 12
+      and jsonAt(z, i.add(6, saturate)) == 0x5c
+      and jsonAt(z, i.add(7, saturate)) == 0x75
+    ):
+      lo = jsonHexToInt4(z, i.add(8, saturate))
+      if lo.bitAnd(0xfc00) == 0xdc00:
+        return (12, v.bitAnd(0x3ff) * 1024 + lo.bitAnd(0x3ff) + 0x10000)
+    return (6, v)
+  if c == 0x62: return (2, 0x08)
+  if c == 0x66: return (2, 0x0c)
+  if c == 0x6e: return (2, 0x0a)
+  if c == 0x72: return (2, 0x0d)
+  if c == 0x74: return (2, 0x09)
+  if c == 0x76: return (2, 0x0b)
+  if c == 0x30:
+    // Not followed by a digit: SQLITE_BUG_COMPATIBLE_20250510 is off.
+    if n > 2 and jsonIsDigit(jsonAt(z, i.add(2, saturate))):
+      return (2, jsonInvalidChar())
+    return (2, 0)
+  if c == 0x27 or c == 0x22 or c == 0x2f or c == 0x5c: return (2, c)
+  if c == 0x78:
+    if n < 4: return (n, jsonInvalidChar())
+    return (
+      4,
+      jsonHexToInt(jsonAt(z, i.add(2, saturate))) * 16
+      + jsonHexToInt(jsonAt(z, i.add(3, saturate))),
+    )
+  if c == 0xe2 or c == 0x0d or c == 0x0a:
+    skip = jsonBytesToBypass(z, i, n)
+    if skip == 0: return (n, jsonInvalidChar())
+    if skip == n: return (n, 0)
+    if jsonAt(z, i.add(skip, saturate)) == 0x5c:
+      (size, d) = jsonUnescapeOneChar(z, i.add(skip, saturate), n.sub(skip, saturate))
+      return (skip.add(size, saturate), d)
+    (size, d) = jsonUtf8Read(z, i.add(skip, saturate), n.sub(skip, saturate))
+    return (skip.add(size, saturate), d)
+  return (2, jsonInvalidChar())
+
+// --- JSONB headers ---
+
+// jsonBlobAppendNode (1243-1280): a node's type and payload size, in the
+// smallest header that holds the size. The parser in json.c writes a
+// header first and shrinks it with jsonBlobChangePayloadSize (1284-1348)
+// once it knows the size; this writes the shrunk header at once, the
+// same bytes.
+fn jsonbAppendHeader(mut out: Bytes, t: int, sz: int):
+  if sz <= 11:
+    jsonPush(mut out, t.bitOr(sz.shiftLeft(4, wrap)))
+  elif sz <= 0xff:
+    jsonPush(mut out, t.bitOr(0xc0))
+    jsonPush(mut out, sz)
+  elif sz <= 0xffff:
+    jsonPush(mut out, t.bitOr(0xd0))
+    jsonPush(mut out, sz.shiftRight(8).bitAnd(0xff))
+    jsonPush(mut out, sz.bitAnd(0xff))
+  else:
+    jsonPush(mut out, t.bitOr(0xe0))
+    jsonPush(mut out, sz.shiftRight(24).bitAnd(0xff))
+    jsonPush(mut out, sz.shiftRight(16).bitAnd(0xff))
+    jsonPush(mut out, sz.shiftRight(8).bitAnd(0xff))
+    jsonPush(mut out, sz.bitAnd(0xff))
+
+fn jsonbAppendNode(mut out: Bytes, t: int, payload: Bytes):
+  jsonbAppendHeader(mut out, t, payload.length())
+  now out.append(payload)
+
+// jsonbPayloadSize (2124-2226): the header's size and the payload's size
+// for the node at b[i]; (0, 0) if the header is cut short or the payload
+// runs past the end.
+fn jsonbPayloadSize(b: Bytes, i: int) -> (int, int):
+  (n, sz) = jsonbHeader(b, i)
+  if n == 0 or i.add(sz, saturate).add(n, saturate) > b.length(): return (0, 0)
+  return (n, sz)
+
+// jsonbPayloadSize without its last check: the header's size and the
+// payload's size, (0, 0) if the header is cut short, wherever the payload
+// ends.
+fn jsonbHeader(b: Bytes, i: int) -> (int, int):
+  nb = b.length()
+  if i < 0 or i >= nb: return (0, 0)
+  x = jsonAt(b, i).shiftRight(4)
+  let sz = 0
+  let n = 0
+  if x <= 11:
+    now sz = x
+    now n = 1
+  elif x == 12:
+    if i.add(1, saturate) >= nb: return (0, 0)
+    now sz = jsonAt(b, i.add(1, saturate))
+    now n = 2
+  elif x == 13:
+    if i.add(2, saturate) >= nb: return (0, 0)
+    now sz = jsonAt(b, i.add(1, saturate)) * 256 + jsonAt(b, i.add(2, saturate))
+    now n = 3
+  elif x == 14:
+    if i.add(4, saturate) >= nb: return (0, 0)
+    now sz = jsonBe4(b, i.add(1, saturate))
+    now n = 5
+  else:
+    if i.add(8, saturate) >= nb or jsonBe4(b, i.add(1, saturate)) != 0: return (0, 0)
+    now sz = jsonBe4(b, i.add(5, saturate))
+    now n = 9
+  return (n, sz)
+
+fn jsonBe4(b: Bytes, i: int) -> int:
+  (
+    jsonAt(b, i) * 16777216
+    + jsonAt(b, i.add(1, saturate)) * 65536
+    + jsonAt(b, i.add(2, saturate)) * 256
+    + jsonAt(b, i.add(3, saturate))
+  )
+
+// --- Text to JSONB ---
+
+// The parser's state (JsonParse): whether the text used a JSON5 feature,
+// where the last error or end mark was, and how deep it is.
+struct JsonParse:
+  mut has_nonstd: bool
+  mut err: int
+  mut depth: int
+
+// jsonConvertTextToBlob's result: the JSONB, if the text was JSON.
+struct JsonParsed:
+  ok: bool
+  blob: Bytes
+  has_nonstd: bool
+
+// jsonConvertTextToBlob (2055-2093): the whole text as one JSON value,
+// with only whitespace after it.
+fn jsonConvertTextToBlob(z: Bytes) -> JsonParsed:
+  mut p = JsonParse(has_nonstd: false, err: 0, depth: 0)
+  mut out = Bytes.withCapacity(z.length())
+  let i = jsonTranslateTextToBlob(mut p, z, 0, mut out)
+  if i > 0:
+    while jsonIsSpace(jsonAt(z, i)):
+      now i = i.add(1, saturate)
+    if jsonAt(z, i) != 0:
+      now i = i.add(json5Whitespace(z, i), saturate)
+      if jsonAt(z, i) != 0:
+        return JsonParsed(ok: false, blob: Bytes.withCapacity(0), has_nonstd: p.has_nonstd)
+      now p.has_nonstd = true
+  if i <= 0: return JsonParsed(ok: false, blob: Bytes.withCapacity(0), has_nonstd: p.has_nonstd)
+  JsonParsed(ok: true, blob: out, has_nonstd: p.has_nonstd)
+
+// jsonTranslateTextToBlob (1581-2044): the value at z[i], appended to out
+// as JSONB. It returns the index just past the value, or: 0 at the end of
+// the text; -1 for an error; -2, -3, -4 or -5 for "}", "]", "," or ":",
+// with p.err at it.
+fn jsonTranslateTextToBlob(mut p: JsonParse, z: Bytes, start: int, mut out: Bytes) -> int:
+  let i = start
+  while true:
+    c = jsonAt(z, i)
+    if c == 0x7b: return jsonObjectToBlob(mut p, z, i, mut out)
+    if c == 0x5b: return jsonArrayToBlob(mut p, z, i, mut out)
+    if c == 0x22 or c == 0x27: return jsonStringToBlob(mut p, z, i, mut out)
+    if c == 0x74:
+      if jsonMatch(z, i, "true") and not jsonIsAlnum(jsonAt(z, i.add(4, saturate))):
+        jsonPush(mut out, jsonbTrue())
+        return i.add(4, saturate)
+      now p.err = i
+      return -1
+    if c == 0x66:
+      if jsonMatch(z, i, "false") and not jsonIsAlnum(jsonAt(z, i.add(5, saturate))):
+        jsonPush(mut out, jsonbFalse())
+        return i.add(5, saturate)
+      now p.err = i
+      return -1
+    if c == 0x2b or c == 0x2d or c == 0x2e or jsonIsDigit(c):
+      return jsonNumberToBlob(mut p, z, i, mut out)
+    if c == 0x7d or c == 0x5d or c == 0x2c or c == 0x3a:
+      now p.err = i
+      if c == 0x7d: return -2
+      if c == 0x5d: return -3
+      if c == 0x2c: return -4
+      return -5
+    if c == 0: return 0
+    if jsonIsSpace(c):
+      now i = i.add(1, saturate)
+      while jsonIsSpace(jsonAt(z, i)):
+        now i = i.add(1, saturate)
+      continue
+    if (
+      c == 0x0b
+      or c == 0x0c
+      or c == 0x2f
+      or c == 0xc2
+      or c == 0xe1
+      or c == 0xe2
+      or c == 0xe3
+      or c == 0xef
+    ):
+      j = json5Whitespace(z, i)
+      if j > 0:
+        now i = i.add(j, saturate)
+        now p.has_nonstd = true
+        continue
+      now p.err = i
+      return -1
+    if c == 0x6e and jsonMatch(z, i, "null") and not jsonIsAlnum(jsonAt(z, i.add(4, saturate))):
+      jsonPush(mut out, jsonbNull())
+      return i.add(4, saturate)
+    return jsonNanInfToBlob(mut p, z, i, mut out)
+  0
+
+// The default case (2015-2040): aNanInfName's words (1121-1127). inf and
+// infinity are 9e999; NaN, QNaN and SNaN are null.
+fn jsonNanInfToBlob(mut p: JsonParse, z: Bytes, i: int, mut out: Bytes) -> int:
+  for word in ["inf", "infinity", "nan", "qnan", "snan"]:
+    nn = word.length()
+    if not jsonMatchNoCase(z, i, word): continue
+    if jsonIsAlnum(jsonAt(z, i.add(nn, saturate))): continue
+    if word == "inf" or word == "infinity":
+      jsonbAppendNode(mut out, jsonbFloat(), "9e999".bytes())
+    else:
+      jsonPush(mut out, jsonbNull())
+    now p.has_nonstd = true
+    return i.add(nn, saturate)
+  now p.err = i
+  -1
+
+// The '{' case (1590-1695).
+fn jsonObjectToBlob(mut p: JsonParse, z: Bytes, i: int, mut out: Bytes) -> int:
+  mut body = Bytes.withCapacity(0)
+  now p.depth = p.depth.add(1, saturate)
+  if p.depth > jsonMaxDepth():
+    now p.err = i
+    return -1
+  let j = i.add(1, saturate)
+  while true:
+    label_at = body.length()
+    let x = jsonTranslateTextToBlob(mut p, z, j, mut body)
+    if x <= 0:
+      if x == -2:
+        now j = p.err
+        if body.length() != 0: now p.has_nonstd = true
+        break
+      now j = j.add(json5Whitespace(z, j), saturate)
+      let op = jsonbText()
+      if jsonId1(jsonAt(z, j)) or (jsonAt(z, j) == 0x5c and jsonIs4HexB(z, j.add(1, saturate))):
+        if jsonAt(z, j) == 0x5c: now op = jsonbTextJ()
+        let k = j.add(1, saturate)
+        while (
+          (jsonId2(jsonAt(z, k)) and json5Whitespace(z, k) == 0)
+          or (jsonAt(z, k) == 0x5c and jsonIs4HexB(z, k.add(1, saturate)))
+        ):
+          if jsonAt(z, k) == 0x5c: now op = jsonbTextJ()
+          now k = k.add(1, saturate)
+        jsonbAppendNode(mut body, op, jsonSlice(z, j, k))
+        now p.has_nonstd = true
+        now x = k
+      else:
+        if x != -1: now p.err = j
+        return -1
+    t = jsonAt(body, label_at).bitAnd(0x0f)
+    if t < jsonbText() or t > jsonbTextRaw():
+      now p.err = j
+      return -1
+    now j = x
+    let colon = false
+    if jsonAt(z, j) == 0x3a:
+      now j = j.add(1, saturate)
+      now colon = true
+    elif jsonIsSpace(jsonAt(z, j)):
+      now j = j.add(1, saturate)
+      while jsonIsSpace(jsonAt(z, j)):
+        now j = j.add(1, saturate)
+      if jsonAt(z, j) == 0x3a:
+        now j = j.add(1, saturate)
+        now colon = true
+    if not colon:
+      now x = jsonTranslateTextToBlob(mut p, z, j, mut body)
+      if x != -5:
+        if x != -1: now p.err = j
+        return -1
+      now j = p.err.add(1, saturate)
+    // parse_object_value
+    now x = jsonTranslateTextToBlob(mut p, z, j, mut body)
+    if x <= 0:
+      if x != -1: now p.err = j
+      return -1
+    now j = x
+    if jsonAt(z, j) == 0x2c:
+      now j = j.add(1, saturate)
+      continue
+    if jsonAt(z, j) == 0x7d: break
+    if jsonIsSpace(jsonAt(z, j)):
+      now j = j.add(1, saturate)
+      while jsonIsSpace(jsonAt(z, j)):
+        now j = j.add(1, saturate)
+      if jsonAt(z, j) == 0x2c:
+        now j = j.add(1, saturate)
+        continue
+      if jsonAt(z, j) == 0x7d: break
+    now x = jsonTranslateTextToBlob(mut p, z, j, mut body)
+    if x == -4:
+      now j = p.err.add(1, saturate)
+      continue
+    if x == -2:
+      now j = p.err
+      break
+    now p.err = j
+    return -1
+  jsonbAppendNode(mut out, jsonbObject(), body)
+  now p.depth = p.depth.sub(1, saturate)
+  j.add(1, saturate)
+
+// The '[' case (1696-1747).
+fn jsonArrayToBlob(mut p: JsonParse, z: Bytes, i: int, mut out: Bytes) -> int:
+  mut body = Bytes.withCapacity(0)
+  now p.depth = p.depth.add(1, saturate)
+  if p.depth > jsonMaxDepth():
+    now p.err = i
+    return -1
+  let j = i.add(1, saturate)
+  while true:
+    let x = jsonTranslateTextToBlob(mut p, z, j, mut body)
+    if x <= 0:
+      if x == -3:
+        now j = p.err
+        if body.length() != 0: now p.has_nonstd = true
+        break
+      if x != -1: now p.err = j
+      return -1
+    now j = x
+    if jsonAt(z, j) == 0x2c:
+      now j = j.add(1, saturate)
+      continue
+    if jsonAt(z, j) == 0x5d: break
+    if jsonIsSpace(jsonAt(z, j)):
+      now j = j.add(1, saturate)
+      while jsonIsSpace(jsonAt(z, j)):
+        now j = j.add(1, saturate)
+      if jsonAt(z, j) == 0x2c:
+        now j = j.add(1, saturate)
+        continue
+      if jsonAt(z, j) == 0x5d: break
+    now x = jsonTranslateTextToBlob(mut p, z, j, mut body)
+    if x == -4:
+      now j = p.err.add(1, saturate)
+      continue
+    if x == -3:
+      now j = p.err
+      break
+    now p.err = j
+    return -1
+  jsonbAppendNode(mut out, jsonbArray(), body)
+  now p.depth = p.depth.sub(1, saturate)
+  j.add(1, saturate)
+
+// The '\'' and '"' cases (1748-1810): TEXT if the string has no escape,
+// TEXTJ if only JSON's, TEXT5 if any of JSON5's.
+fn jsonStringToBlob(mut p: JsonParse, z: Bytes, i: int, mut out: Bytes) -> int:
+  delim = jsonAt(z, i)
+  if delim == 0x27: now p.has_nonstd = true
+  let op = jsonbText()
+  let j = i.add(1, saturate)
+  while true:
+    while jsonIsOk(jsonAt(z, j)):
+      now j = j.add(1, saturate)
+    let c = jsonAt(z, j)
+    if c == delim: break
+    if c == 0x5c:
+      now j = j.add(1, saturate)
+      now c = jsonAt(z, j)
+      if (
+        c == 0x22
+        or c == 0x5c
+        or c == 0x2f
+        or c == 0x62
+        or c == 0x66
+        or c == 0x6e
+        or c == 0x72
+        or c == 0x74
+        or (c == 0x75 and jsonIs4Hex(z, j.add(1, saturate)))
+      ):
+        if op == jsonbText(): now op = jsonbTextJ()
+      elif (
+        c == 0x27
+        or c == 0x76
+        or c == 0x0a
+        or (c == 0x30 and not jsonIsDigit(jsonAt(z, j.add(1, saturate))))
+        or (
+          c == 0xe2
+          and jsonAt(z, j.add(1, saturate)) == 0x80
+          and (jsonAt(z, j.add(2, saturate)) == 0xa8 or jsonAt(z, j.add(2, saturate)) == 0xa9)
+        )
+        or (c == 0x78 and jsonIs2Hex(z, j.add(1, saturate)))
+      ):
+        now op = jsonbText5()
+        now p.has_nonstd = true
+      elif c == 0x0d:
+        if jsonAt(z, j.add(1, saturate)) == 0x0a: now j = j.add(1, saturate)
+        now op = jsonbText5()
+        now p.has_nonstd = true
+      else:
+        now p.err = j
+        return -1
+    elif c <= 0x1f:
+      if c == 0:
+        now p.err = j
+        return -1
+      now op = jsonbText5()
+      now p.has_nonstd = true
+    elif c == 0x22:
+      now op = jsonbText5()
+    now j = j.add(1, saturate)
+  jsonbAppendNode(mut out, op, jsonSlice(z, i.add(1, saturate), j))
+  j.add(1, saturate)
+
+// The number cases (1825-1944): t's bit 1 is JSON5, bit 2 a float, so
+// the node is INT, INT5, FLOAT or FLOAT5.
+fn jsonNumberToBlob(mut p: JsonParse, z: Bytes, start: int, mut out: Bytes) -> int:
+  let i = start
+  let t = 0
+  let j = 0
+  let finish = false
+  c = jsonAt(z, i)
+  if c == 0x2e:
+    if not jsonIsDigit(jsonAt(z, i.add(1, saturate))):
+      now p.err = i
+      return -1
+    now p.has_nonstd = true
+    now t = 3
+  else:
+    if c == 0x2b: now p.has_nonstd = true
+    if c == 0x30:
+      if (
+        (jsonAt(z, i.add(1, saturate)) == 0x78 or jsonAt(z, i.add(1, saturate)) == 0x58)
+        and jsonIsXdigit(jsonAt(z, i.add(2, saturate)))
+      ):
+        now p.has_nonstd = true
+        now t = 1
+        now j = i.add(3, saturate)
+        while jsonIsXdigit(jsonAt(z, j)):
+          now j = j.add(1, saturate)
+        now finish = true
+      elif jsonIsDigit(jsonAt(z, i.add(1, saturate))):
+        now p.err = i.add(1, saturate)
+        return -1
+    elif c == 0x2b or c == 0x2d:
+      d = jsonAt(z, i.add(1, saturate))
+      if not jsonIsDigit(d):
+        // "+Infinity" and "-Infinity", in any case, and "+inf" and "-inf".
+        if (d == 0x49 or d == 0x69) and jsonMatchNoCase(z, i.add(1, saturate), "inf"):
+          now p.has_nonstd = true
+          if c == 0x2d:
+            jsonbAppendNode(mut out, jsonbFloat(), "-9e999".bytes())
+          else:
+            jsonbAppendNode(mut out, jsonbFloat(), "9e999".bytes())
+          return i.add(if jsonMatchNoCase(z, i.add(4, saturate), "inity"): 9 else: 4, saturate)
+        if d != 0x2e:
+          now p.err = i
+          return -1
+        now p.has_nonstd = true
+        now t = t.bitOr(1)
+      elif d == 0x30:
+        if jsonIsDigit(jsonAt(z, i.add(2, saturate))):
+          now p.err = i.add(1, saturate)
+          return -1
+        if (
+          (jsonAt(z, i.add(2, saturate)) == 0x78 or jsonAt(z, i.add(2, saturate)) == 0x58)
+          and jsonIsXdigit(jsonAt(z, i.add(3, saturate)))
+        ):
+          now p.has_nonstd = true
+          now t = t.bitOr(1)
+          now j = i.add(4, saturate)
+          while jsonIsXdigit(jsonAt(z, j)):
+            now j = j.add(1, saturate)
+          now finish = true
+  if not finish:
+    // parse_number_2
+    let seen_e = false
+    now j = i.add(1, saturate)
+    while true:
+      d = jsonAt(z, j)
+      if jsonIsDigit(d):
+        now j = j.add(1, saturate)
+        continue
+      if d == 0x2e:
+        if t.bitAnd(2) != 0:
+          now p.err = j
+          return -1
+        now t = t.bitOr(2)
+        now j = j.add(1, saturate)
+        continue
+      if d == 0x65 or d == 0x45:
+        if jsonAt(z, j.sub(1, saturate)) < 0x30:
+          if (
+            jsonAt(z, j.sub(1, saturate)) == 0x2e
+            and j.sub(2, saturate) >= i
+            and jsonIsDigit(jsonAt(z, j.sub(2, saturate)))
+          ):
+            now p.has_nonstd = true
+            now t = t.bitOr(1)
+          else:
+            now p.err = j
+            return -1
+        if seen_e:
+          now p.err = j
+          return -1
+        now t = t.bitOr(2)
+        now seen_e = true
+        let e = jsonAt(z, j.add(1, saturate))
+        if e == 0x2b or e == 0x2d:
+          now j = j.add(1, saturate)
+          now e = jsonAt(z, j.add(1, saturate))
+        if e < 0x30 or e > 0x39:
+          now p.err = j
+          return -1
+        now j = j.add(1, saturate)
+        continue
+      break
+    if jsonAt(z, j.sub(1, saturate)) < 0x30:
+      if (
+        jsonAt(z, j.sub(1, saturate)) == 0x2e
+        and j.sub(2, saturate) >= i
+        and jsonIsDigit(jsonAt(z, j.sub(2, saturate)))
+      ):
+        now p.has_nonstd = true
+        now t = t.bitOr(1)
+      else:
+        now p.err = j
+        return -1
+  // parse_number_finish
+  if jsonAt(z, i) == 0x2b:
+    now i = i.add(1, saturate)
+  jsonbAppendNode(mut out, jsonbInt().add(t, saturate), jsonSlice(z, i, j))
+  j
+
+// --- Checking JSONB ---
+
+// jsonbValidityCheck (1372-1563): 0 if the element at b[i], which must
+// end just before b[end], is well-formed JSONB; else 1 + the offset of
+// the first problem.
+fn jsonbValidityCheck(b: Bytes, i: int, end: int, depth: int) -> int:
+  if depth > jsonMaxDepth(): return i.add(1, saturate)
+  (n, sz) = jsonbPayloadSize(b, i)
+  if n == 0: return i.add(1, saturate)
+  if i.add(n, saturate).add(sz, saturate) != end: return i.add(1, saturate)
+  x = jsonAt(b, i).bitAnd(0x0f)
+  if x <= jsonbFalse():
+    if n.add(sz, saturate) == 1: return 0
+    return i.add(1, saturate)
+  if x == jsonbInt():
+    if sz < 1: return i.add(1, saturate)
+    let j = i.add(n, saturate)
+    if jsonAt(b, j) == 0x2d:
+      now j = j.add(1, saturate)
+      if sz < 2: return i.add(1, saturate)
+    k = i.add(n, saturate).add(sz, saturate)
+    while j < k:
+      if not jsonIsDigit(jsonAt(b, j)): return j.add(1, saturate)
+      now j = j.add(1, saturate)
+    return 0
+  if x == jsonbInt5():
+    if sz < 3: return i.add(1, saturate)
+    let j = i.add(n, saturate)
+    if jsonAt(b, j) == 0x2d:
+      if sz < 4: return i.add(1, saturate)
+      now j = j.add(1, saturate)
+    if jsonAt(b, j) != 0x30: return i.add(1, saturate)
+    if jsonAt(b, j.add(1, saturate)) != 0x78 and jsonAt(b, j.add(1, saturate)) != 0x58:
+      return j.add(2, saturate)
+    now j = j.add(2, saturate)
+    k = i.add(n, saturate).add(sz, saturate)
+    while j < k:
+      if not jsonIsXdigit(jsonAt(b, j)): return j.add(1, saturate)
+      now j = j.add(1, saturate)
+    return 0
+  if x == jsonbFloat() or x == jsonbFloat5():
+    // seen: 0 at first, 1 after ".", 2 after "e".
+    let seen = 0
+    if sz < 2: return i.add(1, saturate)
+    let j = i.add(n, saturate)
+    k = j.add(sz, saturate)
+    if jsonAt(b, j) == 0x2d:
+      now j = j.add(1, saturate)
+      if sz < 3: return i.add(1, saturate)
+    if jsonAt(b, j) == 0x2e:
+      if x == jsonbFloat(): return j.add(1, saturate)
+      if not jsonIsDigit(jsonAt(b, j.add(1, saturate))): return j.add(1, saturate)
+      now j = j.add(2, saturate)
+      now seen = 1
+    elif jsonAt(b, j) == 0x30 and x == jsonbFloat():
+      if j.add(3, saturate) > k: return j.add(1, saturate)
+      d = jsonAt(b, j.add(1, saturate))
+      if d != 0x2e and d != 0x65 and d != 0x45: return j.add(1, saturate)
+      now j = j.add(1, saturate)
+    while j < k:
+      d = jsonAt(b, j)
+      if jsonIsDigit(d):
+        now j = j.add(1, saturate)
+        continue
+      if d == 0x2e:
+        if seen > 0: return j.add(1, saturate)
+        if (
+          x == jsonbFloat()
+          and (j == k.sub(1, saturate) or not jsonIsDigit(jsonAt(b, j.add(1, saturate))))
+        ):
+          return j.add(1, saturate)
+        now seen = 1
+        now j = j.add(1, saturate)
+        continue
+      if d == 0x65 or d == 0x45:
+        if seen == 2: return j.add(1, saturate)
+        if j == k.sub(1, saturate): return j.add(1, saturate)
+        if jsonAt(b, j.add(1, saturate)) == 0x2b or jsonAt(b, j.add(1, saturate)) == 0x2d:
+          now j = j.add(1, saturate)
+          if j == k.sub(1, saturate): return j.add(1, saturate)
+        now seen = 2
+        now j = j.add(1, saturate)
+        continue
+      return j.add(1, saturate)
+    if seen == 0: return i.add(1, saturate)
+    return 0
+  if x == jsonbText():
+    let j = i.add(n, saturate)
+    k = j.add(sz, saturate)
+    while j < k:
+      d = jsonAt(b, j)
+      if not jsonIsOk(d) and d != 0x27: return j.add(1, saturate)
+      now j = j.add(1, saturate)
+    return 0
+  if x == jsonbTextJ() or x == jsonbText5():
+    let j = i.add(n, saturate)
+    k = j.add(sz, saturate)
+    while j < k:
+      d = jsonAt(b, j)
+      if not jsonIsOk(d) and d != 0x27:
+        if d == 0x22:
+          if x == jsonbTextJ(): return j.add(1, saturate)
+        elif d <= 0x1f:
+          // Control characters in JSON5 string literals are ok.
+          if x == jsonbTextJ():
+            return j.add(1, saturate)
+        elif d != 0x5c or j.add(1, saturate) >= k:
+          return j.add(1, saturate)
+        else:
+          e = jsonAt(b, j.add(1, saturate))
+          // strchr("\"\\/bfnrt", e), which also finds the 0 that ends
+          // the C string.
+          if (
+            e == 0x22
+            or e == 0x5c
+            or e == 0x2f
+            or e == 0x62
+            or e == 0x66
+            or e == 0x6e
+            or e == 0x72
+            or e == 0x74
+            or e == 0
+          ):
+            now j = j.add(1, saturate)
+          elif e == 0x75:
+            if j.add(5, saturate) >= k: return j.add(1, saturate)
+            if not jsonIs4Hex(b, j.add(2, saturate)): return j.add(1, saturate)
+            now j = j.add(1, saturate)
+          elif x != jsonbText5():
+            return j.add(1, saturate)
+          else:
+            (size, ch) = jsonUnescapeOneChar(b, j, k.sub(j, saturate))
+            if ch == jsonInvalidChar(): return j.add(1, saturate)
+            now j = j.add(size, saturate).sub(1, saturate)
+      now j = j.add(1, saturate)
+    return 0
+  if x == jsonbTextRaw(): return 0
+  if x == jsonbArray():
+    let j = i.add(n, saturate)
+    k = j.add(sz, saturate)
+    while j < k:
+      (en, esz) = jsonbPayloadSize(b, j)
+      if en == 0: return j.add(1, saturate)
+      if j.add(en, saturate).add(esz, saturate) > k: return j.add(1, saturate)
+      sub = jsonbValidityCheck(b, j, j.add(en, saturate).add(esz, saturate), depth.add(1, saturate))
+      if sub != 0: return sub
+      now j = j.add(en, saturate).add(esz, saturate)
+    return 0
+  if x == jsonbObject():
+    let count = 0
+    let j = i.add(n, saturate)
+    k = j.add(sz, saturate)
+    while j < k:
+      (en, esz) = jsonbPayloadSize(b, j)
+      if en == 0: return j.add(1, saturate)
+      if j.add(en, saturate).add(esz, saturate) > k: return j.add(1, saturate)
+      if count.bitAnd(1) == 0:
+        lt = jsonAt(b, j).bitAnd(0x0f)
+        if lt < jsonbText() or lt > jsonbTextRaw(): return j.add(1, saturate)
+      sub = jsonbValidityCheck(b, j, j.add(en, saturate).add(esz, saturate), depth.add(1, saturate))
+      if sub != 0: return sub
+      now count = count.add(1, saturate)
+      now j = j.add(en, saturate).add(esz, saturate)
+    if count.bitAnd(1) != 0: return j.add(1, saturate)
+    return 0
+  i.add(1, saturate)
+
+// jsonArgIsJsonb (3790-3811): whether a blob is taken as JSONB. Only a
+// small payload whose first byte could start JSON text gets the full
+// check.
+fn jsonArgIsJsonb(b: Bytes) -> bool:
+  if b.length() == 0: return false
+  c = jsonAt(b, 0)
+  if c.bitAnd(0x0f) > jsonbObject(): return false
+  (n, sz) = jsonbPayloadSize(b, 0)
+  if n == 0 or sz.add(n, saturate) != b.length(): return false
+  if c.bitAnd(0x0f) <= jsonbFalse() and sz != 0: return false
+  sz > 7 or
+  (c != 0x7b and c != 0x5b and not jsonIsDigit(c)) or
+  jsonbValidityCheck(b, 0, b.length(), 1) == 0
+
+// --- JSONB to text ---
+
+// JsonString's error flags, and the depth jsonTranslateBlobToText has
+// reached (JsonParse.iDepth).
+struct JsonOut:
+  mut err: int
+  mut depth: int
+
+// jsonAppendControlChar (696).
+fn jsonAppendControlChar(mut out: Bytes, c: int in 0..255):
+  special = if:
+    | c == 0x08: 0x62
+    | c == 0x09: 0x74
+    | c == 0x0a: 0x6e
+    | c == 0x0c: 0x66
+    | c == 0x0d: 0x72
+    | else: 0
+  jsonPush(mut out, 0x5c)
+  if special != 0:
+    jsonPush(mut out, special)
+    return
+  now out.append("u00".bytes())
+  jsonPush(mut out, jsonHexDigit(c.shiftRight(4)))
+  jsonPush(mut out, jsonHexDigit(c.bitAnd(0x0f)))
+
+fn jsonHexDigit(d: int in 0..15) -> int:
+  if d < 10: return 0x30.add(d, saturate)
+  0x57.add(d, saturate)
+
+// jsonAppendString (732): text in double quotes, with '"', '\' and
+// control characters escaped.
+fn jsonAppendString(mut out: Bytes, z: Bytes):
+  jsonPush(mut out, 0x22)
+  let k = 0
+  while k < z.length():
+    c = jsonAt(z, k)
+    if jsonIsOk(c) or c == 0x27:
+      jsonPush(mut out, c)
+    elif c == 0x22 or c == 0x5c:
+      jsonPush(mut out, 0x5c)
+      jsonPush(mut out, c)
+    else:
+      jsonAppendControlChar(mut out, c)
+    now k = k.add(1, saturate)
+  jsonPush(mut out, 0x22)
+
+// jsonAppendSeparator (682): a comma, unless out is empty or ends in "["
+// or "{".
+fn jsonAppendSeparator(mut out: Bytes):
+  if out.length() == 0: return
+  c = jsonAt(out, out.length().sub(1, saturate))
+  if c == 0x5b or c == 0x7b: return
+  jsonPush(mut out, 0x2c)
+
+// jsonStringTrimOneChar: drops the last byte, unless there was an error.
+fn jsonTrimOneChar(mut out: Bytes, st: JsonOut):
+  if st.err == 0 and out.length() > 0: now out.truncate(out.length().sub(1, saturate))
+
+// jsonTranslateBlobToText (2360-2583): the element at b[i] as minified
+// JSON text, appended to out; JSON5 forms become JSON. It returns the
+// index just past the element. Not every flaw in the JSONB is caught, as
+// in SQLite.
+fn jsonTranslateBlobToText(b: Bytes, i: int, mut out: Bytes, mut st: JsonOut) -> int:
+  (n, sz) = jsonbPayloadSize(b, i)
+  if n == 0:
+    now st.err = st.err.bitOr(jsonMalformed())
+    return b.length().add(1, saturate)
+  x = jsonAt(b, i).bitAnd(0x0f)
+  at = i.add(n, saturate)
+  if x == jsonbNull():
+    now out.append("null".bytes())
+    return i.add(1, saturate)
+  if x == jsonbTrue():
+    now out.append("true".bytes())
+    return i.add(1, saturate)
+  if x == jsonbFalse():
+    now out.append("false".bytes())
+    return i.add(1, saturate)
+  if x == jsonbInt() or x == jsonbFloat():
+    if sz == 0:
+      now st.err = st.err.bitOr(jsonMalformed())
+    else:
+      now out.append(jsonSlice(b, at, at.add(sz, saturate)))
+  elif x == jsonbInt5():
+    jsonInt5ToText(b, at, sz, mut out, mut st)
+  elif x == jsonbFloat5():
+    jsonFloat5ToText(b, at, sz, mut out, mut st)
+  elif x == jsonbText() or x == jsonbTextJ():
+    jsonPush(mut out, 0x22)
+    now out.append(jsonSlice(b, at, at.add(sz, saturate)))
+    jsonPush(mut out, 0x22)
+  elif x == jsonbText5():
+    jsonText5ToText(b, at, sz, mut out, mut st)
+  elif x == jsonbTextRaw():
+    jsonAppendString(mut out, jsonSlice(b, at, at.add(sz, saturate)))
+  elif x == jsonbArray():
+    jsonPush(mut out, 0x5b)
+    let j = at
+    end = at.add(sz, saturate)
+    now st.depth = st.depth.add(1, saturate)
+    if st.depth > jsonMaxDepth(): jsonStringTooDeep(mut out, mut st)
+    while j < end and st.err == 0:
+      now j = jsonTranslateBlobToText(b, j, mut out, mut st)
+      jsonPush(mut out, 0x2c)
+    now st.depth = st.depth.sub(1, saturate)
+    if j > end: now st.err = st.err.bitOr(jsonMalformed())
+    if sz > 0: jsonTrimOneChar(mut out, st)
+    jsonPush(mut out, 0x5d)
+  elif x == jsonbObject():
+    let count = 0
+    jsonPush(mut out, 0x7b)
+    let j = at
+    end = at.add(sz, saturate)
+    now st.depth = st.depth.add(1, saturate)
+    if st.depth > jsonMaxDepth(): jsonStringTooDeep(mut out, mut st)
+    while j < end and st.err == 0:
+      now j = jsonTranslateBlobToText(b, j, mut out, mut st)
+      jsonPush(mut out, if count.bitAnd(1) != 0: 0x2c else: 0x3a)
+      now count = count.add(1, saturate)
+    now st.depth = st.depth.sub(1, saturate)
+    if count.bitAnd(1) != 0 or j > end: now st.err = st.err.bitOr(jsonMalformed())
+    if sz > 0: jsonTrimOneChar(mut out, st)
+    jsonPush(mut out, 0x7d)
+  else:
+    now st.err = st.err.bitOr(jsonMalformed())
+  at.add(sz, saturate)
+
+// jsonStringTooDeep (567): the error, and the text so far dropped.
+fn jsonStringTooDeep(mut out: Bytes, mut st: JsonOut):
+  now st.err = st.err.bitOr(jsonTooDeep())
+  now out.clear()
+
+// The JSONB_INT5 case (2392-2414): hex as decimal, or 9.0e999 past 60
+// bits.
+fn jsonInt5ToText(b: Bytes, at: int, sz: int, mut out: Bytes, mut st: JsonOut):
+  if sz == 0:
+    now st.err = st.err.bitOr(jsonMalformed())
+    return
+  let k = 2
+  c = jsonAt(b, at)
+  if c == 0x2d:
+    jsonPush(mut out, 0x2d)
+    now k = 3
+  elif c == 0x2b:
+    now k = 3
+  let u = uint64(0)
+  let overflow = false
+  while k < sz:
+    d = jsonAt(b, at.add(k, saturate))
+    if not jsonIsXdigit(d):
+      now st.err = st.err.bitOr(jsonMalformed())
+      break
+    if u.shiftRight(60) != uint64(0):
+      now overflow = true
+    else:
+      now u = u.mul(uint64(16), wrap).add(uint64(jsonHexToInt(d).max(0)), wrap)
+    now k = k.add(1, saturate)
+  if overflow: now out.append("9.0e999".bytes()) else: now out.append(u.text().bytes())
+
+// The JSONB_FLOAT5 case (2415-2433): a 0 before a leading "." and after a
+// trailing one.
+fn jsonFloat5ToText(b: Bytes, at: int, sz: int, mut out: Bytes, mut st: JsonOut):
+  if sz == 0:
+    now st.err = st.err.bitOr(jsonMalformed())
+    return
+  let k = 0
+  if jsonAt(b, at) == 0x2d:
+    jsonPush(mut out, 0x2d)
+    if sz <= 1:
+      now st.err = st.err.bitOr(jsonMalformed())
+      return
+    now k = 1
+  if jsonAt(b, at.add(k, saturate)) == 0x2e: jsonPush(mut out, 0x30)
+  while k < sz:
+    c = jsonAt(b, at.add(k, saturate))
+    jsonPush(mut out, c)
+    if (
+      c == 0x2e
+      and (
+        k.add(1, saturate) == sz
+        or not jsonIsDigit(jsonAt(b, at.add(k, saturate).add(1, saturate)))
+      )
+    ):
+      jsonPush(mut out, 0x30)
+    now k = k.add(1, saturate)
+
+// The JSONB_TEXT5 case (2444-2532): JSON5's escapes as JSON's.
+fn jsonText5ToText(b: Bytes, at: int, sz: int, mut out: Bytes, mut st: JsonOut):
+  jsonPush(mut out, 0x22)
+  let p = at
+  let left = sz
+  while left > 0:
+    let k = 0
+    while (
+      k < left
+      and (jsonIsOk(jsonAt(b, p.add(k, saturate))) or jsonAt(b, p.add(k, saturate)) == 0x27)
+    ):
+      now k = k.add(1, saturate)
+    if k > 0:
+      now out.append(jsonSlice(b, p, p.add(k, saturate)))
+      if k >= left: break
+      now p = p.add(k, saturate)
+      now left = left.sub(k, saturate)
+    c = jsonAt(b, p)
+    if c == 0x22:
+      now out.append("\\\"".bytes())
+      now p = p.add(1, saturate)
+      now left = left.sub(1, saturate)
+      continue
+    if c <= 0x1f:
+      jsonAppendControlChar(mut out, c)
+      now p = p.add(1, saturate)
+      now left = left.sub(1, saturate)
+      continue
+    if left < 2:
+      now st.err = st.err.bitOr(jsonMalformed())
+      break
+    e = jsonAt(b, p.add(1, saturate))
+    if e == 0x27:
+      jsonPush(mut out, 0x27)
+    elif e == 0x76:
+      now out.append("\\u000b".bytes())
+    elif e == 0x78:
+      if left < 4:
+        now st.err = st.err.bitOr(jsonMalformed())
+        now left = 2
+      else:
+        now out.append("\\u00".bytes())
+        now out.append(jsonSlice(b, p.add(2, saturate), p.add(4, saturate)))
+        now p = p.add(2, saturate)
+        now left = left.sub(2, saturate)
+    elif e == 0x30:
+      now out.append("\\u0000".bytes())
+    elif e == 0x0d:
+      if left > 2 and jsonAt(b, p.add(2, saturate)) == 0x0a:
+        now p = p.add(1, saturate)
+        now left = left.sub(1, saturate)
+    elif e == 0xe2:
+      // A "\" before U+2028 or U+2029 is a line continuation.
+      if (
+        left < 4
+        or jsonAt(b, p.add(2, saturate)) != 0x80
+        or (jsonAt(b, p.add(3, saturate)) != 0xa8 and jsonAt(b, p.add(3, saturate)) != 0xa9)
+      ):
+        now st.err = st.err.bitOr(jsonMalformed())
+        now left = 2
+      else:
+        now p = p.add(2, saturate)
+        now left = left.sub(2, saturate)
+    elif e != 0x0a:
+      // "\" and a newline is a line continuation, and is dropped.
+      now out.append(jsonSlice(b, p, p.add(2, saturate)))
+    now p = p.add(2, saturate)
+    now left = left.sub(2, saturate)
+  jsonPush(mut out, 0x22)
+
+// jsonReturnString's error (856-899), or the text.
+fn jsonStringResult(out: Bytes, st: JsonOut) -> value.Value | FuncError:
+  if st.err == 0:
+    // Over the length limit, as jsonStrResult (jsonbuild.lsc).
+    if out.length() > lengthLimit():
+      return tooBig()
+    return value.SqlText(v: out)
+  if st.err.bitAnd(jsonTooDeep()) != 0: return jsonNestedTooDeepError()
+  jsonMalformedError()
+
+fn jsonMalformedError() -> FuncError:
+  FuncError(code: 1, message: "malformed JSON")
+
+fn jsonNestedTooDeepError() -> FuncError:
+  FuncError(code: 1, message: "JSON nested too deep")
+
+// --- Paths ---
+
+// jsonLabelCompare and jsonLabelCompareEscaped (2992-3065): whether two
+// object labels are the same text once escapes are undone.
+fn jsonLabelCompare(
+  a: Bytes
+  ia: int
+  na: int
+  raw_a: bool
+  b: Bytes
+  ib: int
+  nb: int
+  raw_b: bool
+) -> bool:
+  if raw_a and raw_b:
+    if na != nb: return false
+    return jsonSlice(a, ia, ia.add(na, saturate)) == jsonSlice(b, ib, ib.add(nb, saturate))
+  let pa = ia
+  let la = na
+  let pb = ib
+  let lb = nb
+  while true:
+    (sa, ca) = jsonLabelChar(a, pa, la, raw_a)
+    now pa = pa.add(sa, saturate)
+    now la = la.sub(sa, saturate)
+    (sb, cb) = jsonLabelChar(b, pb, lb, raw_b)
+    now pb = pb.add(sb, saturate)
+    now lb = lb.sub(sb, saturate)
+    if ca != cb: return false
+    if ca == 0: return true
+  true
+
+// One character of a label for jsonLabelCompareEscaped: its size and
+// its code; 0 at the end.
+fn jsonLabelChar(z: Bytes, i: int, n: int, raw: bool) -> (int, int):
+  if n == 0: return (0, 0)
+  c = jsonAt(z, i)
+  if raw or c != 0x5c:
+    if c >= 0xc0: return jsonUtf8Read(z, i, n)
+    return (1, c)
+  jsonUnescapeOneChar(z, i, n)
+
+// jsonbArrayCount (2704-2713).
+fn jsonbArrayCount(b: Bytes, root: int) -> int:
+  (n0, sz0) = jsonbPayloadSize(b, root)
+  end = root.add(n0, saturate).add(sz0, saturate)
+  let n = n0
+  let i = root.add(n0, saturate)
+  let k = 0
+  while n > 0 and i < end:
+    (en, esz) = jsonbPayloadSize(b, i)
+    now n = en
+    now i = i.add(esz, saturate).add(en, saturate)
+    now k = k.add(1, saturate)
+  k
+
+// jsonLookupStep (3149-3357) without the edits: the path's steps, from
+// path[at] on, walked from the element at b[root]. Each step that goes
+// down adds one to the depth, and the 1000th is too deep. json.c
+// recurses once for each step; this loops.
+fn jsonLookupStep(b: Bytes, root: int, path: Bytes, at: int) -> int:
+  (i, _) = jsonLookupLabel(b, root, path, at)
+  i
+
+// jsonLookupStep with pParse->iLabel: the element found, and its label if
+// the last step was an object's member, or 0.
+fn jsonLookupLabel(b: Bytes, root: int, path: Bytes, at: int) -> (int, int):
+  let i_root = root
+  let label = 0
+  let pos = at
+  let depth = 0
+  while true:
+    c = jsonAt(path, pos)
+    if c == 0: return (i_root, label)
+    if c == 0x2e:
+      x = jsonAt(b, i_root)
+      now pos = pos.add(1, saturate)
+      let key = pos
+      let n_key = 0
+      let raw_key = true
+      let i = 0
+      if jsonAt(path, pos) == 0x22:
+        now key = pos.add(1, saturate)
+        now i = 1
+        while (
+          jsonAt(path, pos.add(i, saturate)) != 0
+          and jsonAt(path, pos.add(i, saturate)) != 0x22
+        ):
+          if (
+            jsonAt(path, pos.add(i, saturate)) == 0x5c
+            and jsonAt(path, pos.add(i, saturate).add(1, saturate)) != 0
+          ):
+            now i = i.add(1, saturate)
+          now i = i.add(1, saturate)
+        now n_key = i.sub(1, saturate)
+        if jsonAt(path, pos.add(i, saturate)) == 0: return (jsonLookupPathError(), 0)
+        now i = i.add(1, saturate)
+        let q = 0
+        while q < n_key:
+          if jsonAt(path, key.add(q, saturate)) == 0x5c: now raw_key = false
+          now q = q.add(1, saturate)
+      else:
+        while (
+          jsonAt(path, pos.add(i, saturate)) != 0
+          and jsonAt(path, pos.add(i, saturate)) != 0x2e
+          and jsonAt(path, pos.add(i, saturate)) != 0x5b
+        ):
+          now i = i.add(1, saturate)
+        now n_key = i
+        if n_key == 0: return (jsonLookupPathError(), 0)
+      if x.bitAnd(0x0f) != jsonbObject(): return (jsonLookupNotFound(), 0)
+      (n, sz) = jsonbPayloadSize(b, i_root)
+      let j = i_root.add(n, saturate)
+      end = j.add(sz, saturate)
+      let found = -1
+      while j < end:
+        lt = jsonAt(b, j).bitAnd(0x0f)
+        if lt < jsonbText() or lt > jsonbTextRaw(): return (jsonLookupError(), 0)
+        (ln, lsz) = jsonbPayloadSize(b, j)
+        if ln == 0: return (jsonLookupError(), 0)
+        k = j.add(ln, saturate)
+        if k.add(lsz, saturate) >= end: return (jsonLookupError(), 0)
+        raw_label = lt == jsonbText() or lt == jsonbTextRaw()
+        if jsonLabelCompare(path, key, n_key, raw_key, b, k, lsz, raw_label):
+          v = k.add(lsz, saturate)
+          if jsonAt(b, v).bitAnd(0x0f) > jsonbObject(): return (jsonLookupError(), 0)
+          (vn, vsz) = jsonbPayloadSize(b, v)
+          if vn == 0 or v.add(vn, saturate).add(vsz, saturate) > end: return (jsonLookupError(), 0)
+          now depth = depth.add(1, saturate)
+          if depth >= jsonMaxDepth(): return (jsonLookupTooDeep(), 0)
+          now found = v
+          now label = j
+          break
+        now j = k.add(lsz, saturate)
+        if jsonAt(b, j).bitAnd(0x0f) > jsonbObject(): return (jsonLookupError(), 0)
+        (wn, wsz) = jsonbPayloadSize(b, j)
+        if wn == 0: return (jsonLookupError(), 0)
+        now j = j.add(wn, saturate).add(wsz, saturate)
+      if found < 0:
+        if j > end: return (jsonLookupError(), 0)
+        return (jsonLookupNotFound(), 0)
+      now i_root = found
+      now pos = pos.add(i, saturate)
+      continue
+    if c == 0x5b:
+      x = jsonAt(b, i_root).bitAnd(0x0f)
+      if x != jsonbArray(): return (jsonLookupNotFound(), 0)
+      (n, sz) = jsonbPayloadSize(b, i_root)
+      let kk = 0
+      let i = 1
+      while jsonIsDigit(jsonAt(path, pos.add(i, saturate))):
+        if kk < 0xffffffff:
+          now kk = kk.mul(10, saturate).add(jsonAt(path, pos.add(i, saturate)) - 0x30, saturate)
+        now i = i.add(1, saturate)
+      if i < 2 or jsonAt(path, pos.add(i, saturate)) != 0x5d:
+        if jsonAt(path, pos.add(1, saturate)) != 0x23: return (jsonLookupPathError(), 0)
+        now kk = jsonbArrayCount(b, i_root)
+        now i = 2
+        if (
+          jsonAt(path, pos.add(2, saturate)) == 0x2d
+          and jsonIsDigit(jsonAt(path, pos.add(3, saturate)))
+        ):
+          let nn = 0
+          now i = 3
+          while jsonIsDigit(jsonAt(path, pos.add(i, saturate))):
+            if nn < 0xffffffff:
+              now nn = nn.mul(10, saturate).add(jsonAt(path, pos.add(i, saturate)) - 0x30, saturate)
+            now i = i.add(1, saturate)
+          if nn > kk: return (jsonLookupNotFound(), 0)
+          now kk = kk.sub(nn, saturate)
+        if jsonAt(path, pos.add(i, saturate)) != 0x5d: return (jsonLookupPathError(), 0)
+      let j = i_root.add(n, saturate)
+      end = j.add(sz, saturate)
+      let found = -1
+      while j < end:
+        if kk == 0:
+          now depth = depth.add(1, saturate)
+          if depth >= jsonMaxDepth(): return (jsonLookupTooDeep(), 0)
+          now found = j
+          now label = 0
+          break
+        now kk = kk.sub(1, saturate)
+        (en, esz) = jsonbPayloadSize(b, j)
+        if en == 0: return (jsonLookupError(), 0)
+        now j = j.add(en, saturate).add(esz, saturate)
+      if found < 0:
+        if j > end: return (jsonLookupError(), 0)
+        return (jsonLookupNotFound(), 0)
+      now i_root = found
+      now pos = pos.add(i, saturate).add(1, saturate)
+      continue
+    return (jsonLookupPathError(), 0)
+  return (jsonLookupNotFound(), 0)
+
+// jsonBadPathError (3671-3694), for a lookup's error; any other code is
+// "bad JSON path", with the path quoted as %Q quotes it.
+fn jsonBadPathError(path: Bytes, rc: int) -> FuncError:
+  if rc == jsonLookupError(): return jsonMalformedError()
+  if rc == jsonLookupTooDeep(): return FuncError(code: 1, message: "JSON path too deep")
+  FuncError(code: 1, message: "bad JSON path: " + jsonQuote(path))
+
+// %Q of a C string: up to the first 0 byte, in single quotes, each single
+// quote doubled.
+fn jsonQuote(z: Bytes) -> str:
+  mut q = Bytes.withCapacity(z.length().add(2, saturate))
+  jsonPush(mut q, 0x27)
+  let k = 0
+  while k < z.length() and jsonAt(z, k) != 0:
+    c = jsonAt(z, k)
+    if c == 0x27: jsonPush(mut q, 0x27)
+    jsonPush(mut q, c)
+    now k = k.add(1, saturate)
+  jsonPush(mut q, 0x27)
+  t = q.text()
+  if t is str: return t
+  mut ascii = Bytes.withCapacity(q.length())
+  let i = 0
+  while i < q.length():
+    c = jsonAt(q, i)
+    jsonPush(mut ascii, if c >= 0x80: 0x3f else: c)
+    now i = i.add(1, saturate)
+  a = ascii.text()
+  if a is str: return a
+  "'?'"
+
+// --- Values out ---
+
+// jsonReturnFromBlob (3396-3564) with eMode 0 and no JSON_BLOB: a scalar
+// as an SQL value, an array or object as JSON text.
+fn jsonReturnFromBlob(b: Bytes, i: int) -> value.Value | FuncError:
+  (n, sz) = jsonbPayloadSize(b, i)
+  if n == 0: return jsonMalformedError()
+  x = jsonAt(b, i).bitAnd(0x0f)
+  at = i.add(n, saturate)
+  if x == jsonbNull() or x == jsonbTrue() or x == jsonbFalse():
+    if sz != 0: return jsonMalformedError()
+    if x == jsonbNull(): return value.SqlNull()
+    return value.SqlInt(v: if x == jsonbTrue(): 1 else: 0)
+  if x == jsonbInt() or x == jsonbInt5():
+    if sz == 0: return jsonMalformedError()
+    let from = at
+    neg = jsonAt(b, at) == 0x2d
+    if neg:
+      if sz < 2: return jsonMalformedError()
+      now from = at.add(1, saturate)
+    a = value.decOrHexToI64(jsonSlice(b, from, at.add(sz, saturate)))
+    if a.rc == 0:
+      if a.v < 0:
+        // Sixteen hex digits with the top bit set: too large for an
+        // SQLite integer, so a real.
+        r = a.v.to(uint64, wrap).to(float64, nearest)
+        return value.SqlReal(v: if neg: 0.0 - r else: r)
+      return value.SqlInt(v: if neg: a.v.mul(-1, saturate) else: a.v)
+    if a.rc == 3 and neg: return value.SqlInt(v: -9223372036854775807 - 1)
+    if a.rc == 1: return jsonMalformedError()
+    return jsonRealFrom(jsonSlice(b, at, at.add(sz, saturate)))
+  if x == jsonbFloat() or x == jsonbFloat5():
+    if sz == 0: return jsonMalformedError()
+    return jsonRealFrom(jsonSlice(b, at, at.add(sz, saturate)))
+  if x == jsonbText() or x == jsonbTextRaw():
+    return value.SqlText(v: jsonSlice(b, at, at.add(sz, saturate)))
+  if x == jsonbTextJ() or x == jsonbText5(): return value.SqlText(v: jsonUnescape(b, at, sz))
+  if x == jsonbArray() or x == jsonbObject():
+    // jsonReturnTextJsonFromBlob: the element alone, as its own blob.
+    sub = jsonSlice(b, i, at.add(sz, saturate))
+    mut out = Bytes.withCapacity(sub.length())
+    mut st = JsonOut(err: 0, depth: 0)
+    jsonTranslateBlobToText(sub, 0, mut out, mut st)
+    return jsonStringResult(out, st)
+  jsonMalformedError()
+
+// The to_double path: sqlite3AtoF, and malformed unless all of it is a
+// number.
+fn jsonRealFrom(z: Bytes) -> value.Value | FuncError:
+  a = value.atoF(z)
+  if a.rc <= 0: return jsonMalformedError()
+  value.SqlReal(v: a.r)
+
+// The JSONB_TEXTJ and JSONB_TEXT5 case (3485-3527): the text with its
+// escapes undone, as UTF-8; a bad escape is dropped.
+fn jsonUnescape(b: Bytes, at: int, sz: int) -> Bytes:
+  mut out = Bytes.withCapacity(sz)
+  let k = 0
+  while k < sz:
+    c = jsonAt(b, at.add(k, saturate))
+    if c == 0x5c:
+      (size, v) = jsonUnescapeOneChar(b, at.add(k, saturate), sz.sub(k, saturate))
+      if v <= 0x7f:
+        jsonPush(mut out, v)
+      elif v <= 0x7ff:
+        jsonPush(mut out, v.shiftRight(6).bitOr(0xc0))
+        jsonPush(mut out, v.bitAnd(0x3f).bitOr(0x80))
+      elif v < 0x10000:
+        jsonPush(mut out, v.shiftRight(12).bitOr(0xe0))
+        jsonPush(mut out, v.shiftRight(6).bitAnd(0x3f).bitOr(0x80))
+        jsonPush(mut out, v.bitAnd(0x3f).bitOr(0x80))
+      elif v != jsonInvalidChar():
+        jsonPush(mut out, v.shiftRight(18).bitOr(0xf0))
+        jsonPush(mut out, v.shiftRight(12).bitAnd(0x3f).bitOr(0x80))
+        jsonPush(mut out, v.shiftRight(6).bitAnd(0x3f).bitOr(0x80))
+        jsonPush(mut out, v.bitAnd(0x3f).bitOr(0x80))
+      now k = k.add(size, saturate).sub(1, saturate)
+    else:
+      jsonPush(mut out, c)
+    now k = k.add(1, saturate)
+  out
+
+// --- The functions ---
+
+// jsonParseFuncArg (3829-3939) for a read-only use: the argument as
+// JSONB; null for NULL; "malformed JSON" for anything that is not JSON.
+fn jsonParseFuncArg(v: value.Value) -> Bytes | null | FuncError:
+  if value.isNull(v): return null
+  if v is value.SqlBlob and jsonArgIsJsonb(v.v): return v.v
+  z = textOf(v) ?: Bytes.withCapacity(0)
+  if z.length() == 0: return jsonMalformedError()
+  p = jsonConvertTextToBlob(z)
+  if not p.ok: return jsonMalformedError()
+  p.blob
+
+// jsonValidFunc (4870-4936). FLAGS: 1 RFC 8259 text; 2 JSON5 text; 4
+// JSONB at a glance (jsonArgIsJsonb); 8 JSONB checked through.
+fn jsonValid(args: List<value.Value>) -> value.Value | FuncError:
+  let flags = 1
+  if args.length() == 2:
+    f = value.intValue(args.get(1) ?: value.SqlNull())
+    if f < 1 or f > 15:
+      return FuncError(code: 1, message: "FLAGS parameter to json_valid() must be between 1 and 15")
+    now flags = f
+  a = args.get(0) ?: value.SqlNull()
+  if value.isNull(a): return value.SqlNull()
+  if a is value.SqlBlob and jsonArgIsJsonb(a.v):
+    if flags.bitAnd(4) != 0: return value.SqlInt(v: 1)
+    if flags.bitAnd(8) != 0:
+      return value.SqlInt(v: if jsonbValidityCheck(a.v, 0, a.v.length(), 1) == 0: 1 else: 0)
+    return value.SqlInt(v: 0)
+  if flags.bitAnd(3) == 0: return value.SqlInt(v: 0)
+  z = textOf(a) ?: Bytes.withCapacity(0)
+  if z.length() == 0: return value.SqlInt(v: 0)
+  p = jsonConvertTextToBlob(z)
+  if not p.ok: return value.SqlInt(v: 0)
+  if flags.bitAnd(2) != 0 or not p.has_nonstd: return value.SqlInt(v: 1)
+  value.SqlInt(v: 0)
+
+// jsonExtractFunc (4241-4349), as json_extract: one path gives the value
+// found, as jsonReturnFromBlob makes it, or NULL; several give a JSON
+// array of what each found, null where it found nothing.
+// An array or an object it gives carries JSON_SUBTYPE (4313-4342), as does
+// the array of several paths.
+fn jsonExtract(mut ctx: Context, args: List<value.Value>) -> value.Value | FuncError:
+  if args.length() < 2: return value.SqlNull()
+  b = jsonParseFuncArg(args.get(0) ?: value.SqlNull())
+  if b is null: return value.SqlNull()
+  if b is FuncError: return b
+  several = args.length() > 2
+  mut out = Bytes.withCapacity(0)
+  mut st = JsonOut(err: 0, depth: 0)
+  if several: jsonPush(mut out, 0x5b)
+  for a in args.slice(1, args.length()) ?: []:
+    path = textOf(a)
+    // A NULL path ends the call with what it has set: NULL, or the "too
+    // deep" error that jsonStringTooDeep set at once.
+    if path is null:
+      if st.err.bitAnd(jsonTooDeep()) != 0: return jsonNestedTooDeepError()
+      return value.SqlNull()
+    if jsonAt(path, 0) != 0x24: return jsonBadPathError(path, 0)
+    j = jsonLookupStep(b, 0, path, 1)
+    if j >= 0:
+      if not several:
+        if jsonAt(b, j).bitAnd(0x0f) >= jsonbArray(): now ctx.result_subtype = jsonSubtype()
+        return jsonReturnFromBlob(b, j)
+      jsonAppendSeparator(mut out)
+      jsonTranslateBlobToText(b, j, mut out, mut st)
+    elif j == jsonLookupNotFound():
+      if not several: return value.SqlNull()
+      jsonAppendSeparator(mut out)
+      now out.append("null".bytes())
+    else:
+      return jsonBadPathError(path, j)
+  jsonPush(mut out, 0x5d)
+  now ctx.result_subtype = jsonSubtype()
+  jsonStringResult(out, st)
+
+// --- json_each and json_tree ---
+
+// One row of json_each or json_tree: its rowid, and its ten columns in
+// the table's order (5293-5305): key, value, type, atom, id, parent,
+// fullkey, path, json, root.
+pub struct JsonEachRow:
+  rowid: int
+  columns: List<value.Value>
+
+// JsonParent (5245-5251): a container the scan is in.
+struct JsonParent:
+  i_head: int  // the container's row: its label in an object, else itself
+  i_value: int  // the container itself
+  i_end: int  // the first byte past it
+  n_path: int  // the path's length outside it
+  i_key: int  // in an array, the index of the current element
+
+// JsonEachCursor (5253-5269): the scan of one json_each or json_tree call.
+// The VM can drive it as SQLite drives the table: jsonEachFilter, then
+// jsonEachColumn and jsonEachRowid at each row until jsonEachEof, and
+// jsonEachNext between rows. An error then comes at the row and the
+// column where json.c raises it.
+pub struct JsonEachCursor:
+  b: Bytes  // the JSONB the scan walks
+  json: value.Value  // the json column: the JSONB blob, or the JSON text
+  recursive: bool  // json_tree
+  n_root: int  // the root path's length
+  mut rowid: int
+  mut i: int  // the current row's element, or its label in an object
+  mut end: int  // the scan ends when i gets here
+  mut e_type: int  // the type of the container of element i, or 0
+  mut parents: List<JsonParent>
+  mut path: Bytes  // the path to the container of element i
+
+// json_each (recursive false) or json_tree (true) as one list of rows:
+// jsonEachFilter, then each row's columns. root is null when the call has
+// no root argument (idxNum 1); else it is that argument, NULL included
+// (idxNum 3). The first error ends the call, so a JSONB blob that is
+// broken inside gives no rows here, where SQLite gives the rows before
+// the error, and no error at all for a column that is not read.
+pub fn jsonEachRows(
+  json: value.Value
+  root: null | value.Value
+  recursive: bool
+) -> List<JsonEachRow> | FuncError:
+  mut c = jsonEachFilter(json, root, recursive)!
+  mut rows: List<JsonEachRow> = []
+  while not jsonEachEof(c):
+    mut columns: List<value.Value> = []
+    let k = 0
+    while k < 10:
+      v = jsonEachColumn(mut c, k)!
+      now columns.push(v)
+      now k = k.add(1, saturate)
+    now rows.push(JsonEachRow(rowid: jsonEachRowid(c), columns: columns))
+    jsonEachNext(mut c)!
+  rows
+
+// jsonEachFilter (5704-5795): the scan, at its first row. root is as for
+// jsonEachRows. A NULL json, a NULL root or a root that finds nothing
+// gives a scan with no rows.
+pub fn jsonEachFilter(
+  json: value.Value
+  root: null | value.Value
+  recursive: bool
+) -> JsonEachCursor | FuncError:
+  let b = Bytes.withCapacity(0)
+  let json_col: value.Value = value.SqlNull()
+  if json is value.SqlBlob and jsonArgIsJsonb(json.v):
+    now b = json.v
+    now json_col = json
+  else:
+    z = jsonUntilNul(textOf(json) ?: return jsonEachEmpty(recursive))
+    p = jsonConvertTextToBlob(z)
+    if not p.ok: return jsonMalformedError()
+    now b = p.blob
+    now json_col = value.SqlText(v: z)
+  let path = "$".bytes()
+  let i = 0
+  let at = 0
+  let e_type = 0
+  if root is value.Value:
+    now path = jsonUntilNul(textOf(root) ?: return jsonEachEmpty(recursive))
+    if jsonAt(path, 0) != 0x24: return jsonBadPathError(path, 0)
+    if jsonAt(path, 1) != 0:
+      (found, label) = jsonLookupLabel(b, 0, path, 1)
+      if found < 0:
+        if found == jsonLookupNotFound(): return jsonEachEmpty(recursive)
+        return jsonBadPathError(path, 0)
+      now i = found
+      // The cursor stands on the label when the root is an object's
+      // member.
+      if label > 0:
+        now at = label
+        now e_type = jsonbObject()
+      else:
+        now at = found
+        now e_type = jsonbArray()
+  (n, sz) = jsonbPayloadSize(b, i)
+  end = i.add(n, saturate).add(sz, saturate)
+  mut c = JsonEachCursor(
+    b: b
+    json: json_col
+    recursive: recursive
+    n_root: path.length()
+    rowid: 0
+    i: at
+    end: end
+    e_type: e_type
+    parents: []
+    path: path
+  )
+  x = jsonAt(b, i).bitAnd(0x0f)
+  if x >= jsonbArray() and not recursive:
+    now c.i = i.add(n, saturate)
+    now c.e_type = x
+    now c.parents = [JsonParent(i_head: c.i, i_value: i, i_end: end, n_path: 0, i_key: 0)]
+  c
+
+// The scan with no rows: a NULL argument, or a root that finds nothing.
+fn jsonEachEmpty(recursive: bool) -> JsonEachCursor:
+  JsonEachCursor(
+    b: Bytes.withCapacity(0)
+    json: value.SqlNull()
+    recursive: recursive
+    n_root: 0
+    rowid: 0
+    i: 0
+    end: 0
+    e_type: 0
+    parents: []
+    path: Bytes.withCapacity(0)
+  )
+
+// What sqlite3_value_text gives a C caller that reads to the end mark: z
+// up to its first 0 byte.
+fn jsonUntilNul(z: Bytes) -> Bytes:
+  let k = 0
+  while k < z.length() and jsonAt(z, k) != 0:
+    now k = k.add(1, saturate)
+  if k == z.length(): return z
+  jsonSlice(z, 0, k)
+
+// jsonEachEof (5375-5378).
+pub fn jsonEachEof(c: JsonEachCursor) -> bool:
+  c.i >= c.end
+
+// jsonEachRowid (5627-5631).
+pub fn jsonEachRowid(c: JsonEachCursor) -> int:
+  c.rowid
+
+// aParent[nParent-1]: the container the current row is in, if any.
+fn jsonEachTop(c: JsonEachCursor) -> JsonParent | null:
+  if c.parents.length() == 0: return null
+  c.parents.get(c.parents.length() - 1)
+
+// jsonSkipLabel (5385-5395): the current row's element, past its label in
+// an object.
+fn jsonSkipLabel(c: JsonEachCursor) -> int:
+  if c.e_type != jsonbObject(): return c.i
+  (n, sz) = jsonbPayloadSize(c.b, c.i)
+  v = c.i.add(n, saturate).add(sz, saturate)
+  if v >= c.b.length(): return c.i
+  v
+
+// jsonAppendPathName (5400-5428): the current row's name, on the end of
+// the path: "[k]" in an array; in an object, "." and the label, which is
+// in double quotes unless it is a letter, then letters and digits. The
+// label goes in as the JSONB holds it, escapes and all, up to a 0 byte.
+fn jsonAppendPathName(mut c: JsonEachCursor):
+  mut p = c.path
+  if c.e_type == jsonbArray():
+    top = jsonEachTop(c)
+    key = if top is JsonParent: top.i_key else: 0
+    now p.append(("[" + key.text() + "]").bytes())
+  else:
+    (n, sz) = jsonbPayloadSize(c.b, c.i)
+    k = c.i.add(n, saturate)
+    z = jsonSlice(c.b, k, k.add(sz, saturate))
+    let quote = sz == 0 or not jsonIsAlpha(jsonAt(z, 0))
+    let j = 0
+    while not quote and j < sz:
+      if not jsonIsAlnum(jsonAt(z, j)): now quote = true
+      now j = j.add(1, saturate)
+    if quote:
+      now p.append(".\"".bytes())
+      now p.append(jsonUntilNul(z))
+      jsonPush(mut p, 0x22)
+    else:
+      jsonPush(mut p, 0x2e)
+      now p.append(z)
+  now c.path = p
+
+// jsonEachMalformedInput (5432-5438): the scan ends with "malformed JSON".
+fn jsonEachMalformed(mut c: JsonEachCursor) -> FuncError:
+  now c.i = 0
+  now c.end = 0
+  now c.e_type = 0
+  now c.parents = []
+  jsonMalformedError()
+
+// jsonEachNext (5440-5504): the scan, at its next row. json_tree goes into
+// each array and object, and comes out of each at its end; json_each steps
+// over the elements of its root.
+pub fn jsonEachNext(mut c: JsonEachCursor) -> null | FuncError:
+  i = jsonSkipLabel(c)
+  (n, sz) = jsonbPayloadSize(c.b, i)
+  if n == 0: return jsonEachMalformed(mut c)
+  if c.recursive:
+    x = jsonAt(c.b, i).bitAnd(0x0f)
+    let level_change = false
+    if x == jsonbObject() or x == jsonbArray():
+      now level_change = true
+      parent = JsonParent(
+        i_head: c.i
+        i_value: i
+        i_end: i.add(n, saturate).add(sz, saturate)
+        n_path: c.path.length()
+        i_key: -1
+      )
+      if c.e_type != 0 and c.parents.length() > 0: jsonAppendPathName(mut c)
+      mut ps = c.parents
+      now ps.push(parent)
+      now c.parents = ps
+      now c.i = i.add(n, saturate)
+    else:
+      now c.i = i.add(n, saturate).add(sz, saturate)
+    while true:
+      top = jsonEachTop(c)
+      if top is null: break
+      if c.i < top.i_end: break
+      mut ps = c.parents
+      now ps.pop()
+      now c.parents = ps
+      mut p = c.path
+      now p.truncate(top.n_path)
+      now c.path = p
+      now level_change = true
+    if level_change:
+      top = jsonEachTop(c)
+      now c.e_type = if top is JsonParent: jsonAt(c.b, top.i_value).bitAnd(0x0f) else: 0
+  else:
+    now c.i = i.add(n, saturate).add(sz, saturate)
+  if c.e_type == jsonbArray():
+    top = jsonEachTop(c)
+    if top is JsonParent:
+      mut ps = c.parents
+      now ps.pop()
+      now ps.push(
+        JsonParent(
+          i_head: top.i_head
+          i_value: top.i_value
+          i_end: top.i_end
+          n_path: top.n_path
+          i_key: top.i_key.add(1, saturate)
+        )
+      )
+      now c.parents = ps
+  now c.rowid = c.rowid.add(1, saturate)
+  null
+
+// jsonEachPathLength (5508-5528): how much of the path the path column
+// shows. That is all of it, but at json_tree's first row: there it is the
+// longest part of the root path, cut at a "." or "[", whose element has
+// the row's element (or its label) first in its payload; else "$". So a
+// root path's last step need not be what is cut off.
+fn jsonEachPathLength(c: JsonEachCursor) -> int:
+  let n = c.path.length()
+  if c.rowid != 0 or not c.recursive or n < 2: return n
+  while n > 1:
+    now n = n.sub(1, saturate)
+    ch = jsonAt(c.path, n)
+    if ch == 0x5b or ch == 0x2e:
+      x = jsonLookupStep(c.b, 0, jsonSlice(c.path, 0, n), 1)
+      if x >= 0:
+        (h, _) = jsonbPayloadSize(c.b, x)
+        if x.add(h, saturate) == c.i: break
+  n
+
+// jsonbType (142-146): the type column's text for each JSONB type.
+fn jsonbTypeName(x: int) -> str:
+  if x == jsonbNull(): return "null"
+  if x == jsonbTrue(): return "true"
+  if x == jsonbFalse(): return "false"
+  if x == jsonbInt() or x == jsonbInt5(): return "integer"
+  if x == jsonbFloat() or x == jsonbFloat5(): return "real"
+  if x >= jsonbText() and x <= jsonbTextRaw(): return "text"
+  if x == jsonbArray(): return "array"
+  if x == jsonbObject(): return "object"
+  ""
+
+// jsonEachColumn (5530-5625): column k of the current row, numbered as
+// JsonEachRow's columns are. It takes the cursor mut because the fullkey
+// column puts the row's name on the path, then takes it off again.
+pub fn jsonEachColumn(mut c: JsonEachCursor, k: int) -> value.Value | FuncError:
+  if k == 0: return jsonEachKey(c)
+  if k == 1: return jsonReturnFromBlob(c.b, jsonSkipLabel(c))
+  if k == 2:
+    return value.SqlText(v: jsonbTypeName(jsonAt(c.b, jsonSkipLabel(c)).bitAnd(0x0f)).bytes())
+  if k == 3:
+    i = jsonSkipLabel(c)
+    if jsonAt(c.b, i).bitAnd(0x0f) < jsonbArray(): return jsonReturnFromBlob(c.b, i)
+    return value.SqlNull()
+  if k == 4: return value.SqlInt(v: c.i)
+  if k == 5:
+    top = jsonEachTop(c)
+    if c.recursive and top is JsonParent: return value.SqlInt(v: top.i_head)
+    return value.SqlNull()
+  if k == 6:
+    base = c.path.length()
+    if c.parents.length() > 0: jsonAppendPathName(mut c)
+    full = c.path
+    mut p = c.path
+    now p.truncate(base)
+    now c.path = p
+    return value.SqlText(v: full)
+  if k == 7: return value.SqlText(v: jsonSlice(c.path, 0, jsonEachPathLength(c)))
+  if k == 8: return c.json
+  value.SqlText(v: jsonSlice(c.path, 0, c.n_root))
+
+// The subtype of column k (5567-5569): JSON_SUBTYPE for a value column
+// that is an array or object, which OP_VColumn keeps in its register.
+pub fn jsonEachSubtype(c: JsonEachCursor, k: int) -> int:
+  if k == 1 and jsonAt(c.b, jsonSkipLabel(c)).bitAnd(0x0f) >= jsonbArray(): return jsonSubtype()
+  0
+
+// The key column (5537-5563): in a container, the label or the index; at
+// a root that is no container, the root path's last step, as
+// jsonEachPathLength cuts it.
+fn jsonEachKey(c: JsonEachCursor) -> value.Value | FuncError:
+  top = jsonEachTop(c)
+  if top is JsonParent:
+    if c.e_type == jsonbObject(): return jsonReturnFromBlob(c.b, c.i)
+    return value.SqlInt(v: top.i_key)
+  if c.n_root == 1: return value.SqlNull()
+  j = jsonEachPathLength(c)
+  n = c.n_root.sub(j, saturate)
+  if n == 0: return value.SqlNull()
+  if jsonAt(c.path, j) == 0x5b:
+    return value.SqlInt(
+      v: value.atoi64(jsonSlice(c.path, j.add(1, saturate), j.add(n, saturate))).v
+    )
+  if jsonAt(c.path, j.add(1, saturate)) == 0x22:
+    return value.SqlText(
+      v: jsonSlice(c.path, j.add(2, saturate), j.add(n, saturate).sub(1, saturate))
+    )
+  value.SqlText(v: jsonSlice(c.path, j.add(1, saturate), j.add(n, saturate)))

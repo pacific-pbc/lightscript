@@ -1,0 +1,1696 @@
+// Block calls, inlined after the check.
+//
+// Each call of a block function becomes an `inlined` node, at the call's
+// own index, so the checker's facts about the call stay the region's: its
+// text is the callee's name, its value the region's number, its kid a
+// block that binds the callee's parameters to the call's arguments
+// (`decl` nodes, which `Typed.inline_args` counts, and which run in the
+// caller's view), then holds a copy of the callee's body, with the
+// callee's own names renamed apart from the caller's (`name$<region>`).
+// Its `more` is the callee's capabilities. Each call of the block
+// parameter in that body becomes an `inlined-block` node: its value is
+// the region, its names the block's parameters, its kids the call's
+// arguments, then a copy of the caller's block body, as the caller wrote
+// it. `Typed.block_params` holds the types of its parameters. The code
+// generators keep a region's `return`, `!` and capabilities to the
+// callee, and a block's `return`, `!`, `break` and `continue` to the code
+// that wrote it.
+//
+// Each copy is a new node at the end of the program's, with the
+// checker's facts about the node it copies; the callee's type parameters
+// in them become what the call gave, and a type the callee writes, as
+// `List<T>()`, names the parameter's copy, `T$<region>`
+// (`Typed.inline_types`). Regions are numbered within the declaration
+// whose code holds them, outer calls first: a region's number is the
+// declaration's `fn` node id times `regionsPerDeclaration()`, plus its
+// count from 1 there, so a statement changes only its own declaration's
+// counts (the later declarations of its module keep theirs, though their
+// `fn` ids, and so their numbers, move), and an edit in one module
+// renumbers none of another's while its slot keeps its size. Generator
+// fusion counts on from the declaration's block calls
+// (`fuseGenerators`).
+//
+// A block function that calls itself with a block, directly or through
+// another, is an error, since the copies would not end; so is a function
+// whose copies pass `inlineBudget`.
+
+// The most regions and blocks one
+// function's code may copy in.
+fn inlineBudget() -> int:
+  512
+
+// How many region numbers each declaration has (`Inliner.region_base`).
+// Its block calls and its fused loops each copy at most `inlineBudget()`
+// regions and blocks, so it holds both with room. The harm it guards:
+// a declaration that ran past it would take the next one's numbers, and
+// two regions one number. When hit, the block call is refused with a
+// message and the loop is left to its generator's `next`
+// (`Inliner.nextRegion`).
+fn regionsPerDeclaration() -> int in 1..65536:
+  4096
+
+// A call's block, for the copies of it that a region holds: the block
+// parameter's name in the callee, "" for none; the region; the block's
+// parameters and their types; a receiver block's list type, which its
+// copies build (`itemize`), or -1; and its body. `yields`: the site is a
+// `for` over a generator's call, whose body each `yield` in the
+// generator's copy runs (`fuse`), rather than a block's.
+struct BlockSite:
+  name: str
+  region: int
+  params: List<str>
+  types: List<Declared>
+  list: int
+  body: int
+  yields: bool
+
+fn noSite() -> BlockSite:
+  BlockSite(name: "", region: 0, params: [], types: [], list: -1, body: -1, yields: false)
+
+// The name a receiver block's copy
+// in `region` binds its receiver to.
+fn receiverName(region: int) -> str:
+  "$receiver" + region.text()
+
+// The name of the list a receiver
+// block's copy in `region` builds.
+fn itemsName(region: int) -> str:
+  "$items" + region.text()
+
+// How a copy renames: the callee's type arguments, its locals,
+// its type parameters, and the block that its block parameter's
+// calls copy. A block's copy keeps the caller's names.
+struct Renaming:
+  subst: Map<str, Declared>
+  names: Map<str, str>
+  types: Map<str, str>
+  site: BlockSite
+
+fn asWritten() -> Renaming:
+  Renaming(
+    subst: Map<str, Declared>()
+    names: Map<str, str>()
+    types: Map<str, str>()
+    site: noSite()
+  )
+
+// Whether a node of kind `k` names a local in its text.
+fn namesLocal(k: str) -> bool:
+  (
+    k == "name"
+    or k == "call"
+    or k == "mut-arg"
+    or k == "decl"
+    or k == "assign"
+    or k == "coalesce-assign"
+    or k == "index-assign"
+    or k == "for"
+    or k == "collection-for"
+    or k == "select-arm"
+  )
+
+// Whether the names of a node of kind `k` are names it binds.
+fn bindsLocals(k: str) -> bool:
+  (
+    k == "tuple-bind"
+    or k == "wait-bind"
+    or k == "for"
+    or k == "collection-for"
+    or k == "closure"
+    or k == "trailing-block"
+    or k == "walrus"
+  )
+
+// Whether node `id` is a call that ends in its block,
+// under explicit capabilities, `!` or a wait mark.
+fn isBlockCall(nodes: List<Node>, id: int) -> bool:
+  n = nodes.get(id) ?: return false
+  k = n.kind
+  if k == "capabilities" or k == "bubble" or k == "wait" or k == "await":
+    return isBlockCall(nodes, n.kids.get(0) ?: -1)
+  if k != "call" and k != "method": return false
+  last = nodes.get(n.kids.get(n.kids.length().sub(1, saturate)) ?: -1) ?: return false
+  last.kind == "trailing-block"
+
+// The block-call copying of one program.
+struct Inliner:
+  // Each block function, by name.
+  blocks: Map<str, int>
+  sigs: Map<str, Sig>
+  rest_lists: Map<int, int>
+  mut nodes: List<Node>
+  mut names: Map<int, List<str>>
+  mut more: Map<int, List<str>>
+  mut types: Map<int, int>
+  mut ranges: Map<int, RangeSet>
+  mut methods: Map<int, str>
+  // The sites that trap at run time (`Typed.overflow_traps`), which go
+  // with their nodes as `methods` do.
+  mut traps: Map<int, str>
+  mut case_types: Map<int, int>
+  mut optional: Map<int, int>
+  mut roots: Map<int, int>
+  mut place_receivers: Map<int, int>
+  // Each case literal's number in its holder (`Typed.case_values`).
+  mut case_values: Map<int, int>
+  mut calls: Map<int, CallInstance>
+  mut passes: Map<int, List<int>>
+  // Optional capabilities' facts (`Typed.capability_masks`,
+  // `Typed.capability_checks`), which go with their nodes as `passes` do.
+  mut masks: Map<int, List<int>>
+  mut checks: Map<int, List<int>>
+  mut sources: Map<int, List<int>>
+  mut closures: Map<int, ClosureInfo>
+  mut block_params: Map<int, List<Declared>>
+  mut waits: Map<int, bool>
+  // S1-13: each `task f(x)!` whose error its block's end returns
+  // (`Typed.await_bubbles`).
+  mut bubbles: Map<int, bool>
+  // F4b: each `as` that narrows in a generic body (`Typed.narrowing_ids`).
+  mut narrowings: Map<int, bool>
+  // Each `m::f` method call that calls the built-in `f`
+  // (`Typed.builtin_names`), which `builtinNamed` renames by the copy's id.
+  mut builtin_names: Map<int, str>
+  mut inline_types: Map<str, Declared>
+  mut inline_args: Map<int, int>
+  mut next_region: int
+  // One less than the first region number of the declaration being
+  // expanded: its `fn` node id times `regionsPerDeclaration()`.
+  mut region_base: int
+  // The module whose nodes this pass is appending, -2 before the first,
+  // and where its section began (`enterSection`); the sections closed so
+  // far, in order (`closeSection`), which the pass's program adds to its
+  // own (`Program.appended_sections`).
+  mut section_module: int
+  mut section_start: int
+  mut sections: List<AppendedSection>
+  // The block functions whose copies enclose the code being expanded,
+  // outermost first, and that list outside each region: a block's code is
+  // its writer's.
+  mut chain: List<str>
+  mut chains: Map<int, List<str>>
+  // The regions and blocks copied into `function` so far, and the blocks
+  // copied by the callee copy being made.
+  mut copies: int
+  mut blocks_copied: int
+  mut function: str
+  // What lsc2 does not copy yet, or "".
+  mut refused: str
+  // `fuseGenerators`: each generator a `for` may run in place, by name,
+  // and each call written with labels, which keeps its call.
+  gens: Map<str, int>
+  labeled: Map<int, bool>
+
+  // The pass goes on to code in `module`'s slot: the module before's
+  // section ends, padded to its size (`appendedSection`), and `module`'s
+  // begins, so each module's appended nodes take ids of their own past
+  // the slots.
+  fn enterSection(mut self, module: int):
+    if module == self.section_module: return
+    now self.closeSection()
+    now self.section_module = module
+    now self.section_start = self.nodes.length()
+
+  // The open section ends, padded with `noNode()` to its size, and is
+  // noted in `sections` unless it is empty.
+  fn closeSection(mut self):
+    if self.section_module == -2: return
+    end = self.section_start.add(
+      appendedSection(self.nodes.length().sub(self.section_start, saturate))
+      saturate
+    )
+    mut nodes = self.nodes
+    now self.nodes = []
+    while nodes.length() < end:
+      now nodes.push(noNode())
+    now self.nodes = nodes
+    if end > self.section_start:
+      now self.sections.push(
+        AppendedSection(start: self.section_start, end: end, module: self.section_module)
+      )
+    now self.section_module = -2
+
+  // The declaration `decl` starts: its regions count from its base.
+  fn startDeclaration(mut self, decl: int):
+    now self.region_base = decl.mul(regionsPerDeclaration(), saturate)
+    now self.next_region = self.region_base
+
+  // The next region number of the declaration being expanded, or null
+  // where it has used all of its (`regionsPerDeclaration`).
+  fn nextRegion(mut self) -> int | null:
+    if self.next_region.sub(self.region_base, saturate).add(1, saturate) >= regionsPerDeclaration():
+      return null
+    now self.next_region = self.next_region.add(1, saturate)
+    self.next_region
+
+  // Where `nodes` is still the check's own list (unswitch.lsc, on a program
+  // with no accessors), the first push copies it whole: about 180 ms of
+  // a large program's edit build. Avoiding that needs an overlay over the check's
+  // nodes, since the check's `typed` is read during and after unswitch.
+  fn push(mut self, n: Node) -> int:
+    at = self.nodes.length()
+    mut nodes = self.nodes
+    now self.nodes = []
+    now nodes.push(n)
+    now self.nodes = nodes
+    at
+
+  fn put(mut self, at: int, n: Node):
+    mut nodes = self.nodes
+    now self.nodes = []
+    if at >= 0 and at < nodes.length(): now nodes[at] = n
+    now self.nodes = nodes
+
+  fn setNames(mut self, at: int, list: List<str>):
+    mut names = self.names
+    now self.names = Map<int, List<str>>()
+    now names[at] = list
+    now self.names = names
+
+  fn setMore(mut self, at: int, list: List<str>):
+    mut more = self.more
+    now self.more = Map<int, List<str>>()
+    now more[at] = list
+    now self.more = more
+
+  fn setBlockParams(mut self, at: int, list: List<Declared>):
+    mut params = self.block_params
+    now self.block_params = Map<int, List<Declared>>()
+    now params[at] = list
+    now self.block_params = params
+
+  fn setArgs(mut self, at: int, bound: int):
+    mut args = self.inline_args
+    now self.inline_args = Map<int, int>()
+    now args[at] = bound
+    now self.inline_args = args
+
+  // The facts of node `old` for its copy `at`, with the
+  // callee's type arguments and names. A copied closure
+  // literal's type keeps its literal's id, as does every
+  // value that holds it, in the copy or outside it, as a
+  // block call's result: the code generators key a
+  // closure's waits by that id, which all copies share.
+  fn fresh(mut self, mut env: Env, old: int, at: int, r: Renaming):
+    subst = r.subst
+    if ty := self.types.get(old):
+      t = now env.substitute(ty, subst)
+      mut types = self.types
+      now self.types = Map<int, int>()
+      now types[at] = t
+      now self.types = types
+    if range := self.ranges.get(old):
+      mut ranges = self.ranges
+      now self.ranges = Map<int, RangeSet>()
+      now ranges[at] = range
+      now self.ranges = ranges
+    if method := self.methods.get(old):
+      mut methods = self.methods
+      now self.methods = Map<int, str>()
+      now methods[at] = method
+      now self.methods = methods
+    if trap := self.traps.get(old):
+      mut traps = self.traps
+      now self.traps = Map<int, str>()
+      now traps[at] = trap
+      now self.traps = traps
+    if ty := self.case_types.get(old):
+      t = now env.substitute(ty, subst)
+      mut cases = self.case_types
+      now self.case_types = Map<int, int>()
+      now cases[at] = t
+      now self.case_types = cases
+    if ty := self.optional.get(old):
+      t = now env.substitute(ty, subst)
+      mut optional = self.optional
+      now self.optional = Map<int, int>()
+      now optional[at] = t
+      now self.optional = optional
+    if ty := self.roots.get(old):
+      t = now env.substitute(ty, subst)
+      mut roots = self.roots
+      now self.roots = Map<int, int>()
+      now roots[at] = t
+      now self.roots = roots
+    if ty := self.place_receivers.get(old):
+      t = now env.substitute(ty, subst)
+      mut places = self.place_receivers
+      now self.place_receivers = Map<int, int>()
+      now places[at] = t
+      now self.place_receivers = places
+    // A case literal's number (`.read`): the node target reads it by the
+    // copy's id (cases.lsc, `caseLiterals`).
+    if index := self.case_values.get(old):
+      mut values = self.case_values
+      now self.case_values = Map<int, int>()
+      now values[at] = index
+      now self.case_values = values
+    if call := self.calls.get(old):
+      mut args: List<Declared> = []
+      for arg in call.args:
+        now args.push(now env.substituteDeclared(arg, subst))
+      mut calls = self.calls
+      now self.calls = Map<int, CallInstance>()
+      now calls[at] = CallInstance(name: call.name, args: args)
+      now self.calls = calls
+    if passes := self.passes.get(old):
+      mut all = self.passes
+      now self.passes = Map<int, List<int>>()
+      now all[at] = passes
+      now self.passes = all
+    if masks := self.masks.get(old):
+      mut all = self.masks
+      now self.masks = Map<int, List<int>>()
+      now all[at] = masks
+      now self.masks = all
+    if checks := self.checks.get(old):
+      mut all = self.checks
+      now self.checks = Map<int, List<int>>()
+      now all[at] = checks
+      now self.checks = all
+    if sources := self.sources.get(old):
+      mut all = self.sources
+      now self.sources = Map<int, List<int>>()
+      now all[at] = sources
+      now self.sources = all
+    if info := self.closures.get(old):
+      mut params: List<str> = []
+      for p in info.params:
+        now params.push(r.names.get(p) ?: p)
+      mut param_types: List<Declared> = []
+      for p in info.param_types:
+        now param_types.push(now env.substituteDeclared(p, subst))
+      mut captures: List<Capture> = []
+      for c in info.captures:
+        declared = now env.substituteDeclared(c.declared, subst)
+        now captures.push(Capture(name: r.names.get(c.name) ?: c.name, declared: declared))
+      result = now env.substituteDeclared(info.result, subst)
+      made = ClosureInfo(
+        params: params
+        param_types: param_types
+        result: result
+        captures: captures
+        waits: info.waits
+      )
+      mut closures = self.closures
+      now self.closures = Map<int, ClosureInfo>()
+      now closures[at] = made
+      now self.closures = closures
+    if params := self.block_params.get(old):
+      mut made: List<Declared> = []
+      for p in params:
+        now made.push(now env.substituteDeclared(p, subst))
+      now self.setBlockParams(at, made)
+    if self.waits.has(old):
+      mut waits = self.waits
+      now self.waits = Map<int, bool>()
+      now waits[at] = true
+      now self.waits = waits
+    if self.bubbles.has(old):
+      mut bubbles = self.bubbles
+      now self.bubbles = Map<int, bool>()
+      now bubbles[at] = true
+      now self.bubbles = bubbles
+    if self.narrowings.has(old):
+      mut narrowings = self.narrowings
+      now self.narrowings = Map<int, bool>()
+      now narrowings[at] = true
+      now self.narrowings = narrowings
+    if short := self.builtin_names.get(old):
+      mut names = self.builtin_names
+      now self.builtin_names = Map<int, str>()
+      now names[at] = short
+      now self.builtin_names = names
+    if bound := self.inline_args.get(old): now self.setArgs(at, bound)
+    if self.rest_lists.has(old):
+      now self.refused = "a call with rest arguments in a block function's body"
+
+  // A copy of node `id` and the nodes under it,
+  // renamed by `r`: a call of the block
+  // parameter becomes an `inlined-block` node.
+  fn copy(mut self, mut env: Env, id: int, r: Renaming) -> int:
+    n = self.nodes.get(id) ?: return id
+    site = r.site
+    if site.name != "" and n.kind == "call" and n.text == site.name:
+      mut kids: List<int> = []
+      for k in n.kids:
+        now kids.push(now self.copy(mut env, k, r))
+      now self.blocks_copied = self.blocks_copied.add(1, saturate)
+      let body = now self.copy(mut env, site.body, asWritten())
+      if site.list >= 0: now body = now self.itemize(body, site.region, site.list)
+      now kids.push(body)
+      at = now self.push(
+        Node(
+          kind: "inlined-block"
+          line: n.line
+          col: n.col
+          text: ""
+          value: site.region
+          data: noBytes()
+          kids: kids
+        )
+      )
+      now self.fresh(mut env, id, at, r)
+      now self.setNames(at, site.params)
+      now self.setBlockParams(at, site.types)
+      return at
+    // A fused generator's `yield x` runs the `for`'s body with the loop's
+    // name bound to `x` (`fuse`): an `inlined-block` as a block call's is.
+    if site.yields and n.kind == "yield":
+      value = now self.copy(mut env, n.kids.get(0) ?: -1, r)
+      now self.blocks_copied = self.blocks_copied.add(1, saturate)
+      body = now self.copy(mut env, site.body, asWritten())
+      at = now self.push(
+        Node(
+          kind: "inlined-block"
+          line: n.line
+          col: n.col
+          text: ""
+          value: site.region
+          data: noBytes()
+          kids: [value, body]
+        )
+      )
+      now self.fresh(mut env, id, at, r)
+      now self.setNames(at, site.params)
+      now self.setBlockParams(at, site.types)
+      return at
+    // A closure's `yield` is its own: its copy keeps the names but no site.
+    let inner = r
+    if site.yields and n.kind == "closure": now inner = Renaming(...r, site: noSite())
+    mut kids: List<int> = []
+    for k in n.kids:
+      now kids.push(now self.copy(mut env, k, inner))
+    let text = n.text
+    // A call the check gave a function (`calls`) names that function,
+    // though the callee binds a local of the same name elsewhere; any
+    // other call is a local closure's.
+    resolved = n.kind == "call" and self.calls.has(id)
+    if namesLocal(n.kind) and not resolved:
+      if renamed := r.names.get(n.text): now text = renamed
+    elif n.kind == "type":
+      if renamed := r.types.get(n.text): now text = renamed
+    at = now self.push(Node(...n, text: text, kids: kids))
+    if list := self.names.get(id):
+      if bindsLocals(n.kind):
+        mut renamed: List<str> = []
+        for name in list:
+          now renamed.push(r.names.get(name) ?: name)
+        now self.setNames(at, renamed)
+      else:
+        now self.setNames(at, list)
+    if list := self.more.get(id): now self.setMore(at, list)
+    now self.fresh(mut env, id, at, r)
+    at
+
+  // A node the copy adds, of type
+  // `ty`, or of none for -1.
+  fn made(mut self, kind: str, at: Node, text: str, value: int, kids: List<int>, ty: int) -> int:
+    id = now self.push(
+      Node(
+        kind: kind
+        line: at.line
+        col: at.col
+        text: text
+        value: value
+        data: noBytes()
+        kids: kids
+      )
+    )
+    if ty >= 0:
+      mut types = self.types
+      now self.types = Map<int, int>()
+      now types[id] = ty
+      now self.types = types
+    id
+
+  // A receiver block's copy in `region`, the block node `body`,
+  // as code that builds its list of type `list` (the
+  // trailing-blocks doc, section 4, item 5): `mut $items<r> = []`
+  // first, then its lines, with each `.` item
+  // `now $items<r>.push(x)`, where `x` calls `$receiver<r>`, the
+  // block's receiver, and the list last, as the block's value.
+  fn itemize(mut self, body: int, region: int, list: int) -> int:
+    b = self.nodes.get(body) ?: return body
+    items = itemsName(region)
+    empty = now self.made("list", b, "", 0, [], list)
+    decl = now self.made("decl", b, items, 2, [-1, empty], -1)
+    mut stmts = [decl]
+    pushed = now self.pushItems(b.kids, receiverName(region), items, list)
+    for s in pushed:
+      now stmts.push(s)
+    now stmts.push(now self.made("name", b, items, 0, [], list))
+    now self.put(body, Node(...b, kids: stmts))
+    body
+
+  // Statements `stmts` with each `.` item of their block
+  // pushed onto `items`: the items of the block's own
+  // lines, and of its `if`, pipe-case and `for` statements'
+  // arms, which the check let reach its receiver.
+  fn pushItems(mut self, stmts: List<int>, receiver: str, items: str, list: int) -> List<int>:
+    mut out: List<int> = []
+    for s in stmts:
+      n = self.nodes.get(s) ?: continue
+      if isItem(self.nodes, s):
+        root = chainRoot(self.nodes, s)
+        r = self.nodes.get(root) ?: noNode()
+        now self.put(root, Node(...r, kind: "name", text: receiver))
+        target = now self.made("name", n, items, 0, [], list)
+        push = now self.made("method", n, "push", 0, [target, s], tyUnit())
+        mut methods = self.methods
+        now self.methods = Map<int, str>()
+        now methods[push] = "Push"
+        now self.methods = methods
+        now out.push(now self.made("now", n, "", 0, [push], tyUnit()))
+        continue
+      if n.kind == "if":
+        now self.itemsIn(n.kids.get(1) ?: -1, receiver, items, list)
+        now self.itemsIn(n.kids.get(2) ?: -1, receiver, items, list)
+      elif n.kind == "pipe-if":
+        let k = 0
+        for case in n.kids:
+          now k = k.add(1, saturate)
+          if k == 1 and n.value == 1: continue
+          c = self.nodes.get(case) ?: continue
+          now self.itemsIn(
+            c.kids.get(c.kids.length().sub(1, saturate)) ?: -1
+            receiver
+            items
+            list
+          )
+      elif n.kind == "for":
+        now self.itemsIn(n.kids.get(1) ?: -1, receiver, items, list)
+      now out.push(s)
+    out
+
+  // `pushItems` on the statements of node `id`: a block's, or an `elif`'s
+  // `if` on its own.
+  fn itemsIn(mut self, id: int, receiver: str, items: str, list: int):
+    n = self.nodes.get(id) ?: return
+    if n.kind == "block":
+      pushed = now self.pushItems(n.kids, receiver, items, list)
+      now self.put(id, Node(...n, kids: pushed))
+    elif n.kind == "if" or n.kind == "pipe-if" or n.kind == "for":
+      now self.pushItems([id], receiver, items, list)
+
+  // The chain of block functions from `function` to `callee`, for an
+  // error, as `main` → `twice` → `twice`.
+  fn chainText(self, callee: str) -> str:
+    mut parts = [f'`${self.function}`']
+    for name in self.chain:
+      now parts.push(f'`${name}`')
+    now parts.push(f'`${callee}`')
+    joinTexts(parts, " → ")
+
+  // `n` more regions or blocks copied into `function`, at `call`.
+  fn count(mut self, call: Node, callee: str, n: int) -> null | Diagnostic:
+    now self.copies = self.copies.add(n, saturate)
+    if self.copies > inlineBudget():
+      return withHelp(
+        diagnostic(
+          call.line
+          call.col
+          f'the block calls in `${self.function}` copy in more than ${inlineBudget()} blocks and block functions'
+        )
+        f'each block call copies its block function and its block in place; this one is in ${self.chainText(callee)}: call a plain function from the block, or make a block function that calls its block once'
+      )
+    null
+
+  // The block call `id` as its callee's
+  // body and its block, in place.
+  fn inline(mut self, mut env: Env, id: int) -> null | Diagnostic:
+    call = self.nodes.get(id) ?: return null
+    instance = self.calls.get(id) ?: return aside("a block call the checker did not resolve")
+    name = instance.name
+    fid = (
+      self.blocks.get(name)
+      ?: return aside(f'a block call of `${name}`, which is no block function')
+    )
+    if self.chain.contains(name):
+      return withHelp(
+        diagnostic(
+          call.line
+          call.col
+          f'`${name}` calls itself with a block, through ${self.chainText(name)}: its copies would not end'
+        )
+        "a block function is copied into each call: use a loop, or a plain recursive function that the block calls"
+      )
+    counted = now self.count(call, name, 1)
+    counted!
+    got = now self.nextRegion()
+    region = (
+      got
+      ?: return diagnostic(
+        call.line
+        call.col
+        f'`${self.function}` holds more than ${regionsPerDeclaration()} block calls and fused loops, which lsc2 numbers within it'
+      )
+    )
+    suffix = "$" + region.text()
+    sig = self.sigs.get(name) ?: return aside(f'the block function `${name}` with no signature')
+    mut subst = Map<str, Declared>()
+    mut type_names = Map<str, str>()
+    let i = 0
+    for p in sig.type_params:
+      arg = instance.args.get(i) ?: break
+      now i = i.add(1, saturate)
+      now subst[p] = arg
+      copied_name = p + suffix
+      mut inline_types = self.inline_types
+      now self.inline_types = Map<str, Declared>()
+      now inline_types[copied_name] = arg
+      now self.inline_types = inline_types
+      now type_names[p] = copied_name
+    f = self.nodes.get(fid) ?: return aside(f'the block function `${name}` with no node')
+    mut params: List<int> = []
+    let body = -1
+    for k in f.kids:
+      kid = self.nodes.get(k) ?: continue
+      if kid.kind == "param": now params.push(k)
+      if kid.kind == "block": now body = k
+    count = params.length()
+    block_param = self.nodes.get(params.get(count.sub(1, saturate)) ?: -1) ?: noNode()
+    ordinary = params.slice(0, count.sub(1, saturate)) ?: []
+    mut locals: List<str> = []
+    binderNames(self.nodes, self.names, body, mut locals)
+    for p in ordinary:
+      now locals.push((self.nodes.get(p) ?: noNode()).text)
+    mut renames = Map<str, str>()
+    for local in locals:
+      now renames[local] = local + suffix
+    // The receiver and the arguments, then the block.
+    given = call.kids.slice(0, call.kids.length().sub(1, saturate)) ?: []
+    block_id = call.kids.get(call.kids.length().sub(1, saturate)) ?: -1
+    block_node = self.nodes.get(block_id) ?: noNode()
+    // A receiver block's receiver is its first parameter, which no name in
+    // its lines can reach but its `.` items (`itemize`); the check recorded
+    // the block's list type as its own.
+    block_ty = (sig.params.get(sig.params.length().sub(1, saturate)) ?: env.plain(tyNever())).ty
+    let list = -1
+    if hasReceiver(env, block_ty): now list = self.types.get(block_id) ?: -1
+    let block_names = self.names.get(block_id) ?: []
+    if list >= 0:
+      mut with_receiver = [receiverName(region)]
+      for p in block_names:
+        now with_receiver.push(p)
+      now block_names = with_receiver
+    site = BlockSite(
+      name: block_param.text
+      region: region
+      params: block_names
+      types: self.block_params.get(block_id) ?: []
+      list: list
+      body: block_node.kids.get(0) ?: -1
+      yields: false
+    )
+    r = Renaming(subst: subst, names: renames, types: type_names, site: site)
+    mut stmts: List<int> = []
+    let j = 0
+    for p in ordinary:
+      value = given.get(j) ?: break
+      now j = j.add(1, saturate)
+      pn = self.nodes.get(p) ?: noNode()
+      v = self.nodes.get(value) ?: noNode()
+      ty = now self.copy(mut env, pn.kids.get(0) ?: -1, r)
+      decl = now self.push(
+        Node(
+          kind: "decl"
+          line: v.line
+          col: v.col
+          text: renames.get(pn.text) ?: pn.text
+          value: 0
+          data: noBytes()
+          kids: [ty, value]
+        )
+      )
+      now stmts.push(decl)
+    now self.setArgs(id, stmts.length())
+    now self.blocks_copied = 0
+    copied = now self.copy(mut env, body, r)
+    budgeted = now self.count(call, name, self.blocks_copied)
+    budgeted!
+    copied_body = self.nodes.get(copied) ?: noNode()
+    for k in copied_body.kids:
+      now stmts.push(k)
+    now self.put(copied, Node(...copied_body, kids: stmts))
+    now self.put(
+      id
+      Node(
+        kind: "inlined"
+        line: call.line
+        col: call.col
+        text: name
+        value: region
+        data: noBytes()
+        kids: [copied]
+      )
+    )
+    now self.setMore(id, self.more.get(fid) ?: [])
+    null
+
+  // The statement `xs.each(): x =>` at `id`, which calls the
+  // built-in `each` (its method "Each", typer_loops.lsc), as the loop
+  // it is, in place: `for x in xs:`, with the block's lines as its
+  // body; a Map's `m.each(): (k, v) =>` is `for k, v in m:`.
+  fn eachLoop(mut self, id: int):
+    call = self.nodes.get(id) ?: return
+    given = call.kids.get(call.kids.length().sub(1, saturate)) ?: -1
+    block = self.nodes.get(given) ?: return
+    params = self.names.get(given) ?: []
+    now self.setNames(id, params.slice(1, params.length()) ?: [])
+    now self.put(
+      id
+      Node(
+        ...call
+        kind: "for"
+        text: params.get(0) ?: "_"
+        value: 0
+        kids: [call.kids.get(0) ?: -1, block.kids.get(0) ?: -1]
+      )
+    )
+    // The block no longer holds its lines, which are the loop's body now,
+    // so no pass takes them for an unlowered block's
+    // (lower_regions.lsc, `regionNode` and `blockBodies`).
+    now self.put(given, Node(...block, kids: []))
+    mut methods = self.methods
+    now self.methods = Map<int, str>()
+    now methods.remove(id)
+    now self.methods = methods
+
+  // the statement `n.times(): ...` at `id`, which calls the built-in
+  // `times` (its method "Times", typer_ranges.lsc), as the loop it is,
+  // in place: a `for` whose iterable is the count `n` and whose body is
+  // the block's lines, marked "RangeTimes", which each back end writes
+  // as the counting loop (lower_ranges.lsc; js_gen.lsc, `rangeFor`). It
+  // binds no name.
+  fn timesLoop(mut self, id: int):
+    call = self.nodes.get(id) ?: return
+    given = call.kids.get(call.kids.length().sub(1, saturate)) ?: -1
+    block = self.nodes.get(given) ?: return
+    now self.setNames(id, [])
+    now self.put(
+      id
+      Node(
+        ...call
+        kind: "for"
+        text: "_"
+        value: 0
+        kids: [call.kids.get(0) ?: -1, block.kids.get(0) ?: -1]
+      )
+    )
+    now self.put(given, Node(...block, kids: []))
+    mut methods = self.methods
+    now self.methods = Map<int, str>()
+    now methods[id] = "RangeTimes"
+    now self.methods = methods
+
+  // Node `given` with each block call under it inlined,
+  // and each `.each` statement written as its loop
+  // (`eachLoop`): the node that takes its place, which
+  // is the call itself for a block call under a wait
+  // mark, since the callee's copy keeps its own waits.
+  fn walk(mut self, mut env: Env, given: int) -> int | Diagnostic:
+    let id = given
+    first = self.nodes.get(id) ?: return id
+    if (
+      (first.kind == "wait" or first.kind == "await")
+      and isBlockCall(self.nodes, first.kids.get(0) ?: -1)
+    ):
+      now id = first.kids.get(0) ?: -1
+    if first.kind == "method" and (self.methods.get(id) ?: "") == "Each": now self.eachLoop(id)
+    if first.kind == "method" and (self.methods.get(id) ?: "") == "Times": now self.timesLoop(id)
+    n = self.nodes.get(id) ?: return id
+    if (n.kind == "call" or n.kind == "method") and isBlockCall(self.nodes, id):
+      inlined = now self.inline(mut env, id)
+      inlined!
+    node = self.nodes.get(id) ?: return id
+    if node.kind == "inlined":
+      mut chains = self.chains
+      now self.chains = Map<int, List<str>>()
+      now chains[node.value] = self.chain
+      now self.chains = chains
+      mut chain = self.chain
+      now self.chain = []
+      now chain.push(node.text)
+      now self.chain = chain
+      walked = now self.walkKids(mut env, id, 0, node.kids.length())
+      mut back = self.chain
+      now self.chain = []
+      now back.pop()
+      now self.chain = back
+      walked!
+      return id
+    if node.kind == "inlined-block":
+      last = node.kids.length().sub(1, saturate)
+      values = now self.walkKids(mut env, id, 0, last)
+      values!
+      inner = self.chain
+      now self.chain = self.chains.get(node.value) ?: []
+      walked = now self.walkKids(mut env, id, last, node.kids.length())
+      now self.chain = inner
+      walked!
+      return id
+    kids = now self.walkKids(mut env, id, 0, node.kids.length())
+    kids!
+    id
+
+  // `walk` on kids `from` to `to` of node `id`.
+  fn walkKids(mut self, mut env: Env, id: int, from: int, to: int) -> null | Diagnostic:
+    n = self.nodes.get(id) ?: return null
+    mut kids = n.kids
+    let changed = false
+    let i = from
+    while i < to:
+      k = kids.get(i) ?: break
+      walked = (now self.walk(mut env, k))!
+      if walked != k and i >= 0 and i < kids.length():
+        now kids[i] = walked
+        now changed = true
+      now i = i.add(1, saturate)
+    if changed:
+      current = self.nodes.get(id) ?: return null
+      now self.put(id, Node(...current, kids: kids))
+    null
+
+  // `walk` on the body of function `fid`, named `name`.
+  fn function(mut self, mut env: Env, fid: int, name: str) -> null | Diagnostic:
+    now self.function = name
+    now self.copies = 0
+    now self.chain = []
+    now self.startDeclaration(fid)
+    f = self.nodes.get(fid) ?: return null
+    for k in f.kids:
+      kid = self.nodes.get(k) ?: continue
+      if kid.kind == "block":
+        walked = now self.walk(mut env, k)
+        walked!
+    null
+
+  // The `for` loop `id` over a direct call of a generator, `for x in
+  // g(a)`, as a region of `g`'s body in place, as a block call's is
+  // (`inline`), each of whose `yield v`s runs a copy of the loop's body
+  // with `x` bound to `v` (`copy`): true when it did, and false, with
+  // nothing changed, for a loop it leaves to `next` (`fuseGenerators`).
+  fn fuse(mut self, mut env: Env, id: int) -> bool:
+    // The tests that don't depend on the walk's state, which
+    // `fuseGenerators` makes of every loop before its walk
+    // (`fuseMayAny`); then those that do.
+    found = fuseCandidate(
+      FuseTables(
+        nodes: self.nodes
+        labeled: self.labeled
+        rest_lists: self.rest_lists
+        sources: self.sources
+        calls: self.calls
+        gens: self.gens
+        sigs: self.sigs
+        types: self.types
+      )
+      env
+      id
+    )
+    candidate = found ?: return false
+    loop = candidate.loop
+    call_id = candidate.call_id
+    body_id = candidate.body_id
+    call = candidate.call
+    instance = candidate.instance
+    name = instance.name
+    fid = candidate.fid
+    sig = candidate.sig
+    seq = candidate.seq
+    params = candidate.params
+    body = candidate.body
+    yields = candidate.yields
+    if (self.names.get(id) ?: []).length() > 0: return false
+    if self.chain.contains(name): return false
+    item = (env.parts(seq).get(0) ?: return false).ty
+    copies = self.copies.add(1, saturate).add(yields, saturate)
+    if copies > inlineBudget(): return false
+    got = now self.nextRegion()
+    region = got ?: return false
+    now self.copies = copies
+    suffix = "$" + region.text()
+    mut subst = Map<str, Declared>()
+    mut type_names = Map<str, str>()
+    let i = 0
+    for p in sig.type_params:
+      arg = instance.args.get(i) ?: break
+      now i = i.add(1, saturate)
+      now subst[p] = arg
+      copied_name = p + suffix
+      mut inline_types = self.inline_types
+      now self.inline_types = Map<str, Declared>()
+      now inline_types[copied_name] = arg
+      now self.inline_types = inline_types
+      now type_names[p] = copied_name
+    mut locals: List<str> = []
+    binderNames(self.nodes, self.names, body, mut locals)
+    for p in params:
+      now locals.push((self.nodes.get(p) ?: noNode()).text)
+    mut renames = Map<str, str>()
+    for local in locals:
+      now renames[local] = local + suffix
+    site = BlockSite(
+      name: ""
+      region: region
+      params: [loop.text]
+      types: [env.plain(item)]
+      list: -1
+      body: body_id
+      yields: true
+    )
+    r = Renaming(subst: subst, names: renames, types: type_names, site: site)
+    // The parameters, bound to the call's arguments in the caller's view,
+    // then the generator's body.
+    mut stmts: List<int> = []
+    let j = 0
+    for p in params:
+      value = call.kids.get(j) ?: break
+      now j = j.add(1, saturate)
+      pn = self.nodes.get(p) ?: noNode()
+      v = self.nodes.get(value) ?: noNode()
+      ty = now self.copy(mut env, pn.kids.get(0) ?: -1, r)
+      decl = now self.push(
+        Node(
+          kind: "decl"
+          line: v.line
+          col: v.col
+          text: renames.get(pn.text) ?: pn.text
+          value: 0
+          data: noBytes()
+          kids: [ty, value]
+        )
+      )
+      now stmts.push(decl)
+    now self.setArgs(id, stmts.length())
+    copied = now self.copy(mut env, body, r)
+    copied_body = self.nodes.get(copied) ?: noNode()
+    for k in copied_body.kids:
+      now stmts.push(k)
+    now self.put(copied, Node(...copied_body, kids: stmts))
+    now self.put(
+      id
+      Node(
+        kind: "inlined"
+        line: loop.line
+        col: loop.col
+        text: name
+        value: region
+        data: fusedMark()
+        kids: [copied]
+      )
+    )
+    now self.setMore(id, self.more.get(fid) ?: [])
+    // The region passes what the call passed; the call, which no node
+    // holds now, passes nothing (lower_io.lsc, `unpassedCapability`).
+    // The loop's own body, which no node holds now either, since each
+    // `yield` runs a copy of it, passes nothing too: its calls' copies
+    // pass what they pass.
+    mut passes = self.passes
+    now self.passes = Map<int, List<int>>()
+    if given := passes.get(call_id):
+      now passes[id] = given
+      now passes.remove(call_id)
+    mut masks = self.masks
+    now self.masks = Map<int, List<int>>()
+    if given := masks.get(call_id):
+      now masks[id] = given
+      now masks.remove(call_id)
+    mut checks = self.checks
+    now self.checks = Map<int, List<int>>()
+    mut unheld: List<int> = []
+    subtreeIds(self.nodes, body_id, mut unheld)
+    mut sources = self.sources
+    now self.sources = Map<int, List<int>>()
+    for at in unheld:
+      now passes.remove(at)
+      now masks.remove(at)
+      now checks.remove(at)
+      now sources.remove(at)
+    now self.sources = sources
+    now self.passes = passes
+    now self.masks = masks
+    now self.checks = checks
+    true
+
+  // `fuse` on each `for` under node `id`, outside closures and the regions
+  // the check made, and again in what a fused loop copied. A fused loop's
+  // body is its writer's code, so the generators around it are those
+  // outside its region (`chains`), as a block's are in `walk`: a loop over
+  // `g` in the body of a loop over `g` fuses too, while one in `g`'s own
+  // body does not.
+  fn fuseWalk(mut self, mut env: Env, id: int):
+    n = self.nodes.get(id) ?: return
+    if n.kind == "closure" or (n.kind == "inlined" and not isFused(n)): return
+    if n.kind == "inlined-block" and self.chains.has(n.value):
+      last = n.kids.length().sub(1, saturate)
+      let i = 0
+      for k in n.kids:
+        if i == last:
+          inner = self.chain
+          now self.chain = self.chains.get(n.value) ?: []
+          now self.fuseWalk(mut env, k)
+          now self.chain = inner
+        else:
+          now self.fuseWalk(mut env, k)
+        now i = i.add(1, saturate)
+      return
+    let fused_here = false
+    if n.kind == "for": now fused_here = now self.fuse(mut env, id)
+    if fused_here:
+      fused = self.nodes.get(id) ?: return
+      mut chains = self.chains
+      now self.chains = Map<int, List<str>>()
+      now chains[fused.value] = self.chain
+      now self.chains = chains
+      mut chain = self.chain
+      now self.chain = []
+      now chain.push(fused.text)
+      now self.chain = chain
+      for k in fused.kids:
+        now self.fuseWalk(mut env, k)
+      mut back = self.chain
+      now self.chain = []
+      now back.pop()
+      now self.chain = back
+      return
+    for k in n.kids:
+      now self.fuseWalk(mut env, k)
+
+// The most `yield`s a fused generator may hold: each copies the loop's body.
+fn fuseYields() -> int:
+  4
+
+// The mark on an `inlined` node that `fuse` made of a `for` loop.
+fn fusedMark() -> Bytes:
+  "for".bytes()
+
+fn isFused(n: Node) -> bool:
+  n.kind == "inlined" and n.data.length() > 0
+
+// The `yield`s under node `id`, but a closure's, which are its own.
+fn yieldCount(nodes: List<Node>, id: int) -> int:
+  n = nodes.get(id) ?: return 0
+  if n.kind == "closure": return 0
+  let count = if n.kind == "yield": 1 else: 0
+  for kid in n.kids:
+    now count = count.add(yieldCount(nodes, kid), saturate)
+  count
+
+// Whether a generator's body, node `id`, may run in a fused loop: it
+// passes no error on with `!`, which ends a sequence with the error as
+// its last item; it waits for nothing, starts no tasks and holds no
+// `select`, `cpu` or `asm` block; and it holds no region the check made.
+fn fusesBody(nodes: List<Node>, id: int) -> bool:
+  n = nodes.get(id) ?: return true
+  refused = [
+    "bubble"
+    "then-bubble"
+    "then"
+    "wait"
+    "await"
+    "wait-bind"
+    "select"
+    "tasks"
+    "cpu"
+    "asm"
+    "inlined"
+    "inlined-block"
+    "trailing-block"
+  ]
+  if refused.contains(n.kind): return false
+  for kid in n.kids:
+    if not fusesBody(nodes, kid): return false
+  true
+
+// Whether the body of a `for` loop, node `id`, whose name is `name`, may
+// run where a fused generator yields: it yields nothing of its own, and
+// changes nothing of its loop's binding (lower_moves.lsc, `changesFieldOf`).
+fn fusesLoopBody(nodes: List<Node>, id: int, name: str) -> bool:
+  n = nodes.get(id) ?: return true
+  if n.kind == "yield": return false
+  writes = ["assign", "coalesce-assign", "index-assign", "mut-arg"]
+  if writes.contains(n.kind) and n.text == name: return false
+  if n.kind == "now" and callsOn(nodes, id, name): return false
+  for kid in n.kids:
+    if not fusesLoopBody(nodes, kid, name): return false
+  true
+
+// Whether the method call that `now` node `id` marks has a receiver that is
+// binding `name` or a field path from it (lower_moves.lsc,
+// `callsOnFieldOf`, which takes only field paths).
+fn callsOn(nodes: List<Node>, id: int, name: str) -> bool:
+  let call = (nodes.get(id) ?: noNode()).kids.get(0) ?: -1
+  if (nodes.get(call) ?: noNode()).kind == "bubble":
+    now call = (nodes.get(call) ?: noNode()).kids.get(0) ?: -1
+  if (nodes.get(call) ?: noNode()).kind == "capabilities":
+    now call = (nodes.get(call) ?: noNode()).kids.get(0) ?: -1
+  method = nodes.get(call) ?: return false
+  if method.kind != "method": return false
+  let at = method.kids.get(0) ?: -1
+  while (nodes.get(at) ?: noNode()).kind == "field":
+    now at = (nodes.get(at) ?: noNode()).kids.get(0) ?: -1
+  root = nodes.get(at) ?: return false
+  root.kind == "name" and root.text == name
+
+// Node `id` and every node under it, into `out`.
+fn subtreeIds(nodes: List<Node>, id: int, mut out: List<int>):
+  n = nodes.get(id) ?: return
+  now out.push(id)
+  for kid in n.kids:
+    subtreeIds(nodes, kid, mut out)
+
+// The `block` kid of function node `fid`, or -1.
+fn functionBody(nodes: List<Node>, fid: int) -> int:
+  f = nodes.get(fid) ?: return -1
+  for k in f.kids:
+    if (nodes.get(k) ?: noNode()).kind == "block": return k
+  -1
+
+// Each name the nodes under `id` bind, but `_`.
+fn binderNames(nodes: List<Node>, names: Map<int, List<str>>, id: int, mut out: List<str>):
+  n = nodes.get(id) ?: return
+  k = n.kind
+  let bound: List<str> = []
+  if k == "decl":
+    now bound = [n.text]
+  elif k == "select-arm" and n.text != "":
+    now bound = [n.text]
+  elif k == "for" or k == "collection-for":
+    mut both = [n.text]
+    for second in names.get(id) ?: []:
+      now both.push(second)
+    now bound = both
+  elif (
+    k == "tuple-bind"
+    or k == "wait-bind"
+    or k == "closure"
+    or k == "walrus"
+    or k == "trailing-block"
+  ):
+    now bound = names.get(id) ?: []
+  for name in bound:
+    if name != "_" and not out.contains(name): now out.push(name)
+  for kid in n.kids:
+    binderNames(nodes, names, kid, mut out)
+
+// The functions `inlineBlocks` must walk: each that holds a block call (a
+// call or method that ends in its `trailing-block`, `isBlockCall`) or a
+// method the checker resolved as `.each` or `n.times()` (`methods`,
+// "Each" or "Times"). It reads the syntax, not the checker's calls, so a
+// block call the checker did not resolve is still walked, and refused as
+// before. A function that holds none has no node the walk would change:
+// its walk only reset the per-function counters that the next walked
+// function resets again, and appended nothing, so its section stayed
+// empty and unrecorded (`closeSection`).
+//
+// A node's function is the first of its module's functions at or after
+// it, as the parser makes a function's `fn` node after its body
+// (parser.lsc, `functionDecl`), and that function's kids must reach it
+// (`nodeReaches`). Where either fails, every function of that module is
+// walked (`all`), so a layout this does not foresee costs time, never a
+// missed block call.
+struct InlineWalk:
+  functions: Map<int, bool>
+  all: Map<int, bool>
+
+fn inlineWalk(program: Program, methods: Map<int, str>) -> InlineWalk:
+  mut marks: List<int> = []
+  let id = 0
+  for n in program.nodes:
+    if n.kind == "trailing-block": now marks.push(id)
+    now id = id.add(1, saturate)
+  for at, m in methods:
+    if m == "Each" or m == "Times": now marks.push(at)
+  mut functions = Map<int, bool>()
+  mut all = Map<int, bool>()
+  if marks.length() == 0: return InlineWalk(functions: functions, all: all)
+  // Each function as one int, its module's place above its id
+  // (`inlineWalkKey`), sorted once: the first at or after a mark's key is
+  // the first function of the mark's module at or after it, where that
+  // module has one; otherwise it is a later module's, which the module
+  // test below refuses. A list a
+  // module, taken from a map, grown and put back, was copied on each push,
+  // 21,272 times on a large tool's check (Nov 26).
+  mut keys: List<int> = []
+  for fid in program.functions:
+    now keys.push(inlineWalkKey(slotModuleOf(program, fid), fid))
+  sorted_keys = keys.sorted()
+  for mark in marks:
+    module = slotModuleOf(program, mark)
+    if all.has(module): continue
+    want = inlineWalkKey(module, mark)
+    let low = 0
+    let high = sorted_keys.length()
+    while low < high:
+      middle = low.add(high.sub(low, saturate) / 2, saturate)
+      if (sorted_keys.get(middle) ?: 0) < want:
+        now low = middle.add(1, saturate)
+      else:
+        now high = middle
+    // The first key at or after `want`, where it is the same module's.
+    found = sorted_keys.get(low) ?: -1
+    base = inlineWalkKey(module, 0)
+    let owner = -1
+    if found >= want and found.sub(base, saturate) < inlineWalkUnit():
+      now owner = found.sub(base, saturate)
+    if owner >= 0 and nodeReaches(program.nodes, owner, mark):
+      now functions[owner] = true
+    else:
+      now all[module] = true
+  InlineWalk(functions: functions, all: all)
+
+// The span of node ids `inlineWalkKey` keeps a module's functions in.
+fn inlineWalkUnit() -> int:
+  8589934592
+
+// Function or node `id` of module `module` (-1 for none) as one int that
+// sorts by module, then by id (`inlineWalk`).
+fn inlineWalkKey(module: int, id: int) -> int:
+  module.add(1, saturate).mul(inlineWalkUnit(), saturate).add(id, saturate)
+
+// Whether node `to` is below node `from`.
+fn nodeReaches(nodes: List<Node>, from: int, to: int) -> bool:
+  mut stack = [from]
+  while stack.length() > 0:
+    popped = now stack.pop()
+    id = popped ?: break
+    if id == to: return true
+    n = nodes.get(id) ?: continue
+    for k in n.kids:
+      now stack.push(k)
+  false
+
+// `typed` with each block call inlined, and the block
+// functions, which are never built on their own, left out of
+// its program, `env.program`; `typed` itself when it has none.
+fn inlineBlocks(typed: Typed) -> Typed | Diagnostic:
+  // Each accessor is the closure the typer made of it
+  // (cases.lsc, `accessorProgram`): a copy renames its
+  // parameter as a closure's and copies its body's facts.
+  let program = accessorClosures(typed.env.program, typed)
+  mut blocks = Map<str, int>()
+  for fid in program.functions:
+    if blockParamNode(program, fid) >= 0:
+      now blocks[(program.nodes.get(fid) ?: noNode()).text] = fid
+  // A `.each` statement or `n.times():` is a loop to
+  // write as `for` (`eachLoop`, `timesLoop`).
+  eaches = [for _, m in typed.methods: if m == "Each" or m == "Times": true]
+  if blocks.length() == 0 and eaches.length() == 0: return typed
+  // Only the functions that hold a block call or a `.each` or `n.times()`
+  // statement are walked (`inlineWalk`). Any other has nothing the walk
+  // changes, and walking them all was most of the pass: on a large program
+  // (Nov 2026) 780 ms over 25,000 functions, to copy 4,608 nodes into 20 of them.
+  walk = inlineWalk(program, typed.methods)
+  // What the loops below read of the program's own nodes, as they stood
+  // before the walk changed any: each function's name, and each service
+  // and its members.
+  names_before = [for fid in program.functions: (program.nodes.get(fid) ?: noNode()).text]
+  mut services_before = Map<int, Node>()
+  for sid in program.services:
+    s = program.nodes.get(sid) ?: continue
+    now services_before[sid] = s
+    for k in s.kids:
+      if m := program.nodes.get(k): now services_before[k] = m
+  mut env = typed.env
+  mut x = Inliner(
+    blocks: blocks
+    sigs: typed.sigs
+    rest_lists: typed.rest_lists
+    nodes: program.nodes
+    names: program.names
+    more: program.more
+    types: typed.types
+    ranges: typed.ranges
+    methods: typed.methods
+    traps: typed.overflow_traps
+    case_types: typed.case_types
+    optional: typed.optional_results
+    roots: typed.assignment_roots
+    place_receivers: typed.place_receivers
+    case_values: typed.case_values
+    calls: typed.calls
+    passes: typed.capability_passes
+    masks: typed.capability_masks
+    checks: typed.capability_checks
+    sources: typed.capability_sources
+    closures: typed.closures
+    block_params: typed.block_params
+    waits: typed.wait_handles
+    bubbles: typed.await_bubbles
+    narrowings: typed.narrowing_ids
+    builtin_names: typed.builtin_names
+    inline_types: Map<str, Declared>()
+    inline_args: Map<int, int>()
+    next_region: 0
+    region_base: 0
+    section_module: -2
+    section_start: 0
+    sections: []
+    chain: []
+    chains: Map<int, List<str>>()
+    copies: 0
+    blocks_copied: 0
+    function: ""
+    refused: ""
+    gens: Map<str, int>()
+    labeled: Map<int, bool>()
+  )
+  // Where `accessorClosures` wrote a new list, the nodes are the walk's
+  // alone from here (`x.nodes`), so its first write does not copy them
+  // (with no accessor, `typed` still shares them): with `program` still
+  // holding them, it copied
+  // every node of the program, 1.96 M on a large tool's check (Nov 26).
+  now program = Program(...program, nodes: [])
+  mut functions: List<int> = []
+  let fi = 0
+  for fid in program.functions:
+    name = names_before.get(fi) ?: ""
+    now fi = fi.add(1, saturate)
+    if blocks.has(name): continue
+    now functions.push(fid)
+    module = slotModuleOf(program, fid)
+    if not walk.functions.has(fid) and not walk.all.has(module): continue
+    now x.enterSection(module)
+    walked = now x.function(mut env, fid, name)
+    walked!
+  now x.closeSection()
+  for sid in program.services:
+    s = services_before.get(sid) ?: continue
+    for k in s.kids:
+      m = services_before.get(k) ?: continue
+      if m.kind == "fn":
+        now x.enterSection(slotModuleOf(program, k))
+        walked = now x.function(mut env, k, m.text)
+        walked!
+  now x.closeSection()
+  for sid in program.services:
+    s = services_before.get(sid) ?: continue
+    for k in s.kids:
+      m = services_before.get(k) ?: continue
+      if m.kind == "fn": continue
+      now x.function = s.text
+      now x.copies = 0
+      now x.chain = []
+      now x.startDeclaration(k)
+      now x.enterSection(slotModuleOf(program, k))
+      walked = now x.walk(mut env, k)
+      walked!
+  now x.closeSection()
+  if x.refused != "": return aside(x.refused)
+  mut funcs: List<Func> = []
+  for func in program.funcs:
+    if not blocks.has(func.name): now funcs.push(func)
+  expanded = Program(
+    ...program
+    nodes: x.nodes
+    appended_sections: program.appended_sections.concat(x.sections)
+    names: x.names
+    more: x.more
+    functions: functions
+    funcs: funcs
+  )
+  Typed(
+    ...typed
+    env: Env(...env, program: expanded)
+    types: x.types
+    ranges: x.ranges
+    methods: x.methods
+    overflow_traps: x.traps
+    case_types: x.case_types
+    optional_results: x.optional
+    assignment_roots: x.roots
+    place_receivers: x.place_receivers
+    case_values: x.case_values
+    calls: x.calls
+    capability_passes: x.passes
+    capability_masks: x.masks
+    capability_checks: x.checks
+    capability_sources: x.sources
+    closures: x.closures
+    block_params: x.block_params
+    wait_handles: x.waits
+    await_bubbles: x.bubbles
+    narrowing_ids: x.narrowings
+    builtin_names: x.builtin_names
+    inline_types: x.inline_types
+    inline_args: x.inline_args
+  )
+
+// Measured Nov 13 2026: `typed` with each `for` loop over a direct
+// call of a generator, in a function that is no generator, run in place as
+// a region of the generator's body (`Inliner.fuse`), for the native target
+// (lower_regions.lsc, `fusedFrame`). Without it each item cost a call of
+// the sequence's `next` through its address, which saved and loaded the
+// generator's frame: bench/efficiency/m25-generator.lsc took 3.6 times
+// Rust's time. The node target keeps the sequence. A loop it leaves is
+// unchanged: one in a closure, over a value, over a generator that passes
+// errors on or waits, or one whose body changes its binding.
+fn fuseGenerators(typed: Typed) -> Typed:
+  // Each accessor as its closure, as `inlineBlocks` starts: where that
+  // returned `typed` as it was, for a program with no block call, the
+  // program still holds them as written, and `nativeProgram`'s
+  // `withRegions` lines the two programs up with them as closures.
+  // `accessorProgram` leaves a closure as it is.
+  program = accessorClosures(typed.env.program, typed)
+  gens = fuseGens(program, typed)
+  if gens.length() == 0: return typed
+  // Each declaration's fused regions count on from its block calls'
+  // (`inlineBlocks`): the largest region number each base holds.
+  per = regionsPerDeclaration()
+  mut last = Map<int, int>()
+  for n in program.nodes:
+    if n.kind == "inlined":
+      base = (n.value.sub(1, saturate) / per).mul(per, saturate)
+      before = last.get(base) ?: 0
+      if n.value > before: now last[base] = n.value
+  labeled = fuseLabels(program)
+  // With no loop `Inliner.fuse` could fuse, the walk below makes no node
+  // and returns `typed`: on a large program it walked every function for
+  // about 170-190 ms to fuse nothing. `fuseMayAny` costs one pass over
+  // the nodes.
+  if not fuseMayAny(program, typed, gens, labeled):
+    return typed
+  mut env = typed.env
+  mut x = Inliner(
+    blocks: Map<str, int>()
+    sigs: typed.sigs
+    rest_lists: typed.rest_lists
+    nodes: program.nodes
+    names: program.names
+    more: program.more
+    types: typed.types
+    ranges: typed.ranges
+    methods: typed.methods
+    traps: typed.overflow_traps
+    case_types: typed.case_types
+    optional: typed.optional_results
+    roots: typed.assignment_roots
+    place_receivers: typed.place_receivers
+    case_values: typed.case_values
+    calls: typed.calls
+    passes: typed.capability_passes
+    masks: typed.capability_masks
+    checks: typed.capability_checks
+    sources: typed.capability_sources
+    closures: typed.closures
+    block_params: typed.block_params
+    waits: typed.wait_handles
+    bubbles: typed.await_bubbles
+    narrowings: typed.narrowing_ids
+    builtin_names: typed.builtin_names
+    inline_types: typed.inline_types
+    inline_args: typed.inline_args
+    next_region: 0
+    region_base: 0
+    section_module: -2
+    section_start: 0
+    sections: []
+    chain: []
+    chains: Map<int, List<str>>()
+    copies: 0
+    blocks_copied: 0
+    function: ""
+    refused: ""
+    gens: gens
+    labeled: labeled
+  )
+  for fid in program.functions:
+    name = (program.nodes.get(fid) ?: noNode()).text
+    if gens.has(name): continue
+    now x.function = name
+    now x.copies = 0
+    now x.chain = []
+    now x.startDeclaration(fid)
+    now x.next_region = last.get(x.region_base) ?: x.region_base
+    now x.enterSection(slotModuleOf(program, fid))
+    now x.fuseWalk(mut env, functionBody(program.nodes, fid))
+  now x.closeSection()
+  // A fused loop copies the generator's body, so a run that fused none
+  // made no node.
+  if x.nodes.length() == program.nodes.length() or x.refused != "":
+    return typed
+  fused = Program(
+    ...program
+    nodes: x.nodes
+    appended_sections: program.appended_sections.concat(x.sections)
+    names: x.names
+    more: x.more
+  )
+  Typed(
+    ...typed
+    env: Env(...env, program: fused)
+    types: x.types
+    ranges: x.ranges
+    methods: x.methods
+    overflow_traps: x.traps
+    case_types: x.case_types
+    optional_results: x.optional
+    assignment_roots: x.roots
+    place_receivers: x.place_receivers
+    case_values: x.case_values
+    calls: x.calls
+    capability_passes: x.passes
+    capability_masks: x.masks
+    capability_checks: x.checks
+    capability_sources: x.sources
+    closures: x.closures
+    block_params: x.block_params
+    wait_handles: x.waits
+    await_bubbles: x.bubbles
+    narrowing_ids: x.narrowings
+    builtin_names: x.builtin_names
+    inline_types: x.inline_types
+    inline_args: x.inline_args
+  )
+
+// The generators of `program` that `fuseGenerators` fuses calls of, by
+// name: the functions, not a struct's or a service's methods (which a
+// plain call never names), that return a `Seq` and hold a `yield`.
+fn fuseGens(program: Program, typed: Typed) -> Map<str, int>:
+  mut methods = Map<int, bool>()
+  for n in program.nodes:
+    if n.kind == "struct" or n.kind == "service":
+      for k in n.kids:
+        now methods[k] = true
+  mut gens = Map<str, int>()
+  for fid in program.functions:
+    if methods.has(fid): continue
+    f = program.nodes.get(fid) ?: continue
+    sig = typed.sigs.get(f.text) ?: continue
+    if typed.env.info(sig.ret.ty).kind != "Seq": continue
+    if yieldCount(program.nodes, functionBody(program.nodes, fid)) > 0: now gens[f.text] = fid
+  gens
+
+// The calls `program` labels, which `fuse` leaves as they are.
+fn fuseLabels(program: Program) -> Map<int, bool>:
+  mut labeled = Map<int, bool>()
+  for call, _ in program.call_labels:
+    now labeled[call] = true
+  labeled
+
+// The tables `fuseCandidate` reads: the Inliner's, or, before its walk,
+// `typed`'s and the program's, which it starts from.
+struct FuseTables:
+  nodes: List<Node>
+  labeled: Map<int, bool>
+  rest_lists: Map<int, int>
+  sources: Map<int, List<int>>
+  calls: Map<int, CallInstance>
+  gens: Map<str, int>
+  sigs: Map<str, Sig>
+  types: Map<int, int>
+
+// A loop `fuse` may fuse, and what its tests found.
+struct FuseCandidate:
+  loop: Node
+  call_id: int
+  body_id: int
+  call: Node
+  instance: CallInstance
+  fid: int
+  sig: Sig
+  seq: int
+  params: List<int>
+  body: int
+  yields: int
+
+// Node `id` as a loop `fuse` may fuse, by every test it makes that
+// doesn't depend on its walk's state (the loop's names, the chain the
+// walk is in, the item type, its copy budget, its regions); null where
+// one fails. `fuse` and `fuseMayAny` both make them here, so they can't
+// drift apart.
+fn fuseCandidate(t: FuseTables, env: Env, id: int) -> FuseCandidate | null:
+  loop = t.nodes.get(id) ?: return null
+  if loop.kind != "for": return null
+  call_id = loop.kids.get(0) ?: return null
+  body_id = loop.kids.get(1) ?: return null
+  call = t.nodes.get(call_id) ?: return null
+  if call.kind != "call" or t.labeled.has(call_id): return null
+  if t.rest_lists.has(call_id) or t.sources.has(call_id): return null
+  instance = t.calls.get(call_id) ?: return null
+  fid = t.gens.get(instance.name) ?: return null
+  sig = t.sigs.get(instance.name) ?: return null
+  if sig.rest or sig.mutables.contains(true): return null
+  seq = t.types.get(call_id) ?: return null
+  if env.info(seq).kind != "Seq": return null
+  f = t.nodes.get(fid) ?: return null
+  mut params: List<int> = []
+  let body = -1
+  for k in f.kids:
+    kid = t.nodes.get(k) ?: continue
+    if kid.kind == "param": now params.push(k)
+    if kid.kind == "block": now body = k
+  if body < 0 or call.kids.length() != params.length(): return null
+  yields = yieldCount(t.nodes, body)
+  if yields == 0 or yields > fuseYields(): return null
+  if not fusesBody(t.nodes, body) or not fusesLoopBody(t.nodes, body_id, loop.text): return null
+  FuseCandidate(
+    loop: loop
+    call_id: call_id
+    body_id: body_id
+    call: call
+    instance: instance
+    fid: fid
+    sig: sig
+    seq: seq
+    params: params
+    body: body
+    yields: yields
+  )
+
+// Whether some `for` loop of `program` is a `fuseCandidate`, read from
+// `typed`'s tables, which the walk's Inliner starts from. The tests it
+// leaves to `fuse` only turn more loops down, and the walk changes the
+// program only by fusing a loop, so where this is false the walk fuses
+// nothing. It looks at every `for` node, more than the walk visits.
+fn fuseMayAny(program: Program, typed: Typed, gens: Map<str, int>, labeled: Map<int, bool>) -> bool:
+  t = FuseTables(
+    nodes: program.nodes
+    labeled: labeled
+    rest_lists: typed.rest_lists
+    sources: typed.capability_sources
+    calls: typed.calls
+    gens: gens
+    sigs: typed.sigs
+    types: typed.types
+  )
+  let id = 0
+  for n in program.nodes:
+    if n.kind == "for" and fuseCandidate(t, typed.env, id) is FuseCandidate: return true
+    now id = id.add(1, saturate)
+  false
+
+// Whether `typed`'s program holds a block call's region, an `.each`
+// statement written as its loop, whose block `eachLoop` empties, or a
+// `while` loop unswitched (unswitch.lsc), which the native target takes
+// from it (lower_regions.lsc, `nativeProgram`).
+fn holdsRegions(typed: Typed) -> bool:
+  for n in typed.env.program.nodes:
+    if n.kind == "inlined": return true
+    if n.kind == "trailing-block" and n.kids.length() == 0: return true
+    // A `while` loop unswitched (unswitch.lsc).
+    if isUnswitched(n):
+      return true
+  false

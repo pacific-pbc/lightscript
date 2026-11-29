@@ -1,0 +1,5 @@
+# diag-families
+
+`lsc run tools/diag-families -- [--days 7] <host>.jsonl...` counts the compile errors in lsc's diagnostics logs (`~/.local/state/lightscript/diagnostics.jsonl` and its `.1` on each host, copied as `<host>.jsonl` and `<host>.1.jsonl`) by family and by day in ET: errors, and programs. It is the number of the Nov 21 2026 toe-stub fixes, and the families are in main.lsc (`families`).
+
+`--since-release lsc-<8 hex>` counts only records from that release's builds and later, ordered by `sequence` in `release-hashes/releases/lsc-*.json` (or `--releases <dir>`), and prints one line counting the rest by why: older build, dev build, unreleased build, and no build field (records from before lsc logged its `build`). A yanked release's record in `yanked-releases/` beside the releases folder (`<x>/releases` or `releases`, a trailing slash or not) orders its builds too; a missing yanked folder means none yanked, and any other error reading it stops the run. Update the checkout first: a build released after its `release-hashes` were pulled counts as an unreleased build, and the left-out line says so. `--releases` without `--since-release` is a usage error.

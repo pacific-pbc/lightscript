@@ -1,0 +1,819 @@
+// lsc2: `compile` and `executable`, one source's native build.
+// The split tool moved these items here from main.lsc, unchanged;
+// main.lsc's head lists the modules.
+
+import arm64
+import codegen
+import elf
+import macho
+import x86_64
+
+// The executable for `source`, or the first error in it. `units` are the
+// runtime units whose files were read, `overrides` the read-overrides
+// list beside the file, as `--check` reads it, `schedule` whether the
+// tasks unit's scheduler runs `main` even where the program starts no
+// task (`linkWithUnits`), `macos_camera` whether a build for
+// `arm64-macos` took `--unstable-macos-camera` (refusals.lsc,
+// `cameraRefusal`), `budgets` the build's `--memory` and `--stack`
+// (heap.lsc, `Budgets`), `regalloc` whether the register allocator runs
+// (`--regalloc`, `executable`), `hidden` the hidden modules it links,
+// each with lsc's own text of its file where lsc2 has it
+// (`checkWithHidden`), `prod` whether it is a prod build, which refuses
+// `print`, `stamps` its `--stamp`s, `grants` the
+// `--grant`s the command took, all `main` gets
+// (launch_grants.lsc), `inline` whether small leaf functions are
+// inlined (`--inline`), and `t` the timer of `--timings`, whose `parse`
+// phase is running (timings.lsc). The checker's warnings go to
+// `warnings`, at their places in `files` (driver.lsc, `warningLines`),
+// for `lsc2 build` to print once the build passes; an error trace names
+// them as `trace_files` does, from the program's folder, or from its root
+// for a file beside it (modules.lsc, `rootedPlaces`). `cache` is the unit
+// cache, which keeps the runtime units' ops between builds
+// (units_cache.lsc); the key of the entry the build used goes in
+// `cache.used`.
+fn compile[args, clock, env, fs.read, fs.write, log, task](
+  source: str
+  units: List<Unit>
+  target: str
+  macos_camera: bool
+  overrides: OverrideList
+  schedule: bool
+  budgets: Budgets
+  regalloc: bool
+  hidden: List<HiddenText>
+  files: List<str>
+  starts: List<int>
+  trace_files: List<str>
+  prod: bool
+  stamps: List<(str, str)>
+  grants: List<LaunchGrant>
+  inline: bool
+  program_key: str
+  t: Timer
+  mut warnings: List<str>
+  mut cache: UnitCache
+) -> (
+  Bytes
+  | Diagnostic
+  | codegen.CodegenError
+  | x86_64.LabelError
+  | arm64.LabelError
+  | elf.ElfError
+  | macho.MachoError
+):
+  tokens = lex(source)!
+  parsed = parse(tokens)!
+  program = Program(
+    ...parsed
+    prod: prod
+    stamps: stamps
+    files: files
+    file_starts: starts
+    trap_files: trapFilesIf(files, files, testTrapsAllowed("build", prod))
+    prod_test_files: prodTestFilesIf(files, files, testTrapsAllowed("build", prod))
+    launch_grants: grants
+    bare: target == bareTarget()
+  )
+  checking_started <= lap(t, "parse")
+  // N7's checker (typer.lsc) finds `lsc`'s first error where it checks
+  // every construct before it; elsewhere it stands aside. A program that
+  // names `ed25519`, or calls `proc.output`, is checked, and lowered, with
+  // the hidden module linked in (`checkWithHidden`).
+  checking <= checkWithHiddenFor(
+    program
+    hidden
+    overrides
+    files
+    starts
+    startsFor(startTasksMode(), checkCacheMode())
+  )
+  typed = checking.typed
+  // A one-file program is checked here, never by the check cache
+  // (check_cache.lsc, `checkLinkedKept`), so under `LSC_CHECK_CACHE=verify`
+  // its line comes from here: every program a sweep builds says it.
+  if checkCacheMode() == "verify":
+    await unitsCacheLog(
+      cache
+      checkModuleLineText(checking.program, "; the check cache keys nothing here")
+    )
+  generic_started <= lap(checking_started, "typecheck")
+  // A build for Linux or arm64 macOS is always scheduled
+  // (`schedulesEveryProgram`), so it never takes N5's path, which has no
+  // scheduler: there `main` would run on the operating system's stack,
+  // which a deep recursion overruns by SIGSEGV, and `--stack` would not
+  // reach it.
+  scheduled = schedule or schedulesEveryProgram(target)
+  if typed is Diagnostic:
+    // N5's path has no scheduler, so a scheduled build stops here. Nor
+    // has it `proc.output`'s hidden module, so a program that calls it
+    // stops at the checker's aside, not at N5's first refusal, nor the
+    // linker's order of labeled arguments (labels.lsc, `writesLabels`),
+    // nor a test build's `main` (test_blocks.lsc). Nor does its checker
+    // know prod, so a prod build (`lsc2 build`, or lsc2's own form,
+    // without `--dev` or `--tests`) stands aside here rather than build
+    // what lsc refuses. Nor does it refuse
+    // `arch` or `[irq]` (`archRefusal`), which lsc refuses after its
+    // checker passes. Nor does it know `--grant`: its `main`
+    // would hold each capability whole (launch_grants.lsc). Nor does it
+    // name its functions, so `--symbols` would get no symbol table
+    // (`n5Traps`), and the aside says so.
+    if (
+      not isAside(typed)
+      or scheduled
+      or callsProcOutput(program)
+      or prod
+      or writesLabels(program)
+      or isTestBuild(program)
+      or archRefusal(program) is Diagnostic
+      or program.launch_grants.length() > 0
+    ):
+      return typed
+    if budgets.symbols: return Diagnostic(...typed, message: n5NoSymbols(typed.message))
+    // N5 compiles no runtime-only form, so lsc's error for one is the
+    // refusal (runtime_check.lsc).
+    sweepRuntimeForms(program)!
+    // Where it stands aside, N5's subset and checker go on.
+    subset(program, tokens)!
+    checked = check(program, null)!
+    lowering <= lap(generic_started, "typecheck")
+    lowered <= lower(program, checked, null, target, noUnits(), budgets)!
+    guarded = n5Traps(lowered, budgets.traps, target)!
+    return await executable(
+      codegen.Code(...guarded, frame_region: budgets.frame_region, func_align: budgets.func_align)
+      target
+      regalloc
+      lap(lowering, "lower").await
+      budgets.lower_jobs
+      ""
+      budgets.traps.plant
+    )
+  // No target has a camera backend (`cameraRefusal`), a build for
+  // Linux has no keychain (`keychainRefusal`), a native build has no
+  // bare-metal registers or interrupts (`archRefusal`), and none
+  // runs the GPU's host side yet (`gpuHostRefusal`), in lsc's order.
+  // A bare-metal build refuses the camera with its own rules
+  // (bare.lsc, `bareRefusal`), as lsc's freestanding check does.
+  scans = refusalScansMode()
+  if target != bareTarget(): cameraRefusal(checking.program, typed, target, macos_camera, scans)!
+  keychainRefusal(checking.program, typed, target, scans)!
+  // A bare-metal build takes `arch` and `[irq]`, and checks its own rules
+  // in their place (bare.lsc, `bareRefusal`).
+  if target == bareTarget():
+    bareRefusal(checking.program, typed, scans)!
+  else:
+    archRefusal(checking.program)!
+  gpuHostRefusal(checking.program, typed, scans)!
+  // What code generation refuses of a `mut` parameter's field taken
+  // across a stop, after those, as lsc's `refuse_taken_out` (stop_takes.lsc).
+  taken <= stopTakeBuildCheck(typed)
+  taken!
+  no_units: List<ModuleUnit> = []
+  placed = Loaded(
+    units: no_units
+    files: files
+    starts: starts
+    programs: Map<int, Program>()
+    imports: carriedImports()
+    relaxed_bare: false
+  )
+  shown <= warningLines("", placed, null, checking.program, typed)
+  for line in shown:
+    now warnings.push(line)
+  // A program the checker types in full takes the typed path. Where that
+  // path has no code yet, N5's path goes on only in a build that is not
+  // scheduled, which no Linux, arm64 macOS or bare-metal build is
+  // (`schedulesEveryProgram`; a `wasm32` one is never scheduled), and
+  // N5's subset refuses the rest at its place.
+  // Each generic function becomes an instance for each list of type
+  // arguments that a call gives it (instances.lsc).
+  // The checker typed each `S(...p, x: 1)` as `expandSpreads` writes it,
+  // and each call of a rest parameter as `gatherRestArguments` writes it,
+  // with the same node ids, so the typed path lowers those forms too, and
+  // each block call as its region (lower_regions.lsc, `nativeProgram`).
+  // Each `for` over a generator's call that can, runs it in place
+  // (inline.lsc, `fuseGenerators`).
+  // Then each `while` loop that can tests its invariant `is` once
+  // (unswitch.lsc, `unswitchLoops`).
+  fused <= unswitchLoops(fuseGenerators(typed))
+  spread = expandSpreads(checking.program)
+  // Before `nativeProgram` writes its accessors as closures.
+  accessor_fell = accessorFallbacksUnder(cache.lower, spread, fused)
+  gathered = nativeProgram(spread, fused)!
+  // The passes above, from the refusals on, are `prepare` (timings.lsc).
+  instantiating <= lap(generic_started, "prepare")
+  // Bare metal lowers none of `uuid.v4` and the other library functions
+  // that hold what it has none of (bare_check.lsc, `bareLive`), once the
+  // block regions are in place, which line up with the checker's nodes.
+  whole = if target == bareTarget(): bareLive(gathered) else: gathered
+  // The functions nothing reaches, where the build lowers every one, as
+  // in `buildLinked` (build.lsc).
+  unreaching = task unreachedOf(whole, fused, not budgets.reached and target != bareTarget())
+  // The case literals' types and ranges (cases.lsc, `caseLiteralTypes`),
+  // drawn from the whole program in a task beside the cut: the cut keeps
+  // every node and changes neither `types` nor `ranges` (reach.lsc,
+  // `withoutFunctions`; reach.test.lsc, "leaves types, ranges, case values
+  // and env as they were"), so they are the cut's, and the copy of the two
+  // maps it makes runs off the build's path.
+  casing = task caseLiteralTypes(whole, fused)
+  // `--reached-only` (reach.lsc).
+  cut = if budgets.reached:
+    reachedLive(
+      whole
+      fused
+      budgets.reached_services
+      budgets.reached_skip
+      budgets.dense_types,
+      budgets.instantiate_quiet != "off"
+    )
+  else:
+    ReachedBuild(program: whole, typed: fused)
+  live = cut.program
+  missed = if budgets.reached and budgets.reach_check: reachCheck(whole, live, fused) else: null
+  // `LSC_REACHED_ONLY=verify` cuts again walking every kept function
+  // (reach.lsc, `goneAlone`), as `buildLinked` does.
+  compared = if budgets.reached and budgets.reached_verify and budgets.reached_skip:
+    reachedSkipCompare(whole, fused, Map<int, bool>(), budgets.reached_services)
+  else:
+    null
+  cased <= casing
+  instanced = instantiate(
+    live
+    Typed(...cut.typed, types: cased.types, ranges: cased.ranges)
+    cut.quiet
+    budgets.instantiate_quiet
+  )
+  unreached <= unreaching
+  missed!
+  compared!
+  generic = instanced!
+  binding <= lap(instantiating, "instantiate")
+  bindings = bind(generic.program, generic.typed)!
+  // `LSC_BORROW_FIELDS_REPORT` (borrow_fields.lsc), as build.lsc prints it.
+  await printBorrowReport(generic.program, bindings)
+  places = SourcePlaces(files: trace_files, starts: starts)
+  planning <= lap(binding, "bind")
+  planned <= cachedPlanUnits(mut cache, generic.program, bindings, target, units, schedule, budgets)
+  lowering <= lap(planning, "units")
+  mut lowered_warnings: List<Diagnostic> = []
+  code <= cachedLowerPlanned(
+    mut cache
+    generic.program
+    bindings
+    planned
+    target
+    budgets
+    places
+    inline
+    keepsRuns(target)
+    unreached
+    mut lowered_warnings
+    freeOffPath()
+    accessor_fell
+    lowerFreeOn()
+  )
+  for line in loweredWarningLines("", placed, null, lowered_warnings):
+    now warnings.push(line)
+  encoding <= lap(lowering, "lower")
+  if code is EnteredCode:
+    // `--frame-region` (heap.lsc, `Budgets.frame_region`) and
+    // `LSC_FUNC_ALIGN` (`Budgets.func_align`) reach the emitter through
+    // the code.
+    framed = EnteredCode(
+      ...code
+      code: codegen.Code(
+        ...code.code
+        frame_region: budgets.frame_region
+        func_align: budgets.func_align
+      )
+    )
+    // The program's units kept in the encode cache, keyed by `program_key`
+    // (its folder and entry, as build.lsc keys a program of modules), whose
+    // pack the build cache's prune keeps.
+    encode <= encodeCacheOf(cache, target, regalloc, program_key)
+    now cache.encoded = encode.key
+    // `LSC_ALLOC_REPORT` (alloc_report.lsc): runs hold no names.
+    await printAllocReport(framed.code, target, regalloc)
+    return await executableRuns(framed, target, regalloc, encoding, encode)
+  if code is codegen.CodegenError:
+    hinted = reachedHint(code, budgets.reached)
+    if hinted.message != code.message: return hinted
+    // N5 has no unit's functions either, and no scheduler, and it would
+    // lower labeled arguments as written; nor may it build around
+    // `--no-traps`' refusal (no_traps.lsc), nor give `main` its
+    // `--grant`s (launch_grants.lsc), nor name its functions for
+    // `--symbols`' table (`n5Traps`), and the error says so.
+    if (
+      isMissingRuntime(code)
+      or isTrapRefusal(code)
+      or scheduled
+      or writesLabels(program)
+      or program.launch_grants.length() > 0
+    ):
+      return code
+    if budgets.symbols: return codegen.CodegenError(...code, message: n5NoSymbols(code.message))
+    subset(program, tokens)!
+    // N5 calls a method by its name's free function, so it refuses one
+    // that N7's checker resolved to anything else.
+    checked = check(program, typed.calls)!
+    n5_lowering <= lap(encoding, "typecheck")
+    lowered <= lower(program, checked, null, target, noUnits(), budgets)!
+    guarded = n5Traps(lowered, budgets.traps, target)!
+    return await executable(
+      codegen.Code(...guarded, frame_region: budgets.frame_region, func_align: budgets.func_align)
+      target
+      regalloc
+      lap(n5_lowering, "lower").await
+      budgets.lower_jobs
+      ""
+      budgets.traps.plant
+    )
+  // `LSC_ALLOC_REPORT` (alloc_report.lsc), from the ops the encode reads.
+  await printAllocReport(code, target, regalloc)
+  await executable(
+    codegen.Code(...code, frame_region: budgets.frame_region, func_align: budgets.func_align)
+    target
+    regalloc
+    encoding
+    budgets.lower_jobs
+    bootStubText(units)
+    budgets.traps.plant
+  )
+
+// `message`, for a `--symbols` build that would have fallen back to N5's
+// path, which names no functions (`n5Traps`), with `n5SymbolsNote` added,
+// so that the error names `--symbols`. A gap's mark stays last
+// (front.lsc, `gapMessage`).
+fn n5NoSymbols(message: str) -> str:
+  if gap := message.stripSuffix(gapMark()): return gapText(gap + n5SymbolsNote())
+  message + n5SymbolsNote()
+
+// The note `n5NoSymbols` adds, which a stand-aside's `yet` goes before
+// (front.lsc, `errorOfAside`).
+fn n5SymbolsNote() -> str:
+  " (N5's path writes no symbol table for `--symbols`)"
+
+// Whether a native build for `target` keeps its entered runs until
+// encoding (`cachedLowerPlanned`'s `split`, `executableRuns`): every
+// hosted target lsc2 encodes in parts, never bare metal, whose stub link
+// reads the joined ops.
+fn keepsRuns(target: str) -> bool:
+  target == "x86_64-linux" or target == "arm64-linux" or target == "arm64-macos"
+
+// `entered`'s runs as a static executable for `target`, as `executable`
+// makes it from their ops joined in order, byte for byte: each run is
+// encoded as a part of its own, or several where it holds more than an
+// eighth of the ops, and the parts joined in order. Each run begins at an
+// `Enter`, as every cut of the encoder's must.
+// `entered` holds no `--no-traps` or `--symbols` names (`lowerDone`), so
+// the executable has no symbol table, as `executable`'s has none then.
+// For x86_64, each part takes the units its program's last build kept in
+// the encode cache, `use`, and the build stores those it used and made
+// (encode_cache.lsc).
+fn executableRuns[clock, fs.read, fs.write, log, task](
+  entered: EnteredCode
+  target: str
+  regalloc: bool
+  t: Timer
+  use: EncodeCacheUse
+  reach: ReachDigests | null = null
+) -> (
+  Bytes
+  | codegen.CodegenError
+  | x86_64.LabelError
+  | arm64.LabelError
+  | elf.ElfError
+  | macho.MachoError
+):
+  pieces = runPieces(entered)
+  // Each checked body's marker takes its entry's site, which the start
+  // reads from the ops (`codegen.markerSites`): here from the runs, as
+  // `entered.code.ops` is empty.
+  sites = codegen.markerSitesOfRuns(entered.code, entered.runs)
+  if target == "arm64-linux" or target == "arm64-macos":
+    macos = target == "arm64-macos"
+    start = codegen.arm64StartSited(entered.code, macos, sites)!
+    mut arm_handles: List<Task<codegen.Arm64Part | codegen.CodegenError | arm64.LabelError>> = []
+    for piece in pieces:
+      now arm_handles.push(
+        task codegen.arm64Part(start, piece.code, piece.first, piece.end, regalloc)
+      )
+    arm_encoded <= arm_handles
+    mut arm_done: List<codegen.Arm64Part> = []
+    for one in arm_encoded:
+      if one is codegen.Arm64Part: now arm_done.push(one) else: return one
+    joined = codegen.arm64Joined(start, arm_done)!
+    image = codegen.Arm64Image(...joined, data: reachData(joined.data, reach)!)
+    linking <= lap(t, "encode")
+    if macos:
+      mac = codegen.arm64MacosLinked(image)
+      await stop(linking, "link")
+      return mac
+    linux = codegen.arm64Linked(image)
+    await stop(linking, "link")
+    return linux
+  // The encode cache's pack is read while the start is made, and waited
+  // for before the start's error can return.
+  reading = task readEncodePack(use)
+  started = codegen.x86StartSited(entered.code, sites)
+  pack <= reading
+  start = started!
+  keep = encodeKeepOf(
+    use
+    codegen.x86KeepPrefix(use.own, regalloc, start)
+    pack.units
+    clock.monoMs()
+  )
+  checking <= x86PartsChecked(start, pieces, regalloc, keep, pack)
+  checked = checking!
+  said = encodeCutoffVerdictOf(use, checked.first.cutoff_compared, checked.differed)
+  // Under the cutoff, the kept units the pack held for this build, the
+  // share's denominator (docs/timings-log.md).
+  if use.cutoff and checked.first.found > 0:
+    await measure(t.sink, "count", "early_cutoff_units_kept", checked.first.found)
+  if said.verified:
+    await measure(t.sink, "count", "early_cutoff_verified", 1)
+    await measure(t.sink, "count", "early_cutoff_units_compared", checked.first.cutoff_compared)
+  if said.mismatch: await encodeCutoffMismatch(use, checked.differed, encodeSeededPart(pack), t)
+  // In CI and on our own runners (`fixInCi`) a mismatch fails the build,
+  // as a mismatch means a wrong build, so the
+  // test that built it fails with the line in its log; elsewhere the build
+  // goes on with the fresh units it just encoded, and the cache's file turns
+  // the cutoff off.
+  if said.fail:
+    return codegen.CodegenError(
+      message: encodeCutoffLine(
+        checked.differed
+        encodeSeededPart(pack)
+        "; this build fails in CI or on our runners"
+      )
+    )
+  if checked.differed > 0:
+    _ <= log.err(
+      f'lsc build: warning: lsc2\'s encode cache kept ${checked.differed} unit(s)${encodeSeededPart(pack)} whose code differs from encoding them again; this build encoded every unit and keeps only those (LSC_ENCODE_CACHE=off builds without the cache, LSC_ENCODE_SEED=off without the seed; please tell lsc2\'s owners)'
+    )
+    // The timings log's record says so too (timings_log.lsc), where
+    // `lsc stats` and its collector read it.
+    await measure(t.sink, "count", "encode_differed", checked.differed)
+  mut done: List<codegen.X86Part> = []
+  for one in checked.parts:
+    now done.push(one.part)
+  // Which functions get no FDE, from the runs' `asm` text: the
+  // joined parts carry none, and kept units skip codegen.
+  joined = codegen.x86Joined(start, done, codegen.x86NoFdeOfRuns(entered.runs))!
+  image = codegen.X86Image(...joined, data: reachData(joined.data, reach)!)
+  // The pack is stored while the executable is linked.
+  storing = task storeEncodePack(use, checked.read, checked.tally, checked.first)
+  linking <= lap(t, "encode")
+  linked = codegen.x86Linked(image)
+  await storing
+  await stop(linking, "link")
+  linked
+
+// The keep of a build that uses `use`, keys by `prefix`, holds `kept` (its
+// pack's units) and moves the one-in-32 sample by `seed`: one kept unit in
+// 32 is encoded again and compared (`codegen.keepSample`), and under early
+// cutoff about one kept byte in `use.every` more, drawn from a start the
+// encoder's digest `use.salt` and `seed` move (`encodeCutoffEvery`; every
+// one under `LSC_EARLY_CUTOFF=verify`).
+fn encodeKeepOf(
+  use: EncodeCacheUse
+  prefix: Bytes
+  kept: Map<str, Bytes>
+  seed: int
+) -> codegen.X86Keep:
+  codegen.X86Keep(
+    mode: use.mode
+    prefix: prefix
+    kept: kept
+    sample: codegen.keepSample()
+    seed: seed
+    cutoff_every: use.every
+    cutoff_salt: use.salt
+  )
+
+// What a build under early cutoff does with what `x86PartsChecked` found:
+// `verified`, a build whose
+// cutoff sample compared any kept unit with encoding it again (`compared`,
+// `EncodeTally.cutoff_compared` of `x86PartsChecked`'s first pass; the
+// one-in-32 sample's compares are not counted), counts
+// `early_cutoff_verified` and the units it compared
+// (`early_cutoff_units_compared`); `mismatch`, any build under the cutoff
+// whose kept units differed, by either sample, goes to
+// `encodeCutoffMismatch`; `fail`, a mismatch in a `strict` build, fails
+// it.
+struct EncodeCutoffVerdict:
+  verified: bool
+  mismatch: bool
+  fail: bool
+
+fn encodeCutoffVerdictOf(use: EncodeCacheUse, compared: int, differed: int) -> EncodeCutoffVerdict:
+  mismatch = use.cutoff and differed > 0
+  EncodeCutoffVerdict(
+    verified: use.cutoff and compared > 0
+    mismatch: mismatch
+    fail: mismatch and use.strict
+  )
+
+// A build under early cutoff found `differed` kept units differ from
+// encoding them again: its
+// own output is fresh, as `x86PartsChecked` encoded every unit again. It
+// says so on standard error in a line that starts `lsc build:
+// EARLY-CUTOFF-MISMATCH`, counts it in the timings log
+// (`early_cutoff_mismatch`, which the nightly bench sums and reports),
+// and writes the cache's `encodeCutoffTrip` file, so the
+// cache's builds key by lsc2's own identity until someone looks at it and
+// removes the file. A mismatch is a walk bug to file and fix, not a reason
+// to widen the digest; where the kept units
+// came from another program's pack (`seeded`, which the line says), it may
+// be a gap in the units' keys across programs instead, and the trip file
+// does not turn the seed off (`LSC_ENCODE_SEED=off` does).
+fn encodeCutoffMismatch[clock, fs.read, fs.write, log](
+  use: EncodeCacheUse
+  differed: int
+  seeded: str
+  t: Timer
+):
+  await measure(t.sink, "count", "early_cutoff_mismatch", differed)
+  said <= encodeCutoffTripped(use, differed)
+  _ <= log.err(encodeCutoffLine(differed, seeded, said))
+
+// Writes the cache's `encodeCutoffTrip` file for `differed` kept units, if
+// it is not there yet, and says what came of it, for the line. A trip file
+// already there is another build's of this cache, which tripped first (a
+// job beside this one, or an earlier process): early cutoff is off all the
+// same, so that is said, not an error.
+fn encodeCutoffTripped[clock, fs.read, fs.write](use: EncodeCacheUse, differed: int) -> str:
+  note = f'${differed} kept unit(s) differed from encoding them again under ${use.own}, at ${clock.nowMs()} ms\n'
+  wrote <= fs.writeText(use.trip, note, createNew: true, mode: 0o600)
+  if wrote is ExistsError:
+    return f'; early cutoff was already off for this cache until ${use.trip} is removed'
+  if wrote is IoError: return f'; ${use.trip} not written: ${wrote.message}'
+  f'; early cutoff is off for this cache until ${use.trip} is removed'
+
+// The line a mismatch prints, which CI's logs and a person grep for by its
+// tag, `EARLY-CUTOFF-MISMATCH`. `seeded` is `encodeSeededPart`'s: where
+// the kept units came from another program's pack, the seed, not the
+// cutoff's walk, may be the cause, and `LSC_ENCODE_SEED=off` turns it off.
+fn encodeCutoffLine(differed: int, seeded: str, said: str) -> str:
+  seed_off = if seeded == "": "" else: " (LSC_ENCODE_SEED=off builds without the seed)"
+  f'lsc build: EARLY-CUTOFF-MISMATCH: ${differed} kept unit(s)${seeded} differ from encoding them again${said}${seed_off}; please report it to the compiler maintainers'
+
+// What `x86PartsChecked` encoded: the parts, their tally, the pack whose
+// units the build keeps (none where it encoded afresh), its first pass's
+// tally (the same where it kept the pack) and how many kept units differed
+// there.
+struct X86Checked:
+  parts: List<codegen.X86KeptPart>
+  tally: EncodeTally
+  read: EncodePack
+  first: EncodeTally
+  differed: int
+
+// `pieces` encoded with `keep`, whose kept units are `pack`'s
+// (`x86PartsKept`). Where a sampled kept unit differed from encoding it
+// again (`codegen.X86Keep.sample`), its key missed something its code
+// depends on, and other kept units may too: every unit is encoded
+// afresh, and the build keeps only those, none of the pack.
+fn x86PartsChecked[task](
+  start: codegen.X86Start
+  pieces: List<RunPiece>
+  regalloc: bool
+  keep: codegen.X86Keep
+  pack: EncodePack
+) -> X86Checked | codegen.CodegenError | x86_64.LabelError:
+  first <= x86PartsKept(start, pieces, regalloc, keep)
+  parts = first!
+  tally = encodeTallyOf(parts)
+  if tally.differed == 0:
+    return X86Checked(parts: parts, tally: tally, read: pack, first: tally, differed: 0)
+  none = noEncodePack()
+  afresh = codegen.X86Keep(mode: keep.mode, prefix: keep.prefix, kept: none.units)
+  again <= x86PartsKept(start, pieces, regalloc, afresh)
+  redone = again!
+  X86Checked(
+    parts: redone
+    tally: encodeTallyOf(redone)
+    read: none
+    first: tally
+    differed: tally.differed
+  )
+
+// `pieces` encoded as parts at once (`codegen.x86PartKept`), each with
+// `keep`'s kept units, in order.
+fn x86PartsKept[task](
+  start: codegen.X86Start
+  pieces: List<RunPiece>
+  regalloc: bool
+  keep: codegen.X86Keep
+) -> List<codegen.X86KeptPart> | codegen.CodegenError | x86_64.LabelError:
+  mut handles: List<Task<codegen.X86KeptPart | codegen.CodegenError | x86_64.LabelError>> = []
+  for piece in pieces:
+    now handles.push(
+      task codegen.x86PartKept(start, piece.code, piece.first, piece.end, regalloc, keep)
+    )
+  encoded <= handles
+  mut out: List<codegen.X86KeptPart> = []
+  for one in encoded:
+    if one is codegen.X86KeptPart: now out.push(one) else: return one
+  out
+
+// A part `executableRuns` encodes: ops `first` to `end` of `code`, whose
+// ops are one run.
+struct RunPiece:
+  code: codegen.Code
+  first: int
+  end: int
+
+// `entered`'s runs as parts: each run whole, or, where it holds more than
+// an eighth of all the ops, cut at its `Enter`s into pieces of about a
+// sixteenth (`codegen.x86Parts`), so no part holds the encoding up. Either
+// way a function whose `asm` asks for a wider boundary than `codeAlign()`,
+// or that holds a small loop, starts a piece (`codegen.unitAlign`,
+// `codegen.x86Parts`), so that the join puts it there.
+fn runPieces(entered: EnteredCode) -> List<RunPiece>:
+  let total = 0
+  for run in entered.runs:
+    now total = total.add(run.length(), saturate)
+  share = total / 16
+  mut out: List<RunPiece> = []
+  for run in entered.runs:
+    code = codegen.Code(...entered.code, ops: run)
+    let jobs = 1
+    if share > 0 and run.length() > share.mul(2, saturate):
+      now jobs = run.length().add(share.sub(1, saturate), saturate) / share
+    cuts = codegen.x86Parts(code, jobs)
+    let i = 1
+    while i < cuts.length():
+      first = cuts.get(i.sub(1, saturate)) ?: break
+      end = cuts.get(i) ?: break
+      now out.push(RunPiece(code: code, first: first, end: end))
+      now i = i.add(1, saturate)
+  out
+
+// `code` as a static executable for `target`, with the register
+// allocator on where `regalloc` holds (`--regalloc`), timed as `encode`
+// and `link` from `t`'s start (timings.lsc). The ops are encoded in
+// about `jobs` parts, as `--lower-jobs` splits lowering (`encodeParts`).
+// Where `code.names` names its functions (`--no-traps`, `--symbols`), the
+// executable gets their symbol table (`elf.withSymbols`,
+// `macho.withSymbols`).
+// `plant` is the build's `--plant-trap` kind (no_traps.lsc), or "".
+fn executable[clock, log, task](
+  code: codegen.Code
+  target: str
+  regalloc: bool
+  t: Timer
+  jobs: int
+  stub: str
+  plant: str
+  reach: ReachDigests | null = null
+) -> (
+  Bytes
+  | codegen.CodegenError
+  | x86_64.LabelError
+  | arm64.LabelError
+  | elf.ElfError
+  | macho.MachoError
+):
+  // One WebAssembly module.
+  if target == wasmTarget():
+    module = codegen.wasm32Module(code)
+    await stop(t, "encode")
+    return module
+  // The bare-metal `Image`: the boot stub, then the program's code and
+  // data, linked at the image's load address (image.lsc).
+  if target == bareTarget():
+    // Each `[irq]` handler's deepest chain of frames fits its stack
+    // (bare_stack.lsc), but in a test's build that asks to reach the
+    // bound at run time (bare.lsc, `bareUncheckedStack`).
+    if plant != bareUncheckedStack():
+      bareStackRefusal(code, regalloc)!
+    bare_image <= arm64InParts(code, false, encodeParts(code, jobs), regalloc)!
+    bare_linking <= lap(t, "encode")
+    bare_bytes = bareImageBytes(code, bare_image, stub)
+    await stop(bare_linking, "link")
+    return bare_bytes
+  if target == "arm64-linux" or target == "arm64-macos":
+    macos = target == "arm64-macos"
+    parted <= arm64InParts(code, macos, encodeParts(code, jobs), regalloc)!
+    image = codegen.Arm64Image(...parted, data: reachData(parted.data, reach)!)
+    linking <= lap(t, "encode")
+    if macos:
+      // `--no-traps` or `--symbols` names the functions: the Mach-O gets
+      // their symbol table (no_traps.lsc), each function's start, as
+      // Mach-O holds no sizes (`macho.Symbol`), in the one layout, which a
+      // keychain program's imports need (`arm64MacosLinkedWith`).
+      if code.names.length() > 0:
+        mac_symbols = codegen.arm64Symbols(code, image)!
+        named = codegen.arm64MacosLinkedWith(image, machoSymbols(mac_symbols))
+        await stop(linking, "link")
+        return named
+      mac = codegen.arm64MacosLinked(image)
+      await stop(linking, "link")
+      return mac
+    linux = codegen.arm64Linked(image)
+    // `--no-traps` or `--symbols` names the functions: a Linux executable
+    // gets their symbol table (no_traps.lsc).
+    if code.names.length() > 0:
+      arm_bytes = linux!
+      arm_symbols = codegen.arm64Symbols(code, image)!
+      await stop(linking, "link")
+      return elf.withSymbols(arm_bytes, arm_symbols)
+    await stop(linking, "link")
+    return linux
+  parted <= x86InParts(code, encodeParts(code, jobs), regalloc)!
+  image = codegen.X86Image(...parted, data: reachData(parted.data, reach)!)
+  linking <= lap(t, "encode")
+  linked = codegen.x86Linked(image)
+  if code.names.length() > 0:
+    bytes = linked!
+    symbols = codegen.x86Symbols(code, image)!
+    await stop(linking, "link")
+    return elf.withSymbols(bytes, symbols)
+  await stop(linking, "link")
+  linked
+
+// `data`, an image's data before it is laid out, with lsc2's reach
+// digests written over `reachRegion`'s zeros (reach_digest.lsc,
+// `withReachDigests`), or `data` itself where `reach` is null. The write
+// comes before the link because a Mach-O is signed as it is laid out: a
+// write after it left the page that holds the region with a stale hash in
+// the code signature. Digests and no region
+// in the data is an error, as the self-build would carry none.
+fn reachData(data: Bytes, reach: ReachDigests | null) -> Bytes | codegen.CodegenError:
+  given = reach ?: return data
+  carried = withReachDigests(data, given)
+  if carried is str: return codegen.CodegenError(message: f'lsc2\'s reach digests: ${carried}')
+  if carried == data:
+    return codegen.CodegenError(message: "lsc2's reach digests: its data holds no reach region")
+  carried
+
+// How many parts `executable` encodes `code` in, for `jobs` as
+// `Budgets.lower_jobs` holds it: lsc2's own count where the build does not
+// say (`defaultLowerJobs`), about one per function for 0, else `jobs`.
+fn encodeParts(code: codegen.Code, jobs: int) -> int:
+  if jobs < 0: return defaultLowerJobs()
+  if jobs == 0: return code.funcs
+  jobs
+
+// The Mach-O symbols of `symbols` (`codegen.textSymbols`): each function's
+// name and first byte, less its size, which Mach-O does not hold.
+fn machoSymbols(symbols: List<elf.Symbol>) -> List<macho.Symbol>:
+  mut out: List<macho.Symbol> = []
+  for symbol in symbols:
+    now out.push(macho.Symbol(name: symbol.name, offset: symbol.offset))
+  out
+
+// `code`'s x86_64 image, its ops encoded in about `parts` parts, each in a
+// task of its own, and joined in order: `codegen.x86Image`'s bytes, for
+// any count.
+// It returns the first failing part's error, so a build fails where the
+// serial walk fails. (A label placed twice across two parts, a lowering
+// bug, is found at the join, after any later part's own error.)
+fn x86InParts[task](
+  code: codegen.Code
+  parts: int
+  regalloc: bool
+) -> codegen.X86Image | codegen.CodegenError | x86_64.LabelError:
+  if parts <= 1: return codegen.x86Image(code, regalloc)
+  start = codegen.x86Start(code)!
+  cuts = codegen.x86Parts(code, parts)
+  mut handles: List<Task<codegen.X86Part | codegen.CodegenError | x86_64.LabelError>> = []
+  let i = 1
+  while i < cuts.length():
+    first = cuts.get(i.sub(1, saturate)) ?: break
+    end = cuts.get(i) ?: break
+    now handles.push(task codegen.x86Part(start, code, first, end, regalloc))
+    now i = i.add(1, saturate)
+  encoded <= handles
+  mut done: List<codegen.X86Part> = []
+  for one in encoded:
+    if one is codegen.X86Part: now done.push(one) else: return one
+  codegen.x86Joined(start, done, codegen.x86NoFde(code.ops))
+
+// `code`'s arm64 image, for macOS if `macos`, else for Linux, its ops
+// encoded in about `parts` parts, each in a task of its own, and joined in
+// order: `codegen.arm64Image`'s bytes, for any count, as `x86InParts`
+// gives x86_64's. The ops are cut where x86_64's are (`codegen.x86Parts`),
+// and the first failing part's error is the build's.
+fn arm64InParts[task](
+  code: codegen.Code
+  macos: bool
+  parts: int
+  regalloc: bool
+) -> codegen.Arm64Image | codegen.CodegenError | arm64.LabelError:
+  if parts <= 1: return codegen.arm64Image(code, macos, regalloc)
+  start = codegen.arm64Start(code, macos)!
+  cuts = codegen.x86Parts(code, parts)
+  mut handles: List<Task<codegen.Arm64Part | codegen.CodegenError | arm64.LabelError>> = []
+  let i = 1
+  while i < cuts.length():
+    first = cuts.get(i.sub(1, saturate)) ?: break
+    end = cuts.get(i) ?: break
+    now handles.push(task codegen.arm64Part(start, code, first, end, regalloc))
+    now i = i.add(1, saturate)
+  encoded <= handles
+  mut done: List<codegen.Arm64Part> = []
+  for one in encoded:
+    if one is codegen.Arm64Part: now done.push(one) else: return one
+  codegen.arm64Joined(start, done)

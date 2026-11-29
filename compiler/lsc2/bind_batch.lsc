@@ -1,0 +1,335 @@
+// `bind` (bind.lsc) with the ordinary functions bound in batches, each
+// batch in a task of its own (lsc2-edit-build, Nov 13): their bodies were
+// about 79 ms of a T2 edit build of clip's 90 ms `bind`, all on the main
+// thread.
+//
+// A batch is a run of ordinary functions, neither `gpu` nor a service's,
+// bound into a fresh `Binder` on a copy of the `Env` as the functions
+// before the run left it. The batches' node-keyed maps and their
+// functions' frames, returns and parameters are joined in function order,
+// as the serial walk adds them. The `gpu` and service functions are bound
+// in their places, one after another, as `bind` binds them.
+//
+// Binding one function reads what another wrote only through the `Env`
+// (a type it adds, or one of its caches it fills) and `copied_closures`
+// (bind.lsc, `bindClosure`), and one function's maps are keyed by its own
+// nodes. So the result is `bind`'s wherever no batch changed its `Env`,
+// wrote `copied_closures` or a region's `outer_closings` another batch
+// wrote, keyed a node another batch keyed, or failed. Where any did,
+// `bindInTasks` binds the whole program again with `bind`, which gives
+// the result, or the error at its node, as before (`BindOutcome.why`).
+
+import codegen
+
+// What `bindInTasks` did: `batched` where it joined the batches, else why
+// it bound the program with `bind` (`why`), and the result.
+struct BindOutcome:
+  result: Bindings | codegen.CodegenError | Diagnostic
+  batched: bool
+  why: str
+
+// How many batches a run of ordinary functions is cut into, at most.
+fn bindBatches() -> int:
+  16
+
+// A run under this many functions is bound in place, with no task.
+fn bindBatchLeast() -> int:
+  32
+
+// `bind(program, typed)`, its ordinary functions bound in batches of
+// tasks: the same result (`BindOutcome`).
+fn bindInTasks[task](program: Program, typed: Typed) -> BindOutcome:
+  mut b = binderOf(program, typed)
+  mut env = typed.env
+  mut bound: List<FunctionBound> = []
+  narrowed = narrowsIn(program.nodes, program.names) or grantsNarrow(program)
+  splits = splitsMemory(program)
+  funcs = program.funcs
+  total = funcs.length()
+  let at = 0
+  let joined = false
+  while at < total:
+    func = funcs.get(at) ?: break
+    if not ordinaryFunction(program, typed, func, b.services):
+      one = bindFunction(mut b, mut env, program, typed, func, narrowed, splits)
+      if one is FunctionBound:
+        now bound.push(one)
+      else:
+        return BindOutcome(result: bind(program, typed), batched: false, why: "a function failed")
+      now at = at.add(1, saturate)
+      continue
+    // The run of ordinary functions from here.
+    let end = at
+    while end < total:
+      next = funcs.get(end) ?: break
+      if not ordinaryFunction(program, typed, next, b.services): break
+      now end = end.add(1, saturate)
+    run = funcs.slice(at, end) ?: []
+    now at = end
+    if run.length() < bindBatchLeast():
+      for one_func in run:
+        one = bindFunction(mut b, mut env, program, typed, one_func, narrowed, splits)
+        if one is FunctionBound:
+          now bound.push(one)
+        else:
+          return BindOutcome(result: bind(program, typed), batched: false, why: "a function failed")
+      continue
+    fresh = Binder(
+      ...b
+      scope: []
+      count: 0
+      slots: Map<int, int>()
+      callees: Map<int, int>()
+      constants: Map<int, int>()
+      declared: Map<int, int>()
+      tests: Map<int, int>()
+      conforming: Map<int, List<bool>>()
+      closures: Map<int, ClosureFrame>()
+      copied_closures: Map<int, ClosureFrame>()
+      closing: 0
+      closing_mems: 0
+      carrying: false
+      outer_closings: Map<int, int>()
+    )
+    mut handles: List<Task<BatchBound | codegen.CodegenError | Diagnostic>> = []
+    for batch in funcBatches(run, bindBatches()):
+      now handles.push(task bindBatch(fresh, env, program, typed, batch, narrowed, splits))
+    batches <= handles
+    for one in batches:
+      if one is codegen.CodegenError or one is Diagnostic:
+        return BindOutcome(result: bind(program, typed), batched: false, why: "a function failed")
+      if one is BatchBound:
+        why = batchApart(one, b, env)
+        if why != "": return BindOutcome(result: bind(program, typed), batched: false, why: why)
+        met = joinBatch(mut b, one)
+        if met != "": return BindOutcome(result: bind(program, typed), batched: false, why: met)
+        for each in one.bound:
+          now bound.push(each)
+    now joined = true
+  BindOutcome(
+    result: bindingsOf(program, typed, b, env, bound)
+    batched: joined
+    why: if joined: "" else: "no run of ordinary functions long enough"
+  )
+
+// Whether `func` is an ordinary function: neither `gpu`, whose kernel
+// adds to the `Env` (`kernelOf`), nor a service's constructor or method,
+// whose state does (lower_services.lsc, `serviceStateOf`); `services` is
+// `servicesByNode(program)`.
+fn ordinaryFunction(program: Program, typed: Typed, func: Func, services: Map<int, int>) -> bool:
+  if sig := typed.sigs.get(func.name):
+    if sig.gpu: return false
+  not services.has(func.node)
+
+// `funcs` cut into at most `count` runs, in order, none empty.
+fn funcBatches(funcs: List<Func>, count: int) -> List<List<Func>>:
+  mut out: List<List<Func>> = []
+  total = funcs.length()
+  if total == 0 or count < 1: return out
+  let at = 0
+  let i = 0
+  while i < count and at < total:
+    let size = total / count
+    if i < total % count: now size = size.add(1, saturate)
+    if size > 0:
+      now out.push(funcs.slice(at, at.add(size, saturate)) ?: [])
+      now at = at.add(size, saturate)
+    now i = i.add(1, saturate)
+  out
+
+// A batch bound (`bindBatch`): its `Binder` and `Env` once its functions
+// are bound, and each one's own part, in order.
+struct BatchBound:
+  binder: Binder
+  env: Env
+  bound: List<FunctionBound>
+
+// `funcs`, bound one after another into `fresh` on `env`.
+fn bindBatch(
+  fresh: Binder
+  env_start: Env
+  program: Program
+  typed: Typed
+  funcs: List<Func>
+  narrowed: bool
+  splits: bool
+) -> BatchBound | codegen.CodegenError | Diagnostic:
+  mut b = fresh
+  mut env = env_start
+  mut bound: List<FunctionBound> = []
+  for func in funcs:
+    one = bindFunction(mut b, mut env, program, typed, func, narrowed, splits)!
+    now bound.push(one)
+  BatchBound(binder: b, env: env, bound: bound)
+
+// Why batch `one` cannot be joined to `b`, bound on `env`, as the serial
+// walk would have bound it, before the join: "" where it can. Two batches
+// that keyed one node are found by the join itself (`joinBatch`).
+fn batchApart(one: BatchBound, b: Binder, env: Env) -> str:
+  changed = envChanged(one.env, env)
+  if changed != "": return f'a batch changed the env\'s ${changed}'
+  if one.binder.copied_closures.length() > 0: return "a batch wrote copied_closures"
+  ""
+
+// Why the join of `one` to `b` is not the serial walk's, from the maps'
+// sizes before and after it (`joinBatch`): a map that grew by less than
+// `one`'s entries holds a node both keyed. "" where none did. It reads
+// each map's length, not each key: `keysMeet` asked each of the batch's
+// keys of `b`'s map before the join, about 50 ms of a large app's edit build on
+// the main thread (perf, Nov 27).
+fn joinMet(before: List<int>, b: Binder, c: Binder) -> str:
+  grew = [
+    (b.slots.length(), c.slots.length(), "two batches keyed one node's slot"),
+    (b.callees.length(), c.callees.length(), "two batches keyed one node's callee"),
+    (b.constants.length(), c.constants.length(), "two batches keyed one node's constant"),
+    (b.declared.length(), c.declared.length(), "two batches keyed one node's declared type"),
+    (b.tests.length(), c.tests.length(), "two batches keyed one node's test"),
+    (b.conforming.length(), c.conforming.length(), "two batches keyed one node's conformance"),
+    (b.closures.length(), c.closures.length(), "two batches keyed one closure"),
+    (b.outer_closings.length(), c.outer_closings.length(), "two batches keyed one region's closing")
+  ]
+  let i = 0
+  for each in grew:
+    (after, added, why) = each
+    was = before.get(i) ?: 0
+    if after != was.add(added, saturate): return why
+    now i = i.add(1, saturate)
+  ""
+
+// `b`'s maps' sizes, in `joinMet`'s order.
+fn joinSizes(b: Binder) -> List<int>:
+  [
+    b.slots.length()
+    b.callees.length()
+    b.constants.length()
+    b.declared.length()
+    b.tests.length()
+    b.conforming.length()
+    b.closures.length()
+    b.outer_closings.length()
+  ]
+
+// `one`'s maps added to `b`'s, in its order, after `b`'s own; and why the
+// join is not the serial walk's, or "" (`joinMet`): where it is not,
+// `bindInTasks` drops `b` and binds serially.
+fn joinBatch(mut b: Binder, one: BatchBound) -> str:
+  before = joinSizes(b)
+  c = one.binder
+  mut slots = b.slots
+  now b.slots = Map<int, int>()
+  for k, v in c.slots:
+    now slots[k] = v
+  now b.slots = slots
+  mut callees = b.callees
+  now b.callees = Map<int, int>()
+  for k, v in c.callees:
+    now callees[k] = v
+  now b.callees = callees
+  mut constants = b.constants
+  now b.constants = Map<int, int>()
+  for k, v in c.constants:
+    now constants[k] = v
+  now b.constants = constants
+  mut declared = b.declared
+  now b.declared = Map<int, int>()
+  for k, v in c.declared:
+    now declared[k] = v
+  now b.declared = declared
+  mut tests = b.tests
+  now b.tests = Map<int, int>()
+  for k, v in c.tests:
+    now tests[k] = v
+  now b.tests = tests
+  mut conforming = b.conforming
+  now b.conforming = Map<int, List<bool>>()
+  for k, v in c.conforming:
+    now conforming[k] = v
+  now b.conforming = conforming
+  mut closures = b.closures
+  now b.closures = Map<int, ClosureFrame>()
+  for k, v in c.closures:
+    now closures[k] = v
+  now b.closures = closures
+  mut outer = b.outer_closings
+  now b.outer_closings = Map<int, int>()
+  for k, v in c.outer_closings:
+    now outer[k] = v
+  now b.outer_closings = outer
+  joinMet(before, b, c)
+
+// The first field of `Env` in which `a` differs from `b`, or "": every
+// field, each compared whole. A field a binding never writes still holds
+// the buffer it started with, which `==` takes as equal without a walk
+// (lower_equality.lsc, fast path 2). `envFieldNames` lists the same
+// fields, which bind_batch.test.lsc holds to `Env`'s declaration.
+fn envChanged(a: Env, b: Env) -> str:
+  if a.program != b.program: return "program"
+  if a.types != b.types: return "types"
+  if a.kinds != b.kinds: return "kinds"
+  if a.closure_ids != b.closure_ids: return "closure_ids"
+  if a.interned != b.interned: return "interned"
+  if a.definitions != b.definitions: return "definitions"
+  if a.definition_at != b.definition_at: return "definition_at"
+  if a.aliases != b.aliases: return "aliases"
+  if a.interfaces != b.interfaces: return "interfaces"
+  if a.interface_nodes != b.interface_nodes: return "interface_nodes"
+  if a.implementations != b.implementations: return "implementations"
+  if a.implemented != b.implemented: return "implemented"
+  if a.struct_bounds != b.struct_bounds: return "struct_bounds"
+  if a.generic_interfaces != b.generic_interfaces: return "generic_interfaces"
+  if a.invariant_params != b.invariant_params: return "invariant_params"
+  if a.iterator_items != b.iterator_items: return "iterator_items"
+  if a.derived != b.derived: return "derived"
+  if a.services != b.services: return "services"
+  if a.errors != b.errors: return "errors"
+  if a.builtin_errors != b.builtin_errors: return "builtin_errors"
+  if a.field_cache != b.field_cache: return "field_cache"
+  if a.stored_types != b.stored_types: return "stored_types"
+  if a.key_types != b.key_types: return "key_types"
+  if a.fitting_keys != b.fitting_keys: return "fitting_keys"
+  if a.seq_types != b.seq_types: return "seq_types"
+  if a.task_types != b.task_types: return "task_types"
+  if a.storage_types != b.storage_types: return "storage_types"
+  if a.plain_types != b.plain_types: return "plain_types"
+  if a.measures != b.measures: return "measures"
+  if a.cases != b.cases: return "cases"
+  if a.casts != b.casts: return "casts"
+  if a.notes != b.notes: return "notes"
+  ""
+
+// The fields `envChanged` compares, in its order.
+fn envFieldNames() -> List<str>:
+  [
+    "program"
+    "types"
+    "kinds"
+    "closure_ids"
+    "interned"
+    "definitions"
+    "definition_at"
+    "aliases"
+    "interfaces"
+    "interface_nodes"
+    "implementations"
+    "implemented"
+    "struct_bounds"
+    "generic_interfaces"
+    "invariant_params"
+    "iterator_items"
+    "derived"
+    "services"
+    "errors"
+    "builtin_errors"
+    "field_cache"
+    "stored_types"
+    "key_types"
+    "fitting_keys"
+    "seq_types"
+    "task_types"
+    "storage_types"
+    "plain_types"
+    "measures"
+    "cases"
+    "casts"
+    "notes"
+  ]

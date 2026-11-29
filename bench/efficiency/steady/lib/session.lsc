@@ -1,0 +1,309 @@
+fn localSshd[net](port: Port) -> Stream | IoError:
+  result <= net.connect("127.0.0.1", port)
+  result
+
+fn runSession[net, listen, clock, task, log.stderr](
+  id: str
+  port: Port
+  socket: str
+) -> int in 0..255 | IoError:
+  existing <= net.unix[net.onlyPath(socket)](socket)
+  if existing is Stream:
+    now existing.close()
+    return 0
+  connected <= localSshd[net.only("127.0.0.1", port)](port)
+  if connected is IoError:
+    _ <= log.err("steady: cannot reach the local sshd")
+    return 1
+  bound <= listen.unix(socket)
+  if bound is IoError:
+    now connected.close()
+    return bound
+  await coordinateSession(id, connected, bound)
+
+fn coordinateSession[clock, task](id: str, tcp: Stream, listener: Listener) -> int in 0..255:
+  events = Channel<SessionEvent>(capacity: 16)
+  accepts = Channel<bool>(capacity: 1)
+  ticks = Channel<bool>(capacity: 1)
+  reads = Channel<int>(capacity: 1)
+  writes = Channel<TcpWrite>(capacity: 1)
+  acceptor = task sessionAccept(listener, accepts, events)
+  timer = task sessionTicks(ticks, events)
+  tcp_reader = task sessionTcpRead(tcp, reads, events)
+  tcp_writer = task sessionTcpWrite(tcp, writes, events)
+  _ <= accepts.send(true)
+  _ <= ticks.send(true)
+
+  mut replay = newReplay(16 * 1024 * 1024)
+  mut inbox = Inbox(received: 0)
+  let pending = Inbox(received: 0)
+  no_writes: List<TcpWrite> = []
+  mut queued = Queue(incoming: no_writes, outgoing: no_writes)
+  let unwritten = 0
+  let peer: SessionPeer | null = null
+  let peer_workers: List<Task<null>> = []
+  let generation = 0
+  let ready = false
+  let peer_reading = false
+  let peer_writing = false
+  no_frames: List<Frame> = []
+  let mut replies = Queue(incoming: no_frames, outgoing: no_frames)
+  let pending_ack: uint64 | null = null
+  let cursor: uint64 = 0
+  let tcp_reading = false
+  let tcp_eof = false
+  let clean_eof = false
+  let tcp_writing = false
+  let close_sent = false
+  let close_received = false
+  let remote_close: uint64 | null = null
+  let close_received_at: int | null = null
+  let ended: int | null = null
+  let detached = clock.nowMs()
+  let status: int in 0..255 = 0
+
+  while true:
+    received_at = close_received_at
+    if received_at is int:
+      if clock.nowMs() >= received_at.add(5000, saturate): break
+
+    closing = remote_close
+    if closing is uint64:
+      if inbox.received == closing:
+        now tcp.close()
+        now tcp_eof = true
+        if ended is null: now ended = clock.nowMs()
+
+    if not tcp_writing and ended is null:
+      job = queuePop(mut queued)
+      if job is TcpWrite:
+        _ <= writes.send(job)
+        now tcp_writing = true
+
+    // Reserve capacity before reading: even the in-flight read fits Replay.
+    if not tcp_reading and not tcp_eof and remote_close is null:
+      space = replay.capacity.sub(replay.length(), saturate)
+      if space > 0:
+        size = if space > maxData(): maxData() else: space
+        _ <= reads.send(size)
+        now tcp_reading = true
+
+    current = peer
+    if current is SessionPeer:
+      if not peer_writing:
+        response = queuePop(mut replies)
+        receipt = pending_ack
+        if response is not null:
+          encoded = encode(response)
+          if encoded is Bytes:
+            _ <= current.writes.send(encoded)
+            now peer_writing = true
+        elif receipt is uint64:
+          encoded = encode(Ack(offset: receipt))
+          if encoded is Bytes:
+            _ <= current.writes.send(encoded)
+            now pending_ack = null
+            now peer_writing = true
+        elif ready and remote_close is null and cursor < replay.sent():
+          remaining = replay.resendChunk(cursor, maxData())
+          if remaining is Bytes:
+            encoded = encode(Data(offset: cursor, bytes: remaining))
+            if encoded is Bytes:
+              _ <= current.writes.send(encoded)
+              now cursor = cursor.add(uint64(remaining.length()), saturate)
+              now peer_writing = true
+        elif ready and clean_eof and remote_close is null and not close_sent:
+          encoded = encode(Close(offset: replay.sent()))
+          if encoded is Bytes:
+            _ <= current.writes.send(encoded)
+            now close_sent = true
+            now peer_writing = true
+      if ready and not peer_reading:
+        _ <= current.reads.send(true)
+        now peer_reading = true
+
+    end = ended
+    if end is int:
+      if clock.nowMs() >= end.add(5000, saturate): break
+      // Flush the last receipt before closing an otherwise drained session.
+      if (
+        tcp_eof
+        and (remote_close is not null or (replay.length() == 0 and (not clean_eof or close_sent)))
+        and not tcp_reading
+        and not tcp_writing
+        and not peer_writing
+        and queueEmpty(replies)
+        and pending_ack is null
+      ):
+        break
+    elif peer is null and clock.nowMs() >= detached.add(12 * 60 * 60 * 1000, saturate):
+      break
+
+    event <= events.receive()
+    if event is null: break
+    let disconnect = false
+    if event:
+      | is Accepted:
+        incoming = event.result
+        if incoming is IoError:
+          now status = 1
+          break
+        await closeSessionPeer(peer, peer_workers)
+        now generation = generation.add(1, saturate)
+        peer_reads = Channel<bool>(capacity: 1)
+        peer_writes = Channel<Bytes>(capacity: 1)
+        now peer_workers = [
+          task sessionPeerRead(incoming, generation, peer_reads, events)
+          task sessionPeerWrite(incoming, generation, peer_writes, events)
+        ]
+        now peer = SessionPeer(stream: incoming, reads: peer_reads, writes: peer_writes)
+        now ready = false
+        now peer_reading = true
+        now peer_writing = false
+        now close_sent = false
+        now close_received = false
+        now replies = Queue(incoming: no_frames, outgoing: no_frames)
+        now pending_ack = null
+        queuePush(mut replies, Hello(session: id, received: inbox.received))
+        // Read Hello while our own Hello is in flight.
+        _ <= peer_reads.send(true)
+        _ <= accepts.send(true)
+      | is PeerClosed: (if event.generation == generation: now disconnect = true)
+      | is PeerWritten: (if event.generation == generation: now peer_writing = false)
+      | is PeerFrame:
+        (
+          if event.generation == generation and peer is SessionPeer:
+            now peer_reading = false
+            frame = event.frame
+            if not ready:
+              (
+                if frame is Hello:
+                  (
+                    if frame.session != id:
+                      now disconnect = true
+                    else:
+                      remaining = replay.resendChunk(frame.received, 0)
+                      if remaining is ReplayGap:
+                        now status = 1
+                        break
+                      elif remaining is BadOffset:
+                        now disconnect = true
+                      else:
+                        now cursor = frame.received
+                        now ready = true
+                  )
+                else:
+                  now disconnect = true
+              )
+            else:
+              (
+                if frame:
+                  | is Hello: now disconnect = true
+                  | is Data:
+                    mut next = pending
+                    bytes = now next.accept(frame)
+                    if close_received:
+                      now disconnect = true
+                    elif bytes is BadOffset:
+                      now disconnect = true
+                    elif remote_close is not null and next.received != pending.received:
+                      // A new peer may replay held bytes before repeating Close.
+                      now disconnect = true
+                    elif bytes.length() == 0:
+                      // Resends still need a receipt while the final output drains.
+                      now pending_ack = inbox.received
+                    elif ended is not null:
+                      now disconnect = true
+                    elif bytes.length() > replay.capacity.sub(unwritten, saturate):
+                      // Only TCP-written bytes are acknowledged. The peer's
+                      // 16 MiB replay bounds queued + in-flight new bytes;
+                      // exceeding it is a protocol error, never a read pause.
+                      now disconnect = true
+                    else:
+                      now pending = next
+                      now unwritten = unwritten.add(bytes.length(), saturate)
+                      queuePush(mut queued, TcpWrite(bytes: bytes, received: pending.received))
+                  | is Ack:
+                    result = now replay.ack(frame.offset)
+                    if result is BadOffset:
+                      now disconnect = true
+                    elif cursor < replay.base:
+                      now cursor = replay.base
+                  | is Ping: queuePush(mut replies, Pong(nonce: frame.nonce))
+                  | is Pong: pass
+                  | is Close:
+                    // Close follows all Data, including queued TCP writes.
+                    if frame.offset != pending.received:
+                      now disconnect = true
+                    else:
+                      now remote_close = frame.offset
+                      now close_received = true
+                      // Keep draining TCP within the original arrival bound,
+                      // including across another Close or a replacement peer.
+                      if close_received_at is null:
+                        now close_received_at = clock.nowMs()
+                      now pending_ack = inbox.received
+              )
+        )
+      | is TcpRead:
+        now tcp_reading = false
+        bytes = event.result
+        if bytes is Bytes:
+          result = now replay.add(bytes)
+          if result is ReplayFull:
+            now status = 1
+            break
+        else:
+          now tcp_eof = true
+          now clean_eof = bytes is null
+          if ended is null: now ended = clock.nowMs()
+          now tcp.close()
+      | is TcpWritten:
+        now tcp_writing = false
+        if event.failed:
+          // A failed write can precede readable output. Drain reads to EOF
+          // within the original deadline before closing the shared stream.
+          (if ended is null: now ended = clock.nowMs())
+        else:
+          // Pending offsets survive reconnects, but Hello and Ack advertise
+          // only successful writes, including jobs from the previous peer.
+          now inbox.received = event.received
+          now unwritten = unwritten.sub(event.size, saturate)
+          // A blocked peer writer needs only the latest cumulative receipt.
+          if peer is SessionPeer:
+            now pending_ack = event.received
+      | is SessionTick: _ <= ticks.send(true)
+
+    if disconnect:
+      await closeSessionPeer(peer, peer_workers)
+      now peer_workers = []
+      now peer = null
+      now ready = false
+      now peer_reading = false
+      now peer_writing = false
+      now close_sent = false
+      now replies = Queue(incoming: no_frames, outgoing: no_frames)
+      now pending_ack = null
+      now detached = clock.nowMs()
+
+  // Release event senders before joining workers: no coordinator remains.
+  now events.close()
+  now accepts.close()
+  now ticks.close()
+  now reads.close()
+  now writes.close()
+  now tcp.close()
+  await closeSessionPeer(peer, peer_workers)
+  await tcp_reader
+  await tcp_writer
+  await timer
+  // An accept can race with shutdown. Close any stream already queued.
+  while event <:= events.receive():
+    if event is Accepted:
+      stream = event.result
+      if stream is Stream: now stream.close()
+  // Unlink only after stream workers and the timer end. Closing the listener
+  // wakes a parked accept; its worker closes any stream it cannot deliver.
+  now listener.close()
+  await acceptor
+  status

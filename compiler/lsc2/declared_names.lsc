@@ -1,0 +1,560 @@
+// Names a library declares and reads:
+// `@declares(kind: "bool")` marks a function whose `name` parameter
+// declares a name of that kind, and `@reads(kinds: ["bool"])` one whose
+// `name` parameter reads one. lsc/flags marks `boolFlag` and the other
+// constructors, and `getBool` and the other getters, so a read by a
+// literal name that no declaration in the program gives, as
+// `read.getBool("dyr")`, is an error: a renamed or misspelled flag would
+// otherwise read as whatever the program's fallback was.
+//
+// 1. The catalog checks each annotation where it is written
+//    (`checkNamesArgs`) and, per module, that every kind a `@reads`
+//    names is one a `@declares` of the same module declares
+//    (`checkNameKinds`), so a misspelled label fails at once. That runs
+//    under `--lib` too.
+// 2. `declaredNamesCheck`, from checkEnd, joins the program's calls: a
+//    whole program only, never a library checked alone (`start.library`),
+//    whose reads may be of a `Parsed` its caller declared. It reads
+//    `typer.all_calls`, which a kept module's run restores with its
+//    entries (check_cache.lsc), so a module the cache keeps is joined as
+//    one it checks, and the join itself is never stored: an edit anywhere
+//    is seen on the next check.
+// 3. A `@declares` call whose `name` isn't a string literal (a helper, a
+//    loop) turns the check off for its module's kind in this program:
+//    the rule says nothing rather than guess.
+//
+// 4. The struct form:
+//    `@reads(fields_of: "codec", types: {bool: "bool", ...})` marks a
+//    function, as `flags.values<T>(read, codec: json.Codec<T>)`, that
+//    reads one name per field of the struct its `codec` parameter's type
+//    argument is at a call. Each field without a default is a read of a
+//    name `n` with `n.replace("-", "_") == field`, of the kind `types:`
+//    maps the field's type to (its type without `| null`); a field of a
+//    type the map lacks is an error at the call.
+//
+// Kinds are scoped by the annotated function's module (`lsc::flags::`),
+// so another library's labels never meet these.
+
+// What a function's `@declares` or `@reads` says.
+struct NamesRule:
+  declares: bool
+  kinds: List<str>
+  module: str
+  // The index of the `name` parameter among the call's arguments, the
+  // receiver first for a method.
+  at: int
+  // The function's own name, for a message.
+  short: str
+  // The struct form: whether it reads its struct's fields, the
+  // index of its type argument among the call's, and its type map.
+  fields: bool
+  type_at: int
+  types: Map<str, str>
+  // The map's types in the order written, so a hint names the first
+  // that reads a kind (`str` before `Bytes`).
+  type_order: List<str>
+
+// The `@declares` and `@reads` functions of the program, by linked name.
+fn namesRules(program: Program, sigs: Map<str, Sig>) -> Map<str, NamesRule>:
+  mut out = Map<str, NamesRule>()
+  for fid in program.functions:
+    f = program.nodes.get(fid) ?: continue
+    meta = metaKids(program, fid)
+    declared = annotationIn(program, meta, "declares")
+    read = annotationIn(program, meta, "reads")
+    if declared < 0 and read < 0: continue
+    sig = sigs.get(f.text) ?: continue
+    item = f.text.split("::").last() ?: f.text
+    short = item.split(".").last() ?: item
+    // `read` is -1 when there is no `@reads`, whose arguments are none.
+    fields_of = labeledArg(program, read, "fields_of")
+    if fields_of.kind == "string":
+      at = sig.names.indexOf(fields_of.raw) ?: continue
+      type_at = namesTypeArgAt(sig, at) ?: continue
+      mut types = Map<str, str>()
+      mut kinds: List<str> = []
+      mut type_order: List<str> = []
+      for (key, kind) in namesMapPairs(labeledArg(program, read, "types")) ?: []:
+        now types[key] = kind
+        now type_order.push(key)
+        if not kinds.contains(kind): now kinds.push(kind)
+      now out[
+        f.text
+      ] = NamesRule(
+        declares: false
+        kinds: kinds
+        module: modulePrefixOf(f.text)
+        at: at
+        short: short
+        fields: true
+        type_at: type_at
+        types: types
+        type_order: type_order
+      )
+      continue
+    at = sig.names.indexOf("name") ?: continue
+    let kinds: List<str> = []
+    if declared >= 0:
+      arg = labeledArg(program, declared, "kind")
+      now kinds = [arg.raw]
+    else:
+      now kinds = namesListTexts(labeledArg(program, read, "kinds")) ?: []
+    now out[
+      f.text
+    ] = NamesRule(
+      declares: declared >= 0
+      kinds: kinds
+      module: modulePrefixOf(f.text)
+      at: at
+      short: short
+      fields: false
+      type_at: -1
+      types: Map<str, str>()
+      type_order: []
+    )
+  out
+
+// The index, among `sig`'s type parameters, of the one parameter `at`'s
+// type takes as its argument, as `T` in `json.Codec<T>`; null when its
+// type takes none of them.
+fn namesTypeArgAt(sig: Sig, at: int) -> int | null:
+  text = (sig.params.get(at) ?: return null).text
+  let i = 0
+  for p in sig.type_params:
+    if text.endsWith("<" + p + ">"): return i
+    now i = i.add(1, saturate)
+  null
+
+// A string literal's text, or null for any other argument.
+fn namesLiteral(program: Program, id: int) -> str | null:
+  n = program.nodes.get(id) ?: return null
+  if n.kind != "string": return null
+  n.data.text() catch null
+
+// One literal declaration, for a message that names it.
+struct NameDeclared:
+  kind: str
+  short: str
+  line: int
+  col: int
+
+// The join: the first read by a literal
+// name, or by a struct's field, that no declaration of its module and
+// one of its kinds gives, as a Diagnostic; null when there is none.
+fn declaredNamesCheck(
+  mut env: Env
+  linked: Program
+  program: Program
+  sigs: Map<str, Sig>
+  calls: Map<int, CallInstance>
+) -> null | Diagnostic:
+  // The annotations as the link left them (the catalog reads the same);
+  // the calls' nodes as the check typed them.
+  rules = namesRules(linked, sigs)
+  if rules.length() == 0: return null
+  // module + "\n" + kind + "\n" + name, and module + "\n" + kind for a
+  // declaration that isn't a literal.
+  mut declared = Map<str, List<NameDeclared>>()
+  mut unseen = Map<str, bool>()
+  mut reads: List<(int, NamesRule, str)> = []
+  mut field_reads: List<(int, NamesRule, CallInstance)> = []
+  for id, call in calls:
+    rule = rules.get(call.name) ?: continue
+    if rule.fields:
+      now field_reads.push((id, rule, call))
+      continue
+    node = program.nodes.get(id) ?: continue
+    arg = node.kids.get(rule.at) ?: continue
+    text = namesLiteral(program, arg)
+    if rule.declares:
+      kind = rule.kinds.get(0) ?: continue
+      if text is str:
+        key = rule.module + "\n" + text
+        mut list = declared.get(key) ?: []
+        now list.push(NameDeclared(kind: kind, short: rule.short, line: node.line, col: node.col))
+        now declared[key] = list
+      else:
+        now unseen[rule.module + "\n" + kind] = true
+    elif text is str:
+      now reads.push((id, rule, text))
+  // What to write instead: the names each kind declares (for "did you
+  // mean"), and the functions that read and declare each kind.
+  mut names_of = Map<str, List<str>>()
+  // module + "\n" + a name with `_` for `-`: the names a field meets.
+  mut as_field = Map<str, List<str>>()
+  for key, list in declared:
+    parts = key.split("\n")
+    name = parts.get(1) ?: ""
+    for d in list:
+      at = (parts.get(0) ?: "") + "\n" + d.kind
+      mut held = names_of.get(at) ?: []
+      if not held.contains(name): now held.push(name)
+      now names_of[at] = held
+    field_key = (parts.get(0) ?: "") + "\n" + name.replace("-", "_")
+    mut meets = as_field.get(field_key) ?: []
+    if not meets.contains(name): now meets.push(name)
+    now as_field[field_key] = meets
+  mut readers = Map<str, List<str>>()
+  mut makers = Map<str, List<str>>()
+  for _, rule in rules:
+    if rule.fields: continue
+    for k in rule.kinds:
+      at = rule.module + "\n" + k
+      mut list = (if rule.declares: makers.get(at) else: readers.get(at)) ?: []
+      if not list.contains(rule.short): now list.push(rule.short)
+      if rule.declares: now makers[at] = list else: now readers[at] = list
+  mut problems: List<Diagnostic> = []
+  for (id, rule, name) in reads:
+    let off = false
+    for k in rule.kinds:
+      if unseen.has(rule.module + "\n" + k): now off = true
+    if off: continue
+    found = declared.get(rule.module + "\n" + name) ?: []
+    let matched = false
+    for d in found:
+      if rule.kinds.contains(d.kind): now matched = true
+    if matched: continue
+    node = program.nodes.get(id) ?: continue
+    let d = diagnostic(node.line, node.col, "")
+    if other := found.get(0):
+      getters = readers.get(rule.module + "\n" + other.kind) ?: []
+      message = (
+        f'`${rule.short}("${name}")` reads ${namesKindsText(rule.kinds)}, but `${name}` is declared as ${namesArticled(other.kind)}'
+        + (
+          if getters.length() > 0:
+            f': read it with ${namesOrText(getters, name, "")}'
+          else:
+            f'; no function of this module reads the kind `${other.kind}`'
+        )
+      )
+      now d = Diagnostic(
+        ...d
+        message: message
+        note: f'`${name}` is declared here, with `${other.short}`'
+        note_line: other.line
+        note_col: other.col
+      )
+    else:
+      let candidates: List<str> = []
+      for k in rule.kinds:
+        now candidates = candidates.concat(names_of.get(rule.module + "\n" + k) ?: [])
+      let instead = ""
+      if near := suggestClosest(name, candidates):
+        now instead = f'; did you mean `${near}`?'
+      else:
+        let ways: List<str> = []
+        for k in rule.kinds:
+          now ways = ways.concat(makers.get(rule.module + "\n" + k) ?: [])
+        if ways.length() > 0: now instead = f'; declare it with ${namesOrText(ways, name, ", ...")}'
+      message = (
+        f'`${rule.short}("${name}")` reads ${namesKindsText(rule.kinds)}, but nothing in this program declares `${name}`${instead}'
+        + " (a misread fails at run time, or reads as the fallback a `catch` gives)"
+      )
+      now d = Diagnostic(...d, message: message)
+    now problems.push(d)
+  for (id, rule, call) in field_reads:
+    node = program.nodes.get(id) ?: continue
+    given = call.args.get(rule.type_at) ?: continue
+    if not env.isStruct(given.ty): continue
+    struct_name = env.info(given.ty).name
+    defaulted = namesDefaulted(program, env, struct_name)
+    for field in now env.fields(given.ty):
+      if defaulted.contains(field.name): continue
+      type_text = namesFieldTypeText(mut env, field.declared.ty)
+      let kind = ""
+      if mapped := rule.types.get(type_text):
+        now kind = mapped
+      else:
+        mut shown: List<str> = []
+        for key, _ in rule.types:
+          now shown.push(f'`${key}`')
+        now problems.push(
+          diagnostic(
+            node.line
+            node.col
+            f'`${rule.short}` can\'t read a field of type `${type_text}`: `${struct_name}.${field.name}` is one; the fields it reads are of type ${namesOrList(shown.sorted())}, or have a default'
+          )
+        )
+        continue
+      if unseen.has(rule.module + "\n" + kind): continue
+      meets = as_field.get(rule.module + "\n" + field.name) ?: []
+      let other: NameDeclared | null = null
+      let other_name = ""
+      let matched = false
+      for name in meets:
+        for d in declared.get(rule.module + "\n" + name) ?: []:
+          if d.kind == kind:
+            now matched = true
+          elif other == null:
+            now other = d
+            now other_name = name
+      if matched: continue
+      flag = field.name.replace("_", "-")
+      names = if flag == field.name: flag else: f'${flag}` or `${field.name}'
+      if found := other:
+        let fit_type = ""
+        for key in rule.type_order:
+          if fit_type == "" and (rule.types.get(key) ?: "") == found.kind: now fit_type = key
+        fix = if fit_type != "":
+          f'give the field the type `${fit_type}`'
+        else:
+          f'declare `${other_name}` as ${namesArticled(kind)}'
+        now problems.push(
+          Diagnostic(
+            ...diagnostic(
+              node.line
+              node.col
+              f'`${rule.short}` reads field `${struct_name}.${field.name}` as ${namesArticled(kind)}, but `${other_name}` is declared as ${namesArticled(found.kind)}: ${fix}'
+            )
+            note: f'`${other_name}` is declared here, with `${found.short}`'
+            note_line: found.line
+            note_col: found.col
+          )
+        )
+        continue
+      let instead = ""
+      mut candidates: List<str> = []
+      for n in names_of.get(rule.module + "\n" + kind) ?: []:
+        now candidates.push(n.replace("-", "_"))
+      if near := suggestClosest(field.name, candidates):
+        now instead = f'; did you mean a field `${near}`?'
+      else:
+        ways = makers.get(rule.module + "\n" + kind) ?: []
+        if ways.length() > 0:
+          now instead = f'; declare it with ${namesOrText(ways, flag, ", ...")}, or give the field a default'
+      now problems.push(
+        diagnostic(
+          node.line
+          node.col
+          f'`${rule.short}` reads field `${struct_name}.${field.name}` as ${namesArticled(kind)}, but nothing in this program declares `${names}`${instead} (a misread fails at run time)'
+        )
+      )
+  namesFirst(problems)
+
+// The first of `problems` by place, with how many more there are.
+fn namesFirst(problems: List<Diagnostic>) -> null | Diagnostic:
+  let first: Diagnostic | null = null
+  for d in problems:
+    if f := first:
+      (if d.line < f.line or (d.line == f.line and d.col < f.col): now first = d)
+    else:
+      now first = d
+  if d := first:
+    more = problems.length().sub(1, saturate)
+    if more > 0: return Diagnostic(...d, message: d.message + f' (and ${more} more such reads)')
+    return d
+  null
+
+// The fields of struct `name` that have a default, which `values`
+// leaves to it when nothing declares them.
+fn namesDefaulted(program: Program, env: Env, name: str) -> List<str>:
+  mut out: List<str> = []
+  d = env.definition(name) ?: return out
+  for id in program.structs:
+    s = program.nodes.get(id) ?: continue
+    // Line and column are each file's own; a struct node's text is the
+    // IR name the env uses (`frames::Given` in a module, `Given` at the
+    // root), so the name tells apart two structs at one place in two
+    // modules (reviews 839852, 840023).
+    if s.line != d.line or s.col != d.col or s.text != name:
+      continue
+    for fd in fieldDecls(program, id):
+      f = program.nodes.get(fd) ?: continue
+      if program.defaults.has(fd): now out.push(f.text)
+  out
+
+// A field's type as a `types:` map names it: its text, without a
+// `| null` beside one other member.
+fn namesFieldTypeText(mut env: Env, ty: int) -> str:
+  if env.kind(ty) == "union":
+    mut kept: List<Declared> = []
+    for p in env.parts(ty):
+      if p.ty != tyNull(): now kept.push(p)
+    if kept.length() == 1: return env.text((kept.get(0) ?: env.plain(tyNever())).ty)
+  env.text(ty)
+
+// `f("name")` or `g("name")` for each function, in order, with `rest`
+// after the name (`, ...` for a declaration's other arguments).
+fn namesOrText(functions: List<str>, name: str, rest: str) -> str:
+  mut out: List<str> = []
+  for f in functions.sorted():
+    now out.push(f'`${f}("${name}"${rest})`')
+  joinTexts(out, " or ")
+
+fn namesArticled(kind: str) -> str:
+  first = kind.slice(0, 1) ?: ""
+  if "aeiou".contains(first): "an " + kind else: "a " + kind
+
+fn namesKindsText(kinds: List<str>) -> str:
+  mut out: List<str> = []
+  for k in kinds:
+    now out.push(namesArticled(k))
+  joinTexts(out, " or ")
+
+// The catalog's check of one `@declares` or `@reads`: `@declares(kind: "<label>")` or `@reads(kinds: ["<label>",
+// ...])`, on a function that has a parameter `name`; or the struct form
+// `@reads(fields_of: "<parameter>", types: {<type>: "<label>",
+// ...})`, on a function whose parameter that names takes one of its
+// type parameters, as `codec: json.Codec<T>`.
+fn checkNamesArgs(program: Program, annotation: int, fid: int, item: str) -> null | Diagnostic:
+  a = program.nodes.get(annotation) ?: noNode()
+  args = catalogArgs(program, annotation)
+  f = program.nodes.get(fid) ?: noNode()
+  if a.text == "reads" and args.length() > 0:
+    let struct_form = false
+    for arg in args:
+      if arg.labeled and (arg.label == "fields_of" or arg.label == "types"): now struct_form = true
+    if struct_form: return checkNamesFieldsArgs(program, a, args, fid, item)
+  want = if a.text == "declares": "kind" else: "kinds"
+  example = if a.text == "declares":
+    "`@declares(kind: \"bool\")`"
+  else:
+    "`@reads(kinds: [\"bool\"])`, or `@reads(fields_of: \"codec\", types: {bool: \"bool\"})`"
+  let ok = args.length() == 1
+  if arg := args.get(0):
+    if not arg.labeled or arg.label != want: now ok = false
+    if a.text == "declares" and arg.kind != "string": now ok = false
+    if a.text == "reads":
+      texts = namesListTexts(arg)
+      if not (texts is List<str>) or texts.length() == 0: now ok = false
+  if not ok: return diagnostic(a.line, a.col, f'`@${a.text}` takes one argument, as ${example}')
+  for kid in f.kids:
+    k = program.nodes.get(kid) ?: continue
+    if k.kind == "param" and k.text == "name": return null
+  diagnostic(
+    a.line
+    a.col
+    f'`@${a.text}` reads the parameter `name`, and `${catalogPath(item)}` has none'
+  )
+
+// The struct form's arguments: `fields_of:` a string naming a parameter
+// whose type takes a type parameter of the function, and `types:` a map
+// of at least one type to a kind's label.
+fn checkNamesFieldsArgs(
+  program: Program
+  a: Node
+  args: List<CatalogArg>
+  fid: int
+  item: str
+) -> null | Diagnostic:
+  example = "`@reads(fields_of: \"codec\", types: {bool: \"bool\"})`"
+  f = program.nodes.get(fid) ?: noNode()
+  let ok = args.length() == 2
+  let param = ""
+  let pairs = 0
+  for arg in args:
+    if not arg.labeled:
+      now ok = false
+    elif arg.label == "fields_of":
+      if arg.kind != "string": now ok = false
+      now param = arg.raw
+    elif arg.label == "types":
+      found = namesMapPairs(arg)
+      if found is List<(str, str)>:
+        now pairs = found.length()
+        mut seen: List<str> = []
+        for (key, _) in found:
+          if seen.contains(key):
+            return diagnostic(
+              arg.line
+              arg.col
+              f'`@reads(types: {...})` maps `${key}` twice: give each type one kind'
+            )
+          now seen.push(key)
+      else:
+        now ok = false
+    else:
+      now ok = false
+  if not ok or param == "" or pairs == 0:
+    return diagnostic(
+      a.line
+      a.col
+      f'`@reads` in its struct form takes `fields_of:` and `types:`, as ${example}'
+    )
+  // A function's names are its type parameters (parser.lsc).
+  type_params = program.names.get(fid) ?: []
+  for kid in f.kids:
+    k = program.nodes.get(kid) ?: continue
+    if k.kind != "param" or k.text != param: continue
+    shown = catalogTypeText(program, k.kids.get(0) ?: -1)
+    for p in type_params:
+      if shown.endsWith("<" + p + ">"): return null
+    return diagnostic(
+      a.line
+      a.col
+      f'`@reads(fields_of: "${param}")` reads the struct that the type of `${param}` takes, as `json.Codec<T>`, and `${shown}` takes none of `${catalogPath(item)}`\'s type parameters'
+    )
+  diagnostic(
+    a.line
+    a.col
+    f'`@reads(fields_of: "${param}")` names a parameter, and `${catalogPath(item)}` has no `${param}`'
+  )
+
+// A map argument's pairs, each a key's text and its value's, as
+// `{bool: "bool", "List<str>": "list"}` gives them (its items are kind
+// and text in turns, the key's then the value's); null when it isn't a
+// map whose values are strings.
+fn namesMapPairs(arg: CatalogArg) -> List<(str, str)> | null:
+  if arg.kind != "map": return null
+  mut out: List<(str, str)> = []
+  let i = 0
+  while i.add(3, saturate) < arg.items.length():
+    key_kind = arg.items.get(i) ?: ""
+    if key_kind != "word" and key_kind != "string" and key_kind != "type": return null
+    if (arg.items.get(i.add(2, saturate)) ?: "") != "string": return null
+    now out.push((arg.items.get(i.add(1, saturate)) ?: "", arg.items.get(i.add(3, saturate)) ?: ""))
+    now i = i.add(4, saturate)
+  out
+
+// Per module, each kind a `@reads` names is one a `@declares` of that
+// module declares: a misspelled label is an error at once, not a rule
+// that never fires.
+fn checkNameKinds(program: Program) -> null | Diagnostic:
+  mut declared = Map<str, bool>()
+  mut reads: List<(str, int)> = []
+  for fid in program.functions:
+    f = program.nodes.get(fid) ?: continue
+    meta = metaKids(program, fid)
+    module = modulePrefixOf(f.text)
+    d = annotationIn(program, meta, "declares")
+    if d >= 0: now declared[module + "\n" + labeledArg(program, d, "kind").raw] = true
+    r = annotationIn(program, meta, "reads")
+    if r >= 0: now reads.push((module, r))
+  for (module, r) in reads:
+    arg = labeledArg(program, r, "kinds")
+    for k in namesListTexts(arg) ?: []:
+      if not declared.has(module + "\n" + k):
+        return diagnostic(
+          arg.line
+          arg.col
+          f'`@reads(kinds: [...])`: no function of this module declares the kind `${k}` with `@declares(kind: "${k}")`'
+        )
+    // The struct form's map, alike.
+    types = labeledArg(program, r, "types")
+    for (key, k) in namesMapPairs(types) ?: []:
+      if not declared.has(module + "\n" + k):
+        return diagnostic(
+          types.line
+          types.col
+          f'`@reads(types: {...})`: `${key}` maps to the kind `${k}`, and no function of this module declares it with `@declares(kind: "${k}")`'
+        )
+  null
+
+// A list argument's strings, as `["bool", "int"]` gives them (its items
+// are kind and text in turns); null when it isn't a list of strings.
+fn namesListTexts(arg: CatalogArg) -> List<str> | null:
+  if arg.kind != "list": return null
+  mut out: List<str> = []
+  let i = 0
+  while i < arg.items.length():
+    if (arg.items.get(i) ?: "") != "string": return null
+    now out.push(arg.items.get(i.add(1, saturate)) ?: "")
+    now i = i.add(2, saturate)
+  out
+
+// `a`, `a or b`, or `a, b or c`.
+fn namesOrList(items: List<str>) -> str:
+  if items.length() <= 1: return items.get(0) ?: ""
+  joinTexts(items.slice(0, items.length().sub(1, saturate)) ?: [], ", ") +
+  " or " +
+  (items.last() ?: "")

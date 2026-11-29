@@ -1,0 +1,324 @@
+// The typed client (docs/l10-web.md, "Typed client"): a struct that carries
+// `@route(post: "/v1/ack", reply: AckResult)` is sent with
+// `web.call<AckRequest>(client, req)`, which gives
+// `AckResult | web.Refused | web.BadReply | web.SendFailed`.
+//
+// lsc derives, where a call names the request type, a pure function that
+// gives the route's parts from the request: its method, its path with each
+// `:name` and `*name` filled from the field of that name, its query (a
+// GET's other fields) and its body (any other method's JSON, without the
+// fields the path holds). This file builds the `http.Request` from those
+// parts (`routeRequest`), sends it (`send`, the one function here that
+// uses `net` directly; `callText` and `routeCall` pass it to `send`) and
+// reads the reply through the codec of the route's `reply:` type
+// (`routeReply`). The linker writes
+//
+//   web.request<T>(c, req, key:, query:, route:)  as  web.routeRequest(c, parts, key, query)
+//   web.reply<T>(got, route:)                     as  web.routeReply(got, codec)
+//   web.call<T>(c, req, ..., timeout_ms:, deadline_ns:)
+//                                                 as  web.routeCall(c, parts, key, query, codec, timeout_ms, deadline_ns)
+//
+// where `parts` is the derived function's call on `req` and `codec` is
+// `json.codec<R>()` of the route's reply type. No derived function holds a
+// capability: `routeCall` is ordinary source, here.
+
+import http
+import json
+import url
+
+// A server to call: its host and port, and the bearer token every request
+// carries in its `Authorization` header ("" sends none).
+pub struct Client:
+  host: str
+  port: int in 1..65535
+  token: str
+
+// A reply as it came: its status, its headers and its body's text.
+pub struct Answer:
+  status: int
+  headers: List<http.Header>
+  body: str
+
+// Why a request got no reply. `reached` is false when no connection was
+// made, so the server cannot have the request; true when the connection
+// was made and the failure came while writing the request or reading the
+// reply, so the server may have acted on it.
+pub struct SendFailed:
+  message: str
+  reached: bool
+
+// A 4xx or 5xx reply. Where its body is an RFC 9457 problem, `title`,
+// `detail` and `code` (the member a client branches on, `web.problem`'s)
+// are its members, each "" where it has none; `text` is the body as it
+// came, whatever it holds.
+pub struct Refused:
+  status: int
+  title: str
+  detail: str
+  code: str
+  text: str
+
+// A 2xx reply whose body is not the route's `reply:` type: a server of
+// another build, or a body cut short. `message` is the decode's.
+pub struct BadReply:
+  status: int
+  text: str
+  message: str
+
+// What the derived function of a route gives (`routeRequest`): the method;
+// the path's pieces, each a text and how it goes in the path (0 as it is,
+// a pattern's own text; 1 one segment, percent-encoded with its `/`; 2 a
+// `*name`'s rest, each segment percent-encoded and its `/` kept); the
+// query's names and values, as they are; and the body's JSON, or null.
+pub type RouteParts = (str, List<(str, int)>, List<(str, str)>, str | null)
+
+// The path the parts give, each filled piece percent-encoded.
+fn routePath(pieces: List<(str, int)>) -> str:
+  let path = ""
+  for piece in pieces:
+    (text, how) = piece
+    if how == 0:
+      now path = path + text
+    elif how == 1:
+      now path = path + url.encodeComponent(text)
+    else:
+      mut segments: List<str> = []
+      for s in text.split("/"):
+        now segments.push(url.encodeComponent(s))
+      now path = path + segments.join("/")
+  path
+
+// A query value as the post office's hand client sends it: its bytes as
+// they are but `%`, `&`, `=`, `#`, `+`, space and the control bytes, which
+// are percent-encoded. A byte past ASCII stays as it is, so
+// `http.encodeRequest` refuses the request rather than a server that does
+// not decode reading another value.
+pub fn queryText(text: str) -> str:
+  mut out = Bytes.withCapacity(text.length())
+  for b in text.bytes():
+    c = int(b)
+    if c == 37 or c == 38 or c == 61 or c == 35 or c == 43 or c <= 32 or c == 127:
+      now out.push(uint8(37))
+      now out.push(hexDigit(c / 16))
+      now out.push(hexDigit(c % 16))
+    else:
+      now out.push(b)
+  got = out.text()
+  if got is str: return got
+  text
+
+fn hexDigit(n: int) -> uint8:
+  digits = "0123456789ABCDEF".bytes()
+  digits.get(n) ?: uint8(48)
+
+// `?a=1&b=2`, or "" for no pair.
+fn queryOf(pairs: List<(str, str)>) -> str:
+  if pairs.length() == 0: return ""
+  mut items: List<str> = []
+  for pair in pairs:
+    (name, value) = pair
+    now items.push(queryText(name) + "=" + queryText(value))
+  "?" + items.join("&")
+
+// The request a route's parts give for `client`: the derived query, then
+// `query`'s pairs; `Content-Type: application/json` with a body; and
+// `Idempotency-Key` when `key` is not "". The bearer goes on at `send`.
+// `web.request<T>(client, req, key:, query:, route:)` is this over the
+// derived parts of `req`.
+pub fn routeRequest(
+  client: Client
+  parts: RouteParts | json.JsonError
+  key: str
+  query: List<(str, str)>
+) -> http.Request | json.JsonError:
+  if parts is json.JsonError: return parts
+  (method, pieces, derived, body) = parts
+  mut pairs = derived
+  for pair in query:
+    now pairs.push(pair)
+  path = routePath(pieces) + queryOf(pairs)
+  let req = http.request(method, http.authority(client.host, Port(client.port)), path)
+  if body is str: now req = req.header("Content-Type", "application/json").withBody(body.bytes())
+  if key != "": now req = req.header("Idempotency-Key", key)
+  req
+
+// The milliseconds a wait may take: until `deadline_ns` (on
+// `clock.monoNs()`) where one is given, rounded up, and 0 once it has
+// passed; else `each_ms`.
+fn waitMs[clock](deadline_ns: int | null, each_ms: int) -> int:
+  deadline = deadline_ns ?: return each_ms
+  left_ns = deadline.sub(clock.monoNs(), saturate)
+  if left_ns <= 0: return 0
+  (left_ns.sub(1, saturate) / 1000000).add(1, saturate)
+
+fn timedOut(reached: bool) -> SendFailed:
+  SendFailed(message: "timed out", reached: reached)
+
+// Sends `request` to `client` with its bearer, and reads the whole reply.
+// With `deadline_ns` (on `clock.monoNs()`), that one deadline bounds the
+// connect, the write and every read together, as a mail daemon's call helper
+// does; without, each read and the write wait at most `timeout_ms`. The
+// connect waits at most 5 s, or the time left when that is less. A
+// `timeout_ms` of 0 or less fails each wait at once.
+pub fn send[net, clock](
+  client: Client
+  request: http.Request
+  timeout_ms: int
+  deadline_ns: int | null
+) -> Answer | SendFailed:
+  let req = request
+  if client.token != "": now req = req.header("Authorization", "Bearer " + client.token)
+  encoded = http.encodeRequest(req)
+  if encoded is http.HttpError:
+    return SendFailed(message: "http: " + encoded.message, reached: false)
+  connect_ms = waitMs(deadline_ns, 5000).min(5000)
+  if connect_ms <= 0: return timedOut(false)
+  conn <= net.connect(client.host, Port(client.port), timeout_ms: connect_ms)
+  if conn is IoError: return SendFailed(message: conn.message, reached: false)
+  let c = conn
+  got <= exchange(c, encoded, req.method, timeout_ms, deadline_ns)
+  now c.close()
+  got
+
+// The write of `encoded` on `c` and the whole answer, each wait as
+// `waitMs` gives it.
+// Exchanges one pre-encoded HTTP request on an already connected stream.
+// `encoded` must be a complete http.encodeRequest result; `method` must
+// match that request (HEAD controls response-body decoding). No auth headers
+// or other bytes are added here. The caller owns the stream and must close
+// it after either result; no connection pooling or retry is performed.
+// `deadline_ns` is an absolute clock.monoNs deadline across write and reads.
+// To budget I/O alone, encode and connect first, then compute it immediately
+// before this call. Preparation is not charged retroactively. With null,
+// timeout_ms bounds each write/read separately, not the whole exchange.
+// Once connected, any SendFailed has reached=true, even before the first byte.
+pub fn exchange[clock](
+  c: Stream
+  encoded: Bytes
+  method: str
+  timeout_ms: int
+  deadline_ns: int | null
+) -> Answer | SendFailed:
+  write_ms = waitMs(deadline_ns, timeout_ms)
+  if write_ms <= 0: return timedOut(true)
+  written <= c.write(encoded, timeout_ms: write_ms)
+  if written is IoError: return SendFailed(message: written.message, reached: true)
+  mut parser = http.responseParser()
+  let head: http.Head | null = null
+  while head is null:
+    chunk <= readSome(c, timeout_ms, deadline_ns)
+    if chunk is SendFailed: return chunk
+    if chunk is null:
+      return SendFailed(
+        message: "http: the connection closed before the response head ended"
+        reached: true
+      )
+    found = now parser.feed(chunk)
+    if found is http.HttpError: return SendFailed(message: "http: " + found.message, reached: true)
+    if found is http.Head: now head = found
+  got = head
+  made = http.bodyDecoder(got, method)
+  if made is http.HttpError: return SendFailed(message: "http: " + made.message, reached: true)
+  mut decoder = made
+  mut out = Bytes.withCapacity(0)
+  let data = parser.rest
+  while not decoder.done:
+    if data.length() == 0:
+      chunk <= readSome(c, timeout_ms, deadline_ns)
+      if chunk is SendFailed: return chunk
+      if chunk is null:
+        ended = decoder.finish()
+        if ended is http.HttpError:
+          return SendFailed(message: "http: " + ended.message, reached: true)
+        break
+      now data = chunk
+    piece = now decoder.feed(data)
+    if piece is http.HttpError: return SendFailed(message: "http: " + piece.message, reached: true)
+    now out.append(piece)
+    now data = Bytes.withCapacity(0)
+  text = out.text()
+  if text is Utf8Error: return SendFailed(message: "the reply is not UTF-8", reached: true)
+  Answer(status: got.status, headers: got.headers.list, body: text)
+
+// One read of `c`, waiting as `waitMs` gives.
+fn readSome[clock](
+  c: Stream
+  timeout_ms: int
+  deadline_ns: int | null
+) -> Bytes | null | SendFailed:
+  left = waitMs(deadline_ns, timeout_ms)
+  if left <= 0: return timedOut(true)
+  got <= c.read(max: 65536, timeout_ms: left)
+  if got is IoError: return SendFailed(message: got.message, reached: true)
+  got
+
+// Sends `text` as it is, with no decode and no encode: for a body another
+// host wrote, or a reply printed as it came. A text goes with
+// `Content-Type: application/json`; null sends no body.
+pub fn callText[net, clock](
+  client: Client
+  method: str
+  path: str
+  text: str | null
+  timeout_ms: int
+  deadline_ns: int | null
+  key: str = ""
+) -> Answer | SendFailed:
+  let req = http.request(method, http.authority(client.host, Port(client.port)), path)
+  if text is str: now req = req.header("Content-Type", "application/json").withBody(text.bytes())
+  if key != "": now req = req.header("Idempotency-Key", key)
+  got <= send(client, req, timeout_ms, deadline_ns)
+  got
+
+// The member `name` of the object `doc`'s root, as text, or "".
+fn memberText(doc: json.Doc, name: str) -> str:
+  got = doc.getString(doc.root(), name)
+  if got is str: return got
+  ""
+
+// A 4xx or 5xx reply as a `Refused`, reading its problem where the body
+// is a JSON object.
+pub fn refusedOf(a: Answer) -> Refused:
+  doc = json.parse(a.body)
+  if doc is json.JsonError:
+    return Refused(status: a.status, title: "", detail: "", code: "", text: a.body)
+  Refused(
+    status: a.status
+    title: memberText(doc, "title")
+    detail: memberText(doc, "detail")
+    code: memberText(doc, "code")
+    text: a.body
+  )
+
+// What a route's reply means: for a 2xx, the body decoded by `codec` (the
+// route's `reply:` type's), or a `BadReply` where it does not decode; a
+// `Refused` for any other status; a `SendFailed` as it is.
+// `web.reply<T>(got, route:)` is this with the codec of `T`'s route's reply.
+pub fn routeReply<R>(
+  got: Answer | SendFailed
+  codec: json.Codec<R>
+) -> R | Refused | BadReply | SendFailed:
+  if got is SendFailed: return got
+  if got.status < 200 or got.status > 299: return refusedOf(got)
+  value = codec.decode(got.body)
+  if value is json.DecodeError:
+    return BadReply(status: got.status, text: got.body, message: value.message)
+  value
+
+// `send` of the request the parts give, and its reply read as
+// `routeReply` reads it; a request the parts cannot give (a value with no
+// JSON form) is a `SendFailed` that never reached the server.
+// `web.call<T>(...)` is this.
+pub fn routeCall<R>[net, clock](
+  client: Client
+  parts: RouteParts | json.JsonError
+  key: str
+  query: List<(str, str)>
+  codec: json.Codec<R>
+  timeout_ms: int
+  deadline_ns: int | null
+) -> R | Refused | BadReply | SendFailed:
+  req = routeRequest(client, parts, key, query)
+  if req is json.JsonError: return SendFailed(message: "json: " + req.message, reached: false)
+  got <= send(client, req, timeout_ms, deadline_ns)
+  routeReply(got, codec)

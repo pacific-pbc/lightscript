@@ -1,0 +1,304 @@
+// The typed server: an app names its routes once, as a union of `@route`
+// structs, and lsc derives what is pure around it; the app's own `if` over
+// the decoded request is the dispatch, so every capability stays in the
+// app's source.
+//
+//   type NotesRoute = NewNote | NoteRef | NoteList
+//   now app.routes(web.routeTable<NotesRoute>(), web.wordsPolicy())
+//   ...
+//   asked = web.decodeRoute<NotesRoute>(routed)
+//   reply = if asked:
+//     | is web.BadRequest: web.problemReply(asked.problem())
+//     | is NewNote: web.replyTo<NewNote>(create(mut store, asked), status: 201)
+//     ...
+//
+// The linker writes
+//
+//   web.routeTable<U>()            as  web.routeRows(rows)
+//   web.routeNames<U>()            as  the rows' names, a List<str>
+//   web.decodeRoute<U>(routed)     as  web.routeDecode(routed, decoder)
+//   web.replyTo<T>(got, status:)   as  web.routeAnswer(codec, got, status)
+//
+// where `rows` are each member's `@route`s (`routeNames` gives their
+// names alone, for an app whose router holds routes outside `U` to ask
+// `names.contains(routed.name)` before it decodes; keep the list, as it is
+// built at each call), `decoder` a `json.RouteDecoder`
+// lsc writes beside the codecs (lib/json/route.lsc), and `codec` the
+// `json.codec<R>()` of the route's `reply:` (with its `paged:`, a codec of
+// either). No derived function holds a capability.
+
+import http
+import json
+import url
+
+// What is wrong with a `BadRequest`: a field the route's struct needs
+// is `.missing`; a field that is there does not read as its type
+// (`.invalid`: a query integer that is not one, a body member of another
+// JSON type, a value out of range, a `limit` or `cursor` that does not
+// read, a form field given twice for a field that is not a `List`, a
+// multipart field over its limit, not UTF-8 or sent twice, a second file
+// for a field that holds one); or the body as a whole is `.malformed`: not
+// UTF-8, not JSON, a multipart body `readMultipart` refuses as a whole, or
+// empty where the struct has a member it needs.
+pub type BadKind = .missing | .invalid | .malformed
+
+// A request whose route's fields do not read: its path parameters, its
+// query, its body (JSON, a form or a multipart form) or its cookies.
+// `message` says what and where, as "the body is not UTF-8" or a decode's
+// message ("$.lane: expected a string, found a number"); `code` is
+// `invalid_request`, `malformed_json`, `malformed_form`,
+// `malformed_multipart`, `unsupported_media_type`, `content_too_large`,
+// `invalid_limit` or `invalid_cursor`; `field` is the member, form field,
+// file field or cookie field that failed (its JSON name), "" for the whole
+// request; `kind` says how, so an app can say it in its own words, as `if
+// asked.kind == .missing and asked.field == "agent":`. `status` is the
+// answer's status: 400, except for a multipart body `readMultipart`
+// refused with 415 (`unsupported_media_type`, a Content-Type that is not
+// `multipart/form-data` exactly) or 413 (`content_too_large`, over
+// `MultipartLimits.body_bytes`); `multipart` is that refusal, whose problem
+// `.problem()` gives.
+pub struct BadRequest:
+  message: str
+  code: str
+  field: str
+  kind: BadKind
+  status: int = 400
+  multipart: MultipartRefused | null = null
+
+  // The problem that answers it, with its `code`: a multipart refusal's
+  // own (`MultipartRefused.problem()`: 415, 413, or 400 with `reason`),
+  // else a 400 with `field` where it names one.
+  fn problem(self) -> http.Problem:
+    if refusal := self.multipart: return refusal.problem()
+    p = problem(400, self.code, self.message)
+    if self.field == "": return p
+    p.withString("field", self.field)
+
+// A page of a listing, the one shape every listing has (lib/web/page.lsc):
+// `{"data": [...], "next_cursor": "<text>"}`, or `null` on the last page.
+// A handler builds one with `web.page(items, next)`.
+pub struct Page<T>:
+  data: List<T>
+  next_cursor: str | null
+
+// The page of `data` whose next page starts after the position `next`
+// (the app's own, such as the last item's id), or the last page where
+// `next` is null: `next_cursor` is `nextCursor(next)`.
+pub fn page<T>(data: List<T>, next: str | null) -> Page<T>:
+  if position := next: return Page(data: data, next_cursor: nextCursor(position))
+  Page(data: data, next_cursor: null)
+
+// The member of `U` that `routed` asks for, read by `decoder`, which lsc
+// writes for `web.decodeRoute<U>(routed)`: a route that pages reads its
+// `limit` and `cursor` as `pageAsk` does, with its `max_limit:` as both
+// the default and the most; a route whose page is optional (`paged:`)
+// reads one only when the request has `limit` or `cursor`. A GET reads
+// them from the query. Any other method reads them from the body, a JSON
+// object's `limit` (a whole number) and `cursor` (text) or a form's, and
+// from the query where the body has none (`askedPage`); the struct never
+// sees those two names (compiler/lsc2/route_server.lsc, `routeServeRoute`,
+// item 2, which refuses a field of either JSON name).
+pub fn routeDecode<U>(routed: Routed, decoder: json.RouteDecoder<U>) -> U | BadRequest:
+  req = routed.request
+  (most, optional) = decoder.paging(routed.name)
+  read = bodyFields(req)
+  if read is BadRequest: return read
+  let position = ""
+  let limit = 0
+  if most > 0:
+    ask = askedPage(req, read, most, optional)
+    if ask is http.Problem:
+      code = problemCode(ask)
+      field = if code == "invalid_limit": "limit" else: "cursor"
+      return BadRequest(message: ask.detail ?: ask.title, code: code, field: field, kind: .invalid)
+    if ask is PageAsk:
+      now position = ask.position
+      now limit = ask.limit
+  mut params: List<(str, str)> = []
+  for p in routed.params:
+    now params.push((p.name, p.value))
+  mut query: List<(str, str)> = []
+  for p in req.query:
+    now query.push((p.name, p.value))
+  got = decoder.decode(
+    routed.name
+    params
+    query
+    req.body
+    position
+    limit
+    read.fields
+    cookies(req.headers)
+    read.files
+  )
+  if got is json.DecodeError: return badRequestOf(got)
+  got
+
+// The page a request asks for, or null where the route's page is optional
+// and the request has neither `limit` nor `cursor`. A GET (or HEAD) reads
+// the query, as `pageAsk` does. Any other method reads `limit` and `cursor`
+// from its body, each name on its own: `limit` is the body's where the body
+// has one, else the query's, and `cursor` likewise (so `?cursor=<c>` with
+// the body `{"limit":5}` is both, and a body `limit` stands in for a bad
+// query one). A body's value is a form's field or a JSON object's member,
+// where `limit` is a whole number and `cursor` is text (`null` is absent;
+// any other value is `invalid_limit` or `invalid_cursor`). A body that is
+// not a form or a JSON object is left to the route's decoder to refuse. The
+// checks are `pageAsk`'s.
+fn askedPage(
+  req: Request
+  read: BodyFields
+  most: int
+  optional: bool
+) -> PageAsk | http.Problem | null:
+  if req.method == "GET" or req.method == "HEAD":
+    let asked = not optional
+    for p in req.query:
+      if p.name == "limit" or p.name == "cursor": now asked = true
+    if not asked: return null
+    return pageAsk(req, most, most)
+  let asked = not optional
+  let limit: int | null = null
+  let limit_bad = false
+  let cursor = ""
+  for p in req.query:
+    if p.name == "limit":
+      now asked = true
+      n = int.parse(p.value)
+      now limit = if n is int: n else: null
+      now limit_bad = n is ParseError
+    elif p.name == "cursor":
+      now asked = true
+      now cursor = p.value
+  if fields := read.fields:
+    for f in fields:
+      (name, value) = f
+      if name == "limit":
+        now asked = true
+        n = int.parse(value)
+        now limit = if n is int: n else: null
+        now limit_bad = n is ParseError
+      elif name == "cursor":
+        now asked = true
+        now cursor = value
+  else:
+    text = req.body.text()
+    if text is str:
+      doc = json.parse(text)
+      if doc is json.Doc and doc.kind(doc.root()) == "object":
+        if node := doc.get(doc.root(), "limit"):
+          if not doc.isNull(node):
+            now asked = true
+            n = doc.int(node)
+            now limit = if n is int: n else: null
+            now limit_bad = n is json.JsonError
+        if node := doc.get(doc.root(), "cursor"):
+          if not doc.isNull(node):
+            now asked = true
+            c = doc.string(node)
+            if c is json.JsonError: return invalidCursor()
+            now cursor = c
+  if not asked: return null
+  pageOf(limit, limit_bad, cursor, most, most)
+
+// A body read as fields: a form's or a multipart form's plain fields
+// (`fields`, null where the body is JSON) and a multipart form's files,
+// each as (field, file name, Content-Type, bytes), in the order sent.
+struct BodyFields:
+  fields: List<(str, str)> | null
+  files: List<(str, str, str, Bytes)>
+
+// The body's fields where a route other than a GET or HEAD reads a form,
+// or none where the body is read as JSON:
+// 1. `application/x-www-form-urlencoded`, read as the WHATWG urlencoded
+//    parser reads it (`url.parseForm`: `+` is a space, then
+//    percent-decoding). The body is as long as the server's body limit
+//    lets it be (lsc/http's, `bodyTooLarge()`), so a form has no limit of
+//    its own. A form that is not UTF-8 is `.malformed`.
+// 2. `multipart/form-data`, read by `readMultipart` under the default
+//    `MultipartLimits` (an app's photo upload's: 4 files of 3.75 MB):
+//    its plain fields as a form's, and its files for the route's file
+//    fields. A refusal is a `BadRequest` carrying it (`multipartBad`). The
+//    server's own body limit (1 MB by default) refuses a larger body
+//    first, so a route that takes files raises it.
+fn bodyFields(req: Request) -> BodyFields | BadRequest:
+  none = BodyFields(fields: null, files: [])
+  if req.method == "GET" or req.method == "HEAD": return none
+  media = mediaType(req.header("content-type"))
+  if media == "multipart/form-data":
+    got = readMultipart(req.header("content-type") ?: "", req.body)
+    if got is MultipartRefused: return multipartBad(got)
+    fields = got.fields.entries()
+    mut files: List<(str, str, str, Bytes)> = []
+    for f in got.files:
+      now files.push((f.field, f.name, f.content_type, f.bytes))
+    return BodyFields(fields: fields, files: files)
+  if media != "application/x-www-form-urlencoded": return none
+  text = req.body.text()
+  if text is Utf8Error:
+    return BadRequest(
+      message: "the form is not UTF-8"
+      code: "malformed_form"
+      field: ""
+      kind: .malformed
+    )
+  BodyFields(fields: url.parseForm(text), files: [])
+
+// A multipart refusal as a `BadRequest`: its status (415, 413 or 400) and
+// code, its `field` (for `.value` and `.repeated`, which are `.invalid`;
+// every other reason is the body as a whole, `.malformed`), and the
+// refusal itself, whose problem `BadRequest.problem()` gives.
+fn multipartBad(r: MultipartRefused) -> BadRequest:
+  status = r.status()
+  code = if status == 415:
+    "unsupported_media_type"
+  elif status == 413:
+    "content_too_large"
+  else:
+    "malformed_multipart"
+  kind: BadKind = if r.field != "": .invalid else: .malformed
+  BadRequest(
+    message: r.message
+    code: code
+    field: r.field
+    kind: kind
+    status: status
+    multipart: r
+  )
+
+// A Content-Type's media type, lowercase, without its parameters; "" for
+// none.
+fn mediaType(content_type: str | null) -> str:
+  t = content_type ?: return ""
+  let media = t
+  at = t.indexOf(";")
+  if at is int: now media = t.slice(0, at) ?: t
+  media.trim().lower()
+
+// A decode's problem as a `BadRequest`: its message, `malformed_json` for
+// text that is not JSON (or not UTF-8, or empty) and else
+// `invalid_request`, the top member of its first problem's path, and its
+// kind: `.malformed` for the first, `.missing` where that problem is a
+// `missing_field` and else `.invalid`.
+fn badRequestOf(e: json.DecodeError) -> BadRequest:
+  let field = ""
+  let missing = false
+  if first := e.problems.get(0):
+    path = first.path.stripPrefix("/") ?: ""
+    now field = path.split("/").get(0) ?: ""
+    now missing = first.code == "missing_field"
+  if e.status() == 400:
+    return BadRequest(message: e.message, code: "malformed_json", field: field, kind: .malformed)
+  kind: BadKind = if missing: .missing else: .invalid
+  BadRequest(message: e.message, code: "invalid_request", field: field, kind: kind)
+
+// The reply for what a route's handler gave: its `reply:` value, encoded
+// by `codec` as `status` (200 unless the route says otherwise), or a
+// problem as `application/problem+json`. A value its codec cannot encode
+// is a 500 that names nothing internal.
+pub fn routeAnswer<R>(codec: json.Codec<R>, got: R | http.Problem, status: int) -> Reply:
+  if got is http.Problem: return problemReply(got)
+  text = codec.encode(got)
+  if text is json.JsonError:
+    return problemReply(problem(500, "internal_error", "the server could not encode its reply"))
+  jsonReply(status, text)

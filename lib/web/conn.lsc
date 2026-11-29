@@ -1,0 +1,413 @@
+// One accepted connection: its requests in turn, and the replies written
+// back (docs/l10-web.md, "The connection loop").
+
+import http
+
+// A connection. `next` reads the next request; `send` writes its reply,
+// `stream` starts one that goes out in pieces, and `handOff` gives the raw
+// stream to a route that writes its own framing. `open` turns false once
+// the connection is closed to the framework: at its end, after a read
+// error, after a refused request, after a reply to a request that does not
+// keep it alive, or after `handOff`. With a `write_timeout_ms`, every write
+// of a reply waits at most that long, so a peer that stops reading cannot
+// hold the connection's task for ever; null waits as long as the peer
+// takes.
+pub struct Connection:
+  stream: Stream
+  start: Bytes
+  limits: http.RequestLimits
+  open: bool
+  write_timeout_ms: int | null = null
+  // Why the last `next` gave null with no request read: lsc/http's
+  // refusal, as `refused: <status> <message>`, or the read's error, as
+  // `read: <message>`; "" when the connection ended quietly (closed
+  // before a request began) or `next` gave a request. For the app's log,
+  // which the framework does not write.
+  ended: str = ""
+
+  // The next request, or null once the connection is closed. A request
+  // that lsc/http refuses (a malformed head, a body over the limit) is
+  // answered here, and the connection closes.
+  fn next(mut self) -> Request | null:
+    if not self.open: return null
+    now self.ended = ""
+    got <= http.readRequest(self.stream, self.start, self.limits)
+    if got is http.ServerRequest:
+      now self.start = got.rest
+      return fromServer(got)
+    if got is http.RequestError:
+      s = self.stream
+      _ <= s.write(http.encodeRefusal(got))
+      now self.ended = f'refused: ${got.status} ${got.message}'
+    elif got is IoError:
+      now self.ended = f'read: ${got.message}'
+    now self.close()
+    null
+
+  // Writes `reply` to `req`, then closes the connection if `req` does not
+  // keep it alive, or the reply says `Connection: close`. `Sent` says
+  // what the reply went without: log it. When the write fails and the
+  // reply went without something, as why a 500 went in its place, the
+  // error is an `OtherIoError` whose message says both (#984 item 4).
+  fn send(mut self, req: Request, reply: Reply) -> Sent | IoError:
+    if not self.open: return Sent(dropped: "the connection is closed, so the reply was not sent")
+    s = self.stream
+    wire = encodeReply(reply, req.method, req.keep_alive)
+    let done: null | IoError = null
+    limit = self.write_timeout_ms
+    if limit is int:
+      timed <= s.write(wire.bytes, timeout_ms: limit)
+      now done = timed
+    else:
+      plain <= s.write(wire.bytes)
+      now done = plain
+    if done is IoError or not req.keep_alive or closes(reply) or wire.bytes == refusedReply():
+      now self.close()
+    if done is IoError:
+      if wire.dropped == "": return done
+      return OtherIoError(message: f'${done.message}; the reply went without: ${wire.dropped}')
+    Sent(dropped: wire.dropped)
+
+  // Starts a reply whose body goes out in pieces as the route makes them,
+  // such as a model's tokens, and writes its head (docs/l10-web.md,
+  // "Streaming replies and hand-off"). The framing follows the request:
+  // 1. A `Content-Length` in `headers` sends the body as it is, and the
+  //    stream refuses writes past that length.
+  // 2. Otherwise an HTTP/1.1 request gets `Transfer-Encoding: chunked`,
+  //    and an HTTP/1.0 one, which cannot read chunks, gets the body up to
+  //    the connection's close (`Connection: close`).
+  // 3. A reply to HEAD, and a status that has no body (1xx, 204, 205,
+  //    304), goes out as `encodeReply` sends it: the head alone. The
+  //    stream's writes are then discarded, and `finish` says so in
+  //    `dropped`.
+  // The sized and chunked bodies are lsc/http's `responseWriter`; only the
+  // close-delimited and head-only replies are written here. A refused head
+  // (lsc/http refuses it as `encodeReply` does, but there is no 500 in its
+  // place, so the route can still `send` an answer), a Content-Length that
+  // is not a number of bytes, or a closed connection writes nothing and
+  // gives the error. A failed write of the head closes the connection.
+  //
+  // A reply that will close the connection (the request does not keep it
+  // alive, `headers` say `Connection: close`, or the body is close-
+  // delimited) closes it to the framework here, so `open` is false and
+  // `next` gives null; the stream closes the socket at `finish` or
+  // `abort`. Otherwise the connection stays open for the next request
+  // after `finish`.
+  fn stream(
+    mut self
+    req: Request
+    status: int
+    headers: List<http.Header>
+  ) -> ReplyStream | IoError:
+    if not self.open:
+      return OtherIoError(message: "the connection is closed, so the reply was not started")
+    let s = self.stream
+    bodyless = status < 200 or status == 204 or status == 205 or status == 304
+    head_only = bodyless or req.method == "HEAD"
+    named = http.Headers(list: headers)
+    has_length = named.has("content-length")
+    mode = if head_only:
+      "none"
+    elif has_length:
+      "length"
+    elif req.version == "HTTP/1.0":
+      "close"
+    else:
+      "chunked"
+    keep = req.keep_alive and mode != "close" and not closesHeaders(headers)
+    mut sent_headers = headers
+    if not keep and not closesHeaders(headers):
+      now sent_headers.push(http.Header(name: "Connection", value: "close"))
+    let head = "".bytes()
+    let writer: http.ResponseWriter | null = null
+    if head_only:
+      encoded = http.encodeAnswer(req.method, status, http.reasonPhrase(status), sent_headers, null)
+      if encoded is http.HttpError:
+        return OtherIoError(
+          message: f'lsc/http refused the ${status} reply head: ${encoded.message}'
+        )
+      now head = encoded.bytes
+    elif mode == "close":
+      encoded = http.encodeResponse(status, http.reasonPhrase(status), sent_headers, null)
+      if encoded is http.HttpError:
+        return OtherIoError(
+          message: f'lsc/http refused the ${status} reply head: ${encoded.message}'
+        )
+      now head = encoded
+    else:
+      // `responseWriter` sets the framing, so the Content-Length goes in
+      // as its length and not as a header.
+      let length: int | null = null
+      mut kept: List<http.Header> = []
+      for h in sent_headers:
+        if h.name.lower() != "content-length": now kept.push(h)
+      if mode == "length":
+        if named.values("content-length").length() > 1:
+          return OtherIoError(message: "the reply sets Content-Length more than once")
+        stated = (named.get("content-length") ?: "").trim()
+        parsed = int.parse(stated)
+        if parsed is ParseError:
+          return OtherIoError(
+            message: f'the Content-Length header is not a number of bytes: "${stated}"'
+          )
+        now length = parsed
+      made = http.responseWriter(
+        http.plain(s)
+        status
+        http.reasonPhrase(status)
+        kept
+        length
+        self.write_timeout_ms
+      )
+      if made is http.HttpError:
+        return OtherIoError(message: f'lsc/http refused the ${status} reply head: ${made.message}')
+      if made is IoError:
+        now self.close()
+        return made
+      now writer = made
+    if writer == null:
+      done = http.plain(s).write(head, self.write_timeout_ms)
+      if done is IoError:
+        now self.close()
+        return done
+    if not keep:
+      now self.start = "".bytes()
+      now self.open = false
+    ReplyStream(
+      stream: s
+      mode: mode
+      writer: writer
+      write_timeout_ms: self.write_timeout_ms
+      keep: keep
+      status: status
+      discarded: 0
+      ended: false
+    )
+
+  // Gives up the connection's stream, with the bytes already read past the
+  // current request (the start of a pipelined next one, or of what a
+  // protocol upgrade sends), for a route that writes its own framing, such
+  // as a model router that copies a vendor's bytes as they come. The
+  // connection is then closed to the framework (`open` is false, `next`
+  // gives null, `send` and `stream` refuse) and the stream is left open:
+  // closing it is the route's. On a connection already closed the stream
+  // is closed too.
+  fn handOff(mut self) -> HandOff:
+    out = HandOff(stream: self.stream, rest: self.start)
+    now self.start = "".bytes()
+    now self.open = false
+    out
+
+  fn close(mut self):
+    if not self.open: return
+    let s = self.stream
+    now s.close()
+    now self.open = false
+
+// What `Connection.handOff` gives: the raw `stream`, and `rest`, the bytes
+// the connection had read past the request it was handing off.
+pub struct HandOff:
+  stream: Stream
+  rest: Bytes
+
+// A reply started with `Connection.stream`, its head written. `write`
+// sends the body in pieces, `finish` ends it and `abort` gives it up. Each
+// write is one write of the socket, with no buffer, so a piece is on the
+// wire when `write` returns. After an `IoError` from a write that fails,
+// times out or passes the Content-Length, or from a `finish` that fails,
+// the stream is closed, and the route calls `now conn.close()` so the
+// connection says so (`open` false) when it was still open; a write or
+// `finish` after the end is refused and changes nothing.
+pub struct ReplyStream:
+  stream: Stream
+  mode: str
+  writer: http.ResponseWriter | null
+  write_timeout_ms: int | null
+  keep: bool
+  status: int
+  discarded: int
+  ended: bool
+
+  // Writes `bytes` as the next piece of the body: one chunk in a chunked
+  // reply, as they are in a sized or close-delimited one. An empty piece
+  // writes nothing (in a chunked body it would be the last chunk). A piece
+  // that would pass the Content-Length is refused and writes nothing, and
+  // the reply has ended and the stream is closed, as after a failed write.
+  // A write after the end is refused. A
+  // write that fails or waits past `write_timeout_ms` closes the stream
+  // and gives its `IoError`: that is how a route learns the client has
+  // gone. A head-only reply (HEAD, 204) discards the bytes.
+  fn write(mut self, bytes: Bytes) -> null | IoError:
+    if self.ended: return OtherIoError(message: "the reply has ended")
+    size = bytes.length()
+    if size == 0: return null
+    if self.mode == "none":
+      now self.discarded = self.discarded.add(size, saturate)
+      return null
+    let s = self.stream
+    held = self.writer
+    if held is http.ResponseWriter:
+      mut live = held
+      done = now live.write(bytes)
+      now self.writer = live
+      if done is http.HttpError:
+        // The reply is cut short for the client, which waits for the rest.
+        now self.ended = true
+        now s.close()
+        return OtherIoError(message: done.message)
+      if done is IoError:
+        now self.ended = true
+        now s.close()
+        return done
+      return null
+    done = http.plain(s).write(bytes, self.write_timeout_ms)
+    if done is IoError:
+      now self.ended = true
+      now s.close()
+      return done
+    null
+
+  // Ends the body: a chunked one with its last chunk. A sized body that
+  // is short of its Content-Length closes the stream and gives an error,
+  // since the client would wait for the rest. The connection then stays
+  // for its next request, or closes when the reply was to close it. The
+  // `Sent` says what the reply went without, as `send`'s does.
+  fn finish(mut self) -> Sent | IoError:
+    if self.ended: return OtherIoError(message: "the reply has ended")
+    now self.ended = true
+    let s = self.stream
+    held = self.writer
+    if held is http.ResponseWriter:
+      mut live = held
+      done = now live.finish()
+      now self.writer = live
+      if done is http.HttpError:
+        now s.close()
+        return OtherIoError(message: done.message)
+      if done is IoError:
+        now s.close()
+        return done
+    if not self.keep: now s.close()
+    // A HEAD reply has no body by the request, and drops nothing.
+    bodyless = self.status < 200 or self.status == 204 or self.status == 205 or self.status == 304
+    if self.discarded > 0 and bodyless:
+      return Sent(
+        dropped: f'a ${self.status} response has no body; its stream sent none of the ${self.discarded} bytes written'
+      )
+    Sent(dropped: "")
+
+  // Gives the reply up and closes the stream without ending the body: no
+  // last chunk goes out, so the client sees a cut-off body and not a whole
+  // one. For a route whose source failed (a vendor that died mid-stream).
+  // The connection is closed to the framework already when the reply was
+  // to close it; otherwise the route calls `now conn.close()` after.
+  fn abort(mut self):
+    now self.ended = true
+    held = self.writer
+    if held is http.ResponseWriter:
+      mut live = held
+      now live.abort()
+      now self.writer = live
+    let s = self.stream
+    now s.close()
+
+// What `send` wrote. `dropped` says what the reply went without, such as
+// the body of a 204 (`encodeReply`), why a 500 went in its place, or that
+// the connection was closed; "" when nothing. The framework holds no
+// capability, so the app logs it (#950: a 204 with a body used to become a
+// 500 without a word).
+pub struct Sent:
+  dropped: str
+
+// A connection on an accepted stream, with lib/http's default limits.
+pub fn connection(s: Stream) -> Connection:
+  connectionWith(s, http.requestLimits())
+
+// A connection with these limits. Every request lsc/http refuses is
+// answered with an RFC 9457 problem, as lsc/web's own refusals are: with
+// no `refused` in the limits, `requestRefused()`'s (a malformed head 400,
+// a head too long 414 or 431, and the rest); with no `body_too_large`
+// either, a body past `body_bytes` is `bodyTooLarge()`'s 413, which
+// carries the limit. An app's own hook wins: one that sets `refused`
+// alone has its words for the 413 too, as lsc/http gives it.
+// `write_timeout_ms` is how long each write of a reply may wait; null, the
+// default, waits as long as the client takes, as `send` always did. One
+// that waits longer gives a `TimedOutError` (from `send`, an `OtherIoError`
+// that says both when the reply also went without something): `send`
+// closes the connection, and a stream's write closes its stream, after
+// which the route calls `now conn.close()`. A write's deadline covers the
+// whole write, so a reply of P bytes is sent in T ms only to a client that
+// takes more than P bytes in T ms (1000 × P / T bytes a second).
+pub fn connectionWith(
+  s: Stream
+  limits: http.RequestLimits
+  write_timeout_ms: int | null = null
+) -> Connection:
+  let set = limits
+  if limits.refused == null:
+    now set = http.RequestLimits(...limits, refused: requestRefused())
+    if limits.body_too_large == null:
+      now set = http.RequestLimits(...set, body_too_large: bodyTooLarge())
+  Connection(
+    stream: s
+    start: "".bytes()
+    limits: set
+    open: true
+    write_timeout_ms: write_timeout_ms
+  )
+
+// lsc/web's answer to a body past `RequestLimits.body_bytes`: 413
+// `content_too_large`, an RFC 9457 problem built as its other problems
+// are, with the limit in bytes as `limit`. An app that words its own sets
+// `body_too_large` in the limits it passes to `connectionWith`.
+pub struct ProblemTooLarge impl http.BodyTooLarge:
+  fn reply(self, limit: int, length: int) -> http.Refusal:
+    r = problemReply(contentTooLarge(limit))
+    http.Refusal(status: r.status, headers: r.headers, body: r.body ?: "".bytes())
+
+// `ProblemTooLarge` as an `http.BodyTooLarge`.
+pub fn bodyTooLarge() -> http.BodyTooLarge:
+  ProblemTooLarge() as http.BodyTooLarge
+
+// lsc/web's answer to every other request lsc/http refuses
+// (`RequestLimits.refused`): an RFC 9457 problem built as its other
+// problems are, with the status, a `code` (`refusedCode`) and lsc/http's
+// message as `detail`. That message never quotes the request's bytes,
+// only, at most, a header's name. An app that words its own, or must echo
+// nothing of the request, sets `refused` in the limits it passes to
+// `connectionWith`. A problem lsc/http cannot write falls back to
+// lsc/http's own plain answer.
+pub struct ProblemRefused impl http.Refused:
+  fn reply(self, status: int, message: str) -> http.Refusal:
+    r = problemReply(problem(status, refusedCode(status), message))
+    if r.status != status: return http.Refusal(status: 0, body: "".bytes())
+    http.Refusal(status: r.status, headers: r.headers, body: r.body ?: "".bytes())
+
+// `ProblemRefused` as an `http.Refused`.
+pub fn requestRefused() -> http.Refused:
+  ProblemRefused() as http.Refused
+
+// The `code` of lsc/web's problem for a request lsc/http refuses with
+// `status`: `malformed_request` (400: a malformed head or body framing),
+// `content_too_large` (413), `uri_too_long` (414), `expectation_failed`
+// (417), `header_fields_too_large` (431), `not_implemented` (501: a
+// transfer coding other than chunked), `http_version_not_supported`
+// (505), and `request_refused` for any other.
+pub fn refusedCode(status: int) -> str:
+  if status == 400: return "malformed_request"
+  if status == 413: return "content_too_large"
+  if status == 414: return "uri_too_long"
+  if status == 417: return "expectation_failed"
+  if status == 431: return "header_fields_too_large"
+  if status == 501: return "not_implemented"
+  if status == 505: return "http_version_not_supported"
+  "request_refused"
+
+// Whether a reply says `Connection: close`.
+fn closes(reply: Reply) -> bool:
+  closesHeaders(reply.headers)
+
+// Whether these headers say `Connection: close`.
+fn closesHeaders(headers: List<http.Header>) -> bool:
+  value = http.Headers(list: headers).get("connection") ?: return false
+  value.trim().lower() == "close"

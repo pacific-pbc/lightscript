@@ -1,0 +1,408 @@
+// btree_model_test: the paged B-tree under random inserts, deletes,
+// commits and rollbacks, beside a model of what it should hold. Every few
+// steps the integrity check must find nothing, and give the model's
+// counts; at each commit and rollback a walk of both trees must give the
+// model's contents exactly. It runs over a journaled pager on MemFiles,
+// with a small cache, at three page sizes. Then four indexes are emptied
+// by deletes in random order, with the check after each.
+import sqlite/btree
+import sqlite/os
+import sqlite/pager
+import check
+
+// A 64-bit LCG (Knuth's MMIX constants); `below(n)` takes the high bits.
+struct MyRng:
+  mut s: int
+
+  fn below(mut self, n: int) -> int in 0..1073741823:
+    now self.s = self.s.mul(6364136223846793005, wrap).add(1442695040888963407, wrap)
+    v = self.s.shiftRight(33).bitAnd(0x3fffffff)
+    r = v % n.max(1)
+    r.max(0).min(1073741823)
+
+// One run's state: the tree, its two roots, the model, and what failed.
+struct Run:
+  page_size: int
+  mut rng: MyRng
+  mut troot: int
+  mut iroot: int
+  // rowid -> the generation its payload was made from.
+  mut rows: Map<int, int>
+  // index entries, as hex, which sorts as the bytes do.
+  mut keys: Map<str, bool>
+  // The model as of the last commit.
+  mut saved_rows: Map<int, int>
+  mut saved_keys: Map<str, bool>
+  mut checks: int
+  mut walks: int
+  // The largest the database grew, in pages.
+  mut max_pages: int
+  mut failure: str
+
+// The index order: bytes in order, then length.
+struct ByteOrder impl btree.KeyOrder:
+  fn compareRecords(self, a: Bytes, b: Bytes) -> int | btree.Rc:
+    a.compare(b)
+
+// The search key for an index entry: the whole entry, bytewise.
+struct Whole impl btree.UnpackedRecord:
+  entry: Bytes
+
+  fn compare(mut self, e: Bytes) -> int:
+    e.compare(self.entry)
+
+  fn corrupt(self) -> bool:
+    false
+
+fn rand(mut run: Run, n: int) -> int in 0..1073741823:
+  mut g = run.rng
+  v = now g.below(n)
+  now run.rng = g
+  v
+
+fn rcText(r: btree.Rc) -> str:
+  "rc " + r.code.text()
+
+// A row's payload: its length and bytes follow from the rowid and the
+// generation. Six in ten are short, three a few hundred bytes, and one
+// spills onto overflow pages at every page size. Byte 0 is 2 or more, as
+// a record header's size is: the integrity check looks at it.
+fn payload(rowid: int, gen: int) -> Bytes:
+  kind = gen % 10
+  n = if kind < 6:
+    gen / 10 % 40
+  else:
+    if kind < 9: 100 + gen / 10 % 500 else: 1000 + gen / 10 % 5000
+  mut b = Bytes.withCapacity(n)
+  let i = 0
+  while i < n:
+    x = rowid.mul(31, wrap).add(gen, wrap).add(i.mul(7, wrap), wrap).bitAnd(255)
+    now b.push((if i == 0: x.max(2) else: x).to(uint8, wrap))
+    now i = i.add(1, saturate)
+  b
+
+// An index entry: a first byte from 2 to 9, so entries share prefixes,
+// then up to 30 bytes, or now and then a few hundred.
+fn newEntry(mut run: Run) -> Bytes:
+  long = rand(mut run, 20) == 0
+  n = if long: 100 + rand(mut run, 400) else: rand(mut run, 30)
+  mut b = Bytes.withCapacity(n + 1)
+  now b.push((2 + rand(mut run, 8)).to(uint8, wrap))
+  let i = 0
+  while i < n:
+    now b.push(rand(mut run, 256).to(uint8, wrap))
+    now i = i.add(1, saturate)
+  b
+
+// A rowid: mostly 1 to 600, so inserts replace and deletes hit; now and
+// then a negative or a large one, for the longer varints.
+fn newRowid(mut run: Run) -> int:
+  r = rand(mut run, 50)
+  if r == 0: return 0 - 1 - rand(mut run, 1000000)
+  if r == 1: return 4611686018427387904 + rand(mut run, 1000000)
+  1 + rand(mut run, 600)
+
+fn fail(mut run: Run, what: str):
+  if run.failure == "": now run.failure = f'page size ${run.page_size}: ${what}'
+
+fn insertRow(mut bt: btree.Btree, mut run: Run):
+  rowid = newRowid(mut run)
+  gen = rand(mut run, 1000000000)
+  c = now bt.tableCursor(run.troot, true)
+  if c is btree.Rc: return fail(mut run, "table cursor: " + rcText(c))
+  r = now bt.tableInsert(
+    c
+    rowid
+    payload(rowid, gen)
+    0
+    btree.InsertFlags(append: false, save_position: false)
+  )
+  now bt.closeCursor(c)
+  if r is btree.Rc: return fail(mut run, f'insert ${rowid}: ${rcText(r)}')
+  mut rows = run.rows
+  now rows[rowid] = gen
+  now run.rows = rows
+
+fn deleteRow(mut bt: btree.Btree, mut run: Run):
+  ids = run.rows.keys()
+  if ids.length() == 0: return
+  rowid = ids.get(rand(mut run, ids.length())) ?: 0
+  c = now bt.tableCursor(run.troot, true)
+  if c is btree.Rc: return fail(mut run, "table cursor: " + rcText(c))
+  m = now bt.tableMoveto(c, rowid)
+  if m != 0:
+    now bt.closeCursor(c)
+    return fail(mut run, f'seek ${rowid}: ${if m is int: m.text() else: "rc"}')
+  r = now bt.delete(c, btree.DeleteFlags(save_position: false, aux_delete: false))
+  now bt.closeCursor(c)
+  if r is btree.Rc: return fail(mut run, f'delete ${rowid}: ${rcText(r)}')
+  mut rows = run.rows
+  now rows.remove(rowid)
+  now run.rows = rows
+
+fn insertKey(mut bt: btree.Btree, mut run: Run):
+  e = newEntry(mut run)
+  c = now bt.indexCursor(run.iroot, true, ByteOrder() as btree.KeyOrder)
+  if c is btree.Rc: return fail(mut run, "index cursor: " + rcText(c))
+  mut place = Whole(entry: e)
+  r = now bt.indexInsert(c, e, mut place, btree.InsertFlags(append: false, save_position: false))
+  now bt.closeCursor(c)
+  if r is btree.Rc: return fail(mut run, f'index insert ${e.hex()}: ${rcText(r)}')
+  mut keys = run.keys
+  now keys[e.hex()] = true
+  now run.keys = keys
+
+fn deleteKey(mut bt: btree.Btree, mut run: Run):
+  ks = run.keys.keys()
+  if ks.length() == 0: return
+  k = ks.get(rand(mut run, ks.length())) ?: ""
+  e = Bytes.fromHex(k) ?: Bytes.withCapacity(0)
+  c = now bt.indexCursor(run.iroot, true, ByteOrder() as btree.KeyOrder)
+  if c is btree.Rc: return fail(mut run, "index cursor: " + rcText(c))
+  mut place = Whole(entry: e)
+  m = now bt.indexMoveto(c, mut place)
+  if m != 0:
+    now bt.closeCursor(c)
+    return fail(mut run, f'index seek ${k}: ${if m is int: m.text() else: "rc"}')
+  r = now bt.delete(c, btree.DeleteFlags(save_position: false, aux_delete: false))
+  now bt.closeCursor(c)
+  if r is btree.Rc: return fail(mut run, f'index delete ${k}: ${rcText(r)}')
+  mut keys = run.keys
+  now keys.remove(k)
+  now run.keys = keys
+
+// The integrity check, and its counts against the model's.
+fn checkTree(mut bt: btree.Btree, mut run: Run, when: str):
+  now run.checks = run.checks.add(1, saturate)
+  now run.max_pages = run.max_pages.max(bt.n_page)
+  r = now bt.integrityCheck([1, run.troot, run.iroot], 100)
+  if r is btree.Rc: return fail(mut run, f'${when}: integrity check: ${rcText(r)}')
+  if r.n_err != 0: return fail(mut run, f'${when}: integrity check: ${r.message}')
+  got = f'${r.counts.get(0) ?: -1} ${r.counts.get(1) ?: -1} ${r.counts.get(2) ?: -1}'
+  want = f'0 ${run.rows.length()} ${run.keys.length()}'
+  if got != want: fail(mut run, f'${when}: counts ${got}, want ${want}')
+
+// Both trees walked, against the model.
+fn walk(mut bt: btree.Btree, mut run: Run, when: str):
+  now run.walks = run.walks.add(1, saturate)
+  c = now bt.tableCursor(run.troot, false)
+  if c is btree.Rc: return fail(mut run, "table cursor: " + rcText(c))
+  want_ids = run.rows.keys().sorted()
+  let at = 0
+  let more = now bt.first(c)
+  while more is bool and more and run.failure == "":
+    id = now bt.rowid(c)
+    want = want_ids.get(at) ?: -1
+    if id != want:
+      fail(mut run, f'${when}: row ${at} is ${if id is int: id.text() else: "rc"}, want ${want}')
+      break
+    size = now bt.payloadSize(c)
+    p = if size is int: now bt.payload(c, 0, size) else: btree.Rc(code: 0)
+    gen = run.rows.get(want) ?: -1
+    rec = now bt.record(c)
+    if p is btree.Rc or p != payload(want, gen) or rec is btree.Rc or rec != p:
+      fail(mut run, f'${when}: row ${want} has the wrong payload')
+      break
+    now at = at.add(1, saturate)
+    now more = now bt.next(c)
+  now bt.closeCursor(c)
+  if run.failure == "" and at != want_ids.length():
+    fail(mut run, f'${when}: ${at} rows, want ${want_ids.length()}')
+  ic = now bt.indexCursor(run.iroot, false, ByteOrder() as btree.KeyOrder)
+  if ic is btree.Rc: return fail(mut run, "index cursor: " + rcText(ic))
+  want_keys = run.keys.keys().sorted()
+  let k = 0
+  let more2 = now bt.first(ic)
+  while more2 is bool and more2 and run.failure == "":
+    size = now bt.payloadSize(ic)
+    p = if size is int: now bt.payload(ic, 0, size) else: btree.Rc(code: 0)
+    want = want_keys.get(k) ?: "none"
+    got = if p is btree.Rc: rcText(p) else: p.hex()
+    if got != want:
+      fail(mut run, f'${when}: entry ${k} is ${got}, want ${want}')
+      break
+    now k = k.add(1, saturate)
+    now more2 = now bt.next(ic)
+  now bt.closeCursor(ic)
+  if run.failure == "" and k != want_keys.length():
+    fail(mut run, f'${when}: ${k} entries, want ${want_keys.length()}')
+
+// A transaction ends: three in four commit, the rest roll back, and the
+// model follows. Then the next one begins.
+fn endTransaction(mut bt: btree.Btree, mut run: Run, step: int):
+  roll = rand(mut run, 4) == 0
+  if roll:
+    r = now bt.rollback(0, false)
+    if r is btree.Rc: return fail(mut run, f'step ${step}: rollback: ${rcText(r)}')
+    now run.rows = run.saved_rows
+    now run.keys = run.saved_keys
+  else:
+    r = now bt.commit()
+    if r is btree.Rc: return fail(mut run, f'step ${step}: commit: ${rcText(r)}')
+    now run.saved_rows = run.rows
+    now run.saved_keys = run.keys
+  b = now bt.beginTrans(false)
+  if b is btree.Rc: return fail(mut run, f'step ${step}: begin: ${rcText(b)}')
+  checkTree(mut bt, mut run, f'step ${step}, after ${if roll: "rollback" else: "commit"}')
+  walk(mut bt, mut run, f'step ${step}, after ${if roll: "rollback" else: "commit"}')
+  w = now bt.beginTrans(true)
+  if w is btree.Rc: fail(mut run, f'step ${step}: begin write: ${rcText(w)}')
+
+fn runAt[log](page_size: int, seed: int, steps: int, every: int in 1..1000) -> str:
+  opts = pager.Options(
+    memory: false
+    no_sync: false
+    full_sync: true
+    seed: 1
+    cache_pages: 8
+    omit_journal: false
+    read_only: false
+  )
+  opened = btree.openPaged(
+    pager.open(os.memFile() as os.File, os.memFile() as os.File, opts, page_size)
+  )
+  if opened is btree.Rc: return f'page size ${page_size}: open: ${rcText(opened)}'
+  mut bt = opened
+  mut run = Run(
+    page_size: page_size
+    rng: MyRng(s: seed)
+    troot: 0
+    iroot: 0
+    rows: Map<int, int>()
+    keys: Map<str, bool>()
+    saved_rows: Map<int, int>()
+    saved_keys: Map<str, bool>()
+    checks: 0
+    walks: 0
+    max_pages: 0
+    failure: ""
+  )
+  b = now bt.beginTrans(true)
+  if b is btree.Rc: return f'page size ${page_size}: begin: ${rcText(b)}'
+  t = now bt.createTable(true)
+  ix = now bt.createTable(false)
+  if t is btree.Rc or ix is btree.Rc: return f'page size ${page_size}: create failed'
+  now run.troot = t
+  now run.iroot = ix
+  c = now bt.commit()
+  w = now bt.beginTrans(true)
+  if c is btree.Rc or w is btree.Rc: return f'page size ${page_size}: first commit failed'
+  let step = 0
+  while step < steps and run.failure == "":
+    now step = step.add(1, saturate)
+    // Two thirds of the steps grow the trees, the rest shrink them, so
+    // pages split and merge and the freelist fills and empties.
+    grow = step <= steps / 3 * 2
+    op = rand(mut run, 100)
+    if op < (if grow: 45 else: 12):
+      insertRow(mut bt, mut run)
+    elif op < 55:
+      deleteRow(mut bt, mut run)
+    elif op < (if grow: 85 else: 63):
+      insertKey(mut bt, mut run)
+    elif op < 96:
+      deleteKey(mut bt, mut run)
+    else:
+      endTransaction(mut bt, mut run, step)
+    if run.failure == "" and step % every == 0: checkTree(mut bt, mut run, f'step ${step}')
+  if run.failure == "": endTransaction(mut bt, mut run, step)
+  _ <= log.out(
+    f'btree model: page size ${page_size}: ${step} steps, ${run.rows.length()} rows, ${run.keys.length()} entries, ${run.checks} checks, ${run.walks} walks, at most ${run.max_pages} pages'
+  )
+  run.failure
+
+// An index of n entries, each a first byte from 2 to 9 and then fewer
+// than maxlen random bytes, deleted in a random order, with the
+// integrity check and its count after every delete. At page size 512,
+// seed 343 and maxlen 120, delete 72 takes an entry from the root whose
+// predecessor is longer. The root overflows, balance_deeper gives it a
+// child, and that child's balance must read the root as stored, not as
+// it was held before.
+fn deletesAt(page_size: int, seed: int, n: int, maxlen: int) -> str:
+  opts = pager.Options(
+    memory: false
+    no_sync: false
+    full_sync: true
+    seed: 1
+    cache_pages: 8
+    omit_journal: false
+    read_only: false
+  )
+  opened = btree.openPaged(
+    pager.open(os.memFile() as os.File, os.memFile() as os.File, opts, page_size)
+  )
+  if opened is btree.Rc: return f'page size ${page_size}: open: ${rcText(opened)}'
+  mut bt = opened
+  mut rng = MyRng(s: seed)
+  b = now bt.beginTrans(true)
+  if b is btree.Rc: return f'page size ${page_size}: begin: ${rcText(b)}'
+  ix = now bt.createTable(false)
+  if ix is btree.Rc: return f'page size ${page_size}: create: ${rcText(ix)}'
+  let mut keys: List<Bytes> = []
+  let i = 0
+  while i < n:
+    len = now rng.below(maxlen)
+    first = now rng.below(8)
+    mut e = Bytes.withCapacity(len + 1)
+    now e.push((2 + first).to(uint8, wrap))
+    let j = 0
+    while j < len:
+      x = now rng.below(256)
+      now e.push(x.to(uint8, wrap))
+      now j = j + 1
+    c = now bt.indexCursor(ix, true, ByteOrder() as btree.KeyOrder)
+    if c is btree.Rc: return "index cursor: " + rcText(c)
+    mut place = Whole(entry: e)
+    r = now bt.indexInsert(c, e, mut place, btree.InsertFlags(append: false, save_position: false))
+    now bt.closeCursor(c)
+    if r is btree.Rc: return f'page size ${page_size}: insert ${i}: ${rcText(r)}'
+    let dup = false
+    for o in keys:
+      if o == e: now dup = true
+    if not dup: now keys.push(e)
+    now i = i + 1
+  let left = keys.length()
+  while left > 0:
+    k = now rng.below(left)
+    e = keys.get(k) ?: Bytes.withCapacity(0)
+    if k < keys.length(): now keys[k] = keys.get(left - 1) ?: e
+    now left = left - 1
+    at = keys.length() - left
+    c = now bt.indexCursor(ix, true, ByteOrder() as btree.KeyOrder)
+    if c is btree.Rc: return "index cursor: " + rcText(c)
+    mut place = Whole(entry: e)
+    m = now bt.indexMoveto(c, mut place)
+    if m != 0:
+      now bt.closeCursor(c)
+      return f'page size ${page_size}, seed ${seed}: delete ${at}: seek ${if m is int: m.text() else: "rc"}'
+    r = now bt.delete(c, btree.DeleteFlags(save_position: false, aux_delete: false))
+    now bt.closeCursor(c)
+    if r is btree.Rc: return f'page size ${page_size}, seed ${seed}: delete ${at}: ${rcText(r)}'
+    ic = now bt.integrityCheck([1, ix], 10)
+    if ic is btree.Rc:
+      return f'page size ${page_size}, seed ${seed}: delete ${at}: integrity check: ${rcText(ic)}'
+    if ic.n_err != 0:
+      return f'page size ${page_size}, seed ${seed}: delete ${at}: integrity check: ${ic.message}'
+    got = ic.counts.get(1) ?: -1
+    if got != left:
+      return f'page size ${page_size}, seed ${seed}: delete ${at}: ${got} entries, want ${left}'
+  ""
+
+pub fn run[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  for size in [512, 1024, 4096]:
+    f <= runAt(size, size, 3000, 5)
+    if f != "": _ <= log.out("FAIL btree model: " + f)
+    now counts = check.tally(counts, f == "")
+  for seed in [343, 1, 2, 3]:
+    f = deletesAt(512, seed, 120, 120)
+    if f != "": _ <= log.out("FAIL btree model: deletes: " + f)
+    now counts = check.tally(counts, f == "")
+  // The orphaned-page form of the stale held-page bug, and one more shape.
+  f1 = deletesAt(4096, 88, 200, 1000)
+  if f1 != "": _ <= log.out("FAIL btree model: deletes: " + f1)
+  now counts = check.tally(counts, f1 == "")
+  f2 = deletesAt(512, 71, 200, 150)
+  if f2 != "": _ <= log.out("FAIL btree model: deletes: " + f2)
+  now counts = check.tally(counts, f2 == "")
+  counts

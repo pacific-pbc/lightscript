@@ -1,0 +1,897 @@
+// Streaming gunzip: the bytes of a gzip file in, as they are read, and its
+// output out, a chunk at a time, so neither the compressed file nor its
+// output is ever whole in memory. The shape is lsc/csv's parser: `push` the
+// next piece read, then `next` until it gives null, which asks for another
+// piece; `finish` once there are none. It needs no capability, so any
+// source feeds it: a FileHandle's `readAt`, a Stream's `read(max:)`, an
+// `http.Conn`'s `read`. `gunzipStream` does that loop for a Stream.
+//
+// What it holds: the bytes pushed and not yet decoded (up to about twice
+// one piece, or up to 1 MiB and a piece while a header is read), the 32
+// KiB history plus up to the larger of `chunk` and 32 KiB of older output
+// not yet dropped, and at most `chunk` bytes of output, plus the at most
+// 257 bytes one copy may add past it.
+//
+// It decodes as `gunzip` does: one member or several one after another,
+// FHCRC checked when set, each member's CRC-32 and ISIZE checked, and
+// anything after the last member an error. A header longer than 1 MiB is
+// an error, which `gunzip` takes. On input cut short (a header, a stored
+// block, a stream under 18 bytes) the message may differ from `gunzip`'s,
+// and a cut-off stored block over the limit is `TooLargeError`. `max_bytes` bounds the whole
+// output and is checked before the output grows past it. A chunk is given
+// before its member's CRC-32 is read, as it must be to stream: the output
+// is whole and right only once `next` gives End. A caller that writes it
+// somewhere keeps it provisional (a temporary file, say) until then.
+//
+// The decoder resumes where a piece ran out: each unit (a block header, a
+// stored block's length, one literal or length-and-distance) is decoded
+// from a checkpoint, and a unit whose bits are not all there yet goes back
+// to its checkpoint and asks for more input. Input is never read past what
+// was pushed, and a stream that ends early is an error from `finish`'s
+// side, never a wait.
+
+// The stages of a decode.
+fn stageHeader() -> int:
+  0
+
+fn stageBlock() -> int:
+  1
+
+fn stageSymbols() -> int:
+  2
+
+fn stageStored() -> int:
+  3
+
+fn stageTrailer() -> int:
+  4
+
+fn stageBetween() -> int:
+  5
+
+// The most history a distance reaches back: 32 KiB.
+fn history() -> int:
+  32768
+
+// The longest gzip header taken (name, comment and extra field included):
+// past it the header is an error, so a header with no end cannot hold
+// input without bound.
+fn headerLimit() -> int:
+  1048576
+
+// Why `decode` stopped.
+fn stopReady() -> int:
+  0
+
+fn stopNeed() -> int:
+  1
+
+fn stopDone() -> int:
+  2
+
+fn stopFailed() -> int:
+  3
+
+// A streaming gunzip. Its fields are its state: read them, but change it
+// only through `push`, `next` and `finish`.
+pub struct Gunzipper:
+  // The most output bytes in all, and the most in one chunk.
+  limit: int
+  chunk: int
+  // The bytes pushed and not yet taken, from `at`; `consumed` bytes before
+  // `input` were taken and dropped, so `consumed + at` is the offset of the
+  // next byte in the whole compressed stream.
+  input: Bytes
+  at: Offset
+  consumed: int
+  // Bits taken from the input and not yet used, least significant first.
+  hold: uint32
+  bits: int32
+  stage: int
+  // The block in progress is the member's last.
+  last: bool
+  stored_left: Offset
+  literals: Code | null
+  distances: Code | null
+  // The fixed codes, built once a block needs them.
+  fixed: List<Code>
+  // The history and the output not yet given: bytes from `emitted` on are
+  // still to give, and those before it are history only.
+  window: Bytes
+  emitted: Offset
+  // The window offset from which this member's bytes are not yet in `crc`.
+  crc_from: Offset
+  crc: uint32
+  // This member's bytes so far, and all members' bytes.
+  member_out: int
+  total: int
+  members: int
+  // A header's search in progress (`HeaderWait`).
+  name_end: int
+  comment_end: int
+  scan: int
+  ended: bool
+  done: bool
+  failure: ParseError | IoError | null
+
+  // Takes the next piece of compressed bytes. Pushing after `finish`, or
+  // after an error, is an error.
+  fn push(mut self, piece: Bytes) -> null | ParseError | IoError:
+    failure = self.failure
+    if failure is ParseError or failure is IoError: return failure
+    if self.ended:
+      return ParseError(
+        message: "the gunzipper has finished: make a new one with `gzip.gunzipper(max_bytes)` for more data"
+        at: off(self.consumed.add(self.input.length(), saturate))
+      )
+    if piece.length() == 0: return null
+    now self.input.append(piece)
+    null
+
+  // The next output: 1 to `chunk` bytes; null when it needs another
+  // `push` (or `finish`); End once the last member has decoded and checked;
+  // or the error, which every later call gives again.
+  fn next(mut self) -> Bytes | null | End | ParseError | IoError:
+    failure = self.failure
+    if failure is ParseError or failure is IoError: return failure
+    stop = decode(mut self)
+    if stop == stopFailed():
+      return (self.failure ?: ParseError(message: "the gzip data could not be decoded", at: 0))
+    pending = self.window.length() - self.emitted
+    if pending >= self.chunk: return give(mut self, self.chunk)
+    if pending > 0: return give(mut self, pending)
+    if stop == stopDone(): return End
+    null
+
+  // No more input: what is still held must end the last member, and a
+  // stream cut off before that is an error from the next `next`.
+  fn finish(mut self):
+    now self.ended = true
+
+// A gunzipper whose output is at most `max_bytes` bytes in all, given in
+// chunks of at most `chunk` bytes.
+pub fn gunzipper(max_bytes: int, chunk: int in 1..16777216 = 65536) -> Gunzipper:
+  Gunzipper(
+    limit: max_bytes.max(0)
+    chunk: chunk
+    input: Bytes.withCapacity(0)
+    at: 0
+    consumed: 0
+    hold: 0
+    bits: 0
+    stage: stageHeader()
+    last: false
+    stored_left: 0
+    literals: null
+    distances: null
+    fixed: []
+    window: Bytes.withCapacity(0)
+    emitted: 0
+    crc_from: 0
+    crc: 0
+    member_out: 0
+    total: 0
+    members: 0
+    name_end: -1
+    comment_end: -1
+    scan: 0
+    ended: false
+    done: false
+    failure: if max_bytes < 0: belowZero(max_bytes) else: null
+  )
+
+// The next `count` bytes of output, which go into the member's CRC-32;
+// history past 32 KiB is dropped once the larger of `chunk` and 32 KiB has
+// built up past it.
+fn give(mut g: Gunzipper, count: int) -> Bytes:
+  upto = off(g.emitted + count.max(0).min(2147483647))
+  if upto > g.crc_from:
+    now g.crc = crc32Update(g.crc, g.window.slice(g.crc_from, upto) ?: Bytes())
+    now g.crc_from = upto
+  piece = g.window.slice(g.emitted, upto) ?: Bytes()
+  now g.emitted = upto
+  drop = g.emitted.sub(history(), saturate)
+  if drop >= g.chunk.max(history()):
+    now g.window = g.window.slice(drop, g.window.length()) ?: Bytes()
+    now g.emitted = off(g.emitted.sub(drop, saturate))
+    now g.crc_from = off(g.crc_from.sub(drop, saturate))
+  piece
+
+fn failed(mut g: Gunzipper, e: ParseError | IoError) -> int:
+  now g.failure = e
+  stopFailed()
+
+// The offset in the whole compressed stream of local offset `at`.
+fn whole(g: Gunzipper, at: int) -> Offset:
+  off(g.consumed.add(at, saturate))
+
+// The offset of the byte holding the next unread bit.
+fn bitAt(g: Gunzipper, at: int, bits: int32) -> Offset:
+  whole(g, at.sub((int(bits.max(0)) + 7) / 8, saturate))
+
+fn endsEarly(g: Gunzipper) -> ParseError:
+  ParseError(message: "the deflate data ends early", at: whole(g, g.input.length()))
+
+// Decodes until a chunk is ready, input runs out, the data ends or an
+// error. The bit state lives in locals while it runs and goes back to the
+// struct at each stop, at the last checkpoint when input ran out.
+fn decode(mut g: Gunzipper) -> int:
+  let stop = stopNeed()
+  while true:
+    if g.done: return stopDone()
+    if g.window.length() - g.emitted >= g.chunk: return stopReady()
+    stage = g.stage
+    if stage == stageHeader():
+      now stop = header(mut g)
+    elif stage == stageBlock():
+      now stop = block(mut g)
+    elif stage == stageSymbols():
+      now stop = symbols(mut g)
+    elif stage == stageStored():
+      now stop = stored(mut g)
+    elif stage == stageTrailer():
+      now stop = trailer(mut g)
+    else:
+      now stop = between(mut g)
+    if stop != stopReady(): break
+  compact(mut g)
+  stop
+
+// Drops the input that no checkpoint needs again: all before `at` but the
+// 4 bytes `hold` may still cover, which a stored block or a member's end
+// gives back to the input.
+fn compact(mut g: Gunzipper):
+  drop = off(g.at.sub(4, saturate))
+  if drop > 0 and drop >= g.input.length() / 2:
+    now g.consumed = g.consumed.add(drop, saturate)
+    now g.input = g.input.slice(drop, g.input.length()) ?: Bytes()
+    now g.at = off(g.at - drop)
+
+// A member's header. Gives stopReady to go on decoding. A header whose
+// name or comment is not all pushed yet resumes its search for the zero
+// byte where it stopped (`g.scan`), so a header read in small pieces costs
+// what one read of it does; one over `headerLimit` bytes is refused
+// however it arrives.
+fn header(mut g: Gunzipper) -> int:
+  parsed = memberHeader(
+    g.input
+    g.at,
+    g.members == 0
+    g.consumed
+    g.name_end
+    g.comment_end
+    g.scan
+  )
+  if parsed is ParseError:
+    return failed(mut g, ParseError(message: parsed.message, at: whole(g, parsed.at)))
+  if parsed is HeaderWait:
+    now g.name_end = parsed.name_end
+    now g.comment_end = parsed.comment_end
+    now g.scan = parsed.scan
+    if g.ended:
+      if g.members > 0:
+        return failed(
+          mut g
+          ParseError(
+            message: "the bytes after a gzip member are not another member"
+            at: whole(g, g.at)
+          )
+        )
+      if g.consumed.add(g.input.length(), saturate) < 18:
+        return failed(
+          mut g
+          ParseError(
+            message: "too short for gzip data, which is at least 18 bytes"
+            at: whole(g, g.input.length())
+          )
+        )
+      return failed(
+        mut g
+        ParseError(message: "the gzip header runs past the end", at: whole(g, g.input.length()))
+      )
+    return stopNeed()
+  now g.at = parsed
+  now g.name_end = -1
+  now g.comment_end = -1
+  now g.scan = 0
+  now g.hold = 0
+  now g.bits = 0
+  now g.stage = stageBlock()
+  now g.member_out = 0
+  now g.crc = 0
+  now g.crc_from = g.window.length()
+  stopReady()
+
+// A header not all pushed yet: where its name and its comment end
+// (offsets in the whole stream, or -1 when not found yet) and how far the
+// search for a zero byte has gone.
+struct HeaderWait:
+  name_end: int
+  comment_end: int
+  scan: int
+
+fn tooLong(at: Offset) -> ParseError:
+  ParseError(message: f'the gzip header is longer than ${headerLimit()} bytes', at: at)
+
+// The header of the member at `data[at]`: the offset of its deflate data,
+// a HeaderWait when its bytes are not all there yet, or the error with a
+// local offset. As gzip.lsc's memberBody, for bytes that may stop short.
+// `base` is the whole-stream offset of `data[0]`; `name_end`,
+// `comment_end` and `scan` carry the last call's search, so it is not done
+// again.
+fn memberHeader(
+  data: Bytes
+  at: Offset
+  first: bool
+  base: int
+  name_end: int
+  comment_end: int
+  scan: int
+) -> Offset | HeaderWait | ParseError:
+  n = data.length()
+  if (n - at >= 1 and data.get(at) != 0x1f) or (n - at >= 2 and data.get(at + 1) != 0x8b):
+    message = if first:
+      "not gzip data: it does not start with the bytes 1f 8b"
+    else:
+      "the bytes after a gzip member are not another member"
+    return ParseError(message: message, at: off(at))
+  wait = HeaderWait(name_end: name_end, comment_end: comment_end, scan: scan)
+  if n - at < 10: return wait
+  if data.get(at + 2) != 8:
+    return ParseError(
+      message: "the gzip member's compression method is not deflate (8)"
+      at: off(at + 2)
+    )
+  flags = data.get(at + 3) ?: 0
+  if flags.bitAnd(0xe0) != 0:
+    return ParseError(message: "the gzip member's header sets a reserved flag", at: off(at + 3))
+  let p: Offset = off(at + 10)
+  if flags.bitAnd(4) != 0:
+    if n - p < 2: return wait
+    extra = int(data.u16Le(off(p)) ?: 0)
+    if n - p < 2 + extra: return wait
+    now p = off(p + 2 + extra)
+  // Where the last search stopped, as a local offset.
+  resume = off(scan.sub(base, saturate))
+  let found_name = name_end
+  if flags.bitAnd(8) != 0:
+    if found_name >= 0:
+      now p = off(found_name.sub(base, saturate))
+    else:
+      z = zeroEnd(data, p.max(resume), at)
+      if z is ParseError: return z
+      if z is null: return HeaderWait(name_end: -1, comment_end: -1, scan: base.add(n, saturate))
+      now p = z
+      now found_name = base.add(z, saturate)
+  let found_comment = comment_end
+  if flags.bitAnd(16) != 0:
+    if found_comment >= 0:
+      now p = off(found_comment.sub(base, saturate))
+    else:
+      z = zeroEnd(data, p.max(resume), at)
+      if z is ParseError: return z
+      if z is null:
+        return HeaderWait(name_end: found_name, comment_end: -1, scan: base.add(n, saturate))
+      now p = z
+      now found_comment = base.add(z, saturate)
+  if p - at > headerLimit(): return tooLong(at)
+  if flags.bitAnd(2) != 0:
+    if n - p < 2:
+      return HeaderWait(
+        name_end: found_name
+        comment_end: found_comment
+        scan: base.add(p, saturate)
+      )
+    want = data.u16Le(off(p)) ?: 0
+    got = crc32(data.slice(at, p) ?: Bytes()).bitAnd(0xffff)
+    if uint32(want) != got:
+      return ParseError(message: "the gzip header's CRC does not match it", at: off(p))
+    now p = off(p + 2)
+  p
+
+// The offset after the zero byte at or after `from`, null when there is
+// none yet, or the error once the header that starts at `start` passes
+// `headerLimit` without one.
+fn zeroEnd(data: Bytes, from: Offset, start: Offset) -> Offset | null | ParseError:
+  let p: Offset = from
+  n = data.length()
+  while p < n:
+    if data.get(p) == 0: return off(p + 1)
+    if p - start >= headerLimit(): return tooLong(start)
+    now p = off(p + 1)
+  null
+
+// A block's header: BFINAL, BTYPE and, for a stored block, LEN and NLEN;
+// for a dynamic block, its codes.
+fn block(mut g: Gunzipper) -> int:
+  input = g.input
+  n = input.length()
+  let at = g.at
+  let hold = g.hold
+  let bits = g.bits
+  while bits <= 24 and at < n:
+    now hold = hold.bitOr(uint32(input.get(at) ?: 0).shiftLeft(bits, wrap))
+    now at = at + 1
+    now bits = bits.add(8, wrap)
+  if bits < 3:
+    if g.ended: return failed(mut g, endsEarly(g))
+    return stopNeed()
+  last = hold.bitAnd(1) == 1
+  kind = hold.shiftRight(1).bitAnd(3)
+  header_at = bitAt(g, at, bits)
+  let h = hold.shiftRight(3)
+  let b = bits.sub(3, wrap)
+  if kind == 0:
+    // A stored block: to a byte boundary, then LEN and NLEN. The whole
+    // bytes still in `hold` go back to the input.
+    here = off(at - int(b.shiftRight(3).max(0).min(4)))
+    if n - here < 4:
+      if g.ended: return failed(mut g, endsEarly(g))
+      return stopNeed()
+    length = int(input.u16Le(off(here)) ?: 0)
+    check = int(input.u16Le(off(here + 2)) ?: 0)
+    if length.bitXor(check) != 0xffff:
+      return failed(
+        mut g
+        ParseError(
+          message: "a stored block's length and its complement do not match"
+          at: whole(g, here)
+        )
+      )
+    if length > g.limit.sub(g.total, saturate): return failed(mut g, tooLarge(g.limit))
+    now g.at = off(here + 4)
+    now g.hold = 0
+    now g.bits = 0
+    now g.last = last
+    now g.stored_left = length
+    now g.stage = stageStored()
+    return stopReady()
+  if kind == 3:
+    return failed(mut g, ParseError(message: "a block of the reserved type 3", at: header_at))
+  if kind == 1:
+    if g.fixed.length() < 2:
+      for code in fixedCodes():
+        now g.fixed.push(code)
+    now g.literals = g.fixed.get(0)
+    now g.distances = g.fixed.get(1)
+    now g.at = at
+    now g.hold = h
+    now g.bits = b
+    now g.last = last
+    now g.stage = stageSymbols()
+    return stopReady()
+  read = dynamicCodes(input, at, h, b, g.ended)
+  if read is ParseError:
+    return failed(mut g, ParseError(message: read.message, at: whole(g, read.at)))
+  if read is null:
+    if g.ended: return failed(mut g, endsEarly(g))
+    return stopNeed()
+  now g.literals = read.literals
+  now g.distances = read.distances
+  now g.at = read.at
+  now g.hold = read.hold
+  now g.bits = read.bits
+  now g.last = last
+  now g.stage = stageSymbols()
+  stopReady()
+
+// A dynamic block's codes and where its bits stand after them.
+struct Dynamic:
+  literals: Code
+  distances: Code
+  at: Offset
+  hold: uint32
+  bits: int32
+
+// A dynamic block's header, from bit state `at`, `hold`, `bits`: HLIT,
+// HDIST, HCLEN, the code length code, then the code lengths. Null when
+// its bits are not all there yet; errors carry local offsets. As
+// inflate.lsc's inflateInto, which reads it from whole data.
+fn dynamicCodes(
+  input: Bytes
+  start: int
+  hold0: uint32
+  bits0: int32
+  ended: bool
+) -> Dynamic | null | ParseError:
+  n = input.length()
+  let at = start
+  let hold = hold0
+  let bits = bits0
+  while bits <= 24 and at < n:
+    now hold = hold.bitOr(uint32(input.get(at) ?: 0).shiftLeft(bits, wrap))
+    now at = at + 1
+    now bits = bits.add(8, wrap)
+  if bits < 14: return null
+  header_at = off(at.sub((int(bits) + 7) / 8, saturate))
+  literal_count = int(hold.bitAnd(31)) + 257
+  distance_count = int(hold.shiftRight(5).bitAnd(31)) + 1
+  order_count = int(hold.shiftRight(10).bitAnd(15)) + 4
+  now hold = hold.shiftRight(14)
+  now bits = bits.sub(14, wrap)
+  if literal_count > 286 or distance_count > 30:
+    return ParseError(
+      message: "a dynamic block has too many literal, length or distance codes"
+      at: header_at
+    )
+  order = codeLengthOrder()
+  mut code_lengths = filled(19, 0)
+  let k = 0
+  while k < order_count:
+    while bits <= 24 and at < n:
+      now hold = hold.bitOr(uint32(input.get(at) ?: 0).shiftLeft(bits, wrap))
+      now at = at + 1
+      now bits = bits.add(8, wrap)
+    if bits < 3: return null
+    slot = int(order.get(k) ?: 0)
+    if slot >= 0 and slot < code_lengths.length(): now code_lengths[slot] = int32(hold.bitAnd(7))
+    now hold = hold.shiftRight(3)
+    now bits = bits.sub(3, wrap)
+    now k = k + 1
+  runs = (
+    makeCode(code_lengths, 0, 19, codeLengthsKind(), 7)
+    ?: return ParseError(message: "the code length code is not a valid Huffman code", at: header_at)
+  )
+  total = literal_count + distance_count
+  mut lengths: List<int32> = []
+  while lengths.length() < total:
+    while bits <= 24 and at < n:
+      now hold = hold.bitOr(uint32(input.get(at) ?: 0).shiftLeft(bits, wrap))
+      now at = at + 1
+      now bits = bits.add(8, wrap)
+    symbol_at = off(at.sub((int(bits) + 7) / 8, saturate))
+    let entry = runs.table.get(int(hold.bitAnd(runs.mask))) ?: -1
+    if entry < 0: now entry = slowDecode(runs, hold)
+    if entry < 0:
+      if bits < 7 and not ended: return null
+      return ParseError(
+        message: "a code length's code is not in the code length code"
+        at: symbol_at
+      )
+    used = entry.bitAnd(15)
+    if used > bits: return null
+    now hold = hold.shiftRight(used)
+    now bits = bits.sub(used, wrap)
+    symbol = entry.shiftRight(4)
+    if symbol < 16:
+      now lengths.push(symbol)
+    else:
+      let repeat = 0
+      let value: int32 = 0
+      let extra: int32 = 0
+      if symbol == 16:
+        if lengths.length() == 0:
+          return ParseError(message: "a code length repeats before the first one", at: symbol_at)
+        now value = lengths.last() ?: 0
+        now extra = 2
+      elif symbol == 17:
+        now extra = 3
+      else:
+        now extra = 7
+      if bits < extra: return null
+      field = int(hold.bitAnd(1.to(uint32, wrap).shiftLeft(extra, wrap).sub(1, wrap)))
+      now repeat = (if symbol == 16: 3 elif symbol == 17: 3 else: 11) + field
+      now hold = hold.shiftRight(extra)
+      now bits = bits.sub(extra, wrap)
+      if repeat > total - lengths.length():
+        return ParseError(message: "a code length repeats past the last code", at: symbol_at)
+      while repeat > 0:
+        now lengths.push(value)
+        now repeat = repeat - 1
+  if (lengths.get(256) ?: 0) == 0:
+    return ParseError(message: "a dynamic block has no code for its end", at: header_at)
+  literals = (
+    makeCode(lengths, 0, int32(literal_count), literalsKind(), 10)
+    ?: return ParseError(
+      message: "the literal and length code is not a valid Huffman code"
+      at: header_at
+    )
+  )
+  distances = (
+    makeCode(lengths, int32(literal_count), int32(distance_count), distancesKind(), 8)
+    ?: return ParseError(message: "the distance code is not a valid Huffman code", at: header_at)
+  )
+  Dynamic(literals: literals, distances: distances, at: off(at), hold: hold, bits: bits)
+
+// A stored block's bytes, as many as are pushed, at most a chunk's worth
+// at a time.
+fn stored(mut g: Gunzipper) -> int:
+  if g.stored_left == 0:
+    now g.stage = if g.last: stageTrailer() else: stageBlock()
+    return stopReady()
+  available = g.input.length() - g.at
+  if available <= 0:
+    if g.ended: return failed(mut g, endsEarly(g))
+    return stopNeed()
+  take = g.stored_left.min(available).min(g.chunk)
+  now g.window.append(g.input.slice(g.at, g.at + take) ?: Bytes())
+  now g.at = off(g.at + take)
+  now g.stored_left = off(g.stored_left.sub(take, saturate))
+  now g.member_out = g.member_out.add(take, saturate)
+  now g.total = g.total.add(take, saturate)
+  stopReady()
+
+// A Huffman block's symbols, to its end code, the output limit or a
+// chunk's worth of output. Each literal or length-and-distance is one
+// unit: one whose bits are not all pushed yet goes back to where it began.
+fn symbols(mut g: Gunzipper) -> int:
+  literal_code = (
+    g.literals
+    ?: return failed(mut g, ParseError(message: "no literal code", at: whole(g, g.at)))
+  )
+  distance_code = (
+    g.distances
+    ?: return failed(mut g, ParseError(message: "no distance code", at: whole(g, g.at)))
+  )
+  literal_mask = literal_code.mask
+  distance_mask = distance_code.mask
+  length_base = lengthBase()
+  length_extra = lengthExtra()
+  distance_base = distanceBase()
+  distance_extra = distanceExtra()
+  input = g.input
+  n = input.length()
+  ended = g.ended
+  limit = g.limit
+  chunk = g.chunk
+  let at = g.at
+  let hold = g.hold
+  let bits = g.bits
+  let total = g.total
+  let member_out = g.member_out
+  // `g.window` grows in place: a stand-in holds the field meanwhile.
+  mut window = g.window
+  now g.window = Bytes.withCapacity(0)
+  emitted = g.emitted
+  let stop = stopReady()
+  let block_end = false
+  let fault: ParseError | IoError | null = null
+  while true:
+    if window.length() - emitted >= chunk:
+      now stop = stopReady()
+      break
+    // The checkpoint: the unit starts here.
+    cp_at = at
+    cp_hold = hold
+    cp_bits = bits
+    while bits <= 24 and at < n:
+      now hold = hold.bitOr(uint32(input.get(at) ?: 0).shiftLeft(bits, wrap))
+      now at = at + 1
+      now bits = bits.add(8, wrap)
+    let entry = literal_code.table.get(int(hold.bitAnd(literal_mask))) ?: -1
+    if entry < 0:
+      now entry = slowDecode(literal_code, hold)
+      if entry < 0 or entry.shiftRight(4) > 285:
+        if bits < 15 and not ended:
+          now at = cp_at
+          now hold = cp_hold
+          now bits = cp_bits
+          now stop = stopNeed()
+          break
+        now fault = ParseError(
+          message: "a code is not in the literal and length code"
+          at: bitAt(g, at, bits)
+        )
+        break
+    used = entry.bitAnd(15)
+    if used > bits:
+      now at = cp_at
+      now hold = cp_hold
+      now bits = cp_bits
+      if ended: now fault = endsEarly(g) else: now stop = stopNeed()
+      break
+    now hold = hold.shiftRight(used)
+    now bits = bits.sub(used, wrap)
+    symbol = entry.shiftRight(4)
+    if symbol < 256:
+      if total >= limit:
+        now fault = tooLarge(limit)
+        break
+      now window.push(uint8(symbol.bitAnd(255)))
+      now total = total.add(1, saturate)
+      now member_out = member_out.add(1, saturate)
+      continue
+    if symbol == 256:
+      now block_end = true
+      break
+    code = symbol.sub(257, wrap)
+    if code >= 29:
+      now fault = ParseError(
+        message: "a code is not in the literal and length code"
+        at: bitAt(g, at, bits.add(used, wrap))
+      )
+      break
+    extra = length_extra.get(int(code)) ?: 0
+    if extra > bits:
+      now at = cp_at
+      now hold = cp_hold
+      now bits = cp_bits
+      if ended: now fault = endsEarly(g) else: now stop = stopNeed()
+      break
+    let length: int32 = length_base.get(int(code)) ?: 0
+    if extra > 0:
+      now length = length.add(
+        hold.bitAnd(1.to(uint32, wrap).shiftLeft(extra, wrap).sub(1, wrap)).to(int32, wrap)
+        wrap
+      )
+      now hold = hold.shiftRight(extra)
+      now bits = bits.sub(extra, wrap)
+    while bits <= 24 and at < n:
+      now hold = hold.bitOr(uint32(input.get(at) ?: 0).shiftLeft(bits, wrap))
+      now at = at + 1
+      now bits = bits.add(8, wrap)
+    distance_at = bitAt(g, at, bits)
+    let dentry = distance_code.table.get(int(hold.bitAnd(distance_mask))) ?: -1
+    if dentry < 0:
+      now dentry = slowDecode(distance_code, hold)
+      if dentry < 0 or dentry.shiftRight(4) > 29:
+        if bits < 15 and not ended:
+          now at = cp_at
+          now hold = cp_hold
+          now bits = cp_bits
+          now stop = stopNeed()
+          break
+        now fault = ParseError(message: "a code is not in the distance code", at: distance_at)
+        break
+    dused = dentry.bitAnd(15)
+    if dused > bits:
+      now at = cp_at
+      now hold = cp_hold
+      now bits = cp_bits
+      if ended: now fault = endsEarly(g) else: now stop = stopNeed()
+      break
+    now hold = hold.shiftRight(dused)
+    now bits = bits.sub(dused, wrap)
+    dcode = dentry.shiftRight(4)
+    if dcode >= 30:
+      now fault = ParseError(message: "a code is not in the distance code", at: distance_at)
+      break
+    dextra = distance_extra.get(int(dcode)) ?: 0
+    let distance: int32 = distance_base.get(int(dcode)) ?: 0
+    if dextra > 0:
+      while bits <= 24 and at < n:
+        now hold = hold.bitOr(uint32(input.get(at) ?: 0).shiftLeft(bits, wrap))
+        now at = at + 1
+        now bits = bits.add(8, wrap)
+      if dextra > bits:
+        now at = cp_at
+        now hold = cp_hold
+        now bits = cp_bits
+        if ended: now fault = endsEarly(g) else: now stop = stopNeed()
+        break
+      now distance = distance.add(
+        hold.bitAnd(1.to(uint32, wrap).shiftLeft(dextra, wrap).sub(1, wrap)).to(int32, wrap)
+        wrap
+      )
+      now hold = hold.shiftRight(dextra)
+      now bits = bits.sub(dextra, wrap)
+    back = int(distance.max(1).min(32768))
+    if back > member_out:
+      now fault = ParseError(
+        message: f'a distance of ${distance} reaches back before the output starts'
+        at: distance_at
+      )
+      break
+    count = int(length.max(0).min(258))
+    if count > limit.sub(total, saturate):
+      now fault = tooLarge(limit)
+      break
+    copyBack(mut window, back, count)
+    now total = total.add(count, saturate)
+    now member_out = member_out.add(count, saturate)
+  now g.window = window
+  now g.at = at
+  now g.hold = hold
+  now g.bits = bits
+  now g.total = total
+  now g.member_out = member_out
+  if fault is ParseError or fault is IoError: return failed(mut g, fault)
+  if block_end:
+    now g.stage = if g.last: stageTrailer() else: stageBlock()
+    return stopReady()
+  stop
+
+// A member's end: to a byte boundary, then its CRC-32 and ISIZE.
+fn trailer(mut g: Gunzipper) -> int:
+  // The whole bytes still in `hold` go back to the input.
+  here = off(g.at - int(g.bits.shiftRight(3).max(0).min(4)))
+  if g.input.length() - here < 8:
+    if g.ended:
+      return failed(
+        mut g
+        ParseError(
+          message: "the gzip member ends before its CRC-32 and length"
+          at: whole(g, g.input.length())
+        )
+      )
+    return stopNeed()
+  if g.window.length() > g.crc_from:
+    now g.crc = crc32Update(g.crc, g.window.slice(g.crc_from, g.window.length()) ?: Bytes())
+    now g.crc_from = g.window.length()
+  crc = g.input.u32Le(off(here)) ?: 0
+  size = g.input.u32Le(off(here + 4)) ?: 0
+  if crc != g.crc:
+    return failed(
+      mut g
+      ParseError(
+        message: f'the gzip member\'s CRC-32 is ${crc.text(radix: 16, width: 8, fill: "0")}, but its bytes give ${g.crc.text(radix: 16, width: 8, fill: "0")}'
+        at: whole(g, here)
+      )
+    )
+  length = g.member_out.bitAnd(0xffffffff)
+  if int(size) != length:
+    return failed(
+      mut g
+      ParseError(
+        message: f'the gzip member says it holds ${size} bytes (modulo 2^32), but it holds ${length}'
+        at: whole(g, here + 4)
+      )
+    )
+  now g.at = off(here + 8)
+  now g.hold = 0
+  now g.bits = 0
+  now g.members = g.members.add(1, saturate)
+  now g.stage = stageBetween()
+  stopReady()
+
+// After a member: another member, or the end.
+fn between(mut g: Gunzipper) -> int:
+  if g.input.length() - g.at <= 0:
+    if g.ended:
+      now g.done = true
+      return stopDone()
+    return stopNeed()
+  now g.stage = stageHeader()
+  stopReady()
+
+// A Stream's gzip data, decoded as it is read (`for chunk in
+// gzip.gunzipStream(s, max_bytes):`): each item is a chunk of output, or
+// an error, which is the last item. Each read asks the Stream for at most
+// `read_size` bytes.
+pub struct GunzipReader impl Iterator<Bytes | ParseError | IoError>:
+  stream: Stream
+  gunzipper: Gunzipper
+  read_size: int
+  ended: bool
+
+  fn next(mut self) -> Bytes | ParseError | IoError | End:
+    if self.ended: return End
+    while true:
+      mut g = self.gunzipper
+      got = now g.next()
+      now self.gunzipper = g
+      if got is Bytes: return got
+      if got is End:
+        now self.ended = true
+        return End
+      if got is ParseError or got is IoError:
+        now self.ended = true
+        return got
+      piece <= self.stream.read(max: self.read_size)
+      if piece is IoError:
+        now self.ended = true
+        return piece
+      mut h = self.gunzipper
+      if piece is null:
+        now h.finish()
+      else:
+        pushed = now h.push(piece)
+        if pushed is ParseError or pushed is IoError:
+          now self.gunzipper = h
+          now self.ended = true
+          return pushed
+      now self.gunzipper = h
+    End
+
+pub fn gunzipStream(
+  s: Stream
+  max_bytes: int
+  chunk: int in 1..16777216 = 65536
+  read_size: int in 1..16777216 = 65536
+) -> GunzipReader:
+  GunzipReader(
+    stream: s
+    gunzipper: gunzipper(max_bytes, chunk)
+    read_size: read_size
+    ended: false
+  )

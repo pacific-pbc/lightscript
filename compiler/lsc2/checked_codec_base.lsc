@@ -1,0 +1,229 @@
+// The codec of a runtime unit's `CheckedUnit` (units.lsc), which lsc2's
+// home carries so a build need not check the unit again.
+// This is its
+// hand-written half: the writer and reader, the primitive types and the
+// two fields tools/checked-codec.lsc leaves to it. The writers and readers
+// of every struct, list, map, tuple and optional are in checked_codec.lsc,
+// which that tool writes from the structs' declarations.
+//
+// An entry is `checkedMagic`, `checkedFormat`, the schema digest
+// (`checkedCodecSchema`), then the unit. Integers are written as the units
+// cache writes them (units_cache.lsc, `putInt`); a text is an index into
+// the texts written before it, or 0 and its bytes the first time; a map
+// is written in its order, which lsc2 depends on and `==` does not see. A
+// reader that runs past the end or meets anything malformed marks itself
+// bad and reads defaults from then on, and the entry is then no entry.
+
+struct CuWriter:
+  out: Bytes
+  texts: Map<str, int>
+  // How the unit's `typed.env.program` is written (`cuPutEnvProgram`):
+  // 0 where it is the unit's `whole`; 1 where it is `whole` but for the
+  // nodes in `env_nodes`, each with its index, as the checker leaves it; 2
+  // where it differs otherwise, so it is written whole.
+  env_mode: int
+  env_nodes: List<(int, Node)>
+
+struct CuReader:
+  data: Bytes
+  at: int
+  bad: bool
+  texts: List<str>
+  // The unit's `whole` once it is read, for `cuTakeEnvProgram`.
+  shared: List<Program>
+
+fn checkedMagic() -> str:
+  "lsc2 checked unit\n"
+
+// 1: the first format.
+// 2: `Env.program` as `whole` and the nodes the check changed.
+fn checkedFormat() -> int:
+  2
+
+fn cuPutInt(mut w: CuWriter, n: int):
+  if n >= 0 and n < 4611686018427387904:
+    now w.out.pushVarint(n.mul(2, saturate).to(uint64, checked) ?: uint64(0))
+    return
+  now w.out.pushVarint(uint64(1))
+  now w.out.append(littleEndian(n))
+
+fn cuPutBool(mut w: CuWriter, b: bool):
+  now w.out.push(if b: uint8(1) else: uint8(0))
+
+fn cuPutBytes(mut w: CuWriter, b: Bytes):
+  cuPutInt(mut w, b.length())
+  now w.out.append(b)
+
+fn cuPutText(mut w: CuWriter, s: str):
+  if at := w.texts.get(s):
+    cuPutInt(mut w, at.add(1, saturate))
+    return
+  mut texts = w.texts
+  now texts[s] = texts.length()
+  now w.texts = texts
+  cuPutInt(mut w, 0)
+  cuPutBytes(mut w, s.bytes())
+
+fn cuPutU128(mut w: CuWriter, n: uint128):
+  cuPutInt(mut w, n.to(uint64, wrap).to(int, wrap))
+  cuPutInt(mut w, n.shiftRight(64).to(uint64, wrap).to(int, wrap))
+
+fn cuBad(mut r: CuReader) -> int:
+  now r.bad = true
+  0
+
+fn cuTakeByte(mut r: CuReader) -> int:
+  if r.bad: return 0
+  b = r.data.get(r.at) ?: return cuBad(mut r)
+  now r.at = r.at.add(1, saturate)
+  b.to(int, checked) ?: 0
+
+fn cuTakeInt(mut r: CuReader) -> int:
+  if r.bad: return 0
+  decoded = r.data.varint(r.at) ?: return cuBad(mut r)
+  (value, next) = decoded
+  v = value.to(int, checked) ?: return cuBad(mut r)
+  now r.at = next
+  if v.bitAnd(1) == 0: return v.shiftRight(1)
+  if v != 1: return cuBad(mut r)
+  let n = 0
+  let i = 0
+  while i < 8:
+    b = cuTakeByte(mut r)
+    now n = n.bitOr(b.shiftLeft(i.mul(8, saturate), wrap))
+    now i = i.add(1, saturate)
+  n
+
+// A count of items, each at least a byte: never more than the bytes left.
+fn cuTakeCount(mut r: CuReader) -> int:
+  n = cuTakeInt(mut r)
+  if n < 0 or n > r.data.length().sub(r.at, saturate): return cuBad(mut r)
+  n
+
+fn cuTakeBool(mut r: CuReader) -> bool:
+  b = cuTakeByte(mut r)
+  if b > 1: cuBad(mut r)
+  b == 1
+
+fn cuTakeBytes(mut r: CuReader) -> Bytes:
+  n = cuTakeCount(mut r)
+  end = r.at.add(n, saturate)
+  chunk = r.data.slice(r.at, end) ?: Bytes.withCapacity(0)
+  if chunk.length() != n:
+    cuBad(mut r)
+    return Bytes.withCapacity(0)
+  now r.at = end
+  chunk
+
+fn cuTakeText(mut r: CuReader) -> str:
+  at = cuTakeInt(mut r)
+  if at > 0:
+    known = r.texts.get(at.sub(1, saturate))
+    if text := known: return text
+    cuBad(mut r)
+    return ""
+  if at < 0:
+    cuBad(mut r)
+    return ""
+  bytes = cuTakeBytes(mut r)
+  text = bytes.text()
+  if text is str:
+    mut texts = r.texts
+    now texts.push(text)
+    now r.texts = texts
+    return text
+  cuBad(mut r)
+  ""
+
+fn cuTakeU128(mut r: CuReader) -> uint128:
+  low = cuTakeInt(mut r).to(uint64, wrap).to(uint128, wrap)
+  high = cuTakeInt(mut r).to(uint64, wrap).to(uint128, wrap)
+  high.shiftLeft(64, wrap).bitOr(low)
+
+// `CheckedUnit.whole`, kept for `cuTakeEnvProgram`.
+fn cuTakeWhole(mut r: CuReader) -> Program:
+  whole = cuTakeProgram(mut r)
+  mut shared = r.shared
+  now shared.push(whole)
+  now r.shared = shared
+  whole
+
+// `Env.program`, as `w.env_mode` says: nothing more where it is the unit's
+// `whole`; the nodes the check changed, each with its index, where only
+// they differ (in 26 of the 27 runtime units, the check rewrites some of
+// their nodes in place and nothing else); else the whole program.
+fn cuPutEnvProgram(mut w: CuWriter, p: Program):
+  cuPutInt(mut w, w.env_mode)
+  if w.env_mode == 1:
+    cuPutInt(mut w, w.env_nodes.length())
+    for changed in w.env_nodes:
+      (at, node) = changed
+      cuPutInt(mut w, at)
+      cuPutNode(mut w, node)
+  elif w.env_mode == 2:
+    cuPutProgram(mut w, p)
+
+fn cuTakeEnvProgram(mut r: CuReader) -> Program:
+  mode = cuTakeInt(mut r)
+  if mode == 2: return cuTakeProgram(mut r)
+  whole = r.shared.get(0)
+  if base := whole:
+    if mode == 0: return base
+    if mode == 1:
+      n = cuTakeCount(mut r)
+      mut nodes = base.nodes
+      let i = 0
+      while i < n and not r.bad:
+        at = cuTakeInt(mut r)
+        node = cuTakeNode(mut r)
+        if at >= 0 and at < nodes.length(): now nodes[at] = node else: cuBad(mut r)
+        now i = i.add(1, saturate)
+      return Program(...base, nodes: nodes)
+  cuBad(mut r)
+  cuTakeProgram(mut r)
+
+// How `unit`'s `typed.env.program` is written, and the nodes that differ
+// from `whole`'s where only they do (`CuWriter.env_mode`).
+fn envMode(unit: CheckedUnit) -> (int, List<(int, Node)>):
+  p = unit.typed.env.program
+  whole = unit.whole
+  if p == whole: return (0, [])
+  if p.nodes.length() != whole.nodes.length(): return (2, [])
+  if Program(...p, nodes: whole.nodes) != whole: return (2, [])
+  mut changed: List<(int, Node)> = []
+  let i = 0
+  for node in p.nodes:
+    was = whole.nodes.get(i)
+    if was != node: now changed.push((i, node))
+    now i = i.add(1, saturate)
+  (1, changed)
+
+// `unit`'s entry.
+fn encodeCheckedUnit(unit: CheckedUnit) -> Bytes:
+  (mode, changed) = envMode(unit)
+  mut w = CuWriter(
+    out: Bytes.withCapacity(1048576)
+    texts: Map<str, int>()
+    env_mode: mode
+    env_nodes: changed
+  )
+  now w.out.append(checkedMagic().bytes())
+  cuPutInt(mut w, checkedFormat())
+  cuPutText(mut w, checkedCodecSchema())
+  cuPutCheckedUnit(mut w, unit)
+  w.out
+
+// The unit an entry holds, or null where it is not whole, or of another
+// format or schema.
+fn decodeCheckedUnit(data: Bytes) -> CheckedUnit | null:
+  magic = checkedMagic().bytes()
+  head = data.slice(0, magic.length()) ?: return null
+  if head != magic: return null
+  mut r = CuReader(data: data, at: magic.length(), bad: false, texts: [], shared: [])
+  format = cuTakeInt(mut r)
+  if format != checkedFormat(): return null
+  schema = cuTakeText(mut r)
+  if schema != checkedCodecSchema(): return null
+  unit = cuTakeCheckedUnit(mut r)
+  if r.bad or r.at != data.length(): return null
+  unit

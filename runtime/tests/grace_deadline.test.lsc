@@ -1,0 +1,149 @@
+// A stopped task's child started with `stop_grace_ms:` gets its SIGKILL
+// at the grace's end, not at the readiness thread's first 10 ms pass after
+// it (runtime/processes.lsc, `killStopping`, `nearestGrace`;
+// runtime/streams.lsc, `readinessWait`). Before, a child that ignores
+// SIGTERM, with a grace of 3 ms, died about 10 ms after its task's cancel.
+//
+// The case times the kill, not the reap: the child (`sleep`, run by `exec`
+// from a shell that ignores SIGTERM, which it keeps) holds its standard
+// output, and the test reads that pipe to its end, which comes the moment
+// the SIGKILL ends the child. The readiness set reports a pipe's end on
+// Linux (epoll) and on macOS (kqueue's EV_EOF) as it happens. A wait for
+// the child's exit would instead time its reap, which on macOS comes only
+// at the readiness thread's next pass (no exit watch there: `watchExit`),
+// up to 10 ms after the kill: 14.5 to 17.1 ms on a macOS CI host against
+// 4.3 to 4.5 ms on Linux.
+// Native only, as the rest of this folder; Linux and macOS.
+// targets: native
+import lsc/testing.{expect, skip, TestFailure, TestSkipped}
+
+// A 3 ms sleep, timed outside the runtime's readiness thread, that took
+// at least this long, in µs, was woken late by the host: 5.5 ms, 2.5 ms
+// past the sleep, half the 5 ms the case's 8 ms bound leaves a 3 ms grace
+// for the kill and the read.
+fn gdLateSleepMicros() -> int:
+  5500
+
+// Twenty 3 ms sleeps timed by a perl process with the OS's own clock and
+// sleep, in µs, so no wait of this runtime's is in them: the host's wake
+// latency alone, the control (`gdHostSleeps`) for a case whose grace kills
+// all came late. Null where perl isn't there or the run fails: then the
+// case fails as before.
+fn gdHostSleeps[proc]() -> List<int> | null:
+  script = "command -v perl >/dev/null 2>&1 || exit 3; exec perl -MTime::HiRes=time,sleep -e 'for (1..20) { my $s = time; sleep(0.003); printf(\"%d \", (time - $s) * 1e6) }'"
+  got <= proc.output("/bin/sh", args: ["-c", script], timeout_ms: 30_000)
+  if got is IoError or got.status != 0: return null
+  mut out: List<int> = []
+  for word in got.stdout.textLossy().trim().split(" "):
+    n = int.parse(word) catch -1
+    if n >= 0: now out.push(n)
+  if out.length() == 0: return null
+  out
+
+fn gdMicros[clock](start: int) -> int:
+  clock.monoNs().sub(start, saturate) / 1000
+
+// Starts a child that ignores SIGTERM, with a 3 ms grace, hands it to the
+// test, and waits until the test cancels this task: on the child, or, when
+// `idle`, on a channel nothing sends on, so the stopping task waits on no
+// runtime request (runtime/streams.lsc, `stopWake`).
+fn gdHolder[proc](out: Channel<Process | null>, idle: bool) -> null:
+  started <= proc.start("/bin/sh", args: ["-c", "trap '' TERM; exec sleep 60"], stop_grace_ms: 3)
+  if started is IoError:
+    _ <= out.send(null)
+    return null
+  let p = started
+  _ <= out.send(p)
+  if idle:
+    never = Channel<int>(capacity: 1)
+    _ <= never.receive()
+  else:
+    _ <= p.wait()
+  null
+
+// The end of the child's standard output, from the cancel, for one try;
+// -1 for a try that gave no time.
+fn gdTry[proc, clock, task](idle: bool) -> int:
+  ch = Channel<Process | null>(capacity: 1)
+  h = task gdHolder(ch, idle)
+  got <= ch.receive()
+  if got is not Process:
+    _ <= h.cancel()
+    return -1
+  let p = got
+  // Time for the shell to set its trap before the SIGTERM.
+  await clock.sleepMs(50)
+  start = clock.monoNs()
+  _ <= h.cancel()
+  let ended = false
+  let t = -1
+  while not ended:
+    piece <= p.stdout.read(max: 64, timeout_ms: 2000)
+    if piece is null:
+      now ended = true
+      now t = gdMicros(start)
+    elif piece is IoError:
+      now ended = true
+  if t < 0: now p.kill(force: true)
+  _ <= p.wait()
+  t
+
+// One case's tries (`gdTry`), with the host control below.
+fn gdPrompt[proc, clock, task](idle: bool) -> null | TestFailure | TestSkipped:
+  mut took: List<int> = []
+  let within = false
+  while took.length() < promptTries() and not within:
+    t <= gdTry(idle)
+    now took.push(t)
+    if t >= 2500 and t < 8000: now within = true
+  if within: return null
+  // None under 8 ms: a control the runtime has no part in tells the
+  // runtime from the host. Where 3 ms sleeps timed by another process with
+  // the OS's own clock also come late (`gdHostSleeps`), the host was
+  // delaying every wake while the case ran, and the case skips with both
+  // sets of times. On CI's 256-CPU hosts twice on Nov 28 2026: all 20 tries
+  // 8.7 to 10.8 ms, one 75 ms; the case's instrumented run on another such
+  // host, 4.4 ms. Where the host's sleeps are on time, or there
+  // is no perl to time them, the runtime is at fault, and it fails, as a
+  // wait rounded up to the readiness thread's 10 ms pass would.
+  slept <= gdHostSleeps()
+  let report = f'no grace-killed child under 8 ms: ${took.map(t => t.text()).join(", ")} µs'
+  if host := slept:
+    now report = (
+      report
+      + f'; 3 ms sleeps timed by the host took ${host.map(t => t.text()).join(", ")} µs'
+    )
+    let least = -1
+    for t in host:
+      if least < 0 or t < least: now least = t
+    if least >= gdLateSleepMicros(): skip("the host delayed wakes: " + report)!
+  expect(false, report)!
+  null
+
+it "a stopped task's child with a 3 ms grace dies under 8 ms after the cancel" [
+  env
+  fs
+  proc
+  clock
+  task
+]:
+  here <= isolatedHere("a stopped task's child with a 3 ms grace dies under 8 ms after the cancel")
+  if not here!: return null
+  await gdPrompt(false)!
+
+// A stopping task that waits on no runtime request (a channel receive)
+// still wakes the readiness thread for its child (runtime/streams.lsc,
+// `stopWake`), so the child's grace starts at the cancel, not at the next
+// 10 ms pass.
+it "an idle stopped task's child with a 3 ms grace dies under 8 ms after the cancel" [
+  env
+  fs
+  proc
+  clock
+  task
+]:
+  here <= isolatedHere(
+    "an idle stopped task's child with a 3 ms grace dies under 8 ms after the cancel"
+  )
+  if not here!: return null
+  await gdPrompt(true)!

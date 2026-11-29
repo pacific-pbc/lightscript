@@ -1,0 +1,358 @@
+// lsc/outbox's supersede and event fold: the order guarantee, the replay
+// rules, and a seeded property test that a log replays to the outbox that
+// wrote it.
+//
+//   lsc test lib/outbox
+import json
+import retry
+import testing.{expect, expectEqual}
+
+const ev0 = 1_795_300_000_000
+
+fn evEntry(key: str, group: str, text: str) -> Entry<str>:
+  Entry(key: key, group: group, fingerprint: text, payload: text, queued_at: ev0, next_at: ev0)
+
+fn evPol() -> Policy:
+  Policy(
+    backoff: retry.Backoff(first_ms: 1000, max_ms: 4000)
+    patience_ms: 20_000
+    gave_up: "no answer"
+  )
+
+fn evKeys(es: List<Entry<str>>) -> List<str>:
+  es.map(.key)
+
+fn evNone() -> Set<str>:
+  Set<str>()
+
+describe "supersede":
+  it "fails a group's unsent entries as superseded and leaves other groups":
+    mut box: Outbox<str> = Outbox()
+    _ = now box.offer(evEntry("a1", "a", "1"))
+    _ = now box.offer(evEntry("a2", "a", "2"))
+    _ = now box.offer(evEntry("b1", "b", "1"))
+    now box.markAttempt("a1")
+    _ = now box.settle("a1", NoAnswer(maybe: true), ev0, evPol())
+    now box.supersede("a", "a3", ev0 + 50)
+    for k in ["a1", "a2"]:
+      got = box.get(k) ?: evEntry("x", "x", "x")
+      expectEqual(got.phase, Phase.failed)!
+      expectEqual(got.reason, "superseded by a3")!
+      expectEqual(got.settled_at, ev0 + 50)!
+      expectEqual(got.status, 0)!
+    expectEqual(box.get("a1")?.uncertain, true)!
+    expectEqual(box.get("a2")?.uncertain, false)!
+    expectEqual(box.get("b1")?.phase, Phase.sending)!
+    expectEqual(box.unsent(), 1)!
+
+  it "marks an entry in flight, which ends sent when accepted and keeps superseded_by":
+    mut box: Outbox<str> = Outbox()
+    _ = now box.offer(evEntry("a1", "a", "1"))
+    now box.markAttempt("a1")
+    now box.supersede("a", "a2", ev0 + 5)
+    expectEqual(box.get("a1")?.phase, Phase.sending)!
+    expectEqual(box.get("a1")?.superseded_by, "a2")!
+    s = now box.settle("a1", Accepted(), ev0 + 9, evPol())
+    expectEqual(s?.final, true)!
+    expectEqual(box.get("a1")?.phase, Phase.sent)!
+    expectEqual(box.get("a1")?.superseded_by, "a2")!
+
+  it "ends an in-flight entry as superseded on a refusal, a cut or no answer, with no retry":
+    for kind in [0, 1, 2]:
+      mut box: Outbox<str> = Outbox()
+      _ = now box.offer(evEntry("a1", "a", "1"))
+      now box.markAttempt("a1")
+      now box.supersede("a", "a2", ev0 + 5)
+      outcome: Outcome = if kind == 0:
+        Refused(status: 409, reason: "taken")
+      elif kind == 1:
+        Cut()
+      else:
+        NoAnswer(maybe: true)
+      s = now box.settle("a1", outcome, ev0 + 9, evPol())
+      expectEqual(s?.final, true)!
+      got = box.get("a1") ?: evEntry("x", "x", "x")
+      expectEqual(got.phase, Phase.failed)!
+      expectEqual(got.reason, "superseded by a2")!
+      expectEqual(got.settled_at, ev0 + 9)!
+      expectEqual(box.unsent(), 0)!
+      expectEqual(got.uncertain, kind != 0)!
+    mut box: Outbox<str> = Outbox()
+    _ = now box.offer(evEntry("a1", "a", "1"))
+    now box.markAttempt("a1")
+    now box.supersede("a", "a2", ev0)
+    _ = now box.settle("a1", NoAnswer(maybe: false), ev0 + 1, evPol())
+    expectEqual(box.get("a1")?.uncertain, false)!
+
+  it "holds the newer entry back until the in-flight one settles and its group is released":
+    mut box: Outbox<str> = Outbox()
+    _ = now box.offer(evEntry("a1", "a", "1"))
+    expectEqual(evKeys(now box.claimDue(ev0)), ["a1"])!
+    now box.markAttempt("a1")
+    now box.supersede("a", "a2", ev0 + 1)
+    _ = now box.offer(evEntry("a2", "a", "2"))
+    expectEqual(evKeys(now box.claimDue(ev0 + 2)), [])!
+    _ = now box.settle("a1", NoAnswer(maybe: true), ev0 + 3, evPol())
+    expectEqual(evKeys(now box.claimDue(ev0 + 4)), [])!
+    now box.release("a")
+    expectEqual(evKeys(now box.claimDue(ev0 + 4)), ["a2"])!
+
+describe "foldEvents":
+  it "equals the in-memory outbox for a scripted sequence":
+    p = evPolicy(evPol())
+    e1 = evEntry("a1", "a", "1")
+    e2 = evEntry("a2", "a", "2")
+    events: List<EvOffer<str> | EvOther> = [
+      EvOffer(entry: e1)
+      EvAttempt(key: "a1", attempt_id: "x1", at_ms: ev0 + 1)
+      EvSettle(key: "a1", outcome: evOutcome(NoAnswer(maybe: true)), policy: p, at_ms: ev0 + 2)
+      EvRelease(group: "a")
+      EvSupersede(group: "a", by_key: "a2", at_ms: ev0 + 3)
+      EvOffer(entry: e2)
+      EvAttempt(key: "a2", attempt_id: "x2", at_ms: ev0 + 4)
+      EvSettle(key: "a2", outcome: evOutcome(Accepted()), policy: p, at_ms: ev0 + 5)
+      EvPrune(shown: ["a2"], now_ms: ev0 + 6, keep_ms: 1000)
+    ]
+    mut box: Outbox<str> = Outbox()
+    _ = now box.offer(e1)
+    now box.markAttempt("a1", "x1")
+    _ = now box.settle("a1", NoAnswer(maybe: true), ev0 + 2, evPol())
+    now box.release("a")
+    now box.supersede("a", "a2", ev0 + 3)
+    _ = now box.offer(e2)
+    now box.markAttempt("a2", "x2")
+    _ = now box.settle("a2", Accepted(), ev0 + 5, evPol())
+    now box.prune(["a2"], ev0 + 6, 1000)
+    got = foldEvents(events, evNone())
+    expectEqual(got.entries, box.entries)!
+    expectEqual(got.remembered, box.remembered)!
+    expectEqual(got.entries.length(), 1)!
+
+  it "keeps a live attempt marked and its group busy, and reads a dead one as uncertain and free":
+    events: List<EvOffer<str> | EvOther> = [
+      EvOffer(entry: evEntry("a1", "a", "1"))
+      EvOffer(entry: evEntry("a2", "a", "2"))
+      EvOffer(entry: evEntry("b1", "b", "1"))
+      EvAttempt(key: "a1", attempt_id: "live-1", at_ms: ev0 + 1)
+      EvAttempt(key: "b1", attempt_id: "dead-1", at_ms: ev0 + 2)
+    ]
+    mut up = Set<str>()
+    now up.add("live-1")
+    mut got = foldEvents(events, up)
+    a1 = got.get("a1") ?: evEntry("x", "x", "x")
+    expectEqual(a1.marked, true)!
+    expectEqual(a1.uncertain, true)!
+    expectEqual(a1.attempt_id, "live-1")!
+    expectEqual(got.busy, ["a"])!
+    expectEqual(evKeys(now got.claimDue(ev0 + 10)), ["b1"])!
+    b1 = got.get("b1") ?: evEntry("x", "x", "x")
+    expectEqual(b1.marked, false)!
+    expectEqual(b1.uncertain, true)!
+    expectEqual(b1.phase, Phase.sending)!
+    s = now got.settle("a1", Accepted(), ev0 + 11, evPol())
+    expectEqual(s?.entry?.uncertain, false)!
+
+  it "snapshots an attempt in flight as its offer then its attempt, so a live claim stays live":
+    events: List<EvOffer<str> | EvOther> = [
+      EvOffer(entry: evEntry("a1", "a", "1"))
+      EvOffer(entry: evEntry("b1", "b", "1"))
+      EvAttempt(key: "a1", attempt_id: "live-1", at_ms: ev0 + 1)
+    ]
+    mut up = Set<str>()
+    now up.add("live-1")
+    box = foldEvents(events, up)
+    snap = snapshotEvents(box)
+    expectEqual(snap.filter(e => e is EvAttempt).length(), 1)!
+    again = foldEvents(snap, up)
+    expectEqual(again.entries, box.entries)!
+    expectEqual(again.busy, ["a"])!
+    gone = foldEvents(snap, evNone())
+    a1 = gone.get("a1") ?: evEntry("x", "x", "x")
+    expectEqual(a1.marked, false)!
+    expectEqual(a1.uncertain, true)!
+    expectEqual(gone.busy.length(), 0)!
+
+  it "settles a dead superseded attempt as failed, so it is not sent behind its replacement":
+    events: List<EvOffer<str> | EvOther> = [
+      EvOffer(entry: evEntry("a1", "a", "1"))
+      EvAttempt(key: "a1", attempt_id: "x1", at_ms: ev0 + 1)
+      EvSupersede(group: "a", by_key: "a2", at_ms: ev0 + 2)
+      EvOffer(entry: evEntry("a2", "a", "2"))
+    ]
+    mut got = foldEvents(events, evNone())
+    a1 = got.get("a1") ?: evEntry("x", "x", "x")
+    expectEqual(a1.phase, Phase.failed)!
+    expectEqual(a1.reason, "superseded by a2")!
+    expectEqual(a1.uncertain, true)!
+    expectEqual(a1.settled_at, ev0 + 2)!
+    expectEqual(evKeys(now got.claimDue(ev0 + 3)), ["a2"])!
+
+// A small seeded run of random operations over three groups, as a caller
+// would make them: claim then attempt, settle then release, supersede then
+// offer the newer entry, prune. Returns the outbox and the events that
+// made it, and the time of the last event that has one.
+struct Run:
+  box: Outbox<str>
+  events: List<EvOffer<str> | EvOther>
+  last_ms: int
+
+fn pickLive(box: Outbox<str>, mut rng: Rng) -> Set<str>:
+  mut live = Set<str>()
+  for e in box.entries:
+    coin = now rng.int(0, 1)
+    if e.marked and coin == 1: now live.add(e.attempt_id)
+  live
+
+fn randomRun(seed: int, steps: int in 0..200) -> Run:
+  mut rng = random.seeded(seed)
+  mut box: Outbox<str> = Outbox()
+  mut events: List<EvOffer<str> | EvOther> = []
+  let at = ev0
+  let last = 0
+  let next_id = 0
+  let step = 0
+  while step < steps:
+    now step = step.add(1, saturate)
+    now at = at.add(now rng.int(0, 3000), saturate)
+    op = now rng.int(0, 6)
+    k = now rng.int(0, 7)
+    group = f'g${k / 3}'
+    key = f'k${k}'
+    if op == 0 or op == 1:
+      e = evEntry(key, group, key)
+      taken = now box.offer(e)
+      if taken == Offered.queued: now events.push(EvOffer(entry: e))
+    elif op == 2:
+      for c in now box.claimDue(at):
+        now next_id = next_id.add(1, saturate)
+        id = f'a${next_id}'
+        now box.markAttempt(c.key, id)
+        now events.push(EvAttempt(key: c.key, attempt_id: id, at_ms: at))
+        now last = at
+    elif op == 3 or op == 4:
+      mut flying: List<Entry<str>> = []
+      for e in box.entries:
+        if e.marked: now flying.push(e)
+      pick = flying.get(now rng.int(0, flying.length())) ?: continue
+      oc = now rng.int(0, 3)
+      maybe_draw = now rng.int(0, 1)
+      outcome: Outcome = if oc == 0:
+        Accepted()
+      elif oc == 1:
+        Refused(status: 400, reason: "no")
+      elif oc == 2:
+        NoAnswer(maybe: maybe_draw == 1)
+      else:
+        Cut()
+      _ = now box.settle(pick.key, outcome, at, evPol())
+      now events.push(
+        EvSettle(key: pick.key, outcome: evOutcome(outcome), policy: evPolicy(evPol()), at_ms: at)
+      )
+      now last = at
+      now box.release(pick.group)
+      now events.push(EvRelease(group: pick.group))
+    elif op == 5:
+      newer = f'n${step}'
+      now box.supersede(group, newer, at)
+      now events.push(EvSupersede(group: group, by_key: newer, at_ms: at))
+      now last = at
+      e = evEntry(newer, group, newer)
+      taken = now box.offer(e)
+      if taken == Offered.queued: now events.push(EvOffer(entry: e))
+    else:
+      mut shown: List<str> = []
+      for e in box.entries:
+        coin = now rng.int(0, 1)
+        if e.phase == .sent and coin == 1: now shown.push(e.key)
+      now box.prune(shown, at, 5000)
+      now events.push(EvPrune(shown: shown, now_ms: at, keep_ms: 5000))
+      now last = at
+  Run(box: box, events: events, last_ms: last)
+
+// What a fold must give for `box`, written from the replay rules.
+fn replayed(box: Outbox<str>, live: Set<str>, last_ms: int) -> List<Entry<str>>:
+  mut out: List<Entry<str>> = []
+  for e in box.entries:
+    if e.phase != .sending or not e.marked or live.has(e.attempt_id):
+      now out.push(e)
+    elif e.superseded_by != "":
+      now out.push(
+        Entry(
+          ...e
+          phase: .failed
+          reason: "superseded by " + e.superseded_by
+          settled_at: last_ms
+          marked: false
+          was_uncertain: false
+          uncertain: true
+        )
+      )
+    else:
+      now out.push(Entry(...e, marked: false, was_uncertain: false, uncertain: true))
+  out
+
+describe "properties":
+  it "replays a random log to the outbox that wrote it, for live and dead attempts, through json":
+    codec = json.codec<EvOffer<str> | EvOther>()
+    let seed = 1
+    while seed <= 60:
+      run = randomRun(seed, 80)
+      mut rng = random.seeded(seed + 1000)
+      live = pickLive(run.box, mut rng)
+      got = foldEvents(run.events, live)
+      want = replayed(run.box, live, run.last_ms)
+      expectEqual(got.entries, want)!
+      expectEqual(got.remembered, run.box.remembered)!
+      mut busy: List<str> = []
+      for e in want:
+        if e.phase == .sending and e.marked and not busy.contains(e.group): now busy.push(e.group)
+      expectEqual(got.busy, busy)!
+      mut decoded: List<EvOffer<str> | EvOther> = []
+      for ev in run.events:
+        text = codec.encode(ev)!
+        now decoded.push(codec.decode(text)!)
+      expectEqual(decoded, run.events)!
+      expectEqual(foldEvents(decoded, live).entries, want)!
+      now seed = seed + 1
+
+describe "settleAttempt":
+  it "settles only the entry marked with that attempt, and reports any other as stale":
+    mut box: Outbox<str> = Outbox()
+    _ = now box.offer(evEntry("k", "g", "1"))
+    unmarked = now box.settleAttempt("k", "id1", Accepted(), ev0, evPol())
+    expect(unmarked is Stale, "an unmarked entry is not settled by an attempt")!
+    now box.markAttempt("k", "id2")
+    old = now box.settleAttempt("k", "id1", Accepted(), ev0, evPol())
+    expect(old is Stale, "another attempt's id is stale")!
+    expectEqual(box.get("k")?.phase, Phase.sending)!
+    expectEqual(box.get("k")?.marked, true)!
+    gone = now box.settleAttempt("nope", "id2", Accepted(), ev0, evPol())
+    expect(gone is Stale, "a missing key is stale")!
+    ok = now box.settleAttempt("k", "id2", Accepted(), ev0 + 1, evPol())
+    expect(not (ok is Stale), "the marked attempt settles")!
+    expectEqual(box.get("k")?.phase, Phase.sent)!
+    again = now box.settleAttempt("k", "id2", Accepted(), ev0 + 2, evPol())
+    expect(again is Stale, "a repeat is stale")!
+
+  it "folds an EvSettle of an old attempt as a no-op on the new attempt":
+    p = evPolicy(evPol())
+    events: List<EvOffer<str> | EvOther> = [
+      EvOffer(entry: evEntry("k", "g", "1"))
+      EvAttempt(key: "k", attempt_id: "id1", at_ms: ev0 + 1)
+      EvAttempt(key: "k", attempt_id: "id2", at_ms: ev0 + 2)
+      EvSettle(
+        key: "k"
+        attempt_id: "id1"
+        outcome: evOutcome(Accepted())
+        policy: p
+        at_ms: ev0 + 3
+      )
+    ]
+    mut live = Set<str>()
+    now live.add("id2")
+    got = foldEvents(events, live)
+    e = got.get("k") ?: evEntry("x", "x", "x")
+    expectEqual(e.phase, Phase.sending)!
+    expectEqual(e.marked, true)!
+    expectEqual(e.attempt_id, "id2")!
+    expectEqual(got.busy, ["g"])!

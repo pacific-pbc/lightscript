@@ -1,0 +1,497 @@
+// The reader's engine: RFC 4180 text, as bytes that come in pieces, in
+// rows of fields. `parse` gives it all of a text at once; `readRows` and a
+// program's own `Parser` give it what each read brings, and a row may
+// cross any number of pieces, a character or a line end too.
+//
+// It reads each byte once, in a state between two bytes (`state`):
+// 0, at the start of a field; 1, in a field that does not start with a
+// quote; 2, in a quoted field; 3, after a quote in a quoted field, which
+// ends the field or starts a doubled quote; 4, after a carriage return
+// outside quotes, which a line feed must follow. A field's bytes are
+// copied in runs, between the bytes that end them, and decoded as strict
+// UTF-8 once the field ends, so a character that two pieces split is
+// whole in its field.
+//
+// Positions in errors: `at` is the byte offset from the first byte
+// given, a byte-order mark included; a row is numbered from 1 in the
+// rows given, the header too, and a column is the field's number in its
+// row, from 1, as a spreadsheet numbers them. The line, from 1, is added
+// where it is not the row's number: after a blank line, or in or after a
+// field with a line break in it.
+
+// A reader of CSV text that comes in pieces: `csv.parser(options)`, then
+// `now p.push(bytes)` for each piece and `now p.finish()` at the end.
+// Each gives the rows that its bytes complete. An error is given once
+// every row before it has been: by the call whose bytes hold it when no
+// row of those bytes comes before it, else by the next call; from then on
+// every call gives it. Its fields are the reader's state: read them, but
+// change the state only through `push` and `finish`.
+pub struct Parser:
+  delimiter: uint8
+  flexible: bool
+  // The first row names the columns: no two may share a name, and every
+  // row has one field for each (`parseMaps`, `readMaps`).
+  header: bool
+  // The most bytes of one row, or -1 for no limit (`parse`).
+  limit: int
+  state: int
+  fields: List<str>
+  field: Bytes
+  // The field in progress started with a quote.
+  quoted: bool
+  // The bytes taken so far, which is the offset of the next one.
+  offset: int
+  // The line of the next byte, from 1.
+  line: int
+  // The number of the row in progress, from 1.
+  row: int
+  row_at: int
+  field_at: int
+  field_line: int
+  carriage_at: int
+  // The first row's number of fields, or -1 before it ends.
+  width: int
+  // The offsets and lines of the header's fields, for an error that names
+  // one.
+  header_ats: List<int>
+  header_lines: List<int>
+  // The byte-order mark at the start is looked for, and skipped.
+  started: bool
+  // The first bytes, while they may be the start of a byte-order mark.
+  held: Bytes
+  finished: bool
+  failure: ParseError | null
+  over: IoError | null
+
+  // The rows that `bytes` complete, with the bytes before them.
+  fn push(mut self, bytes: Bytes) -> List<List<str>> | ParseError | IoError:
+    if self.finished:
+      return (
+        self.failure
+        ?: ParseError(
+          message: "the parser has finished: make a new one with `csv.parser(options)` for more text"
+          at: clampAt(self.offset)
+        )
+      )
+    rows = take(mut self, bytes, false)
+    given(self, rows)
+
+  // The last row, which no line end ended, if there is one: the text has
+  // ended. A quoted field with no closing quote is an error here.
+  fn finish(mut self) -> List<List<str>> | ParseError | IoError:
+    if self.finished: return given(self, [])
+    now self.finished = true
+    rows = take(mut self, Bytes.withCapacity(0), true)
+    given(self, rows)
+
+// `rows`, or the parser's error when there is no row before it.
+fn given(p: Parser, rows: List<List<str>>) -> List<List<str>> | ParseError | IoError:
+  if rows.length() > 0: return rows
+  failure = p.failure
+  if failure is ParseError: return failure
+  over = p.over
+  if over is IoError: return over
+  rows
+
+// A parser of `options`, with or without a header, and with a limit on a
+// row's bytes, or -1 for none. Options that are not valid are its error,
+// which its first call gives.
+fn parserOf(options: Options, header: bool, limit: int) -> Parser:
+  delimiter = delimiterOf(options)
+  mut p = Parser(
+    delimiter: if delimiter is uint8: delimiter else: 44
+    flexible: options.flexible
+    header: header
+    limit: limit
+    state: 0
+    fields: []
+    field: Bytes.withCapacity(0)
+    quoted: false
+    offset: 0
+    line: 1
+    row: 1
+    row_at: 0
+    field_at: 0
+    field_line: 1
+    carriage_at: 0
+    width: -1
+    header_ats: []
+    header_lines: []
+    started: false
+    held: Bytes.withCapacity(0)
+    finished: false
+    failure: null
+    over: null
+  )
+  if delimiter is ParseError: now p.failure = delimiter
+  p
+
+// The byte-order mark U+FEFF, as UTF-8.
+fn byteOrderMark() -> Bytes:
+  Bytes.fromHex("efbbbf") ?: Bytes.withCapacity(0)
+
+// `at` in the range of a `ParseError`'s offset.
+fn clampAt(at: int) -> int in 0..2147483647:
+  at.max(0).min(2_147_483_647)
+
+// Where an error is, as its message starts: the row, the column and,
+// where it is not the row's number, the line.
+fn place(row: int, column: int, line: int) -> str:
+  head = f'row ${row}, column ${column}'
+  if line != row: return head + f' (line ${line})'
+  head
+
+fn fault(p: Parser, column: int, line: int, at: int, what: str) -> ParseError:
+  ParseError(message: place(p.row, column, line) + ": " + what, at: clampAt(at))
+
+// A byte as an error shows it.
+fn shownByte(b: uint8) -> str:
+  if b == 32: return "a space"
+  if b == 9: return "a tab"
+  if b > 32 and b < 127:
+    mut one = Bytes.withCapacity(1)
+    now one.push(b)
+    return "`" + one.textLossy() + "`"
+  "the byte 0x" + b.text(radix: 16, width: 2, fill: "0")
+
+// The example the quoting errors give.
+fn quotingExample() -> str:
+  "write the field in quotes and double each quote in it, as `\"say \"\"hi\"\"\"`"
+
+// Takes `bytes`, and at the end of the text (`last`) the row they leave
+// unfinished: the rows they complete, in order. A rule that the text
+// breaks sets the parser's `failure` (or `over`, for a row over its
+// limit), and the rows before it are still given.
+fn take(mut p: Parser, bytes: Bytes, last: bool) -> List<List<str>>:
+  mut rows: List<List<str>> = []
+  if p.failure != null or p.over != null: return rows
+  let data = bytes
+  let from = 0
+  if not p.started:
+    now data = p.held + bytes
+    mark = byteOrderMark()
+    if not last and data.length() < 3 and mark.startsWith(data):
+      now p.held = data
+      return rows
+    now p.started = true
+    now p.held = Bytes.withCapacity(0)
+    if data.startsWith(mark):
+      now from = 3
+      now p.row_at = 3
+  scan(mut p, mut rows, data, from)
+  if last and p.failure == null and p.over == null: ended(mut p, mut rows)
+  rows
+
+// The bytes of `data` from `from` on, at the parser's offset.
+fn scan(mut p: Parser, mut rows: List<List<str>>, data: Bytes, from: int):
+  let mut fields = p.fields
+  now p.fields = []
+  mut field = p.field
+  now p.field = Bytes.withCapacity(0)
+  base = p.offset
+  n = data.length()
+  d = p.delimiter
+  let state = p.state
+  let i = from.max(0)
+  while i < n:
+    if state == 2:
+      // A quoted field, to its next quote: every byte but a quote is
+      // the field's, a line break too.
+      let j = i
+      while j < n and data[j] != 34:
+        if data[j] == 10: now p.line = p.line.add(1, saturate)
+        now j = j.add(1, saturate)
+      if j > i: now field.append(data.slice(i, j) ?: Bytes.withCapacity(0))
+      if j >= n:
+        now i = n
+        continue
+      now state = 3
+      now i = j.add(1, saturate)
+      continue
+    c = data[i]
+    at = base.add(i, saturate)
+    if state == 4:
+      if c != 10:
+        now p.failure = fault(
+          p
+          fields.length().add(1, saturate)
+          p.line
+          p.carriage_at,
+          (
+            "a carriage return outside quotes, and no line feed after it: end each line with \"\\r\\n\" or \"\\n\", or "
+            + "write the field in quotes to keep the carriage return in it"
+          )
+        )
+        break
+      if fields.length() == 0 and field.length() == 0 and not p.quoted:
+        blank(mut p, at)
+      else:
+        taken = ending(mut p, mut fields, mut field, Bytes.withCapacity(0))
+        if not taken: break
+        whole = rowEnds(mut p, fields, at)
+        if not whole: break
+        now rows.push(fields)
+        now fields = []
+        next(mut p, at)
+      now state = 0
+      now i = i.add(1, saturate)
+      continue
+    if state == 3:
+      if c == 34:
+        // A doubled quote: one quote in the field.
+        now field.push(34)
+        now state = 2
+        now i = i.add(1, saturate)
+        continue
+      if c == d:
+        taken = ending(mut p, mut fields, mut field, Bytes.withCapacity(0))
+        if not taken: break
+        now state = 0
+      elif c == 10:
+        taken = ending(mut p, mut fields, mut field, Bytes.withCapacity(0))
+        if not taken: break
+        whole = rowEnds(mut p, fields, at)
+        if not whole: break
+        now rows.push(fields)
+        now fields = []
+        next(mut p, at)
+        now state = 0
+      elif c == 13:
+        now p.carriage_at = at
+        now state = 4
+      else:
+        now p.failure = fault(
+          p
+          fields.length().add(1, saturate)
+          p.line
+          at,
+          shownByte(c) + " after the quote that ends the field: " + quotingExample()
+        )
+        break
+      now i = i.add(1, saturate)
+      continue
+    if state == 0:
+      now p.field_at = at
+      now p.field_line = p.line
+      if c == 34:
+        now p.quoted = true
+        now state = 2
+        now i = i.add(1, saturate)
+        continue
+      now state = 1
+    // A field with no quote at its start: a run of bytes, to the next
+    // byte that ends it, or to the end of `data`.
+    let j = i
+    while j < n:
+      b = data[j]
+      if b == d or b == 34 or b == 13 or b == 10: break
+      now j = j.add(1, saturate)
+    if j >= n:
+      now field.append(data.slice(i, n) ?: Bytes.withCapacity(0))
+      now i = n
+      continue
+    b = data[j]
+    end = base.add(j, saturate)
+    piece = data.slice(i, j) ?: Bytes.withCapacity(0)
+    if b == 34:
+      now p.failure = fault(
+        p
+        fields.length().add(1, saturate)
+        p.line
+        end,
+        "a quote in a field that does not start with one: " + quotingExample()
+      )
+      break
+    if b == d:
+      taken = ending(mut p, mut fields, mut field, piece)
+      if not taken: break
+      now state = 0
+    elif b == 13:
+      now field.append(piece)
+      now p.carriage_at = end
+      now state = 4
+    elif fields.length() == 0 and field.length() == 0 and piece.length() == 0:
+      blank(mut p, end)
+      now state = 0
+    else:
+      taken = ending(mut p, mut fields, mut field, piece)
+      if not taken: break
+      whole = rowEnds(mut p, fields, end)
+      if not whole: break
+      now rows.push(fields)
+      now fields = []
+      next(mut p, end)
+      now state = 0
+    now i = j.add(1, saturate)
+  now p.state = state
+  now p.fields = fields
+  now p.field = field
+  now p.offset = base.add(n, saturate)
+  // A row that has not ended may not hold more than the limit either, so
+  // the parser keeps no more than the limit and one piece.
+  if p.failure == null and p.over == null and p.limit >= 0:
+    if p.offset.sub(p.row_at, saturate) > p.limit: now p.over = tooLarge(p.limit)
+
+// The end of the text: the row that no line end ended, if any.
+fn ended(mut p: Parser, mut rows: List<List<str>>):
+  state = p.state
+  let mut fields = p.fields
+  now p.fields = []
+  mut field = p.field
+  now p.field = Bytes.withCapacity(0)
+  if state == 2:
+    now p.failure = fault(
+      p
+      fields.length().add(1, saturate)
+      p.field_line
+      p.field_at
+      "the quoted field has no closing quote: end it with `\"`, and double each quote inside it, as `\"say \"\"hi\"\"\"`"
+    )
+    return
+  if state == 4:
+    now p.failure = fault(
+      p
+      fields.length().add(1, saturate)
+      p.line
+      p.carriage_at,
+      (
+        "a carriage return outside quotes, and no line feed after it: end each line with \"\\r\\n\" or \"\\n\", or "
+        + "write the field in quotes to keep the carriage return in it"
+      )
+    )
+    return
+  // At the start of a field after nothing, there is no last row.
+  if state == 0 and fields.length() == 0:
+    return
+  taken = ending(mut p, mut fields, mut field, Bytes.withCapacity(0))
+  if not taken: return
+  whole = rowEnds(mut p, fields, p.offset)
+  if not whole: return
+  now rows.push(fields)
+  now fields = []
+  now p.state = 0
+
+// A blank line, whose line end starts at `at`: no row.
+fn blank(mut p: Parser, at: int):
+  now p.line = p.line.add(1, saturate)
+  now p.row_at = at.add(1, saturate)
+
+// The next row starts after the line end at `at`.
+fn next(mut p: Parser, at: int):
+  now p.line = p.line.add(1, saturate)
+  now p.row = p.row.add(1, saturate)
+  now p.row_at = at.add(1, saturate)
+
+// Ends the field in progress, `field` and then `piece`: its text joins
+// `fields`. False, with the parser's failure set, for a field that is not
+// UTF-8.
+fn ending(mut p: Parser, mut fields: List<str>, mut field: Bytes, piece: Bytes) -> bool:
+  let text: str | Utf8Error = ""
+  if field.length() == 0:
+    now text = piece.text()
+  else:
+    now field.append(piece)
+    now text = field.text()
+    now field.clear()
+  if text is Utf8Error:
+    now p.failure = fault(
+      p
+      fields.length().add(1, saturate)
+      p.field_line
+      p.field_at
+      f'the field is not UTF-8 text: invalid UTF-8 at byte ${text.validUpTo} of its text'
+    )
+    return false
+  if p.header and p.row == 1:
+    mut ats = p.header_ats
+    now p.header_ats = []
+    now ats.push(p.field_at)
+    now p.header_ats = ats
+    mut lines = p.header_lines
+    now p.header_lines = []
+    now lines.push(p.field_line)
+    now p.header_lines = lines
+  now fields.push(text)
+  now p.quoted = false
+  true
+
+// Checks the row `fields`, whose line end starts at `end`: its size, its
+// number of fields, and for a header its names. False, with the parser's
+// failure set, where it breaks a rule.
+fn rowEnds(mut p: Parser, fields: List<str>, end: int) -> bool:
+  if p.limit >= 0 and end.sub(p.row_at, saturate) > p.limit:
+    now p.over = tooLarge(p.limit)
+    return false
+  count = fields.length()
+  width = p.width
+  if width < 0:
+    now p.width = count
+    if p.header: return namesDiffer(mut p, fields)
+    return true
+  if count == width: return true
+  if p.header:
+    now p.failure = rowFault(
+      p
+      count,
+      (
+        "and the header has "
+        + fieldCount(width)
+        + ": give each row one field for each column of the header"
+      )
+    )
+    return false
+  if p.flexible: return true
+  now p.failure = rowFault(
+    p
+    count,
+    (
+      "and row 1 has "
+      + fieldCount(width)
+      + ": give every row the same number of fields, or read rows of any length with `flexible: true` in `csv.Options`"
+    )
+  )
+  false
+
+fn fieldCount(n: int) -> str:
+  if n == 1: return "1 field"
+  f'${n} fields'
+
+// An error about the whole row in progress.
+fn rowFault(p: Parser, count: int, rest: str) -> ParseError:
+  head = if p.line != p.row: f'row ${p.row} (line ${p.line})' else: f'row ${p.row}'
+  ParseError(message: head + " has " + fieldCount(count) + ", " + rest, at: clampAt(p.row_at))
+
+// A header's names must differ: a map holds one value for each.
+fn namesDiffer(mut p: Parser, names: List<str>) -> bool:
+  mut seen = Map<str, int>()
+  ats = p.header_ats
+  lines = p.header_lines
+  let column = 1
+  for name in names:
+    first = seen.get(name)
+    if first is int:
+      k = column.sub(1, saturate)
+      now p.failure = ParseError(
+        message: (
+          place(1, column, lines.get(k) ?: p.line)
+          + ": the header names "
+          + shownText(name)
+          + " again, as column "
+          + first.text()
+          + " does: give each column its own name, or read the rows with `csv.parse`"
+        )
+        at: clampAt(ats.get(k) ?: p.row_at)
+      )
+      return false
+    now seen[name] = column
+    now column = column.add(1, saturate)
+  true
+
+// A String as an error shows it: in quotes, with a quote, a backslash and
+// a line break written as escapes.
+fn shownText(s: str) -> str:
+  inner = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n")
+  "\"" + inner + "\""
+
+fn tooLarge(limit: int) -> IoError:
+  TooLargeError(message: f'a row is over ${limit} bytes')

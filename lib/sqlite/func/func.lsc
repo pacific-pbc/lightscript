@@ -1,0 +1,2535 @@
+// func: SQLite's built-in SQL functions (func.c), as the VM calls them.
+//
+// gen resolves each function once, at prepare, with find, which gives
+// SQLite's own errors for an unknown name or a wrong argument count. The
+// VM then calls it through the FuncRef: call for a scalar; newAcc, step and
+// final for an aggregate. Every call takes the connection's Context, which
+// carries what a function reads from the connection.
+//
+// So far: abs, coalesce, ifnull, likely, unlikely, likelihood, min, max,
+// nullif, replace, octet_length, typeof, length, hex, zeroblob, substr,
+// upper, lower, trim, ltrim, rtrim, round, sign, ceil, ceiling, floor,
+// trunc, mod, sqrt, radians, degrees, pi, instr, unicode, quote,
+// unistr_quote, unhex, unistr, concat, concat_ws, random, randomblob,
+// last_insert_rowid, changes, total_changes, sqlite_version and
+// sqlite_source_id; printf, format and char (printf.lsc); julianday,
+// unixepoch, date, time, datetime, strftime, timediff, current_time,
+// current_date and current_timestamp (date.lsc); json_valid and
+// json_extract (json.lsc); json, json_array,
+// json_array_length, json_insert, json_object, json_quote, json_remove,
+// json_replace, json_set and json_type (jsonbuild.lsc); like and glob
+// (like.lsc); and the aggregates count, sum, avg, total, min, max,
+// group_concat, string_agg, json_group_array and json_group_object.
+import value
+
+// A function's error, with SQLite's code and message. vm wraps it one for
+// one as an EngineError.
+pub error struct FuncError:
+  code: int
+  message: str
+
+// A resolved function: which one, and how many arguments it was given.
+pub struct FuncRef:
+  id: int
+  n_args: int
+
+// SQLite's PRNG for random() and randomblob() (random.c's sqlite3Prng): the
+// ChaCha20 state, the block it gave last, and how many of that block's
+// bytes are left, taken from its end.
+pub struct Prng:
+  mut s: List<uint32>
+  mut out: Bytes
+  mut n: int
+
+// What a function reads from its connection. One per Db, owned by the VM,
+// passed `mut` to every call.
+pub struct Context:
+  mut collation: int
+  mut last_insert_rowid: int
+  mut changes: int
+  mut total_changes: int
+  mut prng: Prng
+  // Subtypes (sqlite3_value_subtype, sqlite3_result_subtype). The JSON
+  // functions read and give JSON_SUBTYPE; a function that returns one of
+  // its arguments (sqlite3_result_value) gives that argument's. The VM sets
+  // arg_subtypes before each call and step: one per argument, 0 for none,
+  // or an empty list when no argument has one. call and final set
+  // result_subtype, 0 for none, and the VM gives it to the result's
+  // register.
+  mut arg_subtypes: List<int>
+  mut result_subtype: int
+  // The statement's time (sqlite3StmtCurrentTime) as a julian day number
+  // in milliseconds, which 'now' reads in the date functions; 0 for no
+  // clock. The caller sets it before a statement's first step.
+  mut now_ms: int
+  // Where the VM runs the call, as OP_PureFunc's P5 says (NC_IsCheck,
+  // NC_GenCol, NC_IdxExpr or NC_PartIdx): pureCheck(), pureGenerated() or
+  // pureIndex(), or 0 for an OP_Function. There 'now', 'localtime', 'utc'
+  // and 'subsec' are errors (sqlite3NotPureFunc).
+  mut pure_ctx: int
+  // PRAGMA case_sensitive_like: like() matches case, as likeInfoAlt does
+  // once sqlite3RegisterLikeFunctions registers it.
+  mut case_sensitive_like: bool
+
+// A Context whose PRNG is seeded from `seed` (newPrng), with no clock.
+pub fn newContext(seed: Bytes) -> Context:
+  Context(
+    collation: value.collBinary()
+    last_insert_rowid: 0
+    changes: 0
+    total_changes: 0
+    prng: newPrng(seed)
+    arg_subtypes: []
+    result_subtype: 0
+    now_ms: 0
+    pure_ctx: 0
+    case_sensitive_like: false
+  )
+
+// The PRNG of random() and randomblob() starts again from `seed`, as
+// sqlite3_randomness(0, 0) and a new xRandomness do.
+pub fn seed(mut ctx: Context, bytes: Bytes):
+  now ctx.prng = newPrng(bytes)
+
+// A PRNG seeded as sqlite3_randomness seeds its own: the ChaCha20
+// constants, then 44 bytes of seed (xRandomness) as 11 little-endian
+// words, the seed's first 44 bytes padded with zeros. Word 12, the block
+// counter, moves to word 15 and starts again at 0.
+fn newPrng(seed: Bytes) -> Prng:
+  mut s: List<uint32> = [
+    uint32(0x61707865)
+    uint32(0x3320646e)
+    uint32(0x79622d32)
+    uint32(0x6b206574)
+  ]
+  let i = 0
+  while i < 44:
+    let w = uint32(0)
+    let k = 3
+    while k >= 0:
+      b = if i.add(k, saturate) < seed.length():
+        seed.get(i.add(k, saturate)) ?: uint8(0)
+      else:
+        uint8(0)
+      now w = w.shiftLeft(8, wrap).bitOr(b.to(uint32, wrap))
+      now k = k.sub(1, saturate)
+    now s.push(w)
+    now i = i.add(4, saturate)
+  now s.push(s.get(12) ?: uint32(0))
+  if 12 < s.length(): now s[12] = uint32(0)
+  Prng(s: s, out: Bytes.withCapacity(0), n: 0)
+
+// An aggregate's running state: SumCtx, CountCtx and min and max's best
+// value (func.c) in one.
+pub struct Acc:
+  mut count: int
+  mut r_sum: float64
+  mut r_err: float64
+  mut i_sum: int
+  mut approx: bool
+  mut overflow: bool
+  // min and max: the best value so far, NULL until a non-NULL one, and
+  // its subtype, which sqlite3VdbeMemCopy keeps with it.
+  mut best: value.Value
+  mut best_sub: int
+  // Whether this step's row became the new best: false where func.c calls
+  // sqlite3SkipAccumulatorLoad, which is min and max when the row does not
+  // become the new best; true for every other step. Only min and max say
+  // where bare columns come from (select.c's regHit, 7042-7071): with
+  // several, the last in the list decides; with neither, the VM keeps the
+  // first row (regAcc, 8988-9009), whatever hit says.
+  mut hit: bool
+  // group_concat and string_agg (GroupConcatCtx): the text so far; whether
+  // a non-NULL term has come, since the separator goes before each term
+  // but the first; and SQLITE_TOOBIG, once the text passes the length
+  // limit.
+  mut text: Bytes
+  mut terms: bool
+  mut too_big: bool
+  // json_group_array and json_group_object keep their JSON in text, and
+  // terms once it has begun; json_err holds JsonString's error flags,
+  // which the final reports.
+  mut json_err: int
+
+// The functions, by id.
+fn fnAbs() -> int:
+  1
+
+fn fnCoalesce() -> int:
+  2
+
+fn fnIfnull() -> int:
+  3
+
+fn fnMin() -> int:
+  4
+
+fn fnMax() -> int:
+  5
+
+fn fnNullif() -> int:
+  6
+
+fn fnCount() -> int:
+  10
+
+fn fnSum() -> int:
+  11
+
+fn fnAvg() -> int:
+  12
+
+fn fnTotal() -> int:
+  13
+
+fn fnMinAgg() -> int:
+  14
+
+fn fnMaxAgg() -> int:
+  15
+
+fn fnGroupConcat() -> int:
+  16
+
+fn fnStringAgg() -> int:
+  17
+
+fn fnReplace() -> int:
+  7
+
+fn fnJsonValid() -> int:
+  20
+
+fn fnJsonExtract() -> int:
+  21
+
+fn fnOctetLength() -> int:
+  22
+
+fn fnLikely() -> int:
+  23
+
+fn fnUnlikely() -> int:
+  24
+
+fn fnLikelihood() -> int:
+  25
+
+fn fnPrintf() -> int:
+  40
+
+fn fnFormat() -> int:
+  41
+
+fn fnChar() -> int:
+  42
+
+fn fnTypeof() -> int:
+  43
+
+fn fnJson() -> int:
+  60
+
+fn fnJsonArray() -> int:
+  61
+
+fn fnJsonObject() -> int:
+  62
+
+fn fnJsonQuote() -> int:
+  63
+
+fn fnJsonSet() -> int:
+  64
+
+fn fnJsonInsert() -> int:
+  65
+
+fn fnJsonReplace() -> int:
+  66
+
+fn fnJsonRemove() -> int:
+  67
+
+fn fnJsonType() -> int:
+  68
+
+fn fnJsonArrayLength() -> int:
+  69
+
+fn fnJsonGroupArray() -> int:
+  70
+
+fn fnJsonGroupObject() -> int:
+  71
+
+fn fnZeroblob() -> int:
+  72
+
+fn fnHex() -> int:
+  73
+
+fn fnLength() -> int:
+  74
+
+fn fnSubstr() -> int:
+  75
+
+fn fnUpper() -> int:
+  76
+
+fn fnLower() -> int:
+  77
+
+fn fnTrim() -> int:
+  78
+
+fn fnLtrim() -> int:
+  79
+
+fn fnRtrim() -> int:
+  80
+
+fn fnRound() -> int:
+  81
+
+fn fnSign() -> int:
+  82
+
+fn fnCeil() -> int:
+  83
+
+fn fnFloor() -> int:
+  84
+
+fn fnTrunc() -> int:
+  85
+
+fn fnMod() -> int:
+  86
+
+fn fnSqrt() -> int:
+  87
+
+fn fnRadians() -> int:
+  88
+
+fn fnDegrees() -> int:
+  89
+
+fn fnPi() -> int:
+  90
+
+fn fnInstr() -> int:
+  91
+
+fn fnUnicode() -> int:
+  92
+
+fn fnQuote() -> int:
+  93
+
+fn fnUnistrQuote() -> int:
+  94
+
+fn fnUnhex() -> int:
+  95
+
+fn fnUnistr() -> int:
+  96
+
+fn fnConcat() -> int:
+  97
+
+fn fnConcatWs() -> int:
+  98
+
+fn fnRandom() -> int:
+  99
+
+fn fnRandomblob() -> int:
+  100
+
+fn fnLastInsertRowid() -> int:
+  101
+
+fn fnChanges() -> int:
+  102
+
+fn fnTotalChanges() -> int:
+  103
+
+fn fnSqliteVersion() -> int:
+  104
+
+fn fnSqliteSourceId() -> int:
+  105
+
+fn fnJulianday() -> int:
+  106
+
+fn fnUnixepoch() -> int:
+  107
+
+fn fnDate() -> int:
+  108
+
+fn fnTime() -> int:
+  109
+
+fn fnDatetime() -> int:
+  110
+
+fn fnStrftime() -> int:
+  111
+
+fn fnTimediff() -> int:
+  112
+
+fn fnCurrentTime() -> int:
+  113
+
+fn fnCurrentTimestamp() -> int:
+  114
+
+fn fnCurrentDate() -> int:
+  115
+
+fn fnIif() -> int:
+  116
+
+fn fnLike() -> int:
+  117
+
+fn fnGlob() -> int:
+  118
+
+// sha3(X, N), the sqlite3 shell's (sha3Value, below).
+fn fnSha3() -> int:
+  119
+
+// The values of Context.pure_ctx.
+pub fn pureCheck() -> int:
+  1
+
+pub fn pureGenerated() -> int:
+  2
+
+pub fn pureIndex() -> int:
+  3
+
+// One entry of the table: a name, its argument counts (max -1: no limit),
+// and its flags.
+struct Def:
+  name: str
+  id: int
+  min_args: int
+  max_args: int
+  aggregate: bool
+  deterministic: bool
+  collation: bool
+
+// The built-in functions so far, as func.c's aBuiltinFunc declares them.
+// coalesce is nArg -4 there: two or more arguments. min and max are each
+// an aggregate of one argument and a scalar of nArg -3, one or more; find
+// takes the first entry that fits, so min(x) is the aggregate, as
+// matchQuality's perfect match makes it in SQLite. deterministic is
+// EP_ConstFunc: SQLITE_FUNC_CONSTANT, which FUNCTION and INLINE_FUNC set
+// and VFUNCTION and WAGGREGATE do not, or SQLITE_FUNC_SLOCHNG, which
+// DFUNCTION sets (resolve.c 1231-1237). Every scalar here is deterministic
+// but random, randomblob, last_insert_rowid, changes and total_changes,
+// and no aggregate is but json_group_array and json_group_object, whose
+// WAGGREGATE passes SQLITE_DETERMINISTIC (json.c 5874-5883). json_valid,
+// json_type and json_array_length are nArg 1 and 2, json and json_quote
+// nArg 1, and json_extract and the other JSON scalars nArg -1, any number
+// (json.c 5839-5870); JFUNCTION sets SQLITE_FUNC_CONSTANT too. likely,
+// unlikely and likelihood are INLINE_FUNCs with SQLITE_FUNC_UNLIKELY
+// (func.c 3399-3401). printf, format and char are nArg -1 (func.c 3427-3430).
+// iif and if are INLINE_FUNCs of nArg -4, two or more (func.c 3548-3549).
+// typeof is FUNCTION2 (func.c 3421); its SQLITE_FUNC_TYPEOF only spares
+// OP_Column the load of a large value (expr.c 5524-5538), so there is no
+// flag for it here. length (FUNCTION2, SQLITE_FUNC_LENGTH), hex and zeroblob
+// are nArg 1; substr and substring are one function of nArg 2 and 3 (func.c
+// 3424, 3445, 3464-3468). upper and lower are nArg 1; trim, ltrim and
+// rtrim are nArg 1 and 2 (func.c 3409-3414, 3443-3444).
+// round is nArg 1 and 2 (func.c 3440-3441) and sign nArg 1 (3546). ceil,
+// ceiling, floor, trunc, mod, sqrt, radians, degrees and pi are as
+// SQLITE_ENABLE_MATH_FUNCTIONS declares them (func.c 3510-3545). Its
+// others wait: ln, log, log10, log2, exp, pow, power, atan2, cos, sin and
+// tan on math.* for the node target, and acos, asin, atan and the six
+// hyperbolic functions on lightscript.
+// instr is nArg 2, unicode, unistr, quote and unistr_quote nArg 1, and
+// unhex nArg 1 and 2 (func.c 3426, 3429, 3446-3447, 3457-3459). concat
+// is nArg -3, one or more, and concat_ws nArg -4, two or more (3448-3449).
+// random, last_insert_rowid, changes and total_changes are VFUNCTIONs of
+// nArg 0 and randomblob one of nArg 1; sqlite_version and sqlite_source_id
+// are DFUNCTIONs of nArg 0 (func.c 3451-3462).
+// like is nArg 2 and 3 and glob nArg 2, LIKEFUNCs, which set
+// SQLITE_FUNC_CONSTANT (func.c 3499-3505).
+fn defs() -> List<Def>:
+  [
+    Def(
+      name: "abs"
+      id: fnAbs()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "coalesce"
+      id: fnCoalesce()
+      min_args: 2
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "ifnull"
+      id: fnIfnull()
+      min_args: 2
+      max_args: 2
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "count"
+      id: fnCount()
+      min_args: 0
+      max_args: 1
+      aggregate: true
+      deterministic: false
+      collation: false
+    )
+    Def(
+      name: "sum"
+      id: fnSum()
+      min_args: 1
+      max_args: 1
+      aggregate: true
+      deterministic: false
+      collation: false
+    )
+    Def(
+      name: "avg"
+      id: fnAvg()
+      min_args: 1
+      max_args: 1
+      aggregate: true
+      deterministic: false
+      collation: false
+    )
+    Def(
+      name: "total"
+      id: fnTotal()
+      min_args: 1
+      max_args: 1
+      aggregate: true
+      deterministic: false
+      collation: false
+    )
+    Def(
+      name: "min"
+      id: fnMinAgg()
+      min_args: 1
+      max_args: 1
+      aggregate: true
+      deterministic: false
+      collation: true
+    )
+    Def(
+      name: "min"
+      id: fnMin()
+      min_args: 1
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: true
+    )
+    Def(
+      name: "max"
+      id: fnMaxAgg()
+      min_args: 1
+      max_args: 1
+      aggregate: true
+      deterministic: false
+      collation: true
+    )
+    Def(
+      name: "max"
+      id: fnMax()
+      min_args: 1
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: true
+    )
+    Def(
+      name: "nullif"
+      id: fnNullif()
+      min_args: 2
+      max_args: 2
+      aggregate: false
+      deterministic: true
+      collation: true
+    )
+    Def(
+      name: "replace"
+      id: fnReplace()
+      min_args: 3
+      max_args: 3
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "group_concat"
+      id: fnGroupConcat()
+      min_args: 1
+      max_args: 2
+      aggregate: true
+      deterministic: false
+      collation: false
+    )
+    Def(
+      name: "string_agg"
+      id: fnStringAgg()
+      min_args: 2
+      max_args: 2
+      aggregate: true
+      deterministic: false
+      collation: false
+    )
+    Def(
+      name: "json_valid"
+      id: fnJsonValid()
+      min_args: 1
+      max_args: 2
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "json_extract"
+      id: fnJsonExtract()
+      min_args: 0
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "octet_length"
+      id: fnOctetLength()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "likely"
+      id: fnLikely()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "unlikely"
+      id: fnUnlikely()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "likelihood"
+      id: fnLikelihood()
+      min_args: 2
+      max_args: 2
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "iif"
+      id: fnIif()
+      min_args: 2
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "if"
+      id: fnIif()
+      min_args: 2
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "printf"
+      id: fnPrintf()
+      min_args: 0
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "format"
+      id: fnFormat()
+      min_args: 0
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "char"
+      id: fnChar()
+      min_args: 0
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "typeof"
+      id: fnTypeof()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "json"
+      id: fnJson()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "json_array"
+      id: fnJsonArray()
+      min_args: 0
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "json_array_length"
+      id: fnJsonArrayLength()
+      min_args: 1
+      max_args: 2
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "json_insert"
+      id: fnJsonInsert()
+      min_args: 0
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "json_object"
+      id: fnJsonObject()
+      min_args: 0
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "json_quote"
+      id: fnJsonQuote()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "json_remove"
+      id: fnJsonRemove()
+      min_args: 0
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "json_replace"
+      id: fnJsonReplace()
+      min_args: 0
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "json_set"
+      id: fnJsonSet()
+      min_args: 0
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "json_type"
+      id: fnJsonType()
+      min_args: 1
+      max_args: 2
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "json_group_array"
+      id: fnJsonGroupArray()
+      min_args: 1
+      max_args: 1
+      aggregate: true
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "json_group_object"
+      id: fnJsonGroupObject()
+      min_args: 2
+      max_args: 2
+      aggregate: true
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "length"
+      id: fnLength()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "hex"
+      id: fnHex()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "zeroblob"
+      id: fnZeroblob()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "substr"
+      id: fnSubstr()
+      min_args: 2
+      max_args: 3
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "substring"
+      id: fnSubstr()
+      min_args: 2
+      max_args: 3
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "ltrim"
+      id: fnLtrim()
+      min_args: 1
+      max_args: 2
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "rtrim"
+      id: fnRtrim()
+      min_args: 1
+      max_args: 2
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "trim"
+      id: fnTrim()
+      min_args: 1
+      max_args: 2
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "upper"
+      id: fnUpper()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "lower"
+      id: fnLower()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "round"
+      id: fnRound()
+      min_args: 1
+      max_args: 2
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "ceil"
+      id: fnCeil()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "ceiling"
+      id: fnCeil()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "floor"
+      id: fnFloor()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "trunc"
+      id: fnTrunc()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "mod"
+      id: fnMod()
+      min_args: 2
+      max_args: 2
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "sqrt"
+      id: fnSqrt()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "radians"
+      id: fnRadians()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "degrees"
+      id: fnDegrees()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "pi"
+      id: fnPi()
+      min_args: 0
+      max_args: 0
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "sign"
+      id: fnSign()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "instr"
+      id: fnInstr()
+      min_args: 2
+      max_args: 2
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "unicode"
+      id: fnUnicode()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "unhex"
+      id: fnUnhex()
+      min_args: 1
+      max_args: 2
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "unistr"
+      id: fnUnistr()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "quote"
+      id: fnQuote()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "unistr_quote"
+      id: fnUnistrQuote()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "concat"
+      id: fnConcat()
+      min_args: 1
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "concat_ws"
+      id: fnConcatWs()
+      min_args: 2
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "random"
+      id: fnRandom()
+      min_args: 0
+      max_args: 0
+      aggregate: false
+      deterministic: false
+      collation: false
+    )
+    Def(
+      name: "randomblob"
+      id: fnRandomblob()
+      min_args: 1
+      max_args: 1
+      aggregate: false
+      deterministic: false
+      collation: false
+    )
+    Def(
+      name: "sqlite_version"
+      id: fnSqliteVersion()
+      min_args: 0
+      max_args: 0
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "sqlite_source_id"
+      id: fnSqliteSourceId()
+      min_args: 0
+      max_args: 0
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "last_insert_rowid"
+      id: fnLastInsertRowid()
+      min_args: 0
+      max_args: 0
+      aggregate: false
+      deterministic: false
+      collation: false
+    )
+    Def(
+      name: "changes"
+      id: fnChanges()
+      min_args: 0
+      max_args: 0
+      aggregate: false
+      deterministic: false
+      collation: false
+    )
+    Def(
+      name: "total_changes"
+      id: fnTotalChanges()
+      min_args: 0
+      max_args: 0
+      aggregate: false
+      deterministic: false
+      collation: false
+    )
+    Def(
+      name: "julianday"
+      id: fnJulianday()
+      min_args: 0
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "unixepoch"
+      id: fnUnixepoch()
+      min_args: 0
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "date"
+      id: fnDate()
+      min_args: 0
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "time"
+      id: fnTime()
+      min_args: 0
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "datetime"
+      id: fnDatetime()
+      min_args: 0
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "strftime"
+      id: fnStrftime()
+      min_args: 0
+      max_args: -1
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "timediff"
+      id: fnTimediff()
+      min_args: 2
+      max_args: 2
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "current_time"
+      id: fnCurrentTime()
+      min_args: 0
+      max_args: 0
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "current_timestamp"
+      id: fnCurrentTimestamp()
+      min_args: 0
+      max_args: 0
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "current_date"
+      id: fnCurrentDate()
+      min_args: 0
+      max_args: 0
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "like"
+      id: fnLike()
+      min_args: 2
+      max_args: 3
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "glob"
+      id: fnGlob()
+      min_args: 2
+      max_args: 2
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+    Def(
+      name: "sha3"
+      id: fnSha3()
+      min_args: 1
+      max_args: 2
+      aggregate: false
+      deterministic: true
+      collation: false
+    )
+  ]
+
+// sqlite3UpperToLower over a name: A to Z only, as SQLite folds names.
+fn fold(name: str) -> str:
+  b = name.bytes()
+  mut out = Bytes.withCapacity(b.length())
+  let i = 0
+  while i < b.length():
+    c = b.get(i) ?: uint8(0)
+    now out.push(if c >= uint8(65) and c <= uint8(90): c.add(uint8(32), wrap) else: c)
+    now i = i.add(1, saturate)
+  t = out.text()
+  if t is str: return t
+  name
+
+fn takes(d: Def, n: int) -> bool:
+  n >= d.min_args and (d.max_args < 0 or n <= d.max_args)
+
+// Resolve a function at prepare (resolve.c, TK_FUNCTION). `name` is as
+// written in the SQL; the messages quote it that way, as %#T does.
+pub fn find(name: str, n_args: int) -> FuncRef | FuncError:
+  key = fold(name)
+  let known = false
+  for d in defs():
+    if d.name != key: continue
+    now known = true
+    if takes(d, n_args): return FuncRef(id: d.id, n_args: n_args)
+  if known:
+    return FuncError(code: 1, message: "wrong number of arguments to function " + name + "()")
+  FuncError(code: 1, message: "no such function: " + name)
+
+fn def(f: FuncRef) -> Def | null:
+  for d in defs():
+    if d.id == f.id: return d
+  null
+
+// Whether a function of this name exists, whatever its arguments.
+pub fn known(name: str) -> bool:
+  key = fold(name)
+  for d in defs():
+    if d.name == key: return true
+  false
+
+// Whether the entry sqlite3FindFunction(-2) finds for this name, the first
+// one SQLite registers (sqlite3InsertBuiltinFuncs), can be a window
+// function. Each aggregate here can be one (xValue); min and max register
+// their scalar form first, which cannot.
+pub fn windowNamed(name: str) -> bool:
+  key = fold(name)
+  if key == "min" or key == "max": return false
+  for d in defs():
+    if d.name == key and d.aggregate: return true
+  false
+
+pub fn isAggregate(f: FuncRef) -> bool:
+  d = def(f)
+  d is Def and d.aggregate
+
+// min, max and nullif need the collation the VM chose at prepare; vm sets
+// ctx.collation before each call when this is true.
+pub fn needsCollation(f: FuncRef) -> bool:
+  d = def(f)
+  d is Def and d.collation
+
+// SQLITE_FUNC_UNLIKELY: likely, unlikely and likelihood, which give their
+// first argument. gen codes only that argument, and the planner looks
+// through the call (sqlite3ExprSkipCollateAndLikely).
+pub fn isUnlikely(f: FuncRef) -> bool:
+  f.id == fnLikely() or f.id == fnUnlikely() or f.id == fnLikelihood()
+
+// iif and if (INLINEFUNC_iif), which gen codes as a CASE over the arguments.
+pub fn isIif(f: FuncRef) -> bool:
+  f.id == fnIif()
+
+pub fn deterministic(f: FuncRef) -> bool:
+  d = def(f)
+  d is Def and d.deterministic
+
+// SQLITE_FUNC_CONSTANT: deterministic, and not a DFUNCTION, which may
+// change between queries. Only these may be in an index or a generated
+// column (resolve.c 1238-1247).
+pub fn pure(f: FuncRef) -> bool:
+  (
+    deterministic(f)
+    and f.id != fnSqliteVersion()
+    and f.id != fnSqliteSourceId()
+    and (f.id < fnCurrentTime() or f.id > fnCurrentDate())
+  )
+
+// The name a function is defined with (FuncDef.zName), as EXPLAIN QUERY
+// PLAN shows it.
+pub fn nameOf(f: FuncRef) -> str:
+  d = def(f)
+  if d is Def: return d.name
+  ""
+
+// What a function returns is stored as sqlite3_result_double and
+// sqlite3_result_value store it: a NaN real is NULL
+// (sqlite3VdbeMemSetDouble). sum, avg and total over 1e999 and -1e999
+// come out NaN.
+fn result(r: value.Value | FuncError) -> value.Value | FuncError:
+  if r is FuncError: return r
+  if value.isNull(r): return value.SqlNull()
+  r
+
+// A scalar function. coalesce and ifnull are here for completeness: SQLite
+// compiles them inline (expr.c, INLINEFUNC_coalesce) so that arguments
+// after the first non-NULL one are never evaluated, and gen should too.
+// So are likely, unlikely and likelihood (INLINEFUNC_unlikely).
+pub fn call(f: FuncRef, mut ctx: Context, args: List<value.Value>) -> value.Value | FuncError:
+  now ctx.result_subtype = 0
+  result(scalar(f, mut ctx, args))
+
+fn scalar(f: FuncRef, mut ctx: Context, args: List<value.Value>) -> value.Value | FuncError:
+  if f.id == fnAbs(): return absValue(args.get(0) ?: value.SqlNull())
+  if f.id == fnCoalesce() or f.id == fnIfnull():
+    let i = 0
+    for a in args:
+      if not value.isNull(a): return passed(mut ctx, args, i)
+      now i = i.add(1, saturate)
+    return value.SqlNull()
+  if f.id == fnMin() or f.id == fnMax():
+    best = minmax(f.id == fnMax(), ctx.collation, args)
+    if best < 0: return value.SqlNull()
+    return passed(mut ctx, args, best)
+  if f.id == fnNullif():
+    a = args.get(0) ?: value.SqlNull()
+    if value.compareValues(a, args.get(1) ?: value.SqlNull(), ctx.collation) != 0:
+      return passed(mut ctx, args, 0)
+    return value.SqlNull()
+  if f.id == fnReplace(): return replaceValue(args)
+  if f.id == fnJsonValid(): return jsonValid(args)
+  if f.id == fnJsonExtract(): return jsonExtract(mut ctx, args)
+  if f.id == fnOctetLength(): return octetLength(args.get(0) ?: value.SqlNull())
+  if f.id == fnPrintf() or f.id == fnFormat(): return printfValue(args)
+  if f.id == fnChar(): return charValue(args)
+  if f.id == fnTypeof(): return typeofValue(args.get(0) ?: value.SqlNull())
+  if f.id == fnLength(): return lengthValue(args.get(0) ?: value.SqlNull())
+  if f.id == fnHex(): return hexValue(args.get(0) ?: value.SqlNull())
+  if f.id == fnSha3(): return sha3Value(args)
+  if f.id == fnZeroblob(): return zeroblobValue(args.get(0) ?: value.SqlNull())
+  if f.id == fnSubstr(): return substrValue(args)
+  if f.id == fnUpper() or f.id == fnLower():
+    return caseValue(f.id == fnUpper(), args.get(0) ?: value.SqlNull())
+  if f.id == fnTrim(): return trimValue(3, args)
+  if f.id == fnLtrim(): return trimValue(1, args)
+  if f.id == fnRtrim(): return trimValue(2, args)
+  if f.id == fnRound(): return roundValue(args)
+  if f.id == fnSign(): return signValue(args.get(0) ?: value.SqlNull())
+  if f.id == fnPi(): return value.SqlReal(v: math.pi)
+  if f.id >= fnCeil() and f.id <= fnTrunc(): return ceilValue(f.id, args.get(0) ?: value.SqlNull())
+  if f.id >= fnMod() and f.id <= fnDegrees(): return mathValue(f.id, args)
+  if f.id == fnInstr():
+    return instrValue(args.get(0) ?: value.SqlNull(), args.get(1) ?: value.SqlNull())
+  if f.id == fnUnicode(): return unicodeValue(args.get(0) ?: value.SqlNull())
+  if f.id == fnQuote() or f.id == fnUnistrQuote():
+    return quoteValue(f.id == fnUnistrQuote(), args.get(0) ?: value.SqlNull())
+  if f.id == fnUnhex(): return unhexValue(args)
+  if f.id == fnUnistr(): return unistrValue(args.get(0) ?: value.SqlNull())
+  if f.id == fnConcat(): return concatValue(args, 0, "".bytes())
+  if f.id == fnConcatWs():
+    sep = textOf(args.get(0) ?: value.SqlNull()) ?: return value.SqlNull()
+    return concatValue(args, 1, sep)
+  if f.id == fnRandom(): return randomValue(mut ctx)
+  if f.id == fnRandomblob(): return randomblobValue(mut ctx, args.get(0) ?: value.SqlNull())
+  if f.id == fnLastInsertRowid(): return value.SqlInt(v: ctx.last_insert_rowid)
+  if f.id == fnChanges(): return value.SqlInt(v: ctx.changes)
+  if f.id == fnTotalChanges(): return value.SqlInt(v: ctx.total_changes)
+  if f.id == fnSqliteVersion(): return value.SqlText(v: "3.54.0".bytes())
+  if f.id == fnSqliteSourceId(): return value.SqlText(v: sourceId().bytes())
+  if f.id >= fnJulianday() and f.id <= fnCurrentDate(): return dateValue(f.id, ctx, nameOf(f), args)
+  if isUnlikely(f): return passed(mut ctx, args, 0)
+  if f.id >= fnJson() and f.id <= fnJsonArrayLength(): return jsonScalar(f.id, mut ctx, args)
+  if f.id == fnLike() or f.id == fnGlob():
+    return likeValue(f.id == fnGlob(), ctx.case_sensitive_like, args)
+  FuncError(code: 21, message: "not a scalar function")
+
+// Argument i as the result, with its subtype (sqlite3_result_value).
+fn passed(mut ctx: Context, args: List<value.Value>, i: int) -> value.Value:
+  now ctx.result_subtype = ctx.arg_subtypes.get(i) ?: 0
+  args.get(i) ?: value.SqlNull()
+
+// absFunc: an integer stays an integer, and -9223372036854775808 is an
+// error; NULL stays NULL; anything else becomes a real.
+fn absValue(v: value.Value) -> value.Value | FuncError:
+  if value.isNull(v): return value.SqlNull()
+  if v is value.SqlInt:
+    if v.v >= 0: return v
+    zero = 0
+    n = zero.sub(v.v, checked)
+    if n is int: return value.SqlInt(v: n)
+    return FuncError(code: 1, message: "integer overflow")
+  r = value.realValue(v)
+  value.SqlReal(v: if r < 0.0: 0.0 - r else: r)
+
+pub fn newAcc(f: FuncRef) -> Acc:
+  Acc(
+    count: 0
+    r_sum: 0.0
+    r_err: 0.0
+    i_sum: 0
+    approx: false
+    overflow: false
+    best: value.SqlNull()
+    best_sub: 0
+    hit: false
+    text: Bytes.withCapacity(0)
+    terms: false
+    too_big: false
+    json_err: 0
+  )
+
+pub fn step(
+  f: FuncRef
+  mut ctx: Context
+  mut acc: Acc
+  args: List<value.Value>
+) -> null | FuncError:
+  now acc.hit = true
+  if f.id == fnCount():
+    a = args.get(0)
+    if a == null or not value.isNull(a): now acc.count = acc.count.add(1, saturate)
+    return null
+  if f.id == fnSum() or f.id == fnAvg() or f.id == fnTotal():
+    sumStep(mut acc, args.get(0) ?: value.SqlNull())
+    return null
+  if f.id == fnMinAgg() or f.id == fnMaxAgg():
+    minmaxStep(
+      mut acc,
+      f.id == fnMaxAgg()
+      ctx.collation,
+      args.get(0) ?: value.SqlNull(),
+      ctx.arg_subtypes.get(0) ?: 0
+    )
+    return null
+  if f.id == fnGroupConcat() or f.id == fnStringAgg():
+    groupConcatStep(mut acc, args)
+    return null
+  if f.id == fnJsonGroupArray() or f.id == fnJsonGroupObject():
+    return jsonGroupStep(f.id == fnJsonGroupObject(), mut acc, args, ctx.arg_subtypes)
+  FuncError(code: 21, message: "not an aggregate function")
+
+pub fn final(f: FuncRef, mut ctx: Context, acc: Acc) -> value.Value | FuncError:
+  now ctx.result_subtype = 0
+  result(finalValue(f, mut ctx, acc))
+
+fn finalValue(f: FuncRef, mut ctx: Context, acc: Acc) -> value.Value | FuncError:
+  if f.id == fnCount(): return value.SqlInt(v: acc.count)
+  if f.id == fnSum(): return sumFinal(acc)
+  if f.id == fnAvg(): return avgFinal(acc)
+  if f.id == fnTotal(): return value.SqlReal(v: approxSum(acc))
+  if f.id == fnMinAgg() or f.id == fnMaxAgg():
+    now ctx.result_subtype = acc.best_sub
+    return acc.best
+  if f.id == fnGroupConcat() or f.id == fnStringAgg():
+    // No non-NULL term: SQLite never made the context, so NULL. Terms
+    // that were all empty: "" (sqlite3_result_str).
+    if not acc.terms:
+      return value.SqlNull()
+    if acc.too_big: return tooBig()
+    return value.SqlText(v: acc.text)
+  if f.id == fnJsonGroupArray() or f.id == fnJsonGroupObject():
+    return jsonGroupFinal(f.id == fnJsonGroupObject(), mut ctx, acc)
+  FuncError(code: 21, message: "not an aggregate function")
+
+// minmaxFunc: the index of the best argument, or -1 for NULL if any
+// argument is NULL. The best moves to argument i when
+// `(sqlite3MemCompare(best, i) ^ mask) >= 0`, so on a tie min takes the
+// later argument and max keeps the earlier.
+fn minmax(max: bool, coll: int, args: List<value.Value>) -> int:
+  let best = 0
+  if value.isNull(args.get(0) ?: value.SqlNull()): return -1
+  let i = 1
+  while i < args.length():
+    a = args.get(i) ?: value.SqlNull()
+    if value.isNull(a): return -1
+    c = value.compareValues(args.get(best) ?: value.SqlNull(), a, coll)
+    if (max and c < 0) or (not max and c >= 0): now best = i
+    now i = i.add(1, saturate)
+  best
+
+// minmaxStep: a NULL is skipped, and is a hit only while there is no best
+// yet; a value replaces the best only if strictly better, so ties keep the
+// first.
+fn minmaxStep(mut p: Acc, max: bool, coll: int, arg: value.Value, sub: int):
+  if value.isNull(arg):
+    if not value.isNull(p.best): now p.hit = false
+    return
+  if value.isNull(p.best):
+    now p.best = arg
+    now p.best_sub = sub
+    return
+  c = value.compareValues(p.best, arg, coll)
+  if (max and c < 0) or (not max and c > 0):
+    now p.best = arg
+    now p.best_sub = sub
+  else:
+    now p.hit = false
+
+// sumStep (func.c): an exact integer sum until a non-integer or an
+// overflow, then Kahan-Babuska-Neumaier over doubles.
+fn sumStep(mut p: Acc, arg: value.Value):
+  v = value.numericValue(arg)
+  if value.isNull(v): return
+  now p.count = p.count.add(1, saturate)
+  if not p.approx:
+    if v is value.SqlInt:
+      sum = p.i_sum.add(v.v, checked)
+      if sum is int:
+        now p.i_sum = sum
+        return
+      now p.overflow = true
+      kbnInit(mut p, p.i_sum)
+      now p.approx = true
+      kbnStepInt(mut p, v.v)
+      return
+    kbnInit(mut p, p.i_sum)
+    now p.approx = true
+    kbnStep(mut p, value.realValue(v))
+    return
+  if v is value.SqlInt:
+    kbnStepInt(mut p, v.v)
+    return
+  now p.overflow = false
+  kbnStep(mut p, value.realValue(v))
+
+// kahanBabuskaNeumaierStep.
+fn kbnStep(mut p: Acc, r: float64):
+  s = p.r_sum
+  t = s + r
+  if s.abs() > r.abs():
+    now p.r_err = p.r_err + ((s - t) + r)
+  else:
+    now p.r_err = p.r_err + ((r - t) + s)
+  now p.r_sum = t
+
+// Integers at or beyond 2^52 in size, which a double may not hold exactly.
+fn large(i: int) -> bool:
+  i <= -4503599627370496 or i >= 4503599627370496
+
+// kahanBabuskaNeumaierStepInt64: a large integer goes in two parts, so
+// no bits are lost to the double. % truncates, as in C, so the small part
+// has the sign of i and i - small can't overflow.
+fn kbnStepInt(mut p: Acc, i: int):
+  if large(i):
+    small = i % 16384
+    kbnStep(mut p, i.sub(small, saturate).to(float64, nearest))
+    kbnStep(mut p, small.to(float64, nearest))
+    return
+  kbnStep(mut p, i.to(float64, nearest))
+
+// kahanBabuskaNeumaierInit.
+fn kbnInit(mut p: Acc, i: int):
+  if large(i):
+    small = i % 16384
+    now p.r_sum = i.sub(small, saturate).to(float64, nearest)
+    now p.r_err = small.to(float64, nearest)
+    return
+  now p.r_sum = i.to(float64, nearest)
+  now p.r_err = 0.0
+
+// sqlite3IsOverflow: NaN or an infinity.
+fn overflows(r: float64) -> bool:
+  r.isNan() or r.isInfinite()
+
+fn approxSum(p: Acc) -> float64:
+  if not p.approx: return p.i_sum.to(float64, nearest)
+  if overflows(p.r_err): return p.r_sum
+  p.r_sum + p.r_err
+
+// sumFinalize: NULL over no rows; an integer if every input was one.
+fn sumFinal(p: Acc) -> value.Value | FuncError:
+  if p.count <= 0: return value.SqlNull()
+  if not p.approx: return value.SqlInt(v: p.i_sum)
+  if p.overflow: return FuncError(code: 1, message: "integer overflow")
+  value.SqlReal(v: approxSum(p))
+
+// avgFinalize: NULL over no rows, else a real.
+fn avgFinal(p: Acc) -> value.Value:
+  if p.count <= 0: return value.SqlNull()
+  value.SqlReal(v: approxSum(p) / p.count.to(float64, nearest))
+
+// SQLITE_MAX_LENGTH, the default SQLITE_LIMIT_LENGTH: the longest string
+// or blob, in bytes. A lowered limit (sqlite3_limit) would need a field in
+// Context; there is no sqlite3_limit yet.
+pub fn lengthLimit() -> int:
+  1000000000
+
+// SQLITE_MAX_ALLOCATION_SIZE: the most bytes sqlite3Malloc gives in one
+// allocation (sqliteLimit.h, malloc.c).
+pub fn allocationLimit() -> int:
+  2147483391
+
+fn tooBig() -> FuncError:
+  FuncError(code: 18, message: "string or blob too big")
+
+// sqlite3_result_error_nomem.
+fn noMem() -> FuncError:
+  FuncError(code: 7, message: "out of memory")
+
+// sqlite3_value_text: NULL, a NaN real included (value.isNull), is null;
+// a number is its text, as CAST(x AS TEXT) writes it; a blob's bytes are
+// taken as text.
+fn textOf(v: value.Value) -> Bytes | null:
+  if value.isNull(v): return null
+  if v is value.SqlInt: return v.v.text().bytes()
+  if v is value.SqlReal: return value.realText(v.v).bytes()
+  if v is value.SqlText: return v.v
+  if v is value.SqlBlob: return v.v
+  null
+
+// bytelengthFunc in a UTF-8 database: the bytes of a text or a blob, or of
+// the text a number reads as; NULL for NULL.
+fn octetLength(v: value.Value) -> value.Value:
+  b = textOf(v)
+  if b is Bytes: return value.SqlInt(v: b.length())
+  value.SqlNull()
+
+// lengthFunc: the characters of a text, up to its first 0 byte; the bytes
+// of a blob, or of the text a number reads as; NULL for NULL. A byte of
+// 0x80 or more starts a character, and the 10xxxxxx bytes after it are
+// part of it.
+fn lengthValue(v: value.Value) -> value.Value:
+  if value.isNull(v): return value.SqlNull()
+  b = textOf(v) ?: return value.SqlNull()
+  if v is not value.SqlText: return value.SqlInt(v: b.length())
+  let n = 0
+  let i = 0
+  while i < b.length():
+    c = jsonAt(b, i)
+    if c == 0: break
+    now i = i.add(1, saturate)
+    if c >= 0x80:
+      while i < b.length() and jsonAt(b, i).bitAnd(0xc0) == 0x80:
+        now i = i.add(1, saturate)
+    now n = n.add(1, saturate)
+  value.SqlInt(v: n)
+
+// hexFunc: each byte of a blob, or of the text the value reads as, as two
+// upper-case hex digits; '' for NULL. Text longer than the length limit
+// is "string or blob too big" (contextMalloc).
+fn hexValue(v: value.Value) -> value.Value | FuncError:
+  b = textOf(v) ?: Bytes.withCapacity(0)
+  if b.length().mul(2, saturate).add(1, saturate) > lengthLimit(): return tooBig()
+  digits = "0123456789ABCDEF".bytes()
+  mut out = Bytes.withCapacity(b.length().mul(2, saturate))
+  let i = 0
+  while i < b.length():
+    c = jsonAt(b, i)
+    now out.push(digits.get(c.shiftRight(4)) ?: uint8(48))
+    now out.push(digits.get(c.bitAnd(0x0f)) ?: uint8(48))
+    now i = i.add(1, saturate)
+  value.SqlText(v: out)
+
+// zeroblobFunc: a blob of N zero bytes, N the argument as an integer and
+// 0 when it is negative. Over the length limit, "string or blob too big"
+// (sqlite3_result_zeroblob64).
+fn zeroblobValue(v: value.Value) -> value.Value | FuncError:
+  n = value.intValue(v)
+  if n > lengthLimit(): return tooBig()
+  k = if n < 0: 0 else: n
+  mut out = Bytes.withCapacity(k)
+  while out.length() < k:
+    now out.push(uint8(0))
+  value.SqlBlob(v: out)
+
+// randomFunc: 8 bytes of the PRNG as a 64-bit integer. A negative one
+// loses its sign bit and is negated, so it is never -9223372036854775808.
+fn randomValue(mut ctx: Context) -> value.Value:
+  mut p = ctx.prng
+  b = prngBytes(mut p, 8)
+  now ctx.prng = p
+  let r = 0
+  let i = 7
+  while i >= 0:
+    now r = r.shiftLeft(8, wrap).bitOr((b.get(i) ?: uint8(0)).to(int, wrap))
+    now i = i.sub(1, saturate)
+  if r < 0: now r = 0.sub(r.bitAnd(0x7fffffffffffffff), wrap)
+  value.SqlInt(v: r)
+
+// randomBlob: N bytes of the PRNG, N read as sqlite3_value_int64 and at
+// least 1; past the length limit, "string or blob too big" (contextMalloc).
+fn randomblobValue(mut ctx: Context, v: value.Value) -> value.Value | FuncError:
+  let n = value.intValue(v)
+  if n < 1: now n = 1
+  if n > lengthLimit(): return tooBig()
+  mut p = ctx.prng
+  b = prngBytes(mut p, n)
+  now ctx.prng = p
+  value.SqlBlob(v: b)
+
+// sqlite3_randomness (random.c 99-151): `count` bytes, each block's from
+// its end down, a new block when one runs out.
+fn prngBytes(mut p: Prng, count: int) -> Bytes:
+  mut z = Bytes.withCapacity(count)
+  let need = count
+  while true:
+    if need <= p.n:
+      now z.append(jsonSlice(p.out, p.n.sub(need, saturate), p.n))
+      now p.n = p.n.sub(need, saturate)
+      break
+    if p.n > 0:
+      now z.append(jsonSlice(p.out, 0, p.n))
+      now need = need.sub(p.n, saturate)
+    mut s = p.s
+    if 12 < s.length(): now s[12] = (s.get(12) ?: uint32(0)).add(uint32(1), wrap)
+    now p.s = s
+    now p.out = chachaBlock(p.s)
+    now p.n = 64
+  z
+
+// chacha_block (random.c 60-76): 20 rounds over the state, added back to
+// it, as 16 little-endian words.
+fn chachaBlock(s: List<uint32>) -> Bytes:
+  mut x = s
+  let i = 0
+  while i < 10:
+    chachaQr(mut x, 0, 4, 8, 12)
+    chachaQr(mut x, 1, 5, 9, 13)
+    chachaQr(mut x, 2, 6, 10, 14)
+    chachaQr(mut x, 3, 7, 11, 15)
+    chachaQr(mut x, 0, 5, 10, 15)
+    chachaQr(mut x, 1, 6, 11, 12)
+    chachaQr(mut x, 2, 7, 8, 13)
+    chachaQr(mut x, 3, 4, 9, 14)
+    now i = i.add(1, saturate)
+  mut out = Bytes.withCapacity(64)
+  let j = 0
+  while j < 16:
+    w = (x.get(j) ?: uint32(0)).add(s.get(j) ?: uint32(0), wrap)
+    now out.push(w.bitAnd(uint32(0xff)).to(uint8, wrap))
+    now out.push(w.shiftRight(8).bitAnd(uint32(0xff)).to(uint8, wrap))
+    now out.push(w.shiftRight(16).bitAnd(uint32(0xff)).to(uint8, wrap))
+    now out.push(w.shiftRight(24).to(uint8, wrap))
+    now j = j.add(1, saturate)
+  out
+
+// QR (random.c 54-58): one quarter round on words a, b, c and d.
+fn chachaQr(
+  mut x: List<uint32>
+  a: int in 0..15
+  b: int in 0..15
+  c: int in 0..15
+  d: int in 0..15
+):
+  chachaStep(mut x, a, b, d, 16)
+  chachaStep(mut x, c, d, b, 12)
+  chachaStep(mut x, a, b, d, 8)
+  chachaStep(mut x, c, d, b, 7)
+
+// x[p] += x[q]; x[r] ^= x[p]; x[r] = ROTL(x[r], k).
+fn chachaStep(
+  mut x: List<uint32>
+  p: int in 0..15
+  q: int in 0..15
+  r: int in 0..15
+  k: int in 1..31
+):
+  sum = (x.get(p) ?: uint32(0)).add(x.get(q) ?: uint32(0), wrap)
+  if p < x.length(): now x[p] = sum
+  y = (x.get(r) ?: uint32(0)).bitXor(sum)
+  if r < x.length(): now x[r] = y.shiftLeft(k, wrap).bitOr(y.shiftRight(32 - k))
+
+// sqlite_source_id(): 3.54.0's SQLITE_SOURCE_ID.
+fn sourceId() -> str:
+  "2026-10-09 15:46:58 be8d059e9a49089ab2dce5ed26dd87aaf598fdc5fbe0b107c0dd758464bcd5e3"
+
+// substrFunc: Z characters of a text (bytes of a blob) from the Y-th,
+// counted from 1, or from the end when Y is negative; a negative Z takes
+// the |Z| before Y instead. Y of 0 starts before the first, so one fewer
+// is taken. NULL when X is NULL or an empty blob, when Z is NULL, or
+// when Y is NULL.
+fn substrValue(args: List<value.Value>) -> value.Value:
+  x = args.get(0) ?: value.SqlNull()
+  y = args.get(1) ?: value.SqlNull()
+  blob = x is value.SqlBlob
+  z = textOf(x) ?: return value.SqlNull()
+  // sqlite3_value_blob gives no pointer for an empty blob.
+  if blob and z.length() == 0:
+    return value.SqlNull()
+  let p1 = value.intValue(y)
+  let len = 0
+  if blob:
+    now len = z.length()
+  elif p1 < 0:
+    // SQLITE_SKIP_UTF8: a byte of 0xc0 or more takes the 10xxxxxx bytes
+    // after it.
+    let i = 0
+    while i < z.length() and jsonAt(z, i) != 0:
+      c = jsonAt(z, i)
+      now i = i.add(1, saturate)
+      if c >= 0xc0:
+        while i < z.length() and jsonAt(z, i).bitAnd(0xc0) == 0x80:
+          now i = i.add(1, saturate)
+      now len = len.add(1, saturate)
+  let p2 = 9223372036854775807
+  if args.length() == 3:
+    third = args.get(2) ?: value.SqlNull()
+    now p2 = value.intValue(third)
+    if p2 == 0 and value.isNull(third): return value.SqlNull()
+  if p1 == 0 and value.isNull(y): return value.SqlNull()
+  if p1 < 0:
+    now p1 = p1.add(len, saturate)
+    if p1 < 0:
+      if p2 < 0: now p2 = 0 else: now p2 = p2.add(p1, saturate)
+      now p1 = 0
+  elif p1 > 0:
+    now p1 = p1.sub(1, saturate)
+  elif p2 > 0:
+    now p2 = p2.sub(1, saturate)
+  if p2 < 0:
+    if p2 < 0 - p1: now p2 = p1 else: now p2 = 0 - p2
+    now p1 = p1.sub(p2, saturate)
+  if blob:
+    if p1 >= len:
+      now p1 = 0
+      now p2 = 0
+    elif p2 > len.sub(p1, saturate):
+      now p2 = len.sub(p1, saturate)
+    return value.SqlBlob(v: z.slice(p1, p1.add(p2, saturate)) ?: Bytes.withCapacity(0))
+  start = utf8Skip(z, 0, p1)
+  value.SqlText(v: z.slice(start, utf8Skip(z, start, p2)) ?: Bytes.withCapacity(0))
+
+// From byte `at` of `z`, `n` characters on, as substrFunc steps: a byte
+// of 1 to 0x7f is one; a 0 byte, or the end, stops; any other byte takes
+// the 10xxxxxx bytes after it.
+fn utf8Skip(z: Bytes, at: int, n: int) -> int:
+  let i = at
+  let k = n
+  while k > 0 and i < z.length():
+    c = jsonAt(z, i)
+    if c == 0: break
+    now i = i.add(1, saturate)
+    if c >= 0x80:
+      while i < z.length() and jsonAt(z, i).bitAnd(0xc0) == 0x80:
+        now i = i.add(1, saturate)
+    now k = k.sub(1, saturate)
+  i
+
+// upperFunc and lowerFunc: only a to z, or A to Z, change, a byte at a
+// time, as sqlite3Toupper and sqlite3Tolower do; every other byte stays.
+// NULL for NULL; a number or a blob is taken as its text, and the result
+// is text. contextMalloc asks for a byte more than the text.
+fn caseValue(upper: bool, v: value.Value) -> value.Value | FuncError:
+  b = textOf(v) ?: return value.SqlNull()
+  if b.length().add(1, saturate) > lengthLimit(): return tooBig()
+  mut out = Bytes.withCapacity(b.length())
+  let i = 0
+  while i < b.length():
+    c = b.get(i) ?: uint8(0)
+    if upper and c >= uint8(97) and c <= uint8(122):
+      now out.push(c.sub(uint8(32), wrap))
+    elif not upper and c >= uint8(65) and c <= uint8(90):
+      now out.push(c.add(uint8(32), wrap))
+    else:
+      now out.push(c)
+    now i = i.add(1, saturate)
+  value.SqlText(v: out)
+
+// trimFunc: flags 1 trims the left end, 2 the right, 3 both. The set is a
+// space, or the characters of the second argument up to its first 0 byte:
+// each is a byte, with the 10xxxxxx bytes after it when it is 0xc0 or more
+// (SQLITE_SKIP_UTF8). While a character of the set stands at an end, it is
+// taken off; the first that matches there goes. NULL if either argument is
+// NULL; an empty set leaves the text as it is. The result is text.
+fn trimValue(flags: int, args: List<value.Value>) -> value.Value:
+  s = textOf(args.get(0) ?: value.SqlNull()) ?: return value.SqlNull()
+  let mut set: List<Bytes> = [" ".bytes()]
+  if args.length() == 2:
+    cs = textOf(args.get(1) ?: value.SqlNull()) ?: return value.SqlNull()
+    now set = []
+    let i = 0
+    while i < cs.length() and jsonAt(cs, i) != 0:
+      start = i
+      c = jsonAt(cs, i)
+      now i = i.add(1, saturate)
+      if c >= 0xc0:
+        while i < cs.length() and jsonAt(cs, i).bitAnd(0xc0) == 0x80:
+          now i = i.add(1, saturate)
+      now set.push(cs.slice(start, i) ?: Bytes.withCapacity(0))
+  let lo = 0
+  let hi = s.length()
+  if flags.bitAnd(1) != 0:
+    let more = true
+    while more and lo < hi:
+      now more = false
+      for ch in set:
+        if ch.length() <= hi.sub(lo, saturate) and matchesAt(s, lo, ch):
+          now lo = lo.add(ch.length(), saturate)
+          now more = true
+          break
+  if flags.bitAnd(2) != 0:
+    let more = true
+    while more and lo < hi:
+      now more = false
+      for ch in set:
+        if ch.length() <= hi.sub(lo, saturate) and matchesAt(s, hi.sub(ch.length(), saturate), ch):
+          now hi = hi.sub(ch.length(), saturate)
+          now more = true
+          break
+  value.SqlText(v: s.slice(lo, hi) ?: Bytes.withCapacity(0))
+
+// roundFunc: X rounded to Y digits after the point, Y from 0 to 30 (0 if
+// absent). NULL if Y is NULL, then if X is NULL; any other X is taken as a
+// real. Past 2^52 in size a real has no fraction, so it stays. With Y 0,
+// X plus or minus a half is cut toward zero; else X goes through printf's
+// "%!.*f" and back through sqlite3AtoF, so round(1.005, 2) is 1.0.
+fn roundValue(args: List<value.Value>) -> value.Value | FuncError:
+  let n = 0
+  if args.length() == 2:
+    y = args.get(1) ?: value.SqlNull()
+    if value.isNull(y): return value.SqlNull()
+    now n = value.intValue(y).max(0).min(30)
+  x = args.get(0) ?: value.SqlNull()
+  if value.isNull(x): return value.SqlNull()
+  r = value.realValue(x)
+  if r < -4503599627370496.0 or r > 4503599627370496.0: return value.SqlReal(v: r)
+  if n == 0:
+    half = if r < 0.0: -0.5 else: 0.5
+    return value.SqlReal(v: (r + half).to(int, truncate, saturate).to(float64, nearest))
+  t = printfValue([value.SqlText(v: "%!.*f".bytes()), value.SqlInt(v: n), value.SqlReal(v: r)])
+  if t is FuncError: return t
+  if t is value.SqlText: return value.SqlReal(v: value.atoF(t.v).r)
+  value.SqlNull()
+
+// sqlite3_value_numeric_type: an integer or a real, text that is wholly a
+// number made one, or null for anything else.
+fn numberOf(v: value.Value) -> value.Value | null:
+  n = value.numericValue(v)
+  if n is value.SqlInt or n is value.SqlReal: return n
+  null
+
+// signFunc: -1, 0 or 1 as an integer for a number, by its value as a
+// real; NULL for anything else.
+fn signValue(v: value.Value) -> value.Value:
+  n = numberOf(v) ?: return value.SqlNull()
+  x = value.realValue(n)
+  if x < 0.0: return value.SqlInt(v: -1)
+  if x > 0.0: return value.SqlInt(v: 1)
+  value.SqlInt(v: 0)
+
+// ceilingFunc, for ceil, ceiling, floor and trunc: an integer stays as it
+// is; a real goes through the C function; anything else is NULL.
+fn ceilValue(id: int, v: value.Value) -> value.Value:
+  n = numberOf(v) ?: return value.SqlNull()
+  if n is value.SqlInt: return n
+  r = value.realValue(n)
+  if id == fnFloor(): return value.SqlReal(v: r.floor())
+  if id == fnTrunc(): return value.SqlReal(v: r.trunc())
+  value.SqlReal(v: r.ceil())
+
+// math1Func and math2Func: the C function of each argument as a real,
+// when each is a number; else NULL. A NaN result is NULL (result()).
+fn mathValue(id: int, args: List<value.Value>) -> value.Value:
+  a = numberOf(args.get(0) ?: value.SqlNull()) ?: return value.SqlNull()
+  x = value.realValue(a)
+  if id == fnMod():
+    b = numberOf(args.get(1) ?: value.SqlNull()) ?: return value.SqlNull()
+    return value.SqlReal(v: fmodOf(x, value.realValue(b)))
+  if id == fnSqrt(): return value.SqlReal(v: x.sqrt())
+  // degToRad and radToDeg, with C's constant M_PI/180.0 or 180.0/M_PI.
+  if id == fnRadians():
+    return value.SqlReal(v: x * (math.pi / 180.0))
+  value.SqlReal(v: x * (180.0 / math.pi))
+
+// fmod from `rem`, IEEE's remainder: the two differ by |y| at most, where
+// fmod takes x's sign and the remainder the nearer quotient. The sum is
+// fmod's value, which a double holds, so it is exact. A zero keeps x's
+// sign in both; NaN, an infinite x or y, and a zero y go through rem.
+fn fmodOf(x: float64, y: float64) -> float64:
+  r = x.rem(y)
+  if x > 0.0 and r < 0.0: return r + y.abs()
+  if x < 0.0 and r > 0.0: return r - y.abs()
+  r
+
+// instrFunc: one more than the characters of X before the first Y in it,
+// or 0 if there is none; 1 for an empty Y, and NULL if either is NULL.
+// Two blobs count bytes. Anything else is read as text, a blob beside a
+// text or a number included, and the search steps a byte and then over
+// the UTF-8 continuation bytes after it.
+fn instrValue(x: value.Value, y: value.Value) -> value.Value:
+  hay = textOf(x) ?: return value.SqlNull()
+  needle = textOf(y) ?: return value.SqlNull()
+  if needle.length() == 0: return value.SqlInt(v: 1)
+  is_text = not (x is value.SqlBlob and y is value.SqlBlob)
+  first = jsonAt(needle, 0)
+  let n = 1
+  let at = 0
+  let left = hay.length()
+  while needle.length() <= left and (jsonAt(hay, at) != first or not matchesAt(hay, at, needle)):
+    now n = n.add(1, saturate)
+    now at = at.add(1, saturate)
+    now left = left.sub(1, saturate)
+    while is_text and jsonAt(hay, at).bitAnd(0xc0) == 0x80:
+      now at = at.add(1, saturate)
+      now left = left.sub(1, saturate)
+  if needle.length() > left: return value.SqlInt(v: 0)
+  value.SqlInt(v: n)
+
+// sqlite3Utf8Trans1 (utf.c 52-61): the bits a lead byte of 0xc0 or more
+// gives the character.
+fn utf8Trans1(c: int) -> int:
+  x = c.sub(0xc0, saturate)
+  if x < 32: return x
+  if x < 48: return x.sub(32, saturate)
+  if x < 56: return x.sub(48, saturate)
+  if x < 60: return x.sub(56, saturate)
+  if x < 62: return x.sub(60, saturate)
+  0
+
+// sqlite3Utf8Read (utf.c 173-190): the character at z[i] and the index
+// after it. A lead byte takes every continuation byte after it, in 32
+// bits; an overlong form or a surrogate is U+FFFD. Past the end reads 0.
+fn utf8Read(z: Bytes, i: int) -> (int, int):
+  let c = jsonAt(z, i)
+  let k = i.add(1, saturate)
+  if c >= 0xc0:
+    now c = utf8Trans1(c)
+    while jsonAt(z, k).bitAnd(0xc0) == 0x80:
+      now c = c.shiftLeft(6, wrap).add(jsonAt(z, k).bitAnd(0x3f), wrap).bitAnd(0xffffffff)
+      now k = k.add(1, saturate)
+    if c < 0x80 or c.bitAnd(0xfffff800) == 0xd800: now c = 0xfffd
+  return (c, k)
+
+// sqlite3AppendOneUtf8Character (utf.c 114-135): v in UTF-8, with no
+// check of its range; past 0xffff it takes 4 bytes.
+fn utf8Append(mut out: Bytes, v: int):
+  if v < 0x80:
+    jsonPush(mut out, v)
+  elif v < 0x800:
+    jsonPush(mut out, 0xc0 + v.shiftRight(6).bitAnd(0x1f))
+    jsonPush(mut out, 0x80 + v.bitAnd(0x3f))
+  elif v < 0x10000:
+    jsonPush(mut out, 0xe0 + v.shiftRight(12).bitAnd(0x0f))
+    jsonPush(mut out, 0x80 + v.shiftRight(6).bitAnd(0x3f))
+    jsonPush(mut out, 0x80 + v.bitAnd(0x3f))
+  else:
+    jsonPush(mut out, 0xf0 + v.shiftRight(18).bitAnd(0x07))
+    jsonPush(mut out, 0x80 + v.shiftRight(12).bitAnd(0x3f))
+    jsonPush(mut out, 0x80 + v.shiftRight(6).bitAnd(0x3f))
+    jsonPush(mut out, 0x80 + v.bitAnd(0x3f))
+
+// unicodeFunc: the code point of the first character of X's text;
+// NULL for NULL, for an empty text, and for one that starts with a 0 byte.
+fn unicodeValue(v: value.Value) -> value.Value:
+  z = textOf(v) ?: return value.SqlNull()
+  if jsonAt(z, 0) == 0: return value.SqlNull()
+  (c, _) = utf8Read(z, 0)
+  // sqlite3_result_int takes an int, so 0x80000000 and up are negative.
+  value.SqlInt(v: if c >= 0x80000000: c.sub(0x100000000, saturate) else: c)
+
+// sqlite3QuoteValue: X as an SQL literal. A real is "%!0.17g", so an
+// infinity is 9.0e+999; an integer is its digits; a blob is X'..' in
+// upper-case hex; NULL is NULL. A text goes through printf's %Q, which
+// cuts it at its first 0 byte, or for unistr_quote %#Q, which writes
+// unistr('..') when the text has a control character.
+fn quoteValue(escape: bool, v: value.Value) -> value.Value | FuncError:
+  if v is value.SqlInt: return value.SqlText(v: v.v.text().bytes())
+  if v is value.SqlReal: return printfValue([value.SqlText(v: "%!0.17g".bytes()), v])
+  if v is value.SqlText:
+    return printfValue([value.SqlText(v: (if escape: "%#Q" else: "%Q").bytes()), v])
+  if v is value.SqlBlob:
+    b = v.v
+    // sqlite3StrAccumEnlarge by 2n + 4.
+    if b.length().mul(2, saturate).add(4, saturate) >= lengthLimit():
+      return tooBig()
+    digits = "0123456789ABCDEF".bytes()
+    mut out = Bytes.withCapacity(b.length().mul(2, saturate).add(3, saturate))
+    now out.append("X'".bytes())
+    let i = 0
+    while i < b.length():
+      c = jsonAt(b, i)
+      now out.push(digits.get(c.shiftRight(4)) ?: uint8(48))
+      now out.push(digits.get(c.bitAnd(0x0f)) ?: uint8(48))
+      now i = i.add(1, saturate)
+    now out.push(uint8(39))
+    return value.SqlText(v: out)
+  value.SqlText(v: "NULL".bytes())
+
+// strContainsChar: whether the n bytes of z hold character ch, read as
+// sqlite3Utf8Read reads them.
+fn holdsChar(z: Bytes, ch: int) -> bool:
+  let i = 0
+  while i < z.length():
+    (c, next) = utf8Read(z, i)
+    if c == ch: return true
+    now i = next
+  false
+
+// unhexFunc: X's pairs of hex digits as a blob; NULL if X or Y is NULL.
+// A character of Y may stand between two pairs, not inside one; any
+// other character, or a digit with no pair, makes it NULL. X ends at its
+// first 0 byte.
+fn unhexValue(args: List<value.Value>) -> value.Value:
+  z = textOf(args.get(0) ?: value.SqlNull()) ?: return value.SqlNull()
+  let allowed = Bytes.withCapacity(0)
+  if args.length() == 2:
+    now allowed = textOf(args.get(1) ?: value.SqlNull()) ?: return value.SqlNull()
+  mut out = Bytes.withCapacity(z.length().shiftRight(1).add(1, saturate))
+  let i = 0
+  while jsonAt(z, i) != 0:
+    let c = jsonAt(z, i)
+    while not jsonIsXdigit(c):
+      (ch, next) = utf8Read(z, i)
+      now i = next
+      if not holdsChar(allowed, ch): return value.SqlNull()
+      now c = jsonAt(z, i)
+      if c == 0: return value.SqlBlob(v: out)
+    d = jsonAt(z, i.add(1, saturate))
+    now i = i.add(2, saturate)
+    if not jsonIsXdigit(d): return value.SqlNull()
+    jsonPush(mut out, jsonHexToInt(c) * 16 + jsonHexToInt(d))
+  value.SqlBlob(v: out)
+
+// isNHex: the n hex digits at z[i] as a number, or null if one is not a
+// hex digit.
+fn hexDigitsAt(z: Bytes, i: int, n: int) -> int | null:
+  let v = 0
+  let k = 0
+  while k < n:
+    c = jsonAt(z, i.add(k, saturate))
+    if not jsonIsXdigit(c): return null
+    now v = v.mul(16, saturate).add(jsonHexToInt(c), saturate)
+    now k = k.add(1, saturate)
+  v
+
+// unistrFunc: X with its escapes decoded. \\ is a backslash; \XXXX,
+// \uXXXX, \+XXXXXX and \UXXXXXXXX are a code point of 4, 4, 6 or 8 hex
+// digits, in UTF-8 (utf8Append); any other backslash is the error
+// "invalid Unicode escape". As strchr, the search for a backslash stops
+// at a 0 byte, and the rest is copied as it is.
+fn unistrValue(v: value.Value) -> value.Value | FuncError:
+  z = textOf(v) ?: return value.SqlNull()
+  n = z.length()
+  mut out = Bytes.withCapacity(n)
+  let i = 0
+  while i < n:
+    let k = i
+    while k < n and jsonAt(z, k) != 0x5c and jsonAt(z, k) != 0:
+      now k = k.add(1, saturate)
+    if k >= n or jsonAt(z, k) == 0:
+      now out.append(jsonSlice(z, i, n))
+      break
+    now out.append(jsonSlice(z, i, k))
+    now i = k
+    c = jsonAt(z, i.add(1, saturate))
+    if c == 0x5c:
+      now out.push(uint8(0x5c))
+      now i = i.add(2, saturate)
+      continue
+    let digits = 4
+    let from = i.add(2, saturate)
+    if jsonIsXdigit(c):
+      now from = i.add(1, saturate)
+    elif c == char'+':
+      now digits = 6
+    elif c == char'U':
+      now digits = 8
+    elif c != char'u':
+      return FuncError(code: 1, message: "invalid Unicode escape")
+    cp = (
+      hexDigitsAt(z, from, digits)
+      ?: return FuncError(code: 1, message: "invalid Unicode escape")
+    )
+    utf8Append(mut out, cp)
+    now i = from.add(digits, saturate)
+  value.SqlText(v: out)
+
+// replaceFunc: every match of the pattern, left to right and not
+// overlapping, replaced. NULL if any argument is NULL. A pattern that is
+// empty, or whose first byte is 0, gives the string back as it is, as
+// func.c's `zPattern[0]==0` test does. The result is always text.
+fn replaceValue(args: List<value.Value>) -> value.Value | FuncError:
+  s = textOf(args.get(0) ?: value.SqlNull())
+  if s is null: return value.SqlNull()
+  pat = textOf(args.get(1) ?: value.SqlNull())
+  if pat is null: return value.SqlNull()
+  first = pat.get(0) ?: uint8(0)
+  if first == uint8(0): return value.SqlText(v: s)
+  rep = textOf(args.get(2) ?: value.SqlNull())
+  if rep is null: return value.SqlNull()
+  n = s.length()
+  np = pat.length()
+  nr = rep.length()
+  let n_out = n.add(1, saturate)
+  mut out = Bytes.withCapacity(n)
+  let i = 0
+  while i <= n - np:
+    c = s.get(i) ?: uint8(0)
+    if c != first or not matchesAt(s, i, pat):
+      now out.push(c)
+      now i = i + 1
+    else:
+      if nr > np:
+        now n_out = n_out.add(nr - np, saturate)
+        if n_out.sub(1, saturate) > lengthLimit(): return tooBig()
+      now out.append(rep)
+      now i = i.add(np, saturate)
+  now out.append(s.slice(i, n) ?: Bytes.withCapacity(0))
+  value.SqlText(v: out)
+
+// Whether pat's bytes stand in s from offset at.
+fn matchesAt(s: Bytes, at: int, pat: Bytes) -> bool:
+  let j = 0
+  while j < pat.length():
+    if s.get(at.add(j, saturate)) != pat.get(j): return false
+    now j = j + 1
+  true
+
+// groupConcatStep: a NULL term is skipped, separator and all. Each term
+// after the first has the separator before it: "," for group_concat(x),
+// else this row's second argument, nothing if that is NULL.
+fn groupConcatStep(mut p: Acc, args: List<value.Value>):
+  x = args.get(0) ?: value.SqlNull()
+  if value.isNull(x): return
+  if p.terms:
+    if args.length() == 1:
+      appendText(mut p, ",".bytes())
+    else:
+      sep = textOf(args.get(1) ?: value.SqlNull())
+      if sep is Bytes: appendText(mut p, sep)
+  now p.terms = true
+  v = textOf(x)
+  if v is Bytes: appendText(mut p, v)
+
+// sqlite3_str_append under mxAlloc: past the limit the text is dropped
+// and the error kept, and later appends do nothing.
+fn appendText(mut p: Acc, b: Bytes):
+  if p.too_big or b.length() == 0: return
+  if p.text.length().add(b.length(), saturate).add(1, saturate) > lengthLimit():
+    now p.too_big = true
+    now p.text = Bytes.withCapacity(0)
+    return
+  mut t = p.text
+  now p.text = Bytes.withCapacity(0)
+  now t.append(b)
+  now p.text = t
+
+// typeofFunc: the name of the value's type. A NaN real is NULL here, as
+// SQLite never stores one.
+fn typeofValue(v: value.Value) -> value.Value:
+  if value.isNull(v): return value.SqlText(v: "null".bytes())
+  name = if v:
+    | is value.SqlInt: "integer"
+    | is value.SqlReal: "real"
+    | is value.SqlText: "text"
+    | is value.SqlBlob: "blob"
+    | is value.SqlNull: "null"
+  value.SqlText(v: name.bytes())
+
+// concatFuncCore (func.c 1665-1704) from argument `from` on: the text of
+// each argument that is not NULL, as sqlite3_value_text reads it, a blob's
+// bytes included, with `sep` between two of them. All NULL is an empty
+// text. concat_ws (concatwsFunc) passes its first argument's text as
+// `sep`, and NULL for a NULL one, before this. It first allocates the
+// bytes of every argument, NULLs as 0, a `sep` between each two, NULLs
+// too, and 1: past allocationLimit() sqlite3Malloc refuses that, and the
+// call is "out of memory" before any length check. A text past the length
+// limit is "string or blob too big" (sqlite3_result_text64).
+fn concatValue(args: List<value.Value>, from: int, sep: Bytes) -> value.Value | FuncError:
+  // The bytes it allocates, and the text's length, both before it builds,
+  // so a call that fails holds nothing.
+  let need = 1
+  let length = 0
+  let seen = false
+  let at = 0
+  for v in args:
+    if at > from: now need = need.add(sep.length(), saturate)
+    if at >= from:
+      b = textOf(v)
+      if b is Bytes:
+        now need = need.add(b.length(), saturate)
+        if seen: now length = length.add(sep.length(), saturate)
+        now length = length.add(b.length(), saturate)
+        now seen = true
+    now at = at.add(1, saturate)
+  if need > allocationLimit(): return noMem()
+  if length > lengthLimit(): return tooBig()
+  mut out = Bytes.withCapacity(length)
+  let any = false
+  let i = 0
+  for v in args:
+    if i >= from:
+      t = textOf(v)
+      if t is Bytes:
+        if any: now out.append(sep)
+        now out.append(t)
+        now any = true
+    now i = i.add(1, saturate)
+  value.SqlText(v: out)
+
+// ---- sha3(X, N): the sqlite3 shell's function (ext/misc/shathree.c, which
+// the shell registers on every connection), so a statement written for
+// `sqlite3` runs here too. Not part of the SQLite library itself.
+//
+// SHA-3 (FIPS 202) of X's bytes: a BLOB's bytes, or the text X reads as
+// (a number's text, as sqlite3_value_text gives it); NULL gives NULL. N is
+// 224, 256 (the default), 384 or 512, and anything else is the shell's
+// error. The result is a BLOB of N/8 bytes.
+
+// Keccak-f[1600]'s round constants.
+fn roundConstants() -> List<uint64>:
+  [
+    0x0000000000000001
+    0x0000000000008082
+    0x800000000000808A
+    0x8000000080008000
+    0x000000000000808B
+    0x0000000080000001
+    0x8000000080008081
+    0x8000000000008009
+    0x000000000000008A
+    0x0000000000000088
+    0x0000000080008009
+    0x000000008000000A
+    0x000000008000808B
+    0x800000000000008B
+    0x8000000000008089
+    0x8000000000008003
+    0x8000000000008002
+    0x8000000000000080
+    0x000000000000800A
+    0x800000008000000A
+    0x8000000080008081
+    0x8000000000008080
+    0x0000000080000001
+    0x8000000080008008
+  ]
+
+// The rho offsets, by lane index x + 5y.
+fn rotations() -> List<int in 0..63>:
+  [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14]
+
+fn rotl(x: uint64, n: int in 0..63) -> uint64:
+  if n == 0: return x
+  x.shiftLeft(n, wrap).bitOr(x.shiftRight(64 - n))
+
+// l[i] = v, where i is in range (each caller's index is below 25 or 5).
+fn put(mut l: List<uint64>, i: int, v: uint64):
+  if i >= 0 and i < l.length(): now l[i] = v
+
+fn keccakF(mut a: List<uint64>):
+  rc = roundConstants()
+  rot = rotations()
+  let round = 0
+  while round < 24:
+    // theta
+    mut c: List<uint64> = [0, 0, 0, 0, 0]
+    let x = 0
+    while x < 5:
+      put(
+        mut c
+        x,
+        (
+          (
+            a.get(x)
+            ?: 0
+          ).bitXor(
+            a.get(x + 5) ?: 0
+          ).bitXor(a.get(x + 10) ?: 0).bitXor(a.get(x + 15) ?: 0).bitXor(a.get(x + 20) ?: 0)
+        )
+      )
+      now x = x + 1
+    now x = 0
+    while x < 5:
+      d = (c.get((x + 4) % 5) ?: 0).bitXor(rotl(c.get((x + 1) % 5) ?: 0, 1))
+      let y = 0
+      while y < 5:
+        i = x + 5 * y
+        put(mut a, i, (a.get(i) ?: 0).bitXor(d))
+        now y = y + 1
+      now x = x + 1
+    // rho and pi
+    mut b: List<uint64> = []
+    let k = 0
+    while k < 25:
+      now b.push(0)
+      now k = k + 1
+    now x = 0
+    while x < 5:
+      let y = 0
+      while y < 5:
+        i = x + 5 * y
+        // pi: B[y, 2x + 3y] = rot(A[x, y])
+        j = y + 5 * ((2 * x + 3 * y) % 5)
+        put(mut b, j, rotl(a.get(i) ?: 0, (rot.get(i) ?: 0).min(63).max(0)))
+        now y = y + 1
+      now x = x + 1
+    // chi
+    now x = 0
+    while x < 5:
+      let y = 0
+      while y < 5:
+        i = x + 5 * y
+        b1 = b.get((x + 1) % 5 + 5 * y) ?: 0
+        b2 = b.get((x + 2) % 5 + 5 * y) ?: 0
+        put(mut a, i, (b.get(i) ?: 0).bitXor(b1.bitNot().bitAnd(b2)))
+        now y = y + 1
+      now x = x + 1
+    // iota
+    put(mut a, 0, (a.get(0) ?: 0).bitXor(rc.get(round) ?: 0))
+    now round = round + 1
+
+// XORs `rate` bytes of `block`, from `at`, into the state, little-endian.
+fn absorb(mut a: List<uint64>, block: Bytes, at: int, rate: int in 0..200):
+  let lane = 0
+  while lane < 25 and lane.mul(8, saturate) < rate:
+    let w: uint64 = 0
+    let k = 7
+    while k >= 0:
+      byte = block.get(at.add(lane.mul(8, saturate), saturate).add(k, saturate)) ?: 0
+      now w = w.shiftLeft(8, wrap).bitOr(uint64(byte))
+      now k = k - 1
+    put(mut a, lane, (a.get(lane) ?: 0).bitXor(w))
+    now lane = lane + 1
+
+fn zeroState() -> List<uint64>:
+  mut a: List<uint64> = []
+  let k = 0
+  while k < 25:
+    now a.push(0)
+    now k = k + 1
+  a
+
+// SHA3-`bits` of `data` (FIPS 202: domain bits 01, pad10*1).
+pub fn sha3Digest(data: Bytes, bits: int in 224..512) -> Bytes:
+  out_len = bits / 8
+  rate = 200 - 2 * out_len
+  mut a = zeroState()
+  let at = 0
+  while at.add(rate, saturate) <= data.length():
+    absorb(mut a, data, at, rate)
+    keccakF(mut a)
+    now at = at.add(rate, saturate)
+  // The last block, padded: 0x06, zeros, and 0x80 in its last byte.
+  mut last = Bytes.withCapacity(rate)
+  let i = at
+  while i < data.length():
+    now last.push(data.get(i) ?: 0)
+    now i = i + 1
+  now last.push(0x06)
+  while last.length() < rate:
+    now last.push(0)
+  ending = last.get(rate - 1) ?: 0
+  if rate - 1 < last.length(): now last[rate - 1] = ending.bitOr(0x80)
+  absorb(mut a, last, 0, rate)
+  keccakF(mut a)
+  // Squeeze out_len bytes; every SHA-3 size fits in one rate block.
+  mut out = Bytes.withCapacity(out_len)
+  let lane = 0
+  while out.length() < out_len and lane < 25:
+    let w = a.get(lane) ?: 0
+    let b = 0
+    while b < 8 and out.length() < out_len:
+      now out.push(w.bitAnd(0xFF).to(uint8, wrap))
+      now w = w.shiftRight(8)
+      now b = b + 1
+    now lane = lane + 1
+  out
+
+// sha3Func: NULL for NULL; a size other than 224, 256, 384 or 512 is the
+// shell's error.
+pub fn sha3Value(args: List<value.Value>) -> value.Value | FuncError:
+  v = args.get(0) ?: value.SqlNull()
+  let bits = 256
+  if args.length() == 2:
+    size = args.get(1) ?: value.SqlNull()
+    now bits = value.intValue(size)
+  if bits != 224 and bits != 256 and bits != 384 and bits != 512:
+    return FuncError(code: 1, message: "SHA3 size should be one of: 224 256 384 512")
+  if value.isNull(v): return value.SqlNull()
+  data = if v is value.SqlBlob: v.v else: textOf(v) ?: Bytes.withCapacity(0)
+  value.SqlBlob(v: sha3Digest(data, bits))

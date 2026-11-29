@@ -1,0 +1,127 @@
+// A database service's request shape on lsc/sqlite, one commit each: a read of a row,
+// then BEGIN IMMEDIATE, an UPDATE of the row and an audit INSERT, COMMIT,
+// at synchronous=FULL, in WAL
+// mode. Two opens: `heap`, that service's open of today (no registry: the
+// in-process index, EXCLUSIVE on the file), and `shared`, the opt-in
+// shared mode (the registry,
+// a sleeper and shared_index: the real -shm through FileShm, by
+// pread/pwrite and byte-range locks). The workload is lib/sqlite/tests'
+// `--wbench <mode> porter-full` (xproc_test/writer.lsc), rows and all. Its
+// rows, for the efficiency bench's compare (`rowsOf`): `<mode>_1000_commits
+// ms=` is one round of 1,000 commits, and `<mode>_p99_commit ms=` the p99 of
+// one commit, each the median over 3 rounds, on a new database in a
+// temporary folder, removed after.
+import lsc/sqlite/api
+import lsc/sqlite/os
+import lsc/sqlite_disk as disk
+import lsc/sqlite_registry as registry
+
+error struct CommitFailure:
+  message: str
+
+// `us` microseconds as milliseconds, to 3 decimal places.
+fn msText(us: int) -> str:
+  frac = (us % 1000).text()
+  f'${us / 1000}.${"000".slice(0, 3 - frac.length()) ?: ""}${frac}'
+
+// The middle one of `xs` once sorted.
+fn median(xs: List<int>) -> int:
+  xs.sorted().get(xs.length() / 2) ?: -1
+
+fn setupSql() -> str:
+  "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE entity(id TEXT PRIMARY KEY, state TEXT, body TEXT); CREATE TABLE audit(id INTEGER PRIMARY KEY, at TEXT, actor TEXT, action TEXT, target TEXT, before TEXT, after TEXT); WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<1000) INSERT INTO entity SELECT 'e' || i, 's0', printf('{\"name\":\"entity %d\",\"pad\":\"%s\"}', i, hex(zeroblob(100))) FROM r"
+
+fn failed(what: str, e: api.SqlError) -> CommitFailure:
+  CommitFailure(message: f'${what}: ${api.errorCode(e)}: ${api.errorMessage(e)}')
+
+// One round: `n` commits on a new database at `path`, opened as `mode`.
+// (the round's µs, the p99 µs of one commit).
+fn round[fs, task, random, clock](path: str, mode: str, n: int) -> (int, int) | CommitFailure:
+  r = registry.newRegistry()
+  req = Channel<int>(capacity: 1)
+  reply = Channel<int>(capacity: 1)
+  sl = task registry.sleepLoop(req, reply)
+  mut o = disk.options()
+  now o.read_only = false
+  now o.create = true
+  now o.wal = true
+  if mode == "shared":
+    now o.locks = registry.table(r) as os.LockTable
+    now o.sleeper = os.ChannelSleeper(req: req, reply: reply) as os.Sleeper
+    now o.shared_index = true
+  opened <= disk.openDatabase(path, o)
+  if opened is api.SqlError:
+    if mode != "shared": now req.close()
+    slept <= sl
+    return failed("open " + mode, opened)
+  mut db = opened
+  made = now db.exec(setupSql())
+  let bad: CommitFailure | null = if made is api.SqlError: failed("setup", made) else: null
+  mut lat: List<int> = []
+  t0 = clock.monoNs()
+  let i = 0
+  while bad == null and i < n:
+    s = clock.monoNs()
+    id = "e" + (i % 1000 + 1).text()
+    got = now db.query("SELECT state, body FROM entity WHERE id = ?", [api.text(id)])
+    b = now db.exec("BEGIN IMMEDIATE")
+    u = now db.query(
+      "UPDATE entity SET state = ?, body = ? WHERE id = ?",
+      [
+        api.text("s" + i.text())
+        api.text("{\"name\":\"entity\",\"v\":" + i.text() + "}")
+        api.text(id)
+      ]
+    )
+    a = now db.query(
+      "INSERT INTO audit(at, actor, action, target, before, after) VALUES(?, ?, ?, ?, ?, ?)",
+      [
+        api.text("2026-11-27T00:00:00Z")
+        api.text("bench")
+        api.text("entity.update")
+        api.text(id)
+        api.text("{}")
+        api.text("{\"v\":" + i.text() + "}")
+      ]
+    )
+    c = now db.exec("COMMIT")
+    if got is api.SqlError:
+      now bad = failed("read", got)
+    elif b is api.SqlError:
+      now bad = failed("begin", b)
+    elif u is api.SqlError:
+      now bad = failed("update", u)
+    elif a is api.SqlError:
+      now bad = failed("insert", a)
+    elif c is api.SqlError:
+      now bad = failed("commit", c)
+    now lat.push((clock.monoNs() - s) / 1000)
+    now i = i.add(1, saturate)
+  total_ns = clock.monoNs() - t0
+  now db.close()
+  if mode != "shared": now req.close()
+  slept <= sl
+  if bad is CommitFailure: return bad
+  p99 = lat.sorted().get(lat.length() * 99 / 100) ?: -1
+  (total_ns / 1000, p99)
+
+fn main[fs, task, random, clock, log]() -> IoError | CommitFailure | null | TreeError:
+  dir <= fs.makeTempDir("sqlite-commit-")!
+  n = 1000
+  for mode in ["heap", "shared"]:
+    mut round_us: List<int> = []
+    mut p99s: List<int> = []
+    let k = 0
+    while k < 3:
+      got <= round(dir + "/" + mode + k.text() + ".db", mode, n)
+      if got is CommitFailure:
+        _ <= fs.removeTree(dir)!
+        return got
+      (rate, p99) = got
+      now round_us.push(rate)
+      now p99s.push(p99)
+      now k = k + 1
+    _ <= log.out(mode + "_1000_commits ms=" + msText(median(round_us)))
+    _ <= log.out(mode + "_p99_commit ms=" + msText(median(p99s)))
+  _ <= fs.removeTree(dir)!
+  null

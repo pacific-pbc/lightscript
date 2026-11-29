@@ -1,0 +1,848 @@
+// The jobs server's state owner (server.lsc has the why): one service,
+// JobsCore, so one call runs at a time and two workers can never take one
+// job. Its state and logic are CoreState's, a struct
+// whose methods the service calls one at a time. Each call decides with model.lsc's pure
+// rules, submits the changes to the log writer, applies them to the state
+// only once the writer took them, and gives the caller the writer's
+// channel to wait on: the HTTP handler answers once it says Synced. The
+// core does no I/O of its own and never waits on a sync: random draws,
+// clocks and the wait for a sync are the handler's.
+
+import json
+
+// A fetch that leased jobs: the jobs, the tokens it leased them under (in
+// the same order: the worker gets these, the log only their hashes), and
+// the sync to wait for before answering.
+pub struct Grant:
+  jobs: List<Job>
+  tokens: List<Secret<str>>
+  synced: Channel<Synced | IoError>
+
+// A fetch with nothing to lease now: it waits as `id`, and its grant, if
+// one comes, arrives on the reply channel the fetch gave.
+pub struct Waiting:
+  id: int
+
+// The log writer would not take the changes now (its queue is full): the
+// call is answered 503, and the client retries.
+pub struct Busy:
+  why: str = "the log writer is busy"
+
+// A call that changed nothing on disk: its answer is ready now.
+pub struct Ready:
+  pulse: Pulse
+
+// A call whose changes are submitted: answer once `synced` says Synced.
+pub struct Submitted:
+  pulse: Pulse
+  synced: Channel<Synced | IoError>
+
+pub struct EnqueuedAt:
+  id: int
+  deduped: bool
+  // Null when the enqueue changed nothing (deduped onto a waiting job).
+  synced: Channel<Synced | IoError> | null
+
+// A waiting fetch: answered, oldest first, the moment a
+// commit makes a job it may take available.
+struct Waiter:
+  id: int
+  worker: str
+  queues: List<str>
+  kinds: List<str>
+  tokens: List<Secret<str>>
+  hashes: List<str>
+  reply: Channel<Grant>
+
+pub struct CoreState:
+  mut st: State
+  mut cfg: ServeConfig | null = null
+  mut writer: LogWriter | null = null
+  mut waiters: List<Waiter> = []
+  mut next_waiter: int = 1
+  mut floods: Floods
+  // The discard notices' bookkeeping, by "<owner>|<follower
+  // or kind>": when its owner was last told, and the discards since. At
+  // most one mail an hour each, with the count. In memory: a restart may
+  // send one more notice sooner.
+  mut notice_told_ms: Map<str, int>
+  mut notice_pending: Map<str, int>
+  mut notice_ids: Map<str, List<int>>
+  // Lines for the server's log, taken by `takeLines` (the core writes no
+  // log itself).
+  mut lines: List<str> = []
+  // The compaction sent and not yet answered, if any (compactLog), when
+  // it was sent (monotonic ms) and the log's size then, for its log line.
+  mut compaction: Channel<Synced | IoError> | null = null
+  mut compact_sent_mono: int = 0
+  mut compact_from_bytes: int = 0
+  // The compaction's snapshot while it is built a chunk at a time
+  // (snapshotStep), and where it goes once built; null when none is being
+  // built. `build_kick` wakes the task that calls snapshotStep (serve.lsc's
+  // snapshotLoop); a core with none, as in a test that drives it by hand,
+  // builds its snapshot in one go, as before.
+  mut build: SnapshotBuild = noSnapshotBuild()
+  mut build_to: Channel<List<Change>> | null = null
+  mut build_kick: Channel<bool> | null = null
+  mut build_steps: int = 0
+  // When the timer last pruned (wall ms; 0: not yet). The timer ticks
+  // after each enqueue and grant, so it prunes at most once a minute:
+  // retention is a day, and a minute late costs nothing (a bench's
+  // backlog cost). pruneJobs reads only the jobs old enough;
+  // ServeConfig.prune_by_walk walks every ended job, as before.
+  mut pruned_ms: int = 0
+  // How many jobs the last tick's prune pruned, -1 when that tick did not
+  // prune: serve.lsc's timerLoop logs it with the tick's time
+  // (takePruned).
+  mut prune_count: int = -1
+
+  fn say(mut self, line: str):
+    mut l = self.lines
+    now self.lines = []
+    now l.push(line)
+    now self.lines = l
+
+  fn takeLines(mut self) -> List<str>:
+    out = self.lines
+    now self.lines = []
+    out
+
+  // Submits `cs` and, once the writer took them, applies them. Null when
+  // there was nothing to submit; Busy when the writer's queue is full,
+  // and then nothing was applied. `deferred` (a lease, or an end not on
+  // its job's last attempt) is answered once written and synced later
+  // (LogWriter.submitWritten), unless ServeConfig.sync_every_change.
+  fn commit(
+    mut self
+    cs: List<Change>
+    mono_ms: int
+    deferred: bool = false
+  ) -> Channel<Synced | IoError> | Busy | null:
+    if cs.length() == 0: return null
+    w = self.writer ?: return Busy(why: "the server has not opened its log")
+    every = if c := self.cfg: c.sync_every_change else: true
+    let only_deferrable = true
+    for c in cs:
+      if not deferrable(c): now only_deferrable = false
+    sub <= w.submitAs(cs, deferred and not every and only_deferrable)
+    if sub is Full: return Busy()
+    if sub is Stopped: return Busy(why: "the log writer has stopped")
+    if self.build_to != null:
+      mut b = self.build
+      now self.build = noSnapshotBuild()
+      now b.note(self.st, cs)
+      now self.build = b
+    mut s = self.st
+    now self.st = emptyState()
+    for c in cs:
+      now s.apply(c, mono_ms)
+    now self.st = s
+    sub
+
+  // ---- the worker port --------------------------------------------------
+
+  // A worker's fetch: jobs leased now, or a place in the waiting line.
+  fn leaseOrWait(
+    mut self
+    worker: str
+    queues: List<str>
+    kinds: List<str>
+    tokens: List<Secret<str>>
+    hashes: List<str>
+    now_ms: int
+    mono_ms: int
+    reply: Channel<Grant>
+  ) -> Grant | Waiting | Busy:
+    f = fetchJobs(self.st, worker, queues, kinds, hashes, now_ms)
+    if f.jobs.length() > 0:
+      // A lease is answered once written: no body runs before start's
+      // synced answer, and that sync covers the lease's line.
+      sub <= now self.commit(f.changes, mono_ms, deferred: true)
+      if sub is Busy: return sub
+      if ch := sub:
+        return Grant(jobs: f.jobs, tokens: tokens.slice(0, f.jobs.length()) ?: [], synced: ch)
+      return Busy(why: "a lease with no change")
+    id = self.next_waiter
+    now self.next_waiter = id.add(1, saturate)
+    mut ws = self.waiters
+    now self.waiters = []
+    now ws.push(
+      Waiter(
+        id: id
+        worker: worker
+        queues: queues
+        kinds: kinds
+        tokens: tokens
+        hashes: hashes
+        reply: reply
+      )
+    )
+    now self.waiters = ws
+    Waiting(id: id)
+
+  // Takes waiter `id` out of the line: true when it was still waiting,
+  // false when a grant was already sent to its reply channel.
+  fn leaveLine(mut self, id: int) -> bool:
+    mut kept: List<Waiter> = []
+    let found = false
+    for x in self.waiters:
+      if x.id == id: now found = true else: now kept.push(x)
+    now self.waiters = kept
+    found
+
+  // Gives each waiting fetch, oldest first, what it may lease now.
+  fn serveWaiters(mut self, now_ms: int, mono_ms: int):
+    mut kept: List<Waiter> = []
+    for x in self.waiters:
+      f = fetchJobs(self.st, x.worker, x.queues, x.kinds, x.hashes, now_ms)
+      if f.jobs.length() == 0:
+        now kept.push(x)
+        continue
+      sub <= now self.commit(f.changes, mono_ms, deferred: true)
+      if sub is Busy:
+        now kept.push(x)
+        continue
+      if ch := sub:
+        _ <= x.reply.trySend(
+          Grant(jobs: f.jobs, tokens: x.tokens.slice(0, f.jobs.length()) ?: [], synced: ch)
+        )
+      else:
+        now kept.push(x)
+    now self.waiters = kept
+
+  // The first heartbeat: the attempt counts, and the body may
+  // start once this is synced and answered ok.
+  fn firstBeat(mut self, id: int, hash: str, now_ms: int, mono_ms: int) -> Ready | Submitted | Busy:
+    b = startRun(self.st, id, hash, now_ms)
+    if b.pulse != .ok or b.changes.length() == 0: return Ready(pulse: b.pulse)
+    sub <= now self.commit(b.changes, mono_ms)
+    if sub is Busy: return sub
+    if ch := sub: return Submitted(pulse: b.pulse, synced: ch)
+    Ready(pulse: b.pulse)
+
+  // The start report: the worker sends it as
+  // the body starts, with the lease token, once the first heartbeat's
+  // answer has arrived. The server records, on its own clock, how long
+  // after the job's commit it came, so the cross-host bar is read with no
+  // two hosts' clocks compared. A line in the server's log; nothing in
+  // the jobs' log.
+  fn startReport(mut self, id: int, hash: str, now_ms: int) -> Pulse:
+    p = beatRun(self.st, id, hash)
+    if p != .ok: return p
+    j = self.st.job(id) ?: return Pulse.lost
+    since = now_ms.sub(j.created_ms, saturate)
+    now self.say(
+      f'start report: job ${id} (${j.kind}, attempt ${j.attempt}) started ${since} ms after its commit'
+    )
+    p
+
+  // A heartbeat: nothing logged; the beat is kept in memory.
+  fn heartbeat(mut self, id: int, hash: str, mono_ms: int) -> Pulse:
+    p = beatRun(self.st, id, hash)
+    if p == .ok:
+      mut s = self.st
+      now self.st = emptyState()
+      now s.heard(id, mono_ms)
+      now self.st = s
+    p
+
+  // A run's outcome.
+  fn endRun(
+    mut self
+    id: int
+    hash: str
+    outcome: Outcome
+    now_ms: int
+    mono_ms: int
+    jitter_permille: int in -100..100
+  ) -> Ready | Submitted | Busy:
+    f = finishRun(self.st, id, hash, outcome, now_ms, jitter_permille)
+    if f.changes.length() == 0: return Ready(pulse: f.pulse)
+    sub <= now self.commit(f.changes, mono_ms, deferred: endDeferred(self.st, id))
+    if sub is Busy: return sub
+    await now self.noticeDiscards(discardedIn(f.changes), now_ms, mono_ms)
+    await now self.serveWaiters(now_ms, mono_ms)
+    if ch := sub: return Submitted(pulse: f.pulse, synced: ch)
+    Ready(pulse: f.pulse)
+
+  // A reply once every change committed before it is synced, or null
+  // when the log is not open; Busy when the writer's queue is full. The
+  // admin read routes take it in the same call as their read
+  // (jobsSynced, triggersSynced), so every change the read saw was handed
+  // to the writer before it, and its sync covers them.
+  fn syncBarrier(self) -> Channel<Synced | IoError> | Busy | null:
+    w = self.writer ?: return null
+    got <= w.barrier()
+    if got is Full: return Busy()
+    if got is Stopped: return Busy(why: "the log writer has stopped")
+    got
+
+  // ---- enqueues ---------------------------------------------------------
+
+  // One enqueue by `caller` (a token's name, or "forge"), under the flood
+  // limit.
+  fn enqueueOne(
+    mut self
+    caller: str
+    owner: str
+    req: EnqueueRequest
+    kind: Kind
+    now_ms: int
+    mono_ms: int
+  ) -> EnqueuedAt | Busy | FloodAnswer:
+    c = self.cfg ?: return Busy(why: "the server has not opened its log")
+    mut counted = self.floods
+    now self.floods = noFloods()
+    fl = floodCheck(mut counted, caller, c.enqueues_per_minute, now_ms)
+    now self.floods = counted
+    if not fl.ok:
+      if fl.tell:
+        sent <= now self.tellFlood(caller, owner, now_ms, mono_ms)
+        if sent:
+          mut marked = self.floods
+          now self.floods = noFloods()
+          floodTold(mut marked, caller, now_ms)
+          now self.floods = marked
+      return fl
+    e = enqueueJob(self.st, req, kind, now_ms)
+    sub <= now self.commit(e.changes, mono_ms)
+    if sub is Busy: return sub
+    await now self.serveWaiters(now_ms, mono_ms)
+    EnqueuedAt(id: e.id, deduped: e.deduped, synced: sub)
+
+  // An admin's ping (`lsc-jobs ping`): one ping job into host/<host>.
+  fn pingHost(mut self, host: str, now_ms: int, mono_ms: int) -> EnqueuedAt | Busy:
+    req = EnqueueRequest(kind: ping_kind, queue: "host/" + host)
+    e = enqueueJob(self.st, req, pingKind(), now_ms)
+    sub <= now self.commit(e.changes, mono_ms)
+    if sub is Busy: return sub
+    await now self.serveWaiters(now_ms, mono_ms)
+    EnqueuedAt(id: e.id, deduped: e.deduped, synced: sub)
+
+  // The triggers a forge hint wakes, each follower whose switch is on.
+  // RunOnStart calls it with every follower. Gives the
+  // syncs to wait for (none when every trigger was deduped onto a waiting
+  // job), or the first refusal.
+  fn triggerFollowers(
+    mut self
+    followers: List<Follower>
+    now_ms: int
+    mono_ms: int
+  ) -> List<Channel<Synced | IoError>> | Busy | FloodAnswer:
+    c = self.cfg ?: return Busy(why: "the server has not opened its log")
+    mut syncs: List<Channel<Synced | IoError>> = []
+    for f in followers:
+      if not triggersOn(self.st, f.unit):
+        now self.say(f'trigger ${f.unit} on ${f.host}: switched off, not enqueued')
+        continue
+      got <= now self.enqueueOne(
+        "forge"
+        c.package_owner
+        triggerRequest(f)
+        followerKind(f)
+        now_ms
+        mono_ms
+      )
+      if got is EnqueuedAt:
+        if ch := got.synced: now syncs.push(ch)
+        word = if got.deduped: "deduped onto" else: "enqueued as"
+        now self.say(f'trigger ${f.unit} on ${f.host}: ${word} job ${got.id}')
+      else:
+        return got
+    syncs
+
+  // ---- the due-time timer -----------------------------------------------
+
+  // Rescues runs that went quiet or past their deadline, prunes, sends
+  // discard notices whose hour has come, serves waiters, and gives how
+  // long the timer may sleep (null: until something changes).
+  fn onTimer(mut self, now_ms: int, mono_ms: int) -> int | null:
+    await now self.compactionDone(mono_ms)
+    rescued = rescueRuns(self.st, now_ms, mono_ms)
+    if rescued.length() > 0:
+      sub <= now self.commit(rescued, mono_ms)
+      if sub is Busy:
+        now self.say("tick: the log writer is busy; rescues wait for the next tick")
+        return 1000
+      now self.say(f'tick: ${rescued.length()} runs rescued')
+      await now self.noticeDiscards(discardedIn(rescued), now_ms, mono_ms)
+    since = now_ms.sub(self.pruned_ms, saturate)
+    if since >= 60_000 or since < 0:
+      by_walk = self.cfg?.prune_by_walk ?: false
+      pruned = if by_walk: pruneJobsByWalk(self.st, now_ms) else: pruneJobs(self.st, now_ms)
+      if pruned.length() > 0:
+        sub <= now self.commit(pruned, mono_ms)
+        if sub is Busy: return 1000
+      let n = 0
+      for c in pruned:
+        if c is Pruned: now n = n.add(c.ids.length(), saturate)
+      now self.prune_count = n
+      now self.pruned_ms = now_ms
+    await now self.flushNotices(now_ms, mono_ms)
+    await now self.serveWaiters(now_ms, mono_ms)
+    wait = nextWakeInMs(self.st, now_ms, mono_ms)
+    if self.notice_pending.length() > 0: return (wait ?: 60_000).min(60_000)
+    wait
+
+  // How many jobs the last tick pruned, or -1 when it did not prune; the
+  // next call gives -1 until a tick prunes again.
+  fn takePruned(mut self) -> int:
+    n = self.prune_count
+    now self.prune_count = -1
+    n
+
+  // The health file's reading (serve.lsc's health writer).
+  fn health(self, now_ms: int, mono_ms: int) -> Health:
+    healthOf(self.st, now_ms, mono_ms)
+
+  // ---- notices ----------------------------------------------------------
+
+  // Each discarded job's owner hears, at most once an hour per owner and
+  // follower (or kind), with the count. A notice job that is
+  // itself discarded is logged, not noticed again.
+  fn noticeDiscards(mut self, ids: List<int>, now_ms: int, mono_ms: int):
+    c = self.cfg ?: return
+    mut pending = self.notice_pending
+    mut pending_ids = self.notice_ids
+    now self.notice_pending = Map<str, int>()
+    now self.notice_ids = Map<str, List<int>>()
+    for id in ids:
+      j = self.st.job(id) ?: continue
+      if j.kind == ping_kind:
+        now self.say(f'ping job ${id} discarded: ${j.errors.join("; ")}')
+        continue
+      if j.kind == discard_notice_kind or j.kind == flood_notice_kind:
+        now self.say(f'notice job ${id} (${j.kind}) discarded: ${j.errors.join("; ")}')
+        continue
+      let owner = c.package_owner
+      let what = j.kind
+      if j.kind == unit_kind:
+        a = json.decode<UnitArgs>(j.args)
+        if a is UnitArgs:
+          now what = a.unit
+          for f in c.followers:
+            if f.unit == a.unit: now owner = f.owner
+      key = owner + "|" + what
+      now pending[key] = (pending.get(key) ?: 0).add(1, saturate)
+      mut ids_now = pending_ids.get(key) ?: []
+      now ids_now.push(id)
+      now pending_ids[key] = ids_now
+    now self.notice_pending = pending
+    now self.notice_ids = pending_ids
+    await now self.flushNotices(now_ms, mono_ms)
+
+  fn flushNotices(mut self, now_ms: int, mono_ms: int):
+    c = self.cfg ?: return
+    mut left = Map<str, int>()
+    mut told = self.notice_told_ms
+    mut ids_by = self.notice_ids
+    now self.notice_told_ms = Map<str, int>()
+    now self.notice_ids = Map<str, List<int>>()
+    for key, n in self.notice_pending.entries():
+      last = told.get(key)
+      if last is int and now_ms.sub(last, saturate) < 3_600_000:
+        now left[key] = n
+        continue
+      (owner, what) = key.cut("|") ?: (c.package_owner, key)
+      ids = ids_by.get(key) ?: []
+      mut lines_each: List<str> = []
+      for i in ids:
+        now lines_each.push(self.discardLine(i))
+      each = lines_each.join("\n")
+      plural = if n == 1: "" else: "s"
+      subject = f'jobs: ${n} ${what} job${plural} discarded'
+      body = (
+        f'The jobs server discarded ${n} ${what} job${plural} out of attempts:\n${each}\n'
+        + "Read them with `sudo -u lsc-jobs /usr/local/lib/jobs/lsc-jobs ls --state discarded` on the jobs server's host as root (an admin runs `sudo -i` first; a user admitted by the sudoers rule runs only the trigger switch), and run one again with `sudo -u lsc-jobs /usr/local/lib/jobs/lsc-jobs retry <id>` there, as root too."
+        + " At most one such mail an hour per owner and follower."
+      )
+      req = noticeRequest(discard_notice_kind, c.notices_queue, owner, subject, body)
+      e = enqueueJob(self.st, req, noticeKind(discard_notice_kind), now_ms)
+      sub <= now self.commit(e.changes, mono_ms)
+      if sub is Busy:
+        now left[key] = n
+        continue
+      now told[key] = now_ms
+      now ids_by[key] = []
+      now self.say(f'discard notice for ${n} ${what} jobs to ${owner}: job ${e.id}')
+    now self.notice_told_ms = told
+    now self.notice_ids = ids_by
+    now self.notice_pending = left
+
+  // One discarded job, as its notice lists it: its id, kind, follower and
+  // last error.
+  fn discardLine(self, id: int) -> str:
+    j = self.st.job(id) ?: return f'- job ${id}: pruned before its notice'
+    let follower = "-"
+    if j.kind == unit_kind:
+      a = json.decode<UnitArgs>(j.args)
+      if a is UnitArgs: now follower = a.unit
+    last = j.errors.last() ?: "none"
+    f'- job ${id}: kind ${j.kind}, follower ${follower}, attempt ${j.attempt}/${j.max_attempts}, last error: ${last}'
+
+  // Enqueues the flood notice for `caller`'s owner: true once the log
+  // took it; false when it couldn't (the writer busy), and then the next
+  // refusal tries again.
+  fn tellFlood(mut self, caller: str, owner: str, now_ms: int, mono_ms: int) -> bool:
+    c = self.cfg ?: return false
+    subject = f'jobs: enqueues from ${caller} refused for a flood'
+    body = (
+      f'The jobs server refused enqueues from ${caller}: more than ${c.enqueues_per_minute} in a minute'
+      + " (a flood would fill its log and disk). Its EnqueueError says so; at most one such mail an hour."
+    )
+    req = noticeRequest(flood_notice_kind, c.notices_queue, owner, subject, body)
+    e = enqueueJob(self.st, req, noticeKind(flood_notice_kind), now_ms)
+    sub <= now self.commit(e.changes, mono_ms)
+    if sub is Busy:
+      now self.say(f'flood: ${caller} refused; its notice waits: ${sub.why}')
+      return false
+    now self.say(f'flood: ${caller} refused; notice job ${e.id} to ${owner}')
+    true
+
+  // ---- admin ------------------------------------------------------------
+
+  fn jobsMatching(self, state: str, kind: str, queue: str, most: int) -> List<Job>:
+    mut out: List<Job> = []
+    for j in self.st.jobs.values():
+      if state != "" and j.state.text() != state: continue
+      if kind != "" and j.kind != kind: continue
+      if queue != "" and j.queue != queue: continue
+      now out.push(j)
+    newest = out.sortedWith((a, b) => b.id.compare(a.id))
+    newest.slice(0, most.min(newest.length())) ?: newest
+
+  fn cancelById(
+    mut self
+    id: int
+    now_ms: int
+    mono_ms: int
+  ) -> (Cancelled, Channel<Synced | IoError> | Busy | null):
+    c = cancelJob(self.st, id, now_ms)
+    sub <= now self.commit(c.changes, mono_ms)
+    (c, sub)
+
+  fn retryById(
+    mut self
+    id: int
+    now_ms: int
+    mono_ms: int
+  ) -> (Cancelled, Channel<Synced | IoError> | Busy | null):
+    c = retryJob(self.st, id, now_ms)
+    sub <= now self.commit(c.changes, mono_ms)
+    if c.changes.length() > 0 and not (sub is Busy): await now self.serveWaiters(now_ms, mono_ms)
+    (c, sub)
+
+  fn switchTo(
+    mut self
+    name: str
+    on: bool
+    now_ms: int
+    mono_ms: int
+  ) -> (bool, Channel<Synced | IoError> | Busy | null):
+    cs = switchTriggers(self.st, name, on, now_ms)
+    sub <= now self.commit(cs, mono_ms)
+    (cs.length() > 0, sub)
+
+  // Each follower and whether its trigger is on, and the "*" switch.
+  fn triggerStates(self) -> (bool, List<TriggerState>):
+    c = self.cfg ?: return (true, [])
+    mut out: List<TriggerState> = []
+    for f in c.followers:
+      now out.push(TriggerState(unit: f.unit, host: f.host, on: triggersOn(self.st, f.unit)))
+    (triggersOn(self.st, "*"), out)
+
+  // The units on `host` whose triggers are on, for its worker file.
+  fn unitsOn(self, host: str) -> List<str>:
+    c = self.cfg ?: return []
+    mut out: List<str> = []
+    for f in c.followers:
+      if f.host == host and triggersOn(self.st, f.unit): now out.push(f.unit)
+    out
+
+  // The log broke (a write, a sync or a compaction failed, or a commit's
+  // reply never came): break the writer with `e` (LogWriter.breakLog), so
+  // its run returns `e` even where the writer itself saw no failure, `serve` returns it and the unit's
+  // Restart=always starts a new server, whose replay reads the log (memory may be ahead
+  // of disk; nothing unsynced was answered). Every call until then answers
+  // 503.
+  fn failLog(mut self, e: IoError):
+    if w := self.writer: await w.breakLog(e)
+    now self.writer = null
+    if to := self.build_to:
+      let closing = to
+      now closing.close()
+    now self.build_to = null
+    now self.build = noSnapshotBuild()
+
+  // A compaction: a snapshot of the live state (store.lsc). One at a
+  // time: the writer says compact_due on each reply while the log is past
+  // its limit, so while one sent is not yet answered, this sends none.
+  // With a snapshot task (build_kick) and ServeConfig.snapshot_chunk above
+  // 0, the writer gets the compaction now and its snapshot once
+  // snapshotStep has built it, a chunk per call, so the core answers other
+  // calls between chunks; the changes committed meanwhile are the
+  // compaction's tail. Otherwise the snapshot is built here in one go.
+  fn compactLog(mut self, log_bytes: int, mono_ms: int) -> Channel<Synced | IoError> | Busy | null:
+    await now self.compactionDone(mono_ms)
+    if self.compaction != null: return null
+    w = self.writer ?: return null
+    chunk = self.cfg?.snapshot_chunk ?: 0
+    if (kick := self.build_kick) and chunk > 0:
+      later <= w.compactLater()
+      if later is Full: return Busy()
+      if later is Stopped: return Busy(why: "the log writer has stopped")
+      now self.build = startSnapshot(self.st)
+      now self.build_to = later.snapshot
+      now self.build_steps = 0
+      now self.compaction = later.reply
+      now self.compact_sent_mono = mono_ms
+      now self.compact_from_bytes = log_bytes
+      now self.say(
+        f'compaction: sent at ${log_bytes} bytes; building its snapshot of ${self.build.ids.length()} jobs, ${chunk} a call'
+      )
+      _ <= kick.trySend(true)
+      return later.reply
+    snap = self.st.snapshot()
+    sub <= w.compact(snap)
+    if sub is Full: return Busy()
+    if sub is Stopped: return Busy(why: "the log writer has stopped")
+    now self.compaction = sub
+    now self.compact_sent_mono = mono_ms
+    now self.compact_from_bytes = log_bytes
+    now self.say(f'compaction: sent at ${log_bytes} bytes, ${snap.length()} records')
+    sub
+
+  // Builds the next chunk of the compaction's snapshot (compactLog), and
+  // once it is whole, hands it to the writer. True while more is left.
+  fn snapshotStep(mut self) -> bool:
+    to = self.build_to ?: return false
+    chunk = self.cfg?.snapshot_chunk ?: 0
+    mut b = self.build
+    now self.build = noSnapshotBuild()
+    now b.step(self.st, chunk.max(1))
+    now self.build_steps = self.build_steps.add(1, saturate)
+    if not b.done():
+      now self.build = b
+      return true
+    snap = now b.take()
+    now self.build_to = null
+    n = snap.length()
+    sent <= to.trySend(snap)
+    if sent is ChannelClosed:
+      now self.say("compaction: the writer took no snapshot; the compaction fails")
+      return false
+    if not sent:
+      now self.say("compaction: the writer took no snapshot; the compaction fails")
+      let closing = to
+      now closing.close()
+      return false
+    now self.say(f'compaction: snapshot built in ${self.build_steps} calls, ${n} records')
+    false
+
+  // A snapshot is being built (snapshotStep).
+  fn building(self) -> bool:
+    self.build_to != null
+
+  // Takes the compaction's answer, if it has come, and logs how long it
+  // took and the log's size before and after (a bench's stall).
+  // The timer calls it each tick, compactLog before it sends another.
+  fn compactionDone(mut self, mono_ms: int):
+    ch = self.compaction ?: return
+    done <= ch.tryReceive()
+    if done is null: return
+    now self.compaction = null
+    took = mono_ms.sub(self.compact_sent_mono, saturate)
+    if done is Synced:
+      now self.say(
+        f'compaction: done in at most ${took} ms, ${self.compact_from_bytes} bytes to ${done.log_bytes}'
+      )
+    elif done is IoError:
+      now self.say(f'compaction: failed after ${took} ms: ${done.message}')
+    else:
+      now self.say("compaction: the writer closed its answer")
+
+  fn sizes(self) -> (int, int, int):
+    (self.st.waiting.length(), self.st.running.length(), self.waiters.length())
+
+// Whether job `id`'s end may be answered once written, before its sync: a
+// run that started and is not the job's last allowed attempt. A lost
+// last-attempt end would be rescued into a false discard and its notice,
+// so it waits for its sync.
+pub fn endDeferred(st: State, id: int) -> bool:
+  j = st.job(id) ?: return false
+  l = j.lease ?: return false
+  l.started and j.attempt < j.max_attempts
+
+pub fn newCore() -> CoreState:
+  CoreState(
+    st: emptyState()
+    floods: noFloods()
+    notice_told_ms: Map<str, int>()
+    notice_pending: Map<str, int>()
+    notice_ids: Map<str, List<int>>()
+  )
+
+// The service over CoreState: one call at a time.
+pub service JobsCore:
+  let mut core: CoreState = newCore()
+
+  fn setUp(c: ServeConfig, s: State, w: LogWriter):
+    now core = CoreState(...newCore(), st: s, cfg: c, writer: w)
+
+  fn takeLines() -> List<str>:
+    got = now core.takeLines()
+    got
+
+  fn leaseOrWait(
+    worker: str
+    queues: List<str>
+    kinds: List<str>
+    tokens: List<Secret<str>>
+    hashes: List<str>
+    now_ms: int
+    mono_ms: int
+    reply: Channel<Grant>
+  ) -> Grant | Waiting | Busy:
+    got <= now core.leaseOrWait(worker, queues, kinds, tokens, hashes, now_ms, mono_ms, reply)
+    got
+
+  fn leaveLine(id: int) -> bool:
+    got = now core.leaveLine(id)
+    got
+
+  fn firstBeat(id: int, hash: str, now_ms: int, mono_ms: int) -> Ready | Submitted | Busy:
+    got <= now core.firstBeat(id, hash, now_ms, mono_ms)
+    got
+
+  fn heartbeat(id: int, hash: str, mono_ms: int) -> Pulse:
+    got = now core.heartbeat(id, hash, mono_ms)
+    got
+
+  fn startReport(id: int, hash: str, now_ms: int) -> Pulse:
+    got = now core.startReport(id, hash, now_ms)
+    got
+
+  fn endRun(
+    id: int
+    hash: str
+    outcome: Outcome
+    now_ms: int
+    mono_ms: int
+    jitter_permille: int in -100..100
+  ) -> Ready | Submitted | Busy:
+    got <= now core.endRun(id, hash, outcome, now_ms, mono_ms, jitter_permille)
+    got
+
+  fn enqueueOne(
+    caller: str
+    owner: str
+    req: EnqueueRequest
+    kind: Kind
+    now_ms: int
+    mono_ms: int
+  ) -> EnqueuedAt | Busy | FloodAnswer:
+    got <= now core.enqueueOne(caller, owner, req, kind, now_ms, mono_ms)
+    got
+
+  fn triggerFollowers(
+    followers: List<Follower>
+    now_ms: int
+    mono_ms: int
+  ) -> List<Channel<Synced | IoError>> | Busy | FloodAnswer:
+    got <= now core.triggerFollowers(followers, now_ms, mono_ms)
+    got
+
+  fn onTimer(now_ms: int, mono_ms: int) -> int | null:
+    got <= now core.onTimer(now_ms, mono_ms)
+    got
+
+  fn health(now_ms: int, mono_ms: int) -> Health:
+    got = core.health(now_ms, mono_ms)
+    got
+
+  fn pingHost(host: str, now_ms: int, mono_ms: int) -> EnqueuedAt | Busy:
+    got <= now core.pingHost(host, now_ms, mono_ms)
+    got
+
+  fn syncBarrier() -> Channel<Synced | IoError> | Busy | null:
+    got <= core.syncBarrier()
+    got
+
+  // `GET /v1/jobs`'s read and its barrier in one call: no deferred commit
+  // can land between them, so the barrier's sync covers every lease and
+  // outcome the read shows. Answer only once the barrier says Synced.
+  fn jobsSynced(
+    state: str
+    kind: str
+    queue: str
+    most: int
+  ) -> (List<Job>, Channel<Synced | IoError> | Busy | null):
+    js = core.jobsMatching(state, kind, queue, most)
+    bar <= core.syncBarrier()
+    (js, bar)
+
+  // `GET /v1/triggers`'s read and its barrier in one call, as jobsSynced.
+  fn triggersSynced() -> ((bool, List<TriggerState>), Channel<Synced | IoError> | Busy | null):
+    states = core.triggerStates()
+    bar <= core.syncBarrier()
+    (states, bar)
+
+  fn jobsMatching(state: str, kind: str, queue: str, most: int) -> List<Job>:
+    core.jobsMatching(state, kind, queue, most)
+
+  fn cancelById(
+    id: int
+    now_ms: int
+    mono_ms: int
+  ) -> (Cancelled, Channel<Synced | IoError> | Busy | null):
+    got <= now core.cancelById(id, now_ms, mono_ms)
+    got
+
+  fn retryById(
+    id: int
+    now_ms: int
+    mono_ms: int
+  ) -> (Cancelled, Channel<Synced | IoError> | Busy | null):
+    got <= now core.retryById(id, now_ms, mono_ms)
+    got
+
+  fn switchTo(
+    name: str
+    on: bool
+    now_ms: int
+    mono_ms: int
+  ) -> (bool, Channel<Synced | IoError> | Busy | null):
+    got <= now core.switchTo(name, on, now_ms, mono_ms)
+    got
+
+  fn triggerStates() -> (bool, List<TriggerState>):
+    core.triggerStates()
+
+  fn unitsOn(host: str) -> List<str>:
+    core.unitsOn(host)
+
+  fn compactLog(log_bytes: int, mono_ms: int) -> Channel<Synced | IoError> | Busy | null:
+    got <= now core.compactLog(log_bytes, mono_ms)
+    got
+
+  // The channel that wakes serve.lsc's snapshotLoop, which calls
+  // snapshotStep until the snapshot is built.
+  fn useSnapshotKick(kick: Channel<bool>):
+    now core.build_kick = kick
+
+  fn snapshotStep() -> bool:
+    got <= now core.snapshotStep()
+    got
+
+  fn building() -> bool:
+    core.building()
+
+  fn sizes() -> (int, int, int):
+    core.sizes()
+
+  fn takePruned() -> int:
+    got = now core.takePruned()
+    got
+
+  fn failLog(e: IoError):
+    await now core.failLog(e)

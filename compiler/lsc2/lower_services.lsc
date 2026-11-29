@@ -1,0 +1,491 @@
+// Services on lsc2's typed path (N9), through
+// runtime/services.lsc's `lsc.service_new` and `lsc.service_call`
+// where the scheduler runs and units.lsc links them.
+//
+// A service's state is a buffer whose data holds its fields in order, laid
+// out as a struct's. Each service gives the program functions of its own
+// (`withServices`):
+// 1. Its constructor `S()`, whose body is the `service` node: a new state,
+//    each field's value stored in it in order, then `lsc.service_new`,
+//    which spawns the runner task and gives the handle.
+// 2. Each method `S.m`, which takes the state's data address as a hidden
+//    last parameter, after a result's address. Each field's slot follows
+//    it: a scalar field's slot holds its value, read at the entry and
+//    stored back before each return, and an aggregate field's slot holds
+//    its address in the state, so a change reaches the state at once.
+//    Either way a method's `now` of a field lasts to the next request.
+// A call `s.m(args)` is a request in the caller's frame, which the runner
+// answers through a made function, `invoke(request)`, while the caller
+// waits. A handle is counted as a task's is (lower_tasks.lsc,
+// `isHandle`). Its last release closes the queue, so the runner ends and
+// releases the state, whose `service.drops` releases what its fields hold.
+//
+// units.lsc links the services unit into each scheduled program that has
+// a service. Its runner answers one request at a time, so a method that
+// waits lets no second request run on the same state. Where no scheduler
+// runs, no runner can run either, and no other task can send a request.
+// There the handle is the state's data address, and a request is a call
+// of the method in the caller: the same effects, in the same order, as
+// one request at a time on the runner.
+
+import codegen
+
+// What the functions of a service know of its state: the `service` node,
+// each field's node, declared type and offset in the state's data, and the
+// data's size; and whether the function is the constructor, which makes
+// the state, or a method, which takes its address.
+struct ServiceState:
+  node: int
+  fields: List<int>
+  types: List<int>
+  offsets: List<int>
+  bytes: int
+  constructor: bool
+
+// `program`'s functions with each service's after its own: the
+// constructor, named as the service, whose body and node are the
+// `service` node, then each method, named `S.m`. instances.lsc makes the
+// program that holds them.
+fn withServices(program: Program) -> List<Func>:
+  if program.services.length() == 0: return program.funcs
+  mut funcs = program.funcs
+  for sid in program.services:
+    s = program.nodes.get(sid) ?: continue
+    now funcs.push(
+      Func(
+        name: s.text
+        line: s.line
+        col: s.col
+        log: false
+        params: []
+        ret: s.text
+        ret_node: -1
+        body: sid
+        node: sid
+      )
+    )
+    for kid in s.kids:
+      if (program.nodes.get(kid) ?: noNode()).kind == "fn":
+        now funcs.push(funcOf(program.nodes, program.more, kid))
+  funcs
+
+// Each service's node and each of its kids' (its constructor, methods and
+// fields), by node, to the service's node: the first service that holds
+// it, in `program.services`' order. Bind reads it once per function
+// (`serviceStateOf`, bind_batch.lsc's `ordinaryFunction`) where each read
+// walked every service, copying its node: about 0.6 s of CPU of T2C's
+// bind, most of it 8 threads contending on those nodes' counts.
+fn servicesByNode(program: Program) -> Map<int, int>:
+  mut out = Map<int, int>()
+  for sid in program.services:
+    if not out.has(sid): now out[sid] = sid
+    s = program.nodes.get(sid) ?: continue
+    for kid in s.kids:
+      if not out.has(kid): now out[kid] = sid
+  out
+
+// The state of the service that `func` belongs to, or null for a function
+// of no service; `services` is `servicesByNode(program)`. A field's type is
+// its annotation's, or else its value's, as the checker declares it
+// (typer.lsc, `serviceFields`).
+fn serviceStateOf(
+  mut env: Env
+  program: Program
+  typed: Typed
+  func: Func
+  services: Map<int, int>
+) -> ServiceState | null | codegen.CodegenError:
+  sid = services.get(func.node) ?: return null
+  s = program.nodes.get(sid) ?: return null
+  constructor = func.node == sid
+  mut fields: List<int> = []
+  mut types: List<int> = []
+  for kid in s.kids:
+    field = program.nodes.get(kid) ?: continue
+    if field.kind != "service-field": continue
+    now fields.push(kid)
+    let ty = typed.types.get(field.kids.get(1) ?: -1) ?: tyNever()
+    annotation = field.kids.get(0) ?: -1
+    if annotation >= 0:
+      resolved = resolveType(typed.types, mut env, annotation)
+      if resolved is Declared: now ty = resolved.ty
+    now types.push(ty)
+  laid = fieldsLayout(mut env, types)
+  if laid is LayoutError: return codegen.CodegenError(message: laid.message)
+  ServiceState(
+    node: sid
+    fields: fields
+    types: types
+    offsets: laid.offsets
+    bytes: laid.whole.size
+    constructor: constructor
+  )
+
+// The constructor's frame (bind.lsc): the state's data address in slot 0,
+// then a slot for each field, which a later field's value may read, as the
+// checker lets it (typer.lsc, `serviceFields`).
+fn bindServiceNew(
+  mut b: Binder
+  mut env: Env
+  owner: ServiceState
+) -> null | codegen.CodegenError | Diagnostic:
+  now b.count = 1
+  let i = 0
+  for fid in owner.fields:
+    field = b.nodeAt(fid)
+    bindNode(mut b, mut env, field.kids.get(1) ?: -1)!
+    now b.declare(fid, field.text, owner.types.get(i) ?: tyNever())
+    now i = i.add(1, saturate)
+  null
+
+// A method's frame (bind.lsc), after its parameters: the state's data
+// address, then a slot for each field. The fields are in scope before the
+// parameters, as the checker declares them (typer.lsc, `function`).
+fn bindServiceFields(mut b: Binder, owner: ServiceState):
+  now b.count = b.count.add(1, saturate)
+  mut scope: List<InScope> = []
+  let i = 0
+  for fid in owner.fields:
+    ty = owner.types.get(i) ?: tyNever()
+    now scope.push(InScope(name: b.nodeAt(fid).text, slot: b.count, ty: ty))
+    now b.count = b.count.add(1, saturate)
+    now i = i.add(1, saturate)
+  for bound in b.scope:
+    now scope.push(bound)
+  now b.scope = scope
+
+// The slot of the state's data address in function `index`, whose other
+// parameters take `count` slots, where it is a service's method; else -1.
+fn stateParam(facts: TypeFacts, index: int, count: int) -> int:
+  owner = facts.services.get(index) ?: return -1
+  if owner.constructor: -1 else: count
+
+// At the entry of method `index`, whose state's data address is in slot
+// `state`: each field's slot, after it, holds the field's value, or its
+// address in the state for an aggregate.
+fn openFields(mut l: Lowering, facts: TypeFacts, index: int, state: int):
+  owner = facts.services.get(index) ?: return
+  let i = 0
+  for ty in owner.types:
+    mark = l.values
+    slot = state.add(i.add(1, saturate), saturate)
+    field = loadFrom(mut l, facts, state, owner.offsets.get(i) ?: 0, ty)
+    now l.add(codegen.Copy(dst: slot, src: field))
+    now l.release(mark)
+    now i = i.add(1, saturate)
+
+// `ops`, the ops of method `index`, whose `Enter` is at `enter`, with each
+// scalar field stored back to the state from its slot before each
+// `Return`, as `writeBack` writes back a map taken `mut`.
+fn closeFields(
+  ops: List<codegen.Op>
+  enter: int
+  facts: TypeFacts
+  index: int
+  state: int
+) -> List<codegen.Op>:
+  owner = facts.services.get(index) ?: return ops
+  mut stores: List<codegen.Op> = []
+  let i = 0
+  for ty in owner.types:
+    size = sizeOf(facts, ty)
+    if not isAggregate(facts, ty) and size > 0:
+      now stores.push(
+        codegen.Store(
+          addr: state
+          offset: owner.offsets.get(i) ?: 0
+          value: state.add(i.add(1, saturate), saturate)
+          width: size
+        )
+      )
+    now i = i.add(1, saturate)
+  if stores.length() == 0: return ops
+  mut out: List<codegen.Op> = []
+  let at = 0
+  for op in ops:
+    if at > enter and op is codegen.Return:
+      for store in stores:
+        now out.push(store)
+    now out.push(op)
+    now at = at.add(1, saturate)
+  out
+
+// The constructor's body, the `service` node: a new state, each field's
+// value stored in it in order, then the handle that `lsc.service_new`
+// gives, or, where no scheduler runs, the state itself. The state
+// is the program's own allocation; its length is 1, as
+// `lsc.set_len` makes it there. Where a field holds a reference,
+// the state's `service.drops` releases it as the runner's release
+// of the state frees it (runtime/services.lsc, `runnerDrop`),
+// which follows the handle's last release.
+fn lowerServiceNew(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+) -> codegen.Operand | codegen.CodegenError:
+  owner = facts.services.get(l.func) ?: return codegen.missing("a service's state")
+  mark = l.values
+  state = now l.value()
+  alloc = l.helpers.add(allocHelper(), saturate)
+  now l.add(codegen.Call(dst: state, callee: alloc, args: [lit(owner.bytes)]))
+  setStateDrops(mut l, facts, state, owner)
+  data = 0
+  now l.add(codegen.Arith(dst: data, op: "+", a: state, b: lit(headerBytes())))
+  let i = 0
+  for fid in owner.fields:
+    before = l.values
+    ty = owner.types.get(i) ?: tyNever()
+    offset = owner.offsets.get(i) ?: 0
+    value_id = (l.nodes.get(fid) ?: noNode()).kids.get(1) ?: -1
+    value = lowerNode(mut l, f, value_id)!
+    from = typeOfNode(facts, l.nodes, value_id) ?: ty
+    storeInto(mut l, facts, data, offset, ty, value, from)!
+    // An error member boxed as its family (lower_families.lsc).
+    keepConverted(mut l, facts, isFresh(l, value_id), data, offset, ty, value, from)
+    now l.add(codegen.Copy(dst: l.slotOf(fid), src: loadFrom(mut l, facts, data, offset, ty)))
+    now l.release(before)
+    now i = i.add(1, saturate)
+  now l.add(codegen.Store(addr: state, offset: 32, value: lit(1), width: 8))
+  // Where no scheduler runs, the handle is the state, whose count the
+  // handle's places keep (lower_tasks.lsc, `isHandle`), and a call passes
+  // its data address (`lowerServiceCall`).
+  new = l.exports.get("lsc.service_new") ?: return settle(mut l, mark, state)
+  handle = now l.value()
+  now l.add(codegen.Call(dst: handle, callee: new, args: [state]))
+  settle(mut l, mark, handle)
+
+// Gives service `owner`'s new state `state` its `service.drops`, where a
+// field holds a reference, at the header word that `setDrops` gives a
+// list's buffer its `drops.T` in (lower_lists.lsc).
+fn setStateDrops(mut l: Lowering, facts: TypeFacts, state: codegen.Operand, owner: ServiceState):
+  if not l.frees: return
+  let holds = false
+  for ty in owner.types:
+    if holdsBuffer(facts, ty): now holds = true
+  if not holds: return
+  mark = l.values
+  drops = now l.value()
+  now l.add(codegen.FuncAddr(dst: drops, callee: madeFunction(mut l, "service.drops", l.func)))
+  now l.add(codegen.Store(addr: state, offset: 16, value: drops, width: 8))
+  now l.release(mark)
+
+// The ops of made function `index`: `service.drops(buffer)` for the
+// service whose constructor is function `constructor`, where each field
+// in state `buffer` releases what it holds. heap.lsc's `release` calls it
+// as the state's last reference goes, before it frees the block, as it
+// calls a closure environment's `closure.drops` (lower_closures.lsc).
+fn lowerServiceDrops(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  constructor: int
+) -> null | codegen.CodegenError:
+  owner = facts.services.get(constructor) ?: return codegen.missing("a service's state")
+  params = 1
+  startMade(mut l, index, params)
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  now l.dropping = 0
+  let i = 0
+  for ty in owner.types:
+    mark = l.values
+    offset = headerBytes().add(owner.offsets.get(i) ?: 0, saturate)
+    releaseRefs(mut l, facts, offsetOf(mut l, 0, offset), ty)
+    now l.release(mark)
+    now i = i.add(1, saturate)
+  now l.add(codegen.Return(value: lit(0)))
+  now l.dropping = -1
+  finishMade(mut l, index, params, enter)
+
+// Whether node `id` is a call of a service's method: a request. So is a
+// `?.` call, `s?.m(x)` of an `S | null`, by its receiver's type without
+// null (`methodReceiverType`): where `s` is not null, `lowerOptionalCall`
+// (lower_typed.lsc) lowers its own method node, whose id is the `?.`
+// call's, so `lowerTyped`'s test, which reads the node by id, finds the `?.`
+// call here. Before, only a method node matched, so that method node was
+// lowered as a plain call of the service's method, with no request and no
+// state, and the program crashed (SIGSEGV) at its first such call
+// (our probes, Nov 13 2026; frees-new-results.lsc). `lowerTyped`
+// still lowers a `?.` call itself through `lowerOptionalCall` and its test
+// for null: it asks here only for a method node.
+fn isServiceCall(facts: TypeFacts, nodes: List<Node>, id: int) -> bool:
+  node = nodes.get(id) ?: return false
+  if node.kind != "method" and node.kind != "optional-method-call": return false
+  kindOf(facts, methodReceiverType(facts, node) ?: tyNever()) == "service"
+
+// Whether node `id` is a `<=` or `.await` of a service method's call, whose
+// value is the call's result, which holds its own references.
+fn waitsOnService(l: Lowering, facts: TypeFacts | null, id: int) -> bool:
+  if facts is null: return false
+  node = l.nodes.get(id) ?: return false
+  if node.kind != "wait" and node.kind != "await": return false
+  isServiceCall(facts, l.nodes, node.kids.get(0) ?: -1)
+
+// The offset of word `i` after a request's header: argument `i`, or the
+// result's word after the last argument.
+fn requestWord(i: int) -> int:
+  i.mul(8, saturate).add(24, saturate)
+
+// `s.m(args)` on a service: a request, which the caller sends to the
+// service's runner and waits for. The request is a frame
+// area: the made function `invoke` at 0, the state that the
+// runner lends it at 8, whether it is done at 16, then a word
+// for each argument as a call passes it, then a word for the
+// result, which for an aggregate is the address of the
+// caller's area for it, then a word for each capability value
+// the method takes (`passedCapabilities`), which outlives the
+// request, as the caller waits. Where no scheduler runs, it
+// is a call of the method, with the handle as the state.
+fn lowerServiceCall(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  callee = (
+    l.checked.callees.get(id)
+    ?: return codegen.missing(f'a call of the service method `${node.text}`')
+  )
+  ret = l.returns.get(callee) ?: tyNever()
+  hidden = isAggregate(facts, ret)
+  result = if hidden: areaFor(mut l, facts, ret) else: -1
+  // The receiver, then the arguments, as a call evaluates them.
+  mut taken: List<bool> = [false]
+  for t in l.takes.get(callee) ?: []:
+    now taken.push(t)
+  operands = lowerArguments(mut l, f, node.kids, taken)!
+  handle = operands.get(0) ?: nothing()
+  args = node.kids.slice(1, node.kids.length()) ?: []
+  passed = operands.slice(1, operands.length()) ?: []
+  types = l.params.get(callee) ?: []
+  mut converted: List<codegen.Operand> = []
+  // The boxes that the arguments' `coerce` makes, released once the
+  // runner has answered, as `lowerTypedCall` releases a call's
+  // (lower_families.lsc, `releaseArgumentBoxes`): the method's parameters
+  // hold no references of their own. Until Nov 13 2026 none was released:
+  // 4 blocks live per call that boxed a new error member (our
+  // probe, tests/compiler_lsc2_n9/frees-family-calls.lsc).
+  mut boxes: List<ArgumentBox> = []
+  let i = 0
+  for operand in passed:
+    let value = operand
+    if to := types.get(i):
+      from = typeOfNode(facts, l.nodes, args.get(i) ?: -1) ?: to
+      now value = coerce(mut l, facts, operand, from, to)!
+      if frees(l) and coercionBoxes(facts, from, to):
+        now boxes.push(ArgumentBox(converted: value, source: operand, from: from, to: to))
+    now converted.push(value)
+    now i = i.add(1, saturate)
+  // The method's capability values, where it takes them, after its
+  // result's address, as a call passes them (`lowerTypedCall`).
+  carried = (l.carries.get(callee) ?: []).length()
+  let caps: List<codegen.Operand> = []
+  if carried > 0:
+    now caps = passedCapabilities(mut l, facts, id)!
+    if caps.length() != carried:
+      return codegen.CodegenError(
+        message: gapText("lsc2 has no narrowed capability through a type parameter's bound yet")
+      )
+  send = l.exports.get("lsc.service_call") ?: -1
+  if send < 0:
+    if hidden: now converted.push(result)
+    for cap in caps:
+      now converted.push(cap)
+    // The handle is the state; the method takes its data address.
+    now converted.push(offsetOf(mut l, handle, headerBytes()))
+    if hidden:
+      now l.add(codegen.Call(dst: result, callee: callee, args: converted))
+      readBack(mut l, facts, args, passed, [])
+      releaseArgumentBoxes(mut l, facts, boxes)
+      now l.release(result.add(1, saturate))
+      return result
+    out = now l.value()
+    now l.add(codegen.Call(dst: out, callee: callee, args: converted))
+    readBack(mut l, facts, args, passed, [])
+    releaseArgumentBoxes(mut l, facts, boxes)
+    return settle(mut l, mark, out)
+  request = now l.value()
+  area(mut l, request, requestWord(args.length().add(1, saturate).add(carried, saturate)))
+  invoke = now l.value()
+  now l.add(codegen.FuncAddr(dst: invoke, callee: madeFunction(mut l, "service", callee)))
+  now l.add(codegen.Store(addr: request, offset: 0, value: invoke, width: 8))
+  now i = 0
+  for value in converted:
+    now l.add(codegen.Store(addr: request, offset: requestWord(i), value: value, width: 8))
+    now i = i.add(1, saturate)
+  answer = requestWord(args.length())
+  if hidden: now l.add(codegen.Store(addr: request, offset: answer, value: result, width: 8))
+  now i = args.length().add(1, saturate)
+  for cap in caps:
+    now l.add(codegen.Store(addr: request, offset: requestWord(i), value: cap, width: 8))
+    now i = i.add(1, saturate)
+  done = now l.value()
+  now l.add(codegen.Call(dst: done, callee: send, args: [handle, request]))
+  readBack(mut l, facts, args, passed, [])
+  releaseArgumentBoxes(mut l, facts, boxes)
+  if hidden:
+    now l.release(result.add(1, saturate))
+    return result
+  if sizeOf(facts, ret) == 0:
+    now l.release(mark)
+    return nothing()
+  v = now l.value()
+  now l.add(codegen.Load(dst: v, addr: request, offset: answer, width: 8, signed: false))
+  settle(mut l, mark, v)
+
+// Made function `index`, the callback of each request to service method
+// `method`: `invoke(request)` calls the method with the request's
+// arguments, its capability values, then the state that the runner lent
+// it, and leaves the result in the request. The Rust lsc
+// makes one for each call; lsc2 makes one for each
+// method, as every call of it lays its request out alike.
+fn lowerServiceInvoke(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  method: int
+) -> null | codegen.CodegenError:
+  now l.func = index
+  now l.result = tyUnit()
+  now l.area = 0
+  now l.sret = -1
+  now l.work = -1
+  now l.owned = Map<int, bool>()
+  now l.held = []
+  now l.body = -1
+  now l.slots = 1
+  now l.values = 1
+  now l.most = 1
+  now l.kept = 1
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: 1, values: 0, kept: 0, noinline: false))
+  ret = l.returns.get(method) ?: tyNever()
+  hidden = isAggregate(facts, ret)
+  count = (l.params.get(method) ?: []).length()
+  words = if hidden: count.add(1, saturate) else: count
+  mut passed: List<codegen.Operand> = []
+  let i = 0
+  while i < words:
+    v = now l.value()
+    now l.add(codegen.Load(dst: v, addr: 0, offset: requestWord(i), width: 8, signed: false))
+    now passed.push(v)
+    now i = i.add(1, saturate)
+  // The capability values, after the result's word (`lowerServiceCall`).
+  let cap = count.add(1, saturate)
+  last = cap.add((l.carries.get(method) ?: []).length(), saturate)
+  while cap < last:
+    v = now l.value()
+    now l.add(codegen.Load(dst: v, addr: 0, offset: requestWord(cap), width: 8, signed: false))
+    now passed.push(v)
+    now cap = cap.add(1, saturate)
+  state = now l.value()
+  now l.add(codegen.Load(dst: state, addr: 0, offset: 8, width: 8, signed: false))
+  now passed.push(state)
+  out = now l.value()
+  now l.add(codegen.Call(dst: out, callee: method, args: passed))
+  if not hidden and sizeOf(facts, ret) > 0:
+    now l.add(codegen.Store(addr: 0, offset: requestWord(count), value: out, width: 8))
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, 1, enter)

@@ -1,0 +1,653 @@
+// Background jobs this user's service manager runs: a launchd user agent
+// on macOS, a systemd user unit on Linux (docs/reference.md, "Services:
+// the `lsc/svc` package"). `install` writes the job's file and loads it,
+// `remove` unloads it and deletes the file, `status` reads its state,
+// `kick` runs it now and `start` starts a new run and waits for it to
+// end. The package is named `svc` because `service` is a keyword.
+//
+// Its importer grants it `proc` and `fs.write`, and `clock` for `start`,
+// and each call passes less: `proc.only("/bin/launchctl")` (or
+// `"/usr/bin/systemctl"`) and `fs.write.under(grantOf(m))`: the agents
+// dir (launchd) or `~/.config` (systemd, two above the units dir), so `install`
+// makes any missing folder down to `dirOf(m)` on a fresh account. It runs
+// no other program and writes no other file. A test passes a fake tool's
+// path in `Launchd.tool` or `Systemd.tool`, and `proc.only` of that path.
+
+import plist
+
+// What a job runs, when, and where its output goes.
+//
+// Environment entries are written in clear into the job's file on disk (a
+// plist or a unit file; mode 0600 when the job has environment entries,
+// else 0644): never put a secret in one. Hand a job a secret the way any
+// job reads it, from the keychain or a file only the user can read.
+pub struct Spec:
+  // The job's name: launchd's `Label`, and systemd's `<label>.service` and
+  // `<label>.timer`. 1 to 200 of `A-Z a-z 0-9 . _ -`, not starting with
+  // `.` or `-`.
+  label: str
+  // An absolute path, run with `args` and no shell.
+  program: str
+  args: List<str> = []
+  // Run every `every_s` seconds (launchd `StartInterval`, a systemd timer's
+  // `OnUnitActiveSec`).
+  every_s: int in 1..31536000 | null = null
+  // Run at these times (launchd `StartCalendarInterval`, systemd
+  // `OnCalendar`).
+  calendar: List<Calendar> = []
+  // Keep it running: restart it whenever it exits (launchd `KeepAlive`,
+  // systemd `Restart=always`), waiting `restart_wait_s` between starts,
+  // 10 s when null (launchd's own throttle).
+  keep_alive: bool = false
+  // Seconds between a `keep_alive` job's exit and its restart (launchd
+  // `ThrottleInterval`, systemd `RestartSec=`); null gives 10, launchd's
+  // default. Only with `keep_alive`.
+  restart_wait_s: int in 1..86400 | null = null
+  // Run it once as soon as it is loaded, as well (launchd `RunAtLoad`).
+  // On systemd an `every_s` job always runs at install, whatever this
+  // says (once, or twice for a job shorter than the gap between the
+  // timer's start and install's): `install` starts it, which anchors its
+  // timer's `OnUnitActiveSec`. This decides when it first runs after a
+  // reboot: at once (`OnBootSec=1s`) with it, at boot + every_s
+  // (`OnBootSec=<every_s>`) without. A timer with neither first run may
+  // never fire where the user manager reloads often. No job needs to skip
+  // the install run today; one that does needs a field of its own. A
+  // calendar job with this runs when its timer starts, at install or a
+  // boot (`OnBootSec=1s`). No timer has `OnActiveSec=`: systemd re-arms it on
+  // each daemon-reload, which ran a job again on every reload.
+  run_at_load: bool = false
+  // Absolute paths its standard output and error are appended to; null
+  // gives launchd's /dev/null and systemd's journal.
+  stdout: str | null = null
+  stderr: str | null = null
+  // An absolute path to start in; null gives the manager's default (`/`
+  // for launchd, the home folder for systemd's user manager).
+  working_dir: str | null = null
+  // Its whole environment beyond what the manager sets, as (name, value)
+  // pairs. Written to disk in the job's file: no secrets.
+  environment: List<(str, str)> = []
+  // Its CPU priority, 0 to 19 (19 runs last) (launchd `Nice`, systemd
+  // `Nice=`); null leaves the manager's default, 0. Below 0 is left out:
+  // a user's job can't raise its own priority.
+  nice: int in 0..19 | null = null
+  // launchd's `ProcessType`, which sets how macOS throttles the job; null
+  // leaves launchd's default (`Standard` for an agent). systemd has none,
+  // so a unit leaves it out.
+  process_type: ProcessType | null = null
+  // Run its disk reads and writes at low priority (launchd `LowPriorityIO`,
+  // systemd `IOSchedulingClass=idle`). Off by default: on a busy Mac an
+  // idle-I/O job can stall for hours (turn it on for a launchd job only
+  // after a trial on the loaded Mac shows it completes).
+  low_priority_io: bool = false
+  // Credentials the job imports by name (systemd `ImportCredential=<name>`,
+  // one line each), read from `$CREDENTIALS_DIRECTORY` while it runs. Each
+  // name is 1 to 64 of `A-Z a-z 0-9 . _ -`, given at most once: no glob and
+  // no `/`, so it imports only what it names. The Spec and the unit file
+  // hold the name only, never the secret; a name the manager doesn't hold
+  // imports nothing. A name is imported from this user's manager
+  // (`user@<uid>.service`), so every unit of the uid can import what that
+  // manager holds. So put no such drop-in on a user that code under review
+  // runs as. launchd has no such thing: `launchdPlist`, and so `install` on
+  // launchd, refuses a non-empty list (a Mac job reads its secret from the
+  // keychain or OpenBao), so build a Mac job's Spec apart from its Linux
+  // one.
+  credentials: List<str> = []
+  // The longest a run may take, in seconds, before systemd stops it
+  // (`TimeoutStartSec=<n>s`): a one-shot run that hangs then never holds
+  // back every later run of its timer. Not with `keep_alive`. launchd has
+  // no key that bounds a run (launchd.plist(5): `TimeOut` "is no longer
+  // implemented"), so a plist leaves it out, as a unit leaves out
+  // `process_type`.
+  max_run_s: int in 1..604800 | null = null
+  // Starts each scheduled run up to this many seconds late, at random
+  // (systemd `RandomizedDelaySec=<n>s` in the timer), so jobs on many hosts
+  // don't all run in the same second. Only with `every_s` or `calendar`.
+  // launchd has no such key (it coalesces timers itself), so a plist leaves
+  // it out.
+  jitter_s: int in 1..86400 | null = null
+  // Runs a calendar time missed while the host was off at the next boot
+  // (systemd `Persistent=true` in the timer). Only with `calendar`.
+  // launchd already runs a time missed while the Mac slept, at wake, and
+  // has no key for one missed while it was off, so a plist leaves it out.
+  catch_up: bool = false
+  // The time zone of every `calendar` time, an IANA name such as
+  // `America/New_York` (systemd writes it after each `OnCalendar=`), so a
+  // daily run keeps its hour across DST on a host whose clock is UTC; null
+  // is the host's own zone. Only with `calendar`. 1 to 64 of `A-Z a-z 0-9
+  // _ + - /`, with no empty part (no leading, trailing or double `/`).
+  // `check` reads no time-zone database: systemd drops an `OnCalendar=`
+  // line whose zone it doesn't know, so the timer, which then has no
+  // trigger, fails to load and install's `systemctl enable --now` fails;
+  // `check` refuses `time_zone` with `run_at_load`, whose `OnBootSec=1s`
+  // would keep that timer loading. launchd's StartCalendarInterval has no
+  // zone and would run it in the Mac's own, silently moving the hour, so
+  // `launchdPlist`, and so `install` on launchd, refuses a zone.
+  time_zone: str | null = null
+
+// launchd's `ProcessType`. `Background` is left out on purpose: macOS holds
+// a Background job back while the Mac is busy, and runs under it
+// stalled for hours.
+pub type ProcessType = .standard | .adaptive | .interactive
+
+// One time of day a job runs: each field that is null matches every value,
+// so `Calendar(hour: 9, minute: 17)` is 9:17 each day and `Calendar()` is
+// every minute. `weekday` 0 and 7 are Sunday. `day` and `weekday` don't
+// go together: launchd, like cron, runs on either, systemd only on both,
+// so `check` refuses the pair.
+pub struct Calendar:
+  minute: int in 0..59 | null = null
+  hour: int in 0..23 | null = null
+  day: int in 1..31 | null = null
+  weekday: int in 0..7 | null = null
+  month: int in 1..12 | null = null
+
+// macOS's launchd: user agents in `gui/<uid>`, their plists in `dir`
+// (`~/Library/LaunchAgents`).
+pub struct Launchd:
+  dir: str
+  // This user's id, as `id -u` prints it.
+  uid: int in 0..4294967295
+  tool: str = "/bin/launchctl"
+  // How long each launchctl run may take.
+  timeout_ms: int in 1..600000 = 30_000
+
+// Linux's systemd user manager: units in `dir` (`~/.config/systemd/user`),
+// reached through `runtime_dir` (`/run/user/<uid>`, `$XDG_RUNTIME_DIR`).
+pub struct Systemd:
+  dir: str
+  runtime_dir: str
+  tool: str = "/usr/bin/systemctl"
+  // How long each systemctl run may take.
+  timeout_ms: int in 1..600000 = 30_000
+
+// The service manager a call acts on.
+pub type Manager = Launchd | Systemd
+
+// What `status` reads of a job.
+pub struct Status:
+  label: str
+  // Whether the manager has the job loaded: launchd lists it, or systemd
+  // has its unit file (`LoadState=loaded`).
+  loaded: bool
+  // Whether its program runs now.
+  running: bool
+  // The manager's own word: launchd's `state` ("running", "not running",
+  // "spawn scheduled"), systemd's `ActiveState (SubState)` ("active
+  // (running)", "inactive (dead)"); "" when not loaded.
+  state: str
+  // The running program's process id; null when none runs.
+  pid: int | null
+  // The exit status of its last run; null when it has not exited yet, or
+  // a signal ended it.
+  last_exit: int | null
+  // How many times launchd has started it since it was loaded; null on
+  // systemd, which keeps no count.
+  runs: int | null
+
+// A Spec this package will not write, and why.
+pub error struct SpecError:
+  message: str
+
+// The manager of this user's own jobs on this OS: launchd on macOS,
+// systemd on Linux. `home` is the user's home folder and `uid` their user
+// id (`proc.selfIds().euid`).
+pub fn forUser(home: str, uid: int in 0..4294967295) -> Manager:
+  if env.platform == "darwin": return Launchd(dir: home + "/Library/LaunchAgents", uid: uid)
+  Systemd(dir: home + "/.config/systemd/user", runtime_dir: "/run/user/" + uid.text())
+
+// The tool `m` runs, for the caller's `proc.only(...)`.
+pub fn toolOf(m: Manager) -> str:
+  if m:
+    | is Launchd: m.tool
+    | is Systemd: m.tool
+
+// The folder `m` writes job files in, for the caller's
+// `fs.write.under(...)`.
+pub fn dirOf(m: Manager) -> str:
+  if m:
+    | is Launchd: m.dir
+    | is Systemd: m.dir
+
+// The folder a caller passes to `fs.write.under(...)` so a fresh account
+// works: `install` makes any missing folder from there down to `dirOf(m)`.
+// For launchd that is `dirOf(m)` itself (`~/Library` is always there on a
+// Mac); for systemd it is the folder two above `dirOf(m)` (`~/.config`;
+// its parent, the home, is always there), so `.config`, `systemd` and
+// `user` are made one at a time when missing.
+pub fn grantOf(m: Manager) -> str:
+  if m:
+    | is Launchd: m.dir
+    | is Systemd: parentOf(parentOf(m.dir))
+
+// `dir` less its last `/` part; `dir` itself when it has no `/` after
+// its first character.
+fn parentOf(dir: str) -> str:
+  if cut := dir.lastIndexOf("/"):
+    if cut > 0: return dir.slice(0, cut) ?: dir
+  dir
+
+// The file `install` writes for `label`: `<dir>/<label>.plist` for launchd,
+// `<dir>/<label>.service` for systemd (and `<label>.timer` beside it for
+// a schedule).
+pub fn pathOf(m: Manager, label: str) -> str:
+  if m:
+    | is Launchd: m.dir + "/" + label + ".plist"
+    | is Systemd: m.dir + "/" + label + ".service"
+
+// Writes the job's file and loads it, replacing a job of the same label:
+// a loaded one is unloaded first, which stops its program, as a fresh
+// install would. On launchd the job is also enabled (`launchctl enable`),
+// so an earlier `launchctl disable` does not keep it off. On systemd a
+// masked `<label>.service` or `<label>.timer` is an IoError that says to
+// unmask it, before anything is stopped or written: a mask is someone's
+// stop, and writing over it would lift it. The Spec is checked before
+// anything else: by `check` on systemd, and by `launchdPlist`, which
+// also takes a line end in an argument, on launchd.
+pub fn install[proc, fs.write](m: Manager, spec: Spec) -> null | IoError | SpecError:
+  if m:
+    | is Launchd: return installLaunchd(m, spec).await
+    | is Systemd:
+      check(spec)!
+      await refuseMasked(m, spec.label, "install will not write over it", runtime_too: true)!
+      return installSystemd(m, spec).await
+
+// Unloads the job, which stops its program, and deletes its file. A job
+// that is not there is not an error. Like `install`, it makes any missing
+// folder down to `dirOf(m)` first (under a grant of `grantOf(m)`), so on a
+// fresh account a remove deletes nothing and succeeds. On launchd the plist is deleted only
+// once launchd no longer lists the job; when it still does, the error says
+// why, with launchctl's own words from a bootout that failed. On systemd
+// the unit files are deleted once the units are stopped and disabled, and
+// a `<label>.service` or `<label>.timer` masked in `dir` (`masked`) is an
+// IoError that says to unmask it, before anything is stopped or deleted:
+// deleting the mask's link would lift someone's stop, as `install`
+// writing over it would. A runtime mask (`masked-runtime`, a link under
+// /run) is no refusal: stop, disable and the deletes in `dir` leave the
+// /run link, and the unit reads `masked-runtime` after (seen on systemd
+// 255), so the stop holds, and refusing would only send the operator to lift it. While svc's unit file is in `dir`, a
+// runtime mask does not apply at all (`dir` outranks /run), and
+// `is-enabled` says the file's state; it applies once `remove` deletes
+// the file.
+pub fn remove[proc, fs.write](m: Manager, label: str) -> null | IoError | SpecError:
+  checkLabel(label)!
+  if m:
+    | is Launchd: return removeLaunchd(m, label).await
+    | is Systemd:
+      await refuseMasked(m, label, "remove will not delete it", runtime_too: false)!
+      return removeSystemd(m, label).await
+
+// The job's state; `loaded` is false for a job the manager does not have.
+// An answer this package cannot read is an IoError that names the line,
+// never a Status of zeros.
+pub fn status[proc](m: Manager, label: str) -> Status | IoError | SpecError:
+  checkLabel(label)!
+  if m:
+    | is Launchd: return statusLaunchd(m, label).await
+    | is Systemd: return statusSystemd(m, label).await
+
+// Runs the job now: launchd kills a running copy and starts it again
+// (`kickstart -k`), systemd restarts it (`restart --no-block`, which does
+// not wait for a one-shot job to finish).
+pub fn kick[proc](m: Manager, label: str) -> null | IoError | SpecError:
+  checkLabel(label)!
+  if m:
+    | is Launchd: return kickLaunchd(m, label).await
+    | is Systemd: return kickSystemd(m, label).await
+
+// Starts a new run of the job and waits until that run has ended, for
+// at most `timeout_ms`. The run starts after this call, so it reads what
+// the caller changed first (a job record, a new commit). A run already
+// going when `start` is called may have begun before that change, so
+// `start` waits for it to end, then starts another; it never stops a
+// running copy, as `kick` does.
+//
+// systemd: `systemctl --user --no-block start <label>.service`, then
+// `show` until the unit's `InvocationID` is not the one read just before
+// the start and it is `inactive` or `failed` again. launchd: `launchctl
+// kickstart gui/<uid>/<label>` without `-k`, which returns at once, then
+// `print` until `runs` is past the count read just before and its state
+// is `not running` again (`spawn scheduled` and `xpcproxy` are a run
+// starting). A run another starter began after that read (the job's own
+// timer) answers too: it also began after the caller's change. A job
+// reloaded while `start` waits (an install's bootout and bootstrap, which
+// ends the run and counts `runs` from 0 again), seen by a read with the
+// job not loaded or by a count below the last, is read by its new count:
+// a run of the reloaded job answers, and when none has begun `start`
+// kickstarts it once more. Between reads it sleeps 50 ms, doubling up to
+// 1 s.
+//
+// Gives the job's Status read when the run had ended: `last_exit` is that
+// run's exit status, null when a signal ended it. A TimedOutError when
+// `timeout_ms` passes first, naming what it last read; the run goes on,
+// and the next `start` waits for it. An IoError when the tool fails or
+// its answer can't be read, as `status` gives. It is for a job that
+// ends: a `keep_alive` job never does, so `start` waits out its timeout.
+// On systemd the unit must stay loaded between runs, as a timer's
+// service or an enabled one does (every job `install` writes with a
+// schedule, `keep_alive` or `run_at_load`): one systemd unloads when it
+// ends reads no `InvocationID`, so `start` can't see its run end. Its
+// capabilities are optional, so that a library that grants this one
+// `proc?` and `clock?` (lsc/jobs) still checks with them withheld: with
+// either missing, `start` is an IoError that says so.
+pub fn start[proc?, clock?](
+  m: Manager
+  label: str
+  timeout_ms: int in 1..604800000
+) -> Status | IoError | SpecError:
+  checkLabel(label)!
+  if proc is null:
+    return OtherIoError(message: f'svc.start of ${label}: this program holds no proc')
+  if clock is null:
+    return OtherIoError(message: f'svc.start of ${label}: this program holds no clock')
+  if m:
+    | is Launchd: return startLaunchd(m, label, timeout_ms).await
+    | is Systemd: return startSystemd(m, label, timeout_ms).await
+
+// The first wait between two reads in `start`, and the longest: the next
+// is twice the last, up to `longest_wait_ms`.
+const first_wait_ms = 50
+const longest_wait_ms = 1000
+
+// Sleeps `wait_ms`, or less so as not to pass `deadline` (a
+// `clock.monoMs()` reading), and gives the wait after it.
+fn nap[clock](wait_ms: int, deadline: int) -> int:
+  left = deadline.sub(clock.monoMs(), saturate)
+  if left > 0: await clock.sleepMs(left.min(wait_ms))
+  wait_ms.add(wait_ms, saturate).min(longest_wait_ms)
+
+// The TimedOutError `start` gives when `timeout_ms` passes before the
+// run it waits for has ended.
+fn startTimedOut(label: str, timeout_ms: int, waiting: str, last: str) -> IoError:
+  TimedOutError(
+    message: f'svc.start of ${label}: ${waiting} had not ended after ${timeout_ms} ms; last read: ${last}'
+  )
+
+// ---- checks ----------------------------------------------------------------
+
+// Whether `spec` can be written, or why not: a bad label, a program,
+// stdout, stderr or working_dir that is not an absolute path, a control
+// character or U+FFFE or U+FFFF in any text, an environment name that is not
+// `[A-Za-z_][A-Za-z0-9_]*` or appears twice, a path with an empty, `.` or
+// `..` part or a trailing `/`, `/` itself as the program, stdout or
+// stderr, a program path with a quote or a backslash, a stdout, stderr
+// or working_dir ending in `\` or a space, a calendar time with both day
+// and weekday, more than one of `every_s`, `calendar` and
+// `keep_alive`, `restart_wait_s` without `keep_alive`, a credential name
+// that is not 1 to 64 of `A-Z a-z 0-9 . _ -` or is given twice,
+// `max_run_s` with `keep_alive`, `jitter_s` without `every_s` or
+// `calendar`, `catch_up` without `calendar`, or a `time_zone` that is not
+// a zone name, comes without `calendar` or comes with `run_at_load`.
+// These are both managers' rules, so a Spec that passes installs on
+// either; `launchdPlist` applies them all but one, as `checkFor` says.
+pub fn check(spec: Spec) -> null | SpecError:
+  checkFor(spec, line_ends_in_args: false)
+
+// `check`'s rules, with `line_ends_in_args` taking a line feed or a
+// carriage return in an argument. systemd can't hold one (`ExecStart=`
+// is one line), so `check` refuses it; a launchd plist can (plist.write
+// writes a carriage return as `&#13;`), and a `/bin/sh -c` script of
+// several lines is a Mac job's argument (mail-sort's), so `launchdPlist`
+// takes it. Every other control character is refused for both.
+fn checkFor(spec: Spec, line_ends_in_args: bool) -> null | SpecError:
+  checkLabel(spec.label)!
+  checkProgram(spec.program)!
+  for a in spec.args:
+    checkText("an argument", a, line_ends: line_ends_in_args)!
+  if p := spec.stdout: checkBarePath("stdout", p, false)!
+  if p := spec.stderr: checkBarePath("stderr", p, false)!
+  if p := spec.working_dir: checkBarePath("working_dir", p, true)!
+  for c in spec.calendar:
+    if c.day != null and c.weekday != null:
+      return SpecError(
+        message: "a calendar time takes day or weekday, not both: launchd runs on either, systemd only on both"
+      )
+  mut seen: List<str> = []
+  for (name, value) in spec.environment:
+    if not isEnvName(name):
+      return SpecError(
+        message: f'the environment name "${name}" is not a name: letters, digits and _, not starting with a digit'
+      )
+    if seen.contains(name):
+      return SpecError(message: f'the environment name ${name} is given twice')
+    now seen.push(name)
+    checkText("the value of " + name, value)!
+  let kinds = 0
+  if spec.every_s != null: now kinds = kinds + 1
+  if spec.calendar.length() > 0: now kinds = kinds + 1
+  if spec.keep_alive: now kinds = kinds + 1
+  if kinds > 1:
+    return SpecError(message: "a job takes at most one of every_s, calendar and keep_alive")
+  if spec.restart_wait_s != null and not spec.keep_alive:
+    return SpecError(message: "restart_wait_s goes only with keep_alive")
+  mut names: List<str> = []
+  for name in spec.credentials:
+    if not isCredentialName(name):
+      return SpecError(
+        message: f'the credential name "${name}" is not 1 to 64 bytes of A-Z a-z 0-9 . _ -'
+      )
+    if names.contains(name):
+      return SpecError(message: f'the credential name ${name} is given twice')
+    now names.push(name)
+  if spec.max_run_s != null and spec.keep_alive:
+    return SpecError(message: "max_run_s does not go with keep_alive: it bounds a run that ends")
+  if spec.jitter_s != null and spec.every_s == null and spec.calendar.length() == 0:
+    return SpecError(message: "jitter_s goes only with every_s or calendar")
+  if spec.catch_up and spec.calendar.length() == 0:
+    return SpecError(message: "catch_up goes only with calendar")
+  if zone := spec.time_zone:
+    if not isZoneName(zone):
+      return SpecError(
+        message: f'the time_zone "${zone}" is not a zone name: 1 to 64 of A-Z a-z 0-9 _ + - /, with no empty part'
+      )
+    if spec.calendar.length() == 0: return SpecError(message: "time_zone goes only with calendar")
+    if spec.run_at_load:
+      return SpecError(
+        message: "time_zone does not go with run_at_load: systemd drops an OnCalendar= line whose zone it doesn't know, and run_at_load's OnBootSec=1s would keep that timer loading, so the job would never run on its calendar"
+      )
+  null
+
+// A credential name systemd's `ImportCredential=` takes as itself: 1 to 64
+// of `A-Z a-z 0-9 . _ -`, so no glob (`*`) and no `/`.
+fn isCredentialName(name: str) -> bool:
+  b = name.bytes()
+  if b.length() < 1 or b.length() > 64: return false
+  for c in b:
+    ok = (
+      (c >= 48 and c <= 57)
+      or (c >= 65 and c <= 90)
+      or (c >= 97 and c <= 122)
+      or c == 46
+      or c == 95
+      or c == 45
+    )
+    if not ok: return false
+  true
+
+// An IANA-like zone name: 1 to 64 of `A-Z a-z 0-9 _ + - /`, and each part
+// between `/`s not empty (so no leading, trailing or double `/`). It has
+// no `.`, so no `.` or `..` part.
+fn isZoneName(zone: str) -> bool:
+  b = zone.bytes()
+  if b.length() < 1 or b.length() > 64: return false
+  for c in b:
+    ok = (
+      (c >= 48 and c <= 57)
+      or (c >= 65 and c <= 90)
+      or (c >= 97 and c <= 122)
+      or c == 95
+      or c == 43
+      or c == 45
+      or c == 47
+    )
+    if not ok: return false
+  for part in zone.split("/"):
+    if part == "": return false
+  true
+
+fn checkLabel(label: str) -> null | SpecError:
+  b = label.bytes()
+  if b.length() < 1 or b.length() > 200:
+    return SpecError(message: f'the label "${label}" is not 1 to 200 bytes')
+  first = b.get(0) ?: 0
+  if first == 46 or first == 45:
+    return SpecError(message: f'the label "${label}" starts with . or -')
+  for c in b:
+    ok = (
+      (c >= 48 and c <= 57)
+      or (c >= 65 and c <= 90)
+      or (c >= 97 and c <= 122)
+      or c == 46
+      or c == 95
+      or c == 45
+    )
+    if not ok:
+      return SpecError(message: f'the label "${label}" holds a byte other than A-Z a-z 0-9 . _ -')
+  null
+
+// An absolute path in its plain form: systemd 255 refuses a `.` or `..`
+// part and ignores a stdout or stderr that holds one, so `//`, a trailing
+// `/`, `.` and `..` are refused for both managers; `/` itself only where
+// `root_ok` (a working_dir), never for a program or a log file.
+fn checkPath(what: str, path: str, root_ok: bool) -> null | SpecError:
+  if not path.startsWith("/"):
+    return SpecError(message: f'${what} "${path}" is not an absolute path')
+  checkText(what, path)!
+  if path == "/":
+    if root_ok: return null
+    return SpecError(message: f'${what} "/" is a folder, not a file')
+  parts = path.split("/")
+  let i = 1
+  while i < parts.length():
+    part = parts.get(i) ?: ""
+    if part == "" or part == "." or part == "..":
+      return SpecError(
+        message: f'${what} "${path}" is not in plain form: no empty, . or .. part, and no trailing /'
+      )
+    now i = i + 1
+  null
+
+// The program's path: systemd 255 checks the executable's path after
+// unquoting and refuses a quote or a backslash in it.
+fn checkProgram(path: str) -> null | SpecError:
+  checkPath("program", path, false)!
+  if path.contains("\"") or path.contains("'") or path.contains("\\"):
+    return SpecError(
+      message: f'program "${path}" holds a quote or a backslash, which systemd refuses'
+    )
+  null
+
+// A path a unit file holds bare, at the end of its line: systemd trims a
+// trailing space and reads a trailing `\` as joining the next line, so
+// neither can be written.
+fn checkBarePath(what: str, path: str, root_ok: bool) -> null | SpecError:
+  checkPath(what, path, root_ok)!
+  if path.endsWith("\\") or path.endsWith(" "):
+    return SpecError(message: f'${what} "${path}" ends with a backslash or a space')
+  null
+
+// The mode of a job's file: owner-only when it holds environment values.
+fn fileMode(spec: Spec) -> int in 0..0o7777:
+  if spec.environment.length() > 0: 0o600 else: 0o644
+
+// A control character (a byte below 32, tab and line ends included, or
+// 127), refused for both managers, but where `line_ends` a line feed or
+// a carriage return (launchd's arguments: `checkFor`); and U+FFFE or
+// U+FFFF, which XML 1.0 and so a launchd plist cannot hold (plist.write
+// refuses them), refused for systemd too, so a Spec checks the same for
+// both managers.
+fn checkText(what: str, text: str, line_ends: bool = false) -> null | SpecError:
+  for c in text.bytes():
+    line_end = c == 10 or c == 13
+    if (c < 32 and not (line_ends and line_end)) or c == 127:
+      return SpecError(message: what + " holds a control character")
+  for c in text.codePoints():
+    if c == 0xfffe or c == 0xffff:
+      return SpecError(
+        message: (
+          what
+          + " holds U+"
+          + c.text(radix: 16).upper()
+          + ", which a launchd plist (XML 1.0) cannot hold"
+        )
+      )
+  null
+
+fn isEnvName(name: str) -> bool:
+  b = name.bytes()
+  if b.length() == 0: return false
+  first = b.get(0) ?: 0
+  if first >= 48 and first <= 57: return false
+  for c in b:
+    ok = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+    if not ok: return false
+  true
+
+// ---- running the tool ------------------------------------------------------
+
+// `tool args`, its output, or the error that kept it from running.
+fn run[proc](
+  tool: str
+  args: List<str>
+  vars: List<str>
+  timeout_ms: int in 1..600000
+) -> ProcessOutput | IoError:
+  await proc.output(tool, args: args, env: vars, timeout_ms: timeout_ms)
+
+// The error for a run of `tool args` that exited `out.status`, with what it
+// said on standard error.
+fn failed(tool: str, args: List<str>, out: ProcessOutput) -> IoError:
+  said = out.stderr.textLossy().trim()
+  heard = if said == "": out.stdout.textLossy().trim() else: said
+  OtherIoError(
+    message: (
+      f'${tool} ${args.join(" ")} exited ${out.status}'
+      + (if heard == "": "" else: ": " + heard)
+    )
+  )
+
+// Makes the folder `dir`, and any folder above it that is missing, when the
+// grant reaches them: `fs.write.under(dir)` covers `dir` while it is
+// missing (a narrowing may name a path not made yet), and so does a grant
+// of a folder above it (`grantOf(m)` is the one a fresh account needs). A
+// missing folder the grant does not reach is the caller's to make, and the
+// error says so.
+fn makeDir[fs.write](dir: str) -> null | IoError:
+  // One folder at a time, from `dir` up to the first one that is there, as
+  // `fs.makeDirs` under a grant of a folder not made yet is refused for the
+  // folders below it (a grant names such a path only for the folder itself); then each
+  // missing one is made from the top down.
+  mut missing: List<str> = []
+  let at = dir
+  let up = 0
+  while up < 64:
+    made <= fs.makeDir(at, mode: 0o755)
+    if made == null or made is ExistsError: break
+    if made is NotFoundError or made is SandboxError:
+      now missing.push(at)
+      parent = parentOf(at)
+      if parent == at: return clearRefusal(made, dir, dir)
+      now at = parent
+      now up = up + 1
+      continue
+    return clearRefusal(made, at, dir)
+  if up >= 64: return OtherIoError(message: f'${dir} is nested too deep to make')
+  for path in missing.reversed():
+    made <= fs.makeDir(path, mode: 0o755)
+    if made == null or made is ExistsError: continue
+    return clearRefusal(made, path, dir)
+  null
+
+// `made`, an error from making `at` on the way to `dir`: a refusal of the
+// grant says what to do.
+fn clearRefusal(made: IoError, at: str, dir: str) -> IoError:
+  if made is SandboxError:
+    return SandboxError(
+      message: f'${made.message}: ${at} is not there and the grant does not reach it: make it first with fs.makeDirs(svc.dirOf(m)), or grant svc.grantOf(m)'
+    )
+  made
+
+// The removal of `path`; a file that is not there is not an error.
+fn removeIfThere[fs.write](path: str) -> null | IoError:
+  gone <= fs.remove(path)
+  if gone is NotFoundError: return null
+  gone

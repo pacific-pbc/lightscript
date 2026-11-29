@@ -1,0 +1,310 @@
+// A host's kinds for the jobs worker: `unit`,
+// which starts one of the host's existing units and waits for its run,
+// the notices `discard-notice` and `flood-notice`,
+// which the jobs server's host's worker sends with po, and
+// `ping` (server.lsc's ping_kind, `lsc-jobs ping`), Done at once with no
+// grant used: a real job through the whole path and a health check.
+//
+// A `unit` job, `{"unit": "<label>"}`:
+// 1. writes the unit's record (`<state_dir>/<unit>`, backstop.lsc's
+//    UnitRecord) `open`, with the job's id, enqueue time and timeout,
+//    before anything reads the unit's state, so a timer run that starts
+//    in between sees the job and does the work;
+// 2. and 3. `svc.start`: waits for a run already going (a timer or a
+//    person started it, and it may have read the old main), starts a new
+//    run and waits for it to end, within the job's timeout;
+// 4. reports Done when that run exited 0 and its `jobs.backstop` didn't
+//    write `ok: false` for this job into the record (an outcome with ok
+//    false wins over exit 0: the Mac's lsc-follow exits 0 on a failed
+//    run); else Retry, with why. A TimedOutError is a Retry.
+// After the report, the record's state becomes `done`, `cancelled` or
+// `retryable` (recordStateAfter), if the record is still this job's.
+//
+// The worker's own record writes take `<state_dir>/<unit>.lock`, so the
+// rewrite after a report never lands over the next job's `open` record
+// (a trigger during a run makes one more job, which the server hands out
+// the moment the first one's report is in).
+
+import json
+import svc
+
+// The kind names (`unit_kind`, `discard_notice_kind`,
+// `flood_notice_kind`, `ping_kind`) and the args a server enqueues them with
+// (`UnitArgs`, `NoticeArgs`) are server.lsc's, so the two sides can't
+// drift.
+
+// Arguments a kind won't run, and why.
+pub struct Refused:
+  why: str
+
+// The worker's kinds on one host. Its main gives the units the host's
+// worker may start; everything else comes from the server's jobs.
+pub struct HostKinds impl Runner:
+  // The service manager the units run under: systemd's user manager on
+  // Linux, launchd on the Mac (`svc.forUser`).
+  manager: svc.Manager
+  // The units a `unit` job may start: this host's own.
+  units: List<str>
+  // `~/.local/state/jobs`, where each unit's record is.
+  state_dir: str
+  // po's path, on the host that runs the notices; null where
+  // none run, and a notice there is retried until it reaches that host's
+  // worker or is discarded.
+  po: str | null = null
+  po_timeout_ms: int in 1..600000 = 60_000
+  // How long a record write waits for the unit's lock, which another slot
+  // holds only for a read and a write.
+  lock_ms: int in 0..600000 = 10_000
+
+  // Its capabilities are optional, as package.lsc declares them: an
+  // importer of lsc/jobs that grants only `task` (a client that only
+  // enqueues) still checks. A kind whose grant this worker's main left out is a
+  // Retry that names the capabilities missing, never a crash.
+  fn runJob[proc?, fs?, clock?, env?](self, job: JobCtx) -> Outcome | IoError:
+    if job.kind == ping_kind: return Done()
+    if job.kind == unit_kind:
+      named = unitOf(job.args, self.units)
+      if named is Refused: return Retry(message: named.why)
+      if proc is null or fs is null or clock is null:
+        missing = lacking([("proc", proc is null), ("fs", fs is null), ("clock", clock is null)])
+        return Retry(
+          message: f'this worker holds no ${missing}: a unit job needs proc, fs and clock'
+        )
+      tool = svc.toolOf(self.manager)
+      ran <= runUnit[
+        proc.only(tool)
+        fs.under(self.state_dir)
+        clock
+      ](self.manager, named.unit, self.state_dir, self.lock_ms, job)
+      return ran
+    if job.kind == discard_notice_kind or job.kind == flood_notice_kind:
+      po = (
+        self.po
+        ?: return Retry(message: "this worker has no po: notices run on the jobs server's host")
+      )
+      if proc is null or env is null:
+        missing = lacking([("proc", proc is null), ("env", env is null)])
+        return Retry(message: f'this worker holds no ${missing}: a notice needs proc and env')
+      sent <= runNotice[proc.only(po), env](po, job.args, self.po_timeout_ms)
+      return sent
+    Retry(message: f'this worker has no kind "${job.kind}"')
+
+  // As runJob, optional: with no fs or clock there is no record to
+  // settle, since runJob ran no unit job.
+  fn ended[fs?, clock?](
+    self
+    job: JobCtx
+    outcome: Outcome | null
+    recorded: bool
+  ) -> null | IoError:
+    if job.kind != unit_kind: return null
+    named = unitOf(job.args, self.units)
+    if named is Refused: return null
+    if fs is null or clock is null: return null
+    state = recordStateAfter(outcome, recorded)
+    done <= settleRecord[
+      fs.under(self.state_dir)
+      clock
+    ](self.state_dir, named.unit, job.id, state, self.lock_ms)
+    done
+
+// The names of `capabilities` whose flag is set, as "proc and fs".
+fn lacking(capabilities: List<(str, bool)>) -> str:
+  mut names: List<str> = []
+  for name, missing in capabilities:
+    if missing: now names.push(name)
+  names.join(" and ")
+
+// The unit a `unit` job names, when this worker may start it: a job
+// carries data, so the most a forged one can do is start one of the
+// host's own units. A refusal is a Retry, so a server and a worker that
+// disagree on a host's units reach the owner by the discard notice, not
+// silently.
+pub fn unitOf(args: str, allowed: List<str>) -> UnitArgs | Refused:
+  a = json.decode<UnitArgs>(args)
+  if a is json.DecodeError: return Refused(why: "a unit job's args do not read: " + a.message)
+  if not allowed.contains(a.unit):
+    return Refused(
+      why: f'"${a.unit}" is not one of the units this worker starts (${allowed.join(" ")})'
+    )
+  a
+
+// Step 4: the job's outcome from what `svc.start` gave and the record
+// read after the run.
+pub fn unitOutcome(
+  job_id: int
+  unit: str
+  ran: svc.Status | IoError | svc.SpecError
+  record: UnitRecord | Unreadable | null
+) -> Outcome:
+  if ran is svc.SpecError: return Retry(message: f'${unit}: ${ran.message}')
+  if ran is IoError: return Retry(message: f'${unit}: ${ran.message}')
+  exit = ran.last_exit
+  if exit == null: return Retry(message: f'${unit}: a signal ended its run (${ran.state})')
+  if exit != 0: return Retry(message: f'${unit}: its run exited ${exit} (${ran.state})')
+  if record is UnitRecord:
+    if o := record.outcome:
+      if o.job_id == job_id and not o.ok:
+        return Retry(message: f'${unit}: its run exited 0 and says it failed: ${o.why}')
+  Done()
+
+// The record's state once the run's report is in: `done` and `cancelled`
+// when the server recorded that; `retryable` for a Retry or Snooze, and
+// for a report the server didn't take or none (a lost lease, a cut-off),
+// since the server runs the job again (backstop.lsc's inHand counts it as
+// in hand).
+pub fn recordStateAfter(outcome: Outcome | null, recorded: bool) -> RecordState:
+  if not recorded: return .retryable
+  if outcome is Done: return .done
+  if outcome is Cancel: return .cancelled
+  .retryable
+
+fn recordFile(dir: str, unit: str) -> str:
+  dir + "/" + unit
+
+fn lockFile(dir: str, unit: str) -> str:
+  dir + "/" + unit + ".lock"
+
+// A file's text, or null when it isn't there.
+fn textIfThere[fs.read](path: str) -> str | null | IoError:
+  text <= fs.readTextStrict(path)
+  if text is NotFoundError: return null
+  text
+
+// The margin `svc.start` stops waiting before the job's own deadline, so
+// its TimedOutError, which says what the unit was doing, is the Retry's
+// message rather than the worker's bare "timed out".
+fn startMarginMs(timeout_ms: int) -> int:
+  (timeout_ms / 10).clamp(0, 1000)
+
+// Steps 1 to 4 for `unit`.
+fn runUnit[proc, fs, clock](
+  m: svc.Manager
+  unit: str
+  dir: str
+  lock_ms: int in 0..600000
+  job: JobCtx
+) -> Outcome | IoError:
+  await openRecord(dir, unit, job, lock_ms)!
+  budget = job.timeout_ms.sub(startMarginMs(job.timeout_ms), saturate).clamp(1, 604_800_000)
+  ran <= svc.start(m, unit, budget)
+  text <= textIfThere(recordFile(dir, unit))
+  if text is IoError:
+    return Retry(message: f'${unit}: its run ended, and its record does not read: ${text.message}')
+  unitOutcome(job.id, unit, ran, readRecord(text))
+
+// Step 1: the record, `open`, with no outcome yet.
+fn openRecord[fs, clock](
+  dir: str
+  unit: str
+  job: JobCtx
+  lock_ms: int in 0..600000
+) -> null | IoError:
+  _ <= fs.lock(lockFile(dir, unit), timeout_ms: lock_ms)!
+  r = UnitRecord(
+    v: 1
+    job_id: job.id
+    enqueued_ms: job.created_ms
+    timeout_ms: job.timeout_ms.clamp(1, 86_400_000)
+    written_ms: clock.nowMs()
+    state: .open
+    outcome: null
+  )
+  text = encodeRecord(r)
+  if text is json.JsonError:
+    return OtherIoError(message: "a unit record does not encode: " + text.message)
+  await fs.writeAtomic(recordFile(dir, unit), text + "\n")
+
+// After the report: `state` into the record, if it is still job
+// `job_id`'s (a later job's `open` record is left as it is).
+fn settleRecord[fs, clock](
+  dir: str
+  unit: str
+  job_id: int
+  state: RecordState
+  lock_ms: int in 0..600000
+) -> null | IoError:
+  _ <= fs.lock(lockFile(dir, unit), timeout_ms: lock_ms)!
+  text <= textIfThere(recordFile(dir, unit))
+  r = readRecord(text!)
+  if r is UnitRecord and r.job_id == job_id:
+    out = encodeRecord(UnitRecord(...r, state: state, written_ms: clock.nowMs()))
+    if out is json.JsonError:
+      return OtherIoError(message: "a unit record does not encode: " + out.message)
+    await fs.writeAtomic(recordFile(dir, unit), out + "\n")!
+  null
+
+// ---- notices ------------------------------------------------------------
+
+// What po's mailbox names are made of. Harm prevented: a `to` that po
+// would read as a flag (one starting with `-`), or text that is no
+// mailbox, sent on as argv. When hit, the notice is cancelled with why
+// (no retry would help), which the server keeps in the job's errors
+// (`jobs ls`) and the worker logs; a notice is not noticed again.
+fn isMailbox(s: str) -> bool:
+  b = s.bytes()
+  if b.length() < 1 or b.length() > 64: return false
+  if (b.get(0) ?: 45) == 45: return false
+  for c in b:
+    ok = (
+      (c >= 48 and c <= 57)
+      or (c >= 65 and c <= 90)
+      or (c >= 97 and c <= 122)
+      or c == 46
+      or c == 95
+      or c == 45
+    )
+    if not ok: return false
+  true
+
+// The largest notice body passed on. Harm prevented: Linux refuses one
+// argument over 128 KiB (E2BIG), so po would never start and the notice
+// would fail on every try. When hit, the notice is cancelled with why, as
+// above.
+const notice_body_most = 100_000
+
+// A notice job's arguments, checked: `to` a mailbox, `subject` one line
+// of 1 to 300 bytes, `body` with no NUL (argv can't carry one) and at
+// most `notice_body_most` bytes. Harm prevented by the subject's line:
+// a header-like line break in a mail subject.
+pub fn noticeArgs(args: str) -> NoticeArgs | Refused:
+  a = json.decode<NoticeArgs>(args)
+  if a is json.DecodeError: return Refused(why: "a notice's args do not read: " + a.message)
+  if not isMailbox(a.to): return Refused(why: f'a notice\'s to is not a mailbox: "${a.to}"')
+  s = a.subject.bytes()
+  if s.length() < 1 or s.length() > 300:
+    return Refused(why: "a notice's subject is not 1 to 300 bytes")
+  for c in s:
+    if c < 32 or c == 127: return Refused(why: "a notice's subject holds a control character")
+  body = a.body.bytes()
+  if body.length() > notice_body_most:
+    return Refused(why: f'a notice\'s body is over ${notice_body_most} bytes')
+  for c in body:
+    if c == 0: return Refused(why: "a notice's body holds a NUL")
+  a
+
+// What `po send` exiting `status` means: 0 sent, 3 queued to send later
+// (the post office's docs: "Exit 3 is not a failure to resend"), so
+// both are Done; any other is a Retry, with what po said.
+pub fn noticeOutcome(status: int, said: str) -> Outcome:
+  if status == 0 or status == 3: return Done()
+  Retry(message: f'po send exited ${status}' + (if said == "": "" else: ": " + said))
+
+// The environment po needs to find its mailbox and its daemon, passed on
+// from the worker's own (cardjobs' sendMail passes the same).
+fn noticeEnv() -> List<str>:
+  ["HOME", "PATH", "LANG", "USER", "XDG_RUNTIME_DIR"]
+
+// Sends one notice: `po send --to <to> --subject <subject> --body
+// <body>`, run as a program with argv, no shell.
+pub fn runNotice[proc, env](po: str, args: str, timeout_ms: int in 1..600000) -> Outcome:
+  a = noticeArgs(args)
+  if a is Refused: return Cancel(reason: a.why)
+  out <= proc.output(
+    po
+    args: ["send", "--to", a.to, "--subject", a.subject, "--body", a.body]
+    inherit: noticeEnv()
+    timeout_ms: timeout_ms
+  )
+  if out is IoError: return Retry(message: "po send: " + out.message)
+  noticeOutcome(out.status, out.stderr.textLossy().trim())

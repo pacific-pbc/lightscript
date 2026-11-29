@@ -1,0 +1,852 @@
+// pager_test: the pager. Commit, rollback and savepoints in memory and
+// over files; the journal's bytes; and the crash and I/O-error loops
+// (docs/file-layer.md, "Tests"): a transaction is cut at each of its
+// operations, by a power loss under several seeds or by an I/O error,
+// and the database must read back as it was before or after, never a mix.
+import sqlite/os
+import sqlite/pager
+import check
+import fault
+
+pub fn run[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  now counts <= memoryCases(counts)
+  now counts <= fileCases(counts)
+  now counts <= modeCases(counts)
+  now counts <= settingCases(counts)
+  now counts <= walCases(counts)
+  for shrink in [false, true]:
+    now counts <= crashLoop(counts, shrink, 3, false)
+    now counts <= errorLoop(counts, shrink, 3)
+    // PERSIST, over an empty journal and over one an earlier transaction
+    // left longer.
+    now counts <= crashLoop(counts, shrink, 1, false)
+    now counts <= crashLoop(counts, shrink, 1, true)
+    now counts <= errorLoop(counts, shrink, 1)
+    // MEMORY: a crash loses the journal, as in SQLite; an I/O error does
+    // not.
+    now counts <= errorLoop(counts, shrink, 4)
+  counts
+
+fn same[log](counts: check.Counts, name: str, got: str, want: str) -> check.Counts:
+  check.tally(counts, check.same("pager", name, got, want).await)
+
+fn pageSize() -> int:
+  1024
+
+// A page whose bytes from 100 on are `fill`; bytes 0..100 are zeros, like
+// a page 1 with an empty header.
+fn page(fill: int in 0..255) -> Bytes:
+  mut b = Bytes.withCapacity(pageSize())
+  while b.length() < 100:
+    now b.push(uint8(0))
+  while b.length() < pageSize():
+    now b.push(uint8(fill))
+  b
+
+fn rcText(r: null | os.Rc) -> str:
+  if r is os.Rc: return "rc " + r.code.text()
+  "ok"
+
+// The pages as fill bytes, "11 22 33", read at offset 500 of each.
+fn pages(mut p: pager.Pager) -> str:
+  let out = ""
+  let i = 1
+  while i <= p.pageCount() and i < 1000:
+    g = now p.get(i)
+    b = if g is os.Rc: "rc" + g.code.text() else: (g.get(500) ?: uint8(0)).text()
+    now out = out + (if out == "": "" else: " ") + b
+    now i = i + 1
+  out
+
+fn counter(mut p: pager.Pager) -> str:
+  g = now p.get(1)
+  if g is os.Rc: return "rc " + g.code.text()
+  int(g.u32Be(24) ?: uint32(0)).text() +
+  "/" +
+  int(g.u32Be(92) ?: uint32(0)).text() +
+  "/" +
+  int(g.u32Be(96) ?: uint32(0)).text()
+
+fn put(mut p: pager.Pager, pgno: int, fill: int in 0..255) -> str:
+  rcText(now p.put(pgno, page(fill)))
+
+// The same steps over any pager: three transactions, a rollback and
+// savepoints. counter2 is the change counter after the second commit,
+// which writes no page 1: "2/2/3054000", or "1/1/3054000" in WAL mode,
+// where pagerWalFrames writes the counter only into a page 1 it commits.
+fn steps[log](start: check.Counts, mut p: pager.Pager, kind: str, counter2: str) -> check.Counts:
+  let counts = start
+  now counts <= same(counts, kind + ": shared lock", rcText(now p.sharedLock()), "ok")
+  now counts <= same(counts, kind + ": empty", p.pageCount().text(), "0")
+  now counts <= same(counts, kind + ": begin", rcText(now p.begin()), "ok")
+  w1 = put(mut p, 1, 1)
+  w2 = put(mut p, 2, 2)
+  w3 = put(mut p, 3, 3)
+  now counts <= same(counts, kind + ": writes", w1 + " " + w2 + " " + w3, "ok ok ok")
+  now counts <= same(counts, kind + ": commit", rcText(now p.commit()), "ok")
+  now counts <= same(counts, kind + ": after commit", pages(mut p), "1 2 3")
+  now counts <= same(counts, kind + ": change counter", counter(mut p), "1/1/3054000")
+  // A rollback drops the transaction.
+  b2 = rcText(now p.begin())
+  w4 = put(mut p, 2, 20)
+  w5 = put(mut p, 4, 40)
+  now counts <= same(
+    counts,
+    kind + ": in a transaction",
+    b2 + " " + w4 + " " + w5 + " " + pages(mut p)
+    "ok ok ok 1 20 3 40"
+  )
+  now counts <= same(
+    counts,
+    kind + ": rollback",
+    rcText(now p.rollback()) + " " + pages(mut p)
+    "ok 1 2 3"
+  )
+  // Savepoints: 0 and 1 open, then rolled back one at a time.
+  b3 = rcText(now p.begin())
+  s1 = rcText(now p.openSavepoint(1))
+  w6 = put(mut p, 2, 21)
+  s2 = rcText(now p.openSavepoint(2))
+  w7 = put(mut p, 4, 41)
+  w8 = put(mut p, 2, 22)
+  w9 = put(mut p, 3, 31)
+  now counts <= same(
+    counts,
+    kind + ": savepoint writes",
+    b3 + s1 + w6 + s2 + w7 + w8 + w9 + " " + pages(mut p)
+    "okokokokokokok 1 22 31 41"
+  )
+  now counts <= same(
+    counts,
+    kind + ": rollback to savepoint 1",
+    rcText(now p.savepoint(true, 1)) + " " + pages(mut p)
+    "ok 1 21 3"
+  )
+  w10 = put(mut p, 3, 32)
+  now counts <= same(
+    counts,
+    kind + ": write after rollback-to",
+    w10 + " " + pages(mut p)
+    "ok 1 21 32"
+  )
+  now counts <= same(
+    counts,
+    kind + ": rollback to savepoint 0",
+    rcText(now p.savepoint(true, 0)) + " " + pages(mut p)
+    "ok 1 2 3"
+  )
+  w11 = put(mut p, 4, 42)
+  now counts <= same(
+    counts,
+    kind + ": release 0",
+    w11 + " " + rcText(now p.savepoint(false, 0)) + " " + pages(mut p)
+    "ok ok 1 2 3 42"
+  )
+  now counts <= same(
+    counts,
+    kind + ": commit after savepoints",
+    rcText(now p.commit()) + " " + pages(mut p)
+    "ok 1 2 3 42"
+  )
+  now counts <= same(counts, kind + ": change counter again", counter(mut p), counter2)
+  // Shrinking: the database ends at page 2.
+  b4 = rcText(now p.begin())
+  t = rcText(now p.truncateImage(2))
+  now counts <= same(
+    counts,
+    kind + ": truncate",
+    b4 + " " + t + " " + rcText(now p.commit()) + " " + pages(mut p)
+    "ok ok ok 1 2"
+  )
+  counts
+
+fn memoryCases[log](start: check.Counts) -> check.Counts:
+  mut p = pager.memory(pageSize())
+  await steps(start, mut p, "memory", "2/2/3054000")
+
+fn fileOptions(seed: int) -> pager.Options:
+  pager.Options(
+    memory: false
+    no_sync: false
+    full_sync: true
+    seed: seed
+    cache_pages: 100
+    omit_journal: false
+    read_only: false
+  )
+
+fn fileSize(mut f: os.File) -> str:
+  s = now f.size()
+  if s is os.Rc: return "rc " + s.code.text()
+  s.text()
+
+fn fileCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  mut p = pager.open(os.memFile() as os.File, os.memFile() as os.File, fileOptions(7), pageSize())
+  now counts <= steps(counts, mut p, "file", "2/2/3054000")
+  mut f = p.file
+  mut j = p.journal
+  now counts <= same(counts, "file: database size", fileSize(mut f), "2048")
+  now counts <= same(counts, "file: journal truncated at commit", fileSize(mut j), "0")
+  // The journal of an open transaction: a header of 512 bytes (setSectorSize:
+  // MemFile says POWERSAFE_OVERWRITE), then one record per page changed, of
+  // 1024 + 8 bytes.
+  mut q = pager.open(f, j, fileOptions(9), pageSize())
+  r1 = rcText(now q.sharedLock())
+  r2 = rcText(now q.begin())
+  r3 = put(mut q, 2, 99)
+  mut jq = q.journal
+  now counts <= same(
+    counts
+    "file: journal of one page",
+    r1 + r2 + r3 + " " + fileSize(mut jq)
+    "okokok 1544"
+  )
+  hdr = now jq.read(0, 28)
+  h = if hdr is os.Rc: Bytes.withCapacity(0) else: hdr.data
+  // Magic and nRec are zero until the commit syncs the journal; then the
+  // nonce, the original size (2 pages), the sector size and page size.
+  now counts <= same(
+    counts
+    "file: journal header before sync",
+    (
+      (h.slice(0, 12) ?: h).hex()
+      + " "
+      + int(h.u32Be(16) ?: uint32(0)).text()
+      + " "
+      + int(h.u32Be(20) ?: uint32(0)).text()
+      + " "
+      + int(h.u32Be(24) ?: uint32(0)).text()
+    )
+    "000000000000000000000000 2 512 1024"
+  )
+  rec = now jq.read(512, 4)
+  now counts <= same(
+    counts
+    "file: the record's page number"
+    if rec is os.Rc: "rc" else: rec.data.hex()
+    "00000002"
+  )
+  now counts <= same(
+    counts
+    "file: rollback",
+    rcText(now q.rollback()) + " " + pages(mut q)
+    "ok 1 2"
+  )
+  // Under no_sync, the magic and an nRec of 0xffffffff are there from the
+  // start (writeJournalHdr), so a crash mid-commit still leaves a hot
+  // journal, played back to its end.
+  mut ns = pager.open(
+    os.memFile() as os.File,
+    os.memFile() as os.File
+    pager.Options(
+      memory: false
+      no_sync: true
+      full_sync: false
+      seed: 5
+      cache_pages: 100
+      omit_journal: false
+      read_only: false
+    )
+    pageSize()
+  )
+  n1 = (
+    rcText(now ns.sharedLock())
+    + rcText(now ns.begin())
+    + put(mut ns, 1, 1)
+    + rcText(now ns.commit())
+  )
+  n2 = rcText(now ns.begin()) + put(mut ns, 1, 7)
+  mut jn = ns.journal
+  nh = now jn.read(0, 12)
+  now counts <= same(
+    counts
+    "file: no_sync journal header",
+    n1 + n2 + " " + (if nh is os.Rc: "rc" else: nh.data.hex())
+    "okokokokokok d9d505f920a163d7ffffffff"
+  )
+  // That journal is hot to a pager that does not hold RESERVED. A
+  // read-only one can't play it back: SQLITE_READONLY_ROLLBACK, and no
+  // lock is kept. A writable one plays it back.
+  ro = pager.Options(
+    memory: false
+    no_sync: false
+    full_sync: true
+    seed: 3
+    cache_pages: 100
+    omit_journal: false
+    read_only: true
+  )
+  mut rp = pager.open(ns.file, jn, ro, pageSize())
+  r4 = rcText(now rp.sharedLock())
+  now counts <= same(
+    counts
+    "file: read-only with a hot journal",
+    r4 + " lock " + rp.lock.text() + " " + rp.readOnly().text()
+    "rc 776 lock 0 true"
+  )
+  mut wp = pager.open(ns.file, jn, fileOptions(3), pageSize())
+  r5 = rcText(now wp.sharedLock())
+  mut jw = wp.journal
+  now counts <= same(
+    counts
+    "file: writable with the same journal",
+    r5 + " " + pages(mut wp) + " " + fileSize(mut jw)
+    "ok 1 0"
+  )
+  // A page taken with no content (PAGER_GET_NOCONTENT), as the B-tree
+  // takes a freelist page freed in an earlier transaction: zeros, though
+  // page 2 is cached, as getPageNormal clears it. Once the journal is open
+  // (page 1 written first, as the B-tree writes the header), neither the
+  // journal nor the savepoint opened since keeps its original. So the
+  // journal holds pages 1 and 3. Rolling back to the savepoint restores
+  // page 3 and leaves page 2 as written.
+  mut nc = pager.open(os.memFile() as os.File, os.memFile() as os.File, fileOptions(13), pageSize())
+  c1 = (
+    rcText(now nc.sharedLock())
+    + rcText(now nc.begin())
+    + put(mut nc, 1, 1)
+    + put(mut nc, 2, 2)
+    + put(mut nc, 3, 3)
+    + rcText(now nc.commit())
+  )
+  c2 = pages(mut nc)
+  c3 = rcText(now nc.begin()) + put(mut nc, 1, 11) + rcText(now nc.openSavepoint(1))
+  z = now nc.getNoContent(2)
+  zt = if z is os.Rc: "rc " + z.code.text() else: (z.get(500) ?: uint8(9)).text()
+  c4 = put(mut nc, 2, 22) + put(mut nc, 3, 33)
+  mut jc = nc.journal
+  js = fileSize(mut jc)
+  c5 = rcText(now nc.savepoint(true, 0)) + " " + pages(mut nc)
+  c6 = rcText(now nc.commit()) + " " + pages(mut nc)
+  now counts <= same(
+    counts
+    "file: a page with no content"
+    f'${c1} ${c2} ${c3} ${zt} ${c4} ${js}, ${c5}, ${c6}'
+    "okokokokokok 1 2 3 okokok 0 okok 2576, ok 11 22 3, ok 11 22 3"
+  )
+  counts
+
+fn setMode(mut p: pager.Pager, mode: int) -> str:
+  m = now p.setJournalMode(mode)
+  m.text()
+
+// The modes each pager keeps, and when a mode can change.
+fn modeCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  mut f = pager.open(os.memFile() as os.File, os.memFile() as os.File, fileOptions(11), pageSize())
+  let got = f.journalMode().text()
+  for m in [1, 0, 5, 2, 4, 3]:
+    now got = got + " " + setMode(mut f, m)
+  now counts <= same(counts, "modes: a file keeps 1 to 4", got, "3 1 1 1 2 4 3")
+  mut mp = pager.memory(pageSize())
+  let gm = mp.journalMode().text()
+  for m in [1, 3, 0, 5, 2, 4]:
+    now gm = gm + " " + setMode(mut mp, m)
+  now counts <= same(counts, "modes: memory keeps 2 and 4", gm, "4 4 4 4 4 2 4")
+  e = pager.ephemeral(pageSize())
+  now counts <= same(
+    counts
+    "modes: an ephemeral database has no journal"
+    e.journalMode().text()
+    "2"
+  )
+  // A write transaction may change the mode until its first write.
+  c1 = rcText(now f.sharedLock()) + rcText(now f.begin())
+  ok1 = f.okToChangeJournalMode()
+  w = put(mut f, 1, 1)
+  ok2 = f.okToChangeJournalMode()
+  ch = setMode(mut f, 1)
+  c2 = rcText(now f.commit())
+  ok3 = f.okToChangeJournalMode()
+  now counts <= same(
+    counts
+    "modes: no change once a transaction writes",
+    c1 + w + c2 + " " + ok1.text() + " " + ok2.text() + " " + ch + " " + ok3.text()
+    "okokokok true false 3 true"
+  )
+
+  // PERSIST: the same steps as TRUNCATE's. The journal keeps its length,
+  // that of the longest transaction (three records), and its header is
+  // zeroed at each commit and rollback.
+  mut ps = pager.open(os.memFile() as os.File, os.memFile() as os.File, fileOptions(13), pageSize())
+  m1 = setMode(mut ps, 1)
+  now counts <= steps(counts, mut ps, "persist", "2/2/3054000")
+  mut pj = ps.journal
+  h = now pj.read(0, 28)
+  now counts <= same(
+    counts
+    "persist: the journal stays, its header zeroed",
+    m1 + " " + fileSize(mut pj) + " " + (if h is os.Rc: "rc" else: h.data.hex()),
+    "1 3608 " + zeros(28).hex()
+  )
+
+  // MEMORY on a file: the same steps, and the journal file is not used.
+  mut mj = pager.open(os.memFile() as os.File, os.memFile() as os.File, fileOptions(15), pageSize())
+  m2 = setMode(mut mj, 4)
+  now counts <= steps(counts, mut mj, "memory journal", "2/2/3054000")
+  mut mjj = mj.journal
+  now counts <= same(counts, "memory journal: no journal file", m2 + " " + fileSize(mut mjj), "4 0")
+
+  // OFF on a file: no journal. A rollback drops the writes, which the
+  // file has not seen; a rollback to a savepoint keeps them, as SQLite
+  // does with no journal to play.
+  mut off = pager.open(
+    os.memFile() as os.File,
+    os.memFile() as os.File
+    fileOptions(17)
+    pageSize()
+  )
+  m3 = setMode(mut off, 2)
+  o1 = (
+    rcText(now off.sharedLock())
+    + rcText(now off.begin())
+    + put(mut off, 1, 1)
+    + put(mut off, 2, 2)
+    + rcText(now off.commit())
+  )
+  o2 = rcText(now off.begin()) + put(mut off, 2, 20) + rcText(now off.rollback())
+  p2 = pages(mut off)
+  o3 = (
+    rcText(now off.begin())
+    + rcText(now off.openSavepoint(1))
+    + put(mut off, 2, 21)
+    + put(mut off, 3, 31)
+    + rcText(now off.savepoint(true, 0))
+  )
+  p3 = pages(mut off)
+  o4 = rcText(now off.commit())
+  mut oj = off.journal
+  now counts <= same(
+    counts
+    "off: file",
+    (
+      m3
+      + " "
+      + o1
+      + " "
+      + o2
+      + " "
+      + p2
+      + ", "
+      + o3
+      + " "
+      + p3
+      + ", "
+      + o4
+      + " "
+      + pages(mut off)
+      + " "
+      + counter(mut off)
+      + ", journal "
+      + fileSize(mut oj)
+    )
+    "2 okokokokok okokok 1 2, okokokokok 1 21 31, ok 1 21 31 2/2/3054000, journal 0"
+  )
+
+  // OFF in memory: a rollback, and a rollback to a savepoint, keep the
+  // writes.
+  mut mo = pager.memory(pageSize())
+  m4 = setMode(mut mo, 2)
+  q1 = (
+    rcText(now mo.sharedLock())
+    + rcText(now mo.begin())
+    + put(mut mo, 1, 1)
+    + rcText(now mo.commit())
+  )
+  q2 = rcText(now mo.begin()) + put(mut mo, 1, 5) + rcText(now mo.rollback())
+  r2 = pages(mut mo)
+  q3 = (
+    rcText(now mo.begin())
+    + rcText(now mo.openSavepoint(1))
+    + put(mut mo, 1, 6)
+    + rcText(now mo.savepoint(true, 0))
+    + rcText(now mo.commit())
+  )
+  now counts <= same(
+    counts
+    "off: memory",
+    m4 + " " + q1 + " " + q2 + " " + r2 + " " + q3 + " " + pages(mut mo)
+    "2 okokokok okokok 5 okokokokok 6"
+  )
+
+  // A hot journal with an nRec of 0xffffffff (no_sync) is read to its
+  // end, and under PERSIST an earlier transaction's records can follow.
+  // A record with another nonce ends the playback, by its checksum
+  // (pager_playback_one_page).
+  mut sj = os.memFile()
+  a = uint32(1001)
+  s1 = now sj.write(0, pager.header(true, a, 4, 512, pageSize(), 512))
+  s2 = now sj.write(512, pager.record(2, page(50), a))
+  s3 = now sj.write(512 + 1032, pager.record(3, page(77), uint32(2002)))
+  now counts <= same(
+    counts
+    "persist: playback stops at another nonce"
+    reopened(startImage(), sj)
+    "1 50 3 4 c0"
+  )
+  counts
+
+fn flagsText(p: pager.Pager) -> str:
+  (if p.opts.no_sync: "n" else: "-") + (if p.opts.full_sync: "f" else: "-") + p.sync_flags.text()
+
+// setFlags, setCacheSize, lockingMode and the file name.
+fn settingCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  // Synchronous OFF, NORMAL, FULL, EXTRA, then FULL with FULLFSYNC:
+  // no_sync, full_sync and the sync flags.
+  mut f = pager.open(os.memFile() as os.File, os.memFile() as os.File, fileOptions(19), pageSize())
+  let got = flagsText(f)
+  for fl in [1, 2, 3, 4, 3 + 8, 2 + 32]:
+    now f.setFlags(fl)
+    now got = got + " " + flagsText(f)
+  now counts <= same(counts, "flags: a file", got, "-f2 n-0 --2 -f2 -f2 -f3 --2")
+  mut mp = pager.memory(pageSize())
+  now mp.setFlags(3 + 8)
+  now counts <= same(counts, "flags: memory never syncs", flagsText(mp), "n-0")
+  // Under synchronous=OFF the journal header is final from the start.
+  now f.setFlags(1)
+  n1 = rcText(now f.sharedLock()) + rcText(now f.begin()) + put(mut f, 1, 1)
+  mut fj = f.journal
+  nh = now fj.read(0, 12)
+  now counts <= same(
+    counts
+    "flags: OFF writes a final header",
+    n1 + " " + (if nh is os.Rc: "rc" else: nh.data.hex())
+    "okokok d9d505f920a163d7ffffffff"
+  )
+  // cache_size: pages, or KiB over each page and its 136 bytes.
+  mut c = pager.open(os.memFile() as os.File, os.memFile() as os.File, fileOptions(21), pageSize())
+  let cs = c.cachePages().text()
+  now c.setCacheSize(-2000)
+  now cs = cs + " " + c.cachePages().text()
+  ps = rcText(now c.setPageSize(4096))
+  now cs = cs + " " + c.cachePages().text()
+  for n in [50, 2000000, 0]:
+    now c.setCacheSize(n)
+    now cs = cs + " " + c.cachePages().text()
+  ps2 = rcText(now c.setPageSize(65536))
+  now c.setCacheSize(-1)
+  now cs = cs + " " + c.cachePages().text()
+  now counts <= same(counts, "cache_size", ps + ps2 + " " + cs, "okok 100 1765 483 50 1000000 0 0")
+  // locking_mode and the file name.
+  now c.setFilename("main.db")
+  now mp.setFilename("x")
+  now counts <= same(
+    counts
+    "locking mode and file name",
+    (
+      c.lockingMode().text()
+      + " "
+      + mp.lockingMode().text()
+      + " '"
+      + c.filename()
+      + "' '"
+      + mp.filename()
+      + "'"
+    )
+    "0 1 'main.db' ''"
+  )
+  counts
+
+fn zeros(n: int) -> Bytes:
+  mut b = Bytes.withCapacity(n)
+  while b.length() < n:
+    now b.push(uint8(0))
+  b
+
+// The transactions the loops cut. "grow": pages 2 and 3 change, 5 and 6
+// are added. "shrink": page 2 changes and the database is cut to two
+// pages, so the commit journals pages 3 and 4 and truncates the file.
+fn transaction(mut p: pager.Pager, shrink: bool) -> null | os.Rc:
+  s = now p.sharedLock()
+  if s is os.Rc: return s
+  b = now p.begin()
+  if b is os.Rc: return b
+  for pgno in (if shrink: [2] else: [2, 3, 5, 6]):
+    w = now p.put(pgno, page(pgno.mul(11, saturate).max(0).min(255)))
+    if w is os.Rc: return w
+  if shrink:
+    t = now p.truncateImage(2)
+    if t is os.Rc: return t
+  now p.commit()
+
+// The pages at offset 500, then page 1's change counter.
+fn state(mut p: pager.Pager) -> str:
+  g = now p.get(1)
+  c = if g is os.Rc: "rc" else: int(g.u32Be(24) ?: uint32(0)).text()
+  pages(mut p) + " c" + c
+
+fn before() -> str:
+  "1 2 3 4 c0"
+
+fn after(shrink: bool) -> str:
+  if shrink: return "1 22 c1"
+  "1 22 33 4 55 66 c1"
+
+fn oneOf(got: str, shrink: bool) -> bool:
+  got == before() or got == after(shrink)
+
+fn kindName(shrink: bool) -> str:
+  if shrink: return "shrink"
+  "grow"
+
+fn modeName(mode: int) -> str:
+  if mode == 1: return ", persist"
+  if mode == 4: return ", memory journal"
+  ""
+
+// The journal the loops start from: empty, or one an earlier transaction
+// left under PERSIST, its first header zeroed, with a header and one
+// record (page 3 as 77s) where the cut transaction's next header would
+// go: 4096 after grow's three records, 5120 after shrink's four. Played
+// back, that record would make a state neither before nor after.
+fn startJournal(stale: bool, shrink: bool) -> os.MemFile:
+  mut j = os.memFile()
+  if not stale: return j
+  at = if shrink: 5120 else: 4096
+  nonce = uint32(24301)
+  w1 = now j.write(at, pager.header(true, nonce, 4, 512, pageSize(), 512))
+  w2 = now j.write(at + 512, pager.record(3, page(77), nonce))
+  j
+
+// The database the loops start from: four pages, committed.
+fn startImage() -> os.MemFile:
+  mut f = os.memFile()
+  for pgno in [1, 2, 3, 4]:
+    at = pgno.sub(1, saturate).mul(pageSize(), saturate)
+    r = now f.write(at, page(pgno.max(0).min(255)))
+  f
+
+fn faultPager(d: fault.Disk, seed: int, mode: int) -> pager.Pager:
+  mut p = pager.open(
+    fault.database(d) as os.File,
+    fault.journal(d) as os.File
+    fileOptions(seed)
+    pageSize()
+  )
+  m = now p.setJournalMode(mode)
+  p
+
+// What a fresh pager reads from these files, after any hot journal is
+// rolled back.
+fn reopened(db: os.MemFile, jrnl: os.MemFile) -> str:
+  mut p = pager.open(db as os.File, jrnl as os.File, fileOptions(1), pageSize())
+  s = now p.sharedLock()
+  if s is os.Rc: return "rc " + s.code.text()
+  state(mut p)
+
+// The operations one transaction takes, with no faults.
+fn operations(d: fault.Disk, shrink: bool, mode: int) -> int:
+  await d.reset(startImage(), os.memFile())
+  mut p = faultPager(d, 3, mode)
+  r = transaction(mut p, shrink)
+  n <= d.count()
+  n
+
+fn crashLoop[log](start: check.Counts, shrink: bool, mode: int, stale: bool) -> check.Counts:
+  let counts = start
+  kind = kindName(shrink) + modeName(mode) + (if stale: " over a stale journal" else: "")
+  d = fault.newDisk()
+  await d.reset(startImage(), startJournal(stale, shrink))
+  mut p0 = faultPager(d, 3, mode)
+  ok = transaction(mut p0, shrink)
+  total <= d.count()
+  db0 <= d.image(0)
+  jr0 <= d.image(1)
+  now counts <= same(
+    counts,
+    "crash " + kind + ": the transaction alone",
+    rcText(ok) + " " + state(mut p0) + ", reopened " + reopened(db0, jr0),
+    "ok " + after(shrink) + ", reopened " + after(shrink)
+  )
+  let bad = 0
+  let runs = 0
+  let olds = 0
+  let n = 1
+  while n <= total and n < 1000:
+    let seed = 1
+    while seed <= 100:
+      await d.reset(startImage(), startJournal(stale, shrink))
+      await d.crashAt(n)
+      mut p = faultPager(d, seed, mode)
+      r = transaction(mut p, shrink)
+      db <= d.afterCrash(0, seed)
+      jr <= d.afterCrash(1, seed)
+      got = reopened(db, jr)
+      now runs = runs.add(1, saturate)
+      if got == before(): now olds = olds.add(1, saturate)
+      if not oneOf(got, shrink):
+        now bad = bad.add(1, saturate)
+        if bad <= 5:
+          _ <= log.out(
+            f'FAIL pager: crash ${kind} at operation ${n} of ${total}, seed ${seed}: ${got}'
+          )
+      now seed = seed + 1
+    now n = n + 1
+  _ <= log.out(
+    f'pager: crash ${kind}: ${total} operations, ${runs} runs, ${olds} read back the old state'
+  )
+  now counts <= same(
+    counts,
+    "crash " + kind + ": every operation, 100 seeds, reads back before or after",
+    bad.text() + " bad of " + runs.text(),
+    "0 bad of " + total.mul(100, saturate).text()
+  )
+  counts
+
+fn errorLoop[log](start: check.Counts, shrink: bool, mode: int) -> check.Counts:
+  let counts = start
+  kind = kindName(shrink) + modeName(mode)
+  d = fault.newDisk()
+  total <= operations(d, shrink, mode)
+  let bad = 0
+  let n = 1
+  while n <= total and n < 1000:
+    for persistent in [false, true]:
+      await d.reset(startImage(), os.memFile())
+      await d.failAt(n, persistent)
+      mut p = faultPager(d, 5, mode)
+      r = transaction(mut p, shrink)
+      // The rollback gives an I/O error or none, never SQLITE_MISUSE; in
+      // the ERROR state it keeps the state, and the unlock that follows,
+      // as the Btree's endTrans with no cursor open, recovers.
+      let rolled = ""
+      if r is os.Rc:
+        rb = now p.rollback()
+        if rb is os.Rc and rb.code % 256 != 10: now rolled = ", rollback rc " + rb.code.text()
+        now p.unlock()
+        // Under MEMORY, a pager that could not recover keeps its lock:
+        // jmem is the only copy of the old pages.
+        if mode == 4 and p.inError() and p.heldLock() == 0:
+          now rolled = rolled + ", the lock dropped with jmem kept"
+      await d.failAt(-1, false)
+      // The same pager, once the faults stop, and a fresh one.
+      s = now p.sharedLock()
+      got = if s is os.Rc: "rc " + s.code.text() else: state(mut p)
+      now p.unlock()
+      db <= d.image(0)
+      jr <= d.image(1)
+      fresh = reopened(db, jr)
+      if (
+        rolled != ""
+        or not oneOf(got, shrink)
+        or not oneOf(fresh, shrink)
+        or (r is null and got != after(shrink))
+      ):
+        now bad = bad.add(1, saturate)
+        if bad <= 5:
+          _ <= log.out(
+            f'FAIL pager: I/O error ${kind} at operation ${n} of ${total} (persistent ${persistent}): ${rcText(r)}${rolled}, then ${got}, fresh ${fresh}'
+          )
+    now n = n + 1
+  now counts <= same(
+    counts,
+    "errors " + kind + ": every operation, once and persistent",
+    bad.text() + " bad"
+    "0 bad"
+  )
+  counts
+
+// The log's size in frames of this test's page size, after its header.
+fn logFrames(mut p: pager.Pager) -> str:
+  mut lf = p.log.file
+  s = now lf.size()
+  if s is os.Rc: return "rc " + s.code.text()
+  if s == 0: return "empty"
+  f'${s.sub(32, saturate) / pageSize().add(24, saturate).max(1)} frames'
+
+fn ckptRow(c: List<int> | os.Rc) -> str:
+  if c is os.Rc: return "rc " + c.code.text()
+  let out = ""
+  for v in c:
+    now out = if out == "": v.text() else: out + "|" + v.text()
+  out
+
+// What a fresh pager over the three files reads: its pages, from the log
+// where it has them.
+fn reopenedLog(db: os.File, jrnl: os.File, lg: os.File) -> str:
+  mut p = pager.openWithLog(db, jrnl, lg, fileOptions(1), pageSize())
+  o = now p.openLog()
+  s = now p.sharedLock()
+  if s is os.Rc: return "rc " + s.code.text()
+  out = pages(mut p)
+  now p.unlock()
+  out
+
+// WAL mode (docs/wal.md, "Tests", item 3): the same steps over a pager
+// whose log is open, as journal_mode=WAL leaves it. Nothing goes into the
+// database file or the journal until a checkpoint, and a fresh pager over
+// the three files reads the pages from the log. A PASSIVE checkpoint
+// copies every frame; the next commit restarts the log at its first frame
+// (walRestartLog), so the file keeps its size. TRUNCATE empties it, and
+// the next commit writes a new header.
+fn walCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  mut p = pager.openWithLog(
+    os.memFile() as os.File,
+    os.memFile() as os.File,
+    os.memFile() as os.File
+    fileOptions(7)
+    pageSize()
+  )
+  now counts <= same(
+    counts
+    "wal: open the log",
+    rcText(now p.openLog()) + " " + p.journalMode().text()
+    "ok 5"
+  )
+  now counts <= steps(counts, mut p, "wal", "1/1/3054000")
+  mut f = p.file
+  mut j = p.journal
+  now p.unlock()
+  frames = logFrames(mut p)
+  now counts <= same(
+    counts
+    "wal: only the log is written",
+    fileSize(mut f) + " " + fileSize(mut j) + " " + frames
+    "0 0 7 frames"
+  )
+  now counts <= same(
+    counts
+    "wal: a fresh pager reads the log"
+    reopenedLog(p.file, p.journal, p.log.file)
+    "1 2"
+  )
+  c1 = now p.checkpoint(0)
+  mut f2 = p.file
+  now counts <= same(
+    counts
+    "wal: passive",
+    ckptRow(c1) + " " + fileSize(mut f2),
+    "0|" + frames.replace(" frames", "") + "|" + frames.replace(" frames", "") + " 2048"
+  )
+  w = rcText(now p.sharedLock()) + rcText(now p.begin()) + put(mut p, 2, 7) + rcText(now p.commit())
+  now p.unlock()
+  size_after = logFrames(mut p)
+  mx = p.log.hdr.mx_frame
+  now counts <= same(
+    counts
+    "wal: the next commit restarts the log"
+    f'${w} ${size_after}, frame ${mx}, ${rcText(now p.sharedLock())} ${pages(mut p)}'
+    f'okokokok ${frames}, frame 1, ok 1 7'
+  )
+  now p.unlock()
+  c2 = now p.checkpoint(3)
+  now counts <= same(counts, "wal: truncate", ckptRow(c2) + " " + logFrames(mut p), "0|0|0 empty")
+  w2 = (
+    rcText(now p.sharedLock())
+    + rcText(now p.begin())
+    + put(mut p, 1, 9)
+    + rcText(now p.commit())
+  )
+  now p.unlock()
+  now counts <= same(
+    counts
+    "wal: a commit after truncate",
+    w2 + " " + logFrames(mut p)
+    "okokokok 1 frames"
+  )
+  now counts <= same(counts, "wal: read back", reopenedLog(p.file, p.journal, p.log.file), "9 7")
+  counts

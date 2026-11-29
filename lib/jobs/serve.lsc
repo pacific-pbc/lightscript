@@ -1,0 +1,963 @@
+// `jobs.serve(cfg)`: the jobs server's listeners, connections and timer
+// (server.lsc has the why; servecore.lsc owns the state).
+//
+// Three doors, each serving only its own routes: the worker
+// port and the forge port on 127.0.0.1 (systemd sockets on the tailnet
+// address forward to each, admitting the worker hosts and the forge), and
+// admin, a unix socket in the state folder (mode 0700), whose every
+// connection is checked against the folder's owner's uid.
+// A connection carries one request and is closed after its answer. A log
+// line names the door, the method, the path, the status, the caller and
+// the time taken, never a body or a token.
+//
+// Each request is read, matched and answered on lsc/web (docs/l10-web.md,
+// "The connection loop" and "Routes"): `web.connectionWith` reads it under
+// this server's own limits, one `web.Router` per door matches its method
+// and path to a route, and `Connection.send` writes the reply. The routes'
+// handlers are unchanged, and every answer is the hand router's, byte for
+// byte: the status, the headers (`Content-Type: application/json`, then
+// `Connection: close`), the body, and lsc/http's own refusals
+// (`PlainRefused`), the 413 included (`PlainTooLarge`).
+// lib/jobs/tests/router_cases.lsc holds both routers to a recorded corpus
+// on each door. What differs:
+// 1. Nothing that a request can see. The one other answer is the 500 sent
+//    when lsc/http refuses to encode a reply, which no reply here can
+//    reach (fixed headers, statuses lsc/http knows): lsc/web sends its
+//    bodiless 500 where the hand router sent `http.encodeServerError`.
+// 2. No door refuses a browser's `Origin` (lsc/web's App does; its Router,
+//    used here, does not): the worker and forge ports listen on 127.0.0.1,
+//    reached only through systemd sockets that admit the worker hosts and
+//    the forge (the tailnet's rules), and admin is a unix socket in a 0700
+//    folder, so no browser page can reach a door. No body's Content-Type
+//    is checked, as before (the forge sends JSON; workers and lsc-jobs
+//    send application/json).
+// 3. Routes match the path as sent, with the query cut off as before: each
+//    pattern is literal, so a percent-escape or a trailing slash matches
+//    none, and a route answers only its own method (lsc/web's router also
+//    gives a GET route HEAD; here HEAD gets the hand router's 404).
+//
+// Rollback switch: `ServeConfig.router` "old" (JOBS_ROUTER=old in the
+// unit's environment) reads, matches and writes as before (`handConnection`,
+// `handRoute`). The hand router's code and the switch go 7 days after the
+// lsc/web router is live on the server's host with no rollback (the PR's file names
+// the date and who deletes them).
+
+import http
+import json
+import time
+import web
+
+// Which listener a connection came in on.
+pub type Door = .worker | .forge | .admin
+
+struct Incoming:
+  door: Door
+  s: Stream
+
+// Each door's routes on lsc/web's router, built once at start. A route's
+// name is what `route` dispatches on.
+pub struct DoorRouters:
+  worker: web.Router
+  forge: web.Router
+  admin: web.Router
+
+pub fn doorRouters() -> DoorRouters:
+  DoorRouters(
+    worker: web.router().add(
+      "POST"
+      "/v1/fetch"
+      "fetch"
+    ).add(
+      "POST"
+      "/v1/start"
+      "start"
+    ).add(
+      "POST"
+      "/v1/beat"
+      "beat"
+    ).add(
+      "POST"
+      "/v1/started"
+      "started"
+    ).add("POST", "/v1/end", "end").add("POST", "/v1/enqueue", "enqueue")
+    forge: web.router().add("POST", "/forge", "forge")
+    admin: web.router().add(
+      "GET"
+      "/v1/jobs"
+      "jobs"
+    ).add(
+      "GET"
+      "/v1/triggers"
+      "triggers"
+    ).add(
+      "POST"
+      "/v1/cancel"
+      "cancel"
+    ).add(
+      "POST"
+      "/v1/retry"
+      "retry"
+    ).add("POST", "/v1/ping", "ping").add("POST", "/v1/triggers", "switch")
+  )
+
+// The route `door`'s router names for `method` and `path`, or "" when it
+// names none. Only an exact match counts: the route's own method (not HEAD
+// for a GET route) and a literal path.
+pub fn routeName(routers: DoorRouters, door: Door, method: str, path: str) -> str:
+  r = if door == .worker: routers.worker elif door == .forge: routers.forge else: routers.admin
+  found = r.match(method, path)
+  if found is web.RouteMatch and found.method == method: return found.name
+  ""
+
+// How many connections are answered at once: the tasks of the pool,
+// started once (a task per connection stays on its block's list for the
+// server's life). A long-poll
+// fetch holds one for up to its wait; v1 has two workers, each with one
+// fetch out, so 64 leaves room for the forge's bursts and admin. More wait
+// in the accept channel, then in the listener's backlog.
+pub fn connectionTasks() -> int:
+  64
+
+// Each read of a request waits at most this long, and a request's body is
+// at most `bodyBytes(door)`. Harm prevented: a client that sends nothing,
+// or a huge body, holding a pool task or the server's memory; when hit,
+// the connection gets a 4xx and is closed, and the log says so.
+pub fn readTimeoutMs() -> int:
+  10_000
+
+pub fn bodyBytes(door: Door) -> int:
+  // The forge's push payloads are tens of KB (autowake allows 2 MiB).
+  if door == .forge:
+    2_097_152
+  else:
+    65_536
+
+// Runs the jobs server until its log breaks: the first sync a handler
+// waits on that answers an error stops the writer (waitSynced,
+// CoreState.failLog); a failed commit no handler waits on (the timer's
+// rescues, prunes and notices, a flood notice, a compaction) stops it at
+// the next one a handler waits on, since the writer answers every later
+// batch with that error. The writer's run then returns the error,
+// `tasks.all` stops the other tasks, this returns it, `lsc-jobs serve`
+// exits 2, and the unit's Restart=always starts it again, whose replay
+// reads the log. A listener's accept error is logged and retried (a full
+// file table passes). The store gets `fs` under the state folder alone.
+pub fn serve[fs, clock, random, listen, task, log](cfg: ServeConfig) -> null | IoError:
+  bad = checkConfig(cfg)
+  if bad is InvalidError: return bad
+  await fs.makeDirs(cfg.state_dir, mode: 0o700)!
+  info <= fs.info(cfg.state_dir)
+  i = info!
+  if not i.mine or i.mode.bitAnd(0o077) != 0:
+    return PermissionError(message: cfg.state_dir + ": must be owned by this user, mode 0700")
+  owner_uid = i.uid
+  // The ports first, before the log is touched: a server already on them
+  // stops this start here.
+  wl <= listen.tcp(Port(cfg.worker_port))
+  if wl is IoError:
+    return OtherIoError(
+      message: f'127.0.0.1:${cfg.worker_port}: ${wl.message} (does a server already run?); nothing was touched'
+    )
+  fl <= listen.tcp(Port(cfg.forge_port))
+  if fl is IoError: return OtherIoError(message: f'127.0.0.1:${cfg.forge_port}: ${fl.message}')
+  sock = cfg.state_dir + "/admin.sock"
+  gone <= fs.remove(sock)
+  if gone is IoError and not (gone is NotFoundError): return gone
+  al <= listen.unix(sock)
+  if al is IoError: return OtherIoError(message: sock + ": " + al.message)
+  tokens <= readTokens(cfg.credentials_dir, cfg.callers)
+  t = tokens!
+  opened <= openLog[
+    fs.under(cfg.state_dir)
+  ](
+    cfg.state_dir
+    clock.nowMs()
+    clock.monoMs()
+    limit_bytes: cfg.log_limit_bytes
+    sync_within_ms: cfg.sync_within_ms
+  )
+  if opened is LogError:
+    return OtherIoError(message: cfg.state_dir + ": the log was left as it is: " + opened.message)
+  o = opened!
+  r = o.replayed
+  // A torn or damaged tail was cut from the log: say so loudly; its bytes
+  // are kept beside it (store.lsc, replayLog).
+  if r.dropped_bytes > 0:
+    await say(
+      f'LOG CUT: ${r.dropped_bytes} bytes after the last whole record were cut from the log and kept in ${r.kept_in}'
+    )
+  core = JobsCore()
+  await core.setUp(cfg, r.state, o.writer)
+  snap_kick = Channel<bool>(capacity: 1)
+  await core.useSnapshotKick(snap_kick)
+  sizes <= core.sizes()
+  (waiting, running, _) = sizes
+  missing = if t.missing.length() == 0: "" else: f', no credential for ${t.missing.join(", ")}'
+  await say(
+    f'serve${if cfg.build == "": "" else: " " + cfg.build}: worker 127.0.0.1:${cfg.worker_port}, forge 127.0.0.1:${cfg.forge_port}, admin ${sock}; ${r.records} records replayed (${r.good_bytes} bytes); ${waiting} waiting, ${running} running; ${t.by_hash.length()} callers${missing}; protocol ${proto_oldest} to ${proto_version}'
+  )
+  conns = Channel<Incoming>(capacity: 1024)
+  kick = Channel<bool>(capacity: 1)
+  routers = doorRouters()
+  tasks.all:
+    task o.writer.run[fs.under(cfg.state_dir), task, clock](r.good_bytes, cfg.store_fault)!
+    task timerLoop(core, kick, cfg.health_path)
+    task snapshotLoop(core, snap_kick)
+    task acceptLoop(wl, .worker, conns)
+    task acceptLoop(fl, .forge, conns)
+    task acceptLoop(al, .admin, conns)
+    let n = 0
+    while n < connectionTasks():
+      task connectionTask(cfg, core, t, owner_uid, conns, kick, routers)
+      now n = n.add(1, saturate)
+    // RunOnStart: each follower's trigger once,
+    // coalesced, so an event the forge sent while the server was down is
+    // followed now.
+    task runOnStart(cfg, core, kick)
+  null
+
+fn say[clock, log](line: str):
+  _ <= log.err(time.formatMs(clock.nowMs()) + " jobs " + line)
+
+fn sayLines[clock, log](core: JobsCore):
+  lines <= core.takeLines()
+  for l in lines:
+    await say(l)
+
+fn runOnStart[clock, log](cfg: ServeConfig, core: JobsCore, kick: Channel<bool>):
+  mut everyone: List<Follower> = []
+  for f in cfg.followers:
+    if f.on_push or f.on_release: now everyone.push(f)
+  got <= core.triggerFollowers(everyone, clock.nowMs(), clock.monoMs())
+  await sayLines(core)
+  if got is Busy:
+    await say("run on start: " + got.why)
+    return
+  if got is FloodAnswer:
+    await say("run on start: refused by the flood limit")
+    return
+  for ch in got:
+    synced <= waitSynced(core, ch)
+    if synced is IoError:
+      await say("run on start: the log did not sync: " + synced.message)
+      return
+  _ <= kick.trySend(true)
+  await say(f'run on start: ${everyone.length()} followers triggered')
+
+// Builds each compaction's snapshot a chunk per core call (servecore.lsc,
+// snapshotStep), with a 1 ms pause between calls, so the calls waiting on
+// the core are answered between chunks.
+pub fn snapshotLoop[clock, log](core: JobsCore, kick: Channel<bool>):
+  while true:
+    got <= kick.receive()
+    if got == null: return
+    while true:
+      more <= core.snapshotStep()
+      if not more: break
+      await clock.sleepMs(1)
+    await sayLines(core)
+
+// The due-time timer: one wait set to the earliest due
+// time, rescue deadline or prune, never a fixed tick; a call that may
+// bring a time nearer kicks it.
+fn timerLoop[fs, clock, log](core: JobsCore, kick: Channel<bool>, health_path: str):
+  let wrote_mono = -1_000_000
+  let failed_mono = -1_000_000
+  while true:
+    t0 = clock.monoNs()
+    d <= core.onTimer(clock.nowMs(), clock.monoMs())
+    took_us = clock.monoNs().sub(t0, saturate) / 1000
+    await sayLines(core)
+    // Once a minute, the prune's line: what it pruned and how long the
+    // timer's call to the core took, its wait for the core included, so
+    // the tick held the core at most that long; the number to read for its
+    // stall.
+    pruned <= core.takePruned()
+    if pruned >= 0: await say(f'prune: ${pruned} jobs; the tick took ${took_us} us')
+    // At most a minute, so a clock step or a missed kick costs no more;
+    // at most 30 s while the health file is on, so it is never older.
+    let most = 60_000
+    if health_path != "":
+      now most = health_wake_ms
+      mono = clock.monoMs()
+      if mono.sub(wrote_mono, saturate) >= health_every_ms:
+        now wrote_mono = mono
+        h <= core.health(clock.nowMs(), mono)
+        got <= writeHealth[fs.under(dirOf(health_path))](health_path, h)
+        if got is IoError and mono.sub(failed_mono, saturate) >= 60_000:
+          now failed_mono = mono
+          await say(f'health: ${health_path} not written: ${got.message}')
+    wait = (d ?: most).max(1).min(most)
+    _ <= kick.receive(timeout_ms: wait)
+
+// The health file's pace (`ServeConfig.health_path`): written at most
+// every 5 s, so a busy queue's ticks don't each write it, and the timer
+// wakes at least every 30 s, so the host's health check's 2-minute limit holds
+// four writes.
+const health_every_ms = 5_000
+const health_wake_ms = 30_000
+
+// The folder `path` is in.
+fn dirOf(path: str) -> str:
+  i = path.lastIndexOf("/") ?: return "."
+  if i == 0: return "/"
+  path.slice(0, i) ?: "."
+
+// Writes `h` to `path` as JSON, mode 0644, through a rename.
+fn writeHealth[fs](path: str, h: Health) -> null | IoError:
+  text = json.encode<Health>(h)
+  next = path + ".next"
+  await fs.writeText(next, text + "\n", mode: 0o644)!
+  await fs.rename(next, path)!
+  null
+
+fn acceptLoop[clock, log](l: Listener, door: Door, conns: Channel<Incoming>):
+  let server = l
+  while true:
+    accepted <= server.accept(timeout_ms: 5000)
+    if accepted is IoError:
+      if not (accepted is TimedOutError):
+        await say(f'${door} accept: ${accepted.message}; again in 200 ms')
+        await clock.sleepMs(200)
+      continue
+    sent <= conns.send(Incoming(door: door, s: accepted))
+    if sent is ChannelClosed: break
+  now server.close()
+
+fn connectionTask[clock, random, log](
+  cfg: ServeConfig
+  core: JobsCore
+  t: Tokens
+  owner_uid: int
+  conns: Channel<Incoming>
+  kick: Channel<bool>
+  routers: DoorRouters
+):
+  while c <:= conns.receive():
+    let s = c.s
+    started = clock.monoMs()
+    line <= connection(cfg, core, t, owner_uid, c.door, s, kick, routers)
+    now s.close()
+    await sayLines(core)
+    if line != "": await say(f'${line} ${clock.monoMs() - started} ms')
+
+// An answer: its status and JSON body, and what the log line says of the
+// caller.
+struct Reply:
+  status: int
+  body: str
+  who: str = "-"
+
+// A reply of encoded JSON; an encoding that failed is a 500.
+fn jsonReply(status: int, text: str | json.JsonError, who: str) -> Reply:
+  if text is json.JsonError: return Reply(status: 500, body: "{}", who: who)
+  Reply(status: status, body: text, who: who)
+
+fn refuse(status: int, why: str, who: str) -> Reply:
+  jsonReply(status, json.encode<Refusal>(Refusal(proto: proto_version, error: why)), who)
+
+// The bytes of a `status` reply with `body` to a `method` request. One lsc/http
+// refuses goes out as its 500, bodiless for HEAD (RFC 9110 section 9.3.2).
+// The hand router's (JOBS_ROUTER=old).
+pub fn replyBytes(method: str, status: int, body: str) -> Bytes:
+  headers = [
+    http.Header(name: "Content-Type", value: "application/json")
+    http.Header(name: "Connection", value: "close")
+  ]
+  encoded = http.encodeAnswer(method, status, http.reasonPhrase(status), headers, body.bytes())
+  if encoded is http.ResponseBytes: return encoded.bytes
+  http.encodeServerError(head_only: method == "HEAD")
+
+fn writeReply(s: Stream, method: str, r: Reply):
+  _ <= s.write(replyBytes(method, r.status, r.body))
+
+// A reply as lsc/web's, with the hand router's headers in its order:
+// `Content-Type: application/json`, then `Connection: close`, which
+// `web.encodeReply` adds itself to a request that does not keep the
+// connection alive, and which closes it after the reply either way.
+fn webReply(r: Reply, keep_alive: bool) -> web.Reply:
+  mut headers = [http.Header(name: "Content-Type", value: "application/json")]
+  if keep_alive: now headers.push(http.Header(name: "Connection", value: "close"))
+  web.Reply(status: r.status, headers: headers, body: r.body.bytes())
+
+// The bytes lsc/web writes for `webReply`: what `replyBytes` gives the
+// hand router (lib/jobs/tests/router_cases.lsc compares them).
+pub fn webReplyBytes(method: str, status: int, body: str, keep_alive: bool) -> Bytes:
+  web.encodeReply(webReply(Reply(status: status, body: body), keep_alive), method, keep_alive).bytes
+
+// lsc/http's own plain-text answer to every other request it refuses
+// (`RequestLimits.refused`), as the hand-written server sent it, in place
+// of lsc/web's default RFC 9457 problem (`web.requestRefused()`): the
+// same bytes as `http.encodeRefusal`. It goes with the hand router
+// (JOBS_ROUTER=old), and goes when it does.
+pub struct PlainRefused impl http.Refused:
+  fn reply(self, status: int, message: str) -> http.Refusal:
+    http.Refusal(
+      status: status
+      headers: [http.Header(name: "Content-Type", value: "text/plain; charset=utf-8")]
+      body: (message + "\n").bytes()
+    )
+
+// lsc/http's own plain-text 413 for a body past the door's limit, given as
+// the connection's hook so the answer is the hand router's: lsc/web's
+// default is its RFC 9457 problem (`web.bodyTooLarge()`). lsc/http puts
+// `Connection: close` first, as in its own refusal.
+pub struct PlainTooLarge impl http.BodyTooLarge:
+  fn reply(self, limit: int, length: int) -> http.Refusal:
+    http.Refusal(
+      status: 413
+      headers: [http.Header(name: "Content-Type", value: "text/plain; charset=utf-8")]
+      body: f'the body is longer than ${limit} bytes\n'.bytes()
+    )
+
+// What one request on `door` may take: 16 KiB of head, 100 header lines,
+// the door's body (`bodyBytes`), `readTimeoutMs` a read. `hooked` sets the
+// 413 and refusal hooks (`PlainTooLarge`, `PlainRefused`) lsc/web's
+// connection would otherwise fill with its problems.
+pub fn requestLimits(door: Door, hooked: bool) -> http.RequestLimits:
+  http.RequestLimits(
+    head_bytes: 16384
+    header_lines: 100
+    body_bytes: bodyBytes(door)
+    read_timeout_ms: readTimeoutMs()
+    body_too_large: if hooked: PlainTooLarge() as http.BodyTooLarge else: null
+    refused: if hooked: PlainRefused() as http.Refused else: null
+  )
+
+// One connection: one request read, routed by door, answered. Gives the
+// log line ("" for a connection that sent nothing).
+fn connection[clock, random](
+  cfg: ServeConfig
+  core: JobsCore
+  t: Tokens
+  owner_uid: int
+  door: Door
+  s: Stream
+  kick: Channel<bool>
+  routers: DoorRouters
+) -> str:
+  if door == .admin:
+    peer = s.peer()
+    if peer is IoError: return f'admin: no peer: ${peer.message}; closed'
+    if peer.uid != owner_uid:
+      return f'admin: uid ${peer.uid} is not the server uid ${owner_uid}; closed'
+  if cfg.router == "old":
+    line <= handConnection(cfg, core, t, door, s, kick)
+    return line
+  mut conn = web.connectionWith(s, requestLimits(door, true))
+  got <= (now conn.next())
+  req = got ?: return endedLine(door, conn.ended)
+  method = req.method
+  (path, query) = req.target.cut("?") ?: (req.target, "")
+  name = routeName(routers, door, method, path)
+  r <= route(cfg, core, t, door, name, method, path, query, req.headers, req.body, kick)
+  // The write's result is dropped, as the hand router drops it, so the
+  // log line is the same on both (a failed write is the client's closed
+  // connection, which the next request shows).
+  _ <= now conn.send(req, webReply(r, req.keep_alive))
+  f'${door} ${method} ${path} ${r.status} ${r.who}'
+
+// The log line of a connection that gave no request, from
+// `Connection.ended`: "" for a client that closed first, `<door> refused:
+// <status> <message>` or `<door> read: <message>`, the hand router's.
+pub fn endedLine(door: Door, ended: str) -> str:
+  if ended == "": return ""
+  f'${door} ${ended}'
+
+// The hand router's connection (JOBS_ROUTER=old): read with lsc/http,
+// matched by hand (`handRoute`), written with `replyBytes`.
+fn handConnection[clock, random](
+  cfg: ServeConfig
+  core: JobsCore
+  t: Tokens
+  door: Door
+  s: Stream
+  kick: Channel<bool>
+) -> str:
+  got <= http.readRequest(s, Bytes(), requestLimits(door, false))
+  if got is null: return ""
+  if got is http.RequestError:
+    _ <= s.write(http.encodeRefusal(got))
+    return f'${door} refused: ${got.status} ${got.message}'
+  if got is IoError: return f'${door} read: ${got.message}'
+  req = got
+  method = req.head.method
+  (path, query) = req.head.target.cut("?") ?: (req.head.target, "")
+  name = handRoute(door, method, path)
+  r <= route(cfg, core, t, door, name, method, path, query, req.head.headers, req.body, kick)
+  await writeReply(s, method, r)
+  f'${door} ${method} ${path} ${r.status} ${r.who}'
+
+// The hand router's match: the route's name, as `doorRouters` names it,
+// or "".
+pub fn handRoute(door: Door, method: str, path: str) -> str:
+  if door == .forge:
+    if method == "POST" and path == "/forge": return "forge"
+    return ""
+  if door == .admin:
+    if method == "GET" and path == "/v1/jobs": return "jobs"
+    if method == "GET" and path == "/v1/triggers": return "triggers"
+    if method != "POST": return ""
+    if path == "/v1/cancel": return "cancel"
+    if path == "/v1/retry": return "retry"
+    if path == "/v1/ping": return "ping"
+    if path == "/v1/triggers": return "switch"
+    return ""
+  if method != "POST": return ""
+  if path == "/v1/fetch": return "fetch"
+  if path == "/v1/start": return "start"
+  if path == "/v1/beat": return "beat"
+  if path == "/v1/started": return "started"
+  if path == "/v1/end": return "end"
+  if path == "/v1/enqueue": return "enqueue"
+  ""
+
+// The answer to a request on `door` that the router matched to `name`
+// ("" when none): the route's handler, or the door's refusal.
+fn route[clock, random](
+  cfg: ServeConfig
+  core: JobsCore
+  t: Tokens
+  door: Door
+  name: str
+  method: str
+  path: str
+  query: str
+  headers: http.Headers
+  body: Bytes
+  kick: Channel<bool>
+) -> Reply:
+  if door == .forge:
+    if name != "forge": return refuse(404, "this port serves POST /forge only", "forge")
+    r <= forgeRoute(cfg, core, headers, body, kick)
+    return r
+  if door == .admin:
+    r <= adminRoute(cfg, core, name, method, path, query, body, kick)
+    return r
+  if method != "POST": return refuse(405, "the worker port takes POST only", "-")
+  caller = callerOf(t, headers.get("authorization"))
+  k = caller ?: return refuse(401, "no token, or one this server doesn't know", "-")
+  if name == "fetch":
+    r <= fetchRoute(core, k, body, kick, cfg.fetch_wait_most_ms)
+    return r
+  if name == "start":
+    r <= startRoute(core, k, body, kick)
+    return r
+  if name == "beat":
+    r <= beatRoute(core, k, body)
+    return r
+  if name == "started":
+    r <= startedRoute(core, k, body)
+    return r
+  if name == "end":
+    r <= endRoute(core, k, body, kick)
+    return r
+  if name == "enqueue":
+    r <= enqueueRoute(cfg, core, k, body, kick)
+    return r
+  refuse(404, "no such route: " + path, k.name)
+
+// The version an exchange uses, or the 409 that says none is.
+fn versionOf(theirs: int, who: str) -> int | Reply:
+  used = protoUsed(theirs)
+  if u := used: return u
+  refuse(
+    409
+    f'protocol versions too far apart: the caller speaks ${theirs}, this server ${proto_oldest} to ${proto_version}'
+    who
+  )
+
+// Waits for a commit's sync. An error stops the writer (failLog), so the
+// server exits and its unit restarts it. A Synced that says the log wants
+// compacting asks for one (store.lsc: each batch's reply says so until a
+// compaction has run; compactLog sends one at a time).
+fn waitSynced[clock](core: JobsCore, ch: Channel<Synced | IoError>) -> null | IoError:
+  got <= ch.receive()
+  if got is null:
+    e = OtherIoError(message: "the log writer stopped")
+    await core.failLog(e)
+    return e
+  if got is IoError:
+    await core.failLog(got)
+    return got
+  if got.compact_due: _ <= core.compactLog(got.log_bytes, clock.monoMs())
+  null
+
+fn busy(why: str, who: str) -> Reply:
+  refuse(503, why + "; try again", who)
+
+// ---- the worker port ----------------------------------------------------------
+
+fn fetchRoute[clock, random](
+  core: JobsCore
+  k: Caller
+  body: Bytes
+  kick: Channel<bool>
+  wait_most_ms: int in 1..60_000
+) -> Reply:
+  r = json.decode<FetchRequest>(body.textLossy())
+  if r is json.DecodeError: return refuse(400, "a fetch that doesn't read: " + r.message, k.name)
+  v = versionOf(r.proto, k.name)
+  if v is Reply: return v
+  host = k.host ?: return refuse(403, "this token fetches nothing", k.name)
+  allowed = queuesOf(k)
+  for q in r.queues:
+    if not allowed.contains(q): return refuse(403, f'this token may not fetch queue ${q}', k.name)
+  mut tokens: List<Secret<str>> = []
+  mut hashes: List<str> = []
+  while tokens.length() < r.max:
+    drawn <= random.token(bytes: 32)
+    if drawn is IoError: return busy("no random bytes: " + drawn.message, k.name)
+    now tokens.push(Secret(drawn))
+    now hashes.push(tokenHash(drawn))
+  reply = Channel<Grant>(capacity: 1)
+  got <= core.leaseOrWait(
+    host
+    r.queues
+    r.kinds
+    tokens
+    hashes
+    clock.nowMs()
+    clock.monoMs()
+    reply
+  )
+  let grant: Grant | null = null
+  if got is Busy: return busy(got.why, k.name)
+  if got is Grant: now grant = got
+  if got is Waiting:
+    wait = r.wait_ms.min(wait_most_ms)
+    came <= reply.receive(timeout_ms: wait)
+    if came is Grant:
+      now grant = came
+    else:
+      still <= core.leaveLine(got.id)
+      if not still:
+        // A grant was sent between the wait's end and the unwait.
+        late <= reply.receive(timeout_ms: 1000)
+        if late is Grant: now grant = late
+  mut wire: List<WireJob> = []
+  if g := grant:
+    synced <= waitSynced(core, g.synced)
+    if synced is IoError: return busy("the log did not sync: " + synced.message, k.name)
+    _ <= kick.trySend(true)
+    let i = 0
+    for j in g.jobs:
+      lease = g.tokens.get(i) ?: Secret("")
+      now wire.push(
+        WireJob(
+          id: j.id
+          kind: j.kind
+          queue: j.queue
+          args: j.args
+          attempt: j.attempt.add(1, saturate)
+          max_attempts: j.max_attempts
+          timeout_ms: j.timeout_ms
+          created_ms: j.created_ms
+          lease: lease
+        )
+      )
+      now i = i.add(1, saturate)
+  units <= core.unitsOn(host)
+  jsonReply(200, json.encode<FetchAnswer>(FetchAnswer(proto: v, jobs: wire, units: units)), k.name)
+
+fn pulseText(p: Pulse) -> str:
+  p.text()
+
+fn startRoute[clock](core: JobsCore, k: Caller, body: Bytes, kick: Channel<bool>) -> Reply:
+  r = json.decode<LeaseRequest>(body.textLossy())
+  if r is json.DecodeError: return refuse(400, "a start that doesn't read: " + r.message, k.name)
+  v = versionOf(r.proto, k.name)
+  if v is Reply: return v
+  host = k.host ?: return refuse(403, "this token runs nothing", k.name)
+  got <= core.firstBeat(r.id, tokenHash(r.lease.reveal()), clock.nowMs(), clock.monoMs())
+  if got is Busy: return busy(got.why, k.name)
+  let pulse = Pulse.lost
+  if got is Ready: now pulse = got.pulse
+  if got is Submitted:
+    synced <= waitSynced(core, got.synced)
+    if synced is IoError: return busy("the log did not sync: " + synced.message, k.name)
+    _ <= kick.trySend(true)
+    now pulse = got.pulse
+  units <= core.unitsOn(host)
+  jsonReply(
+    200
+    json.encode<PulseAnswer>(PulseAnswer(proto: v, pulse: pulseText(pulse), units: units))
+    k.name
+  )
+
+fn beatRoute[clock](core: JobsCore, k: Caller, body: Bytes) -> Reply:
+  r = json.decode<LeaseRequest>(body.textLossy())
+  if r is json.DecodeError:
+    return refuse(400, "a heartbeat that doesn't read: " + r.message, k.name)
+  v = versionOf(r.proto, k.name)
+  if v is Reply: return v
+  host = k.host ?: return refuse(403, "this token runs nothing", k.name)
+  p <= core.heartbeat(r.id, tokenHash(r.lease.reveal()), clock.monoMs())
+  units <= core.unitsOn(host)
+  jsonReply(
+    200
+    json.encode<PulseAnswer>(PulseAnswer(proto: v, pulse: pulseText(p), units: units))
+    k.name
+  )
+
+// `POST /v1/started`: the start report the worker sends as the body starts.
+// Answered as a beat is.
+fn startedRoute[clock](core: JobsCore, k: Caller, body: Bytes) -> Reply:
+  r = json.decode<LeaseRequest>(body.textLossy())
+  if r is json.DecodeError:
+    return refuse(400, "a start report that doesn't read: " + r.message, k.name)
+  v = versionOf(r.proto, k.name)
+  if v is Reply: return v
+  host = k.host ?: return refuse(403, "this token runs nothing", k.name)
+  p <= core.startReport(r.id, tokenHash(r.lease.reveal()), clock.nowMs())
+  units <= core.unitsOn(host)
+  jsonReply(
+    200
+    json.encode<PulseAnswer>(PulseAnswer(proto: v, pulse: pulseText(p), units: units))
+    k.name
+  )
+
+fn endRoute[clock, random](core: JobsCore, k: Caller, body: Bytes, kick: Channel<bool>) -> Reply:
+  r = json.decode<EndRequest>(body.textLossy())
+  if r is json.DecodeError: return refuse(400, "an end that doesn't read: " + r.message, k.name)
+  v = versionOf(r.proto, k.name)
+  if v is Reply: return v
+  if k.host == null: return refuse(403, "this token runs nothing", k.name)
+  o = outcomeOf(r.outcome)
+  if o is str: return refuse(400, o, k.name)
+  jitter <= random.int(-100, 100)
+  if jitter is IoError: return busy("no random bytes: " + jitter.message, k.name)
+  got <= core.endRun(r.id, tokenHash(r.lease.reveal()), o, clock.nowMs(), clock.monoMs(), jitter)
+  if got is Busy: return busy(got.why, k.name)
+  let pulse = Pulse.lost
+  if got is Ready: now pulse = got.pulse
+  if got is Submitted:
+    synced <= waitSynced(core, got.synced)
+    if synced is IoError: return busy("the log did not sync: " + synced.message, k.name)
+    now pulse = got.pulse
+  _ <= kick.trySend(true)
+  jsonReply(200, json.encode<EndAnswer>(EndAnswer(proto: v, pulse: pulseText(pulse))), k.name)
+
+fn enqueueRoute[clock](
+  cfg: ServeConfig
+  core: JobsCore
+  k: Caller
+  body: Bytes
+  kick: Channel<bool>
+) -> Reply:
+  r = json.decode<EnqueueWire>(body.textLossy())
+  if r is json.DecodeError: return refuse(400, "an enqueue that doesn't read: " + r.message, k.name)
+  v = versionOf(r.proto, k.name)
+  if v is Reply: return v
+  if not k.kinds.contains(r.kind):
+    return refuse(403, f'this token may not enqueue ${r.kind}', k.name)
+  // A token enqueues only into the shared queues it names, never into a
+  // host's queue.
+  if not k.queues.contains(r.queue):
+    return refuse(403, f'this token may not enqueue into queue ${r.queue}', k.name)
+  let kind: Kind | null = null
+  for x in cfg.kinds:
+    if x.name == r.kind: now kind = x
+  kd = kind ?: return refuse(403, f'this server has no kind ${r.kind}', k.name)
+  req = enqueueOf(r)
+  if req is str: return refuse(400, req, k.name)
+  got <= core.enqueueOne(k.name, k.owner, req, kd, clock.nowMs(), clock.monoMs())
+  if got is Busy: return busy(got.why, k.name)
+  if got is FloodAnswer:
+    return refuse(
+      429
+      f'more than ${cfg.enqueues_per_minute} enqueues this minute from ${k.name}'
+      k.name
+    )
+  if ch := got.synced:
+    synced <= waitSynced(core, ch)
+    if synced is IoError: return busy("the log did not sync: " + synced.message, k.name)
+  _ <= kick.trySend(true)
+  jsonReply(
+    200
+    json.encode<EnqueueAnswer>(EnqueueAnswer(proto: v, id: got.id, deduped: got.deduped))
+    k.name
+  )
+
+// ---- the forge port ---------------------------------------------------------
+
+// `POST /forge`: a hint, trusted for nothing. 202 once
+// the woken followers' triggers are committed; 200 for an event that
+// wakes none; 503 when the server can't commit, so the forge's own retry
+// or the backstop follows it.
+fn forgeRoute[clock](
+  cfg: ServeConfig
+  core: JobsCore
+  headers: http.Headers
+  body: Bytes
+  kick: Channel<bool>
+) -> Reply:
+  event = headers.get("x-forgejo-event") ?: headers.get("x-gitea-event") ?: ""
+  hint = forgeHint(event, body, cfg.repo, cfg.branch)
+  woken = followersWoken(cfg.followers, hint.wake)
+  if hint.wake == .none or woken.length() == 0:
+    return Reply(status: 200, body: json.quote("ignored: " + hint.why), who: "forge")
+  got <= core.triggerFollowers(woken, clock.nowMs(), clock.monoMs())
+  if got is Busy: return busy(got.why, "forge")
+  if got is FloodAnswer: return refuse(429, "the forge route's enqueue limit is reached", "forge")
+  for ch in got:
+    synced <= waitSynced(core, ch)
+    if synced is IoError: return busy("the log did not sync: " + synced.message, "forge")
+  _ <= kick.trySend(true)
+  Reply(
+    status: 202
+    body: json.quote(hint.why + ": " + woken.length().text() + " triggers")
+    who: "forge"
+  )
+
+// ---- admin ------------------------------------------------------------------
+
+fn adminJob(j: Job) -> AdminJob:
+  AdminJob(
+    id: j.id
+    kind: j.kind
+    queue: j.queue
+    state: j.state.text()
+    attempt: j.attempt
+    max_attempts: j.max_attempts
+    args: j.args
+    unique_key: j.unique_key
+    created_ms: j.created_ms
+    due_ms: if isWaiting(j.state): j.due_ms else: null
+    finished_ms: j.finished_ms
+    errors: j.errors
+  )
+
+// The admin routes that report the jobs' state. Each reads the state and
+// takes a sync barrier in one JobsCore call (jobsSynced, triggersSynced),
+// and answers once the barrier's sync is done, so it shows no lease or
+// outcome that a power cut could still take back. A GET route added to the
+// admin router must be listed here and read the same way: sync_cases.lsc's
+// readRouteCases fails on a GET route this list leaves out.
+pub fn adminReadRoutes() -> List<str>:
+  ["jobs", "triggers"]
+
+// Waits for a read's barrier: null once synced, or the 503 to answer.
+fn readBarrier[clock](
+  core: JobsCore
+  bar: Channel<Synced | IoError> | Busy | null
+  who: str
+) -> Reply | null:
+  if bar is Busy: return busy(bar.why, who)
+  if ch := bar:
+    synced <= waitSynced(core, ch)
+    if synced is IoError: return busy("the log did not sync: " + synced.message, who)
+  null
+
+fn adminRoute[clock](
+  cfg: ServeConfig
+  core: JobsCore
+  name: str
+  method: str
+  path: str
+  query: str
+  body: Bytes
+  kick: Channel<bool>
+) -> Reply:
+  who = "admin"
+  if name == "jobs":
+    most = int.parse(queryValue(query, "limit"))
+    limit = if most is int and most > 0: most.min(10_000) else: 200
+    got <= core.jobsSynced(
+      queryValue(query, "state")
+      queryValue(query, "kind")
+      queryValue(query, "queue")
+      limit
+    )
+    (jobs, bar) = got
+    refused <= readBarrier(core, bar, who)
+    if r := refused: return r
+    return jsonReply(
+      200
+      json.encode<AdminJobs>(AdminJobs(proto: proto_version, jobs: jobs.map(j => adminJob(j))))
+      who
+    )
+  if name == "triggers":
+    got_states <= core.triggersSynced()
+    (pair, bar) = got_states
+    (all_on, states) = pair
+    refused <= readBarrier(core, bar, who)
+    if r := refused: return r
+    return jsonReply(
+      200
+      json.encode<TriggerStates>(
+        TriggerStates(proto: proto_version, all_on: all_on, followers: states)
+      )
+      who
+    )
+  if name == "": return refuse(404, "no such route: " + method + " " + path, who)
+  text = body.textLossy()
+  if name == "cancel" or name == "retry":
+    r = json.decode<AdminId>(text)
+    if r is json.DecodeError: return refuse(400, "doesn't read: " + r.message, who)
+    let done: (
+      Cancelled,
+      Channel<Synced | IoError>
+      | Busy
+      | null,
+    ) = (Cancelled(changes: [], found: false), null)
+    if name == "cancel":
+      now done <= core.cancelById(r.id, clock.nowMs(), clock.monoMs())
+    else:
+      now done <= core.retryById(r.id, clock.nowMs(), clock.monoMs())
+    (c, sub) = done
+    if not c.found: return refuse(404, f'no job ${r.id}', who)
+    if sub is Busy: return busy(sub.why, who)
+    if ch := sub:
+      synced <= waitSynced(core, ch)
+      if synced is IoError: return busy("the log did not sync: " + synced.message, who)
+    _ <= kick.trySend(true)
+    jobs <= core.jobsMatching("", "", "", 1_000_000)
+    let state = ""
+    for j in jobs:
+      if j.id == r.id: now state = j.state.text()
+    return jsonReply(
+      200
+      json.encode<AdminDone>(
+        AdminDone(proto: proto_version, id: r.id, state: state, changed: c.changes.length() > 0)
+      )
+      who
+    )
+  if name == "ping":
+    r = json.decode<AdminPing>(text)
+    if r is json.DecodeError: return refuse(400, "doesn't read: " + r.message, who)
+    let known = false
+    for c in cfg.callers:
+      if c.host == r.host: now known = true
+    if not known: return refuse(404, f'no worker token names host ${r.host}', who)
+    got <= core.pingHost(r.host, clock.nowMs(), clock.monoMs())
+    if got is Busy: return busy(got.why, who)
+    if ch := got.synced:
+      synced <= waitSynced(core, ch)
+      if synced is IoError: return busy("the log did not sync: " + synced.message, who)
+    _ <= kick.trySend(true)
+    return jsonReply(200, json.encode<AdminId>(AdminId(proto: proto_version, id: got.id)), who)
+  if name == "switch":
+    r = json.decode<AdminTriggers>(text)
+    if r is json.DecodeError: return refuse(400, "doesn't read: " + r.message, who)
+    if r.name != "*":
+      let known = false
+      for f in cfg.followers:
+        if f.unit == r.name: now known = true
+      if not known: return refuse(404, f'no follower ${r.name}', who)
+    switched <= core.switchTo(r.name, r.on, clock.nowMs(), clock.monoMs())
+    (changed, sub) = switched
+    if sub is Busy: return busy(sub.why, who)
+    if ch := sub:
+      synced <= waitSynced(core, ch)
+      if synced is IoError: return busy("the log did not sync: " + synced.message, who)
+    got_states <= core.triggerStates()
+    (all_on, states) = got_states
+    return jsonReply(
+      200
+      json.encode<TriggerStates>(
+        TriggerStates(proto: proto_version, all_on: all_on, followers: states, changed: changed)
+      )
+      who
+    )
+  refuse(404, "no such route: " + method + " " + path, who)

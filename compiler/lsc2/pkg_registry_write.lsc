@@ -1,0 +1,692 @@
+// A registry with a log, write side (P3a and P3b):
+// `lsc pkg registry init` and `rotate-key`, `owner add` and
+// `update`, `yank`, `unyank` and `block`, and the steps of a
+// publish that `publish` takes (`pkgBegin`,
+// `pkgPublishingSignRelease`, `pkgPublishingReleases`,
+// `pkgAppendRelease`, `pkgPublishingEnd`). The statements, the
+// entries' one form and the lookups are pkg_registry.lsc's.
+//
+// Every write holds the log's write lock (pkg_log.lsc, `PkgWriteLock`)
+// from its first read of the log to its signed checkpoint, so two
+// writers never interleave, lsc2's or the Rust lsc's: both take the same
+// `log/lock`. The Rust lsc releases the lock when its `Publishing` is
+// dropped; here each writer that begins a write ends it with
+// `pkgPublishingEnd` on every path, so the steps under the lock are each
+// writer's `...Locked` function.
+
+// Checks that `log_key` is the registry's log key, before any write, so a
+// wrong key never signs a checkpoint
+// that every client would refuse.
+fn pkgCheckLogKey[clock, env, fs.read, fs.write, log, proc, random](
+  registry_log: PkgLog
+  log_key: str
+) -> null | CompileError:
+  offered <= pkgSignPublicKey(log_key)
+  if offered is CompileError: return offered
+  held <= fs.readTextStrict(pkgPathJoin(registry_log.dir, "key.pub"))
+  if held is IoError: return CompileError(message: "the registry has no `log/key.pub`")
+  pinned = held.trim()
+  // The current key is the newest rotation's, when the log has one
+  // (P5b): a crash between a rotation's append and its `key.pub` write
+  // must not leave the retired key writing.
+  let current = pinned
+  read <= pkgRegistryRead(registry_log)
+  if read is CompileError:
+    pass
+  else:
+    (_, entries) = read
+    for _, e in entries:
+      if e is PkgLogKeyEntry: now current = e.key
+  if current != offered:
+    return CompileError(message: f'`${log_key}` is not this registry\'s log key (`log/key.pub`)')
+  if pinned != current:
+    written <= pkgWriteAtomic(pkgPathJoin(registry_log.dir, "key.pub"), (current + "\n").bytes())
+    if written is CompileError: return written
+  null
+
+// Appends `entry` under the write lock: prepare, sign the new checkpoint,
+// then write the tiles and the signed checkpoint. A failure before the
+// commit writes nothing.
+// Gives the entry's index.
+fn pkgAppendSigned[clock, env, fs.read, fs.write, log, proc, random](
+  registry_log: PkgLog
+  entry: Bytes
+  log_key: str
+) -> int | CompileError:
+  prepared <= pkgLogPrepare(registry_log, entry)
+  if prepared is CompileError: return prepared
+  sig <= pkgSignSign(log_key, pkgSignCheckpoint(), pkgCheckpointText(prepared.checkpoint).bytes())
+  if sig is CompileError: return sig
+  committed <= pkgLogCommit(registry_log, prepared, sig)
+  if committed is CompileError: return committed
+  prepared.index
+
+// `lsc pkg registry init`: an empty log with its origin and log key.
+// Gives the log key's public line.
+fn pkgRegistryInit[clock, env, fs.read, fs.write, proc, random](
+  registry: str
+  origin: str
+  log_key: str
+) -> str | CompileError:
+  registry_log = pkgLogAt(registry)
+  started = CompileError(message: f'`${registry}` already has a log: a log is never started twice')
+  legacy <= pkgLogHoldsPackages(registry_log)
+  if legacy:
+    return CompileError(
+      message: f'`${registry_log.dir}` holds packages from before the owner `log` was reserved: move them out, then start the log'
+    )
+  there <= pkgExists(registry_log.dir)
+  if there: return started
+  if origin == "" or origin.contains("\n"):
+    return CompileError(message: "a log's origin is one line, such as `pkg.lightscript.org`")
+  public <= pkgSignPublicKey(log_key)
+  if public is CompileError: return public
+  checkpoint = pkgLogEmpty(origin)
+  sig <= pkgSignSign(log_key, pkgSignCheckpoint(), pkgCheckpointText(checkpoint).bytes())
+  if sig is CompileError: return sig
+  // Creating `log/` itself is the exclusive step: of two runs, one wins.
+  if registry != "":
+    made_registry <= fs.makeDirs(registry)
+    if made_registry is IoError:
+      return CompileError(message: f'cannot create `${registry}`: ${pkgWriteReason(made_registry)}')
+  made <= pkgMakeLogDir(registry, registry_log.dir)
+  if not made: return started
+  // This run created `log/`, so a failure below removes it: a failed init
+  // never leaves a broken log behind.
+  written <= pkgRegistryInitLocked(registry_log, public, checkpoint, sig)
+  if written is CompileError:
+    _ <= fs.removeTree(registry_log.dir)
+    return written
+  public
+
+// Makes the log's directory `dir` in `registry`, as Rust's `create_dir`
+// does: only where nothing is at `dir` (false when something is, or it
+// cannot be made), and 0777 less the umask. lsc2's `fs.makeDir` takes an
+// exact `mode:`, which would ignore the umask, so the directory is made
+// with no `mode:` under a random name of this run's own beside `dir`, as
+// the kernel makes Rust's, then renamed to `dir` with `noReplace`, which
+// refuses a `dir` already there in the same step. A run stopped between
+// the two leaves only an empty `.log.new-<hex>` there.
+fn pkgMakeLogDir[fs.read, fs.write, random](registry: str, dir: str) -> bool:
+  drawn <= random.hex(bytes: 16)
+  if drawn is IoError: return false
+  fresh = pkgPathJoin(registry, f'.log.new-${drawn}')
+  made <= fs.makeDirs(fresh)
+  if made is IoError: return false
+  moved <= fs.rename(fresh, dir, noReplace: true)
+  if moved is IoError:
+    _ <= fs.removeTree(fresh)
+    return false
+  true
+
+// `init`'s writes, under the write lock: the log key's public line in
+// `log/key.pub`, then the
+// signed empty checkpoint.
+fn pkgRegistryInitLocked[clock, env, fs.read, fs.write, proc, random](
+  registry_log: PkgLog
+  public: str
+  checkpoint: PkgCheckpoint
+  sig: str
+) -> null | CompileError:
+  lock <= pkgWriteLockTake(registry_log)
+  if lock is CompileError: return lock
+  written <= pkgRegistryInitFiles(registry_log, public, checkpoint, sig)
+  await pkgWriteLockRelease(lock)
+  written
+
+// `log/key.pub`, then the signed empty checkpoint.
+fn pkgRegistryInitFiles[fs.write, random](
+  registry_log: PkgLog
+  public: str
+  checkpoint: PkgCheckpoint
+  sig: str
+) -> null | CompileError:
+  key <= pkgWriteAtomic(pkgPathJoin(registry_log.dir, "key.pub"), (public + "\n").bytes())
+  if key is CompileError: return key
+  initialized <= pkgLogInit(registry_log, checkpoint, sig)
+  initialized
+
+// `lsc pkg registry rotate-key` (P5b): a planned rotation of the log key.
+// The old key and the new key sign the rotation entry; the new key signs
+// the checkpoint that holds it, and every one after. It does not help
+// against a stolen key: a thief can rotate too, and old clients follow;
+// that needs a new `lsc` release that pins a new key. Gives the entry's
+// index.
+fn pkgRotateLogKey[clock, env, fs.read, fs.write, log, proc, random](
+  registry: str
+  old_key: str
+  new_key: str
+) -> int | CompileError:
+  publishing <= pkgBegin(registry, old_key)
+  if publishing is CompileError: return publishing
+  index <= pkgRotateLogKeyLocked(publishing, old_key, new_key)
+  await pkgPublishingEnd(publishing)
+  index
+
+fn pkgRotateLogKeyLocked[clock, env, fs.read, fs.write, log, proc, random](
+  publishing: PkgPublishing
+  old_key: str
+  new_key: str
+) -> int | CompileError:
+  read <= pkgRegistryRead(publishing.registry_log)
+  if read is CompileError: return read
+  (checkpoint, entries) = read
+  let previous: int | null = null
+  for i, e in entries:
+    if e is PkgLogKeyEntry: now previous = i
+  new_public <= pkgSignPublicKey(new_key)
+  if new_public is CompileError: return new_public
+  text = pkgLogKeyStatement(checkpoint.origin, previous, new_public)
+  let entry = text
+  for key in [old_key, new_key]:
+    sig <= pkgSignSign(key, pkgSignLogKey(), text.bytes())
+    if sig is CompileError: return sig
+    now entry = entry + f'sig ${sig.bytes().hex()}\n'
+  // The checkpoint that holds the rotation is signed by the new key.
+  index <= pkgAppendSigned(publishing.registry_log, entry.bytes(), new_key)
+  if index is CompileError: return index
+  key_path = pkgPathJoin(publishing.registry_log.dir, "key.pub")
+  written <= pkgWriteAtomic(key_path, (new_public + "\n").bytes())
+  if written is CompileError: return written
+  index
+
+// `owner` with each key once,
+// in the order first given.
+fn pkgOwnerDistinct(owner: PkgOwner) -> PkgOwner:
+  mut keys: List<str> = []
+  for k in owner.keys:
+    if not keys.contains(k): now keys.push(k)
+  PkgOwner(name: owner.name, threshold: owner.threshold, keys: keys)
+
+// Refuses `new` when it is confusable with existing names, unless
+// the registry operator reviewed it and named every one of them in
+// `confusable_ok`. The error lists
+// them all, so none goes unseen.
+fn pkgCheckConfusable(
+  new: str
+  existing: List<str>
+  confusable_ok: List<str>
+  what: str
+) -> null | CompileError:
+  all = pkgConfusableAll(new, existing)
+  let reviewed = true
+  for old in all:
+    if not confusable_ok.contains(old): now reviewed = false
+  if reviewed: return null
+  mut names: List<str> = []
+  mut flags: List<str> = []
+  for old in all:
+    now names.push(f'`${old}`')
+    now flags.push(f'--confusable-ok ${old}')
+  CompileError(
+    message: f'`${new}` is confusable with the existing ${what} ${joinTexts(names, ", ")}: the registry operator reviews it; if it is no impersonation, pass `${joinTexts(flags, " ")}`'
+  )
+
+// `lsc pkg owner add`: records an owner and its keys, with the operator's
+// review of a confusable name. The log key alone authorizes a new owner
+// (trust on first use); a change to an existing owner is an owner update,
+// signed by its
+// keys.
+fn pkgAddOwnerReviewed[clock, env, fs.read, fs.write, log, proc, random](
+  registry: str
+  owner: PkgOwner
+  log_key: str
+  confusable_ok: List<str>
+) -> int | CompileError:
+  distinct = pkgOwnerDistinct(owner)
+  pkgCheckOwnerName(distinct.name)!
+  checked = pkgCheckOwner(distinct)
+  if checked is CompileError:
+    return CompileError(
+      message: f'an owner needs a threshold from 1 to its number of distinct keys, ${distinct.keys.length()}'
+    )
+  publishing <= pkgBegin(registry, log_key)
+  if publishing is CompileError: return publishing
+  index <= pkgAddOwnerLocked(publishing, distinct, confusable_ok)
+  await pkgPublishingEnd(publishing)
+  index
+
+fn pkgAddOwnerLocked[clock, env, fs.read, fs.write, log, proc, random](
+  publishing: PkgPublishing
+  owner: PkgOwner
+  confusable_ok: List<str>
+) -> int | CompileError:
+  read <= pkgRegistryRead(publishing.registry_log)
+  if read is CompileError: return read
+  (_, entries) = read
+  if pkgFindOwner(entries, owner.name) is PkgOwner:
+    return CompileError(
+      message: f'the owner `${owner.name}` already exists: change its keys with `lsc pkg owner update`'
+    )
+  mut owners: List<str> = []
+  for _, e in entries:
+    if e is PkgOwnerEntry: now owners.push(e.owner.name)
+  pkgCheckConfusable(owner.name, owners, confusable_ok, "owner")!
+  index <= pkgPublishingAppend(publishing, pkgOwnerEntryText(owner).bytes())
+  index
+
+// A write in progress: the log, its checked log key, and its write lock,
+// held from the first read to the signed checkpoint, so two writers can
+// never interleave. It ends with
+// `pkgPublishingEnd`, which releases the lock.
+struct PkgPublishing:
+  registry_log: PkgLog
+  // The log key's file, which signs each checkpoint.
+  log_key: str
+  lock: PkgWriteLock
+  // The registry operator's review of a confusable package name:
+  // the existing names the new one resembles, each named.
+  confusable_ok: List<str>
+
+// Starts a write: checks the log key against `log/key.pub`, then takes
+// the write lock. Nothing is written.
+fn pkgBegin[clock, env, fs.read, fs.write, log, proc, random](
+  registry: str
+  log_key: str
+) -> PkgPublishing | CompileError:
+  registry_log = pkgLogAt(registry)
+  checked <= pkgCheckLogKey(registry_log, log_key)
+  if checked is CompileError: return checked
+  lock <= pkgWriteLockTake(registry_log)
+  if lock is CompileError: return lock
+  PkgPublishing(registry_log: registry_log, log_key: log_key, lock: lock, confusable_ok: [])
+
+// Ends the write `publishing` began: releases its write lock, as the
+// Rust lsc does when a `Publishing` is dropped.
+fn pkgPublishingEnd[fs.write](publishing: PkgPublishing):
+  await pkgWriteLockRelease(publishing.lock)
+
+// `text` followed by one signature of each distinct key of `signers`.
+// Each key must be one of `allowed`; gives the entry and the distinct
+// public keys that signed.
+fn pkgSignWith[env, fs.read, proc](
+  text: str
+  signers: List<str>
+  allowed: List<str>
+  who: str
+) -> (str, List<str>) | CompileError:
+  let entry = text
+  // Distinct keys only: one key given twice is one signature.
+  mut used: List<str> = []
+  for key in signers:
+    public <= pkgSignPublicKey(key)
+    if public is CompileError: return public
+    if not allowed.contains(public):
+      return CompileError(message: f'`${key}` is not a key of ${who}')
+    if used.contains(public): continue
+    sig <= pkgSignSign(key, pkgSignRelease(), text.bytes())
+    if sig is CompileError: return sig
+    now entry = entry + f'sig ${sig.bytes().hex()}\n'
+    now used.push(public)
+  (entry, used)
+
+// Appends an entry and
+// its signed checkpoint.
+fn pkgPublishingAppend[clock, env, fs.read, fs.write, log, proc, random](
+  publishing: PkgPublishing
+  entry: Bytes
+) -> int | CompileError:
+  index <= pkgAppendSigned(publishing.registry_log, entry, publishing.log_key)
+  index
+
+// Signs `text` as the owner of `pkg` now: each key is one of its keys,
+// and the distinct keys
+// meet its threshold.
+fn pkgSignAsOwner[env, fs.read, proc](
+  entries: List<(int, PkgEntry)>
+  pkg: str
+  text: str
+  signers: List<str>
+) -> str | CompileError:
+  owner_name = pkgOwnerOf(pkg)
+  owner = (
+    pkgFindOwner(entries, owner_name)
+    ?: return CompileError(
+      message: f'the owner `${owner_name}` is not in the registry\'s log: run `lsc pkg owner add` first'
+    )
+  )
+  signed <= pkgSignWith(text, signers, owner.keys, f'the owner `${owner_name}`')
+  if signed is CompileError: return signed
+  (entry, used) = signed
+  if used.length() < owner.threshold:
+    return CompileError(
+      message: f'the owner `${owner_name}` needs ${owner.threshold} signatures of distinct keys; ${used.length()} given: add `--sign <key>`'
+    )
+  entry
+
+// The part of a package name after its owner: `json` in `lsc/json`; null
+// for a name without a `/` (Rust's `split_once('/')`).
+fn pkgShortName(pkg: str) -> str | null:
+  pair = pkg.cut("/") ?: return null
+  (_, rest) = pair
+  rest
+
+// A release statement signed by `signers`, checked against the log
+// before anything is written: the owner exists, each key is one of its
+// keys, the distinct keys meet its threshold, and the version is not in
+// the log.
+fn pkgPublishingSignRelease[clock, env, fs.read, fs.write, log, proc, random](
+  publishing: PkgPublishing
+  pkg: str
+  version: PkgVersion
+  tree: str
+  caps: List<str>
+  signers: List<str>
+) -> str | CompileError:
+  read <= pkgRegistryRead(publishing.registry_log)
+  if read is CompileError: return read
+  (_, entries) = read
+  if pkgReleaseEntry(entries, pkg, version) is int:
+    return CompileError(
+      message: f'`${pkg}` ${pkgVersionText(version)} is already in the log: versions are permanent'
+    )
+  logged = pkgLogCaps(caps)
+  pkgCheckCaps(logged)!
+  // A new package name inside its owner gets the confusable check.
+  owner = pkgOwnerOf(pkg)
+  mut names: List<str> = []
+  for _, e in entries:
+    if e is PkgReleaseEntry:
+      if pkgOwnerOf(e.name) == owner:
+        if name_part := pkgShortName(e.name): now names.push(name_part)
+  short = pkgShortName(pkg) ?: pkg
+  if not names.contains(short):
+    pkgCheckConfusable(short, names, publishing.confusable_ok, f'package of `${owner}`')!
+  signed <= pkgSignAsOwner(entries, pkg, pkgReleaseStatement(pkg, version, tree, logged), signers)
+  signed
+
+// A release's capabilities as its log entry records them: each as its plain word, `fs` for `fs?`,
+// once, sorted. The log is append-only and every lsc reads all of it, so
+// it keeps the words an lsc from before optional capabilities reads: the
+// entry reads to it as requiring the capability, and it refuses only the
+// release's own package.lsc, which keeps the `?`.
+fn pkgLogCaps(caps: List<str>) -> List<str>:
+  mut out: List<str> = []
+  for c in caps:
+    plain = plainCapability(c)
+    if not out.contains(plain): now out.push(plain)
+  out.sorted()
+
+// The versions of `pkg` in the log, each with whether a block names it:
+// publish compares a release with the previous one of its line.
+// Unverified: the one it compares with is then read as a client reads it
+// (`pkgVerifyRelease`).
+fn pkgPublishingReleases[clock, env, fs.read, fs.write, log, proc, random](
+  publishing: PkgPublishing
+  pkg: str
+) -> List<(PkgVersion, bool)> | CompileError:
+  read <= pkgRegistryRead(publishing.registry_log)
+  if read is CompileError: return read
+  (_, entries) = read
+  mut out: List<(PkgVersion, bool)> = []
+  for _, e in entries:
+    if e is PkgReleaseEntry:
+      if e.name == pkg:
+        (_, block) = pkgMarks(entries, pkg, e.version)
+        now out.push((e.version, block is PkgBlockEntry))
+  out
+
+// How far the writer's clock may read behind the log's newest release
+// time before it refuses to
+// write: a day, in seconds.
+const pkg_clock_slack = 86400
+
+// Appends a signed release entry, stamped with the writer's clock, and
+// its signed checkpoint.
+fn pkgAppendRelease[clock, env, fs.read, fs.write, log, proc, random](
+  publishing: PkgPublishing
+  entry: str
+) -> int | CompileError:
+  index <= pkgAppendReleaseAt(publishing, entry, pkgNowSeconds())
+  index
+
+// `pkgAppendRelease` with the writer's clock given, in Unix seconds.
+// Tests make old releases with it; no command and no environment variable
+// reaches it. The stamp is never below the newest release's in the log,
+// so times never go down
+// along the log (P6).
+fn pkgAppendReleaseAt[clock, env, fs.read, fs.write, log, proc, random](
+  publishing: PkgPublishing
+  entry: str
+  time: uint64
+) -> int | CompileError:
+  read <= pkgRegistryRead(publishing.registry_log)
+  if read is CompileError: return read
+  (_, entries) = read
+  let newest: uint64 = 0
+  for _, e in entries:
+    if e is PkgReleaseEntry:
+      published = e.published
+      if published is uint64 and published > newest: now newest = published
+  stamped = pkgStampRelease(entry, time, newest)!
+  index <= pkgPublishingAppend(publishing, stamped.bytes())
+  index
+
+// A signed release `entry` with its `published` line: `time`, or the
+// log's `newest` release time where that is later; refused where the
+// clock reads more than
+// `pkg_clock_slack` before it.
+fn pkgStampRelease(entry: str, time: uint64, newest: uint64) -> str | CompileError:
+  // A clock that jumped back would stamp every release with the newest
+  // time until it caught up: fix the clock first.
+  if newest > time.add(uint64(pkg_clock_slack), saturate):
+    return CompileError(
+      message: f'this machine\'s clock reads ${time}, more than a day before the log\'s newest release time, ${newest}: fix the clock, then publish'
+    )
+  stamp = if time > newest: time else: newest
+  f'${entry}published ${stamp}\n'
+
+// `lsc pkg owner update` (P3b): new keys and threshold for an owner,
+// signed by its keys now, at their threshold, and by the new keys, at
+// theirs, so a transfer records
+// that the new holder accepted it.
+fn pkgUpdateOwner[clock, env, fs.read, fs.write, log, proc, random](
+  registry: str
+  owner: PkgOwner
+  signers: List<str>
+  log_key: str
+) -> int | CompileError:
+  distinct = pkgOwnerDistinct(owner)
+  pkgCheckOwner(distinct)!
+  publishing <= pkgBegin(registry, log_key)
+  if publishing is CompileError: return publishing
+  index <= pkgUpdateOwnerLocked(publishing, distinct, signers)
+  await pkgPublishingEnd(publishing)
+  index
+
+fn pkgUpdateOwnerLocked[clock, env, fs.read, fs.write, log, proc, random](
+  publishing: PkgPublishing
+  owner: PkgOwner
+  signers: List<str>
+) -> int | CompileError:
+  read <= pkgRegistryRead(publishing.registry_log)
+  if read is CompileError: return read
+  (checkpoint, entries) = read
+  before = (
+    pkgFindOwner(entries, owner.name)
+    ?: return CompileError(
+      message: f'the owner `${owner.name}` is not in the registry\'s log: run `lsc pkg owner add` first'
+    )
+  )
+  allowed = [...before.keys, ...owner.keys]
+  after = (
+    pkgOwnerEntryBefore(entries, owner.name, pkg_index_max)
+    ?: return CompileError(message: "the owner has no key entry to follow")
+  )
+  text = pkgOwnerUpdateStatement(owner, PkgPlace(origin: checkpoint.origin, after: after))
+  signed <= pkgSignWith(text, signers, allowed, f'the owner `${owner.name}`, old or new')
+  if signed is CompileError: return signed
+  (entry, used) = signed
+  let old = 0
+  let new = 0
+  for k in used:
+    if before.keys.contains(k): now old = old + 1
+    if owner.keys.contains(k): now new = new + 1
+  if old < before.threshold:
+    return CompileError(
+      message: f'an update of the owner `${owner.name}` needs ${before.threshold} signatures of its current keys; ${old} given'
+    )
+  if new < owner.threshold:
+    return CompileError(
+      message: f'an update of the owner `${owner.name}` needs ${owner.threshold} signatures of its new keys, to show their holder accepts; ${new} given'
+    )
+  // Each added key signs, so the log never names a key whose holder did
+  // not agree.
+  for k in owner.keys:
+    if not before.keys.contains(k) and not used.contains(k):
+      return CompileError(
+        message: f'an update of the owner `${owner.name}` adds `${k}`, which must sign it too: add its `--sign <key>`'
+      )
+  index <= pkgPublishingAppend(publishing, entry.bytes())
+  index
+
+// `lsc pkg yank` and `lsc pkg unyank` (P3b): the owner marks a release as
+// one that new locks do not
+// pick, or takes the mark back.
+fn pkgYank[clock, env, fs.read, fs.write, log, proc, random](
+  registry: str
+  pkg: str
+  version: PkgVersion
+  yanked: bool
+  reason: str
+  signers: List<str>
+  log_key: str
+) -> int | CompileError:
+  pkgCheckReason(reason)!
+  publishing <= pkgBegin(registry, log_key)
+  if publishing is CompileError: return publishing
+  index <= pkgYankLocked(publishing, pkg, version, yanked, reason, signers)
+  await pkgPublishingEnd(publishing)
+  index
+
+fn pkgYankLocked[clock, env, fs.read, fs.write, log, proc, random](
+  publishing: PkgPublishing
+  pkg: str
+  version: PkgVersion
+  yanked: bool
+  reason: str
+  signers: List<str>
+) -> int | CompileError:
+  read <= pkgRegistryRead(publishing.registry_log)
+  if read is CompileError: return read
+  (checkpoint, entries) = read
+  shown = pkgVersionText(version)
+  if pkgReleaseEntry(entries, pkg, version) is null:
+    return CompileError(message: f'`${pkg}` ${shown} is not in the registry\'s log')
+  (mark, _) = pkgMarks(entries, pkg, version)
+  let is_yanked = false
+  if mark is PkgYankEntry: now is_yanked = mark.yanked
+  if is_yanked == yanked:
+    state = if yanked: "already yanked" else: "not yanked"
+    return CompileError(message: f'`${pkg}` ${shown} is ${state}')
+  after = (
+    pkgYankAfter(entries, pkg, version, pkg_index_max)
+    ?: return CompileError(message: "the release has no entry to follow")
+  )
+  text = pkgYankStatement(
+    pkg
+    version
+    yanked
+    reason
+    PkgPlace(origin: checkpoint.origin, after: after)
+  )
+  entry <= pkgSignAsOwner(entries, pkg, text, signers)
+  if entry is CompileError: return entry
+  index <= pkgPublishingAppend(publishing, entry.bytes())
+  index
+
+// `lsc pkg block` (P3b): the owner (with `signers`) or the operator (the
+// log key, with none) withholds a release's files. The entry stays in the
+// log, the files leave the registry, and the version is never reused. A
+// block is final.
+fn pkgBlock[clock, env, fs.read, fs.write, log, proc, random](
+  registry: str
+  pkg: str
+  version: PkgVersion
+  reason: str
+  signers: List<str>
+  log_key: str
+) -> int | CompileError:
+  pkgCheckReason(reason)!
+  publishing <= pkgBegin(registry, log_key)
+  if publishing is CompileError: return publishing
+  index <= pkgBlockLocked(publishing, registry, pkg, version, reason, signers)
+  await pkgPublishingEnd(publishing)
+  index
+
+fn pkgBlockLocked[clock, env, fs.read, fs.write, log, proc, random](
+  publishing: PkgPublishing
+  registry: str
+  pkg: str
+  version: PkgVersion
+  reason: str
+  signers: List<str>
+) -> int | CompileError:
+  read <= pkgRegistryRead(publishing.registry_log)
+  if read is CompileError: return read
+  (checkpoint, entries) = read
+  shown = pkgVersionText(version)
+  release = (
+    pkgReleaseEntry(entries, pkg, version)
+    ?: return CompileError(message: f'`${pkg}` ${shown} is not in the registry\'s log')
+  )
+  (_, block) = pkgMarks(entries, pkg, version)
+  if block is PkgBlockEntry:
+    // A block whose file removal failed left files: remove them now.
+    removed <= pkgRemoveFiles(registry, entries, pkg, version)
+    if removed is CompileError: return removed
+    if removed:
+      _ <= log.err(f'`${pkg}` ${shown} was already blocked; its leftover files are removed')
+    return CompileError(message: f'`${pkg}` ${shown} is already blocked: a block is final')
+  by_operator = signers.length() == 0
+  text = pkgBlockStatement(
+    pkg
+    version
+    by_operator
+    reason
+    PkgPlace(origin: checkpoint.origin, after: release)
+  )
+  let entry = ""
+  if by_operator:
+    sig <= pkgSignSign(publishing.log_key, pkgSignOperator(), text.bytes())
+    if sig is CompileError: return sig
+    now entry = text + f'sig ${sig.bytes().hex()}\n'
+  else:
+    signed <= pkgSignAsOwner(entries, pkg, text, signers)
+    if signed is CompileError: return signed
+    now entry = signed
+  index <= pkgPublishingAppend(publishing, entry.bytes())
+  if index is CompileError: return index
+  removed <= pkgRemoveFiles(registry, entries, pkg, version)
+  if removed is CompileError: return CompileError(message: f'blocked, but ${removed.message}')
+  index
+
+// Removes a blocked release's version directory and its archive (P3c).
+// Gives whether anything was there.
+fn pkgRemoveFiles[fs.read, fs.write](
+  registry: str
+  entries: List<(int, PkgEntry)>
+  pkg: str
+  version: PkgVersion
+) -> bool | CompileError:
+  mut paths: List<str> = [pkgVersionDir(registry, pkg, version)]
+  for _, e in entries:
+    if e is PkgReleaseEntry:
+      if pkgNamesRelease(e.name, e.version, pkg, version):
+        now paths.push(pkgArchivePath(registry, e.tree)!)
+        break
+  let removed = false
+  for path in paths:
+    there <= pkgExists(path)
+    if not there: continue
+    folder <= pkgIsDir(path)
+    if folder:
+      gone <= fs.removeTree(path)
+      if gone is TreeError:
+        return CompileError(message: f'cannot remove `${path}`: ${gone.message}')
+    else:
+      gone <= fs.remove(path)
+      if gone is IoError:
+        return CompileError(message: f'cannot remove `${path}`: ${pkgWriteReason(gone)}')
+    now removed = true
+  removed

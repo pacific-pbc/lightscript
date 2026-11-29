@@ -1,0 +1,210 @@
+// lsc/outbox's events: every change to an `Outbox<T>` as a plain value a
+// caller can append to a log, and `foldEvents`, which replays a log through
+// the same methods (`offer`, `markAttempt`, `settle`, `settleAttempt`, `supersede`, `prune`,
+// `release`), so the rules stay in outbox.lsc. No I/O: the caller records
+// the events its transaction produced and keeps the log.
+//
+// All structs are plain, so `json.codec<EvOffer<T> | EvOther>()` encodes them (a
+// tagged union: its `type` member names the struct). `EvSettle` carries the
+// retry policy it was settled under, so a replay does not depend on the
+// policy the next process runs with.
+//
+// Replay and liveness: an `EvAttempt` with no `EvSettle` after it is an
+// attempt that never ended. Whether its process still lives is not the
+// log's to say: the caller passes `live`, the ids of attempts whose claimer
+// is alive. After the fold, an entry whose unsettled attempt is live stays
+// marked and its group stays busy, so no other process claims it. One whose
+// attempt is not live (its process died) is no longer marked, and is
+// uncertain (the far side may have it); its group is free. An entry that
+// `supersede` marked and that died this way ends as failed, "superseded by
+// <key>" (settled at the last event's time, still uncertain), not sent
+// again behind its replacement. `busy` holds only live claims, since a claim
+// does not survive its process.
+
+import retry
+
+// An `Outcome` in a form a codec writes: `kind` is "accepted", "refused",
+// "no_answer" or "cut"; `status` and `reason` are a refusal's; `maybe` is
+// a `NoAnswer`'s.
+pub struct EvOutcome:
+  kind: str
+  status: int = 0
+  reason: str = ""
+  maybe: bool = true
+
+  fn outcome(self) -> Outcome:
+    if self.kind == "accepted": return Accepted()
+    if self.kind == "refused": return Refused(status: self.status, reason: self.reason)
+    if self.kind == "no_answer": return NoAnswer(maybe: self.maybe)
+    Cut()
+
+// The `EvOutcome` of an outcome.
+pub fn evOutcome(o: Outcome) -> EvOutcome:
+  if o:
+    | is Accepted: EvOutcome(kind: "accepted")
+    | is Refused: EvOutcome(kind: "refused", status: o.status, reason: o.reason)
+    | is NoAnswer: EvOutcome(kind: "no_answer", maybe: o.maybe)
+    | is Cut: EvOutcome(kind: "cut")
+
+// A `Policy` in a form a codec writes.
+pub struct EvPolicy:
+  first_ms: int in 1..604_800_000
+  factor: int in 1..16
+  max_ms: int in 1..604_800_000
+  patience_ms: int in 0..604_800_000
+  gave_up: str
+  uncertain_reason: str
+
+  fn policy(self) -> Policy:
+    Policy(
+      backoff: retry.Backoff(first_ms: self.first_ms, factor: self.factor, max_ms: self.max_ms)
+      patience_ms: self.patience_ms
+      gave_up: self.gave_up
+      uncertain_reason: self.uncertain_reason
+    )
+
+// The `EvPolicy` of a policy.
+pub fn evPolicy(p: Policy) -> EvPolicy:
+  EvPolicy(
+    first_ms: p.backoff.first_ms
+    factor: p.backoff.factor
+    max_ms: p.backoff.max_ms
+    patience_ms: p.patience_ms
+    gave_up: p.gave_up
+    uncertain_reason: p.uncertain_reason
+  )
+
+// `offer(entry)`.
+pub struct EvOffer<T>:
+  entry: Entry<T>
+
+// `markAttempt(key, attempt_id)` at `at_ms`: written before the request
+// leaves.
+pub struct EvAttempt:
+  key: str
+  attempt_id: str
+  at_ms: int
+
+// `settle(key, outcome, at_ms, policy)`; with an `attempt_id`, `settleAttempt`:
+// it acts only on the entry marked with that attempt ("" is the by-key
+// settle of an entry no attempt claimed, and of logs written before the id).
+pub struct EvSettle:
+  key: str
+  attempt_id: str = ""
+  outcome: EvOutcome
+  policy: EvPolicy
+  at_ms: int
+
+// `supersede(group, by_key, at_ms)`.
+pub struct EvSupersede:
+  group: str
+  by_key: str
+  at_ms: int
+
+// `prune(shown, now_ms, keep_ms)`.
+pub struct EvPrune:
+  shown: List<str>
+  now_ms: int
+  keep_ms: int
+
+// `release(group)`.
+pub struct EvRelease:
+  group: str
+
+// The pruned keys an outbox still answers for (`Outbox.remembered`), written
+// by a compaction's snapshot, which can't offer a pruned entry again (its
+// payload is gone). `foldEvents` appends them.
+pub struct EvRemember:
+  items: List<Remembered>
+
+// Every event but an offer, which alone holds a `T`. A generic alias is not
+// available, so an event of an `Outbox<T>` is an `EvOffer<T> | EvOther`.
+pub type EvOther = EvAttempt | EvSettle | EvSupersede | EvPrune | EvRelease | EvRemember
+
+// A snapshot whose replay gives `box` back, for a log's compaction: its
+// remembered keys, then each entry as it stands (a marked entry keeps its
+// attempt id, so a replay still tells a live attempt from a dead one).
+pub fn snapshotEvents<T>(box: Outbox<T>) -> List<EvOffer<T> | EvOther>:
+  mut out: List<EvOffer<T> | EvOther> = []
+  if box.remembered.length() > 0: now out.push(EvRemember(items: box.remembered))
+  for e in box.entries:
+    if e.marked:
+      // An attempt in flight is written as its offer, unmarked, then its
+      // attempt: replay marks it again, and the claim check (durable.lsc's
+      // `liveAttempts`, which reads `EvAttempt`) still sees it. As one
+      // offer marked, a compaction would hide a live attempt, and the next
+      // transaction would free its group while its claimer is sending.
+      now out.push(
+        EvOffer(
+          entry: Entry(
+            ...e
+            marked: false
+            attempt_id: ""
+            uncertain: e.was_uncertain
+            was_uncertain: false
+          )
+        )
+      )
+      now out.push(EvAttempt(key: e.key, attempt_id: e.attempt_id, at_ms: e.queued_at))
+    else:
+      now out.push(EvOffer(entry: e))
+  out
+
+// The outbox the events make, oldest first, as the module header says:
+// `live` holds the attempt ids whose claimer is still alive.
+pub fn foldEvents<T>(events: List<EvOffer<T> | EvOther>, live: Set<str>) -> Outbox<T>:
+  mut box: Outbox<T> = Outbox()
+  let last_ms = 0
+  for ev in events:
+    if ev is EvAttempt:
+      now box.markAttempt(ev.key, ev.attempt_id)
+      now last_ms = ev.at_ms
+    elif ev is EvSettle:
+      if ev.attempt_id == "":
+        _ = now box.settle(ev.key, ev.outcome.outcome(), ev.at_ms, ev.policy.policy())
+      else:
+        _ = now box.settleAttempt(
+          ev.key
+          ev.attempt_id
+          ev.outcome.outcome()
+          ev.at_ms
+          ev.policy.policy()
+        )
+      now last_ms = ev.at_ms
+    elif ev is EvSupersede:
+      now box.supersede(ev.group, ev.by_key, ev.at_ms)
+      now last_ms = ev.at_ms
+    elif ev is EvPrune:
+      now box.prune(ev.shown, ev.now_ms, ev.keep_ms)
+      now last_ms = ev.now_ms
+    elif ev is EvRelease:
+      now box.release(ev.group)
+    elif ev is EvRemember:
+      now box.remembered = box.remembered.concat(ev.items)
+    else:
+      _ = now box.offer(ev.entry)
+  mut next: List<Entry<T>> = []
+  mut busy: List<str> = []
+  for e in box.entries:
+    if e.phase != .sending or not e.marked:
+      now next.push(e)
+    elif live.has(e.attempt_id):
+      if not busy.contains(e.group): now busy.push(e.group)
+      now next.push(e)
+    elif e.superseded_by != "":
+      now next.push(
+        Entry(
+          ...e
+          phase: .failed
+          reason: "superseded by " + e.superseded_by
+          settled_at: last_ms
+          marked: false
+          was_uncertain: false
+          uncertain: true
+        )
+      )
+    else:
+      now next.push(Entry(...e, marked: false, was_uncertain: false, uncertain: true))
+  now box.entries = next
+  now box.busy = busy
+  box

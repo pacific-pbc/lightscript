@@ -1,0 +1,2287 @@
+// ed25519: the native `ed25519` namespace (docs/ed25519.md). It is a port
+// of the Ed25519 code of Monocypher 4.0.3 (monocypher.c and
+// optional/monocypher-ed25519.c, https://monocypher.org), by Loup
+// Vaillant, Michael Savage and Fabio Scotoni, which is dual-licensed under
+// CC0 1.0 and the 2-clause BSD licence; this port takes it under CC0 1.0.
+// Each function follows Monocypher's of the same job, with one change:
+// verification compares the encoding of [s]B - [h]A with the R bytes,
+// cofactorless, as OpenSSL's ED25519_verify does. lsc2 links this unit
+// beside a program that calls an `ed25519` engine, whose code names an
+// `lsc_ed25519_*` entry (compiler/lsc2/lower_ed25519.lsc).
+//
+// The strict checks (lengths, y < p, small order, S < L) run before
+// `lsc_ed25519_verify`, in compiler/lsc2/carried/ed25519.lsc, which both targets compile.
+//
+// The boundary (docs/bindings.md):
+// 1. Each entry takes one packet, and the generated code runs it through
+//    `lsc_system_call`, on a system stack.
+// 2. No entry allocates, suspends, waits or takes a lock.
+// 3. The message crosses by a pointer into the caller's `Bytes`, which the
+//    caller holds for the call; the key's 64 bytes (seed, then public key)
+//    are a runtime buffer whose drop zeroes them. No entry keeps a pointer
+//    after it returns.
+// 4. `lsc_ed25519_key` and `lsc_ed25519_sign` run their step in a frame of
+//    its own (`@noinline`), then zero the 8,192 bytes below their own frame
+//    (`wipeBelow`): every secret the step derives (the seed's SHA-512, the
+//    nonce's hash and the nonce) lives in the step's frames, and no step
+//    reaches deeper (tests/compiler_lsc2_secrets.rs's stack probe measures
+//    it). So no function wipes its own buffers, as Monocypher's do. The
+//    wipe then zeroes each register a call may change, where the step may
+//    leave a secret: the general ones, xmm0 to xmm15 on x86_64, and on
+//    arm64 v0 to v7, v16 to v31 and the upper halves of v8 to v15, whose
+//    lower halves (d8 to d15) a call keeps. A call gives the rest back as
+//    its caller had them.
+//    lsc2, which builds the unit, reserves x18 on Linux arm64 here as
+//    everywhere. tests/compiler_lsc2_secrets.rs checks the stack and the
+//    registers after each entry, as lsc2 builds the unit, for x86_64 and
+//    arm64 (its stack probe).
+//
+// Constant time: the key and sign paths take no branch and no memory index
+// from a secret. Each choice from a secret is a mask (`feCcopy`,
+// `feCswap`), which passes through a volatile store and load, as
+// Monocypher's `volatile` mask does, so that the compiler cannot see it is
+// 0 or -1 and turn it into a branch. Verification uses only public values
+// and takes branches. tests/compiler_lsc2_secrets.rs checks the key and
+// sign paths under Valgrind (ctgrind) on x86_64, as lsc2 builds the unit,
+// with a control in `keyStep`, one in `signStep` and two in `feCswap`.
+//
+// Both targets are little-endian, so a `load(uint32)` of 4 bytes is
+// Monocypher's `load32_le`.
+
+// ---------------------------------------------------------------------
+// The field: integers modulo p = 2^255 - 19, each in 10 signed limbs of
+// alternately 26 and 25 bits, as Monocypher's `fe`: 10 int32 words, 40
+// bytes. A limb is at `offset(4 * i)`.
+
+// (t + 2^25) >> 26: the carry out of a 26-bit limb, rounded to nearest.
+// `shiftRight` is arithmetic on a signed type, as C's >> is on Monocypher's
+// targets.
+fn high26(t: int) -> int:
+  t.add(33554432, wrap).shiftRight(26)
+
+// (t + 2^24) >> 25: the carry out of a 25-bit limb.
+fn high25(t: int) -> int:
+  t.add(16777216, wrap).shiftRight(25)
+
+// Monocypher's FE_CARRY: h from the wide limbs t0 to t9, each limb carried
+// back under 1.1 * 2^25 (even limbs) or 1.1 * 2^24 (odd limbs) in
+// magnitude. Precondition: |t0| < 2^63, |t1| to |t9| < 2^62.
+fn carry(
+  h: Addr
+  t0: int
+  t1: int
+  t2: int
+  t3: int
+  t4: int
+  t5: int
+  t6: int
+  t7: int
+  t8: int
+  t9: int
+):
+  let a0 = t0
+  let a1 = t1
+  let a2 = t2
+  let a3 = t3
+  let a4 = t4
+  let a5 = t5
+  let a6 = t6
+  let a7 = t7
+  let a8 = t8
+  let a9 = t9
+  let c = high26(a0)
+  now a0 = a0.sub(c.shiftLeft(26, wrap), wrap)
+  now a1 = a1.add(c, wrap)
+  now c = high26(a4)
+  now a4 = a4.sub(c.shiftLeft(26, wrap), wrap)
+  now a5 = a5.add(c, wrap)
+  now c = high25(a1)
+  now a1 = a1.sub(c.shiftLeft(25, wrap), wrap)
+  now a2 = a2.add(c, wrap)
+  now c = high25(a5)
+  now a5 = a5.sub(c.shiftLeft(25, wrap), wrap)
+  now a6 = a6.add(c, wrap)
+  now c = high26(a2)
+  now a2 = a2.sub(c.shiftLeft(26, wrap), wrap)
+  now a3 = a3.add(c, wrap)
+  now c = high26(a6)
+  now a6 = a6.sub(c.shiftLeft(26, wrap), wrap)
+  now a7 = a7.add(c, wrap)
+  now c = high25(a3)
+  now a3 = a3.sub(c.shiftLeft(25, wrap), wrap)
+  now a4 = a4.add(c, wrap)
+  now c = high25(a7)
+  now a7 = a7.sub(c.shiftLeft(25, wrap), wrap)
+  now a8 = a8.add(c, wrap)
+  now c = high26(a4)
+  now a4 = a4.sub(c.shiftLeft(26, wrap), wrap)
+  now a5 = a5.add(c, wrap)
+  now c = high26(a8)
+  now a8 = a8.sub(c.shiftLeft(26, wrap), wrap)
+  now a9 = a9.add(c, wrap)
+  now c = high25(a9)
+  now a9 = a9.sub(c.shiftLeft(25, wrap), wrap)
+  now a0 = a0.add(c.mul(19, wrap), wrap)
+  now c = high26(a0)
+  now a0 = a0.sub(c.shiftLeft(26, wrap), wrap)
+  now a1 = a1.add(c, wrap)
+  h.storeAligned(int32, a0.to(int32, wrap))
+  h.offset(4).storeAligned(int32, a1.to(int32, wrap))
+  h.offset(8).storeAligned(int32, a2.to(int32, wrap))
+  h.offset(12).storeAligned(int32, a3.to(int32, wrap))
+  h.offset(16).storeAligned(int32, a4.to(int32, wrap))
+  h.offset(20).storeAligned(int32, a5.to(int32, wrap))
+  h.offset(24).storeAligned(int32, a6.to(int32, wrap))
+  h.offset(28).storeAligned(int32, a7.to(int32, wrap))
+  h.offset(32).storeAligned(int32, a8.to(int32, wrap))
+  h.offset(36).storeAligned(int32, a9.to(int32, wrap))
+
+// The product of two limbs, or of a limb and a limb times 2, 19 or 38. By
+// Monocypher's bounds each factor fits in int32, so the product is exact.
+// They are int, not int32, so that the compiler multiplies the 64-bit
+// values: an int32 product with `wrap` would be sign-extended after each
+// multiply.
+fn wide(a: int, b: int) -> int:
+  a.mul(b, wrap)
+
+fn feZero(h: Addr):
+  let i = 0
+  while i < 40:
+    h.offset(i).storeAligned(int32, 0)
+    now i = i.add(4, wrap)
+
+fn feOne(h: Addr):
+  feZero(h)
+  h.storeAligned(int32, 1)
+
+fn feCopy(h: Addr, f: Addr):
+  let i = 0
+  while i < 40:
+    h.offset(i).storeAligned(int32, f.offset(i).loadAligned(int32))
+    now i = i.add(4, wrap)
+
+fn feNeg(h: Addr, f: Addr):
+  let i = 0
+  while i < 40:
+    h.offset(i).storeAligned(int32, int32(0).sub(f.offset(i).loadAligned(int32), wrap))
+    now i = i.add(4, wrap)
+
+fn feAdd(h: Addr, f: Addr, g: Addr):
+  let i = 0
+  while i < 40:
+    sum = f.offset(i).loadAligned(int32).add(g.offset(i).loadAligned(int32), wrap)
+    h.offset(i).storeAligned(int32, sum)
+    now i = i.add(4, wrap)
+
+fn feSub(h: Addr, f: Addr, g: Addr):
+  let i = 0
+  while i < 40:
+    difference = f.offset(i).loadAligned(int32).sub(g.offset(i).loadAligned(int32), wrap)
+    h.offset(i).storeAligned(int32, difference)
+    now i = i.add(4, wrap)
+
+// -b as a mask, 0 or -1, through a volatile store and load: Monocypher's
+// `volatile i32 mask = -b`, so that the compiler cannot know which of the
+// two it is and branch on it.
+fn hiddenMask(b: int) -> int32:
+  // The store below writes the slot before the load reads it.
+  cell = rt.scratch(int32, 1)
+  cell.storeVolatile(int32, int32(0).sub(b.to(int32, wrap), wrap))
+  cell.loadVolatile(int32)
+
+// f = g if b is 1, unchanged if b is 0, in constant time.
+fn feCcopy(f: Addr, g: Addr, b: int):
+  mask = hiddenMask(b)
+  let i = 0
+  while i < 40:
+    x = f.offset(i).loadAligned(int32)
+    flip = x.bitXor(g.offset(i).loadAligned(int32)).bitAnd(mask)
+    f.offset(i).storeAligned(int32, x.bitXor(flip))
+    now i = i.add(4, wrap)
+
+// f and g swapped if b is 1, unchanged if b is 0, in constant time.
+fn feCswap(f: Addr, g: Addr, b: int):
+  mask = hiddenMask(b)
+  let i = 0
+  while i < 40:
+    x = f.offset(i).loadAligned(int32)
+    y = g.offset(i).loadAligned(int32)
+    flip = x.bitXor(y).bitAnd(mask)
+    f.offset(i).storeAligned(int32, x.bitXor(flip))
+    g.offset(i).storeAligned(int32, y.bitXor(flip))
+    now i = i.add(4, wrap)
+
+// The 3 bytes at s, little-endian.
+fn load24(s: Addr) -> uint32:
+  low = uint32(s.load(uint8))
+  middle = uint32(s.offset(1).load(uint8)).shiftLeft(8, wrap)
+  low.bitOr(middle).bitOr(uint32(s.offset(2).load(uint8)).shiftLeft(16, wrap))
+
+// h from the 32 bytes at s, the top bit ignored (it is x's sign in a
+// point's encoding).
+fn feFromBytes(h: Addr, s: Addr):
+  t0 = int(s.load(uint32))
+  t1 = int(load24(s.offset(4))).shiftLeft(6, wrap)
+  t2 = int(load24(s.offset(7))).shiftLeft(5, wrap)
+  t3 = int(load24(s.offset(10))).shiftLeft(3, wrap)
+  t4 = int(load24(s.offset(13))).shiftLeft(2, wrap)
+  t5 = int(s.offset(16).load(uint32))
+  t6 = int(load24(s.offset(20))).shiftLeft(7, wrap)
+  t7 = int(load24(s.offset(23))).shiftLeft(5, wrap)
+  t8 = int(load24(s.offset(26))).shiftLeft(4, wrap)
+  t9 = int(load24(s.offset(29)).bitAnd(8388607)).shiftLeft(2, wrap)
+  carry(h, t0, t1, t2, t3, t4, t5, t6, t7, t8, t9)
+
+// The 32 bytes of h, fully reduced. Precondition: the limbs are as
+// `carry` leaves them, so |h| < 2^255 - 19.
+fn feToBytes(s: Addr, h: Addr):
+  let t0 = h.loadAligned(int32)
+  let t1 = h.offset(4).loadAligned(int32)
+  let t2 = h.offset(8).loadAligned(int32)
+  let t3 = h.offset(12).loadAligned(int32)
+  let t4 = h.offset(16).loadAligned(int32)
+  let t5 = h.offset(20).loadAligned(int32)
+  let t6 = h.offset(24).loadAligned(int32)
+  let t7 = h.offset(28).loadAligned(int32)
+  let t8 = h.offset(32).loadAligned(int32)
+  let t9 = h.offset(36).loadAligned(int32)
+  // q is 0 if h >= 0 and -1 if h < 0.
+  let q = t9.mul(19, wrap).add(16777216, wrap).shiftRight(25)
+  now q = q.add(t0, wrap).shiftRight(26)
+  now q = q.add(t1, wrap).shiftRight(25)
+  now q = q.add(t2, wrap).shiftRight(26)
+  now q = q.add(t3, wrap).shiftRight(25)
+  now q = q.add(t4, wrap).shiftRight(26)
+  now q = q.add(t5, wrap).shiftRight(25)
+  now q = q.add(t6, wrap).shiftRight(26)
+  now q = q.add(t7, wrap).shiftRight(25)
+  now q = q.add(t8, wrap).shiftRight(26)
+  now q = q.add(t9, wrap).shiftRight(25)
+  // Adding 19 q reduces h to its proper range; the carry out of t9 is the
+  // excess bit, dropped.
+  now q = q.mul(19, wrap)
+  now t0 = t0.add(q, wrap)
+  now q = t0.shiftRight(26)
+  now t0 = t0.sub(q.shiftLeft(26, wrap), wrap)
+  now t1 = t1.add(q, wrap)
+  now q = t1.shiftRight(25)
+  now t1 = t1.sub(q.shiftLeft(25, wrap), wrap)
+  now t2 = t2.add(q, wrap)
+  now q = t2.shiftRight(26)
+  now t2 = t2.sub(q.shiftLeft(26, wrap), wrap)
+  now t3 = t3.add(q, wrap)
+  now q = t3.shiftRight(25)
+  now t3 = t3.sub(q.shiftLeft(25, wrap), wrap)
+  now t4 = t4.add(q, wrap)
+  now q = t4.shiftRight(26)
+  now t4 = t4.sub(q.shiftLeft(26, wrap), wrap)
+  now t5 = t5.add(q, wrap)
+  now q = t5.shiftRight(25)
+  now t5 = t5.sub(q.shiftLeft(25, wrap), wrap)
+  now t6 = t6.add(q, wrap)
+  now q = t6.shiftRight(26)
+  now t6 = t6.sub(q.shiftLeft(26, wrap), wrap)
+  now t7 = t7.add(q, wrap)
+  now q = t7.shiftRight(25)
+  now t7 = t7.sub(q.shiftLeft(25, wrap), wrap)
+  now t8 = t8.add(q, wrap)
+  now q = t8.shiftRight(26)
+  now t8 = t8.sub(q.shiftLeft(26, wrap), wrap)
+  now t9 = t9.add(q, wrap)
+  now q = t9.shiftRight(25)
+  now t9 = t9.sub(q.shiftLeft(25, wrap), wrap)
+  u0 = t0.to(uint32, wrap)
+  u1 = t1.to(uint32, wrap)
+  u2 = t2.to(uint32, wrap)
+  u3 = t3.to(uint32, wrap)
+  u4 = t4.to(uint32, wrap)
+  u5 = t5.to(uint32, wrap)
+  u6 = t6.to(uint32, wrap)
+  u7 = t7.to(uint32, wrap)
+  u8 = t8.to(uint32, wrap)
+  u9 = t9.to(uint32, wrap)
+  s.store(uint32, u0.bitOr(u1.shiftLeft(26, wrap)))
+  s.offset(4).store(uint32, u1.shiftRight(6).bitOr(u2.shiftLeft(19, wrap)))
+  s.offset(8).store(uint32, u2.shiftRight(13).bitOr(u3.shiftLeft(13, wrap)))
+  s.offset(12).store(uint32, u3.shiftRight(19).bitOr(u4.shiftLeft(6, wrap)))
+  s.offset(16).store(uint32, u5.bitOr(u6.shiftLeft(25, wrap)))
+  s.offset(20).store(uint32, u6.shiftRight(7).bitOr(u7.shiftLeft(19, wrap)))
+  s.offset(24).store(uint32, u7.shiftRight(13).bitOr(u8.shiftLeft(12, wrap)))
+  s.offset(28).store(uint32, u8.shiftRight(20).bitOr(u9.shiftLeft(6, wrap)))
+
+// h = 2 f. Precondition, as for `feMul`.
+fn feMulTwo(h: Addr, f: Addr):
+  t0 = int(f.loadAligned(int32)) * 2
+  t1 = int(f.offset(4).loadAligned(int32)) * 2
+  t2 = int(f.offset(8).loadAligned(int32)) * 2
+  t3 = int(f.offset(12).loadAligned(int32)) * 2
+  t4 = int(f.offset(16).loadAligned(int32)) * 2
+  t5 = int(f.offset(20).loadAligned(int32)) * 2
+  t6 = int(f.offset(24).loadAligned(int32)) * 2
+  t7 = int(f.offset(28).loadAligned(int32)) * 2
+  t8 = int(f.offset(32).loadAligned(int32)) * 2
+  t9 = int(f.offset(36).loadAligned(int32)) * 2
+  carry(h, t0, t1, t2, t3, t4, t5, t6, t7, t8, t9)
+
+// h = f g. Precondition: |f| and |g| limbs below 1.65 * 2^26 (even) and
+// 1.65 * 2^25 (odd), which every sum or difference of two carried
+// elements meets. h may be f or g.
+fn feMul(h: Addr, f: Addr, g: Addr):
+  f0 = int(f.loadAligned(int32))
+  f1 = int(f.offset(4).loadAligned(int32))
+  f2 = int(f.offset(8).loadAligned(int32))
+  f3 = int(f.offset(12).loadAligned(int32))
+  f4 = int(f.offset(16).loadAligned(int32))
+  f5 = int(f.offset(20).loadAligned(int32))
+  f6 = int(f.offset(24).loadAligned(int32))
+  f7 = int(f.offset(28).loadAligned(int32))
+  f8 = int(f.offset(32).loadAligned(int32))
+  f9 = int(f.offset(36).loadAligned(int32))
+  g0 = int(g.loadAligned(int32))
+  g1 = int(g.offset(4).loadAligned(int32))
+  g2 = int(g.offset(8).loadAligned(int32))
+  g3 = int(g.offset(12).loadAligned(int32))
+  g4 = int(g.offset(16).loadAligned(int32))
+  g5 = int(g.offset(20).loadAligned(int32))
+  g6 = int(g.offset(24).loadAligned(int32))
+  g7 = int(g.offset(28).loadAligned(int32))
+  g8 = int(g.offset(32).loadAligned(int32))
+  g9 = int(g.offset(36).loadAligned(int32))
+  // Monocypher's F1 to F9 and G1 to G9, each in int32's range.
+  f1_2 = f1 * 2
+  f3_2 = f3 * 2
+  f5_2 = f5 * 2
+  f7_2 = f7 * 2
+  f9_2 = f9 * 2
+  g1_19 = g1 * 19
+  g2_19 = g2 * 19
+  g3_19 = g3 * 19
+  g4_19 = g4 * 19
+  g5_19 = g5 * 19
+  g6_19 = g6 * 19
+  g7_19 = g7 * 19
+  g8_19 = g8 * 19
+  g9_19 = g9 * 19
+  let t0 = wide(f0, g0).add(wide(f1_2, g9_19), wrap)
+  now t0 = t0.add(wide(f2, g8_19), wrap).add(wide(f3_2, g7_19), wrap)
+  now t0 = t0.add(wide(f4, g6_19), wrap).add(wide(f5_2, g5_19), wrap)
+  now t0 = t0.add(wide(f6, g4_19), wrap).add(wide(f7_2, g3_19), wrap)
+  now t0 = t0.add(wide(f8, g2_19), wrap).add(wide(f9_2, g1_19), wrap)
+  let t1 = wide(f0, g1).add(wide(f1, g0), wrap)
+  now t1 = t1.add(wide(f2, g9_19), wrap).add(wide(f3, g8_19), wrap)
+  now t1 = t1.add(wide(f4, g7_19), wrap).add(wide(f5, g6_19), wrap)
+  now t1 = t1.add(wide(f6, g5_19), wrap).add(wide(f7, g4_19), wrap)
+  now t1 = t1.add(wide(f8, g3_19), wrap).add(wide(f9, g2_19), wrap)
+  let t2 = wide(f0, g2).add(wide(f1_2, g1), wrap)
+  now t2 = t2.add(wide(f2, g0), wrap).add(wide(f3_2, g9_19), wrap)
+  now t2 = t2.add(wide(f4, g8_19), wrap).add(wide(f5_2, g7_19), wrap)
+  now t2 = t2.add(wide(f6, g6_19), wrap).add(wide(f7_2, g5_19), wrap)
+  now t2 = t2.add(wide(f8, g4_19), wrap).add(wide(f9_2, g3_19), wrap)
+  let t3 = wide(f0, g3).add(wide(f1, g2), wrap)
+  now t3 = t3.add(wide(f2, g1), wrap).add(wide(f3, g0), wrap)
+  now t3 = t3.add(wide(f4, g9_19), wrap).add(wide(f5, g8_19), wrap)
+  now t3 = t3.add(wide(f6, g7_19), wrap).add(wide(f7, g6_19), wrap)
+  now t3 = t3.add(wide(f8, g5_19), wrap).add(wide(f9, g4_19), wrap)
+  let t4 = wide(f0, g4).add(wide(f1_2, g3), wrap)
+  now t4 = t4.add(wide(f2, g2), wrap).add(wide(f3_2, g1), wrap)
+  now t4 = t4.add(wide(f4, g0), wrap).add(wide(f5_2, g9_19), wrap)
+  now t4 = t4.add(wide(f6, g8_19), wrap).add(wide(f7_2, g7_19), wrap)
+  now t4 = t4.add(wide(f8, g6_19), wrap).add(wide(f9_2, g5_19), wrap)
+  let t5 = wide(f0, g5).add(wide(f1, g4), wrap)
+  now t5 = t5.add(wide(f2, g3), wrap).add(wide(f3, g2), wrap)
+  now t5 = t5.add(wide(f4, g1), wrap).add(wide(f5, g0), wrap)
+  now t5 = t5.add(wide(f6, g9_19), wrap).add(wide(f7, g8_19), wrap)
+  now t5 = t5.add(wide(f8, g7_19), wrap).add(wide(f9, g6_19), wrap)
+  let t6 = wide(f0, g6).add(wide(f1_2, g5), wrap)
+  now t6 = t6.add(wide(f2, g4), wrap).add(wide(f3_2, g3), wrap)
+  now t6 = t6.add(wide(f4, g2), wrap).add(wide(f5_2, g1), wrap)
+  now t6 = t6.add(wide(f6, g0), wrap).add(wide(f7_2, g9_19), wrap)
+  now t6 = t6.add(wide(f8, g8_19), wrap).add(wide(f9_2, g7_19), wrap)
+  let t7 = wide(f0, g7).add(wide(f1, g6), wrap)
+  now t7 = t7.add(wide(f2, g5), wrap).add(wide(f3, g4), wrap)
+  now t7 = t7.add(wide(f4, g3), wrap).add(wide(f5, g2), wrap)
+  now t7 = t7.add(wide(f6, g1), wrap).add(wide(f7, g0), wrap)
+  now t7 = t7.add(wide(f8, g9_19), wrap).add(wide(f9, g8_19), wrap)
+  let t8 = wide(f0, g8).add(wide(f1_2, g7), wrap)
+  now t8 = t8.add(wide(f2, g6), wrap).add(wide(f3_2, g5), wrap)
+  now t8 = t8.add(wide(f4, g4), wrap).add(wide(f5_2, g3), wrap)
+  now t8 = t8.add(wide(f6, g2), wrap).add(wide(f7_2, g1), wrap)
+  now t8 = t8.add(wide(f8, g0), wrap).add(wide(f9_2, g9_19), wrap)
+  let t9 = wide(f0, g9).add(wide(f1, g8), wrap)
+  now t9 = t9.add(wide(f2, g7), wrap).add(wide(f3, g6), wrap)
+  now t9 = t9.add(wide(f4, g5), wrap).add(wide(f5, g4), wrap)
+  now t9 = t9.add(wide(f6, g3), wrap).add(wide(f7, g2), wrap)
+  now t9 = t9.add(wide(f8, g1), wrap).add(wide(f9, g0), wrap)
+  carry(h, t0, t1, t2, t3, t4, t5, t6, t7, t8, t9)
+
+// h = f^2, faster than `feMul(h, f, f)`. Precondition, as for `feMul`.
+fn feSq(h: Addr, f: Addr):
+  f0 = int(f.loadAligned(int32))
+  f1 = int(f.offset(4).loadAligned(int32))
+  f2 = int(f.offset(8).loadAligned(int32))
+  f3 = int(f.offset(12).loadAligned(int32))
+  f4 = int(f.offset(16).loadAligned(int32))
+  f5 = int(f.offset(20).loadAligned(int32))
+  f6 = int(f.offset(24).loadAligned(int32))
+  f7 = int(f.offset(28).loadAligned(int32))
+  f8 = int(f.offset(32).loadAligned(int32))
+  f9 = int(f.offset(36).loadAligned(int32))
+  f0_2 = f0 * 2
+  f1_2 = f1 * 2
+  f2_2 = f2 * 2
+  f3_2 = f3 * 2
+  f4_2 = f4 * 2
+  f5_2 = f5 * 2
+  f6_2 = f6 * 2
+  f7_2 = f7 * 2
+  f5_38 = f5 * 38
+  f6_19 = f6 * 19
+  f7_38 = f7 * 38
+  f8_19 = f8 * 19
+  f9_38 = f9 * 38
+  let t0 = wide(f0, f0).add(wide(f1_2, f9_38), wrap)
+  now t0 = t0.add(wide(f2_2, f8_19), wrap).add(wide(f3_2, f7_38), wrap)
+  now t0 = t0.add(wide(f4_2, f6_19), wrap).add(wide(f5, f5_38), wrap)
+  let t1 = wide(f0_2, f1).add(wide(f2, f9_38), wrap)
+  now t1 = t1.add(wide(f3_2, f8_19), wrap).add(wide(f4, f7_38), wrap)
+  now t1 = t1.add(wide(f5_2, f6_19), wrap)
+  let t2 = wide(f0_2, f2).add(wide(f1_2, f1), wrap)
+  now t2 = t2.add(wide(f3_2, f9_38), wrap).add(wide(f4_2, f8_19), wrap)
+  now t2 = t2.add(wide(f5_2, f7_38), wrap).add(wide(f6, f6_19), wrap)
+  let t3 = wide(f0_2, f3).add(wide(f1_2, f2), wrap)
+  now t3 = t3.add(wide(f4, f9_38), wrap).add(wide(f5_2, f8_19), wrap)
+  now t3 = t3.add(wide(f6, f7_38), wrap)
+  let t4 = wide(f0_2, f4).add(wide(f1_2, f3_2), wrap)
+  now t4 = t4.add(wide(f2, f2), wrap).add(wide(f5_2, f9_38), wrap)
+  now t4 = t4.add(wide(f6_2, f8_19), wrap).add(wide(f7, f7_38), wrap)
+  let t5 = wide(f0_2, f5).add(wide(f1_2, f4), wrap)
+  now t5 = t5.add(wide(f2_2, f3), wrap).add(wide(f6, f9_38), wrap)
+  now t5 = t5.add(wide(f7_2, f8_19), wrap)
+  let t6 = wide(f0_2, f6).add(wide(f1_2, f5_2), wrap)
+  now t6 = t6.add(wide(f2_2, f4), wrap).add(wide(f3_2, f3), wrap)
+  now t6 = t6.add(wide(f7_2, f9_38), wrap).add(wide(f8, f8_19), wrap)
+  let t7 = wide(f0_2, f7).add(wide(f1_2, f6), wrap)
+  now t7 = t7.add(wide(f2_2, f5), wrap).add(wide(f3_2, f4), wrap)
+  now t7 = t7.add(wide(f8, f9_38), wrap)
+  let t8 = wide(f0_2, f8).add(wide(f1_2, f7_2), wrap)
+  now t8 = t8.add(wide(f2_2, f6), wrap).add(wide(f3_2, f5_2), wrap)
+  now t8 = t8.add(wide(f4, f4), wrap).add(wide(f9, f9_38), wrap)
+  let t9 = wide(f0_2, f9).add(wide(f1_2, f8), wrap)
+  now t9 = t9.add(wide(f2_2, f7), wrap).add(wide(f3_2, f6), wrap)
+  now t9 = t9.add(wide(f4, f5_2), wrap)
+  carry(h, t0, t1, t2, t3, t4, t5, t6, t7, t8, t9)
+
+// h = f squared n times, n >= 1. h may be f.
+fn feSqTimes(h: Addr, f: Addr, n: int):
+  feSq(h, f)
+  let i = 1
+  while i < n:
+    feSq(h, h)
+    now i = i.add(1, wrap)
+
+// 0 if a and b's 32 bytes are equal, else -1, in constant time:
+// Monocypher's `crypto_verify32`.
+fn verify32(a: Addr, b: Addr) -> int:
+  d0 = a.load(uint64).bitXor(b.load(uint64))
+  d1 = a.offset(8).load(uint64).bitXor(b.offset(8).load(uint64))
+  d2 = a.offset(16).load(uint64).bitXor(b.offset(16).load(uint64))
+  d3 = a.offset(24).load(uint64).bitXor(b.offset(24).load(uint64))
+  difference = d0.bitOr(d1).bitOr(d2.bitOr(d3))
+  half = difference.shiftRight(32).bitOr(difference.bitAnd(4294967295))
+  equal = half.sub(1, wrap).shiftRight(32).bitAnd(1)
+  equal.to(int, wrap).sub(1, wrap)
+
+// 1 if f is odd once reduced, else 0.
+fn feIsOdd(f: Addr) -> int:
+  // feToBytes writes all 32 bytes.
+  s = rt.scratch(uint8, 32)
+  feToBytes(s, f)
+  int(s.load(uint8).bitAnd(1))
+
+// 1 if f and g are equal once reduced, else 0.
+fn feIsEqual(f: Addr, g: Addr) -> int:
+  // feToBytes writes all 32 bytes of each.
+  fs = rt.scratch(uint8, 32)
+  gs = rt.scratch(uint8, 32)
+  feToBytes(fs, f)
+  feToBytes(gs, g)
+  verify32(fs, gs).add(1, wrap)
+
+// Monocypher's `invsqrt`: isr = sqrt(1/x) if x is a nonzero square,
+// sqrt(sqrt(-1)/x) if x is not a square, and 0 if x is 0, the sign not
+// fixed. 1 if x is a square or 0, else 0. isr may be x.
+fn invsqrt(isr: Addr, x: Addr) -> int:
+  // Each of the three is written by its first feSq before it is read.
+  t0 = rt.scratch(int32, 10)
+  t1 = rt.scratch(int32, 10)
+  t2 = rt.scratch(int32, 10)
+  // t0 = x^((p - 5) / 8)
+  feSq(t0, x)
+  feSqTimes(t1, t0, 2)
+  feMul(t1, x, t1)
+  feMul(t0, t0, t1)
+  feSq(t0, t0)
+  feMul(t0, t1, t0)
+  feSqTimes(t1, t0, 5)
+  feMul(t0, t1, t0)
+  feSqTimes(t1, t0, 10)
+  feMul(t1, t1, t0)
+  feSqTimes(t2, t1, 20)
+  feMul(t1, t2, t1)
+  feSqTimes(t1, t1, 10)
+  feMul(t0, t1, t0)
+  feSqTimes(t1, t0, 50)
+  feMul(t1, t1, t0)
+  feSqTimes(t2, t1, 100)
+  feMul(t1, t2, t1)
+  feSqTimes(t1, t1, 50)
+  feMul(t0, t1, t0)
+  feSqTimes(t0, t0, 2)
+  feMul(t0, t0, x)
+  // t1 = x^((p - 1) / 4), the quartic character: 1, -1, sqrt(-1) or
+  // -sqrt(-1), or 0 for x = 0. t2 holds each value it is compared with.
+  feSq(t1, t0)
+  feMul(t1, t1, x)
+  feZero(t2)
+  zero = feIsEqual(x, t2)
+  feOne(t2)
+  plus_one = feIsEqual(t1, t2)
+  feNeg(t2, t2)
+  minus_one = feIsEqual(t1, t2)
+  feNeg(t2, sqrtMinusOne())
+  minus_root = feIsEqual(t1, t2)
+  // isr = t0 sqrt(-1) if the quartic is -1 or sqrt(-1), else t0.
+  feMul(isr, t0, sqrtMinusOne())
+  feCcopy(isr, t0, int(1).sub(minus_one.bitOr(minus_root), wrap))
+  plus_one.bitOr(minus_one).bitOr(zero)
+
+// out = 1/x: x (invsqrt(x^2))^2.
+fn feInvert(out: Addr, x: Addr):
+  // feSq writes it first.
+  t = rt.scratch(int32, 10)
+  feSq(t, x)
+  invsqrt(t, t)
+  feSq(t, t)
+  feMul(out, t, x)
+
+// ---------------------------------------------------------------------
+// Scalars modulo L = 2^252 + 27742317777372353535851937790883648493, as
+// 8 or 16 uint32 words, little-endian, at any byte address.
+
+fn wordAt(a: Addr, i: int) -> uint64:
+  uint64(a.offset(i.mul(4, wrap)).load(uint32))
+
+fn setWord(a: Addr, i: int, value: uint64):
+  a.offset(i.mul(4, wrap)).store(uint32, value.to(uint32, wrap))
+
+// p = a b + p, for a and b of 8 words and p of 16.
+fn multiply(p: Addr, a: Addr, b: Addr):
+  let i = 0
+  while i < 8:
+    let c = uint64(0)
+    let j = 0
+    while j < 8:
+      now c = c.add(wordAt(p, i.add(j, wrap)), wrap).add(wordAt(a, i).mul(wordAt(b, j), wrap), wrap)
+      setWord(p, i.add(j, wrap), c)
+      now c = c.shiftRight(32)
+      now j = j.add(1, wrap)
+    setWord(p, i.add(8, wrap), c)
+    now i = i.add(1, wrap)
+
+// 1 if the 8 words at x are L or more, else 0.
+fn isAboveL(x: Addr) -> uint64:
+  let c = uint64(1)
+  let i = 0
+  while i < 8:
+    now c = c.add(wordAt(x, i), wrap).add(wordAt(orderL(), i).bitNot().bitAnd(4294967295), wrap)
+    now c = c.shiftRight(32)
+    now i = i.add(1, wrap)
+  c
+
+// r = x - L if x >= L, else x, for x below 2 L.
+fn removeL(r: Addr, x: Addr):
+  let c = isAboveL(x)
+  mask = c.to(uint32, wrap).bitNot().add(1, wrap)
+  let i = 0
+  while i < 8:
+    minus_l = orderL().offset(i.mul(4, wrap)).load(uint32).bitNot().bitAnd(mask)
+    now c = c.add(wordAt(x, i), wrap).add(uint64(minus_l), wrap)
+    setWord(r, i, c)
+    now c = c.shiftRight(32)
+    now i = i.add(1, wrap)
+
+// The 32 bytes of the 16 words at x modulo L, by Barrett reduction.
+fn modL(reduced: Addr, x: Addr):
+  // xr = x r, where r = floor(2^512 / L); zeroed, as the sums read it.
+  xr = rt.frame(uint32, 25)
+  let i = 0
+  while i < 9:
+    let c = uint64(0)
+    let j = 0
+    while j < 16:
+      at = i.add(j, wrap)
+      now c = c.add(wordAt(xr, at), wrap).add(wordAt(barrettR(), i).mul(wordAt(x, j), wrap), wrap)
+      setWord(xr, at, c)
+      now c = c.shiftRight(32)
+      now j = j.add(1, wrap)
+    setWord(xr, i.add(16, wrap), c)
+    now i = i.add(1, wrap)
+  // xr = floor(xr / 2^512) L: below 2 L, so the low 256 bits are enough.
+  now i = 0
+  while i < 8:
+    setWord(xr, i, 0)
+    now i = i.add(1, wrap)
+  now i = 0
+  while i < 8:
+    let c = uint64(0)
+    let j = 0
+    while i.add(j, wrap) < 8:
+      at = i.add(j, wrap)
+      product = wordAt(xr, i.add(16, wrap)).mul(wordAt(orderL(), j), wrap)
+      now c = c.add(wordAt(xr, at), wrap).add(product, wrap)
+      setWord(xr, at, c)
+      now c = c.shiftRight(32)
+      now j = j.add(1, wrap)
+    now i = i.add(1, wrap)
+  // xr = x - xr
+  let c = uint64(1)
+  now i = 0
+  while i < 8:
+    now c = c.add(wordAt(x, i), wrap).add(wordAt(xr, i).bitNot().bitAnd(4294967295), wrap)
+    setWord(xr, i, c)
+    now c = c.shiftRight(32)
+    now i = i.add(1, wrap)
+  removeL(xr, xr)
+  rt.copy(reduced, xr, 32)
+
+// r = a b + c modulo L, for 32-byte a, b and c.
+fn mulAdd(r: Addr, a: Addr, b: Addr, c: Addr):
+  // c, then zeroes: the high 8 words stay zero until multiply adds to them.
+  p = rt.frame(uint32, 16)
+  rt.copy(p, c, 32)
+  multiply(p, a, b)
+  modL(r, p)
+
+// Monocypher's `crypto_eddsa_trim_scalar`, in place on 32 bytes.
+fn trimScalar(s: Addr):
+  s.store(uint8, s.load(uint8).bitAnd(248))
+  s.offset(31).store(uint8, s.offset(31).load(uint8).bitAnd(127).bitOr(64))
+
+// Bit i of the 32-byte scalar s, or 0 for a negative i (sliding windows
+// read bit -1).
+fn scalarBit(s: Addr, i: int) -> int:
+  if i < 0: return 0
+  int(s.offset(i.shiftRight(3)).load(uint8).shiftRight(i.bitAnd(7)).bitAnd(1))
+
+// ---------------------------------------------------------------------
+// Points, in extended coordinates (x = X/Z, y = Y/Z, T = XY/Z): X, Y, Z
+// and T at offsets 0, 40, 80 and 120, 160 bytes. A cached point holds
+// Y + X, Y - X, Z and 2 d T at the same offsets; a precomputed one, with
+// Z = 1, holds Y + X, Y - X and 2 d T at 0, 40 and 80, 120 bytes.
+
+fn geZero(p: Addr):
+  feZero(p)
+  feOne(p.offset(40))
+  feOne(p.offset(80))
+  feZero(p.offset(120))
+
+// The 32-byte encoding of h: y, with x's sign in the top bit.
+fn geToBytes(s: Addr, h: Addr):
+  // Each is written by feInvert or feMul first.
+  recip = rt.scratch(int32, 10)
+  x = rt.scratch(int32, 10)
+  y = rt.scratch(int32, 10)
+  feInvert(recip, h.offset(80))
+  feMul(x, h, recip)
+  feMul(y, h.offset(40), recip)
+  feToBytes(s, y)
+  sign = feIsOdd(x).shiftLeft(7, wrap).to(uint8, wrap)
+  s.offset(31).store(uint8, s.offset(31).load(uint8).bitXor(sign))
+
+// h = -s, for s a point's 32-byte encoding: 0, or -1 if s is not on the
+// curve. Variable time: for verification only, on public points.
+fn geFromBytesNegVartime(h: Addr, s: Addr) -> int:
+  hx = h
+  hy = h.offset(40)
+  hz = h.offset(80)
+  ht = h.offset(120)
+  feFromBytes(hy, s)
+  feOne(hz)
+  // x = sqrt((y^2 - 1) / (d y^2 + 1))
+  feSq(ht, hy)
+  feMul(hx, ht, curveD())
+  feSub(ht, ht, hz)
+  feAdd(hx, hx, hz)
+  feMul(hx, ht, hx)
+  if invsqrt(hx, hx) == 0: return -1
+  feMul(hx, ht, hx)
+  if feIsOdd(hx) == int(s.offset(31).load(uint8).shiftRight(7)): feNeg(hx, hx)
+  feMul(ht, hx, hy)
+  0
+
+fn geCache(c: Addr, p: Addr):
+  feAdd(c, p.offset(40), p)
+  feSub(c.offset(40), p.offset(40), p)
+  feCopy(c.offset(80), p.offset(80))
+  feMul(c.offset(120), p.offset(120), curveD2())
+
+// s = p + q, for a cached q. s may be p. Variable time in the sense that
+// its buffers are not wiped: verification only.
+fn geAdd(s: Addr, p: Addr, q: Addr):
+  // Each is written by feAdd or feSub first.
+  a = rt.scratch(int32, 10)
+  b = rt.scratch(int32, 10)
+  feAdd(a, p.offset(40), p)
+  feSub(b, p.offset(40), p)
+  feMul(a, a, q)
+  feMul(b, b, q.offset(40))
+  feAdd(s.offset(40), a, b)
+  feSub(s, a, b)
+  feAdd(s.offset(80), p.offset(80), p.offset(80))
+  feMul(s.offset(80), s.offset(80), q.offset(80))
+  feMul(s.offset(120), p.offset(120), q.offset(120))
+  feAdd(a, s.offset(80), s.offset(120))
+  feSub(b, s.offset(80), s.offset(120))
+  feMul(s.offset(120), s, s.offset(40))
+  feMul(s, s, b)
+  feMul(s.offset(40), s.offset(40), a)
+  feMul(s.offset(80), a, b)
+
+// s = p - q, for a cached q.
+fn geSub(s: Addr, p: Addr, q: Addr):
+  // Each quarter is written below before geAdd reads it.
+  negative = rt.scratch(int32, 40)
+  feCopy(negative, q.offset(40))
+  feCopy(negative.offset(40), q)
+  feCopy(negative.offset(80), q.offset(80))
+  feNeg(negative.offset(120), q.offset(120))
+  geAdd(s, p, negative)
+
+// s = p + q, for a precomputed q, with a and b as the caller's
+// temporaries. s may be p.
+fn geMadd(s: Addr, p: Addr, q: Addr, a: Addr, b: Addr):
+  feAdd(a, p.offset(40), p)
+  feSub(b, p.offset(40), p)
+  feMul(a, a, q)
+  feMul(b, b, q.offset(40))
+  feAdd(s.offset(40), a, b)
+  feSub(s, a, b)
+  feAdd(s.offset(80), p.offset(80), p.offset(80))
+  feMul(s.offset(120), p.offset(120), q.offset(80))
+  feAdd(a, s.offset(80), s.offset(120))
+  feSub(b, s.offset(80), s.offset(120))
+  feMul(s.offset(120), s, s.offset(40))
+  feMul(s, s, b)
+  feMul(s.offset(40), s.offset(40), a)
+  feMul(s.offset(80), a, b)
+
+// s = p - q, for a precomputed q.
+fn geMsub(s: Addr, p: Addr, q: Addr, a: Addr, b: Addr):
+  // Each third is written below before geMadd reads it.
+  negative = rt.scratch(int32, 30)
+  feCopy(negative, q.offset(40))
+  feCopy(negative.offset(40), q)
+  feNeg(negative.offset(80), q.offset(80))
+  geMadd(s, p, negative, a, b)
+
+// s = 2 p, with q as the caller's temporary point. s may be p.
+fn geDouble(s: Addr, p: Addr, q: Addr):
+  qx = q
+  qy = q.offset(40)
+  qz = q.offset(80)
+  qt = q.offset(120)
+  feSq(qx, p)
+  feSq(qy, p.offset(40))
+  feSq(qz, p.offset(80))
+  feMulTwo(qz, qz)
+  feAdd(qt, p, p.offset(40))
+  feSq(s.offset(120), qt)
+  feAdd(qt, qy, qx)
+  feSub(qy, qy, qx)
+  feSub(qx, s.offset(120), qt)
+  feSub(qz, qz, qy)
+  feMul(s, qx, qz)
+  feMul(s.offset(40), qt, qy)
+  feMul(s.offset(80), qy, qz)
+  feMul(s.offset(120), qx, qt)
+
+// ---------------------------------------------------------------------
+// Verification: [s]B - [h]A, by a double-and-add ladder over sliding
+// windows (Monocypher's, after Avanzi 2005), on public values only.
+
+// A window state, 3 words: the next digit's bit index, the digit, and the
+// bit at which to look for the next window.
+fn slideInit(state: Addr, scalar: Addr):
+  // The scalar is below L, under 2^253; bit 252 is checked too.
+  let i = 252
+  while i > 0 and scalarBit(scalar, i) == 0:
+    now i = i.sub(1, wrap)
+  state.store(int, -1)
+  state.offset(8).store(int, -1)
+  state.offset(16).store(int, i.add(1, wrap))
+
+// The signed digit of `scalar` at bit i, of at most `width` bits, or 0.
+fn slideStep(state: Addr, width: int, i: int, scalar: Addr) -> int:
+  if i == state.offset(16).load(int):
+    if scalarBit(scalar, i) == scalarBit(scalar, i.sub(1, wrap)):
+      state.offset(16).store(int, i.sub(1, wrap))
+    else:
+      // The next window's digit.
+      w = if width < i.add(1, wrap): width else: i.add(1, wrap)
+      let v = int(0).sub(scalarBit(scalar, i).shiftLeft(w.sub(1, wrap), wrap), wrap)
+      let j = 0
+      while j < w.sub(1, wrap):
+        bit = scalarBit(scalar, i.sub(w.sub(1, wrap), wrap).add(j, wrap))
+        now v = v.add(bit.shiftLeft(j, wrap), wrap)
+        now j = j.add(1, wrap)
+      now v = v.add(scalarBit(scalar, i.sub(w, wrap)), wrap)
+      // v's lowest set bit, and its index.
+      lowest = v.bitAnd(v.bitNot().add(1, wrap))
+      let shift = 0
+      if lowest.bitAnd(170) != 0: now shift = shift.bitOr(1)
+      if lowest.bitAnd(204) != 0: now shift = shift.bitOr(2)
+      if lowest.bitAnd(240) != 0: now shift = shift.bitOr(4)
+      state.store(int, i.sub(w.sub(1, wrap), wrap).add(shift, wrap))
+      state.offset(8).store(int, v.shiftRight(shift))
+      state.offset(16).store(int, i.sub(w, wrap))
+  if i == state.load(int): return state.offset(8).load(int)
+  0
+
+// 0 if the signature's R bytes equal the encoding of [s]B - [h]A, else
+// -1; -1 too if A or R is not on the curve, or s is L or more.
+// Monocypher's `crypto_eddsa_check_equation` with its last step
+// cofactorless, as OpenSSL's ED25519_verify has it: a mixed-order A or R
+// that the cofactor would clear fails here (speccheck cases 4 and 5). It
+// allows a non-canonical A or R.
+fn checkEquation(signature: Addr, public_key: Addr, h: Addr) -> int:
+  s = signature.offset(32)
+  // Each point is written by geFromBytesNegVartime, ge_double, geCache or
+  // geZero before it is read.
+  minus_a = rt.scratch(int32, 40)
+  minus_r = rt.scratch(int32, 40)
+  if geFromBytesNegVartime(minus_a, public_key) != 0: return -1
+  if geFromBytesNegVartime(minus_r, signature) != 0: return -1
+  if isAboveL(s) != 0: return -1
+  // The table of -A and -3A, cached.
+  table = rt.scratch(int32, 80)
+  doubled = rt.scratch(int32, 40)
+  tmp = rt.scratch(int32, 40)
+  geDouble(doubled, minus_a, tmp)
+  geCache(table, minus_a)
+  geAdd(tmp, doubled, table)
+  geCache(table.offset(160), tmp)
+  // sum = [s]B - [h]A, the two ladders merged; the sum reuses -A's point.
+  // The window states are written by slideInit.
+  h_state = rt.scratch(int, 3)
+  s_state = rt.scratch(int, 3)
+  slideInit(h_state, h)
+  slideInit(s_state, s)
+  h_check = h_state.offset(16).load(int)
+  s_check = s_state.offset(16).load(int)
+  let i = if h_check > s_check: h_check else: s_check
+  sum = minus_a
+  geZero(sum)
+  // geMadd's temporaries: it writes each before it reads it.
+  t1 = rt.scratch(int32, 10)
+  t2 = rt.scratch(int32, 10)
+  while i >= 0:
+    geDouble(sum, sum, tmp)
+    h_digit = slideStep(h_state, 3, i, h)
+    s_digit = slideStep(s_state, 5, i, s)
+    if h_digit > 0: geAdd(sum, sum, table.offset(h_digit.shiftRight(1).mul(160, wrap)))
+    if h_digit < 0:
+      geSub(sum, sum, table.offset(int(0).sub(h_digit, wrap).shiftRight(1).mul(160, wrap)))
+    if s_digit > 0:
+      geMadd(sum, sum, baseWindow().offset(s_digit.shiftRight(1).mul(120, wrap)), t1, t2)
+    if s_digit < 0:
+      entry = baseWindow().offset(int(0).sub(s_digit, wrap).shiftRight(1).mul(120, wrap))
+      geMsub(sum, sum, entry, t1, t2)
+    now i = i.sub(1, wrap)
+  // geToBytes writes all 32 bytes.
+  check = rt.scratch(uint8, 32)
+  geToBytes(check, sum)
+  verify32(check, signature)
+
+// ---------------------------------------------------------------------
+// Signing: [scalar]B, by Mike Hamburg's twin 4-bit signed combs (Fast and
+// compact elliptic-curve cryptography, 2012), in constant time.
+
+// p += the comb entry that the scalar's 4 bits at i, i + 32, i + 64 and
+// i + 96 select, with c, a and b as the caller's temporaries. The entry is
+// chosen by masks over all 8, never by an index.
+fn lookupAdd(p: Addr, c: Addr, a: Addr, b: Addr, comb: Addr, scalar: Addr, i: int):
+  bit0 = scalarBit(scalar, i)
+  bit1 = scalarBit(scalar, i.add(32, wrap)).shiftLeft(1, wrap)
+  bit2 = scalarBit(scalar, i.add(64, wrap)).shiftLeft(2, wrap)
+  bit3 = scalarBit(scalar, i.add(96, wrap)).shiftLeft(3, wrap)
+  teeth = bit0.add(bit1, wrap).add(bit2, wrap).add(bit3, wrap)
+  high = teeth.shiftRight(3)
+  index = teeth.bitXor(high.sub(1, wrap)).bitAnd(7)
+  let j = 0
+  while j < 8:
+    chosen = j.bitXor(index).sub(1, wrap).shiftRight(8).bitAnd(1)
+    entry = comb.offset(j.mul(120, wrap))
+    feCcopy(c, entry, chosen)
+    feCcopy(c.offset(40), entry.offset(40), chosen)
+    feCcopy(c.offset(80), entry.offset(80), chosen)
+    now j = j.add(1, wrap)
+  feNeg(a, c.offset(80))
+  feCswap(c.offset(80), a, high.bitXor(1))
+  feCswap(c, c.offset(40), high.bitXor(1))
+  geMadd(p, p, c, a, b)
+
+// p = [scalar]B, for the base point B.
+fn geScalarmultBase(p: Addr, scalar: Addr):
+  // All bits set form: a 1 means 1 and a 0 means -1. mulAdd writes it.
+  bits = rt.scratch(uint8, 32)
+  mulAdd(bits, scalar, halfModL(), halfOnes())
+  // The temporaries: geMadd writes a and b, geDouble writes d, and c is
+  // set here.
+  a = rt.scratch(int32, 10)
+  b = rt.scratch(int32, 10)
+  c = rt.scratch(int32, 30)
+  d = rt.scratch(int32, 40)
+  feOne(c)
+  feOne(c.offset(40))
+  feZero(c.offset(80))
+  geZero(p)
+  lookupAdd(p, c, a, b, baseCombLow(), bits, 31)
+  lookupAdd(p, c, a, b, baseCombHigh(), bits, 159)
+  let i = 30
+  while i >= 0:
+    geDouble(p, p, d)
+    lookupAdd(p, c, a, b, baseCombLow(), bits, i)
+    lookupAdd(p, c, a, b, baseCombHigh(), bits, i.add(128, wrap))
+    now i = i.sub(1, wrap)
+
+// The 32-byte encoding of [scalar]B.
+fn scalarBase(point: Addr, scalar: Addr):
+  // geScalarmultBase writes all of it.
+  p = rt.scratch(int32, 40)
+  geScalarmultBase(p, scalar)
+  geToBytes(point, p)
+
+// ---------------------------------------------------------------------
+// SHA-512 (FIPS 180-4), for the key's hash, the nonce and the challenge.
+// A state: the 8 hash words at 0, the 128-byte block at 64, the bytes in
+// the block at 192, and the bytes hashed so far at 200: 208 bytes.
+
+fn rotate(x: uint64, n: int in 1..63) -> uint64:
+  x.shiftRight(n).bitOr(x.shiftLeft(64 - n, wrap))
+
+fn loadBig64(a: Addr) -> uint64:
+  let value = uint64(0)
+  let i = 0
+  while i < 8:
+    now value = value.shiftLeft(8, wrap).bitOr(uint64(a.offset(i).load(uint8)))
+    now i = i.add(1, wrap)
+  value
+
+fn storeBig64(a: Addr, value: uint64):
+  let i = 0
+  while i < 8:
+    a.offset(i).store(uint8, value.shiftRight(56 - i.mul(8, wrap)).to(uint8, wrap))
+    now i = i.add(1, wrap)
+
+// The state's hash words after one 128-byte block.
+fn sha512Compress(state: Addr, block: Addr):
+  // The message schedule, 16 words at a time: the first loop writes all 16.
+  w = rt.scratch(uint64, 16)
+  let j = 0
+  while j < 16:
+    w.offset(j.mul(8, wrap)).storeAligned(uint64, loadBig64(block.offset(j.mul(8, wrap))))
+    now j = j.add(1, wrap)
+  let a = state.loadAligned(uint64)
+  let b = state.offset(8).loadAligned(uint64)
+  let c = state.offset(16).loadAligned(uint64)
+  let d = state.offset(24).loadAligned(uint64)
+  let e = state.offset(32).loadAligned(uint64)
+  let f = state.offset(40).loadAligned(uint64)
+  let g = state.offset(48).loadAligned(uint64)
+  let h = state.offset(56).loadAligned(uint64)
+  let round = 0
+  while round < 80:
+    at = w.offset(round.bitAnd(15).mul(8, wrap))
+    if round >= 16:
+      two = w.offset(round.sub(2, wrap).bitAnd(15).mul(8, wrap)).loadAligned(uint64)
+      fifteen = w.offset(round.sub(15, wrap).bitAnd(15).mul(8, wrap)).loadAligned(uint64)
+      seven = w.offset(round.sub(7, wrap).bitAnd(15).mul(8, wrap)).loadAligned(uint64)
+      sigma1 = rotate(two, 19).bitXor(rotate(two, 61)).bitXor(two.shiftRight(6))
+      sigma0 = rotate(fifteen, 1).bitXor(rotate(fifteen, 8)).bitXor(fifteen.shiftRight(7))
+      scheduled = at.loadAligned(uint64).add(sigma1, wrap).add(sigma0, wrap).add(seven, wrap)
+      at.storeAligned(uint64, scheduled)
+    big1 = rotate(e, 14).bitXor(rotate(e, 18)).bitXor(rotate(e, 41))
+    choice = e.bitAnd(f).bitXor(e.bitNot().bitAnd(g))
+    constant = sha512Rounds().offset(round.mul(8, wrap)).loadAligned(uint64)
+    word = constant.add(at.loadAligned(uint64), wrap)
+    t1 = big1.add(choice, wrap).add(h, wrap).add(word, wrap)
+    big0 = rotate(a, 28).bitXor(rotate(a, 34)).bitXor(rotate(a, 39))
+    majority = a.bitAnd(b).bitXor(a.bitAnd(c)).bitXor(b.bitAnd(c))
+    t2 = big0.add(majority, wrap)
+    now h = g
+    now g = f
+    now f = e
+    now e = d.add(t1, wrap)
+    now d = c
+    now c = b
+    now b = a
+    now a = t1.add(t2, wrap)
+    now round = round.add(1, wrap)
+  state.storeAligned(uint64, state.loadAligned(uint64).add(a, wrap))
+  state.offset(8).storeAligned(uint64, state.offset(8).loadAligned(uint64).add(b, wrap))
+  state.offset(16).storeAligned(uint64, state.offset(16).loadAligned(uint64).add(c, wrap))
+  state.offset(24).storeAligned(uint64, state.offset(24).loadAligned(uint64).add(d, wrap))
+  state.offset(32).storeAligned(uint64, state.offset(32).loadAligned(uint64).add(e, wrap))
+  state.offset(40).storeAligned(uint64, state.offset(40).loadAligned(uint64).add(f, wrap))
+  state.offset(48).storeAligned(uint64, state.offset(48).loadAligned(uint64).add(g, wrap))
+  state.offset(56).storeAligned(uint64, state.offset(56).loadAligned(uint64).add(h, wrap))
+
+fn sha512Init(state: Addr):
+  rt.copy(state, sha512Start(), 64)
+  state.offset(192).storeAligned(int, 0)
+  state.offset(200).storeAligned(uint64, 0)
+
+fn sha512Update(state: Addr, data: Addr, size: int):
+  block = state.offset(64)
+  let filled = state.offset(192).loadAligned(int)
+  let at = 0
+  while at < size:
+    if filled == 0 and size.sub(at, wrap) >= 128:
+      sha512Compress(state, data.offset(at))
+      now at = at.add(128, wrap)
+    else:
+      block.offset(filled).store(uint8, data.offset(at).load(uint8))
+      now filled = filled.add(1, wrap)
+      now at = at.add(1, wrap)
+      if filled == 128:
+        sha512Compress(state, block)
+        now filled = 0
+  state.offset(192).storeAligned(int, filled)
+  total = state.offset(200).loadAligned(uint64)
+  state.offset(200).storeAligned(uint64, total.add(size.to(uint64, wrap), wrap))
+
+// The 64-byte hash, big-endian words.
+fn sha512Final(state: Addr, hash: Addr):
+  block = state.offset(64)
+  let filled = state.offset(192).loadAligned(int)
+  block.offset(filled).store(uint8, 128)
+  now filled = filled.add(1, wrap)
+  if filled > 112:
+    while filled < 128:
+      block.offset(filled).store(uint8, 0)
+      now filled = filled.add(1, wrap)
+    sha512Compress(state, block)
+    now filled = 0
+  while filled < 112:
+    block.offset(filled).store(uint8, 0)
+    now filled = filled.add(1, wrap)
+  // The length in bits, 128 bits big-endian.
+  total = state.offset(200).loadAligned(uint64)
+  storeBig64(block.offset(112), total.shiftRight(61))
+  storeBig64(block.offset(120), total.shiftLeft(3, wrap))
+  sha512Compress(state, block)
+  let i = 0
+  while i < 8:
+    storeBig64(hash.offset(i.mul(8, wrap)), state.offset(i.mul(8, wrap)).loadAligned(uint64))
+    now i = i.add(1, wrap)
+
+fn sha512(hash: Addr, data: Addr, size: int):
+  // sha512Init writes the state.
+  state = rt.scratch(uint64, 26)
+  sha512Init(state)
+  sha512Update(state, data, size)
+  sha512Final(state, hash)
+
+// h = SHA-512(a || b || c) modulo L, as 32 bytes.
+fn hashReduce(h: Addr, a: Addr, a_size: int, b: Addr, b_size: int, c: Addr, c_size: int):
+  // sha512Init writes the state, and sha512Final the hash.
+  state = rt.scratch(uint64, 26)
+  hash = rt.scratch(uint8, 64)
+  sha512Init(state)
+  sha512Update(state, a, a_size)
+  sha512Update(state, b, b_size)
+  sha512Update(state, c, c_size)
+  sha512Final(state, hash)
+  modL(h, hash)
+
+// ---------------------------------------------------------------------
+// The entries (item 4). A key packet: the seed, then the key's 64 bytes.
+// A sign packet: the key, the message, its length, then the signature's
+// 64 bytes. A verify packet: the public key, the message, its length, the
+// signature, then the verdict, an int64 word.
+
+// The key: the seed, then [a]B, for a the seed's SHA-512 clamped.
+@noinline
+fn keyStep(packet: Addr):
+  seed = packet.load(Addr)
+  key = packet.offset(8).load(Addr)
+  // sha512 writes all 64 bytes.
+  expanded = rt.scratch(uint8, 64)
+  sha512(expanded, seed, 32)
+  trimScalar(expanded)
+  rt.copy(key, seed, 32)
+  scalarBase(key.offset(32), expanded)
+
+// The signature R || S: r = SHA-512(prefix || message) mod L, R = [r]B,
+// h = SHA-512(R || A || message) mod L, and S = h a + r mod L.
+@noinline
+fn signStep(packet: Addr):
+  key = packet.load(Addr)
+  message = packet.offset(8).load(Addr)
+  size = packet.offset(16).load(int)
+  signature = packet.offset(24).load(Addr)
+  // sha512, hashReduce and scalarBase write each in full.
+  expanded = rt.scratch(uint8, 64)
+  nonce = rt.scratch(uint8, 32)
+  point = rt.scratch(uint8, 32)
+  challenge = rt.scratch(uint8, 32)
+  sha512(expanded, key, 32)
+  trimScalar(expanded)
+  hashReduce(nonce, expanded.offset(32), 32, message, size, rt.null(), 0)
+  scalarBase(point, nonce)
+  hashReduce(challenge, point, 32, key.offset(32), 32, message, size)
+  rt.copy(signature, point, 32)
+  mulAdd(signature.offset(32), challenge, expanded, nonce)
+
+// Zeroes the 8,192 bytes below the stack pointer, the frames the step
+// just used, and then each register, or upper half of one, that a call
+// may change (item 4). The block moves the stack pointer down over the
+// frames first and back after, as a frame of its own would, so that a
+// signal handler meanwhile runs below them, and Valgrind sees writes into
+// the stack, not below it. The block has no CFI for the move, so a
+// debugger's or profiler's stack walk during the wipe reads a wrong
+// return address; nothing unwinds through the entries.
+@target("linux-x86_64", "macos-x86_64")
+fn wipeBelow():
+  asm x86_64:
+    "subq $8192, %rsp"
+    "movq %rsp, %rdi"
+    "movl $1024, %ecx"
+    "xorl %eax, %eax"
+    "rep stosq"
+    "addq $8192, %rsp"
+    "xorl %edx, %edx"
+    "xorl %esi, %esi"
+    "xorl %edi, %edi"
+    "xorl %r8d, %r8d"
+    "xorl %r9d, %r9d"
+    "xorl %r10d, %r10d"
+    "xorl %r11d, %r11d"
+    "pxor %xmm0, %xmm0"
+    "pxor %xmm1, %xmm1"
+    "pxor %xmm2, %xmm2"
+    "pxor %xmm3, %xmm3"
+    "pxor %xmm4, %xmm4"
+    "pxor %xmm5, %xmm5"
+    "pxor %xmm6, %xmm6"
+    "pxor %xmm7, %xmm7"
+    "pxor %xmm8, %xmm8"
+    "pxor %xmm9, %xmm9"
+    "pxor %xmm10, %xmm10"
+    "pxor %xmm11, %xmm11"
+    "pxor %xmm12, %xmm12"
+    "pxor %xmm13, %xmm13"
+    "pxor %xmm14, %xmm14"
+    "pxor %xmm15, %xmm15"
+    clobber rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, memory
+    clobber xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13
+    clobber xmm14, xmm15
+
+@target("linux-arm64", "macos-arm64")
+fn wipeBelow():
+  asm arm64:
+    "sub sp, sp, #8192"
+    "mov x10, sp"
+    "add x9, sp, #8192"
+    "1:"
+    "stp xzr, xzr, [x10], #16"
+    "cmp x10, x9"
+    "b.lo 1b"
+    "add sp, sp, #8192"
+    "mov x0, xzr"
+    "mov x1, xzr"
+    "mov x2, xzr"
+    "mov x3, xzr"
+    "mov x4, xzr"
+    "mov x5, xzr"
+    "mov x6, xzr"
+    "mov x7, xzr"
+    "mov x8, xzr"
+    "mov x9, xzr"
+    "mov x10, xzr"
+    "mov x11, xzr"
+    "mov x12, xzr"
+    "mov x13, xzr"
+    "mov x14, xzr"
+    "mov x15, xzr"
+    "mov x16, xzr"
+    "mov x17, xzr"
+    "movi v0.16b, #0"
+    "movi v1.16b, #0"
+    "movi v2.16b, #0"
+    "movi v3.16b, #0"
+    "movi v4.16b, #0"
+    "movi v5.16b, #0"
+    "movi v6.16b, #0"
+    "movi v7.16b, #0"
+    "mov v8.d[1], xzr"
+    "mov v9.d[1], xzr"
+    "mov v10.d[1], xzr"
+    "mov v11.d[1], xzr"
+    "mov v12.d[1], xzr"
+    "mov v13.d[1], xzr"
+    "mov v14.d[1], xzr"
+    "mov v15.d[1], xzr"
+    "movi v16.16b, #0"
+    "movi v17.16b, #0"
+    "movi v18.16b, #0"
+    "movi v19.16b, #0"
+    "movi v20.16b, #0"
+    "movi v21.16b, #0"
+    "movi v22.16b, #0"
+    "movi v23.16b, #0"
+    "movi v24.16b, #0"
+    "movi v25.16b, #0"
+    "movi v26.16b, #0"
+    "movi v27.16b, #0"
+    "movi v28.16b, #0"
+    "movi v29.16b, #0"
+    "movi v30.16b, #0"
+    "movi v31.16b, #0"
+    clobber x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17
+    clobber cc, memory
+    clobber v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15
+    clobber v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31
+
+@export("lsc_ed25519_key")
+fn keyEntry(packet: Addr):
+  keyStep(packet)
+  wipeBelow()
+
+@export("lsc_ed25519_sign")
+fn signEntry(packet: Addr):
+  signStep(packet)
+  wipeBelow()
+
+// Verification holds no secret, so it wipes nothing.
+@export("lsc_ed25519_verify")
+fn verifyEntry(packet: Addr):
+  public_key = packet.load(Addr)
+  message = packet.offset(8).load(Addr)
+  size = packet.offset(16).load(int)
+  signature = packet.offset(24).load(Addr)
+  // hashReduce writes all 32 bytes.
+  challenge = rt.scratch(uint8, 32)
+  hashReduce(challenge, signature, 32, public_key, 32, message, size)
+  valid = if checkEquation(signature, public_key, challenge) == 0: 1 else: 0
+  packet.offset(32).store(int, valid)
+
+// ---------------------------------------------------------------------
+// Constants, from Monocypher 4.0.3.
+
+// sqrt(-1), a field element.
+fn sqrtMinusOne() -> Addr:
+  rt.table(
+    int32,
+    [
+      -32595792,
+      -7943725
+      9377950
+      3500415
+      12389472,
+      -272473,
+      -25146209,
+      -2005654
+      326686
+      11406482
+    ]
+  )
+
+// The curve's d = -121665/121666, a field element.
+fn curveD() -> Addr:
+  rt.table(
+    int32,
+    [
+      -10913610
+      13857413,
+      -15372611
+      6949391
+      114729,
+      -8787816,
+      -6275908,
+      -3247719,
+      -18696448,
+      -12055116
+    ]
+  )
+
+// 2 d, a field element.
+fn curveD2() -> Addr:
+  rt.table(
+    int32,
+    [
+      -21827239,
+      -5839606,
+      -30745221
+      13898782
+      229458
+      15978800,
+      -12551817,
+      -6495438
+      29715968
+      9444199
+    ]
+  )
+
+// L, the group order, as 8 words.
+fn orderL() -> Addr:
+  rt.table(
+    uint32,
+    [0x5cf5d3ed, 0x5812631a, 0xa2f79cd6, 0x14def9de, 0x00000000, 0x00000000, 0x00000000, 0x10000000]
+  )
+
+// floor(2^512 / L), as 9 words: modL's Barrett constant.
+fn barrettR() -> Addr:
+  rt.table(
+    uint32,
+    [
+      0x0a2c131b
+      0xed9ce5a3
+      0x086329a7
+      0x2106215d
+      0xffffffeb
+      0xffffffff
+      0xffffffff
+      0xffffffff
+      0xf
+    ]
+  )
+
+// 1/2 modulo L, 32 bytes.
+fn halfModL() -> Addr:
+  rt.table(
+    uint8,
+    [
+      247
+      233
+      122
+      46
+      141
+      49
+      9
+      44
+      107
+      206
+      123
+      81
+      239
+      124
+      111
+      10
+      0
+      0
+      0
+      0
+      0
+      0
+      0
+      0
+      0
+      0
+      0
+      0
+      0
+      0
+      0
+      8
+    ]
+  )
+
+// (2^256 - 1) / 2 modulo L, 32 bytes.
+fn halfOnes() -> Addr:
+  rt.table(
+    uint8,
+    [
+      142
+      74
+      204
+      70
+      186
+      24
+      118
+      107
+      184
+      231
+      190
+      57
+      250
+      173
+      119
+      99
+      255
+      255
+      255
+      255
+      255
+      255
+      255
+      255
+      255
+      255
+      255
+      255
+      255
+      255
+      255
+      7
+    ]
+  )
+
+// The odd multiples B, 3B, ..., 15B of the base point, precomputed:
+// verification's 5-bit signed window.
+fn baseWindow() -> Addr:
+  rt.table(
+    int32,
+    [
+      25967493,
+      -14356035
+      29566456
+      3660896,
+      -12694345
+      4014787
+      27544626,
+      -11754271,
+      -6079156
+      2047605,
+      -12545711
+      934262,
+      -2722910
+      3049990,
+      -727428
+      9406986
+      12720692
+      5043384
+      19500929,
+      -15469378,
+      -8738181
+      4489570
+      9688441,
+      -14785194
+      10184609,
+      -12363380
+      29287919
+      11864899,
+      -24514362,
+      -4438546
+      15636291,
+      -9688557
+      24204773,
+      -7912398
+      616977,
+      -16685262
+      27787600,
+      -14772189
+      28944400,
+      -1550024
+      16568933
+      4717097,
+      -11556148,
+      -1102322
+      15682896,
+      -11807043
+      16354577,
+      -11775962
+      7689662
+      11199574
+      30464156,
+      -5976125,
+      -11779434,
+      -15670865
+      23220365
+      15915852
+      7512774
+      10017326,
+      -17749093,
+      -9920357
+      10861363
+      11473154
+      27284546
+      1981175,
+      -30064349
+      12577861
+      32867885
+      14515107,
+      -15438304
+      10819380
+      4708026
+      6336745
+      20377586
+      9066809,
+      -11272109
+      6594696,
+      -25653668
+      12483688,
+      -12668491
+      5581306
+      19563160
+      16186464,
+      -29386857
+      4097519
+      10237984,
+      -4348115
+      28542350
+      13850243,
+      -23678021,
+      -15815942
+      5153746
+      9909285
+      1723747,
+      -2777874
+      30523605
+      5516873
+      19480852
+      5230134,
+      -23952439,
+      -15175766,
+      -30269007,
+      -3463509
+      7665486
+      10083793
+      28475525
+      1649722
+      20654025
+      16520125
+      30598449
+      7715701
+      28881845
+      14381568
+      9657904
+      3680757,
+      -20181635
+      7843316,
+      -31400660
+      1370708
+      29794553,
+      -1409300,
+      -22518993,
+      -6692182
+      14201702,
+      -8745502,
+      -23510406
+      8844726
+      18474211,
+      -1361450,
+      -13062696
+      13821877,
+      -6455177,
+      -7839871
+      3374702,
+      -4740862,
+      -27098617,
+      -10571707
+      31655028,
+      -7212327
+      18853322,
+      -14220951
+      4566830,
+      -12963868,
+      -28974889,
+      -12240689,
+      -7602672,
+      -2830569,
+      -8514358,
+      -10431137
+      2207753,
+      -3209784,
+      -25154831,
+      -4185821
+      29681144
+      7868801,
+      -6854661,
+      -9423865,
+      -12437364,
+      -663000,
+      -31111463,
+      -16132436
+      25576264,
+      -2703214
+      7349804,
+      -11814844
+      16472782
+      9300885
+      3844789
+      15725684
+      171356
+      6466918
+      23103977
+      13316479
+      9739013,
+      -16149481
+      817875,
+      -15038942
+      8965339,
+      -14088058,
+      -30714912
+      16193877,
+      -33521811
+      3180713,
+      -2394130
+      14003687,
+      -16903474,
+      -16270840
+      17238398
+      4729455,
+      -18074513
+      9256800,
+      -25182317,
+      -4174131
+      32336398
+      5036987,
+      -21236817
+      11360617
+      22616405
+      9761698,
+      -19827198
+      630305,
+      -13720693
+      2639453,
+      -24237460,
+      -7406481
+      9494427,
+      -5774029,
+      -6554551,
+      -15960994,
+      -2449256,
+      -14291300,
+      -3151181,
+      -5046075
+      9282714
+      6866145,
+      -31907062,
+      -863023,
+      -18940575
+      15033784
+      25105118,
+      -7894876,
+      -24326370
+      15950226,
+      -31801215,
+      -14592823,
+      -11662737,
+      -5090925
+      1573892,
+      -2625887
+      2198790,
+      -15804619,
+      -3099351
+      10324967,
+      -2241613
+      7453183,
+      -5446979,
+      -2735503,
+      -13812022,
+      -16236442,
+      -32461234,
+      -12290683
+    ]
+  )
+
+// The low comb of the base point, 8 precomputed points.
+fn baseCombLow() -> Addr:
+  rt.table(
+    int32,
+    [
+      -6816601,
+      -2324159,
+      -22559413
+      124364
+      18015490
+      8373481
+      19993724
+      1979872,
+      -18549925
+      9085059
+      10306321
+      403248
+      14839893
+      9633706
+      8463310,
+      -8354981,
+      -14305673
+      14668847
+      26301366
+      2818560,
+      -22701500,
+      -3210264,
+      -13831292,
+      -2927732,
+      -16326337,
+      -14016360
+      12940910
+      177905
+      12165515,
+      -2397893,
+      -12282262,
+      -7022066
+      9920413,
+      -3064358,
+      -32147467
+      2927790
+      22392436,
+      -14852487
+      2719975
+      16402117,
+      -7236961,
+      -4729776
+      2685954,
+      -6525055,
+      -24242706,
+      -15940211,
+      -6238521
+      14082855
+      10047669
+      12228189,
+      -30495588,
+      -12893761,
+      -11161261
+      3539405,
+      -11502464
+      16491580,
+      -27286798,
+      -15030530,
+      -7272871,
+      -15934455
+      17650926
+      582297,
+      -860412,
+      -187745,
+      -12072900,
+      -10683391,
+      -20352381
+      15557840,
+      -31072141,
+      -5019061,
+      -6283632,
+      -2259834,
+      -4674247,
+      -4598977,
+      -4089240
+      12435688,
+      -31278303
+      1060251
+      6256175
+      10480726,
+      -13871026
+      2026300,
+      -21928428,
+      -2741605,
+      -2406664,
+      -8034988
+      7355518
+      15733500,
+      -23379862
+      7489131
+      6883359
+      695140
+      23196907
+      9644202,
+      -33430614
+      11354760,
+      -20134606
+      6388313,
+      -8263585,
+      -8491918,
+      -7716174,
+      -13605463,
+      -13646110
+      14757414,
+      -19430591,
+      -14967316
+      10359532,
+      -11059670,
+      -21935259
+      12082603,
+      -11253345,
+      -15943946
+      10046784
+      5414629
+      24840771
+      8086951,
+      -6694742
+      9868723
+      15842692,
+      -16224787
+      9639399
+      11810955,
+      -24007778,
+      -9320054
+      3912937,
+      -9856959
+      996125,
+      -8727907,
+      -8919186,
+      -14097242
+      7248867
+      14468564
+      25228636,
+      -8795035
+      14346339
+      8224790
+      6388427,
+      -7181107
+      6468218,
+      -8720783
+      15513115
+      15439095
+      7342322,
+      -10157390
+      18005294,
+      -7265713
+      2186239
+      4884640
+      10826567
+      7135781,
+      -14204238
+      5297536,
+      -5862318,
+      -6004934
+      28095835
+      4236101,
+      -14203318
+      1958636,
+      -16816875
+      3837147,
+      -5511166,
+      -13176782,
+      -29588215
+      12339465
+      15325758,
+      -15945770,
+      -8813185
+      11075932,
+      -19608050,
+      -3776283
+      11728032
+      9603156,
+      -4637821,
+      -5304487,
+      -7827751
+      2724948
+      31236191,
+      -16760175,
+      -7268616
+      14799772,
+      -28842672
+      4840636,
+      -12047946,
+      -9101456,
+      -1445464
+      381905,
+      -30977094,
+      -16523389
+      1290540
+      12798615
+      27246947,
+      -10320914
+      14792098,
+      -14518944
+      5302070,
+      -8746152,
+      -3403974,
+      -4149637,
+      -27061213
+      10749585
+      25572375,
+      -6270368,
+      -15353037
+      16037944
+      1146292
+      32198
+      23487090
+      9585613
+      24714571,
+      -1418265
+      19844825
+      282124,
+      -17583147
+      11004019,
+      -32004269,
+      -2716035
+      6105106,
+      -1711007,
+      -21010044
+      14338445
+      8027505
+      8191102,
+      -18504907,
+      -12335737
+      25173494,
+      -5923905
+      15446145
+      7483684,
+      -30440441
+      10009108,
+      -14134701,
+      -4174411
+      10246585,
+      -14677495
+      33553567,
+      -14012935
+      23366126
+      15080531,
+      -7969992
+      7663473
+    ]
+  )
+
+// The high comb of the base point, 8 precomputed points.
+fn baseCombHigh() -> Addr:
+  rt.table(
+    int32,
+    [
+      33055887,
+      -4431773,
+      -521787
+      6654165
+      951411,
+      -6266464,
+      -5158124
+      6995613,
+      -5397442,
+      -6985227
+      4014062
+      6967095,
+      -11977872
+      3960002
+      8001989
+      5130302,
+      -2154812,
+      -1899602,
+      -31954493,
+      -16173976
+      16271757,
+      -9212948
+      23792794
+      731486,
+      -25808309,
+      -3546396
+      6964344,
+      -4767590
+      10976593
+      10050757
+      2533007,
+      -4288439,
+      -24467768,
+      -12387405,
+      -13450051
+      14542280
+      12876301
+      13893535
+      15067764
+      8594792
+      20073501,
+      -11623621
+      3165391,
+      -13119866
+      13188608,
+      -11540496,
+      -10751437,
+      -13482671
+      29588810
+      2197295,
+      -1084082
+      11831693
+      6031797
+      14062724
+      14748428,
+      -8159962,
+      -20721760
+      11742548
+      31368706
+      13161200
+      2050412,
+      -6457589
+      15321215
+      5273360
+      25484180
+      124590,
+      -18187548,
+      -7097255,
+      -6691621,
+      -14604792
+      9938196
+      2162889,
+      -6158074,
+      -1711248
+      4278932,
+      -2598531,
+      -22865792,
+      -7168500,
+      -24323168
+      11746309,
+      -22691768,
+      -14268164
+      5965485
+      9383325
+      20443693
+      5854192
+      28250679,
+      -1381811,
+      -10837134
+      13717818,
+      -8495530
+      16382250
+      9548884,
+      -4971523,
+      -4491811,
+      -3902147
+      6182256,
+      -12832479
+      26628081
+      10395408
+      27329048,
+      -15853735
+      7715764
+      8717446,
+      -9215518,
+      -14633480
+      28982250,
+      -5668414
+      4227628
+      242148,
+      -13279943,
+      -7986904,
+      -7100016
+      8764468,
+      -27276630
+      3096719
+      29678419,
+      -9141299
+      3906709
+      11265498
+      11918285
+      15686328,
+      -17757323,
+      -11217300,
+      -27548967
+      4853165,
+      -27168827
+      6807359
+      6871949,
+      -1075745,
+      -29002610
+      13984323,
+      -27111812,
+      -2713442
+      28107359,
+      -13266203
+      6155126
+      15104658
+      3538727,
+      -7513788
+      14103158
+      11233913,
+      -33165269
+      9279850
+      31014152
+      4335090,
+      -1827936
+      4590951
+      13960841
+      12787712
+      1469134,
+      -16738009
+      33411928
+      13942824
+      8092558,
+      -8778224,
+      -11165065
+      1437842
+      22521552,
+      -2792954
+      31352705,
+      -4807352,
+      -25327300
+      3962447
+      12541566,
+      -9399651,
+      -27425693
+      7964818,
+      -23829869
+      5541287,
+      -25732021,
+      -6864887
+      23848984
+      3039395,
+      -9147354
+      6022816,
+      -27421653
+      10590137
+      25309915,
+      -1584678,
+      -22951376
+      5048948
+      31139401,
+      -190316,
+      -19542447,
+      -626310,
+      -17486305,
+      -16511925,
+      -18851313,
+      -12985140,
+      -9684890
+      14681754
+      30487568
+      7717771,
+      -10829709
+      9630497
+      30290549,
+      -10531496,
+      -27798994,
+      -13812825
+      5827835
+      16097107,
+      -24501327
+      12094619
+      7413972
+      11447087
+      28057551,
+      -1793987,
+      -14056981
+      4359312
+      26323183
+      2342588,
+      -21887793,
+      -1623758,
+      -6062284
+      2107090,
+      -28724907
+      9036464,
+      -19618351,
+      -13055189,
+      -29697200
+      14829398,
+      -4596333
+      14220089,
+      -30022969
+      2955645
+      12094100,
+      -13693652,
+      -5941445
+      7047569,
+      -3201977
+      14413268,
+      -12058324,
+      -16417589,
+      -9035655,
+      -7224648
+      9258160
+      1399236
+      30397584,
+      -5684634
+    ]
+  )
+
+// SHA-512's 80 round constants.
+fn sha512Rounds() -> Addr:
+  rt.table(
+    uint64,
+    [
+      0x428a2f98d728ae22
+      0x7137449123ef65cd
+      0xb5c0fbcfec4d3b2f
+      0xe9b5dba58189dbbc
+      0x3956c25bf348b538
+      0x59f111f1b605d019
+      0x923f82a4af194f9b
+      0xab1c5ed5da6d8118
+      0xd807aa98a3030242
+      0x12835b0145706fbe
+      0x243185be4ee4b28c
+      0x550c7dc3d5ffb4e2
+      0x72be5d74f27b896f
+      0x80deb1fe3b1696b1
+      0x9bdc06a725c71235
+      0xc19bf174cf692694
+      0xe49b69c19ef14ad2
+      0xefbe4786384f25e3
+      0x0fc19dc68b8cd5b5
+      0x240ca1cc77ac9c65
+      0x2de92c6f592b0275
+      0x4a7484aa6ea6e483
+      0x5cb0a9dcbd41fbd4
+      0x76f988da831153b5
+      0x983e5152ee66dfab
+      0xa831c66d2db43210
+      0xb00327c898fb213f
+      0xbf597fc7beef0ee4
+      0xc6e00bf33da88fc2
+      0xd5a79147930aa725
+      0x06ca6351e003826f
+      0x142929670a0e6e70
+      0x27b70a8546d22ffc
+      0x2e1b21385c26c926
+      0x4d2c6dfc5ac42aed
+      0x53380d139d95b3df
+      0x650a73548baf63de
+      0x766a0abb3c77b2a8
+      0x81c2c92e47edaee6
+      0x92722c851482353b
+      0xa2bfe8a14cf10364
+      0xa81a664bbc423001
+      0xc24b8b70d0f89791
+      0xc76c51a30654be30
+      0xd192e819d6ef5218
+      0xd69906245565a910
+      0xf40e35855771202a
+      0x106aa07032bbd1b8
+      0x19a4c116b8d2d0c8
+      0x1e376c085141ab53
+      0x2748774cdf8eeb99
+      0x34b0bcb5e19b48a8
+      0x391c0cb3c5c95a63
+      0x4ed8aa4ae3418acb
+      0x5b9cca4f7763e373
+      0x682e6ff3d6b2b8a3
+      0x748f82ee5defb2fc
+      0x78a5636f43172f60
+      0x84c87814a1f0ab72
+      0x8cc702081a6439ec
+      0x90befffa23631e28
+      0xa4506cebde82bde9
+      0xbef9a3f7b2c67915
+      0xc67178f2e372532b
+      0xca273eceea26619c
+      0xd186b8c721c0c207
+      0xeada7dd6cde0eb1e
+      0xf57d4f7fee6ed178
+      0x06f067aa72176fba
+      0x0a637dc5a2c898a6
+      0x113f9804bef90dae
+      0x1b710b35131c471b
+      0x28db77f523047d84
+      0x32caab7b40c72493
+      0x3c9ebe0a15c9bebc
+      0x431d67c49c100d4c
+      0x4cc5d4becb3e42b6
+      0x597f299cfc657e2a
+      0x5fcb6fab3ad6faec
+      0x6c44198c4a475817
+    ]
+  )
+
+// SHA-512's initial hash words.
+fn sha512Start() -> Addr:
+  rt.table(
+    uint64,
+    [
+      0x6a09e667f3bcc908
+      0xbb67ae8584caa73b
+      0x3c6ef372fe94f82b
+      0xa54ff53a5f1d36f1
+      0x510e527fade682d1
+      0x9b05688c2b3e6c1f
+      0x1f83d9abfb41bd6b
+      0x5be0cd19137e2179
+    ]
+  )

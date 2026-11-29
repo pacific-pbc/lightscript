@@ -1,0 +1,495 @@
+// `connect` and `TlsStream` (docs/l8-tls.md, "The API", items 1 to 5):
+// the handshake (handshake.lsc) run on a Stream that the caller
+// connected, and the connection after it (session.lsc) behind two
+// channels, one per direction.
+//
+// The state of each direction sits in a `Channel(capacity: 1)`. A method
+// takes it out, uses it and puts it back, so copies of a `TlsStream`
+// share it, no sequence number is used twice, and a read that waits on
+// the network does not hold up a write from another task. A write never
+// takes the read state. A read that must send (an alert, or a KeyUpdate
+// the server asked for) takes the write state too, so it waits for a
+// write in progress in another task, and that write can wait without end
+// on a server that reads nothing (docs/l8-tls.md, part 4, "TlsStream",
+// item 4).
+
+import tls.{TlsError, alertInternalError}
+
+// A TLS 1.3 connection on a Stream, from `connect`. Its `read`, `write`
+// and `close` are those of lsc/http's `Conn`, so `t as http.Conn` is a
+// connection that `http.send` and lsc/websocket take, and neither package
+// imports the other.
+//
+// `alpn` is the one field to read. `stream`, `reading` and `writing` are
+// internal and not stable: the language has no private fields, so a
+// package that holds a TlsStream can reach them, but a write to `stream`
+// goes past the record layer, `reading` and `writing` hold the traffic
+// keys, and a state taken out of its channel and not put back stops every
+// later call. docs/l8-tls.md ("Risks and open questions", item 15) asks
+// how to hide them; `t as http.Conn` hides them from a caller that takes
+// only the `Conn`.
+pub struct TlsStream:
+  // The protocol the server chose by ALPN, or null.
+  alpn: str | null
+  // Internal: the Stream the records go on.
+  stream: Stream
+  // Internal: each direction's state, in a channel of capacity 1.
+  reading: Channel<Receiving>
+  writing: Channel<Sending>
+  // Internal: the configuration's `timeout_ms`, which bounds the write of
+  // `close`'s close_notify too.
+  timeout_ms: int | null
+  // Internal: where the keys of each KeyUpdate are held too, for a caller
+  // that may stop a task in a read or a write (keys.lsc).
+  keys: Keys | null = null
+
+  // The underlying TCP peer; TLS does not change its IP or port.
+  fn peerAddress(self) -> TcpPeer | IoError:
+    self.stream.peerAddress()
+
+  // The next application data, at most `max` bytes, 1 or more; null once
+  // the server has sent close_notify. Waits at most `timeout_ms` for each
+  // read of the Stream when it is not null: then
+  // `TimedOutError`, and the connection stays usable. A
+  // Stream that ends without close_notify is `ClosedError`,
+  // so a cut connection never reads as a whole one (RFC 8446, section
+  // 6.1), and a record that fails a check is an
+  // `InvalidDataError` that names the alert, after which the connection is
+  // closed and each read and write gives the same error.
+  //
+  // The deadline is per read of the Stream, and one call may read it more
+  // than once (session.lsc bounds the records with no data between two of
+  // data). It does not bound the wait for another task's read, nor the
+  // wait to send what this read must send (an alert, or the KeyUpdate the
+  // server asked for): that waits for a write in progress in another
+  // task, and for the socket when it is full.
+  fn read(self, max: int, timeout_ms: int | null) -> Bytes | IoError | null:
+    if max < 1:
+      return InvalidError(
+        message: (
+          "lsc/tls: a read takes at most `max` bytes, and `max` is "
+          + max.text()
+          + ", not 1 or more"
+        )
+      )
+    mut rx <= takeReceiving(self)
+    if rx.read.suite == 0: return closedError()
+    result <= readInto(self, mut rx, max, timeout_ms)
+    back <= self.reading.send(rx)
+    result
+
+  // Sends `bytes` as application data, in records of at most 16 KiB.
+  // Waits at most `timeout_ms` for the Stream's write when it is not null:
+  // past it, `IoError(kind: "timedOut")`, and since part of a record may
+  // have gone, every later write gives that error too (reads go on). It
+  // does not bound the wait for a write in progress in another task.
+  fn write(self, bytes: Bytes, timeout_ms: int | null) -> null | IoError:
+    mut tx <= takeSending(self)
+    if tx.write.suite == 0: return closedError()
+    result <= writeFrom(self, mut tx, bytes, timeout_ms)
+    back <= self.writing.send(tx)
+    result
+
+  // Sends close_notify, then closes the Stream; later reads and writes
+  // give `ClosedError`. A read or write that another task has
+  // in progress fails, and close_notify goes out only when no write is in
+  // progress: close waits for neither. The configuration's `withTimeout`
+  // bounds the write of close_notify, so a server that reads nothing and
+  // has filled the socket cannot hold `close`.
+  fn close(self):
+    mut tx <= takeSendingNow(self)
+    if tx.write.suite != 0:
+      if not tx.closed and tx.failure is null:
+        alert = sealAlert(mut tx, alertCloseNotify())
+        if alert is Bytes:
+          bound = self.timeout_ms
+          if bound is int:
+            _ <= self.stream.write(alert, timeout_ms: bound)
+          else:
+            _ <= self.stream.write(alert)
+      // The keys go with the connection (record.lsc, `wipeBytes`).
+      wipeProtection(tx.write)
+    let writing = self.writing
+    now writing.close()
+    mut rx <= takeReceivingNow(self)
+    if rx.read.suite != 0: wipeProtection(rx.read)
+    let reading = self.reading
+    now reading.close()
+    let s = self.stream
+    now s.close()
+
+  // Closes the connection as `close` does, so later reads and writes, and
+  // a read or write waiting in another task, fail with `ClosedError`; then
+  // zeroes every secret of the connection that its `Keys` holds, when
+  // `connect` was given one (lsc/https's `connect` gives one). For a caller
+  // that stopped a task in a `read` or `write` with `within` or a cancel:
+  // that task held a direction's state, keys and all, out of its channel
+  // and runs none of `close`'s wipes, so only the `Keys` still reaches
+  // those keys (keys.lsc). Without a `Keys` it is `close`.
+  fn wipeSecrets(self):
+    await self.close()
+    k = self.keys
+    if k is Keys: await wipeKeys(k)
+
+// Each direction's state, taken from its channel. Each comes as a struct,
+// not a union, so the caller binds it `mut` and holds its only reference:
+// its changes are then in place (the wipes of its keys, record.lsc's
+// `wipeBytes`, reach every holder anyway). A closed channel, or an empty one for the `Now`
+// forms, which do not wait, gives a state with no keys, suite 0, which an
+// established connection's state never has.
+fn takeReceiving(t: TlsStream) -> Receiving:
+  got <= t.reading.receive()
+  if got is Receiving: return got
+  receiving(plaintext(2), Bytes.withCapacity(0))
+
+fn takeReceivingNow(t: TlsStream) -> Receiving:
+  got <= t.reading.tryReceive()
+  if got is Receiving: return got
+  receiving(plaintext(2), Bytes.withCapacity(0))
+
+fn takeSending(t: TlsStream) -> Sending:
+  got <= t.writing.receive()
+  if got is Sending: return got
+  sending(plaintext(2))
+
+fn takeSendingNow(t: TlsStream) -> Sending:
+  got <= t.writing.tryReceive()
+  if got is Sending: return got
+  sending(plaintext(2))
+
+// The error of a read or write after `close`.
+fn closedError() -> IoError:
+  ClosedError(message: "lsc/tls: the TLS stream is closed")
+
+// A failure of the connection as a read or write gives it: its alert
+// and message.
+fn failureError(e: TlsError) -> IoError:
+  InvalidDataError(message: "lsc/tls: " + alertName(e.alert) + ": " + e.message)
+
+// One read of the Stream: at most `max` bytes, waiting at most
+// `timeout_ms` when it is not null.
+fn readStream(s: Stream, max: int, timeout_ms: int | null) -> Bytes | IoError | null:
+  if timeout_ms is null:
+    chunk <= s.read(max: max)
+    return chunk
+  timed <= s.read(max: max, timeout_ms: timeout_ms)
+  timed
+
+// The most bytes one read of the Stream asks for.
+fn streamReadSize() -> int:
+  65536
+
+fn readInto(
+  t: TlsStream
+  mut rx: Receiving
+  max: int
+  timeout_ms: int | null
+) -> Bytes | IoError | null:
+  while true:
+    failure = rx.failure
+    if failure is IoError: return failure
+    given = takePlain(mut rx, max)
+    if given is Bytes: return given
+    if rx.ended: return null
+    before = rx.read.secret
+    step = advance(mut rx)
+    // A KeyUpdate's new keys, held with no wait before (keys.lsc).
+    k = t.keys
+    if k is Keys and not rx.read.secret.equalSecret(before):
+      _ <= k.read.trySend(protectionSecrets(rx.read))
+      if rx.updated: await dropRetired(k.read)
+      now rx.updated = true
+    if step is ServerAlert:
+      return await breakOff(t, mut rx, TlsError(alert: step.alert, message: step.message), false)
+    if step is TlsError: return await breakOff(t, mut rx, step, true)
+    owed = rx.owe
+    if owed > 0:
+      now rx.owe = 0
+      sent <= sendKeyUpdate(t, owed == 2)
+      if sent is TlsError: return await breakOff(t, mut rx, sent, true)
+      if sent is IoError:
+        now rx.failure = sent
+        return sent
+    if not step:
+      chunk <= readStream(t.stream, streamReadSize(), timeout_ms)
+      if chunk is IoError:
+        // A read past its deadline leaves the connection as it was.
+        if chunk is TimedOutError:
+          return chunk
+        now rx.failure = chunk
+        return chunk
+      if chunk is null:
+        cut = ClosedError(
+          message: "lsc/tls: the server closed the connection without close_notify, so the data may be cut short"
+        )
+        now rx.failure = cut
+        let s = t.stream
+        now s.close()
+        return cut
+      received(mut rx, chunk)
+  null
+
+// The KeyUpdate the client owes, under the write state: it waits for a
+// write in progress in another task.
+fn sendKeyUpdate(t: TlsStream, requested: bool) -> null | TlsError | IoError:
+  mut tx <= takeSending(t)
+  if tx.write.suite == 0: return null
+  let result: null | TlsError | IoError = null
+  if tx.failure is null and not tx.closed:
+    before = tx.write.secret
+    record = sealKeyUpdate(mut tx, requested)
+    // A KeyUpdate's new keys, held with no wait before (keys.lsc).
+    k = t.keys
+    if k is Keys and not tx.write.secret.equalSecret(before):
+      _ <= k.write.trySend(protectionSecrets(tx.write))
+      if tx.updated: await dropRetired(k.write)
+      now tx.updated = true
+    if record is TlsError:
+      now result = record
+    else:
+      w <= t.stream.write(record)
+      if w is IoError:
+        now tx.failure = w
+        now result = w
+  back <= t.writing.send(tx)
+  result
+
+// Ends the connection on `e`: the client sends its alert when `answer`
+// says (not for the server's own alert), closes the Stream, and every
+// later read and write gives `e`. It takes the write state, so it waits
+// for a write in progress in another task.
+fn breakOff(t: TlsStream, mut rx: Receiving, e: TlsError, answer: bool) -> IoError:
+  broken = failureError(e)
+  now rx.failure = broken
+  // No record is opened or sealed after a failure, so the keys go now
+  // (record.lsc, `wipeBytes`).
+  wipeProtection(rx.read)
+  mut tx <= takeSending(t)
+  if tx.write.suite != 0:
+    if answer and tx.failure is null and not tx.closed:
+      alert = sealAlert(mut tx, e.alert)
+      if alert is Bytes: _ <= t.stream.write(alert)
+    now tx.failure = broken
+    wipeProtection(tx.write)
+    back <= t.writing.send(tx)
+  let s = t.stream
+  now s.close()
+  broken
+
+fn writeFrom(t: TlsStream, mut tx: Sending, bytes: Bytes, timeout_ms: int | null) -> null | IoError:
+  failure = tx.failure
+  if failure is IoError: return failure
+  if tx.closed: return closedError()
+  if bytes.length() == 0: return null
+  before = tx.write.secret
+  // `sealData` sends a KeyUpdate before the write key's limit.
+  records = sealData(mut tx, bytes)
+  // A KeyUpdate's new keys, held with no wait before (keys.lsc).
+  k = t.keys
+  if k is Keys and not tx.write.secret.equalSecret(before):
+    _ <= k.write.trySend(protectionSecrets(tx.write))
+    if tx.updated: await dropRetired(k.write)
+    now tx.updated = true
+  if records is TlsError:
+    broken = failureError(records)
+    now tx.failure = broken
+    return broken
+  w <= writeStream(t.stream, records, timeout_ms)
+  if w is IoError:
+    now tx.failure = w
+    return w
+  null
+
+// One write of the Stream, waiting at most `timeout_ms` when it is not
+// null.
+fn writeStream(s: Stream, bytes: Bytes, timeout_ms: int | null) -> null | IoError:
+  if timeout_ms is null:
+    done <= s.write(bytes)
+    return done
+  timed <= s.write(bytes, timeout_ms: timeout_ms)
+  timed
+
+// Runs the TLS 1.3 handshake as the client on `s`, a Stream connected to
+// `host`, and gives the connection: the ClientHello, the server's flight,
+// the checks of its certificate chain (to one of `cfg.roots`, at the time
+// the handshake starts, naming `host`) and of its CertificateVerify and
+// Finished, then the client's Finished. `host` is a DNS name, not an IP
+// address. On an error the client sends its alert (a `TlsError` names
+// it), or gives the Stream's `IoError`, and closes `s`; natively it zeroes
+// the handshake's secrets and keys either way (handshake.lsc,
+// `wipeHandshake` and `wipeAbandoned`). The client random,
+// the session ID and the X25519 key are 32 bytes each of the builtin
+// `random.bytes`, the P-256 key is `drawP256Key`'s, so the ClientHello
+// offers both groups, and the time is `clock.nowMs()`, read for each
+// handshake, as Go's crypto/tls and rustls read it, so a `Config` kept for
+// many connections never checks a certificate at a stale time
+// (docs/l8-tls.md, "Integration", decision 14). `random` and `clock` are
+// this package's capabilities, which is why the client is a package apart
+// from lsc/tls (docs/l8-tls.md, part 4). With `keys:`, every secret the
+// connection makes is held there too, for a caller that may stop the
+// task that runs it, as `within` does, and must zero them after with
+// `wipeKeys` (keys.lsc).
+pub fn connect[random, clock](
+  s: Stream
+  host: str
+  cfg: Config
+  keys: Keys | null = null
+) -> TlsStream | TlsError | IoError:
+  // A draw that fails ends the connect before any ClientHello, so no
+  // alert: `s` is closed, as `connectWith` closes it when its handshake
+  // can't start, and a key already drawn is zeroed.
+  let stream = s
+  client_random <= random.bytes(32)
+  if client_random is IoError:
+    now stream.close()
+    return client_random
+  session_id <= random.bytes(32)
+  if session_id is IoError:
+    now stream.close()
+    return session_id
+  private_key <= random.bytes(32)
+  // Held right after its draw, with no wait before, so a stop in the
+  // P-256 draw below leaves it held (keys.lsc).
+  if keys is Keys and private_key is Bytes:
+    _ <= keys.held.trySend([private_key])
+  if private_key is IoError:
+    now stream.close()
+    return private_key
+  drawn <= drawP256Key(keys)
+  if drawn is TlsError:
+    wipeBytes(private_key)
+    now stream.close()
+    return drawn
+  if drawn is IoError:
+    wipeBytes(private_key)
+    now stream.close()
+    return drawn
+  mut offer = Offer(
+    random: client_random
+    session_id: session_id
+    private_key: private_key
+    p256_private_key: drawn
+    hello: null
+    record_limit: maxRecordsPerKey()
+    now_ms: clock.nowMs()
+  )
+  return await connectWiping(stream, host, cfg, mut offer, keys)
+
+// A P-256 private key for `connect`'s offer: 32 bytes of the builtin
+// `random.bytes`, drawn again while `crypto.p256PublicKey` refuses them as
+// outside [1, n - 1] (about once in 2^32 draws), each refused draw zeroed
+// first (record.lsc, `wipeBytes`), and each held in `keys`, when there is
+// one, right after its draw (keys.lsc). The key it gives is the buffer
+// `random.bytes` gave, which `connectWiping`'s zeroing reaches whoever else
+// holds it (`Bytes.wipe`), as it reaches the X25519 key. On node, the range
+// check also makes a BigInt and an OpenSSL key object of it, which nothing
+// erases (node makes no memory claim: record.lsc, `wipeBytes`). With
+// `crypto.p256GeneratePrivateKey`, the drawn bytes would stay in a freed
+// buffer that nothing zeroes (docs/reference.md, `crypto`, item 21). The
+// check of the range is a whole `crypto.p256PublicKey`, whose point is
+// dropped, so each `connect` computes the public key twice
+// (`startHandshake` makes the share's). Each refused draw adds a check:
+// natively one more scalar multiplication, while node refuses the key
+// before any. tests/l8_tls_handshake.rs's memory test draws one as
+// `connect` does and looks for it. The 64th refusal in a row is
+// internal_error (80): a generator that gives it is broken.
+fn drawP256Key[random](keys: Keys | null = null) -> Bytes | TlsError | IoError:
+  let tries = 0
+  while tries < 64:
+    mut key <= random.bytes(32)!
+    if keys is Keys: _ <= keys.held.trySend([key])
+    if crypto.p256PublicKey(key) is Bytes: return key
+    wipeBytes(key)
+    now tries = tries + 1
+  TlsError(
+    alert: alertInternalError()
+    message: "64 draws of 32 random bytes were all out of P-256's [1, n - 1]"
+  )
+
+// `connectWith`, then the zeroing of `offer`'s X25519 and P-256 private
+// keys: the handshake is over and holds the keys no more, and the zeros
+// go into the buffers every holder shares (record.lsc, `wipeBytes`).
+// `connect` ends so, and so does tests/l8_tls_handshake.rs's memory test,
+// whose program holds `offer` through its stops, so that the test fails
+// on every run if this zeroes nothing.
+fn connectWiping(
+  s: Stream
+  host: str
+  cfg: Config
+  mut offer: Offer
+  keys: Keys | null = null
+) -> TlsStream | TlsError | IoError:
+  connected <= connectWith(s, host, cfg, offer, keys)
+  wipeBytes(offer.private_key)
+  wipeBytes(offer.p256_private_key)
+  connected
+
+// `connect` with the client's random, session ID, key, ClientHello and
+// time given: the internal entry of the tests (docs/l8-tls.md, "The API",
+// item 6), and the only way to check a chain at a time other than the
+// clock's. Each secret goes into `keys` too as it is made (keys.lsc).
+fn connectWith(
+  s: Stream
+  host: str
+  cfg: Config
+  offer: Offer
+  keys: Keys | null = null
+) -> TlsStream | TlsError | IoError:
+  let stream = s
+  // The offer's keys, held again for a caller that gave its own offer
+  // (the harnesses): `connect` held each as it drew it.
+  if keys is Keys:
+    _ <= keys.held.trySend([offer.private_key, offer.p256_private_key])
+  started = startHandshake(offer, host, cfg)
+  if started is TlsError:
+    now stream.close()
+    return started
+  mut hs = started
+  // What `madeSecrets` has held: 1 the handshake's keys, 2 the
+  // application's too.
+  let held = 0
+  hello <= stream.write(takeOutput(mut hs))
+  if hello is IoError:
+    wipeAbandoned(mut hs)
+    now stream.close()
+    return hello
+  while not handshakeDone(hs):
+    chunk <= readStream(stream, streamReadSize(), cfg.timeout_ms)
+    if chunk is IoError:
+      wipeAbandoned(mut hs)
+      now stream.close()
+      return chunk
+    if chunk is null:
+      wipeAbandoned(mut hs)
+      now stream.close()
+      return ClosedError(message: "lsc/tls: the server closed the connection during the handshake")
+    fed = feed(mut hs, chunk)
+    // What `feed` made, held with no wait before (keys.lsc).
+    if keys is Keys:
+      (made, count) = madeSecrets(hs, held)
+      if made.length() > 0: _ <= keys.held.trySend(made)
+      now held = count
+    out = takeOutput(mut hs)
+    if out.length() > 0:
+      sent <= stream.write(out)
+      if sent is IoError and fed is null:
+        // The handshake is done and its Finished unsent: the application
+        // keys go too.
+        wipeAbandoned(mut hs)
+        now stream.close()
+        return sent
+    if fed is TlsError:
+      now stream.close()
+      return fed
+  reading = Channel<Receiving>(capacity: 1)
+  writing = Channel<Sending>(capacity: 1)
+  r <= reading.trySend(receiving(hs.app_read, hs.input))
+  w <= writing.trySend(sending(hs.app_write))
+  TlsStream(
+    alpn: hs.alpn
+    stream: stream
+    reading: reading
+    writing: writing
+    timeout_ms: cfg.timeout_ms
+    keys: keys
+  )

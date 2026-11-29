@@ -1,0 +1,133 @@
+import schema
+import ops
+import parse
+
+// DELETE (delete.c's sqlite3DeleteFrom). Without a WHERE the table and its
+// indexes are emptied with OP_Clear, SQLite's truncate optimization. With
+// one, the rowids of the rows it keeps are gathered first, so that the
+// WHERE never sees a half-deleted table; then each row goes, with its
+// index entries: a partial index's only when its WHERE is true of the row
+// (sqlite3GenerateRowIndexDelete).
+fn deleteStatement(mut g: G, node: int) -> null | GenError:
+  // Its WITH is in force for the whole statement (parse.y's `with`); the
+  // table it deletes from is never a WITH table.
+  n = pushWith(mut g, g.ast.kid(node, 0))
+  r = deleteUnder(mut g, node)
+  popWith(mut g, n)
+  r
+
+fn deleteUnder(mut g: G, node: int) -> null | GenError:
+  ast = g.ast
+  if ast.kid(node, 4) >= 0: return fail("RETURNING is not supported yet")
+  now g.cur_orconf = stepOrconf(g, 0)
+  qn = ast.kid(node, 1)
+  t = targetTable(g, qn)!
+  indexed = ast.kid(node, 2)
+  if indexed >= 0: checkIndexedBy(g, t, ast.name(indexed))!
+  if t.root == 1 or t.vtab > 0: return fail(f'table ${schema.messageName(t)} may not be modified')
+  viewColumns(mut g, t, qn)!
+  refuseTriggers(g, t, 1)!
+  if schema.isView(t): return fail(f'cannot modify ${t.name} because it is a view')
+  now g.write = true
+  indexes = schema.indexesOf(g.s, t)
+  where = ast.kid(node, 3)
+  before = triggersFor(g, t, 1, 1, [])
+  after = triggersFor(g, t, 2, 1, [])
+  // A table with DELETE triggers is emptied a row at a time, not truncated
+  // (sqlite3DeleteFrom's bComplex).
+  if where < 0 and before.length() == 0 and after.length() == 0:
+    op(mut g, ops.opClear(), t.root, 0, 1)
+    for ix in indexes:
+      op(mut g, ops.opClear(), ix.root, 0, 0)
+    return null
+  tc = newCursor(mut g)
+  emit(mut g, ops.opOpenWrite(), tc, t.root, 0, ops.P4Int(v: t.columns.length()), 0)
+  // Pass 1: the rowids the WHERE keeps, into an ephemeral table.
+  rowids = newCursor(mut g)
+  op(mut g, ops.opOpenEphemeral(), rowids, 1, 0)
+  alias = ast.kid(qn, 2)
+  src = Source(
+    name: if alias >= 0: ast.name(alias) else: t.name
+    table: t
+    cursor: tc
+    regs: -1
+    aliased: false
+    late: false
+    enames: []
+    temp_view: false
+  )
+  pushScope(mut g, [src])
+  setJoins(
+    mut g
+    depth(g)
+    tableJoins(g, qn, indexed, ast.flags(node).bitAnd(parse.notIndexedFlag()) != 0)
+  )
+  // sqlite3DeleteFrom resolves the WHERE before it codes it.
+  prepped = prepExpr(g, where)
+  if prepped is GenError:
+    popScope(mut g)
+    return prepped
+  gathered = newLabel(mut g)
+  loops = openLoops(mut g, [src], where, gathered, wantAll(1))
+  if loops is GenError:
+    popScope(mut g)
+    return loops
+  // sqlite3DeleteFrom: any scan but ONEPASS_SINGLE is sqlite3MultiWrite.
+  if not loops.one_row:
+    multiWrite(mut g)
+  r = newReg(mut g)
+  op(mut g, ops.opRowid(), tc, r, 0)
+  empty = newReg(mut g)
+  op(mut g, ops.opMakeRecord(), r, 0, empty)
+  op(mut g, ops.opInsert(), rowids, empty, r)
+  closeLoops(mut g, loops)
+  place(mut g, gathered)
+  // Pass 2: each row, and its entry in each index.
+  mut ics: List<int> = []
+  for ix in indexes:
+    ic = newCursor(mut g)
+    emit(mut g, ops.opOpenWrite(), ic, ix.root, 0, ops.P4Key(v: indexKeyInfo(ix)), 0)
+    now ics.push(ic)
+  done = newLabel(mut g)
+  op(mut g, ops.opRewind(), rowids, done, 0)
+  top = addr(g)
+  next = newLabel(mut g)
+  rr = newReg(mut g)
+  op(mut g, ops.opRowid(), rowids, rr, 0)
+  op(mut g, ops.opNotExists(), tc, next, rr)
+  // The OLD row, for the triggers: the rowid, then the columns. A BEFORE
+  // trigger may have deleted the row, which ends its delete.
+  let old = -1
+  if before.length() > 0 or after.length() > 0:
+    ncols = t.columns.length()
+    now old = newRegs(mut g, ncols.add(1, saturate))
+    op(mut g, ops.opSCopy(), rr, old, 0)
+    let j0 = 0
+    while j0 < ncols:
+      emitColumn(mut g, src, j0, old.add(1, saturate).add(schema.storageOf(t, j0), saturate))!
+      now j0 = j0.add(1, saturate)
+  if before.length() > 0:
+    fireTriggers(mut g, t, before, -1, old, next)!
+    op(mut g, ops.opNotExists(), tc, next, rr)
+  let i = 0
+  for ix in indexes:
+    ic = ics.get(i) ?: -1
+    not_in = newLabel(mut g)
+    partialSkip(mut g, ix, src, not_in)!
+    nk = ix.columns.length()
+    key = newRegs(mut g, nk.add(1, saturate))
+    let j = 0
+    for col in ix.columns:
+      emitColumn(mut g, src, col, key.add(j, saturate))!
+      now j = j.add(1, saturate)
+    op(mut g, ops.opSCopy(), rr, key.add(nk, saturate), 0)
+    op(mut g, ops.opIdxDelete(), ic, key, nk.add(1, saturate))
+    place(mut g, not_in)
+    now i = i.add(1, saturate)
+  emit(mut g, ops.opDelete(), tc, 0, 0, ops.NoP4(), ops.nChange())
+  fireTriggers(mut g, t, after, -1, old, next)!
+  place(mut g, next)
+  op(mut g, ops.opNext(), rowids, top, 0)
+  place(mut g, done)
+  popScope(mut g)
+  null

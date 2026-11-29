@@ -1,0 +1,1130 @@
+// The client (docs/ot.md, "The client").
+
+// A reply, an entry or a rotation that the client cannot take: it does not
+// chain from the client's head, it names a head the client did not
+// compute, a server signature does not verify, or the server showed a
+// second head for a revision (`fork` is then set on the client, which
+// stops). Every value from the server that a message repeats is clipped.
+pub error struct ClientError:
+  message: str
+
+// The message in flight: the batch as sent, kept for a resend, and its ops
+// as the client now holds them, transformed past every remote op received
+// since the send. The first `acked` of them are acknowledged.
+pub struct InFlight:
+  sent: Message
+  local: List<BatchOp>
+  acked: int
+
+// One op the client holds in its history: the revision it was logged at,
+// and its author and id.
+pub struct AuthoredOp:
+  revision: int
+  author: str
+  id: str
+
+// What a client reports when it holds an author fork (docs/ot.md, Signing,
+// items 5.1 to 5.3): every author fork it holds, one per author (the first
+// it kept, `Client.deliverAuthorFork`); every op of those
+// authors in its history, from each one's first; and the proof against
+// the server it also holds, if any, a `ServerForkProof` or a
+// `RotationForkProof` of either kind, in which case the author fork may be
+// the server's doing. `message` says so in words.
+pub struct ForkReport:
+  author_forks: List<AuthorForkProof>
+  distrusted: List<AuthoredOp>
+  server_fork: ForkProof | null
+  message: str
+
+// A refusal the client did not resolve by a re-base, as its user is told
+// (docs/ot.md, The client, item 10): the server's kind, the ids and the
+// revision it named, the edits the client dropped for it, if any, and a
+// line for a log, with the ids clipped. A refusal the client takes no step
+// on drops nothing; the client goes on.
+pub struct Refusal:
+  kind: str
+  ids: List<str>
+  revision: int
+  dropped: List<BatchOp>
+  message: str
+
+// The most `revision-expired` refusals in a row that a client re-bases
+// after; at the next it drops its edits (docs/ot.md, The client, item 10).
+pub fn maxRebases() -> int:
+  16
+
+// The most components a client puts in one batch after `expired`
+// `revision-expired` refusals in a row: no limit (-1) after none, then
+// 4,096, halved at each refusal, and never below one.
+pub fn batchAllowance(expired: int) -> int:
+  if expired <= 0: return -1
+  let allowance = maxComponents()
+  let k = 1
+  while k < expired and allowance > 1:
+    now allowance = allowance / 2
+    now k = k.add(1, saturate)
+  allowance
+
+// Everything a client holds but its signer and its verifier: what it saves
+// across a restart, so that a restored client never reuses an id (`edits`
+// counts the ids it gave out).
+pub struct ClientState:
+  author: str
+  doc: str
+  genesis: str
+  keys: KeyRecord
+  tree: Tree
+  known_tree: Tree
+  known: int
+  known_head: str
+  heads: Map<int, HeadStatement>
+  rotations: List<Rotation>
+  signed_up_to: int
+  in_flight: InFlight | null
+  buffer: List<BatchOp>
+  edits: int
+  expired: int
+  refusals: List<Refusal>
+  fork: ForkProof | null
+  author_forks: List<KeptAuthorFork>
+  authored: List<AuthoredOp>
+
+// The random part of a client's op ids (docs/ot.md, Messages, item 2.3.2):
+// 16 lowercase hex digits, 64 bits, drawn fresh each time a client starts,
+// at `newClient` and at `restoreClient`, and never saved with its state, so
+// that a client restored from a backup, or with a reset edit counter, never
+// repeats an id. The real source is the platform's secure random; this
+// package has none, and the tests hold a test double. The empty string
+// gives the reference form `<client>-<n>` of the vectors, for tests only.
+pub interface IdSource:
+  fn random(self) -> str
+
+// The most bytes of an author name that fits an id with a random part:
+// `<author>-<16 hex>-<n>`, with `n` at most 2^53 - 1, 16 digits, is at most
+// 64 bytes (Messages, item 2.3).
+pub fn maxRandomAuthor() -> int:
+  30
+
+// The most bytes of an author name in the reference form `<author>-<n>`.
+pub fn maxBareAuthor() -> int:
+  47
+
+fn isRandomPart(text: str) -> bool:
+  bytes = text.bytes()
+  if bytes.length() != 16: return false
+  let at = 0
+  while at < bytes.length():
+    c = int(bytes.get(at) ?: 0)
+    if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)): return false
+    now at = at.add(1, saturate)
+  true
+
+// The random part from `ids`, checked with `author`: 16 lowercase hex
+// digits and an author of at most `maxRandomAuthor()` bytes, or empty and an
+// author of at most `maxBareAuthor()` bytes; and the author is a name. So
+// every id the client makes is `[a-z0-9_-]{1,64}`.
+fn drawRandom(author: str, ids: IdSource) -> str | OtError:
+  if not isName(author): return badName("bad-author", "author", author)
+  random = ids.random()
+  if random == "":
+    if author.bytes().length() > maxBareAuthor():
+      return OtError(
+        kind: "bad-author"
+        message: "an author of more than " + maxBareAuthor().text() + " bytes makes ids past 64"
+      )
+    return random
+  if not isRandomPart(random):
+    return OtError(kind: "bad-id", message: "the random part of an id is 16 lowercase hex digits")
+  if author.bytes().length() > maxRandomAuthor():
+    return OtError(
+      kind: "bad-author"
+      message: "an author of more than " + maxRandomAuthor().text() + " bytes makes ids past 64"
+    )
+  random
+
+// A new client of `doc` at revision 0, whose first server key is
+// `server_key`: the genesis head binds it. `verifier` checks the server's
+// signatures under the key record, and `ids` gives the random part of its
+// op ids (`IdSource`). An author name too long for its ids, or a random
+// part of another form, is refused.
+pub fn newClient(
+  author: str
+  doc: str
+  initial: Tree
+  server_key: str
+  signer: Signer
+  verifier: StatementVerifier
+  ids: IdSource
+) -> Client | OtError:
+  random = drawRandom(author, ids)!
+  genesis = genesisHead(doc, server_key, initial)
+  // The initial tree's `Stats` are computed again, as the server's are.
+  tree = resealed(initial)
+  clientFrom(
+    ClientState(
+      author: author
+      doc: doc
+      genesis: genesis
+      keys: newKeyRecord(server_key)
+      tree: tree
+      known_tree: tree
+      known: 0
+      known_head: genesis
+      heads: Map<int, HeadStatement>()
+      rotations: []
+      signed_up_to: 0
+      in_flight: null
+      buffer: []
+      edits: 0
+      expired: 0
+      refusals: []
+      fork: null
+      author_forks: []
+      authored: []
+    )
+    signer
+    verifier
+    true
+    random
+  )
+
+// A client from a saved state. It comes back offline: `reconnect` then
+// resends its message in flight, or sends its buffer. It draws a fresh
+// random part from `ids`: the state never holds one, so a restored backup
+// makes new ids even where its edit counter repeats.
+//
+// Every buffered op then takes a new id, from the new random part and the
+// edit counter, in buffer order (docs/ot.md, The client, item 7.5). A
+// buffered op is unsigned and unsent in this state, but its id may not be
+// unused: the client this state was saved from may have gone on, changed
+// the op by a transform, and sent it under that id with another body. The
+// message in flight keeps its ids and bytes: it went out, or may have, as
+// saved, and its resend must be the same message for the server's
+// `duplicate` (The server, item 3.4.1).
+pub fn restoreClient(
+  state: ClientState
+  signer: Signer
+  verifier: StatementVerifier
+  ids: IdSource
+) -> Client | OtError:
+  random = drawRandom(state.author, ids)!
+  mut client = clientFrom(state, signer, verifier, false, random)
+  now client.renewBuffer()
+  client
+
+fn clientFrom(
+  state: ClientState
+  signer: Signer
+  verifier: StatementVerifier
+  online: bool
+  random: str
+) -> Client:
+  Client(
+    id_random: random
+    author: state.author
+    doc: state.doc
+    genesis: state.genesis
+    signer: signer
+    verifier: verifier
+    keys: state.keys
+    tree: state.tree
+    known_tree: state.known_tree
+    known: state.known
+    known_head: state.known_head
+    heads: state.heads
+    rotations: state.rotations
+    signed_up_to: state.signed_up_to
+    in_flight: state.in_flight
+    buffer: state.buffer
+    online: online
+    edits: state.edits
+    expired: state.expired
+    refusals: state.refusals
+    fork: state.fork
+    author_forks: state.author_forks
+    authored: state.authored
+  )
+
+// One author's client of one note. `tree` is always the tree at `known`,
+// then the in-flight ops, then the buffer; `known_tree` is the tree at
+// `known` alone, which the client shows when it drops its edits. `keys` is
+// the note's server-key record as the client learned it; `heads` holds
+// every signed head it verified, by revision, and `signed_up_to` the
+// highest such revision. `expired` counts the revision-expired refusals in
+// a row since its last ack, and `refusals` the refusals its user has not
+// yet taken (`takeRefusals`).
+pub struct Client:
+  author: str
+  doc: str
+  genesis: str
+  signer: Signer
+  verifier: StatementVerifier
+  mut keys: KeyRecord
+  mut tree: Tree
+  mut known_tree: Tree
+  mut known: int
+  mut known_head: str
+  mut heads: Map<int, HeadStatement>
+  mut rotations: List<Rotation>
+  mut signed_up_to: int
+  mut in_flight: InFlight | null
+  mut buffer: List<BatchOp>
+  mut online: bool
+  mut edits: int
+  mut expired: int
+  mut refusals: List<Refusal>
+  mut fork: ForkProof | null
+  mut author_forks: List<KeptAuthorFork>
+  mut authored: List<AuthoredOp>
+  id_random: str
+
+  // The state to save, and to give `restoreClient` after a restart.
+  // The client's proof, if any, as it is sent to others: with the chain of
+  // rotations the client took from the genesis key, not its own record.
+  fn sharedProof(self) -> SharedProof | null:
+    fork = self.fork ?: return null
+    shareProof(fork, self.rotations)
+
+  fn state(self) -> ClientState:
+    ClientState(
+      author: self.author
+      doc: self.doc
+      genesis: self.genesis
+      keys: self.keys
+      tree: self.tree
+      known_tree: self.known_tree
+      known: self.known
+      known_head: self.known_head
+      heads: self.heads
+      rotations: self.rotations
+      signed_up_to: self.signed_up_to
+      in_flight: self.in_flight
+      buffer: self.buffer
+      edits: self.edits
+      expired: self.expired
+      refusals: self.refusals
+      fork: self.fork
+      author_forks: self.author_forks
+      authored: self.authored
+    )
+
+  // Forgets a leaked server key (docs/ot.md, "Server keys", item 4). Only
+  // the client's own policy, or an owner-signed statement its caller has
+  // checked, calls this: no statement from the server forgets a key, and a
+  // statement that fails `wrong-server-key` is dropped and moves nothing.
+  fn forget(mut self, key: str):
+    mut keys = self.keys
+    now self.keys = newKeyRecord("")
+    now keys.forget(key)
+    now self.keys = keys
+
+  // A rotation of the note's server key, signed by the outgoing key for
+  // this note. It must start above every revision for which the client
+  // holds a signed head. The client keeps every rotation it takes, so that
+  // a later head from a retired key is a `RotationForkProof`. A rotation it
+  // refuses that the same key signed, with another new key or revision than
+  // one it kept, is a `two-rotations` proof, and the client stops.
+  fn deliverRotation(mut self, r: Rotation) -> null | ClientError:
+    self.stopped()!
+    mut keys = self.keys
+    now self.keys = newKeyRecord("")
+    rotated = now keys.rotate(self.doc, r, self.verifier, self.signed_up_to)
+    now self.keys = keys
+    if rotated is KeyError:
+      for kept in self.rotations:
+        split = twoRotationsProof(self.doc, kept, r, self.keys, self.verifier)
+        if split is RotationForkProof:
+          now self.fork = split
+          return ClientError(
+            message: (
+              self.author
+              + ": a rotation fork (two-rotations) at revision "
+              + r.revision.text()
+            )
+          )
+      return ClientError(
+        message: self.author + ": a rotation: " + rotated.kind + ": " + rotated.message
+      )
+    mut rotations = self.rotations
+    now self.rotations = []
+    now rotations.push(r)
+    now self.rotations = rotations
+    null
+
+  // Takes an author fork of this note, as another member sends it
+  // (docs/ot.md, Signing, items 5 and 6). The author verifier `verifier`
+  // checks both signatures, and each side's evidence is checked under the
+  // record built from the client's genesis key and that side's own chain,
+  // with the client's forgotten keys (`keepAuthorFork`): a body never
+  // accepted, two replica keys, or a signed head under a key the chain
+  // does not bind for it proves nothing. The client keeps the proof with
+  // each side's record (item 6.10), one proof per author: the first that
+  // holds. A later valid proof for an author already distrusted is still
+  // checked against the held heads below, but is not kept. Item 5 needs one
+  // proof to distrust an author and to report it, and nothing in items 5
+  // and 6 needs a second. Keeping each distinct proof would let a server key
+  // holder, which can sign any number of histories that hold one forked
+  // pair, grow the client's memory by up to 4 MiB (item 6.8) a proof,
+  // without bound. From then on the client distrusts
+  // every op of that author in the note, from the author's first op, both
+  // bodies of the fork included: it takes no later entry of that author,
+  // and `forkReport` lists each such op it already holds. There is no cut
+  // at the forked id, since nothing makes ids rise across batches. Each
+  // side's statement is then checked against the heads the client holds
+  // (item 6.9.4): a different head for a revision is a `ServerForkProof`,
+  // and the client stops.
+  //
+  // A stopped client still takes an author fork, unlike the other deliver
+  // paths, which begin with `self.stopped()!`. Stopping means applying
+  // nothing more from the server (Signed heads, item 6.1). An author fork
+  // comes from another member, and applies nothing: it only adds distrust.
+  // Signing, item 5.2, wants a client that holds a server or rotation fork
+  // to hold the author fork too, and report both. So the stop guards only
+  // the held-heads check below, which would make a second server proof.
+  //
+  // The held-heads check uses the client's own record, not the side's
+  // record from its chain. Item 6.9.4 checks each statement "against the
+  // signed heads it holds (The client, item 8)", which checks each head
+  // against the client's key record; and a kept `ServerForkProof` keeps the
+  // record that held when the client found it (Signed heads, item 6.2).
+  // The side's record finds no proof the client's own misses. A
+  // `ServerForkProof` needs both heads under the one key that covers their
+  // revision. The held head verified under the client's record, and a later
+  // rotation never moves the key of a signed revision (Server keys, item
+  // 2.4), so that key still covers it. If both heads verify under the
+  // side's record, the side's key is that key, and both verify under the
+  // client's record too. A key the client forgot fails under both records.
+  fn deliverAuthorFork(mut self, proof: AuthorForkProof, verifier: Verifier) -> null | ClientError:
+    genesis = (
+      self.keys.ranges.get(0)
+      ?: return ClientError(message: self.author + ": no genesis key")
+    )
+    kept = keepAuthorFork(
+      self.doc
+      genesis.key
+      self.keys.forgotten
+      proof
+      verifier
+      self.verifier
+    )
+    if kept is VerifyError:
+      return ClientError(
+        message: (
+          self.author
+          + ": an author fork that proves nothing: "
+          + kept.kind
+          + ": "
+          + kept.message
+        )
+      )
+    if not self.distrusts(forkAuthor(proof)):
+      mut forks = self.author_forks
+      now self.author_forks = []
+      now forks.push(kept)
+      now self.author_forks = forks
+    if self.stopped() == null:
+      for s in [proof.a.side.statement, proof.b.side.statement]:
+        seen = self.heads.get(s.revision)
+        if seen is HeadStatement and self.stopped() == null:
+          if seen.head != s.head:
+            split = serverForkProof(self.doc, seen, s, self.keys, self.verifier)
+            if split is ServerForkProof:
+              now self.fork = split
+              return ClientError(
+                message: (
+                  self.author
+                  + ": a server fork at revision "
+                  + s.revision.text()
+                  + ", from an author fork's evidence"
+                )
+              )
+    null
+
+  // Whether the client holds an author fork for `author`.
+  fn distrusts(self, author: str) -> bool:
+    for kept in self.author_forks:
+      if forkAuthor(kept.proof) == author: return true
+    false
+
+  // The report of the author forks the client holds, or null when it holds
+  // none. A server fork or a rotation fork held too is named in it: an
+  // honest author signs two bodies for one id only when the server showed
+  // it two histories, by two heads or by a split view of the key record.
+  fn forkReport(self) -> ForkReport | null:
+    first = self.author_forks.get(0) ?: return null
+    mut distrusted: List<AuthoredOp> = []
+    for op in self.authored:
+      if self.distrusts(op.author): now distrusted.push(op)
+    let names = ""
+    mut proofs: List<AuthorForkProof> = []
+    for kept in self.author_forks:
+      now proofs.push(kept.proof)
+      if names != "": now names = names + ", "
+      now names = (
+        names
+        + clip(forkAuthor(kept.proof))
+        + " on "
+        + clip(kept.proof.a.side.signed.body.id)
+      )
+    let text = (
+      self.author
+      + ": an author fork ("
+      + names
+      + "); every op of that author in the note is distrusted, from its first"
+    )
+    fork = self.fork
+    if fork is ServerForkProof:
+      now text = (
+        text
+        + "; a server fork at revision "
+        + fork.a.revision.text()
+        + " is held too, so the author fork may be the server's doing"
+      )
+    if fork is RotationForkProof:
+      now text = (
+        text
+        + "; a rotation fork ("
+        + fork.kind
+        + ") at revision "
+        + fork.rotation.revision.text()
+        + " is held too, so the author fork may be the server's doing"
+      )
+    server_fork: ForkProof | null = fork
+    ForkReport(
+      author_forks: proofs
+      distrusted: distrusted
+      server_fork: server_fork
+      message: text
+    )
+
+  fn record(mut self, revision: int, author: str, id: str):
+    mut authored = self.authored
+    now self.authored = []
+    now authored.push(AuthoredOp(revision: revision, author: author, id: id))
+    now self.authored = authored
+
+  // The id of the client's latest edit: `<author>-<random>-<n>`, with the
+  // random part drawn when this client started (docs/ot.md, Messages,
+  // item 2.3.2); or `<author>-<n>`, the reference form, when it is empty.
+  fn nextId(self) -> str:
+    if self.id_random == "": return self.author + "-" + self.edits.text()
+    self.author + "-" + self.id_random + "-" + self.edits.text()
+
+  // Gives every buffered op the next id, in order, and keeps its op, `prov`
+  // and time. `restoreClient` calls it once, after it draws the random part.
+  fn renewBuffer(mut self):
+    buffer = self.buffer
+    mut renewed: List<BatchOp> = []
+    for b in buffer:
+      now self.edits = self.edits.add(1, saturate)
+      now renewed.push(
+        BatchOp(id: self.nextId(), op: b.op, prov: b.prov, time: b.time, replica_key: "", sig: "")
+      )
+    now self.buffer = renewed
+
+  // A local edit, an op on the client's own tree, made at client time
+  // `time`. It applies at once, gets the next id, and joins the buffer. The
+  // message to send, when the client sends at once.
+  fn edit(mut self, op: Op, time: int) -> Message | null | OtError:
+    now self.editWithProv(op, time, null)
+
+  // A local edit whose body carries `prov`, JSON text that the note layer
+  // writes, or null for none (docs/ot.md, Messages, item 2.10). A `prov` the
+  // wire reader would refuse is `bad-prov`, and the edit is not made. The op
+  // keeps its `prov` when the client gives it a new id or splits it (The
+  // client, item 12).
+  fn editWithProv(mut self, op: Op, time: int, prov: str | null) -> Message | null | OtError:
+    if time < 0 or time > maxCount():
+      return OtError(kind: "bad-component", message: "a time is an integer from 0 to 2^53 - 1")
+    if op.length() == 0:
+      return OtError(kind: "empty-component", message: "an edit of no components")
+    let canonical: str | null = null
+    if prov is str: now canonical = provText(prov)!
+    now self.tree = apply(self.tree, op)!
+    now self.edits = self.edits.add(1, saturate)
+    mut buffer = self.buffer
+    now self.buffer = []
+    now buffer.push(
+      BatchOp(id: self.nextId(), op: op, prov: canonical, time: time, replica_key: "", sig: "")
+    )
+    now self.buffer = buffer
+    if self.online and self.in_flight == null and self.fork == null: return now self.send()
+    null
+
+  // Sends the front of the buffer, at most `maxBatchOps()` ops, as one
+  // batch on `known`, signs each op's body, and holds the batch in flight.
+  // A buffered op that transforms left with no components carries no edit,
+  // and is dropped unsent. After a revision-expired refusal the batch holds
+  // at most `batchAllowance` components: a front op larger than that is
+  // split, its first components keeping its id, time and `prov`, the rest
+  // going back to the buffer as the next op, with a new id and the same
+  // time and `prov` (docs/ot.md, The client, items 10 and 12.3). The batch also stays within the wire
+  // reader's byte caps (`fitting`): it ends before the first op that would
+  // pass one, and that op and the ops after it stay in the buffer, in
+  // order. A front op that passes a cap alone is never sent: the buffer is
+  // dropped (`dropUnsendable`). Nothing is sent when nothing is left.
+  fn send(mut self) -> Message | null:
+    allowance = batchAllowance(self.expired)
+    mut ops: List<BatchOp> = []
+    mut rest: List<BatchOp> = []
+    let components = 0
+    let full = false
+    for b in self.buffer:
+      if b.op.length() == 0: continue
+      if full or ops.length() >= maxBatchOps():
+        now rest.push(b)
+        continue
+      size = b.op.length()
+      if allowance < 0 or components.add(size, saturate) <= allowance:
+        now ops.push(b)
+        now components = components.add(size, saturate)
+        continue
+      now full = true
+      if ops.length() > 0:
+        now rest.push(b)
+        continue
+      mut head: Op = []
+      mut tail: Op = []
+      for c in b.op:
+        if head.length() < allowance: now head.push(c) else: now tail.push(c)
+      now ops.push(
+        BatchOp(id: b.id, op: head, prov: b.prov, time: b.time, replica_key: "", sig: "")
+      )
+      now self.edits = self.edits.add(1, saturate)
+      now rest.push(
+        BatchOp(id: self.nextId(), op: tail, prov: b.prov, time: b.time, replica_key: "", sig: "")
+      )
+    // The wire reader refuses a message past a byte cap unread, with no ids,
+    // so no refusal would match the batch, and it would be resent on every
+    // reconnect (docs/ot.md, The client, item 2).
+    let fit = self.fitting(ops)
+    front = ops.get(0)
+    if fit == 0 and front is BatchOp:
+      now fit = self.fitting([front])
+      if fit == 0:
+        mut dropped: List<BatchOp> = []
+        for b in ops:
+          now dropped.push(b)
+        for b in rest:
+          now dropped.push(b)
+        now self.dropUnsendable(front, dropped)
+        return null
+    mut batch: List<BatchOp> = []
+    mut buffer: List<BatchOp> = []
+    for b in ops:
+      if batch.length() < fit: now batch.push(b) else: now buffer.push(b)
+    for b in rest:
+      now buffer.push(b)
+    now self.buffer = buffer
+    if batch.length() == 0: return null
+    unsigned = Message(
+      author: self.author
+      base: self.known
+      base_head: self.known_head
+      doc: self.doc
+      ops: batch
+    )
+    mut signed: List<BatchOp> = []
+    let index = 0
+    for body in unsigned.bodies():
+      b = batch.get(index)
+      now index = index.add(1, saturate)
+      if b is BatchOp:
+        now signed.push(
+          BatchOp(
+            id: b.id
+            op: b.op
+            prov: b.prov
+            time: b.time
+            replica_key: self.signer.key()
+            sig: self.signer.sign(bodyBytes(body))
+          )
+        )
+    message = Message(
+      author: self.author
+      base: self.known
+      base_head: self.known_head
+      doc: self.doc
+      ops: signed
+    )
+    now self.in_flight = InFlight(sent: message, local: signed, acked: 0)
+    message
+
+  // How many ops at the front of `ops` one batch on `known` carries within
+  // the wire reader's byte caps (docs/ot.md, The wire reader, items 2.1 and
+  // 2.4.2): each body, `opPrefix()` included, at most `maxBodyBytes()`, and
+  // the message's wire text, as `wireJson` writes it, at most
+  // `maxMessageBytes()`. Each op is measured in a batch of all of `ops`; a
+  // shorter batch has a `batch_size` of no more digits, so it fits too.
+  // `after` counts as null on the first op and as 64 hex digits on each
+  // other. Each signature counts as 128 hex digits, its form on the wire
+  // (Messages, item 1.3), whatever `sign` gives: a host may sign after this
+  // step and put the signatures in before it sends (Note's `seal`).
+  fn fitting(self, ops: List<BatchOp>) -> int:
+    frame = signedOpFrame(self.signer.key())
+    prefix = opPrefix().bytes().length()
+    let total = emptyWireBytes()
+    let at = 0
+    for b in ops:
+      let after: str | null = null
+      if at > 0: now after = digestPlaceholder()
+      body = Body(
+        after: after
+        author: self.author
+        base: self.known
+        base_head: self.known_head
+        batch_size: ops.length()
+        doc: self.doc
+        id: b.id
+        op: b.op
+        prov: b.prov
+        time: b.time
+      )
+      text = bodyJson(body).bytes().length()
+      if prefix.add(text, saturate) > maxBodyBytes(): return at
+      // A comma before every signed op but the first.
+      let size = text.add(frame, saturate)
+      if at > 0: now size = size.add(1, saturate)
+      if total.add(size, saturate) > maxMessageBytes(): return at
+      now total = total.add(size, saturate)
+      now at = at.add(1, saturate)
+    at
+
+  // Drops `dropped`, the whole buffer, whose front op `front` no batch can
+  // carry (`fitting`). The rest of the buffer was written on top of it, so
+  // it goes too, as on an `op-too-large` refusal (`refused`): the client
+  // shows the tree at `known`, which is its tree without the buffer, since
+  // `send` runs only with nothing in flight, and keeps the refusal for its
+  // user as `op-too-large`, with the edits it dropped.
+  fn dropUnsendable(mut self, front: BatchOp, dropped: List<BatchOp>):
+    now self.buffer = []
+    now self.expired = 0
+    now self.tree = self.known_tree
+    line = (
+      self.author
+      + ": "
+      + clip(jsonIds([front.id]))
+      + " is past the wire's byte caps, and is not sent (op-too-large)"
+    )
+    now self.keep("op-too-large", [front.id], self.known, dropped, line)
+
+  fn stopped(self) -> ClientError | null:
+    fork = self.fork
+    if fork is ServerForkProof:
+      return ClientError(
+        message: self.author + ": stopped on a server fork at revision " + fork.a.revision.text()
+      )
+    if fork is RotationForkProof:
+      return ClientError(
+        message: (
+          self.author
+          + ": stopped on a rotation fork ("
+          + fork.kind
+          + ") at revision "
+          + fork.rotation.revision.text()
+        )
+      )
+    null
+
+  // Takes the server's signed head of `revision`, as the entry or reply
+  // carried it: its key is only ever the one in that signed head. It must
+  // verify under the key of the record that covers the revision, for this
+  // client's note, or the client drops it and changes nothing. A head that
+  // a key signed after a rotation the client took retired it is a
+  // `RotationForkProof`. A verified head is recorded; one that differs from
+  // the head recorded for its revision makes a `ServerForkProof` from the
+  // two, with the record that holds now. The client keeps a proof, and
+  // stops.
+  fn sawHead(mut self, revision: int, signed: SignedHead) -> null | ClientError:
+    s = statementOf(self.doc, revision, signed)
+    verified = self.keys.verifyHead(self.doc, s, self.verifier)
+    if verified is KeyError:
+      if verified.kind == "wrong-server-key":
+        for r in self.rotations:
+          split = rotationHeadProof(self.doc, r, s, self.keys, self.verifier)
+          if split is RotationForkProof:
+            now self.fork = split
+            return ClientError(
+              message: self.author + ": a rotation fork at revision " + revision.text()
+            )
+      return ClientError(
+        message: self.author + ": the head of revision " + revision.text() + ": " + verified.kind
+      )
+    if revision == 0 and s.head != self.genesis:
+      return ClientError(message: self.author + ": the server states revision 0 as " + clip(s.head))
+    seen = self.heads.get(revision)
+    if seen is HeadStatement:
+      if seen.head == s.head: return null
+      proof = serverForkProof(self.doc, seen, s, self.keys, self.verifier)
+      if proof is ServerForkProof:
+        now self.fork = proof
+        return ClientError(message: self.author + ": a server fork at revision " + revision.text())
+      return ClientError(
+        message: self.author + ": two heads for revision " + revision.text() + " that prove nothing"
+      )
+    mut heads = self.heads
+    now self.heads = Map<int, HeadStatement>()
+    now heads[revision] = s
+    now self.heads = heads
+    if revision > self.signed_up_to: now self.signed_up_to = revision
+    null
+
+  // The first unacknowledged op of the in-flight batch is logged as
+  // `entry`: the client computes the entry hash from the body it signed,
+  // the op as it holds it, and its head, and the entry must hold that op
+  // and hash, with a head signed under the covering key. When no op is
+  // left in flight, the client sends its buffer.
+  fn acknowledge(mut self, entry: Entry) -> Message | null | ClientError:
+    if entry.revision != self.known.add(1, saturate):
+      return ClientError(
+        message: self.author + ": revision " + entry.revision.text() + " after " + self.known.text()
+      )
+    flight = self.in_flight ?: return ClientError(message: self.author + ": nothing in flight")
+    body = (
+      flight.sent.bodies().get(flight.acked)
+      ?: return ClientError(message: self.author + ": no body")
+    )
+    front = flight.local.get(flight.acked) ?: return ClientError(message: self.author + ": no op")
+    hash = entryHash(body, front.op, self.known_head, entry.revision)
+    if entry.op != front.op or entry.hash != hash or entry.prev != self.known_head:
+      return ClientError(
+        message: (
+          self.author
+          + ": the client holds "
+          + clip(opJson(front.op))
+          + " and the server applied "
+          + clip(opJson(entry.op))
+        )
+      )
+    recorded = (now self.sawHead(entry.revision, entry.signedHead()))!
+    known_tree = applyLogged(self.known_tree, front.op)
+    if known_tree is OtError:
+      return ClientError(
+        message: self.author + ": " + known_tree.kind + ": " + clip(known_tree.message)
+      )
+    now self.known_tree = known_tree
+    now self.record(entry.revision, self.author, front.id)
+    now self.known = entry.revision
+    now self.known_head = hash
+    acked = flight.acked.add(1, saturate)
+    if acked < flight.local.length():
+      now self.in_flight = InFlight(sent: flight.sent, local: flight.local, acked: acked)
+      return null
+    now self.in_flight = null
+    now self.expired = 0
+    if self.buffer.length() > 0 and self.online: return now self.send()
+    null
+
+  // A reply from the server. Its signed head is checked and recorded
+  // first. An ack, or a duplicate reply, whose ids are the in-flight
+  // batch's ids, while none of the batch is acknowledged another way,
+  // acknowledges the batch; any other ack or duplicate is ignored, apart
+  // from its signed head. The client computes every head of the batch
+  // first, and changes nothing unless the last is the reply's head. The
+  // message to send next, if any.
+  fn deliverReply(mut self, reply: Reply) -> Message | null | ClientError:
+    self.stopped()!
+    revision = replyRevision(reply)
+    stated = replyHead(reply)
+    recorded = (now self.sawHead(revision, stated))!
+    if reply is Refused: return now self.refused(reply)
+    ids = replyIds(reply)
+    flight = self.in_flight ?: return null
+    if flight.sent.ids() != ids or flight.acked != 0: return null
+    first = revision.add(1, saturate).sub(ids.length(), saturate)
+    if first != self.known.add(1, saturate):
+      return ClientError(
+        message: self.author + ": revision " + first.text() + " after " + self.known.text()
+      )
+    bodies = flight.sent.bodies()
+    let head = self.known_head
+    let k = 0
+    while k < ids.length():
+      body = bodies.get(k) ?: return ClientError(message: self.author + ": no body")
+      local = flight.local.get(k) ?: return ClientError(message: self.author + ": no op")
+      now head = entryHash(body, local.op, head, first.add(k, saturate))
+      now k = k.add(1, saturate)
+    if head != stated.head:
+      return ClientError(message: self.author + ": the reply names head " + clip(stated.head))
+    let known_tree = self.known_tree
+    for local in flight.local:
+      next = applyLogged(known_tree, local.op)
+      if next is OtError:
+        return ClientError(message: self.author + ": " + next.kind + ": " + clip(next.message))
+      now known_tree = next
+    now self.known_tree = known_tree
+    let at = 0
+    for id in ids:
+      now self.record(first.add(at, saturate), self.author, id)
+      now at = at.add(1, saturate)
+    now self.known = revision
+    now self.known_head = head
+    now self.in_flight = null
+    now self.expired = 0
+    if self.buffer.length() > 0 and self.online: return now self.send()
+    null
+
+  // A refusal, whose signed head is already recorded (docs/ot.md, The
+  // client, item 10). For the whole batch in flight:
+  // 1. on `revision-expired`, up to `maxRebases()` times in a row, the
+  //    refused ids are used up: the ops as the client now holds them, past
+  //    the catch-up, get new ids, keep their times, go to the front of the
+  //    buffer, and are sent at once at `known`, within `batchAllowance`.
+  //    The catch-up up to the refusal's revision has already arrived,
+  //    since replies and entries reach a client in revision order
+  //    (`client-rebases-on-revision-expired`,
+  //    `client-splits-a-batch-after-repeated-refusals`);
+  // 2. on a tree cap, `op-too-large`, `block-id-reused` or
+  //    `bad-signature`, or a revision-expired past `maxRebases()`, the
+  //    client drops the batch and its buffer, which was written on top of
+  //    it, shows the tree at `known`, and sends nothing until its next edit
+  //    (`client-drops-a-refused-edit-and-its-buffer`,
+  //    `client-drops-edits-past-the-retry-cap`,
+  //    `client-drops-a-batch-refused-bad-signature`). A resend could never
+  //    pass a signature check that failed: the key is not bound to the
+  //    author, or the bytes are not what it signed. That holds because a
+  //    server answers `bad-signature` only from a binding it has just
+  //    checked; one that can't tell closes the connection instead, and
+  //    the batch is resent when the client reconnects;
+  // 3. on a host rule's kind, `<namespace>:<rule>`, or `host-rule`, the
+  //    client drops them the same way
+  //    (`client-drops-a-batch-refused-host-rule`). The server stored the
+  //    refusal, so the same bytes again get it again; a server refuses
+  //    under a host rule only from standing it checked fresh on this turn.
+  // Any other refusal, or one that is not for the whole batch in flight,
+  // changes nothing more; a `head-mismatch` whose signed head differs from
+  // the one the client holds for the base has already made a proof. Every
+  // refusal but a re-base is kept in `refusals`, with what it dropped, for
+  // the client's user.
+  fn refused(mut self, reply: Refused) -> Message | null | ClientError:
+    flight = self.in_flight
+    whole = flight is InFlight and flight.sent.ids() == reply.ids and flight.acked == 0
+    if not whole or flight == null:
+      now self.tell(reply, [])
+      return null
+    expired = reply.kind == "revision-expired"
+    if expired and self.expired < maxRebases():
+      now self.expired = self.expired.add(1, saturate)
+      mut renewed: List<BatchOp> = []
+      for b in flight.local:
+        now self.edits = self.edits.add(1, saturate)
+        now renewed.push(
+          BatchOp(id: self.nextId(), op: b.op, prov: b.prov, time: b.time, replica_key: "", sig: "")
+        )
+      for b in self.buffer:
+        now renewed.push(b)
+      now self.buffer = renewed
+      now self.in_flight = null
+      if self.online and self.fork == null: return now self.send()
+      return null
+    if (
+      expired
+      or isTreeCap(reply.kind)
+      or reply.kind == "op-too-large"
+      or reply.kind == "block-id-reused"
+      or reply.kind == "bad-signature"
+      or isHostKind(reply.kind)
+      or reply.kind == "host-rule"
+    ):
+      mut dropped: List<BatchOp> = []
+      for b in flight.local:
+        now dropped.push(b)
+      for b in self.buffer:
+        now dropped.push(b)
+      now self.in_flight = null
+      now self.buffer = []
+      now self.expired = 0
+      now self.tree = self.known_tree
+      now self.tell(reply, dropped)
+      return null
+    now self.tell(reply, [])
+    null
+
+  // Keeps a refusal for the client's user, with the edits it dropped.
+  fn tell(mut self, reply: Refused, dropped: List<BatchOp>):
+    line = (
+      self.author
+      + ": the server refuses "
+      + clip(jsonIds(reply.ids))
+      + " with "
+      + clip(reply.kind)
+    )
+    now self.keep(reply.kind, reply.ids, reply.revision, dropped, line)
+
+  // Keeps a refusal of `kind` for the client's user: `line` for a log, and
+  // the edits it dropped, if any.
+  fn keep(mut self, kind: str, ids: List<str>, revision: int, dropped: List<BatchOp>, line: str):
+    let text = line
+    if dropped.length() > 0: now text = text + "; " + dropped.length().text() + " edits are dropped"
+    mut refusals = self.refusals
+    now self.refusals = []
+    now refusals.push(
+      Refusal(kind: kind, ids: ids, revision: revision, dropped: dropped, message: text)
+    )
+    now self.refusals = refusals
+
+  // The refusals kept for the client's user since the last call, and none
+  // kept after it.
+  fn takeRefusals(mut self) -> List<Refusal>:
+    out = self.refusals
+    now self.refusals = []
+    out
+
+  // A log entry from the server, with its signed head. An entry whose
+  // (author, id) is the first unacknowledged op in flight is the ack for
+  // that op. Any other entry is at `known + 1`, chains from `known_head`,
+  // has a head signed under the covering key, and is transformed past the
+  // in-flight ops, then the buffer, before it applies, without the tree
+  // caps (docs/ot.md, The client, item 10).
+  fn deliverEntry(mut self, entry: Entry) -> Message | null | ClientError:
+    self.stopped()!
+    if self.distrusts(entry.body.author):
+      return ClientError(
+        message: (
+          self.author
+          + ": "
+          + clip(entry.body.id)
+          + " at revision "
+          + entry.revision.text()
+          + " is by an author with a fork: every op of that author is distrusted"
+        )
+      )
+    flight = self.in_flight
+    if flight is InFlight and entry.body.author == self.author:
+      front = flight.local.get(flight.acked)
+      if front is BatchOp:
+        if front.id == entry.body.id: return now self.acknowledge(entry)
+      for b in flight.sent.ops:
+        if b.id == entry.body.id:
+          return ClientError(
+            message: self.author + ": " + clip(b.id) + " arrives out of its batch's order"
+          )
+    if entry.revision != self.known.add(1, saturate):
+      return ClientError(
+        message: self.author + ": revision " + entry.revision.text() + " after " + self.known.text()
+      )
+    hash = entryHash(entry.body, entry.op, self.known_head, entry.revision)
+    if entry.prev != self.known_head or entry.hash != hash:
+      return ClientError(
+        message: self.author + ": entry " + entry.revision.text() + " does not chain from its head"
+      )
+    recorded = (now self.sawHead(entry.revision, entry.signedHead()))!
+    known_tree = applyLogged(self.known_tree, entry.op)
+    if known_tree is OtError:
+      return ClientError(
+        message: self.author + ": " + known_tree.kind + ": " + clip(known_tree.message)
+      )
+    now self.known_tree = known_tree
+    let remote = entry.op
+    if flight is InFlight:
+      mut local = flight.local
+      now self.in_flight = null
+      let k = flight.acked
+      while k >= 0 and k < local.length():
+        p = local[k]
+        next = transform(remote, p.op, Left())
+        now local[
+          k
+        ] = BatchOp(
+          id: p.id
+          op: transform(p.op, remote, Right())
+          prov: p.prov
+          time: p.time
+          replica_key: p.replica_key
+          sig: p.sig
+        )
+        now remote = next
+        now k = k.add(1, saturate)
+      now self.in_flight = InFlight(sent: flight.sent, local: local, acked: flight.acked)
+    mut buffer = self.buffer
+    now self.buffer = []
+    let j = 0
+    while j < buffer.length():
+      p = buffer[j]
+      next = transform(remote, p.op, Left())
+      now buffer[
+        j
+      ] = BatchOp(
+        id: p.id
+        op: transform(p.op, remote, Right())
+        prov: p.prov
+        time: p.time
+        replica_key: p.replica_key
+        sig: p.sig
+      )
+      now remote = next
+      now j = j.add(1, saturate)
+    now self.buffer = buffer
+    applied = applyLogged(self.tree, remote)
+    if applied is OtError:
+      return ClientError(message: self.author + ": " + applied.kind + ": " + clip(applied.message))
+    now self.tree = applied
+    now self.record(entry.revision, entry.body.author, entry.body.id)
+    now self.known = entry.revision
+    now self.known_head = hash
+    null
+
+  // The client goes offline. Messages on the way up or down may be lost.
+  fn disconnect(mut self):
+    now self.online = false
+
+  // The client comes back online, after the server has queued every entry
+  // after `known`, with the rotations it lacks. It resends the message in
+  // flight unchanged, or sends its buffer as one batch on its old `known`.
+  // The message to send, if any.
+  fn reconnect(mut self) -> Message | null:
+    now self.online = true
+    if self.fork != null: return null
+    flight = self.in_flight
+    if flight is InFlight: return flight.sent
+    if self.buffer.length() > 0: return now self.send()
+    null
+
+  // Whether the client has nothing in flight and nothing buffered.
+  fn quiet(self) -> bool:
+    self.in_flight == null and self.buffer.length() == 0
+
+// The bytes `wireJson` writes around one body: `{"body":`, then the replica
+// key `key`, a signature of 128 hex digits, and the closing brace.
+fn signedOpFrame(key: str) -> int:
+  empty: Op = []
+  body = Body(
+    after: null
+    author: ""
+    base: 0
+    base_head: ""
+    batch_size: 0
+    doc: ""
+    id: ""
+    op: empty
+    prov: null
+    time: 0
+  )
+  signed = SignedOp(body: body, replica_key: key, sig: sigPlaceholder())
+  signedOpJson(signed).bytes().length().sub(bodyJson(body).bytes().length(), saturate)
+
+// The bytes of a message of no ops on the wire, `{"ops":[]}`.
+fn emptyWireBytes() -> int:
+  wireJson(Message(author: "", base: 0, base_head: "", doc: "", ops: [])).bytes().length()
+
+// 64 hex digits, the size of a digest: an `after` measured before its value
+// is known.
+fn digestPlaceholder() -> str:
+  "0000000000000000000000000000000000000000000000000000000000000000"
+
+// 128 hex digits, the size of a signature on the wire.
+fn sigPlaceholder() -> str:
+  digestPlaceholder() + digestPlaceholder()
+
+// Whether an error kind is a cap on the whole tree, which concurrent ops
+// can fill before an honest op reaches the head (docs/ot.md, The client,
+// item 10.3).
+fn isTreeCap(kind: str) -> bool:
+  (
+    kind == "text-too-long"
+    or kind == "too-many-nodes"
+    or kind == "too-deep"
+    or kind == "too-many-keys"
+    or kind == "too-many-marks"
+    or kind == "tree-too-large"
+  )

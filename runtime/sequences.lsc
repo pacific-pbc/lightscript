@@ -1,0 +1,245 @@
+// The sequence layout's own functions, in place of src/runtime.ll's
+// (docs/runtime-in-lightscript.md, section 8). A buffer is the allocator's
+// 40-byte header, then its data. The header holds the reference count, the
+// capacity in bytes, the free or pending link, the drop callback and the
+// length, at 0, 8, 16, 24 and 32, each 8-byte aligned, so the capacity and
+// the length go through `loadAligned` and `storeAligned`, as the IR's
+// fields did. A `Span` is the buffer and the length, as `%lsc.seq` is. A
+// null buffer is the empty sequence.
+//
+// A length is an `int`. The unsigned comparisons, through
+// `to(uint64, wrap)`, refuse a negative one as the IR's `icmp ule` did. Each
+// `if` tests what the IR's branch tested, with the IR's first block as its
+// body, so the backend lays the code out as it did for the IR.
+
+// The longest sequence, in bytes or elements: 2^31 - 1.
+fn bounded(length: int) -> bool:
+  length.to(uint64, wrap) <= 2147483647
+
+fn empty() -> Span:
+  Span(data: rt.null(), length: 0)
+
+// The capacity in bytes.
+fn capacityOf(buffer: Addr) -> int:
+  buffer.offset(8).loadAligned(int)
+
+// The reference count, without E2's provenance bit. The capacity is read
+// after it, as the IR did: no load moves above an acquire.
+fn references(buffer: Addr) -> int:
+  buffer.load(int, acquire).bitAnd(9223372036854775807)
+
+@export("lsc.data")
+fn data(buffer: Addr) -> Addr:
+  buffer.offset(40)
+
+// A text's second word is `(offset << 32) | length`, each at most
+// 2147483647, and a text's `Span` carries that word as its length. A word
+// with a larger offset or length is no text, so these stop the program on
+// one.
+fn textLength(word: int) -> int in 0..2147483647:
+  n = word.bitAnd(4294967295)
+  if n < 0 or n > 2147483647 or word < 0:
+    rt.must(rt.null())
+    return 0
+  n
+
+// The data of the text whose buffer is `buffer` and second word `word`.
+// It checks nothing: its reader also takes the same word's `textLength`,
+// the one check that stops the program on a word that is no text.
+fn textData(buffer: Addr, word: int) -> Addr:
+  data(buffer).offset(word.shiftRight(32))
+
+@export("lsc.set_len")
+fn setLength(buffer: Addr, length: int):
+  if buffer.isNull(): return
+  buffer.offset(32).storeAligned(int, length)
+
+// Grow only when needed, doubling the byte capacity for amortized linear
+// space. The allocator refuses a request beyond its limit, a huge doubling
+// included.
+@export("lsc.grow_capacity")
+fn growCapacity(old: Addr, needed: int) -> int:
+  if old.isNull(): return needed
+  capacity = capacityOf(old)
+  doubled = capacity.mul(2, wrap)
+  grown = if needed.to(uint64, wrap) >= doubled.to(uint64, wrap): needed else: doubled
+  if capacity.to(uint64, wrap) >= needed.to(uint64, wrap): capacity else: grown
+
+// A replacement owns copied children; the caller still owns the old
+// buffer. `clone(data, length)` retains the children. The new header keeps
+// `drop`, which lsc.drain later calls as `drop(data, length, pending)`; this
+// function never calls it.
+@export("lsc.unique")
+fn unique(
+  old: Addr
+  length: int
+  required: int
+  element_bytes: int
+  clone: Addr
+  drop: Addr
+) -> Addr:
+  uniqueWith(old, length, required, element_bytes, clone, drop, false)
+
+// `tryPush`'s `lsc.unique`: a refused buffer gives null and never spends the
+// heap's emergency reserve, and a short heap refuses it at once
+// (`rt.tryAlloc`).
+@export("lsc.try_unique")
+fn tryUnique(
+  old: Addr
+  length: int
+  required: int
+  element_bytes: int
+  clone: Addr
+  drop: Addr
+) -> Addr:
+  uniqueWith(old, length, required, element_bytes, clone, drop, true)
+
+fn uniqueWith(
+  old: Addr
+  length: int
+  required: int
+  element_bytes: int
+  clone: Addr
+  drop: Addr
+  fallible: bool
+) -> Addr:
+  width = element_bytes.to(uint64, wrap)
+  live_bytes = length.mul(element_bytes, wrap)
+  if (
+    length.to(uint64, wrap) > 2147483647
+    or (width != 0 and length.to(uint64, wrap) > uint64(0).sub(1, wrap) / width)
+    or required.to(uint64, wrap) < live_bytes.to(uint64, wrap)
+  ):
+    return rt.null()
+  if not old.isNull():
+    sole = references(old) == 1
+    room = capacityOf(old).to(uint64, wrap) >= required.to(uint64, wrap)
+    if sole and room: return old
+  bytes = required.to(uint64, wrap)
+  buffer = if fallible: rt.tryAlloc(bytes, drop) else: rt.alloc(bytes, drop)
+  if buffer.isNull(): return rt.null()
+  if length != 0:
+    copied = data(buffer)
+    rt.copy(copied, data(old), live_bytes.to(uint64, wrap))
+    if not clone.isNull(): clone.call(unit, copied, length)
+  setLength(buffer, length)
+  buffer
+
+@export("lsc.string")
+fn newString(bytes: Addr, length: int) -> Span:
+  if bounded(length):
+    buffer = rt.must(rt.alloc(length.to(uint64, wrap), rt.null()))
+    rt.copy(data(buffer), bytes, length.to(uint64, wrap))
+    setLength(buffer, length)
+    return Span(data: buffer, length: length)
+  rt.must(rt.null())
+  empty()
+
+// L2.4: a string literal's value, its static buffer and its
+// length. Nothing is allocated. Codegen calls this rather than
+// writing the value itself so that a function which evaluates
+// a literal keeps the checked entry and the stack bound it had
+// when `newString` copied the literal: two `insertvalue`s
+// would make it a leaf, inlined into each caller with a bound
+// charged per call site. LLVM inlines the call.
+@export("lsc.literal")
+fn literal(buffer: Addr, length: int) -> Span:
+  Span(data: buffer, length: length)
+
+// Borrowed operands always give a fresh, exactly sized result.
+@export("lsc.concat")
+fn concat(a: Span, b: Span, fallible: bool) -> Span:
+  a_length = textLength(a.length)
+  b_length = textLength(b.length)
+  length = a_length.add(b_length, wrap)
+  if bounded(length):
+    // `tryConcat` (fallible) never spends the heap's emergency reserve.
+    bytes = length.to(uint64, wrap)
+    buffer = if fallible: rt.tryAlloc(bytes, rt.null()) else: rt.alloc(bytes, rt.null())
+    if not buffer.isNull():
+      joined = data(buffer)
+      rt.copy(joined, textData(a.data, a.length), a_length.to(uint64, wrap))
+      rt.copy(joined.offset(a_length), textData(b.data, b.length), b_length.to(uint64, wrap))
+      setLength(buffer, length)
+      return Span(data: buffer, length: length)
+  if not fallible: rt.must(rt.null())
+  empty()
+
+// Consumes one reference to the left on success or a fallible failure, and
+// borrows the right. Only an unshared left buffer may change. The right is
+// copied before the old buffer is released, since a runtime caller may pass
+// the same buffer as the right.
+@export("lsc.concat_owned")
+fn concatOwned(a: Span, b: Span, fallible: bool) -> Span:
+  old = a.data
+  // A left with an offset copies too: the in-place step below keeps a text
+  // that starts at its buffer's data.
+  if old.isNull() or references(old) != 1 or a.length.shiftRight(32) != 0:
+    copied = concat(a, b, fallible)
+    rt.release(old)
+    return copied
+  a_length = textLength(a.length)
+  b_length = textLength(b.length)
+  length = a_length.add(b_length, wrap)
+  if bounded(length):
+    buffer = uniqueWith(old, a_length, growCapacity(old, length), 1, rt.null(), rt.null(), fallible)
+    if not buffer.isNull():
+      rt.copy(data(buffer).offset(a_length), textData(b.data, b.length), b_length.to(uint64, wrap))
+      setLength(buffer, length)
+      if buffer.word() != old.word(): rt.release(old)
+      return Span(data: buffer, length: length)
+  rt.release(old)
+  if not fallible: rt.must(rt.null())
+  empty()
+
+@export("lsc.equal")
+fn equal(a: Span, b: Span) -> bool:
+  length = textLength(a.length)
+  if length == textLength(b.length):
+    left = textData(a.data, a.length)
+    right = textData(b.data, b.length)
+    let i = 0
+    while i != length:
+      if left.offset(i).load(uint8) != right.offset(i).load(uint8): return false
+      now i = i.add(1, wrap)
+    return true
+  false
+
+// `a == "literal"` against the literal's constant bytes, so the compare
+// makes no String for the literal.
+@export("lsc.equal_bytes")
+fn equalBytes(a: Span, bytes: Addr, length: int) -> bool:
+  if textLength(a.length) != length: return false
+  left = textData(a.data, a.length)
+  let i = 0
+  while i != length:
+    if left.offset(i).load(uint8) != bytes.offset(i).load(uint8): return false
+    now i = i.add(1, wrap)
+  true
+
+// The unsigned magnitude also holds the most negative signed integer.
+@export("lsc.text")
+fn text(bits: int, signed: bool) -> Span:
+  // textBytes's digit loop fills start to 21, the only bytes read. Its
+  // result points into the slot, a route the checker does not follow (docs
+  // section 2 item 2.7); newString copies the digits before text returns.
+  raw = textBytes(rt.scratch(uint8, 21), bits, signed)
+  newString(raw.data, raw.length)
+
+// Digits written backwards into the caller's 21 bytes of scratch. The
+// result is the digits' address and length, not an owned `String`.
+@export("lsc.text_bytes")
+fn textBytes(scratch: Addr, bits: int, signed: bool) -> Span:
+  negative = signed and bits < 0
+  magnitude = if negative: 0.sub(bits, wrap) else: bits
+  let value = magnitude.to(uint64, wrap)
+  let start = 21
+  while true:
+    now start = start.sub(1, wrap)
+    scratch.offset(start).store(uint8, (value % 10).to(uint8, wrap).add(48, wrap))
+    now value = value / 10
+    if value == 0: break
+  if negative:
+    now start = start.sub(1, wrap)
+    scratch.offset(start).store(uint8, 45)
+  Span(data: scratch.offset(start), length: 21.sub(start, wrap))

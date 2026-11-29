@@ -1,0 +1,555 @@
+// The ordering server (docs/ot.md, "The server").
+
+// Checks an author's signed op: `sig` under `replica_key`, which must be
+// the key bound to `author`. `bytes` is the op's signed body as `bodyBytes`
+// writes it, `foundry-ot-op-v1\n` included. This package has no Ed25519:
+// the real check is the Rust implementation's `SignedOtOp::verify`, under
+// the key its replica-key binding gives the author. The test
+// double of docs/ot.md, "Signing", item 3, lives in the tests package.
+pub interface Verifier:
+  fn verify(self, author: str, replica_key: str, bytes: str, sig: str) -> bool
+
+// The host's rule on each op of a message, as it lands at the head
+// (docs/ot.md, The server, item 8): `before` is the head's tree before the
+// op, `after` the tree once it applies, and `author` the message's author.
+// It answers null to admit the op, or the kind that refuses the whole
+// batch, `<namespace>:<rule>` with each part a name. Nothing charges its
+// work to the message, so a rule reads only `meta` and the blocks its op
+// names.
+pub interface Validator:
+  fn validate(self, before: Tree, after: Tree, op: Op, author: str) -> str | null
+
+// The validator that admits every op: for a host with no rule, and for the
+// replay of `verifyLog`, which is policy-free.
+pub struct PassAll impl Validator:
+  fn validate(self, before: Tree, after: Tree, op: Op, author: str) -> str | null:
+    null
+
+// Signs an op's body for its author, as the client sends it: `key` is the
+// replica key, and `sign` gives `sig`. The real signer is the Rust implementation's
+// `SignedOtOp`.
+pub interface Signer:
+  fn key(self) -> str
+  fn sign(self, bytes: str) -> str
+
+// An accepted (author, id): the digest of the message that carried it, and
+// the revision of that message's last op.
+struct AcceptedId:
+  digest: str
+  revision: int
+
+// The key under which the server records an id: the pair (author, id),
+// as two JSON strings, which cannot run together.
+fn idKey(author: str, id: str) -> str:
+  jsonText(author) + jsonText(id)
+
+// A transform step's cost in the budget (docs/ot.md, The server, item
+// 3.11.1): the product of the weights of the incoming op and the logged op
+// `s`, each against the other.
+pub fn stepCost(op: Op, s: Op) -> int:
+  opWeight(op, s).mul(opWeight(s, op), saturate)
+
+// How many of an op's components are text inserts, formats and moves: what
+// can split a component of the other op in a step.
+struct Splitters:
+  inserts: int
+  formats: int
+  moves: int
+
+fn splittersOf(op: Op) -> Splitters:
+  let inserts = 0
+  let formats = 0
+  let moves = 0
+  for c in op:
+    if c is TextInsert: now inserts = inserts.add(1, saturate)
+    if c is Format: now formats = formats.add(1, saturate)
+    if c is Move: now moves = moves.add(1, saturate)
+  Splitters(inserts: inserts, formats: formats, moves: moves)
+
+fn atMost(n: int, cap: int) -> int:
+  if n < cap: n else: cap
+
+// An op's weight in the transform budget, in a step against `other`
+// (docs/ot.md, The server, item 3.11.1.1). A component weighs its size
+// times its pieces. Its size: the indexes of its paths for a block insert,
+// delete or move, since a transform rewrites every path past them, else
+// one; plus one for each full 1,024 bytes of its canonical JSON, which a
+// step may copy. Its pieces: one, plus the most a split in this step can
+// add. A text delete gains one for each text insert of `other`; a format
+// one for each text insert of `other` and, for each format of `other`, one
+// plus the text inserts of `op`; each at most its count less one. A block
+// delete gains, for each move of `other`, one plus the moves of `op`; a
+// move one for each move of `other`. The op weighs the sum, at least one,
+// so that an op of no components still counts.
+pub fn opWeight(op: Op, other: Op) -> int:
+  mine = splittersOf(op)
+  theirs = splittersOf(other)
+  let weight = 0
+  for c in op:
+    paths = if c:
+      | is InsertBlock: c.slot.length()
+      | is DeleteBlock: c.path.length()
+      | is Move: c.from.length().add(c.to.length(), saturate)
+      | else: 1
+    gain = if c:
+      | is DeleteBlock: theirs.moves.mul(mine.moves.add(1, saturate), saturate)
+      | is Move: theirs.moves
+      | is TextDelete: atMost(theirs.inserts, c.count.sub(1, saturate))
+      | is Format:
+        holes = theirs.formats.mul(mine.inserts.add(1, saturate), saturate)
+        atMost(theirs.inserts.add(holes, saturate), c.count.sub(1, saturate))
+      | else: 0
+    base = if paths > 0: paths else: 1
+    size = base.add(componentBytes(c) / 1024, saturate)
+    now weight = weight.add(size.mul(gain.add(1, saturate), saturate), saturate)
+  if weight > 0: weight else: 1
+
+// A server for `doc` at `initial`, whose first key is `server_key`: the
+// genesis head binds it. `signer` signs each head, once, when its revision
+// is made, and each rotation. The initial tree must be within the tree caps
+// (docs/ot.md, Limits, item 3), or no server opens.
+pub fn newServer(
+  doc: str
+  server_key: str
+  initial: Tree
+  signer: ServerSigner
+) -> Server | OtError:
+  checkTree(initial)!
+  serverOf(doc, server_key, initial, signer, transformBudget(), applyBudget())
+
+// The server keeps the initial tree with its `Stats` computed again, so
+// that no apply trusts `Stats` a caller set.
+fn serverOf(
+  doc: str
+  server_key: str
+  initial: Tree
+  signer: ServerSigner
+  budget: int
+  apply_budget: int
+) -> Server:
+  genesis = genesisHead(doc, server_key, initial)
+  mut ids = Map<str, bool>()
+  for id in blockIds(initial.body):
+    now ids[id] = true
+  Server(
+    doc: doc
+    signer: signer
+    budget: budget
+    apply_budget: apply_budget
+    block_ids: ids
+    states: [resealed(initial)]
+    states_from: 0
+    heads: [genesis]
+    head_keys: [server_key]
+    head_sigs: [signer.sign(server_key, headBytes(doc, 0, genesis, server_key))]
+    signatures: 1
+    log: []
+    floor: 0
+    keys: newKeyRecord(server_key)
+    rotations: []
+    accepted: Map<str, AcceptedId>()
+    refused_ids: Map<str, str>()
+    refused: Map<str, Reply>()
+  )
+
+// Signs nothing: the replay of `verifyLog` compares hashes, not signatures.
+struct ReplaySigner impl ServerSigner:
+  fn sign(self, server_key: str, bytes: str) -> str:
+    ""
+
+// A server that signs nothing and applies no budget: what
+// `verifyLog` replays on. The bodies were accepted, and the replay must
+// reach the same log whatever the server's policy was (docs/ot.md,
+// Verifying a log, item 2.5).
+fn replayServer(doc: str, server_key: str, initial: Tree) -> Server | OtError:
+  checkTree(initial)!
+  serverOf(doc, server_key, initial, ReplaySigner() as ServerSigner, -1, -1)
+
+// One note's server: the head and signed head of every revision from 0,
+// the tree of every revision from the floor up, the log, the floor (the
+// oldest base it transforms from), and its key record with the rotations
+// that built it. The tree at each revision from the floor is kept, so that
+// a batch is checked against its own base before any transform
+// (docs/ot.md, The server, item 3.10); unchanged blocks are shared between
+// revisions. `states` holds the trees from revision `states_from`: a base
+// below the floor is refused before its tree is read, and the log alone
+// serves a catch-up, so the trees below the floor are let go when the floor
+// moves up (item 6). It knows ids by (author, id): each accepted pair keeps
+// its message's digest and last revision; each refused pair keeps its
+// message's digest, and each refused message keeps only its digest and
+// reply. `block_ids` holds every block id the tree has ever held, from the
+// genesis on, so that no block takes one again; `budget` is the transform
+// budget of one message in steps, and `apply_budget` its apply budget in
+// charged units (`blockCharge`), each -1 for none.
+pub struct Server:
+  doc: str
+  signer: ServerSigner
+  mut budget: int
+  mut apply_budget: int
+  mut block_ids: Map<str, bool>
+  mut states: List<Tree>
+  mut states_from: int
+  mut heads: List<str>
+  mut head_keys: List<str>
+  mut head_sigs: List<str>
+  mut log: List<Entry>
+  mut floor: int
+  mut keys: KeyRecord
+  mut rotations: List<Rotation>
+  mut accepted: Map<str, AcceptedId>
+  mut refused_ids: Map<str, str>
+  mut refused: Map<str, Reply>
+  mut signatures: int
+
+  // The head revision.
+  fn revision(self) -> int:
+    self.log.length()
+
+  // The head of the head revision.
+  fn head(self) -> str:
+    self.heads.get(self.heads.length().sub(1, saturate)) ?: ""
+
+  // The tree at the head revision.
+  fn tree(self) -> Tree:
+    self.states.get(self.states.length().sub(1, saturate)) ?: treeOf([])
+
+  // The tree at `revision`, or null above the head or below the trees the
+  // server keeps, which start at the floor.
+  fn treeAt(self, revision: int) -> Tree | null:
+    if revision < self.states_from: return null
+    self.states.get(revision.sub(self.states_from, saturate))
+
+  // The head of `revision`, or null above the head.
+  fn headAt(self, revision: int) -> str | null:
+    self.heads.get(revision)
+
+  // The signed head of `revision`, as it was signed when it was made.
+  fn signed(self, revision: int) -> SignedHead:
+    SignedHead(
+      head: self.heads.get(revision) ?: ""
+      server_key: self.head_keys.get(revision) ?: ""
+      sig: self.head_sigs.get(revision) ?: ""
+    )
+
+  // The log entries after `revision`, in order: a catch-up.
+  fn since(self, revision: int) -> List<Entry>:
+    mut out: List<Entry> = []
+    let at = if revision > 0: revision else: 0
+    while at < self.log.length():
+      entry = self.log.get(at) ?: return out
+      now out.push(entry)
+      now at = at.add(1, saturate)
+    out
+
+  // Moves the floor, and lets go of the trees below it; the head's tree is
+  // always kept.
+  fn setFloor(mut self, floor: int):
+    now self.floor = floor
+    keep_from = if floor < self.revision(): floor else: self.revision()
+    if keep_from <= self.states_from: return
+    mut kept: List<Tree> = []
+    let at = keep_from.sub(self.states_from, saturate)
+    while at < self.states.length():
+      tree = self.states.get(at) ?: treeOf([])
+      now kept.push(tree)
+      now at = at.add(1, saturate)
+    now self.states = kept
+    now self.states_from = keep_from
+
+  // Sets the transform budget, in component pairs; -1 for none.
+  fn setBudget(mut self, budget: int):
+    now self.budget = budget
+
+  // Sets the apply budget, in charged units; -1 for none.
+  fn setApplyBudget(mut self, budget: int):
+    now self.apply_budget = budget
+
+  fn currentKey(self) -> str:
+    current = self.keys.current()
+    if current is KeyRange: return current.key
+    ""
+
+  // Rotates to `new_key`, which covers the next revision on, signed by the
+  // outgoing key; the server then sends it to every client. Every rule runs
+  // before anything is signed or saved (docs/ot.md, Server keys, item 2):
+  // one key signs at most one rotation; the rotation is for this note,
+  // moves forward, binds a key the record does not hold, and never reaches
+  // back over a signed head, since every head up to the head revision is
+  // signed. A refused rotation is neither signed nor saved. An accepted one
+  // is saved, in `rotations` and the key record, before it is returned to
+  // be sent. `signatures` counts every signature the server makes.
+  fn rotate(mut self, new_key: str) -> Rotation | KeyError:
+    outgoing = self.currentKey()
+    for earlier in self.rotations:
+      if earlier.server_key == outgoing:
+        return KeyError(
+          kind: "wrong-server-key"
+          message: "the key " + clip(outgoing) + " signed a rotation before"
+        )
+    unsigned = Rotation(
+      doc: self.doc
+      revision: self.revision().add(1, saturate)
+      new_key: new_key
+      server_key: outgoing
+      sig: ""
+    )
+    self.keys.rotationRules(self.doc, unsigned, self.revision())!
+    sig = self.signer.sign(outgoing, rotationBytes(unsigned))
+    now self.signatures = self.signatures.add(1, saturate)
+    rotation = Rotation(
+      doc: unsigned.doc
+      revision: unsigned.revision
+      new_key: new_key
+      server_key: outgoing
+      sig: sig
+    )
+    mut keys = self.keys
+    now self.keys = newKeyRecord("")
+    bound = now keys.bind(new_key, rotation.revision)
+    now self.keys = keys
+    if bound is KeyError: return bound
+    mut rotations = self.rotations
+    now self.rotations = []
+    now rotations.push(rotation)
+    now self.rotations = rotations
+    rotation
+
+  fn known(self, key: str) -> bool:
+    self.accepted.has(key) or self.refused_ids.has(key)
+
+  // A refusal that records nothing. Its ids are clipped and escaped: for
+  // `bad-id` or `bad-author` they are not names, and may be long or hold
+  // control bytes. A valid name is its own clipped text.
+  fn bare(self, message: Message, kind: str) -> Reply:
+    mut ids: List<str> = []
+    for id in message.ids():
+      now ids.push(clip(id))
+    Refused(ids: ids, kind: kind, revision: self.revision(), head: self.signed(self.revision()))
+
+  // Refuses a message whose signatures verified, and uses up each of its
+  // (author, id) pairs that is new. The server keeps the message's digest
+  // and reply, not the message. A `head-mismatch` refusal names the base
+  // and its signed head, not the current head.
+  fn refuse(mut self, message: Message, kind: str) -> Reply:
+    revision = if kind == "head-mismatch": message.base else: self.revision()
+    reply = Refused(ids: message.ids(), kind: kind, revision: revision, head: self.signed(revision))
+    digest = message.digest()
+    mut refused_ids = self.refused_ids
+    now self.refused_ids = Map<str, str>()
+    for b in message.ops:
+      key = idKey(message.author, b.id)
+      if not (self.accepted.has(key) or refused_ids.has(key)): now refused_ids[key] = digest
+    now self.refused_ids = refused_ids
+    if not self.refused.has(digest):
+      mut refused = self.refused
+      now self.refused = Map<str, Reply>()
+      now refused[digest] = reply
+      now self.refused = refused
+    reply
+    // Handles one message (docs/ot.md, "The server", item 3). The batch is
+
+  // checked whole before any of it is logged, so it is logged all or not
+  // at all. `verifier` checks each op's signature under the author's key,
+  // and `validator` applies the host's rule to each op at the head.
+  fn receive(mut self, message: Message, verifier: Verifier, validator: Validator) -> Reply:
+    count = message.ops.length()
+    if count == 0: return self.bare(message, "empty-batch")
+    if count > maxBatchOps(): return self.bare(message, "batch-too-large")
+    // What the wire reader checks, checked again for a message built in
+    // memory: each is refused, and nothing recorded.
+    if message.base < 0:
+      return self.bare(message, "bad-component")
+    if not isName(message.author): return self.bare(message, "bad-author")
+    if not isName(message.doc): return self.bare(message, "bad-doc")
+    for b in message.ops:
+      if not isName(b.id): return self.bare(message, "bad-id")
+      if b.time < 0 or b.time > maxCount(): return self.bare(message, "bad-component")
+      checked = checkOp(b.op)
+      if checked is OtError: return self.bare(message, checked.kind)
+      // `bodyJson` writes `prov` as it is, so it must be the JCS text that
+      // the wire reader gives: an object within its limits, in JCS, and
+      // nothing past it.
+      // A `prov` longer than its cap cannot be its JCS text, so it is
+      // refused before it is parsed, whatever its size.
+      prov = b.prov
+      if prov is str:
+        if prov.length() > maxProvBytes(): return self.bare(message, "bad-prov")
+        canonical = provText(prov)
+        if canonical is OtError: return self.bare(message, canonical.kind)
+        if canonical != prov: return self.bare(message, "bad-prov")
+    // The wire reader's body cap (docs/ot.md, The wire reader, item 2.4.2),
+    // which counts the `prov`: over it is `unreadable`, as on the wire. Each
+    // op and `prov` passed its checks above, so `bodyBytes` gives the bytes
+    // that the reader counts. The cap also bounds a shared author proof of
+    // the entry (Signing, item 6.8.2).
+    bodies = message.bodies()
+    for body in bodies:
+      if bodyBytes(body).length() > maxBodyBytes(): return self.bare(message, "unreadable")
+    // Nothing is recorded for a message until every op's signature
+    // verifies under the key bound to its author.
+    let signed = 0
+    for body in bodies:
+      b = message.ops.get(signed) ?: return self.bare(message, "bad-signature")
+      now signed = signed.add(1, saturate)
+      if not verifier.verify(message.author, b.replica_key, bodyBytes(body), b.sig):
+        return self.bare(message, "bad-signature")
+    let any_known = false
+    for b in message.ops:
+      if self.known(idKey(message.author, b.id)): now any_known = true
+    if any_known:
+      digest = message.digest()
+      first = message.ops.get(0) ?: return self.bare(message, "empty-batch")
+      first_key = idKey(message.author, first.id)
+      accepted = self.accepted.get(first_key)
+      if accepted is AcceptedId:
+        if accepted.digest == digest:
+          return Duplicate(
+            ids: message.ids()
+            revision: accepted.revision
+            head: self.signed(accepted.revision)
+          )
+      if (self.refused_ids.get(first_key) ?: "") == digest:
+        stored = self.refused.get(digest)
+        if stored is Refused: return stored
+      return now self.refuse(message, "op-id-reused")
+    mut seen = Map<str, bool>()
+    for b in message.ops:
+      if seen.has(b.id): return now self.refuse(message, "op-id-reused")
+      now seen[b.id] = true
+    if message.doc != self.doc: return now self.refuse(message, "wrong-document")
+    if message.base > self.revision(): return now self.refuse(message, "unknown-revision")
+    // A base below the trees the server keeps is below a floor it had.
+    if message.base < self.floor or message.base < self.states_from:
+      return now self.refuse(message, "revision-expired")
+    if message.base_head != (self.heads.get(message.base) ?: ""):
+      return now self.refuse(message, "head-mismatch")
+    // Each op applies to the client's own tree: the first to the tree at
+    // `base`, each later one after the ones before it, before any
+    // transform (docs/ot.md, The server, item 3.10). No two blocks may
+    // share an id; the ids are counted once, when an op first inserts a
+    // block, and kept up to date across the batch. Each component applied,
+    // here and at the head, adds its charge to the message's apply total
+    // (item 3.11.3).
+    let own = self.treeAt(message.base) ?: treeOf([])
+    mut base_ids = liveIds()
+    mut charge = Charge(total: 0, budget: self.apply_budget)
+    for b in message.ops:
+      next = applyCharged(own, b.op, mut base_ids, mut charge)
+      if next is OtError: return now self.refuse(message, next.kind)
+      now own = next
+    // The ops logged since `base`. Each batch op is transformed past all
+    // of them; they are then transformed past it, for the next batch op.
+    // A transformed op must apply to the head, and its canonical JSON is at
+    // most `maxOpBytes()` (items 3.11 and 3.12).
+    mut concurrent: List<Op> = []
+    for entry in self.since(message.base):
+      now concurrent.push(entry.op)
+    let head_tree = self.tree()
+    mut transformed: List<Op> = []
+    mut trees: List<Tree> = []
+    let steps = 0
+    // At the head, a block id the tree ever held is never taken again, so
+    // that an anchor to an id never points at other content (item 3.12).
+    mut head_ids = heldIds(self.block_ids)
+    for b in message.ops:
+      let op = b.op
+      let k = 0
+      while k < concurrent.length():
+        s = concurrent[k]
+        // The transform budget: the steps this message has cost so far,
+        // counted before each step (item 3.11.1).
+        now steps = steps.add(stepCost(op, s), saturate)
+        if self.budget >= 0 and steps > self.budget:
+          return now self.refuse(message, "revision-expired")
+        past = transform(s, op, Left())
+        now op = transform(op, s, Right())
+        now concurrent[k] = past
+        // The op cap holds at every step, so a transform stops early (item
+        // 3.11.2). The size is summed from the sizes each component keeps.
+        if opBytes(op) > maxOpBytes():
+          return now self.refuse(message, "op-too-large")
+        now k = k.add(1, saturate)
+      next = applyCharged(head_tree, op, mut head_ids, mut charge)
+      if next is OtError: return now self.refuse(message, next.kind)
+      // The host's rule, after the op applies at the head (item 3.12.1). A
+      // kind not of the form `<namespace>:<rule>` is a host bug: the batch
+      // is refused with `host-rule`, and the host's string is never sent.
+      ruled = validator.validate(head_tree, next, op, message.author)
+      if ruled is str:
+        kind = if isHostKind(ruled): ruled else: "host-rule"
+        return now self.refuse(message, kind)
+      now head_tree = next
+      now transformed.push(op)
+      now trees.push(next)
+    // Accepted: one entry per op, with consecutive revisions, each head
+    // signed with the current key.
+    server_key = self.currentKey()
+    mut states = self.states
+    now self.states = []
+    mut heads = self.heads
+    now self.heads = []
+    mut head_keys = self.head_keys
+    now self.head_keys = []
+    mut head_sigs = self.head_sigs
+    now self.head_sigs = []
+    mut log = self.log
+    now self.log = []
+    let index = 0
+    for body in message.bodies():
+      op = transformed.get(index) ?: []
+      b = message.ops.get(index)
+      replica_key = if b is BatchOp: b.replica_key else: ""
+      sig = if b is BatchOp: b.sig else: ""
+      now index = index.add(1, saturate)
+      revision = log.length().add(1, saturate)
+      prev = heads.get(heads.length().sub(1, saturate)) ?: ""
+      hash = entryHash(body, op, prev, revision)
+      head_sig = self.signer.sign(server_key, headBytes(self.doc, revision, hash, server_key))
+      now self.signatures = self.signatures.add(1, saturate)
+      now states.push(trees.get(index.sub(1, saturate)) ?: treeOf([]))
+      now heads.push(hash)
+      now head_keys.push(server_key)
+      now head_sigs.push(head_sig)
+      now log.push(
+        Entry(
+          body: body
+          op: op
+          prev: prev
+          revision: revision
+          hash: hash
+          replica_key: replica_key
+          sig: sig
+          server_key: server_key
+          head_sig: head_sig
+        )
+      )
+    revision = log.length()
+    now self.states = states
+    now self.heads = heads
+    now self.head_keys = head_keys
+    now self.head_sigs = head_sigs
+    now self.log = log
+    mut block_ids = self.block_ids
+    now self.block_ids = Map<str, bool>()
+    for id in head_ids.fresh.keys():
+      now block_ids[id] = true
+    now self.block_ids = block_ids
+    digest = message.digest()
+    mut accepted = self.accepted
+    now self.accepted = Map<str, AcceptedId>()
+    for b in message.ops:
+      now accepted[idKey(message.author, b.id)] = AcceptedId(digest: digest, revision: revision)
+    now self.accepted = accepted
+    Ack(ids: message.ids(), revision: revision, head: self.signed(revision))
+
+  // The reply to a message the wire reader refuses: its error kind, no ids,
+  // the server's head, and nothing recorded.
+  fn unreadable(self, kind: str) -> Reply:
+    Refused(ids: [], kind: kind, revision: self.revision(), head: self.signed(self.revision()))
+
+  // Handles one message as it arrives on the wire: the reader first
+  // (wire.lsc), then `receive`.
+  fn receiveText(mut self, text: str, verifier: Verifier, validator: Validator) -> Reply:
+    read = readMessage(text)
+    if read is OtError: return self.unreadable(read.kind)
+    now self.receive(read, verifier, validator)

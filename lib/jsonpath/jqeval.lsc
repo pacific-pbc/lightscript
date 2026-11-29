@@ -1,0 +1,1592 @@
+// The jq evaluator: values, paths and assignment. jq.lsc has the node
+// kinds.
+
+import json
+import regex
+
+// The state of one run: the program, the document its nodes refer to, the
+// globals, the remaining inputs (for `input` and `inputs`), the step
+// budget of the generators, and the value an `error(v)` threw.
+struct JqCtx:
+  j: Jq
+  doc: json.Doc
+  globals: Map<str, Value>
+  inputs: List<Value>
+  cursor: int
+  steps: int
+  max_steps: int
+  // The calls of defined functions now running, at most jqMaxCalls, and
+  // the evaluations now running inside one another, at most jqMaxNest:
+  // the host recursion of a run.
+  calls: int
+  nest: int
+  has_now: bool
+  clock: float64
+  regexes: Map<str, regex.Regex>
+  thrown: Value
+  thrown_message: str
+  has_thrown: bool
+  // The parse error of the input after the last value: `input` and
+  // `inputs` fail with it the first time they reach it, as in jq, then
+  // clear it and set `input_error_hit`, so it is reported once.
+  input_error: str
+  input_error_hit: bool
+  // What jqRun says when `input` or `inputs` took the parse error and it
+  // was not at the input's end, so text is left that jq may read on past
+  // and jqRun does not; "" when the error is at the end.
+  input_unread: str
+
+fn jqContext(j: Jq, doc: json.Doc, options: JqOptions, inputs: List<Value>) -> JqCtx:
+  JqCtx(
+    j: j
+    doc: doc
+    globals: options.globals
+    inputs: inputs
+    cursor: 0
+    steps: options.max_steps
+    max_steps: options.max_steps
+    calls: 0
+    nest: 0
+    has_now: options.has_now
+    clock: options.clock
+    regexes: Map<str, regex.Regex>()
+    thrown: vNull()
+    thrown_message: ""
+    has_thrown: false
+    input_error: ""
+    input_error_hit: false
+    input_unread: ""
+  )
+
+// A path into a value, and the value at its end.
+struct JqPath:
+  keys: List<Value>
+  value: Value
+
+fn jqNode(j: Jq, i: int) -> QNode:
+  j.nodes.get(i) ?: QNode(kind: -1, at: 0, a: 0, b: 0, num: 0.0, str: "", kids: [])
+
+// false and null are false; every other value is true.
+fn jqTruthy(doc: json.Doc, v: Value) -> bool:
+  tag = vTag(doc, v)
+  if tag == 0: return false
+  if tag == 1: return vBoolOf(doc, v)
+  true
+
+fn jqFail(at: int, message: str) -> QueryError:
+  QueryError(at: at, message: message)
+
+// One step of a generator (`range`, `recurse`, `..`, `until`, `while`,
+// `repeat`, `limit`). A run that spends its budget ends with an error.
+fn jqStep(mut ctx: JqCtx, at: int) -> null | QueryError:
+  if ctx.steps <= 0: return jqFail(at, "the step budget of " + ctx.max_steps.text() + " ran out")
+  now ctx.steps = ctx.steps.sub(1, saturate)
+  null
+
+// A built value nests at most 512 deep above the document's own nesting.
+fn jqDepth(v: Value, at: int) -> Value | QueryError:
+  if v.depth > qMaxDepth(): return jqFail(at, "a value nests deeper than 512")
+  v
+
+// The environment of an expression: the values of the local variables by
+// slot, and the closures of the functions and filter parameters in scope
+// by slot, as the parser numbered them (jq.lsc, JqParser.scope and
+// fscope).
+struct JqEnv:
+  vars: List<Value>
+  funcs: List<JqClosure>
+
+// A defined function (func >= 0) with the environment of its `def`, or a
+// filter argument (func = -1): expression `node` in the caller's environment.
+struct JqClosure:
+  func: int
+  node: int
+  env: JqEnv
+
+fn jqEmptyEnv() -> JqEnv:
+  JqEnv(vars: [], funcs: [])
+
+fn jqPushVar(env: JqEnv, v: Value) -> JqEnv:
+  mut vars = env.vars
+  now vars.push(v)
+  JqEnv(vars: vars, funcs: env.funcs)
+
+fn jqPushFunc(env: JqEnv, c: JqClosure) -> JqEnv:
+  mut funcs = env.funcs
+  now funcs.push(c)
+  JqEnv(vars: env.vars, funcs: funcs)
+
+// Calls to defined functions nest at most this deep.
+fn jqMaxCalls() -> int:
+  1024
+
+// Evaluations nest at most this deep, which bounds the host stack a run
+// takes (docs/l3-jsonpath.md, "Limits and errors").
+fn jqMaxNest() -> int:
+  2048
+
+fn jqFuncOf(j: Jq, id: int) -> JqFunc:
+  j.funcs.get(id) ?: JqFunc(name: "", at: 0, params: [], body: -1)
+
+// The environment a call of a defined function starts its body in: the
+// closures of its `def`, the function itself (so it can recurse), and a
+// closure per argument in the caller's environment. Each call takes one
+// step of the budget and one level of the call depth; the caller gives
+// the level back with jqReturn.
+fn jqEnter(mut ctx: JqCtx, env: JqEnv, node: QNode) -> (JqEnv, JqFunc) | QueryError:
+  closure = env.funcs.get(node.a) ?: return jqFail(node.at, "unknown function `" + node.str + "`")
+  jqStep(mut ctx, node.at)!
+  if ctx.calls >= jqMaxCalls():
+    return jqFail(node.at, "function calls nest deeper than " + jqMaxCalls().text())
+  now ctx.calls = ctx.calls.add(1, saturate)
+  let callee = jqPushFunc(closure.env, closure)
+  for arg in node.kids:
+    now callee = jqPushFunc(callee, JqClosure(func: -1, node: arg, env: env))
+  return (callee, jqFuncOf(ctx.j, closure.func))
+
+fn jqReturn(mut ctx: JqCtx):
+  now ctx.calls = ctx.calls.sub(1, saturate)
+
+// A call of a defined function. `$name` parameters bind each output of
+// their argument, the first parameter outermost, as `def f($a; $b)` is
+// `def f(a; b): a as $a | b as $b | ...` in jq.
+fn jqCallUser(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  (callee, f) = jqEnter(mut ctx, env, node)!
+  result = jqBindParams(mut ctx, env, callee, f, node, 0, input, mut out)
+  jqReturn(mut ctx)
+  result
+
+fn jqBindParams(
+  mut ctx: JqCtx
+  caller: JqEnv
+  callee: JqEnv
+  f: JqFunc
+  node: QNode
+  i: int
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  let k = i
+  while k < f.params.length() and not (f.params.get(k) ?: false):
+    now k = k.add(1, saturate)
+  if k >= f.params.length(): return jqEval(mut ctx, callee, f.body, input, mut out)
+  mut values: List<Value> = []
+  result = jqEval(mut ctx, caller, node.kids.get(k) ?: -1, input, mut values)
+  for v in values:
+    jqNestAt(mut ctx, node.at)!
+    bound = jqBindParams(
+      mut ctx
+      caller
+      jqPushVar(callee, v)
+      f
+      node
+      k.add(1, saturate)
+      input
+      mut out
+    )
+    jqUnnest(mut ctx)
+    bound!
+  result
+
+// The paths of a call of a defined function, as jqCallUser.
+fn jqCallUserPaths(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  cur: JqPath
+  mut out: List<JqPath>
+) -> null | QueryError:
+  (callee, f) = jqEnter(mut ctx, env, node)!
+  result = jqBindParamPaths(mut ctx, env, callee, f, node, 0, cur, mut out)
+  jqReturn(mut ctx)
+  result
+
+fn jqBindParamPaths(
+  mut ctx: JqCtx
+  caller: JqEnv
+  callee: JqEnv
+  f: JqFunc
+  node: QNode
+  i: int
+  cur: JqPath
+  mut out: List<JqPath>
+) -> null | QueryError:
+  let k = i
+  while k < f.params.length() and not (f.params.get(k) ?: false):
+    now k = k.add(1, saturate)
+  if k >= f.params.length(): return jqPaths(mut ctx, callee, f.body, cur, mut out)
+  mut values: List<Value> = []
+  result = jqEval(mut ctx, caller, node.kids.get(k) ?: -1, cur.value, mut values)
+  for v in values:
+    jqNestAt(mut ctx, node.at)!
+    bound = jqBindParamPaths(
+      mut ctx
+      caller
+      jqPushVar(callee, v)
+      f
+      node
+      k.add(1, saturate)
+      cur
+      mut out
+    )
+    jqUnnest(mut ctx)
+    bound!
+  result
+
+// Every output of expression `e` on `input`.
+fn jqAll(mut ctx: JqCtx, env: JqEnv, e: int, input: Value) -> List<Value> | QueryError:
+  mut out: List<Value> = []
+  result = jqEval(mut ctx, env, e, input, mut out)
+  if result is QueryError: return result
+  out
+
+// The byte offset of code point `index` of `s`, or its length.
+fn jqCodePointOffset(s: str, index: int) -> int:
+  bytes = s.bytes()
+  let count = 0
+  let i = 0
+  while i < bytes.length():
+    b = qByte(bytes, i)
+    if b < 128 or b >= 192:
+      if count == index: return i
+      now count = count.add(1, saturate)
+    now i = i.add(1, saturate)
+  bytes.length()
+
+// The bounds of `.[from:to]` on a length `n`, as jq takes them: null for
+// the end, negative from the end, a fractional start floored and end
+// rounded up, clamped to 0..n.
+fn jqSliceBounds(doc: json.Doc, from: Value, to: Value, n: int, at: int) -> (int, int) | QueryError:
+  let start = 0
+  let end = n
+  ft = vTag(doc, from)
+  tt = vTag(doc, to)
+  if (ft != 0 and ft != 2) or (tt != 0 and tt != 2):
+    return jqFail(at, "Start and end indices of an array slice must be numbers")
+  if ft == 2:
+    now start = vNumberOf(doc, from).to(int, floor, saturate)
+    if start < 0: now start = start.add(n, saturate)
+  if tt == 2:
+    now end = vNumberOf(doc, to).ceil().to(int, floor, saturate)
+    if end < 0: now end = end.add(n, saturate)
+  if start < 0: now start = 0
+  if start > n: now start = n
+  if end > n: now end = n
+  if end < start: now end = start
+  return (start, end)
+
+// `.[from:to]` on a list or a string; null on null.
+fn jqSlice(doc: json.Doc, target: Value, from: Value, to: Value, at: int) -> Value | QueryError:
+  tag = vTag(doc, target)
+  if tag == 0: return vNull()
+  if tag == 4:
+    items = vItems(doc, target)
+    (start, end) = jqSliceBounds(doc, from, to, items.length(), at)!
+    return vList(items.slice(start, end) ?: [])
+  if tag == 3:
+    s = vStringOf(doc, target)
+    (start, end) = jqSliceBounds(doc, from, to, vCodePoints(s), at)!
+    return vString(s.slice(jqCodePointOffset(s, start), jqCodePointOffset(s, end)) ?: "")
+  jqFail(at, "Cannot index " + vJqType(doc, target) + " with object")
+
+fn jqSliceKey(doc: json.Doc, key: Value) -> bool:
+  if vTag(doc, key) != 5: return false
+  vGet(doc, key, "start") != null or vGet(doc, key, "end") != null
+
+// `.[key]` on `target`, as jq gives it: null for a missing member or an
+// index out of range, and null when the target is null.
+fn jqIndex(doc: json.Doc, target: Value, key: Value, at: int) -> Value | QueryError:
+  tt = vTag(doc, target)
+  kt = vTag(doc, key)
+  if tt == 0 and (kt == 2 or kt == 3 or kt == 5): return vNull()
+  if tt == 5 and kt == 3: return vGet(doc, target, vStringOf(doc, key)) ?: vNull()
+  if tt == 4 and kt == 2:
+    items = vItems(doc, target)
+    x = vNumberOf(doc, key)
+    if x != x: return vNull()
+    let index = x.to(int, floor, saturate)
+    if index < 0: now index = index.add(items.length(), saturate)
+    return items.get(index) ?: vNull()
+  if (tt == 4 or tt == 3) and kt == 5 and jqSliceKey(doc, key):
+    return jqSlice(
+      doc
+      target,
+      vGet(doc, key, "start") ?: vNull(),
+      vGet(doc, key, "end") ?: vNull()
+      at
+    )
+  if tt == 4 and kt == 4: return jqIndices(doc, target, key)
+  if kt == 3:
+    return jqFail(
+      at,
+      "Cannot index " + vJqType(doc, target) + " with string " + vQuote(vStringOf(doc, key))
+    )
+  jqFail(at, "Cannot index " + vJqType(doc, target) + " with " + vJqType(doc, key))
+
+// `.[]`: the elements of a list, or the member values of an object.
+fn jqIterate(doc: json.Doc, v: Value, at: int) -> List<Value> | QueryError:
+  tag = vTag(doc, v)
+  if tag == 4 or tag == 5: return vItems(doc, v)
+  jqFail(at, "Cannot iterate over " + vDescribe(doc, v))
+
+// The keys of a list (its indices) or an object (its keys, in order).
+fn jqKeysOf(doc: json.Doc, v: Value) -> List<Value>:
+  mut out: List<Value> = []
+  if vTag(doc, v) == 5:
+    for key in vKeys(doc, v):
+      now out.push(vString(key))
+    return out
+  let i = 0
+  n = vCount(doc, v)
+  while i < n:
+    now out.push(vNumber(i.to(float64, nearest)))
+    now i = i.add(1, saturate)
+  out
+
+// The text a value adds to a string: a string's own text, otherwise its
+// JSON, as jq's `tostring`.
+fn jqToString(doc: json.Doc, v: Value) -> str:
+  if vTag(doc, v) == 3: return vStringOf(doc, v)
+  vText(doc, v, vCompact())
+
+// `l op r` for op 0 `+`, 1 `-`, 2 `*`, 3 `/`, 4 `%`, with jq's rules for
+// each pair of types.
+fn jqArith(doc: json.Doc, op: int, l: Value, r: Value, at: int) -> Value | QueryError:
+  lt = vTag(doc, l)
+  rt = vTag(doc, r)
+  if op == 0:
+    if lt == 0: return r
+    if rt == 0: return l
+    if lt == 2 and rt == 2: return vNumber(vNumberOf(doc, l) + vNumberOf(doc, r))
+    if lt == 3 and rt == 3: return vString(vStringOf(doc, l) + vStringOf(doc, r))
+    if lt == 4 and rt == 4: return vList(vItems(doc, l).concat(vItems(doc, r)))
+    if lt == 5 and rt == 5:
+      mut fields = vFields(doc, l)
+      right = vFields(doc, r)
+      for key in right:
+        now fields[key] = right.get(key) ?: vNull()
+      return vObject(fields)
+    return jqFail(at, vDescribe(doc, l) + " and " + vDescribe(doc, r) + " cannot be added")
+  if op == 1:
+    if lt == 2 and rt == 2: return vNumber(vNumberOf(doc, l) - vNumberOf(doc, r))
+    if lt == 4 and rt == 4:
+      removed = vItems(doc, r)
+      mut kept: List<Value> = []
+      for item in vItems(doc, l):
+        let found = false
+        for other in removed:
+          if vEqual(doc, item, other):
+            now found = true
+            break
+        if not found: now kept.push(item)
+      return vList(kept)
+    return jqFail(at, vDescribe(doc, l) + " and " + vDescribe(doc, r) + " cannot be subtracted")
+  if op == 2:
+    if lt == 2 and rt == 2: return vNumber(vNumberOf(doc, l) * vNumberOf(doc, r))
+    if (lt == 3 and rt == 2) or (lt == 2 and rt == 3):
+      s = if lt == 3: vStringOf(doc, l) else: vStringOf(doc, r)
+      n = if lt == 3: vNumberOf(doc, r) else: vNumberOf(doc, l)
+      if n < 0.0 or n != n: return vNull()
+      count = n.to(int, floor, saturate)
+      if count.mul(s.length(), saturate) > 100000000:
+        return jqFail(at, "a repeated string longer than 100,000,000 bytes")
+      let text = ""
+      let i = 0
+      while i < count:
+        now text = text + s
+        now i = i.add(1, saturate)
+      return vString(text)
+    if lt == 5 and rt == 5: return jqDepth(jqDeepMerge(doc, l, r), at)
+    return jqFail(at, vDescribe(doc, l) + " and " + vDescribe(doc, r) + " cannot be multiplied")
+  if op == 3:
+    if lt == 2 and rt == 2:
+      d = vNumberOf(doc, r)
+      if d == 0.0:
+        return jqFail(
+          at,
+          (
+            vDescribe(doc, l)
+            + " and "
+            + vDescribe(doc, r)
+            + " cannot be divided because the divisor is zero"
+          )
+        )
+      return vNumber(vNumberOf(doc, l) / d)
+    if lt == 3 and rt == 3: return jqSplitString(doc, l, r, at)
+    return jqFail(at, vDescribe(doc, l) + " and " + vDescribe(doc, r) + " cannot be divided")
+  if lt == 2 and rt == 2:
+    a = vNumberOf(doc, l).to(int, truncate, saturate)
+    b = vNumberOf(doc, r).to(int, truncate, saturate)
+    if b == 0:
+      return jqFail(
+        at,
+        (
+          vDescribe(doc, l)
+          + " and "
+          + vDescribe(doc, r)
+          + " cannot be divided because the divisor is zero"
+        )
+      )
+    bb = if b < 0: 0.sub(b, saturate) else: b
+    m = (if a < 0: 0.sub(a, saturate) else: a) % bb
+    return vNumber((if a < 0: 0.sub(m, saturate) else: m).to(float64, nearest))
+  jqFail(at, vDescribe(doc, l) + " and " + vDescribe(doc, r) + " cannot be divided")
+
+// Objects merged recursively, as jq's `*`.
+fn jqDeepMerge(doc: json.Doc, l: Value, r: Value) -> Value:
+  mut fields = vFields(doc, l)
+  right = vFields(doc, r)
+  for key in right:
+    rv = right.get(key) ?: continue
+    lv = fields.get(key)
+    if lv is Value and vTag(doc, lv) == 5 and vTag(doc, rv) == 5:
+      now fields[key] = jqDeepMerge(doc, lv, rv)
+    else:
+      now fields[key] = rv
+  vObject(fields)
+
+// `a / b` on strings: `a` split at each `b`.
+fn jqSplitString(doc: json.Doc, l: Value, r: Value, at: int) -> Value | QueryError:
+  s = vStringOf(doc, l)
+  sep = vStringOf(doc, r)
+  mut out: List<Value> = []
+  if s == "": return vList(out)
+  if sep == "":
+    for c in s.chars():
+      now out.push(vString(c))
+    return vList(out)
+  for part in s.split(sep):
+    now out.push(vString(part))
+  vList(out)
+
+// One level of evaluation: the host recursion of jqEval, jqPaths and
+// jqBindParams is at most jqMaxNest() deep.
+fn jqNest(mut ctx: JqCtx, e: int) -> null | QueryError:
+  if ctx.nest >= jqMaxNest():
+    return jqFail(
+      jqNode(ctx.j, e).at,
+      "evaluation nests deeper than " + jqMaxNest().text() + " levels"
+    )
+  now ctx.nest = ctx.nest.add(1, saturate)
+  null
+
+fn jqNestAt(mut ctx: JqCtx, at: int) -> null | QueryError:
+  if ctx.nest >= jqMaxNest():
+    return jqFail(at, "evaluation nests deeper than " + jqMaxNest().text() + " levels")
+  now ctx.nest = ctx.nest.add(1, saturate)
+  null
+
+fn jqUnnest(mut ctx: JqCtx):
+  now ctx.nest = ctx.nest.sub(1, saturate)
+
+fn jqEval(
+  mut ctx: JqCtx
+  env: JqEnv
+  e: int
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  jqNest(mut ctx, e)!
+  result = jqEvalNode(mut ctx, env, e, input, mut out)
+  jqUnnest(mut ctx)
+  result
+
+fn jqEvalNode(
+  mut ctx: JqCtx
+  env: JqEnv
+  e: int
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  node = jqNode(ctx.j, e)
+  kind = node.kind
+  if kind == 0:
+    now out.push(input)
+    return null
+  if kind == 1: return jqEvalField(mut ctx, env, node, input, mut out)
+  if kind == 2: return jqEvalIndex(mut ctx, env, node, input, mut out)
+  if kind == 3: return jqEvalIterate(mut ctx, env, node, input, mut out)
+  if kind == 4: return jqEvalTry(mut ctx, env, node, input, mut out)
+  if kind == 5: return jqEvalPipe(mut ctx, env, node, input, mut out)
+  if kind == 6: return jqEvalComma(mut ctx, env, node, input, mut out)
+  if kind == 7: return jqEvalAlternative(mut ctx, env, node, input, mut out)
+  if kind == 8 or kind == 9: return jqEvalAndOr(mut ctx, env, node, input, mut out)
+  if kind == 10 or kind == 24: return jqEvalCompare(mut ctx, env, node, input, mut out)
+  if kind == 11: return jqEvalLiteral(mut ctx, env, node, input, mut out)
+  if kind == 12: return jqEvalBuiltin(mut ctx, env, node, input, mut out)
+  if kind == 13: return jqEvalArray(mut ctx, env, node, input, mut out)
+  if kind == 14: return jqEvalSlice(mut ctx, env, node, input, mut out)
+  if kind == 15: return jqEvalVariable(mut ctx, env, node, input, mut out)
+  if kind == 16: return jqEvalBind(mut ctx, env, node, input, mut out)
+  if kind == 17: return jqEvalIf(mut ctx, env, node, input, mut out)
+  if kind == 18 or kind == 19: return jqFold(mut ctx, env, node, input, mut out)
+  if kind == 20: return jqEvalTryCatch(mut ctx, env, node, input, mut out)
+  if kind == 21: return jqObject(mut ctx, env, node, input, mut out)
+  if kind == 22: return jqInterpolate(mut ctx, env, node, input, mut out)
+  if kind == 23: return jqEvalFormat(mut ctx, env, node, input, mut out)
+  if kind == 25: return jqEvalNegate(mut ctx, env, node, input, mut out)
+  if kind == 26: return jqAssign(mut ctx, env, node, input, mut out)
+  if kind == 27: return jqRecurse(mut ctx, env, -1, -1, input, node.at, mut out)
+  if kind == 28: return jqEvalDefine(mut ctx, env, node, input, mut out)
+  if kind == 29: return jqCallUser(mut ctx, env, node, input, mut out)
+  if kind == 30: return jqEvalParam(mut ctx, env, node, input, mut out)
+  jqFail(node.at, "unknown jq node")
+
+// jqEvalNode's arm for `.name` and `.name?` (node kind 1).
+fn jqEvalField(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  doc = ctx.doc
+  mut targets: List<Value> = []
+  result = jqEval(mut ctx, env, first, input, mut targets)
+  for target in targets:
+    got = jqIndex(doc, target, vString(node.str), node.at)
+    if got is QueryError:
+      if node.b == 1: continue
+      return got
+    now out.push(got)
+  return result
+
+// jqEvalNode's arm for `e[k]` (node kind 2).
+fn jqEvalIndex(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  doc = ctx.doc
+  mut targets: List<Value> = []
+  target_result = jqEval(mut ctx, env, first, input, mut targets)
+  mut keys: List<Value> = []
+  key_result = jqEval(mut ctx, env, second, input, mut keys)
+  for key in keys:
+    for target in targets:
+      got = jqIndex(doc, target, key, node.at)
+      if got is QueryError:
+        if node.b == 1: continue
+        return got
+      now out.push(got)
+  target_result!
+  return key_result
+
+// jqEvalNode's arm for `e[]` (node kind 3).
+fn jqEvalIterate(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  doc = ctx.doc
+  mut targets: List<Value> = []
+  result = jqEval(mut ctx, env, first, input, mut targets)
+  for target in targets:
+    items = jqIterate(doc, target, node.at)
+    if items is QueryError:
+      if node.b == 1: continue
+      return items
+    for item in items:
+      now out.push(item)
+  return result
+
+// jqEvalNode's arm for `e?` (node kind 4).
+fn jqEvalTry(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  _ = jqEval(mut ctx, env, first, input, mut out)
+  now ctx.has_thrown = false
+  return null
+
+// jqEvalNode's arm for `a | b` (node kind 5).
+fn jqEvalPipe(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  mut lefts: List<Value> = []
+  result = jqEval(mut ctx, env, first, input, mut lefts)
+  for left in lefts:
+    jqEval(mut ctx, env, second, left, mut out)!
+  return result
+
+// jqEvalNode's arm for `a, b` (node kind 6).
+fn jqEvalComma(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  jqEval(mut ctx, env, first, input, mut out)!
+  return jqEval(mut ctx, env, second, input, mut out)
+
+// jqEvalNode's arm for `a // b` (node kind 7).
+fn jqEvalAlternative(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  doc = ctx.doc
+  // Errors on the left are not suppressed: jq 1.7.1 reports them after
+  // the true outputs before them.
+  mut lefts: List<Value> = []
+  left_result = jqEval(mut ctx, env, first, input, mut lefts)
+  let any = false
+  for left in lefts:
+    if jqTruthy(doc, left):
+      now out.push(left)
+      now any = true
+  left_result!
+  if any: return null
+  return jqEval(mut ctx, env, second, input, mut out)
+
+// jqEvalNode's arm for `and` and `or` (node kinds 8 and 9).
+fn jqEvalAndOr(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  kind = node.kind
+  doc = ctx.doc
+  mut lefts: List<Value> = []
+  result = jqEval(mut ctx, env, first, input, mut lefts)
+  for left in lefts:
+    truth = jqTruthy(doc, left)
+    if kind == 8 and truth:
+      now out.push(vBool(true))
+      continue
+    if kind == 9 and not truth:
+      now out.push(vBool(false))
+      continue
+    mut rights: List<Value> = []
+    right_result = jqEval(mut ctx, env, second, input, mut rights)
+    for right in rights:
+      now out.push(vBool(jqTruthy(doc, right)))
+    right_result!
+  return result
+
+// jqEvalNode's arm for comparisons and arithmetic (node kinds 10 and 24).
+fn jqEvalCompare(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  kind = node.kind
+  doc = ctx.doc
+  mut rights: List<Value> = []
+  right_result = jqEval(mut ctx, env, second, input, mut rights)
+  mut lefts: List<Value> = []
+  left_result = jqEval(mut ctx, env, first, input, mut lefts)
+  for right in rights:
+    for left in lefts:
+      if kind == 24:
+        now out.push(jqArith(doc, node.a, left, right, node.at)!)
+        continue
+      c = vCompare(doc, left, right)
+      op = node.a
+      holds = if:
+        | op == 0: vEqual(doc, left, right)
+        | op == 1: not vEqual(doc, left, right)
+        | op == 2: c < 0
+        | op == 3: (c <= 0)
+        | op == 4: c > 0
+        | else: (c >= 0)
+      now out.push(vBool(holds))
+  right_result!
+  return left_result
+
+// jqEvalNode's arm for a literal (node kind 11).
+fn jqEvalLiteral(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  now out.push(
+    if node.a:
+      | == 0: vNull()
+      | == 1: vBool(node.b == 1)
+      | == 2: vLiteralNumber(node.num, node.str)
+      | else: vString(node.str)
+  )
+  return null
+
+// jqEvalNode's arm for a builtin call (node kind 12).
+fn jqEvalBuiltin(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  if node.kids.length() == 0: return jqCall(mut ctx, env, node, input, mut out)
+  // A builtin with arguments evaluates them under jqCall's frame, about
+  // twice jqEval's, so it counts two levels.
+  jqNestAt(mut ctx, node.at)!
+  called = jqCall(mut ctx, env, node, input, mut out)
+  jqUnnest(mut ctx)
+  return called
+
+// jqEvalNode's arm for `[e]` (node kind 13).
+fn jqEvalArray(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  mut items: List<Value> = []
+  if first >= 0: jqEval(mut ctx, env, first, input, mut items)!
+  now out.push(jqDepth(vList(items), node.at)!)
+  return null
+
+// jqEvalNode's arm for `e[a:b]` (node kind 14).
+fn jqEvalSlice(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  doc = ctx.doc
+  third = node.kids.get(2) ?: -1
+  targets = jqAll(mut ctx, env, first, input)!
+  froms = jqAll(mut ctx, env, second, input)!
+  tos = jqAll(mut ctx, env, third, input)!
+  for to in tos:
+    for from in froms:
+      for target in targets:
+        got = jqSlice(doc, target, from, to, node.at)
+        if got is QueryError:
+          if node.b == 1: continue
+          return got
+        now out.push(got)
+  return null
+
+// jqEvalNode's arm for `$name` (node kind 15).
+fn jqEvalVariable(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  if node.b == 1:
+    value = (
+      ctx.globals.get(node.str)
+      ?: return jqFail(node.at, "$" + node.str + " is not defined")
+    )
+    now out.push(value)
+    return null
+  now out.push(env.vars.get(node.a) ?: vNull())
+  return null
+
+// jqEvalNode's arm for `e as $x | body` (node kind 16).
+fn jqEvalBind(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  mut terms: List<Value> = []
+  result = jqEval(mut ctx, env, first, input, mut terms)
+  for term in terms:
+    jqEval(mut ctx, jqPushVar(env, term), second, input, mut out)!
+  return result
+
+// jqEvalNode's arm for `if` (node kind 17).
+fn jqEvalIf(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  doc = ctx.doc
+  third = node.kids.get(2) ?: -1
+  mut conds: List<Value> = []
+  result = jqEval(mut ctx, env, first, input, mut conds)
+  for cond in conds:
+    branch = if jqTruthy(doc, cond): second else: third
+    jqEval(mut ctx, env, branch, input, mut out)!
+  return result
+
+// jqEvalNode's arm for `try a catch b` (node kind 20).
+fn jqEvalTryCatch(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  mut body: List<Value> = []
+  result = jqEval(mut ctx, env, first, input, mut body)
+  for v in body:
+    now out.push(v)
+  if result is QueryError:
+    if node.b != 1:
+      now ctx.has_thrown = false
+      return null
+    caught = if ctx.has_thrown and ctx.thrown_message == result.message:
+      ctx.thrown
+    else:
+      vString(result.message)
+    now ctx.has_thrown = false
+    return jqEval(mut ctx, env, second, caught, mut out)
+  return null
+
+// jqEvalNode's arm for `@format` (node kind 23).
+fn jqEvalFormat(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  doc = ctx.doc
+  now out.push(jqApplyFormat(doc, node.a, input, node.at)!)
+  return null
+
+// jqEvalNode's arm for `-e` (node kind 25).
+fn jqEvalNegate(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  doc = ctx.doc
+  for v in jqAll(mut ctx, env, first, input)!:
+    if vTag(doc, v) != 2: return jqFail(node.at, vDescribe(doc, v) + " cannot be negated")
+    now out.push(vNumber(0.0 - vNumberOf(doc, v)))
+  return null
+
+// jqEvalNode's arm for `def` (node kind 28).
+fn jqEvalDefine(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  closure = JqClosure(func: node.a, node: -1, env: env)
+  return jqEval(mut ctx, jqPushFunc(env, closure), first, input, mut out)
+
+// jqEvalNode's arm for a filter parameter's call (node kind 30).
+fn jqEvalParam(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  param = env.funcs.get(node.a) ?: return jqFail(node.at, "unknown function `" + node.str + "`")
+  return jqEval(mut ctx, param.env, param.node, input, mut out)
+
+// `reduce` and `foreach`.
+fn jqFold(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  source = node.kids.get(0) ?: -1
+  init = node.kids.get(1) ?: -1
+  update = node.kids.get(2) ?: -1
+  extract = node.kids.get(3) ?: -1
+  items = jqAll(mut ctx, env, source, input)!
+  for start in jqAll(mut ctx, env, init, input)!:
+    let acc = start
+    for item in items:
+      inner = jqPushVar(env, item)
+      updates = jqAll(mut ctx, inner, update, acc)!
+      if node.kind == 18:
+        now acc = updates.get(updates.length().sub(1, saturate)) ?: vNull()
+        continue
+      for u in updates:
+        jqEval(mut ctx, inner, extract, u, mut out)!
+        now acc = u
+    if node.kind == 18: now out.push(acc)
+  null
+
+// `{k: v, ...}`: every combination of the keys' and values' outputs, the
+// first member outermost, as jq orders them.
+fn jqObject(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  doc = ctx.doc
+  let mut partials: List<Map<str, Value>> = [Map<str, Value>()]
+  let i = 0
+  while i.add(1, saturate) < node.kids.length():
+    key_node = node.kids.get(i) ?: -1
+    value_node = node.kids.get(i.add(1, saturate)) ?: -1
+    keys = jqAll(mut ctx, env, key_node, input)!
+    values = jqAll(mut ctx, env, value_node, input)!
+    mut next: List<Map<str, Value>> = []
+    for partial in partials:
+      for key in keys:
+        if vTag(doc, key) != 3: return jqFail(node.at, "Object keys must be strings")
+        for value in values:
+          mut fields = partial
+          now fields[vStringOf(doc, key)] = value
+          now next.push(fields)
+    now partials = next
+    now i = i.add(2, saturate)
+  for fields in partials:
+    now out.push(jqDepth(vObject(fields), node.at)!)
+  null
+
+// `"a\(e)b"`: each expression's outputs, the last part outermost; a
+// format applies to the interpolated values only.
+fn jqInterpolate(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  doc = ctx.doc
+  let mut partials: List<str> = [""]
+  let i = 0
+  for kid in node.kids:
+    if i % 2 == 0:
+      text = (jqNode(ctx.j, kid)).str
+      mut next: List<str> = []
+      for p in partials:
+        now next.push(p + text)
+      now partials = next
+    else:
+      values = jqAll(mut ctx, env, kid, input)!
+      mut next: List<str> = []
+      for v in values:
+        piece = if node.a == 0:
+          jqToString(doc, v)
+        else:
+          vStringOf(doc, jqApplyFormat(doc, node.a, v, node.at)!)
+        for p in partials:
+          now next.push(p + piece)
+      now partials = next
+    now i = i.add(1, saturate)
+  for p in partials:
+    now out.push(vString(p))
+  null
+
+// `..`, `recurse`, `recurse(f)` and `recurse(f; cond)`: a pre-order walk
+// with an explicit stack, each value one step of the budget. `f` < 0 is
+// `.[]?`; `cond` < 0 is no condition.
+fn jqRecurse(
+  mut ctx: JqCtx
+  env: JqEnv
+  f: int
+  cond: int
+  input: Value
+  at: int
+  mut out: List<Value>
+) -> null | QueryError:
+  doc = ctx.doc
+  mut stack: List<Value> = [input]
+  while stack.length() > 0:
+    v = stack.get(stack.length().sub(1, saturate)) ?: break
+    now stack.pop()
+    jqStep(mut ctx, at)!
+    now out.push(v)
+    let children: List<Value> = []
+    if f < 0:
+      tag = vTag(doc, v)
+      if tag == 4 or tag == 5: now children = vItems(doc, v)
+    else:
+      now children = jqAll(mut ctx, env, f, v)!
+    if cond >= 0:
+      mut kept: List<Value> = []
+      for child in children:
+        for test in jqAll(mut ctx, env, cond, child)!:
+          if jqTruthy(doc, test): now kept.push(child)
+      now children = kept
+    let i = children.length()
+    while i > 0:
+      now i = i.sub(1, saturate)
+      now stack.push(children.get(i) ?: vNull())
+  null
+
+// ---- paths
+
+fn jqPathPush(p: JqPath, key: Value, value: Value) -> JqPath:
+  mut keys = p.keys
+  now keys.push(key)
+  JqPath(keys: keys, value: value)
+
+// The paths expression `e` selects from `cur`, as jq's `path(e)`.
+fn jqPaths(
+  mut ctx: JqCtx
+  env: JqEnv
+  e: int
+  cur: JqPath
+  mut out: List<JqPath>
+) -> null | QueryError:
+  jqNest(mut ctx, e)!
+  result = jqPathsNode(mut ctx, env, e, cur, mut out)
+  jqUnnest(mut ctx)
+  result
+
+fn jqPathsNode(
+  mut ctx: JqCtx
+  env: JqEnv
+  e: int
+  cur: JqPath
+  mut out: List<JqPath>
+) -> null | QueryError:
+  node = jqNode(ctx.j, e)
+  kind = node.kind
+  if kind == 0: return jqPathsIdentity(mut ctx, env, e, node, cur, mut out)
+  if kind == 1 or kind == 2 or kind == 3 or kind == 14:
+    return jqPathsIndex(mut ctx, env, e, node, cur, mut out)
+  if kind == 4: return jqPathsTry(mut ctx, env, e, node, cur, mut out)
+  if kind == 5: return jqPathsPipe(mut ctx, env, e, node, cur, mut out)
+  if kind == 6: return jqPathsComma(mut ctx, env, e, node, cur, mut out)
+  if kind == 7: return jqPathsAlternative(mut ctx, env, e, node, cur, mut out)
+  if kind == 16: return jqPathsBind(mut ctx, env, e, node, cur, mut out)
+  if kind == 17: return jqPathsIf(mut ctx, env, e, node, cur, mut out)
+  if kind == 20: return jqPathsTryCatch(mut ctx, env, e, node, cur, mut out)
+  if kind == 27: return jqRecursePaths(mut ctx, env, -1, cur, node.at, mut out)
+  if kind == 28: return jqPathsDefine(mut ctx, env, e, node, cur, mut out)
+  if kind == 29: return jqCallUserPaths(mut ctx, env, node, cur, mut out)
+  if kind == 30: return jqPathsParam(mut ctx, env, e, node, cur, mut out)
+  if kind == 12: return jqPathsBuiltin(mut ctx, env, e, node, cur, mut out)
+  jqPathsInvalid(mut ctx, env, e, cur)
+
+// jqPathsNode's arm for `.` (node kind 0).
+fn jqPathsIdentity(
+  mut ctx: JqCtx
+  env: JqEnv
+  e: int
+  node: QNode
+  cur: JqPath
+  mut out: List<JqPath>
+) -> null | QueryError:
+  now out.push(cur)
+  return null
+
+// jqPathsNode's arm for `.name`, `e[k]`, `e[]` and `e[a:b]` (node kinds 1, 2, 3 and 14).
+fn jqPathsIndex(
+  mut ctx: JqCtx
+  env: JqEnv
+  e: int
+  node: QNode
+  cur: JqPath
+  mut out: List<JqPath>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  kind = node.kind
+  doc = ctx.doc
+  mut targets: List<JqPath> = []
+  target_result = jqPaths(mut ctx, env, first, cur, mut targets)
+  if kind == 1:
+    for t in targets:
+      key = vString(node.str)
+      got = jqIndex(doc, t.value, key, node.at)
+      if got is QueryError:
+        if node.b == 1: continue
+        return got
+      now out.push(jqPathPush(t, key, got))
+    return target_result
+  if kind == 3:
+    for t in targets:
+      tag = vTag(doc, t.value)
+      if tag == 0: continue
+      if tag != 4 and tag != 5:
+        if node.b == 1: continue
+        return jqFail(node.at, "Cannot iterate over " + vDescribe(doc, t.value))
+      for key in jqKeysOf(doc, t.value):
+        now out.push(jqPathPush(t, key, jqIndex(doc, t.value, key, node.at)!))
+    return target_result
+  if kind == 2:
+    keys = jqAll(mut ctx, env, second, cur.value)!
+    for key in keys:
+      for t in targets:
+        got = jqIndex(doc, t.value, key, node.at)
+        if got is QueryError:
+          if node.b == 1: continue
+          return got
+        now out.push(jqPathPush(t, key, got))
+    return target_result
+  third = node.kids.get(2) ?: -1
+  froms = jqAll(mut ctx, env, second, cur.value)!
+  tos = jqAll(mut ctx, env, third, cur.value)!
+  for to in tos:
+    for from in froms:
+      for t in targets:
+        mut fields = Map<str, Value>()
+        now fields["start"] = from
+        now fields["end"] = to
+        key = vObject(fields)
+        got = jqSlice(doc, t.value, from, to, node.at)
+        if got is QueryError:
+          if node.b == 1: continue
+          return got
+        now out.push(jqPathPush(t, key, got))
+  return target_result
+
+// jqPathsNode's arm for `e?` (node kind 4).
+fn jqPathsTry(
+  mut ctx: JqCtx
+  env: JqEnv
+  e: int
+  node: QNode
+  cur: JqPath
+  mut out: List<JqPath>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  _ = jqPaths(mut ctx, env, first, cur, mut out)
+  now ctx.has_thrown = false
+  return null
+
+// jqPathsNode's arm for `a | b` (node kind 5).
+fn jqPathsPipe(
+  mut ctx: JqCtx
+  env: JqEnv
+  e: int
+  node: QNode
+  cur: JqPath
+  mut out: List<JqPath>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  mut lefts: List<JqPath> = []
+  result = jqPaths(mut ctx, env, first, cur, mut lefts)
+  for left in lefts:
+    jqPaths(mut ctx, env, second, left, mut out)!
+  return result
+
+// jqPathsNode's arm for `a, b` (node kind 6).
+fn jqPathsComma(
+  mut ctx: JqCtx
+  env: JqEnv
+  e: int
+  node: QNode
+  cur: JqPath
+  mut out: List<JqPath>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  jqPaths(mut ctx, env, first, cur, mut out)!
+  return jqPaths(mut ctx, env, second, cur, mut out)
+
+// jqPathsNode's arm for `a // b` (node kind 7).
+fn jqPathsAlternative(
+  mut ctx: JqCtx
+  env: JqEnv
+  e: int
+  node: QNode
+  cur: JqPath
+  mut out: List<JqPath>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  doc = ctx.doc
+  mut lefts: List<JqPath> = []
+  left_result = jqPaths(mut ctx, env, first, cur, mut lefts)
+  let any = false
+  for left in lefts:
+    if jqTruthy(doc, left.value):
+      now out.push(left)
+      now any = true
+  left_result!
+  if any: return null
+  return jqPaths(mut ctx, env, second, cur, mut out)
+
+// jqPathsNode's arm for `e as $x | body` (node kind 16).
+fn jqPathsBind(
+  mut ctx: JqCtx
+  env: JqEnv
+  e: int
+  node: QNode
+  cur: JqPath
+  mut out: List<JqPath>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  for term in jqAll(mut ctx, env, first, cur.value)!:
+    jqPaths(mut ctx, jqPushVar(env, term), second, cur, mut out)!
+  return null
+
+// jqPathsNode's arm for `if` (node kind 17).
+fn jqPathsIf(
+  mut ctx: JqCtx
+  env: JqEnv
+  e: int
+  node: QNode
+  cur: JqPath
+  mut out: List<JqPath>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  doc = ctx.doc
+  third = node.kids.get(2) ?: -1
+  for cond in jqAll(mut ctx, env, first, cur.value)!:
+    jqPaths(mut ctx, env, if jqTruthy(doc, cond): second else: third, cur, mut out)!
+  return null
+
+// jqPathsNode's arm for `try a catch b` (node kind 20).
+fn jqPathsTryCatch(
+  mut ctx: JqCtx
+  env: JqEnv
+  e: int
+  node: QNode
+  cur: JqPath
+  mut out: List<JqPath>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  second = node.kids.get(1) ?: -1
+  mut body: List<JqPath> = []
+  result = jqPaths(mut ctx, env, first, cur, mut body)
+  for p in body:
+    now out.push(p)
+  now ctx.has_thrown = false
+  if result is QueryError and node.b == 1: return jqPaths(mut ctx, env, second, cur, mut out)
+  return null
+
+// jqPathsNode's arm for `def` (node kind 28).
+fn jqPathsDefine(
+  mut ctx: JqCtx
+  env: JqEnv
+  e: int
+  node: QNode
+  cur: JqPath
+  mut out: List<JqPath>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  closure = JqClosure(func: node.a, node: -1, env: env)
+  return jqPaths(mut ctx, jqPushFunc(env, closure), first, cur, mut out)
+
+// jqPathsNode's arm for a filter parameter's call (node kind 30).
+fn jqPathsParam(
+  mut ctx: JqCtx
+  env: JqEnv
+  e: int
+  node: QNode
+  cur: JqPath
+  mut out: List<JqPath>
+) -> null | QueryError:
+  param = env.funcs.get(node.a) ?: return jqFail(node.at, "unknown function `" + node.str + "`")
+  return jqPaths(mut ctx, param.env, param.node, cur, mut out)
+
+// jqPathsNode's arm for a builtin call (node kind 12).
+fn jqPathsBuiltin(
+  mut ctx: JqCtx
+  env: JqEnv
+  e: int
+  node: QNode
+  cur: JqPath
+  mut out: List<JqPath>
+) -> null | QueryError:
+  first = node.kids.get(0) ?: -1
+  doc = ctx.doc
+  name = node.str
+  if name == "empty": return null
+  if name == "select":
+    for test in jqAll(mut ctx, env, first, cur.value)!:
+      if jqTruthy(doc, test): now out.push(cur)
+    return null
+  if name == "first" and node.kids.length() == 0:
+    key = vNumber(0.0)
+    now out.push(jqPathPush(cur, key, jqIndex(doc, cur.value, key, node.at)!))
+    return null
+  if name == "last" and node.kids.length() == 0:
+    key = vNumber(-1.0)
+    now out.push(jqPathPush(cur, key, jqIndex(doc, cur.value, key, node.at)!))
+    return null
+  if name == "recurse" and node.kids.length() == 0:
+    return jqRecursePaths(mut ctx, env, -1, cur, node.at, mut out)
+  if name == "recurse" and node.kids.length() == 1:
+    return jqRecursePaths(mut ctx, env, first, cur, node.at, mut out)
+  if name == "getpath":
+    for p in jqAll(mut ctx, env, first, cur.value)!:
+      if vTag(doc, p) != 4: return jqFail(node.at, "Path must be specified as an array")
+      mut keys = cur.keys
+      for key in vItems(doc, p):
+        now keys.push(key)
+      value = jqGetPath(doc, cur.value, vItems(doc, p), node.at)
+      now out.push(JqPath(keys: keys, value: if value is Value: value else: vNull()))
+    return null
+  if name == "error" or name == "paths" or name == "if":
+    mut ignored: List<Value> = []
+    return jqEval(mut ctx, env, e, cur.value, mut ignored)
+  return jqPathsInvalid(mut ctx, env, e, cur)
+
+// The error for a node that is no path expression, once it has run: none
+// when it gives no output.
+fn jqPathsInvalid(mut ctx: JqCtx, env: JqEnv, e: int, cur: JqPath) -> null | QueryError:
+  node = jqNode(ctx.j, e)
+  doc = ctx.doc
+  mut results: List<Value> = []
+  jqEval(mut ctx, env, e, cur.value, mut results)!
+  if results.length() == 0: return null
+  shown = results.get(0) ?: vNull()
+  jqFail(node.at, "Invalid path expression with result " + vText(doc, shown, vCompact()))
+
+// The paths of a pre-order walk: `..` (f < 0) or `recurse(f)`.
+fn jqRecursePaths(
+  mut ctx: JqCtx
+  env: JqEnv
+  f: int
+  cur: JqPath
+  at: int
+  mut out: List<JqPath>
+) -> null | QueryError:
+  doc = ctx.doc
+  mut stack: List<JqPath> = [cur]
+  while stack.length() > 0:
+    p = stack.get(stack.length().sub(1, saturate)) ?: break
+    now stack.pop()
+    jqStep(mut ctx, at)!
+    now out.push(p)
+    mut children: List<JqPath> = []
+    if f < 0:
+      tag = vTag(doc, p.value)
+      if tag == 4 or tag == 5:
+        for key in jqKeysOf(doc, p.value):
+          now children.push(jqPathPush(p, key, jqIndex(doc, p.value, key, at)!))
+    else:
+      jqPaths(mut ctx, env, f, p, mut children)!
+    let i = children.length()
+    while i > 0:
+      now i = i.sub(1, saturate)
+      child = children.get(i) ?: break
+      now stack.push(child)
+  null
+
+// The value at `path` in `v`: null through null, jq's errors otherwise.
+fn jqGetPath(doc: json.Doc, v: Value, path: List<Value>, at: int) -> Value | QueryError:
+  let cur = v
+  for key in path:
+    if vTag(doc, cur) == 0: return vNull()
+    now cur = jqIndex(doc, cur, key, at)!
+  cur
+
+// `v` with the value at `path[i:]` set to `newv`, building objects and
+// lists through null as jq does. The path is at most 1024 keys long.
+fn jqSetPath(
+  doc: json.Doc
+  v: Value
+  path: List<Value>
+  i: int
+  newv: Value
+  at: int
+) -> Value | QueryError:
+  if i >= path.length(): return newv
+  if path.length() > 1024: return jqFail(at, "a path longer than 1024 keys")
+  key = path.get(i) ?: vNull()
+  kt = vTag(doc, key)
+  vt = vTag(doc, v)
+  if kt == 3:
+    if vt != 0 and vt != 5:
+      return jqFail(at, "Cannot index " + vJqType(doc, v) + " with " + vQuote(vStringOf(doc, key)))
+    mut fields = if vt == 5: vFields(doc, v) else: Map<str, Value>()
+    name = vStringOf(doc, key)
+    child = fields.get(name) ?: vNull()
+    now fields[name] = jqSetPath(doc, child, path, i.add(1, saturate), newv, at)!
+    return vObject(fields)
+  if kt == 2:
+    if vt != 0 and vt != 4: return jqFail(at, "Cannot index " + vJqType(doc, v) + " with number")
+    mut items = if vt == 4: vItems(doc, v) else: []
+    let index = vNumberOf(doc, key).to(int, floor, saturate)
+    if index < 0: now index = index.add(items.length(), saturate)
+    if index < 0: return jqFail(at, "Out of bounds negative array index")
+    if index > 100000000: return jqFail(at, "an array index above 100,000,000")
+    child = items.get(index) ?: vNull()
+    updated = jqSetPath(doc, child, path, i.add(1, saturate), newv, at)!
+    while items.length() <= index:
+      now items.push(vNull())
+    if index < items.length(): now items[index] = updated
+    return vList(items)
+  if kt == 5 and jqSliceKey(doc, key):
+    if vt != 0 and vt != 4:
+      return jqFail(at, "Cannot update field at object index of " + vJqType(doc, v))
+    items = if vt == 4: vItems(doc, v) else: []
+    (
+      start,
+      end,
+    ) = jqSliceBounds(
+      doc,
+      vGet(doc, key, "start") ?: vNull(),
+      vGet(doc, key, "end") ?: vNull()
+      items.length()
+      at
+    )!
+    child = vList(items.slice(start, end) ?: [])
+    updated = jqSetPath(doc, child, path, i.add(1, saturate), newv, at)!
+    if vTag(doc, updated) != 4:
+      return jqFail(at, "A slice of an array can only be assigned another array")
+    head = items.slice(0, start) ?: []
+    tail = items.slice(end, items.length()) ?: []
+    return vList(head.concat(vItems(doc, updated)).concat(tail))
+  jqFail(at, "Invalid path component " + vText(doc, key, vCompact()))
+
+// `v` without the value at `path[i:]`.
+fn jqDelPath(doc: json.Doc, v: Value, path: List<Value>, i: int, at: int) -> Value | QueryError:
+  if i >= path.length(): return vNull()
+  vt = vTag(doc, v)
+  if vt == 0: return v
+  key = path.get(i) ?: vNull()
+  kt = vTag(doc, key)
+  last = i.add(1, saturate) >= path.length()
+  if kt == 3:
+    if vt != 5: return jqFail(at, "Cannot delete field at object index of " + vJqType(doc, v))
+    mut fields = vFields(doc, v)
+    name = vStringOf(doc, key)
+    if last:
+      now fields.remove(name)
+      return vObject(fields)
+    child = fields.get(name) ?: return v
+    now fields[name] = jqDelPath(doc, child, path, i.add(1, saturate), at)!
+    return vObject(fields)
+  if kt == 2:
+    if vt != 4: return jqFail(at, "Cannot delete field at index of " + vJqType(doc, v))
+    mut items = vItems(doc, v)
+    let index = vNumberOf(doc, key).to(int, floor, saturate)
+    if index < 0: now index = index.add(items.length(), saturate)
+    if index < 0 or index >= items.length():
+      if index < 0: return jqFail(at, "Out of bounds negative array index")
+      return v
+    if last:
+      if index < items.length(): now items.remove(index)
+      return vList(items)
+    child = items.get(index) ?: return v
+    updated = jqDelPath(doc, child, path, i.add(1, saturate), at)!
+    if index < items.length(): now items[index] = updated
+    return vList(items)
+  if kt == 5 and jqSliceKey(doc, key) and vt == 4:
+    items = vItems(doc, v)
+    (
+      start,
+      end,
+    ) = jqSliceBounds(
+      doc,
+      vGet(doc, key, "start") ?: vNull(),
+      vGet(doc, key, "end") ?: vNull()
+      items.length()
+      at
+    )!
+    if last:
+      head = items.slice(0, start) ?: []
+      tail = items.slice(end, items.length()) ?: []
+      return vList(head.concat(tail))
+    child = vList(items.slice(start, end) ?: [])
+    updated = jqDelPath(doc, child, path, i.add(1, saturate), at)!
+    return jqSetPath(doc, v, [key], 0, updated, at)
+  jqFail(at, "Invalid path component " + vText(doc, key, vCompact()))
+
+// `delpaths(paths)`: the longest and last paths first, so earlier
+// deletions do not move later ones.
+fn jqDelPaths(doc: json.Doc, v: Value, paths: List<Value>, at: int) -> Value | QueryError:
+  sorted = jqSort(doc, paths)
+  let cur = v
+  let i = sorted.length()
+  while i > 0:
+    now i = i.sub(1, saturate)
+    p = sorted.get(i) ?: break
+    if vTag(doc, p) != 4: return jqFail(at, "Path must be specified as an array")
+    now cur = jqDelPath(doc, cur, vItems(doc, p), 0, at)!
+  cur
+
+fn jqPathValue(p: JqPath) -> Value:
+  vList(p.keys)
+
+// `=`, `|=`, the arithmetic updates and `//=`, as jq 1.7.1 defines them.
+fn jqAssign(
+  mut ctx: JqCtx
+  env: JqEnv
+  node: QNode
+  input: Value
+  mut out: List<Value>
+) -> null | QueryError:
+  doc = ctx.doc
+  lhs = node.kids.get(0) ?: -1
+  rhs = node.kids.get(1) ?: -1
+  mut paths: List<JqPath> = []
+  jqPaths(mut ctx, env, lhs, JqPath(keys: [], value: input), mut paths)!
+  if node.a == 1:
+    let acc = input
+    mut deleted: List<Value> = []
+    for p in paths:
+      current = jqGetPath(doc, acc, p.keys, node.at)!
+      updates = jqAll(mut ctx, env, rhs, current)!
+      if updates.length() == 0:
+        now deleted.push(jqPathValue(p))
+        continue
+      now acc = jqDepth(
+        jqSetPath(doc, acc, p.keys, 0, updates.get(0) ?: vNull(), node.at)!
+        node.at
+      )!
+    now out.push(jqDelPaths(doc, acc, deleted, node.at)!)
+    return null
+  for value in jqAll(mut ctx, env, rhs, input)!:
+    let acc = input
+    for p in paths:
+      let newv = value
+      if node.a >= 2:
+        current = jqGetPath(doc, acc, p.keys, node.at)!
+        if node.a == 7:
+          now newv = (if jqTruthy(doc, current): current else: value)
+        else:
+          now newv = jqArith(doc, node.a.sub(2, saturate), current, value, node.at)!
+      now acc = jqDepth(jqSetPath(doc, acc, p.keys, 0, newv, node.at)!, node.at)!
+    now out.push(acc)
+  null

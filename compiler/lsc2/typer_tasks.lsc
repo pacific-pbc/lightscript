@@ -1,0 +1,946 @@
+// lsc2's checker: waits, tasks and channels.
+// The lsc2 split tool moved these items here from typer.lsc, whose head
+// lists the files; `Typer`'s methods became functions of `self: Typer`.
+
+// The call a `<=` waits for: the value itself, or the call inside a
+// capability list,
+// a `!` or a `now`.
+fn waitedCall(self: Typer, id: int) -> int:
+  n = self.nodeAt(id)
+  k = n.kind
+  if k == "call" or k == "invoke" or k == "method" or k == "optional-method-call": return id
+  if k == "capabilities" or k == "bubble" or k == "now": return self.waitedCall(self.kid(id, 0))
+  -1
+
+// `x <= call()`: a call that does
+// I/O, whose result `<=` waits for,
+// or a task, whose value `<=` takes.
+fn waitExpr(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | Diagnostic:
+  value = self.kid(id, 0)
+  now self.markWaitHandle(id, false)
+  now self.markWait()
+  if self.closure_depth > 0: return self.at(id, "a closure passed to `parallelMap` cannot wait")
+  call = self.waitedCall(value)
+  // The value is probed without a wait first: a task or a list of tasks
+  // is waited for as such.
+  probed = now self.probeExpr(mut env, value, -1)
+  if probed is Diagnostic and call < 0: return probed
+  if probed is Typing:
+    waited = taskWaitResult(mut env, probed.ty)
+    if result := waited:
+      checked_ok = now self.expr(mut env, value, -1)
+      checked_ok!
+      handled = now self.waitHandle(env, value)
+      handled!
+      now self.markWaitHandle(id, true)
+      return Typing(ty: result.ty, range: result.range)
+    if call < 0: return self.at(id, "nothing to wait for: `<=` needs a call")
+  previous = self.waiting
+  now self.waiting = call
+  result = now self.expr(mut env, value, expected)
+  now self.waiting = previous
+  t = result!
+  if not self.passesCapabilities(call) and not self.waiting_methods.has(call):
+    c = self.nodeAt(call)
+    name = if c.kind == "invoke": "closure" else: c.text
+    return self.nothingToWaitFor(call, name)
+  t
+
+// "nothing to wait for" at a call of `name`; at `P(...f(), x: 1)`, a
+// call of a spread's helper
+// (`spreadHelperCall`), the literal's.
+fn nothingToWaitFor(self: Typer, call: int, name: str) -> Diagnostic:
+  if isSpreadHelper(name):
+    shown = spreadStructName(self.program, name)
+    return withHelp(
+      self.at(
+        call
+        f'nothing to wait for: `${shown}(...)` is a struct literal, and `<=` waits for a call'
+      )
+      f'to spread a value that waits, bind it first: `v <= f(...)`, then `${shown}(...v, ...)`'
+    )
+  needless = self.at(call, f'nothing to wait for: `${name}` does not do I/O')
+  helped = withHelp(needless, self.noWaitHelp(call, name))
+  shape = self.noWaitShape(call)
+  if shape == "fixes": return withHelp(helped, fixMakesEdit())
+  if shape == "print-bound": return withHelp(helped, printBoundHelp())
+  helped
+
+// A name, a field path or a method call with no arguments on one, as
+// written, else null.
+fn shortSource(self: Typer, id: int) -> str | null:
+  n = self.nodeAt(id)
+  if n.kind == "name": return n.text
+  if n.kind == "field":
+    base = self.shortSource(self.kid(id, 0)) ?: return null
+    return base + "." + n.text
+  if n.kind == "method" and n.kids.length() == 1:
+    receiver = self.shortSource(self.kid(id, 0)) ?: return null
+    return receiver + "." + n.text + "()"
+  null
+
+// The help under `x <= f()` where `f` does no
+// I/O: `<=` only waits. `call` is the waited
+// call; `name` is its function or method.
+fn noWaitHelp(self: Typer, call: int, name: str) -> str:
+  c = self.nodeAt(call)
+  let shown = f'${name}(...)'
+  if c.kind == "call":
+    now shown = c.text + (if c.kids.length() == 0: "()" else: "(...)")
+  elif c.kind == "invoke":
+    callee = self.shortSource(self.kid(call, 0)) ?: "f"
+    now shown = callee + (if c.kids.length() <= 1: "()" else: "(...)")
+  elif c.kind == "method" or c.kind == "optional-method-call":
+    receiver = self.shortSource(self.kid(call, 0)) ?: "v"
+    now shown = receiver + "." + c.text + (if c.kids.length() <= 1: "()" else: "(...)")
+  // `await print(1)` gets the same refusal, so the help names that form
+  // too (a table of first errors: 38 such first errors on `print`).
+  // `print` gives no value, so `x = print(...)` is no fix: only the
+  // statement.
+  if c.kind == "call" and c.text == "print":
+    return f'`<=` and `await` wait for a call that does I/O, and `print` does none: write `${shown}` alone in place of `<= ${shown}` or `await ${shown}`'
+  f'`<=` and `await` wait for a call that does I/O, and `${name}` does none: write `x = ${shown}` in place of `x <= ${shown}`, or `${shown}` alone in place of `<= ${shown}` or `await ${shown}`'
+
+// `f[fs.read, net](...)`: the capabilities a call passes, each held
+// by the function.
+fn capabilitiesExpr(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | Diagnostic:
+  e = self.nodeAt(id)
+  call = self.kid(id, 0)
+  c = self.nodeAt(call)
+  caps = e.kids.slice(1, e.kids.length()) ?: []
+  mut names: List<str> = []
+  for cap in caps:
+    now names.push(self.nodeTextAt(cap))
+  validateCapabilities(names, c.line, c.col)!
+  mut sources: List<int> = []
+  for cap in caps:
+    n = self.nodeAt(cap)
+    narrowing = (self.program.names.get(cap) ?: []).get(0) ?: ""
+    if narrowing != "":
+      old = n.text + "." + narrowing
+      if renamedTo(old) != old:
+        // The parser keeps the narrowing's own position as "line:col".
+        at = ((self.program.more.get(cap) ?: []).get(0) ?: "").split(":")
+        line = (boundOfText(at.get(0) ?: "") ?: boundOf(n.line)).toInt() ?: n.line
+        col = (boundOfText(at.get(1) ?: "") ?: boundOf(n.col)).toInt() ?: n.col
+        mut warnings = self.warnings
+        now self.warnings = []
+        renamed = diagnostic(line, col, f'`${old}` is now `${renamedTo(old)}`')
+        now warnings.push(withHelp(renamed, renameHelp(old)))
+        now self.warnings = warnings
+    // `net.page()` is a page's, and a page's `net`
+    // has no other narrowing yet.
+    // `storage.under(name)` takes its name as the
+    // other narrowings take their text, below.
+    on_page = self.program.target == "dom"
+    if n.text == "net" and narrowing != "" and (narrowing == "page") != on_page:
+      at = ((self.program.more.get(cap) ?: []).get(0) ?: "").split(":")
+      line = (boundOfText(at.get(0) ?: "") ?: boundOf(n.line)).toInt() ?: n.line
+      col = (boundOfText(at.get(1) ?: "") ?: boundOf(n.col)).toInt() ?: n.col
+      if on_page:
+        return helped(
+          line
+          col
+          f'target `dom` has no `net.${narrowing}`: a page\'s `net` reaches its own origin only'
+          "pass `net` or `net.page()`, the page's own origin on the paths it declares"
+        )
+      return helped(
+        line
+        col
+        f'`net.page()` is a page\'s: target `${self.program.target}` has no page'
+        "`net.page()` narrows a page's `net` in a `.dom.lsc` file or a build with `--target dom`; elsewhere write `net.only(host, port)`"
+      )
+    // `env.with(...)` is native only: node's runtime has no
+    // `env` value to carry its entries (`requireCapabilities`).
+    if n.text == "env" and narrowing == "with" and jsTarget(self.program.target):
+      return helped(
+        n.line
+        n.col
+        "`env.with` is native only for now: node's runtime has no call for it"
+        "build for native Linux or macOS, or keep the call out of the code the node target builds"
+      )
+    // An optional capability is held
+    // where the flow checked it (`typerHeldList`), and `f[fs?](...)`
+    // forwards the caller's own, not yet checked.
+    held_list = self.typerHeldList()
+    let source = -1
+    if n.text.endsWith("?"):
+      now source = optionalSourceIn(held_list, optionalBase(n.text))
+      if source < 0:
+        base = optionalBase(n.text)
+        if capabilitySource(held_list, base) >= 0:
+          return withHelp(
+            self.at(cap, f'`${base}` is held here, so pass `${base}`')
+            f'`${n.text}` forwards an optional capability that `${self.function_name}` has not checked'
+          )
+        return self.notOptional(cap, base)
+    else:
+      now source = capabilitySource(held_list, n.text)
+    if source < 0:
+      unchecked = optionalSourceIn(held_list, n.text)
+      if unchecked >= 0:
+        item = self.capabilities.get(unchecked) ?: n.text
+        root = plainCapability(item)
+        return withHelp(
+          self.at(
+            cap
+            f'`${root}` is optional in `${self.function_name}`: check `if ${root} != null:` first'
+          )
+          f'or pass `${item}` to forward it as it is, present or not'
+        )
+      return self.at(cap, f'`${self.function_name}` does not hold `${n.text}`')
+    now sources.push(source)
+    let next = 0
+    if n.value == 1 or n.value == 3:
+      prefix = self.kid(cap, 0)
+      now next = 1
+      if n.text == "gpu":
+        // `gpu.budget(GpuBudget(maxBytes: b, maxMs: t))`: the
+        // struct's field ranges bound each value.
+        budget = now env.instantiate("GpuBudget", [])
+        fitted = now self.elementValue(mut env, prefix, env.plain(budget))
+        fitted!
+      elif n.text == "camera":
+        narrowed = now self.cameraNarrowing(mut env, narrowing, prefix)
+        narrowed!
+      elif n.text == "mem":
+        // `mem.split(n)`,
+        // a quota of n bytes on the callee's requests, n proven 0 or
+        // more, as `mem.request`'s is.
+        counted = now self.memCount(mut env, prefix, "mem.split")
+        counted!
+      elif n.text == "env":
+        entries = now self.envWithEntries(mut env, prefix)
+        entries!
+      elif n.text == "log":
+        // `log.into(out, err)`, each a
+        // `Channel<str>` that the callee's writes go to.
+        lines = now env.channel(env.plain(tyString()))
+        for kid in [prefix, self.kid(cap, 1)]:
+          t = (now self.expr(mut env, kid, lines))!
+          self.expect(env, kid, lines, t.ty)!
+        now next = 2
+      else:
+        t = (now self.expr(mut env, prefix, tyString()))!
+        self.expect(env, prefix, tyString(), t.ty)!
+    if n.value >= 2 and n.text != "log":
+      // L7.4: `net.only(host, Port(80))`.
+      port = self.kid(cap, next)
+      port_ty = now env.instantiate(portName(), [])
+      fitted = now self.elementValue(mut env, port, env.plain(port_ty))
+      fitted!
+  mut held = self.capability_sources
+  now self.capability_sources = Map<int, List<int>>()
+  now held[call] = sources
+  now self.capability_sources = held
+  // A `proc.only(path)` is listed as "proc.only",
+  // which stands for `proc` but none of its leaves (`covers`), so a
+  // `proc.read` need it cannot meet is a compile error, not a refusal when
+  // the program runs.
+  mut listed: List<str> = []
+  for cap in caps:
+    n = self.nodeAt(cap)
+    narrowing = (self.program.names.get(cap) ?: []).get(0) ?: ""
+    now listed.push(if n.text == "proc" and narrowing == "only": "proc.only" else: n.text)
+  mut explicit = self.explicit_capabilities
+  now self.explicit_capabilities = Map<int, List<str>>()
+  now explicit[call] = listed
+  now self.explicit_capabilities = explicit
+  mut flags: List<bool> = []
+  for _ in caps:
+    now flags.push(false)
+  mut pushed = self.passed_used
+  now self.passed_used = []
+  now pushed.push(PassedUse(call: call, callee: "", needed: flags))
+  now self.passed_used = pushed
+  result = now self.expr(mut env, call, expected)
+  mut popped = self.passed_used
+  now self.passed_used = []
+  finished = now popped.pop() ?: PassedUse(call: call, callee: "", needed: [])
+  now self.passed_used = popped
+  mut cleared = self.explicit_capabilities
+  now self.explicit_capabilities = Map<int, List<str>>()
+  now cleared.remove(call)
+  now self.explicit_capabilities = cleared
+  t = result!
+  if not self.passesCapabilities(call):
+    return self.at(call, "this call does not accept capabilities")
+  // A capability of the list that the callee needs uses the one the
+  // function holds; one it does not need is passed for nothing.
+  let i = 0
+  for cap in caps:
+    source = sources.get(i) ?: -1
+    if finished.needed.get(i) ?: false:
+      mut marks = self.held_used
+      now self.held_used = []
+      if source >= 0 and source < marks.length(): now marks[source] = true
+      now self.held_used = marks
+      now self.markDirect(source)
+    elif self.lint_capabilities:
+      n = self.nodeAt(cap)
+      mut unused = self.passed_unused
+      now self.passed_unused = Map<int, Diagnostic>()
+      now unused[cap] = passedWarning(finished.callee, n.text, n.line, n.col)
+      now self.passed_unused = unused
+    now i = i.add(1, saturate)
+  t
+
+// `task` needs the `task`
+// capability, said as such.
+fn requireTask(mut self: Typer, id: int, operation: str) -> null | Diagnostic:
+  held = now self.requireCapabilities(id, operation, ["task"])
+  failed = held ?: return null
+  // The message says it, not the help, which still names `task`.
+  lines = failed.message.split("\n  help: ")
+  let message = (lines.get(0) ?: "").replace("needs `task`", "needs the `task` capability")
+  for help in lines.slice(1, lines.length()) ?: []:
+    now message = message + "\n  help: " + help
+  diagnostic(failed.line, failed.col, message)
+
+// `task f(x)`: the call runs as a task, whose result a later `<=`
+// waits for.
+fn taskExpr(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | Diagnostic:
+  required = now self.requireTask(id, "task")
+  required!
+  // The task's permit (select.lsc).
+  permitTaskStarted(mut self, id)
+  // `task(stack: n) f(x)`: the first stack segment, in bytes, read in the
+  // parent before the call's arguments.
+  if self.nodeKidsAt(id).length() > 1:
+    stack = self.kid(id, 1)
+    sized = (now self.expr(mut env, stack, tyInt()))!
+    if sized.ty != tyInt() and sized.ty != tyNever():
+      return self.mismatch(env, stack, tyInt(), sized.ty)
+    at = self.nodeAt(stack)
+    bounded = self.fitsRange(
+      at.line
+      at.col
+      sized.range
+      rangeInts(4096, 1073741824)
+      "int in 4096..1073741824"
+      boundShape(env, sized.ty)
+    )
+    if bounded is Diagnostic:
+      return withHelp(
+        bounded
+        "`stack:` is the task's first stack segment in bytes, from 4096 (4 KiB) to 1073741824 (1 GiB); the stack still grows past it as frames need"
+      )
+  value = self.kid(id, 0)
+  // `task f(x)!` as a statement of a task block whose value is
+  // dropped (`statement_task`): the block's end waits for it, and once it
+  // ends with an error, asks the block's other tasks to stop and returns
+  // the error, as `!`. Where its handle is kept, as a branch's value
+  // bound to a name, the handle would claim the result without its
+  // errors: there it is refused as anywhere else.
+  statement = self.statement_task == id
+  now self.statement_task = -1
+  in_block = self.task_scopes.length() > 0 and self.closure_returns.length() == 0
+  bubbling = self.kindAt(value) == "bubble"
+  // The release after 2026-11: only `tasks.all:` stops its other
+  // tasks when one fails; in
+  // `tasks.settle:` every task ends.
+  settle = (self.task_groups.get(self.task_groups.length().sub(1, saturate)) ?: "") == "settle"
+  if statement and in_block and bubbling and settle:
+    n = self.nodeAt(value)
+    return helped(
+      n.line
+      n.col
+      "`task f(x)!` needs `tasks.all:`, which stops the block's other tasks once it fails; in `tasks.settle:` every task ends"
+      "write the block as `tasks.all:`, or let every task end: start it as `h = task f(x)`, then `r <= h` and `r!`"
+    )
+  bubbles = statement and in_block and bubbling
+  let operand = value
+  while true:
+    o = self.nodeAt(operand)
+    if o.kind == "bubble" and bubbles and operand == value:
+      now operand = self.kid(operand, 0)
+      continue
+    if o.kind == "bubble" and operand == value and in_block:
+      // In a task block, but its handle is kept.
+      return withHelp(
+        self.at(operand, "wait for the task before bubbling its error")
+        "a `tasks.all:` block's end returns the error of a `task f(x)!` only when the statement drops its handle; to keep the handle, write `h = task f(x)`, then `r <= h` and `r!`"
+      )
+    if o.kind == "bubble":
+      return withHelp(
+        self.at(operand, "wait for the task before bubbling its error")
+        "wait for it first, as in `r <= h` then `r!`, or start it as a statement of a `tasks.all:` block, `task f(x)!`, whose end returns its error"
+      )
+    if o.kind != "capabilities" and o.kind != "now": break
+    now operand = self.kid(operand, 0)
+  // A closure owns its child tasks and joins them before it returns.
+  now self.markWait()
+  if self.closure_locals.length() > 0 and self.closure_depth > 0:
+    return self.at(id, "a closure passed to `parallelMap` cannot wait")
+  call = self.waitedCall(value)
+  if call < 0: return self.at(value, "`task` needs a function call")
+  // `S(...f(), x: 1)` is a struct literal, as `S(x: 1)` is, though it
+  // calls a helper (`spreadHelperCall`).
+  c = self.nodeAt(call)
+  if c.kind == "call" and isSpreadHelper(c.text):
+    return self.at(value, "`task` needs a function call")
+  now self.started_task = true
+  context = if expected >= 0 and env.kind(expected) == "Task": env.part(expected, 0).ty else: -1
+  previous = self.task_call
+  now self.task_call = call
+  // A task whose every result is an error ends nothing here: its error
+  // returns at the block's end.
+  before = self.flow
+  result = now self.expr(mut env, value, context)
+  now self.task_call = previous
+  if bubbles: now self.flow = before
+  t = result!
+  if bubbles:
+    mut bubbled = self.await_bubbles
+    now self.await_bubbles = Map<int, bool>()
+    now bubbled[id] = true
+    now self.await_bubbles = bubbled
+  ty = now env.taskType(env.declared(t.ty, t.range))
+  Typing(ty: ty, range: rangeEmpty())
+
+// A task binding is waited once. A generator
+// reports a second wait after its obligations.
+fn waitHandle(mut self: Typer, env: Env, value: int) -> null | Diagnostic:
+  v = self.nodeAt(value)
+  if v.kind != "name": return null
+  local = self.lookup(v.text) ?: return null
+  if not self.flow.live: return null
+  if self.flow.waited.contains(local.id):
+    let twice = self.at(value, f'the task `${v.text}` is already waited')
+    // A loop's later pass may wait for it again, as a
+    // loop that a flag ends does.
+    if self.loops.length() > 0:
+      now twice = withHelp(
+        twice
+        f'a later pass of the loop could wait for `${v.text}` again: a flag that the loop tests does not tell the checker that the loop ends, so leave it with `break` right after the wait, as in `while true:` with `r <= ${v.text}:` then `break`'
+      )
+    if env.kind(self.ret.ty) != "Seq": return twice
+    mut deferred = self.deferred_wait_errors
+    now self.deferred_wait_errors = []
+    now deferred.push(twice)
+    now self.deferred_wait_errors = deferred
+    return null
+  mut flow = self.flow
+  now self.flow = deadFlow()
+  now flow.wait(local.id)
+  now self.flow = flow
+  null
+
+// `r <= h.cancel()`: the task is asked to stop at its next wait,
+// and the call waits until it has. The result is the task's own when it
+// ended first, else `Cancelled`. Like
+// `x <= h`, it is the handle's wait.
+fn taskCancel(
+  mut self: Typer
+  mut env: Env
+  id: int
+  receiver: int
+  args: List<int>
+  rt: int
+  marked: bool
+) -> Typing | Diagnostic:
+  if marked: return self.at(id, "`cancel` does not take `now`; write `r <= h.cancel()`")
+  if args.length() > 0:
+    return withHelp(
+      self.at(id, f'`cancel` takes no arguments, found ${args.length()}')
+      "write `r <= h.cancel()`: it stops the task at its next wait and waits for it"
+    )
+  if self.waiting != id and self.task_call != id:
+    return self.at(
+      id
+      "`cancel` waits for the task to stop; write `r <= h.cancel()` or `await h.cancel()`"
+    )
+  now self.markWait()
+  if self.closure_depth > 0: return self.at(id, "a closure passed to `parallelMap` cannot wait")
+  checked_ok = now self.expr(mut env, receiver, -1)
+  checked_ok!
+  handled = now self.waitHandle(env, receiver)
+  handled!
+  mut waiting = self.waiting_methods
+  now self.waiting_methods = Map<int, bool>()
+  now waiting[id] = true
+  now self.waiting_methods = waiting
+  now self.noteResolved(id, "TaskCancel")
+  result = env.part(rt, 0)
+  cancelled = now env.instantiate("CancelledError", [])
+  value = if result.ty == tyUnit(): env.plain(tyNull()) else: result
+  ty = now env.union([value, env.plain(cancelled)])
+  Typing(ty: ty, range: rangeEmpty())
+
+// `r <= within(ms: n, f(x))`: `f(x)` runs as a task for at most
+// `n` milliseconds; past them it is asked to stop, and the result is
+// `TimedOut`. It needs `task` to start the task and `clock` for the
+// deadline.
+fn typerWithin(mut self: Typer, mut env: Env, id: int, args: List<int>) -> Typing | Diagnostic:
+  usage = "write `r <= within(ms: n, f(x))`: `f(x)` runs for at most `n` milliseconds"
+  if args.length() != 2:
+    return withHelp(self.at(id, f'`within` takes 2 arguments, found ${args.length()}'), usage)
+  if self.waiting != id and self.task_call != id:
+    // A closure is one expression, which cannot hold `<=`.
+    if self.closure_locals.length() > 0:
+      return withHelp(
+        self.at(id, "`within` waits for its call, and a closure cannot hold `<=`")
+        "write a function whose body waits, `r <= within(ms: n, f(x))`, and call that function from the closure"
+      )
+    return self.at(id, "`within` waits for its call; write `r <= within(ms: n, f(x))`")
+  required = now self.requireTask(id, "within")
+  required!
+  clocked = now self.requireCapabilities(id, "within", ["clock"])
+  clocked!
+  now self.markWait()
+  if self.closure_depth > 0: return self.at(id, "a closure passed to `parallelMap` cannot wait")
+  fitted = now self.elementValue(mut env, args.get(0) ?: -1, env.plain(tyInt()))
+  fitted!
+  value = args.get(1) ?: -1
+  if self.kindAt(value) == "bubble":
+    return withHelp(
+      self.at(value, "wait for the call before bubbling its error")
+      "write `r <= within(ms: n, f(x))!`"
+    )
+  call = self.waitedCall(value)
+  if call < 0: return withHelp(self.at(value, "`within` bounds a function call"), usage)
+  previous = self.task_call
+  now self.task_call = call
+  result = now self.expr(mut env, value, -1)
+  now self.task_call = previous
+  t = result!
+  timed_out = now env.instantiate("TimedOutError", [])
+  bounded = if t.ty == tyUnit(): env.plain(tyNull()) else: env.declared(t.ty, t.range)
+  ty = now env.union([bounded, env.plain(timed_out)])
+  Typing(ty: ty, range: rangeEmpty())
+
+// Where `notes` is on, a read of entry `key` of the shared table `table`
+// (its index in check_cache.lsc's `csLengths`), found or not.
+fn noteRead(mut self: Typer, table: int, key: int):
+  if not self.notes.on: return
+  mut reads = self.notes.reads
+  now self.notes = JobNotes(...self.notes, reads: Map<int, bool>())
+  now reads[crossRead(table, key)] = true
+  now self.notes = JobNotes(...self.notes, reads: reads)
+
+// Where `notes` is on, a read of a shared entry by its text key.
+fn noteText(mut self: Typer, key: str):
+  if not self.notes.on: return
+  mut texts = self.notes.texts
+  now self.notes = JobNotes(...self.notes, texts: Map<str, bool>())
+  now texts[key] = true
+  now self.notes = JobNotes(...self.notes, texts: texts)
+
+// The task blocks that own the
+// tasks expression `id` gives.
+fn recordTaskOrigin(mut self: Typer, id: int):
+  if not self.started_task: return
+  // The kind read in place: this runs for each expression the checker
+  // records once a task has started.
+  k = self.kindAt(id)
+  let mut origins: List<int> = []
+  if k == "task" or k == "then":
+    last = self.task_scopes.length().sub(1, saturate)
+    if scope := self.task_scopes.get(last): now origins.push(scope)
+  elif k == "name":
+    if local := self.lookup(self.nodeTextAt(id)):
+      if self.flow.live: now origins = self.flow.task_owners.get(local.id) ?: []
+  elif k == "capabilities" or k == "bubble":
+    now origins = self.task_origins.get(self.kid(id, 0)) ?: []
+  elif k == "if" or k == "coalesce":
+    let mut sources: List<int> = []
+    if k == "coalesce":
+      now sources = [self.kid(id, 0), self.kid(id, 1)]
+    else:
+      for b in [self.kid(id, 1), self.kid(id, 2)]:
+        stmts = self.nodeKidsAt(b)
+        if last := stmts.get(stmts.length().sub(1, saturate)): now sources.push(last)
+    for s in sources:
+      for o in self.task_origins.get(s) ?: []:
+        if not origins.contains(o): now origins.push(o)
+  if origins.length() == 0 and not self.task_origins.has(id): return
+  mut all = self.task_origins
+  now self.task_origins = Map<int, List<int>>()
+  if origins.length() == 0: now all.remove(id) else: now all[id] = origins
+  now self.task_origins = all
+
+// Binding `name` holds the
+// tasks its value gives.
+fn bindTaskOrigin(mut self: Typer, name: str, value: int):
+  if not self.started_task or not self.flow.live: return
+  local = self.lookup(name) ?: return
+  origins = self.task_origins.get(value) ?: []
+  mut flow = self.flow
+  now self.flow = deadFlow()
+  now flow.setOwners(local.id, origins)
+  now self.flow = flow
+
+// Whether expression `id` gives a process that a literal `detach: true`
+// started, through local
+// aliases and narrowing.
+fn recordDetachedProcess(mut self: Typer, id: int):
+  if self.detached_starts.length() == 0: return
+  e = self.nodeAt(id)
+  k = e.kind
+  let detached = false
+  if k == "method":
+    now self.noteRead(38, id)
+    now detached = self.detached_starts.has(id)
+  elif k == "name":
+    if local := self.lookup(e.text):
+      now detached = self.flow.live and self.flow.detached.contains(local.id)
+  elif (
+    k == "wait"
+    or k == "await"
+    or k == "then-bubble"
+    or k == "task"
+    or k == "capabilities"
+    or k == "bubble"
+    or k == "walrus"
+  ):
+    now detached = self.detached_processes.has(self.kid(id, 0))
+  elif k == "coalesce":
+    now detached = (
+      self.detached_processes.has(self.kid(id, 0))
+      or self.detached_processes.has(self.kid(id, 1))
+    )
+  else:
+    let mut blocks: List<int> = []
+    if k == "if": now blocks = [self.kid(id, 1), self.kid(id, 2)]
+    if k == "pipe-if":
+      first = if e.value == 1: 1 else: 0
+      for case in e.kids.slice(first, e.kids.length()) ?: []:
+        cases = self.nodeKidsAt(case)
+        now blocks.push(cases.get(cases.length().sub(1, saturate)) ?: -1)
+    for b in blocks:
+      stmts = self.nodeKidsAt(b)
+      last = stmts.get(stmts.length().sub(1, saturate)) ?: -1
+      if self.detached_processes.has(last): now detached = true
+  if not detached and not self.detached_processes.has(id): return
+  mut all = self.detached_processes
+  now self.detached_processes = Map<int, bool>()
+  if detached: now all[id] = true else: now all.remove(id)
+  now self.detached_processes = all
+
+// Binding `name` holds a detached
+// process when its value gives one.
+fn bindDetachedProcess(mut self: Typer, name: str, value: int):
+  if not self.flow.live: return
+  local = self.lookup(name) ?: return
+  detached = self.detached_processes.has(value)
+  if not detached and not self.flow.detached.contains(local.id): return
+  mut flow = self.flow
+  now self.flow = deadFlow()
+  now flow.setDetached(local.id, detached)
+  now self.flow = flow
+
+// A CPU hint's block (Lane 6 L6.4). In `cpu.noYield:`, the
+// function holds `cpu.noYield` and nothing in the block waits,
+// closures and nested hints included, since a wait would let
+// other tasks run. `cpu.cold:` changes only speed, so it needs
+// and refuses nothing. Then the body, as a plain block.
+fn cpuBlock(mut self: Typer, mut env: Env, id: int) -> null | Diagnostic:
+  if self.nodeTextAt(id) == "noYield":
+    // `cpu.noYield?` is refused in a list (typer_optional.lsc,
+    // `uncheckable`), so this is the function's own `cpu.noYield`.
+    source = capabilitySource(self.typerHeldList(), "cpu.noYield")
+    if source >= 0:
+      // The block uses the `cpu.noYield` the function holds, so the
+      // unused-capability warning and its fix leave it,
+      // as a call that needs one does (typer_waits.lsc).
+      mut held = self.held_used
+      now self.held_used = []
+      if source < held.length(): now held[source] = true
+      now self.held_used = held
+      now self.markDirect(source)
+    if source < 0:
+      // A computed constant's value holds no capability.
+      if computedConstOf(self.function_name) is str:
+        n = self.nodeAt(id)
+        return computedCapability(n.line, n.col, "cpu.noYield:", "cpu.noYield")
+      if isDefaultFunction(self.function_name):
+        n = self.nodeAt(id)
+        return defaultCapability(n.line, n.col, "cpu.noYield:", "cpu.noYield")
+      held = self.at(
+        id
+        f'`cpu.noYield:` needs `cpu.noYield`; `${self.function_name}` does not hold it'
+      )
+      if help := self.holdHelp("cpu.noYield", "cpu.noYield"): return withHelp(held, help)
+      return held
+    mut order: List<int> = []
+    preorder(self.program, self.kid(id, 0), mut order)
+    for inner in order:
+      n = self.nodeAt(inner)
+      message = noYieldWait(n)
+      if message != "":
+        refused = self.at(inner, message)
+        // A wait's error says what to do
+        // instead; the others already do.
+        if n.kind == "wait" or n.kind == "await" or n.kind == "wait-bind":
+          return withHelp(refused, noYieldWaitHelp())
+        return refused
+  // The body's last value is dropped, as lsc's `cpu_block` does.
+  now self.discard_tail = true
+  checked = now self.block(mut env, self.kid(id, 0), -1)
+  checked!
+  null
+
+// `tasks.all:` or `tasks.settle:`: the block waits for every
+// task it starts before it ends.
+fn tasksBlock(mut self: Typer, mut env: Env, id: int) -> null | Diagnostic:
+  scope = self.next_task_scope
+  now self.next_task_scope = scope.add(1, saturate)
+  mut scopes = self.task_scopes
+  now self.task_scopes = []
+  now scopes.push(scope)
+  now self.task_scopes = scopes
+  mut groups = self.task_groups
+  now self.task_groups = []
+  now groups.push(self.nodeTextAt(id))
+  now self.task_groups = groups
+  now self.discard_tail = true
+  result = now self.block(mut env, self.kid(id, 0), -1)
+  now self.task_scopes = (
+    self.task_scopes.slice(0, self.task_scopes.length().sub(1, saturate))
+    ?: []
+  )
+  now self.task_groups = (
+    self.task_groups.slice(0, self.task_groups.length().sub(1, saturate))
+    ?: []
+  )
+  checked = result!
+  now self.flow = scopeWaited(self.flow, scope)
+  mut loops: List<Exits> = []
+  for frame in self.loops:
+    mut breaks: List<Flow> = []
+    for b in frame.breaks:
+      now breaks.push(scopeWaited(b, scope))
+    mut continues: List<Flow> = []
+    for c in frame.continues:
+      now continues.push(scopeWaited(c, scope))
+    now loops.push(Exits(breaks: breaks, continues: continues, each: frame.each))
+  now self.loops = loops
+  null
+
+// `[a, b] <= [f(), task]`: waits for each, a call as a task or a task
+// handle, and binds the results.
+fn waitBind(mut self: Typer, mut env: Env, id: int) -> null | Diagnostic:
+  names = self.program.names.get(id) ?: []
+  values = self.nodeKidsAt(id)
+  if names.length() != values.length():
+    return self.at(id, f'the wait binds ${names.length()} names but has ${values.length()} values')
+  mut results: List<Declared> = []
+  for value in values:
+    call = self.waitedCall(value)
+    if call >= 0:
+      required = now self.requireTask(value, "task")
+      required!
+      previous = self.task_call
+      now self.task_call = call
+      result = now self.expr(mut env, value, -1)
+      now self.task_call = previous
+      t = result!
+      now results.push(env.declared(t.ty, t.range))
+    else:
+      t = (now self.expr(mut env, value, -1))!
+      waited = (
+        taskWaitResult(mut env, t.ty)
+        ?: return self.at(value, "a grouped wait needs a call or a task handle")
+      )
+      handled = now self.waitHandle(env, value)
+      handled!
+      now results.push(waited)
+  let i = 0
+  for name in names:
+    result = results.get(i) ?: env.plain(tyNever())
+    value = values.get(i) ?: -1
+    now i = i.add(1, saturate)
+    if result.ty == tyUnit(): return self.at(id, "this expression has no value")
+    checked_ok = now self.declare(mut env, name, id, result, result.range, false, false)
+    checked_ok!
+    now self.bindDetachedProcess(name, value)
+  null
+
+// `t.then(r => ...)`: a task of the
+// callback's result on the task's.
+fn thenExpr(mut self: Typer, mut env: Env, id: int) -> Typing | Diagnostic:
+  receiver = self.kid(id, 0)
+  callback = self.kid(id, 1)
+  needs_task = ".then needs a task; start one with `task`, or wait here with `.await`"
+  recorded = self.proof_errors.length()
+  probed = now self.expr(mut env, receiver, -1)
+  if probed is Diagnostic:
+    if probed.message.contains(" waits for I/O;"): return self.at(id, needs_task)
+    return probed
+  // A waiting call's missing `<=` is recorded, not returned
+  // (`missingWait`): here it means the receiver is no task.
+  mut kept: List<Diagnostic> = []
+  let waiting = false
+  for e in self.proof_errors:
+    if kept.length() < recorded:
+      now kept.push(e)
+    elif e.message.contains(" waits for I/O;"):
+      now waiting = true
+  if waiting:
+    now self.proof_errors = kept
+    return self.at(id, needs_task)
+  if env.kind(probed.ty) != "Task": return self.at(id, needs_task)
+  input = env.part(probed.ty, 0)
+  required = now self.requireTask(id, ".then")
+  required!
+  permitTaskStarted(mut self, id)
+  handled = now self.waitHandle(env, receiver)
+  handled!
+  now self.markWait()
+  if self.closure_depth > 0: return self.at(id, "a closure passed to `parallelMap` cannot wait")
+  now self.started_task = true
+  cb = (now self.expr(mut env, callback, -1))!
+  specialized = (now self.specializeClosure(mut env, callback, cb.ty, [input]))!
+  if env.kind(specialized) != "closure": return self.at(callback, "`.then.map` needs a closure")
+  ty = now env.taskType(closureResult(env, specialized))
+  Typing(ty: ty, range: rangeEmpty())
+
+// `Channel<T>(capacity: n)`.
+fn channelExpr(mut self: Typer, mut env: Env, id: int) -> Typing | Diagnostic:
+  text = self.nodeTextAt(id)
+  // A capacity set at run time must be proven in 1..1000000, as
+  // a ranged parameter's argument is. A literal is the node's text, with
+  // no node of its own, so its two checks here are the whole proof.
+  if text == "":
+    proven = now self.elementValue(mut env, self.kid(id, 1), parallelBound(env))
+    proven!
+  else:
+    capacity = boundOfText(text) ?: boundZero()
+    if capacity.below(boundOf(1)): return self.at(id, "a channel capacity must be at least 1")
+    if boundOf(1000000).below(capacity):
+      return self.at(id, f'channel capacity ${text} is too large (at most 1000000)')
+  element = (self.writtenType(mut env, self.kid(id, 0)))!
+  ty = now env.channel(element)
+  Typing(ty: ty, range: rangeEmpty())
+
+// `s.m(args)` on a service: a request its task answers, which the caller
+// waits for with `<=`. A service's own methods cannot call it, since its
+// task would wait for itself.
+fn typerServiceMethod(
+  mut self: Typer
+  mut env: Env
+  id: int
+  receiver: int
+  method: str
+  args: List<int>
+  rt: int
+  expected: int
+  marked: bool
+) -> Typing | Diagnostic:
+  named = env.text(rt)
+  owner = self.function_name.split(".")
+  if owner.length() > 1 and (owner.get(0) ?: "") == named:
+    return self.at(id, "a service method cannot call its own service")
+  self.immutableMethod(id, marked)!
+  callee = named + "." + method
+  if not self.sigs.has(callee): return self.at(id, f'unknown method `${method}` for `${named}`')
+  checked_ok = now self.expr(mut env, receiver, -1)
+  checked_ok!
+  previous = self.service_call
+  now self.service_call = id
+  result = now self.arguments(mut env, id, callee, args, expected, false)
+  now self.service_call = previous
+  ret = result!
+  mut waiting = self.waiting_methods
+  now self.waiting_methods = Map<int, bool>()
+  now waiting[id] = true
+  now self.waiting_methods = waiting
+  now self.noteResolved(id, "Service|" + callee)
+  Typing(ty: ret.ty, range: ret.range)
+
+// `send`, `receive`, `close`, and `receive(timeout_ms: t)`,
+// `trySend` and `tryReceive`
+// on a channel.
+fn channelMethod(
+  mut self: Typer
+  mut env: Env
+  id: int
+  receiver: int
+  method: str
+  args: List<int>
+  rt: int
+  marked: bool
+) -> Typing | Diagnostic:
+  // `receive(timeout_ms: t)` bounds the wait; `trySend(v)` and
+  // `tryReceive()` never wait for room or a value.
+  timed = method == "receive" and args.length() == 1
+  known = ["send", "receive", "close", "trySend", "tryReceive"]
+  if not known.contains(method): return self.at(id, unknownChannelMethod(method, env.text(rt)))
+  arity = if method == "send" or method == "trySend" or timed: 1 else: 0
+  if method == "close" and not marked:
+    return self.at(id, "`close` changes its receiver; write `now ch.close()`")
+  if method != "close": self.immutableMethod(id, marked)!
+  if args.length() != arity:
+    count = if method == "receive": "0 or 1" else: f'${arity}'
+    d = self.at(id, f'`${method}` takes ${count} arguments, found ${args.length()}')
+    if method == "receive":
+      return helped(
+        d.line
+        d.col
+        d.message
+        "write `v <= ch.receive()` to wait for a value, or `v <= ch.receive(timeout_ms: t)` to wait at most `t` milliseconds"
+      )
+    if method == "tryReceive":
+      return helped(
+        d.line
+        d.col
+        d.message
+        "`ch.tryReceive()` takes no argument and never waits; to wait at most `t` milliseconds, write `v <= ch.receive(timeout_ms: t)`"
+      )
+    return d
+  tries = method == "trySend" or method == "tryReceive"
+  waited = self.checkWait(id, method, method != "close")
+  if failed := waited:
+    // A `try` form never waits for room or a value, but it is a
+    // channel operation, so it goes under `<=` as `send` and `receive`
+    // do.
+    if tries and failed.message.contains("waits for I/O"):
+      call = if method == "trySend": "ok <= ch.trySend(v)" else: "v <= ch.tryReceive()"
+      return self.at(id, f'`${method}` never waits, but it is a channel operation; write `${call}`')
+  missed = now self.missingWait(id, waited)
+  missed!
+  if timed:
+    self.labeledDeadline(id, "receive", "v <= ch.receive(timeout_ms: t)")!
+    // Time is `clock`'s: a timed receive on a channel no task sends to
+    // is a sleep, so it needs what `clock.sleepMs` needs.
+    clocked = now self.requireCapabilities(id, "ch.receive(timeout_ms:)", ["clock"])
+    clocked!
+  if method != "close":
+    mut waiting = self.waiting_methods
+    now self.waiting_methods = Map<int, bool>()
+    now waiting[id] = true
+    now self.waiting_methods = waiting
+  // For the node target (js.lsc) and the lowering (lower_tasks.lsc).
+  let resolved = "ChannelClose"
+  if method == "send": now resolved = "ChannelSend"
+  if method == "receive": now resolved = "ChannelReceive"
+  if method == "trySend": now resolved = "ChannelTrySend"
+  if method == "tryReceive": now resolved = "ChannelTryReceive"
+  now self.noteResolved(id, resolved)
+  checked_ok = now self.expr(mut env, receiver, -1)
+  checked_ok!
+  element = env.part(rt, 0)
+  if value := args.get(0):
+    slot = if timed: env.plain(tyInt()) else: element
+    fitted = now self.elementValue(mut env, value, slot)
+    fitted!
+  closed = now env.instantiate("ChannelClosed", [])
+  if timed:
+    // A timed receive's timeout is `TimedOutError`, an `IoError` member
+    // since error families.
+    timed_out = now env.instantiate("TimedOutError", [])
+    ty = now env.union([element, env.plain(tyNull()), env.plain(timed_out)])
+    return Typing(ty: ty, range: rangeEmpty())
+  if method == "receive":
+    ty = now env.union([element, env.plain(tyNull())])
+    return Typing(ty: ty, range: rangeEmpty())
+  if method == "send":
+    ty = now env.union([env.plain(tyNull()), env.plain(closed)])
+    return Typing(ty: ty, range: rangeEmpty())
+  if method == "trySend":
+    ty = now env.union([env.plain(tyBool()), env.plain(closed)])
+    return Typing(ty: ty, range: rangeEmpty())
+  if method == "tryReceive":
+    ty = now env.union([element, env.plain(tyNull()), env.plain(closed)])
+    return Typing(ty: ty, range: rangeEmpty())
+  Typing(ty: tyUnit(), range: rangeEmpty())

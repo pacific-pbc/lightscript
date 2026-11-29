@@ -1,0 +1,192 @@
+// HKDF (RFC 5869) with SHA-256, and the TLS 1.3 key schedule on it (RFC
+// 8446, section 7; docs/l8-tls.md, part 2). Both suites this package offers,
+// TLS_AES_128_GCM_SHA256 and TLS_CHACHA20_POLY1305_SHA256, use SHA-256, so
+// every secret and transcript hash here is 32 bytes. The handshake has no
+// PSK, so the early secret is HKDF-Extract of zeros.
+//
+// A transcript hash is the SHA-256 of the handshake messages so far, as
+// sent, joined (`transcriptHash`). lsc/sha256 has no incremental hash, so
+// the handshake hashes the whole transcript again at each point; a
+// handshake is a few KB.
+//
+// A secret a function here derives and does not give back is zeroed before
+// it returns (`wipeSecret`, `Bytes.wipe`): HKDF-Expand's blocks and the
+// buffer it slices its output from, the early and handshake secrets and
+// their "derived" salts, and a Finished key. One it gives back is the
+// caller's to wipe, and so is one it takes. lsc/sha256's HMAC keeps its own
+// pads, which nothing here reaches.
+import sha256
+
+// Zeroes the storage of `b`, for every holder of it (`Bytes.wipe`). A
+// secret here is never a literal's static bytes, whose `InvalidError` is
+// dropped.
+fn wipeSecret(b: Bytes):
+  mut held = b
+  _ = now held.wipe()
+
+// A transcript hash that is not 32 bytes, or a key length that no suite
+// uses.
+pub error struct KeyScheduleError:
+  message: str
+
+// HKDF-Extract (RFC 5869, section 2.2): HMAC-SHA-256 with `salt` as the
+// key. An empty salt is HMAC's zero key, as the RFC's 32 zero bytes are.
+pub fn hkdfExtract(salt: Bytes, ikm: Bytes) -> Bytes:
+  sha256.hmacSha256(salt, ikm)
+
+// HKDF-Expand (RFC 5869, section 2.3): the first `length` bytes of T(1) |
+// T(2) | ..., where T(i) = HMAC(prk, T(i - 1) | info | i) and T(0) is
+// empty. `length` is at most 255 blocks of 32 bytes.
+//
+// The output is a slice, a buffer of its own, so `okm`, which holds T(1)
+// on, each T(i) and each HMAC input, which holds T(i - 1), are zeroed
+// before it returns (`wipeSecret`): only the caller's copy is left.
+pub fn hkdfExpand(prk: Bytes, info: Bytes, length: int in 0..8160) -> Bytes:
+  mut okm = Bytes.withCapacity(length + 32)
+  let t = Bytes.withCapacity(0)
+  let i = 1
+  while okm.length() < length:
+    mut block = Bytes.withCapacity(t.length().add(info.length(), saturate).add(1, saturate))
+    now block.append(t)
+    now block.append(info)
+    // i is at most 255, since `length` is at most 255 blocks.
+    now block.push(i.to(uint8, wrap))
+    wipeSecret(t)
+    now t = sha256.hmacSha256(prk, block)
+    wipeSecret(block)
+    now okm.append(t)
+    now i = i.add(1, wrap)
+  wipeSecret(t)
+  // `okm` holds at least `length` bytes here, so the slice is never null.
+  out = okm.slice(0, length) ?: Bytes.withCapacity(0)
+  wipeSecret(okm)
+  out
+
+// HKDF-Expand-Label (RFC 8446, section 7.1): HKDF-Expand with the info
+// HkdfLabel, which is the length as a uint16, then "tls13 " + `label` and
+// `context`, each after a one-byte length. The labels are this package's
+// own, of at most 12 bytes, and a context is empty or a transcript hash
+// that `checkHash` passed, so each length fits its byte.
+fn hkdfExpandLabel(secret: Bytes, label: str, context: Bytes, length: int in 0..8160) -> Bytes:
+  full = ("tls13 " + label).bytes()
+  mut info = Bytes.withCapacity(full.length().add(context.length(), saturate).add(4, saturate))
+  now info.pushU16Be(uint16(length))
+  now info.push(full.length().to(uint8, wrap))
+  now info.append(full)
+  now info.push(context.length().to(uint8, wrap))
+  now info.append(context)
+  hkdfExpand(secret, info, length)
+
+// Derive-Secret (RFC 8446, section 7.1), with the transcript hash given:
+// HKDF-Expand-Label(secret, label, hash, 32).
+fn deriveSecret(secret: Bytes, label: str, hash: Bytes) -> Bytes:
+  hkdfExpandLabel(secret, label, hash, 32)
+
+// Transcript-Hash (RFC 8446, section 4.4.1): the SHA-256 of `messages`,
+// the handshake messages so far, joined, each with its 4-byte header.
+pub fn transcriptHash(messages: Bytes) -> Bytes:
+  sha256.sha256(messages)
+
+// An error unless `hash` is 32 bytes, as a SHA-256 transcript hash is.
+// A context of 256 bytes or more would not fit HkdfLabel's length byte.
+fn checkHash(hash: Bytes, what: str) -> null | KeyScheduleError:
+  if hash.length() != 32:
+    return KeyScheduleError(message: what + " is " + hash.length().text() + " bytes, not 32")
+  null
+
+// An error unless `key_length` is 16 or 32, the key lengths of this
+// package's two suites.
+fn checkKeyLength(key_length: int in 16..32) -> null | KeyScheduleError:
+  if key_length != 16 and key_length != 32:
+    return KeyScheduleError(
+      message: "trafficKeys: a key is 16 or 32 bytes, not " + key_length.text()
+    )
+  null
+
+fn zeros32() -> Bytes:
+  mut z = Bytes.withCapacity(32)
+  while z.length() < 32:
+    now z.push(uint8(0))
+  z
+
+// The secrets of the handshake phase.
+pub struct HandshakeSecrets:
+  // client_handshake_traffic_secret
+  client: Bytes
+  // server_handshake_traffic_secret
+  server: Bytes
+  // The Master Secret, from which `appSecrets` derives.
+  master: Bytes
+
+// The handshake secrets from the (EC)DHE shared secret, and the transcript
+// hash of ClientHello..ServerHello. With no PSK, the early secret is
+// HKDF-Extract(0, 0); its "derived" secret salts the shared secret, and the
+// handshake secret's "derived" secret salts zeros into the Master Secret.
+pub fn handshakeSecrets(shared: Bytes, hello_hash: Bytes) -> HandshakeSecrets | KeyScheduleError:
+  checkHash(hello_hash, "handshakeSecrets: the hello hash")!
+  empty_hash = transcriptHash(Bytes.withCapacity(0))
+  early = hkdfExtract(zeros32(), zeros32())
+  early_derived = deriveSecret(early, "derived", empty_hash)
+  handshake = hkdfExtract(early_derived, shared)
+  handshake_derived = deriveSecret(handshake, "derived", empty_hash)
+  secrets = HandshakeSecrets(
+    client: deriveSecret(handshake, "c hs traffic", hello_hash)
+    server: deriveSecret(handshake, "s hs traffic", hello_hash)
+    master: hkdfExtract(handshake_derived, zeros32())
+  )
+  // The handshake secret, the early secret and each "derived" salt are
+  // needed no more: only the three this gives stay.
+  wipeSecret(early)
+  wipeSecret(early_derived)
+  wipeSecret(handshake)
+  wipeSecret(handshake_derived)
+  secrets
+
+// The secrets of the application phase.
+pub struct AppSecrets:
+  // client_application_traffic_secret_0
+  client: Bytes
+  // server_application_traffic_secret_0
+  server: Bytes
+  // exporter_master_secret
+  exporter: Bytes
+
+// The application secrets from the Master Secret and the transcript hash
+// of ClientHello..server Finished.
+pub fn appSecrets(master: Bytes, finished_hash: Bytes) -> AppSecrets | KeyScheduleError:
+  checkHash(finished_hash, "appSecrets: the finished hash")!
+  AppSecrets(
+    client: deriveSecret(master, "c ap traffic", finished_hash)
+    server: deriveSecret(master, "s ap traffic", finished_hash)
+    exporter: deriveSecret(master, "exp master", finished_hash)
+  )
+
+// The write key and IV of one direction (RFC 8446, section 7.3).
+pub struct TrafficKeys:
+  key: Bytes
+  iv: Bytes
+
+// The key and IV of a traffic secret. `key_length` is 16 for
+// AES-128-GCM and 32 for ChaCha20-Poly1305, and any other length is an
+// error; the IV is 12 bytes for both.
+pub fn trafficKeys(secret: Bytes, key_length: int in 16..32) -> TrafficKeys | KeyScheduleError:
+  checkKeyLength(key_length)!
+  TrafficKeys(
+    key: hkdfExpandLabel(secret, "key", Bytes.withCapacity(0), key_length)
+    iv: hkdfExpandLabel(secret, "iv", Bytes.withCapacity(0), 12)
+  )
+
+// The verify_data of a Finished message (RFC 8446, section 4.4.4): the
+// HMAC, under the finished key of a handshake traffic secret, of the
+// transcript hash up to the message before the Finished.
+pub fn finishedData(secret: Bytes, transcript_hash: Bytes) -> Bytes | KeyScheduleError:
+  checkHash(transcript_hash, "finishedData: the transcript hash")!
+  key = hkdfExpandLabel(secret, "finished", Bytes.withCapacity(0), 32)
+  verify_data = sha256.hmacSha256(key, transcript_hash)
+  wipeSecret(key)
+  verify_data
+
+// The next application traffic secret, after a KeyUpdate (RFC 8446,
+// section 7.2).
+pub fn nextTrafficSecret(secret: Bytes) -> Bytes:
+  hkdfExpandLabel(secret, "traffic upd", Bytes.withCapacity(0), 32)

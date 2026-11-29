@@ -1,0 +1,143 @@
+// coldstart: exec-to-exit wall time of commands, run again and again with
+// a file on their standard input, as a Claude hook runs.
+//
+//   lsc run coldstart.lsc -- <runs> <warmup> <stdin-file> <label> <program> [args...] [--- <label> <program> [args...]]...
+//
+// Each run starts each case's <program> in turn, with this program's
+// environment, <stdin-file> on fd 0 and fds 1 and 2 on /dev/null, and
+// waits for it to end: with two or more cases, their runs alternate, so a
+// change of the host's load lands on each alike (a CI host's load went from
+// 14 to 77 within one 100-run pass on Nov 13). It prints a line a case:
+// the label, runs, then median, p95, mean, min and max in ms (three
+// decimals), and the count of runs that exited nonzero. The harness's own
+// spawn and wait cost is in every figure: measure /usr/bin/true beside the
+// rest for the floor.
+//
+// The hook cold-start measurement: stdin is bash-git-status.json, a
+// typical PreToolUse Bash call that every guard passes. From the repo
+// root, with H=bench/coldstart, HOME pointed at an empty scratch folder
+// and TEAM_OPS_HOOKS_JSON=2:
+//   1. floor:     floor /usr/bin/true
+//   2. stand-in, native:  lsc build $H/standin.lsc -o standin-bin, then
+//                 standin-native ./standin-bin
+//   3. stand-in, lsc run cache hit:
+//                 standin-run-hit $(command -v lsc) run $H/standin.lsc
+//   4. the real hook, native: lsc build <hook program>.lsc -o hook-bin,
+//                 then hook-native ./hook-bin token-guard
+//   5. the real hook, lsc run cache hit:
+//                 hook-run-hit $(command -v lsc) run <hook program>.lsc -- token-guard
+//   6. cold reference: the same with LSC_RUN_CACHE=off (fewer runs for the hook).
+// For a before and after, give both lsc binaries as two cases of one run:
+//   coldstart 100 5 $H/bash-git-status.json before /x/lsc-old run <hook program>.lsc -- token-guard \
+//     --- after /x/lsc-new run <hook program>.lsc -- token-guard
+// Run each once first, so each has its run cache entry and manifest.
+// Report host, lsc --version, load (uptime) before and after, and whether
+// the file cache was warm (the warmup runs make it so).
+
+struct Case:
+  label: str
+  program: str
+  args: List<str>
+
+fn pick(sorted: List<int>, num: int in 0..100) -> int:
+  n = sorted.length()
+  if n == 0: return 0
+  // The nearest-rank percentile: ceil(num * n / 100), as an index.
+  rank = (num * n + 99) / 100
+  i = if rank > 0: rank - 1 else: 0
+  sorted.get(i) ?: 0
+
+fn ms(ns: int) -> str:
+  whole = ns / 1000000
+  frac = (ns / 1000) % 1000
+  pad = if frac < 10: "00" elif frac < 100: "0" else: ""
+  f'${whole}.${pad}${frac}'
+
+// The cases of `words`, each `<label> <program> [args...]`, split at
+// `---`; or null where one has no program.
+fn casesOf(words: List<str>) -> List<Case> | null:
+  mut cases: List<Case> = []
+  let mut part: List<str> = []
+  for word in words.concat(["---"]):
+    if word != "---":
+      now part.push(word)
+      continue
+    if part.length() < 2: return null
+    now cases.push(
+      Case(
+        label: part.get(0) ?: ""
+        program: part.get(1) ?: ""
+        args: part.slice(2, part.length()) ?: []
+      )
+    )
+    now part = []
+  cases
+
+fn main[args, log, proc, clock, env, fs]() -> int in 0..255:
+  a = args.list()
+  usage = "usage: coldstart <runs> <warmup> <stdin-file> <label> <program> [args...] [--- <label> <program> [args...]]..."
+  if a.length() < 5:
+    _ <= log.err(usage)
+    return 2
+  runs = int.parse(a.get(0) ?: "") catch -1
+  warmup = int.parse(a.get(1) ?: "") catch -1
+  if runs < 1 or runs > 100000 or warmup < 0 or warmup > 100000:
+    _ <= log.err("coldstart: runs must be 1..100000 and warmup 0..100000")
+    return 2
+  input = a.get(2) ?: ""
+  found = casesOf(a.slice(3, a.length()) ?: [])
+  if found is null:
+    _ <= log.err(usage)
+    return 2
+  cases = found
+  // Each timed run: its case, its time in ns, and whether it failed.
+  mut timed: List<(int, int, bool)> = []
+  let i = 0
+  total = runs + warmup
+  while i < total:
+    let c = 0
+    while c < cases.length():
+      one = cases.get(c) ?: break
+      start = clock.monoNs()
+      started <= proc.start(
+        one.program
+        args: one.args
+        inherit: true
+        stdin: input
+        stdout: "/dev/null"
+        stderr: "/dev/null"
+      )
+      if started is IoError:
+        _ <= log.err(f'coldstart: cannot start ${one.program}: ${debugText(started)}')
+        return 1
+      code <= started.wait()
+      took = clock.monoNs() - start
+      if i >= warmup:
+        let bad = false
+        if code is int: (if code != 0: now bad = true) else: now bad = true
+        now timed.push((c, took, bad))
+      now c = c + 1
+    now i = i + 1
+  let c = 0
+  while c < cases.length():
+    one = cases.get(c) ?: break
+    mut mine: List<int> = []
+    let failed = 0
+    for record in timed:
+      (at, took, bad) = record
+      if at != c: continue
+      now mine.push(took)
+      if bad: now failed = failed.add(1, saturate)
+    sorted = mine.sorted()
+    let sum = 0
+    for t in sorted:
+      now sum = sum.add(t, saturate)
+    n = sorted.length()
+    mean = if n > 0: sum / n else: 0
+    first = sorted.get(0) ?: 0
+    last = sorted.get(n - 1) ?: 0
+    _ <= log.out(
+      f'${one.label} runs=${n} median=${ms(pick(sorted, 50))} p95=${ms(pick(sorted, 95))} mean=${ms(mean)} min=${ms(first)} max=${ms(last)} nonzero=${failed}'
+    )
+    now c = c + 1
+  0

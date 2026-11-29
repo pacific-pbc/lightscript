@@ -1,0 +1,301 @@
+// `lsc pkg diff <dir> <pkg> <A> <B>`: what an update of
+// `pkg` from A to B changes, in the order a reviewer needs it:
+// capabilities, signing keys, dependencies, the public surface,
+// then the source. Both versions pass the same checks as
+// `lsc pkg lock` (pkg_source_diff.lsc, `pkgReleaseSnapshot`),
+// and the source diff is pkg_source_diff.lsc's `pkgSourceDiff`.
+
+// `lsc pkg diff`: the report, each line escaped as `audit`
+// escapes it, since every line may hold a package's text.
+// `target` is what the package in `dir` reads for
+// (targets.lsc, `packageTarget`), which the releases' surfaces
+// are read for too. A Diagnostic is where lsc2 stands aside.
+fn pkgDiff[args, clock, env, fs.read, fs.write, log, proc, random, task](
+  dir: str
+  pkg: str
+  a: str
+  b: str
+  target: str
+) -> str | CompileError | Diagnostic:
+  text <= fs.readTextStrict(under(dir, "package.lsc"))
+  if text is IoError: return CompileError(message: f'`${dir}` has no package.lsc')
+  manifest = manifestAt(text, "package.lsc")
+  if manifest is Diagnostic or manifest is CompileError: return manifest
+  registry_text = (
+    manifest.registry
+    ?: return CompileError(
+      message: f'${dir}/package.lsc names no `registry:`, where `${pkg}` comes from'
+    )
+  )
+  registry = pkgLocationParse(registry_text, dir)!
+  cache = pkgCacheDir()!
+  va = pkgVersionParse(a)!
+  vb = pkgVersionParse(b)!
+  shown_a = pkgVersionText(va)
+  shown_b = pkgVersionText(vb)
+  if pkgSameVersion(va, vb):
+    return CompileError(message: f'`lsc pkg diff` compares two versions: ${shown_a} is given twice')
+  got_a <= pkgReleaseSnapshot(registry, cache, pkg, va)
+  (snap_a, rel_a) = got_a!
+  got_b <= pkgReleaseSnapshot(registry, cache, pkg, vb)
+  (snap_b, rel_b) = got_b!
+  ma = pkgSnapshotManifest(pkg, va, snap_a)
+  if ma is Diagnostic or ma is CompileError: return ma
+  mb = pkgSnapshotManifest(pkg, vb, snap_b)
+  if mb is Diagnostic or mb is CompileError: return mb
+  let out = f'${pkg} ${shown_a} -> ${shown_b}\n'
+  // 1. Capabilities, widest first.
+  mut gained: List<str> = []
+  for c in mb.capabilities:
+    if not ma.capabilities.contains(c): now gained.push(c)
+  mut lost: List<str> = []
+  for c in ma.capabilities:
+    if not mb.capabilities.contains(c): now lost.push(c)
+  now out = (
+    out
+    + f'capabilities  ${pkgAuditWords(ma.capabilities)} -> ${pkgAuditWords(mb.capabilities)}\n'
+  )
+  if gained.length() > 0: now out = out + f'  gained      ${pkgAuditWords(gained)}\n'
+  if lost.length() > 0: now out = out + f'  dropped     ${pkgAuditWords(lost)}\n'
+  // 2. Keys and owner changes, for a registry with a log.
+  if rel_a is PkgRelease and rel_b is PkgRelease:
+    got_fa <= pkgSignFingerprint(rel_a.key)
+    fa = got_fa!
+    got_fb <= pkgSignFingerprint(rel_b.key)
+    fb = got_fb!
+    now out = out + f'signed        ${fa} (entry ${rel_a.index}) -> ${fb} (entry ${rel_b.index})\n'
+    if rel_b.owner_since > rel_a.index:
+      now out = (
+        out
+        + f'  the owner `${pkgOwnerOf(pkg)}` changed its keys at log entry ${rel_b.owner_since} after ${shown_a}\n'
+      )
+  else:
+    now out = out + "signed        no: the registry has no log\n"
+  // 3. Dependencies added or removed, by package and minimum version.
+  da = pkgRegistryDepWords(ma)
+  db = pkgRegistryDepWords(mb)
+  mut added: List<str> = []
+  for d in db:
+    if not da.contains(d): now added.push(d)
+  mut removed: List<str> = []
+  for d in da:
+    if not db.contains(d): now removed.push(d)
+  if added.length() == 0 and removed.length() == 0: now out = out + "dependencies  unchanged\n"
+  for d in added:
+    now out = out + f'dependency    + ${d}\n'
+  for d in removed:
+    now out = out + f'dependency    - ${d}\n'
+  // 4. The public surface: each change with the bump it needs.
+  surface <= pkgSurfaceDiff(registry, snap_a, va, snap_b, vb, target)
+  if surface is Diagnostic or surface is CompileError: return surface
+  now out = out + surface
+  // 5. The source.
+  now out = out + "source\n"
+  source <= pkgSourceDiff(snap_a, va, snap_b, vb)
+  diffed = source!
+  now out = out + diffed
+  // Every line may hold a package's text: escape it, as `audit` does.
+  let shown = ""
+  for line in textLines(out):
+    now shown = shown + pkgAuditPrintable(line) + "\n"
+  shown
+
+// The manifest of the release `pkg` at `version` in `snapshot`: its
+// package.lsc, which must be there
+// and be text, parsed, an error named
+// as `<pkg>@<version>/package.lsc`.
+fn pkgSnapshotManifest(
+  pkg: str
+  version: PkgVersion
+  snapshot: PkgSnapshot
+) -> Manifest | CompileError | Diagnostic:
+  shown = pkgVersionText(version)
+  missing = CompileError(message: f'`${pkg}` ${shown} has no package.lsc')
+  for file in snapshot.files:
+    (path, bytes) = file
+    if path == "package.lsc":
+      text = bytes.text()
+      if text is Utf8Error: return missing
+      return manifestAt(text, f'${pkg}@${shown}/package.lsc')
+  missing
+
+// A manifest's registry dependencies, each as `<pkg> <minimum>`, as
+// written.
+fn pkgRegistryDepWords(m: Manifest) -> List<str>:
+  mut out: List<str> = []
+  for d in m.deps:
+    if d.pkg != "": now out.push(f'${d.pkg} ${d.version}')
+  out
+
+// The surface section of `lsc pkg diff`: the two releases' public
+// surfaces compared, each loaded from a private directory this tool
+// fills from the checked snapshot, with its dependencies from
+// `registry`. A release that does not load says why on the
+// section's line, the first release's reason first; both are
+// loaded either way, as the Rust lsc loads them. A Diagnostic
+// is where lsc2 stands aside at a release whose reason the line
+// would show: the first, or the second where the first loaded.
+// The whole `lsc pkg diff` then stands aside, loudly, since
+// the line the Rust lsc would print is not known.
+fn pkgSurfaceDiff[args, clock, env, fs.read, fs.write, log, proc, random, task](
+  registry: PkgLocation
+  snap_a: PkgSnapshot
+  va: PkgVersion
+  snap_b: PkgSnapshot
+  vb: PkgVersion
+  target: str
+) -> str | CompileError | Diagnostic:
+  made <= pkgSignPrivateDir()
+  scratch = made!
+  compared <= pkgSurfaceDiffIn(scratch, registry, snap_a, va, snap_b, vb, target)
+  await pkgScratchDone(scratch)
+  compared
+
+// `pkgSurfaceDiff` in the private directory `scratch`, which the caller
+// removes.
+fn pkgSurfaceDiffIn[args, clock, env, fs.read, fs.write, log, proc, random, task](
+  scratch: str
+  registry: PkgLocation
+  snap_a: PkgSnapshot
+  va: PkgVersion
+  snap_b: PkgSnapshot
+  vb: PkgVersion
+  target: str
+) -> str | CompileError | Diagnostic:
+  dir_a = pkgPathJoin(scratch, pkgVersionText(va))
+  dir_b = pkgPathJoin(scratch, pkgVersionText(vb))
+  wrote_a <= pkgWriteAtomically(snap_a, dir_a)
+  wrote_a!
+  wrote_b <= pkgWriteAtomically(snap_b, dir_b)
+  wrote_b!
+  sa <= pkgReleaseSurfaceAt(registry, dir_a, target)
+  sb <= pkgReleaseSurfaceAt(registry, dir_b, target)
+  if sa is Diagnostic: return sa
+  if sa is CompileError: return f'surface       cannot compare: ${sa.message}\n'
+  if sb is Diagnostic: return sb
+  if sb is CompileError: return f'surface       cannot compare: ${sb.message}\n'
+  diffs = pkgSurfaceCompare(sa, sb)
+  (change, _) = pkgSurfaceForcing(diffs)
+  let out = ""
+  same_line = pkgLineEqual(pkgVersionLine(va), pkgVersionLine(vb))
+  if diffs.length() == 0:
+    now out = "surface       unchanged\n"
+  elif pkgVersionCompare(va, vb) < 0 and same_line and va.pre.length() == 0:
+    needs = pkgVersionText(pkgVersionSmallestAfter(va, change))
+    now out = f'surface       a ${pkgChangeText(change)} change: ${pkgVersionText(vb)} needs at least ${needs}\n'
+  else:
+    now out = f'surface       a ${pkgChangeText(change)} change\n'
+  out + pkgSurfaceDiffLines(diffs)
+
+// The public surface of the release in `dir`, a release's files written
+// out as the release holds them: read as `lsc pkg lock` reads a package,
+// with its registry dependencies from `registry`, for `target`, keeping a
+// root source that does not parse (`pkgLoadRelease`), then its surface,
+// each source's removed syntax rewritten first
+// (pkg_surface.lsc, `pkgLoadedSurface`), with the
+// capabilities its package.lsc declares. So an old release
+// that used a removed spelling still gives its surface, and
+// a source the rewrite cannot mend gives the rewrite's
+// error, in the order lsc reads the sources. A Diagnostic is where lsc2
+// stands aside.
+fn pkgReleaseSurfaceAt[args, clock, env, fs.read, fs.write, log, proc, random, task](
+  registry: PkgLocation
+  dir: str
+  target: str
+) -> PkgSurface | CompileError | Diagnostic:
+  mixed <= directoryManifest(dir, [])
+  if mixed is Diagnostic or mixed is CompileError: return mixed
+  locking <= pkgReadPackagesLocking(dir, false, registry)
+  if locking is Diagnostic or locking is CompileError: return locking
+  set = locking
+  loaded <= pkgLoadRelease(dir, target, set, loadDirsOn())
+  if loaded is IoError:
+    message <= unreadable(dir, loaded)
+    return CompileError(message: message)
+  if loaded is Diagnostic or loaded is CompileError: return loaded
+  let root: Manifest | null = null
+  for m in set.manifests:
+    if m.package == "" and root is null: now root = m.manifest
+  declared = root ?: return CompileError(message: "no package.lsc")
+  // lsc renders the surface's errors through `with_texts`, whose sources
+  // are joined afresh with the carried packages' import scope,
+  // not the package.lsc's: an import that names no module
+  // takes the linker's own help (modules.lsc, `importHelped`).
+  carried = Loaded(...loaded, imports: carriedImports())
+  surface <= pkgLoadedSurface(dir, carried, declared.capabilities, target)
+  surface
+
+// The release in `path` with its packages read as `set`, as lsc's
+// `load_release` reads it: directory.lsc's `loadDirectoryAt`, but a
+// root source that does not parse is kept, as lsc keeps it
+// (`Loaded::parse_error`, which `load_release` never reads), not
+// refused. A source that does not parse hides its own imports, and
+// only its own, as in lsc's `imports_of` (modules.lsc,
+// `importsOfParts`). The rules of test files (`testFilesRuled`) are
+// left to the link, after the surface's rewrite (modules.lsc,
+// `parseUnits`), as lsc's `load_release` leaves them to
+// `loaded_surface`'s link. A copy of `readDirectoryAt`'s reading
+// (tests: false, fixing: false), copied while `lsc pkg fetch`'s port,
+// which wrote it, was in review; both have landed, so the two can now
+// share one reader. Like
+// every lsc2 command, it reads each source with its last line ended
+// (sources.lsc, `readSource`), where lsc parses a file as written, so
+// a source with no last line feed and an error at its end, or a lone
+// CR there, reads otherwise. `held` is `LSC_LOAD_DIRS`'s (`loadDirsOn`),
+// read by the caller, as this holds no `env`.
+fn pkgLoadRelease[args, fs.read, task](
+  path: str
+  target: str
+  set: PackageSet
+  held: bool
+) -> Loaded | Diagnostic | CompileError | IoError:
+  packages = set.packages
+  if refused := listedTargets(set.manifests, target): return refused
+  root_targets = rootTargets(set.manifests)
+  listed <= moduleFilesWith(path, [], true, false)
+  if listed is Diagnostic: return aside(listed.message)
+  if listed is CompileError: return listed
+  if listed.length() == 0: return CompileError(message: f'`${path}` has no .lsc files')
+  selected <= forTarget(listed, target, root_targets, false)
+  if selected is Diagnostic: return selected
+  if selected is CompileError: return selected
+  files = selected
+  if files.length() == 0:
+    return CompileError(
+      message: f'`${path}` has no .lsc files for target `${target}`: each one\'s name marks another target'
+    )
+  mut texts: List<str> = []
+  for file in files:
+    read <= readSource(file)
+    if read is CompileError: return aside("a source that is not UTF-8")
+    if read is IoError: return aside("a source that lsc2 cannot read")
+    now texts.push(read)
+  selection = Selection(target: target, listed: root_targets, held: held)
+  read_units <= loadPackages(packages, files, texts, true, false, selection)
+  if read_units is Diagnostic:
+    if isAside(read_units): return read_units
+    return codedError(
+      f'${shownPath(path)}:${read_units.line}:${read_units.col}: error: ${read_units.message}'
+      read_units
+    )
+  let loaded = read_units!
+  // A root source that a module of the program also holds, by a hard
+  // link, is read once, as that module's file (`foldedRoots`).
+  kept <= foldedRoots(loaded, packages)
+  if kept.length() > 0 and kept.length() < files.length():
+    mut kept_texts: List<str> = []
+    let k = 0
+    for file in files:
+      if kept.contains(file): now kept_texts.push(texts.get(k) ?: "")
+      now k = k.add(1, saturate)
+    again <= loadPackages(packages, kept, kept_texts, true, false, selection)
+    if again is Diagnostic:
+      if isAside(again): return again
+      return codedError(
+        f'${shownPath(path)}:${again.line}:${again.col}: error: ${again.message}'
+        again
+      )
+    now loaded = again!
+  twice <= namedOnce(loaded, packages)
+  if refused := twice: return refused
+  loaded

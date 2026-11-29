@@ -1,0 +1,1210 @@
+import json
+
+// lsc/store's append log: lib/jobs's log store (lib/jobs/store.lsc) with
+// its record type taken out, so any program can keep its state as a log
+// of JSON records. This file works on each record's JSON text;
+// typedlog.lsc reads and writes values of one type through a
+// `json.Codec<T>`, as typed.lsc does for Records.
+//
+// The file. Each line is `<16 hex digits> <JSON>\n`, the digits the first 8
+// bytes of the JSON's sha256, so a replay can tell a whole line from a torn
+// or damaged one. The first line is the header,
+// `{"store_log":1,"format":"<name>","version":<n>}`: the program's name for
+// its record format and the version of it that wrote the log. Every other
+// line is one record.
+//
+// Replay applies nothing past a bad line. It reads whole lines up to the
+// first one that is torn (no line end) or damaged (its sum doesn't match)
+// and stops there, so the records are ones the log really held. The bytes
+// from the bad line on are kept in `<log>.dropped-<now_ms>` beside it
+// (with `.2`, `.3` and on after it when that name is taken), never
+// deleted, and the log is cut back to its last whole line. A log
+// whose header is missing, damaged, of another format, or of a newer
+// version than the program reads is refused (LogError) and left as it is:
+// cutting it would lose synced records.
+//
+// Group commit. The writer (LogWriter) is one task; any number of tasks
+// hand it records (submit, which never waits, or append, which waits for
+// the reply). It takes every batch waiting, writes them in one write,
+// syncs once, and replies to each: a record is on disk before its
+// append returns.
+//
+// Written, not yet synced. A batch handed in by submitWritten is written
+// in that same way, but its reply comes once the write is done, before
+// any sync, with Synced.durable false: a SIGKILL of the program keeps it
+// (the page cache does), and a power cut, kernel crash or VM reset may
+// lose it. It is synced with the next batch that waits for a sync (submit,
+// append, barrier), and at the latest `sync_within_ms` (50 ms by default)
+// after it was written, so a quiet program still syncs it. The log stays a
+// prefix: a sync covers every line written before it. lib/jobs uses this
+// for the leases and run outcomes its replay and leases cover; a program
+// that needs a record durable before it answers keeps to submit, which is
+// unchanged.
+//
+// Compaction. While the log is past its limit, each reply says so
+// (Synced.compact_due) until a compaction has run. The program then hands
+// the writer a snapshot: records whose replay gives its state now
+// (compact, or compactLater for one built over several calls). The writer
+// writes the batches before it; a task of its own writes the header and
+// the snapshot to `<log>.compact` and syncs it, while later batches go on
+// to the old log. Once the snapshot is synced, the writer copies those
+// batches after it, syncs, renames it over the log and syncs the folder,
+// so a crash at any step leaves a whole log: the old one until the rename,
+// the new one after. A `.compact` found at open is a crash before the
+// rename, and is removed: the old log beside it is whole.
+//
+// Every sync a reply or a rename waits on is a full one (`f.sync(full:
+// true)`: F_FULLFSYNC on macOS, where a plain fsync leaves the write in
+// the drive's cache, so a power cut could lose a record already replied
+// Synced; on Linux it is fsync, as before). The compaction's syncs after
+// each slice of its snapshot, the last one included, only bound the dirty
+// pages and stay plain: the full sync of the whole file before its rename
+// has the drive flush them too.
+//
+// Native only, as fs.open's handles and syncs are.
+
+// The log's size at which replies ask for a compaction, by default: 64 MiB
+// (lib/jobs's limit; on a build host a compaction of 58 MB took 1.2 s and its
+// replay 3.3 s).
+pub fn logLimitBytes() -> int:
+  67_108_864
+
+// How many batches may wait for the writer, by default. Past it, submit
+// refuses (Full), so a stuck disk can't grow memory without end.
+pub fn logQueueCapacity() -> int in 1..1_000_000:
+  65_536
+
+// How much of the log a replay reads at once.
+fn pieceBytes() -> int:
+  1_048_576
+
+// The header's own version: 1 is the line format above.
+fn headerVersion() -> int:
+  1
+
+// A program's record format: its name (any text, such as "lsc/web
+// idempotency") and the version this program writes. A log written by a
+// newer version is refused, so an old program never misreads new records.
+pub struct LogFormat:
+  name: str
+  version: int in 1..1_000_000
+
+// A header as read: `generation` is the `now_ms` openLog made the log at,
+// plus one per compaction since (0 for a log made at now_ms 0, for
+// compactions by a writer given none, and for a header written before it
+// existed). A replay from a mark checks it (LogMark).
+@wire(unknown: ignore)
+struct LogHeader:
+  store_log: int
+  format: str
+  version: int
+  generation: int = 0
+
+// A header as written for generation 0: today's bytes, with no generation.
+struct LogHeaderPlain:
+  store_log: int
+  format: str
+  version: int
+
+// A header as written with a generation, by a compaction or by openLog for
+// a log it makes at a now_ms above 0: the same, with its generation.
+struct LogHeaderGen:
+  store_log: int
+  format: str
+  version: int
+  generation: int
+
+pub error struct LogError:
+  message: str
+
+// The sum a line carries: the first 8 bytes of the JSON's sha256, in hex.
+fn sumOf(text: str) -> str:
+  (hash.sha256(text.bytes()).finish().slice(0, 8) ?: Bytes()).hex()
+
+// One JSON text as its line, with the line end. `text` must be one line of
+// JSON, not empty (json.encode's output is): the writer's calls check it
+// (checkTexts; for a batch, through recordLines), since a line end inside a
+// record would make it, and every record after it, read as damaged at the
+// next replay.
+pub fn logLine(text: str) -> str:
+  f'${sumOf(text)} ${text}\n'
+
+// `texts` as lines, or a LogError naming the first that is empty or holds
+// a line end.
+fn recordLines(texts: List<str>) -> List<str> | LogError:
+  checkTexts(texts)!
+  mut lines: List<str> = []
+  for t in texts:
+    now lines.push(logLine(t))
+  lines
+
+// null when every text is one line, not empty; else a LogError naming the
+// first that is not. A snapshot is checked so, and framed a slice at a
+// time as it is written (snapshotFile), never held as a second copy.
+fn checkTexts(texts: List<str>) -> null | LogError:
+  let i = 0
+  for t in texts:
+    if t.length() == 0:
+      return LogError(message: f'record ${i} is empty; a record is one line of JSON')
+    if t.contains("\n"):
+      return LogError(message: f'record ${i} holds a line end; a record is one line of JSON')
+    now i = i.add(1, saturate)
+  null
+
+// The header line a log of `format` starts with, with its line end.
+pub fn logHeaderLine(format: LogFormat, generation: int = 0) -> str:
+  if generation > 0:
+    g = LogHeaderGen(
+      store_log: headerVersion()
+      format: format.name
+      version: format.version
+      generation: generation
+    )
+    return logLine(json.encode<LogHeaderGen>(g))
+  h = LogHeaderPlain(store_log: headerVersion(), format: format.name, version: format.version)
+  logLine(json.encode<LogHeaderPlain>(h))
+
+// One line, without its line end: its JSON when the sum matches, else null.
+pub fn lineText(line: Bytes) -> str | null:
+  text = line.text() catch ""
+  if text.length() < 18: return null
+  if (text.indexOf(" ") ?: -1) != 16: return null
+  sum = text.slice(0, 16) ?: return null
+  body = text.slice(17) ?: return null
+  if sumOf(body) != sum: return null
+  body
+
+// What a replay found.
+pub struct Replayed:
+  // Each record's JSON, in the order written; the header is not among them.
+  texts: List<str>
+  // The format version that wrote the log (its header's).
+  version: int
+  // The bytes of whole lines, from the log's start: where the next append
+  // goes.
+  good_bytes: int
+  // The bytes past them, a torn last line or a damaged one and every line
+  // after it; 0 when the log was whole.
+  dropped_bytes: int
+  // The file those bytes were kept in, beside the log; "" when none.
+  kept_in: str
+  // Where this replay ended, for a later replay of what comes after it
+  // (`from`); null when the file's identity could not be read.
+  mark: LogMark | null = null
+  // True when the replay read the log from its start: always without
+  // `from`, and with one the log no longer matches (a compaction renamed
+  // a new file over it). False when it read only what follows the mark:
+  // `texts` are then only the records written since.
+  from_start: bool = true
+  // The header's generation (LogHeader): a writer that compacts this log
+  // writes the next one.
+  generation: int = 0
+
+// Where a replay ended: the log file's identity (device and inode), the
+// bytes of its whole lines, its header's version and generation, and its
+// last whole line (its "\n" included). A replay given a mark reads only
+// what follows it when the file is still the same: the same device and
+// inode, at least `good_bytes` long, a header of the same generation, and
+// the same last line before `good_bytes`. The generation is checked
+// because a compaction renames a new file over the log, a later one can be
+// given the freed inode again, and its lines can repeat the old ones byte
+// for byte (a snapshot writes an unchanged record as it was written); each
+// compaction through openLog's writer writes the generation after the one
+// it replayed, so a file that replaced the marked one never has its
+// generation, and a log openLog makes starts at the generation `now_ms`,
+// so one deleted and made again has another generation, unless it is made
+// at now_ms 0 or at the very now_ms the old file's generation had reached. Anything else replays the
+// log from its start
+// (Replayed.from_start). Replay from a mark only while holding the lock the
+// log's writers take, as with any replay; a mark may be kept between such
+// holds. Every writer of the log must be openLog's (or a logWriter given
+// the generation it replayed): one made without a generation writes
+// compacted headers with none, which a mark taken after it reads as
+// generation 0.
+pub struct LogMark:
+  device: int
+  inode: int
+  good_bytes: int
+  version: int
+  generation: int
+  last_line: Bytes
+
+// Replays the log at `path`, `format`'s: its records' JSON up to its first
+// torn or damaged line. When it stops before the end, it keeps the bytes
+// from there on in `<path>.dropped-<now_ms>` (with `.2`, `.3` and on after
+// it when that name is taken; mode 0600, synced) and cuts the log back to
+// its whole lines (synced), so the next append starts a line of its own.
+// It refuses (LogError), leaving the log as it is, a first line that is
+// not a whole header, a header of another format, and
+// one of a newer version than `format.version`. With `from` (a mark an
+// earlier replay of this log gave), it reads only what was written after
+// the mark when the file is still the one the mark names (LogMark), and
+// from the start otherwise.
+pub fn replayLog[fs](
+  path: str
+  format: LogFormat
+  now_ms: int
+  from: LogMark | null = null
+) -> Replayed | IoError | LogError:
+  h <= fs.open(path, write: true, create: false, noFollow: true)
+  let f = h!
+  sized <= f.size()
+  if sized is IoError:
+    now f.close()
+    return sized
+  info <= f.info()
+  mut texts: List<str> = []
+  let version = 0
+  let generation = 0
+  let lines = 0
+  let good = 0
+  let last_line = Bytes()
+  // The log's bytes from file offset `pos`; the next line starts at
+  // `start` in them, and `i` scans for its end.
+  let pos = 0
+  let buf = Bytes()
+  let start = 0
+  let i = 0
+  let resumed = false
+  if m := from:
+    same <= sameLog(f, info, sized, m)
+    if same is IoError:
+      now f.close()
+      return same
+    if same:
+      now resumed = true
+      now pos = m.good_bytes
+      now good = m.good_bytes
+      now lines = 1
+      now version = m.version
+      now generation = m.generation
+      now last_line = m.last_line
+  while true:
+    if i >= buf.length():
+      read_at = pos.add(buf.length(), saturate)
+      if read_at >= sized: break
+      n = sized.sub(read_at, saturate).min(pieceBytes())
+      got <= f.readAt(read_at, n)
+      if got is IoError:
+        now f.close()
+        return got
+      if got.length() == 0: break
+      now buf = (buf.slice(start) ?: Bytes()) + got
+      now pos = pos.add(start, saturate)
+      now i = i.sub(start, saturate)
+      now start = 0
+      continue
+    if (buf.get(i) ?: 0) == 10:
+      text = lineText(buf.slice(start, i) ?: Bytes()) ?: break
+      if lines == 0:
+        checked = checkHeader(path, text, format)
+        if checked is LogError:
+          now f.close()
+          return checked
+        now version = checked.version
+        now generation = checked.generation
+      else:
+        now texts.push(text)
+      now last_line = buf.slice(start, i.add(1, saturate)) ?: Bytes()
+      now lines = lines.add(1, saturate)
+      now good = pos.add(i, saturate).add(1, saturate)
+      now start = i.add(1, saturate)
+    now i = i.add(1, saturate)
+  if lines == 0:
+    now f.close()
+    return LogError(
+      message: f'${path}: no whole header first (a damaged or empty log); the log is left as it is'
+    )
+  dropped = sized.sub(good, saturate)
+  let kept = ""
+  if dropped > 0:
+    rest <= f.readAt(good, dropped)
+    if rest is IoError:
+      now f.close()
+      return rest
+    named <= droppedName(path, now_ms)
+    if named is IoError:
+      now f.close()
+      return named
+    now kept = named
+    w <= fs.writeAtomic(kept, rest, mode: 0o600)
+    if w is IoError:
+      now f.close()
+      return w
+    cut <= f.truncate(good)
+    if cut is IoError:
+      now f.close()
+      return cut
+    synced <= f.sync(full: true)
+    if synced is IoError:
+      now f.close()
+      return synced
+  now f.close()
+  let mark: LogMark | null = null
+  if info is FileInfo:
+    now mark = LogMark(
+      device: info.device
+      inode: info.inode
+      good_bytes: good
+      version: version
+      generation: generation
+      last_line: last_line
+    )
+  Replayed(
+    texts: texts
+    version: version
+    good_bytes: good
+    dropped_bytes: dropped
+    kept_in: kept
+    mark: mark
+    from_start: not resumed
+    generation: generation
+  )
+
+// Whether the open log `f` (`info`, `size` bytes) is still the file `m`
+// was taken from, with its bytes up to `m.good_bytes` unchanged as far as
+// its last line shows (LogMark).
+fn sameLog(f: FileHandle, info: FileInfo | IoError, size: int, m: LogMark) -> bool | IoError:
+  if info is IoError: return false
+  if info.device != m.device or info.inode != m.inode: return false
+  n = m.last_line.length()
+  if n == 0 or m.good_bytes < n or size < m.good_bytes: return false
+  head <= f.readAt(0, size.min(pieceBytes()))
+  if head is IoError: return head
+  let end = 0
+  while end < head.length() and (head.get(end) ?: 10) != 10:
+    now end = end.add(1, saturate)
+  if end >= head.length(): return false
+  text = lineText(head.slice(0, end) ?: Bytes()) ?: return false
+  hd = json.decode<LogHeader>(text) catch null
+  h = hd ?: return false
+  if h.generation != m.generation: return false
+  back <= f.readAt(m.good_bytes.sub(n, saturate), n)
+  if back is IoError: return back
+  back == m.last_line
+
+// The header's version, when `text` is a header of `format` this program
+// reads.
+fn checkHeader(path: str, text: str, format: LogFormat) -> LogHeader | LogError:
+  got = json.decode<LogHeader>(text) catch null
+  hd = (
+    got
+    ?: return LogError(
+      message: f'${path}: its first line is not a log header; the log is left as it is'
+    )
+  )
+  if hd.store_log != headerVersion():
+    return LogError(
+      message: f'${path}: its header is store_log ${hd.store_log}; this lsc/store reads ${headerVersion()}; the log is left as it is'
+    )
+  if hd.format != format.name:
+    return LogError(
+      message: f'${path} holds "${hd.format}" records, not "${format.name}"; the log is left as it is'
+    )
+  if hd.version > format.version:
+    return LogError(
+      message: f'${path} was written by a newer "${format.name}" (version ${hd.version}; this program reads ${format.version}); the log is left as it is'
+    )
+  hd
+
+// What a batch's or a compaction's reply says once its records are synced.
+pub struct Synced:
+  // The log's size after them.
+  log_bytes: int
+  // The log is past the size its writer compacts at: the limit, or twice
+  // the size its last compaction left, since that writer started (a run
+  // started per transaction, and appendNow, count from the limit alone,
+  // so a log whose live state is past the limit is told so each time):
+  // compact it.
+  // Each reply says so until one has, so a refused compact is asked again.
+  // Send one at a time, and wait for its reply before heeding this again.
+  compact_due: bool = false
+  // How many batches shared this one write and sync (group commit).
+  batches: int = 1
+  // False for submitWritten's reply: the records are written, not yet
+  // synced (the header's "Written, not yet synced").
+  durable: bool = true
+
+// The writer's queue is full: the caller changes nothing and tries again
+// later (an HTTP server answers 503).
+pub error struct Full:
+  message: str
+
+// The writer has stopped (LogWriter.stop): no more batches are taken.
+pub error struct Stopped:
+  message: str
+
+// One thing handed to the writer: a batch of lines, or a compaction.
+struct LogItem:
+  // A batch's lines, each from logLine.
+  lines: List<str>
+  reply: Channel<Synced | IoError>
+  compaction: bool = false
+  // A compaction's snapshot, as record texts (checked), each framed as a
+  // line when its slice is written; empty when it comes on `later`.
+  snapshot: List<str> = []
+  later: Channel<List<str>> | null = null
+  // submitWritten's batch: answered once written, synced later.
+  deferred: bool = false
+
+// Faults the writer acts out, for tests only: `compact_stop` ends a
+// compaction as a crash would, after its step n: 1, part of the snapshot
+// written; 2, all written; 3, synced; 4, renamed (the folder not synced).
+// `write_fail` and `sync_fail` fail each batch's write or sync, as a disk
+// that refuses it would; `cut_fail` fails the cut-back after either.
+pub struct LogFault:
+  compact_stop: int in 0..4 = 0
+  write_fail: bool = false
+  sync_fail: bool = false
+  // The cut-back after a failed write or sync fails too (writeLines).
+  cut_fail: bool = false
+  // A power cut, as a test acts it out: the writer keeps submitWritten's
+  // lines in memory and writes them only as part of the next sync (write,
+  // then sync), so the file only ever holds synced bytes and a SIGKILL of
+  // the program drops exactly the lines a power cut would. It can only
+  // lose more than a real power cut (a real disk may keep some unsynced
+  // bytes), never less.
+  power_loss: bool = false
+
+// The writer of one log. Its task (run) writes; any task may hand it
+// records.
+pub struct LogWriter:
+  path: str
+  dir: str
+  // The format every compacted log's header names, and the generation of
+  // the log this writer starts on: its first compaction writes the next
+  // one, and each after it the one after that (LogMark). null (a
+  // logWriter made with none, as lib/jobs makes it): compactions write the
+  // header with no generation, as before.
+  format: LogFormat
+  generation: int | null = null
+  queue: Channel<LogItem>
+  capacity: int in 1..1_000_000
+  limit_bytes: int
+  // The error breakLog gave, for run to give back.
+  breaks: Channel<IoError>
+  // How long a line submitWritten handed in may wait for its sync: run
+  // syncs at the latest this long after the first unsynced line was
+  // written. Harm prevented: on a quiet program a written line waiting for
+  // hours for a later batch's sync, so a power cut loses it. When hit: one
+  // sync that no caller waits on (an answer arriving meanwhile waits for
+  // it, up to one sync).
+  sync_within_ms: int in 1..60_000 = 50
+
+  // Hands the writer `texts`, one JSON record each (one line, not empty),
+  // never waiting, and gives the channel its reply comes on: Synced once
+  // they are synced, or the IoError that stopped the log. Full when
+  // `capacity` batches wait, Stopped after stop(), LogError for a text that
+  // is empty or holds a line end: then the writer has taken none of them.
+  fn submit(self, texts: List<str>) -> Channel<Synced | IoError> | Full | Stopped | LogError:
+    lines = recordLines(texts)
+    if lines is LogError: return lines
+    reply = Channel<Synced | IoError>(capacity: 1)
+    sent <= self.queue.trySend(LogItem(lines: lines, reply: reply))
+    taken(sent, reply, self.capacity)
+
+  // As submit, but the reply comes once `texts` are written, before they
+  // are synced, with Synced.durable false (the header's "Written, not yet
+  // synced"). Only for records the program can lose to a power cut: a
+  // reader that must not see them lost waits for barrier first.
+  fn submitWritten(self, texts: List<str>) -> Channel<Synced | IoError> | Full | Stopped | LogError:
+    lines = recordLines(texts)
+    if lines is LogError: return lines
+    reply = Channel<Synced | IoError>(capacity: 1)
+    sent <= self.queue.trySend(LogItem(lines: lines, reply: reply, deferred: true))
+    taken(sent, reply, self.capacity)
+
+  // A batch of no records that waits for a sync: its reply comes once
+  // every line handed in before it is synced, at once when none waits.
+  fn barrier(self) -> Channel<Synced | IoError> | Full | Stopped:
+    reply = Channel<Synced | IoError>(capacity: 1)
+    sent <= self.queue.trySend(LogItem(lines: [], reply: reply))
+    taken(sent, reply, self.capacity)
+
+  // submit, then waits for the reply: Synced once `texts` are on disk.
+  fn appendTexts(self, texts: List<str>) -> Synced | IoError | Full | Stopped | LogError:
+    got <= self.submit(texts)
+    if got is Full or got is Stopped or got is LogError: return got
+    r <= got.receive()
+    r ?: OtherIoError(message: "the log writer ended with no answer")
+
+  // Writes `texts` (one JSON record each, as submit takes) in the caller,
+  // with no task: for a program whose writers can't hold `task` (the
+  // mail daemon's senders, lsc/outbox_durable's endNow). The batch path is run's
+  // (writeLines): one write at `start_bytes`, one sync, and a cut-back to
+  // `start_bytes` when either fails. Call it only while holding the lock
+  // every writer of this log takes, with `start_bytes` the log's size as
+  // replayed under that hold (Replayed.good_bytes) or as the last
+  // appendNow's Synced.log_bytes gave it; never while this log's run is
+  // going. As a check of that, a log that is not `start_bytes` long (a
+  // writer that skipped the lock appended, or the size is stale) is a
+  // LogError, and nothing is written. Synced's compact_due is set once the
+  // log reaches limit_bytes; appendNow never compacts (a later holder of
+  // `task` does, through run). A text that is empty or holds a line end
+  // is a LogError, with nothing written. Unlike run's batches, a failure
+  // here doesn't stop the log, so its answer says what is in the file: an
+  // IoError when the write or sync failed and the cut-back, synced, left
+  // the log at `start_bytes` (nothing of the batch is there, and the next
+  // append may go in at `start_bytes`); a NotAppended (lines_may_remain,
+  // cut_failed) when the cut-back or its sync failed too, so some or all of
+  // the batch may be in the log, now or after a crash: replay under the
+  // hold before relying on the program's state or appending again.
+  fn appendNow[fs](
+    self
+    start_bytes: int
+    texts: List<str>
+    fault: LogFault | null = null
+  ) -> Synced | IoError | NotAppended | LogError:
+    lines = recordLines(texts)
+    if lines is LogError: return lines
+    opened <= fs.open(self.path, write: true, create: false, noFollow: true)
+    if opened is IoError: return opened
+    let h = opened
+    sized <= h.size()
+    if sized is IoError:
+      now h.close()
+      return sized
+    if sized != start_bytes:
+      now h.close()
+      return LogError(
+        message: f'${self.path} is ${sized} bytes, not the ${start_bytes} this append was given: another writer wrote without the lock, or the size is stale; nothing was written'
+      )
+    wrote <= writeLines(h, start_bytes, lines, fault ?: LogFault())
+    now h.close()
+    if wrote is IoError or wrote is NotAppended: return wrote
+    Synced(log_bytes: wrote, compact_due: wrote >= self.limit_bytes)
+
+  // Hands the writer a snapshot: records (JSON texts) whose replay gives
+  // the program's state now. Hand it while no batch the state does not yet
+  // hold can be submitted, so it falls between the batches before and after
+  // it, as the state does. The texts are checked as submit's are.
+  fn compact(self, snapshot: List<str>) -> Channel<Synced | IoError> | Full | Stopped | LogError:
+    checked = checkTexts(snapshot)
+    if checked is LogError: return checked
+    reply = Channel<Synced | IoError>(capacity: 1)
+    sent <= self.queue.trySend(
+      LogItem(lines: [], reply: reply, compaction: true, snapshot: snapshot)
+    )
+    taken(sent, reply, self.capacity)
+
+  // A compaction whose snapshot comes later: the reply channel, and the
+  // channel to send the snapshot's records on (JSON texts, as compact
+  // takes) once built, in chunks of any size, then an empty list to end
+  // it; each chunk is written as it comes, so a sender that builds a chunk
+  // per send holds a few chunks of text at a time, not the whole snapshot.
+  // The writer's throttle covers its own sums and writes, not the wait for
+  // a chunk: a sender that encodes paces itself (lib/jobs sleeps twice
+  // each chunk's encode time). Hand it when the state the snapshot will
+  // hold is taken, so the batches handed in while it is built are the
+  // compaction's tail. Closing `snapshot` before the empty list, or
+  // sending a text that is empty or holds a line end, fails the
+  // compaction, which stops the log. When the writer won't run it (the
+  // log is broken, another is under way) or it fails, the writer closes
+  // `snapshot`, so a send gives ChannelClosed: stop sending then.
+  fn compactLater(self) -> LogCompactLater | Full | Stopped:
+    reply = Channel<Synced | IoError>(capacity: 1)
+    snapshot = Channel<List<str>>(capacity: 1)
+    sent <= self.queue.trySend(LogItem(lines: [], reply: reply, compaction: true, later: snapshot))
+    got = taken(sent, reply, self.capacity)
+    if got is Full or got is Stopped: return got
+    LogCompactLater(reply: reply, snapshot: snapshot)
+
+  // No more batches: run ends once it has written those waiting and
+  // finished any compaction under way.
+  fn stop(mut self):
+    now self.queue.close()
+
+  // Breaks the log: stop(), and run gives `e` back once it has written the
+  // batches handed in before (unless a failed write or sync broke it
+  // first), so its program exits and its restart replays the log. For a
+  // program that finds, outside the writer, that its state and the log can
+  // no longer agree (lib/jobs: a batch that does not encode).
+  fn breakLog(self, e: IoError):
+    _ <= self.breaks.trySend(e)
+    let q = self.queue
+    now q.close()
+
+  // The writer task: from `start_bytes` (Replayed.good_bytes), takes every
+  // batch waiting, writes them as one write, syncs once and replies to
+  // each. A compaction takes the batches handed in before it first; its
+  // snapshot is then written to `<log>.compact` by a task of its own while
+  // the writer goes on appending later batches to the old log, and once the
+  // snapshot is synced the writer copies those batches' bytes after it,
+  // syncs, renames it over the log and syncs the folder. A write, a sync or
+  // a compaction that fails stops the log: that batch and every later one
+  // is answered with the error, since the program's state may be ahead of
+  // the log, and run gives the error back once stop() closes the queue. The
+  // program should then exit; its restart replays the log.
+  //
+  // Its `fs` and `clock` are optional, so that a library that grants this
+  // one `fs?` and `clock?` (lsc/jobs) still checks with them withheld, as
+  // lsc/svc's `start` does: with either missing, run is an IoError that
+  // says so, and writes nothing. (`task` can't be optional.)
+  fn run[fs?, task, clock?](
+    self
+    start_bytes: int
+    fault: LogFault | null = null
+  ) -> null | IoError:
+    if fs is null:
+      e = OtherIoError(message: f'the log writer of ${self.path}: this program holds no fs')
+      await refuseAll(self.queue, e)
+      return e
+    if clock is null:
+      e = OtherIoError(message: f'the log writer of ${self.path}: this program holds no clock')
+      await refuseAll(self.queue, e)
+      return e
+    ff = fault ?: LogFault()
+    let broken: IoError | null = null
+    let f: FileHandle | null = null
+    opened <= fs.open(self.path, write: true, create: false, noFollow: true)
+    if opened is IoError: now broken = opened else: now f = opened
+    // The file's size (where the next write goes), the size known synced,
+    // power_loss's held lines and when the oldest unsynced line came.
+    let t = Unsynced(size: start_bytes, synced: start_bytes)
+    let next_due = self.limit_bytes
+    // The compaction whose snapshot is being written, and the log's size
+    // when it began: the batches after that are its tail.
+    let running: LogItem | null = null
+    let tail_from = 0
+    let generation = self.generation ?: 0
+    counts = self.generation != null
+    let closed = false
+    next = self.path + ".compact"
+    done = Channel<int | IoError>(capacity: 1)
+    tasks.all:
+      while not closed or running != null:
+        mut items: List<LogItem> = []
+        let snap: int | IoError | null = null
+        let due = false
+        if closed:
+          s <= done.receive()
+          now snap = s ?: OtherIoError(message: "the snapshot's writer ended with no answer")
+        else:
+          wait = syncWaitMs(t, self.sync_within_ms, clock.monoMs())
+          select:
+            item <= self.queue.receive():
+              if it := item: now items.push(it) else: now closed = true
+            s <= done.receive():
+              now snap = s ?: OtherIoError(message: "the snapshot's writer ended with no answer")
+            await clock.sleepMs(wait):
+              now due = t.since != null
+        if items.length() > 0:
+          while true:
+            more <= self.queue.tryReceive()
+            if more is ChannelClosed: break
+            m = more ?: break
+            now items.push(m)
+        if sn := snap:
+          if c := running:
+            now running = null
+            if b := broken:
+              _ <= c.reply.send(b)
+            elif sn is IoError:
+              now broken = sn
+              _ <= c.reply.send(sn)
+            elif h := f:
+              fin <= syncThenFinish(h, t, tail_from, sn, self.path, self.dir, ff)
+              if fin is IoError:
+                now broken = fin
+                _ <= c.reply.send(fin)
+              else:
+                now h.close()
+                now f = null
+                reopened <= fs.open(self.path, write: true, create: false, noFollow: true)
+                if reopened is IoError:
+                  now broken = reopened
+                  _ <= c.reply.send(reopened)
+                else:
+                  now f = reopened
+                  now t = Unsynced(size: fin, synced: fin)
+                  // The next compaction is due at twice this log's size,
+                  // or the limit if more, so a large live state isn't
+                  // compacted over and over.
+                  now next_due = self.limit_bytes.max(fin.mul(2, saturate))
+                  _ <= c.reply.send(Synced(log_bytes: t.size))
+        let mut pending: List<LogItem> = []
+        for it in items:
+          if not it.compaction:
+            now pending.push(it)
+            continue
+          flushing = pending
+          now pending = []
+          // A compaction's tail starts at a synced size: everything before
+          // it is synced, deferred batches included.
+          flushed <= syncAll(f, t, batchLines(flushing), broken, ff)
+          if flushed is IoError:
+            now broken = flushed
+            for b in flushing:
+              _ <= b.reply.send(flushed)
+          else:
+            now t = flushed
+            await replyAll(flushing, t.size, next_due)
+          if b := broken:
+            closeLater(it)
+            _ <= it.reply.send(b)
+          elif running != null:
+            // One at a time; a second waits for no compaction, and its
+            // reply still says one is due.
+            closeLater(it)
+            _ <= it.reply.send(Synced(log_bytes: t.size, compact_due: true))
+          else:
+            now running = it
+            now tail_from = t.size
+            if counts: now generation = generation.add(1, saturate)
+            header = logHeaderLine(self.format, generation: if counts: generation else: 0)
+            task writeSnapshot[fs, clock](next, header, it.snapshot, it.later, ff, done)
+        if pending.length() > 0:
+          // Written and answered at once when every batch is deferred;
+          // otherwise one write and one sync for them all.
+          let wants_sync = false
+          for b in pending:
+            if not b.deferred: now wants_sync = true
+          if wants_sync:
+            flushed <= syncAll(f, t, batchLines(pending), broken, ff)
+            if flushed is IoError:
+              now broken = flushed
+              for b in pending:
+                _ <= b.reply.send(flushed)
+            else:
+              now t = flushed
+              await replyAll(pending, t.size, next_due)
+          else:
+            written <= writeDeferred(f, t, batchLines(pending), broken, ff, clock.monoMs())
+            if written is IoError:
+              now broken = written
+              for b in pending:
+                _ <= b.reply.send(written)
+            else:
+              now t = written
+              await replyAll(pending, t.size, next_due, durable: false)
+        elif due and broken == null:
+          // sync_within_ms passed with nothing else to sync them.
+          timed <= syncAll(f, t, [], broken, ff)
+          if timed is IoError: now broken = timed else: now t = timed
+    // No line stays unsynced when the writer ends.
+    if broken == null and t.since != null:
+      last <= syncAll(f, t, [], broken, ff)
+      if last is IoError: now broken = last
+    if h := f: now h.close()
+    if b := broken: return b
+    late <= self.breaks.tryReceive()
+    if late is ChannelClosed: return null
+    late
+
+// A writer that can't run: its queue closed, so every later submit is
+// Stopped, and each batch or compaction already waiting answered with
+// `e`, so no caller waits for a reply that never comes.
+fn refuseAll(queue: Channel<LogItem>, e: IoError):
+  let q = queue
+  now q.close()
+  while true:
+    got <= q.tryReceive()
+    if got is ChannelClosed: return
+    it = got ?: return
+    closeLater(it)
+    _ <= it.reply.trySend(e)
+
+// A compaction the writer won't run (the log is broken, or another is
+// under way): its later snapshot's channel closed, so its sender gets
+// ChannelClosed rather than waiting for a reader that never comes.
+fn closeLater(it: LogItem):
+  if l := it.later:
+    let c = l
+    now c.close()
+
+// What compactLater gives: where the compaction's reply comes, and where
+// its snapshot's records (JSON texts) go once built.
+pub struct LogCompactLater:
+  reply: Channel<Synced | IoError>
+  snapshot: Channel<List<str>>
+
+// A trySend's answer as submit and compact give it.
+fn taken(
+  sent: bool | ChannelClosed
+  reply: Channel<Synced | IoError>
+  capacity: int
+) -> Channel<Synced | IoError> | Full | Stopped:
+  if sent is ChannelClosed: return Stopped(message: "the log writer has stopped")
+  if sent: return reply
+  Full(message: f'the log writer has ${capacity} batches waiting')
+
+// What the writer holds between syncs: the file's size, where the next
+// write goes; the size known synced; under LogFault.power_loss, the lines
+// held in memory until the next sync; and when (monotonic ms) the oldest
+// line not yet synced was handed in, null when every line is synced.
+struct Unsynced:
+  size: int
+  synced: int
+  held: List<str> = []
+  since: int | null = null
+
+// A compaction's second half (finishCompaction), after every line
+// written before it is synced, so power_loss's held lines reach the old
+// log's tail before it is copied.
+fn syncThenFinish[fs](
+  h: FileHandle
+  t: Unsynced
+  tail_from: int
+  snap: int
+  path: str
+  dir: str
+  ff: LogFault
+) -> int | IoError:
+  before <= syncAll(h, t, [], null, ff)
+  if before is IoError: return before
+  fin <= finishCompaction(h, before.size, tail_from, snap, path, dir, ff)
+  fin
+
+// Every batch's lines, in order.
+fn batchLines(batches: List<LogItem>) -> List<str>:
+  mut lines: List<str> = []
+  for b in batches:
+    for l in b.lines:
+      now lines.push(l)
+  lines
+
+// How long run's select may sleep before a sync is due: until
+// `within_ms` after the oldest unsynced line, or an hour when none waits.
+fn syncWaitMs(t: Unsynced, within_ms: int in 1..60_000, now_mono: int) -> int:
+  s = t.since ?: return 3_600_000
+  s.add(within_ms, saturate).sub(now_mono, saturate).clamp(1, within_ms)
+
+// `lines` written at `t.size` with no sync (submitWritten's batches), or,
+// under LogFault.power_loss, held in memory for the next sync. A failed
+// write cuts the log back to `t.synced`, as a failed sync does (syncAll).
+// `broken`, or no file, is that error at once.
+fn writeDeferred(
+  f: FileHandle | null
+  t: Unsynced
+  lines: List<str>
+  broken: IoError | null
+  ff: LogFault
+  now_mono: int
+) -> Unsynced | IoError:
+  if b := broken: return b
+  h = f ?: return OtherIoError(message: "the log is not open")
+  if lines.length() == 0: return t
+  since = t.since ?: now_mono
+  if ff.power_loss:
+    return Unsynced(size: t.size, synced: t.synced, held: t.held.concat(lines), since: since)
+  bytes = lines.join("").bytes()
+  let wrote: null | IoError = OtherIoError(message: "write failed (a test's fault)")
+  if not ff.write_fail:
+    w <= h.writeAt(t.size, bytes)
+    now wrote = w
+  if e := wrote:
+    _ <= cutBackSynced(h, t.synced, ff)
+    return e
+  Unsynced(size: t.size.add(bytes.length(), saturate), synced: t.synced, held: t.held, since: since)
+
+// Every line not yet synced (power_loss's held ones, then `lines`)
+// written at `t.size` as one write, and the log synced, giving the synced
+// size. A failed write or sync cuts the log back to `t.synced`, so the
+// log stays a prefix of what was synced; the program then stops and
+// replays (run). Nothing written and nothing waiting is no sync.
+fn syncAll(
+  f: FileHandle | null
+  t: Unsynced
+  lines: List<str>
+  broken: IoError | null
+  ff: LogFault
+) -> Unsynced | IoError:
+  if b := broken: return b
+  h = f ?: return OtherIoError(message: "the log is not open")
+  all = t.held.concat(lines)
+  if all.length() == 0 and t.size == t.synced: return Unsynced(size: t.size, synced: t.synced)
+  let size = t.size
+  if all.length() > 0:
+    bytes = all.join("").bytes()
+    let wrote: null | IoError = OtherIoError(message: "write failed (a test's fault)")
+    if not ff.write_fail:
+      w <= h.writeAt(size, bytes)
+      now wrote = w
+    if e := wrote:
+      _ <= cutBackSynced(h, t.synced, ff)
+      return e
+    now size = size.add(bytes.length(), saturate)
+  let synced: null | IoError = OtherIoError(message: "sync failed (a test's fault)")
+  if not ff.sync_fail:
+    sy <= h.sync(full: true)
+    now synced = sy
+  if e := synced:
+    _ <= cutBackSynced(h, t.synced, ff)
+    return e
+  Unsynced(size: size, synced: size)
+
+// `lines` (each from logLine) appended at `size` to `h` as one write and
+// synced, giving the log's new size; a failed write or sync cuts the log
+// back to `size`. No lines is no write. The batch path both LogWriter.run
+// (flush) and appendNow write through, so their write, sync and cut-back
+// rules are one.
+fn writeLines(
+  h: FileHandle
+  size: int
+  lines: List<str>
+  ff: LogFault
+) -> int | IoError | NotAppended:
+  if lines.length() == 0: return size
+  bytes = lines.join("").bytes()
+  let wrote: null | IoError = OtherIoError(message: "write failed (a test's fault)")
+  if not ff.write_fail:
+    w <= h.writeAt(size, bytes)
+    now wrote = w
+  if wrote is IoError:
+    back <= cutBackSynced(h, size, ff)
+    if back is IoError: return notAppended(wrote, null, may_remain: true, cut_failed: true)
+    return wrote
+  let synced: null | IoError = OtherIoError(message: "sync failed (a test's fault)")
+  if not ff.sync_fail:
+    s <= h.sync(full: true)
+    now synced = s
+  if synced is IoError:
+    back <= cutBackSynced(h, size, ff)
+    if back is IoError: return notAppended(synced, null, may_remain: true, cut_failed: true)
+    return synced
+  size.add(bytes.length(), saturate)
+
+// Cuts `h` back to `size` after a failed write or sync, and syncs the cut,
+// so a crash after it can't bring the bytes back; the error of either
+// step, or a `LogFault.cut_fail` test's, when the batch's bytes may still
+// be in the file.
+fn cutBackSynced(h: FileHandle, size: int, ff: LogFault) -> null | IoError:
+  if ff.cut_fail: return OtherIoError(message: "cut-back failed (a test's fault)")
+  t <= h.truncate(size)
+  if t is IoError: return t
+  s <= h.sync(full: true)
+  s
+
+// Sends each batch its Synced reply, with compact_due while the log is
+// past `next_due`.
+fn replyAll(batches: List<LogItem>, size: int, next_due: int, durable: bool = true):
+  n = batches.length()
+  for b in batches:
+    _ <= b.reply.trySend(
+      Synced(log_bytes: size, compact_due: size >= next_due, batches: n, durable: durable)
+    )
+
+// A compaction's first half, on a task of its own: the header and the
+// snapshot written as a new log in `next` (mode 0600) and synced; its
+// size, or the error, goes on `done`. The snapshot is `snapshot`'s texts
+// (compact), or (compactLater) the texts that come on `later` a chunk at
+// a time until an empty one ends it.
+fn writeSnapshot[fs, clock](
+  next: str
+  header: str
+  snapshot: List<str>
+  later: Channel<List<str>> | null
+  ff: LogFault
+  done: Channel<int | IoError>
+):
+  got <= snapshotFile(next, header, snapshot, later, ff)
+  // A sender still sending (the snapshot failed part way) gets
+  // ChannelClosed rather than waiting for a reader that has gone.
+  if l := later:
+    let c = l
+    now c.close()
+  _ <= done.send(got)
+
+fn snapshotFile[fs, clock](
+  next: str
+  header: str
+  first: List<str>
+  later: Channel<List<str>> | null
+  ff: LogFault
+) -> int | IoError:
+  // Written and synced a slice of about 4 MiB at a time, and after each
+  // slice the task sleeps twice as long as the slice took (at most 500 ms),
+  // so a compaction takes about a third of the disk, and of a CPU for its
+  // sums, while the writer goes on committing batches. A slice's time
+  // counts its sums, write and sync, not compactLater's waits for chunks,
+  // whose sender paces its own work. Harm prevented: in lib/jobs at 510,000
+  // jobs, a compaction writing flat out took completions from about 800 a
+  // second to about 100 for 2 to 3 s (measured in a bench). When hit, a
+  // compaction takes about three times as long, which only delays the log's
+  // shrinking.
+  await fs.writeBytes(next, Bytes(), mode: 0o600)!
+  h <= fs.open(next, write: true, create: false, noFollow: true)
+  let g = h!
+  let at = 0
+  let failed: IoError | null = null
+  let mut chunk: List<str> = [header]
+  let chunk_bytes = header.length()
+  let slice_started = clock.monoMs()
+  // The time this slice spent waiting for compactLater's chunks.
+  let waited = 0
+  let pending = first
+  let j = 0
+  let source_done = later == null
+  while failed == null:
+    if j >= pending.length() and not source_done:
+      if l := later:
+        waiting = clock.monoMs()
+        came <= l.receive()
+        now waited = waited.add(clock.monoMs().sub(waiting, saturate), saturate)
+        if c := came:
+          (
+            if c.length() == 0:
+              now source_done = true
+            else:
+              checked = checkTexts(c)
+              if checked is LogError:
+                now failed = OtherIoError(message: "the snapshot: " + checked.message)
+              else:
+                now pending = c
+                now j = 0
+          )
+        else:
+          now failed = OtherIoError(
+            message: "the snapshot ended before its end (its build was abandoned)"
+          )
+      continue
+    last = j >= pending.length() and source_done
+    if not last:
+      line = logLine(pending.get(j) ?: "")
+      now chunk.push(line)
+      now chunk_bytes = chunk_bytes.add(line.length(), saturate)
+      now j = j.add(1, saturate)
+    part_stop = ff.compact_stop == 1
+    if chunk_bytes >= syncSliceBytes() or last or part_stop:
+      piece = chunk.join("").bytes()
+      now chunk = []
+      now chunk_bytes = 0
+      w <= g.writeAt(at, piece)
+      if w is IoError:
+        now failed = w
+        break
+      now at = at.add(piece.length(), saturate)
+      if not (ff.compact_stop == 2 and last):
+        sy <= g.sync()
+        if sy is IoError:
+          now failed = sy
+          break
+      if part_stop:
+        now failed = OtherIoError(message: "a crash after part of the snapshot (a test's fault)")
+        break
+      if last: break
+      took = clock.monoMs().sub(slice_started, saturate).sub(waited, saturate)
+      await clock.sleepMs(took.mul(2, saturate).clamp(1, 500))
+      now slice_started = clock.monoMs()
+      now waited = 0
+  now g.close()
+  if f := failed: return f
+  if ff.compact_stop == 2: return OtherIoError(message: "a crash before the sync (a test's fault)")
+  at
+
+// How much of a snapshot is written between syncs (snapshotFile).
+fn syncSliceBytes() -> int:
+  4_194_304
+
+// A compaction's second half, in the writer: the old log's bytes from
+// `tail_from` to `size` (the batches synced since the snapshot was taken)
+// appended to `<path>.compact` after its `snap_bytes`, synced, renamed over
+// `path`, and `dir` synced; the new log's size.
+fn finishCompaction[fs](
+  old: FileHandle
+  size: int
+  tail_from: int
+  snap_bytes: int
+  path: str
+  dir: str
+  ff: LogFault
+) -> int | IoError:
+  next = path + ".compact"
+  let tail = Bytes()
+  let at = tail_from
+  while at < size:
+    got <= old.readAt(at, size.sub(at, saturate).min(pieceBytes()))
+    if got is IoError: return got
+    if got.length() == 0: return OtherIoError(message: "the log ended before its tail")
+    now tail = tail + got
+    now at = at.add(got.length(), saturate)
+  h <= fs.open(next, write: true, create: false, noFollow: true)
+  let g = h!
+  if tail.length() > 0:
+    w <= g.writeAt(snap_bytes, tail)
+    if w is IoError:
+      now g.close()
+      return w
+  synced <= g.sync(full: true)
+  now g.close()
+  synced!
+  if ff.compact_stop == 3:
+    return OtherIoError(message: "a crash before the rename (a test's fault)")
+  await fs.rename(next, path)!
+  if ff.compact_stop == 4:
+    return OtherIoError(message: "a crash before the folder's sync (a test's fault)")
+  await fs.syncDir(dir)!
+  snap_bytes.add(tail.length(), saturate)
+
+// What openLog gives: the replay and the log's writer, whose run the
+// program starts as a task from `replayed.good_bytes`.
+pub struct Opened:
+  replayed: Replayed
+  writer: LogWriter
+
+// Opens the log `<dir>/<name>` of `format`: makes it, mode 0600, with its
+// header when there is none; removes a `.compact` left by a compaction
+// that crashed before its rename; and replays it. `dir` must exist.
+pub fn openLog[fs](
+  dir: str
+  name: str
+  format: LogFormat
+  now_ms: int
+  limit_bytes: int = logLimitBytes()
+  queue_capacity: int in 1..1_000_000 = logQueueCapacity()
+  // A mark an earlier open of this log gave (Replayed.mark): replay only
+  // what follows it, when the log is still that file.
+  from: LogMark | null = null
+) -> Opened | IoError | LogError:
+  path = dir + "/" + name
+  next = path + ".compact"
+  left <= fs.exists(next)
+  if left!:
+    // The removal is synced as the create is, so a crash after openLog
+    // returns can't bring the stale `.compact` back.
+    await fs.remove(next)!
+    await fs.syncDir(dir)!
+  // A log made here starts at generation `now_ms` (0 keeps the header with
+  // none, and the old weakness), so a log deleted and made again has
+  // another generation than a mark taken on the file it replaced, even in
+  // the same inode (LogMark), unless the clock gives that generation again.
+  header = logHeaderLine(format, generation: now_ms.max(0))
+  there <= fs.exists(path)
+  if not there!:
+    await fs.writeAtomic(path, header, mode: 0o600)!
+    await fs.syncDir(dir)!
+  r <= replayLog(path, format, now_ms, from: from)
+  replayed = r!
+  writer = logWriter(
+    dir
+    name
+    format
+    limit_bytes
+    queue_capacity
+    generation: replayed.generation
+  )
+  Opened(replayed: replayed, writer: writer)
+
+// The writer of the log `<dir>/<name>` of `format`, for a program that
+// opens and replays the log itself (lib/jobs, whose logs before lsc/store
+// have no header): openLog gives one too.
+pub fn logWriter(
+  dir: str
+  name: str
+  format: LogFormat
+  limit_bytes: int
+  queue_capacity: int in 1..1_000_000
+  // The generation of the log as replayed (Replayed.generation); null
+  // writes compacted headers with none (LogWriter.generation).
+  generation: int | null = null
+) -> LogWriter:
+  LogWriter(
+    path: dir + "/" + name
+    dir: dir
+    format: format
+    generation: generation
+    queue: Channel<LogItem>(capacity: queue_capacity)
+    capacity: queue_capacity
+    limit_bytes: limit_bytes
+    breaks: Channel<IoError>(capacity: 1)
+  )

@@ -1,0 +1,893 @@
+// `lsc fix`'s `tuple-var-parts` rule, beside `closure-tuple-parts`,
+// `tuple-part-binds` and `tuple-param-parts` (fix_closures.lsc,
+// fix_tuple_binds.lsc): a variable that holds a tuple and is read only by
+// parts, `t.0`, `t.1`, which the parser refuses ("tuple parts are read by
+// destructuring"), is destructured where it is declared.
+//
+//   for t in ts:               for (first_t, second_t) in ts:
+//     _ <= log.out(f'${t.0} ${t.1}')    _ <= log.out(f'${first_t} ${second_t}')
+//
+//   d1 = parseDate(s)!         (first_d1, second_d1, third_d1) = parseDate(s)!
+//   days = toDays(d1.0, d1.1, d1.2)
+//
+// A declaration is a `for t in ...:` head that starts its line, or a
+// binding `t = value` or `let t = value` that starts its line and no
+// bracket or comma of the line above leaves open. The variable's scope is
+// the loop's body (the rest of the line for a body on the `:` line), or,
+// for a binding, the rest of the block it is written in: every later line
+// at or right of the binding's own indent, up to the first line left of it.
+//
+// The rewrite is the same program only where every use of the name in that
+// scope is a part read, so the rule writes nothing, and the `.0` keeps its
+// error, where any other use of the name is there: the name passed,
+// returned, compared, printed or captured whole, a closure parameter, label
+// or other binding of the same name, a reassignment (`now t = ...`), a `mut`
+// or typed declaration (`mut t = ...`, `t: (int, int) = ...`), a part read
+// with `?.` or past `.7`, a part of a part (`t.0.1`), or a declaration of a
+// shape other than the two above. A name that is a member after a `.` is a
+// different name and does not count. A read inside an `f'...'`'s `${...}`
+// counts as any other.
+//
+// The parser knows no types, and the highest part read does not show how
+// many a tuple has: a pattern of the wrong size is a check error `lsc fix`
+// would introduce, and the guard that would revert it is not on main (the test
+// `lsc_fix_leaves_a_tuple_whose_size_the_file_does_not_show`). So the rule
+// writes only where the file shows the size (`fxVarArity`): a tuple literal,
+// a call of a function of the file that returns a tuple type, a call of a
+// method of a type the file declares (`p = s.pair()` where `s` is a
+// `Scanner` the file declares and the file's one `fn pair(self)` returns a
+// tuple type), a string literal's `.cut(sep)` with its `null` taken out, or a loop over
+// a name every declaration of which in its function (or, where the function
+// declares none, in the file) shows one size,
+// `List<(A, B)>`, a list literal of tuple literals, `List<(A, B)>()`, or a
+// chain of methods that keep the elements on a name that shows one
+// (`xs = ys.sortedWith(...)`, `now out = out.slice(0, n) ?: []`), or over
+// such a chain (`for t in xs.reversed().take(3)`), or over a `map` of a
+// closure whose body is a tuple literal (`fxNameSizes`, `fxListValueSize`);
+// the pattern has one name for each part, `_` for each not read. A name of
+// the file or its module that is a function named like a method of the
+// chain, a receiver that is not a value of the file's own types, and a chain
+// of names that comes back to itself show nothing. A part's name is `first_t`,
+// `second_t`, ... (`fxPartNames`), which no file of the module writes.
+// A `let` goes, as a tuple binds with no `let`.
+
+// A variable's declaration the rule can destructure: the token of its
+// name, the token where the written pattern starts (the name's, or the
+// `let` before it), and the token after its scope's last.
+struct FxVarDecl:
+  name: int
+  from: int
+  end: int
+
+// Whether token `i` starts its line: the token's own `first` flag, not a
+// comparison of its line with the previous token's, which the lines of a
+// multi-line string fool (a token inside its `${...}` is on a later line
+// than the string token, which holds the line the string opens on). The
+// first token of a `${...}` expression is `first` of the tokens `rfEditable`
+// lexes for it, so it counts only where it is not inside an expression of
+// an interpolated string before it. Those tokens follow their string inside
+// the same module item, which starts with a token first on its line at
+// column 1, and none of them is at column 1: the walk back stops there.
+fn fxStartsLine(tokens: RfTokens, i: int) -> bool:
+  if i <= 0: return true
+  t = tokens.list.get(i) ?: return false
+  if not t.first: return false
+  let j = i.sub(1, saturate)
+  while j > 0:
+    u = tokens.list.get(j) ?: break
+    if u.kind == "interpolated":
+      for part in u.parts:
+        if part.expression and part.line == t.line and part.col <= t.col:
+          end = part.col.add(charCount(part.data, 0, part.data.length()), saturate)
+          if t.col < end: return false
+    if u.first and u.col == 1: break
+    now j = j.sub(1, saturate)
+  true
+
+// The first token from `at` on that starts a line at a column left of
+// `limit` (or, with `inclusive`, at it): where a block ends. A token that
+// comes from inside a string's `${...}` (`rfEditable` lists it after its
+// string, at its file position, before the end of the string's last
+// expression, which closes on the line it opens on) is part of the
+// string's line, not a line of its own, so a multi-line string whose
+// expression starts a later line at the margin does not end the block.
+fn fxScopeEnd(tokens: RfTokens, at: int, limit: int, inclusive: bool) -> int:
+  let k = at
+  let skip_line = 0
+  let skip_col = 0
+  while true:
+    t = tokens.list.get(k) ?: return k
+    if t.kind == "eof": return k
+    inside = t.line < skip_line or (t.line == skip_line and t.col < skip_col)
+    if not inside and t.kind == "interpolated":
+      for part in t.parts:
+        if part.expression:
+          now skip_line = part.line
+          now skip_col = part.col.add(charCount(part.data, 0, part.data.length()), saturate)
+    if not inside and t.first and (t.col < limit or (inclusive and t.col == limit)): return k
+    now k = k.add(1, saturate)
+  k
+
+// The declaration that the name token `i` is, where it is one of the two
+// shapes (the comment above) and its scope ends past `at`; else null.
+fn fxVarDecl(tokens: RfTokens, i: int, at: int) -> FxVarDecl | null:
+  prev = i.sub(1, saturate)
+  if fxKind(tokens, prev) == "for" and fxKind(tokens, i.add(1, saturate)) == "in":
+    if not fxStartsLine(tokens, prev): return null
+    head = tokens.list.get(i) ?: return null
+    // The `:` that ends the head, at the depth of the head, on its line.
+    let j = i.add(2, saturate)
+    let depth = 0
+    while true:
+      t = tokens.list.get(j) ?: return null
+      if t.kind == "eof" or t.line != head.line: return null
+      if t.kind == "(" or t.kind == "[" or t.kind == "{": now depth = depth.add(1, saturate)
+      if t.kind == ")" or t.kind == "]" or t.kind == "}": now depth = depth.sub(1, saturate)
+      if t.kind == ":" and depth == 0: break
+      now j = j.add(1, saturate)
+    body = j.add(1, saturate)
+    first = tokens.list.get(body) ?: return null
+    let end = body
+    if first.kind != "eof" and first.line == head.line:
+      // A body on the `:` line ends with the line.
+      while true:
+        t = tokens.list.get(end) ?: break
+        if t.kind == "eof" or t.line != head.line: break
+        now end = end.add(1, saturate)
+    else:
+      now end = fxScopeEnd(tokens, body, fxLineIndent(tokens, prev), true)
+    if at >= end: return null
+    return FxVarDecl(name: i, from: i, end: end)
+  let from = i
+  if fxKind(tokens, prev) == "let": now from = prev
+  if not fxStartsLine(tokens, from): return null
+  if fxKind(tokens, i.add(1, saturate)) != "=": return null
+  // Not the continuation of a bracket or a list the line above leaves open.
+  before = fxKind(tokens, from.sub(1, saturate))
+  if from > 0 and (before == "(" or before == "[" or before == "{" or before == ","): return null
+  indent = (tokens.list.get(from) ?: return null).col
+  // The margin is the module's items, not a block's bindings.
+  if indent < 2:
+    return null
+  end = fxScopeEnd(tokens, i.add(1, saturate), indent, false)
+  if at >= end: return null
+  FxVarDecl(name: i, from: from, end: end)
+
+// The size of the tuple the declaration `decl` binds, where the file shows
+// it, else 0: a binding of a tuple literal, `t = ("a", 1, true)`; of a call
+// of a function of the file declared `-> (A, B, C)` (or `-> (A, B) | E`
+// with the call's `!`); of a call of the file's own method, `p.parseLine()`
+// (`fxBoundArity`); and a `for` over a name `xs` whose every declaration
+// in its function (or, where the function declares none, in the file) shows
+// the same size, or over a call chain that keeps its
+// elements (`xs.sorted().take(3)`, `fxListValueSize`). Every declaration of
+// the name in the function counts, a parameter or a field as much as a
+// binding, a call's label `f(xs: xs)` not at all (`fxNameSizes`).
+fn fxVarArity(tokens: RfTokens, decl: FxVarDecl, module_texts: List<str>) -> int:
+  let n = decl.name.add(1, saturate)
+  if fxKind(tokens, n) == "=": return fxBoundArity(tokens, n.add(1, saturate), module_texts)
+  if fxKind(tokens, n) != "in": return 0
+  src = n.add(1, saturate)
+  if fxKind(tokens, src) == "name" and fxKind(tokens, src.add(1, saturate)) == ":":
+    return fxNameSizes(tokens, src, module_texts, 0)
+  size = fxListValueSize(tokens, src, module_texts, 0, "", true)
+  if size >= 2: size else: 0
+
+// Whether the name token `i`, right after a `(` or `,`, followed by `:`,
+// is a label of a call's or a struct literal's argument list, which
+// declares nothing (`f(rows: rows)`, `Row(rows: rows)`), and not a parameter
+// of a function's signature (`fn f(rows: T)`, `fn f[log](rows: T)`,
+// `fn f<T>(rows: T)`) or of a closure (`(rows: T) => ...`). The innermost
+// open `(` decides: a call's follows a name that no `fn` precedes, or a
+// `)` or a `]` that closes the callee.
+fn fxCallLabel(tokens: RfTokens, i: int) -> bool:
+  let depth = 0
+  let k = i.sub(1, saturate)
+  while k > 0:
+    kind = fxKind(tokens, k)
+    if kind == ")" or kind == "]" or kind == "}": now depth = depth.add(1, saturate)
+    if kind == "(" or kind == "[" or kind == "{":
+      if depth == 0: break
+      now depth = depth.sub(1, saturate)
+    now k = k.sub(1, saturate)
+  if fxKind(tokens, k) != "(": return false
+  close = fxMatching(tokens, k, "(", ")")
+  if close < 0 or fxKind(tokens, close.add(1, saturate)) == "=>": return false
+  before = k.sub(1, saturate)
+  kind = fxKind(tokens, before)
+  if kind == ")": return true
+  let callee = before
+  if kind == "]":
+    now callee = fxMatchingBack(tokens, before).sub(1, saturate)
+  elif kind == ">":
+    let angle = 0
+    let j = before
+    while j > 0:
+      if fxKind(tokens, j) == ">": now angle = angle.add(1, saturate)
+      if fxOpensAngle(tokens, j): now angle = angle.sub(1, saturate)
+      if angle == 0: break
+      now j = j.sub(1, saturate)
+    if angle != 0: return false
+    now callee = j.sub(1, saturate)
+  elif kind != "name":
+    return false
+  if fxKind(tokens, callee) != "name": return false
+  fxKind(tokens, callee.sub(1, saturate)) != "fn"
+
+// How the name token `i`, not after a `.`, is used: -1 a read, 0 a
+// declaration of a shape the scan does not show a size or a type for, 1
+// `name: T` (a binding's type, a parameter, a field; a call's label is a
+// read), 2 `name = value`
+// (with or without `let`, `mut` or `now`).
+fn fxOccurrenceKind(tokens: RfTokens, i: int) -> int:
+  b = fxKind(tokens, i.sub(1, saturate))
+  next = fxKind(tokens, i.add(1, saturate))
+  // A `:` after the name declares it only where the name starts its
+  // line (a field, a binding's type) or follows `(`, `,`, `let`, `mut`,
+  // `now` or `const` (a parameter or a constant; a call's or a struct
+  // literal's label is a read, `fxCallLabel`); `for t in xs:` and
+  // `if ok and xs:` read it.
+  bt = fxText(tokens, i.sub(1, saturate))
+  lead = b == "let" or b == "mut" or b == "now" or bt == "const"
+  declares = fxStartsLine(tokens, i) or b == "(" or b == "," or lead
+  reads = next == "." or next == "?." or next == "[" or next == "("
+  if next == ":" and declares:
+    // A label of a call's argument is a read of nothing, not a declaration.
+    // So is one on a line of its own in a multi-line argument list, which
+    // the formatter writes with no commas.
+    if (b == "(" or b == "," or fxStartsLine(tokens, i)) and fxCallLabel(tokens, i):
+      return -1
+    return 1
+  if next == "=": return 2
+  if next == "<=" or next == "<:=" or next == ":=" or next == "=>": return 0
+  if fxInForHead(tokens, i): return 0
+  if (b == "(" or b == ",") and fxInPattern(tokens, i): return 0
+  // A statement that starts with the name and does not read a member, an
+  // element or a call of it: a binding form not named above, or the list
+  // used whole (a last line `xs`, an argument `xs,` on its own line).
+  // Either way the size is not shown.
+  alone = fxStartsLine(tokens, i) or lead
+  if alone and not reads: return 0
+  -1
+
+// The size of the tuples in the list the name token `at` reads, where every
+// other occurrence of its name in the function that holds `at` (or, where
+// that function declares none, in the file) is a read or a declaration that
+// shows that one size: `xs: List<(A, B)>` (a binding's type, a parameter,
+// a field), `xs = [(a, b), ...]`, `xs = List<(A, B)>()` (with or without
+// `let`, `mut` or `now`), or `xs = ys.sortedWith(...)` where `ys` shows
+// one (`fxListValueSize`; `out = out.sortedWith(...)` shows the size of
+// the other declarations of `out`). Any other declaration makes it 0:
+// `xs = load()`, `xs: Rows` (a parameter or field of another type, or
+// `const xs: T`), a name a `for` head binds (`for xs in`, `for k, xs in`,
+// `for (a, xs) in`), a wait-binding (`xs <= f()`, `(a, xs) <= f()`),
+// `xs <:= ...`, `xs := ...`, a closure's parameter (`xs =>`, `(k, xs) =>`),
+// a name in a pattern (`(a, xs) = ...`), and any statement that starts with
+// the name and does not read a member, an element or a call of it; so do
+// two sizes, and none. (`catch` binds no name; `as` is a cast.) A chain of
+// `depth` names deep is 0.
+fn fxNameSizes(tokens: RfTokens, at: int, module_texts: List<str>, depth: int) -> int:
+  // A name a function declares is that function's: LightScript binds no
+  // name twice in a scope or an inner one, so the declarations in the
+  // function that holds `at` show its size, whatever another function
+  // calls its own `xs`. Where the function declares none (a constant of
+  // the module, say), every declaration in the file counts; where it
+  // declares the name and a declaration shows no size, or two sizes, the
+  // name shows none, whatever the file's other functions declare.
+  let lo = at
+  while lo > 0 and not fxFnStartsDecl(tokens, lo):
+    now lo = lo.sub(1, saturate)
+  let hi = at.add(1, saturate)
+  while hi < tokens.list.length() and not fxFnStartsDecl(tokens, hi):
+    now hi = hi.add(1, saturate)
+  local = fxNameSizesIn(tokens, at, module_texts, depth, lo, hi)
+  if local < 0: return 0
+  if local > 0: return local
+  whole = fxNameSizesIn(tokens, at, module_texts, depth, 0, tokens.list.length())
+  if whole > 0: whole else: 0
+
+// Whether token `i` is the `fn` of a function declaration: it starts its
+// line, or only `pub`, `pub(package)` or `gpu` come before it on the line (a
+// `fn` in a function type, as `f: fn(int) -> int`, does not).
+fn fxFnStartsDecl(tokens: RfTokens, i: int) -> bool:
+  if fxKind(tokens, i) != "fn": return false
+  let k = i
+  while not fxStartsLine(tokens, k):
+    now k = k.sub(1, saturate)
+    w = fxText(tokens, k)
+    // `pub(package)`: walk over `)`, `package` and `(` to its `pub`, and
+    // only when the three really form the mark.
+    if w == ")":
+      mark = k.sub(3, saturate)
+      if fxPastVisibility(tokens, mark) != k.add(1, saturate) or k < 3: return false
+      now k = mark
+    elif w != "pub" and w != "gpu":
+      return false
+  true
+
+// `fxNameSizes` over the tokens `lo` to before `hi`: the one size every
+// declaration there shows, -1 where a declaration shows none or two sizes
+// (refused), 0 where there is no declaration there.
+fn fxNameSizesIn(
+  tokens: RfTokens
+  at: int
+  module_texts: List<str>
+  depth: int
+  lo: int
+  hi: int
+) -> int:
+  if depth > 4: return -1
+  xs = fxText(tokens, at)
+  let found = 0
+  let i = lo
+  while i < hi:
+    if fxKind(tokens, i) == "name" and fxText(tokens, i) == xs and i != at:
+      b = fxKind(tokens, i.sub(1, saturate))
+      if b != "." and b != "?.":
+        occurrence = fxOccurrenceKind(tokens, i)
+        let size = -1
+        if occurrence == 0:
+          now size = 0
+        elif occurrence == 1:
+          now size = 0
+          if (
+            fxText(tokens, i.add(2, saturate)) == "List"
+            and fxKind(tokens, i.add(3, saturate)) == "<"
+            and fxKind(tokens, i.add(4, saturate)) == "("
+          ):
+            open = i.add(4, saturate)
+            close = fxMatching(tokens, open, "(", ")")
+            if close > open and fxKind(tokens, close.add(1, saturate)) == ">":
+              now size = fxTupleSize(tokens, open, close)
+        elif occurrence == 2:
+          now size = 0
+          if fxKindsAt(tokens, i.add(2, saturate), ["[", "]"]):
+            // An empty list, `xs = []`: the size its pushes show.
+            now size = 0
+            if fxValueEnds(tokens, i.add(3, saturate), false):
+              now size = fxPushSize(tokens, xs, module_texts, lo, hi)
+          elif fxKind(tokens, i.add(2, saturate)) == "[":
+            now size = fxBoundArity(tokens, i.add(3, saturate), module_texts)
+          elif (
+            fxText(tokens, i.add(2, saturate)) == xs
+            and fxKindsAt(tokens, i.add(3, saturate), ["+", "[", "("])
+          ):
+            // `xs = xs + [(a, b)]`: the tuple literal it adds.
+            now size = 0
+            list_close = fxMatching(tokens, i.add(4, saturate), "[", "]")
+            if list_close > 0 and fxValueEnds(tokens, list_close, false):
+              now size = fxBoundArity(tokens, i.add(5, saturate), module_texts)
+          else:
+            now size = fxListValueSize(tokens, i.add(2, saturate), module_texts, depth, xs, false)
+        if size == 0 or size == 1: return -1
+        if size >= 2:
+          if found != 0 and found != size: return -1
+          now found = size
+    now i = i.add(1, saturate)
+  found
+
+// The size every `xs.push((a, b))` of the name `xs` pushes in the tokens
+// `lo` to before `hi` (the function that declares `xs = []`, as
+// `fxNameSizes` finds it, or the whole file in its fallback for a name the
+// use's function does not declare), a tuple literal each, or 0
+// where there is no push, a push of anything but a tuple literal, or two
+// sizes; and 0 where the list gets elements any other way there: `now xs.insert(...)`,
+// `now xs.tryPush(...)`, or a declaration or assignment of `xs` other than
+// the `xs = []` and a chain that keeps its elements without `concat`
+// (`now xs = xs.concat(ys)` may add tuples of another size).
+fn fxPushSize(tokens: RfTokens, xs: str, module_texts: List<str>, lo: int, hi: int) -> int:
+  let found = 0
+  let i = lo
+  while i < hi:
+    if fxKind(tokens, i) == "name" and fxText(tokens, i) == xs:
+      b = fxKind(tokens, i.sub(1, saturate))
+      if b != "." and b != "?.":
+        if fxKindsAt(tokens, i.add(1, saturate), [".", "name", "("]):
+          method = fxText(tokens, i.add(2, saturate))
+          if method == "insert" or method == "tryPush": return 0
+          if method == "push":
+            open = i.add(3, saturate)
+            close = fxMatching(tokens, open, "(", ")")
+            if close < 0 or fxKind(tokens, open.add(1, saturate)) != "(": return 0
+            t_close = fxMatching(tokens, open.add(1, saturate), "(", ")")
+            if t_close.add(1, saturate) != close: return 0
+            size = fxValueSize(tokens, open.add(1, saturate), t_close)
+            if size < 2 or (found != 0 and found != size): return 0
+            now found = size
+        elif (
+          fxOccurrenceKind(tokens, i) != -1
+          and not fxKindsAt(tokens, i.add(1, saturate), ["=", "[", "]"])
+        ):
+          // `now xs = xs.sortedWith(...)` keeps the elements; any other
+          // declaration or assignment, `now xs = xs.concat(ys)` among
+          // them, may add tuples of another size.
+          let kept = fxOccurrenceKind(tokens, i) == 2
+          if kept:
+            now kept = fxListValueSize(tokens, i.add(2, saturate), module_texts, 0, xs, false) == -1
+          // The chain's methods, as `fxListValueSize` walks them: `concat`
+          // adds the elements of another list.
+          let k = i.add(3, saturate)
+          while kept and fxKindsAt(tokens, k, [".", "name", "("]):
+            if fxText(tokens, k.add(1, saturate)) == "concat": now kept = false
+            close = fxMatching(tokens, k.add(2, saturate), "(", ")")
+            if close < 0: now kept = false
+            now k = close.add(1, saturate)
+          if not kept: return 0
+    now i = i.add(1, saturate)
+  found
+
+// Whether a function named `name` is declared in the file or in another
+// file of its module (true where one does not lex).
+fn fxFnDeclared(tokens: RfTokens, module_texts: List<str>, name: str) -> bool:
+  let i = 0
+  while i < tokens.list.length():
+    if fxKind(tokens, i) == "fn" and fxText(tokens, i.add(1, saturate)) == name: return true
+    now i = i.add(1, saturate)
+  fxFnDeclaredOutside(tokens, module_texts, name)
+
+// Whether the value that ends at token `last` ends there: its line ends
+// (and no `.` line goes on with it), or, in a `for` head, a `:` follows.
+fn fxValueEnds(tokens: RfTokens, last: int, in_head: bool) -> bool:
+  next = tokens.list.get(last.add(1, saturate)) ?: return true
+  here = tokens.list.get(last) ?: return false
+  if in_head: return next.kind == ":" and next.line == here.line
+  if next.kind == "eof": return true
+  next.line > here.line and next.kind != "." and next.kind != "?."
+
+// The List methods whose result has the elements of the receiver's list.
+fn fxKeepsElements(method: str) -> bool:
+  if method == "sorted" or method == "sortedWith" or method == "sortedBy": return true
+  if method == "reversed" or method == "unique" or method == "repeat": return true
+  if method == "filter" or method == "take" or method == "drop": return true
+  method == "slice" or method == "concat"
+
+// The size of the tuples a list-valued expression has, starting at token
+// `at` and ending its line (in a `for` head, before the `:`), where the
+// file shows it, else 0; -1 where the value is only a chain on the name
+// `owner` it is bound to (`out = out.sortedWith(...)`: no size of its own).
+//   - `List<(A, B)>()`;
+//   - a name `ys`, or a chain of methods that keep their elements on it
+//     (`fxKeepsElements`; `?: []` after the chain is `slice`'s null), where
+//     `ys` shows a size (`fxNameSizes`);
+//   - a chain whose last method is `map` with one closure whose body is a
+//     tuple literal, `.map((w, c) => (c, w))`, then any keeping methods:
+//     the closure gives the elements, whatever the receiver is.
+// A function of the file or its module named like a method of the chain
+// may be what the call is, so any such name gives 0.
+fn fxListValueSize(
+  tokens: RfTokens
+  at: int
+  module_texts: List<str>
+  depth: int
+  owner: str
+  in_head: bool
+) -> int:
+  if fxText(tokens, at) == "List" and fxKind(tokens, at.add(1, saturate)) == "<":
+    open = at.add(2, saturate)
+    if fxKind(tokens, open) != "(": return 0
+    close = fxMatching(tokens, open, "(", ")")
+    if close < 0 or fxKind(tokens, close.add(1, saturate)) != ">": return 0
+    if fxKind(tokens, close.add(2, saturate)) != "(": return 0
+    if fxKind(tokens, close.add(3, saturate)) != ")": return 0
+    if not fxValueEnds(tokens, close.add(3, saturate), in_head): return 0
+    return fxTupleSize(tokens, open, close)
+  if fxKind(tokens, at) != "name": return 0
+  mut methods: List<int> = []
+  let last = at
+  let k = at.add(1, saturate)
+  while fxKindsAt(tokens, k, [".", "name", "("]):
+    close = fxMatching(tokens, k.add(2, saturate), "(", ")")
+    if close < 0: return 0
+    now methods.push(k.add(1, saturate))
+    now last = close
+    now k = close.add(1, saturate)
+  if methods.length() > 0 and fxKindsAt(tokens, k, ["?:", "[", "]"]): now last = k.add(2, saturate)
+  if not fxValueEnds(tokens, last, in_head): return 0
+  let m = methods.length()
+  while m > 0:
+    now m = m.sub(1, saturate)
+    at_m = methods.get(m) ?: return 0
+    method = fxText(tokens, at_m)
+    if fxFnDeclared(tokens, module_texts, method): return 0
+    if method == "map": return fxMapSize(tokens, at_m.add(1, saturate))
+    // The library's `m.entries()`, `xs.enumerate()` and `xs.zip(ys)` are
+    // lists of two-part tuples, whatever they are called on.
+    if method == "entries" or method == "enumerate" or method == "zip":
+      return 2
+    if not fxKeepsElements(method): return 0
+  if fxText(tokens, at) == owner: return -1
+  fxNameSizes(tokens, at, module_texts, depth.add(1, saturate))
+
+// The parts of the tuple literal that the one closure argument of the call
+// whose `(` is at `open` returns, `x => (a, b)` or `(k, v) => (v, k)`: its
+// body is a parenthesized literal that closes the call; else 0.
+fn fxMapSize(tokens: RfTokens, open: int) -> int:
+  close = fxMatching(tokens, open, "(", ")")
+  if close < 0: return 0
+  let depth = 0
+  let k = open.add(1, saturate)
+  while k < close:
+    kind = fxKind(tokens, k)
+    if kind == "(" or kind == "[" or kind == "{": now depth = depth.add(1, saturate)
+    if kind == ")" or kind == "]" or kind == "}": now depth = depth.sub(1, saturate)
+    if kind == "=>" and depth == 0: break
+    now k = k.add(1, saturate)
+  if k >= close: return 0
+  body = k.add(1, saturate)
+  if fxKind(tokens, body) != "(": return 0
+  body_close = fxMatching(tokens, body, "(", ")")
+  if body_close != close.sub(1, saturate): return 0
+  fxValueSize(tokens, body, body_close)
+
+// Whether the name token `i` is among the names a `for` head binds, before
+// its `in`: `for xs in`, `for k, xs in`, `for (a, xs) in`.
+fn fxInForHead(tokens: RfTokens, i: int) -> bool:
+  t = tokens.list.get(i) ?: return false
+  let k = i
+  while k > 0:
+    now k = k.sub(1, saturate)
+    p = tokens.list.get(k) ?: return false
+    if p.line != t.line: return false
+    if p.kind == "in": return false
+    if p.kind == "for": return true
+  false
+
+// Whether the name token `i`, after a `(` or `,`, is in a parenthesized
+// pattern or a closure's parameters: the `(` that holds it closes before
+// `=>`, `=`, `<=`, `<:=` or `in`.
+fn fxInPattern(tokens: RfTokens, i: int) -> bool:
+  let depth = 0
+  let k = i.sub(1, saturate)
+  while k > 0:
+    kind = fxKind(tokens, k)
+    if kind == ")" or kind == "]" or kind == "}": now depth = depth.add(1, saturate)
+    if kind == "(" or kind == "[" or kind == "{":
+      if depth == 0:
+        if kind != "(": return false
+        close = fxMatching(tokens, k, "(", ")")
+        if close < 0: return true
+        after = fxKind(tokens, close.add(1, saturate))
+        if after == "=>" or after == "=" or after == "in": return true
+        return after == "<=" or after == "<:="
+      now depth = depth.sub(1, saturate)
+    now k = k.sub(1, saturate)
+  false
+
+// The parts of the tuple literal `(` at `open` to `)` at `close`: one more
+// than its commas outside any inner `(`, `[` or `{`; or 0 where a `<` or
+// `>` stands outside them, which may be a comparison (`(n < 3, m)`) or a
+// type's arguments (`(Map<int, str>(), 1)`), so its commas do not show the
+// size. (`fxTupleSize` is for a tuple type, where `<...>` is a bracket.)
+fn fxValueSize(tokens: RfTokens, open: int, close: int) -> int:
+  let depth = 0
+  let commas = 0
+  let i = open.add(1, saturate)
+  while i < close:
+    k = fxKind(tokens, i)
+    if k == "(" or k == "[" or k == "{": now depth = depth.add(1, saturate)
+    if k == ")" or k == "]" or k == "}": now depth = depth.sub(1, saturate)
+    if depth == 0 and (k == "<" or k == ">"): return 0
+    if k == "," and depth == 0: now commas = commas.add(1, saturate)
+    now i = i.add(1, saturate)
+  commas.add(1, saturate)
+
+// The size of the tuple that an element of a list is, for the value that
+// starts at the name token `at` and ends its line: `xs[i]`, or `xs.get(i)!`,
+// `xs.last()!`, `xs.first()!`, where every declaration of `xs` in its function
+// (or, where it declares none, in the file) shows one size (`fxNameSizes`; a Map or a name the file does not type
+// shows none, so 0). -1 where the value is none of these shapes.
+fn fxElementAccessSize(tokens: RfTokens, at: int, module_texts: List<str>) -> int:
+  if fxKind(tokens, at.add(1, saturate)) == "[":
+    close = fxMatching(tokens, at.add(1, saturate), "[", "]")
+    if close < 0: return 0
+    if not fxValueEnds(tokens, close, false): return 0
+    return fxNameSizes(tokens, at, module_texts, 1)
+  if not fxKindsAt(tokens, at.add(1, saturate), [".", "name", "("]): return -1
+  callee = fxText(tokens, at.add(2, saturate))
+  if callee != "get" and callee != "last" and callee != "first": return -1
+  if fxFnDeclared(tokens, module_texts, callee): return -1
+  close = fxMatching(tokens, at.add(3, saturate), "(", ")")
+  if close < 0 or fxKind(tokens, close.add(1, saturate)) != "!": return -1
+  if not fxValueEnds(tokens, close.add(1, saturate), false): return -1
+  fxNameSizes(tokens, at, module_texts, 1)
+
+// The parts of the tuple that the value starting at token `at` is, where
+// the file shows it (`fxVarArity`) and the value ends its line; else 0.
+fn fxBoundArity(tokens: RfTokens, at: int, module_texts: List<str>) -> int:
+  if fxKind(tokens, at) == "(":
+    close = fxMatching(tokens, at, "(", ")")
+    if close < 0: return 0
+    // In a list literal's first item, the tuple is followed by `,` or `]`.
+    after = fxKind(tokens, close.add(1, saturate))
+    last = tokens.list.get(close) ?: return 0
+    next = tokens.list.get(close.add(1, saturate)) ?: return 0
+    size = fxValueSize(tokens, at, close)
+    if size >= 2 and (next.kind == "eof" or next.line > last.line or after == "," or after == "]"):
+      return size
+    return 0
+  if fxKind(tokens, at) == "string": return fxCutArity(tokens, at, module_texts)
+  if fxKind(tokens, at) != "name": return 0
+  elem = fxElementAccessSize(tokens, at, module_texts)
+  if elem >= 0: return elem
+  if fxKind(tokens, at.add(1, saturate)) != "(" and fxKind(tokens, at.add(1, saturate)) != ".":
+    return fxAliasArity(tokens, at)
+  let call_open = at.add(1, saturate)
+  let callee = fxText(tokens, at)
+  // A method of a type the file declares: `p.parseLine()`.
+  let method = false
+  if fxKind(tokens, call_open) == "." and fxKind(tokens, at.add(2, saturate)) == "name":
+    now call_open = at.add(3, saturate)
+    now callee = fxText(tokens, at.add(2, saturate))
+    now method = true
+    if fxFnDeclaredOutside(tokens, module_texts, callee): return 0
+    if not fxOwnReceiver(tokens, at): return 0
+  if fxKind(tokens, call_open) != "(": return 0
+  call_close = fxMatching(tokens, call_open, "(", ")")
+  if call_close < 0: return 0
+  let end = call_close
+  let bang = false
+  if fxKind(tokens, end.add(1, saturate)) == "!":
+    now bang = true
+    now end = end.add(1, saturate)
+  tail = tokens.list.get(end.add(1, saturate)) ?: return 0
+  last_call = tokens.list.get(end) ?: return 0
+  if tail.kind != "eof" and tail.line == last_call.line: return 0
+  let found = 0
+  let i = 0
+  while i < tokens.list.length():
+    if fxKind(tokens, i) == "fn" and fxText(tokens, i.add(1, saturate)) == callee:
+      let open = i.add(2, saturate)
+      if fxKind(tokens, open) == "[": now open = fxMatching(tokens, open, "[", "]").add(1, saturate)
+      if fxKind(tokens, open) != "(": return 0
+      if method:
+        // A method takes `self` or `mut self` first.
+        let first = open.add(1, saturate)
+        if fxKind(tokens, first) == "mut": now first = first.add(1, saturate)
+        if fxText(tokens, first) != "self": return 0
+      close = fxMatching(tokens, open, "(", ")")
+      if close < 0 or fxKind(tokens, close.add(1, saturate)) != "->": return 0
+      t_open = close.add(2, saturate)
+      if fxKind(tokens, t_open) != "(": return 0
+      t_close = fxMatching(tokens, t_open, "(", ")")
+      if t_close < 0: return 0
+      follow = fxKind(tokens, t_close.add(1, saturate))
+      if follow != ":" and not (follow == "|" and bang): return 0
+      size = fxTupleSize(tokens, t_open, t_close)
+      if size < 2 or found != 0: return 0
+      now found = size
+    now i = i.add(1, saturate)
+  found
+
+// The parts of the tuple that the name `p` at token `at` is an alias of,
+// as in `pair = parsed` (the value ends its line): where the nearest
+// binding of `p`, `p = f(...)`, is a call of the one function `f` of the
+// file declared `-> (A, B) | E` (a tuple, then one error type), the tuple's
+// size. With no `!` the call's value is that union, so `parsed.0` is an
+// error until a check such as `is E` narrows it, and the alias, bound after
+// the narrowing, is the tuple: its size is the tuple's. Else 0.
+fn fxAliasArity(tokens: RfTokens, at: int) -> int:
+  if not fxValueEnds(tokens, at, false): return 0
+  name = fxText(tokens, at)
+  let i = at
+  while i > 0:
+    now i = i.sub(1, saturate)
+    if fxKind(tokens, i) == "fn": return 0
+    if fxKind(tokens, i) != "name" or fxText(tokens, i) != name: continue
+    b = fxKind(tokens, i.sub(1, saturate))
+    if b == "." or b == "?.": continue
+    if fxOccurrenceKind(tokens, i) == -1: continue
+    decl = fxVarDecl(tokens, i, at)
+    if decl == null: return 0
+    if fxKind(tokens, i.add(1, saturate)) != "=": return 0
+    callee_at = i.add(2, saturate)
+    if fxKind(tokens, callee_at) != "name": return 0
+    open = callee_at.add(1, saturate)
+    if fxKind(tokens, open) != "(": return 0
+    close = fxMatching(tokens, open, "(", ")")
+    if close < 0 or not fxValueEnds(tokens, close, false): return 0
+    callee = fxText(tokens, callee_at)
+    let found = 0
+    let k = 0
+    while k < tokens.list.length():
+      if fxKind(tokens, k) == "fn" and fxText(tokens, k.add(1, saturate)) == callee:
+        let f_open = k.add(2, saturate)
+        if fxKind(tokens, f_open) == "[":
+          now f_open = fxMatching(tokens, f_open, "[", "]").add(1, saturate)
+        if fxKind(tokens, f_open) != "(" or found != 0: return 0
+        f_close = fxMatching(tokens, f_open, "(", ")")
+        if f_close < 0 or fxKind(tokens, f_close.add(1, saturate)) != "->": return 0
+        t_open = f_close.add(2, saturate)
+        if fxKind(tokens, t_open) != "(": return 0
+        t_close = fxMatching(tokens, t_open, "(", ")")
+        if t_close < 0 or fxKind(tokens, t_close.add(1, saturate)) != "|": return 0
+        if fxKind(tokens, t_close.add(2, saturate)) != "name": return 0
+        if fxKind(tokens, t_close.add(3, saturate)) != ":": return 0
+        now found = fxTupleSize(tokens, t_open, t_close)
+      now k = k.add(1, saturate)
+    if found < 2: return 0
+    return found
+  0
+
+// `s.cut(sep)` of a string literal `s`, the library's `(String, String) |
+// null`, with its `null` taken out by a `!` or by `?: return`, `?: continue`
+// or `?: break` to the line's end: 2 parts; 0 where a function of the file
+// or its module is named `cut` (item 10 of `lsc doc strings`).
+fn fxCutArity(tokens: RfTokens, at: int, module_texts: List<str>) -> int:
+  if not fxKindsAt(tokens, at.add(1, saturate), [".", "name"]): return 0
+  if fxText(tokens, at.add(2, saturate)) != "cut": return 0
+  open = at.add(3, saturate)
+  if fxKind(tokens, open) != "(": return 0
+  close = fxMatching(tokens, open, "(", ")")
+  if close < 0: return 0
+  let last = close.add(1, saturate)
+  if fxKind(tokens, last) == "?:":
+    leave = fxKind(tokens, last.add(1, saturate))
+    if leave != "return" and leave != "continue" and leave != "break": return 0
+    // The line's last token.
+    now last = last.add(1, saturate)
+    here = tokens.list.get(last) ?: return 0
+    while true:
+      next = tokens.list.get(last.add(1, saturate)) ?: break
+      if next.kind == "eof" or next.line != here.line: break
+      now last = last.add(1, saturate)
+  elif fxKind(tokens, last) != "!":
+    return 0
+  if not fxValueEnds(tokens, last, false): return 0
+  if fxFnDeclared(tokens, module_texts, "cut"): return 0
+  2
+
+// Whether the module's other files declare a function named `name`.
+fn fxFnDeclaredOutside(tokens: RfTokens, module_texts: List<str>, name: str) -> bool:
+  for text in module_texts:
+    lexed = lex(text)
+    if lexed is Diagnostic: return true
+    let j = 0
+    while j < lexed.length():
+      t = lexed.get(j) ?: break
+      n = lexed.get(j.add(1, saturate)) ?: break
+      if t.kind == "fn" and n.text == name: return true
+      now j = j.add(1, saturate)
+  false
+
+// Whether the tokens from `at` on have the kinds `kinds`, one for each.
+fn fxKindsAt(tokens: RfTokens, at: int, kinds: List<str>) -> bool:
+  let k = 0
+  while k < kinds.length():
+    if fxKind(tokens, at.add(k, saturate)) != (kinds.get(k) ?: ""): return false
+    now k = k.add(1, saturate)
+  true
+
+// Whether the name `Type` is a struct, enum or interface the file declares.
+fn fxDeclaresType(tokens: RfTokens, type_name: str) -> bool:
+  let i = 0
+  while i < tokens.list.length():
+    word = fxText(tokens, i)
+    declares = word == "struct" or word == "enum" or word == "interface"
+    if declares and fxText(tokens, i.add(1, saturate)) == type_name: return true
+    now i = i.add(1, saturate)
+  false
+
+// Whether the receiver of a call, the name token `at`, is a value of a
+// type the file declares, so a method it calls is the file's own and not a
+// library's: `self`, or a name of which every declaration in the file is a
+// parameter or binding typed with such a type (`p: Parser`), a struct
+// literal (`p = Parser(...)`), or a call of a function of the file that
+// is declared `-> Parser` (`p = Parser.new(...)`), the value ending at
+// that `)`; and at least one is.
+fn fxOwnReceiver(tokens: RfTokens, at: int) -> bool:
+  recv = fxText(tokens, at)
+  if recv == "self": return true
+  let found = false
+  let i = 0
+  while i < tokens.list.length():
+    if fxKind(tokens, i) == "name" and fxText(tokens, i) == recv and i != at:
+      b = fxKind(tokens, i.sub(1, saturate))
+      if b != "." and b != "?.":
+        occurrence = fxOccurrenceKind(tokens, i)
+        if occurrence == 0: return false
+        if occurrence == 1:
+          t = i.add(2, saturate)
+          after = fxKind(tokens, t.add(1, saturate))
+          if not fxDeclaresType(tokens, fxText(tokens, t)): return false
+          closes = after == "," or after == ")" or after == "="
+          if not closes and not fxStartsLine(tokens, t.add(1, saturate)): return false
+          now found = true
+        if occurrence == 2:
+          t = i.add(2, saturate)
+          type_name = fxText(tokens, t)
+          if fxKind(tokens, t) != "name" or not fxDeclaresType(tokens, type_name): return false
+          // The value must end with the literal's or the call's `)`:
+          // `Table(...).label` or `Parser.new(x).text` is another value.
+          let open = -1
+          if fxKind(tokens, t.add(1, saturate)) == "(":
+            now open = t.add(1, saturate)
+          elif fxKindsAt(tokens, t.add(1, saturate), [".", "name", "("]):
+            callee = fxText(tokens, t.add(2, saturate))
+            if not fxReturnsType(tokens, callee, type_name): return false
+            now open = t.add(3, saturate)
+          else:
+            return false
+          close = fxMatching(tokens, open, "(", ")")
+          if close < 0 or not fxValueEnds(tokens, close, false): return false
+          now found = true
+    now i = i.add(1, saturate)
+  found
+
+// Whether the file declares exactly one function named `name`, and it
+// returns `type_name`: `fn new(...) -> Parser:`.
+fn fxReturnsType(tokens: RfTokens, name: str, type_name: str) -> bool:
+  let count = 0
+  let ok = false
+  let i = 0
+  while i < tokens.list.length():
+    if fxKind(tokens, i) == "fn" and fxText(tokens, i.add(1, saturate)) == name:
+      now count = count.add(1, saturate)
+      let open = i.add(2, saturate)
+      if fxKind(tokens, open) == "[": now open = fxMatching(tokens, open, "[", "]").add(1, saturate)
+      if fxKind(tokens, open) == "(":
+        close = fxMatching(tokens, open, "(", ")")
+        arrow = close > open and fxKindsAt(tokens, close.add(1, saturate), ["->", "name"])
+        if arrow and fxText(tokens, close.add(2, saturate)) == type_name:
+          if fxKind(tokens, close.add(3, saturate)) == ":": now ok = true
+    now i = i.add(1, saturate)
+  count == 1 and ok
+
+// `source` with the variable read by the refused `.` at token `at` of
+// `tokens` destructured where it is declared (the comment above), or null
+// where it is not a variable of that shape.
+fn fxTupleVarParts(source: str, tokens: RfTokens, at: int, module_texts: List<str>) -> str | null:
+  if fxKind(tokens, at) != "." or fxKind(tokens, at.add(1, saturate)) != "int": return null
+  name_at = at.sub(1, saturate)
+  if fxKind(tokens, name_at) != "name": return null
+  before = fxKind(tokens, name_at.sub(1, saturate))
+  if before == "." or before == "?.": return null
+  name = fxText(tokens, name_at)
+  // The nearest declaration of the name before the read whose scope holds it.
+  let found: FxVarDecl | null = null
+  let i = name_at
+  while i > 0 and found == null:
+    now i = i.sub(1, saturate)
+    if fxKind(tokens, i) == "name" and fxText(tokens, i) == name:
+      b = fxKind(tokens, i.sub(1, saturate))
+      if b != "." and b != "?.": now found = fxVarDecl(tokens, i, at)
+  decl = found ?: return null
+  // Every use of the name in its scope is a part read.
+  mut reads: List<int> = []
+  let k = decl.name.add(1, saturate)
+  while k < decl.end:
+    if fxKind(tokens, k) == "name" and fxText(tokens, k) == name:
+      b = fxKind(tokens, k.sub(1, saturate))
+      if b == "." or b == "?.":
+        pass
+      elif (
+        fxKind(tokens, k.add(1, saturate)) == "."
+        and fxKind(tokens, k.add(2, saturate)) == "int"
+      ):
+        n = int.parse(fxText(tokens, k.add(2, saturate))) catch -1
+        if n < 0 or n > 7: return null
+        now reads.push(k)
+      else:
+        return null
+    now k = k.add(1, saturate)
+  if not reads.contains(name_at): return null
+  mut taken = fxTakenNames(tokens, module_texts) ?: return null
+  mut parts = fxPartNames(tokens, reads, name, false, mut taken) ?: return null
+  // The tuple's parts must be known from the file: the highest part read
+  // does not show how many there are, and a pattern of the wrong size is a
+  // check error that `lsc fix` would have introduced.
+  size = fxVarArity(tokens, decl, module_texts)
+  if size < parts.length(): return null
+  while parts.length() < size:
+    now parts.push("_")
+  bytes = source.bytes()
+  starts = rfLineStarts(bytes)
+  mut spans: List<FxSpan> = []
+  from = fxSpanOf(bytes, starts, tokens.list.get(decl.from) ?: return null)
+  to = fxSpanOf(bytes, starts, tokens.list.get(decl.name) ?: return null)
+  now spans.push(FxSpan(start: from.start, end: to.end, text: f'(${joinTexts(parts, ", ")})'))
+  for r in reads:
+    n = int.parse(fxText(tokens, r.add(2, saturate))) catch -1
+    head = fxSpanOf(bytes, starts, tokens.list.get(r) ?: return null)
+    tail = fxSpanOf(bytes, starts, tokens.list.get(r.add(2, saturate)) ?: return null)
+    now spans.push(FxSpan(start: head.start, end: tail.end, text: parts.get(n) ?: return null))
+  fxApplySpans(source, spans)

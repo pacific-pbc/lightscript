@@ -1,0 +1,362 @@
+// The arm64 instruction encoder: each `pub fn` appends one instruction, a
+// 32-bit little-endian word, to `code`. Operands are 64-bit (`x` registers)
+// unless the name says otherwise. Each word is the fixed bits of its form
+// plus each field times its place value; every field's range is in its
+// parameter's type, so the sum is a proven 32-bit word.
+//
+// The forms are what lsc-apple asked for on Oct 11 (thread
+// lsc2-arm64-seam). First, enough for write(1, msg, len) and exit(0) with
+// error checks: MOVZ, MOVK and MOVN; SVC; ADRP and ADD to reach data; B, BL
+// and RET; CMP and B.cond; LDR and STR with an unsigned offset; and MOV,
+// ADD, SUB and CMP between registers. Then, for the raw-syscall runtime:
+// STP and LDP to save and restore a frame; byte, halfword and word loads
+// and stores for struct fields; and CSEL, CSINC and CSET to turn a flag
+// into a value.
+
+// An instruction word.
+type Word = int in 0..4294967295
+
+// Appends `w`, one instruction word.
+fn put(mut code: Bytes, w: Word):
+  now code.pushU32Le(uint32(w))
+
+// A signed offset's field is the offset in two's complement in the field's
+// width: a negative offset plus 2^width. Each form below computes it from
+// its parameter's range, so the field's range is proven.
+
+// `movz rd, #imm, lsl #(16 * hw)`: `rd` becomes `imm` shifted, the rest 0.
+pub fn movz(mut code: Bytes, rd: RegOrZr, imm: int in 0..65535, hw: int in 0..3):
+  put(mut code, 0xd2800000 + hw * 0x200000 + imm * 32 + zrField(rd))
+
+// `movk rd, #imm, lsl #(16 * hw)`: one halfword of `rd` becomes `imm`, the
+// rest stays.
+pub fn movk(mut code: Bytes, rd: RegOrZr, imm: int in 0..65535, hw: int in 0..3):
+  put(mut code, 0xf2800000 + hw * 0x200000 + imm * 32 + zrField(rd))
+
+// `movn rd, #imm, lsl #(16 * hw)`: `rd` becomes the bitwise not of `imm`
+// shifted.
+pub fn movn(mut code: Bytes, rd: RegOrZr, imm: int in 0..65535, hw: int in 0..3):
+  put(mut code, 0x92800000 + hw * 0x200000 + imm * 32 + zrField(rd))
+
+// Halfword `hw` of `value`, as an unsigned 64-bit number holds it.
+pub fn halfword(value: int, hw: int in 0..3) -> int in 0..65535:
+  bits = value.to(uint64, wrap)
+  int(bits.shiftRight(16 * hw).bitAnd(65535))
+
+// `rd` becomes `value`, in the fewest MOVZ or MOVN, then MOVK, that these
+// forms allow: MOVN when more halfwords are 0xffff than 0, else MOVZ. Zero
+// is one `movz rd, #0`. It returns how many instructions it wrote, 1 to 4.
+pub fn movImm(mut code: Bytes, rd: RegOrZr, value: int) -> int:
+  // The halfwords, low to high.
+  hws: List<int in 0..3> = [0, 1, 2, 3]
+  let zeros = 0
+  let ones = 0
+  for hw in hws:
+    h = halfword(value, hw)
+    if h == 0: now zeros = zeros.add(1, saturate)
+    if h == 65535: now ones = ones.add(1, saturate)
+  inverted = ones > zeros
+  // The halfword MOVZ or MOVN writes whole: the lowest that is not all
+  // zeros (for MOVZ) or all ones (for MOVN), or halfword 0 if none is.
+  skip = if inverted: 65535 else: 0
+  let first: int in 0..3 = 0
+  let found = false
+  for hw in hws:
+    if not found and halfword(value, hw) != skip:
+      now first = hw
+      now found = true
+  h = halfword(value, first)
+  if inverted: movn(mut code, rd, 65535 - h, first) else: movz(mut code, rd, h, first)
+  let count = 1
+  for hw in hws:
+    if hw != first and halfword(value, hw) != skip:
+      movk(mut code, rd, halfword(value, hw), hw)
+      now count = count.add(1, saturate)
+  count
+
+// `svc #imm`: a system call. Linux takes `svc #0`, the number in x8;
+// darwin takes `svc #0x80`, the number in x16.
+pub fn svc(mut code: Bytes, imm: int in 0..65535):
+  put(mut code, 0xd4000001 + imm * 32)
+
+// `udf #imm`: a permanently undefined instruction, which raises SIGILL: a
+// trap the program never returns from, as x86_64's `ud2` is. `udf #0` is
+// the all-zero word.
+pub fn udf(mut code: Bytes, imm: int in 0..65535):
+  put(mut code, imm)
+
+// `brk #imm`: a breakpoint, which raises SIGTRAP. runtime/darwin.lsc stops
+// at `brk #1` where a `sigreturn` returns, as libSystem's `__builtin_trap`
+// does.
+pub fn brk(mut code: Bytes, imm: int in 0..65535):
+  put(mut code, 0xd4200000 + imm * 32)
+
+// `adrp rd, <page>`: `rd` becomes the address of the 4 KiB page `pages`
+// pages from this instruction's own page.
+pub fn adrp(mut code: Bytes, rd: RegOrZr, pages: int in -1048576..1048575):
+  u = if pages < 0: pages + 2097152 else: pages
+  put(mut code, 0x90000000 + (u % 4) * 0x20000000 + (u / 4) * 32 + zrField(rd))
+
+// `adr rd, <target>`: `rd` becomes the address `bytes` from this
+// instruction itself, within 1 MiB either way: ADRP's fields, with the
+// offset in bytes rather than pages.
+pub fn adr(mut code: Bytes, rd: RegOrZr, bytes: int in -1048576..1048575):
+  u = if bytes < 0: bytes + 2097152 else: bytes
+  put(mut code, 0x10000000 + (u % 4) * 0x20000000 + (u / 4) * 32 + zrField(rd))
+
+// `add rd, rn, #imm` (with `, lsl #12` when `shift12`). 31 is `sp` in both
+// `rd` and `rn`.
+pub fn addImm(mut code: Bytes, rd: RegOrSp, rn: RegOrSp, imm: int in 0..4095, shift12: bool):
+  sh = if shift12: 1 else: 0
+  put(mut code, 0x91000000 + sh * 0x400000 + imm * 1024 + spField(rn) * 32 + spField(rd))
+
+// `sub rd, rn, #imm` (with `, lsl #12` when `shift12`). 31 is `sp` in both.
+pub fn subImm(mut code: Bytes, rd: RegOrSp, rn: RegOrSp, imm: int in 0..4095, shift12: bool):
+  sh = if shift12: 1 else: 0
+  put(mut code, 0xd1000000 + sh * 0x400000 + imm * 1024 + spField(rn) * 32 + spField(rd))
+
+// `cmp rn, #imm`, which is `subs xzr, rn, #imm`. 31 in `rn` is `sp`.
+pub fn cmpImm(mut code: Bytes, rn: RegOrSp, imm: int in 0..4095):
+  put(mut code, 0xf1000000 + imm * 1024 + spField(rn) * 32 + 31)
+
+// `add rd, rn, rm`. 31 is `xzr` in all three.
+pub fn addReg(mut code: Bytes, rd: RegOrZr, rn: RegOrZr, rm: RegOrZr):
+  put(mut code, 0x8b000000 + zrField(rm) * 0x10000 + zrField(rn) * 32 + zrField(rd))
+
+// `sub rd, rn, rm`. 31 is `xzr` in all three.
+pub fn subReg(mut code: Bytes, rd: RegOrZr, rn: RegOrZr, rm: RegOrZr):
+  put(mut code, 0xcb000000 + zrField(rm) * 0x10000 + zrField(rn) * 32 + zrField(rd))
+
+// `cmp rn, rm`, which is `subs xzr, rn, rm`. 31 is `xzr`.
+pub fn cmpReg(mut code: Bytes, rn: RegOrZr, rm: RegOrZr):
+  put(mut code, 0xeb000000 + zrField(rm) * 0x10000 + zrField(rn) * 32 + 31)
+
+// `mov rd, rm`, which is `orr rd, xzr, rm`. 31 is `xzr` in both; to or from
+// `sp`, use `movSp`.
+pub fn movReg(mut code: Bytes, rd: RegOrZr, rm: RegOrZr):
+  put(mut code, 0xaa0003e0 + zrField(rm) * 0x10000 + zrField(rd))
+
+// `mov rd, rn` to or from `sp`, which is `add rd, rn, #0`: `mov x29, sp`
+// points the frame pointer at a new frame.
+pub fn movSp(mut code: Bytes, rd: RegOrSp, rn: RegOrSp):
+  addImm(mut code, rd, rn, 0, false)
+
+// Loads and stores with an unsigned offset, which each form counts in its
+// own size: bytes, halfwords (2 bytes), words (4) or doublewords (8). 31 is
+// `sp` in `rn`, the zero register in `rt`.
+
+// `ldr rt, [rn, #(8 * doublewords)]`: the doubleword at `rn` plus the
+// offset.
+pub fn ldrImm(mut code: Bytes, rt: RegOrZr, rn: RegOrSp, doublewords: int in 0..4095):
+  put(mut code, 0xf9400000 + doublewords * 1024 + spField(rn) * 32 + zrField(rt))
+
+// `str rt, [rn, #(8 * doublewords)]`.
+pub fn strImm(mut code: Bytes, rt: RegOrZr, rn: RegOrSp, doublewords: int in 0..4095):
+  put(mut code, 0xf9000000 + doublewords * 1024 + spField(rn) * 32 + zrField(rt))
+
+// The narrower loads widen to 64 bits: `ldrb`, `ldrh` and the 32-bit `ldr`
+// with zeros (into a `w` register, which clears the top half), `ldrsb`,
+// `ldrsh` and `ldrsw` with copies of the sign bit. The stores write the low
+// bytes of `rt`.
+
+// `ldr wt, [rn, #(4 * words)]`.
+pub fn ldr32Imm(mut code: Bytes, rt: RegOrZr, rn: RegOrSp, words: int in 0..4095):
+  put(mut code, 0xb9400000 + words * 1024 + spField(rn) * 32 + zrField(rt))
+
+// `ldrsw rt, [rn, #(4 * words)]`.
+pub fn ldrswImm(mut code: Bytes, rt: RegOrZr, rn: RegOrSp, words: int in 0..4095):
+  put(mut code, 0xb9800000 + words * 1024 + spField(rn) * 32 + zrField(rt))
+
+// `str wt, [rn, #(4 * words)]`.
+pub fn str32Imm(mut code: Bytes, rt: RegOrZr, rn: RegOrSp, words: int in 0..4095):
+  put(mut code, 0xb9000000 + words * 1024 + spField(rn) * 32 + zrField(rt))
+
+// `ldrh wt, [rn, #(2 * halfwords)]`.
+pub fn ldrhImm(mut code: Bytes, rt: RegOrZr, rn: RegOrSp, halfwords: int in 0..4095):
+  put(mut code, 0x79400000 + halfwords * 1024 + spField(rn) * 32 + zrField(rt))
+
+// `ldrsh rt, [rn, #(2 * halfwords)]`.
+pub fn ldrshImm(mut code: Bytes, rt: RegOrZr, rn: RegOrSp, halfwords: int in 0..4095):
+  put(mut code, 0x79800000 + halfwords * 1024 + spField(rn) * 32 + zrField(rt))
+
+// `strh wt, [rn, #(2 * halfwords)]`.
+pub fn strhImm(mut code: Bytes, rt: RegOrZr, rn: RegOrSp, halfwords: int in 0..4095):
+  put(mut code, 0x79000000 + halfwords * 1024 + spField(rn) * 32 + zrField(rt))
+
+// `ldrb wt, [rn, #bytes]`.
+pub fn ldrbImm(mut code: Bytes, rt: RegOrZr, rn: RegOrSp, bytes: int in 0..4095):
+  put(mut code, 0x39400000 + bytes * 1024 + spField(rn) * 32 + zrField(rt))
+
+// `ldrsb rt, [rn, #bytes]`.
+pub fn ldrsbImm(mut code: Bytes, rt: RegOrZr, rn: RegOrSp, bytes: int in 0..4095):
+  put(mut code, 0x39800000 + bytes * 1024 + spField(rn) * 32 + zrField(rt))
+
+// `strb wt, [rn, #bytes]`.
+pub fn strbImm(mut code: Bytes, rt: RegOrZr, rn: RegOrSp, bytes: int in 0..4095):
+  put(mut code, 0x39000000 + bytes * 1024 + spField(rn) * 32 + zrField(rt))
+
+// Pairs: two doublewords at `rn` plus a signed offset of -64 to 63
+// doublewords (-512 to 504 bytes), for saving and restoring a frame. The
+// plain form leaves `rn` as it is. The pre-index form (`!`) moves `rn` by
+// the offset first, then uses the new address; the post-index form uses
+// `rn`, then moves it. 31 is `sp` in `rn`, `xzr` in `rt` and `rt2`.
+
+// The fixed bits of the six pair forms, from `stp`, 0xa8800000 (post-index),
+// to `ldp`, 0xa9c00000 (pre-index).
+type PairBase = int in 2826960896..2847932416
+
+// Operands for which Arm leaves an instruction UNPREDICTABLE (Arm ARM,
+// C6.2.130 and C6.2.273, LDP and STP), which the encoder refuses rather
+// than encode: llvm-mc warns on each.
+pub error struct OperandError:
+  message: str
+
+// A pair form. `load` is LDP's, which may not load one register twice;
+// `writeback` is the pre- and post-index forms', whose base may not be a
+// register they move, except 31, which is `sp` there and `xzr` in the
+// others.
+fn pair(
+  mut code: Bytes
+  base: PairBase
+  load: bool
+  writeback: bool
+  rt: RegOrZr
+  rt2: RegOrZr
+  rn: RegOrSp
+  doublewords: int in -64..63
+) -> null | OperandError:
+  t = zrField(rt)
+  t2 = zrField(rt2)
+  n = spField(rn)
+  if load and t == t2:
+    return OperandError(message: f'ldp loads ${zrName(rt)} twice, which is unpredictable')
+  if writeback and n != 31 and (t == n or t2 == n):
+    return OperandError(
+      message: f'the write-back base ${spName(rn)} is also moved, which is unpredictable'
+    )
+  u = if doublewords < 0: doublewords + 128 else: doublewords
+  put(mut code, base + u * 32768 + t2 * 1024 + n * 32 + t)
+  null
+
+// `stp rt, rt2, [rn, #(8 * doublewords)]`.
+pub fn stp(
+  mut code: Bytes
+  rt: RegOrZr
+  rt2: RegOrZr
+  rn: RegOrSp
+  doublewords: int in -64..63
+) -> null | OperandError:
+  pair(mut code, 0xa9000000, false, false, rt, rt2, rn, doublewords)
+
+// `stp rt, rt2, [rn, #(8 * doublewords)]!`: `stp x29, x30, [sp, #-16]!`
+// opens a frame.
+pub fn stpPre(
+  mut code: Bytes
+  rt: RegOrZr
+  rt2: RegOrZr
+  rn: RegOrSp
+  doublewords: int in -64..63
+) -> null | OperandError:
+  pair(mut code, 0xa9800000, false, true, rt, rt2, rn, doublewords)
+
+// `stp rt, rt2, [rn], #(8 * doublewords)`.
+pub fn stpPost(
+  mut code: Bytes
+  rt: RegOrZr
+  rt2: RegOrZr
+  rn: RegOrSp
+  doublewords: int in -64..63
+) -> null | OperandError:
+  pair(mut code, 0xa8800000, false, true, rt, rt2, rn, doublewords)
+
+// `ldp rt, rt2, [rn, #(8 * doublewords)]`.
+pub fn ldp(
+  mut code: Bytes
+  rt: RegOrZr
+  rt2: RegOrZr
+  rn: RegOrSp
+  doublewords: int in -64..63
+) -> null | OperandError:
+  pair(mut code, 0xa9400000, true, false, rt, rt2, rn, doublewords)
+
+// `ldp rt, rt2, [rn, #(8 * doublewords)]!`.
+pub fn ldpPre(
+  mut code: Bytes
+  rt: RegOrZr
+  rt2: RegOrZr
+  rn: RegOrSp
+  doublewords: int in -64..63
+) -> null | OperandError:
+  pair(mut code, 0xa9c00000, true, true, rt, rt2, rn, doublewords)
+
+// `ldp rt, rt2, [rn], #(8 * doublewords)`: `ldp x29, x30, [sp], #16`
+// closes a frame.
+pub fn ldpPost(
+  mut code: Bytes
+  rt: RegOrZr
+  rt2: RegOrZr
+  rn: RegOrSp
+  doublewords: int in -64..63
+) -> null | OperandError:
+  pair(mut code, 0xa8c00000, true, true, rt, rt2, rn, doublewords)
+
+// Conditional selects, with no branch. 31 is `xzr` in every operand.
+
+// `csel rd, rn, rm, cc`: `rd` becomes `rn` when `cc` holds, else `rm`.
+pub fn csel(mut code: Bytes, rd: RegOrZr, rn: RegOrZr, rm: RegOrZr, cc: Cond):
+  put(
+    mut code,
+    0x9a800000 + zrField(rm) * 0x10000 + cc.code * 4096 + zrField(rn) * 32 + zrField(rd)
+  )
+
+// `csinc rd, rn, rm, cc`: `rd` becomes `rn` when `cc` holds, else `rm + 1`.
+pub fn csinc(mut code: Bytes, rd: RegOrZr, rn: RegOrZr, rm: RegOrZr, cc: Cond):
+  put(
+    mut code,
+    0x9a800400 + zrField(rm) * 0x10000 + cc.code * 4096 + zrField(rn) * 32 + zrField(rd)
+  )
+
+// `cset rd, cc`: `rd` becomes 1 when `cc` holds, else 0. It is `csinc rd,
+// xzr, xzr` with the negated condition: each even code's negation is the
+// next odd one. `al` always holds, and its negation `nv` behaves as `al`,
+// so `cset rd, al` would give 0; it writes `movz rd, #1` instead.
+pub fn cset(mut code: Bytes, rd: RegOrZr, cc: Cond):
+  c = cc.code
+  if c == 14:
+    movz(mut code, rd, 1, 0)
+    return
+  negations: List<int in 0..14> = [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12]
+  negated = negations.get(c) ?: 0
+  csinc(mut code, rd, xzr(), xzr(), Cond(code: negated))
+
+// Branches. Each counts its target in 4-byte words from the branch itself,
+// not from its end as x86_64 does.
+
+// `b <target>`, 26 bits: within 128 MiB either way.
+pub fn b(mut code: Bytes, words: int in -33554432..33554431):
+  put(mut code, 0x14000000 + (if words < 0: words + 67108864 else: words))
+
+// `bl <target>`: a call; the return address goes to x30.
+pub fn bl(mut code: Bytes, words: int in -33554432..33554431):
+  put(mut code, 0x94000000 + (if words < 0: words + 67108864 else: words))
+
+// `b.<cc> <target>`, 19 bits: within 1 MiB either way.
+pub fn bcond(mut code: Bytes, cc: Cond, words: int in -262144..262143):
+  u = if words < 0: words + 524288 else: words
+  put(mut code, 0x54000000 + u * 32 + cc.code)
+
+// `ret rn`: a jump to `rn`, x30 unless the caller says otherwise.
+pub fn ret(mut code: Bytes, rn: RegOrZr):
+  put(mut code, 0xd65f0000 + zrField(rn) * 32)
+
+pub fn nop(mut code: Bytes):
+  put(mut code, 0xd503201f)
+
+// `yield`: a hint that this is a spin-wait loop, as x86_64's `pause`.
+pub fn spinHint(mut code: Bytes):
+  put(mut code, 0xd503203f)
+
+// `isb`, which is `isb sy`: no later instruction runs before every earlier
+// one is done, so a timer read after it is not made early.
+pub fn isb(mut code: Bytes):
+  put(mut code, 0xd5033fdf)

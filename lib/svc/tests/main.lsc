@@ -1,0 +1,3139 @@
+import plist
+import svc
+
+// lsc/svc's own tests (`lsc test lib/svc`). Each case runs the package
+// against a fake launchctl or systemctl: a shell script in a folder of its
+// own that logs each call to `calls` and answers as the real tool did in
+// the cases that six launchctl helper jobs met (a budget watcher, a metrics
+// agent, a health watcher, a retired memory watcher, a mail daemon and
+// an idle-host guard), and a watcher's systemd install. Each call gets
+// `proc.only(<the fake>)` and `fs.write.under(<the agents dir>)`, as an
+// importer grants them. The `launchctl print` and `systemctl show` texts
+// the parsers read are pinned field by field.
+
+error struct TestFailure:
+  message: str
+
+struct Run:
+  passed: int
+  failed: List<str>
+
+fn check(mut run: Run, ok: bool, what: str):
+  if ok: now run.passed = run.passed.add(1, saturate) else: now run.failed.push(what)
+
+fn shown(s: str) -> str:
+  (
+    "\""
+    + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t")
+    + "\""
+  )
+
+fn expectText(mut run: Run, got: str, want: str, what: str):
+  check(mut run, got == want, what + ": got " + shown(got) + ", want " + shown(want))
+
+// What plist.write gives for `v`, or a line naming its WriteError, so a
+// check of the text fails with the reason.
+fn plistText(v: plist.Value) -> str:
+  text = plist.write(v)
+  if text is plist.WriteError: return "plist.write refused: " + text.message
+  text
+
+fn outcome(r: null | IoError | svc.SpecError) -> str:
+  if r is IoError: return "IoError: " + r.message
+  if r is svc.SpecError: return "SpecError: " + r.message
+  "ok"
+
+fn expectOk(mut run: Run, r: null | IoError | svc.SpecError, what: str):
+  check(mut run, r == null, what + ": " + outcome(r))
+
+fn expectIoError(mut run: Run, r: null | IoError | svc.SpecError, part: str, what: str):
+  if r is IoError:
+    check(
+      mut run
+      r.message.contains(part),
+      what + ": " + shown(r.message) + " lacks " + shown(part)
+    )
+    return
+  check(mut run, false, what + ": want an IoError, got " + outcome(r))
+
+// A Status as the checks compare it.
+fn described(s: svc.Status | IoError | svc.SpecError) -> str:
+  if s is IoError: return "IoError: " + s.message
+  if s is svc.SpecError: return "SpecError: " + s.message
+  pid = if p := s.pid: p.text() else: "null"
+  last = if e := s.last_exit: e.text() else: "null"
+  runs = if r := s.runs: r.text() else: "null"
+  f'loaded=${s.loaded} running=${s.running} state=${shown(s.state)} pid=${pid} last_exit=${last} runs=${runs}'
+
+fn main[fs, log, proc, clock]() -> null | IoError | TestFailure:
+  made <= fs.makeTempDir("lsc-svc-")
+  base = made!
+  mut run = Run(passed: 0, failed: [])
+  checks(mut run)
+  launchdPlists(mut run)
+  launchdPrints(mut run)
+  systemdUnits(mut run)
+  systemdShows(mut run)
+  await launchdCases(mut run, base)!
+  await systemdCases(mut run, base)!
+  await systemdFreshHome(mut run, base)!
+  newFields(mut run)
+  await fieldInstalls(mut run, base)!
+  await startCases(mut run, base)!
+  for f in run.failed:
+    _ <= log.out("FAIL " + f)
+  _ <= log.out(f'${run.passed} passed, ${run.failed.length()} failed')
+  if run.failed.length() > 0: return TestFailure(message: f'${run.failed.length()} checks failed')
+  null
+
+// ---- the fakes -------------------------------------------------------------
+
+// A fake launchctl. State lives in files beside it: `loaded` while the job
+// is loaded; `linger`, a count of prints that still list a job after its
+// bootout (bootout returning before launchd is done, as an
+// idle-host guard met); `fail-bootstrap`, a count of bootstraps that fail with "5:
+// Input/output error"; `print-fails-after-boot`, which makes every print
+// after a failed bootstrap exit 5; `print-fails-after-bootout`, every
+// print after a bootout; `fail-enable`, a failing enable; `fail-bootout`,
+// a bootout that fails and leaves the job loaded; `print.txt`, what print
+// answers for a loaded job.
+fn fakeLaunchctl() -> str:
+  [
+    "#!/bin/sh"
+    "d=\${0%/*}"
+    "printf '%s\\n' \"$*\" >> \"$d/calls\""
+    "count() { if [ -f \"$d/$1\" ]; then read n < \"$d/$1\"; else n=0; fi; }"
+    "case \"$1\" in"
+    "enable)"
+    "  if [ -f \"$d/fail-enable\" ]; then echo 'Enable failed: 1: Operation not permitted' >&2; exit 1; fi"
+    "  exit 0 ;;"
+    "bootout)"
+    "  if [ -f \"$d/fail-bootout\" ]; then echo 'Boot-out failed: 5: Input/output error' >&2; exit 5; fi"
+    "  : > \"$d/booted-out\""
+    "  if [ -f \"$d/loaded\" ]; then /bin/rm -f \"$d/loaded\"; count linger; echo $n > \"$d/lingering\"; exit 0; fi"
+    "  echo 'Boot-out failed: 3: No such process' >&2; exit 3 ;;"
+    "bootstrap)"
+    "  count fail-bootstrap"
+    "  if [ \"$n\" -gt 0 ]; then echo $((n-1)) > \"$d/fail-bootstrap\"; : > \"$d/boot-failed\"; echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5; fi"
+    "  : > \"$d/loaded\"; exit 0 ;;"
+    "print)"
+    "  if [ -f \"$d/booted-out\" ] && [ -f \"$d/print-fails-after-bootout\" ]; then echo 'Could not print: 5: Input/output error' >&2; exit 5; fi"
+    "  if [ -f \"$d/boot-failed\" ] && [ -f \"$d/print-fails-after-boot\" ]; then echo 'Could not print: 5: Input/output error' >&2; exit 5; fi"
+    "  count lingering"
+    "  if [ \"$n\" -gt 0 ]; then echo $((n-1)) > \"$d/lingering\"; /bin/cat \"$d/print.txt\"; exit 0; fi"
+    "  if [ -f \"$d/loaded\" ]; then /bin/cat \"$d/print.txt\"; exit 0; fi"
+    "  echo \"Bad request.\" >&2; echo \"Could not find service \\\"\${2##*/}\\\" in domain for port\" >&2; exit 113 ;;"
+    "kickstart)"
+    "  if [ -f \"$d/loaded\" ]; then exit 0; fi"
+    "  echo 'Could not find service' >&2; exit 113 ;;"
+    "esac"
+    "echo \"unknown subcommand $1\" >&2; exit 64"
+    ""
+  ].join("\n")
+
+// A fake systemctl. Each call is logged with the runtime dir it was given
+// (`XDG=<dir> --user ...`). `show` answers `show.txt`, or for the
+// ActiveState,UnitFileState check after a stop and disable, `state-<unit>`
+// (inactive and disabled when there is none); a file
+// `fail-<subcommand>` makes that subcommand print its text and exit 1;
+// stop and disable of a unit with no `has-<unit>` file fail as systemd's
+// do for a unit that is not there; `is-enabled` answers `masked-<unit>`
+// and exits 1, as systemd does for a masked unit, or else says the unit
+// is not there and exits 1.
+fn fakeSystemctl() -> str:
+  [
+    "#!/bin/sh"
+    "d=\${0%/*}"
+    "printf 'XDG=%s %s\\n' \"$XDG_RUNTIME_DIR\" \"$*\" >> \"$d/calls\""
+    "[ \"$1\" = --user ] || { echo 'not --user' >&2; exit 64; }"
+    "shift"
+    "[ \"$1\" = --no-block ] && shift"
+    "if [ -f \"$d/fail-$1\" ]; then /bin/cat \"$d/fail-$1\" >&2; exit 1; fi"
+    "case \"$1\" in"
+    "is-enabled)"
+    "  if [ -f \"$d/masked-$2\" ]; then /bin/cat \"$d/masked-$2\"; exit 1; fi"
+    "  echo \"Failed to get unit file state for $2: No such file or directory\" >&2; exit 1 ;;"
+    "show)"
+    "  if [ \"$3\" = --property=ActiveState,UnitFileState ]; then"
+    "    if [ -f \"$d/state-$2\" ]; then /bin/cat \"$d/state-$2\"; else printf 'ActiveState=inactive\\nUnitFileState=disabled\\n'; fi"
+    "  else /bin/cat \"$d/show.txt\"; fi"
+    "  exit 0 ;;"
+    "stop) [ -f \"$d/has-$2\" ] || { echo \"Failed to stop $2: Unit $2 not loaded.\" >&2; exit 5; } ;;"
+    "disable) [ -f \"$d/has-$2\" ] || { echo \"Failed to disable unit: Unit file $2 does not exist.\" >&2; exit 1; } ;;"
+    "esac"
+    "exit 0"
+    ""
+  ].join("\n")
+
+struct Fake:
+  dir: str
+  tool: str
+
+fn makeFake[fs](base: str, name: str, tool_name: str, script: str) -> Fake | IoError:
+  dir = base + "/" + name
+  await fs.makeDirs(dir + "/agents")!
+  tool = dir + "/" + tool_name
+  await fs.writeText(tool, script, mode: 0o755)!
+  Fake(dir: dir, tool: tool)
+
+fn put[fs](f: Fake, name: str, text: str) -> null | IoError:
+  await fs.writeText(f.dir + "/" + name, text)
+
+fn calls[fs](f: Fake) -> str:
+  fs.readTextStrict(f.dir + "/calls").await catch ""
+
+fn agentsOf(f: Fake) -> str:
+  f.dir + "/agents"
+
+fn there[fs](path: str) -> bool:
+  fs.exists(path).await catch false
+
+// ---- checks ----------------------------------------------------------------
+
+fn specOk(mut run: Run, spec: svc.Spec, what: str):
+  r = svc.check(spec)
+  check(mut run, r == null, what + " is accepted: " + outcome(r))
+
+fn specRefused(mut run: Run, spec: svc.Spec, part: str, what: str):
+  r = svc.check(spec)
+  if r is svc.SpecError:
+    check(
+      mut run
+      r.message.contains(part),
+      what + ": " + shown(r.message) + " lacks " + shown(part)
+    )
+    return
+  check(mut run, false, what + " is refused")
+
+fn checks(mut run: Run):
+  ok = svc.Spec(label: "org.example.plan-watch", program: "/usr/local/bin/plan-watch")
+  specOk(mut run, ok, "a plain job")
+  specOk(mut run, svc.Spec(...ok, label: "a_b-c.9"), "a label of letters, digits, _ - .")
+  specRefused(mut run, svc.Spec(...ok, label: ""), "1 to 200", "an empty label")
+  specRefused(mut run, svc.Spec(...ok, label: "../x"), "starts with", "a label that climbs out")
+  specRefused(mut run, svc.Spec(...ok, label: "a/b"), "A-Z", "a label with a slash")
+  specRefused(mut run, svc.Spec(...ok, label: "a b"), "A-Z", "a label with a space")
+  specRefused(mut run, svc.Spec(...ok, label: "-x"), "starts with", "a label starting with -")
+  specRefused(mut run, svc.Spec(...ok, program: "plan-watch"), "absolute", "a program on PATH")
+  specRefused(
+    mut run
+    svc.Spec(...ok, args: ["a\nb"])
+    "control character"
+    "an argument with a line end"
+  )
+  // U+FFFE and U+FFFF: XML 1.0, and so a launchd plist, cannot hold
+  // them, so check refuses them for both managers.
+  specRefused(
+    mut run
+    svc.Spec(...ok, args: ["a\u{ffff}b"])
+    "an argument holds U+FFFF"
+    "an argument holding U+FFFF"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, environment: [("A", "x\u{fffe}")])
+    "the value of A holds U+FFFE"
+    "a value holding U+FFFE"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, program: "/usr/local/bin/m\u{ffff}")
+    "program holds U+FFFF"
+    "a program path holding U+FFFF"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, working_dir: "/tmp/\u{fffe}")
+    "working_dir holds U+FFFE"
+    "a working_dir holding U+FFFE"
+  )
+  specOk(mut run, svc.Spec(...ok, args: ["café � 😀"]), "an argument with other non-ASCII text")
+  specRefused(mut run, svc.Spec(...ok, stdout: "log.txt"), "stdout", "a relative stdout")
+  specRefused(mut run, svc.Spec(...ok, working_dir: "tmp"), "working_dir", "a relative working_dir")
+  specRefused(
+    mut run
+    svc.Spec(...ok, environment: [("A", "1"), ("A", "2")])
+    "twice"
+    "an environment name twice"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, environment: [("1A", "x")])
+    "not a name"
+    "a name with a leading digit"
+  )
+  specRefused(mut run, svc.Spec(...ok, environment: [("A=B", "x")]), "not a name", "a name with =")
+  specRefused(
+    mut run
+    svc.Spec(...ok, environment: [("A", "x\ty")])
+    "the value of A"
+    "a value with a tab"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, every_s: 60, keep_alive: true)
+    "at most one"
+    "a schedule and keep_alive"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, every_s: 60, restart_wait_s: 30)
+    "only with keep_alive"
+    "a restart wait on a timed job"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, every_s: 60, calendar: [svc.Calendar(hour: 3)])
+    "at most one"
+    "an interval and a calendar"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, working_dir: "/tmp/wb\\")
+    "ends with a backslash"
+    "a working_dir ending in a backslash"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, stdout: "/tmp/log ")
+    "or a space"
+    "a stdout ending in a space"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, stderr: "/tmp/e\\")
+    "stderr"
+    "a stderr ending in a backslash"
+  )
+  specOk(
+    mut run
+    svc.Spec(...ok, working_dir: "/tmp/a\\b c")
+    "a backslash and a space inside a path"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, stdout: "/tmp/log/../job.log")
+    "not in plain form"
+    "a stdout with a .. part"
+  )
+  specRefused(mut run, svc.Spec(...ok, stderr: "/tmp/./e.log"), "stderr", "a stderr with a . part")
+  specRefused(
+    mut run
+    svc.Spec(...ok, working_dir: "/srv//odd")
+    "not in plain form"
+    "a working_dir with an empty part"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, working_dir: "/srv/odd/")
+    "not in plain form"
+    "a working_dir with a trailing /"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, program: "/opt/x/../bin/job")
+    "not in plain form"
+    "a program with a .. part"
+  )
+  specOk(mut run, svc.Spec(...ok, working_dir: "/"), "a working_dir of /")
+  specRefused(mut run, svc.Spec(...ok, program: "/"), "is a folder", "a program of /")
+  specRefused(mut run, svc.Spec(...ok, stdout: "/"), "stdout", "a stdout of /")
+  specRefused(mut run, svc.Spec(...ok, stderr: "/"), "is a folder", "a stderr of /")
+  specOk(mut run, svc.Spec(...ok, stdout: "/tmp/a..b/.log"), "dots inside a part")
+  specRefused(
+    mut run
+    svc.Spec(...ok, program: "/opt/O'Brien/job")
+    "a quote or a backslash"
+    "a program with a single quote"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, program: "/opt/say\"hi/job")
+    "a quote or a backslash"
+    "a program with a double quote"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, program: "/opt/a\\b/job")
+    "a quote or a backslash"
+    "a program with a backslash"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, calendar: [svc.Calendar(day: 1, weekday: 1)])
+    "day or weekday, not both"
+    "a calendar time with day and weekday"
+  )
+
+// ---- launchd: the plist ----------------------------------------------------
+
+fn plistHead() -> str:
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n"
+
+fn launchdPlists(mut run: Run):
+  // Priority keys, in plutil's order: LowPriorityIO and Nice after Label,
+  // ProcessType before ProgramArguments.
+  pri = svc.Spec(
+    label: "org.example.p"
+    program: "/bin/true"
+    every_s: 60
+    nice: 5
+    process_type: .adaptive
+    low_priority_io: true
+  )
+  expectText(
+    mut run
+    launchdText(pri),
+    (
+      plistHead()
+      + "<dict>\n"
+      + "\t<key>Label</key>\n\t<string>org.example.p</string>\n"
+      + "\t<key>LowPriorityIO</key>\n\t<true/>\n"
+      + "\t<key>Nice</key>\n\t<integer>5</integer>\n"
+      + "\t<key>ProcessType</key>\n\t<string>Adaptive</string>\n"
+      + "\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/bin/true</string>\n\t</array>\n"
+      + "\t<key>StartInterval</key>\n\t<integer>60</integer>\n"
+      + "</dict>\n</plist>\n"
+    )
+    "a plist with nice, a process type and low-priority I/O"
+  )
+  standard = launchdText(svc.Spec(...pri, process_type: .standard))
+  check(mut run, standard.contains("<string>Standard</string>"), "ProcessType Standard")
+  interactive = launchdText(svc.Spec(...pri, process_type: .interactive))
+  check(mut run, interactive.contains("<string>Interactive</string>"), "ProcessType Interactive")
+  plain = launchdText(svc.Spec(label: "org.example.q", program: "/bin/true"))
+  check(mut run, not plain.contains("Nice"), "no Nice by default")
+  check(mut run, not plain.contains("ProcessType"), "no ProcessType by default")
+  check(mut run, not plain.contains("LowPriorityIO"), "no LowPriorityIO by default")
+  // An interval job, named for a plan watcher: every 60 s, at load too, logs,
+  // an environment.
+  every = svc.Spec(
+    label: "org.example.plan-watch"
+    program: "/Users/r/.local/bin/plan-watch"
+    args: ["check"]
+    every_s: 60
+    run_at_load: true
+    stdout: "/Users/r/Library/Logs/plan-watch.log"
+    stderr: "/Users/r/Library/Logs/plan-watch.log"
+    environment: [("PATH", "/usr/bin:/bin"), ("HOME", "/Users/r"), ("A_B", "x & <y>")]
+  )
+  expectText(
+    mut run
+    launchdText(every),
+    (
+      plistHead()
+      + "<dict>\n"
+      + "\t<key>EnvironmentVariables</key>\n\t<dict>\n"
+      + "\t\t<key>A_B</key>\n\t\t<string>x &amp; &lt;y&gt;</string>\n"
+      + "\t\t<key>HOME</key>\n\t\t<string>/Users/r</string>\n"
+      + "\t\t<key>PATH</key>\n\t\t<string>/usr/bin:/bin</string>\n"
+      + "\t</dict>\n"
+      + "\t<key>Label</key>\n\t<string>org.example.plan-watch</string>\n"
+      + "\t<key>ProgramArguments</key>\n\t<array>\n"
+      + "\t\t<string>/Users/r/.local/bin/plan-watch</string>\n\t\t<string>check</string>\n\t</array>\n"
+      + "\t<key>RunAtLoad</key>\n\t<true/>\n"
+      + "\t<key>StandardErrorPath</key>\n\t<string>/Users/r/Library/Logs/plan-watch.log</string>\n"
+      + "\t<key>StandardOutPath</key>\n\t<string>/Users/r/Library/Logs/plan-watch.log</string>\n"
+      + "\t<key>StartInterval</key>\n\t<integer>60</integer>\n"
+      + "</dict>\n</plist>\n"
+    )
+    "an interval job's plist, keys sorted as plutil sorts them"
+  )
+  // A watcher's hang-capture: kept running, in a working dir.
+  kept = svc.Spec(
+    label: "org.example.health-watch.hang-capture"
+    program: "/Users/r/.local/bin/health-watch"
+    args: ["hang-capture"]
+    keep_alive: true
+    working_dir: "/Users/r"
+  )
+  expectText(
+    mut run
+    launchdText(kept),
+    (
+      plistHead()
+      + "<dict>\n"
+      + "\t<key>KeepAlive</key>\n\t<true/>\n"
+      + "\t<key>Label</key>\n\t<string>org.example.health-watch.hang-capture</string>\n"
+      + "\t<key>ProgramArguments</key>\n\t<array>\n"
+      + "\t\t<string>/Users/r/.local/bin/health-watch</string>\n\t\t<string>hang-capture</string>\n\t</array>\n"
+      + "\t<key>WorkingDirectory</key>\n\t<string>/Users/r</string>\n"
+      + "</dict>\n</plist>\n"
+    )
+    "a kept-alive job's plist"
+  )
+  // Its restart wait, launchd's ThrottleInterval, after StartInterval's
+  // place in plutil's order.
+  throttled = svc.Spec(...kept, working_dir: null, restart_wait_s: 30)
+  expectText(
+    mut run
+    launchdText(throttled),
+    (
+      plistHead()
+      + "<dict>\n"
+      + "\t<key>KeepAlive</key>\n\t<true/>\n"
+      + "\t<key>Label</key>\n\t<string>org.example.health-watch.hang-capture</string>\n"
+      + "\t<key>ProgramArguments</key>\n\t<array>\n"
+      + "\t\t<string>/Users/r/.local/bin/health-watch</string>\n\t\t<string>hang-capture</string>\n\t</array>\n"
+      + "\t<key>ThrottleInterval</key>\n\t<integer>30</integer>\n"
+      + "</dict>\n</plist>\n"
+    )
+    "a kept-alive job's plist with its restart wait"
+  )
+  check(
+    mut run
+    svc.serviceUnit(throttled).contains("\nRestart=always\nRestartSec=30s\n")
+    "systemd waits restart_wait_s between restarts"
+  )
+  // relaunch's calendar trigger, Hour=9,Minute=17, and a second one.
+  one = svc.Spec(
+    ...kept
+    keep_alive: false
+    working_dir: null
+    calendar: [svc.Calendar(hour: 9, minute: 17)]
+  )
+  expectText(
+    mut run
+    launchdText(one),
+    (
+      plistHead()
+      + "<dict>\n"
+      + "\t<key>Label</key>\n\t<string>org.example.health-watch.hang-capture</string>\n"
+      + "\t<key>ProgramArguments</key>\n\t<array>\n"
+      + "\t\t<string>/Users/r/.local/bin/health-watch</string>\n\t\t<string>hang-capture</string>\n\t</array>\n"
+      + "\t<key>StartCalendarInterval</key>\n\t<dict>\n"
+      + "\t\t<key>Hour</key>\n\t\t<integer>9</integer>\n\t\t<key>Minute</key>\n\t\t<integer>17</integer>\n"
+      + "\t</dict>\n"
+      + "</dict>\n</plist>\n"
+    )
+    "one calendar time is a dict"
+  )
+  two = svc.Spec(
+    ...one
+    calendar: [svc.Calendar(weekday: 1, hour: 3, minute: 0), svc.Calendar(day: 1, month: 12)]
+  )
+  text = launchdText(two)
+  check(
+    mut run
+    text.contains(
+      "\t<key>StartCalendarInterval</key>\n\t<array>\n\t\t<dict>\n\t\t\t<key>Hour</key>\n\t\t\t<integer>3</integer>\n\t\t\t<key>Minute</key>\n\t\t\t<integer>0</integer>\n\t\t\t<key>Weekday</key>\n\t\t\t<integer>1</integer>\n\t\t</dict>\n\t\t<dict>\n\t\t\t<key>Day</key>\n\t\t\t<integer>1</integer>\n\t\t\t<key>Month</key>\n\t\t\t<integer>12</integer>\n\t\t</dict>\n\t</array>\n"
+    ),
+    "two calendar times are an array of dicts: " + shown(text)
+  )
+  check(mut run, plist.parse(text) is plist.Value, "the written plist reads back")
+
+// ---- launchd: launchctl print ----------------------------------------------
+
+fn joinLines(lines: List<str>) -> str:
+  lines.join("\n") + "\n"
+
+// `launchctl print gui/501/org.example.token-watch` on the Mac, Nov 10 2026
+// (a relaunch test's capture): a job between runs.
+fn tokenWatchPrint() -> str:
+  joinLines(
+    [
+      "gui/501/org.example.token-watch = {"
+      "\tactive count = 0"
+      "\tpath = /Users/example/Library/LaunchAgents/org.example.token-watch.plist"
+      "\ttype = LaunchAgent"
+      "\tstate = not running"
+      ""
+      "\tprogram = /Users/example/.claude/team-ops/bin/lsc"
+      "\targuments = {"
+      "\t\t/Users/example/.claude/team-ops/bin/lsc"
+      "\t\trun"
+      "\t\t/Users/example/.claude/plugin-src/lightscript/tools/example/token-watch.lsc"
+      "\t\t--"
+      "\t\trun"
+      "\t}"
+      ""
+      "\tstdout path = /Users/example/.claude/team-ops/logs/token-watch.launchd.log"
+      "\tstderr path = /Users/example/.claude/team-ops/logs/token-watch.launchd.log"
+      "\tinherited environment = {"
+      "\t\tSSH_AUTH_SOCK => /var/run/com.apple.launchd.8DDuhi52cT/Listeners"
+      "\t}"
+      ""
+      "\tdefault environment = {"
+      "\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin"
+      "\t}"
+      ""
+      "\tenvironment = {"
+      "\t\tOSLogRateLimit => 64"
+      "\t\tTEAM_OPS_DIR => /Users/example/.claude/team-ops"
+      "\t\tHOME => /Users/example"
+      "\t\tXPC_SERVICE_NAME => org.example.token-watch"
+      "\t}"
+      ""
+      "\tdomain = gui/501 [100002]"
+      "\tasid = 100002"
+      "\tminimum runtime = 10"
+      "\texit timeout = 5"
+      "\tnice = 10"
+      "\truns = 160"
+      "\tlast exit code = 0"
+      ""
+      "\tresource coalition = {"
+      "\t\tID = 4165"
+      "\t\ttype = resource"
+      "\t\tstate = active"
+      "\t}"
+      ""
+      "\tspawn type = daemon (3)"
+      "\trun interval = 15 seconds"
+      "\tjob state = exited"
+      "\tsanitizer flags = 0x0"
+      ""
+      "\tproperties = runatload | low priority i/o | inferred program"
+      "}"
+    ]
+  )
+
+// A `launchctl print` of a metrics agent's job on Nov 10 2026: a job
+// that never started (spawn failed), with no last exit code and an LWCR
+// block nested three deep.
+fn spawnFailedPrint() -> str:
+  joinLines(
+    [
+      "gui/501/org.example.metrics-agent-fleet = {"
+      "\tactive count = 0"
+      "\tpath = /Users/example/Library/LaunchAgents/org.example.metrics-agent-fleet.plist"
+      "\ttype = LaunchAgent"
+      "\tstate = not running"
+      ""
+      "\tprogram = /Users/example/.local/bin/metrics-agent"
+      "\targuments = {"
+      "\t\t/Users/example/.local/bin/metrics-agent"
+      "\t\tfleet"
+      "\t}"
+      ""
+      "\tLWCR = {"
+      "\t\t\"reqs\" => {"
+      "\t\t}"
+      "\t}"
+      ""
+      "\truns = 2"
+      "\tlast exit reason = OS_REASON_CODESIGNING"
+      ""
+      "\tresource coalition = {"
+      "\t\tID = 1091"
+      "\t\tstate = active"
+      "\t}"
+      ""
+      "\trun interval = 21600 seconds"
+      "\tjob state = spawn failed"
+      "\tproperties = runatload | inferred program | needs LWCR update | managed LWCR | has LWCR"
+      "}"
+    ]
+  )
+
+// A watcher's running job (a health check's capture): a pid, and
+// "(never exited)".
+fn runningPrint() -> str:
+  "gui/501/org.example.x = {\n\tstate = running\n\tpid = 2280\n\tlast exit code = (never exited)\n\tendpoints = {\n\t\tstate = active\n\t}\n\tjob state = running\n}\n"
+
+fn expectStatus(mut run: Run, got: svc.Status | IoError | svc.SpecError, want: str, what: str):
+  expectText(mut run, described(got), want, what)
+
+fn expectUnreadable(mut run: Run, got: svc.Status | IoError, part: str, what: str):
+  if got is IoError:
+    check(
+      mut run
+      got.message.contains(part),
+      what + ": " + shown(got.message) + " lacks " + shown(part)
+    )
+    return
+  check(mut run, false, what + ": want an IoError, got " + described(got))
+
+// `launchctl print gui/501/org.example.plan-watch` on the service Mac at 8:25
+// AM ET Nov 24 2026, right after a plan watcher's first install through this
+// package: lsc/svc's first job loaded by a real launchctl, caught in its
+// at-load run. Kept word for word but for the home folder, renamed to
+// /Users/example.
+fn planWatchRealPrint() -> str:
+  joinLines(
+    [
+      "gui/501/org.example.plan-watch = {"
+      "\tactive count = 1"
+      "\tpath = /Users/example/Library/LaunchAgents/org.example.plan-watch.plist"
+      "\ttype = LaunchAgent"
+      "\tstate = running"
+      ""
+      "\tprogram = /Users/example/.local/bin/plan-watch"
+      "\targuments = {"
+      "\t\t/Users/example/.local/bin/plan-watch"
+      "\t\trun"
+      "\t}"
+      ""
+      "\tstdout path = /Users/example/Library/Logs/plan-watch.log"
+      "\tstderr path = /Users/example/Library/Logs/plan-watch.log"
+      "\tinherited environment = {"
+      "\t\tSSH_AUTH_SOCK => /var/run/com.apple.launchd.8DDuhi52cT/Listeners"
+      "\t}"
+      ""
+      "\tdefault environment = {"
+      "\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin"
+      "\t}"
+      ""
+      "\tenvironment = {"
+      "\t\tOSLogRateLimit => 64"
+      "\t\tLSC_DIAGNOSTICS_LOG => off"
+      "\t\tPATH => /Users/example/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+      "\t\tHOME => /Users/example"
+      "\t\tXPC_SERVICE_NAME => org.example.plan-watch"
+      "\t}"
+      ""
+      "\tdomain = gui/501 [100002]"
+      "\tasid = 100002"
+      "\tminimum runtime = 10"
+      "\texit timeout = 5"
+      "\tnice = 10"
+      "\truns = 1"
+      "\tpid = 49931"
+      "\timmediate reason = speculative"
+      "\tforks = 1"
+      "\texecs = 1"
+      "\tinitialized = 1"
+      "\ttrampolined = 1"
+      "\tstarted suspended = 0"
+      "\tproxy started suspended = 0"
+      "\tchecked allocations = 0 (queried = 1)"
+      "\tchecked allocations reason = no host"
+      "\tchecked allocations flags = 0x0"
+      "\tlast exit code = (never exited)"
+      ""
+      "\tresource coalition = {"
+      "\t\tID = 522362"
+      "\t\ttype = resource"
+      "\t\tstate = active"
+      "\t\tactive count = 1"
+      "\t\tname = org.example.plan-watch"
+      "\t}"
+      ""
+      "\tjetsam coalition = {"
+      "\t\tID = 522363"
+      "\t\ttype = jetsam"
+      "\t\tstate = active"
+      "\t\tactive count = 1"
+      "\t\tname = org.example.plan-watch"
+      "\t}"
+      ""
+      "\tspawn type = daemon (3)"
+      "\tjetsam priority = 40"
+      "\tjetsam memory limit (active) = (unlimited)"
+      "\tjetsam memory limit (inactive) = (unlimited)"
+      "\tjetsamproperties category = daemon"
+      "\tjetsam thread limit = 32"
+      "\tcpumon = default"
+      "\trun interval = 1800 seconds"
+      "\tsanitizer flags = 0x0"
+      ""
+      "\tproperties = runatload | inferred program"
+      "}"
+    ]
+  )
+
+fn launchdPrints(mut run: Run):
+  expectStatus(
+    mut run
+    svc.readLaunchdPrint("org.example.plan-watch", planWatchRealPrint())
+    "loaded=true running=true state=\"running\" pid=49931 last_exit=null runs=1"
+    "plan-watch in its at-load run, as the real launchctl printed it"
+  )
+  expectStatus(
+    mut run
+    svc.readLaunchdPrint("org.example.token-watch", tokenWatchPrint())
+    "loaded=true running=false state=\"not running\" pid=null last_exit=0 runs=160"
+    "token-watch between runs (a coalition's nested state = active is skipped)"
+  )
+  expectStatus(
+    mut run
+    svc.readLaunchdPrint("org.example.metrics-agent-fleet", spawnFailedPrint())
+    "loaded=true running=false state=\"not running\" pid=null last_exit=null runs=2"
+    "a job whose spawn failed"
+  )
+  expectStatus(
+    mut run
+    svc.readLaunchdPrint("org.example.x", runningPrint())
+    "loaded=true running=true state=\"running\" pid=2280 last_exit=null runs=null"
+    "a running job that never exited"
+  )
+  expectStatus(
+    mut run
+    svc.readLaunchdPrint(
+      "x"
+      "gui/501/x = {\n\tstate = not running\n\tlast exit code = 78: EX_CONFIG\n}\n"
+    )
+    "loaded=true running=false state=\"not running\" pid=null last_exit=78 runs=null"
+    "last exit code 78: EX_CONFIG"
+  )
+  expectUnreadable(
+    mut run
+    svc.readLaunchdPrint("x", "gui/501/x = {\n\tstate = running\n\tpid = twelve\n}\n")
+    "line 3, \"\\tpid = twelve\": the pid is not a process id"
+    "a pid that is not a number names its line"
+  )
+  expectUnreadable(
+    mut run
+    svc.readLaunchdPrint(
+      "x"
+      "gui/501/x = {\n\tstate = not running\n\tlast exit code = banana\n}\n"
+    )
+    "line 3"
+    "a last exit code that is not a number"
+  )
+  expectUnreadable(
+    mut run
+    svc.readLaunchdPrint("x", "gui/501/x = {\n\tstate = not running\n\truns = -1\n}\n")
+    "runs is not a count"
+    "a negative runs"
+  )
+  expectUnreadable(
+    mut run
+    svc.readLaunchdPrint("x", "gui/501/y = {\n\tstate = running\n}\n")
+    "line 1, \"gui/501/y = {\": the first line does not name the job"
+    "a print of another job"
+  )
+  expectUnreadable(
+    mut run
+    svc.readLaunchdPrint("x", "gui/501/x = {\n\tstate = running\n")
+    "no closing }"
+    "a print cut short"
+  )
+  expectUnreadable(
+    mut run
+    svc.readLaunchdPrint("x", "gui/501/x = {\n\tpid = 5\n}\n")
+    "no state line"
+    "a print with no state"
+  )
+  expectUnreadable(
+    mut run
+    svc.readLaunchdPrint("x", "gui/501/x = {\n\tstate =  \n}\n")
+    "the state is empty"
+    "an empty state"
+  )
+  expectUnreadable(
+    mut run
+    svc.readLaunchdPrint("x", "gui/501/x = {\n\tstate = running\n\tstate = waiting\n}\n")
+    "line 3"
+    "state twice"
+  )
+  expectUnreadable(mut run, svc.readLaunchdPrint("x", ""), "empty", "an empty answer")
+  expectUnreadable(
+    mut run
+    svc.readLaunchdPrint("x", "gui/501/x = {\nstate = running\n}\n")
+    "line 2"
+    "a line with no tab"
+  )
+  expectUnreadable(
+    mut run
+    svc.readLaunchdPrint("x", "gui/501/x = {\n\tstate = running\n}\nmore\n")
+    "line 4"
+    "text after the closing brace"
+  )
+
+// ---- launchd: the calls ----------------------------------------------------
+
+fn launchdOf(f: Fake) -> svc.Manager:
+  svc.Launchd(dir: agentsOf(f), uid: 501, tool: f.tool, timeout_ms: 10_000)
+
+fn exampleJob() -> svc.Spec:
+  svc.Spec(
+    label: "org.example.plan-watch"
+    program: "/Users/r/.local/bin/plan-watch"
+    args: ["check"]
+    every_s: 60
+    run_at_load: true
+  )
+
+fn launchdCases[fs, proc](mut run: Run, base: str) -> null | IoError:
+  script = fakeLaunchctl()
+  spec = exampleJob()
+  // A fresh install (a budget watcher, a retired memory watcher, a health
+  // watcher): the bootout finds nothing, which is fine, then bootstrap.
+  fresh <= makeFake(base, "ld-fresh", "launchctl", script)!
+  m = launchdOf(fresh)
+  r <= svc.install[proc.only(fresh.tool), fs.write.under(agentsOf(fresh))](m, spec)
+  expectOk(mut run, r, "a fresh install")
+  plist_path = agentsOf(fresh) + "/org.example.plan-watch.plist"
+  expectText(
+    mut run
+    calls(fresh).await
+    joinLines(
+      [
+        "enable gui/501/org.example.plan-watch"
+        "bootout gui/501/org.example.plan-watch"
+        "print gui/501/org.example.plan-watch",
+        "bootstrap gui/501 " + plist_path
+      ]
+    )
+    "a fresh install's calls"
+  )
+  written = fs.readTextStrict(plist_path).await catch ""
+  expectText(mut run, written, launchdText(spec), "the plist on disk")
+  // A `/bin/sh -c` script of several lines (mail-sort's): launchd takes
+  // it, so install on launchd does too, where check (systemd's) refuses.
+  sh = svc.Spec(...spec, program: "/bin/sh", args: ["-c", "a\nb\r\nc"])
+  rsh <= svc.install[proc.only(fresh.tool), fs.write.under(agentsOf(fresh))](m, sh)
+  expectOk(mut run, rsh, "an install on launchd of a script with line ends")
+  written_sh = fs.readTextStrict(plist_path).await catch ""
+  expectText(mut run, written_sh, launchdText(sh), "its plist on disk")
+  expectText(mut run, svc.pathOf(m, "org.example.plan-watch"), plist_path, "pathOf")
+  // status, kick and remove of the loaded job.
+  await put(
+    fresh
+    "print.txt"
+    tokenWatchPrint().replace("org.example.token-watch", "org.example.plan-watch")
+  )!
+  st <= svc.status[proc.only(fresh.tool)](m, "org.example.plan-watch")
+  expectStatus(
+    mut run
+    st
+    "loaded=true running=false state=\"not running\" pid=null last_exit=0 runs=160"
+    "status of a loaded job"
+  )
+  k <= svc.kick[proc.only(fresh.tool)](m, "org.example.plan-watch")
+  expectOk(mut run, k, "kick")
+  check(
+    mut run
+    calls(fresh).await.endsWith("kickstart -k gui/501/org.example.plan-watch\n")
+    "kick is kickstart -k"
+  )
+  gone <= svc.remove[
+    proc.only(fresh.tool)
+    fs.write.under(agentsOf(fresh))
+  ](m, "org.example.plan-watch")
+  expectOk(mut run, gone, "remove")
+  check(mut run, not there(plist_path).await, "remove deletes the plist")
+  check(
+    mut run
+    calls(
+      fresh
+    ).await.endsWith(
+      "bootout gui/501/org.example.plan-watch\nprint gui/501/org.example.plan-watch\n"
+    )
+    "remove is bootout, then a print that finds it gone"
+  )
+  st2 <= svc.status[proc.only(fresh.tool)](m, "org.example.plan-watch")
+  expectStatus(
+    mut run
+    st2
+    "loaded=false running=false state=\"\" pid=null last_exit=null runs=null"
+    "status of a job launchd does not have (exit 113)"
+  )
+  again <= svc.remove[
+    proc.only(fresh.tool)
+    fs.write.under(agentsOf(fresh))
+  ](m, "org.example.plan-watch")
+  expectOk(mut run, again, "removing a job that is not there")
+  k2 <= svc.kick[proc.only(fresh.tool)](m, "org.example.plan-watch")
+  expectIoError(
+    mut run
+    k2
+    "kickstart -k gui/501/org.example.plan-watch exited 113"
+    "kicking a job that is not loaded"
+  )
+
+  // An idle-host guard's case: the job runs, bootout returns while launchd
+  // still lists it for 3 more prints, and the first bootstrap still fails
+  // with 5: Input/output error. install waits, then tries again.
+  busy <= makeFake(base, "ld-busy", "launchctl", script)!
+  await put(busy, "loaded", "")!
+  await put(busy, "linger", "3\n")!
+  await put(busy, "fail-bootstrap", "1\n")!
+  await put(busy, "print.txt", runningPrint().replace("org.example.x", "org.example.plan-watch"))!
+  mb = launchdOf(busy)
+  rb <= svc.install[proc.only(busy.tool), fs.write.under(agentsOf(busy))](mb, spec)
+  expectOk(mut run, rb, "an install over a running job that lingers")
+  busy_path = agentsOf(busy) + "/org.example.plan-watch.plist"
+  print_line = "print gui/501/org.example.plan-watch"
+  // 3 prints that still list it and the one that doesn't, then a failed
+  // bootstrap, then a pause of 200 prints before the second try.
+  mut want_busy: List<str> = [
+    "enable gui/501/org.example.plan-watch"
+    "bootout gui/501/org.example.plan-watch"
+    print_line
+    print_line
+    print_line
+    print_line,
+    "bootstrap gui/501 " + busy_path
+  ]
+  let i = 0
+  while i < 200:
+    now want_busy.push(print_line)
+    now i = i + 1
+  now want_busy.push("bootstrap gui/501 " + busy_path)
+  expectText(
+    mut run
+    calls(busy).await
+    joinLines(want_busy)
+    "it waits out the lingering job and retries the bootstrap"
+  )
+
+  // A bootstrap that never takes: the error is launchctl's own words.
+  stuck <= makeFake(base, "ld-stuck", "launchctl", script)!
+  await put(stuck, "fail-bootstrap", "99\n")!
+  rs <= svc.install[proc.only(stuck.tool), fs.write.under(agentsOf(stuck))](launchdOf(stuck), spec)
+  expectIoError(
+    mut run
+    rs,
+    (
+      "bootstrap gui/501 "
+      + agentsOf(stuck)
+      + "/org.example.plan-watch.plist exited 5: Bootstrap failed: 5: Input/output error"
+    )
+    "a bootstrap that keeps failing"
+  )
+  check(
+    mut run,
+    calls(stuck).await.split("\nbootstrap ").length() == 5
+    "it tries the bootstrap 4 times"
+  )
+
+  // A print that fails in the pause between bootstrap tries is the
+  // error, and no second bootstrap follows it.
+  odd <= makeFake(base, "ld-odd", "launchctl", script)!
+  await put(odd, "fail-bootstrap", "1\n")!
+  await put(odd, "print-fails-after-boot", "")!
+  ro <= svc.install[proc.only(odd.tool), fs.write.under(agentsOf(odd))](launchdOf(odd), spec)
+  expectIoError(
+    mut run
+    ro
+    "print gui/501/org.example.plan-watch exited 5: Could not print: 5: Input/output error"
+    "a print that fails between bootstrap tries"
+  )
+  check(
+    mut run,
+    calls(odd).await.split("\nbootstrap ").length() == 2
+    "no bootstrap after the failed print"
+  )
+  check(
+    mut run
+    calls(odd).await.endsWith("print gui/501/org.example.plan-watch\n")
+    "the failed print is the last call"
+  )
+
+  // A print that fails while install waits out the bootout is the error,
+  // and no bootstrap follows.
+  gone_odd <= makeFake(base, "ld-gone-odd", "launchctl", script)!
+  await put(gone_odd, "print-fails-after-bootout", "")!
+  rg <= svc.install[
+    proc.only(gone_odd.tool)
+    fs.write.under(agentsOf(gone_odd))
+  ](launchdOf(gone_odd), spec)
+  expectIoError(
+    mut run
+    rg
+    "print gui/501/org.example.plan-watch exited 5: Could not print: 5: Input/output error"
+    "a print that fails while waiting out the bootout"
+  )
+  check(mut run, not calls(gone_odd).await.contains("bootstrap "), "no bootstrap after it")
+
+  // A reinstall whose bootout fails and leaves the old copy loaded: the
+  // error carries launchctl's reason too, and nothing is bootstrapped.
+  no_bootout <= makeFake(base, "ld-no-bootout", "launchctl", script)!
+  await put(no_bootout, "loaded", "")!
+  await put(no_bootout, "fail-bootout", "")!
+  await put(
+    no_bootout
+    "print.txt"
+    runningPrint().replace("org.example.x", "org.example.plan-watch")
+  )!
+  rbo <= svc.install[
+    proc.only(no_bootout.tool)
+    fs.write.under(agentsOf(no_bootout))
+  ](launchdOf(no_bootout), spec)
+  expectIoError(
+    mut run
+    rbo
+    "bootout gui/501/org.example.plan-watch exited 5: Boot-out failed: 5: Input/output error"
+    "a reinstall whose bootout fails names its reason"
+  )
+  expectIoError(mut run, rbo, "still loaded after launchctl bootout", "and the wait's own words")
+  check(
+    mut run,
+    not calls(no_bootout).await.contains("bootstrap ")
+    "no bootstrap after a failed bootout"
+  )
+
+  // A failing enable is the error, before any bootout or bootstrap.
+  no_enable <= makeFake(base, "ld-no-enable", "launchctl", script)!
+  await put(no_enable, "fail-enable", "")!
+  re <= svc.install[
+    proc.only(no_enable.tool)
+    fs.write.under(agentsOf(no_enable))
+  ](launchdOf(no_enable), spec)
+  expectIoError(
+    mut run
+    re
+    "enable gui/501/org.example.plan-watch exited 1: Enable failed: 1: Operation not permitted"
+    "a failing enable"
+  )
+  expectText(
+    mut run
+    calls(no_enable).await
+    "enable gui/501/org.example.plan-watch\n"
+    "nothing runs after the failing enable"
+  )
+
+  // The plist is 0644 with no environment and 0600 with one.
+  plain <= makeFake(base, "ld-plain", "launchctl", script)!
+  rpl <= svc.install[proc.only(plain.tool), fs.write.under(agentsOf(plain))](launchdOf(plain), spec)
+  expectOk(mut run, rpl, "an install with no environment")
+  plain_mode <= fs.info(agentsOf(plain) + "/org.example.plan-watch.plist")
+  check(
+    mut run,
+    plain_mode is FileInfo and plain_mode.mode.bitAnd(0o777) == 0o644
+    "a plist with no environment is 0644"
+  )
+  with_env <= makeFake(base, "ld-env", "launchctl", script)!
+  rv <= svc.install[
+    proc.only(with_env.tool)
+    fs.write.under(agentsOf(with_env))
+  ](launchdOf(with_env), svc.Spec(...spec, environment: [("TOKEN_FILE", "/Users/r/.t")]))
+  expectOk(mut run, rv, "an install with an environment")
+  env_plist_mode <= fs.info(agentsOf(with_env) + "/org.example.plan-watch.plist")
+  check(
+    mut run,
+    env_plist_mode is FileInfo and env_plist_mode.mode.bitAnd(0o777) == 0o600
+    "a plist with environment values is 0600"
+  )
+
+  // A job that never leaves after bootout.
+  stays <= makeFake(base, "ld-stays", "launchctl", script)!
+  await put(stays, "loaded", "")!
+  await put(stays, "linger", "100000\n")!
+  await put(stays, "print.txt", runningPrint().replace("org.example.x", "org.example.plan-watch"))!
+  rst <= svc.remove[
+    proc.only(stays.tool)
+    fs.write.under(agentsOf(stays))
+  ](launchdOf(stays), "org.example.plan-watch")
+  expectIoError(mut run, rst, "still loaded after launchctl bootout", "a job that stays loaded")
+
+  // remove keeps the plist whenever it fails: a job still listed after
+  // the wait, and a print that fails while it waits (the plan watcher's own
+  // uninstall pinned both before it moved onto svc).
+  kept_path = agentsOf(stays) + "/org.example.plan-watch.plist"
+  await fs.writeText(kept_path, "<plist/>")!
+  rst2 <= svc.remove[
+    proc.only(stays.tool)
+    fs.write.under(agentsOf(stays))
+  ](launchdOf(stays), "org.example.plan-watch")
+  expectIoError(mut run, rst2, "still loaded after launchctl bootout", "a job still listed")
+  check(mut run, there(kept_path).await, "the plist of a job still listed is kept")
+  rm_odd <= makeFake(base, "ld-rm-odd", "launchctl", script)!
+  await put(rm_odd, "loaded", "")!
+  await put(rm_odd, "print-fails-after-bootout", "")!
+  odd_path = agentsOf(rm_odd) + "/org.example.plan-watch.plist"
+  await fs.writeText(odd_path, "<plist/>")!
+  rro <= svc.remove[
+    proc.only(rm_odd.tool)
+    fs.write.under(agentsOf(rm_odd))
+  ](launchdOf(rm_odd), "org.example.plan-watch")
+  expectIoError(
+    mut run
+    rro
+    "print gui/501/org.example.plan-watch exited 5"
+    "a print that fails while remove waits out the bootout"
+  )
+  check(mut run, there(odd_path).await, "the plist is kept when the print fails")
+
+  // A bootout that fails and leaves the job loaded: the error carries
+  // launchctl's own reason, and the plist stays.
+  rm_fail <= makeFake(base, "ld-rm-fail", "launchctl", script)!
+  await put(rm_fail, "loaded", "")!
+  await put(rm_fail, "fail-bootout", "")!
+  await put(
+    rm_fail
+    "print.txt"
+    runningPrint().replace("org.example.x", "org.example.plan-watch")
+  )!
+  fail_path = agentsOf(rm_fail) + "/org.example.plan-watch.plist"
+  await fs.writeText(fail_path, "<plist/>")!
+  rrf <= svc.remove[
+    proc.only(rm_fail.tool)
+    fs.write.under(agentsOf(rm_fail))
+  ](launchdOf(rm_fail), "org.example.plan-watch")
+  expectIoError(
+    mut run
+    rrf
+    "bootout gui/501/org.example.plan-watch exited 5: Boot-out failed: 5: Input/output error"
+    "a failed bootout's reason goes with the error"
+  )
+  expectIoError(mut run, rrf, "still loaded after launchctl bootout", "and the wait's own words")
+  check(mut run, there(fail_path).await, "the plist is kept when bootout fails")
+
+  // The grants hold: the real launchctl is refused under the fake's
+  // proc.only, and a plist outside the granted dir is not written.
+  narrow <= makeFake(base, "ld-narrow", "launchctl", script)!
+  real = svc.Launchd(dir: agentsOf(narrow), uid: 501, timeout_ms: 10_000)
+  rn <= svc.status[proc.only(narrow.tool)](real, "org.example.plan-watch")
+  check(
+    mut run,
+    rn is SandboxError,
+    "proc.only of the fake refuses /bin/launchctl: " + described(rn)
+  )
+  elsewhere = svc.Launchd(
+    dir: narrow.dir + "/other"
+    uid: 501
+    tool: narrow.tool
+    timeout_ms: 10_000
+  )
+  rw <= svc.install[proc.only(narrow.tool), fs.write.under(agentsOf(narrow))](elsewhere, spec)
+  check(mut run, rw is SandboxError, "fs.write.under refuses another dir: " + outcome(rw))
+  check(mut run, calls(narrow).await == "", "and nothing ran")
+
+  // A bad label is refused before anything runs or is written.
+  rl <= svc.install[
+    proc.only(narrow.tool)
+    fs.write.under(agentsOf(narrow))
+  ](launchdOf(narrow), svc.Spec(...spec, label: "../evil"))
+  check(mut run, rl is svc.SpecError, "install refuses a bad label: " + outcome(rl))
+  // An argument plist.write refuses (U+FFFF) is a SpecError from
+  // `check`, before anything runs or is written.
+  rbad <= svc.install[
+    proc.only(narrow.tool)
+    fs.write.under(agentsOf(narrow))
+  ](launchdOf(narrow), svc.Spec(...spec, args: ["a\u{ffff}b"]))
+  check(
+    mut run,
+    (
+      outcome(rbad)
+      == "SpecError: an argument holds U+FFFF, which a launchd plist (XML 1.0) cannot hold"
+    ),
+    "install refuses an argument plist.write refuses: " + outcome(rbad)
+  )
+  check(
+    mut run,
+    fs.info(agentsOf(narrow) + "/" + spec.label + ".plist").await is NotFoundError
+    "and wrote no plist"
+  )
+  rr <= svc.remove[
+    proc.only(narrow.tool)
+    fs.write.under(agentsOf(narrow))
+  ](launchdOf(narrow), "a/b")
+  check(mut run, rr is svc.SpecError, "remove refuses a bad label")
+  check(mut run, calls(narrow).await == "", "and still nothing ran")
+
+  // A machine with no LaunchAgents folder yet. A grant of that folder
+  // covers it while it is missing (a narrowing may name a path not made
+  // yet), so install makes it; a grant of the folder above does
+  // too.
+  bare <= makeFake(base, "ld-bare", "launchctl", script)!
+  new_dir = bare.dir + "/LaunchAgents"
+  fresh_m = svc.Launchd(dir: new_dir, uid: 501, tool: bare.tool, timeout_ms: 10_000)
+  rn2 <= svc.install[proc.only(bare.tool), fs.write.under(new_dir)](fresh_m, spec)
+  expectOk(mut run, rn2, "a missing folder under its own grant: install makes it")
+  rf <= svc.install[proc.only(bare.tool), fs.write.under(bare.dir)](fresh_m, spec)
+  expectOk(mut run, rf, "an install that makes the agents folder under a wider grant")
+  check(
+    mut run
+    there(new_dir + "/org.example.plan-watch.plist").await
+    "the plist is in the new folder"
+  )
+  deep = bare.dir + "/no/LaunchAgents"
+  deep_m = svc.Launchd(dir: deep, uid: 501, tool: bare.tool, timeout_ms: 10_000)
+  rd <= svc.install[proc.only(bare.tool), fs.write.under(bare.dir)](deep_m, spec)
+  expectOk(
+    mut run
+    rd
+    "a folder whose parent is missing, under a grant that covers the parent: made"
+  )
+  check(mut run, there(deep + "/org.example.plan-watch.plist").await, "and the plist is in it")
+  // A grant of exactly the leaf folder does not reach the missing parent.
+  deep2 = bare.dir + "/no2/LaunchAgents"
+  deep2_m = svc.Launchd(dir: deep2, uid: 501, tool: bare.tool, timeout_ms: 10_000)
+  rd2 <= svc.install[proc.only(bare.tool), fs.write.under(deep2)](deep2_m, spec)
+  expectIoError(
+    mut run
+    rd2
+    f'${deep2} is not there and the grant does not reach it: make it first with fs.makeDirs(svc.dirOf(m)), or grant svc.grantOf(m)'
+    "a leaf-only grant with the parent missing"
+  )
+  check(mut run, not there(bare.dir + "/no2").await, "and nothing was made")
+  // remove on a machine with no LaunchAgents folder: under a grant of it
+  // (grantOf), it makes the folder as install does and finds nothing to
+  // delete; a leaf-only grant with the parent missing gives the same clear
+  // refusal as install.
+  rmf <= makeFake(base, "ld-bare-rm", "launchctl", script)!
+  rm_dir = rmf.dir + "/LaunchAgents"
+  rm_m = svc.Launchd(dir: rm_dir, uid: 501, tool: rmf.tool, timeout_ms: 10_000)
+  rr1 <= svc.remove[
+    proc.only(rmf.tool)
+    fs.write.under(svc.grantOf(rm_m))
+  ](rm_m, "org.example.plan-watch")
+  expectOk(mut run, rr1, "remove with no LaunchAgents folder, under grantOf: nothing to delete")
+  check(mut run, there(rm_dir).await, "and the folder is there after, made as install makes it")
+  rm_deep = rmf.dir + "/no3/LaunchAgents"
+  rm_deep_m = svc.Launchd(dir: rm_deep, uid: 501, tool: rmf.tool, timeout_ms: 10_000)
+  rr2 <= svc.remove[
+    proc.only(rmf.tool)
+    fs.write.under(rm_deep)
+  ](rm_deep_m, "org.example.plan-watch")
+  expectIoError(
+    mut run
+    rr2
+    f'${rm_deep} is not there and the grant does not reach it: make it first with fs.makeDirs(svc.dirOf(m)), or grant svc.grantOf(m)'
+    "remove under a leaf-only grant with the parent missing"
+  )
+  check(mut run, not there(rmf.dir + "/no3").await, "and nothing was made")
+  null
+
+// ---- systemd: the units ----------------------------------------------------
+
+fn systemdUnits(mut run: Run):
+  // A health watcher's own pair, as its tool writes it today, now
+  // from a Spec.
+  hh = svc.Spec(
+    label: "health-watch"
+    program: "/home/u/.local/bin/health-watch"
+    args: ["run"]
+    every_s: 60
+    environment: [("LSC_DIAGNOSTICS_LOG", "off")]
+  )
+  expectText(
+    mut run
+    svc.serviceUnit(hh)
+    joinLines(
+      [
+        "# Written by lsc/svc's install; its remove deletes it."
+        "[Unit]"
+        "Description=health-watch"
+        ""
+        "[Service]"
+        "Type=oneshot"
+        "ExecStart=:\"/home/u/.local/bin/health-watch\" \"run\""
+        "Environment=\"LSC_DIAGNOSTICS_LOG=off\""
+      ]
+    )
+    "a scheduled job's service"
+  )
+  expectText(
+    mut run,
+    svc.timerUnit(hh) ?: "null"
+    joinLines(
+      [
+        "# Written by lsc/svc's install; its remove deletes it."
+        "[Unit]"
+        "Description=health-watch (schedule)"
+        ""
+        "[Timer]"
+        "OnBootSec=60s"
+        "OnUnitActiveSec=60s"
+        "AccuracySec=1s"
+        "Unit=health-watch.service"
+        ""
+        "[Install]"
+        "WantedBy=timers.target"
+      ]
+    )
+    "its timer"
+  )
+  // An interval timer is OnBootSec= and OnUnitActiveSec=, with no
+  // OnActiveSec=: systemd 255 re-arms that on each daemon-reload, which
+  // ran a worktree-clean job on every reload (Nov 26 2026). Its first run is
+  // install's start (the calls, below); after a reboot, a run_at_load job
+  // runs at once (OnBootSec=1s) and any other at boot + every_s.
+  for (at_load, boot) in [(true, "1s"), (false, "60s")]:
+    t = svc.timerUnit(svc.Spec(...hh, run_at_load: at_load)) ?: ""
+    check(
+      mut run,
+      (
+        t.contains("\nOnBootSec=" + boot + "\nOnUnitActiveSec=60s\n")
+        and not t.contains("OnActiveSec")
+      ),
+      f'an interval timer, run_at_load ${at_load}: ' + shown(t)
+    )
+  // The quoting: a space, a quote, a backslash, $ and % stay as written.
+  odd = svc.Spec(
+    label: "odd"
+    program: "/opt/my $tools/run"
+    args: ["a b", "say \"hi\"", "c:\\d", "$HOME", "$$x", "100%"]
+    keep_alive: true
+    stdout: "/var/log/odd%.log"
+    stderr: "/var/log/odd.err"
+    working_dir: "/srv/odd"
+    environment: [("MSG", "say \"$x\" 5% \\n")]
+  )
+  expectText(
+    mut run
+    svc.serviceUnit(odd)
+    joinLines(
+      [
+        "# Written by lsc/svc's install; its remove deletes it."
+        "[Unit]"
+        "Description=odd"
+        "StartLimitIntervalSec=0"
+        ""
+        "[Service]"
+        "Type=simple",
+        [
+          "ExecStart=:\"/opt/my $tools/run\""
+          "\"a b\""
+          "\"say \\\"hi\\\"\""
+          "\"c:\\\\d\""
+          "\"$HOME\""
+          "\"$$x\""
+          "\"100%%\""
+        ].join(" ")
+        "WorkingDirectory=/srv/odd"
+        "Environment=\"MSG=say \\\"$x\\\" 5%% \\\\n\""
+        "StandardOutput=append:/var/log/odd%%.log"
+        "StandardError=append:/var/log/odd.err"
+        "Restart=always"
+        "RestartSec=10s"
+        ""
+        "[Install]"
+        "WantedBy=default.target"
+      ]
+    )
+    "a kept-alive job's service, with its words quoted"
+  )
+  check(mut run, svc.timerUnit(odd) == null, "a kept-alive job has no timer")
+  cal = svc.Spec(
+    ...hh
+    every_s: null
+    calendar: [
+      svc.Calendar(weekday: 1, hour: 9, minute: 17)
+      svc.Calendar()
+      svc.Calendar(day: 1, month: 12, hour: 0, minute: 5)
+    ]
+  )
+  timer = svc.timerUnit(cal) ?: ""
+  check(
+    mut run
+    timer.contains(
+      "\nOnCalendar=Mon *-*-* 09:17:00\nOnCalendar=*-*-* *:*:00\nOnCalendar=*-12-01 00:05:00\n"
+    ),
+    "calendar times as OnCalendar: " + shown(timer)
+  )
+  check(
+    mut run,
+    not timer.contains("OnActiveSec") and not timer.contains("OnBootSec")
+    "a calendar timer has no OnActiveSec or OnBootSec"
+  )
+  // A calendar job run at load runs when its timer starts: OnBootSec=1s,
+  // past by then, elapses at once (systemd.timer(5)), and no reload
+  // re-arms it as one did OnActiveSec=1s.
+  cal_load = svc.timerUnit(svc.Spec(...cal, run_at_load: true)) ?: ""
+  check(
+    mut run,
+    (
+      cal_load.contains("\n[Timer]\nOnBootSec=1s\nOnCalendar=")
+      and not cal_load.contains("OnActiveSec")
+    ),
+    "a calendar timer run at load: " + shown(cal_load)
+  )
+  once = svc.Spec(label: "once", program: "/bin/true", run_at_load: true)
+  check(
+    mut run
+    svc.serviceUnit(once).endsWith("\n[Install]\nWantedBy=default.target\n")
+    "a job run at load with no schedule starts at login"
+  )
+  check(
+    mut run,
+    not svc.serviceUnit(svc.Spec(...once, run_at_load: false)).contains("[Install]")
+    "a job run only by kick has no [Install]"
+  )
+  // Priority: Nice= and IOSchedulingClass=idle after the output lines;
+  // a ProcessType has no systemd line; none of them by default.
+  low = svc.Spec(
+    label: "disk-watch"
+    program: "/home/u/.local/bin/disk-watch"
+    every_s: 900
+    nice: 19
+    process_type: .standard
+    low_priority_io: true
+  )
+  expectText(
+    mut run
+    svc.serviceUnit(low)
+    joinLines(
+      [
+        "# Written by lsc/svc's install; its remove deletes it."
+        "[Unit]"
+        "Description=disk-watch"
+        ""
+        "[Service]"
+        "Type=oneshot"
+        "ExecStart=:\"/home/u/.local/bin/disk-watch\""
+        "Nice=19"
+        "IOSchedulingClass=idle"
+      ]
+    )
+    "a unit with nice, a process type and low-priority I/O"
+  )
+  check(
+    mut run,
+    not svc.serviceUnit(svc.Spec(...low, nice: null, low_priority_io: false)).contains("Nice=")
+    "no Nice= by default"
+  )
+  check(
+    mut run,
+    not svc.serviceUnit(svc.Spec(...low, low_priority_io: false)).contains("IOScheduling")
+    "no IOSchedulingClass= by default"
+  )
+
+// ---- systemd: systemctl show -----------------------------------------------
+
+fn systemdShows(mut run: Run):
+  expectStatus(
+    mut run
+    svc.readSystemdShow(
+      "po-daemon"
+      "Type=simple\nMainPID=4242\nExecMainCode=0\nExecMainStatus=0\nLoadState=loaded\nActiveState=active\nSubState=running\n"
+    )
+    "loaded=true running=true state=\"active (running)\" pid=4242 last_exit=null runs=null"
+    "a running service (properties in systemd's own order, others skipped)"
+  )
+  expectStatus(
+    mut run
+    svc.readSystemdShow(
+      "health-watch"
+      "MainPID=0\nExecMainCode=1\nExecMainStatus=3\nLoadState=loaded\nActiveState=failed\nSubState=failed\n"
+    )
+    "loaded=true running=false state=\"failed (failed)\" pid=null last_exit=3 runs=null"
+    "a job that exited 3"
+  )
+  expectStatus(
+    mut run
+    svc.readSystemdShow(
+      "x"
+      "MainPID=0\nExecMainCode=2\nExecMainStatus=9\nLoadState=loaded\nActiveState=inactive\nSubState=dead\n"
+    )
+    "loaded=true running=false state=\"inactive (dead)\" pid=null last_exit=null runs=null"
+    "a job a signal ended has no exit status"
+  )
+  expectStatus(
+    mut run
+    svc.readSystemdShow(
+      "gone"
+      "MainPID=0\nExecMainCode=0\nExecMainStatus=0\nLoadState=not-found\nActiveState=inactive\nSubState=dead\n"
+    )
+    "loaded=false running=false state=\"\" pid=null last_exit=null runs=null"
+    "a unit systemd does not have"
+  )
+  expectUnreadable(
+    mut run
+    svc.readSystemdShow(
+      "x"
+      "MainPID=abc\nExecMainCode=0\nExecMainStatus=0\nLoadState=loaded\nActiveState=active\nSubState=running\n"
+    )
+    "\"MainPID=abc\": MainPID is not a process id"
+    "a MainPID that does not read"
+  )
+  expectUnreadable(
+    mut run
+    svc.readSystemdShow(
+      "x"
+      "MainPID=1\nExecMainCode=0\nLoadState=loaded\nActiveState=active\nSubState=running\n"
+    )
+    "no ExecMainStatus line"
+    "a missing property"
+  )
+  expectUnreadable(
+    mut run
+    svc.readSystemdShow(
+      "x"
+      "MainPID=0\nExecMainCode=0\nExecMainStatus=0\nLoadState=loaded\nActiveState=\nSubState=dead\n"
+    )
+    "ActiveState is empty"
+    "an empty ActiveState"
+  )
+  expectUnreadable(
+    mut run
+    svc.readSystemdShow("x", "MainPID=1\nnonsense\n")
+    "line 2, \"nonsense\": not Name=value"
+    "a line that is not Name=value"
+  )
+  expectUnreadable(
+    mut run
+    svc.readSystemdShow(
+      "x"
+      "MainPID=1\nMainPID=2\nExecMainCode=0\nExecMainStatus=0\nLoadState=loaded\nActiveState=active\nSubState=running\n"
+    )
+    "line 2"
+    "a property twice"
+  )
+
+// ---- systemd: the calls ----------------------------------------------------
+
+fn systemdOf(f: Fake) -> svc.Manager:
+  svc.Systemd(dir: agentsOf(f), runtime_dir: "/run/user/1000", tool: f.tool, timeout_ms: 10_000)
+
+fn systemdCases[fs, proc](mut run: Run, base: str) -> null | IoError:
+  script = fakeSystemctl()
+  hh = svc.Spec(
+    label: "health-watch"
+    program: "/home/u/.local/bin/health-watch"
+    args: ["run"]
+    every_s: 60
+  )
+  // A watcher's install: unit files, daemon-reload, enable --now the
+  // timer. Nothing was there before, so stop and disable fail, which is
+  // fine.
+  f <= makeFake(base, "sd-timer", "systemctl", script)!
+  m = systemdOf(f)
+  grants_dir = agentsOf(f)
+  r <= svc.install[proc.only(f.tool), fs.write.under(grants_dir)](m, hh)
+  expectOk(mut run, r, "a timer install")
+  // A spec check refuses before any stop, disable or write: a program of
+  // `/` over the installed job runs nothing and leaves its unit as it was.
+  calls_before <= calls(f)
+  unit_path = grants_dir + "/health-watch.service"
+  unit_before = fs.readTextStrict(unit_path).await catch ""
+  rootprog <= svc.install[
+    proc.only(f.tool)
+    fs.write.under(grants_dir)
+  ](m, svc.Spec(...hh, program: "/"))
+  check(mut run, rootprog is svc.SpecError, "install refuses a program of /: " + outcome(rootprog))
+  check(mut run, calls(f).await == calls_before, "and runs nothing")
+  unit_after = fs.readTextStrict(unit_path).await catch ""
+  check(mut run, unit_before != "" and unit_after == unit_before, "and leaves the unit as it was")
+  x = "XDG=/run/user/1000 --user "
+  status_props = "LoadState,ActiveState,SubState,MainPID,ExecMainCode,ExecMainStatus"
+  quiet_timer = [
+    x + "stop health-watch.timer",
+    x + "disable health-watch.timer",
+    x + "show health-watch.timer --property=ActiveState,UnitFileState"
+  ]
+  quiet_service = [
+    x + "stop health-watch.service",
+    x + "disable health-watch.service",
+    x + "show health-watch.service --property=ActiveState,UnitFileState"
+  ]
+  expectText(
+    mut run
+    calls(f).await
+    joinLines(
+      [
+        x + "is-enabled health-watch.timer",
+        x + "is-enabled health-watch.service"
+      ].concat(
+        quiet_timer
+      ).concat(
+        quiet_service
+      ).concat(
+        [
+          x + "daemon-reload",
+          x + "enable --now health-watch.timer",
+          x + "--no-block start health-watch.service"
+        ]
+      )
+    )
+    "a timer install's calls: each unit checked for a mask, then each old unit stopped, disabled and checked, then the timer enabled and the job's first run started"
+  )
+  service_text = fs.readTextStrict(grants_dir + "/health-watch.service").await catch ""
+  timer_text = fs.readTextStrict(grants_dir + "/health-watch.timer").await catch ""
+  expectText(mut run, service_text, svc.serviceUnit(hh), "the .service on disk")
+  expectText(mut run, timer_text, svc.timerUnit(hh) ?: "", "the .timer on disk")
+  // Reinstalled as kept alive: the timer goes, the service is enabled.
+  await put(f, "has-health-watch.timer", "")!
+  await put(f, "has-health-watch.service", "")!
+  await fs.remove(f.dir + "/calls")!
+  kept = svc.Spec(...hh, every_s: null, keep_alive: true)
+  r2 <= svc.install[proc.only(f.tool), fs.write.under(grants_dir)](m, kept)
+  expectOk(mut run, r2, "a reinstall as kept alive")
+  check(mut run, not there(grants_dir + "/health-watch.timer").await, "the old timer file is gone")
+  check(
+    mut run
+    calls(f).await.endsWith(x + "daemon-reload\n" + x + "enable --now health-watch.service\n"),
+    "a kept-alive service is enabled and started: " + shown(calls(f).await)
+  )
+  service_mode <= fs.info(grants_dir + "/health-watch.service")
+  check(
+    mut run,
+    service_mode is FileInfo and service_mode.mode.bitAnd(0o777) == 0o644
+    "a unit with no environment is 0644"
+  )
+  await fs.remove(f.dir + "/calls")!
+  r3 <= svc.install[
+    proc.only(f.tool)
+    fs.write.under(grants_dir)
+  ](m, svc.Spec(...kept, environment: [("TOKEN_FILE", "/home/u/.t")]))
+  expectOk(mut run, r3, "a reinstall with an environment")
+  env_mode <= fs.info(grants_dir + "/health-watch.service")
+  check(
+    mut run,
+    env_mode is FileInfo and env_mode.mode.bitAnd(0o777) == 0o600
+    "a unit with environment values is 0600"
+  )
+  // A job run at login with no schedule: enabled, then started without
+  // waiting for it.
+  first <= makeFake(base, "sd-once", "systemctl", script)!
+  ro1 <= svc.install[
+    proc.only(first.tool)
+    fs.write.under(agentsOf(first))
+  ](systemdOf(first), svc.Spec(...hh, every_s: null, run_at_load: true))
+  expectOk(mut run, ro1, "an install run at login with no schedule")
+  check(
+    mut run
+    calls(
+      first
+    ).await.endsWith(
+      (
+        x
+        + "daemon-reload\n"
+        + x
+        + "enable health-watch.service\n"
+        + x
+        + "--no-block start health-watch.service\n"
+      )
+    ),
+    "it is enabled, then started with --no-block: " + shown(calls(first).await)
+  )
+  // A calendar job keeps its schedule: its timer is enabled, and install
+  // starts no run of its own, run_at_load or not (the timer's
+  // OnBootSec=1s gives that one).
+  for at_load in [false, true]:
+    cf <= makeFake(base, f'sd-cal-${at_load}', "systemctl", script)!
+    rc <= svc.install[
+      proc.only(cf.tool)
+      fs.write.under(agentsOf(cf))
+    ](
+      systemdOf(cf)
+      svc.Spec(
+        ...hh
+        every_s: null
+        calendar: [svc.Calendar(hour: 3, minute: 0)]
+        run_at_load: at_load
+      )
+    )
+    expectOk(mut run, rc, f'a calendar install, run_at_load ${at_load}')
+    cal_calls <= calls(cf)
+    check(
+      mut run,
+      (
+        cal_calls.endsWith(x + "daemon-reload\n" + x + "enable --now health-watch.timer\n")
+        and not cal_calls.contains(" start health-watch.service")
+      ),
+      f'a calendar install, run_at_load ${at_load}, starts no run: ' + shown(cal_calls)
+    )
+  // status, kick, remove.
+  await put(
+    f
+    "show.txt"
+    "MainPID=4242\nExecMainCode=0\nExecMainStatus=0\nLoadState=loaded\nActiveState=active\nSubState=running\n"
+  )!
+  st <= svc.status[proc.only(f.tool)](m, "health-watch")
+  expectStatus(
+    mut run
+    st
+    "loaded=true running=true state=\"active (running)\" pid=4242 last_exit=null runs=null"
+    "status"
+  )
+  check(
+    mut run
+    calls(
+      f
+    ).await.endsWith(
+      (
+        x
+        + "show health-watch.service --property=LoadState,ActiveState,SubState,MainPID,ExecMainCode,ExecMainStatus\n"
+      )
+    )
+    "status is one systemctl show"
+  )
+  k <= svc.kick[proc.only(f.tool)](m, "health-watch")
+  expectOk(mut run, k, "kick")
+  check(
+    mut run
+    calls(f).await.endsWith(x + "--no-block restart health-watch.service\n")
+    "kick is restart --no-block"
+  )
+  await put(
+    f
+    "show.txt"
+    "MainPID=0\nExecMainCode=1\nExecMainStatus=0\nLoadState=not-found\nActiveState=inactive\nSubState=dead\n"
+  )!
+  await fs.remove(f.dir + "/calls")!
+  gone <= svc.remove[proc.only(f.tool), fs.write.under(grants_dir)](m, "health-watch")
+  expectOk(mut run, gone, "remove")
+  check(
+    mut run,
+    not there(grants_dir + "/health-watch.service").await
+    "remove deletes the service"
+  )
+  expectText(
+    mut run
+    calls(f).await
+    joinLines(
+      [
+        x + "is-enabled health-watch.timer",
+        x + "is-enabled health-watch.service"
+      ].concat(
+        quiet_timer
+      ).concat(
+        quiet_service
+      ).concat(
+        [
+          x + "daemon-reload",
+          x + "reset-failed health-watch.service",
+          x + "show health-watch.service --property=" + status_props
+        ]
+      )
+    )
+    "remove's calls: each unit checked for a mask, then stopped, disabled and checked"
+  )
+  // A remove that leaves it running is an error.
+  await put(
+    f
+    "show.txt"
+    "MainPID=77\nExecMainCode=0\nExecMainStatus=0\nLoadState=not-found\nActiveState=deactivating\nSubState=stop-sigterm\n"
+  )!
+  still <= svc.remove[proc.only(f.tool), fs.write.under(grants_dir)](m, "health-watch")
+  expectIoError(
+    mut run
+    still
+    "still runs after systemctl --user stop"
+    "a remove that leaves it running"
+  )
+
+  // A stop or disable that doesn't take is an error, whatever systemctl
+  // exited with, and nothing is written.
+  stuck <= makeFake(base, "sd-stuck", "systemctl", script)!
+  await put(
+    stuck
+    "state-health-watch.service"
+    "ActiveState=deactivating\nUnitFileState=enabled\n"
+  )!
+  rs <= svc.install[proc.only(stuck.tool), fs.write.under(agentsOf(stuck))](systemdOf(stuck), hh)
+  expectIoError(
+    mut run
+    rs
+    "health-watch.service is still deactivating after systemctl --user stop"
+    "an old service that won't stop"
+  )
+  expectIoError(
+    mut run
+    rs
+    "health-watch may be partly stopped now"
+    "and says it may be partly stopped"
+  )
+  check(
+    mut run,
+    not (rs is IoError and rs.message.contains("stopped and disabled now"))
+    "and doesn't claim it is stopped and disabled"
+  )
+  check(
+    mut run,
+    not there(agentsOf(stuck) + "/health-watch.service").await
+    "and no unit was written"
+  )
+  await put(
+    stuck
+    "state-health-watch.service"
+    "ActiveState=inactive\nUnitFileState=enabled-runtime\n"
+  )!
+  rs2 <= svc.install[proc.only(stuck.tool), fs.write.under(agentsOf(stuck))](systemdOf(stuck), hh)
+  expectIoError(
+    mut run
+    rs2
+    "health-watch.service is still enabled-runtime after systemctl --user disable"
+    "an old service that stays enabled"
+  )
+  check(
+    mut run,
+    not (rs2 is IoError and rs2.message.contains("stopped and disabled now"))
+    "a disable that doesn't take doesn't claim it is disabled"
+  )
+  await put(stuck, "state-health-watch.timer", "ActiveState=active\nUnitFileState=enabled\n")!
+  rs3 <= svc.remove[
+    proc.only(stuck.tool)
+    fs.write.under(agentsOf(stuck))
+  ](systemdOf(stuck), "health-watch")
+  expectIoError(
+    mut run
+    rs3
+    "health-watch.timer is still active"
+    "a remove whose timer won't stop"
+  )
+
+  // daemon-reload failing is an error, in systemctl's words.
+  bad <= makeFake(base, "sd-bad", "systemctl", script)!
+  await put(bad, "fail-daemon-reload", "Failed to connect to bus: No medium found\n")!
+  rb <= svc.install[proc.only(bad.tool), fs.write.under(agentsOf(bad))](systemdOf(bad), hh)
+  expectIoError(
+    mut run
+    rb
+    "--user daemon-reload exited 1: Failed to connect to bus: No medium found"
+    "a daemon-reload that fails"
+  )
+  // ...and says the job it stopped is down until a rerun.
+  expectIoError(
+    mut run
+    rb
+    "health-watch is stopped and disabled now: run its install again"
+    "a failed daemon-reload says the job is stopped"
+  )
+  // A first run that fails to start leaves the timer enabled but the job
+  // not running now, and says so.
+  fst <= makeFake(base, "sd-first-run", "systemctl", script)!
+  await put(fst, "fail-start", "Failed to start health-watch.service: Access denied\n")!
+  rfs <= svc.install[proc.only(fst.tool), fs.write.under(agentsOf(fst))](systemdOf(fst), hh)
+  expectIoError(mut run, rfs, "Access denied", "a first run that fails to start")
+  expectIoError(
+    mut run
+    rfs
+    "health-watch is not running now: run its install again"
+    "and says it is not running"
+  )
+  check(
+    mut run
+    calls(
+      fst
+    ).await.endsWith(
+      x + "enable --now health-watch.timer\n" + x + "--no-block start health-watch.service\n"
+    ),
+    "the start comes after the timer's enable: " + shown(calls(fst).await)
+  )
+  // An enable that fails leaves it not running, and says so, without
+  // claiming it is disabled.
+  en <= makeFake(base, "sd-enable", "systemctl", script)!
+  await put(en, "fail-enable", "Failed to enable unit: Access denied\n")!
+  re <= svc.install[proc.only(en.tool), fs.write.under(agentsOf(en))](systemdOf(en), hh)
+  expectIoError(mut run, re, "Access denied", "an enable that fails")
+  expectIoError(
+    mut run
+    re
+    "health-watch is not running now: run its install again"
+    "and says it is not running"
+  )
+  check(
+    mut run,
+    not (re is IoError and re.message.contains("disabled now"))
+    "and doesn't claim it is disabled"
+  )
+  // A status that does not read names its line.
+  await put(
+    bad
+    "show.txt"
+    "MainPID=x\nExecMainCode=0\nExecMainStatus=0\nLoadState=loaded\nActiveState=active\nSubState=running\n"
+  )!
+  sb <= svc.status[proc.only(bad.tool)](systemdOf(bad), "health-watch")
+  check(
+    mut run,
+    sb is IoError and sb.message.contains("MainPID=x"),
+    "an unreadable show: " + described(sb)
+  )
+  // The real systemctl is refused under the fake's proc.only.
+  real = svc.Systemd(dir: agentsOf(bad), runtime_dir: "/run/user/1000")
+  rr <= svc.kick[proc.only(bad.tool)](real, "health-watch")
+  check(
+    mut run,
+    rr is SandboxError,
+    "proc.only of the fake refuses /usr/bin/systemctl: " + outcome(rr)
+  )
+  null
+
+// A fresh Linux account: `grantOf(m)` is `~/.config/systemd`, so install
+// makes `systemd/user` when `~/.config` is there, and refuses clearly,
+// writing nothing, when it is not.
+fn systemdFreshHome[fs, proc](mut run: Run, base: str) -> null | IoError:
+  hh = svc.Spec(label: "health-watch", program: "/home/u/.local/bin/health-watch", every_s: 60)
+  f <= makeFake(base, "sd-fresh", "systemctl", fakeSystemctl())!
+  home = f.dir + "/home"
+  await fs.makeDirs(home + "/.config")!
+  m = svc.Systemd(
+    dir: home + "/.config/systemd/user"
+    runtime_dir: "/run/user/1000"
+    tool: f.tool
+    timeout_ms: 10_000
+  )
+  check(
+    mut run,
+    svc.grantOf(m) == home + "/.config"
+    "grantOf(systemd) is the folder two above its dir"
+  )
+  ld = svc.Launchd(dir: home + "/Library/LaunchAgents", uid: 501, tool: f.tool, timeout_ms: 10_000)
+  check(mut run, svc.grantOf(ld) == svc.dirOf(ld), "and grantOf(launchd) is its dir")
+  r <= svc.install[proc.only(f.tool), fs.write.under(svc.grantOf(m))](m, hh)
+  expectOk(mut run, r, "a fresh account with ~/.config: install makes systemd/user")
+  check(mut run, there(svc.dirOf(m) + "/health-watch.service").await, "and writes the service unit")
+  check(mut run, there(svc.dirOf(m) + "/health-watch.timer").await, "and the timer unit")
+  // No ~/.config at all: the home is there, so install makes .config,
+  // systemd and user one at a time.
+  home2 = f.dir + "/home2"
+  await fs.makeDirs(home2)!
+  m2 = svc.Systemd(
+    dir: home2 + "/.config/systemd/user"
+    runtime_dir: "/run/user/1000"
+    tool: f.tool
+    timeout_ms: 10_000
+  )
+  r2 <= svc.install[proc.only(f.tool), fs.write.under(svc.grantOf(m2))](m2, hh)
+  expectOk(mut run, r2, "no ~/.config: install makes the folders")
+  check(
+    mut run
+    there(svc.dirOf(m2) + "/health-watch.service").await
+    "and writes the service unit"
+  )
+  check(mut run, there(svc.dirOf(m2) + "/health-watch.timer").await, "and the timer unit")
+  // A grant of the units folder alone does not reach a missing parent.
+  home3 = f.dir + "/home3"
+  await fs.makeDirs(home3)!
+  m3 = svc.Systemd(
+    dir: home3 + "/.config/systemd/user"
+    runtime_dir: "/run/user/1000"
+    tool: f.tool
+    timeout_ms: 10_000
+  )
+  r3 <= svc.install[proc.only(f.tool), fs.write.under(svc.dirOf(m3))](m3, hh)
+  expectIoError(mut run, r3, "is not there and the grant does not reach it", "a leaf-only grant")
+  check(mut run, not there(home3 + "/.config").await, "and nothing was written")
+  // remove on a home with no ~/.config, under grantOf: nothing to delete,
+  // no refusal (an uninstall on such a home was refused with "permission
+  // denied" before).
+  home4 = f.dir + "/home4"
+  await fs.makeDirs(home4)!
+  m4 = svc.Systemd(
+    dir: home4 + "/.config/systemd/user"
+    runtime_dir: "/run/user/1000"
+    tool: f.tool
+    timeout_ms: 10_000
+  )
+  await put(
+    f
+    "show.txt"
+    "MainPID=0\nExecMainCode=0\nExecMainStatus=0\nLoadState=not-found\nActiveState=inactive\nSubState=dead\n"
+  )!
+  r4 <= svc.remove[proc.only(f.tool), fs.write.under(svc.grantOf(m4))](m4, "health-watch")
+  expectOk(mut run, r4, "no ~/.config: remove under grantOf deletes nothing and succeeds")
+  check(mut run, there(svc.dirOf(m4)).await, "and the units folder is there after")
+  // A leaf-only grant with ~/.config missing: the same clear refusal as install.
+  home5 = f.dir + "/home5"
+  await fs.makeDirs(home5)!
+  m5 = svc.Systemd(
+    dir: home5 + "/.config/systemd/user"
+    runtime_dir: "/run/user/1000"
+    tool: f.tool
+    timeout_ms: 10_000
+  )
+  r5 <= svc.remove[proc.only(f.tool), fs.write.under(svc.dirOf(m5))](m5, "health-watch")
+  expectIoError(
+    mut run
+    r5
+    "is not there and the grant does not reach it"
+    "remove under a leaf-only grant"
+  )
+  check(mut run, not there(home5 + "/.config").await, "and nothing was made")
+  null
+
+// ---- start -----------------------------------------------------------------
+
+// A fake systemctl or launchctl for `start`: each `show` or `print`
+// answers the next of `before-<n>.txt` until a start has run, then of
+// `after-<n>.txt` (the last one again once they run out), so a case
+// writes the unit's states in order and the reads after the start can
+// only come after it. `systemctl start` and `launchctl kickstart` make the
+// file `started`; `launchctl kickstart -k`, which `start` never runs,
+// exits 64. With `unloaded`, launchctl's print and kickstart exit 113 as
+// for a job launchd does not have; so does print for an answer file that
+// holds just `unloaded` (one read between a bootout and a bootstrap). A
+// file `fail-<subcommand>` makes that
+// subcommand print its text and exit 1.
+fn fakeRuns(tool: str) -> str:
+  [
+    "#!/bin/sh"
+    "d=\${0%/*}"
+    "count() { if [ -f \"$d/$1\" ]; then read n < \"$d/$1\"; else n=0; fi; }",
+    "if [ " + (if tool == "systemctl": "1" else: "0") + " = 1 ]; then"
+    "  printf 'XDG=%s %s\\n' \"$XDG_RUNTIME_DIR\" \"$*\" >> \"$d/calls\""
+    "  [ \"$1\" = --user ] || { echo 'not --user' >&2; exit 64; }"
+    "  shift"
+    "  [ \"$1\" = --no-block ] && shift"
+    "else"
+    "  printf '%s\\n' \"$*\" >> \"$d/calls\""
+    "fi"
+    "if [ -f \"$d/fail-$1\" ]; then /bin/cat \"$d/fail-$1\" >&2; exit 1; fi"
+    "case \"$1\" in"
+    "show|print)"
+    "  if [ -f \"$d/unloaded\" ]; then echo 'Could not find service' >&2; exit 113; fi"
+    "  if [ -f \"$d/started\" ]; then p=after; else p=before; fi"
+    "  count $p-n; n=$((n+1)); echo $n > \"$d/$p-n\""
+    "  if [ -f \"$d/$p-$n.txt\" ]; then /bin/cp \"$d/$p-$n.txt\" \"$d/$p-now.txt\"; fi"
+    "  read l < \"$d/$p-now.txt\"; if [ \"$l\" = unloaded ]; then echo 'Could not find service' >&2; exit 113; fi"
+    "  /bin/cat \"$d/$p-now.txt\"; exit 0 ;;"
+    "start)"
+    "  : > \"$d/started\"; exit 0 ;;"
+    "kickstart)"
+    "  if [ \"$2\" = -k ]; then echo 'start must not kill a run' >&2; exit 64; fi"
+    "  if [ -f \"$d/unloaded\" ]; then echo 'Could not find service' >&2; exit 113; fi"
+    "  : > \"$d/started\"; exit 0 ;;"
+    "esac"
+    "echo \"unknown subcommand $1\" >&2; exit 64"
+    ""
+  ].join("\n")
+
+// Writes the answers a fake gives in turn: `before` until the start runs,
+// then `after`.
+fn putRuns[fs](f: Fake, before: List<str>, after: List<str>) -> null | IoError:
+  let i = 0
+  for text in before:
+    now i = i + 1
+    await put(f, f'before-${i}.txt', text)!
+  now i = 0
+  for text in after:
+    now i = i + 1
+    await put(f, f'after-${i}.txt', text)!
+  null
+
+// What `systemctl --user show` prints for start's properties.
+fn unitShow(active: str, sub: str, pid: int, code: int, status: int, id: str) -> str:
+  joinLines(
+    [
+      "LoadState=loaded",
+      "ActiveState=" + active,
+      "SubState=" + sub,
+      "MainPID=" + pid.text(),
+      "ExecMainCode=" + code.text(),
+      "ExecMainStatus=" + status.text(),
+      "InvocationID=" + id
+    ]
+  )
+
+// What `launchctl print gui/501/<label>` prints for a job between runs or
+// in one.
+fn jobPrint(label: str, state: str, pid: int, runs: int, last: str) -> str:
+  mut lines = ["gui/501/" + label + " = {", "\tactive count = 0", "\tstate = " + state]
+  if pid > 0: now lines.push("\tpid = " + pid.text())
+  now lines.push("\truns = " + runs.text())
+  now lines.push("\tlast exit code = " + last)
+  now lines.push("}")
+  joinLines(lines)
+
+fn expectStart(mut run: Run, got: svc.Status | IoError | svc.SpecError, want: str, what: str):
+  expectStatus(mut run, got, want, what)
+
+fn expectStartError(mut run: Run, got: svc.Status | IoError | svc.SpecError, part: str, what: str):
+  if got is IoError:
+    check(
+      mut run
+      got.message.contains(part),
+      what + ": " + shown(got.message) + " lacks " + shown(part)
+    )
+    return
+  check(mut run, false, what + ": want an IoError, got " + described(got))
+
+fn expectTimedOut(mut run: Run, got: svc.Status | IoError | svc.SpecError, part: str, what: str):
+  if got is TimedOutError:
+    check(
+      mut run
+      got.message.contains(part),
+      what + ": " + shown(got.message) + " lacks " + shown(part)
+    )
+    return
+  check(mut run, false, what + ": want a TimedOutError, got " + described(got))
+
+fn startCases[fs, proc, clock](mut run: Run, base: str) -> null | IoError:
+  await systemdStarts(mut run, base)!
+  await launchdStarts(mut run, base)!
+  // A call that leaves out `proc` or `clock` passes it as none: `start`
+  // is an IoError that names it, before it runs any tool.
+  m = svc.Systemd(
+    dir: base + "/none"
+    runtime_dir: "/run/user/1000"
+    tool: base + "/no-such-systemctl"
+  )
+  no_proc <= svc.start[clock](m, "lsc-follow", 1_000)
+  expectStartError(
+    mut run
+    no_proc
+    "svc.start of lsc-follow: this program holds no proc"
+    "start without proc"
+  )
+  no_clock <= svc.start[proc](m, "lsc-follow", 1_000)
+  expectStartError(
+    mut run
+    no_clock
+    "svc.start of lsc-follow: this program holds no clock"
+    "start without clock"
+  )
+  null
+
+fn systemdStarts[fs, proc, clock](mut run: Run, base: str) -> null | IoError:
+  a = "0123456789abcdef0123456789abcdef"
+  b = "fedcba9876543210fedcba9876543210"
+  label = "lsc-follow"
+  x = "XDG=/run/user/1000 --user "
+  show = (
+    x
+    + "show lsc-follow.service --property=LoadState,ActiveState,SubState,MainPID,ExecMainCode,ExecMainStatus,InvocationID"
+  )
+  started = x + "--no-block start lsc-follow.service"
+
+  // An idle unit: the start is read back as still the old run, then the
+  // new one runs, then it ends with 0.
+  f <= makeFake(base, "sd-start", "systemctl", fakeRuns("systemctl"))!
+  await putRuns(
+    f,
+    [unitShow("inactive", "dead", 0, 1, 0, a)],
+    [
+      unitShow("inactive", "dead", 0, 1, 0, a)
+      unitShow("activating", "start", 4242, 0, 0, b)
+      unitShow("inactive", "dead", 0, 1, 0, b)
+    ]
+  )!
+  r <= svc.start[proc.only(f.tool), clock](systemdOf(f), label, 10_000)
+  expectStart(
+    mut run
+    r
+    "loaded=true running=false state=\"inactive (dead)\" pid=null last_exit=0 runs=null"
+    "start of an idle unit gives the new run's end"
+  )
+  expectText(
+    mut run
+    calls(f).await
+    joinLines([show, started, show, show, show])
+    "start reads the run's id, starts with --no-block, and reads until a new id has ended"
+  )
+
+  // A run already going (its timer's): start waits for it to end, then
+  // starts its own, which fails with 3.
+  g <= makeFake(base, "sd-start-busy", "systemctl", fakeRuns("systemctl"))!
+  await putRuns(
+    g,
+    [
+      unitShow("activating", "start", 4242, 0, 0, a)
+      unitShow("activating", "start", 4242, 0, 0, a)
+      unitShow("inactive", "dead", 0, 1, 0, a)
+    ],
+    [unitShow("activating", "start", 4300, 0, 0, b), unitShow("failed", "failed", 0, 1, 3, b)]
+  )!
+  rg <= svc.start[proc.only(g.tool), clock](systemdOf(g), label, 10_000)
+  expectStart(
+    mut run
+    rg
+    "loaded=true running=false state=\"failed (failed)\" pid=null last_exit=3 runs=null"
+    "start after a run already going gives its own run's failure"
+  )
+  expectText(
+    mut run
+    calls(g).await
+    joinLines([show, show, show, started, show, show])
+    "start waits for the run going to end before it starts"
+  )
+
+  // A unit never run before has no id; its first run's id is new.
+  h <= makeFake(base, "sd-start-first", "systemctl", fakeRuns("systemctl"))!
+  await putRuns(
+    h,
+    [unitShow("inactive", "dead", 0, 0, 0, "")],
+    [unitShow("inactive", "dead", 0, 0, 0, ""), unitShow("inactive", "dead", 0, 2, 9, b)]
+  )!
+  rh <= svc.start[proc.only(h.tool), clock](systemdOf(h), label, 10_000)
+  expectStart(
+    mut run
+    rh
+    "loaded=true running=false state=\"inactive (dead)\" pid=null last_exit=null runs=null"
+    "a first run killed by a signal gives last_exit null"
+  )
+
+  // The new run doesn't end in time: a TimedOutError naming what it last
+  // read, after one start.
+  t <= makeFake(base, "sd-start-slow", "systemctl", fakeRuns("systemctl"))!
+  await putRuns(
+    t,
+    [unitShow("inactive", "dead", 0, 1, 0, a)],
+    [unitShow("activating", "start", 4242, 0, 0, b)]
+  )!
+  rt <= svc.start[proc.only(t.tool), clock](systemdOf(t), label, 300)
+  expectTimedOut(
+    mut run
+    rt,
+    (
+      "the run it started had not ended after 300 ms; last read: activating (start), InvocationID "
+      + b
+    )
+    "a run that outlasts timeout_ms"
+  )
+  check(
+    mut run,
+    calls(t).await.split(started).length() == 2,
+    "start runs systemctl start once: " + shown(calls(t).await)
+  )
+  // A start that never shows a new run times out too, rather than
+  // taking the old run's end for the new one's.
+  s <= makeFake(base, "sd-start-none", "systemctl", fakeRuns("systemctl"))!
+  await putRuns(
+    s,
+    [unitShow("inactive", "dead", 0, 1, 0, a)],
+    [unitShow("inactive", "dead", 0, 1, 0, a)]
+  )!
+  rs <= svc.start[proc.only(s.tool), clock](systemdOf(s), label, 300)
+  expectTimedOut(mut run, rs, "InvocationID " + a, "no new run within timeout_ms")
+  // A run already going that doesn't end in time: no start at all.
+  w <= makeFake(base, "sd-start-stuck", "systemctl", fakeRuns("systemctl"))!
+  await putRuns(w, [unitShow("activating", "start", 4242, 0, 0, a)], [])!
+  rw <= svc.start[proc.only(w.tool), clock](systemdOf(w), label, 300)
+  expectTimedOut(
+    mut run
+    rw
+    "the run already going had not ended after 300 ms"
+    "a stuck run going"
+  )
+  check(mut run, not calls(w).await.contains(started), "and it starts nothing")
+
+  // Errors: a start systemctl refuses, an id that doesn't read, no id.
+  e <= makeFake(base, "sd-start-refused", "systemctl", fakeRuns("systemctl"))!
+  await putRuns(e, [unitShow("inactive", "dead", 0, 1, 0, a)], [])!
+  await put(
+    e
+    "fail-start"
+    "Failed to start lsc-follow.service: Unit lsc-follow.service not found.\n"
+  )!
+  re <= svc.start[proc.only(e.tool), clock](systemdOf(e), label, 10_000)
+  expectStartError(
+    mut run
+    re
+    "--no-block start lsc-follow.service exited 1: Failed to start lsc-follow.service: Unit lsc-follow.service not found."
+    "a start systemctl refuses"
+  )
+  q <= makeFake(base, "sd-start-badid", "systemctl", fakeRuns("systemctl"))!
+  await putRuns(q, [unitShow("inactive", "dead", 0, 1, 0, "not-an-id")], [])!
+  rq <= svc.start[proc.only(q.tool), clock](systemdOf(q), label, 10_000)
+  expectStartError(
+    mut run
+    rq
+    "InvocationID=not-an-id\": InvocationID is not 32 hex digits"
+    "an id that doesn't read"
+  )
+  n <= makeFake(base, "sd-start-noid", "systemctl", fakeRuns("systemctl"))!
+  await putRuns(
+    n,
+    [
+      "LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\nExecMainCode=1\nExecMainStatus=0\n"
+    ],
+    []
+  )!
+  rn <= svc.start[proc.only(n.tool), clock](systemdOf(n), label, 10_000)
+  expectStartError(mut run, rn, "no InvocationID line", "a show with no InvocationID")
+  check(mut run, not calls(n).await.contains(started), "and it starts nothing")
+
+  // A bad label runs nothing.
+  bl <= svc.start[proc.only(f.tool), clock](systemdOf(f), "../x", 10_000)
+  check(mut run, bl is svc.SpecError, "start checks the label: " + described(bl))
+  null
+
+fn launchdStarts[fs, proc, clock](mut run: Run, base: str) -> null | IoError:
+  label = "org.example.lsc-follow"
+  printed = "print gui/501/" + label
+  kick = "kickstart gui/501/" + label
+
+  // An idle job: kickstart without -k, then the count moves past 7 and
+  // the run ends with 3.
+  f <= makeFake(base, "ld-start", "launchctl", fakeRuns("launchctl"))!
+  await putRuns(
+    f,
+    [jobPrint(label, "not running", 0, 7, "0")],
+    [
+      jobPrint(label, "not running", 0, 7, "0")
+      jobPrint(label, "running", 4242, 8, "0")
+      jobPrint(label, "not running", 0, 8, "3")
+    ]
+  )!
+  r <= svc.start[proc.only(f.tool), clock](launchdOf(f), label, 10_000)
+  expectStart(
+    mut run
+    r
+    "loaded=true running=false state=\"not running\" pid=null last_exit=3 runs=8"
+    "start of an idle job gives the new run's end"
+  )
+  expectText(
+    mut run
+    calls(f).await
+    joinLines([printed, kick, printed, printed, printed])
+    "start reads runs, kickstarts without -k, and reads until a new run has ended"
+  )
+
+  // A run already going: wait for it, then kickstart; a run quick
+  // enough to end between two reads still counts.
+  g <= makeFake(base, "ld-start-busy", "launchctl", fakeRuns("launchctl"))!
+  await putRuns(
+    g,
+    [jobPrint(label, "running", 4242, 7, "0"), jobPrint(label, "not running", 0, 7, "0")],
+    [jobPrint(label, "not running", 0, 8, "0")]
+  )!
+  rg <= svc.start[proc.only(g.tool), clock](launchdOf(g), label, 10_000)
+  expectStart(
+    mut run
+    rg
+    "loaded=true running=false state=\"not running\" pid=null last_exit=0 runs=8"
+    "start after a run already going"
+  )
+  expectText(
+    mut run
+    calls(g).await
+    joinLines([printed, printed, kick, printed])
+    "start waits for the run going to end before it kickstarts"
+  )
+
+  // launchd counts the run as it spawns it, before the program runs:
+  // "spawn scheduled" and "xpcproxy" with the higher count are a run
+  // starting, not ended, so start waits on to "not running".
+  sp <= makeFake(base, "ld-start-spawning", "launchctl", fakeRuns("launchctl"))!
+  await putRuns(
+    sp,
+    [jobPrint(label, "spawn scheduled", 0, 7, "0"), jobPrint(label, "not running", 0, 7, "0")],
+    [
+      jobPrint(label, "spawn scheduled", 0, 8, "0")
+      jobPrint(label, "xpcproxy", 0, 8, "0")
+      jobPrint(label, "running", 4242, 8, "0")
+      jobPrint(label, "not running", 0, 8, "5")
+    ]
+  )!
+  rsp <= svc.start[proc.only(sp.tool), clock](launchdOf(sp), label, 10_000)
+  expectStart(
+    mut run
+    rsp
+    "loaded=true running=false state=\"not running\" pid=null last_exit=5 runs=8"
+    "start waits through spawn scheduled and xpcproxy to the new run's end"
+  )
+  expectText(
+    mut run
+    calls(sp).await
+    joinLines([printed, printed, kick, printed, printed, printed, printed])
+    "a run starting before the kickstart is waited for too"
+  )
+
+  // An install reloads the job while start waits on the run it kicked:
+  // the bootout ends that run and launchd counts from 0 again. With no
+  // run of the reloaded job going, start kickstarts it once more and
+  // answers that run's end, rather than waiting out its timeout for the
+  // old count (lsc/jobs' lsc-fleet job 1249, Nov 27).
+  rl <= makeFake(base, "ld-start-reloaded", "launchctl", fakeRuns("launchctl"))!
+  await putRuns(
+    rl,
+    [jobPrint(label, "not running", 0, 7, "0")],
+    [
+      jobPrint(label, "running", 4242, 8, "0")
+      jobPrint(label, "not running", 0, 0, "(never exited)")
+      jobPrint(label, "running", 4343, 1, "(never exited)")
+      jobPrint(label, "not running", 0, 1, "0")
+    ]
+  )!
+  rrl <= svc.start[proc.only(rl.tool), clock](launchdOf(rl), label, 10_000)
+  expectStart(
+    mut run
+    rrl
+    "loaded=true running=false state=\"not running\" pid=null last_exit=0 runs=1"
+    "start of a job reloaded mid-run gives the reloaded job's run"
+  )
+  expectText(
+    mut run
+    calls(rl).await
+    joinLines([printed, kick, printed, printed, kick, printed, printed])
+    "start kickstarts a reloaded job with no run of its own once more"
+  )
+
+  // The reload as an install makes it: a read between its bootout and its
+  // bootstrap finds the job not loaded, then it is back at 0. start reads
+  // the reload and kickstarts it once more.
+  ru2 <= makeFake(base, "ld-start-reloaded-gap", "launchctl", fakeRuns("launchctl"))!
+  await putRuns(
+    ru2,
+    [jobPrint(label, "not running", 0, 7, "0")],
+    [
+      jobPrint(label, "running", 4242, 8, "0")
+      "unloaded"
+      jobPrint(label, "not running", 0, 0, "(never exited)")
+      jobPrint(label, "running", 4343, 1, "(never exited)")
+      jobPrint(label, "not running", 0, 1, "0")
+    ]
+  )!
+  rru2 <= svc.start[proc.only(ru2.tool), clock](launchdOf(ru2), label, 10_000)
+  expectStart(
+    mut run
+    rru2
+    "loaded=true running=false state=\"not running\" pid=null last_exit=0 runs=1"
+    "start of a job read unloaded mid-run, then back at 0, gives the reloaded job's run"
+  )
+  expectText(
+    mut run
+    calls(ru2).await
+    joinLines([printed, kick, printed, printed, printed, kick, printed, printed])
+    "a not-loaded read keeps the wait going, and the reload after it is kickstarted"
+  )
+
+  // A job at 0 runs (no run since it was loaded) reloaded before any read
+  // showed the kickstarted run: the count never drops, so only the
+  // not-loaded read shows the reload.
+  rz <= makeFake(base, "ld-start-reloaded-zero", "launchctl", fakeRuns("launchctl"))!
+  await putRuns(
+    rz,
+    [jobPrint(label, "not running", 0, 0, "(never exited)")],
+    [
+      "unloaded"
+      jobPrint(label, "not running", 0, 0, "(never exited)")
+      jobPrint(label, "running", 4343, 1, "(never exited)")
+      jobPrint(label, "not running", 0, 1, "0")
+    ]
+  )!
+  rrz <= svc.start[proc.only(rz.tool), clock](launchdOf(rz), label, 10_000)
+  expectStart(
+    mut run
+    rrz
+    "loaded=true running=false state=\"not running\" pid=null last_exit=0 runs=1"
+    "start of a job at 0 runs reloaded before its first read gives the reloaded job's run"
+  )
+  expectText(
+    mut run
+    calls(rz).await
+    joinLines([printed, kick, printed, printed, kick, printed, printed])
+    "a reload seen only as a not-loaded read is kickstarted too"
+  )
+
+  // Reloaded with a run already going (RunAtLoad): that run began after
+  // the caller's change, so start waits for it and kickstarts nothing.
+  rr <= makeFake(base, "ld-start-reloaded-running", "launchctl", fakeRuns("launchctl"))!
+  await putRuns(
+    rr,
+    [jobPrint(label, "not running", 0, 7, "0")],
+    [
+      jobPrint(label, "running", 4242, 8, "0")
+      jobPrint(label, "running", 4343, 1, "(never exited)")
+      jobPrint(label, "not running", 0, 1, "4")
+    ]
+  )!
+  rrr <= svc.start[proc.only(rr.tool), clock](launchdOf(rr), label, 10_000)
+  expectStart(
+    mut run
+    rrr
+    "loaded=true running=false state=\"not running\" pid=null last_exit=4 runs=1"
+    "start of a job reloaded into a run gives that run's end"
+  )
+  expectText(
+    mut run
+    calls(rr).await
+    joinLines([printed, kick, printed, printed, printed])
+    "a reloaded job's own run is waited for, with no second kickstart"
+  )
+
+  // A run that outlasts timeout_ms.
+  t <= makeFake(base, "ld-start-slow", "launchctl", fakeRuns("launchctl"))!
+  await putRuns(
+    t,
+    [jobPrint(label, "not running", 0, 7, "0")],
+    [jobPrint(label, "running", 4242, 8, "0")]
+  )!
+  rt <= svc.start[proc.only(t.tool), clock](launchdOf(t), label, 300)
+  expectTimedOut(
+    mut run
+    rt
+    "the run it started had not ended after 300 ms; last read: running, runs 8"
+    "a launchd run that outlasts timeout_ms"
+  )
+
+  // A job launchd doesn't have: kickstart's 113 is the error.
+  u <= makeFake(base, "ld-start-gone", "launchctl", fakeRuns("launchctl"))!
+  await put(u, "unloaded", "")!
+  ru <= svc.start[proc.only(u.tool), clock](launchdOf(u), label, 10_000)
+  expectStartError(mut run, ru, kick + " exited 113", "start of a job launchd does not have")
+  null
+
+// ---- the systemd fields -----------------------------------------------------
+
+// What launchdPlist gives for `spec`, as text, or a line naming its
+// SpecError.
+fn launchdText(spec: svc.Spec) -> str:
+  v = svc.launchdPlist(spec)
+  if v is svc.SpecError: return "SpecError: " + v.message
+  plistText(v)
+
+fn newFields(mut run: Run):
+  ok = svc.Spec(label: "wt-clean", program: "/home/u/.local/bin/wt-clean")
+  every = svc.Spec(...ok, every_s: 300)
+  daily = svc.Spec(...ok, calendar: [svc.Calendar(hour: 8, minute: 0)])
+  // check: what each field takes and refuses.
+  specOk(
+    mut run
+    svc.Spec(...every, credentials: ["forge-token", "a.b_C-9"])
+    "two credential names"
+  )
+  specOk(
+    mut run
+    svc.Spec(
+      ...ok
+      credentials: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+    )
+    "a credential name of 64 bytes"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, credentials: [""])
+    "1 to 64 bytes"
+    "an empty credential name"
+  )
+  specRefused(
+    mut run
+    svc.Spec(
+      ...ok
+      credentials: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"]
+    )
+    "1 to 64 bytes"
+    "a credential name of 65 bytes"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, credentials: ["forge/token"])
+    "A-Z a-z 0-9 . _ -"
+    "a credential name with a slash"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, credentials: ["forge-*"])
+    "1 to 64 bytes"
+    "a credential glob"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, credentials: ["forge token"])
+    "1 to 64 bytes"
+    "a credential name with a space"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, credentials: ["forge-token", "forge-token"])
+    "credential name forge-token is given twice"
+    "a credential name twice"
+  )
+  specOk(mut run, svc.Spec(...every, max_run_s: 1200), "max_run_s on a timed job")
+  specOk(mut run, svc.Spec(...ok, max_run_s: 604800), "max_run_s on a job run only by kick")
+  specRefused(
+    mut run
+    svc.Spec(...ok, keep_alive: true, max_run_s: 60)
+    "max_run_s does not go with keep_alive"
+    "max_run_s on a kept-alive job"
+  )
+  specOk(mut run, svc.Spec(...every, jitter_s: 90), "jitter_s with every_s")
+  specOk(mut run, svc.Spec(...daily, jitter_s: 300), "jitter_s with a calendar")
+  specRefused(
+    mut run
+    svc.Spec(...ok, jitter_s: 90)
+    "jitter_s goes only with every_s or calendar"
+    "jitter_s with no schedule"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, keep_alive: true, jitter_s: 90)
+    "jitter_s goes only with every_s or calendar"
+    "jitter_s on a kept-alive job"
+  )
+  specOk(mut run, svc.Spec(...daily, catch_up: true), "catch_up with a calendar")
+  specRefused(
+    mut run
+    svc.Spec(...every, catch_up: true)
+    "catch_up goes only with calendar"
+    "catch_up with every_s"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...ok, catch_up: true)
+    "catch_up goes only with calendar"
+    "catch_up alone"
+  )
+  for zone in [
+    "America/New_York"
+    "UTC"
+    "Etc/GMT+5"
+    "Etc/GMT-14"
+    "America/Argentina/Buenos_Aires"
+  ]:
+    specOk(mut run, svc.Spec(...daily, time_zone: zone), "the time_zone " + zone)
+  for zone in [
+    ""
+    "/etc/localtime"
+    "America/"
+    "America//New_York"
+    "../x"
+    "Europe/Kyiv.x"
+    "America/New York"
+    "EST;x"
+  ]:
+    specRefused(
+      mut run
+      svc.Spec(...daily, time_zone: zone)
+      "is not a zone name",
+      "the time_zone " + shown(zone)
+    )
+  specRefused(
+    mut run
+    svc.Spec(
+      ...daily
+      time_zone: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"
+    )
+    "is not a zone name"
+    "a time_zone of 65 bytes"
+  )
+  specRefused(
+    mut run
+    svc.Spec(...every, time_zone: "America/New_York")
+    "time_zone goes only with calendar"
+    "a time_zone with every_s"
+  )
+  // run_at_load's OnBootSec=1s would keep a timer loading whose only
+  // OnCalendar= line systemd dropped for an unknown zone.
+  specRefused(
+    mut run
+    svc.Spec(...daily, time_zone: "America/New_York", run_at_load: true)
+    "time_zone does not go with run_at_load"
+    "a time_zone with run_at_load"
+  )
+  specOk(mut run, svc.Spec(...daily, run_at_load: true), "run_at_load with a calendar and no zone")
+
+  // systemd: a self-update job's fields.
+  upd = svc.Spec(
+    label: "tool-self-update"
+    program: "/home/u/.local/bin/example-tool"
+    args: ["self-update"]
+    every_s: 300
+    credentials: ["forge-token", "anthropic-api-key"]
+    max_run_s: 1200
+    jitter_s: 90
+  )
+  expectText(
+    mut run
+    svc.serviceUnit(upd)
+    joinLines(
+      [
+        "# Written by lsc/svc's install; its remove deletes it."
+        "[Unit]"
+        "Description=tool-self-update"
+        ""
+        "[Service]"
+        "Type=oneshot"
+        "ExecStart=:\"/home/u/.local/bin/example-tool\" \"self-update\""
+        "ImportCredential=forge-token"
+        "ImportCredential=anthropic-api-key"
+        "TimeoutStartSec=1200s"
+      ]
+    )
+    "credentials as ImportCredential= and max_run_s as TimeoutStartSec="
+  )
+  expectText(
+    mut run,
+    svc.timerUnit(upd) ?: "null"
+    joinLines(
+      [
+        "# Written by lsc/svc's install; its remove deletes it."
+        "[Unit]"
+        "Description=tool-self-update (schedule)"
+        ""
+        "[Timer]"
+        "OnBootSec=300s"
+        "OnUnitActiveSec=300s"
+        "AccuracySec=1s"
+        "RandomizedDelaySec=90s"
+        "Unit=tool-self-update.service"
+        ""
+        "[Install]"
+        "WantedBy=timers.target"
+      ]
+    )
+    "jitter_s as RandomizedDelaySec= in the timer"
+  )
+  // ImportCredential= after Environment=, TimeoutStartSec= after the
+  // priority lines.
+  mixed = svc.serviceUnit(
+    svc.Spec(
+      ...upd
+      credentials: ["forge-token"]
+      environment: [("A", "1")]
+      stdout: "/tmp/u.log"
+      nice: 10
+    )
+  )
+  check(
+    mut run
+    mixed.contains(
+      "\nEnvironment=\"A=1\"\nImportCredential=forge-token\nStandardOutput=append:/tmp/u.log\nNice=10\nTimeoutStartSec=1200s\n"
+    ),
+    "the order of the new service lines: " + shown(mixed)
+  )
+  // disk-line's: 8 AM ET, caught up after power-off, bounded at 2 h.
+  line = svc.Spec(
+    label: "disk-line"
+    program: "/home/u/.local/bin/disk-line"
+    calendar: [svc.Calendar(hour: 8, minute: 0)]
+    max_run_s: 7200
+    catch_up: true
+    time_zone: "America/New_York"
+  )
+  expectText(
+    mut run,
+    svc.timerUnit(line) ?: "null"
+    joinLines(
+      [
+        "# Written by lsc/svc's install; its remove deletes it."
+        "[Unit]"
+        "Description=disk-line (schedule)"
+        ""
+        "[Timer]"
+        "OnCalendar=*-*-* 08:00:00 America/New_York"
+        "AccuracySec=1s"
+        "Persistent=true"
+        "Unit=disk-line.service"
+        ""
+        "[Install]"
+        "WantedBy=timers.target"
+      ]
+    )
+    "time_zone after OnCalendar= and catch_up as Persistent=true"
+  )
+  check(
+    mut run
+    svc.serviceUnit(
+      line
+    ).endsWith("\nExecStart=:\"/home/u/.local/bin/disk-line\"\nTimeoutStartSec=7200s\n")
+    "disk-line's service bounds its run"
+  )
+  both = (
+    svc.timerUnit(
+      svc.Spec(
+        ...line
+        calendar: [svc.Calendar(weekday: 1, hour: 9, minute: 17), svc.Calendar(day: 1)]
+        jitter_s: 300
+      )
+    )
+    ?: ""
+  )
+  check(
+    mut run
+    both.contains(
+      "\nOnCalendar=Mon *-*-* 09:17:00 America/New_York\nOnCalendar=*-*-01 *:*:00 America/New_York\nAccuracySec=1s\nRandomizedDelaySec=300s\nPersistent=true\n"
+    ),
+    "the zone after each OnCalendar=, then the jitter, then Persistent=: " + shown(both)
+  )
+  // At their defaults the new fields write nothing.
+  plain_upd = svc.Spec(
+    ...upd
+    credentials: []
+    max_run_s: null
+    jitter_s: null
+    catch_up: false
+    time_zone: null
+  )
+  plain_text = svc.serviceUnit(plain_upd) + (svc.timerUnit(plain_upd) ?: "")
+  for word in [
+    "ImportCredential"
+    "TimeoutStartSec"
+    "RandomizedDelaySec"
+    "Persistent"
+    "America"
+  ]:
+    check(mut run, not plain_text.contains(word), "no " + word + " by default")
+  plain_line = svc.timerUnit(svc.Spec(...line, catch_up: false, time_zone: null)) ?: ""
+  check(
+    mut run
+    plain_line.contains("\nOnCalendar=*-*-* 08:00:00\nAccuracySec=1s\nUnit=disk-line.service\n"),
+    "a calendar timer with no zone or catch_up is as before: " + shown(plain_line)
+  )
+
+  // launchd: launchdPlist refuses credentials and a zone, and leaves out
+  // max_run_s, jitter_s and catch_up.
+  mac = svc.Spec(
+    label: "org.example.disk-line"
+    program: "/Users/r/.local/bin/disk-line"
+    calendar: [svc.Calendar(hour: 8, minute: 0)]
+  )
+  mac_args = "\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/Users/r/.local/bin/disk-line</string>\n\t</array>\n"
+  mac_at_8 = "\t<key>StartCalendarInterval</key>\n\t<dict>\n\t\t<key>Hour</key>\n\t\t<integer>8</integer>\n\t\t<key>Minute</key>\n\t\t<integer>0</integer>\n\t</dict>\n"
+  mac_label = "\t<key>Label</key>\n\t<string>org.example.disk-line</string>\n"
+  mac_text = plistHead() + "<dict>\n" + mac_label + mac_args + mac_at_8 + "</dict>\n</plist>\n"
+  expectText(mut run, launchdText(mac), mac_text, "launchdPlist of a plain job")
+  expectText(
+    mut run
+    launchdText(svc.Spec(...mac, max_run_s: 7200, jitter_s: 300, catch_up: true))
+    mac_text
+    "launchdPlist leaves out max_run_s, jitter_s and catch_up"
+  )
+  expectText(
+    mut run
+    launchdText(svc.Spec(...mac, every_s: null, calendar: [], keep_alive: true, max_run_s: null)),
+    (
+      plistHead()
+      + "<dict>\n\t<key>KeepAlive</key>\n\t<true/>\n"
+      + mac_label
+      + mac_args
+      + "</dict>\n</plist>\n"
+    )
+    "launchdPlist of a kept-alive job"
+  )
+  creds = launchdText(svc.Spec(...mac, credentials: ["forge-token"]))
+  check(
+    mut run,
+    (
+      creds.startsWith("SpecError: launchd imports no credentials (forge-token)")
+      and creds.contains("keychain or OpenBao")
+    ),
+    "launchdPlist refuses credentials: " + shown(creds)
+  )
+  tz = launchdText(svc.Spec(...mac, time_zone: "America/New_York"))
+  check(
+    mut run,
+    tz.startsWith("SpecError: launchd has no time zone") and tz.contains("not America/New_York"),
+    "launchdPlist refuses a time_zone: " + shown(tz)
+  )
+  // A line end in an argument: launchd takes it (a plist holds it, a
+  // carriage return as `&#13;`), where check, for systemd, refuses it.
+  script = svc.Spec(...mac, program: "/bin/sh", args: ["-c", "set -e\ncd /tmp\r\nexec true"])
+  expectText(
+    mut run
+    launchdText(script),
+    (
+      plistHead()
+      + "<dict>\n"
+      + mac_label
+      + "\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/bin/sh</string>\n\t\t<string>-c</string>\n"
+      + "\t\t<string>set -e\ncd /tmp&#13;\nexec true</string>\n\t</array>\n"
+      + mac_at_8
+      + "</dict>\n</plist>\n"
+    )
+    "launchdPlist takes line ends in an argument"
+  )
+  check(
+    mut run,
+    svc.check(script) is svc.SpecError
+    "and check, systemd's rules, still refuses them"
+  )
+  tab = launchdText(svc.Spec(...script, args: ["-c", "a\tb"]))
+  check(
+    mut run,
+    tab == "SpecError: an argument holds a control character",
+    "launchdPlist still refuses any other control character: " + shown(tab)
+  )
+  env_line = launchdText(svc.Spec(...mac, environment: [("A", "x\ny")]))
+  check(
+    mut run,
+    env_line == "SpecError: the value of A holds a control character",
+    "and a line end outside an argument: " + shown(env_line)
+  )
+  bad = launchdText(svc.Spec(...mac, label: "-x"))
+  check(
+    mut run
+    bad.contains("starts with . or -"),
+    "launchdPlist checks the Spec first: " + shown(bad)
+  )
+  bad_zone = launchdText(svc.Spec(...mac, every_s: 60, calendar: [], time_zone: "UTC"))
+  check(
+    mut run
+    bad_zone.contains("time_zone goes only with calendar"),
+    "launchdPlist gives check's refusal before its own: " + shown(bad_zone)
+  )
+
+fn fieldInstalls[fs, proc](mut run: Run, base: str) -> null | IoError:
+  // install on launchd refuses credentials and a zone before it runs or
+  // writes anything.
+  lf <= makeFake(base, "ld-fields", "launchctl", fakeLaunchctl())!
+  mac = svc.Spec(
+    label: "org.example.disk-line"
+    program: "/Users/r/.local/bin/disk-line"
+    calendar: [svc.Calendar(hour: 8, minute: 0)]
+  )
+  lc <= svc.install[
+    proc.only(lf.tool)
+    fs.write.under(agentsOf(lf))
+  ](launchdOf(lf), svc.Spec(...mac, credentials: ["forge-token"]))
+  check(
+    mut run,
+    lc is svc.SpecError and lc.message.contains("launchd imports no credentials"),
+    "install on launchd refuses credentials: " + outcome(lc)
+  )
+  lz <= svc.install[
+    proc.only(lf.tool)
+    fs.write.under(agentsOf(lf))
+  ](launchdOf(lf), svc.Spec(...mac, time_zone: "America/New_York"))
+  check(
+    mut run,
+    lz is svc.SpecError and lz.message.contains("launchd has no time zone"),
+    "install on launchd refuses a time_zone: " + outcome(lz)
+  )
+  expectText(mut run, calls(lf).await, "", "and runs nothing")
+  check(
+    mut run,
+    not there(agentsOf(lf) + "/org.example.disk-line.plist").await
+    "and writes no plist"
+  )
+  lo <= svc.install[
+    proc.only(lf.tool)
+    fs.write.under(agentsOf(lf))
+  ](launchdOf(lf), svc.Spec(...mac, max_run_s: 7200, catch_up: true, jitter_s: 60))
+  expectOk(mut run, lo, "install on launchd with the fields it leaves out")
+  written = fs.readTextStrict(agentsOf(lf) + "/org.example.disk-line.plist").await catch ""
+  expectText(mut run, written, launchdText(mac), "and its plist leaves them out")
+
+  // systemd: the new fields reach the files on disk.
+  x = "XDG=/run/user/1000 --user "
+  sf <= makeFake(base, "sd-fields", "systemctl", fakeSystemctl())!
+  line = svc.Spec(
+    label: "disk-line"
+    program: "/home/u/.local/bin/disk-line"
+    calendar: [svc.Calendar(hour: 8, minute: 0)]
+    credentials: ["forge-token"]
+    max_run_s: 7200
+    jitter_s: 60
+    catch_up: true
+    time_zone: "America/New_York"
+  )
+  sr <= svc.install[proc.only(sf.tool), fs.write.under(agentsOf(sf))](systemdOf(sf), line)
+  expectOk(mut run, sr, "a systemd install with every new field")
+  service_text = fs.readTextStrict(agentsOf(sf) + "/disk-line.service").await catch ""
+  timer_text = fs.readTextStrict(agentsOf(sf) + "/disk-line.timer").await catch ""
+  expectText(mut run, service_text, svc.serviceUnit(line), "its .service on disk")
+  expectText(mut run, timer_text, svc.timerUnit(line) ?: "", "its .timer on disk")
+
+  // A masked unit: install refuses before it stops, disables or writes
+  // anything, and says to unmask it.
+  hh = svc.Spec(
+    label: "health-watch"
+    program: "/home/u/.local/bin/health-watch"
+    args: ["run"]
+    every_s: 60
+  )
+  ms <= makeFake(base, "sd-masked", "systemctl", fakeSystemctl())!
+  await put(ms, "masked-health-watch.service", "masked\n")!
+  rm <= svc.install[proc.only(ms.tool), fs.write.under(agentsOf(ms))](systemdOf(ms), hh)
+  expectIoError(
+    mut run
+    rm
+    "health-watch.service is masked (systemctl --user is-enabled says masked)"
+    "install over a masked service"
+  )
+  expectIoError(
+    mut run
+    rm
+    "unmask it first with systemctl --user unmask health-watch.service"
+    "the refusal says to unmask it"
+  )
+  check(
+    mut run,
+    rm is IoError and not rm.message.contains("stopped"),
+    "a mask refusal comes before any stop, so it says nothing was stopped: " + outcome(rm)
+  )
+  expectText(
+    mut run
+    calls(ms).await
+    joinLines([x + "is-enabled health-watch.timer", x + "is-enabled health-watch.service"])
+    "a masked service: only the two is-enabled reads ran"
+  )
+  check(
+    mut run,
+    not there(agentsOf(ms) + "/health-watch.service").await
+    "and no unit was written over the mask"
+  )
+  mt <= makeFake(base, "sd-masked-timer", "systemctl", fakeSystemctl())!
+  await put(mt, "masked-health-watch.timer", "masked-runtime\n")!
+  rt <= svc.install[proc.only(mt.tool), fs.write.under(agentsOf(mt))](systemdOf(mt), hh)
+  expectIoError(
+    mut run
+    rt
+    "health-watch.timer is masked (systemctl --user is-enabled says masked-runtime)"
+    "install over a runtime-masked timer"
+  )
+  expectIoError(
+    mut run
+    rt
+    "unmask it first with systemctl --user unmask --runtime health-watch.timer"
+    "a runtime mask's refusal names unmask --runtime, which lifts it"
+  )
+  expectText(
+    mut run
+    calls(mt).await
+    joinLines([x + "is-enabled health-watch.timer"])
+    "a masked timer: the service is not even read"
+  )
+  // A kept-alive job has no timer, but a masked old timer still stops it:
+  // install would delete the timer's path, the mask.
+  rk <= svc.install[
+    proc.only(mt.tool)
+    fs.write.under(agentsOf(mt))
+  ](systemdOf(mt), svc.Spec(...hh, every_s: null, keep_alive: true))
+  expectIoError(
+    mut run
+    rk
+    "health-watch.timer is masked"
+    "a kept-alive install over a masked timer"
+  )
+  // A unit masked in the units folder: remove refuses before it stops,
+  // disables or deletes anything, since deleting the mask's link would
+  // lift it, and says to unmask it.
+  rmd <= makeFake(base, "sd-remove-masked", "systemctl", fakeSystemctl())!
+  await fs.writeText(agentsOf(rmd) + "/health-watch.timer", "[Timer]\n")!
+  await put(rmd, "masked-health-watch.service", "masked\n")!
+  rmr <= svc.remove[
+    proc.only(rmd.tool)
+    fs.write.under(agentsOf(rmd))
+  ](systemdOf(rmd), "health-watch")
+  expectIoError(
+    mut run
+    rmr
+    "health-watch.service is masked (systemctl --user is-enabled says masked): a mask is a stop someone set, so remove will not delete it"
+    "remove of a masked service"
+  )
+  expectIoError(
+    mut run
+    rmr
+    "unmask it first with systemctl --user unmask health-watch.service"
+    "the remove refusal says to unmask it"
+  )
+  expectText(
+    mut run
+    calls(rmd).await
+    joinLines([x + "is-enabled health-watch.timer", x + "is-enabled health-watch.service"])
+    "a masked remove: only the two is-enabled reads ran, with no stop, disable or reload"
+  )
+  check(
+    mut run
+    there(agentsOf(rmd) + "/health-watch.timer").await
+    "and the other unit's file is not deleted either"
+  )
+  await fs.remove(rmd.dir + "/calls")!
+  await fs.remove(rmd.dir + "/masked-health-watch.service")!
+  // A runtime mask is a link under /run, which remove never touches: it
+  // is no refusal, and remove stops, disables and deletes the units in
+  // the units folder (its write grant covers nothing else), so the mask
+  // outlives it.
+  await put(rmd, "masked-health-watch.timer", "masked-runtime\n")!
+  await fs.writeText(agentsOf(rmd) + "/health-watch.service", "[Service]\n")!
+  await put(
+    rmd
+    "show.txt"
+    "MainPID=0\nExecMainCode=1\nExecMainStatus=0\nLoadState=not-found\nActiveState=inactive\nSubState=dead\n"
+  )!
+  run_mask = rmd.dir + "/run/systemd/user"
+  await fs.makeDirs(run_mask)!
+  await fs.writeText(run_mask + "/health-watch.timer", "")!
+  rmt <= svc.remove[
+    proc.only(rmd.tool)
+    fs.write.under(agentsOf(rmd))
+  ](systemdOf(rmd), "health-watch")
+  expectOk(mut run, rmt, "remove of a runtime-masked timer")
+  gone_both = (
+    not there(agentsOf(rmd) + "/health-watch.timer").await
+    and not there(agentsOf(rmd) + "/health-watch.service").await
+  )
+  check(mut run, gone_both, "it deletes both units in the units folder")
+  check(mut run, there(run_mask + "/health-watch.timer").await, "and leaves the runtime mask alone")
+  rm_calls <= calls(rmd)
+  rm_ok = (
+    rm_calls.startsWith(
+      joinLines([x + "is-enabled health-watch.timer", x + "is-enabled health-watch.service"])
+    )
+    and rm_calls.contains(x + "stop health-watch.timer\n")
+    and rm_calls.contains(x + "daemon-reload\n")
+    and not rm_calls.contains("unmask")
+  )
+  check(
+    mut run
+    rm_ok,
+    (
+      "a runtime-masked remove reads both units, then stops and reloads, and unmasks nothing: "
+      + shown(rm_calls)
+    )
+  )
+
+  // An is-enabled that says anything but masked is no refusal.
+  mf <= makeFake(base, "sd-mask-fails", "systemctl", fakeSystemctl())!
+  await put(mf, "masked-health-watch.service", "enabled\n")!
+  ro <= svc.install[proc.only(mf.tool), fs.write.under(agentsOf(mf))](systemdOf(mf), hh)
+  expectOk(mut run, ro, "install over an enabled, unmasked service")
+  null

@@ -1,0 +1,549 @@
+// The kinds the classifier sorts executed instructions into, and the
+// reading of callgrind's per-instruction counts and objdump's listing
+// (main.lsc says how to run it). Ported from throwaway scripts,
+// classify.py, slots.py and leaf.py, whose rules this keeps: on the
+// register study's data it gives the study's figures (README.md,
+// "Rechecking the study's figures").
+
+// One instruction of the listing: its address, mnemonic and operands, as
+// objdump writes them (`mov`, `%rax,-0x8(%rbp)`).
+struct Ins:
+  addr: int
+  op: str
+  arg: str
+
+// One symbol of the listing and its instructions, in order.
+struct Symbol:
+  name: str
+  ins: List<Ins>
+
+// The kinds, by number: `kindNames()` names them in this order. The slot
+// kinds (1 to 9) are instructions on a value's frame slot: an operand
+// `disp(%rbp)` that is not a prologue save, an epilogue restore, a `lea`
+// or a vector store (the doc's "one limit of the method": a few may be
+// frame-area words, which a listing cannot tell from slots).
+const reg_move = 0
+const slot_store = 1
+const slot_load = 2
+const slot_const = 3
+const slot_compare = 4
+const slot_arith = 5
+const slot_pointer = 6
+const slot_copy = 7
+const slot_cmov = 8
+const slot_other = 9
+const frame_kind = 10
+const save_kind = 11
+const imm_kind = 12
+const movabs_kind = 13
+const call_kind = 14
+const other_kind = 15
+const kind_count = 16
+
+// A `mov $imm,%reg` not yet known to pair with a slot store; it becomes
+// `imm_kind` unless the next instruction is that store.
+const pending_imm = 99
+
+// Each kind's name, by number, as the tables and the digest head them.
+fn kindNames() -> List<str>:
+  [
+    "regmove"
+    "slot.store"
+    "slot.load"
+    "slot.const"
+    "slot.cmp"
+    "slot.arith"
+    "slot.ptr"
+    "slot.copy"
+    "slot.cmov"
+    "slot.other"
+    "frame"
+    "save"
+    "imm"
+    "movabs"
+    "call"
+    "other"
+  ]
+
+// What each kind counts, for `--help` and README.md.
+fn kindHelp() -> str:
+  (
+    "kinds:\n"
+    + "  regmove     mov between two general registers\n"
+    + "  slot.store  mov of a register to a value's slot (disp(%rbp))\n"
+    + "  slot.load   mov of a slot to a register\n"
+    + "  slot.const  a constant to a slot: mov $imm,%rax then its store (both), or mov $imm to the slot\n"
+    + "  slot.cmp    cmp or test with a slot operand\n"
+    + "  slot.arith  add, sub, and, or, xor, imul, shifts, neg, not, inc, dec with a slot operand\n"
+    + "  slot.ptr    mov of a slot to %rax that the next instruction uses as its base\n"
+    + "  slot.copy   mov slot,%reg then mov %reg,slot (both)\n"
+    + "  slot.cmov   cmov from a slot\n"
+    + "  slot.other  any other instruction with a slot operand\n"
+    + "  frame       push %rbp, mov %rsp,%rbp, sub $n,%rsp, mov %rbp,%rsp, pop %rbp, leave\n"
+    + "  save        the prologue's saves of rbx and r12 to r15, and their restores\n"
+    + "  imm         mov $imm,%reg not paired with a slot store\n"
+    + "  movabs      movabs\n"
+    + "  call        call and ret\n"
+    + "  other       the rest\n"
+    + "A slot operand is disp(%rbp) other than a save or restore, a lea or a vector store.\n"
+    + "A checked entry `f.entry` counts with `f`."
+  )
+
+// Whether kind `k` is on a value's slot.
+fn isSlotKind(k: int) -> bool:
+  k >= slot_store and k <= slot_other
+
+// The callgrind counts by instruction address, from a file callgrind wrote
+// with `--dump-instr=yes`: the first event (Ir) of each cost line, summed
+// by address. A call's line (`calls=`) and a jump's (`jump=`, `jcnd=`) are
+// followed by a line whose cost, where it has one, is the call's inclusive
+// cost: it is not this address's own, and is left out.
+fn readCosts(text: str) -> Map<int, int>:
+  mut cost = Map<int, int>()
+  let last = 0
+  let skip = false
+  let npos = 1
+  for line in text.lines():
+    if line.startsWith("positions:"):
+      now npos = line.fields().length().sub(1, saturate)
+      continue
+    if line.startsWith("calls=") or line.startsWith("jump=") or line.startsWith("jcnd="):
+      now skip = true
+      continue
+    if line == "": continue
+    first = line.slice(0, 1) ?: ""
+    if not ("0123456789+-*".contains(first)): continue
+    parts = line.fields()
+    t = parts.get(0) ?: continue
+    let v = last
+    if t.startsWith("0x"):
+      now v = int.parse(t.slice(2) ?: "", radix: 16) catch last
+    elif t.startsWith("+"):
+      now v = last.add(int.parse(t.slice(1) ?: "") catch 0, saturate)
+    elif t.startsWith("-"):
+      now v = last.sub(int.parse(t.slice(1) ?: "") catch 0, saturate)
+    elif t != "*":
+      now v = int.parse(t) catch last
+    now last = v
+    if skip:
+      now skip = false
+      continue
+    c = parts.get(npos) ?: continue
+    n = int.parse(c) catch 0
+    now cost[v] = (cost.get(v) ?: 0).add(n, saturate)
+  cost
+
+// The symbols of an `objdump -d --no-show-raw-insn` listing, each with its
+// instructions. A line with the raw bytes too takes its last tab's text.
+fn readListing(text: str) -> List<Symbol>:
+  mut out: List<Symbol> = []
+  let name = ""
+  let started = false
+  let mut ins: List<Ins> = []
+  for line in text.lines():
+    if line.endsWith(">:") and not line.startsWith(" "):
+      open = line.indexOf(" <") ?: continue
+      if started: now out.push(Symbol(name: name, ins: ins))
+      now name = line.slice(open.add(2, saturate), line.length().sub(2, saturate)) ?: ""
+      now ins = []
+      now started = true
+      continue
+    if not started or not line.startsWith(" "): continue
+    t = line.trim()
+    colon = t.indexOf(":") ?: continue
+    addr = int.parse(t.slice(0, colon) ?: "", radix: 16) catch continue
+    pieces = (t.slice(colon.add(1, saturate)) ?: "").split("\t").filter(p => p.trim() != "")
+    text_part = (pieces.last() ?: "").trim()
+    if text_part == "": continue
+    words = text_part.split(" ", limit: 2)
+    op = words.get(0) ?: ""
+    arg = (words.get(1) ?: "").trim()
+    now ins.push(Ins(addr: addr, op: op, arg: arg))
+  if started: now out.push(Symbol(name: name, ins: ins))
+  out
+
+// The function a symbol counts with: a checked entry `f.entry` with `f`.
+fn functionOf(symbol: str) -> str:
+  if symbol.endsWith(".entry"): return symbol.slice(0, symbol.length().sub(6, saturate)) ?: symbol
+  symbol
+
+// Whether function `name` is the one `wanted` names: the same, or the
+// same after its module (`jsonTape` for `lsc/json::jsonTape`).
+fn named(name: str, wanted: str) -> bool:
+  if name == wanted: return true
+  name.endsWith("::" + wanted)
+
+// The operands of `arg`, split at each comma outside parentheses:
+// `%rax,-0x8(%rbp)` is two, `(%rax,%rcx,8),%rdx` is two.
+fn operands(arg: str) -> List<str>:
+  mut out: List<str> = []
+  let depth = 0
+  let from = 0
+  let i = 0
+  for c in arg.chars():
+    if c == "(":
+      now depth = depth.add(1, saturate)
+    elif c == ")":
+      now depth = depth.sub(1, saturate)
+    elif c == "," and depth == 0:
+      now out.push(arg.slice(from, i) ?: "")
+      now from = i.add(1, saturate)
+    now i = i.add(c.length(), saturate)
+  now out.push(arg.slice(from) ?: "")
+  out
+
+fn isCalleeSaved(reg: str) -> bool:
+  reg == "%rbx" or reg == "%r12" or reg == "%r13" or reg == "%r14" or reg == "%r15"
+
+// Whether `operand` is a register (`%rax`), not memory, a segment
+// (`%fs:0x10`) or a constant.
+fn isRegister(operand: str) -> bool:
+  operand.startsWith("%") and not operand.contains("(") and not operand.contains(":")
+
+fn isImmediate(operand: str) -> bool:
+  operand.startsWith("$")
+
+fn isRbpSlot(operand: str) -> bool:
+  operand.endsWith("(%rbp)")
+
+// Whether `operand` is memory based on %rax: `(%rax)`, `0x8(%rax)`,
+// `(%rax,%rcx,8)`.
+fn baseRax(arg: str) -> bool:
+  arg.contains("(%rax)") or arg.contains("(%rax,")
+
+fn isCompare(op: str) -> bool:
+  (
+    op == "cmp"
+    or op == "cmpq"
+    or op == "cmpl"
+    or op == "cmpw"
+    or op == "cmpb"
+    or op == "test"
+    or op == "testq"
+    or op == "testl"
+    or op == "testw"
+    or op == "testb"
+  )
+
+fn isArith(op: str) -> bool:
+  for p in [
+    "add"
+    "sub"
+    "and"
+    "or"
+    "xor"
+    "imul"
+    "shl"
+    "shr"
+    "sar"
+    "adc"
+    "sbb"
+    "neg"
+    "not"
+    "inc"
+    "dec"
+  ]:
+    if op.startsWith(p): return true
+  false
+
+// The displacement text of the `disp(%rbp)` operand of `arg` (`-0x8`), or
+// "" where it has none.
+fn rbpDisp(arg: str) -> str:
+  for o in operands(arg):
+    if isRbpSlot(o): return o.slice(0, o.length().sub(6, saturate)) ?: ""
+  ""
+
+// The kind of each of a symbol's instructions, by the doc's rules. The
+// prologue's saves are the `mov` of rbx or r12 to r15 to an rbp slot in
+// its first 12 instructions, after a `sub ...,%rsp`; a restore is a `mov`
+// of that slot back to that register.
+fn classify(ins: List<Ins>) -> List<int>:
+  mut saves: List<str> = []
+  let subbed = false
+  let i = 0
+  for x in ins:
+    if i >= 12: break
+    if x.op == "sub" and x.arg.endsWith(",%rsp"):
+      now subbed = true
+    elif x.op == "mov" and subbed:
+      ops = operands(x.arg)
+      a = ops.get(0) ?: ""
+      b = ops.get(1) ?: ""
+      if ops.length() == 2 and isCalleeSaved(a) and isRbpSlot(b): now saves.push(a + " " + b)
+    now i = i.add(1, saturate)
+  mut kinds: List<int> = []
+  let k = 0
+  while k < ins.length():
+    x = ins[k]
+    op = x.op
+    arg = x.arg
+    ops = operands(arg)
+    a = ops.get(0) ?: ""
+    b = ops.get(1) ?: ""
+    let kind = other_kind
+    if (
+      ((op == "push" or op == "pop") and arg == "%rbp")
+      or op == "leave"
+      or (op == "mov" and (arg == "%rsp,%rbp" or arg == "%rbp,%rsp"))
+      or (op == "sub" and isImmediate(a) and b == "%rsp")
+    ):
+      now kind = frame_kind
+    elif op == "mov" and ops.length() == 2 and isCalleeSaved(a) and saves.contains(a + " " + b):
+      now kind = save_kind
+    elif op == "mov" and ops.length() == 2 and isCalleeSaved(b) and saves.contains(b + " " + a):
+      now kind = save_kind
+    elif op == "call" or op == "callq" or op == "ret" or op == "retq":
+      now kind = call_kind
+    elif (
+      arg.contains("(%rbp)")
+      and op != "lea"
+      and not (op.startsWith("movdq") and a.startsWith("%xmm"))
+    ):
+      prev_kind = kinds.get(k.sub(1, saturate)) ?: -1
+      prev = if k > 0: ins.get(k.sub(1, saturate)) else: null
+      if op == "mov" and isRegister(a):
+        let paired = -1
+        if prev is Ins and k > 0 and prev.op == "mov":
+          p_ops = operands(prev.arg)
+          p_a = p_ops.get(0) ?: ""
+          p_b = p_ops.get(1) ?: ""
+          if prev_kind == pending_imm and isImmediate(p_a) and p_b == a and a == "%rax":
+            now paired = slot_const
+          elif isSlotKind(prev_kind) and isRbpSlot(p_a) and p_b == a:
+            now paired = slot_copy
+        before = k.sub(1, saturate)
+        if paired >= 0 and before >= 0 and before < kinds.length():
+          now kinds[before] = paired
+          now kind = paired
+        else:
+          now kind = slot_store
+      elif op.startsWith("mov") and isImmediate(a):
+        now kind = slot_const
+      elif op == "mov":
+        next = ins.get(k.add(1, saturate))
+        if b == "%rax" and next is Ins and baseRax(next.arg):
+          now kind = slot_pointer
+        else:
+          now kind = slot_load
+      elif isCompare(op):
+        now kind = slot_compare
+      elif op.startsWith("cmov"):
+        now kind = slot_cmov
+      elif isArith(op):
+        now kind = slot_arith
+      else:
+        now kind = slot_other
+    elif op == "mov" and isImmediate(a) and isRegister(b):
+      now kind = pending_imm
+    elif op == "movabs":
+      now kind = movabs_kind
+    elif op == "mov" and ops.length() == 2 and isRegister(a) and isRegister(b):
+      now kind = reg_move
+    now kinds.push(kind)
+    now k = k.add(1, saturate)
+  kinds.map(c => if c == pending_imm: imm_kind else: c)
+
+// One function's executed instructions by kind (`counts`, by kind
+// number), their sum (`all`), the count of its first instruction, which
+// is how often it was entered (`entries`, its body's, not its checked
+// entry's), and whether its code holds a `call`.
+struct Counted:
+  name: str
+  counts: List<int>
+  all: int
+  entries: int
+  calls: bool
+
+fn zeros(n: int) -> List<int>:
+  mut out: List<int> = []
+  while out.length() < n:
+    now out.push(0)
+  out
+
+// Each function's counts, in listing order, with checked entries folded
+// into their functions; only those that ran.
+fn countAll(symbols: List<Symbol>, cost: Map<int, int>) -> List<Counted>:
+  mut order: List<str> = []
+  mut by = Map<str, Counted>()
+  for s in symbols:
+    f = functionOf(s.name)
+    kinds = classify(s.ins)
+    mut c = (
+      by.get(f)
+      ?: Counted(name: f, counts: zeros(kind_count), all: 0, entries: 0, calls: false)
+    )
+    if not by.has(f): now order.push(f)
+    mut counts = c.counts
+    let all = c.all
+    let calls = c.calls
+    let i = 0
+    for x in s.ins:
+      if x.op == "call" or x.op == "callq": now calls = true
+      n = cost.get(x.addr) ?: 0
+      kind = kinds.get(i) ?: other_kind
+      if n > 0 and kind >= 0 and kind < counts.length():
+        now counts[kind] = counts[kind].add(n, saturate)
+        now all = all.add(n, saturate)
+      now i = i.add(1, saturate)
+    first = s.ins.first()
+    entries = if s.name.endsWith(".entry") or not (first is Ins):
+      c.entries
+    else:
+      cost.get(first.addr) ?: 0
+    now by[f] = Counted(name: f, counts: counts, all: all, entries: entries, calls: calls)
+  mut out: List<Counted> = []
+  for f in order:
+    c = by.get(f) ?: continue
+    if c.all > 0: now out.push(c)
+  out
+
+// The whole program's counts: every function's summed.
+fn totalOf(counted: List<Counted>) -> Counted:
+  mut counts = zeros(kind_count)
+  let all = 0
+  for c in counted:
+    let i = 0
+    for n in c.counts:
+      if i < counts.length(): now counts[i] = counts[i].add(n, saturate)
+      now i = i.add(1, saturate)
+    now all = all.add(c.all, saturate)
+  Counted(name: "PROGRAM", counts: counts, all: all, entries: 0, calls: true)
+
+fn slotSum(c: Counted) -> int:
+  let s = 0
+  let i = slot_store
+  while i <= slot_other:
+    now s = s.add(c.counts.get(i) ?: 0, saturate)
+    now i = i.add(1, saturate)
+  s
+
+// `s` with spaces before it, or after it, to `width` bytes.
+fn padLeft(s: str, width: int) -> str:
+  " ".repeat(width.sub(s.length(), saturate)) + s
+
+fn padRight(s: str, width: int) -> str:
+  s + " ".repeat(width.sub(s.length(), saturate))
+
+// `n` in millions with one decimal, right-aligned to `width`.
+fn millions(n: int, width: int) -> str:
+  tenths = (n.add(50000, saturate)) / 100000
+  text = f'${tenths / 10}.${tenths % 10}'
+  padLeft(text, width)
+
+// The kinds table: a row for the whole program, then one for each of
+// `rows`, in millions of instructions. `slots` sums the slot kinds.
+fn table(total: Counted, rows: List<Counted>) -> str:
+  names = kindNames()
+  mut lines: List<str> = []
+  let head = padRight("function (M instructions)", 36) + padLeft("all", 9) + padLeft("slots", 9)
+  for n in names:
+    now head = head + " " + padLeft(n, 10)
+  now lines.push(head)
+  for c in [total, ...rows]:
+    let line = padRight((c.name.takeChars(36)), 36) + millions(c.all, 9) + millions(slotSum(c), 9)
+    for n in c.counts:
+      now line = line + " " + millions(n, 10)
+    now lines.push(line)
+  lines.join("\n")
+
+// The digest: a tab-separated row of raw counts for the whole program and
+// each function that ran, under a head row, so a reviewer can recheck a
+// figure without the callgrind data (README.md).
+fn digest(total: Counted, rows: List<Counted>) -> str:
+  mut lines: List<str> = [["function", "all", "entries", "calls"].concat(kindNames()).join("\t")]
+  for c in [total, ...rows]:
+    mut cells: List<str> = [c.name, c.all.text(), c.entries.text(), if c.calls: "1" else: "0"]
+    for n in c.counts:
+      now cells.push(n.text())
+    now lines.push(cells.join("\t"))
+  lines.join("\n")
+
+// One frame slot of a function: its displacement and the executed
+// instructions on it, by slot kind (index 0 is slot.store).
+struct SlotRow:
+  disp: str
+  counts: List<int>
+  all: int
+
+// Function `wanted`'s slot instructions by displacement, most executed
+// first. A `mov $imm,%rax` that pairs with a store counts with the
+// store's slot.
+fn slotRows(symbols: List<Symbol>, cost: Map<int, int>, wanted: str) -> List<SlotRow>:
+  mut order: List<str> = []
+  mut by = Map<str, SlotRow>()
+  for s in symbols:
+    if not named(functionOf(s.name), wanted): continue
+    kinds = classify(s.ins)
+    let i = 0
+    for x in s.ins:
+      kind = kinds.get(i) ?: other_kind
+      n = cost.get(x.addr) ?: 0
+      if isSlotKind(kind) and n > 0:
+        let disp = rbpDisp(x.arg)
+        if disp == "": now disp = rbpDisp((s.ins.get(i.add(1, saturate)) ?: x).arg)
+        mut row = by.get(disp) ?: SlotRow(disp: disp, counts: zeros(9), all: 0)
+        if not by.has(disp): now order.push(disp)
+        mut counts = row.counts
+        at = kind.sub(slot_store, saturate)
+        if at >= 0 and at < counts.length(): now counts[at] = counts[at].add(n, saturate)
+        now by[disp] = SlotRow(disp: disp, counts: counts, all: row.all.add(n, saturate))
+      now i = i.add(1, saturate)
+  mut rows: List<SlotRow> = []
+  for d in order:
+    r = by.get(d) ?: continue
+    now rows.push(r)
+  rows.sortedBy(r => 0.sub(r.all, saturate))
+
+fn slotTable(wanted: str, rows: List<SlotRow>) -> str:
+  names = kindNames()
+  mut lines: List<str> = [f'${wanted}: value slots by displacement (M instructions)']
+  let head = padRight("slot", 16) + padLeft("all", 9)
+  let i = slot_store
+  while i <= slot_other:
+    now head = head + " " + padLeft((names.get(i) ?: ""), 10)
+    now i = i.add(1, saturate)
+  now lines.push(head)
+  for r in rows:
+    let line = padRight((r.disp + "(%rbp)"), 16) + millions(r.all, 9)
+    for n in r.counts:
+      now line = line + " " + millions(n, 10)
+    now lines.push(line)
+  lines.join("\n")
+
+// Frame setup by kind of function (leaf.py): in leaves (no `call` in
+// their code), in functions that call, and in those of them that run
+// `small` instructions an entry or fewer, each listed.
+fn leafTable(counted: List<Counted>, small: int) -> str:
+  let leaves = 0
+  let callers = 0
+  let smalls = 0
+  mut listed: List<Counted> = []
+  for c in counted:
+    frame = c.counts.get(frame_kind) ?: 0
+    if not c.calls:
+      now leaves = leaves.add(frame, saturate)
+      continue
+    now callers = callers.add(frame, saturate)
+    if c.entries > 0 and frame > 0 and c.all <= c.entries.mul(small, saturate):
+      now smalls = smalls.add(frame, saturate)
+      now listed.push(c)
+  mut lines: List<str> = [
+    padRight("frame setup in leaves", 52) + millions(leaves, 9),
+    padRight("frame setup in functions that call", 52) + millions(callers, 9),
+    (
+      padRight(f'of that, in functions of ${small} instructions an entry or fewer', 52)
+      + millions(smalls, 9)
+    )
+  ]
+  for c in listed.sortedBy(c => 0.sub(c.counts.get(frame_kind) ?: 0, saturate)):
+    entries = c.entries
+    per_tenths = if entries > 0: c.all.mul(10, saturate) / entries else: 0
+    now lines.push(
+      (
+        "  "
+        + padRight(c.name.takeChars(48), 50)
+        + millions(c.counts.get(frame_kind) ?: 0, 9)
+        + f'  ${c.entries} entries, ${per_tenths / 10}.${per_tenths % 10} an entry'
+      )
+    )
+  lines.join("\n")

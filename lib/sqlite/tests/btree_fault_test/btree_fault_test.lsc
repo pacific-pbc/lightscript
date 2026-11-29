@@ -1,0 +1,421 @@
+// btree_fault_test: the B-tree over tests/deps/fault. A crash loop cuts a
+// write transaction by a power loss at each operation, under 100 seeds.
+// An I/O-error loop fails each operation of the same transaction, once
+// and from then on. After the error the transaction is rolled back, as
+// the VM rolls back after SQLITE_IOERR. The rollback must give an I/O
+// error or none, never SQLITE_MISUSE (21). Once the faults stop, the same
+// Btree and a fresh one over the files must read the state from before or
+// from after, the same one, whole by integrity_check, and the state from
+// after if the commit succeeded. The loop runs again with a read cursor
+// open across the transaction, as another statement's. Until it closes,
+// it must read its rows or an I/O error.
+import sqlite/btree
+import sqlite/os
+import sqlite/pager
+import sqlite/record
+import sqlite/value
+import check
+import fault
+
+pub fn run[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  for page_size in [512, 1024]:
+    now counts <= crashLoop(counts, page_size)
+    for reader in [false, true]:
+      now counts <= errorLoop(counts, page_size, reader)
+  counts
+
+struct Probe impl btree.UnpackedRecord:
+  key: List<value.Value>
+  mut bad: bool
+
+  fn compare(mut self, entry: Bytes) -> int:
+    r = record.compareKey(entry, self.key, self.key.length(), 0, binary(self.key.length()))
+    if r.corrupt: now self.bad = true
+    r.rc
+
+  fn corrupt(self) -> bool:
+    self.bad
+
+fn binary(n: int) -> record.KeyInfo:
+  mut colls: List<int> = []
+  mut flags: List<int> = []
+  while colls.length() < n:
+    now colls.push(value.collBinary())
+    now flags.push(0)
+  record.KeyInfo(colls: colls, sort_flags: flags)
+
+struct RecordOrder impl btree.KeyOrder:
+  fn compareRecords(self, a: Bytes, b: Bytes) -> int | btree.Rc:
+    vs = record.decodeRecord(b) ?: return btree.Rc(code: 11)
+    r = record.compareKey(a, vs, vs.length(), 0, binary(vs.length()))
+    if r.corrupt: return btree.Rc(code: 11)
+    r.rc
+
+fn sqlText(s: str) -> value.Value:
+  value.SqlText(v: s.bytes())
+
+// Row i's b: a word from i, so the index order differs from rowid order.
+fn bOf(i: int) -> str:
+  f'row ${(i.mul(7919, saturate) % 100003).text()} ${i.text()}'
+
+// Row i's c: one letter, long enough to overflow for every 9th row.
+fn cOf(i: int) -> Bytes:
+  n = if i % 9 == 0: 1500 + i.max(0) % 700 else: i.max(0) % 40
+  mut b = Bytes.withCapacity(n)
+  let k = 0
+  while k < n:
+    now b.push(uint8(65 + i.max(0) % 26))
+    now k = k + 1
+  b
+
+fn rcText(r: btree.Rc) -> str:
+  "rc " + r.code.text()
+
+// SQLITE_IOERR and its extended codes, which the fault files give.
+fn ioError(r: btree.Rc) -> bool:
+  r.code % 256 == 10
+
+fn tableRoot() -> int:
+  2
+
+fn indexRoot() -> int:
+  3
+
+fn rows() -> int:
+  150
+
+// A small cache, so the transaction reads pages again from the file.
+fn options() -> pager.Options:
+  pager.Options(
+    memory: false
+    no_sync: false
+    full_sync: true
+    seed: 5
+    cache_pages: 8
+    omit_journal: false
+    read_only: false
+  )
+
+fn memOf(b: Bytes) -> os.MemFile:
+  mut f = os.memFile()
+  w = now f.write(0, b)
+  f
+
+fn insertRow(mut bt: btree.Btree, tc: btree.Cursor, ic: btree.Cursor, i: int) -> null | btree.Rc:
+  ins = btree.InsertFlags(append: false, save_position: false)
+  // The index first, then the table, as sqlite3CompleteInsertion does.
+  key = [sqlText(bOf(i)), value.SqlInt(v: i)]
+  mut probe = Probe(key: key, bad: false)
+  wi = now bt.indexInsert(ic, record.encodeRecord(key), mut probe, ins)
+  if wi is btree.Rc: return wi
+  row = record.encodeRecord([value.SqlNull(), sqlText(bOf(i)), value.SqlBlob(v: cOf(i))])
+  now bt.tableInsert(tc, i, row, 0, ins)
+
+// The start: t and t_b with rows 1 to rows(), in one transaction, in
+// memory; the file's bytes.
+fn startImage(page_size: int) -> Bytes | str:
+  opened = btree.openPaged(
+    pager.open(os.memFile() as os.File, os.memFile() as os.File, options(), page_size)
+  )
+  if opened is btree.Rc: return "open " + rcText(opened)
+  mut bt = opened
+  b = now bt.beginTrans(true)
+  if b is btree.Rc: return "begin " + rcText(b)
+  t = now bt.createTable(true)
+  ix = now bt.createTable(false)
+  if t != tableRoot() or ix != indexRoot(): return "roots"
+  tc = now bt.tableCursor(tableRoot(), true)
+  if tc is btree.Rc: return "t cursor " + rcText(tc)
+  ic = now bt.indexCursor(indexRoot(), true, RecordOrder() as btree.KeyOrder)
+  if ic is btree.Rc: return "t_b cursor " + rcText(ic)
+  let i = 1
+  while i <= rows():
+    w = insertRow(mut bt, tc, ic, i)
+    if w is btree.Rc: return f'insert ${i} ' + rcText(w)
+    now i = i.add(1, saturate)
+  now bt.closeCursor(tc)
+  now bt.closeCursor(ic)
+  c = now bt.commit()
+  if c is btree.Rc: return "commit " + rcText(c)
+  img = now bt.serialize()
+  if img is btree.Rc: return "serialize " + rcText(img)
+  img
+
+// The transaction cut by the faults: every third row and its t_b entry
+// deleted, then 6 rows added, one with an overflow chain, on pages the
+// deletes freed. On an error its cursors are closed, as the VM closes a
+// statement's before it rolls back, and the caller rolls back.
+fn change(mut bt: btree.Btree) -> null | btree.Rc:
+  b = now bt.beginTrans(true)
+  if b is btree.Rc: return b
+  tc = now bt.tableCursor(tableRoot(), true)
+  if tc is btree.Rc: return tc
+  ic = now bt.indexCursor(indexRoot(), true, RecordOrder() as btree.KeyOrder)
+  if ic is btree.Rc:
+    now bt.closeCursor(tc)
+    return ic
+  r = changeWith(mut bt, tc, ic)
+  now bt.closeCursor(tc)
+  now bt.closeCursor(ic)
+  if r is btree.Rc: return r
+  now bt.commit()
+
+fn changeWith(mut bt: btree.Btree, tc: btree.Cursor, ic: btree.Cursor) -> null | btree.Rc:
+  gone = btree.DeleteFlags(save_position: false, aux_delete: false)
+  let j = 3
+  while j <= rows():
+    // The index entry first, then the row, as sqlite3GenerateRowDelete.
+    mut probe = Probe(key: [sqlText(bOf(j)), value.SqlInt(v: j)], bad: false)
+    si = now bt.indexMoveto(ic, mut probe)
+    if si is btree.Rc: return si
+    if si == 0:
+      d = now bt.delete(ic, gone)
+      if d is btree.Rc: return d
+    s = now bt.tableMoveto(tc, j)
+    if s is btree.Rc: return s
+    if s == 0:
+      d2 = now bt.delete(tc, gone)
+      if d2 is btree.Rc: return d2
+    now j = j.add(3, saturate)
+  let i = rows().add(1, saturate)
+  while i <= rows().add(6, saturate):
+    w = insertRow(mut bt, tc, ic, i)
+    if w is btree.Rc: return w
+    now i = i.add(1, saturate)
+  null
+
+// What a read transaction finds: t's rows, the sum of their rowids and
+// payload sizes, and integrity_check over t and t_b, with its counts.
+fn summary(mut bt: btree.Btree) -> str:
+  b = now bt.beginTrans(false)
+  if b is btree.Rc: return "begin " + rcText(b)
+  w = walk(mut bt)
+  r = now bt.integrityCheck([1, tableRoot(), indexRoot()], 10)
+  e = now bt.commit()
+  let out = w
+  if r is btree.Rc:
+    now out = out + "; integrity " + rcText(r)
+  else:
+    now out = out + "; " + (if r.n_err == 0: "ok" else: r.message) + "; counts"
+    for n in r.counts:
+      now out = out + " " + n.text()
+  out
+
+fn walk(mut bt: btree.Btree) -> str:
+  tc = now bt.tableCursor(tableRoot(), false)
+  if tc is btree.Rc: return "cursor " + rcText(tc)
+  out = walkWith(mut bt, tc)
+  now bt.closeCursor(tc)
+  out
+
+fn walkWith(mut bt: btree.Btree, tc: btree.Cursor) -> str:
+  let n = 0
+  let keys = 0
+  let bytes = 0
+  let more: bool | btree.Rc = now bt.first(tc)
+  while true:
+    if more is btree.Rc: return "walk " + rcText(more)
+    if not more: break
+    k = now bt.rowid(tc)
+    if k is btree.Rc: return "rowid " + rcText(k)
+    s = now bt.payloadSize(tc)
+    if s is btree.Rc: return "payload " + rcText(s)
+    now n = n.add(1, saturate)
+    now keys = keys.add(k, saturate)
+    now bytes = bytes.add(s, saturate)
+    now more = now bt.next(tc)
+  f'${n} rows, rowids ${keys}, ${bytes} bytes'
+
+fn summaryOf(db: os.MemFile, jr: os.MemFile, page_size: int) -> str:
+  opened = btree.openPaged(pager.open(db as os.File, jr as os.File, options(), page_size))
+  if opened is btree.Rc: return "open " + rcText(opened)
+  mut bt = opened
+  s = summary(mut bt)
+  now bt.close()
+  s
+
+// The state from after: the transaction on a copy in memory.
+fn after(img: Bytes, page_size: int) -> str:
+  opened = btree.openPaged(
+    pager.open(memOf(img) as os.File, os.memFile() as os.File, options(), page_size)
+  )
+  if opened is btree.Rc: return "open " + rcText(opened)
+  mut bt = opened
+  r = change(mut bt)
+  if r is btree.Rc: return "change " + rcText(r)
+  s = summary(mut bt)
+  now bt.close()
+  s
+
+struct Run:
+  // What was wrong, or "".
+  fail: str
+  ops: int
+
+// One run: the transaction with operation n failing (-1: none), once or
+// from then on, and the checks on what follows.
+fn once(
+  d: fault.Disk
+  img: Bytes
+  page_size: int
+  reader: bool
+  n: int
+  persistent: bool
+  old: str
+  new: str
+) -> Run:
+  await d.reset(memOf(img), os.memFile())
+  await d.failAt(n, persistent)
+  opened = btree.openPaged(
+    pager.open(fault.database(d) as os.File, fault.journal(d) as os.File, options(), page_size)
+  )
+  if opened is btree.Rc:
+    ops <= d.count()
+    await d.failAt(-1, false)
+    if not ioError(opened): return Run(fail: "open " + rcText(opened), ops: ops)
+    return Run(fail: "", ops: ops)
+  mut bt = opened
+  let fail = ""
+  // Another statement's cursor, open across the write.
+  let cur: btree.Cursor | btree.Rc = btree.Rc(code: 0)
+  if reader:
+    b0 = now bt.beginTrans(false)
+    if b0 is btree.Rc:
+      (if not ioError(b0): now fail = "reader begin " + rcText(b0))
+    else:
+      now cur = now bt.tableCursor(tableRoot(), false)
+      if cur is btree.Cursor: f0 = now bt.first(cur)
+  r = change(mut bt)
+  if r is btree.Rc:
+    if not ioError(r): now fail = "change " + rcText(r)
+    rb = now bt.rollback(0, false)
+    if rb is btree.Rc and not ioError(rb): now fail = fail + " rollback " + rcText(rb)
+  if cur is btree.Cursor:
+    m = now bt.next(cur)
+    if m is btree.Rc and not ioError(m): now fail = fail + " reader " + rcText(m)
+    now bt.closeCursor(cur)
+    e = now bt.commit()
+    if e is btree.Rc and not ioError(e): now fail = fail + " reader end " + rcText(e)
+  ops <= d.count()
+  await d.failAt(-1, false)
+  // The same Btree, once the faults stop, then a fresh one.
+  got = summary(mut bt)
+  now bt.close()
+  db <= d.image(0)
+  jr <= d.image(1)
+  fresh = summaryOf(db, jr, page_size)
+  if got != old and got != new: now fail = fail + " same Btree: " + got
+  if fresh != got: now fail = fail + " fresh: " + fresh
+  if r is null and got != new: now fail = fail + " committed, but " + got
+  Run(fail: fail, ops: ops)
+
+fn errorLoop[log](start: check.Counts, page_size: int, reader: bool) -> check.Counts:
+  let counts = start
+  kind = f'page size ${page_size}' + (if reader: ", a reader open" else: "")
+  img = startImage(page_size)
+  if img is str:
+    _ <= log.out(f'FAIL btree fault: ${kind}: ${img}')
+    return check.tally(counts, false)
+  old = summaryOf(memOf(img), os.memFile(), page_size)
+  new = after(img, page_size)
+  d = fault.newDisk()
+  clean <= once(d, img, page_size, reader, -1, false, old, new)
+  total = clean.ops
+  let bad = 0
+  let runs = 0
+  let n = 1
+  while n <= total and n < 2000:
+    for persistent in [false, true]:
+      one <= once(d, img, page_size, reader, n, persistent, old, new)
+      now runs = runs.add(1, saturate)
+      if one.fail != "":
+        now bad = bad.add(1, saturate)
+        if bad <= 5:
+          _ <= log.out(
+            f'FAIL btree fault: ${kind}: I/O error at operation ${n} of ${total} (persistent ${persistent}):${one.fail}'
+          )
+    now n = n.add(1, saturate)
+  _ <= log.out(
+    f'btree fault: ${kind}: ${total} operations, ${runs} runs; before ${old}; after ${new}'
+  )
+  now counts = check.tally(
+    counts
+    check.same("btree fault", kind + ": the transaction without a fault", clean.fail, "").await
+  )
+  now counts = check.tally(
+    counts
+    check.same(
+      "btree fault",
+      kind + ": the transaction changes the rows",
+      (old != new).text()
+      "true"
+    ).await
+  )
+  now counts = check.tally(
+    counts
+    check.same(
+      "btree fault",
+      kind + ": an I/O error at every operation, once and persistent",
+      bad.text() + " bad of " + runs.text(),
+      "0 bad of " + total.mul(2, saturate).text()
+    ).await
+  )
+  counts
+
+// The power goes at each operation of the transaction, for 100 seeds,
+// each a choice of which unsynced writes land. A fresh Btree over what
+// the disk holds must read the state from before or from after, whole by
+// integrity_check.
+fn crashLoop[log](start: check.Counts, page_size: int) -> check.Counts:
+  let counts = start
+  kind = f'page size ${page_size}'
+  img = startImage(page_size)
+  if img is str:
+    _ <= log.out(f'FAIL btree crash: ${kind}: ${img}')
+    return check.tally(counts, false)
+  old = summaryOf(memOf(img), os.memFile(), page_size)
+  new = after(img, page_size)
+  d = fault.newDisk()
+  total = once(d, img, page_size, false, -1, false, old, new).await.ops
+  let bad = 0
+  let runs = 0
+  let olds = 0
+  let n = 1
+  while n <= total and n < 2000:
+    let seed = 1
+    while seed <= 100:
+      await d.reset(memOf(img), os.memFile())
+      await d.crashAt(n)
+      opened = btree.openPaged(
+        pager.open(fault.database(d) as os.File, fault.journal(d) as os.File, options(), page_size)
+      )
+      if opened is btree.Btree:
+        mut bt = opened
+        r = change(mut bt)
+      db <= d.afterCrash(0, seed)
+      jr <= d.afterCrash(1, seed)
+      got = summaryOf(db, jr, page_size)
+      now runs = runs.add(1, saturate)
+      if got == old: now olds = olds.add(1, saturate)
+      if got != old and got != new:
+        now bad = bad.add(1, saturate)
+        if bad <= 5:
+          _ <= log.out(
+            f'FAIL btree crash: ${kind}: power lost at operation ${n} of ${total}, seed ${seed}: ${got}'
+          )
+      now seed = seed.add(1, saturate)
+    now n = n.add(1, saturate)
+  _ <= log.out(
+    f'btree crash: ${kind}: ${total} operations, ${runs} runs, ${olds} read back the state from before'
+  )
+  now counts = check.tally(
+    counts
+    check.same(
+      "btree crash",
+      kind + ": every operation, 100 seeds, reads back before or after",
+      bad.text() + " bad of " + runs.text(),
+      "0 bad of " + total.mul(100, saturate).text()
+    ).await
+  )
+  counts

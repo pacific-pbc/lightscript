@@ -1,0 +1,667 @@
+// The server's certificate chain (docs/l8-tls.md, part 5): a path from
+// the server's certificate to a trusted root, the checks of RFC 5280
+// section 6 on it, and the host check of RFC 9525 [7].
+//
+// The path starts at the leaf and stops at the first certificate that a
+// trusted root issued, or that is a trusted root. The server's other
+// certificates may come in any order and may hold ones no path needs,
+// such as a GTS root cross-signed by GlobalSign Root CA. A candidate
+// issuer is a root or a server certificate whose subject is the child's
+// issuer, byte for byte, as Go and webpki match them. A path that fails a
+// check is left for the next candidate, so an expired cross-signature does
+// not hide a good path ("the chain of pain").
+//
+// Bounds, so that any input ends in a value or a `TlsError`, in time that
+// grows with the bounds and not with what the server sends:
+//
+// 1. at most 64 certificates from the server (BetterTLS's path building
+//    cases send 36), and at most 262,144 bytes of them in all, as Go's
+//    crypto/tls bounds the Certificate message (maxHandshakeCertificateMsg);
+//    each one is parsed in time in proportion to its length (x509.lsc);
+// 2. at most 6 intermediates in a path;
+// 3. at most 100 signature checks in one verification (Go's
+//    maxChainSignatureChecks). The search goes one level deeper only after
+//    a signature check, so it visits at most 101 certificates, and it stops
+//    when the budget runs out, since no path can verify after that;
+// 4. at each visit, it looks at each root and each server certificate
+//    once, comparing numbers: each Name is made a number once per
+//    verification (`newSearch`), so a long Name costs no more than a short
+//    one there. A failure's message reads a Name only when the failure is
+//    kept (`note`), at most once per rank;
+// 5. at most 250,000 name constraint comparisons in one verification, in
+//    all its paths (Go's default maxConstraintComparisons, which Go counts
+//    per certificate of a path);
+// 6. an exact copy of a certificate, byte for byte, is left out before the
+//    search, of the server's after bound 1 and of the roots, as Go's
+//    CertPool.AddCert drops one: the search tries each copy as a candidate
+//    of its own, so ten and nine copies of the two CAs of x509-limbo's
+//    intermediate cycle spent the whole signature budget, 0.42 s natively
+//    and 37 s on node, where one of each fails at once (the fuzz campaign
+//    of Nov 5).
+
+fn maxChainCertificates() -> int:
+  64
+
+fn maxChainBytes() -> int:
+  262144
+
+fn maxIntermediates() -> int in 0..8:
+  6
+
+fn maxSignatureChecks() -> int:
+  100
+
+fn maxConstraintChecks() -> int:
+  250000
+
+fn alertDecodeError() -> int in 0..255:
+  50
+
+// The checks of a TLS 1.3 server's certificates (RFC 8446, section
+// 4.4.2.4): `chain` is the Certificate message's certificate_list, leaf
+// first; `host` the name the client connects to; `roots` the trusted
+// roots; `now_ms` the time, in milliseconds since 1970. Gives the leaf,
+// whose key signs the CertificateVerify, or the first failure:
+// bad_certificate (42) for a malformed certificate, a chain past the
+// bounds above, a bad signature, a failed RFC 5280 check or a host the
+// leaf does not name; unsupported_certificate (43) for an unknown
+// critical extension or an algorithm part 6 does not verify;
+// certificate_expired (45); unknown_ca (48) when no path leads to a
+// trusted root. Validity compares whole seconds, so `now_ms` rounds down
+// (x509-limbo's notbefore-fractional and notafter-fractional).
+fn verifyServerChain(
+  chain: List<Bytes>
+  host: str
+  roots: List<Certificate>
+  now_ms: int
+) -> Certificate | TlsError:
+  name = normalizeHost(host)!
+  if chain.length() == 0:
+    return TlsError(alert: alertDecodeError(), message: "the server sent no certificate")
+  if chain.length() > maxChainCertificates():
+    return TlsError(
+      alert: alertBadCertificate()
+      message: (
+        "the server sent "
+        + chain.length().text()
+        + " certificates, more than "
+        + maxChainCertificates().text()
+      )
+    )
+  let total = 0
+  for der in chain:
+    now total = total.add(der.length(), saturate)
+  if total > maxChainBytes():
+    return TlsError(
+      alert: alertBadCertificate()
+      message: (
+        "the server sent "
+        + total.text()
+        + " bytes of certificates, more than "
+        + maxChainBytes().text()
+      )
+    )
+  mut certs: List<Certificate> = []
+  for der in distinctDer(chain):
+    now certs.push(parseCertificate(der)!)
+  leaf = (
+    certs.get(0)
+    ?: return TlsError(alert: alertDecodeError(), message: "the server sent no certificate")
+  )
+  now_s = if now_ms >= 0: now_ms / 1000 else: 0
+  trusted = isTrustedRoot(leaf, roots)
+  checkLeaf(leaf, now_s, trusted)!
+  if not trusted:
+    mut search = newSearch(certs, leaf, distinctRoots(roots), now_s)
+    found = extend(mut search, 0, 0)
+    if not found: return search.failure
+  checkHost(leaf, name)!
+  leaf
+
+// `ders` with each exact copy of an earlier one left out, in order, so
+// the leaf stays first (bound 6).
+fn distinctDer(ders: List<Bytes>) -> List<Bytes>:
+  mut seen = Map<str, bool>()
+  mut out: List<Bytes> = []
+  for der in ders:
+    key = der.hex()
+    if seen.get(key) is null:
+      now seen[key] = true
+      now out.push(der)
+  out
+
+// `roots` with each exact copy of an earlier one left out, in order
+// (bound 6).
+fn distinctRoots(roots: List<Certificate>) -> List<Certificate>:
+  mut seen = Map<str, bool>()
+  mut out: List<Certificate> = []
+  for root in roots:
+    key = root.der.hex()
+    if seen.get(key) is null:
+      now seen[key] = true
+      now out.push(root)
+  out
+
+// Whether `c` is one of the trusted roots, byte for byte.
+fn isTrustedRoot(c: Certificate, roots: List<Certificate>) -> bool:
+  for root in roots:
+    if root.der == c.der: return true
+  false
+
+// Whether the time `now_s` is inside `c`'s validity, both ends included
+// (RFC 5280, section 4.1.2.5).
+fn checkValidity(c: Certificate, now_s: int, what: str) -> null | TlsError:
+  if now_s < c.not_before:
+    return TlsError(
+      alert: alertCertificateExpired()
+      message: what + " is not valid until " + c.not_before.text() + " (seconds since 1970)"
+    )
+  if now_s > c.not_after:
+    return TlsError(
+      alert: alertCertificateExpired()
+      message: what + " expired at " + c.not_after.text() + " (seconds since 1970)"
+    )
+  null
+
+// The checks every certificate in a path gets: its validity, and no
+// critical extension this package does not know (RFC 5280, section 4.2).
+fn checkUse(c: Certificate, now_s: int, what: str) -> null | TlsError:
+  checkValidity(c, now_s, what)!
+  if c.unknown_critical != "":
+    return TlsError(
+      alert: alertUnsupportedCertificate()
+      message: (
+        what
+        + " has a critical extension lsc/tls does not know (OID hex "
+        + c.unknown_critical
+        + ")"
+      )
+    )
+  // RFC 5280, section 4.2.1.9: without cA, no keyCertSign.
+  if c.key_cert_sign and not c.is_ca:
+    return TlsError(
+      alert: alertBadCertificate()
+      message: what + " asserts keyCertSign without basicConstraints cA"
+    )
+  null
+
+// The server's certificate. `trusted` says it is a trusted root itself,
+// as a pinned self-signed certificate is; only then may it be a CA.
+fn checkLeaf(c: Certificate, now_s: int, trusted: bool) -> null | TlsError:
+  checkUse(c, now_s, "the server's certificate")!
+  if c.is_ca and not trusted:
+    return TlsError(
+      alert: alertBadCertificate()
+      message: "the server's certificate is a CA certificate (basicConstraints cA)"
+    )
+  if c.has_name_constraints and not c.is_ca:
+    return TlsError(
+      alert: alertBadCertificate()
+      message: "the server's certificate has nameConstraints, which only a CA may have"
+    )
+  // RFC 8446, section 4.4.2.2: the key must be allowed to sign.
+  if c.has_key_usage and not c.digital_signature:
+    return TlsError(
+      alert: alertBadCertificate()
+      message: "the server's keyUsage does not allow digitalSignature"
+    )
+  // RFC 5280, section 4.2.1.12: when present, extKeyUsage must allow
+  // TLS server authentication. anyExtendedKeyUsage alone does not.
+  if c.has_eku and not c.server_auth:
+    return TlsError(
+      alert: alertBadCertificate()
+      message: "the server's extKeyUsage does not allow serverAuth"
+    )
+  null
+
+// A certificate that issues another in a path: a CA by basicConstraints,
+// allowed keyCertSign when it has a keyUsage, allowed serverAuth or any
+// use when it has an extKeyUsage, and with a subject. An issuer's
+// extKeyUsage limits what it may issue for, as Go, Chrome and webpki read
+// it, though RFC 5280 section 4.2.1.12 speaks only of the end entity
+// (BetterTLS's path building cases).
+fn checkIssuer(c: Certificate, now_s: int, what: str) -> null | TlsError:
+  checkUse(c, now_s, what)!
+  if not c.has_basic_constraints or not c.is_ca:
+    return TlsError(
+      alert: alertBadCertificate()
+      message: what + " is not a CA (basicConstraints cA)"
+    )
+  if c.has_key_usage and not c.key_cert_sign:
+    return TlsError(
+      alert: alertBadCertificate()
+      message: what + "'s keyUsage does not allow keyCertSign"
+    )
+  if c.has_eku and not c.server_auth and not c.any_usage:
+    return TlsError(
+      alert: alertBadCertificate()
+      message: what + "'s extKeyUsage does not allow serverAuth"
+    )
+  if c.subject_empty:
+    return TlsError(alert: alertBadCertificate(), message: what + " has an empty subject")
+  null
+
+// The state of one path search.
+struct Search:
+  // The server's certificates, leaf first.
+  certs: List<Certificate>
+  roots: List<Certificate>
+  now_s: int
+  // Each Name as a number, the same number for the same bytes: the
+  // subject and the issuer of each server certificate, and the subject of
+  // each root, by index.
+  subject_ids: List<int>
+  issuer_ids: List<int>
+  root_ids: List<int>
+  // Each server certificate's subject and key together, as a number.
+  key_ids: List<int>
+  // For each server certificate, the name of the distrusted root whose
+  // DER, or subject and key, it carries (distrust.lsc), or "".
+  distrusted: List<str>
+  // Signature checks and name constraint comparisons made so far.
+  mut signatures: int
+  mut comparisons: int
+  // The path so far, leaf first, and the subject-and-key number of each
+  // of its certificates.
+  mut path: List<Certificate>
+  mut path_keys: List<int>
+  // The failure to report if no path verifies, and its rank: 0 for no
+  // candidate issuer, 1 for a path longer than `maxIntermediates()`, 2
+  // for a signature that does not verify, 3 for an issuer that fails its
+  // checks, 4 for a whole path that fails, 5 for the end of the signature
+  // budget. A later failure replaces an earlier one only when it ranks
+  // higher.
+  mut failure: TlsError
+  mut failure_rank: int in 0..5
+
+// A search from `leaf`, the first of `certs`, with each Name made a
+// number once: by its hex in a map, so the same bytes give the same
+// number, as Go's CertPool finds an issuer by its raw subject.
+fn newSearch(
+  certs: List<Certificate>
+  leaf: Certificate
+  roots: List<Certificate>
+  now_s: int
+) -> Search:
+  mut names = Map<str, int>()
+  mut keys = Map<str, int>()
+  mut subject_ids: List<int> = []
+  mut issuer_ids: List<int> = []
+  mut key_ids: List<int> = []
+  mut distrusted: List<str> = []
+  distrust = distrustIndex()
+  for c in certs:
+    subject = numberOf(mut names, c.subject.hex())
+    now subject_ids.push(subject)
+    now issuer_ids.push(numberOf(mut names, c.issuer.hex()))
+    now key_ids.push(numberOf(mut keys, subject.text() + " " + c.spki.hex()))
+    by_der = distrust.by_der.get(hash.sha256(c.der).finish().hex())
+    by_key = distrust.by_key.get(hash.sha256(c.subject + c.spki).finish().hex())
+    if by_der is str:
+      now distrusted.push(by_der)
+    elif by_key is str:
+      now distrusted.push(by_key)
+    else:
+      now distrusted.push("")
+  mut root_ids: List<int> = []
+  for root in roots:
+    now root_ids.push(numberOf(mut names, root.subject.hex()))
+  Search(
+    certs: certs
+    roots: roots
+    now_s: now_s
+    subject_ids: subject_ids
+    issuer_ids: issuer_ids
+    root_ids: root_ids
+    key_ids: key_ids
+    distrusted: distrusted
+    signatures: 0
+    comparisons: 0
+    path: [leaf]
+    path_keys: [key_ids.get(0) ?: -1]
+    failure: TlsError(
+      alert: alertUnknownCa()
+      message: "no path leads from the server's certificate to a trusted root"
+    )
+    failure_rank: 0
+  )
+
+// The number of `key` in `numbers`, given the next number when it is new.
+fn numberOf(mut numbers: Map<str, int>, key: str) -> int:
+  known = numbers.get(key)
+  if known is int: return known
+  next = numbers.length()
+  now numbers[key] = next
+  next
+
+fn note(mut s: Search, e: TlsError, rank: int in 0..5):
+  if rank > s.failure_rank:
+    now s.failure = e
+    now s.failure_rank = rank
+
+// Whether the signature budget has run out. No path verifies after that,
+// so the search stops.
+fn spent(s: Search) -> bool:
+  s.failure_rank == 5
+
+// Whether `child`, the last certificate of `s.path`, was issued by
+// `issuer`, a trusted root or a server certificate as `kind` says:
+// `issuer` passes `checkIssuer`, then its key verifies `child`'s
+// signature. Each signature check spends one of the budget. The message
+// of a failed issuer check names the issuer only when `note` keeps it.
+fn issuedBy(mut s: Search, child: Certificate, issuer: Certificate, kind: str) -> bool:
+  quick = checkIssuer(issuer, s.now_s, kind)
+  if quick is TlsError:
+    if s.failure_rank < 3:
+      named = checkIssuer(issuer, s.now_s, kind + " " + describeName(issuer.subject))
+      if named is TlsError: note(mut s, named, 3)
+    return false
+  if s.signatures >= maxSignatureChecks():
+    note(
+      mut s
+      TlsError(
+        alert: alertBadCertificate()
+        message: "the chain needs more than " + maxSignatureChecks().text() + " signature checks"
+      )
+      5
+    )
+    return false
+  now s.signatures = s.signatures.add(1, saturate)
+  bad = verifyCertificateSignature(
+    issuer.spki
+    child.signature_algorithm
+    child.tbs
+    child.signature
+  )
+  if bad is TlsError:
+    note(
+      mut s
+      TlsError(
+        alert: bad.alert
+        message: "a certificate's signature does not verify: " + bad.message
+      )
+      2
+    )
+    return false
+  true
+
+// Notes that an intermediate is distrusted (distrust.lsc), as a failed
+// issuer check, and gives false.
+fn distrustedIssuer(mut s: Search, name: str) -> bool:
+  note(
+    mut s
+    TlsError(
+      alert: alertBadCertificate()
+      message: "an intermediate carries the subject and key of a distrusted root: " + name
+    )
+    3
+  )
+  false
+
+// Extends `s.path`, whose last certificate is `s.certs[at]`, to a trusted
+// root: first a root that issued it, then each server certificate that
+// did, `depth` counting the intermediates so far. A candidate's subject is
+// the child's issuer, and a path never goes through one subject and key
+// twice, so a cycle of cross-signatures ends. Gives true when a path
+// passes `checkPath`.
+fn extend(mut s: Search, at: int, depth: int in 0..8) -> bool:
+  child = s.certs.get(at) ?: return false
+  issuer = s.issuer_ids.get(at) ?: return false
+  roots = s.roots
+  root_ids = s.root_ids
+  let r = 0
+  while r < root_ids.length():
+    if root_ids[r] == issuer:
+      root = roots.get(r) ?: return false
+      issued = issuedBy(mut s, child, root, "the trusted root")
+      if issued:
+        mut full = s.path
+        now full.push(root)
+        problem = checkPath(mut s, full, s.failure_rank < 4)
+        if problem is TlsError: note(mut s, problem, 4) else: return true
+      if spent(s): return false
+    now r = r + 1
+  if depth >= maxIntermediates():
+    note(
+      mut s
+      TlsError(
+        alert: alertUnknownCa()
+        message: (
+          "no path of at most "
+          + maxIntermediates().text()
+          + " intermediates leads to a trusted root"
+        )
+      )
+      1
+    )
+    return false
+  certs = s.certs
+  subject_ids = s.subject_ids
+  key_ids = s.key_ids
+  let i = 1
+  while i < subject_ids.length():
+    key = key_ids.get(i) ?: return false
+    if subject_ids[i] == issuer and not s.path_keys.contains(key):
+      candidate = certs.get(i) ?: return false
+      // A certificate that carries a distrusted root's subject and key,
+      // such as a cross-certificate from a trusted root, never issues in
+      // a path, as Chrome blocks a distrusted key anywhere in a chain
+      // (part 7's review, round 3). It costs no signature check.
+      distrusted = s.distrusted.get(i) ?: ""
+      issued = if distrusted != "":
+        distrustedIssuer(mut s, distrusted)
+      else:
+        issuedBy(mut s, child, candidate, "the intermediate")
+      if issued:
+        before_path = s.path
+        before_keys = s.path_keys
+        mut path = s.path
+        now path.push(candidate)
+        mut keys = s.path_keys
+        now keys.push(key)
+        now s.path = path
+        now s.path_keys = keys
+        found = extend(mut s, i, depth + 1)
+        if found: return true
+        now s.path = before_path
+        now s.path_keys = before_keys
+      if spent(s): return false
+    now i = i + 1
+  false
+
+// The checks of a whole path (RFC 5280, section 6.1), leaf first and root
+// last: each CA's pathLenConstraint, and each CA's nameConstraints on the
+// certificates below it. `named` says whether a failure's message names
+// the CA, which reads its whole subject.
+fn checkPath(mut s: Search, path: List<Certificate>, named: bool) -> null | TlsError:
+  let k = 1
+  while k < path.length():
+    ca = path[k]
+    // pathLenConstraint counts the intermediates below `ca` that are not
+    // self-issued; the leaf is not one (section 4.2.1.9).
+    if ca.path_len >= 0:
+      let below = 0
+      let j = 1
+      while j < k:
+        middle = path.get(j) ?: break
+        if not selfIssued(middle): now below = below.add(1, saturate)
+        now j = j + 1
+      if below > ca.path_len:
+        return TlsError(
+          alert: alertBadCertificate()
+          message: (
+            caName(ca, named)
+            + " allows "
+            + ca.path_len.text()
+            + " intermediates below it, and the path has "
+            + below.text()
+          )
+        )
+    if ca.has_name_constraints:
+      if ca.other_constraints:
+        return TlsError(
+          alert: alertUnsupportedCertificate()
+          message: (
+            caName(ca, named)
+            + " constrains a form of name other than dNSName or iPAddress, which lsc/tls does not check"
+          )
+        )
+      // Every certificate below `ca`, except a self-issued intermediate
+      // (section 6.1.3, item b).
+      let j = 0
+      while j < k:
+        below = path.get(j) ?: break
+        if j == 0 or not selfIssued(below):
+          for name in below.dns_names:
+            now s.comparisons = s.comparisons.add(
+              ca.permitted_dns.length()
+              saturate
+            ).add(ca.excluded_dns.length(), saturate)
+            if s.comparisons > maxConstraintChecks():
+              return TlsError(
+                alert: alertBadCertificate()
+                message: (
+                  "the name constraints take more than "
+                  + maxConstraintChecks().text()
+                  + " comparisons"
+                )
+              )
+            constraintProblem(ca, name, named)!
+          for address in below.ip_addresses:
+            now s.comparisons = s.comparisons.add(
+              ca.permitted_ip.length()
+              saturate
+            ).add(ca.excluded_ip.length(), saturate)
+            if s.comparisons > maxConstraintChecks():
+              return TlsError(
+                alert: alertBadCertificate()
+                message: (
+                  "the name constraints take more than "
+                  + maxConstraintChecks().text()
+                  + " comparisons"
+                )
+              )
+            ipConstraintProblem(ca, address, named)!
+        now j = j + 1
+    now k = k + 1
+  null
+
+// A CA of a path, for a message: its Name when `named`.
+fn caName(ca: Certificate, named: bool) -> str:
+  if named: describeName(ca.subject) else: "a CA of the path"
+
+// Whether the subjectAltName dNSName `name` passes `ca`'s dNSName
+// constraints: inside some permitted subtree, when any is given, and
+// meeting no excluded one. A wildcard must be inside a permitted subtree
+// for every label it stands for, and fails when it could stand for any
+// excluded name.
+fn constraintProblem(ca: Certificate, name: str, named: bool) -> null | TlsError:
+  if ca.permitted_dns.length() > 0:
+    let inside = false
+    for base in ca.permitted_dns:
+      if patternWithin(name, base): now inside = true
+    if not inside:
+      return TlsError(
+        alert: alertBadCertificate()
+        message: "the name " + name + " is outside " + caName(ca, named) + "'s permitted subtrees"
+      )
+  for base in ca.excluded_dns:
+    if patternMeets(name, base):
+      return TlsError(
+        alert: alertBadCertificate()
+        message: "the name " + name + " is in " + caName(ca, named) + "'s excluded subtree " + base
+      )
+  null
+
+// The host check (RFC 9525, section 6.3): a subjectAltName dNSName of the
+// leaf names `host`. The subject's common name is never read.
+fn checkHost(leaf: Certificate, host: str) -> null | TlsError:
+  for pattern in leaf.dns_names:
+    if hostMatches(pattern, host): return null
+  if not leaf.has_san:
+    return TlsError(
+      alert: alertBadCertificate()
+      message: (
+        "the server's certificate has no subjectAltName, so it names no host (its common name is never read): "
+        + host
+      )
+    )
+  TlsError(alert: alertBadCertificate(), message: "the server's certificate does not name " + host)
+
+// A Name for messages: its last common name, in quotes, when that is
+// printable ASCII of at most 64 bytes, else the hex of the Name's first
+// 32 bytes.
+fn describeName(name: Bytes) -> str:
+  let found = ""
+  outer = readTlv(name, 0, name.length())
+  if outer is Tlv:
+    rdns = children(name, outer)
+    if rdns is List<Tlv>:
+      for rdn in rdns:
+        pairs = children(name, rdn)
+        if pairs is List<Tlv>:
+          for pair in pairs:
+            items = children(name, pair)
+            if items is List<Tlv>:
+              kind = items.get(0)
+              value = items.get(1)
+              if kind is Tlv and value is Tlv and content(name, kind).hex() == "550403":
+                text = printable(content(name, value))
+                if text is str: now found = text
+  if found != "": return "\"" + found + "\""
+  short = name.slice(0, 32) ?: name
+  "subject " + short.hex() + (if name.length() > 32: "..." else: "")
+
+// `b` as text when it is 1 to 64 bytes of printable ASCII.
+fn printable(b: Bytes) -> str | null:
+  if b.length() < 1 or b.length() > 64: return null
+  for x in b:
+    if x < 32 or x > 126: return null
+  b.textLossy()
+
+// Address families never overlap: an IPv4 SAN does not match even an
+// IPv4-mapped IPv6 constraint. Host bits in a base are masked too.
+fn ipWithin(address: Bytes, subnet: IpConstraint) -> bool:
+  base = subnet.address
+  mask = subnet.mask
+  if address.length() != base.length() or mask.length() != base.length(): return false
+  let i = 0
+  while i < address.length():
+    a = address[i]
+    b = base.get(i) ?: return false
+    m = mask.get(i) ?: return false
+    if a.bitAnd(m) != b.bitAnd(m): return false
+    now i = i + 1
+  true
+
+// An IP SAN must meet some permitted subtree, when any is present, and
+// no excluded subtree. Check every SAN, not just the hostname used for TLS.
+fn ipConstraintProblem(ca: Certificate, address: Bytes, named: bool) -> null | TlsError:
+  if ca.permitted_ip.length() > 0:
+    let inside = false
+    for subnet in ca.permitted_ip:
+      if ipWithin(address, subnet): now inside = true
+    if not inside:
+      return TlsError(
+        alert: alertBadCertificate()
+        message: (
+          "the IP address "
+          + address.hex()
+          + " is outside "
+          + caName(ca, named)
+          + "'s permitted subtrees"
+        )
+      )
+  for subnet in ca.excluded_ip:
+    if ipWithin(address, subnet):
+      return TlsError(
+        alert: alertBadCertificate()
+        message: (
+          "the IP address "
+          + address.hex()
+          + " is in "
+          + caName(ca, named)
+          + "'s excluded subtree"
+        )
+      )
+  null

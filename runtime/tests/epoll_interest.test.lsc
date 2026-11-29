@@ -1,0 +1,286 @@
+// The readiness thread keeps each descriptor's interest in its epoll set
+// beside it (runtime/streams.lsc, `setInterest`), so a wait changes it
+// with one epoll_ctl, or none when it is unchanged, where it once tried
+// an add, failed on EEXIST and changed it after walking every pending
+// request. Two things must hold. A reader and a writer waiting on one
+// descriptor at once each keep their half of its interest as the other
+// half fires and goes. And a descriptor number that a close frees and a
+// new socket takes starts with no interest: if the table kept the old
+// one, the new socket's first wait, asking for the same interest, would
+// make no call and wait forever.
+// Native only: these tests are of the native runtime's scheduler and
+// I/O, and none has run on node (`lsc test --target node` skipped this
+// folder whole until each file's own `// targets:` line counted).
+// targets: native
+import lsc/testing.{expect}
+
+fn interestAccept(listener: Listener, n: int, keep: Channel<Stream>) -> null:
+  let l = listener
+  let got = 0
+  while got < n:
+    one <= l.accept(timeout_ms: 10000)
+    if one is Stream:
+      _ <= keep.send(one)
+      now got = got.add(1, saturate)
+    else:
+      break
+  null
+
+// `n` connected Unix socket pairs at `path`: the accepted ends, then the
+// connecting ends, in the same order. The listener closes before this
+// returns.
+fn interestPairs[net, listen, task](path: str, n: int) -> List<Stream>:
+  listener <= listen.unix(path, backlog: 1024)
+  if listener is IoError: return []
+  keep = Channel<Stream>(capacity: 4096)
+  acceptor = task interestAccept(listener, n, keep)
+  mut clients: List<Stream> = []
+  let i = 0
+  while i < n:
+    c <= net.unix(path)
+    if c is Stream: now clients.push(c)
+    now i = i.add(1, saturate)
+  await acceptor
+  now keep.close()
+  let l = listener
+  now l.close()
+  mut all: List<Stream> = []
+  while one <:= keep.receive():
+    now all.push(one)
+  for c in clients:
+    now all.push(c)
+  all
+
+fn interestClose(streams: List<Stream>):
+  for s in streams:
+    let d = s
+    now d.close()
+
+// The bytes one read took, or -1 if it failed or timed out.
+fn interestRead(stream: Stream, timeout_ms: int) -> int:
+  let s = stream
+  got <= s.read(max: 64, timeout_ms: timeout_ms)
+  if got is Bytes: return got.length()
+  -1
+
+// Whether all of `data` was written within `timeout_ms`.
+fn writeAll(stream: Stream, data: Bytes, timeout_ms: int) -> bool:
+  let s = stream
+  got <= s.write(data, timeout_ms: timeout_ms)
+  got is not IoError
+
+// The bytes read until `want` came, the end, an error or the deadline.
+fn drain(stream: Stream, want: int, timeout_ms: int) -> int:
+  let s = stream
+  let total = 0
+  while total < want:
+    got <= s.read(max: 65536, timeout_ms: timeout_ms)
+    if got is Bytes:
+      if got.length() == 0: break
+      now total = total.add(got.length(), saturate)
+    else:
+      break
+  total
+
+// 2 MiB, more than a Unix socket's buffers hold, so a write of it waits
+// for its peer to read.
+fn bigData() -> Bytes:
+  let text = "x"
+  while text.length() < 2097152:
+    now text = text + text
+  text.bytes()
+
+// 50 connections, 100 descriptors, under macOS's soft limit of 256 open
+// files. On each accepted end a write that waits for room and a read
+// that waits for a byte share the descriptor: the read's byte comes
+// first, and the write must still finish once its peer drains it.
+it "a reader and a writer on one descriptor each finish" [fs, net, listen, task, clock]:
+  n = 50
+  dir <= fs.makeTempDir("lsc-epoll-interest-")
+  ends <= interestPairs(dir! + "/s.sock", n)
+  expect(ends.length() == n.mul(2, saturate), "every connection")!
+  data = bigData()
+  mut writers: List<Task<bool>> = []
+  mut readers: List<Task<int>> = []
+  let i = 0
+  while i < n:
+    server = ends.get(i) ?: break
+    now writers.push(task writeAll(server, data, 20000))
+    now readers.push(task interestRead(server, 10000))
+    now i = i.add(1, saturate)
+  await clock.sleepMs(300)
+  now i = 0
+  while i < n:
+    let c = ends.get(n.add(i, saturate)) ?: break
+    _ <= c.write("x".bytes())
+    now i = i.add(1, saturate)
+  let read = 0
+  for r in readers:
+    got <= r
+    if got == 1: now read = read.add(1, saturate)
+  mut drains: List<Task<int>> = []
+  now i = 0
+  while i < n:
+    c = ends.get(n.add(i, saturate)) ?: break
+    now drains.push(task drain(c, data.length(), 20000))
+    now i = i.add(1, saturate)
+  let drained = 0
+  for d in drains:
+    got <= d
+    if got == data.length(): now drained = drained.add(1, saturate)
+  let wrote = 0
+  for w in writers:
+    ok <= w
+    if ok: now wrote = wrote.add(1, saturate)
+  interestClose(ends)
+  _ <= fs.removeTree(dir!)
+  expect(read == n, read.text() + " of " + n.text() + " readers read their byte")!
+  expect(wrote == n, wrote.text() + " of " + n.text() + " writers finished")!
+  expect(drained == n, drained.text() + " of " + n.text() + " peers read every byte")!
+
+// Each round leaves a read waiting on both ends of a connection, closes
+// both ends under it, then makes a new connection, whose descriptors
+// take the lowest free numbers, the old ones among them, and waits on
+// both its ends for a byte that comes. 20 rounds, so a number is reused
+// for a read many times.
+it "a descriptor number reused after a close waits again" [fs, net, listen, task, clock]:
+  dir <= fs.makeTempDir("lsc-epoll-interest-")
+  path = dir! + "/s.sock"
+  let rounds = 0
+  let read = 0
+  let cut = 0
+  while rounds < 20:
+    old <= interestPairs(path, 1)
+    if old.length() != 2: break
+    a = old.get(0) ?: break
+    b = old.get(1) ?: break
+    first = task interestRead(a, 10000)
+    second = task interestRead(b, 10000)
+    await clock.sleepMs(30)
+    interestClose(old)
+    first_got <= first
+    second_got <= second
+    if first_got == -1 and second_got == -1: now cut = cut.add(1, saturate)
+    ends <= interestPairs(path, 1)
+    if ends.length() != 2: break
+    c = ends.get(0) ?: break
+    d = ends.get(1) ?: break
+    on_c = task interestRead(c, 3000)
+    on_d = task interestRead(d, 3000)
+    await clock.sleepMs(30)
+    let wc = c
+    let wd = d
+    _ <= wc.write("x".bytes())
+    _ <= wd.write("y".bytes())
+    c_got <= on_c
+    d_got <= on_d
+    interestClose(ends)
+    if c_got == 1 and d_got == 1: now read = read.add(1, saturate)
+    now rounds = rounds.add(1, saturate)
+  _ <= fs.removeTree(dir!)
+  expect(rounds == 20, "rounds made: " + rounds.text())!
+  expect(cut == 20, cut.text() + " of 20 rounds' reads ended at their close")!
+  expect(read == 20, read.text() + " of 20 rounds' new connections read their bytes")!
+
+// A child's exit watch (runtime/processes.lsc, `watchExit`), a pidfd in
+// the set with an armed interest, closes at its reap (`closeWatch`). A pass
+// reaps every child that has ended, so a child that ends after the pass's
+// epoll_wait returned is reaped, and its watch closed, with its interest
+// still armed; `closeWatch` must clear its entry, or a socket given the
+// number next waits forever. 200 `cat`s end within a millisecond or so,
+// when this test closes their standard inputs, while a pass makes 200
+// waitpid calls, so many end inside a pass; then 150 connections, 300
+// descriptors, take the lowest free numbers, the watches' among them, and
+// each end waits for a byte that comes. Linux only (macOS has no pidfd,
+// and a soft limit of 256 open files): skipped where there is no /proc.
+it "a descriptor number an exit watch had waits again" [fs, net, listen, task, clock, proc]:
+  linux <= fs.exists("/proc/self/stat")
+  if not (linux catch false): return null
+  n = 200
+  mut children: List<Process> = []
+  let i = 0
+  while i < n:
+    started <= proc.start("/bin/cat", args: [], stdout: "/dev/null", stderr: "/dev/null")
+    if started is Process: now children.push(started)
+    now i = i.add(1, saturate)
+  expect(children.length() == n, "children started: " + children.length().text())!
+  for c in children:
+    let p = c
+    now p.stdin.close()
+  let ended = 0
+  for c in children:
+    let p = c
+    got <= p.wait(timeout_ms: 10000)
+    if got is int: now ended = ended.add(1, saturate)
+  expect(ended == n, ended.text() + " of " + n.text() + " children ended")!
+  pairs_wanted = 150
+  dir <= fs.makeTempDir("lsc-epoll-interest-")
+  ends <= interestPairs(dir! + "/s.sock", pairs_wanted)
+  expect(ends.length() == pairs_wanted.mul(2, saturate), "every connection")!
+  mut readers: List<Task<int>> = []
+  for e in ends:
+    now readers.push(task interestRead(e, 3000))
+  await clock.sleepMs(100)
+  for e in ends:
+    let w = e
+    _ <= w.write("x".bytes())
+  let read = 0
+  for r in readers:
+    got <= r
+    if got == 1: now read = read.add(1, saturate)
+  interestClose(ends)
+  _ <= fs.removeTree(dir!)
+  expect(
+    read == ends.length(),
+    read.text() + " of " + ends.length().text() + " ends read their byte"
+  )!
+
+// A tree wait's `cgroup.events` descriptor (runtime/processes.lsc,
+// `processTreeWait`) closes after its wait without clearing its entry: an
+// event disarmed its one-shot interest, so the entry is left present but
+// unarmed. The next descriptor given the number makes a MOD the set
+// refuses (ENOENT), and `setInterest` must then add it. 5 rounds: a
+// contained child that ends while `waitTree` waits on its tree, then 4
+// connections, whose listener's accept and whose ends' reads wait on the
+// lowest free numbers, the tree wait's among them. Skipped where a
+// contained child can't start (no cgroup v2 of our own, or macOS).
+it "a descriptor number a tree wait had waits again" [fs, net, listen, task, clock, proc]:
+  dir <= fs.makeTempDir("lsc-epoll-interest-")
+  path = dir! + "/s.sock"
+  let rounds = 0
+  let read = 0
+  let waited = 0
+  while rounds < 5:
+    started <= proc.start(
+      "/bin/sleep"
+      args: ["0.2"]
+      stdin: "/dev/null"
+      stdout: "/dev/null"
+      stderr: "/dev/null"
+      contain: true
+    )
+    if started is IoError:
+      _ <= fs.removeTree(dir!)
+      return null
+    let p = started
+    tree <= p.waitTree(timeout_ms: 5000)
+    if tree is null: now waited = waited.add(1, saturate)
+    _ <= p.wait(timeout_ms: 5000)
+    ends <= interestPairs(path, 4)
+    mut readers: List<Task<int>> = []
+    for e in ends:
+      now readers.push(task interestRead(e, 3000))
+    await clock.sleepMs(30)
+    for e in ends:
+      let w = e
+      _ <= w.write("x".bytes())
+    let got_all = ends.length() == 8
+    for r in readers:
+      got <= r
+      if got != 1: now got_all = false
+    interestClose(ends)
+    if got_all: now read = read.add(1, saturate)
+    now rounds = rounds.add(1, saturate)
+  _ <= fs.removeTree(dir!)
+  expect(waited == 5, waited.text() + " of 5 tree waits ended")!
+  expect(read == 5, read.text() + " of 5 rounds' connections all read their bytes")!

@@ -1,0 +1,749 @@
+// Expressions, by precedence climbing over parse.y's precedence table:
+//
+//   1 OR   2 AND   3 NOT   4 IS MATCH LIKE_KW BETWEEN IN ISNULL NOTNULL NE EQ
+//   5 GT LE LT GE   6 ESCAPE   7 BITAND BITOR LSHIFT RSHIFT   8 PLUS MINUS
+//   9 STAR SLASH REM   10 CONCAT PTR   11 COLLATE   12 BITNOT, unary + and -
+//
+// Lemon gives a rule the precedence of its left-most terminal that has
+// one, so the forms that start with NOT (NOT LIKE, NOT BETWEEN, NOT IN,
+// NOT NULL) bind at NOT's level, 3, and right-associatively; the rest of
+// each form binds at 4. BETWEEN's lower bound takes any operator but a
+// top-level AND, as Lemon's tables do: `1 BETWEEN 0 OR 1 AND 2` is a
+// syntax error in SQLite, and here.
+
+import tokenize.{tkOr, tkAnd, tkNot, tkIs, tkMatch, tkLikeKw, tkBetween, tkIn, tkIsnull, tkNotnull, tkNe, tkEq, tkGt, tkLe, tkLt, tkGe, tkBitand, tkBitor, tkLshift, tkRshift, tkPlus, tkMinus, tkStar, tkSlash, tkRem, tkConcat, tkPtr, tkCollate, tkNull, tkDistinct, tkFrom, tokenText, tkEscape, tkLp, tkRp, tkComma, tkDot, tkSelect, tkValues, tkWith, tkBitnot, tkInteger, tkFloat, tkQnumber, tkString, tkBlob, tkCtimeKw, tkVariable, tkCast, tkExists, tkCase, tkRaise, isXdigit, isDigit, tkAs, tkWhen, tkThen, tkElse, tkEnd, tkIgnore, tkRollback, tkAbort, tkFail, tkAll, tkOrder, tkBy, tkFilter, tkWhere, tkOver}
+
+// The level of the infix or postfix operator at the current token, or 0
+// when there is none.
+fn infixLevel(p: Parser) -> int:
+  k = peek(p)
+  if:
+    | k == tkOr(): 1
+    | k == tkAnd(): 2
+    // Lemon shifts any NOT after an expression, and fails on the token after
+    // it unless that token is LIKE, MATCH, BETWEEN, IN or NULL.
+    | k == tkNot():
+      3
+    | k == tkIs() or k == tkMatch() or k == tkLikeKw() or k == tkBetween() or k == tkIn(): 4
+    | k == tkIsnull() or k == tkNotnull() or k == tkNe() or k == tkEq(): 4
+    | k == tkGt() or k == tkLe() or k == tkLt() or k == tkGe(): 5
+    | k == tkBitand() or k == tkBitor() or k == tkLshift() or k == tkRshift(): 7
+    | k == tkPlus() or k == tkMinus(): 8
+    | k == tkStar() or k == tkSlash() or k == tkRem(): 9
+    | k == tkConcat() or k == tkPtr(): 10
+    | k == tkCollate(): 11
+    | else: 0
+
+// An expression whose operators all bind at level `min` or tighter.
+fn expr(mut p: Parser, min: int) -> int | SyntaxError:
+  left = unary(mut p)!
+  exprRest(mut p, left, min, false)
+
+// A whole expression.
+fn anyExpr(mut p: Parser) -> int | SyntaxError:
+  expr(mut p, 0)
+
+fn exprRest(mut p: Parser, first: int, min: int, stop_at_and: bool) -> int | SyntaxError:
+  let left = first
+  while true:
+    level = infixLevel(p)
+    if level == 0 or level < min: break
+    if stop_at_and and peek(p) == tkAnd(): break
+    now left = infix(mut p, left, level)!
+  left
+
+fn binary(mut p: Parser, left: int, op: int, right_min: int) -> int | SyntaxError:
+  advance(mut p)
+  right = exprOn(mut p, 2, right_min)!
+  // sqlite3ExprAnd: an AND with a side false at parse (EP_IsFalse) and no
+  // function call on either side (EP_HasFunc) is the integer 0. Its sides
+  // are never resolved or coded, so their errors do not show. SQLite skips
+  // this under ALTER TABLE RENAME, which this engine does not run.
+  if (
+    op == opAnd()
+    and (parsedFalse(p, left) or parsedFalse(p, right))
+    and not hasFunc(p, left)
+    and not hasFunc(p, right)
+  ):
+    return addNode(
+      mut p
+      Node(
+        kind: nkNumber()
+        flags: numFolded()
+        start: startOf(p, left)
+        end: lastEnd(p)
+        kids: 0
+        count: 0
+      )
+    )
+  node2(mut p, nkBinary(), op, startOf(p, left), left, right)
+
+// Whether node `i` is EP_IsFalse as it is made: an integer literal that
+// sqlite3GetInt32 reads as 0 (00 and 0x0 too, but not 0_0, -0 or 0.0), an
+// AND folded to 0, a null test that sqlite3PExprIsNull folds to 0, or
+// `x IN ()` with no function call in x, which parse.y makes `false`.
+fn parsedFalse(p: Parser, i: int) -> bool:
+  n = p.nodes.get(i) ?: return false
+  if n.kind != nkNumber(): return false
+  if n.flags.bitAnd(numFolded().bitOr(numTrueFalse())) != 0:
+    return n.flags.bitAnd(numOne().bitOr(numInAnd())) == 0
+  if n.flags != 0: return false
+  zeroInteger(p.text.slice(n.start, n.end) ?: "")
+
+// Whether an INTEGER token's text is 0: digits that are all 0, or 0x and
+// hex digits that are all 0.
+fn zeroInteger(text: str) -> bool:
+  b = text.bytes()
+  let i = 0
+  if (
+    b.length() > 2
+    and (int(b.get(1) ?: uint8(0)) == char'x' or int(b.get(1) ?: uint8(0)) == char'X')
+  ):
+    now i = 2
+  if i >= b.length(): return false
+  while i < b.length():
+    if int(b.get(i) ?: uint8(0)) != char'0': return false
+    now i = i.add(1, saturate)
+  true
+
+// Whether node `i` has EP_HasFunc: it is or holds a function call (LIKE,
+// GLOB, MATCH, REGEXP, -> and ->>, and CURRENT_TIME and its kin are calls
+// too). The flag rises through every operand, but not out of a subquery or
+// through COLLATE. A row value's IN list is a VALUES query in parse.y
+// (sqlite3ExprListToValues), so the flag comes from the row value alone.
+fn hasFunc(p: Parser, i: int) -> bool:
+  n = p.nodes.get(i) ?: return false
+  k = n.kind
+  if k == nkFunction() or k == nkLike() or k == nkCtime(): return true
+  if k == nkBinary() and (n.flags == opPtr() or n.flags == opPtr2()): return true
+  if k == nkSubquery() or k == nkExists() or k == nkCollate(): return false
+  vector_in = k == nkInList() and n.count > 0 and kindOf(p, p.kids.get(n.kids) ?: -1) == nkVector()
+  last = if k == nkInSelect() or k == nkInTable() or vector_in: 1 else: n.count
+  let s = 0
+  while s < last:
+    if hasFunc(p, p.kids.get(n.kids.add(s, saturate)) ?: -1): return true
+    now s = s.add(1, saturate)
+  false
+
+fn infix(mut p: Parser, left: int, level: int) -> int | SyntaxError:
+  k = peek(p)
+  start = startOf(p, left)
+  if:
+    | k == tkOr(): binary(mut p, left, opOr(), 2)
+    | k == tkAnd(): binary(mut p, left, opAnd(), 3)
+    | k == tkEq(): binary(mut p, left, opEq(), 5)
+    | k == tkNe(): binary(mut p, left, opNe(), 5)
+    | k == tkLt(): binary(mut p, left, opLt(), 6)
+    | k == tkLe(): binary(mut p, left, opLe(), 6)
+    | k == tkGt(): binary(mut p, left, opGt(), 6)
+    | k == tkGe(): binary(mut p, left, opGe(), 6)
+    | k == tkBitand(): binary(mut p, left, opBitAnd(), 8)
+    | k == tkBitor(): binary(mut p, left, opBitOr(), 8)
+    | k == tkLshift(): binary(mut p, left, opLshift(), 8)
+    | k == tkRshift(): binary(mut p, left, opRshift(), 8)
+    | k == tkPlus(): binary(mut p, left, opPlus(), 9)
+    | k == tkMinus(): binary(mut p, left, opMinus(), 9)
+    | k == tkStar(): binary(mut p, left, opStar(), 10)
+    | k == tkSlash(): binary(mut p, left, opSlash(), 10)
+    | k == tkRem(): binary(mut p, left, opRem(), 10)
+    | k == tkConcat(): binary(mut p, left, opConcat(), 11)
+    | k == tkPtr():
+      op = if tokAt(p, 0).end.sub(tokAt(p, 0).start, saturate) == 3: opPtr2() else: opPtr()
+      binary(mut p, left, op, 11)
+    | k == tkCollate():
+      advance(mut p)
+      collation = idsName(mut p)!
+      reach(p, 3)!
+      node2(mut p, nkCollate(), 0, start, left, collation)
+    | k == tkIsnull():
+      advance(mut p)
+      nullTest(mut p, 1, start, left)
+    | k == tkNotnull():
+      advance(mut p)
+      nullTest(mut p, 2, start, left)
+    | k == tkIs(): isExpr(mut p, left)
+    | k == tkLikeKw() or k == tkMatch(): likeExpr(mut p, left, 0)
+    | k == tkBetween(): betweenExpr(mut p, left, 0)
+    | k == tkIn(): inExpr(mut p, left, 0)
+    | k == tkNot():
+      advance(mut p)
+      k2 = peek(p)
+      if:
+        | k2 == tkNull():
+          advance(mut p)
+          reach(p, 3)!
+          nullTest(mut p, 3, start, left)
+        | k2 == tkLikeKw() or k2 == tkMatch(): likeExpr(mut p, left, notFlag())
+        | k2 == tkBetween(): betweenExpr(mut p, left, notFlag())
+        | k2 == tkIn(): inExpr(mut p, left, notFlag())
+        | else: syntaxError(p)
+    | else: syntaxError(p)
+
+// IS [NOT] [DISTINCT FROM] expr.
+fn isExpr(mut p: Parser, left: int) -> int | SyntaxError:
+  advance(mut p)
+  negated = accept(mut p, tkNot())
+  let op = if negated: opIsNot() else: opIs()
+  // expr IS [NOT] [DISTINCT FROM]: 2 to 5 symbols under the right side.
+  let below = if negated: 3 else: 2
+  if peek(p) == tkDistinct():
+    advance(mut p)
+    expect(mut p, tkFrom())!
+    now op = if negated: opIsNotDistinct() else: opIsDistinct()
+    now below = below.add(2, saturate)
+  right = exprOn(mut p, below, 5)!
+  // sqlite3PExprIs: IS [NOT DISTINCT FROM] NULL is ISNULL, and IS NOT
+  // [DISTINCT FROM] NULL is NOTNULL, which a literal folds.
+  if kindOf(p, right) == nkNull() and literalOperand(p, left):
+    return folded(mut p, startOf(p, left), op == opIsNot() or op == opIsDistinct())
+  node2(mut p, nkBinary(), op, startOf(p, left), left, right)
+
+// A null test: ISNULL (1), NOTNULL (2) or NOT NULL (3). sqlite3PExprIsNull
+// makes one of a literal the integer it gives (sqlite3ExprInt32).
+fn nullTest(mut p: Parser, flags: int, start: int, left: int) -> int:
+  if literalOperand(p, left): return folded(mut p, start, flags != 1)
+  node1(mut p, nkNullTest(), flags, start, left)
+
+// The integer 0 or 1 that parse.y folds the text from `start` to here to.
+fn folded(mut p: Parser, start: int, one: bool) -> int:
+  value = if one: numOne() else: 0
+  addNode(
+    mut p
+    Node(
+      kind: nkNumber()
+      flags: numFolded().bitOr(value)
+      start: start
+      end: lastEnd(p)
+      kids: 0
+      count: 0
+    )
+  )
+
+// Whether node `i` is an integer, a real, a string or a blob under any
+// unary + and -, whose null test sqlite3PExprIsNull folds. An integer
+// folded at parse is one (TK_INTEGER); `x IN ()` folded is not
+// (TK_TRUEFALSE).
+fn literalOperand(p: Parser, i: int) -> bool:
+  let m = p.nodes.get(i) ?: return false
+  while m.kind == nkUnary() and (m.flags == tkPlus() or m.flags == tkMinus()):
+    now m = p.nodes.get(p.kids.get(m.kids) ?: -1) ?: return false
+  if m.kind == nkNumber(): return m.flags.bitAnd(numTrueFalse()) == 0
+  m.kind == nkString() or m.kind == nkBlob()
+
+// The LIKE-family code of the current token: LIKE, GLOB, REGEXP or MATCH.
+fn likeCode(p: Parser) -> int:
+  if peek(p) == tkMatch(): return likeMatch()
+  t = tokAt(p, 0)
+  word = tokenText(p.text, t).upper()
+  if:
+    | word == "GLOB": likeGlob()
+    | word == "REGEXP": likeRegexp()
+    | else: likeLike()
+
+fn likeExpr(mut p: Parser, left: int, negated: int) -> int | SyntaxError:
+  code = likeCode(p)
+  advance(mut p)
+  right = exprOn(mut p, 2, 5)!
+  let escape = -1
+  if peek(p) == tkEscape():
+    advance(mut p)
+    now escape = exprOn(mut p, 4, 5)!
+  node3(mut p, nkLike(), code.add(negated, saturate), startOf(p, left), left, right, escape)
+
+fn betweenExpr(mut p: Parser, left: int, negated: int) -> int | SyntaxError:
+  advance(mut p)
+  enter(mut p, 2)!
+  low_first = unary(mut p)!
+  low = exprRest(mut p, low_first, 1, true)!
+  leave(mut p, 2)
+  expect(mut p, tkAnd())!
+  high = exprOn(mut p, 4, 5)!
+  node3(mut p, nkBetween(), negated, startOf(p, left), left, low, high)
+
+// IN (select), IN (list), or IN [schema.]table[(args)].
+fn inExpr(mut p: Parser, left: int, negated: int) -> int | SyntaxError:
+  advance(mut p)
+  start = startOf(p, left)
+  if peek(p) == tkLp():
+    advance(mut p)
+    // expr in_op LP: 3 symbols under the select or the list.
+    if startsSelect(peek(p)):
+      enter(mut p, 3)!
+      sel = select(mut p)!
+      leave(mut p, 3)
+      reach(p, 5)!
+      expect(mut p, tkRp())!
+      return node2(mut p, nkInSelect(), negated, start, left, sel)
+    m = mark(p)
+    slot(mut p, left)
+    mut items: List<int> = []
+    if peek(p) != tkRp():
+      let first = true
+      while true:
+        item = listItem(mut p, 3, first)!
+        slot(mut p, item)
+        now items.push(item)
+        now first = false
+        if peek(p) != tkComma(): break
+        advance(mut p)
+    reach(p, 5)!
+    expect(mut p, tkRp())!
+    checkInArity(mut p, left, items, start)!
+    // parse.y: `x IN ()` is false and `x NOT IN ()` true (TK_TRUEFALSE), and
+    // x goes unresolved; but where x has a function call, which may be an
+    // aggregate, they are `false AND x` and `true OR x`.
+    if items.length() == 0:
+      dropSlots(mut p, m)
+      value = numTrueFalse().bitOr(if negated != 0: numOne() else: 0)
+      if not hasFunc(p, left):
+        return addNode(
+          mut p
+          Node(kind: nkNumber(), flags: value, start: start, end: lastEnd(p), kids: 0, count: 0)
+        )
+      truth = addNode(
+        mut p
+        Node(
+          kind: nkNumber()
+          flags: value.bitOr(numInAnd())
+          start: start
+          end: lastEnd(p)
+          kids: 0
+          count: 0
+        )
+      )
+      return node2(mut p, nkBinary(), if negated != 0: opOr() else: opAnd(), start, truth, left)
+    // One subquery alone, under any parentheses, is IN (SELECT): parse.y's
+    // in_op LP exprlist RP with one TK_SELECT. Its list slots go.
+    one = items.get(0) ?: -1
+    if items.length() == 1 and kindOf(p, one) == nkSubquery():
+      sel = kidOf(p, one, 0)
+      dropSlots(mut p, m)
+      return node2(mut p, nkInSelect(), negated, start, left, sel)
+    return finish(mut p, nkInList(), negated, start, m)
+  let schema = -1
+  let table = name(mut p)!
+  if peek(p) == tkDot():
+    advance(mut p)
+    now schema = table
+    now table = name(mut p)!
+  let args = -1
+  if peek(p) == tkLp(): now args = parenExprList(mut p, 4)!
+  m = mark(p)
+  slot(mut p, left)
+  slot(mut p, schema)
+  slot(mut p, table)
+  slot(mut p, args)
+  finish(mut p, nkInTable(), negated, start, m)
+
+// A row value IN a list: each item must have as many terms as the row
+// (sqlite3ExprListToValues, when the IN reduces). One subquery alone is IN
+// (SELECT), whose width the code generator checks.
+fn checkInArity(mut p: Parser, left: int, items: List<int>, start: int) -> null | SyntaxError:
+  if kindOf(p, left) != nkVector(): return null
+  first = items.get(0) ?: return null
+  if items.length() == 1 and kindOf(p, first) == nkSubquery(): return null
+  want = countOf(p, left)
+  for item in items:
+    n = if kindOf(p, item) == nkVector(): countOf(p, item) else: 1
+    if n != want:
+      terms = if n > 1: "terms" else: "term"
+      return hold(mut p, f'IN(...) element has ${n} ${terms} - expected ${want}', start)
+  null
+
+// ( [expr, ...] ) as an nkList, on `below` symbols of its rule (VALUES's 1,
+// for one).
+fn parenExprList(mut p: Parser, below: int) -> int | SyntaxError:
+  start = here(p)
+  expect(mut p, tkLp())!
+  m = mark(p)
+  inside = below.add(1, saturate)
+  if peek(p) != tkRp():
+    let first = true
+    while true:
+      item = listItem(mut p, inside, first)!
+      slot(mut p, item)
+      now first = false
+      if peek(p) != tkComma(): break
+      advance(mut p)
+  reach(p, inside.add(2, saturate))!
+  expect(mut p, tkRp())!
+  finish(mut p, nkList(), 0, start, m)
+
+// expr, expr, ... (one or more) as an nkList, on `below` symbols.
+fn exprList(mut p: Parser, below: int) -> int | SyntaxError:
+  start = here(p)
+  m = mark(p)
+  let first = true
+  while true:
+    item = listItem(mut p, below, first)!
+    slot(mut p, item)
+    now first = false
+    if peek(p) != tkComma(): break
+    advance(mut p)
+  finish(mut p, nkList(), 0, start, m)
+
+// A list's item on `below` symbols. Lemon reduces the items before it to
+// one `nexprlist` and keeps its COMMA: 2 more under every item but the
+// first.
+fn listItem(mut p: Parser, below: int, first: bool) -> int | SyntaxError:
+  under = if first: below else: below.add(2, saturate)
+  enter(mut p, under)!
+  item = anyExpr(mut p)!
+  leave(mut p, under)
+  item
+
+// An expression on `below` symbols of the rule it stands in: an operator's
+// right side, or a clause's condition.
+fn exprOn(mut p: Parser, below: int, min: int) -> int | SyntaxError:
+  enter(mut p, below)!
+  right = expr(mut p, min)!
+  leave(mut p, below)
+  right
+
+fn startsSelect(k: int) -> bool:
+  k == tkSelect() or k == tkValues() or k == tkWith()
+
+// Prefix operators, then a primary expression.
+fn unary(mut p: Parser) -> int | SyntaxError:
+  k = peek(p)
+  start = here(p)
+  if k == tkNot():
+    advance(mut p)
+    enter(mut p, 1)!
+    operand = expr(mut p, 3)!
+    leave(mut p, 1)
+    return node1(mut p, nkUnary(), tkNot(), start, operand)
+  if k == tkBitnot() or k == tkPlus() or k == tkMinus():
+    advance(mut p)
+    enter(mut p, 1)!
+    operand = unary(mut p)!
+    leave(mut p, 1)
+    return node1(mut p, nkUnary(), k, start, operand)
+  primary(mut p)
+
+fn primary(mut p: Parser) -> int | SyntaxError:
+  k = peek(p)
+  start = here(p)
+  if:
+    | k == tkInteger(): leaf(mut p, nkNumber(), 0)
+    | k == tkFloat(): leaf(mut p, nkNumber(), 1)
+    | k == tkQnumber(): qnumber(mut p)
+    | k == tkString():
+      (if peekAt(p, 1) == tkDot(): columnRef(mut p) else: leaf(mut p, nkString(), 0))
+    | k == tkBlob(): leaf(mut p, nkBlob(), 0)
+    | k == tkNull(): leaf(mut p, nkNull(), 0)
+    | k == tkCtimeKw(): leaf(mut p, nkCtime(), 0)
+    | k == tkVariable(): variable(mut p)
+    | k == tkLp(): parenthesized(mut p)
+    | k == tkCast(): castExpr(mut p)
+    | k == tkExists():
+      advance(mut p)
+      expect(mut p, tkLp())!
+      enter(mut p, 2)!
+      sel = select(mut p)!
+      leave(mut p, 2)
+      reach(p, 4)!
+      expect(mut p, tkRp())!
+      node1(mut p, nkExists(), 0, start, sel)
+    | k == tkCase(): caseExpr(mut p)
+    | k == tkRaise(): raiseExpr(mut p)
+    | isIdj(k): (if peekAt(p, 1) == tkLp(): functionCall(mut p) else: columnRef(mut p))
+    | else: syntaxError(p)
+
+// A number with digit separators, as SQLite's sqlite3DequoteNumber reads it:
+// a separator must stand between two digits (hex digits after 0x). SQLite
+// removes the separators in place as it goes, and its error quotes the
+// buffer as it stands at the last bad separator, so `1_000_` is reported as
+// "10000_". This does the same.
+fn qnumber(mut p: Parser) -> int | SyntaxError:
+  t = tokAt(p, 0)
+  b = p.text.bytes()
+  second = int(b.get(t.start.add(1, saturate)) ?: uint8(0))
+  hex = int(b.get(t.start) ?: uint8(0)) == char'0' and (second == char'x' or second == char'X')
+  let kept = ""
+  let out = 0
+  let real = false
+  let message = ""
+  let i = t.start
+  while i < t.end:
+    c = int(b.get(i) ?: uint8(0))
+    if c == char'_':
+      before = int(b.get(i.sub(1, saturate)) ?: uint8(0))
+      after = if i.add(1, saturate) < t.end: int(b.get(i.add(1, saturate)) ?: uint8(0)) else: 0
+      ok = if hex: isXdigit(before) and isXdigit(after) else: isDigit(before) and isDigit(after)
+      if not ok:
+        rest = p.text.slice(t.start.add(out, saturate), t.end) ?: ""
+        now message = f'unrecognized token: "${kept}${rest}"'
+    else:
+      now kept = kept + (p.text.slice(i, i.add(1, saturate)) ?: "")
+      now out = out.add(1, saturate)
+      if c == char'.' or c == char'e' or c == char'E': now real = true
+    now i = i.add(1, saturate)
+  flags = if real and not hex: 3 else: 2
+  number = leaf(mut p, nkNumber(), flags)
+  if message != "": hold(mut p, message, t.start)!
+  number
+
+// `#N` names a register only in SQLite's nested parses; elsewhere it is a
+// syntax error (parse.y, expr ::= VARIABLE). `?N` must be from ?1 to
+// ?32766, SQLite's default SQLITE_MAX_VARIABLE_NUMBER
+// (sqlite3ExprAssignVarNumber in expr.c).
+fn variable(mut p: Parser) -> int | SyntaxError:
+  t = tokAt(p, 0)
+  b = p.text.bytes()
+  first = int(b.get(t.start) ?: uint8(0))
+  let message = ""
+  if first == char'#' and isDigit(int(b.get(t.start.add(1, saturate)) ?: uint8(0))):
+    now message = f'near "${tokenText(p.text, t)}": syntax error'
+  if first == char'?' and t.end.sub(t.start, saturate) > 1:
+    let n = 0
+    let i = t.start.add(1, saturate)
+    while i < t.end:
+      d = int(b.get(i) ?: uint8(0)).sub(char'0', saturate)
+      now n = n.mul(10, saturate).add(d, saturate).min(1000000)
+      now i = i.add(1, saturate)
+    if n < 1 or n > 32766: now message = "variable number must be between ?1 and ?32766"
+  node = leaf(mut p, nkVariable(), 0)
+  if message != "": hold(mut p, message, t.start)!
+  node
+
+// ( select ), ( expr ), or a row value ( expr, expr, ... ).
+fn parenthesized(mut p: Parser) -> int | SyntaxError:
+  start = here(p)
+  advance(mut p)
+  if startsSelect(peek(p)):
+    enter(mut p, 1)!
+    sel = select(mut p)!
+    leave(mut p, 1)
+    reach(p, 3)!
+    expect(mut p, tkRp())!
+    return node1(mut p, nkSubquery(), 0, start, sel)
+  enter(mut p, 1)!
+  first = anyExpr(mut p)!
+  leave(mut p, 1)
+  if peek(p) == tkRp():
+    reach(p, 3)!
+    advance(mut p)
+    return first
+  if peek(p) != tkComma(): return syntaxError(p)
+  m = mark(p)
+  slot(mut p, first)
+  // LP nexprlist COMMA under each later item; LP nexprlist COMMA expr RP
+  // at the end.
+  while peek(p) == tkComma():
+    advance(mut p)
+    item = listItem(mut p, 1, false)!
+    slot(mut p, item)
+  reach(p, 5)!
+  expect(mut p, tkRp())!
+  finish(mut p, nkVector(), 0, start, m)
+
+fn castExpr(mut p: Parser) -> int | SyntaxError:
+  start = here(p)
+  advance(mut p)
+  expect(mut p, tkLp())!
+  enter(mut p, 2)!
+  inner = anyExpr(mut p)!
+  leave(mut p, 2)
+  expect(mut p, tkAs())!
+  ty = typeToken(mut p)!
+  // CAST LP expr AS typetoken RP, or deeper inside the type's
+  // `typename LP signed COMMA signed RP`.
+  signed = if ty >= 0: flagsOf(p, ty) else: 0
+  reach(p, 6.add(signed.mul(2, saturate), saturate))!
+  expect(mut p, tkRp())!
+  node2(mut p, nkCast(), 0, start, inner, ty)
+
+// typetoken: typename [ ( signed [, signed] ) ], where typename is one or
+// more `ids`; or nothing, which gives -1. SQLite takes an empty type in a
+// column and in CAST alike: `CAST(1 AS)` is valid. Every fallback keyword
+// joins a type name, GENERATED and ALWAYS included, since Lemon's default
+// reduce leaves them no action of their own there: `x generated` is a
+// column of type "generated".
+fn typeToken(mut p: Parser) -> int | SyntaxError:
+  if not isIds(peek(p)): return -1
+  start = here(p)
+  m = mark(p)
+  first = leaf(mut p, nkName(), 0)
+  slot(mut p, first)
+  while isIds(peek(p)):
+    part = leaf(mut p, nkName(), 0)
+    slot(mut p, part)
+  let signed = 0
+  if peek(p) == tkLp():
+    advance(mut p)
+    a = signedNumber(mut p)!
+    slot(mut p, a)
+    now signed = 1
+    if peek(p) == tkComma():
+      advance(mut p)
+      b = signedNumber(mut p)!
+      slot(mut p, b)
+      now signed = 2
+    expect(mut p, tkRp())!
+  finish(mut p, nkType(), signed, start, m)
+
+// signed: [+|-] number, where number is INTEGER or FLOAT.
+fn signedNumber(mut p: Parser) -> int | SyntaxError:
+  start = here(p)
+  let sign = 0
+  if peek(p) == tkPlus():
+    advance(mut p)
+    now sign = 1
+  elif peek(p) == tkMinus():
+    advance(mut p)
+    now sign = 2
+  k = peek(p)
+  if k != tkInteger() and k != tkFloat(): return syntaxError(p)
+  num = leaf(mut p, nkNumber(), if k == tkFloat(): 1 else: 0)
+  node1(mut p, nkSigned(), sign, start, num)
+
+// CASE [operand] WHEN a THEN b ... [ELSE c] END.
+fn caseExpr(mut p: Parser) -> int | SyntaxError:
+  start = here(p)
+  advance(mut p)
+  // CASE case_operand case_exprlist case_else END. The operand is on 1
+  // symbol; the first WHEN on 3 and its THEN on 5; a later WHEN, after
+  // the pairs before it are one case_exprlist, on 4 and its THEN on 6;
+  // ELSE on 4.
+  let operand = -1
+  if peek(p) != tkWhen(): now operand = exprOn(mut p, 1, 0)!
+  m = mark(p)
+  slot(mut p, operand)
+  slot(mut p, -1)
+  expect(mut p, tkWhen())!
+  let pair = 3
+  while true:
+    w = exprOn(mut p, pair, 0)!
+    expect(mut p, tkThen())!
+    t = exprOn(mut p, pair.add(2, saturate), 0)!
+    slot(mut p, w)
+    slot(mut p, t)
+    if peek(p) != tkWhen(): break
+    advance(mut p)
+    now pair = 4
+  if peek(p) == tkElse():
+    advance(mut p)
+    e = exprOn(mut p, 4, 0)!
+    setScratch(mut p, m.add(1, saturate), e)
+  reach(p, 5)!
+  expect(mut p, tkEnd())!
+  finish(mut p, nkCase(), 0, start, m)
+
+// Replaces one scratch slot, for a part parsed after the slots after it.
+fn setScratch(mut p: Parser, at: int, value: int):
+  mut scratch = p.scratch
+  now p.scratch = []
+  if at >= 0 and at < scratch.length(): now scratch[at] = value
+  now p.scratch = scratch
+
+// RAISE(IGNORE) or RAISE(ROLLBACK|ABORT|FAIL, message).
+fn raiseExpr(mut p: Parser) -> int | SyntaxError:
+  start = here(p)
+  advance(mut p)
+  expect(mut p, tkLp())!
+  if peek(p) == tkIgnore():
+    advance(mut p)
+    expect(mut p, tkRp())!
+    return node1(mut p, nkRaise(), 1, start, -1)
+  k = peek(p)
+  kind = if:
+    | k == tkRollback(): 2
+    | k == tkAbort(): 3
+    | k == tkFail(): 4
+    | else: return syntaxError(p)
+  advance(mut p)
+  expect(mut p, tkComma())!
+  // RAISE LP raisetype COMMA expr RP
+  message = exprOn(mut p, 4, 0)!
+  reach(p, 6)!
+  expect(mut p, tkRp())!
+  node1(mut p, nkRaise(), kind, start, message)
+
+// A column: idj, nm.nm, or nm.nm.nm.
+fn columnRef(mut p: Parser) -> int | SyntaxError:
+  start = here(p)
+  m = mark(p)
+  first = leaf(mut p, nkName(), 0)
+  slot(mut p, first)
+  if peek(p) == tkDot():
+    advance(mut p)
+    second = name(mut p)!
+    slot(mut p, second)
+    if peek(p) == tkDot():
+      advance(mut p)
+      third = name(mut p)!
+      slot(mut p, third)
+  finish(mut p, nkColumn(), 0, start, m)
+
+// name ( [DISTINCT|ALL] [args] [ORDER BY terms] ) or name(*), then
+// [FILTER (WHERE expr)] [OVER window].
+fn functionCall(mut p: Parser) -> int | SyntaxError:
+  start = here(p)
+  fname = leaf(mut p, nkName(), 0)
+  expect(mut p, tkLp())!
+  // idj LP distinct exprlist RP, or idj LP STAR RP; an ORDER BY's terms
+  // are on idj LP distinct exprlist ORDER BY.
+  let flags = 0
+  let args = -1
+  let order = -1
+  // The call's symbols up to its RP, which a filter or window is on.
+  let call = 5
+  if peek(p) == tkStar():
+    advance(mut p)
+    now flags = 4
+    now call = 4
+    reach(p, call)!
+  else:
+    if peek(p) == tkDistinct():
+      advance(mut p)
+      now flags = 1
+    elif peek(p) == tkAll():
+      advance(mut p)
+      now flags = 2
+    if peek(p) != tkRp() and peek(p) != tkOrder(): now args = exprList(mut p, 3)!
+    if peek(p) == tkOrder():
+      advance(mut p)
+      expect(mut p, tkBy())!
+      now order = sortList(mut p, 6)!
+      now call = 8
+    reach(p, call)!
+  expect(mut p, tkRp())!
+  let filter = -1
+  if peek(p) == tkFilter():
+    advance(mut p)
+    expect(mut p, tkLp())!
+    expect(mut p, tkWhere())!
+    // The call, then FILTER LP WHERE expr RP.
+    now filter = exprOn(mut p, call.add(3, saturate), 0)!
+    reach(p, call.add(5, saturate))!
+    expect(mut p, tkRp())!
+  let over = -1
+  if peek(p) == tkOver():
+    advance(mut p)
+    if peek(p) == tkLp():
+      advance(mut p)
+      // The call, then [filter_clause] OVER LP window RP.
+      below = call.add(if filter >= 0: 3 else: 2, saturate)
+      enter(mut p, below)!
+      now over = window(mut p)!
+      leave(mut p, below)
+      expect(mut p, tkRp())!
+    else:
+      now over = name(mut p)!
+  // sqlite3WindowAttach refuses DISTINCT, when the call is reduced.
+  if over >= 0 and flags == 1:
+    hold(mut p, "DISTINCT is not supported for window functions", here(p))!
+  // Then sqlite3ExprAddFunctionOrderBy refuses an ORDER BY on a window
+  // function, unless it has no arguments, which drops the ORDER BY.
+  if over >= 0 and order >= 0 and args >= 0:
+    named = p.nodes.get(fname) ?: return syntaxError(p)
+    fn_name = dequote(p.text.slice(named.start, named.end) ?: "")
+    hold(mut p, f'ORDER BY may not be used with non-aggregate ${fn_name}()', here(p))!
+  m = mark(p)
+  slot(mut p, fname)
+  slot(mut p, args)
+  slot(mut p, order)
+  slot(mut p, filter)
+  slot(mut p, over)
+  finish(mut p, nkFunction(), flags, start, m)

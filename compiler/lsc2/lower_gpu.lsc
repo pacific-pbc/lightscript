@@ -1,0 +1,355 @@
+// The CPU build of `gpu` functions (G0 c, docs/g1-gpu.md, "Numbers in a
+// kernel" and "Calling a
+// kernel from ordinary code"),
+// as the Rust lsc lowered it:
+//
+// 1. A `gpu` function with a buffer parameter (a `List`, as the checker
+//    types a `GpuBuffer<T>` parameter) takes the address of its call's
+//    fault word as a hidden last parameter, after a result's address.
+// 2. `now b.set(i, v)` in a `gpu` function stores when `i` is below the
+//    length; otherwise it stores nothing and sets `WritePastEnd`'s bit of
+//    the fault word.
+// 3. A call of an entry point from ordinary code tests its arguments
+//    first (each buffer's length, each integer's declared range), runs the
+//    body only when every test passes, and gives `null | GpuFault` from
+//    the fault word.
+// 4. In a `gpu` function, `float32` `+ - * /` and compares flush a
+//    subnormal operand to zero, keeping its sign; `+ - * /` compute in
+//    `float64` and flush a result below 2^-126 before it rounds to
+//    `float32`. `sqrt`, `floor`, `ceil`, `round`, `trunc` and a conversion
+//    to an integer flush their operand, and `sqrt` its result. A move (a
+//    read, a store, `-x`), `abs`, `min` and `max` do not flush, as on the
+//    GPU.
+
+import codegen
+
+// The fault kinds: kind `k` sets bit `1 << k` of the fault word, and the
+// call's `GpuFault` names the lowest kind set.
+fn writePastEnd() -> int:
+  1
+
+fn scalarOutOfRange() -> int:
+  2
+
+fn bufferTooLong() -> int:
+  3
+
+fn faultBit(kind: int) -> int:
+  if kind == 1: return 2
+  if kind == 2: return 4
+  8
+
+// The longest buffer an entry point takes: `b.length()`'s range in a
+// kernel.
+fn maxBufferLength() -> int:
+  2147483647
+
+// A test an entry point makes of an argument before its body runs: the
+// length of buffer parameter `param` ("length"), or the declared range of
+// integer parameter `param` or of its field at `path`, outermost first
+// ("below" or "above" `bound`, or "always" for an empty range).
+struct Guard:
+  param: int
+  path: List<str>
+  test: str
+  bound: int
+  signed: bool
+
+  fn kind(self) -> int:
+    if self.test == "length": bufferTooLong() else: scalarOutOfRange()
+
+// What lowering needs of a `gpu` function: whether it takes the fault
+// word's address, and its entry tests, in parameter order. The thread
+// index has its type's full range and needs none.
+struct Kernel:
+  faulting: bool
+  guards: List<Guard>
+
+fn kernelOf(mut env: Env, sig: Sig) -> Kernel:
+  let faulting = false
+  for p in sig.params:
+    if env.info(p.ty).kind == "List": now faulting = true
+  mut guards: List<Guard> = []
+  let i = 0
+  for p in sig.params:
+    if i > 0:
+      k = env.info(p.ty).kind
+      if k == "List":
+        now guards.push(
+          Guard(param: i, path: [], test: "length", bound: maxBufferLength(), signed: false)
+        )
+      elif k == "int":
+        rangeGuards(env, i, [], p, mut guards)
+      elif k == "adt":
+        fieldGuards(mut env, i, [], p.ty, mut guards)
+    now i = i.add(1, saturate)
+  Kernel(faulting: faulting, guards: guards)
+
+fn fieldGuards(mut env: Env, param: int, path: List<str>, ty: int, mut out: List<Guard>):
+  fields = now env.fields(ty)
+  for field in fields:
+    mut at = path
+    now at.push(field.name)
+    k = env.info(field.declared.ty).kind
+    if k == "int":
+      rangeGuards(env, param, at, field.declared, mut out)
+    elif k == "adt":
+      fieldGuards(mut env, param, at, field.declared.ty, mut out)
+
+// A declared range is one interval, so its ends are exact; an end at the
+// type's own limit needs no test.
+fn rangeGuards(env: Env, param: int, path: List<str>, declared: Declared, mut out: List<Guard>):
+  full = env.full(declared.ty)
+  if declared.range.same(full): return
+  signed = env.info(declared.ty).signed
+  lo = declared.range.min()
+  hi = declared.range.max()
+  if lo is Bound and hi is Bound:
+    if not sameBound(lo, full.min()):
+      now out.push(
+        Guard(param: param, path: path, test: "below", bound: boundBits(lo), signed: signed)
+      )
+    if not sameBound(hi, full.max()):
+      now out.push(
+        Guard(param: param, path: path, test: "above", bound: boundBits(hi), signed: signed)
+      )
+    return
+  now out.push(Guard(param: param, path: path, test: "always", bound: 0, signed: signed))
+
+fn sameBound(b: Bound, other: Bound | null) -> bool:
+  if other is Bound: return b.same(other)
+  false
+
+// A kernel integer's bound as its 64 bits.
+fn boundBits(b: Bound) -> int:
+  b.wrappingU128().to(int, wrap)
+
+// Whether the function being lowered is a `gpu` function.
+fn inKernel(l: Lowering, facts: TypeFacts) -> bool:
+  facts.kernels.has(l.func)
+
+// The value that holds the fault word's address in the `gpu` function
+// being lowered, after its parameters and a result's address; or -1.
+fn faultWord(l: Lowering, facts: TypeFacts) -> int:
+  kernel = facts.kernels.get(l.func) ?: return -1
+  if not kernel.faulting: return -1
+  count = (l.params.get(l.func) ?: []).length()
+  if l.sret >= 0: count.add(1, saturate) else: count
+
+// Whether a call of function `callee` takes the fault word's address.
+fn takesFault(facts: TypeFacts, callee: int) -> bool:
+  kernel = facts.kernels.get(callee) ?: return false
+  kernel.faulting
+
+// A call of entry point `callee` from ordinary code: the arguments, then
+// each entry test, which sets its kind's bit of a fault word in the frame;
+// the body only when no bit is set; then `null` or the `GpuFault`.
+fn entryCall(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  callee: int
+  args: List<int>
+  kernel: Kernel
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  ty = facts.types.get(id) ?: tyNever()
+  operands = lowerArguments(mut l, f, args, l.takes.get(callee) ?: [])!
+  types = l.params.get(callee) ?: []
+  mut passed: List<codegen.Operand> = []
+  let i = 0
+  for operand in operands:
+    let converted = operand
+    if to := types.get(i):
+      from = typeOfNode(facts, l.nodes, args.get(i) ?: -1) ?: to
+      now converted = coerce(mut l, facts, operand, from, to)!
+    now passed.push(converted)
+    now i = i.add(1, saturate)
+  word = now l.value()
+  area(mut l, word, 8)
+  bits = now l.value()
+  now l.add(codegen.Copy(dst: bits, src: lit(0)))
+  for guard in kernel.guards:
+    failed = guardFails(mut l, facts, guard, passed, types)!
+    now l.add(codegen.Select(dst: failed, cond: failed, a: lit(faultBit(guard.kind())), b: lit(0)))
+    now l.add(codegen.Arith(dst: bits, op: "|", a: bits, b: failed))
+    now l.release(bits.add(1, saturate))
+  now l.add(codegen.Store(addr: word, offset: 0, value: bits, width: 4))
+  skip = now l.fresh()
+  now l.add(codegen.Branch(cond: bits, label: skip, when: true))
+  if kernel.faulting: now passed.push(word)
+  ran = now l.value()
+  now l.add(codegen.Call(dst: ran, callee: callee, args: passed))
+  now l.add(codegen.Place(label: skip))
+  now l.release(word.add(1, saturate))
+  fault = now l.value()
+  now l.add(codegen.Load(dst: fault, addr: word, offset: 0, width: 4, signed: false))
+  result = faultResult(mut l, facts, fault, ty)!
+  settle(mut l, mark, result)
+
+// A temporary that is 1 when `guard` fails for the arguments `passed`, of
+// the parameter types `types`.
+fn guardFails(
+  mut l: Lowering
+  facts: TypeFacts
+  guard: Guard
+  passed: List<codegen.Operand>
+  types: List<int>
+) -> int | codegen.CodegenError:
+  let value = passed.get(guard.param) ?: return codegen.missing("an entry point's argument")
+  if guard.test == "length":
+    length = now l.value()
+    now l.add(codegen.Load(dst: length, addr: value, offset: 8, width: 8, signed: false))
+    now l.add(codegen.Compare(dst: length, op: ">u", a: length, b: lit(guard.bound)))
+    return length
+  let ty = types.get(guard.param) ?: tyNever()
+  for name in guard.path:
+    shape = facts.shapes.get(ty) ?: return codegen.missing("the layout of an entry point's struct")
+    let at = 0
+    while at < shape.names.length() and (shape.names.get(at) ?: "") != name:
+      now at = at.add(1, saturate)
+    field = shape.types.get(at) ?: return codegen.missing(f'the field `${name}`')
+    now value = loadFrom(mut l, facts, value, shape.offsets.get(at) ?: 0, field)
+    now ty = field
+  failed = now l.value()
+  if guard.test == "always":
+    now l.add(codegen.Copy(dst: failed, src: lit(1)))
+    return failed
+  op = if guard.test == "below": "<" else: ">"
+  now l.add(
+    codegen.Compare(
+      dst: failed
+      op: if guard.signed: op else: op + "u"
+      a: value
+      b: lit(guard.bound)
+    )
+  )
+  failed
+
+// The fault word `word` as a value of `ty`, `null | GpuFault`: null when
+// it is 0, else a `GpuFault` whose kind is the lowest kind whose bit is
+// set.
+fn faultResult(
+  mut l: Lowering
+  facts: TypeFacts
+  word: codegen.Operand
+  ty: int
+) -> codegen.Operand | codegen.CodegenError:
+  fault_ty = memberTypeNamed(facts, ty, "GpuFault") ?: return codegen.missing("`GpuFault`")
+  shape = facts.shapes.get(fault_ty) ?: return codegen.missing("the layout of `GpuFault`")
+  kind_ty = shape.types.get(0) ?: return codegen.missing("`GpuFault`'s kind")
+  out = now l.value()
+  clean = now l.fresh()
+  end = now l.fresh()
+  now l.add(codegen.Branch(cond: word, label: clean, when: false))
+  tag = now l.value()
+  low = computed(mut l, "&", word, lit(faultBit(scalarOutOfRange())))
+  now l.add(
+    codegen.Select(
+      dst: tag
+      cond: low
+      a: lit(memberNamed(facts, kind_ty, "ScalarOutOfRange"))
+      b: lit(memberNamed(facts, kind_ty, "BufferTooLong"))
+    )
+  )
+  now l.add(codegen.Arith(dst: low, op: "&", a: word, b: lit(faultBit(writePastEnd()))))
+  now l.add(
+    codegen.Select(dst: tag, cond: low, a: lit(memberNamed(facts, kind_ty, "WritePastEnd")), b: tag)
+  )
+  kind = areaFor(mut l, facts, kind_ty)
+  now l.add(codegen.Store(addr: kind, offset: 0, value: tag, width: tagStoreWidth()))
+  value = areaFor(mut l, facts, fault_ty)
+  storeInto(mut l, facts, value, shape.offsets.get(0) ?: 0, kind_ty, kind, kind_ty)!
+  now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, value, fault_ty, ty)!))
+  now l.release(out.add(1, saturate))
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: clean))
+  now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, nothing(), tyNull(), ty)!))
+  now l.add(codegen.Place(label: end))
+  out
+
+// The type of `union`'s member named `name`, or null.
+fn memberTypeNamed(facts: TypeFacts, union: int, name: str) -> int | null:
+  for part in facts.env.parts(union):
+    if facts.env.text(part.ty) == name: return part.ty
+  null
+
+// `now b.set(i, v)` in a `gpu` function: when `i` is below the length, a
+// buffer of the binding's own, then the old element's references released
+// and `v` in its place, as `listAssign` does; otherwise no store, and
+// `WritePastEnd`'s bit in the call's fault word. `i` may have any integer
+// type: a negative one is past every length.
+fn gpuSet(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  fault = faultWord(l, facts)
+  if fault < 0: return codegen.missing("the fault word of a `gpu` function")
+  receiver_id = node.kids.get(0) ?: -1
+  declared = facts.types.get(receiver_id) ?: tyNever()
+  element = listElementOf(facts, declared)
+  value_id = node.kids.get(2) ?: -1
+  operands = lowerOperands(mut l, f, [node.kids.get(1) ?: -1, value_id])!
+  index = operands.get(0) ?: nothing()
+  list = l.slotOf(receiver_id)
+  past = now l.fresh()
+  end = now l.fresh()
+  length = now l.value()
+  now l.add(codegen.Load(dst: length, addr: list, offset: 8, width: 8, signed: false))
+  now l.add(codegen.Compare(dst: length, op: "<u", a: index, b: length))
+  now l.add(codegen.Branch(cond: length, label: past, when: false))
+  ownBuffer(mut l, facts, list, declared)
+  buffer = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: list, offset: 0, width: 8, signed: false))
+  at = elementAt(mut l, buffer, index, sizeOf(facts, element))
+  countRefs(mut l, facts, at, element, -1)
+  value_ty = facts.types.get(value_id) ?: element
+  storeInto(mut l, facts, at, 0, element, operands.get(1) ?: nothing(), value_ty)!
+  keepUnless(mut l, facts, isFresh(l, value_id), at, 0, element)
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: past))
+  word = now l.value()
+  now l.add(codegen.Load(dst: word, addr: fault, offset: 0, width: 4, signed: false))
+  now l.add(codegen.Arith(dst: word, op: "|", a: word, b: lit(faultBit(writePastEnd()))))
+  now l.add(codegen.Store(addr: fault, offset: 0, value: word, width: 4))
+  now l.add(codegen.Place(label: end))
+  now l.release(mark)
+  nothing()
+
+// `float32` `x` with a subnormal flushed to zero, keeping its sign, by its
+// exponent bits.
+fn flushed(mut l: Lowering, x: codegen.Operand) -> int:
+  exponent = computed(mut l, "&", x, lit(2139095040))
+  now l.add(codegen.Compare(dst: exponent, op: "==", a: exponent, b: lit(0)))
+  v = computed(mut l, "&", x, lit(2147483648))
+  now l.add(codegen.Select(dst: v, cond: exponent, a: v, b: x))
+  v
+
+// `float64` `x`, an operation's exact or correctly rounded result, as a
+// `float32`: zero with its sign when its magnitude is below 2^-126, as the
+// GPU flushes before it rounds; otherwise rounded.
+fn flushedRound(mut l: Lowering, x: codegen.Operand) -> int:
+  tiny = computed(mut l, "&", x, lit(9223372036854775807))
+  now l.add(codegen.Compare(dst: tiny, op: "<u", a: tiny, b: lit(4039728865751334912)))
+  v = computed(mut l, "&", x, lit(-9223372036854775808))
+  now l.add(codegen.Select(dst: v, cond: tiny, a: v, b: x))
+  now l.add(codegen.FloatConvert(dst: v, op: "f64>f32", a: v))
+  v
+
+// A kernel's `float32` `a op b`: each operand flushed; a compare of them,
+// or the operation in `float64`, flushed and rounded.
+fn flushedBinary(mut l: Lowering, op: str, a: codegen.Operand, b: codegen.Operand) -> int:
+  fa = flushed(mut l, a)
+  fb = flushed(mut l, b)
+  v = now l.value()
+  if isComparison(op):
+    now l.add(codegen.FloatCompare(dst: v, op: op, a: fa, b: fb, width: 4))
+    return v
+  now l.add(codegen.FloatConvert(dst: fa, op: "f32>f64", a: fa))
+  now l.add(codegen.FloatConvert(dst: fb, op: "f32>f64", a: fb))
+  now l.add(codegen.FloatArith(dst: v, op: op, a: fa, b: fb, width: 8))
+  flushedRound(mut l, v)

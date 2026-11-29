@@ -1,0 +1,285 @@
+// Loop-invariant tests on the typed path: a `bool` expression in a `while`
+// loop whose value cannot change while the loop runs is worked out on the
+// loop's first pass that reaches it, and each later pass reads it from a
+// value of its own (a cache), as LLVM hoists such a test out of Rust's
+// loops. bench/efficiency/small_eq.lsc's `x == y` in a loop over two
+// parameters took 3 to 8 ns a pass, where Rust's loop takes 0.4: 5 to 13
+// times Rust (docs/runtime-speed.md, Nov 12).
+//
+// An expression is invariant (`invariantNode`) when it is made only of
+// literals; bindings that no code can change while the loop runs: a
+// parameter not taken `mut`, or a plain statement `decl` (not `let`, not
+// `mut`) of the function's frame outside the loop (lower_moves.lsc,
+// `plainDeclOf`), of a type that holds no `mut` field (`holdsMutField`);
+// and operations that read only their operands, cannot fail and change
+// nothing: comparisons that run none of the program's own code
+// (`pureCompare`: no struct's own `equals`, no map), `and`, `or`, `not`,
+// field reads, `?:`, and the
+// built-in `length()` of a list, a string, `Bytes` or a map and `get(i)`
+// of a list. Such an expression gives the same value on every pass. A
+// cache is kept only for the largest such `bool` expressions, a test that
+// holds something that costs more than the cache's own test: a `==` or an
+// order of strings or of structural values (`costlyNode`). A `length()` or
+// a `get(i)` is a load or two, no dearer than the cache's test.
+//
+// The cache starts each run of the loop as `unknownTest()`, before the
+// loop's head. The expression runs where the program reaches it, as
+// before, only the first time: nothing runs that the program would not
+// run, so a loop that never reaches it pays nothing (lazy, not hoisted to
+// the loop's entry).
+
+import codegen
+
+// A cache's value before the loop's first pass that reaches its test: no
+// `bool` is 2.
+fn unknownTest() -> int:
+  2
+
+// Whether node `id` of `while` loop `loop` reads a binding that may change
+// while the loop runs, or does anything but read: false where its value is
+// the same on every pass (the head of this file).
+fn invariantNode(l: Lowering, facts: TypeFacts, loop: int, id: int) -> bool:
+  if l.checked.constants.has(id): return true
+  if l.given.has(id): return false
+  node = l.nodes.get(id) ?: return false
+  k = node.kind
+  if k == "bool" or k == "int" or k == "string" or k == "float": return true
+  if k == "name": return invariantBinding(l, facts, loop, id, node)
+  if k == "not": return node.kids.length() == 1 and invariantKids(l, facts, loop, node)
+  if k == "binary":
+    if node.kids.length() != 2: return false
+    if not ["==", "!=", "<", "<=", ">", ">=", "and", "or"].contains(node.text): return false
+    if node.text != "and" and node.text != "or":
+      for kid in node.kids:
+        if not pureCompare(facts, node.text, facts.types.get(kid) ?: -1, []): return false
+    return invariantKids(l, facts, loop, node)
+  if k == "field" or k == "coalesce": return invariantKids(l, facts, loop, node)
+  if k == "method":
+    if l.checked.callees.has(id): return false
+    receiver = facts.types.get(node.kids.get(0) ?: -1) ?: return false
+    rk = kindOf(facts, receiver)
+    if node.text == "length" and node.kids.length() == 1:
+      reads = rk == "List" or rk == "String" or rk == "Bytes" or isMapKind(rk)
+      return reads and invariantKids(l, facts, loop, node)
+    if node.text == "get" and node.kids.length() == 2 and rk == "List":
+      return invariantKids(l, facts, loop, node)
+  false
+
+// Whether comparison `op` on values of `ty` runs none of the program's
+// own code, so that its value on one pass is its value on each: no
+// struct's own `equals` anywhere in it (lower_equality.lsc, `eqValue`,
+// which calls it, and it may print), and no map or set, whose keys may
+// hash and compare by their own `hash` and `equals` (lower_maps.lsc), and
+// no error family. An order is of numbers, `bool`s, strings or `Bytes`
+// only.
+// `seen` holds the structs on the current path, so a recursive type ends.
+fn pureCompare(facts: TypeFacts, op: str, ty: int, seen: List<int>) -> bool:
+  if ty < 0: return false
+  k = kindOf(facts, ty)
+  if k == "int" or k == "bool" or k == "float" or k == "String" or k == "Bytes": return true
+  if op != "==" and op != "!=": return false
+  if k == "null" or k == "unit" or k == "never" or k == "End": return true
+  if k == "tuple" or k == "union":
+    for part in facts.env.parts(ty):
+      if not pureCompare(facts, op, part.ty, seen): return false
+    return true
+  if k == "List": return pureCompare(facts, op, listElementOf(facts, ty), seen)
+  if k != "adt" or facts.equals.has(ty): return false
+  if seen.contains(ty): return true
+  shape = facts.shapes.get(ty) ?: return false
+  mut inner = seen
+  now inner.push(ty)
+  for part in shape.types:
+    if not pureCompare(facts, op, part, inner): return false
+  true
+
+// Whether each of `node`'s kids is invariant in `loop` (`invariantNode`).
+fn invariantKids(l: Lowering, facts: TypeFacts, loop: int, node: Node) -> bool:
+  for kid in node.kids:
+    if not invariantNode(l, facts, loop, kid): return false
+  true
+
+// Whether the binding that name node `id` reads cannot change while loop
+// `loop` runs: a parameter not taken `mut`, or a plain `decl` of the
+// function's frame outside the loop, read as its own type, of a type with
+// no `mut` field.
+fn invariantBinding(l: Lowering, facts: TypeFacts, loop: int, id: int, node: Node) -> bool:
+  if not l.checked.slots.has(id): return false
+  declared = facts.declared.get(id) ?: return false
+  if (facts.types.get(id) ?: -1) != declared: return false
+  if holdsMutField(facts, declared, []): return false
+  slot = l.slotOf(id)
+  takes = l.takes.get(l.func) ?: return false
+  if slot < takes.length(): return not (takes.get(slot) ?: true)
+  plainDeclOutside(l, slot, node.text, loop)
+
+// Whether binding `slot`, named `name`, is a plain statement `decl` of the
+// function's own frame (lower_moves.lsc, `plainDeclOf`) that is not inside
+// node `loop`, so that one value fills it for the whole of each run of the
+// loop.
+fn plainDeclOutside(l: Lowering, slot: int, name: str, loop: int) -> bool:
+  mut stack = [l.body]
+  while stack.length() > 0:
+    at = now stack.pop() ?: break
+    if at == loop: continue
+    node = l.nodes.get(at) ?: continue
+    if node.kind == "closure": continue
+    if node.kind == "decl" and l.checked.slots.has(at) and l.slotOf(at) == slot:
+      parent = l.nodes.get(l.parents.get(at) ?: -1) ?: return false
+      return node.value == 0 and node.text == name and parent.kind == "block"
+    for kid in node.kids:
+      now stack.push(kid)
+  false
+
+// Whether node `id`, invariant, costs more than a cache's test: a `==`,
+// `!=` or order of strings, `Bytes` or structural values (lower_equality.lsc,
+// `structural`), on either side, anywhere in it.
+fn costlyNode(l: Lowering, facts: TypeFacts, id: int) -> bool:
+  if l.checked.constants.has(id): return false
+  node = l.nodes.get(id) ?: return false
+  if node.kind == "binary" and node.text != "and" and node.text != "or":
+    // Either side's type: `id == after`, a String and a `String | null`,
+    // compares as the right one's (lower_typed.lsc).
+    for side in node.kids:
+      operand = facts.types.get(side) ?: tyNever()
+      k = kindOf(facts, operand)
+      if k == "String" or k == "Bytes" or structural(facts, "==", operand): return true
+  for kid in node.kids:
+    if costlyNode(l, facts, kid): return true
+  false
+
+// The tests of `while` loop `loop` that get a cache: the largest invariant
+// `bool` expressions in its head and body that are costly (`costlyNode`),
+// outside closures, tasks and the bodies that run apart from the loop's
+// frame, and that no loop around this one caches already.
+fn invariantTests(l: Lowering, facts: TypeFacts, loop: int) -> List<int>:
+  mut found: List<int> = []
+  node = l.nodes.get(loop) ?: return found
+  mut stack: List<int> = []
+  for kid in node.kids:
+    now stack.push(kid)
+  while stack.length() > 0:
+    at = now stack.pop() ?: break
+    if l.invariants.has(at): continue
+    inner = l.nodes.get(at) ?: continue
+    k = inner.kind
+    if ["closure", "task", "then", "inlined", "inlined-block", "service"].contains(k): continue
+    typed = facts.types.get(at) ?: -1
+    if typed >= 0 and kindOf(facts, typed) == "bool" and invariantNode(l, facts, loop, at):
+      if costlyNode(l, facts, at): now found.push(at)
+      continue
+    for kid in inner.kids:
+      now stack.push(kid)
+  found
+
+// Before `while` loop `loop`'s head: a cache for each of its invariant
+// tests (`invariantTests`), set to `unknownTest()`, which `cachedTest`
+// reads. A generator's sequence function and a block call's region keep
+// every test as it is. The ids of the tests given a cache, which
+// `endInvariants` takes back as the loop ends.
+fn beginInvariants(mut l: Lowering, f: Frame, loop: int) -> List<int>:
+  facts = f.facts ?: return []
+  if l.gen is GenState or l.region != noRegion() or l.body < 0: return []
+  // A program function's own body: a closure's or a task's has frames of
+  // its own (lower_moves.lsc, `borrowsBinding`).
+  if (l.bodies.get(l.func) ?: -1) != l.body:
+    return []
+  tests = invariantTests(l, facts, loop)
+  mut caches = l.invariants
+  now l.invariants = Map<int, int>()
+  for test in tests:
+    cache = now l.value()
+    now l.add(codegen.Copy(dst: cache, src: lit(unknownTest())))
+    now caches[test] = cache
+  now l.invariants = caches
+  // The `Bytes` the loop reads by index: the data address of each, whose
+  // offset is then one load and an add before the loop, not on each read.
+  mut found = tests
+  mut bases = l.bases
+  now l.bases = Map<int, int>()
+  // One address for each binding, whatever the number of reads of it.
+  mut bound = Map<int, int>()
+  for receiver in invariantBases(l, facts, loop):
+    slot = l.slotOf(receiver)
+    base = if known := bound.get(slot): known else: textDataLessHeader(mut l, slot)
+    now bound[slot] = base
+    now bases[receiver] = base
+    now found.push(receiver)
+  now l.bases = bases
+  found
+
+// The name nodes of the receivers of `b[i]`, `b.get(i)` (and so of
+// `b.get(i) ?: x`) and `b.u32Le(i)` and the other fixed-width reads in `while` loop `loop` that read an invariant `Bytes`
+// binding (`invariantNode`) that no loop around this one reads already, as
+// `invariantTests` finds the tests: not in closures, tasks and the bodies
+// that run apart from the loop's frame.
+fn invariantBases(l: Lowering, facts: TypeFacts, loop: int) -> List<int>:
+  mut found: List<int> = []
+  node = l.nodes.get(loop) ?: return found
+  mut stack: List<int> = []
+  for kid in node.kids:
+    now stack.push(kid)
+  while stack.length() > 0:
+    at = now stack.pop() ?: break
+    inner = l.nodes.get(at) ?: continue
+    k = inner.kind
+    if ["closure", "task", "then", "inlined", "inlined-block", "service"].contains(k): continue
+    // `b[i]`, `b.get(i)`, and the fixed-width reads `b.u32Le(i)` and the
+    // like (lower_bytes.lsc, `bytesReadNumber`).
+    codec = inner.text.endsWith("Le") or inner.text.endsWith("Be")
+    // A `?.` call (`optional-method-call`) reads a receiver that may be
+    // null, whose type is no `Bytes`, so it finds none below.
+    called = k == "method" or k == "optional-method-call"
+    reads = k == "index" or (called and (inner.text == "get" or codec) and inner.kids.length() == 2)
+    if reads and not l.checked.callees.has(at):
+      receiver = inner.kids.get(0) ?: -1
+      named = l.nodes.get(receiver) ?: noNode()
+      if named.kind == "name" and not l.bases.has(receiver) and not found.contains(receiver):
+        if kindOf(facts, facts.types.get(receiver) ?: tyNever()) == "Bytes":
+          if invariantNode(l, facts, loop, receiver): now found.push(receiver)
+    for kid in inner.kids:
+      now stack.push(kid)
+  found
+
+// At the loop's end: its tests' caches and the data addresses of its
+// `Bytes` are gone.
+fn endInvariants(mut l: Lowering, tests: List<int>):
+  if tests.length() == 0: return
+  mut caches = l.invariants
+  now l.invariants = Map<int, int>()
+  mut bases = l.bases
+  now l.bases = Map<int, int>()
+  for test in tests:
+    now caches.remove(test)
+    now bases.remove(test)
+  now l.invariants = caches
+  now l.bases = bases
+
+// Test node `id`, whose cache is `cache`: on the first pass that reaches
+// it, its value, which the cache keeps; then the cache's.
+fn cachedTest(
+  mut l: Lowering
+  f: Frame
+  id: int
+  cache: int
+) -> codegen.Operand | codegen.CodegenError:
+  v = now l.value()
+  known = now l.fresh()
+  mark = l.values
+  ready = compared(mut l, "!=", cache, lit(unknownTest()))
+  now l.add(codegen.Branch(cond: ready, label: known, when: true))
+  now l.release(mark)
+  mut caches = l.invariants
+  now l.invariants = Map<int, int>()
+  now caches.remove(id)
+  now l.invariants = caches
+  value = lowerNodeAs(mut l, f, id, l.nodes.get(id) ?: noNode())!
+  mut back = l.invariants
+  now l.invariants = Map<int, int>()
+  now back[id] = cache
+  now l.invariants = back
+  now l.add(codegen.Copy(dst: cache, src: value))
+  now l.release(mark)
+  now l.add(codegen.Place(label: known))
+  now l.add(codegen.Copy(dst: v, src: cache))
+  v

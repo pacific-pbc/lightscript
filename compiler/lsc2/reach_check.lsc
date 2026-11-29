@@ -1,0 +1,1052 @@
+// `--reached-only`'s check:
+// a test build checks every declaration and signature, and every body of
+// the program's own sources, as a full check does, but only the bodies of
+// imported library functions the build reaches. `lsc test` and `lsc run
+// --dev` pass `--reached-only` to their build child (reach.lsc), so a
+// test that imports a module of 221k lines checks the few library
+// bodies it calls, not all of them.
+//
+// The program's own sources are every file of the root module (module 0
+// of the link, which for a folder's test build is the folder's files with
+// its test files) and every file named on the command line; their bodies
+// are always checked, reached or not (a broken helper no test calls yet
+// is still reported). Only a
+// function of an imported module, in `Program.functions`, may be skipped
+// (`reachedCandidates`, below). A service's methods,
+// the codecs and every node no module holds are always checked.
+//
+// The set to check, R, can't come from the reach walk (reach.lsc) before the
+// check, since that walk reads the checker's output. So, in place of the
+// body loop of `checkLinkedRun` (typer.lsc):
+//
+// 1. Discovery, thrown away: a typer, an `Env` and held capabilities made
+//    from the loop's start, as `checkJob` makes them, check the walk's
+//    roots and every own function, then each function the walk finds from
+//    what they resolved, as a worklist. A body that stops early adds what
+//    it resolved, and, where it read closures, the functions that hold
+//    them; it is checked again once the list is empty, up to twice. Its
+//    only output is R.
+// 2. The real check, from a fresh start: the own functions, the functions
+//    no caller named, and R, in `CheckStart.ordered`, the order the full
+//    check uses. A skipped function's writes are missing, so the
+//    program-wide flags take the conservative value (`started_task` before
+//    the loop, `looks_inside` after the end: what a program that sets them
+//    gets), and a closure a skipped function would widen keeps the reached
+//    callers' ranges.
+// 3. The reach walk over the real check's output: if it reaches a candidate
+//    outside R, R takes it and step 2 runs again: three real checks in
+//    all at most (`reachedPassesMax`), then the full check.
+//
+// The passes after the loop (`checkEnd`) and the build after the check
+// see the program without the skipped functions (their nodes stay), as
+// the cut leaves it. Any error of the real check, or of its end, sends
+// the build to the full check, whose result it reports: so a test build
+// reports what it reported before whenever its check fails. After the
+// check, a build that reaches a body the check skipped fails with the
+// cut's refusal (reach.lsc, `reachedLiveChecked`), which names the
+// function, its caller and `LSC_REACHED_ONLY=off`, where the full check
+// would pass. A body error in a library function no test
+// reaches is reported by `lsc check` and `lsc build`, no longer by `lsc
+// test` (the upgrade guide's entry). `LSC_REACHED_ONLY=off` checks every
+// body, and `=verify` checks both ways and compares (`reachedCompare`).
+
+// What `reachedCheck` gives: the checked program, or "" in `full` where it
+// stood aside for the full check, with why; the function nodes whose
+// bodies it skipped; and what it did, for the build log.
+struct ReachedCheck:
+  typed: Typed | null
+  full: str
+  skipped: List<int>
+  candidates: int
+  checked: int
+  discovered: int
+  passes: int
+  // The nanoseconds of its start, discovery, real passes and end, for
+  // `--timings` (build.lsc).
+  times: List<int> = []
+  // Which step 1 found the set: "walk" (`reachedWalk`), "discovery"
+  // (`reachedDiscover`), or "none" where neither ran: a check of every
+  // body, or one that stood aside before step 1.
+  step: str = "none"
+  // The program its check checked: the linked program with `link`'s and
+  // `expandSpreads`' copies (typer.lsc, `checkStartAs`), whose node ids
+  // are the same in every check of one linked program, for
+  // `reachedCompare`; null where it never started.
+  checked_program: Program | null = null
+  // Under `LSC_REACHED_CHECK=auto` (`reachedAutoShare`): the walk reached
+  // at least the share where the cached full check costs no more than the
+  // reached check's pass, so the build takes the cached full check
+  // (build.lsc, `buildCheck`), and this check stopped after step 1.
+  auto_full: bool = false
+
+fn reachedFull(why: str, candidates: int) -> ReachedCheck:
+  ReachedCheck(
+    typed: null
+    full: why
+    skipped: []
+    candidates: candidates
+    checked: candidates
+    discovered: 0
+    passes: 0
+  )
+
+// The real pass's state once its loop has run, or its first error.
+struct ReachedPass:
+  typer: Typer
+  env: Env
+  held: List<HeldCaps>
+  failed: Diagnostic | null
+
+// The share of library bodies, reached by the walk, at or above which
+// `LSC_REACHED_CHECK=auto` takes the cached full check: where the reached
+// check's uncached pass costs about as much as the cached full check.
+// Set from a measured crossover table (a PR host, Nov 26).
+fn reachedAutoShare() -> float64:
+  0.4
+
+// Real passes at most before the full check: each extra pass is a check of R again, so past three
+// the full check is as cheap. Hitting it costs time, never a result.
+fn reachedPassesMax() -> int:
+  3
+
+// `linked` checked as `checkLinkedFor` checks a program build, with the
+// bodies of the functions of `candidates` that the build does not reach
+// skipped (the file's head). With `every`, nothing is skipped: the full
+// check in the same steps, timed the same way, which `=verify` compares
+// with (`reachedCompare`).
+fn reachedCheck[clock, env, task](
+  linked: Program
+  overrides: OverrideList
+  candidates: Map<int, bool>
+  every: bool
+  walk: bool = true
+  auto: float64 = 0.0
+) -> ReachedCheck:
+  if (candidates.length() == 0 and not every) or linked.runtime_unit or linked.fix:
+    return reachedFull("nothing to skip", candidates.length())
+  began = clock.monoNs()
+  started <= checkStartAs(
+    linked
+    overrides
+    false
+    false
+    true
+    null
+    startsFor(startTasksMode(), checkCacheMode())
+  )
+  if started is Diagnostic: return reachedFull("the start failed", candidates.length())
+  start = started
+  started_at = clock.monoNs()
+  fns = reachedFns(start)
+  index = reachIndexOf(fns)
+  // Step 1 by the walk unless `LSC_REACHED_WALK=off` (`walk`), which
+  // brings discovery back (Amendment 5's kill switch).
+  kept = if every:
+    candidates
+  elif walk:
+    reachedWalk(start, candidates, fns, index)
+  else:
+    reachedDiscover(start, candidates, fns, index)
+  discovered_at = clock.monoNs()
+  // `LSC_REACHED_CHECK=auto`: where the walk reaches at least `auto` of
+  // the library bodies, the cached full check is the cheaper check
+  // (`reachedAutoShare`), so this one stops here.
+  if auto > 0.0 and not every:
+    let reached = 0
+    for f, _ in kept:
+      if candidates.has(f): now reached = reached.add(1, saturate)
+    share = reached.to(float64, nearest) / candidates.length().to(float64, nearest)
+    if share >= auto:
+      return ReachedCheck(
+        ...reachedFull("auto: the cached full check", candidates.length())
+        checked: reached
+        step: reachedStep(walk, every)
+        auto_full: true
+        times: [started_at.sub(began, saturate), discovered_at.sub(started_at, saturate)]
+      )
+  from <= reachedCheckFrom(start, candidates, kept, reachedPassesMax())
+  if from.times.length() < 2:
+    return ReachedCheck(...from, step: reachedStep(walk, every), checked_program: start.program)
+  ReachedCheck(
+    ...from
+    step: reachedStep(walk, every)
+    checked_program: start.program
+    times: [
+      started_at.sub(began, saturate)
+      discovered_at.sub(started_at, saturate),
+      from.times.get(0) ?: 0,
+      from.times.get(1) ?: 0
+    ]
+  )
+
+// Steps 2 and 3 (the file's head) from `kept`, the candidates discovery
+// found: the real check, then the reach walk of its output, R growing by what
+// the walk reaches outside it and the check running again, `max` real
+// checks at most; then the full check (`full` says why). Its `times` are
+// the real checks' and the end's nanoseconds.
+fn reachedCheckFrom[clock, task](
+  start: CheckStart
+  candidates: Map<int, bool>
+  given: Map<int, bool>
+  max: int
+) -> ReachedCheck:
+  fns = reachedFns(start)
+  index = reachIndexOf(fns)
+  mut kept = given
+  began = clock.monoNs()
+  let passes = 0
+  while passes < max:
+    now passes = passes.add(1, saturate)
+    real = reachedRealPass(start, candidates, kept)
+    if real.failed is Diagnostic:
+      return ReachedCheck(
+        ...reachedFull("the reached check failed", candidates.length())
+        passes: passes
+      )
+    // Step 3: the reach walk of what the pass checked, from its roots.
+    facts = ReachFacts(
+      env: real.env
+      sigs: real.typer.sigs
+      types: real.typer.types
+      calls: real.typer.all_calls
+      methods: real.typer.resolved_methods
+      by_type: real.typer.methods
+    )
+    seeds = reachSeeds(start.program, start.linked, facts, index, fns)
+    reached = reachClosed(start.program, facts, index, seeds)
+    let grew = false
+    for f, _ in reached:
+      if candidates.has(f) and not kept.has(f):
+        now kept[f] = true
+        now grew = true
+    if grew: continue
+    mut skipped: List<int> = []
+    mut functions: List<int> = []
+    for fid in start.program.functions:
+      if candidates.has(fid) and not kept.has(fid):
+        now skipped.push(fid)
+      else:
+        now functions.push(fid)
+    let checked = 0
+    for f, _ in kept:
+      if candidates.has(f): now checked = checked.add(1, saturate)
+    passed_at = clock.monoNs()
+    ended <= reachedEnd(start, real, functions, skipped.length() > 0)
+    ended_at = clock.monoNs()
+    if ended is Diagnostic:
+      return ReachedCheck(
+        ...reachedFull("the reached check's end failed", candidates.length())
+        passes: passes
+      )
+    return ReachedCheck(
+      typed: ended
+      full: ""
+      skipped: skipped
+      candidates: candidates.length()
+      checked: checked
+      discovered: given.length()
+      passes: passes
+      times: [passed_at.sub(began, saturate), ended_at.sub(passed_at, saturate)]
+    )
+  ReachedCheck(
+    ...reachedFull(f'its walk did not close in ${max} real checks', candidates.length())
+    passes: passes
+  )
+
+// The functions the walk can reach, by their checked names: those of
+// `Program.functions`, as the build's cut indexes them (`whole.funcs`,
+// build.lsc's `nativeSpread`), so the two walks agree. A service's
+// methods are made after the cut (`withServices`), and are not among
+// them: a call of one is not exact there, so it reaches every method of
+// its name, here too.
+fn reachedFns(start: CheckStart) -> List<ReachFn>:
+  mut out: List<ReachFn> = []
+  for fid in start.program.functions:
+    now out.push(ReachFn(name: start.env.nodeAt(fid).text, node: fid))
+  out
+
+// Step 1, as a walk: the
+// candidates the build reaches, found with no checker. From discovery's
+// roots (each own function, each function no caller names, the walk's seeds),
+// through every node under each function it reaches, parameter defaults
+// included:
+// - a call or a struct literal by its name, and by `name.new` (a
+//   struct's constructor);
+// - a method by every function of its method name (`T.m` for each `T`),
+//   more than the checker would find, never less;
+// - a name node that names a function (a function passed as a value);
+// - `x as I`: the boxed type's methods where `x` is a struct literal or a
+//   call to a named type's constructor, else every function of the name
+//   of each of I's declared methods (`fn I.m`).
+// A body it misses costs a second real check (`reachedCheckFrom`'s growth
+// loop), never a result. The probe of it (Amendment 5) found no miss on
+// 1,233 test programs, at about 4% of discovery's time.
+fn reachedWalk(
+  start: CheckStart
+  candidates: Map<int, bool>
+  fns: List<ReachFn>
+  index: ReachIndex
+) -> Map<int, bool>:
+  mut pending: List<int> = []
+  for fid in start.ordered:
+    if not candidates.has(fid): now pending.push(fid)
+  facts = ReachFacts(
+    env: start.env
+    sigs: start.typer.sigs
+    types: start.typer.types
+    calls: start.typer.all_calls
+    methods: start.typer.resolved_methods
+    by_type: start.typer.methods
+  )
+  for f in reachSeeds(start.program, start.linked, facts, index, fns):
+    now pending.push(f)
+  // Each type's declared method names, from its `fn T.m` nodes: an
+  // interface's among them.
+  mut declared = Map<str, List<str>>()
+  for node in start.program.nodes:
+    if node.kind == "fn":
+      owner = reachTypeOf(node.text)
+      method = reachMethodOf(node.text)
+      if owner != "" and method != "":
+        mut listed = declared.get(owner) ?: []
+        now listed.push(method)
+        now declared[owner] = listed
+  mut seen = Map<int, bool>()
+  while pending.length() > 0:
+    fid = now pending.pop() ?: break
+    if seen.has(fid): continue
+    now seen[fid] = true
+    for f in reachedWalkFrom(start.program, index, declared, fid):
+      if not seen.has(f): now pending.push(f)
+  mut out = Map<int, bool>()
+  for f, _ in seen:
+    if candidates.has(f): now out[f] = true
+  out
+
+// The functions the walk finds under node `root` (`reachedWalk`).
+fn reachedWalkFrom(
+  program: Program
+  index: ReachIndex
+  declared: Map<str, List<str>>
+  root: int
+) -> List<int>:
+  mut out: List<int> = []
+  mut stack = [root]
+  while stack.length() > 0:
+    at = now stack.pop() ?: break
+    node = program.nodes.get(at) ?: continue
+    k = node.kind
+    // A call matches by its name. The linker has made a labelled call to a
+    // function a call (modules.lsc, `orderLabels`), and a struct literal of
+    // a type with `fn new` a call of `T.new` (`structLit`, `construct`),
+    // so the struct-literal half and the `.new` lookup below match no
+    // literal that builds through `new`. They do match a `Self(...)` in a
+    // type with `fn new`, which the linker leaves a struct literal of the
+    // type (`selfLiteral`), and reach that `new`: an extra body checked,
+    // never a miss. They are kept as a guard, for a struct literal a later
+    // pass leaves unlinked, where a miss would cost a second real pass.
+    if k == "call" or k == "struct-lit":
+      if f := index.by_name.get(node.text): now out.push(f)
+      if f := index.by_new.get(node.text): now out.push(f)
+    elif k == "method" or k == "optional-method-call":
+      for f in index.by_method.get(reachMethodText(node.text)) ?: []:
+        now out.push(f)
+    elif k == "name":
+      if f := index.by_name.get(node.text): now out.push(f)
+    elif k == "interface-as":
+      source = program.nodes.get(node.kids.get(0) ?: -1) ?: noNode()
+      target = program.nodes.get(node.kids.get(1) ?: -1) ?: noNode()
+      owned = index.by_type.get(source.text) ?: []
+      if (source.kind == "call" or source.kind == "struct-lit") and owned.length() > 0:
+        for f in owned:
+          now out.push(f)
+      else:
+        for m in declared.get(target.text) ?: []:
+          for f in index.by_method.get(m) ?: []:
+            now out.push(f)
+    for kid in node.kids:
+      if kid >= 0: now stack.push(kid)
+  out
+
+// Step 1 (the file's head): the candidates the build reaches, as a
+// thrown-away check from the loop's start finds them.
+fn reachedDiscover(
+  start: CheckStart
+  candidates: Map<int, bool>
+  fns: List<ReachFn>
+  index: ReachIndex
+) -> Map<int, bool>:
+  notes = JobNotes(...noJobNotes(), on: true)
+  mut typer = Typer(...start.typer, notes: notes)
+  mut env = start.env
+  mut held: List<HeldCaps> = []
+  mut seen = Map<int, bool>()
+  mut pending: List<int> = []
+  // Every own function and every function no caller named, then the reach walk's
+  // roots (reach.lsc), whose facts at the start are only the services'
+  // and the field defaults'.
+  for fid in start.ordered:
+    if not candidates.has(fid): now pending.push(fid)
+  start_facts = ReachFacts(
+    env: env
+    sigs: typer.sigs
+    types: typer.types
+    calls: typer.all_calls
+    methods: typer.resolved_methods
+    by_type: typer.methods
+  )
+  for f in reachSeeds(start.program, start.linked, start_facts, index, fns):
+    now pending.push(f)
+  let mut stopped: List<int> = []
+  mut owners = Map<int, int>()
+  let round = 0
+  while true:
+    while pending.length() > 0:
+      fid = now pending.pop() ?: break
+      if seen.has(fid): continue
+      now seen[fid] = true
+      ok = reachedDiscoverOne(mut typer, mut env, mut held, start, fid)
+      if not ok: now stopped.push(fid)
+      for f in reachFromTyper(start.program, typer, env, index, fid):
+        if not seen.has(f): now pending.push(f)
+      if not ok:
+        for f in reachedClosureOwners(start, typer, mut owners):
+          if not seen.has(f): now pending.push(f)
+    // Each body that stopped, once more on what the pass has now, for the
+    // calls past where it stopped: twice at most, since a third try
+    // rarely finds more, and step 3 catches what discovery misses.
+    if stopped.length() == 0 or round >= 2:
+      break
+    now round = round.add(1, saturate)
+    again = stopped
+    now stopped = []
+    for fid in again:
+      ok = reachedDiscoverOne(mut typer, mut env, mut held, start, fid)
+      if not ok: now stopped.push(fid)
+      for f in reachFromTyper(start.program, typer, env, index, fid):
+        if not seen.has(f): now pending.push(f)
+      if not ok:
+        for f in reachedClosureOwners(start, typer, mut owners):
+          if not seen.has(f): now pending.push(f)
+    if pending.length() == 0: break
+  mut kept = Map<int, bool>()
+  for f, _ in seen:
+    if candidates.has(f): now kept[f] = true
+  kept
+
+// One function checked in discovery: whether it checked whole. A failed
+// body leaves the scopes and loops as they were before it, as `lsc fix`'s
+// check puts them back (typer.lsc, `checkLinkedRun`).
+fn reachedDiscoverOne(
+  mut typer: Typer
+  mut env: Env
+  mut held: List<HeldCaps>
+  start: CheckStart
+  fid: int
+) -> bool:
+  depth = typer.depth
+  bindings = typer.bindings
+  loops = typer.loops
+  checked_ok = checkFunctionAt(mut typer, mut env, mut held, start, fid)
+  if checked_ok is Diagnostic:
+    now typer.depth = depth
+    now typer.bindings = bindings
+    now typer.loops = loops
+    return false
+  true
+
+// The walk from function `fid` over the typer's tables as they stand.
+fn reachFromTyper(
+  program: Program
+  typer: Typer
+  env: Env
+  index: ReachIndex
+  fid: int
+) -> List<int>:
+  facts = ReachFacts(
+    env: env
+    sigs: typer.sigs
+    types: typer.types
+    calls: typer.all_calls
+    methods: typer.resolved_methods
+    by_type: typer.methods
+  )
+  reachFrom(program, facts, index, fid)
+
+// The functions that hold the closure literals discovery has read
+// (`noteRead`'s tables 18 and 19, typer_tasks.lsc): a body that stopped
+// at "cannot infer this closure" needs the one that defines it checked
+// first. `owners`, each node's function, is filled on the first call.
+fn reachedClosureOwners(start: CheckStart, typer: Typer, mut owners: Map<int, int>) -> List<int>:
+  if owners.length() == 0:
+    for fid in start.ordered:
+      mut stack = [fid]
+      while stack.length() > 0:
+        at = now stack.pop() ?: break
+        if owners.has(at): continue
+        now owners[at] = fid
+        node = start.program.nodes.get(at) ?: continue
+        for kid in node.kids:
+          if kid >= 0 and not owners.has(kid): now stack.push(kid)
+  mut out: List<int> = []
+  low = crossRead(18, 0)
+  high = crossRead(20, 0)
+  for read, _ in typer.notes.reads:
+    if read < low or read >= high: continue
+    table = if read >= crossRead(19, 0): 19 else: 18
+    key = read.sub(crossRead(table, 0), saturate)
+    if f := owners.get(key): now out.push(f)
+  out
+
+// Step 2 (the file's head): a fresh check from the loop's start of every
+// function of `start.ordered` but the candidates outside `kept`, in that
+// order.
+fn reachedRealPass(
+  start: CheckStart
+  candidates: Map<int, bool>
+  kept: Map<int, bool>
+) -> ReachedPass:
+  let skipping = false
+  for fid in start.ordered:
+    if candidates.has(fid) and not kept.has(fid):
+      now skipping = true
+      break
+  // A skipped body may start a task, so later bodies record task origins
+  // as they would after one (typer_tasks.lsc, `recordTaskOrigin`): with no
+  // task yet started they record none, so this changes no result.
+  mut typer = Typer(...start.typer, started_task: start.typer.started_task or skipping)
+  mut env = start.env
+  mut held: List<HeldCaps> = []
+  for fid in start.ordered:
+    if candidates.has(fid) and not kept.has(fid): continue
+    checked_ok = checkFunctionAt(mut typer, mut env, mut held, start, fid)
+    if checked_ok is Diagnostic:
+      return ReachedPass(typer: typer, env: env, held: held, failed: checked_ok)
+  ReachedPass(typer: typer, env: env, held: held, failed: null)
+
+// `checkEnd` of the real pass, over the program with only `functions`
+// (the skipped ones' nodes stay), so its whole-program passes read no
+// body the check skipped. Where it skipped any, a test may look inside
+// an interface value in one, so the build lowers as for a program that
+// does (`Typed.looks_inside`; lower_interfaces.lsc, `markerEntry`).
+fn reachedEnd[task](
+  start: CheckStart
+  real: ReachedPass
+  functions: List<int>
+  skipping: bool
+) -> Typed | Diagnostic:
+  mut typer = real.typer
+  mut env = real.env
+  if skipping:
+    now typer.program = Program(...typer.program, functions: functions)
+    now env.program = Program(...env.program, functions: functions)
+  cut_start = if skipping:
+    CheckStart(...start, program: Program(...start.program, functions: functions))
+  else:
+    start
+  ended <= checkEnd(cut_start, mut typer, mut env, real.held)
+  typed <= checkEndStopped(ended)
+  if typed is Diagnostic: return typed
+  if skipping: return Typed(...typed, looks_inside: true)
+  typed
+
+// What `LSC_REACHED_ONLY=verify` found: each difference that fails the build, and each that is
+// reported only: a closure whose ranges under the reached check are a strict subset of
+// the full check's, a node whose type or range is narrower because of
+// one, and a flag set only conservatively. And how many closures the
+// reached check made that its pairing met from no root (`reachedUnpaired`),
+// which nothing compared: the verify line shows the count, so a clean run
+// is seen to have left none out.
+struct ReachedDiff:
+  fails: List<str>
+  reports: List<str>
+  unpaired: int
+
+// The checked functions of `cut`, a reached check, compared with `full`,
+// the full check of the same program: for each node of `program`, the
+// program as the checks checked it (`ReachedCheck.checked_program`: the
+// linked program with `link`'s and `expandSpreads`' copies, at the same
+// ids in both), under each function the reached check kept, its
+// type (as text: type ids may differ), range, call and capability
+// passes; each closure's ranges; each node the checks made under those
+// functions, paired by its origin (`reachedMadePairs`), the same way; the
+// runtime globals; and the conservative flag. A narrower type or range
+// fails unless a closure is narrower too, which is the one way the reached check narrows
+// one by design.
+fn reachedCompare(program: Program, full: Typed, cut: Typed, kept: List<int>) -> ReachedDiff:
+  mut fails: List<str> = []
+  mut reports: List<str> = []
+  let narrowed = 0
+  // A node past the checked program's was made during the check, by
+  // `inlineBlocks` (inline.lsc), which copies each block call's callee and
+  // block into its function and hands the copies ids in check order, one
+  // module's section after another: the full check inlines the calls of
+  // bodies the reached check skips too, so the same copy has another id
+  // there (the four differences found in a large program on Nov 23: each one's
+  // twin 8,539 ids later). Each is paired with its counterpart by its
+  // origin, the program node it stands under and its place below that
+  // node in the function's tree as inlined (`reachedMadePairs`), and
+  // compared as a program node is, closure and all.
+  base = program.nodes.length()
+  mut roots = kept
+  for sid in program.services:
+    now roots.push(sid)
+  // Each program with its accessors written as their closures, as every
+  // pass after the check reads it (cases.lsc, `accessorClosures`):
+  // `inlineBlocks` writes them only where it inlines something, so a cut
+  // program with no block call keeps `.name` where the full one, whose
+  // skipped bodies call blocks, has its closure (a large program's
+  // test, Nov 24).
+  full_nodes = accessorClosures(full.env.program, full).nodes
+  cut_nodes = accessorClosures(cut.env.program, cut).nodes
+  made = reachedMadePairs(base, full_nodes, cut_nodes, roots)
+  for line in made.fails:
+    now fails.push(line)
+  lone = reachedUnpaired(
+    base
+    cut_nodes
+    cut.env.program.defaults
+    cut.closures
+    made.visited
+    roots
+  )
+  for line in lone.fails:
+    now fails.push(line)
+  // Closures first, as a narrower one lets the nodes typed by it narrow
+  // too (below).
+  for pair in made.pairs:
+    c = cut.closures.get(pair.cut)
+    f = full.closures.get(pair.full)
+    if c is ClosureInfo and f is ClosureInfo:
+      judged = closureJudged(c, f)
+      if judged == 2:
+        now fails.push(f'closure at ${madeText(pair)}: its ranges are not within the full check\'s')
+      elif judged == 1:
+        now narrowed = narrowed.add(1, saturate)
+        now reports.push(
+          f'closure at ${madeText(pair)}: narrower than the full check\'s, which an unreached caller widens'
+        )
+    elif c is ClosureInfo:
+      now fails.push(f'closure at ${madeText(pair)}: the full check has no closure there')
+    elif f is ClosureInfo:
+      now fails.push(f'${madeText(pair)}: a closure in the full check only')
+  for id, c in cut.closures:
+    if id >= base: continue
+    f = full.closures.get(id) ?: ClosureInfo(...c, param_types: [])
+    if f.param_types.length() != c.param_types.length():
+      now fails.push(f'closure at node ${id}: the full check has no such closure')
+      continue
+    judged = closureJudged(c, f)
+    if judged == 2:
+      now fails.push(f'closure at node ${id}: its ranges are not within the full check\'s')
+    elif judged == 1:
+      now narrowed = narrowed.add(1, saturate)
+      now reports.push(
+        f'closure at node ${id}: narrower than the full check\'s, which an unreached caller widens'
+      )
+  for pair in made.pairs:
+    reachedCompareAt(
+      full
+      cut
+      pair.full
+      pair.cut
+      madeText(pair)
+      narrowed
+      mut fails
+      mut reports
+    )
+  for fid in kept:
+    name = (program.nodes.get(fid) ?: noNode()).text
+    mut stack = [fid]
+    while stack.length() > 0:
+      at = now stack.pop() ?: break
+      node = program.nodes.get(at) ?: continue
+      for kid in node.kids:
+        if kid >= 0: now stack.push(kid)
+      reachedCompareAt(
+        full
+        cut
+        at
+        at
+        f'`${name}`, node ${at}'
+        narrowed
+        mut fails
+        mut reports
+      )
+  for global, _ in cut.globals:
+    if not full.globals.has(global):
+      now fails.push(f'runtime global `${global}`: used only under the reached check')
+  if full.looks_inside and not cut.looks_inside:
+    now fails.push("`looks_inside` is set by the full check and not the reached one")
+  elif cut.looks_inside and not full.looks_inside:
+    now reports.push(
+      "`looks_inside` set conservatively: a skipped body may look inside an interface value"
+    )
+  ReachedDiff(fails: fails, reports: reports, unpaired: lone.count)
+
+fn reachedSameInts(a: List<int>, b: List<int>) -> bool:
+  if a.length() != b.length(): return false
+  let i = 0
+  for x in a:
+    if x != (b.get(i) ?: -1): return false
+    now i = i.add(1, saturate)
+  true
+
+// The function nodes of `program` a build of `loaded` may skip the body
+// of under `--reached-only`: those in `Program.functions` of a module
+// other than the root (module 0), outside every file named on the
+// command line (`named`). A function past every module's slot is no
+// module's, and is checked.
+fn reachedCandidates(program: Program, loaded: Loaded, named: List<str>) -> Map<int, bool>:
+  mut named_files = Map<str, bool>()
+  for file in loaded.files:
+    for given in named:
+      if reachedSameFile(file, given): now named_files[file] = true
+  mut out = Map<int, bool>()
+  for fid in program.functions:
+    if slotModuleOf(program, fid) < 1: continue
+    if named_files.length() > 0:
+      line = (program.nodes.get(fid) ?: noNode()).line
+      if named_files.has(fileAt(loaded, line)): continue
+    now out[fid] = true
+  out
+
+// Whether `file`, as the loader names it, is `given`, as the command line
+// names it: the same text, or one a path that ends with the other. It
+// errs towards yes, which only checks a body more.
+fn reachedSameFile(file: str, given: str) -> bool:
+  a = if file.startsWith("./"): file.slice(2, file.length()) ?: file else: file
+  b = if given.startsWith("./"): given.slice(2, given.length()) ?: given else: given
+  if a == "" or b == "": return false
+  a == b or a.endsWith("/" + b) or b.endsWith("/" + a)
+
+// `--reached-only`'s check of a build of modules, as `checkLinkedRoot`
+// (link.lsc) gives it, and the functions whose bodies it skipped. Where
+// the reached check stands aside or fails, the full check's result is the
+// build's, so every error is reported as before. With `verify`
+// (`LSC_REACHED_ONLY=verify`), the full check is the build's and the
+// reached check is compared with it (`reachedCompare`): a difference that
+// fails is the build's error, and the rest go to standard error.
+struct ReachedRoot:
+  typed: Typed | Diagnostic | CompileError
+  skipped: List<int>
+  // `LSC_REACHED_CHECK=auto` chose the cached full check
+  // (`ReachedCheck.auto_full`): `typed` is not the build's, and the build
+  // runs the cached full check (build.lsc, `buildCheck`).
+  full_cached: bool = false
+  // The share of library bodies the walk reached, or -1 where the check
+  // stood aside before its walk (auto's memo, build.lsc).
+  share: float64 = -1.0
+
+fn checkReachedRoot[clock, log, task, env](
+  loaded: Loaded
+  root: LinkedRoot
+  program: Program
+  set: PackageSet | null
+  named: List<str>
+  verify: bool
+  timed: bool
+  walk: bool = true
+  auto: float64 = 0.0
+) -> ReachedRoot:
+  linked = Program(...root.linked.program, granted: rootGranted(set))
+  candidates = reachedCandidates(linked, loaded, named)
+  if verify:
+    every <= reachedCheck(linked, root.overrides, candidates, true)
+    reached <= reachedCheck(linked, root.overrides, candidates, false, walk)
+    full = (
+      every.typed
+      ?: return ReachedRoot(
+        typed: checkLinkedRoot(loaded, root, program, set, false).await
+        skipped: []
+      )
+    )
+    await reachedTimes(every, "full", timed)
+    await reachedTimes(reached, "reached", timed)
+    cut = reached.typed ?: return ReachedRoot(typed: full, skipped: [])
+    mut skipped = Map<int, bool>()
+    for fid in reached.skipped:
+      now skipped[fid] = true
+    mut kept: List<int> = []
+    for fid in checkedFunctions(linked):
+      if not skipped.has(fid): now kept.push(fid)
+    diff = reachedCompare(every.checked_program ?: linked, full, cut, kept)
+    _ <= log.err(reachedVerifyLine(reached.checked, reached.candidates, diff))
+    let shown = 0
+    for line in diff.reports:
+      if shown >= 20: break
+      now shown = shown.add(1, saturate)
+      _ <= log.err(f'lsc reached-only verify: report: ${line}')
+    if first := diff.fails.get(0):
+      return ReachedRoot(
+        typed: CompileError(
+          message: f'error: LSC_REACHED_ONLY=verify: the reached check differs from the full check (${diff.fails.length()} differences); the first: ${first} (reach_check.lsc, `reachedCompare`; LSC_REACHED_ONLY=off checks every body)'
+        )
+        skipped: []
+      )
+    return ReachedRoot(typed: full, skipped: [])
+  reached <= reachedCheck(linked, root.overrides, candidates, false, walk, auto)
+  await reachedTimes(reached, if reached.auto_full: "auto" else: "reached", timed)
+  share = if reached.step == "none" or reached.candidates < 1:
+    -1.0
+  else:
+    reached.checked.to(float64, nearest) / reached.candidates.to(float64, nearest)
+  if reached.auto_full:
+    return ReachedRoot(
+      typed: CompileError(message: "auto")
+      skipped: []
+      full_cached: true
+      share: share
+    )
+  if typed := reached.typed:
+    return ReachedRoot(typed: typed, skipped: reached.skipped, share: share)
+  ReachedRoot(typed: checkLinkedRoot(loaded, root, program, set, false).await, skipped: [])
+
+// The verify line of a build: what the reached check checked, and what
+// the comparison found. The tools test suite reads the differences and
+// the unpaired count from it by their words (`reached_verify_summary`),
+// and lsc's own tests read " 0 differences".
+fn reachedVerifyLine(checked: int, candidates: int, diff: ReachedDiff) -> str:
+  f'lsc reached-only verify: ${checked} of ${candidates} library bodies checked, ${diff.fails.length()} differences, ${diff.reports.length()} reported, ${diff.unpaired} unpaired made closures'
+
+// With `--timings`, the reached check's steps as timing lines and what it
+// checked: `typecheck` is still the whole check's line (build.lsc).
+fn reachedTimes[log](check: ReachedCheck, what: str, timed: bool):
+  if not timed: return
+  // The walk's step has a name of its own, so `--timings` says which step ran.
+  names = ["start", if check.step == "none": "step-1" else: check.step, "bodies", "end"]
+  let i = 0
+  for ns in check.times:
+    _ <= log.err(timingLine(f'${what}-${names.get(i) ?: "step"}', ns))
+    now i = i.add(1, saturate)
+  if check.auto_full:
+    _ <= log.err(
+      f'lsc reached check (${what}): the walk reached ${check.checked} of ${check.candidates} library bodies, at least ${reachedAutoShare().text(decimals: 2)} of them: the cached full check'
+    )
+    return
+  why = if check.full == "": "" else: f', then the full check: ${check.full}'
+  _ <= log.err(
+    f'lsc reached check (${what}): ${check.checked} of ${check.candidates} library bodies checked, ${check.discovered} found by ${reachedFoundBy(check.step)}, ${check.passes} passes${why}'
+  )
+
+// The step 1 `reachedCheck` runs: none for a check of every body.
+fn reachedStep(walk: bool, every: bool) -> str:
+  if every: return "none"
+  if walk: "walk" else: "discovery"
+
+// The build log line's word for step 1 (`reachedTimes`).
+fn reachedFoundBy(step: str) -> str:
+  if step == "walk": return "the walk"
+  if step == "discovery": return "discovery"
+  "neither"
+
+// Node `b` of the reached check, `label`, against node `a` of the full
+// one (`reachedCompare`): its type (as text: type ids may differ), range,
+// call and capability passes. With a narrower closure in the program
+// (`narrowed`), a narrower type or range is reported, not failed.
+fn reachedCompareAt(
+  full: Typed
+  cut: Typed
+  a: int
+  b: int
+  label: str
+  narrowed: int
+  mut fails: List<str>
+  mut reports: List<str>
+):
+  tf = full.types.get(a)
+  tc = cut.types.get(b)
+  if tf is int and tc is int:
+    wide = full.env.text(tf)
+    narrow = cut.env.text(tc)
+    if wide != narrow:
+      if narrowed > 0:
+        now reports.push(f'${label}: `${narrow}` for `${wide}`, through a narrower closure')
+      else:
+        now fails.push(f'${label}: type `${narrow}`, the full check `${wide}`')
+  elif tf is int:
+    now fails.push(f'${label}: typed only by the full check')
+  elif tc is int:
+    now fails.push(f'${label}: typed only by the reached check')
+  rf = full.ranges.get(a)
+  rc = cut.ranges.get(b)
+  if rf is RangeSet and rc is RangeSet:
+    if not rc.same(rf):
+      if rc.isSubsetOf(rf) and narrowed > 0:
+        now reports.push(f'${label}: a narrower range, through a narrower closure')
+      else:
+        now fails.push(f'${label}: its range differs from the full check\'s')
+  elif (rf is RangeSet) != (rc is RangeSet):
+    now fails.push(f'${label}: a range in one check only')
+  cf = (full.calls.get(a) ?: CallInstance(name: "", args: [])).name
+  cc = (cut.calls.get(b) ?: CallInstance(name: "", args: [])).name
+  if cf != cc: now fails.push(f'${label}: calls `${cc}`, the full check `${cf}`')
+  pf = full.capability_passes.get(a) ?: []
+  pc = cut.capability_passes.get(b) ?: []
+  if not reachedSameInts(pf, pc): now fails.push(f'${label}: its capability passes differ')
+
+// Closure `c` of the reached check against `f`, the full check's at the
+// same place: 0 where their ranges are the same, 1 where `c`'s are
+// within `f`'s, narrower, as an unreached caller widens the full check's,
+// and 2 where they are not within them.
+fn closureJudged(c: ClosureInfo, f: ClosureInfo) -> int:
+  let within = true
+  let same = true
+  let i = 0
+  for param in c.param_types:
+    other = f.param_types.get(i) ?: param
+    now i = i.add(1, saturate)
+    if not param.range.isSubsetOf(other.range): now within = false
+    if not param.range.same(other.range): now same = false
+  if not c.result.range.isSubsetOf(f.result.range): now within = false
+  if not c.result.range.same(f.result.range): now same = false
+  if not within: return 2
+  if same: 0 else: 1
+
+// A node the check made, in each check (`reachedMadePairs`): its id in
+// the full check and in the reached one, and its origin, the same in
+// both: the program node it stands under, nearest first, and the kids'
+// places that lead from that node to it, as "2.0.1".
+struct MadePair:
+  full: int
+  cut: int
+  under: int
+  path: str
+
+// Where a made node comes from, for a difference's line.
+fn madeText(pair: MadePair) -> str:
+  f'node ${pair.cut}, made by the check under node ${pair.under} at kids ${pair.path} (the full check\'s ${pair.full})'
+
+// The made nodes of both checks, paired (`MadePair`), and each place where
+// the two trees part: a program node in one where the other has another
+// node, or a made node whose kind or count of kids differs. And every node
+// of the reached check the pairing met, by its id, for `reachedUnpaired`.
+struct MadePairs:
+  pairs: List<MadePair>
+  fails: List<str>
+  visited: Map<int, bool>
+
+// The nodes past `base` that the full check (`full_nodes`) and the reached
+// one (`cut_nodes`) made, paired by walking the two programs' trees, as
+// inlined, side by side from each of `roots`, the functions the reached
+// check kept and the services. Below a program node, the same in both,
+// each kid is the kid at the same place in the other check: a made node
+// so met has the same origin in both. A node the full check made under a
+// body the reached check skipped is never met, and is no difference. Nor
+// is one no root reaches, such as a nested block call's own block once
+// its copy took its place, which nothing lowers: `reachedUnpaired` counts
+// the reached check's closures among them, and fails one that a program
+// node holds.
+fn reachedMadePairs(
+  base: int
+  full_nodes: List<Node>
+  cut_nodes: List<Node>
+  roots: List<int>
+) -> MadePairs:
+  mut pairs: List<MadePair> = []
+  mut fails: List<str> = []
+  mut seen = Map<int, bool>()
+  // Each step: the full check's node, the reached check's, the program
+  // node above them and the path from it.
+  mut stack: List<(int, int, int, str)> = []
+  for root in roots:
+    now stack.push((root, root, root, ""))
+  while stack.length() > 0:
+    (a, b, under, path) = now stack.pop() ?: break
+    if a < 0 or b < 0:
+      if a != b: now fails.push(f'under node ${under} at kids ${path}: a node in one check only')
+      continue
+    if seen.has(b): continue
+    now seen[b] = true
+    na = full_nodes.get(a) ?: noNode()
+    nb = cut_nodes.get(b) ?: noNode()
+    let top = under
+    let at = path
+    if a < base or b < base:
+      if a != b:
+        now fails.push(
+          f'under node ${under} at kids ${path}: node ${b} where the full check has node ${a}'
+        )
+        continue
+      now top = a
+      now at = ""
+    else:
+      now pairs.push(MadePair(full: a, cut: b, under: under, path: path))
+    if na.kind != nb.kind or na.kids.length() != nb.kids.length():
+      above = full_nodes.get(under) ?: noNode()
+      now fails.push(
+        f'node ${b} (`${nb.kind}` `${nb.text}`, ${nb.kids.length()} kids, line ${nb.line}): the full check\'s node ${a} is `${na.kind}` `${na.text}` with ${na.kids.length()}, line ${na.line}; under node ${under} (`${above.kind}` `${above.text}`, line ${above.line}) at kids ${path}, the program\'s last node ${base.sub(1, saturate)}'
+      )
+      continue
+    let i = 0
+    for kb in nb.kids:
+      ka = na.kids.get(i) ?: -1
+      step = if at == "": f'${i}' else: f'${at}.${i}'
+      now i = i.add(1, saturate)
+      now stack.push((ka, kb, top, step))
+  MadePairs(pairs: pairs, fails: fails, visited: seen)
+
+// The closures the reached check made that `reachedMadePairs` met from no
+// root, and so compared with nothing: how many, and a difference for each
+// that a node outside the comparison's roots holds. Before, the
+// shape match compared every made closure; the pairing walks only from
+// the kept functions and the services, so one it never meets would be
+// left out silently. Most are dead: a nested block call's own block,
+// once its copy took its place, is held by no node, and nothing lowers a
+// node no tree holds. Those are only counted, on the verify line. One
+// held, through its parents, by a program node no root reaches, such as
+// a field default's value (`Program.defaults`), which the build lowers
+// (reach.lsc, `reachSeeds`), may be lowered with no comparison: that
+// fails, so a gap in the pairing's roots shows as a difference. One whose
+// tree is a root's (`roots`) lies where the walk stopped, because the two
+// trees parted above it, and the walk has already failed there
+// (`reachedMadePairs`): it is neither counted nor failed again, since it
+// is not outside the roots.
+struct Unpaired:
+  count: int
+  fails: List<str>
+
+fn reachedUnpaired(
+  base: int
+  nodes: List<Node>
+  defaults: Map<int, int>
+  closures: Map<int, ClosureInfo>
+  visited: Map<int, bool>
+  roots: List<int>
+) -> Unpaired:
+  mut lone: List<int> = []
+  for id, _ in closures:
+    if id >= base and not visited.has(id): now lone.push(id)
+  if lone.length() == 0: return Unpaired(count: 0, fails: [])
+  // Each node's parent, the first that holds it, made only when some
+  // closure is unpaired, as most programs have none to climb from.
+  mut parent = Map<int, int>()
+  let i = 0
+  for n in nodes:
+    for kid in n.kids:
+      if kid >= 0 and not parent.has(kid): now parent[kid] = i
+    now i = i.add(1, saturate)
+  for field, value in defaults:
+    if not parent.has(value): now parent[value] = field
+  mut rooted = Map<int, bool>()
+  for root in roots:
+    now rooted[root] = true
+  mut fails: List<str> = []
+  let count = 0
+  for id in lone:
+    // The top of the tree that holds the closure; the steps are bounded
+    // by the node count, so a cycle of parents cannot hold the loop.
+    let at = id
+    let steps = 0
+    while steps < nodes.length():
+      up = parent.get(at) ?: break
+      now at = up
+      now steps = steps.add(1, saturate)
+    if rooted.has(at): continue
+    now count = count.add(1, saturate)
+    if at < base:
+      top = nodes.get(at) ?: noNode()
+      now fails.push(
+        f'closure at node ${id}, made by the check: no root of the comparison meets it, and program node ${at} (`${top.kind}` `${top.text}`, line ${top.line}) holds it, so the build may lower it unchecked'
+      )
+  Unpaired(count: count, fails: fails)

@@ -1,0 +1,409 @@
+// The parser's state, its token helpers, and node building.
+//
+// The parser is recursive descent, written from parse.y at 3.54.0. Each
+// parse function returns the index of the node it made, or the first
+// syntax error, which `!` carries out to `parse()`. Where Lemon would
+// shift a keyword as itself, so does this parser; where Lemon would fall
+// back to reading it as an identifier (`%fallback ID`), so does this one.
+
+import tokenize.{Token, tokenize, tkEof, tokenText, tkIllegal, tkId, tkIndexed, fallsBackToId, tkJoinKw, tkString, tkPlus, tkMinus}
+
+pub error struct SyntaxError:
+  message: str
+  at: int
+
+// `held` is an action's error waiting on the token after its construct
+// (see `hold`); `held_until` is that token's offset, or -1.
+struct Parser:
+  text: str
+  toks: List<Token>
+  mut pos: int
+  mut nodes: List<Node>
+  mut kids: List<int>
+  mut scratch: List<int>
+  mut held: str
+  mut held_at: int
+  mut held_until: int
+  mut depth: int  // the symbols Lemon's stack would hold below this point; see `enter`
+  mut heights: List<int>  // each node's expression height; see `heightOf`
+  mut has_with: bool  // a WITH table's name is read in this statement (Parse.bHasWith, set at withnm)
+
+fn newParser(text: str) -> Parser:
+  Parser(
+    text: text
+    toks: tokenize(text)
+    pos: 0
+    nodes: []
+    kids: []
+    scratch: []
+    held: ""
+    held_at: 0
+    held_until: -1
+    depth: 0
+    heights: []
+    has_with: false
+  )
+
+// The token `k` places ahead of the current one; past the end, the end token.
+fn tokAt(p: Parser, k: int) -> Token:
+  n = p.text.length()
+  p.toks.get(p.pos.add(k, saturate)) ?: Token(kind: tkEof(), start: n, end: n)
+
+fn peek(p: Parser) -> int:
+  tokAt(p, 0).kind
+
+fn peekAt(p: Parser, k: int) -> int:
+  tokAt(p, k).kind
+
+// The byte offset where the current token starts.
+fn here(p: Parser) -> int:
+  tokAt(p, 0).start
+
+// The byte offset where the last consumed token ends.
+fn lastEnd(p: Parser) -> int:
+  if p.pos == 0: return 0
+  tokAt(p, -1).end
+
+fn advance(mut p: Parser):
+  if peek(p) != tkEof(): now p.pos = p.pos.add(1, saturate)
+
+fn accept(mut p: Parser, kind: int) -> bool:
+  if peek(p) != kind: return false
+  advance(mut p)
+  true
+
+fn expect(mut p: Parser, kind: int) -> null | SyntaxError:
+  if peek(p) != kind: return syntaxError(p)
+  advance(mut p)
+  null
+
+// The error SQLite reports at the current token: an unrecognized token, the
+// end of the input, or a syntax error near the token. A held error from
+// before this token comes first.
+fn syntaxError(p: Parser) -> SyntaxError:
+  t = tokAt(p, 0)
+  if p.held_until >= 0 and p.held_until < t.start: return heldError(p)
+  if t.kind == tkEof(): return SyntaxError(message: "incomplete input", at: t.start)
+  text = tokenText(p.text, t)
+  if t.kind == tkIllegal():
+    return SyntaxError(message: f'unrecognized token: "${text}"', at: t.start)
+  SyntaxError(message: f'near "${text}": syntax error', at: t.start)
+
+// An error from one of parse.y's actions, such as an unknown join type.
+// SQLite runs an action when it reduces, and it reduces on reading the
+// token after the construct. If that token is a syntax error, its message
+// replaces the action's (the last error wins); if not, SQLite stops there
+// with the action's. So the error is held until the parser has read past
+// that token, and `parse` reports it at the end if nothing else did.
+fn hold(mut p: Parser, message: str, at: int) -> null | SyntaxError:
+  if p.held_until >= 0 and p.held_until < here(p): return heldError(p)
+  now p.held = message
+  now p.held_at = at
+  now p.held_until = here(p)
+  null
+
+fn heldError(p: Parser) -> SyntaxError:
+  SyntaxError(message: p.held, at: p.held_at)
+
+// ---------------------------------------------------------------------
+// Token classes (parse.y's %token_class and %fallback).
+
+// `id`: ID or INDEXED, or a keyword that falls back to ID.
+fn isId(k: int) -> bool:
+  k == tkId() or k == tkIndexed() or fallsBackToId(k)
+
+// `idj`: id, or a join keyword.
+fn isIdj(k: int) -> bool:
+  isId(k) or k == tkJoinKw()
+
+// `nm`: idj, or a string.
+fn isNm(k: int) -> bool:
+  isIdj(k) or k == tkString()
+
+// `ids`: ID or a string, or a keyword that falls back to ID.
+fn isIds(k: int) -> bool:
+  k == tkId() or k == tkString() or fallsBackToId(k)
+
+// ---------------------------------------------------------------------
+// Building nodes. Slots go onto a scratch stack, and `finish` moves the
+// slots above a mark into `kids` and makes the node.
+
+fn addNode(mut p: Parser, n: Node) -> int:
+  h = heightOf(p, n)
+  if h > maxExprDepth() and isOperator(n.kind) and p.held_until < 0:
+    // sqlite3ExprCheckHeight runs as the node is made, which is when Lemon
+    // reduces it, on the token after it: an error held as `hold` holds one.
+    now p.held = f'Expression tree is too large (maximum depth ${maxExprDepth()})'
+    now p.held_at = n.start
+    now p.held_until = here(p)
+  mut nodes = p.nodes
+  now p.nodes = []
+  index = nodes.length()
+  now nodes.push(n)
+  now p.nodes = nodes
+  mut heights = p.heights
+  now p.heights = []
+  now heights.push(h)
+  now p.heights = heights
+  index
+
+// ---------------------------------------------------------------------
+// Limits. SQLite refuses an expression taller than SQLITE_MAX_EXPR_DEPTH,
+// and nesting deeper than its parser stack, SQLITE_MAX_PARSER_DEPTH
+// entries. The second also keeps this recursive descent well inside the
+// 16 MB stack: 8000 nested parentheses overflowed it.
+
+fn maxExprDepth() -> int:
+  1000
+
+// The symbols Lemon's stack can hold: SQLITE_MAX_PARSER_DEPTH entries,
+// less the bottom one, which holds no symbol.
+fn maxParserDepth() -> int:
+  2499
+
+// An expression's height, as exprSetHeight counts it: a value is 1, and an
+// operator, function call, CASE, CAST, subquery and the like are one more
+// than their tallest part (two for NOT LIKE, NOT BETWEEN and NOT IN, which
+// SQLite wraps in a TK_NOT). `t.a` is 2 (TK_DOT) and `s.t.a` 3. Names and
+// types count 0, and so do the FROM, WITH and WINDOW clauses, which
+// heightOfSelect leaves out. Lists, SELECTs and their other clauses count
+// their tallest part, so a subquery is its tallest expression plus one.
+fn heightOf(p: Parser, n: Node) -> int:
+  k = n.kind
+  if k == nkColumn(): return n.count.max(1)
+  if (
+    k == nkNumber()
+    or k == nkString()
+    or k == nkBlob()
+    or k == nkNull()
+    or k == nkCtime()
+    or k == nkVariable()
+  ):
+    return 1
+  if (
+    k == nkName()
+    or k == nkType()
+    or k == nkSigned()
+    or k == nkFrom()
+    or k == nkWith()
+    or k == nkWindowDef()
+  ):
+    return 0
+  let tallest = 0
+  let i = 0
+  while i < n.count:
+    kid = p.kids.get(n.kids.add(i, saturate)) ?: -1
+    now tallest = tallest.max(p.heights.get(kid) ?: 0)
+    now i = i.add(1, saturate)
+  if not isOperator(k): return tallest
+  // parse.y: a unary + or - of a unary + takes that node over, its height
+  // unchanged.
+  if k == nkUnary() and (n.flags == tkPlus() or n.flags == tkMinus()):
+    inner = p.kids.get(n.kids) ?: -1
+    if kindOf(p, inner) == nkUnary() and flagsOf(p, inner) == tkPlus():
+      return p.heights.get(inner) ?: tallest
+  negated = (
+    (k == nkLike() or k == nkBetween() or k == nkInList() or k == nkInSelect() or k == nkInTable())
+    and n.flags.bitAnd(notFlag()) != 0
+  )
+  not_height = if negated: 1 else: 0
+  // `x IN (c)` with one constant value is `x = +c` in parse.y, its value one
+  // deeper under the unary plus.
+  if k == nkInList() and n.count == 2:
+    left = p.kids.get(n.kids) ?: -1
+    value = p.kids.get(n.kids.add(1, saturate)) ?: -1
+    if kindOf(p, left) != nkVector() and parsedConstant(p, value):
+      left_height = p.heights.get(left) ?: 0
+      value_height = p.heights.get(value) ?: 0
+      return left_height.max(
+        value_height.add(1, saturate)
+      ).add(1, saturate).add(not_height, saturate)
+  tallest.add(not_height.add(1, saturate), saturate)
+
+// Whether node `index` is constant as sqlite3ExprIsConstant finds it while
+// the statement is parsed: it reads no column and holds no subquery or
+// RAISE. `true` and `false`, unquoted, are values. A function call counts
+// as not constant: SQLite takes its deterministic built-ins, which it looks
+// up and this parser does not know.
+fn parsedConstant(p: Parser, index: int) -> bool:
+  n = p.nodes.get(index) ?: return false
+  k = n.kind
+  if k == nkColumn():
+    if n.count != 1: return false
+    word = p.nodes.get(p.kids.get(n.kids) ?: -1) ?: return false
+    text = (p.text.slice(word.start, word.end) ?: "").lower()
+    return text == "true" or text == "false"
+  if (
+    k == nkFunction()
+    or k == nkSubquery()
+    or k == nkExists()
+    or k == nkInSelect()
+    or k == nkInTable()
+    or k == nkRaise()
+  ):
+    return false
+  let i = 0
+  while i < n.count:
+    kid = p.kids.get(n.kids.add(i, saturate)) ?: -1
+    if kid >= 0 and not parsedConstant(p, kid): return false
+    now i = i.add(1, saturate)
+  true
+
+// Whether each value of a row is constant as sqlite3ExprListIsConstant
+// finds it while the statement is parsed. With `no_is`, IS and IS NOT are
+// not, unless of NULL, which parse.y makes ISNULL and NOTNULL.
+fn constantRow(p: Parser, row: int, no_is: bool) -> bool:
+  n = p.nodes.get(row) ?: return false
+  let i = 0
+  while i < n.count:
+    kid = p.kids.get(n.kids.add(i, saturate)) ?: -1
+    if not parsedConstant(p, kid): return false
+    if no_is and hasIs(p, kid): return false
+    now i = i.add(1, saturate)
+  true
+
+// Whether node `index` holds an IS or IS NOT of other than NULL.
+fn hasIs(p: Parser, index: int) -> bool:
+  n = p.nodes.get(index) ?: return false
+  if n.kind == nkBinary():
+    is_op = (
+      n.flags == opIs()
+      or n.flags == opIsNot()
+      or n.flags == opIsDistinct()
+      or n.flags == opIsNotDistinct()
+    )
+    right = p.nodes.get(p.kids.get(n.kids.add(1, saturate)) ?: -1)
+    if is_op and right is Node and right.kind != nkNull(): return true
+  let i = 0
+  while i < n.count:
+    kid = p.kids.get(n.kids.add(i, saturate)) ?: -1
+    if kid >= 0 and hasIs(p, kid): return true
+    now i = i.add(1, saturate)
+  false
+
+// exprListIsNoAffinity: a constant row with no CAST, under any COLLATE.
+fn noAffinityRow(p: Parser, row: int) -> bool:
+  if not constantRow(p, row, false): return false
+  n = p.nodes.get(row) ?: return false
+  let i = 0
+  while i < n.count:
+    let at = p.kids.get(n.kids.add(i, saturate)) ?: -1
+    let m = p.nodes.get(at) ?: return false
+    while m.kind == nkCollate():
+      now at = p.kids.get(m.kids) ?: -1
+      now m = p.nodes.get(at) ?: return false
+    if m.kind == nkCast(): return false
+    now i = i.add(1, saturate)
+  true
+
+// The kinds SQLite makes an Expr node for, which sqlite3ExprCheckHeight checks.
+fn isOperator(k: int) -> bool:
+  k >= nkUnary() and k <= nkRaise() and k != nkType() and k != nkSigned()
+
+// Nesting, counted as Lemon's stack holds it. SQLite refuses a statement
+// when a shift, or the reduction of an empty rule, would put more symbols on
+// its stack than it holds (yyStackOverflow). `depth` counts the symbols
+// below the part being parsed: each construct enters with those of its rule
+// that come before its inner part, as parse.y at 3.54.0 has them once Lemon
+// has reduced what it can, and leaves with them. `1 + (` enters 2 for
+// `expr PLUS`, then 1 for `LP`. The inner part's first token is shifted on
+// top. Leaving takes the cost off.
+fn enter(mut p: Parser, cost: int) -> null | SyntaxError:
+  now p.depth = p.depth.add(cost, saturate)
+  reach(p, 1)
+
+// A rule of `size` symbols, whole on the stack at its last token, on top of
+// `depth`: `( expr )` reaches 3 at its `)`. The construct that nests deepest
+// is refused at its peak, as Lemon refuses it, and not before.
+fn reach(p: Parser, size: int) -> null | SyntaxError:
+  if p.held_until >= 0 and p.held_until < here(p): return heldError(p)
+  if p.depth.add(size, saturate) > maxParserDepth():
+    return SyntaxError(message: "Recursion limit", at: here(p))
+  null
+
+fn leave(mut p: Parser, cost: int):
+  now p.depth = p.depth.sub(cost, saturate)
+
+fn mark(p: Parser) -> int:
+  p.scratch.length()
+
+fn slot(mut p: Parser, index: int):
+  mut scratch = p.scratch
+  now p.scratch = []
+  now scratch.push(index)
+  now p.scratch = scratch
+
+/// internal to lib/sqlite; not a stable API
+pub fn finish(mut p: Parser, kind: int, flags: int, start: int, begin: int) -> int:
+  mut scratch = p.scratch
+  now p.scratch = []
+  mut kids = p.kids
+  now p.kids = []
+  first = kids.length()
+  let i = begin
+  while i < scratch.length():
+    now kids.push(scratch.get(i) ?: -1)
+    now i = i.add(1, saturate)
+  count = scratch.length().sub(begin, saturate).max(0)
+  while scratch.length() > begin:
+    now scratch.pop()
+  now p.scratch = scratch
+  now p.kids = kids
+  addNode(
+    mut p
+    Node(kind: kind, flags: flags, start: start, end: lastEnd(p), kids: first, count: count)
+  )
+
+// A node with no slots, covering the current token, which it consumes.
+fn leaf(mut p: Parser, kind: int, flags: int) -> int:
+  t = tokAt(p, 0)
+  advance(mut p)
+  addNode(mut p, Node(kind: kind, flags: flags, start: t.start, end: t.end, kids: 0, count: 0))
+
+// Drops the scratch slots from `begin` on, for a node not built after all.
+fn dropSlots(mut p: Parser, begin: int):
+  mut scratch = p.scratch
+  now p.scratch = []
+  while scratch.length() > begin:
+    now scratch.pop()
+  now p.scratch = scratch
+
+// Nodes with one, two or three slots.
+fn node1(mut p: Parser, kind: int, flags: int, start: int, a: int) -> int:
+  m = mark(p)
+  slot(mut p, a)
+  finish(mut p, kind, flags, start, m)
+
+fn node2(mut p: Parser, kind: int, flags: int, start: int, a: int, b: int) -> int:
+  m = mark(p)
+  slot(mut p, a)
+  slot(mut p, b)
+  finish(mut p, kind, flags, start, m)
+
+fn node3(mut p: Parser, kind: int, flags: int, start: int, a: int, b: int, c: int) -> int:
+  m = mark(p)
+  slot(mut p, a)
+  slot(mut p, b)
+  slot(mut p, c)
+  finish(mut p, kind, flags, start, m)
+
+// The start of a node already made.
+fn startOf(p: Parser, index: int) -> int:
+  n = p.nodes.get(index) ?: return here(p)
+  n.start
+
+// A name: nm, or a narrower class when `ok` says so. Consumes it.
+/// internal to lib/sqlite; not a stable API
+pub fn name(mut p: Parser) -> int | SyntaxError:
+  if not isNm(peek(p)): return syntaxError(p)
+  leaf(mut p, nkName(), 0)
+
+// An `ids` name (ID or STRING, with fallbacks).
+fn idsName(mut p: Parser) -> int | SyntaxError:
+  if not isIds(peek(p)): return syntaxError(p)
+  leaf(mut p, nkName(), 0)
+
+// An `id` name (ID or INDEXED, with fallbacks).
+fn idName(mut p: Parser) -> int | SyntaxError:
+  if not isId(peek(p)): return syntaxError(p)
+  leaf(mut p, nkName(), 0)

@@ -1,0 +1,313 @@
+// A WebSocket client (RFC 6455) over a connection the caller opened: the
+// opening handshake, masked frames, fragments, ping and pong, the close
+// handshake, and a deadline on each call (docs/l6-http.md, "The WebSocket
+// client"). The frames and the handshake's checks are lsc/http's. This
+// package holds `random`, for the handshake's key and each frame's mask,
+// and `clock`, for the deadlines. It holds no `net`: the caller connects,
+// as with lsc/http, and passes an `http.Conn`:
+//
+//   s <= net.unix("/tmp/app.sock")
+//   ws <= websocket.connect(http.plain(s!), websocket.handshake("localhost", "/"), 5000)!
+//   await now ws.sendText("{\"id\":1}", 5000)!
+//   event <= now ws.receive(30000)!
+//   if event.kind == "text": print(event.text)
+//   await now ws.close(1000, "done", 5000)!
+
+import http
+
+// The most bytes one read asks of the connection.
+fn readSize() -> int:
+  65536
+
+// What a message may take by default: 16 MiB, as an event of lsc/http may.
+fn defaultMaxMessage() -> int:
+  16777216
+
+// The opening handshake: a GET of `target` with `Host: <host>`, the
+// caller's `headers`, and the subprotocols it offers, in order of
+// preference. `max_message` caps each message the connection reads, over
+// all its frames.
+pub struct Handshake:
+  host: str
+  target: str
+  headers: List<http.Header>
+  protocols: List<str>
+  max_message: int
+
+  // A copy with one more header, such as `Origin` or `Authorization`. The
+  // handshake writes `Upgrade`, `Connection` and the `Sec-WebSocket-*`
+  // headers itself, and `connect` refuses them here.
+  fn header(self, name: str, value: str) -> Handshake:
+    mut headers = self.headers
+    now headers.push(http.Header(name: name, value: value))
+    Handshake(...self, headers: headers)
+
+  // A copy that offers one more subprotocol, after the others.
+  fn protocol(self, name: str) -> Handshake:
+    mut protocols = self.protocols
+    now protocols.push(name)
+    Handshake(...self, protocols: protocols)
+
+  // A copy whose connection reads messages of at most `bytes` bytes.
+  fn withMaxMessage(self, bytes: int) -> Handshake:
+    Handshake(...self, max_message: bytes)
+
+// A handshake for `target` on `host`, the Host header's value, such as
+// "localhost" or `http.authority("127.0.0.1", Port(8080))`: no header of the
+// caller's, no subprotocol, and messages of at most 16 MiB.
+pub fn handshake(host: str, target: str) -> Handshake:
+  Handshake(
+    host: host
+    target: target
+    headers: []
+    protocols: []
+    max_message: defaultMaxMessage()
+  )
+
+// An open WebSocket. `protocol` is the subprotocol the server chose, or
+// null. A WebSocket is a value that its calls change, so keep it in one
+// `mut` binding, and call it from one task: `now ws.receive(ms)`.
+pub struct WebSocket:
+  conn: http.Conn
+  protocol: str | null
+  reader: http.WebSocketReader
+  queue: List<http.WebSocketEvent>
+  index: int
+  closing: bool
+  ended: http.WebSocketEvent | http.HttpError | IoError | null
+
+  // Sends `text` as one text message, in one masked frame, the write
+  // bounded by `timeout_ms` (null: no bound). A write that fails or runs
+  // out of time may have sent part of a frame, so it closes the
+  // connection: a `ClosedError`. So does a send after the
+  // connection ended.
+  fn sendText[random](
+    mut self
+    text: str
+    timeout_ms: int | null
+  ) -> null | http.HttpError | IoError:
+    await sendOn(mut self, http.webSocketText(text), timeout_ms)
+
+  // Sends `data` as one binary message, as `sendText` sends text.
+  fn sendBinary[random](
+    mut self
+    data: Bytes
+    timeout_ms: int | null
+  ) -> null | http.HttpError | IoError:
+    await sendOn(mut self, http.webSocketBinary(data), timeout_ms)
+
+  // The next message: an event of kind "text" or "binary", whole however
+  // many frames it came in. On the way it answers each ping with a pong,
+  // until `close` has sent the client's close, and drops each pong.
+  // The connection ends with an event of kind "close", the server's
+  // `code` and `reason`, once the client has answered it and closed the
+  // connection; or of code 1006 when the connection ended with no close
+  // frame. A frame that breaks RFC 6455, or a message over the cap, closes
+  // the connection with code 1002, 1007 or 1009: an `HttpError` that
+  // names the code and the rule. After the end, each call gives the same
+  // event or error again.
+  // With `timeout_ms`, the call gives `IoError("timed out")`, of kind
+  // "timedOut", when no message is whole by then. The connection stays
+  // open, and the bytes of a message that came in part wait for the next
+  // call. 0 reads what has come, without waiting.
+  fn receive[random, clock](
+    mut self
+    timeout_ms: int | null
+  ) -> http.WebSocketEvent | http.HttpError | IoError:
+    deadline = deadlineAfter(timeout_ms)
+    let first = true
+    while true:
+      ended = self.ended
+      if ended is http.WebSocketEvent: return ended
+      if ended is http.HttpError: return ended
+      if ended is IoError: return ended
+      queue = self.queue
+      k = self.index
+      if k >= 0 and k < queue.length():
+        now self.index = k.add(1, saturate)
+        e = queue[k]
+        if e.kind == "text" or e.kind == "binary": return e
+        // A ping is answered until the client's close has gone; after it,
+        // the client sends nothing more (RFC 6455 section 5.5.1).
+        if e.kind == "ping":
+          pong = http.webSocketPong(e.data)
+          if pong is Bytes and not self.closing:
+            answered <= sendOn(mut self, pong, msLeft(deadline))
+            if answered is IoError: return answered
+          continue
+        if e.kind == "pong": continue
+        // A close or a fault: the last event. Answer it, unless it is the
+        // answer to the client's own close, then close the connection.
+        if not self.closing:
+          _ <= writeMasked(self.conn, http.webSocketCloseReply(e), msLeft(deadline))
+        self.conn.close()
+        if e.kind == "close":
+          now self.ended = e
+          return e
+        fault = http.HttpError(message: f'the WebSocket closed with ${e.code}: ${e.reason}')
+        now self.ended = fault
+        return fault
+      left = msLeft(deadline)
+      // Past the deadline, one read checks what has come; no second one.
+      if left == 0 and not first:
+        return timedOut()
+      now first = false
+      chunk = self.conn.read(readSize(), left)
+      if chunk is IoError:
+        if chunk is TimedOutError: return chunk
+        now self.ended = chunk
+        self.conn.close()
+        return chunk
+      if chunk is null:
+        cut = closeEvent(1006, "the connection ended with no close frame")
+        now self.ended = cut
+        self.conn.close()
+        return cut
+      mut reader = self.reader
+      // A stand-in until the write below: the field lets go of the
+      // reader's buffer, so the feed grows it in place.
+      now self.reader = http.webSocketClientReaderWith(0)
+      events = now reader.feed(chunk)
+      now self.reader = reader
+      now self.queue = events
+      now self.index = 0
+    timedOut()
+
+  // Closes the WebSocket: sends a close with `code` and `reason` (a code
+  // that `http.isCloseCode` allows, and at most 123 bytes of reason),
+  // waits for the server's close that answers it, dropping the messages
+  // that come first, and closes the connection. With `timeout_ms`, past
+  // that many milliseconds it closes the connection with no answer and
+  // gives `IoError("timed out")`. The connection is closed either way. A
+  // close after the end does nothing.
+  fn close[random, clock](
+    mut self
+    code: int
+    reason: str
+    timeout_ms: int | null
+  ) -> null | http.HttpError | IoError:
+    if self.ended != null: return null
+    frame = http.webSocketClose(code, reason)!
+    deadline = deadlineAfter(timeout_ms)
+    if not self.closing:
+      await sendOn(mut self, frame, msLeft(deadline))!
+      now self.closing = true
+    while true:
+      got <= now self.receive(msLeft(deadline))
+      if got is http.HttpError: return got
+      if got is IoError:
+        if got is TimedOutError:
+          now self.ended = closeEvent(1006, "the server did not answer the close")
+          self.conn.close()
+        return got
+      if got.kind == "close": return null
+    null
+
+// Sends `frame`, masked, on `ws`: a write that fails ends the connection.
+fn sendOn[random](
+  mut ws: WebSocket
+  frame: Bytes
+  timeout_ms: int | null
+) -> null | http.HttpError | IoError:
+  if ws.closing or ws.ended != null: return closed()
+  wrote <= writeMasked(ws.conn, frame, timeout_ms)
+  if wrote is IoError:
+    failed = ClosedError(message: "the WebSocket closed: a write failed: " + wrote.message)
+    now ws.ended = failed
+    ws.conn.close()
+    return failed
+  wrote
+
+// Writes `frame` with a fresh mask key (RFC 6455 section 5.3).
+fn writeMasked[random](
+  conn: http.Conn
+  frame: Bytes
+  timeout_ms: int | null
+) -> null | http.HttpError | IoError:
+  masked = http.webSocketMask(frame, random.bytes(4).await!)!
+  conn.write(masked, timeout_ms)
+
+fn closeEvent(code: int, reason: str) -> http.WebSocketEvent:
+  http.WebSocketEvent(
+    kind: "close"
+    text: ""
+    data: Bytes.withCapacity(0)
+    code: code
+    reason: reason
+  )
+
+fn timedOut() -> IoError:
+  TimedOutError(message: "timed out")
+
+fn closed() -> IoError:
+  ClosedError(message: "the WebSocket is closed")
+
+// When `timeout_ms` from now passes, on `clock.monoNs()`; null for none.
+fn deadlineAfter[clock](timeout_ms: int | null) -> int | null:
+  if timeout_ms is null: return null
+  clock.monoNs().add(timeout_ms.mul(1000000, saturate), saturate)
+
+// The milliseconds left before `deadline`, rounded up so that a wait does
+// not end before it, and 0 once it has passed; null for no deadline.
+fn msLeft[clock](deadline: int | null) -> int | null:
+  if deadline is null: return null
+  left_ns = deadline.sub(clock.monoNs(), saturate)
+  if left_ns <= 0: return 0
+  whole = left_ns.sub(1, saturate) / 1000000
+  whole.add(1, saturate)
+
+// Opens a WebSocket on `conn`: writes the handshake, with a new random
+// key, and checks the server's answer (`http.webSocketAccepted`), all
+// within `timeout_ms` (null: no bound). Past it, an `IoError("timed out")`
+// of kind "timedOut". On an error it closes `conn`.
+pub fn connect[random, clock](
+  conn: http.Conn
+  hs: Handshake
+  timeout_ms: int | null
+) -> WebSocket | http.HttpError | IoError:
+  key <= random.bytes(16)
+  if key is IoError:
+    conn.close()
+    return key
+  opened = opening(conn, hs, key.base64(), deadlineAfter(timeout_ms))
+  if opened is WebSocket: return opened
+  conn.close()
+  opened
+
+fn opening[clock](
+  conn: http.Conn
+  hs: Handshake
+  key: str
+  deadline: int | null
+) -> WebSocket | http.HttpError | IoError:
+  let req = http.request("GET", hs.host, hs.target)
+  for h in hs.headers:
+    now req = req.header(h.name, h.value)
+  asked = http.webSocketRequest(req, key, hs.protocols)!
+  conn.write(http.encodeRequest(asked)!, msLeft(deadline))!
+  mut parser = http.responseParser()
+  let first = true
+  while true:
+    left = msLeft(deadline)
+    if left == 0 and not first: return timedOut()
+    now first = false
+    chunk = conn.read(readSize(), left)
+    if chunk is IoError: return chunk
+    if chunk is null:
+      return http.HttpError(message: "the connection closed before the handshake's answer")
+    found = now parser.feed(chunk)
+    if found is http.HttpError: return found
+    if found is http.Head:
+      protocol = http.webSocketAccepted(found, key, hs.protocols)!
+      mut reader = http.webSocketClientReaderWith(hs.max_message)
+      events = now reader.feed(parser.rest)
+      return WebSocket(
+        conn: conn
+        protocol: protocol
+        reader: reader
+        queue: events
+        index: 0
+        closing: false
+        ended: null
+      )
+  timedOut()

@@ -1,0 +1,317 @@
+// lsc/outbox's durable form on real processes (durable.lsc): a second
+// process on one folder (harness/worker), a SIGKILL between an attempt and
+// its settle, and the measured cost of a transaction. In a package of its
+// own because it needs `proc`, `args` and `env`, which the library does not.
+//
+//   lsc test lib/outbox_durable
+
+// targets: native
+import json
+import outbox.{Accepted, Entry, EvOffer, EvOther, Offered, Phase, Policy}
+import outbox_durable.{Durable, DurableError, abandon, begin, claim, claimPath, end, settleClaim}
+import retry
+import testing.{expect, expectEqual}
+
+fn dur(dir: str, limit: int | null = null) -> Durable<str>:
+  Durable(dir: dir, codec: json.codec<EvOffer<str> | EvOther>(), name: "test", limit_bytes: limit)
+
+describe "Durable, worker process":
+  it "runs the worker program" [fs, proc, args, env, clock]:
+    w = here() + "/harness/worker"
+    o <= proc.output("lsc", args: ["run", w, "--", "bogus"], inherit: true, timeout_ms: 200_000)
+    expect(not (o is IoError), "lsc run of the worker: " + debugText(o))!
+    if o is ProcessOutput:
+      expect(
+        o.status == 2
+        f'worker exit ${o.status}: ${o.stderr.textLossy()} ${o.stdout.textLossy()}'
+      )!
+
+describe "Durable, two processes":
+  it "never hands a live claim to another process, and sees a killed one's entry uncertain" [
+    fs
+    task
+    clock
+    random
+    proc
+    args
+    env
+  ]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    work = dir + "/box"
+    await fs.makeDirs(work)!
+    sends = dir + "/sends"
+    await fs.writeText(sends, "")!
+    d = dur(work)
+    began <= begin(d)
+    mut txn = began!
+    _ = now txn.offer(ent("K", "gK"))
+    await end(txn)!
+    a <= spawn(
+      "a"
+      dir,
+      ["hold", work, "K", dir + "/ready", dir + "/release", sends, dir + "/a.pid", "A"]
+    )
+    pa = a!
+    ready <= waitFor(dir + "/ready", 100_000)
+    aerr <= fs.readTextStrict(dir + "/a.err")
+    aout <= fs.readTextStrict(dir + "/a.out")
+    expect(ready, "process A claimed K: " + debugText(aerr) + debugText(aout))!
+    // K2 is offered after: this process may claim it, and not K.
+    began2 <= begin(d)
+    mut t2 = began2!
+    _ = now t2.offer(ent("K2", "gK2"))
+    await end(t2)!
+    got <= claimAll(d, d0)
+    claimed = got!
+    keys = claimed.map(c => c.entry.key)
+    expectEqual(keys, ["K2"])!
+    for c in claimed:
+      await fs.appendText(sends, f'B ${c.entry.key}\n')!
+      _ <= settleClaim(d, c, Accepted(), pol(), d0 + 1)
+    seen <= peek(d, "K")
+    expect((seen! ?: ent("x", "x")).marked, "K is still A's, marked")!
+    // SIGKILL A mid-request.
+    pidtext <= fs.readTextStrict(dir + "/a.pid")
+    killed <= proc.output("/bin/sh", args: ["-c", "kill -9 " + pidtext!.trim()], timeout_ms: 10_000)
+    expectEqual(killed!.status, 0)!
+    status <= pa.wait()
+    _ = status
+    // The next transaction: K is uncertain, not marked, its group free.
+    after <= peek(d, "K")
+    ek = (after! ?: ent("x", "x"))
+    expectEqual(ek.marked, false)!
+    expectEqual(ek.uncertain, true)!
+    expectEqual(ek.phase, Phase.sending)!
+    got2 <= claimAll(d, d0)
+    claimed2 = got2!
+    expectEqual(claimed2.map(c => c.entry.key), ["K"])!
+    for c in claimed2:
+      expectEqual(c.entry.uncertain, true)!
+      // The caller's reconciliation: A's send is on record, so B does not
+      // send it again.
+      before <= sendsOf(sends)
+      expect(before.contains("A K"), "A's send is on record")!
+      _ <= settleClaim(d, c, Accepted(), pol(), d0 + 2)
+    final <= peek(d, "K")
+    expectEqual((final! ?: ent("x", "x")).phase, Phase.sent)!
+    lines <= sendsOf(sends)
+    expectEqual(lines.filter(l => l.endsWith(" K")).length(), 1)!
+    expectEqual(lines.filter(l => l.endsWith(" K2")).length(), 1)!
+    await fs.removeTree(dir)!
+
+  it "keeps a killed-later claim live across B's compaction of the log, then hands it over once, uncertain" [
+    fs
+    task
+    clock
+    random
+    proc
+    args
+    env
+  ]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    work = dir + "/box"
+    await fs.makeDirs(work)!
+    sends = dir + "/sends"
+    await fs.writeText(sends, "")!
+    d = dur(work, 1500)
+    began <= begin(d)
+    mut txn = began!
+    _ = now txn.offer(ent("K", "gK"))
+    await end(txn)!
+    a <= spawn(
+      "a"
+      dir,
+      ["hold", work, "K", dir + "/ready", dir + "/release", sends, dir + "/a.pid", "A", "1500"]
+    )
+    pa = a!
+    ready <= waitFor(dir + "/ready", 100_000)
+    aerr <= fs.readTextStrict(dir + "/a.err")
+    aout <= fs.readTextStrict(dir + "/a.out")
+    expect(ready, "process A claimed K: " + debugText(aerr) + debugText(aout))!
+    // B churns other keys on the same folder and limit until the log compacts.
+    let i = 0
+    let peak = 0
+    while i < 40:
+      b2 <= begin(d)
+      mut t2 = b2!
+      _ = now t2.offer(ent(f'o${i}', f'h${i}'))
+      now t2.settle(f'o${i}', Accepted(), d0 + 1, pol())
+      await end(t2)!
+      n <= logLines(work + "/outbox.log")
+      if n > peak: now peak = n
+      got <= claimAll(d, d0 + 2)
+      for c in got!:
+        expect(c.entry.key != "K", "B was handed K while A holds it")!
+      now i = i.add(1, saturate)
+    // 40 offer+settle transactions write at least 80 events: uncompacted the log would hold them all.
+    expect(peak < 80, f'the log compacted (peak ${peak} lines)')!
+    mid <= peek(d, "K")
+    expect((mid! ?: ent("x", "x")).marked, "K is still A's, marked")!
+    // SIGKILL A mid-request.
+    pidtext <= fs.readTextStrict(dir + "/a.pid")
+    killed <= proc.output("/bin/sh", args: ["-c", "kill -9 " + pidtext!.trim()], timeout_ms: 10_000)
+    expectEqual(killed!.status, 0)!
+    status <= pa.wait()
+    _ = status
+    got2 <= claimAll(d, d0 + 3)
+    claimed2 = got2!
+    expectEqual(claimed2.map(c => c.entry.key), ["K"])!
+    for c in claimed2:
+      expectEqual(c.entry.uncertain, true)!
+      before <= sendsOf(sends)
+      expect(before.contains("A K"), "A's send is on record")!
+      _ <= settleClaim(d, c, Accepted(), pol(), d0 + 4)
+    got3 <= claimAll(d, d0 + 5)
+    expectEqual(got3!.filter(c => c.entry.key == "K").length(), 0)!
+    lines <= sendsOf(sends)
+    expectEqual(lines.filter(l => l.endsWith(" K")).length(), 1)!
+    await fs.removeTree(dir)!
+
+  it "two processes of 100 offer-claim-settle transactions send no key twice and settle all" [
+    fs
+    task
+    clock
+    random
+    proc
+    args
+    env
+  ]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    work = dir + "/box"
+    await fs.makeDirs(work)!
+    sends = dir + "/sends"
+    await fs.writeText(sends, "")!
+    r1 <= spawn("p1", dir, ["churn", work, "p1", "100", "50", sends, dir + "/p1.pid"])
+    p1 = r1!
+    r2 <= spawn("p2", dir, ["churn", work, "p2", "100", "50", sends, dir + "/p2.pid"])
+    p2 = r2!
+    s1 <= p1.wait()
+    s2 <= p2.wait()
+    e1 <= fs.readTextStrict(dir + "/p1.err")
+    e2 <= fs.readTextStrict(dir + "/p2.err")
+    expectEqual(s1, 0)!
+    expectEqual(s2, 0)!
+    expect(e1 is str and not e1.contains("worker"), "p1: " + debugText(e1))!
+    expect(e2 is str and not e2.contains("worker"), "p2: " + debugText(e2))!
+    lines <= sendsOf(sends)
+    mut counts = Map<str, int>()
+    for l in lines:
+      key = l.split(" ").get(1) ?: ""
+      now counts[key] = counts.getOr(key, 0).add(1, saturate)
+    expectEqual(counts.length(), 250)!
+    for k in counts.keys():
+      expectEqual(counts.getOr(k, 0), 1)!
+    began <= begin(dur(work))
+    r = began!
+    expectEqual(r.box.entries.length(), 250)!
+    for e in r.box.entries:
+      expectEqual(e.phase, Phase.sent)!
+    await abandon(r)
+    await fs.removeTree(dir)!
+
+describe "Durable, measured":
+  it "times a transaction that writes one attempt and a full replay at 100 and 1000 entries" [
+    fs
+    task
+    clock
+    random
+    log
+  ]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    d = dur(dir)
+    let have = 0
+    for target in [100, 1000]:
+      // Grow the outbox to `target` entries, in batches of 50.
+      while have < target:
+        began <= begin(d)
+        mut txn = began!
+        let j = 0
+        while j < 50:
+          _ = now txn.offer(ent(f'm${have}', f'mg${have}'))
+          now have = have.add(1, saturate)
+          now j = j.add(1, saturate)
+        await end(txn)!
+      // A read-only transaction: lock + replay + fold, nothing written.
+      t0 = clock.monoNs()
+      let reps = 0
+      while reps < 20:
+        began <= begin(d)
+        await abandon(began!)
+        now reps = reps.add(1, saturate)
+      t1 = clock.monoNs()
+      await note(
+        f'outbox durable: ${have} entries: a full replay per transaction (lock, open, fold, release): ${t1.sub(t0, saturate) / 20 / 1000} us'
+      )
+      // A transaction that claims one entry and writes its EvAttempt.
+      let ns = 0
+      let n = 0
+      while n < 10:
+        began <= begin(d)
+        mut txn = began!
+        t2 = clock.monoNs()
+        got <= now txn.claim(d0, 1)
+        cl = got!
+        await end(txn)!
+        t3 = clock.monoNs()
+        now ns = ns.add(t3.sub(t2, saturate), saturate)
+        for c in cl:
+          _ <= settleClaim(d, c, Accepted(), pol(), d0 + 1)
+        now n = n.add(1, saturate)
+      await note(
+        f'outbox durable: ${have} entries: claim + EvAttempt written and synced (writer task, append, fsync, stop): ${ns / 10 / 1000} us'
+      )
+    await fs.removeTree(dir)!
+
+  it "times a transaction after a long history of 5,000 settled and pruned keys" [
+    fs
+    task
+    clock
+    random
+    log
+  ]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    d = dur(dir)
+    let i = 0
+    while i < 50:
+      began <= begin(d)
+      mut txn = began!
+      let j = 0
+      while j < 100:
+        k = f'h${i}-${j}'
+        _ = now txn.offer(ent(k, "g-" + k))
+        now txn.settle(k, Accepted(), d0 + i, pol())
+        now j = j.add(1, saturate)
+      now txn.prune([], d0 + i + 10, 1)
+      await end(txn)!
+      now i = i.add(1, saturate)
+    // One live key, then claim it after that history.
+    began <= begin(d)
+    mut seed = began!
+    _ = now seed.offer(ent("live", "live-g"))
+    await end(seed)!
+    t0 = clock.monoNs()
+    let n = 0
+    while n < 10:
+      began2 <= begin(d)
+      await abandon(began2!)
+      now n = n.add(1, saturate)
+    t1 = clock.monoNs()
+    began3 <= begin(d)
+    mut txn3 = began3!
+    t2 = clock.monoNs()
+    got <= now txn3.claim(d0, 1)
+    cl = got!
+    await end(txn3)!
+    t3 = clock.monoNs()
+    for c in cl:
+      _ <= settleClaim(d, c, Accepted(), pol(), d0 + 1)
+    logfile <= fs.readTextStrict(dir + "/outbox.log")
+    await note(
+      f'outbox durable: after 5000 settled keys (log ${(logfile!).length()} bytes): full replay per transaction ${t1.sub(t0, saturate) / 10 / 1000} us, claim + EvAttempt synced ${t3.sub(t2, saturate) / 1000} us'
+    )
+    await fs.removeTree(dir)!

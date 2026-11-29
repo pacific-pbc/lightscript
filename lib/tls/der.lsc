@@ -1,0 +1,220 @@
+// A strict DER reader (ITU-T X.690, sections 8 and 10) for the
+// certificates of docs/l8-tls.md, part 5. DER only, never BER:
+//
+// 1. a tag fits one byte: the high tag number form (tag number 31) is
+//    refused, and so is a tag of 0, BER's end of contents;
+// 2. a length is definite and in the fewest bytes: no indefinite length
+//    (0x80), no long form for a length under 128, no leading zero byte,
+//    and at most 3 length bytes, since a certificate is at most
+//    `maxCertificateLength()` bytes;
+// 3. an element ends inside its parent, and a parent holds nothing after
+//    its last element;
+// 4. a universal type that DER encodes as primitive (a string, an INTEGER,
+//    a BOOLEAN) is never constructed, and a SEQUENCE or SET is never
+//    primitive;
+// 5. a BOOLEAN is 0x00 or 0xff, an INTEGER has no redundant leading byte,
+//    a NULL is empty, a BIT STRING has its unused-bits octet and its
+//    unused bits are 0 to 7 and zero, and an OBJECT IDENTIFIER's
+//    subidentifiers have no leading 0x80 byte.
+//
+// Not checked: the order of a SET OF's elements (X.690 11.6), as Go does
+// not check it. Names compare byte for byte, so the order changes no
+// verdict (docs/l8-tls.md, part 5, decision 13).
+//
+// `checkDer` holds a whole certificate to these rules, nesting at most
+// `maxDerDepth()` levels deep, and then the value of each extension that
+// x509.lsc reads, which sits opaque inside an OCTET STRING; the readers
+// below then take the fields they need. Every loop moves forward through a
+// bounded input, so any input ends in a value or a `TlsError`, in time in
+// proportion to its length.
+
+// The most bytes one certificate may take. TLS 1.3 allows 2^24 - 1
+// (RFC 8446, section 4.4.2); real certificates take a few KB. A larger
+// one is refused before it is read.
+fn maxCertificateLength() -> int:
+  65535
+
+// The deepest nesting of constructed elements `checkDer` follows. A
+// certificate's deepest field is an attribute of a directoryName inside a
+// name constraint, inside 12 constructed elements (an extension's value
+// counts the 5 around its OCTET STRING).
+fn maxDerDepth() -> int in 0..32:
+  16
+
+// A certificate that does not parse: bad_certificate, with the byte
+// offset of the first problem.
+fn malformed(what: str, at: int) -> TlsError:
+  TlsError(
+    alert: alertBadCertificate()
+    message: "malformed certificate: " + what + " at byte " + at.text()
+  )
+
+// One DER element of an input: its tag byte, and where its content starts
+// and ends.
+struct Tlv:
+  // The identifier byte: class (2 bits), constructed (1 bit), number.
+  tag: int in 0..255
+  // The offset of the identifier byte.
+  start: int
+  // The offset of the first content byte.
+  body: int
+  // The offset just past the last content byte.
+  end: int
+
+// The element that starts at `at` and must end by `limit`, which is at
+// most `b.length()`.
+fn readTlv(b: Bytes, at: int, limit: int) -> Tlv | TlsError:
+  if at >= limit: return malformed("a missing element", at)
+  tag = b.get(at) ?: return malformed("a truncated element", at)
+  if int(tag).bitAnd(31) == 31: return malformed("a tag number above 30", at)
+  if tag == 0: return malformed("an end-of-contents marker (BER)", at)
+  first = b.get(at.add(1, saturate)) ?: return malformed("a truncated length", at)
+  let length = int(first)
+  let body = at.add(2, saturate)
+  if first >= 128:
+    count = int(first) - 128
+    if count == 0: return malformed("an indefinite length (BER)", at)
+    if count > 3: return malformed("a length of more than 3 bytes", at)
+    now length = 0
+    let i = 0
+    while i < count:
+      next = b.get(body) ?: return malformed("a truncated length", at)
+      now length = length.shiftLeft(8, wrap).bitOr(int(next))
+      now body = body.add(1, saturate)
+      now i = i + 1
+    // The fewest bytes: a long form only from 128, and no leading zero.
+    if length < 128:
+      return malformed("a long-form length under 128", at)
+    if count >= 2 and length < 256: return malformed("a length with a leading zero byte", at)
+    if count == 3 and length < 65536: return malformed("a length with a leading zero byte", at)
+  end = body.add(length, saturate)
+  if end > limit: return malformed("an element longer than its parent", at)
+  Tlv(tag: int(tag), start: at, body: body, end: end)
+
+// The element at `at`, which must have tag `tag`.
+fn readTag(b: Bytes, at: int, limit: int, tag: int in 0..255, what: str) -> Tlv | TlsError:
+  t = readTlv(b, at, limit)!
+  if t.tag != tag: return malformed(what + " with tag " + t.tag.text() + ", not " + tag.text(), at)
+  t
+
+// The content of an element, as Bytes.
+fn content(b: Bytes, t: Tlv) -> Bytes:
+  b.slice(t.body, t.end) ?: Bytes.withCapacity(0)
+
+// The whole element, its identifier and length included.
+fn whole(b: Bytes, t: Tlv) -> Bytes:
+  b.slice(t.start, t.end) ?: Bytes.withCapacity(0)
+
+// The number of content bytes.
+fn contentLength(t: Tlv) -> int:
+  t.end.sub(t.body, saturate)
+
+// Holds the elements from `from` to `to`, and each element inside them,
+// to the DER rules at the top of this file. `depth` counts the constructed
+// elements around them.
+fn checkDer(b: Bytes, from: int, to: int, depth: int in 0..32) -> null | TlsError:
+  let at = from
+  while at < to:
+    t = readTlv(b, at, to)!
+    if t.tag.bitAnd(32) != 0:
+      // Universal types other than SEQUENCE and SET are primitive in DER.
+      if t.tag < 64 and t.tag != 48 and t.tag != 49:
+        return malformed("a constructed form of a primitive type (BER)", at)
+      if depth >= maxDerDepth():
+        return malformed("elements nested more than " + maxDerDepth().text() + " deep", at)
+      checkDer(b, t.body, t.end, depth + 1)!
+    else:
+      // SEQUENCE and SET are always constructed (X.690 8.9.1 and 8.11.1).
+      if t.tag == 16 or t.tag == 17:
+        return malformed("a SEQUENCE or SET in primitive form", at)
+      checkPrimitive(b, t)!
+    now at = t.end
+  null
+
+// The DER rules for the content of a primitive universal element.
+fn checkPrimitive(b: Bytes, t: Tlv) -> null | TlsError:
+  n = contentLength(t)
+  first = b.get(t.body)
+  if t.tag:
+    | == 1:
+      (
+        // BOOLEAN: one byte, 0x00 or 0xff (X.690 11.1).
+        if n != 1 or (first != uint8(0) and first != uint8(255)):
+          return malformed("a BOOLEAN that is not 0x00 or 0xff", t.start)
+      )
+    | == 2:
+      // INTEGER: at least one byte, and no redundant leading byte (8.3.2).
+      if n == 0:
+        return malformed("an empty INTEGER", t.start)
+      if n > 1:
+        second = b.get(t.body.add(1, saturate)) ?: uint8(0)
+        if first == uint8(0) and second < 128:
+          return malformed("an INTEGER with a leading zero byte", t.start)
+        if first == uint8(255) and second >= 128:
+          return malformed("an INTEGER with a leading 0xff byte", t.start)
+    | == 3:
+      // BIT STRING: the count of unused bits, 0 to 7 and 0 when empty,
+      // and those bits zero (11.2.1).
+      // An empty content has no unused-bits octet (X.690 8.6.2); `first`
+      // would then be the next element's first byte.
+      if n == 0:
+        return malformed("a BIT STRING with no unused-bits octet", t.start)
+      unused = first ?: return malformed("a BIT STRING with no unused-bits octet", t.start)
+      if unused > 7: return malformed("a BIT STRING with more than 7 unused bits", t.start)
+      if n == 1 and unused != 0: return malformed("an empty BIT STRING with unused bits", t.start)
+      if n > 1:
+        last = b.get(t.end.sub(1, saturate)) ?: uint8(0)
+        mask = 1.shiftLeft(int(unused), wrap).sub(1, wrap)
+        if int(last).bitAnd(mask) != 0:
+          return malformed("a BIT STRING with unused bits set", t.start)
+    | == 5: (if n != 0: return malformed("a NULL with content", t.start))
+    | == 6: checkOid(b, t)!
+    | else: pass
+  null
+
+// An OBJECT IDENTIFIER: at least one byte, each subidentifier in the
+// fewest bytes (8.19.2), and the last byte ends a subidentifier.
+fn checkOid(b: Bytes, t: Tlv) -> null | TlsError:
+  if t.end <= t.body: return malformed("an empty OBJECT IDENTIFIER", t.start)
+  let at = t.body
+  let starts = true
+  while at < t.end:
+    x = b.get(at) ?: return malformed("a truncated OBJECT IDENTIFIER", t.start)
+    if starts and x == uint8(128):
+      return malformed("an OBJECT IDENTIFIER with a padded subidentifier", t.start)
+    now starts = x < 128
+    now at = at.add(1, saturate)
+  if not starts: return malformed("a truncated OBJECT IDENTIFIER", t.start)
+  null
+
+// The children of a constructed element, in order, which must fill it.
+// `checkDer` has held their encoding to DER.
+fn children(b: Bytes, parent: Tlv) -> List<Tlv> | TlsError:
+  mut out: List<Tlv> = []
+  let at = parent.body
+  while at < parent.end:
+    t = readTlv(b, at, parent.end)!
+    now out.push(t)
+    now at = t.end
+  out
+
+// A BOOLEAN's value. DER writes TRUE as 0xff.
+fn boolValue(b: Bytes, t: Tlv) -> bool:
+  b.get(t.body) == uint8(255)
+
+// A non-negative INTEGER of at most 4 content bytes, as an int; a larger
+// one gives `cap`. Negative values, and an empty INTEGER (which `checkDer`
+// has refused already), give null.
+fn smallUint(b: Bytes, t: Tlv, cap: int in 0..2147483647) -> int | null:
+  if t.end <= t.body: return null
+  first = b.get(t.body) ?: return null
+  if first >= 128: return null
+  if contentLength(t) > 5: return cap
+  let value = 0
+  let at = t.body
+  while at < t.end:
+    x = b.get(at) ?: return null
+    now value = value.shiftLeft(8, wrap).bitOr(int(x))
+    now at = at.add(1, saturate)
+  if value > cap: return cap
+  value

@@ -1,0 +1,1133 @@
+// The encode cache's x86_64 side: a unit of ops (`unitEnd`: a function,
+// or a checked entry with its body) keyed by what its encoding reads, and
+// its encoding kept as bytes that go anywhere in a part.
+// lsc2's encode_cache.lsc keeps the entries between builds, and gives a part the
+// ones the last build of the program made (`X86Keep`).
+//
+// A part's bytes do not depend on where it sits: every branch, call and
+// rip-relative address is a rel32 that waits in a fixup for its label
+// (x86_64/labels.lsc), and each unit starts on a `codeAlign()` boundary,
+// on 64 where it has a small loop, or a fixed distance past a wider one
+// its `asm` asks for (`startAlign`, `startPhase`), so its padding is the same wherever it starts. What a
+// unit's bytes do depend on, its key holds (`unitKey`): its ops, with
+// each number that names a function, an op label, a data item or a
+// string written as the unit's own (its slot: the order it is first
+// named in, as `KeptLabels` refs name labels), so a kept unit serves a
+// build whose numbers moved; and what the encoder reads of `X86` by such a
+// number other than a label: the string's size and the thread-local
+// item's offset, which go in the code as numbers.
+//
+// A constant that a call passes and a function's marker site are numbers
+// the code holds too, and lowering numbers locations in one sequence for
+// the whole program (lower_jobs.lsc, `placedLocation`), so an edit that
+// adds a location moves the sites of every later function and the
+// location every later allocation and `trace_add` passes. Each such
+// number that fits 32 bits is in the key as its slot too (`KeySlots.lits`:
+// the order the unit first passes each value), and its 32 bits in the
+// entry as zeros with their offset, which a splice writes with this
+// build's value (`litsWritten`): the encoder loads such a constant with
+// `movRI`'s 32-bit form and a site into its marker's word, whatever their
+// value, and notes where (target_x86_64.lsc, `litNoted`, `markerNoted`).
+// A unit whose notes do not match its slots exactly is not recorded.
+//
+// The units' bytes and labels are recorded only when every label they
+// name or place is one of the unit's slots or its own
+// (`x86_64.labelsSince`), so a label the key does not hold keeps nothing.
+
+import x86_64
+
+// What a part may keep and reuse: `mode` is "off", "on" or "verify"
+// (lsc2's `LSC_ENCODE_CACHE`), `prefix` the key's first fields (the
+// cache's version, lsc2's identity and the build's settings, made by
+// `x86KeepPrefix`), and `kept` each kept unit's entry by its key. Under
+// "on", one kept unit in `sample` (a power of two; 0 for none), picked by
+// its place and `seed`, which each build draws afresh, is encoded again
+// and compared rather than spliced in (`keepSampled`); so is, under lsc2's
+// early cutoff, about one kept byte in `cutoff_every` (1 for every unit; 0
+// for none), drawn unit by unit in each part while that share of the
+// part's kept bytes is not yet covered, by a draw the encoder's digest
+// `cutoff_salt`, the build's `seed` and the key of the part's first kept unit seed
+// (`keepCutoffState`, `keepCutoffDue`).
+pub struct X86Keep:
+  mode: str
+  prefix: Bytes
+  kept: Map<str, Bytes>
+  sample: int = 0
+  seed: int = 0
+  cutoff_every: int = 0
+  cutoff_salt: str = ""
+
+pub fn noX86Keep() -> X86Keep:
+  X86Keep(mode: "off", prefix: Bytes(), kept: Map<str, Bytes>())
+
+// The share of kept units a build under "on" encodes again and compares:
+// one in 32, about 3% more encoding, so a key that misses an input shows
+// as a unit that differs (lsc2's `executableRuns` then encodes every unit
+// afresh), not only under "verify": in the build where it first bites
+// when many units share it, and in about 32 builds when one unit alone
+// reaches it.
+pub fn keepSample() -> int:
+  32
+
+// The first fields of every unit's key in a build: the format of keys and
+// entries (`keepFormat`), the identity `own` lsc2 passes (its own, so a
+// new lsc keys every unit afresh, or under early cutoff its encode reach
+// identity), whether the register allocator runs, whether functions
+// get a marker (`X86.sites`, from `start`), where frames are built and
+// what boundary functions start on (`funcAlign`).
+pub fn x86KeepPrefix(own: str, regalloc: bool, start: X86Start) -> Bytes:
+  mut out = Bytes.withCapacity(128)
+  keyText(mut out, "lsc2-encode-keep x86_64")
+  keyInt(mut out, keepFormat())
+  keyText(mut out, own)
+  keyBool(mut out, regalloc)
+  keyBool(mut out, start.g.sites.length() > 0)
+  // `--frame-region` changes where frames are built (`frameRegion`).
+  keyBool(mut out, start.g.frame_region)
+  // `LSC_FUNC_ALIGN` changes where functions start (`funcAlign`).
+  keyBool(mut out, start.g.func_align)
+  out
+
+// The format of keys and entries: a change to either, or to what a key
+// holds, takes a new number. 7: an `EqualBytes` op, key 35. 8: the
+// prefix's `func_align`.
+fn keepFormat() -> int:
+  8
+
+// A unit a part encoded and recorded, to keep: its key and its entry.
+pub struct X86KeptUnit:
+  key: str
+  entry: Bytes
+
+// A part (`x86Part`'s), with what it did with the kept units: the units
+// it encoded and recorded (`stored`), the keys of the kept units it used
+// (spliced in, or compared and found the same), how many units could be
+// keyed (`units`), how many it took from `kept` (`hits`), how many kept
+// units it encoded again and found the same (`checked`: each under
+// "verify", a sample under "on"), and how many of those under "on"
+// differed (`differed`), whose own encoding the part holds; and how many
+// `startPhase` trial encodes it ran for a unit's start (`trials`: none for
+// a unit spliced in, whose entry holds its phase, `KeptUnit.phase`).
+pub struct X86KeptPart:
+  part: X86Part
+  stored: List<X86KeptUnit>
+  used: List<str>
+  units: int
+  hits: int
+  checked: int
+  differed: int
+  // The keyed units `kept` held an entry for, and how many of those early
+  // cutoff's own sample compared (`keepCutoffDue`), found the same or not.
+  found: int = 0
+  cutoff_compared: int = 0
+  trials: int = 0
+  // The bytes of the kept entries found, and of those early cutoff's
+  // sample drew (`keepCutoffDue`), and the seed that moved its start
+  // (`X86Keep.seed`), for the log line.
+  found_bytes: int = 0
+  cutoff_bytes: int = 0
+  cutoff_seed: int = 0
+  // The key of the kept unit that seeded the part's draw
+  // (`keepCutoffState`; "" for a part with none), and the keys of the
+  // units the draw took, in order, so a test reads which units a part drew.
+  cutoff_part: str = ""
+  cutoff_keys: List<str> = []
+  // Where the part's one-in-`sample` check is moved, from its first keyed
+  // unit's key (`keepSampleOffset`), so a test reads it.
+  sample_offset: int = 0
+
+// `x86Part` of ops `first` to `end` of `c`, with each unit (`unitEnd`)
+// whose key `keep.kept` holds spliced in from its entry rather than
+// encoded, under "on"; each other unit encoded and recorded. A kept entry
+// that does not decode or fit (`x86_64.keptFits`) is encoded again and
+// replaced. Under "verify" every unit is encoded, and one whose kept entry
+// differs from its recording is an error; under "on" a sample is
+// (`keepSampled`), and one that differs is counted. The bytes and labels
+// are `x86Part`'s either way.
+pub fn x86PartKept(
+  start: X86Start
+  c: Code
+  first: int
+  end: int
+  regalloc: bool
+  keep: X86Keep
+) -> X86KeptPart | CodegenError | x86_64.LabelError:
+  g = start.g
+  ops = c.ops
+  mut code = Bytes.withCapacity(4096)
+  mut labels = x86_64.partLabels(start.labels)
+  // The part's byte 0 loads this far past its boundary (`x86Part`): the
+  // phase of its first unit, found at the first pass of the loop below,
+  // from that unit's entry where it is kept.
+  let part_base: int in 0..63 = 0
+  mut stored: List<X86KeptUnit> = []
+  mut used: List<str> = []
+  let units = 0
+  let hits = 0
+  let checked = 0
+  let differed = 0
+  let kept_found = 0
+  let cutoff_compared = 0
+  let trials = 0
+  // Early cutoff's draw in this part: its state and the kept bytes it lets
+  // pass before its first draw, both seeded at the part's first kept unit
+  // (`keepCutoffState`), the kept bytes seen so far and the bytes drawn.
+  let cut_seeded = false
+  let cut_state = 0
+  let cut_start = 0
+  let cut_part = ""
+  mut cut_keys: List<str> = []
+  // The one-in-`sample` check's offset in this part, set at its first keyed
+  // unit (`keepSampleOffset`).
+  let sample_seeded = false
+  let sample_offset = 0
+  let found_bytes = 0
+  let cut_bytes = 0
+  let mut lits: List<int> = []
+  mut frame_marks: List<int> = []
+  mut key_bytes = Bytes.withCapacity(4096)
+  now key_bytes.append(keep.prefix)
+  prefix_length = keep.prefix.length()
+  let at = first
+  while at < end:
+    // A keyed unit's end and alignment come from its key's walk
+    // (`unitKey`), so its ops are walked once, not three times.
+    keyed = if keep.mode == "off" or not unitStart(ops, at):
+      null
+    else:
+      unitKey(g, ops, at, end, mut key_bytes, prefix_length)
+    next = if keyed is UnitKey: keyed.end else: unitEnd(ops, at, end)
+    if keyed is UnitKey:
+      align = keyed.align
+      wide = keyed.wide
+      now units = units.add(1, saturate)
+      kept = keep.kept.get(keyed.key)
+      // Early cutoff compares a kept unit when the part's draw is due
+      // (`keepCutoffDue`): by its entry's bytes, so the share of bytes
+      // encoded again, and with it the time, holds whichever units an
+      // edit changed.
+      let cut = false
+      if kept is Bytes:
+        now kept_found = kept_found.add(1, saturate)
+        weight = kept.length()
+        // Seeded once, by the first kept unit's key, not the part's first
+        // op, which is 0 for each run's part (`runPieces`): every run's part
+        // would draw alike.
+        if not cut_seeded:
+          now cut_state = keepCutoffState(keep.cutoff_salt, keep.seed, keyed.key)
+          now cut_start = keepCutoffStart(cut_state, keep.cutoff_every)
+          now cut_part = keyed.key
+          now cut_seeded = true
+        now found_bytes = found_bytes.add(weight, saturate)
+        now cut_state = keepCutoffNext(cut_state)
+        due = keepCutoffDue(
+          cut_bytes
+          found_bytes
+          cut_start
+          keep.cutoff_every
+          keepCutoffGate(cut_state)
+        )
+        if due:
+          now cut = true
+          now cut_bytes = cut_bytes.add(weight, saturate)
+          now cut_keys.push(keyed.key)
+      if not sample_seeded:
+        now sample_offset = keepSampleOffset(keyed.key)
+        now sample_seeded = true
+      check = keep.mode == "verify" or keepSampled(keep, at.add(sample_offset, saturate)) or cut
+      // The kept unit to splice in, under "on" where it is not one of the
+      // sample: its entry decodes and fits.
+      let usable: KeptUnit | null = null
+      if keep.mode == "on" and not check:
+        if entry := kept:
+          if unit := keptOf(entry):
+            if (
+              x86_64.keptFits(labels, unit.labels, keyed.slots, unit.code.length())
+              and litsFit(unit, keyed.vals)
+            ):
+              now usable = unit
+      // Each unit starts on its boundary, or `startPhase` past it
+      // (`emitUnit`, at its `Enter`; `startAlign`), here before its bytes
+      // go in, so its offsets count from there. A spliced unit's phase is
+      // in its entry; any other unit whose `asm` asks for more than
+      // `codeAlign()` (`UnitKey.wide`) is found once, by a trial encode, and
+      // the rest start at phase 0.
+      let phase: int in 0..63 = 0
+      if wide:
+        if usable is KeptUnit:
+          now phase = usable.phase
+        else:
+          now phase = startPhase(g, ops, at, regalloc, labels)!
+          now trials = trials.add(1, saturate)
+      if at == first: now part_base = phase
+      alignPhase(mut code, part_base, align, phase)
+      unit_start = code.length()
+      let spliced = false
+      if usable is KeptUnit:
+        now code.append(usable.code)
+        litsWritten(mut code, unit_start, usable.lits, keyed.vals)
+        x86_64.spliceLabels(mut labels, usable.labels, unit_start, keyed.slots)!
+        for p in usable.frame_marks:
+          now frame_marks.push(p.add(unit_start, saturate))
+        now hits = hits.add(1, saturate)
+        now used.push(keyed.key)
+        now spliced = true
+      if not spliced:
+        mark = x86_64.labelsMark(labels)
+        now lits = []
+        mut unit_frame_marks: List<int> = []
+        emitUnit(
+          g
+          ops
+          at
+          next
+          regalloc
+          part_base
+          phase
+          mut code
+          mut labels
+          mut lits
+          mut unit_frame_marks
+        )!
+        for p in unit_frame_marks:
+          now frame_marks.push(p)
+        recorded = recordUnit(code, unit_start, labels, mark, keyed, lits, phase, unit_frame_marks)
+        let same = false
+        if entry := kept:
+          now same = recorded is Bytes and recorded == entry
+          if check and cut: now cutoff_compared = cutoff_compared.add(1, saturate)
+          if check:
+            if same:
+              now checked = checked.add(1, saturate)
+              now used.push(keyed.key)
+            elif keep.mode == "verify":
+              return CodegenError(
+                message: f'lsc2\'s encode cache kept other code for the unit at op ${at} than encoding it again gives (LSC_ENCODE_CACHE=verify)'
+              )
+            else:
+              now differed = differed.add(1, saturate)
+        if recorded is Bytes and not same:
+          now stored.push(X86KeptUnit(key: keyed.key, entry: recorded))
+    else:
+      // Only the part's first unit is found here: any other unkeyed unit
+      // finds its own at its `Enter` (`emitUnit`).
+      let phase: int in 0..63 | null = null
+      if at == first:
+        found = startPhase(g, ops, at, regalloc, labels)!
+        if asmAlignIn(ops, at) > codeAlign(): now trials = trials.add(1, saturate)
+        now part_base = found
+        now phase = found
+      now lits = []
+      emitUnit(
+        g
+        ops
+        at
+        next
+        regalloc
+        part_base
+        phase
+        mut code
+        mut labels
+        mut lits
+        mut frame_marks
+      )!
+    now at = next
+  X86KeptPart(
+    part: X86Part(
+      code: code
+      labels: labels
+      align: startAlign(g, ops, first)
+      phase: part_base
+      frame_marks: frame_marks
+    )
+    stored: stored
+    used: used
+    units: units
+    hits: hits
+    checked: checked
+    differed: differed
+    found: kept_found
+    cutoff_compared: cutoff_compared
+    trials: trials
+    found_bytes: found_bytes
+    cutoff_bytes: cut_bytes
+    cutoff_seed: keep.seed
+    cutoff_part: cut_part
+    cutoff_keys: cut_keys
+    sample_offset: sample_offset
+  )
+
+// The state of early cutoff's draw in a part whose first kept unit has the
+// key `part`: from the sha256 of the encoder's digest `salt` (an encoder
+// change draws other units), the build's `seed` (each build draws others,
+// so a kept unit is not left unchecked build after build) and `part`, so
+// two parts whose first kept units differ draw apart even where both start
+// at op 0. The same three draw
+// the same units, so the log line's encoder and seed name a build's draw.
+pub fn keepCutoffState(salt: str, seed: int, part: str) -> int:
+  drawn = hash.sha256(f'${salt} ${seed} ${part}'.bytes()).finish().hex()
+  head = int.parse(drawn.slice(0, 15) ?: "", radix: 16)
+  if head is ParseError: return 1
+  head
+
+// The draw's next state: a 64-bit linear congruential step, one per kept
+// unit, cheap beside the unit's encode.
+pub fn keepCutoffNext(state: int) -> int:
+  state.mul(6364136223846793005, wrap).add(1442695040888963407, wrap)
+
+// The kept bytes a part lets pass before its draw may take a unit: 0 to
+// 16 times `every`, by `state`, so a part of a few small units is drawn in
+// about one build in `every`, not every build.
+pub fn keepCutoffStart(state: int, every: int) -> int:
+  if every <= 1: return 0
+  state.shiftRight(40).bitAnd(1023).mul(every, saturate).mul(16, saturate) / 1024
+
+// Whether `state` lets the draw take this unit when it is due: one unit in
+// 16, so which unit a due draw takes moves from build to build rather than
+// always the first past the share.
+pub fn keepCutoffGate(state: int) -> bool:
+  state.shiftRight(59).bitAnd(15) == 0
+
+// Whether early cutoff's draw takes the next kept unit of a part, where
+// `found` kept bytes are seen with it and `drawn` were drawn before it:
+// every unit where `every` is 1, none where it is 0 or less; else when
+// `gate` lets it (`keepCutoffGate`) and the drawn bytes stay under one in
+// `every` of those seen past the part's `start` (`keepCutoffStart`). So a
+// part's drawn bytes stay at about one in `every` of its kept bytes, at
+// most one unit over, whichever units an edit changed: a struct field's
+// change moves many units' bytes, not their sizes.
+pub fn keepCutoffDue(drawn: int, found: int, start: int, every: int, gate: bool) -> bool:
+  if every <= 0: return false
+  if every == 1: return true
+  gate and drawn.mul(every, saturate).add(start, saturate) < found
+
+// Where a part's one-in-`sample` check starts, from the key of its first
+// keyed unit (a sha256 in hex): every run's part starts at op 0
+// (`runPieces`), and with the op alone each of them would check the same
+// places in a build. 0 where the key's head is not hex.
+pub fn keepSampleOffset(key: str) -> int:
+  head = int.parse(key.slice(0, 8) ?: "", radix: 16)
+  if head is ParseError: return 0
+  head
+
+// Whether, under "on", the kept unit at op `at` is one of the sample
+// encoded again and compared: one place in `keep.sample`, moved by the
+// build's `keep.seed` (each build checks other units) and by the part's
+// `keepSampleOffset`, added to `at` by the caller.
+fn keepSampled(keep: X86Keep, at: int) -> bool:
+  if keep.mode != "on" or keep.sample <= 0: return false
+  at.add(keep.seed, saturate).bitAnd(keep.sample.sub(1, saturate)) == 0
+
+// Whether a unit that starts at op `at` may be kept: it starts at an
+// `Enter` that nothing falls into. Ops before a range's first `Enter`, or a
+// body cut from its entry, are encoded every time.
+fn unitStart(ops: List<Op>, at: int) -> bool:
+  op = ops.get(at) ?: return false
+  op is Enter and not fallsInto(ops, at)
+
+// A unit's key, the sha256 of its fields (`unitKey`), and its slots: the
+// labels, by their number in this build, of the six routines and texts
+// every unit may name (`keepSpecials`), then of each function, op label,
+// data item and string the unit names, in the order it first names them;
+// and the values of its constants' slots (`KeySlots.lits`) and their uses.
+// And the unit's end, the op after its last (`unitEnd`), and its
+// `startAlign`, both found in the key's walk.
+struct UnitKey:
+  key: str
+  slots: List<int>
+  vals: List<int>
+  uses: List<int>
+  end: int
+  align: int in 1..64
+  // Whether an `asm` in it asks for more than `codeAlign()`, so that it
+  // has a phase to find (`startPhase`); `align` is also 64 for a small
+  // loop alone (`startAlign`), which starts at phase 0.
+  wide: bool
+
+// The slots of the labels `X86` names by a number, per kind: each number's
+// slot, and every slot's label. And the slots of the values the encoder
+// writes the same way whatever they are (the module's head comment): a
+// constant of 32 bits a call passes, or a marker's site, with each value's
+// slot (`lits`), each slot's value (`vals`), and each use as its op and
+// value, two ints, in order (`uses`).
+struct KeySlots:
+  funcs: Map<int, int>
+  marks: Map<int, int>
+  data: Map<int, int>
+  strings: Map<int, int>
+  labels: List<int>
+  lits: Map<int, int>
+  vals: List<int>
+  uses: List<int>
+  // An empty map each of the maps above is swapped with while it is
+  // written (`keyFunc`, `keyMark`, `keyData`, `keyString`, `litSlot`): one made per unit, not a new empty
+  // map made and released for every op keyed (about 0.2 s of T2C's
+  // encode CPU in a profile of a large program's build).
+  spare: Map<int, int>
+
+// The labels every unit may name without a number: the preamble's
+// routines and the texts `print` of a bool writes (`emitPrintBool`).
+fn keepSpecials(g: X86) -> List<int>:
+  [
+    g.print_int.id
+    g.print_bool.id
+    g.print_line.id
+    g.write_all.id
+    g.true_text.id
+    g.false_text.id
+  ]
+
+// The slot of the label of number `n` of a kind, `label`: the one it was
+// given, or the next.
+fn slotOf(mut seen: Map<int, int>, mut labels: List<int>, n: int, label: int) -> int:
+  if had := seen.get(n): return had
+  slot = labels.length()
+  now seen[n] = slot
+  now labels.push(label)
+  slot
+
+// The key of the unit that starts at op `first`, an `Enter` nothing falls
+// into (`unitStart`), and ends before `end` or the next `Enter` nothing
+// falls into, whichever is first (`unitEnd`), written into `out` after its first
+// `prefix_length` bytes, the build's (`x86KeepPrefix`); or null where an op
+// names a number `g` has no label or value for, which encoding refuses.
+// Each op is written as units_cache.lsc's `putOp` writes it, every field
+// in its order, but for these: a function, op label, data item or string
+// is written as its slot (`KeySlots`); an `Enter` adds its function's marker
+// site, a `PrintString` its string's size; and a thread-local item is
+// written as its offset from the thread pointer, which is all the encoder
+// reads of it. A new field of an op must go here too, as in `putOp`.
+// The same walk finds the unit's end, the widest `.balign` its `asm`
+// asks for and whether it has a small loop (`unitAlign`, `asmAlignIn`),
+// so none walks the unit again; where the unit
+// ends at `end` rather than at an `Enter`, `unitAlign` walks on past
+// `end` as before, which is one unit of a part.
+fn unitKey(
+  g: X86
+  ops: List<Op>
+  first: int
+  end: int
+  mut out: Bytes
+  prefix_length: int
+) -> UnitKey | null:
+  now out.truncate(prefix_length)
+  mut slots = KeySlots(
+    funcs: Map<int, int>()
+    marks: Map<int, int>()
+    data: Map<int, int>()
+    strings: Map<int, int>()
+    labels: keepSpecials(g)
+    lits: Map<int, int>()
+    vals: []
+    uses: []
+    spare: Map<int, int>()
+  )
+  sited = g.sites.length() > 0
+  let most: int in 1..64 = codeAlign()
+  mut places = Map<int, int>()
+  mut lasts = Map<int, int>()
+  let at = first
+  while at < end:
+    op = ops.get(at) ?: return null
+    // An `Enter` nothing falls into ends the unit (`unitEnd`), and gets a
+    // marker as `emitOp` gives one where it starts it.
+    entered = op is Enter and not fallsInto(ops, at)
+    if entered and at > first: break
+    if op is Asm:
+      for line in op.lines:
+        if align := asmAlign(line):
+          if align > most: now most = align
+    loopStep(mut places, mut lasts, op, at)
+    keyed = keyOp(g, mut out, mut slots, op, at, sited and entered)
+    if keyed is Unkeyed: return null
+    now at = at.add(1, saturate)
+  // The unit's own boundary (`unitAlign`), then at least `funcAlign`,
+  // as `startAlign` gives.
+  own: int in 1..64 = if at < end:
+    (if most < 64 and smallTops(places, lasts).length() > 0: 64 else: most)
+  else:
+    unitAlign(ops, first)
+  UnitKey(
+    key: hash.sha256(out).finish().hex()
+    slots: slots.labels
+    vals: slots.vals
+    uses: slots.uses
+    end: at
+    align: if own > funcAlign(g): own else: funcAlign(g)
+    wide: if at < end: most > codeAlign() else: asmAlignIn(ops, first) > codeAlign()
+  )
+
+// Why `keyOp` cannot key an op: a number with no label or value in `X86`.
+error struct Unkeyed:
+  what: str
+
+fn keyFunc(g: X86, mut out: Bytes, mut slots: KeySlots, n: int) -> null | Unkeyed:
+  label = g.entries.get(n) ?: return Unkeyed(what: "a function")
+  mut seen = slots.funcs
+  now slots.funcs = slots.spare
+  mut labels = slots.labels
+  now slots.labels = []
+  slot = slotOf(mut seen, mut labels, n, label.id)
+  now slots.funcs = seen
+  now slots.labels = labels
+  keyInt(mut out, slot)
+  null
+
+fn keyMark(g: X86, mut out: Bytes, mut slots: KeySlots, n: int) -> null | Unkeyed:
+  label = g.marks.get(n) ?: return Unkeyed(what: "an op label")
+  mut seen = slots.marks
+  now slots.marks = slots.spare
+  mut labels = slots.labels
+  now slots.labels = []
+  slot = slotOf(mut seen, mut labels, n, label.id)
+  now slots.marks = seen
+  now slots.labels = labels
+  keyInt(mut out, slot)
+  null
+
+fn keyData(g: X86, mut out: Bytes, mut slots: KeySlots, n: int) -> null | Unkeyed:
+  label = g.data.get(n) ?: return Unkeyed(what: "a data item")
+  mut seen = slots.data
+  now slots.data = slots.spare
+  mut labels = slots.labels
+  now slots.labels = []
+  slot = slotOf(mut seen, mut labels, n, label.id)
+  now slots.data = seen
+  now slots.labels = labels
+  keyInt(mut out, slot)
+  null
+
+// A string `print` prints: its slot, then its size, which the code holds.
+fn keyString(g: X86, mut out: Bytes, mut slots: KeySlots, n: int) -> null | Unkeyed:
+  label = g.strings.get(n) ?: return Unkeyed(what: "a string")
+  size = g.sizes.get(n) ?: return Unkeyed(what: "a string's size")
+  mut seen = slots.strings
+  now slots.strings = slots.spare
+  mut labels = slots.labels
+  now slots.labels = []
+  slot = slotOf(mut seen, mut labels, n, label.id)
+  now slots.strings = seen
+  now slots.labels = labels
+  keyInt(mut out, slot)
+  keyInt(mut out, size)
+  null
+
+// A thread-local item, as its offset from the thread pointer.
+fn keyThread(g: X86, mut out: Bytes, n: int) -> null | Unkeyed:
+  offset = g.threads.get(n) ?: return Unkeyed(what: "a thread-local item")
+  keyInt(mut out, offset)
+  null
+
+fn keyOp(
+  g: X86
+  mut out: Bytes
+  mut slots: KeySlots
+  op: Op
+  at: int
+  marked: bool
+) -> null | Unkeyed:
+  if op:
+    | is Enter:
+      keyInt(mut out, 0)
+      keyFunc(g, mut out, mut slots, op.index)!
+      keyInt(mut out, op.params)
+      keyInt(mut out, op.values)
+      keyInt(mut out, op.kept)
+      keyBool(mut out, op.noinline)
+      // The marker's site (`siteMarker`), where the function gets one:
+      // its slot where `markerNoted` notes it, else its value.
+      if not marked:
+        keyInt(mut out, 0)
+      else:
+        site = g.sites.get(op.index) ?: 0
+        if site >= 0 and site.to(int32, checked) is int32:
+          keyInt(mut out, 2)
+          keyInt(mut out, litSlot(mut slots, at, site))
+        else:
+          keyInt(mut out, 1)
+          keyInt(mut out, site)
+    | is Return:
+      keyInt(mut out, 1)
+      keyOperand(mut out, op.value)
+    | is Copy:
+      keyInt(mut out, 2)
+      keyInt(mut out, op.dst)
+      keyOperand(mut out, op.src)
+    | is Arith:
+      keyInt(mut out, 3)
+      keyInt(mut out, op.dst)
+      keyText(mut out, op.op)
+      keyOperand(mut out, op.a)
+      keyOperand(mut out, op.b)
+    | is Compare:
+      keyInt(mut out, 4)
+      keyInt(mut out, op.dst)
+      keyText(mut out, op.op)
+      keyOperand(mut out, op.a)
+      keyOperand(mut out, op.b)
+    | is Checked:
+      keyInt(mut out, 5)
+      keyInt(mut out, op.dst)
+      keyInt(mut out, op.flag)
+      keyText(mut out, op.op)
+      keyOperand(mut out, op.a)
+      keyOperand(mut out, op.b)
+    | is Unary:
+      keyInt(mut out, 6)
+      keyInt(mut out, op.dst)
+      keyText(mut out, op.op)
+      keyOperand(mut out, op.a)
+    | is FloatArith:
+      keyInt(mut out, 7)
+      keyInt(mut out, op.dst)
+      keyText(mut out, op.op)
+      keyOperand(mut out, op.a)
+      keyOperand(mut out, op.b)
+      keyInt(mut out, op.width)
+    | is FloatCompare:
+      keyInt(mut out, 8)
+      keyInt(mut out, op.dst)
+      keyText(mut out, op.op)
+      keyOperand(mut out, op.a)
+      keyOperand(mut out, op.b)
+      keyInt(mut out, op.width)
+    | is FloatConvert:
+      keyInt(mut out, 9)
+      keyInt(mut out, op.dst)
+      keyText(mut out, op.op)
+      keyOperand(mut out, op.a)
+    | is Select:
+      keyInt(mut out, 10)
+      keyInt(mut out, op.dst)
+      keyOperand(mut out, op.cond)
+      keyOperand(mut out, op.a)
+      keyOperand(mut out, op.b)
+    | is Place:
+      keyInt(mut out, 11)
+      keyMark(g, mut out, mut slots, op.label)!
+    | is Jump:
+      keyInt(mut out, 12)
+      keyMark(g, mut out, mut slots, op.label)!
+      keyBool(mut out, op.cold_next)
+    | is Branch:
+      keyInt(mut out, 13)
+      keyOperand(mut out, op.cond)
+      keyMark(g, mut out, mut slots, op.label)!
+      keyBool(mut out, op.when)
+    | is Call:
+      keyInt(mut out, 14)
+      keyInt(mut out, op.dst)
+      keyFunc(g, mut out, mut slots, op.callee)!
+      // A call that keeps passes nothing (`emitOp`).
+      if op.keeps:
+        keyOperands(mut out, op.args)
+      else:
+        keyPassed(mut out, mut slots, at, op.args)
+      keyBool(mut out, op.keeps)
+    | is Load:
+      keyInt(mut out, 15)
+      keyInt(mut out, op.dst)
+      keyOperand(mut out, op.addr)
+      keyInt(mut out, op.offset)
+      keyInt(mut out, op.width)
+      keyBool(mut out, op.signed)
+      keyBool(mut out, op.stable)
+    | is Store:
+      keyInt(mut out, 16)
+      keyOperand(mut out, op.addr)
+      keyInt(mut out, op.offset)
+      keyOperand(mut out, op.value)
+      keyInt(mut out, op.width)
+    | is LoadAcquire:
+      keyInt(mut out, 17)
+      keyInt(mut out, op.dst)
+      keyOperand(mut out, op.addr)
+      keyInt(mut out, op.width)
+    | is StoreRelease:
+      keyInt(mut out, 18)
+      keyOperand(mut out, op.addr)
+      keyOperand(mut out, op.value)
+      keyInt(mut out, op.width)
+    | is CompareSwap:
+      keyInt(mut out, 19)
+      keyInt(mut out, op.dst)
+      keyOperand(mut out, op.addr)
+      keyOperand(mut out, op.expected)
+      keyOperand(mut out, op.new)
+      keyInt(mut out, op.width)
+    | is AtomicUpdate:
+      keyInt(mut out, 20)
+      keyInt(mut out, op.dst)
+      keyText(mut out, op.op)
+      keyOperand(mut out, op.addr)
+      keyOperand(mut out, op.value)
+      keyInt(mut out, op.width)
+    | is FrameAddr:
+      keyInt(mut out, if op.zeroed: 21 else: 34)
+      keyInt(mut out, op.dst)
+      keyInt(mut out, op.at)
+      keyInt(mut out, op.words)
+    | is DataAddr:
+      keyInt(mut out, 22)
+      keyInt(mut out, op.dst)
+      keyData(g, mut out, mut slots, op.index)!
+    | is ThreadAddr:
+      keyInt(mut out, 23)
+      keyInt(mut out, op.dst)
+      keyThread(g, mut out, op.index)!
+    | is FuncAddr:
+      keyInt(mut out, 24)
+      keyInt(mut out, op.dst)
+      keyFunc(g, mut out, mut slots, op.callee)!
+    | is CallAddr:
+      keyInt(mut out, 25)
+      keyInt(mut out, op.dst)
+      keyPassed(mut out, mut slots, at, [op.target])
+      keyPassed(mut out, mut slots, at, op.args)
+    | is CopyBytes:
+      keyInt(mut out, 26)
+      keyOperand(mut out, op.to)
+      keyOperand(mut out, op.from)
+      keyOperand(mut out, op.bytes)
+    | is EqualBytes:
+      keyInt(mut out, 35)
+      keyInt(mut out, op.dst)
+      keyOperand(mut out, op.a)
+      keyOperand(mut out, op.b)
+      keyOperand(mut out, op.bytes)
+    | is Syscall:
+      keyInt(mut out, 27)
+      keyInt(mut out, op.dst)
+      keyInt(mut out, op.number)
+      keyOperands(mut out, op.args)
+    | is Asm:
+      keyInt(mut out, 28)
+      keyInt(mut out, op.lines.length())
+      for line in op.lines:
+        keyText(mut out, line)
+      keyInt(mut out, op.uses.length())
+      for use in op.uses:
+        keyText(mut out, use.register)
+        keyOperand(mut out, use.value)
+      keyInt(mut out, op.results.length())
+      for result in op.results:
+        keyInt(mut out, result.dst)
+        keyText(mut out, result.register)
+      keyInt(mut out, op.clobbers.length())
+      for clobber in op.clobbers:
+        keyText(mut out, clobber)
+      keyBool(mut out, op.block)
+    | is PrintString:
+      keyInt(mut out, 29)
+      keyString(g, mut out, mut slots, op.index)!
+    | is PrintBytes:
+      keyInt(mut out, 30)
+      keyOperand(mut out, op.addr)
+      keyOperand(mut out, op.length)
+    | is PrintInt:
+      keyInt(mut out, 31)
+      keyOperand(mut out, op.value)
+    | is PrintBool:
+      keyInt(mut out, 32)
+      keyOperand(mut out, op.value)
+    | is StackCheck:
+      keyInt(mut out, 33)
+      keyThread(g, mut out, op.worker)!
+      keyInt(mut out, op.limit)
+      keyInt(mut out, op.bound)
+      keyFunc(g, mut out, mut slots, op.body)!
+      keyFunc(g, mut out, mut slots, op.slow)!
+  null
+
+// A key's int: zigzag, then LEB128, so every int has one form and no two
+// lists of fields give the same bytes, as each text has its length.
+// A value under 128 is its one LEB128 byte, pushed as it is: most keyed
+// ints are, and `pushVarint`'s call for each was about 0.5 s of T2C's
+// encode CPU (in a profile of a large program's build). The bytes are the same.
+fn keyInt(mut out: Bytes, n: int):
+  z = if n >= 0:
+    n.to(uint64, wrap).shiftLeft(1, wrap)
+  else:
+    n.bitNot().to(uint64, wrap).shiftLeft(1, wrap).bitOr(1)
+  if z < 128: now out.push(z.to(uint8, wrap)) else: now out.pushVarint(z)
+
+// `keyInt`'s bytes for `n` alone, for compiler/lsc2/encode_keep.test.lsc,
+// which holds them to LEB128 of the zigzag value as `pushVarint` writes
+// it, so a key's bytes stay what they were.
+pub fn keyIntBytes(n: int) -> Bytes:
+  mut out = Bytes()
+  keyInt(mut out, n)
+  out
+
+fn keyBool(mut out: Bytes, b: bool):
+  keyInt(mut out, if b: 1 else: 0)
+
+fn keyText(mut out: Bytes, text: str):
+  keyInt(mut out, text.length())
+  now out.pushUtf8(text)
+
+fn keyOperand(mut out: Bytes, operand: Operand):
+  if operand is Lit:
+    keyInt(mut out, 1)
+    keyInt(mut out, operand.value)
+  else:
+    keyInt(mut out, 0)
+    keyInt(mut out, operand)
+
+fn keyOperands(mut out: Bytes, operands: List<Operand>):
+  keyInt(mut out, operands.length())
+  for operand in operands:
+    keyOperand(mut out, operand)
+
+// The operands a call op `at` passes, each constant of 32 bits as its slot
+// (`litSlot`), since `passArguments` and `parallelMoveLits` load it with
+// `movRI`'s 32-bit form whatever its value, and note where.
+fn keyPassed(mut out: Bytes, mut slots: KeySlots, at: int, operands: List<Operand>):
+  keyInt(mut out, operands.length())
+  for operand in operands:
+    if operand is Lit:
+      if operand.value.to(int32, checked) is int32:
+        keyInt(mut out, 2)
+        keyInt(mut out, litSlot(mut slots, at, operand.value))
+        continue
+    keyOperand(mut out, operand)
+
+// The slot of `value`, which op `at` uses: the one it was given, or the
+// next; and the use, noted.
+fn litSlot(mut slots: KeySlots, at: int, value: int) -> int:
+  mut uses = slots.uses
+  now slots.uses = []
+  now uses.push(at)
+  now uses.push(value)
+  now slots.uses = uses
+  if had := slots.lits.get(value): return had
+  slot = slots.vals.length()
+  mut lits = slots.lits
+  now slots.lits = slots.spare
+  now lits[value] = slot
+  now slots.lits = lits
+  mut vals = slots.vals
+  now slots.vals = []
+  now vals.push(value)
+  now slots.vals = vals
+  slot
+
+// A kept unit's bytes, from its first byte on a `codeAlign()` boundary
+// or `startPhase` past a wider one,
+// with zeros in the 32 bits of each value of a slot (`KeySlots.lits`);
+// its labels (`x86_64.KeptLabels`); and where those values go, as each
+// one's offset and slot, two ints (`litsWritten`); and the unit's start
+// phase (`startPhase`: 0 where it starts on a `codeAlign()` boundary), so
+// a splice does not encode the unit to find it.
+struct KeptUnit:
+  code: Bytes
+  labels: x86_64.KeptLabels
+  lits: List<int>
+  phase: int in 0..63
+  // Its frame regions' marks in `code` (target_x86_64.lsc,
+  // `X86Image.frame_marks`), from the unit's start.
+  frame_marks: List<int> = []
+
+// The entry of the unit whose code starts at `unit_start` in `code`, as
+// `labels` holds it since `mark`, with the unit's key `keyed` and the
+// encoder's notes `lits` (`litNoted`); or null where its labels cannot be
+// kept (`x86_64.labelsSince`): it named or placed a label that is neither
+// its own nor one of its slots, or two slots name one label, so a ref
+// could not say which; or where the notes are not the key's uses
+// (`litsOf`).
+fn recordUnit(
+  code: Bytes
+  unit_start: int
+  labels: x86_64.Labels
+  mark: x86_64.LabelsMark
+  keyed: UnitKey
+  lits: List<int>
+  phase: int in 0..63
+  frame_marks: List<int>
+) -> Bytes | null:
+  mut shared = Map<int, int>()
+  let s = 0
+  for id in keyed.slots:
+    if shared.has(id): return null
+    now shared[id] = s
+    now s = s.add(1, saturate)
+  kept = x86_64.labelsSince(labels, mark, unit_start, shared, keyed.slots) ?: return null
+  mut bytes = code.slice(unit_start) ?: return null
+  places = litsOf(keyed, lits, unit_start) ?: return null
+  let i = 0
+  while i.add(1, saturate) < places.length():
+    offset = places.get(i) ?: 0
+    zeroed = now bytes.setI32Le(offset, int32(0))
+    if not zeroed: return null
+    now i = i.add(2, saturate)
+  mut own: List<int> = []
+  for p in frame_marks:
+    now own.push(p.sub(unit_start, saturate))
+  entryOf(KeptUnit(code: bytes, labels: kept, lits: places, phase: phase, frame_marks: own))
+
+// Where the encoder wrote each use of a slot's value (`UnitKey.uses`), as
+// its offset from `unit_start` and its slot, two ints, from its notes
+// `lits` (op, value, offset; `litNoted`, `markerNoted`); or null where
+// the notes and the uses are not the same, op by op and value by value,
+// so some use went into the code another way, or a note is of no use.
+fn litsOf(keyed: UnitKey, lits: List<int>, unit_start: int) -> List<int> | null:
+  if lits.length().mul(2, saturate) != keyed.uses.length().mul(3, saturate): return null
+  mut wanted = Map<str, int>()
+  let i = 0
+  while i.add(1, saturate) < keyed.uses.length():
+    at = keyed.uses.get(i) ?: 0
+    value = keyed.uses.get(i.add(1, saturate)) ?: 0
+    use = f'${at} ${value}'
+    now wanted[use] = (wanted.get(use) ?: 0).add(1, saturate)
+    now i = i.add(2, saturate)
+  mut out: List<int> = []
+  now i = 0
+  while i.add(2, saturate) < lits.length():
+    at = lits.get(i) ?: 0
+    value = lits.get(i.add(1, saturate)) ?: 0
+    offset = (lits.get(i.add(2, saturate)) ?: 0).sub(unit_start, saturate)
+    use = f'${at} ${value}'
+    left = wanted.get(use) ?: 0
+    if left <= 0 or offset < 0: return null
+    now wanted[use] = left.sub(1, saturate)
+    slot = keyed.vals.indexOf(value) ?: return null
+    now out.push(offset)
+    now out.push(slot)
+    now i = i.add(3, saturate)
+  out
+
+// Whether `unit`'s values (`KeptUnit.lits`) each lie in its code and name
+// one of the `vals` slots of this build's key.
+fn litsFit(unit: KeptUnit, vals: List<int>) -> bool:
+  if unit.lits.length() % 2 != 0: return false
+  let i = 0
+  while i.add(1, saturate) < unit.lits.length():
+    offset = unit.lits.get(i) ?: return false
+    slot = unit.lits.get(i.add(1, saturate)) ?: return false
+    if offset < 0 or offset.add(4, saturate) > unit.code.length(): return false
+    if slot < 0 or slot >= vals.length(): return false
+    now i = i.add(2, saturate)
+  true
+
+// Writes into `code`, at the unit that starts at `unit_start`, this
+// build's value of each slot where the unit's entry has it (`lits`), as
+// the encoder wrote it: 32 bits, little-endian (`litNoted`,
+// `markerNoted`). `litsFit` has checked each place.
+fn litsWritten(mut code: Bytes, unit_start: int, lits: List<int>, vals: List<int>):
+  let i = 0
+  while i.add(1, saturate) < lits.length():
+    offset = lits.get(i) ?: 0
+    value = vals.get(lits.get(i.add(1, saturate)) ?: 0) ?: 0
+    _ = now code.setI32Le(unit_start.add(offset, saturate), value.to(int32, wrap))
+    now i = i.add(2, saturate)
+
+// An entry: the code's length and bytes, the count of the unit's own
+// labels, then the places, the fixups and the values' places, each list
+// its length and its ints, then the frame regions' marks
+// (`KeptUnit.frame_marks`), and last the start phase, every int LEB128.
+fn entryOf(unit: KeptUnit) -> Bytes:
+  mut out = Bytes.withCapacity(
+    unit.code.length().add(unit.labels.fixups.length().mul(3, saturate), saturate).add(16, saturate)
+  )
+  entryInt(mut out, unit.code.length())
+  now out.append(unit.code)
+  entryInt(mut out, unit.labels.fresh)
+  entryInts(mut out, unit.labels.places)
+  entryInts(mut out, unit.labels.fixups)
+  entryInts(mut out, unit.lits)
+  entryInts(mut out, unit.frame_marks)
+  entryInt(mut out, unit.phase)
+  out
+
+fn entryInt(mut out: Bytes, n: int):
+  now out.pushVarint(n.to(uint64, saturate))
+
+fn entryInts(mut out: Bytes, items: List<int>):
+  entryInt(mut out, items.length())
+  for n in items:
+    entryInt(mut out, n)
+
+// An entry's reader: where it is, and whether it has stopped making sense.
+struct EntryReader:
+  data: Bytes
+  at: int
+  bad: bool
+
+fn readInt(mut r: EntryReader) -> int:
+  if r.bad: return 0
+  decoded = r.data.varint(r.at) ?: return readBad(mut r)
+  (value, next) = decoded
+  n = value.to(int, checked) ?: return readBad(mut r)
+  now r.at = next
+  n
+
+fn readBad(mut r: EntryReader) -> int:
+  now r.bad = true
+  0
+
+fn readInts(mut r: EntryReader) -> List<int>:
+  count = readInt(mut r)
+  // Each int takes at least a byte, so a count past what is left is bad.
+  if count > r.data.length().sub(r.at, saturate):
+    readBad(mut r)
+    return []
+  mut out: List<int> = []
+  while out.length() < count and not r.bad:
+    now out.push(readInt(mut r))
+  out
+
+// The unit an entry holds (`entryOf`), or null where it is not one whole
+// entry: a miss, never an error.
+fn keptOf(entry: Bytes) -> KeptUnit | null:
+  mut r = EntryReader(data: entry, at: 0, bad: false)
+  length = readInt(mut r)
+  end = r.at.add(length, saturate)
+  code = entry.slice(r.at, end) ?: return null
+  now r.at = end
+  fresh = readInt(mut r)
+  places = readInts(mut r)
+  fixups = readInts(mut r)
+  lits = readInts(mut r)
+  frame_marks = readInts(mut r)
+  phase = readInt(mut r)
+  if r.bad or r.at != entry.length(): return null
+  for p in frame_marks:
+    if p < 0 or p >= code.length(): return null
+  if phase < 0 or phase > 63: return null
+  if places.length() % 2 != 0 or fixups.length() % 3 != 0 or lits.length() % 2 != 0: return null
+  KeptUnit(
+    code: code
+    labels: x86_64.KeptLabels(fresh: fresh, places: places, fixups: fixups)
+    lits: lits
+    phase: phase
+    frame_marks: frame_marks
+  )
+// What the encoder reads of `X86` beside a unit's ops, and how the unit's
+// key holds it (tests/compiler_lsc2_encode_cache.rs reads these lines and
+// fails on a field of `X86` with none): "slot", a label the key names by
+// its slot (`KeySlots`) and the entry by its ref; "written", a number the
+// code holds, in the key as its slot (`KeySlots.lits`) and written into
+// the code at a splice (`litsWritten`); "value", a number the code holds,
+// in the key as itself; "prefix", in every key of the build
+// (`x86KeepPrefix`); "preamble", read only where the start's code is made
+// (`x86StartSited`), which no unit holds.
+// audit X86.entries: slot (`keyFunc`)
+// audit X86.marks: slot (`keyMark`)
+// audit X86.data: slot (`keyData`)
+// audit X86.strings: slot (`keyString`)
+// audit X86.sizes: value (`keyString`)
+// audit X86.print_int: slot (`keepSpecials`)
+// audit X86.print_bool: slot (`keepSpecials`)
+// audit X86.print_line: slot (`keepSpecials`)
+// audit X86.write_all: slot (`keepSpecials`)
+// audit X86.write_failed: preamble (the print routines call it)
+// audit X86.true_text: slot (`keepSpecials`)
+// audit X86.false_text: slot (`keepSpecials`)
+// audit X86.threads: value (`keyThread`)
+// audit X86.tcb: preamble (`_start` sets the thread pointer)
+// audit X86.sites: written (an `Enter`'s marker site, by its slot and written at a splice, `litsWritten`; whether there are any, in the prefix)
+// audit X86.trial: prefix (false in every unit a build records or splices, as in every build; only `startPhase`'s trial encodes with it true, and drops those bytes)
+// audit X86.frame_region: prefix (`--frame-region`, `x86KeepPrefix`)
+// audit X86.func_align: prefix (`LSC_FUNC_ALIGN`, `x86KeepPrefix`)
+// audit X86.names: unkeyed (read only for the error at a function with no
+// label, `missingFunction`; `keyFunc` gives such a unit no key, so no kept unit holds one)

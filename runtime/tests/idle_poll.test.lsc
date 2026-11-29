@@ -1,0 +1,419 @@
+// A CPU worker with nothing to run, while a request
+// waits on a descriptor, waits on the readiness set itself and completes
+// what fired (runtime/streams.lsc, `idleWait` and `holderPass`), so the
+// thread the kernel woke runs the task. Each test runs this program again
+// as a child, with the scheduler's log on (LSC_SCHEDULER_LOG=1), whose
+// `lsc: poll wakes=` line counts the wakes a polling worker made
+// (runtime/tasks.lsc, `lsc_task_wake_moving`) and `lsc: poll breaks=` the
+// polling workers a wake reached by the poll break (`wakeWorker` at 3):
+// - a request and reply over a Unix socket, on default workers, on two and
+//   under LSC_MIGRATE_CHAOS=1, with the idle poll on (some polling wakes)
+//   and off (LSC_IDLE_POLL=0: none, today's path);
+// - on one worker, while a read stays parked so the worker polls: each
+//   sleep's end, which the readiness thread makes, must reach the polling
+//   worker by its break, within 500 ms, on its own and under chaos;
+// - every other kind of wake on two workers, while a worker may be
+//   polling, each within a bound: a channel's wake of a parked task, a
+//   spawn, sleeps, the parked read's own completion and the program's
+//   stop (whether a worker polled at each is not asked);
+// - 16 request and reply pairs at once on four workers, which must all
+//   complete, whether or not a worker polls;
+// - on one worker, children that exit while the worker polls: their exits
+//   are forwarded to the readiness thread (`lsc: poll forwarded=`).
+// Native only, as the rest of this folder.
+// targets: native
+import lsc/testing.{expect, TestFailure}
+
+fn ipChild[env]() -> bool:
+  (env.get("LSC_IP_CHILD") catch null) == "1"
+
+fn ipUnderNode(comm: str) -> bool:
+  name = comm.trim()
+  name == "node" or name == "node-MainThread"
+
+// What a child's scheduler log said: its polling wakes, poll breaks and forwarded events.
+struct IpCounts:
+  wakes: int
+  breaks: int
+  forwarded: int
+
+// The number after `start` at the beginning of a line of `text`, up to the
+// next space; 0 with no such line.
+fn ipCount(text: str, start: str) -> int:
+  for line in text.split("\n"):
+    if line.startsWith(start):
+      rest = line.slice(start.length(), line.length()) ?: ""
+      word = rest.split(" ").get(0) ?: ""
+      return int.parse(word) catch 0
+  0
+
+// Runs the test `name` again as a child with the idle poll `poll` ("1" or
+// "0"), `workers` CPU workers ("" for the default) and `chaos` for
+// LSC_MIGRATE_CHAOS: what its log counted, or a failure. Null where it
+// can't run a child (no /proc, as on macOS, or under node).
+fn ipAgain[fs, proc, env](
+  name: str
+  poll: str
+  workers: str
+  chaos: str
+) -> IpCounts | null | TestFailure:
+  comm <= fs.readTextStrict("/proc/self/comm")
+  if comm is IoError: return null
+  if ipUnderNode(comm): return null
+  mut settings: List<str> = [
+    "LSC_IP_CHILD=1"
+    "LSC_SCHEDULER_LOG=1"
+    f'LSC_IDLE_POLL=${poll}'
+    f'LSC_MIGRATE_CHAOS=${chaos}'
+  ]
+  if workers != "": now settings.push(f'LSC_CPU_WORKERS=${workers}')
+  got <= proc.output(
+    "/proc/self/exe"
+    args: ["--name", name]
+    inherit: true
+    env: settings
+    timeout_ms: 120000
+  )
+  told = f'${name}, LSC_IDLE_POLL=${poll} workers=${workers} chaos=${chaos}'
+  if got is IoError:
+    expect(false, f'${told}: ${got.message}')!
+    return null
+  expect(got.status == 0, f'${told}: ${got.stdout.textLossy()}${got.stderr.textLossy()}')!
+  log = got.stderr.textLossy()
+  IpCounts(
+    wakes: ipCount(log, "lsc: poll wakes=")
+    breaks: ipCount(log, "lsc: poll breaks=")
+    forwarded: ipCount(log, "lsc: poll forwarded=")
+  )
+
+// No polling wake, no poll break and no forwarded event with the switch off, where a child ran.
+fn ipNone(counts: IpCounts | null, what: str) -> null | TestFailure:
+  if counts is IpCounts:
+    expect(
+      counts.wakes == 0 and counts.breaks == 0 and counts.forwarded == 0
+      f'no polling with LSC_IDLE_POLL=0 ${what}'
+    )!
+  null
+
+// Answers each byte it reads with one byte, until the end.
+fn ipEcho(stream: Stream) -> null:
+  let s = stream
+  while true:
+    got <= s.read(max: 1, timeout_ms: 20000)
+    if got is not Bytes or got.length() == 0: break
+    _ <= s.write(got)
+  now s.close()
+  null
+
+// `rounds` one-byte round trips: how many it made.
+fn ipPing(stream: Stream, rounds: int) -> int:
+  let s = stream
+  let done = 0
+  while done < rounds:
+    _ <= s.write("p".bytes())
+    got <= s.read(max: 1, timeout_ms: 20000)
+    if got is not Bytes or got.length() == 0: break
+    now done = done.add(1, saturate)
+  now s.close()
+  done
+
+fn ipRounds() -> int:
+  2000
+
+// A unix socket pair in `dir`: the listener, the client end and the
+// accepted end.
+struct IpPair:
+  listener: Listener
+  client: Stream
+  served: Stream
+
+fn ipPair[net, listen](dir: str) -> IpPair | IoError:
+  made <= listen.unix(dir + "/s.sock")
+  let l = made!
+  dialed <= net.unix(dir + "/s.sock")
+  client = dialed!
+  accepted <= l.accept(timeout_ms: 10000)
+  IpPair(listener: l, client: client, served: accepted!)
+
+it "a request and reply over a socket completes with the idle poll on and off" [
+  env
+  fs
+  net
+  listen
+  task
+  clock
+  proc
+]:
+  name = "a request and reply over a socket completes with the idle poll on and off"
+  if not ipChild():
+    on <= ipAgain(name, "1", "", "0")
+    on_two <= ipAgain(name, "1", "2", "0")
+    on_chaos <= ipAgain(name, "1", "2", "1")
+    off <= ipAgain(name, "0", "", "0")
+    off_two <= ipAgain(name, "0", "2", "0")
+    counted = on!
+    if counted is null: return null
+    let polled = counted.wakes
+    two = on_two!
+    chaos = on_chaos!
+    if two is IpCounts: now polled = polled.add(two.wakes, saturate)
+    if chaos is IpCounts: now polled = polled.add(chaos.wakes, saturate)
+    expect(polled > 0, f'polling workers woke tasks with the poll on: ${polled}')!
+    ipNone(off!, "")!
+    ipNone(off_two!, "on two workers")!
+    return null
+  dir <= fs.makeTempDir("lsc-idle-poll-")
+  made <= ipPair(dir!)
+  pair = made!
+  let listener = pair.listener
+  start = clock.monoMs()
+  server = task ipEcho(pair.served)
+  pinger = task ipPing(pair.client, ipRounds())
+  done <= pinger
+  _ <= server
+  took = clock.monoMs() - start
+  now listener.close()
+  _ <= fs.removeTree(dir!)
+  expect(done == ipRounds(), f'${done} of ${ipRounds()} round trips')!
+  expect(took < 30000, f'${ipRounds()} round trips took ${took} ms')!
+
+// Reads one byte, or gives -1.
+fn ipReadOne(stream: Stream) -> int:
+  let s = stream
+  got <= s.read(max: 1, timeout_ms: 60000)
+  if got is not Bytes or got.length() != 1: return -1
+  int(got.get(0) ?: 0)
+
+fn ipSleeps() -> int:
+  50
+
+it "on one worker, each sleep's end reaches the polling worker by its break" [
+  env
+  fs
+  net
+  listen
+  task
+  clock
+  proc
+]:
+  name = "on one worker, each sleep's end reaches the polling worker by its break"
+  if not ipChild():
+    on <= ipAgain(name, "1", "1", "0")
+    on_chaos <= ipAgain(name, "1", "1", "1")
+    off <= ipAgain(name, "0", "1", "0")
+    counted = on!
+    if counted is null: return null
+    // The sleeps end on the readiness thread, which wakes main's worker,
+    // polling for the parked read: by its break, each time.
+    expect(counted.breaks >= ipSleeps(), f'poll breaks on one worker: ${counted.breaks}')!
+    // The read's own completion is not asked of the polling worker: main
+    // writes its byte from that one worker, so the worker is running, not
+    // polling, when the byte comes, and the readiness thread completes it
+    // (15 of 50 runs on a CI host). The first test
+    // asks for polling wakes.
+    chaos = on_chaos!
+    if chaos is IpCounts: expect(chaos.breaks > 0, f'poll breaks under chaos: ${chaos.breaks}')!
+    ipNone(off!, "on one worker")!
+    return null
+  dir <= fs.makeTempDir("lsc-idle-poll-one-")
+  made <= ipPair(dir!)
+  pair = made!
+  let client = pair.client
+  let listener = pair.listener
+  // A read that stays parked: the one worker, idle while main sleeps,
+  // polls for it.
+  reader = task ipReadOne(pair.served)
+  await clock.sleepMs(20)
+  let most = 0
+  let i = 0
+  while i < ipSleeps():
+    start = clock.monoMs()
+    await clock.sleepMs(1)
+    took = clock.monoMs() - start
+    if took > most: now most = took
+    now i = i.add(1, saturate)
+  wrote <= client.write("x".bytes())
+  byte <= reader
+  now client.close()
+  now listener.close()
+  _ <= fs.removeTree(dir!)
+  // A lost break holds a sleep until the worker's own trim deadline (a
+  // second) or for good.
+  expect(most < 500, f'the slowest of ${ipSleeps()} sleeps of 1 ms took ${most} ms')!
+  expect(wrote is null, "the byte for the parked read was written")!
+  expect(byte == 120, f'the parked read got ${byte}')!
+
+fn ipChildren() -> int:
+  20
+
+// A child's exit is no request's event, so a
+// worker polling for a parked read forwards it to the readiness thread
+// (runtime/streams.lsc, `forwardEvent`), which `lsc: poll forwarded=`
+// counts.
+it "on one worker, a child's exit while the worker polls is forwarded" [
+  env
+  fs
+  net
+  listen
+  task
+  clock
+  proc
+]:
+  name = "on one worker, a child's exit while the worker polls is forwarded"
+  if not ipChild():
+    on <= ipAgain(name, "1", "1", "0")
+    off <= ipAgain(name, "0", "1", "0")
+    counted = on!
+    if counted is null: return null
+    expect(counted.forwarded > 0, f'events forwarded on one worker: ${counted.forwarded}')!
+    ipNone(off!, "on one worker, with children")!
+    return null
+  dir <= fs.makeTempDir("lsc-idle-poll-child-")
+  made <= ipPair(dir!)
+  pair = made!
+  let client = pair.client
+  let listener = pair.listener
+  // A read that stays parked, so the one worker polls while each child runs.
+  reader = task ipReadOne(pair.served)
+  await clock.sleepMs(20)
+  let ran = 0
+  let i = 0
+  while i < ipChildren():
+    got <= proc.output("/bin/true", args: [], timeout_ms: 20000)
+    if got is not IoError and got.status == 0: now ran = ran.add(1, saturate)
+    now i = i.add(1, saturate)
+  wrote <= client.write("x".bytes())
+  byte <= reader
+  now client.close()
+  now listener.close()
+  _ <= fs.removeTree(dir!)
+  expect(ran == ipChildren(), f'${ran} of ${ipChildren()} children ran')!
+  expect(wrote is null, "the byte for the parked read was written")!
+  expect(byte == 120, f'the parked read got ${byte}')!
+
+// Receives `rounds` values on `asks`, answering each on `answers`.
+fn ipAnswer(asks: Channel<int>, answers: Channel<int>, rounds: int) -> int:
+  let got = 0
+  while got < rounds:
+    v <= asks.receive()
+    if v is not int: break
+    _ <= answers.send(v)
+    now got = got.add(1, saturate)
+  got
+
+fn ipOne(n: int) -> int:
+  n.add(1, saturate)
+
+it "every kind of wake reaches a worker that may poll" [env, fs, net, listen, task, clock, proc]:
+  name = "every kind of wake reaches a worker that may poll"
+  if not ipChild():
+    on <= ipAgain(name, "1", "2", "0")
+    on_chaos <= ipAgain(name, "1", "2", "1")
+    on_wide <= ipAgain(name, "1", "", "0")
+    off <= ipAgain(name, "0", "2", "0")
+    _ = on!
+    _ = on_chaos!
+    _ = on_wide!
+    ipNone(off!, "on two workers")!
+    return null
+  dir <= fs.makeTempDir("lsc-idle-poll-wakes-")
+  made <= ipPair(dir!)
+  pair = made!
+  let client = pair.client
+  let listener = pair.listener
+  // A read that stays parked, so an idle worker has a descriptor to wait on.
+  reader = task ipReadOne(pair.served)
+  await clock.sleepMs(20)
+  // A channel's wake of a parked task, answered each time.
+  asks = Channel<int>(capacity: 1)
+  answers = Channel<int>(capacity: 1)
+  answerer = task ipAnswer(asks, answers, 200)
+  start = clock.monoMs()
+  let answered = 0
+  let i = 0
+  while i < 200:
+    _ <= asks.send(i)
+    back <= answers.receive()
+    if back is int and back == i: now answered = answered.add(1, saturate)
+    now i = i.add(1, saturate)
+  served_count <= answerer
+  channel_ms = clock.monoMs() - start
+  // Spawns, each a task a worker may be polling for.
+  spawn_start = clock.monoMs()
+  let sum = 0
+  now i = 0
+  while i < 200:
+    one <= task ipOne(i)
+    now sum = sum.add(one, saturate)
+    now i = i.add(1, saturate)
+  spawn_ms = clock.monoMs() - spawn_start
+  // Sleeps, which stay the readiness thread's.
+  sleep_start = clock.monoMs()
+  now i = 0
+  while i < 20:
+    await clock.sleepMs(1)
+    now i = i.add(1, saturate)
+  sleep_ms = clock.monoMs() - sleep_start
+  // The parked read's own completion.
+  wrote <= client.write("x".bytes())
+  byte <= reader
+  now client.close()
+  now listener.close()
+  _ <= fs.removeTree(dir!)
+  expect(answered == 200 and served_count == 200, f'channel round trips: ${answered}')!
+  expect(channel_ms < 20000, f'200 channel round trips took ${channel_ms} ms')!
+  expect(sum == 20100, f'spawned tasks summed ${sum}')!
+  expect(spawn_ms < 20000, f'200 spawns took ${spawn_ms} ms')!
+  expect(sleep_ms < 10000, f'20 sleeps of 1 ms took ${sleep_ms} ms')!
+  expect(wrote is null, "the byte for the parked read was written")!
+  expect(byte == 120, f'the parked read got ${byte}')!
+
+fn ipPairs() -> int:
+  16
+
+fn ipPairRounds() -> int:
+  300
+
+// One pair's round trips, on its own pair of sockets in `dir`: how many,
+// or -1 when the pair could not be made.
+fn ipOnePair[net, listen, task](dir: str) -> int:
+  made <= ipPair(dir)
+  if made is IoError: return -1
+  let listener = made.listener
+  server = task ipEcho(made.served)
+  done <= ipPing(made.client, ipPairRounds())
+  _ <= server
+  now listener.close()
+  done
+
+it "many request and reply pairs at once all complete" [env, fs, net, listen, task, clock, proc]:
+  name = "many request and reply pairs at once all complete"
+  if not ipChild():
+    on <= ipAgain(name, "1", "4", "0")
+    on_chaos <= ipAgain(name, "1", "4", "1")
+    off <= ipAgain(name, "0", "4", "0")
+    // The pairs keep four workers busy, so few of them go idle and poll:
+    // this test asks only that every round trip completes, polling or not.
+    _ = on!
+    _ = on_chaos!
+    ipNone(off!, "on four workers")!
+    return null
+  made <= fs.makeTempDir("lsc-idle-poll-pairs-")
+  dir = made!
+  start = clock.monoMs()
+  mut runs: List<Task<int>> = []
+  let i = 0
+  while i < ipPairs():
+    sub = f'${dir}/p${i}'
+    _ <= fs.makeDirs(sub, mode: 0o700)
+    now runs.push(task ipOnePair(sub))
+    now i = i.add(1, saturate)
+  let total = 0
+  for r in runs:
+    got <= r
+    if got > 0: now total = total.add(got, saturate)
+  took = clock.monoMs() - start
+  _ <= fs.removeTree(dir)
+  want = ipPairs().mul(ipPairRounds(), saturate)
+  expect(total == want, f'${total} of ${want} round trips over ${ipPairs()} pairs')!
+  expect(took < 60000, f'${want} round trips over ${ipPairs()} pairs took ${took} ms')!

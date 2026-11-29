@@ -1,0 +1,820 @@
+// The freestanding build's platform layer (`--target aarch64-none`, M1
+// phase 2a), in place of src/runtime-freestanding.c (plan item 5.7): the
+// system calls that the heap, print and tasks units make, the C names that
+// the program's own code and LLVM's lowering call, and what a host's other
+// units answer for the heap and the maps unit (`lsc.physical_memory`,
+// `lsc.worker_slot_get` and `lsc.random_word`). It runs on the boot
+// stub (runtime/boot-aarch64.s), with no OS and no C library
+// underneath.
+//
+// Each `lsc_sys_*` export answers as runtime/linux.lsc's does: the result,
+// or a negated error number. The other units are compiled for lsc's host,
+// so a Linux host's print takes the heap unit's sleeping locks, and a macOS
+// host's the pthread names below; this file defines both sets.
+//
+// One core runs the program (M1 phase 2a; M3's started cores run only
+// `[irq]` code and `osCore`, which take no lock): every lock is free when it
+// is taken, there is one process (pid 1), and the console write never
+// blocks. This unit is compiled for the freestanding target alone
+// (`runtime_units::FREESTANDING_TARGET`), so its `asm` is arm64's.
+
+// The boot stub: writes `length` bytes to the PL011 UART at 0x0900_0000
+// (QEMU `virt`), polling TXFF before each byte. It uses no stack.
+@extern("lscbare_console_write")
+@target("none-arm64")
+fn consoleWrite(data: Addr, length: uint64)
+
+// The boot stub: prints "bare-metal: panic <reason>" and "bare-metal: exit
+// 101", then powers off; `reason` ends with a 0 byte. It never returns. On
+// a core that another core's panic or exit beat to the stub's
+// `panic_owner` word, it prints nothing and parks (M3 Stage A).
+@extern("lscbare_panic")
+@target("none-arm64")
+fn stop(reason: Addr)
+
+// The RAM that the boot stub found in the device tree's /memory node, past
+// the image and the device tree's copy, from a 4 KiB page: its first byte
+// and its size. The stub sets both once, before it calls `lsc.entry`.
+@target("none-arm64")
+fn heapBase() -> Addr:
+  rt.external(uint64, "lscbare_heap_base")
+
+@target("none-arm64")
+fn heapSize() -> Addr:
+  rt.external(uint64, "lscbare_heap_size")
+
+// The bytes of that region that the two maps took.
+@target("none-arm64")
+fn heapUsed() -> Addr:
+  rt.global(uint64, 1, "lsc.platform.heap_used")
+
+// ---- the per-core block (M1 phase 2b, version 2 for M3) ----
+
+// One 128-byte block per core, 64-byte aligned, at TPIDR_EL1. Its offsets
+// are an interface that the boot stub, runtime/tasks.lsc and lsc2's code
+// share: its safe points (compiler/lsc2/lower_tasks.lsc, `safePoint`) and
+// its `[irq]` functions' bound (compiler/lsc2/bare.lsc, `Code.bare_irq`),
+// where the Rust lsc's safe-point and IRQ code were (the Rust lsc's
+// tests/freestanding_image.rs once checked the stub's against this list;
+// tests/lsc2_freestanding.rs checks only the offsets it uses, such as 56
+// in `irq_functions_have_no_safe_point_and_no_checked_entry`):
+//   0 preempt                1 = a task switch is requested
+//   8 preempt_count          requests counted since boot
+//  16 task                   the running task; 0 on the scheduler stack
+//  24 stack_limit            the current segment's base + stackReserve (2,048)
+//  32 worker                 the core's scheduler worker
+//  40 cpu_index              the dense core index; the boot core's is 0
+//  48 exception_stack_top    SP_EL1's top
+//  56 exception_stack_limit  SP_EL1's bottom + 1024, the `[irq]` bound
+//  64 online                 0 until the core is up; the boot core's is 1
+//  72 scheduler_stack_top    SP_EL0's top for the core's scheduler loop
+//  80 target                 the core's MPIDR affinity, from startCore
+//  88 os_word0, 96 os_word1  startCore's words, for osCore
+// 104 to 127                 0
+// The boot stub defines the boot core's block, `lscbare_cpu0`, and fills
+// it. `startCore` (runtime/tasks.lsc) gives each other core its own.
+
+// This core's block.
+@target("none-arm64")
+fn thisCpu() -> Addr:
+  rt.address(tpidr())
+
+@target("none-arm64")
+fn tpidr() -> uint64:
+  asm arm64 -> uint64 in x0:
+    "mrs x0, tpidr_el1"
+
+// The boot stub's `lscbare_cpus`: each started core's block, by its index.
+// Entry 0 stays 0, as the boot core's block is `lscbare_cpu0`. While
+// `lscbare_start_core` (runtime/tasks.lsc) holds an index during `CPU_ON`,
+// its entry is 1 (`LSCBARE_CPU_STARTING`), never a block; it stores the
+// block once the core starts, so an entry never points at a freed block (M3 Stage A).
+@target("none-arm64")
+fn cpus() -> Addr:
+  rt.external(Addr, 512, "lscbare_cpus")
+
+// `arch.smp.coreOnline(index)`: 1 if core `index` is up, else 0. The boot
+// core (index 0) always is. An index at or past the cap, one that no
+// `startCore` holds, or one held during `CPU_ON`, is not. Otherwise its
+// block's `online` word, which the started core sets with a release store
+// once `osCore` returns (runtime-boot-aarch64.S, `lscbare_secondary_entry`).
+// Two acquire loads, no call and no lock, so `[irq]` code may call it
+// (compiler/lsc2/bare.lsc, `bareIrqLeaves`).
+@export("lscbare_core_online")
+@target("none-arm64")
+fn coreOnline(index: uint64) -> uint64:
+  if index == 0: return 1
+  // 512: the most cores, and the index cap of `arch.smp.startCore`: the size
+  // of the allocator's per-worker cache, which the dense `cpu_index`
+  // indexes. runtime/tasks.lsc's `startCore` states the same value.
+  if index >= 512:
+    return 0
+  cpu = cpus().offset(index.mul(8, wrap).to(int, wrap)).load(Addr, acquire)
+  if cpu.word() <= 1: return 0
+  if cpu.offset(64).load(uint64, acquire) != 0: 1 else: 0
+
+// ---- preemption: phase 2c's interface (M1 phase 2b) ----
+
+// Requests a task switch at this core's next safe point: the timer IRQ calls
+// it, for `arch.preempt.request()`, and so does the test build's safe point
+// (`codegen::generate_freestanding_preempt_every`). It counts the request,
+// then sets the preempt word with a release store, which pairs with the
+// acquire swap in `lscbare_safe_point` (runtime/tasks.lsc). Only this core
+// writes its own count, so a load and a store are enough. Both are relaxed:
+// a unit's plain access may be at any byte address, so clang splits it into
+// bytes under -mstrict-align, and a relaxed one is a whole 8-byte access of
+// the block.
+@export("lscbare_preempt_request")
+@target("none-arm64")
+fn preemptRequest():
+  cpu = thisCpu()
+  count = cpu.offset(8)
+  count.store(uint64, count.load(uint64, relaxed).add(1, wrap), relaxed)
+  cpu.store(uint64, 1, release)
+
+// The requests that this core counted since boot, for
+// `arch.preempt.count()`.
+@export("lscbare_preempt_count")
+@target("none-arm64")
+fn preemptCount() -> uint64:
+  thisCpu().offset(8).load(uint64, relaxed)
+
+// ---- arch.panicRegs (M1 phase 2c step 4) ----
+
+// `arch.panicRegs(text, v0, ..., v3)` (docs/m1-phase-2c-arch.md, Ask 2,
+// section 2.7): `text` is the program's string constant, with a 0 byte
+// after at most 160 bytes of printable ASCII, and `holes` is how many of the
+// four values it prints (the checker makes it the number of `{}` in
+// `text`). Each `{}` becomes "0x" and 16 lowercase hex digits of the next
+// value, as the boot stub's uart_puthex prints them; then `lscbare_panic`
+// prints "bare-metal: panic <line>" and exits 101. 160 bytes of text and 4
+// times 16 more digits fit the 256-byte line; a longer line is cut, never
+// overrun.
+//
+// It runs on the caller's stack: a task segment's 2 KiB helper reserve
+// (stackReserve), or the 1 KiB that an `[irq]` function's prologue keeps free
+// at the bottom of the exception stack. It takes no lock, allocates nothing,
+// and writes only its own line before `lscbare_panic`, whose `panic_owner`
+// decides whether this core prints (M3 Stage A).
+@export("lscbare_panic_regs")
+@target("none-arm64")
+fn panicRegs(text: Addr, holes: uint64, v0: uint64, v1: uint64, v2: uint64, v3: uint64):
+  line = rt.scratch(uint8, 256)
+  let at = 0
+  let read = 0
+  let used: uint64 = 0
+  // Room for one more hole (18 bytes) and the 0 byte.
+  while text.offset(read).load(uint8) != 0 and at < 237:
+    byte = text.offset(read).load(uint8)
+    if (
+      byte == 123
+      and text.offset(read.add(1, wrap)).load(uint8) == 125
+      and used < holes
+      and used < 4
+    ):
+      value = holeValue(used, v0, v1, v2, v3)
+      now used = used.add(1, wrap)
+      line.offset(at).store(uint8, 48)
+      line.offset(at.add(1, wrap)).store(uint8, 120)
+      now at = at.add(2, wrap)
+      let shift: uint64 = 60
+      while true:
+        digit = value.shiftRight(shift).bitAnd(15).to(uint8, wrap)
+        line.offset(at).store(uint8, if digit < 10: digit.add(48, wrap) else: digit.add(87, wrap))
+        now at = at.add(1, wrap)
+        if shift == 0: break
+        now shift = shift.sub(4, wrap)
+      now read = read.add(2, wrap)
+    else:
+      line.offset(at).store(uint8, byte)
+      now at = at.add(1, wrap)
+      now read = read.add(1, wrap)
+  line.offset(at).store(uint8, 0)
+  stop(line)
+
+// The value that hole `used` prints.
+@target("none-arm64")
+fn holeValue(used: uint64, v0: uint64, v1: uint64, v2: uint64, v3: uint64) -> uint64:
+  if used == 0: return v0
+  if used == 1: return v1
+  if used == 2: return v2
+  v3
+
+// ---- arch.dma: device memory (M4 ask 2) ----
+
+// lsc2's `arch.dma` operations (compiler/lsc2/lower_arch.lsc), with the
+// Rust lsc's semantics and messages (it emitted the same code inline):
+// runs of the 1 MiB pool `lscbare_os_dma`, which the program defines
+// past the boot stub's bss, zeroed, 4 KiB-aligned
+// (compiler/lsc2/bare.lsc, `bareZeroed`). Each caller passes the pool's
+// address, `pool`, and the texts of its panics, each a constant with a 0
+// byte after it, which name the operation: so this unit names no symbol
+// of the program's, and the Rust lsc, whose freestanding module joins
+// this unit and defines `@lscbare_os_dma` and its own `@lsc.dma.*` state
+// only where a program uses the pool, drops these functions unused.
+//
+// The state: the bytes given out, which only a holder of the lock stores
+// (release) and the accessors load (acquire); the runs given out; and each
+// run's end, as an offset in the pool. Runs are contiguous from the pool's
+// start, each on 4 KiB, never freed or moved.
+@target("none-arm64")
+fn dmaReserved() -> Addr:
+  rt.global(uint64, 1, "lsc.platform.dma_reserved")
+
+@target("none-arm64")
+fn dmaRuns() -> Addr:
+  rt.global(uint64, 1, "lsc.platform.dma_runs")
+
+// 64 runs at most.
+@target("none-arm64")
+fn dmaEnds() -> Addr:
+  rt.global(uint64, 64, "lsc.platform.dma_ends")
+
+@target("none-arm64")
+fn dmaLock() -> Addr:
+  rt.global(int32, 1, "lsc.platform.dma_lock")
+
+// The runtime's spin lock (runtime/heap.lsc), which the task runtime takes
+// for its stack arena.
+@extern("lsc_lock")
+@target("none-arm64")
+fn spinLock(lock: Addr)
+
+@extern("lsc_unlock")
+@target("none-arm64")
+fn spinUnlock(lock: Addr)
+
+// `arch.dma.reserve(bytes)`: the next run, `bytes` rounded up to 4 KiB, at
+// its address in the pool, under the spin lock. Two cores may reserve at
+// once; the lock orders them. The holder writes the run's end and the
+// count, then publishes the new total with a release store, which the
+// accessors' acquire load pairs with, so a core that sees a run in the
+// total sees its end too. Nothing between the lock and the unlock is a
+// safe point or a call but the panics, which release it first. `empty`,
+// `full` and `past` are the panics' texts: no byte asked for, all 64 runs
+// taken, or more than the pool has left.
+@export("lscbare_dma_reserve")
+@target("none-arm64")
+fn dmaReserve(pool: uint64, bytes: uint64, empty: Addr, full: Addr, past: Addr) -> uint64:
+  if bytes == 0:
+    while true:
+      panicRegs(empty, 1, bytes, 0, 0, 0)
+  spinLock(dmaLock())
+  runs = dmaRuns().load(uint64)
+  if runs >= 64:
+    spinUnlock(dmaLock())
+    while true:
+      panicRegs(full, 1, bytes, 0, 0, 0)
+  reserved = dmaReserved().load(uint64, relaxed)
+  // A multiple of 4 KiB, so a request no larger fits once rounded up, and
+  // the rounding cannot overflow.
+  size: uint64 = 1048576
+  left = size.sub(reserved, wrap)
+  if bytes > left:
+    spinUnlock(dmaLock())
+    while true:
+      panicRegs(past, 2, bytes, left, 0, 0)
+  end = reserved.add(bytes.add(4095, wrap).bitAnd(18446744073709547520), wrap)
+  dmaEnds().offset(runs.mul(8, wrap).to(int, wrap)).store(uint64, end)
+  dmaRuns().store(uint64, runs.add(1, wrap))
+  dmaReserved().store(uint64, end, release)
+  spinUnlock(dmaLock())
+  pool.add(reserved, wrap)
+
+// The check of an accessor of `width` bytes at `addr`: that `addr` is a
+// multiple of the width, and that `addr - pool` is below the bytes given
+// out, unsigned, so an address below the pool wraps to a large offset and
+// fails too. One check is enough: the reserved part is `[pool, pool +
+// reserved)`, every run boundary in it is a multiple of 4 KiB, and an
+// access of 8 bytes or less at a multiple of its width never crosses a
+// multiple of 8. A misaligned address panics with `misaligned`, any other
+// outside the runs with `outside`. One acquire load and the compares, so
+// `[irq]` code may make it (compiler/lsc2/bare.lsc, `bareIrqLeaves`).
+@target("none-arm64")
+fn dmaCheck(pool: uint64, addr: uint64, width: uint64, outside: Addr, misaligned: Addr):
+  reserved = dmaReserved().load(uint64, acquire)
+  aligned = addr.bitAnd(width.sub(1, wrap)) == 0
+  if aligned and addr.sub(pool, wrap) < reserved: return
+  if not aligned:
+    while true:
+      panicRegs(misaligned, 1, addr, 0, 0, 0)
+  while true:
+    panicRegs(outside, 1, addr, 0, 0, 0)
+
+// `arch.dma.read<N>(addr)` and `arch.dma.write<N>(addr, value)`: the check,
+// then one access of the width at `[addr]`, as `arch.mmio`'s, which a
+// device sees whole. A byte is never misaligned, so the 8-bit ones take
+// `outside` twice.
+@export("lscbare_dma_read8")
+@target("none-arm64")
+fn dmaRead8(pool: uint64, addr: uint64, outside: Addr) -> uint64:
+  dmaCheck(pool, addr, 1, outside, outside)
+  asm arm64 -> uint64 in x0:
+    "ldrb w0, [x0]"
+    use x0 = addr
+    clobber memory
+
+@export("lscbare_dma_read16")
+@target("none-arm64")
+fn dmaRead16(pool: uint64, addr: uint64, outside: Addr, misaligned: Addr) -> uint64:
+  dmaCheck(pool, addr, 2, outside, misaligned)
+  asm arm64 -> uint64 in x0:
+    "ldrh w0, [x0]"
+    use x0 = addr
+    clobber memory
+
+@export("lscbare_dma_read32")
+@target("none-arm64")
+fn dmaRead32(pool: uint64, addr: uint64, outside: Addr, misaligned: Addr) -> uint64:
+  dmaCheck(pool, addr, 4, outside, misaligned)
+  asm arm64 -> uint64 in x0:
+    "ldr w0, [x0]"
+    use x0 = addr
+    clobber memory
+
+@export("lscbare_dma_read64")
+@target("none-arm64")
+fn dmaRead64(pool: uint64, addr: uint64, outside: Addr, misaligned: Addr) -> uint64:
+  dmaCheck(pool, addr, 8, outside, misaligned)
+  asm arm64 -> uint64 in x0:
+    "ldr x0, [x0]"
+    use x0 = addr
+    clobber memory
+
+@export("lscbare_dma_write8")
+@target("none-arm64")
+fn dmaWrite8(pool: uint64, addr: uint64, value: uint64, outside: Addr):
+  dmaCheck(pool, addr, 1, outside, outside)
+  asm arm64:
+    "strb w1, [x0]"
+    use x0 = addr
+    use x1 = value
+    clobber memory
+
+@export("lscbare_dma_write16")
+@target("none-arm64")
+fn dmaWrite16(pool: uint64, addr: uint64, value: uint64, outside: Addr, misaligned: Addr):
+  dmaCheck(pool, addr, 2, outside, misaligned)
+  asm arm64:
+    "strh w1, [x0]"
+    use x0 = addr
+    use x1 = value
+    clobber memory
+
+@export("lscbare_dma_write32")
+@target("none-arm64")
+fn dmaWrite32(pool: uint64, addr: uint64, value: uint64, outside: Addr, misaligned: Addr):
+  dmaCheck(pool, addr, 4, outside, misaligned)
+  asm arm64:
+    "str w1, [x0]"
+    use x0 = addr
+    use x1 = value
+    clobber memory
+
+@export("lscbare_dma_write64")
+@target("none-arm64")
+fn dmaWrite64(pool: uint64, addr: uint64, value: uint64, outside: Addr, misaligned: Addr):
+  dmaCheck(pool, addr, 8, outside, misaligned)
+  asm arm64:
+    "str x1, [x0]"
+    use x0 = addr
+    use x1 = value
+    clobber memory
+
+// `arch.dma.copyIn(addr, length)` and `copyOut(addr, bytes)`'s check, before
+// the copy that the caller makes: that `[addr, addr + length)` lies inside
+// one run, else a panic with `negative` for a negative length, `outside`
+// for an address outside the runs, or `crosses` for bytes that cross the
+// end of their run. The run is the first whose end is past `addr`'s
+// offset: the acquire load of the bytes given out sees the end of the run
+// that reaches it, and every earlier end, and the offset is below it.
+@export("lscbare_dma_run")
+@target("none-arm64")
+fn dmaRun(pool: uint64, addr: uint64, length: int, negative: Addr, outside: Addr, crosses: Addr):
+  if length < 0:
+    while true:
+      panicRegs(negative, 2, addr, length.to(uint64, wrap), 0, 0)
+  offset = addr.sub(pool, wrap)
+  reserved = dmaReserved().load(uint64, acquire)
+  if offset >= reserved:
+    while true:
+      panicRegs(outside, 2, addr, length.to(uint64, wrap), 0, 0)
+  let run = 0
+  let end = dmaEnds().load(uint64)
+  while end <= offset:
+    now run = run.add(1, wrap)
+    now end = dmaEnds().offset(run.mul(8, wrap)).load(uint64)
+  if length.to(uint64, wrap) > end.sub(offset, wrap):
+    while true:
+      panicRegs(crosses, 2, addr, length.to(uint64, wrap), 0, 0)
+
+// ---- memory: pages of the region the stub found ----
+//
+// In the Rust lsc's images, `lsc_stack_init` (runtime/tasks.lsc, M1 phase
+// 2b) maps the stack arena first, then `lsc.init_freestanding`
+// (runtime/heap.lsc) maps the heap arena, each once, through
+// `lsc_sys_mmap`. In lsc2's, the stack arena first, then lsc2's own heap
+// (compiler/lsc2/heap.lsc) maps chunks and large blocks as it grows, and
+// gives some back through `lsc_sys_munmap`. So the region is taken from the
+// bottom up (`heapUsed`), and a range given back below the top goes on a
+// list of free ranges, which a later mapping takes first.
+//
+// Every mapping is zeros, as mmap(2)'s are: lsc2's heap reads a fresh
+// table as empty, and the region's RAM holds whatever was there before
+// (QEMU zeroes its RAM, real hardware need not; a range given back holds
+// what the program wrote). One core runs the program and maps (see the
+// top of this file), so none of this takes a lock.
+
+// The first of the free ranges, or 0. Each range's first 16 bytes hold the
+// next range's first byte (or 0) and its own size. Two ranges never touch,
+// since a range given back merges with its neighbours, and none ends at
+// the top, since such a range goes back to the region (`systemUnmap`).
+@target("none-arm64")
+fn freeRanges() -> Addr:
+  rt.global(uint64, 1, "lsc.platform.free_ranges")
+
+// `length` rounded up to a 4 KiB page, or 0 where that wraps.
+@target("none-arm64")
+fn pageRound(length: uint64) -> uint64:
+  rounded = length.add(4095, wrap).bitAnd(18446744073709547520)
+  if rounded < length: 0 else: rounded
+
+// DCZID_EL0, by its encoding: bit 4 set forbids `dc zva`, and bits 0 to 3
+// are the log2 of the block it zeros, in 4-byte words.
+@target("none-arm64")
+fn zeroBlockId() -> uint64:
+  asm arm64 -> uint64 in x0:
+    "mrs x0, s3_3_c0_c0_7"
+
+// Writes zeros over the `length` bytes from `start`, a page's first byte;
+// `length` is a whole number of pages. Where the core zeros 64-byte blocks
+// with `dc zva` (QEMU's cortex-a72 and most arm64 cores), one `asm` loop of
+// them: the Rust lsc's images map the whole region as one arena, and a
+// LightScript loop over it took seconds a boot under QEMU. `lsc.entry`
+// runs with the MMU on and the region Normal memory, as `dc zva` needs
+// (runtime/boot-aarch64.s). Elsewhere, aligned 8-byte stores.
+@target("none-arm64")
+fn zeroPages(start: uint64, length: uint64):
+  if length == 0: return
+  if zeroBlockId().bitAnd(31) == 4:
+    asm arm64:
+      "mov x9, x0"
+      "mov x10, x1"
+      "1:"
+      "dc zva, x9"
+      "add x9, x9, #64"
+      "sub x10, x10, #64"
+      "cbnz x10, 1b"
+      use x0 = start
+      use x1 = length
+      clobber x9, x10, memory
+    return
+  first = rt.address(start)
+  let done: uint64 = 0
+  while done != length:
+    first.offset(done.to(int, wrap)).storeAligned(uint64, 0)
+    now done = done.add(8, wrap)
+
+// Takes the free range that starts at `start` (`by_end` false), or the one
+// that ends there (`by_end` true), off the list: its first byte, or 0 where
+// there is none. Its size stays in its second word.
+@target("none-arm64")
+fn unlinkRange(start: uint64, by_end: bool) -> uint64:
+  let link = freeRanges()
+  let node = link.load(uint64)
+  while node != 0:
+    here = rt.address(node)
+    next = here.load(uint64)
+    size = here.offset(8).load(uint64)
+    found = if by_end: node.add(size, wrap) == start else: node == start
+    if found:
+      link.store(uint64, next)
+      return node
+    now link = here
+    now node = next
+  0
+
+// `rounded` bytes from the free range that fits first: the whole range, or
+// its last `rounded` bytes, which leaves its first bytes, and so its list
+// node, where they are. 0 where no range is that big.
+@target("none-arm64")
+fn takeFreed(rounded: uint64) -> uint64:
+  let link = freeRanges()
+  let node = link.load(uint64)
+  while node != 0:
+    here = rt.address(node)
+    next = here.load(uint64)
+    size = here.offset(8).load(uint64)
+    if size == rounded:
+      link.store(uint64, next)
+      return node
+    if size > rounded:
+      left = size.sub(rounded, wrap)
+      here.offset(8).store(uint64, left)
+      return node.add(left, wrap)
+    now link = here
+    now node = next
+  0
+
+// The next `length` bytes, rounded up to a 4 KiB page, zeroed: from a free
+// range where one fits, else from the top of the taken pages; 0 when the
+// region does not hold them.
+@target("none-arm64")
+fn takePages(length: uint64) -> uint64:
+  rounded = pageRound(length)
+  if rounded == 0: return 0
+  let start = takeFreed(rounded)
+  if start == 0:
+    used = heapUsed().load(uint64)
+    if rounded > heapSize().load(uint64).sub(used, wrap): return 0
+    heapUsed().store(uint64, used.add(rounded, wrap))
+    now start = heapBase().load(uint64).add(used, wrap)
+  zeroPages(start, rounded)
+  start
+
+// ENOMEM (12) when the region is spent.
+@export("lsc_sys_mmap")
+@target("none-arm64")
+fn systemMap(
+  address: Addr
+  length: uint64
+  protection: int32
+  flags: int32
+  fd: int32
+  offset: int
+) -> int:
+  taken = takePages(length)
+  if taken == 0: -12 else: taken.to(int, wrap)
+
+// lsc2's heap helpers give back a mapping they no longer use, or part of
+// one (compiler/lsc2/bare.lsc's `bareSystemCalls` routes their system
+// calls here). The pages, merged with any free range next to them, go back
+// to the region where they reach the top, and on the list of free ranges
+// otherwise. 0, as munmap(2)'s answer; EINVAL (22) for a range this file
+// did not hand out: one not on a page, past the taken pages, or empty.
+@export("lsc_sys_munmap")
+@target("none-arm64")
+fn systemUnmap(address: Addr, length: uint64) -> int:
+  rounded = pageRound(length)
+  start = address.word()
+  base = heapBase().load(uint64)
+  top = base.add(heapUsed().load(uint64), wrap)
+  if (
+    rounded == 0
+    or start.bitAnd(4095) != 0
+    or start < base
+    or start > top
+    or rounded > top.sub(start, wrap)
+  ):
+    return -22
+  let first = start
+  let size = rounded
+  before = unlinkRange(start, true)
+  if before != 0:
+    now first = before
+    now size = size.add(rt.address(before).offset(8).load(uint64), wrap)
+  after = unlinkRange(first.add(size, wrap), false)
+  if after != 0: now size = size.add(rt.address(after).offset(8).load(uint64), wrap)
+  // Ranges never touch, so the merged range is the only free one next to
+  // the top where it reaches the top.
+  if first.add(size, wrap) == top:
+    heapUsed().store(uint64, first.sub(base, wrap))
+  else:
+    node = rt.address(first)
+    node.store(uint64, freeRanges().load(uint64))
+    node.offset(8).store(uint64, size)
+    freeRanges().store(uint64, first)
+  0
+
+// `lsc.entry` calls this for the default memory
+// budget, when `--memory` is not given: what is left
+// of the region after the stack arena, so a program
+// can use every byte of RAM that QEMU gave it.
+@export("lscbare_region_size")
+@target("none-arm64")
+fn regionSize() -> uint64:
+  heapSize().load(uint64).sub(heapUsed().load(uint64), wrap)
+
+// The heap unit's physical-memory query, which `lsc.init` makes. Nothing
+// calls it here: `lsc.entry` calls `lsc.init_freestanding`, which asks no
+// host, in place of `lsc.init`. It answers 0, "unknown", so `lsc.init`
+// would refuse.
+@export("lsc.physical_memory")
+@target("none-arm64")
+fn physicalMemory() -> uint64:
+  0
+
+// The allocator's per-worker cache slot (runtime/heap.lsc), in place of the
+// hosted runtime's thread-local (runtime/worker.lsc): this core's
+// `cpu_index`, read fresh at each call, as the hosted thread-local is: from
+// M3 on, a task can resume on another core. The module's data layout makes
+// the load one `ldr x` (`codegen::AARCH64_NONE_DATALAYOUT`). It stays out
+// of line, as runtime.ll's was.
+@noinline
+@export("lsc.worker_slot_get")
+@target("none-arm64")
+fn workerSlot() -> uint64:
+  thisCpu().offset(40).loadAligned(uint64)
+
+// ---- the console: a write to any descriptor goes to the UART ----
+
+// There is one console, so standard output and error are the same wire.
+// The write never blocks and never stops short, so print's fast path
+// (runtime/print.lsc) always finishes the write itself.
+@export("lsc_sys_write")
+@target("none-arm64")
+fn systemWrite(fd: int32, data: Addr, length: uint64) -> int:
+  consoleWrite(data, length)
+  length.to(int, wrap)
+
+// print polls before a write that might block. This one never blocks, so
+// each `struct pollfd` (fd, then the 16-bit events at 4 and revents at 6)
+// is ready for what it asks.
+@export("lsc_sys_poll")
+@target("none-arm64")
+fn systemPoll(fds: Addr, count: uint64, timeout: int32) -> int:
+  let i: uint64 = 0
+  while i != count:
+    record = fds.offset(i.mul(8, wrap).to(int, wrap))
+    record.offset(6).store(uint16, record.offset(4).load(uint16))
+    now i = i.add(1, wrap)
+  count.to(int, wrap)
+
+// print reads a 16-bit st_mode at byte 0 (the Rust lsc's
+// `STAT_MODE_OFFSET`). Each descriptor is a regular file (S_IFREG,
+// 0o100000), so print's fast path always takes its own write instead
+// of waiting on an I/O thread that this build does not have.
+@export("lsc_sys_fstat")
+@target("none-arm64")
+fn systemFstat(fd: int32, status: Addr) -> int:
+  status.store(uint16, 32768)
+  0
+
+// ---- one process ----
+
+@export("lsc_sys_getpid")
+@target("none-arm64")
+fn systemProcess() -> int:
+  1
+
+// lsc.must (runtime/heap.lsc) calls this only after an allocation failed,
+// to stop the program with SIGKILL. There is no process to signal, so it
+// stops the way the boot stub reports each fatal condition: "bare-metal:
+// panic memory budget exhausted".
+@export("lsc_sys_kill")
+@target("none-arm64")
+fn systemKill(pid: int, signal: int32) -> int:
+  // "memory budget exhausted" and a 0 byte.
+  stop(
+    rt.table(
+      uint8,
+      [
+        109
+        101
+        109
+        111
+        114
+        121
+        32
+        98
+        117
+        100
+        103
+        101
+        116
+        32
+        101
+        120
+        104
+        97
+        117
+        115
+        116
+        101
+        100
+        0
+      ]
+    )
+  )
+  0
+
+// No address-space cap: RLIM_INFINITY (all ones) for each resource, soft and
+// hard. The bump allocator above is the only limit.
+@export("lsc_sys_getrlimit")
+@target("none-arm64")
+fn systemLimit(resource: int32, limits: Addr) -> int:
+  limits.store(uint64, 18446744073709551615)
+  limits.offset(8).store(uint64, 18446744073709551615)
+  0
+
+// The heap unit's sleeping locks, on a Linux host: the image has no kernel
+// to sleep in, so a wait answers EAGAIN (-11) at once, and a wake wakes no
+// thread. The locks still exclude: a core that waits reads the word again
+// and tries again, as a spin would (the allocator's lock naps between its
+// spins, and here a nap ends at once).
+@export("lsc_sys_futex_wait")
+@target("none-arm64")
+fn systemFutexWait(word: Addr, expected: int32, deadline: Addr) -> int:
+  -11
+
+@export("lsc_sys_futex_wake")
+@target("none-arm64")
+fn systemFutexWake(word: Addr, count: int32) -> int:
+  0
+
+// The same locks on an arm64 macOS host, over ulock, and the clock their
+// timed wait reads: a wait returns at once, a wake wakes no thread, and the
+// clock reads 0 (the allocator's nap reads it on a Linux host too). They
+// exclude as on a Linux host.
+@export("lsc_sys_ulock_wait")
+@target("none-arm64")
+fn systemWordWait(operation: uint32, word: Addr, value: uint64, timeout: uint32) -> int:
+  0
+
+@export("lsc_sys_ulock_wake")
+@target("none-arm64")
+fn systemWordWake(operation: uint32, word: Addr, value: uint64) -> int:
+  0
+
+@export("lsc_sys_clock_gettime")
+@target("none-arm64")
+fn systemClock(clock: int32, time: Addr) -> int:
+  time.store(uint64, 0)
+  time.offset(8).store(uint64, 0)
+  0
+
+// print's mutexes on an x86_64 macOS host: each is free when it is taken.
+@export("pthread_mutex_lock")
+@target("none-arm64")
+fn mutexLock(mutex: Addr) -> int32:
+  0
+
+@export("pthread_mutex_trylock")
+@target("none-arm64")
+fn mutexTryLock(mutex: Addr) -> int32:
+  0
+
+@export("pthread_mutex_unlock")
+@target("none-arm64")
+fn mutexUnlock(mutex: Addr) -> int32:
+  0
+
+// `lsc.entry` and lsc.must flush the C library's buffers. Nothing is
+// buffered on the way to the UART.
+@export("fflush")
+@target("none-arm64")
+fn flushAll(stream: Addr) -> int32:
+  0
+
+// ---- memcpy and memset ----
+
+// LLVM lowers the runtime's variable-length llvm.memcpy and llvm.memset
+// (print's line buffer, the growth of strings, byte strings, maps and lists,
+// and the zeroing of fresh blocks) to these C names. Byte loops are right
+// under -mstrict-align at any alignment. They call nothing, so `[irq]` code
+// may (compiler/lsc2/bare.lsc, `bareIrqLeaves`); LLVM does not turn the loop
+// of a function named memcpy or memset into a call of itself.
+@export("memcpy")
+@target("none-arm64")
+fn copyBytes(destination: Addr, source: Addr, length: uint64) -> Addr:
+  let i = 0
+  while i.to(uint64, wrap) != length:
+    destination.offset(i).store(uint8, source.offset(i).load(uint8))
+    now i = i.add(1, wrap)
+  destination
+
+@export("memset")
+@target("none-arm64")
+fn fillBytes(destination: Addr, value: int32, length: uint64) -> Addr:
+  byte = value.to(uint8, wrap)
+  let i = 0
+  while i.to(uint64, wrap) != length:
+    destination.offset(i).store(uint8, byte)
+    now i = i.add(1, wrap)
+  destination
+
+// ---- lsc.random_word: the hash seed of runtime/maps.lsc ----
+
+// The maps unit's hasher draws its seed from `lsc.random_word`, which
+// runtime/capabilities.lsc defines on a host. The board has no source of
+// randomness, and no untrusted input reaches a map key (no network, no
+// files), so xorshift32, seeded from the region that the boot stub found,
+// is enough to keep each program from hashing with one fixed seed.
+@target("none-arm64")
+fn randomState() -> Addr:
+  rt.global(uint32, 1, "lsc.platform.random_state")
+
+@export("lsc.random_word")
+@target("none-arm64")
+fn randomWord() -> uint32:
+  let x = randomState().load(uint32)
+  if x == 0:
+    now x = heapBase().load(
+      uint64
+    ).bitXor(heapSize().load(uint64)).to(uint32, wrap).bitXor(2654435769)
+    if x == 0: now x = 2654435769
+  now x = x.bitXor(x.shiftLeft(13, wrap))
+  now x = x.bitXor(x.shiftRight(17))
+  now x = x.bitXor(x.shiftLeft(5, wrap))
+  randomState().store(uint32, x)
+  x

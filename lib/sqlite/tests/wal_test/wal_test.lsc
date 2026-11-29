@@ -1,0 +1,602 @@
+// wal_test: the WAL module (docs/wal.md, "Tests", item 1). A log that
+// SQLite 3.54.0 wrote (tests/testdata/files/wal-1024.sql) is recovered, read,
+// and checkpointed into the bytes SQLite's own checkpoint gives. The same
+// log, cut at each frame's edges or damaged in one frame, ends at the last
+// whole commit before the cut or the damage. The log rewritten with
+// big-endian checksums reads the same. Frames written here are found
+// again, by this Wal and by a fresh one over the same bytes, against a
+// model over 10,000 frames and three hash blocks; then checkpoints restart
+// and truncate the log.
+import sqlite/os
+import sqlite/wal
+import check
+
+pub fn run[log, fs.read]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  db <= loadBytes("lib/sqlite/tests/testdata/files/wal-1024.db.hex")
+  log <= loadBytes("lib/sqlite/tests/testdata/files/wal-1024.wal.hex")
+  ckpt <= loadBytes("lib/sqlite/tests/testdata/files/wal-1024.ckpt.hex")
+  shm <= loadBytes("lib/sqlite/tests/testdata/files/wal-1024.shm.hex")
+  if db is str: return await same(counts, "fixture", db, "loaded")
+  if log is str: return await same(counts, "fixture", log, "loaded")
+  if ckpt is str: return await same(counts, "fixture", ckpt, "loaded")
+  if shm is str: return await same(counts, "fixture", shm, "loaded")
+  now counts <= fixtureCases(counts, db, log, ckpt, shm)
+  now counts <= cutCases(counts, log)
+  now counts <= damageCases(counts, log)
+  now counts <= bigEndianCases(counts, db, log, ckpt)
+  now counts <= checksumCases(counts)
+  now counts <= modelCases(counts)
+  now counts <= padCases(counts)
+  counts
+
+fn same[log](counts: check.Counts, name: str, got: str, want: str) -> check.Counts:
+  check.tally(counts, check.same("wal", name, got, want).await)
+
+// A file kept as `xxd -p` hex text, as bytes.
+fn loadBytes[fs.read](path: str) -> Bytes | str:
+  text <= fs.readTextStrict(path)
+  if text is IoError: return path + ": " + text.message
+  Bytes.fromHex(text.replace("\n", "")) ?: path + ": not hex"
+
+fn rcText(r: null | os.Rc) -> str:
+  if r is os.Rc: return "rc " + r.code.text()
+  "ok"
+
+fn fileOf(b: Bytes) -> os.File:
+  mut f = os.memFile()
+  w = now f.write(0, b)
+  f as os.File
+
+fn bytesOf(mut f: os.File) -> Bytes:
+  n = now f.size()
+  if n is os.Rc: return Bytes.withCapacity(0)
+  r = now f.read(0, n)
+  if r is os.Rc: return Bytes.withCapacity(0)
+  r.data
+
+// The file's characteristics with SQLITE_IOCAP_POWERSAFE_OVERWRITE, as
+// unix files have by default: no padding to a sector.
+fn psow() -> int:
+  os.iocapPowersafeOverwrite()
+
+// synchronous=FULL, as pager.c builds walSyncFlags: SQLITE_SYNC_NORMAL for
+// commits and for checkpoints.
+fn syncFull() -> int:
+  2 * 4 + 2
+
+fn walOver(log: Bytes) -> wal.Wal:
+  wal.open(fileOf(log), false, psow(), 512, 1)
+
+// The newest frame of pages 1 to n, as findFrame gives them.
+fn frames(mut w: wal.Wal, n: int) -> str:
+  let out = ""
+  let p = 1
+  while p <= n:
+    f = now w.findFrame(p)
+    t = if f is os.Rc: "rc" + f.code.text() else: f.text()
+    now out = out + (if p == 1: "" else: " ") + t
+    now p = p.add(1, saturate)
+  out
+
+// mx_frame, the database size in pages, and whether beginRead saw a
+// change. A Wal's first read always does, as the index is rebuilt then.
+fn readState(mut w: wal.Wal) -> str:
+  c = now w.beginRead()
+  if c is os.Rc: return "rc " + c.code.text()
+  t = if c: "changed" else: "same"
+  w.hdr.mx_frame.text() + "/" + w.dbSize().text() + " " + t
+
+fn ckptText(c: wal.Ckpt | os.Rc) -> str:
+  if c is os.Rc: return "rc " + c.code.text()
+  busy = if c.busy: "1" else: "0"
+  busy + "|" + c.log.text() + "|" + c.done.text()
+
+// The fixture: 28 frames, commits at 2, 7, 12, 20 and 28 (the last of
+// size 9 pages); page 6's newest frame is 17. After the first read, the
+// index is, byte for byte, the -shm real SQLite built from the same log
+// at its first read (wal-1024.shm.hex).
+fn fixtureCases[log](
+  start: check.Counts
+  db: Bytes
+  log: Bytes
+  ckpt: Bytes
+  shm: Bytes
+) -> check.Counts:
+  let counts = start
+  mut w = walOver(log)
+  now counts <= same(counts, "fixture: read", readState(mut w), "28/9 changed")
+  now counts <= same(
+    counts
+    "fixture: the index is SQLite's -shm"
+    indexDiff(w.indexBytes(), shm)
+    "same"
+  )
+  now counts <= same(counts, "fixture: page size", w.page_size.text(), "1024")
+  now counts <= same(
+    counts
+    "fixture: newest frames"
+    frames(mut w, 10)
+    "21 22 23 24 25 17 26 27 28 0"
+  )
+  f6 = now w.readFrame(17, 1024)
+  head = if f6 is os.Rc: "rc " + f6.code.text() else: (f6.slice(0, 8) ?: f6).hex()
+  now counts <= same(
+    counts
+    "fixture: page 6 from frame 17"
+    head,
+    (ckpt.slice(5 * 1024, 5 * 1024 + 8) ?: ckpt).hex()
+  )
+  now w.endRead()
+  now counts <= same(counts, "fixture: read again", readState(mut w), "28/9 same")
+  now w.endRead()
+  // TRUNCATE, as real SQLite ran it: 0|0|0, and the database's bytes.
+  mut dbf = fileOf(db)
+  c = now w.checkpoint(mut dbf, wal.ckptTruncate(), syncFull(), 1024)
+  now counts <= same(counts, "fixture: truncate", ckptText(c), "0|0|0")
+  now counts <= same(counts, "fixture: truncate: the database", bytesOf(mut dbf).hex(), ckpt.hex())
+  mut wf = w.file
+  now counts <= same(counts, "fixture: truncate: the log", bytesOf(mut wf).length().text(), "0")
+  // The log starts over empty. The size stays 9 pages, as walRestartHdr
+  // keeps nPage, and this connection already holds the new header.
+  now counts <= same(counts, "fixture: after truncate", readState(mut w), "0/9 same")
+  now w.endRead()
+  // PASSIVE leaves the log, and reads then ignore it.
+  mut p = walOver(log)
+  mut dbp = fileOf(db)
+  pc = now p.checkpoint(mut dbp, wal.ckptPassive(), syncFull(), 1024)
+  now counts <= same(counts, "fixture: passive", ckptText(pc), "0|28|28")
+  now counts <= same(counts, "fixture: passive: the database", bytesOf(mut dbp).hex(), ckpt.hex())
+  now counts <= same(counts, "fixture: after passive", readState(mut p), "28/9 changed")
+  now counts <= same(
+    counts
+    "fixture: after passive: no frame is read"
+    frames(mut p, 10)
+    "0 0 0 0 0 0 0 0 0 0"
+  )
+  now p.endRead()
+  again = now p.checkpoint(mut dbp, wal.ckptPassive(), syncFull(), 1024)
+  now counts <= same(counts, "fixture: passive again", ckptText(again), "0|28|28")
+  // A checkpoint at another page size is corrupt, as in SQLite.
+  mut q = walOver(log)
+  mut dbq = fileOf(db)
+  qc = now q.checkpoint(mut dbq, wal.ckptPassive(), syncFull(), 4096)
+  now counts <= same(counts, "fixture: wrong page size", ckptText(qc), "rc 11")
+  // Close checkpoints, then empties the log.
+  mut r = walOver(log)
+  mut dbr = fileOf(db)
+  cl = now r.close(mut dbr, syncFull(), 1024, true)
+  now counts <= same(counts, "fixture: close", rcText(cl), "ok")
+  now counts <= same(counts, "fixture: close: the database", bytesOf(mut dbr).hex(), ckpt.hex())
+  mut rf = r.file
+  now counts <= same(counts, "fixture: close: the log", bytesOf(mut rf).length().text(), "0")
+  counts
+
+// The last commit wholly within the first n bytes of the fixture's log,
+// and the database's size then.
+fn commitWithin(n: int) -> str:
+  let at = 0
+  let size = 0
+  for c in [(2, 2), (7, 5), (12, 9), (20, 9), (28, 9)]:
+    (f, s) = c
+    if wal.frameOffset(f.add(1, saturate), 1024) <= n:
+      now at = f
+      now size = s
+  at.text() + "/" + size.text()
+
+fn cutCases[log](start: check.Counts, log: Bytes) -> check.Counts:
+  let counts = start
+  mut cuts: List<int> = []
+  let i = 0
+  while i <= 33:
+    now cuts.push(i)
+    now i = i.add(1, saturate)
+  let f = 1
+  while f <= 29:
+    at = wal.frameOffset(f, 1024)
+    for d in [-1, 0, 1, 23, 24, 25, 536, 1047]:
+      x = at.add(d, saturate)
+      if x > 33 and x <= log.length(): now cuts.push(x)
+    now f = f.add(1, saturate)
+  let bad = 0
+  let first = ""
+  for n in cuts:
+    mut w = walOver(log.slice(0, n) ?: log)
+    got = readState(mut w)
+    want = commitWithin(n) + " changed"
+    if got != want:
+      now bad = bad.add(1, saturate)
+      if first == "": now first = "cut at " + n.text() + ": " + got + ", want " + want
+  now counts <= same(counts, "cuts: " + cuts.length().text() + " logs", first, "")
+  counts
+
+// The log with byte `at` changed.
+fn flip(log: Bytes, at: int) -> Bytes:
+  mut b = log
+  if at >= 0 and at < b.length(): now b[at] = (b.get(at) ?: uint8(0)).bitXor(uint8(0x5a))
+  b
+
+fn damageCases[log](start: check.Counts, log: Bytes) -> check.Counts:
+  let counts = start
+  let first = ""
+  let f = 1
+  while f <= 28:
+    at = wal.frameOffset(f, 1024)
+    // Its page, its salt, its checksum: each ends the log before frame f.
+    for d in [24 + 700, 9, 18]:
+      mut w = walOver(flip(log, at.add(d, saturate)))
+      got = readState(mut w)
+      want = commitWithin(at) + " changed"
+      if got != want and first == "":
+        now first = "frame " + f.text() + " byte " + d.text() + ": " + got + ", want " + want
+    now f = f.add(1, saturate)
+  now counts <= same(counts, "damage: 84 logs, each with one frame damaged", first, "")
+  // The header: a bad checksum or magic, or a page size that is not a
+  // power of two, makes the log empty; another version can't be opened.
+  for c in [
+    ("header checksum", 25, "0/0 changed"),
+    ("magic", 2, "0/0 changed"),
+    ("salt", 17, "0/0 changed")
+  ]:
+    (name, at, want) = c
+    mut w = walOver(flip(log, at))
+    now counts <= same(counts, "damage: " + name, readState(mut w), want)
+  mut v = log
+  now v.setU32Be(4, uint32(3007001))
+  (s1, s2) = wal.checksum(false, v, 0, 24, uint32(0), uint32(0))
+  now v.setU32Be(24, s1)
+  now v.setU32Be(28, s2)
+  mut wv = walOver(v)
+  now counts <= same(counts, "damage: version 3007001", readState(mut wv), "rc 14")
+  mut p = log
+  now p.setU32Be(8, uint32(1000))
+  (p1, p2) = wal.checksum(false, p, 0, 24, uint32(0), uint32(0))
+  now p.setU32Be(24, p1)
+  now p.setU32Be(28, p2)
+  mut wp = walOver(p)
+  now counts <= same(counts, "damage: page size 1000", readState(mut wp), "0/0 changed")
+  counts
+
+// wal.checksum against walChecksumBytes as written, two 4-byte words a
+// step, in both byte orders: whole frames, a frame header's 8 and 24
+// bytes at an offset, ranges that run past the bytes, ranges that are not
+// whole 8-byte steps, and a range that starts before 0 (a read there is
+// null, so 0). SQLite's own answers are fixtureCases': it reads a log
+// sqlite3 wrote, so every checksum in it is checked there.
+fn checksumCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  mut b = Bytes()
+  let i = 0
+  while i < 1100:
+    now b.push(i.mul(131, wrap).add(i.shiftRight(3), wrap).to(uint8, wrap))
+    now i = i.add(1, saturate)
+  let bad = ""
+  for big in [false, true]:
+    for r in [
+      (0, 1024),
+      (8, 1024),
+      (24, 8),
+      (0, 24),
+      (1096, 8),
+      (1092, 16),
+      (1096, 4),
+      (3, 12),
+      (0, 1100),
+      (-4, 8)
+    ]:
+      (at, n) = r
+      (g1, g2) = wal.checksum(big, b, at, n, uint32(7), uint32(9))
+      (w1, w2) = twoWords(big, b, at, n, uint32(7), uint32(9))
+      if (g1 != w1 or g2 != w2) and bad == "":
+        now bad = f'big ${big} at ${at} n ${n}: ${g1},${g2} want ${w1},${w2}'
+  now counts <= same(counts, "checksum: one 8-byte read a step, as two 4-byte words", bad, "")
+  counts
+
+// walChecksumBytes: two 4-byte words a step, 0 past the end.
+fn twoWords(big: bool, b: Bytes, at: int, n: int, a: uint32, c: uint32) -> (uint32, uint32):
+  let s1 = a
+  let s2 = c
+  let i = at
+  while i < at.add(n, saturate):
+    x = if big: b.u32Be(i) ?: uint32(0) else: b.u32Le(i) ?: uint32(0)
+    j = i.add(4, saturate)
+    y = if big: b.u32Be(j) ?: uint32(0) else: b.u32Le(j) ?: uint32(0)
+    now s1 = s1.add(x, wrap).add(s2, wrap)
+    now s2 = s2.add(y, wrap).add(s1, wrap)
+    now i = i.add(8, saturate)
+  (s1, s2)
+
+// The log as a big-endian machine writes it: magic 0x377f0683, and every
+// checksum over big-endian words.
+fn bigEndian(log: Bytes) -> Bytes:
+  mut b = log
+  now b.setU32Be(0, uint32(0x377f0683))
+  (h1, h2) = wal.checksum(true, b, 0, 24, uint32(0), uint32(0))
+  now b.setU32Be(24, h1)
+  now b.setU32Be(28, h2)
+  let s1 = h1
+  let s2 = h2
+  let f = 1
+  while wal.frameOffset(f.add(1, saturate), 1024) <= b.length():
+    at = wal.frameOffset(f, 1024)
+    (a1, a2) = wal.checksum(true, b, at, 8, s1, s2)
+    (c1, c2) = wal.checksum(true, b, at.add(24, saturate), 1024, a1, a2)
+    now b.setU32Be(at.add(16, saturate), c1)
+    now b.setU32Be(at.add(20, saturate), c2)
+    now s1 = c1
+    now s2 = c2
+    now f = f.add(1, saturate)
+  b
+
+fn bigEndianCases[log](start: check.Counts, db: Bytes, log: Bytes, ckpt: Bytes) -> check.Counts:
+  let counts = start
+  be = bigEndian(log)
+  mut w = walOver(be)
+  now counts <= same(counts, "big-endian: read", readState(mut w), "28/9 changed")
+  now counts <= same(
+    counts
+    "big-endian: newest frames"
+    frames(mut w, 10)
+    "21 22 23 24 25 17 26 27 28 0"
+  )
+  now w.endRead()
+  mut dbf = fileOf(db)
+  c = now w.checkpoint(mut dbf, wal.ckptPassive(), syncFull(), 1024)
+  now counts <= same(counts, "big-endian: passive", ckptText(c), "0|28|28")
+  now counts <= same(counts, "big-endian: the database", bytesOf(mut dbf).hex(), ckpt.hex())
+  // The little-endian log does not check as big-endian.
+  mut wrong = log
+  now wrong.setU32Be(0, uint32(0x377f0683))
+  mut ww = walOver(wrong)
+  now counts <= same(counts, "big-endian: little-endian sums", readState(mut ww), "0/0 changed")
+  counts
+
+// ---- frames written here, against a model ----
+
+struct MyRng:
+  mut x: uint64
+
+  fn next(mut self, n: int) -> int:
+    let x = self.x
+    now x = x.bitXor(x.shiftRight(12))
+    now x = x.bitXor(x.shiftLeft(25, wrap))
+    now x = x.bitXor(x.shiftRight(27))
+    now self.x = x
+    int(x.mul(uint64(0x2545F4914F6CDD1D), wrap).shiftRight(33)) % n.max(1)
+
+fn pageSize() -> int:
+  512
+
+// Page pgno as transaction t wrote it.
+fn pageOf(pgno: int, t: int) -> Bytes:
+  mut b = Bytes.withCapacity(pageSize())
+  now b.pushU32Be(pgno.to(uint32, saturate))
+  now b.pushU32Be(t.to(uint32, saturate))
+  while b.length() < pageSize():
+    now b.push((t % 251).to(uint8, wrap))
+  b
+
+// Which transaction wrote the page, from its bytes.
+fn writer(b: Bytes) -> int:
+  int(b.u32Be(4) ?: uint32(0))
+
+// One commit of `n` distinct pages, in page order, drawn from 1..300.
+fn commit(mut w: wal.Wal, mut rng: MyRng, t: int, n: int, size: int) -> List<wal.Page> | os.Rc:
+  c = now w.beginRead()
+  if c is os.Rc: return c
+  b = now w.beginWrite()
+  if b is os.Rc: return b
+  let top = size
+  mut pick = Map<int, bool>()
+  while pick.length() < n:
+    k = now rng.next(300)
+    now pick[k.add(1, saturate)] = true
+  mut pages: List<wal.Page> = []
+  for p in pick.keys().sorted():
+    now pages.push(wal.Page(pgno: p, data: pageOf(p, t)))
+    if p > top: now top = p
+  r = now w.frames(pageSize(), pages, top, true, syncFull())
+  now w.endWrite()
+  now w.endRead()
+  if r is os.Rc: return r
+  pages
+
+// Each page's newest frame and writer against the model, as 0 where the
+// model has none.
+fn compare(mut w: wal.Wal, frame_of: Map<int, int>, writer_of: Map<int, int>) -> str:
+  c = now w.beginRead()
+  if c is os.Rc: return "begin: rc " + c.code.text()
+  let p = 1
+  while p <= 300:
+    want = frame_of.get(p) ?: 0
+    got = now w.findFrame(p)
+    if got is os.Rc: return "page " + p.text() + ": rc " + got.code.text()
+    if got != want:
+      now w.endRead()
+      return "page " + p.text() + ": frame " + got.text() + ", want " + want.text()
+    if got != 0:
+      d = now w.readFrame(got, pageSize())
+      if d is os.Rc: return "page " + p.text() + ": read rc " + d.code.text()
+      if writer(d) != (writer_of.get(p) ?: 0):
+        now w.endRead()
+        return "page " + p.text() + ": written by " + writer(d).text()
+    now p = p.add(1, saturate)
+  now w.endRead()
+  ""
+
+// The database file's pages against the model.
+fn compareDb(mut db: os.File, writer_of: Map<int, int>, size: int) -> str:
+  n = now db.size()
+  if n is os.Rc: return "size: rc " + n.code.text()
+  if n != size.mul(pageSize(), saturate):
+    return "size " + n.text() + ", want " + (size.mul(pageSize(), saturate)).text()
+  for p in writer_of.keys().sorted():
+    r = now db.read(p.sub(1, saturate).mul(pageSize(), saturate), pageSize())
+    if r is os.Rc: return "page " + p.text() + ": rc " + r.code.text()
+    if writer(r.data) != (writer_of.get(p) ?: 0):
+      return "page " + p.text() + ": written by " + writer(r.data).text()
+  ""
+
+fn modelCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  mut w = wal.open(os.memFile() as os.File, false, psow(), 512, 7)
+  mut rng = MyRng(x: uint64(88172645463325252))
+  mut frame_of = Map<int, int>()
+  mut writer_of = Map<int, int>()
+  let size = 0
+  let t = 0
+  let first = ""
+  let checks = 0
+  while w.hdr.mx_frame < 10000 and first == "":
+    now t = t.add(1, saturate)
+    r20 = now rng.next(20)
+    n = r20.add(1, saturate)
+    pages = commit(mut w, mut rng, t, n, size)
+    if pages is os.Rc:
+      now first = "commit " + t.text() + ": rc " + pages.code.text()
+      break
+    let f = w.hdr.mx_frame.sub(pages.length(), saturate)
+    for p in pages:
+      now f = f.add(1, saturate)
+      now frame_of[p.pgno] = f
+      now writer_of[p.pgno] = t
+      if p.pgno > size: now size = p.pgno
+    if t % 97 == 0:
+      now checks = checks.add(1, saturate)
+      d = compare(mut w, frame_of, writer_of)
+      if d != "": now first = "after commit " + t.text() + ": " + d
+  now counts <= same(counts, "model: 10,000 frames, each page's newest", first, "")
+  // Frames past 4062 + 4096 need a third block of the index.
+  now counts <= same(counts, "model: three hash blocks", w.indexBytes().length().text(), "98304")
+  now counts <= same(counts, "model: all pages at the end", compare(mut w, frame_of, writer_of), "")
+  // A fresh Wal over the same bytes recovers the same log.
+  mut wf = w.file
+  mut fresh = walOver(bytesOf(mut wf))
+  now counts <= same(counts, "model: recovered", compare(mut fresh, frame_of, writer_of), "")
+  now counts <= same(
+    counts
+    "model: recovered size"
+    readState(mut fresh),
+    w.hdr.mx_frame.text() + "/" + size.text() + " same"
+  )
+  now fresh.endRead()
+  // PASSIVE copies every page's newest frame into the database.
+  mut db = os.memFile() as os.File
+  salt = w.hdr.salt1
+  mx = w.hdr.mx_frame
+  c = now w.checkpoint(mut db, wal.ckptPassive(), syncFull(), pageSize())
+  now counts <= same(counts, "model: passive", ckptText(c), "0|" + mx.text() + "|" + mx.text())
+  now counts <= same(counts, "model: passive: the database", compareDb(mut db, writer_of, size), "")
+  // The next writer starts the log over, under salt-1 plus one.
+  now t = t.add(1, saturate)
+  pages = commit(mut w, mut rng, t, 5, size)
+  restart = if pages is os.Rc:
+    "rc " + pages.code.text()
+  else:
+    (
+      w.hdr.mx_frame.text()
+      + " "
+      + (w.hdr.salt1 == salt.add(uint32(1), wrap)).text()
+      + " "
+      + int(w.n_ckpt).text()
+    )
+  now counts <= same(counts, "model: restarted", restart, "5 true 1")
+  mut fresh_frames = Map<int, int>()
+  let i = 0
+  if pages is List<wal.Page>:
+    for p in pages:
+      now i = i.add(1, saturate)
+      now fresh_frames[p.pgno] = i
+      now writer_of[p.pgno] = t
+  now counts <= same(
+    counts
+    "model: restarted: the new frames"
+    compare(mut w, fresh_frames, writer_of)
+    ""
+  )
+  // A fresh Wal finds the five new frames, and stops at the stale frames
+  // after them, whose salts are the old log's.
+  mut wf2 = w.file
+  mut again = walOver(bytesOf(mut wf2))
+  now counts <= same(
+    counts
+    "model: restarted: recovered"
+    readState(mut again),
+    "5/" + size.text() + " changed"
+  )
+  now again.endRead()
+  // TRUNCATE copies them, starts the log over and cuts it to nothing.
+  tc = now w.checkpoint(mut db, wal.ckptTruncate(), syncFull(), pageSize())
+  now counts <= same(counts, "model: truncate", ckptText(tc), "0|0|0")
+  now counts <= same(
+    counts
+    "model: truncate: the database"
+    compareDb(mut db, writer_of, size)
+    ""
+  )
+  mut wf3 = w.file
+  now counts <= same(counts, "model: truncate: the log", bytesOf(mut wf3).length().text(), "0")
+  // journal_size_limit: the first commit of a restarted log cuts the
+  // file to what the commit wrote, or to the limit if that is more.
+  mut lim = wal.open(os.memFile() as os.File, false, psow(), 512, 9)
+  let k = 0
+  while k < 30:
+    now k = k.add(1, saturate)
+    x = commit(mut lim, mut rng, k, 10, 0)
+  mut dbl = os.memFile() as os.File
+  lc = now lim.checkpoint(mut dbl, wal.ckptPassive(), syncFull(), pageSize())
+  now lim.size_limit = 4096
+  y = commit(mut lim, mut rng, 31, 2, 0)
+  mut lf = lim.file
+  now counts <= same(
+    counts
+    "model: size limit"
+    bytesOf(mut lf).length().text()
+    wal.frameOffset(3, pageSize()).max(4096).text()
+  )
+  counts
+
+// Without SQLITE_IOCAP_POWERSAFE_OVERWRITE, a commit is padded to the
+// sector with copies of its last frame, each a commit frame.
+fn padCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  mut w = wal.open(os.memFile() as os.File, false, 0, 4096, 3)
+  mut rng = MyRng(x: uint64(1))
+  pages = commit(mut w, mut rng, 1, 1, 0)
+  // 32 + 536 bytes, then 7 frames more to reach 4096.
+  now counts <= same(counts, "pad: frames", w.hdr.mx_frame.text(), "8")
+  // walRestartLog's walTryBeginRead: the first commit into an empty log
+  // leaves read mark 1 at 0, as in SQLite's -shm.
+  marks = w.indexBytes()
+  now counts <= same(counts, "pad: read mark 1", (marks.u32Le(104) ?: uint32(1)).text(), "0")
+  mut wf = w.file
+  b = bytesOf(mut wf)
+  now counts <= same(counts, "pad: bytes", b.length().text(), wal.frameOffset(9, pageSize()).text())
+  mut fresh = walOver(b)
+  now counts <= same(
+    counts
+    "pad: recovered"
+    readState(mut fresh),
+    (
+      "8/"
+      + (
+        if pages is List<wal.Page>:
+          (pages.get(0) ?: wal.Page(pgno: 0, data: Bytes.withCapacity(0))).pgno.text()
+        else:
+          "?"
+      )
+      + " changed"
+    )
+  )
+  counts
+
+// "same", or the length of each and the first byte where they differ.
+fn indexDiff(got: Bytes, want: Bytes) -> str:
+  let i = 0
+  n = got.length().min(want.length())
+  while i < n:
+    if got.get(i) != want.get(i):
+      return f'${got.length()} and ${want.length()} bytes, first differ at ${i}: ${(got.get(i) ?: uint8(0)).text()} for ${(want.get(i) ?: uint8(0)).text()}'
+    now i = i.add(1, saturate)
+  if got.length() != want.length(): return f'${got.length()} and ${want.length()} bytes'
+  "same"

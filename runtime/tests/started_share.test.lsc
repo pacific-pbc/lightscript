@@ -1,0 +1,241 @@
+// Before the tick's hand-off (runtime/tasks.lsc, `shareWaiting`), a
+// task that had run once stayed on its first worker, so a started task that
+// became ready behind busy siblings on that worker waited for them while
+// other workers slept or never started: the pool grows only for tasks in
+// the shared queue (`wakeShared`).
+//
+// The case pins `sssSiblings()` busy tasks and one victim to one worker:
+// main starts each and waits for it to say it is ready, so each starts on
+// main's worker, in its next slot, and parks there on the gate. Main then
+// closes the gate, which wakes them all onto that worker (`makeNext`), and
+// waits. The siblings spin on the clock for `sssSpinMs()`; the victim, which
+// yielded once at the gate, then does `sssWorkMs()` of CPU work, measured
+// alone first. With idle workers taking it, the victim's work after the
+// gate takes about as long as alone; kept on the siblings' worker, it gets
+// one tick in `sssSiblings()` + 1 and takes that many times as long.
+//
+// The second case runs the same with LSC_SHARE_STARTED=0, the hand-off's
+// kill switch (docs/reference.md), and expects the victim to stay on the
+// siblings' worker: more than the first case's bound, as before.
+//
+// Each case runs in a fresh process of this test build (/proc/self/exe
+// with `--name` and LSC_SSS_FRESH=1), as runtime/tests/lazy_workers.test.lsc's
+// cases do, so the pool is the case's alone and starts with one worker.
+// It needs `sssSiblings()` + 2 CPUs; with fewer, or with no /proc, or
+// under node, it skips.
+// targets: native
+import lsc/testing.{expect, skip, TestFailure}
+
+fn sssSiblings() -> int:
+  3
+
+fn sssWorkMs() -> int:
+  120
+
+fn sssSpinMs() -> int:
+  1500
+
+// The most the victim's work after the gate may take, as a multiple (in
+// tenths) of its time alone: 2.5 times, where kept on its worker it takes
+// about `sssSiblings()` + 1 times.
+fn sssMostTenths() -> int:
+  25
+
+// CPU work: `rounds` steps of a mix that the compiler cannot drop.
+fn sssWork(rounds: int in 0..1_000_000_000) -> int:
+  let acc = 7
+  let i = 0
+  while i < rounds:
+    now acc = acc.mul(31, wrap).add(i, wrap).bitXor(acc.shiftRight(7))
+    now i = i + 1
+  acc
+
+// The CPUs this process may use, from /proc/self/status, or -1.
+fn sssCpus[fs]() -> int:
+  text <= fs.readTextStrict("/proc/self/status")
+  if text is IoError: return -1
+  for line in text.split("\n"):
+    if line.startsWith("Cpus_allowed_list:"):
+      let count = 0
+      for part in (line.slice(18, line.length()) ?: "").trim().split(","):
+        bounds = part.split("-")
+        lo = int.parse(bounds.get(0) ?: "x") catch -1
+        hi = int.parse(bounds.get(1) ?: (bounds.get(0) ?: "x")) catch -1
+        if lo < 0 or hi < lo: return -1
+        span = hi - lo
+        if span > 100000: return -1
+        now count = count.add(span + 1, saturate)
+      return count
+  -1
+
+// This process's thread count, from /proc/self/status, or -1: a
+// diagnostic for the case's line, as a pool that grew before the gate
+// would show.
+fn sssThreads[fs]() -> int:
+  text <= fs.readTextStrict("/proc/self/status")
+  if text is IoError: return -1
+  for line in text.split("\n"):
+    if line.startsWith("Threads:"):
+      return int.parse((line.slice(8, line.length()) ?: "x").trim()) catch -1
+  -1
+
+fn sssUnderNode[fs]() -> bool:
+  comm <= fs.readTextStrict("/proc/self/comm")
+  if comm is IoError: return false
+  name = comm.trim()
+  name == "node" or name == "node-MainThread"
+
+fn sssBusy[clock](gate: Channel<int>, ready: Channel<int>, spin_ms: int) -> int:
+  _ <= ready.send(1)
+  _ <= gate.receive()
+  start = clock.monoMs()
+  let acc = 0
+  while clock.monoMs() - start < spin_ms:
+    now acc = acc.bitXor(sssWork(2000))
+  acc
+
+// The victim: ready, then the gate (its one yield), then its work. Its
+// result is when the work ended, on the monotonic clock, in ms, or -1
+// where the work gave the impossible value 0 (so it is not dropped).
+fn sssVictim[clock](
+  gate: Channel<int>
+  ready: Channel<int>
+  rounds: int in 0..1_000_000_000
+) -> int:
+  _ <= ready.send(1)
+  _ <= gate.receive()
+  w = sssWork(rounds)
+  if w == 0: return -1
+  clock.monoMs()
+
+// Rounds of `sssWork` that take about `ms`, and the least time of three
+// runs of them: the least, so a run the host paused does not raise the
+// bound (before, one run in 46 passed when the time alone was one run).
+// A pause during the step that scales the rounds makes them too few: on a
+// loaded CI host the work then took 30 ms alone, not 120, and the case's
+// fixed 30 ms slack put the kill switch's case (about 4 times alone, 92 ms)
+// inside the moved case's bound (2.5 times plus 30 ms, 105 ms). So where
+// the least time is under half of `ms`, the rounds are scaled again from
+// it, at most three times.
+fn sssCalibrate[clock](ms: int) -> (int, int):
+  let rounds = 100000
+  while rounds < 500_000_000:
+    start = clock.monoMs()
+    w = sssWork(rounds)
+    took = clock.monoMs() - start
+    if w == 0: return (-1, took)
+    if took >= ms / 4 and took > 0:
+      let scaled = rounds.mul(ms, saturate) / took
+      let tries = 0
+      while true:
+        if scaled < 1 or scaled > 1_000_000_000: return (-1, took)
+        least = sssLeastOfThree(scaled)
+        if least < 0: return (-1, 0)
+        if least.mul(2, saturate) >= ms or least == 0 or tries >= 3: return (scaled, least)
+        now scaled = scaled.mul(ms, saturate) / least
+        now tries = tries + 1
+    now rounds = rounds.mul(2, saturate)
+  (-1, 0)
+
+// The least time of three runs of `rounds` of `sssWork`, or -1 where the
+// work gave 0.
+fn sssLeastOfThree[clock](rounds: int in 0..1_000_000_000) -> int:
+  let least = -1
+  let k = 0
+  while k < 3:
+    again = clock.monoMs()
+    w = sssWork(rounds)
+    took = clock.monoMs() - again
+    if w == 0: return -1
+    if least < 0 or took < least: now least = took
+    now k = k + 1
+  least
+
+// The case: with `moves`, the victim's work after the gate must take at
+// most `sssMostTenths()` tenths of its time alone, plus 30 ms; without,
+// more than that.
+fn sssCase[clock, task, log, fs](moves: bool) -> null | TestFailure:
+  (rounds, alone_ms) = sssCalibrate(sssWorkMs())
+  if rounds > 1_000_000_000 or rounds < 1:
+    return expect(false, f'calibration gave ${rounds} rounds')
+  gate = Channel<int>(capacity: 1)
+  ready = Channel<int>(capacity: 1)
+  mut siblings: List<Task<int>> = []
+  let i = 0
+  while i < sssSiblings():
+    now siblings.push(task sssBusy(gate, ready, sssSpinMs()))
+    _ <= ready.receive()
+    now i = i + 1
+  victim = task sssVictim(gate, ready, rounds)
+  _ <= ready.receive()
+  threads <= sssThreads()
+  opened = clock.monoMs()
+  now gate.close()
+  ended <= victim
+  for h in siblings:
+    await h
+  took = ended - opened
+  _ <= log.err(
+    f'started_share: alone ${alone_ms} ms, after the gate ${took} ms, ${threads} threads at the gate'
+  )
+  expect(ended >= 0, "the victim's work gave 0")!
+  within = took.mul(10, saturate) <= alone_ms.mul(sssMostTenths(), saturate).add(300, saturate)
+  if moves:
+    return expect(
+      within
+      f'the victim, a started task made ready behind ${sssSiblings()} busy siblings on its worker, took ${took} ms for work that takes ${alone_ms} ms alone: no idle worker took it'
+    )
+  expect(
+    not within
+    f'with LSC_SHARE_STARTED=0 the victim took ${took} ms for work that takes ${alone_ms} ms alone: an idle worker took it, so the kill switch did not hold the hand-off off'
+  )
+
+// Runs case `name` in a fresh process of this test build with `extra` in
+// its environment, and fails as it does there; its callers skip first
+// where the case can't run.
+fn sssFresh[env, fs, proc](name: str, extra: List<str>) -> null | TestFailure:
+  got <= proc.output(
+    "/proc/self/exe"
+    args: ["--name", name]
+    inherit: true
+    env: ["LSC_SSS_FRESH=1", ...extra]
+    timeout_ms: 60000
+  )
+  if got is IoError: return expect(false, f'the fresh run did not start: ${got.message}')
+  expect(
+    got.status == 0
+    f'the fresh run gave ${got.status}:\n${got.stderr.textLossy()}${got.stdout.textLossy()}'
+  )
+
+it "a started task ready behind busy siblings runs on an idle worker" [
+  env
+  fs
+  proc
+  task
+  clock
+  log
+]:
+  if sssUnderNode().await: skip("under node there are no workers")!
+  cpus <= sssCpus()
+  if cpus < 0: skip("no /proc/self/status")!
+  if cpus < sssSiblings().add(2, saturate): skip(f'needs ${sssSiblings() + 2} CPUs, has ${cpus}')!
+  if (env.get("LSC_SSS_FRESH") catch null) == "1":
+    await sssCase(true)!
+    return null
+  await sssFresh("a started task ready behind busy siblings runs on an idle worker", [])!
+
+it "LSC_SHARE_STARTED=0 keeps a started task on its worker" [env, fs, proc, task, clock, log]:
+  if sssUnderNode().await: skip("under node there are no workers")!
+  cpus <= sssCpus()
+  if cpus < 0: skip("no /proc/self/status")!
+  if cpus < sssSiblings().add(2, saturate): skip(f'needs ${sssSiblings() + 2} CPUs, has ${cpus}')!
+  if (env.get("LSC_SSS_FRESH") catch null) == "1":
+    await sssCase(false)!
+    return null
+  // LSC_MIGRATE_CHAOS moves every started task on purpose (runtime/tasks.lsc,
+  // `migrateChaos`), so this case turns it off for its run: it tests the
+  // kill switch, which the chaos switch overrides.
+  await sssFresh(
+    "LSC_SHARE_STARTED=0 keeps a started task on its worker",
+    ["LSC_SHARE_STARTED=0", "LSC_MIGRATE_CHAOS=0"]
+  )!

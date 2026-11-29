@@ -1,0 +1,324 @@
+// The record format (fileformat2.html, "Record Format"). A record is a
+// header, which is its own size as a varint and then one serial type per
+// value, followed by the values' bytes in the same order.
+//
+// Malformed input gives null, never a crash; the caller reports it as
+// SQLITE_CORRUPT.
+import varint
+import value.{Value, SqlNull, SqlInt, SqlReal, SqlText, SqlBlob}
+import value
+
+// The largest header SQLite reads (OP_Column's check against 98307).
+fn maxHeader() -> int:
+  98307
+
+// The serial type of a value (sqlite3VdbeSerialType). From file format 4,
+// SQLite's default, the integers 0 and 1 take types 8 and 9 and no bytes.
+pub fn serialType(v: Value, file_format: int) -> int:
+  if v is SqlInt:
+    i = v.v
+    u = if i < 0: i.bitNot() else: i
+    if u <= 127:
+      if (i == 0 or i == 1) and file_format >= 4: return 8 + i
+      return 1
+    if u <= 32767: return 2
+    if u <= 8388607: return 3
+    if u <= 2147483647: return 4
+    if u <= 140737488355327: return 5
+    return 6
+  if v is SqlReal: return (if v.v.isNan(): 0 else: 7)
+  if v is SqlText: return v.v.length().mul(2, saturate).add(13, saturate)
+  if v is SqlBlob: return v.v.length().mul(2, saturate).add(12, saturate)
+  0
+
+// How many bytes a value of serial type `t` takes in the body.
+pub fn serialSize(t: int) -> int:
+  if t >= 12: return t.sub(12, saturate) / 2
+  if:
+    | t == 5: 6
+    | t == 6 or t == 7: 8
+    | t >= 1 and t <= 4: t
+    | else: 0
+
+// The record of `values`, in file format 4.
+pub fn encodeRecord(values: List<Value>) -> Bytes:
+  encodeRecordIn(values, 4)
+
+// The record of `values` in schema format `file_format`: below 4, 0 and 1
+// take serial type 1 and a byte (OP_MakeRecord under minWriteFileFormat).
+pub fn encodeRecordIn(values: List<Value>, file_format: int) -> Bytes:
+  mut types: List<int> = []
+  let types_size = 0
+  let body_size = 0
+  for v in values:
+    t = serialType(v, file_format)
+    now types.push(t)
+    now types_size = types_size.add(varint.varintLen(t), saturate)
+    now body_size = body_size.add(serialSize(t), saturate)
+  // The header's size counts its own varint (sqlite3VdbeMakeRecord).
+  let header_size = types_size.add(1, saturate)
+  if types_size > 126:
+    n = varint.varintLen(types_size)
+    now header_size = types_size.add(n, saturate)
+    if n < varint.varintLen(header_size): now header_size = header_size.add(1, saturate)
+  mut out = Bytes.withCapacity(header_size.add(body_size, saturate).max(0))
+  varint.putVarint(mut out, header_size)
+  for t in types:
+    varint.putVarint(mut out, t)
+  for v in values:
+    putValue(mut out, v, file_format)
+  out
+
+fn putValue(mut out: Bytes, v: Value, file_format: int):
+  if v is SqlInt:
+    n = serialSize(serialType(v, file_format)).max(0).min(8)
+    let k = n - 1
+    while k >= 0:
+      now out.push(v.v.shiftRight(k.mul(8, saturate)).bitAnd(0xff).to(uint8, wrap))
+      now k = k - 1
+  elif v is SqlReal:
+    if not v.v.isNan(): now out.pushF64Be(v.v)
+  elif v is SqlText:
+    now out.append(v.v)
+  elif v is SqlBlob:
+    now out.append(v.v)
+
+// A record's header: each value's serial type and where its bytes begin.
+pub struct Header:
+  types: List<int>
+  offsets: List<int>
+
+// The header of `b`, checked as OP_Column checks it: its size within the
+// record and under SQLite's limit, its types within it, and the values'
+// bytes ending exactly at the end of the record. A header size of 0 is
+// refused, though OP_Column reads it as every column NULL "for historical
+// reasons" (vdbe.c 3137-3146): SQLite never writes one.
+pub fn readHeader(b: Bytes) -> Header | null:
+  first = varint.getVarint(b, 0) ?: return null
+  (header_size, used) = first
+  if header_size < used or header_size > maxHeader() or header_size > b.length(): return null
+  mut types: List<int> = []
+  mut offsets: List<int> = []
+  let at = used
+  let offset = header_size
+  while at < header_size:
+    got = varint.getVarint(b, at) ?: return null
+    (t, n) = got
+    if t < 0: return null
+    now types.push(t)
+    now offsets.push(offset)
+    now offset = offset.add(serialSize(t), saturate)
+    now at = at.add(n, saturate)
+  if at != header_size or offset != b.length(): return null
+  Header(types: types, offsets: offsets)
+
+// readHeader into `cells`: value k's serial type at 2k, where its bytes
+// begin at 2k+1. Cells already there are written over, so the VM keeps one
+// list per cursor from row to row. The number of values, or -1 where
+// readHeader gives null.
+pub fn readHeaderInto(b: Bytes, mut cells: List<int>) -> int:
+  first = varint.getVarint(b, 0) ?: return -1
+  (header_size, used) = first
+  if header_size < used or header_size > maxHeader() or header_size > b.length(): return -1
+  let at = used
+  let offset = header_size
+  let k = 0
+  while at < header_size:
+    // A serial type below 128 is one byte.
+    byte = b.get(at) ?: return -1
+    let t = int(byte)
+    let n = 1
+    if byte >= uint8(0x80):
+      got = varint.getVarint(b, at) ?: return -1
+      (long_t, long_n) = got
+      now t = long_t
+      now n = long_n
+    if t < 0: return -1
+    k1 = k.add(1, saturate)
+    if k >= 0 and k < cells.length() and k1 < cells.length():
+      now cells[k] = t
+      now cells[k1] = offset
+    else:
+      now cells.push(t)
+      now cells.push(offset)
+    now k = k.add(2, saturate)
+    now offset = offset.add(serialSize(t), saturate)
+    now at = at.add(n, saturate)
+  if at != header_size or offset != b.length(): return -1
+  k / 2
+
+// The value of serial type `t` whose bytes begin at `at`; null when they
+// run past the end. A NaN reads as NULL, as in SQLite.
+pub fn readValue(b: Bytes, t: int, at: int) -> Value | null:
+  if t == 0 or t == 10 or t == 11: return SqlNull()
+  if t == 8: return SqlInt(v: 0)
+  if t == 9: return SqlInt(v: 1)
+  if t == 7:
+    r = b.f64Be(at) ?: return null
+    if r.isNan(): return SqlNull()
+    return SqlReal(v: r)
+  if t >= 12:
+    n = serialSize(t)
+    bytes = b.slice(at, at.add(n, saturate)) ?: return null
+    if bytes.length() != n: return null
+    if t.bitAnd(1) == 1: return SqlText(v: bytes)
+    return SqlBlob(v: bytes)
+  n = serialSize(t)
+  if at.add(n, saturate) > b.length(): return null
+  first = b.get(at) ?: return null
+  let v = int(first)
+  if v >= 128: now v = v - 256
+  let i = 1
+  while i < n:
+    now v = v.shiftLeft(8, wrap).bitOr(int(b.get(at.add(i, saturate)) ?: uint8(0)))
+    now i = i + 1
+  SqlInt(v: v)
+
+// Every value of a record, or null when it is malformed.
+pub fn decodeRecord(b: Bytes) -> List<Value> | null:
+  h = readHeader(b) ?: return null
+  mut out: List<Value> = []
+  let k = 0
+  while k < h.types.length():
+    t = h.types.get(k) ?: return null
+    at = h.offsets.get(k) ?: return null
+    v = readValue(b, t, at) ?: return null
+    now out.push(v)
+    now k = k + 1
+  out
+
+// The order of an index's fields, as SQLite's KeyInfo gives it: each
+// field's collation (value.collBinary() and so on) and sort flags.
+pub struct KeyInfo:
+  colls: List<int>
+  sort_flags: List<int>
+
+// Sort flags (KEYINFO_ORDER_DESC and KEYINFO_ORDER_BIGNULL in sqliteInt.h).
+pub fn orderDesc() -> int in 0..3:
+  1
+
+pub fn orderBigNull() -> int in 0..3:
+  2
+
+// The verdict of comparing an index entry with a search key: `rc` with
+// rule 1's sign (below 0, the entry is less), whether every compared field
+// was equal (SQLite's eqSeen), and whether the entry is malformed (errCode).
+pub struct KeyCompare:
+  rc: int
+  eq_seen: bool
+  corrupt: bool
+
+// sqlite3VdbeRecordCompareWithSkip, without the skip: the record `entry`
+// against the first `n_field` values of `key`, under `info`. When those
+// fields are all equal, the answer is `default_rc`, which is how one search
+// key serves SeekGE, SeekGT and prefix seeks.
+pub fn compareKey(
+  entry: Bytes
+  key: List<Value>
+  n_field: int
+  default_rc: int
+  info: KeyInfo
+) -> KeyCompare:
+  if n_field < 1: return corruptKey()
+  first = varint.getVarint(entry, 0) ?: return corruptKey()
+  (header_size, used) = first
+  let idx = used
+  let d = header_size
+  if header_size < used or d > entry.length(): return corruptKey()
+  let i = 0
+  while true:
+    rhs = key.get(i) ?: return corruptKey()
+    // A NaN key is NULL, as SQLite never holds a NaN (sqlite3VdbeMemSetDouble).
+    key_null = value.isNull(rhs)
+    // SQLite reads one byte of the serial type when the key is a number or
+    // NULL: a longer varint is a text or blob, which is greater either way.
+    let t = int(entry.get(idx) ?: return corruptKey())
+    let rc: int in -1..1 = 0
+    if rhs is SqlInt:
+      if t >= 10:
+        now rc = (if t == 10: -1 else: 1)
+      elif t == 0:
+        now rc = -1
+      elif t == 7:
+        r = entry.f64Be(d) ?: return corruptKey()
+        now rc = 0 - value.intFloatCompare(rhs.v, if r.isNan(): 0.0 else: r)
+        if r.isNan(): now rc = -1
+      else:
+        lhs = intAt(entry, t, d) ?: return corruptKey()
+        now rc = if lhs < rhs.v: -1 elif lhs > rhs.v: 1 else: 0
+    elif rhs is SqlReal and not key_null:
+      if t >= 10:
+        now rc = (if t == 10: -1 else: 1)
+      elif t == 0:
+        now rc = -1
+      elif t == 7:
+        r = entry.f64Be(d) ?: return corruptKey()
+        now rc = if r.isNan(): -1 elif r < rhs.v: -1 elif r > rhs.v: 1 else: 0
+      else:
+        lhs = intAt(entry, t, d) ?: return corruptKey()
+        now rc = value.intFloatCompare(lhs, rhs.v)
+    elif rhs is SqlText:
+      got = varint.getVarint(entry, idx) ?: return corruptKey()
+      (whole, _) = got
+      now t = clampType(whole)
+      if t < 12:
+        now rc = -1
+      elif t.bitAnd(1) == 0:
+        now rc = 1
+      else:
+        n = serialSize(t)
+        if d.add(n, saturate) > entry.length() or info.colls.length() <= i: return corruptKey()
+        lhs = entry.slice(d, d.add(n, saturate)) ?: return corruptKey()
+        now rc = value.compareText(lhs, rhs.v, info.colls.get(i) ?: value.collBinary())
+    elif rhs is SqlBlob:
+      got = varint.getVarint(entry, idx) ?: return corruptKey()
+      (whole, _) = got
+      now t = clampType(whole)
+      if t < 12 or t.bitAnd(1) == 1:
+        now rc = -1
+      else:
+        n = serialSize(t)
+        if d.add(n, saturate) > entry.length(): return corruptKey()
+        lhs = entry.slice(d, d.add(n, saturate)) ?: return corruptKey()
+        now rc = value.compareText(lhs, rhs.v, value.collBinary())
+    else:
+      // The key is NULL: equal to a NULL entry, and to a stored NaN, which
+      // reads as NULL.
+      if t == 0 or t == 10:
+        now rc = 0
+      elif t == 7:
+        r = entry.f64Be(d) ?: return corruptKey()
+        now rc = if r.isNan(): 0 else: 1
+      else:
+        now rc = 1
+    if rc != 0:
+      flags = info.sort_flags.get(i) ?: 0
+      if flags != 0:
+        either_null = t == 0 or key_null
+        desc = flags.bitAnd(orderDesc()) != 0
+        if flags.bitAnd(orderBigNull()) == 0 or desc != either_null: now rc = 0 - rc
+      return KeyCompare(rc: rc, eq_seen: false, corrupt: false)
+    now i = i.add(1, saturate)
+    if i == n_field: break
+    now d = d.add(serialSize(t), saturate)
+    if d > entry.length(): break
+    now idx = idx.add(varint.varintLen(t), saturate)
+    if idx >= header_size: return corruptKey()
+  KeyCompare(rc: default_rc, eq_seen: true, corrupt: false)
+
+fn corruptKey() -> KeyCompare:
+  KeyCompare(rc: 0, eq_seen: false, corrupt: true)
+
+// A serial type as getVarint32 reads it (util.c 1713): 2^32 or more, or a
+// varint that reads as negative, becomes 0xffffffff.
+fn clampType(t: int) -> int:
+  if t < 0 or t > 4294967295: return 4294967295
+  t
+
+// The integer of serial type 1 to 6, 8 or 9 at `at` (vdbeRecordDecodeInt).
+fn intAt(b: Bytes, t: int, at: int) -> int | null:
+  if t == 8: return 0
+  if t == 9: return 1
+  v = readValue(b, t, at) ?: return null
+  if v is SqlInt: return v.v
+  null

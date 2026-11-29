@@ -1,0 +1,683 @@
+// CREATE TABLE and CREATE INDEX (build.c): a new B-tree, its row in
+// sqlite_schema with the statement's text as SQLite stores it, a new schema
+// cookie, and the schema read again. An index is filled from its table.
+
+import schema
+import ops
+import parse
+import value
+import parse.{Ast}
+
+fn reservedName(name: str) -> bool:
+  schema.foldName(name).startsWith("sqlite_")
+
+// The program's schema writes: a row of sqlite_schema (or with `db` 1, of
+// the temp database's sqlite_temp_schema), from registers; an
+// sql of "" is NULL.
+fn schemaRow(mut g: G, db: int, kind: str, name: str, table: str, root_reg: int, sql: str):
+  base = newRegs(mut g, 5)
+  emit(mut g, ops.opString8(), 0, base, 0, ops.P4Bytes(v: kind.bytes()), 0)
+  emit(mut g, ops.opString8(), 0, base.add(1, saturate), 0, ops.P4Bytes(v: name.bytes()), 0)
+  emit(mut g, ops.opString8(), 0, base.add(2, saturate), 0, ops.P4Bytes(v: table.bytes()), 0)
+  op(mut g, ops.opSCopy(), root_reg, base.add(3, saturate), 0)
+  if sql == "":
+    op(mut g, ops.opNull(), 0, base.add(4, saturate), 0)
+  else:
+    emit(mut g, ops.opString8(), 0, base.add(4, saturate), 0, ops.P4Bytes(v: sql.bytes()), 0)
+  // Opened before the record is made, as SQLite's nested INSERT and
+  // UPDATE are: OP_OpenWrite sets the schema format the record is made in.
+  c = newCursor(mut g)
+  emit(mut g, ops.opOpenWrite(), c, 1, db, ops.P4Int(v: 5), 0)
+  rec = newReg(mut g)
+  op(mut g, ops.opMakeRecord(), base, 5, rec)
+  rowid = newReg(mut g)
+  op(mut g, ops.opNewRowid(), c, rowid, 0)
+  op(mut g, ops.opInsert(), c, rec, rowid)
+  op(mut g, ops.opClose(), c, 0, 0)
+
+// The end of a schema change: a new schema cookie, and the schema read again.
+// For a CREATE the read is sqlite3VdbeAddParseSchemaOp, which may abort; a
+// DROP's stands in for OP_DropTable, OP_DropIndex and OP_DropTrigger,
+// which cannot, so it marks nothing.
+fn schemaChanged(mut g: G):
+  op(mut g, ops.opSetCookie(), 0, 1, g.s.cookie.add(1, saturate))
+  op(mut g, ops.opParseSchema(), 0, 0, 0)
+
+// destroyRootPage: OP_Destroy, which may fail, so the statement may abort.
+fn destroyRoot(mut g: G, root: int):
+  op(mut g, ops.opDestroy(), root, 0, 0)
+  mayAbort(mut g)
+
+// The file format and text encoding, set by the first CREATE (sqlite3StartTable).
+fn fileFormat(mut g: G):
+  r = newReg(mut g)
+  skip = newLabel(mut g)
+  op(mut g, ops.opReadCookie(), 0, r, 2)
+  op(mut g, ops.opIf(), r, skip, 0)
+  op(mut g, ops.opSetCookie(), 0, 2, 4)
+  op(mut g, ops.opSetCookie(), 0, 5, 1)
+  place(mut g, skip)
+
+fn checkDatabase(g: G, qn: int) -> null | GenError:
+  ast = g.ast
+  db = ast.kid(qn, 0)
+  if db < 0: return null
+  d = schema.foldName(ast.name(db))
+  if d == "main": return null
+  if d == "temp": return fail("TEMP objects are not supported yet")
+  fail(f'unknown database ${ast.name(db)}')
+
+// The table an INSERT, UPDATE or DELETE names (sqlite3SrcListLookup):
+// main.x in main, temp.x in temp, x in temp and then main. Any other
+// database holds nothing.
+fn targetTable(g: G, qn: int) -> schema.Table | GenError:
+  ast = g.ast
+  db = ast.kid(qn, 0)
+  name = ast.name(ast.kid(qn, 1))
+  d = if db >= 0: schema.foldName(ast.name(db)) else: ""
+  found = if d == "temp":
+    schema.findTemp(g.s, name)
+  elif d == "main":
+    schema.findMain(g.s, name)
+  elif d == "":
+    schema.findTable(g.s, name)
+  else:
+    null
+  // The name as written, computed first: the node target takes no call
+  // with an `if` inside it as the fallback of `?:`.
+  shown = if db >= 0: ast.name(db) + "." + name else: name
+  // A trigger's step names its table in the trigger's database
+  // (sqlite3TriggerStepSrc), so a missing one reads "main.name".
+  shown2 = if g.trig_active and db < 0: "main." + name else: shown
+  // A name no table has may be a built-in module's eponymous virtual
+  // table, whatever the database (sqlite3LocateTable).
+  m = schema.moduleNamed(name)
+  if found == null and m > 0: return schema.moduleTable(m)
+  found ?: fail(f'no such table: ${shown2}')
+
+// sqlite3ViewGetColumnNames, which INSERT, UPDATE and DELETE call on their
+// target before sqlite3IsReadOnly: a view's query is prepared and its
+// columns named, so an error in it comes before "cannot modify ... because
+// it is a view". `qn` names the target as written, for its database.
+fn viewColumns(mut g: G, t: schema.Table, qn: int) -> null | GenError:
+  if not schema.isView(t): return null
+  ast = g.ast
+  db = ast.kid(qn, 0)
+  in_db = if db >= 0: schema.foldName(ast.name(db)) else: ""
+  temp_view = in_db == "temp" or (in_db == "" and schema.findTempView(g.s, t.name) != null)
+  v = viewSource(mut g, t, temp_view, t.name, t.name, false, noCteAt(), null, -1)!
+  null
+
+fn createTable(mut g: G, node: int) -> null | GenError:
+  ast = g.ast
+  flags = ast.flags(node)
+  if flags.bitAnd(1) != 0: return fail("TEMP tables are not supported yet")
+  qn = ast.kid(node, 0)
+  checkDatabase(g, qn)!
+  name_node = ast.kid(qn, 1)
+  name = ast.name(name_node)
+  if ast.kid(node, 4) >= 0: return fail("CREATE TABLE ... AS SELECT is not supported yet")
+  if reservedName(name) and not g.write_schema:
+    return fail(f'object name reserved for internal use: ${name}')
+  existing = schema.findMain(g.s, name)
+  if existing is schema.Table:
+    if flags.bitAnd(2) != 0: return null
+    return fail(f'${if schema.isView(existing): "view" else: "table"} ${name} already exists')
+  if schema.findIndex(g.s, name) != null: return fail(f'there is already an index named ${name}')
+  checked = schema.tableFromCreate(ast, node, 0, "")
+  if checked is schema.SchemaError: return fail(checked.message)
+  if checked.without_rowid: return fail("WITHOUT ROWID tables are not supported yet")
+  refuseUnsupported(g, node, checked)!
+  autos = schema.autoIndexes(ast, node, checked)
+  if autos is schema.SchemaError: return fail(autos.message)
+  // sqlite3EndTable resolves the CHECKs and generated columns after the
+  // parse has made the constraints' indexes, and raised their errors.
+  checkTable(checked, false)!
+  // SQLite stores "CREATE TABLE " and the text from the name to the end.
+  start = ast.node(name_node).start
+  sql = "CREATE TABLE " + (ast.text.slice(start, ast.node(node).end) ?: "")
+  now g.write = true
+  // sqlite3StartTable's sqlite3BeginWriteOperation with setStatement 1,
+  // and sqlite3EndTable's sqlite3VdbeAddParseSchemaOp.
+  multiWrite(mut g)
+  mayAbort(mut g)
+  fileFormat(mut g)
+  root = newReg(mut g)
+  op(mut g, ops.opCreateBtree(), 0, root, 1)
+  schemaRow(mut g, 0, "table", name, name, root, sql)
+  // The constraints' indexes, each with no SQL of its own.
+  for ix in autos:
+    ix_root = newReg(mut g)
+    op(mut g, ops.opCreateBtree(), 0, ix_root, 2)
+    schemaRow(mut g, 0, "index", ix.name, name, ix_root, "")
+  // The first AUTOINCREMENT table brings sqlite_sequence (sqlite3EndTable).
+  if checked.autoinc and schema.findMain(g.s, "sqlite_sequence") == null:
+    seq_root = newReg(mut g)
+    op(mut g, ops.opCreateBtree(), 0, seq_root, 1)
+    schemaRow(
+      mut g
+      0
+      "table"
+      "sqlite_sequence"
+      "sqlite_sequence"
+      seq_root
+      "CREATE TABLE sqlite_sequence(name,seq)"
+    )
+  schemaChanged(mut g)
+  null
+
+// What CREATE TABLE accepts in SQLite but this engine doesn't do yet:
+// NOT NULL's ON CONFLICT, refused rather than ignored.
+fn refuseUnsupported(g: G, node: int, t: schema.Table) -> null | GenError:
+  ast = g.ast
+  cols = ast.kid(node, 1)
+  for def in ast.kidsFrom(cols, 0):
+    for c in ast.kidsFrom(def, 2):
+      k = ast.kind(c)
+      // ABORT is what NOT NULL does anyway, as schema.checkConflict has it.
+      if (
+        k == parse.nkNullCons()
+        and ast.flags(c).bitAnd(1) == 1
+        and not conflictDefault(ast.flags(c))
+      ):
+        return fail("ON CONFLICT clauses are not supported yet")
+  null
+
+fn conflictDefault(flags: int) -> bool:
+  code = flags.shiftRight(3)
+  code == parse.conflictNone() or code == parse.conflictAbort()
+
+// Whether a parameter appears anywhere in the tree under `node`.
+fn hasVariable(ast: Ast, node: int) -> bool:
+  if node < 0: return false
+  if ast.kind(node) == parse.nkVariable(): return true
+  for k in ast.kidsFrom(node, 0):
+    if hasVariable(ast, k): return true
+  false
+
+// CREATE VIEW (sqlite3CreateView): only its row in sqlite_schema. Its
+// query is checked only as sqlite3FixSelect checks it: a view of main may
+// name no other database. The rest waits until the view is used, as in
+// SQLite.
+fn createView(mut g: G, node: int) -> null | GenError:
+  ast = g.ast
+  if hasVariable(ast, node): return fail("parameters are not allowed in views")
+  flags = ast.flags(node)
+  qn = ast.kid(node, 0)
+  db = ast.kid(qn, 0)
+  // TEMP, or temp.name, puts it in the temp database (sqlite3StartTable).
+  let temp = flags.bitAnd(1) != 0
+  if db >= 0 and schema.foldName(ast.name(db)) == "temp":
+    now temp = true
+  elif db >= 0 and temp:
+    if schema.foldName(ast.name(db)) != "main": return fail(f'unknown database ${ast.name(db)}')
+    return fail("temporary table name must be unqualified")
+  else:
+    checkDatabase(g, qn)!
+  name_node = ast.kid(qn, 1)
+  name = ast.name(name_node)
+  if reservedName(name): return fail(f'object name reserved for internal use: ${name}')
+  existing = if temp: schema.findTemp(g.s, name) else: schema.findMain(g.s, name)
+  if existing is schema.Table:
+    if flags.bitAnd(2) != 0: return null
+    return fail(f'${if schema.isView(existing): "view" else: "table"} ${name} already exists')
+  if not temp and schema.findIndex(g.s, name) != null:
+    return fail(f'there is already an index named ${name}')
+  if not temp:
+    other = foreignItem(ast, ast.kid(node, 2))
+    if other >= 0:
+      return fail(
+        f'view ${ast.span(name_node)} cannot reference objects in database ${ast.name(other)}'
+      )
+  start = ast.node(name_node).start
+  sql = "CREATE VIEW " + (ast.text.slice(start, ast.node(node).end) ?: "")
+  // As createTable: sqlite3CreateView is sqlite3StartTable and sqlite3EndTable.
+  multiWrite(mut g)
+  mayAbort(mut g)
+  root = newReg(mut g)
+  op(mut g, ops.opInteger(), 0, root, 0)
+  if temp:
+    schemaRow(mut g, 1, "view", name, name, root, sql)
+    op(mut g, ops.opParseSchema(), 1, 0, 0)
+    return null
+  now g.write = true
+  fileFormat(mut g)
+  schemaRow(mut g, 0, "view", name, name, root, sql)
+  schemaChanged(mut g)
+  null
+
+// The first database name in a view's query that is not main, as
+// sqlite3FixSelect meets them (fixSelectCb), or -1. It walks each SELECT
+// from the last arm of a compound to the first (pPrior). In each, it takes
+// the FROM items, each with its arguments and ON term, then the WITH, then
+// the expressions, then the FROM subqueries.
+fn foreignItem(ast: Ast, sel: int) -> int:
+  foreignBody(ast, ast.kid(sel, 1), ast.kid(sel, 0))
+
+fn foreignBody(ast: Ast, body: int, with_clause: int) -> int:
+  k = ast.kind(body)
+  if k == parse.nkCompound():
+    r = foreignBody(ast, ast.kid(body, 1), with_clause)
+    if r >= 0: return r
+    return foreignBody(ast, ast.kid(body, 0), -1)
+  if k == parse.nkValues():
+    w = foreignWith(ast, with_clause)
+    if w >= 0: return w
+    // Each row is a SELECT of its own, the last one first.
+    rows = ast.kidsFrom(body, 0)
+    let i = rows.length()
+    while i > 0:
+      now i = i.sub(1, saturate)
+      r = foreignExpr(ast, rows.get(i) ?: -1)
+      if r >= 0: return r
+    return -1
+  from = ast.kid(body, 1)
+  r = foreignItems(ast, from)
+  if r >= 0: return r
+  w = foreignWith(ast, with_clause)
+  if w >= 0: return w
+  // sqlite3WalkSelectExpr: the columns, WHERE, GROUP BY, HAVING, ORDER BY
+  // and LIMIT, then the WINDOW definitions.
+  for slot in [0, 2, 3, 4, 6, 7, 5]:
+    e = foreignExpr(ast, ast.kid(body, slot))
+    if e >= 0: return e
+  foreignSubqueries(ast, from)
+
+fn foreignWith(ast: Ast, with_clause: int) -> int:
+  if with_clause < 0: return -1
+  for cte in ast.kidsFrom(with_clause, 0):
+    r = foreignItem(ast, ast.kid(cte, 2))
+    if r >= 0: return r
+  -1
+
+// A FROM's items, as the parser leaves them: a parenthesized list of one
+// item is that item.
+fn foreignItems(ast: Ast, from: int) -> int:
+  if from < 0: return -1
+  for item in ast.kidsFrom(from, 0):
+    k = ast.kind(item)
+    let on = 2
+    if k == parse.nkTableRef() or k == parse.nkTableFunction():
+      now on = 4
+      db = ast.kid(item, 0)
+      if db >= 0 and schema.foldName(ast.name(db)) != "main": return db
+    if k == parse.nkTableFunction():
+      r = foreignExpr(ast, ast.kid(item, 2))
+      if r >= 0: return r
+    if k == parse.nkFromParen() and ast.count(ast.kid(item, 0)) == 1:
+      r = foreignItems(ast, ast.kid(item, 0))
+      if r >= 0: return r
+    r = foreignExpr(ast, ast.kid(item, on))
+    if r >= 0: return r
+  -1
+
+// A FROM's subqueries. A parenthesized list of more than one item is a
+// subquery over those items.
+fn foreignSubqueries(ast: Ast, from: int) -> int:
+  if from < 0: return -1
+  for item in ast.kidsFrom(from, 0):
+    k = ast.kind(item)
+    if k == parse.nkFromSubquery():
+      r = foreignItem(ast, ast.kid(item, 0))
+      if r >= 0: return r
+    elif k == parse.nkFromParen():
+      inner = ast.kid(item, 0)
+      if ast.count(inner) > 1:
+        r = foreignItems(ast, inner)
+        if r >= 0: return r
+      s = foreignSubqueries(ast, inner)
+      if s >= 0: return s
+  -1
+
+// An expression's subqueries. `x IN db.t` is a subquery over that table.
+fn foreignExpr(ast: Ast, e: int) -> int:
+  if e < 0: return -1
+  k = ast.kind(e)
+  if k == parse.nkSelect(): return foreignItem(ast, e)
+  if k == parse.nkInTable():
+    r = foreignExpr(ast, ast.kid(e, 0))
+    if r >= 0: return r
+    db = ast.kid(e, 1)
+    if db >= 0 and schema.foldName(ast.name(db)) != "main": return db
+    return foreignExpr(ast, ast.kid(e, 3))
+  for kid in ast.kidsFrom(e, 0):
+    r = foreignExpr(ast, kid)
+    if r >= 0: return r
+  -1
+
+// CREATE TRIGGER (sqlite3BeginTrigger, then sqlite3FinishTrigger): its
+// row in sqlite_schema, whose sql runs from the trigger's name to END. The
+// checks come in sqlite3BeginTrigger's order. The body is coded where the
+// trigger fires (trigger.lsc), not here, as in SQLite.
+fn createTrigger(mut g: G, node: int) -> null | GenError:
+  ast = g.ast
+  flags = ast.flags(node)
+  if flags.bitAnd(1) != 0: return fail("TEMP triggers are not supported yet")
+  qn = ast.kid(node, 0)
+  checkDatabase(g, qn)!
+  on = ast.kid(node, 2)
+  checkDatabase(g, on)!
+  table_name = ast.name(ast.kid(on, 1))
+  found = schema.findTable(g.s, table_name)
+  if found == null and schema.moduleNamed(table_name) > 0:
+    return fail("cannot create triggers on virtual tables")
+  t = found ?: return fail(f'no such table: main.${table_name}')
+  name_node = ast.kid(qn, 1)
+  name = ast.name(name_node)
+  if reservedName(name): return fail(f'object name reserved for internal use: ${name}')
+  if schema.findTrigger(g.s, name) != null:
+    if flags.bitAnd(2) != 0: return null
+    return fail(f'trigger ${ast.span(name_node)} already exists')
+  if reservedName(t.name): return fail("cannot create trigger on system table")
+  time = flags.shiftRight(2).bitAnd(3)
+  if schema.isView(t) and time != 3:
+    return fail(
+      f'cannot create ${if time == 2: "AFTER" else: "BEFORE"} trigger on view: ${table_name}'
+    )
+  if not schema.isView(t) and time == 3:
+    return fail(f'cannot create INSTEAD OF trigger on table: ${table_name}')
+  start = ast.node(name_node).start
+  // The body takes no parameters.
+  for body_step in ast.kidsFrom(ast.kid(node, 4), 0):
+    if usesVariable(ast, body_step): return fail("trigger cannot use variables")
+  if usesVariable(ast, ast.kid(node, 3)): return fail("trigger cannot use variables")
+  sql = "CREATE TRIGGER " + (ast.text.slice(start, ast.node(node).end) ?: "")
+  now g.write = true
+  // sqlite3FinishTrigger: sqlite3BeginWriteOperation with setStatement 0, a
+  // nested INSERT of one row, and sqlite3VdbeAddParseSchemaOp.
+  mayAbort(mut g)
+  root = newReg(mut g)
+  op(mut g, ops.opInteger(), 0, root, 0)
+  schemaRow(mut g, 0, "trigger", name, t.name, root, sql)
+  schemaChanged(mut g)
+  null
+
+// Whether the tree under `node` names a parameter.
+fn usesVariable(ast: Ast, node: int) -> bool:
+  if node < 0: return false
+  if ast.kind(node) == parse.nkVariable(): return true
+  for kid in ast.kidsFrom(node, 0):
+    if usesVariable(ast, kid): return true
+  false
+
+// Whether the first column of CREATE INDEX `node` is in error, as
+// indexFromCreate finds it.
+fn firstColumnFails(ast: Ast, node: int, t: schema.Table) -> bool:
+  term = ast.kid(ast.kid(node, 2), 0)
+  let e = ast.kid(term, 0)
+  if ast.kind(e) == parse.nkCollate(): now e = ast.kid(e, 0)
+  ast.kind(e) != parse.nkColumn() or
+  ast.count(e) != 1 or
+  schema.columnIndex(t, ast.name(ast.kid(e, 0))) < 0
+
+fn createIndex(mut g: G, node: int) -> null | GenError:
+  ast = g.ast
+  flags = ast.flags(node)
+  qn = ast.kid(node, 0)
+  checkDatabase(g, qn)!
+  name_node = ast.kid(qn, 1)
+  name = ast.name(name_node)
+  table_name = ast.name(ast.kid(node, 1))
+  if reservedName(name) and not g.write_schema:
+    return fail(f'object name reserved for internal use: ${name}')
+  // main.i ties its table to main (sqlite3FixSrcList); i looks in temp, then
+  // main.
+  found = if ast.kid(qn, 0) >= 0:
+    schema.findMain(g.s, table_name)
+  else:
+    schema.findTable(g.s, table_name)
+  m = schema.moduleNamed(table_name)
+  if found == null and m == 0: return fail(f'no such table: main.${table_name}')
+  t = found ?: schema.moduleTable(m)
+  // Any sqlite_ table, sqlite_sequence and sqlite_stat1 too (sqlite3CreateIndex).
+  if t.root == 1 or reservedName(t.name):
+    return fail(f'table ${schema.messageName(t)} may not be indexed')
+  if schema.isView(t): return fail("views may not be indexed")
+  if t.vtab > 0: return fail("virtual tables may not be indexed")
+  if schema.findIndex(g.s, name) != null:
+    if flags.bitAnd(2) != 0: return null
+    return fail(f'index ${name} already exists')
+  if schema.findMain(g.s, name) != null: return fail(f'there is already a table named ${name}')
+  // sqlite3CreateIndex resolves a partial index's WHERE before its
+  // columns and goes on, but stops after the first column once there is an
+  // error; the last error is the one given.
+  where = ast.kid(node, 3)
+  part = if where >= 0: checkPartial(t, ast, where, false) else: null
+  made = schema.indexFromCreate(ast, node, t, 0, false)
+  if made is schema.SchemaError:
+    if part is GenError and not firstColumnFails(ast, node, t): return part
+    return fail(made.message)
+  part!
+  ix = schema.formatDesc(made, g.s.file_format)
+  start = ast.node(name_node).start
+  head = if ix.unique: "CREATE UNIQUE INDEX " else: "CREATE INDEX "
+  sql = head + (ast.text.slice(start, ast.node(node).end) ?: "")
+  now g.write = true
+  // sqlite3CreateIndex's sqlite3BeginWriteOperation with setStatement 1;
+  // sqlite3RefillIndex, which is sqlite3MultiWrite and, UNIQUE or not,
+  // sqlite3MayAbort; and sqlite3VdbeAddParseSchemaOp.
+  multiWrite(mut g)
+  mayAbort(mut g)
+  root = newReg(mut g)
+  op(mut g, ops.opCreateBtree(), 0, root, 2)
+  schemaRow(mut g, 0, "index", name, t.name, root, sql)
+  // Fill it from the table, with the rows a partial index's WHERE is true
+  // of (sqlite3RefillIndex).
+  tc = newCursor(mut g)
+  ic = newCursor(mut g)
+  emit(mut g, ops.opOpenRead(), tc, t.root, 0, ops.P4Int(v: t.columns.length()), 0)
+  emit(mut g, ops.opOpenWrite(), ic, root, 0, ops.P4Key(v: indexKeyInfo(ix)), ops.p2IsReg())
+  done = newLabel(mut g)
+  op(mut g, ops.opRewind(), tc, done, 0)
+  top = addr(g)
+  nk = ix.columns.length()
+  key = newRegs(mut g, nk.add(1, saturate))
+  src = Source(
+    name: t.name
+    table: t
+    cursor: tc
+    regs: -1
+    aliased: false
+    late: false
+    enames: []
+    temp_view: false
+  )
+  skip = newLabel(mut g)
+  partialSkip(mut g, ix, src, skip)!
+  let i = 0
+  for col in ix.columns:
+    emitColumn(mut g, src, col, key.add(i, saturate))!
+    now i = i.add(1, saturate)
+  op(mut g, ops.opRowid(), tc, key.add(nk, saturate), 0)
+  if ix.unique:
+    ok = newLabel(mut g)
+    emit(mut g, ops.opNoConflict(), ic, ok, key, ops.P4Int(v: nk), 0)
+    emit(
+      mut g
+      ops.opHalt()
+      2067
+      2
+      0
+      ops.P4Str(v: f'UNIQUE constraint failed: ${indexColumns(t, ix)}')
+      0
+    )
+    place(mut g, ok)
+  rec = newReg(mut g)
+  op(mut g, ops.opMakeRecord(), key, nk.add(1, saturate), rec)
+  op(mut g, ops.opIdxInsert(), ic, rec, 0)
+  place(mut g, skip)
+  op(mut g, ops.opNext(), tc, top, 0)
+  place(mut g, done)
+  op(mut g, ops.opClose(), tc, 0, 0)
+  op(mut g, ops.opClose(), ic, 0, 0)
+  schemaChanged(mut g)
+  null
+
+// DROP TABLE, DROP VIEW, DROP INDEX, and the DROP TRIGGER errors
+// (sqlite3DropTable, sqlite3DropIndex). The object's rows leave
+// sqlite_schema, its trees are destroyed, and the schema is read again.
+fn dropStatement(mut g: G, node: int) -> null | GenError:
+  ast = g.ast
+  flags = ast.flags(node)
+  what = flags.bitAnd(7)
+  if_exists = flags.bitAnd(8) != 0
+  qn = ast.kid(node, 0)
+  name = ast.name(ast.kid(qn, 1))
+  db = ast.kid(qn, 0)
+  shown = if db >= 0: ast.name(db) + "." + name else: name
+  // Only main holds indexes and triggers, and the temp database only
+  // views; an unqualified name is looked for in temp first.
+  in_main = db < 0 or schema.foldName(ast.name(db)) == "main"
+  in_temp = db < 0 or schema.foldName(ast.name(db)) == "temp"
+  if what == 4: return dropTrigger(mut g, name, shown, in_main, if_exists)
+  if what == 3: return dropIndex(mut g, name, shown, in_main, if_exists)
+  t = if db < 0:
+    schema.findTable(g.s, name)
+  elif in_temp:
+    schema.findTemp(g.s, name)
+  elif in_main:
+    schema.findMain(g.s, name)
+  else:
+    null
+  m = schema.moduleNamed(name)
+  if t == null and m == 0:
+    return (
+      if if_exists: null else: fail(f'no such ${if what == 2: "view" else: "table"}: ${shown}')
+    )
+  found = t ?: schema.moduleTable(m)
+  // tableMayNotBeDropped: an eponymous virtual table too.
+  if (
+    found.root == 1
+    or found.vtab > 0
+    or (reservedName(found.name) and not schema.foldName(found.name).startsWith("sqlite_stat"))
+  ):
+    return fail(f'table ${schema.messageName(found)} may not be dropped')
+  view = schema.isView(found)
+  if what == 2 and not view: return fail(f'use DROP TABLE to delete table ${found.name}')
+  if what == 1 and view: return fail(f'use DROP VIEW to delete view ${found.name}')
+  // sqlite3DropTable and sqlite3CodeDropTable: sqlite3BeginWriteOperation
+  // with setStatement 1.
+  multiWrite(mut g)
+  if in_temp and schema.findTempView(g.s, name) != null:
+    removeSchemaRows(mut g, 1, 2, found.name, "")
+    op(mut g, ops.opParseSchema(), 1, 0, 0)
+    return null
+  now g.write = true
+  // An AUTOINCREMENT table's row of sqlite_sequence goes first
+  // (sqlite3CodeDropTable).
+  seq = schema.findMain(g.s, "sqlite_sequence")
+  if found.autoinc and seq is schema.Table: removeRows(mut g, 0, seq.root, 2, 0, found.name, "")
+  // DELETE FROM sqlite_schema WHERE tbl_name = name: its indexes and
+  // triggers too (sqlite3CodeDropTable drops each trigger first).
+  removeSchemaRows(mut g, 0, 2, found.name, "")
+  if not view:
+    for ix in schema.indexesOf(g.s, found):
+      destroyRoot(mut g, ix.root)
+    destroyRoot(mut g, found.root)
+  schemaChanged(mut g)
+  null
+
+// DROP TRIGGER (sqlite3DropTrigger).
+fn dropTrigger(mut g: G, name: str, shown: str, in_main: bool, if_exists: bool) -> null | GenError:
+  tr = if in_main: schema.findTrigger(g.s, name) else: null
+  found = tr ?: return if if_exists: null else: fail(f'no such trigger: ${shown}')
+  now g.write = true
+  // DELETE FROM sqlite_schema WHERE name = name AND type = 'trigger'.
+  removeSchemaRows(mut g, 0, 1, found.name, "trigger")
+  schemaChanged(mut g)
+  null
+
+fn dropIndex(mut g: G, name: str, shown: str, in_main: bool, if_exists: bool) -> null | GenError:
+  ix = if in_main: schema.findIndex(g.s, name) else: null
+  found = ix ?: return if if_exists: null else: fail(f'no such index: ${shown}')
+  if found.origin != "c":
+    return fail("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped")
+  now g.write = true
+  // sqlite3DropIndex: sqlite3BeginWriteOperation with setStatement 1.
+  multiWrite(mut g)
+  // DELETE FROM sqlite_schema WHERE name = name AND type = 'index'.
+  removeSchemaRows(mut g, 0, 1, found.name, "index")
+  destroyRoot(mut g, found.root)
+  schemaChanged(mut g)
+  null
+
+// Deletes the rows of sqlite_schema (of the temp database for `db` 1)
+// whose column `col` (1 name, 2 tbl_name) is `name`, and whose type is
+// `kind`, or any type for "".
+fn removeSchemaRows(mut g: G, db: int, col: int, name: str, kind: str):
+  removeRows(mut g, db, 1, 5, col, name, kind)
+
+// Deletes the rows of the table at `root` (of `width` columns) whose column
+// `col` is `name`, and, unless `kind` is "", whose column 0 is `kind`. It is
+// SQLite's nested DELETE ... WHERE name = ..., a scan of more rows than one
+// (sqlite3DeleteFrom's sqlite3MultiWrite).
+fn removeRows(mut g: G, db: int, root: int, width: int, col: int, name: str, kind: str):
+  multiWrite(mut g)
+  nm = newReg(mut g)
+  emit(mut g, ops.opString8(), 0, nm, 0, ops.P4Bytes(v: name.bytes()), 0)
+  want = newReg(mut g)
+  emit(mut g, ops.opString8(), 0, want, 0, ops.P4Bytes(v: kind.bytes()), 0)
+  c = newCursor(mut g)
+  emit(mut g, ops.opOpenWrite(), c, root, db, ops.P4Int(v: width), 0)
+  done = newLabel(mut g)
+  op(mut g, ops.opRewind(), c, done, 0)
+  top = addr(g)
+  next = newLabel(mut g)
+  v = newReg(mut g)
+  op(mut g, ops.opColumn(), c, col, v)
+  emit(mut g, ops.opNe(), nm, next, v, ops.P4Int(v: value.collBinary()), ops.jumpIfNull())
+  if kind != "":
+    t = newReg(mut g)
+    op(mut g, ops.opColumn(), c, 0, t)
+    emit(mut g, ops.opNe(), want, next, t, ops.P4Int(v: value.collBinary()), ops.jumpIfNull())
+  emit(mut g, ops.opDelete(), c, 0, 0, ops.NoP4(), ops.savePosition())
+  place(mut g, next)
+  op(mut g, ops.opNext(), c, top, 0)
+  place(mut g, done)
+  op(mut g, ops.opClose(), c, 0, 0)
+
+// The refusals a write's triggers can bring, before anything is coded:
+// `event` is 1 DELETE, 2 INSERT, 3 UPDATE (which UPDATE OF triggers fire
+// on too). With triggers off (the open option) a write that one would fire
+// on is refused, as it was before triggers fired, and so is one that an
+// INSTEAD OF trigger on a view would fire on, which is not coded yet.
+fn refuseTriggers(g: G, t: schema.Table, event: int) -> null | GenError:
+  for tr in schema.triggersOf(g.s, t):
+    if tr.event == event or (event == 3 and tr.event == 4):
+      if tr.time == 3: return fail(f'INSTEAD OF triggers are not supported yet: ${tr.name}')
+      if not g.triggers_on: return fail(f'triggers are not supported yet: ${tr.name}')
+  null
+
+// A write to a table that has an index on expressions, whose keys it
+// would compute (sqlite3GenerateIndexKey's XN_EXPR): refused once the
+// statement has compiled, so that the statement's own errors come first.
+fn refuseExprIndexes(g: G, node: int) -> null | GenError:
+  t = targetTable(g, g.ast.kid(node, 1))
+  if t is GenError: return null
+  for ix in schema.indexesOf(g.s, t):
+    if schema.onExprs(ix): return fail(f'indexes on expressions are not supported yet: ${ix.name}')
+  null
+
+// REINDEX [collation | [schema.]table-or-index] (sqlite3Reindex). Every
+// index is always built from its table here, so there is nothing to do
+// once the target is found.
+fn reindexStatement(g: G, node: int) -> null | GenError:
+  ast = g.ast
+  db = ast.kid(node, 0)
+  target = ast.kid(node, 1)
+  if target < 0: return null
+  name = ast.name(target)
+  if db < 0 and collationCode(name) >= 0: return null
+  let d = ""
+  if db >= 0:
+    now d = schema.foldName(ast.name(db))
+    if d != "main" and d != "temp": return fail(f'unknown database ${ast.name(db)}')
+  t = if d == "temp":
+    schema.findTemp(g.s, name)
+  elif d == "main":
+    schema.findMain(g.s, name)
+  else:
+    schema.findTable(g.s, name)
+  if t != null: return null
+  if d != "temp" and schema.findIndex(g.s, name) != null: return null
+  fail("unable to identify the object to be reindexed")

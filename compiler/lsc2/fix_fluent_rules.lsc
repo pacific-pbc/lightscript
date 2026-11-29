@@ -1,0 +1,1581 @@
+// `lsc fix --fluent`'s rules. Each rule is a row of `flRules`: its name, its pattern, its
+// conditions and its template, so that a tree-rewrite tool
+// can take the rows over. Until then each row is
+// matched by hand-written code over the checked program (`flScan`), and
+// fix_fluent.lsc checks the program again with every rewrite it makes.
+
+// One fluent rule: its name, as `lsc fix --fluent` reports it; the List
+// method it writes; the loop it matches; the conditions under which the
+// rewrite does exactly what the loop did (principle 3); the statement it
+// writes; and what `lsc fix`'s summary says it rewrites.
+struct FlRule:
+  name: str
+  helper: str
+  pattern: str
+  conditions: List<str>
+  template: str
+  summary: str
+
+// The conditions every rule holds to, before its own.
+fn flOpening() -> List<str>:
+  [
+    "the loop walks a List"
+    "its body holds no `!`, `return`, `break`, `continue` or `yield`"
+    "it changes no binding but the accumulator"
+    "the accumulator is declared just before the loop, as the pattern says, and the loop reads it only as the pattern does"
+    "an expression the loop evaluates a different number of times than the rewrite does ends and does nothing else"
+    "the rewritten program checks with no new error or warning, the rewritten binding keeps its type, and the helper call reaches the built-in method"
+  ]
+
+// The table of rules, in the order `lsc fix --fluent` reports them.
+fn flRules() -> List<FlRule>:
+  opening = flOpening()
+  mut picks = opening
+  for condition in [
+    "the first element always replaces: `best` starts as `null`, the test is `best == null or ...` (or a `best is T` test whose other branch replaces), and the elements hold no `null`"
+    "the test is strict, `<` or `>`: a `<=` or `>=` loop keeps the last element on a tie"
+    "the key is not, and holds no, float, whose `<` and `>` rank NaN and -0.0 unlike `Order`; it is an integer or a string"
+    "the key ends and does nothing else: bindings, field reads, literals, `length()` and arithmetic"
+    "a key the loop keeps in a binding of its own is not read after the loop"
+  ]:
+    now picks.push(condition)
+  mut flat = opening
+  now flat.push("`e` is a List whose elements have `out`'s element type")
+  mut mapped = flat
+  now mapped.push(
+    "`e` is a list of one value, `[v]`, that does not spread, loop, test or skip `null`: `map` calls its closure once for each element, in order, as `flatMap` would, and gives a list no longer than `xs`"
+  )
+  now flat.push("`e` is not a list of one value, which rule `map` rewrites")
+  [
+    FlRule(
+      name: "flat-map"
+      helper: "flatMap"
+      pattern: "`let out: List<U> = []` (or `mut out`), then `for x in xs:` whose one statement is `now out = out.concat(e)`, or an inner `for y in e:` whose one statement is `now out.push(y)`"
+      conditions: flat
+      template: "out = xs.flatMap(x => e)"
+      summary: "rewrites a loop that adds each element's list to a list as `out = xs.flatMap(x => e)`"
+    )
+    FlRule(
+      name: "map"
+      helper: "map"
+      pattern: "`flat-map`'s, where `e` is `[v]`: `now out = out.concat([v])`, or an inner `for y in [v]:` whose one statement is `now out.push(y)`"
+      conditions: mapped
+      template: "out = xs.map(x => v)"
+      summary: "rewrites a loop that adds one value for each element to a list as `out = xs.map(x => v)`"
+    )
+    FlRule(
+      name: "min-by"
+      helper: "minBy"
+      pattern: "`let best: T | null = null`, then `for x in xs:` that replaces `best` with `x` when `key(x) < key(best)`, keeping the best key in a binding of its own or not"
+      conditions: picks
+      template: "best = xs.minBy(x => key(x))"
+      summary: "rewrites a loop that keeps the least element as `best = xs.minBy(x => key(x))`"
+    )
+    FlRule(
+      name: "max-by"
+      helper: "maxBy"
+      pattern: "`let best: T | null = null`, then `for x in xs:` that replaces `best` with `x` when `key(x) > key(best)`, keeping the best key in a binding of its own or not"
+      conditions: picks
+      template: "best = xs.maxBy(x => key(x))"
+      summary: "rewrites a loop that keeps the greatest element as `best = xs.maxBy(x => key(x))`"
+    )
+  ]
+
+// One source file a scan reads: its path as the program names it, its
+// text as it is on disk, and its tokens with their comments.
+struct FlFile:
+  path: str
+  text: str
+  tokens: List<Token>
+  // Each token's index, by `line:col`.
+  at: Map<str, int>
+  bytes: Bytes
+  starts: List<int>
+  // Whether it is a file of the root package, which `--fluent` rewrites.
+  own: bool
+
+fn flFile(path: str, text: str, own: bool) -> FlFile:
+  let tokens: List<Token> = []
+  mut at = Map<str, int>()
+  if own:
+    lexed = lexWith(text, 1, 1, true, false)
+    if lexed is List<Token>:
+      now tokens = lexed
+      let i = 0
+      for t in lexed:
+        key = f'${t.line}:${t.col}'
+        if not at.has(key): now at[key] = i
+        now i = i.add(1, saturate)
+  bytes = text.bytes()
+  FlFile(
+    path: path
+    text: text
+    tokens: tokens
+    at: at
+    bytes: bytes
+    starts: rfLineStarts(bytes)
+    own: own
+  )
+
+// A rewrite's lines: the lines `first` to `last` of file `file` (an index
+// into the scan's files), replaced by `lines`, each ending in a line
+// break. The rewritten statement declares `name` with a call of `helper`.
+struct FlEdit:
+  file: int
+  first: int
+  last: int
+  lines: str
+  name: str
+  helper: str
+
+// A loop a rule found: the rule, the `for` node, the file and line of the
+// loop, the call it could be (`call`, as the note shows it), and why it is
+// left ("" for a rewrite). A rewrite has its edit, and the binding it
+// declares, with the type it had (`binding`, `shown_type`). Where the
+// declaration writes that type, `typed` is the edit that keeps it, as in
+// `out: List<String> = xs.map(...)`, which `flSettle` makes in place of
+// `edit` where the program does not check the same with `edit`: the call's
+// own type can be narrower than the type the declaration writes.
+struct FlPlace:
+  rule: str
+  node: int
+  file: int
+  line: int
+  call: str
+  reason: str
+  edit: FlEdit | null
+  shown_type: str
+  typed: FlEdit | null
+
+// The checked program a scan reads: its types, each node's parent, each
+// binding by the node that declares it, the files, and where its lines are.
+struct FlTree:
+  program: Program
+  typed: Typed
+  parents: List<int>
+  declared_by: Map<int, int>
+  files: List<FlFile>
+  loaded: Loaded | null
+
+fn flTree(program: Program, typed: Typed, files: List<FlFile>, loaded: Loaded | null) -> FlTree:
+  mut parents: List<int> = []
+  for _ in program.nodes:
+    now parents.push(-1)
+  let id = 0
+  for n in program.nodes:
+    for kid in n.kids:
+      if kid >= 0 and kid < parents.length(): now parents[kid] = id
+    now id = id.add(1, saturate)
+  mut declared_by = Map<int, int>()
+  for binding, info in typed.locals:
+    now declared_by[info.node] = binding
+  FlTree(
+    program: program
+    typed: typed
+    parents: parents
+    declared_by: declared_by
+    files: files
+    loaded: loaded
+  )
+
+fn flNode(tree: FlTree, id: int) -> Node:
+  tree.program.nodes.get(id) ?: noNode()
+
+fn flParent(tree: FlTree, id: int) -> int:
+  tree.parents.get(id) ?: -1
+
+fn flKid(tree: FlTree, id: int, i: int) -> int:
+  (tree.program.nodes.get(id) ?: noNode()).kids.get(i) ?: -1
+
+// The binding node `id` names (`Typed.named`), or -1.
+fn flNamed(tree: FlTree, id: int) -> int:
+  tree.typed.named.get(id) ?: -1
+
+// The node that declares binding `binding`, or -1.
+fn flDeclOf(tree: FlTree, binding: int) -> int:
+  info = tree.typed.locals.get(binding) ?: return -1
+  info.node
+
+// Binding `binding`'s name.
+fn flName(tree: FlTree, binding: int) -> str:
+  info = tree.typed.locals.get(binding) ?: return ""
+  info.name
+
+// Whether node `id` is `top` or inside it.
+fn flWithin(tree: FlTree, id: int, top: int) -> bool:
+  let at = id
+  let steps = 0
+  while at >= 0 and steps < 100000:
+    if at == top: return true
+    now at = flParent(tree, at)
+    now steps = steps.add(1, saturate)
+  false
+
+// The nearest `for` or `while` that holds node `id` in its function and
+// outside any closure, or -1.
+fn flLoopOf(tree: FlTree, id: int) -> int:
+  let at = flParent(tree, id)
+  let steps = 0
+  while at >= 0 and steps < 100000:
+    n = flNode(tree, at)
+    if n.kind == "for" or n.kind == "while": return at
+    if n.kind == "closure" or n.kind == "fn": return -1
+    now at = flParent(tree, at)
+    now steps = steps.add(1, saturate)
+  -1
+
+// Where line `line` of the program's text is: a file's index among the
+// scan's files and the line in it.
+fn flPlaceOf(tree: FlTree, line: int) -> (int, int):
+  found = tree.loaded ?: return (0, line)
+  placeAt(found, line)
+
+// The statements of block `block`.
+fn flStatements(tree: FlTree, block: int) -> List<int>:
+  n = flNode(tree, block)
+  if n.kind != "block": return []
+  n.kids
+
+// What a scan found at a loop, before its rule's conditions: `kind` is
+// "concat", "push" or "best"; `at` the node that made it a place (the
+// concat's assignment, the push, or the best-so-far test); `binding` the
+// binding it adds to or keeps.
+struct FlFound:
+  kind: str
+  at: int
+  binding: int
+
+// The places of `tree`'s own files that a rule finds, each with its
+// rewrite or why it is left, in the order of their nodes.
+fn flScan(tree: FlTree, owned: List<(int, int)>) -> List<FlPlace>:
+  mut found = Map<int, FlFound>()
+  for range in owned:
+    (from, to) = range
+    let id = from
+    while id < to:
+      n = flNode(tree, id)
+      if n.kind == "assign":
+        if flConcatOf(tree, id):
+          loop = flLoopOf(tree, id)
+          binding = flNamed(tree, id)
+          if (
+            loop >= 0
+            and flNode(tree, loop).kind == "for"
+            and not flWithin(tree, flDeclOf(tree, binding), loop)
+          ):
+            if (
+              not found.has(loop)
+              or (found.get(loop) ?: FlFound(kind: "", at: -1, binding: -1)).kind == "best"
+            ):
+              now found[loop] = FlFound(kind: "concat", at: id, binding: binding)
+        elif flFieldPath(tree, id).length() == 0:
+          best = flBestFound(tree, id)
+          if best >= 0 and not found.has(best):
+            now found[best] = FlFound(kind: "best", at: id, binding: flNamed(tree, id))
+      elif n.kind == "now":
+        outer = flPushFound(tree, id)
+        if outer >= 0:
+          if (
+            not found.has(outer)
+            or (found.get(outer) ?: FlFound(kind: "", at: -1, binding: -1)).kind == "best"
+          ):
+            receiver = flKid(tree, flKid(tree, id, 0), 0)
+            now found[outer] = FlFound(kind: "push", at: id, binding: flNamed(tree, receiver))
+      now id = id.add(1, saturate)
+  mut places: List<FlPlace> = []
+  for loop in found.keys().sorted():
+    what = found.get(loop) ?: continue
+    if what.kind == "best":
+      now places.push(flMatchBest(tree, loop, what))
+    else:
+      now places.push(flMatchFlat(tree, loop, what))
+  places
+
+// The names a node holds (`Program.names`): an assignment's field path.
+fn flFieldPath(tree: FlTree, id: int) -> List<str>:
+  tree.program.names.get(id) ?: []
+
+// Whether assignment `id` is `now out = out.concat(e)`, `out` one binding.
+fn flConcatOf(tree: FlTree, id: int) -> bool:
+  if flFieldPath(tree, id).length() > 0: return false
+  binding = flNamed(tree, id)
+  if binding < 0: return false
+  value = flNode(tree, flKid(tree, id, 0))
+  if value.kind != "method" or value.text != "concat" or value.kids.length() != 2: return false
+  receiver = value.kids.get(0) ?: -1
+  flNode(tree, receiver).kind == "name" and flNamed(tree, receiver) == binding
+
+// The outer loop of `now out.push(y)`, node `id`, where the push is the
+// statement of an inner `for` that is a statement of an outer `for`, and
+// `out` is declared outside both; else -1.
+fn flPushFound(tree: FlTree, id: int) -> int:
+  call = flNode(tree, flKid(tree, id, 0))
+  if call.kind != "method" or call.text != "push" or call.kids.length() != 2: return -1
+  receiver = call.kids.get(0) ?: -1
+  if flNode(tree, receiver).kind != "name": return -1
+  binding = flNamed(tree, receiver)
+  if binding < 0: return -1
+  inner = flLoopOf(tree, id)
+  if inner < 0 or flNode(tree, inner).kind != "for": return -1
+  if flParent(tree, id) != flKid(tree, inner, 1): return -1
+  outer = flLoopOf(tree, inner)
+  if outer < 0 or flNode(tree, outer).kind != "for": return -1
+  if flParent(tree, inner) != flKid(tree, outer, 1): return -1
+  if flWithin(tree, flDeclOf(tree, binding), outer): return -1
+  outer
+
+// The loop of assignment `id`, `now best = ...`, where it is under an `if`
+// of that loop whose test compares `best`, a binding the loop body binds
+// to it, or a binding the same branch assigns; else -1.
+fn flBestFound(tree: FlTree, id: int) -> int:
+  binding = flNamed(tree, id)
+  if binding < 0: return -1
+  loop = flLoopOf(tree, id)
+  if loop < 0 or flNode(tree, loop).kind != "for": return -1
+  if flWithin(tree, flDeclOf(tree, binding), loop): return -1
+  let at = flParent(tree, id)
+  let steps = 0
+  while at >= 0 and at != loop and steps < 1000:
+    n = flNode(tree, at)
+    if n.kind == "if":
+      tracked = flTracked(tree, loop, at, binding)
+      if flComparesAny(tree, n.kids.get(0) ?: -1, tracked): return loop
+    now at = flParent(tree, at)
+    now steps = steps.add(1, saturate)
+  -1
+
+// The bindings a best-so-far test of `binding` may compare in loop `loop`:
+// `binding`, each binding the loop declares as `b = binding` or binds as
+// `b := binding`, and each binding declared outside the loop that the
+// `if` `test` assigns too.
+fn flTracked(tree: FlTree, loop: int, test: int, binding: int) -> List<int>:
+  mut out: List<int> = [binding]
+  mut work: List<int> = [flKid(tree, loop, 1)]
+  while work.length() > 0:
+    next = now work.pop() ?: break
+    if next < 0: continue
+    n = flNode(tree, next)
+    if n.kind == "closure": continue
+    if n.kind == "decl" or n.kind == "walrus":
+      value = n.kids.get(n.kids.length().sub(1, saturate)) ?: -1
+      v = flNode(tree, value)
+      if v.kind == "name" and flNamed(tree, value) == binding:
+        declared = tree.declared_by.get(next) ?: -1
+        if declared >= 0: now out.push(declared)
+    if n.kind == "assign" and flWithin(tree, next, test):
+      other = flNamed(tree, next)
+      if other >= 0 and not out.contains(other) and not flWithin(tree, flDeclOf(tree, other), loop):
+        now out.push(other)
+    for kid in n.kids:
+      now work.push(kid)
+  out
+
+fn flComparison(op: str) -> bool:
+  op == "<" or op == ">" or op == "<=" or op == ">="
+
+// Whether expression `id` holds a comparison, `<`, `>`, `<=` or `>=`, that
+// reads one of `bindings`.
+fn flComparesAny(tree: FlTree, id: int, bindings: List<int>) -> bool:
+  mut work: List<int> = [id]
+  while work.length() > 0:
+    next = now work.pop() ?: break
+    if next < 0: continue
+    n = flNode(tree, next)
+    if n.kind == "binary" and flComparison(n.text) and flReads(tree, next, bindings): return true
+    for kid in n.kids:
+      now work.push(kid)
+  false
+
+// Whether node `id` reads one of `bindings`.
+fn flReads(tree: FlTree, id: int, bindings: List<int>) -> bool:
+  mut work: List<int> = [id]
+  while work.length() > 0:
+    next = now work.pop() ?: break
+    if next < 0: continue
+    n = flNode(tree, next)
+    if n.kind == "name" and bindings.contains(flNamed(tree, next)): return true
+    for kid in n.kids:
+      now work.push(kid)
+  false
+
+// Whether node `id` reads a name written `name`.
+fn flReadsName(tree: FlTree, id: int, name: str) -> bool:
+  mut work: List<int> = [id]
+  while work.length() > 0:
+    next = now work.pop() ?: break
+    if next < 0: continue
+    n = flNode(tree, next)
+    if n.kind == "name" and n.text == name: return true
+    for kid in n.kids:
+      now work.push(kid)
+  false
+
+// Why loop `loop`'s body leaves its function or its loop early, as a
+// rule refuses: the word it holds, or "".
+fn flExits(tree: FlTree, loop: int) -> str:
+  mut work: List<int> = [flKid(tree, loop, 1)]
+  while work.length() > 0:
+    next = now work.pop() ?: break
+    if next < 0: continue
+    n = flNode(tree, next)
+    k = n.kind
+    if k == "closure": continue
+    if k == "bubble" or k == "then-bubble": return "`!`"
+    if k == "return": return "`return`"
+    if k == "yield": return "`yield`"
+    if k == "task" or k == "tasks" or k == "select": return f'`${k}`'
+    if (k == "break" or k == "continue") and flLoopOf(tree, next) == loop: return f'`${k}`'
+    for kid in n.kids:
+      now work.push(kid)
+  ""
+
+// The first binding that loop `loop` changes, other than `allowed` and
+// those it declares itself, or -1: an assignment, a field or element
+// write, a changing method's receiver, or `mut` argument.
+fn flChangesOther(tree: FlTree, loop: int, allowed: List<int>) -> int:
+  mut work: List<int> = [flKid(tree, loop, 1)]
+  while work.length() > 0:
+    next = now work.pop() ?: break
+    if next < 0: continue
+    n = flNode(tree, next)
+    k = n.kind
+    let changed = -1
+    if k == "assign" or k == "coalesce-assign" or k == "index-assign" or k == "mut-arg":
+      now changed = flNamed(tree, next)
+    if k == "now": now changed = flRootBinding(tree, flKid(tree, flKid(tree, next, 0), 0))
+    if (
+      changed >= 0
+      and not allowed.contains(changed)
+      and not flWithin(tree, flDeclOf(tree, changed), loop)
+    ):
+      return changed
+    for kid in n.kids:
+      now work.push(kid)
+  -1
+
+// The binding at the root of receiver `id`, a chain of fields and indexes
+// on a name, or -1.
+fn flRootBinding(tree: FlTree, id: int) -> int:
+  let at = id
+  let steps = 0
+  while at >= 0 and steps < 1000:
+    n = flNode(tree, at)
+    if n.kind == "name": return flNamed(tree, at)
+    if n.kind != "field" and n.kind != "index": return -1
+    now at = n.kids.get(0) ?: -1
+    now steps = steps.add(1, saturate)
+  -1
+
+// Each name node in `id` that reads `binding`.
+fn flReadsOf(tree: FlTree, id: int, binding: int) -> List<int>:
+  mut out: List<int> = []
+  mut work: List<int> = [id]
+  while work.length() > 0:
+    next = now work.pop() ?: break
+    if next < 0: continue
+    n = flNode(tree, next)
+    if n.kind == "name" and flNamed(tree, next) == binding: now out.push(next)
+    for kid in n.kids:
+      now work.push(kid)
+  out
+
+// The keyword the rewrite declares binding `binding` with, which loop
+// `loop` built and the statements of its block after the loop may change:
+// `let ` where one assigns it, `mut ` where one changes it in place, both,
+// or none.
+fn flKeyword(tree: FlTree, loop: int, binding: int) -> str:
+  block = flParent(tree, loop)
+  let after = false
+  let reassigned = false
+  let changed = false
+  for statement in flStatements(tree, block):
+    if statement == loop:
+      now after = true
+      continue
+    if not after: continue
+    mut work: List<int> = [statement]
+    while work.length() > 0:
+      next = now work.pop() ?: break
+      if next < 0: continue
+      n = flNode(tree, next)
+      k = n.kind
+      if (k == "assign" or k == "coalesce-assign") and flNamed(tree, next) == binding:
+        if k == "assign" and flFieldPath(tree, next).length() > 0:
+          now changed = true
+        else:
+          now reassigned = true
+      if (k == "index-assign" or k == "mut-arg") and flNamed(tree, next) == binding:
+        now changed = true
+      if k == "now" and flRootBinding(tree, flKid(tree, flKid(tree, next, 0), 0)) == binding:
+        now changed = true
+      for kid in n.kids:
+        now work.push(kid)
+  if reassigned and changed: return "let mut "
+  if reassigned: return "let "
+  if changed: return "mut "
+  ""
+
+// Whether binding `binding` is read in the statements of loop `loop`'s
+// block after the loop.
+fn flReadAfter(tree: FlTree, loop: int, binding: int) -> bool:
+  block = flParent(tree, loop)
+  let after = false
+  for statement in flStatements(tree, block):
+    if statement == loop:
+      now after = true
+      continue
+    if after and flReadsOf(tree, statement, binding).length() > 0: return true
+  false
+
+// The statement just before `loop` in its block, or -1.
+fn flBefore(tree: FlTree, loop: int, steps: int) -> int:
+  statements = flStatements(tree, flParent(tree, loop))
+  let i = 0
+  for statement in statements:
+    if statement == loop:
+      back = i.sub(steps, saturate)
+      if back < 0 or steps > i: return -1
+      return statements.get(back) ?: -1
+    now i = i.add(1, saturate)
+  -1
+
+// What the loop `loop` walks, as the rule refuses it: "" for a List.
+fn flNotList(tree: FlTree, loop: int) -> str:
+  ty = tree.typed.types.get(flKid(tree, loop, 0)) ?: return "walks a value the check gave no type"
+  env = tree.typed.env
+  if env.kind(ty) == "List": return ""
+  f'walks a `${env.text(ty)}`, not a List'
+
+// Source text a rewrite copies, or why it cannot (`reason`, "" where it
+// can).
+struct FlCopied:
+  text: str
+  reason: str
+
+fn flUncopied(reason: str) -> FlCopied:
+  FlCopied(text: "", reason: reason)
+
+// Why lsc2 cannot copy source text: "is laid out in a way lsc2 does not
+// follow", or, where `commented`, the comment inside `what`, which the
+// rewrite would write twice: once above its line, as it moves each
+// comment of the lines it replaces, and once in the copy.
+fn flCopyFault(commented: bool, what: str) -> str:
+  if commented: return f'has a comment inside ${what}, which the rewrite would write twice'
+  "is laid out in a way `lsc fix` does not follow"
+
+// What loop `loop` walks, as the source writes it, in brackets where the
+// rewrite's method call needs them, or why lsc2 cannot copy it; `what`
+// names it in that reason.
+fn flReceiverText(tree: FlTree, loop: int, what: str) -> FlCopied:
+  n = flNode(tree, loop)
+  (index, line) = flPlaceOf(tree, n.line)
+  file = tree.files.get(index) ?: return flUncopied(flCopyFault(false, what))
+  at = file.at.get(f'${line}:${n.col}') ?: return flUncopied(flCopyFault(false, what))
+  let i = at.add(1, saturate)
+  let depth = 0
+  let from = -1
+  let to = -1
+  let steps = 0
+  let commented = false
+  while i < file.tokens.length() and steps < 100000:
+    t = file.tokens.get(i) ?: break
+    if from < 0 and t.kind == "in" and depth == 0:
+      now from = rfByteOf(file.bytes, file.starts, t.line, t.col.add(2, saturate))
+      if t.trailing != null: now commented = true
+    elif from >= 0:
+      if t.leading.length() > 0: now commented = true
+      if t.kind == ":" and depth == 0:
+        now to = rfByteOf(file.bytes, file.starts, t.line, t.col)
+        break
+      if t.trailing != null: now commented = true
+    if t.kind == "(" or t.kind == "[" or t.kind == "{": now depth = depth.add(1, saturate)
+    if t.kind == ")" or t.kind == "]" or t.kind == "}": now depth = depth.sub(1, saturate)
+    now i = i.add(1, saturate)
+    now steps = steps.add(1, saturate)
+  if from < 0 or to < from or commented: return flUncopied(flCopyFault(commented, what))
+  text = sliceText(file.bytes, from, to).trim()
+  receiver = flNode(tree, flKid(tree, loop, 0))
+  k = receiver.kind
+  plain = (
+    k == "name"
+    or k == "field"
+    or k == "method"
+    or k == "call"
+    or k == "index"
+    or k == "list"
+    or k == "optional-field"
+    or k == "optional-method-call"
+  )
+  FlCopied(text: if plain: text else: f'(${text})', reason: "")
+
+// The text of the one argument of call `id`, as the source writes it,
+// between its brackets, or why lsc2 cannot copy it; `what` names it in
+// that reason.
+fn flArgumentText(tree: FlTree, id: int, what: str) -> FlCopied:
+  unfollowed = flUncopied(flCopyFault(false, what))
+  n = flNode(tree, id)
+  (index, line) = flPlaceOf(tree, n.line)
+  file = tree.files.get(index) ?: return unfollowed
+  at = file.at.get(f'${line}:${n.col}') ?: return unfollowed
+  // The method's `.`, then its name, then `(`.
+  open = file.tokens.get(at.add(2, saturate)) ?: return unfollowed
+  if open.kind != "(": return unfollowed
+  let commented = open.trailing != null
+  let i = at.add(3, saturate)
+  let depth = 0
+  let steps = 0
+  while i < file.tokens.length() and steps < 100000:
+    t = file.tokens.get(i) ?: return unfollowed
+    if t.leading.length() > 0: now commented = true
+    if t.kind == "(" or t.kind == "[" or t.kind == "{": now depth = depth.add(1, saturate)
+    if t.kind == ")" or t.kind == "]" or t.kind == "}":
+      if depth == 0:
+        if t.kind != ")": return unfollowed
+        from = rfByteOf(file.bytes, file.starts, open.line, open.col.add(1, saturate))
+        to = rfByteOf(file.bytes, file.starts, t.line, t.col)
+        if to < from: return unfollowed
+        if commented: return flUncopied(flCopyFault(true, what))
+        return FlCopied(text: sliceText(file.bytes, from, to).trim(), reason: "")
+      now depth = depth.sub(1, saturate)
+    if t.trailing != null: now commented = true
+    now i = i.add(1, saturate)
+    now steps = steps.add(1, saturate)
+  unfollowed
+
+// The edit that replaces the declarations `decls`, each a statement just
+// before loop `loop`, and the loop, with `statement`, or why the source's
+// layout keeps the rule from writing it.
+fn flEditFor(
+  tree: FlTree
+  decls: List<int>
+  loop: int
+  statement: str
+  name: str
+  helper: str
+) -> FlEdit | str:
+  first_decl = flNode(tree, decls.get(0) ?: -1)
+  n = flNode(tree, loop)
+  (index, line) = flPlaceOf(tree, n.line)
+  (decl_index, decl_line) = flPlaceOf(tree, first_decl.line)
+  if index != decl_index: return "is in another file than its accumulator"
+  file = tree.files.get(index) ?: return "is in a file `lsc fix` cannot read"
+  if not file.own: return "is in a dependency's file"
+  for_at = file.at.get(f'${line}:${n.col}') ?: return "is where `lsc fix` finds no `for`"
+  for_token = file.tokens.get(for_at) ?: return "is where `lsc fix` finds no `for`"
+  if for_token.kind != "for" or not for_token.first: return "shares its line with other code"
+  name_at = (
+    file.at.get(f'${decl_line}:${first_decl.col}')
+    ?: return "declares its accumulator where `lsc fix` finds no name"
+  )
+  // The declaration's first token: `let`, `mut` or the name.
+  let start = name_at
+  while start > 0:
+    before = file.tokens.get(start.sub(1, saturate)) ?: break
+    if before.line != decl_line: break
+    if before.kind != "let" and before.kind != "mut":
+      return "declares its accumulator after other code on its line"
+    now start = start.sub(1, saturate)
+  first_token = (
+    file.tokens.get(start)
+    ?: return "declares its accumulator where `lsc fix` finds no name"
+  )
+  if not first_token.first: return "declares its accumulator after other code on its line"
+  // The loop's last token: before the first token at the start of a line
+  // at the loop's column or left of it, outside brackets.
+  let i = for_at.add(1, saturate)
+  let depth = 0
+  let last = for_at
+  let steps = 0
+  while i < file.tokens.length() and steps < 1000000:
+    t = file.tokens.get(i) ?: break
+    if t.kind == "eof": break
+    if t.line > for_token.line and t.first and depth == 0 and t.col <= for_token.col: break
+    if t.kind == "(" or t.kind == "[" or t.kind == "{": now depth = depth.add(1, saturate)
+    if t.kind == ")" or t.kind == "]" or t.kind == "}": now depth = depth.sub(1, saturate)
+    now last = i
+    now i = i.add(1, saturate)
+    now steps = steps.add(1, saturate)
+  last_token = file.tokens.get(last) ?: return "is where `lsc fix` finds no end"
+  end_line = last_token.line.add(last_token.text.split("\n").length().sub(1, saturate), saturate)
+  // Each comment in the lines it replaces goes above the new statement, in
+  // order: a comment on a line of its own, then each one after code.
+  mut comments: List<Comment> = []
+  let k = start
+  while k <= last:
+    t = file.tokens.get(k) ?: break
+    if k > start:
+      for c in t.leading:
+        now comments.push(c)
+    if after := t.trailing: now comments.push(after)
+    now k = k.add(1, saturate)
+  indent_from = file.starts.get(decl_line.sub(1, saturate)) ?: 0
+  indent_to = rfByteOf(file.bytes, file.starts, decl_line, first_token.col)
+  indent = sliceText(file.bytes, indent_from, indent_to)
+  if indent.trim() != "": return "is laid out in a way `lsc fix` does not follow"
+  let lines = ""
+  for c in flSorted(comments):
+    now lines = lines + indent + c.text + "\n"
+  now lines = lines + indent + statement + "\n"
+  FlEdit(file: index, first: decl_line, last: end_line, lines: lines, name: name, helper: helper)
+
+// `comments` in the order of their places.
+fn flSorted(comments: List<Comment>) -> List<Comment>:
+  mut keys: List<int> = []
+  let i = 0
+  for c in comments:
+    at = c.line.mul(100000, saturate).add(c.col, saturate)
+    now keys.push(at.mul(100000, saturate).add(i, saturate))
+    now i = i.add(1, saturate)
+  mut out: List<Comment> = []
+  for key in keys.sorted():
+    now out.push(comments.get(key % 100000) ?: continue)
+  out
+
+// A place a rule leaves, with why.
+fn flLeft(tree: FlTree, rule: str, loop: int, call: str, reason: str) -> FlPlace:
+  n = flNode(tree, loop)
+  (index, line) = flPlaceOf(tree, n.line)
+  FlPlace(
+    rule: rule
+    node: loop
+    file: index
+    line: line
+    call: call
+    reason: reason
+    edit: null
+    shown_type: ""
+    typed: null
+  )
+
+// `flatMap`'s rule at loop `loop`, which `found` found, and
+// `map`'s, where the List the loop adds for each element is a list of one
+// value, `[v]`: `xs.map(x => v)` calls its closure once for each element,
+// in order, as `xs.flatMap(x => [v])` does, and its result is no longer
+// than `xs`, so it reads better and does the same.
+fn flMatchFlat(tree: FlTree, loop: int, found: FlFound) -> FlPlace:
+  head = flReceiverText(tree, loop, "what it walks")
+  receiver = if head.reason == "": head.text else: "xs"
+  n = flNode(tree, loop)
+  x = n.text
+  let added = flKid(tree, flLoopOf(tree, found.at), 0)
+  if found.kind == "concat": now added = flKid(tree, flKid(tree, found.at, 0), 1)
+  single = flSingleItem(tree, added) >= 0
+  rule = if single: "map" else: "flat-map"
+  helper = if single: "map" else: "flatMap"
+  call = f'${receiver}.${helper}(${x} => ...)'
+  if why := flOpeningFault(tree, loop): return flLeft(tree, rule, loop, call, why)
+  binding = found.binding
+  name = flName(tree, binding)
+  body = flStatements(tree, flKid(tree, loop, 1))
+  let e = -1
+  let pattern_reads = 0
+  if found.kind == "concat":
+    if body.length() != 1 or (body.get(0) ?: -1) != found.at:
+      if body.length() > 1:
+        return flLeft(tree, rule, loop, call, f'does more than add to `${name}`')
+      return flLeft(tree, rule, loop, call, f'adds to `${name}` under a test')
+    now e = flKid(tree, flKid(tree, found.at, 0), 1)
+    now pattern_reads = 1
+  else:
+    inner = flLoopOf(tree, found.at)
+    if body.length() != 1: return flLeft(tree, rule, loop, call, "does more than its inner loop")
+    if (flStatements(tree, flKid(tree, inner, 1))).length() != 1:
+      return flLeft(tree, rule, loop, call, f'does more in its inner loop than push to `${name}`')
+    inner_node = flNode(tree, inner)
+    if (tree.program.names.get(inner) ?: []).length() > 0 or inner_node.text.startsWith("$for"):
+      return flLeft(tree, rule, loop, call, "binds more than one name in its inner loop")
+    pushed = flNode(tree, flKid(tree, flKid(tree, found.at, 0), 1))
+    if pushed.kind != "name" or pushed.text != inner_node.text:
+      return flLeft(
+        tree
+        rule
+        loop
+        call
+        f'pushes more than each element of its inner loop as it is'
+      )
+    inner_why = flNotList(tree, inner)
+    if inner_why != "": return flLeft(tree, rule, loop, call, "in its inner loop " + inner_why)
+    now e = flKid(tree, inner, 0)
+    now pattern_reads = 1
+  if (tree.program.names.get(loop) ?: []).length() > 0 or x.startsWith("$for"):
+    return flLeft(tree, rule, loop, call, "binds more than one name")
+  // The accumulator, declared just before the loop as `[]`.
+  decl = flDeclOf(tree, binding)
+  if decl < 0 or flBefore(tree, loop, 1) != decl or flNode(tree, decl).kind != "decl":
+    return flLeft(tree, rule, loop, call, f'declares `${name}` apart from the loop')
+  start = flNode(tree, flKid(tree, decl, 1))
+  if start.kind != "list" or start.kids.length() > 0:
+    return flLeft(tree, rule, loop, call, f'starts `${name}` with elements, not as `[]`')
+  reads = flReadsOf(tree, loop, binding)
+  if reads.length() != pattern_reads:
+    return flLeft(tree, rule, loop, call, f'reads `${name}` other than to add to it')
+  changed = flChangesOther(tree, loop, [binding])
+  if changed >= 0: return flLeft(tree, rule, loop, call, f'changes `${flName(tree, changed)}` too')
+  env = tree.typed.env
+  let shown = ""
+  if info := tree.typed.locals.get(binding):
+    now shown = env.text(info.declared)
+    if e_type := tree.typed.types.get(e):
+      if env.kind(e_type) != "List":
+        return flLeft(tree, rule, loop, call, f'adds a `${env.text(e_type)}`, not a List')
+      element = env.part(info.declared, 0).ty
+      item = env.part(e_type, 0).ty
+      if env.text(element) != env.text(item):
+        return flLeft(
+          tree
+          rule
+          loop
+          call
+          f'adds `${env.text(item)}` elements to a `${shown}`, where `${helper}` would make a `List<${env.text(item)}>`'
+        )
+  // The text of `e`, as the source writes it.
+  let copied = flUncopied("")
+  if found.kind == "concat":
+    now copied = flArgumentText(tree, flKid(tree, found.at, 0), "what it adds")
+  else:
+    now copied = flReceiverText(tree, flLoopOf(tree, found.at), "what its inner loop walks")
+  if copied.reason != "": return flLeft(tree, rule, loop, call, copied.reason)
+  written = copied.text
+  if head.reason != "": return flLeft(tree, rule, loop, call, head.reason)
+  // `map`'s value: the text between the one-value list's brackets.
+  let value = written
+  if single:
+    opened = written.stripPrefix("[") ?: ""
+    inner = (opened.stripSuffix("]") ?: "").trim()
+    if inner == "":
+      return flLeft(tree, rule, loop, call, "is laid out in a way `lsc fix` does not follow")
+    now value = (inner.stripSuffix(",") ?: inner).trim()
+  rewritten = f'${receiver}.${helper}(${x} => ${value})'
+  keyword = flKeyword(tree, loop, binding)
+  edit = flEditFor(tree, [decl], loop, f'${keyword}${name} = ${rewritten}', name, helper)
+  if edit is str: return flLeft(tree, rule, loop, call, edit)
+  (index, line) = flPlaceOf(tree, n.line)
+  FlPlace(
+    rule: rule
+    node: loop
+    file: index
+    line: line
+    call: rewritten
+    reason: ""
+    edit: edit
+    shown_type: shown
+    typed: flTypedEdit(tree, [decl], decl, loop, f'${keyword}${name}', rewritten, helper)
+  )
+
+// The edit that writes `${start}: T = ${rewritten}` in place of the
+// declarations `decls` and loop `loop`, where `T` is the type declaration
+// `decl` writes, as the source writes it; null where it writes none or
+// lsc2 cannot find it.
+fn flTypedEdit(
+  tree: FlTree
+  decls: List<int>
+  decl: int
+  loop: int
+  start: str
+  rewritten: str
+  helper: str
+) -> FlEdit | null:
+  written = flTypeText(tree, decl)
+  if written == "": return null
+  name = flNode(tree, decl).text
+  edit = flEditFor(tree, decls, loop, f'${start}: ${written} = ${rewritten}', name, helper)
+  if edit is str: return null
+  edit
+
+// The type declaration `decl` writes after its name, between `:` and `=`,
+// as the source writes it; "" where it writes none or lsc2 cannot find it.
+fn flTypeText(tree: FlTree, decl: int) -> str:
+  if flKid(tree, decl, 0) < 0: return ""
+  n = flNode(tree, decl)
+  (index, line) = flPlaceOf(tree, n.line)
+  file = tree.files.get(index) ?: return ""
+  at = file.at.get(f'${line}:${n.col}') ?: return ""
+  colon = file.tokens.get(at.add(1, saturate)) ?: return ""
+  if colon.kind != ":": return ""
+  let i = at.add(2, saturate)
+  let depth = 0
+  let steps = 0
+  while i < file.tokens.length() and steps < 100000:
+    t = file.tokens.get(i) ?: return ""
+    if t.kind == "=" and depth == 0:
+      from = rfByteOf(file.bytes, file.starts, colon.line, colon.col.add(1, saturate))
+      to = rfByteOf(file.bytes, file.starts, t.line, t.col)
+      if to < from: return ""
+      text = sliceText(file.bytes, from, to)
+      // A comment in the type, `//` or `#`, would end the new line early.
+      if text.contains("//") or text.contains("#"):
+        return ""
+      return flOneLine(text)
+    if t.kind == "(" or t.kind == "[" or t.kind == "{": now depth = depth.add(1, saturate)
+    if t.kind == ")" or t.kind == "]" or t.kind == "}": now depth = depth.sub(1, saturate)
+    now i = i.add(1, saturate)
+    now steps = steps.add(1, saturate)
+  ""
+
+// Type text `text` on one line, as `List<String>` for the formatter's
+// `List<\n    String,\n  >`: each line trimmed, joined by a space, but for
+// none after an opening bracket, and none and no trailing comma before a
+// closing one.
+fn flOneLine(text: str) -> str:
+  let joined = ""
+  for piece in text.split("\n"):
+    part = piece.trim()
+    if part == "": continue
+    opens = joined.endsWith("<") or joined.endsWith("(") or joined.endsWith("[")
+    closes = part.startsWith(">") or part.startsWith(")") or part.startsWith("]")
+    if closes:
+      now joined = (joined.stripSuffix(",") ?: joined) + part
+    elif joined == "" or opens:
+      now joined = joined + part
+    else:
+      now joined = joined + " " + part
+  joined
+
+// The one value of list literal `id`, `[v]`, or -1 where `id` is no such
+// list: one with no item or more than one, or whose item spreads, loops,
+// tests or skips `null`.
+fn flSingleItem(tree: FlTree, id: int) -> int:
+  if id < 0: return -1
+  n = flNode(tree, id)
+  if n.kind != "list" or n.kids.length() != 1: return -1
+  item = n.kids.get(0) ?: -1
+  k = flNode(tree, item).kind
+  if k == "spread" or k == "collection-for" or k == "collection-if" or k == "null-skip": return -1
+  item
+
+// Why loop `loop` fails the opening conditions that do not depend on
+// the pattern: it walks no List, or its body leaves early. Null where it
+// holds them.
+fn flOpeningFault(tree: FlTree, loop: int) -> str | null:
+  why = flNotList(tree, loop)
+  if why != "": return why
+  exits = flExits(tree, loop)
+  if exits != "": return f'holds ${exits}'
+  null
+
+// A best-so-far loop's shape, as `flShapeBest` reads it.
+struct FlBest:
+  // The binding the loop keeps the best element in, or -1 for a loop that
+  // keeps only a key.
+  element: int
+  // The binding it keeps the best key in, or -1.
+  key: int
+  // The comparison, and its operand that reads the loop's element.
+  test: int
+  // The key of the loop's element, `key(x)`, as an expression.
+  key_expr: int
+  max: bool
+  strict: bool
+  // "or" for `best == null or ...`, "first" for an `if` whose `best ==
+  // null` (or `best is T`) branch replaces, "plain" for a test with no
+  // `null` test.
+  form: str
+  // The name nodes of `element` and `key` the pattern reads.
+  reads: List<int>
+  // The binding names the loop binds to `element` in its body.
+  aliases: List<str>
+  reason: str
+
+fn flNoBest(reason: str) -> FlBest:
+  FlBest(
+    element: -1
+    key: -1
+    test: -1
+    key_expr: -1
+    max: true
+    strict: true
+    form: ""
+    reads: []
+    aliases: []
+    reason: reason
+  )
+
+// Whether `id` tests a name of `names` against `null`: `b == null`,
+// `null == b` or `b is null`; the name node, or -1.
+fn flNullTest(tree: FlTree, id: int, names: List<str>) -> int:
+  n = flNode(tree, id)
+  if n.kind == "binary" and n.text == "==":
+    a = n.kids.get(0) ?: -1
+    b = n.kids.get(1) ?: -1
+    if (
+      flNode(tree, b).kind == "null"
+      and flNode(tree, a).kind == "name"
+      and names.contains(flNode(tree, a).text)
+    ):
+      return a
+    if (
+      flNode(tree, a).kind == "null"
+      and flNode(tree, b).kind == "name"
+      and names.contains(flNode(tree, b).text)
+    ):
+      return b
+  if n.kind == "is" and n.value == 0:
+    a = n.kids.get(0) ?: -1
+    ty = flNode(tree, n.kids.get(1) ?: -1)
+    if (
+      ty.text == "null"
+      and flNode(tree, a).kind == "name"
+      and names.contains(flNode(tree, a).text)
+    ):
+      return a
+  -1
+
+// The assignments of block `block`, each `(binding, value)`, or null where
+// it holds anything else.
+fn flAssigns(tree: FlTree, block: int) -> List<(int, int)> | null:
+  mut out: List<(int, int)> = []
+  for s in flStatements(tree, block):
+    n = flNode(tree, s)
+    if n.kind != "assign" or flFieldPath(tree, s).length() > 0: return null
+    now out.push((flNamed(tree, s), n.kids.get(0) ?: -1))
+  if out.length() == 0: return null
+  out
+
+// The one `if` of block `block` with no `else`, or -1.
+fn flOnlyIf(tree: FlTree, block: int) -> int:
+  statements = flStatements(tree, block)
+  if statements.length() != 1: return -1
+  s = statements.get(0) ?: -1
+  n = flNode(tree, s)
+  if n.kind != "if" or (n.kids.get(2) ?: -1) >= 0: return -1
+  s
+
+// Whether expressions `a` and `b` are alike, a name `x` in `a` standing for
+// a name `y` in `b`.
+fn flSame(tree: FlTree, a: int, b: int, x: str, y: str) -> bool:
+  if a < 0 or b < 0: return a == b
+  m = flNode(tree, a)
+  n = flNode(tree, b)
+  if m.kind != n.kind or m.kids.length() != n.kids.length(): return false
+  if m.kind == "name":
+    if m.text == x or n.text == y: return m.text == x and n.text == y
+    return m.text == n.text
+  if m.text != n.text: return false
+  // A literal's value and an `is not`'s; other nodes keep an expression's
+  // number there (parser.lsc, `exprs`).
+  if (m.kind == "int" or m.kind == "bool" or m.kind == "is") and m.value != n.value:
+    return false
+  if not flSameTexts(tree.program.names.get(a) ?: [], tree.program.names.get(b) ?: []): return false
+  let i = 0
+  for kid in m.kids:
+    if not flSame(tree, kid, n.kids.get(i) ?: -1, x, y): return false
+    now i = i.add(1, saturate)
+  true
+
+fn flSameTexts(a: List<str>, b: List<str>) -> bool:
+  if a.length() != b.length(): return false
+  let i = 0
+  for text in a:
+    if text != (b.get(i) ?: ""): return false
+    now i = i.add(1, saturate)
+  true
+
+// The shape of the best-so-far loop `loop`, whose body's last statement is
+// its test. `shown_op` is the comparison its note names where the rule does
+// not follow the test: `>` for a loop that seems to keep the greatest
+// element, `<` for the least.
+fn flShapeBest(tree: FlTree, loop: int, binding: int, shown_op: str) -> FlBest:
+  x = flNode(tree, loop).text
+  body = flStatements(tree, flKid(tree, loop, 1))
+  if body.length() == 0: return flNoBest("does not end with its test")
+  test = body.get(body.length().sub(1, saturate)) ?: -1
+  t = flNode(tree, test)
+  if t.kind != "if": return flNoBest("does more after its test")
+  // The bindings it binds before the test: `b = best` or `k = key(x)`.
+  mut aliases: List<(str, int)> = []
+  let i = 0
+  for s in body:
+    if i.add(1, saturate) < body.length():
+      d = flNode(tree, s)
+      if d.kind != "decl" or d.value != 0:
+        return flNoBest("does more than bind values before its test")
+      now aliases.push((d.text, d.kids.get(1) ?: -1))
+    now i = i.add(1, saturate)
+  if aliases.length() > 2: return flNoBest("does more than bind values before its test")
+  cond = t.kids.get(0) ?: -1
+  then = t.kids.get(1) ?: -1
+  otherwise = t.kids.get(2) ?: -1
+  // The names that hold the kept element in the test: the binding's own
+  // name and each `b = best`.
+  name = flName(tree, binding)
+  mut element_names: List<str> = [name]
+  for alias in aliases:
+    (alias_name, value) = alias
+    v = flNode(tree, value)
+    if v.kind == "name" and v.text == name: now element_names.push(alias_name)
+  let form = ""
+  let comparison = -1
+  let null_read = -1
+  let assigns: List<(int, int)> | null = null
+  let walrus_name = ""
+  if otherwise < 0:
+    c = flNode(tree, cond)
+    if c.kind == "binary" and c.text == "or":
+      now null_read = flNullTest(tree, c.kids.get(0) ?: -1, element_names)
+      if null_read >= 0:
+        now form = "or"
+        now comparison = c.kids.get(1) ?: -1
+        now assigns = flAssigns(tree, then)
+    if form == "" and c.kind == "binary" and flComparison(c.text):
+      now form = "plain"
+      now comparison = cond
+      now assigns = flAssigns(tree, then)
+  else:
+    // `if best == null: replace else: if test: replace`, or `if best is T`
+    // (or `if b := best`) with the branches the other way round.
+    let first: List<(int, int)> | null = null
+    let inner = -1
+    now null_read = flNullTest(tree, cond, element_names)
+    if null_read >= 0:
+      now first = flAssigns(tree, then)
+      now inner = flOnlyIf(tree, otherwise)
+    else:
+      c = flNode(tree, cond)
+      subject = flNode(tree, c.kids.get(0) ?: -1)
+      if (
+        c.kind == "is"
+        and c.value == 0
+        and subject.kind == "name"
+        and element_names.contains(subject.text)
+      ):
+        // `best is T` means some element has come only where each element
+        // is a `T`: one of another type would replace `best` untested.
+        written = flNode(tree, c.kids.get(1) ?: -1)
+        if not flWholeElement(tree, loop, c.kids.get(1) ?: -1):
+          return flNoBest(
+            f'tests `${subject.text} is ${written.text}`, and `lsc fix` cannot tell that each element it walks is a `${written.text}`'
+          )
+        now null_read = c.kids.get(0) ?: -1
+        now first = flAssigns(tree, otherwise)
+        now inner = flOnlyIf(tree, then)
+      if c.kind == "walrus" and subject.kind == "name" and subject.text == name:
+        now null_read = c.kids.get(0) ?: -1
+        now walrus_name = (tree.program.names.get(cond) ?: []).get(0) ?: ""
+        now first = flAssigns(tree, otherwise)
+        now inner = flOnlyIf(tree, then)
+    if inner >= 0:
+      if replaced := first:
+        j = flNode(tree, inner)
+        now form = "first"
+        now comparison = j.kids.get(0) ?: -1
+        now assigns = flAssigns(tree, j.kids.get(1) ?: -1)
+        // Both branches replace alike.
+        if found := assigns:
+          if found.length() != replaced.length():
+            return flNoBest("replaces other bindings in each branch")
+          let r = 0
+          for pair in found:
+            (b1, v1) = pair
+            (b2, v2) = replaced.get(r) ?: (-1, -1)
+            if b1 != b2 or not flSame(tree, v1, v2, "", ""):
+              return flNoBest("replaces other bindings in each branch")
+            now r = r.add(1, saturate)
+  if walrus_name != "": now element_names.push(walrus_name)
+  if form == "":
+    return flNoBest(
+      f'tests in a way the rule does not follow, not as `${name} == null or key(${x}) ${shown_op} key(${name})`'
+    )
+  replaced = assigns ?: return flNoBest("does more than replace what it keeps")
+  c = flNode(tree, comparison)
+  if c.kind != "binary" or not flComparison(c.text):
+    return flNoBest(
+      f'tests in a way the rule does not follow, not as `${name} == null or key(${x}) ${shown_op} key(${name})`'
+    )
+  // What the branch replaces: the element with `x`, and a key with `key(x)`
+  // or `k`, a binding of it.
+  let element = -1
+  let key = -1
+  let key_value = -1
+  for pair in replaced:
+    (b, v) = pair
+    vn = flNode(tree, v)
+    if vn.kind == "name" and vn.text == x and element < 0:
+      now element = b
+    elif key < 0:
+      now key = b
+      now key_value = v
+    else:
+      return flNoBest("replaces more than the element and its key")
+  // Which operand reads the loop's element: `x`, or a binding of `key(x)`.
+  mut key_names: List<str> = []
+  for alias in aliases:
+    (alias_name, value) = alias
+    if flReadsName(tree, value, x): now key_names.push(alias_name)
+  left = c.kids.get(0) ?: -1
+  right = c.kids.get(1) ?: -1
+  left_x = flReadsName(tree, left, x) or flReadsAnyName(tree, left, key_names)
+  right_x = flReadsName(tree, right, x) or flReadsAnyName(tree, right, key_names)
+  if left_x == right_x:
+    return flNoBest(
+      f'tests in a way the rule does not follow, not as `${name} == null or key(${x}) ${shown_op} key(${name})`'
+    )
+  x_side = if left_x: left else: right
+  best_side = if left_x: right else: left
+  op = c.text
+  greatest = (left_x and (op == ">" or op == ">=")) or (not left_x and (op == "<" or op == "<="))
+  strict = op == "<" or op == ">"
+  // `key(x)`, through a binding of it.
+  let key_expr = x_side
+  xs_node = flNode(tree, x_side)
+  if xs_node.kind == "name" and key_names.contains(xs_node.text):
+    for alias in aliases:
+      (alias_name, value) = alias
+      if alias_name == xs_node.text: now key_expr = value
+  mut reads: List<int> = []
+  if null_read >= 0: now reads.push(null_read)
+  bs = flNode(tree, best_side)
+  let best_name = ""
+  if key >= 0 and bs.kind == "name" and flNamed(tree, best_side) == key:
+    now reads.push(best_side)
+    // The key it keeps is the element's key.
+    kv = flNode(tree, key_value)
+    // It stores what the test reads: the same expression, or the same
+    // binding of it.
+    let same_key = flSame(tree, key_value, key_expr, "", "")
+    if kv.kind == "name" and xs_node.kind == "name" and kv.text == xs_node.text: now same_key = true
+    if not same_key:
+      return flNoBest(f'keeps a key in `${flName(tree, key)}` other than the one it tests')
+  else:
+    if key >= 0: return flNoBest(f'replaces `${flName(tree, key)}` but does not test it')
+    // `key(best)` must be `key(x)`, the element's name for `x`.
+    for candidate in element_names:
+      if best_name == "" and flSame(tree, key_expr, best_side, x, candidate):
+        now best_name = candidate
+    if best_name == "": return flNoBest("compares keys that are not one key of each element")
+    for r in flReadsOf(tree, best_side, binding):
+      now reads.push(r)
+  // The rewrite drops each binding before the test, so each must be a
+  // `b = best` or the binding of `key(x)` the test reads, which
+  // `flMatchBest` holds to `flKeyFault`: any other could do what the
+  // rewrite no longer does, as `_ <= log.out(...)` or a call that never
+  // ends.
+  tested = if key_expr != x_side: xs_node.text else: ""
+  for alias in aliases:
+    (alias_name, _) = alias
+    if alias_name != tested and not element_names.contains(alias_name):
+      return flNoBest(
+        f'binds `${alias_name}` before its test, and the rewrite would drop it: only a binding of `${name}` or of the key the test reads may come first'
+      )
+  // Each `b = best` reads the element too.
+  for s in body:
+    d = flNode(tree, s)
+    if d.kind == "decl":
+      v = d.kids.get(1) ?: -1
+      if flNode(tree, v).kind == "name" and flNamed(tree, v) == binding: now reads.push(v)
+  mut alias_names: List<str> = []
+  for alias in element_names:
+    if alias != name: now alias_names.push(alias)
+  FlBest(
+    element: element
+    key: key
+    test: comparison
+    key_expr: key_expr
+    max: greatest
+    strict: strict
+    form: form
+    reads: reads
+    aliases: alias_names
+    reason: ""
+  )
+
+// Whether type node `ty` names the whole type of the elements loop `loop`
+// walks, `null` aside: one type, written as the checker writes it.
+fn flWholeElement(tree: FlTree, loop: int, ty: int) -> bool:
+  written = flNode(tree, ty)
+  if written.kind != "type" or written.kids.length() > 0: return false
+  env = tree.typed.env
+  receiver_type = tree.typed.types.get(flKid(tree, loop, 0)) ?: return false
+  let count = 0
+  let same = false
+  for m in env.members(env.part(receiver_type, 0).ty):
+    if m.ty == tyNull(): continue
+    now count = count.add(1, saturate)
+    // `is int` holds for an integer of any range.
+    // `str` and `String` name one type.
+    shown = legacyTypeText(env.text(m.ty))
+    now same = shown == legacyTypeText(written.text) or (written.text == "int" and env.isInt(m.ty))
+  count == 1 and same
+
+// Whether node `id` reads a name written as one of `names`.
+fn flReadsAnyName(tree: FlTree, id: int, names: List<str>) -> bool:
+  for name in names:
+    if flReadsName(tree, id, name): return true
+  false
+
+// The direction a loose best-so-far test of `binding` in `loop` keeps, for
+// the note of a loop whose shape the rule does not follow: true for the
+// greatest.
+fn flLooseMax(tree: FlTree, loop: int, binding: int) -> bool:
+  x = flNode(tree, loop).text
+  tracked = [binding]
+  mut work: List<int> = [flKid(tree, loop, 1)]
+  while work.length() > 0:
+    next = now work.pop() ?: break
+    if next < 0: continue
+    n = flNode(tree, next)
+    if n.kind == "binary" and flComparison(n.text):
+      left = n.kids.get(0) ?: -1
+      if flReadsName(tree, left, x): return n.text == ">" or n.text == ">="
+      if flReads(tree, left, tracked): return n.text == "<" or n.text == "<="
+      return n.text == ">" or n.text == ">="
+    for kid in n.kids:
+      now work.push(kid)
+  true
+
+// `minBy`'s and `maxBy`'s rule at loop `loop`, which `found`
+// found.
+fn flMatchBest(tree: FlTree, loop: int, found: FlFound) -> FlPlace:
+  head = flReceiverText(tree, loop, "what it walks")
+  receiver = if head.reason == "": head.text else: "xs"
+  n = flNode(tree, loop)
+  x = n.text
+  loose = flLooseMax(tree, loop, found.binding)
+  shape = flShapeBest(tree, loop, found.binding, if loose: ">" else: "<")
+  greatest = if shape.reason == "": shape.max else: loose
+  rule = if greatest: "max-by" else: "min-by"
+  helper = if greatest: "maxBy" else: "minBy"
+  call = f'${receiver}.${helper}(...)'
+  if why := flOpeningFault(tree, loop): return flLeft(tree, rule, loop, call, why)
+  if (tree.program.names.get(loop) ?: []).length() > 0 or x.startsWith("$for"):
+    return flLeft(tree, rule, loop, call, "binds more than one name")
+  if shape.reason != "": return flLeft(tree, rule, loop, call, shape.reason)
+  if shape.element < 0:
+    return flLeft(
+      tree
+      rule
+      loop
+      call
+      f'keeps only a key, `${flName(tree, shape.key)}`, not an element'
+    )
+  element = shape.element
+  name = flName(tree, element)
+  // The element and its key, declared just before the loop.
+  mut bindings: List<int> = [element]
+  if shape.key >= 0: now bindings.push(shape.key)
+  for b in bindings:
+    d = flDeclOf(tree, b)
+    let at = -1
+    let back = 1
+    while back <= bindings.length():
+      if d >= 0 and flBefore(tree, loop, back) == d: now at = back
+      now back = back.add(1, saturate)
+    if at < 0 or flNode(tree, d).kind != "decl":
+      return flLeft(tree, rule, loop, call, f'declares `${flName(tree, b)}` apart from the loop')
+  // The declarations in source order.
+  mut ordered: List<int> = []
+  let count = bindings.length()
+  while count > 0:
+    now ordered.push(flBefore(tree, loop, count))
+    now count = count.sub(1, saturate)
+  // The loop reads what it keeps only as the pattern does.
+  for b in bindings:
+    for r in flReadsOf(tree, loop, b):
+      if not shape.reads.contains(r):
+        return flLeft(tree, rule, loop, call, f'reads `${flName(tree, b)}` other than to test it')
+  changed = flChangesOther(tree, loop, bindings)
+  if changed >= 0: return flLeft(tree, rule, loop, call, f'changes `${flName(tree, changed)}` too')
+  env = tree.typed.env
+  // 1. The first element always replaces.
+  element_decl = flNode(tree, flDeclOf(tree, element))
+  start = flNode(tree, element_decl.kids.get(1) ?: -1)
+  if shape.form == "plain":
+    if shape.key >= 0:
+      key_decl = flNode(tree, flDeclOf(tree, shape.key))
+      shown = flPrint(tree, key_decl.kids.get(1) ?: -1) ?: "a value"
+      return flLeft(
+        tree
+        rule
+        loop
+        call
+        f'starts its key `${flName(tree, shape.key)}` at `${shown}`, so the first element need not replace it: as with `longest([""])`, the loop can keep `null` where `${helper}` keeps the first element'
+      )
+    return flLeft(
+      tree
+      rule
+      loop
+      call
+      f'does not replace `${name}` when it is `null`, so the first element need not replace it'
+    )
+  if start.kind != "null":
+    return flLeft(tree, rule, loop, call, f'starts `${name}` at a value, not `null`')
+  // The rewrite drops the key binding's start too, so it must end and do
+  // nothing else, as the key must.
+  if shape.key >= 0:
+    key_start = flNode(tree, flDeclOf(tree, shape.key)).kids.get(1) ?: -1
+    start_fault = flKeyFault(tree, key_start)
+    if start_fault != "":
+      return flLeft(
+        tree
+        rule
+        loop
+        call
+        f'starts its key `${flName(tree, shape.key)}` at a value that ${start_fault}, which the rule cannot prove ends and does nothing else'
+      )
+  receiver_type = tree.typed.types.get(flKid(tree, loop, 0)) ?: -1
+  element_type = env.part(receiver_type, 0).ty
+  for m in env.members(element_type):
+    if m.ty == tyNull():
+      return flLeft(
+        tree
+        rule
+        loop
+        call
+        f'walks elements that can be `null`, so `${name} == null` does not mean only that no element has come'
+      )
+  // 2. The test is strict.
+  if not shape.strict:
+    most = if greatest: "greatest" else: "least"
+    return flLeft(tree, rule, loop, call, f'keeps the last ${most} element on a tie')
+  // 3. The key is no float: an integer or a String.
+  key_type = tree.typed.types.get(shape.key_expr) ?: -1
+  for m in env.members(key_type):
+    if env.kind(m.ty) == "float":
+      return flLeft(
+        tree
+        rule
+        loop
+        call
+        f'ranks a float key, where `<` and `>` treat NaN and -0.0 unlike `${helper}`, which ranks by `Order`'
+      )
+  if not env.isInt(key_type) and key_type != tyString():
+    return flLeft(
+      tree
+      rule
+      loop
+      call
+      f'ranks a `${env.text(key_type)}` key, and the rule ranks only integer and string keys'
+    )
+  // 4. The key ends and does nothing else.
+  fault = flKeyFault(tree, shape.key_expr)
+  if fault != "":
+    return flLeft(
+      tree
+      rule
+      loop
+      call
+      f'has a key that ${fault}, which the rule cannot prove ends and does nothing else'
+    )
+  // A key binding of its own is not read after the loop.
+  if shape.key >= 0 and flReadAfter(tree, loop, shape.key):
+    return flLeft(
+      tree
+      rule
+      loop
+      call
+      f'reads `${flName(tree, shape.key)}` after the loop, and the rewrite drops it'
+    )
+  key_text = (
+    flPrint(tree, shape.key_expr)
+    ?: return flLeft(tree, rule, loop, call, "has a key `lsc fix` cannot write")
+  )
+  if head.reason != "": return flLeft(tree, rule, loop, call, head.reason)
+  rewritten = f'${receiver}.${helper}(${x} => ${key_text})'
+  keyword = flKeyword(tree, loop, element)
+  edit = flEditFor(tree, ordered, loop, f'${keyword}${name} = ${rewritten}', name, helper)
+  if edit is str: return flLeft(tree, rule, loop, call, edit)
+  let shown = ""
+  if info := tree.typed.locals.get(element): now shown = env.text(info.declared)
+  (index, line) = flPlaceOf(tree, n.line)
+  FlPlace(
+    rule: rule
+    node: loop
+    file: index
+    line: line
+    call: rewritten
+    reason: ""
+    edit: edit
+    shown_type: shown
+    typed: flTypedEdit(
+      tree
+      ordered
+      flDeclOf(tree, element)
+      loop
+      f'${keyword}${name}'
+      rewritten
+      helper
+    )
+  )
+
+// Why key `id` may not end or may do more than read: "calls `f`", or ""
+// where it is bindings, field reads, literals, the built-in `length()`
+// and arithmetic.
+fn flKeyFault(tree: FlTree, id: int) -> str:
+  n = flNode(tree, id)
+  k = n.kind
+  if k == "name" or k == "int" or k == "bool" or k == "float" or k == "string": return ""
+  if k == "field" or k == "neg": return flKeyFault(tree, n.kids.get(0) ?: -1)
+  if k == "binary":
+    op = n.text
+    if op == "+" or op == "-" or op == "*" or op == "/" or op == "%":
+      left = flKeyFault(tree, n.kids.get(0) ?: -1)
+      if left != "": return left
+      return flKeyFault(tree, n.kids.get(1) ?: -1)
+    return f'uses `${op}`'
+  if k == "method":
+    // Only where the checker resolved the call to the built-in method: a
+    // program's own `length` or `add` can do anything, never end included.
+    resolved = tree.typed.methods.get(id) ?: ""
+    if n.text == "length" and n.kids.length() == 1 and resolved == "Length":
+      return flKeyFault(tree, n.kids.get(0) ?: -1)
+    if (n.text == "add" or n.text == "sub" or n.text == "mul") and n.kids.length() == 3:
+      mode = flNode(tree, n.kids.get(2) ?: -1)
+      if (
+        mode.kind == "name"
+        and (mode.text == "saturate" or mode.text == "wrap")
+        and resolved == f'Arith|${n.text}|${mode.text}'
+      ):
+        left = flKeyFault(tree, n.kids.get(0) ?: -1)
+        if left != "": return left
+        return flKeyFault(tree, n.kids.get(1) ?: -1)
+    if resolved.startsWith("Function|") or resolved.startsWith("MutFunction|"):
+      return f'calls `.${n.text}()`, a method the program declares'
+    return f'calls `.${n.text}()`'
+  if k == "call": return f'calls `${n.text}`'
+  if k == "invoke": return "calls a closure"
+  if k == "await" or k == "wait": return "waits"
+  if k == "index": return "reads an element by index"
+  f'holds a `${k}` expression'
+
+fn flPrecedence(tree: FlTree, id: int) -> int:
+  n = flNode(tree, id)
+  if n.kind != "binary": return 9
+  if n.text == "*" or n.text == "/" or n.text == "%": return 6
+  if n.text == "+" or n.text == "-": return 5
+  1
+
+// Key `id` as the rewrite writes it, or null for one it does not write:
+// the nodes `flKeyFault` passes, a constant by its name.
+fn flPrint(tree: FlTree, id: int) -> str | null:
+  if constant := tree.program.const_uses.get(id): return constant
+  n = flNode(tree, id)
+  k = n.kind
+  if k == "name" or k == "int" or k == "bool": return n.text
+  if k == "null": return "null"
+  if k == "field":
+    base = flOperand(tree, n.kids.get(0) ?: -1, 9) ?: return null
+    return f'${base}.${n.text}'
+  if k == "neg": return "-" + (flOperand(tree, n.kids.get(0) ?: -1, 8) ?: return null)
+  if k == "binary":
+    p = flPrecedence(tree, id)
+    left = flOperand(tree, n.kids.get(0) ?: -1, p) ?: return null
+    right = flOperand(tree, n.kids.get(1) ?: -1, p.add(1, saturate)) ?: return null
+    return f'${left} ${n.text} ${right}'
+  if k == "method":
+    receiver = flOperand(tree, n.kids.get(0) ?: -1, 9) ?: return null
+    mut args: List<str> = []
+    let i = 0
+    for kid in n.kids:
+      if i > 0: now args.push(flPrint(tree, kid) ?: return null)
+      now i = i.add(1, saturate)
+    return f'${receiver}.${n.text}(${joinTexts(args, ", ")})'
+  null
+
+// Operand `id` as `flPrint` writes it, in brackets where it binds less
+// tightly than `least`.
+fn flOperand(tree: FlTree, id: int, least: int) -> str | null:
+  text = flPrint(tree, id) ?: return null
+  n = flNode(tree, id)
+  let p = flPrecedence(tree, id)
+  if n.kind == "neg": now p = 8
+  if p < least: return f'(${text})'
+  text

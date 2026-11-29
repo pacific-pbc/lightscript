@@ -1,0 +1,209 @@
+// lsc/push: delivery against a push service in memory.
+//
+//   lsc test lib/push
+
+import testing.{expect, expectEqual}
+import push.{deliver, Device, HttpsPoster, httpsRequest, Failed, FakePoster, FakePushService, Ignored, Jwt, logLines, maskedAuthorization, Poster, Push, PushRequest, Received, Result, Sent}
+
+fn headerLines(r: Received) -> List<str>:
+  r.headers.map(h => h.name + ": " + h.value)
+
+// A push service that, while a push is out, sees the browser subscribe
+// again (the same id, a new endpoint), then answers 410 for the old one.
+struct ResubscribingPoster impl Poster:
+  push: Push
+  again: Device
+
+  fn post(self, request: PushRequest) -> int:
+    await self.push.upsert(self.again)
+    410
+
+// A push service that, while a push is out, sees the device removed (a
+// user turning notifications off), then answers 410.
+struct RemovingPoster impl Poster:
+  push: Push
+  id: str
+
+  fn post(self, request: PushRequest) -> int:
+    await self.push.remove(self.id, "")
+    410
+
+describe "deliver":
+  it "posts one empty push per due device, with the VAPID headers" [
+    net
+    clock
+    random
+    fs.read
+    env
+    task
+  ]:
+    p = Push()
+    vapid = testVapid()!
+    await p.setup("/unused", vapid.publicKey(), [], 8000, "alice")
+    await p.upsert(device(devId(1), appleEndpoint("one")))
+    await p.upsert(device(devId(2), fcmEndpoint("two")))
+    await p.want("", "c0123", .high)
+    fake = FakePushService()
+    results <= deliver(p, vapid, FakePoster(server: fake) as Poster, 21600, t0)
+    expectEqual(results.map(r => r.host), ["web.push.apple.com", "fcm.googleapis.com"])!
+    expectEqual(logLines(results), [])!
+    got <= fake.received()
+    expectEqual(got.length(), 2)!
+    first = got.get(0) ?: return expect(false, "a request")!
+    expectEqual(first.method, "POST")!
+    expectEqual(first.host, "web.push.apple.com")!
+    expectEqual(first.path, "/one")!
+    expectEqual(first.body.length(), 0)!
+    lines = headerLines(first)
+    expectEqual(lines.slice(0, 3) ?: [], ["TTL: 21600", "Urgency: high", "Topic: c0123"])!
+    auth_line = lines.get(3) ?: ""
+    expect(auth_line.startsWith("Authorization: vapid t=ey"), "a JWT")!
+    expect(auth_line.contains(".*, k=" + vapid.publicKey()), "its signature masked, then the key")!
+    sent <= fake.authorizations()
+    for value in sent:
+      token = (value.slice(8, value.indexOf(",") ?: 0) ?: "")
+      parts = token.split(".")
+      input = (parts.get(0) ?: "") + "." + (parts.get(1) ?: "")
+      signature = Bytes.fromBase64Url(parts.get(2) ?: "") catch Bytes()
+      point = Bytes.fromBase64Url(vapid.publicKey()) catch Bytes()
+      expect(crypto.p256Verify(point, input.bytes(), signature), "each token verifies")!
+
+  it "reuses a token per audience, and drops it on 401 or 403" [
+    net
+    clock
+    random
+    fs.read
+    env
+    task
+  ]:
+    p = Push()
+    vapid = testVapid()!
+    await p.setup("/unused", vapid.publicKey(), [], 0, "alice")
+    await p.upsert(device(devId(1), appleEndpoint("one")))
+    await p.upsert(device(devId(2), appleEndpoint("two")))
+    fake = FakePushService()
+    poster = FakePoster(server: fake) as Poster
+    await p.want("", "c1", .high)
+    await deliver(p, vapid, poster, 21600, t0)
+    kept <= p.token("https://web.push.apple.com", t0 + 1)
+    expect(kept is Jwt, "kept for its audience")!
+    await fake.answer("web.push.apple.com", 403)
+    await p.want(devId(1), "c1", .high)
+    failed <= deliver(p, vapid, poster, 21600, t0 + 1)
+    expectEqual(logLines(failed), ["push: web.push.apple.com answered 403"])!
+    dropped <= p.token("https://web.push.apple.com", t0 + 2)
+    expect(dropped is null, "a 403 drops it")!
+    sent <= fake.authorizations()
+    expectEqual(sent.length(), 3)!
+    expectEqual(sent.get(0) ?: "", sent.get(1) ?: "x")!
+
+  it "removes a device on 404 or 410, and counts other failures" [
+    net
+    clock
+    random
+    fs.read
+    env
+    task
+  ]:
+    p = Push()
+    vapid = testVapid()!
+    await p.setup("/unused", vapid.publicKey(), [], 0, "alice")
+    await p.upsert(device(devId(1), appleEndpoint("gone")))
+    await p.upsert(device(devId(2), fcmEndpoint("sick")))
+    await p.upsert(device(devId(3), "https://updates.push.services.mozilla.com/wpush/v2/old"))
+    fake = FakePushService()
+    await fake.answer("web.push.apple.com", 410)
+    await fake.answer("fcm.googleapis.com", 500)
+    await fake.answer("updates.push.services.mozilla.com", 404)
+    await p.want("", "c1", .high)
+    results <= deliver(p, vapid, FakePoster(server: fake) as Poster, 21600, t0)
+    expectEqual(
+      logLines(results),
+      [
+        "push: web.push.apple.com answered 410; subscription removed"
+        "push: fcm.googleapis.com answered 500"
+        "push: updates.push.services.mozilla.com answered 404; subscription removed"
+      ]
+    )!
+    left <= p.list()
+    expectEqual(left.map(.id), [devId(2)])!
+    sick = left.get(0) ?: return expect(false, "kept")!
+    expectEqual(sick.status, 500)!
+    expectEqual(sick.failures, 1)!
+    await p.want("", "c1", .high)
+    await deliver(p, vapid, FakePoster(server: fake) as Poster, 21600, t0 + 1)
+    again <= p.find(devId(2))
+    expectEqual(again?.failures ?: 0, 2)!
+    await fake.answer("fcm.googleapis.com", 201)
+    await p.want("", "c1", .high)
+    await deliver(p, vapid, FakePoster(server: fake) as Poster, 21600, t0 + 2)
+    healed <= p.find(devId(2))
+    expectEqual(healed?.failures ?: 9, 0)!
+
+  it "keeps a device that subscribed again while its old subscription's 410 was out" [
+    net
+    clock
+    random
+    fs.read
+    env
+    task
+  ]:
+    p = Push()
+    vapid = testVapid()!
+    await p.setup("/unused", vapid.publicKey(), [], 0, "alice")
+    await p.upsert(device(devId(1), appleEndpoint("old")))
+    await p.want(devId(1), "c1", .high)
+    poster = ResubscribingPoster(push: p, again: device(devId(1), appleEndpoint("new")))
+    results <= deliver(p, vapid, poster as Poster, 21600, t0)
+    expect(
+      (results.get(0)?.outcome ?: Sent(status: 0)) is Ignored
+      "the old subscription's answer is ignored"
+    )!
+    lines = logLines(results)
+    expectEqual(
+      lines,
+      ["push: web.push.apple.com answered 410 for a subscription no longer on file; ignored"]
+    )!
+    expect(not lines.any(l => l.contains("subscription removed")), "no removed line")!
+    kept <= p.find(devId(1))
+    expectEqual(kept?.endpoint ?: "", appleEndpoint("new"))!
+    expectEqual(kept?.failures ?: 9, 0)!
+
+  it "ignores a 410 for a device removed while the push was out" [
+    net
+    clock
+    random
+    fs.read
+    env
+    task
+  ]:
+    p = Push()
+    vapid = testVapid()!
+    await p.setup("/unused", vapid.publicKey(), [], 0, "alice")
+    await p.upsert(device(devId(1), appleEndpoint("a")))
+    await p.upsert(device(devId(2), appleEndpoint("b")))
+    await p.want(devId(1), "c1", .high)
+    results <= deliver(p, vapid, RemovingPoster(push: p, id: devId(1)) as Poster, 21600, t0)
+    expect((results.get(0)?.outcome ?: Sent(status: 0)) is Ignored, "ignored, not Gone")!
+    expectEqual(
+      logLines(results),
+      ["push: web.push.apple.com answered 410 for a subscription no longer on file; ignored"]
+    )!
+    left <= p.list()
+    expectEqual(left.map(.id), [devId(2)])!
+
+  it "sends the poster's User-Agent, lsc-push unless the app names its own":
+    request = PushRequest(method: "POST", url: appleEndpoint("a"), headers: [], body: Bytes())
+    plain = httpsRequest(HttpsPoster(), request)
+    expectEqual(plain.headers.map(h => h.name + ": " + h.value), ["User-Agent: lsc-push"])!
+    note = httpsRequest(HttpsPoster(user_agent: "note-messages"), request)
+    expectEqual(note.headers.map(h => h.name + ": " + h.value), ["User-Agent: note-messages"])!
+
+  it "names a push service that did not answer, never its endpoint":
+    r = Result(device: devId(1), host: "fcm.googleapis.com", outcome: Failed(status: 0))
+    expectEqual(r.logLine() ?: "", "push: fcm.googleapis.com did not answer")!
+    expect(
+      Result(device: devId(1), host: "x", outcome: Sent(status: 201)).logLine() is null
+      "no line for a push sent"
+    )!
+    expectEqual(maskedAuthorization("vapid t=aa.bb.cc, k=KEY"), "vapid t=aa.bb.*, k=KEY")!

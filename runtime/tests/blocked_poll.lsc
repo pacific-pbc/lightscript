@@ -1,0 +1,282 @@
+// The tests' check that the readiness thread (runtime/streams.lsc,
+// `readinessMain`) is blocked in a wait that began after a moment the test
+// saw, with more requests pending than before the test made the one under
+// test, for prompt_cancel.test.lsc and prompt_sibling_stop.test.lsc.
+//
+// Linux shows each thread's system call in /proc/self/task/<tid>/syscall while
+// the thread is off the CPU in it: its number and six arguments, then the stack
+// pointer and the program counter; "running" while it is on a CPU or about to
+// be, which says nothing about where it is. The readiness thread's wait is the
+// only epoll_pwait (281 on x86_64, 22 on arm64) of 64 events with a 10 ms
+// timeout (1 s while nothing is checked only on a pass) while no timed request
+// or sleep is pending (a pending one's deadline can make it shorter:
+// `readinessTimeout`), and its last argument, which the kernel ignores with no
+// signal mask, is a note (runtime/linux.lsc, `systemEpollWait`): the pass
+// number times 65,536 plus the requests the pass before the wait left pending,
+// a sleep in `sleepers` counted as one.
+//
+// A try first takes `pollWaiting`, the count a wait's note shows, before
+// it makes the request under test; a try whose count failed (-1) starts
+// nothing and fails. `pollMark(before)` then reads that file until a read
+// finds the thread in wait n and a later one finds it in another wait, m,
+// whose note counts more requests than `before`, and gives the clock just
+// before the read that found wait n; it refuses a `before` under 0. The
+// thread was then still in wait n, so wait m began after that moment and
+// after a pass that left more than `before` requests pending, the one
+// under test among them where nothing else makes one. A quiet thread
+// (nothing checked only on a pass) is in a 1 s wait: the helper nudges it
+// with a 1 ms sleep, and the mark is then the clock just before the read
+// that found the new 1 s wait, which began after the nudge. `pollFreshMark`,
+// for a wait that makes no readiness request (a channel's receive), asks
+// only for a fresh wait. Wait m ends at an event on a descriptor the thread
+// watches (the wake pipe among them, which another test's short timed
+// read or sleep also writes) or at its timeout, 10 ms or more after the
+// mark while no timed request or sleep with a nearer deadline is pending.
+// So a wake case runs alone (`isolatedHere`). A stop request made after
+// the mark, with nothing else
+// ready, ends a request within those 10 ms only if it wakes the wait;
+// without a wake, the request ends at a pass that begins 10 ms or more
+// after the mark, however the tasks and the threads are scheduled.
+//
+// Where there is no /proc (macOS) or no readiness thread (node), there is
+// nothing to wait for: `pollWaiting` is 0 and the mark is the clock now.
+
+import lsc/testing.{expect, skip, TestFailure, TestSkipped}
+
+// The note of `line`, a syscall file's text, when it is the readiness
+// thread in its wait; -1 otherwise.
+fn readinessNote(line: str) -> int:
+  f = line.trim().split(" ")
+  nr = f.get(0) ?: ""
+  if not (nr == "281" or nr == "22"): return -1
+  // Its longest wait: 10 ms while something is checked only on a pass,
+  // 1 s (0x3e8) when nothing is (runtime/streams.lsc, `readinessWait`).
+  if (f.get(3) ?: "") != "0x40":
+    return -1
+  if (f.get(4) ?: "") != "0xa" and (f.get(4) ?: "") != "0x3e8": return -1
+  hex = f.get(6) ?: ""
+  if not hex.startsWith("0x"): return -1
+  n = int.parse(hex.slice(2) ?: "", radix: 16)
+  if n is ParseError: return -1
+  n
+
+// Whether this program runs on node: its first argument is node's binary.
+fn onNode[fs]() -> bool:
+  cmd <= fs.readTextStrict("/proc/self/cmdline")
+  if cmd is IoError: return false
+  first = cmd.split("\u{0}").get(0) ?: ""
+  base = first.split("/")
+  (base.get(base.length().sub(1, saturate)) ?: "").startsWith("node")
+
+// The timeout, in milliseconds, of the epoll_pwait of 64 events that
+// `line`, a syscall file's text, shows; -1 when it shows no such wait.
+// The readiness thread's wait is the smaller of 10 ms and the time to the
+// nearest pending timed request's or sleep's deadline (runtime/streams.lsc,
+// `readinessWait`), so with neither pending it is 10 ms, the wait
+// `readinessNote` knows and the marks below rely on.
+fn readinessTimeout(line: str) -> int:
+  f = line.trim().split(" ")
+  nr = f.get(0) ?: ""
+  if not (nr == "281" or nr == "22"): return -1
+  if (f.get(3) ?: "") != "0x40": return -1
+  hex = f.get(4) ?: ""
+  if not hex.startsWith("0x"): return -1
+  n = int.parse(hex.slice(2) ?: "", radix: 16)
+  if n is ParseError: return -1
+  n
+
+// The readiness thread's syscall file, "" where there is none to find (no
+// /proc, or node), or null when none is found in 2 s.
+fn readinessSyscallFile[fs, clock]() -> str | null:
+  names <= fs.list("/proc/self/task")
+  if names is IoError: return ""
+  probe <= fs.readTextStrict("/proc/self/task/" + (names.get(0) ?: "x") + "/syscall")
+  if probe is IoError: return ""
+  node <= onNode()
+  if node: return ""
+  limit = clock.monoNs().add(2000000000, saturate)
+  while clock.monoNs() < limit:
+    tids <= fs.list("/proc/self/task")
+    if tids is IoError: return null
+    for tid in tids:
+      file = "/proc/self/task/" + tid + "/syscall"
+      line <= fs.readTextStrict(file)
+      if line is str and readinessNote(line) >= 0: return file
+  null
+
+// The requests pending in the readiness thread's next wait the file shows,
+// read for up to 2 s, after a 1 ms sleep, which starts the thread if
+// nothing has yet; 0 where there is no readiness thread; -1 if no count
+// came. A caller treats -1 as a failed try and starts nothing.
+fn pollWaiting[fs, clock]() -> int:
+  await clock.sleepMs(1)
+  found <= readinessSyscallFile()
+  file = found ?: return -1
+  if file == "": return 0
+  limit = clock.monoNs().add(2000000000, saturate)
+  while clock.monoNs() < limit:
+    line <= fs.readTextStrict(file)
+    if line is IoError: return -1
+    note = readinessNote(line)
+    if note >= 0: return note % 65536
+  -1
+
+// `clock.monoNs()` just before a read that found the readiness thread in
+// one wait, followed by a read that found it in a later wait whose pass
+// left more than `before` requests pending (`before`, a `pollWaiting`
+// count, must be 0 or more: a failed count gives -1 at once); the clock
+// now where there is no such thread; -1 if no such pair came in 2 s.
+fn pollMark[fs, clock](before: int) -> int:
+  if before < 0: return -1
+  mark <= freshWaitMark(before, false)
+  mark
+
+// The same mark with no count to pass: for a wait that makes no readiness
+// request (a channel's receive), only a fresh wait.
+fn pollFreshMark[fs, clock]() -> int:
+  mark <= freshWaitMark(0, true)
+  mark
+
+fn freshWaitMark[fs, clock](before: int, any_count: bool) -> int:
+  found <= readinessSyscallFile()
+  file = found ?: return -1
+  if file == "": return clock.monoNs()
+  limit = clock.monoNs().add(2000000000, saturate)
+  let wait = -1
+  let at = -1
+  let nudged = clock.monoNs()
+  let before_nudge = -1
+  // Whether the last wait seen is a quiet one (1 s): only then a nudge.
+  let quiet = false
+  while clock.monoNs() < limit:
+    seen = clock.monoNs()
+    line <= fs.readTextStrict(file)
+    if line is IoError: return -1
+    note = readinessNote(line)
+    if note >= 0:
+      counted = any_count or note % 65536 > before
+      // After a nudge: a 1 s backstop wait that is not the one seen before
+      // the nudge began after the nudge's sleep was made, so it ends no
+      // sooner than about 1 s after `seen`, far past any case's bound: the
+      // mark is `seen` (the floor holds as for a fresh wait).
+      if (
+        before_nudge >= 0
+        and note / 65536 != before_nudge
+        and counted
+        and readinessTimeout(line) == 1000
+      ):
+        return seen
+      fresh = wait >= 0 and note / 65536 != wait
+      if fresh and counted: return at
+      now wait = note / 65536
+      now at = seen
+      now quiet = readinessTimeout(line) == 1000
+    // A quiet readiness thread waits up to 1 s for an event (runtime/
+    // streams.lsc, `readinessBackstop`), so a fresh wait may not come by
+    // itself: a 1 ms sleep, after 2 ms with none, ends that wait and starts
+    // another. A 10 ms wait gives a fresh one soon on its own, so it gets no
+    // nudge. The sleep has ended before the next read, so it is not among
+    // the requests a later wait's note counts.
+    if wait >= 0 and quiet and seen.sub(nudged, saturate) > 2000000:
+      now before_nudge = wait
+      await clock.sleepMs(1)
+      now nudged = clock.monoNs()
+  -1
+
+// How a prompt case judges its tries (prompt_cancel.test.lsc and
+// prompt_sibling_stop.test.lsc). On Linux native, where `pollMark` finds
+// the readiness thread's waits and nothing else in the test is ready, a
+// try's stop without a wake ends at a pass that begins 10 ms or more after
+// its mark (above), so no such try can take under 10 ms, on a quiet host
+// or a loaded one: load only adds time. (Where there is no /proc or no
+// readiness thread, the mark is the clock now and there is no floor; and
+// the channel receive, which makes no readiness request, passes with or
+// without the wake. Neither proves the wake.) With the wake, a try takes
+// well under a millisecond on a quiet host, but on a loaded one each
+// thread it passes through (the readiness thread, the stopped task's
+// worker, the waiter's) may wait for a CPU, and any one try can take
+// longer than 10 ms. So a case needs one try under the floor, not most of
+// them: one try under `promptBoundMicros()` is a try no build without the
+// wake can give, and up to `promptTries()` tries give a loaded host many
+// chances to show it. A try parks for 100 ms first (200 ms in
+// prompt_sibling_stop's case 5), so a case whose tries all miss takes
+// about 2.5 s (about 4.5 s for case 5), plus any setup's own waits. The
+// bound sits 1 ms under the floor so that nothing near the floor counts
+// (in runs without the wake, every try took 10049 µs or more). A failed
+// case's message lists every try. A -1 is a try that gave no time: no
+// count or no mark, in prompt_sibling_stop no socket pair or no mark sent
+// back within 1 s, and in prompt_cancel a cancel that did not give
+// `CancelledError` (the task ended some other way, a runtime signal worth
+// a look). An empty list is a prompt_sibling_stop case whose setup (its
+// temp dir or its listener) failed.
+fn promptBoundMicros() -> int:
+  9000
+
+fn promptTries() -> int:
+  20
+
+// Whether a try of `took` (microseconds, -1 for a failed try) is under the
+// bound.
+fn promptWithin(took: List<int>) -> bool:
+  for t in took:
+    if t >= 0 and t < promptBoundMicros(): return true
+  false
+
+// "<what> took <each try's microseconds>" for a failed case's message.
+fn promptReport(what: str, took: List<int>) -> str:
+  (
+    what
+    + " took "
+    + took.map(t => t.text()).join(", ")
+    + " µs; one must be under "
+    + promptBoundMicros().text()
+  )
+
+// Whether this test body runs here: true in the child this function
+// starts, and where no child can be started (no /proc, as on macOS, or
+// under node). The folder's tests run in one program, beside each other
+// (runtime/tests/README.md), so another test's short timed read or sleep
+// can wake the readiness thread and make a wake case pass without its own
+// wake. A wake case calls this first: false means the parent ran it again
+// alone, in a child with no other test, and checked that child's exit;
+// the parent returns then. The child runs with LSC_TEST_STRICT_WAKE=1
+// (runtime/streams.lsc, `missedWake`): alone, its readiness thread is
+// quiet (`quietPass`), so a wake path the case relies on that goes
+// missing ends it with exit 70 instead of a 1 s stall its timing might
+// still pass.
+fn isolatedHere[env, fs, proc](name: str) -> bool | TestFailure | TestSkipped:
+  mark = env.get("LSC_TEST_ISOLATED") catch null
+  if mark is str:
+    // The child: it says it ran the body by writing the parent's file.
+    _ <= fs.writeText(mark, "ran")
+    return true
+  comm <= fs.readTextStrict("/proc/self/comm")
+  if comm is IoError: return true
+  node <= onNode()
+  if node: return true
+  made <= fs.makeTempDir("lsc-isolated-")
+  if made is IoError:
+    expect(false, f'${name}, alone: no temp dir: ${made.message}')!
+    return false
+  ran = made + "/ran"
+  got <= proc.output(
+    "/proc/self/exe"
+    args: ["--name", name]
+    inherit: true
+    env: [f'LSC_TEST_ISOLATED=${ran}', "LSC_TEST_STRICT_WAKE=1"]
+    timeout_ms: 120000
+  )
+  marked <= fs.readTextStrict(ran)
+  _ <= fs.removeTree(made)
+  if got is IoError:
+    expect(false, f'${name}, alone: ${got.message}')!
+    return false
+  expect(got.status == 0, f'${name}, alone: ${got.stdout.textLossy()}${got.stderr.textLossy()}')!
+  // A name that matches no test runs none and exits 0: the child must
+  // have run this body, which writes `ran`.
+  expect(marked is str, f'${name}, alone, ran no test')!
+  // A child that skipped exits 0 too, with its `SKIP <name>: <why>` line:
+  // the case is this run's skip, with the child's words, not a pass.
+  for line in got.stderr.textLossy().lines():
+    if line.startsWith("SKIP "): skip(f'alone: ${line.slice(5, line.length()) ?: line}')!
+  false

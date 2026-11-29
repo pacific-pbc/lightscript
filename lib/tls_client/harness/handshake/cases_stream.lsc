@@ -1,0 +1,597 @@
+// `connectWith` and `TlsStream` over a Unix socket, with a task as the
+// server: RFC 8448's connection byte for byte, a server that cuts the
+// connection, a record that fails its check, a read past its deadline,
+// a KeyUpdate the server asks for, and a handshake that fails.
+
+import tls
+import tls.{TlsError}
+
+// The two ends of one connection.
+struct Pair:
+  client: Stream
+  server: Stream
+
+fn connected[net](listener: Listener, path: str) -> Pair | TestFailure:
+  s <= net.unix(path)
+  if s is IoError: return TestFailure(message: "net.unix: " + s.message)
+  c <= listener.accept(timeout_ms: 5000)
+  if c is IoError: return TestFailure(message: "accept: " + c.message)
+  Pair(client: s, server: c)
+
+// Exactly `n` bytes from the client, each read waiting at most 5 seconds.
+fn readExactly(conn: Stream, n: int in 0..100000) -> Bytes | TestFailure:
+  mut got = Bytes.withCapacity(n)
+  while got.length() < n:
+    chunk <= conn.read(max: n - got.length(), timeout_ms: 5000)
+    if chunk is IoError: return TestFailure(message: "the server's read: " + chunk.message)
+    if chunk is null:
+      return TestFailure(
+        message: (
+          "the client closed the connection after "
+          + got.length().text()
+          + " of "
+          + n.text()
+          + " bytes"
+        )
+      )
+    now got.append(chunk)
+  got
+
+// Checks that the client sends the record `want`, in hex.
+fn expectFrom(conn: Stream, want: str, what: str) -> null | TestFailure:
+  n = want.length() / 2
+  if n > 100000: return TestFailure(message: "a record of " + n.text() + " bytes")
+  got <= readExactly(conn, n)!
+  expect(got.hex() == want, "the client's " + what + " is " + got.hex())
+
+fn send(conn: Stream, bytes: Bytes) -> null | TestFailure:
+  w <= conn.write(bytes)
+  if w is IoError: return TestFailure(message: "the server's write: " + w.message)
+  null
+
+// The trace's handshake, from the server's side.
+fn traceHandshake(conn: Stream) -> null | TestFailure:
+  await expectFrom(conn, traceClientHelloRecord(), "ClientHello record")!
+  await send(conn, afterHello(hexBytes(traceServerFlightRecord())))!
+  await expectFrom(conn, traceClientFinishedRecord(), "Finished record")!
+
+// RFC 8448's connection: the NewSessionTicket, each side's data and each
+// side's close_notify.
+fn traceServer(conn: Stream) -> null | TestFailure:
+  let c = conn
+  await traceHandshake(c)!
+  await send(c, hexBytes(traceNewSessionTicketRecord()))!
+  await expectFrom(c, traceClientDataRecord(), "data record")!
+  await send(c, hexBytes(traceServerDataRecord()) + hexBytes(traceServerAlertRecord()))!
+  await expectFrom(c, traceClientAlertRecord(), "close_notify record")!
+  now c.close()
+  null
+
+// The trace's handshake, then `tail`, then the end of the connection.
+fn cuttingServer(conn: Stream, tail: Bytes) -> null | TestFailure:
+  let c = conn
+  await traceHandshake(c)!
+  await send(c, tail)!
+  now c.close()
+  null
+
+// The trace's handshake, then `tail`, then the client's alert record:
+// `alert`, sealed under its application key as its record `seq`.
+fn alertedServer(conn: Stream, tail: Bytes, alert: int in 0..255) -> null | TestFailure:
+  let c = conn
+  await traceHandshake(c)!
+  await send(c, tail)!
+  record <= readExactly(c, 24)!
+  opened = openSealed(hexBytes(traceClientAppKey()), hexBytes(traceClientAppIv()), 0, record)!
+  mut want = hexBytes("02")
+  now want.push(alert.to(uint8, wrap))
+  now want.push(uint8(21))
+  now c.close()
+  expect(opened == want, "the client's alert record holds " + opened.hex())
+
+// The trace's handshake; then, once the client's data comes, the
+// server's.
+fn waitingServer(conn: Stream) -> null | TestFailure:
+  let c = conn
+  await traceHandshake(c)!
+  await expectFrom(c, traceClientDataRecord(), "data record")!
+  await send(c, hexBytes(traceNewSessionTicketRecord()) + hexBytes(traceServerDataRecord()))!
+  now c.close()
+  null
+
+// The trace's handshake, then a KeyUpdate that asks for one back and data
+// under the server's next key; the client must answer with its own
+// KeyUpdate, and send its data under its next key.
+fn updatingServer(conn: Stream, server: Bytes, client: Bytes) -> null | TestFailure:
+  let c = conn
+  await traceHandshake(c)!
+  await send(
+    c,
+    (
+      appRecord(server, 0, 22, keyUpdate(1))
+      + appRecord(tls.nextTrafficSecret(server), 0, 23, "after".bytes())
+    )
+  )!
+  update = clientOpened(client, 0, readExactly(c, 27).await!)!
+  expect(update.hex() == "180000010016", "the client's KeyUpdate holds " + update.hex())!
+  data = clientOpened(tls.nextTrafficSecret(client), 0, readExactly(c, 27).await!)!
+  now c.close()
+  expect(
+    data == typed("reply".bytes(), 23),
+    "the client's data after its KeyUpdate holds " + data.hex()
+  )
+
+// A server whose Finished is wrong: the client's decrypt_error comes
+// back under its handshake key.
+fn badFinishedServer(conn: Stream) -> null | TestFailure:
+  let c = conn
+  await expectFrom(c, traceClientHelloRecord(), "ClientHello record")!
+  plain = traceFlightPlain()
+  await send(c, afterHello(traceSealed(0, 22, flipped(plain, plain.length() - 1))))!
+  record <= readExactly(c, 24)!
+  opened = openSealed(
+    hexBytes(traceClientHandshakeKey())
+    hexBytes(traceClientHandshakeIv())
+    0
+    record
+  )!
+  now c.close()
+  expect(opened.hex() == "023315", "the client's alert record holds " + opened.hex())
+
+// A server that ends the connection after its ServerHello.
+fn helloOnlyServer(conn: Stream) -> null | TestFailure:
+  let c = conn
+  await expectFrom(c, traceClientHelloRecord(), "ClientHello record")!
+  await send(c, hexBytes(traceServerHelloRecord()))!
+  now c.close()
+  null
+
+// The client's side: the trace's connect.
+fn traceConnect(s: Stream) -> TlsStream | TestFailure:
+  made <= connectWith(s, "server", testConfig(), traceOffer(maxRecordsPerKey()))
+  if made is TlsError:
+    return TestFailure(message: "connect: " + alertName(made.alert) + ": " + made.message)
+  if made is IoError: return TestFailure(message: "connect: " + made.message)
+  made
+
+fn readText(t: TlsStream) -> str:
+  got <= t.read(65536, 5000)
+  if got is IoError: return "IoError(" + kindOf(got) + "): " + got.message
+  if got is null: return "null"
+  got.hex()
+
+// The kind of the IoError members these cases meet, as their text writes it.
+fn kindOf(e: IoError) -> str:
+  if e:
+    | is ClosedError: "closed"
+    | is InvalidDataError: "invalidData"
+    | is TimedOutError: "timedOut"
+    | else: "other"
+
+fn traceClient(s: Stream) -> null | TestFailure:
+  t <= traceConnect(s)!
+  expect(t.alpn is null, "the trace chose an ALPN protocol")!
+  underlying = s.peerAddress()
+  wrapped = t.peerAddress()
+  if underlying is TcpPeer:
+    if wrapped is IoError: return TestFailure(message: "TLS peer: " + wrapped.message)
+    expect(wrapped.ip == underlying.ip, "TLS changed the peer IP")!
+    expect(wrapped.port.number == underlying.port.number, "TLS changed the peer port")!
+  else:
+    expect(wrapped is UnsupportedError, "TLS Unix peer must be unsupported")!
+  w <= t.write(hexBytes(traceClientData()), null)
+  if w is IoError: return TestFailure(message: "write: " + w.message)
+  data <= readText(t)
+  expect(data == traceServerData(), "the first read gives " + data)!
+  end <= readText(t)
+  expect(end == "null", "the read after close_notify gives " + end)!
+  await t.close()
+  expect(t.peerAddress() is ClosedError, "TLS peer after close must be closed")!
+  after <= t.write(hexBytes("00"), null)
+  expect(after is IoError, "a write after close did not fail")!
+  null
+
+// A connection the server cuts: the data, then the read at the cut and
+// the read after it.
+fn cutClient(s: Stream) -> str | TestFailure:
+  t <= traceConnect(s)!
+  first <= readText(t)
+  cut <= readText(t)
+  again <= readText(t)
+  expect(first == traceServerData(), "the data before the cut reads " + first)!
+  expect(cut.startsWith("IoError(closed)"), "the read at the cut gives " + cut)!
+  expect(again == cut, "the read after the cut gives " + again)!
+  cut
+
+// A connection cut inside a record.
+fn cutInsideClient(s: Stream) -> str | TestFailure:
+  t <= traceConnect(s)!
+  inside <= readText(t)
+  expect(inside.startsWith("IoError(closed)"), "the read of a cut record gives " + inside)!
+  inside
+
+// A record that fails its check: each later read and write gives the
+// same error.
+fn badRecordClient(s: Stream) -> str | TestFailure:
+  t <= traceConnect(s)!
+  bad <= readText(t)
+  bad_again <= readText(t)
+  bad_write <= t.write(hexBytes("00"), null)
+  expect(
+    bad.startsWith("IoError(invalidData): lsc/tls: bad_record_mac (20)"),
+    "a flipped record reads " + bad
+  )!
+  expect(bad_again == bad, "the read after the failure gives " + bad_again)!
+  if bad_write is IoError:
+    expect(
+      "IoError(" + kindOf(bad_write) + "): " + bad_write.message == bad,
+      "the write after the failure gives " + bad_write.message
+    )!
+    return bad
+  TestFailure(message: "a write after the failure did not fail")
+
+// A read past its deadline, then the data.
+fn timeoutClient(s: Stream) -> null | TestFailure:
+  t <= traceConnect(s)!
+  waited <= t.read(65536, 50)
+  let kind = "none"
+  if waited is IoError: now kind = kindOf(waited)
+  w <= t.write(hexBytes(traceClientData()), null)
+  later <= readText(t)
+  expect(kind == "timedOut", "a read with nothing to read gives " + kind)!
+  expect(w is null and later == traceServerData(), "after the deadline the read gives " + later)
+
+// The data after the server's KeyUpdate, and a reply.
+// The client of `updatingServer`, connected with a `Keys`: after the
+// server's KeyUpdate (`readInto`'s hold) and the client's own, which the
+// server asked for (`sendKeyUpdate`'s hold), `wipeKeys` must zero each
+// direction's new secret, key and IV (keys.lsc).
+fn updateClient(s: Stream) -> null | TestFailure:
+  k = keys()
+  t <= keyedConnect(s, traceOffer(maxRecordsPerKey()), k)!
+  updated <= readText(t)
+  w <= t.write("reply".bytes(), null)
+  expect(
+    updated == "after".bytes().hex() and w is null,
+    "the data after the server's KeyUpdate reads " + updated
+  )!
+  await wipeKeys(k)
+  rx <= takeReceivingNow(t)
+  tx <= takeSendingNow(t)
+  expect(wipedProtection(rx.read), "the server's key after its KeyUpdate is not zeroed")!
+  expect(wipedProtection(tx.write), "the client's key after its KeyUpdate is not zeroed")
+
+// The trace's connect, with `k` given.
+fn keyedConnect(s: Stream, offer: Offer, k: Keys) -> TlsStream | TestFailure:
+  made <= connectWith(s, "server", testConfig(), offer, k)
+  if made is TlsError:
+    return TestFailure(message: "connect: " + alertName(made.alert) + ": " + made.message)
+  if made is IoError: return TestFailure(message: "connect: " + made.message)
+  made
+
+// Whether `p`'s secret, key and IV are each there and all zeros.
+fn wipedProtection(p: Protection) -> bool:
+  (
+    p.secret.length() == 32
+    and p.secret == Bytes(size: 32)
+    and p.key.length() > 0
+    and p.key == Bytes(size: p.key.length())
+    and p.iv == Bytes(size: 12)
+  )
+
+// The trace's handshake, then three KeyUpdates that each ask for one
+// back, each followed by a record of data under the server's next key, so
+// no 32 come in a row; then whatever the client sends, until it ends the
+// connection. `server` is the server's application traffic secret.
+fn askingServer(conn: Stream, server: Bytes) -> null | TestFailure:
+  let c = conn
+  await traceHandshake(c)!
+  mut records = Bytes.withCapacity(512)
+  let secret = server
+  let seq = 0
+  let n = 0
+  while n < 3:
+    now records.append(appRecord(secret, seq, 22, keyUpdate(1)))
+    now secret = tls.nextTrafficSecret(secret)
+    now records.append(appRecord(secret, 0, 23, "d".bytes()))
+    now seq = 1
+    now n = n + 1
+  await send(c, records)!
+  let reads = 0
+  while reads < 1000:
+    got <= c.read(max: 4096, timeout_ms: 5000)
+    if got is IoError or got is null: return null
+    now reads = reads + 1
+  null
+
+// The client of `askingServer`, with a `Keys`: each of its three reads
+// takes a server KeyUpdate (`readInto`'s hold) and sends the KeyUpdate it
+// asked for (`sendKeyUpdate`'s hold), so each direction's slot has had a
+// generation go in and the one before come out (keys.lsc, item 2).
+// `wipeKeys` must zero each direction's newest key: with the slot's
+// eviction gone, or `updated` never set, the third generation finds the
+// slot full and goes unheld.
+fn askedThriceClient(s: Stream) -> null | TestFailure:
+  k = keys()
+  t <= keyedConnect(s, traceOffer(maxRecordsPerKey()), k)!
+  let n = 0
+  while n < 3:
+    got <= readText(t)
+    if got != "d".bytes().hex(): return TestFailure(message: "read " + n.text() + " gives " + got)
+    now n = n + 1
+  await wipeKeys(k)
+  rx <= takeReceivingNow(t)
+  tx <= takeSendingNow(t)
+  let c = t.stream
+  now c.close()
+  expect(wipedProtection(rx.read), "the server's key after 3 KeyUpdates is not zeroed")!
+  expect(wipedProtection(tx.write), "the client's key after 3 KeyUpdates is not zeroed")
+
+// The trace's handshake, then whatever the client sends, until it ends
+// the connection.
+fn drainingServer(conn: Stream) -> null | TestFailure:
+  let c = conn
+  await traceHandshake(c)!
+  let reads = 0
+  while reads < 100000:
+    got <= c.read(max: 4096, timeout_ms: 5000)
+    if got is IoError or got is null: return null
+    now reads = reads + 1
+  null
+
+// A client whose write key may seal 2 records, so from its second write on
+// each write makes a KeyUpdate before its record: 1,100 writes make 1,099,
+// past the 1,019 that `Keys` once held; later generations went unheld.
+// `wipeKeys` must zero the newest generation, the key in use (keys.lsc,
+// item 2).
+fn manyUpdatesClient(s: Stream) -> null | TestFailure:
+  k = keys()
+  t <= keyedConnect(s, traceOffer(2), k)!
+  let i = 0
+  while i < 1100:
+    w <= t.write("x".bytes(), null)
+    if w is IoError: return TestFailure(message: "write " + i.text() + ": " + w.message)
+    now i = i + 1
+  await wipeKeys(k)
+  tx <= takeSendingNow(t)
+  let c = t.stream
+  now c.close()
+  expect(tx.write.seq == 1, "1,100 writes under a limit of 2 did not end on a new key")!
+  expect(wipedProtection(tx.write), "the client's key after 1,099 KeyUpdates is not zeroed")
+
+// A client whose write key may seal 4 records: its fourth write ends with
+// a KeyUpdate before its record (`sealData`, `writeFrom`'s hold), so its
+// key after is the next one, which has sealed that record (sequence number
+// 1, where with no KeyUpdate it would be 4), and `wipeKeys` must zero it.
+fn limitClient(s: Stream) -> null | TestFailure:
+  k = keys()
+  t <= keyedConnect(s, traceOffer(4), k)!
+  let i = 0
+  while i < 4:
+    w <= t.write("x".bytes(), null)
+    if w is IoError: return TestFailure(message: "write: " + w.message)
+    now i = i + 1
+  await wipeKeys(k)
+  tx <= takeSendingNow(t)
+  let c = t.stream
+  now c.close()
+  expect(tx.write.seq == 1, "four writes under a limit of 4 made no KeyUpdate")!
+  expect(wipedProtection(tx.write), "the client's key after its KeyUpdate is not zeroed")
+
+// One read of `t`, for a `within` to stop.
+fn readOnce(t: TlsStream) -> Bytes | IoError | null:
+  got <= t.read(65536, null)
+  got
+
+// A client that keeps its connection, made with a `Keys` as lsc/https's
+// `connect` makes it, and stops a read with `within`, as a caller of
+// lsc/https may: the stopped task took the read state out of its
+// channel and runs none of `close`'s wipes. `t.wipeSecrets()` must zero
+// both directions' application keys all the same, which the program holds
+// a second copy of, taken before the read, to look at after.
+fn stoppedReadClient[task, clock](s: Stream) -> null | TestFailure:
+  k = keys()
+  t <= keyedConnect(s, traceOffer(maxRecordsPerKey()), k)!
+  rx <= takeReceivingNow(t)
+  read_keys = rx.read
+  back <= t.reading.send(rx)
+  tx <= takeSendingNow(t)
+  write_keys = tx.write
+  sent <= t.writing.send(tx)
+  stopped <= within(ms: 300, readOnce(t))
+  if stopped is not TimedOutError:
+    return TestFailure(message: "the read ended before `within` stopped it")
+  await t.wipeSecrets()
+  expect(wipedProtection(read_keys), "the server's key after a stopped read is not zeroed")!
+  expect(wipedProtection(write_keys), "the client's key after a stopped read is not zeroed")!
+  // A read after the wipe fails at once; it does not wait on the channel
+  // the stopped read left empty.
+  after <= within(ms: 2000, readOnce(t))
+  if after is TimedOutError:
+    return TestFailure(message: "a read after wipeSecrets waited instead of failing")
+  if after is IoError: return null
+  TestFailure(message: "a read after wipeSecrets gave no error")
+
+// The trace's handshake, then 3 s in which it reads nothing, so a client's
+// big write fills the socket and waits, then the end.
+fn stallingServer[clock](conn: Stream) -> null | TestFailure:
+  let c = conn
+  await traceHandshake(c)!
+  await clock.sleepMs(3000)
+  now c.close()
+  null
+
+fn writeBig(t: TlsStream) -> null | IoError:
+  got <= t.write(Bytes(size: 8000000), null)
+  got
+
+// The write side of `stoppedReadClient`: a write that `within` stops,
+// against a server that reads nothing, so the stopped task holds the write
+// state, which `close` can't reach. Only `wipeKeys` zeroes the client's key
+// here, so this case fails without it; the read direction's state is still
+// in its channel, so `close` zeroes the server's key either way.
+fn stoppedWriteClient[task, clock](s: Stream) -> null | TestFailure:
+  k = keys()
+  t <= keyedConnect(s, traceOffer(maxRecordsPerKey()), k)!
+  tx <= takeSendingNow(t)
+  write_keys = tx.write
+  sent <= t.writing.send(tx)
+  stopped <= within(ms: 300, writeBig(t))
+  if stopped is not TimedOutError:
+    return TestFailure(message: "the write ended before `within` stopped it")
+  await t.wipeSecrets()
+  expect(wipedProtection(write_keys), "the client's key after a stopped write is not zeroed")!
+  // A write after the wipe fails at once, as a read does.
+  after <= within(ms: 2000, writeBig(t))
+  if after is TimedOutError:
+    return TestFailure(message: "a write after wipeSecrets waited instead of failing")
+  if after is IoError: return null
+  TestFailure(message: "a write after wipeSecrets gave no error")
+
+fn streamCases[log, net, listen, task, clock](path: str) -> null | TestFailure:
+  // A real TLS handshake over TCP preserves its peer through record IO.
+  tcp <= listen.tcp(Port(0))
+  if tcp is IoError: return TestFailure(message: "listen.tcp: " + tcp.message)
+  raw <= net.connect("127.0.0.1", tcp.port())
+  if raw is IoError: return TestFailure(message: "net.connect: " + raw.message)
+  accepted <= tcp.accept(timeout_ms: 5000)
+  if accepted is IoError: return TestFailure(message: "TCP accept: " + accepted.message)
+  server = task traceServer(accepted)
+  client <= traceClient(raw)
+  served <= server
+  served!
+  client!
+  now tcp.close()
+  _ <= log.out("TLS over TCP preserves peer address and closes it with the stream")
+
+  l <= listen.unix(path)
+  if l is IoError: return TestFailure(message: "listen.unix: " + l.message)
+  let listener = l
+  ticket = hexBytes(traceNewSessionTicketRecord())
+  record = hexBytes(traceServerDataRecord())
+
+  // RFC 8448's connection, byte for byte.
+  one <= connected(listener, path)!
+  h1 = task traceServer(one.server)
+  c1 <= traceClient(one.client)
+  s1 <= h1
+  s1!
+  c1!
+  _ <= log.out(
+    "a Stream: RFC 8448's connection, byte for byte, from connect to close_notify each way"
+  )
+
+  // The server ends the connection without close_notify: after the data,
+  // and inside a record.
+  two <= connected(listener, path)!
+  h2 = task cuttingServer(two.server, ticket + record)
+  c2 <= cutClient(two.client)
+  s2 <= h2
+  s2!
+  _ <= log.out("a Stream that ends after the data: " + c2!)
+  three <= connected(listener, path)!
+  h3 = task cuttingServer(three.server, ticket + (record.slice(0, 20) ?: noBytes()))
+  c3 <= cutInsideClient(three.client)
+  s3 <= h3
+  s3!
+  _ <= log.out("a Stream that ends inside a record: " + c3!)
+
+  // A record that fails its check: the client sends bad_record_mac, and
+  // each later read and write gives the same error.
+  four <= connected(listener, path)!
+  h4 = task alertedServer(four.server, ticket + flipped(record, 10), 20)
+  c4 <= badRecordClient(four.client)
+  s4 <= h4
+  s4!
+  _ <= log.out("a flipped record on a Stream: " + c4!)
+
+  // A read past its deadline leaves the connection usable.
+  five <= connected(listener, path)!
+  h5 = task waitingServer(five.server)
+  c5 <= timeoutClient(five.client)
+  s5 <= h5
+  s5!
+  c5!
+  _ <= log.out("a read past its deadline: timedOut, and the next read gives the data")
+
+  // A KeyUpdate that asks for one back, over the Stream.
+  session = traceSession(maxRecordsPerKey())!
+  six <= connected(listener, path)!
+  h6 = task updatingServer(six.server, session.rx.read.secret, session.tx.write.secret)
+  c6 <= updateClient(six.client)
+  s6 <= h6
+  s6!
+  c6!
+  _ <= log.out("a KeyUpdate that asks for one, over a Stream: the client's KeyUpdate goes first")
+
+  // The KeyUpdate a write makes at the key's limit, with a `Keys`.
+  limited <= connected(listener, path)!
+  hl = task drainingServer(limited.server)
+  cl <= limitClient(limited.client)
+  sl <= hl
+  sl!
+  cl!
+  _ <= log.out("a KeyUpdate at the write limit, with a Keys: wipeKeys zeroes the next key")
+
+  // 1,099 KeyUpdates on one connection, with a `Keys`.
+  many <= connected(listener, path)!
+  hm = task drainingServer(many.server)
+  cm <= manyUpdatesClient(many.client)
+  sm <= hm
+  sm!
+  cm!
+  _ <= log.out("1,099 KeyUpdates on one connection, with a Keys: wipeKeys zeroes the newest key")
+
+  // Three server KeyUpdates that each ask for one back, with a `Keys`.
+  asking = traceSession(maxRecordsPerKey())!
+  thrice <= connected(listener, path)!
+  ha = task askingServer(thrice.server, asking.rx.read.secret.slice(0) ?: noBytes())
+  ca <= askedThriceClient(thrice.client)
+  sa <= ha
+  sa!
+  ca!
+  _ <= log.out("3 KeyUpdates each way, with a Keys: wipeKeys zeroes each direction's newest key")
+
+  // A read that `within` stops, then `wipeSecrets`.
+  quiet <= connected(listener, path)!
+  hq = task drainingServer(quiet.server)
+  cq <= stoppedReadClient(quiet.client)
+  sq <= hq
+  sq!
+  cq!
+  _ <= log.out("a read that within stops: wipeSecrets zeroes both directions' keys")
+
+  // A write that `within` stops, then `wipeSecrets`.
+  stalled <= connected(listener, path)!
+  hw = task stallingServer(stalled.server)
+  cw <= stoppedWriteClient(stalled.client)
+  sw <= hw
+  sw!
+  cw!
+  _ <= log.out("a write that within stops: wipeSecrets zeroes the client's key")
+
+  // A handshake that fails, and one cut short.
+  seven <= connected(listener, path)!
+  h7 = task badFinishedServer(seven.server)
+  failed <= connectWith(seven.client, "server", testConfig(), traceOffer(maxRecordsPerKey()))
+  s7 <= h7
+  s7!
+  if failed is TlsError:
+    expect(failed.alert == 51, "a wrong Finished over a Stream gives " + alertName(failed.alert))!
+    _ <= log.out(
+      "a wrong Finished over a Stream: " + alertName(failed.alert) + ": " + failed.message
+    )
+  else:
+    return TestFailure(message: "a wrong Finished over a Stream did not give a TlsError")
+  eight <= connected(listener, path)!
+  h8 = task helloOnlyServer(eight.server)
+  short <= connectWith(eight.client, "server", testConfig(), traceOffer(maxRecordsPerKey()))
+  s8 <= h8
+  s8!
+  if short is IoError:
+    expect(short is ClosedError, "a handshake cut short gives " + kindOf(short))!
+    _ <= log.out("a handshake cut short: IoError(" + kindOf(short) + "): " + short.message)
+  else:
+    return TestFailure(message: "a handshake cut short did not give an IoError")
+  now listener.close()
+  null

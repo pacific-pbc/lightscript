@@ -1,0 +1,656 @@
+// The MCP 2026-07-28 stdio transport of a Catalog server: framing with the
+// 1 MiB line cap, JSON-RPC checks, server/discover, tools/list, and the
+// call log on standard error (section 5). It also answers handshake-era
+// clients (MCP 2025-06-18 and before, such as Claude Code 2.1): their
+// `initialize` and `ping`, and their requests, which name no protocol
+// version in `_meta`. Results have the same shape for both.
+//
+// The app owns the loop and its operations. Per chunk of standard input:
+// 1. `reader.feed(data)` splits it into frames. A frame with a `refusal`
+//    is answered with `respond(frame.refusal)`.
+// 2. `begin(server, frame.text, frame.bytes, clock.nowMs())` answers every
+//    message but a `call_read`, `call_sensitive` or `call_write` call that
+//    resolved to an operation through the right tool. Its `line` is the
+//    response, or "" for none. `call_write` is a tool only when the server
+//    has a write or destructive operation.
+// 3. When `step.call` is a `Call`, the app decodes its args, checks them
+//    with `checkArgs`, runs the operation, and builds a `CallResult` with
+//    `okResult`, `errorResult` or `pageResult`. An app with write
+//    operations keeps an `idempotencyStore()`: it asks `store.replay(call)`
+//    first, and calls `store.keep(call, result)` after a run.
+// 4. `finishCall(server, call, result)` logs the call and gives the line.
+
+import json
+
+// One server: its texts, its Catalog, its operations, and the key that
+// signs its cursors.
+// 1. `name` and `version`: the serverInfo.
+// 2. `instructions`: the server/discover instructions.
+// 3. `example_path`: an operation path that problem texts give as an
+//    example, such as `diagnostics.kinds`.
+// 4. `read_title`, `read_description`: the call_read tool's text; the
+//    description is followed by " Namespaces:" and each namespace.
+// 5. `sensitive_title`, `sensitive_description`: the same for
+//    call_sensitive.
+pub struct Server:
+  name: str
+  version: str
+  instructions: str
+  example_path: str
+  read_title: str
+  read_description: str
+  sensitive_title: str
+  sensitive_description: str
+  catalog: Catalog
+  ops: List<Op>
+  key: Bytes
+
+fn protocolVersion() -> str:
+  "2026-07-28"
+
+// The handshake-era versions this server answers in `initialize`, newest
+// first. Claude Code 2.1.282 knows 2025-06-18 and older.
+fn handshakeVersions() -> List<str>:
+  ["2025-06-18", "2025-03-26", "2024-11-05"]
+
+fn serverInfoJson(server: Server) -> str:
+  jobj([jkv("name", jq(server.name)), jkv("version", jq(server.version))])
+
+// The `initialize` result: the client's version when this server knows it,
+// else the newest one it knows, and the client decides (MCP 2025-06-18,
+// lifecycle, "Version Negotiation").
+fn initializeResult(server: Server, requested: str | null) -> str:
+  versions = handshakeVersions()
+  let version = versions.get(0) ?: "2025-06-18"
+  if requested is str:
+    if versions.contains(requested): now version = requested
+  jobj(
+    [
+      jkv("protocolVersion", jq(version))
+      jkv("capabilities", capabilitiesJson())
+      jkv("serverInfo", serverInfoJson(server))
+      jkv("instructions", jq(server.instructions))
+    ]
+  )
+
+fn metaJson(server: Server, call_id: str) -> str:
+  let parts = jkv("io.modelcontextprotocol/serverInfo", serverInfoJson(server))
+  if call_id != "": now parts = parts + "," + jkv("dev.pacific/callId", jqRaw(call_id))
+  "{" + parts + "}"
+
+fn capabilitiesJson() -> str:
+  "{\"tools\":{\"listChanged\":false}}"
+
+// Results that clients may cache carry ttlMs and cacheScope. The standard
+// makes every scope-dependent render private (section 2.4 item 1.2).
+fn cacheJson() -> str:
+  "\"ttlMs\":300000,\"cacheScope\":\"private\""
+
+fn toolAnnotations() -> str:
+  "{\"readOnlyHint\":true,\"openWorldHint\":false}"
+
+fn namespaceLines(catalog: Catalog) -> str:
+  root = catalog.node("") ?: return ""
+  let text = ""
+  for path in root.children:
+    node = catalog.node(path) ?: continue
+    now text = text + " `" + path + "`: " + node.summary
+  text
+
+fn callSchema(example: str) -> str:
+  (
+    "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":"
+    + jq("The operation's Catalog path, such as " + example + ".")
+    + ",\"x-mcp-header\":\"Op\"},\"args\":{\"type\":\"object\",\"description\":\"The operation's input; see <path>.input in catalog.\"},\"validate_only\":{\"type\":\"boolean\",\"description\":\"Check the arguments and run nothing.\"}},\"required\":[\"path\"],\"additionalProperties\":false}"
+  )
+
+fn toolsJson(server: Server) -> str:
+  namespaces = namespaceLines(server.catalog)
+  catalog_tool = jobj(
+    [
+      jkv("name", jq("catalog"))
+      jkv("title", jq("Read the Catalog"))
+      jkv(
+        "description"
+        jq(
+          (
+            "Navigate this server's operations by dotted path, within a token budget. The result names every cut and the call that expands it. Namespaces:"
+            + namespaces
+          )
+        )
+      )
+      jkv(
+        "inputSchema"
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"A dotted Catalog path; none reads the root.\"},\"budget\":{\"type\":\"integer\",\"minimum\":200,\"maximum\":20000,\"default\":2000},\"depth\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":8,\"default\":8},\"after\":{\"type\":\"string\",\"description\":\"Continue the node's children after this child path.\"}},\"additionalProperties\":false}"
+      )
+      jkv("annotations", toolAnnotations())
+    ]
+  )
+  schema = callSchema(server.example_path)
+  read_tool = jobj(
+    [
+      jkv("name", jq("call_read"))
+      jkv("title", jq(server.read_title))
+      jkv("description", jq(server.read_description + " Namespaces:" + namespaces))
+      jkv("inputSchema", schema)
+      jkv("annotations", toolAnnotations())
+    ]
+  )
+  sensitive_tool = jobj(
+    [
+      jkv("name", jq("call_sensitive"))
+      jkv("title", jq(server.sensitive_title))
+      jkv("description", jq(server.sensitive_description + " Namespaces:" + namespaces))
+      jkv("inputSchema", schema)
+      jkv("annotations", toolAnnotations())
+    ]
+  )
+  if not hasWrites(server.ops): return jarr([catalog_tool, read_tool, sensitive_tool])
+  write_annotations = (
+    "{\"readOnlyHint\":false,\"destructiveHint\":"
+    + jbool(hasDestructive(server.ops))
+    + ",\"idempotentHint\":false,\"openWorldHint\":false}"
+  )
+  write_tool = jobj(
+    [
+      jkv("name", jq("call_write"))
+      jkv("title", jq("Call a write operation"))
+      jkv(
+        "description"
+        jq(
+          (
+            "Run an operation whose effects are write or destructive. When its Catalog node says idempotent: false, send its idempotency_key in args; a retry with the same key and args returns the first result. Namespaces:"
+            + namespaces
+          )
+        )
+      )
+      jkv("inputSchema", schema)
+      jkv("annotations", write_annotations)
+    ]
+  )
+  jarr([catalog_tool, read_tool, sensitive_tool, write_tool])
+
+fn resultLine(id: str, result: str) -> str:
+  "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}"
+
+fn errorLine(id: str, code: int, message: str, data: str) -> str:
+  let body = jkv("code", code.text()) + "," + jkv("message", jq(message))
+  if data != "": now body = body + "," + jkv("data", data)
+  "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{" + body + "}}"
+
+fn unsupportedVersion(id: str, requested: str | null) -> str:
+  let data = jkv("supported", jstrs([protocolVersion()]))
+  if requested is str:
+    if requested.length() <= 64: now data = data + "," + jkv("requested", jq(requested))
+  errorLine(
+    id,
+    -32022
+    "Unsupported protocol version: a version in _meta must be 2026-07-28",
+    "{" + data + "}"
+  )
+
+// Writes one response line to standard output.
+pub fn respond[stdio](line: str) -> null | IoError:
+  await stdio.output.write((line + "\n").bytes())!
+  null
+
+// 32 bytes from the CSPRNG: the key that signs cursors (section 8.5 item
+// 3.2).
+pub fn drawKey[random]() -> Bytes | IoError:
+  await random.bytes(32)
+
+fn callId[random]() -> str | IoError:
+  await random.hex(bytes: 16)
+
+pub fn docText(doc: json.Doc, node: int, key: str) -> str:
+  value = doc.getString(node, key)
+  if value is str: value else: ""
+
+pub fn docTextOrNull(doc: json.Doc, node: int, key: str) -> str | null:
+  index = doc.get(node, key) ?: return null
+  value = doc.string(index)
+  if value is str: value else: null
+
+// The request limits, checked on the raw text before the parser builds a
+// tree, so that no later step does work per element past them: at most
+// `valueLimit()` values (counted as `[`, `{` and `,` outside strings) and a
+// nesting depth of `depthLimit()`.
+fn valueLimit() -> int:
+  10000
+
+fn depthLimit() -> int:
+  32
+
+fn withinLimits(text: str) -> bool:
+  bytes = text.bytes()
+  let values = 0
+  let depth = 0
+  let in_string = false
+  let escaped = false
+  let i = 0
+  while i < bytes.length():
+    c = int(bytes.get(i) ?: uint8(0))
+    now i = i.add(1, saturate)
+    if in_string:
+      if escaped:
+        now escaped = false
+      elif c == 92:
+        now escaped = true
+      elif c == 34:
+        now in_string = false
+      continue
+    if c == 34:
+      now in_string = true
+      continue
+    if c == 91 or c == 123:
+      now depth = depth.add(1, saturate)
+      now values = values.add(1, saturate)
+      if depth > depthLimit(): return false
+    elif c == 93 or c == 125:
+      now depth = depth.sub(1, saturate)
+    elif c == 44:
+      now values = values.add(1, saturate)
+    if values > valueLimit(): return false
+  true
+
+// A client version is logged as its shape unless it is a plain dotted
+// number (`1`, `2.0.13`) of at most 32 bytes: then it is kept.
+fn versionShape(version: str) -> str:
+  bytes = version.bytes()
+  if bytes.length() < 1 or bytes.length() > 32: return "(other)"
+  let at_start = true
+  let i = 0
+  while i < bytes.length():
+    c = int(bytes.get(i) ?: uint8(0))
+    now i = i.add(1, saturate)
+    if c == 46:
+      if at_start: return "(other)"
+      now at_start = true
+      continue
+    if c < 48 or c > 57: return "(other)"
+    now at_start = false
+  if at_start: "(other)" else: version
+
+fn clientLabel(doc: json.Doc, meta: int) -> str:
+  info = doc.get(meta, "io.modelcontextprotocol/clientInfo") ?: return ""
+  name = docText(doc, info, "name")
+  version = docText(doc, info, "version")
+  label = if version == "": name else: name + "/" + versionShape(version)
+  cut(redact(label), 64)
+
+// One call record as one JSON line on standard error (section 5.1).
+fn recordLine(
+  record: Record
+  catalog_version: str
+  call_id: str
+  started: int
+  finished: int
+  client: str
+  bytes_in: int
+  bytes_out: int
+) -> str:
+  mut parts: List<str> = [
+    jkv("v", "1")
+    jkv("time", started.text())
+    jkv("call_id", jqRaw(call_id))
+    jkv("surface", jq("mcp"))
+    jkv("op", jq(record.op))
+  ]
+  if record.asked != "": now parts.push(jkv("asked", jq(record.asked)))
+  now parts.push(jkv("catalog_version", jq(catalog_version)))
+  now parts.push(jkv("principal", jq(principalId())))
+  if client != "": now parts.push(jkv("client", jq(client)))
+  now parts.push(jkv("outcome", jq(record.outcome)))
+  if record.error_type != "": now parts.push(jkv("error_type", jq(record.error_type)))
+  if record.problems.length() > 0: now parts.push(jkv("problems", jarr(record.problems)))
+  now parts.push(jkv("shape", jstrs(record.shape)))
+  if record.unknown.length() > 0: now parts.push(jkv("unknown", jstrs(record.unknown)))
+  if record.validate_only: now parts.push(jkv("validate_only", "true"))
+  now parts.push(jkv("cost", record.cost.text()))
+  if record.page != "": now parts.push(jkv("page", record.page))
+  if record.catalog_read != "": now parts.push(jkv("catalog_read", record.catalog_read))
+  now parts.push(jkv("duration_ms", finished.sub(started, saturate).atLeast(0).text()))
+  now parts.push(jkv("bytes_in", sizeBucket(bytes_in).text()))
+  now parts.push(jkv("bytes_out", sizeBucket(bytes_out).text()))
+  jobj(parts)
+
+fn toolResult(server: Server, result: CallResult, call_id: str) -> str:
+  // The spec asks a tool with structured content to send the same JSON as
+  // a text block too, for clients that read only text.
+  (
+    "{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":"
+    + jqRaw(result.structured)
+    + "}],\"structuredContent\":"
+    + result.structured
+    + ","
+    + jkv("isError", jbool(result.is_error))
+    + ","
+    + jkv("_meta", metaJson(server, call_id))
+    + "}"
+  )
+
+fn idText(doc: json.Doc, node: int) -> str | null:
+  kind = doc.kind(node)
+  if kind == "string":
+    value = doc.string(node)
+    if value is str: return jqRaw(value)
+    return null
+  if kind == "number":
+    value = doc.int(node)
+    if value is int: return value.text()
+  null
+
+// What `begin` did with one message: `line` is the response, or "" for
+// none; `call` is an operation call that the app runs, then passes to
+// `finishCall` for its line.
+pub struct Step:
+  line: str
+  call: Call | null
+
+fn reply(line: str) -> Step:
+  Step(line: line, call: null)
+
+// Logs a finished call and gives its response line.
+fn logged[log.stderr, clock](
+  server: Server
+  id: str
+  call_id: str
+  started: int
+  client: str
+  bytes_in: int
+  result: CallResult
+) -> str:
+  line = resultLine(id, toolResult(server, result, call_id))
+  _ <= log.err(
+    recordLine(
+      result.record
+      server.catalog.version
+      call_id
+      started
+      clock.nowMs()
+      client
+      bytes_in
+      line.length()
+    )
+  )
+  line
+
+// One message (MCP stdio, one JSON-RPC message per line). `now_ms` is the
+// time the message arrived; cursors are checked and made against it.
+pub fn begin[log.stderr, random, clock](
+  server: Server
+  text: str
+  bytes_in: int
+  now_ms: int
+) -> Step:
+  if not withinLimits(text):
+    return reply(
+      errorLine(
+        "null",
+        -32600
+        "Invalid Request: a message holds at most 10,000 values, nested at most 32 deep"
+        ""
+      )
+    )
+  parsed = json.parseStrict(text)
+  if parsed is json.JsonError: return reply(errorLine("null", -32700, "Parse error", ""))
+  doc = parsed
+  root = doc.root()
+  if doc.kind(root) == "list":
+    return reply(
+      errorLine(
+        "null",
+        -32600
+        "Invalid Request: a JSON-RPC batch is refused; send one message per line"
+        ""
+      )
+    )
+  if doc.kind(root) != "object":
+    return reply(errorLine("null", -32600, "Invalid Request: a message is a JSON object", ""))
+  id_node = doc.get(root, "id")
+  let id = "null"
+  if id_node is int:
+    found = idText(doc, id_node)
+    if found is null:
+      return reply(
+        errorLine("null", -32600, "Invalid Request: the id must be a string or an integer", "")
+      )
+    now id = found
+  if docText(doc, root, "jsonrpc") != "2.0":
+    return reply(errorLine(id, -32600, "Invalid Request: jsonrpc must be \"2.0\"", ""))
+  method = doc.getString(root, "method")
+  if method is json.JsonError:
+    return reply(errorLine(id, -32600, "Invalid Request: method must be a string", ""))
+  // A notification, such as notifications/cancelled, gets no response.
+  // Every request here finishes before the next line is read, so there is
+  // nothing in flight to cancel.
+  if id_node is null:
+    return reply("")
+  if method == "initialize":
+    // 2026-07-28 removed the handshake, but handshake-era clients open
+    // with it. A server that answers it serves both kinds of client.
+    params0 = doc.get(root, "params")
+    let requested: str | null = null
+    if params0 is int: now requested = docTextOrNull(doc, params0, "protocolVersion")
+    return reply(resultLine(id, initializeResult(server, requested)))
+  if method == "ping": return reply(resultLine(id, "{}"))
+  // A handshake-era request may have no params, and its `_meta`, when it
+  // has one, names no protocol version (it may hold a progressToken).
+  // `params` and `meta` stay the root when absent; `has_params` and
+  // `has_meta` say whether they are real.
+  params_node = doc.get(root, "params")
+  let params = root
+  let meta = root
+  let has_params = false
+  let has_meta = false
+  if params_node is int:
+    if doc.kind(params_node) != "object":
+      return reply(errorLine(id, -32602, "Invalid params: params must be an object", ""))
+    now params = params_node
+    now has_params = true
+    meta_node = doc.get(params_node, "_meta")
+    if meta_node is int:
+      if doc.kind(meta_node) != "object":
+        return reply(errorLine(id, -32602, "Invalid params: _meta must be an object", ""))
+      now meta = meta_node
+      now has_meta = true
+  // A 2026-07-28 request names its version and capabilities in `_meta`.
+  if has_meta and doc.get(meta, "io.modelcontextprotocol/protocolVersion") is int:
+    version = docTextOrNull(doc, meta, "io.modelcontextprotocol/protocolVersion")
+    if version is null:
+      return reply(
+        errorLine(
+          id,
+          -32602
+          "Invalid params: _meta.io.modelcontextprotocol/protocolVersion must be a string"
+          ""
+        )
+      )
+    capabilities = doc.get(meta, "io.modelcontextprotocol/clientCapabilities")
+    if capabilities is null or doc.kind(capabilities) != "object":
+      return reply(
+        errorLine(
+          id,
+          -32602
+          "Invalid params: _meta.io.modelcontextprotocol/clientCapabilities is required"
+          ""
+        )
+      )
+    if version != protocolVersion(): return reply(unsupportedVersion(id, version))
+  if method == "server/discover":
+    discovered = jobj(
+      [
+        jkv("resultType", jq("complete"))
+        jkv("supportedVersions", jstrs([protocolVersion()]))
+        jkv("capabilities", capabilitiesJson())
+        jkv("instructions", jq(server.instructions))
+        jkv("_meta", metaJson(server, ""))
+        cacheJson()
+      ]
+    )
+    return reply(resultLine(id, discovered))
+  if method == "tools/list":
+    // One page holds every tool, so no cursor is valid.
+    if has_params and doc.get(params, "cursor") is int:
+      return reply(
+        errorLine(id, -32602, "Invalid params: no cursor is valid; tools/list has one page", "")
+      )
+    return reply(
+      resultLine(
+        id,
+        (
+          "{\"resultType\":\"complete\","
+          + jkv("tools", toolsJson(server))
+          + ","
+          + jkv("_meta", metaJson(server, ""))
+          + ","
+          + cacheJson()
+          + "}"
+        )
+      )
+    )
+  if method != "tools/call": return reply(errorLine(id, -32601, "Method not found", ""))
+  if not has_params:
+    return reply(errorLine(id, -32602, "Invalid params: tools/call needs params with a name", ""))
+  started = clock.nowMs()
+  call_id <= callId()
+  if call_id is IoError:
+    return reply(errorLine(id, -32603, "Internal error: " + call_id.message, ""))
+  let client = ""
+  if has_meta: now client = clientLabel(doc, meta)
+  name = docText(doc, params, "name")
+  arguments = doc.get(params, "arguments")
+  if name == "catalog":
+    result = catalogTool(server, doc, arguments)
+    return reply(logged(server, id, call_id, started, client, bytes_in, result).await)
+  writes = hasWrites(server.ops)
+  if name == "call_read" or name == "call_sensitive" or (name == "call_write" and writes):
+    resolved = resolveCall(server, name, doc, arguments)
+    done = resolved.result
+    if done is CallResult:
+      return reply(logged(server, id, call_id, started, client, bytes_in, done).await)
+    op = resolved.op
+    if op is Op:
+      return Step(
+        line: ""
+        call: Call(
+          id: id
+          call_id: call_id
+          started: started
+          now_ms: now_ms
+          client: client
+          bytes_in: bytes_in
+          op: op
+          doc: doc
+          args: resolved.args
+          validate_only: resolved.validate_only
+          record: resolved.record
+        )
+      )
+    return reply("")
+  unknown = Record(
+    op: "unknown"
+    asked: ""
+    outcome: "problem"
+    error_type: ""
+    problems: ["{\"code\":\"unknown_tool\"}"]
+    shape: []
+    unknown: []
+    validate_only: false
+    cost: 1
+    page: ""
+    catalog_read: ""
+  )
+  let message = "Unknown tool: the tools are catalog, call_read and call_sensitive"
+  if writes:
+    now message = "Unknown tool: the tools are catalog, call_read, call_sensitive and call_write"
+  line = errorLine(id, -32602, message, "")
+  _ <= log.err(
+    recordLine(
+      unknown
+      server.catalog.version
+      call_id
+      started
+      clock.nowMs()
+      client
+      bytes_in
+      line.length()
+    )
+  )
+  reply(line)
+
+// Logs an operation call that `begin` handed to the app, and gives its
+// response line.
+pub fn finishCall[log.stderr, clock](server: Server, call: Call, result: CallResult) -> str:
+  await logged(server, call.id, call.call_id, call.started, call.client, call.bytes_in, result)
+
+// One line of standard input: its text, its size in bytes, or a refusal
+// line to send instead (a line over 1 MiB, or one not UTF-8).
+pub struct Frame:
+  text: str
+  bytes: int
+  refusal: str
+
+fn lineLimit() -> int:
+  1048576
+
+// Splits standard input into lines. A line over 1 MiB is refused whole, as
+// the standard's decode limit; an empty line is skipped. At the end of
+// input, feed "\n" to finish the last line.
+pub struct LineReader:
+  pending: Bytes
+  skipping: bool
+
+  fn feed(mut self, data: Bytes) -> List<Frame>:
+    limit = lineLimit()
+    over = errorLine("null", -32600, "Invalid Request: a message over 1 MiB is refused", "")
+    mut frames: List<Frame> = []
+    mut pending = self.pending
+    let skipping = self.skipping
+    let start = 0
+    let i = 0
+    while i < data.length():
+      if data[i] != uint8(10):
+        now i = i.add(1, saturate)
+        continue
+      piece = data.slice(start, i) ?: Bytes.withCapacity(0)
+      now start = i.add(1, saturate)
+      now i = i.add(1, saturate)
+      if skipping:
+        now skipping = false
+        now frames.push(Frame(text: "", bytes: 0, refusal: over))
+        continue
+      // The cap is exact: the bytes before the newline, this chunk's and
+      // the earlier chunks', may total 1 MiB and no more.
+      if pending.length().add(piece.length(), saturate) > limit:
+        now pending.clear()
+        now frames.push(Frame(text: "", bytes: 0, refusal: over))
+        continue
+      now pending.append(piece)
+      line = pending
+      now pending.clear()
+      text = line.text()
+      if text is Utf8Error:
+        now frames.push(
+          Frame(
+            text: ""
+            bytes: 0
+            refusal: errorLine("null", -32700, "Parse error: a message must be UTF-8", "")
+          )
+        )
+        continue
+      message = text.trimEnd()
+      if message == "": continue
+      now frames.push(Frame(text: message, bytes: line.length(), refusal: ""))
+    if not skipping:
+      rest = data.slice(start, data.length()) ?: Bytes.withCapacity(0)
+      now pending.append(rest)
+      if pending.length() > limit:
+        now pending.clear()
+        now skipping = true
+    now self.pending = pending
+    now self.skipping = skipping
+    frames
+
+pub fn lineReader() -> LineReader:
+  LineReader(pending: Bytes.withCapacity(4096), skipping: false)

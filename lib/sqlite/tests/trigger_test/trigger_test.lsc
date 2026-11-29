@@ -1,0 +1,636 @@
+// trigger_test: triggers fire.
+//
+// 1. cases: SQL scripts (tests/testdata/trigger.sql, and an application's
+//    fixture in trigger-porter146.sql) run on a fresh in-memory
+//    database, each statement's rows and errors against what the real
+//    sqlite3 shell gave for the same statements, recorded by
+//    harness/trigrec into recorded.lsc and recorded_porter.lsc. CI needs
+//    no sqlite3 for these.
+// 2. api: the open option `triggers` (off refuses as the engine did before
+//    triggers fired), statements prepared before a trigger was made or
+//    dropped, and what the engine still refuses.
+// 3. files: a database whose triggers real sqlite3 made fires when the
+//    engine writes to it, sqlite3 reads the engine's file back with
+//    `PRAGMA integrity_check` ok and the same revisions, and a trigger the
+//    engine made fires in sqlite3's writes. These run /usr/bin/sqlite3, as
+//    xproc_test does, and fail with "sqlite3: missing" where it is not there.
+import sqlite/api
+import sqlite/value
+import sqlite/value.{Value, SqlNull, SqlInt, SqlReal, SqlText, SqlBlob}
+import check
+import disk
+
+struct Case:
+  name: str
+  sql: List<str>
+  want: List<str>
+
+fn show(v: Value) -> str:
+  if v is SqlInt: return f'${v.v}'
+  if v is SqlReal: return value.realText(v.v)
+  if v is SqlText:
+    t = v.v.text()
+    if t is str: return t
+    return "?"
+  if v is SqlBlob: return "BLOB"
+  "NULL"
+
+fn rowText(r: api.Row) -> str:
+  mut parts: List<str> = []
+  let i = 0
+  while i < r.length():
+    now parts.push(show(r.value(i) ?: SqlNull()))
+    now i = i.add(1, saturate)
+  parts.join("|")
+
+// What the engine gives for each statement of `sql` on a database: a line
+// for each row, and "error: " and the message for a statement that fails.
+fn outputOf(mut db: api.Database, sql: List<str>) -> List<str>:
+  mut out: List<str> = []
+  for s in sql:
+    r = now db.query(s, [])
+    if r is api.SqlError:
+      now out.push("error: " + api.errorMessage(r))
+    else:
+      for row in r.rows:
+        now out.push(rowText(row))
+  out
+
+// A database with triggers on, as a caller that made it itself opts in.
+fn memoryOn() -> api.Database | api.SqlError:
+  d = api.memory()
+  if d is api.SqlError: return d
+  mut db = d
+  now db.setTriggers(true)
+  db
+
+fn runCases[log](suite: str, cases: List<Case>) -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  for c in cases:
+    d = memoryOn()
+    if d is api.SqlError:
+      now counts = check.tally(counts, check.same(suite, c.name, api.errorMessage(d), "").await)
+      continue
+    mut db = d
+    got = outputOf(mut db, c.sql)
+    now db.close()
+    now counts = check.tally(
+      counts
+      check.same(suite, c.name, got.join("\n"), c.want.join("\n")).await
+    )
+  counts
+
+fn plus(a: check.Counts, b: check.Counts) -> check.Counts:
+  check.Counts(passed: a.passed.add(b.passed, saturate), failed: a.failed.add(b.failed, saturate))
+
+pub fn run[log, fs, proc, random]() -> check.Counts:
+  let counts <= runCases("trigger", triggerCases())
+  now counts = plus(counts, runCases("trigger porter146", porterCases()).await)
+  now counts = plus(counts, porterV2().await)
+  now counts = plus(counts, apiCases().await)
+  now counts = plus(counts, fileCases().await)
+  counts
+
+// The corrected fixture porter146_revision_v2, whole and unchanged
+// (testdata/trigger-porter146-v2.sql, sha256 db668ea9...): run as one script
+// with triggers on, where a failed assertion is a CHECK error that stops it,
+// then its closing SELECT; the rows are what sqlite3 gave the same file
+// (recorded_porter_v2.lsc, from harness/trigrec's script mode).
+fn porterV2[log, fs]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  text <= fs.readTextStrict("lib/sqlite/tests/testdata/trigger-porter146-v2.sql")
+  if text is IoError:
+    return check.tally(
+      counts
+      check.same("trigger porter146 v2", "fixture", text.message, "").await
+    )
+  let last = ""
+  for line in text.split("\n"):
+    if line.startsWith("SELECT"): now last = line
+  d = memoryOn()
+  if d is api.SqlError:
+    return check.tally(
+      counts
+      check.same("trigger porter146 v2", "open", api.errorMessage(d), "").await
+    )
+  mut db = d
+  e = now db.exec(text)
+  now counts = check.tally(
+    counts
+    check.same(
+      "trigger porter146 v2"
+      "the script runs whole",
+      (if e is api.SqlError: api.errorMessage(e) else: "")
+      ""
+    ).await
+  )
+  got = outputOf(mut db, [last])
+  now db.close()
+  now counts = check.tally(
+    counts
+    check.same(
+      "trigger porter146 v2"
+      "assertions"
+      got.join("\n")
+      porterV2Want().join("\n")
+    ).await
+  )
+  let all_ok = true
+  for l in got:
+    if not l.endsWith("|1"): now all_ok = false
+  now counts = check.tally(
+    counts
+    check.same(
+      "trigger porter146 v2"
+      "every assertion ok"
+      f'${all_ok} ${got.length()}'
+      "true 30"
+    ).await
+  )
+  counts
+
+// ---- the api ----
+
+fn apiCases[log]() -> check.Counts:
+  plus(plus(plus(apiOff().await, apiUpsertOff().await), apiPrepared().await), apiRefusals().await)
+
+// A new Database has triggers off, so a default open refuses a write a
+// trigger would fire on (one it would not fire on, and reads, are not
+// affected), and an opt-in fires them; off again refuses again.
+fn apiOff[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  d = api.memory()
+  if d is api.SqlError: return await tally(counts, "open", api.errorMessage(d), "")
+  mut db = d
+  setup = outputOf(
+    mut db,
+    [
+      "CREATE TABLE t(a)"
+      "CREATE TABLE log(k)"
+      "CREATE TRIGGER ti AFTER INSERT ON t BEGIN INSERT INTO log VALUES(NEW.a); END"
+      "CREATE TRIGGER tu AFTER UPDATE OF a ON t BEGIN INSERT INTO log VALUES('u'); END"
+    ]
+  )
+  now counts <= tally(counts, "setup", setup.join("|"), "")
+  fresh = outputOf(
+    mut db,
+    [
+      "INSERT INTO t VALUES(1)"
+      "UPDATE t SET a = 5"
+      "DELETE FROM t"
+      "SELECT count(*) FROM t"
+      "INSERT INTO log VALUES('direct')"
+      "SELECT k FROM log ORDER BY rowid"
+    ]
+  )
+  now counts <= tally(
+    counts
+    "a new database has triggers off"
+    fresh.join("|")
+    "error: triggers are not supported yet: ti|error: triggers are not supported yet: tu|0|direct"
+  )
+  // The same SQL text again, once on: a statement kept while off is not reused.
+  now db.setTriggers(true)
+  on = outputOf(
+    mut db,
+    [
+      "INSERT INTO t VALUES(1)"
+      "UPDATE t SET a = 5"
+      "SELECT a FROM t"
+      "SELECT k FROM log ORDER BY rowid"
+    ]
+  )
+  now counts <= tally(counts, "triggers on", on.join("|"), "5|direct|1|u")
+  now db.setTriggers(false)
+  again = outputOf(
+    mut db,
+    [
+      "INSERT INTO t VALUES(3)"
+      "UPDATE t SET a = 6 WHERE a = 5"
+      "DELETE FROM t"
+      "SELECT count(*) FROM t"
+    ]
+  )
+  now counts <= tally(
+    counts
+    "triggers off again"
+    again.join("|")
+    "error: triggers are not supported yet: ti|error: triggers are not supported yet: tu|0"
+  )
+  now db.close()
+  counts
+
+// A table whose only trigger is an UPDATE trigger: an upsert whose DO UPDATE
+// would fire it is refused with triggers off, and fires with them on.
+fn apiUpsertOff[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  d = api.memory()
+  if d is api.SqlError: return await tally(counts, "open", api.errorMessage(d), "")
+  mut db = d
+  setup = outputOf(
+    mut db,
+    [
+      "CREATE TABLE t(k INTEGER PRIMARY KEY, n)"
+      "CREATE TABLE log(k)"
+      "INSERT INTO t VALUES(1, 10)"
+      "CREATE TRIGGER au AFTER UPDATE ON t BEGIN INSERT INTO log VALUES('au'); END"
+    ]
+  )
+  now counts <= tally(counts, "upsert setup", setup.join("|"), "")
+  off = outputOf(
+    mut db,
+    [
+      "INSERT INTO t VALUES(1, 11) ON CONFLICT(k) DO UPDATE SET n = excluded.n"
+      "INSERT INTO t VALUES(2, 20) ON CONFLICT(k) DO UPDATE SET n = excluded.n"
+      "INSERT INTO t VALUES(1, 12) ON CONFLICT(k) DO NOTHING"
+      "SELECT k, n FROM t ORDER BY k"
+      "SELECT count(*) FROM log"
+    ]
+  )
+  now counts <= tally(
+    counts
+    "upsert with triggers off"
+    off.join("|")
+    "error: triggers are not supported yet: au|error: triggers are not supported yet: au|1|10|0"
+  )
+  now db.setTriggers(true)
+  on = outputOf(
+    mut db,
+    [
+      "INSERT INTO t VALUES(1, 11) ON CONFLICT(k) DO UPDATE SET n = excluded.n"
+      "SELECT k, n FROM t ORDER BY k"
+      "SELECT count(*) FROM log"
+    ]
+  )
+  now counts <= tally(counts, "upsert with triggers on", on.join("|"), "1|11|1")
+  now db.close()
+  counts
+
+// A statement prepared before CREATE TRIGGER fires it once made, and stops
+// when it is dropped.
+fn apiPrepared[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  d = memoryOn()
+  if d is api.SqlError: return await tally(counts, "open", api.errorMessage(d), "")
+  mut d2 = d
+  base = outputOf(mut d2, ["CREATE TABLE t(a)", "CREATE TABLE log(k)", "INSERT INTO t VALUES(1)"])
+  now counts <= tally(counts, "prepared setup", base.join("|"), "")
+  p = now d2.prepare("UPDATE t SET a = a + 1", 0)
+  if p is api.SqlError or p == null:
+    now counts <= tally(counts, "prepared", "not prepared", "prepared")
+    now d2.close()
+    return counts
+  st = p
+  r1 = now d2.run(st, [])
+  now counts <= tally(counts, "prepared before the trigger", rowsOrError(r1), "")
+  made = outputOf(
+    mut d2,
+    [
+      "CREATE TRIGGER tu AFTER UPDATE ON t BEGIN INSERT INTO log VALUES('fired ' || NEW.a); END"
+      "SELECT count(*) FROM log"
+    ]
+  )
+  now counts <= tally(counts, "trigger made", made.join("|"), "0")
+  r2 = now d2.run(st, [])
+  now counts <= tally(counts, "prepared after the trigger", rowsOrError(r2), "")
+  seen = outputOf(mut d2, ["SELECT * FROM log", "DROP TRIGGER tu"])
+  now counts <= tally(counts, "the prepared statement fired it", seen.join("|"), "fired 3")
+  r3 = now d2.run(st, [])
+  now counts <= tally(counts, "prepared after the drop", rowsOrError(r3), "")
+  after_drop = outputOf(mut d2, ["SELECT count(*), max(k) FROM log", "SELECT a FROM t"])
+  now counts <= tally(counts, "dropped", after_drop.join("|"), "1|fired 3|4")
+  // A statement prepared with triggers on is compiled again when they are
+  // turned off, and again when they are turned on.
+  mut d5 = d2
+  now d5.setTriggers(true)
+  made5 = outputOf(
+    mut d5,
+    [
+      "CREATE TRIGGER tu2 AFTER UPDATE ON t BEGIN INSERT INTO log VALUES('tu2'); END"
+      "DELETE FROM log"
+    ]
+  )
+  now counts <= tally(counts, "tu2 made", made5.join("|"), "")
+  p5 = now d5.prepare("UPDATE t SET a = a + 1", 0)
+  if p5 is api.SqlError or p5 == null:
+    now counts <= tally(counts, "prepared with triggers on", "not prepared", "prepared")
+    return counts
+  st5 = p5
+  now d5.setTriggers(false)
+  r5 = now d5.run(st5, [])
+  now counts <= tally(
+    counts
+    "prepared, then triggers off"
+    rowsOrError(r5)
+    "error: triggers are not supported yet: tu2"
+  )
+  now d5.setTriggers(true)
+  r6 = now d5.run(st5, [])
+  now counts <= tally(counts, "prepared, triggers on again", rowsOrError(r6), "")
+  seen5 = outputOf(mut d5, ["SELECT * FROM log"])
+  now counts <= tally(counts, "it fired again", seen5.join("|"), "tu2")
+  now d5.close()
+  counts
+
+// What the engine still refuses.
+fn apiRefusals[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  d = memoryOn()
+  if d is api.SqlError: return await tally(counts, "open", api.errorMessage(d), "")
+  mut d3 = d
+  refused = outputOf(
+    mut d3,
+    [
+      "CREATE TABLE t(a)"
+      "CREATE VIEW v AS SELECT a FROM t"
+      "CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES(NEW.a); END"
+      "INSERT INTO v VALUES(1)"
+      "UPDATE v SET a = 2"
+      "DELETE FROM v"
+      "CREATE TEMP TRIGGER tt AFTER INSERT ON t BEGIN SELECT 1; END"
+      "SELECT count(*) FROM t"
+    ]
+  )
+  now counts <= tally(
+    counts
+    "refusals"
+    refused.join("|")
+    "error: INSTEAD OF triggers are not supported yet: vi|error: cannot modify v because it is a view|error: cannot modify v because it is a view|error: TEMP triggers are not supported yet|0"
+  )
+  now d3.close()
+  // RAISE's message may be an expression (3.54's grammar: RAISE LP raisetype
+  // COMMA expr RP); the host's sqlite3, 3.45, takes a string literal only,
+  // so this is not recorded.
+  d4 = memoryOn()
+  if d4 is api.SqlError: return await tally(counts, "open", api.errorMessage(d4), "")
+  mut db4 = d4
+  raised = outputOf(
+    mut db4,
+    [
+      "CREATE TABLE t(a)"
+      "CREATE TRIGGER ti BEFORE INSERT ON t BEGIN SELECT RAISE(ABORT, 'bad ' || NEW.a || '!'); END"
+      "INSERT INTO t VALUES(7)"
+      "SELECT count(*) FROM t"
+    ]
+  )
+  now db4.close()
+  now counts <= tally(counts, "RAISE with an expression", raised.join("|"), "error: bad 7!|0")
+  // Bodies are coded in line where they fire, so a fan-out that SQLite's
+  // sub-programs run, a trigger on each of n tables that inserts twice into
+  // the next, is refused past 4000 bodies in a statement, and works below.
+  now counts = plus(counts, fanOut(9, "512").await)
+  now counts = plus(
+    counts
+    fanOut(
+      13
+      "error: too many trigger bodies in one statement (more than 4000 coded in line)"
+    ).await
+  )
+  counts
+
+// Tables f0 to f<n>, a trigger on each but the last that inserts twice into
+// the next, and one row into f0: `want` is the statement's error, or what
+// f<n> then holds.
+fn fanOut[log](n: int in 0..20, want: str) -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  d = memoryOn()
+  if d is api.SqlError: return await tally(counts, "open", api.errorMessage(d), "")
+  mut db = d
+  mut sql: List<str> = []
+  let i = 0
+  while i <= n:
+    now sql.push(f'CREATE TABLE f${i}(x)')
+    now i = i.add(1, saturate)
+  now i = 0
+  while i < n:
+    next = i.add(1, saturate)
+    now sql.push(
+      f'CREATE TRIGGER g${i} AFTER INSERT ON f${i} BEGIN INSERT INTO f${next} VALUES(NEW.x); INSERT INTO f${next} VALUES(NEW.x); END'
+    )
+    now i = next
+  now sql.push("INSERT INTO f0 VALUES(1)")
+  now sql.push(f'SELECT count(*) FROM f${n}')
+  got = outputOf(mut db, sql)
+  now db.close()
+  last = got.get(got.length().sub(1, saturate)) ?: ""
+  if want.startsWith("error:"):
+    now counts <= tally(counts, f'fan-out ${n}', got.get(0) ?: "", want)
+  else:
+    now counts <= tally(counts, f'fan-out ${n}', last, want)
+  counts
+
+fn rowsOrError(r: api.Rows | api.SqlError) -> str:
+  if r is api.SqlError: return "error: " + api.errorMessage(r)
+  ""
+
+fn tally[log](counts: check.Counts, name: str, got: str, want: str) -> check.Counts:
+  check.tally(counts, check.same("trigger api", name, got, want).await)
+
+// ---- files ----
+
+fn sqlite3Path() -> str:
+  "/usr/bin/sqlite3"
+
+// sqlite3 run on `path` with `script` on stdin: its output, both streams.
+fn shell[proc](path: str, script: str) -> str:
+  o <= proc.output(sqlite3Path(), args: ["-batch", path], input: script.bytes(), timeout_ms: 30000)
+  if o is IoError: return "sqlite3: " + o.message
+  (o.stdout.textLossy() + o.stderr.textLossy()).trim()
+
+fn revisionSql() -> str:
+  "CREATE TABLE job(id TEXT PRIMARY KEY, state TEXT NOT NULL); CREATE TABLE job_rev(job_id TEXT PRIMARY KEY, rev INTEGER NOT NULL); CREATE TRIGGER job_rev_i AFTER INSERT ON job BEGIN INSERT INTO job_rev(job_id, rev) VALUES (NEW.id, 1) ON CONFLICT(job_id) DO UPDATE SET rev = rev + 1; END; CREATE TRIGGER job_rev_u AFTER UPDATE ON job BEGIN INSERT INTO job_rev(job_id, rev) VALUES (NEW.id, 1) ON CONFLICT(job_id) DO UPDATE SET rev = rev + 1; END; CREATE TRIGGER job_rev_d AFTER DELETE ON job BEGIN INSERT INTO job_rev(job_id, rev) VALUES (OLD.id, 1) ON CONFLICT(job_id) DO UPDATE SET rev = rev + 1; END; CREATE TRIGGER job_guard BEFORE UPDATE ON job WHEN NEW.state = 'bad' BEGIN SELECT RAISE(ABORT, 'bad state'); END;"
+
+fn readBack() -> str:
+  "PRAGMA integrity_check; SELECT 'rev', job_id, rev FROM job_rev ORDER BY job_id; SELECT 'job', id, state FROM job ORDER BY id; SELECT 'master', name FROM sqlite_master WHERE type = 'trigger' ORDER BY name;"
+
+fn fileCases[log, fs, proc, random]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  have <= fs.info(sqlite3Path())
+  if have is IoError:
+    return check.tally(
+      counts
+      check.same("trigger files", "sqlite3", "missing", sqlite3Path()).await
+    )
+  made <= fs.makeTempDir("lsc-sqlite-triggers")
+  if made is IoError:
+    return check.tally(counts, check.same("trigger files", "temp dir", made.message, "").await)
+  dir = made
+  // Triggers made by sqlite3 fire when the engine writes.
+  from_sqlite = dir + "/from-sqlite.db"
+  seeded <= shell[proc](from_sqlite, revisionSql() + " INSERT INTO job VALUES('a', 'x');")
+  now counts = check.tally(
+    counts
+    check.same("trigger files", "sqlite3 made the file", seeded, "").await
+  )
+  // A default open refuses the first write to a table with a trigger sqlite3
+  // planted: nothing runs and nothing changes.
+  plain <= disk.openDatabase(from_sqlite, disk.options())
+  if plain is api.SqlError:
+    now counts = check.tally(
+      counts
+      check.same("trigger files", "default open", api.errorMessage(plain), "").await
+    )
+  else:
+    mut pdb = plain
+    refused0 = outputOf(
+      mut pdb,
+      [
+        "INSERT INTO job VALUES('b', 'x')"
+        "UPDATE job SET state = 'y' WHERE id = 'a'"
+        "SELECT count(*) FROM job"
+        "SELECT rev FROM job_rev WHERE job_id = 'a'"
+      ]
+    )
+    now pdb.close()
+    now counts = check.tally(
+      counts
+      check.same(
+        "trigger files"
+        "a default open refuses the planted triggers"
+        refused0.join("|")
+        "error: triggers are not supported yet: job_rev_i|error: triggers are not supported yet: job_rev_u|1|1"
+      ).await
+    )
+  mut on = disk.options()
+  now on.triggers = true
+  opened <= disk.openDatabase(from_sqlite, on)
+  if opened is api.SqlError:
+    now counts = check.tally(
+      counts
+      check.same("trigger files", "engine opens", api.errorMessage(opened), "").await
+    )
+  else:
+    mut db = opened
+    got = outputOf(
+      mut db,
+      [
+        "INSERT INTO job VALUES('b', 'x')"
+        "UPDATE job SET state = 'y' WHERE id = 'a'"
+        "UPDATE job SET state = 'bad' WHERE id = 'b'"
+        "BEGIN"
+        "UPDATE job SET state = 'z'"
+        "ROLLBACK"
+        "DELETE FROM job WHERE id = 'b'"
+        "INSERT OR REPLACE INTO job VALUES('a', 'w')"
+        "SELECT changes()"
+      ]
+    )
+    now db.close()
+    now counts = check.tally(
+      counts
+      check.same(
+        "trigger files"
+        "engine writes sqlite3's triggers"
+        got.join("|")
+        "error: bad state|1"
+      ).await
+    )
+    back <= shell[proc](from_sqlite, readBack())
+    now counts = check.tally(
+      counts
+      check.same(
+        "trigger files"
+        "sqlite3 reads the engine's file"
+        back
+        "ok\nrev|a|3\nrev|b|2\njob|a|w\nmaster|job_guard\nmaster|job_rev_d\nmaster|job_rev_i\nmaster|job_rev_u"
+      ).await
+    )
+  // With triggers off, the same file's writes are refused and nothing changes.
+  mut off = disk.options()
+  now off.triggers = false
+  closed <= disk.openDatabase(from_sqlite, off)
+  if closed is api.SqlError:
+    now counts = check.tally(
+      counts
+      check.same("trigger files", "engine opens, triggers off", api.errorMessage(closed), "").await
+    )
+  else:
+    mut cdb = closed
+    refused = outputOf(
+      mut cdb,
+      [
+        "INSERT INTO job VALUES('c', 'x')"
+        "SELECT count(*) FROM job"
+        "SELECT rev FROM job_rev WHERE job_id = 'a'"
+      ]
+    )
+    now cdb.close()
+    now counts = check.tally(
+      counts
+      check.same(
+        "trigger files"
+        "triggers off over the file"
+        refused.join("|")
+        "error: triggers are not supported yet: job_rev_i|1|3"
+      ).await
+    )
+  // Triggers made by the engine fire in sqlite3's writes.
+  from_engine = dir + "/from-engine.db"
+  made2 <= disk.openDatabase(from_engine, on)
+  if made2 is api.SqlError:
+    now counts = check.tally(
+      counts
+      check.same("trigger files", "engine creates", api.errorMessage(made2), "").await
+    )
+  else:
+    mut edb = made2
+    e = now edb.exec(revisionSql() + " INSERT INTO job VALUES('a', 'x');")
+    now edb.close()
+    now counts = check.tally(
+      counts
+      check.same(
+        "trigger files"
+        "engine made the triggers",
+        (if e is api.SqlError: api.errorMessage(e) else: "")
+        ""
+      ).await
+    )
+    wrote <= shell[
+      proc
+    ](
+      from_engine
+      "INSERT INTO job VALUES('b', 'x');\nUPDATE job SET state = 'y' WHERE id = 'a';\nUPDATE job SET state = 'bad' WHERE id = 'b';\nDELETE FROM job WHERE id = 'b';"
+    )
+    now counts = check.tally(
+      counts
+      check.same(
+        "trigger files"
+        "sqlite3 writes the engine's triggers"
+        wrote
+        "Runtime error near line 3: bad state (19)"
+      ).await
+    )
+    reread <= disk.openDatabase(from_engine, on)
+    if reread is api.SqlError:
+      now counts = check.tally(
+        counts
+        check.same("trigger files", "engine reopens", api.errorMessage(reread), "").await
+      )
+    else:
+      mut rdb = reread
+      got2 = outputOf(
+        mut rdb,
+        ["SELECT job_id, rev FROM job_rev ORDER BY job_id", "PRAGMA integrity_check"]
+      )
+      now rdb.close()
+      now counts = check.tally(
+        counts
+        check.same(
+          "trigger files"
+          "engine reads sqlite3's writes"
+          got2.join("|")
+          "a|2|b|2|ok"
+        ).await
+      )
+    back2 <= shell[proc](from_engine, "PRAGMA integrity_check;")
+    now counts = check.tally(
+      counts
+      check.same("trigger files", "integrity_check", back2, "ok").await
+    )
+  gone <= fs.removeTree(dir)
+  if gone is TreeError:
+    now counts = check.tally(
+      counts
+      check.same("trigger files", "temp dir removed", gone.message, "").await
+    )
+  counts

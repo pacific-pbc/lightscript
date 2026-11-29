@@ -1,0 +1,449 @@
+// Owner tokens, on the node target: which bindings change a list in a struct
+// field in place.
+//
+// A binding this analysis picks holds an owner token, `$own_<name>`, and
+// the copy a changing method on one of its list fields makes is stamped
+// with it (`$listOwn`, carried/jsgen-runtime.js), so the next method on that
+// field finds its own stamp and changes the list in place (js_gen.lsc,
+// `placeMethod`). `ownerRoots` takes owners.rs's steps, rule for rule, so
+// lsc2 writes lsc's bytes (as tests/compiler_lsc2_n13.rs compared until it
+// went in e7ed7827cb).
+
+// A `Pass` use (`Use::Pass`): the root, or a field of it, as the `mut`
+// parameter `index` of the function `callee`.
+struct JsPass:
+  callee: str
+  index: int
+
+// A parameter of an analyzed function: its name, and whether it is `mut`.
+struct JsParam:
+  name: str
+  mutable: bool
+
+// What one use of a root lets happen (`Use`): `kind` is "ok", "bad",
+// "push" (a built-in changing method on a list field of the root) or
+// "pass", whose parameter `pass` names.
+struct JsUse:
+  kind: str
+  pass: JsPass
+
+// One root's uses in one function, folded: whether one is "bad", whether
+// one is "push", and each "pass". `ownerRoots`'s two fixed points read
+// only these of a root's list of uses.
+struct JsRootUses:
+  bad: bool
+  push: bool
+  passes: List<JsPass>
+
+// The bindings that hold an owner token (`Owners`): each function's roots
+// that hold one, sorted as owners.rs's `BTreeSet` sorts them, by the
+// function's name; and each function's `mut` parameters that take the
+// caller's token from the box, as `<name>|<index>`.
+struct JsOwners:
+  roots: Map<str, List<str>>
+  takes: Map<str, bool>
+
+  // Whether the function `name` takes the caller's token for its `mut`
+  // parameter `index` (`Owners::takes`).
+  fn takesAt(self, name: str, index: int) -> bool:
+    self.takes.has(jsPassKey(name, index))
+
+fn noOwners() -> JsOwners:
+  JsOwners(roots: Map<str, List<str>>(), takes: Map<str, bool>())
+
+// The owner token of the binding `name`.
+fn jsOwnVar(name: str) -> str:
+  "$own_" + name
+
+fn jsPassKey(callee: str, index: int) -> str:
+  f'${callee}|${index}'
+
+fn jsUseOf(kind: str) -> JsUse:
+  JsUse(kind: kind, pass: JsPass(callee: "", index: 0))
+
+fn jsUsePass(callee: str, index: int) -> JsUse:
+  JsUse(kind: "pass", pass: JsPass(callee: callee, index: index))
+
+// The list methods that only read their receiver (`reads`): none keeps it,
+// and none returns it.
+fn jsOwnReads(kind: str) -> bool:
+  (
+    kind == "Length"
+    or kind == "Get"
+    or kind == "ListContains"
+    or kind == "ListFirst"
+    or kind == "ListLast"
+    or kind == "ListIsEmpty"
+    or kind == "ListIndexOf"
+    or kind == "ListJoin"
+  )
+
+// Whether a value of type `ty` is of `kind` (`is`): "free", it holds no
+// list that a field path reaches (a `Map` or `Set` is free: its contents
+// are reached by no field path); "plain", it holds no closure, interface,
+// handle, sequence or type parameter; "scalar", it is made only of
+// scalars, strings and bytes, in structs, unions and tuples. `seen` holds
+// the structs being walked: a struct that holds itself is taken as of the
+// kind there.
+fn jsOwnIs(kind: str, mut env: Env, ty: int, mut seen: List<int>) -> bool:
+  k = env.kind(ty)
+  if (
+    k == "int"
+    or k == "float"
+    or k == "bool"
+    or k == "null"
+    or k == "End"
+    or k == "unit"
+    or k == "never"
+    or k == "String"
+    or k == "Bytes"
+  ):
+    return true
+  if kind == "free" and (k == "Hasher" or k == "Map" or k == "Set"): return true
+  if kind == "plain" and (k == "List" or k == "Set"):
+    item = env.part(ty, 0).ty
+    return jsOwnIs(kind, mut env, item, mut seen)
+  if kind == "plain" and k == "Map":
+    key = env.part(ty, 0).ty
+    value = env.part(ty, 1).ty
+    key_is = jsOwnIs(kind, mut env, key, mut seen)
+    if not key_is: return false
+    return jsOwnIs(kind, mut env, value, mut seen)
+  if k == "tuple" or k == "union":
+    for m in env.parts(ty):
+      part_is = jsOwnIs(kind, mut env, m.ty, mut seen)
+      if not part_is: return false
+    return true
+  if k == "adt":
+    if seen.contains(ty): return true
+    now seen.push(ty)
+    let ok = true
+    for f in now env.fields(ty):
+      field_is = jsOwnIs(kind, mut env, f.declared.ty, mut seen)
+      if not field_is:
+        now ok = false
+        break
+    now seen.pop()
+    return ok
+  false
+
+// What the analysis reads of the program: its functions (`analyzed`), by
+// name; and the answers of each `free` test and `pure` test so far.
+struct JsOwnScan:
+  program: Program
+  typed: Typed
+  functions: Map<str, int>
+  frees: Map<int, bool>
+  pures: Map<str, bool>
+
+  fn nodeAt(self, id: int) -> Node:
+    self.program.nodes.get(id) ?: noNode()
+
+  fn isList(self, env: Env, id: int) -> bool:
+    ty = self.typed.types.get(id) ?: return false
+    env.kind(ty) == "List"
+
+  // Whether a value of `ty` holds no list a field path reaches (`free`).
+  fn free(mut self, mut env: Env, ty: int) -> bool:
+    if known := self.frees.get(ty): return known
+    mut seen: List<int> = []
+    found = jsOwnIs("free", mut env, ty, mut seen)
+    mut frees = self.frees
+    now self.frees = Map<int, bool>()
+    now frees[ty] = found
+    now self.frees = frees
+    found
+
+  // Whether a call of `name` can keep none of its arguments (`pure`): a
+  // program function with no capability, type parameter or `mut`
+  // parameter, whose parameters are plain data and whose result is
+  // scalar.
+  fn pure(mut self, mut env: Env, name: str) -> bool:
+    if known := self.pures.get(name): return known
+    found = self.pureUncached(mut env, name)
+    mut pures = self.pures
+    now self.pures = Map<str, bool>()
+    now pures[name] = found
+    now self.pures = pures
+    found
+
+  fn pureUncached(self, mut env: Env, name: str) -> bool:
+    fid = self.functions.get(name) ?: return false
+    sig = self.typed.sigs.get(name) ?: return false
+    if (self.program.more.get(fid) ?: []).length() > 0: return false
+    if sig.capabilities.length() > 0 or sig.type_params.length() > 0: return false
+    if sig.bounds.length() > 0 or sig.gpu or name == "main": return false
+    if sig.mutables.contains(true): return false
+    for p in sig.params:
+      mut seen: List<int> = []
+      plain = jsOwnIs("plain", mut env, p.ty, mut seen)
+      if not plain: return false
+    mut seen: List<int> = []
+    jsOwnIs("scalar", mut env, sig.ret.ty, mut seen)
+
+  fn given(self, id: int, from: int) -> List<int>:
+    jsGiven(self.program, self.typed, id, from)
+
+// The operands a call `id` passes, a method-syntax receiver first, from
+// operand `from` on: its kids, with those from a rest parameter on
+// gathered into the one list `modules::link` makes of them
+// (`Typed.rest_lists`), as lsc's call holds them.
+fn jsGiven(program: Program, typed: Typed, id: int, from: int) -> List<int>:
+  kids = (program.nodes.get(id) ?: noNode()).kids
+  let mut out = kids
+  if list := typed.rest_lists.get(id):
+    fixed = kids.length().sub((program.nodes.get(list) ?: noNode()).kids.length(), saturate)
+    now out = kids.slice(0, fixed) ?: []
+    now out.push(list)
+  out.slice(from, out.length()) ?: []
+
+// The name at the bottom of node `id`'s chain of field reads, as `p` in
+// `p.a.b`, or "" when `id` is no such chain (`chain_root`).
+fn jsChainRoot(program: Program, id: int) -> str:
+  n = program.nodes.get(id) ?: return ""
+  if n.kind == "name": return n.text
+  if n.kind == "field": return jsChainRoot(program, n.kids.get(0) ?: -1)
+  ""
+
+// Marks each of a pure call's `operands` (its receiver included) a safe
+// use, unless an operand of the call can write its root
+// (`pure_arguments`): an operand is read before the later ones run, and a
+// struct is kept by reference (`snapshot`), so a later `mut p` argument
+// that pushed in place would show in it. The no-write rule is
+// `callWith`'s, `jsWrittenRoots`.
+fn jsPureArguments(program: Program, operands: List<int>, mut role: Map<int, JsUse>):
+  mut written = Map<str, bool>()
+  for a in operands:
+    jsWrittenRoots(program, a, false, mut written)
+  for a in operands:
+    root = jsChainRoot(program, a)
+    if root == "" or not written.has(root): now role[a] = jsUseOf("ok")
+
+// Marks every node under `id`, `id` included, as running later.
+fn jsMarkLater(program: Program, id: int, mut later: Map<int, bool>):
+  if id < 0: return
+  for n in jsSubtree(program, id):
+    now later[n] = true
+
+// Each use of each name in the function whose body is node `body`, folded
+// by name (`uses`).
+fn jsOwnerUses(mut scan: JsOwnScan, mut env: Env, body: int) -> Map<str, JsRootUses>:
+  program = scan.program
+  typed = scan.typed
+  // A plain field read's parent, by its base's node.
+  mut parent = Map<int, int>()
+  // What the node at the top of a chain is used as.
+  mut role = Map<int, JsUse>()
+  // The nodes inside a closure, a block that runs later, or a task.
+  mut later = Map<int, bool>()
+  // Each name and `mut` argument.
+  mut names: List<int> = []
+  let mut stack = [body]
+  while stack.length() > 0:
+    id = (now stack.pop()) ?: break
+    if id < 0: continue
+    n = program.nodes.get(id) ?: continue
+    let i = n.kids.length()
+    while i > 0:
+      now i = i.sub(1, saturate)
+      now stack.push(n.kids.get(i) ?: -1)
+    k = n.kind
+    if k == "decl" or k == "assign":
+      value = n.kids.get(if k == "decl": 1 else: 0) ?: -1
+      if scan.isList(env, value): now role[value] = jsUseOf("ok")
+    elif k == "wait-bind":
+      // `[a, b] <= [f(r), g(mut r)]` starts each call as a task, and the
+      // next value runs before the task does (`waitBind`), so its values
+      // count as inside a task.
+      for value in n.kids:
+        jsMarkLater(program, value, mut later)
+    elif k == "name" or k == "mut-arg":
+      now names.push(id)
+    elif k == "field":
+      if not typed.methods.has(id): now parent[n.kids.get(0) ?: -1] = id
+    elif k == "index":
+      base = n.kids.get(0) ?: -1
+      if scan.isList(env, base): now role[base] = jsUseOf("ok")
+    elif k == "closure" or k == "trailing-block" or k == "task":
+      for kid in n.kids:
+        jsMarkLater(program, kid, mut later)
+    elif k == "call" and n.text == "$within":
+      // `within(ms, f(r))` starts `f(r)` as a task too.
+      for kid in n.kids:
+        jsMarkLater(program, kid, mut later)
+    elif k == "method":
+      receiver = n.kids.get(0) ?: -1
+      method = typed.methods.get(id) ?: ""
+      parts = method.split("|")
+      kind = parts.get(0) ?: ""
+      callee = parts.get(1) ?: ""
+      if typed.place_receivers.has(receiver):
+        let used = jsUseOf("ok")
+        if kind == "MutFunction":
+          now used = jsUsePass(callee, 0)
+        elif method == "" or kind == "Function" or kind == "Interface":
+          now used = jsUseOf("bad")
+        elif scan.isList(env, receiver):
+          now used = jsUseOf("push")
+        now role[receiver] = used
+      elif method != "" and jsOwnReads(kind) and scan.isList(env, receiver):
+        now role[receiver] = jsUseOf("ok")
+      elif kind == "Function":
+        pure_call = now scan.pure(mut env, callee)
+        if pure_call: jsPureArguments(program, scan.given(id, 0), mut role)
+      elif kind == "MutFunction":
+        now role[receiver] = jsUsePass(callee, 0)
+      // A `mut x` argument of a method-syntax call is its function's
+      // parameter after the receiver.
+      if kind == "Function" or kind == "MutFunction":
+        let at = 0
+        for a in scan.given(id, 1):
+          now at = at.add(1, saturate)
+          if scan.nodeAt(a).kind == "mut-arg": now role[a] = jsUsePass(callee, at)
+    elif k == "call":
+      // Only a call the checker resolved to a top-level function
+      // (`Typed.calls`): an unresolved name may be a local closure that
+      // shadows a pure function's name, which the call reaches instead,
+      // and a closure can keep its argument.
+      if inst := typed.calls.get(id):
+        name = inst.name
+        if sig := typed.sigs.get(name):
+          if scan.functions.has(name):
+            args = scan.given(id, 0)
+            pure_call = now scan.pure(mut env, name)
+            if pure_call: jsPureArguments(program, args, mut role)
+            let at = 0
+            for a in args:
+              ak = scan.nodeAt(a).kind
+              if (sig.mutables.get(at) ?: false) and (ak == "mut-arg" or ak == "name"):
+                now role[a] = jsUsePass(name, at)
+              now at = at.add(1, saturate)
+  mut out = Map<str, JsRootUses>()
+  for id in names:
+    n = scan.nodeAt(id)
+    let used = jsUseOf("bad")
+    if n.kind == "mut-arg":
+      r = role.get(id) ?: jsUseOf("bad")
+      if r.kind == "pass" and not later.has(id): now used = r
+    else:
+      let top = id
+      while p := parent.get(top):
+        now top = p
+      if t := typed.types.get(top):
+        free_type = now scan.free(mut env, t)
+        if free_type:
+          now used = jsUseOf("ok")
+        elif not later.has(id):
+          if r := role.get(top):
+            if r.kind == "ok" or r.kind == "pass": now used = r
+            if r.kind == "push" and env.kind(t) == "List": now used = r
+    let folded = out.get(n.text) ?: JsRootUses(bad: false, push: false, passes: [])
+    now out.remove(n.text)
+    if used.kind == "bad": now folded = JsRootUses(...folded, bad: true)
+    if used.kind == "push": now folded = JsRootUses(...folded, push: true)
+    if used.kind == "pass":
+      mut passes = folded.passes
+      now folded = JsRootUses(...folded, passes: [])
+      now passes.push(used.pass)
+      now folded = JsRootUses(...folded, passes: passes)
+    now out[n.text] = folded
+  out
+
+// Whether each use that `uses` folds is safe while the `mut` parameters in
+// `keeps` keep the token.
+fn jsOwnSafe(uses: JsRootUses, keeps: Map<str, bool>) -> bool:
+  if uses.bad: return false
+  for p in uses.passes:
+    if not keeps.has(jsPassKey(p.callee, p.index)): return false
+  true
+
+// The owner tokens of
+// `program` (`owners`).
+fn ownerRoots(program: Program, typed: Typed) -> JsOwners:
+  mut env = typed.env
+  // The functions it reads (`analyzed`): not generic, not a `gpu` kernel,
+  // with a body, not a generator.
+  mut functions = Map<str, int>()
+  mut params = Map<str, List<JsParam>>()
+  mut bodies = Map<str, int>()
+  for fid in program.functions:
+    f = program.nodes.get(fid) ?: continue
+    if (program.names.get(fid) ?: []).length() > 0: continue
+    if f.value == 1: continue
+    let body = -1
+    for k in f.kids:
+      if (program.nodes.get(k) ?: noNode()).kind == "block": now body = k
+    if body < 0: continue
+    sig = typed.sigs.get(f.text) ?: continue
+    ret = env.kind(sig.ret.ty)
+    if ret == "Seq" or ret == "Iterator": continue
+    now functions[f.text] = fid
+    now bodies[f.text] = body
+    mut list: List<JsParam> = []
+    for p in paramNodes(program, fid):
+      pn = program.nodes.get(p) ?: noNode()
+      now list.push(JsParam(name: pn.text, mutable: pn.value == 1))
+    now params[f.text] = list
+  mut scan = JsOwnScan(
+    program: program
+    typed: typed
+    functions: functions
+    frees: Map<int, bool>()
+    pures: Map<str, bool>()
+  )
+  mut all = Map<str, Map<str, JsRootUses>>()
+  for name, body in bodies:
+    now all[name] = jsOwnerUses(mut scan, mut env, body)
+  // Greatest fixed point: a `mut` parameter keeps the token while each of
+  // its uses is safe.
+  let mut keeps = Map<str, bool>()
+  mut candidates: List<JsPass> = []
+  for name, list in params:
+    let i = 0
+    for p in list:
+      if p.mutable:
+        now keeps[jsPassKey(name, i)] = true
+        now candidates.push(JsPass(callee: name, index: i))
+      now i = i.add(1, saturate)
+  while true:
+    current = keeps
+    mut next = Map<str, bool>()
+    for c in candidates:
+      key = jsPassKey(c.callee, c.index)
+      if not current.has(key): continue
+      p = (params.get(c.callee) ?: []).get(c.index) ?: continue
+      by_root = all.get(c.callee) ?: Map<str, JsRootUses>()
+      if uses := by_root.get(p.name):
+        if not jsOwnSafe(uses, current): continue
+      now next[key] = true
+    if next.length() == current.length(): break
+    now keeps = next
+  // Least fixed point: a safe root gets a token when one of its uses
+  // pushes, or passes it to a parameter that gets one.
+  mut roots = Map<str, Map<str, bool>>()
+  while true:
+    let grew = false
+    for name, by_root in all:
+      for root, uses in by_root:
+        held = roots.get(name) ?: Map<str, bool>()
+        if held.has(root) or not jsOwnSafe(uses, keeps): continue
+        let pushes = uses.push
+        for p in uses.passes:
+          if param := (params.get(p.callee) ?: []).get(p.index):
+            if param.mutable and (roots.get(p.callee) ?: Map<str, bool>()).has(param.name):
+              now pushes = true
+        if pushes:
+          mut grown = held
+          now grown[root] = true
+          now roots[name] = grown
+          now grew = true
+    if not grew: break
+  mut sorted = Map<str, List<str>>()
+  mut takes = Map<str, bool>()
+  for name, held in roots:
+    now sorted[name] = held.keys().sorted()
+    let i = 0
+    for p in params.get(name) ?: []:
+      if p.mutable and held.has(p.name): now takes[jsPassKey(name, i)] = true
+      now i = i.add(1, saturate)
+  JsOwners(roots: sorted, takes: takes)

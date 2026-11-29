@@ -1,0 +1,347 @@
+// The Idempotency-Key store: a create or an action sent twice under one
+// key runs once, and the second gets the first's reply again
+// (docs/l10-web.md, "Idempotency"; the IETF httpapi draft
+// "The Idempotency-Key HTTP Header Field", and Stripe's and Increase's
+// APIs, which it follows).
+//
+// The store is a value: it holds no capability and no lock. Pool tasks
+// that share one keep it in a `service` of the app's, so its calls take
+// turns. Per request that changes something:
+// 1. `claim = now store.claim(req)` after the auth step, so the key is
+//    the caller's own (`req.principal` and `req.tenant` scope it). It
+//    gives null (no `Idempotency-Key`, or a GET or HEAD: run as usual), a
+//    `Reply` (the first reply again, with `Idempotent-Replayed: true`), a
+//    problem (a bad key, the same key with another request, the first
+//    still running, or every key the store may hold in flight: 503
+//    `idempotency_capacity`), or a `Claimed`: run the request.
+// 2. After a `Claimed`, `now store.settle(claimed, reply)` keeps the reply
+//    for the key, or lets the key go when the reply says a retry may do
+//    better (a 5xx, 408, 409, 425 or 429), so the next try runs. For a
+//    request whose write may have committed before it failed (a 5xx after
+//    the write), `now store.keep(claimed, reply)` keeps the reply whatever
+//    its status, so a retry gets it and never writes again.
+//
+// Every path that follows a `Claimed`, failures included, ends in
+// `settle`, `keep` or `release`; a claim none of them ended holds its
+// key only for `claim_ms`, and a late `settle`, `keep` or `release` after a retry's claim
+// changes nothing.
+//
+// The store is a value in memory. To keep its keys across a restart, an app
+// writes each settled key's `recordFor(claimed)` to a log (lsc/store's
+// append log), gives `records()` as the log's compaction snapshot, and at
+// start gives the log's records to `restore`.
+
+import http
+import sha256
+
+// A claimed key: the request runs, then `settle` or `keep` gives the store its reply, or `release` lets the key go.
+pub struct Claimed:
+  slot: str
+  fingerprint: str
+  at_ms: int
+
+// One key's entry: its request's fingerprint, and its reply once settled
+// (null while the first request runs). `cut`: the reply was larger than
+// `max_reply_bytes`, so `reply` holds its status and headers alone and a
+// replay answers `422 idempotency_reply_not_kept`.
+pub struct Kept:
+  fingerprint: str
+  reply: Reply | null
+  at_ms: int
+  cut: bool = false
+
+// Keys by caller.
+// 1. `keep_ms`: how long a reply is replayed, 24 hours by default.
+// 2. `claim_ms`: how long a claim neither settled nor released holds its
+//    key, 5 minutes
+//    by default; set it longer than the app's longest request, since past
+//    it a retry runs even while the first still runs. A handler that ended
+//    without `settle` so holds no key for a day.
+// 3. `max`: how many keys are kept at most, 10,000 by default. It bounds
+//    the store's memory (a few hundred bytes a key for a mail daemon). Past
+//    it, the oldest settled keys go first, before their `keep_ms`, and
+//    `dropped` counts them; a key in flight is never dropped for it. When
+//    every key held is in flight, `claim` refuses a new key, 503
+//    `idempotency_capacity`, and never takes the store past `max`;
+//    `refused` counts each such refusal.
+// 4. `dropped`: the keys let go before their time, by `max` or as a
+//    record `restore` could not read: a retry of one of them runs again.
+//    Log it when it grows.
+//    `refused`: the new keys turned away at `max` with every key in flight
+//    (503 `idempotency_capacity`), so the work they carried never ran. It
+//    is not `dropped`: no key was let go. A replay, an in-flight 409 and an
+//    ordinary claim do not count. Log it when it grows: `max` is too small
+//    for the app's load, or requests hold their claims (one that never ends
+//    in `settle`, `keep` or `release` holds its key for `claim_ms`).
+// 5. `max_reply_bytes`: the largest reply body kept, 4096 bytes by default.
+//    A larger reply is settled without its body: the key keeps its
+//    fingerprint and status and is never let go for its size, so a retry
+//    never runs the request again, and its replay is
+//    `422 idempotency_reply_not_kept`, which says the request ran and how
+//    it answered. It bounds the store's memory at about `max` times this.
+pub struct IdempotencyStore:
+  kept: Map<str, Kept>
+  keep_ms: int
+  max: int
+  claim_ms: int = 300000
+  dropped: int = 0
+  refused: int = 0
+  max_reply_bytes: int = 4096
+
+  // What to do with `req` (see the top of this file). `req.now_ms` is the
+  // time.
+  fn claim(mut self, req: Request) -> Claimed | Reply | http.Problem | null:
+    if req.method == "GET" or req.method == "HEAD": return null
+    key = req.header("idempotency-key") ?: return null
+    if bad := keyProblem(key): return bad
+    slot = req.tenant + "\n" + req.principal + "\n" + key
+    fingerprint = fingerprintOf(req)
+    now self.forgetOld(req.now_ms)
+    if found := self.kept.get(slot):
+      if found.fingerprint != fingerprint:
+        return problem(
+          422
+          "idempotency_key_reused"
+          "this Idempotency-Key was sent with another request; send a new key for a new request"
+        )
+      if reply := found.reply:
+        if found.cut: return notKept(reply.status)
+        return reply.withHeader("Idempotent-Replayed", "true")
+      if req.now_ms.sub(found.at_ms, saturate) <= self.claim_ms:
+        return problem(
+          409
+          "idempotency_in_flight"
+          "the first request with this Idempotency-Key is still running; retry after it answers"
+        )
+      // A claim neither settled nor released, past `claim_ms`: this request
+      // runs, in its slot.
+    elif self.kept.length() >= self.max:
+      // `forgetOld` has dropped every settled key it could: every key left
+      // is in flight, and none is ever dropped, so a new key waits.
+      now self.refused = self.refused.add(1, saturate)
+      return problem(
+        503
+        "idempotency_capacity"
+        f'every Idempotency-Key this server keeps (${self.max}) is in flight; retry after one answers'
+      )
+    mut kept = self.kept
+    now self.kept = Map<str, Kept>()
+    now kept[slot] = Kept(fingerprint: fingerprint, reply: null, at_ms: req.now_ms)
+    now self.kept = kept
+    Claimed(slot: slot, fingerprint: fingerprint, at_ms: req.now_ms)
+
+  // Keeps `reply` for `claimed`'s key, or lets the key go when `reply`
+  // says a retry may do better.
+  fn settle(mut self, claimed: Claimed, reply: Reply):
+    if retryable(reply.status):
+      now self.release(claimed)
+      return
+    now self.keep(claimed, reply)
+
+  // Keeps `reply` for `claimed`'s key whatever its status: for a request
+  // whose write may have committed before it answered an error (a 5xx
+  // after the write), so a retry gets that answer and never writes again.
+  // Its body is kept within `max_reply_bytes`, as `settle` keeps one; a
+  // late request that no longer holds the key keeps nothing (`holds`).
+  fn keep(mut self, claimed: Claimed, reply: Reply):
+    if not self.holds(claimed): return
+    let cut = false
+    if body := reply.body: now cut = body.length() > self.max_reply_bytes
+    mut kept = self.kept
+    now self.kept = Map<str, Kept>()
+    now kept[
+      claimed.slot
+    ] = Kept(
+      fingerprint: claimed.fingerprint
+      reply: if cut: Reply(...reply, body: null) else: reply
+      at_ms: claimed.at_ms
+      cut: cut
+    )
+    now self.kept = kept
+
+  // Lets `claimed`'s key go whatever its reply, so the next request under
+  // it runs: for an app that keeps only some replies, such as one that
+  // keeps 2xx alone so that a request sent again after a refusal's cause is
+  // fixed runs.
+  fn release(mut self, claimed: Claimed):
+    if not self.holds(claimed): return
+    mut kept = self.kept
+    now self.kept = Map<str, Kept>()
+    now kept.remove(claimed.slot)
+    now self.kept = kept
+
+  // Whether `claimed` may settle, keep or release its key: yes while the key is
+  // its own claim, or gone (dropped past `claim_ms` with no retry, so its
+  // reply is still kept); no once another entry holds it, a retry's claim
+  // or reply, so a late request never lets the newer one go.
+  fn holds(self, claimed: Claimed) -> bool:
+    found = self.kept.get(claimed.slot) ?: return true
+    found.reply is null and found.at_ms == claimed.at_ms
+
+  // The settled or kept key `claimed` as a record for a log, or null when
+  // it was let go.
+  fn recordFor(self, claimed: Claimed) -> KeptRecord | null:
+    found = self.kept.get(claimed.slot) ?: return null
+    reply = found.reply ?: return null
+    recordOf(claimed.slot, found.fingerprint, found.at_ms, reply, found.cut)
+
+  // Every settled key as records, oldest first: the snapshot a log
+  // compacts to. Keys in flight are left out, as a restart forgets them.
+  fn records(self) -> List<KeptRecord>:
+    mut out: List<KeptRecord> = []
+    for slot, entry in self.kept.entries():
+      if reply := entry.reply:
+        now out.push(recordOf(slot, entry.fingerprint, entry.at_ms, reply, entry.cut))
+    out
+
+  // Takes back `records`, read from a log in the order written, at time
+  // `now_ms`: a later record of a key wins, and keys older than
+  // `keep_ms` are dropped. Gives how many records it could not read (a
+  // body that isn't base64url), which `dropped` counts too.
+  fn restore(mut self, records: List<KeptRecord>, now_ms: int) -> int:
+    let skipped = 0
+    mut kept = self.kept
+    now self.kept = Map<str, Kept>()
+    for r in records:
+      if now_ms.sub(r.at_ms, saturate) > self.keep_ms: continue
+      mut headers: List<http.Header> = []
+      for h in r.headers:
+        now headers.push(http.Header(name: h.name, value: h.value))
+      let body: Bytes | null = null
+      if r.has_body:
+        got = Bytes.fromBase64Url(r.body)
+        if got is ParseError:
+          now skipped = skipped + 1
+          continue
+        now body = got
+      now kept[
+        r.slot
+      ] = Kept(
+        fingerprint: r.fingerprint
+        reply: Reply(status: r.status, headers: headers, body: body)
+        at_ms: r.at_ms
+        cut: r.cut
+      )
+    now self.kept = kept
+    now self.dropped = self.dropped.add(skipped, saturate)
+    now self.forgetOld(now_ms)
+    skipped
+
+  // How many keys the store holds.
+  fn size(self) -> int:
+    self.kept.length()
+
+  // Drops keys past `keep_ms` and claims past `claim_ms`, then the
+  // oldest settled keys while there are `max` or more (counted in
+  // `dropped`). Keys are kept in about the order they were claimed (after
+  // `restore`, the log's order), so it looks no further when the first
+  // key is young and there is room.
+  fn forgetOld(mut self, now_ms: int):
+    first = self.kept.keys().get(0) ?: return
+    oldest = self.kept.get(first) ?: return
+    if self.kept.length() < self.max and not self.gone(oldest, now_ms): return
+    mut kept = self.kept
+    now self.kept = Map<str, Kept>()
+    for slot in kept.keys():
+      entry = kept.get(slot) ?: continue
+      if self.gone(entry, now_ms): now kept.remove(slot)
+    for slot in kept.keys():
+      if kept.length() < self.max: break
+      entry = kept.get(slot) ?: continue
+      if entry.reply is Reply:
+        now kept.remove(slot)
+        now self.dropped = self.dropped.add(1, saturate)
+    now self.kept = kept
+
+  // Whether `entry` is past its time: a reply past `keep_ms`, a claim past
+  // `claim_ms`.
+  fn gone(self, entry: Kept, now_ms: int) -> bool:
+    age = now_ms.sub(entry.at_ms, saturate)
+    if entry.reply is Reply: return age > self.keep_ms
+    age > self.claim_ms
+
+// One settled key as a record a log keeps: its slot (tenant, principal
+// and key), the request's fingerprint, when it was claimed, and the reply,
+// its body base64url; `cut` for a reply kept without its body
+// (`max_reply_bytes`), false in a record written before it was.
+@wire(unknown: ignore)
+pub struct KeptRecord:
+  slot: str
+  fingerprint: str
+  at_ms: int
+  status: int
+  headers: List<KeptHeader>
+  has_body: bool
+  body: str
+  cut: bool = false
+
+// A header of a kept reply.
+@wire(unknown: ignore)
+pub struct KeptHeader:
+  name: str
+  value: str
+
+fn recordOf(slot: str, fingerprint: str, at_ms: int, reply: Reply, cut: bool) -> KeptRecord:
+  mut headers: List<KeptHeader> = []
+  for h in reply.headers:
+    now headers.push(KeptHeader(name: h.name, value: h.value))
+  body = reply.body
+  KeptRecord(
+    slot: slot
+    fingerprint: fingerprint
+    at_ms: at_ms
+    status: reply.status
+    headers: headers
+    has_body: body is Bytes
+    body: if b := body: b.base64Url() else: ""
+    cut: cut
+  )
+
+// The replay of a key whose reply was too large to keep: the request ran
+// and answered `status`. 422, not 409: a 409's key is let go so that a
+// retry runs, and this one must not run again.
+fn notKept(status: int) -> Reply:
+  problemReply(
+    problem(
+      422
+      "idempotency_reply_not_kept"
+      f'the request ran and answered ${status}; its reply was too large to keep: read the result with a GET'
+    )
+  ).withHeader("Idempotent-Replayed", "true")
+
+// A store that replays a reply for 24 hours and drops its oldest settled
+// keys past 10,000 (keys in flight stay; with 10,000 in flight a new key
+// is refused).
+pub fn idempotencyStore() -> IdempotencyStore:
+  IdempotencyStore(kept: Map<str, Kept>(), keep_ms: 86400000, max: 10000)
+
+// What makes two requests the same request: the method, the target and
+// the body, as a SHA-256.
+fn fingerprintOf(req: Request) -> str:
+  mut all = (req.method + " " + req.target + "\n").bytes()
+  now all.append(req.body)
+  sha256.sha256Hex(all)
+
+// A key is 1 to 255 visible ASCII characters (a UUID, say).
+fn keyProblem(key: str) -> http.Problem | null:
+  bytes = key.bytes()
+  if bytes.length() == 0 or bytes.length() > 255:
+    return problem(
+      400
+      "invalid_idempotency_key"
+      "an Idempotency-Key is 1 to 255 visible ASCII characters"
+    )
+  for b in bytes:
+    if b < uint8(33) or b > uint8(126):
+      return problem(
+        400
+        "invalid_idempotency_key"
+        "an Idempotency-Key is 1 to 255 visible ASCII characters"
+      )
+  null
+
+// Whether a retry of a request answered `status` may do better, so its
+// key is not kept: a server error, a timeout, a conflict, too early or too
+// many.
+fn retryable(status: int) -> bool:
+  status >= 500 or status == 408 or status == 409 or status == 425 or status == 429

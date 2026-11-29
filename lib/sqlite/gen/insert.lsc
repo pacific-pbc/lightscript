@@ -1,0 +1,1170 @@
+// INSERT (insert.c's sqlite3Insert, sqlite3GenerateConstraintChecks and
+// sqlite3CompleteInsertion): each row's values, its rowid, its constraint
+// checks in SQLite's order, then its index entries and the row itself.
+
+import schema
+import parse
+import ops
+import record
+import value
+import func
+import parse.{Ast}
+
+// The registers of one row to insert: the rowid at `rowid`, then column i
+// at cols + i.
+struct NewRow:
+  rowid: int
+  cols: int
+
+fn insertStatement(mut g: G, node: int) -> null | GenError:
+  // Its WITH is in force for the whole statement (parse.y's `with`); the
+  // table it inserts into is never a WITH table.
+  n = pushWith(mut g, g.ast.kid(node, 0))
+  r = insertUnder(mut g, node)
+  popWith(mut g, n)
+  r
+
+fn insertUnder(mut g: G, node: int) -> null | GenError:
+  ast = g.ast
+  if ast.kid(node, 5) >= 0: return fail("RETURNING is not supported yet")
+  written_or = stepOrconf(g, ast.flags(node).bitAnd(7))
+  now g.cur_orconf = written_or
+  on_error = conflictAction(written_or)
+  qn = ast.kid(node, 1)
+  t = targetTable(g, qn)!
+  if t.root == 1 or t.vtab > 0: return fail(f'table ${schema.messageName(t)} may not be modified')
+  viewColumns(mut g, t, qn)!
+  refuseTriggers(g, t, 2)!
+  written = srcItemName(ast, qn)
+  if schema.isView(t): return fail(f'cannot modify ${t.name} because it is a view')
+  now g.write = true
+  ctr = autoincBegin(mut g, t)!
+  insertRows(mut g, node, t, qn, written, on_error, ctr)!
+  autoincEnd(mut g, ctr)
+  null
+
+// The rows of INSERT `node` into `t`, with the AUTOINCREMENT counter in
+// `ctr`, or 0.
+fn insertRows(
+  mut g: G
+  node: int
+  t: schema.Table
+  qn: int
+  written: str
+  on_error: int
+  ctr: int
+) -> null | GenError:
+  ast = g.ast
+  // Which column each value goes to: -1 is the rowid.
+  ncols = t.columns.length()
+  mut targets: List<int> = []
+  list = ast.kid(node, 2)
+  if list >= 0:
+    for c in ast.kidsFrom(list, 0):
+      col = columnOf(t, ast.name(c))
+      if col == -2: return fail(f'table ${written} has no column named ${ast.name(c)}')
+      named = t.columns.get(col)
+      if named is schema.Column and named.generated > 0:
+        return fail(f'cannot INSERT into generated column "${named.name}"')
+      now targets.push(if col == t.rowid_alias: -1 else: col)
+  else:
+    let j = 0
+    for c in t.columns:
+      if c.generated == 0: now targets.push(if j == t.rowid_alias: -1 else: j)
+      now j = j.add(1, saturate)
+  // sqlite3Insert resolves the rows before it checks their width, and the
+  // ON CONFLICT targets after that: one row of VALUES as a list, in no
+  // scope; more rows, or a SELECT, as a SELECT (sqlite3Select).
+  source = ast.kid(node, 3)
+  plain = ast.flags(node).bitAnd(16) != 0 or source < 0
+  // One row of VALUES is taken out of its SELECT, which is dropped with
+  // its WITH; else the SELECT's WITH is in force for its rows.
+  let n_with = g.withs.length()
+  if not plain:
+    rows = ast.kid(source, 1)
+    if ast.kind(rows) == parse.nkValues() and ast.count(rows) == 1:
+      prepRow(g, ast.kid(rows, 0))!
+    else:
+      // sqlite3BeginWriteOperation with pSelect: more rows than one.
+      multiWrite(mut g)
+      prepSelect(g, source)!
+      now n_with = pushWith(mut g, ast.kid(source, 0))
+  cursor = newCursor(mut g)
+  emit(mut g, ops.opOpenWrite(), cursor, t.root, 0, ops.P4Int(v: ncols), 0)
+  indexes = schema.indexesOf(g.s, t)
+  mut idx_cursors: List<int> = []
+  for ix in indexes:
+    c = newCursor(mut g)
+    emit(mut g, ops.opOpenWrite(), c, ix.root, 0, ops.P4Key(v: indexKeyInfo(ix)), 0)
+    now idx_cursors.push(c)
+  alias = ast.kid(qn, 2)
+  shown = if alias >= 0: ast.name(alias) else: t.name
+  if plain:
+    skip = newLabel(mut g)
+    none = upserts(mut g, node, t, shown, indexes, n_with)!
+    insertRow(
+      mut g
+      t
+      cursor
+      indexes
+      idx_cursors
+      targets,
+      -1
+      0
+      on_error
+      skip
+      none
+      ctr
+      false
+    )!
+    place(mut g, skip)
+    return null
+  body = ast.kid(source, 1)
+  // Rows of VALUES that read the table go through the ephemeral table
+  // below, so that each sees the table as it was (sqlite3Insert's
+  // useTempTable, from readsTable).
+  if (
+    ast.kind(body) == parse.nkValues()
+    and not (ast.count(body) > 1 and readsTable(g, ast, body, t, 0))
+  ):
+    // One row is resolved, and checked, and coded value by value, so a
+    // value that insertRow drops is never computed. More rows are a SELECT,
+    // coded before the width is checked, and compute each value.
+    one = ast.count(body) == 1
+    wide = checkWidth(g, written, list, targets.length(), ast.count(ast.kid(body, 0)))
+    if wide is GenError:
+      if not one: unreachedRows(mut g, body)!
+      return wide
+    ups = upserts(mut g, node, t, shown, indexes, n_with)!
+    used = usedValues(targets, one)
+    rows = ast.kidsFrom(body, 0)
+    let runs: List<int> = []
+    if not one: now runs = valuesRuns(g, rows, false)
+    arms = explainInsertValues(mut g, rows)
+    let i = 0
+    for row in rows:
+      if arms and (runs.get(i) ?: 0) != 2: explainArm(mut g, runs, i)
+      if not one: rowAggregate(mut g, row)!
+      base = valuesRow(mut g, row, used)!
+      skip = newLabel(mut g)
+      insertRow(
+        mut g
+        t
+        cursor
+        indexes
+        idx_cursors
+        targets
+        base
+        ast.count(row)
+        on_error
+        skip
+        ups
+        ctr,
+        one and nullRowid(ast, row, targets)
+      )!
+      place(mut g, skip)
+      now i = i.add(1, saturate)
+      if arms and (runs.get(i) ?: 0) != 2: explainPop(mut g)
+    if arms: explainPop(mut g)
+    popWith(mut g, n_with)
+    return null
+  // INSERT ... SELECT: the rows go to an ephemeral table first, so the
+  // SELECT never reads the rows the INSERT adds. sqlite3Insert codes the
+  // whole SELECT (sqlite3Select) before it checks the width, so a SELECT
+  // of the wrong width is coded where it never runs, for its errors.
+  width = selectWidth(mut g, source)!
+  eph = newCursor(mut g)
+  op(mut g, ops.opOpenEphemeral(), eph, width, 0)
+  wide = checkWidth(g, written, list, targets.length(), width)
+  if wide is GenError:
+    unreached(mut g, source, eph)!
+    return wide
+  selectInto(mut g, source, DestTable(cursor: eph))!
+  ups = upserts(mut g, node, t, shown, indexes, n_with)!
+  done = newLabel(mut g)
+  op(mut g, ops.opRewind(), eph, done, 0)
+  top = addr(g)
+  base = newRegs(mut g, width)
+  let i = 0
+  while i < width:
+    op(mut g, ops.opColumn(), eph, i, base.add(i, saturate))
+    now i = i.add(1, saturate)
+  skip = newLabel(mut g)
+  insertRow(
+    mut g
+    t
+    cursor
+    indexes
+    idx_cursors
+    targets
+    base
+    width
+    on_error
+    skip
+    ups
+    ctr
+    false
+  )!
+  place(mut g, skip)
+  op(mut g, ops.opNext(), eph, top, 0)
+  place(mut g, done)
+  popWith(mut g, n_with)
+  null
+
+// The ON CONFLICT clauses of INSERT `node`, under the name its table goes
+// by in them. `withs` is how many WITHs are in force for DO UPDATE: the
+// statement's, not the SELECT's, which sqlite3Select pops (select.c
+// 5980-5989) before sqlite3Insert codes the upsert.
+fn upserts(
+  mut g: G
+  node: int
+  t: schema.Table
+  shown: str
+  indexes: List<schema.Index>
+  withs: int
+) -> Upserts | GenError:
+  Upserts(
+    clauses: upsertClauses(mut g, g.ast.kid(node, 4), t, shown, indexes)!
+    shown: shown
+    withs: withs
+  )
+
+// One ON CONFLICT clause, as sqlite3UpsertAnalyzeTarget leaves it.
+// `index` is the position in the table's index list of the UNIQUE index
+// its target names, or -1 for the rowid. `dup` is set when an earlier
+// clause names the same index, so this one never applies.
+struct Upsert:
+  node: int
+  update: bool  // DO UPDATE, else DO NOTHING
+  target: bool
+  index: int
+  dup: bool
+
+// An INSERT's ON CONFLICT clauses, and the name its table goes by in
+// them.
+struct Upserts:
+  clauses: List<Upsert>
+  shown: str
+  withs: int
+
+// The ON CONFLICT clauses of `list` (-1 for none). Each target's names
+// resolve against the table, and the target must be the rowid or name a
+// UNIQUE index's columns, in any order, with any COLLATE matching the
+// index's (sqlite3UpsertAnalyzeTarget). A column of an index that is the
+// INTEGER PRIMARY KEY never matches, as in SQLite, where the target's
+// column is the rowid and the index's is not.
+fn upsertClauses(
+  mut g: G
+  list: int
+  t: schema.Table
+  shown: str
+  indexes: List<schema.Index>
+) -> List<Upsert> | GenError:
+  ast = g.ast
+  mut out: List<Upsert> = []
+  if list < 0: return out
+  clauses = ast.kidsFrom(list, 0)
+  // sqlite3HasExplicitNulls, which looks at the first clause's target only.
+  first = clauses.get(0) ?: return out
+  if ast.kid(first, 0) >= 0:
+    for term in ast.kidsFrom(ast.kid(first, 0), 0):
+      if ast.flags(term).bitAnd(4) != 0: return fail("unsupported use of NULLS FIRST")
+      if ast.flags(term).bitAnd(8) != 0: return fail("unsupported use of NULLS LAST")
+  pushScope(
+    mut g,
+    [
+      Source(
+        name: shown
+        table: t
+        cursor: -1
+        regs: -1
+        aliased: false
+        late: false
+        enames: []
+        temp_view: false
+      )
+    ]
+  )
+  r = matchTargets(mut g, clauses, t, indexes, mut out)
+  popScope(mut g)
+  r!
+  out
+
+fn matchTargets(
+  mut g: G
+  clauses: List<int>
+  t: schema.Table
+  indexes: List<schema.Index>
+  mut out: List<Upsert>
+) -> null | GenError:
+  ast = g.ast
+  let k = 0
+  for u in clauses:
+    now k = k.add(1, saturate)
+    target = ast.kid(u, 0)
+    update = ast.flags(u) == 2
+    if target < 0:
+      now out.push(Upsert(node: u, update: update, target: false, index: -1, dup: false))
+      continue
+    mut terms: List<int> = []
+    for term in ast.kidsFrom(target, 0):
+      maskOf(mut g, ast.kid(term, 0), 1)!
+      now terms.push(ast.kid(term, 0))
+    maskOf(mut g, ast.kid(u, 1), 1)!
+    let found = -2
+    only = terms.get(0) ?: -1
+    rowid = targetColumn(mut g, only)
+    if terms.length() == 1 and ast.kind(only) == parse.nkColumn() and rowid == -1:
+      now found = -1
+    else:
+      let i = 0
+      for ix in indexes:
+        if found == -2 and ix.unique and ix.columns.length() == terms.length():
+          by_where = targetWhereFits(mut g, ix, t, ast.kid(u, 1))
+          if by_where:
+            matched = targetMatches(mut g, ix, terms)
+            if matched: now found = i
+        now i = i.add(1, saturate)
+    if found == -2:
+      which = if clauses.length() == 1: "" else: ordinal(k) + " "
+      return fail(f'${which}ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint')
+    let dup = false
+    for o in out:
+      if found >= 0 and o.index == found: now dup = true
+    now out.push(Upsert(node: u, update: update, target: true, index: found, dup: dup))
+  null
+
+// The column a target term names: its position, -1 for the rowid or the
+// INTEGER PRIMARY KEY, or -2 when it is no column.
+fn targetColumn(mut g: G, e: int) -> int:
+  if g.ast.kind(e) != parse.nkColumn(): return -2
+  r = lookupName(mut g, e)
+  if not (r is ColRef): return -2
+  rc = r ?: return -2
+  if rc.column < 0 or rc.column == rc.table.rowid_alias: return -1
+  rc.column
+
+// Whether each column of `ix` is one of the target's terms: the column,
+// under no COLLATE or one that names the index's collation for it
+// (sqlite3ExprCompare against COLLATE coll column).
+fn targetMatches(mut g: G, ix: schema.Index, terms: List<int>) -> bool:
+  ast = g.ast
+  let ii = 0
+  for c in ix.columns:
+    named = ix.colls.get(ii) ?: ""
+    coll = if named == "": "BINARY" else: named
+    now ii = ii.add(1, saturate)
+    let hit = false
+    for e in terms:
+      let x = e
+      let ok = true
+      if ast.kind(x) == parse.nkCollate():
+        now ok = schema.sameName(ast.name(ast.kid(x, 1)), coll)
+        while ast.kind(x) == parse.nkCollate():
+          now x = ast.kid(x, 0)
+      named_col = targetColumn(mut g, x)
+      if ok and c >= 0 and named_col == c: now hit = true
+    if not hit: return false
+  true
+
+// A partial index is a target only when the target's WHERE is the
+// index's, as sqlite3ExprCompare finds it; any other index whatever the
+// target's WHERE.
+fn targetWhereFits(mut g: G, ix: schema.Index, t: schema.Table, where: int) -> bool:
+  if ix.where_node < 0: return true
+  if where < 0: return false
+  sd = XSide(query: false, ast: ix.ast, table: t)
+  a = xView(mut g, querySide(g), XRef(node: where, mode: xPlain()))
+  b = xView(mut g, sd, XRef(node: ix.where_node, mode: xPlain()))
+  // The scope matchTargets pushed holds the table alone, at 0.
+  sameX(mut g, a, b, sd, 0)
+
+// The clause that applies to index `i` (-1 for the rowid): the first
+// whose target names it, else a last clause with no target; -1 for none
+// (sqlite3UpsertOfIndex).
+fn clauseFor(clauses: List<Upsert>, i: int) -> int:
+  let k = 0
+  for u in clauses:
+    if not u.target or u.index == i: return k
+    now k = k.add(1, saturate)
+  -1
+
+// The order the indexes are checked in: with ON CONFLICT targets, those
+// the clauses name, in clause order and each once, then the rest in
+// schema order (sqlite3GenerateConstraintChecks' IndexListTerm list).
+fn upsertOrder(indexes: List<schema.Index>, clauses: List<Upsert>) -> List<int>:
+  mut used: List<bool> = []
+  for ix in indexes:
+    now used.push(false)
+  mut order: List<int> = []
+  for u in clauses:
+    if not u.target: break
+    if u.index >= 0 and not (used.get(u.index) ?: true):
+      put(mut used, u.index, true)
+      now order.push(u.index)
+  let i = 0
+  for ix in indexes:
+    if not (used.get(i) ?: true): now order.push(i)
+    now i = i.add(1, saturate)
+  order
+
+// Whether the rowid's check, held back, runs after clause k's index: k is
+// the last clause with a target, or the next that is not a duplicate has
+// none or names the rowid (sqlite3UpsertNextIsIPK).
+fn nextIsRowid(clauses: List<Upsert>, k: int) -> bool:
+  let j = k.add(1, saturate)
+  while j < clauses.length():
+    u = clauses.get(j) ?: return true
+    if not u.target or u.index < 0: return true
+    if not u.dup: return false
+    now j = j.add(1, saturate)
+  true
+
+// Whether the tree under `node` reads table `t`, as readsTable finds an
+// OP_OpenRead of it: a FROM or an `x IN table` that names it, or a view
+// whose query does.
+fn readsTable(g: G, ast: Ast, node: int, t: schema.Table, depth: int) -> bool:
+  if node < 0 or depth > 50: return false
+  k = ast.kind(node)
+  if k == parse.nkTableRef() or k == parse.nkInTable():
+    slot = if k == parse.nkTableRef(): 0 else: 1
+    db = ast.kid(node, slot)
+    nm = ast.name(ast.kid(node, slot.add(1, saturate)))
+    in_db = if db >= 0: schema.foldName(ast.name(db)) else: ""
+    found = if in_db == "temp":
+      schema.findTemp(g.s, nm)
+    elif in_db == "main":
+      schema.findMain(g.s, nm)
+    else:
+      schema.findTable(g.s, nm)
+    if found is schema.Table:
+      if found.root == t.root and schema.foldName(found.name) == schema.foldName(t.name):
+        return true
+      if schema.isView(found) and readsTable(g, found.ast, found.view, t, depth.add(1, saturate)):
+        return true
+  for kid in ast.kidsFrom(node, 0):
+    if readsTable(g, ast, kid, t, depth): return true
+  false
+
+// A FROM or INSERT item as %S gives it in a message: the alias, else the
+// name as written, after its database if one is written.
+fn srcItemName(ast: Ast, qn: int) -> str:
+  alias = ast.kid(qn, 2)
+  if alias >= 0: return ast.name(alias)
+  db = ast.kid(qn, 0)
+  name = ast.name(ast.kid(qn, 1))
+  if db >= 0: return ast.name(db) + "." + name
+  name
+
+// `written` is the table as %S names it (srcItemName).
+fn checkWidth(g: G, written: str, list: int, want: int, got: int) -> null | GenError:
+  if got == want: return null
+  if list >= 0: return fail(f'${got} values for ${want} columns')
+  fail(f'table ${written} has ${want} columns but ${got} values were supplied')
+
+// The KeyInfo of an index: its columns' collations and orders, then the rowid.
+fn indexKeyInfo(ix: schema.Index) -> record.KeyInfo:
+  mut colls: List<int> = []
+  mut flags: List<int> = []
+  let i = 0
+  for c in ix.colls:
+    code = collationCode(c)
+    now colls.push(if code < 0: value.collBinary() else: code)
+    now flags.push(if ix.desc.get(i) ?: false: record.orderDesc() else: 0)
+    now i = i.add(1, saturate)
+  now colls.push(value.collBinary())
+  now flags.push(0)
+  record.KeyInfo(colls: colls, sort_flags: flags)
+
+// Jumps to `skip` unless the row of `src`, under its cursor or in
+// registers, belongs in index `ix`: a partial index's WHERE, coded from the
+// index's own tree, false or NULL skipping (sqlite3ExprIfFalseDup with
+// SQLITE_JUMPIFNULL). Its names are the table's, whatever alias the
+// statement gives it. An index with no WHERE codes nothing.
+fn partialSkip(mut g: G, ix: schema.Index, src: Source, skip: int) -> null | GenError:
+  if ix.where_node < 0: return null
+  own = Source(
+    name: src.table.name
+    table: src.table
+    cursor: src.cursor
+    regs: src.regs
+    aliased: false
+    late: src.late
+    enames: []
+    temp_view: src.temp_view
+  )
+  saved = g.ast
+  setAst(mut g, ix.ast)
+  saved_ddl = g.ddl
+  now g.ddl = true
+  saved_ref = g.self_ref
+  now g.self_ref = func.pureIndex()
+  pushScope(mut g, [own])
+  r = ifFalse(mut g, ix.where_node, skip, true)
+  popScope(mut g)
+  setAst(mut g, saved)
+  now g.ddl = saved_ddl
+  now g.self_ref = saved_ref
+  r
+
+// "t.a, t.b": the columns an index covers, for its constraint message.
+fn indexColumns(t: schema.Table, ix: schema.Index) -> str:
+  mut parts: List<str> = []
+  for c in ix.columns:
+    col = t.columns.get(if c < 0: t.rowid_alias else: c)
+    now parts.push(f'${t.name}.${if col is schema.Column: col.name else: "rowid"}')
+  joinWith(parts, ", ")
+
+// Which values insertRow reads, if `only`: a column's first, and the
+// rowid's last; else all of them.
+fn usedValues(targets: List<int>, only: bool) -> List<bool>:
+  mut out: List<bool> = []
+  let k = 0
+  for target in targets:
+    let first = true
+    let i = 0
+    for other in targets:
+      if other == target and ((target == -1 and i > k) or (target != -1 and i < k)):
+        now first = false
+      now i = i.add(1, saturate)
+    now out.push(first or not only)
+    now k = k.add(1, saturate)
+  out
+
+// One row of VALUES into new registers, which it gives: the values `used`
+// marks. The others are never computed.
+fn valuesRow(mut g: G, row: int, used: List<bool>) -> int | GenError:
+  ast = g.ast
+  base = newRegs(mut g, ast.count(row))
+  let i = 0
+  for e in ast.kidsFrom(row, 0):
+    if used.get(i) ?: true: expr(mut g, e, base.add(i, saturate))!
+    now i = i.add(1, saturate)
+  base
+
+// The rows of VALUES coded from the first where they never run, for the
+// errors coding them gives: more rows than one are a SELECT, which
+// sqlite3Insert codes before it checks their width.
+fn unreachedRows(mut g: G, body: int) -> null | GenError:
+  ast = g.ast
+  over = newLabel(mut g)
+  op(mut g, ops.opGoto(), 0, over, 0)
+  for row in ast.kidsFrom(body, 0):
+    rowAggregate(mut g, row)!
+    base = newRegs(mut g, ast.count(row))
+    let i = 0
+    for e in ast.kidsFrom(row, 0):
+      expr(mut g, e, base.add(i, saturate))!
+      now i = i.add(1, saturate)
+  place(mut g, over)
+  null
+
+// A SELECT coded into `eph` where it never runs, for its errors alone.
+fn unreached(mut g: G, source: int, eph: int) -> null | GenError:
+  over = newLabel(mut g)
+  op(mut g, ops.opGoto(), 0, over, 0)
+  selectInto(mut g, source, DestTable(cursor: eph))!
+  place(mut g, over)
+  null
+
+// Whether VALUES row `row` gives the rowid as a literal NULL: the value
+// of the last target -1, as insertRow takes it (ipkColumn).
+fn nullRowid(ast: Ast, row: int, targets: List<int>) -> bool:
+  let p = -1
+  let k = 0
+  for target in targets:
+    if target == -1: now p = k
+    now k = k.add(1, saturate)
+  p >= 0 and ast.kind(ast.kid(row, p)) == parse.nkNull()
+
+// One row: values base..base+n-1 go to the columns in `targets`; columns
+// not named get their DEFAULT, or NULL. A failed constraint does what
+// `on_error` says (see conflictAction), or for a uniqueness constraint
+// what its ON CONFLICT clause in `ups` says. IGNORE, DO NOTHING and a
+// DO UPDATE once done go to `skip`, past the row.
+fn insertRow(
+  mut g: G
+  t: schema.Table
+  cursor: int
+  indexes: List<schema.Index>
+  idx_cursors: List<int>
+  targets: List<int>
+  base: int
+  n: int
+  on_error: int
+  skip: int
+  ups: Upserts
+  ctr: int
+  null_rowid: bool
+) -> null | GenError:
+  ncols = t.columns.length()
+  rowid = newRegs(mut g, ncols.add(1, saturate))
+  cols = rowid.add(1, saturate)
+  let has_rowid = false
+  let j = 0
+  while j < ncols:
+    let p = -1
+    let k = 0
+    // A column named twice takes its first value (aTabColMap); the rowid,
+    // below, its last (ipkColumn).
+    for target in targets:
+      if target == j and p < 0: now p = k
+      now k = k.add(1, saturate)
+    at_j = t.columns.get(j) ?: return fail("internal error: no column")
+    gen = at_j.generated
+    if p >= 0 and base >= 0:
+      op(mut g, ops.opSCopy(), base.add(p, saturate), cols.add(schema.storageOf(t, j), saturate), 0)
+    elif j != t.rowid_alias and gen == 0:
+      columnDefault(mut g, t, j, cols.add(schema.storageOf(t, j), saturate))!
+    now j = j.add(1, saturate)
+  let p = -1
+  let k = 0
+  for target in targets:
+    if target == -1: now p = k
+    now k = k.add(1, saturate)
+  if p >= 0 and base >= 0:
+    now has_rowid = true
+    op(mut g, ops.opSCopy(), base.add(p, saturate), rowid, 0)
+  // The BEFORE INSERT triggers, ahead of the row's constraints.
+  before = triggersFor(g, t, 1, 2, [])
+  after = triggersFor(g, t, 2, 2, [])
+  beforeInsert(mut g, t, before, rowid, has_rowid, cols, skip)!
+  // The rowid: the one given, as an integer, or a new one, above the
+  // AUTOINCREMENT counter, which takes the largest rowid given.
+  if has_rowid and null_rowid:
+    // One row of VALUES whose rowid is a literal NULL: OP_NewRowid alone,
+    // with no OP_MustBeInt, so no MayAbort (sqlite3Insert, TK_NULL).
+    op(mut g, ops.opNewRowid(), cursor, rowid, ctr)
+  elif has_rowid:
+    given = newLabel(mut g)
+    ready = newLabel(mut g)
+    op(mut g, ops.opNotNull(), rowid, given, 0)
+    op(mut g, ops.opNewRowid(), cursor, rowid, ctr)
+    op(mut g, ops.opGoto(), 0, ready, 0)
+    place(mut g, given)
+    op(mut g, ops.opMustBeInt(), rowid, 0, 0)
+    mayAbort(mut g)
+    place(mut g, ready)
+  else:
+    op(mut g, ops.opNewRowid(), cursor, rowid, ctr)
+  if ctr > 0: op(mut g, ops.opMemMax(), ctr, rowid, 0)
+  if t.rowid_alias >= 0:
+    op(mut g, ops.opNull(), 0, cols.add(schema.storageOf(t, t.rowid_alias), saturate), 0)
+  // The generated columns, once the rowid is known.
+  computeGenerated(mut g, t, cols)!
+  // NOT NULL, then CHECK, under the statement's action. The column
+  // affinities come before CHECK, which sees them, or else before the
+  // first index key (bAffinityDone), so that an UPSERT on the rowid sees
+  // excluded's values as given.
+  notNulls(mut g, t, cols, on_error, skip, [])!
+  let affinity_done = false
+  if t.checks.length() > 0:
+    tableAffinity(mut g, t, cols, false)
+    now affinity_done = true
+    checks(mut g, t, rowid, on_error, skip)!
+  // What a broken uniqueness constraint does: the statement's action, or
+  // an ON CONFLICT clause's. A lone clause with no target applies to them
+  // all: DO NOTHING as IGNORE, DO UPDATE as itself.
+  let unique_error = on_error
+  let clauses = ups.clauses
+  lone = clauses.get(0)
+  if lone is Upsert and not lone.target and not lone.update:
+    now unique_error = parse.conflictIgnore()
+    now clauses = []
+  // The rowid must be new. When the first clause names an index, the
+  // rowid's check waits until that index's, and runs after the index of
+  // the clause before the rowid's (upsertIpkDelay).
+  delay_to = newLabel(mut g)
+  ipk = newLabel(mut g)
+  back = newLabel(mut g)
+  let delayed = false
+  if has_rowid:
+    rk = clauseFor(clauses, -1)
+    now delayed = clauses.length() > 0 and rk != 0
+    if delayed: op(mut g, ops.opGoto(), 0, delay_to, 0)
+    place(mut g, ipk)
+    fresh = newLabel(mut g)
+    op(mut g, ops.opNotExists(), cursor, fresh, rowid)
+    u = clauses.get(rk)
+    if u is Upsert and u.update:
+      upsertUpdateIn(mut g, ups, t, cursor, indexes, idx_cursors, u.node, rowid, -1)!
+      op(mut g, ops.opGoto(), 0, skip, 0)
+    elif u is Upsert:
+      op(mut g, ops.opGoto(), 0, skip, 0)
+    elif unique_error == parse.conflictReplace():
+      // sqlite3GenerateConstraintChecks: the index entries deleted first
+      // are writes an abort must undo (sqlite3MultiWrite); a REPLACE on an
+      // index below marks nothing, as there.
+      if indexes.length() > 0:
+        multiWrite(mut g)
+      deleteRowAt(mut g, t, cursor, indexes, idx_cursors, rowid)!
+    else:
+      conflictHalt(
+        mut g
+        unique_error
+        skip
+        1555
+        f'UNIQUE constraint failed: ${t.name}.${rowidName(t)}'
+      )
+    place(mut g, fresh)
+    if delayed: op(mut g, ops.opGoto(), 0, back, 0)
+  // Each index's key, and for a UNIQUE one its check. With ON CONFLICT
+  // targets, the indexes they name come first, in clause order. REPLACE
+  // deletes the row whose entry conflicts.
+  mut keys: List<int> = []
+  mut recs: List<int> = []
+  for ix in indexes:
+    now keys.push(0)
+    now recs.push(0)
+  self_row = Source(
+    name: t.name
+    table: t
+    cursor: -1
+    regs: rowid
+    aliased: false
+    late: false
+    enames: []
+    temp_view: false
+  )
+  let pending = delayed
+  let landed = false
+  for i in upsertOrder(indexes, clauses):
+    ix = indexes.get(i) ?: continue
+    ck = if clauses.length() > 0: clauseFor(clauses, i) else: -1
+    if delayed and ck == 0 and not landed:
+      place(mut g, delay_to)
+      now landed = true
+    if not affinity_done:
+      tableAffinity(mut g, t, cols, false)
+      now affinity_done = true
+    // A partial index takes the row only when its WHERE is true of it: its
+    // record is made here, and stays NULL when it is not, which skips the
+    // index (sqlite3GenerateConstraintChecks, sqlite3CompleteInsertion).
+    ok = newLabel(mut g)
+    partial = ix.where_node >= 0
+    if partial:
+      rec = newReg(mut g)
+      op(mut g, ops.opNull(), 0, rec, 0)
+      partialSkip(mut g, ix, self_row, ok)!
+      put(mut recs, i, rec)
+    nk = ix.columns.length()
+    key = newRegs(mut g, nk.add(1, saturate))
+    let m = 0
+    for col in ix.columns:
+      from = if col < 0: rowid else: cols.add(schema.storageOf(t, col), saturate)
+      op(mut g, ops.opSCopy(), from, key.add(m, saturate), 0)
+      now m = m.add(1, saturate)
+    op(mut g, ops.opSCopy(), rowid, key.add(nk, saturate), 0)
+    put(mut keys, i, key)
+    if partial: op(mut g, ops.opMakeRecord(), key, nk.add(1, saturate), recs.get(i) ?: 0)
+    if not ix.unique:
+      place(mut g, ok)
+      continue
+    ic = idx_cursors.get(i) ?: 0
+    emit(mut g, ops.opNoConflict(), ic, ok, key, ops.P4Int(v: nk), 0)
+    cu = clauses.get(ck)
+    if cu is Upsert and cu.update:
+      upsertUpdateIn(mut g, ups, t, cursor, indexes, idx_cursors, cu.node, rowid, ic)!
+      op(mut g, ops.opGoto(), 0, skip, 0)
+    elif cu is Upsert:
+      op(mut g, ops.opGoto(), 0, skip, 0)
+    elif unique_error == parse.conflictReplace():
+      other = newReg(mut g)
+      op(mut g, ops.opIdxRowid(), ic, other, 0)
+      deleteRowAt(mut g, t, cursor, indexes, idx_cursors, other)!
+    else:
+      code = if ix.origin == "pk": 1555 else: 2067
+      conflictHalt(
+        mut g
+        unique_error
+        skip
+        code
+        f'UNIQUE constraint failed: ${indexColumns(t, ix)}'
+      )
+    place(mut g, ok)
+    if pending and ck >= 0 and nextIsRowid(clauses, ck):
+      op(mut g, ops.opGoto(), 0, ipk, 0)
+      place(mut g, back)
+      now pending = false
+  if not affinity_done: tableAffinity(mut g, t, cols, false)
+  // The index entries, but a partial index's NULL record, then the row.
+  let i = 0
+  for ix in indexes:
+    key = keys.get(i) ?: 0
+    if ix.where_node >= 0:
+      rec = recs.get(i) ?: 0
+      past = newLabel(mut g)
+      op(mut g, ops.opIsNull(), rec, past, 0)
+      op(mut g, ops.opIdxInsert(), idx_cursors.get(i) ?: 0, rec, 0)
+      place(mut g, past)
+    else:
+      rec = newReg(mut g)
+      op(mut g, ops.opMakeRecord(), key, ix.columns.length().add(1, saturate), rec)
+      op(mut g, ops.opIdxInsert(), idx_cursors.get(i) ?: 0, rec, 0)
+    now i = i.add(1, saturate)
+  rec = newReg(mut g)
+  op(mut g, ops.opMakeRecord(), cols, schema.nStored(t), rec)
+  emit(mut g, ops.opInsert(), cursor, rec, rowid, ops.NoP4(), ops.nChange().bitOr(ops.lastRowid()))
+  // The AFTER INSERT triggers, with the row in.
+  fireTriggers(mut g, t, after, rowid, -1, skip)!
+  null
+
+// Column j's DEFAULT into `target`, compiled from the table's own tree.
+fn columnDefault(mut g: G, t: schema.Table, j: int, target: int) -> null | GenError:
+  col = t.columns.get(j) ?: return fail("internal error: no column")
+  if col.default_node < 0:
+    op(mut g, ops.opNull(), 0, target, 0)
+    return null
+  saved = g.ast
+  setAst(mut g, t.ast)
+  saved_ddl = g.ddl
+  now g.ddl = true
+  d = col.default_node
+  v = t.ast.kid(d, 0)
+  f = t.ast.flags(d)
+  let r: null | GenError = null
+  if f == 3 and t.ast.kind(v) == parse.nkNumber():
+    now r = literal(mut g, t.ast.span(v), t.ast.flags(v), true, target)
+  elif f == 4:
+    // DEFAULT id: TRUE and FALSE, unquoted, are 1 and 0
+    // (sqlite3ExprIdToTrueFalse); any other name is its text.
+    word = schema.foldName(t.ast.span(v))
+    if word == "true" or word == "false":
+      op(mut g, ops.opInteger(), if word == "true": 1 else: 0, target, 0)
+    else:
+      emit(mut g, ops.opString8(), 0, target, 0, ops.P4Bytes(v: t.ast.name(v).bytes()), 0)
+  else:
+    now r = expr(mut g, v, target)
+    if r == null and f == 3:
+      zero = newReg(mut g)
+      op(mut g, ops.opInteger(), 0, zero, 0)
+      op(mut g, ops.opSubtract(), target, zero, target)
+  setAst(mut g, saved)
+  now g.ddl = saved_ddl
+  r
+
+// The table's CHECK constraints over the new row in registers. REPLACE
+// does not apply to them; it is ABORT.
+fn checks(mut g: G, t: schema.Table, rowid: int, on_error: int, skip: int) -> null | GenError:
+  saved = g.ast
+  setAst(mut g, t.ast)
+  saved_ddl = g.ddl
+  now g.ddl = true
+  saved_ref = g.self_ref
+  now g.self_ref = func.pureCheck()
+  pushScope(
+    mut g,
+    [
+      Source(
+        name: t.name
+        table: t
+        cursor: -1
+        regs: rowid
+        aliased: false
+        late: false
+        enames: []
+        temp_view: false
+      )
+    ]
+  )
+  let r: null | GenError = null
+  for c in t.checks:
+    e = t.ast.kid(c, 0)
+    ok = newLabel(mut g)
+    now r = ifTrue(mut g, e, ok, true)
+    if r != null: break
+    conflictHalt(mut g, on_error, skip, 275, f'CHECK constraint failed: ${checkName(t.ast, c)}')
+    place(mut g, ok)
+  popScope(mut g)
+  setAst(mut g, saved)
+  now g.ddl = saved_ddl
+  now g.self_ref = saved_ref
+  r
+
+// A CHECK's name (sqlite3AddCheckConstraint): the CONSTRAINT name in force
+// where it is written, else the text between its parentheses, trimmed.
+// A name holds for the rest of its column's constraints, and from the last
+// column on into the table constraints, until a comma between two of
+// those (parse.y's tconscomma). Each column starts with none
+// (sqlite3AddColumn).
+fn checkName(ast: Ast, c: int) -> str:
+  let create = -1
+  let i = 0
+  for n in ast.nodes:
+    if (
+      n.kind == parse.nkCreateTable()
+      and n.start <= ast.node(c).start
+      and n.end >= ast.node(c).end
+    ):
+      now create = i
+    now i = i.add(1, saturate)
+  let name = ""
+  for def in ast.kidsFrom(ast.kid(create, 1), 0):
+    now name = ""
+    for k in ast.kidsFrom(def, 2):
+      if ast.kind(k) == parse.nkConstraintName():
+        now name = ast.name(ast.kid(k, 0))
+      elif k == c:
+        return (if name != "": name else: checkText(ast, c))
+  let prev = -1
+  for k in ast.kidsFrom(ast.kid(create, 2), 0):
+    if prev >= 0 and hasComma(ast.text.slice(ast.node(prev).end, ast.node(k).start) ?: ""):
+      now name = ""
+    if ast.kind(k) == parse.nkConstraintName():
+      now name = ast.name(ast.kid(k, 0))
+    elif k == c:
+      return (if name != "": name else: checkText(ast, c))
+    now prev = k
+  checkText(ast, c)
+
+// The text of CHECK(...) between its first "(" and its last ")", without
+// the spaces at either end.
+fn checkText(ast: Ast, c: int) -> str:
+  b = ast.span(c).bytes()
+  let open = 0
+  while open < b.length() and int(b.get(open) ?: uint8(0)) != char'(':
+    now open = open.add(1, saturate)
+  let close = b.length().sub(1, saturate)
+  while close > open and int(b.get(close) ?: uint8(0)) != char')':
+    now close = close.sub(1, saturate)
+  let from = open.add(1, saturate)
+  while from < close and isSpace(int(b.get(from) ?: uint8(0))):
+    now from = from.add(1, saturate)
+  let to = close
+  while to > from and isSpace(int(b.get(to.sub(1, saturate)) ?: uint8(0))):
+    now to = to.sub(1, saturate)
+  ast.span(c).slice(from, to) ?: ""
+
+fn isSpace(c: int) -> bool:
+  c == 32 or (c >= 9 and c <= 13)
+
+fn hasComma(s: str) -> bool:
+  b = s.bytes()
+  let i = 0
+  while i < b.length():
+    if int(b.get(i) ?: uint8(0)) == char',': return true
+    now i = i.add(1, saturate)
+  false
+
+// ---------------------------------------------------------------------
+// Conflict resolution (sqlite3GenerateConstraintChecks).
+
+// A statement's OR clause as the action its constraints take: parse's
+// conflict codes, with none meaning ABORT. ROLLBACK, ABORT and FAIL are
+// also OP_Halt's P2.
+fn conflictAction(code: int) -> int:
+  if code == parse.conflictNone(): return parse.conflictAbort()
+  code
+
+// A failed constraint under `on_error`: IGNORE goes to `skip`; else the
+// statement halts with `code` and `message`, REPLACE as ABORT. The callers
+// handle the REPLACE that deletes a row.
+fn conflictHalt(mut g: G, on_error: int, skip: int, code: int, message: str):
+  if on_error == parse.conflictIgnore():
+    op(mut g, ops.opGoto(), 0, skip, 0)
+    return
+  action = if on_error == parse.conflictReplace(): parse.conflictAbort() else: on_error
+  // sqlite3HaltConstraint: an ABORT part way needs the statement savepoint.
+  if action == parse.conflictAbort():
+    mayAbort(mut g)
+  emit(mut g, ops.opHalt(), code, action, 0, ops.P4Str(v: message), 0)
+
+// NOT NULL over a new row in registers from `cols`, in
+// sqlite3GenerateConstraintChecks' two passes. The first checks the
+// columns that are not generated, but for REPLACE puts a column's DEFAULT
+// in place of a NULL. The second, when there are generated columns or such
+// a DEFAULT, computes the generated columns again after a DEFAULT, then
+// checks them, and checks each REPLACE column again as ABORT, since the
+// DEFAULT can be NULL too. An UPDATE passes the columns it changes as
+// `changed`; the others are not checked, but for the generated ones.
+fn notNulls(
+  mut g: G
+  t: schema.Table
+  cols: int
+  on_error: int
+  skip: int
+  changed: List<bool>
+) -> null | GenError:
+  replace = on_error == parse.conflictReplace()
+  let n_generated = 0
+  let n_replaced = 0
+  let c = 0
+  for col in t.columns:
+    looked = changed.length() == 0 or (changed.get(c) ?: false)
+    if col.not_null and c != t.rowid_alias and (looked or col.generated > 0):
+      reg = cols.add(schema.storageOf(t, c), saturate)
+      if col.generated > 0:
+        now n_generated = n_generated.add(1, saturate)
+      elif replace and col.default_node >= 0:
+        have = newLabel(mut g)
+        op(mut g, ops.opNotNull(), reg, have, 0)
+        columnDefault(mut g, t, c, reg)!
+        place(mut g, have)
+        now n_replaced = n_replaced.add(1, saturate)
+      else:
+        notNull(mut g, t, c, reg, on_error, skip)!
+    now c = c.add(1, saturate)
+  if n_generated == 0 and n_replaced == 0: return null
+  if n_replaced > 0: computeGenerated(mut g, t, cols)!
+  let c2 = 0
+  for col in t.columns:
+    looked = changed.length() == 0 or (changed.get(c2) ?: false)
+    if (
+      col.not_null
+      and c2 != t.rowid_alias
+      and (looked or col.generated > 0)
+      and (col.generated > 0 or replace)
+    ):
+      notNull(mut g, t, c2, cols.add(schema.storageOf(t, c2), saturate), on_error, skip)!
+    now c2 = c2.add(1, saturate)
+  null
+
+// Column c's NOT NULL over its new value in `reg`: IGNORE goes to `skip`,
+// and REPLACE, which notNulls has given its DEFAULT, is ABORT.
+fn notNull(
+  mut g: G
+  t: schema.Table
+  c: int
+  reg: int
+  on_error: int
+  skip: int
+) -> null | GenError:
+  col = t.columns.get(c) ?: return fail("internal error: no column")
+  message = f'NOT NULL constraint failed: ${t.name}.${col.name}'
+  if on_error == parse.conflictIgnore():
+    op(mut g, ops.opIsNull(), reg, skip, 0)
+    return null
+  action = if on_error == parse.conflictReplace(): parse.conflictAbort() else: on_error
+  if action == parse.conflictAbort(): mayAbort(mut g)
+  emit(mut g, ops.opHaltIfNull(), 1299, action, reg, ops.P4Str(v: message), 0)
+  null
+
+// Deletes the row whose rowid is in `rowid`, with its entry in each of
+// `indexes` through the write cursors `ics`, but a partial index whose
+// WHERE is not true of it, as REPLACE does (sqlite3GenerateRowDelete). The
+// change is not counted.
+fn deleteRowAt(
+  mut g: G
+  t: schema.Table
+  cursor: int
+  indexes: List<schema.Index>
+  ics: List<int>
+  rowid: int
+) -> null | GenError:
+  gone = newLabel(mut g)
+  op(mut g, ops.opNotExists(), cursor, gone, rowid)
+  src = Source(
+    name: t.name
+    table: t
+    cursor: cursor
+    regs: -1
+    aliased: false
+    late: false
+    enames: []
+    temp_view: false
+  )
+  let i = 0
+  for ix in indexes:
+    not_in = newLabel(mut g)
+    partialSkip(mut g, ix, src, not_in)!
+    nk = ix.columns.length()
+    key = newRegs(mut g, nk.add(1, saturate))
+    let j = 0
+    for col in ix.columns:
+      emitColumn(mut g, src, col, key.add(j, saturate))!
+      now j = j.add(1, saturate)
+    op(mut g, ops.opSCopy(), rowid, key.add(nk, saturate), 0)
+    op(mut g, ops.opIdxDelete(), ics.get(i) ?: 0, key, nk.add(1, saturate))
+    place(mut g, not_in)
+    now i = i.add(1, saturate)
+  op(mut g, ops.opDelete(), cursor, 0, 0)
+  place(mut g, gone)
+  null
+
+// The INTEGER PRIMARY KEY's name, or "rowid".
+fn rowidName(t: schema.Table) -> str:
+  pk = t.columns.get(t.rowid_alias)
+  if pk is schema.Column: return pk.name
+  "rowid"
+
+// ---------------------------------------------------------------------
+// AUTOINCREMENT (autoIncBegin, sqlite3AutoincrementBegin and
+// sqlite3AutoincrementEnd)
+
+// The counter of an AUTOINCREMENT table `t`, read from sqlite_sequence
+// before any row: 0 for any other table. Of four registers, the table's
+// name, the counter (returned), the rowid of the table's row in
+// sqlite_sequence, and the counter as read; a table with no row there
+// starts at 0, and the last two are NULL. A sqlite_sequence that is
+// missing, or not a rowid table of two columns, is
+// SQLITE_CORRUPT_SEQUENCE.
+fn autoincBegin(mut g: G, t: schema.Table) -> int | GenError:
+  if not t.autoinc: return 0
+  found = schema.findMain(g.s, "sqlite_sequence")
+  seq = found ?: return GenError(code: 523, message: "database disk image is malformed")
+  if seq.without_rowid or schema.isView(seq) or seq.columns.length() != 2:
+    return GenError(code: 523, message: "database disk image is malformed")
+  name = newRegs(mut g, 4)
+  ctr = name.add(1, saturate)
+  c = newCursor(mut g)
+  emit(mut g, ops.opOpenRead(), c, seq.root, 0, ops.P4Int(v: 2), 0)
+  emit(mut g, ops.opString8(), 0, name, 0, ops.P4Bytes(v: t.name.bytes()), 0)
+  op(mut g, ops.opNull(), 0, ctr, ctr.add(2, saturate))
+  none = newLabel(mut g)
+  done = newLabel(mut g)
+  op(mut g, ops.opRewind(), c, none, 0)
+  top = addr(g)
+  next = newLabel(mut g)
+  op(mut g, ops.opColumn(), c, 0, ctr)
+  emit(mut g, ops.opNe(), name, next, ctr, ops.P4Int(v: value.collBinary()), ops.jumpIfNull())
+  op(mut g, ops.opRowid(), c, ctr.add(1, saturate), 0)
+  op(mut g, ops.opColumn(), c, 1, ctr)
+  op(mut g, ops.opAddImm(), ctr, 0, 0)
+  op(mut g, ops.opCopy(), ctr, ctr.add(2, saturate), 0)
+  op(mut g, ops.opGoto(), 0, done, 0)
+  place(mut g, next)
+  op(mut g, ops.opNext(), c, top, 0)
+  place(mut g, none)
+  op(mut g, ops.opInteger(), 0, ctr, 0)
+  place(mut g, done)
+  op(mut g, ops.opClose(), c, 0, 0)
+  ctr
+
+// The counter in `ctr` written back to sqlite_sequence, once it is above
+// the value read: into the table's row, or a new one. It counts as no
+// change and sets no last rowid.
+fn autoincEnd(mut g: G, ctr: int):
+  if ctr <= 0: return
+  seq = schema.findMain(g.s, "sqlite_sequence") ?: return
+  skip = newLabel(mut g)
+  op(mut g, ops.opLe(), ctr.add(2, saturate), skip, ctr)
+  c = newCursor(mut g)
+  emit(mut g, ops.opOpenWrite(), c, seq.root, 0, ops.P4Int(v: 2), 0)
+  has = newLabel(mut g)
+  at = ctr.add(1, saturate)
+  op(mut g, ops.opNotNull(), at, has, 0)
+  op(mut g, ops.opNewRowid(), c, at, 0)
+  place(mut g, has)
+  rec = newReg(mut g)
+  op(mut g, ops.opMakeRecord(), ctr.sub(1, saturate), 2, rec)
+  op(mut g, ops.opInsert(), c, rec, at)
+  op(mut g, ops.opClose(), c, 0, 0)
+  place(mut g, skip)
+
+// upsertUpdate with only the statement's WITHs in force (Upserts.withs).
+fn upsertUpdateIn(
+  mut g: G
+  ups: Upserts
+  t: schema.Table
+  cursor: int
+  indexes: List<schema.Index>
+  idx_cursors: List<int>
+  clause: int
+  rowid: int
+  ic: int
+) -> null | GenError:
+  saved = g.withs
+  popWith(mut g, ups.withs)
+  r = upsertUpdate(mut g, t, ups.shown, cursor, indexes, idx_cursors, clause, rowid, ic)
+  now g.withs = saved
+  r

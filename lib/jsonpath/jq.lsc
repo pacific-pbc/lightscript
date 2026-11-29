@@ -1,0 +1,1248 @@
+// A jq subset: the parser and the public API. docs/l3-jsonpath.md lists
+// what is in and what is out. The evaluator is in jqeval.lsc, the builtins
+// in jqlib.lsc, and the command-line helpers in jqrun.lsc.
+
+import json
+
+// jq node kinds:
+//  0 identity `.`
+//  1 field `.name`: kids = [target]; str = the name
+//  2 index `[e]`: kids = [target, key expression]
+//  3 iterate `[]`: kids = [target]
+//  4 try `?`: kids = [body]
+//  5 pipe `|`, 6 comma `,`, 7 alternative `//`, 8 `or`, 9 `and`:
+//    kids = [left, right]
+// 10 comparison: a = 0 `==`, 1 `!=`, 2 `<`, 3 `<=`, 4 `>`, 5 `>=`;
+//    kids = [left, right]
+// 11 literal: a = 0 null, 1 bool (b = 1 for true), 2 number (num; str =
+//    the literal's text), 3 string (str)
+// 12 builtin call: a = jqBuiltin's id; kids = arguments
+// 13 array construction `[e]`: kids = [e], or [] for `[]`
+// 14 slice `[from:to]`: kids = [target, from, to]; a missing bound is a
+//    null literal
+// 15 variable `$name`: a = the slot of a local binding; b = 1 for a
+//    global (an argument such as `--arg`), named by str
+// 16 binding `term as $name | body`: a = the slot; kids = [term, body]
+// 17 `if`: kids = [condition, then, else]; `elif` nests, and a missing
+//    `else` is identity
+// 18 `reduce source as $x (init; update)`: a = the slot; kids = [source,
+//    init, update]
+// 19 `foreach source as $x (init; update; extract)`: a = the slot; kids =
+//    [source, init, update, extract]; a missing extract is identity
+// 20 `try body catch handler`: kids = [body, handler]; b = 1 when there
+//    is a handler
+// 21 object construction: kids = [key 1, value 1, key 2, value 2, ...]
+// 22 string interpolation: a = the format (jqFormat's id, 0 for none);
+//    kids alternate literal parts and expressions, starting and ending
+//    with a literal part
+// 23 format `@name` on its input: a = the format
+// 24 arithmetic: a = 0 `+`, 1 `-`, 2 `*`, 3 `/`, 4 `%`; kids = [l, r]
+// 25 negation `-e`: kids = [e]
+// 26 assignment: a = 0 `=`, 1 `|=`, 2 `+=`, 3 `-=`, 4 `*=`, 5 `/=`,
+//    6 `%=`, 7 `//=`; kids = [path expression, value]
+// 27 recursive descent `..`
+// 28 function definition `def name(params): body; rest`: a = the
+//    function's id in Jq.funcs; kids = [rest]; str = the name. The body is
+//    JqFunc.body, not a kid.
+// 29 call of a defined function: a = its slot in the function scope; b =
+//    its id; kids = arguments; str = the name
+// 30 call of a filter parameter: a = its slot in the function scope; str =
+//    the name
+
+// jq keywords and forms outside the subset, refused by name.
+fn jqUnsupported(name: str) -> bool:
+  ["label", "import", "include", "__loc__"].contains(name)
+
+// Words that cannot name a function.
+fn jqKeyword(name: str) -> bool:
+  [
+    "def"
+    "if"
+    "then"
+    "elif"
+    "else"
+    "end"
+    "as"
+    "reduce"
+    "foreach"
+    "try"
+    "catch"
+    "and"
+    "or"
+    "label"
+    "import"
+    "include"
+    "__loc__"
+    "true"
+    "false"
+    "null"
+  ].contains(name)
+
+// A function or filter parameter in scope while parsing: `func` is the
+// function's id, or -1 for a filter parameter (arity 0).
+struct JqFnName:
+  name: str
+  arity: int
+  func: int
+
+// A `def`: its name, offset, parameters (true for a `$name` value
+// parameter), and body node.
+struct JqFunc:
+  name: str
+  at: int
+  params: List<bool>
+  body: int
+
+// A call to an undefined function. jq drops a function that the program
+// never calls before it resolves names, so the error counts only when the
+// function it is in (`owner`, -1 for the top level) is called.
+struct JqPending:
+  owner: int
+  failure: QueryError
+
+// Words that cannot start a term.
+fn jqReserved(name: str) -> bool:
+  ["then", "elif", "else", "end", "as", "catch", "and", "or"].contains(name)
+
+fn jqIdentFirst(c: int) -> bool:
+  qAlpha(c) or c == 95
+
+fn jqIdentByte(c: int) -> bool:
+  qAlpha(c) or c == 95 or qDigit(c)
+
+// The format id of `@name`: 1 text, 2 json, 3 html, 4 uri, 5 csv, 6 tsv,
+// 7 sh, 8 base64, 9 base64d; -1 for any other name.
+fn jqFormat(name: str) -> int:
+  if:
+    | name == "text": 1
+    | name == "json": 2
+    | name == "html": 3
+    | name == "uri": 4
+    | name == "csv": 5
+    | name == "tsv": 6
+    | name == "sh": 7
+    | name == "base64": 8
+    | name == "base64d": 9
+    | else: -1
+
+struct JqParser:
+  source: str
+  bytes: Bytes
+  at: int
+  depth: int
+  nodes: List<QNode>
+  depths: List<int>
+  failure: QueryError | null
+  // The local variables in scope; a variable's slot is its index.
+  scope: List<str>
+  // The functions and filter parameters in scope; a name's slot is its
+  // index, and evaluation keeps a parallel list of closures.
+  fscope: List<JqFnName>
+  funcs: List<JqFunc>
+  // The function whose body is being parsed, -1 at the top level.
+  owner: int
+  // Calls between functions (edge_from[i] calls edge_to[i]), undefined
+  // calls, and global variables with the function they are in.
+  edge_from: List<int>
+  edge_to: List<int>
+  pending: List<JqPending>
+  global_nodes: List<int>
+  global_owners: List<int>
+
+  fn peek(self) -> int:
+    qByte(self.bytes, self.at)
+
+  fn peekAt(self, offset: int) -> int:
+    qByte(self.bytes, self.at.add(offset, saturate))
+
+  fn skip(mut self, count: int):
+    now self.at = self.at.add(count, saturate)
+
+  // Whitespace and `#` comments.
+  fn space(mut self):
+    while true:
+      now self.at = qSkipSpace(self.bytes, self.at)
+      if self.peek() != 35: break
+      while self.peek() >= 0 and self.peek() != 10:
+        now self.at = self.at.add(1, saturate)
+
+  fn fail(self, message: str) -> QueryError:
+    QueryError(at: self.at, message: message)
+
+  // Adds a node. A node deeper than 512 records a sticky error, so that
+  // evaluation, which recurses through the tree, stays bounded.
+  fn add(
+    mut self
+    kind: int
+    at: int
+    a: int
+    b: int
+    num: float64
+    str: str
+    kids: List<int>
+  ) -> int:
+    let depth = 1
+    for kid in kids:
+      below = self.depths.get(kid) ?: 0
+      if below.add(1, saturate) > depth: now depth = below.add(1, saturate)
+    if depth > qMaxDepth() and self.failure == null:
+      now self.failure = QueryError(at: at, message: "query nests deeper than 512")
+    mut nodes = self.nodes
+    now self.nodes = []
+    index = nodes.length()
+    now nodes.push(QNode(kind: kind, at: at, a: a, b: b, num: num, str: str, kids: kids))
+    now self.nodes = nodes
+    mut depths = self.depths
+    now self.depths = []
+    now depths.push(depth)
+    now self.depths = depths
+    index
+
+  // Marks a field, index, iterate or slice node optional (b = 1); false
+  // for any other node, or one already optional.
+  fn markOptional(mut self, i: int) -> bool:
+    node = self.nodes.get(i) ?: return false
+    kind = node.kind
+    if (kind != 1 and kind != 2 and kind != 3 and kind != 14) or node.b != 0: return false
+    mut nodes = self.nodes
+    now self.nodes = []
+    if i >= 0 and i < nodes.length():
+      now nodes[
+        i
+      ] = QNode(
+        kind: kind
+        at: node.at
+        a: node.a
+        b: 1
+        num: node.num
+        str: node.str
+        kids: node.kids
+      )
+    now self.nodes = nodes
+    true
+
+  fn leaf(mut self, kind: int, at: int) -> int:
+    now self.add(kind, at, 0, 0, 0.0, "", [])
+
+  fn enter(mut self) -> null | QueryError:
+    if self.depth >= qMaxDepth(): return self.fail("query nests deeper than 512")
+    now self.depth = self.depth.add(1, saturate)
+    null
+
+  fn leave(mut self):
+    now self.depth = self.depth.sub(1, saturate)
+
+  fn bind(mut self, name: str) -> int:
+    mut scope = self.scope
+    now self.scope = []
+    slot = scope.length()
+    now scope.push(name)
+    now self.scope = scope
+    slot
+
+  fn unbind(mut self):
+    mut scope = self.scope
+    now self.scope = []
+    now scope.pop()
+    now self.scope = scope
+
+  // Drops local variables down to `length`.
+  fn unbindTo(mut self, length: int):
+    mut scope = self.scope
+    now self.scope = []
+    while scope.length() > length:
+      now scope.pop()
+    now self.scope = scope
+
+  fn pushName(mut self, name: str, arity: int, func: int):
+    mut fscope = self.fscope
+    now self.fscope = []
+    now fscope.push(JqFnName(name: name, arity: arity, func: func))
+    now self.fscope = fscope
+
+  // Drops function names down to `length`.
+  fn popNames(mut self, length: int):
+    mut fscope = self.fscope
+    now self.fscope = []
+    while fscope.length() > length:
+      now fscope.pop()
+    now self.fscope = fscope
+
+  fn declare(mut self, f: JqFunc) -> int:
+    mut funcs = self.funcs
+    now self.funcs = []
+    id = funcs.length()
+    now funcs.push(f)
+    now self.funcs = funcs
+    id
+
+  fn setBody(mut self, id: int, body: int):
+    mut funcs = self.funcs
+    now self.funcs = []
+    if id >= 0 and id < funcs.length():
+      f = funcs.get(id) ?: JqFunc(name: "", at: 0, params: [], body: -1)
+      now funcs[id] = JqFunc(name: f.name, at: f.at, params: f.params, body: body)
+    now self.funcs = funcs
+
+  fn addEdge(mut self, from: int, to: int):
+    mut edge_from = self.edge_from
+    now self.edge_from = []
+    now edge_from.push(from)
+    now self.edge_from = edge_from
+    mut edge_to = self.edge_to
+    now self.edge_to = []
+    now edge_to.push(to)
+    now self.edge_to = edge_to
+
+  fn addPending(mut self, failure: QueryError):
+    mut pending = self.pending
+    now self.pending = []
+    now pending.push(JqPending(owner: self.owner, failure: failure))
+    now self.pending = pending
+
+  fn addGlobal(mut self, node: int):
+    mut nodes = self.global_nodes
+    now self.global_nodes = []
+    now nodes.push(node)
+    now self.global_nodes = nodes
+    mut owners = self.global_owners
+    now self.global_owners = []
+    now owners.push(self.owner)
+    now self.global_owners = owners
+
+  // The functions the top level calls, directly or through other
+  // functions: live[id] is true for each.
+  fn liveFunctions(self) -> List<bool>:
+    // callees[k] lists the functions that owner k - 1 calls.
+    mut callees: List<List<int>> = [[]]
+    mut live: List<bool> = []
+    for _ in self.funcs:
+      now live.push(false)
+      now callees.push([])
+    let i = 0
+    while i < self.edge_from.length():
+      k = (self.edge_from.get(i) ?: -1).add(1, saturate)
+      if k >= 0 and k < callees.length():
+        mut list = callees.get(k) ?: []
+        now callees[k] = []
+        now list.push(self.edge_to.get(i) ?: -1)
+        now callees[k] = list
+      now i = i.add(1, saturate)
+    // A worklist from the top level; each function enters it once.
+    mut work: List<int> = [-1]
+    while work.length() > 0:
+      from = work.get(work.length().sub(1, saturate)) ?: break
+      now work.pop()
+      for to in callees.get(from.add(1, saturate)) ?: []:
+        if to >= 0 and to < live.length() and not (live.get(to) ?: true):
+          now live[to] = true
+          now work.push(to)
+    live
+
+  // The identifier at the current offset, not consumed.
+  fn word(self) -> str:
+    let end = self.at
+    while jqIdentByte(qByte(self.bytes, end)):
+      now end = end.add(1, saturate)
+    self.source.slice(self.at, end) ?: ""
+
+  // The keyword `name` at the current offset, not followed by an
+  // identifier byte.
+  fn keyword(self, name: str) -> bool:
+    self.word() == name
+
+  fn expect(mut self, c: int, text: str) -> null | QueryError:
+    now self.space()
+    if self.peek() != c: return self.fail("expected `" + text + "`")
+    now self.skip(1)
+    null
+
+  fn expectWord(mut self, name: str) -> null | QueryError:
+    now self.space()
+    if not self.keyword(name): return self.fail("expected `" + name + "`")
+    now self.skip(name.length())
+    null
+
+  // `$name` after `as`, `reduce ... as` or `foreach ... as`.
+  fn variableName(mut self) -> str | QueryError:
+    now self.space()
+    c = self.peek()
+    if c == 91 or c == 123:
+      return self.fail("destructuring patterns are not supported in this jq subset")
+    if c != 36: return self.fail("expected `$name`")
+    now self.skip(1)
+    name = self.word()
+    if name == "": return self.fail("expected a variable name")
+    now self.skip(name.length())
+    name
+
+  // Pipes associate to the right, so each `|` nests one level.
+  fn parsePipe(mut self) -> int | QueryError:
+    now self.space()
+    start = self.at
+    left_result = now self.parseComma()
+    left = left_result!
+    save = self.at
+    now self.space()
+    if self.peek() == 124 and self.peekAt(1) != 61:
+      now self.skip(1)
+      now self.space()
+      entered = now self.enter()
+      entered!
+      right_result = now self.parsePipe()
+      now self.leave()
+      return now self.add(5, start, 0, 0, 0.0, "", [left, right_result!])
+    now self.at = save
+    left
+
+  fn parseComma(mut self) -> int | QueryError:
+    start = self.at
+    first_result = now self.parseAlt()
+    let left = first_result!
+    while true:
+      save = self.at
+      now self.space()
+      if self.peek() != 44:
+        now self.at = save
+        break
+      now self.skip(1)
+      now self.space()
+      right_result = now self.parseAlt()
+      now left = now self.add(6, start, 0, 0, 0.0, "", [left, right_result!])
+    left
+
+  fn parseAlt(mut self) -> int | QueryError:
+    start = self.at
+    left_result = now self.parseAssign()
+    left = left_result!
+    save = self.at
+    now self.space()
+    if self.peek() == 47 and self.peekAt(1) == 47 and self.peekAt(2) != 61:
+      now self.skip(2)
+      now self.space()
+      entered = now self.enter()
+      entered!
+      right_result = now self.parseAlt()
+      now self.leave()
+      return now self.add(7, start, 0, 0, 0.0, "", [left, right_result!])
+    now self.at = save
+    left
+
+  // The assignment operators, which do not chain.
+  fn assignOperator(self) -> (int, int):
+    c = self.peek()
+    d = self.peekAt(1)
+    e = self.peekAt(2)
+    if c == 61 and d != 61: return (0, 1)
+    if c == 124 and d == 61: return (1, 2)
+    if c == 43 and d == 61: return (2, 2)
+    if c == 45 and d == 61: return (3, 2)
+    if c == 42 and d == 61: return (4, 2)
+    if c == 47 and d == 61: return (5, 2)
+    if c == 37 and d == 61: return (6, 2)
+    if c == 47 and d == 47 and e == 61: return (7, 3)
+    return (-1, 0)
+
+  fn parseAssign(mut self) -> int | QueryError:
+    left_result = now self.parseOr()
+    left = left_result!
+    save = self.at
+    now self.space()
+    op_at = self.at
+    (op, width) = self.assignOperator()
+    if op < 0:
+      now self.at = save
+      return left
+    now self.skip(width)
+    now self.space()
+    entered = now self.enter()
+    entered!
+    right_result = now self.parseOr()
+    now self.leave()
+    right = right_result!
+    after = self.at
+    now self.space()
+    (again, _) = self.assignOperator()
+    if again >= 0: return self.fail("assignments do not chain: add parentheses")
+    now self.at = after
+    now self.add(26, op_at, op, 0, 0.0, "", [left, right])
+
+  fn parseOr(mut self) -> int | QueryError:
+    start = self.at
+    first_result = now self.parseAnd()
+    let left = first_result!
+    while true:
+      save = self.at
+      now self.space()
+      if not self.keyword("or"):
+        now self.at = save
+        break
+      now self.skip(2)
+      now self.space()
+      right_result = now self.parseAnd()
+      now left = now self.add(8, start, 0, 0, 0.0, "", [left, right_result!])
+    left
+
+  fn parseAnd(mut self) -> int | QueryError:
+    start = self.at
+    first_result = now self.parseCompare()
+    let left = first_result!
+    while true:
+      save = self.at
+      now self.space()
+      if not self.keyword("and"):
+        now self.at = save
+        break
+      now self.skip(3)
+      now self.space()
+      right_result = now self.parseCompare()
+      now left = now self.add(9, start, 0, 0, 0.0, "", [left, right_result!])
+    left
+
+  fn parseCompare(mut self) -> int | QueryError:
+    left_result = now self.parseAdditive()
+    left = left_result!
+    save = self.at
+    now self.space()
+    op_at = self.at
+    op = jpComparison(self.peek(), self.peekAt(1))
+    if op < 0:
+      now self.at = save
+      return left
+    now self.skip(if op == 2 or op == 4: 1 else: 2)
+    now self.space()
+    right_result = now self.parseAdditive()
+    right = right_result!
+    after = self.at
+    now self.space()
+    if jpComparison(self.peek(), self.peekAt(1)) >= 0:
+      return self.fail("comparisons do not chain: add parentheses")
+    now self.at = after
+    now self.add(10, op_at, op, 0, 0.0, "", [left, right])
+
+  fn parseAdditive(mut self) -> int | QueryError:
+    first_result = now self.parseMultiplicative()
+    let left = first_result!
+    while true:
+      save = self.at
+      now self.space()
+      c = self.peek()
+      if (c != 43 and c != 45) or self.peekAt(1) == 61:
+        now self.at = save
+        break
+      op_at = self.at
+      now self.skip(1)
+      now self.space()
+      right_result = now self.parseMultiplicative()
+      now left = now self.add(24, op_at, if c == 43: 0 else: 1, 0, 0.0, "", [left, right_result!])
+    left
+
+  fn parseMultiplicative(mut self) -> int | QueryError:
+    first_result = now self.parseUnary()
+    let left = first_result!
+    while true:
+      save = self.at
+      now self.space()
+      c = self.peek()
+      d = self.peekAt(1)
+      is_op = c == 42 or c == 37 or (c == 47 and d != 47)
+      if not is_op or d == 61:
+        now self.at = save
+        break
+      op_at = self.at
+      now self.skip(1)
+      now self.space()
+      right_result = now self.parseUnary()
+      op = if:
+        | c == 42: 2
+        | c == 47: 3
+        | else: 4
+      now left = now self.add(24, op_at, op, 0, 0.0, "", [left, right_result!])
+    left
+
+  // A unary minus before a term that is not a number literal.
+  fn parseUnary(mut self) -> int | QueryError:
+    now self.space()
+    start = self.at
+    if self.peek() == 45 and not qDigit(self.peekAt(1)):
+      now self.skip(1)
+      entered = now self.enter()
+      entered!
+      body_result = now self.parseUnary()
+      now self.leave()
+      return now self.add(25, start, 0, 0, 0.0, "", [body_result!])
+    now self.parsePostfix(true)
+
+  fn parsePostfix(mut self, allow_as: bool) -> int | QueryError:
+    now self.space()
+    primary_result = now self.parsePrimary()
+    let term = primary_result!
+    while true:
+      save = self.at
+      now self.space()
+      c = self.peek()
+      if c == 63 and self.peekAt(1) == 47 and self.peekAt(2) == 47:
+        return self.fail("`?//` is not supported in this jq subset")
+      if c == 63 and self.peekAt(1) != 47:
+        now self.skip(1)
+        // `?` after `.a`, `[e]`, `[]` or `[i:j]` covers that step only:
+        // errors from the term before it still stop the program, as in jq.
+        marked = now self.markOptional(term)
+        if not marked: now term = now self.add(4, save, 0, 0, 0.0, "", [term])
+        continue
+      if c == 46:
+        d = self.peekAt(1)
+        if jqIdentFirst(d) or d == 34:
+          now self.skip(1)
+          field_result = now self.parseField(term)
+          now term = field_result!
+          continue
+        if d == 91:
+          now self.skip(1)
+          bracket_result = now self.parseBracket(term)
+          now term = bracket_result!
+          continue
+      if c == 91:
+        bracket_result = now self.parseBracket(term)
+        now term = bracket_result!
+        continue
+      if allow_as and self.keyword("as"): return now self.parseBinding(term, save)
+      now self.at = save
+      break
+    term
+
+  // `term as $name | body`: the body runs to the end of the enclosing pipe.
+  fn parseBinding(mut self, term: int, start: int) -> int | QueryError:
+    now self.skip(2)
+    name_result = now self.variableName()
+    name = name_result!
+    expected = now self.expect(124, "|")
+    expected!
+    entered = now self.enter()
+    entered!
+    slot = now self.bind(name)
+    body_result = now self.parsePipe()
+    now self.unbind()
+    now self.leave()
+    now self.add(16, start, slot, 0, 0.0, "", [term, body_result!])
+
+  // After the `.` of `.name` or `."name"`.
+  fn parseField(mut self, target: int) -> int | QueryError:
+    start = self.at.sub(1, saturate)
+    if self.peek() == 34:
+      (name, end) = qString(self.source, self.bytes, self.at, true)!
+      now self.at = end
+      return now self.add(1, start, 0, 0, 0.0, name, [target])
+    name = self.word()
+    now self.skip(name.length())
+    now self.add(1, start, 0, 0, 0.0, name, [target])
+
+  // `[]`, `[e]` or `[from:to]` after a term.
+  fn parseBracket(mut self, target: int) -> int | QueryError:
+    entered = now self.enter()
+    entered!
+    start = self.at
+    now self.skip(1)
+    now self.space()
+    if self.peek() == 93:
+      now self.skip(1)
+      now self.leave()
+      return now self.add(3, start, 0, 0, 0.0, "", [target])
+    if self.peek() == 58:
+      now self.skip(1)
+      from = now self.leaf(11, start)
+      to_result = now self.parsePipe()
+      to = to_result!
+      closed = now self.expect(93, "]")
+      closed!
+      now self.leave()
+      return now self.add(14, start, 0, 0, 0.0, "", [target, from, to])
+    key_result = now self.parsePipe()
+    key = key_result!
+    now self.space()
+    if self.peek() == 58:
+      now self.skip(1)
+      now self.space()
+      let to = -1
+      if self.peek() == 93:
+        now to = now self.leaf(11, self.at)
+      else:
+        to_result = now self.parsePipe()
+        now to = to_result!
+      closed = now self.expect(93, "]")
+      closed!
+      now self.leave()
+      return now self.add(14, start, 0, 0, 0.0, "", [target, key, to])
+    if self.peek() != 93: return self.fail("expected `]`")
+    now self.skip(1)
+    now self.leave()
+    now self.add(2, start, 0, 0, 0.0, "", [target, key])
+
+  // A string literal at the current offset, with `\(...)` interpolation,
+  // as a literal node or an interpolation node with format `format`.
+  fn parseString(mut self, format: int) -> int | QueryError:
+    start = self.at
+    let at = start.add(1, saturate)
+    mut kids: List<int> = []
+    let raw = ""
+    let segment = at
+    let interpolated = false
+    while true:
+      c = qByte(self.bytes, at)
+      if c < 0: return QueryError(at: start, message: "unterminated string literal")
+      if c == 34: break
+      if c == 92 and qByte(self.bytes, at.add(1, saturate)) == 40:
+        now raw = raw + (self.source.slice(segment, at) ?: "")
+        text = jqDecodeSegment(raw, start)!
+        now kids.push(now self.add(11, start, 3, 0, 0.0, text, []))
+        now raw = ""
+        now self.at = at.add(2, saturate)
+        entered = now self.enter()
+        entered!
+        expr_result = now self.parsePipe()
+        expr = expr_result!
+        now self.space()
+        if self.peek() != 41: return self.fail("expected `)` to close `\\(`")
+        now self.leave()
+        now kids.push(expr)
+        now at = self.at.add(1, saturate)
+        now segment = at
+        now interpolated = true
+        continue
+      if c == 92:
+        e = qByte(self.bytes, at.add(1, saturate))
+        if e < 0: return QueryError(at: start, message: "unterminated string literal")
+        if (
+          not (
+            e == 34
+            or e == 92
+            or e == 47
+            or e == 98
+            or e == 102
+            or e == 110
+            or e == 114
+            or e == 116
+            or e == 117
+          )
+        ):
+          return QueryError(at: at, message: "invalid escape in a string literal")
+        now at = at.add(2, saturate)
+        continue
+      if c < 32:
+        // jq accepts a raw control character; JSON needs it escaped.
+        now raw = raw + (self.source.slice(segment, at) ?: "") + jqControlEscape(c)
+        now at = at.add(1, saturate)
+        now segment = at
+        continue
+      now at = at.add(1, saturate)
+    now raw = raw + (self.source.slice(segment, at) ?: "")
+    text = jqDecodeSegment(raw, start)!
+    now self.at = at.add(1, saturate)
+    if not interpolated and format == 0: return now self.add(11, start, 3, 0, 0.0, text, [])
+    now kids.push(now self.add(11, start, 3, 0, 0.0, text, []))
+    now self.add(22, start, format, 0, 0.0, "", kids)
+
+  // `{...}`.
+  fn parseObject(mut self) -> int | QueryError:
+    start = self.at
+    entered = now self.enter()
+    entered!
+    now self.skip(1)
+    mut kids: List<int> = []
+    now self.space()
+    if self.peek() == 125:
+      now self.skip(1)
+      now self.leave()
+      return now self.add(21, start, 0, 0, 0.0, "", kids)
+    while true:
+      now self.space()
+      key_at = self.at
+      c = self.peek()
+      let key = -1
+      let shorthand = -1
+      if c == 36:
+        now self.skip(1)
+        name = self.word()
+        if name == "__loc__": return self.fail("`$__loc__` is not supported in this jq subset")
+        now self.skip(name.length())
+        now key = now self.add(11, key_at, 3, 0, 0.0, name, [])
+        now shorthand = now self.variable(name, key_at)
+      else:
+        if c == 34:
+          string_result = now self.parseString(0)
+          now key = string_result!
+          kn = (
+            self.nodes.get(key)
+            ?: QNode(kind: -1, at: 0, a: 0, b: 0, num: 0.0, str: "", kids: [])
+          )
+          identity = now self.leaf(0, key_at)
+          now shorthand = now self.add(2, key_at, 0, 0, 0.0, "", [identity, key])
+          if kn.kind == 11: now shorthand = now self.add(1, key_at, 0, 0, 0.0, kn.str, [identity])
+        else:
+          if c == 40:
+            now self.skip(1)
+            key_result = now self.parsePipe()
+            now key = key_result!
+            closed = now self.expect(41, ")")
+            closed!
+          else:
+            if c == 64:
+              return self.fail("a format as an object key is not supported in this jq subset")
+            if not jqIdentFirst(c): return self.fail("expected an object key")
+            name = self.word()
+            now self.skip(name.length())
+            now key = now self.add(11, key_at, 3, 0, 0.0, name, [])
+            identity = now self.leaf(0, key_at)
+            now shorthand = now self.add(1, key_at, 0, 0, 0.0, name, [identity])
+      now self.space()
+      let value = -1
+      if self.peek() == 58:
+        now self.skip(1)
+        now self.space()
+        value_result = now self.parseObjectValue()
+        now value = value_result!
+      else:
+        if shorthand < 0: return self.fail("expected `:` after a computed object key")
+        now value = shorthand
+      now kids.push(key)
+      now kids.push(value)
+      now self.space()
+      if self.peek() == 44:
+        now self.skip(1)
+        continue
+      if self.peek() == 125:
+        now self.skip(1)
+        break
+      return self.fail("expected `,` or `}`")
+    now self.leave()
+    now self.add(21, start, 0, 0, 0.0, "", kids)
+
+  // An object value: terms joined by `|`, without `,`.
+  fn parseObjectValue(mut self) -> int | QueryError:
+    start = self.at
+    first_result = now self.parseAlt()
+    let left = first_result!
+    while true:
+      save = self.at
+      now self.space()
+      if self.peek() != 124 or self.peekAt(1) == 61:
+        now self.at = save
+        break
+      now self.skip(1)
+      right_result = now self.parseAlt()
+      now left = now self.add(5, start, 0, 0, 0.0, "", [left, right_result!])
+    left
+
+  // `$name`: a local in scope, or a global given to the run.
+  fn variable(mut self, name: str, at: int) -> int:
+    let slot = self.scope.length().sub(1, saturate)
+    while slot >= 0:
+      if (self.scope.get(slot) ?: "") == name: return now self.add(15, at, slot, 0, 0.0, name, [])
+      now slot = slot.sub(1, saturate)
+    node = now self.add(15, at, 0, 1, 0.0, name, [])
+    now self.addGlobal(node)
+    node
+
+  fn parseIf(mut self, start: int) -> int | QueryError:
+    entered = now self.enter()
+    entered!
+    cond_result = now self.parsePipe()
+    cond = cond_result!
+    then_word = now self.expectWord("then")
+    then_word!
+    then_result = now self.parsePipe()
+    branch = then_result!
+    now self.space()
+    let other = -1
+    if self.keyword("elif"):
+      elif_at = self.at
+      now self.skip(4)
+      nested = now self.parseIf(elif_at)
+      now other = nested!
+      now self.leave()
+      return now self.add(17, start, 0, 0, 0.0, "", [cond, branch, other])
+    if self.keyword("else"):
+      now self.skip(4)
+      else_result = now self.parsePipe()
+      now other = else_result!
+    else:
+      now other = now self.leaf(0, self.at)
+    end_word = now self.expectWord("end")
+    end_word!
+    now self.leave()
+    now self.add(17, start, 0, 0, 0.0, "", [cond, branch, other])
+
+  // `reduce` (kind 18) or `foreach` (kind 19), after the keyword.
+  fn parseFold(mut self, kind: int, start: int) -> int | QueryError:
+    entered = now self.enter()
+    entered!
+    source_result = now self.parsePostfix(false)
+    source = source_result!
+    as_word = now self.expectWord("as")
+    as_word!
+    name_result = now self.variableName()
+    name = name_result!
+    opened = now self.expect(40, "(")
+    opened!
+    init_result = now self.parsePipe()
+    init = init_result!
+    first_semicolon = now self.expect(59, ";")
+    first_semicolon!
+    slot = now self.bind(name)
+    update_result = now self.parsePipe()
+    update = update_result!
+    mut kids = [source, init, update]
+    if kind == 19:
+      now self.space()
+      if self.peek() == 59:
+        now self.skip(1)
+        extract_result = now self.parsePipe()
+        now kids.push(extract_result!)
+      else:
+        now kids.push(now self.leaf(0, self.at))
+    now self.unbind()
+    closed = now self.expect(41, ")")
+    closed!
+    now self.leave()
+    now self.add(kind, start, slot, 0, 0.0, "", kids)
+
+  fn parsePrimary(mut self) -> int | QueryError:
+    start = self.at
+    c = self.peek()
+    if c == 46:
+      d = self.peekAt(1)
+      if d == 46:
+        now self.skip(2)
+        return now self.leaf(27, start)
+      identity = now self.leaf(0, start)
+      now self.skip(1)
+      if jqIdentFirst(d) or d == 34:
+        field = now self.parseField(identity)
+        return field
+      return identity
+    if c == 91:
+      entered = now self.enter()
+      entered!
+      now self.skip(1)
+      now self.space()
+      if self.peek() == 93:
+        now self.skip(1)
+        now self.leave()
+        return now self.add(13, start, 0, 0, 0.0, "", [])
+      body_result = now self.parsePipe()
+      body = body_result!
+      now self.space()
+      if self.peek() != 93: return self.fail("expected `]`")
+      now self.skip(1)
+      now self.leave()
+      return now self.add(13, start, 0, 0, 0.0, "", [body])
+    if c == 123: return now self.parseObject()
+    if c == 40:
+      entered = now self.enter()
+      entered!
+      now self.skip(1)
+      now self.space()
+      body_result = now self.parsePipe()
+      body = body_result!
+      now self.space()
+      if self.peek() != 41: return QueryError(at: start, message: "missing `)`")
+      now self.skip(1)
+      now self.leave()
+      return body
+    if c == 34: return now self.parseString(0)
+    if c == 64:
+      now self.skip(1)
+      name = self.word()
+      format = jqFormat(name)
+      if format < 0: return QueryError(at: start, message: "@" + name + " is not a valid format")
+      now self.skip(name.length())
+      save = self.at
+      now self.space()
+      if self.peek() == 34: return now self.parseString(format)
+      now self.at = save
+      return now self.add(23, start, format, 0, 0.0, "", [])
+    if c == 36:
+      now self.skip(1)
+      name = self.word()
+      if name == "": return self.fail("expected a variable name")
+      if name == "__loc__":
+        return QueryError(at: start, message: "`$__loc__` is not supported in this jq subset")
+      now self.skip(name.length())
+      return now self.variable(name, start)
+    if qDigit(c) or (c == 45 and qDigit(self.peekAt(1))):
+      (value, end) = qNumber(self.source, self.bytes, start)!
+      text = self.source.slice(start, end) ?: ""
+      now self.at = end
+      return now self.add(11, start, 2, 0, value, text, [])
+    if jqIdentFirst(c):
+      name = self.word()
+      if name == "true" or name == "false" or name == "null":
+        now self.skip(name.length())
+        if name == "true": return now self.add(11, start, 1, 1, 0.0, "", [])
+        if name == "false": return now self.add(11, start, 1, 0, 0.0, "", [])
+        return now self.add(11, start, 0, 0, 0.0, "", [])
+      if jqUnsupported(name):
+        return QueryError(at: start, message: "`" + name + "` is not supported in this jq subset")
+      if jqReserved(name): return self.fail("expected a jq expression")
+      now self.skip(name.length())
+      if name == "def": return now self.parseDef(start)
+      if name == "if": return now self.parseIf(start)
+      if name == "reduce": return now self.parseFold(18, start)
+      if name == "foreach": return now self.parseFold(19, start)
+      if name == "try": return now self.parseTry(start)
+      return now self.parseCall(name, start)
+    if c == 63 and self.peekAt(1) == 47 and self.peekAt(2) == 47:
+      return self.fail("`?//` is not supported in this jq subset")
+    self.fail("expected a jq expression")
+
+  // `try body`, `try body catch handler`; body and handler are postfix
+  // terms, as in jq.
+  fn parseTry(mut self, start: int) -> int | QueryError:
+    entered = now self.enter()
+    entered!
+    body_result = now self.parsePostfix(false)
+    body = body_result!
+    save = self.at
+    now self.space()
+    if self.keyword("catch"):
+      now self.skip(5)
+      handler_result = now self.parsePostfix(false)
+      handler = handler_result!
+      now self.leave()
+      return now self.add(20, start, 0, 1, 0.0, "", [body, handler])
+    now self.at = save
+    now self.leave()
+    identity = now self.leaf(0, start)
+    now self.add(20, start, 0, 0, 0.0, "", [body, identity])
+
+  // `def name: body; rest` or `def name(params): body; rest`, after the
+  // keyword. The function is in scope in its own body, so it can recurse,
+  // and in `rest`, which runs to the end of the enclosing pipe. A `$name`
+  // parameter binds `$name` to each output of the argument, and is also
+  // the filter `name`, as in jq.
+  fn parseDef(mut self, start: int) -> int | QueryError:
+    now self.space()
+    name = self.word()
+    if name == "" or not jqIdentFirst(self.peek()) or jqKeyword(name):
+      return self.fail("expected a function name after `def`")
+    now self.skip(name.length())
+    mut params: List<bool> = []
+    mut names: List<str> = []
+    now self.space()
+    if self.peek() == 40:
+      now self.skip(1)
+      while true:
+        now self.space()
+        let value = false
+        if self.peek() == 36:
+          now self.skip(1)
+          now value = true
+        param = self.word()
+        if param == "" or not jqIdentFirst(self.peek()) or jqKeyword(param):
+          return self.fail("expected a parameter name")
+        now self.skip(param.length())
+        now params.push(value)
+        now names.push(param)
+        now self.space()
+        if self.peek() == 59:
+          now self.skip(1)
+          continue
+        if self.peek() != 41: return self.fail("expected `;` or `)`")
+        now self.skip(1)
+        break
+    colon = now self.expect(58, ":")
+    colon!
+    entered = now self.enter()
+    entered!
+    id = now self.declare(JqFunc(name: name, at: start, params: params, body: -1))
+    outer_names = self.fscope.length()
+    outer_vars = self.scope.length()
+    outer_owner = self.owner
+    // The body sees the function itself, then its parameters, in the order
+    // jqCallUser builds the callee's closures.
+    now self.pushName(name, params.length(), id)
+    for param in names:
+      now self.pushName(param, 0, -1)
+    let k = 0
+    for param in names:
+      if params.get(k) ?: false: now self.bind(param)
+      now k = k.add(1, saturate)
+    now self.owner = id
+    body_result = now self.parsePipe()
+    body = body_result!
+    now self.owner = outer_owner
+    now self.popNames(outer_names)
+    now self.unbindTo(outer_vars)
+    semicolon = now self.expect(59, ";")
+    semicolon!
+    now self.setBody(id, body)
+    now self.space()
+    now self.pushName(name, params.length(), id)
+    rest_result = now self.parsePipe()
+    now self.popNames(outer_names)
+    now self.leave()
+    now self.add(28, start, id, 0, 0.0, name, [rest_result!])
+
+  // A call: the innermost defined function or filter parameter with this
+  // name and arity, else a builtin. Arguments are separated by `;`.
+  fn parseCall(mut self, name: str, start: int) -> int | QueryError:
+    mut args: List<int> = []
+    if self.peek() == 40:
+      entered = now self.enter()
+      entered!
+      now self.skip(1)
+      while true:
+        now self.space()
+        arg_result = now self.parsePipe()
+        now args.push(arg_result!)
+        now self.space()
+        if self.peek() == 59:
+          now self.skip(1)
+          continue
+        if self.peek() != 41: return self.fail("expected `)`")
+        now self.skip(1)
+        break
+      now self.leave()
+    arity = args.length()
+    mut arities: List<int> = []
+    let slot = self.fscope.length().sub(1, saturate)
+    while slot >= 0:
+      entry = self.fscope.get(slot) ?: break
+      if entry.name == name:
+        if entry.arity == arity:
+          if entry.func < 0: return now self.add(30, start, slot, 0, 0.0, name, [])
+          now self.addEdge(self.owner, entry.func)
+          return now self.add(29, start, slot, entry.func, 0.0, name, args)
+        now arities.push(entry.arity)
+      now slot = slot.sub(1, saturate)
+    id = jqBuiltin(name, arity)
+    if id >= 0: return now self.add(12, start, id, 0, 0.0, name, args)
+    arity_message = jqArityMessage(name, arities)
+    message = if arity_message != "": arity_message else: "unknown function `" + name + "`"
+    // Refused only if the program calls the function this call is in.
+    now self.addPending(QueryError(at: start, message: message))
+    now self.add(12, start, -1, 0, 0.0, name, args)
+
+// A literal segment of a string, as written between its quotes, decoded by
+// lsc/json: the escapes were checked by the parser.
+fn jqDecodeSegment(raw: str, start: int) -> str | QueryError:
+  decoded = json.parse("\"" + raw + "\"")
+  if decoded is json.JsonError: return QueryError(at: start, message: "invalid string literal")
+  value = decoded.string(decoded.root())
+  if value is json.JsonError: return QueryError(at: start, message: "invalid string literal")
+  value
+
+fn jqControlEscape(c: int) -> str:
+  hex = "0123456789abcdef"
+  high = c / 16
+  low = c % 16
+  return (
+    "\\u00"
+    + (hex.slice(high, high.add(1, saturate)) ?: "0")
+    + (hex.slice(low, low.add(1, saturate)) ?: "0")
+  )
+
+// "`name` takes one argument", when `name` is a builtin or a defined
+// function (arities `defined`) with another arity; "" when it is neither.
+fn jqArityMessage(name: str, defined: List<int>) -> str:
+  mut arities: List<int> = []
+  let k = 0
+  let most = 3
+  for d in defined:
+    if d > most: now most = d
+  while k <= most:
+    if jqBuiltin(name, k) >= 0 or defined.contains(k): now arities.push(k)
+    now k = k.add(1, saturate)
+  if arities.length() == 0: return ""
+  if arities.length() == 1:
+    only = arities.get(0) ?: 0
+    words = if only:
+      | == 0: "takes no arguments"
+      | == 1: "takes one argument"
+      | == 2: "takes two arguments"
+      | == 3: "takes three arguments"
+      | else: "takes " + only.text() + " arguments"
+    return "`" + name + "` " + words
+  let listed = ""
+  for arity in arities:
+    if listed != "": now listed = listed + ", "
+    now listed = listed + name + "/" + arity.text()
+  "`" + name + "` is defined as " + listed
+
+// A compiled jq program. One compile serves any number of documents.
+pub struct Jq:
+  program: str
+  nodes: List<QNode>
+  root: int
+  // The `def`s, by id.
+  funcs: List<JqFunc>
+  // The nodes of global variables (`$name` with no binding) in code the
+  // program can run.
+  globals: List<int>
+
+  // The program's outputs with the document's root as input, in jq's
+  // order. A runtime error (jq's "Cannot index number with ...") is a
+  // QueryError at the offset of the failing expression in the program.
+  fn run(self, doc: json.Doc) -> List<Value> | QueryError:
+    self.runAt(doc, doc.root())
+
+  // The same with node `node` of the document as input.
+  fn runAt(self, doc: json.Doc, node: int) -> List<Value> | QueryError:
+    self.runWith(doc, ref(node), jqOptions())
+
+  // The same with any input value, and the globals and limits of
+  // `options` (`--arg`, `--argjson`, `now`, the step budget).
+  fn runWith(self, doc: json.Doc, input: Value, options: JqOptions) -> List<Value> | QueryError:
+    mut ctx = jqContext(self, doc, options, [])
+    mut out: List<Value> = []
+    result = jqEval(mut ctx, jqEmptyEnv(), self.root, input, mut out)
+    if result is QueryError: return result
+    out
+
+// Compile a jq program in the subset docs/l3-jsonpath.md gives. An empty
+// program is `.`, as in jq.
+pub fn jq(program: str) -> Jq | QueryError:
+  mut parser = JqParser(
+    source: program
+    bytes: program.bytes()
+    at: 0
+    depth: 0
+    nodes: []
+    depths: []
+    failure: null
+    scope: []
+    fscope: []
+    funcs: []
+    owner: -1
+    edge_from: []
+    edge_to: []
+    pending: []
+    global_nodes: []
+    global_owners: []
+  )
+  now parser.space()
+  if parser.at >= parser.bytes.length():
+    root = now parser.add(0, 0, 0, 0, 0.0, "", [])
+    return Jq(program: program, nodes: parser.nodes, root: root, funcs: [], globals: [])
+  root_result = now parser.parsePipe()
+  root = root_result!
+  now parser.space()
+  if parser.at < parser.bytes.length(): return parser.fail("unexpected text after the program")
+  // jq drops the functions the program never calls before it resolves
+  // names, so an undefined name or variable inside one is no error.
+  live = parser.liveFunctions()
+  let first: QueryError | null = null
+  for p in parser.pending:
+    if p.owner >= 0 and not (live.get(p.owner) ?: false): continue
+    if first is QueryError and first.at <= p.failure.at: continue
+    now first = p.failure
+  if first is QueryError: return first
+  failure = parser.failure
+  if failure is QueryError: return failure
+  mut globals: List<int> = []
+  let i = 0
+  while i < parser.global_nodes.length():
+    owner = parser.global_owners.get(i) ?: -1
+    if owner < 0 or (live.get(owner) ?: false): now globals.push(parser.global_nodes.get(i) ?: -1)
+    now i = i.add(1, saturate)
+  Jq(program: program, nodes: parser.nodes, root: root, funcs: parser.funcs, globals: globals)

@@ -1,0 +1,383 @@
+// `fs.glob`, the third file of the hidden `fs` module (fs_listing.lsc
+// says what the module is). lsc2 joins this file to fs_listing.lsc only
+// for a program that calls `fs.glob` (compiler/lsc2/modules.lsc,
+// `hiddenModules`). It uses fs_listing.lsc's `listInfo`.
+//
+// A pattern is `/`-separated segments, each matched against the names of
+// one directory: `*` any run of characters, `?` one character, `[abc]`,
+// `[a-z]` and `[!a-z]` (or `[^a-z]`) one character of a set, `\` before a
+// character that character itself, and a segment `**` alone any number of
+// directories, none included. A segment with none of these is a literal
+// name, which the glob asks `fs.info` for instead of listing its
+// directory. A wildcard matches a name that starts with `.` only where its
+// segment starts with `.` too, and `**` neither enters nor matches such a
+// name: the shell's rule, so `*` leaves out `.git` and `.*` finds it.
+//
+// Each step is a call of `listInfo` or `fs.info`, so each is checked
+// against the caller's `fs.under` narrowings as `fs.walk`'s are. Without
+// `follow`, the glob enters no link: a link matches as a name, as
+// `fs.walk` gives it, but no segment after it goes through it. Each match
+// is resolved again with `fs.info(path, follow: true)` as it is at the
+// end, and one that leads out of the narrowing, a link or an entry
+// swapped for one, makes the whole glob that `SandboxError`, never a
+// silent skip. The paths are
+// a snapshot, as `fs.list`'s names are: each later call under the
+// narrowing checks its path again. With `follow`, a link to a directory is entered
+// as that directory, and one that leads out fails the glob the same way;
+// `**` does not enter a directory again through a link that leads back
+// into one it is inside, though the link itself still matches.
+
+// One directory the glob still has to match: its path relative to `dir`
+// ("" for `dir` itself), its path as given (`dir`, "/" and the relative
+// one), the index of the segment that matches its entries, and, with
+// `follow`, the device and inode of each directory on the way down, as
+// "device:inode", which `**` checks before it enters a link.
+struct GlobStep:
+  rel: str
+  path: str
+  at: int
+  inside: List<str>
+
+// The paths under `dir` that `pattern` matches, relative to `dir`, sorted
+// by bytes, each once. `dir` that is missing or no directory, a directory
+// below it that fails to list, and a match that leads out of an `fs.under`
+// narrowing make the result that `IoError`; an entry removed after its
+// directory was listed and before the glob checks it is left out, while
+// one removed after that check is still given (the paths are a snapshot). A pattern that is empty, starts or ends with
+// `/`, holds an empty, `.` or `..` segment (escaped too), `**` inside a
+// segment, or a `[` with no `]` is an `InvalidError`.
+pub fn glob[fs.read](dir: str, pattern: str, follow: bool) -> List<str> | IoError:
+  written = pattern.split("/")
+  bad = globPatternError(pattern, written)
+  if bad != "": return InvalidError(message: bad, path: dir)
+  // `**/**` is `**`: a run of them is one.
+  segments = globCollapsed(written)
+  mut found: List<str> = []
+  // Each match once, and each state (a directory and the segment that
+  // matches its entries) gone through once: without this, `**` segments,
+  // even apart (`**/a/**/a/**`), reach one directory by many routes and
+  // the work grows as their product. The same
+  // relative path is the same chain of directories, so a state's `inside`
+  // (for `follow`) is the same on every route to it.
+  mut matched = Set<str>()
+  mut visited = Set<str>()
+  // `dir` must be a directory, whatever the pattern: a literal pattern
+  // never lists it, so its error would be lost. With
+  // `follow`, it is the first directory the glob is inside.
+  top <= fs.info(dir, follow: true)
+  if top is IoError: return top
+  if top.kind != "dir": return NotDirError(message: "not a directory", path: dir)
+  inside = if follow: [globId(top)] else: []
+  mut steps: List<GlobStep> = [GlobStep(rel: "", path: dir, at: 0, inside: inside)]
+  while steps.length() > 0:
+    step = (now steps.pop()) ?: break
+    fresh = now visited.add(f'${step.at}:${step.rel}')
+    if not fresh: continue
+    segment = segments.get(step.at) ?: continue
+    next = step.at.add(1, saturate)
+    last = next >= segments.length()
+    literal = globLiteral(segment)
+    if literal is str:
+      path = globJoined(step.path, literal)
+      info <= fs.info(path)
+      if info is IoError:
+        if info is NotFoundError or info is NotDirError: continue
+        return info
+      entry = DirEntry(name: literal, path: path, info: info)
+      rel = globJoined(step.rel, literal)
+      if last:
+        kept_match <= globChecked(entry)
+        if kept_match is IoError: return kept_match
+        if kept_match:
+          first = now matched.add(rel)
+          if first: now found.push(rel)
+        continue
+      entered <= globEnter(step, entry, follow, false)
+      if entered is IoError: return entered
+      if entered is GlobStep: now steps.push(GlobStep(...entered, rel: rel, at: next))
+      continue
+    twice = segment == "**"
+    // `**` matching no directory: the next segment matches here.
+    if twice and not last:
+      now steps.push(GlobStep(...step, at: next))
+    entries <= listInfo(step.path)
+    if entries is IoError:
+      // A directory below `dir` removed, or replaced by what is no
+      // directory, since its parent was listed is left out, as a removed
+      // match is (`globChecked`) and as the literal branch leaves it.
+      if step.rel != "" and (entries is NotFoundError or entries is NotDirError):
+        continue
+      return entries
+    dotted = segment.startsWith(".") or segment.startsWith("\\.")
+    points = segment.codePoints()
+    for entry in entries:
+      if entry.name.startsWith(".") and (twice or not dotted): continue
+      if not twice and not globMatch(points, entry.name.codePoints()): continue
+      rel = globJoined(step.rel, entry.name)
+      // `**` last matches every entry below, at every depth.
+      if last:
+        kept_match <= globChecked(entry)
+        if kept_match is IoError: return kept_match
+        if kept_match:
+          first = now matched.add(rel)
+          if first: now found.push(rel)
+        if not twice: continue
+      entered <= globEnter(step, entry, follow, twice)
+      if entered is IoError: return entered
+      if entered is GlobStep:
+        // `**` goes on below with itself, another segment with the next.
+        at = if twice: step.at else: next
+        now steps.push(GlobStep(...entered, rel: rel, at: at))
+  found.sorted()
+
+// The step into `entry`, a directory the glob goes on in, or null where it
+// does not: a file, a link without `follow`, a link with `follow` that
+// leads to no directory or to nothing, and, for `**` (`twice`), one that
+// leads back into a directory the glob is inside. A segment other than
+// `**` goes one level down, so the pattern's length bounds it, and it may
+// go back up through a link. With `follow`, a link out of an `fs.under`,
+// one the program may not resolve, and one whose resolving fails any
+// other way (a loop of links among them) is that error.
+fn globEnter[fs.read](
+  step: GlobStep
+  entry: DirEntry
+  follow: bool
+  twice: bool
+) -> GlobStep | null | IoError:
+  let info = entry.info
+  if info.kind == "link":
+    if not follow: return null
+    target <= fs.info(entry.path, follow: true)
+    // A link out of the narrowing, or to what the program may not read,
+    // fails the glob; a dangling link (nothing at the end, or a file on
+    // the way) leads nowhere to enter. Any other failure fails the glob
+    // rather than leave a subtree out in silence: EIO, EMFILE, a chain past 40 links, and a loop
+    // of links, which the runtime gives as the same failed I/O, so a loop the glob would
+    // go through is that error too.
+    if target is NotFoundError or target is NotDirError:
+      return null
+    if target is IoError: return target
+    now info = target
+  if info.kind != "dir": return null
+  if not follow: return GlobStep(rel: "", path: entry.path, at: 0, inside: [])
+  id = globId(info)
+  if twice and entry.info.kind == "link" and step.inside.contains(id): return null
+  GlobStep(rel: "", path: entry.path, at: 0, inside: [...step.inside, id])
+
+// `segments` with each run of `**` segments made one.
+fn globCollapsed(segments: List<str>) -> List<str>:
+  mut out: List<str> = []
+  for segment in segments:
+    if segment == "**" and (out.get(out.length().sub(1, saturate)) ?: "") == "**": continue
+    now out.push(segment)
+  out
+
+// A directory's identity, its device and inode, as `GlobStep.inside`
+// holds it.
+fn globId(info: FileInfo) -> str:
+  f'${info.device}:${info.inode}'
+
+// A match, checked once more under the caller's narrowing as it is now,
+// whatever its listing said (an entry may have become a link since):
+// resolved with `fs.info(path, follow: true)`, a `SandboxError` there, a
+// link that leads out of an `fs.under`, is the glob's. True keeps the
+// match, false leaves it out. A `NotFoundError` or `NotDirError` there is
+// either a link that leads nowhere, which matches as `fs.walk` gives it
+// (under a narrowing `fs.info` gives such a link as a `SandboxError`, as
+// what it leads to can't be shown to be inside, and the glob fails), or
+// an entry removed since its directory was listed, which is left out:
+// `fs.info(path)`, which follows no link, tells them
+// apart. Any other failure keeps the match as it is. The paths the glob
+// gives are a snapshot: what is at one can change after the glob, and
+// each later call under the narrowing checks it again.
+fn globChecked[fs.read](entry: DirEntry) -> bool | IoError:
+  target <= fs.info(entry.path, follow: true)
+  if target is SandboxError: return target
+  if not (target is NotFoundError or target is NotDirError): return true
+  own <= fs.info(entry.path)
+  if own is SandboxError: return own
+  // Something at the name, a link or what replaced the removed entry,
+  // matches; nothing there, or no directory on the way, is a removal.
+  not (own is NotFoundError or own is NotDirError)
+
+// Why `pattern`, split at "/" into `segments`, is not a glob pattern, or
+// "".
+fn globPatternError(pattern: str, segments: List<str>) -> str:
+  if pattern == "": return "the glob pattern is empty"
+  if pattern.startsWith("/"):
+    return f'the glob pattern ${pattern} starts with /: it is relative to the directory'
+  for segment in segments:
+    if segment == "":
+      return f'the glob pattern ${pattern} has an empty segment: write each / once, and none at the end'
+    // An escaped `\.\.` is `..` too.
+    named = globLiteral(segment) ?: ""
+    if named == "." or named == "..":
+      return f'the glob pattern ${pattern} has a ${named} segment: give that directory as the first argument'
+    if segment != "**" and globDoubleStar(segment.codePoints()):
+      return f'the glob pattern ${pattern} has ** inside a segment: ** stands alone between slashes'
+    if not globClosed(segment.codePoints()): return f'the glob pattern ${pattern} has a [ with no ]'
+  ""
+
+// Whether `points` holds two wildcard stars in a row, read as matching
+// reads them: a star after `\` is a literal one, and stars inside a set
+// (`[**]`) are its members, so `\**.txt` and `[**]` are fine and `a**b`
+// is not.
+fn globDoubleStar(points: List<uint32>) -> bool:
+  let at = 0
+  while at < points.length():
+    c = points.get(at) ?: break
+    if c == 92:
+      now at = at.add(2, saturate)
+      continue
+    if c == 91:
+      end = globSetEnd(points, at)
+      if end >= 0:
+        now at = end.add(1, saturate)
+        continue
+    if c == 42 and (points.get(at.add(1, saturate)) ?: 0) == 42: return true
+    now at = at.add(1, saturate)
+  false
+
+// Whether every `[` in `points` that starts a set is closed.
+fn globClosed(points: List<uint32>) -> bool:
+  let at = 0
+  while at < points.length():
+    c = points.get(at) ?: break
+    if c == 92:
+      now at = at.add(2, saturate)
+      continue
+    if c == 91:
+      end = globSetEnd(points, at)
+      if end < 0: return false
+      now at = end.add(1, saturate)
+      continue
+    now at = at.add(1, saturate)
+  true
+
+// The index of the `]` that closes the set opening at `start`, or -1. A
+// `]` right after `[`, or after `[!` or `[^`, is in the set.
+fn globSetEnd(points: List<uint32>, start: int) -> int:
+  let at = start.add(1, saturate)
+  first = points.get(at) ?: return -1
+  if first == 33 or first == 94: now at = at.add(1, saturate)
+  if (points.get(at) ?: 0) == 93: now at = at.add(1, saturate)
+  while at < points.length():
+    c = points.get(at) ?: break
+    if c == 92:
+      now at = at.add(2, saturate)
+      continue
+    if c == 93: return at
+    now at = at.add(1, saturate)
+  -1
+
+// The name `segment` stands for, with each `\` escape taken, or null where
+// it holds a wildcard (`*`, `?` or `[`).
+fn globLiteral(segment: str) -> str | null:
+  if segment == "**": return null
+  if (
+    not (
+      segment.contains("*")
+      or segment.contains("?")
+      or segment.contains("[")
+      or segment.contains("\\")
+    )
+  ):
+    return segment
+  let out = ""
+  let escaped = false
+  for c in segment.chars():
+    if escaped:
+      now out = out + c
+      now escaped = false
+      continue
+    if c == "\\":
+      now escaped = true
+      continue
+    if c == "*" or c == "?" or c == "[": return null
+    now out = out + c
+  if escaped: now out = out + "\\"
+  out
+
+// Whether the segment `p` matches the whole name `s`, both as code points.
+// A `*` that fails resumes one character on from the last one, so a match
+// takes time in the product of the two lengths at most.
+fn globMatch(p: List<uint32>, s: List<uint32>) -> bool:
+  let pi = 0
+  let si = 0
+  let star = -1
+  let resume = 0
+  while si < s.length():
+    c = s.get(si) ?: return false
+    pc = p.get(pi)
+    if pc is uint32:
+      if pc == 42:
+        now star = pi
+        now resume = si
+        now pi = pi.add(1, saturate)
+        continue
+      took = globOne(p, pi, c)
+      if took > 0:
+        now pi = pi.add(took, saturate)
+        now si = si.add(1, saturate)
+        continue
+    if star < 0: return false
+    now pi = star.add(1, saturate)
+    now resume = resume.add(1, saturate)
+    now si = resume
+  while (p.get(pi) ?: 0) == 42:
+    now pi = pi.add(1, saturate)
+  pi >= p.length()
+
+// How many code points of `p` at `pi` match the one character `c`: 1 for
+// `?` or a plain character, 2 for an escape, a set's length for a set,
+// and 0 where they do not match `c`.
+fn globOne(p: List<uint32>, pi: int, c: uint32) -> int:
+  pc = p.get(pi) ?: return 0
+  if pc == 63: return 1
+  if pc == 92:
+    escaped = p.get(pi.add(1, saturate)) ?: 92
+    if escaped == c: return 2
+    return 0
+  if pc == 91:
+    end = globSetEnd(p, pi)
+    if end < 0:
+      if c == 91: return 1
+      return 0
+    if globInSet(p, pi, end, c): return end.sub(pi, saturate).add(1, saturate)
+    return 0
+  if pc == c: return 1
+  0
+
+// Whether `c` is in the set from `[` at `start` to `]` at `end`. A `\`
+// anywhere in the set, a range's ends included, takes the next character
+// as itself, so `[\-a]` is `-` or `a` and `[a-\z]` is `a` to `z`.
+fn globInSet(p: List<uint32>, start: int, end: int, c: uint32) -> bool:
+  let at = start.add(1, saturate)
+  first = p.get(at) ?: return false
+  negated = first == 33 or first == 94
+  if negated: now at = at.add(1, saturate)
+  let hit = false
+  while at < end:
+    let lo = p.get(at) ?: break
+    if lo == 92:
+      now at = at.add(1, saturate)
+      now lo = p.get(at) ?: break
+    let hi = lo
+    dash = at.add(1, saturate)
+    if (p.get(dash) ?: 0) == 45 and dash.add(1, saturate) < end:
+      let high_at = dash.add(1, saturate)
+      let high = p.get(high_at) ?: lo
+      if high == 92 and high_at.add(1, saturate) < end:
+        now high_at = high_at.add(1, saturate)
+        now high = p.get(high_at) ?: lo
+      now hi = high
+      now at = high_at
+    if c >= lo and c <= hi: now hit = true
+    now at = at.add(1, saturate)
+  hit != negated
+
+// `dir`, "/" and `name`, or `name` alone where `dir` is "", with no second
+// "/" after a `dir` that ends in one.
+fn globJoined(dir: str, name: str) -> str:
+  if dir == "": return name
+  if dir.endsWith("/"): dir + name else: dir + "/" + name

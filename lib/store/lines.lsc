@@ -1,0 +1,430 @@
+import json
+
+// lsc/store's plain line log: an append-only file of lines, JSON lines or
+// plain text, with no header, hash or other format of the store's own, so
+// a file a program already writes opens as it is and its bytes stay the
+// same (stdlib piece 2: the torn tails that tools repaired by hand, the
+// survey's "the same fixes, rebuilt per tool": a deploy log, a follow-up
+// job's record, a mail ledger, a chat journal).
+//
+// A line is the bytes before a "\n". The bytes after the last "\n", when
+// there are any, are a torn tail: an append cut short (a crash, a full
+// disk, a SIGKILL mid-write). Nothing here drops one silently. A reader
+// gets it apart (Lines.torn); a writer repairs it by the caller's rule
+// before its append (TornRule) and is told what it did (TornFix), for the
+// caller to say:
+// - TornEnd(mark:): the torn bytes stay, closed into a line of their own with
+//   `mark` and "\n". A deploy tool ends one with " (torn)", so a cut id can
+//   never be closed into another whole one.
+// - `.cut`: the torn bytes are first written to `<path>.dropped-<now_ms>`
+//   (mode 0600; file and folder synced), and only then is the file cut
+//   back to its last "\n" and synced, so a crash between the steps leaves
+//   the bytes in both places, never in neither.
+// - TornEnd(mark:, whole_json: true): as TornEnd, but a torn tail that is
+//   one whole JSON object (json.parseStrict, an object; within a mail ledger's
+//   64 KiB look-back, see wholeJsonReads) is a
+//   record whose line end alone was lost, so a bare "\n" closes it and it
+//   still reads; any other tail gets the mark. A mail triage ledger's
+//   rule, byte for byte (its appendJsonLine, as a colleague asked).
+// A torn tail that is only "\r" (a CRLF file cut after its CR) is torn like
+// any other: TornEnd closes it into the line "\r<mark>", `.cut` moves the "\r".
+//
+// One append is one write of the whole batch through O_APPEND
+// (fs.appendBytes), then an fsync of the file; a new or empty file's
+// folder is synced before anything is written to it, so a call that fails
+// there writes nothing and the next call syncs it again. So a line is
+// durable when the call returns. A second writer that skips the lock
+// never lands inside a batch, but it can lose a batch to this one's
+// cut-back after a failed write, or race its torn-tail repair: a safety
+// net, not a substitute for the lock. There is no lock here: a program
+// with more than one writer of a file holds lsc/store's lock (lock.lsc)
+// around its appends. A write or sync that fails cuts the file back to
+// its size before the append, so a failed append leaves no torn line of
+// its own (a cut-back that fails too is said: NotAppended). There is no
+// compaction either. A program that
+// rewrites its file whole (by fs.writeAtomic) repairs its tail first with
+// repairLineLog.
+//
+// readLineLog reads the whole file into memory: meant for logs under about
+// 64 MB. A bigger log belongs on the store's own log (log.lsc), whose
+// replay reads a piece at a time (a mail daemon's 418 MB log, say).
+//
+// Native only, as fs.open's handles and syncs are.
+
+// End a torn tail: its bytes stay, closed into a line of their own with
+// `mark` and "\n", or with "\n" alone when `whole_json` and the tail is one
+// whole JSON object (see the top).
+pub struct TornEnd:
+  mark: str = ""
+  whole_json: bool = false
+
+// How a torn tail is repaired before an append (see the top): ended
+// (TornEnd) or cut (`.cut`).
+pub type TornRule = TornEnd | .cut
+
+// The lines of a file: `whole`, each complete line's bytes without its
+// "\n" (a line need not be UTF-8: `.textLossy()` or `.text()` is the
+// caller's); `torn`, the bytes after the last "\n", or null when the file
+// ends with one or is empty; `size`, its bytes.
+pub struct Lines:
+  whole: List<Bytes>
+  torn: Bytes | null = null
+  size: int
+
+// What a repair did: the rule it applied, the torn bytes' count, and for
+// `.cut` the file they were kept in.
+pub struct TornFix:
+  rule: TornRule
+  bytes: int
+  kept_in: str = ""
+  // A TornEnd with whole_json that closed a whole JSON object with "\n"
+  // alone (no mark).
+  closed_whole: bool = false
+
+// An append done: the file's size after it, and the repair made first, or
+// null when the file ended whole.
+pub struct Appended:
+  size: int
+  torn: TornFix | null = null
+
+// An append or repair that failed (`error`) after its repair began (`torn`,
+// null when there was none), so the repair is still reported: a cut's bytes
+// are in `torn.kept_in`, and a TornEnd's mark line is in the file, whatever
+// failed after. With `cut_failed`, a cut's bytes were kept in
+// `torn.kept_in` but cutting them from the file failed, so they are in
+// both. The batch's lines were not appended: a failed write or sync cut the
+// file back, unless that cut-back failed too (`lines_may_remain`, said in
+// `message`), when the lines may be in the file and appending them again
+// could write them twice.
+pub error struct NotAppended:
+  message: str
+  error: IoError
+  torn: TornFix | null = null
+  lines_may_remain: bool = false
+  cut_failed: bool = false
+
+fn notAppended(
+  e: IoError
+  torn: TornFix | null
+  may_remain: bool = false
+  cut_failed: bool = false
+) -> NotAppended:
+  said = if torn is TornFix and cut_failed:
+    f'; its torn tail (${torn.bytes} bytes) was kept in ${torn.kept_in}, but cutting it from the file failed, so it is still there'
+  elif torn is TornFix:
+    f'; its torn tail was repaired first (${torn.bytes} bytes${if torn.kept_in != "": ", kept in " + torn.kept_in else: ""})'
+  else:
+    ""
+  left = if may_remain:
+    "; the cut back to the size before the append failed too, so the lines may be in the file"
+  else:
+    ""
+  NotAppended(
+    message: e.message + said + left
+    error: e
+    torn: torn
+    lines_may_remain: may_remain
+    cut_failed: cut_failed
+  )
+
+// Faults for tests alone (as log.lsc's LogFault): a failed append write;
+// a failed sync after it or after a repair alone; a failed cut-back after
+// either; a failed cut of a torn tail after its bytes are kept; a failed
+// sync after that cut; a failed folder sync of a new file.
+struct LineFault:
+  write_fail: bool = false
+  sync_fail: bool = false
+  back_fail: bool = false
+  cut_fail: bool = false
+  cut_sync_fail: bool = false
+  dir_sync_fail: bool = false
+
+// The file at `path` as lines, read whole as bytes into memory, so meant
+// for logs under about 64 MB (see the top). A missing file is empty:
+// Lines(whole: [], size: 0).
+pub fn readLineLog[fs.read](path: str) -> Lines | IoError:
+  read <= fs.readBytes(path)
+  if read is NotFoundError: return Lines(whole: [], size: 0)
+  if read is IoError: return read
+  linesOf(read)
+
+// `bytes` as lines (readLineLog).
+pub fn linesOf(bytes: Bytes) -> Lines:
+  mut whole: List<Bytes> = []
+  let start = 0
+  let i = 0
+  n = bytes.length()
+  while i < n:
+    if (bytes.get(i) ?: 0) == 10:
+      now whole.push(bytes.slice(start, i) ?: Bytes())
+      now start = i.add(1, saturate)
+    now i = i.add(1, saturate)
+  torn = if start < n: bytes.slice(start, n) else: null
+  Lines(whole: whole, torn: torn, size: n)
+
+// Appends `lines` to the file at `path`, each with its "\n", in one
+// O_APPEND write, then fsyncs the file (and its folder when this made the
+// file). A torn tail is repaired first by `rule` and reported
+// (Appended.torn); an error after that repair is a NotAppended, which
+// reports it too. A line that holds "\n" or "\r" is a LogError, and
+// nothing is written; so is an empty line, since it is no record in a
+// JSON-lines file and is most often a caller's bug; so is a TornEnd mark
+// that holds a line end. A new file gets `mode`; an existing one keeps its
+// own. A write or sync that fails cuts the file back to its size before
+// the append (after the repair); a new or empty file's folder is synced
+// before anything is written to it, so its failure writes nothing.
+pub fn appendLineLog[fs, clock](
+  path: str
+  lines: List<str>
+  rule: TornRule
+  mode: int = 0o600
+) -> Appended | NotAppended | IoError | LogError:
+  got <= appendWith(path, lines, rule, mode, LineFault())
+  got
+
+fn appendWith[fs, clock](
+  path: str
+  lines: List<str>
+  rule: TornRule
+  mode: int
+  ff: LineFault
+) -> Appended | NotAppended | IoError | LogError:
+  for l in lines:
+    if l == "" or l.contains("\n") or l.contains("\r"):
+      return LogError(
+        message: f'${path}: a line to append is empty or holds a line end; nothing was written'
+      )
+  bad = markWhy(path, rule)
+  if bad is LogError: return bad
+  there <= fs.exists(path)
+  if not (there is bool and there):
+    created <= fs.appendBytes(path, Bytes(), mode: mode)
+    if created is IoError: return created
+  h <= fs.open(path, write: true, create: false, noFollow: true)
+  let f = h!
+  // A new or empty file's folder is synced before anything is written to
+  // it, whoever made the file: a call whose sync fails writes nothing, and
+  // the next call, finding the file still empty, syncs it again. That
+  // covers a call killed between the create and the sync too, and removes
+  // nothing.
+  empty <= f.size()
+  if empty is IoError:
+    now f.close()
+    return empty
+  if empty == 0:
+    let dir_synced: null | IoError = OtherIoError(message: "folder sync failed (a test's fault)")
+    if not ff.dir_sync_fail:
+      d <= fs.syncDir(dirOf(path))
+      now dir_synced = d
+    if dir_synced is IoError:
+      now f.close()
+      return dir_synced
+  fixed <= repairOpen(path, f, rule, ff)
+  if fixed is IoError or fixed is NotAppended:
+    now f.close()
+    return fixed
+  torn = if fixed is TornFix: fixed else: null
+  sized <= f.size()
+  if sized is IoError:
+    now f.close()
+    return notAppended(sized, torn)
+  let size = sized
+  if lines.length() > 0:
+    bytes = lines.map(l => l + "\n").join("").bytes()
+    let wrote: null | IoError = OtherIoError(message: "write failed (a test's fault)")
+    if not ff.write_fail:
+      w <= fs.appendBytes(path, bytes)
+      now wrote = w
+    if wrote is IoError:
+      back <= cutBack(f, size, ff)
+      now f.close()
+      return notAppended(wrote, torn, may_remain: back is IoError)
+    let synced: null | IoError = OtherIoError(message: "sync failed (a test's fault)")
+    if not ff.sync_fail:
+      sy <= f.sync(full: true)
+      now synced = sy
+    if synced is IoError:
+      back <= cutBack(f, size, ff)
+      now f.close()
+      return notAppended(synced, torn, may_remain: back is IoError)
+    now size = size.add(bytes.length(), saturate)
+  elif torn is TornFix:
+    sy <= syncOr(f, ff)
+    if sy is IoError:
+      now f.close()
+      return notAppended(sy, torn)
+  now f.close()
+  Appended(size: size, torn: torn)
+
+// Cuts `f` back to `size` after a failed append, or a cut-back fault's
+// error.
+fn cutBack(f: FileHandle, size: int, ff: LineFault) -> null | IoError:
+  if ff.back_fail: return OtherIoError(message: "cut-back failed (a test's fault)")
+  t <= f.truncate(size)
+  t
+
+// `f.sync(full: true)`, or a sync fault's error.
+fn syncOr(f: FileHandle, ff: LineFault) -> null | IoError:
+  if ff.sync_fail: return OtherIoError(message: "sync failed (a test's fault)")
+  s <= f.sync(full: true)
+  s
+
+// Repairs a torn tail of the file at `path` by `rule`, synced, and says
+// what it did; null when the file ends whole, is empty or is missing. For
+// a program that rewrites its file whole (fs.writeAtomic) rather than
+// appending: it repairs first, then reads the file back. An error after
+// the repair is a NotAppended that carries it (its name is shared with
+// appendLineLog's; no lines are involved).
+pub fn repairLineLog[fs, clock](
+  path: str
+  rule: TornRule
+) -> TornFix | null | NotAppended | IoError | LogError:
+  got <= repairWith(path, rule, LineFault())
+  got
+
+fn repairWith[fs, clock](
+  path: str
+  rule: TornRule
+  ff: LineFault
+) -> TornFix | null | NotAppended | IoError | LogError:
+  bad = markWhy(path, rule)
+  if bad is LogError: return bad
+  h <= fs.open(path, write: true, create: false, noFollow: true)
+  if h is NotFoundError: return null
+  let f = h!
+  fixed <= repairOpen(path, f, rule, ff)
+  if fixed is TornFix:
+    s <= syncOr(f, ff)
+    if s is IoError:
+      now f.close()
+      return notAppended(s, fixed)
+  now f.close()
+  fixed
+
+// The repair itself, on the open file `f`: a cut is synced here, an end
+// is left for the caller to sync. Once a cut's bytes are kept, a failure
+// is a NotAppended naming the file they were kept in.
+fn repairOpen[fs, clock](
+  path: str
+  f: FileHandle
+  rule: TornRule
+  ff: LineFault
+) -> TornFix | null | NotAppended | IoError:
+  sized <= f.size()
+  if sized is IoError: return sized
+  if sized == 0: return null
+  last <= f.readAt(sized.sub(1, saturate), 1)
+  if last is IoError: return last
+  if (last.get(0) ?: 10) == 10: return null
+  good <= lastLineEnd(f, sized)
+  if good is IoError: return good
+  torn_bytes = sized.sub(good, saturate)
+  if rule is TornEnd:
+    let close = rule.mark + "\n"
+    let whole = false
+    if rule.whole_json and wholeJsonReads(good, torn_bytes):
+      tail <= f.readAt(good, torn_bytes)
+      if tail is IoError: return tail
+      if isWholeJsonObject(tail):
+        now close = "\n"
+        now whole = true
+    w <= f.writeAt(sized, close.bytes())
+    if w is IoError:
+      back <= f.truncate(sized)
+      if back is IoError:
+        return OtherIoError(
+          message: (
+            w.message
+            + "; ending the torn tail failed and so did the cut back, so part of the mark may be in the file"
+          )
+        )
+      return w
+    return TornFix(rule: rule, bytes: torn_bytes, closed_whole: whole)
+  rest <= f.readAt(good, torn_bytes)
+  if rest is IoError: return rest
+  // Kept first (fs.writeAtomic syncs the file and its folder), then cut
+  // and synced: a crash between leaves the bytes in both places.
+  named <= droppedName(path, clock.nowMs())
+  kept = named!
+  w <= fs.writeAtomic(kept, rest, mode: 0o600)
+  if w is IoError: return w
+  fix = TornFix(rule: rule, bytes: torn_bytes, kept_in: kept)
+  let cut: null | IoError = OtherIoError(message: "truncate failed (a test's fault)")
+  if not ff.cut_fail:
+    c <= f.truncate(good)
+    now cut = c
+  if cut is IoError: return notAppended(cut, fix, cut_failed: true)
+  let s: null | IoError = OtherIoError(message: "sync failed (a test's fault)")
+  if not ff.cut_sync_fail:
+    sy <= f.sync(full: true)
+    now s = sy
+  if s is IoError: return notAppended(s, fix)
+  fix
+
+// A dropped file's name for `path` at `now_ms` that no file has yet:
+// `<path>.dropped-<now_ms>`, or with `.2`, `.3` and on after it, so two
+// cuts in one millisecond never write over each other's bytes. A name it
+// can't check is the error, never taken as free, so kept bytes are never
+// written over.
+fn droppedName[fs.read](path: str, now_ms: int) -> str | IoError:
+  base = f'${path}.dropped-${now_ms}'
+  let name = base
+  let n = 1
+  while true:
+    there <= fs.exists(name)
+    if there is IoError: return there
+    if not there: return name
+    now n = n.add(1, saturate)
+    now name = base + "." + n.text()
+  name
+
+// The offset just past the last "\n" in the first `size` bytes of `f`, 0
+// when there is none: read back from the end, a piece at a time.
+fn lastLineEnd(f: FileHandle, size: int) -> int | IoError:
+  let end = size
+  while end > 0:
+    n = end.min(64 * 1024)
+    from = end.sub(n, saturate)
+    got <= f.readAt(from, n)
+    if got is IoError: return got
+    let i = got.length().sub(1, saturate)
+    while i >= 0:
+      if (got.get(i) ?: 0) == 10: return from.add(i, saturate).add(1, saturate)
+      now i = i.sub(1, saturate)
+    now end = from
+  0
+
+// A LogError for a TornEnd mark that holds a line end, else null.
+fn markWhy(path: str, rule: TornRule) -> LogError | null:
+  if rule is TornEnd and (rule.mark.contains("\n") or rule.mark.contains("\r")):
+    return LogError(message: f'${path}: a torn-line mark holds a line end; nothing was written')
+  null
+
+fn dirOf(path: str) -> str:
+  at = path.lastIndexOf("/") ?: return "."
+  if at == 0: return "/"
+  path.slice(0, at) ?: "."
+
+// The look-back of TornEnd's whole_json: 64 KiB, a mail ledger's
+// tail limit.
+fn wholeJsonMaxBytes() -> int:
+  65_536
+
+// Whether whole_json reads a torn tail of `torn_bytes` starting at `good`
+// as a possible record, as that ledger's reader does: it reads the file's
+// last 64 KiB, so a tail shorter than that is all in its window, and one
+// of exactly 64 KiB is only when it is the whole file (its window then
+// starts at the file's start); a 64 KiB tail after earlier lines, or a
+// longer one, is marked.
+fn wholeJsonReads(good: int, torn_bytes: int) -> bool:
+  max = wholeJsonMaxBytes()
+  torn_bytes < max or (good == 0 and torn_bytes == max)
+
+// Whether `tail` is one whole JSON object (UTF-8, json.parseStrict, its
+// root an object), as that ledger's reader reads its last line.
+fn isWholeJsonObject(tail: Bytes) -> bool:
+  text = tail.text()
+  if text is Utf8Error: return false
+  doc = json.parseStrict(text)
+  if doc is json.JsonError: return false
+  doc.kind(doc.root()) == "object"

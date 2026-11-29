@@ -1,0 +1,1476 @@
+// lsc/jobs's model: River's job records, states and rules, as functions
+// over a State that do no I/O. The clock's
+// readings, the backoff's jitter and each lease token's hash come in as
+// arguments, so the tests need no clock and a replay of the log gives the
+// same state.
+//
+// Each rule takes the state by value and gives the changes it decided,
+// as log records (Change). In the same service call the server hands them
+// to the store's writer and, once the writer has taken them, applies them
+// (`now st.apply(c, mono_ms)`); it answers once the store has synced them. A record holds the result
+// (the job's state, due time and attempts after), never the intent, so
+// a replay runs no rule and draws no jitter again.
+
+import retry
+
+// River's states. A job waits in `scheduled` (until its due time),
+// `available` or `retryable` (until its backoff's due time); runs in
+// `running`; and ends in `completed`, `cancelled` or `discarded`.
+pub type JobState = (
+  .scheduled
+  | .available
+  | .running
+  | .retryable
+  | .completed
+  | .cancelled
+  | .discarded
+)
+
+// The two unique presets. `coalesce` is unique while a job waits (scheduled,
+// available or retryable): a burst of triggers makes one job, and a trigger
+// during a run makes one more after it. `once` is unique in every state until
+// the job is pruned: an idempotent enqueue.
+pub type Uniqueness = .coalesce | .once
+
+// A wait or a deadline in milliseconds: at least 1, since a deadline of
+// 0 could never let a run start and a snooze of 0 is a retry; no upper
+// bound.
+pub type Millis = int in 1..9_223_372_036_854_775_807
+
+// A length in seconds: at least 1, and at most what converts to
+// milliseconds (s * 1000) within an int, the only bound these take.
+pub type Seconds = int in 1..9_223_372_036_854_775
+
+// A caller's unique key for an enqueue.
+pub struct Unique:
+  key: str
+  preset: Uniqueness = .coalesce
+  // River's ByPeriod: the key holds the start of the period, of this many
+  // seconds from the epoch, that the enqueue falls in, so one job a
+  // period.
+  period_s: Seconds | null = null
+
+// A kind as the server's installed config names it (landed code); enqueueJob
+// copies its numbers onto each job.
+pub struct Kind:
+  name: str
+  // Each run's deadline. It has no default, as a built-in wait's deadline has
+  // none (AGENTS.md example 13).
+  timeout_ms: Millis
+  // Runs before the job is discarded. Up to 1,000, so that the backoff's
+  // attempt^4 seconds fits an int's milliseconds.
+  max_attempts: int in 1..1000 = 10
+  // The most a retry waits, in seconds, for a kind that stands in for a
+  // timer; null for River's attempt^4 with no cap.
+  max_backoff_s: Seconds | null = null
+
+// What a caller asks to enqueue.
+pub struct EnqueueRequest:
+  kind: str
+  queue: str = "default"
+  // The job's arguments: JSON text that the kind decodes and checks. A
+  // job carries data, never code.
+  args: str = "{}"
+  unique: Unique | null = null
+  // Run no sooner than this, in ms from the epoch; null to run now.
+  run_at_ms: int | null = null
+
+// A running job's lease.
+pub struct Lease:
+  // The sha256, in hex, of the token the fetch gave the worker. The log
+  // holds this, never the token, which only the worker holds.
+  token_hash: str
+  worker: str
+  leased_ms: int
+  // The worker's first heartbeat was answered, so the attempt counts and
+  // the body may start.
+  started: bool = false
+
+// A job's record.
+pub struct Job:
+  id: int
+  kind: str
+  queue: str
+  args: str
+  state: JobState
+  // Runs started: a run counts at its first heartbeat (startRun).
+  attempt: int in 0..1000 = 0
+  max_attempts: int in 1..1000
+  timeout_ms: Millis
+  max_backoff_s: Seconds | null = null
+  // The kind, the caller's key and its period, joined (uniqueKey), or a
+  // schedule's period key (periodKey); null for a job enqueued with none.
+  unique_key: str | null = null
+  unique_preset: Uniqueness | null = null
+  created_ms: int
+  // When a scheduled or retryable job falls due; for an available one,
+  // when it became available. A fetch takes the earliest first.
+  due_ms: int
+  // When its latest run started.
+  attempted_ms: int | null = null
+  // When it became completed, cancelled or discarded: pruning counts
+  // from here.
+  finished_ms: int | null = null
+  // The latest errors, oldest first, at most errorsKept(): "attempt n:
+  // text" for a run that started, the text alone for an end that ran
+  // nothing (a cancel before the first heartbeat).
+  errors: List<str> = []
+  lease: Lease | null = null
+  // `lsc-jobs cancel` of a running job: its next heartbeat's answer says so.
+  cancel_asked: bool = false
+
+// A body's outcome: an error a body returns is a Retry.
+pub struct Done:
+  note: str = ""
+
+pub struct Retry:
+  message: str
+
+pub struct Cancel:
+  reason: str
+
+// Run again after `ms`, without counting this run (River's JobSnooze).
+pub struct Snooze:
+  ms: Millis
+
+pub type Outcome = Done | Retry | Cancel | Snooze
+
+// The log's records. Each one holds the result of a rule, so applying it
+// needs no rule.
+
+// The first record of every log and of every compacted one: the log's
+// format and the id the next job takes (so pruning the newest jobs never
+// lets an id be used twice).
+pub struct Began:
+  version: int in 1..1000
+  next_id: int
+  at_ms: int
+
+// A job enqueued, whole. A compaction writes each live job this way too,
+// in whatever state it is.
+pub struct Enqueued:
+  job: Job
+
+// A job that is not running made `state`: a deduped enqueue making a
+// retryable job available, `lsc-jobs retry`, `lsc-jobs cancel` of a waiting job.
+pub struct Made:
+  id: int
+  state: JobState
+  due_ms: int
+  attempt: int in 0..1000
+  max_attempts: int in 1..1000
+  at_ms: int
+
+// A fetch leased a waiting job to a worker.
+pub struct Leased:
+  id: int
+  token_hash: str
+  worker: str
+  at_ms: int
+
+// The worker's first heartbeat: the attempt counts.
+pub struct Started:
+  id: int
+  at_ms: int
+
+// A run ended, by its outcome or a rescue: the job's state, due time and
+// attempts after, and the error to keep as written, if any. Its lease
+// ends.
+pub struct Ended:
+  id: int
+  state: JobState
+  due_ms: int
+  attempt: int in 0..1000
+  message: str | null = null
+  at_ms: int
+
+// `lsc-jobs cancel` of a running job.
+pub struct CancelAsked:
+  id: int
+  at_ms: int
+
+// Jobs pruned.
+pub struct Pruned:
+  ids: List<int>
+  at_ms: int
+
+// A periodic schedule's latest enqueued period, which pruning never removes,
+// so a restart or a clock step can't enqueue a period twice.
+pub struct Marked:
+  schedule: str
+  period_ms: int
+
+// The trigger switch (`lsc-jobs triggers off|on [<follower>]`): `name` is a
+// follower, or "*" for every trigger.
+pub struct Switched:
+  name: str
+  on: bool
+  at_ms: int
+
+@wire(tag: "op")
+pub type Change = (
+  Began
+  | Enqueued
+  | Made
+  | Leased
+  | Started
+  | Ended
+  | CancelAsked
+  | Pruned
+  | Marked
+  | Switched
+)
+
+// The log format this package writes (Began.version).
+pub fn logVersion() -> int in 1..1000:
+  1
+
+// How long a running job may go without a heartbeat before a rescue
+// frees it: a worker beats every 10 s.
+pub fn leaseMs() -> int in 30_000..30_000:
+  30_000
+
+// How long a lease whose run never started (no `/v1/start` answered) is
+// held before a rescue frees it: a live worker starts a job it fetched
+// within a second, so a lease still unstarted after 10 s went to a worker
+// that died, or to a fetch whose connection was gone. Harm prevented: a
+// job handed to a dead fetch waiting the full 30 s lease (the kill test's
+// 58 s rescue). When hit, the job is
+// available again at once with no attempt counted, and a late start from
+// the worker that held it gets `lost`.
+pub fn startWindowMs() -> int in 10_000..10_000:
+  10_000
+
+// How long `j`'s lease may go unheard: leaseMs() once its run started,
+// startWindowMs() before.
+fn quietLimitMs(j: Job) -> int:
+  if runStarted(j): leaseMs() else: startWindowMs()
+
+// How long a completed or cancelled job is kept, then a discarded one
+// (River's defaults).
+pub fn keepDoneMs() -> int in 86_400_000..86_400_000:
+  86_400_000
+
+pub fn keepDiscardedMs() -> int in 604_800_000..604_800_000:
+  604_800_000
+
+// How many of a job's errors its record keeps: the latest, so a job that
+// fails 1,000 times doesn't grow its record without end.
+pub fn errorsKept() -> int in 5..5:
+  5
+
+// The most ids one Pruned record holds, so no log line grows without end;
+// pruneJobs gives several records for more.
+pub fn pruneBatch() -> int in 1000..1000:
+  1000
+
+// A running job's heartbeats, on the monotonic clock, in memory only: a
+// heartbeat is not logged. Applying a Leased or Started record sets them
+// to the mono reading its caller passes, and a replay passes its own, so
+// after a restart each running job has a full lease (the start window
+// for one not yet started) from the server's start.
+pub struct Beat:
+  last_mono_ms: int
+  started_mono_ms: int | null = null
+
+// Everything the server knows: each job not yet pruned, the indexes the
+// rules read, each schedule's mark and the trigger switches.
+pub struct State:
+  mut jobs: Map<int, Job>
+  // The id the next enqueue takes.
+  mut next_id: int = 1
+  // Each unique key's jobs, oldest first.
+  mut keyed: Map<str, List<int>>
+  // The jobs waiting: scheduled, available or retryable.
+  mut waiting: Set<int>
+  // The waiting jobs again, by queue and kind (dueKey), each list in
+  // (due_ms, id) order: `ready` the available ones, `timed` the scheduled
+  // and retryable ones, which are due once their due_ms has come. A fetch
+  // walks only the heads of its queues' lists, and the timer reads the
+  // timed heads, so neither grows with the jobs held (a profile
+  // showed a scan and sort of every waiting job per fetch, 16
+  // ms at 30,000).
+  mut ready: Map<str, Slots>
+  mut timed: Map<str, Slots>
+  mut running: Set<int>
+  // The jobs completed, cancelled or discarded.
+  mut finals: Set<int>
+  // The same jobs again by the minute they ended (EndedBy): `done_by` the
+  // completed and cancelled ones, kept keepDoneMs(), `discarded_by` the
+  // discarded ones, kept keepDiscardedMs(). pruneJobs reads each from its
+  // oldest minute only as far as the first not yet old, so it doesn't
+  // grow with the jobs held (the leasescan harness showed a walk of
+  // every final job, 218 ms of core time a minute at 1.2 million).
+  mut done_by: EndedBy = EndedBy()
+  mut discarded_by: EndedBy = EndedBy()
+  mut beats: Map<int, Beat>
+  // Each schedule's latest enqueued period's start.
+  mut marks: Map<str, int>
+  // The trigger switches that are off: followers, and "*" for all.
+  mut off: Set<str>
+
+  // The job with this id, if it is not pruned.
+  fn job(self, id: int) -> Job | null:
+    self.jobs.get(id)
+
+  // Applies one record. `mono_ms` is the monotonic clock's reading when
+  // the record was decided, or when a replay applies it.
+  fn apply(mut self, c: Change, mono_ms: int):
+    if c:
+      | is Began: now self.applyBegan(c)
+      | is Enqueued: now self.applyEnqueued(c, mono_ms)
+      | is Made: now self.applyMade(c, mono_ms)
+      | is Leased: now self.applyLeased(c, mono_ms)
+      | is Started: now self.applyStarted(c, mono_ms)
+      | is Ended: now self.applyEnded(c, mono_ms)
+      | is CancelAsked: now self.applyCancelAsked(c)
+      | is Pruned: now self.applyPruned(c, mono_ms)
+      | is Marked: now self.applyMarked(c)
+      | is Switched: now self.applySwitched(c)
+
+  fn applyBegan(mut self, c: Began):
+    if c.next_id > self.next_id: now self.next_id = c.next_id
+
+  fn applyEnqueued(mut self, c: Enqueued, mono_ms: int):
+    j = c.job
+    old = self.jobs.get(j.id)
+    now self.putJob(j)
+    if j.id >= self.next_id: now self.next_id = j.id.add(1, saturate)
+    if old == null:
+      if k := j.unique_key: now self.addKeyed(k, j.id)
+    now self.place(old, j, mono_ms)
+
+  // A Made record never touches a running job: only its run's end does.
+  fn applyMade(mut self, c: Made, mono_ms: int):
+    old = self.jobs.get(c.id) ?: return
+    if old.state == .running: return
+    mut j = old
+    now j.state = c.state
+    now j.due_ms = c.due_ms
+    now j.attempt = c.attempt
+    now j.max_attempts = c.max_attempts
+    now j.finished_ms = if isFinal(c.state): c.at_ms else: null
+    now self.putJob(j)
+    now self.place(old, j, mono_ms)
+
+  fn applyLeased(mut self, c: Leased, mono_ms: int):
+    old = self.jobs.get(c.id) ?: return
+    mut j = old
+    now j.state = .running
+    now j.lease = Lease(token_hash: c.token_hash, worker: c.worker, leased_ms: c.at_ms)
+    now j.cancel_asked = false
+    now self.putJob(j)
+    now self.place(old, j, mono_ms)
+
+  fn applyStarted(mut self, c: Started, mono_ms: int):
+    old = self.jobs.get(c.id) ?: return
+    l = old.lease ?: return
+    mut j = old
+    now j.lease = Lease(...l, started: true)
+    now j.attempt = old.attempt.add(1, saturate).min(1000)
+    now j.attempted_ms = c.at_ms
+    now self.putJob(j)
+    now self.setBeat(c.id, Beat(last_mono_ms: mono_ms, started_mono_ms: mono_ms))
+
+  fn applyEnded(mut self, c: Ended, mono_ms: int):
+    old = self.jobs.get(c.id) ?: return
+    mut j = old
+    now j.state = c.state
+    now j.due_ms = c.due_ms
+    now j.attempt = c.attempt
+    now j.lease = null
+    now j.cancel_asked = false
+    now j.finished_ms = if isFinal(c.state): c.at_ms else: null
+    if m := c.message: now j.errors = keptErrors(old.errors, m)
+    now self.putJob(j)
+    now self.place(old, j, mono_ms)
+
+  fn applyCancelAsked(mut self, c: CancelAsked):
+    old = self.jobs.get(c.id) ?: return
+    if old.state != .running: return
+    mut j = old
+    now j.cancel_asked = true
+    now self.putJob(j)
+
+  fn applyPruned(mut self, c: Pruned, mono_ms: int):
+    for id in c.ids:
+      if old := self.jobs.get(id):
+        now self.place(old, null, mono_ms)
+        if k := old.unique_key: now self.dropKeyed(k, id)
+        now self.dropJob(id)
+
+  fn applyMarked(mut self, c: Marked):
+    mut marks = self.marks
+    now self.marks = Map<str, int>()
+    now marks[c.schedule] = c.period_ms
+    now self.marks = marks
+
+  fn applySwitched(mut self, c: Switched):
+    mut off = self.off
+    now self.off = Set<str>()
+    if c.on: now off.remove(c.name) else: now off.add(c.name)
+    now self.off = off
+
+  // A heartbeat answered .ok (beatRun): the running job's lease starts
+  // its quiet limit (quietLimitMs) again.
+  fn heard(mut self, id: int, mono_ms: int):
+    if b := self.beats.get(id): now self.setBeat(id, Beat(...b, last_mono_ms: mono_ms))
+
+  // The records that rebuild this state from nothing, for a compaction:
+  // a Began with the next id, each job as it is, each mark and each
+  // switch that is off. Beats are not records: a replay of the snapshot
+  // starts each running job's lease again.
+  fn snapshot(self) -> List<Change>:
+    mut cs: List<Change> = [Began(version: logVersion(), next_id: self.next_id, at_ms: 0)]
+    for _, j in self.jobs:
+      now cs.push(Enqueued(job: j))
+    for name, period_ms in self.marks:
+      now cs.push(Marked(schedule: name, period_ms: period_ms))
+    for name in self.off:
+      now cs.push(Switched(name: name, on: false, at_ms: 0))
+    cs
+
+  // Each write below takes the map or set out of the state, changes it
+  // and puts it back, so it changes in place rather than as a copy (the
+  // post office's State does the same).
+  fn putJob(mut self, j: Job):
+    mut jobs = self.jobs
+    now self.jobs = Map<int, Job>()
+    now jobs[j.id] = j
+    now self.jobs = jobs
+
+  fn dropJob(mut self, id: int):
+    mut jobs = self.jobs
+    now self.jobs = Map<int, Job>()
+    now jobs.remove(id)
+    now self.jobs = jobs
+
+  fn setBeat(mut self, id: int, b: Beat | null):
+    mut beats = self.beats
+    now self.beats = Map<int, Beat>()
+    if v := b: now beats[id] = v else: now beats.remove(id)
+    now self.beats = beats
+
+  // Moves job `before` (null for a new one) to `after` (null when it is
+  // pruned) in the waiting, running and final indexes, and its beat.
+  fn place(mut self, before: Job | null, after: Job | null, mono_ms: int):
+    let id = 0
+    if b := before: now id = b.id
+    if a := after: now id = a.id
+    state = after?.state
+    mut waiting = self.waiting
+    now self.waiting = Set<int>()
+    mut running = self.running
+    now self.running = Set<int>()
+    mut finals = self.finals
+    now self.finals = Set<int>()
+    now waiting.remove(id)
+    now running.remove(id)
+    now finals.remove(id)
+    if s := state:
+      if isWaiting(s): now waiting.add(id)
+      if s == .running: now running.add(id)
+      if isFinal(s): now finals.add(id)
+    now self.waiting = waiting
+    now self.running = running
+    now self.finals = finals
+    if b := before:
+      if isWaiting(b.state): now self.unindex(b)
+      if isFinal(b.state): now self.unindexFinal(b)
+    if a := after:
+      if isWaiting(a.state): now self.index(a)
+      if isFinal(a.state): now self.indexFinal(a)
+    if after?.state != .running:
+      now self.setBeat(id, null)
+      return
+    a = after ?: return
+    if before?.state == .running and self.beats.has(id): return
+    started: int | null = if (l := a.lease) and l.started: mono_ms else: null
+    now self.setBeat(id, Beat(last_mono_ms: mono_ms, started_mono_ms: started))
+
+  // Adds waiting job `j` to its queue and kind's list, in (due_ms, id)
+  // order.
+  fn index(mut self, j: Job):
+    key = dueKey(j.queue, j.kind)
+    s = Slot(due_ms: j.due_ms, id: j.id)
+    if j.state == .available:
+      mut ready = self.ready
+      now self.ready = Map<str, Slots>()
+      mut sl = (now ready.remove(key)) ?: Slots(xs: [])
+      now sl.add(s)
+      now ready[key] = sl
+      now self.ready = ready
+    else:
+      mut timed = self.timed
+      now self.timed = Map<str, Slots>()
+      mut sl = (now timed.remove(key)) ?: Slots(xs: [])
+      now sl.add(s)
+      now timed[key] = sl
+      now self.timed = timed
+
+  // Takes waiting job `j`, as it was indexed, out of its list.
+  fn unindex(mut self, j: Job):
+    key = dueKey(j.queue, j.kind)
+    s = Slot(due_ms: j.due_ms, id: j.id)
+    if j.state == .available:
+      mut ready = self.ready
+      now self.ready = Map<str, Slots>()
+      mut sl = (now ready.remove(key)) ?: Slots(xs: [])
+      now sl.take(s)
+      if sl.size() > 0: now ready[key] = sl
+      now self.ready = ready
+    else:
+      mut timed = self.timed
+      now self.timed = Map<str, Slots>()
+      mut sl = (now timed.remove(key)) ?: Slots(xs: [])
+      now sl.take(s)
+      if sl.size() > 0: now timed[key] = sl
+      now self.timed = timed
+
+  // Adds final job `j` to done_by or discarded_by, by the minute it ended.
+  // A final job with no finished time (none is made so) is never pruned,
+  // as pruneJobsByWalk skips it, so it goes in neither.
+  fn indexFinal(mut self, j: Job):
+    f = j.finished_ms ?: return
+    if j.state == .discarded:
+      mut e = self.discarded_by
+      now self.discarded_by = EndedBy()
+      now e.add(f, j.id)
+      now self.discarded_by = e
+    else:
+      mut e = self.done_by
+      now self.done_by = EndedBy()
+      now e.add(f, j.id)
+      now self.done_by = e
+
+  // Takes final job `j`, as it was indexed, out of done_by or discarded_by.
+  fn unindexFinal(mut self, j: Job):
+    f = j.finished_ms ?: return
+    if j.state == .discarded:
+      mut e = self.discarded_by
+      now self.discarded_by = EndedBy()
+      now e.take(f, j.id)
+      now self.discarded_by = e
+    else:
+      mut e = self.done_by
+      now self.done_by = EndedBy()
+      now e.take(f, j.id)
+      now self.done_by = e
+
+  fn addKeyed(mut self, key: str, id: int):
+    mut keyed = self.keyed
+    now self.keyed = Map<str, List<int>>()
+    now keyed[key] = (keyed.get(key) ?: []).concat([id])
+    now self.keyed = keyed
+
+  fn dropKeyed(mut self, key: str, id: int):
+    mut keyed = self.keyed
+    now self.keyed = Map<str, List<int>>()
+    ids = (keyed.get(key) ?: []).filter(x => x != id)
+    if ids.length() == 0: now keyed.remove(key) else: now keyed[key] = ids
+    now self.keyed = keyed
+
+// One record, as a list of records.
+fn one(c: Change) -> List<Change>:
+  [c]
+
+// An empty state, as a new log replays to.
+pub fn emptyState() -> State:
+  State(
+    jobs: Map<int, Job>()
+    keyed: Map<str, List<int>>()
+    waiting: Set<int>()
+    ready: Map<str, Slots>()
+    timed: Map<str, Slots>()
+    running: Set<int>()
+    finals: Set<int>()
+    beats: Map<int, Beat>()
+    marks: Map<str, int>()
+    off: Set<str>()
+  )
+
+// State.snapshot's records, built a chunk at a time while the state goes
+// on changing, so the server's core answers calls between chunks rather
+// than freezing for the whole build (a bench showed that at
+// 1.22 million jobs, a one-shot snapshot held the core for about 340 ms,
+// and its slowest second fell to 289 completions against a floor of
+// 300). It holds the state as it was when it began (startSnapshot): the
+// jobs' ids then, in the jobs map's order, and each job a change has
+// touched since, as it was before that change (note, which the caller
+// runs before applying each change). So its records are exactly what
+// State.snapshot() gave at its start, and the changes after it belong
+// in the log after the snapshot, as the compaction's tail.
+pub struct SnapshotBuild:
+  // The jobs' ids when it began, in the jobs map's order, and how many of
+  // them are built.
+  mut ids: List<int>
+  mut at: int = 0
+  // Each job a change touched since it began, as it was then.
+  mut before: Map<int, Job>
+  // The records built so far: the Began, then the jobs in order.
+  mut out: List<Change>
+  // The marks' and switches' records as they were when it began, which
+  // follow the jobs.
+  mut rest: List<Change>
+
+  fn done(self) -> bool:
+    self.at >= self.ids.length()
+
+  // Notes, before `cs` apply to `st`, each job they touch as it is now,
+  // the first time only. Call it with every change applied while the
+  // build runs.
+  fn note(mut self, st: State, cs: List<Change>):
+    if self.done(): return
+    mut before = self.before
+    now self.before = Map<int, Job>()
+    for c in cs:
+      for id in touchedIds(c):
+        if before.has(id): continue
+        if j := st.jobs.get(id): now before[id] = j
+    now self.before = before
+
+  // Builds the records of up to `n` more jobs from `st`.
+  fn step(mut self, st: State, n: int):
+    end = self.at.add(n.max(1), saturate).min(self.ids.length())
+    chunk = self.ids.slice(self.at, end) ?: []
+    mut out = self.out
+    now self.out = []
+    for id in chunk:
+      j = self.before.get(id) ?: st.jobs.get(id) ?: continue
+      now out.push(Enqueued(job: j))
+    now self.out = out
+    now self.at = end
+
+  // The whole snapshot, once done(); the build is left empty.
+  fn take(mut self) -> List<Change>:
+    mut out = self.out
+    now self.out = []
+    for c in self.rest:
+      now out.push(c)
+    now self.rest = []
+    now self.ids = []
+    now self.before = Map<int, Job>()
+    out
+
+// A build of `st`'s snapshot as it is now (SnapshotBuild). Its cost now is
+// one copy of the jobs' ids; the jobs' records come in its steps.
+pub fn startSnapshot(st: State) -> SnapshotBuild:
+  mut rest: List<Change> = []
+  for name, period_ms in st.marks:
+    now rest.push(Marked(schedule: name, period_ms: period_ms))
+  for name in st.off:
+    now rest.push(Switched(name: name, on: false, at_ms: 0))
+  SnapshotBuild(
+    ids: st.jobs.keys()
+    before: Map<int, Job>()
+    out: [Began(version: logVersion(), next_id: st.next_id, at_ms: 0)]
+    rest: rest
+  )
+
+// An empty build, for a server building none.
+pub fn noSnapshotBuild() -> SnapshotBuild:
+  SnapshotBuild(ids: [], before: Map<int, Job>(), out: [], rest: [])
+
+// The jobs a record changes (none for a Began, a Marked or a Switched).
+pub fn touchedIds(c: Change) -> List<int>:
+  if c:
+    | is Began: []
+    | is Enqueued: [c.job.id]
+    | is Made: [c.id]
+    | is Leased: [c.id]
+    | is Started: [c.id]
+    | is Ended: [c.id]
+    | is CancelAsked: [c.id]
+    | is Pruned: c.ids
+    | is Marked: []
+    | is Switched: []
+
+// A job in this state waits to run.
+pub fn isWaiting(s: JobState) -> bool:
+  s == .scheduled or s == .available or s == .retryable
+
+// A job in this state has ended for good, unless `lsc-jobs retry` runs it
+// again.
+pub fn isFinal(s: JobState) -> bool:
+  s == .completed or s == .cancelled or s == .discarded
+
+fn keptErrors(errors: List<str>, latest: str) -> List<str>:
+  all = errors.concat([latest])
+  n = all.length()
+  keep = errorsKept()
+  if n > keep: return all.slice(n.sub(keep, saturate)) ?: all
+  all
+
+// A unique key's first part: the kind, after its length, so where the
+// kind ends is never in doubt, whatever `:` it holds.
+pub fn kindPart(kind: str) -> str:
+  f'${kind.length()}:${kind}'
+
+// The full unique key of a caller's enqueue: the kind (kindPart), `u:`,
+// the period's start in ms from the epoch (`-` with no period), then the
+// caller's key, last, so nothing in it can pass for a period. A
+// schedule's keys are `<kindPart>:p:...` (schedule.lsc, periodKey), and
+// the kind part ends where its length says, so no caller's key, of any
+// kind, can take a schedule's period, and two kinds' callers can't meet.
+pub fn uniqueKey(kind: str, u: Unique, now_ms: int) -> str:
+  if p := u.period_s:
+    period_ms = p * 1000
+    start = (now_ms.max(0) / period_ms).mul(period_ms, saturate)
+    return f'${kindPart(kind)}:u:${start}:${u.key}'
+  f'${kindPart(kind)}:u:-:${u.key}'
+
+// The job a unique enqueue is deduped onto, if one holds the key in a
+// state the preset counts: coalesce counts a waiting job, once any job
+// not yet pruned.
+pub fn dedupeOnto(st: State, key: str, preset: Uniqueness) -> Job | null:
+  for id in st.keyed.getOr(key, []):
+    if j := st.jobs.get(id):
+      if preset == .once: return j
+      if isWaiting(j.state): return j
+  null
+
+// What enqueueJob decided: the records (none for a dedupe that changes
+// nothing), the job's id, and whether it was an existing job's.
+pub struct Enqueue:
+  changes: List<Change>
+  id: int
+  deduped: bool
+
+// Enqueues `req` as a job of `kind`. With a unique key it answers an existing
+// job's id instead, as `preset` counts it, and a dedupe onto a retryable job
+// makes it available at once, since the new event is a reason to try now.
+pub fn enqueueJob(st: State, req: EnqueueRequest, kind: Kind, now_ms: int) -> Enqueue:
+  let key: str | null = null
+  let preset: Uniqueness | null = null
+  if u := req.unique:
+    now key = uniqueKey(req.kind, u, now_ms)
+    now preset = u.preset
+    onto = dedupeOnto(st, uniqueKey(req.kind, u, now_ms), u.preset)
+    if j := onto:
+      if j.state == .retryable:
+        made = one(
+          Made(
+            id: j.id
+            state: .available
+            due_ms: now_ms
+            attempt: j.attempt
+            max_attempts: j.max_attempts
+            at_ms: now_ms
+          )
+        )
+        return Enqueue(changes: made, id: j.id, deduped: true)
+      return Enqueue(changes: [], id: j.id, deduped: true)
+  let state: JobState = .available
+  let due = now_ms
+  if at := req.run_at_ms:
+    if at > now_ms:
+      now state = .scheduled
+      now due = at
+  job = Job(
+    id: st.next_id
+    kind: req.kind
+    queue: req.queue
+    args: req.args
+    state: state
+    max_attempts: kind.max_attempts
+    timeout_ms: kind.timeout_ms
+    max_backoff_s: kind.max_backoff_s
+    unique_key: key
+    unique_preset: preset
+    created_ms: now_ms
+    due_ms: due
+  )
+  cs: List<Change> = [Enqueued(job: job)]
+  Enqueue(changes: cs, id: job.id, deduped: false)
+
+// Ended jobs by the minute they ended (State.done_by, discarded_by): each
+// minute's ids, and the minutes in order. Adding or taking a job costs a
+// set's add or remove, whatever order the jobs come in: a replay adds them
+// in id order, not end order, and a sorted list of the jobs themselves
+// made a replay of 1.2 million ended jobs 4.6 times slower (replaybench: 1.19 s to 5.5 s). The minutes list is short
+// (1,440 minutes for done_by's day, 10,080 for discarded_by's week), so
+// its rare insert out of order is cheap.
+pub struct EndedBy:
+  mut minutes: List<int> = []
+  mut ids: Map<int, Set<int>> = Map<int, Set<int>>()
+  mut count: int = 0
+
+  // How many jobs it holds.
+  fn size(self) -> int:
+    self.count
+
+  // Adds job `id`, which ended at `finished_ms`.
+  fn add(mut self, finished_ms: int, id: int):
+    m = endMinute(finished_ms)
+    mut ids = self.ids
+    now self.ids = Map<int, Set<int>>()
+    mut set = (now ids.remove(m)) ?: Set<int>()
+    if set.length() == 0:
+      mut ms = self.minutes
+      now self.minutes = []
+      // lowerBoundInt gives 0 to ms.length() already; the clamp and the
+      // check, always true, are only what lets the compiler prove the
+      // insert in bounds (lsc's bounds check refuses it without them), as
+      // in Slots.add.
+      i = lowerBoundInt(ms, m).clamp(0, ms.length())
+      if i <= ms.length(): now ms.insert(i, m)
+      now self.minutes = ms
+    if not set.has(id):
+      now set.add(id)
+      now self.count = self.count.add(1, saturate)
+    now ids[m] = set
+    now self.ids = ids
+
+  // Takes out job `id`, which ended at `finished_ms`, if it holds it.
+  fn take(mut self, finished_ms: int, id: int):
+    m = endMinute(finished_ms)
+    mut ids = self.ids
+    now self.ids = Map<int, Set<int>>()
+    mut set = (now ids.remove(m)) ?: Set<int>()
+    if set.has(id):
+      now set.remove(id)
+      now self.count = self.count.sub(1, saturate).max(0)
+    if set.length() > 0:
+      now ids[m] = set
+    else:
+      mut ms = self.minutes
+      now self.minutes = []
+      i = lowerBoundInt(ms, m)
+      if i >= 0 and i < ms.length() and ms.get(i) == m: _ = now ms.remove(i)
+      now self.minutes = ms
+    now self.ids = ids
+
+  // Adds to `out` its jobs that ended at least `keep` ms before `now_ms`:
+  // every job of each minute wholly that old, from the oldest minute, and
+  // of the first minute only partly that old, each job by its own
+  // finished time in `jobs`; it stops at the first minute none of whose
+  // jobs can be that old.
+  fn old(self, jobs: Map<int, Job>, keep: int, now_ms: int, mut out: List<int>):
+    for m in self.minutes:
+      start = m.mul(60_000, saturate)
+      if now_ms.sub(start, saturate) < keep: return
+      whole = now_ms.sub(start.add(59_999, saturate), saturate) >= keep
+      set = self.ids.get(m) ?: continue
+      for id in set:
+        if whole:
+          now out.push(id)
+        elif f := jobs.get(id)?.finished_ms:
+          if now_ms.sub(f, saturate) >= keep: now out.push(id)
+
+// The minute (from the epoch) a job that ended at `finished_ms` is filed
+// under in EndedBy; a time before the epoch goes under minute 0.
+fn endMinute(finished_ms: int) -> int:
+  finished_ms.max(0) / 60_000
+
+// The first index of sorted `xs` whose value is not below `v`.
+fn lowerBoundInt(xs: List<int>, v: int) -> int:
+  let lo = 0
+  let hi = xs.length()
+  while lo < hi:
+    mid = lo.add(hi.sub(lo, saturate) / 2, saturate)
+    at = xs.get(mid) ?: return lo
+    if at < v: now lo = mid.add(1, saturate) else: now hi = mid
+  lo
+
+// A waiting job's place in its queue and kind's list (State.ready,
+// State.timed).
+pub struct Slot:
+  due_ms: int
+  id: int
+
+// Whether `a` comes before `b`: the earlier due time, then the lower id.
+fn slotBefore(a: Slot, b: Slot) -> bool:
+  a.due_ms < b.due_ms or (a.due_ms == b.due_ms and a.id < b.id)
+
+// One queue and kind's waiting jobs, in (due_ms, id) order: `xs` from
+// `head` on. A fetch takes from the head, so taking the head moves `head`
+// on rather than every slot after it (a list shift is O(jobs held): 160 µs
+// a fetch at 200,000 held); the slots before it are dropped once there
+// are at least 64 of them and they are at least half the list. A slot
+// taken out of the middle moves whichever side of it is shorter, so one
+// near the head (a fetch passing a coalesce job whose key runs) costs its
+// distance from the head, not the list.
+pub struct Slots:
+  mut xs: List<Slot>
+  mut head: int = 0
+
+  // How many slots it holds.
+  fn size(self) -> int:
+    self.xs.length().sub(self.head, saturate).max(0)
+
+  // Its `k`th slot from the head, if it holds that many.
+  fn at(self, k: int) -> Slot | null:
+    self.xs.get(self.head.add(k, saturate))
+
+  // Its slots, in order (a copy: for tests).
+  fn live(self) -> List<Slot>:
+    self.xs.slice(self.head.min(self.xs.length())) ?: []
+
+  fn add(mut self, s: Slot):
+    mut xs = self.xs
+    now self.xs = []
+    // The clamp places a slot past a head beyond the end at the end; the
+    // check, always true after it, is what lets the compiler prove the
+    // insert in bounds (the clamp carries its lower bound, 0, but not the
+    // relation `i <= xs.length()`).
+    i = lowerBound(xs, s, self.head).clamp(0, xs.length())
+    if i <= xs.length(): now xs.insert(i, s)
+    now self.xs = xs
+
+  // Takes out `s`, if it holds it.
+  fn take(mut self, s: Slot):
+    let mut xs = self.xs
+    now self.xs = []
+    i = lowerBound(xs, s, self.head)
+    if i >= 0 and i < xs.length():
+      if (xs.get(i)?.id) == s.id:
+        if i.sub(self.head, saturate) < xs.length().sub(i, saturate):
+          // Shift the slots from the head up to `i` on by one.
+          let k = i
+          while k > self.head and k >= 0 and k < xs.length():
+            if prev := xs.get(k.sub(1, saturate)): now xs[k] = prev
+            now k = k.sub(1, saturate)
+          now self.head = self.head.add(1, saturate)
+        else:
+          _ = now xs.remove(i)
+    if self.head >= 64 and self.head.mul(2, saturate) >= xs.length():
+      now xs = xs.slice(self.head.min(xs.length())) ?: []
+      now self.head = 0
+    now self.xs = xs
+
+// The first index of `xs` from `from` on (in (due_ms, id) order) whose
+// slot is not before `s`: where `s` goes, or where it is.
+fn lowerBound(xs: List<Slot>, s: Slot, from: int) -> int:
+  let lo = from.max(0)
+  let hi = xs.length()
+  while lo < hi:
+    mid = lo.add(hi.sub(lo, saturate) / 2, saturate)
+    at = xs.get(mid) ?: return lo
+    if slotBefore(at, s): now lo = mid.add(1, saturate) else: now hi = mid
+  lo
+
+// The key of a queue and kind's lists: the queue after its length, so
+// where it ends is never in doubt.
+fn dueKey(queue: str, kind: str) -> str:
+  f'${queue.length()}:${queue}:${kind}'
+
+// A waiting job is due: available, or scheduled or retryable with its
+// due time come.
+pub fn isDue(j: Job, now_ms: int) -> bool:
+  j.state == .available or (isWaiting(j.state) and j.due_ms <= now_ms)
+
+// A coalesce key with a job running: fetch passes its waiting job by, so
+// two runs of one key never overlap while the first holds its lease.
+fn keyRunning(st: State, key: str) -> bool:
+  for id in st.keyed.getOr(key, []):
+    if j := st.jobs.get(id):
+      if j.state == .running: return true
+  false
+
+// What a fetch leased: the records and the jobs, as they are once leased,
+// in the order of the token hashes they took.
+pub struct Fetched:
+  changes: List<Change>
+  jobs: List<Job>
+
+// Leases due jobs to `worker`: of `queues` and `kinds`, up to one per hash in
+// `token_hashes` (the server draws a token for each slot the worker has free
+// and passes its sha256 hex), the earliest due first, then the lowest id. It
+// skips a coalesce job whose key has a job running. With nothing to lease it
+// gives no records.
+pub fn fetchJobs(
+  st: State
+  worker: str
+  queues: List<str>
+  kinds: List<str>
+  token_hashes: List<str>
+  now_ms: int
+) -> Fetched:
+  if token_hashes.length() == 0: return Fetched(changes: [], jobs: [])
+  // The lists to walk: each queue and kind's ready list, and its timed
+  // list while its head is due. A k-way merge of their heads gives the
+  // due jobs in (due_ms, id) order, and the walk stops once every slot is
+  // filled, so it reads only the heads (and any coalesce jobs it passes).
+  mut lists: List<Slots> = []
+  mut timed_list: List<bool> = []
+  for q in queues.unique():
+    for k in kinds.unique():
+      key = dueKey(q, k)
+      if r := st.ready.get(key):
+        now lists.push(r)
+        now timed_list.push(false)
+      if t := st.timed.get(key):
+        now lists.push(t)
+        now timed_list.push(true)
+  mut at: List<int> = [for _ in lists: 0]
+  mut cs: List<Change> = []
+  mut leased: List<Job> = []
+  mut taken_keys = Set<str>()
+  while leased.length() < token_hashes.length():
+    // The list whose next slot comes first, of those with a due slot left.
+    let best = -1
+    let best_slot = Slot(due_ms: 0, id: 0)
+    let li = 0
+    while li < lists.length():
+      if s := (lists.get(li)?.at(at.get(li) ?: 0)):
+        due = not (timed_list.get(li) ?: false) or s.due_ms <= now_ms
+        if due and (best < 0 or slotBefore(s, best_slot)):
+          now best = li
+          now best_slot = s
+      now li = li + 1
+    if best < 0: break
+    if best < at.length(): now at[best] = (at.get(best) ?: 0).add(1, saturate)
+    j = st.jobs.get(best_slot.id) ?: continue
+    if not isDue(j, now_ms): continue
+    n = leased.length()
+    hash = token_hashes.get(n) ?: break
+    let skip = false
+    if k := j.unique_key:
+      if j.unique_preset == .coalesce:
+        if taken_keys.has(k) or keyRunning(st, k): now skip = true
+      if not skip: now taken_keys.add(k)
+    if not skip:
+      now cs.push(Leased(id: j.id, token_hash: hash, worker: worker, at_ms: now_ms))
+      now leased.push(
+        Job(
+          ...j
+          state: .running
+          lease: Lease(token_hash: hash, worker: worker, leased_ms: now_ms)
+          cancel_asked: false
+        )
+      )
+  Fetched(changes: cs, jobs: leased)
+
+// What a heartbeat's answer tells the worker: run on, the lease is lost (the
+// job was rescued, cancelled or pruned), or cancel the body.
+pub type Pulse = .ok | .lost | .cancel
+
+// The lease `token_hash` holds on job `id`, if it is running and the hash
+// is its lease's.
+fn leaseHeld(st: State, id: int, token_hash: str) -> Job | null:
+  if j := st.jobs.get(id):
+    if j.state == .running:
+      if l := j.lease:
+        if l.token_hash == token_hash: return j
+  null
+
+// What startRun decided.
+pub struct Beaten:
+  changes: List<Change>
+  pulse: Pulse
+
+// The worker's first heartbeat on a lease: it counts the attempt (a Started
+// record), and only an .ok answer lets the body start. A lease freed before
+// it (an answer lost on the way) counts nothing. Again on a started lease, it
+// records nothing and answers as beatRun.
+pub fn startRun(st: State, id: int, token_hash: str, now_ms: int) -> Beaten:
+  j = leaseHeld(st, id, token_hash) ?: return Beaten(changes: [], pulse: .lost)
+  if j.cancel_asked: return Beaten(changes: [], pulse: .cancel)
+  if l := j.lease:
+    if l.started: return Beaten(changes: [], pulse: .ok)
+  cs: List<Change> = [Started(id: id, at_ms: now_ms)]
+  Beaten(changes: cs, pulse: .ok)
+
+// A later heartbeat: no record. On .ok the server calls `st.heard`.
+pub fn beatRun(st: State, id: int, token_hash: str) -> Pulse:
+  j = leaseHeld(st, id, token_hash) ?: return .lost
+  if j.cancel_asked: return .cancel
+  .ok
+
+// The wait before retry `attempt` (the runs so far, from 1): River's
+// attempt^4 seconds (lsc/retry's Polynomial), give or take `jitter_permille` thousandths (the
+// server draws it from -100 to 100, River's ±10%), capped at the kind's
+// `max_backoff_s` after the jitter, so a kind that stands in for a timer
+// never waits longer than the timer did.
+pub fn backoffMs(
+  attempt: int in 0..1000
+  max_backoff_s: Seconds | null
+  jitter_permille: int in -100..100
+) -> int:
+  base_ms = retry.Polynomial(unit_ms: 1000, power: 4).waitMs(attempt)
+  jittered = retry.jitteredMs(base_ms, jitter_permille)
+  if cap := max_backoff_s: return jittered.min(cap * 1000)
+  jittered
+
+// What finishRun decided.
+pub struct Finished:
+  changes: List<Change>
+  pulse: Pulse
+
+// A run's outcome, reported with its lease. Done completes it. Retry makes it
+// retryable after backoffMs, or discarded when it has run max_attempts times.
+// Cancel cancels it. Snooze schedules it after `ms` and takes back the
+// attempt. A run `lsc-jobs cancel` asked to stop ends cancelled on Retry or
+// Snooze instead. Before the first heartbeat only Cancel is taken (a worker
+// that won't run the job, as for arguments that don't decode), counting no
+// attempt. A report whose hash isn't the lease's (the job was rescued
+// meanwhile), or any other outcome on a run that never started, changes
+// nothing and answers .lost.
+pub fn finishRun(
+  st: State
+  id: int
+  token_hash: str
+  outcome: Outcome
+  now_ms: int
+  jitter_permille: int in -100..100
+) -> Finished:
+  j = leaseHeld(st, id, token_hash) ?: return Finished(changes: [], pulse: .lost)
+  l = j.lease ?: return Finished(changes: [], pulse: .lost)
+  if not l.started:
+    // A worker that won't run a leased job (its arguments don't decode)
+    // reports Cancel without a run: the job ends cancelled, counting no
+    // attempt.
+    if outcome is Cancel:
+      ended = one(
+        Ended(
+          id: id
+          state: .cancelled
+          due_ms: j.due_ms
+          attempt: j.attempt
+          message: errorText(j, "cancelled: " + outcome.reason)
+          at_ms: now_ms
+        )
+      )
+      return Finished(changes: ended, pulse: .ok)
+    return Finished(changes: [], pulse: .lost)
+  // A run `lsc-jobs cancel` asked to stop ends cancelled, though its body
+  // reported Retry or Snooze before its next heartbeat told it, so the
+  // cancel is never lost to a run that fails (River's completer does the
+  // same).
+  if j.cancel_asked:
+    asked = if outcome:
+      | is Done: null
+      | is Retry: "cancelled: asked; " + outcome.message
+      | is Cancel: null
+      | is Snooze: "cancelled: asked; it snoozed"
+    if text := asked:
+      ended = one(
+        Ended(
+          id: id
+          state: .cancelled
+          due_ms: j.due_ms
+          attempt: j.attempt
+          message: errorText(j, text)
+          at_ms: now_ms
+        )
+      )
+      return Finished(changes: ended, pulse: .ok)
+  ended = if outcome:
+    | is Done: Ended(id: id, state: .completed, due_ms: j.due_ms, attempt: j.attempt, at_ms: now_ms)
+    | is Retry: retried(j, outcome.message, now_ms, jitter_permille)
+    | is Cancel:
+      Ended(
+        id: id
+        state: .cancelled
+        due_ms: j.due_ms
+        attempt: j.attempt
+        message: errorText(j, "cancelled: " + outcome.reason)
+        at_ms: now_ms
+      )
+    | is Snooze:
+      Ended(
+        id: id
+        state: .scheduled
+        due_ms: now_ms.add(outcome.ms, saturate)
+        attempt: (j.attempt - 1).max(0)
+        at_ms: now_ms
+      )
+  cs: List<Change> = [ended]
+  Finished(changes: cs, pulse: .ok)
+
+// A Retry's end: retryable after backoffMs, or discarded once the job
+// has run max_attempts times.
+fn retried(j: Job, message: str, now_ms: int, jitter_permille: int in -100..100) -> Ended:
+  if j.attempt >= j.max_attempts:
+    return Ended(
+      id: j.id
+      state: .discarded
+      due_ms: j.due_ms
+      attempt: j.attempt
+      message: errorText(j, message)
+      at_ms: now_ms
+    )
+  wait = backoffMs(j.attempt, j.max_backoff_s, jitter_permille)
+  Ended(
+    id: j.id
+    state: .retryable
+    due_ms: now_ms.add(wait, saturate)
+    attempt: j.attempt
+    message: errorText(j, message)
+    at_ms: now_ms
+  )
+
+// Frees the leases of running jobs whose worker went quiet: no heartbeat for
+// leaseMs() (startWindowMs() for a lease whose run never started), or past
+// the kind's timeout_ms plus leaseMs() since the run started. A started run's
+// attempt has counted, so the job goes back to available at once with no
+// backoff (the worker failed, not the job), or to discarded when it is out of
+// attempts; an unstarted one counts nothing, goes back to available and keeps
+// no error, since no run failed. A job `lsc-jobs cancel` asked to stop is
+// cancelled instead, so a cancel is never lost to a dead worker.
+pub fn rescueRuns(st: State, now_ms: int, mono_ms: int) -> List<Change>:
+  mut cs: List<Change> = []
+  for id in st.running:
+    if j := st.jobs.get(id):
+      if b := st.beats.get(id):
+        quiet = mono_ms.sub(b.last_mono_ms, saturate) >= quietLimitMs(j)
+        let late = false
+        if s := b.started_mono_ms:
+          now late = mono_ms.sub(s, saturate) >= j.timeout_ms.add(leaseMs(), saturate)
+        if quiet or late: now cs.push(rescued(j, late, now_ms))
+  cs
+
+// The job's run has started: its lease's first heartbeat was answered.
+fn runStarted(j: Job) -> bool:
+  if (l := j.lease) and l.started: return true
+  false
+
+// The error text a record keeps for `j`: named by its attempt when its
+// run started, as is otherwise, since no attempt ran.
+fn errorText(j: Job, text: str) -> str:
+  if runStarted(j): return f'attempt ${j.attempt}: ${text}'
+  text
+
+// rescueRuns's end for one job.
+fn rescued(j: Job, late: bool, now_ms: int) -> Ended:
+  started = runStarted(j)
+  why = if late:
+    f'rescued: past its timeout of ${j.timeout_ms} ms'
+  else:
+    f'rescued: no heartbeat for ${quietLimitMs(j) / 1000} s'
+  if j.cancel_asked:
+    return Ended(
+      id: j.id
+      state: .cancelled
+      due_ms: j.due_ms
+      attempt: j.attempt
+      message: errorText(j, "cancelled: asked; " + why)
+      at_ms: now_ms
+    )
+  if not started:
+    return Ended(id: j.id, state: .available, due_ms: now_ms, attempt: j.attempt, at_ms: now_ms)
+  state: JobState = if j.attempt >= j.max_attempts: .discarded else: .available
+  Ended(
+    id: j.id
+    state: state
+    due_ms: now_ms
+    attempt: j.attempt
+    message: errorText(j, why)
+    at_ms: now_ms
+  )
+
+// What cancelJob decided: found is false for no such job.
+pub struct Cancelled:
+  changes: List<Change>
+  found: bool
+
+// `lsc-jobs cancel <id>`: a waiting job is cancelled at once,
+// and so is a leased one whose body hasn't started (its worker's first
+// heartbeat then answers .lost, so the body never starts); a started one is
+// asked, and its next heartbeat's answer says so; one that has ended stays as
+// it is.
+pub fn cancelJob(st: State, id: int, now_ms: int) -> Cancelled:
+  j = st.jobs.get(id) ?: return Cancelled(changes: [], found: false)
+  if j.state == .running:
+    if not runStarted(j):
+      ended = one(
+        Ended(
+          id: id
+          state: .cancelled
+          due_ms: j.due_ms
+          attempt: j.attempt
+          message: "cancelled before its run started"
+          at_ms: now_ms
+        )
+      )
+      return Cancelled(changes: ended, found: true)
+    if j.cancel_asked: return Cancelled(changes: [], found: true)
+    asked: List<Change> = [CancelAsked(id: id, at_ms: now_ms)]
+    return Cancelled(changes: asked, found: true)
+  if isFinal(j.state): return Cancelled(changes: [], found: true)
+  made = one(
+    Made(
+      id: id
+      state: .cancelled
+      due_ms: j.due_ms
+      attempt: j.attempt
+      max_attempts: j.max_attempts
+      at_ms: now_ms
+    )
+  )
+  Cancelled(changes: made, found: true)
+
+// `lsc-jobs retry <id>`: a job that is not running is made
+// available now. One out of attempts gets one more, as River's JobRetry gives
+// it.
+pub fn retryJob(st: State, id: int, now_ms: int) -> Cancelled:
+  j = st.jobs.get(id) ?: return Cancelled(changes: [], found: false)
+  if j.state == .running: return Cancelled(changes: [], found: true)
+  most = if j.attempt >= j.max_attempts: j.attempt.add(1, saturate).min(1000) else: j.max_attempts
+  made = one(
+    Made(
+      id: id
+      state: .available
+      due_ms: now_ms
+      attempt: j.attempt
+      max_attempts: most.max(1)
+      at_ms: now_ms
+    )
+  )
+  Cancelled(changes: made, found: true)
+
+// The jobs kept past their time: completed and cancelled
+// after keepDoneMs(), discarded after keepDiscardedMs(), in records of at
+// most pruneBatch() ids each: the completed and cancelled jobs, then the
+// discarded ones, each minute by minute from the oldest. It reads each of
+// done_by and discarded_by from its oldest minute to the first not yet old,
+// so its cost is the jobs it prunes, not the jobs held.
+pub fn pruneJobs(st: State, now_ms: int) -> List<Change>:
+  mut ids: List<int> = []
+  st.done_by.old(st.jobs, keepDoneMs(), now_ms, mut ids)
+  st.discarded_by.old(st.jobs, keepDiscardedMs(), now_ms, mut ids)
+  batched(ids, now_ms)
+
+// pruneJobs as it was before done_by and discarded_by: a walk of every
+// final job. ServeConfig.prune_by_walk's kill switch, and the tests'
+// reference for pruneJobs.
+pub fn pruneJobsByWalk(st: State, now_ms: int) -> List<Change>:
+  mut ids: List<int> = []
+  for id in st.finals:
+    if j := st.jobs.get(id):
+      if f := j.finished_ms:
+        keep = if j.state == .discarded: keepDiscardedMs() else: keepDoneMs()
+        if now_ms.sub(f, saturate) >= keep: now ids.push(id)
+  batched(ids, now_ms)
+
+// `ids` in Pruned records of at most pruneBatch() ids each.
+fn batched(ids: List<int>, now_ms: int) -> List<Change>:
+  mut cs: List<Change> = []
+  let at = 0
+  n = ids.length()
+  while at < n:
+    end = at.add(pruneBatch(), saturate).min(n)
+    part = ids.slice(at, end) ?: []
+    now cs.push(Pruned(ids: part, at_ms: now_ms))
+    now at = end
+  cs
+
+// The trigger switch: `name` a follower, or "*" for all. No record
+// when it is already so.
+pub fn switchTriggers(st: State, name: str, on: bool, now_ms: int) -> List<Change>:
+  if st.off.has(name) != on: return []
+  cs: List<Change> = [Switched(name: name, on: on, at_ms: now_ms)]
+  cs
+
+// A follower's triggers are on: neither it nor "*" is switched off.
+pub fn triggersOn(st: State, name: str) -> bool:
+  not st.off.has("*") and not st.off.has(name)
+
+// What the server's health file says (serve.lsc, `ServeConfig.health_path`),
+// read each minute by a host health check on the jobs
+// server's host, which mails the queue's owner and users when the queue is stuck.
+pub struct Health:
+  v: int = 1
+  // The wall clock when it was taken: the health check reads a file older than
+  // 2 minutes as a server that stopped answering.
+  at_ms: int
+  // How long the oldest job a fetch would lease now has waited: due (an
+  // available job, or a scheduled or retryable one whose time has come)
+  // and not a coalesce job that fetch passes by while its key runs, which
+  // waits for that run by design. 0 when none waits.
+  oldest_queued_ms: int
+  // That job's queue ("" when none), so an alert names the worker that
+  // serves it (`host/<name>`, one queue per host).
+  oldest_queue: str = ""
+  // Runs past their heartbeat limit or deadline that no rescue has
+  // committed yet (rescueRuns would rescue them now).
+  overdue_runs: int
+  held: int
+  running: int
+
+// The most slots healthOf reads past one list's head: the coalesce jobs
+// fetch passes by are at most one per key with a run, so this is far past
+// what a list holds at its head, and bounds the read on a list of them.
+const health_walk_most = 1000
+
+// The health of `st` at `now_ms`. It reads each list of the due index
+// from its head only as far as the first job a fetch would lease, as
+// fetchJobs walks it, and the running jobs, so it doesn't grow with the
+// jobs held.
+pub fn healthOf(st: State, now_ms: int, mono_ms: int) -> Health:
+  let oldest = 0
+  let oldest_queue = ""
+  for _, xs in st.ready:
+    if w := firstLeasable(st, xs, false, now_ms):
+      if w.age_ms > oldest or oldest_queue == "":
+        now oldest = w.age_ms
+        now oldest_queue = w.queue
+  for _, xs in st.timed:
+    if w := firstLeasable(st, xs, true, now_ms):
+      if w.age_ms > oldest or oldest_queue == "":
+        now oldest = w.age_ms
+        now oldest_queue = w.queue
+  Health(
+    at_ms: now_ms
+    oldest_queued_ms: oldest.max(0)
+    oldest_queue: oldest_queue
+    overdue_runs: rescueRuns(st, now_ms, mono_ms).length()
+    held: st.waiting.length()
+    running: st.running.length()
+  )
+
+// A job a fetch would lease: how long it has waited, and its queue.
+struct Waited:
+  age_ms: int
+  queue: str
+
+// The first job in `xs` a fetch would lease at `now_ms`, or null: a timed
+// list stops at its first slot not yet due, and a coalesce job whose key
+// has a run is passed by, as fetchJobs does.
+fn firstLeasable(st: State, xs: Slots, timed: bool, now_ms: int) -> Waited | null:
+  let k = 0
+  while k < health_walk_most:
+    s = xs.at(k) ?: return null
+    now k = k + 1
+    if timed and s.due_ms > now_ms: return null
+    j = st.jobs.get(s.id) ?: continue
+    if not isDue(j, now_ms): continue
+    if key := j.unique_key:
+      if j.unique_preset == .coalesce and keyRunning(st, key): continue
+    return Waited(age_ms: now_ms.sub(s.due_ms, saturate).max(0), queue: j.queue)
+  null
+
+// How long the server's due-time timer should sleep, from `now_ms` (wall)
+// and `mono_ms` (monotonic): until the earliest scheduled or retryable
+// job falls due, a running job's rescue deadline (rescueRuns), or, while
+// any job has ended, a minute for pruneJobs. 0 when something is due
+// now; null when nothing waits on a time.
+pub fn nextWakeInMs(st: State, now_ms: int, mono_ms: int) -> int | null:
+  let soonest: int | null = null
+  // Each timed list's head is its earliest due time.
+  for _, sl in st.timed:
+    if h := sl.at(0):
+      wait = h.due_ms.sub(now_ms, saturate).max(0)
+      now soonest = if s := soonest: s.min(wait) else: wait
+  for id in st.running:
+    if b := st.beats.get(id):
+      let limit: int = leaseMs()
+      if j := st.jobs.get(id): now limit = quietLimitMs(j)
+      let deadline = b.last_mono_ms.add(limit, saturate)
+      if s := b.started_mono_ms:
+        if j := st.jobs.get(id):
+          now deadline = deadline.min(s.add(j.timeout_ms.add(leaseMs(), saturate), saturate))
+      wait = deadline.sub(mono_ms, saturate).max(0)
+      now soonest = if s := soonest: s.min(wait) else: wait
+  if st.finals.length() > 0: now soonest = (if s := soonest: s.min(60_000) else: 60_000)
+  soonest
+
+// The ids of the jobs these records discard, so the server can enqueue a
+// discard notice for each.
+pub fn discardedIn(cs: List<Change>) -> List<int>:
+  mut ids: List<int> = []
+  for c in cs:
+    if c:
+      | is Ended: (if c.state == .discarded: now ids.push(c.id))
+      | else: pass
+  ids

@@ -1,0 +1,912 @@
+// lsc2's code generator, below the syntax tree: a program as a list of
+// operations, the same for every target, and each target that turns the
+// list into an executable. compiler/lsc2 walks the checked tree once into
+// ops (lower.lsc); target_x86_64.lsc turns the ops into an x86_64 Linux
+// executable, and a target for another machine turns the same ops into its
+// own code. A test can build ops directly, with no front end.
+//
+// The ops are three-address code over values: each function has values
+// numbered from 0, and each value holds one 64-bit word. Most ops read
+// one or two operands, each a value or a constant (`Lit`), and write one
+// value, as LLVM's instructions do, so the Rust `lsc`'s code generator
+// ports to ops one instruction at a time. A value may be written more
+// than once: a local is a value, an `if` that gives a result writes the
+// same value on both of its paths, and an op may write a value it reads.
+//
+// A function's parameters arrive in its first values, in order. Each
+// target picks where the values live and how calls pass them; both
+// targets here keep every value in its own 8-byte slot of the frame, and
+// pass arguments as the platform's C calling convention passes 64-bit
+// integers.
+//
+// A label is a number, from 0 up to `Code.labels`; each target makes one
+// label of its own for each.
+//
+// This file imports `arm64`, `darwin`, `elf`, `macho` and `x86_64` for the
+// whole package.
+import arm64
+import darwin
+import elf
+import macho
+import x86_64
+
+// A gap in the code generator or in what the checker gave it, never in the
+// program: a node kind with no case in lsc2's `lowerNode`, or a missing
+// label, callee or value. `line` and `col` are the place in the program of
+// the node lsc2's lowering was at, which its refusal names
+// (compiler/lsc2/lower.lsc, `placedRefusal`); 0 where it was at none, as
+// in a runtime unit's code or a function lsc2 made.
+pub error struct CodegenError:
+  message: str
+  line: int = 0
+  col: int = 0
+
+pub fn missing(what: str) -> CodegenError:
+  CodegenError(message: "lsc2 found no label for " + what)
+
+// A function by `index` that the code has no entry for, named where the
+// code carries its functions' names (`Code.names`: on bare metal, and with
+// `--symbols` or `--no-traps`), else by its index: a bare build that
+// dropped an `[irq]` handler said only "a function".
+pub fn missingFunction(names: List<str>, index: int) -> CodegenError:
+  name = names.get(index) ?: ""
+  if name != "": return missing(f'function `${name}` (function ${index})')
+  missing(f'function ${index}')
+
+// The helpers every target shares.
+
+// An op whose op name a target has no code for.
+fn unknownOp(what: str, op: str) -> CodegenError:
+  CodegenError(message: f'lsc2 has no `${op}` ${what} op')
+
+// The most words a `FrameAddr` zeroes with one store each; a target zeroes
+// more in a loop, or with `rep stosq` on x86_64. 32 words and 256 bytes
+// (`unrolledCopy()`) cover lsc2's `Token` (176 bytes), whose copy out of a
+// `get`'s union was a loop of 6 instructions a word: a cold `lsc check`
+// of a large real-world program runs 3.8% fewer instructions than at 16 and 128,
+// for a stage 2 1.5% larger. 64 and 512 saved 0.04% more.
+fn zeroStores() -> int:
+  32
+
+// The most bytes a `CopyBytes` of a constant count copies with no loop.
+fn unrolledCopy() -> int:
+  256
+
+// The count of a `CopyBytes` whose `bytes` is a constant up to
+// `unrolledCopy()`, which a target copies with no loop, or null.
+fn unrolled(bytes: Operand) -> int | null:
+  if bytes is Lit:
+    if bytes.value >= 0 and bytes.value <= unrolledCopy(): return bytes.value
+  null
+
+// The thread-local image of `Code.tls`: each item on 8 bytes, in order, and
+// zeros to a multiple of 8; and each item's offset in it.
+struct TlsImage:
+  bytes: Bytes
+  offsets: List<int>
+
+fn tlsImage(items: List<Bytes>) -> TlsImage:
+  mut bytes = Bytes.withCapacity(64)
+  mut offsets: List<int> = []
+  for item in items:
+    while bytes.length() % 8 != 0:
+      now bytes.push(0)
+    now offsets.push(bytes.length())
+    now bytes.append(item)
+  while bytes.length() % 8 != 0:
+    now bytes.push(0)
+  TlsImage(bytes: bytes, offsets: offsets)
+
+// The alignment of every thread's block, PT_TLS's `p_align`.
+fn tlsAlign() -> int in 1..4096:
+  16
+
+// `n` rounded up to a multiple of `tlsAlign()`.
+fn tlsRound(n: int) -> int:
+  align = tlsAlign()
+  blocks = n.add(align - 1, saturate) / align
+  blocks.mul(align, saturate)
+
+// The bytes of a thread's control block, where its thread pointer points,
+// as the runtime's start lays out each thread's: on x86_64 64 bytes, whose
+// first word holds the thread pointer itself, and on arm64 the 16 bytes
+// ELF keeps there for the system.
+fn tlsControl(x86: bool) -> int:
+  if x86: 64 else: 16
+
+// How many of the arguments of the function's calls go on the stack, at
+// most, with `registers` argument registers: of the calls from op `from`
+// up to the next `Enter`.
+fn outgoing(ops: List<Op>, from: int, registers: int) -> int:
+  let most = 0
+  let i = from
+  while i < ops.length():
+    op = ops.get(i) ?: break
+    if op is Enter: break
+    let args = 0
+    if op is Call: now args = op.args.length()
+    if op is CallAddr: now args = op.args.length()
+    beyond = args.sub(registers, saturate)
+    if beyond > most: now most = beyond
+    now i = i.add(1, saturate)
+  most
+
+// Whether the function whose ops start at `from`, after its `Enter`, has
+// no frame: its ops up to the next `Enter` are `Asm` blocks that read and
+// write no value and call nothing, returns of a constant and checked
+// entries' tests (`StackCheck`); and it has a `StackCheck`, or no
+// parameters and an `Asm` block. Such a function's stack pointer is its
+// caller's, or the kernel's, as LLVM gives the Rust lsc's: runtime/linux.lsc's
+// `lsc_signal_return` is only an asm block, which a signal handler returns
+// into, and the block's rt_sigreturn(2) reads the kernel's frame at the
+// stack pointer. A block that calls keeps its frame: with none, a call
+// would overwrite arm64's return address in x30, and on x86_64 it would
+// start with the stack 8 bytes off its 16-byte alignment. A checked entry
+// has no frame so that it can leave for its body or its slow path as a
+// tail call does; none of those ops reads a value, so its parameters stay
+// where they arrived.
+fn frameless(ops: List<Op>, from: int) -> bool:
+  params = paramsOf(ops.get(from.sub(1, saturate)) ?: return false)
+  if params < 0: return false
+  let i = from
+  let blocks = 0
+  let checks = 0
+  while i < ops.length():
+    op = ops.get(i) ?: break
+    if op is Enter: break
+    if not bare(op): return false
+    if op is Asm: now blocks = blocks.add(1, saturate)
+    if op is StackCheck: now checks = checks.add(1, saturate)
+    now i = i.add(1, saturate)
+  checks > 0 or (params == 0 and blocks > 0)
+
+// The parameters of `op`, an `Enter`; -1 for another op.
+fn paramsOf(op: Op) -> int:
+  if op is Enter: return op.params
+  -1
+
+// Whether `op` may be in a function with no frame (`frameless`): an `Asm`
+// block that reads and writes no value and calls nothing, a return of a
+// constant, or a checked entry's test.
+fn bare(op: Op) -> bool:
+  if op is Asm:
+    if op.uses.length() > 0 or op.results.length() > 0: return false
+    for line in op.lines:
+      if callsOut(asmParts(line).mnemonic): return false
+    return true
+  if op is Return: return op.value is Lit
+  op is StackCheck
+
+// Whether `mnemonic` calls: x86_64's `call` (`callq` too), which pushes a
+// return address, or arm64's `bl` or `blr` (and `blr`'s signed forms),
+// which write x30.
+fn callsOut(mnemonic: str) -> bool:
+  mnemonic.startsWith("call") or mnemonic == "bl" or mnemonic.startsWith("blr")
+
+// Function `index` starts here. Its `params` parameters are values 0 up to
+// `params`, and it has `values` values in all. Values from `kept` on hold
+// nothing across a `Call`, a `CallAddr`, an `Asm` or a print op: after one,
+// each is written before it is read. A target may keep them where a call
+// does not keep them. A `noinline` function, a runtime unit's `@noinline`
+// one, is never copied into its callers (inline.lsc).
+pub struct Enter:
+  index: int
+  params: int
+  values: int
+  kept: int
+  noinline: bool
+
+// A constant operand.
+pub struct Lit:
+  value: int
+
+// What an op reads: a value, by number, or a constant.
+pub type Operand = int | Lit
+
+// Returns from the function, with `value` as its result.
+pub struct Return:
+  value: Operand
+
+// Value `dst` becomes `src`.
+pub struct Copy:
+  dst: int
+  src: Operand
+
+// Value `dst` becomes `a` `op` `b`. `+`, `-` and `*` wrap. `/` and `%` are
+// signed and round towards zero; the code that makes the op has proved
+// that `b` is not 0, and not -1 when `a` is `int`'s minimum. `/u` and `%u`
+// divide as unsigned 64-bit integers, `b` not 0. `&`, `|` and `^` are and,
+// or and exclusive or. `<<` shifts left, `>>` right with copies of the
+// sign bit, `>>>` right with zeros, and `rotl` rotates left, each by `b`
+// mod 64, as both targets' shift instructions count. `rotl32` rotates the
+// low 32 bits of `a` left by `b` mod 32 and clears the high 32: a
+// `uint32`'s rotation, done by each target's 32-bit rotate.
+// `+sat` and `-sat` saturate, as LLVM's `llvm.sadd.sat` and
+// `llvm.ssub.sat` do: on overflow, `int`'s maximum or minimum, the one on
+// `a`'s side of zero.
+pub struct Arith:
+  dst: int
+  op: str
+  a: Operand
+  b: Operand
+
+// Whether `Arith`'s `op` shifts or rotates `a` by `b`: each target takes
+// a constant `b` from 0 to 63 as an immediate.
+fn shiftOp(op: str) -> bool:
+  op == "<<" or op == ">>" or op == ">>>" or op == "rotl" or op == "rotl32"
+
+// Value `dst` becomes 1 if `a` `op` `b`, else 0: `op` is `==`, `!=`, or,
+// comparing as signed integers, `<`, `<=`, `>` or `>=`, or, as unsigned
+// ones, `<u`, `<=u`, `>u` or `>=u`.
+pub struct Compare:
+  dst: int
+  op: str
+  a: Operand
+  b: Operand
+
+// Value `dst` becomes `a` `op` `b`, wrapped, and value `flag` becomes 1 if
+// the exact result does not fit in a signed 64-bit integer, else 0, as
+// LLVM's `llvm.sadd.with.overflow` and its kin give them. `op` is `add`,
+// `sub` or `mul`.
+pub struct Checked:
+  dst: int
+  flag: int
+  op: str
+  a: Operand
+  b: Operand
+
+// Value `dst` becomes `a`'s negation, which wraps (`-`); for a `bool`,
+// `not a` (`not`); or `a`'s low 8, 16 or 32 bits, extended with zeros
+// (`zx8`, `zx16`, `zx32`) or with copies of their top bit (`sx8`, `sx16`,
+// `sx32`), which is how a narrower integer type wraps; or the 0 bits of
+// `a` below its lowest 1 bit (`ctz`) or above its highest (`clz`), each 64
+// for 0, as LLVM's `cttz` and `ctlz` with a defined zero give them: on
+// x86_64 `bsf` or `bsr` with ZF tested (the baseline has no BMI1 `tzcnt`
+// or ABM `lzcnt`), on arm64 `rbit` and `clz` or `clz`, on wasm32
+// `i64.ctz` and `i64.clz`. `ctznz` is `ctz` of an `a` its maker proved
+// not 0, as a narrow type's `trailingZeros` with a 1 set above its width
+// (lsc2's lower_typed.lsc, `bitCount`): x86_64 emits `bsf` alone, with no
+// zero test; for an `a` of 0 its result is undefined on x86_64.
+pub struct Unary:
+  dst: int
+  op: str
+  a: Operand
+
+// The float ops. A value holds a float as its bits: a `float64`'s 64, or a
+// `float32`'s 32 with zeros above them. `width` is 8 for `float64` and 4
+// for `float32`. Each rounds to nearest even, as IEEE 754 does, and none
+// traps.
+
+// Value `dst` becomes `a` `op` `b`: `+`, `-`, `*` or `/`. With two NaNs the
+// result on x86_64 is `a`'s, quieted, as the Rust lsc's build gives it.
+pub struct FloatArith:
+  dst: int
+  op: str
+  a: Operand
+  b: Operand
+  width: int
+
+// Value `dst` becomes 1 if `a` `op` `b`, else 0, as IEEE 754 compares: `==`,
+// `<`, `<=`, `>` and `>=` are false when either is NaN, and `!=` is true
+// (LLVM's `fcmp oeq`, `olt`, `ole`, `ogt`, `oge` and `une`).
+pub struct FloatCompare:
+  dst: int
+  op: str
+  a: Operand
+  b: Operand
+  width: int
+
+// Value `dst` becomes `a` converted as `op` says:
+// - `sqrt64` and `sqrt32`: the square root, of a float64 or a float32;
+// - `f32>f64`, exact, and `f64>f32`, rounded;
+// - `s>f64`, `s>f32`, `u>f64` and `u>f32`: a signed or an unsigned 64-bit
+//   integer, rounded;
+// - `f64>s`, `f32>s`, `f64>u` and `f32>u`: toward zero, to a signed or an
+//   unsigned 64-bit integer, which saturates at its limits and gives 0 for
+//   NaN, as LLVM's `fptosi.sat` and `fptoui.sat` do.
+pub struct FloatConvert:
+  dst: int
+  op: str
+  a: Operand
+
+// Value `dst` becomes `a` if `cond` is not 0, else `b`.
+pub struct Select:
+  dst: int
+  cond: Operand
+  a: Operand
+  b: Operand
+
+// Label `label` is here.
+pub struct Place:
+  label: int
+
+// Goes to label `label`. Where `cold_next`, the ops from the `Place` right
+// after it up to `label`'s `Place` run rarely, as a `get`'s fallback for
+// an absent element does (compiler/lsc2/lower_lists.lsc, `listGetOr`), and
+// only a jump reaches that first `Place`: a target may put them after the
+// function, ending in a jump back to `label`, so that the common path
+// falls through (cold.lsc, `coldNext`).
+pub struct Jump:
+  label: int
+  cold_next: bool = false
+
+// Whether the `Jump` at `at` in `ops` goes to a label placed right after
+// it, with only other labels between: control falls there anyway, so a
+// target emits no jump (each web keeps one place across an edge, so no
+// move belongs on it; allocate.lsc). An `if` with no `else` ended its
+// arm with one in each pass of bench/efficiency/value_copy.lsc's loops.
+pub fn jumpsToNext(ops: List<Op>, at: int, label: int) -> bool:
+  let i = at.add(1, saturate)
+  while i < ops.length():
+    op = ops.get(i) ?: return false
+    if op is Place: (if op.label == label: return true) else: return false
+    now i = i.add(1, saturate)
+  false
+
+// Goes to label `label` when `cond` is not 0, if `when` is true; when it is
+// 0, if `when` is false.
+pub struct Branch:
+  cond: Operand
+  label: int
+  when: bool
+
+// Value `dst` becomes what function `callee` returns, called with `args`.
+//
+// A call that `keeps` takes no arguments, gives no result and
+// changes no register a value may be in: each target calls a stub of the
+// function's own, after its code, that saves every such register a call
+// may change, calls `callee` and restores them (`emitKeepStub` in each
+// target). So the allocator counts it as a plain op, and a value live
+// across it may be in any register. lsc2's loop safe point is one
+// (lower_tasks.lsc, `safePoint`): it runs once a 10 ms tick at most, and
+// every loop of a scheduled program has one, which as a plain call left
+// a loop's values only the registers a call keeps. Every other consumer of
+// `Call` (the call graph, stack bounds, relocations) reads it as any call.
+pub struct Call:
+  dst: int
+  callee: int
+  args: List<Operand>
+  keeps: bool = false
+
+// The runtime's memory ops, for `Addr` (docs/runtime-in-lightscript.md,
+// section 2). An address is a 64-bit value. No load or store need be
+// aligned, but the atomic ones (`LoadAcquire`, `StoreRelease`,
+// `CompareSwap` and `AtomicUpdate`) must be aligned to their `width`, as
+// arm64's `ldar`, `stlr` and exclusive pair need. Each atomic op works on
+// the low `width` bytes of its operands and gives its result's bytes with
+// zeros above, as `Load` with `signed` false does.
+
+// Value `dst` becomes the `width` bytes (1, 2, 4 or 8) at `addr` +
+// `offset`, extended to 64 bits with copies of their top bit if `signed`,
+// else with zeros.
+//
+// A `stable` load promises two things, which hoist.lsc relies on to read
+// it once, before a loop that makes no store and no call but the safe
+// point:
+// 1. Only its own function's stores and calls change the memory it reads.
+//    No other task or thread does, so the safe point's call, which may run
+//    other tasks, changes it no more than a plain op does: a value tasks
+//    share is never changed in place.
+// 2. Its address is readable wherever the operand that holds it is set,
+//    whether or not the load itself runs. hoist.lsc relies on this only
+//    for an operand that is, through copies, a parameter no op of the
+//    function writes: the union its caller passed, held for the whole
+//    call, so the load may run before a loop that then runs no pass.
+// lsc2's lowering marks one kind (lower_typed.lsc, `tagOf`): the tag of a
+// union, at offset 0 of the union a value points at. The union belongs to
+// a binding or temporary that holds it for as long as that value is set,
+// and a union is never written in place but by its own function.
+pub struct Load:
+  dst: int
+  addr: Operand
+  offset: int
+  width: int
+  signed: bool
+  stable: bool = false
+
+// The `width` bytes (1, 2, 4 or 8) at `addr` + `offset` become the low
+// bytes of `value`.
+pub struct Store:
+  addr: Operand
+  offset: int
+  value: Operand
+  width: int
+
+// Value `dst` becomes the `width` bytes (1, 2, 4 or 8) at `addr`, extended
+// to 64 bits with zeros, and no later load or store moves before it
+// (acquire).
+pub struct LoadAcquire:
+  dst: int
+  addr: Operand
+  width: int
+
+// The `width` bytes (1, 2, 4 or 8) at `addr` become the low bytes of
+// `value`, and no earlier load or store moves after it (release).
+pub struct StoreRelease:
+  addr: Operand
+  value: Operand
+  width: int
+
+// If the `width` bytes (1, 2, 4 or 8) at `addr` are the low `width` bytes
+// of `expected`, they become the low bytes of `new`, in one atomic step
+// that acquires and releases, and value `dst` becomes 1; else `dst`
+// becomes 0. It is not a full fence: on arm64 a plain store before it may
+// be seen after a plain load after it, which x86_64's `lock cmpxchg`
+// forbids, so runtime code must not lean on that.
+pub struct CompareSwap:
+  dst: int
+  addr: Operand
+  expected: Operand
+  new: Operand
+  width: int
+
+// The `width` bytes (1, 2, 4 or 8) at `addr` become the low bytes of
+// `value` (`swap`), or of their sum with `value` (`+`), or of their
+// difference (`-`), in one atomic step that acquires and releases, as
+// `CompareSwap` does; and value `dst` becomes what the bytes were,
+// extended to 64 bits with zeros. `+` and `-` wrap at `width` bytes, as
+// LLVM's `atomicrmw add` and `sub` do.
+pub struct AtomicUpdate:
+  dst: int
+  op: str
+  addr: Operand
+  value: Operand
+  width: int
+
+// Value `dst` becomes the address of `words` 8-byte words of the frame,
+// from word `at` of the function's frame area, and the words become 0,
+// unless `zeroed` is false: then they hold whatever they held, which
+// zeroing.lsc's `unzeroedAreas` allows only where the ops right after
+// write every byte before anything can read one.
+// The area holds every `FrameAddr` of the function, so each target sizes
+// it from them; the code that makes the ops gives each its own words.
+pub struct FrameAddr:
+  dst: int
+  at: int
+  words: int
+  zeroed: bool = true
+
+// Value `dst` becomes the address of `Code.data`'s item `index`, which is
+// 16-byte aligned and may be written.
+pub struct DataAddr:
+  dst: int
+  index: int
+
+// Value `dst` becomes the address of `Code.tls`'s item `index` in the
+// running thread's block, which is 8-byte aligned and may be written. Each
+// thread has its own block, and each block's items start as `Code.tls`
+// gives them. The executable describes them in a PT_TLS program header, as
+// ELF's thread-local storage does: on x86_64 (variant II) the block ends
+// at the thread pointer, fs's base, and on arm64 (variant I) it starts 16
+// bytes past the thread pointer, tpidr_el0. Each access is local-exec: the
+// thread pointer plus a constant. The program's start gives the main
+// thread its block; a thread that `clone` starts needs a block of its own,
+// copied from PT_TLS's image, with its thread pointer set as the start
+// sets the main thread's.
+pub struct ThreadAddr:
+  dst: int
+  index: int
+
+// Value `dst` becomes the address of function `callee`.
+pub struct FuncAddr:
+  dst: int
+  callee: int
+
+// Value `dst` becomes what the function at address `target` returns,
+// called with `args`, as `Call` calls.
+pub struct CallAddr:
+  dst: int
+  target: Operand
+  args: List<Operand>
+
+// The `bytes` bytes at `from` are copied to `to`, from the first byte up.
+// They do not overlap, or `to` is below `from`: a list's `remove` moves
+// its tail down one element in one copy (compiler/lsc2/lower_list_methods.lsc).
+pub struct CopyBytes:
+  to: Operand
+  from: Operand
+  bytes: Operand
+
+// Value `dst` becomes 1 when the `bytes` bytes at `a` and at `b` are the
+// same, and 0 when they differ. `bytes` may be 0 (equal). It reads only
+// those bytes of each side, in no set order, and writes no memory. A
+// list's `==` of elements compared by their bits (compiler/lsc2/
+// lower_equality.lsc, `eqFlatList`) compares with it past 16 bytes, on
+// x86_64 only (`wideTarget`). x86_64 lowers it 32 bytes a step with SSE2,
+// arm64 16 with two-word loads and wasm32 8 a step, both tested and
+// unused by `eqFlatList` for now.
+pub struct EqualBytes:
+  dst: int
+  a: Operand
+  b: Operand
+  bytes: Operand
+
+// Value `dst` becomes what Linux system call `number` returns, called
+// with `args`, at most six: on x86_64, `syscall` with the number in rax
+// and the arguments in rdi, rsi, rdx, r10, r8 and r9; on arm64, `svc #0`
+// with the number in x8 and the arguments in x0 to x5. A target's numbers
+// are its own (x86_64's `write` is 1, arm64's 64), so the code that makes
+// the op picks them.
+pub struct Syscall:
+  dst: int
+  number: int
+  args: List<Operand>
+
+// A runtime unit's `asm` block (docs/runtime-in-lightscript.md, section
+// 5): each of `uses` goes into the register it names, the target's code
+// for `lines` runs, and each of `results` takes the value its register
+// then holds. `clobbers` holds the names its `clobber` lines give, in
+// order: the registers its lines change, and `memory`, `cc` and vector
+// registers, where no value stays between ops. Registers have the names
+// the checker allows (compiler/lsc2/runtime_check.lsc, `asmRegisters`). A
+// target knows the code of only some lines; for another, it gives a
+// `CodegenError`. lsc2 makes a few of its own, such as a spin-wait hint;
+// `block` says an `asm` block wrote this one, which lsc2's `--no-traps`
+// leaves to the runtime's authors (compiler/lsc2/no_traps.lsc).
+pub struct Asm:
+  lines: List<str>
+  uses: List<AsmUse>
+  results: List<AsmResult>
+  clobbers: List<str>
+  block: bool = false
+
+pub struct AsmUse:
+  register: str
+  value: Operand
+
+pub struct AsmResult:
+  dst: int
+  register: str
+
+// Prints the `length` bytes at `addr`, then a line feed: in one `write`
+// for up to `printLineLimit()` bytes, else the bytes and then the line
+// feed in two, as the Rust lsc's `lsc.write_line` writes them
+// (runtime/print.lsc).
+pub struct PrintBytes:
+  addr: Operand
+  length: Operand
+
+// The longest text a print writes with its line feed in one `write`: one
+// byte short of runtime/print.lsc's 1,024-byte line buffer, as its
+// `lsc.write_line` copies a line of fewer bytes (`writeLineWait`).
+pub fn printLineLimit() -> int:
+  1023
+
+// The most bytes of stack that either target's `printLine` takes below
+// the stack pointer of the op that calls it: on x86_64, the return
+// address, the saved rbp and the 1,024-byte buffer, then `writeAll`'s
+// return address and its 24 bytes of `pollfd` and kept registers; on
+// arm64, 1,056 (compiler/lsc2/stacks.lsc, `frameBytes`).
+pub fn printLineStack() -> int:
+  8 + 8 + 1024 + 8 + 24
+
+// Prints string `index` of `Code.strings`, which ends with its line feed:
+// in one `write`, or, for a text past `printLineLimit()`, as `PrintBytes`
+// prints it.
+pub struct PrintString:
+  index: int
+
+// Prints `value`, an `int`, in decimal, then a line feed.
+pub struct PrintInt:
+  value: Operand
+
+// Prints `value`, a `bool`, as `true` or `false`, then a line feed.
+pub struct PrintBool:
+  value: Operand
+
+// A checked entry's test (compiler/lsc2/stacks.lsc), the one op of a
+// function with no frame (`frameless`), after its `Enter`. It goes to
+// function `body` when the stack has room for it, else to function
+// `slow`, as a tail call goes: with the parameters, the stack and the
+// return address as the entry got them, so each runs as if the entry's
+// caller had called it. There is room when the running thread's worker,
+// the word of `Code.tls`'s item `worker`, is 0, or when the stack pointer
+// is above the worker's stack limit, the word at `limit` bytes into the
+// worker, by more than `bound` bytes, as unsigned integers: the test of
+// runtime/tasks.lsc's `stackFits`. It reads no value and writes none, so
+// it touches no register that a parameter arrives in, only rax and r11
+// on x86_64 and x16 and x17 on arm64. A target may fall through to
+// `body` when `body`'s `Enter` comes next.
+pub struct StackCheck:
+  worker: int
+  limit: int
+  bound: int
+  body: int
+  slow: int
+
+pub type Op = (
+  Enter
+  | Return
+  | Copy
+  | Arith
+  | Compare
+  | Checked
+  | Unary
+  | FloatArith
+  | FloatCompare
+  | FloatConvert
+  | Select
+  | Place
+  | Jump
+  | Branch
+  | Call
+  | Load
+  | Store
+  | LoadAcquire
+  | StoreRelease
+  | CompareSwap
+  | AtomicUpdate
+  | FrameAddr
+  | DataAddr
+  | ThreadAddr
+  | FuncAddr
+  | CallAddr
+  | CopyBytes
+  | EqualBytes
+  | Syscall
+  | Asm
+  | PrintString
+  | PrintBytes
+  | PrintInt
+  | PrintBool
+  | StackCheck
+)
+
+// A program's code: its functions' ops, in the program's order, and what
+// a target needs to lay them out.
+pub struct Code:
+  ops: List<Op>
+  // How many labels the ops use.
+  labels: int
+  // How many functions there are, and which is `main`.
+  funcs: int
+  main: int
+  // Whether `main` returns an exit status; if not, the status is 0.
+  status: bool
+  // The bytes, then a line feed, of each string that `print` prints.
+  strings: List<Bytes>
+  // The data that `DataAddr` addresses: constant tables, and cells that
+  // start as zeros.
+  data: List<Bytes>
+  // The thread-local items that `ThreadAddr` addresses, each as its bytes
+  // start in every thread, in order, each on 8 bytes. A program with none
+  // has no PT_TLS, and its start sets no thread pointer.
+  tls: List<Bytes>
+  // The function that `print`'s write calls when it fails, with the
+  // descriptor, 1, and the write's negated error number, or 0 for none
+  // (runtime/stdio-status.lsc's `lsc.stdio_failed`, which records it for
+  // the exit status); -1 for none, when the program links no such
+  // unit.
+  write_failed: int
+  // Whether the checked entries and their adapters are made
+  // (compiler/lsc2/stacks.lsc). Inlining refuses code that has them
+  // (inline.lsc): a leaf copied into an entry would run in a frame that no
+  // stack check covers, and a body that grew would outrun its entry's
+  // bound.
+  entries: bool
+  // L3.4: each function's site, by index: the id of its `fn`
+  // line's location in the program's location table plus 1, or 0 for a
+  // function that is not the program's own; an index past the list is 0.
+  // When the list is empty, no function gets a marker (`siteMarker`).
+  sites: List<int>
+  // lsc2's `--no-traps` and `--symbols` (compiler/lsc2/no_traps.lsc):
+  // each function's name, by index, for the symbol table of its text
+  // (`textSymbols`).
+  // When a linked program's list is empty, the executable has none. A
+  // runtime unit's code, in every build, holds its own functions' names,
+  // not its externs' (compiler/lsc2/units.lsc, `ownNames`), which the
+  // unit cache keeps and `functionNames` reads; linking drops them.
+  names: List<str> = []
+  // `--frame-region on|off`: on
+  // x86_64 with the allocator on, a function builds its frame only where
+  // its ops first need it (target_x86_64.lsc, `frameRegion`); off, every
+  // frame is built at the function's entry, as before.
+  frame_region: bool = true
+  // `LSC_FUNC_ALIGN` (compiler/lsc2/lower.lsc, `funcAlignWanted`): on
+  // x86_64, whether every function starts on a 64-byte line (on, the
+  // default) or on 32, as before (target_x86_64.lsc, `funcAlign`).
+  func_align: bool = true
+  // On arm64 Linux, the data item of runtime/linux.lsc's `lsc.lse_atomics`
+  // byte, or -1 where the program doesn't link it: each atomic site loads
+  // it and takes LSE's one instruction where it is 1, the exclusive pair
+  // where it is 0 (target_arm64.lsc). The runtime sets it at start.
+  lse_flag: int = -1
+  // `--target aarch64-none`: code for
+  // bare metal, which the boot stub (runtime/boot-aarch64.s) starts at
+  // `main`, here `lsc.entry`. It makes no system call, and its thread
+  // pointer is TPIDR_EL1, the core's block (target_arm64.lsc).
+  bare: bool = false
+  // On bare metal, the boot stub's routines that the code calls: function
+  // `stub_from + k` has no ops, and is the stub's `stub_functions[k]`,
+  // which the image's link places (compiler/lsc2/bare.lsc).
+  stub_functions: List<str> = []
+  stub_from: int = 0
+  // On bare metal, each data item that the image's link places, by its
+  // index, with its symbol: the stub's own words and vector table, the
+  // image's bounds, and the zeroed items the program defines past the
+  // stub's (compiler/lsc2/bare.lsc, `bareLinkedData`). It has no bytes
+  // here.
+  stub_data: List<(int, str)> = []
+  // On bare metal, the `[irq]` handlers the program defines, each
+  // function's index with the symbol the boot stub calls it by, such as
+  // `lscbare_on_irq` for `onIrq`: the image's link gives the stub that
+  // function's address in place of its weak default.
+  bare_handlers: List<(int, str)> = []
+  // On bare metal, the `[irq]` functions, by index, whose prologue checks
+  // the exception stack's bound before it takes its frame
+  // (target_arm64.lsc, `emitArm64ExceptionBound`); and `Code.data`'s item
+  // of the panic's text, "exception stack exhausted" with a 0 byte, or -1.
+  bare_irq: List<int> = []
+  bare_exhausted: int = -1
+  // On bare metal, which has no thread-locals, each of `tls`'s items, by
+  // index, as its word of the core's block at TPIDR_EL1, or -1.
+  bare_threads: List<int> = []
+  // On arm64 macOS, what the program imports from Apple's libraries,
+  // which only a program that calls `keychain.*` does
+  // (compiler/macho's head comment; compiler/lsc2/lower_keychain.lsc).
+  // Each is a `data` item of 8 zero bytes that dyld writes the symbol's
+  // address into as it loads the program. Every other target refuses
+  // code with any.
+  imports: List<Import> = []
+  // The function `_start` calls first, before it sets the thread pointer,
+  // while the main thread still holds what dyld gave it: on arm64 macOS,
+  // the keychain unit's `lsc_keychain_start`, which starts the thread that
+  // calls Apple's code (runtime/keychain.lsc). -1 for none; every other
+  // target refuses one.
+  first: int = -1
+
+// A symbol a program imports (`Code.imports`): the `Code.data` item that
+// is its word, its name, with no leading underscore, as
+// `SecItemCopyMatching`, and the path of the library that has it.
+pub struct Import:
+  item: int
+  name: str
+  library: str
+
+// L3.4: the magic of every function's marker, as the Rust lsc's
+// `SITE_MAGIC` and runtime/heap.lsc's
+// `markerAt` have it.
+pub fn siteMagic() -> int:
+  0x7A3C51E2D96B48F1
+
+// The 16 bytes just before a function's entry, where `Code.sites` is not
+// empty: the magic, then the function's site, each a little-endian word.
+// Bytes, not code: nothing jumps or falls into them, and the heap's stop
+// (compiler/lsc2/heap.lsc, `stopSiteOps`) reads back from a return
+// address to the nearest one.
+fn siteMarker(site: int) -> Bytes:
+  mut bytes = Bytes.withCapacity(16)
+  for value in [siteMagic(), site]:
+    let i = 0
+    while i < 8:
+      now bytes.push(value.shiftRight(i * 8).bitAnd(255).to(uint8, wrap))
+      now i = i + 1
+  bytes
+
+// Each function's site for its marker, by index, `c.funcs` of them, or
+// none where `c.sites` is empty: `c.sites`, and for a checked entry's body
+// (compiler/lsc2/stacks.lsc) its entry's site, since the body is the same
+// function and on x86_64 has no marker of its own when it follows its
+// entry (`fallsInto`).
+fn markerSites(c: Code) -> List<int>:
+  markerSitesOfRuns(c, [c.ops])
+
+// `markerSites` of `c` whose ops are `runs` joined in order, as lsc2's
+// native build keeps them until encoding (compiler/lsc2/compile.lsc,
+// `executableRuns`), where `c.ops` itself is empty.
+pub fn markerSitesOfRuns(c: Code, runs: List<List<Op>>) -> List<int>:
+  if c.sites.length() == 0: return []
+  mut sites: List<int> = []
+  while sites.length() < c.funcs:
+    now sites.push(c.sites.get(sites.length()) ?: 0)
+  let current = -1
+  for run in runs:
+    for op in run:
+      if op is Enter: now current = op.index
+      if op is StackCheck:
+        site = sites.get(current) ?: 0
+        body = op.body
+        if body >= 0 and body < sites.length(): now sites[body] = site
+  sites
+
+// Whether op `at`, an `Enter`, is reached by falling through from the op
+// before it: a checked entry's test, whose body follows with no jump on
+// x86_64 (`emitStackCheck`). Such a body gets no marker.
+fn fallsInto(ops: List<Op>, at: int) -> bool:
+  enter = ops.get(at) ?: return false
+  before = ops.get(at.sub(1, saturate)) ?: return false
+  if at < 1: return false
+  if enter is Enter:
+    if before is StackCheck: return before.body == enter.index
+  false
+
+// The bound that a checked entry's test tests for the body whose `Enter`
+// is op `at` (compiler/lsc2/stacks.lsc lays each body out just after its
+// entry's `StackCheck`), or null for a function that is no checked body.
+// Each target checks that the frame it gives the body fits it
+// (`frameOverBound`).
+fn checkedBound(ops: List<Op>, at: int) -> int | null:
+  if at < 1: return null
+  enter = ops.get(at) ?: return null
+  before = ops.get(at.sub(1, saturate)) ?: return null
+  if enter is Enter:
+    if before is StackCheck:
+      if before.body == enter.index: return before.bound
+  null
+
+// The error for a checked body, function `index`, whose frame takes
+// `frame` bytes of stack, more than the `bound` bytes its entry tests for
+// (`checkedBound`). On a new segment, of the bound and 2 KiB, such a body
+// would write past the segment's end. The bound is a high estimate
+// of the frame (stacks.lsc, `frameBytes`), so this is a bug in lsc2, and
+// the build stops rather than make that program.
+fn frameOverBound(index: int, frame: int, bound: int) -> CodegenError:
+  CodegenError(
+    message: f'internal error: lsc2 gave function ${index} a frame of ${frame} bytes, more than the ${bound} bytes its checked entry tests for, so it stops rather than build a program that writes past its stack segment; this is a bug in lsc2'
+  )
+
+// lsc2's `--no-traps` or `--symbols` (`Code.names` not empty): the
+// symbols of `c`'s text, for its symbol table (`elf.withSymbols`), so a
+// test can find each function's bytes and scan them from outside the compiler
+// (tests/compiler_lsc2_no_traps.rs). `_start`, the preamble a target
+// writes before the first function, comes first; then each function in
+// the order of its `Enter`, as `Code.names` names it (`nameOf`). A checked
+// entry keeps its function's index and name, with `.entry` after, and
+// the body it checks, a function of its own, gets that name
+// (compiler/lsc2/stacks.lsc). A function that holds an `asm` block
+// (`Asm.block`) has `asm:` before its name: some of its bytes are
+// hand-written. Each symbol ends where the next function's marker starts
+// (`siteMarker`), or at the text's end, `length`, so every byte of the
+// text is in one but the markers'.
+// `entries` holds each function's entry, an offset in the text, by index,
+// and `x86` says the text is x86_64's, where the body after a checked
+// entry has no marker (`fallsInto`).
+fn textSymbols(
+  c: Code
+  entries: List<int>
+  length: int
+  x86: bool
+) -> List<elf.Symbol> | CodegenError:
+  // Each function in the order of its `Enter`: its index, and where its
+  // marker, or else its entry, starts; and, by its place in that order,
+  // whether it holds an `asm` block or is a checked entry; and the entry
+  // of each body that one checks, by the body's index.
+  mut order: List<int> = []
+  mut starts: List<int> = []
+  mut held = Map<int, bool>()
+  mut checking = Map<int, bool>()
+  mut checked_by = Map<int, int>()
+  let at = 0
+  for op in c.ops:
+    if op is Enter:
+      entry = entries.get(op.index) ?: -1
+      if entry < 0: return missing(f'the entry of function ${op.index}')
+      marked = c.sites.length() > 0 and not (x86 and fallsInto(c.ops, at))
+      now order.push(op.index)
+      now starts.push(if marked: entry.sub(16, saturate) else: entry)
+    elif op is Asm:
+      if op.block and order.length() > 0: now held[order.length().sub(1, saturate)] = true
+    elif op is StackCheck:
+      if order.length() > 0:
+        now checking[order.length().sub(1, saturate)] = true
+        now checked_by[op.body] = order.get(order.length().sub(1, saturate)) ?: -1
+    now at = at.add(1, saturate)
+  mut symbols: List<elf.Symbol> = [
+    elf.Symbol(name: "_start", offset: 0, size: starts.get(0) ?: length)
+  ]
+  let k = 0
+  for index in order:
+    entry = entries.get(index) ?: 0
+    end = starts.get(k.add(1, saturate)) ?: length
+    if end < entry: return CodegenError(message: f'function ${index} ends before its entry')
+    let name = nameOf(c, checked_by.get(index) ?: index)
+    if checking.has(k): now name = name + ".entry"
+    if held.has(k): now name = "asm:" + name
+    now symbols.push(elf.Symbol(name: name, offset: entry, size: end.sub(entry, saturate)))
+    now k = k.add(1, saturate)
+  symbols
+
+// Function `index`'s name in `c.names`, or `fn.<index>` past the list.
+fn nameOf(c: Code, index: int) -> str:
+  name = c.names.get(index) ?: ""
+  if name == "": f'fn.${index}' else: name

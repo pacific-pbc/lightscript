@@ -1,0 +1,248 @@
+// `lsc update`'s install layout (docs/update.md, "The install layout"),
+// which the installer writes too, so either can read, roll back or update
+// what the other installed:
+//
+//   <root>/versions/<commit>/lsc            the binary, 0555
+//   <root>/versions/<commit>/manifest.json  its release manifest, 0444
+//   <root>/current, <root>/previous         links to versions/<commit>
+//   <root>/bin/lsc                          a link to ../current/lsc
+//   <root>/lock                             held during staging cleanup,
+//                                           version installation and
+//                                           link switches
+//   <root>/staging/                         downloads being checked
+//   <root>/update.log                       one line a change
+//
+// `lsc update` and `lsc pin upgrade` (compiler/lsc2/update.lsc, pin.lsc)
+// call these functions, as lsc-install does. Nothing writes a binary in
+// place: a version is checked in staging/, moved in with one rename, and
+// switched to by renaming a new link over `current`.
+
+// The umask: Linux names it in /proc/self/status; elsewhere it is the bits
+// that a folder made with no `mode:` lacks, probed in a private folder. A
+// program cannot read it by setting it, which no program may do once a
+// task or child could see the change (docs/m8-processes-sockets.md,
+// `proc.umask`). With neither, it is an error: a guessed umask would make
+// files wider or narrower than asked.
+pub fn umask[env, fs.read, fs.write, random]() -> int | InstallError:
+  status <= fs.readTextStrict("/proc/self/status")
+  if status is str:
+    value = statusUmask(status)
+    if value is int: return value
+  scratch <= scratchDir("umask")
+  if scratch is InstallError:
+    return InstallError(message: f'cannot tell the umask: ${scratch.message}')
+  probe = join(scratch, "probe")
+  made <= fs.makeDirs(probe)
+  info <= fs.info(probe)
+  _ <= fs.removeTree(scratch)
+  if made is IoError:
+    return InstallError(message: f'cannot tell the umask: cannot create ${probe}: ${made.message}')
+  if info is IoError:
+    return InstallError(message: f'cannot tell the umask: cannot read ${probe}: ${info.message}')
+  info.mode.bitAnd(0o777).bitXor(0o777)
+
+// The umask that the text of /proc/self/status names on its first
+// `Umask:` line that holds one, or null: 1 to 4 octal digits, at most
+// 0777.
+pub fn statusUmask(status: str) -> int | null:
+  for line in lines(status):
+    rest = line.stripPrefix("Umask:")
+    if rest is str:
+      value = octal(rest)
+      if value is int: return value
+  null
+
+// An octal umask such as `\t0022`, with ASCII white space around it
+// (`trimAscii`).
+fn octal(text: str) -> int | null:
+  digits = trimAscii(text.bytes())
+  if digits.length() == 0 or digits.length() > 4: return null
+  let value = 0
+  for b in digits:
+    d = int(b)
+    if d < 0x30 or d > 0x37: return null
+    now value = value.mul(8, saturate).add(d.sub(0x30, saturate), saturate)
+  if value > 0o777: return null
+  value
+
+// `mode` less the umask, as Rust's `mode(m)` makes a file.
+pub fn modeLess(mode: int, mask: int) -> int:
+  mode.bitAnd(mask.bitXor(0o777))
+
+// Folders are made 0755 less the umask: when that equals what a folder
+// made with no `mode:` gets (umask 022, 027 or 077), it is made with no
+// `mode:`, so the kernel makes it and a set-group-ID parent passes its
+// group and that bit on; an exact `mode:` would chmod the bit away. Under
+// a default ACL that lets the group write, a folder made with no `mode:`
+// lets it write too: `ownedDir` then refuses it, out loud.
+pub fn plainDir(mask: int) -> bool:
+  modeLess(0o777, mask) == modeLess(0o755, mask)
+
+// `dir` and each missing folder above it.
+fn makeDirs[fs.write](dir: str, mask: int) -> null | IoError:
+  if plainDir(mask): return await fs.makeDirs(dir)
+  await fs.makeDirs(dir, mode: modeLess(0o755, mask))
+
+// The one folder `dir`, whose parent is there; something already there is
+// an ExistsError.
+fn makeDir[fs.read, fs.write](dir: str, mask: int) -> null | IoError:
+  if plainDir(mask):
+    there <= fs.info(dir)
+    if there is IoError: return await fs.makeDirs(dir)
+  await fs.makeDir(dir, mode: modeLess(0o755, mask))
+
+// A folder this user owns, that group and others may not write.
+pub fn ownedDir[fs.read](dir: str) -> null | InstallError:
+  info <= fs.info(dir)
+  if info is IoError: return InstallError(message: f'cannot read ${dir}: ${info.message}')
+  if info.kind != "dir":
+    return InstallError(message: f'${dir} is not a folder (a symlink is refused)')
+  if not info.mine: return InstallError(message: f'${dir} is owned by another user')
+  if info.mode.bitAnd(0o022) != 0:
+    return InstallError(message: f'group or others may write ${dir}; `chmod go-w` it')
+  null
+
+// Makes the root, versions/ and staging/, and checks each.
+pub fn makeRoot[fs.read, fs.write](root: str, mask: int) -> null | InstallError:
+  made <= makeDirs(root, mask)
+  if made is IoError: return InstallError(message: f'cannot create ${root}: ${made.message}')
+  await ownedDir(root)!
+  for name in ["versions", "staging"]:
+    dir = join(root, name)
+    made_dir <= makeDir(dir, mask)
+    if made_dir is IoError and made_dir is not ExistsError:
+      return InstallError(message: f'cannot create ${dir}: ${made_dir.message}')
+    await ownedDir(dir)!
+  null
+
+// The exclusive lock on `<root>/lock`; the kernel drops it when the
+// process ends, however it ends.
+pub fn lock[fs.read, fs.write](root: str) -> FileLock | InstallError:
+  path = join(root, "lock")
+  info <= fs.info(path)
+  if info is FileInfo and info.kind != "file":
+    return InstallError(message: f'${path} is not a regular file')
+  held <= fs.tryLock(path)
+  if held is IoError: return InstallError(message: f'cannot open ${path}: ${held.message}')
+  if held is null:
+    return InstallError(message: f'another lsc update or lsc-install is running: it holds ${path}')
+  held
+
+// Removes what an interrupted run left in staging/. Only a holder of the
+// lock calls it. A name that is not UTF-8, which no `fs` call can name
+// yet, is passed over and left there, never a failed run; the others
+// are removed.
+pub fn cleanStaging[fs.read, fs.write](root: str) -> null | InstallError:
+  staging = join(root, "staging")
+  raw <= fs.listRaw(staging)
+  if raw is IoError: return InstallError(message: f'cannot read ${staging}: ${raw.message}')
+  for bytes in raw:
+    name = bytes.text()
+    if name is not str: continue
+    path = join(staging, name)
+    info <= fs.info(path)
+    if info is FileInfo and info.kind == "dir":
+      tree <= fs.removeTree(path)
+      if tree is TreeError: return InstallError(message: f'cannot remove ${path}: ${tree.message}')
+    else:
+      file <= fs.remove(path)
+      if file is IoError: return InstallError(message: f'cannot remove ${path}: ${file.message}')
+  null
+
+// The commit a link (`current` or `previous`) names, or null when there is
+// none.
+pub fn readLink[fs.read](root: str, name: str) -> str | null | InstallError:
+  path = join(root, name)
+  target <= fs.readLink(path)
+  if target is NotFoundError: return null
+  if target is IoError:
+    return InstallError(message: f'cannot read the link ${path}: ${target.message}')
+  commit = target.stripPrefix("versions/")
+  if commit is str and commit.length() == 40 and isHex(commit): return commit
+  InstallError(message: f'${path} -> ${shown(target)} is not a link lsc update made')
+
+// Points the link `name` at versions/<commit> with one rename over the old
+// link; null removes it.
+pub fn setLink[fs.write, random](root: str, name: str, commit: str | null) -> null | InstallError:
+  path = join(root, name)
+  if commit is str: return await replaceSymlink(root, f'versions/${commit}', path)
+  removed <= fs.remove(path)
+  if removed is IoError and removed is not NotFoundError:
+    return InstallError(message: f'cannot remove ${path}: ${removed.message}')
+  null
+
+// Makes a link to `target` in staging/, then renames it to `path`: a reader
+// sees the old link or the new one, never neither.
+fn replaceSymlink[fs.write, random](root: str, target: str, path: str) -> null | InstallError:
+  salt <= randomHex(12)
+  temp = join(join(root, "staging"), f'.link-${salt!}')
+  made <= fs.symlink(target, temp)
+  if made is IoError: return InstallError(message: f'cannot make ${temp}: ${made.message}')
+  moved <= fs.rename(temp, path)
+  if moved is IoError:
+    _ <= fs.remove(temp)
+    return InstallError(message: f'cannot switch ${path}: ${moved.message}')
+  null
+
+// `bin/lsc -> ../current/lsc`, made when it is missing. A link that names
+// the same path another way (`../current//lsc`, `../current/./lsc`) is
+// taken as it is (`samePath`).
+pub fn entryPoint[fs.read, fs.write, random](root: str, mask: int) -> str | InstallError:
+  bin = join(root, "bin")
+  entry = join(bin, "lsc")
+  made <= makeDir(bin, mask)
+  if made is IoError and made is not ExistsError:
+    return InstallError(message: f'cannot create ${bin}: ${made.message}')
+  await ownedDir(bin)!
+  target <= fs.readLink(entry)
+  if target is str:
+    if samePath(target, "../current/lsc"): return entry
+    return InstallError(message: f'${entry} -> ${shown(target)} is not the link lsc update makes')
+  if target is not NotFoundError:
+    return InstallError(message: f'${entry} is not the link lsc update makes: ${target.message}')
+  await replaceSymlink(root, "../current/lsc", entry)!
+  entry
+
+// The line an install prints when `bin` (`<root>/bin`) is on none of
+// `path`'s folders (the PATH value), else null. A folder counts when it names
+// `bin` part by part (`samePath`), as `lsc update` compares them, so
+// `<root>/bin/`, `<root>//bin` and `<root>/bin/.` do too. Nothing edits a
+// shell file.
+pub fn pathHint(path: str, bin: str) -> str | null:
+  for dir in path.split(":"):
+    if dir != "" and samePath(dir, bin): return null
+  f'put ${bin} on PATH to run it as lsc'
+
+// The sha256 of a file.
+pub fn fileSha256[fs.read](path: str) -> str | InstallError:
+  bytes <= fs.readBytes(path)
+  if bytes is IoError: return InstallError(message: f'cannot read ${path}: ${bytes.message}')
+  sha256Hex(bytes)
+
+// Appends one line to `<root>/update.log`, which `lsc update --status`
+// reads. A failure to log fails nothing, and a linked log is never
+// followed.
+pub fn appendLog[clock, fs.read, fs.write](root: str, mask: int, line: str) -> null:
+  path = join(root, "update.log")
+  info <= fs.info(path)
+  if info is FileInfo and info.kind != "file": return null
+  seconds = clock.nowMs() / 1000
+  first = shown(lines(line).get(0) ?: "")
+  _ <= fs.appendText(path, f'${seconds} ${first.takeChars(300)}\n', mode: modeLess(0o644, mask))
+  null
+
+// A private scratch folder under TMPDIR (else /tmp), `lsc-<label>-<random>`,
+// 0700, which the caller removes.
+pub fn scratchDir[env, fs.write, random](label: str) -> str | InstallError:
+  let base = env.getRaw("TMPDIR")?.textLossy() ?: ""
+  if not base.startsWith("/"): now base = "/tmp"
+  salt <= randomHex(12)
+  dir = join(base, f'lsc-${label}-${salt!}')
+  made <= fs.makeDir(dir, mode: 0o700)
+  if made is IoError: return InstallError(message: f'cannot create ${dir}: ${made.message}')
+  dir
+
+pub fn randomHex[random](bytes: int in 1..16) -> str | InstallError:
+  drawn <= random.hex(bytes: bytes)
+  if drawn is IoError: return InstallError(message: f'cannot draw a random name: ${drawn.message}')
+  drawn

@@ -1,0 +1,740 @@
+// The certificate targets (docs/l8-tls.md, part 8), each through lsc/tls's
+// public API as a caller reaches it:
+//
+// 1. chain: a real chain of the corpus (fuzz/tls/corpus, what servers
+//    sent the scout) or the fuzzer's PKI, mutated by bytes or by DER
+//    structure, reordered, padded with copies or with other chains'
+//    certificates, through `tls.serverKey`;
+// 2. limbo: each x509-limbo case the same way, its roots and time;
+// 3. resign: a certificate of the corpus, its issuer made the fuzzer's
+//    intermediate and its signature algorithm Ed25519, its
+//    tbsCertificate mutated by structure and signed again by the
+//    intermediate, with the fuzzer's intermediate or a corpus CA's
+//    certificate made the same way above it, so that the mutation
+//    reaches every check after the signature;
+// 4. der: one certificate mutated by structure, read by `tls.parseRoots`
+//    as one PEM block, where x509.lsc parses it;
+// 5. pem: PEM text of corpus certificates, its lines, labels, white space
+//    and base64 changed, through `tls.parseRoots`, as one PEM or several;
+// 6. cv: `tls.verifyCertificateVerify` with the keys of the corpus, on
+//    the signatures that issuers made over their certificates
+//    (ECDSA P-256 and P-384, Ed25519) mutated, and on random ones;
+// 7. x: `tls.x25519` with odd u-coordinates and lengths.
+//
+// The checks, each a line that starts with VIOLATION: a chain is trusted
+// only with its leaf as the corpus has it (chain and limbo); a
+// CertificateVerify verifies only as an issuer signed it; and no message
+// or `skipped` line holds a control byte.
+
+import tls
+import tls.{safeText}
+
+// ---------------------------------------------------------------------
+// The corpus: cases.txt as tests/l8_tls_fuzz.rs writes it, one line a
+// field: `case <id> <now_ms> <host>`, `root <hex>`, `chain <hex>`, `end`.
+
+struct FzCase:
+  id: str
+  now_ms: int
+  host: str
+  roots: List<Bytes>
+  chain: List<Bytes>
+
+// A certificate of the corpus and what the targets read of it.
+struct FzCertInfo:
+  der: Bytes
+  // The index of its case.
+  case_index: int
+  // Its tbsCertificate, signature algorithm and signature, as DER, and
+  // its subject and issuer.
+  tbs: Bytes
+  algorithm: Bytes
+  signature: Bytes
+  subject: Bytes
+  issuer: Bytes
+  spki: Bytes
+  // The dNSNames it holds, in its subjectAltName or anywhere.
+  names: List<str>
+
+struct FzCorpus:
+  cases: List<FzCase>
+  // The indexes of the cases from x509-limbo and from real servers.
+  limbo: List<int>
+  real: List<int>
+  certs: List<FzCertInfo>
+  // The hex of every case's leaf.
+  leaves: Set<str>
+  // The SubjectPublicKeyInfos of the certificates with each subject, by
+  // the subject's hex.
+  keys: Map<str, List<Bytes>>
+
+fn fzReadCases(text: str) -> List<FzCase>:
+  mut out: List<FzCase> = []
+  let id = ""
+  let host = ""
+  let now_ms = 0
+  let mut chain: List<Bytes> = []
+  let mut roots: List<Bytes> = []
+  for line in text.split("\n"):
+    parts = line.split(" ")
+    kind = parts.get(0) ?: ""
+    field = parts.get(1) ?: ""
+    if kind == "case":
+      now id = field
+      when = int.parse(parts.get(2) ?: "0")
+      now now_ms = if when is int: when else: 0
+      now host = parts.get(3) ?: ""
+      now chain = []
+      now roots = []
+    elif kind == "root":
+      now roots.push(fzHex(field))
+    elif kind == "chain":
+      now chain.push(fzHex(field))
+    elif kind == "end":
+      now out.push(FzCase(id: id, now_ms: now_ms, host: host, roots: roots, chain: chain))
+  out
+
+// The pieces of `der` the targets read, or null when it is no
+// SEQUENCE { tbsCertificate, algorithm, BIT STRING }.
+fn fzInfoOf(der: Bytes, case_index: int) -> FzCertInfo | null:
+  tlvs = fzTlvsOf(der)
+  outer = tlvs.get(0) ?: return null
+  if outer.tag != 48 or outer.end != der.length(): return null
+  parts = fzChildren(der, tlvs, outer)
+  tbs_t = parts.get(0) ?: return null
+  alg_t = parts.get(1) ?: return null
+  sig_t = parts.get(2) ?: return null
+  if sig_t.tag != 3: return null
+  c = fzCertOf(der)
+  if c is null: return null
+  mut names: List<str> = []
+  for t in tlvs:
+    if t.tag == 130 and names.length() < 16:
+      text = fzSlice(der, t.body, t.end).text()
+      if text is str and text.length() > 0: now names.push(text)
+  FzCertInfo(
+    der: der
+    case_index: case_index
+    tbs: fzSlice(der, tbs_t.start, tbs_t.end)
+    algorithm: fzSlice(der, alg_t.start, alg_t.end)
+    signature: fzSlice(der, sig_t.body.add(1, saturate), sig_t.end)
+    subject: fzField(c, 4)
+    issuer: fzField(c, 2)
+    spki: fzField(c, 5)
+    names: names
+  )
+
+fn fzCorpus(text: str, pki: FzPki) -> FzCorpus:
+  mut cases = fzReadCases(text)
+  // The fuzzer's own PKI is a case too.
+  now cases.push(
+    FzCase(
+      id: "fuzz-pki"
+      now_ms: testNow()
+      host: "example.com"
+      roots: [pki.root]
+      chain: [pki.leaf, pki.intermediate]
+    )
+  )
+  mut limbo: List<int> = []
+  mut real: List<int> = []
+  mut certs: List<FzCertInfo> = []
+  mut leaves = Set<str>()
+  mut keys = Map<str, List<Bytes>>()
+  let i = 0
+  for c in cases:
+    if c.id.startsWith("real:") or c.id == "fuzz-pki": now real.push(i) else: now limbo.push(i)
+    leaf = c.chain.get(0)
+    if leaf is Bytes: now leaves.add(leaf.hex())
+    for der in fzConcat(c.chain, c.roots):
+      info = fzInfoOf(der, i)
+      if info is FzCertInfo:
+        now certs.push(info)
+        subject = info.subject.hex()
+        mut list = keys.get(subject) ?: []
+        if not list.contains(info.spki): now list.push(info.spki)
+        now keys[subject] = list
+    now i = i + 1
+  FzCorpus(cases: cases, limbo: limbo, real: real, certs: certs, leaves: leaves, keys: keys)
+
+fn fzOutcomeOf(result: Bytes | tls.TlsError) -> str:
+  if result is tls.TlsError:
+    if not fzControlFree(result.message):
+      return "VIOLATION: a control byte in the message " + safeText(result.message.bytes(), 300)
+    return "E" + result.alert.text() + ":" + result.message
+  "K" + (hash.sha256(result).finish().hex().slice(0, 16) ?: "")
+
+// ---------------------------------------------------------------------
+// The chain inputs: chain, limbo and resign end in one call of
+// `tls.serverKey`.
+
+struct FzChainInput:
+  host: str
+  now_ms: int
+  roots: List<Bytes>
+  chain: List<Bytes>
+
+fn fzRunChain(input: FzChainInput) -> Bytes | tls.TlsError:
+  tls.serverKey(
+    input.chain
+    input.host
+    tls.Roots(certificates: input.roots, skipped: [])
+    input.now_ms
+  )
+
+fn fzHosts(mut r: FzRng, host: str, names: List<str>) -> str:
+  pick = below(mut r, 10)
+  if pick < 6 or host.length() == 0:
+    if host.length() > 0: return host
+    return names.get(0) ?: "example.com"
+  if pick == 6 and names.length() > 0:
+    return pickText(
+      mut r
+      names
+      host
+    ).replace("*", pickText(mut r, ["a", "www", "", "*", "a.b"], "a"))
+  hosts = [
+    host.upper(),
+    host + ".",
+    "x." + host,
+    "*." + host
+    "example.org",
+    "a.b." + host
+    host.replace(".", ".."),
+    "." + host,
+    host + "\u{0}",
+    "xn--" + host
+  ]
+  pickText(mut r, hosts, host)
+
+// A case's chain changed: one certificate mutated by structure or by
+// bytes, copies of its CAs, reversed after the leaf, another case's
+// certificate added, or two mutations.
+fn fzMutateChain(mut r: FzRng, corpus: FzCorpus, c: FzCase) -> List<Bytes>:
+  donor = (corpus.certs.get(below(mut r, corpus.certs.length())) ?: return c.chain).der
+  let certs = c.chain
+  op = below(mut r, 10)
+  if op <= 3:
+    i = below(mut r, certs.length())
+    mut changed: List<Bytes> = []
+    let j = 0
+    for der in certs:
+      if j == i:
+        now changed.push(
+          if op <= 1: fzDerMutateSome(mut r, der, donor) else: mutateBytes(mut r, der, donor)
+        )
+      else:
+        now changed.push(der)
+      now j = j + 1
+    return changed
+  if op == 4:
+    mut changed: List<Bytes> = []
+    for der in certs:
+      now changed.push(der)
+    cc_1 = chance(mut r, 80)
+    copies = below(mut r, if cc_1: 8 else: 70)
+    let j = 0
+    while j < copies:
+      now changed.push(
+        certs.get(1 + below(mut r, certs.length().sub(1, saturate).max(1))) ?: fzNone()
+      )
+      now j = j + 1
+    return changed
+  if op == 5:
+    mut rest: List<Bytes> = []
+    let j = certs.length() - 1
+    while j >= 1:
+      now rest.push(certs.get(j) ?: fzNone())
+      now j = j - 1
+    return fzConcat([certs.get(0) ?: fzNone()], rest)
+  if op == 6: return fzConcat(certs, [donor])
+  if op == 7:
+    first = fzDerMutateSome(mut r, certs.get(0) ?: fzNone(), donor)
+    mut rest: List<Bytes> = []
+    let j = 1
+    while j < certs.length():
+      der = certs.get(j) ?: fzNone()
+      cc_r1 = chance(mut r, 50)
+      now rest.push(if cc_r1: fzDerMutateSome(mut r, der, donor) else: der)
+      now j = j + 1
+    return fzConcat([first], rest)
+  if op == 8:
+    // the roots sent too
+    return fzConcat(certs, c.roots)
+  // op 9: as it is
+  certs
+
+// With `dry`, the input alone, the code under test not called.
+fn fzChainCase(
+  mut r: FzRng
+  mut stats: FzStats
+  corpus: FzCorpus
+  limbo: bool
+  dry: bool
+) -> FzChainResult:
+  pool = if limbo: corpus.limbo else: corpus.real
+  index = pool.get(below(mut r, pool.length())) ?: 0
+  c = (
+    corpus.cases.get(index)
+    ?: return FzChainResult(
+      input: FzChainInput(host: "", now_ms: 0, roots: [], chain: [])
+      outcome: "no case"
+    )
+  )
+  chain = fzMutateChain(mut r, corpus, c)
+  let mut roots = c.roots
+  cc_2 = chance(mut r, 10)
+  if cc_2 and roots.length() > 0:
+    i = below(mut r, roots.length())
+    mut changed: List<Bytes> = []
+    let j = 0
+    for der in roots:
+      now changed.push(if j == i: fzDerMutateSome(mut r, der, fzNone()) else: der)
+      now j = j + 1
+    now roots = changed
+  names = (fzInfoOf(c.chain.get(0) ?: fzNone(), 0)?.names) ?: []
+  host = fzHosts(mut r, c.host, names)
+  let now_ms = c.now_ms
+  cc_3 = chance(mut r, 10)
+  if cc_3:
+    now now_ms = pickInt(
+      mut r,
+      [
+        0,
+        -1
+        253402300799000
+        253402300800000
+        4102444800000
+        946684800000
+        c.now_ms.add(31536000000, saturate)
+      ]
+      c.now_ms
+    )
+  input = FzChainInput(host: host, now_ms: now_ms, roots: roots, chain: chain)
+  if dry: return FzChainResult(input: input, outcome: "dry")
+  result = fzRunChain(input)
+  outcome = fzOutcomeOf(result)
+  if result is Bytes:
+    now stats.chains_ok = stats.chains_ok.add(1, saturate)
+    // A trusted chain's leaf is one of the corpus's, byte for byte.
+    leaf = chain.get(0) ?: fzNone()
+    if not corpus.leaves.has(leaf.hex()):
+      return FzChainResult(
+        input: input
+        outcome: "VIOLATION: a changed leaf was trusted: " + leaf.hex()
+      )
+  FzChainResult(input: input, outcome: outcome)
+
+struct FzChainResult:
+  input: FzChainInput
+  outcome: str
+
+// The resign target: a corpus certificate made the leaf of the fuzzer's
+// intermediate, or of a corpus CA made the fuzzer's intermediate, its
+// tbsCertificate mutated and signed again.
+fn fzResignCase(
+  mut r: FzRng
+  mut stats: FzStats
+  corpus: FzCorpus
+  pki: FzPki
+  dry: bool
+) -> FzChainResult:
+  any = (
+    corpus.certs.get(below(mut r, corpus.certs.length()))
+    ?: return FzChainResult(
+      input: FzChainInput(host: "", now_ms: 0, roots: [], chain: [])
+      outcome: "no certificate"
+    )
+  )
+  // Mostly a case's leaf, whose host it names; now and then any
+  // certificate of the corpus.
+  index = below(mut r, corpus.cases.length())
+  cc_leaf = chance(mut r, 80)
+  case_chain = (corpus.cases.get(index)?.chain) ?: []
+  leaf_info = if cc_leaf: fzInfoOf(case_chain.get(0) ?: fzNone(), index) else: null
+  template = leaf_info ?: any
+  donor = (corpus.certs.get(below(mut r, corpus.certs.length())) ?: template).der
+  // The CA above the leaf: the fuzzer's, or a corpus certificate made one
+  // with the intermediate's key and signed by the root.
+  let ca = pki.intermediate
+  let ca_name = pki.intermediate_name
+  cc_4 = chance(mut r, 40)
+  if cc_4:
+    ca_template = corpus.certs.get(below(mut r, corpus.certs.length())) ?: template
+    tbs = fzRetarget(ca_template.der, pki.root_name, fzEd25519Spki(pki.intermediate_seed))
+    if tbs is Bytes:
+      cc_5 = chance(mut r, 50)
+      changed = if cc_5: fzDerMutateSome(mut r, tbs, donor) else: tbs
+      now ca = fzSigned(changed, pki.root_seed)
+      parsed = fzCertOf(ca)
+      if parsed is FzCert: now ca_name = fzField(parsed, 4)
+  tbs = fzRetarget(template.der, ca_name, fzNone()) ?: template.tbs
+  let leaf_key = pki.leaf_seed
+  // Most leaves keep their own key; some take an Ed25519 one.
+  // Mostly one change, so that most leaves still parse and reach the
+  // checks after the signature.
+  mutation = below(mut r, 10)
+  let changed = if mutation < 2:
+    tbs
+  else:
+    if mutation < 7: fzDerMutate(mut r, tbs, donor) else: fzDerMutateSome(mut r, tbs, donor)
+  cc_7 = chance(mut r, 20)
+  if cc_7:
+    retargeted = fzRetarget(fzSigned(changed, pki.root_seed), ca_name, fzEd25519Spki(leaf_key))
+    if retargeted is Bytes: now changed = retargeted
+  leaf = fzSigned(changed, pki.intermediate_seed)
+  cc_8 = chance(mut r, 80)
+  cc_9 = chance(mut r, 50)
+  chain = if cc_8:
+    [leaf, ca]
+  else:
+    if cc_9: [leaf, ca, pki.root] else: [leaf]
+  case_now = (corpus.cases.get(template.case_index)?.now_ms) ?: testNow()
+  case_host = (corpus.cases.get(template.case_index)?.host) ?: "example.com"
+  cc_host = chance(mut r, 85)
+  host = if cc_host: case_host else: fzHosts(mut r, case_host, template.names)
+  cc_10 = chance(mut r, 70)
+  now_ms = if cc_10:
+    case_now
+  else:
+    pickInt(mut r, [testNow(), 1767225600000, 2082758399999, 2082758400000, 0], testNow())
+  input = FzChainInput(host: host, now_ms: now_ms, roots: [pki.root], chain: chain)
+  if dry: return FzChainResult(input: input, outcome: "dry")
+  result = fzRunChain(input)
+  if result is Bytes: now stats.chains_ok = stats.chains_ok.add(1, saturate)
+  FzChainResult(input: input, outcome: fzOutcomeOf(result))
+
+// ---------------------------------------------------------------------
+// PEM: the der and pem targets end in one call of `tls.parseRoots`.
+
+fn fzPemOf(der: Bytes, width: int, eol: str) -> Bytes:
+  text = der.base64()
+  mut out = Bytes.withCapacity(text.length().mul(2, saturate).add(80, saturate))
+  now out.append(("-----BEGIN CERTIFICATE-----" + eol).bytes())
+  step = width.max(1).min(100000)
+  let at = 0
+  while at < text.length():
+    end = at.add(step, saturate).min(text.length())
+    now out.append(((text.slice(at, end) ?: "") + eol).bytes())
+    now at = end
+  now out.append(("-----END CERTIFICATE-----" + eol).bytes())
+  out
+
+fn fzRunPem(pems: List<Bytes>) -> str:
+  result = if pems.length() == 1: tls.parseRoots(pems.get(0) ?: fzNone()) else: tls.parseRoots(pems)
+  if result is tls.TlsError:
+    if not fzControlFree(result.message):
+      return "VIOLATION: a control byte in the message " + safeText(result.message.bytes(), 300)
+    return "E" + result.alert.text() + ":" + result.message
+  mut digest = hash.sha256()
+  for der in result.certificates:
+    now digest.update(der)
+  for line in result.skipped:
+    if not fzControlFree(line):
+      return "VIOLATION: a control byte in skipped: " + safeText(line.bytes(), 300)
+  summary = (
+    "R"
+    + result.certificates.length().text()
+    + " "
+    + (digest.finish().hex().slice(0, 16) ?: "")
+    + " ["
+    + result.skipped.join("; ")
+    + "]"
+  )
+  summary
+
+// The der target: one certificate mutated by structure, as one PEM.
+fn fzDerCase(mut r: FzRng, corpus: FzCorpus) -> List<Bytes>:
+  base = (corpus.certs.get(below(mut r, corpus.certs.length())) ?: return []).der
+  donor = (corpus.certs.get(below(mut r, corpus.certs.length())) ?: return []).der
+  [fzPemOf(fzDerMutateSome(mut r, base, donor), 64, "\n")]
+
+// PEM text around 1 to 6 corpus certificates, in one of several
+// layouts, then changed by lines or by bytes.
+fn fzPemCase(mut r: FzRng, corpus: FzCorpus) -> List<Bytes>:
+  count = 1 + below(mut r, 6)
+  mut blocks: List<Bytes> = []
+  let k = 0
+  while k < count:
+    der = (corpus.certs.get(below(mut r, corpus.certs.length())) ?: return []).der
+    width = pickInt(mut r, [64, 64, 76, 1, 3, 100000, 65], 64)
+    eol = pickText(mut r, ["\n", "\r\n", "\r", "\n\n", " \n", "\t\n"], "\n")
+    let block = fzPemOf(der, width, eol)
+    cc_11 = chance(mut r, 10)
+    if cc_11:
+      prefix = "text before\n" + (der.hex().slice(0, 40) ?: "") + "\n"
+      now block = prefix.bytes() + block
+    cc_12 = chance(mut r, 5)
+    if cc_12:
+      now block = (
+        (
+          "-----BEGIN "
+          + pickText(
+            mut r,
+            ["PRIVATE KEY", "X509 CRL", "TRUSTED CERTIFICATE", "CERTIFICATE ", "certificate", ""]
+            "X"
+          )
+          + "-----\n"
+        ).bytes()
+        + block
+      )
+    now blocks.push(block)
+    now k = k + 1
+  let text = fzJoin(blocks)
+  op = below(mut r, 10)
+  if op <= 3:
+    now text = mutateBytes(
+      mut r
+      text
+      fzHex("2d2d2d2d2d424547494e2043455254494649434154452d2d2d2d2d0a3d")
+    )
+  elif op == 4:
+    // lines dropped or repeated
+    lines = text.split("\n".bytes())
+    mut kept: List<Bytes> = []
+    for line in lines:
+      cc_13 = chance(mut r, 90)
+      if cc_13: now kept.push(line)
+      cc_14 = chance(mut r, 3)
+      if cc_14: now kept.push(line)
+    now text = fzJoinWith(kept, "\n".bytes())
+  elif op == 5:
+    // base64 that is not canonical: padding, bits past the data, odd bytes
+    at = below(mut r, text.length())
+    now text = (
+      fzSlice(text, 0, at)
+      + pickText(
+        mut r,
+        ["=", "==", "A", "AA=", "*", "\u{0}", "ÿ", "====", "-----", " "]
+        "="
+      ).bytes()
+      + fzSlice(text, at, text.length())
+    )
+  elif op == 6:
+    // a block with no END
+    end = text.lastIndexOf("-----END".bytes()) ?: text.length()
+    now text = fzSlice(text, 0, end)
+  elif op == 7:
+    // a long run of one byte
+    at = below(mut r, text.length())
+    cc_15 = chance(mut r, 90)
+    size = below(mut r, if cc_15: 200 else: 100000)
+    fill = pickText(mut r, ["A", " ", "\n", "-", "="], "A").bytes()
+    // by doubling, not a `set` a byte: on node each `set` copies the
+    // buffer, which made one input take a minute there
+    let filled = fill
+    while filled.length() < size:
+      now filled = filled + filled
+    now text = fzSlice(text, 0, at) + fzSlice(filled, 0, size) + fzSlice(text, at, text.length())
+  cc_16 = chance(mut r, 15)
+  if cc_16 and text.length() > 2:
+    // several PEMs: the text cut in two
+    cut = below(mut r, text.length())
+    return [fzSlice(text, 0, cut), fzSlice(text, cut, text.length())]
+  [text]
+
+fn fzJoinWith(parts: List<Bytes>, separator: Bytes) -> Bytes:
+  mut out = Bytes.withCapacity(4096)
+  let first = true
+  for p in parts:
+    if not first: now out.append(separator)
+    now out.append(p)
+    now first = false
+  out
+
+// ---------------------------------------------------------------------
+// CertificateVerify.
+
+struct FzCvInput:
+  spki: Bytes
+  scheme: int in 0..65535
+  message: Bytes
+  signature: Bytes
+
+fn fzRunCv(input: FzCvInput) -> null | tls.TlsError:
+  tls.verifyCertificateVerify(input.spki, input.scheme, input.message, input.signature)
+
+// The scheme of a certificate's signature algorithm that a
+// CertificateVerify can carry, or 0.
+fn fzSchemeOf(algorithm: Bytes) -> int in 0..65535:
+  if algorithm == fzHex("300a06082a8648ce3d040302"): return 1027
+  if algorithm == fzHex("300a06082a8648ce3d040303"): return 1283
+  if algorithm == fzEd25519Algorithm(): return 2055
+  0
+
+fn fzSignature(mut r: FzRng) -> Bytes:
+  k = below(mut r, 7)
+  if k == 0: return fzRandomBytes(mut r, below(mut r, 600))
+  if k == 1:
+    a = fzHex(
+      pickText(
+        mut r,
+        [
+          "00"
+          "01"
+          "0080"
+          "ff"
+          "00ff"
+          "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+          "00ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550"
+        ]
+        "01"
+      )
+    )
+    b = fzRandomBytes(mut r, below(mut r, 50))
+    return fzHex("30") + fzLen8(fzHex("02") + fzLen8(a) + fzHex("02") + fzLen8(b))
+  if k == 2: return fzHex("3081") + fzLen8(fzRandomBytes(mut r, 130))
+  if k == 3: return fzZeros(pickInt(mut r, [256, 384, 512, 255, 257, 64, 0], 256))
+  if k == 4:
+    mut x = fzRandomBytes(mut r, pickInt(mut r, [256, 384, 512], 256))
+    now x.set(0, uint8(255))
+    return x
+  if k == 5:
+    size = pickInt(mut r, [32, 48, 33, 49], 32)
+    return (
+      fzHex("30")
+      + fzLen8(
+        (
+          fzHex("02")
+          + fzLen8(fzRandomBytes(mut r, size))
+          + fzHex("02")
+          + fzLen8(fzRandomBytes(mut r, size))
+        )
+      )
+    )
+  fzRandomBytes(mut r, 64)
+
+struct FzCvResult:
+  input: FzCvInput
+  outcome: str
+
+fn fzCvCase(mut r: FzRng, corpus: FzCorpus, dry: bool) -> FzCvResult:
+  child = (
+    corpus.certs.get(below(mut r, corpus.certs.length()))
+    ?: return FzCvResult(
+      input: FzCvInput(spki: fzNone(), scheme: 0, message: fzNone(), signature: fzNone())
+      outcome: "no certificate"
+    )
+  )
+  scheme = fzSchemeOf(child.algorithm)
+  issuer_keys = corpus.keys.get(child.issuer.hex()) ?: []
+  let original = FzCvInput(
+    spki: child.spki
+    scheme: 1027
+    message: fzRandomBytes(mut r, 130)
+    signature: fzSignature(mut r)
+  )
+  let genuine = false
+  cc_17 = chance(mut r, 70)
+  if scheme != 0 and issuer_keys.length() > 0 and cc_17:
+    // An issuer's real signature over its certificate.
+    now original = FzCvInput(
+      spki: pickBytes(mut r, issuer_keys)
+      scheme: scheme
+      message: child.tbs
+      signature: child.signature
+    )
+    now genuine = true
+  let input = original
+  op = below(mut r, 8)
+  if op == 0:
+    now input = FzCvInput(...input, signature: mutateBytes(mut r, input.signature, fzNone()))
+  elif op == 1:
+    now input = FzCvInput(...input, signature: fzDerMutateSome(mut r, input.signature, fzNone()))
+  elif op == 2:
+    now input = FzCvInput(...input, message: mutateBytes(mut r, input.message, fzNone()))
+  elif op == 3:
+    now input = FzCvInput(...input, spki: fzDerMutateSome(mut r, input.spki, fzNone()))
+  elif op == 4:
+    now input = FzCvInput(
+      ...input
+      scheme: pickInt(
+        mut r,
+        [1027, 1283, 2052, 2055, 1025, 1281, 1537, 2053, 2054, 0, 65535]
+        1027
+      ).max(0).min(65535)
+    )
+  elif op == 5:
+    now input = FzCvInput(
+      ...input
+      spki: (corpus.certs.get(below(mut r, corpus.certs.length()))?.spki) ?: input.spki
+    )
+  // ops 6 and 7: as it is
+  if dry:
+    return FzCvResult(input: input, outcome: "dry")
+  checked = fzRunCv(input)
+  if checked is tls.TlsError:
+    if not fzControlFree(checked.message):
+      return FzCvResult(
+        input: input
+        outcome: (
+          "VIOLATION: a control byte in the message "
+          + safeText(checked.message.bytes(), 300)
+        )
+      )
+    return FzCvResult(input: input, outcome: "E" + checked.alert.text() + ":" + checked.message)
+  // It verified: only an issuer's own signature, unchanged, may, under a
+  // key of a certificate whose subject is the issuer's. The model cannot
+  // tell which of those keys signed (a subject may have several), so any
+  // of them may verify, op 5 having put it in.
+  same = (
+    issuer_keys.contains(input.spki)
+    and input.scheme == original.scheme
+    and input.message == original.message
+    and input.signature == original.signature
+  )
+  if not same or not genuine:
+    return FzCvResult(
+      input: input
+      outcome: (
+        "VIOLATION: a changed CertificateVerify verified: scheme "
+        + input.scheme.text()
+        + " spki "
+        + input.spki.hex()
+        + " signature "
+        + input.signature.hex()
+      )
+    )
+  FzCvResult(input: input, outcome: "V" + scheme.text())
+
+// ---------------------------------------------------------------------
+// X25519.
+
+struct FzXInput:
+  k: Bytes
+  u: Bytes
+
+fn fzRunX(input: FzXInput) -> str:
+  got = tls.x25519(input.k, input.u)
+  if got is tls.X25519Error: return "E:" + got.message
+  "K" + got.hex()
+
+fn fzXCase(mut r: FzRng) -> FzXInput:
+  cc_18 = chance(mut r, 95)
+  k = if cc_18: fzRandomBytes(mut r, 32) else: fzRandomBytes(mut r, below(mut r, 40))
+  pick = below(mut r, 4)
+  let u = fzRandomBytes(mut r, 32)
+  if pick == 1:
+    // p plus a small number, little-endian: ed ff .. 7f is p
+    mut v = fzHex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+    now v.set(0, fzByte(237 + below(mut r, 19)))
+    now u = v
+  elif pick == 2:
+    choices = [
+      "0000000000000000000000000000000000000000000000000000000000000000"
+      "0100000000000000000000000000000000000000000000000000000000000000"
+      "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+      "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"
+      "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      "cdeb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b880"
+      "4c9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f11d7"
+      "d9ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      "daffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      "dbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    ]
+    now u = fzHex(pickText(mut r, choices, ""))
+  elif pick == 3:
+    now u = fzRandomBytes(mut r, below(mut r, 40))
+  FzXInput(k: k, u: u)

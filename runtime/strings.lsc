@@ -1,0 +1,2791 @@
+// M23 immutable UTF-8 text, in place of src/runtime-strings.c
+// (docs/runtime-in-lightscript.md). A text is a `Seq`: its buffer (`Addr`)
+// at offset 0 and its length in bytes at offset 8. Every buffer, the
+// normalization scratch included, comes from the process budget. The
+// Unicode data is runtime/unicode-tables.lsc.
+
+// Stops the program as an exhausted budget does: `lsc.must(null)` never
+// returns.
+fn fail():
+  while true:
+    rt.must(rt.null())
+
+// A text's second word is `(offset << 32) | length`: its
+// bytes start `offset` bytes into its buffer's data, and both are at most
+// 2147483647 (M23). The pieces of `split`, `lines`, `fields` and
+// `graphemes` (`piece`), and those of `slice`, `trim` and the other piece
+// methods that share (`partOf`), have offsets; other texts have 0, but
+// under `--text-offset`, which moves the texts this unit makes
+// (`movedText`).
+// A word with a
+// larger offset or length is no text: reading it as one would read past
+// its buffer, so it stops the program.
+fn wordLength(word: int) -> int in 0..2147483647:
+  n = word.bitAnd(4294967295)
+  if n < 0 or n > 2147483647 or word < 0:
+    fail()
+    return 0
+  n
+
+// The data of the text at `s`: its buffer's data plus its offset. It
+// checks nothing: each reader also takes the text's `seqLength`, which
+// stops the program on a word that is no text, so one check covers both.
+fn seqData(s: Addr) -> Addr:
+  rt.data(s.load(Addr)).offset(s.offset(8).load(int).shiftRight(32))
+
+// The length of the text at `s`, at most 2147483647 bytes (M23).
+fn seqLength(s: Addr) -> int in 0..2147483647:
+  wordLength(s.offset(8).load(int))
+
+// `a + b` for two text sizes, or a stop when the sum is too long.
+fn addSize(a: int, b: int) -> int in 0..2147483647:
+  if a < 0 or b < 0 or a > 2147483647 or b > 2147483647:
+    fail()
+    return 0
+  sum = a + b
+  if sum > 2147483647:
+    fail()
+    return 0
+  sum
+
+// A new text of `length` bytes, written as the `Seq` at `out`: its data.
+// The buffer's used length is the text's length plus its offset;
+// stringCompact keeps a nonempty whole text without copying it.
+fn allocate(out: Addr, length: int) -> Addr:
+  // Only a test build with --text-offset takes this branch: lsc2 folds
+  // this lsc.text_offset comparison and links only the selected branch's
+  // callees, so plain allocate contains neither the comparison nor a call
+  // to movedText (lower_runtime.lsc, `settingCondition`; units.lsc,
+  // `calleesOf`).
+  if rt.setting(int, "lsc.text_offset") != 0:
+    return movedText(out, length)
+  if length < 0 or length > 2147483647:
+    fail()
+    return rt.null()
+  buffer = rt.must(rt.alloc(uint64(length), rt.null()))
+  // A corruption guard: its used length, so that only a piece that ends
+  // at the text's end matches an append's swap (lower_strings.lsc,
+  // `appendedText`); left at 0, a piece that ended at 0 would take an
+  // append over the text's first bytes.
+  rt.setLength(buffer, uint64(length))
+  out.store(Addr, buffer)
+  out.offset(8).store(int, length)
+  rt.data(buffer)
+
+// `allocate` in a test build with `--text-offset`
+// (compiler/lsc2/text_offset.lsc): the text starts that many bytes into
+// its buffer, after the canary word, and the buffer's used length counts
+// both. A reader that drops the offset reads the canary.
+fn movedText(out: Addr, length: int) -> Addr:
+  if length < 0 or length > 2147483647:
+    fail()
+    return rt.null()
+  offset = rt.setting(int, "lsc.text_offset")
+  if offset < 0 or offset > 8:
+    fail()
+    return rt.null()
+  buffer = rt.must(rt.alloc(uint64(length + offset), rt.null()))
+  rt.setLength(buffer, uint64(length + offset))
+  out.store(Addr, buffer)
+  out.offset(8).store(int, length.bitOr(offset.shiftLeft(32, wrap)))
+  rt.data(buffer).store(int, rt.setting(int, "lsc.text_canary"))
+  rt.data(buffer).offset(offset)
+
+// A new text at `out` with a copy of `length` bytes from `from`. A copy
+// of no bytes is the empty text with no block, as `stringCompact` and
+// `stringRepeat` write it: a null buffer, which every reader of a text
+// takes as the empty sequence (runtime/sequences.lsc), so the empty
+// pieces of `split` and the empty results of `trim`, `slice` and the
+// other piece methods allocate nothing and free nothing. They were a
+// fresh block each, about 100,000 a round of
+// bench/efficiency/testrunner_affected (its whitespace-only lines, and
+// the empty pieces between two line feeds).
+fn copyText(out: Addr, from: Addr, length: int):
+  if length == 0:
+    out.store(Addr, rt.null())
+    out.offset(8).store(int, 0)
+    return
+  to = allocate(out, length)
+  if length > 0: rt.copy(to, from, uint64(length))
+
+// A text whose pieces share its buffer: `split`,
+// `lines`, `fields` and `graphemes` give pieces that count the
+// text's buffer and set an offset into it, with no copy and no block of
+// their own; an empty piece is the empty text, with no block, and one
+// whose offset would not fit is a copy (`piece`), and the count is one
+// per sharing piece. The pieces of the text at `s` share `sharedBuffer(s)`,
+// its buffer, from `sharedBase(s)`, the offset of its first byte there, so a piece of a piece measures from the
+// same buffer. A `Bytes` split (kind 3) passes a null buffer: a `Bytes`
+// has no offset, so its pieces are copies.
+fn sharedBuffer(s: Addr, share: bool) -> Addr:
+  if share: s.load(Addr) else: rt.null()
+
+fn sharedBase(s: Addr) -> int:
+  s.offset(8).load(int).shiftRight(32)
+
+// The piece of `length` bytes at `start` of the text whose bytes are at
+// `data`, written as the `Seq` at `slot`: a share of `buffer` from its
+// text's `base` (1), with the text word `pieceWord` gives, or a copy (0)
+// where it gives -1, which for an empty piece is the empty text with no
+// block (`copyText`). A share takes no reference here: the caller adds up
+// the 1s and counts them all at once (`countShares`). A `Bytes`' piece
+// (null `buffer`) is a copy too, at offset 0 or, under `--text-offset`,
+// at its offset.
+fn piece(slot: Addr, buffer: Addr, base: int, data: Addr, start: int, length: int) -> int:
+  word = pieceWord(base, start, length)
+  if buffer.isNull() or word < 0:
+    copyText(slot, data.offset(start), length)
+    return 0
+  slot.store(Addr, buffer)
+  slot.offset(8).store(int, word)
+  1
+
+// The text word, `(offset << 32) | length`, of a shared piece of
+// `length` bytes at `start` of a text at offset `base` in its buffer, or
+// -1 where the piece must be a copy. The guard and the word are one
+// computation, so a share's offset is the one the guard checked;
+// compiler/lsc2/piece_offset.test.lsc runs this function, as lsc2 lowers
+// it, at the bound.
+//
+// A piece whose offset, `base` + `start`, would not fit a text word's 31
+// bits is a copy: `base` and `start` fit 31 bits each, as the text's own
+// offset and length do, but their sum need not (M23).
+//
+// An empty piece takes no share either, a corruption guard: an empty
+// piece ends where it starts, which can be where its buffer's used bytes
+// end (0 for a buffer whose maker set no used length), and an append to
+// it would then go in place over the text's own bytes (lower_strings.lsc,
+// `appendedText`'s swap). Its copy is the empty text,
+// with no buffer for an append to reach (`copyText`).
+fn pieceWord(base: int, start: int, length: int) -> int:
+  offset = base.add(start, wrap)
+  if length <= 0 or offset > 2147483647: return -1
+  length.bitOr(offset.shiftLeft(32, wrap))
+
+// `count` more references to `buffer`, one for each piece that shares it,
+// as `count` retains would add them (runtime/heap.lsc, `lsc.retain`):
+// none for a static buffer, a literal's, whose count no retain moves; and
+// relaxed, as a retain is, since the caller holds a reference already.
+fn countShares(buffer: Addr, count: int):
+  if buffer.isNull() or count <= 0: return
+  static = uint64(6917529027641081856)
+  if buffer.load(uint64, relaxed).bitAnd(static) == static: return
+  buffer.add(uint64, uint64(count), relaxed)
+
+// The bytes a text's buffer holds: its capacity.
+// Not its used length, which a grown text's room past its end exceeds, up
+// to twice, and an append in place to a slice resets to the slice's end,
+// so that a sixteenth of it could keep far more than 16
+// times a piece's size.
+fn blockBytes(buffer: Addr) -> int:
+  buffer.offset(8).load(int)
+
+// The piece of `length` bytes at `start` of the text at `s`, as the text
+// at `out`: a share of its buffer, with one more reference, or a copy,
+// which for an empty piece is the empty text with no block (`copyText`).
+// It reads `s`'s two words once: a `trim` per line of a large text takes
+// this path for every line.
+//
+// It shares (`slice`, the `trim` family,
+// `stripPrefix`, `stripSuffix`, `cut`, `takeBytes`, `sliceChars`, which
+// `takeChars` lowers to, and `lastChar`) when `pieceWord` gives a word,
+// which it stores (not for an empty piece, a corruption guard, nor for an
+// offset past a text word's 31 bits), the text has a
+// buffer, and the share test holds. That test passes a piece that is at
+// least a sixteenth of the buffer's capacity (`blockBytes`), so it keeps
+// at most 16 times its own size alive, measured against the buffer, never
+// the receiver, so that a piece of a piece measures from the same buffer.
+// ☑️ It passes one too when the receiver is itself a piece, starting past
+// its buffer's first text byte (0, or the canary's 8 under
+// `--text-offset`, where a text made from a `Bytes` still starts at 0,
+// before it), and under a sixteenth of its buffer's used bytes
+// (`usedBytes`), as a short line of a long text is: the piece then keeps
+// nothing the receiver does not, and that retention is the receiver's,
+// which `compact()` ends. A text that starts
+// its block gets only the first clause, whatever its used bytes say, so a
+// small piece of a short text in a large block copies: it would otherwise
+// keep the block alone once the text goes. Such a text can be all of its
+// block's used bytes, or less of them: a `Bytes` truncated, then made a
+// text, keeps its buffer's used length.
+//
+// The share test is written here, after the checks, not in a function
+// of its own, as an earlier `shares` was: that was too long to be a leaf
+// that lsc2 copies into its caller (compiler/codegen/inline.lsc,
+// `leafLimit`), even with its checks moved here, so each `trim` of a
+// line paid a call for it, 37 instructions with its checks
+// (bench/efficiency/testrunner_affected under callgrind, Nov 21). Its
+// products cannot wrap: the length check bounds `length * 16` under 2^35,
+// and the text's length is the low half of its word, which each of
+// `partOf`'s callers checked (`wordLength`'s check) before calling it, so
+// its product stays under 2^35 too. A saturating multiply and a call to
+// `wordLength` took about 50 of the test's 87 instructions for each
+// `trim` of a line (callgrind, Nov 15). A length past 2^31 - 1, which no
+// caller gives, copies, and the copy stops the program (`allocate`).
+fn partOf(out: Addr, s: Addr, start: int, length: int):
+  buffer = s.load(Addr)
+  word = s.offset(8).load(int)
+  shared = pieceWord(word.shiftRight(32), start, length)
+  if (
+    shared >= 0
+    and length <= 2147483647
+    and not buffer.isNull()
+    and (
+      length.mul(16, wrap) >= blockBytes(buffer)
+      or (
+        word.shiftRight(32) > rt.setting(int, "lsc.text_offset")
+        and word.bitAnd(4294967295).mul(16, wrap) < usedBytes(buffer)
+      )
+    )
+  ):
+    out.store(Addr, buffer)
+    out.offset(8).store(int, shared)
+    countShares(buffer, 1)
+    return
+  copyText(out, seqData(s).offset(start), length)
+
+fn byteAt(data: Addr, at: int) -> uint8:
+  data.offset(at).load(uint8)
+
+// The length of the UTF-8 sequence that starts with `lead`.
+fn utf8Width(lead: uint8) -> int in 1..4:
+  if lead < 128: 1 elif lead < 224: 2 elif lead < 240: 3 else: 4
+
+fn continuationBits(at: Addr) -> uint32:
+  uint32(at.load(uint8)).bitAnd(63)
+
+// The code point of the UTF-8 sequence at `at`.
+fn decode(at: Addr) -> uint32:
+  a = uint32(at.load(uint8))
+  if a < 128: return a
+  if a < 224: return a.bitAnd(31).shiftLeft(6, wrap).bitOr(continuationBits(at.offset(1)))
+  second = continuationBits(at.offset(1))
+  third = continuationBits(at.offset(2))
+  if a < 240: return a.bitAnd(15).shiftLeft(12, wrap).bitOr(second.shiftLeft(6, wrap)).bitOr(third)
+  high = a.bitAnd(7).shiftLeft(18, wrap).bitOr(second.shiftLeft(12, wrap))
+  high.bitOr(third.shiftLeft(6, wrap)).bitOr(continuationBits(at.offset(3)))
+
+// The UTF-8 length of `c`.
+fn widthOf(c: uint32) -> int in 1..4:
+  if c < 128: 1 elif c < 2048: 2 elif c < 65536: 3 else: 4
+
+// Writes `c` as UTF-8 at `at`, and returns the offset after it.
+fn encodeAt(data: Addr, at: int, c: uint32) -> int:
+  n = widthOf(c)
+  to = data.offset(at)
+  if n == 1:
+    to.store(uint8, c.to(uint8, wrap))
+  elif n == 2:
+    to.store(uint8, uint32(192).bitOr(c.shiftRight(6)).to(uint8, wrap))
+    to.offset(1).store(uint8, uint32(128).bitOr(c.bitAnd(63)).to(uint8, wrap))
+  elif n == 3:
+    to.store(uint8, uint32(224).bitOr(c.shiftRight(12)).to(uint8, wrap))
+    to.offset(1).store(uint8, uint32(128).bitOr(c.shiftRight(6).bitAnd(63)).to(uint8, wrap))
+    to.offset(2).store(uint8, uint32(128).bitOr(c.bitAnd(63)).to(uint8, wrap))
+  else:
+    to.store(uint8, uint32(240).bitOr(c.shiftRight(18)).to(uint8, wrap))
+    to.offset(1).store(uint8, uint32(128).bitOr(c.shiftRight(12).bitAnd(63)).to(uint8, wrap))
+    to.offset(2).store(uint8, uint32(128).bitOr(c.shiftRight(6).bitAnd(63)).to(uint8, wrap))
+    to.offset(3).store(uint8, uint32(128).bitOr(c.bitAnd(63)).to(uint8, wrap))
+  at.add(n, wrap)
+
+// The Unicode property bits of `c` (runtime/unicode-tables.lsc), or 0.
+fn property(c: uint32) -> uint32:
+  ranges = unicodeRanges()
+  let lo: int in 0..1000000 = 0
+  let hi: int in 0..1000000 = unicodeRangesCount()
+  while lo < hi:
+    mid = (lo + hi) / 2
+    range = ranges.offset(mid * 12)
+    if c < range.load(uint32):
+      now hi = mid
+    elif c > range.offset(4).load(uint32):
+      now lo = mid + 1
+    else:
+      return range.offset(8).load(uint32)
+  0
+
+// The canonical combining class of `c`: bits 11-18 of its property bits.
+fn combiningClass(c: uint32) -> uint32:
+  property(c).shiftRight(11).bitAnd(255)
+
+// The entry of `c` in a mapping table of `count` entries (code point,
+// offset, length), or null.
+fn mapping(c: uint32, table: Addr, count: int in 0..1000000) -> Addr:
+  let lo: int in 0..1000000 = 0
+  let hi: int in 0..1000000 = count
+  while lo < hi:
+    mid = (lo + hi) / 2
+    entry = table.offset(mid * 12)
+    point = entry.load(uint32)
+    if c < point: now hi = mid elif c > point: now lo = mid + 1 else: return entry
+  rt.null()
+
+// `b` in each of a word's eight bytes.
+fn everyByte(b: uint8) -> uint64:
+  uint64(b).mul(72340172838076673, wrap)
+
+// Whether one of the eight bytes of `word` is the byte that `spread`
+// holds in each of its own (`everyByte`): a byte of `word ^ spread` is
+// zero exactly there, and `(x - 0x01..01) & ~x & 0x80..80` is nonzero
+// exactly when some byte of `x` is zero.
+fn holdsByte(word: uint64, spread: uint64) -> bool:
+  zeroBytes(word.bitXor(spread)) != 0
+
+// Bit 7 of each byte of the result is set where that byte of `x` is
+// zero: `(x - 0x01..01) & ~x & 0x80..80`. It misses no zero byte, and
+// the lowest mark is exact, but the borrow out of a zero byte also marks
+// a 0x01 byte right above it (and so on up a run of them): for `x` a word
+// xor a byte spread, a byte that differs from the one sought only in its
+// lowest bit, right after one that is it. So a mark above the lowest is
+// only a candidate, and a caller that uses one must check the byte.
+fn zeroBytes(x: uint64) -> uint64:
+  low = uint64(72340172838076673)
+  high = uint64(0).sub(9187201950435737472, wrap)
+  x.sub(low, wrap).bitAnd(x.bitNot()).bitAnd(high)
+
+fn sameBytes(a: Addr, b: Addr, n: int) -> bool:
+  let i = 0
+  while i < n:
+    if a.offset(i).load(uint8) != b.offset(i).load(uint8): return false
+    now i = i + 1
+  true
+
+// How many of the `n` bytes at `a` and `b` agree before the first that
+// differs.
+fn sameLength(a: Addr, b: Addr, n: int in 0..2147483647) -> int in 0..2147483647:
+  let i: int in 0..2147483647 = 0
+  while i < n and a.offset(i).load(uint8) == b.offset(i).load(uint8):
+    now i = i + 1
+  i
+
+// The search's vector scan, on x86_64 with SSE2, which every x86_64
+// processor has: from offset `at`, 16 offsets at a time up to the chunk
+// at `last`, the first chunk with an offset whose byte at `starts` is the
+// one `spread_first` holds (`everyByte`) and whose byte at `probes` is
+// the one `spread_probe` holds. It gives the chunk's offset and its
+// marks, bit i for offset i of the chunk, exact for those two bytes; or,
+// past `last`, the offset after the last chunk scanned and no marks. `at`
+// is at most `last`, and each chunk reads 16 bytes from `at` at `starts`
+// and at `probes`, so the caller keeps `last + 15` inside both. Rust's
+// `str::contains` scans so for parts of 2 to 32 bytes
+// (core::str::pattern, `simd_contains`). wasm32, which lowers the runtime
+// as x86_64 Linux, scans nothing with it (compiler/codegen/
+// target_wasm32.lsc, `scanStart`, which matches these lines one for one).
+// The loop's top goes on a 64-byte boundary (`.balign 64`), so its 42
+// bytes sit in one cache line wherever other code moves it: at 53 past
+// one, after an unrelated change moved this function, find_text ran 1.3%
+// slower on Intel (a Xeon 8488C CI host).
+@target("linux-x86_64", "macos-x86_64")
+fn pairScan(
+  starts: Addr
+  probes: Addr
+  at: int
+  last: int
+  spread_first: uint64
+  spread_probe: uint64
+) -> (int, uint64):
+  asm x86_64 -> (int in rcx, uint64 in rax):
+    "movq %rdx, %xmm0"
+    "punpcklqdq %xmm0, %xmm0"
+    "movq %r8, %xmm1"
+    "punpcklqdq %xmm1, %xmm1"
+    ".balign 64"
+    "1:"
+    "movdqu (%rdi,%rcx), %xmm2"
+    "movdqu (%rsi,%rcx), %xmm3"
+    "pcmpeqb %xmm0, %xmm2"
+    "pcmpeqb %xmm1, %xmm3"
+    "pand %xmm3, %xmm2"
+    "pmovmskb %xmm2, %eax"
+    "testq %rax, %rax"
+    "jne 2f"
+    "addq $16, %rcx"
+    "cmpq %r9, %rcx"
+    "jle 1b"
+    "2:"
+    use rdi = starts
+    use rsi = probes
+    use rcx = at
+    use r9 = last
+    use rdx = spread_first
+    use r8 = spread_probe
+    clobber xmm0, xmm1, xmm2, xmm3
+
+// On arm64 there is no vector scan yet: this one scans nothing, giving
+// `at` back with no marks, so `findForward`'s word loop does the whole
+// search.
+@target("linux-arm64", "macos-arm64", "none-arm64")
+fn pairScan(
+  starts: Addr
+  probes: Addr
+  at: int
+  last: int
+  spread_first: uint64
+  spread_probe: uint64
+) -> (int, uint64):
+  (at, 0)
+
+// `splitByte`'s vector scan, on x86_64 with SSE2 (and on arm64 with NEON,
+// below), as `pairScan` for one
+// byte: from offset `at`, 64 offsets at a time (four compares of 16) up
+// to the chunk at `last`, the first chunk that holds the byte `spread`
+// holds (`everyByte`). It gives the chunk's offset and its marks, bit i
+// for offset i of the chunk, exact; or, past `last`, the offset after the
+// last chunk scanned and no marks. The caller keeps `last + 63` inside
+// the text. A chunk of 16 a call cost a call for each line of 30 to 60
+// bytes, and made trim_lines 1.0 to 1.4% slower; 64 a call shares one call
+// among the lines of a chunk (a bench host, Nov 24). Rust's
+// `memchr` scans 16 bytes a step so: testrunner_affected spent 998M
+// instructions in `wordWithByte` and `splitByte`, eight bytes a step,
+// against Rust's 685M in `memchr_aligned` (callgrind). wasm32, which
+// lowers the runtime as x86_64 Linux,
+// scans nothing with it (compiler/codegen/target_wasm32.lsc, `scanStart`,
+// which matches these lines one for one). Its loop's top goes on a
+// 64-byte boundary, as `pairScan`'s does.
+@target("linux-x86_64", "macos-x86_64")
+fn byteScan(data: Addr, at: int, last: int, spread: uint64) -> (int, uint64):
+  asm x86_64 -> (int in rcx, uint64 in rax):
+    "movq %rdx, %xmm0"
+    "punpcklqdq %xmm0, %xmm0"
+    ".balign 64"
+    "1:"
+    "movdqu (%rdi,%rcx), %xmm1"
+    "movdqu 16(%rdi,%rcx), %xmm2"
+    "movdqu 32(%rdi,%rcx), %xmm3"
+    "movdqu 48(%rdi,%rcx), %xmm4"
+    "pcmpeqb %xmm0, %xmm1"
+    "pcmpeqb %xmm0, %xmm2"
+    "pcmpeqb %xmm0, %xmm3"
+    "pcmpeqb %xmm0, %xmm4"
+    "pmovmskb %xmm1, %eax"
+    "pmovmskb %xmm2, %r8d"
+    "pmovmskb %xmm3, %r10d"
+    "pmovmskb %xmm4, %r11d"
+    "shlq $16, %r8"
+    "shlq $32, %r10"
+    "shlq $48, %r11"
+    "addq %r8, %rax"
+    "addq %r10, %rax"
+    "addq %r11, %rax"
+    "testq %rax, %rax"
+    "jne 2f"
+    "addq $64, %rcx"
+    "cmpq %r9, %rcx"
+    "jle 1b"
+    "2:"
+    use rdi = data
+    use rcx = at
+    use r9 = last
+    use rdx = spread
+    clobber r8, r10, r11
+    clobber xmm0, xmm1, xmm2, xmm3, xmm4
+
+// The same scan on arm64 Linux and macOS, with NEON, which every arm64
+// processor they run on has: 64 bytes a step, four `cmeq` of 16 against
+// the byte in every lane, then each byte's mark folded to one bit. An
+// `and` with the weights 1, 2, 4, ... 128 gives byte i of each 8 its own
+// bit, and three rounds of `addp` (adjacent bytes summed, which no carry
+// crosses, as no two summed bytes share a bit) bring the 64 bytes down to
+// 8, byte k the bits of bytes 8k to 8k + 7, in the order `fmov` reads them
+// into a 64-bit mask: bit i for offset i of the chunk, as on x86_64
+// (`trailingZeros` finds the first). x6 is the text, x1 the offset, x2 the
+// last chunk's offset and x3 the byte in every byte of a word.
+@target("linux-arm64", "macos-arm64")
+fn byteScan(data: Addr, at: int, last: int, spread: uint64) -> (int, uint64):
+  weights: uint64 = 0x8040201008040201
+  asm arm64 -> (int in x1, uint64 in x0):
+    "dup v0.2d, x3"
+    "dup v5.2d, x4"
+    "1:"
+    "add x5, x6, x1"
+    "ld1 {v1.16b-v4.16b}, [x5]"
+    "cmeq v1.16b, v1.16b, v0.16b"
+    "cmeq v2.16b, v2.16b, v0.16b"
+    "cmeq v3.16b, v3.16b, v0.16b"
+    "cmeq v4.16b, v4.16b, v0.16b"
+    "and v1.16b, v1.16b, v5.16b"
+    "and v2.16b, v2.16b, v5.16b"
+    "and v3.16b, v3.16b, v5.16b"
+    "and v4.16b, v4.16b, v5.16b"
+    "addp v1.16b, v1.16b, v2.16b"
+    "addp v3.16b, v3.16b, v4.16b"
+    "addp v1.16b, v1.16b, v3.16b"
+    "addp v1.16b, v1.16b, v1.16b"
+    "fmov x0, d1"
+    "cbnz x0, 2f"
+    "add x1, x1, #64"
+    "cmp x1, x2"
+    "b.le 1b"
+    "2:"
+    use x6 = data
+    use x1 = at
+    use x2 = last
+    use x3 = spread
+    use x4 = weights
+    clobber x5
+    clobber v0, v1, v2, v3, v4, v5
+
+// Bare-metal arm64 scans nothing, giving `at` back with no marks, so
+// `splitByte`'s word loop does the whole walk; `splitByte` then calls it
+// no more for that split.
+@target("none-arm64")
+fn byteScan(data: Addr, at: int, last: int, spread: uint64) -> (int, uint64):
+  (at, 0)
+
+// The first offset at `from` or after it where the `part_length` bytes
+// at `part` occur in the `length` bytes at `data`, or -1. An empty part
+// occurs at `from` when `from` is at most `length`.
+//
+// It marks the offsets whose byte may be the part's first and whose byte
+// `probe` on may be the part's byte `probe`, and compares the whole part,
+// those two bytes included, only at marked offsets, lowest first. Every
+// offset that matches is marked, so the first that compares equal is the
+// first match. `probe` is the part's last byte that differs from its
+// first, or its last byte when none does: in a run of "a", a part of 40
+// "a"s, a "b" and 39 "a"s (find_text's `periodic_ms`) then marks no
+// offset, where its first and last bytes would mark every one and send
+// the search to `twoWay`. Rust's `simd_contains` looks for such a byte
+// among the last four only, and searches with its two-way search when
+// they are all the first (Nov 21). On x86_64, `pairScan` marks 16 offsets
+// at a time, exactly, while each of the 16 starts a part that fits
+// (`chunks_end`); then, and on arm64 and wasm32 for the whole text, the
+// word loop marks eight at a time (`zeroBytes` of a word from each),
+// and one byte at a time at the end.
+// A word's mark is only a candidate: `zeroBytes` can mark a byte one bit
+// off the one sought, as in "cbd" for "cd", so comparing only the bytes
+// between would find matches that are not there. It
+// tried every offset with a `sameBytes` call before, so a miss cost a
+// call and a load per byte: testrunner_affected's `contains` over 5 MB of
+// source took 18 times Rust's time (Nov 14). The word loop alone took
+// about 7 instructions a byte, and find_text's `contains` 7 times Rust's
+// time; with `pairScan` it takes 5 ms against Rust's 3 (a CI
+// host, Nov 21).
+//
+// A part such as "aaba" in a run of "a" marks every offset, and each
+// compare can run nearly the part's length: the bytes compared are
+// counted, and once they pass four for each byte scanned plus 256, the
+// rest of the search is `twoWay`'s, linear in the text's length. The
+// count is checked after each chunk of 16 offsets and each word of eight,
+// whose marks can add up to 16 times the part's length, so the compares
+// before `twoWay` are at most four a byte plus 256 plus 16 parts'
+// lengths. A scan that has no offset left returns -1 without `twoWay`.
+fn findForward(
+  data: Addr
+  length: int in 0..2147483647
+  part: Addr
+  part_length: int in 0..2147483647
+  from: int in 0..2147483647
+) -> int:
+  last_start = length - part_length
+  if last_start < 0 or from > last_start: return -1
+  if part_length == 0: return from
+  rest_length = part_length - 1
+  first = part.load(uint8)
+  spread_first = everyByte(first)
+  let probe: int in 0..2147483647 = rest_length
+  while probe > 0 and part.offset(probe).load(uint8) == first:
+    now probe = probe - 1
+  if probe == 0: now probe = rest_length
+  spread_probe = everyByte(part.offset(probe).load(uint8))
+  let work = 0
+  let at = from
+  // The last offset whose chunk's 16 offsets each start a part that fits,
+  // so the 16 bytes at `at + probe` end inside the text.
+  chunks_end = last_start - 15
+  probes = data.offset(probe)
+  while at <= chunks_end:
+    (chunk, found) = pairScan(data, probes, at, chunks_end, spread_first, spread_probe)
+    // `pairScan` gives a chunk from `at` to `chunks_end` with marks, or
+    // the offset past `chunks_end` it stopped at with none. These checks,
+    // which never fail, tell the range checker so; were one to fail, the
+    // word loop would go on from `at`, which is still right.
+    if found == 0:
+      if chunk > at and chunk <= last_start + 1: now at = chunk
+      break
+    if chunk < at or chunk > chunks_end: break
+    let marks = found
+    while marks != 0:
+      start = chunk + marks.trailingZeros().to(int, wrap)
+      same = sameLength(data.offset(start), part, part_length)
+      if same == part_length: return start
+      now work = work.add(same, saturate).add(1, saturate)
+      now marks = marks.bitAnd(marks.sub(1, wrap))
+    now at = chunk + 16
+    budget = (at - from).mul(4, saturate).add(256, saturate)
+    if work > budget and at <= last_start and at <= 2147483647:
+      return twoWay(data, length, part, part_length, at)
+  // The last offset whose word's eight offsets each start a part that
+  // fits, so the word at `at + probe` ends inside the text.
+  words_end = last_start - 7
+  while at <= words_end:
+    starts = zeroBytes(data.offset(at).load(uint64).bitXor(spread_first))
+    ends = zeroBytes(data.offset(at + probe).load(uint64).bitXor(spread_probe))
+    let marks = starts.bitAnd(ends)
+    while marks != 0:
+      start = at + marks.trailingZeros().shiftRight(3).to(int, wrap)
+      same = sameLength(data.offset(start), part, part_length)
+      if same == part_length: return start
+      now work = work.add(same, saturate).add(1, saturate)
+      now marks = marks.bitAnd(marks.sub(1, wrap))
+    now at = at + 8
+    budget = (at - from).mul(4, saturate).add(256, saturate)
+    // `at <= last_start` also bounds `at` for `twoWay`'s range.
+    if work > budget and at <= last_start and at <= 2147483647:
+      return twoWay(data, length, part, part_length, at)
+  while at <= last_start:
+    if data.offset(at).load(uint8) == first and sameBytes(data.offset(at), part, part_length):
+      return at
+    now at = at + 1
+  -1
+
+// One of the two maximal-suffix walks of glibc's `critical_factorization`
+// (two_way.h): with `flip` false, the maximal suffix of the `n` bytes at
+// `part` under the byte order (glibc's `max_suffix`); with `flip` true,
+// under the reverse order (`max_suffix_rev`). It gives the suffix's start
+// (glibc keeps start - 1, here `suffix`), 0 to `n - 1`, in the high 32
+// bits, and the `p` that walk ends with in the low 32 bits. `twoWay` takes
+// the walk whose suffix starts later, as glibc does.
+fn maximalSuffix(part: Addr, n: int in 1..2147483647, flip: bool) -> int:
+  // `suffix`, `j`, `k` and `p` stay between -1 and `n`, below 2^31, so
+  // the saturating steps never saturate; the checker keeps no relation to
+  // `n` to prove it.
+  let suffix = -1
+  let j = 0
+  let k = 1
+  let p = 1
+  while j.add(k, saturate) < n:
+    a = part.offset(j.add(k, saturate)).load(uint8)
+    b = part.offset(suffix.add(k, saturate)).load(uint8)
+    if a == b:
+      if k != p:
+        now k = k.add(1, saturate)
+      else:
+        now j = j.add(p, saturate)
+        now k = 1
+    elif (a < b) != flip:
+      now j = j.add(k, saturate)
+      now k = 1
+      now p = j.sub(suffix, saturate)
+    else:
+      now suffix = j
+      now j = suffix.add(1, saturate)
+      now k = 1
+      now p = 1
+  suffix.add(1, saturate).shiftLeft(32, wrap).bitOr(p)
+
+// The first offset at `from` or after it where the `n` bytes at `part`
+// occur in the `length` bytes at `data`, or -1, in time linear in
+// `length` (Crochemore and Perrin, "Two-way string-matching", 1991; the
+// form of glibc's `two_way_short_needle`). The needle splits at its
+// critical factorization `suffix`: each try compares the right half
+// forward and then the left half backward, and a mismatch shifts by
+// what the factorization allows, remembering in `memory` the prefix
+// already known to match when the needle is periodic.
+fn twoWay(
+  data: Addr
+  length: int in 0..2147483647
+  part: Addr
+  n: int in 1..2147483647
+  from: int in 0..2147483647
+) -> int:
+  plain = maximalSuffix(part, n, false)
+  flipped = maximalSuffix(part, n, true)
+  let suffix = plain.shiftRight(32)
+  let period = plain.bitAnd(4294967295)
+  if flipped.shiftRight(32) >= suffix:
+    now suffix = flipped.shiftRight(32)
+    now period = flipped.bitAnd(4294967295)
+  // As in `maximalSuffix`, every offset below stays under 2^31, so the
+  // saturating steps never saturate.
+  last_start = length - n
+  let j = from
+  if suffix.add(period, saturate) <= n and sameBytes(part, part.offset(period), suffix):
+    // Periodic: after a full match fails on the left, the next try at
+    // `j + period` already matches its first `n - period` bytes.
+    let memory = 0
+    while j <= last_start:
+      let i = if suffix > memory: suffix else: memory
+      while i < n and part.offset(i).load(uint8) == data.offset(i.add(j, saturate)).load(uint8):
+        now i = i.add(1, saturate)
+      if i >= n:
+        now i = suffix.sub(1, saturate)
+        while (
+          i >= memory
+          and part.offset(i).load(uint8) == data.offset(i.add(j, saturate)).load(uint8)
+        ):
+          now i = i.sub(1, saturate)
+        if i < memory: return j
+        now j = j.add(period, saturate)
+        now memory = n.sub(period, saturate)
+      else:
+        now j = j.add(i, saturate).sub(suffix, saturate).add(1, saturate)
+        now memory = 0
+  else:
+    right = n.sub(suffix, saturate)
+    shift = (if suffix > right: suffix else: right).add(1, saturate)
+    while j <= last_start:
+      let i = suffix
+      while i < n and part.offset(i).load(uint8) == data.offset(i.add(j, saturate)).load(uint8):
+        now i = i.add(1, saturate)
+      if i >= n:
+        now i = suffix.sub(1, saturate)
+        while i >= 0 and part.offset(i).load(uint8) == data.offset(i.add(j, saturate)).load(uint8):
+          now i = i.sub(1, saturate)
+        if i < 0: return j
+        now j = j.add(shift, saturate)
+      else:
+        now j = j.add(i, saturate).sub(suffix, saturate).add(1, saturate)
+  -1
+
+// Whether a code point starts at `at`, or `at` is the end.
+fn boundary(data: Addr, length: int, at: int) -> bool:
+  at == length or byteAt(data, at).bitAnd(192) != 128
+
+// `s.slice(from, to)`: 1 and the piece at `out`, a share or a copy
+// (`partOf`), or 0 when a bound is out of range or inside a code point.
+@export("lsc_string_slice")
+fn stringSlice(out: Addr, s: Addr, from: int, to: int) -> int32:
+  out.store(Addr, rt.null())
+  out.offset(8).store(int, 0)
+  length = seqLength(s)
+  if from < 0 or to < from or to > length: return 0
+  data = seqData(s)
+  if not boundary(data, length, from) or not boundary(data, length, to): return 0
+  partOf(out, s, from, to - from)
+  1
+
+// `kind` 0: the first index of `needle`, or -1; 1: starts with; 2: ends
+// with; 3: contains; 4: the last index, or -1.
+@export("lsc_string_find")
+fn stringFind(s: Addr, needle: Addr, kind: int32) -> int:
+  length = seqLength(s)
+  part_length = seqLength(needle)
+  if part_length > length: return (if kind != 0 and kind != 4: 0 else: -1)
+  data = seqData(s)
+  part = seqData(needle)
+  if kind == 4:
+    let back = length - part_length
+    if part_length == 0: return back
+    first = part.load(uint8)
+    while back >= 0:
+      if data.offset(back).load(uint8) == first and sameBytes(data.offset(back), part, part_length):
+        return back
+      now back = back - 1
+    return -1
+  if kind == 1: return (if sameBytes(data, part, part_length): 1 else: 0)
+  if kind == 2:
+    return (if sameBytes(data.offset(length - part_length), part, part_length): 1 else: 0)
+  at = findForward(data, length, part, part_length, 0)
+  if kind == 0: return at
+  if at >= 0: 1 else: 0
+
+// A list of texts' drop callback: release each text's buffer into the
+// drain's pending list.
+fn dropStrings(data: Addr, length: uint64, pending: Addr):
+  let at = data
+  let i: uint64 = 0
+  while i < length:
+    rt.releaseInto(at.load(Addr), pending)
+    now at = at.offset(16)
+    now i = i + 1
+
+// A new list of `count` texts at `out`: its data, to fill.
+fn newTextList(out: Addr, count: int) -> Addr:
+  if count < 0 or count > 2147483647:
+    fail()
+    return rt.null()
+  buffer = rt.must(rt.alloc(uint64(count) * 16, rt.function(dropStrings)))
+  rt.setLength(buffer, uint64(count))
+  out.store(Addr, buffer)
+  out.offset(8).store(int, count)
+  rt.data(buffer)
+
+// One step of the grapheme cluster rules (UAX #29) for property bits `p`.
+// The state is packed: the previous property bits (bits 0-31), the parity
+// of the regional indicators so far (32), an emoji chain (33), an emoji
+// chain then ZWJ (34), and the Indic conjunct state (35-36). Bit 40 of the
+// result says whether a cluster starts before `p`.
+fn nextGrapheme(state: uint64, p: uint32, first: bool) -> uint64:
+  a = state.bitAnd(31)
+  b = uint64(p.bitAnd(31))
+  ri_odd = state.shiftRight(32).bitAnd(1) == 1
+  chain = state.shiftRight(33).bitAnd(1) == 1
+  zwj = state.shiftRight(34).bitAnd(1) == 1
+  conjunct = state.shiftRight(35).bitAnd(3)
+  indic = p.shiftRight(5).bitAnd(3)
+  pictographic = p.bitAnd(128) != 0
+  let cut = true
+  if first:
+    now cut = false
+  elif a == 2 and b == 5:
+    // GB3: CR LF.
+    now cut = false
+  elif a == 1 or a == 2 or a == 5 or b == 1 or b == 2 or b == 5:
+    now cut = true
+  elif a == 4 and (b == 4 or b == 9 or b == 6 or b == 7):
+    now cut = false
+  elif (a == 6 or a == 9) and (b == 9 or b == 8):
+    now cut = false
+  elif (a == 7 or a == 8) and b == 8:
+    now cut = false
+  elif b == 3 or b == 17 or b == 10 or a == 11:
+    now cut = false
+  elif indic == 1 and conjunct == 2:
+    // GB9c.
+    now cut = false
+  elif pictographic and a == 17 and zwj:
+    // GB11.
+    now cut = false
+  elif a == 12 and b == 12 and ri_odd:
+    now cut = false
+  let next = uint64(p)
+  if b == 12 and not ri_odd: now next = next.bitOr(4294967296)
+  if pictographic or (b == 3 and chain): now next = next.bitOr(8589934592)
+  if b == 17 and chain: now next = next.bitOr(17179869184)
+  let next_conjunct = conjunct
+  if indic == 1:
+    now next_conjunct = 1
+  elif indic == 3:
+    now next_conjunct = (if conjunct != 0: 2 else: 0)
+  elif indic != 2:
+    now next_conjunct = 0
+  now next = next.bitOr(next_conjunct.shiftLeft(35, wrap))
+  if cut: now next = next.bitOr(1099511627776)
+  next
+
+// `kind` 0: `s.split(separator)`; 1: the code points, which only a
+// compiler from before `lsc_string_chars` (Nov 14) still asks for, so it
+// stays until a release builds the compiler with that; 2: the grapheme
+// clusters; 3: `b.split(separator)` of a `Bytes`, the same 16
+// bytes, where an empty separator gives each byte alone, as 0 gives each
+// code point; 4: `s.lines()`; 5: `s.fields()`. Two passes:
+// count, then fill.
+@export("lsc_string_list")
+fn stringList(out: Addr, s: Addr, separator: Addr, kind: int32):
+  if kind == 4 or kind == 5:
+    textLines(out, s, kind == 5)
+    return
+  pieces(out, s, separator, kind, 2147483647)
+
+// `s.split(separator, limit: n)`, at most `limit` pieces, the last
+// of them the rest of the text. The checker proves `limit` at least 1;
+// a smaller one counts as 1.
+@export("lsc_string_split_limit")
+fn stringSplitLimit(out: Addr, s: Addr, separator: Addr, limit: int):
+  pieces(out, s, separator, 0, limit)
+
+// `pieces` for a one-byte separator `b`, in one walk: each piece is
+// made as its end is found (a share of `source` from `base`, or a copy:
+// `piece`), into scratch room that doubles as it fills (`grownSlots`),
+// from room for 16; then the slots move once into the list (`newTextList`)
+// of exactly that many. Once `last` pieces are made, the next is the rest
+// of the text; an empty text is one empty piece. A walk to count, then one
+// to fill, stopped twice at each of the 86,752 line feeds of jsonbench's
+// 10 MB (read_split, Nov 13). The scratch blocks have no drop callback, so
+// a release frees them and none of the pieces: lsc2's heap keeps a block
+// whose callback a runtime unit set (heap.lsc, `releaseFrontOps`), and only
+// the returned list has its callback dropped (`adoptTextList`), so a
+// scratch block with one would leak.
+//
+// On x86_64, and on arm64 Linux and macOS, the text is read 64 bytes at a
+// time (`byteScan`), then, and
+// elsewhere for the whole text, eight bytes at a time: `wordWithByte` skips the words
+// with no `b`, and the word it stops at gives the mark of every `b` in it
+// (`byteMarks`); each mark, lowest first, ends a piece where it is
+// (`markAt`), so a piece costs no byte-by-byte search. A word that holds
+// a `b` is loaded twice, once in `wordWithByte`'s search and again here to
+// make its one mask, which gives all its separators, so a word with
+// several, as a run of empty lines, costs no more loads. Then the last bytes,
+// under eight, one at a time. A shared piece is written here, as `piece`
+// writes one, with no call. Testing words for any `b`, then finding it
+// byte by byte, then calling `piece` took about 253 instructions a piece
+// of bench/efficiency/testrunner_affected's 4.76M pieces (4.59M of them
+// `importsOf`'s lines of about 60 bytes),
+// and this takes 207 (callgrind, Nov 15); Rust takes about 200 for the
+// whole of a line's split, trim and test.
+fn splitByte(
+  out: Addr
+  data: Addr
+  length: int in 0..2147483647
+  b: uint8
+  last: int
+  source: Addr
+  base: int
+):
+  let capacity = 16
+  let buffer = rt.must(rt.alloc(uint64(capacity) * 16, rt.null()))
+  spread = everyByte(b)
+  words_end = length - 8
+  // The last offset whose 64 bytes are inside the text (`byteScan`). On
+  // wasm32 and bare-metal arm64 `byteScan` scans nothing, giving `at`
+  // back with no marks; then this becomes -1, so it is not called again,
+  // and their walk is the word loop's alone, as before it.
+  let scan_end = length - 64
+  let count = 0
+  let shared = 0
+  let start = 0
+  let at = 0
+  while count < last:
+    // The offset of the chunk, word or last bytes that `marks` marks: on
+    // x86_64 and arm64 Linux and macOS a chunk of 64 (`byteScan`, a bit a
+    // byte: `wide`), else, and
+    // for the last 63 bytes or fewer, a word of eight (`byteMarks`, a top
+    // bit a byte), then the last bytes one at a time.
+    let chunk = at
+    let marks: uint64 = 0
+    let wide = false
+    if at <= scan_end:
+      (found, scanned) = byteScan(data, at, scan_end, spread)
+      // These checks, which never fail, tell the range checker so; were
+      // one to fail, the word loop would go on from `at`, still right.
+      if scanned != 0 and found >= at and found <= scan_end:
+        now chunk = found
+        now marks = scanned
+        now wide = true
+        now at = found + 64
+      elif scanned == 0 and found > at and found <= length:
+        now at = found
+      elif scanned == 0:
+        now scan_end = -1
+    if not wide:
+      if at <= words_end: now at = wordWithByte(data, at, words_end, spread)
+      now chunk = at
+      if at <= words_end:
+        now marks = byteMarks(data.offset(at).load(uint64), spread)
+        now at = at + 8
+      elif at < length:
+        while at < length:
+          if data.offset(at).load(uint8) == b:
+            now marks = marks.bitOr(uint64(128).shiftLeft(at.sub(chunk, wrap).mul(8, wrap), wrap))
+          now at = at + 1
+      else:
+        break
+    while marks != 0 and count < last:
+      offset = if wide: marks.trailingZeros().to(int, wrap) else: markAt(marks)
+      stop = chunk.add(offset, wrap)
+      if count == capacity:
+        now buffer = grownSlots(buffer, count, capacity)
+        now capacity = capacity.mul(2, wrap)
+      slot = rt.data(buffer).offset(count.mul(16, wrap))
+      size = stop.sub(start, wrap)
+      word = pieceWord(base, start, size)
+      if source.isNull() or word < 0:
+        now shared = shared.add(piece(slot, source, base, data, start, size), wrap)
+      else:
+        slot.store(Addr, source)
+        slot.offset(8).store(int, word)
+        now shared = shared.add(1, wrap)
+      now count = count.add(1, wrap)
+      now start = stop.add(1, wrap)
+      // The lowest mark cleared.
+      now marks = marks.bitAnd(marks.sub(1, wrap))
+  // The last piece: the rest of the text.
+  if count == capacity:
+    now buffer = grownSlots(buffer, count, capacity)
+  now shared = shared.add(
+    piece(
+      rt.data(buffer).offset(count.mul(16, wrap))
+      source
+      base
+      data
+      start
+      length.sub(start, wrap)
+    )
+    wrap
+  )
+  now count = count.add(1, wrap)
+  slots = newTextList(out, count)
+  rt.copy(slots, rt.data(buffer), count.to(uint64, wrap).mul(16, wrap))
+  rt.release(buffer)
+  countShares(source, shared)
+
+// The offset of the first word of eight bytes from `at`, up to
+// `words_end`, that holds the byte `spread` holds in each of its own
+// (`holdsByte`), or the first offset past `words_end`. A loop of its own,
+// with few values live, so they stay in registers: in `splitByte`'s
+// loop, a word took about 24 instructions, most of them loads of its
+// values from the stack (Nov 15).
+fn wordWithByte(data: Addr, at: int, words_end: int, spread: uint64) -> int:
+  // `holdsByte`'s test, with its constants made once, before the loop:
+  // lsc2 makes a constant again at each use (Nov 15).
+  low = uint64(72340172838076673)
+  high = uint64(0).sub(9187201950435737472, wrap)
+  let i = at
+  while i <= words_end:
+    x = data.offset(i).load(uint64).bitXor(spread)
+    if x.sub(low, wrap).bitAnd(x.bitNot()).bitAnd(high) != 0: break
+    now i = i.add(8, wrap)
+  i
+
+// The top bit, 0x80, of each byte of `word` that is the byte `spread`
+// holds in each of its own (`everyByte`), and no other bit. A byte of
+// `x = word ^ spread` is zero exactly there: its low seven bits plus 0x7f
+// carry into its top bit unless they are all zero, and with `x`'s own top
+// bit or'd in, only a zero byte's top bit is left clear. Each byte is
+// added on its own, so no carry crosses into the next, and so, unlike
+// `holdsByte`'s test, a mark above a match is never a false one.
+fn byteMarks(word: uint64, spread: uint64) -> uint64:
+  x = word.bitXor(spread)
+  sevens = uint64(9187201950435737471)
+  x.bitAnd(sevens).add(sevens, wrap).bitOr(x).bitOr(sevens).bitNot()
+
+// The byte offset, 0 to 7, of the lowest mark of `marks`, which is not 0
+// and marks only top bits (`byteMarks`): the lowest one bit alone, moved
+// down to bit 8k, times 0x0001020304050607, puts byte 7 - k of that
+// constant, k, in the product's top byte. Byte k of a loaded word is the
+// byte at offset k: every target lsc2 builds the runtime for (x86_64,
+// arm64 and wasm32) is little-endian.
+fn markAt(marks: uint64) -> int:
+  lowest = marks.bitAnd(uint64(0).sub(marks, wrap))
+  lowest.shiftRight(7).mul(283686952306183, wrap).shiftRight(56).to(int, wrap)
+
+// Room for twice `capacity` slots, with the `count` filled ones of
+// `buffer` moved over; `buffer`, with no callback, is freed and frees none
+// of them. Both stay below 2^32 pieces: a text has at most 2^31 - 1 bytes.
+fn grownSlots(buffer: Addr, count: int, capacity: int) -> Addr:
+  grown = rt.must(rt.alloc(capacity.to(uint64, wrap).mul(32, wrap), rt.null()))
+  rt.copy(rt.data(grown), rt.data(buffer), count.to(uint64, wrap).mul(16, wrap))
+  rt.release(buffer)
+  grown
+
+// `stringList`'s kinds 0 to 3, with at most `limit` pieces: once
+// `limit - 1` are made, the next is the rest of the text.
+fn pieces(out: Addr, s: Addr, separator: Addr, kind: int32, limit: int):
+  data = seqData(s)
+  length = seqLength(s)
+  separates = kind == 0 or kind == 3
+  separator_length = if separates: seqLength(separator) else: 0
+  last = if limit < 1: 0 else: limit - 1
+  // A text's pieces share its buffer; a `Bytes`' (kind 3) are copies.
+  source = sharedBuffer(s, kind != 3)
+  base = sharedBase(s)
+  let slot = rt.null()
+  let phase = 0
+  let shared = 0
+  // A one-byte separator splits in one walk (`splitByte`).
+  if separates and separator_length == 1:
+    splitByte(out, data, length, seqData(separator).load(uint8), last, source, base)
+    return
+  while phase < 2:
+    let at = 0
+    let start = 0
+    let index = 0
+    let state: uint64 = 0
+    if separates and separator_length != 0:
+      part = seqData(separator)
+      first = part.load(uint8)
+      spread = everyByte(first)
+      // The last offset with eight bytes from it.
+      words_end = length - 8
+      while at <= length:
+        end = at == length or index >= last
+        if (
+          end
+          or (
+            separator_length <= length - at
+            and sameBytes(data.offset(at), part, separator_length)
+          )
+        ):
+          let stop = at
+          if end: now stop = length
+          if phase == 1:
+            now shared = shared.add(piece(slot, source, base, data, start, stop - start), wrap)
+            now slot = slot.offset(16)
+          now index = index.add(1, wrap)
+          if end: break
+          now at = at + separator_length
+          now start = at
+        else:
+          now at = at + 1
+          // A byte other than the separator's first starts no match, and
+          // `end` cannot change before `at` reaches the end or a match:
+          // skip such bytes here rather than calling `sameBytes` at each.
+          // A split of 10 MB on "\n" took 62 ms with a call at every byte
+          // (jsonbench, Nov 13). Eight bytes at a time while none of them
+          // is `first` (`holdsByte`), then a byte at a time.
+          while at <= words_end and not holdsByte(data.offset(at).load(uint64), spread):
+            now at = at + 8
+          while at < length and data.offset(at).load(uint8) != first:
+            now at = at + 1
+    else:
+      while at < length and index < last:
+        previous = at
+        let cut = previous != 0
+        if kind == 3:
+          // A byte need not start a code point: it is never decoded.
+          now at = at + 1
+        else:
+          width = utf8Width(byteAt(data, at))
+          point = decode(data.offset(at))
+          now at = at + width
+          if kind == 2:
+            now state = nextGrapheme(state, property(point), previous == 0)
+            now cut = state.shiftRight(40).bitAnd(1) == 1
+        if cut:
+          if phase == 1:
+            now shared = shared.add(piece(slot, source, base, data, start, previous - start), wrap)
+            now slot = slot.offset(16)
+          now index = index.add(1, wrap)
+          now start = previous
+      if length != 0:
+        if phase == 1:
+          now shared = shared.add(piece(slot, source, base, data, start, length - start), wrap)
+        now index = index.add(1, wrap)
+    if phase == 0: now slot = newTextList(out, index)
+    if phase == 1: countShares(source, shared)
+    now phase = phase + 1
+
+// Whether the code point at `at` is White_Space, as `trim` strips.
+// An ASCII byte needs no table: White_Space there is tab, line feed,
+// vertical tab, form feed, carriage return and space.
+fn spaceAt(data: Addr, at: int) -> bool:
+  b = byteAt(data, at)
+  if b < 128: return b == 32 or (b >= 9 and b <= 13)
+  whiteSpace(decode(data.offset(at)))
+
+// Whether code point `c`, 128 or more, is White_Space: U+0085, U+00A0,
+// U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000,
+// Unicode's whole list past ASCII (PropList.txt), which the table's bit
+// 1024 marks too (`property`). A compare, not the table's binary search:
+// `trim` of a line that starts or ends past ASCII spent about a quarter of
+// its time in the search (trim_lines under callgrind, Nov 14, about 150
+// instructions a line of 640).
+fn whiteSpace(c: uint32) -> bool:
+  if c < 8192: return c == 133 or c == 160 or c == 5760
+  if c <= 8202: return true
+  c == 8232 or c == 8233 or c == 8239 or c == 8287 or c == 12288
+
+// `s.lines()`, the text between line feeds, each without a
+// carriage return just before its line feed, and no empty line after a
+// last line feed; or, when `fields`, `s.fields()`, the runs of code points
+// that are not White_Space. Two passes: count, then fill.
+fn textLines(out: Addr, s: Addr, fields: bool):
+  data = seqData(s)
+  length = seqLength(s)
+  // Each line or field shares `s`'s buffer (`piece`).
+  source = sharedBuffer(s, true)
+  base = sharedBase(s)
+  let slot = rt.null()
+  let phase = 0
+  let shared = 0
+  while phase < 2:
+    let at = 0
+    let index = 0
+    while at < length:
+      if fields and spaceAt(data, at):
+        now at = at + utf8Width(byteAt(data, at))
+        continue
+      start = at
+      let stop = at
+      if fields:
+        while at < length and not spaceAt(data, at):
+          now at = at + utf8Width(byteAt(data, at))
+        now stop = at
+      else:
+        while at < length and byteAt(data, at) != 10:
+          now at = at + 1
+        now stop = at
+        if at < length and stop > start and byteAt(data, stop - 1) == 13: now stop = stop - 1
+        // Past the line feed; at the end, past the end, as no line follows.
+        now at = at.add(1, saturate)
+      if phase == 1:
+        now shared = shared.add(piece(slot, source, base, data, start, stop - start), wrap)
+        now slot = slot.offset(16)
+      now index = index.add(1, wrap)
+    if phase == 0: now slot = newTextList(out, index)
+    if phase == 1: countShares(source, shared)
+    now phase = phase + 1
+
+// `s.indexOf(needle, from: n)`: the first match at byte `from` or
+// after it, or -1. A match starts on a code point boundary, so `from`
+// inside a code point finds the next one; one past the end finds none,
+// and a negative one counts from 0.
+@export("lsc_string_find_from")
+fn stringFindFrom(s: Addr, needle: Addr, from: int) -> int:
+  length = seqLength(s)
+  part_length = seqLength(needle)
+  if from > length or part_length > length: return -1
+  data = seqData(s)
+  part = seqData(needle)
+  // A match inside a code point is skipped. A part that is text starts
+  // with no continuation byte, so only the empty part has one.
+  let i: int in 0..2147483647 = if from < 0: 0 else: from
+  while true:
+    at = findForward(data, length, part, part_length, i)
+    if at < 0 or at >= 2147483647 or boundary(data, length, at): return at
+    now i = at + 1
+  -1
+
+// `b.indexOf(needle, from: n)` of a `Bytes`, whose 16 bytes are read as
+// a String's: the first match at byte `from` or after it, or -1, as
+// `stringFindFrom` gives it but at any byte, as a `Bytes` has no code
+// points. One past the end finds none, and a negative one counts from 0.
+@export("lsc_string_find_bytes_from")
+fn bytesFindFrom(s: Addr, needle: Addr, from: int) -> int:
+  length = seqLength(s)
+  part_length = seqLength(needle)
+  if from > length or part_length > length: return -1
+  start: int in 0..2147483647 = if from < 0: 0 else: from
+  findForward(seqData(s), length, seqData(needle), part_length, start)
+
+// `s.stripPrefix(part)` (`suffix` 0) or `s.stripSuffix(part)`
+// (1): 1 and the rest of `s` at `out`, or 0 when `s` does not start, or
+// end, with `part`.
+@export("lsc_string_strip")
+fn stringStrip(out: Addr, s: Addr, part: Addr, suffix: int32) -> int32:
+  out.store(Addr, rt.null())
+  out.offset(8).store(int, 0)
+  length = seqLength(s)
+  part_length = seqLength(part)
+  if part_length > length: return 0
+  data = seqData(s)
+  start = if suffix == 1: 0 else: part_length
+  at = if suffix == 1: length - part_length else: 0
+  if not sameBytes(data.offset(at), seqData(part), part_length): return 0
+  partOf(out, s, start, length - part_length)
+  1
+
+// `s.cut(separator)`: 1, the text before the first match at `out`
+// and the text after it 16 bytes on, or 0 when there is no match. An
+// empty separator matches at 0.
+@export("lsc_string_cut")
+fn stringCut(out: Addr, s: Addr, separator: Addr) -> int32:
+  out.store(Addr, rt.null())
+  out.offset(8).store(int, 0)
+  out.offset(16).store(Addr, rt.null())
+  out.offset(24).store(int, 0)
+  at = stringFind(s, separator, 0)
+  length = seqLength(s)
+  if at < 0 or at > length: return 0
+  after = at + seqLength(separator)
+  if after > length: return 0
+  data = seqData(s)
+  partOf(out, s, 0, at)
+  partOf(out.offset(16), s, after, length - after)
+  1
+
+// `s.codePoints()`, a `List<uint32>` at `out`, one element of 4
+// bytes for each code point. Two passes: count, then fill.
+@export("lsc_string_code_points")
+fn stringCodePoints(out: Addr, s: Addr):
+  data = seqData(s)
+  length = seqLength(s)
+  let count = 0
+  let at = 0
+  while at < length:
+    now at = at + utf8Width(byteAt(data, at))
+    now count = count.add(1, wrap)
+  if count < 0 or count > 2147483647:
+    fail()
+    return
+  buffer = rt.must(rt.alloc(uint64(count) * 4, rt.null()))
+  rt.setLength(buffer, uint64(count))
+  out.store(Addr, buffer)
+  out.offset(8).store(int, count)
+  points = rt.data(buffer)
+  now at = 0
+  let i = 0
+  while at < length and i < count:
+    points.offset(i * 4).store(uint32, decode(data.offset(at)))
+    now at = at + utf8Width(byteAt(data, at))
+    now i = i + 1
+
+// `s.codePoints().get(index)` with no list (compiler/lsc2/lower_lists.lsc,
+// `codePointGet`): the code point at `index`, counted as
+// `lsc_string_code_points` lists them, or -1 for an index below 0 or past
+// the last.
+@export("lsc_string_code_point_at")
+fn stringCodePointAt(s: Addr, index: int) -> int:
+  if index < 0: return -1
+  data = seqData(s)
+  length = seqLength(s)
+  let at = 0
+  let i = 0
+  while at < length:
+    if i == index: return int(decode(data.offset(at)))
+    now at = at + utf8Width(byteAt(data, at))
+    now i = i.add(1, wrap)
+  -1
+
+// `s.chars().get(index)` with no list (compiler/lsc2/lower_lists.lsc,
+// `charGet`): the one-character String of the code point at `index`,
+// counted as `lsc_string_chars` lists them, written into the zeroed String
+// area `out`, and 1; or 0, with `out` left as it is, for an index below 0
+// or past the last. An ASCII code point is static text `b` of
+// `asciiTexts`, as `stringChars` gives it; any other is new, with a
+// reference of its own, its bytes those of the text. The walk is O(index);
+// the list it replaces was O(n) for any index.
+@export("lsc_string_char_at")
+fn stringCharAt(out: Addr, s: Addr, index: int) -> int32:
+  if index < 0: return 0
+  data = seqData(s)
+  length = seqLength(s)
+  let at = 0
+  let i = 0
+  while at < length:
+    lead = byteAt(data, at)
+    if i == index:
+      if lead < 128:
+        out.store(Addr, asciiTexts().offset(int(lead).mul(48, wrap)))
+        out.offset(8).store(int, 1)
+        return 1
+      point = decode(data.offset(at))
+      to = allocate(out, widthOf(point))
+      encodeAt(to, 0, point)
+      return 1
+    now at = at + utf8Width(lead)
+    now i = i.add(1, wrap)
+  0
+
+// `c.codePointText()` (compiler/lsc2/lower_typed.lsc, `lowerCodePointText`):
+// the one-character text of code point `c` at `out`, and 1; or 0, with
+// `out` left as it is, for a negative `c`, a surrogate (0xD800 to 0xDFFF)
+// or one past 0x10FFFF, which UTF-8 cannot write. An ASCII code point is
+// static text `c` of `asciiTexts`, as `stringChars` gives it, so the
+// round trip of an ASCII text through `codePoints()` makes no buffer.
+@export("lsc_code_point_text")
+fn codePointText(out: Addr, c: int) -> int32:
+  if c < 0 or c > 1114111 or (c >= 55296 and c <= 57343): return 0
+  if c < 128:
+    out.store(Addr, asciiTexts().offset(c.mul(48, wrap)))
+    out.offset(8).store(int, 1)
+    return 1
+  point = c.to(uint32, wrap)
+  to = allocate(out, widthOf(point))
+  encodeAt(to, 0, point)
+  1
+
+// The 128 one-byte texts that `stringChars` gives an ASCII code point, one
+// buffer every 48 bytes, so text b is at 48 * b: each a header as a string
+// literal's (compiler/lsc2/heap.lsc, `literalBuffer`): the static count
+// 2^62 + 2^61 (`dataCount`), which retain and release leave alone, its
+// length 1 twice with two zero words between, then the byte b and seven
+// zero bytes. One table a program, as each `rt.table`.
+fn asciiTexts() -> Addr:
+  rt.table(
+    uint64,
+    [
+      6917529027641081856
+      1
+      0
+      0
+      1
+      0
+      6917529027641081856
+      1
+      0
+      0
+      1
+      1
+      6917529027641081856
+      1
+      0
+      0
+      1
+      2
+      6917529027641081856
+      1
+      0
+      0
+      1
+      3
+      6917529027641081856
+      1
+      0
+      0
+      1
+      4
+      6917529027641081856
+      1
+      0
+      0
+      1
+      5
+      6917529027641081856
+      1
+      0
+      0
+      1
+      6
+      6917529027641081856
+      1
+      0
+      0
+      1
+      7
+      6917529027641081856
+      1
+      0
+      0
+      1
+      8
+      6917529027641081856
+      1
+      0
+      0
+      1
+      9
+      6917529027641081856
+      1
+      0
+      0
+      1
+      10
+      6917529027641081856
+      1
+      0
+      0
+      1
+      11
+      6917529027641081856
+      1
+      0
+      0
+      1
+      12
+      6917529027641081856
+      1
+      0
+      0
+      1
+      13
+      6917529027641081856
+      1
+      0
+      0
+      1
+      14
+      6917529027641081856
+      1
+      0
+      0
+      1
+      15
+      6917529027641081856
+      1
+      0
+      0
+      1
+      16
+      6917529027641081856
+      1
+      0
+      0
+      1
+      17
+      6917529027641081856
+      1
+      0
+      0
+      1
+      18
+      6917529027641081856
+      1
+      0
+      0
+      1
+      19
+      6917529027641081856
+      1
+      0
+      0
+      1
+      20
+      6917529027641081856
+      1
+      0
+      0
+      1
+      21
+      6917529027641081856
+      1
+      0
+      0
+      1
+      22
+      6917529027641081856
+      1
+      0
+      0
+      1
+      23
+      6917529027641081856
+      1
+      0
+      0
+      1
+      24
+      6917529027641081856
+      1
+      0
+      0
+      1
+      25
+      6917529027641081856
+      1
+      0
+      0
+      1
+      26
+      6917529027641081856
+      1
+      0
+      0
+      1
+      27
+      6917529027641081856
+      1
+      0
+      0
+      1
+      28
+      6917529027641081856
+      1
+      0
+      0
+      1
+      29
+      6917529027641081856
+      1
+      0
+      0
+      1
+      30
+      6917529027641081856
+      1
+      0
+      0
+      1
+      31
+      6917529027641081856
+      1
+      0
+      0
+      1
+      32
+      6917529027641081856
+      1
+      0
+      0
+      1
+      33
+      6917529027641081856
+      1
+      0
+      0
+      1
+      34
+      6917529027641081856
+      1
+      0
+      0
+      1
+      35
+      6917529027641081856
+      1
+      0
+      0
+      1
+      36
+      6917529027641081856
+      1
+      0
+      0
+      1
+      37
+      6917529027641081856
+      1
+      0
+      0
+      1
+      38
+      6917529027641081856
+      1
+      0
+      0
+      1
+      39
+      6917529027641081856
+      1
+      0
+      0
+      1
+      40
+      6917529027641081856
+      1
+      0
+      0
+      1
+      41
+      6917529027641081856
+      1
+      0
+      0
+      1
+      42
+      6917529027641081856
+      1
+      0
+      0
+      1
+      43
+      6917529027641081856
+      1
+      0
+      0
+      1
+      44
+      6917529027641081856
+      1
+      0
+      0
+      1
+      45
+      6917529027641081856
+      1
+      0
+      0
+      1
+      46
+      6917529027641081856
+      1
+      0
+      0
+      1
+      47
+      6917529027641081856
+      1
+      0
+      0
+      1
+      48
+      6917529027641081856
+      1
+      0
+      0
+      1
+      49
+      6917529027641081856
+      1
+      0
+      0
+      1
+      50
+      6917529027641081856
+      1
+      0
+      0
+      1
+      51
+      6917529027641081856
+      1
+      0
+      0
+      1
+      52
+      6917529027641081856
+      1
+      0
+      0
+      1
+      53
+      6917529027641081856
+      1
+      0
+      0
+      1
+      54
+      6917529027641081856
+      1
+      0
+      0
+      1
+      55
+      6917529027641081856
+      1
+      0
+      0
+      1
+      56
+      6917529027641081856
+      1
+      0
+      0
+      1
+      57
+      6917529027641081856
+      1
+      0
+      0
+      1
+      58
+      6917529027641081856
+      1
+      0
+      0
+      1
+      59
+      6917529027641081856
+      1
+      0
+      0
+      1
+      60
+      6917529027641081856
+      1
+      0
+      0
+      1
+      61
+      6917529027641081856
+      1
+      0
+      0
+      1
+      62
+      6917529027641081856
+      1
+      0
+      0
+      1
+      63
+      6917529027641081856
+      1
+      0
+      0
+      1
+      64
+      6917529027641081856
+      1
+      0
+      0
+      1
+      65
+      6917529027641081856
+      1
+      0
+      0
+      1
+      66
+      6917529027641081856
+      1
+      0
+      0
+      1
+      67
+      6917529027641081856
+      1
+      0
+      0
+      1
+      68
+      6917529027641081856
+      1
+      0
+      0
+      1
+      69
+      6917529027641081856
+      1
+      0
+      0
+      1
+      70
+      6917529027641081856
+      1
+      0
+      0
+      1
+      71
+      6917529027641081856
+      1
+      0
+      0
+      1
+      72
+      6917529027641081856
+      1
+      0
+      0
+      1
+      73
+      6917529027641081856
+      1
+      0
+      0
+      1
+      74
+      6917529027641081856
+      1
+      0
+      0
+      1
+      75
+      6917529027641081856
+      1
+      0
+      0
+      1
+      76
+      6917529027641081856
+      1
+      0
+      0
+      1
+      77
+      6917529027641081856
+      1
+      0
+      0
+      1
+      78
+      6917529027641081856
+      1
+      0
+      0
+      1
+      79
+      6917529027641081856
+      1
+      0
+      0
+      1
+      80
+      6917529027641081856
+      1
+      0
+      0
+      1
+      81
+      6917529027641081856
+      1
+      0
+      0
+      1
+      82
+      6917529027641081856
+      1
+      0
+      0
+      1
+      83
+      6917529027641081856
+      1
+      0
+      0
+      1
+      84
+      6917529027641081856
+      1
+      0
+      0
+      1
+      85
+      6917529027641081856
+      1
+      0
+      0
+      1
+      86
+      6917529027641081856
+      1
+      0
+      0
+      1
+      87
+      6917529027641081856
+      1
+      0
+      0
+      1
+      88
+      6917529027641081856
+      1
+      0
+      0
+      1
+      89
+      6917529027641081856
+      1
+      0
+      0
+      1
+      90
+      6917529027641081856
+      1
+      0
+      0
+      1
+      91
+      6917529027641081856
+      1
+      0
+      0
+      1
+      92
+      6917529027641081856
+      1
+      0
+      0
+      1
+      93
+      6917529027641081856
+      1
+      0
+      0
+      1
+      94
+      6917529027641081856
+      1
+      0
+      0
+      1
+      95
+      6917529027641081856
+      1
+      0
+      0
+      1
+      96
+      6917529027641081856
+      1
+      0
+      0
+      1
+      97
+      6917529027641081856
+      1
+      0
+      0
+      1
+      98
+      6917529027641081856
+      1
+      0
+      0
+      1
+      99
+      6917529027641081856
+      1
+      0
+      0
+      1
+      100
+      6917529027641081856
+      1
+      0
+      0
+      1
+      101
+      6917529027641081856
+      1
+      0
+      0
+      1
+      102
+      6917529027641081856
+      1
+      0
+      0
+      1
+      103
+      6917529027641081856
+      1
+      0
+      0
+      1
+      104
+      6917529027641081856
+      1
+      0
+      0
+      1
+      105
+      6917529027641081856
+      1
+      0
+      0
+      1
+      106
+      6917529027641081856
+      1
+      0
+      0
+      1
+      107
+      6917529027641081856
+      1
+      0
+      0
+      1
+      108
+      6917529027641081856
+      1
+      0
+      0
+      1
+      109
+      6917529027641081856
+      1
+      0
+      0
+      1
+      110
+      6917529027641081856
+      1
+      0
+      0
+      1
+      111
+      6917529027641081856
+      1
+      0
+      0
+      1
+      112
+      6917529027641081856
+      1
+      0
+      0
+      1
+      113
+      6917529027641081856
+      1
+      0
+      0
+      1
+      114
+      6917529027641081856
+      1
+      0
+      0
+      1
+      115
+      6917529027641081856
+      1
+      0
+      0
+      1
+      116
+      6917529027641081856
+      1
+      0
+      0
+      1
+      117
+      6917529027641081856
+      1
+      0
+      0
+      1
+      118
+      6917529027641081856
+      1
+      0
+      0
+      1
+      119
+      6917529027641081856
+      1
+      0
+      0
+      1
+      120
+      6917529027641081856
+      1
+      0
+      0
+      1
+      121
+      6917529027641081856
+      1
+      0
+      0
+      1
+      122
+      6917529027641081856
+      1
+      0
+      0
+      1
+      123
+      6917529027641081856
+      1
+      0
+      0
+      1
+      124
+      6917529027641081856
+      1
+      0
+      0
+      1
+      125
+      6917529027641081856
+      1
+      0
+      0
+      1
+      126
+      6917529027641081856
+      1
+      0
+      0
+      1
+      127
+    ]
+  )
+
+// `s.chars()`, a list of one String for each code point at `out`, as
+// `pieces`' kind 1 made it, but an ASCII one is no new buffer: it is
+// static text `b` of `asciiTexts`, whose count retain and release leave
+// alone. Two passes: count, then fill.
+@export("lsc_string_chars")
+fn stringChars(out: Addr, s: Addr):
+  ascii = asciiTexts()
+  data = seqData(s)
+  length = seqLength(s)
+  let count = 0
+  let at = 0
+  while at < length:
+    now at = at + utf8Width(byteAt(data, at))
+    now count = count.add(1, wrap)
+  let slot = newTextList(out, count)
+  now at = 0
+  let i = 0
+  while at < length and i < count:
+    b = byteAt(data, at)
+    if b < 128:
+      slot.store(Addr, ascii.offset(int(b) * 48))
+      slot.offset(8).store(int, 1)
+      now at = at + 1
+    else:
+      // The last code point ends at the text's end, as `pieces` cut it.
+      width = utf8Width(b)
+      size = if width < length - at: width else: length - at
+      copyText(slot, data.offset(at), size)
+      now at = at + width
+    now slot = slot.offset(16)
+    now i = i + 1
+
+// `s.repeat(n)` at `out`: `s` written `n` times, or "" for `n` of 0 or
+// less. A result past 2147483647 bytes stops the program, as `a + b` past
+// it does.
+@export("lsc_string_repeat")
+fn stringRepeat(out: Addr, s: Addr, n: int):
+  out.store(Addr, rt.null())
+  out.offset(8).store(int, 0)
+  length = seqLength(s)
+  if n <= 0 or length == 0: return
+  if n > 2147483647:
+    fail()
+    return
+  total = n.mul(length, wrap)
+  if total > 2147483647:
+    fail()
+    return
+  to = allocate(out, total)
+  data = seqData(s)
+  let at = 0
+  while at < total:
+    rt.copy(to.offset(at), data, uint64(length))
+    now at = at.add(length, wrap)
+
+// `a.tryConcat(b)` at `out`: 1 and `a + b` written there, or 0 and no text
+// where the result would pass 2147483647 bytes or the heap budget refuses
+// its buffer (`rt.tryAlloc`: where `a + b` would stop the program). An
+// empty result is the empty text with no block, as `stringRepeat` writes it.
+@export("lsc_string_try_concat")
+fn stringTryConcat(out: Addr, a: Addr, b: Addr) -> int32:
+  out.store(Addr, rt.null())
+  out.offset(8).store(int, 0)
+  la = seqLength(a)
+  lb = seqLength(b)
+  total = la + lb
+  if total > 2147483647: return 0
+  if total == 0: return 1
+  offset = rt.setting(int, "lsc.text_offset")
+  if offset < 0 or offset > 8: return 0
+  // As `allocate`, and under --text-offset as `movedText`, but taking the
+  // buffer from `tryAlloc`.
+  buffer = rt.tryAlloc(uint64(total + offset), rt.null())
+  if buffer.isNull(): return 0
+  rt.setLength(buffer, uint64(total + offset))
+  out.store(Addr, buffer)
+  out.offset(8).store(int, total.bitOr(offset.shiftLeft(32, wrap)))
+  if offset != 0: rt.data(buffer).store(int, rt.setting(int, "lsc.text_canary"))
+  to = rt.data(buffer).offset(offset)
+  if la > 0: rt.copy(to, seqData(a), uint64(la))
+  if lb > 0: rt.copy(to.offset(la), seqData(b), uint64(lb))
+  1
+
+// `s.charCount()`: the code points of `s`, counted as
+// `lsc_string_code_points` lists them.
+@export("lsc_string_char_count")
+fn stringCharCount(s: Addr) -> int:
+  data = seqData(s)
+  length = seqLength(s)
+  let count = 0
+  let at = 0
+  while at < length:
+    now at = at.add(utf8Width(byteAt(data, at)), wrap)
+    now count = count.add(1, wrap)
+  count
+
+// `s.utf16Count()`: the UTF-16 code units of `s`, as JavaScript's
+// `s.length` counts them: one for each code point, and two for one past
+// U+FFFF, which takes four bytes here and a surrogate pair there.
+// It reads the bytes in place and makes nothing.
+@export("lsc_string_utf16_count")
+fn stringUtf16Count(s: Addr) -> int:
+  data = seqData(s)
+  length = seqLength(s)
+  let count = 0
+  let at = 0
+  while at < length:
+    width = utf8Width(byteAt(data, at))
+    now at = at.add(width, wrap)
+    now count = count.add(if width == 4: 2 else: 1, wrap)
+  count
+
+// `s.sliceChars(from, to)` at `out`, and `s.takeChars(n)` as
+// `sliceChars(0, n)`: the code points from `from` up to `to`, each
+// clamped to `0..s.charCount()`, or "" when `to` is not past `from`, so
+// no character is ever cut.
+@export("lsc_string_slice_chars")
+fn stringSliceChars(out: Addr, s: Addr, from: int, to: int):
+  out.store(Addr, rt.null())
+  out.offset(8).store(int, 0)
+  start = if from < 0: 0 else: from
+  if to <= start: return
+  data = seqData(s)
+  length = seqLength(s)
+  let at = 0
+  let index = 0
+  while at < length and index < start:
+    now at = at.add(utf8Width(byteAt(data, at)), wrap)
+    now index = index.add(1, wrap)
+  first = if at > length: length else: at
+  while at < length and index < to:
+    now at = at.add(utf8Width(byteAt(data, at)), wrap)
+    now index = index.add(1, wrap)
+  last = if at > length: length else: at
+  partOf(out, s, first, last.sub(first, wrap))
+
+// `s.takeBytes(n)` at `out`: the longest start of `s` of at most `n`
+// bytes that ends where a code point ends, all of `s` when it fits, ""
+// for `n` of 0 or less (a byte budget, as an
+// 8 KiB cap on a text, that never cuts a character).
+@export("lsc_string_take_bytes")
+fn stringTakeBytes(out: Addr, s: Addr, n: int):
+  out.store(Addr, rt.null())
+  out.offset(8).store(int, 0)
+  length = seqLength(s)
+  if n <= 0 or length == 0: return
+  data = seqData(s)
+  let cut = if n < length: n else: length
+  while cut > 0 and not boundary(data, length, cut):
+    now cut = cut.sub(1, wrap)
+  partOf(out, s, 0, cut)
+
+// `s.compact()` at `out`: `s` as a text alone in its block.
+// A nonempty text is its own compact when it starts at offset 0, or at
+// the build's offset after the canary under --text-offset
+// (`movedCompact`), ends at the buffer's used length, and sits in a block
+// of at most about twice those bytes (`roomFits`); retaining it adds one
+// reference unless its buffer is static. So a library can compact its
+// source, as lib/json's `parse` does, at no cost to a whole text whose
+// block passes `roomFits`, and a compact of a compact is free. The
+// compact of an empty text is the empty text with no block, as
+// `stringRepeat` writes it, so an empty piece of a large text keeps none
+// of it. Any other text, such as a piece of a split or a `trim` or
+// `slice` that shares its text's block, is copied into a block of its own.
+@export("lsc_string_compact")
+fn stringCompact(out: Addr, s: Addr):
+  // A test build with `--text-offset` only (`allocate`'s note): there a
+  // whole text starts at the data or after the canary (`movedCompact`).
+  if rt.setting(int, "lsc.text_offset") != 0:
+    movedCompact(out, s)
+    return
+  out.store(Addr, rt.null())
+  out.offset(8).store(int, 0)
+  buffer = s.load(Addr)
+  word = s.offset(8).load(int)
+  length = wordLength(word)
+  if length == 0: return
+  if (
+    not buffer.isNull()
+    and word.shiftRight(32) == 0
+    and length == usedBytes(buffer)
+    and roomFits(buffer, length)
+  ):
+    out.store(Addr, buffer)
+    out.offset(8).store(int, word)
+    // One more reference, as `lsc.retain` adds one (runtime/heap.lsc):
+    // none for a static buffer, a literal's; relaxed, as the caller holds
+    // one already.
+    static = uint64(6917529027641081856)
+    if buffer.load(uint64, relaxed).bitAnd(static) != static: buffer.add(uint64, 1, relaxed)
+    return
+  copyText(out, seqData(s), seqLength(s))
+
+// `stringCompact` under `--text-offset`. A whole text can start at offset
+// 0 when its maker is unchanged (the makers text_offset.lsc leaves at 0,
+// such as the bytes unit's `hex`), or at the build's offset after the
+// canary when its maker moves it (`movedText`, whose used length counts
+// the canary too); either way it ends where the block's used bytes end
+// and passes `roomFits`. For a nonempty candidate at the build's offset
+// that ends at the block's used length, movedCompact retains it when the
+// block's first word matches the canary and copies it otherwise; matching
+// bytes do not prove that the block came from a moved allocator. A piece
+// of an unmoved text that starts at the offset's byte is no whole text:
+// the canary check sends it to the copy, as the plain build copies it.
+fn movedCompact(out: Addr, s: Addr):
+  out.store(Addr, rt.null())
+  out.offset(8).store(int, 0)
+  buffer = s.load(Addr)
+  word = s.offset(8).load(int)
+  length = wordLength(word)
+  if length == 0: return
+  start = word.shiftRight(32)
+  moved = rt.setting(int, "lsc.text_offset")
+  if (
+    not buffer.isNull()
+    and (start == 0 or (start == moved and movedHere(buffer)))
+    and length.add(start, wrap) == usedBytes(buffer)
+    and roomFits(buffer, length.add(start, wrap))
+  ):
+    out.store(Addr, buffer)
+    out.offset(8).store(int, word)
+    // One more reference, as in `stringCompact`.
+    static = uint64(6917529027641081856)
+    if buffer.load(uint64, relaxed).bitAnd(static) != static: buffer.add(uint64, 1, relaxed)
+    return
+  copyText(out, seqData(s), seqLength(s))
+
+// Whether a buffer whose texts use `used` bytes holds at most about twice
+// that (`used` plus as much again, and 64 bytes of rounding), as a text
+// grown by appends does: only then is a whole text its own compact copy.
+// A piece that outlived its text and took appends in place alone can be
+// all of its block's used bytes in a block its large text left
+// (`w = w + "!"` on a first word of 8 MB).
+fn roomFits(buffer: Addr, used: int) -> bool:
+  buffer.offset(8).load(int) <= used.mul(2, saturate).add(64, saturate)
+
+// Whether `buffer`'s data starts with the canary a moved maker writes
+// (`movedText`; compiler/lsc2/text_offset.lsc's `offsetBuffer` writes
+// the same word).
+fn movedHere(buffer: Addr) -> bool:
+  rt.data(buffer).load(int) == rt.setting(int, "lsc.text_canary")
+
+// The bytes of a buffer its texts use: the length its maker set
+// (`allocate`, and the other units' text makers that set one) or its last
+// append in place (lower_strings.lsc, `appendedText`), 0 where its maker
+// set none, whose texts `stringCompact` then copies.
+fn usedBytes(buffer: Addr) -> int:
+  buffer.offset(32).load(int)
+
+// `s.lastChar()`: 1 and the last code point as a text at `out`, or 0 for
+// the empty text.
+@export("lsc_string_last_char")
+fn stringLastChar(out: Addr, s: Addr) -> int32:
+  out.store(Addr, rt.null())
+  out.offset(8).store(int, 0)
+  length = seqLength(s)
+  if length == 0: return 0
+  data = seqData(s)
+  let at = length.sub(1, wrap)
+  while at > 0 and not boundary(data, length, at):
+    now at = at.sub(1, wrap)
+  partOf(out, s, at, length.sub(at, wrap))
+  1
+
+// The Unicode character classes of the integer `c`, a code point,
+// by the Unicode tables: `kind` 0 a letter (General_Category L), 1 a
+// decimal digit (Nd), 2 Uppercase, 3 Lowercase, 4 White_Space: 1 when `c`
+// is in the class, else 0. A negative value or one past U+10FFFF is in no
+// class, and so is any other `kind`. lsc2 calls it only for a code point
+// past 127 or a negative value: it answers 0 to 127, and the ASCII
+// classes (`isAscii` on, kinds 5 to 13) at every value, inline
+// (compiler/lsc2/lower_typed.lsc, `lowerCharClass`).
+@export("lsc_char_class")
+fn charClass(c: int, kind: int32) -> int32:
+  if inClass(c, kind): 1 else: 0
+
+fn inClass(c: int, kind: int32) -> bool:
+  if c < 0 or c > 1114111 or kind < 0 or kind > 4: return false
+  let bit: uint32 = 1024
+  if kind == 0:
+    now bit = 524288
+  elif kind == 1:
+    now bit = 1048576
+  elif kind == 2:
+    now bit = 2097152
+  elif kind == 3:
+    now bit = 4194304
+  property(c.to(uint32, wrap)).bitAnd(bit) != 0
+
+// `s.replace(needle, replacement)`: every occurrence, left to right; an
+// empty needle matches at each code point boundary. Two passes: size, then
+// fill.
+@export("lsc_string_replace")
+fn stringReplace(out: Addr, s: Addr, needle: Addr, replacement: Addr):
+  data = seqData(s)
+  length = seqLength(s)
+  part = seqData(needle)
+  part_length = seqLength(needle)
+  inserted = seqData(replacement)
+  inserted_length = seqLength(replacement)
+  let to = rt.null()
+  let phase = 0
+  while phase < 2:
+    let at = 0
+    let used = 0
+    while at <= length:
+      matched = if part_length != 0:
+        part_length <= length - at and sameBytes(data.offset(at), part, part_length)
+      else:
+        true
+      if matched:
+        next = addSize(used, inserted_length)
+        if phase == 1 and inserted_length > 0:
+          rt.copy(to.offset(used), inserted, uint64(inserted_length))
+        now used = next
+        if part_length != 0:
+          now at = at + part_length
+          if at == length: break
+          continue
+      if at == length: break
+      width = utf8Width(byteAt(data, at))
+      next = addSize(used, width)
+      if phase == 1: rt.copy(to.offset(used), data.offset(at), uint64(width))
+      now at = at + width
+      now used = next
+    if phase == 0: now to = allocate(out, used)
+    now phase = phase + 1
+
+// Whether a cased letter follows `start`, skipping case-ignorable code
+// points (Final_Sigma).
+fn followsCased(data: Addr, start: int, length: int in 0..2147483647) -> bool:
+  let at = start
+  while at < length:
+    width = utf8Width(byteAt(data, at))
+    p = property(decode(data.offset(at)))
+    now at = at + width
+    if p.bitAnd(512) != 0: continue
+    return p.bitAnd(256) != 0
+  false
+
+// The case tables map only A-Z (lower) and a-z (upper) among ASCII scalars,
+// each to the other ASCII letter.
+fn asciiCase(c: uint8, upper: bool) -> uint8:
+  if upper: return (if c >= 97 and c <= 122: c - 32 else: c)
+  if c >= 65 and c <= 90: c + 32 else: c
+
+fn changeCase(out: Addr, s: Addr, upper: bool):
+  data = seqData(s)
+  length = seqLength(s)
+  // All-ASCII text has no U+03A3 for Final_Sigma, and each byte maps to one
+  // byte: fold it into one buffer of the same length.
+  let ascii = 0
+  while ascii < length and byteAt(data, ascii) < 128:
+    now ascii = ascii + 1
+  if ascii == length:
+    to = allocate(out, length)
+    let i = 0
+    while i < length:
+      to.offset(i).store(uint8, asciiCase(byteAt(data, i), upper))
+      now i = i + 1
+    return
+  table = if upper: unicodeUpper() else: unicodeLower()
+  count = if upper: unicodeUpperCount() else: unicodeLowerCount()
+  scalars = unicodeScalars()
+  let to = rt.null()
+  let phase = 0
+  while phase < 2:
+    let at = 0
+    let used = 0
+    let cased_before = false
+    while at < length:
+      // An ASCII scalar skips the case table; its property bits still set
+      // Final_Sigma's context (a letter is Cased, `.` is Case_Ignorable).
+      width = utf8Width(byteAt(data, at))
+      point = decode(data.offset(at))
+      now at = at + width
+      p = property(point)
+      let entry = if point < 128: rt.null() else: mapping(point, table, count)
+      let one = if point < 128: uint32(asciiCase(point.to(uint8, wrap), upper)) else: point
+      if not upper and point == 931 and cased_before and not followsCased(data, at, length):
+        now one = 962
+        now entry = rt.null()
+      // Phase 0 sizes the result; phase 1 writes it.
+      if entry.isNull():
+        now used = (if phase == 1: encodeAt(to, used, one) else: addSize(used, widthOf(one)))
+      else:
+        let from = scalars.offset(int(entry.offset(4).load(uint32)) * 4)
+        let n = entry.offset(8).load(uint32)
+        while n > 0:
+          c = from.load(uint32)
+          now used = if phase == 1: encodeAt(to, used, c) else: addSize(used, widthOf(c))
+          now from = from.offset(4)
+          now n = n - 1
+      if p.bitAnd(512) == 0: now cased_before = p.bitAnd(256) != 0
+    if phase == 0: now to = allocate(out, used)
+    now phase = phase + 1
+
+// The canonical composition of `a` and `b`, or 0.
+fn compose(a: uint32, b: uint32) -> uint32:
+  if a >= 0x1100 and a < 0x1113 and b >= 0x1161 and b < 0x1176:
+    return 0xac00 + ((a - 0x1100) * 21 + b - 0x1161) * 28
+  if a >= 0xac00 and a <= 0xd7a3 and (a - 0xac00) % 28 == 0 and b > 0x11a7 and b < 0x11c3:
+    return a + b - 0x11a7
+  key = uint64(a).shiftLeft(21, wrap).bitOr(uint64(b))
+  table = unicodeCompositions()
+  let lo: int in 0..1000000 = 0
+  let hi: int in 0..1000000 = unicodeCompositionsCount()
+  while lo < hi:
+    mid = (lo + hi) / 2
+    entry = table.offset(mid * 16)
+    k = entry.load(uint64)
+    if key < k:
+      now hi = mid
+    elif key > k:
+      now lo = mid + 1
+    else:
+      return entry.offset(8).load(uint64).to(uint32, wrap)
+  0
+
+fn pointAt(points: Addr, i: int) -> uint32:
+  points.offset(i.mul(4, wrap)).load(uint32)
+
+fn setPoint(points: Addr, i: int, c: uint32):
+  points.offset(i.mul(4, wrap)).store(uint32, c)
+
+fn isHangul(c: uint32) -> bool:
+  c >= 0xac00 and c <= 0xd7a3
+
+// NFC (`nfc`) or NFD of `s`: decompose into a scratch list of code points,
+// order the marks canonically, compose for NFC, then encode.
+fn normalize(out: Addr, s: Addr, nfc: bool):
+  data = seqData(s)
+  length = seqLength(s)
+  decompositions = unicodeNfd()
+  decomposition_count = unicodeNfdCount()
+  scalars = unicodeScalars()
+  let count = 0
+  let at = 0
+  while at < length:
+    width = utf8Width(byteAt(data, at))
+    c = decode(data.offset(at))
+    now at = at + width
+    entry = mapping(c, decompositions, decomposition_count)
+    n = if isHangul(c): 3 elif entry.isNull(): 1 else: int(entry.offset(8).load(uint32))
+    now count = addSize(count, n)
+  scratch = rt.must(rt.alloc(uint64(count) * 4, rt.null()))
+  points = rt.data(scratch)
+  let used = 0
+  now at = 0
+  while at < length:
+    width = utf8Width(byteAt(data, at))
+    c = decode(data.offset(at))
+    now at = at + width
+    entry = mapping(c, decompositions, decomposition_count)
+    if c >= 0xac00 and c <= 0xd7a3:
+      h = c - 0xac00
+      setPoint(points, used, 0x1100 + h / 588)
+      setPoint(points, used.add(1, wrap), 0x1161 + h % 588 / 28)
+      now used = used.add(2, wrap)
+      if h % 28 != 0:
+        setPoint(points, used, 0x11a7 + h % 28)
+        now used = used.add(1, wrap)
+    elif not entry.isNull():
+      let from = scalars.offset(int(entry.offset(4).load(uint32)) * 4)
+      let n = entry.offset(8).load(uint32)
+      while n > 0:
+        setPoint(points, used, from.load(uint32))
+        now used = used.add(1, wrap)
+        now from = from.offset(4)
+        now n = n - 1
+    else:
+      setPoint(points, used, c)
+      now used = used.add(1, wrap)
+  // Canonical ordering: a starter (class zero) ends each sorting run.
+  let i = 1
+  while i < used:
+    c = pointAt(points, i)
+    class = combiningClass(c)
+    let j = i
+    if class != 0:
+      while j > 0 and combiningClass(pointAt(points, j - 1)) > class:
+        setPoint(points, j, pointAt(points, j - 1))
+        now j = j - 1
+    setPoint(points, j, c)
+    now i = i + 1
+  if nfc and used != 0:
+    let starter = 0
+    let kept = 1
+    let previous_class = combiningClass(pointAt(points, 0))
+    now i = 1
+    while i < used:
+      c = pointAt(points, i)
+      class = combiningClass(c)
+      combined = if previous_class == 0 or previous_class < class:
+        compose(pointAt(points, starter), c)
+      else:
+        0
+      if combined != 0:
+        setPoint(points, starter, combined)
+      else:
+        if class == 0: now starter = kept
+        setPoint(points, kept, c)
+        now kept = kept.add(1, wrap)
+        now previous_class = class
+      now i = i + 1
+    now used = kept
+  let size = 0
+  now i = 0
+  while i < used:
+    now size = addSize(size, widthOf(pointAt(points, i)))
+    now i = i + 1
+  to = allocate(out, size)
+  let written = 0
+  now i = 0
+  while i < used:
+    now written = encodeAt(to, written, pointAt(points, i))
+    now i = i + 1
+  rt.release(scratch)
+
+// `operation` 0: lower case; 1: upper case; 2: NFC; 3: NFD. The `trim`
+// family is `stringTrim`'s.
+@export("lsc_string_transform")
+fn stringTransform(out: Addr, s: Addr, operation: int32):
+  if operation < 2:
+    changeCase(out, s, operation == 1)
+    return
+  normalize(out, s, operation == 2)
+
+// Whether `b` is ASCII White_Space: space, or tab to carriage return, 9
+// to 13, which `b - 9`, wrapping, puts under 5 and every other byte at 5
+// or more.
+fn asciiSpace(b: uint8) -> bool:
+  b == 32 or b.sub(9, wrap) < 5
+
+// `s.trim()` (`ends` 0), `s.trimStart()` (1) or `s.trimEnd()` (2): `s`
+// without the White_Space code points at both ends, its start or its end,
+// as a piece of `s` at `out` (`partOf`), which for none left is the empty
+// text with no block (`copyText`).
+//
+// Only the ends are read: the whole text's code points, each looked up
+// in the Unicode table, made `trim` of a 45-byte line cost 2
+// microseconds (a test runner). The walks here take
+// ASCII White_Space alone, with no call in their loops, so lsc2 keeps
+// their values in registers; where a walk stops at a byte past ASCII,
+// whose code point may be White_Space too (`whiteSpace`), `trimWide`
+// takes both walks on from where they stopped. As an operation of
+// `lsc_string_transform`, whose walks called `whiteSpace` and `decode`
+// for a byte past ASCII, with `seqLength`, `partOf` and `shares` called
+// too, `trim` of each of bench/efficiency/testrunner_affected's 4.6M
+// lines took about 265 instructions against Rust's 100, 11 of them for
+// each byte of a line's indentation (callgrind and disassembly, Nov 21).
+@export("lsc_string_trim")
+fn stringTrim(out: Addr, s: Addr, ends: int32):
+  // The text's second word, read once, with `seqLength`'s check written
+  // out: a word that is no text stops the program (`wordLength`).
+  word = s.offset(8).load(int)
+  length = word.bitAnd(4294967295)
+  if length < 0 or length > 2147483647 or word < 0:
+    fail()
+    return
+  data = rt.data(s.load(Addr)).offset(word.shiftRight(32))
+  let first = 0
+  if ends != 2:
+    while first < length and asciiSpace(byteAt(data, first)):
+      now first = first + 1
+  let last = length
+  if ends != 1:
+    while last > first and asciiSpace(byteAt(data, last - 1)):
+      now last = last - 1
+  if (
+    (ends != 2 and first < length and byteAt(data, first) >= 128)
+    or (ends != 1 and last > first and byteAt(data, last - 1) >= 128)
+  ):
+    trimWide(out, s, first, last, ends)
+    return
+  partOf(out, s, first, last - first)
+
+// The width of the White_Space code point past ASCII that starts at byte
+// `at` of `data`, or 0 for any other: U+0085 and U+00A0 (C2 85, C2 A0),
+// U+1680 (E1 9A 80), U+2000 to U+200A (E2 80 80 to E2 80 8A), U+2028,
+// U+2029 and U+202F (E2 80 A8, A9, AF), U+205F (E2 81 9F) and U+3000
+// (E3 80 80), `whiteSpace`'s whole list, tested by their bytes with no
+// `decode` and no call (trim_lines' lines past
+// ASCII, about two in five, called `decode` and `whiteSpace` in
+// `trimWide`'s walks). It reads past `at` only after a lead byte that
+// starts such a sequence, so the text's own UTF-8 holds the bytes it
+// reads; a byte from 0x80 to 0xbf at `at`, which no code point starts
+// with, gives 0.
+fn wideSpaceAt(data: Addr, at: int) -> int in 0..3:
+  b0 = byteAt(data, at)
+  if b0 == 194:
+    b1 = byteAt(data, at.add(1, saturate))
+    return if b1 == 133 or b1 == 160: 2 else: 0
+  if b0 < 225 or b0 > 227: return 0
+  b1 = byteAt(data, at.add(1, saturate))
+  b2 = byteAt(data, at.add(2, saturate))
+  if b0 == 225: return (if b1 == 154 and b2 == 128: 3 else: 0)
+  if b0 == 227: return (if b1 == 128 and b2 == 128: 3 else: 0)
+  if b1 == 128: return (if b2 <= 138 or b2 == 168 or b2 == 169 or b2 == 175: 3 else: 0)
+  if b1 == 129 and b2 == 159: return 3
+  0
+
+// `stringTrim` from a byte past ASCII: its walks stopped at `from` and
+// `to`, one of them at such a byte, and each goes on here from where it
+// stopped, over White_Space of any kind (`wideSpaceAt`). That gives what one
+// walk of each end over both kinds would. The end's walk was bounded by
+// the start's place before this one goes on: where it stopped at or past
+// the start's final place, every byte it took is one that walk would
+// take too; where it went below it, every byte from there to the end is
+// White_Space, so that walk would stop at the start's final place, and
+// so does this one (`last < first`), giving the empty text.
+//
+// The start's walk stops at `to`, not at the text's end: the bytes past
+// `to` are ASCII White_Space the end's walk took, so a start that gets
+// that far leaves the empty text either way. So this reads no length:
+// `seqLength`, a call with its check, made each line that comes here
+// (about two in five of bench/efficiency/trim_lines's) cost more than
+// one walk over both kinds did (callgrind, Nov 21). `data` is read again
+// (`seqData`, a few instructions, inlined) rather than passed: passing
+// it made lsc2 give `stringTrim`'s values other registers, and every
+// trim three more moves.
+fn trimWide(out: Addr, s: Addr, from: int in 0..2147483647, to: int in 0..2147483647, ends: int32):
+  data = seqData(s)
+  let first = from
+  if ends != 2:
+    while first < to:
+      b = byteAt(data, first)
+      if asciiSpace(b):
+        now first = first + 1
+        continue
+      if b < 128: break
+      w = wideSpaceAt(data, first)
+      if w == 0: break
+      now first = first + w
+  let last = to
+  if ends != 1:
+    while last > first:
+      b = byteAt(data, last - 1)
+      if asciiSpace(b):
+        now last = last - 1
+        continue
+      if b < 128: break
+      // A White_Space code point past ASCII is two bytes, C2 85 or C2 A0,
+      // or three, starting E1, E2 or E3 (`wideSpaceAt`): one ending at
+      // `last` starts two or three bytes back.
+      if last - 2 >= first and wideSpaceAt(data, last - 2) == 2:
+        now last = last - 2
+      elif last - 3 >= first and wideSpaceAt(data, last - 3) == 3:
+        now last = last - 3
+      else:
+        break
+  if last < first: now last = first
+  partOf(out, s, first, last - first)

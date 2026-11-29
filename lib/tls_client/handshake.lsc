@@ -1,0 +1,840 @@
+// The client's handshake as a state machine with no I/O (docs/l8-tls.md,
+// "The API", items 5 and 6, and part 4): `startHandshake` gives the
+// ClientHello's record to send, and `feed` takes the bytes the server
+// sends, as they come, and leaves in `output` the records to send back.
+// `connect` (stream.lsc) runs it on a Stream; the tests feed it RFC 8448's
+// records directly.
+//
+// The server's flight must come in this order (RFC 8446, section 2):
+// ServerHello, EncryptedExtensions, an optional CertificateRequest,
+// Certificate, CertificateVerify and Finished. Any other message, or one
+// out of its place, is unexpected_message (10). Then the client sends a
+// change_cipher_spec record when its session ID is not empty
+// (compatibility mode, RFC 8446 appendix D.4), an empty Certificate after
+// a CertificateRequest (it has none to give), and its Finished.
+//
+// The bounds, so that any input ends in a value or a TlsError:
+//
+// 1. a Certificate message of at most 262,144 bytes, as Go's crypto/tls
+//    bounds it, and any other of at most 65,536; a longer length is
+//    illegal_parameter (47) as soon as its header comes;
+// 2. each message type at most once, so the flight is at most 589,848
+//    bytes of messages, headers included (the ServerHello,
+//    EncryptedExtensions, CertificateRequest, CertificateVerify and
+//    Finished at 65,536 and the Certificate at 262,144, each with its
+//    4-byte header), and a handshake record carries at least one byte of
+//    them;
+// 3. at most 32 change_cipher_spec records in the whole handshake, as
+//    BoringSSL bounds the records that carry nothing (the count does not
+//    start again), and none inside a message split across records;
+// 4. at most 1,114,112 bytes of records from the server in the whole
+//    handshake, headers included: the flight's 589,848 bytes of messages
+//    at most, and 524,264 bytes more for record headers, padding and
+//    change_cipher_spec records. A record must carry a byte of a message,
+//    but its padding may take the rest of its 16,640 bytes, so without
+//    this bound a server could make the client open about 16,000 times
+//    the bytes of the flight, 9.7 GB for the largest (the protocol
+//    audit's issue 3). A record that would pass it is unexpected_message
+//    (10) before it is opened.
+
+// lsc/tls, parts 1 and 2: X25519 and the key schedule; and its error,
+// its alerts and its host check, which this package shares. P-256's ECDH
+// is the builtin `crypto.p256Ecdh`.
+import tls
+import tls.{TlsError, alertInternalError, normalizeHost}
+
+fn phaseServerHello() -> int in 0..8:
+  1
+
+fn phaseEncryptedExtensions() -> int in 0..8:
+  2
+
+fn phaseCertificate() -> int in 0..8:
+  3
+
+fn phaseCertificateAfterRequest() -> int in 0..8:
+  4
+
+fn phaseCertificateVerify() -> int in 0..8:
+  5
+
+fn phaseFinished() -> int in 0..8:
+  6
+
+fn phaseDone() -> int in 0..8:
+  7
+
+fn phaseFailed() -> int in 0..8:
+  8
+
+// The most bytes of a Certificate message's body (Go's
+// maxHandshakeCertificateMsg; part 5 bounds the chain the same way).
+fn maxCertificateMessage() -> int:
+  262144
+
+// The most bytes of the body of any other handshake message (Go's
+// maxHandshake).
+fn maxHandshakeMessage() -> int:
+  65536
+
+// The most records that carry nothing: change_cipher_spec records in
+// the whole handshake, and after it the records and messages in a row
+// that carry no application data (session.lsc, item 4; BoringSSL's
+// kMaxEmptyRecords).
+fn maxIdleRecords() -> int in 0..64:
+  32
+
+// The most bytes of records the handshake takes from the server, headers
+// included (bound 4 above).
+fn maxHandshakeBytes() -> int in 0..1114112:
+  1114112
+
+// Counts the `size` bytes of the next record from the server (bound 4):
+// past `maxHandshakeBytes`, unexpected_message, before the record is
+// opened.
+fn spendReceived(mut hs: Handshake, size: int) -> null | TlsError:
+  total = hs.received.add(size, saturate)
+  if total > maxHandshakeBytes():
+    return TlsError(
+      alert: alertUnexpectedMessage()
+      message: (
+        "the server sent more than "
+        + maxHandshakeBytes().text()
+        + " bytes of records in the handshake"
+      )
+    )
+  now hs.received = total.max(0).min(1114112)
+  null
+
+// An alert from the server. The client answers none: the handshake or the
+// connection ends there (RFC 8446, section 6).
+error struct ServerAlert:
+  alert: int in 0..255
+  message: str
+
+// The client's side of one handshake.
+struct Handshake:
+  mut offer: Offer
+  // The host, as `normalizeHost` gave it: the server_name, and the name
+  // the certificate must hold.
+  host: str
+  config: Config
+  // The extension types of the ClientHello sent.
+  offered: Set<int>
+  mut phase: int in 0..8
+  // The hash of the handshake messages so far (RFC 8446, section 4.4.1).
+  mut transcript: hash.Sha256
+  // Bytes from the server that are not a whole record yet, and, once the
+  // handshake is done, the records after the server's Finished, which
+  // the connection reads next.
+  mut input: Bytes
+  // Handshake bytes that are not a whole message yet.
+  mut pending: Bytes
+  mut read: Protection
+  mut write: Protection
+  mut suite: int in 0..65535
+  // client_handshake_traffic_secret, server_handshake_traffic_secret and
+  // the Master Secret (RFC 8446, section 7.1).
+  mut client_secret: Bytes
+  mut server_secret: Bytes
+  mut master: Bytes
+  // The server certificate's SubjectPublicKeyInfo, which signs the
+  // CertificateVerify.
+  mut server_key: Bytes
+  // The protocol the server chose by ALPN.
+  mut alpn: str | null
+  // The server sent a CertificateRequest: the client answers with an
+  // empty Certificate.
+  mut answer_request: bool
+  // The change_cipher_spec records dropped so far.
+  mut idle: int in 0..64
+  // The bytes of the records taken so far, headers included (bound 4).
+  mut received: int in 0..1114112
+  // Records for the server, which the caller takes and sends.
+  mut output: Bytes
+  // The application traffic keys, once the phase is done.
+  mut app_read: Protection
+  mut app_write: Protection
+
+// A handshake that has sent its ClientHello: `output` holds its record.
+// The host must be a DNS name, not an IP address (`normalizeHost`), and
+// each ALPN name 1 to 255 bytes: these errors are the caller's, and
+// internal_error (80) names them, with nothing sent.
+fn startHandshake(offer: Offer, host: str, config: Config) -> Handshake | TlsError:
+  name = normalizeHost(host)!
+  alpn = alpnList(config.alpn)!
+  public_key = tls.x25519Base(offer.private_key)
+  if public_key is tls.X25519Error:
+    return TlsError(alert: alertInternalError(), message: public_key.message)
+  let p256_public_key = Bytes()
+  if offersP256(offer):
+    point = crypto.p256PublicKey(offer.p256_private_key)
+    if point is crypto.CryptoError:
+      return TlsError(alert: alertInternalError(), message: point.message)
+    now p256_public_key = point
+  hello = offer.hello ?: clientHello(offer, public_key, p256_public_key, name, alpn)
+  if hello.length() > maxFragment():
+    return TlsError(alert: alertInternalError(), message: "the ClientHello is over 16,384 bytes")
+  offered = offeredExtensions(hello)!
+  none = plaintext(offer.record_limit)
+  Handshake(
+    offer: offer
+    host: name
+    config: config
+    offered: offered
+    phase: phaseServerHello()
+    transcript: hash.sha256(hello)
+    input: Bytes.withCapacity(0)
+    pending: Bytes.withCapacity(0)
+    read: none
+    write: none
+    suite: 0
+    client_secret: Bytes.withCapacity(0)
+    server_secret: Bytes.withCapacity(0)
+    master: Bytes.withCapacity(0)
+    server_key: Bytes.withCapacity(0)
+    alpn: null
+    answer_request: false
+    idle: 0
+    received: 0
+    // The first ClientHello's record may say 0x0301 (RFC 8446, section
+    // 5.1), as RFC 8448's does.
+    output: plainRecord(contentHandshake(), 769, hello)
+    app_read: none
+    app_write: none
+  )
+
+// Whether the handshake is done: the connection's keys are `app_read`
+// and `app_write`, and `input` holds what came after the server's
+// Finished.
+fn handshakeDone(hs: Handshake) -> bool:
+  hs.phase == phaseDone()
+
+// The records in `hs.output`, which it leaves empty.
+fn takeOutput(mut hs: Handshake) -> Bytes:
+  out = hs.output
+  now hs.output = Bytes.withCapacity(0)
+  out
+
+// Takes `data`, the next bytes from the server, and runs the handshake
+// as far as they go. On a failure it leaves the alert's record in
+// `output`, unless the failure is the server's own alert; a later call
+// sends nothing more and gives internal_error (80), "the handshake has
+// already failed". A done handshake keeps `data` in `input`, for the
+// connection.
+fn feed(mut hs: Handshake, data: Bytes) -> null | TlsError:
+  if hs.phase == phaseFailed():
+    return TlsError(alert: alertInternalError(), message: "the handshake has already failed")
+  // The field is cleared first, so that the local is the buffer's only
+  // holder and the append does not copy it (docs/l1-json.md, item 7), and
+  // the bytes left after the last whole record move to the front only
+  // when a record was taken: so a server that sends a record a byte at a
+  // time costs time linear in its length, as session.lsc's `received`
+  // does (the protocol audit's issue 2).
+  let mut input = hs.input
+  now hs.input = Bytes.withCapacity(0)
+  now input.append(data)
+  if hs.phase == phaseDone():
+    now hs.input = input
+    return null
+  let at = 0
+  while hs.phase != phaseDone():
+    found = recordAt(input, at, hs.read.suite != 0)
+    if found is TlsError: return failed(mut hs, found)
+    if found is null: break
+    size = found.fragment.length().add(5, saturate)
+    now at = at.add(size, saturate).min(16777216)
+    spent = spendReceived(mut hs, size)
+    if spent is TlsError: return failed(mut hs, spent)
+    taken = takeRecord(mut hs, found)
+    if taken is ServerAlert:
+      now hs.phase = phaseFailed()
+      wipeHandshake(mut hs)
+      return TlsError(alert: taken.alert, message: taken.message)
+    if taken is TlsError: return failed(mut hs, taken)
+  if at == 0:
+    now hs.input = input
+  else:
+    now hs.input = input.slice(at, input.length()) ?: Bytes.withCapacity(0)
+  null
+
+// Zeroes what the handshake no longer needs once it is over, done or
+// failed (record.lsc, `wipeBytes`): the handshake traffic secrets and
+// keys, the Master Secret and the X25519 and P-256 private keys. The
+// application keys stay: the connection takes them.
+fn wipeHandshake(mut hs: Handshake):
+  wipeProtection(hs.read)
+  wipeProtection(hs.write)
+  wipeBytes(hs.client_secret)
+  wipeBytes(hs.server_secret)
+  wipeBytes(hs.master)
+  wipeBytes(hs.offer.private_key)
+  wipeBytes(hs.offer.p256_private_key)
+
+// Zeroes all that `hs` holds of secrets (`wipeHandshake`), the
+// application keys too, which `wipeHandshake` leaves for the connection:
+// for a connect that gives the `Stream`'s `IoError` (stream.lsc,
+// `connectWith`), whether the handshake is still going, as when the
+// server closes or a read times out, or done, when the client's Finished
+// cannot be sent, so no connection takes the keys.
+fn wipeAbandoned(mut hs: Handshake):
+  wipeHandshake(mut hs)
+  wipeProtection(hs.app_read)
+  wipeProtection(hs.app_write)
+
+// Zeroes the application traffic secrets of `app` (record.lsc,
+// `wipeBytes`), for a `takeFinished` that fails before `hs` holds them.
+fn wipeAppSecrets(app: tls.AppSecrets):
+  wipeBytes(app.client)
+  wipeBytes(app.server)
+
+// Ends the handshake with `e`: its alert goes in `output`, under the
+// client's current keys, which are zeroed after it.
+fn failed(mut hs: Handshake, e: TlsError) -> TlsError:
+  now hs.phase = phaseFailed()
+  mut body = Bytes.withCapacity(2)
+  now body.push(uint8(2))
+  now body.push(e.alert.to(uint8, wrap))
+  let record = Bytes.withCapacity(0)
+  if hs.write.suite == 0:
+    now record = plainRecord(contentAlert(), versionTls12(), body)
+  else:
+    sealed = sealRecord(hs.write, contentAlert(), body)
+    if sealed is Bytes:
+      now record = sealed
+      now hs.write = counted(hs.write)
+  mut out = hs.output
+  now out.append(record)
+  now hs.output = out
+  wipeHandshake(mut hs)
+  e
+
+// Takes one record from the server.
+fn takeRecord(mut hs: Handshake, r: Record) -> null | TlsError | ServerAlert:
+  if r.kind == contentChangeCipherSpec():
+    // RFC 8446, section 5: one byte 0x01, which the client drops, from
+    // the ClientHello to the server's Finished.
+    if r.fragment.length() != 1 or r.fragment.get(0) != uint8(1):
+      return TlsError(
+        alert: alertUnexpectedMessage()
+        message: "the server sent a change_cipher_spec record that is not the one byte 1"
+      )
+    // No record of another type may come between the pieces of a
+    // handshake message (RFC 8446, section 5.1), as Go's crypto/tls
+    // holds for this one too.
+    if hs.pending.length() > 0:
+      return TlsError(
+        alert: alertUnexpectedMessage()
+        message: "the server sent a change_cipher_spec record inside a handshake message split across records"
+      )
+    idle = hs.idle
+    if idle >= maxIdleRecords():
+      return TlsError(
+        alert: alertUnexpectedMessage()
+        message: (
+          "the server sent more than "
+          + maxIdleRecords().text()
+          + " change_cipher_spec records in the handshake"
+        )
+      )
+    now hs.idle = idle + 1
+    return null
+  let kind = r.kind
+  let content = r.fragment
+  if hs.read.suite == 0:
+    (
+      if kind == contentApplicationData():
+        return TlsError(
+          alert: alertUnexpectedMessage()
+          message: "the server sent application data before its ServerHello"
+        )
+    )
+  else:
+    opened = openRecord(hs.read, r)!
+    now hs.read = counted(hs.read)
+    now kind = opened.kind
+    now content = opened.content
+  if hs.pending.length() > 0 and kind != contentHandshake():
+    return TlsError(
+      alert: alertUnexpectedMessage()
+      message: (
+        "the server sent a record of content type "
+        + kind.text()
+        + " inside a handshake message split across records"
+      )
+    )
+  if kind == contentAlert(): return handshakeAlert(content, hs.phase)
+  if kind != contentHandshake():
+    return TlsError(
+      alert: alertUnexpectedMessage()
+      message: "the server sent application data before its Finished"
+    )
+  if content.length() == 0:
+    return TlsError(
+      alert: alertUnexpectedMessage()
+      message: "the server sent an empty handshake record"
+    )
+  // The field is cleared first, so that the local is the buffer's only
+  // holder and the append does not copy it (docs/l1-json.md, item 7).
+  mut pending = hs.pending
+  now hs.pending = Bytes.withCapacity(0)
+  now pending.append(content)
+  now hs.pending = pending
+  while hs.phase != phaseDone():
+    message = nextMessage(mut hs)!
+    if message is null: return null
+    // The ServerHello and the Finished come before a change of keys, so
+    // each must end its record (RFC 8446, section 5.1). The check comes
+    // before either is taken, so that no key changes and no Finished
+    // goes out.
+    changes = message.kind == handshakeServerHello() or message.kind == handshakeFinished()
+    if changes and hs.pending.length() > 0:
+      return TlsError(
+        alert: alertUnexpectedMessage()
+        message: (
+          "the server's "
+          + messageName(message.kind)
+          + " does not end its record, and the keys change after it"
+        )
+      )
+    takeMessage(mut hs, message)!
+  null
+
+// A whole handshake message: its type, its body, and all its bytes.
+struct Message:
+  kind: int in 0..255
+  body: Bytes
+  whole: Bytes
+
+// The next whole message of `hs.pending`, which it takes out, or null
+// when the pending bytes hold none yet. A length over its type's bound
+// is illegal_parameter (47) from the header alone.
+fn nextMessage(mut hs: Handshake) -> Message | null | TlsError:
+  pending = hs.pending
+  if pending.length() < 4: return null
+  kind = int(pending.get(0) ?: uint8(0))
+  length = int(pending.get(1) ?: uint8(0)) * 65536 + int(pending.u16Be(2) ?: uint16(0))
+  bound = if kind == handshakeCertificate(): maxCertificateMessage() else: maxHandshakeMessage()
+  if length > bound:
+    return TlsError(
+      alert: alertIllegalParameter()
+      message: (
+        "the server's "
+        + messageName(kind)
+        + " is "
+        + length.text()
+        + " bytes, over the limit of "
+        + bound.text()
+      )
+    )
+  end = 4 + length
+  if pending.length() < end: return null
+  whole = pending.slice(0, end) ?: return null
+  body = pending.slice(4, end) ?: return null
+  now hs.pending = pending.slice(end, pending.length()) ?: Bytes.withCapacity(0)
+  Message(kind: kind, body: body, whole: whole)
+
+// The name of a handshake message type, for errors.
+fn messageName(kind: int) -> str:
+  if kind:
+    | == 1: "ClientHello"
+    | == 2: "ServerHello"
+    | == 4: "NewSessionTicket"
+    | == 5: "EndOfEarlyData"
+    | == 8: "EncryptedExtensions"
+    | == 11: "Certificate"
+    | == 13: "CertificateRequest"
+    | == 15: "CertificateVerify"
+    | == 20: "Finished"
+    | == 24: "KeyUpdate"
+    | else: "handshake message of type " + kind.text()
+
+// `messageName` after its article: "a Certificate", "an
+// EncryptedExtensions".
+fn aMessage(kind: int) -> str:
+  name = messageName(kind)
+  if kind == 8 or kind == 5: return "an " + name
+  "a " + name
+
+// What comes in each phase, for errors.
+fn expectedIn(phase: int) -> str:
+  if phase:
+    | == 1: "its ServerHello"
+    | == 2: "its EncryptedExtensions"
+    | == 3: "its Certificate or CertificateRequest"
+    | == 4: "its Certificate"
+    | == 5: "its CertificateVerify"
+    | == 6: "its Finished"
+    | else: "nothing"
+
+// An alert in the handshake: the server's, which ends it. Before the
+// ServerHello, handshake_failure, protocol_version and
+// insufficient_security mean that the server shares no TLS version,
+// cipher suite or group with this client, which offers TLS 1.3 only,
+// 0x1301 and 0x1303, and X25519 and secp256r1 (docs/l8-tls.md, "Scope",
+// item 4).
+fn handshakeAlert(content: Bytes, phase: int) -> TlsError | ServerAlert:
+  if content.length() == 0: return emptyAlertRecord()
+  if content.length() != 2:
+    return TlsError(
+      alert: alertDecodeError()
+      message: "the server sent an alert record of " + bytesText(content.length()) + ", not 2"
+    )
+  alert = int(content.get(1) ?: uint8(0))
+  let message = "the server sent the alert " + alertName(alert) + " during the handshake"
+  if phase == phaseServerHello():
+    now message = "the server sent the alert " + alertName(alert) + " in answer to the ClientHello"
+    // A server that shares nothing with the ClientHello answers with
+    // handshake_failure, protocol_version or insufficient_security (71);
+    // some send close_notify instead, as AWS's sqs, sts and sns endpoints
+    // and my.1password.com, which have no X25519, did before the client
+    // offered secp256r1 (the survey, docs/l8-tls.md, "Tests").
+    if (
+      alert == alertHandshakeFailure()
+      or alert == alertProtocolVersion()
+      or alert == 71
+      or alert == alertCloseNotify()
+    ):
+      now message = (
+        message
+        + ": it shares no TLS version, cipher suite or group with lsc/tls, which offers TLS 1.3 only, TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256, X25519 and secp256r1"
+      )
+  ServerAlert(alert: alert, message: message)
+
+// An alert record with no alert in it: unexpected_message, as for an
+// empty handshake record (RFC 8446, section 5.1) and as Go's crypto/tls
+// answers it, both in the handshake and after it (session.lsc).
+fn emptyAlertRecord() -> TlsError:
+  TlsError(alert: alertUnexpectedMessage(), message: "the server sent an empty alert record")
+
+// Takes one whole message, in the order the phases allow.
+fn takeMessage(mut hs: Handshake, m: Message) -> null | TlsError:
+  phase = hs.phase
+  allowed = (
+    (phase == phaseServerHello() and m.kind == handshakeServerHello())
+    or (phase == phaseEncryptedExtensions() and m.kind == handshakeEncryptedExtensions())
+    or (
+      phase == phaseCertificate()
+      and (m.kind == handshakeCertificate() or m.kind == handshakeCertificateRequest())
+    )
+    or (phase == phaseCertificateAfterRequest() and m.kind == handshakeCertificate())
+    or (phase == phaseCertificateVerify() and m.kind == handshakeCertificateVerify())
+    or (phase == phaseFinished() and m.kind == handshakeFinished())
+  )
+  if not allowed:
+    return TlsError(
+      alert: alertUnexpectedMessage()
+      message: "the server sent " + aMessage(m.kind) + " where " + expectedIn(phase) + " comes"
+    )
+  if m.kind == handshakeServerHello(): return takeServerHello(mut hs, m)
+  if m.kind == handshakeEncryptedExtensions():
+    now hs.alpn = readEncryptedExtensions(m.body, hs.offered, hs.config.alpn)!
+    now hs.phase = phaseCertificate()
+  elif m.kind == handshakeCertificateRequest():
+    readCertificateRequest(m.body)!
+    now hs.answer_request = true
+    now hs.phase = phaseCertificateAfterRequest()
+  elif m.kind == handshakeCertificate():
+    chain = readCertificate(m.body, hs.offered)!
+    roots = hs.config.roots
+    now hs.server_key = serverPublicKey(chain, hs.host, roots, hs.offer.now_ms)!
+    now hs.phase = phaseCertificateVerify()
+  elif m.kind == handshakeCertificateVerify():
+    checkCertificateVerify(m.body, hs.server_key, hs.transcript.finish())!
+    now hs.phase = phaseFinished()
+  else:
+    return takeFinished(mut hs, m)
+  mut transcript = hs.transcript
+  now transcript.update(m.whole)
+  now hs.transcript = transcript
+  null
+
+// The ServerHello: its checks (hello.lsc), the X25519 or secp256r1
+// shared secret and the
+// handshake keys (RFC 8446, section 7.1).
+fn takeServerHello(mut hs: Handshake, m: Message) -> null | TlsError:
+  hello = readServerHello(m.body, hs.offer, hs.offered)!
+  mut transcript = hs.transcript
+  now transcript.update(m.whole)
+  now hs.transcript = transcript
+  let shared = Bytes()
+  let refused = ""
+  if hello.group == groupSecp256r1():
+    // The point is checked in full (65 bytes, 04, x and y below p, on the
+    // curve) before d * Q, which runs in constant time in d; the engine
+    // also refuses a d * Q at infinity (`crypto.p256Ecdh`; RFC 8446,
+    // section 4.2.8.2).
+    p256 = crypto.p256Ecdh(hs.offer.p256_private_key, hello.share)
+    if p256 is crypto.CryptoError:
+      now refused = "the server's secp256r1 key share gives no shared secret: " + p256.message
+    else:
+      now shared = p256
+  else:
+    x = tls.x25519(hs.offer.private_key, hello.share)
+    // A key share of small order gives the all-zero secret, which the
+    // client refuses (RFC 8446, section 7.4.2; docs/l8-tls.md, "The
+    // `crypto` namespace", deviation 1).
+    if x is tls.X25519Error:
+      now refused = "the server's X25519 key share gives no shared secret: " + x.message
+    else:
+      now shared = x
+  // The private keys have done their work: no HelloRetryRequest follows
+  // (record.lsc, `wipeBytes`).
+  wipeBytes(hs.offer.private_key)
+  wipeBytes(hs.offer.p256_private_key)
+  if refused.length() > 0: return TlsError(alert: alertIllegalParameter(), message: refused)
+  secrets = tls.handshakeSecrets(shared, transcript.finish())
+  // The (EC)DHE shared secret has salted the handshake secret, its one use.
+  wipeBytes(shared)
+  if secrets is tls.KeyScheduleError:
+    return TlsError(alert: alertInternalError(), message: secrets.message)
+  limit = hs.offer.record_limit
+  now hs.suite = hello.suite
+  now hs.client_secret = secrets.client
+  now hs.server_secret = secrets.server
+  now hs.master = secrets.master
+  now hs.read = protection(hello.suite, secrets.server, limit)!
+  now hs.write = protection(hello.suite, secrets.client, limit)!
+  now hs.phase = phaseEncryptedExtensions()
+  null
+
+// The server's Finished (RFC 8446, section 4.4.4): its verify_data,
+// compared in time that depends only on the lengths, then the
+// application keys and the client's last flight.
+fn takeFinished(mut hs: Handshake, m: Message) -> null | TlsError:
+  if m.body.length() != 32:
+    return TlsError(
+      alert: alertDecodeError()
+      message: "the server's Finished is " + bytesText(m.body.length()) + ", not 32"
+    )
+  expected = tls.finishedData(hs.server_secret, hs.transcript.finish())
+  if expected is tls.KeyScheduleError:
+    return TlsError(alert: alertInternalError(), message: expected.message)
+  if not expected.equalSecret(m.body):
+    return TlsError(alert: alertDecryptError(), message: "the server's Finished does not verify")
+  mut transcript = hs.transcript
+  now transcript.update(m.whole)
+  finished_hash = transcript.finish()
+  app = tls.appSecrets(hs.master, finished_hash)
+  if app is tls.KeyScheduleError: return TlsError(alert: alertInternalError(), message: app.message)
+  // The exporter master secret: lsc/tls exports nothing, so it goes at
+  // once. The two traffic secrets go on each error return below, before
+  // `hs` holds them (`wipeAppSecrets`).
+  wipeBytes(app.exporter)
+  mut flight = Bytes.withCapacity(48)
+  if hs.answer_request:
+    // An empty Certificate, with the request's empty context (RFC 8446,
+    // section 4.4.2.4).
+    mut empty = Bytes.withCapacity(4)
+    now empty.push(uint8(0))
+    pushU24(mut empty, 0)
+    certificate = handshakeMessage(handshakeCertificate(), empty)
+    now transcript.update(certificate)
+    now flight.append(certificate)
+  verify_data = tls.finishedData(hs.client_secret, transcript.finish())
+  if verify_data is tls.KeyScheduleError:
+    wipeAppSecrets(app)
+    return TlsError(alert: alertInternalError(), message: verify_data.message)
+  now flight.append(handshakeMessage(handshakeFinished(), verify_data))
+  now hs.transcript = transcript
+  mut out = hs.output
+  if hs.offer.session_id.length() > 0:
+    now out.append(
+      plainRecord(
+        contentChangeCipherSpec()
+        versionTls12(),
+        Bytes.fromHex("01") ?: Bytes.withCapacity(0)
+      )
+    )
+  sealed = sealRecord(hs.write, contentHandshake(), flight)
+  if sealed is TlsError:
+    wipeAppSecrets(app)
+    return sealed
+  now out.append(sealed)
+  now hs.output = out
+  now hs.write = counted(hs.write)
+  limit = hs.offer.record_limit
+  app_read = protection(hs.suite, app.server, limit)
+  if app_read is TlsError:
+    wipeAppSecrets(app)
+    return app_read
+  app_write = protection(hs.suite, app.client, limit)
+  if app_write is TlsError:
+    wipeAppSecrets(app)
+    wipeProtection(app_read)
+    return app_write
+  now hs.app_read = app_read
+  now hs.app_write = app_write
+  now hs.phase = phaseDone()
+  wipeHandshake(mut hs)
+  null
+
+// The EncryptedExtensions (RFC 8446, section 4.3.1): the protocol the
+// server chose by ALPN, or null. Its extensions must each answer the
+// ClientHello and be ones it may carry. server_name must be empty;
+// supported_groups is the server's list, which the client reads and
+// leaves; ALPN must name one protocol of `alpn` (RFC 7301, section 3.1);
+// record_size_limit only answers RFC 8448's ClientHello, and is read and
+// left too.
+fn readEncryptedExtensions(
+  body: Bytes
+  offered: Set<int>
+  alpn: List<str>
+) -> str | null | TlsError:
+  mut c = cursor(body, "the EncryptedExtensions")
+  block = (now c.vector16())!
+  c.finish()!
+  exts = extensionsOf(block, "the EncryptedExtensions")!
+  checkExtensions(exts, offered, [0, 1, 10, 14, 15, 16, 19, 20, 28, 42], "the EncryptedExtensions")!
+  let chosen: str | null = null
+  for e in exts:
+    if e.kind == extServerName() and e.data.length() != 0:
+      return TlsError(
+        alert: alertDecodeError()
+        message: "the EncryptedExtensions' server_name is not empty"
+      )
+    if e.kind == extSupportedGroups():
+      mut g = cursor(e.data, "the EncryptedExtensions' supported_groups")
+      groups = (now g.vector16())!
+      g.finish()!
+      if groups.length() < 2 or groups.length() % 2 != 0:
+        return TlsError(
+          alert: alertDecodeError()
+          message: "the EncryptedExtensions' supported_groups is malformed"
+        )
+    if e.kind == extAlpn(): now chosen = readAlpn(e.data, alpn)!
+  chosen
+
+// The protocol of an ALPN answer: a list of exactly one name, which the
+// client offered (RFC 7301, section 3.1); illegal_parameter otherwise.
+fn readAlpn(data: Bytes, alpn: List<str>) -> str | TlsError:
+  mut c = cursor(data, "the EncryptedExtensions' ALPN")
+  list = (now c.vector16())!
+  c.finish()!
+  mut l = cursor(list, "the EncryptedExtensions' ALPN list")
+  name = (now l.vector8())!
+  if l.left() > 0:
+    return TlsError(
+      alert: alertIllegalParameter()
+      message: "the server chose more than one ALPN protocol"
+    )
+  for p in alpn:
+    if p.bytes() == name: return p
+  TlsError(
+    alert: alertIllegalParameter()
+    message: (
+      "the server chose the ALPN protocol \""
+      + escapedName(name)
+      + "\", which the ClientHello did not offer"
+    )
+  )
+
+// A name the server sent, as text that is safe in an error message and in
+// a log: each byte from 0x20 to 0x7e as it is, but `"` and `\`, and any
+// other byte as `\x` and two hex digits. So a line break or a terminal
+// escape in the name never reaches the message raw.
+fn escapedName(name: Bytes) -> str:
+  mut out = Bytes.withCapacity(name.length())
+  for x in name:
+    if x >= 32 and x <= 126 and x != 34 and x != 92:
+      now out.push(x)
+    else:
+      mut one = Bytes.withCapacity(1)
+      now one.push(x)
+      now out.append(("\\x" + one.hex()).bytes())
+  out.textLossy()
+
+// A CertificateRequest in the handshake (RFC 8446, section 4.3.2): its
+// context is empty, and it carries signature_algorithms. The client
+// ignores its other extensions, as the RFC asks, and answers it with an
+// empty Certificate: it has no certificate to give.
+fn readCertificateRequest(body: Bytes) -> null | TlsError:
+  mut c = cursor(body, "the CertificateRequest")
+  context = (now c.vector8())!
+  block = (now c.vector16())!
+  c.finish()!
+  if context.length() != 0:
+    return TlsError(
+      alert: alertIllegalParameter()
+      message: "the CertificateRequest's context is not empty"
+    )
+  exts = extensionsOf(block, "the CertificateRequest")!
+  if findExtension(exts, extSignatureAlgorithms()) is null:
+    return TlsError(
+      alert: alertMissingExtension()
+      message: "the CertificateRequest has no signature_algorithms"
+    )
+  null
+
+// The certificates of a Certificate message (RFC 8446, section 4.4.2),
+// leaf first: its context is empty, and it holds at least one
+// certificate, each with no extension the ClientHello did not ask for.
+fn readCertificate(body: Bytes, offered: Set<int>) -> List<Bytes> | TlsError:
+  mut c = cursor(body, "the Certificate")
+  context = (now c.vector8())!
+  list = (now c.vector24())!
+  c.finish()!
+  if context.length() != 0:
+    return TlsError(
+      alert: alertIllegalParameter()
+      message: "the server's Certificate has a request context"
+    )
+  mut entries = cursor(list, "the Certificate's list")
+  mut chain: List<Bytes> = []
+  // Each entry takes at least 6 bytes, so the loop ends.
+  while entries.left() > 0:
+    der = (now entries.vector24())!
+    if der.length() == 0:
+      return TlsError(
+        alert: alertDecodeError()
+        message: "the server's Certificate holds an empty certificate"
+      )
+    exts = extensionsOf((now entries.vector16())!, "a certificate entry")!
+    checkExtensions(exts, offered, [5, 18], "a certificate entry")!
+    now chain.push(der)
+  if chain.length() == 0:
+    // RFC 8446, section 4.4.2.4.
+    return TlsError(alert: alertDecodeError(), message: "the server sent no certificate")
+  chain
+
+// The content a server's CertificateVerify signs (RFC 8446, section
+// 4.4.3): 64 spaces, the context string, a zero byte, and the transcript
+// hash through the Certificate.
+fn certificateVerifyContent(transcript_hash: Bytes) -> Bytes:
+  mut content = Bytes.withCapacity(130)
+  while content.length() < 64:
+    now content.push(uint8(32))
+  now content.append("TLS 1.3, server CertificateVerify".bytes())
+  now content.push(uint8(0))
+  now content.append(transcript_hash)
+  content
+
+// The server's CertificateVerify: a scheme the ClientHello offered
+// (illegal_parameter otherwise), and a signature that the certificate's
+// key verifies through part 6b's `verify`. Any failure of `verify` is
+// decrypt_error (51), as RFC 8446 section 4.4.3 asks.
+fn checkCertificateVerify(
+  body: Bytes
+  server_key: Bytes
+  transcript_hash: Bytes
+) -> null | TlsError:
+  mut c = cursor(body, "the CertificateVerify")
+  scheme = (now c.u16())!
+  signature = (now c.vector16())!
+  c.finish()!
+  if not verifySchemes().contains(scheme):
+    return TlsError(
+      alert: alertIllegalParameter()
+      message: (
+        "the server signed with scheme 0x"
+        + scheme.to(uint16, wrap).text(radix: 16, width: 4, fill: "0")
+        + ", which the ClientHello did not offer"
+      )
+    )
+  checked = verify(server_key, scheme, certificateVerifyContent(transcript_hash), signature)
+  if checked is TlsError:
+    return TlsError(
+      alert: alertDecryptError()
+      message: "the server's CertificateVerify does not verify: " + checked.message
+    )
+  null

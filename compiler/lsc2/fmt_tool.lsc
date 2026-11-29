@@ -1,0 +1,635 @@
+// `lsc2 fmt [--write | --check] <source>...`: what `lsc fmt`
+// prints, on the same streams and with the same exit status. The
+// formatter is fmt.lsc's. A source is a .lsc file or a directory
+// of them, its test files and every subfolder's too
+// (`fmtFolderFiles`), and each file is formatted on its own. One
+// file prints its formatted text; `--check` names each file that
+// is not formatted, on standard error, with its first difference
+// and the command that fixes it (`notFormattedReport`), and exit
+// status 1, and so does a run of several paths or a folder with
+// neither flag, which then names the `--write` command for them
+// all; `--write` rewrites each file once its formatted text has
+// its syntax tree (fmt_write.lsc).
+
+// `cannot read <path>: ...`, as Rust's `std::io::Error` shows the reason,
+// with `unreadable`'s help line for a missing path.
+fn cannotRead[fs.read](path: str, failure: IoError) -> str:
+  if ioKindWord(failure) == "invalidData":
+    return f'cannot read ${path}: stream did not contain valid UTF-8'
+  message <= unreadable(path, failure)
+  message
+
+// The error of a formatter that `d` stopped in file
+// `path`: each later error on a line of its own.
+fn renderedIn(path: str, d: Diagnostic) -> str:
+  let out = f'${path}:${d.line}:${d.col}: error: ${d.message}'
+  for also in d.also:
+    now out = out + "\n" + renderedIn(path, also)
+  out
+
+// The flags `lsc` refuses for `fmt` before `--` (`refusedFlagOf`), or null.
+fn refusedFlag(words: List<str>) -> str | null:
+  refusedFlagOf("fmt", words)
+
+// The flags `lsc` refuses for `command`
+// before `--`, or null: `fmt`, `fix`
+// and `migrate` take none of them.
+fn refusedFlagOf(command: str, words: List<str>) -> str | null:
+  let lib = false
+  let opt = false
+  let timings = false
+  let stamp = false
+  for word in words:
+    if word == "--": break
+    if word == "--lib": now lib = true
+    if word == "--opt-level" or word.startsWith("--opt-level="): now opt = true
+    if word == "--timings": now timings = true
+    if word == "--stamp": now stamp = true
+  if lib:
+    return f'`--lib` works only with `check`: `lsc check --lib <source>` checks a library, whose `main` is optional; `lsc build --target node <source>` builds one, not `lsc ${command}`'
+  if opt: return f'`--opt-level` works only with `build` and `run`, not `${command}`'
+  if timings: return f'`--timings` works only with `build` and `run`, not `${command}`'
+  if sandboxed := osSandboxElsewhere(command, words): return sandboxed
+  if stamp: return stampsRefused(command)
+  null
+
+// Whether `text` is what Rust's `u64` parse takes: a `+` or none, then
+// decimal digits, no more than 2^64 - 1.
+fn isU64(text: str) -> bool:
+  digits = (docWithout(text, "+") ?: text).bytes()
+  if digits.length() == 0: return false
+  let start = -1
+  let at = 0
+  for b in digits:
+    if b < 48 or b > 57: return false
+    if start < 0 and b != 48: now start = at
+    now at = at.add(1, saturate)
+  if start < 0: return true
+  size = digits.length().sub(start, saturate)
+  if size != 20: return size < 20
+  // As long as 2^64 - 1: no greater, digit by digit.
+  most = "18446744073709551615".bytes()
+  let k = 0
+  while k < 20:
+    have = digits.get(start.add(k, saturate)) ?: 0
+    limit = most.get(k) ?: 0
+    if have != limit: return have < limit
+    now k = k.add(1, saturate)
+  true
+
+// `words` without the tests' `--test-gpu-max-length <n>`
+// before `--`, which lsc takes for every command and `fmt`
+// ignores, or the error of a value that is not a number.
+fn withoutGpuMaxLength(words: List<str>) -> List<str> | str:
+  let at = 0
+  for word in words:
+    if word == "--": return words
+    if word == "--test-gpu-max-length":
+      if not isU64(words.get(at.add(1, saturate)) ?: ""):
+        return "`--test-gpu-max-length` takes a number"
+      before = words.slice(0, at) ?: []
+      after = words.slice(at.add(2, saturate), words.length()) ?: []
+      return before.concat(after)
+    now at = at.add(1, saturate)
+  words
+
+// `takeNodeTarget` of the words before `--`: it stops
+// there; the words from `--` on stay as they are.
+fn takeTargetBeforeEnd(command: str, words: List<str>) -> TargetTaken | str:
+  let end = words.length()
+  let at = 0
+  for word in words:
+    if word == "--" and end == words.length(): now end = at
+    now at = at.add(1, saturate)
+  taken = takeNodeTarget(command, words.slice(0, end) ?: [])
+  if taken is str: return taken
+  TargetTaken(
+    rest: taken.rest.concat(words.slice(end, words.length()) ?: [])
+    node: taken.node
+    dom: taken.dom
+  )
+
+// The files it reads, and their lines, go to `sink` for the timings log
+// (timings_log.lsc).
+fn fmtTool[args, fs.read, fs.write, log, task](
+  given: List<str>
+  sink: Channel<Measure> | null = null
+) -> int in 0..255:
+  // Each `--flag=value` split in two, after `--` too (driver.lsc).
+  taken <= takeDeps(splitFlagValues("fmt", given))
+  if taken is CompileError: return await failed(taken.message, false)
+  target = takeTargetBeforeEnd("fmt", taken.rest)
+  if target is str: return await failed(target, false)
+  if refused := refusedFlag(target.rest): return await failed(refused, false)
+  words = withoutGpuMaxLength(target.rest)
+  if words is str: return await failed(words, false)
+  let mode = ""
+  let paths = words
+  first = words.get(0) ?: ""
+  if first == "--write" or first == "--check":
+    now mode = first
+    now paths = words.slice(1, words.length()) ?: []
+  let flagged = false
+  for path in paths:
+    if path.startsWith("-"): now flagged = true
+  if paths.length() == 0 or flagged: return await failed(lscUsage(), false)
+  // lsc formats each file on its own and reads
+  // no dependency.
+  if taken.deps.length() > 0:
+    return await failed(
+      "`lsc fmt` formats each file on its own and reads no dependency: remove `--dep`"
+      false
+    )
+  sources <= eachFile(paths)
+  if sources is Diagnostic: return await failed(sources.message, false)
+  if sources is CompileError: return await failed(sources.message, false)
+  files = sources.files
+  roots = sources.roots
+  rels = sources.rels
+  // With neither flag, one file path prints; several paths (a file named
+  // twice too), or any folder (one that holds a single file too), are
+  // checked, as `--check` checks them, and where one is not
+  // formatted the last line names the `--write` command for the same
+  // paths. Printing them all would run their texts together; agents ran
+  // it to see whether the files parse, or meant `--write`, and it was
+  // refused (43 times by 31 agents on one host in 48 hours). A file found through a folder has
+  // that folder as its root (`eachFile`).
+  let several = false
+  if mode == "" and (paths.length() != 1 or (roots.get(0) ?: "") != ""):
+    now mode = "--check"
+    now several = true
+  if mode == "":
+    path = files.get(0) ?: ""
+    read <= fmtReadIn(path, roots.get(0) ?: "", rels.get(0) ?: "")
+    if read is IoError:
+      message <= cannotRead(path, read)
+      return await failed(message, false)
+    if sink is Channel<Measure>:
+      await measureCount(sink, "files", 1)
+      await measureCount(sink, "lines", sourceLines(read))
+    formatted = format(read)
+    if formatted is Diagnostic: return await failed(renderedIn(path, formatted), false)
+    _ <= log.outBytes(formatted.bytes())
+    return 0
+  // `--check` and `--write` take each file on its own: one that cannot be
+  // read, formatted or written is an error line, and the next is still
+  // taken. Each file's text, or the error of its read.
+  mut texts: List<str> = []
+  mut read_failures: List<str> = []
+  // The files read and their lines (`sourceLines`, as the loader counts
+  // them), sent once for the timings log, so no count is lost to a full
+  // channel.
+  let files_read = 0
+  let lines_read = 0
+  let at = 0
+  for file in files:
+    root = roots.get(at) ?: ""
+    rel = rels.get(at) ?: ""
+    now at = at.add(1, saturate)
+    read <= fmtReadIn(file, root, rel)
+    if read is IoError:
+      message <= cannotRead(file, read)
+      now texts.push("")
+      now read_failures.push(message)
+      continue
+    if sink is Channel<Measure>:
+      now files_read = files_read.add(1, saturate)
+      now lines_read = lines_read.add(sourceLines(read), saturate)
+    now texts.push(read)
+    now read_failures.push("")
+  await measureCount(sink, "files", files_read)
+  await measureCount(sink, "lines", lines_read)
+  // `format` (fmt.lsc) is pure and each file is formatted on its own, so
+  // the files are formatted at once, in up to 16 tasks, in their order. On
+  // the last 93 PRs of a large repo that changed .lsc files, one core took 306
+  // ms at the median and 2.5 s at most, and 16 cores 201 ms and 1.4 s
+  // (a PR host, Nov 15 2026).
+  results = texts.parallelMap(text => format(text))
+  // Each file's formatted text, or its error.
+  mut outputs: List<str> = []
+  mut failures: List<str> = []
+  let k = 0
+  for file in files:
+    text = texts.get(k) ?: ""
+    read_failure = read_failures.get(k) ?: ""
+    result = results.get(k)
+    now k = k.add(1, saturate)
+    if read_failure != "":
+      now outputs.push("")
+      now failures.push(read_failure)
+      continue
+    if result is Diagnostic:
+      now outputs.push(text)
+      now failures.push(renderedIn(file, result))
+      continue
+    if result is str:
+      now outputs.push(result)
+      now failures.push("")
+      continue
+    // No result for the file: never counted as formatted.
+    now outputs.push(text)
+    now failures.push(f'${file}: lsc fmt has no result for this file')
+  if mode == "--write":
+    special <= specialMode(files, texts, outputs)
+    if special is str: return await standsAsideAt(shownPath(special), aside(setuidAside()))
+  let any = false
+  let unformatted = false
+  let i = 0
+  for file in files:
+    text = texts.get(i) ?: ""
+    output = outputs.get(i) ?: text
+    failure = failures.get(i) ?: ""
+    root = roots.get(i) ?: ""
+    rel = rels.get(i) ?: ""
+    now i = i.add(1, saturate)
+    if failure != "":
+      _ <= log.err(errorLine(failure))
+      now any = true
+      continue
+    if mode == "--check":
+      if output != text:
+        _ <= log.err(notFormattedReport(file, text, output))
+        now any = true
+        now unformatted = true
+      continue
+    written <= fmtWriteIn(file, root, rel, text, output)
+    if refused := written:
+      _ <= log.err(errorLine(refused))
+      now any = true
+  if several and unformatted:
+    quoted = [for p in paths: shellWord(p)]
+    _ <= log.err(f'to format them in place: lsc fmt --write ${quoted.join(" ")}')
+  if any: 1 else: 0
+
+'''
+What `lsc fmt --check` says of `file`, whose text is `text` and which
+`lsc fmt` writes as `formatted`. First `<file>: not formatted`, the one
+line tools match (our CI's format gate, tests/fmt_repo.rs), then a line indented under it, which those tools
+read as no file's own: what first differs (`firstDifference`) and the
+command that rewrites the file. Readers who got the bare line could not see what to
+run or what differed.
+'''
+fn notFormattedReport(file: str, text: str, formatted: str) -> str:
+  fix = "lsc fmt --write " + shellWord(operandWord(file))
+  f'${file}: not formatted\n  ${firstDifference(text, formatted)}; to format it in place: ${fix}'
+
+'''
+`file` as a command's operand: `./` before a path that starts with `-`,
+which `lsc fmt` would otherwise take for a flag (`shownPath` drops the
+`./` a caller wrote).
+'''
+fn operandWord(file: str) -> str:
+  if file.startsWith("-"): return "./" + file
+  file
+
+'''
+What first differs between `text` and `formatted`, said for a reader:
+"line 3 is `print( 1 )` where lsc fmt writes `print(1)`". For nonempty
+formatted output, when the texts match after removing their trailing LF
+and CR characters, missing or multiple final line endings produce 'the
+file must end in exactly one newline'; a single final LF changing to
+CRLF is shown as a line difference. Where
+`formatted` is empty it says "the file holds only white space, which lsc
+fmt writes as an empty file"; or it names a line `lsc fmt` adds after
+the last or removes. Lines count from 1.
+'''
+fn firstDifference(text: str, formatted: str) -> str:
+  if formatted == "":
+    return "the file holds only white space, which lsc fmt writes as an empty file"
+  body = withoutLineEnds(text)
+  if body == withoutLineEnds(formatted) and not endsInOneLine(text, body):
+    return "the file must end in exactly one newline"
+  have = text.split("\n")
+  want = formatted.split("\n")
+  let i = 0
+  while i < have.length() and i < want.length():
+    if (have.get(i) ?: "") != (want.get(i) ?: ""): break
+    now i = i.add(1, saturate)
+  n = i.add(1, saturate)
+  if i >= have.length(): return f'lsc fmt adds a line ${n}, ${shownLine(want.get(i) ?: "")}'
+  if i >= want.length():
+    return f'line ${n} is ${shownLine(have.get(i) ?: "")}, which lsc fmt removes'
+  (written, wanted) = shownPair(have.get(i) ?: "", want.get(i) ?: "")
+  f'line ${n} is ${written} where lsc fmt writes ${wanted}'
+
+'''
+`s` without the LF and CR characters it ends with: its trailing LF and
+CRLF line endings. The lexer refuses a CR anywhere but before an LF, so
+no content goes with them. One scan back over the bytes, then one slice:
+cutting a byte at a time copied the rest each time, so a megabyte of
+blank lines took hours.
+'''
+fn withoutLineEnds(s: str) -> str:
+  bytes = s.bytes()
+  let ends = 0
+  let at = bytes.length()
+  while at > 0:
+    b = byteAt(bytes, at.sub(1, saturate))
+    if b != 10 and b != 13: break
+    now ends = ends.add(1, saturate)
+    now at = at.sub(1, saturate)
+  if ends == 0: return s
+  s.slice(0, s.length().sub(ends, saturate)) ?: ""
+
+'''
+Whether `text`, which is `body` and then its line endings, ends in
+exactly one, an LF or a CRLF. A CRLF file whose last line ends in a bare
+LF does, and differs from what lsc fmt writes in that line's ending.
+'''
+fn endsInOneLine(text: str, body: str) -> bool:
+  ending = text.slice(body.length(), text.length()) ?: ""
+  ending == "\n" or ending == "\r\n"
+
+'''
+`a` and `b` as `shownLine` shows them, each cut to the same window of
+characters around the first one where they differ, so a long line still
+shows its difference.
+'''
+fn shownPair(a: str, b: str) -> (str, str):
+  x = a.chars()
+  y = b.chars()
+  let p = 0
+  while p < x.length() and p < y.length():
+    if (x.get(p) ?: "") != (y.get(p) ?: ""): break
+    now p = p.add(1, saturate)
+  start = if p > 40: p.sub(30, saturate) else: 0
+  (shownCut(x, start), shownCut(y, start))
+
+'''
+One line from its start as `shownCut` shows it: in backticks, cut after
+70 characters, or `blank` for an empty one.
+'''
+fn shownLine(line: str) -> str:
+  shownCut(line.chars(), 0)
+
+'''
+The characters `chars` from index `start`, at most 70, in backticks, with
+`…` where it cut, and a backslash, a tab and a carriage return as their
+escapes (the backslash first, so a written tab and the two characters
+lsc fmt writes for it, a backslash and a `t`, show apart);
+`blank` for an empty line.
+'''
+fn shownCut(chars: List<str>, start: int) -> str:
+  if chars.length() == 0: return "blank"
+  end = start.add(70, saturate).min(chars.length())
+  text = (chars.slice(start, end) ?: []).join("")
+  body = text.replace("\\", "\\\\").replace("\t", "\\t").replace("\r", "\\r")
+  head = if start > 0: "…" else: ""
+  tail = if chars.length() > end: "…" else: ""
+  "`" + head + body + tail + "`"
+
+// The files `lsc fmt` takes, and for each the folder argument it came
+// from and its path below that folder, or "" and "" for a file named
+// itself (`eachFile`).
+struct FmtSources:
+  files: List<str>
+  roots: List<str>
+  rels: List<str>
+
+// The files `paths` name, in order, as lsc's `fmt` takes them: a
+// directory stands for its `.lsc` files, its test files too, and
+// every subfolder's (`fmtFolderFiles`); a named deps.lsc is a
+// folder's list of dependencies, no source; and a file named
+// again, by any path, is taken once. Each file found through a
+// folder keeps that folder as its root, which its read and its
+// write are held under (`fmtReadIn`, `fmtWriteIn`).
+fn eachFile[fs.read](paths: List<str>) -> FmtSources | Diagnostic | CompileError:
+  mut files: List<str> = []
+  mut roots: List<str> = []
+  mut rels: List<str> = []
+  mut lists: List<str> = []
+  mut seen: List<str> = []
+  for path in paths:
+    let found: List<str> = [path]
+    let root = ""
+    directory <= linkedDirectory(path)
+    if directory:
+      now root = path
+      listed <= fmtFolderFiles(path)
+      if listed is Diagnostic: return listed
+      if listed is CompileError: return listed
+      if listed.length() == 0: return CompileError(message: f'`${path}` has no .lsc files')
+      now found = listed
+    else:
+      is_file <= linkedFile(path)
+      if is_file and (path == "deps.lsc" or path.endsWith("/deps.lsc")):
+        reserved <= reservedDepsFile(path)
+        if reserved is CompileError: return reserved
+        now lists.push(path)
+        continue
+    // Device and inode once links are followed, as `metadata` reads them:
+    // a file lsc cannot read so is a refusal that names it.
+    for file in found:
+      real <= fs.realPath(file)
+      if real is IoError:
+        message <= cannotRead(file, real)
+        return CompileError(message: message)
+      info <= fs.info(real)
+      if info is IoError:
+        message <= cannotRead(file, info)
+        return CompileError(message: message)
+      identity = f'${info.device}:${info.inode}'
+      if seen.contains(identity): continue
+      now seen.push(identity)
+      now files.push(shownPath(file))
+      now roots.push(root)
+      // The walk names each file `under(root, rel)` (`fmtFolderFiles`).
+      base = under(root, "")
+      now rels.push(if root == "": "" else: file.slice(base.length(), file.length()) ?: "")
+  if files.length() == 0:
+    if first := lists.get(0):
+      return CompileError(
+        message: f'`${shownPath(first)}` is a folder\'s list of dependencies, not a source: name the sources, and lsc reads the list from their folder'
+      )
+  FmtSources(files: files, roots: roots, rels: rels)
+
+// Below a folder argument, lsc fmt reaches every folder, file and write
+// through directory handles (docs/file-handle.md, "Directory handles"):
+// the folder named is opened once per walk, read or write, and each
+// folder below it, and the file, are opened from the held one by a single
+// name with O_NOFOLLOW. Nothing below the folder named is resolved by
+// path again, so a subfolder swapped for a link at any moment is refused,
+// never followed. The folder named itself is followed as
+// lsc fmt always has, through its real path.
+
+// The `.lsc` files `lsc fmt` takes for folder `dir`: the folder's own, its
+// test files too (modules.lsc, `moduleFilesWith`), then each subfolder's,
+// by name, all the way down (`fmtWalk`). That way `lsc fmt --check tools/x`
+// checks tools/x/core/*.lsc as tests/fmt_repo.rs does.
+fn fmtFolderFiles[fs.read](dir: str) -> List<str> | Diagnostic | CompileError:
+  own <= moduleFilesWith(dir, [], true, true)
+  if own is Diagnostic: return own
+  if own is CompileError: return own
+  real <= fs.realPath(dir)
+  if real is IoError:
+    message <= cannotRead(dir, real)
+    return CompileError(message: message)
+  held <= fs.openDir(real, write: false)
+  if held is IoError:
+    message <= cannotRead(dir, held)
+    return CompileError(message: message)
+  mut found = own
+  below <= fmtWalk(held, dir, under(dir, ""), true)
+  now held.close()
+  if below is CompileError: return below
+  for f in below:
+    now found.push(f)
+  found
+
+// The `.lsc` files below the folder `d` holds, shown under `shown` (which
+// ends in `/`): with `own`, only its subfolders' (`moduleFilesWith` took
+// its own files), else its own files too, then each subfolder's, by name.
+// A hidden folder, `target` and `node_modules` hold no source, a link is
+// never followed, and a `.lsc` name that is a link is refused, as
+// `moduleFilesWith` refuses one.
+fn fmtWalk[fs.read](d: DirHandle, dir: str, shown: str, own: bool) -> List<str> | CompileError:
+  names <= d.list()
+  if names is IoError:
+    message <= cannotRead(dir, names)
+    return CompileError(message: message)
+  mut files: List<str> = []
+  mut folders: List<str> = []
+  for name in names:
+    info <= d.infoAt(name)
+    if info is IoError:
+      message <= cannotRead(shown + name, info)
+      return CompileError(message: message)
+    if info.kind == "dir":
+      if not (name.startsWith(".") or name == "target" or name == "node_modules"):
+        now folders.push(name)
+      continue
+    if own: continue
+    if not name.endsWith(".lsc") or name == ".lsc" or name == "package.lsc" or name == "deps.lsc":
+      continue
+    if info.kind == "link":
+      return CompileError(
+        message: f'`${shown}${name}` is a link: lsc fmt takes no link below the folder named; name the file it links to'
+      )
+    if info.kind == "file": now files.push(shown + name)
+  for name in folders:
+    sub <= d.openDir(name)
+    if sub is IoError:
+      message <= cannotRead(shown + name, sub)
+      return CompileError(message: message)
+    below <= fmtWalk(sub, shown + name, shown + name + "/", false)
+    now sub.close()
+    if below is CompileError: return below
+    for f in below:
+      now files.push(f)
+  files
+
+// The folder that holds `rel`'s last name, below the folder argument
+// `root`, opened one name at a time from `root`'s real path, each with
+// O_NOFOLLOW, and that last name; or the failure. With `write`, the
+// handles write.
+fn fmtParent[fs.read, fs.write](root: str, rel: str, write: bool) -> (DirHandle, str) | IoError:
+  parts = rel.split("/")
+  if parts.length() == 0 or rel == "": return InvalidError(message: "no file below the folder")
+  real <= fs.realPath(root)
+  if real is IoError: return real
+  let opened: DirHandle | IoError = InvalidError(message: "not opened")
+  if write:
+    now opened <= (fs.openDir(real, write: true))
+  else:
+    now opened <= (fs.openDir(real, write: false))
+  let d = opened!
+  let i = 0
+  last = parts.length().sub(1, saturate)
+  while i < last:
+    part = parts.get(i) ?: ""
+    next <= d.openDir(part)
+    now d.close()
+    if next is IoError: return next
+    now d = next
+    now i = i.add(1, saturate)
+  (d, parts.get(last) ?: "")
+
+// `file`'s text. A file found through a folder argument `root`, at `rel`
+// below it, is read through the held folders (`fmtParent`).
+fn fmtReadIn[fs.read, fs.write](file: str, root: str, rel: str) -> str | IoError:
+  if root == "":
+    read <= fs.readTextStrict(file)
+    return read
+  held <= fmtReadHeld(root, rel)
+  held
+
+fn fmtReadHeld[fs.read, fs.write](root: str, rel: str) -> str | IoError:
+  (d, name) = (fmtParent(root, rel, false).await)!
+  opened <= d.open(name, write: false)
+  now d.close()
+  let f = opened!
+  size <= f.size()
+  if size is IoError:
+    now f.close()
+    return size
+  bytes <= f.readAt(0, size)
+  now f.close()
+  if bytes is IoError: return bytes
+  text = bytes.text()
+  if text is Utf8Error: return InvalidDataError(message: "stream did not contain valid UTF-8")
+  text
+
+// `writeChecked` (fmt_write.lsc) of `file`. A file found through a folder
+// argument `root`, at `rel` below it, is written through the held folder
+// (`fmtParent`): the formatted text goes to a new file in that folder,
+// made with O_EXCL and the old file's mode, synced, then renamed over the
+// old name there, and the folder synced, as `fs.writeAtomic` does by path.
+fn fmtWriteIn[fs.read, fs.write](
+  file: str
+  root: str
+  rel: str
+  source: str
+  formatted: str
+) -> str | null:
+  if root == "":
+    written <= writeChecked(file, source, formatted)
+    return written
+  verdict = writeVerdict(file, source, formatted)
+  if verdict is str: return verdict
+  if not verdict: return null
+  failed <= fmtWriteHeld(root, rel, formatted)
+  if failed is IoError: return cannotWrite(file, failed)
+  null
+
+fn fmtWriteHeld[fs.read, fs.write](root: str, rel: str, formatted: str) -> null | IoError:
+  (d, name) = (fmtParent(root, rel, true).await)!
+  info <= d.infoAt(name)
+  if info is IoError:
+    now d.close()
+    return info
+  if info.kind != "file":
+    now d.close()
+    return InvalidError(message: f'`${name}` is now a ${info.kind}, not a file')
+  temp = f'.${name}.lsc-fmt'
+  made <= d.open(temp, write: true, create: true, exclusive: true, mode: info.mode.bitAnd(511))
+  if made is IoError:
+    now d.close()
+    return made
+  let f = made
+  // Each step's error stops the write and leaves the old file, as
+  // `fs.writeAtomic` does (runtime/io.lsc): the write, the file's sync,
+  // its waited close, the rename, then the folder's sync.
+  let failed: IoError | null = null
+  wrote <= f.writeAt(0, formatted.bytes())
+  if wrote is IoError: now failed = wrote
+  if failed == null:
+    // F_FULLFSYNC on macOS, as `fs.writeAtomic` asks before its rename,
+    // so the new name never points at unflushed bytes.
+    synced <= f.sync(full: true)
+    if synced is IoError: now failed = synced
+  closed <= now f.close()
+  if failed == null:
+    if closed is IoError: now failed = closed
+  if lost := failed:
+    _ <= d.remove(temp)
+    now d.close()
+    return lost
+  renamed <= d.rename(temp, name)
+  if renamed is IoError:
+    _ <= d.remove(temp)
+    now d.close()
+    return renamed
+  dir_synced <= d.sync()
+  now d.close()
+  if dir_synced is IoError: return dir_synced
+  null

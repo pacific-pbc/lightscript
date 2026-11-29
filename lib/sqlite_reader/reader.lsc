@@ -1,0 +1,370 @@
+// reader: a read-only reader service for lsc/sqlite, one per process. A
+// host that holds `fs`, `random`, `task` and `clock` starts `serve` once,
+// with the process's lock registry and the paths it allows; any task that
+// holds the request channel reads through `read`, with no file system
+// capability of its own. Each database file gets one worker task and one
+// read-only connection, joined to the file's real -shm as
+// `sqlite3 -readonly` joins it, so it reads a WAL database another process
+// writes. Each read is its own read transaction and sees every commit
+// before it.
+//
+// One registry, because POSIX locks belong to the process: two
+// connections to one file must share it, or neither excludes the other
+// and one's unlock drops locks the other relies on (lib/sqlite/docs/
+// file-layer.md, "The lock registry"). One worker per file, so a slow
+// read of one file never waits behind another's.
+import sqlite/api
+import sqlite/os
+import sqlite/value.{Value}
+import sqlite_disk as disk
+import sqlite_registry as registry
+
+// One read: `sql` (one statement) with `params` (params[0] is ?1) on the
+// database at `path`, answered by `deadline_ms` (clock.monoMs()), which
+// `read` sets from its timeout when it sends.
+pub struct Request:
+  path: str
+  sql: str
+  params: List<Value> = []
+  deadline_ms: int
+  reply: Channel<Answer>
+
+pub struct Answer:
+  out: api.Rows | ReadError
+
+// The OS refused access to the file or its -wal or -shm (EACCES or EPERM:
+// macOS TCC without Full Disk Access, a permission, a guard). A caller
+// never retries a refused read through another route.
+pub error struct Refused:
+  detail: str
+
+// The path is not one the host allowed (serve's `allowed`): nothing was
+// opened.
+pub error struct NotAllowed:
+  path: str
+
+// The deadline came first: before the read's turn, or while it ran
+// (SQLITE_INTERRUPT from its progress handler).
+pub error struct TimedOut:
+  ms: int
+
+// The service has ended, or never answered.
+pub error struct Closed:
+  detail: str
+
+// The file's worker already holds maxWaiting() reads: this one is not
+// queued.
+pub error struct Full:
+  path: str
+
+pub type ReadError = Refused | NotAllowed | TimedOut | Closed | Full | api.SqlError
+
+// What serve gives as it ends: reads answered, connections opened
+// (reopens included), reopens because the file at the path changed or a
+// read failed, and the refused and timed-out reads, for the host's log.
+pub struct Counts:
+  mut reads: int
+  mut opens: int
+  mut reopened: int
+  mut refused: int
+  mut timed_out: int
+
+fn noCounts() -> Counts:
+  Counts(reads: 0, opens: 0, reopened: 0, refused: 0, timed_out: 0)
+
+fn plus(a: Counts, b: Counts) -> Counts:
+  Counts(
+    reads: a.reads.add(b.reads, saturate)
+    opens: a.opens.add(b.opens, saturate)
+    reopened: a.reopened.add(b.reopened, saturate)
+    refused: a.refused.add(b.refused, saturate)
+    timed_out: a.timed_out.add(b.timed_out, saturate)
+  )
+
+// The longest any one read may run from when serve receives it: 60 s,
+// as `read`'s timeout. serve caps every request's deadline at it, so a
+// Request built by hand can't hold its file's worker longer, which would
+// stall every later read of that file. A read that reaches it is
+// TimedOut.
+fn maxReadMs() -> int in 60000..60000:
+  60000
+
+// The most reads one file's worker holds waiting. It bounds the memory a
+// caller that sends faster than its file answers can tie up. A read past
+// it is answered Full at once, not queued; the caller retries later.
+fn maxWaiting() -> int in 64..64:
+  64
+
+// The longest busy wait of one read: 5 s, and never past its deadline.
+// It bounds how long a read waits on a writer's lock, as sqlite3's
+// `.timeout 5000` does for the callers this replaces. A read that reaches
+// it is api.Busy.
+fn maxBusyMs() -> int in 5000..5000:
+  5000
+
+// Sends one read to the service and waits for its answer. `timeout_ms`,
+// at most 60 s, runs from now: it bounds how long one read can hold its
+// file's worker, so a stuck read can't hold that file's later reads for
+// minutes; a read that reaches it is TimedOut. A service that has ended
+// answers nothing: that is Closed, never an empty result.
+pub fn read[clock](
+  requests: Channel<Request>
+  path: str
+  sql: str
+  params: List<Value>
+  timeout_ms: int in 1..60000
+) -> api.Rows | ReadError:
+  reply = Channel<Answer>(capacity: 1)
+  deadline = clock.monoMs().add(timeout_ms, saturate)
+  sent <= requests.send(
+    Request(path: path, sql: sql, params: params, deadline_ms: deadline, reply: reply)
+  )
+  if sent is ChannelClosed: return Closed(detail: "the sqlite reader has stopped")
+  if got <:= reply.receive(): return got.out
+  Closed(detail: "the sqlite reader stopped before it answered")
+
+// Whether an engine error is one the caller may answer through its own
+// older route (the sqlite3 CLI, until its end date): a file format the
+// engine doesn't read (SQLITE_NOTADB), or the engine's own refusal of a
+// feature. The engine gives those as SQLITE_ERROR, or at schema load as
+// SQLITE_CORRUPT wrapped in "malformed database schema", worded "is/are not
+// supported yet", "not supported yet: <span>", "... are not supported",
+// "unsupported ..." or "no such function: ". This reads the engine's text,
+// in this one place; reader_test provokes refusals through the engine, so a
+// reworded message fails it. Never a refusal, a deadline, a busy wait, a
+// missing file or other damage.
+pub fn unsupported(e: api.SqlError) -> bool:
+  if e is api.NotADatabase: return true
+  if not (e is api.Error or e is api.Corrupt): return false
+  m = api.errorMessage(e)
+  m.contains("not supported") or m.contains("unsupported ") or m.contains("no such function: ")
+
+// Whether `path` is one `allowed` names: an absolute path with no ".."
+// segment, equal to an entry, or under an entry that ends in "/". The
+// path is matched as given; a link under an allowed directory is followed
+// at the open, as sqlite3 follows it.
+pub fn allows(allowed: List<str>, path: str) -> bool:
+  if not path.startsWith("/"): return false
+  for part in path.split("/"):
+    if part == "..": return false
+  for a in allowed:
+    if a == path: return true
+    if a.endsWith("/") and path.startsWith(a): return true
+  false
+
+// The service: answers requests until `requests` is closed and empty,
+// then closes every connection, waits for every worker, and gives the
+// counts. Each allowed path's first request starts its worker.
+pub fn serve[fs, random, task, clock](
+  reg: registry.Registry
+  allowed: List<str>
+  requests: Channel<Request>
+) -> Counts:
+  mut lanes = Map<str, Channel<Request>>()
+  mut workers: List<Task<Counts>> = []
+  let refused_paths = 0
+  while r <:= requests.receive():
+    if not allows(allowed, r.path):
+      _ <= r.reply.trySend(Answer(out: NotAllowed(path: r.path)))
+      continue
+    cap = clock.monoMs().add(maxReadMs(), saturate)
+    capped = if r.deadline_ms > cap: Request(...r, deadline_ms: cap) else: r
+    let lane = lanes.get(r.path)
+    if lane is null:
+      made = Channel<Request>(capacity: maxWaiting())
+      now workers.push(task worker(reg, r.path, made))
+      now lanes[r.path] = made
+      now lane = made
+    if lane is Channel<Request>:
+      // trySend, so a full lane never stops the dispatcher, and the other
+      // files' reads go on.
+      sent <= lane.trySend(capped)
+      if sent != true: _ <= r.reply.trySend(Answer(out: Full(path: r.path)))
+  for key in lanes.keys():
+    held = lanes.get(key)
+    if held is Channel<Request>:
+      let c = held
+      now c.close()
+  let total = noCounts()
+  for w in workers:
+    got <= w
+    now total = plus(total, got)
+  total
+
+// One file's connection as a worker holds it: the connection, the inode
+// of the file it was opened on, and its busy sleeper's request channel.
+struct Held:
+  db: api.Database
+  inode: int
+  sleep_req: Channel<int>
+
+// One file's worker: its reads one at a time, on one connection, kept
+// between reads while the file at `path` is the one it was opened on.
+fn worker[fs, random, task, clock](
+  reg: registry.Registry
+  path: str
+  lane: Channel<Request>
+) -> Counts:
+  let mut counts = noCounts()
+  let held: Held | null = null
+  // The busy sleepers of connections closed since the last open, and the
+  // one held now: the closed ones are waited for before the next open,
+  // and on a reply when none is held (a task can't be kept in Held).
+  let mut sleepers: List<Task<int>> = []
+  while r <:= lane.receive():
+    now counts.reads = counts.reads.add(1, saturate)
+    let out: api.Rows | ReadError = Closed(detail: "unanswered")
+    left = r.deadline_ms.sub(clock.monoMs(), saturate)
+    if left <= 0:
+      // Its deadline passed while it waited for its turn: not run.
+      now out = TimedOut(ms: 0)
+    else:
+      info <= fs.info(path, follow: true)
+      if info is IoError:
+        now held = closeHeld(held)
+        now out = ioFailure(info, path)
+      else:
+        h = held
+        if h is Held and h.inode != info.inode:
+          // The file at the path is not the one the connection has open:
+          // replaced (a rename over it), so open it again.
+          now held = closeHeld(held)
+          now counts.reopened = counts.reopened.add(1, saturate)
+        if held == null:
+          // Every listed sleeper's connection is closed: its task has
+          // ended or is ending, so wait for them before starting another.
+          for t in sleepers:
+            _ <= t
+          now sleepers = []
+          sreq = Channel<int>(capacity: 1)
+          sreply = Channel<int>(capacity: 1)
+          now sleepers.push(task registry.sleepLoop(sreq, sreply))
+          opened <= openReader(reg, path, left, sreq, sreply)
+          now counts.opens = counts.opens.add(1, saturate)
+          if opened is api.SqlError:
+            let q = sreq
+            now q.close()
+            now out <= openFailure(opened, path)
+          else:
+            now held = Held(db: opened, inode: info.inode, sleep_req: sreq)
+        hh = held
+        if hh is Held:
+          mut db = hh.db
+          now held = null
+          ran <= readOn(mut db, r)
+          now out = ran
+          kept = Held(db: db, inode: hh.inode, sleep_req: hh.sleep_req)
+          if ran is api.Rows:
+            now held = kept
+          else:
+            // Any failed read closes the connection; the next read opens
+            // it again.
+            now held = closeHeld(kept)
+            now counts.reopened = counts.reopened.add(1, saturate)
+    if out is Refused: now counts.refused = counts.refused.add(1, saturate)
+    if out is TimedOut: now counts.timed_out = counts.timed_out.add(1, saturate)
+    _ <= r.reply.trySend(Answer(out: out))
+    if held == null:
+      // No connection open now (a failed open or read): wait for its
+      // sleeper too, rather than at the next open.
+      for t in sleepers:
+        _ <= t
+      now sleepers = []
+  now held = closeHeld(held)
+  for t in sleepers:
+    _ <= t
+  counts
+
+// Closes a held connection and its sleeper's channel; always null.
+fn closeHeld(h: Held | null) -> Held | null:
+  if h is Held:
+    mut db = h.db
+    now db.close()
+    let q = h.sleep_req
+    now q.close()
+  null
+
+// A read-only connection to `path`, joined to its real -shm, on the
+// registry's table, its open's busy retry within `left_ms` and
+// maxBusyMs.
+fn openReader[fs, random](
+  reg: registry.Registry
+  path: str
+  left_ms: int
+  sreq: Channel<int>
+  sreply: Channel<int>
+) -> api.Database | api.SqlError:
+  mut o = disk.options()
+  now o.read_only = true
+  now o.create = false
+  now o.locks = registry.table(reg) as os.LockTable
+  now o.shared_index = true
+  now o.sleeper = os.ChannelSleeper(req: sreq, reply: sreply) as os.Sleeper
+  now o.open_busy_ms = left_ms.min(maxBusyMs()).max(0)
+  opened <= disk.openDatabase(path, o)
+  opened
+
+// One read on `db`: its busy wait and its progress handler, each within
+// the time left, then the statement.
+fn readOn[task, clock](mut db: api.Database, r: Request) -> api.Rows | ReadError:
+  left = r.deadline_ms.sub(clock.monoMs(), saturate).max(1)
+  busy = now db.exec("PRAGMA busy_timeout=" + left.min(maxBusyMs()).text())
+  if busy is api.SqlError: return busy
+  preq = Channel<int>(capacity: 1)
+  preply = Channel<int>(capacity: 1)
+  deadline = task registry.deadlineLoop(preq, preply, r.deadline_ms)
+  now db.setProgress(1000, os.ChannelProgress(req: preq, reply: preply) as os.Progress)
+  ran = now db.query(r.sql, r.params)
+  now db.setProgress(0, null)
+  let p = preq
+  now p.close()
+  _ <= deadline
+  if ran is api.Interrupt: return TimedOut(ms: left)
+  ran
+
+// What an fs.info failure on the path means for the read.
+fn ioFailure(e: IoError, path: str) -> ReadError:
+  if denied(e): return Refused(detail: path + ": " + e.message)
+  api.errorOf(14, "unable to open database file: " + path + ": " + e.message)
+
+// An open's failure. lsc/sqlite_disk gives an OS refusal as plain
+// SQLITE_CANTOPEN or SQLITE_READONLY and drops its reason, so on those
+// the files are opened here as the open needs them, the database to read
+// and an existing -wal and -shm to write: a refusal of any is Refused.
+fn openFailure[fs](e: api.SqlError, path: str) -> ReadError:
+  code = api.errorCode(e).bitAnd(255)
+  if code != 14 and code != 8: return e
+  why <= probe(path, false)
+  if why is str: return Refused(detail: why)
+  for side in [path + "-wal", path + "-shm"]:
+    there <= fs.info(side)
+    if there is IoError:
+      if denied(there): return Refused(detail: side + ": " + there.message)
+      continue
+    w <= probe(side, true)
+    if w is str: return Refused(detail: w)
+  e
+
+// Opens `path` (for write if `write`) and closes it: the refusal's text,
+// or null when it opened or failed for another reason.
+fn probe[fs](path: str, write: bool) -> str | null:
+  if write:
+    hw <= fs.open(path, write: true, create: false, noFollow: false)
+    return refusalOf(hw, path).await
+  hr <= fs.open(path, write: false, create: false, noFollow: false)
+  await refusalOf(hr, path)
+
+fn refusalOf(h: FileHandle | IoError, path: str) -> str | null:
+  if h is IoError:
+    if denied(h): return path + ": " + h.message
+    return null
+  let f = h
+  _ <= now f.close()
+  null
+
+// Whether an I/O error means access was refused: the OS refused it
+// (PermissionError: EACCES, or EPERM, which macOS TCC gives without Full
+// Disk Access), or a narrowing of `fs` did (SandboxError), which is a
+// guard's refusal too. The member, never the message.
+pub fn denied(e: IoError) -> bool:
+  e is PermissionError or e is SandboxError

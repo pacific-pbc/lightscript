@@ -1,0 +1,647 @@
+import lsc/flags
+import lsc/testing
+import lsc/json
+
+fn fixtureReceipt(stdout: str, exit_status: int = 0) -> OfflineReceipt:
+  OfflineReceipt(
+    trial_id: "fixture"
+    request_sha256: "fixture"
+    exit_status: exit_status
+    stdout: stdout
+  )
+
+fn fixtureManifest() -> FrozenManifest:
+  t = Problem(name: "fixture", prompt: "Print hello.", cases: [])
+  FrozenManifest(
+    schema: "token-eval-offline-v1"
+    model: "fixture-model"
+    docs: "none"
+    compiler_pin: "compiler-fixture"
+    corpus_pin: "corpus-fixture"
+    system_prompt: "system\n"
+    system_sha256: offlineHash("system\n")
+    generation_settings_json: "{}"
+    planned_trials: 2
+    trials: frozenTrials([t], 2, "fixture-model", "system\n", "{}")
+  )
+
+fn fixtureWrite[fs](path: str, value: str) -> null | IoError:
+  await fs.writeText(path, value)!
+
+fn fixtureEncode(value: FrozenManifest) -> str:
+  encoded = json.encode<FrozenManifest>(value)
+  encoded
+
+fn fixtureReceiptEncode(value: OfflineReceipt) -> str:
+  encoded = json.encode<OfflineReceipt>(value)
+  encoded
+
+describe "offline export and receipts":
+  it "freezes exact prompts and deterministic trial ids":
+    m = fixtureManifest()
+    testing.expectEqual(manifestError(m), "")!
+    testing.expectEqual(fixtureEncode(m), fixtureEncode(fixtureManifest()))!
+    t = m.trials.get(0) ?: return testing.expect(false, "no trial")!
+    testing.expectEqual(t.user_prompt, firstMessage(t.problem))!
+    testing.expectEqual(t.request_json, offlineRequest(m.system_prompt, t.user_prompt, "{}"))!
+    testing.expectEqual(t.request_sha256, offlineRequestHash(m.model, t.request_json))!
+    testing.expect(
+      t.request_sha256 != offlineRequestHash("other-model", t.request_json)
+      "model must be bound"
+    )!
+    testing.expectEqual(
+      manifestError(FrozenManifest(...m, planned_trials: 1))
+      "planned denominator mismatch"
+    )!
+    testing.expect(
+      manifestError(FrozenManifest(...m, trials: [t, t])) != ""
+      "duplicate id accepted"
+    )!
+    testing.expect(
+      manifestError(FrozenManifest(...m, system_sha256: "bad")) != ""
+      "bad hash accepted"
+    )!
+
+  it "requires the supported HTTP envelope and preserves uncertain exits":
+    testing.expectEqual(offlineAnswer(fixtureReceipt("{}")).status, "invalid_http_envelope")!
+    testing.expectEqual(offlineAnswer(fixtureReceipt("", 4)).status, "pre_read_refusal")!
+    testing.expectEqual(offlineAnswer(fixtureReceipt("HTTP 429\n{}", 1)).status, "http_error")!
+    testing.expectEqual(offlineAnswer(fixtureReceipt("HTTP 200\nno", 1)).status, "invalid_json")!
+    answer = offlineAnswer(
+      fixtureReceipt(
+        "HTTP 200\n{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"answer\"}]}}]}"
+        4
+      )
+    )
+    testing.expectEqual(answer.status, "answered")!
+    testing.expectEqual(answer.text, "answer")!
+
+  it "uses only candidate zero non-thought text in order":
+    raw = "HTTP 200\n{\"modelVersion\":\"native-v1\",\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"thought\":true,\"text\":\"hidden\"},{\"text\":\"first\"},{\"thought\":false,\"text\":\"second\"},{\"thought\":\"masked\",\"text\":\"hidden-too\"}]}},{\"content\":{\"parts\":[{\"text\":\"other candidate\"}]}}]}"
+    a = offlineAnswer(fixtureReceipt(raw))
+    testing.expectEqual(a.text, "firstsecond")!
+    testing.expectEqual(a.model_version, "native-v1")!
+    testing.expectEqual(a.finish_reason, "STOP")!
+    testing.expect(a.raw_candidates_json.contains("hidden"), "raw candidates lost")!
+    testing.expectEqual(
+      offlineAnswer(
+        fixtureReceipt("HTTP 200\n{\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}]}")
+      ).status
+      "truncated"
+    )!
+    testing.expectEqual(
+      offlineAnswer(
+        fixtureReceipt("HTTP 200\n{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}")
+      ).status
+      "blocked"
+    )!
+
+  it "preserves native usage without additive Claude normalization":
+    a = offlineAnswer(
+      fixtureReceipt(
+        "HTTP 200\n{\"usageMetadata\":{\"promptTokenCount\":10,\"cachedContentTokenCount\":4,\"candidatesTokenCount\":0,\"thoughtsTokenCount\":\"masked\",\"totalTokenCount\":10}}"
+      )
+    )
+    testing.expectEqual(a.prompt_tokens, 10)!
+    testing.expectEqual(a.cached_tokens, 4)!
+    testing.expectEqual(a.candidate_tokens, 0)!
+    testing.expectEqual(a.thought_tokens, null)!
+    testing.expectEqual(a.total_tokens, 10)!
+    testing.expectEqual(offlineAnswer(fixtureReceipt("HTTP 200\n{}")).total_tokens, null)!
+    testing.expect(a.native_usage_json.contains("masked"), "native fields lost")!
+
+describe "offline replay" [fs, proc, env, log]:
+  it "retains the full denominator for duplicate missing and mismatched receipts":
+    made <= fs.makeTempDir("token-eval-offline-")!
+    m = fixtureManifest()
+    await fixtureWrite(made + "/manifest.json", fixtureEncode(m))!
+    t = m.trials.get(0) ?: return testing.expect(false, "no trial")!
+    r = OfflineReceipt(
+      trial_id: t.id
+      request_sha256: "wrong"
+      exit_status: 0
+      stdout: "HTTP 200\n{}"
+    )
+    await fixtureWrite(
+      made + "/receipts.jsonl",
+      fixtureReceiptEncode(r) + "\n" + fixtureReceiptEncode(r) + "\n"
+    )!
+    parsed = parseOptions(
+      [
+        "--lsc"
+        evalLsc()
+        "--out",
+        made + "/out"
+        "--replay",
+        made + "/manifest.json"
+        "--compiler-pin"
+        "compiler-fixture"
+        "--corpus-pin"
+        "corpus-fixture"
+        "--receipts",
+        made + "/receipts.jsonl"
+      ]
+    )
+    if parsed is str: return testing.expect(false, parsed)!
+    await fs.makeDirs(parsed.out)!
+    result <= replayOffline(parsed)!
+    testing.expectEqual(result, 3)!
+    text <= fs.readTextStrict(parsed.out + "/offline-report.json")!
+    report = json.decode<OfflineReport>(text)
+    if report is json.DecodeError: return testing.expect(false, report.message)!
+    testing.expectEqual(report.runs.length(), 2)!
+    testing.expectEqual(report.runs.get(0)?.status, "duplicate_receipt")!
+    testing.expectEqual(report.runs.get(1)?.status, "missing_receipt")!
+    await fixtureWrite(made + "/receipts.jsonl", fixtureReceiptEncode(r) + "\n")!
+    mismatch_exit <= replayOffline(parsed)!
+    testing.expectEqual(mismatch_exit, 3)!
+    mismatch <= fs.readTextStrict(parsed.out + "/offline-report.json")!
+    testing.expect(mismatch.contains("request_hash_mismatch"), mismatch)!
+    await fs.removeTree(made)!
+
+  it "reuses extraction compiler and cases without a model call":
+    made <= fs.makeTempDir("token-eval-offline-judge-")!
+    base = fixtureManifest()
+    problem = Problem(
+      name: "hello"
+      prompt: "Print hello."
+      cases: [Case(args: [], stdin: "", files: Map<str, str>(), stdout: "hello\n", exit: 0)]
+    )
+    trials = frozenTrials([problem], 4, base.model, base.system_prompt, "{}")
+    m = FrozenManifest(...base, trials: trials, planned_trials: 4)
+    await fixtureWrite(made + "/manifest.json", fixtureEncode(m))!
+    mut lines: List<str> = []
+    let i = 0
+    for t in trials:
+      code = if i == 0:
+        "```lsc\nfn main[log]():\n  _ <= log.out(\"hello\")\n```"
+      elif i == 1:
+        "no fenced program"
+      elif i == 2:
+        "```lsc\nthis is invalid code\n```"
+      else:
+        "```lsc\nfn main[log]():\n  _ <= log.out(\"wrong\")\n```"
+      body = (
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":"
+        + offlineString(code)
+        + "}]},\"finishReason\":\"STOP\"}]}"
+      )
+      now lines.push(
+        fixtureReceiptEncode(
+          OfflineReceipt(
+            trial_id: t.id
+            request_sha256: t.request_sha256
+            exit_status: 0
+            stdout: "HTTP 200\n" + body
+          )
+        )
+      )
+      now i = i.add(1, saturate)
+    await fixtureWrite(made + "/receipts.jsonl", lines.join("\n"))!
+    parsed = parseOptions(
+      [
+        "--lsc"
+        evalLsc()
+        "--out",
+        made + "/out"
+        "--replay",
+        made + "/manifest.json"
+        "--compiler-pin"
+        "compiler-fixture"
+        "--corpus-pin"
+        "corpus-fixture"
+        "--receipts",
+        made + "/receipts.jsonl"
+      ]
+    )
+    if parsed is str: return testing.expect(false, parsed)!
+    await fs.makeDirs(parsed.out)!
+    result <= replayOffline(parsed)!
+    testing.expectEqual(result, 1)!
+    text <= fs.readTextStrict(parsed.out + "/offline-report.json")!
+    report = json.decode<OfflineReport>(text)
+    if report is json.DecodeError: return testing.expect(false, report.message)!
+    testing.expectEqual(report.runs.length(), 4)!
+    testing.expectEqual(report.runs.get(0)?.status, "passed")!
+    testing.expectEqual(report.runs.get(1)?.status, "no_code")!
+    testing.expectEqual(report.runs.get(2)?.status, "judge_failed")!
+    testing.expectEqual(report.runs.get(3)?.failure, "wrong output")!
+    testing.expect((report.runs.get(3)?.judge_message ?: "") != "", "judge message lost")!
+    testing.expectEqual(report.lsc, evalLsc())!
+    testing.expectEqual(report.compiler_pin, "compiler-fixture")!
+    testing.expectEqual(report.corpus_pin, "corpus-fixture")!
+    testing.expectEqual(report.runs.get(0)?.normalized_usage?.output, null)!
+    _ <= replayOffline(Options(...parsed, lsc: made + "/missing-compiler"))!
+    infra <= fs.readTextStrict(parsed.out + "/offline-report.json")!
+    testing.expect(infra.contains("infrastructure_error"), infra)!
+    await fs.removeTree(made)!
+
+  it "exports exact no-doc prompts and replays an empty receipt file through CLI":
+    made <= fs.makeTempDir("token-eval-offline-cli-")!
+    base = fixtureManifest()
+    problem = base.trials.get(0)?.problem ?: return testing.expect(false, "no fixture")!
+    encoded = json.encode<TaskSet>(TaskSet(tasks: [problem]))
+    await fixtureWrite(made + "/tasks.json", encoded)!
+    ran <= lscRun(
+      [
+        "run"
+        "tools/token-eval/main.lsc"
+        "--"
+        "--lsc"
+        evalLsc()
+        "--tasks",
+        made + "/tasks.json"
+        "--docs"
+        "none"
+        "--model"
+        "fixture-model"
+        "--runs"
+        "2"
+        "--export",
+        made + "/manifest.json"
+      ]
+    )!
+    testing.expectEqual(ran.status, 0)!
+    rejected <= lscRun(
+      [
+        "run"
+        "tools/token-eval/main.lsc"
+        "--"
+        "--lsc"
+        evalLsc()
+        "--export",
+        made + "/rejected.json"
+        "--out",
+        made + "/unused"
+      ]
+    )!
+    testing.expectEqual(rejected.status, 2)!
+    testing.expect(rejected.stderr.contains("--out cannot be used with --export"), rejected.stderr)!
+    testing.expect(rejected.stderr.contains("--export names the sole artifact"), rejected.stderr)!
+    testing.expect(not fs.exists(made + "/unused").await!, "unused directory created")!
+    testing.expect(not fs.exists(made + "/rejected.json").await!, "rejected export wrote manifest")!
+    source <= fs.readTextStrict(made + "/manifest.json")!
+    m = json.decode<FrozenManifest>(source)
+    if m is json.DecodeError: return testing.expect(false, m.message)!
+    testing.expectEqual(m.planned_trials, 2)!
+    testing.expectEqual(
+      m.system_prompt
+      "You write programs in LightScript, a new programming language.\n"
+    )!
+    testing.expectEqual(m.trials.get(0)?.user_prompt, firstMessage(problem))!
+    await fixtureWrite(made + "/empty.jsonl", "")!
+    replay <= lscRun(
+      [
+        "run"
+        "tools/token-eval/main.lsc"
+        "--"
+        "--lsc"
+        evalLsc()
+        "--replay",
+        made + "/manifest.json"
+        "--receipts",
+        made + "/empty.jsonl"
+        "--out",
+        made + "/replay"
+      ]
+    )!
+    testing.expectEqual(replay.status, 3)!
+    text <= fs.readTextStrict(made + "/replay/offline-report.json")!
+    report = json.decode<OfflineReport>(text)
+    if report is json.DecodeError: return testing.expect(false, report.message)!
+    testing.expectEqual(report.runs.length(), 2)!
+    testing.expect(report.runs.all(r => r.status == "missing_receipt"), text)!
+    await fs.removeTree(made)!
+
+fn fixtureReplayOptions[env](dir: str) -> Options | str:
+  parseOptions(
+    [
+      "--lsc"
+      evalLsc()
+      "--out",
+      dir + "/out"
+      "--replay",
+      dir + "/manifest.json"
+      "--receipts",
+      dir + "/receipts.jsonl"
+      "--compiler-pin"
+      "compiler-fixture"
+      "--corpus-pin"
+      "corpus-fixture"
+    ]
+  )
+
+describe "offline mode validation":
+  it "rejects conflicting and irrelevant mode flags even when values equal defaults":
+    for extra in [
+      ["--export", "m", "--replay", "m", "--receipts", "r"],
+      ["--reference", "r", "--export", "m"],
+      ["--reference", "r", "--replay", "m", "--receipts", "r"],
+      ["--replay", "m"],
+      ["--receipts", "r"],
+      ["--export", "m", "--receipts", "r"],
+      ["--export", "m", "--out", "unused"]
+    ]:
+      result = parseOptions(["--lsc", "lsc", ...extra])
+      if result is Options: return testing.expect(false, "accepted conflicting modes")!
+      // The refusal's line names the mode flags, then the usage line
+      // (lsc/flags); `--help` describes the modes.
+      testing.expect(
+        result.contains("\nusage: lsc run tools/token-eval/main.lsc -- [<flag>...]")
+        result
+      )!
+      testing.expect(
+        result.contains("--export") or result.contains("--replay") or result.contains("--receipts")
+        result
+      )!
+    for flag in ["--generation-settings", "--compiler-pin", "--corpus-pin"]:
+      result = parseOptions(["--lsc", "lsc", flag, "x"])
+      if result is Options: return testing.expect(false, flag)!
+      testing.expect(result.contains("\nusage: "), result)!
+    for pair in [
+      ["--generation-settings", "x"],
+      ["--model", "sonnet"],
+      ["--docs", "both"],
+      ["--runs", "3"],
+      ["--task", "x"],
+      ["--tasks", "tools/token-eval/tasks.json"],
+      ["--attempts", "6"],
+      ["--jobs", "4"],
+      ["--max-usd", "10"],
+      ["--claude", "claude"]
+    ]:
+      result = parseOptions(["--lsc", "lsc", "--replay", "m", "--receipts", "r", ...pair])
+      if result is Options: return testing.expect(false, "accepted replay flag")!
+      testing.expect(result.contains("\nusage: "), result)!
+
+  it "gives --help with the modes, and refuses a typo and a missing --lsc":
+    help = readOptions(["--help"])
+    testing.expect(
+      help is flags.Exit and help.code == 0 and help.stdout.contains("Modes: live (the default)")
+      "--help"
+    )!
+    typo = parseOptions(["--lsc", "lsc", "--attemps", "2"])
+    testing.expect(typo is str and typo.contains("did you mean `--attempts`?"), "a typo")!
+    empty = parseOptions(["--lsc="])
+    testing.expect(empty is str and empty.contains("--lsc is required"), "an empty --lsc")!
+    none = parseOptions(["--out", "o"])
+    testing.expect(none is str and none.contains("needs `--lsc`"), "no --lsc")!
+    // `lsc run tool.lsc -- <args>` passes its `--` on.
+    dashed = parseOptions(["--", "--lsc", "lsc"])
+    testing.expect(dashed is Options and dashed.lsc == "lsc", "a first -- goes")!
+
+  it "classifies finish text JSON and empty transport failures":
+    testing.expectEqual(offlineAnswer(fixtureReceipt("HTTP 200\n[]")).status, "invalid_json")!
+    testing.expectEqual(offlineAnswer(fixtureReceipt("", 1)).status, "transport_error")!
+    testing.expectEqual(offlineAnswer(fixtureReceipt("HTTP 200\n{}")).status, "no_text")!
+    testing.expectEqual(
+      offlineAnswer(
+        fixtureReceipt("HTTP 200\n{\"candidates\":[{\"finishReason\":\"OTHER\"}]}")
+      ).status
+      "finish_error"
+    )!
+
+describe "offline replay integrity evidence" [fs, proc, env, log]:
+  it "returns CLI input exit 3 with actionable stderr before replay starts":
+    made <= fs.makeTempDir("token-eval-offline-preflight-")!
+    base = fixtureManifest()
+    manifest = made + "/manifest.json"
+    receipts = made + "/receipts.jsonl"
+    await fixtureWrite(receipts, "")!
+    let index = 0
+    for source in [
+      "{bad json"
+      "{}"
+      fixtureEncode(FrozenManifest(...base, schema: "unsupported"))
+      fixtureEncode(FrozenManifest(...base, system_sha256: "wrong"))
+    ]:
+      await fixtureWrite(manifest, source)!
+      out = made + "/bad-manifest-" + index.text()
+      ran <= lscRun(
+        [
+          "run"
+          "tools/token-eval/main.lsc"
+          "--"
+          "--lsc"
+          evalLsc()
+          "--replay"
+          manifest
+          "--receipts"
+          receipts
+          "--compiler-pin"
+          base.compiler_pin
+          "--corpus-pin"
+          base.corpus_pin
+          "--out"
+          out
+        ]
+      )!
+      testing.expectEqual(ran.status, 3)!
+      testing.expect(ran.stderr.contains("invalid manifest"), ran.stderr)!
+      testing.expect(ran.stderr.contains("correct the replay inputs"), ran.stderr)!
+      testing.expect(not fs.exists(out + "/offline-report.json").await!, "preflight wrote report")!
+      testing.expect(not fs.exists(out + "/receipts.jsonl").await!, "preflight copied receipts")!
+      now index = index.add(1, saturate)
+    await fixtureWrite(manifest, fixtureEncode(base))!
+    for bad in [
+      [
+        made + "/missing-manifest.json"
+        receipts
+        base.compiler_pin
+        base.corpus_pin
+        "cannot read --replay manifest"
+      ],
+      [
+        manifest,
+        made + "/missing-receipts.jsonl"
+        base.compiler_pin
+        base.corpus_pin
+        "cannot read --receipts file"
+      ],
+      [manifest, receipts, "wrong", base.corpus_pin, "--compiler-pin must match"],
+      [manifest, receipts, base.compiler_pin, "wrong", "--corpus-pin must match"]
+    ]:
+      out = made + "/bad-input-" + index.text()
+      ran <= lscRun(
+        [
+          "run"
+          "tools/token-eval/main.lsc"
+          "--"
+          "--lsc"
+          evalLsc()
+          "--replay",
+          bad.get(0) ?: ""
+          "--receipts",
+          bad.get(1) ?: ""
+          "--compiler-pin",
+          bad.get(2) ?: ""
+          "--corpus-pin",
+          bad.get(3) ?: ""
+          "--out"
+          out
+        ]
+      )!
+      testing.expectEqual(ran.status, 3)!
+      testing.expect(ran.stderr.contains(bad.get(4) ?: "no diagnostic"), ran.stderr)!
+      testing.expect(ran.stderr.contains("No new replay report"), ran.stderr)!
+      testing.expect(not fs.exists(out + "/offline-report.json").await!, "preflight wrote report")!
+      now index = index.add(1, saturate)
+    await fs.removeTree(made)!
+
+  it "distinguishes complete nonpasses from each receipt integrity failure":
+    made <= fs.makeTempDir("token-eval-offline-exits-")!
+    m = fixtureManifest()
+    await fixtureWrite(made + "/manifest.json", fixtureEncode(m))!
+    mut lines: List<str> = []
+    for t in m.trials:
+      now lines.push(
+        fixtureReceiptEncode(
+          OfflineReceipt(
+            trial_id: t.id
+            request_sha256: t.request_sha256
+            exit_status: 4
+            stdout: ""
+          )
+        )
+      )
+    complete = lines.join("\n") + "\n"
+    first = lines.get(0) ?: return testing.expect(false, "no receipt")!
+    t = m.trials.get(0) ?: return testing.expect(false, "no trial")!
+    o = fixtureReplayOptions(made)
+    if o is str: return testing.expect(false, o)!
+    await fs.makeDirs(o.out)!
+    await fixtureWrite(o.receipts_file, complete)!
+    nonpass <= replayOffline(o)!
+    testing.expectEqual(nonpass, 1)!
+    unknown = fixtureReceiptEncode(
+      OfflineReceipt(
+        trial_id: "unknown"
+        request_sha256: t.request_sha256
+        exit_status: 4
+        stdout: ""
+      )
+    )
+    extra_key = (first.stripSuffix("}") ?: "") + ",\"extra\":true}"
+    for bad in [
+      complete + "{bad json\n",
+      complete + unknown + "\n",
+      complete + extra_key + "\n",
+      complete + first + "\n"
+      complete.replace(t.request_sha256, "wrong"),
+      first + "\n"
+    ]:
+      await fixtureWrite(o.receipts_file, bad)!
+      integrity <= replayOffline(o)!
+      testing.expectEqual(integrity, 3)!
+      text <= fs.readTextStrict(o.out + "/offline-report.json")!
+      r = json.decode<OfflineReport>(text)
+      if r is json.DecodeError: return testing.expect(false, r.message)!
+      testing.expectEqual(r.runs.length(), m.planned_trials)!
+    await fs.removeTree(made)!
+
+  it "retains malformed unknown-id and unknown-key receipts as failing report errors":
+    made <= fs.makeTempDir("token-eval-offline-errors-")!
+    m = fixtureManifest()
+    await fixtureWrite(made + "/manifest.json", fixtureEncode(m))!
+    t = m.trials.get(0) ?: return testing.expect(false, "no trial")!
+    unknown = OfflineReceipt(
+      trial_id: "unknown"
+      request_sha256: "x"
+      exit_status: 0
+      stdout: "HTTP 200\n{}"
+    )
+    valid = OfflineReceipt(
+      trial_id: t.id
+      request_sha256: t.request_sha256
+      exit_status: 4
+      stdout: ""
+    )
+    unknown_key = fixtureReceiptEncode(valid).stripSuffix("}") ?: ""
+    lines = (
+      "{bad json\n"
+      + fixtureReceiptEncode(unknown)
+      + "\n"
+      + unknown_key
+      + ",\"extra\":true}\n"
+      + fixtureReceiptEncode(valid)
+      + "\n"
+    )
+    await fixtureWrite(made + "/receipts.jsonl", lines)!
+    o = fixtureReplayOptions(made)
+    if o is str: return testing.expect(false, o)!
+    await fs.makeDirs(o.out)!
+    result <= replayOffline(o)!
+    testing.expectEqual(result, 3)!
+    text <= fs.readTextStrict(o.out + "/offline-report.json")!
+    r = json.decode<OfflineReport>(text)
+    if r is json.DecodeError: return testing.expect(false, r.message)!
+    testing.expectEqual(r.receipt_errors.length(), 3)!
+    testing.expect(
+      r.receipt_errors.any(e => e.contains("unknown receipt trial id"))
+      "unknown id lost"
+    )!
+    testing.expectEqual(r.runs.length(), 2)!
+    testing.expectEqual(r.runs.get(0)?.status, "pre_read_refusal")!
+    testing.expectEqual(r.runs.get(1)?.status, "missing_receipt")!
+    copied <= fs.readTextStrict(o.out + "/receipts.jsonl")!
+    testing.expectEqual(copied, lines)!
+    await fs.removeTree(made)!
+
+  it "requires matching nonempty manifest compiler and corpus labels":
+    made <= fs.makeTempDir("token-eval-offline-pins-")!
+    await fixtureWrite(made + "/manifest.json", fixtureEncode(fixtureManifest()))!
+    await fixtureWrite(made + "/receipts.jsonl", "")!
+    o = fixtureReplayOptions(made)
+    if o is str: return testing.expect(false, o)!
+    await fs.makeDirs(o.out)!
+    for bad in [
+      Options(...o, compiler_pin: "")
+      Options(...o, corpus_pin: "")
+      Options(...o, compiler_pin: "wrong")
+      Options(...o, corpus_pin: "wrong")
+    ]:
+      result <= replayOffline(bad)!
+      testing.expectEqual(result, 3)!
+    result <= replayOffline(o)!
+    testing.expectEqual(result, 3)!
+    await fs.removeTree(made)!
+
+  it "keeps passing code transport-uncertain and returns failure":
+    made <= fs.makeTempDir("token-eval-offline-uncertain-")!
+    base = fixtureManifest()
+    problem = Problem(
+      name: "hello"
+      prompt: "Print hello."
+      cases: [Case(args: [], stdin: "", files: Map<str, str>(), stdout: "hello\n", exit: 0)]
+    )
+    trials = frozenTrials([problem], 1, base.model, base.system_prompt, "{}")
+    m = FrozenManifest(...base, trials: trials, planned_trials: 1)
+    t = trials.get(0) ?: return testing.expect(false, "no trial")!
+    code = "```lsc\nfn main[log]():\n  _ <= log.out(\"hello\")\n```"
+    body = (
+      "{\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":"
+      + offlineString(code)
+      + "}]}}]}"
+    )
+    receipt = OfflineReceipt(
+      trial_id: t.id
+      request_sha256: t.request_sha256
+      exit_status: 1
+      stdout: "HTTP 200\n" + body
+    )
+    await fixtureWrite(made + "/manifest.json", fixtureEncode(m))!
+    await fixtureWrite(made + "/receipts.jsonl", fixtureReceiptEncode(receipt) + "\n")!
+    o = fixtureReplayOptions(made)
+    if o is str: return testing.expect(false, o)!
+    await fs.makeDirs(o.out)!
+    result <= replayOffline(o)!
+    testing.expectEqual(result, 1)!
+    text <= fs.readTextStrict(o.out + "/offline-report.json")!
+    r = json.decode<OfflineReport>(text)
+    if r is json.DecodeError: return testing.expect(false, r.message)!
+    row = r.runs.get(0) ?: return testing.expect(false, "no row")!
+    testing.expect(row.passed, row.failure)!
+    testing.expect(row.transport_uncertain, "uncertainty lost")!
+    testing.expectEqual(row.status, "passed")!
+    testing.expectEqual(row.receipt?.exit_status, 1)!
+    await fs.removeTree(made)!

@@ -1,0 +1,731 @@
+// `lsc check --each <source>...`: each source, a file or a directory,
+// checked as a program of its own, as `lsc check <source>` checks it
+// alone, yanked-release warnings included, in one command. Without
+// `--each`, check combines the sources into one program, its root module
+// their files (driver.lsc, `checkedSources`), so a shell loop of `lsc
+// check` over tools/*.lsc was the way to check many scripts, one after
+// another (one loop of Nov 14 took 409 s).
+//
+// 1. Each source is checked in a child of lsc2, started as `lsc2Status`
+//    starts one (run.lsc: this very compiler, by its identity), but with
+//    no `LSC2_PKG_YANKS_SAID`, since this parent read no program and said
+//    no yanked release's warning (`eachChildEnv`). `--jobs` of them run at
+//    once, by default as many as the CPUs `env.cpuCount()` counts,
+//    lowered to LSC_JOBS, else a host reservation's `LSC_RESERVED_JOBS` (else the older `PICK_JOBS`)
+//    (tester.lsc, `reservedJobs`, `testCores`), up to 16 and to the number
+//    of sources (`eachJobs`), and under LSC_JOBS at most its cores
+//    (`childrenAtOnce`), each child with its share of them as
+//    LSC_CPU_WORKERS (`childCpuWorkers`). Each child receives its
+//    computed share of check jobs, as `lsc test` shares them (tester.lsc,
+//    `testCheckJobs`: one each, the serial loop, where that share is below
+//    the check's floor), unless `LSC_CHECK_JOBS` is already set, in which
+//    case that setting is preserved. On a PR host at 16 CPUs (Nov 16),
+//    tools/*.lsc took 79.6 s at `--jobs 1`, 42.1 at 2, 22.3 at 4, 14.7 at
+//    8 and 8.4 at 16, so programs side by side beat one program's jobs. A
+//    child keeps its modules' checks in the build cache's directory, as
+//    `lsc check` does (check_cache.lsc).
+// 2. Each child's output is held. Started as `lsc`, each child's
+//    stand-aside is converted to lsc's error before its diagnostics are
+//    emitted and its result is counted (`eachAsideError`; `check --each`
+//    runs in the front door's own process, front.lsc, `asideDoor`). A
+//    child that exits with a status other than 0, 1 or 2 and no output
+//    gets an error that says so (`eachDoneOf`). Programs' diagnostics
+//    appear in source order, each program's whole, standard output then
+//    standard error, as soon as it and every source before it are done,
+//    and the summary is printed last.
+// 3. The summary, on standard error, counts the programs: `lsc check
+//    --each: N programs, P passed, F failed`, and names each that failed.
+// 4. The exit status is 1 where any program failed, else 2 where lsc2
+//    stood aside at one (`standsAside`; started as `lsc`, a stand-aside is
+//    a failure), else 3 where a program passed only after the fix edited
+// the source (`fixedExit`), else 0.
+// 5. A SIGTERM, SIGINT or SIGHUP stops the children and ends the batch
+//    process by that same signal, as `lsc test` does (tester.lsc,
+//    `watchStops`).
+// 6. The parent logs refusals returned before dispatch begins; afterward,
+//    it suppresses its own record (`DiagNotes.no_record`) and delegates
+//    ordinary diagnostics logging to the children, which omits
+//    stand-asides. A child that cannot start or be waited for is said on
+//    standard error and counted as failed, with no record.
+// 7. Outside CI (`fixOnBuild`), after every child has run, each program
+//    that failed with errors `lsc fix` repairs is fixed and checked again
+//    in a fresh child, one at a time, in order; its output follows, and
+// the summary counts that check. Once
+//    one fix wrote an edit, each later such program is checked again even
+//    where its own fix found nothing, as a shared module may be the one
+//    fixed. A signal then stops it as in item 5.
+//
+// The cache key includes whole-program declaration state
+// (check_cache.lsc, D(first)), so sharing an imported module alone, as
+// ci/core, does not guarantee reuse of its body check, in one process or
+// in many. What `--each` saves is the wait: the programs are checked side
+// by side, not one after another.
+
+// What `lsc check --help` prints (check_tool.lsc).
+fn checkHelp() -> str:
+  joinTexts(
+    [
+      "usage: lsc check [<flag>...] <source>..."
+      "  Parses and type-checks a program, as a build would, without building it."
+      "  Warnings and errors are printed on standard error; target-specific"
+      "  errors can follow warnings. The exit status is 1 where the program fails."
+      "  Without --each, check combines the sources into one program, its root"
+      "  module their files; with --each, each source is a program of its own."
+      ""
+      "  --each        check each source as a program of its own, side by side,"
+      "                in one command: `lsc check --each tools/*.lsc`. Faster than"
+      "                a shell loop of `lsc check`. Each program's output is"
+      "                printed whole, in the order named; the last line counts"
+      "                the programs and names each that failed; the exit status"
+      "                is 1 where any failed. Outside CI, a program that"
+      "                failed with errors `lsc fix` repairs is fixed and checked"
+      "                again after all have run"
+      "  --no-fix      don't run `lsc fix` on a failed check (also LSC_FIX=off)"
+      "  --fix-root-only  keep automatic repair, but leave dependency files unchanged"
+      "  --jobs <n>    with --each: how many programs at once (default: the"
+      "                CPUs, up to 16)"
+      "  --dev         a dev build, which allows `print` (default: prod)"
+      "  --lib         a library, whose `main` is optional"
+      "  --tests       add a folder's .test.lsc files, as `lsc test` builds them"
+      "  --timings     print how long each phase of the check took, on standard"
+      "                error: the load, the link (and how many modules' links"
+      "                the cache gave), the check's phases and runs"
+      "  --target node | dom"
+      "                also refuse constructs that the selected target cannot build"
+      "  --callable    with --target dom: check one `.dom.lsc` callable as `lsc build"
+      "                --target dom --callable` builds it (its entry rules and"
+      "                refusals, one file, no `main`), and write no file"
+      "  --dep <name>=<dir>"
+      "                a dependency, as a deps.lsc line gives it"
+      "  --stamp <name>=<value>, --grant <grant>"
+      "                as `lsc build` takes them"
+    ]
+    "\n"
+  )
+
+// `refused`, the error of a check of `sources`, with a help line that
+// names `--each` where several sources each declare `main`, as `lsc check
+// tools/*.lsc` does: they are one program, so `main` is defined twice. Up
+// to `eachNamedMost()` sources, the line gives the command with them,
+// each as a shell reads it back, so it can be run as written (a survey of
+// Nov 21 2026: 87 of 93 sessions that hit this had given several files);
+// more are `<source>...`.
+fn eachHinted(refused: CompileError, sources: List<str>) -> CompileError:
+  if sources.length() < 2: return refused
+  first = refused.message.split("\n").get(0) ?: ""
+  if not first.endsWith(": error: function `main` is defined twice"): return refused
+  named = if sources.length() <= eachNamedMost():
+    sources.map(s => runShellWord(s)).join(" ")
+  else:
+    "<source>..."
+  CompileError(
+    message: (
+      refused.message
+      + f'\n  help: several sources are one program; to check each as a program of its own, write `lsc check --each ${named}`, with the same other flags'
+    )
+    codes: refused.codes
+  )
+
+// The most sources `eachHinted` writes out in its command.
+fn eachNamedMost() -> int:
+  8
+
+// What a child said, and its status, for the source at `index`; -1 where
+// a worker says it ended.
+struct EachDone:
+  index: int
+  status: int
+  out: str
+  err: str
+  fix_pending: List<CompileFixPending> = []
+  // The measures the child handed off for the parent's timings record
+  // (`eachChild`'s `hand`), as timings_log.lsc writes them; "" where none.
+  measures: str = ""
+
+// Whether `words`, `check`'s own words, ask for `--each` before any `--`:
+// `main` keeps the stop signals for such a check, which stops its
+// children at one (`checkEach`), and the front door runs it in its own
+// process (front.lsc, `asideDoor`).
+fn checksEach(words: List<str>) -> bool:
+  for word in words:
+    if word == "--": return false
+    if word == "--each": return true
+  false
+
+// Each of `sources` checked as `lsc check <words> <source>` checks it, in
+// children, `jobs` at once (0: the default); what each said is printed in
+// order, then the count. The exit status is as the file's head says.
+// `dir` is a scratch folder for the children's output (run.lsc,
+// `scratchDir`), which this removes.
+fn checkEach[args, clock, env, fs.read, fs.write, log, proc, random, signals, task](
+  sources: List<str>
+  words: List<str>
+  jobs: int
+  dir: str
+  compile_root: str = ""
+  fix: bool = false
+  root_only: bool = false
+  marker: str = ""
+  sink: Channel<Measure> | null = null
+) -> int in 0..255:
+  stop = Channel<bool>(capacity: 1)
+  quit = Channel<bool>(capacity: 256)
+  workers = Channel<int>(capacity: 1)
+  said = Channel<str>(capacity: 1)
+  finished = Channel<bool>(capacity: 1)
+  let code = 0
+  tasks.all:
+    task watchStops(stop, quit, workers, said, finished)
+    ran <= eachRun(
+      sources
+      words
+      jobs
+      dir
+      stop
+      quit
+      workers
+      compile_root
+      fix
+      root_only
+      sink
+      marker
+    )
+    now code = ran
+    now finished.close()
+  if stopping(stop).await:
+    named <= said.tryReceive()
+    ended <= endBySignal(if named is str: named else: "term")
+    return ended
+  code
+
+// The jobs `--each` runs at once for `count` sources on `cpus` CPUs:
+// `given` where above 0, else the CPUs, up to `checkJobsCap()` (16), so a
+// big machine holds no more programs in memory at once than that (one of
+// tools/*.lsc's checks peaks at about 560 MB); never more than the
+// sources.
+fn eachJobs(given: int, cpus: int, count: int) -> int:
+  let jobs = given
+  if jobs <= 0: now jobs = (if cpus > checkJobsCap(): checkJobsCap() else: cpus)
+  if jobs > count: now jobs = count
+  if jobs < 1: return 1
+  jobs
+
+// `checkEach` apart from watching for stop signals (`watchStops`, which
+// closes `stop`). Before it starts the workers, it puts how many on
+// `workers`; each says on `quit` when it ends.
+fn eachRun[args, clock, env, fs.read, fs.write, log, proc, random, signals, task](
+  sources: List<str>
+  words: List<str>
+  given_jobs: int
+  dir: str
+  stop: Channel<bool>
+  quit: Channel<bool>
+  workers: Channel<int>
+  compile_root: str = ""
+  fix: bool = false
+  root_only: bool = false
+  sink: Channel<Measure> | null = null
+  marker: str = ""
+) -> int in 0..255:
+  count = sources.length()
+  // The CPUs, lowered to a host reservation's cores (tester.lsc,
+  // `testCores`), as `lsc test` and the check count them.
+  // LSC_JOBS, where set, lowers them first (tester.lsc, `reservedJobs`).
+  cpus = testCores(env.cpuCount(), reservedJobs())
+  // Under LSC_JOBS, no more children at once than its cores (tester.lsc,
+  // `childrenAtOnce`), and each child's runtime gets its share of them
+  // (`childCpuWorkers`).
+  lsc_jobs = testReservedJobs(env.getRaw("LSC_JOBS")?.textLossy() ?: "")
+  given_workers = env.getRaw("LSC_CPU_WORKERS")?.textLossy() ?: ""
+  jobs = childrenAtOnce(lsc_jobs, cpus, eachJobs(given_jobs, cpus, count), given_workers)
+  check_jobs = testCheckJobs(cpus, jobs)
+  cpu_workers = childCpuWorkers(lsc_jobs, cpus, jobs, given_workers)
+  // Started as `lsc`, a child's stand-aside is the user's error
+  // (front.lsc, `asideIsError`), made one here (`eachAsideError`).
+  aside_errors = asideIsError()
+  work = Channel<int>(capacity: 16)
+  // `main` receives until every worker has ended, so a worker's send
+  // waits at most for the program before it to print.
+  done = Channel<EachDone>(capacity: 64)
+  mut results = Map<int, EachDone>()
+  // The fix pass counts as one more worker, so a signal's watcher waits
+  // for it to stop its child before it ends lsc2 (`eachFixPass`).
+  _ <= workers.send(if fix: jobs.add(1, saturate) else: jobs)
+  let next = 0
+  tasks.all:
+    task feedTests(work, stop, count)
+    let slot = 0
+    while slot < jobs:
+      task eachWorker(
+        work
+        done
+        quit
+        stop
+        sources
+        if root_only: ["--fix-root-only"].concat(words) else: words
+        dir
+        check_jobs
+        compile_root
+        fix
+        cpu_workers,
+        sink is Channel<Measure>
+      )
+      now slot = slot.add(1, saturate)
+    let ended = 0
+    while ended < jobs:
+      got <= done.receive(timeout_ms: 50)
+      if got is EachDone and got.index < 0:
+        now ended = ended.add(1, saturate)
+      elif got is EachDone:
+        if stopping(stop).await: continue
+        now results[got.index] = eachAsideError(got, aside_errors)
+        // Each program's output once those before it are printed.
+        while shown := results.get(next):
+          await relayOut(shown.out)
+          await relay(shown.err)
+          now next = next.add(1, saturate)
+      elif got is null:
+        break
+  // Where a marker kept the fix out, each program that failed with errors
+  // `lsc fix` repairs gets the line that says how to run it by hand: one
+  // command for each, as the batch's own fix runs each program alone.
+  if marker != "" and not fix:
+    let at_source = 0
+    for source in sources:
+      index = at_source
+      now at_source = at_source.add(1, saturate)
+      one = results.get(index) ?: continue
+      if one.status != 0 and (namesFixRepairs(one.err) or fixProdPrintsIn(one.err)):
+        _ <= log.err(
+          fixMarkerLine(
+            "check"
+            marker
+            fixProdPrintsWords(fixArgs(words.concat([source])), one.err, prod: fixIsProd(words))
+          )
+        )
+  let passed_after_fix = false
+  if fix:
+    fixed_pass <= eachFixPass(
+      sources
+      words
+      dir
+      check_jobs
+      stop
+      compile_root
+      aside_errors
+      root_only
+      mut results
+    )
+    now passed_after_fix = fixed_pass
+    // Said once the pass has stopped its child, or ended: the watcher's
+    // last wait before it ends lsc2 by a signal.
+    _ <= quit.trySend(true)
+  // The children's measures, summed by kind and name, each sent once to
+  // the parent's timings record: so the record holds every child's
+  // phases and counts (the check cutoff's, the cache's), and 299 children
+  // fit the record's channel (`eachMeasuresSent`).
+  if to := sink:
+    mut texts: List<str> = []
+    for _, one in results:
+      now texts.push(one.measures)
+    await eachMeasuresSent(texts, to)
+  _ <= fs.removeTree(dir)
+  if stopping(stop).await: return 1
+  let passed = 0
+  let aside = 0
+  mut failed: List<str> = []
+  let index = 0
+  while index < count:
+    source = sources.get(index) ?: break
+    one = results.get(index) ?: EachDone(index: index, status: 1, out: "", err: "")
+    now index = index.add(1, saturate)
+    if one.status == 0:
+      now passed = passed.add(1, saturate)
+    elif one.status == standsAside():
+      now aside = aside.add(1, saturate)
+    else:
+      now failed.push(source)
+  _ <= log.err(eachSummary(count, passed, aside, failed))
+  if failed.length() > 0: return 1
+  if aside > 0: return standsAside()
+  // Every program passed, one or more only after the fix edited the
+  // source: 3, not 0 (fix_on_build.lsc, `fixedExit`).
+  if passed_after_fix:
+    return await fixedExit("check")
+  0
+
+// The last line of `lsc check --each`: how many programs it checked, how
+// many passed, stood aside and failed, and the sources that failed.
+fn eachSummary(count: int, passed: int, aside: int, failed: List<str>) -> str:
+  noun = if count == 1: "program" else: "programs"
+  let line = f'lsc check --each: ${count} ${noun}, ${passed} passed'
+  if aside > 0: now line = line + f', ${aside} stood aside'
+  now line = line + f', ${failed.length()} failed'
+  if failed.length() > 0: now line = line + ": " + joinTexts(failed, ", ")
+  line
+
+// A worker of `--each`: checks the source whose index comes on `work`
+// in a child (`eachChild`) and sends what it said on `done`, until `work`
+// is closed and empty, or `stop` is closed. It says so last, on `quit`
+// and then on `done`.
+fn eachWorker[args, env, fs.read, fs.write, proc](
+  work: Channel<int>
+  done: Channel<EachDone>
+  quit: Channel<bool>
+  stop: Channel<bool>
+  sources: List<str>
+  words: List<str>
+  dir: str
+  check_jobs: int
+  compile_root: str = ""
+  fix: bool = false
+  cpu_workers: int = 0
+  hand: bool = false
+):
+  while index <:= work.receive():
+    if stopping(stop).await: break
+    source = sources.get(index) ?: break
+    one <= eachChild(
+      index
+      source
+      words
+      dir
+      check_jobs
+      stop
+      compile_root
+      fix
+      cpu_workers
+      hand
+    )
+    if stopping(stop).await: break
+    sent <= done.send(one)
+    if sent is ChannelClosed: break
+  if true: _ <= quit.trySend(true)
+  if true: _ <= done.send(EachDone(index: -1, status: 0, out: "", err: ""))
+
+// `lsc2 check <words> <source>` in a child, as `lsc2Status` starts one
+// (run.lsc): this very compiler, which acknowledges its identity, with
+// `LSC_COMPILER=lsc2` and its share of the check's jobs, and saying its
+// own yanked-release warnings (`eachChildEnv`), its standard output and
+// error held apart in `dir`. Once `stop` is closed, the child is killed.
+fn eachChild[args, env, fs.read, fs.write, proc](
+  index: int
+  source: str
+  words: List<str>
+  dir: str
+  check_jobs: int
+  stop: Channel<bool>
+  compile_root: str = ""
+  defer_fix: bool = false
+  cpu_workers: int = 0
+  hand: bool = false
+) -> EachDone:
+  out = under(dir, f'${index}.out')
+  err = under(dir, f'${index}.err')
+  self <= selfProgram()
+  if self is DriverError:
+    return EachDone(index: index, status: 1, out: "", err: errorLine(self.message))
+  own <= ownIdentity()
+  ack = under(dir, f'${index}.identity')
+  jobs_set = (env.getRaw("LSC_CHECK_JOBS")?.textLossy() ?: "") != ""
+  fix_handoff = if defer_fix and compile_root != "": under(dir, f'${index}.fix-outcomes') else: ""
+  // Where the parent keeps a timings record (`hand`), the child hands its
+  // measures to a file of its own instead of writing none.
+  handoff = if hand: under(dir, f'${index}.measures') else: ""
+  child_env = eachChildEnv(
+    check_jobs
+    jobs_set
+    own
+    ack
+    compile_root
+    fix_handoff
+    cpu_workers
+    handoff
+  )
+  mut all = ["check"]
+  for word in words:
+    now all.push(word)
+  now all.push(source)
+  started <= proc.start(
+    self
+    args: all
+    inherit: true
+    env: child_env
+    stdin: "/dev/null"
+    stdout: out
+    stderr: err
+  )
+  if started is IoError:
+    return EachDone(
+      index: index
+      status: 1
+      out: ""
+      err: errorLine(f'cannot start lsc2 to check ${source}: ${started.message}')
+    )
+  let status = 1
+  while true:
+    waited <= started.wait(timeout_ms: 50)
+    if waited is int:
+      now status = waited
+      break
+    if ioKindWord(waited) != "timedOut":
+      return EachDone(
+        index: index
+        status: 1
+        out: ""
+        err: errorLine(f'cannot wait for lsc2\'s check of ${source}: ${waited.message}')
+      )
+    if stopping(stop).await:
+      now started.kill(force: true)
+      _ <= started.wait(timeout_ms: 5000)
+      return EachDone(index: index, status: 1, out: "", err: "")
+  said_out <= textAt(out)
+  said_err <= textAt(err)
+  let refusal: str | null = null
+  if status == 0 and own != "":
+    refused <= childAckRefusal(ack, own)
+    now refusal = refused
+  one = eachDoneOf(index, source, status, said_out, said_err, refusal)
+  pending <= compileFixTake(fix_handoff)
+  let measures = ""
+  if handoff != "":
+    read <= textAt(handoff)
+    now measures = read
+  EachDone(...one, fix_pending: pending, measures: measures)
+
+// What the child for `source` at `index` comes to, from its exit status,
+// what it said, and the parent's refusal of its identity
+// (`childAckRefusal`), null where there is none: a refused child fails
+// with that error after what it said; a child that ends with a status
+// other than 0, 1 or 2 (a stand-aside) and says nothing, as one the
+// kernel killed for memory (137), fails with a line that names its
+// status, so the reader does not blame the program; any status out of
+// 0..255 is 1.
+fn eachDoneOf(
+  index: int
+  source: str
+  status: int
+  out: str
+  err: str
+  refusal: str | null
+) -> EachDone:
+  if message := refusal:
+    return EachDone(index: index, status: 1, out: out, err: err + errorLine(message) + "\n")
+  let said_err = err
+  if (
+    status != 0
+    and status != 1
+    and status != standsAside()
+    and out.trim() == ""
+    and err.trim() == ""
+  ):
+    now said_err = (
+      errorLine(f'lsc2\'s check of ${source} ended with status ${status} and said nothing')
+      + "\n"
+    )
+  shown = if status >= 0 and status <= 255: status else: 1
+  EachDone(index: index, status: shown, out: out, err: said_err)
+
+// `one`, a child's result, with its stand-aside made the user's error
+// where `aside_errors` holds (lsc2 started as `lsc`, front.lsc,
+// `asideIsError`), as the front door's `wrappedRun` makes a command's:
+// each stand-aside line an `error: <path>: lsc does not support <what>
+// yet` line on standard error (`asideRefusal`), and status 1, so it
+// prints with that child's output and counts as failed. Else `one`.
+fn eachAsideError(one: EachDone, aside_errors: bool) -> EachDone:
+  if not aside_errors or not stoodAside(one.status, one.out + "\n" + one.err): return one
+  refused = asideRefusal(one.out, one.err) ?: return one
+  EachDone(
+    index: one.index
+    status: 1
+    out: refused.out
+    err: refused.err
+    fix_pending: one.fix_pending
+    measures: one.measures
+  )
+
+// The environment of an `--each` child: `lsc2ChildEnv`'s (run.lsc) but
+// for `pkgYanksSaidEnv()`, which tells a child that its parent said each
+// yanked release's warning already; this parent reads no program, so each
+// child says its own, as `lsc check <source>` alone does.
+fn eachChildEnv(
+  check_jobs: int
+  jobs_set: bool
+  own: str
+  ack: str
+  compile_root: str = ""
+  fix_handoff: str = ""
+  cpu_workers: int = 0
+  handoff: str = ""
+) -> List<str>:
+  mut out: List<str> = []
+  for entry in lsc2ChildEnv(
+    check_jobs
+    jobs_set
+    own
+    ack
+    handoff: handoff
+    compile_root: compile_root
+    fix_handoff: fix_handoff
+    cpu_workers: cpu_workers
+  ):
+    if entry != pkgYanksSaidEnv(): now out.push(entry)
+  out
+
+// The flags each `--each` child gets, in `check`'s words, from those the
+// parent took (check_tool.lsc): each `--dep`, `--target node` or `dom`,
+// `--dev`, `--lib`, `--tests`, each `--stamp` and each `--grant`.
+fn eachWords(
+  deps: List<(str, str)>
+  node: bool
+  dom: bool
+  dev: bool
+  lib: bool
+  tests: bool
+  stamps: List<(str, str)>
+  grants: List<LaunchGrant>
+) -> List<str>:
+  mut words: List<str> = []
+  for dep in deps:
+    (name, dir) = dep
+    now words.push("--dep")
+    now words.push(f'${name}=${dir}')
+  if node:
+    now words.push("--target")
+    now words.push("node")
+  elif dom:
+    now words.push("--target")
+    now words.push("dom")
+  if dev: now words.push("--dev")
+  if lib: now words.push("--lib")
+  if tests: now words.push("--tests")
+  for word in stampWords(stamps):
+    now words.push(word)
+  for word in launchGrantWords(grants):
+    now words.push(word)
+  words
+
+// The fix pass of `--each` (`eachRun`; check_each.lsc's head, item 7):
+// each program in `results` that failed with errors `lsc fix` repairs is
+// fixed and, where that or an earlier fix wrote, checked again, its
+// result put back. It watches `stop`, which the watcher closes on a
+// signal, and its children, the fix and the check, are killed and waited
+// for when it does.
+fn eachFixPass[args, clock, env, fs.read, fs.write, log, proc, random, signals](
+  sources: List<str>
+  words: List<str>
+  dir: str
+  check_jobs: int
+  stop: Channel<bool>
+  compile_root: str
+  aside_errors: bool
+  root_only: bool
+  mut results: Map<int, EachDone>
+) -> bool:
+  count = sources.length()
+  // A program whose check failed with errors `lsc fix` repairs, as the
+  // line above them says, is fixed and checked again, one at a time, in
+  // the order given, after every child has run (fix_on_build.lsc, as a
+  // failed `lsc check` of one program does). Each child checked with
+  // `LSC_FIX=off`, so none fixed on its own, and two programs that share
+  // a file are never fixed at once. Once one program's fix wrote an edit,
+  // each later one is checked again even where its own fix finds nothing,
+  // as a module they share may be the one fixed. The watcher
+  // (`watchStops`) owns the signals, so the fix watches `stop`, which the
+  // watcher closes on one.
+  let at = 0
+  let any_fixed = false
+  // Whether a program that failed passed its check again after a fix: the
+  // batch then exits 3, as a `lsc check` that passed only after its fix
+  // does.
+  let passed_after_fix = false
+  while at < count:
+    source = sources.get(at) ?: break
+    index = at
+    now at = at.add(1, saturate)
+    one = results.get(index) ?: continue
+    wanted = namesFixRepairs(one.err) or fixProdPrintsIn(one.err)
+    if one.status == 0 or one.status == standsAside() or not wanted:
+      await compileFixComplete(one.fix_pending, false, false)
+      now results[index] = EachDone(...one, fix_pending: [])
+      continue
+    if stopping(stop).await: break
+    mut said = fixSaidNow()
+    fixed <= fixThenAgainSaying(
+      "check"
+      fixScopedWords(
+        fixProdPrintsWords(fixArgs(words.concat([source])), one.err, prod: fixIsProd(words))
+        root_only
+      )
+      stop
+      mut said
+    )
+    if stopping(stop).await:
+      await compileFixComplete(
+        one.fix_pending
+        said.attempted
+        false
+        said.stopping_rule
+        said.attempt_known
+        limit_hit: said.limit_hit
+      )
+      now results[index] = EachDone(...one, fix_pending: [])
+      break
+    if fixed: now any_fixed = true
+    if not fixed and not any_fixed:
+      await compileFixComplete(
+        one.fix_pending
+        said.attempted
+        false
+        said.stopping_rule
+        said.attempt_known
+        limit_hit: said.limit_hit
+      )
+      now results[index] = EachDone(...one, fix_pending: [])
+      continue
+    again <= eachChild(index, source, words, dir, check_jobs, stop, compile_root)
+    checked_again = eachAsideError(again, aside_errors)
+    await compileFixComplete(
+      one.fix_pending
+      said.attempted,
+      checked_again.status == 0
+      said.stopping_rule
+      said.attempt_known
+      limit_hit: said.limit_hit
+    )
+    await relayOut(checked_again.out)
+    await relay(checked_again.err)
+    // The program keeps its first check's measures, so each program is
+    // counted once in the parent's record (`eachMeasuresSent`): the check
+    // again after a fix hands nothing off.
+    now results[index] = EachDone(...checked_again, measures: one.measures)
+    if checked_again.status == 0: now passed_after_fix = true
+  // Any source the signal stopped us before considering was never repaired.
+  // Completed entries above have no pending IDs left, so this cannot duplicate.
+  for remaining in results.values():
+    await compileFixComplete(remaining.fix_pending, false, false)
+  passed_after_fix
+
+// The measures `texts` hold (each a child's handed-off file, as
+// timings_log.lsc writes them: "<kind> <name> <value>" lines), summed by
+// kind and name and sent to `to` once each, in the order first seen. A
+// line that is not a measure is skipped.
+fn eachMeasuresSent(texts: List<str>, to: Channel<Measure>):
+  mut sums = Map<str, int>()
+  mut order: List<str> = []
+  for text in texts:
+    for line in text.split("\n"):
+      words = line.split(" ")
+      if words.length() != 3: continue
+      kind = words.get(0) ?: ""
+      if not ["phase", "count", "cache"].contains(kind): continue
+      value = diagU64(words.get(2) ?: "") ?: continue
+      key = f'${kind} ${timingsLabel(words.get(1) ?: "", 64)}'
+      if had := sums.get(key):
+        now sums[key] = had.add(value, saturate)
+      else:
+        now sums[key] = value
+        now order.push(key)
+  for key in order:
+    parts = key.split(" ")
+    await measure(to, parts.get(0) ?: "", parts.get(1) ?: "", sums.get(key) ?: 0)

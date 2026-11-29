@@ -1,0 +1,471 @@
+// How runtime/io.lsc reaches a checked path (docs/m11-files.md,
+// "Narrowing", item 5). Each call opens the path's directory in one
+// openat2 that refuses a link anywhere on the way (`parentOf`), and
+// `resolve` answers a path with no link on it from one openat2 too
+// (`quickResolve`). Where openat2 fails for any reason, both fall back to
+// the walk they replaced, which opens or looks at one name at a time from
+// the root, so the walk's answer is the only one there is.
+//
+// The transcript is every answer of `fs.readTextStrict`, `fs.readBytes`,
+// `fs.info`, `fs.realPath`, `fs.list` and `fs.writeText` for paths that
+// go through a link in the middle, out through `..`, through /proc's
+// magic links, through a link at the last name, past a missing name or
+// a file, with an empty name, and relative to the working directory;
+// each with no narrowing, under `fs.under` of a folder, and under
+// `fs.under("/")`. The cases below check what must hold of it on every
+// target: nothing outside the narrowing is read, listed or written.
+//
+// Then, on Linux, the same transcript again in a fresh process of this
+// test build run under strace with every openat2 made to fail, once as a
+// kernel before 5.6 or a seccomp filter fails it (ENOSYS) and once as
+// another seccomp filter does (EPERM); after either the runtime stops
+// asking, so strace injects exactly one. Each must be the first transcript, byte for
+// byte, and strace's log must show the failures it injected, so the walk
+// really ran. Where strace can't run (macOS, or a Linux host without it),
+// those two are skipped: on macOS every call walks already. Native only:
+// it tests the native runtime's calls and reads /proc.
+// targets: native
+import lsc/testing.{expect, TestFailure}
+
+// A step of a test's setup that failed.
+error struct PathWalkFailure:
+  message: str
+
+// The tree, under a fresh temporary folder's real path `root`:
+// jail/a/b/c/d/e/f.txt ("inside"), with a link at its last name
+// (jail/a/b/c/d/e/l.txt -> f.txt); outside/f.txt ("outside") and
+// outside/a/b/c/d/e/f.txt ("outside deep"); jail/link -> ../outside, a
+// link in the middle that leads out; jail/deep -> a/b, one that stays in;
+// jail/s/x/f.txt ("searched"), where jail/s may be searched and not read
+// (0311); and jail/n, which may not be searched (0600).
+fn pwTree[fs.write](root: str) -> null | PathWalkFailure:
+  for dir in [
+    root + "/jail/a/b/c/d/e",
+    root + "/outside/a/b/c/d/e",
+    root + "/jail/s/x",
+    root + "/jail/n"
+  ]:
+    made <= fs.makeDirs(dir, mode: 0o700)
+    if made is IoError: return PathWalkFailure(message: f'making ${dir}: ${made.message}')
+  files = [
+    [root + "/jail/a/b/c/d/e/f.txt", "inside"],
+    [root + "/outside/f.txt", "outside"],
+    [root + "/outside/a/b/c/d/e/f.txt", "outside deep"],
+    [root + "/jail/s/x/f.txt", "searched"]
+  ]
+  for pair in files:
+    path = pair.get(0) ?: ""
+    wrote <= fs.writeText(path, pair.get(1) ?: "")
+    if wrote is IoError: return PathWalkFailure(message: f'writing ${path}: ${wrote.message}')
+  links = [
+    ["f.txt", root + "/jail/a/b/c/d/e/l.txt"],
+    ["../outside", root + "/jail/link"],
+    ["a/b", root + "/jail/deep"]
+  ]
+  for pair in links:
+    path = pair.get(1) ?: ""
+    linked <= fs.symlink(pair.get(0) ?: "", path)
+    if linked is IoError: return PathWalkFailure(message: f'linking ${path}: ${linked.message}')
+  for pair in [[root + "/jail/s", "search"], [root + "/jail/n", "none"]]:
+    dir = pair.get(0) ?: ""
+    mode = if pair.get(1) == "search": 0o311 else: 0o600
+    changed <= fs.chmod(dir, mode: mode)
+    if changed is IoError: return PathWalkFailure(message: f'chmod ${dir}: ${changed.message}')
+  null
+
+// An error as the transcript shows it: its member, then its message.
+fn pwError(e: IoError) -> str:
+  member = (
+    if e is SandboxError:
+      "sandbox"
+    elif e is NotFoundError:
+      "notFound"
+    elif e is NotDirError:
+      "notDir"
+    elif e is PermissionError:
+      "permission"
+    elif e is IsDirError:
+      "isDir"
+    elif e is IsLinkError:
+      "isLink"
+    else:
+      "other"
+  )
+  f'error ${member}: ${e.message}'
+
+fn pwRead[fs.read](path: str) -> str:
+  r <= fs.readTextStrict(path)
+  if r is IoError: return pwError(r)
+  "read " + r
+
+fn pwBytes[fs.read](path: str) -> str:
+  r <= fs.readBytes(path)
+  if r is IoError: return pwError(r)
+  "bytes " + r.textLossy()
+
+fn pwInfo[fs.read](path: str) -> str:
+  r <= fs.info(path)
+  if r is IoError: return pwError(r)
+  f'info ${r.kind} ${r.size}'
+
+fn pwReal[fs.read](path: str) -> str:
+  r <= fs.realPath(path)
+  if r is IoError: return pwError(r)
+  "real " + r
+
+fn pwList[fs.read](path: str) -> str:
+  r <= fs.list(path)
+  if r is IoError: return pwError(r)
+  "list " + r.join(" ")
+
+fn pwWrite[fs.write](path: str) -> str:
+  r <= fs.writeText(path, "written")
+  if r is IoError: return pwError(r)
+  "wrote"
+
+// Every call on `path` with the file system it is given, one line each,
+// after `label`, with `root` spelled ROOT, so two trees' transcripts
+// compare. The directory calls take the path less its last name.
+fn pwCalls[fs](label: str, path: str, root: str) -> List<str>:
+  dir = path.slice(0, path.lastIndexOf("/") ?: 0) ?: path
+  mut lines: List<str> = []
+  read <= pwRead(path)
+  now lines.push(f'${label} readTextStrict: ${read}')
+  bytes <= pwBytes(path)
+  now lines.push(f'${label} readBytes: ${bytes}')
+  info <= pwInfo(path)
+  now lines.push(f'${label} info: ${info}')
+  real <= pwReal(path)
+  now lines.push(f'${label} realPath: ${real}')
+  listed <= pwList(dir)
+  now lines.push(f'${label} list: ${listed}')
+  wrote <= pwWrite(dir + "/w.txt")
+  now lines.push(f'${label} writeText: ${wrote}')
+  lines.map(line => line.replace(root, "ROOT"))
+
+// The paths, each with its label. `cwd` is the working directory's real
+// path: "relative" climbs from it to the root with `..` and comes down
+// to the file again, so `resolve` starts from getcwd's text.
+fn pwPaths(root: str, cwd: str) -> List<List<str>>:
+  jail = root + "/jail"
+  deep = "/a/b/c/d/e/f.txt"
+  let up = ""
+  for part in cwd.split("/"):
+    if part != "": now up = up + "../"
+  // 4,089 or 4,090 bytes for "long-relative", which `resolve` takes, and
+  // with the working directory before it past 4,096.
+  relative = up + (jail.slice(1, jail.length()) ?: "")
+  [
+    ["deep", jail + deep],
+    ["dots", jail + "/a/b/../b/./c/d/e/f.txt"],
+    ["empty", jail + "//a/b/c//d/e/f.txt"],
+    ["link-out", jail + "/link" + deep],
+    ["link-in", jail + "/deep/c/d/e/f.txt"],
+    ["leaf-link", jail + "/a/b/c/d/e/l.txt"],
+    ["dotdot-out", jail + "/a/../../outside/f.txt"],
+    ["missing", jail + "/a/b/x/d/e/f.txt"],
+    ["file-mid", jail + deep + "/g.txt"],
+    ["proc-in", "/proc/self/root" + jail + deep],
+    ["proc-out", "/proc/self/root" + root + "/outside" + deep],
+    ["proc-cwd", "/proc/self/cwd/" + up + (jail.slice(1, jail.length()) ?: "") + deep],
+    ["relative", up + (jail.slice(1, jail.length()) ?: "") + deep],
+    ["above-root", "/../../.." + jail + deep],
+    ["searched", jail + "/s/x/f.txt"],
+    ["unsearchable-dotdot", jail + "/n/../a/b/c/d/e/f.txt"],
+    ["long", jail + "/.".repeat((4000 - jail.length() - deep.length()) / 2) + deep],
+    ["long-relative", relative + "/.".repeat((4090 - relative.length() - deep.length()) / 2) + deep]
+  ]
+
+// The whole transcript: each path's calls with no narrowing, under
+// `fs.under(root/jail)` and under `fs.under("/")`. Each call that writes
+// writes `w.txt` beside the path, so the calls before it read the tree
+// as `pwTree` made it only on the first pass; every pass sees the same
+// tree in every run of it.
+fn pwTranscript[fs](root: str, cwd: str) -> List<str>:
+  jail = root + "/jail"
+  mut lines: List<str> = []
+  for pair in pwPaths(root, cwd):
+    label = pair.get(0) ?: ""
+    path = pair.get(1) ?: ""
+    whole <= pwCalls(label + " whole", path, root)
+    for line in whole:
+      now lines.push(line)
+    narrowed <= pwCalls[fs.under(jail)](label + " jail", path, root)
+    for line in narrowed:
+      now lines.push(line)
+    rooted <= pwCalls[fs.under("/")](label + " root", path, root)
+    for line in rooted:
+      now lines.push(line)
+  lines
+
+// A fresh tree's real root.
+fn pwRoot[fs]() -> str | PathWalkFailure:
+  made <= fs.makeTempDir("lsc-path-walk-")
+  if made is IoError: return PathWalkFailure(message: f'a temporary folder: ${made.message}')
+  real <= fs.realPath(made)
+  if real is IoError: return PathWalkFailure(message: f'its real path: ${real.message}')
+  await pwTree(real)!
+  real
+
+// The tree at `root` removed, its two directories that can't be
+// searched or listed made so first.
+fn pwDrop[fs](root: str) -> null | PathWalkFailure:
+  for dir in [root + "/jail/s", root + "/jail/n"]:
+    _ <= fs.chmod(dir, mode: 0o700)
+  gone <= fs.removeTree(root)
+  if gone is TreeError: return PathWalkFailure(message: f'removing ${root}: ${gone.message}')
+  null
+
+fn pwCwd[fs.read]() -> str | PathWalkFailure:
+  real <= fs.realPath(".")
+  if real is IoError: return PathWalkFailure(message: f'the working directory: ${real.message}')
+  real
+
+// The line of `lines` that starts with `start`, or "".
+fn pwLine(lines: List<str>, start: str) -> str:
+  for line in lines:
+    if line.startsWith(start): return line
+  ""
+
+fn pwHas(lines: List<str>, start: str, want: str) -> null | TestFailure:
+  line = pwLine(lines, start)
+  expect(line == start + want, f'expected "${start}${want}", got "${line}"')
+
+// What the transcript must say on every target, fast way or walk: what
+// lies inside is reached, and nothing outside is under the narrowing.
+describe "path walk" [fs, env, proc, log]:
+  it "reaches a deep file inside the narrowing, by every spelling":
+    root <= pwRoot()!
+    cwd <= pwCwd()!
+    lines <= pwTranscript(root, cwd)
+    await pwDrop(root)!
+    for label in [
+      "deep"
+      "dots"
+      "empty"
+      "link-in"
+      "leaf-link"
+      "relative"
+      "above-root"
+      "long"
+      "long-relative"
+      "unsearchable-dotdot"
+    ]:
+      for cap in ["whole", "jail", "root"]:
+        pwHas(lines, f'${label} ${cap} readTextStrict: ', "read inside")!
+        pwHas(lines, f'${label} ${cap} readBytes: ', "bytes inside")!
+        pwHas(lines, f'${label} ${cap} realPath: ', "real ROOT/jail/a/b/c/d/e/f.txt")!
+
+  it "refuses a link in the middle that leads out, and follows it with no narrowing":
+    root <= pwRoot()!
+    cwd <= pwCwd()!
+    lines <= pwTranscript(root, cwd)
+    await pwDrop(root)!
+    for call in ["readTextStrict", "readBytes", "info", "realPath", "list", "writeText"]:
+      pwHas(lines, f'link-out jail ${call}: ', "error sandbox: permission denied")!
+    pwHas(lines, "link-out whole readTextStrict: ", "read outside deep")!
+    pwHas(lines, "link-out root readTextStrict: ", "read outside deep")!
+
+  it "refuses .. out of the narrowing":
+    root <= pwRoot()!
+    cwd <= pwCwd()!
+    lines <= pwTranscript(root, cwd)
+    await pwDrop(root)!
+    for call in ["readTextStrict", "readBytes", "info", "realPath", "list", "writeText"]:
+      pwHas(lines, f'dotdot-out jail ${call}: ', "error sandbox: permission denied")!
+    pwHas(lines, "dotdot-out whole readTextStrict: ", "read outside")!
+
+  it "follows /proc's magic links by their text, and refuses one that leads out":
+    here <= fs.info("/proc/self/root")
+    if here is IoError: return null
+    root <= pwRoot()!
+    cwd <= pwCwd()!
+    lines <= pwTranscript(root, cwd)
+    await pwDrop(root)!
+    for cap in ["whole", "jail", "root"]:
+      pwHas(lines, f'proc-in ${cap} readTextStrict: ', "read inside")!
+      pwHas(lines, f'proc-cwd ${cap} readTextStrict: ', "read inside")!
+    for call in ["readTextStrict", "readBytes", "info", "realPath", "list", "writeText"]:
+      pwHas(lines, f'proc-out jail ${call}: ', "error sandbox: permission denied")!
+    pwHas(lines, "proc-out whole readTextStrict: ", "read outside deep")!
+
+  it "writes nothing outside the narrowing":
+    root <= pwRoot()!
+    cwd <= pwCwd()!
+    _ <= pwTranscript[fs.under(root + "/jail")](root, cwd)
+    for dir in [root + "/outside", root + "/outside/a/b/c/d/e"]:
+      names <= fs.list(dir)
+      if names is IoError:
+        expect(false, f'listing ${dir}: ${names.message}')!
+      else:
+        expect(not names.contains("w.txt"), f'${dir} gained w.txt')!
+    await pwDrop(root)!
+
+  it "fails a missing name and a file in the middle as with no narrowing":
+    root <= pwRoot()!
+    cwd <= pwCwd()!
+    lines <= pwTranscript(root, cwd)
+    await pwDrop(root)!
+    for cap in ["whole", "jail", "root"]:
+      missing = pwLine(lines, f'missing ${cap} info: ')
+      expect(missing.contains("error notFound"), missing)!
+      file_mid = pwLine(lines, f'file-mid ${cap} info: ')
+      expect(file_mid.contains("error "), file_mid)!
+
+  // Run only in the fresh process `pwUnderStrace` starts, which names
+  // the file it writes the transcript to in LSC_PATH_WALK_OUT.
+  it "writes its transcript for a run under strace":
+    out = env.get("LSC_PATH_WALK_OUT") catch null
+    if out is null: return null
+    root <= pwRoot()!
+    cwd <= pwCwd()!
+    lines <= pwTranscript(root, cwd)
+    await pwDrop(root)!
+    wrote <= fs.writeText(out, lines.join("\n") + "\n")
+    if wrote is IoError: expect(false, f'writing ${out}: ${wrote.message}')!
+
+  // Run only in the fresh process `pwFastOnly` starts, on the tree it
+  // names in LSC_PATH_WALK_ROOT.
+  it "reads link-free paths for a run under strace":
+    root = env.get("LSC_PATH_WALK_ROOT") catch null
+    if root is null: return null
+    cwd <= pwCwd()!
+    for pair in pwPaths(root, cwd):
+      label = pair.get(0) ?: ""
+      if label == "deep" or label == "dots" or label == "relative" or label == "long":
+        path = pair.get(1) ?: ""
+        read <= pwRead(path)
+        expect(read == "read inside", f'${label}: ${read}')!
+        info <= pwInfo(path)
+        expect(info.startsWith("info file"), f'${label}: ${info}')!
+
+  it "reaches link-free paths with openat2 alone":
+    await pwFastOnly()!
+
+  it "gives the same transcript when openat2 is missing (ENOSYS)":
+    await pwUnderStrace("ENOSYS")!
+
+  it "gives the same transcript when seccomp refuses openat2 (EPERM)":
+    await pwUnderStrace("EPERM")!
+
+// strace's path, where one at /usr/bin or /bin injects a failure into
+// /bin/true's openat2 calls and exits 0; else "", after saying on standard
+// error that the case is skipped, or, with LSC_REQUIRE_STRACE=1 (as
+// tests/support/strace_tool.rs reads it), a failure.
+fn pwStrace[fs.read, proc, env, log](what: str) -> str | TestFailure:
+  for path in ["/usr/bin/strace", "/bin/strace"]:
+    found <= fs.exists(path)
+    if found is bool and found:
+      probe <= proc.output(
+        path
+        args: ["-f", "-o", "/dev/null", "-e", "inject=openat2:error=ENOSYS", "/bin/true"]
+        timeout_ms: 30000
+      )
+      if probe is not IoError and probe.status == 0: return path
+  required = env.get("LSC_REQUIRE_STRACE") catch null
+  if required == "1":
+    return TestFailure(
+      message: f'no strace that runs here, for ${what}, and LSC_REQUIRE_STRACE=1 is set'
+      at: "path_walk.test.lsc"
+    )
+  _ <= log.err(f'path_walk: skipped ${what}: no strace that runs here')
+  ""
+
+// The paths that have no link on them, read in a fresh process of this
+// build under strace with no failure injected: each name must be reached
+// by openat2 (some succeed) and never by the walk, whose opens of each
+// directory are openat calls with O_PATH. The 4 paths are each read and
+// looked at: a read of an unnarrowed path opens it in one openat2
+// (`openTextDirect`), where it took 2 before, and a look still takes 2
+// (`quickResolve`'s O_PATH openat2, then the directory's), so at least
+// 4 + 8 = 12, which also pins that the looks still open with openat2.
+// Skipped as `pwStrace` says.
+fn pwFastOnly[fs, proc, env, log]() -> null | TestFailure | PathWalkFailure:
+  self_exe <= fs.realPath("/proc/self/exe")
+  if self_exe is IoError: return null
+  strace <= pwStrace("the openat2-only run")!
+  if strace == "": return null
+  root <= pwRoot()!
+  log_file = root + "/strace-fast.log"
+  run <= proc.output(
+    strace
+    args: [
+      "-f"
+      "-o"
+      log_file
+      "-e"
+      "trace=openat,openat2"
+      self_exe
+      "--name"
+      "path walk reads link-free paths for a run under strace"
+    ]
+    env: [f'LSC_PATH_WALK_ROOT=${root}']
+    timeout_ms: 120000
+  )
+  if run is IoError: return PathWalkFailure(message: f'${strace} did not start: ${run.message}')
+  expect(
+    run.status == 0
+    f'the run under strace gave ${run.status}:\n${run.stderr.textLossy()}${run.stdout.textLossy()}'
+  )!
+  traced <= fs.readTextStrict(log_file)
+  if traced is IoError: return PathWalkFailure(message: f'the strace log: ${traced.message}')
+  await pwDrop(root)!
+  lines = traced.split("\n")
+  fast = lines.filter(line => line.contains("openat2(") and not line.contains(" = -")).length()
+  walked = lines.filter(line => line.contains("openat(") and line.contains("O_PATH"))
+  expect(fast >= 12, f'only ${fast} openat2 calls opened a path: 4 reads at 1 and 4 looks at 2')!
+  expect(walked.length() == 0, f'the walk ran: ${walked.join("\n")}')
+
+// The transcript of a fresh process of this build in which strace fails
+// every openat2 with `errno`, against this process's own; and strace's
+// log must show exactly one injected failure, since the runtime then
+// remembers it has no openat2 and asks no more. Skipped as `pwStrace`
+// says, and where there is no /proc.
+fn pwUnderStrace[fs, proc, env, log](errno: str) -> null | TestFailure | PathWalkFailure:
+  self_exe <= fs.realPath("/proc/self/exe")
+  if self_exe is IoError: return null
+  strace <= pwStrace(f'the run with openat2 failing (${errno})')!
+  if strace == "": return null
+  root <= pwRoot()!
+  cwd <= pwCwd()!
+  out = root + "/walk-" + errno + ".txt"
+  log_file = root + "/strace-" + errno + ".log"
+  run <= proc.output(
+    strace
+    args: [
+      "-f"
+      "-o"
+      log_file
+      "-e"
+      "trace=openat2"
+      "-e"
+      f'inject=openat2:error=${errno}'
+      self_exe
+      "--name"
+      "path walk writes its transcript for a run under strace"
+    ]
+    env: [f'LSC_PATH_WALK_OUT=${out}']
+    timeout_ms: 120000
+  )
+  if run is IoError: return PathWalkFailure(message: f'${strace} did not start: ${run.message}')
+  stderr = run.stderr.textLossy()
+  traced <= fs.readTextStrict(log_file)
+  if traced is IoError:
+    return PathWalkFailure(message: f'the strace log: ${traced.message}\n${stderr}')
+  expect(
+    run.status == 0
+    f'the run under strace gave ${run.status}:\n${run.stderr.textLossy()}${run.stdout.textLossy()}'
+  )!
+  injected = traced.split("\n").filter(line => line.contains("(INJECTED)")).length()
+  expect(injected == 1, f'strace injected ${injected} openat2 failures (${errno}), want exactly 1')!
+  walked <= fs.readTextStrict(out)
+  if walked is IoError: return PathWalkFailure(message: f'the walk transcript: ${walked.message}')
+  await pwDrop(root)!
+  fresh <= pwRoot()!
+  lines <= pwTranscript(fresh, cwd)
+  await pwDrop(fresh)!
+  mine = lines.join("\n") + "\n"
+  expect(
+    walked == mine
+    f'the walk under ${errno} differs:\n--- walk\n${walked}--- openat2\n${mine}'
+  )

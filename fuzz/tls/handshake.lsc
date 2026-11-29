@@ -1,0 +1,1098 @@
+// The handshake and session target (docs/l8-tls.md, part 8): a test
+// server's flight, built from the key schedule, mutated at one of ten
+// levels, cut into records and fed to lib/tls_client's state machine in
+// chunks; then, when the handshake completes, a session of records the
+// server seals. Half the offers hold a P-256 key beside the X25519 one,
+// as `connect`'s do, and the server answers most of those on secp256r1,
+// so both groups' paths get the mutated flights.
+//
+// What a run feeds the client is a plan (`FzHsPlan`, `FzSessPlan`), which
+// `fzRunHandshake` and `fzRunSession` carry out. A run of the fuzzer makes
+// the plans from its generator and checks the outcome against the
+// server's model; `replay` (main.lsc) reads a plan back from a file and
+// carries it out the same way, so a minimised input is the same input.
+//
+// The server's model is the auditor's (Nov 5), with its three faults
+// fixed, so that every report is the client's:
+//
+// 1. bytes after the server's Finished, in records of their own, are not
+//    the handshake's: the client completes at the Finished and leaves
+//    them, and the chunks not yet fed, to the session, which must then
+//    give no data;
+// 2. the server sends its KeyUpdate before any record that would leave no
+//    room for one under the client's limit, and never splits a message
+//    across records where the limit leaves no room for the pieces and the
+//    KeyUpdate after them;
+// 3. a sealed record broken on the wire whose bytes are still the whole
+//    record (a mutation that changed nothing, or bytes after it) is still
+//    the server's data.
+//
+// The checks, each a line that starts with VIOLATION:
+//
+// 1. a completed handshake read the server's own messages, up to its
+//    Finished;
+// 2. the client's last flight opens under the client's handshake key and
+//    is the one the server expects;
+// 3. a leaf that a mutation changed is never trusted (the real hooks);
+// 4. the ALPN protocol is one the client offered;
+// 5. a client that fails sends its alert, under the key in use;
+// 6. a session reads only data the server sent, in order; a clean one
+//    reads all of it and ends as the model says: at the end of the bytes,
+//    at close_notify, at a fatal alert, or with unexpected_message at the
+//    33rd record in a row with no data;
+// 7. every record the client seals opens on the server's side, in order,
+//    within the record limit;
+// 8. no error message holds a control byte (decision 8).
+
+import tls
+import tls.{TlsError, safeText}
+
+// ---------------------------------------------------------------------
+// Plans.
+
+// What the client is given for one handshake.
+struct FzHsPlan:
+  offer: Offer
+  host: str
+  alpn: List<str>
+  // The real hooks, with the fuzzer's own PKI, or the stubs.
+  real: bool
+  // The server's bytes, each fed with one call of `feed`.
+  chunks: List<Bytes>
+
+// What the client is given after the handshake.
+struct FzSessPlan:
+  // The server's bytes, each given with one call of `received`.
+  chunks: List<Bytes>
+  // The `max` of each `takePlain`, in order, again from the first when
+  // all are used.
+  takes: List<int>
+  // The data the client writes after each chunk, empty for none.
+  writes: List<Bytes>
+
+// How a handshake ended: D done, F failed (the alert and message), I
+// incomplete when the bytes ran out, S failed to start.
+struct FzHsRun:
+  outcome: str
+  hs: Handshake
+  // The chunks the handshake did not feed: the session's first.
+  rest: List<Bytes>
+  // What the client sent after its ClientHello.
+  output: Bytes
+
+fn fzConfig(plan: FzHsPlan, pki: FzPki) -> Config:
+  if plan.real: return config(tls.Roots(certificates: [pki.root], skipped: [])).withAlpn(plan.alpn)
+  testConfig().withAlpn(plan.alpn)
+
+// The time an offer carries, as `connect` puts the clock's in it: the real
+// hooks check the fuzzer's PKI at `testNow()`; the stub reads no time, so
+// it gets the trace's.
+fn fzOfferNow(real: bool) -> int:
+  if real: testNow() else: traceNow()
+
+// The client zeroes its private keys once the ServerHello is taken, and
+// `Bytes.wipe` reaches every holder of their storage (lib/tls_client's
+// record.lsc, `wipeBytes`), so it gets copies of them: the plan keeps the
+// keys that `dump` writes after the run.
+fn fzStart(plan: FzHsPlan, pki: FzPki) -> Handshake | TlsError:
+  offer = Offer(
+    ...plan.offer
+    private_key: plan.offer.private_key.slice(0) ?: fzNone()
+    p256_private_key: plan.offer.p256_private_key.slice(0) ?: fzNone()
+  )
+  startHandshake(offer, plan.host, fzConfig(plan, pki))
+
+fn fzRunHandshake(mut hs: Handshake, plan: FzHsPlan) -> FzHsRun:
+  let i = 0
+  let outcome = "I"
+  for chunk in plan.chunks:
+    now i = i + 1
+    fed = feed(mut hs, chunk)
+    if fed is TlsError:
+      now outcome = "F" + fed.alert.text() + ":" + fed.message
+      break
+    if handshakeDone(hs):
+      now outcome = "D"
+      break
+  mut rest: List<Bytes> = []
+  let j = 0
+  for chunk in plan.chunks:
+    if j >= i: now rest.push(chunk)
+    now j = j + 1
+  output = takeOutput(mut hs)
+  FzHsRun(outcome: outcome, hs: hs, rest: rest, output: output)
+
+// How a session ended: "ok" when the bytes ran out, "closed" at
+// close_notify, "A<alert>" at the server's alert, "E<alert>:<message>" at
+// the client's error; the data it read, and the records it sealed.
+struct FzSessRun:
+  result: str
+  got: Bytes
+  client_out: Bytes
+
+fn fzRunSession(hs: Handshake, plan: FzSessPlan) -> FzSessRun:
+  mut rx = receiving(hs.app_read, hs.input)
+  mut tx = sending(hs.app_write)
+  mut got = Bytes.withCapacity(4096)
+  mut client_out = Bytes.withCapacity(4096)
+  let result = "ok"
+  let finished = false
+  let take = 0
+  let k = 0
+  for chunk in plan.chunks:
+    if finished: break
+    received(mut rx, chunk)
+    let more = true
+    let inner = 0
+    while more and inner < 100000:
+      now inner = inner + 1
+      max = plan.takes.get(take) ?: 16384
+      now take = if take.add(1, saturate) < plan.takes.length(): take.add(1, saturate) else: 0
+      given = takePlain(mut rx, max)
+      if given is Bytes:
+        now got.append(given)
+        continue
+      if rx.ended:
+        now result = "closed"
+        now finished = true
+        break
+      step = advance(mut rx)
+      if step is ServerAlert:
+        now result = "A" + step.alert.text()
+        now finished = true
+        break
+      if step is TlsError:
+        now result = "E" + step.alert.text() + ":" + step.message
+        sealed = sealAlert(mut tx, step.alert)
+        if sealed is Bytes: now client_out.append(sealed)
+        now finished = true
+        break
+      owed = rx.owe
+      if owed > 0:
+        now rx.owe = 0
+        ku = sealKeyUpdate(mut tx, owed == 2)
+        if ku is Bytes: now client_out.append(ku)
+      now more = step
+    write = plan.writes.get(k) ?: fzNone()
+    if write.length() > 0 and not finished:
+      w = sealData(mut tx, write)
+      if w is Bytes: now client_out.append(w)
+    now k = k + 1
+  let left = takePlain(mut rx, 100000000)
+  if left is Bytes: now got.append(left)
+  FzSessRun(result: result, got: got, client_out: client_out)
+
+// ---------------------------------------------------------------------
+// The server.
+
+struct FzServer:
+  sh: Bytes
+  // The messages after the ServerHello, as the server made them and
+  // hashed them.
+  messages: List<Bytes>
+  hs_key: Bytes
+  hs_iv: Bytes
+  client_hs: tls.TrafficKeys
+  server_app_secret: Bytes
+  client_app_secret: Bytes
+  suite: int in 0..65535
+  // The client's last flight as the server expects it: an empty
+  // Certificate after a CertificateRequest, then the Finished.
+  client_flight: Bytes
+
+fn fzServerScalar() -> Bytes:
+  hash.sha256("lsc/tls fuzz server key".bytes()).finish()
+
+// The server's secp256r1 private key: a hash, so below n but for a chance
+// of about 2^-32, which this one is not (`crypto.p256PublicKey` takes it).
+fn fzServerP256Scalar() -> Bytes:
+  hash.sha256("lsc/tls fuzz server P-256 key".bytes()).finish()
+
+// The ServerHello, its key share on secp256r1 (group 23, a 65-byte
+// uncompressed point) with `p256`, else on X25519 (group 29, 32 bytes).
+fn fzServerHello(mut r: FzRng, offer: Offer, suite: int in 0..65535, p256: bool) -> Bytes:
+  mut share = Bytes.withCapacity(69)
+  if p256:
+    server_point = crypto.p256PublicKey(fzServerP256Scalar())
+    now share.pushU16Be(uint16(23))
+    if server_point is Bytes: now share.append(fzLen16(server_point))
+  else:
+    server_public = tls.x25519Base(fzServerScalar())
+    now share.pushU16Be(uint16(29))
+    if server_public is Bytes: now share.append(fzLen16(server_public))
+  exts = fzExt(43, fzHex("0304")) + fzExt(51, share)
+  serverHelloOf(771, fzRandomBytes(mut r, 32), offer.session_id, suite, exts)
+
+// The secret the server agrees with `offer`'s client: on secp256r1 with
+// `p256`, from the point of the offer's P-256 key, else on X25519; or
+// why it could not.
+fn fzAgreed(offer: Offer, p256: bool) -> Bytes | str:
+  if p256:
+    client_point = crypto.p256PublicKey(offer.p256_private_key)
+    if client_point is crypto.CryptoError: return client_point.message
+    p256_shared = crypto.p256Ecdh(fzServerP256Scalar(), client_point)
+    if p256_shared is crypto.CryptoError: return p256_shared.message
+    return p256_shared
+  client_public = tls.x25519Base(offer.private_key)
+  if client_public is tls.X25519Error: return client_public.message
+  shared = tls.x25519(fzServerScalar(), client_public)
+  if shared is tls.X25519Error: return shared.message
+  shared
+
+// The certificate entries of a Certificate message: each certificate, then
+// an empty extension block.
+fn fzCertificateMessage(chain: List<Bytes>) -> Bytes:
+  mut entries = Bytes.withCapacity(4096)
+  for der in chain:
+    now entries.append(fzLen24(der) + fzLen16(fzNone()))
+  fzMsg(11, fzLen8(fzNone()) + fzLen24(entries))
+
+// The first certificate of a Certificate message, or null when the
+// message does not hold one where the client reads it.
+fn fzLeafOf(message: Bytes) -> Bytes | null:
+  if message.get(0) != uint8(11): return null
+  context = int(message.get(4) ?: return null)
+  at = 5 + context + 3
+  length = (
+    int(message.get(at) ?: return null) * 65536
+    + int(message.get(at + 1) ?: return null) * 256
+    + int(message.get(at + 2) ?: return null)
+  )
+  message.slice(at + 3, at + 3 + length)
+
+// The server's flight for the ClientHello `ch`: EncryptedExtensions with
+// `ee_exts`, a CertificateRequest when `request`, the Certificate of
+// `chain`, a CertificateVerify by `scheme`, and the Finished. `mutate`
+// changes the EncryptedExtensions (1), CertificateRequest (2) or
+// Certificate (3) before the server hashes it; the CertificateVerify is
+// the stub's test signature, or, with `seed`, an Ed25519 signature. With
+// `p256` the server agrees its secret on secp256r1, with the offer's P-256
+// key's point, as `fzServerHello` answered; else on X25519.
+fn fzFlight(
+  mut r: FzRng
+  ch: Bytes
+  offer: Offer
+  sh: Bytes
+  suite: int in 0..65535
+  ee_exts: Bytes
+  request: bool
+  chain: List<Bytes>
+  scheme: int in 0..65535
+  seed: Bytes | null
+  mutate: int
+  p256: bool
+) -> FzServer | str:
+  shared = fzAgreed(offer, p256)
+  if shared is str: return shared
+  mut transcript = hash.sha256(ch)
+  now transcript.update(sh)
+  secrets = tls.handshakeSecrets(shared, transcript.finish())
+  if secrets is tls.KeyScheduleError: return secrets.message
+  key_length = if suite == 4865: 16 else: 32
+  server_hs = tls.trafficKeys(secrets.server, key_length)
+  if server_hs is tls.KeyScheduleError: return server_hs.message
+  client_hs = tls.trafficKeys(secrets.client, key_length)
+  if client_hs is tls.KeyScheduleError: return client_hs.message
+  mut messages: List<Bytes> = []
+  let ee = fzMsg(8, fzLen16(ee_exts))
+  if mutate == 1: now ee = mutateBytes(mut r, ee, fzNone())
+  now messages.push(ee)
+  if request:
+    let cr = fzMsg(13, fzLen8(fzNone()) + fzLen16(fzExt(13, fzLen16(fzHex("0807")))))
+    if mutate == 2: now cr = mutateBytes(mut r, cr, fzNone())
+    now messages.push(cr)
+  let certificate = fzCertificateMessage(chain)
+  if mutate == 3: now certificate = mutateBytes(mut r, certificate, fzNone())
+  now messages.push(certificate)
+  // The CertificateRequest the client reads, if any, from the messages
+  // as changed: a change can take it away or alter its context.
+  asked = fzRequestIn(fzJoin(messages))
+  for m in messages:
+    now transcript.update(m)
+  content = certificateVerifyContent(transcript.finish())
+  leaf = chain.get(0) ?: fzNone()
+  let signature = testSignature(leaf, scheme, content)
+  if seed is Bytes:
+    key = ed25519.key(seed)
+    if key is Ed25519Error: return key.message
+    now signature = key.sign(content)
+  mut cv_body = Bytes.withCapacity(100)
+  now cv_body.pushU16Be(uint16(scheme))
+  now cv_body.append(fzLen16(signature))
+  cv = fzMsg(15, cv_body)
+  now transcript.update(cv)
+  now messages.push(cv)
+  server_verify = tls.finishedData(secrets.server, transcript.finish())
+  if server_verify is tls.KeyScheduleError: return server_verify.message
+  fin = fzMsg(20, server_verify)
+  now transcript.update(fin)
+  now messages.push(fin)
+  app = tls.appSecrets(secrets.master, transcript.finish())
+  if app is tls.KeyScheduleError: return app.message
+  mut client_flight = Bytes.withCapacity(64)
+  if asked is Bytes:
+    empty = fzMsg(11, fzLen8(asked) + fzHex("000000"))
+    now transcript.update(empty)
+    now client_flight.append(empty)
+  client_verify = tls.finishedData(secrets.client, transcript.finish())
+  if client_verify is tls.KeyScheduleError: return client_verify.message
+  now client_flight.append(fzMsg(20, client_verify))
+  FzServer(
+    sh: sh
+    messages: messages
+    hs_key: server_hs.key
+    hs_iv: server_hs.iv
+    client_hs: client_hs
+    server_app_secret: app.server
+    client_app_secret: app.client
+    suite: suite
+    client_flight: client_flight
+  )
+
+// `plain` sealed under the handshake key, cut into records of random
+// sizes with random padding; with `odd`, change_cipher_spec, empty, alert,
+// data and padding-only records between them, and records of a random
+// inner type.
+fn fzFrame(mut r: FzRng, s: FzServer, plain: Bytes, odd: bool) -> Bytes:
+  mut out = Bytes.withCapacity(plain.length().mul(2, saturate).add(1024, saturate))
+  let at = 0
+  let seq = 0
+  mode = below(mut r, 4)
+  while at < plain.length() and seq < 900000:
+    let size = plain.length()
+    if mode == 1:
+      now size = 1 + below(mut r, 8)
+    elif mode == 2:
+      now size = 1 + below(mut r, 300)
+    elif mode == 3:
+      now size = 1 + below(mut r, 16384)
+    end = at.add(size, saturate).min(plain.length()).min(at.add(16384, saturate))
+    piece = fzSlice(plain, at, end)
+    let padding = 0
+    cc_24 = chance(mut r, 20)
+    if cc_24:
+      room = 16384 - piece.length()
+      now padding = below(mut r, room.add(1, saturate)).max(0).min(70000)
+    let kind = 22
+    cc_25 = chance(mut r, 3)
+    if odd and cc_25: now kind = below(mut r, 256)
+    now out.append(
+      sealPadded(s.hs_key, s.hs_iv, seq.min(1000000), kind.max(0).min(255), piece, padding)
+    )
+    now seq = seq + 1
+    now at = end
+    cc_26 = chance(mut r, 10)
+    if odd and cc_26:
+      pick = below(mut r, 8)
+      if pick == 0:
+        now out.append(rawRecord(20, fzHex("01")))
+      elif pick == 1:
+        now out.append(rawRecord(20, fzHex("02")))
+      elif pick == 2:
+        now out.append(seal(s.hs_key, s.hs_iv, seq.min(1000000), 22, fzNone()))
+        now seq = seq + 1
+      elif pick == 3:
+        now out.append(seal(s.hs_key, s.hs_iv, seq.min(1000000), 21, fzHex("0100")))
+        now seq = seq + 1
+      elif pick == 4:
+        now out.append(seal(s.hs_key, s.hs_iv, seq.min(1000000), 23, fzHex("41")))
+        now seq = seq + 1
+      elif pick == 5:
+        now out.append(rawRecord(22, fzHex("0b000000")))
+      elif pick == 6:
+        now out.append(
+          sealPadded(s.hs_key, s.hs_iv, seq.min(1000000), 0, fzNone(), below(mut r, 40).min(70000))
+        )
+        now seq = seq + 1
+      else:
+        now out.append(rawRecord(21, fzHex("0228")))
+  out
+
+// `wire` cut into chunks: whole, a byte each, up to 64 bytes, or up to
+// 20,000 bytes, at most 100,000 chunks (the rest in the last).
+fn fzChunks(mut r: FzRng, wire: Bytes) -> List<Bytes>:
+  mut out: List<Bytes> = []
+  chunking = below(mut r, 4)
+  let at = 0
+  while at < wire.length():
+    let size = wire.length()
+    if out.length() >= 100000:
+      now size = wire.length()
+    // a byte at a time for the first 3,000 bytes, then larger
+    elif chunking == 1:
+      now size = (if at < 3000: 1 else: 1 + below(mut r, 2000))
+    elif chunking == 2:
+      now size = 1 + below(mut r, 64)
+    elif chunking == 3:
+      now size = 1 + below(mut r, 20000)
+    end = at.add(size, saturate).min(wire.length())
+    now out.push(fzSlice(wire, at, end))
+    now at = end
+  out
+
+fn fzAlpnOffer(mut r: FzRng) -> List<str>:
+  k = below(mut r, 4)
+  if k == 0: return []
+  if k == 1: return ["http/1.1"]
+  if k == 2: return ["h2", "http/1.1"]
+  ["x", "h3\n", "spdy/1"]
+
+fn fzEeExts(mut r: FzRng, alpn: List<str>) -> Bytes:
+  let out = fzNone()
+  cc_27 = chance(mut r, 50)
+  if cc_27: now out = out + fzExt(0, fzNone())
+  cc_28 = chance(mut r, 30)
+  if cc_28: now out = out + fzExt(10, fzLen16(fzHex("001d0017")))
+  cc_29 = chance(mut r, 70)
+  if alpn.length() > 0 and cc_29:
+    pick = alpn.get(below(mut r, alpn.length())) ?: "http/1.1"
+    now out = out + fzExt(16, fzLen16(fzLen8(pick.bytes())))
+  cc_30 = chance(mut r, 5)
+  if cc_30: now out = out + fzExt(below(mut r, 65536), fzRandomBytes(mut r, below(mut r, 8)))
+  out
+
+fn fzJoin(parts: List<Bytes>) -> Bytes:
+  let n = 0
+  for p in parts:
+    now n = n.add(p.length(), saturate)
+  mut out = Bytes.withCapacity(n.min(16777216))
+  for p in parts:
+    now out.append(p)
+  out
+
+// Whether `text` holds a control byte, which no message may (the
+// integration's decision 8).
+fn fzControlFree(text: str) -> bool:
+  for x in text.bytes():
+    if x < uint8(32) or x == uint8(127): return false
+  true
+
+// ---------------------------------------------------------------------
+// One handshake target iteration.
+
+struct FzHsCase:
+  plan: FzHsPlan
+  session: FzSessPlan | null
+  outcome: str
+
+// With `dry`, the handshake's plan alone, never run, and no session.
+fn fzHandshakeCase(mut r: FzRng, mut stats: FzStats, pki: FzPki, dry: bool) -> FzHsCase:
+  real = chance(mut r, 35)
+  cc_31 = chance(mut r, 50)
+  session_id = if cc_31: fzRandomBytes(mut r, 32) else: fzNone()
+  small_limit = 2 + below(mut r, 6)
+  cc_32 = chance(mut r, 30)
+  limit = if cc_32: small_limit.min(16777216) else: maxRecordsPerKey()
+  // Half the offers hold a P-256 key too, as `connect`'s always does, so
+  // the ClientHello offers both groups; the rest offer X25519
+  // alone. 32 bytes from the generator are a key below n but for a chance
+  // of about 2^-32, when `startHandshake` refuses it (an S outcome).
+  cc_p256 = chance(mut r, 50)
+  p256_key = if cc_p256: fzRandomBytes(mut r, 32) else: noP256Key()
+  offer = Offer(
+    random: fzRandomBytes(mut r, 32)
+    session_id: session_id
+    private_key: fzRandomBytes(mut r, 32)
+    p256_private_key: p256_key
+    hello: null
+    record_limit: limit.max(2).min(16777216)
+    now_ms: fzOfferNow(real)
+  )
+  alpn = fzAlpnOffer(mut r)
+  hosts = if real:
+    [
+      "example.com"
+      "www.example.com"
+      "EXAMPLE.com"
+      "a.b.example.com"
+      "example.org"
+      "example.com."
+    ]
+  else:
+    ["example.com"]
+  cc_33 = chance(mut r, 70)
+  host = if cc_33: hosts.get(0) ?: "example.com" else: pickText(mut r, hosts, "example.com")
+  plan0 = FzHsPlan(offer: offer, host: host, alpn: alpn, real: real, chunks: [])
+  started = fzStart(plan0, pki)
+  if started is TlsError:
+    return FzHsCase(
+      plan: plan0
+      session: null
+      outcome: "S" + started.alert.text() + ":" + started.message
+    )
+  mut probe = started
+  hello_record = takeOutput(mut probe)
+  ch = fzSlice(hello_record, 5, hello_record.length())
+  cc_34 = chance(mut r, 50)
+  suite = if cc_34: 4865 else: 4867
+  level = below(mut r, 10)
+  // 0-2 clean; 3 the EncryptedExtensions, CertificateRequest or
+  // Certificate changed before the server hashes it; 4-5 a message
+  // changed after; 6 the ServerHello changed before; 7 messages dropped,
+  // repeated, added or swapped; 8 the wire's bytes changed; 9 odd records.
+  mutate = if level == 3: 1 + below(mut r, 3) else: 0
+  let chain: List<Bytes> = []
+  let scheme = 2055
+  let seed: Bytes | null = null
+  if real:
+    cc_35 = chance(mut r, 70)
+    now chain = if cc_35: [pki.leaf, pki.intermediate] else: [pki.leaf, pki.intermediate, pki.root]
+    cc_36 = chance(mut r, 50)
+    if mutate == 3 and cc_36:
+      // a certificate changed by its structure, the message built around it
+      i = below(mut r, chain.length())
+      changed = fzDerMutateSome(mut r, chain.get(i) ?: fzNone(), pki.root)
+      mut next: List<Bytes> = []
+      let j = 0
+      for c in chain:
+        now next.push(if j == i: changed else: c)
+        now j = j + 1
+      now chain = next
+    cc_37 = chance(mut r, 10)
+    if cc_37: now scheme = pickInt(mut r, [1027, 1283, 2052, 1025, 2053], 2055)
+    cc_38 = chance(mut r, 95)
+    now seed = if cc_38: pki.leaf_seed else: fzSeedOf("other")
+  else:
+    cc_39 = chance(mut r, 50)
+    leaf = if cc_39:
+      fzStubMarker() + "a test leaf".bytes()
+    else:
+      fzStubMarker() + fzRandomBytes(mut r, below(mut r, 300))
+    mut stub_chain: List<Bytes> = [leaf]
+    extra = below(mut r, 3)
+    let k = 0
+    while k < extra:
+      now stub_chain.push(fzRandomBytes(mut r, 1 + below(mut r, 40)))
+      now k = k + 1
+    now chain = stub_chain
+    // one in ten a scheme the ClientHello does not offer
+    cc_off = chance(mut r, 10)
+    now scheme = if cc_off:
+      pickInt(mut r, [1025, 2053, 1281, 515, 65535], 1025)
+    else:
+      pickInt(mut r, [1027, 1283, 2052, 2055], 1027)
+  // A server offered both groups answers on secp256r1 four times in five,
+  // so the client's secp256r1 path gets most of those runs and its
+  // X25519 path the rest. The choice is in the ServerHello, so a replay
+  // gets it back from the bytes.
+  cc_p256_answer = chance(mut r, 80)
+  p256 = offersP256(offer) and cc_p256_answer
+  let sh = fzServerHello(mut r, offer, suite, p256)
+  if level == 6: now sh = mutateBytes(mut r, sh, fzNone())
+  ee_exts = fzEeExts(mut r, alpn)
+  server = fzFlight(
+    mut r
+    ch
+    offer
+    sh
+    suite
+    ee_exts
+    chance(mut r, 20)
+    chain
+    scheme.max(0).min(65535)
+    seed
+    mutate
+    p256
+  )
+  if server is str: return FzHsCase(plan: plan0, session: null, outcome: "G:" + server)
+  let messages = server.messages
+  if level == 4 or level == 5:
+    i = below(mut r, messages.length())
+    mut changed: List<Bytes> = []
+    let j = 0
+    for m in messages:
+      if j == i: now changed.push(mutateBytes(mut r, m, fzNone())) else: now changed.push(m)
+      now j = j + 1
+    now messages = changed
+  if level == 7:
+    op = below(mut r, 4)
+    i = below(mut r, messages.length())
+    let mut changed: List<Bytes> = []
+    let j = 0
+    extra_kind = pickInt(mut r, [1, 2, 4, 5, 8, 11, 13, 15, 20, 24, 254], 4)
+    extra = fzMsg(extra_kind, fzRandomBytes(mut r, below(mut r, 40)))
+    for m in messages:
+      if j == i and op == 0:
+        pass
+      elif j == i and op == 1:
+        now changed.push(m)
+        now changed.push(m)
+      elif j == i and op == 2:
+        now changed.push(extra)
+        now changed.push(m)
+      else:
+        now changed.push(m)
+      now j = j + 1
+    if op == 3:
+      mut swapped: List<Bytes> = []
+      let h = 0
+      while h < changed.length():
+        a = changed.get(h) ?: fzNone()
+        b = changed.get(h + 1)
+        if h == i and b is Bytes:
+          now swapped.push(b)
+          now swapped.push(a)
+          now h = h + 2
+        else:
+          now swapped.push(a)
+          now h = h + 1
+      now changed = swapped
+    now messages = changed
+  plain = fzJoin(messages)
+  original = fzJoin(server.messages)
+  odd = level == 9
+  let mut wire = Bytes.withCapacity(plain.length().add(4096, saturate))
+  cc_40 = chance(mut r, 30)
+  if odd and cc_40: now wire.append(rawRecord(20, fzHex("01")))
+  cc_41 = chance(mut r, 10)
+  if cc_41 and server.sh.length() > 2:
+    cut = 1 + below(mut r, server.sh.length() - 1)
+    now wire.append(rawRecord(22, fzSlice(server.sh, 0, cut)))
+    now wire.append(rawRecord(22, fzSlice(server.sh, cut, server.sh.length())))
+  else:
+    now wire.append(rawRecord(22, server.sh))
+  cc_42 = chance(mut r, 70)
+  if session_id.length() > 0 and cc_42: now wire.append(rawRecord(20, fzHex("01")))
+  now wire.append(fzFrame(mut r, server, plain, odd))
+  if level == 8: now wire = mutateBytes(mut r, wire, fzNone())
+  plan = FzHsPlan(...plan0, chunks: fzChunks(mut r, wire))
+  if dry: return FzHsCase(plan: plan, session: null, outcome: "dry")
+  started2 = fzStart(plan, pki)
+  if started2 is TlsError:
+    return FzHsCase(
+      plan: plan
+      session: null
+      outcome: "S" + started2.alert.text() + ":" + started2.message
+    )
+  mut hs = started2
+  takeOutput(mut hs)
+  run = fzRunHandshake(mut hs, plan)
+  let label = (if real: "r" else: "s") + level.text() + " "
+  outcome = run.outcome
+  if outcome.startsWith("F") and not fzControlFree(outcome):
+    return FzHsCase(
+      plan: plan
+      session: null
+      outcome: "VIOLATION: a control byte in " + safeText(outcome.bytes(), 300)
+    )
+  if outcome.startsWith("F") and level != 6 and level != 8:
+    // Check 5: the client's alert, plaintext before the keys change and
+    // sealed under its handshake key after.
+    checked = fzAlertSent(run, server)
+    if checked is str:
+      return FzHsCase(
+        plan: plan
+        session: null
+        outcome: "VIOLATION: " + checked + " (" + label + outcome + ")"
+      )
+  if outcome != "D": return FzHsCase(plan: plan, session: null, outcome: label + outcome)
+  now stats.hs_done = stats.hs_done.add(1, saturate)
+  if p256: now stats.hs_p256_done = stats.hs_p256_done.add(1, saturate)
+  // Check 1: the messages up to the Finished were the server's.
+  if fzSlice(plain, 0, original.length()) != original:
+    return FzHsCase(
+      plan: plan
+      session: null
+      outcome: (
+        "VIOLATION: the handshake completed though its messages differ from the server's ("
+        + label
+        + ")"
+      )
+    )
+  // Check 2: the client's last flight.
+  let flight = run.output
+  if flight.get(0) == uint8(20): now flight = fzSlice(flight, 6, flight.length())
+  opened = openSealed(server.client_hs.key, server.client_hs.iv, 0, flight)
+  if opened is TestFailure:
+    return FzHsCase(
+      plan: plan
+      session: null
+      outcome: "VIOLATION: the client's Finished record does not open: " + opened.message
+    )
+  if opened != server.client_flight + fzHex("16"):
+    return FzHsCase(
+      plan: plan
+      session: null
+      outcome: "VIOLATION: the client's flight is not the one the server expects: " + opened.hex()
+    )
+  // Check 3: the leaf the real hooks trusted is the PKI's own.
+  if real:
+    certificate = server.messages.get(server.messages.length() - 3) ?: fzNone()
+    leaf_seen = fzLeafOf(certificate)
+    if leaf_seen != pki.leaf:
+      return FzHsCase(
+        plan: plan
+        session: null
+        outcome: "VIOLATION: a changed leaf was trusted: " + certificate.hex()
+      )
+  // Check 4: ALPN.
+  chosen = run.hs.alpn
+  if chosen is str and not alpn.contains(chosen):
+    return FzHsCase(
+      plan: plan
+      session: null
+      outcome: "VIOLATION: ALPN " + safeText(chosen.bytes(), 100) + " was not offered"
+    )
+  leftover = run.hs.input.length().add(fzJoin(run.rest).length(), saturate)
+  cc_43 = chance(mut r, 70)
+  if not cc_43: return FzHsCase(plan: plan, session: null, outcome: label + "D+" + leftover.text())
+  sess = fzSessionCase(mut r, mut stats, run, server, leftover)
+  FzHsCase(
+    plan: plan
+    session: sess.plan
+    outcome: label + "D+" + leftover.text() + "/" + sess.outcome
+  )
+
+// The certificate_request_context of the first CertificateRequest in
+// `joined`, handshake messages one after another, or null for none.
+fn fzRequestIn(joined: Bytes) -> Bytes | null:
+  let at = 0
+  while at.add(4, saturate) <= joined.length():
+    kind = joined.get(at) ?: uint8(0)
+    size = (
+      int(joined.get(at.add(1, saturate)) ?: uint8(0)) * 65536
+      + int(joined.get(at.add(2, saturate)) ?: uint8(0)) * 256
+      + int(joined.get(at.add(3, saturate)) ?: uint8(0))
+    )
+    if kind == uint8(13):
+      context_length = int(joined.get(at.add(4, saturate)) ?: uint8(0))
+      from = at.add(5, saturate)
+      return fzSlice(joined, from, from.add(context_length, saturate))
+    now at = at.add(4 + size, saturate)
+  null
+
+// The alert the client sent when it failed, or why it is wrong.
+fn fzAlertSent(run: FzHsRun, server: FzServer) -> null | str:
+  outcome = run.outcome
+  colon = outcome.indexOf(":") ?: return null
+  alert = int.parse(outcome.slice(1, colon) ?: "")
+  if alert is ParseError: return null
+  out = run.output
+  if out.length() == 0 and outcome.contains(":the server sent the alert "): return null
+  if run.hs.write.suite == 0:
+    want = fzHex("1503030002") + fzHex("02") + Bytes([fzByte(alert)])
+    if out != want: return "the client's plaintext alert record is " + out.hex()
+    return null
+  opened = openSealed(server.client_hs.key, server.client_hs.iv, 0, out)
+  if opened is TestFailure: return "the client's alert does not open: " + opened.message
+  want = fzHex("02") + Bytes([fzByte(alert)]) + fzHex("15")
+  if opened != want: return "the client's sealed alert holds " + opened.hex()
+  null
+
+// ---------------------------------------------------------------------
+// The session.
+
+// The server's side: its write secret and count, the client's secret and
+// count as the server reads them, and the model's count of records in a
+// row with no data.
+struct FzPeer:
+  mut s_secret: Bytes
+  mut s_seq: int
+  mut c_secret: Bytes
+  mut c_seq: int
+  suite: int in 0..65535
+  limit: int in 2..16777216
+  // Records and messages in a row with no application data (the
+  // client's `idle`), and whether the 33rd has come: the client fails
+  // there with unexpected_message.
+  mut idle: int
+  mut over: bool
+
+fn fzKeys(secret: Bytes, suite: int) -> tls.TrafficKeys | str:
+  k = tls.trafficKeys(secret, if suite == 4865: 16 else: 32)
+  if k is tls.KeyScheduleError: return k.message
+  k
+
+fn fzSealAs(mut p: FzPeer, kind: int in 0..255, content: Bytes, padding: int in 0..70000) -> Bytes:
+  k = fzKeys(p.s_secret, p.suite)
+  if k is str: return fzNone()
+  out = sealPadded(k.key, k.iv, p.s_seq.max(0).min(1000000), kind, content, padding)
+  now p.s_seq = p.s_seq.add(1, saturate)
+  out
+
+// Counts one record or message with no data, as the client's `spendIdle`
+// does: the 33rd in a row is where the client fails.
+fn fzIdle(mut p: FzPeer):
+  if p.idle >= 32: now p.over = true
+  now p.idle = p.idle.add(1, saturate)
+
+// A KeyUpdate that asks for none back, and the server's key after it.
+fn fzUpdate(mut p: FzPeer) -> Bytes:
+  out = fzSealAs(mut p, 22, fzKeyUpdate(0), 0)
+  fzIdle(mut p)
+  now p.s_secret = tls.nextTrafficSecret(p.s_secret)
+  now p.s_seq = 0
+  out
+
+// The records of `pieces`, each sealed as `kind`, with the KeyUpdate first
+// when they would leave no room for one under the limit (the model's
+// fault 2): after them the next record, a KeyUpdate if need be, is still
+// within it.
+fn fzServerRecords(
+  mut p: FzPeer
+  kind: int in 0..255
+  pieces: List<Bytes>
+  padding: int in 0..70000
+) -> Bytes:
+  mut out = Bytes.withCapacity(1024)
+  if p.s_seq.add(pieces.length(), saturate) >= p.limit: now out.append(fzUpdate(mut p))
+  for piece in pieces:
+    now out.append(fzSealAs(mut p, kind, piece, padding))
+  out
+
+fn fzKeyUpdate(request: int in 0..255) -> Bytes:
+  handshakeMessage(24, Bytes([fzByte(request)]))
+
+fn fzTicket(mut r: FzRng) -> Bytes:
+  early = chance(mut r, 30)
+  body = (
+    fzHex("0000003c01020304")
+    + fzLen8(fzRandomBytes(mut r, below(mut r, 8)))
+    + fzLen16(fzRandomBytes(mut r, 1 + below(mut r, 40)))
+    + fzLen16(if early: fzExt(42, fzHex("00004000")) else: fzNone())
+  )
+  fzMsg(4, body)
+
+// Opens each record the client sent, in order, as the server would,
+// following the client's KeyUpdates: null, or why one does not open.
+fn fzServerReads(mut p: FzPeer, bytes: Bytes) -> str | null:
+  let at = 0
+  let rounds = 0
+  while at < bytes.length() and rounds < 1000000:
+    now rounds = rounds + 1
+    length = int(bytes.u16Be(at.add(3, saturate)) ?: uint16(0))
+    end = at.add(5 + length, saturate)
+    rec = fzSlice(bytes, at, end)
+    now at = end
+    k = fzKeys(p.c_secret, p.suite)
+    if k is str: return k
+    opened = openSealed(k.key, k.iv, p.c_seq.max(0).min(1000000), rec)
+    if opened is TestFailure: return "client record " + p.c_seq.text() + ": " + opened.message
+    now p.c_seq = p.c_seq.add(1, saturate)
+    if p.c_seq > p.limit:
+      return (
+        "the client sealed "
+        + p.c_seq.text()
+        + " records under one key, over its limit "
+        + p.limit.text()
+      )
+    if opened.length() == 6 and opened.get(0) == uint8(24) and opened.get(5) == uint8(22):
+      now p.c_secret = tls.nextTrafficSecret(p.c_secret)
+      now p.c_seq = 0
+  null
+
+struct FzSessCase:
+  plan: FzSessPlan
+  outcome: str
+
+// A session after a completed handshake. Clean, the server sends data,
+// tickets (whole or split), KeyUpdates, alerts and empty records, and the
+// model knows how it ends; dirty, some are broken, and only check 6's
+// prefix holds. Bytes the handshake left (`leftover`) are the server's
+// fault: the client must read no data.
+fn fzSessionCase(
+  mut r: FzRng
+  mut stats: FzStats
+  run: FzHsRun
+  server: FzServer
+  leftover: int
+) -> FzSessCase:
+  now stats.sess_runs = stats.sess_runs.add(1, saturate)
+  limit = run.hs.offer.record_limit
+  mut peer = FzPeer(
+    s_secret: server.server_app_secret
+    s_seq: 0
+    c_secret: server.client_app_secret
+    c_seq: 0
+    suite: server.suite
+    limit: limit
+    idle: 0
+    over: false
+  )
+  dirty = chance(mut r, 50)
+  strict = not dirty and leftover == 0
+  events = 1 + below(mut r, 60)
+  mut wire = Bytes.withCapacity(4096)
+  mut expected = Bytes.withCapacity(4096)
+  // How a clean session ends, by the model.
+  let want = "ok"
+  let e = 0
+  while e < events and want == "ok":
+    now e = e + 1
+    pick = below(mut r, 20)
+    if pick < 8:
+      cc_44 = chance(mut r, 80)
+      n = if cc_44: below(mut r, 300) else: below(mut r, 16385)
+      data = fzRandomBytes(mut r, n)
+      let kind = 23
+      let content = data
+      cc_45 = chance(mut r, 20)
+      let padding = if cc_45: below(mut r, (16385 - n).max(1)) else: 0
+      cc_46 = chance(mut r, 10)
+      if dirty and cc_46: now content = mutateBytes(mut r, data, fzNone())
+      cc_47 = chance(mut r, 5)
+      if dirty and cc_47: now kind = below(mut r, 256)
+      cc_48 = chance(mut r, 3)
+      if dirty and cc_48: now padding = 16385 - content.length()
+      record = fzServerRecords(mut peer, kind.max(0).min(255), [content], padding.max(0).min(70000))
+      if kind == 23 and content.length() > 0:
+        now expected.append(content)
+        now peer.idle = 0
+      elif kind == 23:
+        fzIdle(mut peer)
+      now wire.append(record)
+    elif pick < 10:
+      let t = fzTicket(mut r)
+      cc_49 = chance(mut r, 30)
+      if dirty and cc_49: now t = mutateBytes(mut r, t, fzNone())
+      cc_50 = chance(mut r, 20)
+      split = cc_50 and t.length() > 2 and limit >= 3
+      if split:
+        cut = 1 + below(mut r, t.length() - 1)
+        now wire.append(
+          fzServerRecords(mut peer, 22, [fzSlice(t, 0, cut), fzSlice(t, cut, t.length())], 0)
+        )
+        // the first record ends no message, the second ends the ticket
+        fzIdle(mut peer)
+        fzIdle(mut peer)
+      else:
+        now wire.append(fzServerRecords(mut peer, 22, [t], 0))
+        fzIdle(mut peer)
+    elif pick < 12:
+      cc_51 = chance(mut r, 10)
+      request = if dirty and cc_51: below(mut r, 4) else: below(mut r, 2)
+      let ku = fzKeyUpdate(request.max(0).min(255))
+      cc_52 = chance(mut r, 20)
+      if dirty and cc_52: now ku = mutateBytes(mut r, ku, fzNone())
+      now wire.append(fzServerRecords(mut peer, 22, [ku], 0))
+      fzIdle(mut peer)
+      if ku == fzKeyUpdate(0) or ku == fzKeyUpdate(1):
+        now peer.s_secret = tls.nextTrafficSecret(peer.s_secret)
+        now peer.s_seq = 0
+    elif pick == 12:
+      alert = pickInt(mut r, [0, 90, 40, 10, 0, 90], 90)
+      body = Bytes([fzByte(1), fzByte(alert)])
+      let content = body
+      cc_53 = chance(mut r, 30)
+      if dirty and cc_53: now content = mutateBytes(mut r, body, fzNone())
+      now wire.append(fzServerRecords(mut peer, 21, [content], 0))
+      if alert == 90: fzIdle(mut peer)
+      if not peer.over and content == body and alert == 0:
+        now want = "closed"
+      elif not peer.over and content == body and alert != 90:
+        now want = "A" + alert.text()
+    elif pick == 13:
+      now wire.append(fzServerRecords(mut peer, 23, [fzNone()], below(mut r, 30).min(70000)))
+      fzIdle(mut peer)
+    elif pick == 14 and dirty:
+      now wire.append(rawRecord(20, fzHex("01")))
+    elif pick == 15 and dirty:
+      now wire.append(rawRecord(below(mut r, 256).min(255), fzRandomBytes(mut r, below(mut r, 40))))
+    elif pick == 16 and dirty:
+      kind16 = pickInt(mut r, [1, 2, 8, 11, 13, 15, 20, 5, 254], 13)
+      now wire.append(
+        fzServerRecords(mut peer, 22, [fzMsg(kind16, fzRandomBytes(mut r, below(mut r, 30)))], 0)
+      )
+    elif pick == 17 and dirty:
+      // a sealed record broken on the wire
+      data17 = fzRandomBytes(mut r, 1 + below(mut r, 50))
+      rec = fzServerRecords(mut peer, 23, [data17], 0)
+      broken = mutateBytes(mut r, rec, fzNone())
+      // the model's fault 3: a record still whole is still the data
+      if fzSlice(broken, 0, rec.length()) == rec:
+        now expected.append(data17)
+      now wire.append(broken)
+    else:
+      now wire.append(fzServerRecords(mut peer, 23, [fzNone()], 0))
+      fzIdle(mut peer)
+    if peer.over and want == "ok": now want = "idle"
+  // The chunks the handshake left come first.
+  chunks = fzConcat(fzConcat([], run.rest), fzChunks(mut r, wire))
+  mut takes: List<int> = []
+  while takes.length() < 16:
+    now takes.push(1 + below(mut r, 20000))
+  // Writes after the first 24 chunks at most, one in four of them.
+  mut writes: List<Bytes> = []
+  for c in chunks:
+    if writes.length() >= 24: break
+    cc_w = chance(mut r, 25)
+    now writes.push(if cc_w: fzRandomBytes(mut r, below(mut r, 40000)) else: fzNone())
+  plan = FzSessPlan(chunks: chunks, takes: takes, writes: writes)
+  done = fzRunSession(run.hs, plan)
+  result = done.result
+  got = done.got
+  now stats.sess_data = stats.sess_data.add(got.length(), saturate)
+  if not fzControlFree(result):
+    return FzSessCase(
+      plan: plan
+      outcome: "VIOLATION: a control byte in " + safeText(result.bytes(), 300)
+    )
+  // Check 6.
+  if got.length() > expected.length() or fzSlice(expected, 0, got.length()) != got:
+    return FzSessCase(
+      plan: plan
+      outcome: (
+        "VIOLATION: the client read data the server did not send ("
+        + got.length().text()
+        + " of "
+        + expected.length().text()
+        + ")"
+      )
+    )
+  if leftover > 0 and got.length() > 0:
+    return FzSessCase(
+      plan: plan
+      outcome: (
+        "VIOLATION: the client read "
+        + got.length().text()
+        + " bytes after "
+        + leftover.text()
+        + " bytes the handshake left"
+      )
+    )
+  if strict:
+    let ended_as = result
+    if (
+      result.startsWith("E10:")
+      and result.contains("records and messages in a row with no application data")
+    ):
+      now ended_as = "idle"
+    if ended_as != want:
+      return FzSessCase(
+        plan: plan
+        outcome: (
+          "VIOLATION: a clean session ended "
+          + result
+          + ", not "
+          + want
+          + " as the model says"
+        )
+      )
+    if want != "idle" and got != expected:
+      return FzSessCase(
+        plan: plan
+        outcome: (
+          "VIOLATION: a clean session lost data ("
+          + got.length().text()
+          + " of "
+          + expected.length().text()
+          + ")"
+        )
+      )
+  // Check 7.
+  bad = fzServerReads(mut peer, done.client_out)
+  if bad is str: return FzSessCase(plan: plan, outcome: "VIOLATION: " + bad)
+  FzSessCase(
+    plan: plan
+    outcome: (
+      (
+        if strict:
+          "c "
+        else:
+          if dirty: "d " else: "t "
+      )
+      + result
+      + "/"
+      + got.length().text()
+    )
+  )

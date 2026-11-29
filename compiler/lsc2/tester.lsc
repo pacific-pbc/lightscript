@@ -1,0 +1,4399 @@
+// `lsc2 test`: what `lsc test` does (stdlib roadmap S1-26;
+// `lsc doc testing`). It finds the tests under the paths it is
+// given, builds each one for dev through the run cache, a program
+// test as `lsc2 run --dev` builds it (run.lsc) and a test build
+// as `--tests` does, and runs them `--jobs` at a time.
+//
+//   lsc2 test [<flag>...] [<file | dir>...]
+//
+// 1. A test is a program whose `main` returns or exits 0 when it passes:
+//    a `test_*.lsc` file that declares `fn main`, or a folder named
+//    `tests` that is one program (`testDir`). A `.lsc` file named on the
+//    command line is a test whatever its name. The search passes over
+//    hidden folders, `vendor`, `node_modules`, `fixtures`, `testdata`,
+//    `harness` and any folder with a `CACHEDIR.TAG` (`walk`).
+// 2. A folder that holds test files, `x.test.lsc`, with `describe` and
+//    `it` blocks, is a test build (docs/l10-test-tool.md): its `.lsc`
+//    files and its test files build into one program, which runs its
+//    tests, or those `--name` picks (`TestEntry.cases`, `chosen`).
+// 3. Each test is a dev build with the run cache's key (`runKey`), so
+//    `lsc2 run --dev` of a program test reuses the build `lsc2 test`
+//    made; a test build keys as `--tests`, which `run` never makes. A miss
+//    builds in children of lsc2, as `run` builds one.
+// 4. Each test runs in a process group of its own, and in a cgroup of its
+//    own where the system gives one (`contain: true`), with standard input
+//    from /dev/null and its standard output and error on one pipe
+//   (`startTest`), and a deadline that starts once it is built. At the
+//    deadline, and when the test ends, its group is killed, and its whole
+//    cgroup where it has one (`testKillAll`). Its first and
+//    last 512 KiB of output are kept (`executeTest`).
+// 5. The tests run as tasks, `--jobs` of them (by default `LSC_JOBS`, else
+//    `LSC_RESERVED_JOBS` (else the older `PICK_JOBS`) where a host reservation sets it, LSC_JOBS winning
+//    where both are, `reservedJobs`, but at most the
+//    CPUs `env.cpuCount()` counts, `testJobsReserved`, else half those
+//    CPUs, `testDefaultJobs`), over a channel, and each
+//    build's check runs its share of the check's jobs (`testCheckJobs`);
+//    `main` prints each verdict as it comes. A SIGTERM, SIGINT or SIGHUP
+//    stops every test and build, and then lsc2 ends by the same signal
+//   (`stopAll`).
+//    A test build whose folder's package.lsc or deps.lsc says
+//    `// lsc test: parallel` runs once for each test file, files at once,
+//    and prints their output in file order (`testFilesParallel`,
+//    `testRunFilesParallel`); `--jobs 1` or LSC_TEST_FILES=serial runs it
+//    as without the line.
+// 6. The last line counts the tests, `N passed, M failed`, and the exit
+//    status is 1 when any failed.
+
+fn testUsage() -> str:
+  joinTexts(
+    [
+      "usage: lsc test [<flag>...] [<file | dir>...]"
+      "  Finds the tests under each directory (default: the current one), builds"
+      "  each one for dev (cached; a program test as `lsc run --dev` builds it,"
+      "  a folder with `it` blocks as `--tests` does), and runs them in"
+      "  parallel. A test passes when it exits 0; a test whose `main` returned"
+      "  an error gets a second line, read from the end of its output: the"
+      "  error's `at` and message when `at` is a place, as lsc/testing's checks"
+      "  give it (`test_sum.lsc:7`), else its name and message, then any other"
+      "  `at`, as a JsonError's byte offset, as `(at: 14)`."
+      "  A folder with test files, `x.test.lsc`, holding `describe` and `it`"
+      "  blocks, builds them with its other .lsc files and runs each `it`. It"
+      "  prints one block for each failed `it`, with the command that reruns it."
+      "  Name `x.test.lsc` to run one file's tests, or `x.test.lsc:12` for the"
+      "  block at line 12. A test program is a `test_*.lsc` file that declares"
+      "  `fn main`, or a directory named `tests` that is one program (it has a"
+      "  package.lsc, or exactly one of its files declares `fn main`); a .lsc"
+      "  file named here is a test whatever its name. Hidden, vendor,"
+      "  node_modules, fixtures, testdata and harness directories, and those"
+      "  with a CACHEDIR.TAG, are not searched unless named here. A deps.lsc in"
+      "  a test's folder lists its dependencies, as `--dep` gives them, so one"
+      "  `lsc test` runs every test."
+      ""
+      "  --target node       build and run each test with node (default: native)"
+      "  --jobs <n>          how many tests build and run at once (default: LSC_JOBS, else LSC_RESERVED_JOBS"
+      "                      where a host reservation sets it, at most the CPUs lsc may use,"
+      "                      else half the CPUs lsc may use); under LSC_JOBS, at most its cores,"
+      "                      and each test's compilers share them (at least 1 worker each);"
+      "                      unless LSC_CPU_WORKERS is set, each test runs with it set to those"
+      "                      CPUs, from 2 to 32"
+      "  --timeout <time>    each test's limit once it is built: 30s, 5m, 500ms (default: 5m)"
+      "  --memory <size>     each native test's memory limit, its data size (`ulimit -d`): 2_gib, 512_mib (default: 8_gib or a quarter of the machine's memory, the smaller; none where lsc can't read it)"
+      "  --filter <text>     only the tests whose path or test name contains <text>"
+      "  --name <name>       only the test of exactly this name; repeatable"
+      "  --shard <k>/<n>     only the k-th of n shares of the tests found: those whose place in their order, from 0, mod n is k; --filter, then --name, narrow before it and refuse what they find nothing for, and a share left empty runs none and passes"
+      "  --shard-times <file> with --shard, deal the shares by each test's time in <file>, lines `<ms><tab><test path>`: longest first, each to the share with the least time so far; a test it doesn't name weighs their median, after them; a folder's test build whose test files it names is dealt as those files, each share running the tests of its own; a file that names none of the tests found keeps --shard's own rule"
+      "  --list              print the tests that would run, and run none"
+      "  --verbose           print every test's output, not only a failed test's, and how many run at once"
+      "  --file-times        run a folder's test build once for each of its test files, one after another, and print each file's own time under the build's line, as `  file <path>: 1.2 s`"
+      "  --dep <name>=<dir>  a dependency, as for `lsc run`"
+      ""
+      "The reference: `lsc doc testing`."
+    ]
+    "\n"
+  )
+
+fn whatIsATest() -> str:
+  "a test is an `it` block in a test file, `x.test.lsc`, or a `test_*.lsc` file that declares `fn main`, or a directory named `tests` that is one program (it has a package.lsc, or one of its files declares `fn main`); hidden, vendor, node_modules, fixtures, testdata and harness directories, and those with a CACHEDIR.TAG, are searched only when named; name any other .lsc file to run it as a test"
+
+// The most tests at once.
+fn maxJobs() -> int:
+  256
+
+// How much of a test's output is kept: its first and its last bytes.
+fn headBytes() -> int:
+  524288
+
+fn tailBytes() -> int:
+  524288
+
+// How long lsc2 waits for a test's output to close once its group is
+// killed. Only a process that left the group can hold it open longer.
+fn drainMs() -> int:
+  2000
+
+// What `lsc test`'s words ask for: the paths, `--dep`'s dependencies,
+// the node target, the jobs and the CPUs their default came from, the
+// limit as written and in ms, `--filter` ("" for none, with
+// `filtered`), `--name`'s names, `--list` and `--verbose`.
+struct TestOptions:
+  paths: List<str>
+  deps: List<(str, str)>
+  node: bool
+  jobs: int
+  // The CPUs `env.cpuCount()` counted, of which `jobs` is the default
+  // (`testDefaultJobs`) unless a reservation set it (`jobs_reserved`); 0
+  // where `--jobs` gave them.
+  jobs_cpus: int
+  // Where the default came from LSC_JOBS or a host reservation's
+  // LSC_RESERVED_JOBS (else the older PICK_JOBS) (`reservedJobs`), the jobs it reserved, before the cap at
+  // `jobs_cpus`; else 0.
+  jobs_reserved: int = 0
+  // The variable `jobs_reserved` came from (`reservedJobsName`).
+  jobs_reserved_from: str = "PICK_JOBS"
+  timeout_text: str
+  timeout_ms: int
+  filtered: bool
+  filter: str
+  names: List<str>
+  list: bool
+  verbose: bool
+  // Whether a test lsc2 stands aside at fails with lsc's error, where lsc2
+  // is `lsc` (front.lsc, `asideIsError`).
+  aside_errors: bool
+  // The jobs each test's check runs (`testCheckJobs`), which the run sets
+  // once it knows how many tests it builds at once; 0 for the check's own
+  // count.
+  check_jobs: int
+  // `--file-times`: a test build runs once for each of its test files and
+  // prints each file's own time (`testFileRuns`, `testRunFiles`).
+  file_times: bool = false
+  // `--baselines` and `--site-counts` (baseline_checks.lsc).
+  hand: BaselineOpts = BaselineOpts()
+  // Each native test's memory limit in bytes, its data size limit
+  // (`startTest`), or 0 for none; `memory_given` where `--memory` gave it,
+  // else `testOptions` sets the default (`testMemoryDefault`). The build
+  // is the same with any limit, so `lsc run --dev` of the same program
+  // test still shares it.
+  memory: int = 0
+  memory_given: bool = false
+  // The LSC_CPU_WORKERS each test runs with (`testCpuWorkers`), which the
+  // run sets; "" where lsc test's caller gave one, which each test
+  // inherits as it is.
+  cpu_workers: str = ""
+  // The LSC_CPU_WORKERS each test's build and check children run with
+  // (`childCpuWorkers`), which the run sets; 0 for their own count.
+  child_workers: int = 0
+  // `--shard k/n`: only the discovered entries whose index, from 0, mod n
+  // is k (`testShardKeeps`); 0 and 1, every entry, where not given.
+  shard: int = 0
+  shards: int = 1
+  // `--shard-times <file>`: the shards are dealt by the times the file
+  // gives each entry (`shardTimesPlace`), not by index mod n; "" for none.
+  shard_times: str = ""
+  // The pool of test builds `LSC_TEST_BUILD_POOL` names (build_pool.lsc),
+  // which each test whose build misses the run cache takes a slot of
+  // before it starts its compilers; null for none.
+  pool: BuildPool | null = null
+  // Whether each test's build takes `--reached-only` (reach.lsc,
+  // `reachedOnlyWanted`).
+  reached: bool = false
+  // Where the timings log is on, the channel each native build child's
+  // measures go to (run.lsc, `lsc2Pair`'s `measures`), which `testRun`
+  // sums by phase for the run's record (`timingsGatherPhases`,
+  // `timingsSendPhases`); null
+  // where it is off.
+  measures: Channel<Measure> | null = null
+  // The turns to read a test's sources, `testLoadsAtOnce` of them, which
+  // `buildNativeTest` takes before it loads a test's sources and gives back
+  // once their trees are dropped (`takeLoadTurn`, `giveLoadTurn`); null, no
+  // bound, where no `testRun` made them (as in a unit test's options).
+  loads: Channel<bool> | null = null
+  // Opaque root shared only by this invocation's compiler requests.
+  // Each worker copies it; user test programs never inherit it.
+  compile_root: str = ""
+  // The run's slots, `run_jobs` of them (`testRunSlots`): each test takes
+  // one while it builds and runs (`testWorker`), and each test-file run of
+  // a folder that runs its files at once beyond the first takes one more
+  // (`fileRunWorker`), so the run never has more than `run_jobs` tests and
+  // file runs going at once; null, no bound, where no `testRun` made them.
+  slots: Channel<bool> | null = null
+  // How many tests and test-file runs go at once in all: `--jobs`, capped
+  // as `childrenAtOnce` caps it under LSC_JOBS (`testRunSlots`); 0 where
+  // no `testRun` set it, and then `--jobs` (`fileRunJobs`).
+  run_jobs: int = 0
+
+// The flags that take a value, which may also be written `--flag=value`.
+fn testValueFlag(word: str) -> bool:
+  [
+    "--dep"
+    "--target"
+    "--jobs"
+    "--timeout"
+    "--memory"
+    "--filter"
+    "--name"
+    "--shard"
+    "--shard-times"
+    "--baselines"
+    "--site-counts"
+  ].contains(word)
+
+// The flags that may be given once only.
+fn testOnceFlag(word: str) -> bool:
+  [
+    "--target"
+    "--jobs"
+    "--timeout"
+    "--memory"
+    "--filter"
+    "--shard"
+    "--shard-times"
+    "--list"
+    "--verbose"
+    "--file-times"
+    "--dev"
+  ].contains(word)
+
+// `lsc test`'s words as options, or lsc's message. `--jobs`'s default
+// is `LSC_JOBS`, else `LSC_RESERVED_JOBS` (else the older `PICK_JOBS`) where a host
+// reservation sets it (`reservedJobs`), at most the CPUs `env.cpuCount()` counts
+// (`testJobsReserved`), else half those CPUs; the process's CPU
+// affinity and its cgroup's CPU quota lower that count, as they do
+// the check's jobs (check_cache.lsc, `checkJobs`).
+fn testOptions[env, fs.read](given: List<str>) -> TestOptions | str:
+  taken <= takeDeps(testSplitWords(given))
+  if taken is CompileError: return taken.message
+  // `--baselines <file>` and `--site-counts <out>`, for the baseline checks
+  // every command that checks a program runs (baseline_checks.lsc).
+  hands = takeBaselineFlags(taken.rest)
+  if hands is str: return hands
+  // Each test program is checked and built in children of its own, and each
+  // would overwrite the file with only its own counts: `lsc check` counts.
+  if hands.opts.counts != "":
+    return "`--site-counts` is for `lsc check`: `lsc test` checks each test program in a child of its own, and each would overwrite the file with its own counts; count the program with `lsc check --site-counts <out> <sources>`"
+  options_hand = testOptionsOf(hands.rest, taken.deps, env.cpuCount())
+  if options_hand is str: return options_hand
+  options_read = TestOptions(...options_hand, hand: hands.opts)
+  lsc_jobs_text = env.getRaw("LSC_JOBS")?.textLossy() ?: ""
+  pick_text = reservedJobsText()
+  given_read = TestOptions(
+    ...testJobsReserved(options_read, reservedJobsOf(lsc_jobs_text, pick_text))
+    jobs_reserved_from: reservedJobsName(lsc_jobs_text, pick_text, reservedJobsVar())
+  )
+  // A pool that does not parse refuses before any test is found
+  // (build_pool.lsc, `buildPoolOf`).
+  pool = buildPoolFromEnv()
+  if pool is str: return pool
+  read = TestOptions(...given_read, pool: pool, reached: reachedOnlyWanted())
+  if read.memory_given: return read
+  meminfo <= fs.readTextLossy("/proc/meminfo")
+  total = if meminfo is str: memTotalBytes(meminfo) else: 0
+  TestOptions(...read, memory: testMemoryDefault(total))
+
+// The memory limit `lsc test` runs each native test under when `--memory`
+// gives none: a quarter of the machine's memory, `total` bytes, and at
+// most 8 GiB, in whole MiB; 0, no limit, where `total` is unknown (0) or
+// a quarter is under 64 MiB. On Nov 13 2026 a test binary on a CI host (185
+// GiB) grew to 50.9 GiB in under two minutes, well inside its 15-minute
+// `--timeout`; the limit fails such a test at the cap, with the heap's
+// out-of-memory line, before it takes the host. lsc's own tests use under
+// 2 GiB.
+fn testMemoryDefault(total: int) -> int:
+  mib = 1048576
+  cap = 8192 * mib
+  quarter = (total / 4 / mib) * mib
+  if quarter < 64 * mib: return 0
+  if quarter > cap: return cap
+  quarter
+
+// The line `lsc test` adds under a test that ran out of its heap budget:
+// where the budget came from, and how to raise it.
+fn testBudgetNote(given: bool) -> str:
+  from = if given:
+    "the memory `--memory` gave it"
+  else:
+    "lsc test's default memory limit, a quarter of this machine's memory and at most 8 GiB"
+  f'[lsc test: the test ran out of ${from}; `lsc test --memory <size>` raises it]\n'
+
+// MemTotal in /proc/meminfo's `text`, in bytes (the file gives kB), or 0.
+fn memTotalBytes(text: str) -> int:
+  for line in text.lines():
+    if not line.startsWith("MemTotal:"): continue
+    words = line.fields()
+    kb = int.parse(words.get(1) ?: "")
+    if kb is int and kb > 0: return kb.mul(1024, saturate)
+    return 0
+  0
+
+// `given` with each `--flag=value` of a flag that takes a value split into
+// `--flag` and `value`.
+fn testSplitWords(given: List<str>) -> List<str>:
+  mut split: List<str> = []
+  for word in given:
+    if at := word.indexOf("="):
+      flag = word.slice(0, at) ?: ""
+      if testValueFlag(flag):
+        now split.push(flag)
+        now split.push(word.slice(at.add(1, saturate), word.length()) ?: "")
+        continue
+    now split.push(word)
+  split
+
+// `testOptions` of the words `rest` that `--dep`'s `deps` leave, on a
+// process that may use `cpus` CPUs.
+fn testOptionsOf(rest: List<str>, deps: List<(str, str)>, cpus: int) -> TestOptions | str:
+  let options = TestOptions(
+    paths: []
+    deps: deps
+    node: false
+    jobs: testDefaultJobs(cpus)
+    jobs_cpus: cpus
+    timeout_text: "5m"
+    timeout_ms: 300000
+    filtered: false
+    filter: ""
+    names: []
+    list: false
+    verbose: false
+    aside_errors: false
+    check_jobs: 0
+  )
+  mut seen: List<str> = []
+  let at = 0
+  while at < rest.length():
+    flag = rest.get(at) ?: ""
+    now at = at.add(1, saturate)
+    if testOnceFlag(flag):
+      if seen.contains(flag): return f'`${flag}` is given twice: give it once'
+      now seen.push(flag)
+    if flag == "--target":
+      value = rest.get(at) ?: return "`--target` needs a name: `--target node`"
+      now at = at.add(1, saturate)
+      if value == "wasm32":
+        return "`lsc test` runs tests on native (the default) or with `--target node`, not `--target wasm32`, which works only with `build`: run the module it writes in a WebAssembly host"
+      if value == "aarch64-none":
+        return "`lsc test` runs tests on native (the default) or with `--target node`, not `--target aarch64-none`: build a freestanding image with `lsc build --target aarch64-none` and boot it"
+      // lsc's refusals of the JS targets.
+      if value == "js":
+        return "`lsc test` runs tests on native (the default) or with `--target node`, not `--target js`: `--target node` runs the same library code that `lsc build --target js` writes"
+      if value == "dom":
+        return "`lsc test` runs tests on native (the default) or with `--target node`, not `--target dom`: `--target node` runs the code a page shares with node, and a page's own code (`.dom.lsc`) runs only in a browser"
+      // This host's own native target runs as native; another's builds
+      // only (`crossRun`).
+      if nativeTargets().contains(value):
+        if value == (hostTarget() ?: ""): continue
+        return crossRun(value)
+      if ["browser", "web", "worker"].contains(value):
+        return f'`lsc test` runs tests on native (the default) or with `--target node`; there is no target `${value}`: `--target node` runs the same library code that `lsc build --target js` writes for a page or a worker'
+      if value != "node":
+        if named := nativeTargetFor(value):
+          return f'unknown target `${value}`: lsc names it `${named}`, as in `lsc build --target ${named}`'
+        return f'`lsc test` runs tests on native (the default) or with `--target node`; there is no target `${value}`: the targets are a native one (`x86_64-linux`, `arm64-linux`, `arm64-macos`, whose tests `lsc build --tests --target` builds from any host), `node`, `js`, `dom` and `aarch64-none`'
+      now options = TestOptions(...options, node: true)
+    elif flag == "--jobs":
+      value = rest.get(at) ?: return "`--jobs` needs a number, such as `--jobs 4`"
+      now at = at.add(1, saturate)
+      jobs = testJobs(value)
+      if jobs is str: return jobs
+      now options = TestOptions(...options, jobs: jobs, jobs_cpus: 0)
+    elif flag == "--timeout":
+      value = rest.get(at) ?: return "`--timeout` needs a time, such as `--timeout 30s`"
+      now at = at.add(1, saturate)
+      limit = testTimeout(value)
+      if limit is str: return limit
+      now options = TestOptions(...options, timeout_text: value, timeout_ms: limit)
+    elif flag == "--memory":
+      value = rest.get(at) ?: return "`--memory` needs a size, such as `--memory 2_gib`"
+      now at = at.add(1, saturate)
+      size = budgetSize(value, "memory")
+      if size is str: return size
+      // The limit is set in KiB; under 1 MiB no test could start.
+      if size < 1048576:
+        return f'`--memory ${value}` is under 1 MiB: give each test at least `1_mib`'
+      now options = TestOptions(...options, memory: size, memory_given: true)
+    elif flag == "--filter":
+      value = rest.get(at) ?: return "`--filter` needs the text to look for in test paths"
+      now at = at.add(1, saturate)
+      now options = TestOptions(...options, filtered: true, filter: value)
+    elif flag == "--shard":
+      value = rest.get(at) ?: return "`--shard` needs a shard of the tests, such as `--shard 0/4`"
+      now at = at.add(1, saturate)
+      shard = testShard(value)
+      if shard is str: return shard
+      (k, n) = shard
+      now options = TestOptions(...options, shard: k, shards: n)
+    elif flag == "--shard-times":
+      value = (
+        rest.get(at)
+        ?: return "`--shard-times` needs a file of the tests' times, such as `--shard-times part_times.tsv`"
+      )
+      now at = at.add(1, saturate)
+      if value == "": return "`--shard-times` needs a file of the tests' times, not an empty path"
+      now options = TestOptions(...options, shard_times: value)
+    elif flag == "--name":
+      value = rest.get(at) ?: return "`--name` needs a test's name, as `lsc test --list` prints it"
+      now at = at.add(1, saturate)
+      now options = TestOptions(...options, names: options.names.concat([value]))
+    elif flag == "--list":
+      now options = TestOptions(...options, list: true)
+    elif flag == "--verbose":
+      now options = TestOptions(...options, verbose: true)
+    elif flag == "--file-times":
+      now options = TestOptions(...options, file_times: true)
+    elif flag == "--dev":
+      // Every test build is a dev build already.
+      pass
+    elif flag == "--":
+      return "`lsc test` passes no arguments to its tests: run one test with arguments as `lsc run --dev <test> -- <args>`"
+    elif flag == "--stack":
+      return "`lsc test` builds each test with the default stack budget, and takes no `--stack`: run that test alone with `lsc run --dev --stack <size> <test>`"
+    elif flag.startsWith("-"):
+      return f'`lsc test` has no flag `${flag}`\n${testUsage()}'
+    else:
+      now options = TestOptions(...options, paths: options.paths.concat([flag]))
+  if options.node and options.memory_given:
+    return "`--memory` limits native tests only; node keeps its own heap limits: leave out `--target node` or `--memory`"
+  if options.shard_times != "" and options.shards <= 1:
+    return "`--shard-times` deals the tests over `--shard`'s shares: give `--shard <k>/<n>` too"
+  options
+
+// The jobs each test's check runs where `lsc test` builds `jobs` tests at
+// once on `cores` CPUs: its share of the check's own count (check_cache.lsc,
+// `checkDefaultJobs`), so that the tests'
+// checks together run about as many jobs as one check would; each test's
+// build, which type-checks it in place of a check child (`testBuildIn`;
+// run.lsc, `lsc2Pair`), runs with the same share. 1, the serial loop, where
+// the share is below the check's floor (`checkJobsFloor`); 0, the check's
+// own count, where it builds one at a time.
+fn testCheckJobs(cores: int, jobs: int) -> int:
+  if jobs <= 1: return 0
+  share = checkDefaultJobs(cores) / jobs
+  if share < checkJobsFloor(): return 1
+  share
+
+// The cores each test's workers and check jobs are sized from
+// (`testCpuWorkers`, `testCheckJobs`), and the check's default jobs
+// (check_cache.lsc, `checkJobsFrom`) and `lsc check --each`'s
+// (check_each.lsc): `cpus`, as `env.cpuCount()` counts them (affinity and
+// a cgroup's CPU quota, so cpu.max lowers it already), lowered to
+// `reserved`, the jobs LSC_JOBS or a host reservation's LSC_RESERVED_JOBS (else the older PICK_JOBS)
+// gives (`reservedJobs`), where that is above 0 and smaller. The harm it prevents: a
+// reservation sets LSC_RESERVED_JOBS (or PICK_JOBS) but no affinity or quota, so each test sized
+// its workers and check jobs from the whole host: on a PR host (256 CPUs)
+// in a 16-job reservation, 16 tests ran at once with up to 32 workers each.
+// When it is set: a test's
+// LSC_CPU_WORKERS and its check's share of jobs come from the reserved
+// cores; a caller's LSC_CPU_WORKERS still wins.
+fn testCores(cpus: int, reserved: int) -> int:
+  if reserved > 0 and reserved < cpus: return reserved
+  cpus
+
+// Each test's check jobs (`testCheckJobs`) on `cpus` CPUs in a reservation
+// of `reserved` jobs, `jobs` tests at once, from the reserved cores
+// (`testCores`). Where one test runs (`jobs` at most 1), `testCheckJobs`
+// gives 0, the check's own count, which would count the whole host under
+// a host reservation; there a reservation that lowered the cores gives the check's
+// default on them (check_cache.lsc, `checkDefaultJobs`) instead. A
+// caller's LSC_CHECK_JOBS still wins (run.lsc, `lsc2ChildEnv`).
+fn testCheckJobsReserved(cpus: int, reserved: int, jobs: int) -> int:
+  cores = testCores(cpus, reserved)
+  if jobs <= 1 and cores < cpus: return checkDefaultJobs(cores)
+  testCheckJobs(cores, jobs)
+
+// The LSC_CPU_WORKERS each test runs with where `lsc test`'s caller gave
+// none (`given` is ""): lsc test's own count on `cores` CPUs, as
+// `env.cpuCount()` counts them (its affinity and its cgroup's CPU quota),
+// lowered to a host reservation's cores (`testCores`), at least 2 and at most `testCpuWorkersMost`. "" where the caller gave
+// one, which each test inherits as it is. A test's LightScript programs
+// and the children that inherit the variable start that many CPU
+// workers, where with none each would start one per CPU it may use, at
+// most LSC_RESERVED_JOBS (else the older PICK_JOBS) and 64 (runtime/tasks.lsc, `workerCount`); with 32 or
+// fewer that is the same count. It is not divided among the tests at once: workers start
+// only as tasks need them, so the cap is for memory, and a long test that
+// ends a run alone keeps the CPUs it would have had. At least 2, as the
+// cargo runner keeps 2 under a pick (.cargo/config.toml) and the runtime
+// keeps 2 under a cgroup's quota where the CPUs allow (`workersFor`).
+fn testCpuWorkers(given: str, cores: int) -> str:
+  if given != "": return ""
+  let count = cores
+  if count < 2: now count = 2
+  if count > testCpuWorkersMost(): now count = testCpuWorkersMost()
+  count.text()
+
+// The most CPU workers a test's programs start where `lsc test` sets
+// their count (`testCpuWorkers`). The harm it prevents: each worker's
+// memory (its thread's 8 MiB stack, runtime/linux.lsc's
+// `threadStackBytes`, its task stacks and caches) counts against the
+// test's data limit (`ulimit -d`, `testMemoryDefault`), which the test's
+// children share. On our 256-CPU CI hosts a test's child `lsc build`
+// of a large program started 256 workers and ran out of the
+// 8 GiB limit in lsc2/codegen::inlinedOp; that build passed
+// there at 192 workers, and 256 tasks that keep every worker busy passed
+// under 512 MiB at 32 workers and ran out at 256 (a PR host, Nov 20). 32
+// leaves room for larger programs and smaller limits. When it is hit: on
+// a host of more than 32 CPUs, each test's programs run on 32 workers,
+// which slows only one that would use more; nothing fails.
+fn testCpuWorkersMost() -> int:
+  32
+
+// Whether the words ask for the usage: `--help` or `-h` anywhere among
+// the flags, but not as a flag's value, and not after `--`.
+fn wantsTestHelp(given: List<str>) -> bool:
+  let at = 0
+  while at < given.length():
+    word = given.get(at) ?: ""
+    now at = at.add(1, saturate)
+    if word == "--help" or word == "-h": return true
+    if word == "--": return false
+    if testValueFlag(word): now at = at.add(1, saturate)
+  false
+
+// The jobs a host reservation gave this run, `LSC_RESERVED_JOBS`'s (else the older `PICK_JOBS`'s) `value`
+// (our CI's hosts): a whole number from 1 to 1,024, else 0
+// (unset or anything else). The harm it prevents: a reservation sets
+// LSC_RESERVED_JOBS (or PICK_JOBS) but neither the CPU affinity nor a CPU quota, so
+// `env.cpuCount()` counted the whole host, and `--jobs`'s default was half
+// of it: on Nov 24 2026 a whole-folder `lsc test` of a large tool's folder in a
+// 16-job reservation on a PR host (256 CPUs) ran 128 tests at once, and
+// its driver held 35.8 GiB (the driver is bounded
+// since). When it is set: `--jobs`'s default is it, at most the CPUs
+// `env.cpuCount()` counts (`testJobsReserved`); a given `--jobs` still
+// wins.
+fn testReservedJobs(value: str) -> int:
+  if value == "" or value.length() > 4 or not allDigits(value): return 0
+  n = int.parse(value)
+  if n is int and n >= 1 and n <= 1024: return n
+  0
+
+// The jobs that limit this run: LSC_JOBS's `lsc_jobs` where it is a whole
+// number from 1 to 1,024 (`testReservedJobs`), else the reservation's `pick` (LSC_RESERVED_JOBS, else the older PICK_JOBS),
+// else 0 (neither). LSC_JOBS is lsc's own name for the cores a caller
+// gives it, and wins over the reservation's jobs, above them too: our host picker sets it to
+// the larger of a run's leased cores and its host's idle cores at the
+// pick, so a run on a quiet host uses the box, and our CI's runner sets it to
+// the lease's cores where nothing else does.
+// Unset, or not a whole number of 1 or more, it is as if not given.
+fn reservedJobsOf(lsc_jobs: str, pick: str) -> int:
+  given = testReservedJobs(lsc_jobs)
+  if given > 0: return given
+  testReservedJobs(pick)
+
+// The variable `reservedJobsOf` took its jobs from: "LSC_JOBS" where it
+// is valid, else `reserved_var`, the reservation's variable (also where neither is set, which nothing
+// reads).
+fn reservedJobsName(lsc_jobs: str, pick: str, reserved_var: str = "PICK_JOBS") -> str:
+  if testReservedJobs(lsc_jobs) > 0: return "LSC_JOBS"
+  reserved_var
+
+// `reservedJobsOf` of this process's LSC_JOBS and a host reservation's
+// jobs (host_settings.lsc, `reservedJobsText`).
+fn reservedJobs[env]() -> int:
+  reservedJobsOf(env.getRaw("LSC_JOBS")?.textLossy() ?: "", reservedJobsText())
+
+// The LSC_CPU_WORKERS each compiler child (a test's build and check,
+// `lsc check --each`'s check) gets where `children` of them run at once
+// on `cores` (`testCores`) and LSC_JOBS limits the run (`lsc_jobs`, its
+// `testReservedJobs`, above 0): the cores divided among the children, at
+// least `child_workers_least`, so with `childrenAtOnce` the children's
+// workers come to at most the cores. 0, the
+// child's own count, where LSC_JOBS is unset or
+// invalid, where the caller gave LSC_CPU_WORKERS (`given`), which each
+// child inherits as it is, or where no child runs. The harm it prevents:
+// each child's runtime started as many workers as LSC_RESERVED_JOBS (else the older PICK_JOBS), so on Nov 25
+// 2026 at 2:40 PM ET one CI host (48 cores) reached load 254 while 8-job CI
+// leases ran `lsc test`, its compilers at 430 to 680% CPU each (measured). When it is hit: a child lowers and checks on fewer
+// threads, so one build alone may take longer; nothing fails.
+fn childCpuWorkers(lsc_jobs: int, cores: int, children: int, given: str) -> int:
+  if lsc_jobs <= 0 or given != "" or children < 1: return 0
+  share = cores / children
+  if share < child_workers_least: return child_workers_least
+  share
+
+// How many compiler children `lsc test` or `lsc check --each` runs at
+// once where it would run `jobs` on `cores` (`testCores`): under LSC_JOBS
+// (`lsc_jobs` above 0), at most the cores, and at least 1, so a given
+// `--jobs` above them is capped too; else, or where the caller gave
+// LSC_CPU_WORKERS (`given`), `jobs` as it is. With each child's share of
+// the cores (`childCpuWorkers`), the children's workers come to at most
+// the cores. Not cores over 2, which was proposed: that halved the tests at once and left the lease idle, `lsc
+// test` 114 s to 169 s at 579% to 323% CPU in an 8-core lease on a CI host,
+// where speed comes first. The harm it
+// prevents: a given `--jobs` of many times the cores. When it is hit: no
+// more tests or checks at once than cores; nothing fails.
+fn childrenAtOnce(lsc_jobs: int, cores: int, jobs: int, given: str) -> int:
+  if lsc_jobs <= 0 or given != "": return jobs
+  let most = cores
+  if most < 1: now most = 1
+  if jobs > most: return most
+  jobs
+
+// The fewest CPU workers `childCpuWorkers` gives a child: 1, so as many
+// children as cores stay within them. Not the runtime's own floor of 2
+// (runtime/tasks.lsc, `workersFor`), which keeps one task from waiting
+// behind another; a compiler child's tasks then run one after another, as
+// its serial loop does, and `LSC_CPU_WORKERS=1` is a count the runtime
+// takes as given. At 2, a run of as many tests as cores held twice the
+// cores in workers.
+const child_workers_least = 1
+
+// `options` with `--jobs`'s default set to `reserved` jobs where it is the
+// default (`jobs_cpus` above 0, no `--jobs` given) and `reserved` is above
+// 0, but at most the CPUs `env.cpuCount()` counted (`jobs_cpus`), so a
+// reservation larger than the process's CPU affinity or quota runs no more
+// tests than it has CPUs; else
+// `options` as they are.
+fn testJobsReserved(options: TestOptions, reserved: int) -> TestOptions:
+  if reserved <= 0 or options.jobs_cpus <= 0: return options
+  TestOptions(...options, jobs: reserved.min(options.jobs_cpus), jobs_reserved: reserved)
+
+// `--jobs`'s default on `cpus` CPUs, as `env.cpuCount()` counts them for
+// this process: half of them, and at least 1.
+fn testDefaultJobs(cpus: int) -> int:
+  half = cpus / 2
+  if half < 1: return 1
+  half
+
+// The line `--verbose` prints on standard error before `count` tests run,
+// `jobs` at a time: `--jobs`, and whether it was given or is the default,
+// and from LSC_JOBS, a reservation's `LSC_RESERVED_JOBS` (else the older `PICK_JOBS`) or how many CPUs.
+fn testJobsLine(count: int, jobs: int, options: TestOptions) -> str:
+  let why = "as given"
+  if options.jobs_reserved > 0:
+    from = options.jobs_reserved_from
+    gave = if from == "LSC_JOBS": "this run was given" else: "this run reserved"
+    now why = f'${from}, the ${options.jobs_reserved} jobs ${gave} (the default)'
+    if options.jobs < options.jobs_reserved:
+      now why = f'${from}, the ${options.jobs_reserved} jobs ${gave}, capped at the ${options.jobs_cpus} CPUs this process may use (the default)'
+  elif options.jobs_cpus > 0:
+    now why = f'half the ${options.jobs_cpus} CPUs this process may use (the default)'
+  // A count lower than `--jobs` and the tests is LSC_JOBS's cap
+  // (`childrenAtOnce`), the only thing that lowers it.
+  let capped = ""
+  wanted = if options.jobs < count: options.jobs else: count
+  if jobs < wanted: now capped = f', capped at ${jobs}, no more than LSC_JOBS\'s cores at once'
+  f'lsc test: --jobs ${options.jobs}, ${why}; ${count} to run, ${jobs} at a time${capped}'
+
+// Whether `text` is one or more ASCII digits.
+fn allDigits(text: str) -> bool:
+  bytes = text.bytes()
+  if bytes.length() == 0: return false
+  for b in bytes:
+    if b < 48 or b > 57: return false
+  true
+
+// `--shard k/n`: two whole numbers in digits, n at least 1 and k below
+// n, as `(k, n)`.
+fn testShard(value: str) -> (int, int) | str:
+  wrong = f'`--shard` takes k/n, the k-th of n shards counted from 0, with n at least 1 and k below n, such as `--shard 0/4`, not `${value}`'
+  parts = value.split("/")
+  if parts.length() != 2: return wrong
+  k_text = parts.get(0) ?: ""
+  n_text = parts.get(1) ?: ""
+  if not allDigits(k_text) or not allDigits(n_text): return wrong
+  k = int.parse(k_text)
+  n = int.parse(n_text)
+  if k is int and n is int and n >= 1 and k < n: return (k, n)
+  wrong
+
+// `testLockDirs`, and each test's own package folder (fingerprint.lsc,
+// `wireLockDir`: beside its package.lsc, or its own folder where there
+// is none), which may lie above every folder the run names: so `lsc test
+// a/tests` checks `a/`'s wire.lock too, as `wireArrayFailure` counts it.
+// A folder that is one by its real
+// path with a folder already listed is not listed again, the run's own
+// folders too, so no lock is checked twice and its failures printed
+// twice (`./a` and `a`, or `lsc test a a/tests/..`).
+// A folder whose real path can't be read is kept as named.
+fn testLockDirsWithPackages[fs.read](paths: List<str>, tests: List<TestEntry>) -> List<str>:
+  mut out: List<str> = []
+  mut real = Map<str, bool>()
+  for d in testLockDirs(paths, tests):
+    r <= fs.realPath(if d == "": "." else: d)
+    if r is str:
+      if real.has(r): continue
+      now real[r] = true
+    if not out.contains(d): now out.push(d)
+  // Tests in one folder share its package: each folder is looked up once.
+  mut looked = Map<str, bool>()
+  for test in tests:
+    // A folder the search could not read (settled SKIP) has no package
+    // to look up: its lock would only fail as unreadable.
+    if test.settled.verdict == "SKIP":
+      continue
+    path = plainPath(test.path)
+    key = if path.endsWith(".lsc"): parentDir(path) else: path
+    if looked.has(key): continue
+    now looked[key] = true
+    home <= wireLockDir([path])
+    r <= fs.realPath(if home == "": "." else: home)
+    if r is str:
+      if real.has(r): continue
+      now real[r] = true
+    if not out.contains(home): now out.push(home)
+  out
+
+// The folders whose wire.lock `lsc test` checks (fingerprint.lsc,
+// `wireLockFailures`): each folder named, or holding a file named, and
+// each test's folder and those above it up to the folder named.
+fn testLockDirs(paths: List<str>, tests: List<TestEntry>) -> List<str>:
+  named = if paths.length() == 0: ["."] else: paths
+  mut roots: List<str> = []
+  for arg in named:
+    // `a.lsc:12` picks a line's tests; its folder is the file's.
+    plain = if p := testFileArg(arg): p.file else: arg
+    root = if plain.endsWith(".lsc"): parentDir(plain) else: plain
+    if not roots.contains(root): now roots.push(root)
+  mut out = roots
+  for test in tests:
+    let dir = parentDir(test.path)
+    let hops = 0
+    while hops < 64:
+      if not out.contains(dir): now out.push(dir)
+      if roots.contains(dir) or dir == "" or dir == "." or dir == "/": break
+      up = parentDir(dir)
+      if up == dir: break
+      now dir = up
+      now hops = hops.add(1, saturate)
+  out
+
+// Whether shard `shard` of `shards` runs the discovered entry at `index`,
+// counted from 0: each entry is in exactly one of the `shards` shards.
+fn testShardKeeps(index: int, shard: int, shards: int) -> bool:
+  if shards >= 1: return index % shards == shard
+  true
+
+// One line of `--shard-times`' file: a test entry, as lsc test shows its
+// path, and its time in milliseconds.
+struct ShardTime:
+  entry: str
+  ms: int
+
+// `--shard-times`' file `text` as its entries' times, or why not: each
+// line `<ms><tab><entry>`, the time in whole milliseconds; a blank line
+// or one starting `#` is passed over. An entry named twice keeps its
+// larger time. A line of any other form is refused, naming it, so a
+// damaged file fails the run rather than deal the shards some other way.
+fn shardTimesOf(text: str, file: str) -> List<ShardTime> | str:
+  let mut out: List<ShardTime> = []
+  let number = 0
+  for line in text.lines():
+    now number = number.add(1, saturate)
+    if line.trim() == "" or line.startsWith("#"): continue
+    pair = (
+      line.cut("\t")
+      ?: return f'`--shard-times` ${file}, line ${number}: expected `<ms><tab><test path>`, not `${line}`'
+    )
+    (ms_text, entry) = pair
+    if not allDigits(ms_text) or entry == "":
+      return f'`--shard-times` ${file}, line ${number}: expected `<ms><tab><test path>`, not `${line}`'
+    ms = int.parse(ms_text)
+    if ms is int:
+      (
+        if before := out.find(t => t.entry == entry):
+          (
+            if ms > before.ms:
+              now out = out.map(t => (if t.entry == entry: ShardTime(entry: entry, ms: ms) else: t))
+          )
+        else:
+          now out.push(ShardTime(entry: entry, ms: ms))
+      )
+    else:
+      return f'`--shard-times` ${file}, line ${number}: `${ms_text}` is too large a time'
+  out
+
+// An entry as `shardTimesPlace` deals it: its weight, its place in what
+// discovery found and its index in the entries given.
+struct ShardPick:
+  weight: int
+  place: int
+  index: int
+
+// The shard, from 0, of each of `entries` (the entries found, as lsc test
+// shows their paths, with `places`, each one's place in what discovery
+// found, from 0), dealt over `shards` by `times` (`--shard-times`):
+//
+// 1. An entry `times` names weighs its milliseconds, at least 1; one it
+//    doesn't name weighs the median of the named entries found (the lower
+//    of two middle ones), at least 1.
+// 2. The named entries go first, the heaviest first, each to the shard
+//    with the least weight so far, the lowest of shards level; entries of
+//    equal weight go in order of their places.
+// 3. Then the entries it doesn't name, in order of their places, the same
+//    way. So an entry the file doesn't name moves no entry it names.
+//
+// null when `times` names none of `entries` (an empty file among them):
+// the caller then keeps index mod n (`testShardKeeps`), today's rule, so
+// an empty file deals exactly as `--shard` alone. Each shard of a run
+// works this out from the same entries and file, so each entry is in
+// exactly one shard.
+fn shardTimesPlace(
+  entries: List<str>
+  places: List<int>
+  times: List<ShardTime>
+  shards: int
+) -> List<int> | null:
+  mut weights: List<int> = []
+  mut named_ms: List<int> = []
+  for e in entries:
+    if t := times.find(x => x.entry == e):
+      w = t.ms.max(1)
+      now weights.push(w)
+      now named_ms.push(w)
+    else:
+      now weights.push(0)
+  if named_ms.length() == 0: return null
+  sorted_ms = named_ms.sorted()
+  mid = sorted_ms.length().sub(1, saturate) / 2
+  median = (sorted_ms.get(mid) ?: 1).max(1)
+  // The named entries heaviest first, then by place; then the unnamed
+  // ones by place, at the median.
+  mut named: List<ShardPick> = []
+  mut unnamed: List<ShardPick> = []
+  for i, w in weights.enumerate():
+    place = places.get(i) ?: i
+    if w > 0:
+      now named.push(ShardPick(weight: w, place: place, index: i))
+    else:
+      now unnamed.push(ShardPick(weight: median, place: place, index: i))
+  by_weight = named.sortedWith(
+    (a, b) => (if a.weight != b.weight: b.weight.compare(a.weight) else: a.place.compare(b.place))
+  )
+  by_place = unnamed.sortedWith((a, b) => a.place.compare(b.place))
+  mut loads: List<int> = []
+  for _ in 0.until(shards):
+    now loads.push(0)
+  mut out: List<int> = []
+  for _ in entries:
+    now out.push(0)
+  for one in by_weight.concat(by_place):
+    w = one.weight
+    i = one.index
+    let best = 0
+    let best_load = loads.get(0) ?: 0
+    for s, load in loads.enumerate():
+      if load < best_load:
+        now best = s
+        now best_load = load
+    if best >= 0 and best < loads.length(): now loads[best] = best_load.add(w, saturate)
+    if i >= 0 and i < out.length(): now out[i] = best
+  out
+
+// One share `--shard-times` deals (`shardPieces`): `name`, the path its
+// times file would name it by, of entry `entry` of the entries found
+// (their index); `file`, "" for a whole entry, else one test file of a
+// test build, whose tests go with it.
+struct ShardPiece:
+  name: str
+  entry: int
+  file: str
+
+// What `--shard-times` deals `tests` as (`shardTimesPlace`, in this
+// order): each entry whole, as before, but a test build (a folder of
+// `x.test.lsc` files, one program) some of whose test files `times`
+// names, which goes as each of its test files that holds a test it runs,
+// in the order of each file's first such test; a file `times` doesn't
+// name weighs the median, as an unnamed entry does. A build named both
+// whole and by its files goes by its files. So one long build's files can
+// go to different shards, each running the one build with only its own
+// files' tests (`shardKept`), and the build no longer sets the length of
+// a shard by itself: one tool's 22 test files took 326 s as one
+// program on a PR host on Nov 24 2026 (one of its test files 102 s of
+// it), and its shard was the longest of our CI's tool parts but one.
+fn shardPieces(tests: List<TestEntry>, times: List<ShardTime>) -> List<ShardPiece>:
+  mut out: List<ShardPiece> = []
+  for i, test in tests.enumerate():
+    mut files: List<str> = []
+    if test.build:
+      for c in test.cases:
+        if runsCase(test, c) and not files.contains(c.file): now files.push(c.file)
+    let named = false
+    for f in files:
+      if times.any(t => t.entry == f): now named = true
+    if named:
+      for f in files:
+        now out.push(ShardPiece(name: f, entry: i, file: f))
+    else:
+      now out.push(ShardPiece(name: test.shown, entry: i, file: ""))
+  out
+
+// The entries of `tests` that shard `shard` runs, given `dealt`, the shard
+// of each of `pieces` (`shardPieces`, `shardTimesPlace`): each entry with
+// a piece dealt there, in their order. A test build dealt by its files
+// runs there only the tests of the files dealt there (`chosen`), or all
+// it runs where every one of its files is, so each of its tests runs in
+// exactly one shard.
+fn shardKept(
+  tests: List<TestEntry>
+  pieces: List<ShardPiece>
+  dealt: List<int>
+  shard: int
+) -> List<TestEntry>:
+  mut kept: List<TestEntry> = []
+  for i, test in tests.enumerate():
+    mut here: List<str> = []
+    let pieces_of = 0
+    let whole_here = false
+    for k, p in pieces.enumerate():
+      if p.entry != i: continue
+      now pieces_of = pieces_of.add(1, saturate)
+      if (dealt.get(k) ?: shard.add(1, saturate)) != shard: continue
+      if p.file == "": now whole_here = true else: now here.push(p.file)
+    if whole_here or (here.length() > 0 and here.length() == pieces_of):
+      now kept.push(test)
+    elif here.length() > 0:
+      mut names: List<str> = []
+      for c in test.cases:
+        if runsCase(test, c) and here.contains(c.file): now names.push(c.name)
+      now kept.push(TestEntry(...test, everything: false, chosen: names))
+  kept
+
+// `--jobs`: a whole number from 1 to `maxJobs`, in digits.
+fn testJobs(value: str) -> int | str:
+  wrong = f'`--jobs` takes a whole number from 1 to ${maxJobs()}, such as `--jobs 4`, not `${value}`'
+  if not allDigits(value): return wrong
+  n = int.parse(value)
+  if n is int and n >= 1 and n <= maxJobs(): return n
+  wrong
+
+// `--timeout`: a whole number and its unit, `ms`, `s`, `m` or `h`, in ms.
+fn testTimeout(value: str) -> int | str:
+  wrong = f'`--timeout` takes a whole number and its unit, such as `--timeout 30s`, `5m` or `500ms`, not `${value}`'
+  bytes = value.bytes()
+  let digits = 0
+  while digits < bytes.length():
+    b = bytes.get(digits) ?: 0
+    if b < 48 or b > 57: break
+    now digits = digits.add(1, saturate)
+  number_text = value.slice(0, digits) ?: ""
+  unit = value.slice(digits, value.length()) ?: ""
+  if number_text == "": return wrong
+  number = int.parse(number_text)
+  if number is ParseError: return wrong
+  let scale = 0
+  if unit == "ms":
+    now scale = 1
+  elif unit == "s":
+    now scale = 1000
+  elif unit == "m":
+    now scale = 60000
+  elif unit == "h":
+    now scale = 3600000
+  else:
+    return wrong
+  ms = number.mul(scale, checked)
+  if ms is null: return wrong
+  if ms == 0:
+    return f'`--timeout ${value}` gives a test no time: give it more than 0, such as `--timeout 30s`'
+  ms
+
+// An entry the search found but cannot run: its verdict, `PASS`, `FAIL`
+// or `SKIP`, the words after its path, and its output.
+struct Settled:
+  verdict: str
+  note: str
+  output: str
+
+// One `it` of a test file, as `lsc test` lists it: the test file, as
+// messages show it, the line of its `it`, its name, and the first and
+// last line of its `it` block and of each block around it.
+struct TestCaseLine:
+  file: str
+  line: int
+  name: str
+  spans: List<(int, int)>
+
+// A test: the path `lsc run` would take, how messages show it, the
+// `// targets:` lines of its root files, and what the search already
+// decided about it (`settled`, else a verdict of ""). A test build
+// (`build`) has its tests, as each test file reads on its own, and the
+// names of those to run: all of them where `everything` holds.
+struct TestEntry:
+  path: str
+  shown: str
+  targets: List<str>
+  // The programs its `# lsc runs:` lines name (`runsOf`), built before
+  // its clock starts (`prebuildTools`); none for a folder's test build.
+  runs: List<str> = []
+  // Whether it starts `lsc run` (`startsLscRun`) and declares no program on
+  // a `# lsc runs:` line: lsc test then says so (`oneTest`).
+  undeclared_run: bool = false
+  settled: Settled
+  build: bool
+  cases: List<TestCaseLine>
+  everything: bool
+  chosen: List<str>
+
+fn unsettled() -> Settled:
+  Settled(verdict: "", note: "", output: "")
+
+// What the search found: a test (`kind` "test") with its root files'
+// text, an entry it settled ("settled"), or a folder of test files
+// ("files"), with, for one named on the command line, the file and line
+// that pick its tests (`file` "" for none; `line` 0 for none).
+struct Found:
+  kind: str
+  path: str
+  text: str
+  settled: Settled
+  file: str
+  line: int
+
+fn foundTest(path: str, text: str) -> Found:
+  Found(kind: "test", path: path, text: text, settled: unsettled(), file: "", line: 0)
+
+fn foundSettled(path: str, settled: Settled) -> Found:
+  Found(kind: "settled", path: path, text: "", settled: settled, file: "", line: 0)
+
+fn foundFiles(path: str, file: str, line: int) -> Found:
+  Found(kind: "files", path: path, text: "", settled: unsettled(), file: file, line: line)
+
+// The folders the search passes over, besides hidden ones.
+fn passedOver(name: str) -> bool:
+  ["vendor", "node_modules", "fixtures", "testdata", "harness"].contains(name)
+
+// A path as messages show it, as Rust's `path.strip_prefix(".")` gives
+// it: the leading `.` goes, then each empty or `.` part at either end
+// (`Components::as_path`), and the text between stays as written. So
+// `././x` shows as `x`, `./sub//x` as `sub//x` and `./sub/./x` as
+// `sub/./x`. A path that does not start with `./`, or has nothing left,
+// shows as given.
+fn testShown(path: str) -> str:
+  if path != "." and not path.startsWith("./"): return path
+  parts = path.split("/")
+  let first = 1
+  let last = parts.length()
+  while first < last and isEmptyPart(parts.get(first) ?: ""):
+    now first = first.add(1, saturate)
+  while last > first and isEmptyPart(parts.get(last.sub(1, saturate)) ?: ""):
+    now last = last.sub(1, saturate)
+  if first >= last: return path
+  mut kept: List<str> = []
+  let at = first
+  while at < last:
+    now kept.push(parts.get(at) ?: "")
+    now at = at.add(1, saturate)
+  joinTexts(kept, "/")
+
+// A part Rust's `Path::components` leaves out: empty, or `.`.
+fn isEmptyPart(part: str) -> bool:
+  part == "" or part == "."
+
+// `osReason`, and Rust's `Not a directory (os error 20)` where a part of
+// `path` before its last is a file, which lsc2's runtime reports as
+// missing.
+fn testOsReason[fs.read](path: str, failure: IoError) -> str:
+  reason <= osReason(path, failure)
+  if reason == "No such file or directory (os error 2)":
+    through <= throughAFile(path)
+    if through: return "Not a directory (os error 20)"
+  reason
+
+// The last part of a path, as Rust's `Path::file_name` gives it: null for
+// `.`, `..`, `/` and "".
+fn lastPart(path: str) -> str | null:
+  let trimmed = path
+  while trimmed.endsWith("/") or trimmed.endsWith("/."):
+    if trimmed.endsWith("/"):
+      now trimmed = trimmed.slice(0, trimmed.length().sub(1, saturate)) ?: ""
+    else:
+      now trimmed = trimmed.slice(0, trimmed.length().sub(2, saturate)) ?: ""
+  parts = trimmed.split("/")
+  last = parts.get(parts.length().sub(1, saturate)) ?: ""
+  if last == "" or last == "." or last == "..": return null
+  last
+
+// Whether `path` names a test file, `x.test.lsc`.
+fn isTestFileName(path: str) -> bool:
+  parts = path.split("/")
+  file = parts.get(parts.length().sub(1, saturate)) ?: ""
+  file.length() > 9 and file.endsWith(".test.lsc")
+
+// `x.test.lsc` or `x.test.lsc:12` named on the command line: the file and
+// the line (0 for none), or null.
+struct TestFileArg:
+  file: str
+  line: int
+
+fn testFileArg(arg: str) -> TestFileArg | null:
+  if isTestFileName(arg): return TestFileArg(file: arg, line: 0)
+  at = arg.lastIndexOf(":") ?: return null
+  file = arg.slice(0, at) ?: ""
+  digits = arg.slice(at.add(1, saturate), arg.length()) ?: ""
+  if not allDigits(digits): return null
+  line = int.parse(digits)
+  if line is ParseError or line <= 0 or line > 4294967295: return null
+  if not isTestFileName(file): return null
+  TestFileArg(file: file, line: line)
+
+// Whether `path` is a regular file, once links are followed.
+fn isFileAt[fs.read](path: str) -> bool:
+  regular <= linkedFile(path)
+  regular
+
+// The test files directly in `dir`, in byte order of name.
+fn testFilesIn[fs.read](dir: str) -> List<str>:
+  names <= projectNames(dir)
+  if names is IoError: return []
+  mut files: List<str> = []
+  for name in names.sorted():
+    if not isTestFileName(name): continue
+    file = under(dir, name)
+    regular <= isFileAt(file)
+    if regular: now files.push(file)
+  files
+
+// The `it` blocks of a parsed test file, as `lsc test` lists them, with
+// `file` as messages show it
+// (`TestCase`, test_blocks.lsc).
+fn casesOf(program: Program, file: str) -> List<TestCaseLine>:
+  mut cases: List<TestCaseLine> = []
+  for test in program.tests:
+    now cases.push(TestCaseLine(file: file, line: test.line, name: test.name, spans: test.spans))
+  cases
+
+// `casesOf` from a file's facts (discovery_facts.lsc), with `file` as
+// messages show it.
+fn factCases(got: FileFacts, file: str) -> List<TestCaseLine>:
+  [for c in got.cases: TestCaseLine(file: file, line: c.line, name: c.name, spans: c.spans)]
+
+// Whether `program` has `it` blocks.
+fn hasTests(program: Program) -> bool:
+  program.tests.length() > 0
+
+// Whether `program` has a `fn main`: else lsc compiles it as a library,
+// whose `main` is optional. (It was
+// fmt_write.lsc's, for the program-wide
+// `fmt --write` that per-file formatting replaced.)
+fn hasMain(program: Program) -> bool:
+  for f in program.funcs:
+    if f.name == "main": return true
+  false
+
+// Whether a test file is one `lsc test` runs: it has `it` blocks, or does
+// not parse (its build says why), or cannot be read. A program that is
+// only named like one, with a `fn main` and no test block, as foundry's
+// `tools/*.test.lsc`, is not searched for.
+fn holdsTests[fs.read](file: str, mut facts: FactsMemo) -> bool:
+  read <= fs.readTextStrict(file)
+  if read is IoError: return true
+  got = factsFor(mut facts, read)
+  if not got.parsed: return true
+  got.tests or not got.main
+
+// The tests of the test files in `dir`, which messages show as `shown`,
+// each file read on its own, and each file's own directive lines
+// (`directiveText`), for their `// targets:` lines. A file that does not parse lists no test: its build says why.
+struct DirCases:
+  cases: List<TestCaseLine>
+  text: str
+  // Each test file's name and its own directive lines (`directiveText`),
+  // so one file's `// targets:` line leaves only that file out
+  // (`excludedFiles`).
+  files: List<(str, str)> = []
+
+fn testCasesIn[fs.read](dir: str, shown: str, mut facts: FactsMemo) -> DirCases:
+  let mut cases: List<TestCaseLine> = []
+  let texts = ""
+  mut each: List<(str, str)> = []
+  files <= testFilesIn(dir)
+  for file in files:
+    name = lastPart(file) ?: file
+    file_shown = if shown == ".": name else: f'${shown}/${name}'
+    read <= fs.readTextStrict(file)
+    if read is IoError: continue
+    got = factsFor(mut facts, read)
+    if got.parsed: now cases = cases.concat(factCases(got, file_shown))
+    // Each file's own directive lines, read in that file alone, so one
+    // file's open string can't make another's text a directive.
+    now texts = texts + directiveText(read)
+    now each.push((name, directiveText(read)))
+  DirCases(cases: cases, text: texts, files: each)
+
+// The test files of a folder build that a `// targets:` line of their own
+// leaves out for `target`, each with that line, as in lsc/push,
+// where one native-only file skipped the 38 node tests beside it. None
+// where `target` is "" (not known) or every file is left out, for then the
+// folder is skipped whole, as before (`oneTest`).
+fn excludedFiles(files: List<(str, str)>, target: str) -> List<(str, str)> | null:
+  if target == "": return null
+  mut out: List<(str, str)> = []
+  for (name, text) in files:
+    if line := excludedBy(targetsOf(text), target): now out.push((name, line))
+  if out.length() == 0 or out.length() == files.length(): return null
+  out
+
+// Whether a file declares `fn main`. A file that does not parse is judged
+// by its lines, so that its test fails with the parse error rather than
+// going unrun. A test file's `main` is the one lsc writes for its tests.
+fn declaresMain(text: str) -> bool:
+  program = syntax(text)
+  if program is Program: return not hasTests(program) and hasMain(program)
+  for line in textLines(text):
+    if line.startsWith("fn main"): return true
+  false
+
+// Whether a `test_*.lsc` file is a test: it declares `fn main`, or it has
+// `describe` or `it` blocks, and then its build says to rename it to a
+// test file. A file that does not parse is judged by its lines.
+fn runsAsTest(text: str) -> bool:
+  return runsAsTestOf(text, factsOfText(text))
+
+// `runsAsTest` of `text` from its facts (discovery_facts.lsc).
+fn runsAsTestOf(text: str, got: FileFacts) -> bool:
+  if got.parsed: return got.tests or got.main
+  for line in textLines(text):
+    if line.startsWith("fn main") or line.startsWith("describe \"") or line.startsWith("it \""):
+      return true
+  false
+
+// Whether `dir` holds a cache directory tag (https://bford.info/cachedir/),
+// as cargo's `target/` does: build output, not source.
+fn cacheDirTagged[fs.read](dir: str) -> bool:
+  tag = under(dir, "CACHEDIR.TAG")
+  regular <= isFileAt(tag)
+  if not regular: return false
+  read <= fs.readBytes(tag)
+  if read is IoError: return false
+  head = read.slice(0, 43) ?: return false
+  head.length() == 43 and head.textLossy() == "Signature: 8a477f597d28d172789f06886806bc55"
+
+// Whether `dir` is a test of its own: a folder named `tests` (by its real
+// name, so `.` can be one) that is one program, because it has a
+// `package.lsc` or because exactly one of its own `.lsc` files declares
+// `fn main` (`kind` "program", with the text of its files). In a `tests`
+// folder where more files declare one, each `test_*.lsc` file is a test of
+// its own ("not"), unless it has a package.lsc ("settled").
+struct TestDir:
+  kind: str
+  text: str
+  settled: Settled
+
+fn testDirOf[fs.read](dir: str) -> TestDir:
+  not_one = TestDir(kind: "not", text: "", settled: unsettled())
+  let name = lastPart(dir)
+  if name is null:
+    real <= fs.realPath(dir)
+    if real is str: now name = lastPart(real)
+  if (name ?: "") != "tests": return not_one
+  names <= projectNames(dir)
+  if names is IoError: return not_one
+  mut files: List<str> = []
+  for entry in names.sorted():
+    if not entry.endsWith(".lsc") or entry == ".lsc": continue
+    regular <= isFileAt(under(dir, entry))
+    if regular: now files.push(entry)
+  package = files.contains("package.lsc")
+  let text = ""
+  mut mains: List<str> = []
+  let unread = false
+  for entry in files:
+    if entry == "package.lsc": continue
+    read <= fs.readTextStrict(under(dir, entry))
+    if read is IoError:
+      now unread = true
+      continue
+    if declaresMain(read): now mains.push(entry)
+    // Each file's own directive lines (`directiveText`): the text is read
+    // for `// targets:` lines only.
+    now text = text + directiveText(read)
+  if mains.length() == 0:
+    // A file that cannot be read may declare `main`: its build says why
+    // it cannot be read.
+    if unread:
+      return TestDir(kind: "program", text: text, settled: unsettled())
+    return not_one
+  if mains.length() == 1: return TestDir(kind: "program", text: text, settled: unsettled())
+  if not package: return not_one
+  output = f'this `tests` folder has a package.lsc, so it builds as one program, as `lsc run` builds it, but more than one of its files declares `fn main`: ${joinTexts(mains, ", ")}. Keep one `fn main` and call the other files\' checks from it, or give each test a folder of its own with its own package.lsc\n'
+  TestDir(
+    kind: "settled"
+    text: ""
+    settled: Settled(verdict: "FAIL", note: "does not build", output: output)
+  )
+
+// The tests in `dir`: `dir` itself when it is a `tests` folder that is
+// one program, else each test below it; first its test build, where its
+// test files hold tests.
+fn searchIn[fs.read](dir: str, mut facts: FactsMemo) -> List<Found>:
+  let mut found: List<Found> = []
+  files <= testFilesIn(dir)
+  for file in files:
+    holds <= holdsTests(file, mut facts)
+    if holds:
+      now found.push(foundFiles(dir, "", 0))
+      break
+  one <= testDirOf(dir)
+  if one.kind == "program":
+    now found.push(foundTest(dir, one.text))
+  elif one.kind == "settled":
+    now found.push(foundSettled(dir, one.settled))
+  else:
+    below <= walkIn(dir, mut facts)
+    now found = found.concat(below)
+  found
+
+// Each test below `dir`, in byte order of name. Hidden folders, those
+// `passedOver` and cache folders are passed over, and a link to a folder
+// is not followed. A folder that cannot be read is skipped, with the
+// reason; a `test_*.lsc` file that cannot be read is a test, whose build
+// says why.
+fn walkIn[fs.read](dir: str, mut facts: FactsMemo) -> List<Found>:
+  let mut found: List<Found> = []
+  names <= projectNames(dir)
+  if names is IoError:
+    reason <= testOsReason(dir, names)
+    return [
+      foundSettled(dir, Settled(verdict: "SKIP", note: f'cannot read it: ${reason}', output: ""))
+    ]
+  for name in names.sorted():
+    if name.startsWith("."): continue
+    entry = under(dir, name)
+    info <= fs.info(entry)
+    if info is IoError:
+      // `projectNames` gives a name that is not UTF-8 with one U+FFFD for
+      // each maximal subpart of a bad sequence, a name that usually names
+      // no entry, as here. lsc keeps the bytes, finds such a `test_*.lsc`
+      // file, and its build fails on the name as text; so it is a test
+      // here, whose build fails the same way. A folder with such a name is
+      // not searched, and one named `test_*.lsc` is taken for such a file
+      // (N48, item 1.7). Where the converted name does name an entry (one
+      // whose real name holds U+FFFD), the lookup succeeds and that entry
+      // is taken below; a test under it then fails to build on its name
+      // (`unclearNameAside`).
+      if name.contains("�") and name.startsWith("test_") and name.endsWith(".lsc"):
+        now found.push(foundTest(entry, ""))
+      continue
+    if info.kind == "dir":
+      if passedOver(name): continue
+      tagged <= cacheDirTagged(entry)
+      if tagged: continue
+      below <= searchIn(entry, mut facts)
+      now found = found.concat(below)
+    elif name.startsWith("test_") and name.endsWith(".lsc"):
+      regular <= isFileAt(entry)
+      if not regular: continue
+      read <= fs.readTextStrict(entry)
+      if read is IoError:
+        now found.push(foundTest(entry, ""))
+      else:
+        got = factsFor(mut facts, read)
+        if runsAsTestOf(read, got): now found.push(foundTest(entry, read))
+  found
+
+// The programs a test's `# lsc runs: <path> ...` lines name (`//` too):
+// each path from the folder of `path`, the test's file (or `path` itself,
+// a `tests` folder), as a path from where lsc test runs; an absolute path
+// as it is. A test names each program it starts with `lsc run`, so
+// `prebuildTools` builds it before the test's clock starts.
+fn runsOf(text: str, path: str) -> List<str>:
+  base = if path.endsWith(".lsc"): parentDir(path) else: path
+  mut out: List<str> = []
+  for line in directiveLines(text):
+    if named := commentDirective(line, " lsc runs:"):
+      for word in named.trim().split(" "):
+        if word == "" or word == "-": continue
+        // `..` resolved in the text (`normalizePath`), so `../c.lsc`
+        // from a/b is built as `a/c.lsc`, the spelling a test
+        // runs: a run cache key can differ by spelling (`a/b/../x.lsc`
+        // missed where `a/x.lsc` hit), and a pre-build of another key
+        // is a build the test never uses.
+        joined = if word.startsWith("/") or base == "" or base == ".": word else: under(base, word)
+        full = normalizePath(joined)
+        if not out.contains(full): now out.push(full)
+  out
+
+// Whether a test's text has a `# lsc runs:` line, even one that names
+// only `-`: a test that runs nothing but programs it writes itself says so
+// with `# lsc runs: -`, and gets no warning.
+fn hasRunsLine(text: str) -> bool:
+  for line in directiveLines(text):
+    if commentDirective(line, " lsc runs:") is str: return true
+  false
+
+// Whether a test's text starts `lsc run`, as the lexer reads it: a list
+// literal that opens `["run", <program>, "--", ...]`, the arguments of
+// `proc.output("lsc", args: ["run", path, "--", ...])`; or one that opens
+// `["lsc", "run", <program>, "--", ...]` as the arguments of
+// `/usr/bin/env` (`envArgs`). A list written one item to a line, as `lsc
+// fmt` writes a long one, is not read: in this repo's tests that shape is
+// mostly an expected argv (data), so reading it would warn on far more
+// data than runs. A run that gives
+// flags before its program (`--dep`, `--stamp`) is left alone on purpose:
+// they are in the run key, so a pre-build of the program alone is an entry
+// that run never reads, and no `# lsc runs:` line would help it. A
+// heuristic for a warning only: a run with no `--`, or one through a
+// shell line, is not seen. A text that doesn't lex starts nothing here.
+fn startsLscRun(text: str) -> bool:
+  if not text.contains("\"run\"") or not text.contains("\"--\""): return false
+  tokens = lex(text)
+  if tokens is Diagnostic: return false
+  for i, t in tokens.enumerate():
+    if t.kind != "[": continue
+    let at = i.add(1, saturate)
+    if envArgs(tokens, i) and stringReads(tokens.get(at), "lsc"):
+      now at = runListItem(tokens, at.add(1, saturate))
+    if (
+      at >= 0
+      and stringReads(tokens.get(at), "run")
+      and runThenDashes(tokens, at.add(1, saturate))
+    ):
+      return true
+  false
+
+// Whether the list that opens at `open` is `/usr/bin/env`'s arguments:
+// the argument after the string "/usr/bin/env" in a call, given by
+// position (`run("/usr/bin/env", [...])`) or as `args:`
+// (`proc.output("/usr/bin/env", args: [...])`), with a comma or a line
+// between them. The same words as data, such as a test's expected argv,
+// or as the `args:` of any other call, are not read.
+fn envArgs(tokens: List<Token>, open: int) -> bool:
+  let at = open
+  if at >= 2 and (tokens.get(at.sub(1, saturate))?.kind ?: "") == ":":
+    if (tokens.get(at.sub(2, saturate))?.text ?: "") != "args": return false
+    now at = at.sub(2, saturate)
+  if at < 1: return false
+  before = tokens.get(at.sub(1, saturate)) ?: return false
+  if stringReads(before, "/usr/bin/env"): return tokens.get(at)?.first ?: false
+  at >= 2 and before.kind == "," and stringReads(tokens.get(at.sub(2, saturate)), "/usr/bin/env")
+
+// A string token that reads `word`.
+fn stringReads(t: Token | null, word: str) -> bool:
+  token = t ?: return false
+  token.kind == "string" and token.data.textLossy() == word
+
+// Where the list item after the one that ends before `at` starts: past
+// its comma. -1 where no comma is there.
+fn runListItem(tokens: List<Token>, at: int) -> int:
+  t = tokens.get(at) ?: return -1
+  if t.kind == ",": at.add(1, saturate) else: -1
+
+// Whether the list items from `at` are `, <one item>, "--"`: the program that `run` names,
+// then the separator before its own arguments. Brackets nest, so an item
+// may be a call or an expression.
+fn runThenDashes(tokens: List<Token>, at: int) -> bool:
+  start = runListItem(tokens, at)
+  if start < 0: return false
+  let depth = 0
+  let k = start
+  while true:
+    t = tokens.get(k) ?: return false
+    if depth == 0 and k > start:
+      next = runListItem(tokens, k)
+      if next >= 0: return stringReads(tokens.get(next), "--")
+    if t.kind == "(" or t.kind == "[" or t.kind == "{":
+      now depth = depth.add(1, saturate)
+    elif t.kind == ")" or t.kind == "]" or t.kind == "}":
+      if depth == 0: return false
+      now depth = depth.sub(1, saturate)
+    now k = k.add(1, saturate)
+  false
+
+// The `// targets:` lines of a test's text.
+fn targetsOf(text: str) -> List<str>:
+  mut out: List<str> = []
+  for line in directiveLines(text):
+    if targets := commentDirective(line, " targets:"): now out.push(targets.trim())
+  out
+
+// The `// targets:` line that leaves `target` out, if any: then the test
+// is skipped. With no such line a test runs on every target.
+fn excludedBy(targets: List<str>, target: str) -> str | null:
+  for line in targets:
+    let named = false
+    for comma in line.split(","):
+      for word in comma.split(" "):
+        if word == target: now named = true
+    if not named: return line
+  null
+
+// The innermost `it` or `describe` block of `file` that holds `line`, as
+// RSpec reads `file:line`: its span, or null.
+struct Span:
+  first: int
+  last: int
+
+fn innermostSpan(cases: List<TestCaseLine>, file: str, line: int) -> Span | null:
+  let found = false
+  let best_first = 0
+  let best_last = 0
+  for c in cases:
+    if not caseInFile(c, file): continue
+    for span in c.spans:
+      (first, last) = span
+      if first <= line and line <= last:
+        if not found or last.sub(first, saturate) < best_last.sub(best_first, saturate):
+          now found = true
+          now best_first = first
+          now best_last = last
+  if not found: return null
+  Span(first: best_first, last: best_last)
+
+// Whether `case` is in the test file named `file` (its last part).
+fn caseInFile(c: TestCaseLine, file: str) -> bool:
+  (lastPart(c.file) ?: c.file) == file
+
+// Whether `spans` holds `span`.
+fn holdsSpan(spans: List<(int, int)>, span: Span) -> bool:
+  for s in spans:
+    (first, last) = s
+    if first == span.first and last == span.last: return true
+  false
+
+// The tests under each path, in
+// order, each once, or lsc's message.
+fn discover[fs.read](
+  paths: List<str>
+  target: str
+  // The parse facts of the texts this run knows (discovery_facts.lsc).
+  mut facts: FactsMemo
+) -> List<TestEntry> | str:
+  named = if paths.length() == 0: ["."] else: paths
+  mut tests: List<TestEntry> = []
+  mut seen = Map<str, bool>()
+  // Each test build's index in `tests`, by its folder's identity.
+  mut builds = Map<str, int>()
+  for arg in named:
+    let found: List<Found> = []
+    file_arg = testFileArg(arg)
+    let pick_file = ""
+    let pick_line = 0
+    if p := file_arg:
+      let holds = p.line > 0
+      if not holds:
+        holding <= holdsTests(p.file, mut facts)
+        now holds = holding
+      if holds:
+        now pick_file = p.file
+        now pick_line = p.line
+    if pick_file != "":
+      regular <= isFileAt(pick_file)
+      if not regular: return f'cannot read `${pick_file}`: there is no such test file'
+      parent = parentDir(pick_file)
+      dir = if parent == "": "." else: parent
+      now found = [foundFiles(dir, lastPart(pick_file) ?: pick_file, pick_line)]
+    else:
+      real_arg <= fs.realPath(arg)
+      if real_arg is IoError:
+        reason <= testOsReason(arg, real_arg)
+        return f'cannot read `${arg}`: ${reason}'
+      info <= fs.info(real_arg)
+      if info is IoError:
+        reason <= testOsReason(arg, info)
+        return f'cannot read `${arg}`: ${reason}'
+      if info.kind == "dir":
+        // A folder named here is searched whatever its name.
+        listed <= projectNames(arg)
+        if listed is IoError:
+          reason <= testOsReason(arg, listed)
+          return f'cannot read `${arg}`: ${reason}'
+        searched <= searchIn(arg, mut facts)
+        now found = searched
+        if found.length() == 0: return f'no tests under `${arg}`: ${whatIsATest()}'
+      elif arg.endsWith(".lsc"):
+        read <= fs.readTextStrict(arg)
+        if read is IoError:
+          reason <= testOsReason(arg, read)
+          return f'cannot read `${arg}`: ${reason}'
+        now found = [foundTest(arg, read)]
+      else:
+        return f'`${arg}` is not a .lsc file or a directory: ${whatIsATest()}'
+    for item in found:
+      shown = testShown(item.path)
+      if item.kind != "files":
+        real <= fs.realPath(item.path)
+        identity = if real is str: real else: item.path
+        if seen.has(identity): continue
+        now seen[identity] = true
+        now tests.push(
+          TestEntry(
+            path: item.path
+            shown: shown
+            targets: targetsOf(item.text)
+            runs: runsOf(item.text, item.path)
+            undeclared_run: not hasRunsLine(item.text) and startsLscRun(item.text)
+            settled: item.settled
+            build: false
+            cases: []
+            everything: true
+            chosen: []
+          )
+        )
+        continue
+      // A folder's test build has an identity of its own, apart from a
+      // `tests` program in the same folder.
+      real <= fs.realPath(item.path)
+      identity = (if real is str: real else: item.path) + "/*.test.lsc"
+      dir_cases <= testCasesIn(item.path, shown, mut facts)
+      let mut cases = dir_cases.cases
+      let mut folder_targets = targetsOf(dir_cases.text)
+      // A test file whose own `// targets:` line leaves this run's target
+      // out is left out of the folder's build (the loader leaves it out
+      // too: directory.lsc, `readDirectoryAt`) and listed on its own as a
+      // skip; the folder's other files run (`excludedFiles`).
+      if left := excludedFiles(dir_cases.files, target):
+        mut left_shown: List<str> = []
+        for (name, line) in left:
+          file_shown = if shown == ".": name else: f'${shown}/${name}'
+          now left_shown.push(file_shown)
+          if item.file != "" and item.file != name: continue
+          // Each skip once, however often a run names its folder or the
+          // file (`discover`'s "each once").
+          file_real <= fs.realPath(under(item.path, name))
+          file_identity = (
+            (if file_real is str: file_real else: under(item.path, name))
+            + "#left-out"
+          )
+          if seen.has(file_identity): continue
+          now seen[file_identity] = true
+          now tests.push(
+            TestEntry(
+              path: under(item.path, name)
+              shown: file_shown
+              targets: []
+              settled: Settled(verdict: "SKIP", note: f'// targets: ${line}', output: "")
+              build: false
+              cases: []
+              everything: true
+              chosen: []
+            )
+          )
+        dropped = left_shown
+        now cases = cases.filter(c => not dropped.contains(c.file))
+        now folder_targets = []
+        let picked_left = false
+        for (name, _) in left:
+          if name == item.file: now picked_left = true
+        if picked_left: continue
+      let everything = true
+      let mut chosen: List<str> = []
+      if item.file != "":
+        file = item.file
+        span = if item.line > 0: innermostSpan(cases, file, item.line) else: null
+        mut names: List<str> = []
+        let any_in_file = false
+        for c in cases:
+          if not caseInFile(c, file): continue
+          now any_in_file = true
+          if item.line == 0:
+            now names.push(c.name)
+          elif s := span:
+            if holdsSpan(c.spans, s): now names.push(c.name)
+        if names.length() > 0:
+          now everything = false
+          now chosen = names
+        elif any_in_file:
+          return f'no `it` or `describe` block of `${arg}` holds that line: `lsc test --list` prints each test with its place'
+        else:
+          parses <= parsesAt(under(item.path, file))
+          // One that does not parse runs whole: its build says why.
+          if parses:
+            return f'`${arg}` has no `it` block: a test is an `it "...":` block in a test file'
+      if index := builds.get(identity):
+        // Named again: run what either names.
+        had = tests.get(index) ?: continue
+        if had.everything: continue
+        let merged = had.chosen
+        for name in chosen:
+          if not merged.contains(name): now merged = merged.concat([name])
+        if index >= 0 and index < tests.length():
+          now tests[
+            index
+          ] = (
+            if everything:
+              TestEntry(...had, everything: true, chosen: [])
+            else:
+              TestEntry(...had, chosen: merged)
+          )
+        continue
+      now builds[identity] = tests.length()
+      now tests.push(
+        TestEntry(
+          path: item.path
+          shown: shown
+          targets: folder_targets
+          settled: unsettled()
+          build: true
+          cases: cases
+          everything: everything
+          chosen: chosen
+        )
+      )
+  tests
+
+// Whether the file at `path` reads and parses.
+fn parsesAt[fs.read](path: str) -> bool:
+  read <= fs.readTextStrict(path)
+  if read is IoError: return false
+  syntax(read) is Program
+
+// Whether a test build runs `case`.
+fn runsCase(test: TestEntry, c: TestCaseLine) -> bool:
+  test.everything or test.chosen.contains(c.name)
+
+// The names of the tests of a test build that this run chose
+// (`runsCase`).
+fn chosenNames(test: TestEntry) -> List<str>:
+  mut out: List<str> = []
+  for c in test.cases:
+    if runsCase(test, c): now out.push(c.name)
+  out
+
+// A test build keeping only the tests `names` lists (`by_name`) or whose
+// names hold `text`, among those already chosen; null where none is left
+// or `test` is no test build.
+fn picked(test: TestEntry, by_name: bool, names: List<str>, text: str) -> TestEntry | null:
+  if not test.build: return null
+  mut kept: List<str> = []
+  for c in test.cases:
+    if not runsCase(test, c): continue
+    take = if by_name: names.contains(c.name) else: c.name.contains(text)
+    if take: now kept.push(c.name)
+  if kept.length() == 0: return null
+  TestEntry(...test, everything: false, chosen: kept)
+
+// A duration in ms as a person reads it: `340 ms`, `4.2 s`.
+fn shownMs(ms: int) -> str:
+  if ms < 1000: return f'${ms} ms'
+  tenths = ms.add(50, saturate) / 100
+  f'${tenths / 10}.${tenths % 10} s'
+
+// What one test came to: its verdict, the words after its path, its
+// output (or why it did not build), its build's warnings, its run cache
+// key ("" for none), and the error its `main` returned, in one line ("").
+// `refused` holds the errors of a build that stood aside where that is
+// the user's error (`asideFailed`), which go on standard error too.
+struct Outcome:
+  verdict: str
+  note: str
+  output: str
+  warnings: List<str>
+  key: str
+  reported: str
+  refused: List<str> = []
+  // A verified build's "lsc reached-only verify:" lines, printed on
+  // standard error with the verdict (`TestBuilt.notes`).
+  notes: List<str> = []
+  // `--file-times`: each test file of a test build and its own time in
+  // ms, in the order they ran; none otherwise. `files_why`: why a build
+  // asked for them has none, printed in their place ("" for none).
+  files: List<(str, int)> = []
+  files_why: str = ""
+  // How long its build waited for a slot of the run's build pool, in ms
+  // (build_pool.lsc); -1 where it took none: no pool, a cache hit or a
+  // build that did not start.
+  slot_ms: int = -1
+
+fn outcomeOf(verdict: str, note: str, output: str) -> Outcome:
+  Outcome(verdict: verdict, note: note, output: output, warnings: [], key: "", reported: "")
+
+// Whether `text` is a word: its first character `first` takes (a letter,
+// or an upper-case one), then letters, digits and `_`.
+fn reportWord(text: str, upper: bool) -> bool:
+  bytes = text.bytes()
+  if bytes.length() == 0: return false
+  head = bytes.get(0) ?: 0
+  if upper:
+    if head < 65 or head > 90: return false
+  elif not ((head >= 65 and head <= 90) or (head >= 97 and head <= 122) or head == 95):
+    return false
+  let i = 1
+  while i < bytes.length():
+    b = bytes.get(i) ?: 0
+    if not (b == 95 or (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)):
+      return false
+    now i = i.add(1, saturate)
+  true
+
+// Whether an error's `at` names a place in the source, as
+// `callerLocation()` writes one: a `.lsc` file and a line, or
+// `(JavaScript)` for a call from JavaScript.
+fn isPlace(at: str) -> bool:
+  if at == "(JavaScript)": return true
+  cut = at.lastIndexOf(":") ?: return false
+  file = at.slice(0, cut) ?: ""
+  line = at.slice(cut.add(1, saturate), at.length()) ?: ""
+  file.length() > 4 and file.endsWith(".lsc") and allDigits(line)
+
+// L3.3: a line of an error's trace, `  at f (file:line)` or `  ... N more`
+// (docs/reference.md, "Error traces").
+fn isTraceLine(line: str) -> bool:
+  if line.startsWith("  at "): return (line.slice(5, line.length()) ?: "").endsWith(")")
+  if line.startsWith("  ... "): return (line.slice(6, line.length()) ?: "").endsWith(" more")
+  false
+
+// The error a test's `main` returned, in one line, from the end of its
+// output, or "" where the output does not end
+// with an error report. The error's trace comes
+// after its fields; its lines are skipped, but
+// mark the output as a report as a field does.
+fn reportedOf(output: str) -> str:
+  lines = textLines(output)
+  let at = ""
+  let has_at = false
+  let fields = 0
+  let header = ""
+  let has_header = false
+  let i = lines.length()
+  let places = 0
+  while i > 0 and isTraceLine(lines.get(i.sub(1, saturate)) ?: ""):
+    now i = i.sub(1, saturate)
+    now places = places.add(1, saturate)
+  while i > 0:
+    now i = i.sub(1, saturate)
+    line = lines.get(i) ?: ""
+    if not line.startsWith("  "):
+      now header = line
+      now has_header = true
+      break
+    field = line.slice(2, line.length()) ?: ""
+    let name = ""
+    let value = ""
+    if colon := field.indexOf(": "):
+      now name = field.slice(0, colon) ?: ""
+      now value = field.slice(colon.add(2, saturate), field.length()) ?: ""
+    elif field.endsWith(":"):
+      now name = field.slice(0, field.length().sub(1, saturate)) ?: ""
+    else:
+      return ""
+    if not reportWord(name, false): return ""
+    now fields = fields.add(1, saturate)
+    if name == "at" and value != "":
+      now at = value
+      now has_at = true
+  if not has_header: return ""
+  let name = header
+  let message = ""
+  let has_message = false
+  if colon := header.indexOf(": "):
+    now name = header.slice(0, colon) ?: ""
+    now message = header.slice(colon.add(2, saturate), header.length()) ?: ""
+    now has_message = true
+  // A linked name keeps its package: `lsc::testing::NotEqual`.
+  let short = name
+  if cut := name.lastIndexOf("::"):
+    now short = name.slice(cut.add(2, saturate), name.length()) ?: ""
+  bare = not has_message and fields.add(places, saturate) == 0
+  if not reportWord(short, true) or name.contains(" ") or bare: return ""
+  if at == "null": now has_at = false
+  if has_at and isPlace(at):
+    if has_message: return f'${at}: ${message}'
+    return f'${at}: ${short}'
+  line = if has_message: f'${short}: ${message}' else: short
+  if has_at: return f'${line} (at: ${at})'
+  line
+
+// The counts on the last line a test build prints when a test failed or
+// skipped, `3 passed, 1 failed` or `3 passed, 0 failed, 2 skipped`, or
+// null.
+struct Counts:
+  passed: int
+  failed: int
+  skipped: int = 0
+
+fn countedOf(output: str) -> Counts | null:
+  lines = textLines(output)
+  let i = lines.length()
+  let last = ""
+  while i > 0:
+    now i = i.sub(1, saturate)
+    line = lines.get(i) ?: ""
+    if line.trim() != "":
+      now last = line
+      break
+  let skipped = 0
+  if last.endsWith(" skipped"):
+    tail = last.lastIndexOf(", ") ?: return null
+    s = int.parse(last.slice(tail.add(2, saturate), last.length().sub(8, saturate)) ?: "")
+    if not (s is int and s >= 0): return null
+    now skipped = s
+    now last = last.slice(0, tail) ?: ""
+  if not last.endsWith(" failed"): return null
+  body = last.slice(0, last.length().sub(7, saturate)) ?: ""
+  at = body.indexOf(" passed, ") ?: return null
+  passed = int.parse(body.slice(0, at) ?: "")
+  failed = int.parse(body.slice(at.add(9, saturate), body.length()) ?: "")
+  if passed is int and failed is int and passed >= 0 and failed >= 0:
+    return Counts(passed: passed, failed: failed, skipped: skipped)
+  null
+
+// The `SKIP <name>: <why>` lines a test build's own `main` printed, one
+// for each test that ended with lsc/testing's `TestSkipped`
+// (test_blocks.lsc, `testHelpers`), which `lsc test` shows under the
+// build's verdict line: only a line whose `<name>` is one of `names`, the
+// tests this run chose, so a line a test prints itself that starts with
+// `SKIP ` is no skip. A skip's message of several lines comes as its
+// `SKIP` line and the lines after it indented 4 spaces (test_blocks.lsc,
+// `lscTestLines`): those stay with it, one entry for each skip, so a
+// passing build shows them too.
+fn skipLinesOf(output: str, names: List<str>) -> List<str>:
+  mut out: List<str> = []
+  let current = ""
+  let keeping = false
+  for line in textLines(output):
+    if line.startsWith("SKIP ") and names.any(n => line.startsWith(f'SKIP ${n}: ')):
+      if keeping: now out.push(current)
+      now current = line
+      now keeping = true
+    elif keeping and line.startsWith("    "):
+      now current = current + "\n" + line
+    else:
+      if keeping: now out.push(current)
+      now keeping = false
+  if keeping: now out.push(current)
+  out
+
+// A passing test build's counts where it skipped: its last line's counts,
+// when they count skips and the build printed one `SKIP` line of a chosen
+// test (`skipLinesOf`) for each; else null, and every chosen test passed.
+fn passSkipsOf(output: str, names: List<str>) -> Counts | null:
+  c = countedOf(output) ?: return null
+  if c.skipped == 0 or c.failed != 0: return null
+  if skipLinesOf(output, names).length() != c.skipped: return null
+  c
+
+// Why a test program skipped: the message of the lsc/testing
+// `TestSkipped` its `main` returned, which exits 1 with that error's
+// header last, `lsc::testing::TestSkipped: needs git` (or a package's own
+// copy, `testing::TestSkipped: ...`), and its fields under it, among them
+// `lsc_testing: true`; null for any other ending. A struct of another
+// module named `TestSkipped` prints under its own module, and one of a
+// module named `testing` lacks that field, so neither is a skip.
+fn skippedOf(output: str) -> str | null:
+  lines = textLines(output)
+  let i = lines.length()
+  while i > 0:
+    now i = i.sub(1, saturate)
+    line = lines.get(i) ?: ""
+    if line.trim() == "" or line.startsWith("  ") or isTraceLine(line): continue
+    marker = "testing::TestSkipped"
+    at = line.indexOf(marker) ?: return null
+    head = line.slice(0, at) ?: ""
+    if head != "" and head != "lsc::": return null
+    // lsc/testing's own (or a package's copy) holds `lsc_testing: true`,
+    // printed among the fields under its header.
+    below = lines.slice(i, lines.length()) ?: []
+    if not below.any(l => l == "  lsc_testing: true"): return null
+    rest = line.slice(at.add(marker.length(), saturate), line.length()) ?: ""
+    if rest == "": return ""
+    if rest.startsWith(": "): return rest.slice(2, rest.length()) ?: ""
+    return null
+  null
+
+// A built test: what to run, a directory to remove after it runs ("" for
+// none), its warnings, how long its build took (-1 for a cache hit), its
+// run cache key ("" for none), and, for a program the run cache keeps, the
+// test's lease on its entry (cache.lsc, `cacheLease`), which ends when the
+// test does (`testRunBuilt`). A build that fails gives its output.
+struct TestBuilt:
+  program: str
+  remove: str
+  warnings: List<str>
+  compiled_ms: int
+  key: str
+  lease: FileHandle | null = null
+  // How long the build waited for a slot of the run's build pool, in ms;
+  // -1 where it took none (`pooledTestBuild`).
+  slot_ms: int = -1
+  // A verified build's "lsc reached-only verify:" lines (`Built.notes`).
+  notes: List<str> = []
+  // Whether its sources declare a `@wire(shape: array)` struct, so the
+  // test checks that a wire.lock records each such model it uses
+  // (fingerprint.lsc, `wireArrayFailure`).
+  arrays: bool = false
+
+// A test that does not build: what `lsc test` prints for it, and the
+// errors of a stand-aside that is the user's (`asideFailed`).
+struct BuildFailed:
+  output: str
+  refused: List<str> = []
+  // Its check or build child was ended by SIGHUP, SIGINT or SIGTERM
+  // (run.lsc, `runStoppedBySignal`), as Ctrl-C reaches the child in lsc's
+  // process group, possibly before `watchStops` closes `stop`: the build
+  // was stopped, not refused, so its flight keeps its mark
+  // (`buildNativeTest`).
+  interrupted: bool = false
+
+// The output of a test that does not build, from what lsc2 said: as `lsc
+// test` prints it, ending with a line break.
+fn failedOutput(said: str) -> BuildFailed:
+  if said == "" or said.endsWith("\n"): return BuildFailed(output: said)
+  BuildFailed(output: said + "\n")
+
+// A test whose check or build stood aside and said `said` (front.lsc,
+// `stoodAside`), where that is the user's error (`asideIsError`): it does
+// not build, with each stand-aside line of `said` made lsc's error
+// (`asideRefusal`), or, at a gap of lsc2's own, `said` as it is, an error
+// already; `lsc test` prints those errors on standard error too.
+fn asideFailed(said: str) -> BuildFailed:
+  if refused := asideRefusal("", said):
+    return BuildFailed(...failedOutput(refused.err), refused: refused.errors)
+  mut gaps: List<str> = []
+  for line in said.split("\n"):
+    if gapMessage(line) is str: now gaps.push(line.trim())
+  BuildFailed(...failedOutput(said), refused: gaps)
+
+// A load's error, with the `lsc doc` line `lsc run` would print under it,
+// and the overflow count line above that where it applies.
+fn loadFailed(message: str) -> BuildFailed:
+  let out = errorLine(message) + "\n"
+  if takesFailureLine(message): now out = out + failureLine(message) + "\n"
+  BuildFailed(output: out)
+
+// The plan of a test's dev build, as `lsc2 run --dev <path>` makes it, or
+// for a folder of test files (`tests`), the build `--tests` makes.
+fn testPlan(path: str, options: TestOptions, tests: bool) -> RunPlan:
+  RunPlan(
+    sink: options.measures
+    compile_root: options.compile_root
+    reached: options.reached
+    dev: true
+    tests: tests
+    node: options.node
+    timings: false
+    memory: 0
+    stack: 0
+    memory_given: false
+    stack_given: false
+    deps: options.deps
+    stamps: []
+    launch_grants: []
+    macos_camera: false
+    os_sandbox: false
+    sources: [path]
+    program: []
+    hand: options.hand
+    check_jobs: options.check_jobs
+    cpu_workers: options.child_workers
+  )
+
+// The check and the native build of `plan` in `dir`, as
+// `buildNative` makes them (run.lsc, `lsc2Pair`, with `stop` in place of
+// signals), nothing printed: the program and its warnings, or what the
+// failing child said.
+//
+// Where `refuse` says a stand-aside is the user's error (lsc2 is `lsc`,
+// `asideIsError`), the test fails at it (`asideFailed`), so no check is
+// skipped; else a check's stand-aside is no warning and a build's is the
+// test's failure, as before.
+fn testBuildIn[args, env, fs.read, fs.write, proc, signals](
+  plan: RunPlan
+  dir: str
+  stop: Channel<bool>
+  refuse: bool
+) -> Built | BuildFailed:
+  // The build in one child, which writes the check's warnings, and the
+  // check only where the build fails (run.lsc, `lsc2Pair`); the check's
+  // failure wins.
+  program = under(dir, runBuildName())
+  host = hostTarget() ?: ""
+  mut words = nativeWords(plan, host)
+  for source in plan.sources:
+    now words.push(source)
+  now words.push("-o")
+  now words.push(program)
+  check_out = under(dir, "check.out")
+  build_out = under(dir, "build.out")
+  pair <= lsc2Pair(
+    checkWords(plan)
+    check_out
+    words
+    build_out
+    plan.check_jobs
+    false
+    stop
+    measures: plan.sink
+    compile_root: plan.compile_root
+    cpu_workers: plan.cpu_workers
+  )
+  (check_status, build_status) = pair
+  check_said <= textAt(check_out)
+  checked = checkResult(check_status, check_said)
+  if checked is ChildFailure: return childFailed(checked)
+  let warnings: List<str> = []
+  if checked is StoodAside:
+    if refuse: return asideFailed(checked.said)
+    // A bare lsc2: build on with no warnings, as lsc2 did before.
+    now warnings = []
+  else:
+    now warnings = checked
+  failed <= buildResult(build_status, program, build_out)
+  if failure := failed:
+    if refuse and stoodAside(failure.status, failure.said): return asideFailed(failure.said)
+    return childFailed(failure)
+  // A verified build's "lsc reached-only verify:" lines, which a passing
+  // build's output would otherwise drop (`buildResult` relays only a
+  // failure): `lsc test` prints them on standard error, and our CI's
+  // verified tool cases count them in a line of their own
+  // (the tools test suite's `reached_verify_said`). Only under
+  // `LSC_REACHED_ONLY=verify`, so another passing build reads no output.
+  mut notes: List<str> = []
+  if reachedOnlyVerify():
+    said <= textAt(build_out)
+    for line in said.split("\n"):
+      if line.startsWith("lsc reached-only verify: "): now notes.push(line)
+  Built(program: program, warnings: warnings, grants: null, notes: notes)
+
+// A test whose check or build child failed: its output, and whether a
+// signal ended the child (`BuildFailed`, `interrupted`).
+fn childFailed(failure: ChildFailure) -> BuildFailed:
+  BuildFailed(...failedOutput(failure.said), interrupted: runStoppedBySignal(failure.status))
+
+// A test file's `path` as one names it: without what leads to it from
+// `.`, so `./x.lsc`, `././x.lsc` and `.//x.lsc` are `x.lsc`, and
+// `./sub//x.lsc` is `sub//x.lsc`. It is the path as messages show it
+// (`testShown`), which keeps it relative: `.//x.lsc` is never `/x.lsc`,
+// as lsc made it (N48, item 1.8).
+fn plainPath(path: str) -> str:
+  testShown(path)
+
+// A native test's build (`testBuildIn`) under the run's build pool
+// (build_pool.lsc), and how long it waited for its slot (-1 with no pool).
+struct PooledBuild:
+  built: Built | BuildFailed
+  slot_ms: int
+
+// How many tests in flight may load their sources at once, apart from
+// `--jobs`: `LSC_TEST_LOADS` (`testLoadsOf`), else 8. The harm it
+// prevents: each test's driver work parses every source the test reaches
+// to make its run-cache key (`testSources`, `keyFor`), and with --jobs
+// tests in flight that held --jobs copies of the trees at once. On Nov 24
+// 2026 a whole-folder `lsc test` of a large tool at the
+// default --jobs of a 256-CPU PR host held 28 to 43 GB in the
+// driver alone, and three such runs put the host under critical memory
+// pressure (measured); on a smaller CI host the same run's driver peaked at
+// 6.3 GB at about 32 jobs, and at 15.1 GB at 64. When it is hit: a test
+// waits for a turn before it reads its sources, looking again each 5 ms,
+// in no set order among the waiting tests; the builds themselves are not
+// bounded by it. `LSC_TEST_LOADS` loosens or tightens it on a host
+// without a new release.
+fn testLoadsAtOnce[env]() -> int in 1..1024:
+  testLoadsOf(env.getRaw("LSC_TEST_LOADS")?.textLossy() ?: "")
+
+// The turns `value`, `LSC_TEST_LOADS`'s text, gives: a whole number from 1
+// to 1024, else 8, the default (unset, empty or anything else).
+fn testLoadsOf(value: str) -> int in 1..1024:
+  if value == "" or value.length() > 4: return 8
+  b = value.bytes()
+  let i = 0
+  while c := b.get(i):
+    if not c.isAsciiDigit(): return 8
+    now i = i.add(1, saturate)
+  n = int.parse(value)
+  if n is int and n >= 1 and n <= 1024: return n
+  8
+
+// One look for a turn: "took" where there is no bound (null), `loads` is
+// closed or a turn was free (and is now taken); "stopped" where `stop` is
+// closed; else "busy".
+fn tryLoadTurn(loads: Channel<bool> | null, stop: Channel<bool>) -> str:
+  turns = loads ?: return "took"
+  got <= turns.tryReceive()
+  if got is bool or got is ChannelClosed: return "took"
+  halted <= stopping(stop)
+  if halted: return "stopped"
+  "busy"
+
+// Takes one of `loads`' turns (`tryLoadTurn`), looking again each 5 ms
+// while none is free; false where `stop` closes first.
+fn takeLoadTurn[clock](loads: Channel<bool> | null, stop: Channel<bool>) -> bool:
+  while true:
+    looked <= tryLoadTurn(loads, stop)
+    if looked == "took": return true
+    if looked == "stopped": return false
+    await clock.sleepMs(5)
+  true
+
+// Gives a turn back to `loads` (`takeLoadTurn`).
+fn giveLoadTurn(loads: Channel<bool> | null):
+  if turns := loads: _ <= turns.trySend(true)
+
+// `testBuildIn` under `pool` for test `who` (as its verdict names it): the
+// build takes a slot before its check and build children start and gives
+// it back once both have ended, before the test runs; with no pool,
+// `testBuildIn` as it is. A wait that a stop
+// ended is a build a stop ended (`interrupted`), so its flight keeps its
+// mark (`buildNativeTest`); a slot that can't be taken fails the build
+// with why.
+fn pooledTestBuild[args, clock, env, fs.read, fs.write, log, proc, signals](
+  plan: RunPlan
+  dir: str
+  stop: Channel<bool>
+  refuse: bool
+  pool: BuildPool | null
+  who: str
+) -> PooledBuild:
+  if p := pool:
+    taken <= takeBuildSlot(p, who, stop)
+    if taken is str: return PooledBuild(built: BuildFailed(output: taken + "\n"), slot_ms: -1)
+    if taken is BuildSlotStopped:
+      return PooledBuild(
+        built: BuildFailed(output: "stopped while it waited for a build slot\n", interrupted: true)
+        slot_ms: taken.waited_ms
+      )
+    let slot = taken.lock
+    built <= testBuildIn(plan, dir, stop, refuse)
+    now slot.close()
+    return PooledBuild(built: built, slot_ms: taken.waited_ms)
+  built <= testBuildIn(plan, dir, stop, refuse)
+  PooledBuild(built: built, slot_ms: -1)
+
+// The test's sources as `buildNativeTest` first reads them
+// (`runSourcesFor`), or the failure it reports: lsc's message names the
+// file as the search found it, `cannot read ./x.lsc: ...`.
+fn testSources[args, env, fs.read, log, task](
+  test: TestEntry
+  path: str
+  plan: RunPlan
+) -> RunSources | BuildFailed | null:
+  read_sources <= runSourcesFor(
+    path
+    plan.deps
+    plan.tests
+    "native"
+    false
+    note_left_out: false
+    hand: handLoad()
+  )
+  if read_sources is CompileError:
+    if path != test.path:
+      as_found <= runSourcesFor(
+        test.path
+        plan.deps
+        plan.tests
+        "native"
+        true
+        note_left_out: false
+      )
+      if as_found is CompileError: return loadFailed(as_found.message)
+    return loadFailed(read_sources.message)
+  read_sources
+
+// What a test's load phase made for the rest of its build
+// (`testLoadPhase`), once its trees are gone.
+struct LoadPhase:
+  // The run-cache key, "" where there is no run cache.
+  key: str
+  run_name: str = ""
+  // Whether a lease was taken or the cache can't be written
+  // (`cacheLease`), so the test checks the entry and takes the flight,
+  // unless the baseline checks stopped it (`hand_stopped`).
+  leased: bool = false
+  // Whether the baseline checks found an error (`baselineGate`): then
+  // no kept program is taken, the first look's or the flight's.
+  hand_stopped: bool = false
+  // Their warnings where they found no error, which a kept program's
+  // warnings join, as it keeps none (run.lsc, `runWarningSet`).
+  hand_warnings: List<str> = []
+  lease: FileHandle | null = null
+  // Whether the sources link again (run.lsc, `linksAgain`), read if the
+  // flight's build kept a program.
+  links_again: bool = true
+  // The sources' stamp and the reread's import memo (run.lsc,
+  // `runSourcesAgain`).
+  before: str = ""
+  memo: ImportsMemo | null = null
+  reread_sources: bool = false
+  // `TestBuilt.arrays`, read from the sources while they are loaded.
+  arrays: bool = false
+
+// A test's load phase: it reads and parses the test's sources, makes their
+// run-cache key, takes the entry's lease, runs the baseline checks and,
+// where they find nothing, checks for a hit, and makes everything the rest of the build needs from the trees (whether they
+// link again, read if the flight's build kept a program; the stamp; the
+// reread's import memo). It returns the failure, the hit, or what it made
+// (`LoadPhase`), and the trees go with its return, on every path, so the
+// caller's turn (`testLoadsAtOnce`) bounds every test that holds them,
+// whatever it waits for after: the flight can wait `cacheFlightWaitMs`
+// (LSC_RUN_CACHE_WAIT_S).
+fn testLoadPhase[args, clock, env, fs.read, fs.write, log, task](
+  test: TestEntry
+  path: str
+  plan: RunPlan
+  dir: str
+  options: TestOptions
+) -> BuildFailed | TestBuilt | LoadPhase:
+  let loaded: RunSources | null = null
+  let read_failed: BuildFailed | null = null
+  let first <= testSources(test, path, plan)
+  if first is BuildFailed: now read_failed = first
+  if first is RunSources: now loaded = first
+  now first = null
+  if failed := read_failed: return failed
+  let arrays = false
+  if sources := loaded:
+    refused <= overridesRefusal(path, sources)
+    if said := refused: return loadFailed(said)
+    now arrays = wireDeclaresArray(sources.loaded)
+  key <= keyFor(dir, plan, path, loaded)
+  if key == "": return LoadPhase(key: "", arrays: arrays)
+  // The run cache's layout, `<key>/<name>` (run.lsc, `runEntryPath`): a
+  // test program and `lsc2 run --dev` of the same file share one entry,
+  // which runs under the file's name.
+  run_name <= runName([path])
+  // The test's lease on the entry, taken before its check (cache.lsc,
+  // `cacheLease`) and held until the test ends, since its shell starts the
+  // program later (`testRunBuilt`): a prune that keeps to the protocol
+  // leaves the entry. One that can't be taken is a miss, and one that
+  // can't be taken because the cache can't be written leaves the check to
+  // go on unleased, as before leases.
+  taken <= cacheLease(dir, key)
+  lease = leaseHandle(taken)
+  if taken is LeaseUnwritable: await testCacheLog(leaseUnwritableLine(taken))
+  leased = taken is FileHandle or taken is LeaseUnwritable
+  // Hand-built JSON stops a test as it stops a run (run.lsc, the same
+  // gate before its hit), and a kept program holds no error: where the
+  // baseline checks find an error, the entry is not taken, the test
+  // builds, and its build says what they found; their warnings alone (a
+  // file the program imports) stop nothing, and a hit says them. The key holds neither
+  // LSC_HAND_JSON nor the baseline file, so without this a program kept by
+  // a run with the check off, or with a baseline that covered its sites,
+  // passed a run that the check stops (tests/json_typed.rs on main,
+  // Nov 27 2026, once keys were shared across folders).
+  let hand_stopped = false
+  let hand_warnings: List<str> = []
+  if sources := loaded:
+    hand_gate <= baselineGate(sources.loaded, path, plan.hand)
+    if hand_gate is str or hand_gate is CompileError: now hand_stopped = true
+    if hand_gate is BaselineWarnings: now hand_warnings = hand_gate.lines
+  if hand_stopped: await testCacheLog("cache miss: the baseline checks found something")
+  let links_again = true
+  if leased and not hand_stopped:
+    hit <= runCacheHit(dir, key, run_name, [path])
+    if found := hit:
+      links <= linksAgain(path, loaded)
+      if links:
+        // Accepted cached compile request, before any test runs: a test's
+        // exit status is not the compiler's result.
+        trace = compileBegin(options.compile_root, "test_cache")
+        await compileFinish(trace, "hit", "success", 0)
+        return TestBuilt(
+          program: found.program
+          remove: ""
+          warnings: hand_warnings.concat(withoutHandJsonWarnings(found.warnings))
+          compiled_ms: -1
+          key: key
+          lease: lease
+          arrays: arrays
+        )
+    linked <= linksAgain(path, loaded)
+    now links_again = linked
+  let before = ""
+  let memo: ImportsMemo | null = null
+  let reread_sources = false
+  if sources := loaded:
+    stamped <= sourceStamp(path, plan, sources)
+    now before = stamped
+    now memo = loadedMemo(sources.loaded)
+    now reread_sources = true
+  LoadPhase(
+    key: key
+    run_name: run_name
+    leased: leased
+    lease: lease
+    links_again: links_again
+    before: before
+    memo: memo
+    reread_sources: reread_sources
+    arrays: arrays
+    hand_stopped: hand_stopped
+    hand_warnings: hand_warnings
+  )
+
+// A test's build that no cache keeps, in a fresh scratch folder
+// (`scratchDir`), which the test's run removes after (`remove`): where the
+// cache is off, and where the run cache cannot make a build folder.
+fn testBuildUnkept[args, clock, env, fs.read, fs.write, log, proc, random, signals](
+  test: TestEntry
+  options: TestOptions
+  plan: RunPlan
+  stop: Channel<bool>
+  arrays: bool
+) -> TestBuilt | BuildFailed:
+  made <= scratchDir("lsc-test")
+  if made is DriverError: return BuildFailed(output: made.message + "\n")
+  started = clock.monoMs()
+  pooled <= pooledTestBuild(plan, made, stop, options.aside_errors, options.pool, test.shown)
+  built = pooled.built
+  if built is BuildFailed:
+    _ <= fs.removeTree(made)
+    return built
+  TestBuilt(
+    program: built.program
+    remove: made
+    warnings: built.warnings
+    notes: built.notes
+    // The time it built, apart from its wait for a slot.
+    compiled_ms: clock.monoMs().sub(started, saturate).sub(slotWaited(pooled.slot_ms), saturate)
+    key: ""
+    slot_ms: pooled.slot_ms
+    arrays: arrays
+  )
+
+// Builds a program test as `lsc2 run --dev` does, and a test build (test
+// files with `it` blocks, `test.build`) as `--tests` does, through the
+// run cache in `dir` where there is one ("" for none).
+fn buildNativeTest[args, clock, env, fs.read, fs.write, log, proc, random, signals, task](
+  test: TestEntry
+  options: TestOptions
+  dir: str
+  stop: Channel<bool>
+) -> TestBuilt | BuildFailed:
+  // lsc2 run's key holds the file names from the program's folder
+  // (run.lsc, `runBase`), and `./x.lsc`, as the search finds it, builds
+  // as `x.lsc`, as one names it: `lsc2 test`, `lsc2 test x.lsc` and, for
+  // a program test (no `it` blocks, so no test build keyed as written),
+  // `lsc2 run --dev x.lsc` share one entry, as lsc's do.
+  // lsc reads the test as the search found
+  // it first, so a file it cannot read is
+  // named so: `cannot read ./x.lsc: ...`.
+  folder <= linkedDirectory(test.path)
+  if not folder:
+    first <= readSource(test.path)
+    if first is CompileError: return loadFailed(first.message)
+    if first is IoError:
+      reason <= testOsReason(test.path, first)
+      return loadFailed(f'cannot read ${test.path}: ${reason}')
+  path = plainPath(test.path)
+  plan = testPlan(path, options, test.build)
+  // The sources' trees live only inside `testLoadPhase`, which makes the
+  // key, the stamp and the memo from them and drops them before the flight
+  // wait, the slot wait and the build, which they would otherwise outlive
+  // in every test in flight (Nov 21: in a replay on a CI host of a
+  // pull slice's burst at 48 slots, the drivers held up to 25.7 GiB at
+  // once).
+  // A turn to load (`testLoadsAtOnce`), taken here and given back here
+  // alone: `testLoadPhase` holds the trees and drops them before it
+  // returns, on every path, so no path between can keep the turn.
+  if not takeLoadTurn(options.loads, stop).await:
+    return BuildFailed(output: "stopped while it waited to read its sources\n", interrupted: true)
+  phase <= testLoadPhase(test, path, plan, dir, options)
+  await giveLoadTurn(options.loads)
+  if phase is BuildFailed: return phase
+  if phase is TestBuilt: return phase
+  key = phase.key
+  if key == "": return await testBuildUnkept(test, options, plan, stop, phase.arrays)
+  run_name = phase.run_name
+  lease = phase.lease
+  links_again = phase.links_again
+  before = phase.before
+  memo = phase.memo
+  reread_sources = phase.reread_sources
+  // Single flight, as `lsc run` takes it (run.lsc, `runFlightCheck`): a miss takes the
+  // key's flight, waiting while another `lsc test` or `lsc run` builds the
+  // same key, then checks the entry again. Where that build kept the
+  // program for this test's words (run.lsc, `runCacheLook`), the test runs
+  // it; else the test builds, holding the flight until its program is kept
+  // or its build fails. A program kept with warnings for other words only
+  // (`OtherWords`) is one the test does not
+  // take: unlike `lsc run` (`runHitFor`), `lsc test` does not check again
+  // for its own warnings, so it builds, and says so. The wait reads `stop`,
+  // not lsc's signals, which `watchStops` reads (cache.lsc,
+  // `cacheFlightFor`). A test whose lease was refused builds alone, as a
+  // run does, and so does one the baseline checks stopped
+  // (`hand_stopped`), which takes no kept program.
+  let flight: FileHandle | null = null
+  if phase.leased and not phase.hand_stopped:
+    flown <= cacheFlightFor(dir, key, cacheFlightWaitMs(), "lsc test", stop)
+    if flown.stopped != "":
+      cacheLeaseEnd(lease)
+      return BuildFailed(output: "stopped while it waited for another build of the same program\n")
+    looked <= runCacheLook(dir, key, run_name, [path])
+    other_words = looked is OtherWords
+    let rechecked: CacheHit | null = null
+    if looked is CacheHit: now rechecked = looked
+    if found := rechecked:
+      if links_again:
+        await cacheFlightEnd(flown.handle, cacheFlightKept())
+        if flown.waited_ms > 0:
+          await testCacheLog(f'waited ${flown.waited_ms} ms for another run\'s build of the entry')
+        trace = compileBegin(options.compile_root, "test_cache")
+        await compileFinish(trace, "hit", "success", 0)
+        return TestBuilt(
+          program: found.program
+          remove: ""
+          warnings: phase.hand_warnings.concat(withoutHandJsonWarnings(found.warnings))
+          compiled_ms: -1
+          key: key
+          lease: lease
+          arrays: phase.arrays
+        )
+    if flown.failed:
+      // A failed state means the build goes on without the flight, so the
+      // handle (if it was opened) is closed here, leaving the state as it
+      // is, as `lsc run` does (run.lsc, after `runFlightCheck`).
+      await cacheFlightEnd(flown.handle, "")
+      await testCacheLog(
+        "no flight: the key's last build under the flight kept no program, so the test builds without one"
+      )
+    else:
+      now flight = flown.handle
+      if flown.why != "":
+        await testCacheLog(f'no flight: ${flown.why}, so the test builds without one')
+      elif other_words:
+        await testCacheLog(
+          "the flight: a kept program has warnings for other words only, and lsc test does not check for its own, so this test builds"
+        )
+      elif flown.waited_ms > 0:
+        await testCacheLog(
+          f'the flight: the run this one waited ${flown.waited_ms} ms for ended without keeping the program, so this test builds'
+        )
+  made <= buildDir(dir)
+  if made is IoError:
+    // A run cache that opens but takes no new folder, as a read-only home
+    // whose cache folders already exist (a CI step's, under
+    // `ProtectHome=read-only`), builds once in a scratch folder and keeps
+    // nothing, as with the cache off, rather than fail (run.lsc,
+    // `runMiss`, likewise).
+    await cacheFlightEnd(flight, cacheFlightFailed())
+    cacheLeaseEnd(lease)
+    await testCacheLog(f'cannot keep the build: cannot create a build directory: ${made.message}')
+    return await testBuildUnkept(test, options, plan, stop, phase.arrays)
+  started = clock.monoMs()
+  pooled <= pooledTestBuild(plan, made, stop, options.aside_errors, options.pool, test.shown)
+  built = pooled.built
+  if built is BuildFailed:
+    // A build a stop ended leaves the state as it found it, so a waiter
+    // builds in its place (run.lsc, `runMiss`): a closed `stop`, or a
+    // child a signal ended before `watchStops` closed it.
+    let mark = cacheFlightFailed()
+    if built.interrupted or stopping(stop).await: now mark = ""
+    await cacheFlightEnd(flight, mark)
+    cacheLeaseEnd(lease)
+    _ <= fs.removeTree(made)
+    return built
+  // The time it built, apart from its wait for a slot.
+  compiled = clock.monoMs().sub(started, saturate).sub(slotWaited(pooled.slot_ms), saturate)
+  // The children read the sources during the build; keep their output
+  // only when the parent's reread key and sourceStamp metadata match the
+  // earlier values. For a file program with imports, the root parses
+  // again; other modules reuse imports when their text is in the first
+  // read's memo and otherwise follow the ordinary loader. Directory
+  // programs do not use the memo (run.lsc, `runSourcesAgain`).
+  let again: RunSources | CompileError | null = null
+  if reread_sources:
+    reread <= runSourcesAgain(path, plan.deps, plan.tests, "native", memo)
+    now again = reread
+  // The lease the install and the test go under: the one taken before the
+  // check, else one taken now; where that is refused too, they go
+  // unleased, under the backstop (`oneTest`), and never wait.
+  let held = lease
+  if held is null:
+    retaken <= cacheLease(dir, key)
+    now held = leaseHandle(retaken)
+  if again is RunSources:
+    same <= keyFor(dir, plan, path, again)
+    after <= sourceStamp(path, plan, again)
+    if same == key and after == before:
+      kept <= runCacheInstall(dir, key, run_name, built.program, built.warnings, [path])
+      if kept is str:
+        await cacheFlightEnd(flight, cacheFlightKept())
+        _ <= fs.removeTree(made)
+        return TestBuilt(
+          program: kept
+          remove: ""
+          warnings: built.warnings
+          notes: built.notes
+          compiled_ms: compiled
+          key: key
+          lease: held
+          slot_ms: pooled.slot_ms
+          arrays: phase.arrays
+        )
+  // Its sources changed while it built, or its install failed: no program
+  // is kept, so its waiters build at once (cache.lsc, `cacheFlightEnd`).
+  await cacheFlightEnd(flight, cacheFlightFailed())
+  cacheLeaseEnd(held)
+  TestBuilt(
+    program: built.program
+    remove: made
+    warnings: built.warnings
+    notes: built.notes
+    compiled_ms: compiled
+    key: ""
+    slot_ms: pooled.slot_ms
+    arrays: phase.arrays
+  )
+
+// `buildNodeTest` under the run's build pool (build_pool.lsc): node
+// builds are not cached, so each takes a slot, as a native build that
+// misses the cache does (`pooledTestBuild`).
+fn pooledNodeTest[args, clock, env, fs.read, fs.write, log, proc, random, signals, task](
+  test: TestEntry
+  options: TestOptions
+  stop: Channel<bool>
+) -> TestBuilt | BuildFailed:
+  if p := options.pool:
+    taken <= takeBuildSlot(p, test.shown, stop)
+    if taken is str: return BuildFailed(output: taken + "\n")
+    if taken is BuildSlotStopped:
+      return BuildFailed(output: "stopped while it waited for a build slot\n", interrupted: true)
+    let slot = taken.lock
+    pooled <= buildNodeTest(test, options, stop)
+    now slot.close()
+    if pooled is BuildFailed: return pooled
+    return TestBuilt(...pooled, slot_ms: taken.waited_ms)
+  built <= buildNodeTest(test, options, stop)
+  built
+
+// Builds a test as `lsc2 run --target node` does: a program module in a
+// fresh directory. Node builds are not cached.
+fn buildNodeTest[args, clock, env, fs.read, fs.write, log, proc, random, signals, task](
+  test: TestEntry
+  options: TestOptions
+  stop: Channel<bool>
+) -> TestBuilt | BuildFailed:
+  path = test.path
+  plan = testPlan(path, options, test.build)
+  // Where the sources load, lsc reads the overrides list before the node
+  // build too; a load's error is the node check's to print.
+  node_sources <= runSourcesFor(path, plan.deps, plan.tests, "node", false, note_left_out: false)
+  let arrays = false
+  if node_sources is RunSources:
+    refused <= overridesRefusal(path, node_sources)
+    if said := refused: return loadFailed(said)
+    now arrays = wireDeclaresArray(node_sources.loaded)
+  made <= scratchDir("lsc-test-js")
+  if made is DriverError: return BuildFailed(output: made.message + "\n")
+  started = clock.monoMs()
+  module = under(made, "program.mjs")
+  mut words = ["--target", "node"]
+  for dep in plan.deps:
+    (name, at) = dep
+    now words.push("--dep")
+    now words.push(f'${name}=${at}')
+  for word in baselineWords(plan.hand):
+    now words.push(word)
+  // A test's build won't ship (node_build.lsc, `ships`).
+  if plan.dev and not plan.tests:
+    now words.push("--dev")
+  // `--tests` builds a program, as `--main` does.
+  now words.push(if plan.tests: "--tests" else: "--main")
+  for source in plan.sources:
+    now words.push(source)
+  now words.push("-o")
+  now words.push(module)
+  // The build, and the check only where the build fails, as `testBuildIn`
+  // runs a native test's (run.lsc, `lsc2Pair`); the check's failure wins.
+  // A node test keeps no warnings (`TestBuilt.warnings`), and the node
+  // build takes no `--warnings-to`, so a passing build's check says none.
+  check_out = under(made, "check.out")
+  build_out = under(made, "build.out")
+  pair <= lsc2Pair(
+    checkWords(plan)
+    check_out
+    words
+    build_out
+    plan.check_jobs
+    false
+    stop
+    false
+    compile_root: plan.compile_root
+    cpu_workers: plan.cpu_workers
+  )
+  (check_status, build_status) = pair
+  check_said <= textAt(check_out)
+  checked = checkResult(check_status, check_said)
+  if checked is ChildFailure:
+    _ <= fs.removeTree(made)
+    return failedOutput(checked.said)
+  // Where a stand-aside is the user's error (front.lsc, `asideIsError`),
+  // the test fails at the check's, so no check is skipped.
+  if checked is StoodAside and options.aside_errors:
+    _ <= fs.removeTree(made)
+    return asideFailed(checked.said)
+  failed <= buildResult(build_status, module, build_out)
+  if failure := failed:
+    _ <= fs.removeTree(made)
+    if options.aside_errors and stoodAside(failure.status, failure.said):
+      return asideFailed(failure.said)
+    return failedOutput(failure.said)
+  TestBuilt(
+    program: module
+    remove: made
+    warnings: []
+    compiled_ms: clock.monoMs().sub(started, saturate)
+    key: ""
+    arrays: arrays
+  )
+
+// How a test's process ended: `exit` with its code, `signal` with its
+// number, `timeout`, or `unstarted` with why; its output; its time.
+struct Ran:
+  ended: str
+  code: int
+  message: str
+  output: str
+  elapsed_ms: int
+
+// The shell `startTest` runs. It puts standard error on standard output,
+// puts back each variable named before `--` (`NAME set value`; `NAME try
+// value` where the shell may hold it read-only; `NAME unset`), and
+// becomes the program after `--`. It uses only reserved words and special
+// built-ins, which no function from the environment can stand in for,
+// and `ulimit` (`- ulimit <kb>`, `startTest`) only after `unset -f`
+// removes any function of that name. That sets the soft data size limit
+// only, and only where the one in force is higher: a lower one the caller
+// set stays. It assigns no variable, so none the test inherits changes.
+//
+// First, before anything can change `$PPID` (the loop puts back the
+// caller's `PPID` on dash), it leaves a watchdog in the test's process
+// group: a subshell, its output on /dev/null so it never holds the test's
+// pipe open, that checks once a second that lsc test (`$PPID`) still runs
+// and, once it doesn't, kills the whole group. lsc test kills its tests'
+// groups on SIGTERM and SIGINT and when each test ends, which ends the
+// watchdog too; this covers a SIGKILL of lsc test, which no handler sees
+// (on Nov 13 2026 a sleeping test outlived `timeout -s KILL` of lsc test,
+// with no parent). `kill` runs only after `unset -f`, and the sleep is
+// /bin/sleep by its path, so no function and no `sleep` on the inherited
+// `PATH`, such as one in the tested folder, runs in its place.
+fn testShell() -> str:
+  joinTexts(
+    [
+      "exec 2>&1"
+      "(unset -f kill sleep; trap '' HUP INT TERM"
+      "  while kill -0 \"$PPID\" 2>/dev/null; do /bin/sleep 1; done"
+      "  kill -KILL 0) </dev/null >/dev/null 2>&1 &"
+      "while :; do"
+      "  case $1 in --) break;; esac"
+      "  case $2 in"
+      "    set) eval \"$1=\\$3\"; export \"$1\";;"
+      "    try) if (eval \"$1=\\$3\") 2>/dev/null; then eval \"$1=\\$3\"; export \"$1\"; fi;;"
+      "    ulimit) unset -f ulimit"
+      "      case $(ulimit -S -d 2>/dev/null) in"
+      "        unlimited) ulimit -S -d \"$3\" 2>/dev/null || :;;"
+      "        ''|*[!0-9]*) ;;"
+      "        *) case $(($(ulimit -S -d) > $3)) in 1) ulimit -S -d \"$3\" 2>/dev/null || :;; esac;;"
+      "      esac;;"
+      "    *) unset \"$1\";;"
+      "  esac"
+      "  shift 3"
+      "done"
+      "shift"
+      "exec \"$@\""
+    ]
+    "\n"
+  )
+
+// Starts `program` with `words` in a process group of its own (and a
+// cgroup of its own where the system gives one, `startTestShell`), with
+// standard input from /dev/null and its standard output and error on one
+// pipe, `p.stdout`: `/bin/sh` puts standard error on standard output and
+// then becomes the program (`testShell`). The environment is this one,
+// with `LSC_RUN_SCRIPT` set to `script` or unset, as `lsc run` gives it.
+// The environment does not go as words, where every user of the machine
+// could read it in the process list; only the variables below do, which
+// hold no secret.
+//
+// What a shell does to the environment as it starts is undone where it
+// can be. `PWD`, which dash and bash set where it was missing or named
+// another folder, `IFS`, which both reset, and `PPID`, which both set, are
+// put back by plain assignments, which run nothing. Three would make the
+// shell act on their value, so it starts without them: `SHELLOPTS` and
+// `BASHOPTS` set bash's options, such as `xtrace`, which would write into
+// the test's output, or `noexec`, which would skip the test, and both
+// shells evaluate `OPTIND`, bash as arithmetic that can run a command.
+// The first two are put back where the shell allows it; `OPTIND` is not.
+// What stays different is in the upgrade guide (N48, item 26 of the
+// behaviour changes): the test sees no `OPTIND`; dash drops a name that
+// is no shell name, such as `LSC.TEST`, and the shells pass the rest in
+// their own order; and under bash, a variable that bash holds or sets
+// itself, such as `PPID`, `SHELLOPTS`, `_` or `BASH`, reaches the test
+// with bash's value or not at all.
+//
+// Where `data_kb` is more than 0, the shell sets the test's data size
+// limit to it (`ulimit -d`, RLIMIT_DATA) before it becomes the test, so an
+// allocation past it is refused rather than taking the machine's memory
+// (`testMemoryDefault`). Where the shell can't set it, the test runs
+// without one. Where `workers` is not "", the test runs with
+// LSC_CPU_WORKERS set to it (`testCpuWorkers`).
+fn startTest[env, proc](
+  program: str
+  words: List<str>
+  script: str | null
+  data_kb: int
+  workers: str
+  // A `TMPDIR` of its own (`testRunFilesParallel`), "" to inherit lsc's.
+  tmp: str = ""
+) -> Process | IoError:
+  mut restore: List<str> = []
+  if data_kb > 0:
+    now restore.push("-")
+    now restore.push("ulimit")
+    now restore.push(data_kb.text())
+  pwd = env.getRaw("PWD")?.textLossy()
+  if found := pwd:
+    now restore.push("PWD")
+    now restore.push("set")
+    now restore.push(found)
+  else:
+    now restore.push("PWD")
+    now restore.push("unset")
+    now restore.push("")
+  ifs = env.getRaw("IFS")?.textLossy()
+  if found := ifs:
+    now restore.push("IFS")
+    now restore.push("set")
+    now restore.push(found)
+  for name in ["PPID", "SHELLOPTS", "BASHOPTS"]:
+    value = env.getRaw(name)?.textLossy()
+    if found := value:
+      now restore.push(name)
+      now restore.push("try")
+      now restore.push(found)
+  shell = ["-c", testShell(), "sh"].concat(restore).concat(["--", program]).concat(words)
+  set = testProgramEnv(workers, script, tmp)
+  unset = if script is str:
+    ["SHELLOPTS", "BASHOPTS", "OPTIND"]
+  else:
+    ["LSC_RUN_SCRIPT", "SHELLOPTS", "BASHOPTS", "OPTIND"]
+  // In a cgroup of its own where the system gives one (`contain: true`),
+  // so the end of the test reaches everything it started, by any route
+  // (`testKillAll`); else in its own process group alone, as before.
+  // `LSC_TEST_CONTAIN=off`, the kill switch, keeps the group alone.
+  if testContainOff(env.getRaw("LSC_TEST_CONTAIN")?.textLossy() ?: ""):
+    alone <= startTestShell(shell, unset, set, false)
+    return alone
+  contained <= startTestShell(shell, unset, set, true)
+  if contained is UnsupportedError:
+    plain <= startTestShell(shell, unset, set, false)
+    return plain
+  contained
+
+// Whether `LSC_TEST_CONTAIN`'s value `given` turns containment off: "off"
+// alone (`startTest`). Harm it answers: a test whose child must outlive
+// it, which a contained test's end kills; with it, each test runs in its
+// process group alone and only the group is killed, as before containment
+// came in.
+fn testContainOff(given: str) -> bool:
+  given == "off"
+
+// The test's shell, `/bin/sh` with `args`, from this program's environment
+// less `unset` plus `set`, leading a process group of its own, and in a
+// cgroup of its own where `contain` (`startTest`).
+fn startTestShell[env, proc](
+  args: List<str>
+  unset: List<str>
+  set: List<str>
+  contain: bool
+) -> Process | IoError:
+  started <= proc.start(
+    "/bin/sh"
+    args: args
+    inherit: true
+    unset: unset
+    env: set
+    stdin: "/dev/null"
+    group: true
+    contain: contain
+  )
+  started
+
+// Ends everything the test `p` started: its process group, and, where it
+// was started contained (`startTest`), its whole cgroup, so a process it
+// started in another group or session, which would hold its output open
+// and outlive the run, ends too. Where it was not
+// contained, `killTree` says so and the group's kill is all there is.
+fn testKillAll(p: Process) -> null:
+  now p.killGroup(force: true)
+  tree = now p.killTree(force: true)
+  if tree is IoError: return null
+  null
+
+// Explicit additions to a user test program's environment. Compiler
+// roots are internal parent/child metadata, not user program context.
+// `tmp`, where given, is the run's own `TMPDIR` (`testRunFilesParallel`).
+fn testProgramEnv(workers: str, script: str | null, tmp: str = "") -> List<str>:
+  mut set = ["LSC_COMPILE_ROOT="]
+  if workers != "": now set.push(f'LSC_CPU_WORKERS=${workers}')
+  if path := script: now set.push(f'LSC_RUN_SCRIPT=${path}')
+  if tmp != "": now set.push(f'TMPDIR=${tmp}')
+  set
+
+// A test's output: its first `headBytes` and its last `tailBytes`, and
+// how many bytes between them were left out.
+fn capturedText(head: Bytes, tail: Bytes, omitted: int) -> str:
+  let out = head.textLossy()
+  if omitted > 0:
+    if not out.endsWith("\n"): now out = out + "\n"
+    now out = out + f'[lsc test: ${omitted} bytes of output left out here]\n'
+  out + tail.textLossy()
+
+// Runs `program` (`startTest`), kills its group at `limit_ms` and again
+// when it ends, and keeps its output. A process the test moved to another
+// group or session is not in it, so it lives on; if it holds the output
+// open, lsc2 stops reading `drainMs` after the test ends, and says so.
+fn executeTest[clock, env, proc](
+  program: str
+  words: List<str>
+  script: str | null
+  limit_ms: int
+  data_kb: int
+  workers: str
+  stop: Channel<bool>
+  tmp: str = ""
+) -> Ran:
+  start = clock.monoMs()
+  if stopping(stop).await:
+    return Ran(ended: "unstarted", code: 0, message: "stopped", output: "", elapsed_ms: 0)
+  started <= startTest(program, words, script, data_kb, workers, tmp)
+  if started is IoError:
+    return Ran(
+      ended: "unstarted"
+      code: 0
+      message: started.message
+      output: ""
+      elapsed_ms: clock.monoMs().sub(start, saturate)
+    )
+  p = started
+  mut head = Bytes.withCapacity(0)
+  let mut tail = Bytes.withCapacity(0)
+  let omitted = 0
+  let open = true
+  let status = -1
+  let timed_out = false
+  let wait_error = ""
+  while status < 0:
+    left = limit_ms.sub(clock.monoMs().sub(start, saturate), saturate)
+    if left <= 0 or stopping(stop).await:
+      testKillAll(p)
+      final <= p.wait()
+      now status = if final is int: final else: 0
+      now timed_out = true
+      break
+    step = if left < 50: left else: 50
+    if open:
+      chunk <= p.stdout.read(max: 65536, timeout_ms: step)
+      if chunk is Bytes:
+        take_n = headBytes().sub(head.length(), saturate)
+        take = if take_n < chunk.length(): take_n else: chunk.length()
+        if take > 0: now head.append(chunk.slice(0, take) ?: Bytes.withCapacity(0))
+        if take < chunk.length(): now tail.append(chunk.slice(take) ?: Bytes.withCapacity(0))
+        if tail.length() > tailBytes().mul(2, saturate):
+          excess = tail.length().sub(tailBytes(), saturate)
+          now omitted = omitted.add(excess, saturate)
+          now tail = tail.slice(excess) ?: tail
+      elif chunk is null:
+        now open = false
+      elif ioKindWord(chunk) != "timedOut":
+        now open = false
+      ended <= p.tryWait()
+      if ended is int: now status = ended
+    else:
+      waited <= p.wait(timeout_ms: step)
+      if waited is int:
+        now status = waited
+      elif ioKindWord(waited) != "timedOut":
+        now wait_error = waited.message
+        now status = 0
+  elapsed = clock.monoMs().sub(start, saturate)
+  // Whatever the test left running ends with it: its group, and its
+  // cgroup where it has one (`testKillAll`).
+  testKillAll(p)
+  drain_end = clock.monoMs().add(drainMs(), saturate)
+  while open:
+    left = drain_end.sub(clock.monoMs(), saturate)
+    if left <= 0: break
+    chunk <= p.stdout.read(max: 65536, timeout_ms: left)
+    if chunk is Bytes:
+      take_n = headBytes().sub(head.length(), saturate)
+      take = if take_n < chunk.length(): take_n else: chunk.length()
+      if take > 0: now head.append(chunk.slice(0, take) ?: Bytes.withCapacity(0))
+      if take < chunk.length(): now tail.append(chunk.slice(take) ?: Bytes.withCapacity(0))
+      if tail.length() > tailBytes().mul(2, saturate):
+        excess = tail.length().sub(tailBytes(), saturate)
+        now omitted = omitted.add(excess, saturate)
+        now tail = tail.slice(excess) ?: tail
+    elif chunk is null:
+      now open = false
+    elif ioKindWord(chunk) != "timedOut":
+      now open = false
+  if tail.length() > tailBytes():
+    excess = tail.length().sub(tailBytes(), saturate)
+    now omitted = omitted.add(excess, saturate)
+    now tail = tail.slice(excess) ?: tail
+  let output = capturedText(head, tail, omitted)
+  if open:
+    if output != "" and not output.endsWith("\n"): now output = output + "\n"
+    now output = (
+      output
+      + "[lsc test: the output was still open after the test ended: a process it started outside its process group holds it]\n"
+    )
+  if wait_error != "":
+    return Ran(
+      ended: "unstarted"
+      code: 0
+      message: wait_error
+      output: output
+      elapsed_ms: elapsed
+    )
+  if timed_out:
+    return Ran(ended: "timeout", code: 0, message: "", output: output, elapsed_ms: elapsed)
+  // `p.wait()` gives 128 plus the signal's number for a test that a
+  // signal ended: up to 192 on Linux, whose real-time signals go to 64.
+  if status > 128 and status <= 192:
+    return Ran(
+      ended: "signal"
+      code: status.sub(128, saturate)
+      message: ""
+      output: output
+      elapsed_ms: elapsed
+    )
+  Ran(ended: "exit", code: status, message: "", output: output, elapsed_ms: elapsed)
+
+// `ran`, the run of `program`, as a test that did not start, saying why
+// (run.lsc, `keptRemoved`), where `program` is `kept`, the run cache's,
+// and the shell's `exec` found it gone (`shellFoundNoProgram`), and no
+// file is at `program` now, as when another lsc's prune of the run cache
+// removed it after this one found it whole. Else `ran` as it is, so a
+// test that started, whatever it printed, fails with its status.
+fn keptUnstarted[fs.read](program: str, kept: bool, ran: Ran) -> Ran:
+  if not kept or ran.ended != "exit" or (ran.code != 127 and ran.code != 126): return ran
+  there <= fs.exists(program)
+  keptUnstartedRan(program, kept, ran, there is bool and not there)
+
+// `keptUnstarted`'s answer, with `gone` whether no file is at `program`
+// now.
+fn keptUnstartedRan(program: str, kept: bool, ran: Ran, gone: bool) -> Ran:
+  if not kept or not gone or ran.ended != "exit": return ran
+  if ran.code != 127 and ran.code != 126: return ran
+  if not shellFoundNoProgram(ran.output, program): return ran
+  Ran(...ran, ended: "unstarted", code: 0, message: keptRemoved(program))
+
+// Whether `output` is all and only the shell's own word that its `exec`
+// found no file at `program` (`testShell`), so the program never ran and
+// printed nothing: each line starts `sh: ` and ends with `: <program>: `
+// and one of the shells' reasons. dash says `sh: 12: exec: <program>: not
+// found` and exits 127; bash 5 says `sh: line 12: <program>: No such file
+// or directory` and exits 127; macOS's bash 3.2 says that line and then
+// `sh: line 12: exec: <program>: cannot execute: No such file or
+// directory`, and exits 126.
+fn shellFoundNoProgram(output: str, program: str) -> bool:
+  reasons = [
+    f': ${program}: not found'
+    f': ${program}: No such file or directory'
+    f': ${program}: cannot execute: No such file or directory'
+  ]
+  let lines = 0
+  for line in output.split("\n"):
+    if line == "": continue
+    if not line.startsWith("sh: "): return false
+    let matched = false
+    for reason in reasons:
+      if line.endsWith(reason): now matched = true
+    if not matched: return false
+    now lines = lines.add(1, saturate)
+  lines > 0
+
+// How long one program a test runs may take to build before its clock
+// starts (`prebuildTools`): 30 minutes. Harm it prevents: a build that
+// hangs holding the test run. When hit, the test fails naming the program.
+fn prebuildTimeoutMs() -> int:
+  1_800_000
+
+// Each program `test` names on a `# lsc runs:` line (`runsOf`), built and
+// kept in the run cache before the test's clock starts: `lsc run` of it
+// with `LSC_RUN_BUILD_ONLY=1` (run.lsc, `runBuildOnly`), which keeps the
+// program and starts nothing, holding a slot of the run's build pool as a
+// test's build does (build_pool.lsc). The test's own `lsc run` of it is
+// then a hit, so a cold build no longer counts against the test's time
+// limits. Where there is no run cache to keep a build (`LSC_RUN_CACHE=off`,
+// run.lsc's `cacheLocation`) nothing is built, as it would be thrown away.
+// A stop of lsc test ends a pre-build at once and is checked before each.
+// Harm it prevents: test_scriptgate's `lsc run` of langcheck built cold
+// inside its own 240 s limit and timed out on loaded CI hosts (3 runs on
+// Nov 28 2026). "" when each was built, else why not.
+fn prebuildTools[args, clock, env, fs.read, fs.write, log, proc, signals](
+  test: TestEntry
+  options: TestOptions
+  stop: Channel<bool>
+) -> str:
+  if test.runs.length() == 0: return ""
+  if cacheLocation() == null: return ""
+  found <= selfProgram()
+  if found is DriverError: return found.message + "\n"
+  // The pre-build starts through /bin/sh, in which /proc/self/exe names the
+  // shell: /proc/<lsc2's pid>/exe names lsc2 itself, even once it has been
+  // replaced.
+  self = if found == "/proc/self/exe": f'/proc/${proc.selfPid()}/exe' else: found
+  for path in test.runs:
+    if stopping(stop).await: return "stopped before it built a program it runs\n"
+    if p := options.pool:
+      taken <= takeBuildSlot(p, test.shown, stop)
+      if taken is str: return taken + "\n"
+      if taken is BuildSlotStopped: return "stopped while it waited for a build slot\n"
+      let slot = taken.lock
+      why <= prebuildOne(self, path, stop)
+      now slot.close()
+      if why != "": return why
+    else:
+      why <= prebuildOne(self, path, stop)
+      if why != "": return why
+  ""
+
+// `lsc run` of `path` by lsc2 at `self`, with `LSC_RUN_BUILD_ONLY=1`, its
+// standard error with its output, ended at once by a stop of lsc test
+// (`stop`) or at prebuildTimeoutMs(): "" once it is built (and kept, where
+// the run cache can keep it), else why not (`prebuildTools`). Like each
+// child lsc test starts, it gets no compile root of lsc test's
+// (`testProgramEnv`). Its output is read while it is open, then the child
+// is waited for, as `executeTest` does.
+fn prebuildOne[clock, env, proc](self: str, path: str, stop: Channel<bool>) -> str:
+  started <= proc.start(
+    "/bin/sh"
+    args: ["-c", "exec \"$0\" run \"$1\" 2>&1", self, path]
+    inherit: true
+    env: ["LSC_RUN_BUILD_ONLY=1", "LSC_COMPILE_ROOT="]
+    stdin: "/dev/null"
+    group: true
+  )
+  if started is IoError: return f'lsc run ${path}: ${started.message}\n'
+  p = started
+  start = clock.monoMs()
+  mut said = Bytes.withCapacity(0)
+  let open = true
+  let status = -1
+  while status < 0:
+    if stopping(stop).await:
+      testKillAll(p)
+      _ <= p.wait()
+      return f'stopped while it built ${path}\n'
+    if clock.monoMs().sub(start, saturate) > prebuildTimeoutMs():
+      testKillAll(p)
+      _ <= p.wait()
+      return f'lsc run ${path} took over ${prebuildTimeoutMs() / 60_000} minutes to build\n'
+    if open:
+      chunk <= p.stdout.read(max: 65536, timeout_ms: 50)
+      if chunk is Bytes:
+        if said.length() < 16_000: now said.append(chunk)
+      elif chunk is null:
+        now open = false
+      elif ioKindWord(chunk) != "timedOut":
+        now open = false
+      ended <= p.tryWait()
+      if ended is int: now status = ended
+    else:
+      waited <= p.wait(timeout_ms: 50)
+      if waited is int: now status = waited elif ioKindWord(waited) != "timedOut": now status = 1
+  if open:
+    rest <= p.stdout.read(max: 65536, timeout_ms: 200)
+    if rest is Bytes and said.length() < 16_000: now said.append(rest)
+  if status != 0: return f'lsc run ${path} exited ${status}:\n${said.textLossy().takeBytes(4000)}'
+  ""
+
+// Builds and runs one test.
+fn oneTest[args, clock, env, fs.read, fs.write, log, proc, random, signals, task](
+  test: TestEntry
+  options: TestOptions
+  dir: str
+  stop: Channel<bool>
+) -> Outcome:
+  if test.settled.verdict != "":
+    return outcomeOf(test.settled.verdict, test.settled.note, test.settled.output)
+  target = if options.node: "node" else: "native"
+  if line := excludedBy(test.targets, target): return outcomeOf("SKIP", f'// targets: ${line}', "")
+  let built: TestBuilt | BuildFailed = BuildFailed(output: "")
+  if options.node:
+    node_built <= pooledNodeTest(test, options, stop)
+    now built = node_built
+  else:
+    native_built <= buildNativeTest(test, options, dir, stop)
+    now built = native_built
+  if built is BuildFailed:
+    return Outcome(...outcomeOf("FAIL", "does not build", built.output), refused: built.refused)
+  // A test that starts `lsc run` and names no program it runs builds that
+  // program inside its own time limits: lsc test says so, once a test, and
+  // runs it as before.
+  if test.undeclared_run:
+    _ <= log.err(
+      f'lsc test: ${test.shown} starts `lsc run` but has no `# lsc runs: <path>` line: a cold build of the program counts against its time limits; name the program so lsc test builds it first, or write `# lsc runs: -` for a test that runs only programs it writes itself (lsc doc testing)'
+    )
+  // The programs it runs, built before its clock starts.
+  if not options.node:
+    pre <= prebuildTools(test, options, stop)
+    if pre != "":
+      await testRunDone(built)
+      return outcomeOf("FAIL", "a program it runs does not build", pre)
+  mut words: List<str> = []
+  if not test.everything:
+    for name in test.chosen:
+      now words.push("--name")
+      now words.push(name)
+  real <= fs.realPath(test.path)
+  script = if real is str: real else: null
+  let used: TestBuilt = built
+  // A test build whose folder's manifest says `// lsc test: parallel`
+  // runs its test files at once (`testFilesParallel`,
+  // `testRunFilesParallel`), unless `--jobs 1` or LSC_TEST_FILES=serial.
+  parallel_asked <= testFilesParallel(test)
+  // `--file-times`, or files at once: a test build runs once for each of
+  // its test files (`testRunFiles`); else once.
+  split = if (options.file_times or parallel_asked) and test.build:
+    testFileRuns(test)
+  else:
+    TestFileRuns(runs: [], clash: "")
+  runs = split.runs
+  at_once = if parallel_asked: fileRunsAtOnce(fileRunJobs(options), runs.length()) else: 1
+  // Why a build asked for its files' times prints none ("" where it prints
+  // them or wasn't asked).
+  files_why = if options.file_times and split.clash != "":
+    f'file times: none, test `${split.clash}` is in two files'
+  else:
+    ""
+  let ran = Ran(ended: "exit", code: 0, message: "", output: "", elapsed_ms: 0)
+  let files: List<(str, int)> = []
+  let counted = ""
+  if runs.length() > 0 and at_once > 1:
+    many <= testRunFilesParallel(used, options, runs, script, stop, at_once)
+    now ran = many.ran
+    now files = many.files
+    now counted = many.counted
+  elif runs.length() > 0 and options.file_times:
+    // A kept program lost between its runs is a file that did not start
+    // (`keptUnstarted`), with no rebuild: the run holds the cache's lease
+    // on it throughout (`testRunFiles`).
+    many <= testRunFiles(used, options, runs, script, stop)
+    now ran = many.ran
+    now files = many.files
+    now counted = many.counted
+  else:
+    first <= testRunBuilt(used, options, words, script, stop)
+    now ran = first
+    // The backstop (the backstop's design): a kept
+    // program gone before the shell could start it, as when a prune that
+    // takes no lease, an older lsc's, removed it after the test's check, is
+    // a miss, and the test builds again, once, as `LSC_RUN_CACHE_LOG=1`
+    // says (`testCacheLog`). A second loss is reported as a test that did
+    // not start (`keptUnstarted`).
+    if keptLost(used.program, ran):
+      await testCacheLog("cache miss: " + keptRemoved(used.program))
+      rebuilt <= buildNativeTest(test, options, dir, stop)
+      if rebuilt is BuildFailed:
+        return Outcome(
+          ...outcomeOf("FAIL", "does not build", rebuilt.output)
+          refused: rebuilt.refused
+        )
+      now used = rebuilt
+      again <= testRunBuilt(used, options, words, script, stop)
+      now ran = again
+  let compiled = if used.compiled_ms >= 0: f', built in ${shownMs(used.compiled_ms)}' else: ""
+  // A wait of a second or more for a slot of the build pool shows beside
+  // the build's own time (build_pool.lsc).
+  if used.slot_ms >= 1000:
+    now compiled = compiled + f', waited ${shownMs(used.slot_ms)} for a build slot'
+  let output = ran.output
+  if ran.ended == "timeout":
+    if output != "" and not output.endsWith("\n"): now output = output + "\n"
+    now output = (
+      output
+      + f'[lsc test: the test ran past its ${options.timeout_text} limit, so lsc killed its process group; `--timeout` sets the limit]\n'
+    )
+  elif (
+    options.memory > 0
+    and not options.node
+    and not (ran.ended == "exit" and ran.code == 0)
+    and output.contains("lsc: out of memory: the operating system refused")
+  ):
+    if output != "" and not output.endsWith("\n"): now output = output + "\n"
+    now output = output + testBudgetNote(options.memory_given)
+  // `--file-times`' summed counts go last, after a limit's note, where
+  // `countedOf` reads them for the summary line.
+  if counted != "":
+    if output != "" and not output.endsWith("\n"): now output = output + "\n"
+    now output = output + counted
+  // `main`'s error exits 1.
+  reported = if ran.ended == "exit" and ran.code == 1: reportedOf(output) else: ""
+  // A test program whose `main` returned lsc/testing's `TestSkipped`.
+  skip_why = if ran.ended == "exit" and ran.code == 1 and not test.build:
+    skippedOf(output)
+  else:
+    null
+  let verdict = "FAIL"
+  let note = ""
+  if why := skip_why:
+    now verdict = "SKIP"
+    now note = (if why == "": "" else: why + ", ") + shownMs(ran.elapsed_ms) + compiled
+  elif ran.ended == "exit" and ran.code == 0:
+    now verdict = "PASS"
+    now note = shownMs(ran.elapsed_ms) + compiled
+  elif ran.ended == "exit":
+    now note = f'exit ${ran.code}, ${shownMs(ran.elapsed_ms)}${compiled}'
+  elif ran.ended == "signal":
+    now note = f'killed by signal ${ran.code}, ${shownMs(ran.elapsed_ms)}${compiled}'
+  elif ran.ended == "timeout":
+    now note = f'timed out after ${options.timeout_text}${compiled}'
+  else:
+    now note = f'could not start: ${ran.message}'
+  // A program whose sources declare a
+  // `@wire(shape: array)` struct fails where the wire.lock of the test's
+  // own package records not each such model it decodes or encodes, a lock
+  // or none (fingerprint.lsc, `wireArrayFailure`).
+  if used.arrays:
+    plan = testPlan(plainPath(test.path), options, test.build)
+    unlocked <= wireArrayFailure(plainPath(test.path), plan.deps)
+    if unlocked != "":
+      now verdict = "FAIL"
+      now note = "a `shape: array` model its package's wire.lock does not record"
+      if output != "" and not output.endsWith("\n"): now output = output + "\n"
+      now output = output + unlocked + "\n"
+  Outcome(
+    verdict: verdict
+    note: note
+    output: output
+    warnings: used.warnings
+    key: used.key
+    reported: if skip_why == null: reported else: ""
+    files: if options.file_times: files else: []
+    files_why: files_why
+    slot_ms: used.slot_ms
+    notes: used.notes
+  )
+
+// `--file-times`: a test file of a test build and the names of its tests
+// that run.
+struct TestFileRun:
+  file: str
+  names: List<str>
+
+// A test build's runs by file (`testFileRuns`), or, where a test name is
+// in two places, none and that name (`clash`).
+struct TestFileRuns:
+  runs: List<TestFileRun>
+  clash: str
+
+// The test files whose tests test build `test` runs, each with those
+// tests' names, in the order of each file's first test that runs; none
+// where a name is in two places (a run of one file's names would run the
+// other's too), so the build runs once as without `--file-times`, with
+// that name, which `oneTest` prints in place of the files' times. A test
+// build refuses two tests of one name, so a build that runs never has
+// one: this is a defence, and says why if it is ever reached.
+fn testFileRuns(test: TestEntry) -> TestFileRuns:
+  mut files: List<str> = []
+  mut names: List<str> = []
+  for c in test.cases:
+    if not (test.everything or test.chosen.contains(c.name)): continue
+    if names.contains(c.name): return TestFileRuns(runs: [], clash: c.name)
+    now names.push(c.name)
+    if not files.contains(c.file): now files.push(c.file)
+  mut out: List<TestFileRun> = []
+  for file in files:
+    mine = test.cases.filter(
+      c => c.file == file and (test.everything or test.chosen.contains(c.name))
+    )
+    now out.push(TestFileRun(file: file, names: mine.map(c => c.name)))
+  TestFileRuns(runs: out, clash: "")
+
+// What `--file-times`'s runs of one test build came to: the runs as one
+// `Ran`, each file's own time in ms, and `counted`: where a run did not
+// pass or the limit left a file unrun, the runs' counts summed,
+// `<P> passed, <F> failed\n`, which the caller puts after its own note on
+// how the runs ended, so that the counts end the output (`countedOf`);
+// "" where no run failed and the limit left no file unrun (every file
+// ran and passed, or a stop ended the runs first).
+struct FileRuns:
+  ran: Ran
+  files: List<(str, int)>
+  counted: str = ""
+
+// Runs `built`, a test build, once for each of `runs`, with that file's
+// `--name`s, one after another, each to what is left of the test's
+// limit (`--timeout`), and the runs as one: each run's output in turn;
+// its time their sum; ended as the first that did not pass ended (a
+// limit used up before a file's run is a timeout), and then `counted` is
+// `<P> passed, <F> failed`, the runs' counts summed, the line a test
+// build's own `main` ends a failure with (`countedOf`; a run that ended
+// with no counts, as one killed at its limit, counts one failure, and so
+// does a file the limit left unrun: `fileRanCounts`). Every
+// file runs, whatever an earlier one did, as one run of the build runs
+// every test, until a run meets its limit: it had what was left of the
+// test's, so no file after it runs or gets a time. A stop (`stopping`)
+// ends the runs too. The run cache's lease ends, and the
+// build's folder goes, after the last run (`testRunDone`).
+fn testRunFiles[clock, env, fs.read, fs.write, proc](
+  built: TestBuilt
+  options: TestOptions
+  runs: List<TestFileRun>
+  script: str | null
+  stop: Channel<bool>
+) -> FileRuns:
+  let spent = 0
+  let output = ""
+  let passed = 0
+  let failed = 0
+  let skipped = 0
+  let bad: Ran | null = null
+  mut files: List<(str, int)> = []
+  for run in runs:
+    left = options.timeout_ms.sub(spent, saturate)
+    if left <= 0:
+      if bad == null:
+        now bad = Ran(ended: "timeout", code: 0, message: "", output: "", elapsed_ms: 0)
+      unrun = fileRanCounts(null, run.names.length())
+      now failed = failed.add(unrun.failed, saturate)
+      break
+    mut words: List<str> = []
+    for name in run.names:
+      now words.push("--name")
+      now words.push(name)
+    ran <= testRunOnce(built, TestOptions(...options, timeout_ms: left), words, script, stop)
+    now spent = spent.add(ran.elapsed_ms, saturate)
+    if ran.output != "":
+      now output = output + ran.output
+      if not output.endsWith("\n"): now output = output + "\n"
+    now files.push((run.file, ran.elapsed_ms))
+    one = fileRanCounts(ran, run.names.length(), run.names)
+    now passed = passed.add(one.passed, saturate)
+    now failed = failed.add(one.failed, saturate)
+    now skipped = skipped.add(one.skipped, saturate)
+    // A run that met its limit used what was left of the test's: no
+    // later file runs.
+    if ran.ended == "timeout":
+      if bad == null: now bad = ran
+      break
+    if not (ran.ended == "exit" and ran.code == 0) and bad == null: now bad = ran
+    if stopping(stop).await: break
+  await testRunDone(built)
+  let counted = f'${passed} passed, ${failed} failed'
+  if skipped > 0: now counted = counted + f', ${skipped} skipped'
+  if b := bad:
+    return FileRuns(
+      ran: Ran(...b, output: output, elapsed_ms: spent)
+      files: files
+      counted: counted + "\n"
+    )
+  FileRuns(
+    ran: Ran(ended: "exit", code: 0, message: "", output: output, elapsed_ms: spent)
+    files: files
+    counted: if skipped > 0: counted + "\n" else: ""
+  )
+
+// Whether test build `test` runs its test files at once
+// (`testRunFilesParallel`): its folder's package.lsc, else its deps.lsc,
+// has the line `// lsc test: parallel` (`filesParallelDeclared`), and
+// LSC_TEST_FILES is not `serial` (`testFilesSwitchOn`). The default is
+// one run of the build. Harm the opt-in answers: tests of one folder that
+// share a fixed path or other state, which pass one after another and
+// would flake at once; a folder opts in once its files are independent,
+// and each file's run gets its own TMPDIR, so files that share a path
+// under TMPDIR do not collide.
+// A comment, not a field of `Package` or an entry of deps.lsc, so an
+// older lsc, which refuses either, still reads the folder's manifest.
+// Interim: package.lsc's `test_parallel: true` and deps.lsc's
+// `Tests(parallel: true)` are accepted now (packages.lsc,
+// `manifestTestParallel`); once a release that accepts them is the one in
+// use, this reads them and the line goes.
+fn testFilesParallel[env, fs.read](test: TestEntry) -> bool:
+  if not test.build: return false
+  if not testFilesSwitchOn(lscSwitchMode("LSC_TEST_FILES")): return false
+  dir = plainPath(test.path)
+  for name in ["package.lsc", "deps.lsc"]:
+    read <= fs.readTextStrict(under(if dir == "": "." else: dir, name))
+    if read is str: return filesParallelDeclared(read)
+  false
+
+// Whether LSC_TEST_FILES's mode `given` (lsc_switches.lsc, which refuses
+// any value but `parallel` and `serial`) lets a folder that asks run its
+// test files at once: anything but `serial`, the kill switch, which runs
+// every test build once, as before the opt-in came in
+// (`testFilesParallel`).
+fn testFilesSwitchOn(given: str) -> bool:
+  given != "serial"
+
+// Whether manifest text `text` has the line `// lsc test: parallel`, at
+// the start of a line, with any space after it (`testFilesParallel`).
+fn filesParallelDeclared(text: str) -> bool:
+  for line in directiveLines(text):
+    rest = line.stripPrefix("//") ?: continue
+    words = rest.trim()
+    body = words.stripPrefix("lsc test:") ?: continue
+    if body.trim() == "parallel": return true
+  false
+
+// How many of a test build's `files` test-file runs go at once: `jobs`,
+// the run's slots (`fileRunJobs`), at most the files and `fileRunsMost`,
+// at least 1. `--jobs 1` runs the build as without the opt-in (`oneTest`).
+// Each run beyond the first also waits for one of the run's slots
+// (`fileRunWorker`), so tests and file runs together stay within them.
+fn fileRunsAtOnce(jobs: int, files: int) -> int:
+  let n = jobs
+  if n > files: now n = files
+  if n > fileRunsMost(): now n = fileRunsMost()
+  if n < 1: return 1
+  n
+
+// The jobs a folder's file runs may take (`fileRunsAtOnce`): the run's
+// slots (`TestOptions.run_jobs`, `--jobs` capped under LSC_JOBS), else,
+// where no run set them, `--jobs`.
+fn fileRunJobs(options: TestOptions) -> int:
+  if options.run_jobs > 0: return options.run_jobs
+  options.jobs
+
+// The run's slots (`TestOptions.slots`): `--jobs`' `given`, not lowered to
+// the number of tests, so one folder's file runs can use them, and capped
+// under LSC_JOBS at the cores as `childrenAtOnce` caps the tests at once.
+// The harm it prevents: an opted-in folder's file runs going beside the
+// other tests uncounted, more processes than the run's jobs or LSC_JOBS's
+// cores. When it is hit: a file run waits for a slot; nothing fails.
+fn testRunSlots(lsc_jobs: int, cores: int, given: int, workers: str) -> int:
+  childrenAtOnce(lsc_jobs, cores, given.max(1), workers).max(1)
+
+// The most test-file runs of one build at once (`fileRunsAtOnce`). Harm
+// it answers: a folder of many files on a host of many CPUs starting
+// them all, each with its own workers, beside the other tests `--jobs`
+// runs. When it is hit, the rest wait for a run to end.
+fn fileRunsMost() -> int:
+  16
+
+// Room on `testRunFilesParallel`'s channels for `count` runs, so no send
+// waits: at least 1, at most a channel's most.
+fn fileRunsRoom(count: int) -> int in 1..1000000:
+  if count < 1: return 1
+  if count <= 1000000: return count
+  1000000
+
+// One file's run (`fileRunWorker`): its place in the runs, and how it
+// ended, or null where the test's limit was spent before it could start.
+struct FileRan:
+  index: int
+  ran: Ran | null
+
+// `output` less its last line where that line is a test build's counts,
+// `<P> passed, <F> failed` (`countedOf`), so the runs of a build's files,
+// one after another, read as the one run of the build would
+// (`foldFileRuns`).
+fn withoutCounts(output: str) -> str:
+  if countedOf(output) == null: return output
+  body = output.trimEnd()
+  at = body.lastIndexOf("\n") ?: return ""
+  body.slice(0, at.add(1, saturate)) ?: output
+
+// The runs of `runs`, as `testRunFiles` makes one of them, from each
+// file's run in `rans` by its place (none there: the limit left it
+// unrun), in the order of `runs`, whatever order they ended in: each
+// run's output in turn, and the summed counts; a run that met its limit
+// ends the fold, as it ends `testRunFiles`. With `one_run`, each run's
+// own counts line goes (`withoutCounts`), so the output reads as the
+// build's one run: its failures with their files and tests, and the
+// summed counts last. `wall_ms` is the runs' time.
+fn foldFileRuns(
+  runs: List<TestFileRun>
+  rans: Map<int, Ran>
+  one_run: bool
+  wall_ms: int
+) -> FileRuns:
+  let output = ""
+  let passed = 0
+  let failed = 0
+  let skipped = 0
+  let bad: Ran | null = null
+  mut files: List<(str, int)> = []
+  let at = 0
+  for run in runs:
+    got = rans.get(at)
+    now at = at.add(1, saturate)
+    if got == null:
+      if bad == null:
+        now bad = Ran(ended: "timeout", code: 0, message: "", output: "", elapsed_ms: 0)
+      unrun = fileRanCounts(null, run.names.length())
+      now failed = failed.add(unrun.failed, saturate)
+      break
+    ran = got ?: break
+    shown = if one_run: withoutCounts(ran.output) else: ran.output
+    if shown != "":
+      now output = output + shown
+      if not output.endsWith("\n"): now output = output + "\n"
+    now files.push((run.file, ran.elapsed_ms))
+    one = fileRanCounts(ran, run.names.length(), run.names)
+    now passed = passed.add(one.passed, saturate)
+    now failed = failed.add(one.failed, saturate)
+    now skipped = skipped.add(one.skipped, saturate)
+    if ran.ended == "timeout":
+      if bad == null: now bad = ran
+      break
+    if not (ran.ended == "exit" and ran.code == 0) and bad == null: now bad = ran
+  let counted = f'${passed} passed, ${failed} failed'
+  if skipped > 0: now counted = counted + f', ${skipped} skipped'
+  if b := bad:
+    return FileRuns(
+      ran: Ran(...b, output: output, elapsed_ms: wall_ms)
+      files: files
+      counted: counted + "\n"
+    )
+  FileRuns(
+    ran: Ran(ended: "exit", code: 0, message: "", output: output, elapsed_ms: wall_ms)
+    files: files
+    counted: if skipped > 0: counted + "\n" else: ""
+  )
+
+// A worker of `testRunFilesParallel`: runs the files whose places come on
+// `work` until it is closed, each with what is left of the test's limit
+// since `start_ms` and in a fresh TMPDIR of its own (`scratchDir`), which
+// it removes after, and sends each on `done`. A file the limit or a stop
+// left no time for is sent unrun.
+fn fileRunWorker[clock, env, fs.read, fs.write, proc, random](
+  work: Channel<int>
+  done: Channel<FileRan>
+  built: TestBuilt
+  options: TestOptions
+  runs: List<TestFileRun>
+  script: str | null
+  start_ms: int
+  stop: Channel<bool>
+  // Whether each run takes one of the run's slots first (every worker but
+  // the first, which runs on its test's own: `testRunFilesParallel`).
+  extra: bool
+  // Closed by the first worker once `work` is empty: an extra worker
+  // waiting for a slot then ends (`fileRunSlot`).
+  drained: Channel<bool>
+):
+  while true:
+    // An extra worker takes its slot before it takes a file, so it never
+    // holds a file while it waits, and stops waiting once the first
+    // worker has taken every file: the first worker, on its test's own
+    // slot, can always finish them.
+    if extra:
+      got_slot <= fileRunSlot(options.slots, stop, drained)
+      if not got_slot: break
+    next <= work.tryReceive()
+    index = if next is int: next else: -1
+    if index < 0:
+      if extra: await giveLoadTurn(options.slots)
+      break
+    run = runs.get(index) ?: break
+    left = options.timeout_ms.sub(clock.monoMs().sub(start_ms, saturate), saturate)
+    if left <= 0 or stopping(stop).await:
+      if extra: await giveLoadTurn(options.slots)
+      _ <= done.trySend(FileRan(index: index, ran: null))
+      continue
+    mut words: List<str> = []
+    for name in run.names:
+      now words.push("--name")
+      now words.push(name)
+    made <= scratchDir("lsc-test-file")
+    if made is DriverError:
+      if extra: await giveLoadTurn(options.slots)
+      _ <= done.trySend(
+        FileRan(
+          index: index
+          ran: Ran(ended: "unstarted", code: 0, message: made.message, output: "", elapsed_ms: 0)
+        )
+      )
+      continue
+    ran <= testRunOnce(built, TestOptions(...options, timeout_ms: left), words, script, stop, made)
+    _ <= fs.removeTree(made)
+    if extra: await giveLoadTurn(options.slots)
+    _ <= done.trySend(FileRan(index: index, ran: ran))
+  if not extra: now drained.close()
+
+// One of the run's slots for an extra file-run worker (`fileRunWorker`),
+// looking again each 5 ms: true once it has one; false where `stop`
+// closes or `drained` does, the first worker having taken every file, so
+// no worker waits for a slot that only another waiting test could free.
+fn fileRunSlot[clock](
+  slots: Channel<bool> | null
+  stop: Channel<bool>
+  drained: Channel<bool>
+) -> bool:
+  while true:
+    looked <= tryLoadTurn(slots, stop)
+    if looked == "took": return true
+    if looked == "stopped": return false
+    if stopping(drained).await: return false
+    await clock.sleepMs(5)
+  false
+
+// Runs `built`, a test build whose folder asked for it
+// (`testFilesParallel`), once for each of `runs`, `at_once` at a time
+// (`fileRunsAtOnce`), each beyond the first in a slot of the run's
+// (`fileRunWorker`), each with its file's `--name`s, what is left of the
+// test's limit and a TMPDIR of its own (`fileRunWorker`). Each run's
+// output is kept whole until every run has ended, and the runs are put
+// together in file order (`foldFileRuns`): under `--file-times` as
+// `testRunFiles` puts them, else as the build's one run reads. The run
+// cache's lease ends, and the build's folder goes, after the last run
+// (`testRunDone`).
+fn testRunFilesParallel[clock, env, fs.read, fs.write, proc, random, task](
+  built: TestBuilt
+  options: TestOptions
+  runs: List<TestFileRun>
+  script: str | null
+  stop: Channel<bool>
+  at_once: int
+) -> FileRuns:
+  start = clock.monoMs()
+  count = runs.length()
+  room = fileRunsRoom(count)
+  drained = Channel<bool>(capacity: 1)
+  work = Channel<int>(capacity: room)
+  done = Channel<FileRan>(capacity: room)
+  let i = 0
+  while i < count:
+    _ <= work.trySend(i)
+    now i = i.add(1, saturate)
+  now work.close()
+  tasks.all:
+    let slot = 0
+    while slot < at_once:
+      task fileRunWorker(work, done, built, options, runs, script, start, stop, slot > 0, drained)
+      now slot = slot.add(1, saturate)
+  mut rans = Map<int, Ran>()
+  let k = 0
+  while k < count:
+    got <= done.tryReceive()
+    if got is FileRan:
+      if r := got.ran: now rans[got.index] = r
+      now k = k.add(1, saturate)
+    else:
+      break
+  await testRunDone(built)
+  folded = foldFileRuns(runs, rans, not options.file_times, clock.monoMs().sub(start, saturate))
+  folded
+
+// What one `--file-times` run, `ran`, of a file with `tests` tests counts
+// toward the summed counts (`testRunFiles`): a run that passed counts its
+// tests passed; one that ended with counts (`countedOf`), its counts, with
+// at least one failure; any
+// other, as one killed at its limit, one failure; and so does `null`, a
+// file the limit left no time to run, as when the run before it exited
+// in the last step of its wait (`executeTest`), at or past the limit.
+fn fileRanCounts(ran: Ran | null, tests: int, names: List<str> = []) -> Counts:
+  r = ran ?: return Counts(passed: 0, failed: 1)
+  if r.ended == "exit" and r.code == 0:
+    // A run with a skip ends with its counts, though it passed.
+    if c := passSkipsOf(r.output, names):
+      return c
+    return Counts(passed: tests, failed: 0)
+  // A run that did not pass counts at least one failure, whatever its
+  // last line says (a run killed after its tests printed their counts).
+  if r.ended != "timeout":
+    if c := countedOf(r.output): return Counts(...c, failed: c.failed.max(1))
+  Counts(passed: 0, failed: 1)
+
+// Runs the built test `built` (`executeTest`) with `words`: its program,
+// or under node, `node` with its module. A program the run cache keeps
+// (`built.key`) that a prune removed before it started did not start
+// (`keptUnstarted`). Then the test's lease on the entry ends (cache.lsc,
+// `cacheLease`), and the folder of a build that was not kept goes.
+fn testRunBuilt[clock, env, fs.read, fs.write, proc](
+  built: TestBuilt
+  options: TestOptions
+  words: List<str>
+  script: str | null
+  stop: Channel<bool>
+) -> Ran:
+  ran <= testRunOnce(built, options, words, script, stop)
+  await testRunDone(built)
+  ran
+
+// One run of `built` with `words`, as `testRunBuilt`, keeping the run
+// cache's lease and the build's folder for another run (`testRunFiles`).
+fn testRunOnce[clock, env, fs.read, proc](
+  built: TestBuilt
+  options: TestOptions
+  words: List<str>
+  script: str | null
+  stop: Channel<bool>
+  // The run's own `TMPDIR` (`testRunFilesParallel`); "" to inherit lsc's.
+  tmp: str = ""
+) -> Ran:
+  program = if options.node: "node" else: built.program
+  run_words = if options.node: [built.program].concat(words) else: words
+  // node keeps its own heap limits, so only a native test gets the cap.
+  data_kb = if options.node: 0 else: options.memory / 1024
+  started <= executeTest(
+    program
+    run_words
+    script
+    options.timeout_ms
+    data_kb
+    options.cpu_workers
+    stop
+    tmp
+  )
+  ran <= keptUnstarted(program, not options.node and built.key != "", started)
+  ran
+
+// After `built`'s last run: its run cache lease ends and its folder, if it
+// has one of its own, goes.
+fn testRunDone[fs.write](built: TestBuilt):
+  cacheLeaseEnd(built.lease)
+  if built.remove != "": _ <= fs.removeTree(built.remove)
+
+// Whether `ran`, the run of the kept program `program`, did not start
+// because the program was gone (`keptUnstarted`): the test's backstop
+// builds it again then, once (`oneTest`).
+fn keptLost(program: str, ran: Ran) -> bool:
+  ran.ended == "unstarted" and ran.message == keptRemoved(program)
+
+// With `LSC_RUN_CACHE_LOG=1` or `2`, `message` on standard error as `lsc
+// test: <message>`, as `lsc run` prints its cache log (run.lsc,
+// `cacheLog`). A value that is not text is unset here, whichever type
+// `env.get` gives.
+fn testCacheLog[env, log](message: str):
+  level = env.getRaw("LSC_RUN_CACHE_LOG")?.text() catch null
+  if level is str:
+    if level == "1" or level == "2": _ <= log.err("lsc test: " + message)
+
+// A test's output under a header line, for a failure or `--verbose`.
+fn testDetails(test: TestEntry, outcome: Outcome) -> str:
+  let out = f'--- ${outcome.verdict} ${test.shown} (${outcome.note})\n'
+  for warning in handJsonWarningsOnce(outcome.warnings):
+    now out = out + warning + "\n"
+  if outcome.output == "":
+    now out = out + "(no output)\n"
+  else:
+    now out = out + outcome.output
+    if not outcome.output.endsWith("\n"): now out = out + "\n"
+  out
+
+// One test's outcome, as a worker sends it to `main`; an `index` of -1
+// says the worker has ended.
+struct Finished:
+  index: int
+  outcome: Outcome
+
+// A worker: builds and runs the tests whose indexes come on `work` until
+// it is closed, and sends each outcome on `done`. Once `stop` is closed,
+// it kills what it runs and ends. Either way it says so last, on `quit`
+// and then on `done`.
+fn testWorker[args, clock, env, fs.read, fs.write, log, proc, random, signals, task](
+  work: Channel<int>
+  done: Channel<Finished>
+  quit: Channel<bool>
+  stop: Channel<bool>
+  tests: List<TestEntry>
+  options: TestOptions
+  dir: str
+):
+  while index <:= work.receive():
+    if stopping(stop).await: break
+    test = tests.get(index) ?: break
+    // One of the run's slots while it builds and runs (`testRunSlots`).
+    took <= takeLoadTurn(options.slots, stop)
+    if not took: break
+    outcome <= oneTest(test, options, dir, stop)
+    await giveLoadTurn(options.slots)
+    if stopping(stop).await: break
+    // `main` can wait on a reader of its output, so a worker does not
+    // wait past a stop to hand an outcome over.
+    let sent = false
+    while not sent and not stopping(stop).await:
+      handed <= done.trySend(Finished(index: index, outcome: outcome))
+      if handed is ChannelClosed: break
+      if handed is bool and handed: now sent = true else: await clock.sleepMs(10)
+  // A block for each `_`: the pinned seed takes one per block (as
+  // tests/compiler_lsc2_seed_drops.rs held until cebc4cac50 dropped it).
+  if true:
+    _ <= quit.trySend(true)
+  if true: _ <= done.send(Finished(index: -1, outcome: outcomeOf("", "", "")))
+
+// Watches for SIGHUP, SIGINT and SIGTERM from the start of `lsc2 test` to
+// its last line of output, apart from `main`, whose writes can wait on a
+// reader that does not read: lsc's handler while its tests run, and the
+// default action before and after, act whatever its threads do. On one,
+// it puts its name on `said` and closes `stop`. Where the tests have
+// started, `workers` holds how many workers run them, and it waits until
+// each has said on `quit` that it ended, having killed what it ran with
+// each test's process group, or 5 s. Then it ends lsc2 by the signal. It
+// returns once `finished` is closed.
+fn watchStops[clock, proc, signals](
+  stop: Channel<bool>
+  quit: Channel<bool>
+  workers: Channel<int>
+  said: Channel<str>
+  finished: Channel<bool>
+):
+  while not stopping(finished).await:
+    arrived <= signals.next(timeout_ms: 50)
+    if name := arrived:
+      if name is str:
+        _ <= said.trySend(name)
+        now stop.close()
+        // Read once `stop` is closed. `testRun` puts the count on
+        // `workers` before it starts them, and each worker looks at `stop`
+        // before it starts a test, so where none is read here, none starts
+        // one.
+        started <= workers.tryReceive()
+        let jobs = 0
+        if started is int: now jobs = started
+        let ended = 0
+        deadline = clock.monoMs().add(5000, saturate)
+        while ended < jobs and clock.monoMs() < deadline:
+          got <= quit.receive(timeout_ms: 50)
+          if got is bool: now ended = ended.add(1, saturate)
+        await endBySignal(name)
+        return
+
+// Sends each test's index on `work`, in order, then closes it; it ends
+// early once `stop` is closed.
+fn feedTests[clock](work: Channel<int>, stop: Channel<bool>, count: int):
+  let i = 0
+  while i < count:
+    if stopping(stop).await: break
+    sent <= work.trySend(i)
+    if sent is ChannelClosed: break
+    if sent is bool and sent: now i = i.add(1, saturate) else: await clock.sleepMs(10)
+  now work.close()
+
+// The exit status for the signal `name`, as a shell shows a process that
+// it ended: 128 plus its number.
+fn testSignalStatus(name: str) -> int in 0..255:
+  if name == "hup": return 129
+  if name == "int": return 130
+  143
+
+// Ends lsc2 by the signal `name`, once every test and build has stopped,
+// as `lsc test` ends: the signal's default action comes back, and lsc2
+// sends it to itself. Where lsc2 outlives it, it exits 128 plus the
+// signal's number.
+fn endBySignal[proc, signals](name: str) -> int in 0..255:
+  signals.stop()
+  word = if name == "hup": "HUP" elif name == "int": "INT" else: "TERM"
+  _ <= proc.output("/bin/kill", args: ["-s", word, proc.selfPid().text()], timeout_ms: 5000)
+  testSignalStatus(name)
+
+// lsc's `check_node`, as `lsc test --target node` runs it first: node,
+// in `dir`, prints its version and exits 0 only where it sets
+// `import.meta.main`. Any other end, a signal's among them, is the
+// message, as lsc gives it; null where node will do. Unlike
+// `checkNode`, it reads no signal: the watcher owns them (`watchStops`)
+// and, with no worker started, ends lsc2 by one at once; where this
+// still waits once `stop` is closed, it sends the probe SIGTERM. A
+// probe that outlives lsc2 is left to end, as lsc leaves it.
+fn testNodeRefusal[env, fs.read, fs.write, proc](dir: str, stop: Channel<bool>) -> str | null:
+  probe = "process.stdout.write(process.version); process.exitCode = import.meta.main === true ? 0 : 3;"
+  out = under(dir, "node-version")
+  started <= proc.start(
+    "node"
+    args: ["--input-type=module", "-e", probe]
+    inherit: true
+    env: ["LSC_COMPILE_ROOT="]
+    stdin: "/dev/null"
+    stdout: out
+    stderr: "/dev/null"
+  )
+  if started is IoError: return f'cannot run `node` for `--target node`: ${started.message}'
+  let status = 0
+  while true:
+    waited <= started.wait(timeout_ms: 50)
+    if waited is int:
+      now status = waited
+      break
+    if ioKindWord(waited) != "timedOut":
+      return f'cannot run `node` for `--target node`: ${waited.message}'
+    if stopping(stop).await: now started.kill()
+  said <= textAt(out)
+  found = said.trim()
+  if nodeHasMain(found) and status == 0: return null
+  shown = if found == "": "an unknown version" else: f'node ${found}'
+  f'`lsc test --target node` needs node 22.18 on the 22 line, or 24.2 or later, and found ${shown}: the module reads `import.meta.main` to run `main` only as the process entry'
+
+// `lsc2 test <words>`: what `lsc test` does.
+// `testRun` does it while `watchStops` watches for a
+// stop signal, from the first step to the last line
+// of output. The test entries it discovered, before
+// filtering, settled ones included, go to `sink` as
+// its files, for the timings log (timings_log.lsc).
+fn testTool[args, clock, env, fs.read, fs.write, log, proc, random, signals, task](
+  given: List<str>
+  sink: Channel<Measure> | null = null
+  compile_root: str = ""
+) -> int in 0..255:
+  stop = Channel<bool>(capacity: 1)
+  // Each worker's word that it ended: at most `maxJobs` workers.
+  quit = Channel<bool>(capacity: 256)
+  workers = Channel<int>(capacity: 1)
+  said = Channel<str>(capacity: 1)
+  finished = Channel<bool>(capacity: 1)
+  let code = 0
+  tasks.all:
+    task watchStops(stop, quit, workers, said, finished)
+    ran <= testRun(given, stop, quit, workers, sink, compile_root)
+    now code = ran
+    now finished.close()
+  // The watcher ends lsc2 by the signal; this is where lsc2 outlives it.
+  if stopping(stop).await:
+    named <= said.tryReceive()
+    ended <= endBySignal(if named is str: named else: "term")
+    return ended
+  code
+
+// What `lsc2 test <words>` does, apart from watching for stop signals
+// (`watchStops`, which closes `stop`). Before it starts the workers, it
+// puts how many on `workers`; each says on `quit` when it ends.
+fn testRun[args, clock, env, fs.read, fs.write, log, proc, random, signals, task](
+  given: List<str>
+  stop: Channel<bool>
+  quit: Channel<bool>
+  workers: Channel<int>
+  sink: Channel<Measure> | null = null
+  compile_root: str = ""
+) -> int in 0..255:
+  if wantsTestHelp(given):
+    _ <= log.out(testUsage())
+    return 0
+  ignored = ignoredVariables()
+  if warning := ignored: _ <= log.err(warning)
+  gone = goneVariable()
+  if message := gone:
+    _ <= log.err(errorLine(message))
+    return 1
+  // The build caches' modes, read once, before any test's hit, as `lsc
+  // run` reads them (run.lsc, `runTool`): one that is not a mode is
+  // refused, and "off" or "verify" builds each test without the run
+  // cache (build_cache.lsc, `runCacheModesOff`).
+  modes = cacheModes()
+  // `LSC_REACHED_ONLY=verify` builds each test too: a run cache hit would
+  // start no build child, so nothing would be compared.
+  modes_off = if runCacheModesOff(modes) != "":
+    runCacheModesOff(modes)
+  elif reachedOnlyVerify():
+    "LSC_REACHED_ONLY=verify"
+  else:
+    ""
+  read_options <= testOptions(given)
+  if read_options is str:
+    _ <= log.err(errorLine(read_options))
+    return 1
+  // Where lsc2 is `lsc`, a test it stands aside at fails with lsc's error
+  // (front.lsc, `asideIsError`).
+  options = TestOptions(...read_options, aside_errors: asideIsError(), compile_root: compile_root)
+  // Discovery parses only texts the run's facts don't hold
+  // (discovery_facts.lsc); LSC_TEST_FACTS=off parses every one, as before.
+  facts_on = factsOn(env.getRaw("LSC_TEST_FACTS")?.textLossy() ?: "")
+  let facts_path = ""
+  if facts_on:
+    got_path <= factsPath()
+    now facts_path = got_path
+  let facts_read = ""
+  if facts_on:
+    got_read <= factsReadPath(env.getRaw("LSC_TEST_FACTS_READ")?.textLossy() ?: "")
+    now facts_read = got_read
+  read_facts <= readFacts(facts_path, facts_on, facts_read)
+  mut facts = read_facts
+  found <= discover(options.paths, if options.node: "node" else: "native", mut facts)
+  drawn <= random.hex(bytes: 8)
+  nonce = if drawn is str: drawn else: f'${clock.monoMs()}'
+  await writeFacts(facts_path, facts, nonce, clock.nowMs())
+  await measureCount(sink, "facts_parsed", facts.added.length())
+  if found is str:
+    _ <= log.err(errorLine(found))
+    return 1
+  let tests = found
+  await measureCount(sink, "files", found.length())
+  // Each entry's place in what discovery found, from 0, which `--shard`
+  // reads once `--filter` and `--name` have narrowed the entries. Before
+  // sharding, `--filter` narrows the discovered entries and cases and
+  // refuses an empty result; `--name` then narrows that result and refuses
+  // any requested name absent from it. A shard they leave empty runs
+  // nothing and passes.
+  let mut places: List<int> = []
+  let place = 0
+  while place < tests.length():
+    now places.push(place)
+    now place = place.add(1, saturate)
+  if options.filtered:
+    // A test build whose path holds the text runs whole; else the tests
+    // whose names hold it.
+    mut kept: List<TestEntry> = []
+    mut kept_places: List<int> = []
+    let at = 0
+    for test in tests:
+      if test.shown.contains(options.filter):
+        now kept.push(test)
+        now kept_places.push(places.get(at) ?: 0)
+      elif one := picked(test, false, [], options.filter):
+        now kept.push(one)
+        now kept_places.push(places.get(at) ?: 0)
+      now at = at.add(1, saturate)
+    now tests = kept
+    now places = kept_places
+    if tests.length() == 0:
+      _ <= log.err(
+        errorLine(
+          f'no test\'s path or name contains `${options.filter}`: `lsc test --list` prints the tests it finds'
+        )
+      )
+      return 1
+  if options.names.length() > 0:
+    mut kept: List<TestEntry> = []
+    mut kept_places: List<int> = []
+    let at = 0
+    for test in tests:
+      if one := picked(test, true, options.names, ""):
+        now kept.push(one)
+        now kept_places.push(places.get(at) ?: 0)
+      now at = at.add(1, saturate)
+    now tests = kept
+    now places = kept_places
+    for name in options.names:
+      let found_name = false
+      for test in tests:
+        if test.chosen.contains(name): now found_name = true
+      if not found_name:
+        _ <= log.err(
+          errorLine(
+            f'no test is named `${name}`: `lsc test --list` prints each test with its place and name'
+          )
+        )
+        return 1
+  if options.shards > 1:
+    // A shard is a share of what `lsc test` found, so the shards of n take
+    // each discovered entry, a test program or a folder of `it` blocks,
+    // exactly once, and `--list` prints just the shard's. With
+    // `--shard-times`, the shares are dealt by its times
+    // (`shardTimesPlace`): each entry whole, but a folder of `it` blocks
+    // whose test files the times name goes as those files, each of its
+    // tests in exactly one shard (`shardPieces`, `shardKept`); a file
+    // that names none of these entries keeps index mod n.
+    let dealt: List<int> | null = null
+    let pieces: List<ShardPiece> = []
+    if options.shard_times != "":
+      times_text <= fs.readTextStrict(options.shard_times)
+      if times_text is IoError:
+        _ <= log.err(
+          errorLine(f'`--shard-times` can\'t read ${options.shard_times}: ${times_text.message}')
+        )
+        return 1
+      times = shardTimesOf(times_text, options.shard_times)
+      if times is str:
+        _ <= log.err(errorLine(times))
+        return 1
+      now pieces = shardPieces(tests, times)
+      mut piece_places: List<int> = []
+      for k in pieces.indices():
+        now piece_places.push(k)
+      now dealt = shardTimesPlace(pieces.map(p => p.name), piece_places, times, options.shards)
+    if d := dealt:
+      now tests = shardKept(tests, pieces, d, options.shard)
+    else:
+      mut kept: List<TestEntry> = []
+      let at = 0
+      for test in tests:
+        if testShardKeeps(places.get(at) ?: 0, options.shard, options.shards): now kept.push(test)
+        now at = at.add(1, saturate)
+      now tests = kept
+    if tests.length() == 0:
+      _ <= log.err(
+        f'lsc test: shard ${options.shard}/${options.shards} holds none of the tests to run, so it runs none'
+      )
+      return 0
+  if options.list:
+    for test in tests:
+      if test.settled.verdict == "SKIP":
+        // Not a test: a folder the search could not read.
+        _ <= log.err(f'lsc test: passing over ${test.shown}: ${test.settled.note}')
+      elif test.build:
+        for c in test.cases:
+          if runsCase(test, c): _ <= log.out(f'${c.file}:${c.line} ${c.name}')
+      else:
+        _ <= log.out(test.shown)
+    return 0
+  started_ms = clock.monoMs()
+  // A wire.lock beside a package's
+  // package.lsc, or a program's file, that the run reaches is checked
+  // against the program's models (fingerprint.lsc), once a run: by the
+  // first shard, and not by a run `--filter` or `--name` narrows. A
+  // failure is one failed test.
+  let lock_failures: List<str> = []
+  if not options.filtered and options.names.length() == 0 and options.shard == 0:
+    lock_dirs <= testLockDirsWithPackages(options.paths, tests)
+    checked_locks <= wireLockFailures(lock_dirs)
+    now lock_failures = checked_locks
+    for failure in lock_failures:
+      _ <= log.out(f'FAIL ${failure}')
+  let dir = ""
+  if options.node:
+    probe <= scratchDir("lsc-test-node")
+    if probe is DriverError:
+      _ <= log.err(errorLine(probe.message))
+      return 1
+    refused <= testNodeRefusal(probe, stop)
+    _ <= fs.removeTree(probe)
+    if message := refused:
+      _ <= log.err(errorLine(message))
+      return 1
+  else:
+    // On a host lsc2 builds no native program for (Intel macOS), the
+    // build's refusal, once, as `lsc2 run` gives it (run.lsc,
+    // `buildNative`).
+    if hostTarget() is null:
+      _ <= log.err(errorLine(noHostTarget()))
+      return 1
+    if modes_off != "": await testCacheLog(f'cache off: ${modes_off}')
+    location = if modes_off == "": cacheLocation() else: null
+    if found_dir := location:
+      opened <= openCache(found_dir)
+      if note := opened:
+        _ <= log.err(f'lsc test: building without the cache: ${note}')
+      else:
+        now dir = found_dir
+  // When the run began, by the cache's file clock (cache.lsc,
+  // `fileClockNs`), so its prune counts the programs it stored (run.lsc,
+  // `runCachePrune`), not those it only read, beyond the meta file a hit
+  // renews.
+  let started_ns = 0
+  if dir != "":
+    clocked <= fileClockNs(dir)
+    now started_ns = clocked
+  count = tests.length()
+  // The CPUs as the check counts them (check_cache.lsc, `checkJobs`), as
+  // `--jobs`'s default counts them, with a cgroup's quota, lowered to
+  // LSC_JOBS's, else a host reservation's LSC_RESERVED_JOBS's (else the older PICK_JOBS's), cores
+  // (`reservedJobs`, `testCores`).
+  cpus = env.cpuCount()
+  reserved = reservedJobs()
+  lsc_jobs = testReservedJobs(env.getRaw("LSC_JOBS")?.textLossy() ?: "")
+  given_workers = env.getRaw("LSC_CPU_WORKERS")?.textLossy() ?: ""
+  let jobs = if options.jobs < count: options.jobs else: count
+  if jobs < 1: now jobs = 1
+  // Under LSC_JOBS, no more tests build at once than its cores
+  // (`childrenAtOnce`).
+  now jobs = childrenAtOnce(lsc_jobs, testCores(cpus, reserved), jobs, given_workers)
+  if options.verbose: _ <= log.err(testJobsLine(count, jobs, options))
+  // Where the timings log is on (`sink`), the builds' measures, read and
+  // summed by phase as the tests end and sent to the run's record once
+  // every worker has ended.
+  built_measures: (
+    Channel<Measure>
+    | null
+  ) = if sink is null: null else: Channel<Measure>(capacity: timingsBuildsRoom())
+  // The run's slots (`testRunSlots`), which the tests and an opted-in
+  // folder's file runs share.
+  run_jobs = testRunSlots(lsc_jobs, testCores(cpus, reserved), options.jobs, given_workers)
+  slots = Channel<bool>(capacity: fileRunsRoom(run_jobs))
+  let slot_n = 0
+  while slot_n < run_jobs:
+    _ <= slots.trySend(true)
+    now slot_n = slot_n.add(1, saturate)
+  loads = Channel<bool>(capacity: testLoadsAtOnce())
+  let turn = 0
+  while turn < testLoadsAtOnce():
+    _ <= loads.trySend(true)
+    now turn = turn.add(1, saturate)
+  shared = TestOptions(
+    ...options
+    check_jobs: testCheckJobsReserved(cpus, reserved, jobs)
+    cpu_workers: testCpuWorkers(given_workers, testCores(cpus, reserved))
+    child_workers: childCpuWorkers(lsc_jobs, testCores(cpus, reserved), jobs, given_workers)
+    measures: built_measures
+    loads: loads
+    slots: slots
+    run_jobs: run_jobs
+  )
+  work = Channel<int>(capacity: 16)
+  done = Channel<Finished>(capacity: 16)
+  mut results = Map<int, Outcome>()
+  // The builds' phases read so far, on each pass of the loop below, so
+  // `built_measures` does not fill on a long run (`timingsGatherPhases`).
+  mut phase_sums = noPhaseSums()
+  // For `watchStops`, before any worker starts: it waits for this many to
+  // say they ended.
+  _ <= workers.send(jobs)
+  tasks.all:
+    task feedTests(work, stop, count)
+    let slot = 0
+    while slot < jobs:
+      task testWorker(work, done, quit, stop, tests, shared, dir)
+      now slot = slot.add(1, saturate)
+    // Every outcome, then every worker's end, so none waits to send. A
+    // SIGTERM, SIGINT or SIGHUP closes `stop` (`watchStops`): each worker
+    // kills what it runs, with each test's process group, and ends, and
+    // no further verdict is printed.
+    let ended = 0
+    while ended < jobs:
+      got <= done.receive(timeout_ms: 50)
+      if from := built_measures: await timingsGatherPhases(from, mut phase_sums)
+      if got is Finished and got.index < 0:
+        now ended = ended.add(1, saturate)
+      elif got is Finished:
+        if stopping(stop).await: continue
+        now results[got.index] = got.outcome
+        test = tests.get(got.index) ?: continue
+        outcome = got.outcome
+        let block = f'${outcome.verdict} ${test.shown} (${outcome.note})'
+        if outcome.reported != "": now block = block + f'\n  ${outcome.reported}'
+        // Each test of a build that skipped, in normal output too.
+        if test.build:
+          for line in skipLinesOf(outcome.output, chosenNames(test)):
+            now block = block + f'\n  ${line}'
+        // `--file-times`: each test file's own time, for our CI's steps
+        // mode to deal a split step's files by time, or why there
+        // are none.
+        for (file, ms) in outcome.files:
+          now block = block + f'\n  file ${file}: ${shownMs(ms)}'
+        if outcome.files_why != "": now block = block + f'\n  ${outcome.files_why}'
+        if options.verbose and outcome.verdict != "SKIP":
+          details = testDetails(test, outcome)
+          now block = block + "\n" + (details.slice(0, details.length().sub(1, saturate)) ?: "")
+        _ <= log.out(block)
+        for line in outcome.refused:
+          _ <= log.err(line)
+        for line in outcome.notes:
+          _ <= log.err(line)
+      elif got is null:
+        break
+  if from := built_measures:
+    await timingsGatherPhases(from, mut phase_sums)
+    if to := sink: await timingsSendPhases(phase_sums, to)
+  // `watchStops` ends lsc2 by the signal; `testTool` does where lsc2
+  // outlives it.
+  if stopping(stop).await:
+    return 1
+  mut keys: List<str> = []
+  let failed_any = false
+  let passed = 0
+  let failures = 0
+  let skipped = 0
+  let failed_text = ""
+  // The build pool's waits (build_pool.lsc): the builds that took a slot,
+  // their waits in all and the longest.
+  let slot_builds = 0
+  let slot_total_ms = 0
+  let slot_longest_ms = 0
+  let index = 0
+  while index < count:
+    test = tests.get(index) ?: break
+    outcome = results.get(index) ?: outcomeOf("FAIL", "never ran", "")
+    now index = index.add(1, saturate)
+    if outcome.slot_ms >= 0:
+      now slot_builds = slot_builds.add(1, saturate)
+      now slot_total_ms = slot_total_ms.add(outcome.slot_ms, saturate)
+      if outcome.slot_ms > slot_longest_ms: now slot_longest_ms = outcome.slot_ms
+    if outcome.key != "": now keys.push(outcome.key)
+    if outcome.verdict == "FAIL":
+      now failed_any = true
+      now failed_text = failed_text + testDetails(test, outcome)
+    // A test build counts its tests: all that ran when it passed, else as
+    // its last line counts them, with at least one failure; it counts as one failure when it did not
+    // get that far, as when it does not build.
+    if outcome.verdict == "SKIP":
+      now skipped = skipped.add(1, saturate)
+    elif test.build and outcome.verdict == "PASS":
+      // A passing build that skipped a test ends with its counts.
+      if counted := passSkipsOf(outcome.output, chosenNames(test)):
+        now passed = passed.add(counted.passed, saturate)
+        now skipped = skipped.add(counted.skipped, saturate)
+      else:
+        for c in test.cases:
+          if runsCase(test, c): now passed = passed.add(1, saturate)
+    elif test.build:
+      counts = countedOf(outcome.output)
+      if c := counts:
+        now passed = passed.add(c.passed, saturate)
+        // A build that failed counts at least one failure, whatever its
+        // last line says, so the summary and the exit status agree.
+        now failures = failures.add(c.failed.max(1), saturate)
+        now skipped = skipped.add(c.skipped, saturate)
+      else:
+        now failures = failures.add(1, saturate)
+    elif outcome.verdict == "PASS":
+      now passed = passed.add(1, saturate)
+    else:
+      now failures = failures.add(1, saturate)
+  for failure in lock_failures:
+    now failed_any = true
+    now failures = failures.add(1, saturate)
+    now failed_text = failed_text + f'FAIL ${failure}\n'
+  if dir != "": await runCachePrune(dir, keys, started_ns)
+  if not options.verbose and failed_any:
+    _ <= log.out("")
+    _ <= log.out(failed_text.slice(0, failed_text.length().sub(1, saturate)) ?: "")
+  // Only where a build waited a second or more, as each verdict's note
+  // (`waited … for a build slot`): a pool that held nobody up leaves the
+  // run's standard error as it is without one, so a test that reads a
+  // child `lsc test`'s exact standard error passes either way (Nov 21:
+  // compiler_lsc2_front's stand-aside case under our CI's pool).
+  if pool := options.pool:
+    if slot_longest_ms >= 1000:
+      _ <= log.err(buildPoolLine(pool, slot_builds, slot_total_ms, slot_longest_ms))
+  let summary = f'${passed} passed, ${failures} failed'
+  if skipped > 0: now summary = summary + f', ${skipped} skipped'
+  _ <= log.out("")
+  _ <= log.out(f'${summary} (${shownMs(clock.monoMs().sub(started_ms, saturate))})')
+  // One tally: the summary's failures decide the exit status, and every
+  // FAIL verdict counted at least one of them above.
+  if failures > 0 or failed_any:
+    1
+  else:
+    0

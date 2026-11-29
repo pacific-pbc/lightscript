@@ -1,0 +1,300 @@
+// lsc/jobs's periodic schedules: a
+// schedule is data in the server's installed config, each period's job
+// is enqueued under the `once` key `<kind>:p:<name>[:<host>]:<period
+// start>` (the kind after its length, model.lsc's kindPart), and
+// the schedule's latest enqueued period is a Marked record in the log,
+// which pruning never removes. So a restart or a clock step can't
+// enqueue a period twice, even one longer than the 24 hours a completed
+// job is kept. These rules do no I/O; the server's schedule runner, which
+// calls them, lands with the first periodic schedule (the doc's Rollout).
+
+import svc
+
+// What a schedule does for the periods a server down at their time, or
+// a clock stepped forward, missed: `latest` enqueues only the latest
+// (as systemd's `Persistent=` runs a missed timer once), `each` every
+// one in turn.
+pub type CatchUp = .latest | .each
+
+// A calendar time: lsc/svc's Calendar itself, read here in UTC. Each
+// field left null matches any value. `weekday` 0 and 7 are Sunday. A day
+// and a weekday together are refused (checkSchedule), as lsc/svc refuses
+// them, since launchd and systemd read the pair differently.
+pub type Calendar = svc.Calendar
+
+// A periodic schedule: each `every_s` seconds from the epoch, or at each
+// `calendar` time (one of the two). `hosts` pins it: one job a period
+// for each host, in queue `host/<host>`, which that host's worker fetches;
+// with none, one job a period for the fleet, in `queue`. `run_on_start`: a
+// schedule with no period marked yet enqueues its latest period at once,
+// rather than waiting for the next one.
+pub struct Schedule:
+  name: str
+  kind: str
+  queue: str = "default"
+  args: str = "{}"
+  every_s: Seconds | null = null
+  calendar: Calendar | null = null
+  catch_up: CatchUp = .latest
+  run_on_start: bool = false
+  hosts: List<str> = []
+
+pub error struct ScheduleError:
+  message: str
+
+// A schedule the server can run: a name, a kind in `kinds` (the server's
+// kind table), and exactly one of `every_s` and `calendar`; a calendar
+// that names a day and a weekday is refused (lsc/svc's rule).
+pub fn checkSchedule(s: Schedule, kinds: List<Kind>) -> null | ScheduleError:
+  if s.name == "" or s.kind == "":
+    return ScheduleError(message: "a schedule needs a name and a kind")
+  if s.name.contains(":") or s.hosts.any(h => h == "" or h.contains(":")):
+    return ScheduleError(
+      message: f'schedule ${s.name}: a name or host may not hold a `:`, nor a host be empty (its jobs\' keys join them with one)'
+    )
+  if not kinds.any(k => k.name == s.kind):
+    return ScheduleError(
+      message: f'schedule ${s.name}: its kind ${s.kind} is not one the server runs'
+    )
+  if s.every_s == null and s.calendar == null:
+    return ScheduleError(message: f'schedule ${s.name}: give every_s or a calendar')
+  if s.every_s != null and s.calendar != null:
+    return ScheduleError(message: f'schedule ${s.name}: give every_s or a calendar, not both')
+  if cal := s.calendar:
+    if cal.day != null and cal.weekday != null:
+      return ScheduleError(
+        message: f'schedule ${s.name}: a calendar takes a day or a weekday, not both'
+      )
+  null
+
+fn minuteMs() -> int in 60_000..60_000:
+  60_000
+
+fn dayMinutes() -> int in 1440..1440:
+  1440
+
+// How many days a calendar search looks through, back or on, before it
+// gives up: four years and a day, so a February 29th is found.
+fn scanDays() -> int in 1462..1462:
+  1462
+
+// The most periods one schedulesDue call enqueues for a `catch_up: each`
+// schedule: the rest come on the next call, which nextScheduleInMs makes
+// at once (0), so a long outage is caught up in batches rather than as
+// one record list of any length.
+pub fn catchUpBatch() -> int in 1000..1000:
+  1000
+
+// (month, day of month) of day `days` from 1970-01-01, by Howard
+// Hinnant's civil_from_days.
+fn monthDay(days: int in 0..100_000_000) -> (int, int):
+  z = days + 719_468
+  era = z / 146_097
+  doe = z.sub(era.mul(146_097, saturate), saturate).max(0).min(146_096)
+  yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+  doy = doe.sub(yoe * 365 + yoe / 4 - yoe / 100, saturate).max(0).min(365)
+  mp = (5 * doy + 2) / 153
+  d = doy - (153 * mp + 2) / 5 + 1
+  m = if mp < 10: mp + 3 else: mp - 9
+  (m, d)
+
+// Day `days` matches the calendar's month, day and weekday.
+fn dayMatches(cal: Calendar, days: int in 0..100_000_000) -> bool:
+  (m, d) = monthDay(days)
+  if want := cal.month:
+    if want != m: return false
+  if want := cal.day:
+    if want != d: return false
+  if want := cal.weekday:
+    // 1970-01-01 was a Thursday, weekday 4.
+    wd = (days + 4) % 7
+    if want % 7 != wd: return false
+  true
+
+// The latest minute of a matching day, no later than minute `limit`, that
+// the calendar's hour and minute match.
+fn latestInDay(cal: Calendar, limit: int in 0..1439) -> int | null:
+  hh = limit / 60
+  mm = limit % 60
+  if h := cal.hour:
+    if h > hh: return null
+    if h < hh: return h * 60 + (cal.minute ?: 59)
+    if mi := cal.minute:
+      if mi <= mm: return h * 60 + mi
+      return null
+    return h * 60 + mm
+  if mi := cal.minute:
+    if mi <= mm: return hh * 60 + mi
+    if hh > 0: return (hh - 1) * 60 + mi
+    return null
+  limit
+
+// The earliest minute of a matching day, no earlier than minute `from`,
+// that the calendar's hour and minute match.
+fn earliestInDay(cal: Calendar, from: int in 0..1439) -> int | null:
+  hh = from / 60
+  mm = from % 60
+  if h := cal.hour:
+    if h < hh: return null
+    if h > hh: return h * 60 + (cal.minute ?: 0)
+    if mi := cal.minute:
+      if mi >= mm: return h * 60 + mi
+      return null
+    return h * 60 + mm
+  if mi := cal.minute:
+    if mi >= mm: return hh * 60 + mi
+    if hh < 23: return (hh + 1) * 60 + mi
+    return null
+  from
+
+// The latest calendar time at or before `t_ms`, in ms from the epoch;
+// null when none is within scanDays().
+pub fn latestMatch(cal: Calendar, t_ms: int) -> int | null:
+  t_min = t_ms.max(0) / minuteMs()
+  let day = (t_min / dayMinutes()).min(100_000_000)
+  let limit = (t_min % dayMinutes()).max(0).min(1439)
+  let i = 0
+  while i <= scanDays():
+    if day < 0: return null
+    if dayMatches(cal, day):
+      if x := latestInDay(cal, limit):
+        return day.mul(dayMinutes(), saturate).add(x, saturate).mul(minuteMs(), saturate)
+    now day = day - 1
+    now limit = 1439
+    now i = i + 1
+  null
+
+// The earliest calendar time at or after `t_ms` (a minute's start), in
+// ms from the epoch; null when none is within scanDays().
+pub fn earliestMatch(cal: Calendar, t_ms: int) -> int | null:
+  t = t_ms.max(0)
+  t_min = t / minuteMs() + (if t % minuteMs() > 0: 1 else: 0)
+  let day = (t_min / dayMinutes()).min(100_000_000)
+  let from = (t_min % dayMinutes()).max(0).min(1439)
+  let i = 0
+  while i <= scanDays():
+    if day > 100_000_000: return null
+    if dayMatches(cal, day):
+      if x := earliestInDay(cal, from):
+        return day.mul(dayMinutes(), saturate).add(x, saturate).mul(minuteMs(), saturate)
+    now day = day + 1
+    now from = 0
+    now i = i + 1
+  null
+
+// The start of the latest period at or before `t_ms`.
+pub fn periodAtOrBefore(s: Schedule, t_ms: int) -> int | null:
+  if e := s.every_s:
+    every_ms = e * 1000
+    return (t_ms.max(0) / every_ms).mul(every_ms, saturate)
+  if cal := s.calendar: return latestMatch(cal, t_ms)
+  null
+
+// The start of the first period after `t_ms`.
+pub fn periodAfter(s: Schedule, t_ms: int) -> int | null:
+  if e := s.every_s:
+    every_ms = e * 1000
+    return (t_ms.max(0) / every_ms).add(1, saturate).mul(every_ms, saturate)
+  if cal := s.calendar: return earliestMatch(cal, t_ms.add(1, saturate))
+  null
+
+// The periods `s` owes at `now_ms`, oldest first: none while the latest
+// period is the one marked or older (a clock stepped back makes none);
+// the latest alone under `catch_up: latest`; every period after the mark
+// under `each`, at most catchUpBatch(). A schedule with no mark owes
+// nothing until its next period, unless `starting` and `run_on_start`,
+// when it owes its latest.
+pub fn periodsOwed(s: Schedule, mark: int | null, now_ms: int, starting: bool) -> List<int>:
+  latest = periodAtOrBefore(s, now_ms) ?: return []
+  m = mark ?: return (if starting and s.run_on_start: [latest] else: [])
+  if latest <= m: return []
+  if s.catch_up == .latest: return [latest]
+  mut owed: List<int> = []
+  let at = periodAfter(s, m)
+  while p := at:
+    if p > latest or owed.length() >= catchUpBatch(): break
+    now owed.push(p)
+    now at = periodAfter(s, p)
+  owed
+
+// The full `once` key of a schedule's job for a period (and a host):
+// `<kindPart>:p:...`, apart from every caller's `<kindPart>:u:...`
+// (uniqueKey; kindPart ends the kind where its length says). checkSchedule
+// refuses a `:` in the name or a host, so two schedules' keys can't meet
+// either.
+pub fn periodKey(s: Schedule, period_ms: int, host: str) -> str:
+  if host == "": return f'${kindPart(s.kind)}:p:${s.name}:${period_ms}'
+  f'${kindPart(s.kind)}:p:${s.name}:${host}:${period_ms}'
+
+// The records each schedule's owed periods make: for each period, a job under
+// its `once` key (per host when `hosts` names some), then a Marked record
+// with the latest period enqueued. A schedule with no mark yet, and nothing
+// owed, gets a Marked record with its latest period, so its first job is the
+// next period's. `kinds` is the server's kind table; a schedule whose kind it
+// lacks is left out, here and in nextScheduleInMs, and checkSchedule refuses
+// it. `starting` is the server's first call after a replay.
+pub fn schedulesDue(
+  st: State
+  schedules: List<Schedule>
+  kinds: List<Kind>
+  now_ms: int
+  starting: bool
+) -> List<Change>:
+  mut cs: List<Change> = []
+  let next = st.next_id
+  for s in schedules:
+    kind = kinds.find(k => k.name == s.kind) ?: continue
+    mark = st.marks.get(s.name)
+    owed = periodsOwed(s, mark, now_ms, starting)
+    if owed.length() == 0:
+      if mark == null:
+        if latest := periodAtOrBefore(s, now_ms):
+          now cs.push(Marked(schedule: s.name, period_ms: latest))
+      continue
+    hosts: List<str> = if s.hosts.length() > 0: s.hosts else: [""]
+    for p in owed:
+      for host in hosts:
+        key = periodKey(s, p, host)
+        if dedupeOnto(st, key, .once) == null:
+          queue = if host == "": s.queue else: "host/" + host
+          job = Job(
+            id: next
+            kind: s.kind
+            queue: queue
+            args: s.args
+            state: .available
+            max_attempts: kind.max_attempts
+            timeout_ms: kind.timeout_ms
+            max_backoff_s: kind.max_backoff_s
+            unique_key: key
+            unique_preset: .once
+            created_ms: now_ms
+            due_ms: now_ms
+          )
+          now cs.push(Enqueued(job: job))
+          now next = next.add(1, saturate)
+    last = owed.last() ?: continue
+    now cs.push(Marked(schedule: s.name, period_ms: last))
+  cs
+
+// How long until a schedule owes a period: 0 while one is owed now (a
+// batch of `each` left more), else until the soonest next period; null
+// with no schedules. A schedule whose kind `kinds` lacks is left out, as
+// schedulesDue leaves it out, so it can't keep the timer at 0. For the
+// server's due-time timer beside nextWakeInMs.
+pub fn nextScheduleInMs(
+  st: State
+  schedules: List<Schedule>
+  kinds: List<Kind>
+  now_ms: int
+) -> int | null:
+  let soonest: int | null = null
+  for s in schedules:
+    if not kinds.any(k => k.name == s.kind): continue
+    mark = st.marks.get(s.name)
+    if periodsOwed(s, mark, now_ms, false).length() > 0: return 0
+    from = if m := mark: m.max(now_ms) else: now_ms
+    if next := periodAfter(s, from):
+      wait = next.sub(now_ms, saturate).max(0)
+      now soonest = if x := soonest: x.min(wait) else: wait
+  soonest

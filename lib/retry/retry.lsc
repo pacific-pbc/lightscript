@@ -1,0 +1,179 @@
+// One retry policy for every LightScript program: retry code sat in 96
+// files of 27 tools, each with its own table of waits and its own reading
+// of the try count. These are pure functions: the caller keeps the try
+// count and the clock, so a program's state and its tests stay its own.
+//
+// A try count here is always the number of tries that have failed so far,
+// the one that just failed included: after the first failure it is 1.
+
+// An exponential backoff: `first_ms` after the first failed try, then
+// `factor` times the wait before, never more than `max_ms`. CI's kept
+// posts wait as `Backoff(first_ms: 30_000, max_ms: 600_000)` would: 30 s,
+// 1, 2, 4 and 8 minutes, then 10 minutes each time.
+//
+// The bounds: a wait is at least 1 ms and at most a week, longer than any
+// of our tools waits between tries, and a factor of 16 already reaches a
+// week from 1 ms in 8 steps, so nothing larger is useful. A value outside
+// them is a compile error where the Backoff is made (a computed one must
+// be narrowed first); nothing is clamped at run time.
+pub struct Backoff:
+  first_ms: int in 1..604_800_000
+  factor: int in 1..16 = 2
+  max_ms: int in 1..604_800_000
+
+  // The wait after `tries` failed tries: `first_ms` times `factor` to the
+  // power `tries - 1`, at most `max_ms`. A count under 1 reads as 1, so a
+  // caller that counts from 0 still waits `first_ms` first. It takes at most
+  // about 30 steps (a factor of 2 from 1 ms to `max_ms`'s week), whatever
+  // the count.
+  fn waitMs(self, tries: int) -> int:
+    // A factor of 1 is a fixed wait; the loop below would never reach the
+    // cap and would run once per try.
+    if self.factor == 1:
+      return self.first_ms.min(self.max_ms)
+    let ms = self.first_ms
+    let i = 1
+    while i < tries and ms < self.max_ms:
+      now ms = ms.mul(self.factor, saturate)
+      now i = i + 1
+    ms.min(self.max_ms)
+
+  // The wait after one of `previous_ms`, for a program that keeps the
+  // last wait rather than a try count (CI's release wake keeps
+  // `retry_ms`): `previous_ms` times `factor`, at least `first_ms` and at
+  // most `max_ms`. A factor of 1 is `first_ms` every time, as waitMs's is.
+  fn nextMs(self, previous_ms: int) -> int:
+    floor = self.first_ms.min(self.max_ms)
+    if self.factor == 1: return floor
+    previous_ms.mul(self.factor, saturate).min(self.max_ms).max(floor)
+
+// A polynomial backoff: `unit_ms` times the try count to the `power`, at
+// most `max_ms` when one is given. River's job queue, and lsc/jobs after
+// it, waits `Polynomial(unit_ms: 1000, power: 4)`: 1 s, 16 s, 1m21s, 4m16s
+// after the 1st to 4th failed tries, growing faster than a doubling early
+// and slower late. The bounds: a unit within a week, as Backoff's, and a
+// power of at most 8 (2^8 is already 256 units after the second try); a
+// value outside them is a compile error where the Polynomial is made.
+// With no `max_ms` the wait grows without a cap, saturating at the
+// largest int.
+pub struct Polynomial:
+  unit_ms: int in 1..604_800_000
+  power: int in 1..8
+  max_ms: (int in 1..604_800_000) | null = null
+
+  // The wait after `tries` failed tries: `unit_ms` times `tries` to the
+  // `power`, saturating, at most `max_ms`. A count under 1 reads as 1, as
+  // Backoff's does.
+  fn waitMs(self, tries: int) -> int:
+    n = tries.max(1)
+    let ms = self.unit_ms
+    let i = 0
+    while i < self.power:
+      now ms = ms.mul(n, saturate)
+      now i = i + 1
+    if cap := self.max_ms: return ms.min(cap)
+    ms
+
+// An explicit list of waits, for a program whose waits follow no one factor
+// (the mail daemon's keep-alive: 1, 5 and 30 minutes, then an hour). `first_ms` after the
+// first failed try, then each of `then_ms` in turn, the last one repeating;
+// with no `then_ms`, `first_ms` every time. A count under 1 reads as 1, as
+// Backoff's does. Splitting the first wait out means a Table always has
+// one: an empty list can't be written. Each wait is 0 to a week, so a
+// negative wait or one past Backoff's bound is a compile error where the
+// Table is made (a computed one must be narrowed first). No jitter: a
+// caller that wants one draws it and passes the wait to jitteredMs.
+pub struct Table:
+  first_ms: int in 0..604_800_000
+  then_ms: List<int in 0..604_800_000> = []
+
+  // The wait after `tries` failed tries.
+  fn waitMs(self, tries: int) -> int:
+    if tries <= 1 or self.then_ms.length() == 0: return self.first_ms
+    i = tries.sub(2, saturate).min(self.then_ms.length() - 1)
+    self.then_ms.get(i) ?: self.first_ms
+
+  // The number of waits the table lists, `first_ms` included: for a
+  // program that gives up once they are spent (`tries > t.count()`).
+  fn count(self) -> int:
+    self.then_ms.length().add(1, saturate)
+
+  // The wait the table ends on, which repeats (its longest only when the
+  // waits grow, as the mail daemon's do): for a program that sizes a timeout or a
+  // stale mark from it.
+  fn lastMs(self) -> int:
+    self.then_ms.get(self.then_ms.length() - 1) ?: self.first_ms
+
+  // The wait after one of `previous_ms`, for a program that keeps the
+  // last wait rather than a try count (comment-watch: 2, 10, then 30
+  // minutes): the first of `then_ms` longer than `previous_ms`, or the
+  // last wait when none is (a previous wait at or past the end, or one
+  // the table doesn't list, above its last). `first_ms` is never an
+  // answer unless `then_ms` is empty: it is the first wait, not one that
+  // follows another. It walks the table in waitMs's order only when the
+  // waits grow strictly: it skips a repeated wait (from 300 s in 60, 300,
+  // 300, 1800 it gives 1800) and a shorter one (1, 5, 2 alternates 5, 2,
+  // 5), so a table that doesn't grow belongs with waitMs and a try count.
+  fn nextMs(self, previous_ms: int) -> int:
+    for ms in self.then_ms:
+      if ms > previous_ms: return ms
+    self.lastMs()
+
+// One time budget over a call and its retries, read on the caller's own
+// monotonic clock (the caller keeps the clock, as with the waits above):
+// it started at `start_ms` and has `budget_ms` in all. teamops' model call
+// gives one `timeout_ms` to a Bedrock call and every retry of it.
+pub struct Deadline:
+  start_ms: int
+  budget_ms: int
+
+  // The time used by `now_ms`: never less than 0, so a clock read before
+  // `start_ms` counts as none used.
+  fn usedMs(self, now_ms: int) -> int:
+    now_ms.sub(self.start_ms, saturate).max(0)
+
+  // The time left at `now_ms`: the budget less the time used, 0 or less
+  // once it is spent. A run started now gets at most this.
+  fn leftMs(self, now_ms: int) -> int:
+    self.budget_ms.sub(self.usedMs(now_ms), saturate)
+
+  // Whether a retry may start after waiting `wait_ms` from `now_ms`: only
+  // while at least `min_ms` would be left then, and the wait itself ends
+  // inside the budget. A negative wait or minimum counts as 0. Ask before
+  // the wait and again after it with the time it really took (`wait_ms`
+  // 0), so a wait that overran never starts a run that can't finish.
+  fn fits(self, now_ms: int, wait_ms: int, min_ms: int) -> bool:
+    waited = self.usedMs(now_ms).add(wait_ms.max(0), saturate)
+    waited.add(min_ms.max(0), saturate) <= self.budget_ms and waited < self.budget_ms
+
+// `ms` give or take `permille` thousandths of it, at least 0: a jitter
+// the caller draws (as lsc/jobs's server draws -100 to 100, River's
+// ±10%), so the wait stays a pure function of what the caller passes and
+// a replay of a recorded draw waits the same.
+pub fn jitteredMs(ms: int, permille: int in -1000..1000) -> int:
+  ms.add(ms / 1000 * permille, saturate).max(0)
+
+// Equal jitter ("half fixed, half drawn"): half of `ms`, plus `drawn`,
+// which the caller draws from 0 to equalJitterSpanMs(ms), both ends
+// included, as a model-call retry draws `random.int(0, span)`. Many
+// callers retrying after one failure then spread over the second half of
+// the wait instead of coming back in step. A draw outside that range is
+// clamped into it, and a negative `ms` reads as 0, so the wait is always
+// between half and all of `ms`; as with jitteredMs, the caller draws, so a
+// replay of a recorded draw waits the same.
+pub fn equalJitterMs(ms: int, drawn: int) -> int:
+  half = ms.max(0) / 2
+  half.add(drawn.max(0).min(equalJitterSpanMs(ms)), saturate)
+
+// The most equalJitterMs adds to half of `ms`: the other half, rounded up
+// (0 for a negative `ms`).
+pub fn equalJitterSpanMs(ms: int) -> int:
+  m = ms.max(0)
+  m.sub(m / 2, saturate)
+
+// A wait never under what a server asked for (its Retry-After, read with
+// afterMs): `wait_ms`, or `after_ms` when that is longer. A null or
+// negative ask is none, so the wait is `wait_ms` (at least 0).
+pub fn atLeastAfterMs(wait_ms: int, after_ms: int | null) -> int:
+  asked = after_ms ?: 0
+  wait_ms.max(asked).max(0)

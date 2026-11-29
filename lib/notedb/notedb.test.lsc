@@ -1,0 +1,363 @@
+// targets: native
+// lsc/notedb's tests: lines as a tree, edits as ops, and replicas that
+// sync through a hub in memory: concurrent edits, offline edits, a lost
+// answer and a restart rebuilt from the journal.
+//
+//   lsc test lib/notedb
+import ot
+import testing.{expect, expectEqual}
+
+fn mint(p: str) -> Mint:
+  Mint(prefix: p, next: 0)
+
+fn applied(text: str, after: str) -> str | ot.OtError:
+  mut m = mint("t")
+  tree = treeOfText(text, mut m)
+  op = diffOp(tree, after, mut m)
+  textOfTree(ot.apply(tree, op)!)
+
+// One replica's round trip with the hub: send its batch in flight, if any,
+// and take the answer, until the server has nothing more for it and the
+// replica nothing more to send. `lose` drops the first answer after the
+// server took the message (the network failed on the way back).
+fn sync(mut hub: Hub, mut r: Replica, lose: bool) -> int:
+  let rounds = 0
+  let dropped = not lose
+  while rounds < 50:
+    now rounds = rounds + 1
+    msg = r.outgoing()
+    since = r.revision()
+    let reply: str | null = null
+    if msg is str: now reply = now hub.receive(r.doc, msg)
+    answer = answerJson(hub, r.doc, since, reply)
+    if not dropped:
+      now dropped = true
+      return rounds
+    got = now r.absorb(answer)
+    if got.error != "": return -1
+    if not got.more and r.outgoing() == null: return rounds
+  rounds
+
+fn notedbLines(text: str) -> int:
+  splitLines(text).length()
+
+fn hub() -> Hub:
+  mut h = newHub()
+  _ = now h.open("n1")
+  h
+
+describe "lines":
+  it "keep every text byte for byte":
+    for text in ["", "a", "a\n", "a\n\nb\r\n", "héllo 🌊\nwörld", "\n\n\n"]:
+      mut m = mint("t")
+      expectEqual(textOfTree(treeOfText(text, mut m)), text)!
+
+  it "turn an edit into an op that makes the new text":
+    pairs = [
+      ("a\nb\nc", "a\nB\nc"),
+      ("a\nb\nc", "a\nb\nx\nc"),
+      ("a\nb\nc", "c"),
+      ("", "one\ntwo\n"),
+      ("one\ntwo\n", ""),
+      ("héllo", "hé🌊llo"),
+      ("x\ny\nz\n", "x\nY1\nY2\nY3\nz\n")
+    ]
+    for (before, after) in pairs:
+      expectEqual(applied(before, after)!, after)!
+
+  it "make no op when nothing changed":
+    mut m = mint("t")
+    tree = treeOfText("same\ntext", mut m)
+    expectEqual(diffOp(tree, "same\ntext", mut m).length(), 0)!
+
+describe "replicas":
+  it "converge on concurrent edits and keep both":
+    mut h = hub()
+    mut a = newReplica("alice", "n1", "aaaaaaaaaaaaaaaa")!
+    mut b = newReplica("bob", "n1", "bbbbbbbbbbbbbbbb")!
+    _ = now a.ingest("hello\nworld\n", 1000)
+    expect(sync(mut h, mut a, false) > 0, "sync(mut h, mut a, false) > 0")!
+    expect(sync(mut h, mut b, false) > 0, "sync(mut h, mut b, false) > 0")!
+    expectEqual(b.text(), "hello\nworld\n")!
+    _ = now a.ingest("hello there\nworld\n", 2000)
+    _ = now b.ingest("hello\nwide\nworld\n", 2000)
+    _ = sync(mut h, mut a, false)
+    _ = sync(mut h, mut b, false)
+    _ = sync(mut h, mut a, false)
+    expectEqual(a.text(), b.text())!
+    expectEqual(a.text(), "hello there\nwide\nworld\n")!
+    expect(a.status() == .synced, "a.status() == .synced")!
+    expectEqual(h.text("n1"), a.text())!
+
+  it "keep both edits to one line":
+    mut h = hub()
+    mut a = newReplica("alice", "n1", "aaaaaaaaaaaaaaaa")!
+    mut b = newReplica("bob", "n1", "bbbbbbbbbbbbbbbb")!
+    _ = now a.ingest("- item\n", 1000)
+    _ = sync(mut h, mut a, false)
+    _ = sync(mut h, mut b, false)
+    _ = now a.ingest("- item one\n", 2000)
+    _ = now b.ingest("- first item\n", 2000)
+    _ = sync(mut h, mut a, false)
+    // b's own pull merges a's edit into the line it changed: nothing lost.
+    msg = b.outgoing() ?: ""
+    since = b.revision()
+    reply = now h.receive("n1", msg)
+    merged = now b.absorb(answerJson(h, "n1", since, reply))
+    expectEqual(merged.lost.length(), 0)!
+    _ = sync(mut h, mut b, false)
+    _ = sync(mut h, mut a, false)
+    expectEqual(a.text(), b.text())!
+    expect(a.text().contains("first"), "a.text().contains(\"first\")")!
+    expect(a.text().contains("one"), "a.text().contains(\"one\")")!
+
+  it "carry offline edits through a reconnect":
+    mut h = hub()
+    mut a = newReplica("alice", "n1", "aaaaaaaaaaaaaaaa")!
+    mut b = newReplica("bob", "n1", "bbbbbbbbbbbbbbbb")!
+    _ = now a.ingest("# chat\n", 1000)
+    _ = sync(mut h, mut a, false)
+    _ = sync(mut h, mut b, false)
+    now b.disconnect()
+    _ = now b.ingest("# chat\nbob: offline 1\n", 2000)
+    _ = now b.ingest("# chat\nbob: offline 1\nbob: offline 2\n", 3000)
+    expect(b.outgoing() == null, "b.outgoing() == null")!
+    expect(b.status() == .queued, "b.status() == .queued")!
+    _ = now a.ingest("# chat\nalice: online\n", 2500)
+    _ = sync(mut h, mut a, false)
+    _ = now b.reconnect()
+    _ = sync(mut h, mut b, false)
+    _ = sync(mut h, mut a, false)
+    expectEqual(a.text(), b.text())!
+    expect(b.text().contains("bob: offline 2"), "b.text().contains(\"bob: offline 2\")")!
+    expect(b.text().contains("alice: online"), "b.text().contains(\"alice: online\")")!
+    expect(b.status() == .synced, "b.status() == .synced")!
+
+  it "apply a batch once when its answer was lost and the device restarted":
+    mut h = hub()
+    mut a = newReplica("alice", "n1", "aaaaaaaaaaaaaaaa")!
+    _ = now a.ingest("line\n", 1000)
+    // The server takes the batch; the answer never comes back.
+    _ = sync(mut h, mut a, true)
+    expectEqual(h.text("n1"), "line\n")!
+    // The device restarts: the replica comes back from its journal.
+    events = now a.takeEvents()
+    mut back = replay("alice", "n1", "aaaaaaaaaaaaaaaa", events)!
+    expect(back.status() == .queued, "back.status() == .queued")!
+    _ = sync(mut h, mut back, false)
+    expectEqual(back.text(), "line\n")!
+    expectEqual(h.text("n1"), "line\n")!
+    expect(back.status() == .synced, "back.status() == .synced")!
+
+  it "rejoin a note from a fresh replica, which catches up and then edits":
+    mut h = hub()
+    mut a = newReplica("alice", "n1", "aaaaaaaaaaaaaaaa")!
+    _ = now a.ingest("agreed\n", 1000)
+    _ = sync(mut h, mut a, false)
+    // The sidecar is gone; the file has an edit the server never saw.
+    mut fresh = newReplica("alice", "n1", "cccccccccccccccc")!
+    _ = sync(mut h, mut fresh, false)
+    expectEqual(fresh.text(), "agreed\n")!
+    _ = now fresh.ingest("agreed\nlocal only\n", 2000)
+    _ = sync(mut h, mut fresh, false)
+    expectEqual(h.text("n1"), "agreed\nlocal only\n")!
+
+  it "report a line typed here that another device deleted, so it is kept":
+    mut h = hub()
+    mut a = newReplica("alice", "n1", "aaaaaaaaaaaaaaaa")!
+    mut b = newReplica("bob", "n1", "bbbbbbbbbbbbbbbb")!
+    _ = now a.ingest("keep\ndoomed\nend\n", 1000)
+    _ = sync(mut h, mut a, false)
+    _ = sync(mut h, mut b, false)
+    _ = now a.ingest("keep\nend\n", 2000)
+    _ = sync(mut h, mut a, false)
+    // bob edits the line alice deleted, before he hears of it.
+    now b.disconnect()
+    _ = now b.ingest("keep\ndoomed but edited\nend\n", 2100)
+    _ = now b.reconnect()
+    msg = b.outgoing() ?: ""
+    since = b.revision()
+    reply = now h.receive("n1", msg)
+    got = now b.absorb(answerJson(h, "n1", since, reply))
+    expectEqual(b.text(), "keep\nend\n")!
+    expectEqual(got.lost, ["doomed but edited"])!
+
+  it "land a stale whole-text save as an edit on top, keeping the other device's edit":
+    mut h = hub()
+    mut note = newReplica("note", "n1", "aaaaaaaaaaaaaaaa")!
+    mut mac = newReplica("mac", "n1", "bbbbbbbbbbbbbbbb")!
+    _ = now mac.ingest("# chat\nalice: hi\n", 1000)
+    _ = sync(mut h, mut mac, false)
+    _ = sync(mut h, mut note, false)
+    // The edit form opens at this revision and text.
+    base_rev = note.revision()
+    base_text = note.text()
+    // Meanwhile the Mac appends a line, and the note replica hears of it.
+    _ = now mac.ingest("# chat\nalice: hi\nmac: later\n", 2000)
+    _ = sync(mut h, mut mac, false)
+    _ = sync(mut h, mut note, false)
+    expect(note.revision() > base_rev, "the note moved on")!
+    // The form posts the whole text it showed, with the first line changed.
+    took = (now note.ingestOver(base_text, "# Manager chat\nalice: hi\n", 3000))!
+    expectEqual(took.lost.length(), 0)!
+    _ = sync(mut h, mut note, false)
+    _ = sync(mut h, mut mac, false)
+    expectEqual(note.text(), "# Manager chat\nalice: hi\nmac: later\n")!
+    expectEqual(mac.text(), note.text())!
+    expectEqual(h.textAt("n1", base_rev) ?: "", base_text)!
+
+  it "never undo merged lines that had not reached the file (a crash, or typing during a pull)":
+    mut h = hub()
+    mut a = newReplica("alice", "n1", "aaaaaaaaaaaaaaaa")!
+    mut b = newReplica("bob", "n1", "bbbbbbbbbbbbbbbb")!
+    t0 = "one\ntwo\n"
+    _ = now a.ingest(t0, 1000)
+    _ = sync(mut h, mut a, false)
+    _ = sync(mut h, mut b, false)
+    // b's file reads t0. b pulls a's new line, then crashes before writing
+    // the file: the journal holds the merge, the file and file_seen t0.
+    _ = now a.ingest(t0 + "three from a\n", 2000)
+    _ = sync(mut h, mut a, false)
+    _ = sync(mut h, mut b, false)
+    mut back = replay("bob", "n1", "bbbbbbbbbbbbbbbb", now b.takeEvents())!
+    expectEqual(back.text(), t0 + "three from a\n")!
+    // The restarted sync reads the file (still t0) against file_seen t0:
+    // no edit, so a's line stays.
+    none = (now back.ingestOver(t0, t0, 3000))!
+    expect(none.message == null, "no edit")!
+    // Someone types in the file meanwhile, over t0: the typing lands on
+    // top of a's line.
+    _ = (now back.ingestOver(t0, "zero\n" + t0, 3100))!
+    _ = sync(mut h, mut back, false)
+    expectEqual(h.text("n1"), "zero\none\ntwo\nthree from a\n")!
+
+  it "make a large change as several edits, and refuse one line too large whole":
+    mut h = hub()
+    mut a = newReplica("alice", "n1", "aaaaaaaaaaaaaaaa")!
+    mut lines: List<str> = []
+    let i = 0
+    while i < 3000:
+      now lines.push("line " + i.text() + " " + "x".repeat(100))
+      now i = i + 1
+    big = joinLines(lines) + "\n"
+    expect(big.length() > 262_144, "past one op body")!
+    took = (now a.ingest(big, 1000))!
+    _ = took
+    _ = sync(mut h, mut a, false)
+    expectEqual(h.text("n1"), big)!
+    huge = big + "y".repeat(300_000) + "\n"
+    refused = now a.ingest(huge, 2000)
+    expect(refused is TooLarge, "one line past edit_bytes is refused")!
+    expectEqual(a.text(), big)!
+
+  it "apply an op by block id as several edits, journalled so replay rebuilds it, and refuse one too large whole":
+    mut h = hub()
+    mut a = newReplica("notion", "n1", "bbbbbbbbbbbbbbbb")!
+    // 3,000 new lines of about 110 bytes: past one edit's 200,000 bytes.
+    let mut m = a.mint
+    mut op: ot.Op = []
+    let i = 0
+    while i < 3000:
+      now op.push(
+        ot.insertBlock(
+          [i.add(1, saturate)]
+          ot.paragraph(now m.take(), "line " + i.text() + " " + "x".repeat(100))
+        )
+      )
+      now i = i + 1
+    _ = (now a.applyOp(op, m, 1000))!
+    events = now a.takeEvents()
+    edits = events.filter(e => e.kind == "edit").length()
+    expect(edits >= 2, "cut into several edits")!
+    _ = sync(mut h, mut a, false)
+    expectEqual(h.text("n1"), a.text())!
+    expectEqual(notedbLines(a.text()), 3001)!
+    back = replay("notion", "n1", "bbbbbbbbbbbbbbbb", events)
+    expect(back is Replica, "the journal replays")!
+    if back is Replica:
+      // Before the server's answers: the replay holds the same local text.
+      expectEqual(back.text(), a.text())!
+    before = a.text()
+    let mut m2 = a.mint
+    huge = [ot.insertBlock([0], ot.paragraph(now m2.take(), "y".repeat(300_000)))]
+    refused = now a.applyOp(huge, m2, 2000)
+    expect(refused is TooLarge, "one block past edit_bytes is refused")!
+    expectEqual(a.text(), before)!
+
+  it "report lines an applied entry removed even when a later entry fails":
+    mut h = hub()
+    mut a = newReplica("alice", "n1", "aaaaaaaaaaaaaaaa")!
+    mut b = newReplica("bob", "n1", "bbbbbbbbbbbbbbbb")!
+    _ = now a.ingest("keep\ndoomed\n", 1000)
+    _ = sync(mut h, mut a, false)
+    _ = sync(mut h, mut b, false)
+    _ = now a.ingest("keep\n", 2000)
+    _ = sync(mut h, mut a, false)
+    now b.disconnect()
+    _ = now b.ingest("keep\ndoomed, edited by bob\n", 2100)
+    since = b.revision()
+    good = answerJson(h, "n1", since, null)
+    // The same answer with an unreadable entry after the good one.
+    broken = good.replace("],\"more\"", ",{}],\"more\"")
+    got = now b.absorb(broken)
+    expect(got.error != "", "the answer failed part way")!
+    expectEqual(got.lost, ["doomed, edited by bob"])!
+
+  it "judge loss by block alone when a refusal in the answer dropped nothing":
+    mut h = hub()
+    mut a = newReplica("alice", "n1", "aaaaaaaaaaaaaaaa")!
+    mut b = newReplica("bob", "n1", "bbbbbbbbbbbbbbbb")!
+    _ = now a.ingest("- item\n", 1000)
+    _ = sync(mut h, mut a, false)
+    _ = sync(mut h, mut b, false)
+    _ = now a.ingest("- item one\n", 2000)
+    _ = sync(mut h, mut a, false)
+    now b.disconnect()
+    _ = now b.ingest("- first item\n", 2100)
+    since = b.revision()
+    answer = answerJson(h, "n1", since, null)
+    // The head after the answer's entries, from a copy of b.
+    mut probe = b
+    _ = now probe.absorb(answer)
+    // A refusal of ids no batch here holds: lsc/ot keeps it, drops nothing.
+    reply = ot.replyJson(
+      "n1"
+      ot.Refused(
+        ids: ["nobody-1"]
+        kind: "host-rule"
+        revision: probe.revision()
+        head: ot.SignedHead(head: probe.client.known_head, server_key: tailnetServerKey(), sig: "")
+      )
+    )
+    both = answer.replace("\"reply\":null", "\"reply\":" + reply)
+    got = now b.absorb(both)
+    expectEqual(got.error, "")!
+    expectEqual(b.client.refusals.length(), 1)!
+    expect(not got.refused, "nothing was dropped")!
+    expectEqual(got.lost.length(), 0)!
+    expectEqual(b.text(), "- first item one\n")!
+
+describe "the sidecar":
+  it "keeps the journal across a reopen, with synchronous=FULL" [fs, random]:
+    made <= fs.makeTempDir("notedb-")
+    dir = made!
+    md = dir + "/chat.md"
+    path = sidecarPath(md)
+    expectEqual(path, dir + "/.chat.md.note")!
+    opened <= openSidecar(path)
+    mut s = opened!
+    expectEqual((now s.synchronous())!, 2)!
+    writeMeta(mut s, [("doc", "n1"), ("author", "alice")])!
+    mut a = newReplica("alice", "n1", "aaaaaaaaaaaaaaaa")!
+    _ = now a.ingest("one\ntwo\n", 1000)
+    (now s.append(now a.takeEvents()))!
+    now s.close()
+    again <= openSidecar(path)
+    mut t = again!
+    expectEqual((now t.meta("doc"))!, "n1")!
+    events = (now t.events())!
+    expectEqual(events.length(), 1)!
+    back = replay("alice", "n1", "aaaaaaaaaaaaaaaa", events)!
+    expectEqual(back.text(), "one\ntwo\n")!
+    now t.close()
+    await fs.removeTree(dir)!

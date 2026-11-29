@@ -1,0 +1,370 @@
+// engine_fault_test: the engine over tests/deps/fault, for how
+// sqlite3VdbeHalt (vdbeaux.c 3327) and OP_AutoCommit end a transaction
+// after an error. An I/O error in a statement or in its commit rolls the
+// whole transaction back, under OR FAIL too. A COMMIT that meets
+// SQLITE_BUSY keeps the transaction, to COMMIT again; a write in
+// autocommit mode whose commit meets it rolls back. After each fault, once
+// the faults stop, the same connection and a fresh one over the files read
+// the same rows, whole by integrity_check: those from after if every
+// statement succeeded, else those from before. A commit can fail after
+// the journal was finished, at its last sync, and then the rows are those
+// from after, with the I/O error, as SQLite gives (pager_end_transaction's
+// error, then sqlite3VdbeHalt's rollback with nothing to undo).
+import sqlite/api
+import sqlite/btree
+import sqlite/os
+import sqlite/pager
+import check
+import fault
+
+pub fn run[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  d = fault.newDisk()
+  img <= startImage(d)
+  if img is str:
+    _ <= log.out(f'FAIL engine fault: ${img}')
+    return check.tally(counts, false)
+  more = "INSERT INTO t(v) VALUES('one more')"
+  now counts <= errorLoop(
+    counts
+    d
+    img
+    "autocommit, OR FAIL",
+    [],
+    ["UPDATE OR FAIL t SET v = v || 'x'"]
+  )
+  now counts <= errorLoop(
+    counts
+    d
+    img
+    "a transaction, OR FAIL",
+    ["BEGIN", more],
+    ["UPDATE OR FAIL t SET v = v || 'x'", "COMMIT"]
+  )
+  now counts <= errorLoop(
+    counts
+    d
+    img
+    "a transaction",
+    ["BEGIN", more],
+    ["UPDATE t SET v = v || 'x'", "COMMIT"]
+  )
+  await busyCases(counts, d, img)
+
+struct Image:
+  db: os.MemFile
+  journal: os.MemFile
+
+// A small cache, so the statements read pages again from the file.
+fn options() -> pager.Options:
+  pager.Options(
+    memory: false
+    no_sync: false
+    full_sync: true
+    seed: 7
+    cache_pages: 8
+    omit_journal: false
+    read_only: false
+  )
+
+fn openOn(db: os.File, journal: os.File) -> api.Database | api.SqlError:
+  opened = btree.openPaged(pager.open(db, journal, options(), 512))
+  if opened is btree.Rc: return api.errorOf(opened.code, api.errorText(opened.code))
+  api.openOn(opened)
+
+fn open(d: fault.Disk) -> api.Database | api.SqlError:
+  openOn(fault.database(d) as os.File, fault.journal(d) as os.File)
+
+fn errText(e: api.SqlError) -> str:
+  f'${api.errorCode(e)}: ${api.errorMessage(e)}'
+
+fn execText(r: null | api.SqlError) -> str:
+  if r is api.SqlError: return errText(r)
+  "ok"
+
+// Each row's columns as text, joined by commas, rows by spaces.
+fn rowsText(r: api.Rows | api.SqlError) -> str:
+  if r is api.SqlError: return errText(r)
+  let out = ""
+  for row in r.rows:
+    let s = ""
+    let i = 0
+    while i < row.length():
+      t = row.text(i) ?: "NULL"
+      now s = if i == 0: t else: s + "," + t
+      now i = i.add(1, saturate)
+    now out = if out == "": s else: out + " " + s
+  out
+
+// The rows' count and largest rowid, the first and last row's text, then
+// integrity_check.
+fn summary(mut db: api.Database) -> str:
+  q = now db.query(
+    "SELECT count(*), max(a) FROM t UNION ALL SELECT a, v FROM t WHERE a IN (1, 61)",
+    []
+  )
+  ic = now db.query("PRAGMA integrity_check", [])
+  rowsText(q) + "; " + rowsText(ic)
+
+fn summaryOf(img: Image) -> str:
+  opened = openOn(img.db as os.File, img.journal as os.File)
+  if opened is api.SqlError: return "open " + errText(opened)
+  mut db = opened
+  s = summary(mut db)
+  now db.close()
+  s
+
+// SQLITE_IOERR and its extended codes, which the fault files give.
+fn ioError(e: api.SqlError) -> bool:
+  api.errorCode(e).bitAnd(255) == 10
+
+// 60 rows of about 90 bytes, over some 15 pages of 512 bytes.
+fn rowText(i: int) -> str:
+  "row " + i.text() + " of the table, with text enough to fill a page of 512 bytes in five rows"
+
+fn startImage(d: fault.Disk) -> Image | str:
+  await d.reset(os.memFile(), os.memFile())
+  opened = open(d)
+  if opened is api.SqlError: return "open " + errText(opened)
+  mut db = opened
+  let sql = "CREATE TABLE t(a INTEGER PRIMARY KEY, v TEXT); BEGIN;"
+  let i = 0
+  while i < 60:
+    now sql = sql + " INSERT INTO t(v) VALUES('" + rowText(i) + "');"
+    now i = i.add(1, saturate)
+  e = now db.exec(sql + " COMMIT")
+  now db.close()
+  if e is api.SqlError: return "make " + errText(e)
+  db_img <= d.image(0)
+  jr_img <= d.image(1)
+  Image(db: db_img, journal: jr_img)
+
+// Runs `sql` in turn, stopping at the first error: its text, or "",
+// whether it is an I/O error, and the statement's index.
+fn runAll(mut db: api.Database, sql: List<str>) -> (str, bool, int):
+  let i = 0
+  for s in sql:
+    r = now db.exec(s)
+    if r is api.SqlError: return (errText(r), ioError(r), i)
+    now i = i.add(1, saturate)
+  return ("", false, i)
+
+struct Run:
+  // What was wrong, or "".
+  fail: str
+  // The operations after `before` ran.
+  ops: int
+  // The error that stopped the statements, or "", and the rows after.
+  err: str
+  got: str
+
+// One run: `before`, then `faulted` with operation n after `before`
+// failing (0: none), once or from then on, and the checks on what follows.
+fn once(
+  d: fault.Disk
+  img: Image
+  before: List<str>
+  faulted: List<str>
+  n: int
+  persistent: bool
+  old: str
+  new: str
+) -> Run:
+  await d.reset(img.db, img.journal)
+  opened = open(d)
+  if opened is api.SqlError: return Run(fail: "open " + errText(opened), ops: 0, err: "", got: "")
+  mut db = opened
+  (b, b_io, b_at) = runAll(mut db, before)
+  if b != "": return Run(fail: "before: " + b, ops: 0, err: "", got: "")
+  start <= d.count()
+  if n > 0: await d.failAt(start.add(n, saturate), persistent)
+  (e, io, at) = runAll(mut db, faulted)
+  end <= d.count()
+  await d.failAt(-1, false)
+  let fail = ""
+  if e != "" and not io: now fail = "not an I/O error: " + e
+  if e != "" and db.inTransaction(): now fail = fail + " still in a transaction after " + e
+  got = summary(mut db)
+  now db.close()
+  db_img <= d.image(0)
+  jr_img <= d.image(1)
+  fresh = summaryOf(Image(db: db_img, journal: jr_img))
+  // The last statement commits; an error in it may come after the commit.
+  committing = at == faulted.length().sub(1, saturate)
+  right = if e == "": got == new else: got == old or (committing and got == new)
+  if not right: now fail = fail + f' after "${e}": ${got}'
+  if fresh != got: now fail = fail + " fresh: " + fresh
+  Run(fail: fail, ops: end.sub(start, saturate), err: e, got: got)
+
+fn errorLoop[log](
+  start: check.Counts
+  d: fault.Disk
+  img: Image
+  kind: str
+  before: List<str>
+  faulted: List<str>
+) -> check.Counts:
+  let counts = start
+  old = summaryOf(img)
+  clean <= once(d, img, before, faulted, 0, false, old, "")
+  // The rows after, from the run without a fault.
+  new = clean.got
+  total = clean.ops
+  let bad = 0
+  let runs = 0
+  let n = 1
+  while n <= total and n < 2000:
+    for persistent in [false, true]:
+      one <= once(d, img, before, faulted, n, persistent, old, new)
+      now runs = runs.add(1, saturate)
+      if one.fail != "":
+        now bad = bad.add(1, saturate)
+        if bad <= 5:
+          _ <= log.out(
+            f'FAIL engine fault: ${kind}: I/O error at operation ${n} of ${total} (persistent ${persistent}):${one.fail}'
+          )
+    now n = n.add(1, saturate)
+  _ <= log.out(
+    f'engine fault: ${kind}: ${total} operations, ${runs} runs; before ${old}; after ${new}'
+  )
+  now counts = check.tally(
+    counts
+    check.same(
+      "engine fault",
+      kind + ": without a fault",
+      clean.err + " " + (new != old).text()
+      " true"
+    ).await
+  )
+  check.tally(
+    counts
+    check.same(
+      "engine fault",
+      kind + ": an I/O error at every operation, once and persistent",
+      bad.text() + " bad of " + runs.text(),
+      "0 bad of " + total.mul(2, saturate).text()
+    ).await
+  )
+
+// SQLITE_BUSY: another connection holds the file, as the Disk refuses
+// the lock levels from EXCLUSIVE (4), or from SHARED (1), up.
+fn busyCases[log](start: check.Counts, d: fault.Disk, img: Image) -> check.Counts:
+  let counts = start
+  old = summaryOf(img)
+  // A COMMIT that can't take EXCLUSIVE: the transaction stays, and a
+  // second COMMIT, once the lock is free, writes it.
+  await d.reset(img.db, img.journal)
+  o1 = open(d)
+  if o1 is api.SqlError:
+    return check.tally(
+      counts
+      check.same("engine fault", "busy: open", errText(o1), "a database").await
+    )
+  mut db = o1
+  b = now db.exec("BEGIN; INSERT INTO t(v) VALUES('one more')")
+  await d.refuseFrom(4)
+  c1 = now db.exec("COMMIT")
+  in1 = db.inTransaction()
+  await d.refuseFrom(5)
+  c2 = now db.exec("COMMIT")
+  s1 = summary(mut db)
+  now db.close()
+  now counts = check.tally(
+    counts
+    check.same(
+      "engine fault"
+      "busy: COMMIT, then COMMIT again",
+      (
+        execText(b)
+        + "; "
+        + execText(c1)
+        + " "
+        + in1.text()
+        + "; "
+        + execText(c2)
+        + " "
+        + db.inTransaction().text()
+        + "; "
+        + s1
+      ),
+      "ok; 5: database is locked true; ok false; 61,61 1," + rowText(0) + " 61,one more; ok"
+    ).await
+  )
+  // An INSERT in autocommit mode whose commit can't take EXCLUSIVE rolls
+  // back.
+  await d.reset(img.db, img.journal)
+  o2 = open(d)
+  if o2 is api.SqlError:
+    return check.tally(
+      counts
+      check.same("engine fault", "busy: open", errText(o2), "a database").await
+    )
+  mut db2 = o2
+  await d.refuseFrom(4)
+  i2 = now db2.exec("INSERT INTO t(v) VALUES('one more')")
+  in2 = db2.inTransaction()
+  await d.refuseFrom(5)
+  s2 = summary(mut db2)
+  now db2.close()
+  db_img <= d.image(0)
+  jr_img <= d.image(1)
+  fresh = summaryOf(Image(db: db_img, journal: jr_img))
+  now counts = check.tally(
+    counts
+    check.same(
+      "engine fault"
+      "busy: an INSERT in autocommit mode",
+      execText(i2) + " " + in2.text() + "; " + (s2 == old).text() + " " + (fresh == old).text()
+      "5: database is locked false; true true"
+    ).await
+  )
+  // An INSERT OR FAIL whose second row fails a constraint keeps its first
+  // row for the commit. When the commit can't take EXCLUSIVE, the code is
+  // SQLITE_BUSY but the message stays the constraint's (sqlite3VdbeHalt
+  // keeps p->zErrMsg), and the row goes: as the 3.54.0 shell gives with a
+  // second connection that holds SHARED.
+  await d.reset(img.db, img.journal)
+  o5 = open(d)
+  if o5 is api.SqlError:
+    return check.tally(
+      counts
+      check.same("engine fault", "busy: open", errText(o5), "a database").await
+    )
+  mut db5 = o5
+  await d.refuseFrom(4)
+  i5 = now db5.exec("INSERT OR FAIL INTO t(a, v) VALUES(100, 'x'), (1, 'y')")
+  await d.refuseFrom(5)
+  s5 = summary(mut db5)
+  now db5.close()
+  now counts = check.tally(
+    counts
+    check.same(
+      "engine fault"
+      "busy: an INSERT OR FAIL that fails a constraint",
+      execText(i5) + "; " + (s5 == old).text()
+      "5: UNIQUE constraint failed: t.a; true"
+    ).await
+  )
+  // A file whose SHARED lock is refused can't be opened (the schema is
+  // read at open); once it is free, it opens.
+  await d.reset(img.db, img.journal)
+  await d.refuseFrom(1)
+  o3 = open(d)
+  await d.refuseFrom(5)
+  o4 = open(d)
+  let t4 = "a database"
+  if o4 is api.SqlError:
+    now t4 = errText(o4)
+  else:
+    mut db4 = o4
+    now t4 = summary(mut db4)
+    now db4.close()
+  check.tally(
+    counts
+    check.same(
+      "engine fault"
+      "busy: open",
+      (if o3 is api.SqlError: errText(o3) else: "a database") + "; " + (t4 == old).text()
+      "5: database is locked; true"
+    ).await
+  )

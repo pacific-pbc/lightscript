@@ -1,0 +1,1109 @@
+// Structural `==` on lsc2's typed path (docs/m26-recursive-types.md,
+// implementation note 5). `eq.T(a, b, work)` compares two values of
+// type `T` in memory, and is 1 when they are equal. A scalar or a
+// string compares inline, and a struct with its own `equals` calls
+// it. A list or a map compares its lengths, then pushes one frame on
+// the work stack of runtime/maps.lsc (`lsc_eq_push`).
+// `lsc_eq_finish` runs the frames, each through `eq.step.T`, so the
+// native depth is bounded by the type, not by the value.
+//
+// The fast paths give the same result on every value. The first two are
+// the Rust lsc's (its value-copy design), and the third is
+// lsc2's own, as the Rust lsc always zeroes the work record:
+// 1. a list of scalars, strings or `Bytes` compares in one loop in `eq.T`,
+//    with no frame (`eqFlatList`);
+// 2. two lists or maps with one buffer are equal without a walk, for a
+//    type on which `==` is reflexive (`reflexive`);
+// 3. where no value of the type can open a frame (`opensFrames`), `==` is
+//    `eq.T`'s call alone: no work record, which `FrameAddr` would zero, and
+//    no `lsc_eq_finish`, which would find no frame to run.
+
+import codegen
+
+// A function that lsc2 makes as it lowers: `eq.T` (`kind` "eq"),
+// `eq.step.T` ("step"), a map key's `hash.T` ("hash") or `keq.T`
+// ("keq"), a list buffer's `drops.T` ("drops", lower_frees.lsc), a
+// struct's or tuple's `release.T` ("release", lower_frees.lsc) or
+// `retain.T` ("retain", lower_lists.lsc), or a
+// map buffer's `mapdrops.T` ("mapdrops") or `mapclones.T` ("mapclones",
+// lower_maps.lsc), for type `ty`; or entry `entry` of the table of
+// type `ty`'s values as interface `of` (lower_interfaces.lsc), or that
+// table itself ("interface.table", whose `entry` is -1). `of` and
+// `entry` are -1 for the others. A task's run and drop functions
+// ("task.run", "task.drop") have its call node as `ty`, or -1 for the
+// drop of a packet that holds no buffer; a list wait ("task.waits") the
+// type of its tasks' result; `.then`'s functions ("then.run",
+// "then.drop") the `then` node; a `parallelMap`'s range ("parallel.run")
+// and a `parallelMap(f, limit: n)`'s worker ("parallel.pull") its node;
+// a channel's element drop ("channel.drops") the element type
+// (lower_tasks.lsc); and the exit flush of a program's Writers
+// ("stream.exit", lower_streams.lsc) and the copy of a generator's
+// narrowings ("cap.copy", lower_generators.lsc) -1; and a secret's drops
+// function ("crypto.secret", lower_crypto.lsc) `Bytes`.
+struct Made:
+  kind: str
+  ty: int
+  of: int
+  entry: int
+
+// The work record's bytes: a 64-byte
+// head, then 8 frames of 40 bytes.
+fn workBytes() -> int:
+  384
+
+// The maps unit's exports that a structural `==` calls.
+fn equalityExports() -> List<str>:
+  [
+    "lsc_eq_push"
+    "lsc_eq_top"
+    "lsc_eq_pop"
+    "lsc_eq_finish"
+    "lsc_map_length"
+    "lsc_map_used"
+    "lsc_map_next_live"
+    "lsc_map_key_at"
+    "lsc_map_value_at"
+    "lsc_map_get"
+  ]
+
+// Whether `op` on values of `ty` compares them part by part: `==` or `!=`
+// of a struct, a tuple, a union, a list, a map, a set, `Bytes` or an
+// error family. A String's is stringCompare's.
+fn structural(facts: TypeFacts, op: str, ty: int) -> bool:
+  if op != "==" and op != "!=": return false
+  k = kindOf(facts, ty)
+  if k == "interface": return facts.env.familyOf(ty) != null
+  k == "adt" or k == "tuple" or k == "union" or k == "List" or isMapKind(k) or k == "Bytes"
+
+// Whether `program` has a structural `==`: a binary `==` or `!=`, a
+// pipe's `| == value` case, or an `equals` method, on such a type, or a
+// `contains` or an `indexOf` of a list of such elements, each through `.`
+// or `?.`.
+fn hasStructuralEquality(program: Program, facts: TypeFacts) -> bool:
+  for node in program.nodes:
+    if node.kind == "binary":
+      if structural(facts, node.text, facts.types.get(node.kids.get(0) ?: -1) ?: tyNever()):
+        return true
+      // `id == after`, whose right operand is the union.
+      if structural(facts, node.text, facts.types.get(node.kids.get(1) ?: -1) ?: tyNever()):
+        return true
+    called = node.kind == "method" or node.kind == "optional-method-call"
+    if called and node.kids.length() == 2:
+      receiver = methodReceiverType(facts, node) ?: tyNever()
+      if node.text == "equals" and structural(facts, "==", receiver): return true
+      list = kindOf(facts, receiver) == "List"
+      if (
+        (node.text == "contains" or node.text == "indexOf")
+        and list
+        and structural(facts, "==", listElementOf(facts, receiver))
+      ):
+        return true
+    if node.kind == "pipe-if" and node.value == 1:
+      subject = facts.types.get(node.kids.get(0) ?: -1) ?: tyNever()
+      for case_id in node.kids:
+        c = program.nodes.get(case_id) ?: continue
+        op = (program.names.get(case_id) ?: []).get(0) ?: "=="
+        if c.text == "compare" and structural(facts, op, subject): return true
+        value = facts.types.get(c.kids.get(0) ?: -1) ?: tyNever()
+        if c.text == "compare" and structural(facts, op, value): return true
+  false
+
+// The index of the first function lsc2 makes, after heap.lsc's helpers,
+// which `madeEntry` numbers from and lower.lsc's `madeNames` names from.
+fn madeBase(l: Lowering) -> int:
+  l.helpers.add(helperCount(l.budgets), saturate)
+
+// The index of the function `kind` of `ty` that lsc2 makes, made on first
+// use. The made functions follow heap.lsc's helpers, in the order of first
+// use; `lower` lowers each once the program's own are done.
+fn madeFunction(mut l: Lowering, kind: str, ty: int) -> int:
+  madeEntry(mut l, kind, ty, -1, -1)
+
+// The key of a made function in `Lowering.made_at`: one key for each
+// kind, type, interface and entry, as a search of `made` compared them.
+fn madeFunctionKey(kind: str, ty: int, of: int, entry: int) -> str:
+  f'${kind} ${ty} ${of} ${entry}'
+
+// `madeFunction`, for entry `entry` of the table of type `ty` as interface
+// `of`.
+fn madeEntry(mut l: Lowering, kind: str, ty: int, of: int, entry: int) -> int:
+  base = madeBase(l)
+  key = madeFunctionKey(kind, ty, of, entry)
+  if found := l.made_at.get(key): return base.add(found, saturate)
+  i = l.made.length()
+  mut all = l.made
+  now l.made = []
+  now all.push(Made(kind: kind, ty: ty, of: of, entry: entry))
+  now l.made = all
+  mut at = l.made_at
+  now l.made_at = Map<str, int>()
+  now at[key] = i
+  now l.made_at = at
+  // A closure or a task that a body which holds each capability whole
+  // makes holds them whole too (lower_io.lsc, `wholeCapabilities`).
+  held = wholeCapabilities(l)
+  if held is List<codegen.Operand>:
+    mut whole = l.whole
+    now l.whole = Map<int, List<codegen.Operand>>()
+    now whole[base.add(i, saturate)] = held
+    now l.whole = whole
+  base.add(i, saturate)
+
+// The address of the function's `==` work record, in a new temporary,
+// zeroed. One record serves each `==` of the function, as each finishes
+// before the next starts. FrameAddr zeroes all of its 48 words, where
+// the Rust lsc zeroes only the 64-byte head, as
+// runtime/maps.lsc reads no more before it writes: 320
+// bytes of stores more per `==`, and the same result.
+fn workRecord(mut l: Lowering) -> int:
+  words = workBytes() / 8
+  if l.work < 0:
+    now l.work = l.area
+    now l.area = l.area.add(words, saturate)
+  v = now l.value()
+  now l.add(codegen.FrameAddr(dst: v, at: l.work, words: words))
+  v
+
+// The address of value `value` of type `ty`: itself for an aggregate, or
+// a frame word that holds it.
+fn addressOf(mut l: Lowering, facts: TypeFacts, value: codegen.Operand, ty: int) -> codegen.Operand:
+  if isAggregate(facts, ty): return value
+  v = now l.value()
+  area(mut l, v, 8)
+  now l.add(codegen.Store(addr: v, offset: 0, value: value, width: 8))
+  v
+
+// `a op b`, `op` `==` or `!=`, for the values `a` and `b` of type `ty`:
+// `eq.T`'s inline walk, then the work stack's frames; or, where no value
+// of `ty` can open a frame, `eq.T`'s call alone, with 0 for its work
+// record (`opensFrames`).
+fn structuralEqual(
+  mut l: Lowering
+  facts: TypeFacts
+  op: str
+  a: codegen.Operand
+  b: codegen.Operand
+  ty: int
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  a_at = addressOf(mut l, facts, a, ty)
+  b_at = addressOf(mut l, facts, b, ty)
+  if walkedInline(facts, ty):
+    return settle(mut l, mark, inlineEqual(mut l, facts, op, a_at, b_at, ty)!)
+  callee = madeFunction(mut l, "eq", ty)
+  first = now l.value()
+  if not opensFrames(facts, ty, []):
+    now l.add(codegen.Call(dst: first, callee: callee, args: [a_at, b_at, lit(0)]))
+    return settle(mut l, mark, compared(mut l, if op == "==": "!=" else: "==", first, lit(0)))
+  work = workRecord(mut l)
+  now l.add(codegen.Call(dst: first, callee: callee, args: [a_at, b_at, work]))
+  result = mapCall(mut l, "lsc_eq_finish", [work, first])!
+  settle(mut l, mark, compared(mut l, if op == "==": "!=" else: "==", result, lit(0)))
+
+// `lowerBranch`'s branch on head `id`, `node`, where it is `a == b` or
+// `a != b` of values walked inline (`walkedInline`): the walk's own
+// branches go to `label`, or past it, with no 1 or 0 made and tested
+// after. True where it lowered the branch; false, with nothing added, for
+// any other head, and for one that `lowerNodeAs` would add to
+// (`plainLogic`'s conditions). In `if xs[k] == ys[k]`, the `bool` took
+// two stores, two loads and three branches a pass
+// (bench/efficiency/small_eq.lsc, Nov 13). A plain `if a == b:` of two
+// strs takes `textsEqualOr` here too, where `LSC_BRANCH_EQUAL` is on
+// (`Budgets.branch_equal`): its lengths' compare and each word's compare
+// meet their own branch, where `stringCompare` made a 1 or 0 that the
+// branch then tested.
+fn branchesOnEqual(
+  mut l: Lowering
+  f: Frame
+  id: int
+  node: Node
+  label: int
+  when: bool
+) -> bool | codegen.CodegenError:
+  facts = f.facts ?: return false
+  if node.kind != "binary" or node.kids.length() != 2: return false
+  op = node.text
+  if op != "==" and op != "!=": return false
+  if l.checked.constants.has(id) or l.given.has(id): return false
+  if l.counted.has(id) or l.temps.has(id): return false
+  // A loop-invariant test reads its cache (lower_invariants.lsc).
+  if l.invariants.has(id):
+    return false
+  left_id = node.kids.get(0) ?: -1
+  right_id = node.kids.get(1) ?: -1
+  // A test against `null` or `end` is a test of the tag, not a walk, as
+  // lower_typed.lsc's `lowerNullTest` makes it before any `==` of a type.
+  for side in [left_id, right_id]:
+    sk = (l.nodes.get(side) ?: noNode()).kind
+    if sk == "null" or sk == "end": return false
+  left_ty = typeOfNode(facts, l.nodes, left_id) ?: return false
+  right_ty = typeOfNode(facts, l.nodes, right_id) ?: return false
+  wider = comparedOf(facts, left_ty, right_ty)
+  texts = (
+    l.budgets.branch_equal
+    and kindOf(facts, wider) == "String"
+    and kindOf(facts, left_ty) == "String"
+    and kindOf(facts, right_ty) == "String"
+  )
+  if not texts and (not structural(facts, op, wider) or not walkedInline(facts, wider)):
+    return false
+  // An error member that `coerce` boxes as its family takes
+  // `structuralBinary`'s way, which releases the box after the walk; this
+  // walk's branches leave from inside it (lower_families.lsc,
+  // `releaseUsedBox`).
+  if coercionBoxes(facts, left_ty, wider) or coercionBoxes(facts, right_ty, wider):
+    return false
+  // A new value anywhere in an operand, such as a call's result, a
+  // literal struct or a String's `+`, is pinned for the compare and
+  // released right after it by the `==` node's own lowering
+  // (`lowerNodeWith`, `releasePins`), on the path that made it, which this
+  // form would skip: such a head keeps that lowering. Operands that only
+  // read (`onlyReads`) and hold nothing new make no value to pin.
+  // Two strs may also read a list's `length()` and `get(i)` and take a
+  // `?:` (`onlyReads`' parts), and their literals, a data item in a frame
+  // area that holds no reference, need no release (`stringLiteral`), so
+  // `(xs.get(0) ?: "") == (ys.get(0) ?: "")` branches here too; a part
+  // that is new all the same, such as a call's String, keeps the `==`
+  // node's own lowering (`holdsFresh`). small_eq's eq_by_hand made its
+  // answer with `sete` before (Nov 28 2026).
+  if not onlyReads(l, left_id, 0, texts) or not onlyReads(l, right_id, 0, texts):
+    return false
+  if holdsFresh(l, left_id, 0, texts) or holdsFresh(l, right_id, 0, texts): return false
+  mark = l.values
+  operands = lowerOperands(mut l, f, [left_id, right_id])!
+  left = coerce(mut l, facts, operands.get(0) ?: nothing(), left_ty, wider)!
+  right = coerce(mut l, facts, operands.get(1) ?: nothing(), right_ty, wider)!
+  // A str's operand is the address of its 16 bytes, as `stringCompare`
+  // reads it, and `eqValue` takes a str at that address
+  // (`textsEqualOr`).
+  a_at = if texts: left else: addressOf(mut l, facts, left, wider)
+  b_at = if texts: right else: addressOf(mut l, facts, right, wider)
+  // The walk falls through when the two are equal, and goes to its fail
+  // label when not.
+  if (op == "==") != when:
+    eqValue(mut l, facts, wider, a_at, b_at, lit(0), label, true)!
+  else:
+    unequal = now l.fresh()
+    eqValue(mut l, facts, wider, a_at, b_at, lit(0), unequal, true)!
+    now l.add(codegen.Jump(label: label))
+    now l.add(codegen.Place(label: unequal))
+  now l.release(mark)
+  true
+
+// `a op b` for the values of type `ty` at `a` and `b`, `op` `==` or `!=`,
+// walked here as `eq.T` would walk them (`walkedInline`): 1 or 0, in a new
+// temporary.
+fn inlineEqual(
+  mut l: Lowering
+  facts: TypeFacts
+  op: str
+  a: codegen.Operand
+  b: codegen.Operand
+  ty: int
+) -> codegen.Operand | codegen.CodegenError:
+  v = now l.value()
+  fail = now l.fresh()
+  done = now l.fresh()
+  mark = l.values
+  eqValue(mut l, facts, ty, a, b, lit(0), fail, true)!
+  now l.release(mark)
+  now l.add(codegen.Copy(dst: v, src: lit(if op == "==": 1 else: 0)))
+  now l.add(codegen.Jump(label: done))
+  now l.add(codegen.Place(label: fail))
+  now l.add(codegen.Copy(dst: v, src: lit(if op == "==": 0 else: 1)))
+  now l.add(codegen.Place(label: done))
+  v
+
+// The most a walk inline (`walkedInline`) may cost, in `walkCost`'s units:
+// about one compare each.
+fn inlineWalkLimit() -> int:
+  8
+
+// Whether `==` on `ty`, a struct, a tuple, a union or a list of scalars
+// or strings, is walked where it is asked, at a `==` or inside the `eq.T`
+// of a type that holds it, rather than by a call of its own `eq.T`: it
+// opens no frame (`opensFrames`), so the walk needs no work record, and
+// it costs at most `inlineWalkLimit()` (`walkCost`). A call costs more
+// than such a walk: the arguments, the frame and the registers it saves,
+// and the result's compare. A type that may open a frame, a
+// recursive one among them, keeps its call.
+fn walkedInline(facts: TypeFacts, ty: int) -> bool:
+  k = kindOf(facts, ty)
+  if k != "adt" and k != "tuple" and k != "union" and k != "List": return false
+  if opensFrames(facts, ty, []): return false
+  walkCost(facts, ty, inlineWalkLimit()) <= inlineWalkLimit()
+
+// What walking `==` on `ty` inline costs, about one unit a compare: a
+// scalar or a struct's own `equals` 1, a string 2 (its bytes' loop), a
+// flat list 3 (its lengths, its buffers and its loop), and a struct, a
+// tuple or a union the sum of its parts, a union 1 more for its tags.
+// Anything else is past `budget`, and so is a sum that passes it, which
+// also ends the count of a type that holds itself.
+fn walkCost(facts: TypeFacts, ty: int, budget: int) -> int:
+  past = budget.add(1, saturate)
+  if budget < 0: return past
+  t = facts.env.info(ty)
+  k = t.kind
+  if isInt128Info(t): return 2
+  if k == "null" or k == "unit" or k == "never" or k == "End": return 0
+  if k == "int" or k == "bool" or k == "float": return 1
+  if k == "String" or k == "Bytes": return 2
+  if k == "List" and flatElement(facts, listElementOf(facts, ty)): return 3
+  if k == "adt" and facts.equals.has(ty): return 1
+  if k != "adt" and k != "tuple" and k != "union": return past
+  mut parts: List<int> = []
+  if k == "union":
+    for part in facts.env.parts(ty):
+      now parts.push(part.ty)
+  else:
+    shape = facts.shapes.get(ty) ?: return past
+    for part in shape.types:
+      now parts.push(part)
+  let total = if k == "union": 1 else: 0
+  for part in parts:
+    now total = total.add(walkCost(facts, part, budget.sub(total, saturate)), saturate)
+    if total > budget: return past
+  total
+
+// The type `==` compares `left` and `right` as: the left one's when the
+// right one's fits it, else the right
+// one's.
+fn comparedOf(facts: TypeFacts, left: int, right: int) -> int:
+  if left == right or facts.env.fits(left, right): return left
+  if facts.env.fits(right, left): return right
+  left
+
+// Whether `==` on `ty` is reflexive, so that one buffer on both sides is
+// equal without a walk: no float and no struct's own `equals` anywhere in
+// it. `seen` holds the structs on the current path, so a recursive type
+// ends (js_gen.lsc, `jsReflexive`).
+fn reflexive(facts: TypeFacts, ty: int, seen: List<int>) -> bool:
+  k = kindOf(facts, ty)
+  if k == "int" or k == "bool" or k == "String" or k == "Bytes": return true
+  if k == "null" or k == "unit" or k == "never" or k == "End": return true
+  if k == "tuple" or k == "union":
+    for part in facts.env.parts(ty):
+      if not reflexive(facts, part.ty, seen): return false
+    return true
+  if k == "List": return reflexive(facts, listElementOf(facts, ty), seen)
+  if k == "Map":
+    return (
+      reflexive(facts, mapPart(facts, ty, 0), seen)
+      and reflexive(facts, mapPart(facts, ty, 1), seen)
+    )
+  if k != "adt" or facts.equals.has(ty): return false
+  if seen.contains(ty): return true
+  shape = facts.shapes.get(ty) ?: return false
+  mut inner = seen
+  now inner.push(ty)
+  for part in shape.types:
+    if not reflexive(facts, part, inner): return false
+  true
+
+// Whether a list of `element`s compares in one loop (`eqFlatList`): its
+// elements' `==` is one compare or one string compare, and opens no frame.
+fn flatElement(facts: TypeFacts, element: int) -> bool:
+  k = kindOf(facts, element)
+  k == "int" or k == "bool" or k == "float" or k == "String" or k == "Bytes"
+
+// Whether `eq.T` of `ty` may push a frame on the work stack: a map, a
+// list whose elements are not `flatElement`s, or a part that may. A
+// struct with its own `equals` is a call that takes no work record. A
+// struct already on the path `seen` may, as a recursive type's values
+// have no bound on their depth.
+fn opensFrames(facts: TypeFacts, ty: int, seen: List<int>) -> bool:
+  t = facts.env.info(ty)
+  k = t.kind
+  if isInt128Info(t): return false
+  if k == "int" or k == "bool" or k == "float" or k == "String" or k == "Bytes": return false
+  if k == "null" or k == "unit" or k == "never" or k == "End": return false
+  if k == "List": return not flatElement(facts, listElementOf(facts, ty))
+  if k == "tuple" or k == "union":
+    for part in facts.env.parts(ty):
+      if opensFrames(facts, part.ty, seen): return true
+    return false
+  if k != "adt": return true
+  if facts.equals.has(ty): return false
+  if seen.contains(ty): return true
+  shape = facts.shapes.get(ty) ?: return true
+  mut inner = seen
+  now inner.push(ty)
+  for part in shape.types:
+    if opensFrames(facts, part, inner): return true
+  false
+
+// `a == b` or `a != b` of node `node`, structural: both operands made the
+// type `ty`, the wider of the two, as the checker made one fit the other.
+// A box that `coerce` made of an error member goes after the compare
+// (lower_families.lsc, `releaseUsedBox`).
+fn structuralBinary(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+  ty: int
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  left_id = node.kids.get(0) ?: -1
+  right_id = node.kids.get(1) ?: -1
+  operands = lowerOperands(mut l, f, [left_id, right_id])!
+  left_ty = typeOfNode(facts, l.nodes, left_id) ?: ty
+  right_ty = typeOfNode(facts, l.nodes, right_id) ?: ty
+  wider = comparedOf(facts, left_ty, right_ty)
+  left_value = operands.get(0) ?: nothing()
+  right_value = operands.get(1) ?: nothing()
+  left = coerce(mut l, facts, left_value, left_ty, wider)!
+  right = coerce(mut l, facts, right_value, right_ty, wider)!
+  held = structuralEqual(mut l, facts, node.text, left, right, wider)!
+  releaseUsedBox(mut l, facts, left, left_value, left_ty, wider)
+  releaseUsedBox(mut l, facts, right, right_value, right_ty, wider)
+  settle(mut l, mark, held)
+
+// Whether node `id` or a node under it is a new value (`isFresh`), which
+// a read of it may pin (lower_frees.lsc, `holdTemporary`). `depth`
+// bounds the walk; past it, the answer is yes.
+// Where `literals`, a string literal counts as not new: its area holds a
+// data item, which no release frees (`stringLiteral`).
+fn holdsFresh(l: Lowering, id: int, depth: int, literals: bool) -> bool:
+  if depth > 8: return true
+  node = l.nodes.get(id) ?: return false
+  let fresh = isFresh(l, id)
+  if fresh and literals and node.kind == "string" and not l.counted.has(id): now fresh = false
+  if fresh: return true
+  for kid in node.kids:
+    if holdsFresh(l, kid, depth.add(1, saturate), literals): return true
+  false
+
+// Branches to `fail` unless the strings or `Bytes` at `a` and `b` are
+// equal, as `stringCompare`'s `==` gives them, but from its own tests:
+// the lengths' compare meets its branch, and the bytes' helper's answer
+// is tested once, with no 1 or 0 made for the two together. In a walk,
+// the `bool` took a `sete`, a widening and two tests for each string
+// (bench/efficiency/small_eq.lsc's lists of strings, Nov 13).
+// The data addresses, which add each string's offset, are
+// computed only after the lengths match.
+fn textsEqualOr(mut l: Lowering, a_text: codegen.Operand, b_text: codegen.Operand, fail: int):
+  a = stringLength(mut l, a_text)
+  b = stringLength(mut l, b_text)
+  differ = compared(mut l, "!=", a, b)
+  now l.add(codegen.Branch(cond: differ, label: fail, when: true))
+  // Two empty texts are equal: the helper takes a length of 1 or more
+  // (heap.lsc, `equalOps`).
+  done = now l.fresh()
+  now l.add(codegen.Branch(cond: a, label: done, when: false))
+  a_data = textData(mut l, a_text)
+  b_data = textData(mut l, b_text)
+  if l.budgets.branch_equal:
+    bytesEqualOr(mut l, a_data, b_data, a, fail)
+    now l.add(codegen.Place(label: done))
+    return
+  same = now l.value()
+  now l.add(
+    codegen.Call(
+      dst: same
+      callee: l.helpers.add(equalHelper(), saturate)
+      args: [a_data, b_data, a]
+    )
+  )
+  now l.add(codegen.Branch(cond: same, label: fail, when: false))
+  now l.add(codegen.Place(label: done))
+
+// Branches to `fail` unless the `length` bytes at `a_data` and `b_data`,
+// `length` 1 or more, are the same: the `equal` helper's steps (heap.lsc,
+// `equalOps`, whose comment says which bytes they read and why that is
+// safe) written in place, with each word's compare meeting its own branch
+// to `fail`, so no answer is made that a branch then tests. Before, the
+// inlined helper's answer took a `sete`, a widening, a move and a test for
+// each str == of a walk (small_eq, Nov 27 2026). `LSC_BRANCH_EQUAL=off`
+// calls the helper as before (lower.lsc, `branchEqualWanted`).
+fn bytesEqualOr(
+  mut l: Lowering
+  a_data: codegen.Operand
+  b_data: codegen.Operand
+  length: codegen.Operand
+  fail: int
+):
+  a = now l.value()
+  b = now l.value()
+  end = now l.value()
+  next = now l.value()
+  x = now l.value()
+  y = now l.value()
+  words = now l.fresh()
+  tail = now l.fresh()
+  now l.add(codegen.Copy(dst: a, src: a_data))
+  now l.add(codegen.Copy(dst: b, src: b_data))
+  now l.add(codegen.Arith(dst: end, op: "+", a: a, b: length))
+  // Whole words while 8 bytes are left.
+  now l.add(codegen.Place(label: words))
+  now l.add(codegen.Arith(dst: next, op: "+", a: a, b: codegen.Lit(value: 8)))
+  short = compared(mut l, "<u", end, next)
+  now l.add(codegen.Branch(cond: short, label: tail, when: true))
+  now l.add(codegen.Load(dst: x, addr: a, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Load(dst: y, addr: b, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Copy(dst: a, src: next))
+  now l.add(codegen.Arith(dst: b, op: "+", a: b, b: codegen.Lit(value: 8)))
+  word_differs = compared(mut l, "!=", x, y)
+  now l.add(codegen.Branch(cond: word_differs, label: fail, when: true))
+  now l.add(codegen.Jump(label: words))
+  // The last 8 bytes of each, ending at each one's end: `next` - `end` is
+  // 8 minus the 0 to 7 bytes left, which the xor is shifted past.
+  now l.add(codegen.Place(label: tail))
+  now l.add(codegen.Arith(dst: next, op: "-", a: next, b: end))
+  now l.add(codegen.Arith(dst: b, op: "-", a: b, b: next))
+  now l.add(codegen.Load(dst: x, addr: end, offset: -8, width: 8, signed: false))
+  now l.add(codegen.Load(dst: y, addr: b, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Arith(dst: next, op: "<<", a: next, b: codegen.Lit(value: 3)))
+  now l.add(codegen.Arith(dst: x, op: "^", a: x, b: y))
+  now l.add(codegen.Arith(dst: x, op: ">>>", a: x, b: next))
+  tail_differs = compared(mut l, "!=", x, codegen.Lit(value: 0))
+  now l.add(codegen.Branch(cond: tail_differs, label: fail, when: true))
+
+// Branches to `fail` unless `same`.
+fn sameOr(mut l: Lowering, same: codegen.Operand, fail: int):
+  now l.add(codegen.Branch(cond: same, label: fail, when: false))
+
+// Compares the values of type `ty` at `a` and `b`, branching to `fail`
+// when they differ; `work` is the work record. `own` holds only in `eq.T`
+// itself: a struct or union inside another value calls its own `eq.T`.
+fn eqValue(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  a: codegen.Operand
+  b: codegen.Operand
+  work: codegen.Operand
+  fail: int
+  own: bool
+) -> null | codegen.CodegenError:
+  t = facts.env.info(ty)
+  k = t.kind
+  if k == "null" or k == "unit" or k == "never" or k == "End": return null
+  // A 128-bit integer by its words (lower_int128.lsc).
+  if isInt128Info(t):
+    mark = l.values
+    sameOr(mut l, int128Compare(mut l, facts, "==", a, b, ty), fail)
+    now l.release(mark)
+    return null
+  if k == "int" or k == "bool":
+    mark = l.values
+    x = loadFrom(mut l, facts, a, 0, ty)
+    y = loadFrom(mut l, facts, b, 0, ty)
+    sameOr(mut l, compared(mut l, "==", x, y), fail)
+    now l.release(mark)
+    return null
+  // A float compares as `==` does: `-0.0` equals `0.0`, and a NaN equals
+  // nothing, itself included.
+  if k == "float":
+    mark = l.values
+    x = loadFrom(mut l, facts, a, 0, ty)
+    y = loadFrom(mut l, facts, b, 0, ty)
+    same = now l.value()
+    width = floatWidthOf(isWideFloat(facts, ty))
+    now l.add(codegen.FloatCompare(dst: same, op: "==", a: x, b: y, width: width))
+    sameOr(mut l, same, fail)
+    now l.release(mark)
+    return null
+  if k == "String" or k == "Bytes":
+    mark = l.values
+    textsEqualOr(mut l, a, b, fail)
+    now l.release(mark)
+    return null
+  if k == "List":
+    mark = l.values
+    x = now l.value()
+    y = now l.value()
+    length = now l.value()
+    other = now l.value()
+    now l.add(codegen.Load(dst: length, addr: a, offset: 8, width: 8, signed: false))
+    now l.add(codegen.Load(dst: other, addr: b, offset: 8, width: 8, signed: false))
+    sameOr(mut l, compared(mut l, "==", length, other), fail)
+    now l.add(codegen.Load(dst: x, addr: a, offset: 0, width: 8, signed: false))
+    now l.add(codegen.Load(dst: y, addr: b, offset: 0, width: 8, signed: false))
+    done = now l.fresh()
+    sameBuffer(mut l, facts, ty, x, y, done)
+    element = listElementOf(facts, ty)
+    if flatElement(facts, element):
+      eqFlatList(mut l, facts, element, x, y, length, work, fail)!
+    else:
+      eqOpen(mut l, facts, ty, madeFunction(mut l, "step", ty), work, x, y, length)!
+    now l.add(codegen.Place(label: done))
+    now l.release(mark)
+    return null
+  // A set equals another with the same elements, in any order, as a map
+  // does: its values are `unit`s, which compare equal (stdlib S1-07).
+  if isMapKind(k):
+    mark = l.values
+    x = now l.value()
+    y = now l.value()
+    now l.add(codegen.Load(dst: x, addr: a, offset: 0, width: 8, signed: false))
+    now l.add(codegen.Load(dst: y, addr: b, offset: 0, width: 8, signed: false))
+    length = mapCall(mut l, "lsc_map_length", [x])!
+    other = mapCall(mut l, "lsc_map_length", [y])!
+    sameOr(mut l, compared(mut l, "==", length, other), fail)
+    // An empty map opens no frame; another walks its slots, live or not.
+    done = now l.fresh()
+    now l.add(codegen.Branch(cond: length, label: done, when: false))
+    sameBuffer(mut l, facts, ty, x, y, done)
+    used = mapCall(mut l, "lsc_map_used", [x])!
+    eqOpen(mut l, facts, ty, madeFunction(mut l, "step", ty), work, x, y, used)!
+    now l.add(codegen.Place(label: done))
+    now l.release(mark)
+    return null
+  if k == "tuple":
+    shape = facts.shapes.get(ty) ?: return codegen.missing("the layout of a tuple")
+    return eqParts(mut l, facts, shape, a, b, work, fail)
+  if k == "interface" and facts.env.familyOf(ty) != null:
+    return eqFamily(mut l, facts, ty, a, b, work, fail)
+  if (k == "adt" or k == "union") and not own:
+    // A small part that opens no frame is walked here, with no call.
+    if walkedInline(facts, ty):
+      return eqValue(mut l, facts, ty, a, b, work, fail, true)
+    // An `eq.T` with no work record passes 0 on as its parts' `eq.U`'s.
+    if l.workless >= 0 and opensFrames(facts, ty, []):
+      return worklessFrame(facts, l.workless, ty)
+    mark = l.values
+    same = now l.value()
+    callee = madeFunction(mut l, "eq", ty)
+    now l.add(codegen.Call(dst: same, callee: callee, args: [a, b, work]))
+    sameOr(mut l, same, fail)
+    now l.release(mark)
+    return null
+  if k == "adt":
+    // A struct's own `equals(self, other) -> bool` is a leaf (m26,
+    // semantics 3.4). One of another signature is not: its fields are
+    // compared, as the checker and the Rust lsc compare them.
+    // Where the checker said `==` calls `equals`, a missing function is
+    // refused, not walked by its fields. A generic struct's is its
+    // instance for the struct's type arguments (instances.lsc).
+    if facts.equals.has(ty):
+      name = implementationName(facts, ty, "equals")
+      callee = l.functions.get(name) ?: return codegen.missing(f'`${name}`')
+      mark = l.values
+      same = now l.value()
+      now l.add(codegen.Call(dst: same, callee: callee, args: [a, b]))
+      sameOr(mut l, same, fail)
+      now l.release(mark)
+      return null
+    shape = facts.shapes.get(ty) ?: return codegen.missing(f'the layout of `${t.text}`')
+    return eqParts(mut l, facts, shape, a, b, work, fail)
+  if k == "union":
+    mark = l.values
+    tag = tagOf(mut l, a)
+    other = tagOf(mut l, b)
+    sameOr(mut l, compared(mut l, "==", tag, other), fail)
+    end = now l.fresh()
+    payload_a = offsetOf(mut l, a, 8)
+    payload_b = offsetOf(mut l, b, 8)
+    let i = 0
+    for part in facts.env.parts(ty):
+      if sizeOf(facts, part.ty) > 0:
+        next = now l.fresh()
+        member = compared(mut l, "==", tag, lit(i))
+        now l.add(codegen.Branch(cond: member, label: next, when: false))
+        eqValue(mut l, facts, part.ty, payload_a, payload_b, work, fail, false)!
+        now l.add(codegen.Jump(label: end))
+        now l.add(codegen.Place(label: next))
+      now i = i.add(1, saturate)
+    now l.add(codegen.Place(label: end))
+    now l.release(mark)
+    return null
+  codegen.CodegenError(message: gapText(f'lsc2 has no `==` of a `${t.text}` yet'))
+
+// `==` on the values of the error family `family` at `a` and `b`, each the
+// address of a payload and the member's table (lower_families.lsc): they
+// are equal when their descriptors name one member and the members are
+// equal, each compared by its own `eq.T`. The
+// members are those the build holds
+// (`knownMembers`), as node tells them apart.
+fn eqFamily(
+  mut l: Lowering
+  facts: TypeFacts
+  family: int
+  a: codegen.Operand
+  b: codegen.Operand
+  work: codegen.Operand
+  fail: int
+) -> null | codegen.CodegenError:
+  mark = l.values
+  x = familyDescriptorOf(mut l, facts, a, family)!
+  y = familyDescriptorOf(mut l, facts, b, family)!
+  now l.add(codegen.Load(dst: x, addr: x, offset: descriptorWord(0), width: 8, signed: false))
+  now l.add(codegen.Load(dst: y, addr: y, offset: descriptorWord(0), width: 8, signed: false))
+  sameOr(mut l, compared(mut l, "==", x, y), fail)
+  end = now l.fresh()
+  for member in facts.env.knownMembers(facts.env.info(family).name):
+    inner = l.values
+    next = now l.fresh()
+    wanted = now l.value()
+    now l.add(codegen.Copy(dst: wanted, src: lit(familyId(facts.env.info(member).name))))
+    now l.add(codegen.Branch(cond: compared(mut l, "==", x, wanted), label: next, when: false))
+    x_payload = now l.value()
+    y_payload = now l.value()
+    now l.add(codegen.Load(dst: x_payload, addr: a, offset: 0, width: 8, signed: false))
+    now l.add(codegen.Load(dst: y_payload, addr: b, offset: 0, width: 8, signed: false))
+    x_member = offsetOf(mut l, x_payload, headerBytes())
+    y_member = offsetOf(mut l, y_payload, headerBytes())
+    eqValue(mut l, facts, member, x_member, y_member, work, fail, false)!
+    now l.add(codegen.Jump(label: end))
+    now l.add(codegen.Place(label: next))
+    now l.release(inner)
+  // A member the build does not hold is no value either side holds.
+  now l.add(codegen.Jump(label: fail))
+  now l.add(codegen.Place(label: end))
+  now l.release(mark)
+  null
+
+// Branches to `done` when `a` and `b` are one buffer, for a type on which
+// `==` is reflexive (`reflexive`).
+fn sameBuffer(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  a: codegen.Operand
+  b: codegen.Operand
+  done: int
+):
+  if reflexive(facts, ty, []):
+    mark = l.values
+    now l.add(codegen.Branch(cond: compared(mut l, "==", a, b), label: done, when: true))
+    now l.release(mark)
+
+// Compares the `length` elements of the list buffers `a` and `b` in one
+// loop, each a `flatElement`, branching to `fail` at the first that
+// differs.
+fn eqFlatList(
+  mut l: Lowering
+  facts: TypeFacts
+  element: int
+  a: codegen.Operand
+  b: codegen.Operand
+  length: codegen.Operand
+  work: codegen.Operand
+  fail: int
+) -> null | codegen.CodegenError:
+  mark = l.values
+  size = sizeOf(facts, element)
+  // The two elements' addresses step by `size` to `end`, past `a`'s
+  // last: an add each, where an index takes a multiply and two adds for
+  // each address.
+  x = now l.value()
+  y = now l.value()
+  end = now l.value()
+  now l.add(codegen.Arith(dst: x, op: "+", a: a, b: lit(headerBytes())))
+  now l.add(codegen.Arith(dst: y, op: "+", a: b, b: lit(headerBytes())))
+  now l.add(codegen.Arith(dst: end, op: "*", a: length, b: lit(size)))
+  // Elements equal exactly when their bytes are: past 16 bytes, the whole
+  // span in one `EqualBytes`, 16 bytes a step or more, where this loop
+  // loads one element a step. On small_eq_paths a
+  // `List<int>` of 8 took 11 ms to Rust's 4 for 2,000,000 compares
+  // (a bench host). On x86_64 only (`wideTarget`). Up to 16 bytes the
+  // loop stays: for a `List<int>`, one or two elements cost it less than
+  // the op's setup.
+  let wide = -1
+  let bytes = -1
+  if equalBytesLists() and wideTarget(l.target) and bitwiseElement(facts, element):
+    now bytes = now l.value()
+    now wide = now l.fresh()
+    now l.add(codegen.Copy(dst: bytes, src: end))
+    big = compared(mut l, ">u", end, lit(wideBytes()))
+    now l.add(codegen.Branch(cond: big, label: wide, when: true))
+  now l.add(codegen.Arith(dst: end, op: "+", a: end, b: x))
+  head = now l.fresh()
+  done = now l.fresh()
+  now l.add(codegen.Place(label: head))
+  more = compared(mut l, "<u", x, end)
+  now l.add(codegen.Branch(cond: more, label: done, when: false))
+  inner = l.values
+  eqValue(mut l, facts, element, x, y, work, fail, false)!
+  now l.release(inner)
+  now l.add(codegen.Arith(dst: x, op: "+", a: x, b: lit(size)))
+  now l.add(codegen.Arith(dst: y, op: "+", a: y, b: lit(size)))
+  now l.add(codegen.Jump(label: head))
+  now l.add(codegen.Place(label: done))
+  if wide >= 0:
+    after = now l.fresh()
+    same = now l.value()
+    now l.add(codegen.Jump(label: after))
+    now l.add(codegen.Place(label: wide))
+    now l.add(codegen.EqualBytes(dst: same, a: x, b: y, bytes: bytes))
+    sameOr(mut l, same, fail)
+    now l.add(codegen.Place(label: after))
+  now l.release(mark)
+  null
+
+// The most bytes `eqFlatList` compares in its loop when its elements could
+// take `EqualBytes`: two words.
+fn wideBytes() -> int:
+  16
+
+// Whether `eqFlatList` takes `EqualBytes` on `target`: x86_64, where its
+// 32-byte step made path8 11 → 7 ms (a bench host). arm64's 16-byte `ldp`
+// step gained nothing there (path8 11 → 11 ms, path4 7 → 8, on
+// a shared arm64 host), so arm64 and the rest keep the loop
+// until a 32-byte step is measured (a later step).
+fn wideTarget(target: str) -> bool:
+  target == "x86_64-linux"
+
+// The kill switch for `eqFlatList`'s `EqualBytes`: false puts back the
+// loop of one element a step.
+fn equalBytesLists() -> bool:
+  true
+
+// Whether two values of `element`, in a list, are equal exactly when
+// their bytes are: an integer of any width, or a `bool`, whose bytes
+// hold nothing but the value. Not a float (`-0.0` equals `0.0`, and a
+// NaN equals nothing), and not a String or `Bytes`, which hold their
+// data elsewhere.
+fn bitwiseElement(facts: TypeFacts, element: int) -> bool:
+  k = kindOf(facts, element)
+  k == "int" or k == "bool"
+
+// Compares each field or part of `shape` at `a` and at `b`.
+fn eqParts(
+  mut l: Lowering
+  facts: TypeFacts
+  shape: Shape
+  a: codegen.Operand
+  b: codegen.Operand
+  work: codegen.Operand
+  fail: int
+) -> null | codegen.CodegenError:
+  let i = 0
+  for part in shape.types:
+    mark = l.values
+    offset = shape.offsets.get(i) ?: 0
+    x = offsetOf(mut l, a, offset)
+    y = offsetOf(mut l, b, offset)
+    eqValue(mut l, facts, part, x, y, work, fail, false)!
+    now l.release(mark)
+    now i = i.add(1, saturate)
+  null
+
+// Pushes a frame over `length` elements or slots of the buffers `a` and
+// `b`, of list or map type `ty`, stepped by function `step`, unless
+// `length` is 0. In an `eq.T` that `==` calls with no work record, a frame
+// would be pushed on address 0, so lsc2 refuses it (`worklessFrame`).
+fn eqOpen(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  step: int
+  work: codegen.Operand
+  a: codegen.Operand
+  b: codegen.Operand
+  length: codegen.Operand
+) -> null | codegen.CodegenError:
+  if l.workless >= 0: return worklessFrame(facts, l.workless, ty)
+  done = now l.fresh()
+  now l.add(codegen.Branch(cond: length, label: done, when: false))
+  mark = l.values
+  at = now l.value()
+  now l.add(codegen.FuncAddr(dst: at, callee: step))
+  mapCall(mut l, "lsc_eq_push", [work, at, a, b, length])!
+  now l.release(mark)
+  now l.add(codegen.Place(label: done))
+  null
+
+// The error where `eq.T` of type `outer`, which `==` calls with no work
+// record because `opensFrames` found that no value of `outer` can open a
+// frame, reaches `inner`, a list, a map or a type whose `eq.T` can: the
+// two disagree, and the program would push a frame on address 0, so lsc2
+// refuses to build it. Two of lsc2's own analyses disagree, so this is an
+// internal error of lsc2's, not a gap: it carries no gap mark, so no
+// stand-aside's check takes it for one, and it is seen.
+fn worklessFrame(facts: TypeFacts, outer: int, inner: int) -> codegen.CodegenError:
+  outer_text = facts.env.info(outer).text
+  inner_text = facts.env.info(inner).text
+  codegen.CodegenError(
+    message: f'lsc2 found that `opensFrames` and `==` disagree on a `${outer_text}`: `opensFrames` says it opens no frame on the work stack, but its `${inner_text}` would open one (lower_equality.lsc)'
+  )
+
+// The ops of made function `index`, `made`: `eq.T(a, b, work)` or
+// `eq.step.T(work)`, each 1 when the values compared so far are equal;
+// `rem.T(x, y)`, a float's IEEE remainder (lower_floats.lsc); a closure
+// literal's function, or its environment's `closure.drops(buffer)`
+// (lower_closures.lsc); a generator's sequence function, its state's
+// `generator.drops(buffer)`, or `cap.copy(link)`, a copy of the
+// narrowings its state holds (lower_generators.lsc); a map key's hash or
+// equals function (lower_maps.lsc); a struct's `next` as an `Iterator`'s
+// (lower_generators.lsc); `show.T(v, acc)` or `quote(acc, s)`, which `print`
+// calls (lower_show.lsc); a list buffer's `drops.T(buffer)`, which releases
+// what its elements hold, or a struct's or tuple's `release.T(addr)`,
+// which releases what the value holds (lower_frees.lsc), or a map buffer's
+// `mapdrops.T(buffer)` or `mapclones.T(buffer)`, which releases or
+// retains what its entries hold (lower_maps.lsc); an entry of an interface
+// value's table (lower_interfaces.lsc); a task's run function, whose
+// `ty` is its call node, the drop function of a task's packet, or
+// `.then`'s run or drop function, whose `ty` is the `then` node
+// (lower_tasks.lsc); or the callback of a request to a service's method,
+// whose function index `made.ty` holds (lower_services.lsc); an
+// `IoError` member's table by its kind's code (lower_io.lsc, `lowerIoTable`);
+// or a kept constant's `const.static.T(addr)`, which marks the buffers a
+// value of type T reaches static (lower_constants.lsc, `lowerStaticMark`).
+fn lowerMade(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  made: Made
+) -> null | codegen.CodegenError:
+  // `structuralEqual` calls the `eq.T` of a type that opens no frame with
+  // 0 for its work record.
+  workless = made.kind == "eq" and not opensFrames(facts, made.ty, [])
+  now l.workless = if workless: made.ty else: -1
+  if made.kind == "closure": return lowerClosureBody(mut l, facts, index, made.ty)
+  if made.kind == "closure.drops": return lowerClosureDrops(mut l, facts, index, made.ty)
+  if made.kind == "service": return lowerServiceInvoke(mut l, facts, index, made.ty)
+  if made.kind == "service.drops": return lowerServiceDrops(mut l, facts, index, made.ty)
+  if made.kind == "task.run": return lowerTaskRun(mut l, facts, index, made.ty)
+  if made.kind == "task.drop": return lowerTaskDrop(mut l, facts, index, made.ty)
+  if made.kind == "task.waits": return lowerTaskWaits(mut l, facts, index, made.ty)
+  if made.kind == "parallel.run": return lowerParallelRun(mut l, facts, index, made.ty)
+  if made.kind == "parallel.pull": return lowerParallelPull(mut l, facts, index, made.ty)
+  if made.kind == "then.run": return lowerThenRun(mut l, facts, index, made.ty)
+  if made.kind == "then.drop": return lowerThenDrop(mut l, facts, index, made.ty)
+  if made.kind == "channel.drops": return lowerChannelDrops(mut l, facts, index, made.ty)
+  if made.kind == "stream.exit": return lowerStreamExit(mut l, index)
+  if made.kind == "file.result": return lowerFileResult(mut l, facts, index)
+  if made.kind == "mem.request": return lowerMemRequestIn(mut l, index)
+  if made.kind == "cap.copy": return lowerCapabilityCopy(mut l, index)
+  if made.kind == "crypto.secret": return lowerSecretDrops(mut l, index)
+  if made.kind == "iterator": return lowerIteratorNext(mut l, facts, index, made)
+  if made.kind == "family.descriptor": return lowerFamilyDescriptor(mut l, facts, index, made)
+  if made.kind == "family.report": return lowerFamilyReport(mut l, facts, index, made)
+  if made.kind == "io.table": return lowerIoTable(mut l, facts, index, made)
+  if made.kind == "interface.table": return lowerInterfaceTable(mut l, facts, index, made)
+  if made.of >= 0: return lowerEntry(mut l, facts, index, made)
+  if made.kind == "generator": return lowerGeneratorBody(mut l, facts, index, made.ty)
+  if made.kind == "generator.drops": return lowerGeneratorDrops(mut l, facts, index, made.ty)
+  if made.kind == "hash" or made.kind == "keq": return lowerKeyMade(mut l, facts, index, made)
+  if made.kind == "show" or made.kind == "show.whole" or made.kind == "quote":
+    return lowerShowMade(mut l, facts, index, made)
+  if made.kind == "drops": return lowerDrops(mut l, facts, index, made.ty)
+  if made.kind == "release": return lowerRelease(mut l, facts, index, made.ty)
+  if made.kind == "retain": return lowerRetain(mut l, facts, index, made.ty)
+  if made.kind == constantStaticKind(): return lowerStaticMark(mut l, facts, index, made.ty)
+  if made.kind == "mapdrops": return lowerMapCounts(mut l, facts, index, made.ty, -1)
+  if made.kind == "mapclones": return lowerMapCounts(mut l, facts, index, made.ty, 1)
+  params = if made.kind == "eq": 3 elif made.kind == "rem": 2 else: 1
+  now l.func = index
+  now l.area = 0
+  now l.sret = -1
+  now l.work = -1
+  now l.owned = Map<int, bool>()
+  now l.slots = params
+  now l.values = params
+  now l.most = params
+  now l.kept = params
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  if made.kind == "rem":
+    remainderBody(mut l, isWideFloat(facts, made.ty))
+    return finishMade(mut l, index, params, enter)
+  fail = now l.fresh()
+  if made.kind == "eq":
+    eqValue(mut l, facts, made.ty, 0, 1, 2, fail, true)!
+  else:
+    eqStep(mut l, facts, made.ty, fail)!
+  now l.add(codegen.Return(value: lit(1)))
+  now l.add(codegen.Place(label: fail))
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, params, enter)
+
+// The `Enter` at op `enter` of made function `index`, given the values
+// its body used.
+fn finishMade(mut l: Lowering, index: int, params: int, enter: int) -> null | codegen.CodegenError:
+  mut ops = l.ops
+  now l.ops = []
+  if enter >= 0 and enter < ops.length():
+    entered = codegen.Enter(
+      index: index
+      params: params
+      values: l.most
+      kept: l.kept
+      noinline: false
+    )
+    now ops[enter] = entered
+  now l.ops = ops
+  null
+
+// `eq.step.T(work)`'s body, for list or map type `ty`: it reads the top
+// frame, advances it, or pops it before its last element or entry so that
+// a chain holds one frame, then compares one element or entry.
+fn eqStep(mut l: Lowering, facts: TypeFacts, ty: int, fail: int) -> null | codegen.CodegenError:
+  work = 0
+  frame = mapCall(mut l, "lsc_eq_top", [work])!
+  // The frame's fields, read before a push can move the frames.
+  a = now l.value()
+  b = now l.value()
+  next = now l.value()
+  length = now l.value()
+  now l.add(codegen.Load(dst: a, addr: frame, offset: 8, width: 8, signed: false))
+  now l.add(codegen.Load(dst: b, addr: frame, offset: 16, width: 8, signed: false))
+  now l.add(codegen.Load(dst: next, addr: frame, offset: 24, width: 8, signed: false))
+  now l.add(codegen.Load(dst: length, addr: frame, offset: 32, width: 8, signed: false))
+  map = isMapKind(kindOf(facts, ty))
+  let index: codegen.Operand = next
+  after = now l.value()
+  if map:
+    now index = mapCall(mut l, "lsc_map_next_live", [a, next])!
+    from = now l.value()
+    now l.add(codegen.Arith(dst: from, op: "+", a: index, b: lit(1)))
+    found = mapCall(mut l, "lsc_map_next_live", [a, from])!
+    now l.add(codegen.Copy(dst: after, src: found))
+  else:
+    now l.add(codegen.Arith(dst: after, op: "+", a: next, b: lit(1)))
+  pop = now l.fresh()
+  compare = now l.fresh()
+  last = compared(mut l, ">=u", after, length)
+  now l.add(codegen.Branch(cond: last, label: pop, when: true))
+  now l.add(codegen.Store(addr: frame, offset: 24, value: after, width: 8))
+  now l.add(codegen.Jump(label: compare))
+  now l.add(codegen.Place(label: pop))
+  mapCall(mut l, "lsc_eq_pop", [work])!
+  now l.add(codegen.Place(label: compare))
+  if map:
+    key = mapCall(mut l, "lsc_map_key_at", [a, index])!
+    y = mapCall(mut l, "lsc_map_get", [b, key])!
+    sameOr(mut l, compared(mut l, "!=", y, lit(0)), fail)
+    x = mapCall(mut l, "lsc_map_value_at", [a, index])!
+    return eqValue(mut l, facts, mapPart(facts, ty, 1), x, y, work, fail, false)
+  element = listElementOf(facts, ty)
+  size = sizeOf(facts, element)
+  x = elementAt(mut l, a, index, size)
+  y = elementAt(mut l, b, index, size)
+  eqValue(mut l, facts, element, x, y, work, fail, false)
+
+// Whether `a.equals(b)`, with no callee of the program's, of a receiver of
+// type `ty` is `lowerEqualsMethod`'s: a type whose `==` is structural, a
+// String, an integer or a bool. It reads both operands and keeps neither,
+// so `readsKid` (lower_frees.lsc) pins a new one by this same test.
+fn equalsBuiltIn(facts: TypeFacts, ty: int) -> bool:
+  if structural(facts, "==", ty): return true
+  k = kindOf(facts, ty)
+  k == "String" or k == "int" or k == "bool"
+
+// `a.equals(b)` of a type whose `Key` is built in or derived, as `a == b`;
+// null for another method, a struct's own `equals`, which is a call, and
+// a float's, which no `Key` has.
+fn lowerEqualsMethod(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  if node.text != "equals" or node.kids.length() != 2: return null
+  if l.checked.callees.has(id): return null
+  receiver_id = node.kids.get(0) ?: -1
+  other_id = node.kids.get(1) ?: -1
+  ty = facts.types.get(receiver_id) ?: return null
+  if not equalsBuiltIn(facts, ty): return null
+  mark = l.values
+  operands = lowerOperands(mut l, f, [receiver_id, other_id])!
+  other_ty = typeOfNode(facts, l.nodes, other_id) ?: ty
+  other = coerce(mut l, facts, operands.get(1) ?: nothing(), other_ty, ty)!
+  a = operands.get(0) ?: nothing()
+  if structural(facts, "==", ty):
+    return settle(mut l, mark, structuralEqual(mut l, facts, "==", a, other, ty)!)
+  settle(mut l, mark, typedCompare(mut l, facts, "==", a, other, ty))

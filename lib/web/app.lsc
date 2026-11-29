@@ -1,0 +1,856 @@
+// An app: its operations, its routes and its middleware, and the steps
+// that serve one request (docs/l10-web.md, "The steps").
+//
+// A user function cannot take a closure, and a handler holds its own
+// capabilities, so the app runs its handlers itself. Per request:
+// 1. `step = now app.begin(req, clock.nowMs())` resolves the request and
+//    runs each middleware's `before`. It gives a `Reply` (answered), a
+//    `Call` (an operation from `/api` or `/mcp`) or a `Routed` (one of the
+//    app's own routes).
+// 2. For a `Call`, the app runs the operation and gives its outcome to
+//    `now app.finish(call, outcome)`. For a `Routed`, it builds a reply and
+//    gives it to `now app.answer(routed, reply)`. Each runs the `after`
+//    hooks and gives the `Reply` to send.
+
+import http
+import json
+
+// One operation, served at `/api` and as an MCP tool at `/mcp` by the same
+// handler.
+// 1. `path`: a dotted name, such as `notes.create`. Its `/api` path is
+//    `<api_path>/notes/create`; its MCP tool is named `notes.create`.
+// 2. `summary` and `description`: the tool's title and description, and
+//    the OpenAPI summary and description.
+// 3. `effects`: `read`, `write` or `destructive`. MCP hosts read it as
+//    hints (`readOnlyHint`, `destructiveHint`), never as a boundary.
+// 4. `input_schema`: the arguments' JSON Schema, an object schema, as JSON
+//    text. `output_schema`: the result's, or null.
+// 5. `get`: whether `GET` also calls it, with string arguments in the
+//    query string. Only a `read` operation may set it.
+// 6. `public`: an app that requires authentication (`App.requireAuth`)
+//    serves it without the auth step.
+// 7. `auth`: its auth word, which the app's policy hook reads
+//    (`App.policy`): "any" by default; `withAuth` sets another.
+pub struct Op:
+  path: str
+  summary: str
+  description: str
+  effects: str
+  input_schema: str
+  output_schema: str | null
+  get: bool
+  public: bool = false
+  auth: str = "any"
+
+  fn withDescription(self, text: str) -> Op:
+    Op(...self, description: text)
+
+  fn withOutput(self, schema: str) -> Op:
+    Op(...self, output_schema: schema)
+
+  // A copy that `GET` also calls. Only a `read` operation takes `GET`:
+  // on any other, `get` is ignored and `GET` is 405, so a prefetch or a
+  // `HEAD` probe never runs a write.
+  fn withGet(self) -> Op:
+    Op(...self, get: true)
+
+  // A copy that an app requiring authentication serves without the auth
+  // step.
+  fn withPublic(self) -> Op:
+    Op(...self, public: true)
+
+  // A copy whose auth word is `word`, such as "controller": the app's
+  // policy hook decides who may call it. An app that holds a word other
+  // than "any" and sets no hook does not start (`App.ready`).
+  fn withAuth(self, word: str) -> Op:
+    Op(...self, auth: word)
+
+  // Whether `GET` and `HEAD` call it: `get` on a `read` operation.
+  fn takesGet(self) -> bool:
+    self.get and self.effects == "read"
+
+// An operation with no description, no output schema and no `GET`.
+pub fn op(path: str, summary: str, effects: str, input_schema: str) -> Op:
+  Op(
+    path: path
+    summary: summary
+    description: ""
+    effects: effects
+    input_schema: input_schema
+    output_schema: null
+    get: false
+  )
+
+// Middleware: a step before and after every request. `before` runs in the
+// order of `use`, after the request resolves, so `req.op` is set; it gives
+// the request on, changed or not, or answers it: with a `Reply`, or with a
+// problem, which the framework writes for the request's surface. `after`
+// runs in the reverse order, for each middleware whose `before` ran, the
+// one that answered included. A middleware holds no capability: it reads
+// the time in `req.now_ms`, and keeps its state in its own fields. The
+// arguments are read before `before` runs, so a change to `body` or
+// `query` does not reach `Call.args`.
+pub interface Middleware:
+  fn before(mut self, req: Request) -> Request | Reply | http.Problem
+  fn after(mut self, req: Request, reply: Reply) -> Reply
+
+// An operation call for the app to run. `args` is the arguments, a JSON
+// object as text: `json.decode<T>(call.args)` reads them. `surface` is
+// "api" or "mcp".
+pub struct Call:
+  request: Request
+  op: Op
+  args: str
+  surface: str
+  rpc_id: str
+  ran: int
+
+  // The operation's path.
+  fn path(self) -> str:
+    self.op.path
+
+// A request for one of the app's own routes.
+pub struct Routed:
+  request: Request
+  name: str
+  params: List<Param>
+  ran: int
+
+  // The route parameter `name`, or null.
+  fn param(self, name: str) -> str | null:
+    param(self.params, name)
+
+// A request that needs authentication before it goes on: the app's one
+// auth hook (docs/l10-web.md, "Authentication"). Only an app that called
+// `requireAuth` gives one, for every operation and route not marked
+// public, and for a path that serves nothing, so an unauthenticated caller
+// learns nothing of what is served. The app checks `credentials()` (or
+// any header of `request`) with its own capabilities, then gives
+// `now app.admit(auth, principal, tenant)`, which runs the middleware and
+// gives the next step, or `now app.deny(auth, problem)`, the reply to
+// send. No handler runs on a request the hook has not admitted.
+pub struct Auth:
+  request: Request
+  target: Target
+
+  // The `Authorization` header's scheme and credentials, or null when
+  // the request has none.
+  fn credentials(self) -> Credentials | null:
+    credentialsOf(self.request)
+
+// An `Authorization` header: `scheme` as sent (compare it without case)
+// and the rest, trimmed, as `value`: `Bearer abc` is `Bearer` and `abc`.
+pub struct Credentials:
+  scheme: str
+  value: str
+
+  // The value when the scheme is `Bearer` (without case), else "".
+  fn bearer(self) -> str:
+    if self.scheme.lower() == "bearer": return self.value
+    ""
+
+// The request's `Authorization` header, split, or null. A header with no
+// space is a scheme with an empty value.
+pub fn credentialsOf(req: Request) -> Credentials | null:
+  header = req.header("authorization") ?: return null
+  text = header.trim()
+  if text == "": return null
+  at = text.indexOf(" ")
+  if at is int:
+    scheme = text.slice(0, at) ?: text
+    rest = text.slice(at.add(1, saturate), text.length()) ?: ""
+    return Credentials(scheme: scheme, value: rest.trim())
+  Credentials(scheme: text, value: "")
+
+pub type Step = Reply | Call | Routed | Auth
+
+// What a request asks for, as the app's policy hook sees it: `kind`
+// "route", one of the app's routes, with its `name`, `method`, `pattern`
+// and auth word; or "op", an operation of `/api` or `/mcp`, with its dotted
+// path as `name`, the request's `method`, its `effects` and its auth word
+// (`Op.auth`).
+pub struct Allowing:
+  kind: str
+  name: str
+  method: str
+  pattern: str
+  auth: str
+  effects: str = ""
+
+// The app's one authorization hook: after the auth step admits a request
+// and lsc/web finds its route or operation, before any middleware or
+// handler, `allow` gives null to let it go on, or the problem that answers
+// it, such as a 403. It holds no capability, as middleware holds none: it
+// reads the request, with the words its caller holds (`Request.grants`),
+// and what is asked for.
+pub interface Policy:
+  fn allow(self, req: Request, what: Allowing) -> null | http.Problem
+
+// The policy that lsc/web ships: a request goes on when its route's or
+// operation's word is "any" or "public", or is one of the words its caller
+// holds (`App.admit`'s `grants`); else 403 `forbidden`.
+pub struct WordsPolicy impl Policy:
+  fn allow(self, req: Request, what: Allowing) -> null | http.Problem:
+    if what.auth == "any" or what.auth == "public" or req.grants.contains(what.auth): return null
+    problem(403, "forbidden", f'${what.name} needs ${what.auth}')
+
+pub fn wordsPolicy() -> Policy:
+  WordsPolicy() as Policy
+
+// A second policy hook given to an app that has one (`App.routes`,
+// `App.policy`): an app has one hook, and the first stays.
+pub error struct HookSet:
+  message: str
+
+// An app that holds an auth word other than "any" (or "public", which
+// lsc/web serves itself) and has no policy hook (`App.ready`): `held`
+// names each route and operation and its word, as `route check:
+// controller`.
+pub error struct NoHook:
+  message: str
+  held: List<str>
+
+// `App.anyOrigin` given an empty or blank reason: the off switch takes a
+// written one, and the Origin rule stays on.
+pub error struct NoReason:
+  message: str
+
+// One row of `web.routeTable<U>()`: a route of a union's `@route` structs,
+// its method, pattern, name (the struct's name, or `Struct.name` for one of
+// a struct's several routes) and its `auth:` word. `App.routes` adds them.
+pub struct RouteRow:
+  method: str
+  pattern: str
+  name: str
+  auth: str
+
+// The rows lsc derives for `web.routeTable<U>()`, as `RouteRow`s: the
+// linker writes that call as this one.
+pub fn routeRows(rows: List<(str, str, str, str)>) -> List<RouteRow>:
+  mut out: List<RouteRow> = []
+  for row in rows:
+    (method, pattern, name, auth) = row
+    now out.push(RouteRow(method: method, pattern: pattern, name: name, auth: auth))
+  out
+
+// An app's auth choice, which every app states (docs/l10-web.md,
+// "Authentication"): `requireAuth()`, every request not marked public
+// passes the auth step; or `noAuth(why)`, none does, and `why` says what
+// keeps the app safe without it, such as "local only: binds 127.0.0.1".
+pub struct AuthChoice:
+  require: bool
+  why: str
+
+// The auth step for every operation and route not marked public.
+pub fn requireAuth() -> AuthChoice:
+  AuthChoice(require: true, why: "")
+
+// No auth step, for the reason `why` ("no reason given" when it is
+// blank, as `App.anyBody` writes).
+pub fn noAuth(why: str) -> AuthChoice:
+  AuthChoice(require: false, why: if why.trim() == "": "no reason given" else: why)
+
+// A finished call: its result, as JSON text.
+pub struct Done:
+  json: str
+
+// What an operation gives: its result, or a problem.
+pub type Outcome = Done | http.Problem
+
+// The result `text`, or, for an encoder's error, a 500 problem. Write
+// `web.done(json.encode<Note>(note))`.
+pub fn done(text: str | json.JsonError) -> Outcome:
+  if text is json.JsonError:
+    return problem(500, "internal_error", "the server could not encode its result")
+  Done(json: text)
+
+// An app.
+// 1. `name` and `version`: the MCP serverInfo and the OpenAPI info. The
+//    version is a semantic version, such as "1.4.0".
+// 2. `api_path` and `mcp_path`: where the two surfaces are served, by
+//    default `/api/v<major>` and `/mcp/v<major>`; "" serves none there, for
+//    an app of routes alone.
+// 3. `allowed_origins`: the `Origin` values a request may carry. Any other
+//    `Origin` is refused with 403 (the MCP spec's DNS-rebinding rule),
+//    unless `any_origin` (item 11) is set. By
+//    default none: a browser page cannot call the app.
+// 4. `problem_base`: when not "", a framework problem's `type` is this
+//    URI and its code, as "https://example.com/problems/" and
+//    "unknown_operation".
+// 5. `instructions`: the MCP `initialize` instructions.
+// 6. `id_prefix`: what each request id starts with before `r<n>`: "" for
+//    one app, `w<n>-` for a pool task's copy (`forWorker`).
+// 7. `require_auth`: whether a request passes the auth step (`Auth`)
+//    before its middleware and handler; set by `requireAuth`.
+// 8. `no_auth_why`: why an app that chose `noAuth` needs no auth step.
+// 9. `policies`: its policy hook, at most one (`policy`, `routes`).
+// 10. `unkeyed_routes`: the routes named to take no Idempotency-Key
+//     claim, each with why (`unkeyed`).
+// 11. `any_origin`: why the app serves a request whatever its `Origin`
+//     (`anyOrigin`), when `any_origin_on`; off (the default) refuses a
+//     foreign one (item 3).
+// 12. `exact_targets`: whether a route serves only a target sent exactly
+//     as its path (`exactTargets`): no query and no percent-escape.
+pub struct App:
+  name: str
+  version: str
+  instructions: str
+  ops: List<Op>
+  router: Router
+  api_path: str
+  mcp_path: str
+  allowed_origins: List<str>
+  problem_base: str
+  chain: List<Middleware>
+  count: int
+  id_prefix: str = ""
+  require_auth: bool = false
+  no_auth_why: str = ""
+  policies: List<Policy> = []
+  unkeyed_routes: List<Param> = []
+  any_origin: str = ""
+  any_origin_on: bool = false
+  exact_targets: bool = false
+
+  // Every operation and route not marked public then passes the auth step
+  // (`Auth`): `begin` gives an `Auth` that the app admits or denies. The
+  // same as `web.requireAuth()` as `app`'s `auth`.
+  fn requireAuth(mut self):
+    now self.require_auth = true
+    now self.no_auth_why = ""
+
+  // No auth step, for the reason `why`. The same as `web.noAuth(why)` as
+  // `app`'s `auth`.
+  fn noAuth(mut self, why: str):
+    now self.require_auth = false
+    now self.no_auth_why = if why.trim() == "": "no reason given" else: why
+
+  // A route's body may be other than JSON: every route named `name`,
+  // added before or after this call, takes a body of any Content-Type, for
+  // the reason `why`, such as "a file upload". By default a request
+  // other than GET or HEAD with a body is 415 on a route unless its
+  // Content-Type is `application/json`.
+  fn anyBody(mut self, name: str, why: str):
+    now self.router = self.router.withAnyBody(name, why)
+
+  // Serves a request whatever its `Origin` header, for the reason `why`,
+  // which must be written: an empty or blank one gives `NoReason`, which the
+  // app's start must handle (it is an error), and the rule stays on. The
+  // app's start logs `startLines`, which name it and its reason. By default
+  // a foreign `Origin` is 403 `origin_refused`, which keeps a browser page
+  // from calling the app (DNS rebinding). Safe only for an app no browser
+  // can reach, or whose every caller proves itself with a bearer token or
+  // another credential a browser does not send on its own; never for one
+  // that trusts a cookie or the network it is on (docs/l10-web.md, "The two
+  // surfaces", item 3).
+  fn anyOrigin(mut self, why: str) -> null | NoReason:
+    if why.trim() == "":
+      return NoReason(
+        message: "this app turns the Origin rule off with no reason: write why with `app.anyOrigin(why)`, such as \"bearer-only clients on a socket no browser reaches\""
+      )
+    now self.any_origin_on = true
+    now self.any_origin = why
+    null
+
+  // Whether the Origin rule is off: `anyOrigin` with a written reason.
+  fn anyOriginServed(self) -> bool:
+    self.any_origin_on and self.any_origin.trim() != ""
+
+  // The lines the app's start logs, beside `ready`'s answer (lsc/web holds
+  // no `log` capability, so its connection loop logs them): one naming
+  // `anyOrigin` and its reason when the Origin rule is off; none otherwise.
+  fn startLines(self) -> List<str>:
+    if self.anyOriginServed():
+      return [
+        f'lsc/web: anyOrigin: the Origin rule is off, any Origin is served: ${self.any_origin}'
+      ]
+    []
+
+  // A route serves only a request whose target is exactly its path: a
+  // target with a query or a percent-escape, which the router would read
+  // decoded and without its query, is 404 `not_found` on the routes
+  // instead. For an app that must answer only what it names as sent, such
+  // as one keeping a hand router's answers for the rest. The api and mcp
+  // surfaces are unchanged.
+  fn exactTargets(mut self):
+    now self.exact_targets = true
+
+  // The copy one task of a connection pool holds: its own request count,
+  // its ids `w<n>-r1`, `w<n>-r2` and so on, so the pool's ids never repeat,
+  // and its own copy of each middleware. State the tasks share goes in a
+  // service (docs/l10-web.md, "Many connections at once").
+  fn forWorker(self, n: int) -> App:
+    App(...self, id_prefix: "w" + n.text() + "-", count: 0)
+
+  // Adds a route that needs no authentication, after the others.
+  fn publicRoute(mut self, method: str, pattern: str, name: str):
+    now self.router = self.router.addPublic(method, pattern, name)
+
+  // Adds a middleware after the others.
+  fn use(mut self, m: Middleware):
+    mut chain = self.chain
+    now chain.push(m)
+    now self.chain = chain
+
+  // Adds a route after the others (see `Router.add`).
+  fn route(mut self, method: str, pattern: str, name: str):
+    now self.router = self.router.add(method, pattern, name)
+
+  // Adds a route after the others whose auth word is `auth`, which the
+  // app's policy hook reads; "public" adds it as `publicRoute` does.
+  fn routeWithAuth(mut self, method: str, pattern: str, name: str, auth: str):
+    if auth == "public":
+      now self.router = self.router.addPublic(method, pattern, name)
+    else:
+      now self.router = self.router.addWithAuth(method, pattern, name, auth)
+
+  // Adds each row of `web.routeTable<U>()` after the others, a row whose
+  // word is "public" as a public route, and sets `hook` as the app's
+  // policy: an app that adds derived routes passes its hook here, so one
+  // with none does not compile. An app has one hook: given a second, the
+  // routes are added, the first hook stays, and the call gives `HookSet`.
+  fn routes(mut self, table: List<RouteRow>, hook: Policy) -> null | HookSet:
+    for row in table:
+      now self.routeWithAuth(row.method, row.pattern, row.name, row.auth)
+    now self.policy(hook)
+
+  // Sets `hook` as the app's policy, for an app with routes or operations
+  // added by hand. An app has one hook: a second gives `HookSet`, and the
+  // first stays.
+  fn policy(mut self, hook: Policy) -> null | HookSet:
+    if self.policies.length() > 0:
+      return HookSet(message: "this app has a policy hook already: an app has one")
+    now self.policies = [hook]
+    null
+
+  // Whether the app may start: null, or `NoHook` when a route or an
+  // operation holds an auth word other than "any" or "public" and the app
+  // has no policy hook, so that a word its author wrote is never ignored.
+  // The app's connection loop calls it before its first accept; `begin`
+  // answers every request 500 in that case too.
+  fn ready(self) -> null | NoHook:
+    if self.policies.length() > 0: return null
+    held = self.heldWords()
+    if held.length() == 0: return null
+    NoHook(
+      message: f'this app has no policy hook, and ${held.join(", ")} need one: set one with `app.policy(hook)` or pass it to `app.routes(table, hook)`'
+      held: held
+    )
+
+  // Each route and operation whose auth word a hook must read, as
+  // "route <name>: <word>" and "op <path>: <word>".
+  fn heldWords(self) -> List<str>:
+    mut held: List<str> = []
+    for r in self.router.routes:
+      if r.auth != "any" and r.auth != "public": now held.push(f'route ${r.name}: ${r.auth}')
+    for o in self.ops:
+      if o.auth != "any" and o.auth != "public": now held.push(f'op ${o.path}: ${o.auth}')
+    held
+
+  // The route named `name` takes no Idempotency-Key claim, for the reason
+  // `why`, such as "a heartbeat: last write wins". `claims` reads it.
+  fn unkeyed(mut self, name: str, why: str):
+    reason = if why.trim() == "": "no reason given" else: why
+    mut marks = self.unkeyed_routes
+    now marks.push(Param(name: name, value: reason))
+    now self.unkeyed_routes = marks
+
+  // Whether `routed` goes through the app's Idempotency-Key store: a
+  // request other than GET or HEAD, on a route not named `unkeyed`.
+  fn claims(self, routed: Routed) -> bool:
+    method = routed.request.method
+    if method == "GET" or method == "HEAD": return false
+    for m in self.unkeyed_routes:
+      if m.name == routed.name: return false
+    true
+
+  // The operation named `path`, or null.
+  fn findOp(self, path: str) -> Op | null:
+    for o in self.ops:
+      if o.path == path: return o
+    null
+
+  // Step 1: resolves `request`, runs the `before` hooks, and gives what the
+  // app does next. `now_ms` is the time, from the app's `clock`.
+  fn begin(mut self, request: Request, now_ms: int) -> Step:
+    now self.count = self.count.add(1, saturate)
+    let req = Request(...request, id: self.id_prefix + "r" + self.count.text(), now_ms: now_ms)
+    origin = req.header("origin")
+    if (origin is str and not self.anyOriginServed() and not self.allowed_origins.contains(origin)):
+      return self.shown(
+        problem(403, "origin_refused", "this server does not serve the origin " + origin)
+      )
+    // Fail closed: an auth word that no hook reads answers 500, never
+    // serves the request. The caller is told the cause, naming no route;
+    // the app's log line (the reply's `why`, which `encodeReply` and
+    // `Connection.send` give as `dropped`) names each worded route and
+    // operation.
+    if self.policies.length() == 0:
+      if refused := self.ready():
+        reply = self.shown(
+          problem(
+            500
+            "no_policy_hook"
+            "this app holds auth words and sets no policy hook: its operator sets one with app.policy(hook)"
+          )
+        )
+        return Reply(...reply, why: f'${req.id}: ${refused.message}')
+    target = self.resolve(req)
+    now req = Request(...req, surface: target.surface, op: target.op_path)
+    if self.require_auth and not target.isPublic(): return Auth(request: req, target: target)
+    now self.proceed(req, target)
+
+  // After the auth step: `auth`'s request, from `principal` of `tenant`,
+  // who holds the auth words `grants` (which the policy hook reads), goes
+  // on to the policy hook and the middleware and gives the next step
+  // (never an `Auth`).
+  fn admit(mut self, auth: Auth, principal: str, tenant: str, grants: List<str> = []) -> Step:
+    req = Request(...auth.request.withPrincipal(principal, tenant), grants: grants)
+    now self.proceed(req, auth.target)
+
+  // After the auth step: the reply that refuses `auth`'s request with
+  // `p`, such as a 401, always as a plain HTTP problem
+  // (`application/problem+json` with its status), on `/mcp` too: the MCP
+  // authorization spec wants HTTP 401 for a missing or bad token, never a
+  // tool result. A 401 carries `WWW-Authenticate: <challenge>`, as RFC
+  // 9110 and the MCP spec require ("Bearer" by default; pass the app's
+  // own, such as `Bearer realm="app"`). No middleware ran, so no `after`
+  // hook runs.
+  fn deny(mut self, auth: Auth, p: http.Problem, challenge: str = "Bearer") -> Reply:
+    reply = self.shown(p)
+    if p.status == 401: return reply.withHeader("WWW-Authenticate", challenge)
+    reply
+
+  // What the policy hook says of `req` for `target`: null to go on, or the
+  // problem that answers it. A target with no route or operation, and an
+  // app with no hook, go on.
+  fn allowed(self, req: Request, target: Target) -> http.Problem | null:
+    let what: Allowing | null = null
+    if m := target.route:
+      now what = Allowing(
+        kind: "route"
+        name: m.name
+        method: m.method
+        pattern: m.pattern
+        auth: m.auth
+      )
+    elif o := target.op:
+      now what = Allowing(
+        kind: "op"
+        name: o.path
+        method: req.method
+        pattern: ""
+        auth: o.auth
+        effects: o.effects
+      )
+    asked = what ?: return null
+    for hook in self.policies:
+      if refused := hook.allow(req, asked): return refused
+    null
+
+  // The policy hook, then the middleware's `before` hooks, then the step
+  // for `target`.
+  fn proceed(mut self, request: Request, target: Target) -> Step:
+    if refused := self.allowed(request, target): return self.problemReply(request, target, refused)
+    let req = request
+    mut chain = self.chain
+    let ran = 0
+    let early: Reply | null = null
+    while ran < chain.length():
+      mut m = chain[ran]
+      got = now m.before(req)
+      now chain[ran] = m
+      now ran = ran + 1
+      if got is Reply:
+        now early = got
+        break
+      if got is http.Problem:
+        now early = self.problemReply(req, target, got)
+        break
+      now req = got
+    now self.chain = chain
+    if early is Reply: return now self.after(req, ran, early)
+    answer = target.answer
+    if answer is Reply: return now self.after(req, ran, answer)
+    if answer is http.Problem:
+      return now self.after(req, ran, self.problemReply(req, target, answer))
+    o = target.op
+    if o is Op:
+      return Call(
+        request: req
+        op: o
+        args: target.args
+        surface: target.surface
+        rpc_id: target.rpc_id
+        ran: ran
+      )
+    matched = target.route
+    if matched is RouteMatch:
+      return Routed(request: req, name: matched.name, params: matched.params, ran: ran)
+    now self.after(req, ran, self.shown(internal(req.id)))
+
+  // Step 2 for a call: the reply for its outcome, after the `after` hooks.
+  // `/api` sends a result as 200 JSON and a problem as
+  // `application/problem+json`; `/mcp` sends either as a `tools/call`
+  // result, a problem with `isError` (docs/l10-web.md, "The two surfaces").
+  fn finish(mut self, call: Call, outcome: Outcome) -> Reply:
+    req = call.request
+    let reply = textReply(500, "")
+    if outcome is Done:
+      (
+        if call.surface == "mcp":
+          result = toolResult(req.notices, outcome.json, outcome.json, false)
+          now reply = jsonReply(200, rpcResult(call.rpc_id, result))
+        else:
+          now reply = jsonReply(200, outcome.json)
+      )
+    else:
+      target = Target(
+        surface: call.surface
+        op_path: call.op.path
+        op: call.op
+        args: call.args
+        rpc_id: call.rpc_id
+        rpc_call: call.surface == "mcp"
+        route: null
+        answer: null
+      )
+      now reply = self.problemReply(req, target, outcome)
+    now self.after(req, call.ran, reply)
+
+  // Step 2 for a route: `reply`, after the `after` hooks.
+  fn answer(mut self, routed: Routed, reply: Reply) -> Reply:
+    now self.after(routed.request, routed.ran, reply)
+
+  // Runs the `after` hooks of the first `ran` middleware, last first.
+  fn after(mut self, req: Request, ran: int, reply: Reply) -> Reply:
+    mut chain = self.chain
+    let out = reply
+    let i = ran
+    while i > 0:
+      now i = i - 1
+      if i < chain.length():
+        mut m = chain[i]
+        now out = now m.after(req, out)
+        now chain[i] = m
+    now self.chain = chain
+    out
+
+  // `p` with the app's problem type, when it sets `problem_base`.
+  fn typed(self, p: http.Problem) -> http.Problem:
+    code = problemCode(p)
+    if self.problem_base == "" or code == "" or p.type_uri != "about:blank": return p
+    p.withType(self.problem_base + code)
+
+  fn shown(self, p: http.Problem) -> Reply:
+    problemReply(self.typed(p))
+
+  // The reply for a problem on the request's surface: a `tools/call`
+  // result with `isError` for an MCP call, else `application/problem+json`.
+  // A 405 problem carries `Allow`.
+  fn problemReply(self, req: Request, target: Target, p: http.Problem) -> Reply:
+    shown = self.typed(p)
+    if target.rpc_call:
+      text = http.problemJson(shown)
+      if text is str:
+        let said = shown.title
+        detail = shown.detail
+        if detail is str: now said = said + ": " + detail
+        return jsonReply(200, rpcResult(target.rpc_id, toolResult(req.notices, said, text, true)))
+    problemReply(shown)
+
+  // Where a request goes: one of the two surfaces, a route, or an answer.
+  fn resolve(self, req: Request) -> Target:
+    if self.mcp_path != "" and req.path == self.mcp_path: return mcpTarget(self, req)
+    api = self.api_path + "/"
+    if self.api_path != "" and req.path.startsWith(api):
+      return self.apiTarget(req, req.path.slice(api.length(), req.path.length()) ?: "")
+    // A query is not in `path`; an escape is, and the router decodes it.
+    if self.exact_targets and (req.target != req.path or req.target.contains("%")):
+      return answered(
+        "route"
+        self.shown(problem(404, "not_found", "nothing is served at " + req.target))
+      )
+    found = self.router.match(req.method, req.path)
+    if found is RouteMatch:
+      base = noTarget("route")
+      if not found.any_body and refusesBody(req):
+        return Target(
+          ...base
+          route: found
+          answer: problem(
+            415
+            "unsupported_media_type"
+            "send the body as Content-Type: application/json"
+          )
+        )
+      return Target(...base, route: found)
+    if found.status == 405:
+      let allow = ""
+      for m in found.allow:
+        if allow != "": now allow = allow + ", "
+        now allow = allow + m
+      return answered(
+        "route"
+        self.shown(
+          problem(405, "method_not_allowed", f'${req.method} is not allowed on ${req.path}')
+        ).withHeader("Allow", allow)
+      )
+    answered("route", self.shown(problem(404, "not_found", "nothing is served at " + req.path)))
+
+  // `/api`: `POST <api_path>/a/b` calls `a.b` with a JSON object body; `GET`
+  // calls an operation with `get`, and `GET <api_path>/openapi.json` gives
+  // the OpenAPI document.
+  fn apiTarget(self, req: Request, rest: str) -> Target:
+    if rest == "openapi.json":
+      if req.method != "GET" and req.method != "HEAD":
+        return answered(
+          "api"
+          self.shown(
+            problem(405, "method_not_allowed", "the OpenAPI document is read with GET")
+          ).withHeader("Allow", "GET, HEAD")
+        )
+      return answered("api", jsonReply(200, openApi(self)))
+    path = rest.replace("/", ".")
+    base = noTarget("api")
+    found = self.findOp(path)
+    if found is null: return Target(...base, answer: unknownOperation(path, opPaths(self.ops)))
+    o = found
+    called = Target(...base, op_path: o.path)
+    if req.method == "GET" or req.method == "HEAD":
+      if not o.takesGet(): return Target(...called, answer: postOnly(self, o))
+      return Target(...called, op: o, args: queryArgs(req.query))
+    if req.method != "POST": return Target(...called, answer: postOnly(self, o))
+    if not isJson(req.header("content-type")):
+      return Target(
+        ...called
+        answer: problem(
+          415
+          "unsupported_media_type"
+          "send the arguments as Content-Type: application/json"
+        )
+      )
+    args = objectText(req.body)
+    if args is http.Problem: return Target(...called, answer: args)
+    Target(...called, op: o, args: args)
+
+// Where `resolve` sent a request.
+// 1. `surface` and `op_path`: what `Request.surface` and `Request.op` get.
+// 2. `op` and `args`: an operation call, ready to run.
+// 3. `rpc_id` and `rpc_call`: for an MCP `tools/call`, its JSON-RPC id, so
+//    a problem is written as a tool result.
+// 4. `route`: a route of the app's router.
+// 5. `answer`: a reply or a problem, when the request is answered already.
+pub struct Target:
+  surface: str
+  op_path: str | null
+  op: Op | null
+  args: str
+  rpc_id: str
+  rpc_call: bool
+  route: RouteMatch | null
+  answer: Reply | http.Problem | null
+
+  // Whether an app requiring authentication serves it without the auth
+  // step: a public route, or a call of a public operation. A path that
+  // serves nothing is not public.
+  fn isPublic(self) -> bool:
+    if m := self.route: return m.public
+    if o := self.op: return o.public
+    false
+
+fn noTarget(surface: str) -> Target:
+  Target(
+    surface: surface
+    op_path: null
+    op: null
+    args: "{}"
+    rpc_id: ""
+    rpc_call: false
+    route: null
+    answer: null
+  )
+
+fn answered(surface: str, reply: Reply) -> Target:
+  base = noTarget(surface)
+  Target(...base, answer: reply)
+
+// 405 for a method an operation does not take, with its `Allow`.
+fn postOnly(app: App, o: Op) -> Reply:
+  allow = if o.takesGet(): "GET, HEAD, POST" else: "POST"
+  app.shown(
+    problem(405, "method_not_allowed", o.path + " is called with " + allow)
+  ).withHeader("Allow", allow)
+
+fn opPaths(ops: List<Op>) -> List<str>:
+  mut out: List<str> = []
+  for o in ops:
+    now out.push(o.path)
+  out
+
+// Whether a route refuses `req`'s body: a request other than GET or HEAD
+// that has a body whose Content-Type is not JSON. A form that a page on
+// another site posts is never JSON, so it is refused before any handler
+// runs (and its `Origin` is refused before that).
+fn refusesBody(req: Request) -> bool:
+  if req.method == "GET" or req.method == "HEAD" or req.body.length() == 0: return false
+  not isJson(req.header("content-type"))
+
+// Whether a Content-Type is JSON: `application/json`, with any parameters,
+// without ASCII case.
+fn isJson(content_type: str | null) -> bool:
+  t = content_type ?: return false
+  let media = t
+  at = t.indexOf(";")
+  if at is int: now media = t.slice(0, at) ?: t
+  media.trim().lower() == "application/json"
+
+// The body as the text of one JSON object; an empty body is `{}`.
+fn objectText(body: Bytes) -> str | http.Problem:
+  if body.length() == 0: return "{}"
+  text = body.text()
+  if text is Utf8Error: return problem(400, "malformed_json", "the body is not UTF-8")
+  doc = json.parseStrict(text)
+  if doc is json.JsonError:
+    return problem(400, "malformed_json", "the body is not JSON: " + doc.message)
+  if doc.kind(doc.root()) != "object":
+    return problem(422, "invalid_request", "the arguments are one JSON object")
+  text
+
+// A GET's query parameters as a JSON object of strings; the last of a
+// repeated name wins.
+fn queryArgs(query: List<Param>) -> str:
+  mut names: List<str> = []
+  mut values = Map<str, str>()
+  for p in query:
+    if not values.has(p.name): now names.push(p.name)
+    now values[p.name] = p.value
+  let out = "{"
+  for name in names:
+    if out != "{": now out = out + ","
+    now out = out + http.jsonString(name) + ":" + http.jsonString(values.get(name) ?: "")
+  out + "}"
+
+// An app with no routes and no middleware, serving `ops` at
+// `/api/v<major>` and `/mcp/v<major>`, where the major is the first number
+// of `version`. `auth` is its auth choice: `web.requireAuth()` or
+// `web.noAuth(why)`; an app that states neither does not compile.
+pub fn app(name: str, version: str, ops: List<Op>, auth: AuthChoice) -> App:
+  let major = version
+  at = version.indexOf(".")
+  if at is int: now major = version.slice(0, at) ?: version
+  App(
+    name: name
+    version: version
+    instructions: ""
+    ops: ops
+    router: router()
+    api_path: "/api/v" + major
+    mcp_path: "/mcp/v" + major
+    allowed_origins: []
+    problem_base: ""
+    chain: []
+    count: 0
+    require_auth: auth.require
+    no_auth_why: auth.why
+  )

@@ -1,0 +1,853 @@
+// ---------------------------------------------------------------------
+// RSA signatures, RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8017, sections
+// 8.2 and 9.2; JOSE's RS256, RFC 7518 section 3.3), the `crypto` unit's
+// sixth part: a signature by a two-prime private key of 2048, 3072 or
+// 4096 bits, and the check of a signature by a public key. Written for
+// this unit from public designs:
+// 1. numbers as 64-bit limbs, least significant first, of a length the
+//    key's size sets (`n` limbs: 32, 48 or 64 for the modulus, half that
+//    for a prime), in Montgomery form (R = 2^(64n)), with Montgomery's
+//    product in the CIOS order (Koc, Acar and Kaliski, 1996) on 128-bit
+//    products, as runtime/crypto-p256.lsc's `montMul` has it for four
+//    limbs, and its carries (`mac`, `addCarry`, `subBorrow`);
+// 2. the signature by the Chinese remainder theorem (RFC 8017, section
+//    5.1.2, 2.b): s_p = m^dp mod p and s_q = m^dq mod q, then
+//    h = qInv (s_p - s_q) mod p and s = s_q + q h;
+// 3. each secret power, m^dp, m^dq and Fermat's r^(p - 2), with a fixed
+//    window of 4 bits over the exponent's full length, leading zeros
+//    included, each window read from a table of x^0 to x^15 by masks over
+//    every entry, as P-256's `ptMul` reads its points;
+// 4. base blinding in each half: m r^e is raised to dp, which gives
+//    m^dp r (e dp = 1 mod p - 1), and r^-1 = r^(p - 2) takes r off, so the
+//    power never runs on the message itself. r comes from RFC 6979's
+//    HMAC-DRBG (crypto-p256.lsc's `drbgMix` and `drbgNext`) seeded with
+//    the SHA-256 of the key's secret parts and the message's digest: the
+//    `crypto` namespace holds no `random` capability, and a value that
+//    no one without the key can predict is what blinding needs. The same
+//    key and message give the same r, and the signature, which PKCS #1
+//    v1.5 makes deterministic, does not depend on it;
+// 5. the key's parts checked: each secret INTEGER DER's positive,
+//    minimal one (`rsaFieldWellFormed`), n = p q, e dp = 1 mod p - 1,
+//    e dq = 1 mod q - 1 and q qInv = 1 mod p (`rsaCongruent`), as node
+//    checks them;
+//    and the fault check: the signature is raised to e modulo n and
+//    compared with the encoded message before it leaves the unit (the
+//    Bellcore attack, Boneh, DeMillo and Lipton, 1997). A key whose parts
+//    agree always passes it; a fault in the arithmetic does not. A
+//    signature that fails gives verdict 0 and an output of zeros. The
+//    end-to-end vectors do not isolate the n = p q and q qInv = 1 mod p
+//    checks from the final check with e; tests/compiler_lsc2_secrets.rs
+//    isolates that one by a fault put in the signature.
+//
+// Constant time: no branch and no memory index from p, q, dp, dq, qInv,
+// r, a blinded value or a power. Loops and branches count limbs, bits,
+// windows and table entries, which the key's size sets and are public;
+// e, n, the message and the signature are public. Each choice from a
+// secret is a mask through `hiddenMask64`, and each bit a test gives
+// passes through `hidden` (crypto-p256.lsc) before it meets another
+// value. d, which PKCS #1 holds too, is not used for signing: the CRT
+// parts sign, and only d's first two bytes are read, for its encoding's
+// check, with no branch on them.
+//
+// Memory: a 4096-bit key's numbers fill about 16 KiB, more than the
+// 8,192 bytes below the entry's frame that `wipeBelow` zeroes. So the
+// numbers live in a workspace past the output, in the buffer the lowering
+// makes for it (lower_crypto.lsc, `cryptoRsa`: ten times the key's
+// length and 16,400 bytes more), which is a secret's buffer; the step
+// zeroes the workspace before it returns. Only a product's working limbs and the like are in
+// frames: 1,048 bytes in `rsaMontMul`, the most, and 520 in
+// `rsaCongruent`.
+//
+// Op 1 receives a private key's PKCS #1 DER and a public layout: a
+// loader's result is a secret's buffer the unit made (op 3 or 4), but a
+// direct `rs256Sign` call may pass ordinary `Bytes`. The layout, which the
+// hidden module read from the DER's structure (compiler/lsc2/carried/
+// crypto.lsc, `rsaLayout`), is k, then where n's and e's values and the
+// secret INTEGERs' contents are, n, e, d, p, q, dp, dq and qInv
+// (`rsaLayoutValid`). The unit reads n, e, p, q, dp, dq and qInv into
+// limbs; it checks only the stored d's encoding, and d is not used for
+// signing. So no copy of a secret number is made outside it. A public
+// key comes packed, as n (k bytes) and e (8), k + 8 bytes. k is 256, 384
+// or 512, and n has its top bit set.
+//
+// Ops 3 and 4 serve the loaders: op 3 decodes a PEM's base64 into a
+// secret's buffer, with no branch and no index from a character (the
+// characters to read are the layout's runs, which leave out the line
+// breaks; `rsaBase64`), and op 4 copies an RSAPrivateKey out of a
+// PKCS #8 DER into a secret's buffer of its own.
+
+// The limb at index i of a.
+fn rsaAt(a: Addr, i: int) -> Addr:
+  a.offset(i.mul(8, wrap))
+
+// n limbs of zero at a.
+fn rsaZero(a: Addr, n: int):
+  let i = 0
+  while i < n:
+    rsaAt(a, i).storeAligned(uint64, 0)
+    now i = i.add(1, wrap)
+
+fn rsaCopy(to: Addr, from: Addr, n: int):
+  rt.copy(to, from, n.mul(8, wrap).to(uint64, wrap))
+
+// The 8n big-endian bytes at b as n limbs at `to`.
+fn rsaFromBig(to: Addr, b: Addr, n: int):
+  let i = 0
+  while i < n:
+    rsaAt(to, i).storeAligned(uint64, loadBig(b.offset(n.sub(1, wrap).sub(i, wrap).mul(8, wrap))))
+    now i = i.add(1, wrap)
+
+// The n limbs at a as 8n big-endian bytes at `to`.
+fn rsaToBig(to: Addr, a: Addr, n: int):
+  let i = 0
+  while i < n:
+    to.offset(
+      n.sub(1, wrap).sub(i, wrap).mul(8, wrap)
+    ).store(uint64, swap64(rsaAt(a, i).loadAligned(uint64)))
+    now i = i.add(1, wrap)
+
+// The n limbs at `from` copied to `to` where `mask` is all ones, and `to`
+// left as it was where it is 0.
+fn rsaCmov(to: Addr, from: Addr, n: int, mask: uint64):
+  let i = 0
+  while i < n:
+    t = rsaAt(to, i).loadAligned(uint64)
+    f = rsaAt(from, i).loadAligned(uint64)
+    rsaAt(to, i).storeAligned(uint64, t.bitXor(t.bitXor(f).bitAnd(mask)))
+    now i = i.add(1, wrap)
+
+// 1 if the n limbs at a and at b are equal, else 0, every limb read.
+fn rsaEqual(a: Addr, b: Addr, n: int) -> uint64:
+  let x = uint64(0)
+  let i = 0
+  while i < n:
+    now x = x.bitOr(rsaAt(a, i).loadAligned(uint64).bitXor(rsaAt(b, i).loadAligned(uint64)))
+    now i = i.add(1, wrap)
+  h = hidden(x.shiftRight(32).bitOr(x.bitAnd(4294967295)))
+  hidden(h.sub(1, wrap).shiftRight(63))
+
+// 1 if the n limbs at a are below those at m, else 0: the borrow of
+// a - m, whose difference goes to `d`, n limbs.
+fn rsaBelow(d: Addr, a: Addr, m: Addr, n: int) -> uint64:
+  let borrow = uint64(0)
+  let i = 0
+  while i < n:
+    now borrow = subBorrow(
+      rsaAt(d, i)
+      rsaAt(a, i).loadAligned(uint64)
+      rsaAt(m, i).loadAligned(uint64)
+      borrow
+    )
+    now i = i.add(1, wrap)
+  hidden(borrow)
+
+// The 2n limbs of a * b at `out`, for a and b of n limbs each. `out` is
+// neither of them.
+fn rsaMul(out: Addr, a: Addr, b: Addr, n: int):
+  rsaZero(out, n.mul(2, wrap))
+  let i = 0
+  while i < n:
+    ai = rsaAt(a, i).loadAligned(uint64)
+    let c = uint64(0)
+    let j = 0
+    while j < n:
+      at = rsaAt(out, i.add(j, wrap))
+      now c = mac(at, at, ai, rsaAt(b, j).loadAligned(uint64), c)
+      now j = j.add(1, wrap)
+    rsaAt(out, i.add(n, wrap)).storeAligned(uint64, c)
+    now i = i.add(1, wrap)
+
+// -m^-1 mod 2^64 for an odd m0, the lowest limb of m: Newton's iteration
+// x = x (2 - m0 x), from x = m0, right to 3 bits for every odd m0, doubles
+// the bits that are right each time: 6, 12, 24, 48, then 96.
+fn rsaMontInverse(m0: uint64) -> uint64:
+  let x = m0
+  let i = 0
+  while i < 5:
+    now x = x.mul(uint64(2).sub(m0.mul(x, wrap), wrap), wrap)
+    now i = i.add(1, wrap)
+  uint64(0).sub(x, wrap)
+
+// a * b / R mod m, Montgomery's product, for n limbs, n at most 64, with
+// `minv` = -m^-1 mod 2^64, for one of a and b below m and the other
+// below R: the result is below m. The output may be a or b. It keeps
+// code of its own, with no branch; tests/compiler_lsc2_secrets.rs's
+// ctgrind run checks it.
+@noinline
+fn rsaMontMul(out: Addr, a: Addr, b: Addr, m: Addr, minv: uint64, n: int):
+  // t: n + 1 limbs, below 2R at the end of each round, and a spill word
+  // for the low limb of q * m + t, which is 0.
+  t = rt.scratch(uint64, 66)
+  spill = rsaAt(t, 65)
+  rsaZero(t, n.add(1, wrap))
+  tn = rsaAt(t, n)
+  last = rsaAt(t, n.sub(1, wrap))
+  m0 = m.loadAligned(uint64)
+  let i = 0
+  while i < n:
+    ai = rsaAt(a, i).loadAligned(uint64)
+    // t += a_i * b.
+    let c = uint64(0)
+    let j = 0
+    while j < n:
+      at = rsaAt(t, j)
+      now c = mac(at, at, ai, rsaAt(b, j).loadAligned(uint64), c)
+      now j = j.add(1, wrap)
+    top = addCarry(tn, tn.loadAligned(uint64), c, 0)
+    // t = (t + q * m) / 2^64, where q makes the sum a multiple of 2^64.
+    q = t.loadAligned(uint64).mul(minv, wrap)
+    now c = mac(spill, t, q, m0, 0)
+    now j = 1
+    while j < n:
+      now c = mac(rsaAt(t, j.sub(1, wrap)), rsaAt(t, j), q, rsaAt(m, j).loadAligned(uint64), c)
+      now j = j.add(1, wrap)
+    tn.storeAligned(uint64, top.add(addCarry(last, tn.loadAligned(uint64), c, 0), wrap))
+    now i = i.add(1, wrap)
+  // t is below 2m. Subtract m, and keep t where that borrows.
+  d = rt.scratch(uint64, 65)
+  let borrow = uint64(0)
+  let k = 0
+  while k < n:
+    now borrow = subBorrow(
+      rsaAt(d, k)
+      rsaAt(t, k).loadAligned(uint64)
+      rsaAt(m, k).loadAligned(uint64)
+      borrow
+    )
+    now k = k.add(1, wrap)
+  now borrow = subBorrow(rsaAt(d, n), tn.loadAligned(uint64), 0, borrow)
+  rsaCmov(d, t, n, hiddenMask64(borrow))
+  rsaCopy(out, d, n)
+
+// a + b mod m, for a and b below m, n limbs. The output may be a or b.
+// It keeps code of its own, with no branch.
+@noinline
+fn rsaModAdd(out: Addr, a: Addr, b: Addr, m: Addr, n: int):
+  r = rt.scratch(uint64, 64)
+  let carry = uint64(0)
+  let i = 0
+  while i < n:
+    now carry = addCarry(
+      rsaAt(r, i)
+      rsaAt(a, i).loadAligned(uint64)
+      rsaAt(b, i).loadAligned(uint64)
+      carry
+    )
+    now i = i.add(1, wrap)
+  // The sum is below 2m: subtract m, and keep the sum where that borrows.
+  d = rt.scratch(uint64, 64)
+  let borrow = uint64(0)
+  now i = 0
+  while i < n:
+    now borrow = subBorrow(
+      rsaAt(d, i)
+      rsaAt(r, i).loadAligned(uint64)
+      rsaAt(m, i).loadAligned(uint64)
+      borrow
+    )
+    now i = i.add(1, wrap)
+  spare = rt.scratch(uint64, 1)
+  now borrow = subBorrow(spare, carry, 0, borrow)
+  rsaCmov(d, r, n, hiddenMask64(borrow))
+  rsaCopy(out, d, n)
+
+// a - b mod m, for a and b below m, n limbs. The output may be a or b.
+// It keeps code of its own, with no branch.
+@noinline
+fn rsaModSub(out: Addr, a: Addr, b: Addr, m: Addr, n: int):
+  d = rt.scratch(uint64, 64)
+  let borrow = uint64(0)
+  let i = 0
+  while i < n:
+    now borrow = subBorrow(
+      rsaAt(d, i)
+      rsaAt(a, i).loadAligned(uint64)
+      rsaAt(b, i).loadAligned(uint64)
+      borrow
+    )
+    now i = i.add(1, wrap)
+  // a < b: add m back, masked.
+  back = hiddenMask64(borrow)
+  let carry = uint64(0)
+  now i = 0
+  while i < n:
+    now carry = addCarry(
+      rsaAt(out, i)
+      rsaAt(d, i).loadAligned(uint64)
+      rsaAt(m, i).loadAligned(uint64).bitAnd(back)
+      carry
+    )
+    now i = i.add(1, wrap)
+
+// R^2 mod m at `out`, n limbs, for an odd m above 1: 1 doubled modulo m
+// 128n times. Each doubling is `rsaModAdd`, with no branch.
+fn rsaRSquared(out: Addr, m: Addr, n: int):
+  rsaZero(out, n)
+  out.storeAligned(uint64, 1)
+  let i = 0
+  times = n.mul(128, wrap)
+  while i < times:
+    rsaModAdd(out, out, out, m, n)
+    now i = i.add(1, wrap)
+
+// a^e mod m in Montgomery form at `out`, for a in Montgomery form and the
+// public exponent e: a square for each of e's 64 bits, from the top, and
+// a product for each bit that is set. `one` is R mod m. `out` is not a.
+fn rsaPowPublic(out: Addr, a: Addr, e: uint64, m: Addr, minv: uint64, one: Addr, n: int):
+  rsaCopy(out, one, n)
+  let i = 63
+  while i >= 0:
+    rsaMontMul(out, out, out, m, minv, n)
+    if e.shiftRight(i.bitAnd(63)).bitAnd(1) == 1: rsaMontMul(out, out, a, m, minv, n)
+    now i = i.sub(1, wrap)
+
+// table[w] at `out`, n limbs, for w in 0..15: every entry is read, and
+// each kept or not by a mask from w. It keeps code of its own;
+// tests/compiler_lsc2_secrets.rs's ctgrind run checks it.
+@noinline
+fn rsaSelect(out: Addr, table: Addr, w: uint64, n: int):
+  rsaZero(out, n)
+  let i = 0
+  while i < 16:
+    // i ^ w is below 16, so (i ^ w) - 1 has its top bit set only when
+    // i = w. It goes through `hidden` first, so that the compiler cannot
+    // read that test of equality into the subtraction.
+    same = hidden(i.to(uint64, wrap).bitXor(w)).sub(1, wrap).shiftRight(63)
+    rsaCmov(out, rsaAt(table, i.mul(n, wrap)), n, hiddenMask64(same))
+    now i = i.add(1, wrap)
+
+// a^x mod m in Montgomery form at `out`, for a in Montgomery form and the
+// secret exponent x of `xn` limbs, every one of its 16 xn windows of 4
+// bits taken, from the top: four squares, then the product with the
+// window's entry of the table of a^0 to a^15, read by `rsaSelect`.
+// `table` holds 16n limbs and `chosen` n. `out` is not a.
+fn rsaPowSecret(
+  out: Addr
+  a: Addr
+  x: Addr
+  xn: int
+  m: Addr
+  minv: uint64
+  one: Addr
+  n: int
+  table: Addr
+  chosen: Addr
+):
+  rsaCopy(table, one, n)
+  rsaCopy(rsaAt(table, n), a, n)
+  let j = 2
+  while j < 16:
+    rsaMontMul(
+      rsaAt(table, j.mul(n, wrap))
+      rsaAt(table, j.sub(1, wrap).mul(n, wrap))
+      a
+      m
+      minv
+      n
+    )
+    now j = j.add(1, wrap)
+  rsaCopy(out, one, n)
+  let w = xn.mul(16, wrap).sub(1, wrap)
+  while w >= 0:
+    rsaMontMul(out, out, out, m, minv, n)
+    rsaMontMul(out, out, out, m, minv, n)
+    rsaMontMul(out, out, out, m, minv, n)
+    rsaMontMul(out, out, out, m, minv, n)
+    limb = rsaAt(x, w.shiftRight(4)).loadAligned(uint64)
+    nibble = limb.shiftRight(w.bitAnd(15).mul(4, wrap)).bitAnd(15)
+    rsaSelect(chosen, table, nibble, n)
+    rsaMontMul(out, out, chosen, m, minv, n)
+    now w = w.sub(1, wrap)
+
+// The 32-byte SHA-256 of the message at `digest`.
+fn rsaDigest(digest: Addr, message: Addr, size: int):
+  state = rt.scratch(uint64, 14)
+  sha256Init(state)
+  sha256Update(state, message, size)
+  sha256Final(state, digest)
+
+// SHA-256's DigestInfo prefix (RFC 8017, section 9.2, note 1), 19 bytes.
+fn rsaDigestInfo() -> Addr:
+  rt.table(
+    uint8,
+    [
+      0x30
+      0x31
+      0x30
+      0x0d
+      0x06
+      0x09
+      0x60
+      0x86
+      0x48
+      0x01
+      0x65
+      0x03
+      0x04
+      0x02
+      0x01
+      0x05
+      0x00
+      0x04
+      0x20
+    ]
+  )
+
+// EMSA-PKCS1-v1_5's encoding of the digest in k bytes at `em` (RFC 8017,
+// section 9.2): 00 01, k - 54 bytes of ff, 00, the DigestInfo prefix and
+// the digest.
+fn rsaEncode(em: Addr, k: int, digest: Addr):
+  em.store(uint8, 0)
+  em.offset(1).store(uint8, 1)
+  pad_end = k.sub(52, wrap)
+  let i = 2
+  while i < pad_end:
+    em.offset(i).store(uint8, 0xff)
+    now i = i.add(1, wrap)
+  em.offset(pad_end).store(uint8, 0)
+  rt.copy(em.offset(pad_end.add(1, wrap)), rsaDigestInfo(), 19)
+  rt.copy(em.offset(k.sub(32, wrap)), digest, 32)
+
+// The blinding values r_p and r_q, n limbs each at `rp` and `rq`, from
+// RFC 6979's HMAC-DRBG seeded with x, the SHA-256 of the `size` bytes of
+// the key's secret parts, as limbs, at `secrets`, and the 32-byte digest
+// (item 4).
+// Every 32 bytes of output is one more V; 8n is a multiple of 32.
+fn rsaBlinds(rp: Addr, rq: Addr, n: int, secrets: Addr, size: int, digest: Addr):
+  x = rt.scratch(uint8, 32)
+  rsaDigest(x, secrets, size)
+  k = rt.scratch(uint8, 32)
+  v = rt.scratch(uint8, 32)
+  let i = 0
+  while i < 32:
+    k.offset(i).store(uint8, 0)
+    v.offset(i).store(uint8, 1)
+    now i = i.add(1, wrap)
+  drbgMix(k, v, 0, x, digest, 1)
+  drbgMix(k, v, 1, x, digest, 1)
+  bytes = n.mul(8, wrap)
+  let at = 0
+  while at < bytes:
+    drbgNext(k, v)
+    rt.copy(rp.offset(at), v, 32)
+    now at = at.add(32, wrap)
+  now at = 0
+  while at < bytes:
+    drbgNext(k, v)
+    rt.copy(rq.offset(at), v, 32)
+    now at = at.add(32, wrap)
+
+// The workspace of one half of the signature, at w: eleven numbers of
+// n limbs, slots 0 to 10, R^2, R^3, R, 1, the message, r, m r^e, the
+// power, r^-1, p - 2 and the chosen entry, then the table's 16n limbs.
+fn rsaSlot(w: Addr, n: int, i: int) -> Addr:
+  rsaAt(w, n.mul(i, wrap))
+
+// How many limbs a half's workspace takes: 11n, then the table's 16n.
+fn rsaHalfLimbs(n: int) -> int:
+  n.mul(27, wrap)
+
+// m^x mod p, plain, at `out`, n limbs, for the prime p, the CRT exponent
+// x (dp or dq), the blinding value r below R, and the encoded message em
+// of 2n limbs (item 4): em mod p in Montgomery form, times r^e, raised
+// to x, times r^(p - 2). It leaves R^2 mod p in slot 0 of w and 1 in
+// slot 3, for the CRT's last step.
+fn rsaHalfPower(out: Addr, p: Addr, x: Addr, r: Addr, em: Addr, e: uint64, n: int, w: Addr):
+  minv = rsaMontInverse(p.loadAligned(uint64))
+  rsaRSquared(rsaSlot(w, n, 0), p, n)
+  rsaZero(rsaSlot(w, n, 3), n)
+  rsaSlot(w, n, 3).storeAligned(uint64, 1)
+  rsaMontMul(rsaSlot(w, n, 2), rsaSlot(w, n, 0), rsaSlot(w, n, 3), p, minv, n)
+  rsaMontMul(rsaSlot(w, n, 1), rsaSlot(w, n, 0), rsaSlot(w, n, 0), p, minv, n)
+  // em = hi R + lo, so em R mod p = hi R^3 / R + lo R^2 / R; hi and lo
+  // are below R, and R^3 and R^2 mod p below p.
+  rsaMontMul(rsaSlot(w, n, 4), rsaAt(em, n), rsaSlot(w, n, 1), p, minv, n)
+  rsaMontMul(rsaSlot(w, n, 6), em, rsaSlot(w, n, 0), p, minv, n)
+  rsaModAdd(rsaSlot(w, n, 4), rsaSlot(w, n, 4), rsaSlot(w, n, 6), p, n)
+  // The blinding value r R mod p, then (m r^e)^x = m^x r.
+  rsaMontMul(rsaSlot(w, n, 5), r, rsaSlot(w, n, 0), p, minv, n)
+  rsaPowPublic(rsaSlot(w, n, 6), rsaSlot(w, n, 5), e, p, minv, rsaSlot(w, n, 2), n)
+  rsaMontMul(rsaSlot(w, n, 6), rsaSlot(w, n, 4), rsaSlot(w, n, 6), p, minv, n)
+  rsaPowSecret(
+    rsaSlot(w, n, 7)
+    rsaSlot(w, n, 6)
+    x
+    n
+    p
+    minv
+    rsaSlot(w, n, 2)
+    n
+    rsaSlot(w, n, 11)
+    rsaSlot(w, n, 10)
+  )
+  // r^-1 = r^(p - 2), Fermat's inverse, p being prime.
+  let borrow = subBorrow(rsaSlot(w, n, 9), p.loadAligned(uint64), 2, 0)
+  let i = 1
+  while i < n:
+    now borrow = subBorrow(rsaAt(rsaSlot(w, n, 9), i), rsaAt(p, i).loadAligned(uint64), 0, borrow)
+    now i = i.add(1, wrap)
+  rsaPowSecret(
+    rsaSlot(w, n, 8)
+    rsaSlot(w, n, 5)
+    rsaSlot(w, n, 9)
+    n
+    p
+    minv
+    rsaSlot(w, n, 2)
+    n
+    rsaSlot(w, n, 11)
+    rsaSlot(w, n, 10)
+  )
+  rsaMontMul(out, rsaSlot(w, n, 7), rsaSlot(w, n, 8), p, minv, n)
+  rsaMontMul(out, out, rsaSlot(w, n, 3), p, minv, n)
+
+// 1 if s, nn limbs, is below n and s^e mod n is em, else 0: the public
+// operation of RFC 8017 (RSAVP1, section 5.2.2), and the check that
+// EMSA-PKCS1-v1_5's encoding of the message is what it gives. n, e, s
+// and em are public, once the signature leaves the unit. Its workspace,
+// at w: six numbers of nn limbs, R^2 mod n, R mod n, 1, the power, s in
+// Montgomery form and a spare.
+fn rsaPublicCheck(modulus: Addr, e: uint64, s: Addr, em: Addr, nn: int, w: Addr) -> uint64:
+  minv = rsaMontInverse(modulus.loadAligned(uint64))
+  rsaRSquared(rsaSlot(w, nn, 0), modulus, nn)
+  rsaZero(rsaSlot(w, nn, 2), nn)
+  rsaSlot(w, nn, 2).storeAligned(uint64, 1)
+  rsaMontMul(rsaSlot(w, nn, 1), rsaSlot(w, nn, 0), rsaSlot(w, nn, 2), modulus, minv, nn)
+  rsaMontMul(rsaSlot(w, nn, 4), s, rsaSlot(w, nn, 0), modulus, minv, nn)
+  rsaPowPublic(rsaSlot(w, nn, 3), rsaSlot(w, nn, 4), e, modulus, minv, rsaSlot(w, nn, 1), nn)
+  rsaMontMul(rsaSlot(w, nn, 3), rsaSlot(w, nn, 3), rsaSlot(w, nn, 2), modulus, minv, nn)
+  below = rsaBelow(rsaSlot(w, nn, 5), s, modulus, nn)
+  below.bitAnd(rsaEqual(rsaSlot(w, nn, 3), em, nn))
+
+// The modulus's length in bytes, k, of a packed public key of `size`
+// bytes, k + 8; 0 for another size.
+fn rsaModulusBytes(size: int) -> int:
+  let k = 0
+  if size == 264: now k = 256
+  if size == 392: now k = 384
+  if size == 520: now k = 512
+  k
+
+// The big-endian 32-bit number at a, as an `int`.
+fn rsaWord(a: Addr) -> int:
+  int(swap32(a.load(uint32)))
+
+// Where field i of a private key's layout starts in the key, and how many
+// bytes it is: n, e, d, p, q, dp, dq and qInv are fields 0 to 7.
+fn rsaFieldFrom(layout: Addr, i: int) -> int:
+  rsaWord(layout.offset(i.mul(8, wrap).add(8, wrap)))
+
+fn rsaFieldSize(layout: Addr, i: int) -> int:
+  rsaWord(layout.offset(i.mul(8, wrap).add(12, wrap)))
+
+// The most bytes field i's value may be, for a k-byte modulus: k for n
+// and d, 8 for e, k / 2 for the CRT parts; a secret field's content may
+// be one byte more, a leading 00.
+fn rsaFieldWidth(i: int, k: int) -> int:
+  if i == 0 or i == 2: return k
+  if i == 1: return 8
+  k.shiftRight(1)
+
+// k, the modulus's length in bytes, of the 72-byte layout of a private
+// key of `size` bytes, or 0 when k is not 256, 384 or 512, or a field is
+// empty, longer than its width (a secret field's width and one byte) or
+// past the key's end. All public.
+fn rsaLayoutValid(layout: Addr, size: int) -> int:
+  k = loadBig(layout).to(int, wrap)
+  if k != 256 and k != 384 and k != 512: return 0
+  let i = 0
+  while i < 8:
+    from = rsaFieldFrom(layout, i)
+    length = rsaFieldSize(layout, i)
+    // A secret field may have a leading 00 past its width, which
+    // `rsaFieldWellFormed` checks; n and e come as their values alone.
+    let widest = rsaFieldWidth(i, k)
+    if i >= 2: now widest = widest.add(1, wrap)
+    if length < 1 or length > widest: return 0
+    if from < 0 or from > size or length > size.sub(from, wrap): return 0
+    now i = i.add(1, wrap)
+  k
+
+// Field i of the key at `key`, as n limbs at `to`: its bytes, big-endian,
+// right-aligned, a leading byte past the field's width (an INTEGER's 00,
+// which `rsaFieldWellFormed` checks) left out. The positions are the
+// layout's, public; each byte is read and placed whatever its value.
+fn rsaField(to: Addr, n: int, key: Addr, layout: Addr, i: int):
+  rsaZero(to, n)
+  let from = rsaFieldFrom(layout, i)
+  let length = rsaFieldSize(layout, i)
+  if length > n.mul(8, wrap):
+    now from = from.add(1, wrap)
+    now length = length.sub(1, wrap)
+  let j = 0
+  while j < length:
+    byte = uint64(key.offset(from.add(length, wrap).sub(1, wrap).sub(j, wrap)).load(uint8))
+    limb = rsaAt(to, j.shiftRight(3))
+    limb.storeAligned(
+      uint64
+      limb.loadAligned(uint64).bitOr(byte.shiftLeft(j.bitAnd(7).mul(8, wrap), wrap))
+    )
+    now j = j.add(1, wrap)
+
+// 1 if secret field i of the key, of k-byte modulus, is DER's positive,
+// minimal INTEGER, else 0, with no branch on its bytes: its first byte
+// below 0x80; not 0 alone, the INTEGER zero; a first byte of 0 only
+// before one of 0x80 or more; and a first byte of 0 where the field is a
+// byte longer than its width. The lengths are public.
+fn rsaFieldWellFormed(key: Addr, layout: Addr, i: int, k: int) -> uint64:
+  from = rsaFieldFrom(layout, i)
+  length = rsaFieldSize(layout, i)
+  first = hidden(uint64(key.offset(from).load(uint8)))
+  first_zero = hidden(first.sub(1, wrap).shiftRight(63))
+  let ok = hidden(first.shiftRight(7).bitXor(1))
+  // A single byte of 0 is zero, which is not positive.
+  if length == 1:
+    now ok = ok.bitAnd(first_zero.bitXor(1))
+  if length > 1:
+    second = hidden(uint64(key.offset(from.add(1, wrap)).load(uint8)))
+    // A leading 0 is minimal only before a byte with its top bit set.
+    now ok = ok.bitAnd(hidden(first_zero.bitAnd(second.shiftRight(7).bitXor(1)).bitXor(1)))
+  if length > rsaFieldWidth(i, k): now ok = ok.bitAnd(first_zero)
+  ok
+
+// 1 if the n limbs at a are all zero, else 0, every limb read.
+fn rsaIsZero(a: Addr, n: int) -> uint64:
+  let x = uint64(0)
+  let i = 0
+  while i < n:
+    now x = x.bitOr(rsaAt(a, i).loadAligned(uint64))
+    now i = i.add(1, wrap)
+  h = hidden(x.shiftRight(32).bitOr(x.bitAnd(4294967295)))
+  hidden(h.sub(1, wrap).shiftRight(63))
+
+// 1 if e x = 1 mod m - 1, for the prime m and the CRT exponent x, n limbs
+// each, else 0: e x - 1, n + 1 limbs, reduced modulo m - 1 a bit at a
+// time, from the top, each step a doubling, the bit, and a masked
+// subtraction. `w` holds 3n + 1 limbs: e x - 1, the remainder and m - 1.
+fn rsaCongruent(x: Addr, e: uint64, m: Addr, n: int, w: Addr) -> uint64:
+  big = w
+  rest = rsaAt(w, n.add(1, wrap))
+  less = rsaAt(rest, n)
+  rsaCopy(less, m, n)
+  less.storeAligned(uint64, less.loadAligned(uint64).bitAnd(0xfffffffffffffffe))
+  rsaZero(big, n.add(1, wrap))
+  let c = uint64(0)
+  let i = 0
+  while i < n:
+    at = rsaAt(big, i)
+    now c = mac(at, at, rsaAt(x, i).loadAligned(uint64), e, c)
+    now i = i.add(1, wrap)
+  rsaAt(big, n).storeAligned(uint64, c)
+  let borrow = uint64(1)
+  now i = 0
+  while i <= n:
+    at = rsaAt(big, i)
+    now borrow = subBorrow(at, at.loadAligned(uint64), 0, borrow)
+    now i = i.add(1, wrap)
+  rsaZero(rest, n)
+  d = rt.scratch(uint64, 64)
+  spare = rt.scratch(uint64, 1)
+  let bit = n.add(1, wrap).mul(64, wrap).sub(1, wrap)
+  while bit >= 0:
+    let carry = rsaAt(
+      big
+      bit.shiftRight(6)
+    ).loadAligned(uint64).shiftRight(bit.bitAnd(63)).bitAnd(1)
+    now i = 0
+    while i < n:
+      at = rsaAt(rest, i)
+      limb = at.loadAligned(uint64)
+      at.storeAligned(uint64, limb.shiftLeft(1, wrap).bitOr(carry))
+      now carry = limb.shiftRight(63)
+      now i = i.add(1, wrap)
+    let under = uint64(0)
+    now i = 0
+    while i < n:
+      now under = subBorrow(
+        rsaAt(d, i)
+        rsaAt(rest, i).loadAligned(uint64)
+        rsaAt(less, i).loadAligned(uint64)
+        under
+      )
+      now i = i.add(1, wrap)
+    now under = subBorrow(spare, carry, 0, under)
+    // The remainder was below m - 1, so twice it and the bit is below
+    // 2 (m - 1): take m - 1 off where that does not borrow.
+    rsaCmov(rest, d, n, hiddenMask64(under.bitXor(1)))
+    now bit = bit.sub(1, wrap)
+  rsaIsZero(rest, n)
+
+// The signature of the message by the private key at `key`, a PKCS #1
+// DER of k-byte modulus whose fields `layout` places, at `out`, k bytes,
+// with the workspace after it; 1 if each secret INTEGER is well formed
+// (`rsaFieldWellFormed`), the key's parts agree (item 5) and the
+// signature passes the check with e, else 0, and k bytes of zero.
+fn rsaSign(out: Addr, key: Addr, layout: Addr, k: int, message: Addr, size: int) -> uint64:
+  nn = k.shiftRight(3)
+  n = nn.shiftRight(1)
+  ws = out.offset(k)
+  modulus = rsaAt(ws, 0)
+  em = rsaAt(ws, nn)
+  s = rsaAt(ws, nn.mul(2, wrap))
+  product = rsaAt(ws, nn.mul(3, wrap))
+  embytes = rsaAt(ws, nn.mul(4, wrap))
+  p = rsaAt(ws, nn.mul(5, wrap))
+  q = rsaAt(p, n)
+  dp = rsaAt(p, n.mul(2, wrap))
+  dq = rsaAt(p, n.mul(3, wrap))
+  qinv = rsaAt(p, n.mul(4, wrap))
+  rp = rsaAt(p, n.mul(5, wrap))
+  rq = rsaAt(p, n.mul(6, wrap))
+  sp = rsaAt(p, n.mul(7, wrap))
+  sq = rsaAt(p, n.mul(8, wrap))
+  h = rsaAt(p, n.mul(9, wrap))
+  halves = rsaAt(p, n.mul(10, wrap))
+  check = rsaAt(halves, rsaHalfLimbs(n))
+  parts = rsaAt(check, nn.mul(6, wrap))
+  // 11 nn + 40 n + 1 limbs: 31 k + 8 bytes, 32 k + 8 with the output's
+  // k, at most 16,392: the lowering's output has 16,400 bytes more than
+  // ten times the key's length.
+  used = nn.mul(11, wrap).add(n.mul(40, wrap), wrap).add(1, wrap)
+  rsaField(modulus, nn, key, layout, 0)
+  e_limb = rt.scratch(uint64, 1)
+  rsaField(e_limb, 1, key, layout, 1)
+  e = e_limb.loadAligned(uint64)
+  rsaField(p, n, key, layout, 3)
+  rsaField(q, n, key, layout, 4)
+  rsaField(dp, n, key, layout, 5)
+  rsaField(dq, n, key, layout, 6)
+  rsaField(qinv, n, key, layout, 7)
+  digest = rt.scratch(uint8, 32)
+  rsaDigest(digest, message, size)
+  rsaEncode(embytes, k, digest)
+  rsaFromBig(em, embytes, nn)
+  // Each secret INTEGER well formed; n = p q, e dp = 1 mod p - 1 and
+  // e dq = 1 mod q - 1.
+  let verdict = uint64(1)
+  let f = 2
+  while f < 8:
+    now verdict = verdict.bitAnd(rsaFieldWellFormed(key, layout, f, k))
+    now f = f.add(1, wrap)
+  rsaMul(product, p, q, n)
+  now verdict = verdict.bitAnd(rsaEqual(product, modulus, nn))
+  now verdict = verdict.bitAnd(rsaCongruent(dp, e, p, n, parts))
+  now verdict = verdict.bitAnd(rsaCongruent(dq, e, q, n, parts))
+  // p, q, dp, dq and qInv are the 5n limbs from p.
+  rsaBlinds(rp, rq, n, p, n.mul(40, wrap), digest)
+  w = halves
+  rsaHalfPower(sq, q, dq, rq, em, e, n, w)
+  // p's half last, so that w keeps R^2 mod p.
+  rsaHalfPower(sp, p, dp, rp, em, e, n, w)
+  // h = qInv (s_p - s_q) mod p, in Montgomery form, then plain. s_q is
+  // below q, so below R; qInv is below R too.
+  minv = rsaMontInverse(p.loadAligned(uint64))
+  rsaMontMul(rsaSlot(w, n, 6), sq, rsaSlot(w, n, 0), p, minv, n)
+  rsaMontMul(rsaSlot(w, n, 7), sp, rsaSlot(w, n, 0), p, minv, n)
+  rsaModSub(rsaSlot(w, n, 7), rsaSlot(w, n, 7), rsaSlot(w, n, 6), p, n)
+  rsaMontMul(rsaSlot(w, n, 6), qinv, rsaSlot(w, n, 0), p, minv, n)
+  rsaMontMul(h, rsaSlot(w, n, 7), rsaSlot(w, n, 6), p, minv, n)
+  rsaMontMul(h, h, rsaSlot(w, n, 3), p, minv, n)
+  // q qInv = 1 mod p: q R mod p, then times qInv over R, against 1.
+  rsaMontMul(rsaSlot(w, n, 6), q, rsaSlot(w, n, 0), p, minv, n)
+  rsaMontMul(rsaSlot(w, n, 7), rsaSlot(w, n, 6), qinv, p, minv, n)
+  now verdict = verdict.bitAnd(rsaEqual(rsaSlot(w, n, 7), rsaSlot(w, n, 3), n))
+  // s = s_q + q h, below q + q (p - 1) = n.
+  rsaMul(s, q, h, n)
+  let carry = uint64(0)
+  let i = 0
+  while i < nn:
+    add = if i < n: rsaAt(sq, i).loadAligned(uint64) else: uint64(0)
+    now carry = addCarry(rsaAt(s, i), rsaAt(s, i).loadAligned(uint64), add, carry)
+    now i = i.add(1, wrap)
+  // The fault check, then the signature, or zeros where it failed.
+  now verdict = verdict.bitAnd(rsaPublicCheck(modulus, e, s, em, nn, check))
+  keep = hiddenMask64(verdict)
+  now i = 0
+  while i < nn:
+    rsaAt(s, i).storeAligned(uint64, rsaAt(s, i).loadAligned(uint64).bitAnd(keep))
+    now i = i.add(1, wrap)
+  rsaToBig(out, s, nn)
+  rsaZero(ws, used)
+  verdict
+
+// The value of a standard base64 character (RFC 4648, section 4), and in
+// `valid`'s low bit 1 if it is one, as crypto-p256.lsc's
+// `base64UrlValue`, with `+` and `/` for `-` and `_`.
+fn rsaBase64Value(byte: uint64, valid: Addr) -> uint64:
+  c = hidden(byte)
+  upper = charIn(c, 65, 90)
+  lower = charIn(c, 97, 122)
+  digit = charIn(c, 48, 57)
+  plus = charIn(c, 43, 43)
+  slash = charIn(c, 47, 47)
+  let value = c.sub(65, wrap).bitAnd(hiddenMask64(upper))
+  now value = value.bitOr(c.sub(71, wrap).bitAnd(hiddenMask64(lower)))
+  now value = value.bitOr(c.add(4, wrap).bitAnd(hiddenMask64(digit)))
+  now value = value.bitOr(uint64(62).bitAnd(hiddenMask64(plus)))
+  now value = value.bitOr(uint64(63).bitAnd(hiddenMask64(slash)))
+  valid.storeAligned(uint64, hidden(upper.bitOr(lower).bitOr(digit).bitOr(plus).bitOr(slash)))
+  value.bitAnd(63)
+
+// Op 3: the base64 of the `runs` runs that `layout` places in `text`, of
+// `size` bytes, decoded at `out`: each run a 4-byte start and a 4-byte
+// length, the lines of a PEM's body with their breaks and its `=`
+// padding left out. Each character is decoded with no branch and no
+// index from it; where each byte goes depends only on how many
+// characters came before, which is public. 1 if every character is
+// base64 and the last one's unused bits are 0, else 0 and an output of
+// zeros; the decoded length at `length`.
+fn rsaBase64(out: Addr, text: Addr, size: int, layout: Addr, runs: int, length: Addr) -> uint64:
+  let ok = uint64(1)
+  let bits = uint64(0)
+  let held = 0
+  let at = 0
+  valid = rt.scratch(uint64, 1)
+  let r = 0
+  while r < runs:
+    from = rsaWord(layout.offset(r.mul(8, wrap)))
+    count = rsaWord(layout.offset(r.mul(8, wrap).add(4, wrap)))
+    if from < 0 or count < 0 or from > size or count > size.sub(from, wrap): return 0
+    let j = 0
+    while j < count:
+      value = rsaBase64Value(uint64(text.offset(from.add(j, wrap)).load(uint8)), valid)
+      now ok = ok.bitAnd(valid.loadAligned(uint64))
+      now bits = bits.shiftLeft(6, wrap).bitOr(value).bitAnd(0xffff)
+      now held = held.add(6, wrap)
+      if held >= 8:
+        now held = held.sub(8, wrap)
+        out.offset(at).store(uint8, bits.shiftRight(held).bitAnd(255).to(uint8, wrap))
+        now at = at.add(1, wrap)
+      now j = j.add(1, wrap)
+    now r = r.add(1, wrap)
+  // The last character's unused bits must be 0, as a strict decoder has
+  // it, so each text has one decoding.
+  unused = bits.bitAnd(uint64(1).shiftLeft(held, wrap).sub(1, wrap))
+  now ok = ok.bitAnd(hidden(hidden(unused).sub(1, wrap).shiftRight(63)))
+  keep = hiddenMask64(ok).bitAnd(255)
+  let i = 0
+  while i < at:
+    out.offset(i).store(uint8, uint64(out.offset(i).load(uint8)).bitAnd(keep).to(uint8, wrap))
+    now i = i.add(1, wrap)
+  length.store(int, at)
+  ok
+
+// 1 if the k bytes at `signature` are a signature of the message by the
+// public key at `key`, else 0, with the workspace at `ws`. Every input
+// is public.
+fn rsaVerify(ws: Addr, key: Addr, k: int, message: Addr, size: int, signature: Addr) -> uint64:
+  nn = k.shiftRight(3)
+  modulus = rsaAt(ws, 0)
+  em = rsaAt(ws, nn)
+  s = rsaAt(ws, nn.mul(2, wrap))
+  embytes = rsaAt(ws, nn.mul(3, wrap))
+  check = rsaAt(ws, nn.mul(4, wrap))
+  rsaFromBig(modulus, key, nn)
+  e = loadBig(key.offset(k))
+  rsaFromBig(s, signature, nn)
+  digest = rt.scratch(uint8, 32)
+  rsaDigest(digest, message, size)
+  rsaEncode(embytes, k, digest)
+  rsaFromBig(em, embytes, nn)
+  verdict = rsaPublicCheck(modulus, e, s, em, nn, check)
+  rsaZero(ws, nn.mul(10, wrap))
+  verdict

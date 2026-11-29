@@ -1,0 +1,450 @@
+// twoproc_test: two processes on one database file (docs/wal.md, "Tests",
+// item 6). The suite starts a peer, this same program run with `--peer`,
+// which runs each line it reads on its own connection and answers with
+// one line. The two processes then take turns, so most cases show what
+// one process's locks do to the other's statements: in rollback mode
+// SQLite's byte-range locks (os_unix.c), in WAL mode the pin
+// (docs/wal.md, "The pin"). reprepareCases uses two connections in this
+// process only. Native only: on node every lock succeeds.
+import sqlite/api
+import sqlite/os
+import check
+import disk
+import registry
+
+pub fn run[log, fs, proc, args, random](dir: str) -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  exe = args.executable()
+  if exe is null: return await same(counts, "peer", "no executable", "a path")
+  path = dir + "/two.db"
+  started <= proc.start(exe, args: ["--peer", path])
+  if started is IoError: return await same(counts, "peer", started.message, "started")
+  p = started
+  mut talk = Talk(path: path, lost: false)
+  now counts <= rollbackCases(counts, p, mut talk)
+  now counts <= closeCases(counts, p, mut talk)
+  now counts <= cacheCases(counts, p, mut talk)
+  now counts <= reprepareCases(counts, mut talk)
+  now counts <= walCases(counts, p, mut talk)
+  // A lost peer may never read its input to the end, so it is stopped.
+  if talk.lost:
+    now p.kill()
+  now p.stdin.close()
+  code <= p.wait()
+  await same(counts, "peer: exits", waitText(code), "0")
+
+fn same[log](counts: check.Counts, name: str, got: str, want: str) -> check.Counts:
+  check.tally(counts, check.same("twoproc", name, got, want).await)
+
+fn waitText(code: int | IoError) -> str:
+  if code is IoError: return code.message
+  code.text()
+
+fn errText(e: api.SqlError) -> str:
+  f'${api.errorCode(e)}: ${api.errorMessage(e)}'
+
+fn execText(r: null | api.SqlError) -> str:
+  if r is api.SqlError: return errText(r)
+  "ok"
+
+// Each row's columns as text, joined by commas, rows by spaces.
+fn rowsText(r: api.Rows | api.SqlError) -> str:
+  if r is api.SqlError: return errText(r)
+  mut rows: List<str> = []
+  for row in r.rows:
+    let s = ""
+    let i = 0
+    while i < row.length():
+      t = row.text(i) ?: "NULL"
+      now s = if i == 0: t else: s + "," + t
+      now i = i.add(1, saturate)
+    now rows.push(s)
+  if rows.length() == 0: return "no rows"
+  let out = ""
+  for s in rows:
+    now out = if out == "": s else: out + " " + s
+  out
+
+// The turns with the peer, over the database at `path`. The peer is lost
+// after an answer that fails or does not come in time; no line goes to it
+// after that, as a late answer would shift every answer after it.
+struct Talk:
+  path: str
+  mut lost: bool
+
+// One line to the peer, and its answer. The two take turns, so nothing
+// follows the answer's newline. The answer is decoded only when whole, as
+// a read can end inside a character.
+fn ask(p: Process, mut talk: Talk, line: str) -> str:
+  if talk.lost: return "peer: lost"
+  w <= p.stdin.write((line + "\n").bytes())
+  if w is IoError:
+    now talk.lost = true
+    return "peer: " + w.message
+  mut got = Bytes.withCapacity(64)
+  while not endsLine(got):
+    chunk <= p.stdout.read(max: 4096, timeout_ms: 20000)
+    if chunk is null:
+      now talk.lost = true
+      return "peer: closed"
+    if chunk is IoError:
+      now talk.lost = true
+      return "peer: " + chunk.message
+    now got.append(chunk)
+  t = (got.slice(0, got.length().sub(1, saturate)) ?: Bytes.withCapacity(0)).text()
+  if t is Utf8Error: return "peer: not UTF-8"
+  t
+
+// Whether b's last byte is a newline.
+fn endsLine(b: Bytes) -> bool:
+  last = b.get(b.length().sub(1, saturate))
+  if last is null: return false
+  last == 10
+
+// Each line to the peer in turn; the answers, joined by "; ".
+fn askAll(p: Process, mut talk: Talk, lines: List<str>) -> str:
+  let out = ""
+  for line in lines:
+    a <= ask(p, mut talk, line)
+    now out = if out == "": a else: out + "; " + a
+  out
+
+// The parts, joined by "; ".
+fn joined(parts: List<str>) -> str:
+  let out = ""
+  for s in parts:
+    now out = if out == "": s else: out + "; " + s
+  out
+
+fn locked(r: registry.Registry) -> str:
+  n <= r.count()
+  n.text() + " locked"
+
+fn withLocks(r: registry.Registry) -> disk.OpenOptions:
+  mut o = disk.options()
+  now o.locks = registry.table(r) as os.LockTable
+  o
+
+// Rollback mode: a second writer is busy, and a reader holds off a
+// writer's commit, each way across the two processes; each sees the
+// other's commits.
+fn rollbackCases[log, fs, random](start: check.Counts, p: Process, mut talk: Talk) -> check.Counts:
+  let counts = start
+  path = talk.path
+  r = registry.newRegistry()
+  d <= disk.openDatabase(path, withLocks(r))
+  if d is api.SqlError: return await same(counts, "rollback: open", errText(d), "a database")
+  mut db = d
+  made = now db.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+  p1 <= askAll(p, mut talk, ["open", "BEGIN IMMEDIATE"])
+  w1 = now db.exec("INSERT INTO t VALUES(2)")
+  q1 = now db.query("SELECT count(*) FROM t", [])
+  p2 <= askAll(p, mut talk, ["INSERT INTO t VALUES(3)", "COMMIT"])
+  w2 = now db.exec("INSERT INTO t VALUES(2)")
+  q2 = now db.query("SELECT group_concat(a) FROM t", [])
+  p3 <= ask(p, mut talk, "? SELECT group_concat(a) FROM t")
+  now counts <= same(
+    counts
+    "rollback: a writer there keeps a writer here out until it commits"
+    joined([execText(made), p1, execText(w1), rowsText(q1), p2, execText(w2), rowsText(q2), p3])
+    "ok; ok; ok; 5: database is locked; 1; ok; ok; ok; 1,3,2; 1,3,2"
+  )
+  p4 <= askAll(p, mut talk, ["BEGIN", "? SELECT count(*) FROM t"])
+  w3 = now db.exec("INSERT INTO t VALUES(4)")
+  q3 = now db.query("SELECT count(*) FROM t", [])
+  p5 <= askAll(p, mut talk, ["? SELECT count(*) FROM t", "COMMIT"])
+  w4 = now db.exec("INSERT INTO t VALUES(4)")
+  p6 <= ask(p, mut talk, "? SELECT count(*) FROM t")
+  now counts <= same(
+    counts
+    "rollback: a reader there holds off a commit here"
+    joined([p4, execText(w3), rowsText(q3), p5, execText(w4), p6])
+    "ok; 3; 5: database is locked; 3; 3; ok; ok; 4"
+  )
+  b1 = now db.exec("BEGIN; SELECT count(*) FROM t")
+  p7 <= askAll(p, mut talk, ["INSERT INTO t VALUES(5)", "? SELECT count(*) FROM t"])
+  e1 = now db.exec("COMMIT")
+  p8 <= ask(p, mut talk, "INSERT INTO t VALUES(5)")
+  now counts <= same(
+    counts
+    "rollback: a reader here holds off a commit there"
+    joined([execText(b1), p7, execText(e1), p8])
+    "ok; 5: database is locked; 4; ok; ok"
+  )
+  now db.close()
+  pc <= ask(p, mut talk, "close")
+  now counts <= same(counts, "rollback: closed", pc + "; " + locked(r).await, "ok; 0 locked")
+  counts
+
+// The held-back close (lightscript docs/file-handle.md, "Native", item 5):
+// a connection here closes while another here holds RESERVED, and the
+// process keeps its lock, so the peer stays out.
+fn closeCases[log, fs, random](start: check.Counts, p: Process, mut talk: Talk) -> check.Counts:
+  let counts = start
+  path = talk.path
+  r = registry.newRegistry()
+  o = withLocks(r)
+  first <= disk.openDatabase(path, o)
+  if first is api.SqlError: return await same(counts, "close: open", errText(first), "a database")
+  mut a = first
+  second <= disk.openDatabase(path, o)
+  if second is api.SqlError:
+    now a.close()
+    return await same(counts, "close: a second open", errText(second), "a database")
+  mut b = second
+  began = now a.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(6)")
+  read = now b.query("SELECT count(*) FROM t", [])
+  now b.close()
+  p1 <= askAll(p, mut talk, ["open", "BEGIN IMMEDIATE", "? SELECT count(*) FROM t"])
+  done = now a.exec("COMMIT")
+  p2 <= askAll(p, mut talk, ["BEGIN IMMEDIATE", "? SELECT count(*) FROM t", "COMMIT"])
+  // Read while `a` is still open: once its COMMIT is done, an idle
+  // connection holds nothing. After the last close the registry drops the
+  // file, so a later read can't show a lock left behind.
+  open_held <= locked(r)
+  now a.close()
+  pc <= ask(p, mut talk, "close")
+  now counts <= same(
+    counts
+    "close: a close here keeps another connection's RESERVED"
+    joined(
+      [execText(began), rowsText(read), p1, execText(done), p2, open_held, pc, locked(r).await]
+    )
+    "ok; 5; ok; 5: database is locked; 5; ok; ok; 6; ok; 0 locked; ok; 0 locked"
+  )
+  counts
+
+// The statement cache (lib/sqlite/docs/api.md, "The statement cache")
+// over a schema another connection changed: here a query kept compiled,
+// the peer's DROP and CREATE, then another connection's DROP and CREATE
+// here. Each use after a change reads the new schema at its
+// OP_Transaction and is compiled again for that run; the one after that
+// is compiled again at the new stamp, and kept.
+fn cacheCases[log, fs, random](start: check.Counts, p: Process, mut talk: Talk) -> check.Counts:
+  let counts = start
+  path = talk.path
+  r = registry.newRegistry()
+  o = withLocks(r)
+  first <= disk.openDatabase(path, o)
+  if first is api.SqlError: return await same(counts, "cache: open", errText(first), "a database")
+  mut a = first
+  made = now a.exec("CREATE TABLE c(x); INSERT INTO c VALUES(1)")
+  q1 = now a.query("SELECT * FROM c", [])
+  p1 <= askAll(
+    p
+    mut talk,
+    ["open", "DROP TABLE c", "CREATE TABLE c(x, y)", "INSERT INTO c VALUES(1, 2)", "close"]
+  )
+  q2 = now a.query("SELECT * FROM c", [])
+  q3 = now a.query("SELECT * FROM c", [])
+  second <= disk.openDatabase(path, o)
+  if second is api.SqlError:
+    now a.close()
+    return await same(counts, "cache: a second open", errText(second), "a database")
+  mut b = second
+  changed = now b.exec("DROP TABLE c; CREATE TABLE c(z); INSERT INTO c VALUES(9)")
+  now b.close()
+  q4 = now a.query("SELECT * FROM c", [])
+  q5 = now a.query("SELECT * FROM c", [])
+  dropped = now a.exec("DROP TABLE c")
+  // While `a` is still open (closeCases says why).
+  open_held <= locked(r)
+  now a.close()
+  now counts <= same(
+    counts
+    "cache: a kept statement follows another connection's schema change"
+    joined(
+      [
+        execText(made)
+        rowsText(q1)
+        p1
+        rowsText(q2)
+        rowsText(q3)
+        execText(changed)
+        rowsText(q4)
+        rowsText(q5)
+        execText(dropped)
+        open_held
+        locked(r).await
+      ]
+    )
+    "ok; 1; ok; ok; ok; ok; ok; 1,2; 1,2; ok; 9; 9; ok; 0 locked; 0 locked"
+  )
+  counts
+
+// A kept statement whose table another connection drops: its next run
+// reads the new schema at OP_Transaction, is compiled again (Reprepare)
+// and fails to compile, and that compile error is what the run gives, as
+// sqlite3_step's reprepare gives it. Then a prepared Statement run by
+// `run`: its program's cookie is now older than the connection's reloaded
+// schema, so its OP_Transaction reprepares it too, with the same error.
+// Both go through vm.runAll's Reprepare.
+fn reprepareCases[log, fs, random](start: check.Counts, mut talk: Talk) -> check.Counts:
+  let counts = start
+  path = talk.path
+  r = registry.newRegistry()
+  o = withLocks(r)
+  first <= disk.openDatabase(path, o)
+  if first is api.SqlError:
+    return await same(counts, "reprepare: open", errText(first), "a database")
+  mut a = first
+  made = now a.exec("CREATE TABLE rp(x); INSERT INTO rp VALUES(1)")
+  q1 = now a.query("SELECT x FROM rp", [])
+  st = now a.prepare("SELECT x FROM rp", 0)
+  second <= disk.openDatabase(path, o)
+  if second is api.SqlError:
+    now a.close()
+    return await same(counts, "reprepare: a second open", errText(second), "a database")
+  mut b = second
+  dropped = now b.exec("DROP TABLE rp")
+  now b.close()
+  q2 = now a.query("SELECT x FROM rp", [])
+  let ran = "no statement"
+  if st is api.Statement: now ran = rowsText(now a.run(st, []))
+  if st is api.SqlError: now ran = errText(st)
+  // `a` is idle in autocommit here: a lock its failed runs kept would
+  // show before its close drops the file's inode.
+  held <= locked(r)
+  now a.close()
+  await same(
+    counts
+    "reprepare: a kept statement whose table another connection dropped gives the compile error"
+    joined(
+      [execText(made), rowsText(q1), execText(dropped), rowsText(q2), ran, held, locked(r).await]
+    )
+    "ok; 1; ok; 1: no such table: rp; 1: no such table: rp; 0 locked; 0 locked"
+  )
+
+// WAL mode: while a connection here has the index mapped, the pin keeps
+// the peer out, through a close of another connection here, until the
+// last one closes; then the peer pins and keeps this process out.
+fn walCases[log, fs, random](start: check.Counts, p: Process, mut talk: Talk) -> check.Counts:
+  let counts = start
+  path = talk.path
+  r = registry.newRegistry()
+  mut o = withLocks(r)
+  now o.wal = true
+  first <= disk.openDatabase(path, o)
+  if first is api.SqlError: return await same(counts, "wal: open", errText(first), "a database")
+  mut a = first
+  mode = now a.query("PRAGMA journal_mode=WAL", [])
+  w1 = now a.exec("INSERT INTO t VALUES(7)")
+  p1 <= askAll(p, mut talk, ["open", "? SELECT count(*) FROM t"])
+  second <= disk.openDatabase(path, o)
+  if second is api.SqlError:
+    now a.close()
+    return await same(counts, "wal: a second open", errText(second), "a database")
+  mut b = second
+  q1 = now b.query("SELECT count(*) FROM t", [])
+  now a.close()
+  p2 <= askAll(p, mut talk, ["open", "? SELECT count(*) FROM t"])
+  now b.close()
+  p3 <= askAll(p, mut talk, ["open", "? SELECT count(*) FROM t", "INSERT INTO t VALUES(8)"])
+  third <= disk.openDatabase(path, o)
+  let q2 = "a database"
+  if third is api.SqlError:
+    now q2 = errText(third)
+  else:
+    mut c = third
+    now q2 = rowsText(now c.query("SELECT count(*) FROM t", []))
+    now c.close()
+  p4 <= ask(p, mut talk, "close")
+  fourth <= disk.openDatabase(path, o)
+  let q3 = "a database"
+  if fourth is api.SqlError:
+    now q3 = errText(fourth)
+  else:
+    mut e = fourth
+    now q3 = rowsText(now e.query("SELECT count(*), max(a) FROM t", []))
+    now e.close()
+  now counts <= same(
+    counts
+    "wal: the pin keeps the other process out until the last close"
+    joined([rowsText(mode), execText(w1), p1, rowsText(q1), p2, p3, q2, p4, q3, locked(r).await])
+    "wal; ok; 5: database is locked; no connection; 7; 5: database is locked; no connection; ok; 7; ok; 5: database is locked; ok; 8,8; 0 locked"
+  )
+  counts
+
+// The peer's side: `path`'s connection, opened by the line "open" and
+// closed by "close". A line that starts with "? " is a query, answered
+// with its rows; any other is run, answered "ok" or with the error. The
+// peer opens through a registry of its own, as this process does, so that
+// in WAL mode it pins (docs/wal.md, "The pin") and does not take heap
+// mode's EXCLUSIVE.
+pub fn peer[fs, stdio, random](path: str) -> int in 0..255:
+  mut input = Input(rest: Bytes.withCapacity(0), done: false)
+  r = registry.newRegistry()
+  while not input.done:
+    line <= nextLine(mut input)
+    if line is str:
+      if line == "open":
+        o <= disk.openDatabase(path, withLocks(r))
+        if o is api.SqlError:
+          await reply(errText(o))
+        else:
+          await reply("ok")
+          mut db = o
+          await serve(mut input, mut db)
+      elif line == "close":
+        await reply("ok")
+      else:
+        await reply("no connection")
+  0
+
+// Standard input, read a line at a time. The bytes after the last newline
+// wait in `rest`, as a read can end inside a character.
+struct Input:
+  mut rest: Bytes
+  mut done: bool
+
+// The next line, or null at the end of the input. A line that is not
+// UTF-8 is answered "not UTF-8" here.
+fn nextLine[stdio](mut input: Input) -> str | null:
+  while true:
+    at = newlineIn(input.rest)
+    if at is int:
+      line = (input.rest.slice(0, at) ?: Bytes.withCapacity(0)).text()
+      rest = input.rest.slice(at.add(1, saturate), input.rest.length())
+      now input.rest = rest ?: Bytes.withCapacity(0)
+      if line is str: return line
+      await reply("not UTF-8")
+    elif input.done:
+      return null
+    else:
+      chunk <= stdio.input.read(max: 4096)
+      if chunk is Bytes:
+        mut rest = input.rest
+        now rest.append(chunk)
+        now input.rest = rest
+      else:
+        now input.done = true
+  null
+
+// The offset of b's first newline, or null.
+fn newlineIn(b: Bytes) -> int | null:
+  let i = 0
+  while i < b.length():
+    if b[i] == 10: return i
+    now i = i.add(1, saturate)
+  null
+
+fn reply[stdio](answer: str):
+  w <= stdio.output.write((answer + "\n").bytes())
+
+// Runs each line on `db` until "close" or the end of the input, then
+// closes it.
+fn serve[stdio](mut input: Input, mut db: api.Database):
+  while not input.done:
+    line <= nextLine(mut input)
+    if line is str:
+      if line == "close":
+        now db.close()
+        await reply("ok")
+        return
+      elif line == "open":
+        await reply("already open")
+      elif line.startsWith("? "):
+        await reply(rowsText(now db.query(line.slice(2, line.length()) ?: "", [])))
+      else:
+        await reply(execText(now db.exec(line)))
+  now db.close()

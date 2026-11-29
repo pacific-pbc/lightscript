@@ -1,0 +1,392 @@
+// Unrolling of small loops by two, on one function's ops.
+// A loop whose pass is a few cycles of work runs at the
+// speed of its loop overhead: its back edge, its exit test and its safe
+// point. Two passes per trip halve that: bench/efficiency/field_read.lsc's
+// loop went from 1.5 cycles a pass to 1.0, rustc's speed, in the hand
+// replica on a CI host.
+//
+// A loop here is a label `top` and the last op that jumps or branches back
+// to it (its back edge); the ops between them are its region. A loop is
+// unrolled when:
+// 1. its region holds no other loop and crosses none: every jump or branch
+//    in it goes forward, to `top`, or out of the region;
+// 2. every op in it is one of `unrollOp`'s: no call, no print, no `Asm`,
+//    no system call, no atomic op and no `FrameAddr`, so it neither waits
+//    nor gives a preemption point nor grows a frame;
+// 3. it has at most one safe point (lower_tasks.lsc's `safePoint`: a
+//    `ThreadAddr`, a `Load` of it and a `Branch` past a `Call` of the
+//    safe point, in line or in a block out of line, `safePointLength`),
+//    which is the only call it may make, and every path from `top` to the
+//    back edge passes it;
+// 4. it has at most `unrollLimit()` ops, not counting `Place`s.
+//
+// The unrolled loop is the region twice, the second copy's labels fresh
+// and its safe point left out: `top`, copy 1, copy 2, then the back edge.
+// A back edge that is a `Jump` becomes nothing at the end of copy 1, which
+// falls into copy 2; one that is a `Branch` (a rotated loop, test at the
+// bottom) becomes, at the end of copy 1, the same test branching the other
+// way to a new label after copy 2, so the loop leaves between the copies.
+//
+// Both copies are the same ops on the same values, so a jump from either
+// one into the other at the same point would be exact too; each copy
+// keeps its own. A `continue` that jumps to `top` runs the next pass from
+// copy 1, with its safe point; one that jumps to a label in the region
+// (a rotated loop's test) reaches that copy's test, which is copy 2's
+// entry test from copy 1. A `break` or a `return` leaves as before. A
+// loop's condition is ops in its region like any other, so one with side
+// effects runs once a pass as before. With 3 the safe point runs at least
+// once every two passes, and `continue` to `top` only runs it more often.
+//
+// lsc2 runs this on each function's ops as it lowers them
+// (compiler/lsc2/lower.lsc, `lowerFunctionCode`), so the lowering cache keeps
+// the unrolled ops and an edit build pays for it only in the functions it
+// lowers again. The leaves that inline.lsc copies in at link time come
+// after it: a loop that calls a leaf is not unrolled. The functions that
+// lowering makes rather than walks from a `fn` (closures, a generator's
+// sequence, made helpers: compiler/lsc2/lower_jobs.lsc, `lowerMadeAt`)
+// are not passed through it, so their loops stay as they are.
+
+// The most ops, `Place`s aside, in a loop's region that is unrolled. The
+// loops this is for have 6 to 16 (field_read's has 9 with its safe point,
+// value_copy's 10 to 14); 32 bounds the code each unrolled loop adds.
+pub fn unrollLimit() -> int in 16..64:
+  32
+
+// The most loops in one function that `unrollLoops` looks at; a function
+// with more is left as it is, so its work stays linear in its ops.
+fn unrollLoopsLimit() -> int:
+  256
+
+// A function's ops with its small loops unrolled, the first label after
+// the ones the copies took, and its count of values with the ones the
+// counted loops took (`unrollLoops`' `values` as given where none did).
+pub struct Unrolled:
+  ops: List<Op>
+  labels: int
+  values: int
+
+// A loop `unrollLoops` unrolls: the indexes of its `top` label's `Place`
+// and of its back edge, and of its safe point's first op, or -1 for none,
+// and how many of the region's ops the safe point is (`safePointLength`).
+struct UnrollLoop:
+  top: int
+  back: int
+  safe: int
+  safe_ops: int in 0..8
+
+// `ops`, one function's ops, with each loop that may be unrolled (above)
+// written twice, the copies' labels from `labels` on. `safe_point` is the
+// function index of the safe point that lower_tasks.lsc's `safePoint`
+// calls, or -1 where the program has none.
+//
+// With `values` the function's count of values (`Enter.values`), a loop
+// that unroll_counted.lsc's `countedOf` takes is unrolled counted
+// instead, with two new values of its own from `values` on; -1 unrolls
+// every loop plainly.
+pub fn unrollLoops(ops: List<Op>, safe_point: int, labels: int, values: int = -1) -> Unrolled:
+  places = placesOf(ops)
+  loops = loopsOf(ops, places, safe_point)
+  if loops.length() == 0: return Unrolled(ops: ops, labels: labels, values: values)
+  mut out: List<Op> = []
+  let next = labels
+  let next_value = values
+  let k = 0
+  let at = 0
+  while at < ops.length():
+    loop = loops.get(k)
+    if loop is UnrollLoop and loop.top == at:
+      counted = if values >= 0: countedOf(ops, places, loop) else: null
+      if counted is Counted:
+        took = countedInto(mut out, ops, loop, counted, next, next_value)
+        now next = took.labels
+        now next_value = took.values
+      else:
+        now next = unrolledInto(mut out, ops, places, loop, next)
+      now at = loop.back.add(1, saturate)
+      now k = k.add(1, saturate)
+    else:
+      op = ops.get(at) ?: break
+      now out.push(op)
+      now at = at.add(1, saturate)
+  Unrolled(ops: out, labels: next, values: next_value)
+
+// Where each label of `ops` is placed: its `Place`'s index, by label.
+fn placesOf(ops: List<Op>) -> Map<int, int>:
+  mut places = Map<int, int>()
+  let at = 0
+  for op in ops:
+    if op is Place: now places[op.label] = at
+    now at = at.add(1, saturate)
+  places
+
+// The label that `op` jumps or branches to, or -1.
+fn targetOf(op: Op) -> int:
+  if op is Jump: return op.label
+  if op is Branch: return op.label
+  -1
+
+// The loops of `ops` that may be unrolled, in the order of their tops.
+fn loopsOf(ops: List<Op>, places: Map<int, int>, safe_point: int) -> List<UnrollLoop>:
+  none: List<UnrollLoop> = []
+  // Each loop's back edge: the last op that jumps back to its top.
+  mut backs = Map<int, int>()
+  let at = 0
+  for op in ops:
+    target = targetOf(op)
+    if target >= 0 and not resumes(ops, at, safe_point):
+      top = places.get(target) ?: -1
+      if top >= 0 and top < at: now backs[top] = at
+    now at = at.add(1, saturate)
+  if backs.length() == 0 or backs.length() > unrollLoopsLimit(): return none
+  mut tops: List<int> = []
+  now at = 0
+  for op in ops:
+    if op is Place and backs.has(at): now tops.push(at)
+    now at = at.add(1, saturate)
+  mut found: List<UnrollLoop> = []
+  let i = 0
+  while i < tops.length():
+    top = tops.get(i) ?: break
+    back = backs.get(top) ?: break
+    if not crossed(tops, backs, i, top, back):
+      if loop := unrollable(ops, places, top, back, safe_point): now found.push(loop)
+    now i = i.add(1, saturate)
+  found
+
+// Whether the op at `at` is the jump back from a safe point's call out of
+// line (`safePointLength`): a `Jump` right after a `Call` of the safe
+// point, which is not a loop's back edge.
+fn resumes(ops: List<Op>, at: int, safe_point: int) -> bool:
+  if safe_point < 0 or at < 1: return false
+  op = ops.get(at) ?: return false
+  if not (op is Jump): return false
+  call = ops.get(at - 1) ?: return false
+  call is Call and call.callee == safe_point
+
+// Whether the loop from `top` to `back`, `tops`' item `i`, holds another
+// loop's top, or another loop's region ends inside it: a loop that holds
+// it is no bar.
+fn crossed(tops: List<int>, backs: Map<int, int>, i: int, top: int, back: int) -> bool:
+  after = tops.get(i.add(1, saturate))
+  if after is int and after <= back: return true
+  let j = 0
+  while j < i:
+    other = tops.get(j) ?: break
+    other_back = backs.get(other) ?: -1
+    if other_back >= top and other_back < back: return true
+    now j = j.add(1, saturate)
+  false
+
+// The loop from `top` to `back` if it may be unrolled, else null.
+fn unrollable(
+  ops: List<Op>
+  places: Map<int, int>
+  top: int
+  back: int
+  safe_point: int
+) -> UnrollLoop | null:
+  let safe = -1
+  let safe_ops: int in 0..8 = 0
+  let count = 0
+  let at = top.add(1, saturate)
+  while at < back:
+    length = safePointLength(ops, places, at, back, safe_point)
+    if length > 0:
+      if safe >= 0: return null
+      now safe = at
+      now safe_ops = length
+      now count = count.add(length - 1, saturate)
+      now at = at.add(length, saturate)
+    else:
+      op = ops.get(at) ?: return null
+      if not unrollOp(op): return null
+      target = targetOf(op)
+      if target >= 0:
+        // Forward, to `top`, or out of the region.
+        place = places.get(target) ?: return null
+        if place > top and place <= at: return null
+      if not (op is Place): now count = count.add(1, saturate)
+      now at = at.add(1, saturate)
+    if count > unrollLimit(): return null
+  loop = UnrollLoop(top: top, back: back, safe: safe, safe_ops: safe_ops)
+  if safe >= 0 and not passesSafePoint(ops, places, loop): return null
+  loop
+
+// Whether every path from `top` through the region to the back edge at
+// `back`, or to a jump back to `top`, passes the safe point that starts at
+// `safe`: so the unrolled loop, whose second copy has none, checks at
+// least once every two passes. A path that leaves the region needs none.
+fn passesSafePoint(ops: List<Op>, places: Map<int, int>, loop: UnrollLoop) -> bool:
+  top = loop.top
+  back = loop.back
+  // Whether some path from `top` reaches the op at `at` without passing
+  // the safe point; and, by label, whether a jump to it does.
+  let open = true
+  mut reached = Map<int, bool>()
+  let at = top.add(1, saturate)
+  while at < back:
+    if at == loop.safe:
+      now open = false
+      now at = at.add(loop.safe_ops, saturate)
+    else:
+      op = ops.get(at) ?: return false
+      if op is Place:
+        if reached.has(op.label): now open = true
+      target = targetOf(op)
+      if target >= 0:
+        place = places.get(target) ?: -1
+        if place == top and open: return false
+        if open and place > at and place < back: now reached[target] = true
+        if op is Jump: now open = false
+      now at = at.add(1, saturate)
+  not open
+
+// How many ops from `at`, before the back edge at `back`, are a safe
+// point (lower_tasks.lsc, `safePoint`), or 0 for none: a `ThreadAddr` to
+// a value, a `Load` of the word there and a `Branch` on it, then either
+// 1. in line, 5 ops: the branch, when 0, to a label placed right after a
+//    `Call` of the safe point with no arguments; or
+// 2. out of line, 4 ops: the branch, when not 0, to a label placed outside
+//    the region, whose block is that `Call` and a `Jump` back to the label
+//    placed right after the branch (`resumes`).
+fn safePointLength(
+  ops: List<Op>
+  places: Map<int, int>
+  at: int
+  back: int
+  safe_point: int
+) -> int in 0..8:
+  if safe_point < 0: return 0
+  word = ops.get(at) ?: return 0
+  if not (word is ThreadAddr): return 0
+  load = ops.get(at.add(1, saturate)) ?: return 0
+  if not (load is Load): return 0
+  if not sameValue(load.addr, word.dst): return 0
+  branch = ops.get(at.add(2, saturate)) ?: return 0
+  if not (branch is Branch): return 0
+  if not sameValue(branch.cond, load.dst): return 0
+  next = ops.get(at.add(3, saturate)) ?: return 0
+  if not branch.when:
+    if not (next is Call) or not safePointCall(next, safe_point): return 0
+    if at.add(4, saturate) >= back: return 0
+    done = ops.get(at.add(4, saturate)) ?: return 0
+    if done is Place and done.label == branch.label: return 5
+    return 0
+  if not (next is Place): return 0
+  if at.add(3, saturate) >= back: return 0
+  slow = places.get(branch.label) ?: return 0
+  if slow > at and slow <= back: return 0
+  call = ops.get(slow.add(1, saturate)) ?: return 0
+  if not (call is Call) or not safePointCall(call, safe_point): return 0
+  resume = ops.get(slow.add(2, saturate)) ?: return 0
+  if resume is Jump and resume.label == next.label: return 4
+  0
+
+// Whether `call` calls the safe point, `safe_point`, with no arguments.
+fn safePointCall(call: Call, safe_point: int) -> bool:
+  call.callee == safe_point and call.args.length() == 0
+
+// Whether operand `a` is value `v`.
+fn sameValue(a: Operand, v: int) -> bool:
+  a is int and a == v
+
+// Whether a loop that is unrolled may have `op`, a safe point aside: an
+// op that computes, loads, stores or branches, or returns. No call (a
+// safe point's aside), print, `Asm`, system call, atomic op, `FrameAddr`,
+// `CopyBytes` or `EqualBytes`, so no unrolled loop waits, gives another
+// preemption point, copies a block twice or compares one twice.
+fn unrollOp(op: Op) -> bool:
+  if op:
+    | is Enter: false
+    | is Return: true
+    | is Copy: true
+    | is Arith: true
+    | is Compare: true
+    | is Checked: true
+    | is Unary: true
+    | is FloatArith: true
+    | is FloatCompare: true
+    | is FloatConvert: true
+    | is Select: true
+    | is Place: true
+    | is Jump: true
+    | is Branch: true
+    | is Call: false
+    | is Load: true
+    | is Store: true
+    | is LoadAcquire: false
+    | is StoreRelease: false
+    | is CompareSwap: false
+    | is AtomicUpdate: false
+    | is FrameAddr: false
+    | is DataAddr: true
+    | is ThreadAddr: true
+    | is FuncAddr: true
+    | is CallAddr: false
+    | is CopyBytes: false
+    | is EqualBytes: false
+    | is Syscall: false
+    | is Asm: false
+    | is PrintString: false
+    | is PrintBytes: false
+    | is PrintInt: false
+    | is PrintBool: false
+    | is StackCheck: false
+
+// Writes `loop` of `ops` unrolled into `out` (above), its copies' labels
+// from `labels` on, and gives the first label after them.
+fn unrolledInto(
+  mut out: List<Op>
+  ops: List<Op>
+  places: Map<int, int>
+  loop: UnrollLoop
+  labels: int
+) -> int:
+  let next = labels
+  head = ops.get(loop.top) ?: return next
+  edge = ops.get(loop.back) ?: return next
+  now out.push(head)
+  // Copy 1: the region as it is.
+  let at = loop.top.add(1, saturate)
+  while at < loop.back:
+    op = ops.get(at) ?: break
+    now out.push(op)
+    now at = at.add(1, saturate)
+  // Its back edge: none, or the exit test the other way.
+  let exit = -1
+  if edge is Branch:
+    now exit = next
+    now next = next.add(1, saturate)
+    now out.push(Branch(cond: edge.cond, label: exit, when: not edge.when))
+  // Copy 2: fresh labels for those placed in the region, no safe point
+  // (so none for the safe point's own label, which copy 2 never places).
+  mut fresh = Map<int, int>()
+  now at = loop.top.add(1, saturate)
+  while at < loop.back:
+    if at == loop.safe:
+      now at = at.add(loop.safe_ops, saturate)
+    else:
+      op = ops.get(at) ?: break
+      if op is Place:
+        now fresh[op.label] = next
+        now next = next.add(1, saturate)
+      now at = at.add(1, saturate)
+  now at = loop.top.add(1, saturate)
+  while at < loop.back:
+    if at == loop.safe:
+      now at = at.add(loop.safe_ops, saturate)
+    else:
+      op = ops.get(at) ?: break
+      now out.push(relabelled(op, fresh))
+      now at = at.add(1, saturate)
+  now out.push(edge)
+  if exit >= 0: now out.push(Place(label: exit))
+  next
+
+// `op` with each label that `fresh` maps replaced.
+fn relabelled(op: Op, fresh: Map<int, int>) -> Op:
+  if op:
+    | is Place: Place(label: fresh.get(op.label) ?: op.label)
+    | is Jump: Jump(...op, label: fresh.get(op.label) ?: op.label)
+    | is Branch: Branch(...op, label: fresh.get(op.label) ?: op.label)
+    | else: op

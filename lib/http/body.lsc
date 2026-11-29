@@ -1,0 +1,194 @@
+// The body decoder: Content-Length, chunked, or until the connection
+// closes, fed bytes in any pieces.
+
+// The chunked decoder's states.
+fn sizeLine() -> int:
+  0
+
+fn chunkData() -> int:
+  1
+
+fn afterData() -> int:
+  2
+
+fn afterDataCr() -> int:
+  3
+
+fn trailers() -> int:
+  4
+
+fn finished() -> int:
+  5
+
+// The longest chunk-size line, with its extensions, and the most trailer
+// bytes.
+fn sizeLineLimit() -> int:
+  4096
+
+fn trailerLimit() -> int:
+  1048576
+
+// Decodes one body. `mode` is "none", "length", "chunked" or "close".
+// `feed` gives the body bytes in `data`; `done` turns true at the body's
+// end, after which bytes are ignored. The bytes after the end in the feed
+// that ended it stay in `after`: a response ends its connection, but on a
+// server they start the next request. At the end of the connection,
+// `finish` says whether the body was complete.
+// 1. "length": `remaining` bytes are left of the Content-Length `total`.
+// 2. "chunked": chunk extensions are ignored; trailer lines are read and
+//    dropped. A size or trailer line ends with CRLF or a bare LF.
+// With `quotes`, an error may quote the peer's bytes, as a bad chunk-size
+// line; a request's decoder does not (server.lsc).
+pub struct BodyDecoder:
+  mode: str
+  total: int
+  remaining: int
+  state: int
+  line: Bytes
+  trailer_bytes: int
+  done: bool
+  after: Bytes
+  quotes: bool
+
+  fn feed(mut self, data: Bytes) -> Bytes | HttpError:
+    if self.done: return noBytes()
+    if self.mode == "close": return data
+    if self.mode == "length": return now self.feedLength(data)
+    now self.feedChunked(data)
+
+  // The bytes after the body's end, from the feed that ended it.
+  fn leftover(self) -> Bytes:
+    self.after
+
+  fn feedLength(mut self, data: Bytes) -> Bytes:
+    left = self.remaining
+    take = data.length().min(left.max(0))
+    now self.remaining = left.sub(take, saturate)
+    if take >= left: now self.done = true
+    if take == data.length(): return data
+    now self.after = data.slice(take, data.length()) ?: noBytes()
+    data.slice(0, take) ?: noBytes()
+
+  fn feedChunked(mut self, data: Bytes) -> Bytes | HttpError:
+    mut out = Bytes.withCapacity(data.length())
+    mut line = self.line
+    let state = self.state
+    let remaining = self.remaining
+    let trailer = self.trailer_bytes
+    let i = 0
+    while i < data.length() and state != finished():
+      if state == chunkData():
+        left = data.length().sub(i, saturate)
+        take = left.min(remaining.max(0))
+        to = i.add(take, saturate)
+        now out.append(data.slice(i, to) ?: noBytes())
+        now i = to
+        now remaining = remaining.sub(take, saturate)
+        if remaining <= 0: now state = afterData()
+        continue
+      c = byteAt(data, i)
+      now i = i.add(1, saturate)
+      if state == afterData():
+        if c == 13:
+          now state = afterDataCr()
+        elif c == 10:
+          now state = sizeLine()
+        else:
+          return fail("a chunk's data is not followed by CRLF")
+        continue
+      if state == afterDataCr():
+        if c != 10: return fail("a chunk's data is not followed by CRLF")
+        now state = sizeLine()
+        continue
+      // A size line or a trailer line.
+      if c == 10:
+        if state == sizeLine():
+          size = chunkSize(line, self.quotes)!
+          now line.clear()
+          if size == 0:
+            now state = trailers()
+          else:
+            now remaining = size
+            now state = chunkData()
+        else:
+          let end = line.length()
+          if end > 0 and byteAt(line, end.sub(1, saturate)) == 13: now end = end.sub(1, saturate)
+          now line.clear()
+          if end == 0: now state = finished()
+        continue
+      now line.push(uint8(c.max(0).min(255)))
+      if state == sizeLine() and line.length() > sizeLineLimit():
+        return fail("a chunk-size line is longer than 4096 bytes")
+      if state == trailers():
+        now trailer = trailer.add(1, saturate)
+        if trailer > trailerLimit(): return fail("the trailers are longer than 1 MiB")
+    now self.line = line
+    now self.state = state
+    now self.remaining = remaining
+    now self.trailer_bytes = trailer
+    if state == finished():
+      now self.done = true
+      if i < data.length(): now self.after = data.slice(i, data.length()) ?: noBytes()
+    out
+
+  // Whether the body was whole when the connection ended: an error for a
+  // body shorter than its Content-Length or a chunked body without its
+  // last chunk.
+  fn finish(self) -> null | HttpError:
+    if self.done or self.mode == "close": return null
+    if self.mode == "length":
+      got = self.total.sub(self.remaining, saturate)
+      return fail(f'the connection closed after ${got} of ${self.total} body bytes')
+    fail("the connection closed inside a chunked body")
+
+fn bodyState(mode: str, total: int, done: bool) -> BodyDecoder:
+  BodyDecoder(
+    mode: mode
+    total: total
+    remaining: total
+    state: sizeLine()
+    line: noBytes()
+    trailer_bytes: 0
+    done: done
+    after: noBytes()
+    quotes: true
+  )
+
+// A body of no bytes: a response to HEAD, or a 1xx, 204 or 304 response.
+pub fn emptyBody() -> BodyDecoder:
+  bodyState("none", 0, true)
+
+// A body of `size` bytes (Content-Length).
+pub fn lengthBody(size: int) -> BodyDecoder:
+  bodyState("length", size, size <= 0)
+
+// A chunked body (Transfer-Encoding: chunked).
+pub fn chunkedBody() -> BodyDecoder:
+  bodyState("chunked", 0, false)
+
+// A body that ends when the connection closes.
+pub fn closeBody() -> BodyDecoder:
+  bodyState("close", 0, false)
+
+// `1*HEXDIG [BWS] [";" extensions]`, with a CR at the end dropped. With
+// `quotes`, an error quotes the line.
+fn chunkSize(line: Bytes, quotes: bool) -> int | HttpError:
+  let end = line.length()
+  if end > 0 and byteAt(line, end.sub(1, saturate)) == 13: now end = end.sub(1, saturate)
+  text = lossyText(line.slice(0, end) ?: noBytes())
+  shown = if quotes: f': "${text}"' else: ""
+  let value = 0
+  let digits = 0
+  let i = 0
+  while i < end:
+    d = hexValue(byteAt(line, i))
+    if d < 0: break
+    times = value.mul(16, checked) ?: return fail("a chunk size is too large" + shown)
+    now value = times.add(d, checked) ?: return fail("a chunk size is too large" + shown)
+    now digits = digits.add(1, saturate)
+    now i = i.add(1, saturate)
+  if digits == 0: return fail("bad chunk size" + shown)
+  while i < end and isOws(byteAt(line, i)):
+    now i = i.add(1, saturate)
+  if i < end and byteAt(line, i) != char';': return fail("bad chunk size" + shown)
+  value

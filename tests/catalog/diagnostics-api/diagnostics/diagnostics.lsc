@@ -1,0 +1,289 @@
+// The operations: they read the A2 log (docs/a2-diagnostics-log.md) and
+// return each operation's rows as types. `lsc diagnostics summary`
+// (src/diag_log.rs, `summary`) is the reference for the counts.
+// `lsc catalog --serve dispatch --data .` writes ../dispatch/dispatch.lsc
+// from these functions, their `///` comments and their `@op` annotations.
+import json
+import catalog_server.{docText, docTextOrNull, rankKey}
+
+/// The log is not a regular file owned by this user, or cannot be read.
+pub error struct LogRefused:
+  reason: str
+
+/// The counts of the log.
+pub struct Summary:
+  /// Every record that parsed, in both log files.
+  records: int
+  /// Records with outcome error.
+  errors: int
+  /// Records with outcome warning.
+  warnings: int
+  /// Success records that follow a failure.
+  fixed: int
+  /// Records per caller label, highest count first.
+  callers: List<CallerRow>
+
+/// Records of one caller label.
+pub struct CallerRow:
+  caller: str
+  count: int
+
+/// The page of rows, highest count first, then by name.
+pub struct CountRow:
+  kind: str
+  count: int
+
+/// The page of rows, highest count first, then by name.
+pub struct GuessRow:
+  kind: str
+  text: str
+  from: str | null
+  count: int
+
+/// The source lines around a record, from line `line`.
+pub struct Excerpt:
+  line: int
+  text: List<str>
+
+/// Records with an excerpt: the line before, the line, and the line after, each redacted.
+pub struct ExcerptRow:
+  kind: str
+  message: str
+  file: str
+  line: int | null
+  excerpt: Excerpt
+
+/// Pairs, oldest first. `after` is absent when the fixed file was not named.
+pub struct FixPairRow:
+  kind: str
+  before: str | null
+  after: str | null
+  attempts: int | null
+
+/// The records to list.
+pub struct KindFilter:
+  /// Only records of this kind, as diagnostics.kinds prints it.
+  /// when: Send a kind to study one error. Leave it out for all kinds.
+  @hint("Copy a kind from diagnostics.kinds, or leave kind out.")
+  kind: str | null
+
+// Reads `<path>.1`, then `<path>`, as `lsc diagnostics summary` does, and
+// keeps each line that parses as a JSON object. A missing file is empty.
+// Each file must be a regular file owned by this user (A2, "Where the log
+// lives" item 5); `fs.info` does not follow a link at the path itself.
+fn readLog[fs.read](path: str) -> List<json.Doc> | LogRefused:
+  mut docs: List<json.Doc> = []
+  for file in [path + ".1", path]:
+    info <= fs.info(file)
+    if info is IoError:
+      if info.message == "not found": continue
+      return LogRefused(reason: "the log cannot be read")
+    if info.kind != "file" or not info.mine:
+      return LogRefused(reason: "the log is not a regular file owned by this user")
+    // A line with bytes that are not UTF-8 fails to parse and is skipped
+    // like any other bad line, so read lossily.
+    text <= fs.readTextLossy(file)
+    if text is IoError: return LogRefused(reason: "the log cannot be read")
+    let start = 0
+    while start < text.length():
+      rest = text.slice(start, text.length()) ?: ""
+      let end = text.length()
+      found = rest.indexOf("\n")
+      if found is int: now end = start.add(found, saturate)
+      line = text.slice(start, end) ?: ""
+      now start = end.add(1, saturate)
+      if line.trim() == "": continue
+      doc = json.parse(line)
+      if doc is json.Doc:
+        if doc.kind(doc.root()) == "object": now docs.push(doc)
+  docs
+
+// The keys of `counts`, highest count first, then by name.
+fn ranked(counts: Map<str, int>) -> List<str>:
+  counts.keys().sortedBy(k => rankKey(counts.get(k) ?: 0, k))
+
+// A member's integer, or null when it is absent or not an integer.
+fn intOrNull(value: int | json.JsonError) -> int | null:
+  if value is int: return value
+  null
+
+fn countRows(counts: Map<str, int>) -> List<CountRow>:
+  mut rows: List<CountRow> = []
+  for kind in ranked(counts):
+    now rows.push(CountRow(kind: kind, count: counts.get(kind) ?: 0))
+  rows
+
+/// Counts of the log's records: errors, warnings, fixes, and records per caller.
+/// when: Start here for the size and mix of the log. For the top error
+///   kinds, use diagnostics.kinds.
+/// why: It shows in one small call whether the log holds enough records to
+///   study.
+/// how: Call it with no arguments.
+@op(scope: "diagnostics:read", cost: 2, idempotent: true)
+pub fn summary[fs.read](data: str) -> Summary | LogRefused:
+  loaded <= readLog(data)
+  if loaded is LogRefused: return loaded
+  let records = 0
+  mut outcomes = Map<str, int>()
+  mut callers = Map<str, int>()
+  for doc in loaded:
+    now records = records.add(1, saturate)
+    outcomes_key = docText(doc, doc.root(), "outcome")
+    now outcomes[outcomes_key] = (outcomes.get(outcomes_key) ?: 0).add(1, saturate)
+    callers_key = docText(doc, doc.root(), "caller")
+    now callers[callers_key] = (callers.get(callers_key) ?: 0).add(1, saturate)
+  mut rows: List<CallerRow> = []
+  for caller in ranked(callers):
+    now rows.push(CallerRow(caller: caller, count: callers.get(caller) ?: 0))
+  Summary(
+    records: records
+    errors: outcomes.get("error") ?: 0
+    warnings: outcomes.get("warning") ?: 0
+    fixed: outcomes.get("ok") ?: 0
+    callers: rows
+  )
+
+/// Error and warning kinds, with counts, highest first.
+/// when: Use it to find the errors agents hit most. For the source lines of
+///   one kind, use diagnostics.excerpts.
+/// why: A kind is a message with names and numbers hidden, so it groups one
+///   error across programs.
+/// how: Call it with no arguments, then pass next_cursor to read further.
+@op(scope: "diagnostics:read", cost: 2, idempotent: true, pagination: cursor)
+pub fn kinds[fs.read](data: str) -> List<CountRow> | LogRefused:
+  loaded <= readLog(data)
+  if loaded is LogRefused: return loaded
+  mut counts = Map<str, int>()
+  for doc in loaded:
+    outcome = docText(doc, doc.root(), "outcome")
+    if outcome == "error" or outcome == "warning":
+      counts_key = docText(doc, doc.root(), "kind")
+      now counts[counts_key] = (counts.get(counts_key) ?: 0).add(1, saturate)
+  countRows(counts)
+
+/// Failed guesses, such as a method from another language, with counts.
+/// when: Use it to find names and syntax that agents carry over from other
+///   languages.
+/// why: A frequent guess points at a missing alias, a better error message,
+///   or a doc gap.
+/// how: Call it with no arguments, then pass next_cursor to read further.
+@op(scope: "diagnostics:read", cost: 2, idempotent: true, pagination: cursor)
+pub fn guesses[fs.read](data: str) -> List<GuessRow> | LogRefused:
+  loaded <= readLog(data)
+  if loaded is LogRefused: return loaded
+  mut counts = Map<str, int>()
+  mut rows = Map<str, GuessRow>()
+  for doc in loaded:
+    guess = doc.get(doc.root(), "guess") ?: continue
+    kind = docText(doc, guess, "kind")
+    text = docText(doc, guess, "text")
+    from = docTextOrNull(doc, guess, "from")
+    // The same label as `lsc diagnostics summary`: `kind text (from)`.
+    label = if from is str: kind + " " + text + " (" + from + ")" else: kind + " " + text
+    now counts[label] = (counts.get(label) ?: 0).add(1, saturate)
+    now rows[label] = GuessRow(kind: kind, text: text, from: from, count: 0)
+  mut out: List<GuessRow> = []
+  for label in ranked(counts):
+    row = rows.get(label)
+    if row is GuessRow:
+      count = counts.get(label) ?: 0
+      now out.push(GuessRow(kind: row.kind, text: row.text, from: row.from, count: count))
+  out
+
+/// Failure-to-success pair counts, per kind of the error fixed.
+/// when: Use it to see which errors agents fix, and how often. For the lines
+///   themselves, use diagnostics.fix_pairs.
+/// why: A kind with many fixes is one that agents learn to solve, so its
+///   message works.
+/// how: Call it with no arguments, then pass next_cursor to read further.
+@op(scope: "diagnostics:read", cost: 2, idempotent: true, pagination: cursor)
+pub fn fixes[fs.read](data: str) -> List<CountRow> | LogRefused:
+  loaded <= readLog(data)
+  if loaded is LogRefused: return loaded
+  mut counts = Map<str, int>()
+  for doc in loaded:
+    fixed = doc.get(doc.root(), "fixed") ?: continue
+    counts_key = docText(doc, fixed, "kind")
+    now counts[counts_key] = (counts.get(counts_key) ?: 0).add(1, saturate)
+  countRows(counts)
+
+/// Error records with their redacted source lines, newest last.
+/// when: Use it after diagnostics.kinds, with one kind, to see the code that
+///   failed.
+/// why: The lines show what the agent wrote. They are source text, so this
+///   is a sensitive read.
+/// how: Send kind from diagnostics.kinds. Page with next_cursor.
+@op(
+  scope: "diagnostics:sensitive"
+  effects: sensitive
+  cost: 3
+  idempotent: true
+  pagination: cursor
+  page_max: 50
+)
+pub fn excerpts[fs.read](data: str, filter: KindFilter) -> List<ExcerptRow> | LogRefused:
+  loaded <= readLog(data)
+  if loaded is LogRefused: return loaded
+  kind = filter.kind
+  mut out: List<ExcerptRow> = []
+  for doc in loaded:
+    root = doc.root()
+    outcome = docText(doc, root, "outcome")
+    if outcome != "error" and outcome != "warning": continue
+    record_kind = docText(doc, root, "kind")
+    if kind is str and kind != record_kind: continue
+    excerpt = doc.get(root, "excerpt") ?: continue
+    first = doc.getInt(excerpt, "line")
+    lines_node = doc.get(excerpt, "text") ?: continue
+    mut lines: List<str> = []
+    for item in doc.items(lines_node):
+      line = doc.string(item)
+      // lsc redacted these lines when it wrote them; the generated encoder
+      // passes every outgoing string through `jq`, which redacts it again,
+      // so a hand-edited log cannot pass a token.
+      if line is str:
+        now lines.push(line)
+    first_line = if first is int: first else: 0
+    now out.push(
+      ExcerptRow(
+        kind: record_kind
+        message: docText(doc, root, "message")
+        file: docText(doc, root, "file")
+        line: intOrNull(doc.getInt(root, "line"))
+        excerpt: Excerpt(line: first_line, text: lines)
+      )
+    )
+  out
+
+/// Failure-to-success pairs with the failing line before and after the fix.
+/// when: Use it after diagnostics.fixes, with one kind, to see what fixed
+///   that error.
+/// why: The before and after lines are the most useful signal in the log.
+///   They are source text.
+/// how: Send kind from diagnostics.fixes. Page with next_cursor.
+@op(
+  scope: "diagnostics:sensitive"
+  effects: sensitive
+  cost: 3
+  idempotent: true
+  pagination: cursor
+  page_max: 50
+)
+pub fn fix_pairs[fs.read](data: str, filter: KindFilter) -> List<FixPairRow> | LogRefused:
+  loaded <= readLog(data)
+  if loaded is LogRefused: return loaded
+  kind = filter.kind
+  mut out: List<FixPairRow> = []
+  for doc in loaded:
+    fixed = doc.get(doc.root(), "fixed") ?: continue
+    fixed_kind = docText(doc, fixed, "kind")
+    if kind is str and kind != fixed_kind: continue
+    now out.push(
+      FixPairRow(
+        kind: fixed_kind
+        before: docTextOrNull(doc, fixed, "before")
+        after: docTextOrNull(doc, fixed, "after")
+        attempts: intOrNull(doc.getInt(fixed, "attempts"))
+      )
+    )
+  out

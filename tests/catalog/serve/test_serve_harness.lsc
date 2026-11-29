@@ -1,0 +1,184 @@
+// The checks of test_serve.lsc's harness itself, not cases of the Rust
+// suite it ports (tests/catalog_serve.rs): the `session` module beside
+// this file, which test_serve.lsc's pages case serves its host through.
+// They run in a program and a tools_programs case of their own,
+// `the_compiler_suites_pass_in_catalog_serve_harness`, so the quiet-host
+// check's quiet spell, longer than the 10 s drain timeout it guards
+// against, is not catalog_serve's case time. Each check
+// works in a folder of its own under target/tmp/catalog-serve-harness/
+// <pid>, removed when both pass.
+//
+//   lsc test --timeout 15m tests/catalog/serve/test_serve_harness.lsc
+
+import lsc/testing
+import session
+
+// A step that went wrong, or a check outside lsc/testing's.
+error struct Failed:
+  message: str
+
+type Outcome = null | testing.Failure | IoError | Failed
+
+// How long the quiet-host check's wrapper stays quiet: past the 10 s
+// idle bound the drain had at 5b10c240, so a drain with that bound, or
+// any shorter one, fails the check.
+const quiet_ms = 12000
+
+// This program's folder under the checkout's target/tmp.
+fn setup[fs, proc]() -> str | IoError | Failed:
+  here <= fs.realPath(".")!
+  there <= fs.exists(here + "/tests/catalog/serve/test_serve_harness.lsc")!
+  if not there:
+    return Failed(
+      message: "run this from the checkout's top: " + here + " has no tests/catalog/serve"
+    )
+  tmp = here + "/target/tmp/catalog-serve-harness/" + proc.selfPid().text()
+  _ <= fs.removeTree(tmp)
+  await fs.makeDirs(tmp)!
+  tmp
+
+// A new, empty folder `name` under `tmp`.
+fn scratch[fs](tmp: str, name: str) -> str | IoError:
+  dir = tmp + "/" + name
+  _ <= fs.removeTree(dir)
+  await fs.makeDirs(dir)!
+  dir
+
+// `script` as an executable wrapper in `dir`.
+fn wrapperIn[fs](dir: str, script: str) -> str | IoError:
+  wrapper = dir + "/wrapper"
+  await fs.writeText(wrapper, script)!
+  await fs.chmod(wrapper, mode: 0o755)!
+  wrapper
+
+// A check's folder and the wrapper script in it.
+struct Wrapper:
+  dir: str
+  path: str
+
+// The stop check's wrapper: a "host" in the background holding standard
+// error, its pid in `host.pid`, then "ready".
+fn stopWrapper[fs](tmp: str) -> Wrapper | IoError:
+  dir <= scratch(tmp, "session-stop")!
+  script = "#!/bin/sh\n/bin/sleep 600 >&2 &\necho $! > \"$1/host.pid\"\necho ready\nexec /bin/sleep 600\n"
+  path <= wrapperIn(dir, script)!
+  Wrapper(dir: dir, path: path)
+
+// The quiet check's wrapper: quiet for `quiet_ms`, then 256 KiB on standard
+// error and "ready".
+fn quietWrapper[fs](tmp: str) -> Wrapper | IoError:
+  dir <= scratch(tmp, "session-quiet")!
+  quiet_s = (quiet_ms / 1000).text()
+  script = (
+    "#!/bin/sh\n/bin/sleep "
+    + quiet_s
+    + "\n/usr/bin/head -c 262144 /dev/zero >&2\necho ready\nexec /bin/sleep 600\n"
+  )
+  path <= wrapperIn(dir, script)!
+  Wrapper(dir: dir, path: path)
+
+// The first line of a session's standard output, within `limit_ms`.
+fn firstLine[clock](s: session.Session, limit_ms: int in 1..240000) -> str | IoError | Failed:
+  let got = ""
+  deadline = clock.monoMs().add(limit_ms, saturate)
+  while not got.contains("\n"):
+    left = deadline.sub(clock.monoMs(), saturate)
+    if left < 1: return Failed(message: "no line in time; got " + got)
+    chunk <= s.p.stdout.read(max: 65536, timeout_ms: left)
+    if chunk is null: return Failed(message: "no line; got " + got)
+    now got = got + chunk!.textLossy()
+  got
+
+// Whether process `pid` is gone: ps finds none, or finds a zombie.
+fn goneOf[proc](pid: int) -> bool | IoError:
+  out <= proc.output("/bin/ps", args: ["-o", "stat=", "-p", pid.text()], timeout_ms: 5000)!
+  out.status != 0 or out.stdout.textLossy().trim().startsWith("Z")
+
+// `sessionStop` ends the host a wrapper started, not the wrapper alone.
+// The wrapper here starts a "host" in the background that
+// holds standard error and would outlive it, as `lsc run`'s host could
+// after a failed exchange; after the stop, standard error reads to its
+// end within 3 s, its pipe closed, and the host is gone.
+fn aSessionStopEndsTheHostItsWrapperStarted[fs, proc, env, clock, task](w: Wrapper) -> Outcome:
+  dir = w.dir
+  s <= session.startHost(w.path, [dir], dir)!
+  ready <= firstLine(s, 10000)
+  await session.sessionStop(s)
+  closed <= within(ms: 3000, session.drain(s.p.stderr))
+  if ready is IoError or ready is Failed: return ready
+  testing.expectEqual(ready, "ready\n")!
+  testing.expect(not (closed is TimedOutError), "the stop left standard error open past 3 s")!
+  pid_text <= fs.readTextStrict(dir + "/host.pid")!
+  parsed = int.parse(pid_text.trim())
+  if parsed is ParseError: return Failed(message: "no host pid: " + pid_text)
+  pid = parsed
+  deadline = clock.monoMs().add(3000, saturate)
+  let gone = false
+  while not gone and clock.monoMs() < deadline:
+    now gone <= goneOf(pid)!
+    if not gone: await clock.sleepMs(50)
+  testing.expect(gone, f'the host (pid ${pid}) outlived the stop')!
+  null
+
+// A session's standard error is read for as long as the session runs,
+// however long it stays quiet. The
+// wrapper here stays quiet for `quiet_ms`, past the drain's former 10 s
+// idle bound, as a host is while `lsc run` builds it, then writes 256 KiB
+// to standard error, more than a pipe holds, and only then its line on
+// standard output; with the drain still reading, the line comes.
+fn aQuietHostsLaterStandardErrorIsStillRead[proc, env, clock, task](w: Wrapper) -> Outcome:
+  s <= session.startHost(w.path, [], w.dir)!
+  drained = task session.drain(s.p.stderr)
+  ready <= firstLine(s, quiet_ms.add(20000, saturate))
+  await session.sessionStop(s)
+  _ <= drained.cancel()
+  if ready is IoError or ready is Failed: return ready
+  testing.expectEqual(ready, "ready\n")!
+  null
+
+fn say[log](results: List<(str, Outcome)>):
+  for (name, outcome) in results:
+    if outcome is null:
+      _ <= log.out("ok " + name)
+    else:
+      _ <= log.out("FAIL " + name + ": " + debugText(outcome))
+
+fn main[fs, proc, env, clock, task, log]() -> int in 0..255:
+  got <= setup()
+  if got is IoError or got is Failed:
+    _ <= log.out("FAIL setup: " + debugText(got))
+    return 1
+  tmp = got
+  // Both wrappers are written before either check starts a process. A
+  // process this program forks while a wrapper is still open for writing
+  // holds that file open too, until it execs, and an exec of the wrapper
+  // in that spell fails with ETXTBSY, which lsc gives as
+  // `OtherIoError("I/O failed")` with the wrapper's path. With each check
+  // writing its own wrapper, the other check's start could land in that
+  // spell: all 40 of this program's recorded failures in our CI's
+  // flakes.jsonl, read Nov 24, were that error, 20 for each check.
+  stop_w <= stopWrapper(tmp)
+  if stop_w is IoError:
+    _ <= log.out("FAIL setup: " + debugText(stop_w))
+    return 1
+  quiet_w <= quietWrapper(tmp)
+  if quiet_w is IoError:
+    _ <= log.out("FAIL setup: " + debugText(quiet_w))
+    return 1
+  k1 = task aSessionStopEndsTheHostItsWrapperStarted(stop_w)
+  k2 = task aQuietHostsLaterStandardErrorIsStillRead(quiet_w)
+  all = [
+    ("a session stop ends the host its wrapper started", k1.await),
+    ("a quiet hosts later standard error is still read", k2.await)
+  ]
+  await say(all)
+  let bad = 0
+  for (_, outcome) in all:
+    if not (outcome is null): now bad = bad.add(1, saturate)
+  _ <= log.out(f'${all.length().sub(bad, saturate)} passed, ${bad} failed')
+  if bad > 0: return 1
+  gone <= fs.removeTree(tmp)
+  if not (gone is null):
+    _ <= log.out("FAIL cleanup: " + debugText(gone))
+    return 1
+  0

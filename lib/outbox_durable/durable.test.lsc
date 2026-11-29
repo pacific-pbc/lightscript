@@ -1,0 +1,598 @@
+// lsc/outbox's durable form (durable.lsc) in one process: offer, claim and
+// settle, supersede, compaction with a claim held, a stale settle, a
+// compaction that fails after a synced batch, the log's size bound, and a
+// busy lock. Real processes, the SIGKILL case and the timing are in
+// multiproc/durable_procs.test.lsc.
+//
+//   lsc test lib/outbox_durable
+
+// targets: native
+import json
+import outbox.{Accepted, Entry, EvOffer, EvOther, Offered, Phase, Policy}
+import retry
+import store
+import testing.{expect, expectEqual}
+
+const d0 = 1_795_300_000_000
+
+fn pol() -> Policy:
+  Policy(
+    backoff: retry.Backoff(first_ms: 10, max_ms: 100)
+    patience_ms: 600_000
+    gave_up: "no answer"
+  )
+
+fn dur(dir: str, limit: int | null = null, fault: bool = false) -> Durable<str>:
+  Durable(
+    dir: dir
+    codec: json.codec<EvOffer<str> | EvOther>()
+    name: "test"
+    limit_bytes: limit
+    fault_compaction: fault
+  )
+
+fn ent(key: str, group: str) -> Entry<str>:
+  Entry(key: key, group: group, fingerprint: "x", payload: key, queued_at: d0, next_at: d0)
+
+// The state of `key` in a fresh transaction on `d`: its entry, or null.
+fn peek[fs, clock](d: Durable<str>, key: str) -> Entry<str> | null | DurableError:
+  began <= begin(d, 5000)
+  if began is DurableError: return began
+  e = began.box.get(key)
+  await abandon(began)
+  e
+
+fn lineCount[fs](path: str) -> int:
+  t <= fs.readTextStrict(path)
+  if t is str: return t.split("\n").length()
+  -1
+
+describe "Durable, one process":
+  it "offers, claims and settles, and a fresh Durable sees it sent" [fs, task, clock, random]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    d = dur(dir)
+    began <= begin(d)
+    mut txn = began!
+    first = now txn.offer(ent("k1", "g"))
+    replay = now txn.offer(ent("k1", "g"))
+    expectEqual(first, Offered.queued)!
+    expectEqual(replay, Offered.same)!
+    await end(txn)!
+    got <= claim(d, d0)
+    claimed = got!
+    expectEqual(claimed.length(), 1)!
+    c = claimed.get(0) ?: return null
+    expectEqual(c.entry.key, "k1")!
+    // Its attempt is live: another claim gets nothing.
+    again <= claim(d, d0)
+    expectEqual(again!.length(), 0)!
+    mid <= peek(d, "k1")
+    expectEqual((mid! ?: ent("x", "x")).uncertain, true)!
+    s <= settleClaim(d, c, Accepted(), pol(), d0 + 5)
+    expectEqual((s!.settled ?: return null).final, true)!
+    done <= peek(d, "k1")
+    e = (done! ?: ent("x", "x"))
+    expectEqual(e.phase, Phase.sent)!
+    expectEqual(e.uncertain, false)!
+    there <= fs.exists(claimPath(dir, c.attempt_id))
+    expectEqual(there!, false)!
+    // A second process's Durable on the same folder agrees.
+    other <= peek(dur(dir), "k1")
+    expectEqual((other! ?: ent("x", "x")).phase, Phase.sent)!
+    await fs.removeTree(dir)!
+
+  it "supersedes through a transaction" [fs, task, clock]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    d = dur(dir)
+    began <= begin(d)
+    mut txn = began!
+    _ = now txn.offer(ent("a1", "g"))
+    await end(txn)!
+    began2 <= begin(d)
+    mut t2 = began2!
+    now t2.supersede("g", "a2", d0 + 1)
+    _ = now t2.offer(ent("a2", "g"))
+    await end(t2)!
+    a1 <= peek(d, "a1")
+    e1 = (a1! ?: ent("x", "x"))
+    expectEqual(e1.phase, Phase.failed)!
+    expectEqual(e1.reason, "superseded by a2")!
+    a2 <= peek(d, "a2")
+    expectEqual((a2! ?: ent("x", "x")).phase, Phase.sending)!
+    await fs.removeTree(dir)!
+
+  it "compacts to a snapshot that replays to the same outbox, remembered keys included" [
+    fs
+    task
+    clock
+  ]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    d = dur(dir, 1500)
+    let i = 0
+    while i < 20:
+      began <= begin(d)
+      mut txn = began!
+      _ = now txn.offer(ent(f'k${i}', f'g${i}'))
+      await end(txn)!
+      now i = i.add(1, saturate)
+    now i = 0
+    while i < 20:
+      began <= begin(d)
+      mut txn = began!
+      now txn.settle(f'k${i}', Accepted(), d0 + 10, pol())
+      await end(txn)!
+      now i = i.add(1, saturate)
+    began <= begin(d)
+    mut txn = began!
+    now txn.prune([], d0 + 100_000, 1000)
+    now txn.settle("k19", Accepted(), d0, pol())
+    await end(txn)!
+    // 20 offers, 20 settles, a prune and a settle were written; the log is
+    // shorter than that when a compaction ran.
+    lines <= lineCount(dir + "/outbox.log")
+    expect(lines < 40, f'compacted: ${lines} lines of 43 events')!
+    after <= begin(d)
+    mut r = after!
+    expectEqual(r.box.entries.length(), 0)!
+    expectEqual(r.box.remembered.length(), 20)!
+    again = now r.offer(ent("k3", "g3"))
+    expectEqual(again, Offered.same)!
+    conflict = now r.offer(ent("k3", "other"))
+    expectEqual(conflict, Offered.conflict)!
+    await abandon(r)
+    await fs.removeTree(dir)!
+
+  it "keeps an attempt in flight live across a compaction, and frees its group once its claimer is gone" [
+    fs
+    task
+    clock
+    random
+  ]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    d = dur(dir, 1500)
+    began <= begin(d)
+    mut txn = began!
+    _ = now txn.offer(ent("k", "g"))
+    await end(txn)!
+    got <= claim(d, d0)
+    claimed = got!
+    expectEqual(claimed.length(), 1)!
+    c = claimed.get(0) ?: return null
+    // Enough transactions to compact the log while k's claim is held.
+    let i = 0
+    while i < 30:
+      b2 <= begin(d)
+      mut t2 = b2!
+      _ = now t2.offer(ent(f'o${i}', f'h${i}'))
+      now t2.settle(f'o${i}', Accepted(), d0 + 1, pol())
+      await end(t2)!
+      now i = i.add(1, saturate)
+    lines <= lineCount(dir + "/outbox.log")
+    expect(lines < 62, f'compacted: ${lines} lines')!
+    // Still live: no other claim gets k, and it stays marked.
+    again <= claim(d, d0 + 2)
+    expectEqual([for x in again!: x.entry.key].filter(k => k == "k").length(), 0)!
+    mid <= peek(d, "k")
+    m = mid! ?: ent("x", "x")
+    expectEqual(m.marked, true)!
+    expectEqual(m.attempt_id, c.attempt_id)!
+    // Its claimer gone (the claim let go with no settle): the group is free
+    // and k comes back uncertain.
+    _ <= store.releaseLock(c.held)
+    back <= claim(d, d0 + 3)
+    took = [for x in back!: x.entry].filter(e => e.key == "k")
+    expectEqual(took.length(), 1)!
+    expectEqual((took.get(0) ?: ent("x", "x")).uncertain, true)!
+    await fs.removeTree(dir)!
+
+  it "reports a lock that stays busy" [fs, task, clock]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    d = dur(dir)
+    began <= begin(d)
+    mut txn = began!
+    second <= begin(d, 50)
+    expect(second is DurableError and second.busy, "busy")!
+    await abandon(txn)
+    third <= begin(d, 50)
+    expect(not (third is DurableError), "free again")!
+    if not (third is DurableError): await abandon(third)
+    await fs.removeTree(dir)!
+
+  it "leaves a newer attempt live when an older one settles again" [fs, task, clock, random]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    d = dur(dir)
+    began <= begin(d)
+    mut txn = began!
+    _ = now txn.offer(ent("k", "g"))
+    await end(txn)!
+    got1 <= claim(d, d0)
+    c1 = (got1!).get(0) ?: return null
+    // The first claimer is gone (its claim let go, no settle); the key is
+    // claimed again by another attempt, which is sending.
+    _ <= store.releaseLock(c1.held)
+    got2 <= claimFrom(d, d0 + 1)
+    c2 = (got2!).claimed.get(0) ?: return null
+    expect(c1.attempt_id != c2.attempt_id, "a new attempt id")!
+    // The first one settles (a repeat of a call that looked failed): stale.
+    // Given the second claim's cache, it read only what followed that mark
+    // and gives back its own cache, so the next call can start from it.
+    stale <= settleClaim(d, c1, Accepted(), pol(), d0 + 2, from: (got2!).cache)
+    expectEqual(stale!.stale, true)!
+    expectEqual(stale!.settled == null, true)!
+    expect(stale!.cache != null, "a stale settle gives back its cache")!
+    expect(not stale!.read_from_start, "a stale settle read from the mark")!
+    mid <= peek(d, "k")
+    m = mid! ?: ent("x", "x")
+    expectEqual(m.phase, Phase.sending)!
+    expectEqual(m.marked, true)!
+    expectEqual(m.attempt_id, c2.attempt_id)!
+    // Its group stays busy: no third claim gets k.
+    third <= claim(d, d0 + 3)
+    expectEqual(third!.length(), 0)!
+    // The second settles it, and a repeat of that is stale too.
+    done <= settleClaim(d, c2, Accepted(), pol(), d0 + 4)
+    expectEqual((done!.settled ?: return null).final, true)!
+    again <= settleClaim(d, c2, Accepted(), pol(), d0 + 5)
+    expectEqual(again!.stale, true)!
+    fin <= peek(d, "k")
+    expectEqual((fin! ?: ent("x", "x")).phase, Phase.sent)!
+    await fs.removeTree(dir)!
+
+  it "reports a settle synced when only its compaction failed, and keeps claims whose attempt synced" [
+    fs
+    task
+    clock
+    random
+  ]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    // limit 1: every batch is due for compaction, and the seam fails it.
+    d = dur(dir, 1, true)
+    began <= begin(d)
+    mut txn = began!
+    _ = now txn.offer(ent("k", "g"))
+    off <= end(txn)
+    expect(off is Committed and off.warning.contains("compaction"), "offer: warned")!
+    // claimFrom returns its claims although its compaction failed, and says
+    // so in `warning` (claim gives the claims alone).
+    got <= claimFrom(d, d0)
+    claims = got!
+    expect(claims.warning.contains("compaction"), "claim warned: " + claims.warning)!
+    claimed = claims.claimed
+    expectEqual(claimed.length(), 1)!
+    c = claimed.get(0) ?: return null
+    s <= settleClaim(d, c, Accepted(), pol(), d0 + 1)
+    r = s!
+    expectEqual(r.stale, false)!
+    expect(r.warning.contains("compaction"), "warned: " + r.warning)!
+    expectEqual((r.settled ?: return null).final, true)!
+    // It is in the log: sent, and not left live.
+    done <= peek(d, "k")
+    e = done! ?: ent("x", "x")
+    expectEqual(e.phase, Phase.sent)!
+    expectEqual(e.marked, false)!
+    await fs.removeTree(dir)!
+
+  it "keeps the log small over a long history of settled and pruned entries" [fs, task, clock]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    d = dur(dir)
+    let i = 0
+    while i < 150:
+      began <= begin(d)
+      mut txn = began!
+      let j = 0
+      while j < 10:
+        k = f'h${i}-${j}'
+        _ = now txn.offer(ent(k, "g-" + k))
+        now txn.settle(k, Accepted(), d0 + i, pol())
+        now j = j.add(1, saturate)
+      now txn.prune([], d0 + i + 10, 1)
+      await end(txn)!
+      now i = i.add(1, saturate)
+    text <= fs.readTextStrict(dir + "/outbox.log")
+    size = (text!).length()
+    // 1,500 offers, settles and their pruning, about 1 MB if never compacted.
+    expect(size < 300_000, f'the log is ${size} bytes')!
+    await fs.removeTree(dir)!
+
+  it "removes a claim file whose settle synced and whose claimer died before dropping it" [
+    fs
+    task
+    clock
+    random
+  ]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    d = dur(dir)
+    began <= begin(d)
+    mut txn = began!
+    _ = now txn.offer(ent("k", "g"))
+    await end(txn)!
+    got <= claim(d, d0)
+    c = (got!).get(0) ?: return null
+    // The settle is synced by a transaction of its own (what settleClaim
+    // writes), then the claimer dies without dropping the claim.
+    b2 <= begin(d)
+    mut t2 = b2!
+    _ = now t2.settleAttempt("k", c.attempt_id, Accepted(), d0 + 1, pol())
+    await end(t2)!
+    _ <= store.releaseLock(c.held)
+    there <= fs.exists(claimPath(dir, c.attempt_id))
+    expectEqual(there!, true)!
+    // The next transaction sweeps it.
+    await abandon(begin(d).await!)
+    gone <= fs.exists(claimPath(dir, c.attempt_id))
+    expectEqual(gone!, false)!
+    await fs.removeTree(dir)!
+
+describe "endNow, a commit with no task":
+  it "makes an offer visible to the next begin, and lets the lock go" [fs, clock]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    d = dur(dir)
+    began <= begin(d)
+    mut txn = began!
+    queued = now txn.offer(ent("n1", "g"))
+    expectEqual(queued, Offered.queued)!
+    done <= endNow(txn)
+    expectEqual(done!, Committed())!
+    // A second begin would time out if .lock were still held.
+    began2 <= begin(d, 0)
+    mut t2 = began2!
+    expectEqual(t2.box.get("n1") != null, true)!
+    again = now t2.offer(ent("n1", "g"))
+    expectEqual(again, Offered.same)!
+    await abandon(t2)
+    await fs.removeTree(dir)!
+
+  it "never compacts, and a later end by a task holder does" [fs, task, clock]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    d = dur(dir, 1500)
+    let i = 0
+    while i < 20:
+      began <= begin(d)
+      mut txn = began!
+      _ = now txn.offer(ent(f'k${i}', f'g${i}'))
+      await endNow(txn)!
+      now i = i.add(1, saturate)
+    // The header and 20 offers: nothing compacted though the log is past
+    // its limit.
+    before <= lineCount(dir + "/outbox.log")
+    expect(before >= 21, f'not compacted: ${before} lines')!
+    offered <= fs.readTextStrict(dir + "/outbox.log")
+    first = offered!
+    let j = 0
+    while j < 20:
+      began <= begin(d)
+      mut txn = began!
+      now txn.settle(f'k${j}', Accepted(), d0 + 10, pol())
+      await endNow(txn)!
+      now j = j.add(1, saturate)
+    // Every endNow only appended: a compaction would have rewritten the
+    // file to a snapshot of the live outbox.
+    settled <= fs.readTextStrict(dir + "/outbox.log")
+    second = settled!
+    expect(second.startsWith(first), "the settles' endNow only appended")!
+    expect(second.length() > first.length(), "the settles were appended")!
+    began <= begin(d)
+    mut txn = began!
+    now txn.prune([], d0 + 100_000, 1000)
+    now txn.settle("k19", Accepted(), d0, pol())
+    await end(txn)!
+    after <= lineCount(dir + "/outbox.log")
+    expect(after < 40, f'compacted by end: ${after} lines of 43 events')!
+    check <= begin(d)
+    mut r = check!
+    expectEqual(r.box.entries.length(), 0)!
+    expectEqual(r.box.remembered.length(), 20)!
+    await abandon(r)
+    await fs.removeTree(dir)!
+
+  it "after a failed write the log is as before and the transaction did not commit" [fs, clock]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    d = dur(dir)
+    began <= begin(d)
+    mut txn = began!
+    _ = now txn.offer(ent("w1", "g"))
+    await endNow(txn)!
+    before <= fs.info(dir + "/outbox.log")!
+    for fault in [store.LogFault(write_fail: true), store.LogFault(sync_fail: true)]:
+      b2 <= begin(d, 0)
+      mut t2 = b2!
+      _ = now t2.offer(ent("w2", "g2"))
+      failed <= endNow(t2, fault: fault)
+      expect(failed is DurableError, "the failed write is a DurableError")!
+      if failed is DurableError:
+        expect(not failed.message.contains("outcome uncertain"), failed.message)!
+      after <= fs.info(dir + "/outbox.log")!
+      expectEqual(after.size, before.size)!
+    // The lock is let go, the failed offer is not there, and a fresh begin
+    // may write.
+    b3 <= begin(d, 0)
+    mut t3 = b3!
+    expectEqual(t3.box.get("w2") == null, true)!
+    expectEqual(t3.box.get("w1") != null, true)!
+    _ = now t3.offer(ent("w3", "g3"))
+    await endNow(t3)!
+    await fs.removeTree(dir)!
+
+  it "names a log that changed under the transaction: nothing written, the lock let go" [fs, clock]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    d = dur(dir)
+    began <= begin(d)
+    mut first = began!
+    _ = now first.offer(ent("l1", "g"))
+    await endNow(first)!
+    b2 <= begin(d, 0)
+    mut txn = b2!
+    _ = now txn.offer(ent("l2", "g2"))
+    // The log grows outside the transaction, so it is no longer the size
+    // `begin` replayed.
+    await fs.appendText(dir + "/outbox.log", "\n")!
+    grown <= fs.info(dir + "/outbox.log")!
+    failed <= endNow(txn)
+    expect(failed is DurableError, "a changed log is a DurableError")!
+    if failed is DurableError:
+      expect(failed.message.startsWith("log error, nothing written"), failed.message)!
+    after <= fs.info(dir + "/outbox.log")!
+    expectEqual(after.size, grown.size)!
+    // The lock was let go.
+    b3 <= begin(d, 0)
+    expect(not (b3 is DurableError), "a fresh begin takes the lock")!
+    if b3 is Txn<str>:
+      expectEqual(b3.box.get("l2") == null, true)!
+      await abandon(b3)
+    await fs.removeTree(dir)!
+
+  it "says the outcome is uncertain when the cut-back failed too" [fs, clock]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    d = dur(dir)
+    began <= begin(d)
+    mut txn = began!
+    _ = now txn.offer(ent("u1", "g"))
+    failed <= endNow(txn, fault: store.LogFault(write_fail: true, cut_fail: true))
+    expect(failed is DurableError, "a DurableError")!
+    if failed is DurableError: expect(failed.message.contains("outcome uncertain"), failed.message)!
+    // The lock was let go: a fresh begin replays what the log really holds.
+    b2 <= begin(d, 0)
+    t2 = b2!
+    await abandon(t2)
+    await fs.removeTree(dir)!
+
+describe "a transaction that starts from the last one's cache":
+  it "reads only what was written since, and sees the same outbox as a fresh read" [
+    fs
+    task
+    clock
+  ]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    // A limit the chain crosses now and then, so it both resumes and
+    // compacts.
+    d = dur(dir, 4000)
+    let cache: Cache<str> | null = null
+    let resumed = 0
+    let compacted = 0
+    let i = 0
+    while i < 40:
+      b <= begin(d, 5000, from: cache)
+      mut t = b!
+      _ = now t.offer(ent(f'k${i}', f'g${i % 5}'))
+      if i % 3 == 0 and i > 0: now t.settle(f'k${i.sub(1, saturate)}', Accepted(), d0 + i, pol())
+      if i % 9 == 0 and i > 0: now t.prune([], d0 + 100_000, 1)
+      now cache = t.cache
+      await end(t)!
+      // Another writer, with no cache, between this process's transactions.
+      if i % 7 == 0:
+        o <= begin(d, 5000)
+        mut other = o!
+        _ = now other.offer(ent(f'x${i}', "other"))
+        await end(other)!
+      // The cached read (one after the other with the fresh one: each holds
+      // .lock). It resumes from its mark unless a compaction replaced the
+      // file since that mark: the header's generation then differs (the
+      // inode may not: a compaction's file can get the freed one back).
+      before = cache
+      c <= begin(d, 5000, from: cache)
+      cached = c!
+      seen = cached.box
+      if p := before:
+        if n := cached.cache:
+          if p.mark.generation == n.mark.generation:
+            expect(not cached.read_from_start, f'round ${i}: the same file, read from the mark')!
+            now resumed = resumed.add(1, saturate)
+          else:
+            expect(cached.read_from_start, f'round ${i}: a new file, read from the start')!
+            now compacted = compacted.add(1, saturate)
+      now cache = cached.cache
+      await abandon(cached)
+      f <= begin(d, 5000)
+      fresh = f!
+      expect(fresh.read_from_start, "no from: the whole log")!
+      // The whole outbox: every field of every entry, the remembered keys
+      // and the busy groups.
+      expectEqual(seen.entries, fresh.box.entries)!
+      expectEqual(seen.remembered, fresh.box.remembered)!
+      expectEqual(seen.busy, fresh.box.busy)!
+      await abandon(fresh)
+      now i = i.add(1, saturate)
+    expect(resumed >= 5, f'reads resume from the mark: ${resumed}')!
+    expect(compacted >= 1, f'the chain crossed a compaction: ${compacted}')!
+    await fs.removeTree(dir)!
+
+  it "claims and settles from a cache, reading only what was written since, and from the start after a compaction" [
+    fs
+    task
+    clock
+    random
+  ]:
+    made <= fs.makeTempDir("lsc-outbox-durable-")
+    dir = made!
+    d = dur(dir, 2000)
+    b0 <= begin(d)
+    mut t0 = b0!
+    _ = now t0.offer(ent("k1", "g1"))
+    _ = now t0.offer(ent("k2", "g2"))
+    c0 = t0.cache
+    await end(t0)!
+    expect(c0 != null, "begin gave a cache")!
+    // The claim reads only the two offers written since c0's mark.
+    got <= claimFrom(d, d0, from: c0)
+    claims = got!
+    expectEqual(claims.claimed.length(), 2)!
+    expect(not claims.read_from_start, "the claim read from the mark")!
+    c = claims.claimed.get(0) ?: return null
+    s <= settleClaim(d, c, Accepted(), pol(), d0 + 5, from: claims.cache)
+    settled = s!
+    expectEqual((settled.settled ?: return null).final, true)!
+    expect(not settled.read_from_start, "the settle read from the mark")!
+    // Its cache is the log as the settle's transaction read it: a fresh read
+    // of the whole log starts with the same events (and then has the
+    // settle's own).
+    f <= begin(d)
+    fresh = f!
+    expect(fresh.read_from_start, "no from: the whole log")!
+    seen = (settled.cache ?: return null).values
+    whole = (fresh.cache ?: return null).values
+    expect(whole.length() > seen.length(), "the settle's events follow")!
+    expectEqual(whole.slice(0, seen.length()) ?: [], seen)!
+    await abandon(fresh)
+    // Another writer, with no cache, until a compaction replaces the file.
+    old = settled.cache ?: return null
+    let i = 0
+    let compacted = false
+    while i < 200 and not compacted:
+      o <= begin(d)
+      mut other = o!
+      _ = now other.offer(ent(f'x${i}', f'x${i}'))
+      now other.settle(f'x${i}', Accepted(), d0 + 10, pol())
+      await end(other)!
+      p <= begin(d)
+      probe = p!
+      if n := probe.cache: now compacted = n.mark.generation != old.mark.generation
+      await abandon(probe)
+      now i = i.add(1, saturate)
+    expect(compacted, "the other writer's log was compacted")!
+    // A claim from the stale cache rereads the whole log, and still sees k2
+    // claimed and k1 sent: nothing is due.
+    again <= claimFrom(d, d0 + 20, from: old)
+    after = again!
+    expect(after.read_from_start, "after a compaction: from the start")!
+    expectEqual(after.claimed.length(), 0)!
+    rest = claims.claimed.get(1) ?: return null
+    s2 <= settleClaim(d, rest, Accepted(), pol(), d0 + 30, from: after.cache)
+    last = s2!
+    expect(not last.read_from_start, "the settle after it read from the mark again")!
+    expectEqual((last.settled ?: return null).final, true)!
+    await fs.removeTree(dir)!

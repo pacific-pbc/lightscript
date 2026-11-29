@@ -1,0 +1,1161 @@
+// GPU compute (G1, docs/g1-gpu.md). The kernel subset is what a
+// `gpu fn` may use beyond the ordinary rules, so that a GPU can
+// run it and its CPU build stays the reference. The host side
+// uploads lists into `GpuBuffer<T>` handles, runs an
+// entry-point `gpu fn` over them, and downloads the results;
+// typer.lsc checks those calls with the helpers here.
+//
+// The Rust lsc's plain-`int` warning (`INT_WARNING`) is `gpuWarnings`, which
+// `lsc2 check` prints. `lsc2 --check` prints no warnings.
+
+fn gpuBufferElements() -> List<str>:
+  ["uint8", "float32", "int32", "uint32", "int64", "uint64"]
+
+// The `math` functions with a G0 bound (docs/g0-gpu-measurements.md).
+fn gpuMath() -> List<str>:
+  ["sin", "cos", "tan", "exp", "exp2", "log", "log2", "pow", "atan2"]
+
+fn gpuFloatMethods() -> List<str>:
+  ["abs", "sqrt", "floor", "ceil", "round", "trunc", "min", "max"]
+
+fn gpuFloat64() -> str:
+  "`float64` is not allowed in a `gpu` function; Apple GPUs have no double precision. Use `float32`"
+
+fn gpuBufferType() -> str:
+  "in a `gpu` function, `GpuBuffer<T>` is only a parameter type"
+
+fn gpuBufferUse() -> str:
+  "a `GpuBuffer` is used only through `get`, `set` and `length()`, or passed to a `gpu` function"
+
+fn gpuAllocates() -> str:
+  "a `gpu` function cannot allocate"
+
+fn gpuTasks() -> str:
+  "a `gpu` function cannot start or wait on tasks"
+
+fn gpuInterfaces() -> str:
+  "interface values are not allowed in a `gpu` function: a kernel has no dynamic dispatch"
+
+// A handle used where a list is expected: `for`, an index, a list method.
+fn gpuHandleUse() -> str:
+  "a `GpuBuffer` handle is not a `List`: copy its elements out with `xs <= b.download()`"
+
+fn gpuElementError(text: str) -> str:
+  f'a `GpuBuffer` holds `uint8`, `float32`, `int32`, `uint32`, `int64` or `uint64`, not `${text}`'
+
+fn gpuNotKernel(callee: str) -> str:
+  f'`${callee}` is not a `gpu` function: a `gpu` function calls only `gpu` functions and the `math` functions of the kernel subset'
+
+// `T` of a `GpuBuffer<T>`: one of the six element types.
+fn gpuBufferElement(env: Env, ty: int) -> bool:
+  for name in gpuBufferElements():
+    if name == "float32":
+      if ty == tyFloat32(): return true
+    elif (intTypeId(name) ?: -1) == ty:
+      return true
+  false
+
+// The host value that fills or copies out a buffer of `element`: `Bytes`
+// for `uint8`, else `List<T>`.
+fn gpuHostContents(mut env: Env, element: Declared) -> int:
+  if element.ty == (intTypeId("uint8") ?: -1): return tyBytes()
+  now env.list(element)
+
+// The element type of the one `GpuBuffer<T>` in an expected type, such as
+// an annotated local's `GpuBuffer<float32> | GpuError`.
+fn gpuExpectedElement(env: Env, expected: int) -> Declared | null:
+  if expected < 0: return null
+  let found: Declared | null = null
+  let count = 0
+  for m in env.members(expected):
+    if env.kind(m.ty) == "GpuBuffer":
+      now count = count.add(1, saturate)
+      now found = env.part(m.ty, 0)
+  if count != 1: return null
+  found
+
+// Whether a `gpu` function is a dispatch entry point: it
+// returns nothing and takes a full-range `uint32` thread index
+// first. `pub` is module visibility, not a dispatch marker.
+fn gpuEntry(env: Env, sig: Sig) -> bool:
+  if sig.ret.ty != tyUnit(): return false
+  first = sig.params.get(0) ?: return false
+  index = intTypeId("uint32") ?: return false
+  first.ty == index and first.range.same(env.full(index))
+
+// A kernel's arguments, from `gpu.run` or a
+// direct call: no local is passed both as `mut`
+// and in another position, since a thread could
+// read an element that another thread writes.
+fn gpuSharedArgument(program: Program, args: List<int>) -> null | Diagnostic:
+  for arg in args:
+    a = program.nodes.get(arg) ?: continue
+    if a.kind != "mut-arg": continue
+    for other in args:
+      o = program.nodes.get(other) ?: continue
+      if o.kind == "name" and o.text == a.text:
+        return diagnostic(
+          a.line
+          a.col
+          f'`${a.text}` is passed twice, once as `mut`: a kernel must not read a buffer that other threads write'
+        )
+  null
+
+// Each type written in a function body, in
+// the order lsc's naming walk meets them.
+fn gpuWrittenTypes(program: Program, body: int, mut out: List<int>):
+  mut order: List<int> = []
+  preorder(program, body, mut order)
+  for id in order:
+    n = program.nodes.get(id) ?: continue
+    k = n.kind
+    if k == "decl" or k == "empty-map" or k == "channel":
+      first = n.kids.get(0) ?: -1
+      if first >= 0: now out.push(first)
+    elif k == "is" or k == "fits" or k == "interface-as":
+      now out.push(n.kids.get(1) ?: -1)
+    elif k == "pipe-if":
+      for case in n.kids:
+        c = program.nodes.get(case) ?: continue
+        if c.kind == "case" and c.text == "is": now out.push(c.kids.get(0) ?: -1)
+
+// The written types of a function's signature: its parameters', its
+// result's and its bounds'.
+fn gpuSignatureTypes(program: Program, fid: int, mut out: List<int>):
+  for p in paramNodes(program, fid):
+    param = program.nodes.get(p) ?: continue
+    now out.push(param.kids.get(0) ?: -1)
+  ret = returnTypeNode(program, fid)
+  if ret >= 0: now out.push(ret)
+  f = program.nodes.get(fid) ?: return
+  for k in f.kids:
+    b = program.nodes.get(k) ?: continue
+    if b.kind == "bound": now out.push(b.kids.get(0) ?: -1)
+
+// A function's body block.
+fn gpuBody(program: Program, fid: int) -> int:
+  f = program.nodes.get(fid) ?: return -1
+  let body = -1
+  for k in f.kids:
+    n = program.nodes.get(k) ?: continue
+    if n.kind == "block": now body = k
+  body
+
+// The error for a host `GpuBuffer<T>` whose `T` is
+// not a buffer element type, at any depth of `ty`.
+fn gpuHostElement(mut env: Env, program: Program, ty: int) -> Diagnostic | null:
+  t = program.nodes.get(ty) ?: return null
+  if t.kind != "type": return null
+  if t.text == "GpuBuffer" and t.kids.length() == 1:
+    element = t.kids.get(0) ?: -1
+    e = program.nodes.get(element) ?: noNode()
+    plain = e.kids.length() == 0 and e.data.length() == 0
+    if not (gpuBufferElements().contains(e.text) and plain):
+      // The resolved spelling, as `gpuSignature` names it, or the written
+      // one for a type parameter.
+      resolved = now env.resolve(element)
+      text = if resolved is Declared: resolved.text else: e.text
+      return diagnostic(e.line, e.col, gpuElementError(text))
+  for arg in t.kids:
+    found = gpuHostElement(mut env, program, arg)
+    if found is Diagnostic: return found
+  null
+
+// Where `GpuBuffer` is written inside a
+// `gpu` function, at any depth of `ty`.
+fn gpuBufferIn(program: Program, ty: int) -> Node | null:
+  t = program.nodes.get(ty) ?: return null
+  if t.kind != "type": return null
+  if t.text == "GpuBuffer": return t
+  for arg in t.kids:
+    if found := gpuBufferIn(program, arg): return found
+  null
+
+// Whether any `type` node of the program is written `GpuBuffer`: one pass
+// over the nodes, much cheaper than `checkBufferTypes`'s walk of every
+// function body.
+fn writesGpuBuffer(program: Program) -> bool:
+  for n in program.nodes:
+    if n.text == "GpuBuffer" and n.kind == "type": return true
+  false
+
+// Where `GpuBuffer<T>` may be written, before any type
+// that names it resolves (G1). Inside a `gpu` function it
+// is only a parameter's whole type, where it is a
+// `List<T>` (typer.lsc, `signatureOf`); `gpuSignature`
+// checks that `T`. Everywhere else it is the host handle,
+// and `T` must be one of the six buffer element types.
+fn checkBufferTypes(mut env: Env, program: Program) -> null | Diagnostic:
+  // Both errors below fire only on a `type` node written `GpuBuffer` (at
+  // that node, or at its element `T`), and nothing before them changes
+  // `env`; so a program that writes no such type, as most do, has nothing
+  // to check.
+  if not writesGpuBuffer(program):
+    return null
+  mut host: List<int> = []
+  mut functions = program.functions
+  for sid in program.services:
+    s = program.nodes.get(sid) ?: continue
+    for k in s.kids:
+      n = program.nodes.get(k) ?: continue
+      if n.kind == "fn": now functions.push(k)
+  for iid in program.interfaces:
+    i = program.nodes.get(iid) ?: continue
+    for k in i.kids:
+      n = program.nodes.get(k) ?: continue
+      if n.kind == "fn": now functions.push(k)
+  for fid in functions:
+    f = program.nodes.get(fid) ?: continue
+    if f.value == 1: continue
+    gpuSignatureTypes(program, fid, mut host)
+    gpuWrittenTypes(program, gpuBody(program, fid), mut host)
+  for sid in program.structs:
+    s = program.nodes.get(sid) ?: continue
+    for k in s.kids:
+      n = program.nodes.get(k) ?: continue
+      if n.kind == "field-decl": now host.push(n.kids.get(n.kids.length().sub(1, saturate)) ?: -1)
+  for iid in program.interfaces:
+    i = program.nodes.get(iid) ?: continue
+    for k in i.kids:
+      n = program.nodes.get(k) ?: continue
+      if n.kind == "field-decl": now host.push(n.kids.get(n.kids.length().sub(1, saturate)) ?: -1)
+  for sid in program.structs:
+    s = program.nodes.get(sid) ?: continue
+    for k in s.kids:
+      n = program.nodes.get(k) ?: continue
+      if n.kind == "type": now host.push(k)
+  for aid in program.aliases:
+    a = program.nodes.get(aid) ?: continue
+    now host.push(a.kids.get(a.kids.length().sub(1, saturate)) ?: -1)
+  for sid in program.services:
+    s = program.nodes.get(sid) ?: continue
+    for k in s.kids:
+      n = program.nodes.get(k) ?: continue
+      if n.kind == "service-field": now host.push(n.kids.get(0) ?: -1)
+  for ty in host:
+    found = gpuHostElement(mut env, program, ty)
+    if found is Diagnostic: return found
+  // In a `gpu` function: only a parameter's whole type.
+  for fid in program.functions:
+    f = program.nodes.get(fid) ?: continue
+    if f.value != 1: continue
+    mut kernel: List<int> = []
+    for p in paramNodes(program, fid):
+      param = program.nodes.get(p) ?: continue
+      ty = param.kids.get(0) ?: -1
+      t = program.nodes.get(ty) ?: continue
+      if t.text == "GpuBuffer":
+        for arg in t.kids:
+          now kernel.push(arg)
+      else:
+        now kernel.push(ty)
+    ret = returnTypeNode(program, fid)
+    if ret >= 0: now kernel.push(ret)
+    for k in f.kids:
+      b = program.nodes.get(k) ?: continue
+      if b.kind == "bound": now kernel.push(b.kids.get(0) ?: -1)
+    gpuWrittenTypes(program, gpuBody(program, fid), mut kernel)
+    for ty in kernel:
+      if t := gpuBufferIn(program, ty): return diagnostic(t.line, t.col, gpuBufferType())
+  null
+
+// A type that holds `float64`, at any depth a value can carry it.
+fn gpuHasFloat64(mut env: Env, ty: int, seen: List<int>) -> bool:
+  if ty == tyFloat64(): return true
+  k = env.kind(ty)
+  if k == "union" or k == "tuple":
+    for p in env.parts(ty):
+      held = gpuHasFloat64(mut env, p.ty, seen)
+      if held: return true
+    return false
+  if k == "List": return gpuHasFloat64(mut env, env.part(ty, 0).ty, seen)
+  // A struct's fields too, nested ones included.
+  if k == "adt" and not seen.contains(ty):
+    mut inner = seen
+    now inner.push(ty)
+    for f in now env.fields(ty):
+      held = gpuHasFloat64(mut env, f.declared.ty, inner)
+      if held: return true
+  false
+
+// A value of this type needs the heap, or is a handle the GPU cannot hold.
+fn gpuAllocatesType(mut env: Env, ty: int, seen: List<int>) -> bool:
+  k = env.kind(ty)
+  if k == "int" or k == "float": return false
+  if ty == tyBool() or ty == tyNull() or ty == tyUnit() or ty == tyNever() or ty == tyEnd():
+    return false
+  if k == "union" or k == "tuple":
+    for p in env.parts(ty):
+      held = gpuAllocatesType(mut env, p.ty, seen)
+      if held: return true
+    return false
+  if k == "adt":
+    if seen.contains(ty): return false
+    mut inner = seen
+    now inner.push(ty)
+    for f in now env.fields(ty):
+      held = gpuAllocatesType(mut env, f.declared.ty, inner)
+      if held: return true
+    return false
+  true
+
+fn gpuScalar(env: Env, ty: int) -> bool:
+  env.kind(ty) == "int" or ty == tyFloat32() or ty == tyBool()
+
+// Why Metal code cannot represent a value of this type, or "". A
+// union is allowed only where `?:` reads it (`gpuKernelBody`).
+fn gpuUnrepresentable(mut env: Env, ty: int) -> str:
+  k = env.kind(ty)
+  if k == "int" and env.info(ty).bits == 128:
+    return "`int128` and `uint128` are not allowed in a `gpu` function: MSL has no 128-bit integers"
+  if k == "tuple": return "a tuple is not allowed in a `gpu` function (G0): use separate values"
+  if k == "union" or ty == tyNull() or ty == tyEnd():
+    return "a union value, such as `T | null`, is not allowed in a `gpu` function: read a buffer with `b.get(i) ?: d`, a `checked` result with `x.add(y, checked) ?: d`, and convert a float with `x.to(T, mode, saturate)`"
+  if k == "adt":
+    for f in now env.fields(ty):
+      message = gpuUnrepresentable(mut env, f.declared.ty)
+      if message != "": return message
+  ""
+
+// What the typer knows that the check reads: each expression's type and
+// range, and what each method call resolved to.
+struct GpuFacts:
+  sigs: Map<str, Sig>
+  types: Map<int, int>
+  ranges: Map<int, RangeSet>
+  gpu_methods: Map<int, str>
+  method_callees: Map<int, str>
+
+// A method call's `kind|name|mode` (typer.lsc, `noteGpuMethod`), split.
+fn gpuMethodOf(facts: GpuFacts, id: int) -> List<str>:
+  noted = facts.gpu_methods.get(id) ?: return ["", "", ""]
+  noted.split("|")
+
+// A `?:` operand that Metal code lowers: a
+// buffer read, or a `checked` integer operation.
+fn gpuOptionalOperand(facts: GpuFacts, id: int) -> bool:
+  m = gpuMethodOf(facts, id)
+  kind = m.get(0) ?: ""
+  name = m.get(1) ?: ""
+  mode = m.get(2) ?: ""
+  if kind == "get": return true
+  if mode != "checked": return false
+  kind == "arith" or kind == "to" or kind == "intabs" or (kind == "bit" and name == "shift_left")
+
+fn gpuIsKernel(program: Program, kernels: List<int>, name: str) -> bool:
+  for k in kernels:
+    n = program.nodes.get(k) ?: continue
+    if n.text == name: return true
+  false
+
+// Checks every `gpu` function: its signature and body, the
+// capabilities it holds, then that no `gpu` function reaches itself,
+// then that no two threads write one element of a `mut` buffer.
+fn checkGpu(mut env: Env, program: Program, facts: GpuFacts) -> null | Diagnostic:
+  mut kernels: List<int> = []
+  for fid in program.functions:
+    f = program.nodes.get(fid) ?: continue
+    if f.value == 1: now kernels.push(fid)
+  mut calls = Map<str, List<str>>()
+  for fid in kernels:
+    f = program.nodes.get(fid) ?: continue
+    buffers = (gpuSignature(mut env, program, facts, fid))!
+    sig = facts.sigs.get(f.text)
+    entry = if sig is Sig: gpuEntry(env, sig) else: false
+    callees = (gpuKernelBody(mut env, program, facts, kernels, fid, buffers, entry))!
+    // After the body, so a `task` or a capability call in it names
+    // itself, not only the list that the checker made it declare.
+    capabilities = program.more.get(fid) ?: []
+    if capabilities.length() > 0:
+      return diagnostic(
+        f.line
+        f.col
+        f'a `gpu` function holds no capabilities: remove `[${joinTexts(capabilities, ", ")}]`'
+      )
+    now calls[f.text] = callees
+  gpuRecursion(program, kernels, calls)!
+  // Last, so that each kernel's subset errors come first. Callees before
+  // callers (recursion is refused above), so a callee's strides are known
+  // where it is called.
+  mut strides = Map<str, Map<str, int128>>()
+  while strides.length() < kernels.length():
+    before = strides.length()
+    for fid in kernels:
+      f = program.nodes.get(fid) ?: continue
+      let ready = true
+      for c in calls.get(f.text) ?: []:
+        if not strides.has(c) and gpuIsKernel(program, kernels, c): now ready = false
+      if not strides.has(f.text) and ready:
+        own = (gpuRaces(env, program, facts, kernels, fid, strides))!
+        now strides[f.text] = own
+    // Unreachable while recursion is refused, but never skip a kernel.
+    if strides.length() == before:
+      for fid in kernels:
+        f = program.nodes.get(fid) ?: continue
+        if not strides.has(f.text):
+          return diagnostic(f.line, f.col, "`gpu` functions call each other in a cycle")
+      return null
+  null
+
+// The parameters and result of a `gpu`
+// function. Returns each `GpuBuffer`
+// parameter's name, and whether it is `mut`.
+fn gpuSignature(
+  mut env: Env
+  program: Program
+  facts: GpuFacts
+  fid: int
+) -> Map<str, bool> | Diagnostic:
+  f = program.nodes.get(fid) ?: return Map<str, bool>()
+  sig = facts.sigs.get(f.text) ?: return Map<str, bool>()
+  if (program.names.get(fid) ?: []).length() > 0:
+    return diagnostic(f.line, f.col, "a `gpu` function cannot take type parameters")
+  // Any `gpu fn` takes subset-valid parameters. The `uint32` thread index
+  // first is a rule for a dispatch entry point.
+  mut buffers = Map<str, bool>()
+  let i = 0
+  for p in paramNodes(program, fid):
+    declared = sig.params.get(i) ?: break
+    now i = i.add(1, saturate)
+    param = program.nodes.get(p) ?: continue
+    t = program.nodes.get(param.kids.get(0) ?: -1) ?: noNode()
+    if t.text == "GpuBuffer":
+      e = program.nodes.get(t.kids.get(0) ?: -1) ?: noNode()
+      if e.text == "float64": return diagnostic(e.line, e.col, gpuFloat64())
+      plain = e.kids.length() == 0 and e.data.length() == 0
+      if not (gpuBufferElements().contains(e.text) and plain):
+        return diagnostic(e.line, e.col, gpuElementError(env.part(declared.ty, 0).text))
+      now buffers[param.text] = param.value == 1
+      continue
+    if env.kind(declared.ty) == "GpuBuffer":
+      return diagnostic(
+        t.line
+        t.col
+        "a `gpu` function's buffer parameter is written `GpuBuffer<T>`, not through an alias"
+      )
+    wide = gpuHasFloat64(mut env, declared.ty, [])
+    if wide: return diagnostic(param.line, param.col, gpuFloat64())
+    if not gpuScalar(env, declared.ty):
+      return diagnostic(
+        param.line
+        param.col
+        f'a `gpu` function\'s parameter is a number, `bool` or `GpuBuffer<T>`, not `${declared.text}`'
+      )
+    message = gpuUnrepresentable(mut env, declared.ty)
+    if message != "": return diagnostic(param.line, param.col, message)
+  ret_node = returnTypeNode(program, fid)
+  if ret_node >= 0:
+    ret = program.nodes.get(ret_node) ?: noNode()
+    wide = gpuHasFloat64(mut env, sig.ret.ty, [])
+    if wide: return diagnostic(ret.line, ret.col, gpuFloat64())
+    if not gpuScalar(env, sig.ret.ty) and sig.ret.ty != tyUnit():
+      return diagnostic(
+        ret.line
+        ret.col
+        f'a `gpu` function returns a number, `bool` or nothing, not `${sig.ret.text}`'
+      )
+    message = gpuUnrepresentable(mut env, sig.ret.ty)
+    if message != "": return diagnostic(ret.line, ret.col, message)
+  buffers
+
+// A `GpuBuffer` parameter that a name or a `mut` argument names, or "".
+fn gpuBufferNamed(program: Program, buffers: Map<str, bool>, id: int) -> str:
+  n = program.nodes.get(id) ?: return ""
+  if (n.kind == "name" or n.kind == "mut-arg") and buffers.has(n.text): return n.text
+  ""
+
+// The body, before each node's children.
+// Returns the `gpu` functions it calls.
+fn gpuKernelBody(
+  mut env: Env
+  program: Program
+  facts: GpuFacts
+  kernels: List<int>
+  fid: int
+  buffers: Map<str, bool>
+  entry: bool
+) -> List<str> | Diagnostic:
+  mut order: List<int> = []
+  preorder(program, gpuBody(program, fid), mut order)
+  // The expressions where a `GpuBuffer` parameter may appear: the
+  // receiver of `get`, `set` or `length()`, and an argument to another
+  // `gpu` function. And the union values that `?:` reads, which MSL
+  // lowers: every other union value is an error.
+  mut uses: List<int> = []
+  mut optional: List<int> = []
+  for id in order:
+    n = program.nodes.get(id) ?: continue
+    if n.kind == "coalesce" and n.text != "catch":
+      value = n.kids.get(0) ?: -1
+      if gpuOptionalOperand(facts, value): now optional.push(value)
+    if n.kind == "method":
+      kind = gpuMethodOf(facts, id).get(0) ?: ""
+      callee = facts.method_callees.get(id) ?: ""
+      if kind == "get" or kind == "set" or kind == "length":
+        now uses.push(n.kids.get(0) ?: -1)
+      elif callee != "" and gpuIsKernel(program, kernels, callee):
+        for arg in n.kids.slice(1, n.kids.length()) ?: []:
+          now uses.push(arg)
+    if n.kind == "call" and gpuIsKernel(program, kernels, n.text):
+      for arg in n.kids:
+        now uses.push(arg)
+  mut callees: List<str> = []
+  for id in order:
+    n = program.nodes.get(id) ?: continue
+    if n.kind == "block": continue
+    if irqNotExpression(n.kind):
+      gpuStatement(program, buffers, id)!
+    else:
+      checked_ok = gpuExpression(
+        mut env
+        program
+        facts
+        kernels
+        buffers
+        id
+        uses
+        optional
+        mut callees
+        entry
+      )
+      checked_ok!
+  callees
+
+// The check of a statement in a kernel.
+fn gpuStatement(program: Program, buffers: Map<str, bool>, id: int) -> null | Diagnostic:
+  s = program.nodes.get(id) ?: return null
+  k = s.kind
+  if k == "tasks":
+    return diagnostic(s.line, s.col, f'`tasks.${s.text}:` is not allowed: ${gpuTasks()}')
+  // A kernel runs on the GPU, where no task gives way, and its Metal code
+  // has no mark for a rarely run block.
+  if k == "cpu" and s.text == "cold":
+    return diagnostic(
+      s.line
+      s.col
+      "`cpu.cold:` is not allowed in a `gpu` function: its Metal code cannot mark a block as rarely run, so remove the `cpu.cold:` line and unindent its block"
+    )
+  if k == "cpu" and s.text == "noYield":
+    return diagnostic(
+      s.line
+      s.col
+      "`cpu.noYield:` is not allowed in a `gpu` function: a kernel has no tasks"
+    )
+  if k == "select": return diagnostic(s.line, s.col, f'`select` is not allowed: ${gpuTasks()}')
+  if k == "wait-bind": return diagnostic(s.line, s.col, f'`<=` is not allowed: ${gpuTasks()}')
+  if k == "index-assign":
+    return diagnostic(
+      s.line
+      s.col
+      "write a `GpuBuffer` with `now b.set(i, v)`: a `gpu` function has no `now b[i] = v`"
+    )
+  // `for x in b` over a buffer is the buffer-use error.
+  if k == "for" and gpuBufferNamed(program, buffers, s.kids.get(0) ?: -1) == "":
+    return diagnostic(s.line, s.col, "`for` is not allowed in a `gpu` function (G0): use `while`")
+  if k == "decl":
+    name = gpuBufferNamed(program, buffers, s.kids.get(1) ?: -1)
+    if name != "":
+      return diagnostic(
+        s.line
+        s.col
+        f'a `GpuBuffer` cannot be bound to a local, which copies it: use `${name}`'
+      )
+  null
+
+// The check of an expression in a kernel: `uses` are the buffer uses that
+// `gpuKernelBody` allows, and `optional` the union values that `?:` reads.
+fn gpuExpression(
+  mut env: Env
+  program: Program
+  facts: GpuFacts
+  kernels: List<int>
+  buffers: Map<str, bool>
+  id: int
+  uses: List<int>
+  optional: List<int>
+  mut callees: List<str>
+  entry: bool
+) -> null | Diagnostic:
+  e = program.nodes.get(id) ?: return null
+  k = e.kind
+  ty = facts.types.get(id) ?: -1
+  allocates = gpuAllocates()
+  no_tasks = gpuTasks()
+  // Before the method rules, so `Bytes.withCapacity(n)` names `Bytes`.
+  if ty == tyBytes():
+    return diagnostic(e.line, e.col, f'a `Bytes` value allocates; ${allocates}')
+  if k == "closure" or k == "invoke":
+    return diagnostic(e.line, e.col, "closures are not allowed in a `gpu` function")
+  if k == "task": return diagnostic(e.line, e.col, f'`task` is not allowed: ${no_tasks}')
+  if k == "wait": return diagnostic(e.line, e.col, f'`<=` is not allowed: ${no_tasks}')
+  if k == "await": return diagnostic(e.line, e.col, f'`await` is not allowed: ${no_tasks}')
+  if k == "then" or k == "then-bubble":
+    return diagnostic(e.line, e.col, f'`.then` is not allowed: ${no_tasks}')
+  if k == "channel": return diagnostic(e.line, e.col, f'a channel is not allowed: ${no_tasks}')
+  if k == "capabilities":
+    return diagnostic(e.line, e.col, "a `gpu` function holds no capabilities, so it passes none")
+  if k == "interface-as": return diagnostic(e.line, e.col, gpuInterfaces())
+  if k == "list" or k == "collection-for":
+    return diagnostic(e.line, e.col, f'a list allocates; ${allocates}')
+  if k == "empty-map" and ty >= 0 and env.kind(ty) == "Set":
+    return diagnostic(e.line, e.col, f'a set allocates; ${allocates}')
+  if k == "empty-map": return diagnostic(e.line, e.col, f'a map allocates; ${allocates}')
+  if k == "string": return diagnostic(e.line, e.col, f'a `str` allocates; ${allocates}')
+  if k == "binary" and e.text == "+" and ty == tyString():
+    return diagnostic(e.line, e.col, f'string concatenation allocates; ${allocates}')
+  if k == "struct-lit" and ty >= 0:
+    held = gpuAllocatesType(mut env, ty, [])
+    if held:
+      return diagnostic(
+        e.line
+        e.col
+        f'this `${e.text}` literal allocates, since its fields do; ${allocates}'
+      )
+  if k == "index":
+    return diagnostic(
+      e.line
+      e.col
+      "read a `GpuBuffer` with `b.get(i) ?: d`: a `gpu` function has no `b[i]`"
+    )
+  if k == "is" or k == "fits":
+    return diagnostic(
+      e.line
+      e.col
+      "a type test is not allowed in a `gpu` function (G0): a kernel has no union values"
+    )
+  if k == "pipe-if":
+    return diagnostic(
+      e.line
+      e.col
+      "a pipe `if` is not allowed in a `gpu` function (G0): use `if` and `elif`"
+    )
+  if k == "binary" and (e.text == "==" or e.text == "!="):
+    left = facts.types.get(e.kids.get(0) ?: -1) ?: -1
+    if left >= 0 and env.kind(left) == "adt":
+      return diagnostic(
+        e.line
+        e.col
+        "comparing structs is not allowed in a `gpu` function (G0): compare their fields"
+      )
+  if k == "call":
+    callee = e.text
+    if callee == "$interpolate":
+      return diagnostic(e.line, e.col, f'a `str` allocates; ${allocates}')
+    if callee == "Map": return diagnostic(e.line, e.col, f'a map allocates; ${allocates}')
+    if callee == "Set": return diagnostic(e.line, e.col, f'a set allocates; ${allocates}')
+    if intTypeId(callee) is int:
+      pass
+    elif isSpreadHelper(callee):
+      // `S(...f(), x: 1)` reads its source in a closure (typer.lsc,
+      // `spreadHelperCall`), which a kernel has none of.
+      shown = if ty >= 0: f'`${env.text(ty)}`' else: "the struct"
+      return helped(
+        e.line
+        e.col
+        f'in a `gpu` function, `...` copies a name or a field, and this ${shown} literal copies another value'
+        "bind the value to a name first, as in `src = ...`, and copy that with `...src`"
+      )
+    elif computedConstOf(callee) is str:
+      // Computed constants' rule 6.
+      return diagnostic(e.line, e.col, computedGpu())
+    elif gpuIsKernel(program, kernels, callee):
+      now callees.push(callee)
+    elif env.definition(callee) is null:
+      return diagnostic(e.line, e.col, gpuNotKernel(callee))
+  if k == "method" or k == "optional-method-call":
+    gpuMethodCall(program, facts, kernels, buffers, id, mut callees, entry)!
+  if ty < 0: return null
+  wide = gpuHasFloat64(mut env, ty, [])
+  if wide: return diagnostic(e.line, e.col, gpuFloat64())
+  if env.kind(ty) == "interface": return diagnostic(e.line, e.col, gpuInterfaces())
+  if gpuBufferNamed(program, buffers, id) != "":
+    if uses.contains(id): return null
+    return diagnostic(e.line, e.col, gpuBufferUse())
+  held = gpuAllocatesType(mut env, ty, [])
+  if held: return diagnostic(e.line, e.col, f'a `${env.text(ty)}` value allocates; ${allocates}')
+  // A buffer element or a `checked` integer, or `null`: its operands'
+  // types are checked where they appear.
+  if optional.contains(id):
+    return null
+  message = gpuUnrepresentable(mut env, ty)
+  if message != "": return diagnostic(e.line, e.col, message)
+  null
+
+// The check of a method call in a kernel.
+fn gpuMethodCall(
+  program: Program
+  facts: GpuFacts
+  kernels: List<int>
+  buffers: Map<str, bool>
+  id: int
+  mut callees: List<str>
+  entry: bool
+) -> null | Diagnostic:
+  e = program.nodes.get(id) ?: return null
+  m = gpuMethodOf(facts, id)
+  kind = m.get(0) ?: ""
+  name = m.get(1) ?: ""
+  if (
+    kind == "arith"
+    or kind == "bit"
+    or kind == "intminmax"
+    or kind == "intabs"
+    or kind == "convert"
+    or kind == "to"
+  ):
+    return null
+  if kind == "float":
+    if gpuFloatMethods().contains(name): return null
+    return diagnostic(
+      e.line
+      e.col
+      f'`${name}` is not allowed in a `gpu` function; its float methods are `abs`, `sqrt`, `floor`, `ceil`, `round`, `trunc`, `min` and `max`'
+    )
+  if kind == "math":
+    if gpuMath().contains(name): return null
+    return diagnostic(
+      e.line
+      e.col
+      f'`math.${name}` is not allowed in a `gpu` function: it has no measured bound on the GPU (the G0 table in docs/g0-gpu-measurements.md)'
+    )
+  if kind == "get" or kind == "set" or kind == "length":
+    buffer = gpuBufferNamed(program, buffers, e.kids.get(0) ?: -1)
+    if buffer == "":
+      return diagnostic(
+        e.line
+        e.col
+        f'`${e.text}` in a `gpu` function is only for a `GpuBuffer` parameter'
+      )
+    // A helper never writes a buffer (`gpuRaceIndex`'s "a `gpu` helper
+    // cannot index a `mut` buffer"), so there a buffer that is not `mut`
+    // is told where the `set` belongs, not to take `mut`.
+    if kind == "set" and not (buffers.get(buffer) ?: false) and not entry:
+      return diagnostic(
+        e.line
+        e.col
+        "a `gpu` helper cannot `set` a buffer; write the `set` in the entry kernel"
+      )
+    if kind == "set" and not (buffers.get(buffer) ?: false):
+      return diagnostic(
+        e.line
+        e.col
+        f'`set` writes `${buffer}`: declare the parameter `mut ${buffer}: GpuBuffer<T>`'
+      )
+    return null
+  if kind == "interface": return diagnostic(e.line, e.col, gpuInterfaces())
+  callee = facts.method_callees.get(id) ?: ""
+  if callee != "":
+    if gpuIsKernel(program, kernels, callee):
+      now callees.push(callee)
+      return null
+    return diagnostic(e.line, e.col, gpuNotKernel(callee))
+  diagnostic(
+    e.line
+    e.col
+    f'`${e.text}` is not allowed in a `gpu` function, which calls only `gpu` functions, the kernel subset\'s `math` functions, integer `add`, `sub`, `mul`, `to`, `min`, `max`, `abs` and bit methods, float methods, and `GpuBuffer` `get`, `set` and `length()`'
+  )
+
+// A kernel's calls are inlined, so no
+// `gpu` function may reach itself.
+fn gpuRecursion(
+  program: Program
+  kernels: List<int>
+  calls: Map<str, List<str>>
+) -> null | Diagnostic:
+  for fid in kernels:
+    f = program.nodes.get(fid) ?: continue
+    mut path: List<str> = []
+    found = gpuReaches(calls, f.text, f.text, mut path)
+    if found:
+      mut shown: List<str> = []
+      for p in path:
+        now shown.push(f'`${p}`')
+      through = if path.length() == 0: "" else: " through " + joinTexts(shown, ", ")
+      return diagnostic(
+        f.line
+        f.col
+        f'`${f.text}` calls itself${through}: a `gpu` function cannot recurse, since kernel calls are inlined'
+      )
+  null
+
+// Whether `from` reaches `target`; `path` holds the functions on the way.
+fn gpuReaches(calls: Map<str, List<str>>, from: str, target: str, mut path: List<str>) -> bool:
+  for callee in calls.get(from) ?: []:
+    if callee == target: return true
+    if path.contains(callee): continue
+    now path.push(callee)
+    found = gpuReaches(calls, callee, target, mut path)
+    if found: return true
+    now path.pop()
+  false
+
+// An index `s * k + c`, where `s` is the thread index and `c` lies in
+// `lo..hi`, a subrange of `0..k-1`. With one `k` per `mut` buffer, thread
+// `i` owns slots `i*k` to `i*k + k-1` (`gpuRecord`).
+struct GpuStrided:
+  k: int128
+  lo: int128
+  hi: int128
+
+// Why an index is none of the forms: not one of their shapes, or `s * k +
+// c` that can wrap in `ty`.
+struct GpuRefusal:
+  wraps: bool
+  k: int128
+  ty: int
+
+// A form, and the other operand of the `a op b` it came from.
+struct GpuSplit:
+  strided: GpuStrided
+  other: int
+
+// A proved range of an integer expression, when it is finite.
+struct GpuSpan:
+  lo: int128
+  hi: int128
+
+// The one stride of a `mut` buffer, and the line it was first seen at.
+struct GpuStride:
+  k: int128
+  line: int
+
+// What the race check of one kernel reads.
+struct GpuRaceScope:
+  program: Program
+  facts: GpuFacts
+  kernels: List<int>
+  fid: int
+  entry: bool
+  // The thread index's name, in an entry kernel that does not rebind it,
+  // or "".
+  index: str
+  // The `mut` buffer parameters.
+  written: List<str>
+  // Each local bound once, without `let`, to its value. Looked up by name,
+  // which is sound only while the kernel subset refuses every other binder.
+  locals: Map<str, int>
+  // The strides of the kernels already checked, by kernel and `mut`
+  // parameter.
+  done: Map<str, Map<str, int128>>
+
+fn gpuThread() -> GpuStrided:
+  GpuStrided(k: 1, lo: 0, hi: 0)
+
+fn gpuIsThread(s: GpuStrided) -> bool:
+  s.k == 1 and s.lo == 0 and s.hi == 0
+
+fn gpuShape() -> GpuRefusal:
+  GpuRefusal(wraps: false, k: 0, ty: -1)
+
+// Threads do not share writes (docs/g1-gpu.md, "Threads do not
+// share writes"): the CPU build runs a kernel's threads in index
+// order and the GPU runs them at once, so two threads must never
+// touch one element of a `mut` buffer. An entry kernel indexes a
+// `mut` buffer only by its thread index `i`, or `i * K + c` with
+// `c` in `0..K-1`; a helper does not index one; and a `mut`
+// buffer goes to another `gpu` function only as `mut`. Returns
+// the one stride of each `mut` buffer parameter.
+fn gpuRaces(
+  env: Env
+  program: Program
+  facts: GpuFacts
+  kernels: List<int>
+  fid: int
+  done: Map<str, Map<str, int128>>
+) -> Map<str, int128> | Diagnostic:
+  f = program.nodes.get(fid) ?: return Map<str, int128>()
+  sig = facts.sigs.get(f.text) ?: return Map<str, int128>()
+  mut order: List<int> = []
+  preorder(program, gpuBody(program, fid), mut order)
+  mut counts = Map<str, int>()
+  mut values = Map<str, int>()
+  mut lets = Map<str, bool>()
+  for id in order:
+    n = program.nodes.get(id) ?: continue
+    if n.kind != "decl": continue
+    now counts[n.text] = (counts.get(n.text) ?: 0).add(1, saturate)
+    now values[n.text] = n.kids.get(1) ?: -1
+    if n.value == 1 or n.value == 3: now lets[n.text] = true
+  mut params: List<str> = []
+  mut written: List<str> = []
+  for p in paramNodes(program, fid):
+    param = program.nodes.get(p) ?: continue
+    now params.push(param.text)
+    t = program.nodes.get(param.kids.get(0) ?: -1) ?: noNode()
+    if param.value == 1 and t.text == "GpuBuffer": now written.push(param.text)
+  mut locals = Map<str, int>()
+  for name, count in counts:
+    if count == 1 and not lets.has(name) and not params.contains(name):
+      now locals[name] = values.get(name) ?: -1
+  entry = gpuEntry(env, sig)
+  first = params.get(0) ?: ""
+  index = if entry and first != "" and not counts.has(first): first else: ""
+  scope = GpuRaceScope(
+    program: program
+    facts: facts
+    kernels: kernels
+    fid: fid
+    entry: entry
+    index: index
+    written: written
+    locals: locals
+    done: done
+  )
+  mut own = Map<str, GpuStride>()
+  for id in order:
+    n = program.nodes.get(id) ?: continue
+    if n.kind == "method":
+      kind = gpuMethodOf(facts, id).get(0) ?: ""
+      callee = facts.method_callees.get(id) ?: ""
+      if kind == "get" or kind == "set":
+        gpuRaceIndex(env, scope, id, n.kids.get(0) ?: -1, n.kids.get(1) ?: -1, mut own)!
+      elif callee != "" and gpuIsKernel(program, kernels, callee):
+        gpuRaceCall(env, scope, callee, n.kids, mut own)!
+    elif n.kind == "call" and gpuIsKernel(program, kernels, n.text):
+      gpuRaceCall(env, scope, n.text, n.kids, mut own)!
+  mut strides = Map<str, int128>()
+  for name, stride in own:
+    now strides[name] = stride.k
+  strides
+
+// Each `mut` buffer has one stride in a kernel and the entry-shaped
+// functions it calls, so thread `i` owns slots `i*K` to `i*K + K-1`. Two
+// strides on one buffer race: `out.set(i, ..)` beside `out.set(i * 2,
+// ..)` has threads 2 and 1 both write element 2.
+fn gpuRecord(mut own: Map<str, GpuStride>, name: str, k: int128, at: Node) -> null | Diagnostic:
+  if first := own.get(name):
+    if first.k == k: return null
+    return diagnostic(
+      at.line
+      at.col
+      f'`${name}` is indexed with stride ${k} here and stride ${first.k} at line ${first.line}: index a `mut` buffer with one stride'
+    )
+  now own[name] = GpuStride(k: k, line: at.line)
+  null
+
+// `b.get(at)` or `b.set(at, v)`.
+fn gpuRaceIndex(
+  env: Env
+  scope: GpuRaceScope
+  id: int
+  receiver: int
+  at: int
+  mut own: Map<str, GpuStride>
+) -> null | Diagnostic:
+  r = scope.program.nodes.get(receiver) ?: return null
+  if r.kind != "name" or not scope.written.contains(r.text): return null
+  e = scope.program.nodes.get(id) ?: noNode()
+  if not scope.entry:
+    return diagnostic(
+      e.line
+      e.col
+      "a `gpu` helper cannot index a `mut` buffer; write the `set` in the entry kernel"
+    )
+  a = scope.program.nodes.get(at) ?: noNode()
+  form = gpuForm(env, scope, at, 0)
+  if form is GpuStrided: return gpuRecord(mut own, r.text, form.k, a)
+  if form.wraps:
+    return diagnostic(
+      a.line
+      a.col
+      f'`${r.text}` is written by every thread, and the thread index times ${form.k} can wrap in `${env.text(form.ty)}`: convert the index first, as in `i.to(int64, wrap) * ${form.k}`'
+    )
+  diagnostic(
+    a.line
+    a.col
+    f'`${r.text}` is written by every thread: index a `mut` buffer only by the thread index `i`, or `i * K + c` with `c` in `0..K-1`'
+  )
+
+// A call to another `gpu` function: a `mut` buffer goes only to a `mut`
+// parameter, and an entry-shaped function that writes takes this kernel's
+// thread index first.
+fn gpuRaceCall(
+  env: Env
+  scope: GpuRaceScope
+  callee: str
+  args: List<int>
+  mut own: Map<str, GpuStride>
+) -> null | Diagnostic:
+  sig = scope.facts.sigs.get(callee) ?: return null
+  let i = 0
+  for arg in args:
+    mutable = sig.mutables.get(i) ?: break
+    now i = i.add(1, saturate)
+    a = scope.program.nodes.get(arg) ?: continue
+    if a.kind == "name" and not mutable and scope.written.contains(a.text):
+      return diagnostic(
+        a.line
+        a.col
+        f'`${a.text}` is written by every thread: pass it to another `gpu` function only as `mut`'
+      )
+  if not (gpuEntry(env, sig) and sig.mutables.contains(true)): return null
+  first = scope.program.nodes.get(args.get(0) ?: -1)
+  let passed = false
+  if n := first: now passed = scope.index != "" and n.kind == "name" and n.text == scope.index
+  if not passed:
+    at = first ?: (scope.program.nodes.get(scope.fid) ?: noNode())
+    return diagnostic(
+      at.line
+      at.col
+      f'`${callee}` writes a buffer at its thread index: call it from an entry kernel, with that kernel\'s thread index first'
+    )
+  // The callee's stride for each `mut` parameter carries over to the
+  // buffer passed for it here.
+  strides = scope.done.get(callee) ?: return null
+  let callee_fid = -1
+  for k in scope.kernels:
+    n = scope.program.nodes.get(k) ?: continue
+    if n.text == callee: now callee_fid = k
+  if callee_fid < 0: return null
+  params = paramNodes(scope.program, callee_fid)
+  let j = 0
+  for arg in args:
+    p = params.get(j) ?: break
+    now j = j.add(1, saturate)
+    a = scope.program.nodes.get(arg) ?: continue
+    param = scope.program.nodes.get(p) ?: continue
+    if (a.kind == "name" or a.kind == "mut-arg") and scope.written.contains(a.text):
+      if k := strides.get(param.text): gpuRecord(mut own, a.text, k, a)!
+  null
+
+// The index `e` as `s * k + c`, if it is one of the forms.
+fn gpuForm(env: Env, scope: GpuRaceScope, e: int, depth: int) -> GpuStrided | GpuRefusal:
+  if depth > 64: return gpuShape()
+  deeper = depth.add(1, saturate)
+  n = scope.program.nodes.get(e) ?: return gpuShape()
+  if n.kind == "name":
+    if scope.index != "" and n.text == scope.index: return gpuThread()
+    value = scope.locals.get(n.text) ?: return gpuShape()
+    return gpuForm(env, scope, value, deeper)
+  if n.kind == "method":
+    m = gpuMethodOf(scope.facts, e)
+    kind = m.get(0) ?: ""
+    name = m.get(1) ?: ""
+    receiver = n.kids.get(0) ?: -1
+    // `i.to(T, mode)` keeps every thread index when `T` holds all of
+    // `uint32`.
+    if kind == "to":
+      target = intTypeId(name) ?: return gpuShape()
+      if env.info(target).bits == 64 or target == (intTypeId("uint32") ?: -1):
+        inner = gpuForm(env, scope, receiver, deeper)
+        if inner is GpuStrided:
+          if gpuIsThread(inner): return gpuThread()
+      return gpuShape()
+    if kind == "arith" and name == "mul":
+      return gpuScaled(env, scope, e, receiver, n.kids.get(1) ?: -1, deeper)
+    if kind == "arith" and name == "add":
+      return gpuOffset(env, scope, e, receiver, n.kids.get(1) ?: -1, deeper)
+    return gpuShape()
+  if n.kind == "binary" and n.text == "*":
+    return gpuScaled(env, scope, e, n.kids.get(0) ?: -1, n.kids.get(1) ?: -1, deeper)
+  if n.kind == "binary" and n.text == "+":
+    return gpuOffset(env, scope, e, n.kids.get(0) ?: -1, n.kids.get(1) ?: -1, deeper)
+  gpuShape()
+
+// The operand of `a op b` that is a form, and the other operand.
+fn gpuSplit(env: Env, scope: GpuRaceScope, a: int, b: int, depth: int) -> GpuSplit | GpuRefusal:
+  left = gpuForm(env, scope, a, depth)
+  right = gpuForm(env, scope, b, depth)
+  if left is GpuStrided: return GpuSplit(strided: left, other: b)
+  if right is GpuStrided: return GpuSplit(strided: right, other: a)
+  left
+
+fn gpuRange(scope: GpuRaceScope, e: int) -> GpuSpan | null:
+  r = scope.facts.ranges.get(e) ?: return null
+  lo = (r.min() ?: return null).toI128() ?: return null
+  hi = (r.max() ?: return null).toI128() ?: return null
+  GpuSpan(lo: lo, hi: hi)
+
+// `s * K`, with `K` a constant of at least 1.
+fn gpuScaled(
+  env: Env
+  scope: GpuRaceScope
+  e: int
+  a: int
+  b: int
+  depth: int
+) -> GpuStrided | GpuRefusal:
+  split = gpuSplit(env, scope, a, b, depth)
+  if split is GpuRefusal: return split
+  base = split.strided
+  span = gpuRange(scope, split.other) ?: return gpuShape()
+  if not (span.lo == span.hi and span.lo >= 1 and base.lo == 0 and base.hi == 0): return gpuShape()
+  k = base.k.mul(span.lo, checked) ?: return gpuShape()
+  gpuNoWrap(env, scope, e, GpuStrided(k: k, lo: 0, hi: 0))
+
+// `s * K + c`, with `c` in `0..K-1`.
+fn gpuOffset(
+  env: Env
+  scope: GpuRaceScope
+  e: int
+  a: int
+  b: int
+  depth: int
+) -> GpuStrided | GpuRefusal:
+  split = gpuSplit(env, scope, a, b, depth)
+  if split is GpuRefusal: return split
+  base = split.strided
+  span = gpuRange(scope, split.other) ?: return gpuShape()
+  lo = base.lo.add(span.lo, saturate)
+  hi = base.hi.add(span.hi, saturate)
+  if lo < 0 or hi > base.k.sub(1, saturate): return gpuShape()
+  gpuNoWrap(env, scope, e, GpuStrided(k: base.k, lo: lo, hi: hi))
+
+// `s * K + c` cannot wrap in `e`'s type, whatever mode it is written
+// with: `K * (2^32 - 1) + (K - 1)` is at most the type's largest value.
+fn gpuNoWrap(env: Env, scope: GpuRaceScope, e: int, strided: GpuStrided) -> GpuStrided | GpuRefusal:
+  ty = scope.facts.types.get(e) ?: return gpuShape()
+  if env.kind(ty) != "int": return gpuShape()
+  info = env.info(ty)
+  last: int128 = 4294967295
+  scaled = strided.k.mul(last, checked)
+  max = intMax(info.signed, info.bits).toI128()
+  if s := scaled:
+    if largest := s.add(strided.k.sub(1, saturate), checked):
+      if top := max:
+        if largest <= top: return strided
+  GpuRefusal(wraps: true, k: strided.k, ty: ty)
+
+fn gpuIntWarning() -> str:
+  "a plain `int` in a `gpu` function is a 64-bit `long` on the GPU; use `int32`, `uint32` or a range that fits 32 bits, such as `int in 0..4095`"
+
+// A type written `int`, with no range.
+fn gpuPlainInt(program: Program, id: int) -> bool:
+  t = program.nodes.get(id) ?: return false
+  t.kind == "type" and t.text == "int" and t.data.length() == 0
+
+// The plain-`int` warnings of the `gpu` functions of
+// a program that checks: at each parameter, result
+// and local whose type is a plain `int`, and at the
+// `int` of each `x.to(int, mode)` of an integer `x`.
+fn gpuWarnings(program: Program, typed: Typed) -> List<Diagnostic>:
+  mut at: List<int> = []
+  for fid in program.functions:
+    f = program.nodes.get(fid) ?: continue
+    if f.value != 1: continue
+    for p in paramNodes(program, fid):
+      ty = (program.nodes.get(p) ?: noNode()).kids.get(0) ?: -1
+      if gpuPlainInt(program, ty): now at.push(ty)
+    ret = returnTypeNode(program, fid)
+    if gpuPlainInt(program, ret): now at.push(ret)
+    mut order: List<int> = []
+    preorder(program, gpuBody(program, fid), mut order)
+    for id in order:
+      n = program.nodes.get(id) ?: continue
+      first = n.kids.get(if n.kind == "decl": 0 else: 1) ?: -1
+      if n.kind == "decl" and gpuPlainInt(program, first): now at.push(first)
+      if n.kind == "method" or n.kind == "optional-method-call":
+        // `x.to(int64, mode)` converts to `int` too, and is no warning.
+        written = program.nodes.get(first) ?: continue
+        resolved = typed.methods.get(id) ?: ""
+        if (
+          resolved.startsWith(f'To|${tyInt()}|')
+          and written.kind == "name"
+          and written.text == "int"
+        ):
+          now at.push(first)
+  mut found: List<Diagnostic> = []
+  for id in at:
+    t = program.nodes.get(id) ?: continue
+    now found.push(diagnostic(t.line, t.col, gpuIntWarning()))
+  found

@@ -1,0 +1,606 @@
+// ECDSA signature checks for TLS 1.3 (docs/l8-tls.md, part 6b):
+// ecdsa_secp256r1_sha256 (0x0403) and ecdsa_secp384r1_sha384 (0x0503),
+// the CertificateVerify schemes of RFC 8446, section 4.2.3, and the
+// certificate algorithms ecdsa-with-SHA256 and ecdsa-with-SHA384 (RFC
+// 5758, section 3.2), which part 5 maps to the same two schemes. The
+// verification is FIPS 186-5's, section 6.4.2, and SEC 1's, section 4.1.4.
+//
+// What a key and a signature must be:
+//
+// 1. the key is a SubjectPublicKeyInfo of id-ecPublicKey with the
+//    namedCurve P-256 or P-384 (RFC 5480, section 2), and nothing else:
+//    no explicit parameters, no other curve, an uncompressed point, and
+//    DER, so its bytes are the one encoding of that point;
+// 2. the point has coordinates below p and lies on the curve, so it is
+//    not the point at infinity, which has no uncompressed encoding;
+// 3. the signature is a DER Ecdsa-Sig-Value (RFC 5480, section 2.2.3;
+//    RFC 3279, section 2.2.3): a SEQUENCE of two INTEGERs, each minimal
+//    and positive, and nothing after it. No signature on these curves
+//    needs a length of 128 or more, so every length is in the short form;
+//    a long form is not minimal, or names an integer far above n;
+// 4. r and s are in [1, n - 1];
+// 5. the hash is SHA-256 for P-256 and SHA-384 for P-384. A digest
+//    longer than the order's bytes would keep its leftmost bytes, as
+//    FIPS 186-5's bits2int does; both curves' orders have exactly 256 and
+//    384 bits, so neither digest is cut.
+//
+// Every input is public, so nothing here needs constant time. The
+// arithmetic is this file's own: Montgomery multiplication on lists of
+// exactly 8 or 12 32-bit limbs, for the field and for the scalars, and
+// Jacobian coordinates with a = -3. lsc/bigint gives each value a list
+// trimmed to its length, and its multiplication and reduction take about
+// 2.4 times as long natively and twice as long on node (docs/l8-tls.md,
+// part 6b, measures both). Each loop runs over a fixed number of
+// limbs or of the order's bits, so a check takes about the same time
+// for any input.
+
+import bigint
+
+// A modulus for Montgomery arithmetic: a curve's prime p, or its order n.
+struct EcModulus:
+  // The modulus, in 32-bit limbs, least significant first. Every value
+  // modulo it has exactly this many limbs.
+  m: List<uint32>
+  // -m^-1 modulo 2^32.
+  m_inv: uint32
+  // R^2 modulo m, for R = 2^(32 * limbs): `ecMul(x, r2)` takes x into
+  // Montgomery form.
+  r2: List<uint32>
+  // R modulo m: one, in Montgomery form.
+  one: List<uint32>
+  // Zero, in as many limbs.
+  zero: List<uint32>
+
+// A point in Jacobian coordinates (X / Z^2, Y / Z^3), each in Montgomery
+// form modulo p. Z = 0 is the point at infinity.
+struct EcPoint:
+  x: List<uint32>
+  y: List<uint32>
+  z: List<uint32>
+
+// A curve y^2 = x^3 - 3x + b over the prime field of p, with the base
+// point g of prime order n.
+struct EcCurve:
+  // The bytes of a coordinate, and of a scalar: 32 or 48.
+  size: int in 32..48
+  p: EcModulus
+  n: EcModulus
+  // b, in Montgomery form.
+  b: List<uint32>
+  g: EcPoint
+  // The DER of the SubjectPublicKeyInfo up to the point's coordinates:
+  // the AlgorithmIdentifier of id-ecPublicKey and the curve, and the BIT
+  // STRING's header with the 04 of an uncompressed point.
+  spki_prefix: Bytes
+
+// The curve of TLS's ecdsa_secp256r1_sha256 (0x0403) or
+// ecdsa_secp384r1_sha384 (0x0503), or null for another scheme. The
+// constants are FIPS 186-5's (SP 800-186, section 3.2.1).
+fn ecCurve(scheme: int) -> EcCurve | null:
+  if scheme == 0x0403:
+    return ecCurveOf(
+      32
+      "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
+      "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+      "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"
+      "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+      "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+      "3059301306072a8648ce3d020106082a8648ce3d03010703420004"
+    )
+  if scheme == 0x0503:
+    p = (
+      "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe"
+      + "ffffffff0000000000000000ffffffff"
+    )
+    n = (
+      "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf"
+      + "581a0db248b0a77aecec196accc52973"
+    )
+    b = (
+      "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875a"
+      + "c656398d8a2ed19d2a85c8edd3ec2aef"
+    )
+    gx = (
+      "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a38"
+      + "5502f25dbf55296c3a545e3872760ab7"
+    )
+    gy = (
+      "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c0"
+      + "0a60b1ce1d7e819d7a431d7c90ea0e5f"
+    )
+    return ecCurveOf(48, p, n, b, gx, gy, "3076301006072a8648ce3d020106052b8104002203620004")
+  null
+
+// A curve from its constants in hex, each `size` bytes.
+fn ecCurveOf(size: int in 32..48, p: str, n: str, b: str, gx: str, gy: str, prefix: str) -> EcCurve:
+  fp = ecModulus(ecHexLimbs(p, size))
+  order = ecModulus(ecHexLimbs(n, size))
+  g = EcPoint(
+    x: ecToMont(ecHexLimbs(gx, size), fp)
+    y: ecToMont(ecHexLimbs(gy, size), fp)
+    z: fp.one
+  )
+  EcCurve(
+    size: size
+    p: fp
+    n: order
+    b: ecToMont(ecHexLimbs(b, size), fp)
+    g: g
+    spki_prefix: Bytes.fromHex(prefix) ?: Bytes.withCapacity(0)
+  )
+
+// The modulus `m`, odd, with its Montgomery constants.
+fn ecModulus(m: List<uint32>) -> EcModulus:
+  count = m.length()
+  modulus = bigint.BigInt(negative: false, limbs: m)
+  r_mod = ecReduced(bigint.fromInt(1).shiftLeft(count.mul(32, saturate)), modulus)
+  r2 = ecReduced(r_mod.mul(r_mod), modulus)
+  EcModulus(
+    m: m
+    m_inv: ecInverse32(m.get(0) ?: uint32(1))
+    r2: ecPadded(r2.limbs, count)
+    one: ecPadded(r_mod.limbs, count)
+    zero: ecZeros(count)
+  )
+
+// x modulo m, for m above zero.
+fn ecReduced(x: bigint.BigInt, m: bigint.BigInt) -> bigint.BigInt:
+  r = x.mod(m)
+  if r is bigint.BigIntError: return bigint.fromInt(0)
+  r
+
+// -m0^-1 modulo 2^32, for an odd `m0`: Newton's iteration x = x(2 - m0 x)
+// doubles the correct low bits of the inverse each time, from 1 to 32.
+fn ecInverse32(m0: uint32) -> uint32:
+  let x: uint32 = 1
+  let i = 0
+  while i < 5:
+    now x = x.mul(uint32(2).sub(m0.mul(x, wrap), wrap), wrap)
+    now i = i + 1
+  uint32(0).sub(x, wrap)
+
+// `count` zero limbs.
+fn ecZeros(count: int) -> List<uint32>:
+  mut out: List<uint32> = []
+  let i = 0
+  while i < count:
+    now out.push(uint32(0))
+    now i = i.add(1, saturate)
+  out
+
+// `xs` with zero limbs added at the top, to `count` limbs.
+fn ecPadded(xs: List<uint32>, count: int) -> List<uint32>:
+  if xs.length() >= count: return xs
+  xs.concat(ecZeros(count - xs.length()))
+
+// The big-endian bytes of `b` from `at`, `size` of them, as limbs, least
+// significant first. Bytes past the end of `b` count as zero.
+fn ecLimbsAt(b: Bytes, at: int, size: int in 0..48) -> List<uint32>:
+  mut out: List<uint32> = []
+  let end = at.add(size, saturate)
+  while end > at:
+    let limb: uint32 = 0
+    let shift = 0
+    while shift < 32 and end > at:
+      now end = end - 1
+      byte = b.get(end) ?: uint8(0)
+      now limb = limb.bitOr(uint32(byte).shiftLeft(int32(shift), wrap))
+      now shift = shift + 8
+    now out.push(limb)
+  out
+
+fn ecHexLimbs(hex: str, size: int in 0..48) -> List<uint32>:
+  ecLimbsAt(Bytes.fromHex(hex) ?: Bytes.withCapacity(0), 0, size)
+
+// -1, 0 or 1 as `a` is below, equal to or above `b`, both of `count`
+// limbs.
+fn ecCompare(a: List<uint32>, b: List<uint32>) -> int in -1..1:
+  let i = a.length().max(b.length()) - 1
+  while i >= 0:
+    x = a.get(i) ?: uint32(0)
+    y = b.get(i) ?: uint32(0)
+    if x < y: return -1
+    if x > y: return 1
+    now i = i - 1
+  0
+
+// Whether every limb of `a` is zero.
+fn ecIsZero(a: List<uint32>) -> bool:
+  for limb in a:
+    if limb != uint32(0): return false
+  true
+
+// a - b modulo 2^(32 * limbs), and the borrow out of the top limb. The
+// result is a copy of a, changed in place.
+fn ecSubRaw(a: List<uint32>, b: List<uint32>) -> (List<uint32>, bool):
+  mut out = a
+  n = out.length()
+  let borrow: uint64 in 0..1 = 0
+  let i = 0
+  while i < n:
+    t = uint64(out[i]) + 0x100000000 - uint64(b.get(i) ?: uint32(0)) - borrow
+    now out[i] = t.to(uint32, wrap)
+    now borrow = 1 - t.shiftRight(32)
+    now i = i + 1
+  (out, borrow == 1)
+
+// a + b modulo 2^(32 * limbs), and the carry out of the top limb.
+fn ecAddRaw(a: List<uint32>, b: List<uint32>) -> (List<uint32>, bool):
+  mut out = a
+  n = out.length()
+  let carry: uint64 in 0..1 = 0
+  let i = 0
+  while i < n:
+    t = uint64(out[i]) + uint64(b.get(i) ?: uint32(0)) + carry
+    now out[i] = t.to(uint32, wrap)
+    now carry = t.shiftRight(32)
+    now i = i + 1
+  (out, carry == 1)
+
+// a + b modulo m, for a and b below m.
+fn ecAdd(a: List<uint32>, b: List<uint32>, f: EcModulus) -> List<uint32>:
+  (sum, carry) = ecAddRaw(a, b)
+  if carry or ecCompare(sum, f.m) >= 0:
+    (less, _) = ecSubRaw(sum, f.m)
+    return less
+  sum
+
+// a - b modulo m, for a and b below m.
+fn ecSub(a: List<uint32>, b: List<uint32>, f: EcModulus) -> List<uint32>:
+  (difference, borrow) = ecSubRaw(a, b)
+  if borrow:
+    (more, _) = ecAddRaw(difference, f.m)
+    return more
+  difference
+
+// a * b / R modulo m (Montgomery multiplication, in the CIOS form of Koc,
+// Acar and Kaliski, 1996), for a and b below m. The result is below m.
+// The running value t has the limbs of m in a list, and above them
+// `top`, which is 0 or 1, since t stays below 2m.
+fn ecMul(a: List<uint32>, b: List<uint32>, f: EcModulus) -> List<uint32>:
+  m = f.m
+  n = m.length()
+  m_inv = f.m_inv
+  m0 = uint64(m.get(0) ?: uint32(1))
+  mut t = f.zero
+  let top: uint64 in 0..0xffffffff = 0
+  let i = 0
+  while i < n:
+    bi = uint64(b.get(i) ?: uint32(0))
+    // t += a * b[i]
+    let carry: uint64 in 0..0xffffffff = 0
+    let j = 0
+    while j < n:
+      if j < t.length():
+        s = uint64(t[j]) + uint64(a.get(j) ?: uint32(0)) * bi + carry
+        now t[j] = s.to(uint32, wrap)
+        now carry = s.shiftRight(32)
+      now j = j + 1
+    high = top + carry
+    // t = (t + q * m) / 2^32, where q makes the low limb zero.
+    t0 = uint64(t.get(0) ?: uint32(0))
+    q = uint64(t0.to(uint32, wrap).mul(m_inv, wrap))
+    let carry2: uint64 in 0..0xffffffff = (t0 + q * m0).shiftRight(32)
+    let k = 1
+    while k < n:
+      below = k - 1
+      if k < t.length() and below < t.length():
+        s = uint64(t[k]) + q * uint64(m[k]) + carry2
+        now t[below] = s.to(uint32, wrap)
+        now carry2 = s.shiftRight(32)
+      now k = k + 1
+    last = high + carry2
+    highest = n - 1
+    if highest >= 0 and highest < t.length(): now t[highest] = last.to(uint32, wrap)
+    now top = last.shiftRight(32)
+    now i = i + 1
+  // t is below 2m: subtract m once if it is m or more.
+  if top != 0 or ecCompare(t, m) >= 0:
+    (less, _) = ecSubRaw(t, m)
+    return less
+  t
+
+fn ecSquare(a: List<uint32>, f: EcModulus) -> List<uint32>:
+  ecMul(a, a, f)
+
+// x in Montgomery form, for x below m.
+fn ecToMont(x: List<uint32>, f: EcModulus) -> List<uint32>:
+  ecMul(x, f.r2, f)
+
+// base^(m - 2) modulo m, which is base's inverse for a prime m, with base
+// and the result in Montgomery form. Zero gives zero.
+fn ecInvert(base: List<uint32>, f: EcModulus) -> List<uint32>:
+  (exponent, _) = ecSubRaw(f.m, [uint32(2)])
+  let acc = f.one
+  let i = exponent.length().mul(32, saturate) - 1
+  while i >= 0:
+    now acc = ecSquare(acc, f)
+    limb = exponent.get(i / 32) ?: uint32(0)
+    if limb.shiftRight(int32(i % 32)).bitAnd(1) == uint32(1): now acc = ecMul(acc, base, f)
+    now i = i - 1
+  acc
+
+// The point at infinity.
+fn ecInfinity(c: EcCurve) -> EcPoint:
+  EcPoint(x: c.p.one, y: c.p.one, z: c.p.zero)
+
+// 2P, by dbl-2001-b of the Explicit-Formulas Database for a = -3:
+// 3 multiplications and 5 squarings.
+fn ecDouble(pt: EcPoint, c: EcCurve) -> EcPoint:
+  if ecIsZero(pt.z): return pt
+  f = c.p
+  delta = ecSquare(pt.z, f)
+  gamma = ecSquare(pt.y, f)
+  beta = ecMul(pt.x, gamma, f)
+  alpha1 = ecMul(ecSub(pt.x, delta, f), ecAdd(pt.x, delta, f), f)
+  alpha = ecAdd(ecAdd(alpha1, alpha1, f), alpha1, f)
+  beta2 = ecAdd(beta, beta, f)
+  beta4 = ecAdd(beta2, beta2, f)
+  beta8 = ecAdd(beta4, beta4, f)
+  x3 = ecSub(ecSquare(alpha, f), beta8, f)
+  yz = ecAdd(pt.y, pt.z, f)
+  z3 = ecSub(ecSub(ecSquare(yz, f), gamma, f), delta, f)
+  gamma2 = ecSquare(gamma, f)
+  gamma4 = ecAdd(gamma2, gamma2, f)
+  gamma8 = ecAdd(gamma4, gamma4, f)
+  y3 = ecSub(ecMul(alpha, ecSub(beta4, x3, f), f), ecAdd(gamma8, gamma8, f), f)
+  EcPoint(x: x3, y: y3, z: z3)
+
+// P + Q, by add-2007-bl of the Explicit-Formulas Database, for any two
+// points: P + P doubles, and P + (-P) is the point at infinity.
+fn ecAddPoints(p1: EcPoint, p2: EcPoint, c: EcCurve) -> EcPoint:
+  if ecIsZero(p1.z): return p2
+  if ecIsZero(p2.z): return p1
+  f = c.p
+  z1z1 = ecSquare(p1.z, f)
+  z2z2 = ecSquare(p2.z, f)
+  u1 = ecMul(p1.x, z2z2, f)
+  u2 = ecMul(p2.x, z1z1, f)
+  s1 = ecMul(ecMul(p1.y, p2.z, f), z2z2, f)
+  s2 = ecMul(ecMul(p2.y, p1.z, f), z1z1, f)
+  h = ecSub(u2, u1, f)
+  rr = ecSub(s2, s1, f)
+  if ecIsZero(h):
+    if ecIsZero(rr): return ecDouble(p1, c)
+    return ecInfinity(c)
+  h2 = ecAdd(h, h, f)
+  i = ecSquare(h2, f)
+  j = ecMul(h, i, f)
+  r = ecAdd(rr, rr, f)
+  v = ecMul(u1, i, f)
+  x3 = ecSub(ecSub(ecSquare(r, f), j, f), ecAdd(v, v, f), f)
+  s1j = ecMul(s1, j, f)
+  y3 = ecSub(ecMul(r, ecSub(v, x3, f), f), ecAdd(s1j, s1j, f), f)
+  z12 = ecAdd(p1.z, p2.z, f)
+  z3 = ecMul(ecSub(ecSub(ecSquare(z12, f), z1z1, f), z2z2, f), h, f)
+  EcPoint(x: x3, y: y3, z: z3)
+
+// P + A for an affine A, one whose Z is one, as G and the public key
+// are: madd-2007-bl of the Explicit-Formulas Database, 7 multiplications
+// and 4 squarings in place of add-2007-bl's 11 and 5. P + P doubles, and
+// P + (-P) is the point at infinity.
+fn ecAddAffine(p1: EcPoint, a: EcPoint, c: EcCurve) -> EcPoint:
+  if ecIsZero(p1.z): return a
+  f = c.p
+  z1z1 = ecSquare(p1.z, f)
+  u2 = ecMul(a.x, z1z1, f)
+  s2 = ecMul(ecMul(a.y, p1.z, f), z1z1, f)
+  h = ecSub(u2, p1.x, f)
+  rr = ecSub(s2, p1.y, f)
+  if ecIsZero(h):
+    if ecIsZero(rr): return ecDouble(p1, c)
+    return ecInfinity(c)
+  hh = ecSquare(h, f)
+  hh2 = ecAdd(hh, hh, f)
+  i = ecAdd(hh2, hh2, f)
+  j = ecMul(h, i, f)
+  r = ecAdd(rr, rr, f)
+  v = ecMul(p1.x, i, f)
+  x3 = ecSub(ecSub(ecSquare(r, f), j, f), ecAdd(v, v, f), f)
+  y1j = ecMul(p1.y, j, f)
+  y3 = ecSub(ecMul(r, ecSub(v, x3, f), f), ecAdd(y1j, y1j, f), f)
+  z1h = ecAdd(p1.z, h, f)
+  z3 = ecSub(ecSub(ecSquare(z1h, f), z1z1, f), hh, f)
+  EcPoint(x: x3, y: y3, z: z3)
+
+// Whether bit `i` of the limbs `k` is set, 0 the lowest.
+fn ecBit(k: List<uint32>, i: int) -> bool:
+  limb = k.get(i / 32) ?: return false
+  limb.shiftRight(int32(i % 32)).bitAnd(1) == uint32(1)
+
+// u1 G + u2 Q, by Shamir's trick: one doubling for each bit of the order,
+// and an addition of G, Q or G + Q where either scalar has a bit. G and Q
+// are affine, so adding either takes `ecAddAffine`.
+fn ecTwoMul(u1: List<uint32>, u2: List<uint32>, q: EcPoint, c: EcCurve) -> EcPoint:
+  g = c.g
+  gq = ecAddAffine(g, q, c)
+  let acc = ecInfinity(c)
+  let i = c.size * 8 - 1
+  while i >= 0:
+    now acc = ecDouble(acc, c)
+    a = ecBit(u1, i)
+    b = ecBit(u2, i)
+    if a and b:
+      now acc = ecAddPoints(acc, gq, c)
+    elif a:
+      now acc = ecAddAffine(acc, g, c)
+    elif b:
+      now acc = ecAddAffine(acc, q, c)
+    now i = i - 1
+  acc
+
+// The public point of `spki`, in Montgomery form with Z = 1, or why the
+// key is refused: a SubjectPublicKeyInfo that is not exactly the curve's
+// prefix and two coordinates, a coordinate of p or more, or a point off
+// the curve.
+fn ecPublicPoint(c: EcCurve, spki: Bytes) -> EcPoint | str:
+  prefix = c.spki_prefix
+  start = prefix.length()
+  size = c.size
+  if spki.length() != start + 2 * size or (spki.slice(0, start) ?: Bytes.withCapacity(0)) != prefix:
+    return "not the DER of an uncompressed point on the key's curve"
+  x = ecLimbsAt(spki, start, size)
+  y = ecLimbsAt(spki, start + size, size)
+  f = c.p
+  if ecCompare(x, f.m) >= 0 or ecCompare(y, f.m) >= 0: return "a coordinate is not below p"
+  xm = ecToMont(x, f)
+  ym = ecToMont(y, f)
+  // y^2 = x^3 - 3x + b
+  x3 = ecMul(ecSquare(xm, f), xm, f)
+  three_x = ecAdd(ecAdd(xm, xm, f), xm, f)
+  right = ecAdd(ecSub(x3, three_x, f), c.b, f)
+  if ecSquare(ym, f) != right: return "the point is not on the curve"
+  EcPoint(x: xm, y: ym, z: f.one)
+
+// Why an ECDSA signature fails before any arithmetic: its form, or r or s
+// out of range. Each gives bad_certificate (42); the range has a reason of
+// its own, so a test can see that check apart from the others (part 6b's
+// review).
+fn ecBadSignature() -> str:
+  "the ECDSA signature does not verify"
+
+fn ecOutOfRange() -> str:
+  "the ECDSA signature's r or s is not in [1, n - 1]"
+
+// An INTEGER of a signature: its value as `size` bytes' limbs, and where
+// it ends.
+struct EcScalar:
+  value: List<uint32>
+  end: int
+
+// The INTEGER of `b` at `at`, before `end`; or `ecBadSignature()` unless
+// it is DER with a short-form length, and `ecOutOfRange()` unless it is
+// in [1, n - 1].
+fn ecDerScalar(b: Bytes, at: int, end: int, c: EcCurve) -> EcScalar | str:
+  if at < 0 or at.add(2, saturate) > end: return ecBadSignature()
+  if b.get(at) != uint8(0x02): return ecBadSignature()
+  length = int(b.get(at.add(1, saturate)) ?: uint8(0x80))
+  if length == 0 or length >= 0x80: return ecBadSignature()
+  start = at.add(2, saturate)
+  stop = start.add(length, saturate)
+  if stop > end: return ecBadSignature()
+  first = b.get(start) ?: return ecBadSignature()
+  // A first byte with its top bit set is a negative INTEGER; a 00 byte
+  // is allowed only before such a byte.
+  if first >= uint8(0x80):
+    return ecBadSignature()
+  let digits = start
+  if first == uint8(0):
+    if length == 1: return ecOutOfRange()
+    next = b.get(start.add(1, saturate)) ?: return ecBadSignature()
+    if next < uint8(0x80): return ecBadSignature()
+    now digits = start.add(1, saturate)
+  // More bytes than the order's: at least 2^(8 size), above n.
+  if stop - digits > c.size:
+    return ecOutOfRange()
+  // The value, right-aligned in `size` bytes.
+  digit_bytes = b.slice(digits, stop) ?: return ecBadSignature()
+  value = ecLimbsAt(digit_bytes, digit_bytes.length() - c.size, c.size)
+  if ecIsZero(value) or ecCompare(value, c.n.m) >= 0: return ecOutOfRange()
+  EcScalar(value: value, end: stop)
+
+// r and s of a DER Ecdsa-Sig-Value, each in [1, n - 1], or why not. A
+// form that is not DER fails before a value out of range does.
+fn ecSignatureValues(signature: Bytes, c: EcCurve) -> (List<uint32>, List<uint32>) | str:
+  end = signature.length()
+  if end < 8 or end > 2 + 2 * (c.size + 3): return ecBadSignature()
+  if signature.get(0) != uint8(0x30): return ecBadSignature()
+  if int(signature.get(1) ?: uint8(0x80)) != end - 2: return ecBadSignature()
+  r_got = ecDerScalar(signature, 2, end, c)
+  if r_got is str and r_got == ecBadSignature(): return r_got
+  // s's form is read even when r is out of range, so that a signature
+  // that is not DER says so whichever value is wrong.
+  r_end = if r_got is EcScalar: r_got.end else: ecDerEnd(signature, 2)
+  s_got = ecDerScalar(signature, r_end, end, c)
+  if s_got is str and s_got == ecBadSignature(): return s_got
+  s_end = if s_got is EcScalar: s_got.end else: ecDerEnd(signature, r_end)
+  if s_end != end: return ecBadSignature()
+  if r_got is str: return r_got
+  if s_got is str: return s_got
+  (r_got.value, s_got.value)
+
+// Where the INTEGER at `at` ends, by its short-form length, for an
+// INTEGER `ecDerScalar` found out of range: so its form is DER.
+fn ecDerEnd(b: Bytes, at: int) -> int:
+  length = int(b.get(at.add(1, saturate)) ?: uint8(0x80))
+  at.add(2, saturate).add(length, saturate)
+
+// FIPS 186-5's bits2int of `digest` for an order of `size` bytes, below
+// n: its leftmost `size` bytes as an integer, less n if it is n or more.
+fn ecDigestScalar(digest: Bytes, c: EcCurve) -> List<uint32>:
+  size = c.size
+  let taken = digest
+  if digest.length() > size: now taken = digest.slice(0, size) ?: digest
+  // Right-aligned in `size` bytes: a shorter digest has zero bytes first.
+  e = ecLimbsAt(taken, taken.length() - size, size)
+  if ecCompare(e, c.n.m) >= 0:
+    (less, _) = ecSubRaw(e, c.n.m)
+    return less
+  e
+
+// Null when `signature` is a valid ECDSA signature by `q` of the digest
+// `digest` on `c` (FIPS 186-5, section 6.4.2), or why not.
+fn ecVerifyDigest(c: EcCurve, q: EcPoint, digest: Bytes, signature: Bytes) -> null | str:
+  values = ecSignatureValues(signature, c)
+  if values is str: return values
+  (r, s) = values
+  order = c.n
+  e = ecDigestScalar(digest, c)
+  // w = s^-1 modulo n, in Montgomery form; a Montgomery product of a
+  // plain value and w is plain.
+  w = ecInvert(ecToMont(s, order), order)
+  u1 = ecMul(e, w, order)
+  u2 = ecMul(r, w, order)
+  point = ecTwoMul(u1, u2, q, c)
+  if ecIsZero(point.z): return ecBadSignature()
+  // The affine x is X / Z^2, below p, and p < 2n on both curves: so x
+  // modulo n is r just when X = r Z^2, or X = (r + n) Z^2 with r + n
+  // below p.
+  fp = c.p
+  zz = ecSquare(point.z, fp)
+  if ecMul(ecToMont(r, fp), zz, fp) == point.x: return null
+  (r_n, carry) = ecAddRaw(r, order.m)
+  if carry or ecCompare(r_n, fp.m) >= 0: return ecBadSignature()
+  if ecMul(ecToMont(r_n, fp), zz, fp) == point.x: return null
+  ecBadSignature()
+
+// The hash of `message` that `scheme` names: SHA-256 for 0x0403, SHA-384
+// for 0x0503.
+fn ecHash(scheme: int, message: Bytes) -> Bytes:
+  if scheme == 0x0503: return hash.sha384(message).finish()
+  hash.sha256(message).finish()
+
+// Checks `signature` on `message` by the key `spki` under the scheme
+// 0x0403 or 0x0503: null when it verifies, or why not. A key that is not
+// the scheme's curve is unsupported_certificate (43); a key that is not
+// DER, or not a point on the curve, and a signature that does not verify,
+// are bad_certificate (42).
+fn ecdsaVerify(spki: Bytes, scheme: int, message: Bytes, signature: Bytes) -> null | TlsError:
+  ecdsaVerifyHashed(spki, scheme, scheme, message, signature)
+
+// As `ecdsaVerify`, with the key on the curve of the scheme `curve` and
+// the message hashed as the scheme `hashed` hashes it, each 0x0403 or
+// 0x0503. They differ only for a certificate's signature, whose
+// AlgorithmIdentifier names the hash and not the curve
+// (signature.lsc's `verifyCertificateSignature`): FIPS 186-5's bits2int
+// (`ecDigestScalar`) takes a SHA-384 digest's first 32 bytes on P-256,
+// and a SHA-256 digest whole on P-384.
+fn ecdsaVerifyHashed(
+  spki: Bytes
+  curve: int
+  hashed: int
+  message: Bytes
+  signature: Bytes
+) -> null | TlsError:
+  c = (
+    ecCurve(curve)
+    ?: return TlsError(
+      alert: alertUnsupportedCertificate()
+      message: "ECDSA: not a scheme on P-256 or P-384"
+    )
+  )
+  q = ecPublicPoint(c, spki)
+  if q is str: return TlsError(alert: alertBadCertificate(), message: "ECDSA key: " + q)
+  why = ecVerifyDigest(c, q, ecHash(hashed, message), signature)
+  if why is str: return TlsError(alert: alertBadCertificate(), message: why)
+  null

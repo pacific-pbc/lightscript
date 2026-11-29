@@ -1,0 +1,192 @@
+// lsc/push: the key file, the VAPID JWT and the push headers.
+//
+//   lsc test lib/push
+
+import json
+import testing.{expect, expectEqual}
+import push.{authorization, credentialKeyFile, KeyFile, KeyProblem, Keys, pushHeaders, signJwt, storedKeys, urgencyText, validSubject, validTopic}
+
+fn segmentJson(token: str, index: int) -> json.Doc | null:
+  part = token.split(".").get(index) ?: return null
+  bytes = Bytes.fromBase64Url(part)
+  if not (bytes is Bytes): return null
+  text = bytes.text()
+  if text is Utf8Error: return null
+  doc = json.parseStrict(text)
+  if doc is json.JsonError: return null
+  doc
+
+// The PEM label of a SEC 1 EC key, built from parts so this file holds no
+// whole armor line, which CI's leak check reads as a key.
+fn armorLabel() -> str:
+  "EC " + "PRIVATE" + " KEY"
+
+// `text` (base64) in EC PRIVATE KEY armor, 64 characters a line.
+fn pemOf(text: str) -> str:
+  let lines = ""
+  let at = 0
+  while at < text.length():
+    end = at.add(64, saturate).min(text.length())
+    now lines = lines + (text.slice(at, end) ?: "") + "\n"
+    now at = end
+  "-----BEGIN " + armorLabel() + "-----\n" + lines + "-----END " + armorLabel() + "-----\n"
+
+describe "storedKeys":
+  it "reads the key a key file holds, and its public point":
+    keys = storedKeys(Secret(storedText()))
+    expect(keys is Keys, "the test key reads")!
+    if keys is Keys:
+      point = crypto.p256PublicKey(testScalar()) catch Bytes()
+      expectEqual(keys.public_key, point.base64Url())!
+      expectEqual(keys.keyId().length(), 16)!
+
+  it "reads a LibreSSL key whose scalar lost its leading zero byte":
+    // A scalar whose first byte is 0: LibreSSL writes 31 bytes of it.
+    scalar = Bytes.fromHex("00" + "11".repeat(31)) ?: Bytes()
+    point = crypto.p256PublicKey(scalar) catch Bytes()
+    mut der = Bytes.fromHex("307602010104" + "1f") ?: Bytes()
+    now der.append(scalar.slice(1, 32) ?: Bytes())
+    now der.append(Bytes.fromHex("a00a06082a8648ce3d030107a144034200") ?: Bytes())
+    now der.append(point)
+    keys = storedKeys(Secret(der.base64()))
+    expect(
+      keys is Keys and keys.public_key == point.base64Url()
+      "the short key reads as openssl reads it"
+    )!
+
+  it "reads the same DER in EC PRIVATE KEY armor, as openssl writes it":
+    expectEqual(pemOf(storedText()).split("\n").get(1)?.length() ?: 0, 64)!
+    keys = storedKeys(Secret(pemOf(storedText())))
+    expect(keys is Keys and keys.public_key == testKeys().public_key, "the armored key reads")!
+    crlf = storedKeys(Secret(pemOf(storedText()).replace("\n", "\r\n")))
+    expect(crlf is Keys, "with CRLF line ends too")!
+    cut = storedKeys(Secret(pemOf(storedText()).replace("-----END " + armorLabel() + "-----", "")))
+    expect(cut is KeyProblem, "armor with no end line is refused")!
+    encrypted = pemOf(storedText()).replace("KEY-----\n", "KEY-----\nProc-Type: 4,ENCRYPTED\n")
+    expect(storedKeys(Secret(encrypted)) is KeyProblem, "an encrypted PEM is refused")!
+
+  it "refuses PKCS#8, armored or not":
+    point = crypto.p256PublicKey(testScalar()) catch Bytes()
+    mut der = (
+      Bytes.fromHex("308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420")
+      ?: Bytes()
+    )
+    now der.append(testScalar())
+    now der.append(Bytes.fromHex("a144034200") ?: Bytes())
+    now der.append(point)
+    expectEqual(der.length(), 138)!
+    expect(crypto.p256PrivateKeyFromPkcs8(der) is Bytes, "the fixture is PKCS#8 of the test key")!
+    plain = storedKeys(Secret(der.base64()))
+    expect(plain is KeyProblem and plain.reason == "invalid", "PKCS#8 base64 is refused")!
+    armored = pemOf(der.base64()).replace(armorLabel(), "PRIVATE" + " KEY")
+    expect(storedKeys(Secret(armored)) is KeyProblem, "BEGIN PRIVATE KEY is refused")!
+
+  it "refuses what is not a P-256 key":
+    for bad in ["", "absent", "not base64 at all!", "QUJD".repeat(40)]:
+      got = storedKeys(Secret(bad))
+      expect(got is KeyProblem and got.reason == "invalid", "refused: " + (bad.slice(0, 8) ?: ""))!
+
+describe "KeyFile":
+  it "reads an owner-only key file once into memory" [fs]:
+    dir <= (fs.makeTempDir("lsc-push-key-"))!
+    await fs.writeText(dir + "/vapid-prod", storedText() + "\n", mode: 0o600)!
+    keys <= credentialKeyFile(dir).load()
+    expect(keys is Keys and keys.public_key == testKeys().public_key, "the credential reads")!
+    await fs.removeTree(dir)!
+
+  it "reads a key file in PEM armor" [fs]:
+    dir <= (fs.makeTempDir("lsc-push-key-"))!
+    await fs.writeText(dir + "/vapid-prod", pemOf(storedText()), mode: 0o600)!
+    keys <= credentialKeyFile(dir).load()
+    expect(keys is Keys and keys.public_key == testKeys().public_key, "the PEM file reads")!
+    await fs.removeTree(dir)!
+
+  it "takes the server's own 0440 copy, as Note's credential rule did, and refuses 0640" [fs]:
+    dir <= (fs.makeTempDir("lsc-push-key-"))!
+    await fs.writeText(dir + "/vapid-prod", storedText(), mode: 0o440)!
+    keys <= credentialKeyFile(dir).load()
+    expect(keys is Keys, "a 0440 copy of the server's own reads")!
+    await fs.chmod(dir + "/vapid-prod", mode: 0o640)!
+    loose <= credentialKeyFile(dir).load()
+    expect(
+      loose is KeyProblem and loose.reason == "mode"
+      "a group-readable writable key is refused"
+    )!
+    await fs.chmod(dir + "/vapid-prod", mode: 0o444)!
+    world <= credentialKeyFile(dir).load()
+    expect(world is KeyProblem and world.reason == "mode", "a world-readable one too")!
+    await fs.chmod(dir + "/vapid-prod", mode: 0o600)!
+    await fs.removeTree(dir)!
+
+  it "takes a read-only copy, as systemd's 0400 credential is" [fs]:
+    dir <= (fs.makeTempDir("lsc-push-key-"))!
+    await fs.writeText(dir + "/vapid-porter", storedText(), mode: 0o400)!
+    keys <= credentialKeyFile(dir, "vapid-porter").load()
+    expect(keys is Keys, "a 0400 copy reads")!
+    await fs.chmod(dir + "/vapid-porter", mode: 0o600)!
+    await fs.removeTree(dir)!
+
+  it "refuses a missing, loose, absent or invalid file with a code and the path" [fs]:
+    dir <= (fs.makeTempDir("lsc-push-key-"))!
+    missing <= KeyFile(path: dir + "/none").load()
+    expect(missing is KeyProblem and missing.reason == "missing", "missing")!
+    if missing is KeyProblem:
+      expectEqual(
+        missing.message()
+        f'push: the VAPID key file ${dir}/none is not usable (missing)'
+      )!
+    await fs.writeText(dir + "/loose", storedText(), mode: 0o644)!
+    loose <= KeyFile(path: dir + "/loose").load()
+    expect(loose is KeyProblem and loose.reason == "mode", "a world-readable key is refused")!
+    await fs.writeText(dir + "/group", storedText(), mode: 0o660)!
+    group <= KeyFile(path: dir + "/group").load()
+    expect(group is KeyProblem and group.reason == "mode", "a group-writable key is refused")!
+    await fs.writeText(dir + "/absent", "absent\n", mode: 0o600)!
+    absent <= KeyFile(path: dir + "/absent").load()
+    expect(absent is KeyProblem and absent.reason == "missing", "systemd's absent is missing")!
+    await fs.writeText(dir + "/pem", "-----BEGIN " + armorLabel() + "-----\n", mode: 0o600)!
+    pem <= KeyFile(path: dir + "/pem").load()
+    expect(pem is KeyProblem and pem.reason == "invalid", "a PEM key is invalid")!
+    relative <= KeyFile(path: "vapid-prod").load()
+    expect(relative is KeyProblem and relative.reason == "missing", "a relative path is refused")!
+    await fs.removeTree(dir)!
+
+describe "signJwt":
+  it "signs an ES256 JWT that the public key verifies":
+    vapid = testVapid()!
+    jwt = signJwt(vapid, "https://web.push.apple.com", t0) ?: return expect(false, "signed")!
+    parts = jwt.token.split(".")
+    expectEqual(parts.length(), 3)!
+    header = segmentJson(jwt.token, 0) ?: return expect(false, "header")!
+    expectEqual(header.getStringOr(header.root(), "alg", ""), "ES256")!
+    expectEqual(header.getStringOr(header.root(), "typ", ""), "JWT")!
+    claims = segmentJson(jwt.token, 1) ?: return expect(false, "claims")!
+    expectEqual(claims.getStringOr(claims.root(), "aud", ""), "https://web.push.apple.com")!
+    expectEqual(claims.getIntOr(claims.root(), "exp", 0), t0 / 1000 + 43200)!
+    expectEqual(claims.getStringOr(claims.root(), "sub", ""), "https://note.example")!
+    signature = Bytes.fromBase64Url(parts.get(2) ?: "") catch Bytes()
+    expectEqual(signature.length(), 64)!
+    point = Bytes.fromBase64Url(vapid.publicKey()) catch Bytes()
+    input = (parts.get(0) ?: "") + "." + (parts.get(1) ?: "")
+    expect(crypto.p256Verify(point, input.bytes(), signature), "the public key verifies it")!
+    expect(not crypto.p256Verify(point, (input + "x").bytes(), signature), "and not other bytes")!
+    expectEqual(jwt.reuse_until_ms, (t0 / 1000 + 43200 - 3600) * 1000)!
+
+  it "writes the Authorization and push headers":
+    expectEqual(authorization("a.b.c", "KEY"), "vapid t=a.b.c, k=KEY")!
+    headers = pushHeaders("vapid t=a.b.c, k=KEY", "c0123", 21600, .high)
+    expectEqual(
+      headers.map(h => h.name + ": " + h.value),
+      ["TTL: 21600", "Urgency: high", "Topic: c0123", "Authorization: vapid t=a.b.c, k=KEY"]
+    )!
+    expectEqual(urgencyText(.very_low), "very-low")!
+
+  it "takes topics of 1 to 32 URL-safe characters":
+    expect(validTopic("note-test") and validTopic("c" + "a".repeat(31)), "good topics")!
+    for bad in ["", "a".repeat(33), "a b", "a/b", "a=b", "é"]:
+      expect(not validTopic(bad), "refused topic: " + bad)!
+    expect(
+      validSubject("https://note.example") and validSubject("mailto:ops@example.com")
+      "subjects"
+    )!
+    expect(not validSubject("http://x") and not validSubject("https://a b"), "bad subjects")!

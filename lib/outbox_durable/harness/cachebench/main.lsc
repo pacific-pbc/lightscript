@@ -1,0 +1,186 @@
+import json
+import outbox
+import outbox_durable
+import retry
+
+// The time of `begin` on a durable outbox of N entries, with no cache (the
+// whole log read and decoded) and with the last transaction's cache (only
+// what was written since). Each round runs one transaction that offers a
+// key and ends, then one `begin` of each kind, alternating which goes
+// first, and abandons it; the line per N gives the median of each:
+//
+//   lsc run lib/outbox_durable/harness/cachebench -- [rounds]
+//
+// prints "n=<N> full_us=<median> cached_us=<median> rounds=<R>" (microseconds).
+//
+// Then a tick as a caller's loop makes it: a log with H settled entries of
+// history, one transaction that offers K mails, then `claim` and a
+// `settleClaim` of each, once with no `from` and once chaining the cache
+// (`claimFrom`'s `Claims.cache`, `Settlement.cache`). The bytes of log each call read
+// come from lsc/store's marks (the whole log, or what follows the earlier
+// mark), so they are exact, not timed; one line per H:
+//
+//   "tick h=<H> k=<K> log_bytes=<size> full_read_bytes=<sum> cached_read_bytes=<sum> full_us=<t> cached_us=<t>"
+
+fn open(dir: str) -> outbox_durable.Durable<str>:
+  outbox_durable.Durable(
+    dir: dir
+    codec: json.codec<outbox.EvOffer<str> | outbox.EvOther>()
+    name: "cachebench"
+  )
+
+fn entry(key: str, now_ms: int) -> outbox.Entry<str>:
+  outbox.Entry(
+    key: key
+    group: key
+    fingerprint: "x"
+    payload: "payload of " + key
+    queued_at: now_ms
+    next_at: now_ms
+  )
+
+fn median(xs: List<int>) -> int:
+  s = xs.sorted()
+  s.get(s.length() / 2) ?: 0
+
+fn bench[fs, task, clock](n: int, rounds: int) -> str | outbox_durable.DurableError | IoError:
+  made <= fs.makeTempDir("lsc-outbox-cachebench-")
+  if made is IoError: return made
+  dir = made
+  d = open(dir)
+  b0 <= outbox_durable.begin(d)
+  if b0 is outbox_durable.DurableError: return b0
+  mut t0 = b0
+  let i = 0
+  while i < n:
+    _ = now t0.offer(entry(f'k${i}', clock.nowMs()))
+    now i = i.add(1, saturate)
+  e0 <= outbox_durable.end(t0)
+  if e0 is outbox_durable.DurableError: return e0
+  let cache: outbox_durable.Cache<str> | null = null
+  mut full: List<int> = []
+  mut cached: List<int> = []
+  let r = 0
+  while r < rounds:
+    // One transaction that writes, as a pass would.
+    w <= outbox_durable.begin(d, from: cache)
+    if w is outbox_durable.DurableError: return w
+    mut tw = w
+    _ = now tw.offer(entry(f'r${r}', clock.nowMs()))
+    now cache = tw.cache
+    ew <= outbox_durable.end(tw)
+    if ew is outbox_durable.DurableError: return ew
+    let k = 0
+    while k < 2:
+      cached_first = (r % 2 == 0) == (k == 0)
+      started = clock.monoNs()
+      use = if cached_first: cache else: null
+      got <= outbox_durable.begin(d, from: use)
+      if got is outbox_durable.DurableError: return got
+      took = clock.monoNs().sub(started, saturate)
+      if cached_first:
+        now cache = got.cache
+        now cached.push(took)
+      else:
+        now full.push(took)
+      await outbox_durable.abandon(got)
+      now k = k.add(1, saturate)
+    now r = r.add(1, saturate)
+  _ <= fs.removeTree(dir)
+  f'n=${n} full_us=${median(full) / 1000} cached_us=${median(cached) / 1000} rounds=${rounds}'
+
+// Bytes of log a call read: the whole log when it read from the start,
+// else what follows the earlier mark.
+fn readBytes(
+  prev: outbox_durable.Cache<str> | null
+  now_c: outbox_durable.Cache<str> | null
+  from_start: bool
+) -> int:
+  n = if c := now_c: c.mark.good_bytes else: 0
+  if from_start: return n
+  p = if c := prev: c.mark.good_bytes else: 0
+  n.sub(p, saturate)
+
+fn policy() -> outbox.Policy:
+  outbox.Policy(
+    backoff: retry.Backoff(first_ms: 10, max_ms: 100)
+    patience_ms: 600_000
+    gave_up: "x"
+  )
+
+// What one tick gave: the log's size after it, the bytes its claim and
+// settles read, and their time.
+struct TickRun:
+  log_bytes: int
+  read_bytes: int
+  us: int
+
+// One tick on a fresh log of `h` settled entries, `k` mails, cached or not.
+fn tickOnce[fs, task, clock, random](
+  h: int
+  k: int
+  cached: bool
+) -> TickRun | outbox_durable.DurableError | IoError:
+  made <= fs.makeTempDir("lsc-outbox-tickbench-")
+  if made is IoError: return made
+  dir = made
+  d = open(dir)
+  let i = 0
+  while i < h:
+    b <= outbox_durable.begin(d)
+    if b is outbox_durable.DurableError: return b
+    mut t = b
+    _ = now t.offer(entry(f'h${i}', 1))
+    _ = now t.settle(f'h${i}', outbox.Accepted(), 2, policy())
+    e <= outbox_durable.end(t)
+    if e is outbox_durable.DurableError: return e
+    now i = i.add(1, saturate)
+  b <= outbox_durable.begin(d)
+  if b is outbox_durable.DurableError: return b
+  mut t = b
+  now i = 0
+  while i < k:
+    _ = now t.offer(entry(f'm${i}', 3))
+    now i = i.add(1, saturate)
+  let cache = if cached: t.cache else: null
+  e <= outbox_durable.end(t)
+  if e is outbox_durable.DurableError: return e
+  started = clock.monoNs()
+  got <= outbox_durable.claimFrom(d, 4, from: cache)
+  if got is outbox_durable.DurableError: return got
+  let read = readBytes(cache, got.cache, got.read_from_start)
+  if cached: now cache = got.cache
+  for c in got.claimed:
+    s <= outbox_durable.settleClaim(d, c, outbox.Accepted(), policy(), 5, from: cache)
+    if s is outbox_durable.DurableError: return s
+    now read = read.add(readBytes(cache, s.cache, s.read_from_start), saturate)
+    if cached: now cache = s.cache
+  took = clock.monoNs().sub(started, saturate)
+  text <= fs.readTextStrict(dir + "/outbox.log")
+  bytes = if text is str: text.length() else: -1
+  _ <= fs.removeTree(dir)
+  TickRun(log_bytes: bytes, read_bytes: read, us: took / 1000)
+
+fn main[log, fs, task, clock, args, random]() -> int in 0..255:
+  parsed = int.parse(args.list().get(0) ?: "21")
+  rounds = if parsed is int and parsed > 0: parsed else: 21
+  for n in [100, 1000]:
+    got <= bench(n, rounds)
+    if got is str:
+      _ <= log.out(got)
+    else:
+      why = if got is IoError: got.message else: got.message
+      _ <= log.err(f'n=${n}: ${why}')
+      return 3
+  k = 8
+  for h in [50, 200, 400]:
+    full <= tickOnce(h, k, false)
+    cached <= tickOnce(h, k, true)
+    if full is TickRun and cached is TickRun:
+      _ <= log.out(
+        f'tick h=${h} k=${k} log_bytes=${full.log_bytes} full_read_bytes=${full.read_bytes} cached_read_bytes=${cached.read_bytes} full_us=${full.us} cached_us=${cached.us}'
+      )
+    else:
+      _ <= log.err(f'tick h=${h}: failed')
+      return 3
+  0

@@ -1,0 +1,154 @@
+// A page's send queue: lsc/outbox's `Queue` (pure; lib/outbox/queue.lsc
+// has its rules) kept in the page's storage and sent through `page.send`.
+// What the page shows as waiting, what it sends next and how an answer
+// settles a send are the queue's; this file does the I/O:
+//
+// 1. `QueueStore`, where the queue's text lives: keyed text, `get`, `set`
+//    and `remove`, each a wait (`<=`) that gives a union with an error, as
+//    an IndexedDB store must. `PageStorage` is the page's own `storage`
+//    (its prefix, on IndexedDB, 4,194,304 UTF-16 units a value).
+// 2. `loadQueue(store, key, owner, online, policy, known:)` reads it back for
+//    `owner`, the app's signed-in user, empty when nothing is saved; a
+//    value saved under another owner is removed from the store and given
+//    back as `outbox.Dropped` (its count, and an empty queue for `owner`),
+//    so nothing is ever posted for the next person to sign in.
+//    `saveQueue(store, key, q)` writes it after each change, so a reload
+//    resumes the queue.
+// 3. `post(entry, header)` makes one attempt: a `POST` of the entry's JSON
+//    body to its path, with its idempotency key in `header` (a name the
+//    script's `data-lsc-headers` grants, such as `Idempotency-Key`), read
+//    as an outcome (`outbox.outcomeOf`). A request the page may not send
+//    (an undeclared path or header, a body too large) is refused for good;
+//    any other failure is no answer, and the server may have it.
+//
+// The queue drops sent sends ten minutes after they were sent, so sends
+// already sent never fill a page's storage value when it follows this
+// loop; a failed send stays until the app drops it (`q.dismiss(key)`).
+// `q.waiting().length()` is how many sends are not sent yet, for a page
+// that warns before the user signs out.
+//
+// `me` is the app's signed-in user id, from the app's own session (a
+// read of the page's server, say). While it is not known, or a load
+// failed, the page loads, saves and sends nothing, and says so: a load
+// refuses an empty owner, and saving after a failed load would overwrite
+// what it could not read. Re-reading the queue before each claim means a
+// send another tab or a sign-out took out of storage is never posted; a
+// failed re-read sends nothing that turn. An app's loop, with the page's
+// online state from `dom.status`:
+//
+//   store = page.PageStorage() as page.QueueStore
+//   loaded <= page.loadQueue(store, "sends", me, dom.status.online(), outbox.pagePolicy())
+//   // a Queue: use it; a Dropped: use its .queue and say how many of
+//   // another account's sends went; a QueueError or IoError: say why, and
+//   // load, save and send nothing on this page
+//   // the user sends: shown at once from q.waiting()
+//   got = now q.enqueue(key, "chat-42", outbox.Post(path: "/api/send", body: text), clock.nowMs())
+//   saved <= page.saveQueue(store, "sends", q)
+//   // a `dom.status.next()` subscription's "online" or "offline":
+//   now q.setOnline(dom.status.online(), clock.nowMs())
+//   _ = now q.keep()
+//   saved <= page.saveQueue(store, "sends", q)
+//   // then, and on a timer when q.nextAt() comes (a retry's wait): read
+//   // the queue back over q (`known: q`, so its own text costs no decode)
+//   // and go on with what was read: a Queue, or a Dropped's .queue; on an
+//   // error, send nothing this turn. Post each claimed send, settle it,
+//   // keep the text and save
+//   fresh <= page.loadQueue(store, "sends", me, q.online, outbox.pagePolicy(), known: q)
+//   if fresh is outbox.Queue: now q = fresh
+//   elif fresh is outbox.Dropped: now q = fresh.queue
+//   else: return // an IoError or QueueError: this turn sends nothing
+//   for e in now q.claim(clock.nowMs()):
+//     outcome <= page.post(e, "Idempotency-Key")
+//     _ = now q.settle(e.key, outcome, clock.nowMs())
+//   _ = now q.keep()
+//   saved <= page.saveQueue(store, "sends", q)
+//
+// tests/dom_queue/queue.dom.lsc is this loop in full.
+
+import outbox
+
+// Where a page keeps its queue's text, by key. Each call waits and gives a
+// union with an error, as an IndexedDB store must; the page's `storage` is
+// one.
+pub interface QueueStore:
+  fn get[storage](self, key: str) -> str | null | IoError
+  fn set[storage](self, key: str, value: str) -> null | IoError
+  fn remove[storage](self, key: str) -> null | IoError
+
+// The page's own `storage`: its prefix, kept in IndexedDB (4,194,304 UTF-16
+// units a value), as its script's `data-lsc-storage` names it.
+pub struct PageStorage impl QueueStore:
+  fn get[storage](self, key: str) -> str | null | IoError:
+    got <= storage.get(key)
+    got
+
+  fn set[storage](self, key: str, value: str) -> null | IoError:
+    r <= storage.set(key, value)
+    r
+
+  fn remove[storage](self, key: str) -> null | IoError:
+    r <= storage.remove(key)
+    r
+
+// The queue saved under `key` in `store` for `owner`, or an empty one when
+// nothing is saved there; a text it cannot read is an `outbox.QueueError`.
+// A queue saved under another owner is removed from the store and given
+// back as `outbox.Dropped`, never as a queue that could be posted; an
+// error removing it is the `IoError`. An empty `owner` (who is signed in
+// is not known) is an `outbox.QueueError`, and the store is not touched.
+// `known`, the queue the page holds, is given back without decoding when
+// the store holds its own text, with no send in flight (`outbox.restore`):
+// the text it kept, or one encode of it, compared with the text read.
+pub fn loadQueue[storage](
+  store: QueueStore
+  key: str
+  owner: str
+  online: bool
+  policy: outbox.Policy
+  known: outbox.Queue | null = null
+) -> outbox.Queue | outbox.Dropped | outbox.QueueError | IoError:
+  // An unknown user reads nothing and removes nothing (outbox.restore).
+  if owner == "":
+    return outbox.restore(null, owner, online, policy)
+  got <= store.get(key)
+  if got is IoError: return got
+  q = outbox.restore(got, owner, online, policy, known: known)
+  if q is outbox.Dropped:
+    gone <= store.remove(key)
+    if gone is IoError: return gone
+  q
+
+// Writes `q` under `key` in `store`; a queue too large for one value, or
+// with no owner, is an `outbox.QueueError`, and nothing is written. The
+// text `q` kept, from the enqueue before, a `q.keep()` or the read it came
+// from, is written while it is still the queue's, so the save encodes
+// nothing more.
+pub fn saveQueue[storage](
+  store: QueueStore
+  key: str
+  q: outbox.Queue
+) -> null | outbox.QueueError | IoError:
+  if q.owner == "":
+    return outbox.QueueError(
+      message: "a queue with no owner is never saved: who is signed in is not known"
+    )
+  text = q.encode()
+  if text is outbox.QueueError: return text
+  r <= store.set(key, text)
+  r
+
+// One attempt at `e`: its body posted as JSON to its path, with its key in
+// the request header `header`, and the answer as an outcome.
+pub fn post[net](e: outbox.Entry<outbox.Post>, header: str) -> outbox.Outcome:
+  r <= send(
+    Request(
+      method: "POST"
+      path: e.payload.path
+      body: Json(text: e.payload.body)
+      headers: [Field(name: header, value: e.key)]
+    )
+  )
+  if r is SandboxError or r is TooLargeError or r is InvalidError:
+    return outbox.Refused(status: 0, reason: r.message)
+  if r is IoError: return outbox.NoAnswer(maybe: true)
+  outbox.outcomeOf(r.status)

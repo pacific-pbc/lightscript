@@ -1,0 +1,2745 @@
+// lsc2's lexer: source text to tokens. Each token
+// records whether it starts its line and the column of
+// its line's first token: the parser builds `:` blocks
+// from those two. Columns count characters, not bytes.
+
+// `bytes` as text, or "" when they are not UTF-8. The formatter lays out
+// every byte through it (fmt.lsc, fmt_doc.lsc), so it lives here, in one
+// of the formatter's sources (the format gate's
+// fmtSourcePaths), rather than in dump.lsc, whose tree dumper the
+// formatter does not run.
+fn bytesText(bytes: Bytes) -> str:
+  text = bytes.text()
+  if text is str: text else: ""
+
+// One piece of an `f'...'` string: literal text, or the source of an
+// interpolated expression and where that source starts.
+struct Part:
+  expression: bool
+  data: Bytes
+  line: int
+  col: int
+
+// A `//` comment. `lex` keeps a `///` comment on a line of its own, before
+// a token, and the parser reads doc comments from these. `lex` also keeps a
+// `//` comment that names `allow:`, as `// allow: naming`, wherever it is,
+// before the next token: `lsc2 check` reads `// allow:` lines from these, as
+// lsc reads them from its lexer's comments.
+// `lexWith` with `comments` keeps every
+// comment, for `lsc2 fmt` (fmt.lsc).
+struct Comment:
+  line: int
+  col: int
+  text: str
+
+// A token. `kind` is the spelling of a keyword or a punctuation token
+// (`fn`, `(`, `<=`), or one of `name`, `int`, `float`, `string`,
+// `interpolated` and `eof`.
+struct Token:
+  kind: str
+  // As written in the source.
+  text: str
+  // An integer literal's value, negated, so that 2^63 has one and
+  // `-9223372036854775808` reads as `int`'s minimum. A `char'x'` literal
+  // is an integer: its code point.
+  negated: int
+  // An integer literal above 2^63, in decimal; else "".
+  decimal: str
+  // A string literal's bytes, after its escapes.
+  data: Bytes
+  // An `interpolated` string's pieces: literal text and expressions,
+  // starting and ending with literal text.
+  parts: List<Part>
+  line: int
+  col: int
+  // No other token comes before this one on its line.
+  first: bool
+  // The column of the first token on this token's line.
+  indent: int
+  leading: List<Comment>
+  // The comment after this token on its line, which only `lexWith` with
+  // `comments` keeps.
+  trailing: Comment | null
+
+// An error in the program being compiled, at its line and column.
+// `also` holds the errors found after this one, in source order;
+// lsc prints each on its own line. `code` is the
+// code the diagnostics log records beside its kind, "" for none; no
+// printed line shows it. `first_line` and `first_col`, for a name
+// "defined twice", are where its other definition is, 0 for none.
+// It comes earlier in the source except where the check reads items
+// out of source order, as a constant after its module's other
+// items, or an interface after every struct. The printed error
+// names that place in a help line (link.lsc, `twiceHelp`).
+error struct Diagnostic:
+  line: int
+  col: int
+  message: str
+  also: List<Diagnostic>
+  code: str = ""
+  first_line: int = 0
+  first_col: int = 0
+  // A place the error points at besides its own, shown under it as
+  // `note: <file>:<line>:<col>: <note>` (link.lsc, `alsoLines`); "" for
+  // none. The declared-names check names a declaration so
+  // (declared_names.lsc).
+  note: str = ""
+  note_line: int = 0
+  note_col: int = 0
+
+// The code of a leading-dot mistake: a `.` that starts a line, or a case
+// value `.name`, that resolves to nothing or to another meaning than its
+// indentation suggests.
+fn leadingDotCode() -> str:
+  "leading-dot"
+
+// `d` as a leading-dot mistake: the
+// log records its code (diag_log.lsc).
+fn leadingDotted(d: Diagnostic) -> Diagnostic:
+  Diagnostic(...d, code: leadingDotCode())
+
+// The message for a part of LightScript outside N5's subset: a gap of
+// lsc2's own (front.lsc, `gapText`).
+fn unsupported(what: str) -> str:
+  gapText("lsc2 N5 does not support " + what + " yet")
+
+fn refusal(line: int, col: int, what: str) -> Diagnostic:
+  Diagnostic(line: line, col: col, message: unsupported(what), also: [])
+
+fn byteAt(bytes: Bytes, at: int) -> int in 0..255:
+  int(bytes.get(at) ?: 0)
+
+// Whether the string whose text starts at `from` holds an unescaped `${`
+// before its closing `mark`, on any of its lines (`stringLine`'s help for
+// an old-spelling `"..."`). In a multi-line string the closing quote is
+// its first unescaped one, as its text writes `\"` for a `"`.
+fn holdsInterpolation(bytes: Bytes, from: int, mark: int) -> bool:
+  let j = from
+  while j < bytes.length():
+    b = byteAt(bytes, j)
+    if b == mark: return false
+    if b == 92:
+      now j = j.add(2, saturate)
+      continue
+    if b == 36 and byteAt(bytes, j.add(1, saturate)) == 123: return true
+    now j = j.add(1, saturate)
+  false
+
+// Whether `\` and the byte `c` read as a regex's escape: a character
+// class (`\d`, `\w`, `\s`, `\b` and their capitals) or an escaped
+// pattern character (`\.`, `\(`, `\+`, `\-` and the rest).
+fn regexEscape(c: int in 0..255) -> bool:
+  marks = "dDwWsSbB.()[]*+?|^/-".bytes()
+  let i = 0
+  while i < marks.length():
+    if byteAt(marks, i) == c: return true
+    now i = i.add(1, saturate)
+  false
+
+fn isDigit(c: int in 0..255) -> bool:
+  c >= 48 and c <= 57
+
+fn isLetter(c: int in 0..255) -> bool:
+  (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+
+fn isWord(c: int in 0..255) -> bool:
+  isLetter(c) or isDigit(c) or c == 95
+
+fn hexValue(c: int in 0..255) -> int in -1..15:
+  if:
+    | c >= 48 and c <= 57: c - 48
+    | c >= 97 and c <= 102: c - 87
+    | c >= 65 and c <= 70: c - 55
+    | else: -1
+
+// The column after the byte `c`: a UTF-8 continuation byte adds nothing.
+fn nextCol(col: int, c: int in 0..255) -> int:
+  if c >= 128 and c < 192: col else: col.add(1, saturate)
+
+// The number of characters in `bytes[from..to]`.
+fn charCount(bytes: Bytes, from: int, to: int) -> int:
+  let n = 0
+  let k = from
+  while k < to:
+    c = byteAt(bytes, k)
+    if c < 128 or c >= 192: now n = n.add(1, saturate)
+    now k = k.add(1, saturate)
+  n
+
+// The length in bytes of the UTF-8 character that starts with `c`.
+fn charSize(c: int in 0..255) -> int in 1..4:
+  if:
+    | c >= 240: 4
+    | c >= 224: 3
+    | c >= 192: 2
+    | else: 1
+
+// The code point of the character at `bytes[at]`.
+fn codePoint(bytes: Bytes, at: int) -> int:
+  c = byteAt(bytes, at)
+  size = charSize(c)
+  if size == 1: return c
+  let point = if size == 2: c.bitAnd(31) elif size == 3: c.bitAnd(15) else: c.bitAnd(7)
+  let k = 1
+  while k < size:
+    now point = point.shiftLeft(6, wrap).bitOr(byteAt(bytes, at.add(k, saturate)).bitAnd(63))
+    now k = k.add(1, saturate)
+  point
+
+// The character at `bytes[at]`, as text.
+fn charText(bytes: Bytes, at: int) -> str:
+  piece = cut(bytes, at, at.add(charSize(byteAt(bytes, at)), saturate))
+  text = piece.text()
+  if text is str: text else: "?"
+
+// `source`'s text from byte `from` to `to`, where `bytes` is
+// `source.bytes()`: one String, with no Bytes copy between, as
+// `sliceText` makes. A cut inside a character falls back to it.
+fn sourceText(source: str, bytes: Bytes, from: int, to: int) -> str:
+  source.slice(from, to) ?: sliceText(bytes, from, to)
+
+fn sliceText(bytes: Bytes, from: int, to: int) -> str:
+  text = cut(bytes, from, to).text()
+  if text is str: text else: ""
+
+// The keywords and `None`, which spells `null`. The
+// lexer and the parser ask this of every word they
+// read, so it compares rather than build a list.
+fn isKeyword(word: str) -> bool:
+  (
+    word == "None"
+    or word == "fn"
+    or word == "if"
+    or word == "elif"
+    or word == "else"
+    or word == "while"
+    or word == "for"
+    or word == "return"
+    or word == "yield"
+    or word == "break"
+    or word == "continue"
+    or word == "pass"
+    or word == "let"
+    or word == "now"
+    or word == "true"
+    or word == "false"
+    or word == "and"
+    or word == "or"
+    or word == "not"
+    or word == "in"
+    or word == "struct"
+    or word == "interface"
+    or word == "impl"
+    or word == "fits"
+    or word == "enum"
+    or word == "match"
+    or word == "type"
+    or word == "mut"
+    or word == "error"
+    or word == "is"
+    or word == "null"
+    or word == "End"
+    or word == "task"
+    or word == "service"
+  )
+
+fn wordKind(word: str) -> str:
+  if word == "None": return "null"
+  if isKeyword(word): word else: "name"
+
+// lsc's help line under "unexpected character", as a
+// message's tail: `&&`, `&`, `^` and `;` from other languages
+// (`~` is groups.lsc's, `groupTilde`); else "". `c` is the
+// character's first byte and `next` the byte after it.
+fn characterHelp(c: int, next: int) -> str:
+  if c == 38 and next == 38: return "\n  help: LightScript writes `a and b`"
+  if c == 38: return "\n  help: LightScript has no `&` operator: write `a.bitAnd(b)`"
+  if c == 94: return "\n  help: LightScript has no `^` operator: write `a.bitXor(b)`"
+  if c == 59:
+    return "\n  help: LightScript has no `;`: put each statement on its own line; to count, use `let i = 0` and `while i < n:`"
+  // A backtick string from JavaScript (a replay of real programs:
+  // a many-line regex written raw`...`).
+  if c == 96:
+    return "\n  help: LightScript has no backtick strings: write `\"...\"`, `f'...'` to interpolate, or `raw'...'` for a raw string"
+  ""
+
+// The help under "unexpected character `\`" at `bytes[at]`: LightScript has no
+// regex literals, and a `\` stands only in a string or a comment. A replay of real
+// programs found 43 programs stopped here with no help, every one a regex:
+// 41 a JavaScript `/.../` passed to `split`, 2 a many-line regex. Where the `\` is
+// in `.split(/\s+/)` or `.split(/[ \t]+/)`, which `regex-split-fields` writes as
+// `.fields()` (fix_syntax.lsc, `fxRegexSplit`), the help says `lsc fix` makes the
+// edit, and what `fields()` does differently: for both, it drops the empty fields
+// at the ends; for `[ \t]+`, it also splits at line breaks and other white space.
+fn backslashHelp(bytes: Bytes, at: int, embedded: bool) -> str:
+  base = regexLiteralHelp()
+  // Inside an interpolation (`${...}` of an `f'...'` string) the rule makes
+  // no edit, so the help promises none (a real program: rpn-checked's split
+  // inside `${...}`).
+  if embedded:
+    return base
+  found = regexSplitAt(bytes, at) ?: return base
+  if found.tabs:
+    return (
+      base
+      + "\n  help: `fields()` splits at each run of any white space, line breaks and `\\r` included, not only spaces and tabs, and drops the empty fields at the ends, which `split(/[ \\t]+/)` keeps; `lsc fix <file>` makes this edit"
+    )
+  (
+    base
+    + "\n  help: `fields()` splits at each run of white space and drops the empty fields at the ends, which `split(/\\s+/)` keeps; `lsc fix <file>` makes this edit"
+  )
+
+// The help for a JavaScript regex literal, which LightScript has none of.
+fn regexLiteralHelp() -> str:
+  "\n  help: LightScript has no regex literals, and a `\\` stands only inside a string or a comment: to split at runs of white space, write `s.fields()`; for another pattern, write it in a string and match it with `regex.compile(\"...\")` from `lsc/regex`"
+
+// The help for a character of a JavaScript regex literal other than `\`,
+// as a `^`.
+fn regexPatternHelp() -> str:
+  "\n  help: LightScript has no regex literals: write the pattern in a string and match it with `regex.compile(\"...\")` from `lsc/regex`"
+
+// Whether `bytes[at]` stands in a JavaScript regex literal: after the
+// nearest `/` before it on its line, where that `/` follows `(`, `,`, `=`
+// or `:` (spaces between), as `s.matches(/^[A-Z]+$/)` (a real program: a
+// `^` there got the `bitXor` help).
+fn inRegexLiteral(bytes: Bytes, at: int) -> bool:
+  let i = at
+  while i > 0:
+    now i = i.sub(1, saturate)
+    b = byteAt(bytes, i)
+    if b == 10: return inManyLineRegex(bytes, i)
+    if b == 47:
+      let k = i
+      while k > 0 and byteAt(bytes, k.sub(1, saturate)) == 32:
+        now k = k.sub(1, saturate)
+      if k == 0: return false
+      p = byteAt(bytes, k.sub(1, saturate))
+      return p == 40 or p == 44 or p == 61 or p == 58
+  false
+
+// Whether the line that ends at the line break `bytes[end]` lies inside a
+// many-line regex opened on an earlier line, as `regex.compile(#/`, `(/` or
+// a backtick string, and not yet closed (`/#)`, `/)` or a backtick): up to
+// 20 lines back (a real program: kv-extract's `(?<=^|\s)`).
+fn inManyLineRegex(bytes: Bytes, end: int) -> bool:
+  let stop = end
+  let lines = 0
+  while stop > 0 and lines < 20:
+    let start = stop
+    while start > 0 and byteAt(bytes, start.sub(1, saturate)) != 10:
+      now start = start.sub(1, saturate)
+    line = sliceText(bytes, start, stop).trim()
+    // A comment says nothing of a regex, though it may end in a
+    // backtick.
+    if line.startsWith("//") or (line.startsWith("#") and not line.startsWith("#/")):
+      if start == 0: return false
+      now stop = start.sub(1, saturate)
+      now lines = lines.add(1, saturate)
+      continue
+    if line.endsWith("#/") or line.endsWith("(/"): return true
+    // A backtick opens or closes a string only where the line holds an odd
+    // number of them.
+    odd_ticks = line.split("`").length() % 2 == 0
+    if odd_ticks and line.endsWith("`"): return true
+    if line.contains("/#") or line.endsWith("/)") or (odd_ticks and line.startsWith("`")):
+      return false
+    if start == 0: return false
+    now stop = start.sub(1, saturate)
+    now lines = lines.add(1, saturate)
+  false
+
+// Where `.split(/\s+/)` or `.split(/[ \t]+/)`, with
+// no other argument, stands, whose `\` is at `bytes[at]`; else null. The one shape
+// `regex-split-fields` rewrites (fix_syntax.lsc, `fxRegexSplit`).
+fn regexSplitAt(bytes: Bytes, at: int) -> RegexSplit | null:
+  spaces = regexSplitShape(bytes, at, ".split(/", "\\s+/)", false)
+  if found := spaces: return found
+  regexSplitShape(bytes, at, ".split(/[ ", "\\t]+/)", true)
+
+// Where `regexSplitAt` found its shape: the bytes `start` to `end`.
+struct RegexSplit:
+  start: int
+  end: int
+  // `[ \t]+`, which splits at spaces and tabs alone, not `\s+`.
+  tabs: bool
+
+// `regexSplitAt` for one shape: `head` before the `\` at `at`, `tail`
+// from it.
+fn regexSplitShape(bytes: Bytes, at: int, head: str, tail: str, tabs: bool) -> RegexSplit | null:
+  h = head.bytes().length()
+  t = tail.bytes().length()
+  if at < h: return null
+  start = at.sub(h, saturate)
+  end = at.add(t, saturate)
+  if end > bytes.length(): return null
+  if sliceText(bytes, start, at) != head or sliceText(bytes, at, end) != tail: return null
+  RegexSplit(start: start, end: end, tabs: tabs)
+
+// Whether the byte `c` is white space, as Rust's `char::is_whitespace` has
+// it for ASCII. A byte past 127 needs no test: lsc's lexer refuses white
+// space past ASCII before it reaches the character after it.
+fn isSpaceByte(c: int) -> bool:
+  c == 32 or (c >= 9 and c <= 13)
+
+// The one-byte punctuation `c` is, as a literal: no copy of a list of
+// them per token.
+fn singlePunctuation(c: int in 0..255) -> str:
+  if:
+    | c == 63: "?"
+    | c == 33: "!"
+    | c == 124: "|"
+    | c == 40: "("
+    | c == 41: ")"
+    | c == 91: "["
+    | c == 93: "]"
+    | c == 123: "{"
+    | c == 125: "}"
+    | c == 58: ":"
+    | c == 44: ","
+    | c == 43: "+"
+    | c == 45: "-"
+    | c == 42: "*"
+    | c == 47: "/"
+    | c == 37: "%"
+    | c == 61: "="
+    | c == 60: "<"
+    | c == 62: ">"
+    | c == 46: "."
+    | c == 64: "@"
+    | else: ""
+
+// The punctuation token at `bytes[at]`: its kind, which is also its
+// spelling, or "" when none starts there.
+fn punctuation(bytes: Bytes, at: int) -> str:
+  c = byteAt(bytes, at)
+  next = byteAt(bytes, at.add(1, saturate))
+  third = byteAt(bytes, at.add(2, saturate))
+  two = if:
+    | c == 45 and next == 62: "->"
+    | c == 61 and next == 62: "=>"
+    | c == 61 and next == 61: "=="
+    | c == 33 and next == 61: "!="
+    | c == 60 and next == 61: "<="
+    | c == 60 and next == 58 and third == 61: "<:="
+    | c == 62 and next == 61: ">="
+    | c == 46 and next == 46 and third == 46: "..."
+    | c == 46 and next == 46: ".."
+    | c == 63 and next == 58: "?:"
+    | c == 63 and next == 46: "?."
+    | c == 63 and next == 61: "?="
+    | c == 58 and next == 61: ":="
+    | else: ""
+  if two != "": return two
+  single = singlePunctuation(c)
+  if single != "": return single
+  // `…`, U+2026, is `...`.
+  if c == 226 and next == 128 and third == 166:
+    return "..."
+  ""
+
+// What the lexer read from one literal: its kind and where it ends, and
+// its value.
+struct Lexed:
+  kind: str
+  next: int
+  negated: int
+  decimal: str
+  data: Bytes
+  parts: List<Part>
+
+fn lexedInt(next: int, negated: int, decimal: str) -> Lexed:
+  Lexed(
+    kind: "int"
+    next: next
+    negated: negated
+    decimal: decimal
+    data: Bytes.withCapacity(0)
+    parts: []
+  )
+
+// u128's largest value, which integer literals are read into.
+fn u128Max() -> str:
+  "340282366920938463463374607431768211455"
+
+// Whether the decimal spelling `a` is a larger number than `b`.
+fn decimalAbove(a: str, b: str) -> bool:
+  if a.length() != b.length(): return a.length() > b.length()
+  x = a.bytes()
+  y = b.bytes()
+  let k = 0
+  while k < x.length():
+    if byteAt(x, k) != byteAt(y, k): return byteAt(x, k) > byteAt(y, k)
+    now k = k.add(1, saturate)
+  false
+
+// The decimal spelling of `digits`, digit values in base `radix`, most
+// significant first.
+fn decimalOf(digits: List<int>, radix: int) -> str:
+  // Little-endian decimal digits.
+  let value: List<int> = [0]
+  for digit in digits:
+    mut next: List<int> = []
+    let carry = digit
+    for place in value:
+      x = place.mul(radix, wrap).add(carry, wrap)
+      now next.push(x % 10)
+      now carry = x / 10
+    while carry > 0:
+      now next.push(carry % 10)
+      now carry = carry / 10
+    now value = next
+  mut out = Bytes.withCapacity(value.length())
+  let k = value.length()
+  let leading = true
+  while k > 0:
+    now k = k - 1
+    d = value.get(k) ?: 0
+    if d == 0 and leading and k > 0: continue
+    now leading = false
+    now out.push((48 + d.min(9).max(0)).to(uint8, wrap))
+  text = out.text()
+  if text is str: text else: "0"
+
+// An integer literal at `bytes[start]`, read whole before it is checked,
+// so that a bad digit cannot start a name or a second integer.
+fn integer(bytes: Bytes, start: int, line: int, col: int) -> Lexed | Diagnostic:
+  integerBefore(bytes, start, bytes.length(), line, col)
+
+// `integer`, of the word characters before `limit`.
+fn integerBefore(bytes: Bytes, start: int, limit: int, line: int, col: int) -> Lexed | Diagnostic:
+  let end = start
+  while end < limit and isWord(byteAt(bytes, end)):
+    now end = end.add(1, saturate)
+  spelling = sliceText(bytes, start, end)
+  second = byteAt(bytes, start.add(1, saturate))
+  based = byteAt(bytes, start) == 48 and (second == 120 or second == 111 or second == 98)
+  radix = if not based: 10 elif second == 120: 16 elif second == 111: 8 else: 2
+  digit_start = if based: start.add(2, saturate) else: start
+  if digit_start >= end:
+    return Diagnostic(
+      line: line
+      col: col
+      message: f'integer literal `${spelling}` needs a digit'
+      also: []
+    )
+  mut digits: List<int> = []
+  let i = digit_start
+  while i < end:
+    c = byteAt(bytes, i)
+    if c == 95:
+      (
+        if i == digit_start or i.add(1, saturate) >= end or byteAt(bytes, i.sub(1, saturate)) == 95:
+          return Diagnostic(
+            line: line
+            col: col
+            message: f'integer literal `${spelling}` requires `_` separators between digits'
+            also: []
+          )
+      )
+    else:
+      value = if:
+        | isDigit(c): c - 48
+        | c >= 97 and c <= 122: c - 87
+        | c >= 65 and c <= 90: c - 55
+        | else: 99
+      if value >= radix:
+        invalid = Diagnostic(
+          line: line
+          col: col
+          message: f'integer literal `${spelling}` contains an invalid base-${radix} digit `${charText(bytes, i)}`'
+          also: []
+        )
+        // M27: `3mb` for `3_mb`.
+        written = sliceText(bytes, start, i)
+        if radix != 10 or not isLetter(c) or written.endsWith("_"): return invalid
+        return withHelp(
+          invalid
+          f'a unit follows an `_`: write `${written}_${sliceText(bytes, i, end)}`'
+        )
+      now digits.push(value)
+    now i = i.add(1, saturate)
+  let negated = 0
+  let small = true
+  for digit in digits:
+    if small:
+      scaled = negated.mul(radix, checked)
+      if scaled is int:
+        stepped = scaled.sub(digit, checked)
+        if stepped is int: now negated = stepped else: now small = false
+      else:
+        now small = false
+  if small:
+    return lexedInt(
+      end
+      negated
+      if negated == -9223372036854775807 - 1: "9223372036854775808" else: ""
+    )
+  decimal = decimalOf(digits, radix)
+  if decimalAbove(decimal, u128Max()):
+    return Diagnostic(
+      line: line
+      col: col
+      message: f'integer literal `${spelling}` is too large'
+      also: []
+    )
+  lexedInt(end, 0, decimal)
+
+fn isDigitOrSeparator(bytes: Bytes, at: int) -> bool:
+  at < bytes.length() and (isDigit(byteAt(bytes, at)) or byteAt(bytes, at) == 95)
+
+// Whether `text` is a decimal float that Rust's `f64` parse reads: digits,
+// an optional fraction, and an optional exponent.
+fn floatSpelling(text: Bytes) -> bool:
+  let k = 0
+  n = text.length()
+  while k < n and isDigit(byteAt(text, k)):
+    now k = k.add(1, saturate)
+  if k == 0: return false
+  if k < n and byteAt(text, k) == 46:
+    now k = k.add(1, saturate)
+    fraction = k
+    while k < n and isDigit(byteAt(text, k)):
+      now k = k.add(1, saturate)
+    if k == fraction: return false
+  if k < n and (byteAt(text, k) == 101 or byteAt(text, k) == 69):
+    now k = k.add(1, saturate)
+    if k < n and (byteAt(text, k) == 43 or byteAt(text, k) == 45): now k = k.add(1, saturate)
+    exponent = k
+    while k < n and isDigit(byteAt(text, k)):
+      now k = k.add(1, saturate)
+    if k == exponent: return false
+  k == n
+
+// Whether the word at `bytes[at]`, an `e` or `E`, is an exponent to its
+// end: an optional sign, then digits and `_`s, as in `e3` or `e-3`. After
+// an `_`, as in `1.0_e3`, it is a
+// float's misplaced `_`, not a unit.
+fn exponentDigits(bytes: Bytes, at: int) -> bool:
+  let k = at.add(1, saturate)
+  if k < bytes.length() and (byteAt(bytes, k) == 43 or byteAt(bytes, k) == 45):
+    now k = k.add(1, saturate)
+  if not (k < bytes.length() and isDigit(byteAt(bytes, k))): return false
+  while isDigitOrSeparator(bytes, k):
+    now k = k.add(1, saturate)
+  not (k < bytes.length() and isWord(byteAt(bytes, k)))
+
+// A number at `bytes[start]`: an integer, or a decimal float, which keeps
+// its spelling.
+fn number(bytes: Bytes, start: int, line: int, col: int) -> Lexed | Diagnostic:
+  second = byteAt(bytes, start.add(1, saturate))
+  if byteAt(bytes, start) == 48 and (second == 120 or second == 111 or second == 98):
+    return integer(bytes, start, line, col)
+  let end = start
+  while isDigitOrSeparator(bytes, end):
+    now end = end.add(1, saturate)
+  fraction = (
+    byteAt(bytes, end) == 46
+    and end.add(1, saturate) < bytes.length()
+    and isDigit(byteAt(bytes, end.add(1, saturate)))
+  )
+  if fraction:
+    now end = end.add(1, saturate)
+    while isDigitOrSeparator(bytes, end):
+      now end = end.add(1, saturate)
+  // An `e` after `_` starts a unit, as in `3.00_eur`, not an exponent,
+  // unless only an exponent's digits follow it: `1.0_e3` and `1_e5` are
+  // floats whose `_` is out of place, which the error below says.
+  exponent = (
+    end < bytes.length()
+    and (byteAt(bytes, end) == 101 or byteAt(bytes, end) == 69)
+    and (
+      not (end > start and byteAt(bytes, end.sub(1, saturate)) == 95)
+      or exponentDigits(bytes, end)
+    )
+  )
+  if exponent:
+    now end = end.add(1, saturate)
+    if end < bytes.length() and (byteAt(bytes, end) == 43 or byteAt(bytes, end) == 45):
+      now end = end.add(1, saturate)
+    while isDigitOrSeparator(bytes, end):
+      now end = end.add(1, saturate)
+  if not fraction and not exponent:
+    beyond = byteAt(bytes, end.add(1, saturate))
+    after_dot = (
+      end.add(1, saturate) < bytes.length()
+      and (beyond == 46 or isLetter(beyond) or beyond == 95)
+    )
+    if end < bytes.length() and byteAt(bytes, end) == 46 and not after_dot:
+      return Diagnostic(
+        line: line
+        col: col
+        message: "a float literal needs a digit on each side of `.`"
+        also: []
+      )
+    // M27: an `_` that a letter follows starts the unit, as in `3_mb` or
+    // `1_000_000_b`: the digits before it are the value, and the token's
+    // `data` the unit's name. A `unit-int` token,
+    // as lsc's is a `Tok::UnitInt`, so no place
+    // that takes an integer token takes it.
+    if (
+      end > start
+      and byteAt(bytes, end.sub(1, saturate)) == 95
+      and end < bytes.length()
+      and isLetter(byteAt(bytes, end))
+    ):
+      let stop = end
+      while stop < bytes.length() and isWord(byteAt(bytes, stop)):
+        now stop = stop.add(1, saturate)
+      value = (integerBefore(bytes, start, end.sub(1, saturate), line, col))!
+      // M28: `5_usd` is five dollars, the count 500 of cents.
+      if places := currencyPlaces(sliceText(bytes, end, stop)):
+        return moneyLiteral(bytes, value, start, -1, places, end, stop, line, col)
+      return Lexed(
+        kind: "unit-int"
+        next: stop
+        negated: value.negated
+        decimal: value.decimal
+        data: cut(bytes, end, stop)
+        parts: []
+      )
+    return integer(bytes, start, line, col)
+  // M28: `100_000.00_usd`, money in a currency's decimal places, is its
+  // count of minor units with the currency's unit.
+  if (
+    fraction
+    and not exponent
+    and end > start
+    and byteAt(bytes, end.sub(1, saturate)) == 95
+    and end < bytes.length()
+    and isLetter(byteAt(bytes, end))
+  ):
+    let stop = end
+    while stop < bytes.length() and isWord(byteAt(bytes, stop)):
+      now stop = stop.add(1, saturate)
+    unit = sliceText(bytes, end, stop)
+    if places := currencyPlaces(unit):
+      let dot = start
+      while dot < end and byteAt(bytes, dot) != 46:
+        now dot = dot.add(1, saturate)
+      let at = dot.add(1, saturate)
+      while at < end.sub(1, saturate):
+        if (
+          byteAt(bytes, at) == 95
+          and not (
+            isDigit(byteAt(bytes, at.sub(1, saturate)))
+            and isDigit(byteAt(bytes, at.add(1, saturate)))
+          )
+        ):
+          spelling = sliceText(bytes, start, stop)
+          return Diagnostic(
+            line: line
+            col: col
+            message: f'money literal `${spelling}` requires `_` separators between digits'
+            also: []
+          )
+        now at = at.add(1, saturate)
+      whole = (integerBefore(bytes, start, dot, line, col))!
+      return moneyLiteral(bytes, whole, start, dot, places, end, stop, line, col)
+    lower = docAsciiLower(unit)
+    if currencyPlaces(lower) is int:
+      return withHelp(
+        Diagnostic(line: line, col: col, message: f'unknown unit `${unit}`', also: [])
+        f'did you mean `${lower}`?'
+      )
+  // Unit names are recognized only to give the milestone's message.
+  if (
+    end > start
+    and byteAt(bytes, end.sub(1, saturate)) == 95
+    and end < bytes.length()
+    and isLetter(byteAt(bytes, end))
+  ):
+    let stop = end
+    while stop < bytes.length() and isWord(byteAt(bytes, stop)):
+      now stop = stop.add(1, saturate)
+    return withHelp(
+      Diagnostic(
+        line: line
+        col: col
+        message: f'float literal `${sliceText(bytes, start, stop)}` has a unit: units on floats are not supported yet'
+        also: []
+      )
+      f'a unit goes on an integer, as in `3_${sliceText(bytes, end, stop)}`; for a fraction, count a smaller unit'
+    )
+  while end < bytes.length() and isWord(byteAt(bytes, end)):
+    now end = end.add(1, saturate)
+  spelling = sliceText(bytes, start, end)
+  mut plain = Bytes.withCapacity(end.sub(start, saturate))
+  let at = start
+  while at < end:
+    c = byteAt(bytes, at)
+    if c == 95:
+      before = at > start and isDigit(byteAt(bytes, at.sub(1, saturate)))
+      after = at.add(1, saturate) < bytes.length() and isDigit(byteAt(bytes, at.add(1, saturate)))
+      if not (before and after):
+        return Diagnostic(
+          line: line
+          col: col
+          message: f'float literal `${spelling}` requires `_` separators between digits'
+          also: []
+        )
+    else:
+      now plain.push(c.to(uint8, wrap))
+    now at = at.add(1, saturate)
+  if not floatSpelling(plain):
+    return Diagnostic(
+      line: line
+      col: col
+      message: f'invalid float literal `${spelling}`'
+      also: []
+    )
+  Lexed(kind: "float", next: end, negated: 0, decimal: "", data: Bytes.withCapacity(0), parts: [])
+
+// M28: the token of a money literal from `start`: `whole`, the digits
+// after the `.` at `dot` (-1 for none) up to the `_` before the unit at
+// `unit_at`, in a currency of `places` decimal places. Its value is the
+// count of minor units, which must fit an `int`, and its `data` the
+// currency.
+fn moneyLiteral(
+  bytes: Bytes
+  whole: Lexed
+  start: int
+  dot: int
+  places: int
+  unit_at: int
+  stop: int
+  line: int
+  col: int
+) -> Lexed | Diagnostic:
+  code = sliceText(bytes, unit_at, stop)
+  spelling = sliceText(bytes, start, stop)
+  mut digits = Bytes.withCapacity(0)
+  if dot >= 0:
+    let at = dot.add(1, saturate)
+    while at < unit_at.sub(1, saturate):
+      c = byteAt(bytes, at)
+      if isDigit(c): now digits.push(c.to(uint8, wrap))
+      now at = at.add(1, saturate)
+  written = digits.length()
+  shown = textOf(digits)
+  if dot >= 0 and written != places:
+    before = sliceText(bytes, start, dot)
+    if places == 0:
+      let help = f'write `${before}_${code}`'
+      let k = 0
+      while k < written:
+        if byteAt(digits, k) != 48:
+          now help = f'a `${code}` amount is a whole number: write `${before}_${code}`, or round it first'
+        now k = k.add(1, saturate)
+      return withHelp(
+        Diagnostic(
+          line: line
+          col: col
+          message: f'`${code}` has no decimal places, and `${spelling}` has ${written}'
+          also: []
+        )
+        help
+      )
+    let help = ""
+    if written < places:
+      let padded = shown
+      while padded.length() < places:
+        now padded = padded + "0"
+      now help = f'write `${before}.${padded}_${code}`'
+    else:
+      kept = shown.slice(0, places) ?: shown
+      now help = f'money is a whole count of the minor unit: write ${places} decimal places, as in `${before}.${kept}_${code}`'
+    return withHelp(
+      Diagnostic(
+        line: line
+        col: col
+        message: f'`${code}` has ${places} decimal places, and `${spelling}` has ${written}'
+        also: []
+      )
+      help
+    )
+  too_large = withHelp(
+    Diagnostic(
+      line: line
+      col: col
+      message: f'money literal `${spelling}` does not fit in `Money<${code}>`'
+      also: []
+    )
+    f'`Money<${code}>` holds at most `${moneyLiteralText(9223372036854775807, code)}`'
+  )
+  if whole.decimal != "": return too_large
+  let part = 0
+  let k = 0
+  while k < written:
+    now part = part.mul(10, saturate).add(byteAt(digits, k) - 48, saturate)
+    now k = k.add(1, saturate)
+  units = 0.sub(whole.negated, checked) ?: return too_large
+  scaled = units.mul(currencyScale(places), checked) ?: return too_large
+  count = scaled.add(part, checked) ?: return too_large
+  Lexed(
+    kind: "unit-int"
+    next: stop
+    negated: 0.sub(count, saturate)
+    decimal: ""
+    data: cut(bytes, unit_at, stop)
+    parts: []
+  )
+
+// Appends the UTF-8 bytes of the code point `point`.
+fn pushUtf8(mut data: Bytes, point: int):
+  if point < 128:
+    now data.push(point.to(uint8, wrap))
+  elif point < 2048:
+    now data.push((192 + point.shiftRight(6)).to(uint8, wrap))
+    now data.push((128 + point.bitAnd(63)).to(uint8, wrap))
+  elif point < 65536:
+    now data.push((224 + point.shiftRight(12)).to(uint8, wrap))
+    now data.push((128 + point.shiftRight(6).bitAnd(63)).to(uint8, wrap))
+    now data.push((128 + point.bitAnd(63)).to(uint8, wrap))
+  else:
+    now data.push((240 + point.shiftRight(18).bitAnd(7)).to(uint8, wrap))
+    now data.push((128 + point.shiftRight(12).bitAnd(63)).to(uint8, wrap))
+    now data.push((128 + point.shiftRight(6).bitAnd(63)).to(uint8, wrap))
+    now data.push((128 + point.bitAnd(63)).to(uint8, wrap))
+
+// `\u{X}` after its `\u`, with `bytes[at]` the `{`: one to six hex digits
+// that name a Unicode scalar value. Its code point, and where it ends.
+fn unicodeEscape(bytes: Bytes, at: int, line: int, col: int) -> (int, int) | Diagnostic:
+  form = Diagnostic(
+    line: line
+    col: col
+    message: "`\\u` needs one to six hex digits in braces, such as `\\u{e9}`"
+    also: []
+  )
+  if at >= bytes.length() or byteAt(bytes, at) != 123: return form
+  start = at.add(1, saturate)
+  let end = start
+  while end < bytes.length() and hexValue(byteAt(bytes, end)) >= 0:
+    now end = end.add(1, saturate)
+  count = end.sub(start, saturate)
+  if end >= bytes.length() or byteAt(bytes, end) != 125 or count == 0 or count > 6: return form
+  digits = sliceText(bytes, start, end)
+  let value = 0
+  let k = start
+  while k < end:
+    now value = value.mul(16, saturate).add(hexValue(byteAt(bytes, k)), saturate)
+    now k = k.add(1, saturate)
+  if value >= 55296 and value <= 57343:
+    return Diagnostic(
+      line: line
+      col: col
+      message: f'`\\u{${digits}}` is a surrogate, not a Unicode scalar value'
+      also: []
+    )
+  if value > 1114111:
+    return Diagnostic(
+      line: line
+      col: col
+      message: f'`\\u{${digits}}` is above U+10FFFF, not a Unicode scalar value'
+      also: []
+    )
+  return (value, end.add(1, saturate))
+
+fn isLineBreak(c: int in 0..255) -> bool:
+  c == 10 or c == 13
+
+// True when a line break, `\n` or `\r\n`, starts at `bytes[at]`.
+fn lineBreakAt(bytes: Bytes, at: int) -> bool:
+  if at >= bytes.length(): return false
+  c = byteAt(bytes, at)
+  c == 10 or
+  (c == 13 and byteAt(bytes, at.add(1, saturate)) == 10 and at.add(1, saturate) < bytes.length())
+
+// The position of `bytes[at]` in a token that starts at `bytes[start]`, at
+// `line`:`col`. A multiline string's token spans lines.
+fn position(bytes: Bytes, start: int, line: int, col: int, at: int) -> (int, int):
+  let lines = 0
+  let last = -1
+  let k = start
+  while k < at:
+    if byteAt(bytes, k) == 10:
+      now lines = lines.add(1, saturate)
+      now last = k
+    now k = k.add(1, saturate)
+  if last < 0: return (line, col.add(charCount(bytes, start, at), saturate))
+  return (line.add(lines, saturate), charCount(bytes, last, at))
+
+// A string's text as the lexer reads it: decoded literal text, and the
+// pieces before it when it interpolates.
+struct Spelled:
+  literal: Bytes
+  parts: List<Part>
+
+fn literalPart(data: Bytes) -> Part:
+  Part(expression: false, data: data, line: 0, col: 0)
+
+// How a quoted literal reads: a raw string with `hashes` `#` signs, or an
+// escaped string that `mark` closes and that interpolates or not. With
+// `old`, the old spellings read with their old meaning (`lexWith`).
+struct Quote:
+  raw: bool
+  hashes: int
+  mark: int
+  interpolates: bool
+  // Where the string's text starts, on its opening line or, for a
+  // multi-line string, the line after it; -1 where no escaped string has
+  // set it (`escapedString`). The regex-escape help reads the whole text
+  // from here (`holdsInterpolation`).
+  body: int
+  old: bool
+  // A `{name}` in an `f'...'` is read as text, not refused: only
+  // `fxNameTokens` lexes so, to read a file's names where the strict
+  // lexer stops at its first `{name}`.
+  braces: bool = false
+
+// `"..."`: no interpolation, so `${` is an error, except with the old
+// spellings, where it interpolates.
+fn plainQuote(old: bool) -> Quote:
+  Quote(raw: false, hashes: 0, mark: 34, interpolates: false, old: old, body: -1)
+
+// `f'...'`: `${...}` interpolates, and `\'` escapes a quote.
+fn formatQuote(old: bool, braces: bool = false) -> Quote:
+  Quote(raw: false, hashes: 0, mark: 39, interpolates: true, old: old, body: -1, braces: braces)
+
+// Where the `}` of a `{name}` placeholder is, for a `{` just before
+// `bytes[at]`: a name as identifiers spell it (ASCII letters, digits and
+// `_`, not starting with a digit), or several joined by `.`, then `}` at
+// once; -1 for anything else, as `{}`,
+// `{ key }`, `{0}` or `{"a": 1}`.
+fn placeholderEnd(bytes: Bytes, at: int) -> int:
+  let k = at
+  let starts = true
+  while k < bytes.length():
+    c = byteAt(bytes, k)
+    if starts:
+      if not (isLetter(c) or c == 95): return -1
+      now starts = false
+    elif c == 125:
+      return k
+    elif c == 46:
+      now starts = true
+    elif not isWord(c):
+      return -1
+    now k = k.add(1, saturate)
+  -1
+
+// The byte index just past the escape that starts at `at`, a `\`, as
+// written: a `\u{...}` whole, so that its `{e9}` is never taken for a
+// `{name}`, and any other escape as
+// the backslash and one character.
+fn escapeEnd(bytes: Bytes, at: int) -> int:
+  after = at.add(1, saturate)
+  if byteAt(bytes, after) == 117 and byteAt(bytes, after.add(1, saturate)) == 123:
+    let k = after.add(2, saturate)
+    while k < bytes.length():
+      if byteAt(bytes, k) == 125: return k.add(1, saturate)
+      now k = k.add(1, saturate)
+  if after >= bytes.length(): return bytes.length()
+  after.add(charSize(byteAt(bytes, after)), saturate)
+
+// `{` then a name or a dotted path then `}` in an f-string, not right
+// after a `$`, is an error whatever the name, since only `${...}`
+// interpolates and the braces would print silently: its message, with
+// its help line, for `name`, the text between the braces.
+fn bracePlaceholder(name: str) -> str:
+  (
+    "`{"
+    + name
+    + "}` in an f-string prints the braces\n  help: write `\${"
+    + name
+    + "}` to put in its value, or `\\{"
+    + name
+    + "}` to keep the braces"
+  )
+
+// `bracePlaceholder`'s message for the `{name}` whose name is `bytes` from
+// `from` to `end`, with a line that `lsc fix` writes `${name}` where its
+// `f-string-placeholders` does (fix_syntax.lsc, `fxEscapeBraces`): where
+// the file writes the name's first word elsewhere (`fxPlaceholderNamed`),
+// so a failed build runs that fix (7 of 108 programs that built after `lsc
+// fix` but not after the build's own fix stopped here, the fix never run).
+// A project whose lightscript.migrated predates `f-string-braces` keeps
+// the brace (fix.lsc, `fxPlaceholdersAllowed`), a file the lexer can't
+// read: there a failed build's or check's error goes out with the line
+// dropped (`braceFixDropped`; tool_output.lsc, `noted`; run.lsc), as does
+// `lsc fix`'s own report of the held brace (fix.lsc, `fxHeld`), so it
+// names no `lsc fix` and its fix does not run.
+fn bracePlaceholderHelped(bytes: Bytes, from: int, end: int) -> str:
+  name = sliceText(bytes, from, end)
+  message = bracePlaceholder(name)
+  if from < 1 or not fxPlaceholderNamed(bytes, from.sub(1, saturate)): return message
+  message + "\n  help: `lsc fix <file>` writes `\${" + name + braceFixTail()
+
+// The end of `bracePlaceholderHelped`'s line, after the name.
+fn braceFixTail() -> str:
+  "}`, a name the file writes elsewhere"
+
+// `message` without `bracePlaceholderHelped`'s line, for a project whose
+// record keeps the brace.
+fn braceFixDropped(message: str) -> str:
+  if not message.contains(braceFixTail()): return message
+  mut kept: List<str> = []
+  for line in message.split("\n"):
+    if line.startsWith("  help: `lsc fix <file>` writes `\${") and line.endsWith(braceFixTail()):
+      continue
+    now kept.push(line)
+  joinTexts(kept, "\n")
+
+// Whether `message` is `bracePlaceholder`'s: `lsc migrate`'s
+// `f-string-braces` rewrites each such `{` as `\{` (fix_syntax.lsc).
+fn isBracePlaceholder(message: str) -> bool:
+  first = message.split("\n  help: ").get(0) ?: message
+  first.startsWith("`{") and first.endsWith("}` in an f-string prints the braces")
+
+// Where a string's text stops on one source line: `closed` at its closing
+// quote, which starts at `quote`, with `next` past it; `break` at a line
+// break, with `next` at it; or `end` at the end of the source.
+struct Scan:
+  stop: str
+  next: int
+  quote: int
+  text: Spelled
+
+// The text of a quoted literal from `bytes[from]` to its closing quote or
+// the end of its line. `start`, `line` and `col` are its token's, for the
+// positions of errors.
+fn scanLine(
+  bytes: Bytes
+  from: int
+  start: int
+  line: int
+  col: int
+  quote: Quote
+) -> Scan | Diagnostic:
+  if quote.raw: return rawLine(bytes, from, quote.hashes)
+  stringLine(bytes, from, start, line, col, quote)
+
+fn rawLine(bytes: Bytes, from: int, hashes: int) -> Scan:
+  let i = from
+  while i < bytes.length():
+    c = byteAt(bytes, i)
+    if isLineBreak(c):
+      return Scan(
+        stop: "break"
+        next: i
+        quote: -1
+        text: Spelled(literal: cut(bytes, from, i), parts: [])
+      )
+    if c == 39:
+      let closes = true
+      let k = 1
+      while k <= hashes:
+        at = i.add(k, saturate)
+        if at >= bytes.length() or byteAt(bytes, at) != 35: now closes = false
+        now k = k.add(1, saturate)
+      if closes:
+        return Scan(
+          stop: "closed"
+          next: i.add(hashes, saturate).add(1, saturate)
+          quote: i
+          text: Spelled(literal: cut(bytes, from, i), parts: [])
+        )
+    now i = i.add(1, saturate)
+  Scan(stop: "end", next: i, quote: -1, text: Spelled(literal: cut(bytes, from, i), parts: []))
+
+fn stringLine(
+  bytes: Bytes
+  from: int
+  start: int
+  line: int
+  col: int
+  quote: Quote
+) -> Scan | Diagnostic:
+  let mut literal = Bytes.withCapacity(16)
+  mut parts: List<Part> = []
+  // The position of `bytes[seen]`, moved on as the scan goes, since
+  // `position` composes: walking from the token's start again at each
+  // escape and `${` made a long string quadratic.
+  let seen = start
+  let seen_line = line
+  let seen_col = col
+  let i = from
+  while i < bytes.length():
+    c = byteAt(bytes, i)
+    now i = i.add(1, saturate)
+    if c == quote.mark:
+      return Scan(
+        stop: "closed"
+        next: i
+        quote: i - 1
+        text: Spelled(literal: literal, parts: parts)
+      )
+    if isLineBreak(c):
+      return Scan(
+        stop: "break"
+        next: i - 1
+        quote: -1
+        text: Spelled(literal: literal, parts: parts)
+      )
+    if c == 92:
+      // An escape error points at its backslash, not the string's start.
+      (at_line, at_col) = position(bytes, seen, seen_line, seen_col, i - 1)
+      now seen = i - 1
+      now seen_line = at_line
+      now seen_col = at_col
+      if i >= bytes.length(): break
+      escape = byteAt(bytes, i)
+      escape_text = charText(bytes, i)
+      now i = i.add(charSize(escape), saturate)
+      if escape == 117:
+        (point, after) = unicodeEscape(bytes, i, at_line, at_col)!
+        now i = after
+        pushUtf8(mut literal, point)
+        continue
+      // A brace (123, 125) escapes too, so a backslash before `{key}`
+      // keeps the braces in an f-string.
+      decoded = if:
+        | escape == 110: 10
+        | escape == 116: 9
+        | escape == 114: 13
+        | escape == 34 or escape == 92 or escape == 36 or escape == 123 or escape == 125: escape
+        | escape == 39 and quote.mark == 39: 39
+        | else: -1
+      if decoded < 0:
+        if isLineBreak(escape):
+          return Diagnostic(
+            line: at_line
+            col: at_col
+            message: "a `\\` before a line break escapes nothing: write `\\\\` for a backslash, or `\\n` for a line break"
+            also: []
+          )
+        // `\d`, `\.` and the like are a regex's, which a model writes in a
+        // plain string (a replay of real programs: 91 stop here, `\.` 42, `\d`
+        // 24, `\b` 10): the help names `raw'...'`, which keeps backslashes
+        // (docs/lightscript.md).
+        let unknown = f'unknown string escape `\\${escape_text}`'
+        // An f-string's `${...}` would be lost in a raw string, so there the
+        // help names only the doubled backslash. In the old spelling that
+        // `lsc fmt` and `lsc fix` read (`old`), a plain `"..."` that holds
+        // `${...}` interpolates too, so it would be lost the same way. One
+        // without `${` in its text, on any of its lines, gets the plain
+        // line.
+        if (
+          regexEscape(escape)
+          and quote.old
+          and not quote.interpolates
+          and holdsInterpolation(bytes, if quote.body >= 0: quote.body else: from, quote.mark)
+        ):
+          now unknown = (
+            unknown
+            + f'\n  help: `\\${escape_text}` is a regex escape: in a `"..."` that interpolates `\${...}`, write the backslash twice, `\\\\${escape_text}`'
+          )
+        elif regexEscape(escape) and quote.interpolates:
+          now unknown = (
+            unknown
+            + f'\n  help: `\\${escape_text}` is a regex escape: in an f-string, write the backslash twice, `\\\\${escape_text}`'
+          )
+        elif regexEscape(escape):
+          now unknown = (
+            unknown
+            + f'\n  help: `\\${escape_text}` is a regex escape: a pattern keeps its backslashes in a raw string, as in `raw\'\\${escape_text}\'`, or write the backslash twice, `\\\\${escape_text}`'
+          )
+        return Diagnostic(line: at_line, col: at_col, message: unknown, also: [])
+      now literal.push(decoded.to(uint8, wrap))
+      continue
+    if c == 36 and i < bytes.length() and byteAt(bytes, i) == 123:
+      if not quote.interpolates and not quote.old:
+        (pl, pc) = position(bytes, seen, seen_line, seen_col, i - 1)
+        // The same place counted within `bytes` from 1:1, which is how
+        // the help lexes `bytes` again (it may start past line 1).
+        (hl, hc) = position(bytes, 0, 1, 1, i - 1)
+        return Diagnostic(
+          line: pl
+          col: pc
+          // Leads with `lsc fmt --write <file>`, which rewrites every such
+          // string in the file at once. Plain `lsc fmt` only prints the
+          // rewritten file, and the lexer stops at the first `${`, so a fix
+          // by hand takes one run a string.
+          message: (
+            "a plain `\"...\"` does not interpolate: `lsc fmt --write <file>` rewrites every old interpolating `\"...\"` in the file as `f'...'`; or write `f'...'` to interpolate `\${...}`, or `\\\${` to keep the text"
+            + fxPlainInterpolationHelp(bytes, hl, hc)
+          )
+          also: []
+        )
+      now i = i.add(1, saturate)
+      expression_start = i
+      (expression_line, expression_col) = position(bytes, seen, seen_line, seen_col, i)
+      now seen = i
+      now seen_line = expression_line
+      now seen_col = expression_col
+      let depth = 0
+      while true:
+        // A `}` inside `char'}'`, `raw'}'` or `f'}'` does not end the
+        // expression, and a nested string stays on the expression's line.
+        (prefix, length) = literalPrefix(bytes, i)
+        if prefix != "":
+          (nested_line, nested_col) = position(bytes, seen, seen_line, seen_col, i)
+          now seen = i
+          now seen_line = nested_line
+          now seen_col = nested_col
+          nested = quotedLiteral(
+            bytes
+            i.add(length, saturate)
+            i
+            nested_line
+            nested_col
+            prefix
+            false
+            quote.old
+            quote.braces
+          )!
+          now i = nested.next
+          continue
+        if i >= bytes.length():
+          return Diagnostic(
+            line: expression_line
+            col: expression_col
+            message: "unterminated string interpolation"
+            also: []
+          )
+        d = byteAt(bytes, i)
+        if d == 125 and depth == 0: break
+        if d == 125:
+          now depth = depth.sub(1, saturate)
+        elif d == 123:
+          now depth = depth.add(1, saturate)
+        elif d == 34:
+          (nested_line, nested_col) = position(bytes, seen, seen_line, seen_col, i)
+          now seen = i
+          now seen_line = nested_line
+          now seen_col = nested_col
+          nested = escapedString(
+            bytes
+            i
+            i
+            nested_line
+            nested_col
+            plainQuote(quote.old)
+            false
+          )!
+          now i = nested.next
+          continue
+        elif isLineBreak(d):
+          return Diagnostic(
+            line: expression_line
+            col: expression_col
+            message: "unterminated string interpolation: a `\${...}` must close on the line it opens on"
+            also: []
+          )
+        now i = i.add(1, saturate)
+      now parts.push(literalPart(literal))
+      now literal = Bytes.withCapacity(16)
+      now parts.push(
+        Part(
+          expression: true
+          data: cut(bytes, expression_start, i)
+          line: expression_line
+          col: expression_col
+        )
+      )
+      now i = i.add(1, saturate)
+      continue
+    // `{key}` in an f-string prints its braces: an error. A `{`
+    // right after a `$`, which only `\$` can write here, is the text
+    // `${...}` kept on purpose.
+    if c == 123 and quote.interpolates and not quote.braces:
+      size = literal.length()
+      after_dollar = size > 0 and byteAt(literal, size.sub(1, saturate)) == 36
+      end = if after_dollar: -1 else: placeholderEnd(bytes, i)
+      if end >= 0:
+        (bl, bc) = position(bytes, seen, seen_line, seen_col, i - 1)
+        return Diagnostic(
+          line: bl
+          col: bc
+          message: bracePlaceholderHelped(bytes, i, end)
+          also: []
+        )
+    now literal.push(c.to(uint8, wrap))
+  Scan(stop: "end", next: i, quote: -1, text: Spelled(literal: literal, parts: parts))
+
+// The token a string's text makes: a `string`, or an `interpolated` one
+// when it holds an expression.
+fn textToken(text: Spelled, next: int) -> Lexed:
+  if text.parts.length() == 0:
+    return Lexed(kind: "string", next: next, negated: 0, decimal: "", data: text.literal, parts: [])
+  mut parts = text.parts
+  now parts.push(literalPart(text.literal))
+  Lexed(
+    kind: "interpolated"
+    next: next
+    negated: 0
+    decimal: ""
+    data: Bytes.withCapacity(0)
+    parts: parts
+  )
+
+// What the errors of a multiline string say about its closing quote.
+struct Closing:
+  // `"`, `'`, or a raw string's `'` and `#` signs.
+  quote: str
+  // How to hold that quote in the text.
+  hold: str
+  // `\t` and `\r` escapes are read.
+  escapes: bool
+
+// One line of a multiline string: where it starts, its spaces and tabs
+// before the text, whether it holds only those, and its text.
+struct TextLine:
+  start: int
+  indent: int
+  blank: bool
+  text: Spelled
+
+// The first tab in `bytes[from..to]`, or -1.
+fn tabIn(bytes: Bytes, from: int, to: int) -> int:
+  let k = from
+  while k < to:
+    if byteAt(bytes, k) == 9: return k
+    now k = k.add(1, saturate)
+  -1
+
+fn tabMessage(closing: Closing) -> str:
+  if closing.escapes:
+    "a tab in a multiline string's indentation: indent its lines with spaces, and write `\\t` for a tab in its text"
+  else:
+    "a tab in a multiline string's indentation: indent its lines with spaces; a raw string keeps a tab only after its indentation"
+
+// `text` without its first `n` bytes, spaces of the literal text before
+// any expression.
+fn stripText(text: Spelled, n: int) -> Spelled:
+  first = text.parts.get(0)
+  if first is Part:
+    mut parts: List<Part> = [
+      literalPart(cut(first.data, n.min(first.data.length()), first.data.length()))
+    ]
+    let k = 1
+    while k < text.parts.length():
+      now parts.push(text.parts.get(k) ?: literalPart(Bytes.withCapacity(0)))
+      now k = k.add(1, saturate)
+    return Spelled(literal: text.literal, parts: parts)
+  Spelled(
+    literal: cut(text.literal, n.min(text.literal.length()), text.literal.length())
+    parts: []
+  )
+
+// A multiline string, with `bytes[from]` the line break after its opening
+// quote and `bytes[start]` the start of its token, at
+// `line`:`col`: the lines up to the one with only indentation
+// and the closing quote, joined with `\n`, each without the
+// smallest indentation of the lines with more than spaces.
+fn multiline(
+  bytes: Bytes
+  from: int
+  start: int
+  line: int
+  col: int
+  closing: Closing
+  quote: Quote
+) -> Lexed | Diagnostic:
+  mut lines: List<TextLine> = []
+  let i = from
+  let next = from
+  // Each line's scan starts from where the last one's did, so the
+  // positions in it are not walked from the string's start.
+  let seen = start
+  let seen_line = line
+  let seen_col = col
+  while true:
+    if byteAt(bytes, i) == 13:
+      if byteAt(bytes, i.add(1, saturate)) != 10 or i.add(1, saturate) >= bytes.length():
+        (bl, bc) = position(bytes, start, line, col, i)
+        carriage = if closing.escapes:
+          "a carriage return in a multiline string must end its line, as `\\r\\n`; write `\\r` for one in its text"
+        else:
+          "a carriage return in a multiline string must end its line, as `\\r\\n`"
+        return Diagnostic(line: bl, col: bc, message: carriage, also: [])
+      now i = i.add(1, saturate)
+    now i = i.add(1, saturate)
+    begin = i
+    let indent = 0
+    while (
+      begin.add(indent, saturate) < bytes.length()
+      and (
+        byteAt(bytes, begin.add(indent, saturate)) == 32
+        or byteAt(bytes, begin.add(indent, saturate)) == 9
+      )
+    ):
+      now indent = indent.add(1, saturate)
+    (here_line, here_col) = position(bytes, seen, seen_line, seen_col, i)
+    now seen = i
+    now seen_line = here_line
+    now seen_col = here_col
+    scan = scanLine(bytes, i, i, here_line, here_col, quote)!
+    now i = scan.next
+    if scan.stop == "closed":
+      if scan.quote == begin.add(indent, saturate):
+        tab = tabIn(bytes, begin, scan.quote)
+        if tab >= 0:
+          (tl, tc) = position(bytes, start, line, col, tab)
+          return Diagnostic(line: tl, col: tc, message: tabMessage(closing), also: [])
+        now next = scan.next
+        break
+      (ql, qc) = position(bytes, start, line, col, scan.quote)
+      return Diagnostic(
+        line: ql
+        col: qc
+        message: f'the closing `${closing.quote}` of a multiline string must be alone on its line, after only indentation; ${closing.hold}'
+        also: []
+      )
+    if scan.stop == "end":
+      return Diagnostic(
+        line: line
+        col: col
+        message: f'unterminated multiline string: it ends at a line that holds only indentation and its closing `${closing.quote}`'
+        also: []
+      )
+    now lines.push(
+      TextLine(
+        start: begin
+        indent: indent
+        blank: i.sub(begin, saturate) == indent
+        text: scan.text
+      )
+    )
+  let strip = -1
+  for one in lines:
+    if not one.blank and (strip < 0 or one.indent < strip): now strip = one.indent
+  if strip < 0: now strip = 0
+  let mut literal = Bytes.withCapacity(64)
+  mut parts: List<Part> = []
+  let n = 0
+  for one in lines:
+    if n > 0: now literal.push(10)
+    now n = n.add(1, saturate)
+    width = if one.blank: one.indent else: strip
+    tab = tabIn(bytes, one.start, one.start.add(width, saturate))
+    if tab >= 0:
+      (tl, tc) = position(bytes, start, line, col, tab)
+      return Diagnostic(line: tl, col: tc, message: tabMessage(closing), also: [])
+    if one.blank: continue
+    stripped = stripText(one.text, strip)
+    for part in stripped.parts:
+      if part.expression:
+        now parts.push(literalPart(literal))
+        now literal = Bytes.withCapacity(16)
+        now parts.push(part)
+      else:
+        now literal.append(part.data)
+    now literal.append(stripped.literal)
+  textToken(Spelled(literal: literal, parts: parts), next)
+
+// A complete, unambiguous opening-line edit, shared by the diagnostic and
+// the repair. Validate with the multiline scanner, not lex: diagnostics
+// must not recursively invoke the lexer or promise an edit it refuses.
+struct MultilineOpening:
+  literal: str
+  end: int
+  closing: str
+
+fn multilineOpening(bytes: Bytes, start: int, body: int) -> MultilineOpening | null:
+  if body >= bytes.length() or lineBreakAt(bytes, body): return null
+  let line_start = start
+  while line_start > 0 and byteAt(bytes, line_start.sub(1, saturate)) != 10:
+    now line_start = line_start.sub(1, saturate)
+  let indent_end = line_start
+  while indent_end < start and byteAt(bytes, indent_end) == 32:
+    now indent_end = indent_end.add(1, saturate)
+  if indent_end < start and byteAt(bytes, indent_end) == 9: return null
+  indent = bytesText(cut(bytes, line_start, indent_end))
+  opening = bytesText(cut(bytes, start, body))
+  raw = opening.startsWith("raw") or opening.startsWith("r")
+  prefix = if opening.startsWith("raw"): 4 else: 2
+  hashes = if raw: opening.length().sub(prefix, saturate) else: 0
+  closing = if raw: "'" + hashSigns(hashes) else: bytesText(cut(bytes, body.sub(1, saturate), body))
+  content_indent = indent + "  "
+  let end = body
+  while end < bytes.length() and byteAt(bytes, end) != 10:
+    if byteAt(bytes, end) == 13: return null
+    now end = end.add(1, saturate)
+  if end >= bytes.length(): return null
+  let from = end.add(1, saturate)
+  let anchored = byteAt(bytes, body) != 32 and byteAt(bytes, body) != 9
+  let close_end = -1
+  while from < bytes.length():
+    now end = from
+    while end < bytes.length() and byteAt(bytes, end) != 10:
+      now end = end.add(1, saturate)
+    text = bytesText(cut(bytes, from, end))
+    if text == indent + closing:
+      now close_end = end
+      break
+    if text.contains("\r") or text.contains("\t"): return null
+    if text.trim() != "" and not text.startsWith(content_indent): return null
+    if text.startsWith(content_indent):
+      rest = bytesText(cut(text.bytes(), content_indent.length(), text.length()))
+      if rest != "" and not rest.startsWith(" "): now anchored = true
+    now from = end.add(1, saturate)
+  if close_end < 0 or not anchored: return null
+  literal = opening + "\n" + content_indent + bytesText(cut(bytes, body, close_end))
+  quote = Quote(
+    raw: raw
+    hashes: hashes
+    mark: byteAt(bytes, body.sub(1, saturate))
+    interpolates: opening == "f'"
+    old: opening.startsWith("r") and not opening.startsWith("raw")
+    body: opening.length().add(1, saturate)
+  )
+  closer = Closing(quote: closing, hold: "", escapes: not raw)
+  checked = multiline(literal.bytes(), opening.length(), 0, 1, 1, closer, quote)
+  if checked is Diagnostic: return null
+  if checked.next != literal.length(): return null
+  MultilineOpening(literal: literal, end: close_end, closing: closing)
+
+// The error for a one-line string that a line break or the end of the
+// source ends before its closing quote. Spaces alone after the quote
+// name the multiline form. Text after the quote shows the form, and says
+// `lsc fix` moves that text, only where the shared scanner validates the
+// complete, mechanical opening-line edit (`multilineOpening`).
+fn unterminated(
+  bytes: Bytes
+  start: int
+  line: int
+  col: int
+  body: int
+  many: bool
+  message: str
+) -> Diagnostic:
+  let spaces = 0
+  while (
+    body.add(spaces, saturate) < bytes.length()
+    and (
+      byteAt(bytes, body.add(spaces, saturate)) == 32
+      or byteAt(bytes, body.add(spaces, saturate)) == 9
+    )
+  ):
+    now spaces = spaces.add(1, saturate)
+  if many and spaces > 0 and lineBreakAt(bytes, body.add(spaces, saturate)):
+    (bl, bc) = position(bytes, start, line, col, body)
+    return Diagnostic(
+      line: bl
+      col: bc
+      message: "a multiline string's opening quote must end its line: remove the spaces after it"
+      also: []
+    )
+  candidate = if many: multilineOpening(bytes, start, body) else: null
+  if repair := candidate:
+    opening = bytesText(cut(bytes, start, body))
+    return Diagnostic(
+      line: line
+      col: col
+      message: (
+        message
+        + "\n  help: a multiline string puts its opening quote at the end of its line, then its text on the following lines:\n    "
+        + opening
+        + "\n      text\n    "
+        + repair.closing
+        + "\n  help: run `lsc fix` to move the first text line below its opening quote"
+      )
+      also: []
+    )
+  Diagnostic(line: line, col: col, message: message, also: [])
+
+// A string with `bytes[at]` its opening quote and `bytes[start]` the start
+// of its token (`"`, or the `f` of `f'`). It stays on one line, unless its
+// opening quote ends its line and `many` allows that.
+fn escapedString(
+  bytes: Bytes
+  at: int
+  start: int
+  line: int
+  col: int
+  quote: Quote
+  many: bool
+) -> Lexed | Diagnostic:
+  body = at.add(1, saturate)
+  texted = Quote(...quote, body: body)
+  if many and lineBreakAt(bytes, body):
+    mark = if quote.mark == 34: "\"" else: "'"
+    closing = Closing(
+      quote: mark
+      hold: f'write `\\${mark}` for a `${mark}` in its text'
+      escapes: true
+    )
+    return multiline(bytes, body, start, line, col, closing, texted)
+  scan = stringLine(bytes, body, start, line, col, texted)!
+  if scan.stop == "closed": return textToken(scan.text, scan.next)
+  unterminated(bytes, start, line, col, body, many, "unterminated string literal")
+
+// The number of `#` signs of a raw string that opens at `bytes[at]`, just
+// after its `raw`, or -1 when none opens there.
+fn rawHashes(bytes: Bytes, at: int) -> int:
+  let hashes = 0
+  while at.add(hashes, saturate) < bytes.length() and byteAt(bytes, at.add(hashes, saturate)) == 35:
+    now hashes = hashes.add(1, saturate)
+  end = at.add(hashes, saturate)
+  if end < bytes.length() and byteAt(bytes, end) == 39: hashes else: -1
+
+fn hashSigns(n: int) -> str:
+  let out = ""
+  let k = 0
+  while k < n:
+    now out = out + "#"
+    now k = k.add(1, saturate)
+  out
+
+// `raw'...'` with `bytes[at]` just after its `raw`: no escapes and no
+// interpolation. One opened with n `#` signs ends at the first `'` that n
+// `#` signs follow.
+fn rawString(
+  bytes: Bytes
+  at: int
+  start: int
+  line: int
+  col: int
+  many: bool
+) -> Lexed | Diagnostic:
+  hashes = rawHashes(bytes, at).max(0)
+  body = at.add(hashes, saturate).add(1, saturate)
+  closer = "'" + hashSigns(hashes)
+  quote = Quote(raw: true, hashes: hashes, mark: 39, interpolates: false, old: false, body: -1)
+  if many and lineBreakAt(bytes, body):
+    closing = Closing(
+      quote: closer
+      hold: f'open it with `raw${hashSigns(hashes.add(1, saturate))}\'` to hold a `${closer}` in its text'
+      escapes: false
+    )
+    return multiline(bytes, body, start, line, col, closing, quote)
+  scan = rawLine(bytes, body, hashes)
+  if scan.stop == "closed": return textToken(scan.text, scan.next)
+  unterminated(
+    bytes
+    start
+    line
+    col
+    body
+    many
+    f'unterminated raw string: it ends at `${closer}`, on the same line'
+  )
+
+// `U+0041`: a code point as an error names it.
+fn codePointName(point: int) -> str:
+  mut digits = Bytes.withCapacity(8)
+  let value = point
+  while value > 0 or digits.length() < 4:
+    now digits.push(byteAt("0123456789ABCDEF".bytes(), value.bitAnd(15)).to(uint8, wrap))
+    now value = value.shiftRight(4)
+  mut out = Bytes.withCapacity(10)
+  now out.append("U+".bytes())
+  let k = digits.length()
+  while k > 0:
+    now k = k - 1
+    now out.push(byteAt(digits, k).to(uint8, wrap))
+  text = out.text()
+  if text is str: text else: "U+?"
+
+// The help under an unknown escape in a `char'x'` literal, as C's
+// `char'\b'`: the escapes `charLiteral` reads, and `\u{...}` for the rest.
+fn charEscapesHelp() -> str:
+  "\n  help: a character literal's escapes are `\\n`, `\\t`, `\\r`, `\\0`, `\\'`, `\\\"`, `\\\\`, `\\$` and `\\u{41}`: write any other code point as `\\u{...}`, as `char'\\u{8}'` for a backspace"
+
+// `char'x'` with `bytes[at]` its opening quote: the code point of exactly
+// one Unicode scalar value.
+fn charLiteral(
+  bytes: Bytes
+  at: int
+  start: int
+  line: int
+  col: int
+  prefix: str
+) -> Lexed | Diagnostic:
+  unterminated_char = Diagnostic(
+    line: line
+    col: col
+    message: f'unterminated character literal: `${prefix}\'x\'` needs a closing `\'` on the same line'
+    also: []
+  )
+  let i = at.add(1, saturate)
+  mut points: List<int> = []
+  // The characters from `start` to `counted_at`, counted on from the last
+  // escape's, so a literal with many escapes is lexed in linear time.
+  let counted_at = start
+  let counted = 0
+  while true:
+    if i >= bytes.length(): return unterminated_char
+    c = byteAt(bytes, i)
+    point = codePoint(bytes, i)
+    now i = i.add(charSize(c), saturate)
+    if c == 39: break
+    if isLineBreak(c): return unterminated_char
+    if c == 92:
+      backslash = i.sub(1, saturate)
+      now counted = counted.add(charCount(bytes, counted_at, backslash), saturate)
+      now counted_at = backslash
+      escape_col = col.add(counted, saturate)
+      if i >= bytes.length(): return unterminated_char
+      escape = byteAt(bytes, i)
+      escape_text = charText(bytes, i)
+      now i = i.add(charSize(escape), saturate)
+      if escape == 117:
+        (value, after) = unicodeEscape(bytes, i, line, escape_col)!
+        now i = after
+        now points.push(value)
+        continue
+      decoded = if:
+        | escape == 110: 10
+        | escape == 116: 9
+        | escape == 114: 13
+        | escape == 48: 0
+        | escape == 39 or escape == 34 or escape == 92 or escape == 36: escape
+        | else: -1
+      if decoded < 0:
+        return Diagnostic(
+          line: line
+          col: escape_col
+          message: f'unknown character escape `\\${escape_text}`' + charEscapesHelp()
+          also: []
+        )
+      now points.push(decoded)
+      continue
+    now points.push(point)
+  if points.length() == 1: return lexedInt(i, 0.sub(points.get(0) ?: 0, wrap), "")
+  if points.length() == 0:
+    return Diagnostic(
+      line: line
+      col: col
+      message: f'`${prefix}\'\'` holds no code point; a character literal holds exactly one'
+      also: []
+    )
+  let names = ""
+  for point in points:
+    now names = if names == "": codePointName(point) else: names + " " + codePointName(point)
+  Diagnostic(
+    line: line
+    col: col
+    message: f'`${sliceText(bytes, start, i)}` holds ${points.length()} code points (${names}); a character literal holds exactly one'
+    also: []
+  )
+
+// The literal that starts at `bytes[at]`, if one does: its prefix (`char`,
+// `raw`, `f`, or the old `c` and `r`) and the prefix's length; else ("", 0).
+// A prefix is a whole word directly followed by its quote (a raw string's
+// by `#` signs first), so `f(x)`, `raw.length()` and `char2'` are not
+// literals.
+fn literalPrefix(bytes: Bytes, at: int) -> (str, int):
+  if at >= bytes.length(): return ("", 0)
+  if at > 0 and isWord(byteAt(bytes, at.sub(1, saturate))): return ("", 0)
+  let end = at
+  while end < bytes.length() and isWord(byteAt(bytes, end)):
+    now end = end.add(1, saturate)
+  // The prefixes are 1 to 4 bytes: a longer word is none, with no slice
+  // (the lexer asks this of every word).
+  if end == at or end.sub(at, saturate) > 4:
+    return ("", 0)
+  word = sliceText(bytes, at, end)
+  if word != "char" and word != "raw" and word != "f" and word != "c" and word != "r":
+    return ("", 0)
+  opens = if word == "raw" or word == "r":
+    rawHashes(bytes, end) >= 0
+  else:
+    end < bytes.length() and byteAt(bytes, end) == 39
+  if opens: (word, end.sub(at, saturate)) else: ("", 0)
+
+// The literal at `bytes[start]`, with `bytes[at]` just after its prefix.
+// An old spelling is an error that names the new one, except with `old`,
+// where it reads with its old meaning.
+fn quotedLiteral(
+  bytes: Bytes
+  at: int
+  start: int
+  line: int
+  col: int
+  prefix: str
+  many: bool
+  old: bool
+  braces: bool = false
+) -> Lexed | Diagnostic:
+  if prefix == "char": return charLiteral(bytes, at, start, line, col, "char")
+  if prefix == "raw": return rawString(bytes, at, start, line, col, many)
+  if prefix == "f":
+    return escapedString(bytes, at, start, line, col, formatQuote(old, braces), many)
+  if old and prefix == "c": return charLiteral(bytes, at, start, line, col, "c")
+  if old and prefix == "r": return rawString(bytes, at, start, line, col, many)
+  if prefix == "c":
+    return Diagnostic(
+      line: line
+      col: col
+      message: "`c'x'` is the old spelling of `char'x'`: run `lsc fmt --write <file>` to rewrite it"
+      also: []
+    )
+  h = hashSigns(rawHashes(bytes, at).max(0))
+  (hl, hc) = position(bytes, 0, 1, 1, start)
+  Diagnostic(
+    line: line
+    col: col
+    message: (
+      f'`r${h}\'...\'${h}` is the old spelling of `raw${h}\'...\'${h}`: run `lsc fmt --write <file>` to rewrite it'
+      + fxOldPrefixHelp(bytes, hl, hc)
+    )
+    also: []
+  )
+
+// Whether the `//` comment at `from..to` of `bytes` goes on, after any
+// spaces and tabs, with `allow:`, as `// allow: naming` or `//allow:`.
+fn namesAllow(bytes: Bytes, from: int, to: int) -> bool:
+  let i = from.add(if byteAt(bytes, from) == 35: 1 else: 2, saturate)
+  while i < to and (byteAt(bytes, i) == 32 or byteAt(bytes, i) == 9):
+    now i = i.add(1, saturate)
+  sliceText(bytes, i, to).startsWith("allow:")
+
+// The index of the newline that ends the line holding `bytes[at]`, or the
+// end of `bytes`.
+fn lineEnd(bytes: Bytes, at: int) -> int:
+  let i = at
+  while i < bytes.length() and byteAt(bytes, i) != 10:
+    now i = i.add(1, saturate)
+  i
+
+// Whether `bytes[at]` starts a `###` block comment's line: `###` and then
+// only white space to the end of the line.
+//
+// The white space is any that `trimEnd` drops from a comment's text, so a
+// line that `lsc fmt` would write as `###` is a block's line from the
+// start: none becomes one by formatting.
+fn blockMark(bytes: Bytes, at: int) -> bool:
+  if byteAt(bytes, at) != 35 or byteAt(bytes, at.add(1, saturate)) != 35: return false
+  if byteAt(bytes, at.add(2, saturate)) != 35 or at.add(2, saturate) >= bytes.length(): return false
+  trimEnd(bytes, at, lineEnd(bytes, at)) == "###"
+
+// Where the `###` line that closes a block comment starts, searching the
+// lines after the newline at `from`, or -1 when no line closes it.
+fn blockClose(bytes: Bytes, from: int) -> int:
+  let i = from
+  while i < bytes.length():
+    now i = i.add(1, saturate)
+    while i < bytes.length() and (byteAt(bytes, i) == 32 or byteAt(bytes, i) == 9):
+      now i = i.add(1, saturate)
+    if blockMark(bytes, i): return i
+    now i = lineEnd(bytes, i)
+  -1
+
+// `tokens` with each docstring written just below what it documents moved
+// to the line above it, as the parser and `lsc fmt` read it: one indented
+// under a function's header line, as the first line of its body, documents
+// the function; one indented under a line that opens no block, as a
+// field's, documents that line. A docstring as the first line of a
+// struct's or an interface's body documents the member below it, so it
+// stays. One that is neither stays where it is, and the parser refuses it
+// there unless it is right above an item or a field.
+fn liftDocstrings(tokens: List<Token>) -> List<Token>:
+  let any = false
+  for t in tokens:
+    for c in t.leading:
+      if isDocstring(c.text): now any = true
+  if not any: return tokens
+  mut out = tokens
+  let k = 1
+  while k < tokens.length():
+    t = tokens.get(k) ?: break
+    mut stay: List<Comment> = []
+    mut lifted: List<Comment> = []
+    // The first token of the line before the docstring's; after a `:`
+    // that ends a header, the first token of the header's first line,
+    // past the brackets of a signature that spans lines.
+    before = tokens.get(k.sub(1, saturate)) ?: t
+    let h = k.sub(1, saturate)
+    let depth = 0
+    while h > 0:
+      at = out.get(h) ?: t
+      if at.kind == ")" or at.kind == "]": now depth = depth.add(1, saturate)
+      if at.kind == "(" or at.kind == "[": now depth = depth.sub(1, saturate)
+      if at.first and (depth <= 0 or before.kind != ":"): break
+      now h = h.sub(1, saturate)
+    head = out.get(h) ?: t
+    for c in t.leading:
+      let lift = false
+      // A plain comment before it doesn't stop it, so `lsc fmt`, whose
+      // tokens keep every comment, lifts what a check lifts.
+      if isDocstring(c.text) and c.col > head.col:
+        if before.kind == ":": now lift = startsFunction(out, h) else: now lift = c.col > t.col
+      if lift:
+        now lifted.push(
+          Comment(
+            line: head.line
+            col: head.col
+            text: docShiftedLeft(c.text, c.col.sub(head.col, saturate))
+          )
+        )
+      else:
+        now stay.push(c)
+    if lifted.length() > 0 and k < out.length() and h < out.length():
+      now out[k] = Token(...(out.get(k) ?: t), leading: stay)
+      now out[h] = Token(...head, leading: head.leading.concat(lifted))
+    now k = k.add(1, saturate)
+  out
+
+// Whether the line that starts at `tokens[at]` starts a function: it
+// starts with `fn`, `pub`, an annotation's `@` or `gpu`, and holds `fn`.
+fn startsFunction(tokens: List<Token>, at: int) -> bool:
+  first = tokens.get(at) ?: return false
+  opens = (
+    first.kind == "fn"
+    or first.kind == "@"
+    or (first.kind == "name" and (first.text == "pub" or first.text == "gpu"))
+  )
+  if not opens: return false
+  let k = at
+  while k < tokens.length():
+    t = tokens.get(k) ?: return false
+    if k > at and t.first: return false
+    if t.kind == "fn": return true
+    now k = k.add(1, saturate)
+  false
+
+// `text` with each line after its first moved left `by` columns, as far as
+// its spaces allow.
+fn docShiftedLeft(text: str, by: int) -> str:
+  if by <= 0 or not text.contains("\n"): return text
+  mut out: List<str> = []
+  let k = 0
+  for line in text.split("\n"):
+    if k == 0:
+      now out.push(line)
+    else:
+      let n = 0
+      bytes = line.bytes()
+      while n < by and n < bytes.length() and byteAt(bytes, n) == 32:
+        now n = n.add(1, saturate)
+      now out.push(sliceText(bytes, n, bytes.length()))
+    now k = k.add(1, saturate)
+  out.join("\n")
+
+// Where the `'''` that closes a docstring starts, at or after `from`, or
+// -1 when none does.
+fn docstringClose(bytes: Bytes, from: int) -> int:
+  let i = from
+  while i.add(2, saturate) < bytes.length():
+    if (
+      byteAt(bytes, i) == 39
+      and byteAt(bytes, i.add(1, saturate)) == 39
+      and byteAt(bytes, i.add(2, saturate)) == 39
+    ):
+      return i
+    now i = i.add(1, saturate)
+  -1
+
+// Whether `bytes[from..to]` holds only white space.
+fn blankUntil(bytes: Bytes, from: int, to: int) -> bool:
+  let i = from
+  while i < to:
+    c = byteAt(bytes, i)
+    if c != 32 and c != 9 and c != 13: return false
+    now i = i.add(1, saturate)
+  true
+
+// The number of newlines in `bytes[from..to]`.
+fn newlinesIn(bytes: Bytes, from: int, to: int) -> int:
+  let n = 0
+  let i = from
+  while i < to:
+    if byteAt(bytes, i) == 10: now n = n.add(1, saturate)
+    now i = i.add(1, saturate)
+  n
+
+// A `###` block comment's text, `bytes[from..to]`, each line without its
+// trailing white space. Its later lines keep their indentation, which
+// `lsc fmt` moves with the opening line's (fmt_doc.lsc, `reindent`).
+fn blockText(bytes: Bytes, from: int, to: int) -> str:
+  mut out: List<str> = []
+  let start = from
+  while start <= to:
+    end = lineEnd(bytes, start).min(to)
+    now out.push(trimEnd(bytes, start, end))
+    now start = end.add(1, saturate)
+  out.join("\n")
+
+// A comment's text without its trailing white space, as Rust's
+// `str::trim_end` takes it off: ASCII's, and Unicode's White_Space
+// characters.
+fn trimEnd(bytes: Bytes, from: int, to: int) -> str:
+  let end = to
+  while end > from:
+    size = spaceBefore(bytes, from, end)
+    if size == 0: break
+    now end = end.sub(size, saturate)
+  sliceText(bytes, from, end)
+
+// The size in bytes of the White_Space character that ends just before
+// `bytes[end]`, after `bytes[from]`, or 0: U+0009 to U+000D, U+0020,
+// U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F,
+// U+205F and U+3000.
+fn spaceBefore(bytes: Bytes, from: int, end: int) -> int:
+  c = byteAt(bytes, end.sub(1, saturate))
+  if c == 32 or (c >= 9 and c <= 13): return 1
+  if end.sub(2, saturate) >= from:
+    b = byteAt(bytes, end.sub(2, saturate))
+    if b == 194 and (c == 133 or c == 160): return 2
+  if end.sub(3, saturate) < from: return 0
+  a = byteAt(bytes, end.sub(3, saturate))
+  b = byteAt(bytes, end.sub(2, saturate))
+  if a == 225 and b == 154 and c == 128: return 3
+  if a == 226 and b == 128 and ((c >= 128 and c <= 138) or c == 168 or c == 169 or c == 175):
+    return 3
+  if a == 226 and b == 129 and c == 159: return 3
+  if a == 227 and b == 128 and c == 128: return 3
+  0
+
+// Whether `text`, a comment, is a doc comment: a `'''` docstring, or `///`
+// and not `////`.
+fn isDocText(text: str) -> bool:
+  isDocstring(text) or (text.startsWith("///") and not text.startsWith("////"))
+
+// Whether `text`, a comment, is a `'''` docstring.
+fn isDocstring(text: str) -> bool:
+  text.startsWith("'''")
+
+fn token(
+  kind: str
+  text: str
+  lexed: Lexed
+  line: int
+  col: int
+  first: bool
+  indent: int
+  leading: List<Comment>
+) -> Token:
+  Token(
+    kind: kind
+    text: text
+    negated: lexed.negated
+    decimal: lexed.decimal
+    data: lexed.data
+    parts: lexed.parts
+    line: line
+    col: col
+    first: first
+    indent: indent
+    leading: leading
+    trailing: null
+  )
+
+// The code point of the character at `bytes[at]` if source text may not
+// hold it, else -1: a control character other than a tab, a `\n` and
+// the `\r` of a `\r\n`, or U+2028 or U+2029.
+fn refusedPoint(bytes: Bytes, at: int) -> int:
+  c = byteAt(bytes, at)
+  if c == 9 or c == 10: return -1
+  if c == 13: return (if byteAt(bytes, at.add(1, saturate)) == 10: -1 else: 13)
+  if c < 32 or c == 127: return c
+  if c < 192: return -1
+  point = codePoint(bytes, at)
+  if (point >= 128 and point < 160) or point == 8232 or point == 8233: point else: -1
+
+// How `lsc fix` writes the refused character `point` in a string, as
+// `lsc fmt` does: `\r`, or
+// `\u{...}` in lowercase hex.
+fn refusedEscape(point: int) -> str:
+  if point == 13: "\\r" else: "\\u{" + hexDigitsOf(point) + "}"
+
+// What the refused character `point` is, for its error.
+fn refusedWhat(point: int) -> str:
+  name = codePointName(point)
+  if:
+    | point == 13: "a carriage return (" + name + ") with no line feed after it"
+    | point == 0: "a NUL character (" + name + ")"
+    | point == 27: "an escape character (" + name + ")"
+    | point == 127: "a delete character (" + name + ")"
+    | point == 11: "a vertical tab (" + name + ")"
+    | point == 12: "a form feed (" + name + ")"
+    | point >= 28 and point <= 30: "a separator control character (" + name + ")"
+    | point == 133: "a next-line character (" + name + ")"
+    | point == 8232: "a line separator (" + name + ")"
+    | point == 8233: "a paragraph separator (" + name + ")"
+    | else: "a control character (" + name + ")"
+
+// The error for the refused character `point`: what it is, why, and what
+// to write instead.
+fn refusedMessage(point: int) -> str:
+  breaks = (
+    point == 13
+    or point == 11
+    or point == 12
+    or (point >= 28 and point <= 30)
+    or point == 133
+    or point == 8232
+    or point == 8233
+  )
+  why = if breaks: "tools disagree on whether it ends a line" else: "a reader cannot see it"
+  instead = (
+    if point == 13:
+      "write `\\r` in a string, and end a line with `\\n`"
+    else:
+      "write it as `" + refusedEscape(point) + "`"
+  )
+  refusedWhat(point) + " in source text: " + why + ", so " + instead
+
+// The first character of `bytes` that source text may not hold
+// (`refusedPoint`), as an
+// error at its place, or null.
+fn refusedIn(bytes: Bytes) -> null | Diagnostic:
+  refusedInFrom(bytes, 1)
+
+// `refusedIn`, for text that starts on line `first_line` (`lexAt`).
+fn refusedInFrom(bytes: Bytes, first_line: int) -> null | Diagnostic:
+  let line = first_line
+  let col = 1
+  let i = 0
+  while i < bytes.length():
+    c = byteAt(bytes, i)
+    if c == 10:
+      now line = line.add(1, saturate)
+      now col = 1
+    elif c >= 32 and c < 127:
+      now col = col.add(1, saturate)
+    else:
+      point = refusedPoint(bytes, i)
+      if point >= 0:
+        return Diagnostic(line: line, col: col, message: refusedMessage(point), also: [])
+      now col = nextCol(col, c)
+    now i = i.add(1, saturate)
+  null
+
+// The tokens of `source`, ending with an `eof` token.
+fn lex(source: str) -> List<Token> | Diagnostic:
+  lexFrom(source, 1, 1)
+
+// The tokens of `source`, which starts at `origin_line`:`origin_col`: a
+// whole file, or an interpolated expression's source.
+fn lexFrom(source: str, origin_line: int, origin_col: int) -> List<Token> | Diagnostic:
+  lexWith(source, origin_line, origin_col, false, false)
+
+// `lex(lineBreaks(first_line - 1) + source)`: the tokens of `source` as
+// the lines from `first_line` on of a text, where a module's joined text
+// puts a file or a part of one (`unitSyntax`, `partParsed`), and where a
+// type of cases puts its holder (`declareCases`). The line breaks before
+// it only move each token down, and lexing them took about a billion
+// instructions of a check of the readygo-ui example's screen, so the
+// lexer starts at the line instead. `source` lexes as a text's start
+// does, not as an interpolated expression's (`lexFrom`): a `~` may open a
+// group, and a `#!` line is refused, as on any line but the first; so is
+// a character `refusedIn` refuses, at its line.
+fn lexAt(source: str, first_line: int) -> List<Token> | Diagnostic:
+  if first_line <= 1: return lex(source)
+  refused = refusedInFrom(source.bytes(), first_line)
+  // With the help `lex` gives it, so a part reads as its file does.
+  if refused is Diagnostic:
+    return refusedHelped(source, refused)
+  lexLines(source, first_line, 1, false, false, false)
+
+// The tokens of `source`, as `lexFrom` gives them. With `comments`, each
+// token keeps every comment on the lines of their own before it, and the
+// comment after it on its line. With `old`, the old literal
+// spellings (`c'x'`, `r'...'`, and `${` in a plain `"..."`)
+// read with their old meaning, which `lsc fmt`
+// reads them with. A whole file that holds a
+// character source text may not hold is
+// refused (`refusedIn`); an interpolated
+// expression's text was checked with its file.
+fn lexWith(
+  source: str
+  origin_line: int
+  origin_col: int
+  comments: bool
+  old: bool
+) -> List<Token> | Diagnostic:
+  if origin_line == 1 and origin_col == 1:
+    refused = refusedIn(source.bytes())
+    if refused is Diagnostic: return refusedHelped(source, refused)
+  lexAccepting(source, origin_line, origin_col, comments, old)
+
+// `refused`, the first character of the whole file `source` that source
+// text may not hold, with the help "`lsc fix` rewrites it" where `lsc fix`
+// does (fix_syntax.lsc, `fxEscapeFound`): not on a `#!` first line, which
+// the fix leaves, and only where the file lexes with such characters
+// accepted, which the fix needs (a refused character between tokens, but a
+// lone `\r`, stops it). The edit is a help line, not the error's, so after
+// a build's own fix ran it reads as waiting on the errors it left
+// (tool_output.lsc, `fixAdviceLeft`).
+fn refusedHelped(source: str, refused: Diagnostic) -> Diagnostic:
+  if refused.line == 1 and source.startsWith("#!"): return refused
+  accepted = lexAccepting(source, 1, 1, false, true)
+  if accepted is Diagnostic: return refused
+  withHelp(refused, "`lsc fix` rewrites it")
+
+// `lexWith`, with the characters `refusedPoint` names accepted, as they read
+// before they were refused: only `lsc fix` reads a file so, to
+// rewrite them (fix_syntax.lsc, `fxEscapeRefused`).
+fn lexAccepting(
+  source: str
+  origin_line: int
+  origin_col: int
+  comments: bool
+  old: bool
+) -> List<Token> | Diagnostic:
+  // An interpolated `${...}` is lexed from where it starts, never 1:1,
+  // and holds no `~` group.
+  embedded = origin_line != 1 or origin_col != 1
+  lexLines(source, origin_line, origin_col, comments, old, embedded)
+
+// `lexAccepting`, with `embedded` for the text of an interpolated
+// expression, and `lexAt`'s text, which starts past line 1 and is not one.
+// Only line 1 of a text that is not embedded may be a `#!` line.
+fn lexLines(
+  source: str
+  origin_line: int
+  origin_col: int
+  comments: bool
+  old: bool
+  embedded: bool
+  quotes: bool = false
+  braces: bool = false
+) -> List<Token> | Diagnostic:
+  bytes = source.bytes()
+  mut tokens: List<Token> = []
+  let mut leading: List<Comment> = []
+  let i = 0
+  let line = origin_line
+  let col = origin_col
+  let first = true
+  let indent = 1
+  let previous = ""
+  while i < bytes.length():
+    c = byteAt(bytes, i)
+    if c == 10:
+      now i = i.add(1, saturate)
+      now line = line.add(1, saturate)
+      now col = 1
+      now first = true
+      continue
+    if c == 32 or c == 13:
+      now i = i.add(1, saturate)
+      now col = col.add(1, saturate)
+      continue
+    if c == 9:
+      if first:
+        return Diagnostic(
+          line: line
+          col: col
+          message: "tabs are not allowed in indentation; indent with spaces"
+          also: []
+        )
+      now i = i.add(1, saturate)
+      now col = col.add(1, saturate)
+      continue
+    // A `###` line opens a block comment that runs to the next `###`
+    // line. Both lines hold nothing else.
+    if c == 35 and first and blockMark(bytes, i):
+      start = i
+      close = blockClose(bytes, lineEnd(bytes, i))
+      if close < 0:
+        return Diagnostic(
+          line: line
+          col: col
+          message: "this `###` opens a block comment that no `###` line closes: put a line that is exactly `###` after its last line"
+          also: []
+        )
+      end = lineEnd(bytes, close)
+      if comments:
+        now leading.push(Comment(line: line, col: col, text: blockText(bytes, start, end)))
+      now line = line.add(newlinesIn(bytes, start, end), saturate)
+      now i = end
+      continue
+    // A docstring, `'''...'''`, on lines of its own above the item or
+    // field it documents. The lexer keeps it as a comment the parser
+    // reads as a doc, as it keeps `///` lines.
+    if (
+      c == 39
+      and byteAt(bytes, i.add(1, saturate)) == 39
+      and byteAt(bytes, i.add(2, saturate)) == 39
+      and i.add(2, saturate) < bytes.length()
+    ):
+      if not first:
+        return Diagnostic(
+          line: line
+          col: col
+          message: "a docstring `'''` starts its own line, the line above the item or field it documents\n  help: anywhere else, write a `#` comment"
+          also: []
+        )
+      start = i
+      close = docstringClose(bytes, i.add(3, saturate))
+      if close < 0:
+        return Diagnostic(
+          line: line
+          col: col
+          message: "this `'''` opens a docstring that no `'''` closes"
+          also: []
+        )
+      end = close.add(3, saturate)
+      if not blankUntil(bytes, end, lineEnd(bytes, end)):
+        return Diagnostic(
+          line: line.add(newlinesIn(bytes, start, end), saturate)
+          col: 1
+          message: "a docstring's closing `'''` ends its line: put what follows on the next line"
+          also: []
+        )
+      now leading.push(Comment(line: line, col: col, text: blockText(bytes, start, end)))
+      now line = line.add(newlinesIn(bytes, start, end), saturate)
+      now i = lineEnd(bytes, end)
+      continue
+    if c == 47 and byteAt(bytes, i.add(1, saturate)) == 42 and i.add(1, saturate) < bytes.length():
+      return Diagnostic(
+        line: line
+        col: col
+        message: "LightScript has no `/* */` comment\n  help: write `#` at the start of each line, or put a line that is exactly `###` before and after the block"
+        also: []
+      )
+    // `#` starts a comment; `#!` is the script header, below.
+    hash = c == 35 and byteAt(bytes, i.add(1, saturate)) != 33
+    if (
+      hash
+      or (
+        c == 47
+        and byteAt(bytes, i.add(1, saturate)) == 47
+        and i.add(1, saturate) < bytes.length()
+      )
+    ):
+      start = i
+      while i < bytes.length() and byteAt(bytes, i) != 10:
+        now i = i.add(1, saturate)
+      // A `###` after code would open a block comment wherever `lsc fmt`
+      // moved it onto a line of its own, so it is refused. A `###` that
+      // starts its line is a block's line, above.
+      if hash and not first and trimEnd(bytes, start, i) == "###":
+        return Diagnostic(
+          line: line
+          col: col
+          message: "a `###` after code would open a block comment once on a line of its own\n  help: write `#` and a note after code, and put `###` on lines of their own around a block comment"
+          also: []
+        )
+      // Only a doc comment, `///` and not `////`, and one that names
+      // `allow:` are kept, unless `comments` keeps them all.
+      doc = (
+        not hash
+        and byteAt(bytes, start.add(2, saturate)) == 47
+        and byteAt(bytes, start.add(3, saturate)) != 47
+      )
+      if (first and (doc or comments)) or (not comments and namesAllow(bytes, start, i)):
+        now leading.push(Comment(line: line, col: col, text: trimEnd(bytes, start, i)))
+      elif comments:
+        last = tokens.length().sub(1, saturate)
+        before = tokens.get(last)
+        if before is Token:
+          trailing = Comment(line: line, col: col, text: trimEnd(bytes, start, i))
+          now tokens.pop()
+          now tokens.push(Token(...before, trailing: trailing))
+      now col = col.add(charCount(bytes, start, i), saturate)
+      continue
+    // A script header, `#!/usr/bin/env -S lsc run`, only as line 1 of the
+    // program.
+    if c == 35:
+      if i != 0 or origin_line != 1 or origin_col != 1:
+        return Diagnostic(
+          line: line
+          col: col
+          message: "a `#!` line is allowed only as line 1 of the program's first file, as a script header such as `#!/usr/bin/env -S lsc run`"
+          also: []
+        )
+      while i < bytes.length() and byteAt(bytes, i) != 10:
+        now i = i.add(1, saturate)
+      continue
+    if first: now indent = col
+    start = i
+    let kind = ""
+    let lexed = lexedInt(i, 0, "")
+    // A word's text, kept for its token so it is sliced once.
+    let word_text = ""
+    (prefix, length) = literalPrefix(bytes, i)
+    if prefix != "":
+      now lexed = quotedLiteral(
+        bytes
+        i.add(length, saturate)
+        start
+        line
+        col
+        prefix
+        true
+        old
+        braces
+      )!
+      now kind = lexed.kind
+    elif isLetter(c) or c == 95:
+      let end = i
+      while end < bytes.length() and isWord(byteAt(bytes, end)):
+        now end = end.add(1, saturate)
+      word = sourceText(source, bytes, start, end)
+      now word_text = word
+      now lexed = lexedInt(end, 0, "")
+      // After `.`, `?.` or `fn`, a keyword is a name.
+      after_dot = previous == "." or previous == "?." or previous == "fn"
+      now kind = if after_dot and word != "End": "name" else: wordKind(word)
+    elif isDigit(c):
+      now lexed = number(bytes, start, line, col)!
+      now kind = lexed.kind
+    elif c == 34:
+      now lexed = escapedString(bytes, start, start, line, col, plainQuote(old), true)!
+      now kind = lexed.kind
+    elif c == 126:
+      // `f~` at the end of a line opens an argument group (groups.lsc).
+      let end = i.add(1, saturate)
+      while end < bytes.length() and byteAt(bytes, end) != 10:
+        now end = end.add(1, saturate)
+      touching = start > 0 and not isSpaceByte(byteAt(bytes, start.sub(1, saturate)))
+      rest = sliceText(bytes, i.add(1, saturate), end).trim()
+      now kind = groupTilde(tokens, line, col, rest, first, touching, embedded)!
+      now lexed = lexedInt(i.add(1, saturate), 0, "")
+    else:
+      now kind = punctuation(bytes, start)
+      if kind == "":
+        if c == 39 and quotes:
+          // `plainQuoteTokens`: a plain `'...'` is kept as a token of
+          // kind "plain-quote", scanned as a quoted string is, and the
+          // lexing goes on, so every one is found.
+          plain = Quote(raw: false, hashes: 0, mark: 39, interpolates: false, old: true, body: -1)
+          now lexed = escapedString(bytes, start, start, line, col, plain, false)!
+          now kind = "plain-quote"
+        elif c == 39:
+          reserved = Diagnostic(
+            line: line
+            col: col
+            message: "a plain `'...'` is reserved: use `\"...\"` for a string, `f'...'` to interpolate, `char'x'` for a code point, or `raw'...'` for a raw string"
+            also: []
+          )
+          let helped = reserved
+          for help in plainQuoteHelp(source, origin_line, origin_col, embedded, line):
+            now helped = withHelp(helped, help)
+          return helped
+        else:
+          return Diagnostic(
+            line: line
+            col: col
+            message: (
+              f'unexpected character `${charText(bytes, start)}`'
+              + (
+                if c == 92:
+                  backslashHelp(bytes, start, embedded)
+                elif c == 94 and inRegexLiteral(bytes, start):
+                  regexPatternHelp()
+                else:
+                  characterHelp(c, byteAt(bytes, start.add(1, saturate)))
+              )
+            )
+            also: []
+          )
+      // `…` is three bytes and one character.
+      if kind != "plain-quote":
+        now lexed = lexedInt(start.add(if c == 226: 3 else: kind.length(), saturate), 0, "")
+    end = lexed.next
+    text = if word_text != "": word_text else: sourceText(source, bytes, start, end)
+    now tokens.push(token(kind, text, lexed, line, col, first, indent, leading))
+    now leading = []
+    // A multiline string ends on a later line than it starts.
+    (end_line, end_col) = position(bytes, start, line, col, end)
+    now line = end_line
+    now col = end_col
+    now i = end
+    now first = false
+    now previous = kind
+  now tokens.push(token("eof", "", lexedInt(i, 0, ""), line, col, true, 1, leading))
+  closeGroups(liftDocstrings(tokens))
+
+// `bytes[from..to]`.
+fn cut(bytes: Bytes, from: int, to: int) -> Bytes:
+  bytes.slice(from, to) ?: Bytes.withCapacity(0)
+
+// Every plain `'...'` of `source`, as the lexer finds them: each a token
+// of kind "plain-quote" whose text is the literal as written. The lexer's
+// own rules decide what is a plain quote: its prefixes (`literalPrefix`),
+// its comments (`//`, `#`, `###`) and its strings. Old spellings read
+// with their old meaning, so a file that also holds `r'...'` or an
+// interpolating `"..."` lexes. None where the text fails to lex for
+// another reason. The quotes inside each interpolated `${...}` are found
+// too, at their places in `source`: the lexer reads an expression's text
+// only when the string is parsed, so without them `lsc fix` would leave
+// the `'0'` of `f'${m.text().padStart(2, '0')}'` that its error says it
+// rewrites.
+fn plainQuoteTokens(
+  source: str
+  origin_line: int = 1
+  origin_col: int = 1
+  embedded: bool = false
+) -> List<Token>:
+  lexed = lexLines(source, origin_line, origin_col, false, true, embedded, quotes: true)
+  if lexed is Diagnostic: return []
+  mut found: List<Token> = []
+  for t in lexed:
+    if t.kind == "plain-quote":
+      now found.push(t)
+    elif t.kind == "interpolated":
+      for part in t.parts:
+        if not part.expression: continue
+        text = bytesText(part.data)
+        if not text.contains("'"): continue
+        for inner in plainQuoteTokens(text, part.line, part.col, true):
+          now found.push(inner)
+  found
+
+// The text inside the `"..."` that `lsc fix`'s `single-quote-strings`
+// rule writes for the plain `'...'` `text`, quotes included
+// (fix_syntax.lsc, `fxPlainQuotes`): `\'` becomes `'` and a bare `"`
+// becomes `\"`; every other escape stays as written. The error's help
+// shows the same text (`plainQuoteHelp`), so the line it shows is the
+// line `lsc fix` writes.
+fn plainQuoteAsString(text: str) -> str:
+  inner = (text.slice(1, text.length().sub(1, saturate)) ?: "").bytes()
+  mut out = Bytes.withCapacity(inner.length().add(8, saturate))
+  let k = 0
+  while k < inner.length():
+    c = byteAt(inner, k)
+    if c == 92 and byteAt(inner, k.add(1, saturate)) == 39:
+      now out.append("'".bytes())
+      now k = k.add(2, saturate)
+    elif c == 92:
+      now out.append(cut(inner, k, k.add(2, saturate)))
+      now k = k.add(2, saturate)
+    elif c == 34:
+      now out.append("\\\"".bytes())
+      now k = k.add(1, saturate)
+    else:
+      now out.append(cut(inner, k, k.add(1, saturate)))
+      now k = k.add(1, saturate)
+  textOf(out)
+
+// How many lines of a file the help under a plain `'...'` shows as they
+// should read. Models read the first lines of a failed build's output, and
+// a file with dozens of quotes would push its other errors out of sight;
+// the lines past these are named by number, to be written the same way.
+// 20, not 5: in a model turn over 60 programs, tries whose
+// help showed every quote's line got past the error 86% of the time,
+// against 65% where it showed five.
+fn plainQuoteShownLines() -> int:
+  20
+
+// The help lines under a plain `'...'` error. Each line of `source` that
+// holds one is shown as it reads written right, so a reader copies a
+// line rather than applies a rule: models in a replay, which get only the
+// build output, repeated the error in 526 of 740 next attempts
+// when the help named the lines and the rule but not the
+// lines' text. - A longer `'abc'` is the `"abc"` `lsc fix` writes, and
+// one that holds
+//   `${` the `f'...'` it writes (`plainQuoteSpelled`).
+// - A one-code-point `'x'` (`'.'`, `'\n'`) may mean a one-character `str`
+//   or a code point, an `int`; the literal can't say which, so its line
+//   is shown both ways, each with the case it is for.
+// - A line that also holds a quote with `${` says, on each of its two
+//   lines, that `\${` keeps the text.
+// The last line says `lsc fix` rewrites them (`fxPlainQuotes`): each as
+// `"..."`, and a one-code-point one then as `char'x'` where the next check
+// finds an integer there (`char-literals`, fix_char_literal.lsc), so the
+// checker's types choose. `line` is the error's own line, shown where the
+// quotes can't be found.
+fn plainQuoteHelp(
+  source: str
+  origin_line: int
+  origin_col: int
+  embedded: bool
+  line: int
+) -> List<str>:
+  // A quote that runs over lines has no one line to show.
+  found = plainQuoteTokens(
+    source
+    origin_line
+    origin_col
+    embedded
+  ).filter(t => t.text.length() >= 2 and not t.text.contains("\n"))
+  if found.length() == 0:
+    return [
+      f'write the plain `\'...\'` on line ${line} as `"..."` for a string, or `char\'x\'` for a one-character code point'
+    ]
+  mut lines: List<int> = []
+  let longer = false
+  let left = false
+  // The first one-code-point quote `lsc fix` rewrites, an escape such as
+  // `'\n'` or a `'"'`: it writes it as a `str`, which is wrong where it
+  // means an `int`.
+  let escape: Token | null = null
+  for t in found:
+    if not lines.contains(t.line): now lines.push(t.line)
+    if plainQuoteAsString(t.text).charCount() == 1:
+      now left = true
+    elif textOf(t.data).charCount() != 1:
+      now longer = true
+    elif escape is null:
+      now escape = t
+  texts = source.split("\n")
+  mut out: List<str> = []
+  shown = lines.slice(0, lines.length().min(plainQuoteShownLines())) ?: lines
+  for n in shown:
+    on = found.filter(t => t.line == n)
+    // The column the source's first line starts at; later lines start at 1.
+    first_col = if n == origin_line: origin_col else: 1
+    written = texts.get(n.sub(origin_line, saturate)) ?: ""
+    as_str = plainQuoteLine(written, on, first_col, false)
+    either = on.filter(t => textOf(t.data).charCount() == 1).length() > 0
+    interpolates = on.filter(t => plainQuoteAsString(t.text).contains("\${")).length() > 0
+    if as_str is null:
+      now out.push(f'line ${n}: write each plain `\'...\'` as `"..."`')
+    elif either:
+      as_char = plainQuoteLine(written, on, first_col, true) ?: as_str
+      note = if interpolates: ", where `\${` interpolates (`\\\${` keeps it as text)" else: ""
+      now out.push(
+        f'line ${n}, if the value is a one-character `str` (as `s.chars()` gives)${note}: `${as_str}`'
+      )
+      now out.push(
+        f'line ${n}, if it is a byte or code point, an `int` (as `s.bytes()` or `s.codePoints()` gives)${note}: `${as_char}`'
+      )
+    elif interpolates:
+      now out.push(f'line ${n}, where `\${` interpolates (`\\\${` keeps it as text): `${as_str}`')
+    else:
+      now out.push(f'line ${n}: `${as_str}`')
+  if lines.length() > shown.length():
+    rest = lines.slice(shown.length(), lines.length()) ?: []
+    named = rest.slice(0, rest.length().min(20)) ?: rest
+    mut numbers: List<str> = []
+    for n in named:
+      now numbers.push(f'${n}')
+    more = if rest.length() > named.length():
+      f' and ${rest.length().sub(named.length(), saturate)} more'
+    else:
+      ""
+    now out.push(
+      f'lines ${joinTexts(numbers, ", ")}${more} also hold a plain `\'...\'`: write them the same way'
+    )
+  if left or escape is Token:
+    now out.push(
+      "`lsc fix <file>` rewrites them as `\"...\"`, and then a one-character one as `char'x'` where it is compared with an integer or subtracted from a byte or a code point"
+    )
+  elif longer:
+    now out.push("`lsc fix <file>` rewrites them")
+  out
+
+// `written`, a source line, with each of `quotes`, the plain `'...'` on it,
+// spelled as `plainQuoteSpelled` spells it, and trimmed; null where a
+// quote is not where its column says. `first_col` is the column the line
+// starts at.
+fn plainQuoteLine(written: str, quotes: List<Token>, first_col: int, as_char: bool) -> str | null:
+  chars = written.chars()
+  mut out: List<str> = []
+  let at = 0
+  for t in quotes:
+    from = t.col.sub(first_col, saturate)
+    quote = t.text.chars()
+    to = from.add(quote.length(), saturate)
+    if from < at or to > chars.length(): return null
+    if (chars.slice(from, to) ?: []).join("") != t.text: return null
+    now out.push((chars.slice(at, from) ?: []).join(""))
+    now out.push(plainQuoteSpelled(t, as_char))
+    now at = to
+  now out.push((chars.slice(at, chars.length()) ?: []).join(""))
+  joinTexts(out, "").trim()
+
+// The plain `'...'` `t` as the help writes it. One that stands for one
+// code point is `char'x'` with `as_char`, else the `"x"` `lsc fix` would
+// write. A longer one is the `"..."` `lsc fix` writes, or, where it holds
+// `${`, the `f'...'` it writes then (`plainQuoteInterpolated`).
+fn plainQuoteSpelled(t: Token, as_char: bool) -> str:
+  if as_char and textOf(t.data).charCount() == 1: return "char" + t.text
+  text = plainQuoteAsString(t.text)
+  if text.contains("\${"): return plainQuoteInterpolated(text)
+  "\"" + text + "\""
+
+// The `f'...'` that `lsc fix` writes for `"text"`, an old interpolating
+// `"..."`, as its `literal-prefixes` rule respells it after
+// `single-quote-strings` (fix_syntax.lsc, `fxRespelledInterpolation`);
+// `"text"` where that can't be read.
+fn plainQuoteInterpolated(text: str) -> str:
+  quoted = "\"" + text + "\""
+  tokens = lexWith(quoted, 1, 1, false, true)
+  if tokens is Diagnostic: return quoted
+  t = tokens.get(0) ?: return quoted
+  if t.kind != "interpolated": return quoted
+  spelled = fxRespelledInterpolation(t)
+  if spelled is Diagnostic: return quoted
+  spelled

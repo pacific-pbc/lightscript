@@ -1,0 +1,170 @@
+// The readiness thread's pass adds back only the interest of descriptors
+// that fired; a request that ends at its deadline or at a stop leaves its
+// descriptor with the interest of the requests still waiting on it
+// (runtime/streams.lsc, `readinessMain` and `rearm`). Another
+// request still waiting on such a descriptor must keep its interest, or
+// it waits forever. Each case
+// here leaves a reader waiting on a descriptor whose other request was
+// dropped, then sends it a byte, which must arrive long before that
+// reader's own deadline.
+// Native only: these tests are of the native runtime's scheduler and
+// I/O, and none has run on node (`lsc test --target node` skipped this
+// folder whole until each file's own `// targets:` line counted).
+// targets: native
+import lsc/testing.{expect}
+
+// The survivor's deadline: a byte that comes at all comes within a pass
+// or two, so missing it means its interest was lost.
+fn survivorMs() -> int:
+  3000
+
+fn acceptPairs(listener: Listener, n: int, keep: Channel<Stream>) -> null:
+  let l = listener
+  let got = 0
+  while got < n:
+    one <= l.accept(timeout_ms: 10000)
+    if one is Stream:
+      _ <= keep.send(one)
+      now got = got.add(1, saturate)
+    else:
+      break
+  null
+
+// The bytes one read took, or -1 if it failed or timed out.
+fn readFor(stream: Stream, timeout_ms: int) -> int:
+  let s = stream
+  got <= s.read(max: 64, timeout_ms: timeout_ms)
+  if got is Bytes: return got.length()
+  -1
+
+// The bytes one untimed read took, or -1.
+fn readOnce(stream: Stream) -> int:
+  let s = stream
+  got <= s.read(max: 64)
+  if got is Bytes: return got.length()
+  -1
+
+// `n` connected Unix socket pairs under `dir`: the accepted ends, then
+// the connecting ends, in the same order.
+fn pairs[net, listen, task](dir: str, n: int) -> List<Stream>:
+  path = dir + "/s.sock"
+  listener <= listen.unix(path, backlog: 1024)
+  // No listener: no pairs, and the caller's count fails.
+  if listener is IoError:
+    return []
+  keep = Channel<Stream>(capacity: 4096)
+  acceptor = task acceptPairs(listener, n, keep)
+  mut clients: List<Stream> = []
+  let i = 0
+  while i < n:
+    c <= net.unix(path)
+    if c is Stream: now clients.push(c)
+    now i = i.add(1, saturate)
+  await acceptor
+  now keep.close()
+  mut all: List<Stream> = []
+  while one <:= keep.receive():
+    now all.push(one)
+  for c in clients:
+    now all.push(c)
+  all
+
+fn closeAll(streams: List<Stream>):
+  for s in streams:
+    let d = s
+    now d.close()
+
+it "a reader keeps its interest when a timed read on its descriptor ends" [
+  fs
+  net
+  listen
+  task
+  clock
+]:
+  dir <= fs.makeTempDir("lsc-dropped-")
+  ends <= pairs(dir!, 1)
+  expect(ends.length() == 2, "one connection")!
+  server = ends.get(0) ?: return null
+  client = ends.get(1) ?: return null
+  survivor = task readFor(server, survivorMs())
+  short = task readFor(server, 100)
+  // The short read ends at its deadline; its descriptor stays in the set
+  // with the survivor's interest (`rearm`).
+  await clock.sleepMs(400)
+  let c = client
+  _ <= c.write("x".bytes())
+  short_got <= short
+  survivor_got <= survivor
+  closeAll(ends)
+  _ <= fs.removeTree(dir!)
+  expect(short_got == -1, "the short read timed out: " + short_got.text())!
+  expect(survivor_got == 1, "the survivor read the byte: " + survivor_got.text())!
+
+it "a reader keeps its interest when a stopped read on its descriptor ends" [
+  fs
+  net
+  listen
+  task
+  clock
+]:
+  dir <= fs.makeTempDir("lsc-dropped-")
+  ends <= pairs(dir!, 1)
+  expect(ends.length() == 2, "one connection")!
+  server = ends.get(0) ?: return null
+  client = ends.get(1) ?: return null
+  survivor = task readFor(server, survivorMs())
+  stopped = task readOnce(server)
+  await clock.sleepMs(100)
+  // The stopped read ends at the next pass; its descriptor stays in the
+  // set with the survivor's interest (`rearm`).
+  _ <= stopped.cancel()
+  await clock.sleepMs(300)
+  let c = client
+  _ <= c.write("x".bytes())
+  survivor_got <= survivor
+  closeAll(ends)
+  _ <= fs.removeTree(dir!)
+  expect(survivor_got == 1, "the survivor read the byte: " + survivor_got.text())!
+
+// 100 timed reads that end close together, over one pass or a few, each
+// on a descriptor another reader still waits on: every `rearm` keeps the
+// survivor's interest, however many end in a pass (no count of them is
+// kept, so none can overflow). 100 connections are 200 descriptors, under
+// macOS's soft limit of 256 open files.
+it "readers keep their interest when many reads on their descriptors end together" [
+  fs
+  net
+  listen
+  task
+  clock
+]:
+  n = 100
+  dir <= fs.makeTempDir("lsc-dropped-")
+  ends <= pairs(dir!, n)
+  expect(ends.length() == n.mul(2, saturate), "every connection")!
+  mut survivors: List<Task<int>> = []
+  mut shorts: List<Task<int>> = []
+  let i = 0
+  while i < n:
+    server = ends.get(i) ?: break
+    now survivors.push(task readFor(server, survivorMs()))
+    now shorts.push(task readFor(server, 200))
+    now i = i.add(1, saturate)
+  await clock.sleepMs(500)
+  now i = 0
+  while i < n:
+    let c = ends.get(n.add(i, saturate)) ?: break
+    _ <= c.write("x".bytes())
+    now i = i.add(1, saturate)
+  let timed_out = 0
+  for s in shorts:
+    got <= s
+    if got == -1: now timed_out = timed_out.add(1, saturate)
+  let read = 0
+  for s in survivors:
+    got <= s
+    if got == 1: now read = read.add(1, saturate)
+  closeAll(ends)
+  _ <= fs.removeTree(dir!)
+  expect(timed_out == n, timed_out.text() + " of " + n.text() + " short reads timed out")!
+  expect(read == n, read.text() + " of " + n.text() + " survivors read their byte")!

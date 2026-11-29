@@ -1,0 +1,2128 @@
+// `lsc2 fmt`'s formatter: prescriptive, lossless formatting over the
+// parser's concrete boundaries, ported line for line from the Rust
+// lsc's formatter so that its output was that lsc's byte for byte
+// (AGENTS.md, example 17: one formatter). The Rust
+// lsc, its formatter with it, was deleted on Nov 10 2026, so that formatter is
+// in git's history only: the comments below that name its functions
+// name those this one ports.
+//
+// The syntax tree is still the authority on syntax. The tokens keep every
+// comment (lexer.lsc, `lexWith`), and the parser's layout keeps the token
+// ranges the tree erases (parser.lsc, `SyntaxLayout`), while groups choose
+// flat or indented documents at 100 columns (fmt_doc.lsc). The waits that
+// change spelling are fmt_await.lsc's.
+
+// The documents every printer starts with, at these indexes.
+fn emptyDoc() -> int:
+  0
+
+fn lineDoc() -> int:
+  1
+
+fn softlineDoc() -> int:
+  2
+
+fn hardlineDoc() -> int:
+  3
+
+fn boundaryDoc() -> int:
+  4
+
+fn forceBreakDoc() -> int:
+  5
+
+fn baseDocs() -> List<DocNode>:
+  [
+    DocNode(kind: "concat", text: "", width: 0, indent: 0, kids: [])
+    DocNode(kind: "line", text: " ", width: 1, indent: 0, kids: [])
+    DocNode(kind: "line", text: "", width: 0, indent: 0, kids: [])
+    DocNode(kind: "hardline", text: "", width: 0, indent: 0, kids: [])
+    DocNode(kind: "boundary", text: "", width: 0, indent: 0, kids: [])
+    DocNode(kind: "force-break", text: "", width: 0, indent: 0, kids: [])
+  ]
+
+// A fragment of the formatted token stream. Spacing uses its emitted
+// boundaries, including inserted parentheses and retained empty braces:
+// the kinds of its first and last tokens, and its first token's text when
+// that is a name (`as`).
+struct Fragment:
+  first: str
+  word: str
+  last: str
+  doc: int
+  block: bool
+  tight: bool
+
+// The Rust lsc's `StatementLayout`: whether the statement's operators
+// trail their lines, and where a braced chain it starts ends, or -1.
+struct StatementLayout:
+  trailing_operators: bool
+  braced_chain_end: int
+
+fn noStatementLayout() -> StatementLayout:
+  StatementLayout(trailing_operators: false, braced_chain_end: -1)
+
+// The rewrites of fmt_await.lsc, as bits of each token's mark.
+fn prefixMark() -> int:
+  1
+
+fn statementMark() -> int:
+  2
+
+fn assignmentMark() -> int:
+  4
+
+fn dotMark() -> int:
+  8
+
+fn groupedStartMark() -> int:
+  16
+
+fn groupedDotMark() -> int:
+  32
+
+// A range's indexes of a layout list, by their start: the Rust lsc found the
+// first of a list that starts at a token, and these keep the list's order.
+fn startsOf(ranges: List<TokenRange>) -> Map<int, List<int>>:
+  mut out = Map<int, List<int>>()
+  let k = 0
+  for range in ranges:
+    mut found = out.get(range.start) ?: []
+    now found.push(k)
+    now out[range.start] = found
+    now k = k.add(1, saturate)
+  out
+
+fn blockStarts(blocks: List<LayoutBlock>) -> Map<int, List<int>>:
+  mut spans: List<TokenRange> = []
+  for block in blocks:
+    now spans.push(block.span)
+  startsOf(spans)
+
+fn indexSet(indexes: List<int>) -> Map<int, bool>:
+  mut out = Map<int, bool>()
+  for index in indexes:
+    now out[index] = true
+  out
+
+// Each range's end, by its start.
+fn rangeEnds(ranges: List<TokenRange>) -> Map<int, int>:
+  mut out = Map<int, int>()
+  for r in ranges:
+    now out[r.start] = r.end
+  out
+
+// Each collection `if` chain by its `if` token; a later one wins, so
+// there is one per token.
+fn chainsByStart(chains: List<CollectionChain>) -> Map<int, CollectionChain>:
+  mut out = Map<int, CollectionChain>()
+  for chain in chains:
+    now out[chain.start] = chain
+  out
+
+// An arm with no tokens.
+fn noArm() -> ChainArm:
+  ChainArm(head: noRange(), cond: TokenRange(start: -1, end: -1), colon: 0, item: noRange())
+
+fn noBlock() -> LayoutBlock:
+  LayoutBlock(span: noRange(), items: [], inline: false, params: noRange(), bracketed: false)
+
+fn noRange() -> TokenRange:
+  TokenRange(start: 0, end: 0)
+
+struct Printer:
+  tokens: List<Token>
+  layout: SyntaxLayout
+  blocks_at: Map<int, List<int>>
+  expressions_at: Map<int, List<int>>
+  operators_at: Map<int, List<int>>
+  annotations_at: Map<int, List<int>>
+  lists: Map<int, bool>
+  parameters: Map<int, bool>
+  // The end of each `{` block that holds items, whose `}` formatting
+  // removes.
+  removed_closes: Map<int, bool>
+  // `layout.chain_dots` and `layout.before_item`.
+  chain_dots: Map<int, bool>
+  before_item: Map<int, bool>
+  // `layout.collection_elses`, and `layout.collection_arms` as each arm's
+  // end by its start.
+  collection_elses: Map<int, bool>
+  collection_arms: Map<int, int>
+  // `layout.collection_chains` by each chain's `if`.
+  collection_chains: Map<int, CollectionChain>
+  lines: List<str>
+  dangling: Map<int, List<Comment>>
+  marks: List<int>
+  mut docs: List<DocNode>
+
+  // ---- Documents ----
+
+  fn add(mut self, kind: str, text: str, width: int, kids: List<int>) -> int:
+    mut docs = self.docs
+    now self.docs = []
+    index = docs.length()
+    now docs.push(DocNode(kind: kind, text: text, width: width, indent: 0, kids: kids))
+    now self.docs = docs
+    index
+
+  fn text(mut self, s: str) -> int:
+    if s == "": return emptyDoc()
+    now self.add("text", s, textWidth(s), [])
+
+  // A comment. A `###` block comment spans lines, and its later lines move
+  // as far as its opening line moved, as a multiline string's do.
+  fn comment(mut self, c: Comment) -> int:
+    // A `// allow:` line at column 1 stays there: only there does it turn a
+    // lint off (tool_output.lsc, `allowedLints`), so indenting it into its block would
+    // silently stop it. The renderer starts its line at
+    // column 1 (fmt_doc.lsc, a comment whose `indent` is 1).
+    if c.col == 1 and allowLine(c.text):
+      mut held = self.docs
+      now self.docs = []
+      at = held.length()
+      now held.push(
+        DocNode(kind: "comment", text: c.text, width: textWidth(c.text), indent: 1, kids: [])
+      )
+      now self.docs = held
+      return at
+    if not c.text.contains("\n"): return now self.add("comment", c.text, textWidth(c.text), [])
+    first = splitLines(c.text).get(0) ?: ""
+    mut docs = self.docs
+    now self.docs = []
+    index = docs.length()
+    now docs.push(
+      DocNode(
+        kind: "block-comment"
+        text: c.text
+        width: textWidth(first)
+        indent: c.col.sub(1, saturate)
+        kids: []
+      )
+    )
+    now self.docs = docs
+    index
+
+  fn concat(mut self, docs: List<int>) -> int:
+    now self.add("concat", "", 0, docs)
+
+  fn nest(mut self, doc: int) -> int:
+    now self.add("nest", "", 0, [doc])
+
+  fn group(mut self, doc: int) -> int:
+    now self.add("group", "", 0, [doc])
+
+  fn breakable(mut self, doc: int) -> int:
+    now self.add("breakable", "", 0, [doc])
+
+  // A group that, to fit, needs only the rest of its line up to the first
+  // place a later group could break: a type-argument list stays whole and
+  // the initializer or arguments after it break instead.
+  fn headGroup(mut self, doc: int) -> int:
+    now self.add("head-group", "", 0, [doc])
+
+  fn ifBreak(mut self, s: str) -> int:
+    now self.add("if-break", s, textWidth(s), [])
+
+  fn ifFlat(mut self, s: str) -> int:
+    now self.add("if-flat", s, textWidth(s), [])
+
+  fn suffix(mut self, s: str) -> int:
+    text = "  " + s
+    now self.add("suffix", text, textWidth(text), [])
+
+  // A multiline string literal, and the indentation of the source line it
+  // opens on: its later lines move as far as that line moved (fmt_doc.lsc,
+  // `reindent`).
+  fn multiline(mut self, s: str, source_indent: int) -> int:
+    first = splitLines(s).get(0) ?: ""
+    mut docs = self.docs
+    now self.docs = []
+    index = docs.length()
+    now docs.push(
+      DocNode(kind: "multiline", text: s, width: textWidth(first), indent: source_indent, kids: [])
+    )
+    now self.docs = docs
+    index
+
+  // ---- Tokens and the layout ----
+
+  fn tok(self, i: int) -> Token:
+    self.tokens.get(i) ?: eofToken()
+
+  fn kindAt(self, i: int) -> str:
+    self.tok(i).kind
+
+  fn block(self, index: int) -> LayoutBlock:
+    self.layout.blocks.get(index) ?: noBlock()
+
+  // The first block that starts at token `i`, or -1.
+  fn blockAt(self, i: int) -> int:
+    (self.blocks_at.get(i) ?: []).get(0) ?: -1
+
+  fn isList(self, i: int) -> bool:
+    self.lists.get(i) ?: false
+
+  fn marked(self, i: int, mark: int) -> bool:
+    (self.marks.get(i) ?: 0).bitAnd(mark) != 0
+
+  // Whether `range` is one of the layout's operator expressions.
+  fn isOperator(self, range: TokenRange) -> bool:
+    for k in self.operators_at.get(range.start) ?: []:
+      if (self.layout.operators.get(k) ?: noRange()).end == range.end: return true
+    false
+
+  // ---- The Rust lsc's `Printer` ----
+
+  fn items(mut self, items: List<TokenRange>, top: bool, protect: bool) -> Fragment:
+    mut docs: List<int> = []
+    let first = "eof"
+    let word = ""
+    let last = "eof"
+    let n = 0
+    for item in items:
+      if n > 0:
+        now docs.push(hardlineDoc())
+        previous = items.get(n.sub(1, saturate)) ?: noRange()
+        // Consecutive imports stay together unless the source parts
+        // them, and so do consecutive constants.
+        imports = top and self.isImport(previous) and self.isImport(item)
+        constants = top and self.isConst(previous) and self.isConst(item)
+        if (
+          (top and not imports and not constants)
+          or self.blankBetween(previous.end.sub(1, saturate), item.start)
+        ):
+          now docs.push(hardlineDoc())
+      if top and self.isImport(item):
+        doc = now self.importLine(item)
+        if n == 0:
+          now first = self.kindAt(item.start)
+          now word = self.tok(item.start).text
+        now last = self.kindAt(item.end.sub(1, saturate))
+        now docs.push(doc)
+        now n = n.add(1, saturate)
+        continue
+      // After another statement, a synthesized leading `(` would be
+      // ambiguous with a call on its final expression. A trailing operator
+      // continues the statement without that parenthesis.
+      trailing_operators = n > 0 and not top and self.isOperator(item)
+      let braced_chain_end = -1
+      if n > 0 and not top:
+        for k in self.expressions_at.get(item.start) ?: []:
+          chain = self.layout.expressions.get(k) ?: noRange()
+          if self.protectChain(chain, item, protect):
+            now braced_chain_end = chain.end
+            break
+      fragment = now self.sequenceWithStatementLayout(
+        item
+        if braced_chain_end >= 0: item.start else: -1
+        protect
+        if trailing_operators: item.start else: -1
+        StatementLayout(trailing_operators: trailing_operators, braced_chain_end: braced_chain_end)
+      )
+      if n == 0:
+        now first = fragment.first
+        now word = fragment.word
+      now last = fragment.last
+      now docs.push(now self.group(fragment.doc))
+      now n = n.add(1, saturate)
+    Fragment(
+      first: first
+      word: word
+      last: last
+      doc: now self.concat(docs)
+      block: false
+      tight: false
+    )
+
+  fn isImport(self, item: TokenRange) -> bool:
+    t = self.tok(item.start)
+    t.kind == "name" and t.text == "import"
+
+  // `const limit = 64`, or
+  // `pub const`, at the top level.
+  fn isConst(self, item: TokenRange) -> bool:
+    t = self.tok(item.start)
+    if t.kind != "name": return false
+    if t.text == "const": return true
+    next = self.tok(item.start.add(1, saturate))
+    if t.text == "pub" and next.kind == "(":
+      // `pub(package) const`
+      after = self.tok(item.start.add(4, saturate))
+      return after.kind == "name" and after.text == "const"
+    t.text == "pub" and next.kind == "name" and next.text == "const"
+
+  // `import a/b as c` and `import a/b.{X, y}` on one line (P0 modules).
+  fn importLine(mut self, item: TokenRange) -> int:
+    mut docs: List<int> = []
+    let in_braces = false
+    let previous = ""
+    let i = item.start
+    while i < item.end:
+      kind = self.kindAt(i)
+      at = i
+      now i = i.add(1, saturate)
+      if kind == ",": continue
+      separator = if:
+        | previous == "" or kind == "/" or kind == "." or kind == "{" or kind == "}": ""
+        | previous == "/" or previous == "." or previous == "{": ""
+        | previous == "name" and kind == "name" and in_braces: ", "
+        | else: " "
+      if kind == "{": now in_braces = true elif kind == "}": now in_braces = false
+      now docs.push(now self.text(separator))
+      now docs.push(now self.token(at, self.tok(at).text))
+      now previous = kind
+    now self.concat(docs)
+
+  fn blankBetween(self, previous: int, next: int) -> bool:
+    // A multiline string ends on a later line than it starts.
+    before = self.tok(previous)
+    start = before.line.add(newlines(before.text), saturate)
+    after = self.tok(next)
+    first_comment = after.leading.get(0)
+    end = (if first_comment is Comment: first_comment.line else: after.line).sub(1, saturate)
+    if start >= end: return false
+    let k = start
+    while k < end:
+      if blankText(self.lines.get(k) ?: ""): return true
+      now k = k.add(1, saturate)
+    false
+
+  // Whether a line strictly between lines `after` and `before` (from 1) of
+  // the source is blank.
+  fn blankLineIn(self, after: int, before: int) -> bool:
+    // `self.lines` holds line n at index n - 1.
+    let k = after
+    while k < before.sub(1, saturate):
+      if blankText(self.lines.get(k) ?: ""): return true
+      now k = k.add(1, saturate)
+    false
+
+  fn leading(mut self, i: int) -> int:
+    mut docs: List<int> = []
+    token = self.tok(i)
+    if token.leading.length() > 0: now docs.push(boundaryDoc())
+    let n = 0
+    for comment in token.leading:
+      now docs.push(now self.comment(comment))
+      now docs.push(hardlineDoc())
+      next_comment = token.leading.get(n.add(1, saturate))
+      next_line = if next_comment is Comment: next_comment.line else: token.line
+      // A `###` block comment ends on a later line than it starts.
+      last_line = comment.line.add(newlines(comment.text), saturate)
+      // Only a blank line of the source between them: the gap a docstring
+      // lifted above its header leaves is none (lexer.lsc, `liftDocstrings`).
+      if (
+        next_line > last_line.add(1, saturate)
+        and token.kind != "eof"
+        and self.blankLineIn(last_line, next_line)
+      ):
+        now docs.push(hardlineDoc())
+      now n = n.add(1, saturate)
+    if docs.length() == 0: return emptyDoc()
+    now self.concat(docs)
+
+  fn trailing(mut self, i: int) -> int:
+    if found := self.tok(i).trailing: return now self.suffix(found.text)
+    emptyDoc()
+
+  fn token(mut self, i: int, spelling: str) -> int:
+    now self.tokenDoc(i, now self.text(self.written(i, spelling)))
+
+  // The spelling a token is written in, once its rewrites are made.
+  fn written(self, i: int, spelling: str) -> str:
+    if self.marked(i, assignmentMark()): return "<="
+    if self.marked(i, statementMark()): return "await"
+    spelling
+
+  fn tokenDoc(mut self, i: int, doc: int) -> int:
+    now self.concat([now self.leading(i), now self.tokenBody(i, doc)])
+
+  // A token's document without the comments above it.
+  fn tokenBody(mut self, i: int, doc: int) -> int:
+    prefix = if self.marked(i, prefixMark()): "await " else: ""
+    open = if self.marked(i, groupedStartMark()): "(" else: ""
+    now self.concat([now self.text(prefix), now self.text(open), doc, now self.trailing(i)])
+
+  // A multiline string keeps its text as written, with `\r\n` read as
+  // `\n`. Each embedded expression is formatted, and an old spelling gets
+  // its new one. Rendering moves its later lines with the line it opens
+  // on, which keeps its value; it is never rebuilt from its value, which
+  // would write its line breaks as `\n` escapes.
+  fn multilineToken(mut self, i: int) -> int:
+    token = self.tok(i)
+    text = token.text.replace("\r\n", "\n")
+    spelling = if token.kind == "interpolated":
+      multilineInterpolated(text, token.parts)
+    elif text.startsWith("r'") or text.startsWith("r#"):
+      "raw" + (text.slice(1, text.length()) ?: "")
+    else:
+      text
+    line = (self.lines.get(token.line.sub(1, saturate)) ?: "").bytes()
+    now self.tokenDoc(i, now self.multiline(spelling, leadingSpaces(line)))
+
+  fn blockFragment(mut self, block: LayoutBlock, preserve_given: bool) -> Fragment:
+    if block.bracketed: return now self.bracketedFragment(block)
+    start = block.span.start
+    // A branch whose only item is a chain, with nothing after the branch,
+    // goes on its own line: indentation bounds the inner chain, so it
+    // needs no parentheses. Before an `else` or a case, the branch stays
+    // inline, and the parentheses keep the inner chain from absorbing it.
+    after = self.tokens.get(block.span.end)
+    continues = after is Token and (after.kind == "else" or after.kind == "|")
+    first_item = block.items.get(0) ?: noRange()
+    starts_chain = (
+      block.items.length() == 1
+      and not continues
+      and (self.expressions_at.get(first_item.start) ?: []).length() > 0
+    )
+    comments = self.dangling.get(start)
+    // A closure as a block's only statement keeps its own line: after a
+    // call's `:`, its `x =>` or `(a, b) =>` would read as the block's
+    // parameters.
+    closure = block.items.length() > 0 and self.closureHead(first_item.start)
+    // A block on its call's line, or in
+    // `{ }`, that an item line follows stays as written, since on indented
+    // lines the item line would chain onto the call. So does one with
+    // comments after its statement, which go on the lines below it.
+    before_item = self.before_item.get(start) ?: false
+    preserve_braces = preserve_given or (before_item and self.tok(start).kind == "{")
+    flat = before_item and not preserve_braces and block.items.length() == 1
+    inline = (
+      flat
+      or (
+        block.inline
+        and block.items.length() == 1
+        and comments is null
+        and not starts_chain
+        and not closure
+      )
+    )
+    items = now self.items(block.items, false, inline)
+    mut body: List<int> = [items.doc]
+    // An empty colon block before an ordinary statement/declaration is
+    // ambiguous with a forgotten indent. Keep explicit empty braces.
+    empty = block.items.length() == 0
+    opening = if empty or preserve_braces: " {" else: ":"
+    if comments is List<Comment>:
+      if not empty: now body.push(hardlineDoc())
+      // Closing-brace comments remain at the end of the body.
+      let n = 0
+      for comment in comments:
+        if n > 0: now body.push(hardlineDoc())
+        now body.push(now self.comment(comment))
+        now n = n.add(1, saturate)
+    mut docs: List<int> = [now self.token(start, opening)]
+    // A call's block's parameters follow its `:` (`each(xs): x =>`).
+    if block.params.end > block.params.start:
+      now docs.push(now self.text(" "))
+      now docs.push((now self.sequence(block.params, -1, false, -1)).doc)
+    if not empty or comments is List<Comment>:
+      let line = hardlineDoc()
+      if flat: now line = now self.text(" ") elif inline: now line = lineDoc()
+      now docs.push(now self.nest(now self.concat([line, now self.concat(body)])))
+    else:
+      now docs.push(forceBreakDoc())
+    if empty:
+      if comments is List<Comment> or self.tok(start).trailing is Comment:
+        now docs.push(hardlineDoc())
+      now docs.push(now self.text("}"))
+    elif preserve_braces:
+      now docs.push(if inline: lineDoc() else: hardlineDoc())
+      now docs.push(now self.text("}"))
+    braced = empty or preserve_braces
+    Fragment(
+      first: if braced: "{" else: ":"
+      word: ""
+      last: if braced: "}" else: items.last
+      doc: now self.concat(docs)
+      block: true
+      tight: false
+    )
+
+  // A block inside brackets, laid
+  // out as a closure in its place is: its `:`, its parameters and
+  // its one statement on the call's line, which wraps only inside
+  // itself, since the parser reads the statement there.
+  fn bracketedFragment(mut self, block: LayoutBlock) -> Fragment:
+    mut docs: List<int> = [now self.token(block.span.start, ":")]
+    if block.params.end > block.params.start:
+      now docs.push(now self.text(" "))
+      now docs.push((now self.sequence(block.params, -1, false, -1)).doc)
+    items = now self.items(block.items, false, false)
+    now docs.push(now self.text(" "))
+    now docs.push(items.doc)
+    Fragment(
+      first: ":"
+      word: ""
+      last: items.last
+      doc: now self.concat(docs)
+      block: true
+      tight: false
+    )
+
+  fn sequence(
+    mut self
+    range: TokenRange
+    own_chain: int
+    protect: bool
+    own_value: int
+  ) -> Fragment:
+    now self.sequenceWithStatementLayout(range, own_chain, protect, own_value, noStatementLayout())
+
+  fn sequenceWithStatementLayout(
+    mut self
+    range: TokenRange
+    own_chain: int
+    protect: bool
+    own_value: int
+    statement: StatementLayout
+  ) -> Fragment:
+    mut stream: List<Fragment> = []
+    let i = range.start
+    while i < range.end:
+      annotation = (self.annotations_at.get(i) ?: []).get(0) ?: -1
+      if annotation >= 0:
+        found = self.layout.annotations.get(annotation) ?: noRange()
+        now stream.push(now self.annotation(found))
+        now i = found.end
+        continue
+      if self.marked(i, dotMark()):
+        previous = (
+          (now stream.pop())
+          ?: Fragment(
+            first: "eof"
+            word: ""
+            last: "eof"
+            doc: emptyDoc()
+            block: false
+            tight: false
+          )
+        )
+        mut docs: List<int> = [previous.doc]
+        if self.marked(i, groupedDotMark()): now docs.push(now self.text(")"))
+        let standalone = false
+        let suffix = self.tok(i.sub(1, saturate)).trailing is Comment
+        for k in [i, i.add(1, saturate)]:
+          token = self.tok(k)
+          for comment in token.leading:
+            now docs.push(boundaryDoc())
+            now docs.push(now self.comment(comment))
+            now standalone = true
+          if found := token.trailing:
+            if standalone or suffix:
+              now docs.push(boundaryDoc())
+              now docs.push(now self.comment(found))
+              now standalone = true
+            else:
+              now docs.push(now self.suffix(found.text))
+              now suffix = true
+        if standalone and i.add(2, saturate) < range.end: now docs.push(boundaryDoc())
+        now stream.push(Fragment(...previous, doc: now self.concat(docs)))
+        now i = i.add(2, saturate)
+        continue
+      // A collection `if` with an `elif` or `else`,
+      // or written with `|` arms, is laid out as a whole.
+      if found_chain := self.collection_chains.get(i):
+        if (
+          found_chain.end <= range.end
+          and (found_chain.arms.length() > 1 or found_chain.pipe_colon >= 0)
+        ):
+          now stream.push(now self.collectionChain(i, found_chain, protect))
+          now i = found_chain.end
+          continue
+      // An arm on lines of its own stays on its own lines, one level in,
+      // when it holds an `if` expression's `elif` or `else` that starts a
+      // line, or holds an `if` and one follows it: on its clause's line,
+      // that `else` could line up with the clause's `if` as well as its
+      // own. A collection `if`'s never starts a line once formatted.
+      arm_end = self.collection_arms.get(i) ?: -1
+      if i != range.start and arm_end >= 0 and arm_end <= range.end and self.tok(i).first:
+        let line_else = false
+        let has_if = false
+        let k = i
+        while k < arm_end:
+          if self.expressionElse(k): now line_else = true
+          if self.kindAt(k) == "if": now has_if = true
+          now k = k.add(1, saturate)
+        if has_if and arm_end < self.tokens.length() and self.expressionElse(arm_end):
+          now line_else = true
+        if line_else:
+          inner = now self.sequence(TokenRange(start: i, end: arm_end), -1, protect, -1)
+          doc = now self.nest(now self.concat([hardlineDoc(), inner.doc]))
+          now stream.push(Fragment(...inner, doc: doc, block: false, tight: true))
+          now i = arm_end
+          continue
+      block_index = self.blockAt(i)
+      if block_index >= 0:
+        found = self.block(block_index)
+        preserve = statement.braced_chain_end >= 0 and found.span.end <= statement.braced_chain_end
+        now stream.push(now self.blockFragment(found, preserve))
+        now i = found.span.end
+        continue
+      if own_value != i:
+        let value = noRange()
+        let has_value = false
+        for k in self.operators_at.get(i) ?: []:
+          candidate = self.layout.operators.get(k) ?: noRange()
+          if candidate.end <= range.end:
+            now value = candidate
+            now has_value = true
+            break
+        wrapped = (
+          has_value
+          and self.kindAt(i) == "("
+          and self.delimiterEnd(i).add(1, saturate) == value.end
+        )
+        if has_value and not wrapped:
+          inner = now self.sequence(value, -1, false, i)
+          doc = now self.group(
+            now self.concat(
+              [
+                now self.ifBreak("(")
+                now self.nest(now self.concat([softlineDoc(), inner.doc]))
+                softlineDoc()
+                now self.ifBreak(")")
+              ]
+            )
+          )
+          now stream.push(Fragment(...inner, doc: doc))
+          now i = value.end
+          continue
+      chain_index = if own_chain != i: (self.expressions_at.get(i) ?: []).get(0) ?: -1 else: -1
+      if chain_index >= 0:
+        chain = self.layout.expressions.get(chain_index) ?: noRange()
+        inner = now self.sequence(chain, i, false, -1)
+        // A colon branch would absorb a following operator/postfix.
+        // Parentheses preserve the original braced expression boundary.
+        wrap = self.protectChain(chain, range, protect)
+        if wrap:
+          now stream.push(now self.parenthesized(inner))
+        else:
+          now stream.push(Fragment(...inner, doc: now self.group(inner.doc)))
+        now i = chain.end
+        continue
+      if self.delimiter(i):
+        end = self.delimiterEnd(i)
+        // `fn name[]` holds no capabilities, as `fn name` does, so the empty
+        // list goes. Only in a declaration: at a call,
+        // `f[]()` passes none, which differs from `f()`.
+        open = self.tok(i)
+        close = self.tok(end)
+        empty_capabilities = (
+          open.kind == "["
+          and end == i.add(1, saturate)
+          and i >= 2
+          and self.kindAt(i.sub(1, saturate)) == "name"
+          and self.kindAt(i.sub(2, saturate)) == "fn"
+          and open.leading.length() == 0
+          and open.trailing is null
+          and close.leading.length() == 0
+          and close.trailing is null
+        )
+        if empty_capabilities:
+          now i = end.add(1, saturate)
+          continue
+        // `task(stack: n) f(x)`: the options hold to `task`, as a call's
+        // arguments hold to its name.
+        task_options = (
+          open.kind == "("
+          and i >= 1
+          and self.kindAt(i.sub(1, saturate)) == "task"
+          and self.kindAt(i.add(1, saturate)) == "name"
+          and self.kindAt(i.add(2, saturate)) == ":"
+        )
+        now stream.push(
+          Fragment(
+            first: open.kind
+            word: open.text
+            last: close.kind
+            doc: now self.delimited(i, end)
+            block: false
+            tight: open.kind == "<" or task_options
+          )
+        )
+        now i = end.add(1, saturate)
+        continue
+      token = self.tok(i)
+      text = token.text
+      if text.contains("\n") and (token.kind == "string" or token.kind == "interpolated"):
+        doc = now self.multilineToken(i)
+        now stream.push(tokenFragment(token.kind, text, doc))
+        now i = i.add(1, saturate)
+        continue
+      spelling = if:
+        | token.kind == "string" and text.startsWith("\""): stringSpelling(dataText(token.data))
+        | token.kind == "string" and text.startsWith("f'"): formatSpelling(dataText(token.data))
+        // A raw string keeps its source spelling byte for byte, with the
+        // old `r` prefix written as `raw`.
+        | token.kind == "string" and text.startsWith("raw"):
+          text
+        | token.kind == "string": "raw" + (text.slice(1, text.length()) ?: "")
+        | token.kind == "interpolated": interpolatedSpelling(token.parts)
+        // So does a char literal, with `c` written as `char`.
+        | token.kind == "int" and text.startsWith("c'"):
+          "char" + (text.slice(1, text.length()) ?: "")
+        | token.kind == "...": "..."
+        | else: text
+      // `await` is contextual in the lexer, but a bare wait spaces like the
+      // prefix `<=`, including before a grouped operand.
+      kind = if self.marked(i, statementMark()): "<=" else: token.kind
+      let doc = now self.token(i, spelling)
+      // A chain line starts its own line,
+      // at its statement's indentation, after the block above.
+      if self.chain_dots.get(i) ?: false:
+        now doc = now self.concat([hardlineDoc(), doc])
+      now stream.push(tokenFragment(kind, if kind == "name": text else: "", doc))
+      now i = i.add(1, saturate)
+    now self.document(stream, own_value >= 0, statement.trailing_operators)
+
+  // `@name` or `@name(args)`, then a line break when its item starts the
+  // next line in the source, else one space (Catalog C0).
+  fn annotation(mut self, range: TokenRange) -> Fragment:
+    name = range.start.add(1, saturate)
+    mut docs: List<int> = [
+      now self.token(range.start, "@")
+      now self.token(name, self.tok(name).text)
+    ]
+    if range.end > name.add(1, saturate):
+      now docs.push(now self.delimited(name.add(1, saturate), range.end.sub(1, saturate)))
+    now docs.push(if self.tok(range.end).first: hardlineDoc() else: now self.text(" "))
+    Fragment(
+      first: "@"
+      word: ""
+      last: "@"
+      doc: now self.concat(docs)
+      block: false
+      tight: false
+    )
+
+  // The collection `if` chain at token `start`,
+  // which has an `elif` or `else` or is written with `|` arms: on one line
+  // when `chainOneLine` says so and it fits, else with `|` arms, each on
+  // its own line two spaces in from the `if`'s line.
+  fn collectionChain(mut self, start: int, chain: CollectionChain, protect: bool) -> Fragment:
+    arms = self.chainArms(chain)
+    // `if:` with one `| a: x` arm is the tree of `if a: x`.
+    only = arms.get(0) ?: noArm()
+    if (
+      arms.length() == 1
+      and only.cond.start >= 0
+      and chain.pipe_colon >= 0
+      and not self.commented(chain.pipe_colon)
+      and not self.commented(only.head.start)
+    ):
+      item = now self.sequence(only.item, -1, protect, -1)
+      cond_doc = (now self.sequence(only.cond, -1, protect, -1)).doc
+      doc = now self.concat(
+        [
+          now self.token(start, "if")
+          now self.text(" ")
+          cond_doc
+          now self.token(only.colon, ":")
+          now self.text(" ")
+          item.doc
+        ]
+      )
+      return Fragment(first: "if", word: "", last: item.last, doc: doc, block: false, tight: false)
+    one_line = self.chainOneLine(start, chain, protect)
+    mut body: List<int> = []
+    let last = "if"
+    for arm in arms:
+      now body.push(if one_line: lineDoc() else: hardlineDoc())
+      now body.push(now self.chainHead(arm, one_line))
+      if arm.cond.start >= 0: now body.push((now self.sequence(arm.cond, -1, protect, -1)).doc)
+      now body.push(now self.token(arm.colon, ":"))
+      item = now self.sequence(arm.item, -1, protect, -1)
+      now last = item.last
+      // An item that is itself laid out with arms starts on the arm's
+      // line, as `| a: if:`, with its arms below.
+      let arms_below = false
+      if inner := self.collection_chains.get(arm.item.start):
+        now arms_below = (
+          inner.end == arm.item.end
+          and not self.chainOneLine(arm.item.start, inner, protect)
+        )
+      if arms_below:
+        now body.push(now self.concat([now self.text(" "), item.doc]))
+      else:
+        now body.push(now self.group(now self.nest(now self.concat([lineDoc(), item.doc]))))
+    keyword = now self.concat([now self.text("if"), now self.trailing(start)])
+    let colon = emptyDoc()
+    if one_line:
+      now colon = now self.ifBreak(":")
+    elif chain.pipe_colon >= 0:
+      now colon = now self.token(chain.pipe_colon, ":")
+    else:
+      now colon = now self.text(":")
+    chain_doc = now self.concat([keyword, colon, now self.nest(now self.concat(body))])
+    shown = if one_line: now self.group(chain_doc) else: chain_doc
+    prefix = if self.marked(start, prefixMark()): "await " else: ""
+    doc = now self.concat([now self.leading(start), now self.text(prefix), shown])
+    Fragment(first: "if", word: "", last: last, doc: doc, block: false, tight: false)
+
+  // Whether the chain at `start` goes on one line when it fits: one
+  // condition and an `else`, no comment inside, no `if` in an arm outside
+  // brackets, and not itself in the arm of a collection `if` with no
+  // `else`.
+  fn chainOneLine(self, start: int, chain: CollectionChain, protect: bool) -> bool:
+    arms = self.chainArms(chain)
+    if arms.length() != 2: return false
+    first = arms.get(0) ?: noArm()
+    second = arms.get(1) ?: noArm()
+    if first.cond.start < 0 or second.cond.start >= 0: return false
+    if self.chainComment(start, chain.end): return false
+    if self.holdsIf(first.item, protect) or self.holdsIf(second.item, protect): return false
+    not self.inOpenArm(start)
+
+  // The chain's arms, with an `else` arm whose item is a whole chain of
+  // its own, `else: if b: y`, read as that chain's arms, unless a token
+  // that this drops has a comment.
+  fn chainArms(self, chain: CollectionChain) -> List<ChainArm>:
+    mut arms = chain.arms
+    let going = true
+    while going:
+      now going = false
+      if arms.length() > 0:
+        last = arms.get(arms.length().sub(1, saturate)) ?: noArm()
+        if last.cond.start < 0:
+          if inner := self.collection_chains.get(last.item.start):
+            if inner.end == last.item.end and not self.dropsComment(last, inner):
+              now arms.pop()
+              for arm in inner.arms:
+                now arms.push(arm)
+              now going = true
+    arms
+
+  // Whether reading the `else` arm `last` as the arms of `inner` drops a
+  // token with a comment: its `else` (and `|`), its `:`, the inner `if`,
+  // and the inner `if`'s `:` before `|` arms.
+  fn dropsComment(self, last: ChainArm, inner: CollectionChain) -> bool:
+    let k = last.head.start
+    while k < last.head.end:
+      if self.commented(k): return true
+      now k = k.add(1, saturate)
+    if self.commented(last.colon) or self.commented(last.item.start): return true
+    inner.pipe_colon >= 0 and self.commented(inner.pipe_colon)
+
+  // What goes before an arm's condition, or before the `else` arm's `:`.
+  fn chainHead(mut self, arm: ChainArm, one_line: bool) -> int:
+    at = arm.head.start
+    kind = self.kindAt(at)
+    bar = if one_line: now self.ifBreak("| ") else: now self.text("| ")
+    mut docs: List<int> = []
+    if kind == "if":
+      now docs.push(bar)
+    elif kind == "elif":
+      now docs.push(now self.token(at, "|"))
+      now docs.push(now self.text(" "))
+    elif kind == "else":
+      now docs.push(now self.leading(at))
+      now docs.push(bar)
+      now docs.push(now self.text("else"))
+      now docs.push(now self.trailing(at))
+    elif one_line:
+      now docs.push(bar)
+    else:
+      now docs.push(now self.token(at, "|"))
+      now docs.push(now self.text(" "))
+    if arm.cond.start < 0 and kind == "|":
+      now docs.push(now self.token(at.add(1, saturate), "else"))
+    now self.concat(docs)
+
+  // Whether a comment sits inside the chain from token `start` to `end`:
+  // any but one on the lines above it or after its last token.
+  fn chainComment(self, start: int, end: int) -> bool:
+    let i = start
+    while i < end:
+      token = self.tok(i)
+      if i != start and token.leading.length() > 0: return true
+      if i.add(1, saturate) != end and token.trailing is Comment: return true
+      now i = i.add(1, saturate)
+    false
+
+  // Whether the tokens hold an `if` outside brackets. An item that is a
+  // whole `if` expression that `sequence` reaches directly and writes in
+  // parentheses (`protectChain`), as `if b { 1 } else { 2 }` becomes
+  // `(if b: 1 else: 2)`, holds none, as that written in parentheses
+  // doesn't; one inside an operator counts.
+  fn holdsIf(self, range: TokenRange, protect: bool) -> bool:
+    if self.wholeIf(range, protect): return false
+    let depth = 0
+    let i = range.start
+    while i < range.end:
+      kind = self.kindAt(i)
+      if kind == "(" or kind == "[" or kind == "{":
+        now depth = depth.add(1, saturate)
+      elif kind == ")" or kind == "]" or kind == "}":
+        now depth = depth.sub(1, saturate)
+      elif kind == "if" and depth == 0:
+        return true
+      now i = i.add(1, saturate)
+    false
+
+  // Whether `range` is one `if` expression that `sequence` reaches
+  // directly, no collection chain or operator starting there, and writes
+  // in parentheses (`holdsIf`).
+  fn wholeIf(self, range: TokenRange, protect: bool) -> bool:
+    start = range.start
+    if self.kindAt(start) != "if" or self.collection_chains.has(start): return false
+    for k in self.operators_at.get(start) ?: []:
+      value = self.layout.operators.get(k) ?: noRange()
+      if value.end <= range.end: return false
+    index = (self.expressions_at.get(start) ?: []).get(0) ?: -1
+    chain = self.layout.expressions.get(index) ?: return false
+    chain.end == range.end and self.protectChain(chain, range, protect)
+
+  // Whether token `at` is in the arm of a collection `if` with no `elif`
+  // or `else`, outside brackets.
+  fn inOpenArm(self, at: int) -> bool:
+    for start, outer in self.collection_chains:
+      if outer.arms.length() == 1:
+        arm = outer.arms.get(0) ?: noArm()
+        if (
+          arm.cond.start >= 0
+          and arm.item.start <= at
+          and at < arm.item.end
+          and self.depth(TokenRange(start: arm.item.start, end: at)) == 0
+          and not self.merged(start, arm)
+        ):
+          return true
+    false
+
+  // Whether the arm `arm` of the chain at `start` is written as an arm of
+  // another chain, whose `else: if b: y` reads as `| b: y` (`chainArms`):
+  // an `else` on an arm's line joins the `if` inside the arm, so the arm
+  // is not open.
+  fn merged(self, start: int, arm: ChainArm) -> bool:
+    for other, chain in self.collection_chains:
+      if other == start: continue
+      for found in self.chainArms(chain):
+        if found.colon == arm.colon and found.item.start == arm.item.start: return true
+    false
+
+  // The brackets the tokens open and leave open.
+  fn depth(self, range: TokenRange) -> int:
+    let depth = 0
+    let i = range.start
+    while i < range.end:
+      kind = self.kindAt(i)
+      if kind == "(" or kind == "[" or kind == "{":
+        now depth = depth.add(1, saturate)
+      elif kind == ")" or kind == "]" or kind == "}":
+        now depth = depth.sub(1, saturate)
+      now i = i.add(1, saturate)
+    depth
+
+  // Whether token `i` carries a comment.
+  fn commented(self, i: int) -> bool:
+    token = self.tok(i)
+    token.leading.length() > 0 or token.trailing is Comment
+
+  // Whether token `k` is an `if` expression's `elif` or `else` that starts
+  // a line: a collection `if`'s never starts one once formatted.
+  fn expressionElse(self, k: int) -> bool:
+    t = self.tok(k)
+    t.first and (t.kind == "else" or t.kind == "elif") and not self.collection_elses.has(k)
+
+  fn parenthesized(mut self, inner: Fragment) -> Fragment:
+    doc = now self.group(
+      now self.concat(
+        [
+          now self.text("(")
+          now self.nest(now self.concat([softlineDoc(), now self.group(inner.doc)]))
+          softlineDoc()
+          now self.text(")")
+        ]
+      )
+    )
+    Fragment(first: "(", word: "", last: ")", doc: doc, block: false, tight: false)
+
+  fn delimiter(self, i: int) -> bool:
+    kind = self.kindAt(i)
+    kind == "(" or kind == "[" or ((kind == "<" or kind == "{") and self.isList(i))
+
+  // Whether a closure literal starts at token `i`: `x =>`,
+  // `(a, b) =>` or `=>`, which
+  // after a call's `:` is the block's empty parameter list.
+  fn closureHead(self, i: int) -> bool:
+    if i >= self.tokens.length(): return false
+    kind = self.kindAt(i)
+    if isName(kind): return self.kindAt(i.add(1, saturate)) == "=>"
+    if kind == "(": return self.kindAt(self.delimiterEnd(i).add(1, saturate)) == "=>"
+    kind == "=>"
+
+  fn delimiterEnd(self, start: int) -> int:
+    mut closes: List<str> = []
+    let i = start
+    while i < self.tokens.length():
+      kind = self.kindAt(i)
+      if self.delimiter(i):
+        now closes.push(
+          if:
+            | kind == "(": ")"
+            | kind == "[": "]"
+            | kind == "{": "}"
+            | else: ">"
+        )
+      elif (closes.last() ?: "") == kind:
+        now closes.pop()
+        if closes.length() == 0: return i
+      now i = i.add(1, saturate)
+    // The parser checked delimiter balance.
+    self.tokens.length().sub(1, saturate)
+
+  fn delimited(mut self, start: int, end: int) -> int:
+    list = self.isList(start)
+    newline_items = self.layout.list_items.get(start)
+    mut split: List<TokenRange> = []
+    let from = start.add(1, saturate)
+    let i = from
+    while i < end:
+      block_index = self.blockAt(i)
+      if block_index >= 0:
+        now i = self.block(block_index).span.end
+        continue
+      if self.delimiter(i):
+        now i = self.delimiterEnd(i).add(1, saturate)
+        continue
+      if self.kindAt(i) == ",":
+        now split.push(TokenRange(start: from, end: i))
+        now from = i.add(1, saturate)
+      now i = i.add(1, saturate)
+    if from < end: now split.push(TokenRange(start: from, end: end))
+    parts = if newline_items is List<TokenRange>: newline_items else: split
+    newline = newline_items is List<TokenRange>
+    mut body: List<int> = []
+    let n = 0
+    for part in parts:
+      if n > 0: now body.push(lineDoc())
+      // The old comma separators bounded a wrapped operator expression.
+      // Newline-separated items instead need the normal parentheses to
+      // keep a line-leading operator attached to its original item.
+      own_value = if newline: -1 else: part.start
+      protect = self.kindAt(start) == "["
+      now body.push((now self.sequence(part, -1, protect, own_value)).doc)
+      last = n.add(1, saturate) == parts.length()
+      comma_after = self.kindAt(part.end) == ","
+      if not last or list or comma_after:
+        comma = if:
+          | newline and last: emptyDoc()
+          | (
+            newline
+            and self.ambiguousItemStart(parts.get(n.add(1, saturate)) ?: noRange(), protect)
+          ):
+            now self.text(",")
+          | newline: now self.ifFlat(",")
+          | last: now self.ifBreak(",")
+          | else: now self.text(",")
+        if comma_after:
+          at = part.end
+          now body.push(now self.leading(at))
+          now body.push(comma)
+          removed_close = self.removed_closes.get(at) ?: false
+          let moved = false
+          if after := self.tok(at).trailing:
+            if self.tok(at).first or removed_close:
+              now body.push(hardlineDoc())
+              now body.push(now self.comment(after))
+              now moved = true
+          if not moved: now body.push(now self.trailing(at))
+        else:
+          now body.push(comma)
+      now n = n.add(1, saturate)
+    for comment in self.tok(end).leading:
+      if body.length() > 0: now body.push(hardlineDoc())
+      now body.push(now self.comment(comment))
+    // The comments above the opening bracket stay out of the group: a
+    // comment inside it would measure as not fitting, and break a
+    // destructuring `(a, b) = f(x)` that fits its line.
+    lead = now self.leading(start)
+    opener = now self.tokenBody(start, now self.text(self.written(start, self.tok(start).text)))
+    mut docs: List<int> = [opener]
+    // A `~` group keeps its spelling: `f~`, then one argument per line,
+    // one level in, and no `)` (groups.lsc). `lsc fmt` never turns a
+    // group into `( )` or `( )` into a group. It is no group of the
+    // printer's: the group around it breaks anyway, and one before it
+    // on the line, as `(a, b) = f~`, measures only up to the `~`.
+    if isGroupOpen(self.tok(start)):
+      now docs.push(now self.nest(now self.concat([hardlineDoc(), now self.concat(body)])))
+      return now self.concat([lead, now self.concat(docs)])
+    if body.length() > 0:
+      now docs.push(now self.nest(now self.concat([softlineDoc(), now self.concat(body)])))
+      now docs.push(softlineDoc())
+    now docs.push(now self.text(self.tok(end).text))
+    now docs.push(now self.trailing(end))
+    // A long signature breaks in its parameter list, not in the shorter
+    // type parameter or capability list before it.
+    if self.parameters.get(start) ?: false:
+      return now self.concat([lead, now self.breakable(now self.concat(docs))])
+    if self.kindAt(start) == "<":
+      return now self.concat([lead, now self.headGroup(now self.concat(docs))])
+    now self.concat([lead, now self.group(now self.concat(docs))])
+
+  // A wrapped operator or ordinary `if` can start with an inserted `(`.
+  // Keep a comma before either, as well as before an explicit prefix,
+  // and before a case, `.read`: inside brackets, a line that starts with
+  // `.` continues the line above (M19).
+  fn ambiguousItemStart(self, part: TokenRange, protect: bool) -> bool:
+    kind = self.kindAt(part.start)
+    if kind == "-" or kind == "+" or kind == "(" or kind == "[" or kind == ".": return true
+    if (self.operators_at.get(part.start) ?: []).length() > 0: return true
+    for k in self.expressions_at.get(part.start) ?: []:
+      if self.protectChain(self.layout.expressions.get(k) ?: noRange(), part, protect): return true
+    false
+
+  fn protectChain(self, chain: TokenRange, range: TokenRange, protect: bool) -> bool:
+    if protect: return true
+    if chain.end >= range.end: return false
+    kind = self.kindAt(chain.end)
+    kind != "," and kind != ")" and kind != "]"
+
+  fn document(
+    mut self
+    stream: List<Fragment>
+    break_operators: bool
+    trailing_operators: bool
+  ) -> Fragment:
+    head = stream.first() ?: emptyFragment()
+    tail = stream.last() ?: emptyFragment()
+    doc = now self.operands(stream, 0, stream.length(), break_operators, trailing_operators)
+    Fragment(
+      first: head.first
+      word: head.word
+      last: tail.last
+      doc: doc
+      block: false
+      tight: false
+    )
+
+  // The precedence of `stream[i]` as a binary operator that a line may
+  // break before, or -1.
+  fn operatorAt(self, stream: List<Fragment>, from: int, i: int, break_operators: bool) -> int:
+    fragment = stream.get(i) ?: emptyFragment()
+    if (
+      break_operators
+      and i > from
+      and not fragment.block
+      and not fragment.tight
+      and binaryOperator(stream, i)
+    ):
+      return precedence(fragment.first, fragment.word)
+    -1
+
+  // Lays out `stream[from..to]` with one group per precedence level: a
+  // long expression breaks before its loosest operators first, and an
+  // operand breaks inside only if it still does not fit, so `a or c == 95`
+  // keeps the comparison whole.
+  fn operands(
+    mut self
+    stream: List<Fragment>
+    from: int
+    to: int
+    break_operators: bool
+    trailing_operators: bool
+  ) -> int:
+    let loosest = -1
+    let i = from
+    while i < to:
+      level = self.operatorAt(stream, from, i, break_operators)
+      if level >= 0 and (loosest < 0 or level < loosest): now loosest = level
+      now i = i.add(1, saturate)
+    mut docs: List<int> = []
+    let segment = from
+    now i = from
+    while i < to:
+      fragment = stream.get(i) ?: emptyFragment()
+      split = loosest >= 0 and self.operatorAt(stream, from, i, break_operators) == loosest
+      if split:
+        part = now self.operands(stream, segment, i, break_operators, trailing_operators)
+        now docs.push(now self.group(part))
+        if trailing_operators:
+          now docs.push(now self.text(" "))
+          now docs.push(fragment.doc)
+          now segment = i.add(1, saturate)
+        else:
+          now segment = i
+      if loosest < 0:
+        if i > from and not fragment.block and not fragment.tight:
+          // `| else:` is one case head: no break after its `|`.
+          previous = stream.get(i.sub(1, saturate)) ?: emptyFragment()
+          if (fragment.first == "else" or fragment.first == "elif") and previous.last != "|":
+            now docs.push(lineDoc())
+          elif spacedBefore(stream, i):
+            now docs.push(now self.text(" "))
+        now docs.push(fragment.doc)
+      elif split:
+        now docs.push(lineDoc())
+      now i = i.add(1, saturate)
+    if loosest >= 0:
+      part = now self.operands(stream, segment, to, break_operators, trailing_operators)
+      now docs.push(now self.group(part))
+    now self.concat(docs)
+
+fn emptyFragment() -> Fragment:
+  Fragment(first: "eof", word: "", last: "eof", doc: emptyDoc(), block: false, tight: false)
+
+// A token's fragment: its kind, and its text if it is a name.
+fn tokenFragment(kind: str, word: str, doc: int) -> Fragment:
+  Fragment(first: kind, word: word, last: kind, doc: doc, block: false, tight: false)
+
+// The number of line breaks in `text`.
+fn newlines(text: str) -> int:
+  bytes = text.bytes()
+  let n = 0
+  let k = 0
+  while k < bytes.length():
+    if byteAt(bytes, k) == 10: now n = n.add(1, saturate)
+    now k = k.add(1, saturate)
+  n
+
+fn tokenKind(tokens: List<Token>, i: int) -> str:
+  (tokens.get(i) ?: eofToken()).kind
+
+fn dataText(data: Bytes) -> str:
+  text = data.text()
+  if text is str: text else: ""
+
+fn isName(kind: str) -> bool:
+  kind == "name"
+
+fn spacedBefore(stream: List<Fragment>, i: int) -> bool:
+  current = (stream.get(i) ?: emptyFragment()).first
+  previous = (stream.get(i.sub(1, saturate)) ?: emptyFragment()).last
+  // A case, `.read`, after an operator or a keyword, as in `= .read`,
+  // `| .write`, `return .read` and `v catch .none`: a leading dot names a
+  // member of the type expected there, so it is a word of its own.
+  if current == "." and i > 0:
+    before = stream.get(i.sub(1, saturate)) ?: emptyFragment()
+    if (
+      leadingDotAfter(previous)
+      or (endsWithCatch(before) and catchOperator(stream, i.sub(1, saturate)))
+    ):
+      return true
+  if (
+    current == ":"
+    or current == ","
+    or current == ")"
+    or current == "]"
+    or current == "."
+    or current == ".."
+    or current == "?."
+    or current == "!"
+    or current == "?"
+  ):
+    return false
+  if previous == "." or previous == ".." or previous == "?." or previous == "@": return false
+  // `...xs`: a spread or rest is one word.
+  if previous == "...":
+    return false
+  if current == "<" and previous == "..": return false
+  if (
+    previous == "<"
+    and i >= 2
+    and (stream.get(i.sub(2, saturate)) ?: emptyFragment()).last == ".."
+  ):
+    return false
+  if previous == "-" and unaryMinus(stream, i.sub(1, saturate)): return false
+  // `v catch (a + 1) * 2`: the operator `catch` keeps its space, so it
+  // does not read as a call.
+  if (
+    (current == "(" or current == "[")
+    and endsWithCatch(stream.get(i.sub(1, saturate)) ?: emptyFragment())
+    and catchOperator(stream, i.sub(1, saturate))
+  ):
+    return true
+  if current == "(":
+    return not (isName(previous) or previous == ")" or previous == "]" or previous == ">")
+  if current == "[":
+    // `it "waits" [clock]:`: a test block's text, then its capabilities.
+    head = stream.get(0) ?: emptyFragment()
+    if (
+      i == 2
+      and head.first == "name"
+      and (head.word == "describe" or head.word == "it")
+      and (stream.get(1) ?: emptyFragment()).first == "string"
+    ):
+      return true
+    return (
+      not (
+        isName(previous)
+        or previous == ")"
+        or previous == "]"
+        or previous == "string"
+        or previous == "interpolated"
+        or previous == ">"
+      )
+    )
+  true
+
+fn unaryMinus(stream: List<Fragment>, i: int) -> bool:
+  if i == 0: return true
+  last = stream.get(i.sub(1, saturate)) ?: emptyFragment()
+  // `v catch -1`: `catch` after an operand is an operator.
+  if endsWithCatch(last) and i >= 2:
+    before = (stream.get(i.sub(2, saturate)) ?: emptyFragment()).last
+    if endsOperand(before) or before == "string" or before == "interpolated": return true
+  not endsOperand(last.last)
+
+// Whether a token of kind `kind` ends
+// an operand, for a `-` after it.
+fn endsOperand(kind: str) -> bool:
+  (
+    isName(kind)
+    or kind == "int"
+    or kind == "unit-int"
+    or kind == "float"
+    or kind == ")"
+    or kind == "]"
+    or kind == "}"
+  )
+
+// Whether `fragment` is the name `catch` alone, where the
+// operator stands (the Rust lsc tested the fragment's last
+// token; a fragment here keeps only its first token's word).
+fn endsWithCatch(fragment: Fragment) -> bool:
+  fragment.first == "name" and fragment.last == "name" and fragment.word == "catch"
+
+// `catch` is the operator only after an operand, as
+// the parser's `catchExpr` reads it; elsewhere it is
+// a name, so `[catch, -catch]` keeps its spacing.
+fn catchOperator(stream: List<Fragment>, i: int) -> bool:
+  fragment = stream.get(i) ?: emptyFragment()
+  if not (fragment.first == "name" and fragment.word == "catch") or i == 0: return false
+  previous = (stream.get(i.sub(1, saturate)) ?: emptyFragment()).last
+  (
+    isName(previous)
+    or previous == "int"
+    or previous == "float"
+    or previous == "string"
+    or previous == "interpolated"
+    or previous == ")"
+    or previous == "]"
+    or previous == "}"
+    or previous == "!"
+    or previous == "true"
+    or previous == "false"
+    or previous == "null"
+    or previous == "End"
+  )
+
+// Binding strength of a binary operator: lower binds more loosely.
+fn precedence(kind: str, word: str) -> int:
+  if:
+    | kind == "|": 0
+    | kind == "?:": 1
+    // `catch` binds tighter than `?:` (the parser's `catchExpr`).
+    | kind == "name" and word == "catch":
+      2
+    | kind == "or": 3
+    | kind == "and": 4
+    | kind == "==" or kind == "!=" or kind == "<" or kind == "<=" or kind == ">" or kind == ">=": 5
+    | kind == "is" or kind == "fits": 5
+    | kind == "+" or kind == "-": 6
+    | else: 7
+
+fn binaryOperator(stream: List<Fragment>, i: int) -> bool:
+  fragment = stream.get(i) ?: emptyFragment()
+  first = fragment.first
+  if first == "<" and i > 0 and (stream.get(i.sub(1, saturate)) ?: emptyFragment()).last == "..":
+    return false
+  if (
+    first == "+"
+    or first == "*"
+    or first == "/"
+    or first == "%"
+    or first == "=="
+    or first == "!="
+    or first == "<"
+    or first == "<="
+    or first == ">"
+    or first == ">="
+    or first == "and"
+    or first == "or"
+    or first == "?:"
+    or first == "is"
+    or first == "fits"
+    or first == "|"
+  ):
+    return true
+  if first == "name" and fragment.word == "as": return true
+  if catchOperator(stream, i): return true
+  first == "-" and not unaryMinus(stream, i)
+
+// Characters `lsc fmt` writes as `\u{...}`, so a formatted literal never
+// hides one. Every other character is written as itself, including one
+// the source spelled with `\u{...}`. The sets are Unicode 17.0.0's, the
+// version docs/m23-strings.md pins:
+// 1. controls (Cc);
+// 2. every format character (Cf), the tag characters included;
+// 3. every space separator (Zs) but U+0020, and the line and paragraph
+//    separators (Zl, Zp);
+// 4. the variation selectors, and the other default-ignorable fillers;
+// 5. private-use characters (Co) and noncharacters.
+fn invisible(n: int) -> bool:
+  // Cc, then the noncharacters: U+FDD0..U+FDEF, and the last two of every
+  // plane.
+  if n < 32 or (n >= 127 and n <= 159):
+    return true
+  if (n >= 64976 and n <= 65007) or n.bitAnd(65534) == 65534: return true
+  ranges = [
+    // Cf.
+    (173, 173),
+    (1536, 1541),
+    (1564, 1564),
+    (1757, 1757),
+    (1807, 1807),
+    (2192, 2193),
+    (2274, 2274),
+    (6158, 6158),
+    (8203, 8207),
+    (8234, 8238),
+    (8288, 8303),
+    (65279, 65279),
+    (65529, 65531),
+    (69821, 69821),
+    (69837, 69837),
+    (78896, 78911),
+    (113824, 113827),
+    (119155, 119162),
+    (917505, 917505),
+    (917536, 917631),
+    // Zs other than U+0020, then Zl and Zp.
+    (160, 160),
+    (5760, 5760),
+    (8192, 8202),
+    (8239, 8239),
+    (8287, 8287),
+    (12288, 12288),
+    (8232, 8233),
+    // Variation selectors, the combining grapheme joiner and the Hangul
+    // and Khmer fillers (Default_Ignorable_Code_Point).
+    (847, 847),
+    (4447, 4448),
+    (6068, 6069),
+    (6155, 6159),
+    (12644, 12644),
+    (65024, 65039),
+    (65440, 65440),
+    (917760, 917999),
+    // Co.
+    (57344, 63743),
+    (983040, 1114111)
+  ]
+  for range in ranges:
+    (low, high) = range
+    if n >= low and n <= high: return true
+  false
+
+// `n` in lowercase hex, with no leading zeros.
+fn hexDigitsOf(n: int) -> str:
+  digits = "0123456789abcdef".bytes()
+  mut reversed = Bytes.withCapacity(8)
+  let value = n
+  while true:
+    now reversed.push(byteAt(digits, value.bitAnd(15)).to(uint8, wrap))
+    now value = value.shiftRight(4)
+    if value == 0: break
+  mut out = Bytes.withCapacity(8)
+  let k = reversed.length()
+  while k > 0:
+    now k = k.sub(1, saturate)
+    now out.push(byteAt(reversed, k).to(uint8, wrap))
+  bytesText(out)
+
+// `value` escaped for a string closed by `quote`: `"` or the `'` of
+// `f'...'`. The other quote needs no escape, so it gets none. In an
+// `f'...'`, a `{` that starts a `{name}` (`placeholderEnd`) not right
+// after a `$` is written `\{`, since the braces are text and the lexer
+// refuses them bare; a plain `"..."` keeps it bare.
+fn escaped(value: str, quote: int) -> str:
+  bytes = value.bytes()
+  mut out = Bytes.withCapacity(bytes.length())
+  let k = 0
+  while k < bytes.length():
+    c = byteAt(bytes, k)
+    size = charSize(c)
+    point = codePoint(bytes, k)
+    next = k.add(size, saturate)
+    if c == 10:
+      now out.append("\\n".bytes())
+    elif c == 9:
+      now out.append("\\t".bytes())
+    elif c == 13:
+      now out.append("\\r".bytes())
+    elif c == 92:
+      now out.append("\\\\".bytes())
+    elif c == quote:
+      now out.push(92)
+      now out.push(c.to(uint8, wrap))
+    elif c == 36 and byteAt(bytes, next) == 123 and next < bytes.length():
+      now out.append("\\$".bytes())
+    elif (
+      c == 123
+      and quote == 39
+      and (k == 0 or byteAt(bytes, k.sub(1, saturate)) != 36)
+      and placeholderEnd(bytes, next) >= 0
+    ):
+      now out.append("\\{".bytes())
+    elif invisible(point):
+      now out.append(f'\\u{${hexDigitsOf(point)}}'.bytes())
+    else:
+      now out.append(cut(bytes, k, next))
+    now k = next
+  bytesText(out)
+
+fn stringSpelling(value: str) -> str:
+  "\"" + escaped(value, 34) + "\""
+
+// An `f'...'` with no interpolation keeps its spelling.
+fn formatSpelling(value: str) -> str:
+  "f'" + escaped(value, 39) + "'"
+
+// An interpolating string, as `f'...'`, also when the source spelled it as
+// a plain `"..."` with the old spellings: its value stays the same.
+fn interpolatedSpelling(parts: List<Part>) -> str:
+  let out = "f'"
+  for part in parts:
+    if part.expression:
+      now out = out + "\${" + interpolatedExpression(dataText(part.data)) + "}"
+    else:
+      now out = out + escaped(dataText(part.data), 39)
+  out + "'"
+
+// An interpolated expression, formatted on one line.
+fn interpolatedExpression(source: str) -> str:
+  tokens = lexWith(source, 1, 1, true, true)
+  if tokens is Diagnostic: return source
+  layout = parseExpressionLayout(tokens, true)
+  if layout is Diagnostic: return source
+  mut printer = newPrinter(tokens, layout, source, Map<int, List<Comment>>(), [])
+  range = TokenRange(start: 0, end: tokens.length().sub(1, saturate))
+  fragment = now printer.sequence(range, -1, false, -1)
+  // Interpolation is a single-line syntax. Do not split an embedded
+  // expression when the outer string exceeds width.
+  formatted = render(printer.docs, fragment.doc, 1.shiftLeft(60, wrap))
+  // Braced multi-statement expressions must remain braced; preserve their
+  // source if the formatter required a line break, with each literal in
+  // its new spelling.
+  if formatted.contains("\n"):
+    return trimmedText(respelled(source, tokens))
+  trimmedText(formatted)
+
+// A multiline interpolating string, from its token's `text` (with `\n`
+// line ends), as `f'...'`: its text as written, and each embedded
+// expression formatted. From a plain `"..."`, an old spelling, a `'` in the
+// text becomes `\'`, and a `{` that starts a `{name}` not right after a `$`
+// becomes `\{`; every escape stays as written, since `f'...'` takes
+// the escapes of `"..."`.
+fn multilineInterpolated(text: str, parts: List<Part>) -> str:
+  bytes = text.bytes()
+  mut expressions: List<str> = []
+  for part in parts:
+    if part.expression: now expressions.push(dataText(part.data))
+  let next_expression = 0
+  mut out = Bytes.withCapacity(bytes.length().add(8, saturate))
+  now out.append("f'".bytes())
+  plain = text.startsWith("\"")
+  // After the opening `"` or `f'`, up to the closing quote.
+  let k = if plain: 1 else: 2
+  last = bytes.length().sub(1, saturate)
+  while k < last:
+    c = byteAt(bytes, k)
+    if c == 92:
+      end = escapeEnd(bytes, k)
+      now out.append(cut(bytes, k, end))
+      now k = end
+    elif c == 39:
+      now out.append("\\'".bytes())
+      now k = k.add(1, saturate)
+    elif (
+      plain
+      and c == 123
+      and byteAt(bytes, k.sub(1, saturate)) != 36
+      and placeholderEnd(bytes, k.add(1, saturate)) >= 0
+    ):
+      // A `$` just before it is a `\$`: an unescaped one would have
+      // opened `${` below.
+      now out.append("\\{".bytes())
+      now k = k.add(1, saturate)
+    elif c == 36 and byteAt(bytes, k.add(1, saturate)) == 123:
+      source = expressions.get(next_expression) ?: ""
+      now next_expression = next_expression.add(1, saturate)
+      now out.append(("\${" + interpolatedExpression(source) + "}").bytes())
+      now k = k.add(source.length(), saturate).add(3, saturate)
+    else:
+      now out.push(c.to(uint8, wrap))
+      now k = k.add(1, saturate)
+  now out.append("'".bytes())
+  bytesText(out)
+
+// The byte offset of the character `n` characters into `bytes`, or -1.
+fn charOffset(bytes: Bytes, n: int) -> int:
+  let k = 0
+  let seen = 0
+  while k < bytes.length():
+    if seen == n: return k
+    now k = k.add(charSize(byteAt(bytes, k)), saturate)
+    now seen = seen.add(1, saturate)
+  -1
+
+// `source`, an interpolated expression that the formatter keeps as written,
+// with each literal of an old spelling written in its new one: `c'x'` as
+// `char'x'`, `r'...'` as `raw'...'`, and an interpolating string as
+// `f'...'`. Everything else stays byte for byte.
+fn respelled(source: str, tokens: List<Token>) -> str:
+  bytes = source.bytes()
+  mut out = Bytes.withCapacity(bytes.length())
+  let copied = 0
+  for token in tokens:
+    text = token.text
+    let spelling = ""
+    if token.kind == "int" and text.startsWith("c'"):
+      now spelling = "char" + (text.slice(1, text.length()) ?: "")
+    elif token.kind == "string" and text.startsWith("r") and not text.startsWith("raw"):
+      now spelling = "raw" + (text.slice(1, text.length()) ?: "")
+    elif token.kind == "interpolated":
+      now spelling = interpolatedSpelling(token.parts)
+    else:
+      continue
+    // Interpolation is one line, so a column counts the characters before
+    // the token.
+    start = charOffset(bytes, token.col.sub(1, saturate))
+    if start < 0: continue
+    if token.line != 1 or start < copied: continue
+    now out.append(cut(bytes, copied, start))
+    now out.append(spelling.bytes())
+    now copied = start.add(text.length(), saturate)
+  now out.append(cut(bytes, copied, bytes.length()))
+  bytesText(out)
+
+// The lines of `source`, as Rust's `str::lines` gives them: split at each
+// `\n`, each without a `\r` that ends it, and no last empty line.
+fn sourceLinesOf(source: str) -> List<str>:
+  mut out: List<str> = []
+  bytes = source.bytes()
+  let start = 0
+  let k = 0
+  while k < bytes.length():
+    if byteAt(bytes, k) == 10:
+      let end = k
+      if end > start and byteAt(bytes, end.sub(1, saturate)) == 13: now end = end.sub(1, saturate)
+      now out.push(sliceText(bytes, start, end))
+      now start = k.add(1, saturate)
+    now k = k.add(1, saturate)
+  // A last line without `\n` keeps a `\r` that ends it.
+  if start < bytes.length():
+    now out.push(sliceText(bytes, start, bytes.length()))
+  out
+
+fn newPrinter(
+  tokens: List<Token>
+  layout: SyntaxLayout
+  source: str
+  dangling: Map<int, List<Comment>>
+  marks: List<int>
+) -> Printer:
+  mut removed: List<int> = []
+  for block in layout.blocks:
+    if block.items.length() > 0 and tokenKind(tokens, block.span.start) == "{":
+      now removed.push(block.span.end)
+  Printer(
+    tokens: tokens
+    layout: layout
+    blocks_at: blockStarts(layout.blocks)
+    expressions_at: startsOf(layout.expressions)
+    operators_at: startsOf(layout.operators)
+    annotations_at: startsOf(layout.annotations)
+    lists: indexSet(layout.lists)
+    parameters: indexSet(layout.parameters)
+    removed_closes: indexSet(removed)
+    chain_dots: indexSet(layout.chain_dots)
+    before_item: indexSet(layout.before_item)
+    collection_elses: indexSet(layout.collection_elses)
+    collection_arms: rangeEnds(layout.collection_arms)
+    collection_chains: chainsByStart(layout.collection_chains)
+    lines: sourceLinesOf(source)
+    dangling: dangling
+    marks: marks
+    docs: baseDocs()
+  )
+
+// The `#!` script header on line 1 of
+// `source`, without its line ending, or null.
+fn shebangLine(source: str) -> str | null:
+  if not source.startsWith("#!"): return null
+  bytes = source.bytes()
+  let end = 0
+  while end < bytes.length() and byteAt(bytes, end) != 10:
+    now end = end.add(1, saturate)
+  if end > 0 and byteAt(bytes, end.sub(1, saturate)) == 13: now end = end.sub(1, saturate)
+  sliceText(bytes, 0, end)
+
+// Whether the comment `text` is an `// allow:` or `# allow:` line of the
+// per-file lints, as `allowedLints` (tool_output.lsc) honours one.
+fn allowLine(text: str) -> bool:
+  if not (text.startsWith("// allow:") or text.startsWith("# allow:")): return false
+  // A per-line `hand-json` allow goes with its expression's block, so it is
+  // indented with it (hand_json.lsc); the per-file lints keep column 1.
+  from = if text.startsWith("#"): 8 else: 9
+  rest = (text.slice(from, text.length()) ?: "").trim()
+  not rest.startsWith("hand-json")
+
+// The block that owns `comment`, a comment before token `i`, or -1: a
+// comment before a closing brace belongs to that body. After rewriting to
+// indentation, the same comment precedes the next token outside it. Its
+// indentation recovers that ownership on the next formatting pass. Of the
+// blocks that end there, the one that starts last.
+fn commentOwner(
+  tokens: List<Token>
+  blocks: List<LayoutBlock>
+  ends: Map<int, List<int>>
+  i: int
+  comment: Comment
+) -> int:
+  let owner = -1
+  let owner_start = -1
+  // A `{` block that ends just after this token, its `}`.
+  for k in ends.get(i.add(1, saturate)) ?: []:
+    block = blocks.get(k) ?: noBlock()
+    if tokenKind(tokens, block.span.start) == "{" and block.span.start >= owner_start:
+      now owner = k
+      now owner_start = block.span.start
+  // A `:` block that ends at this token, or before commas just before it.
+  let end = i
+  while true:
+    for k in ends.get(end) ?: []:
+      block = blocks.get(k) ?: noBlock()
+      open = tokens.get(block.span.start) ?: eofToken()
+      // A block inside brackets ends on its call's
+      // line, so a comment after it is the next item's.
+      if (
+        open.kind == ":"
+        and not block.bracketed
+        and comment.col > open.indent
+        and block.span.start >= owner_start
+      ):
+        now owner = k
+        now owner_start = block.span.start
+    if end == 0 or tokenKind(tokens, end.sub(1, saturate)) != ",": break
+    now end = end.sub(1, saturate)
+  owner
+
+// The formatted text of `source`, a whole file, without
+// type-checking it. It reads the old literal spellings too,
+// and writes each in its new one: `c'x'` as `char'x'`,
+// `r#'...'#` as `raw#'...'#`, and a plain `"..."` that
+// interpolates as `f'...'`, with the same value.
+fn format(source: str) -> str | Diagnostic:
+  formatted = formatAnySpelling(source)!
+  // The output must read without the old spellings. If a rewrite ever
+  // missed one, say so here, not at the next compile, and write nothing.
+  strict = lex(formatted)
+  if strict is Diagnostic:
+    return Diagnostic(
+      line: strict.line
+      col: strict.col
+      message: "`lsc fmt` left an old spelling unrewritten; rewrite it by hand: " + strict.message
+      also: []
+    )
+  formatted
+
+fn formatAnySpelling(given: str) -> str | Diagnostic:
+  // `Map([("a", 1)])` is written `Map("a": 1)`.
+  source = mapPairs(given)
+  lexed = lexWith(source, 1, 1, true, true)!
+  (program, layout) = parseLayout(lexed, true)!
+  marks = awaitMarks(program, lexed, layout)
+  // Each block, by the token it ends before.
+  mut ends = Map<int, List<int>>()
+  let k = 0
+  for block in layout.blocks:
+    mut found = ends.get(block.span.end) ?: []
+    now found.push(k)
+    now ends[block.span.end] = found
+    now k = k.add(1, saturate)
+  mut dangling = Map<int, List<Comment>>()
+  mut tokens: List<Token> = []
+  let i = 0
+  for token in lexed:
+    mut kept: List<Comment> = []
+    for comment in token.leading:
+      owner = commentOwner(lexed, layout.blocks, ends, i, comment)
+      if owner >= 0:
+        start = (layout.blocks.get(owner) ?: noBlock()).span.start
+        mut owned = dangling.get(start) ?: []
+        now owned.push(comment)
+        now dangling[start] = owned
+      else:
+        now kept.push(comment)
+    now tokens.push(Token(...token, leading: kept))
+    now i = i.add(1, saturate)
+  // A removed closing brace has no token to carry a suffix. Normalize its
+  // comment into the body's comment stream before constructing documents.
+  for block in layout.blocks:
+    close_at = block.span.end.sub(1, saturate)
+    close = tokens.get(close_at) ?: eofToken()
+    if tokenKind(tokens, block.span.start) != "{": continue
+    if found := close.trailing:
+      mut owned = dangling.get(block.span.start) ?: []
+      now owned.push(found)
+      now dangling[block.span.start] = owned
+      if close_at >= 0 and close_at < tokens.length():
+        now tokens[close_at] = Token(...close, trailing: null)
+  mut printer = newPrinter(tokens, layout, source, dangling, marks)
+  top = now printer.items(layout.items, true, false)
+  mut docs: List<int> = [top.doc]
+  last = tokens.get(tokens.length().sub(1, saturate)) ?: eofToken()
+  if layout.items.length() > 0 and last.leading.length() > 0: now docs.push(hardlineDoc())
+  now docs.push(now printer.leading(tokens.length().sub(1, saturate)))
+  root = now printer.concat(docs)
+  rendered = render(printer.docs, root, 100)
+  let formatted = if rendered == "": "" else: trimmedEnd(rendered) + "\n"
+  // The lexer skips a `#!` script header on line 1; it is kept unchanged,
+  // with one blank line after it when the source had one.
+  if header := shebangLine(source):
+    rest = restAfterHeader(source, header)
+    blank = blankText(splitLines(rest).get(0) ?: "")
+    gap = if blank and formatted != "": "\n" else: ""
+    now formatted = header + "\n" + gap + formatted
+  if source.contains("\r\n"): return formatted.replace("\n", "\r\n")
+  formatted
+
+// What follows the `#!` line `header` of `source`: after its `\r`s and one
+// `\n`, or "" (the Rust lsc: `trim_start_matches('\r').strip_prefix('\n')`).
+fn restAfterHeader(source: str, header: str) -> str:
+  bytes = source.bytes()
+  let k = header.length()
+  while k < bytes.length() and byteAt(bytes, k) == 13:
+    now k = k.add(1, saturate)
+  if k >= bytes.length() or byteAt(bytes, k) != 10: return ""
+  sliceText(bytes, k.add(1, saturate), bytes.length())
+
+// `source` with each old Map literal, `Map([("a", 1), ("b", 2)])`, a
+// List of tuples written out in full, written as pairs,
+// `Map("a": 1, "b": 2)`. The List's `[` and `]` go, and so do each
+// tuple's `(` and `)`, and the comma between its parts becomes `:`. A
+// key that is a bare name, or that has a `:`, `{`, `|` or `if` of its
+// own, keeps its parentheses: `(ana): 31`. Every other byte stays, but
+// a `[` or `]` alone on its line takes the line's indentation with it.
+// A source that does not lex or parse comes back as it was. It lexes
+// and parses old spellings, such as `c'a'`, also inside an
+// interpolation, as `formatAnySpelling` does, so one pass writes both
+// their new spellings and the pairs, as lsc fmt does.
+fn mapPairs(source: str) -> str:
+  if not source.contains("Map"): return source
+  lexed = lexWith(source, 1, 1, true, true)
+  if lexed is Diagnostic: return source
+  program = parseAnySpelling(lexed)
+  if program is Diagnostic: return source
+  mut at = Map<str, int>()
+  let i = 0
+  for token in lexed:
+    key = placeKey(token.line, token.col)
+    if not at.has(key): now at[key] = i
+    now i = i.add(1, saturate)
+  mut edits = Map<int, str>()
+  for node in program.nodes:
+    for k, text in pairEdits(program, lexed, at, node):
+      now edits[k] = text
+  if edits.length() == 0: return source
+  bytes = source.bytes()
+  mut starts: List<int> = [0]
+  let b = 0
+  while b < bytes.length():
+    if byteAt(bytes, b) == 10: now starts.push(b.add(1, saturate))
+    now b = b.add(1, saturate)
+  mut out = Bytes.withCapacity(bytes.length())
+  let copied = 0
+  let n = 0
+  for token in lexed:
+    if text := edits.get(n):
+      line_start = starts.get(token.line.sub(1, saturate)) ?: 0
+      let start = byteColumn(bytes, line_start, token.col)
+      end = start.add(token.text.length(), saturate)
+      let later = true
+      if next := lexed.get(n.add(1, saturate)): now later = next.line > token.line
+      if text == "" and token.first and token.trailing is null and later: now start = line_start
+      if start >= copied:
+        now out.append(cut(bytes, copied, start))
+        now out.append(text.bytes())
+        now copied = end
+    now n = n.add(1, saturate)
+  now out.append(cut(bytes, copied, bytes.length()))
+  bytesText(out)
+
+fn placeKey(line: int, col: int) -> str:
+  line.text() + ":" + col.text()
+
+// The byte in `bytes` at column `col` of the line that starts at byte
+// `start`: a column counts characters, from 1.
+fn byteColumn(bytes: Bytes, start: int, col: int) -> int:
+  let k = start
+  let seen = 1
+  while seen < col and k < bytes.length():
+    now k = k.add(charSize(byteAt(bytes, k)), saturate)
+    now seen = seen.add(1, saturate)
+  k
+
+// The `close` token that closes
+// the `open` at `start`, or -1.
+fn closingAt(tokens: List<Token>, start: int, open: str, close: str) -> int:
+  let depth = 0
+  let i = start
+  while i < tokens.length():
+    k = tokenKind(tokens, i)
+    if k == open: now depth = depth.add(1, saturate)
+    if k == close:
+      now depth = depth.sub(1, saturate)
+      if depth == 0: return i
+    now i = i.add(1, saturate)
+  -1
+
+// The tokens from `from` up to `to`
+// whose kind is one of `wanted`,
+// outside any bracket that opens there.
+fn topLevelKinds(tokens: List<Token>, from: int, to: int, wanted: List<str>) -> List<int>:
+  mut found: List<int> = []
+  let depth = 0
+  let i = from
+  while i < to:
+    k = tokenKind(tokens, i)
+    if depth == 0 and wanted.contains(k): now found.push(i)
+    if k == "(" or k == "[" or k == "{":
+      now depth = depth.add(1, saturate)
+    elif (k == ")" or k == "]" or k == "}") and depth > 0:
+      now depth = depth.sub(1, saturate)
+    now i = i.add(1, saturate)
+  found
+
+// The program of `tokens`, which may hold old spellings, as inside an
+// interpolation (parser.lsc, `parseWith`'s `old`).
+fn parseAnySpelling(tokens: List<Token>) -> Program | Diagnostic:
+  (program, _) = (parseWith(tokens, false, true))!
+  program
+
+fn samePlace(token: Token, node: Node) -> bool:
+  token.line == node.line and token.col == node.col
+
+// The edits, by token, that write `e` as pairs, if it is
+// `Map([...])` with each item a tuple of two parts written out
+// on one line; else none. `at` finds a token by its place.
+fn pairEdits(program: Program, tokens: List<Token>, at: Map<str, int>, e: Node) -> Map<int, str>:
+  none = Map<int, str>()
+  if e.kind != "call" or e.text != "Map" or e.kids.length() != 1: return none
+  list = nodeOf(program, e.kids.get(0) ?: -1)
+  items = list.kids
+  if list.kind != "list" or items.length() == 0: return none
+  name = at.get(placeKey(e.line, e.col)) ?: -1
+  if name < 0: return none
+  call_open = name.add(1, saturate)
+  open = name.add(2, saturate)
+  head = tokens.get(name) ?: eofToken()
+  if head.kind != "name" or head.text != "Map" or tokenKind(tokens, call_open) != "(": return none
+  if tokenKind(tokens, open) != "[" or not samePlace(tokens.get(open) ?: eofToken(), list):
+    return none
+  close = closingAt(tokens, open, "[", "]")
+  call_close = closingAt(tokens, call_open, "(", ")")
+  if close < 0 or call_close < 0: return none
+  after_list = close.add(1, saturate)
+  if (
+    not (
+      call_close == after_list
+      or (call_close == close.add(2, saturate) and tokenKind(tokens, after_list) == ",")
+    )
+  ):
+    return none
+  mut edits = Map<int, str>()
+  now edits[open] = ""
+  now edits[close] = ""
+  // The `[`, or the comma after the item before.
+  let previous = open
+  let n = 0
+  for id in items:
+    item = nodeOf(program, id)
+    if item.kind != "tuple" or item.kids.length() != 2: return none
+    second = nodeOf(program, item.kids.get(1) ?: -1)
+    start = previous.add(1, saturate)
+    begin = tokens.get(start) ?: eofToken()
+    if begin.kind != "(" or not samePlace(begin, item): return none
+    end = closingAt(tokens, start, "(", ")")
+    if end < 0 or (tokens.get(end) ?: eofToken()).line != begin.line: return none
+    // The comma between the parts: the one top-level comma, but for a
+    // trailing one, or, where a written type's `<K, V>` adds one, the one
+    // that the second part starts after.
+    mut commas = topLevelKinds(tokens, start.add(1, saturate), end, [","])
+    trailing = end.sub(1, saturate)
+    if commas.length() > 1 and (commas.last() ?: -1) == trailing:
+      now edits[trailing] = ""
+      now commas.pop()
+    let comma = -1
+    if commas.length() == 1:
+      now comma = commas.get(0) ?: -1
+    else:
+      for c in commas:
+        if comma < 0 and samePlace(tokens.get(c.add(1, saturate)) ?: eofToken(), second):
+          now comma = c
+    if comma < 0: return none
+    // `(ana, 31)` is `(ana): 31`: `ana: 31` would be a label. A key with a
+    // `:`, `{` or `|` of its own, as an `if` has, keeps its parentheses
+    // too, so the pair's `:` stays the first.
+    key = start.add(1, saturate)
+    bare = comma == key.add(1, saturate) and tokenKind(tokens, key) == "name"
+    own = topLevelKinds(tokens, key, comma, [":", "{", "|", "if"]).length() > 0
+    if bare or own:
+      now edits[comma] = "):"
+    else:
+      now edits[start] = ""
+      now edits[comma] = ":"
+    now edits[end] = ""
+    following = end.add(1, saturate)
+    if tokenKind(tokens, following) == ",":
+      now previous = following
+    elif n.add(1, saturate) == items.length():
+      now previous = end
+    else:
+      return none
+    now n = n.add(1, saturate)
+  if previous.add(1, saturate) != close: return none
+  // `Map([("a", 1),],)`: the List's trailing comma stays, so the call's
+  // goes, as `Map("a": 1,,)` would not parse.
+  if call_close == close.add(2, saturate) and tokenKind(tokens, previous) == ",":
+    now edits[after_list] = ""
+  edits
+
+// Whether a `.` after a token of kind `previous` starts a
+// leading-dot name, `.read`, rather than reading a member
+// of the value before it, as `x.f`, `f().g`,
+// `"a".length()` or `xs[0].f` do. After an opening bracket
+// or a comma it does too, but takes no space there.
+fn leadingDotAfter(previous: str) -> bool:
+  (
+    not (
+      isName(previous)
+      or previous == "int"
+      or previous == "float"
+      or previous == "unit-int"
+      or previous == "string"
+      or previous == "interpolated"
+      or previous == ")"
+      or previous == "]"
+      or previous == "}"
+      or previous == "!"
+      or previous == "?"
+      or previous == "true"
+      or previous == "false"
+      or previous == "null"
+      or previous == "End"
+      or previous == "("
+      or previous == "["
+      or previous == "{"
+      or previous == ","
+      or previous == "."
+      or previous == ".."
+      or previous == "?."
+      or previous == "@"
+      or previous == "..."
+    )
+  )

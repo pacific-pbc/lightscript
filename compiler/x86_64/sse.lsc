@@ -1,0 +1,481 @@
+// The SSE encoder for floats: scalar float64 (`sd`) and float32 (`ss`)
+// arithmetic, comparisons and conversions in the xmm registers, the
+// bitwise operations that take a float's sign or clear a register, and
+// moves between xmm and general registers. Each form is a mandatory prefix
+// (66, F2 or F3, or none), a REX when one is needed, 0F (0F 3A for
+// `round`), the opcode and ModRM, as GNU as writes them. Every x86_64
+// processor has SSE2. `round` is SSE4.1, in the x86-64-v2 level: Intel has
+// had it since 2008 and AMD since 2011, but a binary that uses it does not
+// run on an older processor. The Rust lsc's binaries need only SSE2, and
+// lsc2 picks between an x86-64-v2 floor, a CPUID check and `floor`,
+// `ceil` and `trunc` without `round` when its float lowering first uses it.
+//
+// Each form here is one instruction, and several are not the LightScript
+// operation they look like: `min`, `max`, `round` mode 8 and each
+// conversion to an integer or from a uint64 need more code around them, as
+// each comment below says. The registers' upper lanes are not LightScript
+// values, but a form that writes only the low lane (`movsd` and `movss`
+// between registers, `sqrt`, `cvtsi2s?`, `cvts?2s?` and `round`) waits
+// for `dst`'s old value. LLVM breaks that wait with `xorps dst, dst`
+// before such a form, and copies a register with `movaps`.
+
+// The prefixes that pick the type: F2 for float64, F3 for float32, 66 for
+// the packed and comparison forms of float64, none for those of float32.
+fn sd() -> int in 0..255:
+  0xf2
+
+fn ss() -> int in 0..255:
+  0xf3
+
+fn pd() -> int in 0..255:
+  0x66
+
+fn ps() -> int in 0..255:
+  0
+
+// `prefix` (unless 0), a REX (always when `w`, else only when an operand
+// needs one), 0F, `opcode`, and ModRM for two registers.
+fn sseRR(
+  mut code: Bytes
+  prefix: int in 0..255
+  w: bool
+  opcode: uint8
+  reg: int in 0..15
+  rm: int in 0..15
+):
+  if prefix != 0: now code.push(uint8(prefix))
+  if w: now code.push(rex(true, reg, rm)) else: optionalRex(mut code, rex(false, reg, rm), false)
+  now code.push(uint8(0x0f))
+  now code.push(opcode)
+  now code.push(modrm(3, reg, rm))
+
+// As `sseRR`, with a memory operand and no REX.W: every memory form here is
+// a float move, arithmetic or compare.
+fn sseRM(mut code: Bytes, prefix: int in 0..255, opcode: uint8, reg: int in 0..15, m: Mem):
+  if prefix != 0: now code.push(uint8(prefix))
+  optionalRex(mut code, memRex(false, reg, m), false)
+  now code.push(uint8(0x0f))
+  now code.push(opcode)
+  memOperand(mut code, reg, m)
+
+// Moves. `movsd` and `movss` between registers copy the low 8 or 4 bytes
+// and keep the rest of `dst`; from memory they clear the rest.
+
+// `movsd dst, src`.
+pub fn movsdXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, sd(), false, uint8(0x10), dst.n, src.n)
+
+// `movsd dst, qword ptr [m]`.
+pub fn movsdXM(mut code: Bytes, dst: Xmm, m: Mem):
+  sseRM(mut code, sd(), uint8(0x10), dst.n, m)
+
+// `movsd qword ptr [m], src`.
+pub fn movsdMX(mut code: Bytes, m: Mem, src: Xmm):
+  sseRM(mut code, sd(), uint8(0x11), src.n, m)
+
+// `movss dst, src`.
+pub fn movssXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, ss(), false, uint8(0x10), dst.n, src.n)
+
+// `movss dst, dword ptr [m]`.
+pub fn movssXM(mut code: Bytes, dst: Xmm, m: Mem):
+  sseRM(mut code, ss(), uint8(0x10), dst.n, m)
+
+// `movss dword ptr [m], src`.
+pub fn movssMX(mut code: Bytes, m: Mem, src: Xmm):
+  sseRM(mut code, ss(), uint8(0x11), src.n, m)
+
+// `movq dst, src`: a float64's bits from a general register; the rest of
+// `dst` is cleared. A float constant is `movabs` then `movq`.
+pub fn movqXR(mut code: Bytes, dst: Xmm, src: Reg):
+  sseRR(mut code, pd(), true, uint8(0x6e), dst.n, src.n)
+
+// `movq dst, src`: the low 8 bytes of `src` into a general register.
+pub fn movqRX(mut code: Bytes, dst: Reg, src: Xmm):
+  sseRR(mut code, pd(), true, uint8(0x7e), src.n, dst.n)
+
+// `movd dst, src32`: a float32's bits from the low 32 bits of `src`.
+pub fn movdXR(mut code: Bytes, dst: Xmm, src: Reg):
+  sseRR(mut code, pd(), false, uint8(0x6e), dst.n, src.n)
+
+// `movd dst32, src`: the low 4 bytes of `src`, zero-extended.
+pub fn movdRX(mut code: Bytes, dst: Reg, src: Xmm):
+  sseRR(mut code, pd(), false, uint8(0x7e), src.n, dst.n)
+
+// Arithmetic, `dst op= src`, rounding to nearest even as IEEE 754 does:
+// add 58, mul 59, sub 5c, min 5d, div 5e, max 5f, and sqrt 51 (`dst`
+// becomes the root of `src`). With two NaNs the result keeps `dst`'s
+// payload, so `a + b` and `a * b` keep their operands in order to give
+// the Rust lsc's bits.
+//
+// `min` and `max` give `src` when either is NaN, or when both are zeros.
+// They are not LightScript's `min` and `max`, which give a quiet NaN when
+// either side is NaN, -0.0 for `min` of two zeros and 0.0 for `max`
+// (docs/m24-numbers.md): the lowering adds
+// the NaN check and the zeros' tie-break.
+
+pub fn addsdXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, sd(), false, uint8(0x58), dst.n, src.n)
+
+pub fn mulsdXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, sd(), false, uint8(0x59), dst.n, src.n)
+
+pub fn subsdXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, sd(), false, uint8(0x5c), dst.n, src.n)
+
+pub fn minsdXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, sd(), false, uint8(0x5d), dst.n, src.n)
+
+pub fn divsdXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, sd(), false, uint8(0x5e), dst.n, src.n)
+
+pub fn maxsdXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, sd(), false, uint8(0x5f), dst.n, src.n)
+
+pub fn sqrtsdXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, sd(), false, uint8(0x51), dst.n, src.n)
+
+// `op dst, qword ptr [m]`.
+pub fn addsdXM(mut code: Bytes, dst: Xmm, m: Mem):
+  sseRM(mut code, sd(), uint8(0x58), dst.n, m)
+
+pub fn mulsdXM(mut code: Bytes, dst: Xmm, m: Mem):
+  sseRM(mut code, sd(), uint8(0x59), dst.n, m)
+
+pub fn subsdXM(mut code: Bytes, dst: Xmm, m: Mem):
+  sseRM(mut code, sd(), uint8(0x5c), dst.n, m)
+
+pub fn divsdXM(mut code: Bytes, dst: Xmm, m: Mem):
+  sseRM(mut code, sd(), uint8(0x5e), dst.n, m)
+
+pub fn addssXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, ss(), false, uint8(0x58), dst.n, src.n)
+
+pub fn mulssXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, ss(), false, uint8(0x59), dst.n, src.n)
+
+pub fn subssXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, ss(), false, uint8(0x5c), dst.n, src.n)
+
+pub fn minssXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, ss(), false, uint8(0x5d), dst.n, src.n)
+
+pub fn divssXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, ss(), false, uint8(0x5e), dst.n, src.n)
+
+pub fn maxssXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, ss(), false, uint8(0x5f), dst.n, src.n)
+
+pub fn sqrtssXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, ss(), false, uint8(0x51), dst.n, src.n)
+
+// `op dst, dword ptr [m]`.
+pub fn addssXM(mut code: Bytes, dst: Xmm, m: Mem):
+  sseRM(mut code, ss(), uint8(0x58), dst.n, m)
+
+pub fn mulssXM(mut code: Bytes, dst: Xmm, m: Mem):
+  sseRM(mut code, ss(), uint8(0x59), dst.n, m)
+
+pub fn subssXM(mut code: Bytes, dst: Xmm, m: Mem):
+  sseRM(mut code, ss(), uint8(0x5c), dst.n, m)
+
+pub fn divssXM(mut code: Bytes, dst: Xmm, m: Mem):
+  sseRM(mut code, ss(), uint8(0x5e), dst.n, m)
+
+// Comparisons set ZF, PF and CF as an unsigned compare does: below is
+// `b`, equal `e`. An unordered result, when either is NaN, sets all
+// three, so `e`, `b` and `be` alone are true for a NaN, and `p` tests for
+// it. LLVM's patterns, which lsc2 will use: `x == y` is `e` and `np`,
+// `x != y` is `ne` or `p`, `x < y` is `ucomisd y, x` then `seta`, and
+// `x <= y` is `ucomisd y, x` then `setae`. `ucomisd` raises no exception
+// for a quiet NaN; `comisd` does.
+
+pub fn ucomisdXX(mut code: Bytes, a: Xmm, b: Xmm):
+  sseRR(mut code, pd(), false, uint8(0x2e), a.n, b.n)
+
+pub fn ucomisdXM(mut code: Bytes, a: Xmm, m: Mem):
+  sseRM(mut code, pd(), uint8(0x2e), a.n, m)
+
+pub fn comisdXX(mut code: Bytes, a: Xmm, b: Xmm):
+  sseRR(mut code, pd(), false, uint8(0x2f), a.n, b.n)
+
+pub fn ucomissXX(mut code: Bytes, a: Xmm, b: Xmm):
+  sseRR(mut code, ps(), false, uint8(0x2e), a.n, b.n)
+
+pub fn ucomissXM(mut code: Bytes, a: Xmm, m: Mem):
+  sseRM(mut code, ps(), uint8(0x2e), a.n, m)
+
+pub fn comissXX(mut code: Bytes, a: Xmm, b: Xmm):
+  sseRR(mut code, ps(), false, uint8(0x2f), a.n, b.n)
+
+// Conversions. To an integer, `cvtt` truncates toward zero and `cvt`
+// rounds as the rounding mode says (nearest even unless changed); an
+// out-of-range or NaN value gives 0x8000000000000000. Neither is
+// `.to(int, mode, saturate)`, which gives int's max for +inf and large
+// values and 0 for NaN, and whose `round` rounds ties away from zero.
+// LLVM's `fptosi.sat` is `cvttsd2si` into one register and the max into
+// another; `ucomisd` against 0x43dfffffffffffff, where `cmovbe` takes the
+// conversion over the max; then 0 into a third, `ucomisd x, x`, and
+// `cmovnp` of that result over the 0.
+
+// `cvtsi2sd dst, src`: the signed 64-bit integer as a float64. A uint64 at
+// or above 2^63 comes out negative: `uint64.to(float64)` needs a sign-bit
+// branch (`shr` with the low bit `or`ed back, `cvtsi2sd`, then `addsd` of
+// the result to itself) or LLVM's `punpckldq` and `subpd`.
+pub fn cvtsi2sdXR(mut code: Bytes, dst: Xmm, src: Reg):
+  sseRR(mut code, sd(), true, uint8(0x2a), dst.n, src.n)
+
+// `cvttsd2si dst, src`.
+pub fn cvttsd2siRX(mut code: Bytes, dst: Reg, src: Xmm):
+  sseRR(mut code, sd(), true, uint8(0x2c), dst.n, src.n)
+
+// `cvtsd2si dst, src`.
+pub fn cvtsd2siRX(mut code: Bytes, dst: Reg, src: Xmm):
+  sseRR(mut code, sd(), true, uint8(0x2d), dst.n, src.n)
+
+// `cvtsi2ss dst, src`: the signed 64-bit integer as a float32, signed as
+// `cvtsi2sd` is.
+pub fn cvtsi2ssXR(mut code: Bytes, dst: Xmm, src: Reg):
+  sseRR(mut code, ss(), true, uint8(0x2a), dst.n, src.n)
+
+// `cvttss2si dst, src`.
+pub fn cvttss2siRX(mut code: Bytes, dst: Reg, src: Xmm):
+  sseRR(mut code, ss(), true, uint8(0x2c), dst.n, src.n)
+
+// `cvtss2si dst, src`.
+pub fn cvtss2siRX(mut code: Bytes, dst: Reg, src: Xmm):
+  sseRR(mut code, ss(), true, uint8(0x2d), dst.n, src.n)
+
+// `cvtss2sd dst, src`: float32 to float64, exact.
+pub fn cvtss2sdXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, ss(), false, uint8(0x5a), dst.n, src.n)
+
+// `cvtsd2ss dst, src`: float64 to float32, rounded.
+pub fn cvtsd2ssXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, sd(), false, uint8(0x5a), dst.n, src.n)
+
+// Bitwise operations on the whole register: `xorpd x, x` clears it, `xorpd`
+// with a sign mask negates, and `andpd` with its complement takes the
+// absolute value. and 54, andn 55 (`dst` becomes `!dst & src`), or 56,
+// xor 57.
+
+pub fn andpdXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, pd(), false, uint8(0x54), dst.n, src.n)
+
+pub fn andnpdXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, pd(), false, uint8(0x55), dst.n, src.n)
+
+pub fn orpdXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, pd(), false, uint8(0x56), dst.n, src.n)
+
+pub fn xorpdXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, pd(), false, uint8(0x57), dst.n, src.n)
+
+pub fn andpsXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, ps(), false, uint8(0x54), dst.n, src.n)
+
+pub fn xorpsXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, ps(), false, uint8(0x57), dst.n, src.n)
+
+// `pxor dst, src` (`66 0f ef`): the integer form of xor, which clang uses
+// for integer vectors. The secret units' wipe zeroes each register with
+// `pxor x, x` (runtime/crypto.lsc, `wipeBelow`).
+pub fn pxorXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, pd(), false, uint8(0xef), dst.n, src.n)
+
+// `paddd dst, src` (`66 0f fe`): each of the four 32-bit words of `src`
+// added to `dst`'s, wrapping. SHA-256 in hardware adds the round
+// constants to the message words and the block's result to the chaining
+// value with it (runtime/bytes.lsc, `sha256Blocks`).
+pub fn padddXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, pd(), false, uint8(0xfe), dst.n, src.n)
+
+// `movdqu dst, xmmword ptr [m]` (`f3 0f 6f`): the 16 bytes at `m`, at any
+// alignment. lsc2's x86_64 `CopyBytes` loop copies with it, and the string
+// search loads with it (runtime/strings.lsc, `pairScan` and `byteScan`): SSE2's packed
+// forms take memory only 16-byte aligned, and lsc2 encodes them between
+// registers only, so the search loads first.
+pub fn movdquXM(mut code: Bytes, dst: Xmm, m: Mem):
+  sseRM(mut code, ss(), uint8(0x6f), dst.n, m)
+
+// `movdqu xmmword ptr [m], src` (`f3 0f 7f`): all 16 bytes of `src`, at
+// any alignment. tests/compiler_lsc2_secrets.rs stores each register with
+// it after an entry runs.
+pub fn movdquMX(mut code: Bytes, m: Mem, src: Xmm):
+  sseRM(mut code, ss(), uint8(0x7f), src.n, m)
+
+// `movdqa dst, xmmword ptr [m]` (`66 0f 6f`): the 16 bytes at `m`, which
+// must be 16-byte aligned, as a constant table in the runtime's data is.
+pub fn movdqaXM(mut code: Bytes, dst: Xmm, m: Mem):
+  sseRM(mut code, pd(), uint8(0x6f), dst.n, m)
+
+// `movdqa xmmword ptr [m], src` (`66 0f 7f`): all 16 bytes of `src` at an
+// aligned `m`.
+pub fn movdqaMX(mut code: Bytes, m: Mem, src: Xmm):
+  sseRM(mut code, pd(), uint8(0x7f), src.n, m)
+
+// SSE2's byte forms, each `66 0f <op>` between two registers, for the
+// string search's 16 offsets at a time (runtime/strings.lsc, `pairScan` and
+// `byteScan`):
+// spread a byte over a register, compare 16 bytes with it, and take one
+// bit a byte.
+
+// `pcmpeqb dst, src` (`66 0f 74`): each byte of `dst` becomes 0xff where
+// it equals that byte of `src`, else 0.
+pub fn pcmpeqbXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, pd(), false, uint8(0x74), dst.n, src.n)
+
+// `pand dst, src` (`66 0f db`): the integer form of and.
+pub fn pandXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, pd(), false, uint8(0xdb), dst.n, src.n)
+
+// `por dst, src` (`66 0f eb`): the integer form of or.
+pub fn porXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, pd(), false, uint8(0xeb), dst.n, src.n)
+
+// `punpcklqdq dst, src` (`66 0f 6c`): `dst`'s low 8 bytes, then `src`'s.
+// With `dst` and `src` one register, its low 8 bytes twice: after `movq`
+// from a general register that holds a byte eight times, the byte in all
+// 16.
+pub fn punpcklqdqXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  sseRR(mut code, pd(), false, uint8(0x6c), dst.n, src.n)
+
+// `pmovmskb dst32, src` (`66 0f d7`): bit i of `dst` is bit 7 of byte i of
+// `src`, 16 bits, and the rest of `dst`, upper 32 bits included, is
+// cleared.
+pub fn pmovmskbRX(mut code: Bytes, dst: Reg, src: Xmm):
+  sseRR(mut code, pd(), false, uint8(0xd7), dst.n, src.n)
+
+// `roundsd dst, src, mode` (SSE4.1): `src` rounded to an integral float64.
+// Mode 8 to 11 round to nearest even (`roundeven`), down (floor), up
+// (ceil) and toward zero (trunc), without raising the inexact exception.
+// Mode 8 is not LightScript's `round()`, which rounds ties away from zero:
+// that is `trunc(x + copysign(0.49999999999999994, x))`, which LLVM emits
+// as `andpd`, `orpd`, `addsd`, then mode 11.
+pub fn roundsdXX(mut code: Bytes, dst: Xmm, src: Xmm, mode: int in 0..15):
+  round(mut code, uint8(0x0b), dst, src, mode)
+
+// `roundss dst, src, mode`, for float32.
+pub fn roundssXX(mut code: Bytes, dst: Xmm, src: Xmm, mode: int in 0..15):
+  round(mut code, uint8(0x0a), dst, src, mode)
+
+fn round(mut code: Bytes, opcode: uint8, dst: Xmm, src: Xmm, mode: int in 0..15):
+  now code.push(uint8(0x66))
+  optionalRex(mut code, rex(false, dst.n, src.n), false)
+  now code.push(uint8(0x0f))
+  now code.push(uint8(0x3a))
+  now code.push(opcode)
+  now code.push(modrm(3, dst.n, src.n))
+  now code.push(uint8(mode))
+
+// The floating-point control state, which a task switch saves on the
+// stack it leaves and restores from the stack it enters: MXCSR, SSE's 32
+// bits of rounding mode, exception masks and flags, through `stmxcsr` and
+// `ldmxcsr` (`0f ae /3` and `/2`); and the x87 control word, 16 bits,
+// through `fnstcw` and `fldcw` (`d9 /7` and `/5`; `fnstcw` is `fstcw`
+// without the `wait` before it). Each takes memory only, and a REX only
+// for a base from r8 to r15.
+
+// `stmxcsr dword ptr [m]`: MXCSR into memory.
+pub fn stmxcsrM(mut code: Bytes, m: Mem):
+  narrowMem(mut code, true, uint8(0xae), 3, m, false)
+
+// `ldmxcsr dword ptr [m]`: MXCSR from memory.
+pub fn ldmxcsrM(mut code: Bytes, m: Mem):
+  narrowMem(mut code, true, uint8(0xae), 2, m, false)
+
+// `fnstcw word ptr [m]`: the x87 control word into memory.
+pub fn fnstcwM(mut code: Bytes, m: Mem):
+  narrowMem(mut code, false, uint8(0xd9), 7, m, false)
+
+// `fldcw word ptr [m]`: the x87 control word from memory.
+pub fn fldcwM(mut code: Bytes, m: Mem):
+  narrowMem(mut code, false, uint8(0xd9), 5, m, false)
+
+// The forms SHA-256 in hardware needs: SSSE3's `pshufb` and
+// `palignr`, SSE2's `pshufd`, SSE4.1's `pblendw`, and the SHA extensions'
+// `sha256rnds2`, `sha256msg1` and `sha256msg2`. Each is a mandatory prefix
+// (66, or none for the SHA forms), a REX when an operand is xmm8 to
+// xmm15, 0F, then 38 or 3A for all but `pshufd`, the opcode, ModRM and,
+// for the forms that take one, an 8-bit immediate. The SHA extensions are
+// on every AMD Zen and on Intel since Goldmont and Ice Lake; a runtime
+// that uses them checks `cpuid` first (encode.lsc, `cpuid`).
+
+// `prefix` (unless 0), a REX when an operand needs one, 0F, `escape` (38
+// or 3A), `opcode`, and ModRM for two registers.
+fn escapedRR(
+  mut code: Bytes
+  prefix: int in 0..255
+  escape: uint8
+  opcode: uint8
+  reg: int in 0..15
+  rm: int in 0..15
+):
+  if prefix != 0: now code.push(uint8(prefix))
+  optionalRex(mut code, rex(false, reg, rm), false)
+  now code.push(uint8(0x0f))
+  now code.push(escape)
+  now code.push(opcode)
+  now code.push(modrm(3, reg, rm))
+
+// As `escapedRR`, with a memory operand.
+fn escapedRM(
+  mut code: Bytes
+  prefix: int in 0..255
+  escape: uint8
+  opcode: uint8
+  reg: int in 0..15
+  m: Mem
+):
+  if prefix != 0: now code.push(uint8(prefix))
+  optionalRex(mut code, memRex(false, reg, m), false)
+  now code.push(uint8(0x0f))
+  now code.push(escape)
+  now code.push(opcode)
+  memOperand(mut code, reg, m)
+
+// `pshufb dst, src` (`66 0f 38 00`): byte i of `dst` becomes the byte of
+// the old `dst` that the low 4 bits of byte i of `src` pick, or 0 where
+// that byte's top bit is set. SHA-256 swaps each word's bytes with it.
+pub fn pshufbXX(mut code: Bytes, dst: Xmm, src: Xmm):
+  escapedRR(mut code, pd(), uint8(0x38), uint8(0x00), dst.n, src.n)
+
+// `pshufb dst, xmmword ptr [m]`: the same with the 16 picks at `m`, which
+// must be 16-byte aligned.
+pub fn pshufbXM(mut code: Bytes, dst: Xmm, m: Mem):
+  escapedRM(mut code, pd(), uint8(0x38), uint8(0x00), dst.n, m)
+
+// `palignr dst, src, imm` (`66 0f 3a 0f`): the 16 bytes from byte `imm`
+// of `src`'s 16 followed by `dst`'s 16 (`src` the low half).
+pub fn palignrXX(mut code: Bytes, dst: Xmm, src: Xmm, imm: int in 0..255):
+  escapedRR(mut code, pd(), uint8(0x3a), uint8(0x0f), dst.n, src.n)
+  now code.push(uint8(imm))
+
+// `pshufd dst, src, imm` (`66 0f 70`): dword i of `dst` becomes the dword
+// of `src` that bits 2i and 2i + 1 of `imm` pick.
+pub fn pshufdXX(mut code: Bytes, dst: Xmm, src: Xmm, imm: int in 0..255):
+  sseRR(mut code, pd(), false, uint8(0x70), dst.n, src.n)
+  now code.push(uint8(imm))
+
+// `pblendw dst, src, imm` (`66 0f 3a 0e`): word i of `dst` becomes `src`'s
+// where bit i of `imm` is set, and stays where it is clear.
+pub fn pblendwXX(mut code: Bytes, dst: Xmm, src: Xmm, imm: int in 0..255):
+  escapedRR(mut code, pd(), uint8(0x3a), uint8(0x0e), dst.n, src.n)
+  now code.push(uint8(imm))
+
+// `sha256rnds2 dst, src, xmm0` (`0f 38 cb`): two rounds of SHA-256 on the
+// state in `dst` (C, D, G, H) and `src` (A, B, E, F), with the two rounds'
+// message words plus constants in xmm0's low 8 bytes; the new A, B, E, F
+// go to `dst`. xmm0 is implicit.
+pub fn sha256rnds2XX(mut code: Bytes, dst: Xmm, src: Xmm):
+  escapedRR(mut code, 0, uint8(0x38), uint8(0xcb), dst.n, src.n)
+
+// `sha256msg1 dst, src` (`0f 38 cc`): the first step of the next four
+// message words: `dst`'s words plus sigma0 of the words after each.
+pub fn sha256msg1XX(mut code: Bytes, dst: Xmm, src: Xmm):
+  escapedRR(mut code, 0, uint8(0x38), uint8(0xcc), dst.n, src.n)
+
+// `sha256msg2 dst, src` (`0f 38 cd`): the last step: `dst` plus sigma1 of
+// the words two before, from `src` and from this step's own results.
+pub fn sha256msg2XX(mut code: Bytes, dst: Xmm, src: Xmm):
+  escapedRR(mut code, 0, uint8(0x38), uint8(0xcd), dst.n, src.n)

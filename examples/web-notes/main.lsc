@@ -1,0 +1,305 @@
+// A notes service: one set of handlers, served over HTTP at /api/v1 and as
+// MCP tools at /mcp/v1 (docs/l10-web.md, "The example"), and the same
+// notes as REST routes at /v1/notes, each declared once on its request
+// struct with `@route` (docs/l10-web.md, "Typed server").
+//
+//   lsc run examples/web-notes -- 8080
+//   curl -s localhost:8080/api/v1/notes/create -H 'Content-Type: application/json' \
+//     -d '{"title":"hi","body":"there"}'
+//   curl -s localhost:8080/v1/notes -H 'Content-Type: application/json' \
+//     -H 'Idempotency-Key: k1' -d '{"title":"hi","body":"there"}'
+//   curl -s 'localhost:8080/v1/notes?limit=10'
+//
+// It serves one connection at a time, on 127.0.0.1.
+
+import lsc/web
+import lsc/http
+import lsc/json
+import schemas
+
+// The notes and their operations: plain LightScript that knows nothing of
+// HTTP or MCP. `dispatch` below serves them at /api and /mcp.
+
+/// One note.
+struct Note:
+  id: str
+  title: str
+  body: str
+
+// Also the request of `POST /v1/notes`.
+/// The arguments of notes.create.
+@wire(unknown: reject)
+@route(post: "/v1/notes", reply: Note, auth: "any")
+struct NewNote:
+  title: str
+  body: str
+
+// Also the request of `GET /v1/notes/:id`.
+/// The arguments of notes.get and notes.delete.
+@wire(unknown: reject)
+@route(get: "/v1/notes/:id", reply: Note, auth: "any")
+struct NoteRef:
+  id: str
+
+/// The request of `GET /v1/notes`: a page of every note, oldest first.
+@route(get: "/v1/notes", reply: web.Page<Note>, auth: "any", max_limit: 100)
+struct NotePage:
+  page: web.PageAsk
+
+/// The request of `DELETE /v1/notes/:id`.
+@route(delete: "/v1/notes/:id", reply: Deleted, auth: "any")
+struct NoteDrop:
+  id: str
+
+// The REST routes, named once: their table, their decoder and the `if`
+// below (`routeReply`) all read this union.
+type NotesRoute = NewNote | NoteRef | NotePage | NoteDrop
+
+/// The result of notes.list.
+struct NoteList:
+  notes: List<Note>
+
+/// The result of notes.delete.
+struct Deleted:
+  id: str
+
+// No note has this id.
+error struct NoSuchNote:
+  id: str
+
+// The store holds its most notes already.
+error struct StoreFull:
+  most: int
+
+// The notes, in memory, in the order they were made.
+struct Store:
+  notes: List<Note>
+  next: int in 1..1000000
+
+  fn create(mut self, input: NewNote) -> Note | StoreFull:
+    n = self.next
+    if n >= 1000000 or self.notes.length() >= 1000: return StoreFull(most: 1000)
+    note = Note(id: "n" + n.text(), title: input.title, body: input.body)
+    mut notes = self.notes
+    now notes.push(note)
+    now self.notes = notes
+    now self.next = n + 1
+    note
+
+  fn find(self, id: str) -> Note | NoSuchNote:
+    for note in self.notes:
+      if note.id == id: return note
+    NoSuchNote(id: id)
+
+  // The notes after the one whose id is `position` ("" for the first),
+  // `limit` of them at most, and the position of the page after, or null
+  // on the last.
+  fn page(self, ask: web.PageAsk) -> web.Page<Note> | NoSuchNote:
+    let at = 0
+    if ask.position != "":
+      let found = -1
+      let i = 0
+      for note in self.notes:
+        if note.id == ask.position: now found = i
+        now i = i + 1
+      if found < 0: return NoSuchNote(id: ask.position)
+      now at = found.add(1, saturate)
+    data = self.notes.slice(at, at.add(ask.limit, saturate).min(self.notes.length())) ?: []
+    let next: str | null = null
+    if data.length() == ask.limit and at.add(ask.limit, saturate) < self.notes.length():
+      if last := data.get(data.length().sub(1, saturate)): now next = last.id
+    web.page(data, next)
+
+  fn remove(mut self, id: str) -> Deleted | NoSuchNote:
+    mut kept: List<Note> = []
+    let found = false
+    for note in self.notes:
+      if note.id == id: now found = true else: now kept.push(note)
+    if not found: return NoSuchNote(id: id)
+    now self.notes = kept
+    Deleted(id: id)
+
+fn emptyStore() -> Store:
+  Store(notes: [], next: 1)
+
+// The JSON Schemas of the operations' arguments and results, as
+// `schemas.newNoteSchema()`, are in module `schemas`, which `lsc schema`
+// writes from the types `dispatch` decodes and encodes. It is a module of
+// its own, not a file beside this one, since a program built for node
+// with `--main` exports nothing, and the module's functions are `pub`:
+//
+//   lsc schema examples/web-notes -o examples/web-notes/schemas/schemas.lsc
+
+// The operations, each served at /api/v1/<path with / for .> and as the
+// MCP tool <path>.
+fn ops() -> List<web.Op>:
+  [
+    web.op(
+      "notes.create"
+      "Create a note"
+      "write"
+      schemas.newNoteSchema()
+    ).withOutput(schemas.noteSchema())
+    web.op(
+      "notes.get"
+      "Read one note by its id"
+      "read"
+      schemas.noteRefSchema()
+    ).withOutput(schemas.noteSchema()).withGet()
+    web.op(
+      "notes.list"
+      "List every note, oldest first"
+      "read"
+      schemas.noArgsSchema()
+    ).withOutput(schemas.noteListSchema()).withGet()
+    web.op(
+      "notes.delete"
+      "Delete one note by its id"
+      "destructive"
+      schemas.noteRefSchema()
+    ).withOutput(schemas.deletedSchema())
+  ]
+
+fn noSuchNote(e: NoSuchNote) -> http.Problem:
+  web.problem(404, "no_such_note", "no note has the id " + e.id).withString("id", e.id)
+
+fn storeFull(e: StoreFull) -> http.Problem:
+  web.problem(409, "store_full", f'the store holds at most ${e.most} notes')
+
+// notes.create and `POST /v1/notes`: a note, or why not.
+fn createNote(mut store: Store, input: NewNote) -> Note | http.Problem:
+  if input.title.trim() == "": return web.problem(422, "empty_title", "a note needs a title")
+  made = now store.create(input)
+  if made is StoreFull: return storeFull(made)
+  made
+
+// The REST routes: the request decoded by its `@route` struct, the typed
+// handler, and its reply. The dispatch is this `if`: a route added to
+// `NotesRoute` with no arm here does not compile.
+fn routeReply(mut store: Store, routed: web.Routed) -> web.Reply:
+  asked = web.decodeRoute<NotesRoute>(routed)
+  if asked:
+    | is web.BadRequest: web.problemReply(asked.problem())
+    | is NewNote: web.replyTo<NewNote>(createNote(mut store, asked), status: 201)
+    | is NoteRef:
+      found = store.find(asked.id)
+      web.replyTo<NoteRef>(if found is NoSuchNote: noSuchNote(found) else: found)
+    | is NotePage:
+      listed = store.page(asked.page)
+      web.replyTo<NotePage>(if listed is NoSuchNote: noSuchNote(listed) else: listed)
+    | is NoteDrop:
+      gone = now store.remove(asked.id)
+      web.replyTo<NoteDrop>(if gone is NoSuchNote: noSuchNote(gone) else: gone)
+
+// A route's reply, its Idempotency-Key claimed first where the app claims
+// one (every request but a GET, here): a replayed or refused claim is the
+// reply; a 2xx is kept for the key, and any other reply lets it go.
+fn keyedReply(
+  mut store: Store
+  mut keys: web.IdempotencyStore
+  claims: bool
+  routed: web.Routed
+) -> web.Reply:
+  if not claims: return routeReply(mut store, routed)
+  claim = now keys.claim(routed.request)
+  if claim is web.Reply: return claim
+  if claim is http.Problem: return web.problemReply(claim)
+  reply = routeReply(mut store, routed)
+  if claim is web.Claimed:
+    if reply.status >= 200 and reply.status < 300:
+      now keys.settle(claim, reply)
+    else:
+      now keys.release(claim)
+  reply
+
+// Runs one operation call. The same function answers /api and /mcp.
+fn dispatch(mut store: Store, call: web.Call) -> web.Outcome:
+  if call.path():
+    | == "notes.create":
+      input = json.decode<NewNote>(call.args)
+      if input is json.DecodeError: return web.invalid(call.path(), input)
+      made = createNote(mut store, input)
+      if made is http.Problem: return made
+      web.done(json.encode<Note>(made))
+    | == "notes.get":
+      input = json.decode<NoteRef>(call.args)
+      if input is json.DecodeError: return web.invalid(call.path(), input)
+      found = store.find(input.id)
+      if found is NoSuchNote: return noSuchNote(found)
+      web.done(json.encode<Note>(found))
+    | == "notes.list":
+      input = json.decode<NoArgs>(call.args)
+      if input is json.DecodeError: return web.invalid(call.path(), input)
+      web.done(json.encode<NoteList>(NoteList(notes: store.notes)))
+    | == "notes.delete":
+      input = json.decode<NoteRef>(call.args)
+      if input is json.DecodeError: return web.invalid(call.path(), input)
+      gone = now store.remove(input.id)
+      if gone is NoSuchNote: return noSuchNote(gone)
+      web.done(json.encode<Deleted>(gone))
+    | else: web.problem(500, "not_served", call.path() + " has no handler")
+
+/// No arguments.
+@wire(unknown: reject)
+struct NoArgs {}
+
+fn main[listen, log, clock, args]() -> null | IoError | ParseError:
+  port = int.parse(args.list().get(0) ?: "8080")!
+  if port < 1 or port > 65535:
+    _ <= log.err(f'the port is not a number from 1 to 65535: ${port}')
+    return null
+  opened <= listen.tcp(Port(port))
+  listener = opened!
+  _ <= log.out("listening")
+  // An example: it keeps notes in memory and has no credentials to check.
+  mut app = web.app(
+    "notes"
+    "1.0.0"
+    ops()
+    web.noAuth("an example kept in memory, for one machine")
+  )
+  now app.instructions = "Notes kept in memory. Create, read, list and delete them."
+  // This app's own problems get a type URI of their own (RFC 9457 keeps
+  // about:blank for problems that the status alone describes).
+  now app.problem_base = "https://example.com/notes/problems/"
+  now app.route("GET", "/healthz", "health")
+  // The REST routes, and the app's one policy hook, which every route and
+  // operation passes before its handler: lsc/web's own, which admits a
+  // route whose `auth:` word is "any".
+  hooked = now app.routes(web.routeTable<NotesRoute>(), web.wordsPolicy())
+  if hooked is web.HookSet: _ <= log.err(hooked.message)
+  // An auth word no hook reads would be ignored: the app doesn't start.
+  if refused := app.ready():
+    _ <= log.err(refused.message)
+    return null
+  mut store = emptyStore()
+  mut keys = web.idempotencyStore()
+  while true:
+    accepted <= listener.accept()
+    if accepted is IoError:
+      _ <= log.err("accept: " + accepted.message)
+      continue
+    mut conn = web.connection(accepted)
+    while conn.open:
+      req = (now conn.next()).await ?: break
+      step = now app.begin(req, clock.nowMs())
+      let reply = web.emptyReply(500)
+      if step:
+        | is web.Reply: now reply = step
+        | is web.Call: now reply = now app.finish(step, dispatch(mut store, step))
+        | is web.Routed:
+          answered = if step.name == "health":
+            web.textReply(200, "ok\n")
+          else:
+            keyedReply(mut store, mut keys, app.claims(step), step)
+          now reply = now app.answer(step, answered)
+        // This example chose noAuth, so no auth step comes;
+        // docs/l10-web.md, "Authentication", shows one.
+        | is web.Auth:
+          now reply = now app.deny(step, web.problem(401, "unauthenticated", "no auth here"))
+      sent <= now conn.send(req, reply)
+      if sent is IoError:
+        _ <= log.err("send: " + sent.message)
+      elif sent.dropped != "":
+        _ <= log.err(f'${req.method} ${req.path}: ${sent.dropped}')
+  null

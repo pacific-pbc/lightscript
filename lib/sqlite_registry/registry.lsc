@@ -1,0 +1,400 @@
+// registry: the lock registry, one per process (docs/file-layer.md, "The
+// lock registry"). A service that holds, for each open database file, the
+// Inode of os_unix.c's unixInodeInfo: the strongest lock any connection
+// in the process holds, and how many read. Its calls run one at a time,
+// as unixInodeInfo's mutex makes them. Two connections to a file, each an
+// os.SharedFile over the same Table, exclude each other as two processes
+// do. It also holds each file's wal-index, unixShmNode, which every
+// connection to the file in WAL mode shares (docs/wal.md, "The shared
+// index").
+//
+// A package of its own, because starting a service needs `task`, and
+// `lsc/sqlite` grants nothing (docs/file-layer.md, fact 4).
+import sqlite/os
+
+pub service Registry:
+  let files: Map<str, os.Inode> = Map<str, os.Inode>()
+  // How many connections have each file open (unixInodeInfo.nRef).
+  let refs: Map<str, int> = Map<str, int>()
+  // Each file's wal-index, while a connection has it mapped.
+  let shms: Map<str, os.ShmNode> = Map<str, os.ShmNode>()
+  // Each file's real -shm, while a connection opened with shared_index has
+  // it mapped: the file, its OS locks, and a node that keeps only the
+  // in-process lock counts.
+  let fshms: Map<str, FileNode> = Map<str, FileNode>()
+
+  // While the file is pinned, the inode moves with no OS call: the
+  // process holds EXCLUSIVE there already (os.pinLock).
+  fn lock(key: str, ranges: os.RangeLocks, held: int, want: int) -> os.InodeStep:
+    inode = files.get(key) ?: os.noInode()
+    let step = os.InodeStep(level: 0, inode: inode, rc: null)
+    if pinned(shms, key):
+      mut none = os.NoRanges()
+      now step = os.inodeLock(mut none, inode, held, want)
+    else:
+      mut r = ranges
+      now step = os.inodeLock(mut r, inode, held, want)
+    now files = keep(files, key, step.inode)
+    step
+
+  fn unlock(key: str, ranges: os.RangeLocks, held: int, want: int) -> os.InodeStep:
+    inode = files.get(key) ?: os.noInode()
+    let step = os.InodeStep(level: 0, inode: inode, rc: null)
+    if pinned(shms, key):
+      mut none = os.NoRanges()
+      now step = os.inodeUnlock(mut none, inode, held, want)
+    else:
+      mut r = ranges
+      now step = os.inodeUnlock(mut r, inode, held, want)
+    now files = keep(files, key, step.inode)
+    step
+
+  // inodeCheckReserved, with no lock here moving between its two steps.
+  // Pinned, no other process holds RESERVED.
+  fn checkReserved(key: str, ranges: os.RangeLocks) -> bool | os.Rc:
+    if pinned(shms, key):
+      mut none = os.NoRanges()
+      return os.inodeCheckReserved(mut none, files.get(key) ?: os.noInode())
+    mut r = ranges
+    os.inodeCheckReserved(mut r, files.get(key) ?: os.noInode())
+
+  // findInodeInfo: one more connection to the file.
+  fn open(key: str):
+    now refs = counted(refs, key, (refs.get(key) ?: 0).add(1, saturate))
+
+  // releaseInodeInfo: one connection fewer. With none left, the file's
+  // inode goes, whatever its level, as SQLite frees it, and its wal-index
+  // with it.
+  fn close(key: str):
+    n = (refs.get(key) ?: 0).sub(1, saturate)
+    now refs = counted(refs, key, n)
+    if n <= 0:
+      now files = keep(files, key, os.noInode())
+      mut s = shms
+      now s.remove(key)
+      now shms = s
+
+  // unixOpenSharedMemory: a connection maps the file's index, made empty
+  // if none is mapped. The first connection to pin takes the pin; if it
+  // fails, the connection maps unpinned when `need_pin` is false, and
+  // gets the error otherwise.
+  fn shmMap(key: str, ranges: os.RangeLocks, need_pin: bool) -> int | os.Rc:
+    // The process has joined the file's real -shm: the engine has no
+    // writer over it.
+    if fshms.get(key) != null:
+      return os.Rc(code: 5)
+    node = shms.get(key) ?: os.newShmNode()
+    let pin = true
+    if node.pins == 0:
+      mut r = ranges
+      got = os.pinLock(mut r)
+      if got is os.Rc:
+        if need_pin: return got
+        now pin = false
+    (id, out) = os.shmNodeOpen(node, pin)
+    mut s = shms
+    now s[key] = out
+    now shms = s
+    id
+
+  fn shmRegion(key: str, i: int, extend: bool) -> Bytes | null | os.Rc:
+    fnode = fshms.get(key)
+    if fnode is FileNode:
+      mut f = fnode.file
+      r = os.fileShmRegion(mut f, i, extend)
+      return r
+    node = shms.get(key)
+    if node == null: return os.Rc(code: 5386)
+    (out, b) = os.shmNodeRegion(node, i, extend)
+    mut s = shms
+    now s[key] = out
+    now shms = s
+    b
+
+  // Shm.head: the first 136 bytes of block 0, from the file or the node.
+  fn shmHead(key: str) -> Bytes | null | os.Rc:
+    fnode = fshms.get(key)
+    if fnode is FileNode:
+      mut f = fnode.file
+      r = os.fileShmHead(mut f)
+      return r
+    node = shms.get(key)
+    if node == null: return os.Rc(code: 5386)
+    b = node.blocks.get(0) ?: return null
+    b.slice(0, 136) ?: null
+
+  fn shmWrite(key: str, i: int, offset: int, data: Bytes) -> null | os.Rc:
+    fnode = fshms.get(key)
+    if fnode is FileNode:
+      mut f = fnode.file
+      w = os.fileShmWrite(mut f, i, offset, data)
+      return w
+    node = shms.get(key)
+    if node == null: return os.Rc(code: 5386)
+    out = os.shmNodeWrite(node, i, offset, data)
+    if out is os.Rc: return out
+    mut s = shms
+    now s[key] = out
+    now shms = s
+    null
+
+  fn shmLock(key: str, id: int, offset: int, n: int, flags: int) -> null | os.Rc:
+    fnode = fshms.get(key)
+    if fnode is FileNode:
+      step = fileLock(fnode, id, offset, n, flags)
+      if step.rc == null:
+        mut fs = fshms
+        now fs[key] = FileNode(file: fnode.file, ranges: fnode.ranges, node: step.node)
+        now fshms = fs
+      return step.rc
+    node = shms.get(key)
+    if node == null: return os.Rc(code: 5130)
+    step = os.shmNodeLock(node, id, offset, n, flags)
+    mut s = shms
+    now s[key] = step.node
+    now shms = s
+    step.rc
+
+  // unixShmUnmap: the connection's locks go, and it stops counting. With
+  // the last pin gone, the OS locks go back to the inode's level; with
+  // the last connection gone, the index goes.
+  fn shmUnmap(key: str, id: int, ranges: os.RangeLocks):
+    fnode = fshms.get(key)
+    if fnode is FileNode:
+      // Each lock the connection holds goes as shmLock would drop it, so
+      // the OS byte goes with the last holder in the process.
+      let at = fnode
+      let i = 0
+      while i < os.shmNLock():
+        c = at.node.conns.get(id)
+        if c == null: break
+        bit = [1, 2, 4, 8, 16, 32, 64, 128].get(i) ?: 0
+        if c.excl_mask.bitAnd(bit) != 0:
+          now at = FileNode(
+            file: at.file
+            ranges: at.ranges
+            node: fileLock(at, id, i, 1, os.shmUnlock().bitOr(os.shmExclusive())).node
+          )
+        elif c.shared_mask.bitAnd(bit) != 0:
+          now at = FileNode(
+            file: at.file
+            ranges: at.ranges
+            node: fileLock(at, id, i, 1, os.shmUnlock().bitOr(os.shmShared())).node
+          )
+        now i = i.add(1, saturate)
+      out = os.shmNodeClose(at.node, id)
+      mut fs = fshms
+      if out.conns.length() == 0:
+        // The last connection here: DMS goes, and the registry drops its
+        // copy of the file. The connection that opened it keeps its own,
+        // to map again after leaving WAL mode (os.FileTableShm), and the
+        // file closes when the last copy goes.
+        mut r = at.ranges
+        dms = now r.unlockRange(os.shmDms(), 1)
+        now fs.remove(key)
+      else:
+        now fs[key] = FileNode(file: at.file, ranges: at.ranges, node: out)
+      now fshms = fs
+      return
+    node = shms.get(key)
+    if node == null: return
+    was = node.pins
+    out = os.shmNodeClose(node, id)
+    if was > 0 and out.pins == 0:
+      mut r = ranges
+      u = os.unpinLock(mut r, files.get(key) ?: os.noInode())
+    mut s = shms
+    if out.conns.length() == 0: now s.remove(key) else: now s[key] = out
+    now shms = s
+
+  // What the process holds for the file's index (os.LockTable.shmKind).
+  fn shmKind(key: str) -> str:
+    if fshms.get(key) != null: return "file"
+    node = shms.get(key)
+    if node == null: return "none"
+    if node.pins > 0: return "pinned"
+    "unpinned"
+
+  // unixOpenSharedMemory over the real -shm (os.LockTable.shmMapFile).
+  fn shmMapFile(key: str, file: os.File, ranges: os.RangeLocks) -> os.FileMapped | os.Rc:
+    if shms.get(key) != null: return os.Rc(code: 5)
+    have = fshms.get(key)
+    if have is FileNode:
+      (id, out) = os.shmNodeOpen(have.node, false)
+      mut fs = fshms
+      now fs[key] = FileNode(file: have.file, ranges: have.ranges, node: out)
+      now fshms = fs
+      return os.FileMapped(id: id, kept: false)
+    mut f = file
+    mut r = ranges
+    joined = os.fileShmJoin(mut f, mut r)
+    if joined is os.Rc: return joined
+    (id, out) = os.shmNodeOpen(os.newShmNode(), false)
+    mut fs = fshms
+    now fs[key] = FileNode(file: file, ranges: ranges, node: out)
+    now fshms = fs
+    os.FileMapped(id: id, kept: true)
+
+  // How many files hold a lock: for tests.
+  fn count() -> int:
+    files.length()
+
+  // How many files have a wal-index mapped: for tests.
+  fn shmCount() -> int:
+    shms.length()
+
+// A real -shm in the registry: the file, its OS locks, and the in-process
+// lock counts (its node's blocks stay empty: the blocks are the file's).
+struct FileNode:
+  file: os.File
+  ranges: os.RangeLocks
+  node: os.ShmNode
+
+// unixShmLock over the real -shm: the in-process counts as shmNodeLock
+// keeps them, and the OS lock at 120 + i as each count leaves or reaches
+// zero. A SHARED lock takes the OS read lock when it is the first holder
+// here; an EXCLUSIVE one takes the OS write lock once no connection here
+// holds any of them; an unlock drops the OS lock with the last holder.
+// SQLITE_BUSY where another process holds a lock that conflicts.
+fn fileLock(f: FileNode, id: int, offset: int, n: int, flags: int) -> os.ShmStep:
+  before = f.node.locks
+  mut r = f.ranges
+  start = os.shmLockBase().add(offset, saturate)
+  if flags.bitAnd(os.shmUnlock()) != 0:
+    step = os.shmNodeLock(f.node, id, offset, n, flags)
+    if step.rc != null: return step
+    let i = offset
+    while i < offset.add(n, saturate):
+      if (step.node.locks.get(i) ?: 0) == 0 and (before.get(i) ?: 0) != 0:
+        gone = now r.unlockRange(os.shmLockBase().add(i, saturate), 1)
+      now i = i.add(1, saturate)
+    return step
+  step = os.shmNodeLock(f.node, id, offset, n, flags)
+  if step.rc != null: return step
+  if flags.bitAnd(os.shmShared()) != 0:
+    // Held SHARED here already: no OS call, as unixShmLock.
+    if (before.get(offset) ?: 0) > 0:
+      return step
+    got = now r.lockRange(start, 1, true)
+    if got is os.Rc: return os.ShmStep(node: f.node, rc: os.Rc(code: 5130))
+    if not got: return os.ShmStep(node: f.node, rc: os.Rc(code: 5))
+    return step
+  got = now r.lockRange(start, n, false)
+  if got is os.Rc: return os.ShmStep(node: f.node, rc: os.Rc(code: 5130))
+  if not got: return os.ShmStep(node: f.node, rc: os.Rc(code: 5))
+  step
+
+// Whether a connection pins the file.
+fn pinned(shms: Map<str, os.ShmNode>, key: str) -> bool:
+  node = shms.get(key)
+  if node == null: return false
+  node.pins > 0
+
+// The map with key's inode, or without the key once no connection holds
+// a lock there.
+fn keep(files: Map<str, os.Inode>, key: str, inode: os.Inode) -> Map<str, os.Inode>:
+  mut m = files
+  if inode.level == os.noLock() and inode.shared == 0: now m.remove(key) else: now m[key] = inode
+  m
+
+// The map with key's count, or without the key at 0.
+fn counted(refs: Map<str, int>, key: str, n: int) -> Map<str, int>:
+  mut m = refs
+  if n > 0: now m[key] = n else: now m.remove(key)
+  m
+
+// A Registry as the os.LockTable a SharedFile calls.
+pub struct Table impl os.LockTable:
+  r: Registry
+
+  fn lock(mut self, key: str, ranges: os.RangeLocks, held: int, want: int) -> os.InodeStep:
+    s <= self.r.lock(key, ranges, held, want)
+    s
+
+  fn unlock(mut self, key: str, ranges: os.RangeLocks, held: int, want: int) -> os.InodeStep:
+    s <= self.r.unlock(key, ranges, held, want)
+    s
+
+  fn checkReserved(mut self, key: str, ranges: os.RangeLocks) -> bool | os.Rc:
+    c <= self.r.checkReserved(key, ranges)
+    c
+
+  fn open(mut self, key: str):
+    await self.r.open(key)
+
+  fn close(mut self, key: str):
+    await self.r.close(key)
+
+  fn shmMap(mut self, key: str, ranges: os.RangeLocks, need_pin: bool) -> int | os.Rc:
+    m <= self.r.shmMap(key, ranges, need_pin)
+    m
+
+  fn shmRegion(mut self, key: str, i: int, extend: bool) -> Bytes | null | os.Rc:
+    b <= self.r.shmRegion(key, i, extend)
+    b
+
+  fn shmWrite(mut self, key: str, i: int, offset: int, data: Bytes) -> null | os.Rc:
+    w <= self.r.shmWrite(key, i, offset, data)
+    w
+
+  fn shmHead(mut self, key: str) -> Bytes | null | os.Rc:
+    h <= self.r.shmHead(key)
+    h
+
+  fn shmLock(mut self, key: str, id: int, offset: int, n: int, flags: int) -> null | os.Rc:
+    l <= self.r.shmLock(key, id, offset, n, flags)
+    l
+
+  fn shmUnmap(mut self, key: str, id: int, ranges: os.RangeLocks):
+    await self.r.shmUnmap(key, id, ranges)
+
+  fn shmKind(mut self, key: str) -> str:
+    k <= self.r.shmKind(key)
+    k
+
+  fn shmMapFile(mut self, key: str, file: os.File, ranges: os.RangeLocks) -> os.FileMapped | os.Rc:
+    m <= self.r.shmMapFile(key, file, ranges)
+    m
+
+// The process's registry: start one, and give its Table to every
+// connection that opens a database file.
+pub fn newRegistry() -> Registry:
+  Registry()
+
+pub fn table(r: Registry) -> Table:
+  Table(r: r)
+
+// The task behind an os.ChannelProgress that stops a statement at a
+// deadline (docs/api.md, "Bounding a statement"): each ask is answered 1
+// (stop) once clock.monoMs() has reached `deadline_ms`, else 0. It ends
+// when `req` is closed and empty, as the connection's close of the
+// handler leaves it, or when an answer finds `reply` closed. It closes
+// `req` and `reply` as it ends, so every later ask through them
+// fails at once and counts as stop, and gives the number of asks.
+pub fn deadlineLoop[clock](req: Channel<int>, reply: Channel<int>, deadline_ms: int) -> int:
+  let n = 0
+  while ask <:= req.receive():
+    stop = if clock.monoMs() >= deadline_ms: 1 else: 0
+    sent <= reply.send(stop)
+    if sent is ChannelClosed: break
+    now n = n.add(1, saturate)
+  let q = req
+  now q.close()
+  let r = reply
+  now r.close()
+  n
+
+// The task a connection's busy handler sleeps in (os.ChannelSleeper,
+// docs/file-layer.md, "The busy wait"): it sleeps each request's
+// milliseconds, then replies. It ends when `req` closes, as the
+// connection's close does, and gives how many times it slept. The caller
+// starts one per connection, in a scope that outlives the connection, and
+// waits for it after the close: a task can't be kept in a struct, and one
+// that a helper starts is waited when the helper returns.
+pub fn sleepLoop[clock](req: Channel<int>, reply: Channel<int>) -> int:
+  let n = 0
+  while ms <:= req.receive():
+    await clock.sleepMs(ms.max(0))
+    sent <= reply.send(ms)
+    now n = n.add(1, saturate)
+  n

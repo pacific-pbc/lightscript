@@ -1,0 +1,992 @@
+// The typed path's floats (M24, docs/m24-numbers.md), on compiler/codegen's
+// float ops. A value holds a float as its bits, a float32's with zeros
+// above them, as the ops take them. Each operation gives the bits the
+// Rust lsc's build gives:
+// - literals, rounded once in their own type; `+ - * /`, the compares and
+//   unary `-`, which flips the sign bit as LLVM's `fneg` does;
+// - `floor`, `ceil`, `round` and `trunc`, which the Rust lsc calls from
+//   libm, here in integer ops on the bits: each is exact, so any correct
+//   way gives the same bits, and this way needs no SSE4.1;
+// - `abs`, `isNan`, `isFinite`, `isInfinite`, `bits` and `fromBits` on the
+//   bits; `sqrt`, which is exact as IEEE 754 rounds it; `min`, `max` and
+//   `compare` by the total order, as the Rust lsc built them;
+// - `to` between floats and integers, saturating or checked;
+// - text, through runtime/numbers.lsc's `lsc_float_bytes`, and
+//   `float64.fromText`, through its `lsc_float_parse` (units.lsc), and
+//   `int.parse`, through its `lsc_int_parse`.
+// - `rem`, libm's `remainder`, exact too, by long division in a made
+//   function, `rem.T(x, y)`.
+// `math`'s functions, which libm rounds its own way, are not lowered yet.
+
+import codegen
+
+fn isFloat(facts: TypeFacts, ty: int) -> bool:
+  kindOf(facts, ty) == "float"
+
+// Whether float type `ty` is `float64`, not `float32`.
+fn isWideFloat(facts: TypeFacts, ty: int) -> bool:
+  facts.env.info(ty).bits == 64
+
+fn floatWidthOf(wide: bool) -> int:
+  if wide: 8 else: 4
+
+// A float's sign bit, and every bit but it.
+fn signBit(wide: bool) -> int:
+  if wide: -9223372036854775808 else: 2147483648
+
+fn magnitudeBits(wide: bool) -> int:
+  if wide: 9223372036854775807 else: 2147483647
+
+// Infinity's bits: the exponent's, all ones.
+fn infinityBits(wide: bool) -> int:
+  if wide: 9218868437227405312 else: 2139095040
+
+// The bits of 2^n, for n from 0 up to the exponent's bias.
+fn powerOfTwoBits(n: int, wide: bool) -> int:
+  if wide: n.add(1023, saturate).shiftLeft(52, wrap) else: n.add(127, saturate).shiftLeft(23, wrap)
+
+// The bits below the binary point, and the exponent's bias.
+fn fractionBits(wide: bool) -> int:
+  if wide: 52 else: 23
+
+fn exponentBias(wide: bool) -> int:
+  if wide: 1023 else: 127
+
+// The float literal `node` as type `ty`, rounded once in that type. The
+// typer checked that it reads as a finite float.
+fn floatLiteral(facts: TypeFacts, node: Node, ty: int) -> codegen.Operand | codegen.CodegenError:
+  text = node.text.replace("_", "")
+  if isWideFloat(facts, ty):
+    wide = float64.fromText(text)
+    if wide is float64: return lit(wide.bits().to(int, wrap))
+  else:
+    narrow = float32.fromText(text)
+    if narrow is float32: return lit(int(narrow.bits()))
+  codegen.CodegenError(message: f'lsc2 cannot read the float literal `${node.text}`')
+
+// `math.pi` and `math.e` as type `ty`: Rust's `PI` and `E`, rounded to a
+// float32 for one.
+fn mathConstant(facts: TypeFacts, name: str, ty: int) -> codegen.Operand:
+  wide = isWideFloat(facts, ty)
+  if name == "pi": return lit(if wide: 4614256656552045848 else: 1078530011)
+  lit(if wide: 4613303445314885481 else: 1076754516)
+
+// S2-15: the bits of a float type's limit `name`, a `float64`'s where
+// `wide`, else a `float32`'s: the largest finite value, the least positive
+// normal one, the gap between 1.0 and the next value up, positive
+// infinity, and the quiet NaN that
+// `float64.fromText("NaN")` gives.
+fn floatLimitBits(name: str, wide: bool) -> codegen.Operand | codegen.CodegenError:
+  if name == "max": return lit(if wide: 9218868437227405311 else: 2139095039)
+  if name == "minPositive": return lit(if wide: 4503599627370496 else: 8388608)
+  if name == "epsilon": return lit(if wide: 4372995238176751616 else: 872415232)
+  if name == "infinity": return lit(if wide: 9218868437227405312 else: 2139095040)
+  if name == "nan": return lit(if wide: 9221120237041090560 else: 2143289344)
+  codegen.CodegenError(message: f'lsc2 has no float limit `${name}`')
+
+// `a op b` of two floats of type `ty`: arithmetic or a compare.
+fn lowerFloatBinary(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+  ty: int
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  op = node.text
+  operands = lowerOperands(mut l, f, [node.kids.get(0) ?: -1, node.kids.get(1) ?: -1])!
+  a = operands.get(0) ?: nothing()
+  b = operands.get(1) ?: nothing()
+  width = floatWidthOf(isWideFloat(facts, ty))
+  if width == 4 and inKernel(l, facts): return settle(mut l, mark, flushedBinary(mut l, op, a, b))
+  now l.release(mark)
+  v = now l.value()
+  if isComparison(op):
+    now l.add(codegen.FloatCompare(dst: v, op: op, a: a, b: b, width: width))
+  else:
+    now l.add(codegen.FloatArith(dst: v, op: op, a: a, b: b, width: width))
+  v
+
+// `-x` of a float: its sign bit flipped, as `fneg` does, NaN's too.
+fn lowerFloatNegate(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+  ty: int
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  a = lowerNode(mut l, f, node.kids.get(0) ?: -1)!
+  now l.release(mark)
+  computed(mut l, "^", a, lit(signBit(isWideFloat(facts, ty))))
+
+// 1 if float `x` is negative, by its sign bit, else 0: -0.0 and a NaN with
+// its sign bit set are too.
+fn signOf(mut l: Lowering, x: codegen.Operand, wide: bool) -> int:
+  v = computed(mut l, "&", x, lit(signBit(wide)))
+  now l.add(codegen.Compare(dst: v, op: "!=", a: v, b: lit(0)))
+  v
+
+// Float `x` toward zero, as a float: its bits below the binary point
+// cleared. Below 1 it is a zero of `x`'s sign; from 2^52 (2^23 for a
+// float32) on, and for infinity and NaN, it is `x`.
+fn truncated(mut l: Lowering, x: codegen.Operand, wide: bool) -> int:
+  out = now l.value()
+  done = now l.fresh()
+  top = fractionBits(wide).add(exponentBias(wide), saturate)
+  e = computed(mut l, ">>>", x, lit(fractionBits(wide)))
+  now l.add(codegen.Arith(dst: e, op: "&", a: e, b: lit(if wide: 2047 else: 255)))
+  now l.add(codegen.Copy(dst: out, src: x))
+  integral = compared(mut l, ">=", e, lit(top))
+  now l.add(codegen.Branch(cond: integral, label: done, when: true))
+  now l.add(codegen.Arith(dst: out, op: "&", a: x, b: lit(signBit(wide))))
+  small = compared(mut l, "<", e, lit(exponentBias(wide)))
+  now l.add(codegen.Branch(cond: small, label: done, when: true))
+  // The bits below the binary point: 2^(top - e) - 1.
+  shift = computed(mut l, "-", lit(top), e)
+  mask = computed(mut l, "<<", lit(1), shift)
+  now l.add(codegen.Arith(dst: mask, op: "-", a: mask, b: lit(1)))
+  now l.add(codegen.Arith(dst: mask, op: "^", a: mask, b: lit(-1)))
+  now l.add(codegen.Arith(dst: out, op: "&", a: x, b: mask))
+  now l.add(codegen.Place(label: done))
+  now l.release(out.add(1, saturate))
+  out
+
+// Float `x` rounded to an integral float as `mode` says: `truncate`,
+// `floor`, `ceil`, or `round`, ties away from zero, as C's `round`.
+// `floor` and `ceil` step from the truncation by one when `x` has a
+// fraction on the side they round to; `round` steps away from zero when
+// the fraction, `x` less the truncation and exact, is at least a half.
+fn roundedAs(mut l: Lowering, x: codegen.Operand, mode: str, wide: bool) -> int:
+  t = truncated(mut l, x, wide)
+  if mode == "truncate" or mode == "trunc": return t
+  mark = l.values
+  width = floatWidthOf(wide)
+  done = now l.fresh()
+  negative = signOf(mut l, x, wide)
+  let step = "+"
+  if mode == "round":
+    half = now l.value()
+    now l.add(codegen.FloatArith(dst: half, op: "-", a: x, b: t, width: width))
+    now l.add(codegen.Arith(dst: half, op: "&", a: half, b: lit(magnitudeBits(wide))))
+    now l.add(
+      codegen.FloatCompare(
+        dst: half
+        op: ">="
+        a: half
+        b: lit(powerOfTwoBits(-1, wide))
+        width: width
+      )
+    )
+    now l.add(codegen.Branch(cond: half, label: done, when: false))
+    away = now l.fresh()
+    now l.add(codegen.Branch(cond: negative, label: away, when: false))
+    now l.add(
+      codegen.FloatArith(dst: t, op: "-", a: t, b: lit(powerOfTwoBits(0, wide)), width: width)
+    )
+    now l.add(codegen.Jump(label: done))
+    now l.add(codegen.Place(label: away))
+  else:
+    // A fraction, on the side `mode` rounds to.
+    fraction = compared(mut l, "!=", t, x)
+    if mode == "floor":
+      now l.add(codegen.Arith(dst: fraction, op: "&", a: fraction, b: negative))
+      now step = "-"
+    else:
+      now l.add(codegen.Arith(dst: negative, op: "^", a: negative, b: lit(1)))
+      now l.add(codegen.Arith(dst: fraction, op: "&", a: fraction, b: negative))
+    now l.add(codegen.Branch(cond: fraction, label: done, when: false))
+  now l.add(
+    codegen.FloatArith(dst: t, op: step, a: t, b: lit(powerOfTwoBits(0, wide)), width: width)
+  )
+  now l.add(codegen.Place(label: done))
+  now l.release(mark)
+  t
+
+// The positive quiet NaN's bits.
+fn quietNanBits(wide: bool) -> int:
+  if wide: 9221120237041090560 else: 2143289344
+
+// Float `x`'s bits made an integer whose signed order is the floats'
+// total order (IEEE 754 `totalOrder` with every NaN taken as the positive
+// quiet one, as the Rust lsc's `float_compare`, Q11): a negative float's
+// bits other than the sign flipped, a float32's sign first extended.
+fn ordered(mut l: Lowering, x: codegen.Operand, wide: bool) -> int:
+  v = now l.value()
+  nan = isNanOf(mut l, x, wide)
+  now l.add(codegen.Select(dst: v, cond: nan, a: lit(quietNanBits(wide)), b: x))
+  if not wide: now l.add(codegen.Unary(dst: v, op: "sx32", a: v))
+  mask = computed(mut l, ">>", v, lit(63))
+  now l.add(codegen.Arith(dst: mask, op: ">>>", a: mask, b: lit(if wide: 1 else: 33)))
+  now l.add(codegen.Arith(dst: v, op: "^", a: v, b: mask))
+  now l.release(v.add(1, saturate))
+  v
+
+// -1, 0 or 1 as `a` is before, at or after `b` in the total order.
+fn totalCompare(mut l: Lowering, a: codegen.Operand, b: codegen.Operand, wide: bool) -> int:
+  x = ordered(mut l, a, wide)
+  y = ordered(mut l, b, wide)
+  above = compared(mut l, ">", x, y)
+  below = compared(mut l, "<", x, y)
+  now l.add(codegen.Arith(dst: x, op: "-", a: above, b: below))
+  now l.release(x.add(1, saturate))
+  x
+
+// 1 if float `x` is NaN, else 0: its bits above infinity's.
+fn isNanOf(mut l: Lowering, x: codegen.Operand, wide: bool) -> int:
+  v = computed(mut l, "&", x, lit(magnitudeBits(wide)))
+  now l.add(codegen.Compare(dst: v, op: ">u", a: v, b: lit(infinityBits(wide))))
+  v
+
+// `a.min(b)` and `a.max(b)`, as the Rust lsc built them: the first of the
+// two in the total order, or the last, so -0.0 is below 0.0; and when
+// either is NaN, `a + b`, a quiet NaN.
+fn minMax(mut l: Lowering, a: codegen.Operand, b: codegen.Operand, method: str, wide: bool) -> int:
+  out = now l.value()
+  order = totalCompare(mut l, a, b, wide)
+  now l.add(
+    codegen.Compare(dst: order, op: if method == "min": "<=" else: ">=", a: order, b: lit(0))
+  )
+  now l.add(codegen.Select(dst: out, cond: order, a: a, b: b))
+  nan = isNanOf(mut l, a, wide)
+  other = isNanOf(mut l, b, wide)
+  now l.add(codegen.Arith(dst: nan, op: "|", a: nan, b: other))
+  sum = now l.value()
+  now l.add(codegen.FloatArith(dst: sum, op: "+", a: a, b: b, width: floatWidthOf(wide)))
+  now l.add(codegen.Select(dst: out, cond: nan, a: sum, b: out))
+  now l.release(out.add(1, saturate))
+  out
+
+// A float's method, `float64.fromBits(n)`, `float64.fromText(s)` and
+// `int.parse(s)`, or `n.to(float64)` of an integer; null for another
+// method.
+fn lowerFloatMethod(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  m = node.text
+  receiver_id = node.kids.get(0) ?: -1
+  receiver = l.nodes.get(receiver_id) ?: noNode()
+  ty = facts.types.get(id) ?: tyNever()
+  if receiver.kind == "name" and (receiver.text == "float64" or receiver.text == "float32"):
+    if not facts.types.has(receiver_id):
+      if m == "fromBits": return lowerNode(mut l, f, node.kids.get(1) ?: -1)
+      if m == "fromText" or m == "parse":
+        return floatParse(mut l, f, facts, id, node, receiver.text == "float64")
+  if (
+    receiver.kind == "name"
+    and intTypeId(receiver.text) != null
+    and m == "parse"
+    and not facts.types.has(receiver_id)
+  ):
+    parsed = intTypeId(receiver.text) ?: tyInt()
+    if parsed == tyInt() and node.kids.length() == 2: return intParse(mut l, f, facts, id, node)
+    return intParseRadix(mut l, f, facts, id, node, parsed)
+  if m.startsWith("$text:"): return textFormat(mut l, f, facts, node)
+  if receiver.kind == "name" and receiver.text == "math" and not facts.types.has(receiver_id):
+    return lowerMathCall(mut l, f, facts, id, node)
+  receiver_ty = facts.types.get(receiver_id) ?: return null
+  if m == "to":
+    target = l.nodes.get(node.kids.get(1) ?: -1) ?: noNode()
+    if target.text != "float64" and target.text != "float32" and not isFloat(facts, receiver_ty):
+      return null
+    return floatTo(mut l, f, facts, id, node, receiver_ty, target.text)
+  if not isFloat(facts, receiver_ty): return null
+  wide = isWideFloat(facts, receiver_ty)
+  mark = l.values
+  if m == "rem": return floatRemainder(mut l, f, facts, node, receiver_ty)
+  if m == "min" or m == "max" or m == "compare":
+    operands = lowerOperands(mut l, f, [receiver_id, node.kids.get(1) ?: -1])!
+    a = operands.get(0) ?: nothing()
+    b = operands.get(1) ?: nothing()
+    if m == "compare": return settle(mut l, mark, totalCompare(mut l, a, b, wide))
+    return settle(mut l, mark, minMax(mut l, a, b, m, wide))
+  // Another method, such as `text`, lowers the receiver itself, so this
+  // lowers nothing for it: a receiver with an effect runs once.
+  known = (
+    m == "bits"
+    or m == "abs"
+    or m == "isNan"
+    or m == "isFinite"
+    or m == "isInfinite"
+    or m == "sqrt"
+    or m == "floor"
+    or m == "ceil"
+    or m == "round"
+    or m == "trunc"
+  )
+  if not known: return null
+  let x = lowerNode(mut l, f, receiver_id)!
+  if m == "bits": return x
+  // A kernel's `float32` `sqrt` and rounding flush the operand, and `sqrt`
+  // its result too (lower_gpu.lsc).
+  flush = not wide and inKernel(l, facts)
+  rounding = m == "floor" or m == "ceil" or m == "round" or m == "trunc"
+  if flush and (m == "sqrt" or rounding): now x = flushed(mut l, x)
+  if m == "abs": return settle(mut l, mark, computed(mut l, "&", x, lit(magnitudeBits(wide))))
+  if m == "isNan": return settle(mut l, mark, isNanOf(mut l, x, wide))
+  if m == "isFinite" or m == "isInfinite":
+    // The exponent's bits, all ones or not; then, for infinity, the
+    // fraction's zero.
+    mask = if m == "isFinite": infinityBits(wide) else: magnitudeBits(wide)
+    v = computed(mut l, "&", x, lit(mask))
+    op = if m == "isFinite": "!=" else: "=="
+    now l.add(codegen.Compare(dst: v, op: op, a: v, b: lit(infinityBits(wide))))
+    return settle(mut l, mark, v)
+  if m == "sqrt":
+    v = now l.value()
+    now l.add(codegen.FloatConvert(dst: v, op: if wide: "sqrt64" else: "sqrt32", a: x))
+    if flush: return settle(mut l, mark, flushed(mut l, v))
+    return settle(mut l, mark, v)
+  if rounding: return settle(mut l, mark, roundedAs(mut l, x, m, wide))
+  null
+
+// `x.to(T, ...)` with a float on either side: `target` is `T`'s name.
+fn floatTo(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+  source_ty: int
+  target: str
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  ty = facts.types.get(id) ?: tyNever()
+  from = facts.env.info(source_ty)
+  let x = lowerNode(mut l, f, node.kids.get(0) ?: -1)!
+  v = now l.value()
+  if target == "float64" or target == "float32":
+    wide_target = target == "float64"
+    if from.kind == "int":
+      if from.bits > 64:
+        return codegen.CodegenError(message: gapText(f'lsc2 has no `${from.text}` to a float yet'))
+      sign = if not from.signed and from.bits >= 64: "u" else: "s"
+      suffix = if wide_target: "f64" else: "f32"
+      now l.add(codegen.FloatConvert(dst: v, op: sign + ">" + suffix, a: x))
+    elif (from.bits == 64) == wide_target:
+      now l.add(codegen.Copy(dst: v, src: x))
+    else:
+      now l.add(codegen.FloatConvert(dst: v, op: if wide_target: "f32>f64" else: "f64>f32", a: x))
+    return settle(mut l, mark, v)
+  to_ty = intTypeId(target) ?: return codegen.missing("the type of a `to`")
+  to = facts.env.info(to_ty)
+  if to.bits > 64:
+    return codegen.CodegenError(message: gapText(f'lsc2 has no float to `${to.text}` yet'))
+  wide = from.bits == 64
+  mode = (l.nodes.get(node.kids.get(2) ?: -1) ?: noNode()).text
+  saturating = node.kids.length() > 3
+  // A kernel's `float32` flushes before it converts (lower_gpu.lsc).
+  if not wide and inKernel(l, facts):
+    now x = flushed(mut l, x)
+  rounded = roundedAs(mut l, x, mode, wide)
+  // Toward zero from the rounded float, saturating, NaN to 0; to a type
+  // narrower than 64 bits, then clamped to it, as `fpto?i.sat` is.
+  wide_unsigned = not to.signed and to.bits >= 64
+  op = (if wide: "f64>" else: "f32>") + (if wide_unsigned: "u" else: "s")
+  now l.add(codegen.FloatConvert(dst: v, op: op, a: rounded))
+  if to.bits < 64:
+    below = compared(mut l, "<", v, lit(intMinWord(to)))
+    now l.add(codegen.Select(dst: v, cond: below, a: lit(intMinWord(to)), b: v))
+    now l.add(codegen.Compare(dst: below, op: ">", a: v, b: lit(intMaxWord(to))))
+    now l.add(codegen.Select(dst: v, cond: below, a: lit(intMaxWord(to)), b: v))
+  if saturating: return settle(mut l, mark, v)
+  // `T | NotFinite | OutOfRange`: NotFinite for infinity and NaN, then
+  // OutOfRange for a rounded value below `T`'s minimum or from 2^bits on
+  // (2^(bits - 1) for a signed `T`), as the Rust lsc tested.
+  width = floatWidthOf(wide)
+  not_finite = computed(mut l, "&", x, lit(infinityBits(wide)))
+  now l.add(codegen.Compare(dst: not_finite, op: "==", a: not_finite, b: lit(infinityBits(wide))))
+  bits = if to.signed: to.bits.sub(1, saturate) else: to.bits
+  limit = powerOfTwoBits(bits, wide)
+  minimum = if to.signed: limit.bitOr(signBit(wide)) else: 0
+  outside = now l.value()
+  now l.add(codegen.FloatCompare(dst: outside, op: "<", a: rounded, b: lit(minimum), width: width))
+  above = now l.value()
+  now l.add(codegen.FloatCompare(dst: above, op: ">=", a: rounded, b: lit(limit), width: width))
+  now l.add(codegen.Arith(dst: outside, op: "|", a: outside, b: above))
+  u = areaFor(mut l, facts, ty)
+  tag = now l.value()
+  now l.add(
+    codegen.Select(
+      dst: tag
+      cond: outside
+      a: lit(memberNamed(facts, ty, "OutOfRange"))
+      b: lit(memberIndex(facts, ty, to_ty))
+    )
+  )
+  now l.add(
+    codegen.Select(dst: tag, cond: not_finite, a: lit(memberNamed(facts, ty, "NotFinite")), b: tag)
+  )
+  now l.add(codegen.Store(addr: u, offset: 0, value: tag, width: tagStoreWidth()))
+  // `NotFinite` and `OutOfRange` have no fields, so their trace pointer sits
+  // where the number would: 0, for no trace yet.
+  failed = computed(mut l, "|", outside, not_finite)
+  now l.add(codegen.Select(dst: v, cond: failed, a: lit(0), b: v))
+  storeInto(mut l, facts, u, 8, to_ty, v, to_ty)!
+  settle(mut l, mark, u)
+
+// The index in union `union` of its member named `name`, or -1.
+fn memberNamed(facts: TypeFacts, union: int, name: str) -> int:
+  let i = 0
+  for part in facts.env.parts(union):
+    if facts.env.text(part.ty) == name: return i
+    now i = i.add(1, saturate)
+  -1
+
+// `float64.fromText(s)` and `float32.fromText(s)`: numbers.lsc's
+// `lsc_float_parse` reads the String at the address it is given and
+// writes the bits to `out`, or gives 0 for text that is no float; then
+// the float, or `parseFailed`'s `ParseError`.
+fn floatParse(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+  wide: bool
+) -> codegen.Operand | codegen.CodegenError:
+  callee = (
+    l.exports.get("lsc_float_parse")
+    ?: return codegen.missing("the runtime export `lsc_float_parse`")
+  )
+  mark = l.values
+  ty = facts.types.get(id) ?: tyNever()
+  float_ty = if wide: tyFloat64() else: tyFloat32()
+  source = lowerNode(mut l, f, node.kids.get(1) ?: -1)!
+  out = now l.value()
+  area(mut l, out, 8)
+  valid = now l.value()
+  now l.add(
+    codegen.Call(dst: valid, callee: callee, args: [source, lit(if wide: 64 else: 32), out])
+  )
+  value = now l.value()
+  now l.add(
+    codegen.Load(dst: value, addr: out, offset: 0, width: floatWidthOf(wide), signed: false)
+  )
+  u = areaFor(mut l, facts, ty)
+  bad = now l.fresh()
+  end = now l.fresh()
+  now l.add(codegen.Branch(cond: valid, label: bad, when: false))
+  now l.add(
+    codegen.Store(
+      addr: u
+      offset: 0
+      value: lit(memberIndex(facts, ty, float_ty))
+      width: tagStoreWidth()
+    )
+  )
+  storeInto(mut l, facts, u, 8, float_ty, value, float_ty)!
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: bad))
+  parseFailed(mut l, facts, u, ty, source, "float")!
+  now l.add(codegen.Place(label: end))
+  settle(mut l, mark, u)
+
+// `int.parse(s)`, by numbers.lsc's `lsc_int_parse`, as `floatParse`.
+fn intParse(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  callee = (
+    l.exports.get("lsc_int_parse")
+    ?: return codegen.missing("the runtime export `lsc_int_parse`")
+  )
+  mark = l.values
+  ty = facts.types.get(id) ?: tyNever()
+  source = lowerNode(mut l, f, node.kids.get(1) ?: -1)!
+  out = now l.value()
+  area(mut l, out, 8)
+  valid = now l.value()
+  now l.add(codegen.Call(dst: valid, callee: callee, args: [source, out]))
+  value = now l.value()
+  now l.add(codegen.Load(dst: value, addr: out, offset: 0, width: 8, signed: true))
+  u = areaFor(mut l, facts, ty)
+  bad = now l.fresh()
+  end = now l.fresh()
+  now l.add(codegen.Branch(cond: valid, label: bad, when: false))
+  now l.add(
+    codegen.Store(
+      addr: u
+      offset: 0
+      value: lit(memberIndex(facts, ty, tyInt()))
+      width: tagStoreWidth()
+    )
+  )
+  storeInto(mut l, facts, u, 8, tyInt(), value, tyInt())!
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: bad))
+  parseFailed(mut l, facts, u, ty, source, "int")!
+  now l.add(codegen.Place(label: end))
+  settle(mut l, mark, u)
+
+// S1-08: `T.parse(s)` of each other integer type `T`, and
+// `T.parse(s, radix: r)` of any, by a call of numbers.lsc's
+// `lsc_int_parse_radix`: the text, then the radix, 10 where none is
+// written, `T`'s bits, whether it is signed, and a 16-byte area for
+// the value's 128 bits, the low word first. The status is -1 for a
+// text that fits; any other is where it failed (`intParseFailed`). A
+// 128-bit value is the address of its 16 bytes (lower_int128.lsc),
+// and a narrower one its low word, extended as `T` is signed or not.
+fn intParseRadix(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+  parsed: int
+) -> codegen.Operand | codegen.CodegenError:
+  callee = (
+    l.exports.get("lsc_int_parse_radix")
+    ?: return codegen.missing("the runtime export `lsc_int_parse_radix`")
+  )
+  mark = l.values
+  ty = facts.types.get(id) ?: tyNever()
+  t = facts.env.info(parsed)
+  source = lowerNode(mut l, f, node.kids.get(1) ?: -1)!
+  let radix: codegen.Operand = lit(10)
+  if written := node.kids.get(2): now radix = lowerNode(mut l, f, written)!
+  out = now l.value()
+  area(mut l, out, 16)
+  status = now l.value()
+  now l.add(
+    codegen.Call(
+      dst: status
+      callee: callee
+      args: [source, radix, lit(t.bits), lit(if t.signed: 1 else: 0), out]
+    )
+  )
+  u = areaFor(mut l, facts, ty)
+  bad = now l.fresh()
+  end = now l.fresh()
+  parsed_fully = compared(mut l, "==", status, lit(-1))
+  now l.add(codegen.Branch(cond: parsed_fully, label: bad, when: false))
+  now l.add(
+    codegen.Store(
+      addr: u
+      offset: 0
+      value: lit(memberIndex(facts, ty, parsed))
+      width: tagStoreWidth()
+    )
+  )
+  if isInt128Info(t):
+    storeInto(mut l, facts, u, 8, parsed, out, parsed)!
+  else:
+    value = now l.value()
+    now l.add(
+      codegen.Load(dst: value, addr: out, offset: 0, width: sizeOf(facts, parsed), signed: t.signed)
+    )
+    storeInto(mut l, facts, u, 8, parsed, value, parsed)!
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: bad))
+  intParseFailed(mut l, facts, u, ty, status, intTypeText(t))!
+  now l.add(codegen.Place(label: end))
+  settle(mut l, mark, u)
+
+// Integer type `t` as lsc writes it in a parse's error:
+// `int` for the signed 64 bits, `int8`, `uint64`.
+fn intTypeText(t: TypeInfo) -> str:
+  if t.signed and t.bits == 64: return "int"
+  prefix = if t.signed: "int" else: "uint"
+  prefix + f'${t.bits}'
+
+// S1-08: an integer parse's `ParseError` in the union `u`, of type `ty`,
+// from `lsc_int_parse_radix`'s `status`: "invalid <T>"
+// at `status`, the first byte that does not fit, or "<T>
+// out of range" at the digit that takes the value past
+// `T`, given as -2 minus its offset. `name` is `<T>`.
+fn intParseFailed(
+  mut l: Lowering
+  facts: TypeFacts
+  u: codegen.Operand
+  ty: int
+  status: codegen.Operand
+  name: str
+) -> null | codegen.CodegenError:
+  now l.add(
+    codegen.Store(
+      addr: u
+      offset: 0
+      value: lit(memberNamed(facts, ty, "ParseError"))
+      width: tagStoreWidth()
+    )
+  )
+  large = now l.fresh()
+  stored = now l.fresh()
+  range = compared(mut l, "<", status, lit(0))
+  now l.add(codegen.Branch(cond: range, label: large, when: true))
+  invalid = stringLiteral(mut l, facts, ("invalid " + name).bytes())
+  now l.add(codegen.CopyBytes(to: offsetOf(mut l, u, 8), from: invalid, bytes: lit(16)))
+  storeInto(mut l, facts, u, 24, tyInt(), status, tyInt())!
+  now l.add(codegen.Jump(label: stored))
+  now l.add(codegen.Place(label: large))
+  past = stringLiteral(mut l, facts, (name + " out of range").bytes())
+  now l.add(codegen.CopyBytes(to: offsetOf(mut l, u, 8), from: past, bytes: lit(16)))
+  digit = computed(mut l, "-", lit(-2), status)
+  storeInto(mut l, facts, u, 24, tyInt(), digit, tyInt())!
+  now l.add(codegen.Place(label: stored))
+  null
+
+// A failed parse's `ParseError` (S1-01) in the union `u`, of type
+// `ty`: numbers.lsc's `lsc_<number>_parse_error` gives the byte
+// offset where `source`, the text's address, stopped fitting the
+// grammar, for `at` and the message "invalid <number>"; or a
+// negative number where the grammar fit and the number was out of
+// range, for the message "<number> out of range": at 0 for a float,
+// and for an int (S1-08, as `int_parse_error_value` makes it) at
+// the digit that took the value past `int`, given as -2 minus its
+// offset. An int's text is read left to right, as lsc reads it, so
+// a value past `int` with a bad byte after it is out of range.
+fn parseFailed(
+  mut l: Lowering
+  facts: TypeFacts
+  u: codegen.Operand
+  ty: int
+  source: codegen.Operand
+  number: str
+) -> null | codegen.CodegenError:
+  name = "lsc_" + number + "_parse_error"
+  finder = l.exports.get(name) ?: return codegen.missing("the runtime export `" + name + "`")
+  at = now l.value()
+  now l.add(codegen.Call(dst: at, callee: finder, args: [source]))
+  now l.add(
+    codegen.Store(
+      addr: u
+      offset: 0
+      value: lit(memberNamed(facts, ty, "ParseError"))
+      width: tagStoreWidth()
+    )
+  )
+  large = now l.fresh()
+  stored = now l.fresh()
+  range = now l.value()
+  now l.add(codegen.Compare(dst: range, op: "<", a: at, b: lit(0)))
+  now l.add(codegen.Branch(cond: range, label: large, when: true))
+  invalid = stringLiteral(mut l, facts, ("invalid " + number).bytes())
+  now l.add(codegen.CopyBytes(to: offsetOf(mut l, u, 8), from: invalid, bytes: lit(16)))
+  storeInto(mut l, facts, u, 24, tyInt(), at, tyInt())!
+  now l.add(codegen.Jump(label: stored))
+  now l.add(codegen.Place(label: large))
+  past = stringLiteral(mut l, facts, (number + " out of range").bytes())
+  now l.add(codegen.CopyBytes(to: offsetOf(mut l, u, 8), from: past, bytes: lit(16)))
+  if number == "int":
+    digit = computed(mut l, "-", lit(-2), at)
+    storeInto(mut l, facts, u, 24, tyInt(), digit, tyInt())!
+  else:
+    storeInto(mut l, facts, u, 24, tyInt(), lit(0), tyInt())!
+  now l.add(codegen.Place(label: stored))
+  null
+
+// The shortest text that reads back as float `value`, of type `ty`, in a
+// 48-byte frame area, by numbers.lsc's `lsc_float_bytes`, which takes a
+// float32 widened to a float64.
+fn floatPiece(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  ty: int
+) -> TextPart | codegen.CodegenError:
+  callee = (
+    l.exports.get("lsc_float_bytes")
+    ?: return codegen.missing("the runtime export `lsc_float_bytes`")
+  )
+  wide = isWideFloat(facts, ty)
+  buffer = now l.value()
+  area(mut l, buffer, 48)
+  let widened = value
+  if not wide:
+    v = now l.value()
+    now l.add(codegen.FloatConvert(dst: v, op: "f32>f64", a: value))
+    now widened = v
+  length = now l.value()
+  now l.add(
+    codegen.Call(dst: length, callee: callee, args: [buffer, widened, lit(if wide: 64 else: 32)])
+  )
+  TextPart(data: buffer, length: length)
+
+// S1-08: a number's labeled `text`, the parser's `$text:` call, whose
+// name holds its labels in the order written: numbers.lsc's
+// `lsc_int_format`, given the integer's 128 bits in two words, or
+// `lsc_float_format`, given a float32 widened to a float64, writes the new
+// String into an area. The receiver runs first, then the
+// labels' values in the order written; `fill:` is a
+// literal of one character (typer.lsc, `textFormat`),
+// passed as its code point, a space where it is left out.
+fn textFormat(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  receiver_id = node.kids.get(0) ?: -1
+  ty = facts.types.get(receiver_id) ?: tyNever()
+  float = isFloat(facts, ty)
+  symbol = if float: "lsc_float_format" else: "lsc_int_format"
+  callee = l.exports.get(symbol) ?: return codegen.missing(f'the runtime export `${symbol}`')
+  value = lowerNode(mut l, f, receiver_id)!
+  let radix: codegen.Operand = lit(10)
+  let width: codegen.Operand = lit(0)
+  let decimals: codegen.Operand = lit(-1)
+  let fill = 32
+  let index = 1
+  for label in (node.text.slice(6, node.text.length()) ?: "").split(","):
+    arg_id = node.kids.get(index) ?: -1
+    now index = index.add(1, saturate)
+    if label == "fill":
+      written = (l.nodes.get(arg_id) ?: noNode()).data.text()
+      if written is str: now fill = int(written.codePoints().first() ?: 32)
+      continue
+    given = lowerNode(mut l, f, arg_id)!
+    if label == "radix":
+      now radix = given
+    elif label == "width":
+      now width = given
+    else:
+      now decimals = given
+  out = areaFor(mut l, facts, tyString())
+  done = now l.value()
+  if float:
+    wide = isWideFloat(facts, ty)
+    let widened = value
+    if not wide:
+      v = now l.value()
+      now l.add(codegen.FloatConvert(dst: v, op: "f32>f64", a: value))
+      now widened = v
+    args = [out, widened, lit(if wide: 64 else: 32), decimals, width, lit(fill)]
+    now l.add(codegen.Call(dst: done, callee: callee, args: args))
+    return settle(mut l, mark, out)
+  t = facts.env.info(ty)
+  let low = value
+  let high: codegen.Operand = lit(0)
+  if isInt128Info(t):
+    h = halvesAt(mut l, value)
+    now low = h.low
+    now high = h.high
+  elif t.signed:
+    now high = computed(mut l, ">>", value, lit(63))
+  args = [out, low, high, lit(if t.signed: 1 else: 0), radix, width, lit(fill)]
+  now l.add(codegen.Call(dst: done, callee: callee, args: args))
+  settle(mut l, mark, out)
+
+// `x.rem(y)`: a call of the made function `rem.T(x, y)`.
+fn floatRemainder(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+  ty: int
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  operands = lowerOperands(mut l, f, [node.kids.get(0) ?: -1, node.kids.get(1) ?: -1])!
+  callee = madeFunction(mut l, "rem", ty)
+  now l.release(mark)
+  v = now l.value()
+  now l.add(codegen.Call(dst: v, callee: callee, args: operands))
+  v
+
+// The body of `rem.T(x, y)`, x and y in values 0 and 1: the IEEE
+// remainder x - n * y, n the integer nearest x / y, ties to even, as
+// libm's `remainder` gives it to the Rust lsc. It is exact, so this long
+// division of the significands, as musl's `remquo` does it, gives the same
+// bits; the result's sign is x's. For a y of zero or NaN, or an x of
+// infinity or NaN, (x * y) / (x * y), as both write it.
+fn remainderBody(mut l: Lowering, wide: bool):
+  x = 0
+  y = 1
+  width = floatWidthOf(wide)
+  bits = fractionBits(wide)
+  implicit = 1.shiftLeft(bits, wrap)
+  top = if wide: 2047 else: 255
+  invalid = now l.fresh()
+  keep_x = now l.fresh()
+  ex = computed(mut l, ">>>", x, lit(bits))
+  now l.add(codegen.Arith(dst: ex, op: "&", a: ex, b: lit(top)))
+  ey = computed(mut l, ">>>", y, lit(bits))
+  now l.add(codegen.Arith(dst: ey, op: "&", a: ey, b: lit(top)))
+  ax = computed(mut l, "&", x, lit(magnitudeBits(wide)))
+  ay = computed(mut l, "&", y, lit(magnitudeBits(wide)))
+  t = compared(mut l, "==", ay, lit(0))
+  now l.add(codegen.Branch(cond: t, label: invalid, when: true))
+  now l.add(codegen.Compare(dst: t, op: ">u", a: ay, b: lit(infinityBits(wide))))
+  now l.add(codegen.Branch(cond: t, label: invalid, when: true))
+  now l.add(codegen.Compare(dst: t, op: "==", a: ex, b: lit(top)))
+  now l.add(codegen.Branch(cond: t, label: invalid, when: true))
+  now l.add(codegen.Compare(dst: t, op: "==", a: ax, b: lit(0)))
+  now l.add(codegen.Branch(cond: t, label: keep_x, when: true))
+  // The significands with their implicit bit, a subnormal's shifted up
+  // to it and its exponent lowered to match.
+  mx = significand(mut l, ax, ex, t, implicit)
+  my = significand(mut l, ay, ey, t, implicit)
+  // q's low bit: whether the last step took y off.
+  q = now l.value()
+  now l.add(codegen.Copy(dst: q, src: lit(0)))
+  scale = now l.fresh()
+  divide = now l.fresh()
+  now l.add(codegen.Compare(dst: t, op: ">=", a: ex, b: ey))
+  now l.add(codegen.Branch(cond: t, label: divide, when: true))
+  // |x| < |y|: x itself, or x - y when |x| may be past half of |y|.
+  now l.add(codegen.Arith(dst: t, op: "+", a: ex, b: lit(1)))
+  now l.add(codegen.Compare(dst: t, op: "==", a: t, b: ey))
+  now l.add(codegen.Branch(cond: t, label: scale, when: true))
+  now l.add(codegen.Jump(label: keep_x))
+  now l.add(codegen.Place(label: divide))
+  step = now l.fresh()
+  last = now l.fresh()
+  i = now l.value()
+  now l.add(codegen.Place(label: step))
+  now l.add(codegen.Compare(dst: t, op: ">", a: ex, b: ey))
+  now l.add(codegen.Branch(cond: t, label: last, when: false))
+  takeOff(mut l, mx, my, q, i, t)
+  now l.add(codegen.Arith(dst: mx, op: "<<", a: mx, b: lit(1)))
+  now l.add(codegen.Arith(dst: q, op: "<<", a: q, b: lit(1)))
+  now l.add(codegen.Arith(dst: ex, op: "-", a: ex, b: lit(1)))
+  now l.add(codegen.Jump(label: step))
+  now l.add(codegen.Place(label: last))
+  takeOff(mut l, mx, my, q, i, t)
+  // What is left, made normal again, or 0.
+  nonzero = now l.fresh()
+  now l.add(codegen.Branch(cond: mx, label: nonzero, when: true))
+  now l.add(codegen.Copy(dst: ex, src: lit(-60)))
+  now l.add(codegen.Jump(label: scale))
+  now l.add(codegen.Place(label: nonzero))
+  now l.add(codegen.Arith(dst: t, op: "&", a: mx, b: lit(implicit)))
+  now l.add(codegen.Branch(cond: t, label: scale, when: true))
+  now l.add(codegen.Arith(dst: mx, op: "<<", a: mx, b: lit(1)))
+  now l.add(codegen.Arith(dst: ex, op: "-", a: ex, b: lit(1)))
+  now l.add(codegen.Jump(label: nonzero))
+  // r = |the remainder so far|, as a float: a normal one's exponent, or a
+  // subnormal's significand shifted down.
+  now l.add(codegen.Place(label: scale))
+  r = now l.value()
+  low = now l.fresh()
+  built = now l.fresh()
+  now l.add(codegen.Compare(dst: t, op: ">", a: ex, b: lit(0)))
+  now l.add(codegen.Branch(cond: t, label: low, when: false))
+  now l.add(codegen.Arith(dst: r, op: "-", a: mx, b: lit(implicit)))
+  now l.add(codegen.Arith(dst: t, op: "<<", a: ex, b: lit(bits)))
+  now l.add(codegen.Arith(dst: r, op: "|", a: r, b: t))
+  now l.add(codegen.Jump(label: built))
+  now l.add(codegen.Place(label: low))
+  now l.add(codegen.Arith(dst: t, op: "-", a: lit(1), b: ex))
+  now l.add(codegen.Arith(dst: r, op: ">>>", a: mx, b: t))
+  now l.add(codegen.Place(label: built))
+  // r - |y| when that is nearer zero, or as near and q is odd.
+  less = now l.fresh()
+  done = now l.fresh()
+  now l.add(codegen.Compare(dst: t, op: "==", a: ex, b: ey))
+  now l.add(codegen.Branch(cond: t, label: less, when: true))
+  now l.add(codegen.Arith(dst: t, op: "+", a: ex, b: lit(1)))
+  now l.add(codegen.Compare(dst: t, op: "!=", a: t, b: ey))
+  now l.add(codegen.Branch(cond: t, label: done, when: true))
+  twice = now l.value()
+  now l.add(codegen.FloatArith(dst: twice, op: "+", a: r, b: r, width: width))
+  now l.add(codegen.FloatCompare(dst: t, op: ">", a: twice, b: ay, width: width))
+  now l.add(codegen.Branch(cond: t, label: less, when: true))
+  now l.add(codegen.FloatCompare(dst: t, op: "==", a: twice, b: ay, width: width))
+  now l.add(codegen.Arith(dst: t, op: "&", a: t, b: q))
+  now l.add(codegen.Branch(cond: t, label: done, when: false))
+  now l.add(codegen.Place(label: less))
+  now l.add(codegen.FloatArith(dst: r, op: "-", a: r, b: ay, width: width))
+  now l.add(codegen.Place(label: done))
+  now l.add(codegen.Arith(dst: t, op: "&", a: x, b: lit(signBit(wide))))
+  now l.add(codegen.Arith(dst: r, op: "^", a: r, b: t))
+  now l.add(codegen.Return(value: r))
+  now l.add(codegen.Place(label: keep_x))
+  now l.add(codegen.Return(value: x))
+  now l.add(codegen.Place(label: invalid))
+  now l.add(codegen.FloatArith(dst: t, op: "*", a: x, b: y, width: width))
+  now l.add(codegen.FloatArith(dst: t, op: "/", a: t, b: t, width: width))
+  now l.add(codegen.Return(value: t))
+
+// The significand of the nonzero float whose magnitude's bits are `a` and
+// whose exponent field is in value `e`, in a new value, with its implicit
+// bit at `implicit`. A subnormal's is shifted up to it, and `e` goes from
+// 1 down by as many places. `t` is scratch.
+fn significand(mut l: Lowering, a: int, e: int, t: int, implicit: int) -> int:
+  m = computed(mut l, "&", a, lit(implicit.sub(1, saturate)))
+  normal = now l.fresh()
+  done = now l.fresh()
+  shift = now l.fresh()
+  now l.add(codegen.Branch(cond: e, label: normal, when: true))
+  now l.add(codegen.Copy(dst: e, src: lit(1)))
+  now l.add(codegen.Place(label: shift))
+  now l.add(codegen.Arith(dst: t, op: "&", a: m, b: lit(implicit)))
+  now l.add(codegen.Branch(cond: t, label: done, when: true))
+  now l.add(codegen.Arith(dst: m, op: "<<", a: m, b: lit(1)))
+  now l.add(codegen.Arith(dst: e, op: "-", a: e, b: lit(1)))
+  now l.add(codegen.Jump(label: shift))
+  now l.add(codegen.Place(label: normal))
+  now l.add(codegen.Arith(dst: m, op: "|", a: m, b: lit(implicit)))
+  now l.add(codegen.Place(label: done))
+  m
+
+// One step of the long division: `my` off `mx` when it fits, which sets
+// q's low bit. `i` and `t` are scratch.
+fn takeOff(mut l: Lowering, mx: int, my: int, q: int, i: int, t: int):
+  skip = now l.fresh()
+  now l.add(codegen.Arith(dst: i, op: "-", a: mx, b: my))
+  now l.add(codegen.Compare(dst: t, op: "<", a: i, b: lit(0)))
+  now l.add(codegen.Branch(cond: t, label: skip, when: true))
+  now l.add(codegen.Copy(dst: mx, src: i))
+  now l.add(codegen.Arith(dst: q, op: "+", a: q, b: lit(1)))
+  now l.add(codegen.Place(label: skip))
+
+// The C name of `math` function call `id`, `node`, which runtime/math.lsc
+// exports: `math.sin(x)` calls `sin` for a `float64` and `sinf` for a
+// `float32`. "" for
+// another node.
+fn mathSymbol(facts: TypeFacts, nodes: List<Node>, id: int, node: Node) -> str:
+  if node.kind != "method": return ""
+  receiver_id = node.kids.get(0) ?: -1
+  receiver = nodes.get(receiver_id) ?: return ""
+  if receiver.kind != "name" or receiver.text != "math" or facts.types.has(receiver_id): return ""
+  ty = facts.types.get(id) ?: return ""
+  if isWideFloat(facts, ty): node.text else: node.text + "f"
+
+// The math unit's exports that `program` calls (`mathSymbol`), each once
+// (units.lsc, `wantedExports`).
+fn mathExports(program: Program, facts: TypeFacts) -> List<str>:
+  mut out: List<str> = []
+  let id = 0
+  for node in program.nodes:
+    symbol = mathSymbol(facts, program.nodes, id, node)
+    if symbol != "" and not out.contains(symbol): now out.push(symbol)
+    now id = id.add(1, saturate)
+  out
+
+// `math.sin(x)` and the other `math` functions: a call of runtime/math.lsc's
+// export, the code the Rust lsc's programs run on Linux, so both give the
+// same bits. lsc2 links the unit for every target: on macOS, where the Rust
+// lsc's programs call the system's libm, an lsc2 program gets Linux's bits,
+// which can differ in a result's last digits. A kernel's `float32` call
+// flushes its operands and its result (lower_gpu.lsc), as `float_method`
+// does.
+fn lowerMathCall(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  symbol = mathSymbol(facts, l.nodes, id, node)
+  callee = l.exports.get(symbol) ?: return codegen.missing(f'runtime/math.lsc\'s `${symbol}`')
+  mark = l.values
+  let operands = lowerOperands(mut l, f, node.kids.slice(1, node.kids.length()) ?: [])!
+  flush = symbol.endsWith("f") and inKernel(l, facts)
+  if flush:
+    mut flushed_operands: List<codegen.Operand> = []
+    for operand in operands:
+      now flushed_operands.push(flushed(mut l, operand))
+    now operands = flushed_operands
+  now l.release(mark)
+  v = now l.value()
+  now l.add(codegen.Call(dst: v, callee: callee, args: operands))
+  if flush: return flushed(mut l, v)
+  v

@@ -1,0 +1,274 @@
+// Runs one script's records against an engine, as sqllogictest.c's
+// verify mode does. See ../DESIGN.md, "Counting".
+import parse
+import engine
+import md5
+
+pub struct Failure:
+  line: int
+  sql: str
+  reason: str
+  expected: List<str>
+  actual: List<str>
+
+pub struct FileResult:
+  pass: int
+  fail: int
+  failures: List<Failure>
+
+// The most failures kept per file; every failure is still counted.
+fn keepFailures() -> int in 0..1000:
+  20
+
+// The bytes sqllogictest hashes: every value followed by "\n".
+fn hashBytes(values: List<str>) -> Bytes:
+  mut out = Bytes.withCapacity(64)
+  for v in values:
+    now out.append(v.bytes())
+    now out.push(uint8(10))
+  out
+
+// The line a hashed result is written as.
+pub fn hashLine(values: List<str>) -> str:
+  f'${values.length()} values hashing to ${md5.md5Hex(hashBytes(values))}'
+
+// Row against row, column by column, in byte order: rowsort's order.
+fn compareRows(a: List<str>, b: List<str>) -> int:
+  let i = 0
+  while i < a.length() and i < b.length():
+    c = (a.get(i) ?: "").compare(b.get(i) ?: "")
+    if c != 0: return c
+    now i = i + 1
+  if a.length() < b.length(): return -1
+  if a.length() > b.length(): return 1
+  0
+
+// The values in the record's sort order.
+fn sortedValues(rows: engine.Rows, sort: str) -> List<str>:
+  if sort == "valuesort": return rows.values.sorted()
+  if sort != "rowsort" or rows.ncols <= 0: return rows.values
+  mut grouped: List<List<str>> = []
+  let i = 0
+  n = rows.values.length()
+  while i < n:
+    end = i.add(rows.ncols, saturate).min(n)
+    now grouped.push(rows.values.slice(i, end) ?: [])
+    now i = end
+  ordered = grouped.sortedWith((a, b) => compareRows(a, b))
+  mut out: List<str> = []
+  for r in ordered:
+    for v in r:
+      now out.push(v)
+  out
+
+// A label as sqllogictest.c:657 keeps it for a query that runs: its first
+// 20 bytes, so two labels that share them are one label.
+fn labelKey(label: str) -> str:
+  if label.length() <= 20: return label
+  label.slice(0, 20) ?: label
+
+// The hash a label keeps: the MD5 of the values, each followed by "\n",
+// without the count (sqllogictest.c:649-655).
+fn labelHash(values: List<str>) -> str:
+  md5.md5Hex(hashBytes(values))
+
+// The hash a skipped query's expected values give (sqllogictest.c:508-518):
+// the one its first line names when that line is `<n> values hashing to
+// <md5>`, else the MD5 of the lines.
+fn expectedHash(expected: List<str>) -> str:
+  w = parse.words(expected.get(0) ?: "")
+  counted = w.length() >= 5 and parse.decimal(w.get(0) ?: "") != null
+  words = (
+    (w.get(1) ?: "") == "values"
+    and (w.get(2) ?: "") == "hashing"
+    and (w.get(3) ?: "") == "to"
+  )
+  if not counted or not words: return labelHash(expected)
+  h = w.get(4) ?: ""
+  if h.length() <= 32: return h
+  h.slice(0, 32) ?: h
+
+fn sameList(a: List<str>, b: List<str>) -> bool:
+  if a.length() != b.length(): return false
+  let i = 0
+  while i < a.length():
+    if (a.get(i) ?: "") != (b.get(i) ?: ""): return false
+    now i = i + 1
+  true
+
+pub struct Runner:
+  mut threshold: int
+  mut labels: Map<str, str>
+  mut pass: int
+  mut fail: int
+  mut failures: List<Failure>
+
+  fn passed(mut self):
+    now self.pass = self.pass.add(1, saturate)
+
+  fn failed(mut self, f: Failure):
+    now self.fail = self.fail.add(1, saturate)
+    if self.failures.length() < keepFailures():
+      mut fs = self.failures
+      now self.failures = []
+      now fs.push(f)
+      now self.failures = fs
+
+  fn statement<E: engine.Engine>(mut self, s: parse.Statement, mut e: E):
+    r = now e.statement(s.sql)
+    if s.expect_error:
+      if r is engine.SqlFailure: return now self.passed()
+      return now self.failed(
+        Failure(
+          line: s.line
+          sql: s.sql
+          reason: "statement error: it succeeded"
+          expected: []
+          actual: []
+        )
+      )
+    if r is engine.SqlFailure:
+      return now self.failed(
+        Failure(
+          line: s.line
+          sql: s.sql
+          reason: f'statement ok: ${r.message}'
+          expected: []
+          actual: []
+        )
+      )
+    now self.passed()
+
+  fn query<E: engine.Engine>(mut self, q: parse.Query, mut e: E):
+    r = now e.query(q.sql, q.types)
+    if r is engine.SqlFailure:
+      return now self.failed(
+        Failure(
+          line: q.line
+          sql: q.sql
+          reason: f'query: ${r.message}'
+          expected: q.expected
+          actual: []
+        )
+      )
+    // Checked before any row, as slt_sqlite.c:244-247 does, so an empty
+    // result with the wrong column count fails too.
+    if r.ncols != q.types.length():
+      return now self.failed(
+        Failure(
+          line: q.line
+          sql: q.sql
+          reason: f'query: ${r.ncols} columns, the type string names ${q.types.length()}'
+          expected: q.expected
+          actual: r.values
+        )
+      )
+    values = sortedValues(r, q.sort)
+    // sqllogictest.c:646-664 checks a label before the values, so the
+    // first query with a label sets its hash even when its values are
+    // wrong, and a later one that agrees with the values but not the
+    // label fails.
+    let kept: str | null = null
+    if q.label != "":
+      k = now self.label(q.label, labelHash(values))
+      now kept = k
+    // A query with no ---- expects an empty set (about.wiki:157-158), so
+    // its expected list is empty, as parse leaves it.
+    if self.threshold > 0 and values.length() > self.threshold:
+      got = hashLine(values)
+      if q.expected.length() != 1 or (q.expected.get(0) ?: "") != got:
+        return now self.failed(
+          Failure(
+            line: q.line
+            sql: q.sql
+            reason: "wrong result hash"
+            expected: q.expected
+            actual: [got]
+          )
+        )
+    elif not sameList(values, q.expected):
+      return now self.failed(
+        Failure(
+          line: q.line
+          sql: q.sql
+          reason: "wrong result"
+          expected: q.expected
+          actual: values
+        )
+      )
+    if kept is str:
+      return now self.failed(
+        Failure(
+          line: q.line
+          sql: q.sql
+          reason: f'label ${labelKey(q.label)}: the values differ from the first query with this label'
+          expected: [kept]
+          actual: [labelHash(values)]
+        )
+      )
+    now self.passed()
+
+  // A query that skipif or onlyif skips still has its label checked, from
+  // its expected values, as -verify does (sqllogictest.c:495-525). It keys
+  // on the whole label (:519), not its first 20 bytes. checkValue stores a
+  // key to 23 bytes and matches whole keys (:273-300), so a longer label
+  // never matches and is never checked.
+  fn skipped(mut self, q: parse.Query):
+    if q.label == "" or q.expected.length() == 0 or q.label.length() > 23: return
+    h = expectedHash(q.expected)
+    kept = now self.keep(q.label, h)
+    if kept is str:
+      return now self.failed(
+        Failure(
+          line: q.line
+          sql: q.sql
+          reason: f'label ${q.label}: a skipped query expects values that differ from the first query with this label'
+          expected: [kept]
+          actual: [h]
+        )
+      )
+
+  // A query that runs keys on its label's first 20 bytes (:657).
+  fn label(mut self, label: str, hash: str) -> str | null:
+    now self.keep(labelKey(label), hash)
+
+  // checkValue (sqllogictest.c:273-300): a key keeps the first hash it is
+  // given, and gives null. A later hash that differs gives the kept one
+  // back, as an error.
+  fn keep(mut self, key: str, hash: str) -> str | null:
+    seen = self.labels.get(key)
+    if seen is str:
+      if seen == hash: return null
+      return seen
+    mut ls = self.labels
+    now self.labels = Map<str, str>()
+    now ls[key] = hash
+    now self.labels = ls
+    null
+
+// sqllogictest's DEFAULT_HASH_THRESHOLD (sqllogictest.c:38), until a
+// hash-threshold record sets another.
+pub fn defaultThreshold() -> int:
+  8
+
+// Runs every record that applies, up to a halt that applies. A query that
+// does not apply still has its label checked (Runner.skipped).
+pub fn runScript<E: engine.Engine>(records: List<parse.Record>, mut e: E) -> FileResult:
+  mut r = Runner(
+    threshold: defaultThreshold()
+    labels: Map<str, str>()
+    pass: 0
+    fail: 0
+    failures: []
+  )
+  for rec in records:
+    b = rec.body
+    if not rec.applies:
+      if b is parse.Query: now r.skipped(b)
+      continue
+    if b:
+      | is parse.HashThreshold: now r.threshold = b.n
+      | is parse.Halt: break
+      | is parse.Statement: now r.statement(b, mut e)
+      | is parse.Query: now r.query(b, mut e)
+  FileResult(pass: r.pass, fail: r.fail, failures: r.failures)

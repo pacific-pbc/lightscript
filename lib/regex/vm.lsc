@@ -1,0 +1,672 @@
+// The Pike VM: every thread advances one code point at a time, in priority
+// order, and an instruction holds at most one thread per text offset. The
+// run takes O(text length x program size) time for every pattern. A
+// lookaround instruction runs its body, at most reMaxLookWidth() code
+// points wide, once per text offset, which multiplies that bound by at
+// most reMaxLookWidth() + 1.
+
+// A thread: its instruction, the offset where its match started, and the
+// capture offsets of groups 1 and up; slots 0 and 1 (the whole match) are
+// filled from the start and the text offset when the thread matches. The VM
+// keeps threads in lists of ints (see reAdd), so following a thread copies
+// ints and touches no reference count.
+//
+// Those ints, and each offset, instruction, count, stack height and
+// generation the VM works with, are `int32`s: the JS targets run them on
+// numbers, where each `int` is a BigInt. They fit. A text is at most
+// 2147483647 bytes, so an offset is too. A list holds at most 2147483647
+// elements, so an index that `saturate` holds at 2147483647 is past the end
+// of every list, as the larger `int` it stands for is: a read finds
+// nothing either way, and a write past the end stops the program either
+// way. A generation that would pass 2147483647 starts again at 0
+// (reRestartMarks). The backtracking engine keeps `int`s, and calls the
+// `int` twins here: reAssert, reStep, reSkip and reBack.
+
+// True when assertion `kind` holds at `pos`: reAssert32 for the
+// backtracking engine's `int`s.
+fn reAssert(kind: int, bytes: Bytes, pos: int) -> bool:
+  n = bytes.length()
+  // Line and word tests need only ASCII: a byte of a multi-byte UTF-8
+  // sequence is never a newline or an ASCII word character.
+  prev = if pos > 0 and pos <= n: reByte(bytes, pos.sub(1, saturate)) else: -1
+  next = if pos >= 0 and pos < n: reByte(bytes, pos) else: -1
+  if:
+    | kind == 0: pos == 0
+    | kind == 1: pos == 0 or prev == 10
+    | kind == 2: pos == n
+    | kind == 3: pos == n or next == 10
+    | kind == 4: reWordByte(int32(prev)) != reWordByte(int32(next))
+    | kind == 5: reWordByte(int32(prev)) == reWordByte(int32(next))
+    | else: false
+
+// True when assertion `kind` holds at `pos`, for the Pike VM.
+fn reAssert32(kind: int32, bytes: Bytes, pos: int32) -> bool:
+  n = int32(bytes.length())
+  prev: int32 = if pos > 0 and pos <= n: reByte32(bytes, pos - 1) else: -1
+  next: int32 = if pos >= 0 and pos < n: reByte32(bytes, pos) else: -1
+  if:
+    | kind == 0: pos == 0
+    | kind == 1: pos == 0 or prev == 10
+    | kind == 2: pos == n
+    | kind == 3: pos == n or next == 10
+    | kind == 4: reWordByte(prev) != reWordByte(next)
+    | kind == 5: reWordByte(prev) == reWordByte(next)
+    | else: false
+
+// The offset in `caps` of the ints of thread entry `entry`: entry x stride.
+// A stride up to 1048576 keeps the product in a JS number; compile allows
+// at most reMaxThreadSlots() slots, so a compiled pattern's stride always
+// is. A larger one, from a Regex built by hand, gives the same value.
+fn reAt(entry: int32, stride: int32) -> int32:
+  if stride >= 0 and stride <= 1048576: return entry.mul(stride, saturate)
+  entry.mul(stride, saturate)
+
+// Sets every mark back to -1 and gives the generation to start again at, 0,
+// so no mark from before matches a generation from now on.
+fn reRestartMarks(mut mark: List<int32>) -> int32:
+  let i = 0
+  while i < mark.length():
+    now mark[i] = -1
+    now i = i + 1
+  0
+
+// Follows jumps, splits, saves and assertions in priority order, and puts
+// each thread that reaches a match or a character test in region `region`,
+// after its first `count` threads; returns the region's new count. Its
+// sources, in priority order: each of the first `steps` threads of the
+// other region whose character test accepts `code`, from the instruction
+// after that test; then a new thread at instruction 0 that starts at
+// `seed`, unless `seed` is -1. When the steps give no thread and
+// `seed_alone` is false, the new thread is left to the caller, which first
+// skips ahead (see reRun). All of a source's threads come before the next
+// source's.
+//
+// Thread k of region r is entry 2k + r: its instruction in `pcs`, and in
+// `caps` its start and then the slots of groups 1 and up, `stride` ints in
+// all. `work` holds the same `stride` ints for the thread being followed,
+// once it is the seed or has made a save. `stack` holds pairs of two kinds:
+// 1. a thread to follow: an instruction, and the entry whose ints the
+//    thread has, or -1 when they are in `work`;
+// 2. a restore: -1 - i, and a value to put back in int i of `work`.
+// A split follows its preferred branch at once and leaves the other on the
+// stack. A save writes its slot in `work` in place, and pushes a restore
+// when a split branch below it needs the old value. So a call holds at
+// most one pair per instruction and the `stride` ints of `work`: its memory
+// grows with the program and the slots, not with their product (found in
+// review).
+//
+// Every list here is written over in place and never popped. On node a
+// call with `mut` lists, a `pop`, and a write past a list's end each cost
+// far more than a write in place; natively each read or write of a struct
+// that holds a list updates a reference count. A list index
+// is an `int` (`h = int(height)`), which the proof of a write needs by name.
+fn reAdd(
+  prog: List<ReInst>
+  classes: List<ReClass>
+  looks: List<ReLook>
+  mut pcs: List<int32>
+  mut caps: List<int32>
+  mut work: List<int32>
+  mut stack: List<int32>
+  mut mark: List<int32>
+  stride: int32
+  region: int32
+  count: int32
+  steps: int32
+  code: int32
+  seed: int32
+  seed_alone: bool
+  generation: int32
+  bytes: Bytes
+  pos: int32
+) -> int32:
+  side: int32 = if region == 0: 0 else: 1
+  source: int32 = if region == 0: 1 else: 0
+  let added = count.max(0)
+  let phase: int32 = 0
+  while phase < 2:
+    let height: int32 = 0
+    if phase == 0:
+      // The last step goes on the stack first, so the first runs first.
+      let k: int32 = if code >= 0: steps else: 0
+      while k > 0:
+        now k = k - 1
+        entry = k.add(k, saturate).add(source, saturate)
+        pc = pcs.get(int(entry)) ?: continue
+        inst = prog.get(int(pc)) ?: continue
+        if inst.op != 0 and reStep32(inst, classes, code):
+          next = pc.add(1, saturate)
+          h = int(height)
+          if h < stack.length(): now stack[h] = next else: now stack.push(next)
+          now height = height.add(1, saturate)
+          h_entry = int(height)
+          if h_entry < stack.length(): now stack[h_entry] = entry else: now stack.push(entry)
+          now height = height.add(1, saturate)
+    else:
+      if seed < 0 or (added == count.max(0) and not seed_alone): break
+      // The new thread's start, and no group set.
+      let j: int32 = 0
+      while j < stride:
+        value: int32 = if j == 0: seed else: -1
+        w = int(j)
+        if w < work.length(): now work[w] = value else: now work.push(value)
+        now j = j + 1
+      if stack.length() > 0: now stack[0] = 0 else: now stack.push(0)
+      if stack.length() > 1: now stack[1] = -1 else: now stack.push(-1)
+      now height = 2
+    now phase = phase + 1
+    // The height of the stack when `work` was last filled. No pair below
+    // it runs with `work`, so a save at this height pushes no restore.
+    let filled: int32 = 0
+    while height >= 2:
+      now height = height - 2
+      let at: int32 = stack.get(int(height)) ?: -1
+      let owner: int32 = stack.get(int(height) + 1) ?: -1
+      while true:
+        a = int(at)
+        if a < 0 or a >= mark.length():
+          // No jump or split of a compiled program leads to a negative
+          // instruction, so a negative `at` is a restore's (see above).
+          // The test sits here, not before the loop, so that a pop costs
+          // what it did before the restores: 59 against 62 ms natively for
+          // `(?:a?){1000}a{1000}` over 1000 `a`.
+          if at < 0:
+            index = int(-1 - at)
+            if index < work.length(): now work[index] = owner
+          break
+        if mark[a] == generation: break
+        now mark[a] = generation
+        inst = prog.get(a) ?: break
+        op = inst.op
+        if op == 5:
+          now at = inst.x
+          continue
+        if op == 4:
+          h = int(height)
+          if h < stack.length(): now stack[h] = inst.y else: now stack.push(inst.y)
+          now height = height.add(1, saturate)
+          h_owner = int(height)
+          if h_owner < stack.length(): now stack[h_owner] = owner else: now stack.push(owner)
+          now height = height.add(1, saturate)
+          now at = inst.x
+          continue
+        if op == 7 or op == 8:
+          holds = if op == 7:
+            reAssert32(inst.x, bytes, pos)
+          else:
+            reLookHolds(looks, inst.x, classes, bytes, pos)
+          if not holds: break
+          now at = at.add(1, saturate)
+          continue
+        if op == 6:
+          // Slot s (s >= 2) is int s - 1 of an entry.
+          changed = inst.x.sub(1, saturate)
+          if changed >= 1 and changed < stride:
+            if owner >= 0:
+              // A stepped thread's first save copies its entry to `work`.
+              from = reAt(owner, stride)
+              let j: int32 = 0
+              while j < stride:
+                value = caps.get(int(from.add(j, saturate))) ?: -1
+                w = int(j)
+                if w < work.length(): now work[w] = value else: now work.push(value)
+                now j = j + 1
+              now owner = -1
+              now filled = height
+            else:
+              if height > filled:
+                undo = -1 - changed
+                old = work.get(int(changed)) ?: -1
+                h = int(height)
+                if h < stack.length(): now stack[h] = undo else: now stack.push(undo)
+                now height = height.add(1, saturate)
+                h_old = int(height)
+                if h_old < stack.length(): now stack[h_old] = old else: now stack.push(old)
+                now height = height.add(1, saturate)
+            slot = int(changed)
+            if slot < work.length(): now work[slot] = pos
+          now at = at.add(1, saturate)
+          continue
+        // A match or a character test copies the thread's ints to a new
+        // thread.
+        entry = added.add(added, saturate).add(side, saturate)
+        e = int(entry)
+        if e < pcs.length(): now pcs[e] = at
+        while pcs.length() <= e:
+          now pcs.push(at)
+        into = reAt(entry, stride)
+        from = reAt(owner.max(0), stride)
+        let j: int32 = 0
+        while j < stride:
+          let value: int32 = -1
+          if owner >= 0:
+            now value = caps.get(int(from.add(j, saturate))) ?: -1
+          else:
+            now value = work.get(int(j)) ?: -1
+          to = int(into.add(j, saturate))
+          if to >= 0 and to < caps.length(): now caps[to] = value
+          while caps.length() <= to:
+            now caps.push(value)
+          now j = j + 1
+        now added = added.add(1, saturate)
+        break
+  added
+
+// True when character test `inst` (op 1, 2 or 3) accepts `code`: reStep32
+// for the backtracking engine's `int`s.
+fn reStep(inst: ReInst, classes: List<ReClass>, code: int) -> bool:
+  op = inst.op
+  if:
+    | op == 1: int(inst.x) == code
+    | op == 2: inst.x == 1 or code != 10
+    | op == 3:
+      cls = classes.get(int(inst.x))
+      if cls is ReClass: reClassHas(cls, code) else: false
+    | else: false
+
+// True when character test `inst` (op 1, 2 or 3) accepts `code`.
+fn reStep32(inst: ReInst, classes: List<ReClass>, code: int32) -> bool:
+  op = inst.op
+  if:
+    | op == 1: inst.x == code
+    | op == 2: inst.x == 1 or code != 10
+    | op == 3:
+      cls = classes.get(int(inst.x))
+      if cls is ReClass: reClassHas32(cls, code) else: false
+    | else: false
+
+// The byte at `at`, 0 past the end, as an `int32`.
+fn reByte32(bytes: Bytes, at: int32) -> int32 in 0..255:
+  int32(bytes.get(int(at)) ?: 0)
+
+// Where a search with no live thread skips to: the first offset from `from`
+// on at which a code point that `first` holds starts, while the offset is
+// below the text's length and at most `last`; else the first offset that is
+// not. `from` is a boundary.
+fn reSkip(first: ReClass, bytes: Bytes, from: int, last: int) -> int:
+  end = bytes.length().min(last.add(1, saturate))
+  if from >= end: return from
+  // Never so: a Bytes holds at most 2147483647 bytes, and every caller
+  // starts at an offset of 0 or more.
+  if from < 0 or end > 2147483647:
+    return reSkipWide(first, bytes, from, end)
+  int(reSkipIn(first, bytes, from.to(int32, saturate), end.to(int32, saturate)))
+
+// reSkip's scan from `from` to below `stop`. An ASCII byte is tested
+// against the class's table (reAsciiHas) without decoding.
+fn reSkipIn(first: ReClass, bytes: Bytes, from: int32, stop: int32) -> int32:
+  let pos = from
+  while pos < stop:
+    b = reByte32(bytes, pos)
+    if b < 128:
+      if reAsciiHas(first, b): return pos
+      now pos = pos + 1
+    else:
+      (code, width) = reDecode32(bytes, pos)
+      if reClassHas32(first, code): return pos
+      now pos = pos.add(width, saturate)
+  pos
+
+// reSkip one code point at a time, below `end`.
+fn reSkipWide(first: ReClass, bytes: Bytes, from: int, end: int) -> int:
+  let pos = from
+  while pos < end:
+    (code, width) = reDecode(bytes, pos)
+    if reClassHas(first, code): return pos
+    now pos = pos.add(width, saturate)
+  pos
+
+// The offset of the code point that ends at `at`; `at` must be above 0 and
+// a boundary: reBack32 for the backtracking engine's `int`s.
+fn reBack(bytes: Bytes, at: int) -> int:
+  let back = at.sub(1, saturate)
+  while back > 0 and reByte(bytes, back) >= 128 and reByte(bytes, back) < 192:
+    now back = back.sub(1, saturate)
+  back
+
+// The offset of the code point that ends at `at`; `at` must be above 0 and
+// a boundary.
+fn reBack32(bytes: Bytes, at: int32) -> int32:
+  let back = at.sub(1, saturate)
+  while back > 0 and reByte32(bytes, back) >= 128 and reByte32(bytes, back) < 192:
+    now back = back - 1
+  back
+
+// True when lookaround `index` holds at `pos`. A lookahead runs its body
+// from `pos`. A lookbehind runs its body from each offset between `max` and
+// `min` code points before `pos`, all in one Pike run, and needs a match
+// that ends at `pos`. Either run covers at most `max` code points, which
+// compile bounds by reMaxLookWidth().
+fn reLookHolds(
+  looks: List<ReLook>
+  index: int32
+  classes: List<ReClass>
+  bytes: Bytes
+  pos: int32
+) -> bool:
+  look = looks.get(int(index)) ?: return false
+  // A body of one character test, such as `(?<!<)` or `(?![;&|])`, needs no
+  // sub-run.
+  if look.program.length() == 2:
+    single = look.program.get(0) ?: ReInst(op: -1, x: 0, y: 0)
+    if single.op >= 1 and single.op <= 3:
+      let at = pos
+      if look.behind:
+        if pos <= 0: return look.negate
+        now at = reBack32(bytes, pos)
+      if int(at) >= bytes.length(): return look.negate
+      (code, _) = reDecode32(bytes, at)
+      return reStep32(single, classes, code) != look.negate
+  if not look.behind: return reSubRun(look.program, classes, bytes, pos, pos, -1) != look.negate
+  let latest = pos
+  let back = 0
+  while back < look.min:
+    if latest <= 0: return look.negate
+    now latest = reBack32(bytes, latest)
+    now back = back.add(1, saturate)
+  let earliest = latest
+  while (look.max < 0 or back < look.max) and earliest > 0:
+    now earliest = reBack32(bytes, earliest)
+    now back = back.add(1, saturate)
+  reSubRun(look.program, classes, bytes, earliest, latest, pos) != look.negate
+
+// reAdd for a lookaround body: a thread is only its instruction, so
+// `list` holds both regions' instructions, and `seed` is an instruction, or
+// -1 for none.
+fn reSubAdd(
+  prog: List<ReInst>
+  classes: List<ReClass>
+  mut list: List<int32>
+  region: int32
+  count: int32
+  steps: int32
+  code: int32
+  seed: int32
+  mut stack: List<int32>
+  mut mark: List<int32>
+  generation: int32
+  bytes: Bytes
+  pos: int32
+) -> int32:
+  side: int32 = if region == 0: 0 else: 1
+  source: int32 = if region == 0: 1 else: 0
+  let added = count.max(0)
+  let height: int32 = 0
+  if seed >= 0:
+    if stack.length() > 0: now stack[0] = seed else: now stack.push(seed)
+    now height = 1
+  let k: int32 = if code >= 0: steps else: 0
+  while k > 0:
+    now k = k - 1
+    pc = list.get(int(k.add(k, saturate).add(source, saturate))) ?: continue
+    inst = prog.get(int(pc)) ?: continue
+    if inst.op != 0 and reStep32(inst, classes, code):
+      next = pc.add(1, saturate)
+      h = int(height)
+      if h < stack.length(): now stack[h] = next else: now stack.push(next)
+      now height = height.add(1, saturate)
+  while height > 0:
+    now height = height - 1
+    let at: int32 = stack.get(int(height)) ?: -1
+    while true:
+      a = int(at)
+      if a < 0 or a >= mark.length(): break
+      if mark[a] == generation: break
+      now mark[a] = generation
+      inst = prog.get(a) ?: break
+      op = inst.op
+      if op == 5:
+        now at = inst.x
+        continue
+      if op == 4:
+        h = int(height)
+        if h < stack.length(): now stack[h] = inst.y else: now stack.push(inst.y)
+        now height = height.add(1, saturate)
+        now at = inst.x
+        continue
+      if op == 6:
+        now at = at.add(1, saturate)
+        continue
+      if op == 7:
+        if not reAssert32(inst.x, bytes, pos): break
+        now at = at.add(1, saturate)
+        continue
+      // compile refuses lookaround inside lookaround.
+      if op == 8:
+        break
+      index = int(added.add(added, saturate).add(side, saturate))
+      if index < list.length(): now list[index] = at
+      while list.length() <= index:
+        now list.push(at)
+      now added = added.add(1, saturate)
+      break
+  added
+
+// True when `prog` matches starting at some code-point boundary from
+// `first` to `last`, ending at `end`, or anywhere when `end` is -1. Every
+// assertion sees the whole text.
+fn reSubRun(
+  prog: List<ReInst>
+  classes: List<ReClass>
+  bytes: Bytes
+  first: int32
+  last: int32
+  end: int32
+) -> bool:
+  n = int32(bytes.length())
+  mut mark: List<int32> = []
+  for inst in prog:
+    now mark.push(-1)
+  mut stack: List<int32> = []
+  let generation: int32 = 0
+  // The live threads: the first `count` of region `region` of `list`, as in
+  // reRun. Each step also adds the next offset's new thread, as in reRun.
+  mut list: List<int32> = []
+  let region: int32 = 0
+  let count: int32 = 0
+  let seeded = false
+  let pos = first
+  while true:
+    if pos <= last and not seeded:
+      now count = reSubAdd(
+        prog
+        classes
+        mut list
+        region
+        count
+        // A comma: a line that starts with `-` cannot follow an item.
+        0,
+        -1
+        0
+        mut stack
+        mut mark
+        generation
+        bytes
+        pos
+      )
+    let k: int32 = 0
+    while k < count:
+      pc = list.get(int(k.add(k, saturate).add(region, saturate))) ?: break
+      now k = k + 1
+      inst = prog.get(int(pc)) ?: continue
+      if inst.op == 0 and (end < 0 or pos == end): return true
+    if pos >= n or (end >= 0 and pos >= end): return false
+    if count == 0 and pos >= last: return false
+    (code, width) = reDecode32(bytes, pos)
+    if generation < 2147483647:
+      now generation = generation + 1
+    else:
+      now generation = reRestartMarks(mut mark)
+    next = pos.add(width, saturate)
+    other: int32 = if region == 0: 1 else: 0
+    seed: int32 = if next <= last: 0 else: -1
+    now count = reSubAdd(
+      prog
+      classes
+      mut list
+      other
+      0
+      count
+      code
+      seed
+      mut stack
+      mut mark
+      generation
+      bytes
+      next
+    )
+    now seeded = seed >= 0
+    now region = other
+    now pos = next
+  false
+
+// The capture offsets of the leftmost-first match that starts at or after
+// `start`, or null. With `earliest`, stops at the first match found; its
+// offsets are then not the leftmost-first ones, only proof of a match.
+fn reRun(
+  prog: List<ReInst>
+  classes: List<ReClass>
+  first: ReClass | null
+  slots: int
+  looks: List<ReLook>
+  bytes: Bytes
+  start: int
+  // The last offset where a match may start; the text's length for any.
+  last: int
+  earliest: bool
+) -> List<int> | null:
+  n = int32(bytes.length())
+  // A thread's start and the slots of groups 1 and up (see reAdd).
+  wide_stride = slots.sub(1, saturate).max(1)
+  stride = wide_stride.to(int32, saturate)
+  mut mark: List<int32> = []
+  for inst in prog:
+    now mark.push(-1)
+  let generation: int32 = 0
+  // The live threads: the first `count` of region `region`, in priority
+  // order. A step writes the next list into the other region, and the two
+  // regions then swap roles, so no list is copied (see reAdd).
+  mut pcs: List<int32> = []
+  mut caps: List<int32> = []
+  mut work: List<int32> = []
+  mut stack: List<int32> = []
+  let region: int32 = 0
+  let count: int32 = 0
+  // A step also adds the next offset's new thread, unless it leaves no
+  // live thread and the run can skip ahead; `seeded` says it did.
+  seed_alone = first == null
+  let seeded = false
+  let found: List<int> | null = null
+  // Every caller starts at an offset from 0 to the text's length.
+  let pos = start.to(int32, saturate)
+  // `last`, or the text's length when that is less: the bytes are a
+  // String's, valid UTF-8, so every offset the run reaches is at most the
+  // length, each test of `last` comes out the same, and so does the skip's
+  // end (reSkip).
+  latest = last.min(int(n)).to(int32, saturate)
+  while true:
+    // With no live thread, skip to the next code point that can start a
+    // match. A fresh generation then forgets marks made at the old offset.
+    if found == null and count == 0 and first is ReClass:
+      skipped_from = pos
+      // Past `last` no match may start, so the skip stops there too.
+      end = n.min(latest.add(1, saturate))
+      if pos < end: now pos = reSkipIn(first, bytes, pos, end)
+      if pos >= n: break
+      if pos != skipped_from:
+        if generation < 2147483647:
+          now generation = generation + 1
+        else:
+          now generation = reRestartMarks(mut mark)
+    // No live thread, and no match may start here or later.
+    if found == null and count == 0 and pos > latest:
+      break
+    if found == null and not seeded and pos <= latest:
+      now count = reAdd(
+        prog
+        classes
+        looks
+        mut pcs
+        mut caps
+        mut work
+        mut stack
+        mut mark
+        stride
+        region
+        count
+        // A comma: a line that starts with `-` cannot follow an item.
+        0,
+        -1
+        pos
+        true
+        generation
+        bytes
+        pos
+      )
+    if count == 0 and (found != null or pos >= n): break
+    let code: int32 = -1
+    let width: int32 = 0
+    if pos < n:
+      // An ASCII byte is its own code point, one byte wide.
+      b = reByte32(bytes, pos)
+      if b < 128:
+        now code = b
+        now width = 1
+      else:
+        (decoded, size) = reDecode32(bytes, pos)
+        now code = decoded
+        now width = size
+    if generation < 2147483647:
+      now generation = generation + 1
+    else:
+      now generation = reRestartMarks(mut mark)
+    next = pos.add(width, saturate)
+    // The threads before the first that matches, in priority order, step;
+    // the ones after it can only give a less preferred match.
+    let steps: int32 = 0
+    while steps < count:
+      entry = steps.add(steps, saturate).add(region, saturate)
+      pc = pcs.get(int(entry)) ?: break
+      inst = prog.get(int(pc)) ?: break
+      if inst.op == 0:
+        at = int(reAt(entry, stride))
+        mut spans: List<int> = []
+        if slots >= 2:
+          now spans.push(int(caps.get(at) ?: -1))
+          now spans.push(int(pos))
+        let j = 1
+        while spans.length() < slots:
+          got = caps.get(at.add(j, saturate)) ?: -1
+          now spans.push(if j < wide_stride: int(got) else: -1)
+          now j = j.add(1, saturate)
+        now found = spans
+        if earliest: return found
+        break
+      now steps = steps + 1
+    other: int32 = if region == 0: 1 else: 0
+    seed: int32 = if found == null and pos < n and next <= latest: next else: -1
+    now count = reAdd(
+      prog
+      classes
+      looks
+      mut pcs
+      mut caps
+      mut work
+      mut stack
+      mut mark
+      stride
+      other
+      0
+      steps
+      code
+      seed
+      seed_alone
+      generation
+      bytes
+      next
+    )
+    now seeded = seed >= 0 and (count > 0 or seed_alone)
+    now region = other
+    if pos >= n: break
+    now pos = next
+  found

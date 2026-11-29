@@ -1,0 +1,864 @@
+// print: a line to standard output or error, whole, in place of
+// src/runtime.ll's (docs/runtime-in-lightscript.md, section 8). Each
+// function keeps the IR's symbol and types: generated code calls
+// `lsc.print`, `lsc.print_int` and `lsc.write_line`; runtime-io.c calls
+// `lsc.write_fd`, `lsc.print_lock`, `lsc.print_unlock` and
+// `lsc.print_trylock` by symbol; runtime/heap.lsc's fatal paths call
+// `lsc.write_fd`. Each `if` tests what the IR's branch tested, with the
+// IR's first block as its body. The line, `struct stat`, `pollfd` and digit
+// buffers are `rt.scratch`, not zeroed, as the IR's allocas were: each is
+// filled before it is read, by the copy, the kernel, `pollOut` or the digit
+// loop.
+//
+// Every printed line, text plus newline, reaches the descriptor as one unit:
+// no byte of another print to the same descriptor lands inside it.
+//
+// Tasks print from several OS threads (the I/O threads, a CPU worker's
+// system stack, or the main thread before the scheduler starts). One write
+// call per line is not enough: a pipe or a nonblocking descriptor can accept
+// part of the line, and while lsc.write_fd retries or polls for POLLOUT,
+// another thread's write can land first. writev has the same gap. So a
+// mutex covers the whole write loop, including its EINTR retry, EAGAIN poll,
+// and its stop on EPIPE or another error; lsc.write_fd is unchanged. A
+// sleeping mutex, not the lsc_lock spin lock: the holder can block in poll for
+// as long as the reader takes, and a waiter should sleep, not spin.
+//
+// One mutex per descriptor, not one for both. With `prog | less` stalled, the
+// stdout holder waits in poll for the reader; a shared mutex would make every
+// eprint and main's error report (lsc_main_error, which writes only fd 2)
+// wait behind it, so a stalled stdout would silence errors. The cost: when
+// stdout and stderr are the same pipe (`2>&1`), a stderr line can land inside
+// a stdout line if that line's write is partial, which on a blocking pipe
+// needs a line over PIPE_BUF (512 bytes on Darwin, 4,096 on Linux) or a full
+// nonblocking pipe. Lines to one descriptor never mix.
+//
+// Known gap: lsc_stream_write (runtime-io.c) takes this same mutex around
+// its own write loop for fd 1 or 2, a trylock (lsc.print_trylock) for a
+// FIFO, socket or terminal and a blocking lock for a regular file (its own
+// comment says why the two differ), so a Stream write and a printed line to
+// that descriptor in this process do not mix while either side is actively
+// writing. What remains: another process writing to the same pipe or file
+// takes no mutex this process can see, and for a FIFO, socket or terminal,
+// if this process's own Stream write suspends mid-line (the descriptor's
+// buffer filled, so it must wait for its own readiness event instead of
+// blocking here), it holds no lock while parked, so a printed line started
+// in that window can still land inside the rest of its write once both
+// resume. Every other type (a regular file, /dev/null) never suspends this
+// way (write(2) on one does not report EAGAIN), so only another process on
+// it remains. docs/m9-runtime.md records it.
+//
+// The mutex never straddles a task switch: lsc.write_line_try and
+// lsc.write_line_wait are on the system-stack list in codegen/stacks.rs, so
+// each runs to completion on the thread that took the lock, and nothing
+// inside it suspends or calls back into language code. With the switch off
+// nothing allocates. With scrub-on-write on, a descriptor's first scrubbed
+// write allocates its line buffer under its mutex (runtime/scrub.lsc,
+// `ensureBuffers`), and its Stream's first scrubbed write or a paying
+// release its owed output (`ensureOwed`); every standard error release's
+// pattern and rendering passes (`settleStreamRound`, `redactKept`) allocate
+// and free temporary buffers there too, even with no match, taking the
+// heap's lock; a refused allocation refuses the release. A cut of a held
+// line at its limit (`cut`, `viewCover`, `findFrom`, `unionPasses`)
+// allocates and frees the same way. The registered values' automaton scan
+// allocates nothing. The fatal paths (lsc.must, lsc.deadlock, the init and
+// stack-budget messages) write with lsc.write_fd directly and never take a
+// print mutex, so a fatal stop cannot wait on a print; the signal handler
+// in runtime-io.c only writes its pipe. lsc_main_error takes stderr's mutex
+// around its multi-part line.
+//
+// No fflush(NULL) here: neither generated code nor this runtime ever writes
+// through C stdio (fprintf, fputs, fwrite, puts, or a FILE* stdout/stderr).
+// Every print and Stream write is a raw write(2) (this unit, lsc_stream_write
+// in runtime-io.c), so there is never buffered libc output to publish before
+// a line's own write.
+
+// The print mutexes: runtime/heap.lsc's sleeping locks on Linux and arm64
+// macOS, the C library's pthread mutex on x86_64 macOS.
+@extern("pthread_mutex_lock")
+@target("macos-x86_64")
+fn mutexLock(mutex: Addr) -> int32
+
+@extern("pthread_mutex_trylock")
+@target("macos-x86_64")
+fn pthreadTryLock(mutex: Addr) -> int32
+
+@extern("pthread_mutex_unlock")
+@target("macos-x86_64")
+fn mutexUnlock(mutex: Addr) -> int32
+
+@extern("lsc.mutex_lock")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn mutexLock(mutex: Addr)
+
+@extern("lsc.mutex_trylock")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn mutexTryLock(mutex: Addr) -> int32
+
+@extern("lsc.mutex_unlock")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn mutexUnlock(mutex: Addr)
+
+// 1 when the lock was taken, 0 when it was held, as lsc.mutex_trylock.
+@target("macos-x86_64")
+fn mutexTryLock(mutex: Addr) -> int32:
+  if pthreadTryLock(mutex) == 0: 1 else: 0
+
+@extern("lsc_sys_write")
+fn systemWrite(fd: int32, data: Addr, length: uint64) -> int
+
+// Scrub-on-write (runtime/scrub.lsc): with the scrub's switch on, every
+// write below to descriptor 1 or 2 goes through the scrub's choke point
+// with `writeCode` as its writer, under the descriptor's print mutex, or,
+// for `lsc.write_fd`, which the fatal paths call with no lock, through its
+// fatal path. While the switch is off each of those calls hands the bytes
+// straight to `writeCode`, and `lineTry`'s fast path writes a short line
+// itself, as before; while it is on, `lineTry` scrubs a short line in
+// place on the CPU worker's stack when all it writes fits the room the
+// descriptor has (`scrubTry`).
+@extern("lsc.scrub_write")
+fn scrubWrite(fd: int32, data: Addr, length: int, writer: Addr) -> int
+
+@extern("lsc.scrub_fatal_write")
+fn scrubFatalWrite(fd: int32, data: Addr, length: int, writer: Addr) -> int
+
+@extern("lsc.scrub_on")
+fn scrubOnFlag() -> int32
+
+@extern("lsc.scrub_sequence_end")
+fn scrubSequenceEnd(fd: int32, writer: Addr) -> int
+
+@extern("lsc.scrub_refused")
+fn scrubRefused() -> int
+
+@extern("lsc.scrub_unscanned")
+fn scrubUnscanned() -> int
+
+@extern("lsc.scrub_permit_write")
+fn scrubPermitWrite(fd: int32, data: Addr, length: int, writer: Addr) -> int
+
+// The descriptor `log.outSecret(s)` and `stdio.output.writeSecret(s)`
+// pass to `lsc.log_line` and `lsc.log_bytes` (compiler/lsc2/lower_io.lsc,
+// `permittedWrite`): standard output's 1 with the permit's bit, 256, which
+// `scrubbed` takes off; `mutexFor` gives it standard output's mutex, and
+// `lineTry` sends it on to `lineWait`.
+fn permittedOut() -> int32:
+  257
+
+@extern("lsc.scrub_drop_held")
+fn scrubDropHeld(fd: int32)
+
+@extern("lsc.scrub_fits")
+fn scrubFits(fd: int32, length: int, room: int) -> int32
+
+// The tasks unit's call on the CPU worker's own system stack
+// (runtime/tasks.lsc), for `scrubTry`.
+@extern("lsc_system_call_worker")
+fn workerCall(callback: Addr, packet: Addr)
+
+@extern("lsc.scrub_note_refused")
+fn scrubNoteRefused(word: int32)
+
+// A held sequence's end that refused, with no call to give it to: kept
+// for the exit status (runtime/scrub.lsc, `lsc.scrub_note_refused`), as
+// `fd` for a registered value refused, or `fd` + 4 for a line the scrub
+// could not scan, so the status's note says which
+// (runtime/stdio-status.lsc, `refusalNote`).
+fn noteEnded(fd: int32, code: int):
+  if code == scrubRefused():
+    scrubNoteRefused(fd)
+  elif code == scrubUnscanned():
+    scrubNoteRefused(fd.add(4, wrap))
+
+// `writeCode` through the scrub, for a caller that holds `fd`'s print
+// mutex; for `permittedOut()`, standard output's through the scrub's
+// permit. Standard output's refusal of a registered value is recorded for
+// the exit status, as a failed write is, with its `SecretInOutputError`
+// text: the call gets its error, and the status becomes 1 with one line
+// on stderr when `main` gives none.
+fn scrubbed(fd: int32, data: Addr, length: int) -> int:
+  let code = 0
+  if fd == permittedOut():
+    now code = scrubPermitWrite(1, data, length, rt.function(writeCode))
+  else:
+    now code = scrubWrite(fd, data, length, rt.function(writeCode))
+  // A line it could not scan (fail closed) is the call's "I/O failed",
+  // and is kept for the exit status as a held sequence's end keeps one
+  // (`noteEnded`), so the status's note is the type-free "the line could
+  // not be scanned" on the descriptor it was for, never "held a
+  // registered secret". Every refusal and unscanned line is recorded
+  // here, so a caller that drops the code needs no record of its own.
+  own = if fd == permittedOut(): int32(1) else: fd
+  if code == scrubUnscanned():
+    noteEnded(own, code)
+  elif own == 1 and code == scrubRefused():
+    writeFailed(1, code)
+  code
+
+// Status for every write (runtime/stdio-status.lsc): a write of
+// descriptor 1 or 2 that lost bytes, with its negated error number, or 0
+// for none.
+@extern("lsc.stdio_failed")
+fn writeFailed(fd: int32, code: int)
+
+// The text of a failed write's error, by its descriptor and code
+// (`writeCode`), as a Stream's write names it, with a reference for the
+// caller (runtime/stdio-status.lsc): scrub-on-write's refusal is
+// `SecretInOutputError` on standard output only.
+@extern("lsc.stdio_write_error_text")
+fn writeErrorText(fd: int32, code: int) -> Span
+
+@extern("lsc_sys_poll")
+fn systemPoll(fds: Addr, count: uint64, timeout: int32) -> int
+
+@extern("lsc_sys_fstat")
+fn systemFstat(fd: int32, status: Addr) -> int
+
+@extern("lsc.data")
+fn data(buffer: Addr) -> Addr
+
+// EAGAIN, which the system calls return negated: 11 on Linux, 35 on Darwin.
+fn again() -> int:
+  rt.setting(int, "lsc.errno_again")
+
+// A `struct pollfd` asking for POLLOUT on `fd`, all 8 bytes: the descriptor,
+// then the events and the returned events (0), 16 bits each, at 4 and 6.
+fn pollOut(events: Addr, fd: int32):
+  events.storeAligned(int32, fd)
+  events.offset(4).storeAligned(uint16, 4)
+  events.offset(6).storeAligned(uint16, 0)
+
+// Scalar printing uses bounded stack storage and retries nonblocking output.
+@export("lsc.print_int")
+fn printInt(bits: int, signed: bool):
+  // The digit loop fills start to 21, the only bytes written out.
+  scratch = rt.scratch(uint8, 21)
+  negative = signed and bits < 0
+  magnitude = if negative: 0.sub(bits, wrap) else: bits
+  let value = magnitude.to(uint64, wrap)
+  let start = 21
+  while true:
+    now start = start.sub(1, wrap)
+    scratch.offset(start).store(uint8, (value % 10).to(uint8, wrap).add(48, wrap))
+    now value = value / 10
+    if value == 0: break
+  if negative:
+    now start = start.sub(1, wrap)
+    scratch.offset(start).store(uint8, 45)
+  writeLine(1, scratch.offset(start), 21.sub(start, wrap))
+
+// lsc.write_line writes the line with one write(2) when the descriptor is
+// ready (lsc.write_line_try), else under print's mutex (lsc.write_line_wait).
+@export("lsc.print")
+fn printText(value: Span):
+  writeLine(1, textData(value.data, value.length), textLength(value.length))
+
+// A text's second word is `(offset << 32) | length`, each at most
+// 2147483647, and a text's `Span` carries that word as its length. A word
+// with a larger offset or length is no text, so these stop the program on
+// one.
+fn textLength(word: int) -> int in 0..2147483647:
+  n = word.bitAnd(4294967295)
+  if n < 0 or n > 2147483647 or word < 0:
+    rt.must(rt.null())
+    return 0
+  n
+
+// The data of the text whose buffer is `buffer` and second word `word`.
+// It checks nothing: its reader also takes the same word's `textLength`,
+// the one check that stops the program on a word that is no text.
+fn textData(buffer: Addr, word: int) -> Addr:
+  data(buffer).offset(word.shiftRight(32))
+
+// The mutex for a descriptor: stderr has its own, everything else uses
+// stdout's. write_line is only called with 1 or 2. The runtime defines both,
+// since PTHREAD_MUTEX_INITIALIZER differs by target: on x86_64 macOS,
+// Darwin's signature word then zeros, else all zeros.
+@export("lsc.print_mutex")
+fn mutexFor(fd: int32) -> Addr:
+  if fd == 2:
+    rt.external(int, 8, "lsc.print_mutex_err")
+  else:
+    rt.external(int, 8, "lsc.print_mutex_out")
+
+// The word that keeps descriptor 1's or 2's file type (fstat's st_mode
+// type bits) once `lineTry` has read it, 0 before; `fd` is 1 or 2, and
+// `lineTry` keeps no type for any other descriptor. Within the process
+// only the runtime moves 1 or 2 to another file, when a `Stream.close`
+// puts /dev/null over it (streams.lsc, `stdioRetire`), which sets the word
+// back to 0; a child's redirections happen in the child. Two guards keep
+// it so for a program started with 1 or 2 closed: it gets /dev/null there
+// before any line (io.lsc, `stdioFill`), and a new descriptor never takes
+// 1 or 2 (streams.lsc, `aboveStdio`; `stdioRetire` never frees them).
+// Loosening either breaks this too. So a line need not fstat again: the
+// call was half of `print`'s system calls to a file
+// (bench/efficiency/print.lsc, Nov 13).
+//
+// The invariant that keeps a stale word safe: the only file a standard
+// descriptor moves to in the process is /dev/null, and a stale word only
+// ever names the file the descriptor had before such a move. The reset in
+// `stdioRetire` runs without the print mutex, so a first line (one that
+// found the word 0) that took its fstat before the move can store the old
+// type after the reset, and the word then keeps the old type for the rest
+// of the run: a standard stream has one handle, kept once made
+// (streams.lsc, `stdioHandle`), and `closeLocked` does nothing once its fd
+// is -1, so each descriptor is retired at most once. A word already set
+// when the retire starts cannot be overwritten with the old type this way:
+// a line stores only after its own fstat, and it takes one only when it
+// found the word 0. The word is read and written with relaxed atomics, so
+// the race is well defined. Whatever type the word names, a line to
+// /dev/null ends as it would with the right one: a FIFO's or a regular
+// file's type writes in place (a FIFO after a poll, which /dev/null
+// passes at once), any other type takes the I/O thread (`lineWait`), and
+// /dev/null takes the whole write at once, so the line goes nowhere with
+// code 0 either way. The reset makes later lines read /dev/null's type
+// rather than keep the old one; it is not what makes them safe. A runtime
+// change that moves 1 or 2 to any file but /dev/null breaks this, since a
+// stale type then picks the wrong way to write: a regular file's type on
+// a new pipe or socket writes in place with no poll and can stall the CPU
+// worker on a slow reader. Such a change must reset the word after the
+// move and also rule out the racing store above, for example by moving
+// the descriptor and resetting the word under the print mutex
+// (runtime/linux.lsc, `lsc_sys_dup3`).
+fn kindFor(fd: int32) -> Addr:
+  if fd == 2: rt.external(int, "lsc.print_kind_err") else: rt.external(int, "lsc.print_kind_out")
+
+// The reset `stdioRetire` makes once /dev/null is over 1 or 2
+// (streams.lsc): the word back to 0, so the next line reads the type
+// again. It takes no print mutex: a line waiting on a stalled reader can
+// hold that mutex for good, and a stale type is safe anyway (`kindFor`).
+@export("lsc.print_kind_reset")
+fn kindReset(fd: int32):
+  if fd == 1 or fd == 2: kindFor(fd).store(int, 0, relaxed)
+
+// No path here relocks a print mutex its thread already holds, so no lock
+// result is checked. A relock deadlocks on both: pthread's default mutex on
+// x86_64 Darwin, and runtime/heap.lsc's, which keeps no owner.
+@export("lsc.print_lock")
+fn lockFor(fd: int32):
+  mutexLock(mutexFor(fd))
+
+// The unlock of a holder with no write code to return, where a held
+// sequence of scrubbed writes ends (runtime/scrub.lsc, `sequenceEnd`): a
+// partial line is released for a waiting reader only between sequences,
+// never in the middle of one. A write that returns a code unlocks through
+// `unlockGiving`, and a Stream's attempt (runtime/streams.lsc,
+// `writeAttempt`) through `unlockAttempt`, which ends no sequence. While
+// the switch is off, or no task waits on standard input, it reads one word
+// and returns. A refusal of that release has no call to go to: the write
+// whose bytes it held got its code when they were held. So, as at the
+// other reader releases (a stdin read, a child start or a signal set the
+// exit status), it is kept for the exit status (`noteEnded`): the status
+// becomes 1, with one line on stderr, when `main` gives none.
+@export("lsc.print_unlock")
+fn unlockFor(fd: int32):
+  if scrubOnFlag() == 1:
+    // A refusal here has no call to return to: it is recorded for the exit
+    // status.
+    noteEnded(fd, scrubSequenceEnd(fd, rt.function(writeCode)))
+  mutexUnlock(mutexFor(fd))
+
+// An unlock with no release, for a Stream's write between its nonblocking
+// attempts (runtime/streams.lsc, `writeAttempt`) and a release with a
+// deadline (runtime/stdio-status.lsc, `releaseBefore`): each may run where
+// nothing may wait in a poll for room, such as the readiness thread, and a
+// release between a Stream write's chunks would split a value. A Stream
+// write's sequence ends at its last chunk, whose release for a waiting
+// reader goes to the owed output and is paid without waiting
+// (runtime/scrub.lsc, `take`'s `ends`).
+@export("lsc.print_unlock_attempt")
+fn unlockAttempt(fd: int32):
+  mutexUnlock(mutexFor(fd))
+
+// `unlockFor` for a write whose caller gets `code`, the write's own: the
+// sequence end's code joins it, so a refusal at the end reaches the call that
+// made the line, and standard output's refusal there is recorded for the exit
+// status as `scrubbed` records the write's own. A write's own code that is
+// itself a refusal is returned as it is, and the end's refusal behind it is
+// not recorded, as `firstCode` keeps the first refusal (runtime/scrub.lsc):
+// the caller returns or records that one (`scrubbed`), so recording the end's
+// too would make a later cause rename the first refusal. A refusal the call is
+// given is recorded for the exit too: every write's own code here comes from
+// `scrubbed`, which records it as it is made, first, so nothing behind it
+// renames it. The record behind a failure (the `elif`): a failed scrubbed
+// write leaves the sequence end only the failure's code (`afterFailure`), so
+// it is reached only by a failure of standard output's write-through, made
+// with nothing registered or held, followed under the same lock by a scrubbed
+// write that held a registered value; no test reaches it. `log.outSecret`'s
+// descriptor, `permittedOut()`, ends standard output's sequence.
+fn unlockGiving(fd: int32, code: int) -> int:
+  let out = code
+  if scrubOnFlag() == 1:
+    own = fd.bitAnd(255)
+    ended = scrubSequenceEnd(own, rt.function(writeCode))
+    if out == 0:
+      now out = ended
+      if ended == scrubUnscanned():
+        noteEnded(own, ended)
+      elif own == 1 and ended == scrubRefused():
+        writeFailed(1, ended)
+    elif out != scrubRefused() and out != scrubUnscanned():
+      noteEnded(own, ended)
+  mutexUnlock(mutexFor(fd))
+  out
+
+// A non-blocking counterpart to lsc.print_lock, for lsc_stream_write
+// (runtime-io.c, declared there as io_print_trylock). That callback runs
+// under io_guard, a spin lock the single readiness thread also needs for
+// every other descriptor in the process, so it must never block waiting for
+// another lock: a busy mutex is reported the same way EAGAIN is, not ready
+// now, and the caller's own descriptor-readiness retry tries again later.
+// Returns 1 when the lock was taken (lsc.print_unlock_attempt then releases
+// it, with no sequence-end release), 0
+// when it was busy. int32, not bool: this crosses into C through a declared
+// int-returning function, and the two sides must parse as one matching type
+// once their generated IR is concatenated into one module.
+@export("lsc.print_trylock")
+fn tryLock(fd: int32) -> int32:
+  mutexTryLock(mutexFor(fd))
+
+// Lines shorter than the scratch buffer are copied with their newline and
+// written in one call, which also halves the system calls for short lines.
+// A longer line is written as text, then newline, under the same lock.
+//
+// The fast path. Handing every line to an I/O thread costs two thread
+// wakeups; on a Linux VM that was about 210 us a line, so 200,000 lines took
+// 43 s even into /dev/null. lsc.write_line first runs lsc.write_line_try on
+// the CPU worker's own system stack (lsc_system_call_worker, codegen/
+// stacks.rs), with no thread hop. It writes the line there only when that
+// write cannot block, and otherwise returns false, and lsc.write_line_wait
+// writes the line on an I/O thread as before:
+// 1. The line with its newline fits the build's `lsc.print_fast_limit`: at
+//    most the scratch buffer and PIPE_BUF (4,096 bytes on Linux, 512 on
+//    Darwin).
+// 2. A trylock takes the descriptor's print mutex. A held mutex
+//    can belong to an I/O thread blocked in poll on a stalled reader, so the
+//    worker never waits for it. Holding it also keeps lines whole.
+// 3. fstat says a FIFO or a regular file. A terminal, a socket or anything
+//    else takes the I/O thread.
+// 4. poll with timeout 0 reports any event. For a FIFO, POLLOUT means room
+//    for PIPE_BUF bytes, and a write of at most PIPE_BUF bytes is atomic, so
+//    it never blocks or writes part of the line; POLLERR or POLLHUP means no
+//    reader, and the write fails at once with EPIPE. A regular file always
+//    reports ready, but a slow disk can still stall the worker during the
+//    write itself.
+// The descriptor's flags are never changed: it can be shared with other
+// processes. EINTR or EAGAIN from the write leaves the line unwritten and
+// takes the I/O thread. Any other error loses the line, as lsc.write_fd does.
+// A part-written line (only a regular file, for example on a full disk) ends
+// with lsc.write_fd on the worker, which cannot wait for a reader.
+//
+// Order: a task waits for its own print, so one task's lines never overtake
+// each other. Lines of different tasks have no order. lsc_stream_write
+// takes this same mutex for fd 1 or 2 before it writes, so it cannot fill
+// the pipe or file between this function's poll and its write either; only
+// another process on the same pipe or file still can, and the worker then
+// blocks until the reader drains the pipe, or the disk catches up for a
+// regular file.
+@export("lsc.write_line")
+fn writeLine(fd: int32, data: Addr, length: int):
+  if writeLineTry(fd, data, length): return
+  writeLineWait(fd, data, length)
+
+@export("lsc.write_line_try")
+fn writeLineTry(fd: int32, data: Addr, length: int) -> bool:
+  lineTry(fd, data, length) != untried()
+
+@export("lsc.write_line_wait")
+fn writeLineWait(fd: int32, data: Addr, length: int):
+  lineWait(fd, data, length)
+
+// `log.out`, `log.err` and `log.debug` write their line as lsc.write_line
+// does, and give the write's error: true when every byte is written, else
+// false with the error's text, as a Stream's write names the same error
+// ("I/O failed: broken pipe (EPIPE)", runtime/stdio-status.lsc's
+// `lsc.stdio_write_error_text`). The failure is recorded for the exit
+// status as before.
+@export("lsc.log_line")
+fn logLine(fd: int32, data: Addr, length: int) -> (bool, Span):
+  let code = logLineTry(fd, data, length)
+  if code == untried(): now code = logLineWait(fd, data, length)
+  if code == 0: return (true, Span(data: rt.null(), length: 0))
+  (false, writeErrorText(fd, code))
+
+// lsc.write_line_try's path for `lsc.log_line`, on the CPU worker's system
+// stack: its code (`lineTry`).
+@export("lsc.log_line_try")
+fn logLineTry(fd: int32, data: Addr, length: int) -> int:
+  lineTry(fd, data, length)
+
+// lsc.write_line_wait's path for `lsc.log_line`, on an I/O thread: its code.
+@export("lsc.log_line_wait")
+fn logLineWait(fd: int32, data: Addr, length: int) -> int:
+  lineWait(fd, data, length)
+
+// `log.outBytes(b)` and `log.errBytes(b)`: the bytes, unchanged and
+// with no newline, under the descriptor's print mutex so that no printed
+// line lands inside them, and the write's error, as `lsc.log_line` gives
+// it. No bytes write nothing.
+@export("lsc.log_bytes")
+fn logBytes(fd: int32, value: Span) -> (bool, Span):
+  length = textLength(value.length)
+  if length == 0: return (true, Span(data: rt.null(), length: 0))
+  code = logBytesWait(fd, textData(value.data, value.length), length)
+  if code == 0: return (true, Span(data: rt.null(), length: 0))
+  (false, writeErrorText(fd, code))
+
+// `lsc.log_bytes`' write, on an I/O thread: its code (`writeCode`).
+@export("lsc.log_bytes_wait")
+fn logBytesWait(fd: int32, data: Addr, length: int) -> int:
+  lockFor(fd)
+  unlockGiving(fd, scrubbed(fd, data, length))
+
+// What `lineTry` gives when the line needs the I/O thread: no write's code,
+// which is 0, 1 or a negated error number.
+fn untried() -> int:
+  2
+
+// lsc.write_line_try's work: `untried()` when the line takes the I/O
+// thread, else the write's code (`writeCode`, or with the scrub on the
+// scrubbed write's, `scrubTry`). Kept out of line, as `lineWait` is,
+// so each body's stack is its own frame. The test that measured it,
+// tests/freestanding_image.rs, went with the Rust lsc's sources; no
+// test measures it now.
+@noinline
+fn lineTry(fd: int32, data: Addr, length: int) -> int:
+  // `log.outSecret`'s line takes `lineWait`, through its permit.
+  if fd == permittedOut():
+    return untried()
+  total = length.add(1, wrap)
+  if total.to(uint64, wrap) > rt.setting(uint64, "lsc.print_fast_limit"): return untried()
+  // With the scrub on, a scrubbed line can be longer than the line, and
+  // may be held, so the one atomic write below no longer holds: the line
+  // is scrubbed in place on the CPU worker's own stack instead, where its
+  // writes fit the room the descriptor has (`scrubTry`).
+  if scrubOnFlag() == 1:
+    return scrubTry(fd, data, length)
+  mutex = mutexFor(fd)
+  if mutexTryLock(mutex) == 1:
+    if roomNow(fd) > 0:
+      // The copy fills 0 to length, the newline byte length; the write
+      // reads 0 to total.
+      line = rt.scratch(int, 128)
+      rt.copy(line, data, length.to(uint64, wrap))
+      line.offset(length).store(uint8, 10)
+      count = systemWrite(fd, line, total.to(uint64, wrap))
+      // A short write. EINTR or EAGAIN leaves the line unwritten, for
+      // the I/O thread; any other error loses it, and is recorded;
+      // part of it written ends with `writeCode`.
+      let code = 0
+      if count != total:
+        if count < 0 and (count == -4 or count == 0.sub(again(), wrap)):
+          mutexUnlock(mutex)
+          return untried()
+        if count > 0:
+          now code = writeCode(fd, line.offset(count), total.sub(count, wrap))
+        else:
+          writeFailed(fd, count)
+          now code = if count < 0: count else: 1
+      mutexUnlock(mutex)
+      return code
+    mutexUnlock(mutex)
+  untried()
+
+// For `lineTry` and `scrubTry`, with `fd`'s print mutex held: how many
+// bytes a write to `fd` takes now without waiting for a reader, or 0 when
+// the line takes the I/O thread (items 3 and 4 above): PIPE_BUF for a
+// FIFO whose poll gave any event (POLLOUT means room for PIPE_BUF bytes;
+// POLLERR or POLLHUP means the write fails at once with EPIPE), and no
+// limit for a regular file, which always reports ready, though a slow
+// disk can still stall the worker during the write itself. For 1 or 2,
+// the type the last line read (`kindFor`), under the mutex, though a
+// retire may reset it beside us (`kindFor` says why that is safe); else
+// fstat's, kept for the next line. Any other descriptor has no word of
+// its own, so it takes fstat's each line.
+fn roomNow(fd: int32) -> int:
+  standard = fd == 1 or fd == 2
+  let mode = 0
+  if standard: now mode = kindFor(fd).load(int, relaxed)
+  if mode == 0:
+    // fstat fills it; it is read only when fstat returns 0.
+    status = rt.scratch(int, 32)
+    if systemFstat(fd, status) == 0:
+      // Darwin's st_mode is 16 bits, Linux's 32 bits; the type bits are
+      // in the low 16 bits, at the lowest address on both little-endian
+      // targets.
+      mode_at = status.offset(rt.setting(int, "lsc.stat_mode_offset"))
+      now mode = int(mode_at.loadAligned(uint16).bitAnd(61440))
+      if standard: kindFor(fd).store(int, mode, relaxed)
+  // A regular file always reports ready (item 4 above), so only a FIFO
+  // is polled: the poll was a third system call on each line to a file,
+  // beside fstat and write, where Rust makes one (bench/efficiency/
+  // print.lsc, Nov 13).
+  if mode == 32768:
+    return 9223372036854775807
+  if mode == 4096:
+    // pollOut fills all 8 bytes.
+    events = rt.scratch(int, 1)
+    pollOut(events, fd)
+    if systemPoll(events, 1, 0) > 0: return rt.setting(int, "lsc.print_pipe_buf")
+  0
+
+// `lineTry`'s with the scrub on, for a line that with its newline fits
+// the fast limit: `scrubTryWork` on the CPU worker's own system stack
+// (`lsc_system_call_worker`), never on a task's segment, where the
+// scrub's writer and the registered set's scan, which it calls through
+// their addresses, have no room of their own (tests/compiler_lsc2_n9.rs,
+// `ADDRESS_TAKEN`). The worker runs it in place, with no thread hop, when
+// no other task waits for it (memcheck's view of that stack is set up
+// by the constant-time check's fixture, tests/compiler_lsc2_secrets/
+// tasks-ctgrind.lsc, `ctgrindInPlaceCall`). Its code, or `untried()` for
+// the I/O thread's `lineWait`.
+fn scrubTry(fd: int32, data: Addr, length: int) -> int:
+  packet = rt.frame(int, 4)
+  packet.store(int32, fd)
+  packet.offset(8).store(Addr, data)
+  packet.offset(16).store(int, length)
+  packet.offset(24).store(int, untried())
+  workerCall(rt.function(scrubTryWork), packet)
+  packet.offset(24).load(int)
+
+// `scrubTry`'s work: the line through the scrub's choke point under its
+// print mutex, as `lineWait` writes it, but only when the trylock takes
+// the mutex, the descriptor has room now (`roomNow`), and everything the
+// scrub writes for it, its sequence's end included, fits that room
+// (`lsc.scrub_fits`): so no write of it waits for a reader, and a stalled
+// reader holds the line's task on the I/O thread, never the worker
+// (tests/print_atomic.rs, `stderr_lines_arrive_while_stdout_is_stalled`;
+// tests/secret_scan.rs,
+// `a_scrubbed_line_too_big_for_the_pipe_takes_the_io_thread`). Else the
+// mutex is given back with nothing changed, and the line takes the I/O
+// thread. As on the fast path, only another process on the same pipe can
+// fill it between the poll and the write (a shared descriptor another
+// process made nonblocking would then make `writeCode` poll for room on
+// the worker).
+fn scrubTryWork(packet: Addr):
+  fd = packet.load(int32)
+  data = packet.offset(8).load(Addr)
+  length = packet.offset(16).load(int)
+  mutex = mutexFor(fd)
+  if mutexTryLock(mutex) != 1: return
+  total = length.add(1, wrap)
+  room = roomNow(fd)
+  if room > 0 and scrubFits(fd, total, room) == 1:
+    // The copy fills 0 to length, the newline byte length; the scrub
+    // reads 0 to total.
+    line = rt.scratch(int, 128)
+    rt.copy(line, data, length.to(uint64, wrap))
+    line.offset(length).store(uint8, 10)
+    packet.offset(24).store(int, unlockGiving(fd, scrubbed(fd, line, total)))
+    return
+  mutexUnlock(mutex)
+
+// lsc.write_line_wait's work, under the print mutex: the write's code.
+@noinline
+fn lineWait(fd: int32, data: Addr, length: int) -> int:
+  if length.to(uint64, wrap) < 1024:
+    // The copy fills 0 to length, the newline byte length; the write
+    // reads 0 to length + 1.
+    line = rt.scratch(int, 128)
+    rt.copy(line, data, length.to(uint64, wrap))
+    line.offset(length).store(uint8, 10)
+    lockFor(fd)
+    return unlockGiving(fd, scrubbed(fd, line, length.add(1, wrap)))
+  // The store below fills its one byte.
+  newline = rt.scratch(uint8, 1)
+  newline.store(uint8, 10)
+  lockFor(fd)
+  let code = scrubbed(fd, data, length)
+  if code == 0:
+    now code = scrubbed(fd, newline, 1)
+  elif code == scrubRefused() or code == scrubUnscanned():
+    // The text was refused, or could not be scanned, before its line feed:
+    // its held tail is dropped, never written, so it never joins the next
+    // line.
+    scrubDropHeld(fd)
+  unlockGiving(fd, code)
+
+// An ordinary route: under standard output's print mutex, through the
+// scrub. No runtime unit or lsc2 program calls it today
+// (tests/compiler_lsc2_n7/catalog/export-before-extern.lsc only declares
+// it).
+@export("lsc.write")
+fn writeOut(data: Addr, length: int):
+  lockFor(1)
+  outWrite(data, length)
+  unlockFor(1)
+
+fn outWrite(data: Addr, length: int):
+  scrubbed(1, data, length)
+
+// The write of an ordinary caller that holds `fd`'s print mutex: through
+// the scrub's choke point, line buffer and registered set included. Its
+// callers: compiler/lsc2/heap.lsc's `mainErrorOps` (`main`'s error report
+// on bare metal), runtime/io.lsc's `mainErrorCall`,
+// capabilities.lsc's `readSecret` prompt, secrets.lsc's registry refusal
+// line, cleanups.lsc's exit line and tasks.lsc's scheduler lines.
+@export("lsc.write_fd_held")
+fn writeHeld(fd: int32, data: Addr, length: int):
+  scrubbed(fd, data, length)
+
+// A trace line's piece to standard error, under its mutex, through the
+// scrub; its code is dropped, as `lsc.write_fd`'s was, but a refusal is
+// recorded for the exit status by `scrubbed`.
+fn traceWrite(data: Addr, length: int):
+  scrubbed(2, data, length)
+
+// The fatal paths' write (runtime/heap.lsc's and tasks.lsc's stops), which
+// takes no lock: through the scrub's fatal path, patterns only, no buffer.
+// Only text the runtime composed goes this way (tests/secret_scan.rs,
+// `FATAL_WRITERS`); an ordinary caller takes the mutex and
+// `lsc.write_fd_held`.
+@export("lsc.write_fd")
+fn writeAll(fd: int32, data: Addr, length: int):
+  scrubFatalWrite(fd, data, length, rt.function(writeCode))
+
+// Writes all of `data`, retrying on EINTR and polling for room on EAGAIN.
+// Any other error, a write of nothing, or a poll that reports an error or a
+// hang-up stops it: the rest is lost, and the failure is recorded for the
+// exit status (runtime/stdio-status.lsc), after a poll with the error of
+// one more write. The code: 0 when every byte is written, else the failed
+// write's negated error number, or 1 for a write that wrote nothing and
+// named none (`log.out`'s error, `lsc.log_line`).
+fn writeCode(fd: int32, data: Addr, length: int) -> int:
+  // A negative length is the caller's bug, never a write: refused as
+  // EINVAL and recorded, so a test sees it.
+  if length < 0:
+    writeFailed(fd, -22)
+    return -22
+  // pollOut fills all 8 bytes.
+  events = rt.scratch(int, 1)
+  pollOut(events, fd)
+  let offset = 0
+  while offset != length:
+    written = systemWrite(fd, data.offset(offset), length.sub(offset, wrap).to(uint64, wrap))
+    if written > 0:
+      now offset = offset.add(written, wrap)
+    else:
+      if written >= 0:
+        writeFailed(fd, 0)
+        return 1
+      if written != -4:
+        if written != 0.sub(again(), wrap):
+          writeFailed(fd, written)
+          return written
+        if not writable(events):
+          // The poll saw an error or a hang-up: one more write names it,
+          // or goes on if it writes; an EINTR writes it again.
+          let last = -4
+          while last == -4:
+            now last = systemWrite(
+              fd
+              data.offset(offset)
+              length.sub(offset, wrap).to(uint64, wrap)
+            )
+          if last > 0:
+            now offset = offset.add(last, wrap)
+          else:
+            code = if last < 0 and last != 0.sub(again(), wrap): last else: 0
+            writeFailed(fd, code)
+            return if code == 0: 1 else: code
+  0
+
+// Waits for room to write: poll with no limit, again on EINTR. False when
+// poll fails or reports POLLERR, POLLHUP or POLLNVAL.
+fn writable(events: Addr) -> bool:
+  while true:
+    events.offset(6).storeAligned(uint16, 0)
+    polled = systemPoll(events, 1, -1)
+    if polled > 0:
+      returned = events.offset(6).loadAligned(uint16)
+      return returned.bitAnd(56) == 0 and returned.bitAnd(4) != 0
+    if polled != -4: return false
+  false
+
+// The trace of main's error, under its M12 lines
+// (docs/m12-exit-status.md; docs/reference.md, "Error traces"): a line
+// `  at <location>` for each location the trace kept, and, when it dropped
+// some, `  ... <n> more` after the first 16. `trace` is the buffer
+// runtime/heap.lsc's lsc.trace_add makes, or null for none; `table` is the
+// program's location table, `@lsc.locations`: each id's text, its address
+// then its length. Control bytes in a location are escaped as
+// lsc_main_error escapes them, so each stays one line. Nothing here
+// allocates with the switch off. With the scrub on, stderr's first
+// scrubbed write allocates its buffers (runtime/scrub.lsc,
+// `ensureBuffers`), and each release's pattern and rendering passes
+// (`settleStreamRound`, `redactKept`) allocate and free temporary buffers
+// under its mutex, even with no match, and may take the allocator's lock;
+// a refused allocation refuses the release. stderr's mutex covers every
+// line, as lsc_main_error's does.
+@export("lsc.main_trace")
+fn mainTrace(trace: Addr, table: Addr):
+  if trace.isNull(): return
+  kept = data(trace)
+  count = kept.load(uint32).to(int, wrap)
+  dropped = kept.offset(4).load(uint32)
+  piece = rt.scratch(uint8, 32)
+  lockFor(2)
+  let index = 0
+  while index < count:
+    if index == 16 and dropped > 0: writeDropped(piece, dropped)
+    at = kept.offset(index.mul(4, wrap).add(8, wrap)).load(uint32).to(int, wrap)
+    entry = table.offset(at.mul(16, wrap))
+    piece.store(uint8, 32)
+    piece.offset(1).store(uint8, 32)
+    piece.offset(2).store(uint8, 97)
+    piece.offset(3).store(uint8, 116)
+    piece.offset(4).store(uint8, 32)
+    traceWrite(piece, 5)
+    writeEscaped(piece, entry.load(Addr), entry.offset(8).load(int))
+    piece.store(uint8, 10)
+    traceWrite(piece, 1)
+    now index = index.add(1, wrap)
+  unlockFor(2)
+
+// `  ... <n> more`, its own line, built from the end of `piece`.
+fn writeDropped(piece: Addr, dropped: uint32):
+  piece.offset(31).store(uint8, 10)
+  piece.offset(30).store(uint8, 101)
+  piece.offset(29).store(uint8, 114)
+  piece.offset(28).store(uint8, 111)
+  piece.offset(27).store(uint8, 109)
+  piece.offset(26).store(uint8, 32)
+  let value = dropped
+  let start = 26
+  while true:
+    now start = start.sub(1, wrap)
+    piece.offset(start).store(uint8, (value % 10).to(uint8, wrap).add(48, wrap))
+    now value = value / 10
+    if value == 0: break
+  piece.offset(start.sub(1, wrap)).store(uint8, 32)
+  piece.offset(start.sub(2, wrap)).store(uint8, 46)
+  piece.offset(start.sub(3, wrap)).store(uint8, 46)
+  piece.offset(start.sub(4, wrap)).store(uint8, 46)
+  piece.offset(start.sub(5, wrap)).store(uint8, 32)
+  piece.offset(start.sub(6, wrap)).store(uint8, 32)
+  now start = start.sub(6, wrap)
+  traceWrite(piece.offset(start), 32.sub(start, wrap))
+
+// `length` bytes at `text` to standard error, each control byte as `\n`,
+// `\t` or `\xHH`, and the runs of other bytes unchanged.
+fn writeEscaped(piece: Addr, text: Addr, length: int):
+  let start = 0
+  let at = 0
+  while at < length:
+    c = text.offset(at).load(uint8)
+    if c < 32 or c == 127:
+      traceWrite(text.offset(start), at.sub(start, wrap))
+      piece.store(uint8, 92)
+      if c == 10:
+        piece.offset(1).store(uint8, 110)
+        traceWrite(piece, 2)
+      elif c == 9:
+        piece.offset(1).store(uint8, 116)
+        traceWrite(piece, 2)
+      else:
+        piece.offset(1).store(uint8, 120)
+        piece.offset(2).store(uint8, hexDigit(c.shiftRight(4)))
+        piece.offset(3).store(uint8, hexDigit(c.bitAnd(15)))
+        traceWrite(piece, 4)
+      now start = at.add(1, wrap)
+    now at = at.add(1, wrap)
+  traceWrite(text.offset(start), length.sub(start, wrap))
+
+fn hexDigit(value: uint8) -> uint8:
+  if value < 10: value.add(48, wrap) else: value.add(87, wrap)

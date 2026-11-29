@@ -1,0 +1,372 @@
+// deps.lock: the registry rows of a deps.lsc, locked beside it.
+//
+// A deps.lsc lists folders, `Dep(name: "x", path: "../x")`, and registry
+// packages, `Dep(name: "x", pkg: "owner/name", version: "0.1")`, from
+// the registry its `Registry(at: "...")` names, else the one lsc pins
+// (`depsDefaultRegistry`). `lsc pkg lock <dir>` resolves the registry
+// rows by Minimal Version Selection, as for a package.lsc, fetches each
+// selected release into the cache and writes `<dir>/deps.lock` in
+// package.lock's format under its own first line (`depsLockHeader`).
+// `lsc pkg fetch <dir>` fills the cache from the lock, from the by-hash
+// mirror instead of the registry where LSC_PKG_MIRRORS names one. Each selected
+// release's entry carries a `tar` line, the sha256 of its deterministic
+// tar (pkg_tar.lsc), for a build that downloads it
+// from the by-hash mirror. `lsc pkg lock --bzl <dir>` also writes
+// `deps.lock.bzl` beside deps.lock, and every later lock rewrites it
+// while it is there: for each registry row, its release's tree hash and
+// its tar's sha256, for a Bazel repository rule to load; the rule holds
+// the mirror's URL (`depsBazelText`). The update gates
+// are package.lock's (pkg_locking.lsc, `pkgGateChanges`), with the
+// acceptances in an `Accept(accept: [...])` entry of deps.lsc's list
+// beside the rows, whose items are package.lsc's `accept:` items (`NewKey`,
+// `NewPackage`, `MoreCaps`, `Unsigned`) with their meaning. A build reads no
+// registry and no vendor/: it re-runs the selection over the lock's
+// snapshots in the cache, which must give the lock's versions exactly,
+// reads each selected release whole into memory, checks its tree hash
+// against the lock, and adds it to the program as a package of its
+// own, under the name its row gives (`depsReleasesAt`). A cache miss
+// names `lsc pkg fetch <dir>`.
+//
+// A registry package in a deps.lsc program sees what the program's folder
+// dependencies see: every row's name, and the packages lsc carries as
+// `lsc/...` unless its own package.lsc names a dependency named `lsc`
+// (pkg_sources.lsc, `pkgSeesCarried`); an `lsc/<x>` row of its own takes
+// the place of the carried `lsc/<x>`, at the version the lock pins
+// (`pkgLscAlias`). Its own registry dependencies are its own, by the
+// names its package.lsc gives them.
+
+// The registry a deps.lsc's rows come from where it names none: the one
+// whose log key lsc pins (pkg_trust_root.lsc).
+fn depsDefaultRegistry() -> str:
+  "https://pkg.lightscript.org"
+
+// The first line of every deps.lock.
+fn depsLockHeader() -> str:
+  "# deps.lock: written by lsc pkg; do not edit"
+
+// The text of a deps.lock: package.lock's (pkg_lockfile.lsc,
+// `pkgLockWrite`), under deps.lock's own first line.
+fn depsLockWrite(lock: PkgLock) -> str:
+  text = pkgLockWrite(lock)
+  depsLockHeader() + (text.stripPrefix(pkgLockHeader()) ?: text)
+
+// A deps.lock's packages, or its first error at its line, as
+// package.lock's parser reads them.
+fn depsLockParse(text: str) -> PkgLock | CompileError:
+  rest = (
+    text.stripPrefix(depsLockHeader())
+    ?: return CompileError(message: f'deps.lock:1: the first line must be `${depsLockHeader()}`')
+  )
+  parsed = pkgLockParse(pkgLockHeader() + rest)
+  if parsed is CompileError:
+    return CompileError(message: parsed.message.replace("package.lock:", "deps.lock:"))
+  parsed
+
+// The registry rows of the deps.lsc in a folder and their registry: as
+// `Registry(at: ...)` writes it, which the lock records, and as a
+// location, relative to the folder; and its acceptances.
+struct DepsRows:
+  rows: List<ManifestDep>
+  registry: PkgLocation
+  registry_text: str
+  accept: List<PkgAccept> = []
+
+// The registry rows of `dir`'s deps.lsc, or null where it has none or
+// there is no deps.lsc.
+fn depsRowsAt[fs.read](dir: str) -> DepsRows | null | CompileError:
+  file = under(dir, "deps.lsc")
+  shown = shownPath(file)
+  text <= readManifestText(file)
+  if text is null: return null
+  listed = parseFolderList(text)
+  if listed is Diagnostic:
+    return CompileError(message: f'${shown}:${listed.line}:${listed.col}: error: ${listed.message}')
+  if listed.rows.length() == 0: return null
+  registry_text = listed.registry ?: depsDefaultRegistry()
+  location = pkgLocationParse(registry_text, dir)
+  if location is CompileError: return CompileError(message: f'${shown}: ${location.message}')
+  let at: PkgLocation = location
+  if location is PkgDir: now at = PkgDir(path: normalizePath(location.path))
+  DepsRows(rows: listed.rows, registry: at, registry_text: registry_text, accept: listed.accept)
+
+// The roots of the selection: each registry row's requirement.
+fn depsRoots(rows: DepsRows) -> List<PkgDep>:
+  mut out: List<PkgDep> = []
+  for row in rows.rows:
+    if found := pkgRegistryRequirement(row): now out.push(found)
+  out
+
+// `lsc pkg lock <root>` for a deps.lsc, as messages say it.
+fn depsLockFix(root: str) -> str:
+  f'run `lsc pkg lock ${root}` and review the diff'
+
+// An error of the selection, which pkg_sources.lsc words for a
+// package.lsc, worded for a deps.lsc in `root`.
+fn depsSelectionError(failure: CompileError, root: str) -> CompileError:
+  named = failure.message.replace(f'${root}/package.lock', f'${root}/deps.lock')
+  CompileError(
+    message: named.replace("which the manifests do not select", "which deps.lsc does not select")
+  )
+
+// `lsc pkg lock [--check] [--bzl] <dir>` where `dir` has a deps.lsc and no
+// package.lsc: each registry row resolved from its registry by Minimal
+// Version Selection and fetched into the cache, then deps.lock written
+// through a rename, or, with `check`, an error where it differs. A lock
+// that takes a package out of its registry's log is refused, as for
+// package.lock (`pkgRefuseDowngrade`), and so are a yanked release it
+// would newly select (`pkgJudgeMark`) and a change the update gates name
+// (`pkgGateChanges`) until deps.lsc accepts it.
+//
+// deps.lock.bzl is written where `bzl` is given or the file is there
+// already, and `check` then fails where it differs from what deps.lock
+// gives (`depsBazelText`).
+fn depsLock[clock, env, fs.read, fs.write, log, proc, random](
+  dir: str
+  check: bool
+  bzl_flag: bool = false
+) -> null | CompileError | Diagnostic:
+  root = shownPath(dir)
+  found <= depsRowsAt(dir)
+  rows = (
+    found!
+    ?: return CompileError(
+      message: f'${shownPath(under(dir, "deps.lsc"))} lists no registry dependency, `Dep(name: "...", pkg: "owner/name", version: "...")`, for deps.lock to lock'
+    )
+  )
+  cache = pkgCacheDir()!
+  mut src = PkgReleases(
+    root_dir: dir
+    registry: rows.registry
+    cache: cache
+    lock: null
+    resolve: "registry"
+    read: Map<str, PkgReadRelease>()
+    failed: Map<str, str>()
+    order: []
+  )
+  selected <= pkgResolveLocking(mut src, depsRoots(rows))
+  if selected is Diagnostic or selected is CompileError: return selected
+  mut packages: List<PkgLocked> = []
+  mut chosen: List<str> = []
+  // Each selected release's log entry, for the yank check below.
+  mut marked: List<(str, PkgVersion, PkgRelease)> = []
+  for s in selected:
+    known = pkgReleaseKnown(src, s.name, s.version)
+    if known is CompileError: return known
+    release = (
+      known
+      ?: return CompileError(message: f'`${s.name}` ${pkgVersionText(s.version)} was not read')
+    )
+    if logged := release.logged: now marked.push((s.name, s.version, logged))
+    now packages.push(
+      PkgLocked(
+        name: s.name
+        tree: release.snapshot.hash
+        caps: release.manifest.capabilities.sorted()
+        origin: pkgReleaseOriginAt(rows.registry_text, s.version, release.logged)
+        only_requirements: false
+        tar: pkgTarSha(release.snapshot)!
+      )
+    )
+    now chosen.push(pkgSourcesKey(s.name, s.version))
+  // The versions resolution read but did not select, so a build can run
+  // the selection again offline.
+  for pair in src.order:
+    (name, version) = pair
+    key = pkgSourcesKey(name, version)
+    if chosen.contains(key): continue
+    release = src.read.get(key) ?: continue
+    now chosen.push(key)
+    now packages.push(
+      PkgLocked(
+        name: name
+        tree: release.snapshot.hash
+        caps: []
+        origin: pkgReleaseOriginAt(rows.registry_text, version, release.logged)
+        only_requirements: true
+      )
+    )
+  new = PkgLock(packages: packages)
+  file = under(dir, "deps.lock")
+  path = shownPath(file)
+  read <= fs.readTextStrict(file)
+  let found_text = ""
+  let old_lock = PkgLock(packages: [])
+  let old_found: PkgLock | null = null
+  if read is IoError:
+    // Only a missing file is no lock; one that cannot be read fails, so
+    // an unreadable deps.lock never turns the gates off.
+    missing <= missingFile(file, read)
+    if not missing:
+      reason <= osReason(file, read)
+      return CompileError(message: f'cannot read ${path}: ${reason}')
+  else:
+    old = depsLockParse(read)
+    if old is CompileError:
+      return CompileError(
+        message: f'${path}: ${old.message}: fix it, or restore it from version control'
+      )
+    pkgRefuseDowngrade(old, new)!
+    now old_lock = old
+    now old_found = old
+    now found_text = read
+  // A yanked release is never a new selection; one the old lock holds
+  // stays, with a warning (as for package.lock, `pkgJudgeMarks`).
+  for m in marked:
+    (name, version, logged) = m
+    judged <= pkgJudgeMark(name, version, logged, old_lock, PkgImplied())
+    judged!
+  // The update gates, as for package.lock: a key, a package or a
+  // capability new against the old lock needs an acceptance in deps.lsc.
+  shown = shownPath(under(dir, "deps.lsc"))
+  gated <= pkgGateChanges(
+    dir
+    PkgGateFile(
+      lock: "deps.lock"
+      manifest: shown
+      where: f'`Accept(accept: [...])` in ${shown}'
+      drop: "`Accept`"
+      add_pre: "Accept(accept: ["
+      add_post: f']) to ${shown}, or the item alone to its `Accept` entry'
+    )
+    Manifest(
+      name: ""
+      version: ""
+      capabilities: []
+      deps: rows.rows
+      targets: null
+      accept: rows.accept
+    )
+    old_found
+    new
+    PkgImplied()
+  )
+  gated!
+  text = depsLockWrite(new)
+  bzl_file = under(dir, "deps.lock.bzl")
+  bzl_path = shownPath(bzl_file)
+  bzl_read <= fs.readTextStrict(bzl_file)
+  if bzl_read is IoError:
+    missing_bzl <= missingFile(bzl_file, bzl_read)
+    if not missing_bzl:
+      reason <= osReason(bzl_file, bzl_read)
+      return CompileError(message: f'cannot read ${bzl_path}: ${reason}')
+  let bzl: str | null = null
+  if bzl_flag or bzl_read is str: now bzl = depsBazelText(rows, new)!
+  if check:
+    if found_text != text:
+      return CompileError(message: f'${path} is not current: ${depsLockFix(root)}')
+    if want := bzl:
+      if bzl_read is IoError or bzl_read != want:
+        return CompileError(message: f'${bzl_path} is not current: ${depsLockFix(root)}')
+    return null
+  written <= pkgWriteAtomic(file, text.bytes())
+  if written is CompileError:
+    return CompileError(message: f'cannot write ${path}: ${written.message}')
+  if want := bzl:
+    wrote <= pkgWriteAtomic(bzl_file, want.bytes())
+    if wrote is CompileError:
+      return CompileError(message: f'cannot write ${bzl_path}: ${wrote.message}')
+  null
+
+// `lsc pkg fetch <dir>` where `dir` has a deps.lsc and no package.lsc:
+// each package deps.lock lists, from its registry into the cache,
+// checked against the lock as for package.lock (pkg_locking.lsc,
+// `pkgFetchEntries`); then the registry rows read as a build reads them,
+// so a stale lock fails here too. With LSC_PKG_MIRRORS set, each release
+// the cache lacks comes from the by-hash mirror instead, checked against
+// the lock's `tar` and `tree` lines, and no registry is read
+// (pkg_tar.lsc, `depsFetchMirrored`).
+fn depsFetch[clock, env, fs.read, fs.write, log, proc, random](
+  dir: str
+) -> null | CompileError | Diagnostic:
+  root = shownPath(dir)
+  lock_file = under(dir, "deps.lock")
+  read <= fs.readTextStrict(lock_file)
+  if read is IoError:
+    return CompileError(message: f'${shownPath(lock_file)} does not exist: ${depsLockFix(root)}')
+  parsed = depsLockParse(read)
+  if parsed is CompileError: return CompileError(message: f'${root}: ${parsed.message}')
+  cache = pkgCacheDir()!
+  bases = pkgMirrorBases()!
+  if found := bases:
+    mirrored <= depsFetchMirrored(dir, parsed, cache, found)
+    if mirrored is CompileError: return mirrored
+  else:
+    fetched <= pkgFetchEntries(dir, parsed, cache)
+    if fetched is Diagnostic or fetched is CompileError: return fetched
+  again <= depsReleasesAt(dir, [])
+  if again is Diagnostic or again is CompileError: return again
+  null
+
+// What a deps.lsc's registry rows add to its program: each row's name and
+// the key of the package it names (`visible`), and each selected
+// release, its files read whole from the cache and checked against the
+// lock's tree hash (`packages`). `taken` are the `--dep` flags, which may
+// not name a registry row. No registry and no vendor/ is read. A
+// command not given the environment cannot find the cache, so a program
+// with registry rows fails there with a message that says so.
+struct DepsReleases:
+  visible: List<(str, str)>
+  packages: List<PackageAt>
+  // Each release's key and its own name (pkg_sources.lsc, `pkgOwnName`),
+  // which it takes only where neither its own dependencies nor the
+  // program's take that name (modules.lsc, `commandPackagesFor`).
+  own_names: List<(str, str)> = []
+
+fn depsReleasesAt[env?, fs.read, log?](
+  dir: str
+  taken: List<(str, str)>
+) -> DepsReleases | CompileError | Diagnostic:
+  found <= depsRowsAt(dir)
+  rows = found! ?: return DepsReleases(visible: [], packages: [])
+  root = shownPath(dir)
+  fix = depsLockFix(root)
+  for row in rows.rows:
+    for flag in taken:
+      (name, _) = flag
+      if name == row.name:
+        return CompileError(
+          message: f'`--dep ${name}=...` names a folder, and ${root}/deps.lsc names `${name}` a registry package: give it once'
+        )
+  lock_file = under(dir, "deps.lock")
+  read <= fs.readTextStrict(lock_file)
+  if read is IoError:
+    return CompileError(message: f'${shownPath(lock_file)} does not exist: ${fix}, then commit it')
+  parsed = depsLockParse(read)
+  if parsed is CompileError: return CompileError(message: f'${root}: ${parsed.message}')
+  if env is null:
+    return CompileError(
+      message: f'${root}/deps.lsc names registry packages, and this command cannot find the package cache, which `LSC_CACHE` or `HOME` names: run it as `lsc check`, `lsc run`, `lsc build` or `lsc test`'
+    )
+  cache = pkgCacheDir()!
+  mut src = PkgReleases(
+    root_dir: dir
+    registry: rows.registry
+    cache: cache
+    lock: parsed
+    resolve: "cache"
+    read: Map<str, PkgReadRelease>()
+    failed: Map<str, str>()
+    order: []
+    quiet: true
+  )
+  selected <= pkgOfflineSelection(mut src, depsRoots(rows))
+  if selected is Diagnostic: return selected
+  if selected is CompileError: return depsSelectionError(selected, root)
+  mut packages: List<PackageAt> = []
+  mut own_names: List<(str, str)> = []
+  for s in selected:
+    known = pkgReleaseKnown(src, s.name, s.version)
+    if known is CompileError: return depsSelectionError(known, root)
+    release = (
+      known
+      ?: return CompileError(message: f'`${s.name}` ${pkgVersionText(s.version)} was not read')
+    )
+    package = (pkgReleasePackage(s.name, s.version, release))!
+    now packages.push(package)
+    now own_names.push((package.key, pkgOwnName(release.manifest)))
+  mut visible: List<(str, str)> = []
+  for row in rows.rows:
+    if alias := pkgDepAlias(row): now visible.push(alias)
+  DepsReleases(visible: visible, packages: packages, own_names: own_names)

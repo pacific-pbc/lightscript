@@ -1,0 +1,163 @@
+import json
+import time
+
+// lsc/store's lock: one holder at a time for a file path, which says who
+// holds it (stdlib piece 2, the durable record store; the survey's "locks
+// that name their holder").
+//
+// The lock is flock(2) on the file at `path` (fs.lock), so the kernel lets
+// it go when its holder ends, however it ends: SIGKILL, a unit's timeout,
+// a crash, a reboot. No holder can leave it held, so there is no stale
+// time, no takeover and no check of a holder's pid: the code that 18
+// LightScript tools wrote for those (and the faults in it, such as two
+// runs both taking over one stale lock) has nothing to do. The file is
+// made at the first take, mode 0600, and never removed: a flock belongs
+// to its file, so a removed and remade file would let two holders in.
+//
+// Beside it, `<path>.holder` names the holder: one JSON line, a Holder,
+// written (fs.writeAtomic) once the lock is taken and removed when it is
+// released. It is for people and for the busy line, never for deciding
+// who holds the lock. A take that finds a record already there is
+// reported (Held.left_by): its holder ended without releasing, the
+// trace a killed run leaves. A take reads the record only while it holds
+// the lock, so the record it reports is always its predecessor's.
+//
+// Another program, such as a Python script, takes the same lock with
+// flock(fd, LOCK_EX) on the same file, and may write the record too.
+//
+// Native only, as fs.lock is (docs/file-lock.md); flock is advisory and
+// host-local, so every writer must take it, and a folder on NFS is out.
+
+// Who holds a lock: the name the taker gave (a command, a lane), its pid
+// where it gave one (0 for none), and when it took the lock, unix ms.
+@wire(unknown: ignore)
+pub struct Holder:
+  name: str
+  pid: int = 0
+  since_ms: int
+
+// A lock this process holds. `left_by`: the record of a holder that ended
+// without removing it (killed, crashed, or one whose release could not
+// remove its record), found when this one took it; null when the last
+// holder released it, or there was none.
+pub struct Held:
+  path: str
+  holder: Holder
+  left_by: Holder | null = null
+  file: FileLock
+
+// Another holder has the lock. `holder` is the record beside it as last
+// written: the holder's own once it has written it; a killed earlier
+// holder's, if one is left, while the new holder is between its take and
+// its write; null when there is no record (a released lock, or a program
+// that writes none).
+pub struct Busy:
+  path: str
+  holder: Holder | null = null
+
+// No one holds the lock (peekLock). `left_by` as in Held.
+pub struct Free:
+  path: str
+  left_by: Holder | null = null
+
+// The file that names the holder of the lock at `path`.
+pub fn holderPath(path: str) -> str:
+  path + ".holder"
+
+// Takes the lock at `path` as `name` (and `pid`, 0 for none), waiting at
+// most `timeout_ms` for another holder to let it go; 0, the default,
+// tries once. The caller picks the wait: a run that should skip when
+// another is going passes 0 and is Busy at once; one that should queue
+// passes how long it may wait. An IoError is a fault: the folder is
+// missing, the file is not a regular file, or the record could not be
+// written (the lock is then let go, so a fault never leaves it held).
+pub fn takeLock[fs, clock](
+  path: str
+  name: str
+  pid: int = 0
+  timeout_ms: int in 0..86_400_000 = 0
+) -> Held | Busy | IoError:
+  got <= fs.lock(path, timeout_ms: timeout_ms)
+  if got is TimedOutError:
+    seen <= lockHolder(path)
+    return Busy(path: path, holder: if seen is Holder: seen else: null)
+  if got is IoError: return got
+  let f = got
+  before <= lockHolder(path)
+  holder = Holder(name: name, pid: pid, since_ms: clock.nowMs())
+  wrote <= writeHolder(path, holder)
+  if wrote is IoError:
+    now f.close()
+    return wrote
+  Held(path: path, holder: holder, left_by: if before is Holder: before else: null, file: f)
+
+// Lets the lock go: removes the holder record, then the flock. The lock is
+// let go even when the record's removal fails; the error is returned so the
+// caller can say so, and the next taker reports that record as left_by. The
+// record is removed only while it is this holder's (the same name, pid and
+// start): a second release of the same Held, after another holder took the
+// lock, leaves that holder's record alone. A record that can't be read is
+// returned as the error, the flock let go all the same.
+pub fn releaseLock[fs](held: Held) -> null | IoError:
+  seen <= lockHolder(held.path)
+  if seen is IoError:
+    let g = held.file
+    now g.close()
+    return seen
+  mine = (
+    seen is Holder
+    and seen.name == held.holder.name
+    and seen.pid == held.holder.pid
+    and seen.since_ms == held.holder.since_ms
+  )
+  let removed: null | IoError = null
+  if mine:
+    r <= fs.remove(holderPath(held.path))
+    now removed = r
+  let f = held.file
+  now f.close()
+  if removed is NotFoundError: return null
+  if removed is IoError: return removed
+  null
+
+// The holder record beside the lock at `path`, as last written: null when
+// there is none. It says who holds the lock only while the lock is held;
+// peekLock says whether it is. A record that is not one (damaged, or a
+// different program's) is an IoError.
+pub fn lockHolder[fs.read](path: str) -> Holder | null | IoError:
+  text <= fs.readTextStrict(holderPath(path))
+  if text is NotFoundError: return null
+  if text is IoError: return text
+  h = json.decode<Holder>(text.trim())
+  if h is json.DecodeError:
+    return OtherIoError(message: f'${holderPath(path)} is not a holder record: ${h.message}')
+  h
+
+// Whether the lock at `path` is held now, without waiting: Busy with its
+// holder (its record as last written), or Free. It asks the kernel
+// (fs.lockHeld) without taking the lock, so it needs only `fs.read`, and a
+// take by another program in the same instant never finds it in the way
+// (before fs.lockHeld it took the lock for an instant). fs.lockHeld's limit
+// holds here: on Linux a lock taken from outside the reader's pid namespace
+// reads Free (docs/file-lock.md). A missing lock file is Free, and is not
+// made.
+pub fn peekLock[fs.read](path: str) -> Busy | Free | IoError:
+  held <= fs.lockHeld(path)
+  if held is IoError: return held
+  seen <= lockHolder(path)
+  rec = if seen is Holder: seen else: null
+  if held: return Busy(path: path, holder: rec)
+  Free(path: path, left_by: rec)
+
+// The words for a holder in a busy or status line: `pull (pid 123) since
+// 2026-11-24T03:40:00Z`, or `a holder that has not named itself`.
+pub fn holderWords(h: Holder | null) -> str:
+  if h is Holder:
+    pid = if h.pid > 0: f' (pid ${h.pid})' else: ""
+    return f'${h.name}${pid} since ${time.fromMs(h.since_ms).format(0)}'
+  "a holder that has not named itself"
+
+fn writeHolder[fs](path: str, h: Holder) -> null | IoError:
+  text = json.encode<Holder>(h)
+  w <= fs.writeAtomic(holderPath(path), text + "\n", mode: 0o600)
+  w

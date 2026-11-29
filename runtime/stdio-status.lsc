@@ -1,0 +1,1400 @@
+// stdio-status: a failed write of standard output or standard error makes
+// the exit status nonzero when `main` gives none (docs/reference.md,
+// "Program shape", item 6). The runtime records the first failed write of
+// descriptor 1 or 2, by any route, and the program's root makes it the
+// exit status when `main` gave none:
+// 1. `print`, `log.out`, `log.err` and `log.debug` write through
+//    runtime/print.lsc's `lsc.write_line` and `lsc.write_fd` (and lsc2's
+//    own unit's, compiler/lsc2/lower_io.lsc), which call `lsc.stdio_failed`
+//    with the error number of a write that lost bytes.
+// 2. A Stream's `write`, and so a Writer's calls and its write at exit
+//    (compiler/lsc2/carried/stream_writer.lsc, `writeSome`), call `lsc_stream_write`; the
+//    generated code then hands its result and the Stream to
+//    `lsc.stdio_write_result` (compiler/lsc2/lower_io.lsc),
+//    which records a failure when the Stream's
+//    descriptor, at the write, is 1 or 2. So a socket's broken pipe, or a
+//    child's `p.stdin`'s, is never taken for standard output's, and a
+//    Stream the program closed (its descriptor is -1 then) records nothing:
+//    the call alone has its error.
+// 3. After `main`, its error and the Writers' writes at exit, the root
+//    calls `lsc.stdio_exit_status` with the status so far (src/codegen/
+//    entry.rs; compiler/lsc2/lower.lsc). An incoming nonzero status is
+//    preserved. Otherwise, an exit-release refusal or an earlier recorded
+//    refusal (a release's during the run, `refusedRelease`, or one in
+//    `lsc.scrub_unreported`: a write's own, a held sequence end's, or a
+//    registered value in bytes dropped behind a failure) gives 1. Without
+//    a refusal, a recorded broken pipe gives 141;
+//    another recorded write failure gives 1. 141 (EPIPE) is the status a
+//    shell shows for a program that SIGPIPE ended, with nothing written.
+//    A recorded refusal makes an otherwise-zero exit status 1. Its note is
+//    attempted only when no stderr write failure has been recorded;
+//    successful delivery is not guaranteed. The notes on standard error
+//    are a refusal's, naming the stream and its cause, and a recorded
+//    write failure's, naming the stream and its error, attempted under
+//    the same condition, except for a broken pipe, which gets none. Each
+//    note goes through the
+//    scrub's choke point (`noteWrite`,
+//    `lsc.scrub_write`) with a quiet writer that records nothing, so
+//    nothing recurses.
+//
+// Write errors are returned and recorded without stopping the program.
+// With scrubbing enabled, exit handling may start an I/O thread and stops
+// if that thread cannot start. Each call still gets its `IoError`, and a
+// lost line stays lost (design goal 7). The record is first come, first
+// kept: a compare and swap claims it, so two threads that fail at once
+// record one failure whole.
+//
+// node does the same in compiler/lsc2/carried/jsgen-runtime-caps.js (`$stdioFailed`) and
+// compiler/lsc2/carried/jsgen-runtime-host.js (`$stdioStatus`).
+
+@extern("lsc_sys_write")
+fn systemWrite(fd: int32, data: Addr, length: uint64) -> int
+
+@extern("lsc_sys_poll")
+fn systemPoll(fds: Addr, count: uint64, timeout: int32) -> int
+
+@extern("lsc.retain")
+fn retain(buffer: Addr)
+
+@extern("lsc.print_lock")
+fn printLock(fd: int32)
+
+@extern("lsc.print_unlock")
+fn printUnlock(fd: int32)
+
+@extern("lsc.print_unlock_attempt")
+fn printUnlockPlain(fd: int32)
+
+@extern("lsc_system_call")
+fn systemCall(callback: Addr, packet: Addr)
+
+// Every try of a descriptor's print mutex here calls it: `releaseBefore`'s
+// polling, `releaseStartOf`'s one try, `dropHeldNow` and `quietSlot`.
+@extern("lsc.print_trylock")
+fn printTrylock(fd: int32) -> int32
+
+@extern("lsc.scrub_holds")
+fn scrubHolds(fd: int32) -> int32
+
+// The first failed write: 0 for none, else its descriptor (1 or 2), plus 4
+// for a broken pipe.
+fn first() -> Addr:
+  rt.global(uint64, 1, "lsc.stdio.first")
+
+// The first failure's error text, a buffer as `lsc.io.texts` holds them,
+// or `namedText`'s own, with one more reference that the record keeps; null until the thread
+// that claimed `first` stores it.
+fn firstText() -> Addr:
+  rt.global(Addr, 1, "lsc.stdio.first_text")
+
+// 1 once a write of standard error has failed, first or not.
+fn errorFailed() -> Addr:
+  rt.global(int32, 1, "lsc.stdio.error_failed")
+
+// A registered-value refusal returned by a print/log write. Exec must not
+// erase it, but the ordinary failed-write record still owns its exit note.
+fn returnedRefusal() -> Addr:
+  rt.global(int32, 1, "lsc.stdio.returned_refusal")
+
+// The shared error texts, compiler/lsc2/lower_io.lsc's `ioTexts` in order,
+// as runtime/streams.lsc reads them.
+fn text(index: int) -> Addr:
+  rt.external(uint64, 1014, "lsc.io.texts").offset(index.mul(104, wrap))
+
+// "I/O failed": a failure with no error number, or one that no text names.
+fn failedText() -> Addr:
+  text(1)
+
+// "I/O failed: broken pipe (EPIPE)".
+fn brokenPipeText() -> Addr:
+  text(39)
+
+// EPIPE, negated: 32 on Linux and on macOS.
+fn brokenPipeCode() -> int:
+  -32
+
+// EAGAIN, negated: 11 on Linux, 35 on Darwin.
+fn again() -> int:
+  0.sub(rt.setting(int, "lsc.errno_again"), wrap)
+
+// The `ioTexts` index (compiler/lsc2/lower_io.lsc) of each error that a
+// socket or stream call can give, by its negated number: Linux's, the same on
+// x86_64 and arm64; or -1. runtime/streams.lsc's `osFailure` reads it too
+// (`lsc.os_text_index`), and runtime/file-locks.lsc's `failCall`, which names
+// an errno by its text's words after "I/O failed: " and by number when a text
+// lacks that start.
+@export("lsc.os_text_index")
+@target("linux-x86_64", "linux-arm64")
+fn osTextIndex(code: int) -> int:
+  if code == -1: return 29
+  if code == -2: return 30
+  if code == -5: return 31
+  if code == -12: return 32
+  if code == -13: return 33
+  if code == -20: return 34
+  if code == -22: return 35
+  if code == -23: return 36
+  if code == -24: return 37
+  if code == -30: return 38
+  if code == -32: return 39
+  if code == -40: return 40
+  if code == -93: return 41
+  if code == -97: return 42
+  if code == -98: return 43
+  if code == -99: return 44
+  if code == -100: return 45
+  if code == -101: return 46
+  if code == -103: return 47
+  if code == -104: return 48
+  if code == -105: return 49
+  if code == -107: return 50
+  if code == -110: return 51
+  if code == -111: return 52
+  if code == -113: return 53
+  refusalIndex(code)
+
+// The text "I/O failed: <words> (<NAME>)" or "I/O failed: errno <n>" of
+// error number `number`, a new buffer the caller's error owns; null
+// where `number` is past every errno (4096 and up: the runtime's own
+// stand-ins, as runtime/io.lsc's `noErrno` and runtime/scrub.lsc's
+// codes), is one that runtime/io.lsc's `kindOfError` gives a kind
+// (EPERM, ENOENT, EEXIST, ENOTDIR, EISDIR, EACCES), or no buffer can be
+// had. Here, beside `osTextIndex`, since every unit that fails with an
+// error number links this one: runtime/io.lsc's `failNumbered`,
+// runtime/files.lsc's handles and runtime/streams.lsc's `osFailure` call
+// it (`lsc.io.named_text`).
+@export("lsc.io.named_text")
+fn namedText(number: int) -> Addr:
+  if number < 1 or number > 4095: return rt.null()
+  if number == 1 or number == 2 or number == 13 or number == 17: return rt.null()
+  if number == 20 or number == 21: return rt.null()
+  size = rt.frame(int, 1)
+  row = errnoRow(number, size)
+  let length = 12.add(size.load(int), wrap)
+  if row.isNull(): now length = 12.add(6, wrap).add(20, wrap)
+  buffer = rt.tryAlloc(length.to(uint64, wrap), rt.null())
+  if buffer.isNull(): return rt.null()
+  data = rt.data(buffer)
+  rt.copy(data, rt.external(uint8, 12, "lsc.io.errno_failed"), 12)
+  let at = 12
+  if not row.isNull():
+    rt.copy(data.offset(12), row, size.load(int).to(uint64, wrap))
+    now at = length
+  else:
+    rt.copy(data.offset(12), rt.external(uint8, 6, "lsc.io.errno_number"), 6)
+    now at = 18
+    let digits = 1
+    let rest = number
+    while rest >= 10:
+      now rest = rest / 10
+      now digits = digits.add(1, wrap)
+    let i = digits
+    now rest = number
+    while i > 0:
+      now i = i.sub(1, wrap)
+      data.offset(at.add(i, wrap)).store(uint8, (rest % 10).to(uint8, wrap).add(48, wrap))
+      now rest = rest / 10
+    now at = at.add(digits, wrap)
+  rt.setLength(buffer, at.to(uint64, wrap))
+  buffer
+
+fn rowOut(row: Addr, length: int, size: Addr) -> Addr:
+  size.store(int, length)
+  row
+
+// The "words (NAME)" row of error number `number` on Linux, its length at
+// `size`; null where there is none.
+@target("linux-x86_64", "linux-arm64")
+fn errnoRow(number: int, size: Addr) -> Addr:
+  if number == 3: return rowOut(rt.external(uint8, 23, "lsc.io.errno_esrch"), 23, size)
+  if number == 4: return rowOut(rt.external(uint8, 31, "lsc.io.errno_eintr"), 31, size)
+  if number == 5: return rowOut(rt.external(uint8, 24, "lsc.io.errno_eio"), 24, size)
+  if number == 6: return rowOut(rt.external(uint8, 33, "lsc.io.errno_enxio"), 33, size)
+  if number == 7: return rowOut(rt.external(uint8, 30, "lsc.io.errno_e2big"), 30, size)
+  if number == 8: return rowOut(rt.external(uint8, 27, "lsc.io.errno_enoexec"), 27, size)
+  if number == 9: return rowOut(rt.external(uint8, 27, "lsc.io.errno_ebadf"), 27, size)
+  if number == 10: return rowOut(rt.external(uint8, 27, "lsc.io.errno_echild"), 27, size)
+  if number == 11: return rowOut(rt.external(uint8, 41, "lsc.io.errno_eagain"), 41, size)
+  if number == 35: return rowOut(rt.external(uint8, 35, "lsc.io.errno_edeadlk"), 35, size)
+  if number == 12: return rowOut(rt.external(uint8, 31, "lsc.io.errno_enomem"), 31, size)
+  if number == 14: return rowOut(rt.external(uint8, 20, "lsc.io.errno_efault"), 20, size)
+  if number == 15: return rowOut(rt.external(uint8, 31, "lsc.io.errno_enotblk"), 31, size)
+  if number == 16: return rowOut(rt.external(uint8, 31, "lsc.io.errno_ebusy"), 31, size)
+  if number == 18: return rowOut(rt.external(uint8, 33, "lsc.io.errno_exdev"), 33, size)
+  if number == 19: return rowOut(rt.external(uint8, 23, "lsc.io.errno_enodev"), 23, size)
+  if number == 22: return rowOut(rt.external(uint8, 25, "lsc.io.errno_einval"), 25, size)
+  if number == 23: return rowOut(rt.external(uint8, 38, "lsc.io.errno_enfile"), 38, size)
+  if number == 24: return rowOut(rt.external(uint8, 28, "lsc.io.errno_emfile"), 28, size)
+  if number == 25: return rowOut(rt.external(uint8, 39, "lsc.io.errno_enotty"), 39, size)
+  if number == 26: return rowOut(rt.external(uint8, 24, "lsc.io.errno_etxtbsy"), 24, size)
+  if number == 27: return rowOut(rt.external(uint8, 22, "lsc.io.errno_efbig"), 22, size)
+  if number == 28: return rowOut(rt.external(uint8, 32, "lsc.io.errno_enospc"), 32, size)
+  if number == 29: return rowOut(rt.external(uint8, 21, "lsc.io.errno_espipe"), 21, size)
+  if number == 30: return rowOut(rt.external(uint8, 29, "lsc.io.errno_erofs"), 29, size)
+  if number == 31: return rowOut(rt.external(uint8, 23, "lsc.io.errno_emlink"), 23, size)
+  if number == 32: return rowOut(rt.external(uint8, 19, "lsc.io.errno_epipe"), 19, size)
+  if number == 33: return rowOut(rt.external(uint8, 39, "lsc.io.errno_edom"), 39, size)
+  if number == 34: return rowOut(rt.external(uint8, 38, "lsc.io.errno_erange"), 38, size)
+  if number == 36: return rowOut(rt.external(uint8, 33, "lsc.io.errno_enametoolong"), 33, size)
+  if number == 37: return rowOut(rt.external(uint8, 27, "lsc.io.errno_enolck"), 27, size)
+  if number == 38: return rowOut(rt.external(uint8, 33, "lsc.io.errno_enosys"), 33, size)
+  if number == 39: return rowOut(rt.external(uint8, 31, "lsc.io.errno_enotempty"), 31, size)
+  if number == 40: return rowOut(rt.external(uint8, 41, "lsc.io.errno_eloop"), 41, size)
+  if number == 75: return rowOut(rt.external(uint8, 49, "lsc.io.errno_eoverflow"), 49, size)
+  if number == 95: return rowOut(rt.external(uint8, 33, "lsc.io.errno_enotsup"), 33, size)
+  if number == 116: return rowOut(rt.external(uint8, 26, "lsc.io.errno_estale"), 26, size)
+  if number == 122: return rowOut(rt.external(uint8, 28, "lsc.io.errno_edquot"), 28, size)
+  if number == 125: return rowOut(rt.external(uint8, 30, "lsc.io.errno_ecanceled"), 30, size)
+  if number == 110: return rowOut(rt.external(uint8, 32, "lsc.io.errno_etimedout"), 32, size)
+  if number == 104: return rowOut(rt.external(uint8, 37, "lsc.io.errno_econnreset"), 37, size)
+  if number == 111: return rowOut(rt.external(uint8, 33, "lsc.io.errno_econnrefused"), 33, size)
+  if number == 98: return rowOut(rt.external(uint8, 35, "lsc.io.errno_eaddrinuse"), 35, size)
+  rt.null()
+
+// The same on macOS, whose numbers past 34 differ from Linux's (and 11 is
+// EDEADLK there, EAGAIN 35).
+@target("macos-arm64")
+fn errnoRow(number: int, size: Addr) -> Addr:
+  if number == 3: return rowOut(rt.external(uint8, 23, "lsc.io.errno_esrch"), 23, size)
+  if number == 4: return rowOut(rt.external(uint8, 31, "lsc.io.errno_eintr"), 31, size)
+  if number == 5: return rowOut(rt.external(uint8, 24, "lsc.io.errno_eio"), 24, size)
+  if number == 6: return rowOut(rt.external(uint8, 33, "lsc.io.errno_enxio"), 33, size)
+  if number == 7: return rowOut(rt.external(uint8, 30, "lsc.io.errno_e2big"), 30, size)
+  if number == 8: return rowOut(rt.external(uint8, 27, "lsc.io.errno_enoexec"), 27, size)
+  if number == 9: return rowOut(rt.external(uint8, 27, "lsc.io.errno_ebadf"), 27, size)
+  if number == 10: return rowOut(rt.external(uint8, 27, "lsc.io.errno_echild"), 27, size)
+  if number == 35: return rowOut(rt.external(uint8, 41, "lsc.io.errno_eagain"), 41, size)
+  if number == 11: return rowOut(rt.external(uint8, 35, "lsc.io.errno_edeadlk"), 35, size)
+  if number == 12: return rowOut(rt.external(uint8, 31, "lsc.io.errno_enomem"), 31, size)
+  if number == 14: return rowOut(rt.external(uint8, 20, "lsc.io.errno_efault"), 20, size)
+  if number == 15: return rowOut(rt.external(uint8, 31, "lsc.io.errno_enotblk"), 31, size)
+  if number == 16: return rowOut(rt.external(uint8, 31, "lsc.io.errno_ebusy"), 31, size)
+  if number == 18: return rowOut(rt.external(uint8, 33, "lsc.io.errno_exdev"), 33, size)
+  if number == 19: return rowOut(rt.external(uint8, 23, "lsc.io.errno_enodev"), 23, size)
+  if number == 22: return rowOut(rt.external(uint8, 25, "lsc.io.errno_einval"), 25, size)
+  if number == 23: return rowOut(rt.external(uint8, 38, "lsc.io.errno_enfile"), 38, size)
+  if number == 24: return rowOut(rt.external(uint8, 28, "lsc.io.errno_emfile"), 28, size)
+  if number == 25: return rowOut(rt.external(uint8, 39, "lsc.io.errno_enotty"), 39, size)
+  if number == 26: return rowOut(rt.external(uint8, 24, "lsc.io.errno_etxtbsy"), 24, size)
+  if number == 27: return rowOut(rt.external(uint8, 22, "lsc.io.errno_efbig"), 22, size)
+  if number == 28: return rowOut(rt.external(uint8, 32, "lsc.io.errno_enospc"), 32, size)
+  if number == 29: return rowOut(rt.external(uint8, 21, "lsc.io.errno_espipe"), 21, size)
+  if number == 30: return rowOut(rt.external(uint8, 29, "lsc.io.errno_erofs"), 29, size)
+  if number == 31: return rowOut(rt.external(uint8, 23, "lsc.io.errno_emlink"), 23, size)
+  if number == 32: return rowOut(rt.external(uint8, 19, "lsc.io.errno_epipe"), 19, size)
+  if number == 33: return rowOut(rt.external(uint8, 39, "lsc.io.errno_edom"), 39, size)
+  if number == 34: return rowOut(rt.external(uint8, 38, "lsc.io.errno_erange"), 38, size)
+  if number == 63: return rowOut(rt.external(uint8, 33, "lsc.io.errno_enametoolong"), 33, size)
+  if number == 77: return rowOut(rt.external(uint8, 27, "lsc.io.errno_enolck"), 27, size)
+  if number == 78: return rowOut(rt.external(uint8, 33, "lsc.io.errno_enosys"), 33, size)
+  if number == 66: return rowOut(rt.external(uint8, 31, "lsc.io.errno_enotempty"), 31, size)
+  if number == 62: return rowOut(rt.external(uint8, 41, "lsc.io.errno_eloop"), 41, size)
+  if number == 84: return rowOut(rt.external(uint8, 49, "lsc.io.errno_eoverflow"), 49, size)
+  if number == 45: return rowOut(rt.external(uint8, 33, "lsc.io.errno_enotsup"), 33, size)
+  if number == 102: return rowOut(rt.external(uint8, 46, "lsc.io.errno_eopnotsupp_mac"), 46, size)
+  if number == 70: return rowOut(rt.external(uint8, 26, "lsc.io.errno_estale"), 26, size)
+  if number == 69: return rowOut(rt.external(uint8, 28, "lsc.io.errno_edquot"), 28, size)
+  if number == 89: return rowOut(rt.external(uint8, 30, "lsc.io.errno_ecanceled"), 30, size)
+  if number == 60: return rowOut(rt.external(uint8, 32, "lsc.io.errno_etimedout"), 32, size)
+  if number == 54: return rowOut(rt.external(uint8, 37, "lsc.io.errno_econnreset"), 37, size)
+  if number == 61: return rowOut(rt.external(uint8, 33, "lsc.io.errno_econnrefused"), 33, size)
+  if number == 48: return rowOut(rt.external(uint8, 35, "lsc.io.errno_eaddrinuse"), 35, size)
+  rt.null()
+
+// Scrub-on-write's refusal of a write to standard output that held a
+// registered secret (runtime/scrub.lsc, `lsc.scrub_refused`): "a secret
+// reached standard output: refused", index 75, whose kind makes it a
+// `SecretInOutputError` (compiler/lsc2/io_kinds.lsc). It never names the
+// value or where it was. Else -1.
+fn refusalIndex(code: int) -> int:
+  if code == scrubRefused(): 75 else: -1
+
+// macOS's numbers, from xnu's bsd/sys/errno.h: 1 to 32 are Linux's.
+@export("lsc.os_text_index")
+@target("macos-arm64")
+fn osTextIndex(code: int) -> int:
+  if code == -1: return 29
+  if code == -2: return 30
+  if code == -5: return 31
+  if code == -12: return 32
+  if code == -13: return 33
+  if code == -20: return 34
+  if code == -22: return 35
+  if code == -23: return 36
+  if code == -24: return 37
+  if code == -30: return 38
+  if code == -32: return 39
+  if code == -62: return 40
+  if code == -43: return 41
+  if code == -47: return 42
+  if code == -48: return 43
+  if code == -49: return 44
+  if code == -50: return 45
+  if code == -51: return 46
+  if code == -53: return 47
+  if code == -54: return 48
+  if code == -55: return 49
+  if code == -57: return 50
+  if code == -60: return 51
+  if code == -61: return 52
+  if code == -65: return 53
+  refusalIndex(code)
+
+// Records a failed write of `fd`, if it is 1 or 2: that standard error
+// failed, and, if no write failed before it, this one, with its text.
+fn record(fd: int32, pipe: bool, message: Addr):
+  if fd != 1 and fd != 2: return
+  if fd == 2: errorFailed().store(int32, 1, release)
+  word = fd.to(uint64, wrap).add(if pipe: 4 else: 0, wrap)
+  if first().compareSwap(uint64, 0, word, acquireRelease):
+    retain(message)
+    firstText().store(Addr, message, release)
+
+// A write of `fd` that lost bytes: `code` is the write's negated error
+// number, or 0 for a write that wrote nothing and named no error. Its text
+// is the one a Stream's write gives for the same error.
+@export("lsc.stdio_failed")
+fn writeFailed(fd: int32, code: int):
+  index = osTextIndex(code)
+  if fd == 1 and code == scrubRefused(): returnedRefusal().store(int32, 1, release)
+  // An error with no text of its own is named; `record` takes its own
+  // reference to the new buffer, and this one is dropped.
+  named = if index < 0 and code < 0: namedText(0.sub(code, wrap)) else: rt.null()
+  if not named.isNull():
+    record(fd, code == brokenPipeCode(), named)
+    rt.release(named)
+    return
+  record(fd, code == brokenPipeCode(), if index < 0: failedText() else: text(index))
+
+// The error text of a write that `log.out`, `log.err`,
+// `log.outBytes`, `log.errBytes` or `log.debug` made (runtime/print.lsc's
+// `writeCode`): `code` is the write's negated error number, or 1 for a
+// write that wrote nothing and named none, and the text is the one a
+// Stream's write gives for the same error ("I/O failed: broken pipe
+// (EPIPE)"), with a reference that the caller's error takes.
+@export("lsc.stdio_error_text")
+fn errorText(code: int) -> Span:
+  index = osTextIndex(code)
+  if index < 0 and code < 0:
+    // An error with no text of its own is named, a new buffer whose one
+    // reference the caller's error takes.
+    named = namedText(0.sub(code, wrap))
+    if not named.isNull(): return Span(data: named, length: named.offset(32).load(int))
+  message = if index < 0: failedText() else: text(index)
+  retain(message)
+  // A shared error text, the runtime's own at offset 0.
+  Span(data: message, length: message.offset(32).load(int))
+
+// The error text of a write of `fd` that gave `code`, as `errorText`.
+// Only standard output's refusal of a registered value is
+// `SecretInOutputError`; a line the scrub could not scan gives
+// `lsc.scrub_unscanned`, which is "I/O failed" on both descriptors.
+// Standard error never gets `lsc.scrub_refused`: the descriptor test is a
+// second net. `log.outSecret`'s descriptor, 257 (runtime/print.lsc,
+// `permittedOut`), is standard output's.
+@export("lsc.stdio_write_error_text")
+fn writeErrorText(fd: int32, code: int) -> Span:
+  out = fd.bitAnd(255)
+  errorText(if out != 1 and code == scrubRefused(): 0 else: code)
+
+// After a Stream's write: `out` is its result (runtime/streams.lsc's
+// layout: 0 the tag, 1 for a failure; 24 its message's buffer and 32 its
+// length) and `handle` the Stream, whose descriptor is the first word of
+// its payload, -1 once closed (as `lsc.stream_is_terminal` reads it).
+@export("lsc.stdio_write_result")
+fn streamWritten(handle: Addr, out: Addr):
+  if handle.isNull() or out.load(uint64) != 1: return
+  fd = rt.data(handle).load(int32, acquire)
+  if fd != 1 and fd != 2: return
+  message = out.offset(24).load(Addr)
+  if message.isNull(): return
+  record(fd, sameText(message, out.offset(32).load(int), brokenPipeText()), message)
+
+// Whether the text of buffer `message` and second word `word` is
+// `known`'s text. The word is `(offset << 32) | length`, each at most
+// 2147483647; a larger one is no text and stops the program.
+fn sameText(message: Addr, word: int, known: Addr) -> bool:
+  length = word.bitAnd(4294967295)
+  if word < 0 or length > 2147483647:
+    rt.must(rt.null())
+    return false
+  if length != known.offset(32).load(int): return false
+  a = rt.data(message).offset(word.shiftRight(32))
+  b = rt.data(known)
+  let at = 0
+  while at < length:
+    if a.offset(at).load(uint8) != b.offset(at).load(uint8): return false
+    now at = at.add(1, wrap)
+  true
+
+// The exit status, from `status`, the one `main` and the Writers' writes at
+// exit gave. An incoming nonzero status is preserved. Otherwise, an
+// exit-release refusal or an earlier recorded refusal (a release's during
+// the run, `refusedRelease`, or one in `lsc.scrub_unreported`: a write's
+// own, a held sequence end's, or a registered value in bytes dropped
+// behind a failure) gives 1. Without a refusal, a recorded broken pipe
+// gives 141; another recorded write failure gives 1. A recorded refusal
+// makes an otherwise-zero exit status 1. Its note is attempted only when no
+// stderr write failure has been recorded; successful delivery is not
+// guaranteed. A recorded failure's note, but for a broken pipe's, is
+// attempted under the same condition. With nothing recorded, 0.
+@export("lsc.stdio_exit_status")
+fn exitStatus(status: int32) -> int32:
+  // With scrubbing disabled, exit-status processing runs in place; the
+  // note is written in five pieces under stderr's print mutex, and a
+  // program that made no blocking call starts no I/O thread at its exit.
+  // With it on, on an I/O thread (`lsc_system_call`), since the root's
+  // task runs it on its segment, and the scrub's release and notes,
+  // which run their writers as callbacks, need more; a scheduled program
+  // that started none before exit starts one there, and stops if it
+  // cannot.
+  if scrubOnFlag() != 1:
+    return statusOf(status)
+  // Nothing held or owed on either descriptor, no refusal and no failure
+  // recorded: `statusOf` would write nothing and give `status`, so it is
+  // given in place, and a program that only printed starts no I/O thread
+  // at its exit, as with the switch off. The flag is read again so that
+  // only the line above sends the switch-off exit in place.
+  if scrubOnFlag() == 1 and quietExit():
+    return status
+  packet = rt.frame(int, 1)
+  packet.store(int, int(status))
+  systemCall(rt.function(exitCall), packet)
+  packet.load(int).to(int32, wrap)
+
+// Whether `statusOf` would make no write and change no status: neither
+// descriptor's slot holds or owes anything (`lsc.scrub_holds`, read under
+// its print mutex, which a trylock takes, so a write another thread
+// finished is seen; a busy mutex answers no), and no refusal or failed
+// write is recorded. Only then is its work skipped; else it runs on an
+// I/O thread as before.
+fn quietExit() -> bool:
+  if not nothingHeld(): return false
+  if refusedRelease().load(int32, acquire) != 0: return false
+  if scrubUnreported() != 0: return false
+  first().load(uint64, acquire) == 0
+
+// Whether neither descriptor's slot holds or owes a byte (`quietSlot`),
+// so a release of both would write nothing and refuse nothing.
+@target("linux-x86_64", "linux-arm64", "none-arm64")
+fn nothingHeld() -> bool:
+  quietSlot(1) and quietSlot(2)
+
+// arm64 macOS links no print unit, whose mutexes `quietSlot` takes
+// (compiler/lsc2/units.lsc, `scheduledUnits`), and its program has one
+// thread, whose `lsc_system_call` runs the work in place: it keeps the
+// ordinary routes.
+@target("macos-arm64")
+fn nothingHeld() -> bool:
+  false
+
+@target("linux-x86_64", "linux-arm64", "none-arm64")
+fn quietSlot(fd: int32) -> bool:
+  if printTrylock(fd) != 1: return false
+  holds = scrubHolds(fd)
+  printUnlockPlain(fd)
+  holds == 0
+
+// The last release, after the shutdown cleanups' failure lines
+// (runtime/cleanups.lsc, `cleanupsExit`), which run once every task has
+// ended, after `exitStatus`: the scrub's held bytes of each descriptor go
+// out, each write that fails recorded. A final-release refusal changes
+// status 0 to 1 and preserves any other status. Its note is attempted
+// only when no stderr write failure has been recorded. On the process's
+// own stack, with no task left. Off, `status` as it is, with no lock or
+// call.
+@export("lsc.stdio_release_final")
+fn releaseFinal(status: int32) -> int32:
+  if scrubOnFlag() != 1: return status
+  let refused = refusalWord(1, releaseAtExit(1))
+  second = refusalWord(2, releaseAtExit(2))
+  if refused == 0: now refused = second
+  if refused == 0: return status
+  if errorFailed().load(int32, acquire) == 0: refusalNote(refused)
+  if status == 0: return int32(1)
+  status
+
+// The packet: the status in, the exit status out.
+fn exitCall(packet: Addr):
+  packet.store(int, int(statusOf(packet.load(int).to(int32, wrap))))
+
+fn statusOf(status: int32) -> int32:
+  // Scrub-on-write's held partial lines go out at `main`'s return, after
+  // the Writers' writes at exit (runtime/scrub.lsc, `lsc.scrub_release`).
+  // A refused one, with no call left to return to, is recorded: a recorded
+  // refusal makes an otherwise-zero exit status 1. Its note is attempted
+  // only when no stderr write failure has been recorded; successful
+  // delivery is not guaranteed. A write that fails is recorded, as any
+  // write of 1 or 2 is, so without a refusal a broken pipe gives 141 and
+  // any other failure 1 (`statusOf`). Only with the scrub on: off, this
+  // takes no lock. The refusal as `refusalWord` gives it: its descriptor,
+  // plus 4 for a line that could not be scanned, from the release's own
+  // code, never a shared flag another write could change after the unlock.
+  let refused = int32(0)
+  if scrubOnFlag() == 1:
+    now refused = refusalWord(1, releaseAtExit(1))
+    second = refusalWord(2, releaseAtExit(2))
+    if refused == 0: now refused = second
+    // A refusal recorded during the run, whether or not its caller
+    // received it: a stdio release's (`refusedRelease`), or one in
+    // runtime/scrub.lsc's `lsc.scrub_unreported` (a write's own, returned
+    // or not, a Stream write's, a held sequence's end's, or a registered
+    // value in bytes dropped behind a failure), each as `refusalWord`
+    // gives it.
+    if refused == 0:
+      now refused = refusedRelease().load(int32, acquire)
+    if refused == 0: now refused = scrubUnreported()
+  if status != 0: return status
+  word = first().load(uint64, acquire)
+  if refused != 0:
+    if errorFailed().load(int32, acquire) == 0: refusalNote(refused)
+    // A recorded failure gets its note too, but for a broken pipe, which
+    // writes nothing, as below.
+    if word != 0 and word.bitAnd(4) == 0 and errorFailed().load(int32, acquire) == 0:
+      note(word.bitAnd(3).to(int32, wrap), firstText().load(Addr, acquire))
+    return 1
+  if word == 0: return 0
+  if word.bitAnd(4) != 0: return 141
+  if errorFailed().load(int32, acquire) == 0:
+    note(word.bitAnd(3).to(int32, wrap), firstText().load(Addr, acquire))
+  1
+
+// The exit note for a refusal returned by an exit release or recorded
+// earlier, by a release during the run (`refusalWord`'s `word`): "a write to
+// standard output failed: SecretInOutputError: the line held a registered
+// secret" for a refused registered value, which only standard output refuses;
+// else, a line the scrub could not scan on either descriptor, "a write to
+// standard error failed: the line could not be scanned", under stderr's print
+// mutex.
+fn refusalNote(word: int32):
+  fd = word.bitAnd(3)
+  printLock(2)
+  noteWrite(noteStart(), 20)
+  if fd == 1: noteWrite(outputName(), 6) else: noteWrite(errorName(), 5)
+  // " failed: ", the first 9 bytes of `noteMiddle`.
+  noteWrite(noteMiddle(), 9)
+  if word.bitAnd(4) == 0:
+    noteWrite(refusalText(), 54)
+  else:
+    // "the line ", then "could not be scanned".
+    noteWrite(refusalText().offset(21), 9)
+    noteWrite(unscannedText(), 20)
+  noteWrite(lineEnd(), 1)
+  printUnlock(2)
+
+// "could not be scanned", 20 bytes: the note for a line the scrub could
+// not scan, on either descriptor, after the first 30 bytes of
+// `refusalText`.
+fn unscannedText() -> Addr:
+  rt.table(
+    uint8,
+    [99, 111, 117, 108, 100, 32, 110, 111, 116, 32, 98, 101, 32, 115, 99, 97, 110, 110, 101, 100]
+  )
+
+// "SecretInOutputError: the line held a registered secret", 54 bytes.
+fn refusalText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      83
+      101
+      99
+      114
+      101
+      116
+      73
+      110
+      79
+      117
+      116
+      112
+      117
+      116
+      69
+      114
+      114
+      111
+      114
+      58
+      32
+      116
+      104
+      101
+      32
+      108
+      105
+      110
+      101
+      32
+      104
+      101
+      108
+      100
+      32
+      97
+      32
+      114
+      101
+      103
+      105
+      115
+      116
+      101
+      114
+      101
+      100
+      32
+      115
+      101
+      99
+      114
+      101
+      116
+    ]
+  )
+
+// The note: "a write to standard output failed: IoError: " and the error's
+// message, or standard error's, on one line of standard error, under its
+// print mutex.
+fn note(fd: int32, message: Addr):
+  let text = message
+  if text.isNull(): now text = failedText()
+  printLock(2)
+  noteWrite(noteStart(), 20)
+  if fd == 1: noteWrite(outputName(), 6) else: noteWrite(errorName(), 5)
+  noteWrite(noteMiddle(), 18)
+  // A recorded message is a write error's (runtime/streams.lsc, `fail`),
+  // a shared error text at offset 0: its used length is its length.
+  noteWrite(rt.data(text), text.offset(32).load(int))
+  noteWrite(lineEnd(), 1)
+  printUnlock(2)
+
+// A piece of the note, under stderr's print mutex, through the scrub's
+// choke point (runtime/scrub.lsc), with `writeQuiet` as its writer.
+fn noteWrite(data: Addr, length: int):
+  scrubWrite(2, data, length, rt.function(quietCode))
+
+// `writeQuiet`'s code, recording no further stdio error: a failed piece
+// fails standard error closed in the scrub (runtime/scrub.lsc, `sent`),
+// whose history already holds the piece, so no later write by an
+// ordinary route or a Stream's, a cleanup line at the exit included, can
+// complete a registered value around it; the fatal path
+// (`lsc.scrub_fatal_write`) keeps no history and checks no failure. The
+// note's callers take no code.
+fn quietCode(fd: int32, data: Addr, length: int) -> int:
+  writeQuiet(fd, data, length)
+
+@extern("lsc.scrub_write")
+fn scrubWrite(fd: int32, data: Addr, length: int, writer: Addr) -> int
+
+@extern("lsc.scrub_release")
+fn scrubRelease(fd: int32, writer: Addr) -> int
+
+@extern("lsc.scrub_release_paying")
+fn scrubReleasePaying(fd: int32, writer: Addr) -> int
+
+// runtime/capabilities.lsc's monotonic clock, for a release's deadline.
+@extern("lsc.mono_ns")
+fn monoNs() -> int
+
+@extern("lsc.scrub_on")
+fn scrubOnFlag() -> int32
+
+@extern("lsc.scrub_refused")
+fn scrubRefused() -> int
+
+@extern("lsc.scrub_unscanned")
+fn scrubUnscanned() -> int
+
+// The first recorded refusal, including one returned to its caller, as
+// `refusalWord` gives it (runtime/scrub.lsc, `noteRefused`).
+@extern("lsc.scrub_unreported")
+fn scrubUnreported() -> int32
+
+// `fd`'s held partial line out, under its print mutex. The program's own
+// bytes: a write that fails is recorded (`exitCode`), and a descriptor
+// made nonblocking by a Stream on it or inherited so ends it after no
+// byte for `exitStall()`, the rest dropped. A blocking write waits as
+// in the switch-off build. Only the notes write quietly.
+fn releaseAtExit(fd: int32) -> int:
+  printLock(fd)
+  exitStalledSlot(fd).store(int32, 0)
+  code = scrubRelease(fd, rt.function(exitCode))
+  if exitStalledSlot(fd).load(int32) != 0:
+    _ = scrubAbandon(fd, -110)
+    // No sequence-end release (`printUnlock`'s), which would wait as long
+    // as a write must: nothing is left to release.
+    printUnlockPlain(fd)
+    return 0
+  printUnlock(fd)
+  code
+
+// The exit's release of 1 and 2 waits while its descriptor takes bytes, and,
+// on a nonblocking descriptor (made so by a Stream on it or inherited so),
+// gives up once it has taken none for `exitStall()` milliseconds: a stall
+// bound, never a bound on the whole release. A blocking descriptor's write
+// waits as in the switch-off build. With the switch off, a Stream write's
+// bytes that the descriptor took are in its pipe when it returns and the exit
+// writes nothing more; with the switch on, the scrub may still hold a partial
+// line or owe bytes it took, which an untimed release waited on for good
+// (secret_scan.rs's dedicated stalled partial-line case: a 65,536-byte stderr
+// write whose tail the scrub may hold after the Stream write ends). What is
+// left at the stall is dropped unwritten, as after a failed write
+// (runtime/scrub.lsc, `lsc.scrub_abandon`, which on standard output still
+// records a registered value among them as a refusal); the stall itself
+// records no failed write, so the status stays the switch-off build's. One
+// rule for every slot, whether or not a Stream write of it gave up
+// (`lsc.scrub_gave_up`, which matters only to the untimed releases during the
+// run, `releaseOf`).
+fn exitCode(fd: int32, data: Addr, length: int) -> int:
+  code = writeWithin(fd, data, length, exitStall())
+  if code == stalledCode():
+    exitStalledSlot(fd).store(int32, 1)
+    return code
+  if code != 0: writeFailed(fd, if code == 1: 0 else: code)
+  code
+
+// The exit's stall bound, 2 s: the deadline an earlier runner gave a write
+// its caller has not taken, long enough that a reader that is reading takes
+// a page of the pipe within it, short enough that an exit nobody reads ends
+// soon after the switch-off build's would, provided the descriptor is
+// nonblocking (made so by a Stream or inherited so).
+fn exitStall() -> int32:
+  2000
+
+// `writeWithin`'s code for a descriptor that took no byte within its stall
+// bound: outside the negated errno range, so a real -ETIMEDOUT is a
+// failed write, not a stall. Only `scrubAbandon` receives -110.
+fn stalledCode() -> int:
+  -4100
+
+// Each descriptor's mark that its exit release stalled (`exitCode`).
+fn exitStalledSlot(fd: int32) -> Addr:
+  rt.global(int32, 3, "lsc.stdio.exit_stalled").offset(int(fd).mul(4, wrap))
+
+@extern("lsc.scrub_gave_up_on")
+fn scrubGaveUpOn(fd: int32) -> int32
+
+@extern("lsc.scrub_abandon")
+fn scrubAbandon(fd: int32, code: int) -> int32
+
+// Scrub-on-write's releases of descriptors 1 and 2's held partial lines during
+// the run (runtime/scrub.lsc), each under its descriptor's print mutex,
+// standard output's first: at an untimed read of standard input
+// (runtime/streams.lsc, `streamRead`; capabilities.lsc, `readSecret`), waiting
+// as long as a write must; before a child starts (processes.lsc, `startCall`),
+// as at such a read for a descriptor it takes, but never waiting for a
+// descriptor's mutex that another writer holds
+// (`lsc.stdio_release_for_start`); at a timed read of standard input, within
+// the read's own time (`lsc.stdio_release_all_within`); and on SIGHUP, SIGINT
+// or SIGTERM through the runtime's exit path (cleanups.lsc), within about a
+// second in all (`lsc.stdio_release_within`). A release that a task makes, on
+// its own stack (a read) or on the I/O thread that serves it (a child's start,
+// `readSecret`), ends early once that task is asked to stop, for the mutex and
+// the room alike, what is left staying held or owed for the next write or
+// release. A Writer's explicit `flush()` releases through its Stream instead,
+// an empty write (scrub.lsc, `lsc.scrub_stream_write`), which gives the flush
+// its own error. A write that fails is recorded, as any write of the
+// descriptor is. These releases have no call to give a refusal to, so each
+// refusal is recorded for the exit, as one at exit is, but on a signal's path,
+// where the signal ends the program. Unless the program supplies a nonzero
+// exit status, the recorded refusal makes the exit status 1. Its note is
+// attempted only when no stderr write failure has been recorded. Off, none
+// takes a lock or makes a call.
+@export("lsc.stdio_release_all")
+fn releaseAll():
+  if scrubOnFlag() != 1: return
+  // Nothing held or owed: the release would write nothing and refuse
+  // nothing, so a read of standard input or `readSecret` that follows
+  // only finished lines needs no I/O thread for it (`nothingHeld`).
+  if nothingHeld():
+    return
+  packet = rt.frame(int, 2)
+  packet.store(int, -1)
+  packet.offset(8).store(Addr, taskCurrentOrServed())
+  systemCall(rt.function(releaseCall), packet)
+
+// Both, before a child starts (runtime/processes.lsc, `startCall`), so a
+// child that inherits descriptor 1 or 2 writes after their held partial
+// lines, as `releaseAll` releases them, except that a descriptor whose
+// print mutex another writer holds at that moment is left as it is: one
+// try of its mutex, never a wait for it (`releaseStartOf`). That writer is
+// mid-write, and may stay so for good, as a write to a full pipe nobody
+// reads does; with the switch off a child's start never waits on another
+// task's write, and a line held under that writer's mutex goes out as any
+// held line does, with that writer's line ends, a later release or the
+// exit. Waiting for it could hold a start, and the task that asked, for as
+// long as that write blocks: a long-running service whose final --json
+// result's write to a standard output nobody read held stdout's mutex,
+// could not start its watchdog's kill child, so the KILL due about 4 s
+// after a TERM came at 7 s or never. A Stream write that waits for room
+// leaves the mutex free between its attempts (runtime/streams.lsc,
+// `writeAttempt`), so a start still takes it and pays, untimed, what the
+// scrub owes for that write: that case is not handled yet. Off, no lock or
+// call.
+@export("lsc.stdio_release_for_start")
+fn releaseForStart():
+  if scrubOnFlag() != 1: return
+  if nothingHeld(): return
+  packet = rt.frame(int, 2)
+  packet.store(int, -1)
+  packet.offset(8).store(Addr, taskCurrentOrServed())
+  systemCall(rt.function(releaseStartCall), packet)
+
+// On a system stack, the I/O thread's that serves the starting task, as
+// `releaseCall`: the packet's second word is that task.
+fn releaseStartCall(packet: Addr):
+  job = packet.offset(8).load(Addr)
+  releaseStartOf(1, job)
+  releaseStartOf(2, job)
+
+// `fd`'s part of `releaseStartCall`: as `releaseOf`'s untimed release,
+// but only where `fd`'s print mutex is free at the first try. A
+// descriptor whose Stream write gave up gets the immediate release
+// (`releaseOf`); any other is released untimed under the mutex this took,
+// ended early by `job`'s stop (`releaseLocked`).
+fn releaseStartOf(fd: int32, job: Addr):
+  if scrubGaveUpOn(fd) == 1:
+    _ = releaseBefore(fd, 0, true, job, rt.null())
+    return
+  if printTrylock(fd) == 0: return
+  _ = releaseLocked(fd, noDeadline(), false, false, job, rt.null())
+
+// Both, as `releaseAll`, for `proc.exec` (runtime/processes.lsc,
+// `startCall`), which replaces the program only once this gives 0: else
+// the code of the first descriptor whose held or owed bytes did not all
+// go out, a negated error number, `lsc.scrub_refused`'s or
+// `lsc.scrub_unscanned`'s, or 1 where a stop or no room left held or owed
+// bytes unwritten, or a stop ended a release before its mutex
+// (`releaseBefore`'s `failed`). If releasing pending standard output or
+// error fails, `proc.exec` returns that error without replacing the
+// program; the release's failure and refusal are recorded for the exit
+// too, as any release's are. An earlier recorded refusal, whether or not
+// its caller received it, prevents exec: where neither release failed but
+// a refusal was recorded earlier in the run (`refusedRelease`, then
+// `lsc.scrub_unreported`, then a returned print/log refusal), this gives
+// the recorded refusal's code, preserving unscanned versus registered, so
+// the exec fails closed and the program goes on, with that refusal still
+// recorded. Unless the program supplies a nonzero exit status, the
+// recorded refusal makes the exit status 1. Its note is attempted only
+// when no stderr write failure has been recorded (`statusOf`). Off, 0,
+// with no lock or call.
+@export("lsc.stdio_release_for_exec")
+fn releaseForExec() -> int:
+  if scrubOnFlag() != 1: return 0
+  packet = rt.frame(int, 3)
+  packet.store(int, -1)
+  packet.offset(8).store(Addr, taskCurrentOrServed())
+  packet.offset(16).store(int, 0)
+  systemCall(rt.function(releaseExecCall), packet)
+  packet.offset(16).load(int)
+
+// On a system stack, as `releaseCall`, untimed: the packet's third word
+// takes the code (`releaseBefore`'s `failed`).
+fn releaseExecCall(packet: Addr):
+  job = packet.offset(8).load(Addr)
+  failed = packet.offset(16)
+  releaseBefore(1, noDeadline(), false, job, failed)
+  releaseBefore(2, noDeadline(), false, job, failed)
+  // A refusal recorded earlier in the run: the exec does not go ahead.
+  let recorded = refusedRelease().load(int32, acquire)
+  if recorded == 0: now recorded = scrubUnreported()
+  if recorded == 0: now recorded = returnedRefusal().load(int32, acquire)
+  code = if recorded.bitAnd(4) == 0: scrubRefused() else: scrubUnscanned()
+  if failed.load(int) == 0 and recorded != 0: failed.store(int, code)
+
+// One descriptor's, before a standard Stream's close retires it
+// (runtime/streams.lsc, `streamClose`), from the closing task, on the I/O
+// thread that serves it (`lsc_system_call`), never on a CPU worker:
+// untimed, but ended early once that task is asked to stop, for the mutex
+// and the room alike (`releaseBefore`), its failures and refusal
+// recorded. What a stopped release leaves held or owed stays in the scrub
+// (`lsc.stdio_release_one_now`).
+@export("lsc.stdio_release_one")
+fn releaseOne(fd: int32):
+  if scrubOnFlag() != 1: return
+  packet = rt.frame(int, 2)
+  packet.store(int, int(fd))
+  packet.offset(8).store(Addr, taskCurrentOrServed())
+  systemCall(rt.function(releaseOneCall), packet)
+
+// On a system stack, as `releaseCall`.
+fn releaseOneCall(packet: Addr):
+  releaseHeld(packet.load(int).to(int32, wrap), packet.offset(8).load(Addr))
+
+// The close's own release, on the CPU worker that closes (runtime/streams.lsc,
+// `closeCall`), after `releaseOne`: it waits for nothing, one try of the mutex
+// and nonwaiting writes (`releaseBefore`'s immediate mode), so a full pipe or
+// a held mutex never holds the worker. What it cannot write stays held or owed
+// for the descriptor, which the close then retires to /dev/null. Later
+// releases process retained bytes normally: stdout refuses registered values;
+// stderr redacts them. Output after descriptor retirement goes to `/dev/null`,
+// so their text is lost to the reader. This is the design choice for a close
+// whose task is stopped, or whose descriptor stays full: its output is lost,
+// rather than the CPU worker hung.
+@export("lsc.stdio_release_one_now")
+fn releaseOneNow(fd: int32):
+  if scrubOnFlag() != 1: return
+  releaseBefore(fd, 0, true, rt.null(), rt.null())
+
+// Both, within `milliseconds` from now, 0 or less for a release that
+// waits for nothing: what does not go out in time stays held or owed, for
+// the next write or release to pay. True where the clock its deadline
+// needs could not be read: the release stopped there, with no further
+// attempt, what was still held dropped where the release held the mutex
+// or took it at once (`releaseBefore` says what stays held or owed), and
+// the read fails with the clock's error (runtime/streams.lsc,
+// `streamRead`).
+@export("lsc.stdio_release_all_within")
+fn releaseAllWithin(milliseconds: int) -> bool:
+  if scrubOnFlag() != 1: return false
+  packet = rt.frame(int, 3)
+  packet.store(int, if milliseconds < 0: 0 else: milliseconds)
+  packet.offset(8).store(Addr, taskCurrentOrServed())
+  packet.offset(16).store(int, 0)
+  systemCall(rt.function(releaseCall), packet)
+  packet.offset(16).load(int) != 0
+
+// On a system stack, an I/O thread's for a task (`lsc_system_call`), since
+// a write may wait for room. The packet: -1 for no deadline, else the
+// milliseconds from now; then the task that asked (the current one, or
+// the one the I/O thread that asked serves), or null outside both, whose
+// stop request ends the release; then, for a timed one, 1 back where its
+// clock could not be read (`releaseAllWithin`). Both descriptors share
+// the one deadline (`releaseBefore`); a clock lost on the first ends the
+// second at once too, with no attempt, its held line dropped if its mutex
+// is free at once (`dropHeldNow`).
+fn releaseCall(packet: Addr):
+  milliseconds = packet.load(int)
+  job = packet.offset(8).load(Addr)
+  let deadline = noDeadline()
+  if milliseconds >= 0: now deadline = deadlineIn(milliseconds)
+  let lost = releaseOf(1, deadline, milliseconds, job)
+  if lost: now deadline = clockLost()
+  if releaseOf(2, deadline, milliseconds, job): now lost = true
+  if lost and milliseconds >= 0: packet.offset(16).store(int, 1)
+
+// `fd`'s part of `releaseCall`. An untimed release (`milliseconds` -1, at
+// a read of standard input or `readSecret`) of a descriptor whose
+// Stream write gave up (runtime/scrub.lsc, `lsc.scrub_gave_up`) waits for
+// nothing: its reader may never read again, and with the switch off
+// nothing would wait there either. It writes what the descriptor takes
+// now, as a release of 0 ms does; the rest stays owed or held, for the
+// next write or the exit (`releaseAtExit`, within its stall bound) to pay.
+fn releaseOf(fd: int32, deadline: int, milliseconds: int, job: Addr) -> bool:
+  if milliseconds < 0 and deadline != clockLost() and scrubGaveUpOn(fd) == 1:
+    return releaseBefore(fd, 0, true, job, rt.null())
+  releaseBefore(fd, deadline, milliseconds == 0, job, rt.null())
+
+// The deadline of an untimed release, which never comes.
+fn noDeadline() -> int:
+  9223372036854775807
+
+// One descriptor's before a close, waiting as long as a write must, or
+// until `job`, the closing task, is asked to stop (`releaseOne`).
+fn releaseHeld(fd: int32, job: Addr):
+  releaseBefore(fd, noDeadline(), false, job, rt.null())
+
+// The first successfully recorded release refusal is retained atomically:
+// a compare and swap from 0 records it, so a competing record after it
+// changes nothing. It is the exit status's record (`refusedRelease`), as
+// `refusalWord` gives it from the release's own code: `fd` for a held
+// registered value, `fd` + 4 for a line that could not be scanned, never
+// a shared flag another write could change after the unlock.
+fn noteRefused(fd: int32, code: int):
+  word = refusalWord(fd, code)
+  if word != 0: refusedRelease().compareSwap(int32, 0, word, acquireRelease)
+
+// A release's code as `refusedRelease` keeps it: `fd` for a refusal of a
+// registered value, `fd` + 4 for a line the scrub could not scan
+// (runtime/scrub.lsc, `lsc.scrub_unscanned`), else 0.
+fn refusalWord(fd: int32, code: int) -> int32:
+  if code == scrubRefused(): return fd
+  if code == scrubUnscanned(): return fd.add(4, wrap)
+  0
+
+// Both descriptors' held partial lines within one deadline, `milliseconds`
+// from now, for the mutex and for the room alike: a mutex not free by then,
+// or a descriptor with no room, leaves the rest held or owed. The deadline
+// bounds readiness and mutex waits, but for a late attempt's lock wait of up
+// to 10 ms (`deadlineCode`); regular-file writes and device operations that
+// do not honor O_NONBLOCK can still block in the kernel. Each piece waits in
+// a poll for room within the deadline, then writes at most 512 bytes, a
+// regular file's as it is and any other type's with the descriptor
+// nonblocking for that write alone (`deadlineCode`), since a writer that
+// shares it, such as a child on the same pipe, can fill it again between the
+// poll and the write, and a poll's room can be less than the write needs (an
+// eventfd's). So a writer that holds a mutex, a reader that stalls a full
+// pipe, or one that reads a little at a time, does not hold back a signal's
+// end past the deadline's waits. On a signal's exit path
+// (runtime/cleanups.lsc, `catchMain`), called directly on its own thread,
+// which no task's stop reaches. A deadline whose clock can't be read
+// (`deadlineIn`) ends each descriptor's release at once, as `releaseBefore`
+// says.
+@export("lsc.stdio_release_within")
+fn releaseWithin(milliseconds: int32):
+  if scrubOnFlag() != 1: return
+  deadline = deadlineIn(int(milliseconds))
+  releaseBefore(1, deadline, milliseconds <= 0, rt.null(), rt.null())
+  releaseBefore(2, deadline, milliseconds <= 0, rt.null(), rt.null())
+
+// The deadline `milliseconds` from now: 0 for 0 or less, which has passed
+// and needs no clock; `clockLost` where the clock can't be read, which
+// `releaseBefore` ends at once.
+fn deadlineIn(milliseconds: int) -> int:
+  if milliseconds <= 0: return 0
+  current = nowMs()
+  if current < 0: return clockLost()
+  current.add(milliseconds, saturate)
+
+// `fd`'s release by `deadline` (`noDeadline` for none), for the mutex and
+// the room alike, ended early once `job`, the task that asked for it (or
+// null), is asked to stop: the mutex is tried each 10 ms at most, and
+// `deadlineCode` polls for room 10 ms at a time for a task. `immediate`:
+// a release of 0 ms, which waits for nothing but still writes what the
+// descriptor takes now. A descriptor whose release starts with a positive
+// deadline already past, such as standard error's after standard output
+// used the whole of a signal's second, gets one try of the mutex and one
+// nonwaiting attempt shared by all its callbacks (`lateSlot`), whose
+// write waits up to 10 ms for the readiness lock, so its held line still
+// goes out where there is room and its print mutex was free, and the
+// release is not stretched a chunk at a time. An explicitly requested
+// zero-timeout release (immediate mode) tries the print mutex once and
+// permits one nonwaiting attempt per deadlineCode call, so one release
+// may perform several writes.
+//
+// Where the clock its deadline needs can't be read, at the start or at
+// any wait or attempt after (`leftOf`), the release stops at once, with
+// no further attempt. Bytes still held are dropped, never written, where
+// this release holds `fd`'s print mutex or takes it at once
+// (`dropHeldNow`); where another writer holds it, they stay held for that
+// writer's release. A line this release already moved to the owed output
+// (`releasePaying` moves it before paying) was scanned and stays owed,
+// for the next write, release or the exit to pay. True then, for the
+// caller to fail with the clock's error.
+//
+// `failed`, a word or null: for `releaseForExec`, which must know whether
+// what was pending went out. Where it is 0, it takes this release's failed
+// or refused code when `fd` had held or owed bytes as the release took the
+// mutex, or 1 where the paying release gave 0 (no room before the
+// deadline, or a stop). A stop that ends the release before it takes the
+// mutex stores 1 too: another writer holds the mutex then, mid-write, so
+// whether bytes are pending can't be read, and the exec fails closed.
+//
+// `fd` must be 1 or 2; any other descriptor, such as the -1 a competing
+// close leaves in a Stream's handle, is refused here before any release
+// state is indexed by it.
+fn releaseBefore(fd: int32, deadline: int, immediate: bool, job: Addr, failed: Addr) -> bool:
+  if fd != 1 and fd != 2: return false
+  start = leftOf(deadline)
+  if start == clockLost():
+    dropHeldNow(fd)
+    return true
+  late = not immediate and start <= 0
+  while printTrylock(fd) == 0:
+    if stopAsked(job):
+      if not failed.isNull() and failed.load(int) == 0: failed.store(int, 1)
+      return false
+    left = leftOf(deadline)
+    if left == clockLost():
+      dropHeldNow(fd)
+      return true
+    if left <= 0: return false
+    systemPoll(rt.null(), 0, if left < 10: left.to(int32, saturate) else: int32(10))
+  releaseLocked(fd, deadline, immediate, late, job, failed)
+
+// `releaseBefore`'s release once the caller holds `fd`'s print mutex,
+// which this unlocks; `releaseStartOf` takes the mutex with one try and
+// calls it too. `late` as `releaseBefore` sets it.
+fn releaseLocked(
+  fd: int32
+  deadline: int
+  immediate: bool
+  late: bool
+  job: Addr
+  failed: Addr
+) -> bool:
+  // Under the mutex, so no other release reads them meanwhile.
+  deadlineSlot(fd).store(int, deadline)
+  immediateSlot(fd).store(int32, if immediate: int32(1) else: int32(0))
+  lateSlot(fd).store(int32, if late: int32(1) else: int32(0))
+  jobSlot(fd).store(Addr, job)
+  clockLostSlot(fd).store(int32, 0)
+  pending = not failed.isNull() and scrubHeldOrOwed(fd)
+  code = scrubReleasePaying(fd, rt.function(deadlineCode))
+  if pending and failed.load(int) == 0:
+    if code < 0: failed.store(int, code) elif code == 0: failed.store(int, 1)
+  lost = clockLostSlot(fd).load(int32) != 0
+  if lost: scrubDropHeld(fd)
+  // An unlock with no sequence-end release, which would write what is
+  // still owed with a writer that waits as long as a write must, past the
+  // deadline or the stop (runtime/print.lsc, `unlockAttempt`).
+  printUnlockPlain(fd)
+  if code < 0 and code != scrubRefused() and code != scrubUnscanned(): writeFailed(fd, code)
+  noteRefused(fd, code)
+  lost
+
+// Whether `job`, a task or null, was asked to stop (runtime/tasks.lsc).
+fn stopAsked(job: Addr) -> bool:
+  not job.isNull() and taskRequested(job) != 0
+
+// The task that asked: the current one, or on an I/O thread the one it
+// serves (a child's start and `readSecret` run there; runtime/tasks.lsc).
+@extern("lsc_task_current_or_served")
+fn taskCurrentOrServed() -> Addr
+
+@extern("lsc_task_requested")
+fn taskRequested(job: Addr) -> int32
+
+// Each descriptor's deadline, in `nowMs`' milliseconds, for `deadlineCode`.
+fn deadlineSlot(fd: int32) -> Addr:
+  rt.global(int, 3, "lsc.stdio.release_deadline").offset(int(fd).mul(8, wrap))
+
+// Each descriptor's release of 0 ms (1) or not (0), for `deadlineCode`.
+fn immediateSlot(fd: int32) -> Addr:
+  rt.global(int32, 3, "lsc.stdio.release_immediate").offset(int(fd).mul(4, wrap))
+
+// Each descriptor's one nonwaiting attempt, shared by all its calls, for a
+// release that started after its positive deadline had passed (1 until
+// `deadlineCode` uses it), for `deadlineCode`.
+fn lateSlot(fd: int32) -> Addr:
+  rt.global(int32, 3, "lsc.stdio.release_late").offset(int(fd).mul(4, wrap))
+
+// Each descriptor's releasing task, or null, for `deadlineCode`.
+fn jobSlot(fd: int32) -> Addr:
+  rt.global(Addr, 3, "lsc.stdio.release_job").offset(int(fd).mul(8, wrap))
+
+// The milliseconds of the monotonic clock, the waits' (`lsc.mono_ns`), or
+// -1 where it can't be read: `clock.monoNs()` answers 0 for that.
+fn nowMs() -> int:
+  ns = monoNs()
+  if ns <= 0: return -1
+  ns / 1000000
+
+// What is left of `deadline` in milliseconds. `noDeadline` and 0, which
+// has passed (a release of 0 ms), need no clock (as streams.lsc's
+// `deadlineOf`); any other deadline where the clock can't be read gives
+// `clockLost`, never a guessed time.
+fn leftOf(deadline: int) -> int:
+  if deadline == noDeadline() or deadline == 0 or deadline == clockLost(): return deadline
+  current = nowMs()
+  if current < 0: return clockLost()
+  deadline.sub(current, saturate)
+
+// `leftOf`'s answer for a clock that can't be read: below any time left
+// of a real deadline, which is at least minus the clock's own reading.
+fn clockLost() -> int:
+  -9223372036854775807
+
+// Each descriptor's mark that its release found the clock unreadable (1),
+// set by `deadlineCode` under the print mutex, for `releaseBefore`.
+fn clockLostSlot(fd: int32) -> Addr:
+  rt.global(int32, 3, "lsc.stdio.release_clock_lost").offset(int(fd).mul(4, wrap))
+
+// `fd`'s held line dropped, never written, where its print mutex is free
+// at once (`lsc.scrub_drop_held`, which wants it held); else it stays
+// held for the mutex's holder's release, and nothing of it is written
+// here.
+fn dropHeldNow(fd: int32):
+  if printTrylock(fd) == 0: return
+  scrubDropHeld(fd)
+  printUnlockPlain(fd)
+
+// runtime/scrub.lsc's: `fd`'s held tail dropped, never written. The caller
+// holds `fd`'s print mutex.
+@extern("lsc.scrub_drop_held")
+fn scrubDropHeld(fd: int32)
+
+@extern("lsc.scrub_held_or_owed")
+fn scrubHeldOrOwed(fd: int32) -> bool
+
+// The scrub's Stream-kind writer for a release with a deadline or a stop
+// (`lsc.scrub_release_paying`), called once for each piece the release
+// writes: how many of the `length` bytes at `data` `fd` took, at most 512
+// after a poll for room within `fd`'s one absolute deadline; 0 when it had
+// no room by then, or once the releasing task was asked to stop; or a
+// negated error number. The deadline is one budget for every call of the
+// release: once a positive deadline has passed during a descriptor's
+// release, no later call makes another attempt; a descriptor whose release
+// starts after it has passed receives one nonwaiting attempt shared by all
+// its callbacks (`lateSlot`). So a descriptor that keeps draining a little
+// at a time can't stretch the release a chunk at a time past it. That late
+// attempt polls without waiting, but its write waits up to 10 ms for the
+// readiness lock (`writeWithoutWait`), where any other attempt with no
+// time left has one try: a thread that holds the lock for a moment then
+// would otherwise make the late release send nothing, and lose the held
+// line, such as the last one before a SIGTERM exit. A release of 0 ms
+// (`immediateSlot`) waits for nothing, so each of its calls makes one
+// attempt that waits for nothing, a poll of 0 and its write: what the
+// descriptor takes now goes out, so a read of 0 shows its prompt where
+// there is room. For a task the poll waits 10 ms at a time, its stop
+// checked between. Each write but a regular file's is made with the
+// descriptor nonblocking for that write alone (`writeWithoutWait`), so a
+// writer that refills a shared pipe between the poll and the write, such
+// as a child on the same standard error, can't block it past the deadline,
+// and neither can a descriptor whose poll promises less room than the
+// write needs, such as an eventfd; the lock for that takes at most what is
+// left of the deadline, or 10 ms for the late attempt. The deadline bounds
+// readiness and mutex waits, but for that late lock wait; regular-file
+// writes and device operations that do not honor O_NONBLOCK can still
+// block in the kernel. After poll reports an error or hang-up, the writer
+// attempts the write so a broken pipe can report EPIPE, and its 141, as
+// every other route does, not EIO.
+fn deadlineCode(fd: int32, data: Addr, length: int) -> int:
+  deadline = deadlineSlot(fd).load(int)
+  immediate = immediateSlot(fd).load(int32) != 0
+  job = jobSlot(fd).load(Addr)
+  // The pollfd: the descriptor, then POLLOUT (4) and the returned events.
+  events = rt.frame(int, 1)
+  events.storeAligned(int32, fd)
+  events.offset(4).storeAligned(uint16, 4)
+  let first = true
+  let late_try = false
+  while true:
+    if stopAsked(job): return 0
+    let left = leftOf(deadline)
+    // A clock that can't be read ends the release at once, with no
+    // attempt (`leftOf`): `releaseBefore` drops what is still held;
+    // what this release moved to the owed output stays owed.
+    if left == clockLost():
+      clockLostSlot(fd).store(int32, 1)
+      return 0
+    if left <= 0:
+      // A release of 0 ms: one nonwaiting attempt in each call. A release
+      // that started late: one in all its calls together (`lateSlot`).
+      let allowed = immediate and first
+      if not allowed and first and lateSlot(fd).load(int32) == 1:
+        lateSlot(fd).store(int32, 0)
+        now allowed = true
+        now late_try = true
+      if not allowed: return 0
+      now left = 0
+    now first = false
+    // 10 ms at a time for a task, its stop checked between, and for any
+    // deadline that needs the clock, so a clock lost meanwhile ends the
+    // wait within 10 ms (`leftOf`).
+    if (not job.isNull() or deadline != noDeadline()) and left > 10:
+      now left = 10
+    events.offset(6).storeAligned(uint16, 0)
+    polled = systemPoll(events, 1, left.to(int32, saturate))
+    if polled == 0: continue
+    if polled < 0:
+      if polled != -4: return polled
+      continue
+    let piece = length
+    if piece > 512: now piece = 512
+    budget = leftOf(deadline)
+    if budget == clockLost():
+      clockLostSlot(fd).store(int32, 1)
+      return 0
+    // The late attempt's lock: up to 10 ms, its one wait.
+    written = writeWithoutWait(fd, data, piece, if late_try and budget < 10: 10 else: budget)
+    if written > 0: return written
+    if written == 0: return -5
+    if written != -4 and written != again(): return written
+    // No room after all: a hang-up with no error to name is EIO's; else
+    // the poll waits again, within the same deadline.
+    if events.offset(6).loadAligned(uint16).bitAnd(56) != 0:
+      return -5
+  0
+
+// One write of the `length` bytes at `data` to `fd` (runtime/streams.lsc,
+// `stdioWriteNow`; it can still block in the kernel for a regular file or
+// a device that does not honor O_NONBLOCK): a regular file's as it is, any
+// other type's with the open file description's O_NONBLOCK for the write
+// alone, set and given back under the readiness lock that a standard
+// Stream's start and its first read or write take, and left on only where
+// that Stream's first read or write has made its descriptor nonblocking
+// (`stdioNonblocking`, `standardStreamNonblocking`). That lock is
+// waited for at most `budget` milliseconds, what is left of the release's
+// deadline, or 10 for a release's late attempt (`deadlineCode`), and 10 at
+// most. Where the flags can't be read or the lock taken, no write is made,
+// and the answer is EAGAIN's, no room.
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn writeWithoutWait(fd: int32, data: Addr, length: int, budget: int) -> int:
+  stdioWriteNow(fd, data, length, budget)
+
+@extern("lsc.stdio_write_now")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn stdioWriteNow(fd: int32, data: Addr, length: int, budget: int) -> int
+
+// Bare metal's console never blocks a write (runtime/freestanding.lsc).
+@target("none-arm64")
+fn writeWithoutWait(fd: int32, data: Addr, length: int, budget: int) -> int:
+  systemWrite(fd, data, length.to(uint64, wrap))
+
+// The first release refused during the run (`releaseHeld`,
+// `releaseBefore`) as `refusalWord` gives it, or 0; `exitStatus`
+// attempts its note only when no stderr write failure has been recorded.
+fn refusedRelease() -> Addr:
+  rt.global(int32, 1, "lsc.stdio.refused_release")
+
+// "a write to standard "
+fn noteStart() -> Addr:
+  rt.table(
+    uint8,
+    [97, 32, 119, 114, 105, 116, 101, 32, 116, 111, 32, 115, 116, 97, 110, 100, 97, 114, 100, 32]
+  )
+
+// "output"
+fn outputName() -> Addr:
+  rt.table(uint8, [111, 117, 116, 112, 117, 116])
+
+// "error"
+fn errorName() -> Addr:
+  rt.table(uint8, [101, 114, 114, 111, 114])
+
+// " failed: IoError: "
+fn noteMiddle() -> Addr:
+  rt.table(
+    uint8,
+    [32, 102, 97, 105, 108, 101, 100, 58, 32, 73, 111, 69, 114, 114, 111, 114, 58, 32]
+  )
+
+// "\n"
+fn lineEnd() -> Addr:
+  rt.table(uint8, [10])
+
+// Writes all of `data` to `fd` as runtime/print.lsc's `lsc.write_fd` does,
+// again on EINTR and after a poll for room on EAGAIN, but records nothing:
+// any other error loses the rest. Its code: 0 when every byte is written,
+// else the failed write's or poll's negated error number, or 1 for a write
+// of nothing or a hang-up, which name none.
+fn writeQuiet(fd: int32, data: Addr, length: int) -> int:
+  writeWithin(fd, data, length, -1)
+
+// `writeQuiet` whose each poll for room waits at most `stall` milliseconds
+// (-1 for no bound): a poll that finds none in that time ends the write
+// with `stalledCode()`, the rest unwritten (`exitCode`).
+fn writeWithin(fd: int32, data: Addr, length: int, stall: int32) -> int:
+  // The pollfd: the descriptor, then POLLOUT (4) and the returned events.
+  events = rt.frame(int, 1)
+  events.storeAligned(int32, fd)
+  events.offset(4).storeAligned(uint16, 4)
+  let offset = 0
+  while offset < length:
+    written = systemWrite(fd, data.offset(offset), length.sub(offset, wrap).to(uint64, wrap))
+    if written > 0:
+      now offset = offset.add(written, wrap)
+    elif written != -4:
+      if written != again(): return (if written == 0: 1 else: written)
+      events.offset(6).storeAligned(uint16, 0)
+      polled = systemPoll(events, 1, stall)
+      if polled < 0 and polled != -4: return polled
+      if polled == 0: return stalledCode()
+      // An error or a hang-up: the next write names it (EPIPE for a pipe
+      // whose reader has gone, so its 141 stays); one that still finds no
+      // room after it ends the write, naming none.
+      if polled > 0 and events.offset(6).loadAligned(uint16).bitAnd(56) != 0:
+        again_written = systemWrite(
+          fd
+          data.offset(offset)
+          length.sub(offset, wrap).to(uint64, wrap)
+        )
+        if again_written > 0:
+          now offset = offset.add(again_written, wrap)
+        elif again_written == 0 or again_written == again() or again_written == -4:
+          return 1
+        else:
+          return again_written
+  0

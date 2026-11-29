@@ -1,0 +1,416 @@
+// integrity_check: sqlite3BtreeIntegrityCheck at 3.54.0, with its
+// messages word for word, so the engine checks its own files as real
+// SQLite would. It checks the freelist, each tree's pages (cell bounds,
+// rowid order, overflow chains, equal depth, and that cells, freeblocks
+// and fragments cover each page exactly once), that no page is used
+// twice, and that every page is used. Index order is not checked here; as
+// in SQLite, that is the VM's part of integrity_check.
+
+// What a check found: the number of errors, their messages joined by
+// "\n" ("" for none), and for each root the entries in its tree (aCnt):
+// the cells of its leaves, and of its interior pages too for an index.
+pub struct Integrity:
+  n_err: int
+  message: str
+  counts: List<int>
+
+// The prefixes of checkAppendMsg (IntegrityCk.zPfx).
+fn pfxNone() -> int:
+  0
+
+fn pfxFreelist() -> int:
+  1
+
+fn pfxTreePage() -> int:
+  2
+
+fn pfxTreeCell() -> int:
+  3
+
+fn pfxRightChild() -> int:
+  4
+
+// The pointer-map entry types (btreeInt.h).
+fn ptrmapRootPage() -> int:
+  1
+
+fn ptrmapFreePage() -> int:
+  2
+
+fn ptrmapOverflow1() -> int:
+  3
+
+fn ptrmapOverflow2() -> int:
+  4
+
+fn ptrmapBtree() -> int:
+  5
+
+// IntegrityCk.
+struct Ck:
+  n_ck_page: int
+  // aPgRef: one bit per page.
+  mut refs: Bytes
+  mut mx_err: int
+  mut n_err: int
+  mut msg: str
+  mut pfx: int
+  mut v0: int
+  mut v1: int
+  mut v2: int
+  mut n_above: int
+  mut n_row: int
+
+fn u32Wrap(v: int) -> int:
+  v.bitAnd(0xffffffff)
+
+// checkAppendMsg: a message, after the current prefix; none once mx_err
+// is spent.
+fn appendMsg(mut ck: Ck, text: str):
+  if ck.mx_err <= 0: return
+  now ck.mx_err = ck.mx_err.sub(1, saturate)
+  now ck.n_err = ck.n_err.add(1, saturate)
+  let m = ck.msg
+  if m != "": now m = m + "\n"
+  if ck.pfx == pfxFreelist():
+    now m = m + "Freelist: "
+  elif ck.pfx == pfxTreePage():
+    now m = m + f'Tree ${ck.v0} page ${ck.v1}: '
+  elif ck.pfx == pfxTreeCell():
+    now m = m + f'Tree ${ck.v0} page ${ck.v1} cell ${ck.v2}: '
+  elif ck.pfx == pfxRightChild():
+    now m = m + f'Tree ${ck.v0} page ${ck.v1} right child: '
+  now ck.msg = m + text
+
+fn referenced(ck: Ck, pgno: int) -> bool:
+  b = ck.refs.get(pgno / 8) ?: uint8(0)
+  b.to(int, wrap).shiftRight(pgno % 8).bitAnd(1) != 0
+
+fn setReferenced(mut ck: Ck, pgno: int):
+  i = pgno / 8
+  b = (ck.refs.get(i) ?: uint8(0)).to(int, wrap).bitOr(1.shiftLeft(pgno % 8, wrap))
+  mut r = ck.refs
+  now ck.refs = Bytes.withCapacity(0)
+  ok = now r.set(i, b.to(uint8, wrap))
+  now ck.refs = r
+
+// checkRef: true, with a message, for a page out of range or seen before.
+fn checkRef(mut ck: Ck, pgno: int) -> bool:
+  if pgno > ck.n_ck_page or pgno == 0:
+    appendMsg(mut ck, f'invalid page number ${pgno}')
+    return true
+  if referenced(ck, pgno):
+    appendMsg(mut ck, f'2nd reference to page ${pgno}')
+    return true
+  setReferenced(mut ck, pgno)
+  false
+
+// PTRMAP_PAGENO: the pointer-map page that holds page pgno's entry.
+fn ptrmapPage(g: Geometry, pgno: int) -> int:
+  if pgno < 2: return 0
+  per = g.usable / 5 + 1
+  ret = ((pgno - 2) / per).mul(per, saturate).add(2, saturate)
+  if ret == pendingPage(g): return ret.add(1, saturate)
+  ret
+
+// ptrmapGet: page key's entry, its type and parent. Rc(11) for an entry
+// before its map page or of no known type.
+fn ptrmapGet(mut bt: Btree, key: int) -> (int, int) | Rc:
+  map = ptrmapPage(bt.g, key)
+  d = now bt.raw(map)
+  if d is Rc: return d
+  offset = key.sub(map, saturate).sub(1, saturate).mul(5, saturate)
+  if offset < 0: return Rc(code: 11)
+  t = u8At(d, offset)
+  parent = u32At(d, offset.add(1, saturate))
+  if t < 1 or t > 5: return Rc(code: 11)
+  return (t, parent)
+
+// checkPtrmap.
+fn checkPtrmap(mut bt: Btree, mut ck: Ck, child: int, t: int, parent: int):
+  r = ptrmapGet(mut bt, child)
+  if r is Rc:
+    appendMsg(mut ck, f'Failed to read ptrmap key=${child}')
+  else:
+    (got_t, got_parent) = r
+    if got_t != t or got_parent != parent:
+      appendMsg(
+        mut ck
+        f'Bad ptr map entry key=${child} expected=(${t},${parent}) got=(${got_t},${got_parent})'
+      )
+
+// checkList: the freelist, or an overflow chain, from page first, which
+// should hold n pages. The count is a u32 in SQLite, and wraps as one.
+fn checkList(mut bt: Btree, mut ck: Ck, free: bool, first: int, n: int):
+  let pg = first
+  let left = n
+  expected = n
+  errs_at_start = ck.n_err
+  while pg != 0 and ck.mx_err > 0:
+    seen = checkRef(mut ck, pg)
+    if seen: break
+    now left = u32Wrap(left.sub(1, wrap))
+    got = now bt.raw(pg)
+    if got is Rc:
+      appendMsg(mut ck, f'failed to get page ${pg}')
+      break
+    if free:
+      k = u32At(got, 4)
+      if bt.auto_vacuum: checkPtrmap(mut bt, mut ck, pg, ptrmapFreePage(), 0)
+      if k > bt.g.usable / 4 - 2:
+        appendMsg(mut ck, f'freelist leaf count too big on page ${pg}')
+        now left = u32Wrap(left.sub(1, wrap))
+      else:
+        let i = 0
+        while i < k:
+          leaf = u32At(got, 8 + 4 * i)
+          if bt.auto_vacuum: checkPtrmap(mut bt, mut ck, leaf, ptrmapFreePage(), 0)
+          r = checkRef(mut ck, leaf)
+          now i = i + 1
+        now left = u32Wrap(left.sub(k, wrap))
+    elif bt.auto_vacuum and left > 0:
+      checkPtrmap(mut bt, mut ck, u32At(got, 0), ptrmapOverflow2(), pg)
+    now pg = u32At(got, 0)
+  if left != 0 and errs_at_start == ck.n_err:
+    what = if free: "size" else: "overflow list length"
+    appendMsg(mut ck, f'${what} is ${u32Wrap(expected.sub(left, wrap))} but should be ${expected}')
+
+// What checkTreePage gives back: the depth, and the smallest rowid.
+struct Sub:
+  depth: int
+  min_key: int
+
+// checkTreePage: page pgno and the tree below it. It gives the page's
+// depth above the leaves (0 for a leaf), and the smallest rowid in it, or
+// max_key where the check stopped short. `max_key` is the largest rowid
+// the page may hold.
+fn checkTreePage(mut bt: Btree, mut ck: Ck, pgno: int, max_key_in: int) -> Sub:
+  if ck.mx_err <= 0 or pgno == 0: return Sub(depth: 0, min_key: max_key_in)
+  seen = checkRef(mut ck, pgno)
+  if seen: return Sub(depth: 0, min_key: max_key_in)
+  g = bt.g
+  usable = g.usable
+  saved_pfx = ck.pfx
+  saved_v1 = ck.v1
+  saved_v2 = ck.v2
+  now ck.pfx = pfxTreePage()
+  now ck.v1 = pgno
+  now ck.n_above = ck.n_above.add(1, saturate)
+  let depth = -1
+  let max_key = max_key_in
+  let min_key = max_key_in
+  got = now bt.raw(pgno)
+  if got is Rc:
+    appendMsg(mut ck, f'unable to get the page. error code=${got.code}')
+  elif ck.n_above > maxDepth():
+    appendMsg(mut ck, f'btree depth exceeds ${maxDepth()}')
+  else:
+    dp = decodePage(g, pgno, got)
+    if dp is Rc:
+      appendMsg(mut ck, f'btreeInitPage() returns error code ${dp.code}')
+    else:
+      fs = freeSpace(g, dp)
+      if fs is Rc:
+        appendMsg(mut ck, "free space corruption")
+      else:
+        r = checkCells(mut bt, mut ck, dp, max_key)
+        now depth = r.depth
+        now min_key = r.min_key
+  now ck.pfx = saved_pfx
+  now ck.v1 = saved_v1
+  now ck.v2 = saved_v2
+  now ck.n_above = ck.n_above.sub(1, saturate)
+  Sub(depth: depth.add(1, saturate), min_key: min_key)
+
+// checkTreePage from "Set up for cell analysis" on, for a page that
+// decoded: the depth below it (-1 for a leaf) and its smallest rowid.
+fn checkCells(mut bt: Btree, mut ck: Ck, p: Page, max_key_in: int) -> Sub:
+  g = bt.g
+  usable = g.usable
+  data = p.data
+  hdr = p.hdr
+  pgno = p.pgno
+  now ck.pfx = pfxTreeCell()
+  content = u16NotZero(data, hdr + 5)
+  n_cell = p.n_cell
+  if p.leaf or not p.int_key: now ck.n_row = ck.n_row.add(n_cell, saturate)
+  cell_start = if p.leaf: hdr + 8 else: hdr + 12
+  let depth = -1
+  let max_key = max_key_in
+  let key_can_be_equal = true
+  let cover = true
+  let mut spans: List<int> = []
+  if not p.leaf:
+    right = u32At(data, hdr + 8)
+    if bt.auto_vacuum:
+      now ck.pfx = pfxRightChild()
+      checkPtrmap(mut bt, mut ck, right, ptrmapBtree(), pgno)
+    sub = checkTreePage(mut bt, mut ck, right, max_key)
+    now depth = sub.depth
+    now max_key = sub.min_key
+    now key_can_be_equal = false
+  let i = n_cell.sub(1, saturate)
+  while i >= 0 and ck.mx_err > 0:
+    now ck.v2 = i
+    pc = u16At(data, cell_start + 2 * i)
+    now i = i.sub(1, saturate)
+    if pc < content or pc > usable - 4:
+      appendMsg(mut ck, f'Offset ${pc} out of range ${content}..${usable.sub(4, saturate)}')
+      now cover = false
+      continue
+    info = parseCell(g, p, pc)
+    if pc.add(info.n_size, saturate) > usable:
+      appendMsg(mut ck, "Extends off end of page")
+      now cover = false
+      continue
+    if info.n_payload != 0 and u8At(data, info.payload) < 2:
+      appendMsg(mut ck, "Bad cell header size")
+      now cover = false
+      continue
+    if p.int_key:
+      if (
+        (key_can_be_equal and info.key > max_key)
+        or (not key_can_be_equal and info.key >= max_key)
+      ):
+        appendMsg(mut ck, f'Rowid ${info.key} out of order')
+      now max_key = info.key
+      now key_can_be_equal = false
+    if info.n_payload > info.n_local:
+      n_page = u32Wrap(info.n_payload.sub(info.n_local, wrap).add(usable - 5, wrap)) / (usable - 4)
+      ovfl = u32At(data, pc.add(info.n_size, saturate).sub(4, saturate))
+      if bt.auto_vacuum: checkPtrmap(mut bt, mut ck, ovfl, ptrmapOverflow1(), pgno)
+      checkList(mut bt, mut ck, false, ovfl, n_page)
+    if not p.leaf:
+      child = u32At(data, pc)
+      if bt.auto_vacuum: checkPtrmap(mut bt, mut ck, child, ptrmapBtree(), pgno)
+      sub = checkTreePage(mut bt, mut ck, child, max_key)
+      now max_key = sub.min_key
+      now key_can_be_equal = false
+      if sub.depth != depth:
+        appendMsg(mut ck, "Child page depth differs")
+        now depth = sub.depth
+    else:
+      now spans.push(pc.shiftLeft(16, wrap).bitOr(pc.add(info.n_size, saturate).sub(1, saturate)))
+  now ck.pfx = pfxNone()
+  if cover and ck.mx_err > 0:
+    if not p.leaf:
+      now spans = []
+      let j = n_cell.sub(1, saturate)
+      while j >= 0:
+        pc = u16At(data, cell_start + 2 * j)
+        size = cellSize(g, p, pc)
+        now spans.push(pc.shiftLeft(16, wrap).bitOr(pc.add(size, saturate).sub(1, saturate)))
+        now j = j.sub(1, saturate)
+    let fb = u16At(data, hdr + 1)
+    let steps = 0
+    while fb > 0 and steps <= g.page_size:
+      size = u16At(data, fb + 2)
+      now spans.push(fb.shiftLeft(16, wrap).bitOr(fb.add(size, saturate).sub(1, saturate)))
+      now fb = u16At(data, fb)
+      now steps = steps + 1
+    coverage(mut ck, spans.sorted(), content, usable, u8At(data, hdr + 7), pgno)
+  Sub(depth: depth, min_key: max_key)
+
+// The coverage check: the spans of cells and freeblocks, each (first byte
+// << 16) | last byte, taken in order as SQLite's min-heap gives them. An
+// overlap is an error; the gaps between them are fragments, and their sum
+// must be the header's count. An overlap stops the count, and the count is
+// still checked if the overlap was the last span, as then the heap is
+// empty in SQLite too.
+fn coverage(
+  mut ck: Ck
+  spans: List<int>
+  content: int
+  usable: int
+  frag_in_header: int
+  pgno: int
+):
+  let n_frag = 0
+  let prev = content.sub(1, saturate)
+  let left = spans.length()
+  for x in spans:
+    now left = left.sub(1, saturate)
+    first = x.shiftRight(16)
+    if prev.bitAnd(0xffff) >= first:
+      appendMsg(mut ck, f'Multiple uses for byte ${first} of page ${pgno}')
+      break
+    now n_frag = u32Wrap(n_frag.add(first, wrap).sub(prev.bitAnd(0xffff), wrap).sub(1, wrap))
+    now prev = x
+  now n_frag = u32Wrap(n_frag.add(usable, wrap).sub(prev.bitAnd(0xffff), wrap).sub(1, wrap))
+  if left == 0 and n_frag != frag_in_header:
+    appendMsg(
+      mut ck
+      f'Fragmentation of ${n_frag} bytes reported as ${frag_in_header} on page ${pgno}'
+    )
+
+// sqlite3BtreeIntegrityCheck. `roots` are the trees to check; a first
+// root of 0 makes it partial, as for one table: then the freelist is
+// checked only if the next root is 1, and unused pages are not looked
+// for. At most mx_err messages are kept.
+/// internal to lib/sqlite; not a stable API
+pub fn integrityCheck(mut bt: Btree, roots: List<int>, mx_err: int) -> Integrity | Rc:
+  if bt.trans < 1: return Rc(code: 21)
+  let partial = false
+  let freelist = true
+  if (roots.get(0) ?: 1) == 0:
+    now partial = true
+    if (roots.get(1) ?: 0) != 1: now freelist = false
+  n_ck_page = bt.n_page
+  mut counts: List<int> = []
+  if n_ck_page == 0:
+    for r in roots:
+      now counts.push(0)
+    return Integrity(n_err: 0, message: "", counts: counts)
+  mut refs = Bytes.withCapacity(n_ck_page / 8 + 1)
+  while refs.length() < n_ck_page / 8 + 1:
+    now refs.push(uint8(0))
+  mut ck = Ck(
+    n_ck_page: n_ck_page
+    refs: refs
+    mx_err: mx_err
+    n_err: 0
+    msg: ""
+    pfx: pfxNone()
+    v0: 0
+    v1: 0
+    v2: 0
+    n_above: 0
+    n_row: 0
+  )
+  pending = pendingPage(bt.g)
+  if pending <= n_ck_page: setReferenced(mut ck, pending)
+  page1 = bt.page1
+  if freelist:
+    now ck.pfx = pfxFreelist()
+    checkList(mut bt, mut ck, true, u32At(page1, 32), u32At(page1, 36))
+    now ck.pfx = pfxNone()
+  if not partial:
+    if bt.auto_vacuum:
+      let mx = 0
+      for r in roots:
+        if r > mx: now mx = r
+      in_header = u32At(page1, 52)
+      if mx != in_header:
+        appendMsg(mut ck, f'max rootpage (${mx}) disagrees with header (${in_header})')
+    elif u32At(page1, 64) != 0:
+      appendMsg(mut ck, "incremental_vacuum enabled with a max rootpage of zero")
+  for root in roots:
+    if ck.mx_err <= 0:
+      now counts.push(0)
+      continue
+    now ck.n_row = 0
+    if root != 0:
+      if bt.auto_vacuum and root > 1 and not partial:
+        checkPtrmap(mut bt, mut ck, root, ptrmapRootPage(), 0)
+      now ck.v0 = root
+      r = checkTreePage(mut bt, mut ck, root, 9223372036854775807)
+    now counts.push(ck.n_row)
+  if not partial:
+    let i = 1
+    while i <= n_ck_page and ck.mx_err > 0:
+      used = referenced(ck, i)
+      is_map = bt.auto_vacuum and ptrmapPage(bt.g, i) == i
+      if not used and not is_map: appendMsg(mut ck, f'Page ${i}: never used')
+      if used and is_map: appendMsg(mut ck, f'Page ${i}: pointer map referenced')
+      now i = i.add(1, saturate)
+  Integrity(n_err: ck.n_err, message: ck.msg, counts: counts)

@@ -1,0 +1,570 @@
+// lsc/outbox_durable: the durable form of lsc/outbox's `Outbox<T>`, kept as a log in a folder
+// that any number of processes share, on lsc/store. Native only.
+//
+// Files in `<dir>`:
+//
+//   .lock             lsc/store's lock (flock, with the holder record): one
+//                     transaction at a time, held for milliseconds
+//   outbox.log        lsc/store's append log: one `EvOffer<T> | EvOther` per
+//                     line (events.lsc), replayed through the outbox's own
+//                     methods
+//   .claim-<id>       one per attempt in flight (+ .claim-<id>.holder): held
+//                     (flock) by the process that is sending, for as long as
+//                     the request is out
+//
+// A transaction (`begin` ... `end`):
+//
+//   1. takeLock(.lock), waiting up to `wait_ms`;
+//   2. openTypedLog, which replays the whole log, or with `begin`'s `from`
+//      (an earlier `Txn.cache`) only what follows its mark unless a
+//      compaction replaced the file;
+//   3. every attempt in the log with no settle after it is tried with
+//      `takeLock(.claim-<id>, timeout_ms: 0)`: Busy puts its id in `live`;
+//      a successful take means its claimer died, and the lock is let go and
+//      its file and holder record removed here, under .lock. (Not
+//      `peekLock`: that reads a lock held from another pid namespace, such
+//      as a container or a unit with private pids, as Free and would free a
+//      live claim; a take asks the kernel directly and has no such limit.
+//      There is still no pid to judge.);
+//   4. foldEvents(values, live): a dead attempt is uncertain and its group is
+//      free; a live one keeps its entry marked and its group busy;
+//   5. the caller's changes, each applied to the outbox and recorded as an
+//      event (the methods of `Txn`);
+//   6. one batch appended, waiting for Synced (`end`). Once it is Synced the
+//      events are durable and `end` is a success (`Committed`), whatever
+//      comes after: when compaction is due a snapshot (`snapshotEvents`) is
+//      compacted through the same writer and awaited, then the writer is
+//      stopped and its task awaited, and only then is .lock released. A
+//      failure of the compaction or of the writer's stop does not undo the
+//      batch: it is `Committed.warning`. Only a batch that is not Synced is
+//      a `DurableError`, and the lock is released all the same.
+//
+// Compaction: with `Durable.limit_bytes` null, the log is compacted when it
+// is at least 64 KiB and at least twice the size of the snapshot of the
+// live outbox (so settled history is dropped, and the replay every
+// transaction pays stays small, while a large live state is not compacted
+// over and over). A number there is a fixed threshold, as lsc/store's.
+//
+// Claiming for a send, outside the lock: `Txn.claim` (or `claim`) runs
+// `claimDue`; for each entry it makes an attempt id (32 hex), takes
+// `.claim-<id>` with timeout 0 BEFORE the attempt is written, and writes
+// `EvAttempt`. The `Claimed` holds that lock: the caller makes its request
+// with no outbox lock held. `settleClaim` then, in a transaction, writes
+// `EvSettle` and `EvRelease`; only once that is synced and .lock is released
+// does it release the claim lock and remove its file. So an attempt is
+// either live (its claim is held), or settled in the log, or dead (the
+// claim was let go by the kernel: SIGKILL, crash, reboot, and the entry is
+// then uncertain and its group free on the next transaction). Between
+// `claim` and `settleClaim` nothing is held except the claim lock.
+// `EvSettle` carries the attempt id: a settle acts only on the entry still
+// marked with that attempt, so a repeated settle, or one from an attempt
+// whose key was claimed again after it died, writes nothing and is `Stale`.
+//
+// Crash cases:
+//   - before EvAttempt is synced: the claim lock goes with the process; the
+//     entry was never marked: it is claimed again.
+//   - after EvAttempt, before EvSettle: replay reads the attempt as dead,
+//     the entry uncertain (`Entry.uncertain`, shown in `Claimed.entry` when
+//     it is claimed again), its group free. The caller's policy decides
+//     (a CI service re-reads its source of truth; an app shows
+//     "Needs attention").
+//   - after EvSettle is synced, before the claim lock is released: the entry
+//     is settled; the stale claim file is harmless (its id is in no
+//     unsettled attempt).
+//   - a torn log tail is repaired by lsc/store's open, under .lock.
+// A transaction never waits for the network and the claim holder never
+// waits for .lock while sending, so neither blocks the other.
+//
+// Why `begin`/`end` and no closure: a block function can't hold `task`, and
+// the log's writer is a task that must end before the lock is released.
+// `end` or `abandon` must be called on every path: a `Txn` dropped with its
+// lock held keeps the lock until the process ends.
+
+import json
+import outbox.{Entry, EvAttempt, EvOffer, EvOther, EvPrune, EvRelease, EvSettle, EvSupersede, Offered, Outbox, Outcome, Policy, Settled, Stale, evOutcome, evPolicy, foldEvents, snapshotEvents}
+import store
+
+// A fault: the lock was busy past `wait_ms` (`busy`), a file could not be
+// read or written, or the log is broken.
+pub error struct DurableError:
+  message: str
+  busy: bool = false
+
+// A durable outbox's place and codec. `codec` is `json.codec<EvOffer<T> |
+// EvOther>()`, made where `T` is concrete. `name` is what the lock's holder
+// record says. `limit_bytes`: a fixed compaction threshold (null: the rule
+// in the module header, 2x the live snapshot, at least 64 KiB). `fault_compaction`
+// is a test seam: a compaction that is due reports a failure instead of running.
+pub struct Durable<T>:
+  dir: str
+  codec: json.Codec<EvOffer<T> | EvOther>
+  name: str
+  limit_bytes: int | null = null
+  fault_compaction: bool = false
+
+// The smallest log the default rule compacts, and the threshold handed to
+// lsc/store when that rule decides (so its own never fires).
+const min_compact_bytes = 65_536
+const no_store_limit = 1_000_000_000_000
+
+// What `end` gives once the batch is synced: `warning` is "" or what went
+// wrong after that (the compaction, the writer's stop). The events are
+// durable either way.
+pub struct Committed:
+  warning: str = ""
+
+// What `settleClaim` gives: `settled` as `Outbox.settle` (null when the key
+// is gone); `stale` when the attempt was not the entry's current one and
+// nothing was written; `warning` as `Committed`.
+// `cache` and `read_from_start` are its transaction's (`Txn`): pass `cache`
+// as the next `begin`'s, `claimFrom`'s or `settleClaim`'s `from`.
+pub struct Settlement<T>:
+  settled: Settled<T> | null = null
+  stale: bool = false
+  warning: str = ""
+  cache: Cache<T> | null = null
+  read_from_start: bool = true
+
+// What `claimFrom` gives: the attempts it claimed, its transaction's `cache`
+// and `read_from_start` (`Txn`), and `warning` (a compaction or writer stop
+// that failed after the claims synced, as `Committed.warning`), as
+// `Settlement`.
+pub struct Claims<T>:
+  claimed: List<Claimed<T>>
+  warning: str = ""
+  cache: Cache<T> | null = null
+  read_from_start: bool = true
+
+// An attempt this process has claimed for a send, holding its claim lock.
+// `entry` is as `claimDue` gave it (so `uncertain` says whether an earlier
+// attempt may have reached the far side).
+pub struct Claimed<T>:
+  entry: Entry<T>
+  attempt_id: str
+  held: store.Held
+
+fn logFormat() -> store.LogFormat:
+  store.LogFormat(name: "lsc/outbox", version: 1)
+
+// The file an attempt's claim lock lives in.
+pub fn claimPath(dir: str, attempt_id: str) -> str:
+  dir + "/.claim-" + attempt_id
+
+// The log as one transaction read it, for the next transaction in this
+// process (`begin`'s `from`): every event, and lsc/store's mark of where
+// the read ended. The next `begin` then reads only the events written
+// after the mark (its own transaction's included), or the whole log when
+// a compaction has replaced the file since.
+pub struct Cache<T>:
+  values: List<EvOffer<T> | EvOther>
+  mark: store.LogMark
+
+// A transaction in progress: `.lock` is held and `box` is the outbox as of
+// the lock. Change it only through the methods below, which record what they
+// do; `end` writes it.
+pub struct Txn<T>:
+  box: Outbox<T>
+  // The log as this transaction read it at `begin`, for the next `begin`
+  // (its `from`); null when lsc/store gave no mark.
+  cache: Cache<T> | null = null
+  // False when `begin` read only what followed its `from` mark; true when
+  // it read the whole log (no `from`, or a compaction since).
+  read_from_start: bool = true
+  events: List<EvOffer<T> | EvOther> = []
+  dir: str
+  name: str
+  main: store.Held
+  log: store.TypedLog<EvOffer<T> | EvOther>
+  good_bytes: int
+  auto_compact: bool
+  fault_compaction: bool = false
+
+  // `Outbox.offer`.
+  fn offer(mut self, e: Entry<T>) -> Offered:
+    r = now self.box.offer(e)
+    if r == .queued: now self.events.push(EvOffer(entry: e))
+    r
+
+  // `Outbox.supersede`.
+  fn supersede(mut self, group: str, by_key: str, now_ms: int):
+    now self.box.supersede(group, by_key, now_ms)
+    now self.events.push(EvSupersede(group: group, by_key: by_key, at_ms: now_ms))
+
+  // `Outbox.settleAttempt`: the entry is settled only if it is marked with
+  // `attempt_id`; otherwise nothing is changed or written and the result is
+  // `Stale`.
+  fn settleAttempt(
+    mut self
+    key: str
+    attempt_id: str
+    outcome: Outcome
+    now_ms: int
+    policy: Policy
+  ) -> Settled<T> | Stale:
+    r = now self.box.settleAttempt(key, attempt_id, outcome, now_ms, policy)
+    if r is Stale: return r
+    now self.events.push(
+      EvSettle(
+        key: key
+        attempt_id: attempt_id
+        outcome: evOutcome(outcome)
+        policy: evPolicy(policy)
+        at_ms: now_ms
+      )
+    )
+    r
+
+  // `Outbox.settle`, by key, for an entry no attempt of this log claimed
+  // (settleClaim uses `settleAttempt`). The event is written whatever came
+  // of it.
+  fn settle(mut self, key: str, outcome: Outcome, now_ms: int, policy: Policy) -> Settled<T> | null:
+    r = now self.box.settle(key, outcome, now_ms, policy)
+    now self.events.push(
+      EvSettle(key: key, outcome: evOutcome(outcome), policy: evPolicy(policy), at_ms: now_ms)
+    )
+    r
+
+  // `Outbox.prune`.
+  fn prune(mut self, shown: List<str>, now_ms: int, keep_ms: int):
+    now self.box.prune(shown, now_ms, keep_ms)
+    now self.events.push(EvPrune(shown: shown, now_ms: now_ms, keep_ms: keep_ms))
+
+  // `Outbox.release`.
+  fn release(mut self, group: str):
+    now self.box.release(group)
+    now self.events.push(EvRelease(group: group))
+
+  // Claims up to `limit` due entries (one per group) for sending outside the
+  // lock; see the module header. On an error nothing of this call stands: the
+  // claim locks taken are let go and the outbox is as it was.
+  fn claim[fs, clock, random](
+    mut self
+    now_ms: int
+    limit: int in 1..100_000 = 64
+  ) -> List<Claimed<T>> | DurableError:
+    saved = self.box
+    saved_events = self.events.length()
+    due = now self.box.claimDue(now_ms)
+    mut taken: List<Claimed<T>> = []
+    let failed: DurableError | null = null
+    let n = 0
+    for e in due:
+      if failed != null: break
+      if n >= limit:
+        now self.box.release(e.group)
+        continue
+      now n = n.add(1, saturate)
+      drawn <= random.hex(bytes: 16)
+      if drawn is IoError:
+        now failed = DurableError(message: "claim id: " + drawn.message)
+        break
+      id = drawn
+      got <= store.takeLock(claimPath(self.dir, id), self.name, timeout_ms: 0)
+      if got is store.Held:
+        now taken.push(Claimed(entry: e, attempt_id: id, held: got))
+        now self.box.markAttempt(e.key, id)
+        now self.events.push(EvAttempt(key: e.key, attempt_id: id, at_ms: now_ms))
+      elif got is store.Busy:
+        now failed = DurableError(message: "claim lock " + id + " is busy")
+      else:
+        now failed = DurableError(message: "claim lock: " + got.message)
+    if f := failed:
+      for c in taken:
+        _ <= dropClaim(self.dir, c)
+      now self.box = saved
+      now self.events = self.events.slice(0, saved_events) ?: []
+      return f
+    taken
+
+// Takes `.lock` (waiting up to `wait_ms`), replays the log and rebuilds the
+// outbox as the module header says. `end` or `abandon` follows.
+pub fn begin<T>[fs, clock](
+  d: Durable<T>
+  wait_ms: int in 0..86_400_000 = 5000
+  // An earlier transaction's `Txn.cache`, in this process: read only what
+  // was written since (Cache).
+  from: Cache<T> | null = null
+) -> Txn<T> | DurableError:
+  lock_path = d.dir + "/.lock"
+  held <= store.takeLock(lock_path, d.name, timeout_ms: wait_ms)
+  if held is store.Busy:
+    return DurableError(
+      message: f'${d.dir}: busy, held by ${store.holderWords(held.holder)}'
+      busy: true
+    )
+  if held is IoError: return DurableError(message: held.message)
+  opened <= store.openTypedLog(
+    d.dir
+    "outbox.log"
+    logFormat()
+    d.codec
+    clock.nowMs()
+    limit_bytes: d.limit_bytes ?: no_store_limit
+    from: if c := from: c.mark else: null
+  )
+  if opened is IoError:
+    _ <= store.releaseLock(held)
+    return DurableError(message: opened.message)
+  if opened is store.LogError:
+    _ <= store.releaseLock(held)
+    return DurableError(message: opened.message)
+  let values = opened.values
+  if c := from:
+    if not opened.replayed.from_start: now values = c.values.concat(opened.values)
+  live <= liveAttempts(d.dir, values)
+  if live is DurableError:
+    _ <= store.releaseLock(held)
+    return live
+  let cache: Cache<T> | null = null
+  if m := opened.replayed.mark: now cache = Cache(values: values, mark: m)
+  Txn(
+    box: foldEvents(values, live)
+    cache: cache
+    read_from_start: opened.replayed.from_start
+    dir: d.dir
+    name: d.name
+    main: held
+    log: opened.log
+    good_bytes: opened.replayed.good_bytes
+    auto_compact: d.limit_bytes == null
+    fault_compaction: d.fault_compaction
+  )
+
+// The ids of the attempts the log leaves unsettled whose claim is held; the
+// claim files of the dead ones, and any no unsettled attempt names, are
+// removed (under .lock). A settle ends the
+// attempt it names (a by-key one, with no id, ends the key's).
+fn liveAttempts<T>[fs, clock](
+  dir: str
+  values: List<EvOffer<T> | EvOther>
+) -> Set<str> | DurableError:
+  let mut pending: List<EvAttempt> = []
+  for ev in values:
+    if ev is EvAttempt:
+      now pending = pending.filter(a => a.key != ev.key)
+      now pending.push(ev)
+    elif ev is EvSettle:
+      if ev.attempt_id == "":
+        now pending = pending.filter(a => a.key != ev.key)
+      else:
+        now pending = pending.filter(a => a.attempt_id != ev.attempt_id)
+  mut live = Set<str>()
+  for a in pending:
+    path = claimPath(dir, a.attempt_id)
+    took <= store.takeLock(path, "outbox-liveness", timeout_ms: 0)
+    if took is IoError: return DurableError(message: took.message)
+    if took is store.Busy:
+      now live.add(a.attempt_id)
+    elif took is store.Held:
+      _ <= store.releaseLock(took)
+      _ <= fs.remove(path)
+      _ <= fs.remove(store.holderPath(path))
+  // Claim files no unsettled attempt names: a claimer died after its settle
+  // synced and before it dropped its claim. Still held (the claimer is
+  // between its settle and its drop) leaves it; any other is removed.
+  names <= fs.list(dir)
+  if names is List<str>:
+    for n in names:
+      if not n.startsWith(".claim-") or n.endsWith(".holder"): continue
+      if pending.any(a => ".claim-" + a.attempt_id == n): continue
+      path = dir + "/" + n
+      took <= store.takeLock(path, "outbox-liveness", timeout_ms: 0)
+      if took is store.Held:
+        _ <= store.releaseLock(took)
+        _ <= fs.remove(path)
+        _ <= fs.remove(store.holderPath(path))
+  live
+
+// Writes what the transaction recorded and lets `.lock` go (module header,
+// step 6). `Committed` once the batch is synced, whatever the compaction or
+// the release say after (`warning`); a `DurableError` only when it is not.
+pub fn end<T>[fs, task, clock](txn: Txn<T>) -> Committed | DurableError:
+  r <= commit(txn)
+  _ <= store.releaseLock(txn.main)
+  r
+
+// `end` with no task, for a caller that cannot hold `task` (the mail daemon's writers are
+// reached from callbacks): the batch is written in the caller by the log's
+// appendNow, from the log size `begin` replayed, while `.lock` is held, and
+// `.lock` is let go as `end` does. It never compacts: the log may grow
+// past its limit until a later `end`, by a caller that holds `task`, sees
+// the size (compactNow, or lsc/store's compact_due when
+// `Durable.limit_bytes` is set) and compacts. `Committed` once the batch is
+// synced; otherwise a `DurableError`, whose message says which:
+//   - the write or sync failed and the log was cut back: nothing of the
+//     batch is in it and the transaction did not commit; retry from a fresh
+//     `begin`;
+//   - "outcome uncertain": the cut-back failed too (store.NotAppended), so
+//     the batch may be in the log, now or after a crash. Replay with a fresh
+//     `begin` before trusting any state, and never append again on this
+//     `txn`;
+//   - "log error, nothing written" (store.LogError: the log is not the
+//     size `begin` replayed, or an event did not encode): nothing was
+//     written; retry from a fresh `begin`.
+// `fault` is for tests: the log's own fault switches (store.LogFault).
+pub fn endNow<T>[fs](txn: Txn<T>, fault: store.LogFault | null = null) -> Committed | DurableError:
+  r <= commitNow(txn, fault)
+  _ <= store.releaseLock(txn.main)
+  r
+
+fn commitNow<T>[fs](txn: Txn<T>, fault: store.LogFault | null) -> Committed | DurableError:
+  if txn.events.length() == 0: return Committed()
+  s <= txn.log.appendNow(txn.good_bytes, txn.events, fault: fault)
+  if s is store.Synced: return Committed()
+  if s is store.NotAppended:
+    return DurableError(
+      message: (
+        "outcome uncertain: "
+        + s.message
+        + " (replay with a fresh begin before relying on state)"
+      )
+    )
+  if s is store.LogError: return DurableError(message: "log error, nothing written: " + s.message)
+  DurableError(message: s.message)
+
+// Lets `.lock` go and writes nothing.
+pub fn abandon<T>[fs](txn: Txn<T>):
+  _ <= store.releaseLock(txn.main)
+
+// Whether the default rule compacts a log of `log_bytes` now: at least
+// `min_compact_bytes`, and at least twice the snapshot of the live outbox
+// (measured only once the log is that long, so a small log costs nothing).
+fn compactNow<T>(txn: Txn<T>, log_bytes: int) -> bool:
+  if log_bytes < min_compact_bytes: return false
+  let snap = 0
+  for v in snapshotEvents(txn.box):
+    t = txn.log.codec.encode(v)
+    if t is str: now snap = snap.add(t.length().add(1, saturate), saturate)
+  log_bytes >= snap.mul(2, saturate)
+
+fn commit<T>[fs, task, clock](txn: Txn<T>) -> Committed | DurableError:
+  if txn.events.length() == 0: return Committed()
+  w = txn.log.writer
+  mut stopper = w
+  h = task w.run(txn.good_bytes, fault: null)
+  let fail = ""
+  let warning = ""
+  s <= txn.log.append(txn.events)
+  if s is store.Synced:
+    due = if txn.auto_compact: compactNow(txn, s.log_bytes) else: s.compact_due
+    if due and txn.fault_compaction:
+      now warning = "compaction: injected fault"
+    elif due:
+      c <= txn.log.compactValues(snapshotEvents(txn.box))
+      if c is store.Full:
+        now warning = "compaction: " + c.message
+      elif c is store.Stopped:
+        now warning = "compaction: " + c.message
+      elif c is store.LogError:
+        now warning = "compaction: " + c.message
+      else:
+        done <= c.receive()
+        if done is IoError:
+          now warning = "compaction: " + done.message
+        elif done is null:
+          now warning = "compaction: the writer ended with no answer"
+  elif s is IoError:
+    now fail = s.message
+  elif s is store.Full:
+    now fail = s.message
+  elif s is store.Stopped:
+    now fail = s.message
+  else:
+    now fail = s.message
+  now stopper.stop()
+  ended <= h
+  if fail != "": return DurableError(message: fail)
+  if ended is IoError and warning == "": now warning = "the log writer: " + ended.message
+  Committed(warning: warning)
+
+// A transaction that only claims: due entries of each group, for sending.
+// `claimFrom` with no cache, giving only the claims.
+pub fn claim<T>[fs, task, clock, random](
+  d: Durable<T>
+  now_ms: int
+  limit: int in 1..100_000 = 64
+  wait_ms: int in 0..86_400_000 = 5000
+) -> List<Claimed<T>> | DurableError:
+  got <= claimFrom(d, now_ms, limit, wait_ms)
+  if got is DurableError: return got
+  got.claimed
+
+// `claim`, starting from `from` (`begin`'s: an earlier `Txn.cache`, or
+// `Claims.cache`, `Settlement.cache`, in this process, so only what was
+// written since is read), and giving back its transaction's cache with the
+// claims. On a `DurableError` keep using the cache you had: nothing was
+// written. (A second function rather than a new return type for `claim`,
+// so tools built by a released lsc that carries the older library keep
+// building: CI's pinned check.)
+pub fn claimFrom<T>[fs, task, clock, random](
+  d: Durable<T>
+  now_ms: int
+  limit: int in 1..100_000 = 64
+  wait_ms: int in 0..86_400_000 = 5000
+  from: Cache<T> | null = null
+) -> Claims<T> | DurableError:
+  began <= begin(d, wait_ms, from: from)
+  if began is DurableError: return began
+  mut txn = began
+  got <= now txn.claim(now_ms, limit)
+  if got is DurableError:
+    await abandon(txn)
+    return got
+  wrote <= end(txn)
+  // Synced is durable: the claims stand even if a compaction failed after
+  // it. Only a batch that never synced drops them.
+  if wrote is DurableError:
+    for c in got:
+      _ <= dropClaim(d.dir, c)
+    return wrote
+  Claims(
+    claimed: got
+    cache: txn.cache
+    read_from_start: txn.read_from_start
+    warning: wrote.warning
+  )
+
+// The attempt is over: in a transaction, `EvSettle` (with the attempt's id)
+// and `EvRelease`, and once those are synced and `.lock` is released, lets
+// the claim lock go and removes its file. If the entry is no longer marked
+// with this attempt (a repeated call, or the attempt was replaced after it
+// died), nothing is written, its group is left alone, the claim is dropped
+// and the result is `stale`. A `DurableError` means the batch was not
+// synced: nothing was written, the claim lock stays held, the attempt is
+// still live, and the call may be repeated (with the cache you had). A
+// failed compaction after a synced batch is `warning`, not an error. `from`
+// is `claimFrom`'s.
+pub fn settleClaim<T>[fs, task, clock](
+  d: Durable<T>
+  c: Claimed<T>
+  outcome: Outcome
+  policy: Policy
+  now_ms: int
+  wait_ms: int in 0..86_400_000 = 5000
+  from: Cache<T> | null = null
+) -> Settlement<T> | DurableError:
+  began <= begin(d, wait_ms, from: from)
+  if began is DurableError: return began
+  mut txn = began
+  r = now txn.settleAttempt(c.entry.key, c.attempt_id, outcome, now_ms, policy)
+  if r is Stale:
+    await abandon(txn)
+    _ <= dropClaim(d.dir, c)
+    return Settlement(stale: true, cache: txn.cache, read_from_start: txn.read_from_start)
+  now txn.release(c.entry.group)
+  wrote <= end(txn)
+  if wrote is DurableError: return wrote
+  _ <= dropClaim(d.dir, c)
+  Settlement(
+    settled: r
+    warning: wrote.warning
+    cache: txn.cache
+    read_from_start: txn.read_from_start
+  )
+
+fn dropClaim<T>[fs](dir: str, c: Claimed<T>) -> null | IoError:
+  r <= store.releaseLock(c.held)
+  path = claimPath(dir, c.attempt_id)
+  _ <= fs.remove(path)
+  _ <= fs.remove(store.holderPath(path))
+  r

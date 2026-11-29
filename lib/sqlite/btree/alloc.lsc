@@ -1,0 +1,271 @@
+// Pages for the writing side, as btree.c has them at 3.54.0: writing a
+// page through the pager; allocateBtreePage and freePage2 over the
+// freelist; and overflow chains, built by fillInCell and freed by
+// clearCellOverflow. Auto-vacuum's pointer map is not kept here: a write
+// to an auto-vacuum database is refused before it gets this far.
+
+import os
+import varint
+
+// PENDING_BYTE_PAGE: the page holding byte 2^30, which no B-tree uses.
+fn pendingPage(g: Geometry) -> int:
+  1073741824 / g.page_size + 1
+
+// sqlite3PagerWrite and the change, in one: page pgno is now `data`.
+// Every cursor reads its page again before its next use.
+fn store(mut bt: Btree, pgno: int, data: Bytes) -> null | Rc:
+  r = now bt.pg.put(pgno, data)
+  now bt.gen = bt.gen.add(1, saturate)
+  if r is os.Rc: return Rc(code: r.code)
+  if pgno == 1: now bt.page1 = data
+  null
+
+fn storePage(mut bt: Btree, p: Page) -> null | Rc:
+  store(mut bt, p.pgno, p.data)
+
+// The running write holds the write cursor's path: the pages in `up`,
+// root first, then page pgno.
+fn holdPath(mut bt: Btree, serial: int, up: List<Level>, pgno: int):
+  mut busy: List<int> = []
+  for lv in up:
+    now busy.push(lv.pgno)
+  if pgno > 0: now busy.push(pgno)
+  now bt.busy = busy
+  now bt.busy_serial = serial
+
+// A write with no cursor of its own (createTree, clearTree).
+fn holdNone(mut bt: Btree):
+  now bt.busy = []
+  now bt.busy_serial = 0
+
+fn holdMore(mut bt: Btree, pgno: int):
+  mut busy = bt.busy
+  now bt.busy = []
+  now busy.push(pgno)
+  now bt.busy = busy
+
+// A page with a reference besides the caller's, which btreeGetUnusedPage
+// and clearCellOverflow take as a corrupt file: one the running write
+// holds, or one on the path of another open cursor that has not saved
+// its position. Pages are values here, so these lists stand in for
+// SQLite's reference count.
+fn inUse(bt: Btree, pgno: int) -> bool:
+  for b in bt.busy:
+    if b == pgno: return true
+  for c in bt.cursors:
+    if c.serial == 0 or c.serial == bt.busy_serial or c.state == cursorFault(): continue
+    if c.page.pgno == pgno: return true
+    for lv in c.up:
+      if lv.pgno == pgno: return true
+  false
+
+// A page allocated for the caller to fill, and its bytes as they stand.
+struct Alloc:
+  pgno: int
+  data: Bytes
+
+// btreeGetUnusedPage: page pgno's bytes, for reuse. A page that held
+// nothing this transaction may need is not read (PAGER_GET_NOCONTENT).
+// A page still in use is a corrupt file's.
+fn unusedPage(mut bt: Btree, pgno: int, no_content: bool) -> Alloc | Rc:
+  if inUse(bt, pgno): return Rc(code: 11)
+  let r: Bytes | os.Rc = Bytes.withCapacity(0)
+  if no_content: now r = now bt.pg.getNoContent(pgno) else: now r = now bt.pg.get(pgno)
+  if r is os.Rc: return Rc(code: r.code)
+  Alloc(pgno: pgno, data: r)
+
+// btreeGetHasContent: whether page pgno was freed in this transaction,
+// or lies past the database's size when the first page was.
+fn hasContent(bt: Btree, pgno: int) -> bool:
+  bt.hc_size >= 0 and (pgno > bt.hc_size or bt.has_content.has(pgno))
+
+fn setHasContent(mut bt: Btree, pgno: int):
+  if bt.hc_size < 0: now bt.hc_size = bt.n_page
+  mut hc = bt.has_content
+  now bt.has_content = Map<int, bool>()
+  now hc[pgno] = true
+  now bt.has_content = hc
+
+// allocateBtreePage, BTALLOC_ANY: a page for the caller to fill. A
+// freelist page if there is one: of the first trunk's leaves, the one
+// nearest `nearby` (the first, when nearby is 0); the trunk itself when
+// it has none. Otherwise a new page at the end, past the pending-byte
+// page, and the header's database size grows with it.
+fn allocatePage(mut bt: Btree, nearby: int) -> Alloc | Rc:
+  got = now bt.raw(1)
+  if got is Rc: return got
+  mut page1 = got
+  mx = bt.n_page
+  n = u32At(page1, 36)
+  if n >= mx: return Rc(code: 11)
+  if n > 0:
+    put32(mut page1, 36, n - 1)
+    i_trunk = u32At(page1, 32)
+    if i_trunk > mx or i_trunk < 2: return Rc(code: 11)
+    // The trunk too is read by btreeGetUnusedPage.
+    if inUse(bt, i_trunk):
+      return Rc(code: 11)
+    t = now bt.raw(i_trunk)
+    if t is Rc: return t
+    mut trunk = t
+    k = u32At(trunk, 4)
+    if k == 0:
+      put32(mut page1, 32, u32At(trunk, 0))
+      w = store(mut bt, 1, page1)
+      if w is Rc: return w
+      return Alloc(pgno: i_trunk, data: trunk)
+    if k > bt.g.usable / 4 - 2: return Rc(code: 11)
+    let closest = 0
+    if nearby > 0:
+      let dist = (u32At(trunk, 8) - nearby).abs()
+      let i = 1
+      while i < k:
+        d2 = (u32At(trunk, i.mul(4, saturate).add(8, saturate)) - nearby).abs()
+        if d2 < dist:
+          now closest = i
+          now dist = d2
+        now i = i + 1
+    i_page = u32At(trunk, closest.mul(4, saturate).add(8, saturate))
+    if i_page > mx or i_page < 2: return Rc(code: 11)
+    if closest < k - 1:
+      put32(mut trunk, closest.mul(4, saturate).add(8, saturate), u32At(trunk, 4 + 4 * k))
+    put32(mut trunk, 4, k - 1)
+    w1 = store(mut bt, 1, page1)
+    if w1 is Rc: return w1
+    w2 = store(mut bt, i_trunk, trunk)
+    if w2 is Rc: return w2
+    return unusedPage(mut bt, i_page, not hasContent(bt, i_page))
+  let n_page = mx.add(1, saturate)
+  if n_page == pendingPage(bt.g): now n_page = n_page.add(1, saturate)
+  if n_page > 4294967294: return Rc(code: 13)
+  put32(mut page1, 28, n_page)
+  w = store(mut bt, 1, page1)
+  if w is Rc: return w
+  now bt.n_page = n_page
+  unusedPage(mut bt, n_page, true)
+
+// freePage2: page pgno onto the freelist. It becomes a leaf of the first
+// trunk if that has room (usableSize/4 - 8 leaves, as SQLite keeps it
+// for readers before 3.6.0), else the new first trunk.
+fn freePage(mut bt: Btree, pgno: int) -> null | Rc:
+  if pgno < 2 or pgno > bt.n_page: return Rc(code: 11)
+  got = now bt.raw(1)
+  if got is Rc: return got
+  mut page1 = got
+  n_free = u32At(page1, 36)
+  put32(mut page1, 36, n_free + 1)
+  let i_trunk = 0
+  if n_free != 0:
+    now i_trunk = u32At(page1, 32)
+    if i_trunk > bt.n_page or i_trunk < 2: return Rc(code: 11)
+    t = now bt.raw(i_trunk)
+    if t is Rc: return t
+    mut trunk = t
+    n_leaf = u32At(trunk, 4)
+    if n_leaf > bt.g.usable / 4 - 2: return Rc(code: 11)
+    if n_leaf < bt.g.usable / 4 - 8:
+      put32(mut trunk, 4, n_leaf + 1)
+      put32(mut trunk, 8 + 4 * n_leaf, pgno)
+      w1 = store(mut bt, 1, page1)
+      if w1 is Rc: return w1
+      w2 = store(mut bt, i_trunk, trunk)
+      if w2 is Rc: return w2
+      // A leaf's bytes are never read: commit need not write them.
+      now bt.pg.dontWrite(pgno)
+      setHasContent(mut bt, pgno)
+      return null
+  p = now bt.raw(pgno)
+  if p is Rc: return p
+  mut page = p
+  put32(mut page, 0, i_trunk)
+  put32(mut page, 4, 0)
+  put32(mut page1, 32, pgno)
+  w1 = store(mut bt, 1, page1)
+  if w1 is Rc: return w1
+  store(mut bt, pgno, page)
+
+// clearCellOverflow: the overflow chain of a cell on page p, freed. An
+// overflow page still in use, such as page p itself, is a corrupt
+// file's: freed, it would be both on the freelist and in a tree.
+fn clearOverflow(mut bt: Btree, p: Page, cell: int, info: CellInfo) -> null | Rc:
+  if info.n_local >= info.n_payload: return null
+  if cell.add(info.n_size, saturate) > bt.g.page_size: return Rc(code: 11)
+  let ovfl = u32At(p.data, cell.add(info.n_size, saturate).sub(4, saturate))
+  size = bt.g.usable - 4
+  let n = info.n_payload.sub(info.n_local, saturate).add(size - 1, saturate) / size
+  while n > 0:
+    now n = n - 1
+    if ovfl < 2 or ovfl > bt.n_page: return Rc(code: 11)
+    if ovfl == p.pgno or inUse(bt, ovfl): return Rc(code: 11)
+    let next = 0
+    if n > 0:
+      d = now bt.raw(ovfl)
+      if d is Rc: return d
+      now next = u32At(d, 0)
+    f = freePage(mut bt, ovfl)
+    if f is Rc: return f
+    now ovfl = next
+  null
+
+// The payload of a new entry: `data` and n_zero zero bytes after it.
+fn payloadByte(data: Bytes, i: int) -> uint8:
+  data.get(i) ?: uint8(0)
+
+// fillInCell: the cell for an entry on leaf p. A table cell is the
+// payload size, the rowid and the payload; an index cell, the size and
+// the key. A payload longer than the page's max_local keeps its first
+// bytes here and the rest on a chain of overflow pages, allocated here,
+// each one near the one before.
+fn fillInCell(mut bt: Btree, p: Page, rowid: int, data: Bytes, n_zero: int) -> Bytes | Rc:
+  n_payload = data.length().add(n_zero.max(0), saturate)
+  if n_payload > 2147483647: return Rc(code: 18)
+  mut cell = Bytes.withCapacity(n_payload.min(p.max_local).add(24, saturate))
+  appendZeros(mut cell, p.child)
+  varint.putVarint(mut cell, n_payload)
+  if p.int_key: varint.putVarint(mut cell, rowid)
+  if n_payload <= p.max_local:
+    now cell.append(data)
+    appendZeros(mut cell, n_zero.max(0))
+    while cell.length() < 4:
+      now cell.push(uint8(0))
+    return cell
+  mn = p.min_local
+  let n_local = mn.add(n_payload.sub(mn, saturate) % (bt.g.usable - 4), saturate)
+  if n_local > p.max_local: now n_local = mn
+  let i = 0
+  while i < n_local:
+    now cell.push(payloadByte(data, i))
+    now i = i + 1
+  // The chain, one page at a time: each page is written once its next
+  // page is known, as SQLite allocates them.
+  ptr_at = cell.length()
+  appendZeros(mut cell, 4)
+  let prev = 0
+  let mut prev_data = Bytes.withCapacity(0)
+  space = bt.g.usable - 4
+  while i < n_payload:
+    a = allocatePage(mut bt, prev)
+    if a is Rc: return a
+    pg = a.pgno
+    if prev == 0:
+      put32(mut cell, ptr_at, pg)
+    else:
+      put32(mut prev_data, 0, pg)
+      w = store(mut bt, prev, prev_data)
+      if w is Rc: return w
+    // The page built by appends: a zero next-page number, its part of the
+    // payload, then the old page past it (see putBytes).
+    take = space.min(n_payload.sub(i, saturate))
+    have = data.length()
+    from_data = data.slice(i.min(have), i.add(take, saturate).min(have)) ?: Bytes.withCapacity(0)
+    mut page = Bytes.withCapacity(a.data.length())
+    appendZeros(mut page, 4)
+    now page.append(from_data)
+    appendZeros(mut page, take.sub(from_data.length(), saturate))
+    now page.append(a.data.slice(take.add(4, saturate), a.data.length()) ?: Bytes.withCapacity(0))
+    now i = i.add(take, saturate)
+    now prev = pg
+    now prev_data = page
+  w = store(mut bt, prev, prev_data)
+  if w is Rc: return w
+  cell

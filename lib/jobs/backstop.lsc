@@ -1,0 +1,705 @@
+// jobs.backstop: the check a follower's own timer run makes first, so its
+// timer unit stays as it is and becomes a 30-minute backstop once the
+// host's jobs worker is live for it.
+//
+// A run calls `backstopBegin` before its work and `backstopEnd` after it:
+//
+//   g <= jobs.backstopBegin[fs.under(b.dir), clock, proc.only(b.po)](b, owed)!
+//   log the g.decision.line
+//   if not g.decision.run: exit 0 (the worker is live and nothing is owed)
+//   ... the tool's own work ...
+//   jobs.backstopEnd[fs.under(b.dir), clock, proc.only(b.po)](b, g, done)!
+//
+// The worker writes two files this reads, in `Backstop.dir`
+// (`~/.local/state/jobs`): `worker` (`WorkerFile`), rewritten only on an
+// answer from the jobs server and listing the units whose triggers are on,
+// and one `UnitRecord` per unit, named by the unit's label, written before
+// the worker reads the unit's state, so a timer run that starts between the
+// two sees the job and does the work. This file keeps `<unit>.last`, the time
+// of the last run that did the work and succeeded by the tool's own test;
+// `<unit>.failed`, there from a run that failed by that test (a job's or the
+// timer's) until one succeeds, so a failing follower keeps today's cadence;
+// and `stale-alarm.last`, the time of the host's last stale-worker or
+// unreadable-record alarm.
+
+import json
+
+// How long a worker file stays live after the server's last answer: a
+// host whose worker stopped hearing from the server falls back to today's
+// cadence within a minute.
+pub const live_ms = 60_000
+// How old a worker file may get before a run alarms: past this the worker
+// is dead or refused, not merely between answers.
+pub const stale_ms = 600_000
+// How often a stale-worker or unreadable-record alarm may mail per host:
+// once an hour, so a dead worker or a format drift doesn't mail every 5
+// minutes from each of its units (harm: a flooded mailbox). Each run
+// still logs it. A missed-trigger alarm is not held by it: it comes at
+// most once a backstop run.
+pub const stale_alarm_every_ms = 3_600_000
+// How old the last success may get before a live unit's timer run does
+// the work anyway: the 5-minute timer becomes a 30-minute backstop.
+pub const backstop_ms = 1_800_000
+// How long past a trigger job's `timeout_ms` its enqueue still counts as
+// in hand, so a backstop run that finds work the trigger is about to do
+// doesn't alarm.
+pub const in_hand_margin_ms = 300_000
+// How recent found work with a known start (`RunFound.work_since_ms`: a
+// release gone full) must be to count as a trigger's: older work was not
+// one a `release` event wakes (a yank, or a hand promotion, to a release
+// that went full long before), so the timer takes it as today with no
+// alarm.
+pub const miss_window_ms = 1_800_000
+// How long a `retryable` record counts as in hand after the worker last
+// wrote it: a trigger job's retries end long before (a `unit` job is
+// discarded about 31 minutes after its first run), and the worker doesn't
+// rewrite the record when the server discards it. Harm prevented: a record
+// left `retryable` after its job was discarded would hide every later miss
+// under the general rule; when hit, the record no longer counts, and a later
+// miss alarms as it should.
+pub const retryable_in_hand_ms = 3_600_000
+
+// ---- the files the worker writes ----------------------------------------
+
+// `<dir>/worker`: the worker's word that it is live, rewritten (a new file
+// renamed over the old) only on an answer from the jobs server.
+pub struct WorkerFile:
+  v: int in 1..1 = 1
+  // When the server's answer came, by this host's clock.
+  written_ms: int
+  host: str
+  // This host's units whose triggers are on, by label, as the server's
+  // answer listed them.
+  units: List<str>
+  // The protocol version the worker and server spoke.
+  proto: int in 0..65535
+
+// Where a unit's last trigger job is, as the worker last wrote it.
+// `open`: fetched and not yet reported, so a run that starts now answers
+// it. `retryable`: reported failed, and the server will try it again.
+pub type RecordState = .open | .retryable | .done | .cancelled
+
+// What a run that answered a job found, written into the job's record
+// by `backstopEnd` for the worker's report: `ok: false` makes the worker
+// report `Retry` whatever the unit's exit status, since some tools exit 0 on
+// a failed run.
+pub struct RunOutcome:
+  job_id: int
+  ok: bool
+  at_ms: int
+  why: str
+
+// `<dir>/<unit>`: the unit's last trigger job.
+pub struct UnitRecord:
+  v: int in 1..1 = 1
+  job_id: int
+  enqueued_ms: int
+  // The job's kind's deadline, which the miss window adds to.
+  timeout_ms: int in 1..86_400_000
+  // When the worker wrote this record.
+  written_ms: int
+  state: RecordState
+  outcome: RunOutcome | null = null
+
+// A file that is there but can't be read as its type.
+pub struct Unreadable:
+  why: str
+
+// The text of a worker file, for the worker's `fs.writeAtomic`.
+pub fn encodeWorker(w: WorkerFile) -> str | json.JsonError:
+  json.encode<WorkerFile>(w)
+
+// The text of a unit record, for the worker's `fs.writeAtomic`.
+pub fn encodeRecord(r: UnitRecord) -> str | json.JsonError:
+  json.encode<UnitRecord>(r)
+
+// A worker file's text as this reads it; null for no file.
+pub fn readWorker(text: str | null) -> WorkerFile | Unreadable | null:
+  if text == null: return null
+  w = json.decode<WorkerFile>(text)
+  if w is json.DecodeError: return Unreadable(why: w.message)
+  w
+
+// A unit record's text as this reads it; null for no file.
+pub fn readRecord(text: str | null) -> UnitRecord | Unreadable | null:
+  if text == null: return null
+  r = json.decode<UnitRecord>(text)
+  if r is json.DecodeError: return Unreadable(why: r.message)
+  r
+
+// ---- the decision, pure --------------------------------------------------
+
+// Why a run runs or exits.
+//   job: a trigger job is open in the unit's record within its deadline,
+//     so this run answers it (a dead worker still alarms).
+//   bad_record: the unit's record can't be read: today's cadence, and an
+//     alarm (at most one an hour per host), since no job can be told apart.
+//   no_worker: no worker file: no worker is installed here (today's cadence).
+//   switched_off: a fresh worker file that doesn't list this unit: its
+//     triggers are off (`jobs triggers off`), so today's cadence, no alarm.
+//   not_live: a worker file over a minute old, or from the future: the
+//     worker isn't hearing the server, so today's cadence.
+//   stale: a worker file not rewritten for 10 minutes, or one that can't
+//     be read: the worker is dead or refused, so today's cadence and an
+//     alarm (at most one an hour per host).
+//   owed: the worker is live and the tool's own test says a run is owed.
+//   failed: the worker is live and the last run failed (`<unit>.failed`):
+//     today's cadence until a run succeeds.
+//   due: the worker is live and no run has succeeded for 30 minutes.
+//   quiet: the worker is live, nothing is owed and a run succeeded less
+//     than 30 minutes ago: exit, the trigger will start the next run.
+pub type Why = (
+  .job
+  | .bad_record
+  | .no_worker
+  | .switched_off
+  | .not_live
+  | .stale
+  | .owed
+  | .failed
+  | .due
+  | .quiet
+)
+
+// What a run reads before it decides.
+pub struct Seen:
+  now_ms: int
+  unit: str
+  worker: WorkerFile | Unreadable | null
+  record: UnitRecord | Unreadable | null
+  // `<unit>.last`; null when no run has written one.
+  last_ok_ms: int | null
+  // `stale-alarm.last`; null when the host has never sent one.
+  stale_alarm_ms: int | null
+  // The tool's own "a run is owed" test.
+  owed: bool
+  // `<unit>.failed` is there: the last run failed by the tool's own
+  // success test.
+  failed: bool = false
+
+// An alarm to mail the unit's owner.
+pub struct Alarm:
+  subject: str
+  body: str
+
+// What the run does.
+pub struct Decision:
+  run: bool
+  why: Why
+  // The open job this run answers, for `backstopEnd`'s outcome.
+  job_id: int | null
+  // The alarm to mail now; null when there is none, or when the host
+  // stamped one within the hour, mailed or not (the line still says so).
+  alarm: Alarm | null
+  // One line for the tool's log, saying what was decided and why.
+  line: str
+
+fn bsDecided(run: bool, why: Why, line: str) -> Decision:
+  Decision(run: run, why: why, job_id: null, alarm: null, line: line)
+
+fn bsMins(ms: int) -> str:
+  (ms / 60_000).text() + " min"
+
+// The open job in `record` at `now_ms`, if there is one: a record still
+// `open` past its job's deadline (`written_ms` plus `timeout_ms`) is not,
+// since its worker stopped waiting for it and the server rescues it, so a
+// worker that died mid-job can't keep every later run answering it; nor is
+// one a run already answered with a success. One written in the future (a
+// clock stepped back) still is.
+fn bsOpenJob(record: UnitRecord | Unreadable | null, now_ms: int) -> UnitRecord | null:
+  if record is UnitRecord and record.state == .open:
+    // Answered already: a run that started after the job was written wrote a success for it,
+    // and the worker's report follows; a later run need not answer it again. A failed outcome
+    // leaves it open, so a later run's success can answer it.
+    if o := record.outcome:
+      if o.job_id == record.job_id and o.ok: return null
+    if record.written_ms > now_ms: return record
+    if now_ms.sub(record.written_ms, saturate) <= record.timeout_ms: return record
+  null
+
+// Whether the host may mail an alarm now: none stamped before, one stamped
+// at least an hour ago, or one stamped in the future (a clock stepped back).
+fn bsAlarmDue(s: Seen) -> bool:
+  last = s.stale_alarm_ms
+  if last == null: return true
+  if last > s.now_ms: return true
+  s.now_ms.sub(last, saturate) >= stale_alarm_every_ms
+
+// What the worker file says: whether the worker is live for this unit,
+// and if not, why, and whether that is a failure to alarm (a dead or
+// refused worker) rather than a fallback (no worker, triggers off).
+struct BsWorkerSays:
+  live: bool
+  why: Why
+  failure: bool
+  said: str
+
+fn bsWorkerSays(s: Seen) -> BsWorkerSays:
+  w = s.worker
+  if w == null:
+    return BsWorkerSays(
+      live: false
+      why: .no_worker
+      failure: false
+      said: "no jobs worker on this host"
+    )
+  if w is Unreadable:
+    return BsWorkerSays(
+      live: false
+      why: .stale
+      failure: true
+      said: f'the worker file can\'t be read (${w.why})'
+    )
+  if w.written_ms > s.now_ms:
+    return BsWorkerSays(
+      live: false
+      why: .not_live
+      failure: false
+      said: "the worker file is from the future (a clock stepped back)"
+    )
+  age = s.now_ms.sub(w.written_ms, saturate)
+  if age >= stale_ms:
+    return BsWorkerSays(
+      live: false
+      why: .stale
+      failure: true
+      said: f'the worker file is ${bsMins(age)} old (dead or refused worker)'
+    )
+  if age > live_ms:
+    return BsWorkerSays(
+      live: false
+      why: .not_live
+      failure: false
+      said: f'the worker file is ${bsMins(age)} old, not live'
+    )
+  if not w.units.contains(s.unit):
+    return BsWorkerSays(
+      live: false
+      why: .switched_off
+      failure: false
+      said: f'the worker doesn\'t list ${s.unit} (triggers off)'
+    )
+  BsWorkerSays(live: true, why: .quiet, failure: false, said: "the worker is live")
+
+fn bsWorkerAlarm(s: Seen, ws: BsWorkerSays) -> Alarm:
+  Alarm(
+    subject: f'jobs worker is dead or refused: ${s.unit} is on today\'s cadence'
+    body: (
+      f'backstop ${s.unit}: ${ws.said}.\n\nThe jobs worker has not had an answer from the jobs server for over 10 minutes, '
+      + "or its file can't be read: the server is down past its restart, or it refuses the worker "
+      + "(a token not placed, the tailnet rule missing, a protocol version it does not speak). "
+      + "Each follower here runs on its own timer as before the queue meanwhile, so nothing is lost, only the trigger's speed. "
+      + "Next alarm from this host no sooner than an hour from now; each run logs it."
+    )
+  )
+
+fn bsRecordAlarm(s: Seen, why: str, ws: BsWorkerSays) -> Alarm:
+  worker_part = if ws.failure: f' The worker is also dead or refused: ${ws.said}.' else: ""
+  Alarm(
+    subject: f'jobs record for ${s.unit} can\'t be read: it is on today\'s cadence'
+    body: (
+      f'backstop ${s.unit}: the unit\'s job record can\'t be read (${why}).${worker_part}\n\nThe worker writes it before each run it starts; '
+      + "a record this backstop can't read means the worker and this tool disagree on its format (a newer version, or a bug). "
+      + "Each run here does its work on its own timer as before the queue meanwhile, and no job's outcome is written, so the worker reports by exit status alone. "
+      + "Next alarm from this host no sooner than an hour from now; each run logs it."
+    )
+  )
+
+// An alarm when the host may mail one now, with the line's word on it.
+fn bsHeld(s: Seen, a: Alarm, line: str) -> Decision:
+  if bsAlarmDue(s):
+    return Decision(run: true, why: .stale, job_id: null, alarm: a, line: line + "; alarm")
+  Decision(
+    run: true
+    why: .stale
+    job_id: null
+    alarm: null
+    line: line + "; alarm held (one an hour per host)"
+  )
+
+// What a timer or worker run of `s.unit` does, from what it read. The
+// order matters: a record that can't be read runs and alarms (the worker
+// and this disagree, so no job can be told apart); an open job always
+// runs (the worker started this run, or a timer run started after the job
+// was written, which answers it just as well), and still alarms a dead
+// worker; then anything that says the worker isn't live keeps today's
+// cadence; only a live worker lets the run exit early.
+pub fn decide(s: Seen) -> Decision:
+  ws = bsWorkerSays(s)
+  r = s.record
+  if r is Unreadable:
+    worker_part = if ws.failure: f' (${ws.said})' else: ""
+    d = bsHeld(
+      s
+      bsRecordAlarm(s, r.why, ws)
+      f'backstop ${s.unit}: run: the unit\'s record can\'t be read (${r.why})${worker_part}'
+    )
+    return Decision(...d, why: .bad_record)
+  job = bsOpenJob(r, s.now_ms)
+  if job != null:
+    line = f'backstop ${s.unit}: run: trigger job ${job.job_id} is open'
+    if ws.failure:
+      d = bsHeld(s, bsWorkerAlarm(s, ws), line + f' (${ws.said})')
+      return Decision(...d, why: .job, job_id: job.job_id)
+    return Decision(run: true, why: .job, job_id: job.job_id, alarm: null, line: line)
+  if not ws.live:
+    line = f'backstop ${s.unit}: run: ${ws.said}'
+    if ws.failure: return bsHeld(s, bsWorkerAlarm(s, ws), line)
+    return bsDecided(true, ws.why, line)
+  if s.owed: return bsDecided(true, .owed, f'backstop ${s.unit}: run: a run is owed')
+  if s.failed:
+    return bsDecided(
+      true,
+      .failed
+      f'backstop ${s.unit}: run: the last run failed (today\'s cadence)'
+    )
+  last = s.last_ok_ms
+  if last == null:
+    return bsDecided(true, .due, f'backstop ${s.unit}: run: no run has succeeded yet')
+  if last > s.now_ms:
+    return bsDecided(
+      true
+      Why.due
+      f'backstop ${s.unit}: run: the last success is from the future (a clock stepped back)'
+    )
+  since = s.now_ms.sub(last, saturate)
+  if since >= backstop_ms:
+    return bsDecided(
+      true
+      Why.due
+      f'backstop ${s.unit}: run: the last success was ${bsMins(since)} ago (backstop)'
+    )
+  bsDecided(
+    false
+    Why.quiet
+    f'backstop ${s.unit}: exit: the worker is live, nothing is owed, last success ${bsMins(since)} ago'
+  )
+
+// Whether `record` shows a trigger job in hand at `now_ms`: one open
+// within its deadline (`bsOpenJob`: fetched, its run going or about to go),
+// one `retryable` written within `retryable_in_hand_ms` (the trigger
+// came and the follow failed: the discard notice reaches the owner if it
+// keeps failing), or one enqueued within its kind's timeout plus 5
+// minutes. A record from the future (a clock stepped back) counts as in
+// hand, so a clock step never alarms.
+pub fn inHand(record: UnitRecord | Unreadable | null, now_ms: int) -> bool:
+  if bsOpenJob(record, now_ms) != null: return true
+  if record is UnitRecord:
+    if record.state == .retryable:
+      if record.written_ms > now_ms: return true
+      if now_ms.sub(record.written_ms, saturate) < retryable_in_hand_ms: return true
+    if record.enqueued_ms > now_ms: return true
+    return now_ms.sub(record.enqueued_ms, saturate) < record.timeout_ms + in_hand_margin_ms
+  false
+
+// Whether `record` shows a trigger job for work that came into being at
+// `since_ms` (a release gone full): one enqueued at or after it, in any
+// state, since the event that made the work enqueues it.
+pub fn inHandSince(record: UnitRecord | Unreadable | null, since_ms: int) -> bool:
+  if record is UnitRecord: return record.enqueued_ms >= since_ms
+  false
+
+// What a finished run checks for a missed trigger.
+//   none: not a backstop run of a live worker, it found no work, or the
+//     work it found began over `miss_window_ms` ago (a yank or a hand
+//     promotion, which no event wakes).
+//   in_hand: it found work, and a trigger job has it in hand.
+//   look_again: it found work and no trigger job has it: read the record
+//     again `Backstop.recheck_ms` (60 s) later, and alarm if `inHandAgain`
+//     still says no (`inHandSince` for work with a known start, else
+//     `inHand`).
+pub type MissCheck = .none | .in_hand | .look_again
+
+// Only a run that the live worker's backstop let through (owed, failed
+// or due) checks: a worker-started run is the trigger's own, and a run whose
+// worker isn't live has no trigger to miss (a dead worker alarms as stale).
+pub fn missCheck(
+  d: Decision
+  done: RunFound
+  record: UnitRecord | Unreadable | null
+  now_ms: int
+) -> MissCheck:
+  if d.why != .owed and d.why != .failed and d.why != .due: return .none
+  if not done.found_work: return .none
+  since = done.work_since_ms
+  if since == null:
+    if inHand(record, now_ms): return .in_hand
+    return .look_again
+  // Work from the future (a clock stepped back) is no trigger's yet.
+  if since > now_ms:
+    return .none
+  if now_ms.sub(since, saturate) >= miss_window_ms: return .none
+  if inHandSince(record, since): return .in_hand
+  .look_again
+
+// Whether the record read again after the look again shows the work in
+// hand, by the same rule `missCheck` used.
+pub fn inHandAgain(done: RunFound, record: UnitRecord | Unreadable | null, now_ms: int) -> bool:
+  since = done.work_since_ms
+  if since == null: return inHand(record, now_ms)
+  inHandSince(record, since)
+
+// `record` with this run's outcome written for job `job_id`, or null when
+// the record now names another job (a later trigger came during the run:
+// its own run answers it) or isn't readable.
+pub fn withOutcome(
+  record: UnitRecord | Unreadable | null
+  job_id: int
+  ok: bool
+  why: str
+  now_ms: int
+) -> UnitRecord | null:
+  if record is UnitRecord and record.job_id == job_id:
+    return UnitRecord(
+      v: 1
+      job_id: record.job_id
+      enqueued_ms: record.enqueued_ms
+      timeout_ms: record.timeout_ms
+      written_ms: record.written_ms
+      state: record.state
+      outcome: RunOutcome(job_id: job_id, ok: ok, at_ms: now_ms, why: why)
+    )
+  null
+
+// ---- the files, and the alarms -------------------------------------------
+
+// One follower's backstop: which unit, where the files are, and whom an
+// alarm mails.
+pub struct Backstop:
+  // The unit's label, as the worker starts it and the server's follower
+  // config names it (the Mac: `bike.pny.lsc-fleet`).
+  unit: str
+  // The worker's state folder, `~/.local/state/jobs`.
+  dir: str
+  // This host's name, for the alarms.
+  host: str
+  // The po mailbox an alarm goes to (the follower's owner); `none` logs
+  // each alarm and mails nothing, as both Mac tools' `MAIL_TO=none` does.
+  owner: str
+  // The name the alarm is sent as (`po send --as`), the tool's own.
+  sender: str
+  // The po binary: a path, or a name the caller's `proc.only` names.
+  po: str
+  // How long one `po send` may take before the run gives up on the mail
+  // (harm: a hung po holding the follower's run, and its timer,
+  // indefinitely); when hit, the run logs that the mail failed and goes on.
+  po_timeout_ms: int in 1..600_000 = 60_000
+  // The `po send` child's whole environment (proc.output's `env:`), which
+  // `poEnv` builds: it must hold HOME, where po finds its mailbox's
+  // credentials. Left empty, a caller that grants `env` gives po this
+  // program's PATH and HOME (bsPoEnv); one that grants none, an empty
+  // environment. Harm prevented: with the empty default, on Nov 25 2026
+  // every alarm from the Mac's lsc-fleet backstop failed ("po: no home
+  // directory: HOME is not set and the account has none"), so a missed
+  // trigger reached no one.
+  env: List<str> = []
+  // How long a backstop run that found work waits before it reads the
+  // record again (60 s); a test passes less.
+  recheck_ms: int in 0..600_000 = 60_000
+
+// What `backstopBegin` read and decided, for `backstopEnd`.
+pub struct Gate:
+  decision: Decision
+  started_ms: int
+  // Lines for the tool's log beyond the decision's: an alarm mailed, or
+  // why it wasn't.
+  lines: List<str>
+
+// What the tool's run found, for `backstopEnd`.
+pub struct RunFound:
+  // The tool's own success test (exit 0 alone doesn't say).
+  succeeded: bool
+  // Whether the run found work a trigger should have started: a release or
+  // commit new to this unit since its last run. Not owed work an earlier
+  // run already knew of (a deferred install, a mirror retry): this decides
+  // the missed-trigger alarm, so owed work here would alarm falsely.
+  found_work: bool
+  // When that work came into being, where the tool knows (the Mac
+  // followers: when the release went full); null for the general rule (a
+  // job enqueued within its timeout plus 5 minutes). With it, a miss is
+  // work begun within `miss_window_ms` with no trigger job enqueued since.
+  work_since_ms: int | null = null
+  // One line on what it found or why it failed, for the record and alarm.
+  detail: str
+
+// What `backstopEnd` did, for the tool's log.
+pub struct EndLines:
+  lines: List<str>
+
+fn bsWorkerPath(b: Backstop) -> str:
+  b.dir + "/worker"
+
+fn bsRecordPath(b: Backstop) -> str:
+  b.dir + "/" + b.unit
+
+fn bsLastPath(b: Backstop) -> str:
+  b.dir + "/" + b.unit + ".last"
+
+fn bsFailedPath(b: Backstop) -> str:
+  b.dir + "/" + b.unit + ".failed"
+
+fn bsStampPath(b: Backstop) -> str:
+  b.dir + "/stale-alarm.last"
+
+// A file's text, or null when it isn't there.
+fn bsReadIfThere[fs.read](path: str) -> str | null | IoError:
+  text <= fs.readTextStrict(path)
+  if text is NotFoundError: return null
+  text
+
+// A stamp file's time; null when it isn't there or doesn't hold one.
+fn bsReadStamp[fs.read](path: str) -> int | null | IoError:
+  text <= bsReadIfThere(path)!
+  if text == null: return null
+  n = int.parse(text.trim())
+  if n is int and n >= 0: return n
+  null
+
+fn bsWriteStamp[fs.write](path: str, ms: int) -> null | IoError:
+  await fs.writeAtomic(path, ms.text() + "\n")!
+  null
+
+// What `po send` gets: Backstop.env where the caller set one; else, where
+// the caller grants `env`, this program's PATH and HOME (the account's
+// home, from env.homeDir(), when HOME is unset or empty; poEnv adds it),
+// so a caller that sets no env still mails; else an empty environment, which po refuses for want of HOME.
+fn bsPoEnv[env?](b: Backstop) -> List<str>:
+  if b.env.length() > 0: return b.env
+  if env == null: return []
+  mut base: List<str> = []
+  path = env.getRaw("PATH")
+  if path is Bytes: now base.push("PATH=" + path.textLossy())
+  got = env.getRaw("HOME")?.textLossy() ?: ""
+  home = if got != "": got else: env.homeDir() catch ""
+  poEnv(base, home)
+
+// The environment a backstop's `po send` gets (Backstop.env): the tool's
+// children's environment `env_list`, with HOME=`home` added when it holds
+// no HOME (a job started with HOME unset; `home` is then the account's,
+// from env.homeDir()). A `home` of "" adds nothing.
+pub fn poEnv(env_list: List<str>, home: str) -> List<str>:
+  if home == "" or env_list.any(e => e.startsWith("HOME=")): return env_list
+  env_list.concat(["HOME=" + home])
+
+// Mails one alarm to the owner, its subject led by the host's name, and
+// gives the log line saying so. A mail that fails is a line, not an
+// error: the run goes on as today, and the line says the owner wasn't
+// told.
+fn bsMail[proc, env?](b: Backstop, about: str, body: str) -> str:
+  subject = b.host + ": " + about
+  if b.owner == "none": return f'backstop ${b.unit}: not mailed (owner none): ${subject}'
+  out <= proc.output(
+    b.po
+    args: ["send", "--as", b.sender, "--to", b.owner, "--subject", subject, "--body", body]
+    env: bsPoEnv(b)
+    timeout_ms: b.po_timeout_ms
+  )
+  if out is IoError:
+    return f'backstop ${b.unit}: mail to ${b.owner} failed (${out.message}): ${subject}'
+  if out.status != 0:
+    said = out.stderr.textLossy().trim()
+    return f'backstop ${b.unit}: mail to ${b.owner} failed (po exited ${out.status}: ${said}): ${subject}'
+  f'backstop ${b.unit}: mailed ${b.owner}: ${subject}'
+
+// Reads the worker's files and decides; mails the decision's alarm
+// (stamping the hour first, so two units of one host whose runs start
+// together rarely both mail). `owed` is the tool's
+// own test. An error reading or stamping a file is returned: the caller
+// logs it and runs as today, with no `backstopEnd`.
+pub fn backstopBegin[fs, clock, proc, env?](b: Backstop, owed: bool) -> Gate | IoError:
+  now_ms = clock.nowMs()
+  worker_text <= bsReadIfThere(bsWorkerPath(b))!
+  record_text <= bsReadIfThere(bsRecordPath(b))!
+  last <= bsReadStamp(bsLastPath(b))!
+  stale_last <= bsReadStamp(bsStampPath(b))!
+  failed_there <= fs.exists(bsFailedPath(b))
+  failed = failed_there!
+  d = decide(
+    Seen(
+      now_ms: now_ms
+      unit: b.unit
+      worker: readWorker(worker_text)
+      record: readRecord(record_text)
+      last_ok_ms: last
+      stale_alarm_ms: stale_last
+      owed: owed
+      failed: failed
+    )
+  )
+  mut lines: List<str> = []
+  a = d.alarm
+  if a != null:
+    await bsWriteStamp(bsStampPath(b), now_ms)!
+    mailed <= bsMail(b, a.subject, a.body)
+    now lines.push(mailed)
+  Gate(decision: d, started_ms: now_ms, lines: lines)
+
+// The rule a miss broke, in the words of its mail: for work with a known
+// start, no trigger job enqueued since it began; otherwise none running and
+// none enqueued within its timeout plus 5 minutes.
+fn bsMissRule(done: RunFound, now_ms: int) -> str:
+  since = done.work_since_ms
+  if since == null:
+    return "found work with no trigger job running and none enqueued within its timeout plus 5 minutes"
+  f'found work begun ${bsMins(now_ms.sub(since, saturate))} ago (${done.detail}) with no trigger job enqueued since'
+
+// What the run that found the missed work did with it, for the mail.
+fn bsDidIt(done: RunFound) -> str:
+  if done.succeeded: return "The run did the work itself."
+  f'The run tried the work itself and failed: ${done.detail}.'
+
+// After the tool's work: stamps `<unit>.last` and removes `<unit>.failed`
+// on a success, writes `<unit>.failed` on a failure, writes the
+// outcome into an open job's record for the worker's report, and checks a
+// backstop run that found work for a missed trigger, reading the record
+// again a minute later before it mails the owner.
+pub fn backstopEnd[fs, clock, proc, env?](
+  b: Backstop
+  g: Gate
+  done: RunFound
+) -> EndLines | IoError:
+  mut lines: List<str> = []
+  now_ms = clock.nowMs()
+  if done.succeeded:
+    await bsWriteStamp(bsLastPath(b), now_ms)!
+    gone <= fs.remove(bsFailedPath(b))
+    if gone is IoError and not (gone is NotFoundError): return gone
+  else:
+    await fs.writeAtomic(bsFailedPath(b), f'${now_ms} ${done.detail}\n')!
+  record_text <= bsReadIfThere(bsRecordPath(b))!
+  record = readRecord(record_text)
+  job_id = g.decision.job_id
+  if job_id != null:
+    updated = withOutcome(record, job_id, done.succeeded, done.detail, now_ms)
+    if updated is UnitRecord:
+      text = encodeRecord(updated)
+      if text is json.JsonError: return OtherIoError(message: text.message)
+      await fs.writeAtomic(bsRecordPath(b), text + "\n")!
+      result = if done.succeeded: "ok" else: "failed"
+      now lines.push(f'backstop ${b.unit}: job ${job_id}: ${result}')
+    else:
+      now lines.push(
+        f'backstop ${b.unit}: job ${job_id} is no longer the record\'s; no outcome written'
+      )
+  check = missCheck(g.decision, done, record, now_ms)
+  if check == .in_hand: now lines.push(f'backstop ${b.unit}: found work a trigger job has in hand')
+  if check == .look_again:
+    await clock.sleepMs(b.recheck_ms)
+    again_text <= bsReadIfThere(bsRecordPath(b))!
+    later = clock.nowMs()
+    if inHandAgain(done, readRecord(again_text), later):
+      now lines.push(f'backstop ${b.unit}: found work; a trigger job appeared within the minute')
+    else:
+      line = f'backstop ${b.unit}: MISS: found work (${done.detail}) with no trigger job in hand'
+      now lines.push(line)
+      mailed <= bsMail(
+        b
+        f'jobs trigger missed: ${b.unit}',
+        (
+          f'${line}.\n\nThe backstop run of ${b.unit} on ${b.host} ${bsMissRule(done, later)}, read again a minute later. '
+          + "A lost forge webhook or a lost job: check the webhook to the jobs server's host at /forge and the jobs server's log. "
+          + bsDidIt(done)
+        )
+      )
+      now lines.push(mailed)
+  EndLines(lines: lines)

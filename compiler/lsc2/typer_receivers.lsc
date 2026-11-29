@@ -1,0 +1,1155 @@
+// lsc2's checker: probes, receivers and own functions.
+// The split tool moved these items here from typer.lsc, whose head
+// lists the files; `Typer`'s methods became functions of `self: Typer`.
+
+// A fresh epoch for receiver probes; returns the one to restore.
+fn enterProbeEpoch(mut self: Typer) -> int:
+  outer = self.probe_epoch
+  now self.probe_epochs = self.probe_epochs.add(1, saturate)
+  now self.probe_epoch = self.probe_epochs
+  outer
+
+// Moves `infer`'s first-round probe to a fresh epoch once it leaves
+// source order, since what it probes next misses an argument's effects;
+// returns whether it is still in
+// order, which it never is after.
+fn leaveSourceOrder(mut self: Typer, in_order: bool) -> bool:
+  if in_order: now self.enterProbeEpoch()
+  false
+
+// `id` checked in a probe of its own epoch, whose effects are dropped. The
+// probe ends when this returns: while it lives, its layer shares this
+// typer's `types` and `ranges`, and each `record` here would copy them whole.
+fn probeExpr(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | Diagnostic:
+  mut probe = now self.probeTaking()
+  now probe.enterProbeEpoch()
+  probed = now probe.expr(mut env, id, expected)
+  now self.probe_epochs = probe.probe_epochs
+  now self.probeGiveBack(probe)
+  probed
+
+// The receiver's type, from a check on a copy of the checker whose
+// effects are dropped; the branch that handles the method checks the
+// receiver again for real. What the copy probed is kept, so a chain of
+// calls probes each receiver once per epoch.
+// The new waits take their deadline labeled
+// only: call `id`'s, written without `timeout_ms:`
+// (parser.lsc, `unlabeledDeadline`), is refused.
+// `name` is the wait as the error names it, and
+// `call` what to write.
+fn labeledDeadline(self: Typer, id: int, name: str, call: str) -> null | Diagnostic:
+  if ((self.program.more.get(id) ?: []).get(0) ?: "") != unlabeledDeadline(): return null
+  n = self.nodeAt(id)
+  helped(
+    n.line
+    n.col
+    f'`${name}` takes its deadline with the `timeout_ms:` label'
+    f'write `${call}` to wait at most `t` milliseconds'
+  )
+
+// `timeout_ms:` labels the deadline of
+// the builtin waits only. The parser offers it by method name, so a
+// method of the program's own named `receive`, `accept`, `next` or
+// `connect`, or `connect`, `unix` or `lock` on a local value named
+// `net` or `fs`, refuses it as the parser did before. A receiver
+// that does not check is left to the call's own check.
+fn takesDeadlineLabel(mut self: Typer, mut env: Env, receiver: int, method: str) -> bool:
+  r = self.nodeAt(receiver)
+  if r.kind == "name" and self.lookup(r.text) is null:
+    return (
+      (r.text == "net" and (method == "connect" or method == "unix"))
+      or (r.text == "signals" and method == "next")
+      or (r.text == "fs" and method == "lock")
+    )
+  probed = now self.probeReceiver(mut env, receiver, -1)
+  if probed is Diagnostic: return true
+  if env.kind(probed) == "Channel": return method == "receive"
+  if probed == tyListener(): return method == "accept"
+  if probed == tyWatch(): return method == "next"
+  if probed == tySemaphore(): return method == "acquire"
+  false
+
+fn probeReceiver(mut self: Typer, mut env: Env, receiver: int, context: int) -> int | Diagnostic:
+  if known := self.knownProbe(receiver, context): return known.ty
+  probed = now self.receiverProbe(mut env, receiver, context)
+  t = probed!
+  now self.rememberProbe(receiver, context, t)
+  t.ty
+
+// What a probe of `id` with `context` found in this epoch,
+// if one ran. In one epoch the checker reaches each node in
+// the same state, so the same context gives the same type.
+fn knownProbe(self: Typer, id: int, context: int) -> Probe | null:
+  for p in self.probes.get(id) ?: []:
+    if p.context == context and p.epoch == self.probe_epoch: return p
+  null
+
+// Keeps what a probe of `id` with
+// `context` found, in this epoch.
+fn rememberProbe(mut self: Typer, id: int, context: int, found: Typing):
+  mut probes = self.probes
+  now self.probes = Map<int, List<Probe>>()
+  mut seen = probes.get(id) ?: []
+  now seen.push(Probe(ty: found.ty, range: found.range, context: context, epoch: self.probe_epoch))
+  now probes[id] = seen
+  now self.probes = probes
+
+// `probeReceiver`'s probe, which keeps what the copy probed when the check
+// holds. The probe ends when this returns, so `probes` has one owner again.
+fn receiverProbe(mut self: Typer, mut env: Env, receiver: int, context: int) -> Typing | Diagnostic:
+  mut probe = now self.probeTaking()
+  // It only passes an error up, so it records as the real check does.
+  now probe.recording = self.recording
+  probed = now probe.expr(mut env, receiver, context)
+  now self.probe_epochs = probe.probe_epochs
+  now self.probeGiveBack(probe)
+  if probed is Typing: now self.probes = probe.probes
+  probed
+
+fn immutableMethod(self: Typer, id: int, marked: bool) -> null | Diagnostic:
+  if marked: return self.at(id, "this method does not change its receiver; remove `now`")
+  null
+
+// Whether a binding of type `declared`, narrowed to `narrowed`, is read
+// inside an interface value that may hold what it was narrowed
+// to. A caller asks only for a binding that is narrowed, and
+// this asks `downcasts` only of an interface member, the only
+// kind that may hold one: each call that passes `self` beside
+// `mut env` copies the whole typer (`inBlock`).
+fn insideInterface(self: Typer, mut env: Env, declared: int, narrowed: int) -> bool:
+  if declared == narrowed: return false
+  for m in env.members(declared):
+    if env.kind(m.ty) != "interface": continue
+    held = self.downcasts(mut env, m.ty, narrowed)
+    if held.length() > 0: return true
+  false
+
+// A binding that a test narrowed to the struct inside its interface
+// value, as `session is State` does, is read, not changed: the interface
+// value holds its struct as it was made. So is one narrowed to a member struct of an
+// error family it holds, as `e is Bad` on an `int | Fail`
+// does: lsc lost the change, and lsc2 stood aside.
+// A binding whose declared type holds a type parameter is
+// noted for `genericDowncastChanges`, which refuses the
+// change where a call makes that type an interface that may
+// hold what the test narrowed it to, or a type that
+// holds an error family it is a member of.
+fn refuseChangeInsideInterface(
+  mut self: Typer
+  mut env: Env
+  name: str
+  at: int
+) -> null | Diagnostic:
+  local = self.lookup(name) ?: return null
+  facts = if self.flow.live: self.flow.narrowed else: self.dead_narrowed
+  narrowed = facts.get(local.id) ?: return null
+  if narrowed == local.ty: return null
+  if env.hasParams(local.ty):
+    let known = false
+    for c in self.generic_changes:
+      if c.at == at and c.declared == local.ty and c.narrowed == narrowed: now known = true
+    if not known:
+      mut generic_changes = self.generic_changes
+      now self.generic_changes = []
+      now generic_changes.push(
+        GenericChange(
+          function: self.function_name
+          name: name
+          declared: local.ty
+          narrowed: narrowed
+          at: at
+        )
+      )
+      now self.generic_changes = generic_changes
+  inside = self.insideInterface(mut env, local.ty, narrowed)
+  if not inside and not insideFamilyOf(env, local.ty, narrowed): return null
+  changedInsideInterface(env, name, local.ty, narrowed, "", self.nodeAt(at))
+
+// A changing method's receiver: a
+// `mut` binding, marked with `now`.
+fn mutableReceiver(
+  mut self: Typer
+  mut env: Env
+  receiver: int
+  method: str
+  marked: bool
+) -> Binding | Diagnostic:
+  // A `.` item changes nothing (blocks.lsc).
+  changingItem(self, env, receiver, method)!
+  r = self.nodeAt(receiver)
+  // A list's `insert` and `remove`, an iterator's `next` and a `Hasher`'s
+  // `add` still take a binding.
+  if r.kind == "field":
+    base = self.nodeAt(self.kid(receiver, 0))
+    owner = if base.kind == "name": base.text else: "x"
+    field = r.text
+    return withHelp(
+      self.at(receiver, f'`${method}` changes a binding, not a field')
+      f'copy the field into a `mut` local, change that, and assign it back: `mut ${field} = ${owner}.${field}`, `now ${field}.${method}(...)`, `now ${owner}.${field} = ${field}`'
+    )
+  if r.kind != "name":
+    refused = self.at(receiver, "a changing method requires a `mut` binding")
+    // A Map has no index read, so `m[k].f(...)` fails earlier: this is a
+    // List.
+    if r.kind != "index":
+      return refused
+    help = elementHelp(
+      self.program.nodes
+      self.kid(receiver, 0)
+      self.kid(receiver, 1)
+      f'now item.${method}(...)'
+      "List"
+    )
+    return if help != "": withHelp(refused, help) else: refused
+  if not marked:
+    // A binding `lsc fix` can't make `mut` gets that error first: "write
+    // `now x.m(...)`" there leads only to "`x` is not a `mut` binding" with
+    // no `lsc fix` edit: a `for` head, a `:=` name, a parameter without
+    // `mut`, a service's field, or a local whose type refuses `mut`, as
+    // `List<int> | null` (3 of 70 programs in a replay). A `decl`
+    // that may be `mut` keeps "write `now`", and `lsc fix` writes both
+    // (fix_now_receiver.lsc, then `binding-keyword`).
+    if local := self.lookup(r.text):
+      if not local.mut_value and not self.mayBecomeMut(env, local):
+        return self.notMutBinding(env, receiver, local)
+    return self.nowFixHelped(
+      self.at(receiver, f'`${method}` changes `${r.text}`; write `now ${r.text}.${method}(...)`')
+    )
+  local = self.lookup(r.text) ?: return self.unknownName(receiver, r.text)
+  if self.inBlock(): callerTask(self, mut env, receiver, r.text, local.ty)!
+  self.checkClosureWrite(r.text, receiver)!
+  if not local.mut_value: return self.notMutBinding(env, receiver, local)
+  inside_refused = now self.refuseChangeInsideInterface(mut env, r.text, receiver)
+  inside_refused!
+  local
+
+// `d`, "`m` changes `x`; write `now x.m(...)`", with the line that says
+// `lsc fix` writes it (fix_now_receiver.lsc, rule `now-receiver`), so a
+// failed build repairs it too (fix_on_build.lsc). The rule refuses a call
+// in a closure's body, so the line is not given there: a closure's own
+// `mut` local still gets this error (a capture of a `mut` binding is
+// refused first, and a closure's parameter is never `mut`) (a ranking found 68 programs
+// stopped here that no build repaired).
+fn nowFixHelped(self: Typer, d: Diagnostic) -> Diagnostic:
+  if self.closure_locals.length() > 0: return d
+  withHelp(d, fixMakesEdit())
+
+// "`x` is not a `mut` binding" at the receiver `receiver` of binding
+// `local`. Where no declaration of it can take `mut` (`cannotBeMut`), the
+// line says why, and where the copy's type takes `mut` the help names the
+// copy into a `mut` local, after the test that narrows a union.
+// Otherwise the line says "declare it with `mut x = ...`" with its
+// declaration's help. A `let` binding needs `let mut`, or its `now x =
+// ...` breaks. Also for `now xs[i] = v` (typer_expressions.lsc) and a
+// `mut xs` argument (typer_infer.lsc), so each gives the same repair.
+fn notMutBinding(
+  self: Typer
+  env: Env
+  receiver: int
+  local: Binding
+  expected: int = -1
+) -> Diagnostic:
+  name = local.name
+  if why := self.cannotBeMut(env, local):
+    said = self.at(receiver, f'`${name}` is not a `mut` binding, and ${why}')
+    // The copy has the binding's type here, as a test narrowed it. Where a
+    // union is still a union, the copy needs the test first, which the help
+    // names with the first member that takes `mut`. Where
+    // nothing the copy could be takes `mut`, the line still
+    // says why, with the binding's place and no copy help.
+    facts = if self.flow.live: self.flow.narrowed else: self.dead_narrowed
+    here = facts.get(local.id) ?: local.ty
+    copy = self.copyName(name)
+    if env.kind(here) != "union":
+      if not mutKindAllowed(env, here, "local"):
+        return self.atDeclaration(env, said, local, "mut", -1)
+      return withHelp(
+        said
+        f'copy it into a `mut` local first: `mut ${copy} = ${name}`, then use `${copy}`'
+      )
+    // The member the test names is the one the call takes where it says
+    // (`expected`, a `mut` argument's parameter type), else the first
+    // that takes `mut`, as the file can write it (`typeWritten`): members
+    // come sorted by their text, not in the order the call wants them.
+    for m in env.members(here):
+      if m.ty == tyNull() or not mutKindAllowed(env, m.ty, "local"): continue
+      if expected >= 0 and m.ty != expected: continue
+      written = typeWritten(env, m.ty) ?: continue
+      return withHelp(
+        said
+        f'test it first, as in `if ${name} is ${written}:`, and there copy it into a `mut` local: `mut ${copy} = ${name}`, then use `${copy}`'
+      )
+    return self.atDeclaration(env, said, local, "mut", -1)
+  self.declareMut(env, receiver, local)
+
+// "`x` is not a `mut` binding; declare it with `mut x = ...`", with its
+// declaration's help.
+fn declareMut(self: Typer, env: Env, receiver: int, local: Binding) -> Diagnostic:
+  name = local.name
+  kw = if local.mutable: "let mut" else: "mut"
+  self.atDeclaration(
+    env
+    self.at(receiver, f'`${name}` is not a `mut` binding; declare it with `${kw} ${name} = ...`')
+    local
+    "mut",
+    -1
+  )
+
+// Why binding `local` can't be declared `mut` at all, for the error's
+// first line, or null for a function's parameter, a service's field and a
+// declaration whose type permits it, which keep "declare it with `mut x
+// =...`" (a parameter or service field whose type refuses `mut` keeps it
+// too, for now). Every other binding takes no keyword (typer_scope.lsc,
+// `atDeclaration`'s list): a `for` head, a `:=` name, a tuple bind, a
+// closure's or a block's parameter, a select arm, a grouped wait's names
+// and a pipe `case`, and a declaration whose type refuses `mut`, as
+// `List<int> | null`. There "declare it with `mut x =...`" names nothing
+// that compiles; the repair is a copy into a `mut` local where the copy's
+// type takes `mut`.
+fn cannotBeMut(self: Typer, env: Env, local: Binding) -> str | null:
+  if local.node < 0: return null
+  n = self.nodeAt(local.node)
+  if n.kind == "param" or n.kind == "service-field": return null
+  if n.kind == "decl":
+    if self.mayBecomeMut(env, local): return null
+    return f'its type `${env.text(local.ty)}` can\'t be `mut`'
+  if n.kind == "for": return "a `for` head can't be declared `mut`"
+  if n.kind == "walrus": return "a `:=` name can't be declared `mut`"
+  "its binding can't be declared `mut`"
+
+// A name for a copy of `name`: the first of `xs2` to `xs99` that the
+// program's text holds nowhere as a name, else `xs_copy`, which is not
+// checked. A name bound later in the function would make the copy's line
+// an error there (LightScript has no shadowing), and one named anywhere
+// may be a top-level function or constant, so any name the text holds is
+// passed over, as `rebindLine` does (typer_scope.lsc).
+fn copyName(self: Typer, name: str) -> str:
+  let k = 2
+  while k < 100:
+    candidate = f'${name}${k}'
+    if not spelledName(self.program.spelling, candidate): return candidate
+    now k = k.add(1, saturate)
+  f'${name}_copy'
+
+// Whether binding `local`, not `mut`, is a declaration that may become
+// one: a `decl` whose type permits `mut` (`declarationEdit`).
+fn mayBecomeMut(self: Typer, env: Env, local: Binding) -> bool:
+  if local.node < 0: return false
+  n = self.nodeAt(local.node)
+  if n.kind != "decl": return false
+  kw = if local.mutable: "let mut" else: "mut"
+  not (declarationEdit(env, local, n, kw) is null)
+
+// The receiver of a changing method that lsc lets change a field in
+// place: `push`, `tryPush`, `pop`, a map's `remove`, a `Set`'s
+// and a `Bytes`'s changes and a `mut self` method, an interface's
+// too. The receiver may be a field of a
+// binding, as in `now self.out.push(b)` or `now w.bits.emit(1)`,
+// under `now p.f = v`'s rule (`mutateField`): the last field is
+// `mut`, or the path is one field of a `mut` binding. The field
+// changes where it is (lower.lsc, `fieldPlace`). An argument that
+// writes the binding is refused, so the field cannot move while
+// the method changes it. The binding this gives has an id of its
+// own: a field's change changes no fact about the root, whose
+// narrowing stays. Any other receiver is `mutableReceiver`'s.
+// `args` are the method's own arguments, after the receiver.
+fn placeReceiver(
+  mut self: Typer
+  mut env: Env
+  receiver: int
+  method: str
+  marked: bool
+  args: List<int>
+) -> Binding | Diagnostic:
+  // The path's fields, the last first.
+  mut fields: List<str> = []
+  let base = receiver
+  while self.kindAt(base) == "field":
+    now fields.push(self.nodeTextAt(base))
+    now base = self.kid(base, 0)
+  b = self.nodeAt(base)
+  if b.kind != "name" or fields.length() == 0:
+    return now self.mutableReceiver(mut env, receiver, method, marked)
+  text = self.pathText(receiver) ?: ""
+  root = b.text
+  local = self.lookup(root) ?: return self.unknownName(base, root)
+  // The root's own checks come first, with `now` or without: a closure's
+  // write to a captured root, a change inside an interface, and an
+  // argument that writes the root each give their error before the
+  // path's, so the error without `now` never names an edit these refuse.
+  self.checkClosureWrite(root, receiver)!
+  inside_refused = now self.refuseChangeInsideInterface(mut env, root, receiver)
+  inside_refused!
+  for arg in args:
+    mut written = Map<str, bool>()
+    jsWrittenRoots(self.program, arg, false, mut written)
+    if written.has(root):
+      return withHelp(
+        self.at(
+          arg
+          f'this argument changes `${root}`, whose field `now ${text}.${method}(...)` changes'
+        )
+        f'bind the argument first, as in `v = ...`, then write `now ${text}.${method}(v)`'
+      )
+  facts = if self.flow.live: self.flow.narrowed else: self.dead_narrowed
+  narrowed = facts.get(local.id) ?: local.ty
+  if not marked:
+    // A field path's `now` stands where its last field is `mut`, or where
+    // it is one field of a `mut` binding. Where it would not, the field's
+    // own error comes first, as for a name that can't become `mut`:
+    // "write `now`" there led only to "cannot mutate", which `lsc fix`
+    // does not repair (next step). Where it stands, the error says `lsc
+    // fix` writes it.
+    walked = now self.fieldPathType(mut env, receiver, fields, root, local, narrowed)
+    if walked is Diagnostic: return walked
+    asked = self.at(receiver, f'`${method}` changes `${text}`; write `now ${text}.${method}(...)`')
+    // Where lsc2 would stand aside at the `now`, as for a root whose value
+    // is not its own or one narrowed from an error family
+    // (`placeAside`), the error says nothing of `lsc fix`: its `now` would
+    // only meet that.
+    if self.placeAside(env, root, local, narrowed, text, method) is Diagnostic:
+      return asked
+    return self.nowFixHelped(asked)
+  ty = (now self.fieldPathType(mut env, receiver, fields, root, local, narrowed))!
+  self.placeAside(env, root, local, narrowed, text, method)!
+  mut places = self.place_receivers
+  now self.place_receivers = Map<int, int>()
+  now places[receiver] = narrowed
+  now self.place_receivers = places
+  mut types = self.place_types
+  now self.place_types = Map<int, int>()
+  now types[receiver] = ty
+  now self.place_types = types
+  id = self.next_local
+  now self.next_local = self.next_local.add(1, saturate)
+  Binding(
+    name: text
+    id: id
+    ty: ty
+    mutable: false
+    mut_value: true
+    declared_text: env.text(ty)
+    depth: local.depth
+    node: local.node
+  )
+
+// The field `f` of a value of type `ty`, which a changing method on
+// `place.f` writes, `at` the receiver: refused for an
+// interface, a `Span`, a `Process`, a reader, an `Rng`, a
+// library handle, a `Secret`, and a value with no fields.
+fn writableField(
+  mut self: Typer
+  mut env: Env
+  ty: int
+  f: str
+  at: int
+  place: str
+) -> FieldInfo | Diagnostic:
+  if env.kind(self.fieldContract(env, ty, f)) == "interface":
+    return self.at(at, "interface fields are read-only")
+  if isSpan(env, ty): return self.at(at, "`Span`'s fields are read-only: make a new `Span`")
+  // `p.pid` and the pipes belong to the child.
+  if env.kind(ty) == "Process":
+    return self.at(
+      at
+      "a `Process`'s fields are read-only: `pid` and the pipes belong to the child that `proc.start` began"
+    )
+  self.readerFields(env, ty, at)!
+  self.libraryHandleFields(env, ty, at)!
+  if env.kind(ty) != "adt":
+    return self.at(at, f'`${place}` is a `${env.text(ty)}`, which has no fields')
+  known = now env.fields(ty)
+  for field in known:
+    if field.name == f: return field
+  bad = self.at(at, f'`${env.text(ty)}` has no field `${f}`')
+  if isCsvOptions(env, ty, known): return withHelp(bad, csvOptionsHelp(f))
+  help = self.missingFieldHelp(env, ty, known, f, place)
+  if help != "": return withHelp(bad, help)
+  bad
+
+fn operationArity(
+  self: Typer
+  id: int
+  name: str
+  args: List<int>
+  arity: int
+) -> null | Diagnostic:
+  if args.length() != arity:
+    return self.at(id, f'`${name}` takes ${arity} arguments, found ${args.length()}')
+  null
+
+// Whether a call here may mean the function `name`: a module's, by its
+// linked name, or a root module function in a root module function, as
+// no module imports the root module.
+fn functionInScope(self: Typer, name: str) -> bool:
+  if not self.sigs.has(name): return false
+  if name.contains("::"): return true
+  modulePrefixOf(self.function_name) == "" and not (self.type_methods.get(name) ?: false)
+
+// How `x.method(...)`, on an `x` of type `rt`, weighs the program's own
+// function `method` against a built-in method of that name: "method"
+// when no function of that name is in scope, or for a method of the
+// receiver's own struct or of its type's module, or a service's method,
+// which `methodOf` decides alone; "builtIn" in the root module for one
+// of `builtInFirstMethods`, a derived `compare`, `equals` or `hash`, an
+// interface's method on a value its bound types, or an `Addr`'s method,
+// and in another module for an
+// `Ed25519Key`'s; "wins" otherwise.
+fn ownFunctionOrder(self: Typer, env: Env, rt: int, method: str) -> str:
+  if not self.functionInScope(method): return "method"
+  short = lastName(method)
+  // An old spelling of a built-in method, as `sortWith`, is the
+  // built-in's by that name, never the program's function: the rename's
+  // error, or the rename that `lsc fix` writes, in every module alike
+  // (`methodOf`, `oldSpellingCall`).
+  renamed = renamedTo(short)
+  if renamed != short and builtinMethods(methodKey(env, rt)).contains(renamed): return "builtIn"
+  rk = env.kind(rt)
+  if rk == "adt":
+    name = env.info(rt).name
+    if self.sigs.has(name + "." + short):
+      // A method lsc/time gained since RC3, beside the program's own
+      // function of its name, which RC3 called there: the method wins as
+      // a built-in method does (`addedTimeMethod`).
+      return (if addedTimeMethod(lscTimeType(name), short): "wins" else: "method")
+    parts = name.split("::")
+    if parts.length() > 1:
+      prefix = joinTexts(parts.slice(0, parts.length().sub(1, saturate)) ?: [], "::")
+      if self.sigs.has(prefix + "::" + short): return "method"
+  if rk == "service" and self.sigs.has(env.text(rt) + "." + method): return "method"
+  let first = false
+  if method.contains("::"):
+    now first = rt == tyEd25519Key() and self.builtInFirst(env, rt, short)
+  else:
+    now first = self.builtInFirst(env, rt, method)
+  if first: "builtIn" else: "wins"
+
+// A built-in method that every pin called beside the root module's
+// function of its name.
+fn builtInFirst(self: Typer, env: Env, rt: int, method: str) -> bool:
+  if env.kind(rt) == "Addr" or env.isDerivedMethod(rt, method): return true
+  // A bound that declares the method, else one that walks, in any
+  // position, as a call of the method finds it (`sequenceMethod`).
+  contract = (
+    self.declaringBound(env, rt, method, false)
+    ?: self.walkingBound(env, rt) ?: self.contractType(env, rt)
+  )
+  if env.kind(contract) == "interface":
+    if self.sigs.has(env.info(contract).name + "." + method): return true
+  builtInFirstMethods(env.kind(contract)).contains(method)
+
+// Whether `rt` has a built-in method `short`: the method lists of menus.lsc
+// for the types they cover (`builtinMethods`), `kindMethods` for the kinds
+// with no menu key (`noKeyKinds`), and otherwise a probe of `methodOf`, in
+// which only an unknown method refuses the call for its name; an aside where
+// the probe stands aside. The one list serves L1's name check too
+// (menus.lsc, `anyBuiltinMethod`), so the two cannot disagree. For a kind of
+// `noKeyKinds` the probe still runs for a name the list lacks: if the typer
+// takes it, the list has a gap, and the call gets an error that says so
+// (`kindGap`), so the gap fails loudly in the first program that reaches it,
+// not as a silent "not a built-in". A `Process`'s `osAttach`, a method only
+// inside the hidden `grants` module, is not in the list; that module has no
+// function of that name, so nothing asks here.
+fn hasBuiltinMethod(
+  mut self: Typer
+  mut env: Env
+  id: int
+  receiver: int
+  short: str
+  args: List<int>
+  expected: int
+  marked: bool
+  rt: int
+) -> bool | Diagnostic:
+  key = methodKey(env, rt)
+  if key != "": return builtinMethods(key).contains(currentMethod(short))
+  kind = env.kind(rt)
+  listed = noKeyKinds().contains(kind)
+  if listed and kindMethods(kind).contains(currentMethod(short)): return true
+  memo = f'has ${id} ${short} ${rt}'
+  known = self.own_probes.get(memo)
+  if known != null: return self.kindGap(id, kind, short, listed, known)
+  mut probe = now self.probeTaking()
+  now probe.recording = true
+  probed = now probe.typerMethodOf(mut env, id, receiver, short, true, args, expected, marked, rt)
+  now self.probe_epochs = probe.probe_epochs
+  now self.probeGiveBack(probe)
+  let has = true
+  if probed is Diagnostic:
+    if isAside(probed): return probed
+    now has = (
+      not (
+        probed.message.startsWith("unknown method")
+        or probed.message.contains("is not a method of")
+      )
+    )
+  now self.ownProbe(memo, has)
+  self.kindGap(id, kind, short, listed, has)
+
+// The answer of `hasBuiltinMethod` for a probe's `has`, from the probe or
+// from `own_probes`: for a kind of `noKeyKinds` that `kindMethods` lacks the
+// name of, a probe that took it is the error that names the gap. Both paths
+// call this, so a cached answer (also one a probe's `own_probes` brought
+// back, `ownFunctionTakes`) fails as loudly as the first.
+fn kindGap(
+  self: Typer
+  id: int
+  kind: str
+  short: str
+  listed: bool
+  has: bool
+) -> bool | Diagnostic:
+  if has and listed:
+    return self.at(
+      id
+      f'`kindMethods(${kind})` (typer_names.lsc) lacks `${short}`, a method the typer takes on a `${kind}`: list it, in the class `migrateClass` reads'
+    )
+  has
+
+// Records what `ownFunctionTakes` or `hasBuiltinMethod` found (`own_probes`).
+fn ownProbe(mut self: Typer, memo: str, found: bool):
+  mut probes = self.own_probes
+  now self.own_probes = Map<str, bool>()
+  now probes[memo] = found
+  now self.own_probes = probes
+
+// Whether the program's own function `method` takes `receiver`, of type
+// `rt` with no context, as its first argument: its first parameter
+// takes `rt`, or, for a receiver whose type comes from its context
+// (`contextFree`), the type the receiver checks as with that parameter's
+// type as its context.
+fn ownFunctionTakes(mut self: Typer, mut env: Env, receiver: int, method: str, rt: int) -> bool:
+  takes = now self.takesFirst(mut env, method, rt)
+  if takes: return true
+  if self.contextFree(receiver): return false
+  sig = self.sigs.get(method) ?: return false
+  first = sig.params.get(0) ?: return false
+  // A receiver of another kind than the parameter's is not one a context
+  // can change: no probe.
+  param = fixedKind(env, first.ty)
+  found = fixedKind(env, rt)
+  if param != "" and found != "" and param != found: return false
+  memo = f'takes ${receiver} ${method} ${rt}'
+  known = self.own_probes.get(memo)
+  if known != null: return known
+  // The parameter is no context the real check gives the receiver, so
+  // no call in it falls back (`fallback_off`).
+  mut probe = self.probeCopy()
+  now probe.enterProbeEpoch()
+  now probe.fallback_off = true
+  probed = now probe.expr(mut env, receiver, first.ty)
+  now self.probe_epochs = probe.probe_epochs
+  now self.own_probes = probe.own_probes
+  if probe.looks_inside: now self.looks_inside = true
+  let takes_it = false
+  if probed is Typing: now takes_it = now self.takesFirst(mut env, method, probed.ty)
+  now self.ownProbe(memo, takes_it)
+  takes_it
+
+// The error of `receiver.method(args)`, on a receiver of type `rt`,
+// where `rt` has a built-in method `method` names and the program's own
+// function `method` takes
+// the receiver too.
+fn builtinWins(
+  self: Typer
+  env: Env
+  id: int
+  receiver: int
+  method: str
+  args: List<int>
+  rt: int
+) -> Diagnostic:
+  short = lastName(method)
+  r = self.nodeAt(receiver)
+  // `x?.trim()`: its plain call needs `x` narrowed first, which `lsc fix`
+  // leaves to the program.
+  optional = self.kindAt(id) == "optional-method-call"
+  // A block after the call is no argument in its `( )`: `xs.each(): x =>`
+  // is `each(xs): ...`.
+  last = self.nodeAt(args.get(args.length().sub(1, saturate)) ?: -1)
+  block = args.length() > 0 and last.kind == "trailing-block"
+  before = if block: args.slice(0, args.length().sub(1, saturate)) ?: [] else: args
+  let shown = calledText(short, before)
+  if optional: now shown = "?" + shown
+  let named = "x"
+  if r.kind == "name":
+    now shown = r.text + shown
+    now named = r.text
+  sig = self.sigs.get(method)
+  let first = named
+  if found := sig:
+    if found.mutables.get(0) ?: false: now first = "mut " + named
+  rest = if before.length() == 0: "" else: ", ..."
+  plain = f'${short}(${first}${rest})' + (if block: ": ..." else: "")
+  owner = env.text(rt)
+  let yours = f'write `${plain}`; `lsc migrate` writes it so in code written for an earlier lsc'
+  never = (
+    not method.contains("::")
+    and neverTheFunctionMethods(methodKey(env, rt)).contains(short)
+  )
+  if never: now yours = f'write `${plain}`, which no earlier lsc called here'
+  // A `Process` has no menu key (`methodKey` gives ""), so its kind.
+  menu_key = methodKey(env, rt)
+  let migrate_key = menu_key
+  if migrate_key == "": now migrate_key = env.kind(rt)
+  class = migrateClass(menu_key, migrate_key, short, method.contains("::"))
+  if class == "not": now yours = f'write `${plain}`; `lsc migrate` does not rewrite it'
+  if class == "fix": now yours = f'write `${plain}`; `lsc fix` writes it so'
+  if optional:
+    note = if never: ", which no earlier lsc called here" else: ""
+    now yours = f'write `if ${named} != null: ${plain} else: null`${note}'
+  self.at(
+    id
+    f'`${shown}` is `${owner}`\'s built-in method `${short}`, not your function `${short}`, which takes this receiver too\n  help: a built-in method wins over your own function of its name, and lsc will not switch a call from yours to it unannounced: to call yours, ${yours}\n  help: or, to call `${owner}`\'s method `${short}` here, rename your function (`lsc doc names`, "Methods and your own functions")'
+  )
+
+// Whether node `id` has one type in any context, so that a function
+// whose first parameter does not take the type a probe found for it
+// cannot take it either: a name, a field, an index, a method call, a
+// string or a bool, and an `if`,
+// `?:` or `!` whose values are such.
+fn contextFree(self: Typer, id: int) -> bool:
+  if self.literalLike(id): return false
+  n = self.nodeAt(id)
+  k = n.kind
+  if k == "if":
+    then = self.kid(id, 1)
+    otherwise = self.kid(id, 2)
+    if not self.tailFree(then): return false
+    return otherwise < 0 or self.tailFree(otherwise)
+  if k == "coalesce": return self.contextFree(self.kid(id, 0)) and self.contextFree(self.kid(id, 1))
+  if k == "bubble": return self.contextFree(self.kid(id, 0))
+  fixed = (
+    k == "name"
+    or k == "field"
+    or k == "optional-field"
+    or k == "index"
+    or k == "method"
+    or k == "optional-method-call"
+    or k == "typed-method"
+    or k == "string"
+    or k == "bool"
+  )
+  fixed
+
+// Whether a branch's value, its block's last statement, has one type in
+// any context (`contextFree`).
+fn tailFree(self: Typer, block: int) -> bool:
+  kids = self.nodeKidsAt(block)
+  if kids.length() == 0: return false
+  tail = kids.get(kids.length().sub(1, saturate)) ?: return false
+  self.contextFree(tail)
+
+// Argument `index` as an overflow mode.
+fn overflowMode(self: Typer, id: int, method: str, args: List<int>, index: int) -> str | Diagnostic:
+  arg = (
+    args.get(index)
+    ?: return self.at(
+      id
+      f'`${method}` needs an overflow mode: use `wrap`, `saturate` or `checked`'
+    )
+  )
+  a = self.nodeAt(arg)
+  if a.kind != "name":
+    return self.at(arg, "expected an overflow mode: use `wrap`, `saturate` or `checked`")
+  if a.text == "wrap" or a.text == "saturate" or a.text == "checked": return a.text
+  self.at(arg, f'unknown overflow mode `${a.text}`; use `wrap`, `saturate` or `checked`')
+
+// The value of an operation with
+// an explicit overflow mode.
+fn explicitResult(mut self: Typer, mut env: Env, exact: RangeSet, it: int, mode: str) -> Typing:
+  info = env.info(it)
+  let range = exact
+  if mode == "saturate" or mode == "checked":
+    now range = exact.clamp(intMin(info.signed, info.bits), intMax(info.signed, info.bits))
+  elif not exact.isSubsetOf(env.full(it)):
+    now range = env.full(it)
+  if mode == "checked":
+    ty = now env.union([env.declared(it, range), env.plain(tyNull())])
+    return Typing(ty: ty, range: rangeEmpty())
+  Typing(ty: it, range: range)
+
+// A value for a slot of
+// declared type `target`.
+fn elementValue(mut self: Typer, mut env: Env, value: int, target: Declared) -> null | Diagnostic:
+  t = (now self.refusedExpr(mut env, value, target.ty))!
+  fitted = self.valueFits(env, value, target, t.ty, t.range)
+  if fitted is Diagnostic: return self.keptError(mut env, value, target.ty, t.ty, fitted)
+  if env.hasRange(target.ty) and t.ty != tyNever():
+    v = self.nodeAt(value)
+    self.fitsRange(v.line, v.col, t.range, target.range, target.text, boundShape(env, t.ty))!
+  null
+
+// `ed25519.engineKey(seed)` and `ed25519.engineVerify(a, m, s)`, the
+// engines that only the hidden `ed25519` module may call: a user's
+// `ed25519.x` is linked to that
+// module's `pub` function or refused.
+fn ed25519Engine(
+  mut self: Typer
+  mut env: Env
+  id: int
+  method: str
+  args: List<int>
+  marked: bool
+) -> Typing | Diagnostic:
+  unknown = f'`ed25519.${method}` is not defined: `ed25519` has `key`, `generate`, `publicKey` and `verify`'
+  if not self.function_name.startsWith("lsc-builtin::ed25519::"): return self.at(id, unknown)
+  let arity = 1
+  let result = tyEd25519Key()
+  if method == "engineVerify":
+    now arity = 3
+    now result = tyBool()
+  elif method != "engineKey":
+    return self.at(id, unknown)
+  name = "ed25519." + method
+  self.immutableMethod(id, marked)!
+  self.checkWait(id, name, false)!
+  self.operationArity(id, name, args, arity)!
+  for arg in args:
+    fitted = now self.elementValue(mut env, arg, env.plain(tyBytes()))
+    fitted!
+  now self.noteResolved(id, if method == "engineKey": "Ed25519|key" else: "Ed25519|verify")
+  Typing(ty: result, range: rangeEmpty())
+
+// `crypto.engineX25519(scalar, u)`, `crypto.engineSeal(algorithm, key,
+// nonce, aad, plaintext)`, `crypto.engineOpen(algorithm, key, nonce,
+// aad, sealed)`, `crypto.engineCbc(op, key, iv, input)`,
+// `crypto.engineRsa(op, key, message, signature)`,
+// `crypto.engineP256(op, key, message)` and
+// `crypto.engineP256Verify(point, message, signature)`, the engines
+// that only the hidden `crypto` module may call, after its checks of
+// lengths: each gives `Bytes | null`, and the
+// last a `bool`. Elsewhere, and for another
+// name, null: a user's `crypto.x` is linked
+// to that module's `pub` function or refused.
+fn cryptoEngine(
+  mut self: Typer
+  mut env: Env
+  id: int
+  method: str
+  args: List<int>
+  marked: bool
+) -> Typing | Diagnostic | null:
+  if not self.function_name.startsWith("lsc-builtin::crypto::"): return null
+  let op = "x25519"
+  let arity = 2
+  // How many operands lead with an `int`: an AEAD's algorithm and
+  // P-256's operation.
+  let ints = 0
+  if method == "engineSeal" or method == "engineOpen":
+    now op = if method == "engineSeal": "seal" else: "open"
+    now arity = 5
+    now ints = 1
+  elif method == "engineCbc":
+    now op = "cbc"
+    now arity = 4
+    now ints = 1
+  elif method == "engineRsa":
+    now op = "rsa"
+    now arity = 4
+    now ints = 1
+  elif method == "engineP256":
+    now op = "p256"
+    now arity = 3
+    now ints = 1
+  elif method == "engineP256Verify":
+    now op = "p256Verify"
+    now arity = 3
+  elif method != "engineX25519":
+    return null
+  name = "crypto." + method
+  self.immutableMethod(id, marked)!
+  self.checkWait(id, name, false)!
+  self.operationArity(id, name, args, arity)!
+  let at = 0
+  for arg in args:
+    want = if at < ints: env.plain(tyInt()) else: env.plain(tyBytes())
+    fitted = now self.elementValue(mut env, arg, want)
+    fitted!
+    now at = at.add(1, saturate)
+  now self.noteResolved(id, "Crypto|" + op)
+  if op == "p256Verify": return Typing(ty: tyBool(), range: rangeEmpty())
+  result = now env.union([env.plain(tyBytes()), env.plain(tyNull())])
+  Typing(ty: result, range: rangeEmpty())
+
+// `key.publicKey()` and `key.sign(message)` on an `Ed25519Key`, each a
+// new `Bytes`. Linking may have renamed the method to a module's
+// function of the same name; a handle has only its own methods, so the
+// module prefix is dropped.
+fn ed25519KeyMethod(
+  mut self: Typer
+  mut env: Env
+  id: int
+  receiver: int
+  method: str
+  args: List<int>
+  marked: bool
+) -> Typing | Diagnostic:
+  parts = method.split("::")
+  short = parts.get(parts.length().sub(1, saturate)) ?: method
+  let arity = 0
+  if short == "sign":
+    now arity = 1
+  elif short != "publicKey":
+    return self.at(
+      id
+      f'`${short}` is not a method of an `Ed25519Key`, which has only `publicKey()` and `sign(message)`'
+    )
+  self.immutableMethod(id, marked)!
+  self.checkWait(id, short, false)!
+  self.operationArity(id, short, args, arity)!
+  checked_ok = now self.expr(mut env, receiver, -1)
+  checked_ok!
+  for arg in args:
+    fitted = now self.elementValue(mut env, arg, env.plain(tyBytes()))
+    fitted!
+  now self.noteResolved(id, "Ed25519|" + short)
+  Typing(ty: tyBytes(), range: rangeEmpty())
+
+// The words of an old spelling's help where the program's own function
+// takes the new name's receiver: `lsc fix` leaves each
+// call whose help has them (fix.lsc, `fxRewrite`), so
+// the check after the fix reports it.
+fn renameTaken() -> str:
+  "takes this receiver too, and the built-in method's call beside it would be an error"
+
+// An old spelling that resolved to a builtin: reported once every
+// function checks. `namespace` is `Bytes` for its
+// constructors, else empty. Beside the program's own
+// function of the new name, as `sortedWith`, that takes
+// the receiver, the renamed call would be the built-in's
+// beside it, an error whose fix calls the function, so `lsc fix` leaves that call to be renamed
+// once the function has another name: the function the
+// new name would link to there, the module's own or one
+// imported by name (`Program.takers`).
+fn warnRename(mut self: Typer, mut env: Env, id: int, method: str, namespace: str):
+  if legacyMethod(method) != method: return
+  old = if namespace == "": method else: namespace + "." + method
+  if renamedTo(old) == old: return
+  n = self.nodeAt(id)
+  said = f'`${old}` is now `${renamedTo(old)}`'
+  renamed = renamedTo(old)
+  let taken = false
+  if n.kind == "method" and namespace == "" and not renamed.contains("."):
+    receiver = self.kid(id, 0)
+    if rt := self.types.get(receiver):
+      taker = self.program.takers.get(id) ?: renamed
+      if self.functionInScope(taker):
+        now taken = now self.ownFunctionTakes(mut env, receiver, taker, rt)
+  let help = renameHelp(old)
+  if taken:
+    now help = f'your function `${renamed}` ${renameTaken()}: rename that function, then `lsc fix` rewrites this call'
+  warning = withHelp(diagnostic(n.line, n.col, said), help)
+  mut warnings = self.warnings
+  now self.warnings = []
+  now warnings.push(warning)
+  now self.warnings = warnings
+
+// `d`, an error in method call `id`, `hash.sha256(b)`, where a local or
+// a parameter `hash` hides the namespace while it is in scope, with a
+// first help line that says so. Only an error at the call
+// or at `hash` itself gets it, and only for a member of
+// the namespace, as `sha256`. The guess for a String's or
+// Bytes' method of that name names the same call, which
+// the hidden namespace makes no call here, so it goes.
+fn hiddenNamespace(self: Typer, d: Diagnostic, id: int) -> Diagnostic:
+  if isAside(d): return d
+  call = self.nodeAt(id)
+  receiver = self.nodeAt(self.kid(id, 0))
+  if receiver.kind != "name": return d
+  root = receiver.text
+  at_call = d.line == call.line and d.col == call.col
+  at_root = d.line == receiver.line and d.col == receiver.col
+  if not at_call and not at_root: return d
+  if not libraryMember(root, call.text): return d
+  if d.message.contains(f'hides the `${root}` namespace'): return d
+  if self.lookup(root) is null: return d
+  lines = d.message.split("\n  help: ")
+  let kept = lines.get(0) ?: d.message
+  for line in lines.slice(1, lines.length()) ?: []:
+    if not line.contains("(`lsc doc crypto`)"): now kept = kept + "\n  help: " + line
+  help = f'the local `${root}` hides the `${root}` namespace while it is in scope: rename the local, or the parameter, to call `${libraryCall(root)}` here'
+  withHelpFirst(Diagnostic(...d, message: kept), help)
+
+// A method call: `receiver.method(args)`, the builtins by
+// the receiver's type, then the methods of the receiver's
+// struct, then a free function that takes the receiver
+// first (`resolveMethodCall`). An error of a call with a
+// Reader's labels whose receiver is not a Reader says
+// whose labels they are (`readerLabelsElsewhere`).
+fn methodCall(mut self: Typer, mut env: Env, id: int, expected: int) -> Typing | Diagnostic:
+  e = self.nodeAt(id)
+  method = e.text
+  receiver = self.kid(id, 0)
+  r = self.nodeAt(receiver)
+  // The release after 2026-11: the parser gave `fs.info(p)`
+  // every option of the `fs` operation, so on a local value
+  // named `fs` it is never that value's own method.
+  if r.kind == "name" and r.text == "fs" and fsFillsOptions(method):
+    if local := self.lookup("fs"):
+      shown = env.text(local.ty)
+      return withHelp(
+        self.at(
+          receiver
+          f'`fs.${method}(...)` is the `fs` capability\'s call, but `fs` here is a local `${shown}`'
+        )
+        f'rename the local, as `files`: the parser gives `fs.${method}(...)` the options of `fs.${method}`, so it never calls a method of yours'
+      )
+  if label_at := (self.program.more.get(id) ?: []).get(0):
+    let takes = label_at == unlabeledDeadline()
+    if not takes: now takes = now self.takesDeadlineLabel(mut env, receiver, method)
+    if not takes:
+      at = label_at.split(":")
+      line = (boundOfText(at.get(0) ?: "") ?: boundOf(e.line)).toInt() ?: e.line
+      col = (boundOfText(at.get(1) ?: "") ?: boundOf(e.col)).toInt() ?: e.col
+      return diagnostic(line, col, "unexpected argument label `timeout_ms`")
+  // `p.resizePty(rows: r, cols: c)` on a `Process` takes its labels
+  // here, so the parser keeps them as written and a `resizePty` of the
+  // program's own gets its own.
+  pty_labels = now self.resizePtyLabels(mut env, id, receiver, method)
+  if pty_labels is Diagnostic: return pty_labels
+  // Blocks step 3: labels where only a builtin's method can be the
+  // callee, as `xs.push(item: 1)`.
+  if not pty_labels:
+    refused = now self.methodLabelsRefused(mut env, id, receiver, method)
+    if refused is Diagnostic: return refused
+  result = now self.resolveMethodCall(mut env, id, expected)
+  if result is Diagnostic and not isAside(result):
+    return now self.readerLabelsElsewhere(mut env, result, id)
+  resolved = result!
+  elsewhere = self.filledElsewhere(id, method)
+  elsewhere!
+  self.methodLabelsReached(id)!
+  resolved
+
+// `build.get("key")`, call `id`, the value
+// that `--stamp key=value` gave the build, as a `String | null` whether
+// or not the build was stamped, so a program checks the same
+// either way. The name must be a String literal, so the names a
+// program reads are fixed when it compiles. The call resolves
+// to `BuildStamp|<value>`, or `BuildStamp` for `null`, which
+// the lowerings make a constant (lower_typed.lsc, js_gen.lsc).
+fn buildCall(
+  mut self: Typer
+  mut env: Env
+  id: int
+  method: str
+  args: List<int>
+  marked: bool
+) -> Typing | Diagnostic:
+  if method != "get":
+    return withHelp(
+      self.at(id, f'unknown operation `build.${method}`: `build` has `build.get`')
+      buildStampHelp()
+    )
+  self.immutableMethod(id, marked)!
+  if args.length() != 1:
+    return withHelp(
+      self.at(id, f'`build.get` takes one argument, the stamp\'s name, found ${args.length()}')
+      buildStampHelp()
+    )
+  key_id = args.get(0) ?: -1
+  key = self.nodeAt(key_id)
+  if key.kind != "string":
+    return withHelp(
+      self.at(
+        key_id
+        "`build.get` takes the stamp's name as a string literal, as in `build.get(\"commit\")`"
+      )
+      "a build's stamps are fixed when it compiles, so the names a program reads are too"
+    )
+  name = bytesText(key.data)
+  if problem := stampNameProblem(name): return withHelp(self.at(key_id, problem), buildStampHelp())
+  typed_key = now self.expr(mut env, key_id, -1)
+  typed_key!
+  let resolved = "BuildStamp"
+  for stamp in self.program.stamps:
+    (given, value) = stamp
+    if given == name: now resolved = "BuildStamp|" + value
+  now self.noteResolved(id, resolved)
+  ty = now env.union([env.plain(tyString()), env.plain(tyNull())])
+  Typing(ty: ty, range: rangeEmpty())
+
+// The type of the field path `fields` (the last first) from binding
+// `local`, named `root`, of type `start`, where a changing method may
+// change it in place: its last field is `mut`, or the path is one field of
+// a `mut` binding (`placeReceiver`); else the error that says which field
+// refuses it.
+fn fieldPathType(
+  mut self: Typer
+  mut env: Env
+  receiver: int
+  fields: List<str>
+  root: str
+  local: Binding
+  start: int
+) -> int | Diagnostic:
+  let ty = start
+  let place = root
+  let i = fields.length()
+  while i > 0:
+    now i = i - 1
+    f = fields.get(i) ?: ""
+    first = i.add(1, saturate) == fields.length()
+    field = (now self.writableField(mut env, ty, f, receiver, place))!
+    if i == 0 and not (field.mutable or (first and local.mut_value)):
+      help = if first:
+        f'declare `${place}` with `mut`, as in `mut ${place} = ...` (in a method, `mut self`), or the field as `mut ${f}: ...`'
+      else:
+        f'past the first field, only a `mut` field changes in place: declare it as `mut ${f}: ...` in `${env.text(ty)}`'
+      return withHelp(
+        self.at(
+          receiver
+          f'cannot mutate `${place}.${f}`: the field is not `mut` and `${place}` is not a `mut` binding'
+        )
+        help
+      )
+    now ty = field.declared.ty
+    now place = place + "." + f
+  ty
+
+// Where lsc2 stands aside at `now <text>.<method>(...)` on a field of
+// binding `local`, named `root`, narrowed to `narrowed`: the stand-aside,
+// else null (`placeReceiver`).
+fn placeAside(
+  self: Typer
+  env: Env
+  root: str
+  local: Binding
+  narrowed: int
+  text: str
+  method: str
+) -> null | Diagnostic:
+  // The field changes where the root keeps its value, so lsc2 takes
+  // only a root whose value is its own: a `let`, `mut` or constant
+  // binding's, a parameter's (a `mut` one's is the caller's own, as
+  // lsc's; a constant one gets a copy of its own, lower_moves.lsc,
+  // `ownCopies`), a `for` variable's (over a list, a map or a set, a
+  // copy of the element's, the entry's or a pair's part's,
+  // lower_moves.lsc, `bindLoopName`; a sequence's item is the loop's own),
+  // a closure's parameter's (a copy of its own, lower_moves.lsc,
+  // `closureCopies`), or a service field's. Another binding may read a
+  // value another place holds, so lsc2 stands aside there.
+  owner = self.kindAt(local.node)
+  own = owner == "decl" or owner == "service-field" or owner == "param" or owner == "for"
+  if not (own or self.closure_params.has(local.id)):
+    return aside(
+      f'`now ${text}.${method}(...)` on a field of `${root}`, whose value is not its own'
+    )
+  // A root that a test narrowed from a union holding an error family is
+  // read as a copy of its struct with no references of its own
+  // (lower_families.lsc, `familyConvert`), so the change would change
+  // the copy and release what the root still holds: an interface's `mut
+  // self` method freed the payload the root holds (SIGSEGV), and a
+  // struct's read freed text. A root narrowed to one of the family's own
+  // members is refused above (`insideFamilyOf`); for any other, lsc2
+  // stands aside, so lsc refuses the program (front.lsc).
+  if narrowed != local.ty:
+    let family = false
+    for m in env.members(local.ty):
+      if env.familyOf(m.ty) != null: now family = true
+    if family:
+      return aside(
+        f'`now ${text}.${method}(...)` on a field of `${root}`, which a test narrowed from `${env.text(local.ty)}`'
+      )
+  null

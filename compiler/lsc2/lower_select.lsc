@@ -1,0 +1,697 @@
+// S2-18: `select:` on lsc2's native path (docs/m7-tasks.md,
+// "Select"). The operands of every arm run once, in order. An arm
+// table of 32 bytes an arm (0 its operation, 8 its object, 16 its
+// slot and 24 its word, where the runtime leaves the arm's status)
+// goes to the channels unit's `lsc.select` (runtime/channels.lsc),
+// which waits until one arm can go on, does that arm's operation
+// and gives its index, or -1 for a stop. Then the operands go, but
+// for what the arm that ran keeps (a send's value that moved into
+// its channel, the handle of the task whose result it reads), and
+// that arm's body runs with its value bound.
+//
+// A Ticker's `next` and a Semaphore's acquire are arms too, and alone they
+// are a wait of their own through `lsc.select` (`lowerTickerSemaphore`).
+// A function that takes or releases a Semaphore's permit notes the task's
+// permit count as it starts, and so does each pass of a loop whose body
+// takes one; each exit of that call or pass gives back the permits taken
+// since (`permitMark`, `permitPass`). A Watch's and the signals' arms look
+// once through their timed `next`, whose address is the arm's word
+// (`selectLook`), and give what it found (`selectLooked`).
+
+import codegen
+
+// What one arm's operands evaluated to: its operation (as `lsc.select`
+// numbers it: 0 a receive, 1 a send, 2 a task, 3 a sleep, 4 a Ticker's
+// `next`, 5 a Watch's `next`, 6 `signals.next()`, 7 a Semaphore's
+// acquire), the object (a channel's, a task's, a Ticker's, a Watch's or a
+// Semaphore's handle) and whether it is new, the slot (a receive's or a
+// send's element, a Ticker's count of ticks, a look's `IoResult` or an
+// acquire's waiter), the word (a sleep's milliseconds, or the function a
+// look calls) and the element's type, or a task's result type.
+struct SelectOperands:
+  op: int
+  object: codegen.Operand
+  fresh: bool
+  slot: codegen.Operand
+  word: codegen.Operand
+  element: int
+  // The frame words that may hold pins of a new handle and of a send's
+  // value while a later operand runs (`selectPin`, `pin`): `pin` makes
+  // none for an element that holds no buffer.
+  pins: List<int>
+
+// S1-13: a new channel's or task's handle, `value`, in a frame word that
+// a stop's exit or a return releases while a later operand runs, as
+// select_stmt's `hold_temporary` holds each operand (`pinWaited`'s pin of
+// a handle). The frame word, or -1 for none; `lowerSelect` drops the pin,
+// without its release, once `lsc.select` has the operands, and
+// `lowerTickerSemaphore` once a timed acquire's deadline is lowered.
+fn selectPin(mut l: Lowering, value: codegen.Operand) -> int:
+  if not frees(l): return -1
+  mark = l.values
+  at = l.area
+  word = now l.value()
+  area(mut l, word, 8)
+  now l.add(codegen.Store(addr: word, offset: 0, value: value, width: 8))
+  now l.release(mark)
+  mut pins = l.pins
+  now l.pins = []
+  now pins.push(Pin(at: at, ty: -1))
+  now l.pins = pins
+  at
+
+// The arm's operation, as `lsc.select` numbers it, for the arm whose wait
+// is node `wait`, waiting on node `call`: 0 a receive, 1 a send, 2 a
+// task, 3 a sleep, 4 a Ticker's `next`, 5 a Watch's `next`, 6
+// `signals.next()` and 7 a Semaphore's
+// acquire, or -1 for none of them.
+fn selectArmOp(l: Lowering, facts: TypeFacts, wait: int, call: int) -> int:
+  armOp(l.nodes, l.checked, facts, wait, call)
+
+// `selectArmOp` of the tree `nodes`, which `checked` checked.
+fn armOp(nodes: List<Node>, checked: Checked, facts: TypeFacts, wait: int, call: int) -> int:
+  if facts.wait_handles.has(wait): return 2
+  node = nodes.get(call) ?: return -1
+  if node.kind != "method": return -1
+  receiver_id = node.kids.get(0) ?: -1
+  receiver = nodes.get(receiver_id) ?: noNode()
+  if receiver.kind == "name" and not checked.slots.has(receiver_id):
+    if receiver.text == "clock" and node.text == "sleepMs": return 3
+    if receiver.text == "signals": return 6
+  rt = facts.types.get(receiver_id) ?: tyNever()
+  if kindOf(facts, rt) == "Channel":
+    if node.text == "receive": return 0
+    if node.text == "send": return 1
+  if rt == tyTicker(): return 4
+  if rt == tySemaphore(): return 7
+  if rt == tyWatch(): return 5
+  -1
+
+// S2-18: the exports that the Watch's and the signals' arms of
+// `program`'s selects look through, each once, in the order of the tree:
+// the watch unit's `lsc_watch_next_timeout` and the core unit's
+// `lsc_signals_next_timeout`, whose addresses the arms' words hold
+// (`selectLook`). The units link them as they link the exports that the
+// program's own calls of the same methods call (units.lsc, `askUnits`).
+fn selectLookExports(program: Program, facts: TypeFacts, checked: Checked) -> List<str>:
+  mut out: List<str> = []
+  for node in program.nodes:
+    if node.kind != "select-arm": continue
+    wait = node.kids.get(0) ?: -1
+    inner = (program.nodes.get(wait) ?: noNode()).kids.get(0) ?: -1
+    let call = inner
+    wrapper = program.nodes.get(inner) ?: noNode()
+    if wrapper.kind == "capabilities": now call = wrapper.kids.get(0) ?: -1
+    op = armOp(program.nodes, checked, facts, wait, call)
+    let symbol = ""
+    if op == 5: now symbol = "lsc_watch_next_timeout"
+    if op == 6: now symbol = "lsc_signals_next_timeout"
+    if symbol != "" and not out.contains(symbol): now out.push(symbol)
+  out
+
+// The address of the export `symbol`, the function that a Watch's or the
+// signals' arm calls to look once, with no wait (runtime/channels.lsc,
+// kinds 5 and 6).
+fn selectLook(mut l: Lowering, symbol: str) -> codegen.Operand | codegen.CodegenError:
+  callee = l.exports.get(symbol) ?: return codegen.missing(f'the export `${symbol}`')
+  word = now l.value()
+  now l.add(codegen.FuncAddr(dst: word, callee: callee))
+  word
+
+// Kid `index` of node `id`, or -1.
+fn selectKid(l: Lowering, id: int, index: int) -> int:
+  (l.nodes.get(id) ?: noNode()).kids.get(index) ?: -1
+
+// Operand `operand`, or a temporary copy of it when it is a binding's
+// value, which a later operand may assign.
+fn selectHeld(mut l: Lowering, operand: codegen.Operand) -> codegen.Operand:
+  if operand is int and operand < l.slots:
+    v = now l.value()
+    now l.add(codegen.Copy(dst: v, src: operand))
+    return v
+  operand
+
+// The operands of the arm whose wait is node `wait`, evaluated in order
+// (`select_operands`).
+fn selectOperands(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  wait: int
+) -> SelectOperands | codegen.CodegenError:
+  inner = selectKid(l, wait, 0)
+  let call = inner
+  if (l.nodes.get(inner) ?: noNode()).kind == "capabilities": now call = selectKid(l, inner, 0)
+  op = selectArmOp(l, facts, wait, call)
+  if op < 0: return codegen.missing("a `select` arm's operation")
+  none = SelectOperands(
+    op: op
+    object: lit(0)
+    fresh: false
+    slot: lit(0)
+    word: lit(0)
+    element: tyNever()
+    pins: []
+  )
+  if op == 2:
+    handle = selectHeld(mut l, lowerNode(mut l, f, inner)!)
+    result = resultOf(facts, facts.types.get(inner) ?: tyNever())
+    fresh_handle = isFresh(l, inner)
+    mut held: List<int> = []
+    if fresh_handle: now held.push(selectPin(mut l, handle))
+    return SelectOperands(...none, object: handle, fresh: fresh_handle, element: result, pins: held)
+  if op == 3:
+    ms = selectHeld(mut l, lowerNode(mut l, f, selectKid(l, call, 1))!)
+    return SelectOperands(...none, word: ms)
+  // The signals' slot is the `IoResult` that `lsc_signals_next_timeout`
+  // fills, 40 bytes; the arm has no object.
+  if op == 6:
+    slot = now l.value()
+    area(mut l, slot, 40)
+    look = selectLook(mut l, "lsc_signals_next_timeout")!
+    return SelectOperands(...none, slot: slot, word: look)
+  receiver_id = selectKid(l, call, 0)
+  channel_ty = facts.types.get(receiver_id) ?: tyNever()
+  element = resultOf(facts, channel_ty)
+  channel = selectHeld(mut l, lowerNode(mut l, f, receiver_id)!)
+  fresh = isFresh(l, receiver_id)
+  mut pins: List<int> = []
+  if fresh: now pins.push(selectPin(mut l, channel))
+  // A Ticker's slot gets its count of ticks, an `int`; an acquire's is its
+  // waiter, 24 bytes that `lsc.select` queues on the Semaphore and takes
+  // off before it returns.
+  if op == 4 or op == 7:
+    slot = now l.value()
+    area(mut l, slot, if op == 4: 8 else: 24)
+    return SelectOperands(
+      ...none
+      object: channel
+      fresh: fresh
+      slot: slot
+      element: tyInt()
+      pins: pins
+    )
+  // A Watch's slot is an `IoResult`, 40 bytes, and then the record of the
+  // `WatchEvent` that `lsc_watch_next_timeout` fills (lower_io.lsc,
+  // `watchEventBytes`).
+  if op == 5:
+    slot = now l.value()
+    area(mut l, slot, 40.add(watchEventBytes(), saturate))
+    look = selectLook(mut l, "lsc_watch_next_timeout")!
+    return SelectOperands(
+      ...none
+      object: channel
+      fresh: fresh
+      slot: slot
+      word: look
+      pins: pins
+    )
+  if op == 0:
+    slot = areaFor(mut l, facts, element)
+    return SelectOperands(
+      ...none
+      object: channel
+      fresh: fresh
+      slot: slot
+      element: element
+      pins: pins
+    )
+  // A send's value moves to the channel with references of its own, if
+  // its arm runs; else they go after the select.
+  value_id = selectKid(l, call, 1)
+  value = lowerNode(mut l, f, value_id)!
+  at = l.area
+  slot = areaFor(mut l, facts, element)
+  from = facts.types.get(value_id) ?: element
+  storeInto(mut l, facts, slot, 0, element, value, from)!
+  // An error member boxed as its family (lower_families.lsc).
+  keepConverted(mut l, facts, isFresh(l, value_id), slot, 0, element, value, from)
+  // The slot's value, held as the channel is while a later operand runs.
+  pin(mut l, facts, at, element)
+  now pins.push(at)
+  SelectOperands(...none, object: channel, fresh: fresh, slot: slot, element: element, pins: pins)
+
+// The value of the arm that ran, of type `ty`, from its operands `o` and
+// its status `status` (`select_result`): a receive's value, or null once
+// its channel is closed and empty; a send's null, or `ChannelClosed`; a
+// task's result. A sleep gives none.
+fn selectResult(
+  mut l: Lowering
+  facts: TypeFacts
+  o: SelectOperands
+  status: codegen.Operand
+  ty: int
+) -> codegen.Operand | codegen.CodegenError | null:
+  if o.op == 0:
+    u = areaFor(mut l, facts, ty)
+    absent = now l.fresh()
+    end = now l.fresh()
+    got = compared(mut l, "==", status, lit(1))
+    now l.add(codegen.Branch(cond: got, label: absent, when: false))
+    storeInto(mut l, facts, u, 0, ty, loadFrom(mut l, facts, o.slot, 0, o.element), o.element)!
+    now l.add(codegen.Jump(label: end))
+    now l.add(codegen.Place(label: absent))
+    storeInto(mut l, facts, u, 0, ty, nothing(), tyNull())!
+    now l.add(codegen.Place(label: end))
+    return u
+  if o.op == 1:
+    u = areaFor(mut l, facts, ty)
+    sent = compared(mut l, "==", status, lit(1))
+    tag = now l.value()
+    now l.add(
+      codegen.Select(
+        dst: tag
+        cond: sent
+        a: lit(memberIndex(facts, ty, tyNull()))
+        b: lit(memberNamed(facts, ty, "ChannelClosed"))
+      )
+    )
+    now l.add(codegen.Store(addr: u, offset: 0, value: tag, width: tagStoreWidth()))
+    return u
+  if o.op == 2:
+    result = o.element
+    waited = waitedResult(mut l, facts, o.object, result, false)!
+    got = coerce(mut l, facts, waited, result, ty)!
+    // As after `r <= h`: the handle goes, and a task asked to stop stops
+    // here, its result released.
+    if o.fresh:
+      countHandle(mut l, o.object, -1)
+    stopCheck(mut l, facts, [Releasing(value: got, ty: ty, fresh: true)])
+    return got
+  // A Ticker's count of the ticks it took. An acquire, like a sleep, gives
+  // none.
+  if o.op == 4:
+    return coerce(mut l, facts, loadFrom(mut l, facts, o.slot, 0, tyInt()), tyInt(), ty)
+  if o.op == 5 or o.op == 6: return selectLooked(mut l, facts, o, ty)
+  null
+
+// A Watch's or the signals' arm that ran, of type `ty`, from its operands
+// `o`: what its look found (tag 0), the change's `WatchEvent` (S2-02), in
+// the record after the `IoResult`, or the signal's name, the result's
+// bytes; else null, once the watch is closed or ended or the signals have
+// stopped (tag 2). The value takes the
+// references the look moved into the slot.
+fn selectLooked(
+  mut l: Lowering
+  facts: TypeFacts
+  o: SelectOperands
+  ty: int
+) -> codegen.Operand | codegen.CodegenError:
+  v = now l.value()
+  absent = now l.fresh()
+  end = now l.fresh()
+  tag = now l.value()
+  now l.add(codegen.Load(dst: tag, addr: o.slot, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Branch(cond: tag, label: absent, when: true))
+  if o.op == 5:
+    let event_ty = tyNever()
+    for part in facts.env.parts(ty):
+      if isWatchEvent(facts.env, part.ty): now event_ty = part.ty
+    record = now l.value()
+    now l.add(codegen.Arith(dst: record, op: "+", a: o.slot, b: lit(40)))
+    event = watchEvent(mut l, facts, record, event_ty)!
+    now l.add(codegen.Copy(dst: v, src: coerce(mut l, facts, event, event_ty, ty)!))
+  else:
+    name = offsetOf(mut l, o.slot, 24)
+    now l.add(codegen.Copy(dst: v, src: coerce(mut l, facts, name, tyString(), ty)!))
+  now l.release(v.add(1, saturate))
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: absent))
+  now l.add(codegen.Copy(dst: v, src: coerce(mut l, facts, nothing(), tyNull(), ty)!))
+  now l.release(v.add(1, saturate))
+  now l.add(codegen.Place(label: end))
+  v
+
+// `select:`, node `id` (`select_stmt`).
+fn lowerSelect(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  callee = taskExport(l, "lsc.select")!
+  mark = l.values
+  mut arms: List<int> = []
+  let otherwise = -1
+  for kid in node.kids:
+    k = (l.nodes.get(kid) ?: noNode()).kind
+    if k == "select-arm": now arms.push(kid)
+    if k == "select-else": now otherwise = kid
+  count = arms.length()
+  mut operands: List<SelectOperands> = []
+  for arm in arms:
+    o = selectOperands(mut l, f, facts, selectKid(l, arm, 0))!
+    now operands.push(o)
+  mut operand_pins: List<int> = []
+  for o in operands:
+    for at in o.pins:
+      if at >= 0: now operand_pins.push(at)
+  table = now l.value()
+  area(mut l, table, count.mul(32, saturate))
+  let index = 0
+  for o in operands:
+    at = index.mul(32, saturate)
+    now l.add(codegen.Store(addr: table, offset: at, value: lit(o.op), width: 8))
+    now l.add(codegen.Store(addr: table, offset: at.add(8, saturate), value: o.object, width: 8))
+    now l.add(codegen.Store(addr: table, offset: at.add(16, saturate), value: o.slot, width: 8))
+    now l.add(codegen.Store(addr: table, offset: at.add(24, saturate), value: o.word, width: 8))
+    now index = index.add(1, saturate)
+  mode = if otherwise >= 0: 1 else: 0
+  chosen = now l.value()
+  now l.add(codegen.Call(dst: chosen, callee: callee, args: [table, lit(count), lit(mode)]))
+  // The operands' pins go without their releases: what follows releases
+  // each operand, or the arm that ran keeps it.
+  unpinWaited(mut l, operand_pins)
+  // The runtime is done with every operand. Each goes now, but for a
+  // send's value that moved into its channel, and the handle of the task
+  // whose arm runs, which its wait reads first.
+  mut statuses: List<codegen.Operand> = []
+  now index = 0
+  for o in operands:
+    status = now l.value()
+    now l.add(
+      codegen.Load(
+        dst: status
+        addr: table
+        offset: index.mul(32, saturate).add(24, saturate)
+        width: 8
+        signed: false
+      )
+    )
+    now statuses.push(status)
+    won = compared(mut l, "==", chosen, lit(index))
+    if o.op == 1 and holdsBuffer(facts, o.element):
+      moved = compared(mut l, "==", status, lit(1))
+      kept = now l.value()
+      now l.add(codegen.Select(dst: kept, cond: won, a: moved, b: lit(0)))
+      skip = now l.fresh()
+      now l.add(codegen.Branch(cond: kept, label: skip, when: true))
+      releaseRefs(mut l, facts, o.slot, o.element)
+      now l.add(codegen.Place(label: skip))
+    if o.fresh:
+      if o.op == 2:
+        skip = now l.fresh()
+        now l.add(codegen.Branch(cond: won, label: skip, when: true))
+        countHandle(mut l, o.object, -1)
+        now l.add(codegen.Place(label: skip))
+      else:
+        countHandle(mut l, o.object, -1)
+    now index = index.add(1, saturate)
+  // -1: the task was asked to stop, and no arm took anything.
+  end = now l.fresh()
+  go = now l.fresh()
+  stopped = compared(mut l, "<", chosen, lit(0))
+  now l.add(codegen.Branch(cond: stopped, label: go, when: false))
+  stopCheck(mut l, facts, [])
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: go))
+  mut labels: List<int> = []
+  for arm in arms:
+    now labels.push(now l.fresh())
+  other = now l.fresh()
+  now index = 0
+  for label in labels:
+    hit = compared(mut l, "==", chosen, lit(index))
+    now l.add(codegen.Branch(cond: hit, label: label, when: true))
+    now index = index.add(1, saturate)
+  now l.add(codegen.Jump(label: other))
+  now index = 0
+  for arm in arms:
+    now l.add(codegen.Place(label: labels.get(index) ?: end))
+    o = operands.get(index) ?: break
+    status = statuses.get(index) ?: lit(0)
+    now index = index.add(1, saturate)
+    inner = l.values
+    held = l.held.length()
+    wait = selectKid(l, arm, 0)
+    ty = facts.types.get(wait) ?: tyUnit()
+    value = selectResult(mut l, facts, o, status, ty)!
+    a = l.nodes.get(arm) ?: noNode()
+    if v := value:
+      if a.value == 1:
+        // L3.3: an error the arm took, from a task's end or a channel, or
+        // a send's `ChannelClosed`, takes the arm's place, as a wait's
+        // does. The value is the arm's own.
+        if facts.env.holdsError(ty):
+          at = locationOf(mut l, wait)
+          if at >= 0: traceAddAt(mut l, facts, v, ty, at)!
+        bindWaited(mut l, facts, true, l.slotOf(arm), v, ty)!
+      else:
+        releaseIfFresh(mut l, facts, Releasing(value: v, ty: ty, fresh: true))
+    body = selectKid(l, arm, 1)
+    done = lowerNode(mut l, f, body)!
+    discardTask(mut l, body, done)
+    discardFresh(mut l, body, done)
+    // The arm's binding ends with its body.
+    let i = l.held.length()
+    while i > held:
+      now i = i.sub(1, saturate)
+      h = l.held.get(i) ?: break
+      releaseHeld(mut l, facts, h)
+    now l.held = l.held.slice(0, held) ?: []
+    now l.release(inner)
+    now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: other))
+  if otherwise >= 0:
+    body = selectKid(l, otherwise, 0)
+    done = lowerNode(mut l, f, body)!
+    discardTask(mut l, body, done)
+    discardFresh(mut l, body, done)
+  now l.add(codegen.Place(label: end))
+  now l.release(mark)
+  nothing()
+
+// One arm of a wait that looks at its arms in order (`OrderedArm`): its
+// operation, object, slot and word, as `lsc.select` reads them.
+struct OrderedArm:
+  op: int
+  object: codegen.Operand
+  slot: codegen.Operand
+  word: codegen.Operand
+
+// A wait in `lsc.select` on `arms`, in their order (mode 2): the arm that
+// ran, or -1 when the task was asked to stop (`select_in_order`).
+fn selectInOrder(mut l: Lowering, arms: List<OrderedArm>) -> codegen.Operand | codegen.CodegenError:
+  callee = taskExport(l, "lsc.select")!
+  count = arms.length()
+  table = now l.value()
+  area(mut l, table, count.mul(32, saturate))
+  let index = 0
+  for a in arms:
+    at = index.mul(32, saturate)
+    now l.add(codegen.Store(addr: table, offset: at, value: lit(a.op), width: 8))
+    now l.add(codegen.Store(addr: table, offset: at.add(8, saturate), value: a.object, width: 8))
+    now l.add(codegen.Store(addr: table, offset: at.add(16, saturate), value: a.slot, width: 8))
+    now l.add(codegen.Store(addr: table, offset: at.add(24, saturate), value: a.word, width: 8))
+    now index = index.add(1, saturate)
+  chosen = now l.value()
+  now l.add(codegen.Call(dst: chosen, callee: callee, args: [table, lit(count), lit(2)]))
+  chosen
+
+// `Semaphore(permits: n)`, struct literal `node`: the channels unit's
+// `lsc.semaphore_new` (`semaphore_new`).
+fn lowerSemaphoreNew(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  create = taskExport(l, "lsc.semaphore_new")!
+  field = node.kids.get(0) ?: return codegen.missing("a Semaphore's `permits:`")
+  value_id = (l.nodes.get(field) ?: noNode()).kids.get(0) ?: -1
+  mark = l.values
+  value = lowerNode(mut l, f, value_id)!
+  permits = coerce(mut l, facts, value, facts.types.get(value_id) ?: tyInt(), tyInt())!
+  handle = now l.value()
+  now l.add(codegen.Call(dst: handle, callee: create, args: [permits]))
+  settle(mut l, mark, handle)
+
+// `clock.tickerMs(n)`, method node `node`: the channels unit's
+// `lsc.ticker_new`.
+fn lowerTickerNew(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  create = taskExport(l, "lsc.ticker_new")!
+  at = node.kids.get(1) ?: return codegen.missing("a Ticker's period")
+  mark = l.values
+  value = lowerNode(mut l, f, at)!
+  ms = coerce(mut l, facts, value, facts.types.get(at) ?: tyInt(), tyInt())!
+  handle = now l.value()
+  now l.add(codegen.Call(dst: handle, callee: create, args: [ms]))
+  settle(mut l, mark, handle)
+
+// A Ticker's `next` and a Semaphore's methods, method node `id`, or null
+// for another method (`ticker_semaphore_method`). A wait goes through
+// `lsc.select` with its arms in order: `t.next()` alone, and
+// `s.acquire(timeout_ms: t)` as an acquire and then a sleep. A stop there
+// takes nothing, and the wait's own check stops the task
+// (lower_cancel.lsc, `unwindAfter`). `s.release()` gives back the newest
+// of `s`'s permits that this call took, from its mark (`permitMark`).
+fn lowerTickerSemaphore(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  m = facts.methods.get(id) ?: return null
+  if (
+    m != "TickerNext"
+    and m != "SemaphoreAcquire"
+    and m != "SemaphoreTryAcquire"
+    and m != "SemaphoreRelease"
+  ):
+    return null
+  receiver_id = node.kids.get(0) ?: return codegen.missing("a Ticker's or a Semaphore's receiver")
+  mark = l.values
+  object = lowerNode(mut l, f, receiver_id)!
+  let out = nothing()
+  if m == "TickerNext":
+    slot = now l.value()
+    area(mut l, slot, 8)
+    _ = selectInOrder(mut l, [OrderedArm(op: 4, object: object, slot: slot, word: lit(0))])!
+    now out = loadFrom(mut l, facts, slot, 0, tyInt())
+  elif m == "SemaphoreAcquire":
+    waiter = now l.value()
+    area(mut l, waiter, 24)
+    acquire = OrderedArm(op: 7, object: object, slot: waiter, word: lit(0))
+    deadline = node.kids.get(1) ?: -1
+    if deadline >= 0:
+      // A new receiver is held while the deadline runs, so a
+      // `!` or a stop there releases it, as `ticker_semaphore_method`'s
+      // `hold_temporary` holds it; then the call's end releases it.
+      held = if isFresh(l, receiver_id): selectPin(mut l, object) else: -1
+      given = lowerNode(mut l, f, deadline)!
+      if held >= 0: unpinWaited(mut l, [held])
+      ms = coerce(mut l, facts, given, facts.types.get(deadline) ?: tyInt(), tyInt())!
+      // Its object 1 marks it a timed acquire's, which gives its own
+      // `TimedOutError` where the clock can't be read, so the runtime
+      // writes no sleep line for it (runtime/channels.lsc,
+      // `sleepArmClockFailed`).
+      sleep = OrderedArm(op: 3, object: lit(1), slot: lit(0), word: ms)
+      chosen = selectInOrder(mut l, [acquire, sleep])!
+      // 1 timed out; 0 acquired, and -1, a stop, gives null too, which
+      // the wait's check stops on. `TimedOutError()` is built on its own
+      // branch only.
+      ty = facts.types.get(id) ?: tyNever()
+      u = areaFor(mut l, facts, ty)
+      late = now l.fresh()
+      end = now l.fresh()
+      timed_out = compared(mut l, "==", chosen, lit(1))
+      now l.add(codegen.Branch(cond: timed_out, label: late, when: true))
+      storeInto(mut l, facts, u, 0, ty, nothing(), tyNull())!
+      now l.add(codegen.Jump(label: end))
+      now l.add(codegen.Place(label: late))
+      late_ty = (
+        waitErrorType(facts, ty, "TimedOutError")
+        ?: return codegen.missing("the `TimedOutError` of a timed acquire")
+      )
+      e = areaFor(mut l, facts, late_ty)
+      builtinDefaults(mut l, facts, e, late_ty, [])!
+      storeInto(mut l, facts, u, 0, ty, e, late_ty)!
+      now l.add(codegen.Place(label: end))
+      now out = u
+    else:
+      _ = selectInOrder(mut l, [acquire])!
+  elif m == "SemaphoreTryAcquire":
+    callee = taskExport(l, "lsc.semaphore_try_acquire")!
+    got = now l.value()
+    now l.add(codegen.Call(dst: got, callee: callee, args: [object]))
+    now out = got
+  else:
+    callee = taskExport(l, "lsc.semaphore_release")!
+    from: codegen.Operand = if l.permit_call >= 0: l.permit_call else: lit(0)
+    gave = now l.value()
+    now l.add(codegen.Call(dst: gave, callee: callee, args: [object, from]))
+    now out = gave
+  if isFresh(l, receiver_id): countHandle(mut l, object, -1)
+  settle(mut l, mark, out)
+
+// S2-18: whether the code under node `root` takes a Semaphore's
+// permit and whether it releases one. The checker
+// keeps both out of closures and generators.
+struct PermitUse:
+  takes: bool
+  releases: bool
+
+fn permitUse(l: Lowering, facts: TypeFacts, root: int) -> PermitUse:
+  let takes = false
+  let releases = false
+  if root < 0: return PermitUse(takes: false, releases: false)
+  let mut stack = [root]
+  while stack.length() > 0:
+    id = (now stack.pop()) ?: break
+    m = facts.methods.get(id) ?: ""
+    if m == "SemaphoreAcquire" or m == "SemaphoreTryAcquire": now takes = true
+    if m == "SemaphoreRelease": now releases = true
+    n = l.nodes.get(id) ?: continue
+    for kid in n.kids:
+      if kid >= 0: now stack.push(kid)
+  PermitUse(takes: takes, releases: releases)
+
+// Whether function body `body` takes or releases a permit, so the call
+// notes the task's permit count as it starts (`permitMark`), where the
+// channels unit is linked.
+fn marksPermits(l: Lowering, facts: TypeFacts, body: int) -> bool:
+  if not l.exports.has("lsc.permit_mark"): return false
+  used = permitUse(l, facts, body)
+  used.takes or used.releases
+
+// The task's permit count, into value `word`, the call's mark: every exit
+// of the call gives back the permits taken since (`permitsToCall`).
+fn permitMark(mut l: Lowering, word: int) -> null | codegen.CodegenError:
+  callee = taskExport(l, "lsc.permit_mark")!
+  now l.add(codegen.Call(dst: word, callee: callee, args: []))
+  now l.permit_call = word
+  null
+
+// `lsc.permits_to(from)`: each permit the task took from mark `from` on
+// goes back.
+fn permitsTo(mut l: Lowering, from: codegen.Operand):
+  callee = l.exports.get("lsc.permits_to") ?: return
+  saved = l.values
+  done = now l.value()
+  now l.add(codegen.Call(dst: done, callee: callee, args: [from]))
+  now l.release(saved)
+
+// A return, `!` or the body's end: the call's permits go back, after its
+// tasks are joined.
+fn permitsToCall(mut l: Lowering):
+  if l.permit_call >= 0: permitsTo(mut l, l.permit_call)
+
+// The pass of the loop of frame `f`, whose body is node `body`: when the
+// body takes a permit, the pass notes the task's permit count, so its
+// end, `continue` and `break` give back what it took (`permit_pass`). The
+// mark's value, or -1.
+fn permitPass(mut l: Lowering, f: Frame, body: int) -> int:
+  facts = l.facts
+  if facts is TypeFacts:
+    // The export first: a program with no Semaphore walks no loop body.
+    callee = l.exports.get("lsc.permit_mark") ?: return -1
+    if not permitUse(l, facts, body).takes: return -1
+    v = now l.value()
+    now l.add(codegen.Call(dst: v, callee: callee, args: []))
+    mut passes = l.permit_passes
+    now l.permit_passes = Map<int, int>()
+    now passes[f.end] = v
+    now l.permit_passes = passes
+    return v
+  -1
+
+// The end of a pass that `permitPass` marked with `v`: its permits go back.
+fn permitPassOver(mut l: Lowering, f: Frame, v: int):
+  if v < 0: return
+  permitsTo(mut l, v)
+  mut passes = l.permit_passes
+  now l.permit_passes = Map<int, int>()
+  _ = now passes.remove(f.end)
+  now l.permit_passes = passes
+
+// `break` or `continue` of the loop of frame `f`: its pass's permits go
+// back.
+fn permitsLeavePass(mut l: Lowering, f: Frame):
+  if v := l.permit_passes.get(f.end): permitsTo(mut l, v)

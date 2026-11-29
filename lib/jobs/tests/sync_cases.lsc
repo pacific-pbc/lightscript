@@ -1,0 +1,443 @@
+import jobs
+
+// The deferred syncs through CoreState
+// with its writer running under StoreFault.power_loss, which keeps every
+// line answered before its sync in memory until the next sync, so the
+// log file holds only synced bytes: a copy of the file taken right after
+// an answer is what a power cut at that moment would leave. A lease and a
+// run's end (not on its job's last attempt) are answered not yet durable,
+// and a power cut takes them back; an enqueue, a start and a last-attempt
+// end are answered durable, and the copy's replay holds them, so a
+// completed last attempt is never rescued into a false discard. With
+// ServeConfig.sync_every_change (the kill switch) a lease waits for its
+// sync too. Every GET route on the admin router is in adminReadRoutes; the
+// routes that must wait for their sync do; and an admin read and its
+// barrier, taken in one call, show nothing unsynced.
+
+const sync_token = "sync-test-token"
+
+// The admin router's GET routes: each must be in adminReadRoutes, so a
+// read route added later can't report a lease or an outcome a power cut
+// could still take back.
+fn readRouteCases(mut run: Run):
+  listed = jobs.adminReadRoutes()
+  let gets = 0
+  for r in jobs.doorRouters().admin.routes:
+    if r.method != "GET": continue
+    now gets = gets.add(1, saturate)
+    check(
+      mut run
+      listed.contains(r.name)
+      f'admin GET route ${r.pattern} (${r.name}) is in adminReadRoutes, so it waits for the sync'
+    )
+  check(mut run, gets > 0, "the admin router has GET routes to check")
+
+// `deferrable` (store.lsc) names Leased and Ended, and no other change
+// type.
+fn deferrableCases(mut run: Run):
+  check(
+    mut run
+    jobs.deferrable(jobs.Leased(id: 1, worker: "w", token_hash: "h", at_ms: 0))
+    "a Leased change may be deferred"
+  )
+  check(
+    mut run
+    jobs.deferrable(
+      jobs.Ended(id: 1, state: .completed, due_ms: 0, attempt: 1, message: "", at_ms: 0)
+    )
+    "an Ended change may be deferred"
+  )
+  check(
+    mut run,
+    not jobs.deferrable(jobs.Started(id: 1, at_ms: 0))
+    "a Started change waits for its sync"
+  )
+  check(
+    mut run,
+    not jobs.deferrable(jobs.CancelAsked(id: 1, at_ms: 0))
+    "a CancelAsked change waits for its sync"
+  )
+
+// What a commit's reply said: true when durable, false when only written,
+// null when no reply came or the log failed.
+fn durableOf(ch: Channel<jobs.Synced | IoError> | null) -> bool | null:
+  c = ch ?: return null
+  got <= c.receive()
+  if g := got:
+    if g is IoError: return null
+    return g.durable
+  null
+
+// One job of `kind` enqueued, leased, started and ended Done at `now_ms`,
+// each answer's durability checked. Gives the job's id, or 0 when a step
+// was refused.
+fn runOne(
+  mut run: Run
+  mut core: jobs.CoreState
+  kind: jobs.Kind
+  now_ms: int
+  end_durable: bool
+  what: str
+) -> int:
+  e <= now core.enqueueOne(
+    "enq-test"
+    "jobs-owner"
+    jobs.EnqueueRequest(kind: kind.name, queue: "bench")
+    kind
+    now_ms
+    now_ms
+  )
+  if e is jobs.Busy or e is jobs.FloodAnswer:
+    check(mut run, false, what + ": the enqueue was taken")
+    return 0
+  ed <= durableOf(e.synced)
+  check(mut run, ed == true, what + ": the enqueue is answered durable")
+  token = f'${sync_token}-${e.id}'
+  hash = jobs.tokenHash(token)
+  g <= now core.leaseOrWait(
+    "worker-test",
+    ["bench"],
+    [kind.name],
+    [Secret(token)],
+    [hash]
+    now_ms
+    now_ms
+    Channel<jobs.Grant>(capacity: 1)
+  )
+  if g is jobs.Waiting or g is jobs.Busy:
+    check(mut run, false, what + ": the job was leased at once")
+    return 0
+  gd <= durableOf(g.synced)
+  check(mut run, gd == false, what + ": the lease is answered once written, not yet durable")
+  b <= now core.firstBeat(e.id, hash, now_ms, now_ms)
+  if b is jobs.Submitted:
+    bd <= durableOf(b.synced)
+    check(mut run, bd == true, what + ": the start is answered durable")
+  else:
+    check(mut run, false, what + ": its start was submitted")
+    return 0
+  en <= now core.endRun(e.id, hash, jobs.Done(), now_ms, now_ms, 0)
+  if en is jobs.Submitted:
+    dd <= durableOf(en.synced)
+    check(
+      mut run,
+      dd == end_durable
+      f'${what}: the end is answered ${if end_durable: "durable" else: "once written, not yet durable"}'
+    )
+  else:
+    check(mut run, false, what + ": its end was submitted")
+    return 0
+  e.id
+
+// The log file as it is now: what a power cut would leave.
+fn powerCut[fs](dir: str) -> Bytes | IoError:
+  got <= fs.readBytes(dir + "/" + jobs.logName())
+  got
+
+// The state a log holding `bytes` replays to, in a folder of its own.
+fn replayCopy[fs](dir: str, bytes: Bytes) -> jobs.State | IoError:
+  await fs.makeDirs(dir)!
+  await fs.writeBytes(dir + "/" + jobs.logName(), bytes)!
+  opened <= jobs.openLog(dir, 2000, 0)
+  o = opened catch return OtherIoError(message: dir + ": openLog failed")
+  o.replayed.state
+
+fn syncStateOf(st: jobs.State, id: int) -> str:
+  j = st.job(id) ?: return "gone"
+  f'${j.state}'
+
+fn syncCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  readRouteCases(mut run)
+  deferrableCases(mut run)
+  wr <= waitingRouteCases(mut run, root)
+  if wr is IoError: check(mut run, false, "the waiting-route cases: " + wr.message)
+  il <= interleaveCases(mut run, root)
+  if il is IoError: check(mut run, false, "the interleave cases: " + il.message)
+  dir = root + "/sync"
+  await fs.makeDirs(dir)!
+  opened <= jobs.openLog(dir, 1000, 0, sync_within_ms: 60_000)
+  o = opened catch return OtherIoError(message: "openLog failed")
+  cfg = serveConfig(root, root, 1, 1, null)
+  mut core = jobs.CoreState(...jobs.newCore(), st: o.replayed.state, cfg: cfg, writer: o.writer)
+  mut stopper = o.writer
+  h = task o.writer.run(o.replayed.good_bytes, jobs.StoreFault(power_loss: true))
+  t0 = 10_000_000
+  noop = jobs.Kind(name: "noop", timeout_ms: 10_000, max_attempts: 3)
+  fragile = jobs.Kind(name: "fragile", timeout_ms: 10_000, max_attempts: 1)
+
+  // Not the last attempt: the end is only written, and a power cut right
+  // after it leaves the job running, to be rescued and run again.
+  first <= runOne(mut run, mut core, noop, t0, false, "a noop job (3 attempts)")
+  cut1 <= powerCut(dir)
+
+  // The last attempt: the end waits for its sync, so the cut keeps it.
+  last <= runOne(mut run, mut core, fragile, t0 + 1_000, true, "a fragile job (1 attempt)")
+  cut2 <= powerCut(dir)
+
+  // The kill switch: every commit waits for its sync, a lease included.
+  mut every = jobs.CoreState(
+    ...jobs.newCore()
+    st: core.st
+    cfg: jobs.ServeConfig(...cfg, sync_every_change: true)
+    writer: o.writer
+  )
+  e <= now every.enqueueOne(
+    "enq-test"
+    "jobs-owner"
+    jobs.EnqueueRequest(kind: "noop", queue: "bench")
+    noop,
+    t0 + 2_000,
+    t0 + 2_000
+  )
+  if e is jobs.EnqueuedAt:
+    _ <= durableOf(e.synced)
+    token = f'${sync_token}-every-${e.id}'
+    g <= now every.leaseOrWait(
+      "worker-test",
+      ["bench"],
+      ["noop"],
+      [Secret(token)],
+      [jobs.tokenHash(token)],
+      t0 + 2_000,
+      t0 + 2_000
+      Channel<jobs.Grant>(capacity: 1)
+    )
+    if g is jobs.Grant:
+      gd <= durableOf(g.synced)
+      check(mut run, gd == true, "with sync_every_change a lease is answered durable")
+    else:
+      check(mut run, false, "with sync_every_change the job was leased at once")
+  else:
+    check(mut run, false, "with sync_every_change the enqueue was taken")
+
+  now stopper.stop()
+  ended <= h
+  check(mut run, ended == null, "the writer ended cleanly")
+
+  if cut1 is Bytes:
+    st1 <= replayCopy(root + "/sync-cut1", cut1)
+    if st1 is jobs.State:
+      sameText(
+        mut run
+        syncStateOf(st1, first)
+        "running"
+        "a power cut after a non-last end leaves the job running"
+      )
+    else:
+      check(mut run, false, "the first cut replays")
+  else:
+    check(mut run, false, "the first cut was read")
+  if cut2 is Bytes:
+    st2 <= replayCopy(root + "/sync-cut2", cut2)
+    if st2 is jobs.State:
+      sameText(
+        mut run
+        syncStateOf(st2, last)
+        "completed"
+        "a power cut after a last-attempt end keeps it completed"
+      )
+      same(
+        mut run
+        jobs.CoreState(
+          ...jobs.newCore()
+          st: st2
+        ).jobsMatching("", "discard-notice", "", 10).length()
+        0
+        "and no discard notice is made for it"
+      )
+    else:
+      check(mut run, false, "the second cut replays")
+  else:
+    check(mut run, false, "the second cut was read")
+  null
+
+// Thought experiment 4: every route but a fetch's lease and a non-last
+// end waits for its sync. Cancel, retry, ping, the trigger switch and a
+// forge hint's triggers, through CoreState under the power-loss layer:
+// each answer is durable. (v1 runs no periodic schedules.) And
+// `deferrable` names Leased and Ended alone.
+fn waitingRouteCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  dir = root + "/sync-routes"
+  await fs.makeDirs(dir)!
+  opened <= jobs.openLog(dir, 1000, 0, sync_within_ms: 60_000)
+  o = opened catch return OtherIoError(message: "openLog failed")
+  cfg = serveConfig(root, root, 1, 1, null)
+  mut core = jobs.CoreState(...jobs.newCore(), st: o.replayed.state, cfg: cfg, writer: o.writer)
+  mut stopper = o.writer
+  h = task o.writer.run(o.replayed.good_bytes, jobs.StoreFault(power_loss: true))
+  t0 = 20_000_000
+  noop = jobs.Kind(name: "noop", timeout_ms: 10_000, max_attempts: 3)
+  fragile = jobs.Kind(name: "fragile", timeout_ms: 10_000, max_attempts: 1)
+  // A waiting job to cancel.
+  e <= now core.enqueueOne(
+    "enq-test"
+    "jobs-owner"
+    jobs.EnqueueRequest(kind: "noop", queue: "bench")
+    noop
+    t0
+    t0
+  )
+  if e is jobs.EnqueuedAt:
+    _ <= durableOf(e.synced)
+    got <= now core.cancelById(e.id, t0, t0)
+    (_, csub) = got
+    cd <= durableOf(if csub is Channel<jobs.Synced | IoError>: csub else: null)
+    check(mut run, cd == true, "a cancel is answered durable")
+  else:
+    check(mut run, false, "the job to cancel was enqueued")
+  // A discarded job (one attempt, a Retry) to retry.
+  gone <= failOne(mut run, mut core, fragile, t0 + 1_000)
+  if gone > 0:
+    got2 <= now core.retryById(gone, t0 + 2_000, t0 + 2_000)
+    (_, rsub) = got2
+    rd <= durableOf(if rsub is Channel<jobs.Synced | IoError>: rsub else: null)
+    check(mut run, rd == true, "a retry is answered durable")
+  p <= now core.pingHost("test", t0 + 3_000, t0 + 3_000)
+  if p is jobs.EnqueuedAt:
+    pd <= durableOf(p.synced)
+    check(mut run, pd == true, "a ping is answered durable")
+  else:
+    check(mut run, false, "the ping was taken")
+  sw <= now core.switchTo("*", false, t0 + 4_000, t0 + 4_000)
+  (_, ssub) = sw
+  sd <= durableOf(if ssub is Channel<jobs.Synced | IoError>: ssub else: null)
+  check(mut run, sd == true, "a trigger switch is answered durable")
+  sw2 <= now core.switchTo("*", true, t0 + 5_000, t0 + 5_000)
+  (_, ssub2) = sw2
+  _ <= durableOf(if ssub2 is Channel<jobs.Synced | IoError>: ssub2 else: null)
+  tr <= now core.triggerFollowers(cfg.followers, t0 + 6_000, t0 + 6_000)
+  if tr is List<Channel<jobs.Synced | IoError>>:
+    check(mut run, tr.length() > 0, "a forge hint wakes a trigger")
+    for ch in tr:
+      td <= durableOf(ch)
+      check(mut run, td == true, "a forge hint's trigger is answered durable")
+  else:
+    check(mut run, false, "the forge hint's triggers were taken")
+  // The guard in commit: a batch that mixes a deferrable change with one
+  // that is not waits for its sync, though its caller asked to defer it.
+  log_path = dir + "/" + jobs.logName()
+  before <= fs.readTextLossy(log_path)
+  mixed <= now core.commit(
+    [
+      jobs.Leased(id: 9_999_001, token_hash: "x", worker: "w", at_ms: t0)
+      jobs.CancelAsked(id: 9_999_001, at_ms: t0)
+    ],
+    t0 + 7_000
+    deferred: true
+  )
+  md <= durableOf(if mixed is Channel<jobs.Synced | IoError>: mixed else: null)
+  check(
+    mut run,
+    md == true
+    "a deferred batch holding a change that is not deferrable is answered durable"
+  )
+  after <= fs.readTextLossy(log_path)
+  added = (
+    after
+    catch ""
+  ).split("\n").length().sub((before catch "").split("\n").length(), saturate)
+  same(mut run, added, 2, "and both its lines are in the log file when it answers")
+  now stopper.stop()
+  _ <= h
+  null
+
+// One job of `kind` enqueued, leased, started and ended with a Retry at
+// `now_ms`: its id, or 0 when a step was refused. With one attempt, it is
+// discarded.
+fn failOne(mut run: Run, mut core: jobs.CoreState, kind: jobs.Kind, now_ms: int) -> int:
+  e <= now core.enqueueOne(
+    "enq-test"
+    "jobs-owner"
+    jobs.EnqueueRequest(kind: kind.name, queue: "bench")
+    kind
+    now_ms
+    now_ms
+  )
+  if e is jobs.Busy or e is jobs.FloodAnswer: return 0
+  _ <= durableOf(e.synced)
+  token = f'${sync_token}-fail-${e.id}'
+  hash = jobs.tokenHash(token)
+  g <= now core.leaseOrWait(
+    "worker-test",
+    ["bench"],
+    [kind.name],
+    [Secret(token)],
+    [hash]
+    now_ms
+    now_ms
+    Channel<jobs.Grant>(capacity: 1)
+  )
+  if g is jobs.Grant: _ <= durableOf(g.synced) else: return 0
+  b <= now core.firstBeat(e.id, hash, now_ms, now_ms)
+  if b is jobs.Submitted: _ <= durableOf(b.synced)
+  en <= now core.endRun(e.id, hash, jobs.Retry(message: "boom"), now_ms, now_ms, 0)
+  if en is jobs.Submitted: _ <= durableOf(en.synced)
+  e.id
+
+// An admin read and its barrier in one JobsCore call (jobsSynced). A task leases jobs one at a time (deferred, and nothing
+// else syncs: the bound is a minute) while the test reads them with
+// jobsSynced, 40 times. After each read's barrier is answered, the log
+// file (the power-loss layer keeps only synced bytes there) must hold the
+// lease of every job the read showed running. A read and a barrier taken
+// in two calls would let a lease land between them, shown and not synced.
+fn interleaveCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  dir = root + "/sync-interleave"
+  await fs.makeDirs(dir)!
+  opened <= jobs.openLog(dir, 1000, 0, sync_within_ms: 60_000)
+  o = opened catch return OtherIoError(message: "openLog failed")
+  cfg = serveConfig(root, root, 1, 1, null)
+  core = jobs.JobsCore()
+  await core.setUp(cfg, o.replayed.state, o.writer)
+  mut stopper = o.writer
+  h = task o.writer.run(o.replayed.good_bytes, jobs.StoreFault(power_loss: true))
+  t0 = 30_000_000
+  noop = jobs.Kind(name: "noop", timeout_ms: 600_000, max_attempts: 3)
+  let n = 0
+  while n < 200:
+    e <= core.enqueueOne(
+      "enq-test"
+      "jobs-owner"
+      jobs.EnqueueRequest(kind: "noop", queue: "bench")
+      noop
+      t0
+      t0
+    )
+    if e is jobs.EnqueuedAt: _ <= durableOf(e.synced)
+    now n = n.add(1, saturate)
+  leaser = task leaseAll(core, 200, t0)
+  let unsynced = 0
+  let reads = 0
+  while reads < 40:
+    got <= core.jobsSynced("running", "noop", "", 10_000)
+    (js, bar) = got
+    _ <= durableOf(if bar is Channel<jobs.Synced | IoError>: bar else: null)
+    on_disk <= fs.readBytes(dir + "/" + jobs.logName())
+    if on_disk is Bytes:
+      st <= replayCopy(root + f'/sync-interleave-cut-${reads}', on_disk)
+      if st is jobs.State:
+        for j in js:
+          if syncStateOf(st, j.id) != "running": now unsynced = unsynced.add(1, saturate)
+    now reads = reads.add(1, saturate)
+  _ <= leaser
+  now stopper.stop()
+  _ <= h
+  same(mut run, unsynced, 0, "no job an admin read showed running was unsynced when it answered")
+  null
+
+// Leases `count` noop jobs one at a time, each deferred; gives the count.
+fn leaseAll(core: jobs.JobsCore, count: int, now_ms: int) -> int:
+  let i = 0
+  while i < count:
+    token = f'${sync_token}-il-${i}'
+    _ <= core.leaseOrWait(
+      "worker-test",
+      ["bench"],
+      ["noop"],
+      [Secret(token)],
+      [jobs.tokenHash(token)]
+      now_ms
+      now_ms
+      Channel<jobs.Grant>(capacity: 1)
+    )
+    now i = i.add(1, saturate)
+  i

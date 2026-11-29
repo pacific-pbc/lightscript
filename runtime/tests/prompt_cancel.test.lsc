@@ -1,0 +1,180 @@
+// `h.cancel()` of a blocked task returns at once.
+// A task blocked in a sleep, a read or a child's wait is parked on an I/O
+// request, which the readiness thread (runtime/streams.lsc,
+// `readinessMain`) ends at its next pass once the task is asked to stop
+// (`stoppingRequest`). Without a wake, that pass came with the next event
+// on another descriptor or when the poll's configured 10 ms timeout ran
+// out; in a repro with nothing else ready, each such cancel took about
+// 10.1 ms (a 64-core build host, 20 runs of each). Now the request wakes
+// the thread through its wake pipe (runtime/tasks.lsc, `stopNudge`;
+// runtime/streams.lsc, `stopWake`). A channel's receive parks on an event,
+// which the request already woke at once; it is here so it stays so.
+//
+// Each try reads how many requests the readiness thread has pending
+// (blocked_poll.lsc, `pollWaiting`); a try whose count failed starts
+// nothing and fails. It then parks a task in its wait, gives it 100 ms,
+// and waits for blocked_poll.lsc's `pollMark`: the thread is in a wait
+// that began after the mark, after a pass that left more requests
+// pending than before the task started, so the task's request is among
+// them (nothing else here makes one). The child-wait case starts each
+// child itself, outside the cancelled task, and after the timed cancel
+// kills it and waits for it, so its exit, and its reap, come before the
+// next try's count and can't wake that try's wait. The try times one
+// `h.cancel()` from that mark. The cancel asks the task to stop and
+// waits until it has, and must give `CancelledError`: a task that ended
+// on its own is a failed try, not a fast one. With nothing else ready
+// here, only a wake ends that wait within 10 ms of the mark: without
+// one, the request ends at a pass that begins 10 ms or more after the
+// mark, so no try can take less than 10 ms, however the tasks and
+// threads are scheduled. A channel receive makes no readiness request,
+// so its case waits only for a fresh wait (`pollFreshMark`), and passes
+// with or without the wake. A case passes on its first try under 9 ms,
+// and gives up after 20 (the comment above blocked_poll.lsc's
+// `promptBoundMicros` says why):
+// with the fix a cancel took 0.08 to 0.13 ms at the median in that
+// repro, but on a loaded CI host any one try can take past 10 ms, so the
+// case asks for one try under the floor that no build without the wake
+// can beat, not for most tries under a bound a busy host can miss.
+// Native only: these tests are of the native runtime's scheduler and
+// I/O, and none has run on node (`lsc test --target node` skipped this
+// folder whole until each file's own `// targets:` line counted).
+// targets: native
+import lsc/testing.{expect}
+
+// The microseconds since `start`, a `clock.monoNs()` reading.
+fn micros[clock](start: int) -> int:
+  clock.monoNs().sub(start, saturate) / 1000
+
+// Parks in its wait well before the cancel, then waits far longer than any
+// test runs.
+fn sleeper[clock]() -> null:
+  await clock.sleepMs(60000)
+  null
+
+fn reader(stream: Stream) -> null:
+  let s = stream
+  _ <= s.read(max: 64)
+  null
+
+fn receiver(ch: Channel<int>) -> null:
+  _ <= ch.receive()
+  null
+
+// Waits for a child the test started (/bin/sleep itself, not a shell's
+// child). The cancel ends the wait; the child is the test's, so the test
+// kills it and waits for it after the timed cancel.
+fn childWaiter(p: Process) -> null:
+  _ <= p.wait()
+  null
+
+// How long `h.cancel()` of `h` took from the readiness thread's mark, once
+// `h` had 100 ms to park: `pollMark(before)`, or `pollFreshMark()` when
+// `fresh`. -1 if no mark came or the cancel gave anything but
+// `CancelledError`.
+fn cancelMicros[fs, clock](h: Task<null>, before: int, fresh: bool) -> int:
+  await clock.sleepMs(100)
+  let start = -1
+  if fresh:
+    marked <= pollFreshMark()
+    now start = marked
+  else:
+    marked <= pollMark(before)
+    now start = marked
+  if start < 0:
+    _ <= h.cancel()
+    return -1
+  r <= h.cancel()
+  took = micros(start)
+  if r is CancelledError: took else: -1
+
+it "a cancel of a task blocked in a sleep returns at once" [fs, clock, task, env, proc]:
+  here <= isolatedHere("a cancel of a task blocked in a sleep returns at once")
+  if not here!: return null
+  mut took: List<int> = []
+  while took.length() < promptTries():
+    before <= pollWaiting()
+    if before < 0:
+      now took.push(-1)
+      continue
+    h = task sleeper()
+    t <= cancelMicros(h, before, false)
+    now took.push(t)
+    if promptWithin(took): break
+  expect(promptWithin(took), promptReport("a sleep's cancel", took))!
+
+it "a cancel of a task blocked in a socket read returns at once" [
+  fs
+  net
+  listen
+  task
+  clock
+  env
+  proc
+]:
+  here <= isolatedHere("a cancel of a task blocked in a socket read returns at once")
+  if not here!: return null
+  dir <= fs.makeTempDir("lsc-prompt-cancel-")
+  path = dir! + "/s.sock"
+  bound <= listen.unix(path)
+  listener = bound!
+  mut took: List<int> = []
+  while took.length() < promptTries():
+    c <= net.unix(path)
+    client = c!
+    let l = listener
+    s <= l.accept(timeout_ms: 10000)
+    server = s!
+    before <= pollWaiting()
+    let t = -1
+    if before >= 0:
+      h = task reader(server)
+      timed <= cancelMicros(h, before, false)
+      now t = timed
+    now took.push(t)
+    let a = client
+    now a.close()
+    let b = server
+    now b.close()
+    if promptWithin(took): break
+  _ <= fs.removeTree(dir!)
+  expect(promptWithin(took), promptReport("a read's cancel", took))!
+
+it "a cancel of a task blocked in a channel receive returns at once" [fs, clock, task, env, proc]:
+  here <= isolatedHere("a cancel of a task blocked in a channel receive returns at once")
+  if not here!: return null
+  ch = Channel<int>(capacity: 1)
+  mut took: List<int> = []
+  while took.length() < promptTries():
+    h = task receiver(ch)
+    t <= cancelMicros(h, 0, true)
+    now took.push(t)
+    if promptWithin(took): break
+  expect(promptWithin(took), promptReport("a receive's cancel", took))!
+
+it "a cancel of a task blocked in a child's wait returns at once" [fs, proc, clock, task, env]:
+  here <= isolatedHere("a cancel of a task blocked in a child's wait returns at once")
+  if not here!: return null
+  mut took: List<int> = []
+  while took.length() < promptTries():
+    before <= pollWaiting()
+    if before < 0:
+      now took.push(-1)
+      continue
+    started <= proc.start("/bin/sleep", args: ["60"])
+    p = started!
+    h = task childWaiter(p)
+    t <= cancelMicros(h, before, false)
+    let q = p
+    now q.kill(force: true)
+    _ <= q.wait()
+    now took.push(t)
+    if promptWithin(took): break
+  expect(promptWithin(took), promptReport("a child wait's cancel", took))!
+
+// A try whose count failed (-1) must not be timed: `pollMark` refuses it at
+// once, so no try can pass without the request under test pending.
+it "a failed count gives no mark" [fs, clock]:
+  start = clock.monoNs()
+  mark <= pollMark(-1)
+  expect(mark == -1, f'pollMark(-1) gave ${mark}')!
+  expect(micros(start) < 1000000, "pollMark(-1) answered within a second")!

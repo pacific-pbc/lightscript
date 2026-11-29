@@ -1,0 +1,552 @@
+// `lsc schema --fingerprint [--write] <source>...` and the wire.lock check
+// of `lsc test`.
+//
+// A program's models are each type its own code passes to
+// `json.decode<T>` or `json.encode<T>`, and each struct and tagged union
+// those reach. The fingerprint is each model's canonical text, everything
+// that decides the bytes it writes or the bytes it accepts: for a struct,
+// its `@wire` labels `absent`, `unknown`, `case`, `secrets`, `max_bytes`
+// and `max_depth`, and `shape` and `read` where it says them, then one
+// line per member in the order written, its
+// JSON name, its type as the codecs read it (ranges, a cases type's
+// names, a struct or union by its model's name), its initializer, which a
+// missing or left-out member reads as, its `omit:` and `group:`, its
+// `nested:`, `items:` and `bad:`, and in a `shape: array` struct its position; for
+// a tagged union, its tag member, its caps and each member's tag value;
+// for another type a call names, as `List<Item>`, the type. Docs,
+// examples and `@check`s are not in it: a check that newly refuses old
+// objects is a behaviour change its PR names. Each model's text is
+// followed by `<type> <sha256>`, the sha256 of that text; the models
+// come sorted by name, so the output is the same bytes for the same
+// program.
+//
+// `--write` writes it to wire.lock beside the package's package.lsc, or
+// beside the source where there is none, with the source it was read
+// from. Where a wire.lock exists, `lsc test` reads the program again
+// (`wireLockFailures`) and fails on a changed member, naming the type,
+// the member and both texts; on a model missing from the lock; on a
+// lock entry for a type no longer decoded or encoded; and on a lock it
+// cannot check (one it cannot read, a `source` that is not there, a
+// program lsc2 stands aside at). With no wire.lock there is no check.
+
+// The file `--write` writes and `lsc test` reads.
+fn wireLockName() -> str:
+  "wire.lock"
+
+// One model's canonical text, its lines, the first of which names it, as
+// `struct BuildResult`, and the sha256 of the text.
+struct WireModel:
+  name: str
+  lines: List<str>
+  hash: str
+
+// A wire.lock as read: the source it was written from, relative to its
+// folder, and its models.
+struct WireLock:
+  source: str
+  models: List<WireModel>
+
+// `lsc schema --fingerprint <source>...`: the models' text on standard
+// output; with `--write`, written to wire.lock. Null when done, lsc's
+// error, or 2 where lsc2 stands aside, which it has printed.
+fn fingerprintTool[args, env, fs.read, fs.write, log, task](
+  paths: List<str>
+  deps: List<(str, str)>
+  write: bool
+) -> int in 0..255 | CompileError | null:
+  // The lock names one source, which `lsc test` reads again alone: a
+  // program of several sources or `--dep`s would read back as another.
+  if write and (paths.length() > 1 or deps.length() > 0):
+    return CompileError(
+      message: "error: `lsc schema --fingerprint --write` takes one source, a file or a package's folder, and no `--dep`: wire.lock names that one source, and `lsc test` reads it again alone\n  help: name the package's folder, or its main file, alone"
+    )
+  read <= wireModelsOf(paths, deps)
+  if read is null: return standsAside()
+  if read is CompileError: return read
+  dir <= wireLockDir(paths)
+  first = paths.get(0) ?: ""
+  text = wireLockText(WireLock(source: wireLockSource(dir, first), models: read))
+  if not write:
+    _ <= log.out(text.slice(0, text.length().sub(1, saturate)) ?: "")
+    return null
+  file = wireLockPath(dir)
+  written <= fs.writeAtomic(file, text)
+  if written is IoError: return CompileError(message: f'cannot write ${file}: ${written.message}')
+  _ <= log.out(f'wrote ${file}: ${read.length()} ${if read.length() == 1: "model" else: "models"}')
+  null
+
+// The folder wire.lock goes in for `paths`: the nearest folder at or
+// above the first source's that holds a package.lsc, else the source's
+// own (a folder given is its own).
+fn wireLockDir[fs.read](paths: List<str>) -> str:
+  first = paths.get(0) ?: ""
+  given <= linkedDirectory(first)
+  start = if given: first else: parentDir(first)
+  let dir = start
+  let hops = 0
+  while hops < 64:
+    manifest <= fs.readTextStrict(wireJoin(dir, "package.lsc"))
+    if manifest is str: return dir
+    up = parentDir(dir)
+    if up == dir or dir == "" or dir == "/": break
+    now dir = up
+    now hops = hops.add(1, saturate)
+  start
+
+// `name` in folder `dir`, "" being the current one.
+fn wireJoin(dir: str, name: str) -> str:
+  if dir == "" or dir == ".": return name
+  if dir.endsWith("/"): return dir + name
+  dir + "/" + name
+
+fn wireLockPath(dir: str) -> str:
+  wireJoin(dir, wireLockName())
+
+// `source` as the lock in `dir` names it: relative to `dir` where it is
+// under it, else as given.
+fn wireLockSource(dir: str, source: str) -> str:
+  if dir == "" or dir == ".": return source
+  prefix = if dir.endsWith("/"): dir else: dir + "/"
+  if source.startsWith(prefix): return source.slice(prefix.length(), source.length()) ?: source
+  if source == dir: return "."
+  source
+
+// The lock's text: its head, the source, and each model's text and hash
+// line, a blank line before each model.
+fn wireLockText(lock: WireLock) -> str:
+  mut out = Bytes.withCapacity(1024)
+  emit(
+    mut out
+    f'# wire.lock: the wire shape of each model of the program below, which `lsc test`\n# checks. `lsc schema --fingerprint --write ${lock.source}` writes it again.\nsource ${lock.source}\n'
+  )
+  for m in lock.models:
+    emit(mut out, "\n" + joinTexts(m.lines, "\n") + f'\n${m.name} ${m.hash}\n')
+  bytesText(out)
+
+// A wire.lock's text read back, or why it can't be.
+fn wireLockRead(text: str) -> WireLock | str:
+  let source = ""
+  mut models: List<WireModel> = []
+  let mut lines: List<str> = []
+  for line in text.split("\n"):
+    if line == "" or line.startsWith("#"): continue
+    if line.startsWith("source "):
+      now source = line.slice(7, line.length()) ?: ""
+      continue
+    if line.startsWith(" ") or lines.length() == 0:
+      now lines.push(line)
+      continue
+    cut = line.lastIndexOf(" ") ?: return f'a line that is no model\'s: `${line}`'
+    name = line.slice(0, cut) ?: ""
+    now models.push(
+      WireModel(
+        name: name
+        lines: lines
+        hash: line.slice(cut.add(1, saturate), line.length()) ?: ""
+      )
+    )
+    now lines = []
+  if lines.length() > 0: return f'model text with no hash line after it: `${lines.get(0) ?: ""}`'
+  if source == "": return "no `source` line, which names the program it was written from"
+  WireLock(source: source, models: models)
+
+// The models of the program `paths` form, with `--dep`'s `deps`, sorted by
+// name: lsc's error, or null where lsc2 stands aside, which it printed.
+fn wireModelsOf[args, env, fs.read, log, task](
+  paths: List<str>
+  deps: List<(str, str)>
+) -> List<WireModel> | CompileError | null:
+  read <= schemaLinked(paths, deps)
+  if read is null: return null
+  if read is CompileError: return read
+  models = wireModels(read.input, read.linked.program)
+  if models is Diagnostic:
+    return CompileError(
+      message: f'${renderAt(read.loaded, models.line, models.col)}: error: ${schemaShownMessage(read.linked, models.message)}'
+    )
+  if models.length() == 0:
+    return CompileError(
+      message: "error: the program passes no type to `json.decode<T>` or `json.encode<T>`, so it has no model to fingerprint\n  help: `lsc schema --fingerprint` prints the wire shape of each type the program decodes or encodes"
+    )
+  models
+
+// The models of `input`'s calls that the program's own code makes, by the
+// shapes the codecs are written from, with what `program` writes of each
+// struct and alias; or the refusal of a type with no JSON form.
+fn wireModels(input: CodecInput, program: Program) -> List<WireModel> | Diagnostic:
+  mut types = codecTypesFor(input)
+  mut found = Map<str, List<str>>()
+  for request in input.requests:
+    if not request.root: continue
+    interned = now types.intern(request.ty)
+    if interned is CodecRefusal:
+      method = if request.decode: "decode" else: "encode"
+      return diagnostic(
+        request.line
+        request.col
+        f'`json.${method}<${types.shown(request.ty)}>`: ${interned.message}'
+      )
+    if wireIsModel(types, interned): continue
+    // A call of another type, as `List<Item>`, is a model of its own.
+    written = codecShownName(types.shown(request.ty))
+    now found[written] = [f'type ${written}', f'  is ${wireShapeText(types, interned)}']
+  let id = 0
+  while id < types.shapes.length():
+    shape = types.shapes.get(id) ?: codecShape("pending")
+    name = codecShownName(shape.shown)
+    if shape.kind == "struct": now found[name] = wireStructLines(types, input, program, shape)
+    if shape.kind == "union": now found[name] = wireUnionLines(types, input, shape)
+    now id = id.add(1, saturate)
+  mut out: List<WireModel> = []
+  for name in [for k in found.keys(): k].sorted():
+    lines = found.get(name) ?: []
+    now out.push(WireModel(name: name, lines: lines, hash: wireHash(lines)))
+  out
+
+fn wireIsModel(types: CodecTypes, id: int) -> bool:
+  shape = types.shapes.get(id) ?: return false
+  shape.kind == "struct" or shape.kind == "union"
+
+// The sha256 of a model's text, its lines each ended by a line break.
+fn wireHash(lines: List<str>) -> str:
+  hash.sha256((joinTexts(lines, "\n") + "\n").bytes()).finish().hex()
+
+// Type `id` as the codecs read it: a builtin by its name and range, a
+// struct or union by its model's name, a cases type by its cases.
+fn wireShapeText(types: CodecTypes, id: int) -> str:
+  shape = types.shapes.get(id) ?: return "?"
+  k = shape.kind
+  ranged = if shape.range == "": "" else: " in " + shape.range
+  if:
+    | k == "int": shape.name + ranged
+    | k == "float64" or k == "float32" or k == "bool": k
+    | k == "string": "str" + ranged
+    | k == "bytes": "Bytes"
+    | k == "port": "Port"
+    | k == "raw": "json.Raw"
+    | k == "list": "List<" + wireShapeText(types, shape.inner) + ">"
+    | k == "map": "Map<str" + ranged + ", " + wireShapeText(types, shape.inner) + ">"
+    | k == "nullable": wireShapeText(types, shape.inner) + " | null"
+    | k == "secret": "Secret<" + wireShapeText(types, shape.inner) + ">"
+    | k == "struct" or k == "union": codecShownName(shape.shown)
+    | k == "cases" or k == "case-union": "cases(" + joinTexts(codecCaseNames(types, id), ", ") + ")"
+    | else: k
+
+// The struct of `program` whose linked name is `name`, or -1.
+fn wireStructId(program: Program, name: str) -> int:
+  for sid in program.structs:
+    if (program.nodes.get(sid) ?: continue).text == name: return sid
+  -1
+
+// A struct's lines: its name, its labels, then each member.
+fn wireStructLines(
+  types: CodecTypes
+  input: CodecInput
+  program: Program
+  shape: CodecShape
+) -> List<str>:
+  sid = wireStructId(program, shape.name)
+  wire = if sid >= 0: annotationIn(program, metaKids(program, sid), "wire") else: -1
+  limits = input.limits.get(shape.name)
+  mut lines: List<str> = [f'struct ${codecShownName(shape.shown)}']
+  now lines.push("  absent: " + (if shape.absent: "reject" else: "fill"))
+  now lines.push("  unknown: " + (if shape.reject: "reject" else: "ignore"))
+  now lines.push("  case: " + wireWord(program, wire, "case", "snake"))
+  now lines.push(
+    "  secrets: " + (if shape.send: "send" else: wireWord(program, wire, "secrets", "omit"))
+  )
+  now lines.push("  max_bytes: " + wireLimitText(if l := limits: l.bytes else: -1))
+  now lines.push("  max_depth: " + wireLimitText(if l := limits: l.depth else: -1))
+  // Each only where it is said, so a
+  // lock written before them reads the same: the struct is written as a
+  // JSON array, and read leniently.
+  if shape.array:
+    now lines.push("  shape: array")
+  if shape.read: now lines.push("  read: lenient")
+  fields = if sid >= 0: fieldDecls(program, sid) else: []
+  let i = 0
+  for f in shape.field_types:
+    // The JSON name as a literal, so one holding a `:`, as
+    // `aws:SourceArn`, or a line break keeps to its one line.
+    let line = f'  member ${codecLiteral(shape.wire.get(i) ?: "")}: ${wireShapeText(types, f)}'
+    fd = fields.get(i) ?: -1
+    if fd >= 0:
+      if value := program.defaults.get(fd): now line = line + " = " + wireInitText(program, value)
+    omit = shape.omits.get(i) ?: ""
+    if fd >= 0 and fieldOmit(program, fd) != "":
+      now line = line + ", omit: " + fieldOmit(program, fd)
+    elif omit != "":
+      now line = line + ", omit"
+    group = shape.groups.get(i) ?: ""
+    if group != "": now line = line + ", group: " + codecLiteral(group)
+    // The holder reads this member leniently.
+    if shape.nested.get(i) ?: false:
+      now line = line + ", nested: lenient"
+    // Q10: it drops the bad items of this member.
+    if shape.items.get(i) ?: false:
+      now line = line + ", items: lenient"
+    // Q16: a value of another JSON type reads as absent; Q18: `null` does.
+    bad = shape.bads.get(i) ?: ""
+    if bad != "": now line = line + ", bad: " + bad
+    // Q9: in a `shape: array` struct, the member's position is its format,
+    // so a reorder changes the member's line.
+    if shape.array:
+      now line = line + f', position: ${i}'
+    now lines.push(line)
+    now i = i.add(1, saturate)
+  lines
+
+// A tagged union's lines: its name, its tag member and caps, then each
+// member and its tag value.
+fn wireUnionLines(types: CodecTypes, input: CodecInput, shape: CodecShape) -> List<str>:
+  alias = types.node(shape.written).text
+  limits = input.limits.get(alias)
+  mut lines: List<str> = [f'union ${codecShownName(shape.shown)}']
+  now lines.push(f'  tag: ${shape.name}')
+  now lines.push("  max_bytes: " + wireLimitText(if l := limits: l.bytes else: -1))
+  now lines.push("  max_depth: " + wireLimitText(if l := limits: l.depth else: -1))
+  let i = 0
+  for m in shape.field_types:
+    now lines.push(f'  member ${wireShapeText(types, m)}: ${codecLiteral(shape.wire.get(i) ?: "")}')
+    now i = i.add(1, saturate)
+  lines
+
+// The word annotation `wire` gives label `label`, else `otherwise`.
+fn wireWord(program: Program, wire: int, label: str, otherwise: str) -> str:
+  if wire < 0: return otherwise
+  arg = labeledArg(program, wire, label)
+  if arg.kind == "word": arg.raw else: otherwise
+
+fn wireLimitText(n: int) -> str:
+  if n < 0: "none" else: f'${n}'
+
+// A field's initializer, node `id`: a literal as LightScript writes it
+// (catalog.lsc, `omitValueOf`), else its tree, which names each node's
+// kind and text, so a changed initializer changes the text whatever its
+// form.
+fn wireInitText(program: Program, id: int) -> str:
+  v = program.nodes.get(id) ?: return "?"
+  literal = omitValueOf(v, program.nodes.get(v.kids.get(0) ?: -1) ?: noNode())
+  if literal != "": return literal
+  if v.kind == "name": return v.text
+  mut kids: List<str> = []
+  for k in v.kids:
+    now kids.push(wireInitText(program, k))
+  head = if v.text == "": v.kind else: v.kind + " " + v.text
+  if kids.length() == 0: head else: head + "(" + joinTexts(kids, ", ") + ")"
+
+// What `lsc test` says of the wire.lock files at `dirs`: one failure each,
+// "" for a lock that matches its program. A folder with no wire.lock has
+// no check.
+fn wireLockFailures[args, env, fs.read, log, task](dirs: List<str>) -> List<str>:
+  mut out: List<str> = []
+  mut seen = Map<str, bool>()
+  for dir in dirs:
+    file = wireLockPath(dir)
+    if seen.has(file): continue
+    now seen[file] = true
+    text <= fs.readTextStrict(file)
+    // Only a lock that is not there is no check; one that is there and
+    // can't be read fails, so the check is never off unseen.
+    if text is IoError:
+      if ioKindWord(text) == "notFound": continue
+      now out.push(
+        f'${file}: it cannot be read, so the wire shapes were not checked: ${text.message}'
+      )
+      continue
+    failure <= wireLockFailure(dir, file, text)
+    if failure != "": now out.push(failure)
+  out
+
+// The failure of the wire.lock `file`, in folder `dir`, holding `text`:
+// each changed, missing and stale model; "" where it matches.
+fn wireLockFailure[args, env, fs.read, log, task](dir: str, file: str, text: str) -> str:
+  lock = wireLockRead(text)
+  if lock is str:
+    return f'${file}: ${lock}\n  help: run `lsc schema --fingerprint --write <source>` to write it again'
+  source = wireJoin(dir, lock.source)
+  write = f'lsc schema --fingerprint --write ${source}'
+  // A source that was moved or deleted, or a program lsc2 stands aside
+  // at, fails: a lock that checks nothing must say so.
+  there <= fs.realPath(source)
+  if there is IoError:
+    return f'${file}: its source ${source} is not there (${there.message}), so the wire shapes were not checked\n  help: if the program moved, run `lsc schema --fingerprint --write <its new source>`; the lock\'s `source` line names the old one'
+  read <= wireModelsOf([source], [])
+  if read is null:
+    return f'${file}: lsc stood aside at its source ${source}, so the wire shapes were not checked'
+  if read is CompileError:
+    return f'${file}: its source ${source} does not fingerprint: ${read.message}'
+  mut problems: List<str> = []
+  mut old = Map<str, WireModel>()
+  for m in lock.models:
+    now old[m.name] = m
+  mut now_has = Map<str, bool>()
+  for m in read:
+    now now_has[m.name] = true
+    if not old.has(m.name):
+      now problems.push(
+        f'`${m.name}` is decoded or encoded, and ${file} has no entry for it: run `${write}` to add it'
+      )
+      continue
+    b = old.get(m.name) ?: continue
+    if b.hash == m.hash and joinTexts(b.lines, "\n") == joinTexts(m.lines, "\n"): continue
+    for change in wireChanges(b.lines, m.lines):
+      now problems.push(
+        f'the wire shape of `${m.name}` changed at ${change}; if objects in the old shape exist, keep the old shape as a member of a tagged union and convert it; if none exist, run `${write}`'
+      )
+  for m in lock.models:
+    if not now_has.has(m.name):
+      now problems.push(
+        f'${file} has `${m.name}`, which the program no longer decodes or encodes: run `${write}` to drop it'
+      )
+  if problems.length() == 0: return ""
+  f'${file}: the program\'s wire shapes differ from the lock\n  ' + joinTexts(problems, "\n  ")
+
+// Each line that differs between a model's old and new text, paired by
+// what it names (a member's JSON name, a label): "`attempt`: was `int in
+// 1..10 = 1`, now `int in 1..100 = 1`".
+fn wireChanges(old: List<str>, new: List<str>) -> List<str>:
+  mut out: List<str> = []
+  mut new_by = Map<str, str>()
+  for line in new:
+    now new_by[wireLineKey(line)] = line
+  mut old_by = Map<str, str>()
+  for line in old:
+    key = wireLineKey(line)
+    now old_by[key] = line
+    shown = wireKeyShown(key)
+    after = new_by.get(key)
+    if a := after:
+      (
+        if a != line:
+          now out.push(f'${shown}: was `${wireLineValue(line)}`, now `${wireLineValue(a)}`')
+      )
+    else:
+      now out.push(f'${shown}: was `${wireLineValue(line)}`, now gone')
+  for line in new:
+    key = wireLineKey(line)
+    if not old_by.has(key): now out.push(f'${wireKeyShown(key)}: new, `${wireLineValue(line)}`')
+  if out.length() == 0: now out.push("its text, which the lock's hash no longer matches")
+  out
+
+// A line's key as a change names it: a member by its JSON name,
+// `attempt`; a label, whose key is one word, as `the label `case:``, so a
+// member named as a label reads apart from it; and a model's own line, as
+// `struct Release` or `is List<Item>`, whose key holds a space, as `the
+// model's line `struct Release``.
+fn wireKeyShown(key: str) -> str:
+  if member := key.stripPrefix("member "):
+    // A struct's member is its JSON name's literal, shown as the name
+    // where it holds no escape, as `aws:SourceArn`; a union's is its type.
+    if member.startsWith("\"") and member.endsWith("\"") and not member.contains("\\"):
+      return f'`${member.slice(1, member.length().sub(1, saturate)) ?: member}`'
+    return f'`${member}`'
+  if key.contains(" "): return f'the model\'s line `${key}`'
+  f'the label `${key}:`'
+
+// Where the key of model line `trimmed` ends: past a struct member's
+// JSON name, a literal that may hold `:` (`member "aws:SourceArn": str`),
+// read to its closing quote over each escape; else at the first `:`;
+// else the whole line.
+fn wireKeyEnd(trimmed: str) -> int:
+  if trimmed.startsWith("member \""):
+    let i = 8
+    bytes = trimmed.bytes()
+    while i < bytes.length():
+      c = bytes.get(i) ?: 0
+      if c == 0x5c:
+        now i = i.add(2, saturate)
+        continue
+      if c == 0x22: return i.add(1, saturate)
+      now i = i.add(1, saturate)
+    return trimmed.length()
+  trimmed.indexOf(":") ?: trimmed.length()
+
+// What a model's line names, the key `wireChanges` pairs lines by:
+// `member <JSON name's literal>` (or a union's `member <type>`), a label,
+// or the model.
+fn wireLineKey(line: str) -> str:
+  trimmed = line.trim()
+  // A member keeps its `member ` word, so one whose JSON name is a
+  // label's, as `case`, is never paired with that label.
+  trimmed.slice(0, wireKeyEnd(trimmed)) ?:
+  trimmed
+
+// What a model's line says of what it names: what follows its key's `:`.
+fn wireLineValue(line: str) -> str:
+  trimmed = line.trim()
+  rest = trimmed.slice(wireKeyEnd(trimmed), trimmed.length()) ?: ""
+  // A model's own line, as `struct Release`, has no `:`: it is its value.
+  if rest == "":
+    return trimmed
+  (rest.stripPrefix(":") ?: rest).trim()
+
+// Whether the sources `lsc test` loaded
+// for a test, its own and each module it imports, may declare a struct
+// that says `@wire(shape: array)`: a text with a line of code that holds
+// `shape: array` (`wireArrayLine`). It reads the texts loaded anyway, so
+// only such a program is fingerprinted again (`wireArrayFailure`), which
+// tells for sure.
+fn wireDeclaresArray(loaded: Loaded) -> bool:
+  for unit in loaded.units:
+    if wireArrayLine(unit.text): return true
+  false
+
+// Whether `text` has a line that holds `shape: array` and is not a
+// comment, one that `isCommentLine` reads as one (`//`, `#`, `###` or
+// `#!`; comment_marks.lsc): a comment declares nothing. Harm it prevents:
+// lib/json/typed.lsc says `shape: array` in 11 comments, so every test of
+// a program that imports lsc/json
+// was fingerprinted again after its run, which parses all of its sources a
+// second time: 5.5 s of a warm cache hit's 6.6 s for a large
+// tool's test file, whose run took 2 ms, and most of a part's
+// fixed cost in our CI. Any other line keeps counting, a code line with a comment
+// after it, each line of an attribute split over lines and a `'''`
+// docstring's or `###` block's body line included, so what was
+// fingerprinted before and declares a model still is. The match ignores
+// spaces and tabs (`saysShapeArray`), so `shape:array` and `shape :  array`
+// count as `shape: array` does: unformatted code still declares a model.
+fn wireArrayLine(text: str) -> bool:
+  if not (text.contains("shape") and text.contains("array")): return false
+  for line in text.split("\n"):
+    if saysShapeArray(line) and not isCommentLine(line): return true
+  false
+
+// Whether `line`, with its spaces and tabs left out, holds `shape:array`.
+// It may say yes for a line that declares no model (as `reshape: arrays`);
+// that only fingerprints a program again, which `wireArrayFailure` settles.
+fn saysShapeArray(line: str) -> bool:
+  if not (line.contains("shape") and line.contains("array")): return false
+  line.replace(" ", "").replace("\t", "").contains("shape:array")
+
+// A `shape: array` model's declaration
+// order is its format, so `lsc test` fails a program it compiles, `source`
+// with `deps`, that decodes or encodes one that the wire.lock of its own
+// package does not record, a lock or none: one line naming each, or ""
+// where every one is recorded. The package is the lock's own rule
+// (`wireLockDir`): beside its package.lsc, or beside the source where
+// there is none. That lock is read wherever it is, so `lsc test sub/`
+// below a package.lsc reads the package's lock, and a model of the same
+// name in another package's lock is no record of this one. Whether a
+// recorded one changed is its lock's own check (`wireLockFailures`).
+fn wireArrayFailure[args, env, fs.read, log, task](source: str, deps: List<(str, str)>) -> str:
+  read <= wireModelsOf([source], deps)
+  if read is null or read is CompileError: return ""
+  mut arrays: List<str> = []
+  for m in read:
+    if m.lines.contains("  shape: array"): now arrays.push(m.name)
+  if arrays.length() == 0: return ""
+  home <= wireLockDir([source])
+  mut recorded = Map<str, bool>()
+  text <= fs.readTextStrict(wireLockPath(home))
+  if text is str:
+    lock = wireLockRead(text)
+    if lock is WireLock:
+      for m in lock.models:
+        now recorded[m.name] = true
+  mut missing: List<str> = []
+  for name in arrays:
+    if not recorded.has(name): now missing.push(f'`${name}`')
+  if missing.length() == 0: return ""
+  which = joinTexts(missing, ", ")
+  f'${source}: ${which} ${if missing.length() == 1: "says" else: "say"} `@wire(shape: array)`, whose members\' order is the format, and the wire.lock of its package (beside its package.lsc, or beside the program where there is none) does not record ${if missing.length() == 1: "it" else: "them"}, so a reorder would go unseen\n  help: run `lsc schema --fingerprint --write <source>` for the program that decodes or encodes it, and check in the wire.lock it writes'

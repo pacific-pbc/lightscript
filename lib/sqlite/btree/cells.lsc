@@ -1,0 +1,387 @@
+// Cell space on a page: btree.c's freeSpace (here freeSlot),
+// pageFindSlot, allocateSpace, defragmentPage, dropCell, insertCell and
+// insertCellFast, at 3.54.0. Each takes the page `mut` and edits its
+// bytes; the caller writes the page to the pager after.
+//
+// secure_delete is off, as SQLite's default: freed space keeps its bytes.
+
+fn put8(mut d: Bytes, at: int, v: int):
+  ok = now d.set(at, v.bitAnd(0xff).to(uint8, wrap))
+
+fn put16(mut d: Bytes, at: int, v: int):
+  ok = now d.setU16Be(at, v.bitAnd(0xffff).to(uint16, wrap))
+
+pub fn put32(mut d: Bytes, at: int, v: int):
+  ok = now d.setU32Be(at, v.bitAnd(0xffffffff).to(uint32, wrap))
+
+// `src` written over d at `at`, as one splice: d's bytes before it, src,
+// then d's bytes after it. On node each write into a Bytes copies all of it
+// (the runtime keeps no count of who shares a buffer), so a write a byte at
+// a time copied the page once a byte. Bytes of src past d's end are left
+// out, as a write there was.
+fn putBytes(mut d: Bytes, at: int, src: Bytes):
+  len = d.length()
+  if at < 0 or at >= len or src.length() == 0: return
+  end = at.add(src.length(), saturate).min(len)
+  take = end.sub(at, saturate)
+  tail = d.slice(end, len) ?: Bytes.withCapacity(0)
+  ok = now d.truncate(at)
+  if take == src.length():
+    now d.append(src)
+  else:
+    now d.append(src.slice(0, take) ?: Bytes.withCapacity(0))
+  now d.append(tail)
+
+// n zero bytes appended to d. The zeros are doubled from one byte, so it
+// takes about log2(n) appends: on node each push makes a new value.
+fn appendZeros(mut d: Bytes, n: int):
+  if n <= 0: return
+  mut z = Bytes.withCapacity(n)
+  now z.push(uint8(0))
+  while z.length() < n:
+    take = n.sub(z.length(), saturate).min(z.length())
+    now z.append(z.slice(0, take) ?: Bytes.withCapacity(0))
+  now d.append(z)
+
+// Bytes [from, from + n) of d moved to `to` (memmove).
+fn moveBytes(mut d: Bytes, to: int, from: int, n: int):
+  if n <= 0: return
+  piece = d.slice(from, from.add(n, saturate)) ?: return
+  putBytes(mut d, to, piece)
+
+// The size of the cell at `cell` (cellSizePtr and its variants).
+pub fn cellSize(g: Geometry, p: Page, cell: int) -> int:
+  parseCell(g, p, cell).n_size
+
+// freeSpace: bytes [start, start + size) returned to the page's freeblock
+// list, merged with the freeblocks beside them, and with the content area
+// when they border it.
+pub fn freeSlot(g: Geometry, mut p: Page, start: int, size: int) -> null | Rc:
+  mut d = p.data
+  now p.data = Bytes.withCapacity(0)
+  r = freeSlotIn(g, p.hdr, mut d, start, size)
+  now p.data = d
+  if r is Rc: return r
+  now p.n_free = p.n_free.add(size, saturate)
+  null
+
+fn freeSlotIn(g: Geometry, hdr: int in 0..100, mut d: Bytes, start: int, size: int) -> null | Rc:
+  let i_start = start
+  let i_size = size
+  let i_end = start.add(size, saturate)
+  let i_ptr = hdr + 1
+  let i_free = 0
+  let n_frag = 0
+  if u16At(d, i_ptr) != 0:
+    let steps = 0
+    while true:
+      now i_free = u16At(d, i_ptr)
+      if i_free >= i_start: break
+      if i_free <= i_ptr:
+        if i_free == 0: break
+        return Rc(code: 11)
+      now i_ptr = i_free
+      now steps = steps.add(1, saturate)
+      if steps > 65536: return Rc(code: 11)
+    if i_free > g.usable - 4: return Rc(code: 11)
+    if i_free != 0 and i_end.add(3, saturate) >= i_free:
+      now n_frag = i_free.sub(i_end, saturate)
+      if i_end > i_free: return Rc(code: 11)
+      now i_end = i_free.add(u16At(d, i_free.add(2, saturate)), saturate)
+      if i_end > g.usable: return Rc(code: 11)
+      now i_size = i_end.sub(i_start, saturate)
+      now i_free = u16At(d, i_free)
+    if i_ptr > hdr + 1:
+      ptr_end = i_ptr.add(u16At(d, i_ptr.add(2, saturate)), saturate)
+      if ptr_end.add(3, saturate) >= i_start:
+        if ptr_end > i_start: return Rc(code: 11)
+        now n_frag = n_frag.add(i_start.sub(ptr_end, saturate), saturate)
+        now i_size = i_end.sub(i_ptr, saturate)
+        now i_start = i_ptr
+    frag = u8At(d, hdr + 7)
+    if n_frag > frag: return Rc(code: 11)
+    put8(mut d, hdr + 7, frag.sub(n_frag, saturate))
+  x = u16At(d, hdr + 5)
+  if i_start <= x:
+    if i_start < x: return Rc(code: 11)
+    if i_ptr != hdr + 1: return Rc(code: 11)
+    put16(mut d, hdr + 1, i_free)
+    put16(mut d, hdr + 5, i_end)
+  else:
+    put16(mut d, i_ptr, i_start)
+    put16(mut d, i_start, i_free)
+    put16(mut d, i_start.add(2, saturate), i_size)
+  null
+
+// pageFindSlot: a freeblock of at least n bytes, first fit. Its offset,
+// or 0 when there is none.
+fn findSlot(g: Geometry, hdr: int in 0..100, mut d: Bytes, n: int) -> int | Rc:
+  let i_addr = hdr + 1
+  let pc = u16At(d, i_addr)
+  max_pc = g.usable.sub(n, saturate)
+  while pc <= max_pc:
+    size = u16At(d, pc.add(2, saturate))
+    x = size.sub(n, saturate)
+    if x >= 0:
+      if x < 4:
+        frag = u8At(d, hdr + 7)
+        if frag > 57: return 0
+        put16(mut d, i_addr, u16At(d, pc))
+        put8(mut d, hdr + 7, frag.add(x, saturate))
+        return pc
+      if x.add(pc, saturate) > max_pc: return Rc(code: 11)
+      put16(mut d, pc.add(2, saturate), x)
+      return pc.add(x, saturate)
+    now i_addr = pc
+    now pc = u16At(d, pc)
+    if pc <= i_addr:
+      if pc != 0: return Rc(code: 11)
+      return 0
+  if pc > max_pc.add(n, saturate).sub(4, saturate): return Rc(code: 11)
+  0
+
+// allocateSpace: room for n bytes of cell content, from a freeblock, else
+// from the gap, defragmenting first if the gap is short. Its offset. The
+// page's n_free must be known.
+pub fn allocateSpace(g: Geometry, mut p: Page, n: int) -> int | Rc:
+  hdr = p.hdr
+  gap = p.cell_offset + 2 * p.n_cell
+  let top = u16At(p.data, hdr + 5)
+  if gap > top:
+    if top == 0 and g.usable == 65536: now top = 65536 else: return Rc(code: 11)
+  elif top > g.usable:
+    return Rc(code: 11)
+  if (u8At(p.data, hdr + 2) != 0 or u8At(p.data, hdr + 1) != 0) and gap + 2 <= top:
+    mut d = p.data
+    now p.data = Bytes.withCapacity(0)
+    slot = findSlot(g, hdr, mut d, n)
+    now p.data = d
+    if slot is Rc: return slot
+    if slot != 0:
+      if slot <= gap: return Rc(code: 11)
+      return slot
+  if gap.add(2, saturate).add(n, saturate) > top:
+    r = defragment(g, mut p, p.n_free.sub(n.add(2, saturate), saturate).min(4))
+    if r is Rc: return r
+    now top = u16NotZero(p.data, hdr + 5)
+  now top = top.sub(n, saturate)
+  mut d2 = p.data
+  now p.data = Bytes.withCapacity(0)
+  put16(mut d2, hdr + 5, top)
+  now p.data = d2
+  top
+
+// defragmentPage: every cell moved to the end of the page, freeblocks and
+// fragments gone. With at most `max_frag` fragment bytes and one or two
+// freeblocks, the cells between are slid up instead (its fast path).
+pub fn defragment(g: Geometry, mut p: Page, max_frag: int) -> null | Rc:
+  hdr = p.hdr
+  cell_offset = p.cell_offset
+  n_cell = p.n_cell
+  first_cell = cell_offset + 2 * n_cell
+  usable = g.usable
+  old = p.data
+  let mut d = p.data
+  now p.data = Bytes.withCapacity(0)
+  let cbrk = 0
+  let fast = false
+  if u8At(old, hdr + 7) <= max_frag:
+    i_free = u16At(old, hdr + 1)
+    if i_free > usable - 4:
+      now p.data = old
+      return Rc(code: 11)
+    if i_free != 0:
+      i_free2 = u16At(old, i_free)
+      if i_free2 > usable - 4:
+        now p.data = old
+        return Rc(code: 11)
+      if i_free2 == 0 or (u8At(old, i_free2) == 0 and u8At(old, i_free2.add(1, saturate)) == 0):
+        let sz = u16At(old, i_free.add(2, saturate))
+        let sz2 = 0
+        top = u16At(old, hdr + 5)
+        if top >= i_free:
+          now p.data = old
+          return Rc(code: 11)
+        if i_free2 != 0:
+          if i_free.add(sz, saturate) > i_free2:
+            now p.data = old
+            return Rc(code: 11)
+          now sz2 = u16At(old, i_free2.add(2, saturate))
+          if i_free2.add(sz2, saturate) > usable:
+            now p.data = old
+            return Rc(code: 11)
+          moveBytes(
+            mut d
+            i_free.add(sz, saturate).add(sz2, saturate)
+            i_free.add(sz, saturate)
+            i_free2.sub(i_free.add(sz, saturate), saturate)
+          )
+          now sz = sz.add(sz2, saturate)
+        elif i_free.add(sz, saturate) > usable:
+          now p.data = old
+          return Rc(code: 11)
+        now cbrk = top.add(sz, saturate)
+        moveBytes(mut d, cbrk, top, i_free.sub(top, saturate))
+        // The cell pointers rebuilt apart and written once (see putBytes).
+        mut ptrs = Bytes.withCapacity(2 * n_cell)
+        let i = 0
+        while i < n_cell:
+          pc = u16At(d, cell_offset + 2 * i)
+          moved = if pc < i_free:
+            pc.add(sz, saturate)
+          elif pc < i_free2:
+            pc.add(sz2, saturate)
+          else:
+            pc
+          now ptrs.pushU16Be(moved.bitAnd(0xffff).to(uint16, wrap))
+          now i = i + 1
+        putBytes(mut d, cell_offset, ptrs)
+        now fast = true
+  if not fast:
+    // The cells, packed from the end, in cell order: the first cell
+    // highest.
+    now cbrk = usable
+    cell_start = u16At(old, hdr + 5)
+    mut offsets: List<int> = []
+    mut sizes: List<int> = []
+    let i = 0
+    while i < n_cell:
+      pc = u16At(old, cell_offset + 2 * i)
+      if pc > usable - 4:
+        now p.data = old
+        return Rc(code: 11)
+      size = cellSize(
+        g
+        Page(
+          pgno: p.pgno
+          data: old
+          hdr: p.hdr
+          flags: p.flags
+          leaf: p.leaf
+          int_key: p.int_key
+          int_key_leaf: p.int_key_leaf
+          child: p.child
+          max_local: p.max_local
+          min_local: p.min_local
+          cell_offset: p.cell_offset
+          n_cell: p.n_cell
+          n_free: p.n_free
+          ovfl: []
+          ovfl_at: []
+        )
+        pc
+      )
+      now cbrk = cbrk.sub(size, saturate)
+      if cbrk < cell_start or pc.add(size, saturate) > usable:
+        now p.data = old
+        return Rc(code: 11)
+      now offsets.push(pc)
+      now sizes.push(size)
+      now i = i + 1
+    mut out = Bytes.withCapacity(g.page_size)
+    now out.append(old.slice(0, cell_offset) ?: Bytes.withCapacity(0))
+    let at = usable
+    let j = 0
+    while j < n_cell:
+      now at = at.sub(sizes.get(j) ?: 0, saturate)
+      now out.pushU16Be(at.bitAnd(0xffff).to(uint16, wrap))
+      now j = j + 1
+    appendZeros(mut out, cbrk.sub(first_cell, saturate))
+    let k = n_cell - 1
+    while k >= 0:
+      pc = offsets.get(k) ?: 0
+      now out.append(old.slice(pc, pc.add(sizes.get(k) ?: 0, saturate)) ?: Bytes.withCapacity(0))
+      now k = k - 1
+    now out.append(old.slice(usable, g.page_size) ?: Bytes.withCapacity(0))
+    now d = out
+    put8(mut d, hdr + 7, 0)
+  if u8At(d, hdr + 7).add(cbrk, saturate).sub(first_cell, saturate) != p.n_free:
+    now p.data = old
+    return Rc(code: 11)
+  put16(mut d, hdr + 5, cbrk)
+  put8(mut d, hdr + 1, 0)
+  put8(mut d, hdr + 2, 0)
+  if cbrk > first_cell:
+    mut zeros = Bytes.withCapacity(cbrk.sub(first_cell, saturate))
+    appendZeros(mut zeros, cbrk.sub(first_cell, saturate))
+    putBytes(mut d, first_cell, zeros)
+  now p.data = d
+  null
+
+// dropCell: cell idx, of sz bytes, removed from the page.
+pub fn dropCell(g: Geometry, mut p: Page, idx: int in 0..65535, sz: int) -> null | Rc:
+  hdr = p.hdr
+  ptr = p.cell_offset + 2 * idx
+  pc = u16At(p.data, ptr)
+  if pc.add(sz, saturate) > g.usable: return Rc(code: 11)
+  r = freeSlot(g, mut p, pc, sz)
+  if r is Rc: return r
+  now p.n_cell = (p.n_cell - 1).max(0)
+  mut d = p.data
+  now p.data = Bytes.withCapacity(0)
+  if p.n_cell == 0:
+    put16(mut d, hdr + 1, 0)
+    put16(mut d, hdr + 3, 0)
+    put8(mut d, hdr + 7, 0)
+    put16(mut d, hdr + 5, g.usable)
+    now p.n_free = g.usable - hdr - p.child - 8
+  else:
+    moveBytes(mut d, ptr, ptr + 2, 2 * (p.n_cell - idx))
+    put16(mut d, hdr + 3, p.n_cell)
+    now p.n_free = p.n_free.add(2, saturate)
+  now p.data = d
+  null
+
+// insertCell (interior: the child page goes in the cell's first four
+// bytes) and insertCellFast (a leaf): `cell` becomes cell i. If it does
+// not fit, or the page already has overflow cells, it waits in the
+// page's overflow list for balance.
+pub fn insertCell(
+  g: Geometry
+  mut p: Page
+  i: int in 0..65535
+  cell: Bytes
+  child: int
+  fast: bool
+) -> null | Rc:
+  sz = cell.length()
+  if (not fast and p.ovfl.length() > 0) or sz.add(2, saturate) > p.n_free:
+    mut c = cell
+    if not fast: put32(mut c, 0, child)
+    mut cells = p.ovfl
+    now p.ovfl = []
+    now cells.push(c)
+    now p.ovfl = cells
+    mut oa = p.ovfl_at
+    now p.ovfl_at = []
+    now oa.push(i)
+    now p.ovfl_at = oa
+    return null
+  idx = allocateSpace(g, mut p, sz)
+  if idx is Rc: return idx
+  now p.n_free = p.n_free.sub(sz.add(2, saturate), saturate)
+  hdr = p.hdr
+  mut d = p.data
+  now p.data = Bytes.withCapacity(0)
+  putBytes(mut d, idx, cell)
+  if not fast: put32(mut d, idx, child)
+  ins = p.cell_offset + 2 * i
+  moveBytes(mut d, ins + 2, ins, 2 * (p.n_cell - i))
+  put16(mut d, ins, idx)
+  now p.n_cell = (p.n_cell + 1).min(65535)
+  put16(mut d, hdr + 3, p.n_cell)
+  now p.data = d
+  null
+
+// zeroPage, decoded: an empty page `pgno` of type `flags`. Page 1 is made
+// by newPage1, with the database header.
+pub fn emptyPage(g: Geometry, pgno: int, flags: int in 0..255) -> Page | Rc:
+  mut d = Bytes.withCapacity(g.page_size)
+  appendZeros(mut d, g.page_size)
+  hdr = hdrOffset(pgno)
+  zeroPage(mut d, hdr, flags, g.usable)
+  p = decodePage(g, pgno, d)
+  if p is Rc: return p
+  mut q = p
+  now q.n_free = g.usable - q.cell_offset
+  q

@@ -1,0 +1,1191 @@
+// S1-13: cooperative cancellation on lsc2's
+// typed path (docs/m7-tasks.md, "Cancellation
+// (S1-13)"), through the tasks unit's exports
+// (runtime/tasks.lsc, "S1-13: cancellation").
+//
+// A task asked to stop (`h.cancel()`, a deadline of `within`, a failed
+// sibling of a grouped wait or of a `task f(x)!`, or its owner's stop)
+// stops at its next wait. After each wait, and after each call of code
+// that can wait, the code asks the tasks unit (`lsc.task_unwinding`); when
+// the task must stop, it releases the result, asks the tasks the function
+// started to stop (`lsc_task_cancel_since`), joins them, releases its
+// bindings and returns a zero result, as `!` returns an error
+// (`stopExit`). Each caller finds the same answer after its call, so the
+// task's whole stack unwinds with its cleanup. A zero result releases
+// nothing: each buffer and handle in it is null. Only code that can wait
+// checks (`Waiting`), and only in a scheduled program, whose tasks unit
+// gives `lsc.task_unwinding`: in any other, no task can be asked to stop.
+
+import codegen
+
+// The functions, by index, and the closures, by literal node, whose code
+// can wait, and those functions' names: a wait of its own (`<=`,
+// `.await`, `.then`, a grouped wait, a task block, `within`,
+// `h.cancel()`, or the join of a task it starts), or a call of code that
+// can. A function's facts take in the closures it holds.
+// An interface's call can wait when a function of its
+// method's name can (`waitsAs`). `generators` says whether
+// a generator's code can wait, so that a resume of a `Seq`
+// or an `Iterator` can return because its task stopped.
+struct Waiting:
+  functions: Map<int, bool>
+  closures: Map<int, bool>
+  names: List<str>
+  generators: bool
+
+fn noWaiting() -> Waiting:
+  Waiting(functions: Map<int, bool>(), closures: Map<int, bool>(), names: [], generators: false)
+
+// One function's or one closure's own waits, and the code it calls: `f<i>`
+// for function `i`, `c<n>` for the closure of literal node `n`, and `.m`
+// for an interface's method `m`. `key` is the unit's own, and `name` its
+// function's name, or "" for a closure.
+struct WaitFacts:
+  key: str
+  name: str
+  direct: bool
+  callees: List<str>
+
+// The `Waiting` of `program`, whose types are `facts`, whose calls
+// `checked.callees` resolves, and whose functions return `returns`. The
+// functions' own facts are made in `wait_chunks` tasks (`functionWaitFacts`),
+// and the units are the same, in the same order, as one pass makes them.
+fn waitingOf[task](
+  program: Program
+  facts: TypeFacts
+  checked: Checked
+  returns: List<int>
+) -> Waiting:
+  mut units: List<WaitFacts> = []
+  made <= functionWaitFacts(program, facts, checked)
+  for unit in made:
+    now units.push(unit)
+  let index = 0
+  // a closure's unit is its type's literal's, which a call of the value
+  // finds (`closureLiteral`), and which each copy of the literal in a
+  // block call's region keeps (inline.lsc), so the copies' facts join: a
+  // copy whose callee waits, as an instance of a generic block
+  // function's may where the literal's does not, makes each call of the
+  // type wait.
+  let id = 0
+  for node in program.nodes:
+    if node.kind == "closure":
+      key = closureUnit(facts, id)
+      now units.push(
+        waitFacts(program.nodes, facts, checked, f'c${key}', "", node.kids.get(0) ?: -1)
+      )
+    now id = id.add(1, saturate)
+  mut waiting = Map<str, bool>()
+  mut names: List<str> = []
+  for unit in units:
+    if unit.direct:
+      now waiting[unit.key] = true
+      if unit.name != "": now names.push(unit.name)
+  let changed = true
+  while changed:
+    now changed = false
+    for unit in units:
+      if waiting.has(unit.key): continue
+      for callee in unit.callees:
+        if waitsCallee(waiting, names, callee):
+          now waiting[unit.key] = true
+          if unit.name != "": now names.push(unit.name)
+          now changed = true
+          break
+  mut functions = Map<int, bool>()
+  mut closures = Map<int, bool>()
+  let generators = false
+  now index = 0
+  for func in program.funcs:
+    if waiting.has(f'f${index}'):
+      now functions[index] = true
+      if isGenerator(program, func, kindOf(facts, returns.get(index) ?: tyNever())):
+        now generators = true
+    now index = index.add(1, saturate)
+  now id = 0
+  for node in program.nodes:
+    if node.kind == "closure":
+      key = closureUnit(facts, id)
+      if waiting.has(f'c${key}'): now closures[key] = true
+    now id = id.add(1, saturate)
+  Waiting(functions: functions, closures: closures, names: names, generators: generators)
+
+// How many tasks `functionWaitFacts` splits the functions over. One pass
+// over a large program's 1,844 functions took 33 ms of an edit build's lowering start
+// on a bench host (7 CPUs), and 5 ms in 16 tasks (a probe); the start
+// waits on this walk.
+const wait_chunks = 16
+
+// Each function's `WaitFacts`, in the functions' order: function `i` is
+// made in chunk `i % wait_chunks`, so each chunk takes functions from all
+// over the program, and the chunks' units are put back in order of `i`.
+fn functionWaitFacts[task](program: Program, facts: TypeFacts, checked: Checked) -> List<WaitFacts>:
+  mut making: List<Task<List<WaitFacts>>> = []
+  let chunk = 0
+  while chunk < wait_chunks:
+    now making.push(task waitFactsChunk(program, facts, checked, chunk))
+    now chunk = chunk + 1
+  chunks <= making
+  mut units: List<WaitFacts> = []
+  let index = 0
+  for func in program.funcs:
+    part = chunks.get(index % wait_chunks) ?: []
+    unit = (
+      part.get(index / wait_chunks)
+      ?: waitFacts(program.nodes, facts, checked, f'f${index}', func.name, func.body)
+    )
+    now units.push(unit)
+    now index = index.add(1, saturate)
+  units
+
+// The `WaitFacts` of functions `chunk`, `chunk + wait_chunks`, ..., in that
+// order.
+fn waitFactsChunk(
+  program: Program
+  facts: TypeFacts
+  checked: Checked
+  chunk: int
+) -> List<WaitFacts>:
+  mut out: List<WaitFacts> = []
+  let index = chunk
+  while index < program.funcs.length():
+    func = program.funcs.get(index) ?: break
+    now out.push(waitFacts(program.nodes, facts, checked, f'f${index}', func.name, func.body))
+    now index = index.add(wait_chunks, saturate)
+  out
+
+// Whether `callee`, a unit's key or an interface's `.m`, can wait, as the
+// units in `waiting` and the functions named `names` can.
+fn waitsCallee(waiting: Map<str, bool>, names: List<str>, callee: str) -> bool:
+  if not callee.startsWith("."): return waiting.has(callee)
+  waitsAs(names, callee.slice(1, callee.length()) ?: "")
+
+// Whether a function of method name `method` can wait: one named
+// `method`, or `T.method` for a type `T`.
+fn waitsAs(names: List<str>, method: str) -> bool:
+  for name in names:
+    if name == method or name.endsWith("." + method): return true
+  false
+
+// What a reader of `Waiting` by name asks of it: whether a function of
+// each method name in `names` can wait (`waitsAs`), and, where
+// `generators`, whether a generator's code can.
+//
+// What is guaranteed: the lowering reads `l.waiting.names` and
+// `l.waiting.generators` in `readsWait` alone, and every call of
+// `readsWait` asks what `nodeCallReads` or `nodeResumeReads` give for the
+// node it lowers, read by one rule (`waitReceiverType`). `nodeWaitReads`
+// is those two together, so each read a reader makes is one that
+// `nodeWaitReads` gives for that node. A lowering run's module key holds
+// the answer for each read `nodeWaitReads` gives for the nodes it lowers
+// (lower_cache.lsc, `digWaitReads`: its module slot's nodes, the nodes past
+// the slots its outer part reaches, an instance run's walk), so under the
+// module keys (`LSC_MODULE_KEYS`), where neither field is in G, an edit that
+// makes a function wait moves only the runs that read its name.
+// tests/compiler_lsc2_lower_cache.rs fails where another function reads
+// either field, where a `readsWait` call asks of anything but
+// `nodeCallReads` or `nodeResumeReads`, or where those are called anywhere
+// but as `readsWait`'s argument or in `nodeWaitReads`, each function by its
+// lines in the file. What is not checked by a test: that the
+// node a reader passes is one its run lowers, which holds as each reader
+// asks of the node it is lowering or a node under it.
+struct WaitReads:
+  names: List<str>
+  generators: bool
+
+fn noWaitReads() -> WaitReads:
+  no_names: List<str> = []
+  WaitReads(names: no_names, generators: false)
+
+// Whether any of `reads` can wait in the lowering `l`.
+fn readsWait(l: Lowering, reads: WaitReads) -> bool:
+  if reads.generators and l.waiting.generators: return true
+  for name in reads.names:
+    if waitsAs(l.waiting.names, name): return true
+  false
+
+// Whether a node of kind `k` may read `Waiting` by name (`nodeWaitReads`).
+fn readsWaitKind(k: str) -> bool:
+  k == "for" or k == "collection-for" or k == "method" or k == "optional-method-call"
+
+// The type whose kind decides what node `node` reads of `Waiting` by
+// name, the one rule every reader and the key read it by: a method call's
+// receiver without null (`methodReceiverType`), as `lowerOptionalCall`
+// narrows it, else its first kid's type, the iterator a `for` or a list's
+// `for` resumes (`lowerFor`, `seqFor`).
+fn waitReceiverType(facts: TypeFacts, node: Node) -> int:
+  methodReceiverType(facts, node) ?: (facts.types.get(node.kids.get(0) ?: -1) ?: tyNever())
+
+// What a call of an interface's method reads by name: whether a function
+// of its method name can wait (`mayUnwind`, `mayStop`, `blockMayStop`).
+// Nothing for another node, or another receiver.
+fn nodeCallReads(facts: TypeFacts, node: Node) -> WaitReads:
+  if node.kind != "method" and node.kind != "optional-method-call": return noWaitReads()
+  if kindOf(facts, waitReceiverType(facts, node)) != "interface": return noWaitReads()
+  WaitReads(names: [node.text], generators: false)
+
+// What a resume of node `node`'s iterator reads by name
+// (`mayUnwindResume`): a `Seq`'s or an `Iterator`'s, the generators and
+// the `next` methods; an interface's, the `next` methods. A struct's `next`
+// is its type's callee (`digBuiltNames`), not read by name. Nothing for a
+// node of another kind.
+fn nodeResumeReads(facts: TypeFacts, node: Node) -> WaitReads:
+  if not readsWaitKind(node.kind): return noWaitReads()
+  k = kindOf(facts, waitReceiverType(facts, node))
+  if k == "Seq" or k == "Iterator": return WaitReads(names: ["next"], generators: true)
+  if k == "interface": return WaitReads(names: ["next"], generators: false)
+  noWaitReads()
+
+// Every read (`WaitReads`) the lowering of node `node` may make: its
+// call's (`nodeCallReads`) and its resume's (`nodeResumeReads`).
+fn nodeWaitReads(facts: TypeFacts, node: Node) -> WaitReads:
+  if not readsWaitKind(node.kind): return noWaitReads()
+  called = nodeCallReads(facts, node)
+  resumed = nodeResumeReads(facts, node)
+  mut names: List<str> = []
+  for name in called.names.concat(resumed.names):
+    if not names.contains(name): now names.push(name)
+  WaitReads(names: names, generators: called.generators or resumed.generators)
+
+// The `WaitFacts` of unit `key`, named `name`: the code under node
+// `body`, the closures it holds included.
+fn waitFacts(
+  nodes: List<Node>
+  facts: TypeFacts
+  checked: Checked
+  key: str
+  name: str
+  body: int
+) -> WaitFacts:
+  let direct = false
+  mut callees: List<str> = []
+  mut stack = [body]
+  while stack.length() > 0:
+    at = now stack.pop() ?: break
+    node = nodes.get(at) ?: continue
+    if waitsItself(nodes, facts, checked, at, node): now direct = true
+    for callee in waitCallees(nodes, facts, checked, at, node):
+      if not callees.contains(callee): now callees.push(callee)
+    for kid in node.kids:
+      now stack.push(kid)
+  WaitFacts(key: key, name: name, direct: direct, callees: callees)
+
+// Whether node `id` is a wait of its own: `<=`, `.await`, `.then`, a
+// task's start (whose join waits), a grouped wait, a task block,
+// `within` or `h.cancel()`.
+fn waitsItself(nodes: List<Node>, facts: TypeFacts, checked: Checked, id: int, node: Node) -> bool:
+  k = node.kind
+  if k == "wait" or k == "await" or k == "then" or k == "task": return true
+  if k == "wait-bind" or k == "tasks": return true
+  if k == "call" and node.text == "$within": return true
+  isTaskCancel(nodes, facts, checked, id, node)
+
+// Whether method node `id` is `h.cancel()` of a task, and not a call of
+// a program's own function `cancel`.
+fn isTaskCancel(nodes: List<Node>, facts: TypeFacts, checked: Checked, id: int, node: Node) -> bool:
+  if node.kind != "method" or node.text != "cancel" or checked.callees.has(id): return false
+  kindOf(facts, facts.types.get(node.kids.get(0) ?: -1) ?: tyNever()) == "Task"
+
+// Whether `?.` call node `id` is `h?.cancel()` of a `Task<T> | null`:
+// where `h` is not null, `lowerOptionalCall` (lower_typed.lsc) lowers it
+// through its own method node, which `isTaskCancel` takes, with `h`'s type
+// without null, so it is `h.cancel()` (`lowerTaskCancel`); where `h` is
+// null, its value is null. `isTaskCancel` itself takes only a method node,
+// so that `lowerTyped` lowers a `?.` call through `lowerOptionalCall` and
+// its test for null.
+fn isOptionalTaskCancel(facts: TypeFacts, checked: Checked, id: int, node: Node) -> bool:
+  if node.kind != "optional-method-call" or node.text != "cancel" or checked.callees.has(id):
+    return false
+  kindOf(facts, methodReceiverType(facts, node) ?: tyNever()) == "Task"
+
+// The code that node `id` calls: a function, a closure, an interface's
+// method, and each closure it passes.
+fn waitCallees(
+  nodes: List<Node>
+  facts: TypeFacts
+  checked: Checked
+  id: int
+  node: Node
+) -> List<str>:
+  k = node.kind
+  mut out: List<str> = []
+  let args = node.kids
+  if k == "call":
+    if callee := checked.callees.get(id):
+      now out.push(f'f${callee}')
+    elif checked.slots.has(id):
+      literal = closureLiteral(facts, facts.declared.get(id) ?: tyNever())
+      if literal >= 0: now out.push(f'c${literal}')
+  elif k == "invoke":
+    literal = closureLiteral(facts, facts.types.get(node.kids.get(0) ?: -1) ?: tyNever())
+    if literal >= 0: now out.push(f'c${literal}')
+    now args = node.kids.slice(1, node.kids.length()) ?: []
+  elif k == "method" or k == "optional-method-call":
+    if callee := checked.callees.get(id):
+      now out.push(f'f${callee}')
+    elif kindOf(facts, facts.types.get(node.kids.get(0) ?: -1) ?: tyNever()) == "interface":
+      now out.push("." + node.text)
+    now args = node.kids.slice(1, node.kids.length()) ?: []
+  else:
+    return out
+  for arg in args:
+    literal = closureLiteral(facts, facts.types.get(arg) ?: tyNever())
+    if literal >= 0: now out.push(f'c${literal}')
+  out
+
+// The literal node of closure type `ty`, or -1 for another type.
+fn closureLiteral(facts: TypeFacts, ty: int) -> int:
+  if kindOf(facts, ty) != "closure": return -1
+  facts.env.info(ty).closure
+
+// The literal whose unit closure literal node `id` joins (`waitingOf`):
+// its type's, or its own where its type names none.
+fn closureUnit(facts: TypeFacts, id: int) -> int:
+  literal = closureLiteral(facts, facts.types.get(id) ?: tyNever())
+  if literal >= 0: return literal
+  id
+
+// Whether the closure of type `ty` can wait.
+fn closureWaits(l: Lowering, facts: TypeFacts, ty: int) -> bool:
+  literal = closureLiteral(facts, ty)
+  literal >= 0 and l.waiting.closures.has(literal)
+
+// Whether a closure among `args` can wait.
+fn closureArgumentWaits(l: Lowering, facts: TypeFacts, args: List<int>) -> bool:
+  for arg in args:
+    if closureWaits(l, facts, facts.types.get(arg) ?: tyNever()): return true
+  false
+
+// Whether the task can be asked to stop during node `id`: a wait, a call
+// of code that can wait, or a resume
+// of a sequence whose code can wait.
+fn mayUnwind(l: Lowering, facts: TypeFacts, id: int, node: Node) -> bool:
+  k = node.kind
+  if k == "wait" or k == "await": return true
+  if k == "call":
+    if callee := l.checked.callees.get(id):
+      return l.waiting.functions.has(callee) or closureArgumentWaits(l, facts, node.kids)
+    if l.checked.slots.has(id) and closureWaits(l, facts, facts.declared.get(id) ?: tyNever()):
+      return true
+    return closureArgumentWaits(l, facts, node.kids)
+  if k == "invoke":
+    if closureWaits(l, facts, facts.types.get(node.kids.get(0) ?: -1) ?: tyNever()): return true
+    return closureArgumentWaits(l, facts, node.kids.slice(1, node.kids.length()) ?: [])
+  if k == "method" or k == "optional-method-call":
+    args = node.kids.slice(1, node.kids.length()) ?: []
+    if callee := l.checked.callees.get(id):
+      return l.waiting.functions.has(callee) or closureArgumentWaits(l, facts, args)
+    // The receiver as it is typed, with null: a `?.` call's is no
+    // interface here; `mayStop` and `blockMayStop` read it without.
+    receiver = facts.types.get(node.kids.get(0) ?: -1) ?: tyNever()
+    if kindOf(facts, receiver) == "interface": return readsWait(l, nodeCallReads(facts, node))
+    if k == "method" and givesItems(l, l.facts, id) and mayUnwindResume(l, facts, node): return true
+    return closureArgumentWaits(l, facts, args)
+  false
+
+// Whether a resume of node `node`'s iterator (a `for` loop's, a
+// `collect`'s, a `next`), of type `waitReceiverType`, can return because its
+// task stopped: a generator's code, or a `next` method's, that can wait. A
+// generator whose task stops ends, so the resume finds the end, and the
+// reader checks before it goes on.
+fn mayUnwindResume(l: Lowering, facts: TypeFacts, node: Node) -> bool:
+  ty = waitReceiverType(facts, node)
+  k = kindOf(facts, ty)
+  if k == "Seq" or k == "Iterator" or k == "interface":
+    return readsWait(l, nodeResumeReads(facts, node))
+  if k == "adt":
+    index = l.functions.get(facts.env.info(ty).name + ".next") ?: return false
+    return l.waiting.functions.has(index)
+  false
+
+// Whether the function being lowered checks for a stop: on the typed
+// path, outside a runtime unit, in a scheduled program where some code
+// can wait.
+fn unwinds(l: Lowering) -> bool:
+  if not l.frees or not l.exports.has("lsc.task_unwinding"): return false
+  l.waiting.functions.length() > 0 or l.waiting.closures.length() > 0
+
+// After node `id`'s code, whose result is `value`: when the task can be
+// asked to stop during it, the check.
+fn unwindAfter(
+  mut l: Lowering
+  facts: TypeFacts | null
+  id: int
+  node: Node
+  value: codegen.Operand
+):
+  if not l.unwind: return
+  if facts is TypeFacts:
+    if not mayUnwind(l, facts, id, node): return
+    ty = typeOfNode(facts, l.nodes, id) ?: tyUnit()
+    let event = -1
+    if node.kind == "wait" or node.kind == "await":
+      now event = deliveredEvent(l, facts, node.kids.get(0) ?: -1, ty)
+    releases = [Releasing(value: value, ty: ty, fresh: isFresh(l, id))]
+    stopCheckUnless(mut l, facts, value, ty, event, releases)
+
+// S2-02 third review: the type of the `WatchEvent` in `ty`, the result of
+// call `call`, where it is a plain `w.next()` or `w.next(timeout_ms: t)`
+// on a Watch, else -1. Where the call gave an event, the check after its
+// wait leaves the event with the task, so no event is lost to a stop. So
+// does `w?.next()` of a `Watch | null`, by its receiver's type without
+// null (`methodReceiverType`): where `w` is not null, its value is
+// `w.next()`'s (lower_typed.lsc, `lowerOptionalCall`), and `ty`, the `?.`
+// call's, holds the same event member. Before, it checked as any wait
+// does, so an event that `next` gave just before its task was asked to
+// stop was released, and no reader saw it. The window is the few steps
+// between `next`'s return and this check: the watch unit gives back an
+// event it took for a task asked to stop before it had it
+// (runtime/watch.lsc, `requeue`), and no run has shown the loss
+// (24 runs, with one CPU worker and
+// the default; tests/fs_watch.rs,
+// `a_task_stopped_in_optional_next_drops_no_event`, runs the `?.` form).
+// kept_events.test.lsc reads the lowered code instead: after each form of
+// the call, here and in a task's run (lower_tasks.lsc, `lowerTaskRun`),
+// the check has the branch past it that keeps the event.
+fn deliveredEvent(l: Lowering, facts: TypeFacts, call: int, ty: int) -> int:
+  node = l.nodes.get(call) ?: return -1
+  if node.kind != "method" and node.kind != "optional-method-call": return -1
+  if node.text != "next" or l.checked.callees.has(call): return -1
+  receiver = methodReceiverType(facts, node) ?: return -1
+  if receiver != tyWatch() or kindOf(facts, ty) != "union": return -1
+  for part in facts.env.parts(ty):
+    if isWatchEvent(facts.env, part.ty): return part.ty
+  -1
+
+// `stopCheck`, but past it where `value`, of type `ty`, holds the member
+// `event` (`deliveredEvent`), or always where `event` is -1.
+fn stopCheckUnless(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  ty: int
+  event: int
+  releases: List<Releasing>
+):
+  if event < 0:
+    stopCheck(mut l, facts, releases)
+    return
+  if not l.unwind: return
+  mark = l.values
+  tag = tagOf(mut l, value)
+  testTag(mut l, facts, tag, ty, event, false)
+  kept = now l.fresh()
+  now l.add(codegen.Branch(cond: tag, label: kept, when: true))
+  now l.release(mark)
+  stopCheck(mut l, facts, releases)
+  now l.add(codegen.Place(label: kept))
+
+// A value that a stop's exit releases first: of type `ty`, or a task's
+// handle where `ty` is -1, when it holds references of its own (`fresh`).
+struct Releasing:
+  value: codegen.Operand
+  ty: int
+  fresh: bool
+
+// The check after a wait: when the task must stop, each of `releases` is
+// released and the function
+// returns (`stopExit`).
+fn stopCheck(mut l: Lowering, facts: TypeFacts, releases: List<Releasing>):
+  if not l.unwind: return
+  unwinding = l.exports.get("lsc.task_unwinding") ?: return
+  mark = l.values
+  stopping = now l.value()
+  now l.add(codegen.Call(dst: stopping, callee: unwinding, args: []))
+  go = now l.fresh()
+  now l.add(codegen.Branch(cond: stopping, label: go, when: false))
+  now l.release(mark)
+  for r in releases:
+    releaseIfFresh(mut l, facts, r)
+  stopExit(mut l, facts)
+  now l.add(codegen.Place(label: go))
+  now l.release(mark)
+
+// The release of `r`'s value, when it holds references of its own: a
+// task's handle where `r.ty` is -1.
+fn releaseIfFresh(mut l: Lowering, facts: TypeFacts, r: Releasing):
+  if not r.fresh: return
+  if r.ty < 0:
+    countHandle(mut l, r.value, -1)
+    return
+  if not holdsBuffer(facts, r.ty): return
+  mark = l.values
+  if selfCounted(facts, r.ty):
+    countSelf(mut l, facts, r.value, r.ty, -1)
+  else:
+    releaseRefs(mut l, facts, r.value, r.ty)
+  now l.release(mark)
+
+// The return of a task that stops: as `!`'s, with a zero result that no
+// caller reads, since each checks after its call (`unwind_exit`). The
+// tasks the function started are asked to stop, then joined; then its
+// pins and bindings are released, newest first. An aggregate result's
+// area is zeroed, so that the caller's release of it releases nothing. A
+// generator's frame ends instead, once its tasks are stopped and joined,
+// as its `return` does: its reader finds the end, and its own check after
+// the resume stops it.
+//
+// The exits are shared: each step of an exit is code that a
+// later check's exit with the same steps from there on jumps to
+// (`Lowering.stop_exits`), so a function's code grows with its
+// waits, not with their square (with N waits that each bind a
+// String, N exits of up to N releases each). In a shared block
+// (lower_regions.lsc, `SharedBlock`) they are not: each stop
+// check there releases the block's own pins and bindings inline
+// before it goes to `done`, so a shared block's code grows with
+// its waits times what it holds at each.
+fn stopExit(mut l: Lowering, facts: TypeFacts):
+  // a stop here would return with a `mut` parameter's field still taken
+  // out (stop_takes.lsc).
+  refuseTakenOut(mut l)
+  mark = l.values
+  // In a block that its region's calls share (lower_regions.lsc,
+  // `SharedBlock`), the stop releases what the block's own code holds,
+  // newest first, as the steps below would, then goes back to the call
+  // that ran it, whose own exit releases the rest.
+  if sharing := l.sharing:
+    // A stop that the plan did not foresee: no call tests `stopped`, so
+    // the build fails (lower_regions.lsc, `sharedBody`).
+    if not sharing.stops:
+      now l.sharing = SharingBody(...sharing, missed: true)
+    if frees(l):
+      let p = l.pins.length()
+      while p > 0:
+        now p = p.sub(1, saturate)
+        pin = l.pins.get(p) ?: break
+        releasePin(mut l, facts, pin)
+      let h = l.held.length()
+      while h > 0:
+        now h = h.sub(1, saturate)
+        held = l.held.get(h) ?: break
+        releaseHeld(mut l, facts, held)
+    now l.add(codegen.Copy(dst: sharing.stopped, src: lit(1)))
+    now l.add(codegen.Jump(label: sharing.done))
+    now l.release(mark)
+    return
+  if l.gen is GenState:
+    if marker := l.task_scopes.get(0):
+      if since := l.exports.get("lsc_task_cancel_since"):
+        done = now l.value()
+        now l.add(codegen.Call(dst: done, callee: since, args: [marker]))
+        now l.release(mark)
+    joinTasks(mut l, 0)
+    releaseSequence(mut l)
+    endSequence(mut l)
+    return
+  steps = stopSteps(l)
+  // Each step's label, keyed by the step and the label of the step after
+  // it: from the last to the first.
+  let next = stopLabel(mut l, "return")
+  mut labels: List<int> = []
+  let j = steps.length()
+  while j > 0:
+    now j = j.sub(1, saturate)
+    step = steps.get(j) ?: break
+    now next = stopLabel(mut l, f'${step.kind}:${step.at}:${step.ty}>${next}')
+    now labels.push(next)
+  let i = 0
+  for step in steps:
+    label = labels.get(labels.length().sub(1, saturate).sub(i, saturate)) ?: 0
+    now i = i.add(1, saturate)
+    if l.stop_placed.has(label):
+      now l.add(codegen.Jump(label: label))
+      now l.release(mark)
+      return
+    placeStop(mut l, label)
+    stopStep(mut l, facts, step)
+  last = stopLabel(mut l, "return")
+  if l.stop_placed.has(last):
+    now l.add(codegen.Jump(label: last))
+    now l.release(mark)
+    return
+  placeStop(mut l, last)
+  if l.sret >= 0:
+    let word = 0
+    while word < sizeOf(facts, l.result):
+      now l.add(codegen.Store(addr: l.sret, offset: word, value: lit(0), width: 8))
+      now word = word.add(8, saturate)
+    now l.add(codegen.Return(value: l.sret))
+  else:
+    now l.add(codegen.Return(value: lit(0)))
+  now l.release(mark)
+
+// A step of a stop's exit (`stopExit`): `cancel` asks the tasks started
+// since marker value `at` to stop, `join` joins those of marker `at`,
+// `pin` releases the pin at frame word `at` of type `ty`, and `held` the
+// binding in slot `at` of type `ty`.
+struct StopStep:
+  kind: str
+  at: int
+  ty: int
+
+// The steps of a stop's exit here, first to last, as `joinTasks` and
+// `releaseAll` take them, but for the pins first.
+fn stopSteps(l: Lowering) -> List<StopStep>:
+  mut steps: List<StopStep> = []
+  if marker := l.task_scopes.get(0):
+    if l.exports.has("lsc_task_cancel_since"):
+      now steps.push(StopStep(kind: "cancel", at: marker, ty: 0))
+  if l.exports.has("lsc_task_join"):
+    let i = l.task_scopes.length()
+    while i > 0:
+      now i = i.sub(1, saturate)
+      marker = l.task_scopes.get(i) ?: break
+      now steps.push(StopStep(kind: "join", at: marker, ty: 0))
+  if not frees(l): return steps
+  let p = l.pins.length()
+  while p > 0:
+    now p = p.sub(1, saturate)
+    pin = l.pins.get(p) ?: break
+    now steps.push(StopStep(kind: "pin", at: pin.at, ty: pin.ty))
+  let h = l.held.length()
+  while h > 0:
+    now h = h.sub(1, saturate)
+    held = l.held.get(h) ?: break
+    now steps.push(StopStep(kind: "held", at: held.slot, ty: held.ty))
+  steps
+
+// The code of `step`.
+fn stopStep(mut l: Lowering, facts: TypeFacts, step: StopStep):
+  mark = l.values
+  if step.kind == "cancel":
+    since = l.exports.get("lsc_task_cancel_since") ?: return
+    done = now l.value()
+    now l.add(codegen.Call(dst: done, callee: since, args: [step.at]))
+  elif step.kind == "join":
+    join = l.exports.get("lsc_task_join") ?: return
+    done = now l.value()
+    now l.add(codegen.Call(dst: done, callee: join, args: [step.at]))
+  elif step.kind == "pin":
+    releasePin(mut l, facts, Pin(at: step.at, ty: step.ty))
+  else:
+    releaseHeld(mut l, facts, HeldSlot(slot: step.at, ty: step.ty))
+  now l.release(mark)
+
+// The label of the exit step that `key` names, new or not.
+fn stopLabel(mut l: Lowering, key: str) -> int:
+  if label := l.stop_exits.get(key): return label
+  label = now l.fresh()
+  mut exits = l.stop_exits
+  now l.stop_exits = Map<str, int>()
+  now exits[key] = label
+  now l.stop_exits = exits
+  label
+
+// Places exit step `label`, which later checks jump to.
+fn placeStop(mut l: Lowering, label: int):
+  now l.add(codegen.Place(label: label))
+  mut placed = l.stop_placed
+  now l.stop_placed = Map<int, bool>()
+  now placed[label] = true
+  now l.stop_placed = placed
+
+// The start of a function's walk: whether it checks for a stop
+// (`unwinds`), with no exit yet to share.
+fn startUnwinding(mut l: Lowering, unwind: bool):
+  now l.unwind = unwind and unwinds(l)
+  now l.stop_exits = Map<str, int>()
+  now l.stop_placed = Map<int, bool>()
+
+// A task's run function, before it runs the call: a task asked to stop
+// before it ran never runs, and ends with no result, as one that stopped
+// at a wait does (`lsc.task_unwinding` marks it so). Its packet keeps its
+// operands, which its drop releases (`stop_before_run`).
+fn stopBeforeRun(mut l: Lowering):
+  if not l.unwind: return
+  unwinding = l.exports.get("lsc.task_unwinding") ?: return
+  mark = l.values
+  stopping = now l.value()
+  now l.add(codegen.Call(dst: stopping, callee: unwinding, args: []))
+  run = now l.fresh()
+  now l.add(codegen.Branch(cond: stopping, label: run, when: false))
+  now l.add(codegen.Return(value: lit(0)))
+  now l.add(codegen.Place(label: run))
+  now l.release(mark)
+
+// A failure's exit, `!` or a failed `task f(x)!`: the tasks of each
+// `tasks.all:` block it leaves are asked to stop before the exit's
+// join waits for them (an unhandled failure stops the others); those
+// of a `tasks.settle:` block run to their end. A run of
+// `tasks.all:` blocks to the innermost is one
+// `lsc_task_cancel_since`; one with a `tasks.settle:` block inside
+// it stops at that block's marker
+// (`lsc_task_cancel_between`).
+fn stopFailedGroups(mut l: Lowering):
+  stopFailedGroupsFrom(mut l, 0)
+
+// `stopFailedGroups` for the task blocks from `depth` on: those a block
+// call's region opened, as its `!` leaves only them (lower_regions.lsc).
+fn stopFailedGroupsFrom(mut l: Lowering, depth: int):
+  since = l.exports.get("lsc_task_cancel_since") ?: return
+  between = l.exports.get("lsc_task_cancel_between") ?: return
+  mark = l.values
+  count = l.task_scopes.length()
+  let i = depth
+  while i < count:
+    first = l.task_scopes.get(i) ?: break
+    if not l.stopping.contains(first):
+      now i = i.add(1, saturate)
+      continue
+    let last = i
+    while last.add(1, saturate) < count:
+      next = l.task_scopes.get(last.add(1, saturate)) ?: break
+      if not l.stopping.contains(next): break
+      now last = last.add(1, saturate)
+    done = now l.value()
+    if until := l.task_scopes.get(last.add(1, saturate)):
+      now l.add(codegen.Call(dst: done, callee: between, args: [first, until]))
+    else:
+      now l.add(codegen.Call(dst: done, callee: since, args: [first]))
+    now l.release(mark)
+    now i = last.add(1, saturate)
+
+// Whether the innermost open task block is a `tasks.all:` block, whose
+// grouped waits stop their other elements once a `!` element fails.
+fn inStoppingGroup(l: Lowering) -> bool:
+  marker = l.task_scopes.get(l.task_scopes.length().sub(1, saturate)) ?: return false
+  l.stopping.contains(marker)
+
+// The `task f(x)!` statements of a task block's `body`, in source order:
+// those of a nested task block are its own, and
+// a closure's cannot bubble. The checker takes
+// a `task` of a `!` only as such a statement.
+fn bubbleSites(l: Lowering, body: int) -> List<int>:
+  mut out: List<int> = []
+  node = l.nodes.get(body) ?: return out
+  if node.kind == "tasks" or node.kind == "closure": return out
+  if node.kind == "task" and taskBubble(l, body) >= 0:
+    now out.push(body)
+    return out
+  for kid in node.kids:
+    for site in bubbleSites(l, kid):
+      now out.push(site)
+  out
+
+// The `!` node of `task f(x)!`, task node `id`, under its capabilities
+// or `now`, or -1 for another task.
+fn taskBubble(l: Lowering, id: int) -> int:
+  let at = (l.nodes.get(id) ?: noNode()).kids.get(0) ?: -1
+  while true:
+    node = l.nodes.get(at) ?: return -1
+    if node.kind == "bubble": return at
+    if node.kind != "capabilities" and node.kind != "now": return -1
+    now at = node.kids.get(0) ?: -1
+  -1
+
+// The call under task node `id`'s `!`, under its capabilities or `now`.
+fn bubbledCall(l: Lowering, id: int) -> int:
+  let call = (l.nodes.get(taskBubble(l, id)) ?: noNode()).kids.get(0) ?: -1
+  while true:
+    node = l.nodes.get(call) ?: break
+    if node.kind != "capabilities" and node.kind != "now": break
+    now call = node.kids.get(0) ?: -1
+  call
+
+// `task f(x)!`, site `site` of its block: the task of `f(x)`, marked with
+// its site, so that the block's end finds it once it failed
+// (`lsc_task_bubbles`).
+fn spawnBubbling(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  site: int
+) -> codegen.Operand | codegen.CodegenError:
+  bubbles = taskExport(l, "lsc_task_bubbles")!
+  handle = spawnCall(mut l, f, facts, bubbledCall(l, id), stackOf(l, id))!
+  mark = l.values
+  done = now l.value()
+  now l.add(codegen.Call(dst: done, callee: bubbles, args: [handle, lit(site)]))
+  now l.release(mark)
+  handle
+
+// After a task block's end: when `failed`, the handle that
+// `lsc_task_join_bubbling` gave, is a task's, its result is an error,
+// which returns as `!` returns one;
+// the handle is released either way.
+fn bubbleExit(
+  mut l: Lowering
+  facts: TypeFacts
+  failed: codegen.Operand
+  sites: List<int>
+) -> null | codegen.CodegenError:
+  site_of = taskExport(l, "lsc_task_bubble_site")!
+  packet_of = taskExport(l, "lsc_task_packet")!
+  mark = l.values
+  end = now l.fresh()
+  now l.add(codegen.Branch(cond: compared(mut l, "==", failed, lit(0)), label: end, when: true))
+  now l.release(mark)
+  site = now l.value()
+  now l.add(codegen.Call(dst: site, callee: site_of, args: [failed]))
+  packet = now l.value()
+  now l.add(codegen.Call(dst: packet, callee: packet_of, args: [failed]))
+  inner = l.values
+  let k = 1
+  for bubbling in sites:
+    next = now l.fresh()
+    now l.add(codegen.Branch(cond: compared(mut l, "==", site, lit(k)), label: next, when: false))
+    now l.release(inner)
+    call = bubbledCall(l, bubbling)
+    result = typeOfNode(facts, l.nodes, call) ?: return codegen.missing("a bubbling task's result")
+    value = packetResult(mut l, facts, packet, result)
+    countHandle(mut l, failed, -1)
+    failureReturn(mut l, facts, value, result, bubbling)!
+    // A failed task's result is an error, so its `!` returned it.
+    releaseIfFresh(mut l, facts, Releasing(value: value, ty: result, fresh: true))
+    now l.add(codegen.Jump(label: end))
+    now l.release(inner)
+    now l.add(codegen.Place(label: next))
+    now k = k.add(1, saturate)
+  countHandle(mut l, failed, -1)
+  now l.add(codegen.Place(label: end))
+  now l.release(mark)
+  null
+
+// The return of `value`, of type `from`, which holds an error, as `!`
+// returns it (`lowerBubble`): each error member of a union, or the lone
+// error, as the function's result. `value_id` is a node that is new to
+// `isFresh`, so the result takes the value's references. L3.3: the error
+// keeps its trace, but this return adds
+// no place for the `!` (a follow-up).
+fn failureReturn(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  from: int
+  value_id: int
+) -> null | codegen.CodegenError:
+  ret = l.result
+  if kindOf(facts, from) != "union":
+    if facts.env.isError(from): returnValueOf(mut l, facts, value, from, ret, value_id, -1)!
+    return null
+  mark = l.values
+  let i = 0
+  for part in facts.env.parts(from):
+    if facts.env.isError(part.ty):
+      next = now l.fresh()
+      tag = tagOf(mut l, value)
+      now l.add(codegen.Compare(dst: tag, op: "==", a: tag, b: codegen.Lit(value: i)))
+      now l.add(codegen.Branch(cond: tag, label: next, when: false))
+      now l.release(mark)
+      failure = loadFrom(mut l, facts, value, 8, part.ty)
+      returnValueOf(mut l, facts, failure, part.ty, ret, value_id, -1)!
+      now l.release(mark)
+      now l.add(codegen.Place(label: next))
+    now i = i.add(1, saturate)
+  null
+
+// The result of type `result` in the result packet at `packet`, with
+// references of its own, as a wait's (`waitedResult`): the packet keeps
+// its own until its drop.
+fn packetResult(
+  mut l: Lowering
+  facts: TypeFacts
+  packet: codegen.Operand
+  result: int
+) -> codegen.Operand:
+  got = loadFrom(mut l, facts, packet, headerBytes(), result)
+  if not isAggregate(facts, result):
+    if holdsBuffer(facts, result): countSelf(mut l, facts, got, result, 1)
+    return got
+  copy = areaFor(mut l, facts, result)
+  now l.add(codegen.CopyBytes(to: copy, from: got, bytes: lit(sizeOf(facts, result))))
+  countRefs(mut l, facts, copy, result, 1)
+  copy
+
+// Whether `value`, of type `ty`, is an error: a lone error type, or a
+// union's error member. A new temporary, 1 or 0.
+fn failedValue(mut l: Lowering, facts: TypeFacts, value: codegen.Operand, ty: int) -> int:
+  out = now l.value()
+  if kindOf(facts, ty) != "union":
+    now l.add(codegen.Copy(dst: out, src: lit(if facts.env.isError(ty): 1 else: 0)))
+    return out
+  now l.add(codegen.Copy(dst: out, src: lit(0)))
+  mark = l.values
+  let i = 0
+  for part in facts.env.parts(ty):
+    if facts.env.isError(part.ty):
+      skip = now l.fresh()
+      tag = tagOf(mut l, value)
+      now l.add(codegen.Compare(dst: tag, op: "==", a: tag, b: codegen.Lit(value: i)))
+      now l.add(codegen.Branch(cond: tag, label: skip, when: false))
+      now l.add(codegen.Copy(dst: out, src: lit(1)))
+      now l.add(codegen.Place(label: skip))
+      now l.release(mark)
+    now i = i.add(1, saturate)
+  out
+
+// Whether type `ty` has an error member, or is an error.
+fn holdsError(facts: TypeFacts, ty: int) -> bool:
+  if kindOf(facts, ty) != "union": return facts.env.isError(ty)
+  for part in facts.env.parts(ty):
+    if facts.env.isError(part.ty): return true
+  false
+
+// `r <= h.cancel()`, method node `id`: `T | Cancelled`, the task's
+// result when it ended before its next wait (`lsc_task_stop`).
+fn lowerTaskCancel(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  stop = taskExport(l, "lsc_task_stop")!
+  receiver_id = node.kids.get(0) ?: -1
+  task_ty = facts.types.get(receiver_id) ?: return codegen.missing("a cancelled task's type")
+  mark = l.values
+  handle = lowerNode(mut l, f, receiver_id)!
+  packet = now l.value()
+  now l.add(codegen.Call(dst: packet, callee: stop, args: [handle]))
+  out = packetOr(mut l, facts, id, packet, resultOf(facts, task_ty), "CancelledError")!
+  if isFresh(l, receiver_id): countHandle(mut l, handle, -1)
+  settle(mut l, mark, out)
+
+// `r <= within(ms: n, f(x))`, call node `id`: `f(x)` runs as a task; past
+// `n` milliseconds it is asked to stop, and the result is `TimedOutError`
+// (`lsc_task_within`). With `n` 0 or less the call's task starts
+// stopping, so it never runs (`lsc_task_spawn_within`). In the run
+// function of `task within(...)`, the call's task started in the parent,
+// and the packet gives its handle, which the packet's drop releases. A
+// call with a capability list, `within(ms: n, f[net.only(h, p)](x))`,
+// starts its task as `task f[...](x)` does: the packet carries the list's
+// operands, and the run narrows with them (lower_tasks.lsc).
+fn lowerWithin(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  bounded = taskExport(l, "lsc_task_within")!
+  mark = l.values
+  bound = node.kids.get(1) ?: -1
+  result = typeOfNode(facts, l.nodes, bound) ?: return codegen.missing("a bounded call's result")
+  ms = now l.value()
+  now l.add(codegen.Copy(dst: ms, src: lowerNode(mut l, f, node.kids.get(0) ?: -1)!))
+  let handle: codegen.Operand = lit(0)
+  given = l.given.get(bound)
+  if started := given:
+    now handle = started
+  else:
+    call = underCapabilities(l, bound)
+    now handle = spawnCallWithin(mut l, f, facts, call, [], true, ms)!
+  packet = now l.value()
+  now l.add(codegen.Call(dst: packet, callee: bounded, args: [handle, ms]))
+  out = packetOr(mut l, facts, id, packet, result, "TimedOutError")!
+  if given is null: countHandle(mut l, handle, -1)
+  settle(mut l, mark, out)
+
+// The type of built-in error `name` in `union`, the type of a wait that
+// gives it: the union's member of that name, or else the error's own type,
+// where the union holds its family instead: `within(ms: n, f())` of an
+// `f` that returns `int | IoError` gives `int | IoError`, and `storeInto`
+// boxes its
+// `TimedOutError`.
+fn waitErrorType(facts: TypeFacts, union: int, name: str) -> int | null:
+  memberTypeNamed(facts, union, name) ?: facts.env.interned.get(typeKey("adt", name, -1, []))
+
+// The result of node `id`, of type `T | E` for built-in error `name`, from
+// a task's result `packet`: the result, of type `result`, with references
+// of its own, or `E()`
+// when the packet is null.
+fn packetOr(
+  mut l: Lowering
+  facts: TypeFacts
+  id: int
+  packet: codegen.Operand
+  result: int
+  name: str
+) -> codegen.Operand | codegen.CodegenError:
+  ty = facts.types.get(id) ?: return codegen.missing(f'the type of a wait that gives `${name}`')
+  failure = waitErrorType(facts, ty, name) ?: return codegen.missing(f'the `${name}` of a wait')
+  out = areaFor(mut l, facts, ty)
+  mark = l.values
+  none = now l.fresh()
+  end = now l.fresh()
+  now l.add(codegen.Branch(cond: compared(mut l, "==", packet, lit(0)), label: none, when: true))
+  now l.release(mark)
+  k = kindOf(facts, result)
+  if k == "unit" or k == "never" or k == "null":
+    storeInto(mut l, facts, out, 0, ty, nothing(), tyNull())!
+  else:
+    storeInto(mut l, facts, out, 0, ty, packetResult(mut l, facts, packet, result), result)!
+  now l.release(mark)
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: none))
+  e = areaFor(mut l, facts, failure)
+  builtinDefaults(mut l, facts, e, failure, [])!
+  storeInto(mut l, facts, out, 0, ty, e, failure)!
+  now l.release(mark)
+  now l.add(codegen.Place(label: end))
+  out
+
+// The tasks unit's exports that S1-13's code calls, for `taskSymbols`:
+// the check after a wait and the stop of a function's tasks wherever a
+// program starts a task, and those of each form it uses.
+fn cancelSymbols(program: Program) -> List<str>:
+  mut out: List<str> = [
+    "lsc.task_unwinding"
+    "lsc.task_failed"
+    "lsc_task_cancel_since"
+    "lsc_task_cancel_between"
+    "lsc.task_wait_group"
+    "lsc_task_stop"
+  ]
+  // A task block's end may return a `task f(x)!`'s error.
+  let bounds = false
+  let bubbles = false
+  let sized = false
+  let id = 0
+  for node in program.nodes:
+    if node.kind == "call" and node.text == "$within": now bounds = true
+    if node.kind == "tasks": now bubbles = true
+    // `task(stack: n) within(...)` sizes the call's own task.
+    if node.kind == "task" and node.kids.length() > 1:
+      now sized = true
+    now id = id.add(1, saturate)
+  if bounds:
+    now out.push("lsc_task_within")
+    now out.push("lsc_task_spawn_within")
+  if bounds and sized: now out.push("lsc_task_spawn_within_sized")
+  if bubbles:
+    for symbol in [
+      "lsc_task_bubbles"
+      "lsc_task_bubble_site"
+      "lsc_task_packet"
+      "lsc_task_join_bubbling"
+    ]:
+      now out.push(symbol)
+  out
+
+// After a `break` or a `continue` joined the task blocks it leaves, from
+// `depth` on: the check,
+// since a join waits.
+fn stopAfterJoins(mut l: Lowering, depth: int):
+  if l.task_scopes.length() <= depth: return
+  facts = l.facts
+  if facts is TypeFacts: stopCheck(mut l, facts, [])
+
+// Whether call `call` of a task is a wait of its own, which no `<=`
+// holds in the task's run: `within(...)`, or a built-in method's, as
+// `ch.receive()` or `h.cancel()`, not
+// a function's or an interface's.
+fn ownWait(l: Lowering, facts: TypeFacts, call: int) -> bool:
+  node = l.nodes.get(call) ?: return false
+  if node.kind == "call": return node.text == "$within"
+  if node.kind != "method" and node.kind != "optional-method-call": return false
+  if l.checked.callees.has(call): return false
+  kindOf(facts, facts.types.get(node.kids.get(0) ?: -1) ?: tyNever()) != "interface"
+
+// As a task's run ends with `value`, its result of type `ty`: whether the
+// result is an error, for a grouped wait with `!` and a task block's
+// `task f(x)!` (`lsc.task_failed`).
+fn reportFailure(mut l: Lowering, facts: TypeFacts, value: codegen.Operand, ty: int):
+  failed = l.exports.get("lsc.task_failed") ?: return
+  if not holdsError(facts, ty): return
+  mark = l.values
+  flag = failedValue(mut l, facts, value, ty)
+  done = now l.value()
+  now l.add(codegen.Call(dst: done, callee: failed, args: [flag]))
+  now l.release(mark)
+
+// The operands of `task within(ms: n, f(x))`'s packet: `n`, then the
+// handle of `f(x)`'s task, which starts here, in the parent, with `n` as
+// its deadline (`lsc_task_spawn_within`). `sized` is `task(stack: s)`'s
+// `s`, read already, which sizes `f(x)`'s task, the one that runs the
+// work (`lsc_task_spawn_within_sized`).
+fn withinOperands(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  packet: TaskPacket
+  sized: List<codegen.Operand>
+) -> List<codegen.Operand> | codegen.CodegenError:
+  ms = now l.value()
+  now l.add(codegen.Copy(dst: ms, src: lowerNode(mut l, f, packet.kids.get(0) ?: -1)!))
+  call = underCapabilities(l, packet.kids.get(1) ?: -1)
+  handle = spawnCallWithin(mut l, f, facts, call, sized, true, ms)!
+  [ms, handle]
+
+// A value that only a wait holds: a call's task handle, `ty` -1, or a
+// new task or list of tasks of type `ty`, in a frame word that a stop's
+// exit, or a return, releases while a later operand runs, since that
+// operand can be asked to stop. The frame
+// word, or -1 for no pin; the caller drops
+// the pin, without its release, once its
+// waits take over the values (`unpinWaited`).
+fn pinWaited(mut l: Lowering, facts: TypeFacts, value: codegen.Operand, ty: int) -> int:
+  if not l.unwind or not frees(l): return -1
+  mark = l.values
+  at = l.area
+  if ty >= 0 and isAggregate(facts, ty):
+    // A list, whose value is the address of its bytes: a copy of them,
+    // which the pin's release reads as `pinned`'s copies are read. The
+    // copy takes no reference of its own: the pin holds the value's until
+    // the waits take it over.
+    copy = areaFor(mut l, facts, ty)
+    now l.add(codegen.CopyBytes(to: copy, from: value, bytes: lit(sizeOf(facts, ty))))
+  else:
+    word = now l.value()
+    area(mut l, word, 8)
+    now l.add(codegen.Store(addr: word, offset: 0, value: value, width: 8))
+  now l.release(mark)
+  mut pins = l.pins
+  now l.pins = []
+  now pins.push(Pin(at: at, ty: ty))
+  now l.pins = pins
+  at
+
+// The pins at frame words `ats`, made by `pinWaited` or `pin`, dropped
+// without their release: their owner now holds what they held, as a
+// struct or tuple literal's area does once it is whole
+// (lower_typed.lsc). Every other pin stays, for the node that made it to
+// release.
+fn unpinWaited(mut l: Lowering, ats: List<int>):
+  if ats.length() == 0: return
+  mut kept: List<Pin> = []
+  for p in l.pins:
+    if ats.contains(p.at): continue
+    now kept.push(p)
+  now l.pins = kept
+
+// In a loop that calls a closure that can wait, after the call: once the
+// task must stop, the loop ends at `out` with what it made so far, and the
+// check after the loop's
+// node stops the task.
+fn stopTo(mut l: Lowering, out: int):
+  unwinding = l.exports.get("lsc.task_unwinding") ?: return
+  mark = l.values
+  stopping = now l.value()
+  now l.add(codegen.Call(dst: stopping, callee: unwinding, args: []))
+  now l.add(codegen.Branch(cond: stopping, label: out, when: true))
+  now l.release(mark)
+
+// After a resume of a sequence's reading whose code can wait
+// (`mayUnwindResume`), which gave `more`: once the task must stop, the
+// item at `out`, of type `item`, which it gave when `more` is 1, is
+// released, and the task stops.
+fn resumeCheck(
+  mut l: Lowering
+  facts: TypeFacts
+  more: codegen.Operand
+  out: codegen.Operand
+  item: int
+):
+  unwinding = l.exports.get("lsc.task_unwinding") ?: return
+  mark = l.values
+  stopping = now l.value()
+  now l.add(codegen.Call(dst: stopping, callee: unwinding, args: []))
+  go = now l.fresh()
+  now l.add(codegen.Branch(cond: stopping, label: go, when: false))
+  now l.release(mark)
+  if holdsBuffer(facts, item):
+    ended = now l.fresh()
+    now l.add(codegen.Branch(cond: more, label: ended, when: false))
+    releaseRefs(mut l, facts, out, item)
+    now l.release(mark)
+    now l.add(codegen.Place(label: ended))
+  stopExit(mut l, facts)
+  now l.add(codegen.Place(label: go))
+  now l.release(mark)

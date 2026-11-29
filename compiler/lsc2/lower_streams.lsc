@@ -1,0 +1,316 @@
+// S2-06: the hidden `stream` module's code of its own on the native
+// target (carried/stream_reader.lsc and carried/stream_writer.lsc), as the Rust
+// lsc made it. The
+// module's other
+// functions are its
+// own text.
+//
+// 1. `registry()` gives the program's one registry of Writers, which the
+//    data item `lsc.stream.writers` holds, as lsc's global of that name
+//    does: the first call makes it with `newRegistry`, and two tasks that
+//    make one at once keep the first, by a compare and swap; the other
+//    drops its own.
+// 2. `standardStream(s)` is whether the Stream's descriptor, at the start
+//    of its handle's payload, is 1 or 2.
+// 3. After `main` returns, before its error is written, the exit flush
+//    writes the bytes each listed Writer holds (`flushAtExit`), where the
+//    program made the registry, then drops the registry. The exit status
+//    is `main`'s, or, where that is 0, the flush's (heap.lsc,
+//    `mainResultOps`, and `streamMainOps` below).
+// 4. S1-13: a call of the module is never stopped part way. Its functions
+//    make no stop check of their own (`runsToItsEnd`), so a task asked to
+//    stop runs on to the call's end and stops at its caller's check after
+//    the call; their waits give up at the stop, as every wait does. In a
+//    program that starts a task, `stopping()` reads the task's stop
+//    request (the tasks unit's `lsc.task_stopping`), which tells a stop
+//    from a failure; in any other no task is asked to stop, and it keeps
+//    its body, `false`.
+// 5. There too, `writeSome(s, data)` is the core unit's write of the
+//    Stream, which gives the number of bytes it wrote, all of them or
+//    those before a stop ended it, so that a Writer keeps the rest
+//   (`writeSomeBody`). In any other program it keeps its body, which
+//    writes them all or fails.
+// 6. A `main` that stopped at a wait fails as `CancelledError`, after the
+//    exit flush writes what its Writers hold: the stop request is cleared
+//    first (the tasks unit's `lsc.task_resume`), so that the flush's waits
+//    run (`flushAfterStop`).
+
+import codegen
+
+// The data item that holds the registry's handle, or 0 before the first
+// `registry()` and after the exit flush.
+fn streamWritersSymbol() -> str:
+  "lsc.stream.writers"
+
+// The address of the registry's word, a zeroed data item of its own, made
+// on first use (lower_io.lsc, `namedData`).
+fn streamWriters(mut l: Lowering) -> codegen.Operand:
+  symbol = streamWritersSymbol()
+  let index = l.named.get(symbol) ?: -1
+  if index < 0:
+    mut zeros = Bytes.withCapacity(8)
+    let i = 0
+    while i < 8:
+      now zeros.push(0.to(uint8, wrap))
+      now i = i.add(1, saturate)
+    now index = dataIndex(l)
+    mut data = l.data
+    now l.data = []
+    now data.push(zeros)
+    now l.data = data
+    mut named = l.named
+    now l.named = Map<str, int>()
+    now named[symbol] = index
+    now l.named = named
+  v = now l.value()
+  now l.add(codegen.DataAddr(dst: v, index: index))
+  v
+
+// Whether lsc2 gave function `name` a body of its own (1, 2, 4 and 5 above),
+// whose text stands for what each backend makes; where so, its code is
+// in `l`.
+fn lowerStreamBody(mut l: Lowering, facts: TypeFacts, name: str) -> bool | codegen.CodegenError:
+  if name == streamPrefix() + "registry":
+    streamRegistryBody(mut l)!
+    return true
+  if name == streamPrefix() + "standardStream":
+    standardStreamBody(mut l, facts)
+    return true
+  // S1-13 (4 above): where a task can be asked to stop, `stopping()` reads
+  // the request, as lsc's `STREAM_STOPPING` does. The
+  // tasks unit's `lsc.task_stopping` is linked only for
+  // a program that starts a task (`streamStopSymbols`).
+  if name == streamPrefix() + "stopping":
+    asked = l.exports.get("lsc.task_stopping") ?: return false
+    stoppingBody(mut l, facts, asked)
+    return true
+  // S1-13 (5 above): there too, `writeSome` is the write of the Stream
+  // that a stop ends part way, as lsc's `STREAM_WRITE_SOME` is.
+  if name == streamPrefix() + "writeSome" and l.exports.has("lsc_task_spawn"):
+    writeSomeBody(mut l, facts)!
+    return true
+  false
+
+// Whether function `name` runs to its end in a task asked to stop: each
+// of the hidden `stream` module's, a Reader's, a Writer's and
+// `stdio.prompt`'s (4 above).
+fn runsToItsEnd(name: str) -> bool:
+  name.startsWith(streamPrefix())
+
+// The tasks unit's exports that the module's own code calls in a program
+// the scheduler runs (`taskSymbolsOf`'s `scheduled`, where
+// `lsc.task_unwinding` is linked too), where `program` links the module:
+// where it starts a task (`starts`), `stopping()`'s read of the stop
+// request (4 above), and, with the module's second half, the clear of
+// `main`'s stop before the exit flush (6 above), which a scheduled
+// program needs wherever `main` can stop.
+fn streamStopSymbols(program: Program, starts: bool) -> List<str>:
+  mut out: List<str> = []
+  for func in program.funcs:
+    if starts and func.name == streamPrefix() + "stopping": now out.push("lsc.task_stopping")
+    if func.name == streamPrefix() + "flushAtExit": now out.push("lsc.task_resume")
+  out
+
+// `stopping()`'s body where a task can be asked to stop: the tasks unit's
+// answer, `asked`, for the task that runs it.
+fn stoppingBody(mut l: Lowering, facts: TypeFacts, asked: int):
+  holdOwned(mut l)
+  v = now l.value()
+  now l.add(codegen.Call(dst: v, callee: asked, args: []))
+  releaseAll(mut l, facts, -1)
+  now l.add(codegen.Return(value: v))
+
+// `writeSome(s, data)`'s body where a task can be asked to stop (5
+// above): the core unit's write of the Stream, the first parameter,
+// of the Bytes, the second, whose failure of standard output or
+// error is recorded for the exit status (lower_io.lsc's
+// `lowerHandleMethod`). Its result is the number of bytes written,
+// which a stopped write gives too (runtime/streams.lsc,
+// `stopRequest`), or the `IoError`, through the result's address.
+fn writeSomeBody(mut l: Lowering, facts: TypeFacts) -> null | codegen.CodegenError:
+  write = (
+    l.exports.get("lsc_stream_write")
+    ?: return codegen.missing("the export `lsc_stream_write`")
+  )
+  recorder = (
+    l.exports.get("lsc.stdio_write_result")
+    ?: return codegen.missing("the export `lsc.stdio_write_result`")
+  )
+  if l.sret < 0: return codegen.missing("the result address of `writeSome`")
+  holdOwned(mut l)
+  stream = 0
+  bytes = 1
+  out = now l.value()
+  area(mut l, out, 40)
+  scratch = now l.value()
+  now l.add(codegen.Call(dst: scratch, callee: write, args: [out, stream, bytes]))
+  now l.add(codegen.Call(dst: scratch, callee: recorder, args: [stream, out]))
+  v = ioResult(mut l, facts, out, l.result, -1, -1, ioResultLayout(16, false))!
+  storeInto(mut l, facts, l.sret, 0, l.result, v, l.result)!
+  releaseAll(mut l, facts, -1)
+  now l.add(codegen.Return(value: l.sret))
+  null
+
+// S1-13 (6 above): the code right after `main`'s call, in a function that
+// calls the exit flush, `flush`, after it: where `main` stopped at a wait
+// (`stopped`), the stop request is cleared (the tasks unit's
+// `lsc.task_resume`), so that the flush's waits run rather than give up
+// at once, the flush writes what the Writers hold, and the function
+// reports `CancelledError` as the root does (heap.lsc, `rootOps`) and
+// returns its status, 1. The root's own check then finds no stop. Value
+// `scratch` and `message`, and the frame's two words from `at`, are free
+// there. None where `main` cannot stop, or where the scheduler does not
+// run the program (no `lsc.task_resume`, `streamStopSymbols`).
+fn flushAfterStop(
+  mut l: Lowering
+  stopped: MainStop | null
+  flush: int
+  scratch: int
+  message: int
+  at: int
+) -> List<codegen.Op>:
+  stop = stopped ?: return []
+  if flush < 0: return []
+  resume = l.exports.get("lsc.task_resume") ?: return []
+  go = now l.fresh()
+  ops: List<codegen.Op> = [
+    codegen.Call(dst: scratch, callee: stop.unwinding, args: [])
+    codegen.Branch(cond: scratch, label: go, when: false)
+    codegen.Call(dst: scratch, callee: resume, args: [])
+    codegen.Call(dst: scratch, callee: flush, args: [])
+    // The message, a String, in the 2-word area at value `message`.
+    codegen.FrameAddr(dst: message, at: at, words: 2)
+    codegen.DataAddr(dst: scratch, index: stop.message)
+    codegen.Store(addr: message, offset: 0, value: scratch, width: 8)
+    codegen.Store(addr: message, offset: 8, value: word(stop.length), width: 8)
+    codegen.DataAddr(dst: scratch, index: stop.name)
+    codegen.Call(dst: scratch, callee: stop.report, args: [scratch, word(14), message])
+    codegen.Return(value: word(1))
+    codegen.Place(label: go)
+  ]
+  ops
+
+// `registry()`'s body (1 above). The global keeps its own reference, and
+// the caller gets one more.
+fn streamRegistryBody(mut l: Lowering) -> null | codegen.CodegenError:
+  make = (
+    l.functions.get(streamPrefix() + "newRegistry")
+    ?: return codegen.CodegenError(
+      message: "lsc2 found no `newRegistry` in the hidden `stream` module"
+    )
+  )
+  global = streamWriters(mut l)
+  v = now l.value()
+  done = now l.fresh()
+  now l.add(codegen.LoadAcquire(dst: v, addr: global, width: 8))
+  now l.add(codegen.Branch(cond: v, label: done, when: true))
+  made = now l.value()
+  won = now l.value()
+  now l.add(codegen.Call(dst: made, callee: make, args: []))
+  now l.add(codegen.CompareSwap(dst: won, addr: global, expected: lit(0), new: made, width: 8))
+  now l.add(codegen.Copy(dst: v, src: made))
+  now l.add(codegen.Branch(cond: won, label: done, when: true))
+  // Another task's registry is the global's: this one goes.
+  countHandle(mut l, made, -1)
+  now l.add(codegen.LoadAcquire(dst: v, addr: global, width: 8))
+  now l.add(codegen.Place(label: done))
+  countHandle(mut l, v, 1)
+  now l.add(codegen.Return(value: v))
+  null
+
+// `standardStream(s)`'s body (2 above), where `s` is the first parameter:
+// standard output's and standard error's are the only handles with those
+// numbers, as every other descriptor is above 2 and a closed Stream's is
+// -1, whose 32 bits read as no number from 1 to 2.
+fn standardStreamBody(mut l: Lowering, facts: TypeFacts):
+  holdOwned(mut l)
+  handle = 0
+  v = now l.value()
+  done = now l.fresh()
+  now l.add(codegen.Copy(dst: v, src: lit(0)))
+  now l.add(codegen.Branch(cond: handle, label: done, when: false))
+  data = now l.value()
+  fd = now l.value()
+  above = now l.value()
+  now l.add(codegen.Arith(dst: data, op: "+", a: handle, b: lit(headerBytes())))
+  now l.add(codegen.LoadAcquire(dst: fd, addr: data, width: 4))
+  now l.add(codegen.Compare(dst: above, op: ">=", a: fd, b: lit(1)))
+  now l.add(codegen.Compare(dst: v, op: "<=", a: fd, b: lit(2)))
+  now l.add(codegen.Arith(dst: v, op: "&", a: v, b: above))
+  now l.add(codegen.Place(label: done))
+  releaseAll(mut l, facts, -1)
+  now l.add(codegen.Return(value: v))
+
+// The made function of the exit flush (3 above): the status `flushAtExit`
+// gives, or 0 where the program made no registry.
+fn lowerStreamExit(mut l: Lowering, index: int) -> null | codegen.CodegenError:
+  flush = (
+    l.functions.get(streamPrefix() + "flushAtExit")
+    ?: return codegen.CodegenError(
+      message: "lsc2 found no `flushAtExit` in the hidden `stream` module"
+    )
+  )
+  // The flush is the root's own and runs after `main`: it holds `log`
+  // whole whatever `main` was granted, as it did before `log` was a value
+  // (no grant narrows `log`), so each value it takes is the whole one:
+  // null, or -1 for a mask of optional capabilities, as `heldCapabilities`
+  // gives `main` without grants (lower_io.lsc). A
+  // program that makes a `log.into` passes `log` as a value, and the
+  // hidden `flushAtExit` holds `log`.
+  mut whole: List<codegen.Operand> = []
+  for name in l.carries.get(flush) ?: []:
+    now whole.push(if name == maskName(): lit(-1) else: lit(0))
+  // Every piece of the lowering state a made function starts from, so
+  // nothing the previous made function left is read here.
+  startMade(mut l, index, 0)
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: 0, values: 0, kept: 0, noinline: false))
+  global = streamWriters(mut l)
+  held = now l.value()
+  status = now l.value()
+  none = now l.fresh()
+  now l.add(codegen.LoadAcquire(dst: held, addr: global, width: 8))
+  now l.add(codegen.Branch(cond: held, label: none, when: false))
+  now l.add(codegen.Call(dst: status, callee: flush, args: whole))
+  now l.add(codegen.AtomicUpdate(dst: held, op: "swap", addr: global, value: lit(0), width: 8))
+  countHandle(mut l, held, -1)
+  now l.add(codegen.Return(value: status))
+  now l.add(codegen.Place(label: none))
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, 0, enter)
+
+// The function `index` that stands for a `main` that returns an int or
+// nothing, in a program with the exit flush `flush` (3 above): it calls
+// `main`, then the flush, and gives the exit status, where `status` says
+// `main` gives one. `stopped` is what comes right after `main`'s call
+// where it can stop at a wait (`flushAfterStop`, with value 1 and 2 and
+// the frame's first two words).
+fn streamMainOps(
+  index: int
+  main: int
+  flush: int
+  status: bool
+  stopped: List<codegen.Op>
+) -> List<codegen.Op>:
+  // 0: main's status; 1: the flush's, and scratch for `stopped`; 2: the
+  // area of its report's message.
+  values = if stopped.length() > 0: 3 else: 2
+  mut ops: List<codegen.Op> = [
+    codegen.Enter(index: index, params: 0, values: values, kept: values, noinline: false)
+    codegen.Call(dst: 0, callee: main, args: [])
+  ]
+  for op in stopped:
+    now ops.push(op)
+  now ops.push(codegen.Call(dst: 1, callee: flush, args: []))
+  if not status:
+    now ops.push(codegen.Return(value: 1))
+    return ops
+  now ops.push(exitStatusOp(0, 1))
+  now ops.push(codegen.Return(value: 0))
+  ops
+
+// Value `main`, `main`'s status, an `int in 0..255`, becomes the exit
+// status: itself, or, where it is 0,
+// value `flushed`, the exit flush's.
+fn exitStatusOp(main: int, flushed: int) -> codegen.Op:
+  codegen.Select(dst: main, cond: main, a: main, b: flushed)

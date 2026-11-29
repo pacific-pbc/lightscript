@@ -1,0 +1,907 @@
+// The arm64 encoder's test program. It prints these sections:
+// 1. `== encode`: every instruction form, one line each, `<bytes in
+//    hex>\t<the instruction as LLVM's assembler reads it>`, over every
+//    register, the field's edge values and every condition;
+// 2. `== values`: for each constant `movImm` loads, how many instructions
+//    it took and whether running them gives the constant;
+// 3. `== fixups`: one code buffer with forward and backward branches,
+//    calls and B.cond, ADRP and ADD pairs to data on other pages, and ADR
+//    to code, after `link` at a fixed load address;
+// 4. `== bitmasks`: whether `bitmask` gives every logical immediate its
+//    encoding, and refuses values that are not one;
+// 5. `== errors`: what `place`, `refer` and `link` refuse, the farthest
+//    each branch form reaches, the values no logical immediate holds, and
+//    the operands of the pair forms and the single-register write-back
+//    forms that Arm leaves unpredictable.
+// tests/compiler_arm64.rs compares the bytes with what clang's assembler
+// and ld.lld give for the text (tests/compiler_arm64/*.s and *.hex).
+import arm64
+
+// `code` as hex bytes in memory order, separated by spaces.
+fn spaced(code: Bytes) -> str:
+  hex = code.hex()
+  let out = ""
+  let i = 0
+  while i < code.length():
+    if i > 0: now out = out + " "
+    now out = out + (hex.slice(2 * i, 2 * i + 2) ?: "??")
+    now i = i + 1
+  out
+
+fn line[log](code: Bytes, text: str):
+  _ <= log.out(spaced(code) + "\t" + text)
+
+// `i` modulo `n`, which picks the `i`th item of a list round and round.
+fn cycle(i: int in 0..9223372036854775807, n: int in 0..9223372036854775807) -> int:
+  if n == 0: 0 else: i % n
+
+fn fresh() -> Bytes:
+  Bytes.withCapacity(16)
+
+// A register field's value, 0 to 31. What 31 means depends on the field,
+// so each form takes it through `s` (31 is `sp`) or `z` (31 is `xzr`), and
+// `sp` and `zr` name it as LLVM does for that field.
+struct F:
+  n: int in 0..31
+
+fn field(n: int in 0..31) -> F:
+  F(n: n)
+
+fn s(r: F) -> arm64.RegOrSp:
+  arm64.spReg(r.n)
+
+fn z(r: F) -> arm64.RegOrZr:
+  arm64.zrReg(r.n)
+
+fn sp(r: F) -> str:
+  arm64.spName(s(r))
+
+fn zr(r: F) -> str:
+  arm64.zrName(z(r))
+
+fn wzr(r: F) -> str:
+  arm64.zrWName(z(r))
+
+// The register pairs each two-register form takes: each register with
+// itself, with the next, and with its mirror (31 - n), over 0 to 31.
+fn pairs() -> List<(int in 0..31, int in 0..31)>:
+  mut out: List<(int in 0..31, int in 0..31)> = []
+  let d = 0
+  while d < 32:
+    next = (d + 1) % 32
+    now out.push((d, d))
+    now out.push((d, next))
+    if 31 - d != next: now out.push((d, 31 - d))
+    now d = d + 1
+  out
+
+// `, lsl #n` after a MOVZ, MOVK or MOVN immediate, or nothing for 0.
+fn shifted(hw: int in 0..3) -> str:
+  if hw == 0: "" else: f', lsl #${16 * hw}'
+
+fn halfwordImmediates() -> List<int in 0..65535>:
+  [0, 1, 4660, 32768, 65535]
+
+fn encodeWide(mnemonic: str, rd: F, imm: int in 0..65535, hw: int in 0..3) -> Bytes:
+  mut code = fresh()
+  if mnemonic:
+    | == "movz": arm64.movz(mut code, z(rd), imm, hw)
+    | == "movk": arm64.movk(mut code, z(rd), imm, hw)
+    | else: arm64.movn(mut code, z(rd), imm, hw)
+  code
+
+// MOVZ, MOVK and MOVN into each register, 31 as `xzr`, with each halfword
+// immediate and each shift.
+fn wides[log]():
+  imms = halfwordImmediates()
+  for mnemonic in ["movz", "movk", "movn"]:
+    let d = 0
+    while d < 32:
+      rd = field(d)
+      imm = imms.get(cycle(d, imms.length())) ?: 0
+      hw = d % 4
+      await line(encodeWide(mnemonic, rd, imm, hw), f'${mnemonic} ${zr(rd)}, #${imm}${shifted(hw)}')
+      now d = d + 1
+    hws: List<int in 0..3> = [0, 1, 2, 3]
+    for imm in imms:
+      for hw in hws:
+        await line(
+          encodeWide(mnemonic, field(0), imm, hw)
+          f'${mnemonic} x0, #${imm}${shifted(hw)}'
+        )
+
+fn system[log]():
+  svcs: List<int in 0..65535> = [0, 128, 65535]
+  for imm in svcs:
+    mut code = fresh()
+    arm64.svc(mut code, imm)
+    await line(code, f'svc #${imm}')
+  mut code = fresh()
+  arm64.nop(mut code)
+  await line(code, "nop")
+  udfs: List<int in 0..65535> = [0, 1, 65535]
+  for imm in udfs:
+    mut trap = fresh()
+    arm64.udf(mut trap, imm)
+    await line(trap, f'udf #${imm}')
+  for imm in udfs:
+    mut stop = fresh()
+    arm64.brk(mut stop, imm)
+    await line(stop, f'brk #${imm}')
+  mut barrier = fresh()
+  arm64.isb(mut barrier)
+  await line(barrier, "isb")
+  mut hint = fresh()
+  arm64.spinHint(mut hint)
+  await line(hint, "yield")
+
+// ADRP into each register with an edge page offset, then every offset in
+// x0. ADRP's 31 is `xzr`, which the assembler does not take, so it stops
+// at x30. Then ADR the same way, by bytes: the same edge values, and odd
+// ones, as ADR's offset is any byte.
+fn pageOffsets() -> List<int in -1048576..1048575>:
+  [0, 1, -1, 2, 12345, 1048575, -1048576]
+
+fn pages[log]():
+  offsets = pageOffsets()
+  let d = 0
+  while d < 31:
+    rd = field(d)
+    p = offsets.get(cycle(d, offsets.length())) ?: 0
+    mut code = fresh()
+    arm64.adrp(mut code, z(rd), p)
+    await line(code, f'adrp ${zr(rd)}, #${p * 4096}')
+    now d = d + 1
+  for p in offsets:
+    mut code = fresh()
+    arm64.adrp(mut code, arm64.x0(), p)
+    await line(code, f'adrp x0, #${p * 4096}')
+  let r = 0
+  while r < 31:
+    rd = field(r)
+    b = offsets.get(cycle(r, offsets.length())) ?: 0
+    mut code = fresh()
+    arm64.adr(mut code, z(rd), b)
+    await line(code, f'adr ${zr(rd)}, #${b}')
+    now r = r + 1
+  for b in offsets:
+    mut code = fresh()
+    arm64.adr(mut code, arm64.x0(), b)
+    await line(code, f'adr x0, #${b}')
+
+fn twelveBits() -> List<int in 0..4095>:
+  [0, 1, 16, 4095]
+
+fn encodeImm(mnemonic: str, rd: F, rn: F, imm: int in 0..4095, shift: bool) -> Bytes:
+  mut code = fresh()
+  if mnemonic:
+    | == "add": arm64.addImm(mut code, s(rd), s(rn), imm, shift)
+    | else: arm64.subImm(mut code, s(rd), s(rn), imm, shift)
+  code
+
+// ADD and SUB with an immediate over every pair, 31 as `sp`, then every
+// immediate with and without `lsl #12`; CMP with an immediate likewise.
+fn immediates[log]():
+  imms = twelveBits()
+  for mnemonic in ["add", "sub"]:
+    let i = 0
+    for d, n in pairs():
+      rd = field(d)
+      rn = field(n)
+      imm = imms.get(cycle(i, imms.length())) ?: 0
+      shift = i % 2 == 1
+      suffix = if shift: ", lsl #12" else: ""
+      await line(
+        encodeImm(mnemonic, rd, rn, imm, shift)
+        f'${mnemonic} ${sp(rd)}, ${sp(rn)}, #${imm}${suffix}'
+      )
+      now i = i.add(1, saturate)
+    for imm in imms:
+      await line(
+        encodeImm(mnemonic, field(1), field(2), imm, false)
+        f'${mnemonic} x1, x2, #${imm}'
+      )
+      await line(
+        encodeImm(mnemonic, field(1), field(2), imm, true)
+        f'${mnemonic} x1, x2, #${imm}, lsl #12'
+      )
+  let n = 0
+  while n < 32:
+    rn = field(n)
+    imm = imms.get(cycle(n, imms.length())) ?: 0
+    mut code = fresh()
+    arm64.cmpImm(mut code, s(rn), imm)
+    await line(code, f'cmp ${sp(rn)}, #${imm}')
+    now n = n + 1
+  // MOV to and from `sp`, which is ADD with 0: `mov x29, sp` points the
+  // frame pointer at a new frame.
+  moves: List<(int in 0..31, int in 0..31)> = [(29, 31), (31, 29), (0, 31), (31, 0)]
+  for to, from in moves:
+    mut code = fresh()
+    arm64.movSp(mut code, s(field(to)), s(field(from)))
+    await line(code, f'mov ${sp(field(to))}, ${sp(field(from))}')
+
+fn encodeRegs(mnemonic: str, rd: F, rn: F, rm: F) -> Bytes:
+  mut code = fresh()
+  if mnemonic:
+    | == "add": arm64.addReg(mut code, z(rd), z(rn), z(rm))
+    | == "sub": arm64.subReg(mut code, z(rd), z(rn), z(rm))
+    | == "cmp": arm64.cmpReg(mut code, z(rn), z(rm))
+    | else: arm64.movReg(mut code, z(rd), z(rm))
+  code
+
+// ADD, SUB, CMP and MOV between registers, 31 as `xzr`: each pair as the
+// first two operands with a third register, and as the last two.
+fn registers[log]():
+  for d, n in pairs():
+    rd = field(d)
+    rn = field(n)
+    rm = field((d + 7) % 32)
+    for mnemonic in ["add", "sub"]:
+      await line(encodeRegs(mnemonic, rd, rn, rm), f'${mnemonic} ${zr(rd)}, ${zr(rn)}, ${zr(rm)}')
+      await line(encodeRegs(mnemonic, rm, rd, rn), f'${mnemonic} ${zr(rm)}, ${zr(rd)}, ${zr(rn)}')
+    await line(encodeRegs("cmp", rd, rd, rn), f'cmp ${zr(rd)}, ${zr(rn)}')
+    await line(encodeRegs("mov", rd, rd, rn), f'mov ${zr(rd)}, ${zr(rn)}')
+
+fn offsets() -> List<int in 0..4095>:
+  [0, 1, 2, 4095]
+
+fn memText(rn: F, words: int in 0..4095) -> str:
+  if words == 0: f'[${sp(rn)}]' else: f'[${sp(rn)}, #${words * 8}]'
+
+// LDR and STR of a doubleword over every pair, `rt`'s 31 as `xzr` and
+// `rn`'s as `sp`, then every offset.
+fn memory[log]():
+  offs = offsets()
+  let i = 0
+  for t, n in pairs():
+    rt = field(t)
+    rn = field(n)
+    words = offs.get(cycle(i, offs.length())) ?: 0
+    mut load = fresh()
+    arm64.ldrImm(mut load, z(rt), s(rn), words)
+    await line(load, f'ldr ${zr(rt)}, ${memText(rn, words)}')
+    mut store = fresh()
+    arm64.strImm(mut store, z(rt), s(rn), words)
+    await line(store, f'str ${zr(rt)}, ${memText(rn, words)}')
+    now i = i.add(1, saturate)
+  for words in offs:
+    mut load = fresh()
+    arm64.ldrImm(mut load, arm64.x0(), arm64.sp(), words)
+    await line(load, f'ldr x0, ${memText(field(31), words)}')
+
+fn narrowForms() -> List<str>:
+  ["ldr32", "ldrsw", "str32", "ldrh", "ldrsh", "strh", "ldrb", "ldrsb", "strb"]
+
+fn encodeNarrow(mnemonic: str, rt: F, rn: F, n: int in 0..4095) -> Bytes:
+  mut code = fresh()
+  if mnemonic:
+    | == "ldr32": arm64.ldr32Imm(mut code, z(rt), s(rn), n)
+    | == "ldrsw": arm64.ldrswImm(mut code, z(rt), s(rn), n)
+    | == "str32": arm64.str32Imm(mut code, z(rt), s(rn), n)
+    | == "ldrh": arm64.ldrhImm(mut code, z(rt), s(rn), n)
+    | == "ldrsh": arm64.ldrshImm(mut code, z(rt), s(rn), n)
+    | == "strh": arm64.strhImm(mut code, z(rt), s(rn), n)
+    | == "ldrb": arm64.ldrbImm(mut code, z(rt), s(rn), n)
+    | == "ldrsb": arm64.ldrsbImm(mut code, z(rt), s(rn), n)
+    | else: arm64.strbImm(mut code, z(rt), s(rn), n)
+  code
+
+// A narrow form as LLVM writes it: the sign-extending loads name the `x`
+// register, the rest the `w` one; the offset is in bytes.
+fn narrowText(mnemonic: str, rt: F, rn: F, n: int in 0..4095) -> str:
+  signed = mnemonic == "ldrsw" or mnemonic == "ldrsh" or mnemonic == "ldrsb"
+  moved = if signed: zr(rt) else: wzr(rt)
+  size = if mnemonic.endsWith("b"): 1 elif mnemonic.endsWith("h"): 2 else: 4
+  op = mnemonic.replace("32", "")
+  at = if n == 0: f'[${sp(rn)}]' else: f'[${sp(rn)}, #${n * size}]'
+  f'${op} ${moved}, ${at}'
+
+// Each narrow load and store over every pair, `rt`'s 31 as the zero
+// register and `rn`'s as `sp`, the offsets going round; then every offset.
+fn narrow[log]():
+  offs = offsets()
+  for mnemonic in narrowForms():
+    let i = 0
+    for t, n in pairs():
+      rt = field(t)
+      rn = field(n)
+      off = offs.get(cycle(i, offs.length())) ?: 0
+      await line(encodeNarrow(mnemonic, rt, rn, off), narrowText(mnemonic, rt, rn, off))
+      now i = i.add(1, saturate)
+    for off in offs:
+      await line(
+        encodeNarrow(mnemonic, field(0), field(31), off)
+        narrowText(mnemonic, field(0), field(31), off)
+      )
+
+fn pairOffsets() -> List<int in -64..63>:
+  [0, 1, -1, 2, -2, 63, -64]
+
+// A pair form's mnemonic and its three registers' fields.
+struct PairCase:
+  mnemonic: str
+  rt: int in 0..31
+  rt2: int in 0..31
+  rn: int in 0..31
+
+fn encodePair(mnemonic: str, rt: F, rt2: F, rn: F, d: int in -64..63) -> Bytes | arm64.OperandError:
+  mut code = fresh()
+  encoded = if mnemonic:
+    | == "stp": arm64.stp(mut code, z(rt), z(rt2), s(rn), d)
+    | == "stp pre": arm64.stpPre(mut code, z(rt), z(rt2), s(rn), d)
+    | == "stp post": arm64.stpPost(mut code, z(rt), z(rt2), s(rn), d)
+    | == "ldp": arm64.ldp(mut code, z(rt), z(rt2), s(rn), d)
+    | == "ldp pre": arm64.ldpPre(mut code, z(rt), z(rt2), s(rn), d)
+    | else: arm64.ldpPost(mut code, z(rt), z(rt2), s(rn), d)
+  encoded!
+  code
+
+fn pairText(mnemonic: str, rt: F, rt2: F, rn: F, d: int in -64..63) -> str:
+  op = mnemonic.slice(0, 3) ?: mnemonic
+  regs = f'${op} ${zr(rt)}, ${zr(rt2)}'
+  base = sp(rn)
+  if mnemonic.endsWith(" pre"): return f'${regs}, [${base}, #${d * 8}]!'
+  if mnemonic.endsWith(" post"): return f'${regs}, [${base}], #${d * 8}'
+  if d == 0: f'${regs}, [${base}]' else: f'${regs}, [${base}, #${d * 8}]'
+
+// STP and LDP in each addressing mode, with `rt`, `rt2` and `rn` three
+// registers in a row, from x0, x1, x2 to xzr, x0, x1, so the operands
+// never coincide (an LDP into one register twice, or a write-back to a
+// register it moves, is unpredictable), the offsets going round; then the
+// frame's registers, x29 and x30 at sp, with every offset.
+fn framePairs[log]() -> null | arm64.OperandError:
+  ds = pairOffsets()
+  for mnemonic in ["stp", "stp pre", "stp post", "ldp", "ldp pre", "ldp post"]:
+    let t = 0
+    while t < 32:
+      rt = field(t)
+      rt2 = field((t + 1) % 32)
+      rn = field((t + 2) % 32)
+      d = ds.get(cycle(t, ds.length())) ?: 0
+      await line(encodePair(mnemonic, rt, rt2, rn, d)!, pairText(mnemonic, rt, rt2, rn, d))
+      now t = t + 1
+    for d in ds:
+      await line(
+        encodePair(mnemonic, field(29), field(30), field(31), d)!
+        pairText(mnemonic, field(29), field(30), field(31), d)
+      )
+  null
+
+// CSEL and CSINC over every pair with a third register and the conditions
+// going round, 31 as `xzr`; then CSET of every condition into three
+// registers. `cset rd, al` is written as `movz rd, #1`.
+fn selects[log]():
+  let i = 0
+  for d, n in pairs():
+    rd = field(d)
+    rn = field(n)
+    rm = field((d + n + 1) % 32)
+    cc = arm64.cond(i % 15)
+    operands = f'${zr(rd)}, ${zr(rn)}, ${zr(rm)}, ${cc.suffix()}'
+    mut chosen = fresh()
+    arm64.csel(mut chosen, z(rd), z(rn), z(rm), cc)
+    await line(chosen, "csel " + operands)
+    mut stepped = fresh()
+    arm64.csinc(mut stepped, z(rd), z(rn), z(rm), cc)
+    await line(stepped, "csinc " + operands)
+    now i = i.add(1, saturate)
+  let c = 0
+  while c < 15:
+    cc = arm64.cond(c)
+    for r in [field(c), field(30 - c), field(31)]:
+      mut set = fresh()
+      arm64.cset(mut set, z(r), cc)
+      text = if c == 14: f'movz ${zr(r)}, #1' else: f'cset ${zr(r)}, ${cc.suffix()}'
+      await line(set, text)
+    now c = c + 1
+
+// B and BL to the ends of their reach, and B.cond with every condition.
+// The assembler reads `#n` as a byte offset from the branch.
+fn branches[log]():
+  reaches: List<int in -33554432..33554431> = [0, 1, -1, 2, 33554431, -33554432]
+  for words in reaches:
+    mut jump = fresh()
+    arm64.b(mut jump, words)
+    await line(jump, f'b #${words * 4}')
+    mut call = fresh()
+    arm64.bl(mut call, words)
+    await line(call, f'bl #${words * 4}')
+  conditions: List<int in -262144..262143> = [2, -1, 262143, -262144, 0]
+  let c = 0
+  while c < 15:
+    cc = arm64.cond(c)
+    words = conditions.get(cycle(c, conditions.length())) ?: 0
+    mut code = fresh()
+    arm64.bcond(mut code, cc, words)
+    await line(code, f'b.${cc.suffix()} #${words * 4}')
+    now c = c + 1
+  for words in conditions:
+    mut code = fresh()
+    arm64.bcond(mut code, arm64.ccNe(), words)
+    await line(code, f'b.ne #${words * 4}')
+  let r = 0
+  while r < 32:
+    rn = field(r)
+    mut code = fresh()
+    arm64.ret(mut code, z(rn))
+    text = if r == 30: "ret" else: f'ret ${zr(rn)}'
+    await line(code, text)
+    now r = r + 1
+
+// What one MOVZ, MOVN or MOVK word does to a register, for `values`.
+fn run(word: uint32, before: uint64) -> uint64:
+  w = uint64(word)
+  opc = w.shiftRight(29).bitAnd(3)
+  hw = w.shiftRight(21).bitAnd(3)
+  imm = w.shiftRight(5).bitAnd(65535)
+  shift = int(hw) * 16
+  placed = imm.shiftLeft(shift, wrap)
+  if opc == 0: return placed.bitNot()
+  if opc == 2: return placed
+  mask = uint64(65535).shiftLeft(shift, wrap).bitNot()
+  before.bitAnd(mask).bitOr(placed)
+
+// The text of one MOVZ, MOVN or MOVK word.
+fn wideText(word: uint32) -> str:
+  w = int(word)
+  opc = w.shiftRight(29).bitAnd(3)
+  hw = w.shiftRight(21).bitAnd(3)
+  imm = w.shiftRight(5).bitAnd(65535)
+  rd = w.bitAnd(31)
+  mnemonic = if:
+    | opc == 0: "movn"
+    | opc == 2: "movz"
+    | else: "movk"
+  suffix = if hw == 0: "" else: f', lsl #${16 * hw}'
+  f'${mnemonic} x${rd}, #${imm}${suffix}'
+
+fn constants() -> List<int>:
+  [
+    0
+    1,
+    -1
+    4660
+    65535
+    65536
+    305419896,
+    -2,
+    -65536,
+    -65537
+    281470681808895
+    1311768467463790320,
+    -1311768467463790321
+    9223372036854775807,
+    -9223372036854775808
+  ]
+
+// Each constant through `movImm` into x9: its instructions go to the
+// `== encode` listing; `== values` gets one line each from `checks`.
+fn loads[log]() -> List<str>:
+  mut checks: List<str> = []
+  for value in constants():
+    mut code = fresh()
+    count = arm64.movImm(mut code, arm64.reg(9), value)
+    let register = uint64(0)
+    let at = 0
+    while at < code.length():
+      word = code.u32Le(at) ?: uint32(0)
+      await line(code.slice(at, at + 4) ?: fresh(), wideText(word))
+      now register = run(word, register)
+      now at = at + 4
+    verdict = if register == value.to(uint64, wrap): "ok" else: f'gives ${register}'
+    noun = if count == 1: "instruction" else: "instructions"
+    now checks.push(f'${value}: ${count} ${noun}, ${verdict}')
+  checks
+
+// One step of the fixups program.
+struct Place:
+  name: str
+
+struct Jump:
+  target: str
+
+struct Call:
+  target: str
+
+struct Branch:
+  cc: int in 0..14
+  target: str
+
+// ADRP then ADD: `dst` becomes the address of `target`.
+struct Address:
+  dst: int in 0..30
+  target: str
+
+struct Nop:
+  pad: int
+
+struct Ret:
+  pad: int
+
+// `cbz` or, when `nonzero`, `cbnz`.
+struct Compare:
+  nonzero: bool
+  rt: int in 0..30
+  target: str
+
+// ADR: `dst` becomes the address of `target` itself, in the code.
+struct Adr:
+  dst: int in 0..30
+  target: str
+
+type Step = Place | Jump | Call | Branch | Address | Nop | Ret | Compare | Adr
+
+fn openingSteps() -> List<Step>:
+  [
+    Place(name: "top")
+    Nop(pad: 0)
+    Jump(target: "ahead")
+    Branch(cc: 0, target: "ahead")
+    Call(target: "callee")
+    Address(dst: 0, target: "d0")
+    Place(name: "back")
+    Nop(pad: 0)
+    Jump(target: "top")
+    Branch(cc: 1, target: "back")
+    Call(target: "top")
+    Address(dst: 30, target: "d4")
+    Place(name: "self")
+    Jump(target: "self")
+  ]
+
+// Forward and backward references of each kind; a label used before and
+// after it is placed; a B.cond of every condition each way; ADRP and ADD
+// to data at offsets 0, 8, 4095 and 4096 past a page boundary, and a
+// megabyte on; and ADR to code each way.
+fn fixupSteps() -> List<Step>:
+  mut steps = openingSteps()
+  data = ["d0", "d1", "d2", "d3", "d4"]
+  let c = 0
+  while c < 15:
+    now steps.push(Branch(cc: c, target: "ahead"))
+    now steps.push(Branch(cc: c, target: "back"))
+    now steps.push(Address(dst: c, target: data.get(c % 5) ?: "d0"))
+    now c = c + 1
+  now steps.push(Compare(nonzero: false, rt: 3, target: "ahead"))
+  now steps.push(Compare(nonzero: true, rt: 7, target: "back"))
+  now steps.push(Adr(dst: 9, target: "ahead"))
+  now steps.push(Adr(dst: 10, target: "back"))
+  now steps.push(Place(name: "ahead"))
+  now steps.push(Nop(pad: 0))
+  now steps.push(Jump(target: "ahead"))
+  now steps.push(Place(name: "callee"))
+  now steps.push(Call(target: "callee"))
+  now steps.push(Ret(pad: 0))
+  steps
+
+// Where the fixups program loads, and where its data is, as a Mach-O
+// layout puts them (lsc-apple, f09499): the text just past the headers in
+// a segment at 0x100000000, the data at the next 16 KiB boundary. Each data
+// label's offset from that address.
+fn textAddress() -> int in 0..281474976710655:
+  0x1000004a8
+
+fn dataAddress() -> int in 0..281474976710655:
+  0x100004000
+
+fn dataOffsets() -> List<(str, int)>:
+  [("d0", 0), ("d1", 8), ("d2", 4095), ("d3", 4096), ("d4", 1193040)]
+
+// The label named `name`, made on first mention.
+fn labelFor(mut labels: arm64.Labels, mut named: Map<str, arm64.Label>, name: str) -> arm64.Label:
+  if known := named.get(name): return known
+  label = now labels.fresh()
+  now named[name] = label
+  label
+
+fn labelText(name: str) -> str:
+  ".L" + name
+
+fn fixups[log]() -> null | arm64.LabelError:
+  mut code = Bytes.withCapacity(512)
+  mut labels = arm64.labels()
+  mut named = Map<str, arm64.Label>()
+  mut texts: List<str> = []
+  let prefix = ""
+  for step in fixupSteps():
+    if step is Place:
+      arm64.placeHere(code, mut labels, labelFor(mut labels, mut named, step.name))!
+      now prefix = prefix + labelText(step.name) + ": "
+      continue
+    text = if step:
+      | is Jump:
+        arm64.bTo(mut code, mut labels, labelFor(mut labels, mut named, step.target))!
+        "b " + labelText(step.target)
+      | is Call:
+        arm64.blTo(mut code, mut labels, labelFor(mut labels, mut named, step.target))!
+        "bl " + labelText(step.target)
+      | is Branch:
+        cc = arm64.cond(step.cc)
+        arm64.bcondTo(mut code, mut labels, cc, labelFor(mut labels, mut named, step.target))!
+        f'b.${cc.suffix()} ' + labelText(step.target)
+      | is Address:
+        dst = arm64.reg(step.dst)
+        target = labelFor(mut labels, mut named, step.target)
+        arm64.adrpTo(mut code, mut labels, dst, target)!
+        now texts.push(prefix + f'adrp x${step.dst}, ' + labelText(step.target))
+        now prefix = ""
+        arm64.addLo12To(mut code, mut labels, dst, dst, target)!
+        f'add x${step.dst}, x${step.dst}, :lo12:' + labelText(step.target)
+      | is Nop:
+        arm64.nop(mut code)
+        "nop"
+      | is Ret:
+        arm64.ret(mut code, arm64.x30())
+        "ret"
+      | is Compare:
+        rt = arm64.reg(step.rt)
+        target = labelFor(mut labels, mut named, step.target)
+        if step.nonzero:
+          arm64.cbnzTo(mut code, mut labels, rt, target)!
+        else:
+          arm64.cbzTo(mut code, mut labels, rt, target)!
+        mnemonic = if step.nonzero: "cbnz" else: "cbz"
+        f'${mnemonic} x${step.rt}, ' + labelText(step.target)
+      | is Adr:
+        target = labelFor(mut labels, mut named, step.target)
+        arm64.adrTo(mut code, mut labels, arm64.reg(step.dst), target)!
+        f'adr x${step.dst}, ' + labelText(step.target)
+    now texts.push(prefix + text)
+    now prefix = ""
+  base = dataAddress() - textAddress()
+  for name, offset in dataOffsets():
+    placed = now labels.place(labelFor(mut labels, mut named, name), base.add(offset, saturate))
+    placed!
+  arm64.link(mut code, labels, textAddress())!
+  let i = 0
+  while i < texts.length():
+    await line(code.slice(4 * i, 4 * i + 4) ?: fresh(), texts.get(i) ?: "")
+    now i = i + 1
+  null
+
+fn outcome(result: null | arm64.LabelError) -> str:
+  if result is arm64.LabelError: result.message else: "ok"
+
+// One `kind` at offset 0 to a label at `offset`, linked at 0x10000000.
+fn reach(kind: str, offset: int) -> str:
+  reachFrom(kind, offset, 0x10000000)
+
+// One `kind` at offset 0 to a label at `offset`, linked at `at`.
+fn reachFrom(kind: str, offset: int, at: int in 0..281474976710655) -> str:
+  mut code = fresh()
+  mut labels = arm64.labels()
+  far = now labels.fresh()
+  emitted = if kind:
+    | == "b": arm64.bTo(mut code, mut labels, far)
+    | == "b.eq": arm64.bcondTo(mut code, mut labels, arm64.ccEq(), far)
+    | == "cbz": arm64.cbzTo(mut code, mut labels, arm64.reg(3), far)
+    | == "cbnz": arm64.cbnzTo(mut code, mut labels, arm64.reg(7), far)
+    | == "adr": arm64.adrTo(mut code, mut labels, arm64.x0(), far)
+    | else: arm64.adrpTo(mut code, mut labels, arm64.x0(), far)
+  placed = now labels.place(far, offset)
+  linked = arm64.link(mut code, labels, at)
+  f'${outcome(emitted)}, ${outcome(placed)}, ${outcome(linked)}, ${spaced(code)}'
+
+// Code with a fixup of each kind, linked three times at 0x10000000, then
+// at 0x10000800, where the ADD's field differs, and back. Each link clears
+// the fields first, so the words after each link at 0x10000000 are the
+// words after the first.
+fn relinks() -> str | arm64.LabelError:
+  mut code = fresh()
+  mut labels = arm64.labels()
+  ahead = now labels.fresh()
+  data = now labels.fresh()
+  arm64.bTo(mut code, mut labels, ahead)!
+  arm64.blTo(mut code, mut labels, ahead)!
+  arm64.bcondTo(mut code, mut labels, arm64.ccEq(), ahead)!
+  arm64.adrpTo(mut code, mut labels, arm64.x0(), data)!
+  arm64.addLo12To(mut code, mut labels, arm64.x0(), arm64.x0(), data)!
+  arm64.placeHere(code, mut labels, ahead)!
+  arm64.nop(mut code)
+  placed = now labels.place(data, 74565)
+  placed!
+  arm64.link(mut code, labels, 0x10000000)!
+  once = spaced(code)
+  arm64.link(mut code, labels, 0x10000000)!
+  arm64.link(mut code, labels, 0x10000000)!
+  thrice = spaced(code)
+  arm64.link(mut code, labels, 0x10000800)!
+  moved = spaced(code)
+  arm64.link(mut code, labels, 0x10000000)!
+  back = spaced(code)
+  same = if thrice == once and back == once: "the same words" else: "different words"
+  f'${same}: ${once}; at 0x10000800: ${moved}'
+
+// What `place`, `refer` and `link` refuse, and the farthest labels each
+// form reaches.
+fn errors[log]() -> null | arm64.LabelError:
+  mut code = fresh()
+  mut labels = arm64.labels()
+  nowhere = now labels.fresh()
+  arm64.bTo(mut code, mut labels, nowhere)!
+  _ <= log.out("unplaced: " + outcome(arm64.link(mut code, labels, 0)))
+  first = now labels.place(nowhere, 0)
+  _ <= log.out("placed: " + outcome(first))
+  second = now labels.place(nowhere, 4)
+  _ <= log.out("placed again: " + outcome(second))
+  // Labels know only their number: another `Labels`' label 1 is refused
+  // here because this one has made only label 0.
+  mut other = arm64.labels()
+  now other.fresh()
+  foreign = now other.fresh()
+  third = now labels.place(foreign, 0)
+  _ <= log.out("another's label: " + outcome(third))
+  // Each instruction that names a label refuses it too, and leaves `code`
+  // as it was: the one `b` above.
+  jumped = arm64.bTo(mut code, mut labels, foreign)
+  _ <= log.out(f'b to another\'s label: ${outcome(jumped)}, ${spaced(code)}')
+  called = arm64.blTo(mut code, mut labels, foreign)
+  _ <= log.out(f'bl to another\'s label: ${outcome(called)}, ${spaced(code)}')
+  branched = arm64.bcondTo(mut code, mut labels, arm64.ccEq(), foreign)
+  _ <= log.out(f'b.eq to another\'s label: ${outcome(branched)}, ${spaced(code)}')
+  paged = arm64.adrpTo(mut code, mut labels, arm64.x0(), foreign)
+  _ <= log.out(f'adrp of another\'s label: ${outcome(paged)}, ${spaced(code)}')
+  added = arm64.addLo12To(mut code, mut labels, arm64.x0(), arm64.x0(), foreign)
+  _ <= log.out(f'add of another\'s label: ${outcome(added)}, ${spaced(code)}')
+  addressed = arm64.adrTo(mut code, mut labels, arm64.x0(), foreign)
+  _ <= log.out(f'adr of another\'s label: ${outcome(addressed)}, ${spaced(code)}')
+  // A branch's target must be whole words away.
+  _ <= log.out("b by 2 bytes: " + reach("b", 2))
+  _ <= log.out("b farthest forward: " + reach("b", 134217724))
+  _ <= log.out("b past it: " + reach("b", 134217728))
+  _ <= log.out("b farthest back: " + reach("b", -134217728))
+  _ <= log.out("b before it: " + reach("b", -134217732))
+  _ <= log.out("b.eq farthest forward: " + reach("b.eq", 1048572))
+  _ <= log.out("b.eq past it: " + reach("b.eq", 1048576))
+  _ <= log.out("b.eq farthest back: " + reach("b.eq", -1048576))
+  _ <= log.out("b.eq before it: " + reach("b.eq", -1048580))
+  // CBZ and CBNZ take B.cond's fixup, and reach as far.
+  _ <= log.out("cbz x3 farthest forward: " + reach("cbz", 1048572))
+  _ <= log.out("cbz x3 past it: " + reach("cbz", 1048576))
+  _ <= log.out("cbnz x7 farthest back: " + reach("cbnz", -1048576))
+  _ <= log.out("cbnz x7 before it: " + reach("cbnz", -1048580))
+  // ADRP from 0x10000000: from page -65536, address 0, to page 1048575.
+  _ <= log.out("adrp farthest forward: " + reach("adrp", 4294963200))
+  _ <= log.out("adrp past it: " + reach("adrp", 4294967296))
+  _ <= log.out("adrp to address 0: " + reach("adrp", -268435456))
+  _ <= log.out("adrp below address 0: " + reach("adrp", -268435457))
+  // ADRP from 0x100001000 reaches back 1048576 pages, to page 1.
+  _ <= log.out("adrp farthest back: " + reachFrom("adrp", -4294967296, 0x100001000))
+  _ <= log.out("adrp before it: " + reachFrom("adrp", -4294967297, 0x100001000))
+  // ADR counts bytes, not words: 2^20 - 1 forward, 2^20 back.
+  _ <= log.out("adr farthest forward: " + reach("adr", 1048575))
+  _ <= log.out("adr past it: " + reach("adr", 1048576))
+  _ <= log.out("adr farthest back: " + reach("adr", -1048576))
+  _ <= log.out("adr before it: " + reach("adr", -1048577))
+  // Linking again gives the words one link gives.
+  _ <= log.out("linked again: " + relinks()!)
+  null
+
+// The pair forms' operands that Arm leaves unpredictable, each refused,
+// and their neighbours that it does not, each encoded.
+fn pairErrors[log]():
+  for c in [
+    PairCase(mnemonic: "stp pre", rt: 0, rt2: 1, rn: 0)
+    PairCase(mnemonic: "stp post", rt: 0, rt2: 1, rn: 1)
+    PairCase(mnemonic: "ldp pre", rt: 2, rt2: 3, rn: 2)
+    PairCase(mnemonic: "ldp post", rt: 2, rt2: 3, rn: 3)
+    PairCase(mnemonic: "ldp", rt: 4, rt2: 4, rn: 5)
+    PairCase(mnemonic: "ldp pre", rt: 31, rt2: 31, rn: 6)
+    PairCase(mnemonic: "ldp post", rt: 7, rt2: 7, rn: 31)
+    PairCase(mnemonic: "stp", rt: 0, rt2: 1, rn: 0)
+    PairCase(mnemonic: "ldp", rt: 2, rt2: 3, rn: 2)
+    PairCase(mnemonic: "stp", rt: 4, rt2: 4, rn: 5)
+    PairCase(mnemonic: "stp pre", rt: 31, rt2: 30, rn: 31)
+  ]:
+    text = pairText(c.mnemonic, field(c.rt), field(c.rt2), field(c.rn), -2)
+    encoded = encodePair(c.mnemonic, field(c.rt), field(c.rt2), field(c.rn), -2)
+    if encoded is Bytes:
+      _ <= log.out(f'${text}: ${spaced(encoded)}')
+    else:
+      _ <= log.out(f'${text}: ${encoded.message}')
+
+// A single-register form's mnemonic and its two registers' fields.
+struct SingleCase:
+  mnemonic: str
+  rt: int in 0..31
+  rn: int in 0..31
+
+// The single-register write-back forms' operands that Arm leaves
+// unpredictable, each refused, and their neighbours that it does not, each
+// encoded.
+fn singleErrors[log]():
+  for c in [
+    SingleCase(mnemonic: "strPre", rt: 0, rn: 0)
+    SingleCase(mnemonic: "strPost", rt: 1, rn: 1)
+    SingleCase(mnemonic: "ldrPre", rt: 2, rn: 2)
+    SingleCase(mnemonic: "ldrPost", rt: 3, rn: 3)
+    SingleCase(mnemonic: "strPre", rt: 31, rn: 31)
+    SingleCase(mnemonic: "ldrPost", rt: 4, rn: 5)
+    SingleCase(mnemonic: "stur", rt: 6, rn: 6)
+  ]:
+    rt = field(c.rt)
+    rn = field(c.rn)
+    text = singleText(c.mnemonic, rt, rn, rt, -16)
+    encoded = encodeSingle(c.mnemonic, rt, rn, rt, -16)
+    if encoded is Bytes:
+      _ <= log.out(f'${text}: ${spaced(encoded)}')
+    else:
+      _ <= log.out(f'${text}: ${encoded.message}')
+
+// `stlxr`'s three registers' fields.
+struct ExclusiveCase:
+  ws: int in 0..31
+  rt: int in 0..31
+  rn: int in 0..31
+
+// `stlxr`'s operands that Arm leaves unpredictable, each refused with
+// nothing written, and their neighbours that it does not, each encoded.
+fn exclusiveErrors[log]():
+  for c in [
+    ExclusiveCase(ws: 0, rt: 0, rn: 1)
+    ExclusiveCase(ws: 1, rt: 0, rn: 1)
+    ExclusiveCase(ws: 31, rt: 31, rn: 0)
+    ExclusiveCase(ws: 4, rt: 3, rn: 1)
+    ExclusiveCase(ws: 31, rt: 0, rn: 31)
+    ExclusiveCase(ws: 0, rt: 1, rn: 31)
+  ]:
+    ws = field(c.ws)
+    rt = field(c.rt)
+    rn = field(c.rn)
+    text = f'stlxr ${wzr(ws)}, ${zr(rt)}, [${sp(rn)}]'
+    mut code = fresh()
+    stored = arm64.stlxr(mut code, z(ws), z(rt), s(rn))
+    if stored is arm64.OperandError:
+      _ <= log.out(f'${text}: ${stored.message}, ${code.length()} bytes')
+    else:
+      _ <= log.out(f'${text}: ${spaced(code)}')
+
+// The logical forms refuse a value that no logical immediate holds, and
+// write nothing; a value that one holds is encoded.
+fn logicalErrors[log]():
+  for value in [0, -1, 5, 255]:
+    mut code = fresh()
+    done = arm64.andImm(mut code, arm64.x0(), arm64.zrReg(1), value)
+    if done is arm64.OperandError:
+      _ <= log.out(f'and x0, x1, #${value}: ${done.message}, ${code.length()} bytes')
+    else:
+      _ <= log.out(f'and x0, x1, #${value}: ${spaced(code)}')
+
+fn main[log]() -> null | arm64.LabelError | arm64.OperandError:
+  _ <= log.out("== encode")
+  await wides()
+  await system()
+  await pages()
+  await immediates()
+  await registers()
+  await memory()
+  await narrow()
+  await framePairs()!
+  await selects()
+  await branches()
+  await integers()
+  await floatForms()
+  await floatPairs()!
+  await controlRegisters()
+  await vectorForms()
+  await shaForms()
+  await bootForms()
+  await alu32()
+  await scanForms()
+  checks <= loads()
+  _ <= log.out("== values")
+  for check in checks:
+    _ <= log.out(check)
+  _ <= log.out("== fixups")
+  await fixups()!
+  _ <= log.out("== bitmasks")
+  _ <= log.out(bitmaskRoundTrip())
+  _ <= log.out(notBitmasks())
+  _ <= log.out("== errors")
+  await errors()!
+  await pairErrors()
+  await singleErrors()
+  await exclusiveErrors()
+  await logicalErrors()
+  null

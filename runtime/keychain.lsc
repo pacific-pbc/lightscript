@@ -1,0 +1,2059 @@
+// keychain: `keychain.get`, `keychain.set` and `keychain.remove`, the macOS
+// keychain's generic passwords by service and account. Every function
+// names arm64 macOS, so on every other target the unit is empty, and lsc2
+// refuses a program that uses the operations there: a native Linux build
+// (compiler/lsc2/refusals.lsc, `keychainRefusal`), a bare-metal one
+// (bare_check.lsc, `bareKeychainRefusal`) and a node one (js.lsc,
+// `jsUnported`, which tests/node_keychain.rs holds). lsc2 links this
+// unit, with Security.framework and CoreFoundation, beside a program that
+// calls a `keychain` operation, whose code names an `lsc_keychain_*`
+// entry (compiler/lsc2/lower_keychain.lsc; units.lsc binds the
+// frameworks' imports, `Code.imports`); no other program links either
+// framework.
+//
+// Security.framework is foreign code: the one way to the keychain, whose
+// items securityd encrypts and checks against each item's access list. A
+// program that does not call `keychain.*` links none of it. It is a
+// temporary exception to the rule of no foreign code (macOS included),
+// until the keychain is reached over Mach messages.
+//
+// The boundary's rules (as compiler/lsc2/lower_ed25519.lsc and
+// runtime/ed25519.lsc keep them):
+// 1. Each entry takes one packet. The generated code hands its own packet,
+//    in the task's frame, to `lsc_keychain_call`, which copies the call
+//    into a packet of this unit's own and queues that for the keychain's
+//    thread, a thread of libSystem's (below). Only that thread calls
+//    Apple's code. A call that waits for securityd so holds only its own
+//    task's wait, and none of the runtime's I/O threads.
+// 2. No entry allocates a managed value, suspends or takes a runtime lock.
+//    The secret comes back as a copy in a mapping of the unit's, which the
+//    generated code copies into a new `Bytes` and then zeroes and unmaps
+//    through `lsc_keychain_release`.
+// 3. The service, the account and the secret cross by pointers into the
+//    caller's Strings and Bytes, which it holds for the call, and the call
+//    copies them before it queues. No entry keeps a pointer after it
+//    returns. The unit's packet is a mapping (mmap), not the program's
+//    heap, since either side may free it (the heap's functions are
+//    internal to the program's module, and read thread-locals); the
+//    secret's copy is zeroed before it is unmapped.
+//
+// One call at a time. Security.framework's file keychain, where generic
+// passwords live, deadlocks when one thread removes an item while another
+// reads or replaces it: SecItemDelete holds the keychain's lock and waits
+// for the item's, and SecItemCopyMatching holds the item's and waits for
+// the keychain's (ItemImpl::checkIntegrity). Measured on macOS 27, Nov 4
+// 2026: a rotation (set, remove, set) beside one to three readers of the
+// item stopped every thread in those calls for good, within seconds, in 3
+// of 4 runs. So every entry runs on the keychain's thread, in the order the
+// calls came, and `set`'s read and its update or add run as one entry. The
+// thread starts with the program and sleeps while no call waits. A call
+// that securityd never answers holds that thread, and every later call of
+// the program waits behind it; no other I/O of the program waits.
+//
+// A task asked to stop (`h.cancel()`, `within`) leaves its wait at once,
+// as from a channel's (`lsc_task_wait_word`), and stops at its check after
+// the call. A call still queued leaves the queue and never runs. A running
+// call cannot be cut short: the thread finishes it, so a `set` or a
+// `remove` may still take effect, then drops its result and frees its
+// packet. Only one call runs at a time, so a task that left holds at most
+// one packet.
+//
+// The task's packet (compiler/lsc2/lower_keychain.lsc): the call's fields,
+// 0 to 352, then at 352 whether it is over (an int32 that the thread sets),
+// 360 the entry, 368 the unit's packet and 376 the task (or null). The
+// unit's packet: the same fields, 0 to 352, then at 352 the entry, 360 the
+// task, 368 the next packet in the queue, 376 its stage (an int32: 0
+// queued, 1 running, 2 left by its task), 384 the task's packet, and from
+// 392 the copies of the service, the account and the secret. The fields:
+// 0 the service's bytes and 8 their count, 16 and 24 the account's, 32 and
+// 40 the secret's; 48 the status; 56 the found secret's mapping, 64 its
+// bytes and 72 their count; 80 the failure's kind, 88 its message's count
+// and 96 the message, of up to 256 bytes.
+//
+// ---------------------------------------------------------------------
+// CoreFoundation and Security.framework.
+
+@extern("CFDictionaryCreateMutable")
+@target("macos-arm64")
+fn dictionaryCreate(allocator: Addr, capacity: int, keys: Addr, values: Addr) -> Addr
+
+@extern("CFDictionarySetValue")
+@target("macos-arm64")
+fn dictionarySet(dictionary: Addr, key: Addr, value: Addr)
+
+@extern("CFStringCreateWithBytes")
+@target("macos-arm64")
+fn stringCreate(allocator: Addr, bytes: Addr, count: int, encoding: uint32, mark: uint8) -> Addr
+
+@extern("CFStringGetCString")
+@target("macos-arm64")
+fn stringText(text: Addr, buffer: Addr, size: int, encoding: uint32) -> uint8
+
+@extern("CFDataCreate")
+@target("macos-arm64")
+fn dataCreate(allocator: Addr, bytes: Addr, count: int) -> Addr
+
+@extern("CFDataGetBytePtr")
+@target("macos-arm64")
+fn dataBytes(data: Addr) -> Addr
+
+@extern("CFDataGetLength")
+@target("macos-arm64")
+fn dataLength(data: Addr) -> int
+
+@extern("CFRelease")
+@target("macos-arm64")
+fn cfRelease(held: Addr)
+
+@extern("SecItemCopyMatching")
+@target("macos-arm64")
+fn itemCopyMatching(query: Addr, result: Addr) -> int32
+
+@extern("SecItemAdd")
+@target("macos-arm64")
+fn itemAdd(attributes: Addr, result: Addr) -> int32
+
+@extern("SecItemUpdate")
+@target("macos-arm64")
+fn itemUpdate(query: Addr, attributes: Addr) -> int32
+
+@extern("SecItemDelete")
+@target("macos-arm64")
+fn itemDelete(query: Addr) -> int32
+
+@extern("SecCopyErrorMessageString")
+@target("macos-arm64")
+fn errorMessage(status: int32, reserved: Addr) -> Addr
+
+// Deprecated since macOS 10.10, and still the switch that the file
+// keychain, where generic passwords live, reads before it would prompt.
+@extern("SecKeychainSetUserInteractionAllowed")
+@target("macos-arm64")
+fn setInteraction(allowed: uint8) -> int32
+
+// kCFStringEncodingUTF8.
+@target("macos-arm64")
+fn utf8() -> uint32:
+  134217984
+
+// The dictionary callbacks, structs whose addresses the dictionary takes:
+// six words for the keys and five for the values.
+@target("macos-arm64")
+fn keyCallbacks() -> Addr:
+  rt.external(uint64, 6, "kCFTypeDictionaryKeyCallBacks")
+
+@target("macos-arm64")
+fn valueCallbacks() -> Addr:
+  rt.external(uint64, 5, "kCFTypeDictionaryValueCallBacks")
+
+// The constant CFStrings and CFBoolean that the queries name; each global
+// holds the object's address.
+@target("macos-arm64")
+fn trueValue() -> Addr:
+  rt.external(Addr, "kCFBooleanTrue").load(Addr)
+
+@target("macos-arm64")
+fn classKey() -> Addr:
+  rt.external(Addr, "kSecClass").load(Addr)
+
+@target("macos-arm64")
+fn genericPassword() -> Addr:
+  rt.external(Addr, "kSecClassGenericPassword").load(Addr)
+
+@target("macos-arm64")
+fn serviceKey() -> Addr:
+  rt.external(Addr, "kSecAttrService").load(Addr)
+
+@target("macos-arm64")
+fn accountKey() -> Addr:
+  rt.external(Addr, "kSecAttrAccount").load(Addr)
+
+@target("macos-arm64")
+fn returnDataKey() -> Addr:
+  rt.external(Addr, "kSecReturnData").load(Addr)
+
+@target("macos-arm64")
+fn matchLimitKey() -> Addr:
+  rt.external(Addr, "kSecMatchLimit").load(Addr)
+
+@target("macos-arm64")
+fn matchOne() -> Addr:
+  rt.external(Addr, "kSecMatchLimitOne").load(Addr)
+
+@target("macos-arm64")
+fn valueDataKey() -> Addr:
+  rt.external(Addr, "kSecValueData").load(Addr)
+
+@target("macos-arm64")
+fn interfaceKey() -> Addr:
+  rt.external(Addr, "kSecUseAuthenticationUI").load(Addr)
+
+@target("macos-arm64")
+fn interfaceFail() -> Addr:
+  rt.external(Addr, "kSecUseAuthenticationUIFail").load(Addr)
+
+// ---------------------------------------------------------------------
+// The statuses, the kinds and the message.
+
+// errSecItemNotFound: `get` gives null and `remove` false.
+@target("macos-arm64")
+fn notFound() -> int:
+  -25300
+
+// errSecDuplicateItem: another program added the item between `set`'s
+// read and its add.
+@target("macos-arm64")
+fn duplicate() -> int:
+  -25299
+
+// errSecInvalidRecord: another program replaced or removed the item
+// between the query's match and its read (measured on macOS 27, Nov 5
+// 2026, with another process refreshing the item): `get` and `set` try
+// again.
+@target("macos-arm64")
+fn invalidRecord() -> int:
+  -67701
+
+// errSecAllocate, for a CoreFoundation object that could not be made.
+@target("macos-arm64")
+fn allocateFailed() -> int:
+  -108
+
+// errSecParam, for an empty service.
+@target("macos-arm64")
+fn paramFailed() -> int:
+  -50
+
+// `count` bytes from `text` into the message at `at`: the new end.
+@target("macos-arm64")
+fn appendText(packet: Addr, at: int, text: Addr, count: int) -> int:
+  rt.copy(packet.offset(96).offset(at), text, count.to(uint64, wrap))
+  at.add(count, wrap)
+
+// One byte into the message at `at`: the new end.
+@target("macos-arm64")
+fn appendByte(packet: Addr, at: int, byte: uint8) -> int:
+  packet.offset(96).offset(at).store(uint8, byte)
+  at.add(1, wrap)
+
+// `status` in decimal into the message at `at`: the new end.
+@target("macos-arm64")
+fn appendNumber(packet: Addr, at: int, status: int) -> int:
+  let end = at
+  let value = status
+  if value < 0:
+    now end = appendByte(packet, end, 45)
+    now value = value.mul(-1, wrap)
+  digits = rt.scratch(uint8, 24)
+  let count = 0
+  while true:
+    digits.offset(count).store(uint8, (value % 10).add(48, wrap).to(uint8, wrap))
+    now count = count.add(1, wrap)
+    now value = value / 10
+    if value == 0: break
+  while count > 0:
+    now count = count.sub(1, wrap)
+    now end = appendByte(packet, end, digits.offset(count).load(uint8))
+  end
+
+// "keychain: <text> (<name>, <status>)", with the kind.
+@target("macos-arm64")
+fn describeNamed(packet: Addr, text: Addr, text_count: int, name: Addr, name_count: int, kind: int):
+  status = packet.offset(48).load(int)
+  let at = appendText(packet, 0, prefixText(), 10)
+  now at = appendText(packet, at, text, text_count)
+  now at = appendByte(packet, at, 32)
+  now at = appendByte(packet, at, 40)
+  now at = appendText(packet, at, name, name_count)
+  now at = appendByte(packet, at, 44)
+  now at = appendByte(packet, at, 32)
+  now at = appendNumber(packet, at, status)
+  now at = appendByte(packet, at, 41)
+  packet.offset(80).store(int, kind)
+  packet.offset(88).store(int, at)
+
+// A status this unit does not name: "keychain: <Apple's text> (OSStatus
+// <status>)", of kind other. Apple's text comes whole or not at all, so
+// the message stays UTF-8: CFStringGetCString refuses a buffer too small.
+@target("macos-arm64")
+fn unnamed(packet: Addr):
+  status = packet.offset(48).load(int)
+  let at = appendText(packet, 0, prefixText(), 10)
+  text = errorMessage(status.to(int32, wrap), rt.null())
+  apple = rt.scratch(uint8, 160)
+  let found = false
+  if not text.isNull():
+    now found = stringText(text, apple, 160, utf8()) != 0
+    cfRelease(text)
+  if found:
+    let count = 0
+    while apple.offset(count).load(uint8) != 0:
+      now count = count.add(1, wrap)
+    now at = appendText(packet, at, apple, count)
+  else:
+    now at = appendText(packet, at, failedText(), 15)
+  now at = appendByte(packet, at, 32)
+  now at = appendByte(packet, at, 40)
+  now at = appendText(packet, at, statusName(), 8)
+  now at = appendByte(packet, at, 32)
+  now at = appendNumber(packet, at, status)
+  now at = appendByte(packet, at, 41)
+  packet.offset(80).store(int, 0)
+  packet.offset(88).store(int, at)
+
+// The message and kind of the failure in the packet's status. Kinds by
+// code (compiler/lsc2/io_kinds.lsc, `ioKinds`): 0 other, 1 notFound, 2
+// exists, 3 permission,
+// 11 invalid.
+@target("macos-arm64")
+fn describe(packet: Addr):
+  status = packet.offset(48).load(int)
+  if status == -25293:
+    describeNamed(packet, authFailedText(), 104, authFailedName(), 16, 3)
+  elif status == -25308:
+    describeNamed(packet, interactionText(), 83, interactionName(), 27, 3)
+  elif status == -25244:
+    describeNamed(packet, ownerEditText(), 46, ownerEditName(), 22, 3)
+  elif status == -128:
+    describeNamed(packet, cancelledText(), 25, cancelledName(), 18, 3)
+  elif status == -34018:
+    describeNamed(packet, entitlementText(), 40, entitlementName(), 24, 3)
+  elif status == -25307:
+    describeNamed(packet, noDefaultText(), 28, noDefaultName(), 23, 0)
+  elif status == -25294:
+    describeNamed(packet, noSuchText(), 27, noSuchName(), 20, 0)
+  elif status == -25291:
+    describeNamed(packet, notAvailableText(), 24, notAvailableName(), 18, 0)
+  elif status == -25299:
+    describeNamed(packet, duplicateText(), 23, duplicateName(), 19, 2)
+  elif status == -50:
+    describeNamed(packet, paramText(), 24, paramName(), 11, 11)
+  elif status == -108:
+    describeNamed(packet, allocateText(), 13, allocateName(), 14, 0)
+  elif status == -25300:
+    describeNamed(packet, notFoundText(), 22, notFoundName(), 18, 1)
+  elif status == -67701:
+    describeNamed(packet, invalidRecordText(), 48, invalidRecordName(), 19, 0)
+  else:
+    unnamed(packet)
+
+// The entry's end: the status, then for a failure its message and kind.
+// errSecItemNotFound is a failure only where `missing` says so: `get` and
+// `remove` answer it, and `set`, which adds a missing item, does not.
+@target("macos-arm64")
+fn finish(packet: Addr, status: int, missing: bool):
+  packet.offset(48).store(int, status)
+  if status != 0 and (missing or status != notFound()): describe(packet)
+
+// ---------------------------------------------------------------------
+// The queries.
+
+// Each entry's start: no prompt from here on. An empty service is refused
+// with "keychain: the service name is empty", and a NUL byte in the service
+// or the account with "keychain: the service name contains a NUL byte" (or
+// "the account name"), each of kind invalid: the file keychain compares
+// names as C strings, so "alice\0mallory" would reach alice's item
+// (measured on macOS 27, Nov 4 2026). False when the entry is over.
+@target("macos-arm64")
+fn begin(packet: Addr) -> bool:
+  setInteraction(0)
+  packet.offset(56).store(Addr, rt.null())
+  packet.offset(72).store(int, 0)
+  if packet.offset(8).load(int) == 0: return refuse(packet, emptyServiceText(), 35)
+  if holdsNul(packet.load(Addr), packet.offset(8).load(int)):
+    return refuse(packet, nulServiceText(), 46)
+  if holdsNul(packet.offset(16).load(Addr), packet.offset(24).load(int)):
+    return refuse(packet, nulAccountText(), 46)
+  true
+
+// An entry refused before any query: errSecParam, the message `text` of
+// `count` bytes, and kind invalid. False, for `begin`.
+@target("macos-arm64")
+fn refuse(packet: Addr, text: Addr, count: int) -> bool:
+  packet.offset(48).store(int, paramFailed())
+  packet.offset(88).store(int, appendText(packet, 0, text, count))
+  packet.offset(80).store(int, 11)
+  false
+
+// Whether the `count` bytes at `bytes` hold a 0.
+@target("macos-arm64")
+fn holdsNul(bytes: Addr, count: int) -> bool:
+  let at = 0
+  while at < count:
+    if bytes.offset(at).load(uint8) == 0: return true
+    now at = at.add(1, wrap)
+  false
+
+// The text at `bytes` as a new CFString, or null.
+@target("macos-arm64")
+fn cfString(bytes: Addr, count: int) -> Addr:
+  stringCreate(rt.null(), bytes, count, utf8(), 0)
+
+// A new query for the packet's generic password: its class, service and
+// account, and never a prompt. Null when CoreFoundation could not make it.
+@target("macos-arm64")
+fn itemQuery(packet: Addr) -> Addr:
+  named_service = cfString(packet.load(Addr), packet.offset(8).load(int))
+  named_account = cfString(packet.offset(16).load(Addr), packet.offset(24).load(int))
+  dictionary = dictionaryCreate(rt.null(), 0, keyCallbacks(), valueCallbacks())
+  made = not named_service.isNull() and not named_account.isNull() and not dictionary.isNull()
+  if made:
+    dictionarySet(dictionary, classKey(), genericPassword())
+    dictionarySet(dictionary, serviceKey(), named_service)
+    dictionarySet(dictionary, accountKey(), named_account)
+    dictionarySet(dictionary, interfaceKey(), interfaceFail())
+  if not named_service.isNull(): cfRelease(named_service)
+  if not named_account.isNull(): cfRelease(named_account)
+  if made: return dictionary
+  if not dictionary.isNull(): cfRelease(dictionary)
+  rt.null()
+
+// The item's data: errSecSuccess with the CFData at `out`, or another
+// status with null there. When another program replaced or removed the
+// item during the read (errSecInvalidRecord), it reads again, up to three
+// tries in all, so a removed item is errSecItemNotFound.
+@target("macos-arm64")
+fn readItem(packet: Addr, out: Addr) -> int:
+  let status = readOnce(packet, out)
+  let tries = 1
+  while status == invalidRecord() and tries < 3:
+    now status = readOnce(packet, out)
+    now tries = tries.add(1, wrap)
+  status
+
+// One query for the item's data, as `readItem`.
+@target("macos-arm64")
+fn readOnce(packet: Addr, out: Addr) -> int:
+  out.store(Addr, rt.null())
+  asked = itemQuery(packet)
+  if asked.isNull(): return allocateFailed()
+  dictionarySet(asked, returnDataKey(), trueValue())
+  dictionarySet(asked, matchLimitKey(), matchOne())
+  let status = itemCopyMatching(asked, out).to(int, wrap)
+  cfRelease(asked)
+  if status == 0 and out.load(Addr).isNull(): now status = notFound()
+  if status != 0 and not out.load(Addr).isNull():
+    cfRelease(out.load(Addr))
+    out.store(Addr, rt.null())
+  status
+
+// `set`'s one try: read the item, then update it, or add it when it is
+// missing. The read comes first because an update from a program that is
+// not on the item's access list succeeds and moves the item into that
+// program's partition while the list still names the old program, so that
+// neither could read it again (measured on macOS 27, Nov 4 2026). The read
+// refuses such a program with errSecAuthFailed, and nothing changes.
+@target("macos-arm64")
+fn storeItem(packet: Addr, secret: Addr) -> int:
+  found = rt.frame(Addr, 1)
+  let status = readItem(packet, found)
+  if status == 0: cfRelease(found.load(Addr))
+  if status != 0 and status != notFound(): return status
+  asked = itemQuery(packet)
+  if asked.isNull(): return allocateFailed()
+  if status == 0:
+    changes = dictionaryCreate(rt.null(), 0, keyCallbacks(), valueCallbacks())
+    if changes.isNull():
+      now status = allocateFailed()
+    else:
+      dictionarySet(changes, valueDataKey(), secret)
+      now status = itemUpdate(asked, changes).to(int, wrap)
+      cfRelease(changes)
+  else:
+    dictionarySet(asked, valueDataKey(), secret)
+    now status = itemAdd(asked, rt.null()).to(int, wrap)
+  cfRelease(asked)
+  status
+
+// ---------------------------------------------------------------------
+// The entries.
+
+// `keychain.get(service, account)`: the status, and on errSecSuccess the
+// secret's copy (`keepSecret`).
+@export("lsc_keychain_get")
+@target("macos-arm64")
+fn getEntry(packet: Addr):
+  if not begin(packet): return
+  found = rt.frame(Addr, 1)
+  let status = readItem(packet, found)
+  if status == 0: now status = keepSecret(packet, found.load(Addr))
+  finish(packet, status, false)
+
+// On the keychain's thread, after `get` found the item: the CFData's
+// bytes copied into a mapping of their own, which the task's packet takes
+// with the result (56 the mapping, 64 the bytes, 72 their count) and
+// `lsc_keychain_release` zeroes and unmaps on the task's worker. The
+// CFData is released here, since only this thread calls CoreFoundation.
+// errSecAllocate when there is no memory for the copy. An empty secret
+// maps nothing.
+@target("macos-arm64")
+fn keepSecret(packet: Addr, data: Addr) -> int:
+  status = keepBytes(packet, dataBytes(data), dataLength(data))
+  cfRelease(data)
+  status
+
+// `keepSecret`'s copy of the `count` bytes at `bytes`: 0, or errSecAllocate.
+@target("macos-arm64")
+fn keepBytes(packet: Addr, bytes: Addr, count: int) -> int:
+  if count == 0:
+    packet.offset(56).store(Addr, rt.null())
+    packet.offset(64).store(Addr, noBytes())
+    packet.offset(72).store(int, 0)
+    return 0
+  copy = mapBytes(count)
+  if copy.isNull(): return allocateFailed()
+  rt.copy(copy, bytes, count.to(uint64, wrap))
+  packet.offset(56).store(Addr, copy)
+  packet.offset(64).store(Addr, copy)
+  packet.offset(72).store(int, count)
+  0
+
+// `keychain.set(service, account, secret)`: the status. This program's
+// calls run one at a time, but another program may add the item between
+// the read and the add (errSecDuplicateItem), remove it between the read
+// and the update (errSecItemNotFound), or replace or remove it during the
+// update (errSecInvalidRecord): then `set` reads again, up to three tries
+// in all.
+@export("lsc_keychain_set")
+@target("macos-arm64")
+fn setEntry(packet: Addr):
+  if not begin(packet): return
+  secret = dataCreate(rt.null(), packet.offset(32).load(Addr), packet.offset(40).load(int))
+  if secret.isNull():
+    finish(packet, allocateFailed(), true)
+    return
+  let status = storeItem(packet, secret)
+  let tries = 1
+  while (status == duplicate() or status == notFound() or status == invalidRecord()) and tries < 3:
+    now status = storeItem(packet, secret)
+    now tries = tries.add(1, wrap)
+  cfRelease(secret)
+  finish(packet, status, true)
+
+// `keychain.remove(service, account)`: the status; errSecItemNotFound
+// when no item was there.
+@export("lsc_keychain_remove")
+@target("macos-arm64")
+fn removeEntry(packet: Addr):
+  if not begin(packet): return
+  asked = itemQuery(packet)
+  if asked.isNull():
+    finish(packet, allocateFailed(), false)
+    return
+  status = itemDelete(asked).to(int, wrap)
+  cfRelease(asked)
+  finish(packet, status, false)
+
+// After `get`, on the task's worker, once the task has copied the secret:
+// its copy is zeroed, then unmapped, with raw system calls (`keepSecret`).
+@export("lsc_keychain_release")
+@target("macos-arm64")
+fn releaseEntry(packet: Addr):
+  copy = packet.offset(56).load(Addr)
+  if not copy.isNull():
+    unmapSecret(copy, packet.offset(72).load(int))
+    packet.offset(56).store(Addr, rt.null())
+    packet.offset(64).store(Addr, rt.null())
+
+// ---------------------------------------------------------------------
+// The keychain's thread: every foreign call runs on it, one at a time.
+//
+// A program's own threads are raw Mach threads whose TPIDRRO_EL0 points at
+// a block of LightScript's, and CoreFoundation, Security
+// and libSystem read their own thread state through that register. So no
+// thread of the program calls them. This one is libSystem's: `_start`
+// starts it (`lsc_keychain_start`, first: compiler/lsc2/units.lsc,
+// `Code.first`) before it points the main thread's register at
+// LightScript's block, while the main thread still holds what dyld gave
+// it. It runs for the life of the process, with every blockable signal
+// blocked, and makes every call into Apple's code after that: each entry,
+// the release of a found CFData, and a status's text. (Apple's code may
+// start threads of its own from it, which start with that mask, or
+// libdispatch's workqueue threads, which the kernel starts with every
+// asynchronous signal but SIGPIPE and SIGPROF blocked: the runtime ignores
+// SIGPIPE and handles no SIGPROF.) A thread that cannot start is not
+// started again: every call then fails. A forked child has no such thread,
+// and needs none: it runs only raw system calls, then `execve`.
+//
+// The two sides meet in this unit's globals, through atomics and raw
+// system calls only:
+// 1. A task's worker (`submit`, `leave`) maps the call's packet with mmap,
+//    queues it under the spin lock (`lsc_lock`, atomics only), and wakes
+//    the thread with `__ulock_wake` when it sleeps.
+// 2. The thread sleeps in `__ulock_wait` while the queue is empty, and
+//    runs each queued call in turn.
+// 3. Of the rest of the runtime, the thread calls the spin lock and
+//    runtime/darwin.lsc's raw system calls, which read no thread-local,
+//    and the tasks unit, which does, only on a block of LightScript's
+//    (`wakeTask`, `stopRequested`). The Rust lsc's runtime-units test
+//    checked both sides (`only_the_keychain_thread_calls_apples_code`);
+//    that check went with it.
+
+@extern("lsc_task_current")
+@target("macos-arm64")
+fn currentTask() -> Addr
+
+// The task's wait for its call, which a stop request ends, and the
+// thread's wake (runtime/tasks.lsc).
+@extern("lsc_task_wait_word")
+@target("macos-arm64")
+fn waitWord(word: Addr) -> int32
+
+@extern("lsc_task_notify")
+@target("macos-arm64")
+fn notifyWord(word: Addr)
+
+@extern("lsc_task_requested")
+@target("macos-arm64")
+fn taskRequested(job: Addr) -> int32
+
+// A callback on the task's worker, off the task's stack: `submit` and
+// `leave` run there, and call nothing of Apple's.
+@extern("lsc_system_call_worker")
+@target("macos-arm64")
+fn onWorker(callback: Addr, packet: Addr)
+
+@extern("lsc_scheduler_activity")
+@target("macos-arm64")
+fn schedulerActivity(change: int)
+
+@extern("lsc_lock")
+@target("macos-arm64")
+fn spinLock(word: Addr)
+
+@extern("lsc_unlock")
+@target("macos-arm64")
+fn spinUnlock(word: Addr)
+
+// runtime/darwin.lsc's raw system calls: each returns the result or a
+// negated errno, and reads no thread-local.
+@extern("lsc_sys_mmap")
+@target("macos-arm64")
+fn systemMap(
+  address: Addr
+  length: uint64
+  protection: int32
+  flags: int32
+  fd: int32
+  offset: int
+) -> int
+
+@extern("lsc_sys_munmap")
+@target("macos-arm64")
+fn systemUnmap(address: Addr, length: uint64) -> int
+
+@extern("lsc_sys_ulock_wait")
+@target("macos-arm64")
+fn wordWait(operation: uint32, address: Addr, value: uint64, timeout: uint32) -> int
+
+@extern("lsc_sys_ulock_wake")
+@target("macos-arm64")
+fn wordWake(operation: uint32, address: Addr, value: uint64) -> int
+
+// libSystem's, called only by `lsc_keychain_start`, on the main thread
+// before it leaves libSystem's state.
+@extern("pthread_create")
+@target("macos-arm64")
+fn threadCreate(thread: Addr, attributes: Addr, entry: Addr, argument: Addr) -> int32
+
+@extern("pthread_detach")
+@target("macos-arm64")
+fn threadDetach(thread: uint64) -> int32
+
+@extern("pthread_sigmask")
+@target("macos-arm64")
+fn signalMask(how: int32, set: Addr, old: Addr) -> int32
+
+// The spin lock over the queue, each packet's stage (376) and its task's
+// "over" word.
+@target("macos-arm64")
+fn queueLock() -> Addr:
+  rt.global(int32, 1, "lsc.keychain.lock")
+
+// The queue's first and last packets, linked at 368, under the lock.
+@target("macos-arm64")
+fn queueHead() -> Addr:
+  rt.global(Addr, 1, "lsc.keychain.head")
+
+@target("macos-arm64")
+fn queueTail() -> Addr:
+  rt.global(Addr, 1, "lsc.keychain.tail")
+
+// Under the lock: 1 while the thread sleeps, or is about to, on the wake
+// word, which `submit` then changes.
+@target("macos-arm64")
+fn threadAsleep() -> Addr:
+  rt.global(int32, 1, "lsc.keychain.asleep")
+
+@target("macos-arm64")
+fn wakeWord() -> Addr:
+  rt.global(uint32, 1, "lsc.keychain.wake")
+
+// The thread: 0 before `lsc_keychain_start`, 1 once it runs, 2 when it
+// could not start, with the errno in `threadFailure` of the call that
+// failed, which `threadFailedCall` names: 0 pthread_create, 1
+// pthread_sigmask.
+@target("macos-arm64")
+fn threadState() -> Addr:
+  rt.global(int32, 1, "lsc.keychain.state")
+
+@target("macos-arm64")
+fn threadFailure() -> Addr:
+  rt.global(int32, 1, "lsc.keychain.failure")
+
+@target("macos-arm64")
+fn threadFailedCall() -> Addr:
+  rt.global(int32, 1, "lsc.keychain.failed_call")
+
+// The block the thread's TPIDRRO_EL0 points at while it runs the tasks
+// unit's wake: zeroed, as a new thread's block is, and 2048 words, the
+// size the Rust lsc gave the main thread's block (`@lsc.main_block`, in
+// its code generator, which went with it).
+// lsc2 sizes its own main-thread block otherwise.
+@target("macos-arm64")
+fn taskBlock() -> Addr:
+  rt.alignedGlobal(uint64, 2048, "lsc.keychain.block", 64)
+
+// A found secret with no bytes: they are read from here.
+@target("macos-arm64")
+fn noBytes() -> Addr:
+  rt.global(uint64, 1, "lsc.keychain.no_bytes")
+
+// From `_start`, first, on the main thread while it still holds libSystem's
+// thread state (lsc2's `_start` calls `lsc_keychain_start` first:
+// compiler/lsc2/units.lsc, `Code.first`): the keychain's thread, made by
+// pthread_create with every blockable signal blocked, so that it starts
+// with them blocked. LightScript's signal handlers then never run on it, and a
+// thread Security starts from it starts with them blocked too. The main
+// thread's own mask is then as it was.
+@export("lsc_keychain_start")
+@target("macos-arm64")
+fn keychainStart():
+  startThread(1, rt.null())
+
+// The start, with pthread_sigmask's `how` and pthread_create's attributes:
+// SIG_BLOCK (1) and none.
+// A mask that cannot be set is a failed start, as a thread that cannot be
+// made is: no thread runs with the program's signals unblocked, and
+// every call fails at once (`submit`).
+@target("macos-arm64")
+fn startThread(how: int32, attributes: Addr):
+  every = rt.frame(uint32, 1)
+  every.store(uint32, 4294967295)
+  before = rt.frame(uint32, 1)
+  before.store(uint32, 0)
+  masked = signalMask(how, every, before)
+  if masked != 0:
+    failedStart(masked, 1)
+    return
+  thread = rt.frame(uint64, 1)
+  failure = threadCreate(thread, attributes, rt.function(keychainMain), rt.null())
+  signalMask(3, before, rt.null())
+  if failure != 0:
+    failedStart(failure, 0)
+    return
+  threadDetach(thread.load(uint64))
+  threadState().store(int32, 1, release)
+
+// A start that failed with `code`, the errno of the call `call` names
+// (`threadFailedCall`).
+@target("macos-arm64")
+fn failedStart(code: int32, call: int32):
+  threadFailure().store(int32, code)
+  threadFailedCall().store(int32, call)
+  threadState().store(int32, 2, release)
+
+// `keychain.*`'s call, from the generated code, on the task's stack, with
+// `frame`, the task's packet: `entry` runs on the keychain's thread with a
+// copy, and the task waits until the call is over, or until it is asked
+// to stop. A caller outside a task (a component's own thread) waits until
+// the call is over.
+@export("lsc_keychain_call")
+@target("macos-arm64")
+fn keychainCall(entry: Addr, frame: Addr):
+  frame.offset(352).store(int32, 0, release)
+  frame.offset(360).store(Addr, entry)
+  frame.offset(368).store(Addr, rt.null())
+  frame.offset(376).store(Addr, currentTask())
+  onWorker(rt.function(submit), frame)
+  if waitWord(frame.offset(352)) == 0: onWorker(rt.function(leave), frame)
+  schedulerActivity(-1)
+
+// On the task's worker: the unit's packet, with copies of the service,
+// the account and the secret, joins the queue, and the thread wakes if it
+// sleeps. The call counts as the scheduler's outside activity until its
+// task leaves the wait, so a task that waits for it is never taken for a
+// deadlock. With no thread, or no memory for the packet, the call is over
+// at once: "keychain: cannot start the keychain's thread (pthread_create,
+// <errno>)", or pthread_sigmask's, or errSecAllocate.
+@target("macos-arm64")
+fn submit(frame: Addr):
+  schedulerActivity(1)
+  if threadState().load(int32, acquire) != 1:
+    failure = threadFailure().load(int32)
+    // ESRCH (3) when `_start` never started the thread, which only a
+    // compiler that left out the start can do.
+    frame.offset(48).store(int, if failure == 0: 3 else: int(failure))
+    if threadFailedCall().load(int32) == 1:
+      describeNamed(frame, noThreadText(), 34, maskName(), 15, 0)
+    else:
+      describeNamed(frame, noThreadText(), 34, threadName(), 14, 0)
+    frame.offset(352).store(int32, 1, release)
+    return
+  packet = copyCall(frame)
+  if packet.isNull():
+    frame.offset(48).store(int, allocateFailed())
+    describeNamed(frame, allocateText(), 13, allocateName(), 14, 0)
+    frame.offset(352).store(int32, 1, release)
+    return
+  frame.offset(368).store(Addr, packet)
+  spinLock(queueLock())
+  last = queueTail().load(Addr)
+  if last.isNull(): queueHead().store(Addr, packet) else: last.offset(368).store(Addr, packet)
+  queueTail().store(Addr, packet)
+  asleep = threadAsleep().load(int32) != 0
+  if asleep:
+    threadAsleep().store(int32, 0)
+    wakeWord().store(uint32, wakeWord().load(uint32).add(1, wrap))
+  spinUnlock(queueLock())
+  // UL_COMPARE_AND_WAIT (1): one waiter, the thread.
+  if asleep:
+    wordWake(1, wakeWord(), 0)
+
+// `bytes` bytes of new, zeroed memory (mmap, 197: PROT_READ | PROT_WRITE,
+// MAP_PRIVATE | MAP_ANON), or null. Both sides may map and unmap: each is
+// one system call.
+@target("macos-arm64")
+fn mapBytes(bytes: int) -> Addr:
+  mapped = systemMap(rt.null(), bytes.to(uint64, wrap), 3, 4098, -1, 0)
+  if mapped < 0: return rt.null()
+  rt.address(mapped.to(uint64, wrap))
+
+// `count` bytes at `at` set to 0, by stores the compiler keeps.
+@target("macos-arm64")
+fn zero(at: Addr, count: int):
+  let index = 0
+  while index < count:
+    at.offset(index).storeVolatile(uint8, 0)
+    now index = index.add(1, wrap)
+
+// A found secret's copy (`keepSecret`): zeroed, then unmapped.
+@target("macos-arm64")
+fn unmapSecret(copy: Addr, count: int):
+  zero(copy, count)
+  systemUnmap(copy, count.to(uint64, wrap))
+
+// The unit's packet for the task's: its fields, with the names and the
+// secret copied after them. Null when there is no memory.
+@target("macos-arm64")
+fn copyCall(frame: Addr) -> Addr:
+  names = frame.offset(8).load(int).add(frame.offset(24).load(int), wrap)
+  size = names.add(frame.offset(40).load(int), wrap).add(392, wrap)
+  packet = mapBytes(size)
+  if packet.isNull(): return rt.null()
+  let at = copyText(packet, 392, frame, 0)
+  now at = copyText(packet, at, frame, 16)
+  copyText(packet, at, frame, 32)
+  packet.offset(48).store(int, 0)
+  packet.offset(56).store(Addr, rt.null())
+  packet.offset(352).store(Addr, frame.offset(360).load(Addr))
+  packet.offset(360).store(Addr, frame.offset(376).load(Addr))
+  packet.offset(368).store(Addr, rt.null())
+  packet.offset(376).store(int32, 0)
+  packet.offset(384).store(Addr, frame)
+  packet
+
+// The text whose bytes and count are at `field` of the task's packet,
+// copied into the unit's packet at `at`, and that field set to the copy:
+// the copy's end.
+@target("macos-arm64")
+fn copyText(packet: Addr, at: int, frame: Addr, field: int) -> int:
+  count = frame.offset(field.add(8, wrap)).load(int)
+  copy = packet.offset(at)
+  rt.copy(copy, frame.offset(field).load(Addr), count.to(uint64, wrap))
+  packet.offset(field).store(Addr, copy)
+  packet.offset(field.add(8, wrap)).store(int, count)
+  at.add(count, wrap)
+
+// On the task's worker, once the task was asked to stop in its wait. A
+// call over meanwhile keeps its result. Else a call still queued leaves
+// the queue and never runs, and its packet is freed here; a running call
+// is left to the thread, which frees its packet when securityd answers.
+// Then the task stops at its check after the call, and never reads the
+// errSecUserCanceled left in its packet.
+@target("macos-arm64")
+fn leave(frame: Addr):
+  packet = frame.offset(368).load(Addr)
+  spinLock(queueLock())
+  if frame.offset(352).load(int32, acquire) != 0:
+    spinUnlock(queueLock())
+    return
+  queued = packet.offset(376).load(int32) == 0
+  if queued: unlink(packet) else: packet.offset(376).store(int32, 2)
+  spinUnlock(queueLock())
+  if queued: freePacket(packet)
+  frame.offset(48).store(int, -128)
+  describeNamed(frame, cancelledText(), 25, cancelledName(), 18, 3)
+
+// Under the lock: `packet` leaves the queue.
+@target("macos-arm64")
+fn unlink(packet: Addr):
+  let before = rt.null()
+  let at = queueHead().load(Addr)
+  while not at.isNull():
+    next = at.offset(368).load(Addr)
+    if at.same(packet):
+      if before.isNull(): queueHead().store(Addr, next) else: before.offset(368).store(Addr, next)
+      if queueTail().load(Addr).same(packet): queueTail().store(Addr, before)
+      return
+    now before = at
+    now at = next
+
+// The thread: each queued call in turn, and a sleep while there is none.
+@target("macos-arm64")
+fn keychainMain(argument: Addr) -> Addr:
+  spinLock(queueLock())
+  while true:
+    packet = queueHead().load(Addr)
+    if packet.isNull():
+      // Asleep while the wake word holds what it held under the lock: a
+      // `submit` that changes it after the unlock ends the wait at once.
+      threadAsleep().store(int32, 1)
+      seen = wakeWord().load(uint32)
+      spinUnlock(queueLock())
+      wordWait(1, wakeWord(), uint64(seen), 0)
+      spinLock(queueLock())
+      continue
+    next = packet.offset(368).load(Addr)
+    queueHead().store(Addr, next)
+    if next.isNull(): queueTail().store(Addr, rt.null())
+    // A queued packet's task still waits in `keychainCall`, which it leaves
+    // only through `leave`, under this lock: its record is there to read.
+    job = packet.offset(360).load(Addr)
+    stopping = not job.isNull() and stopRequested(job)
+    packet.offset(376).store(int32, 1)
+    spinUnlock(queueLock())
+    // A task asked to stop before its call's turn: the call does not run.
+    if stopping:
+      packet.offset(48).store(int, -128)
+      describe(packet)
+    else:
+      packet.offset(352).load(Addr).call(unit, packet)
+    complete(packet)
+    spinLock(queueLock())
+  rt.null()
+
+// On the thread: the call is over. Unless its task left, the result moves
+// to the task's packet (a found secret's copy with it) and the task runs
+// again. Then the unit's packet is freed; a left call's with its copy.
+@target("macos-arm64")
+fn complete(packet: Addr):
+  spinLock(queueLock())
+  left = packet.offset(376).load(int32) == 2
+  frame = packet.offset(384).load(Addr)
+  if not left:
+    rt.copy(frame.offset(48), packet.offset(48), 304)
+    frame.offset(352).store(int32, 1, release)
+  spinUnlock(queueLock())
+  if left:
+    discard(packet)
+    return
+  // The task may have gone on already: the wake reads only the address.
+  wakeTask(frame.offset(352))
+  freePacket(packet)
+
+// On the thread, the two calls into the tasks unit, whose code reads
+// LightScript's thread-locals at TPIDRRO_EL0, which here holds libSystem's
+// thread state. So for each call the register points at the unit's own
+// block (`taskBlock`), and then back at libSystem's before the thread
+// calls Apple's code again. The block is this thread's alone, zeroed, with
+// a thread block's layout: there the thread runs no task, as an I/O thread
+// runs none, so the wake queues the task for its own worker
+// (`makeRunnable`). That holds while the tasks unit treats a zeroed block
+// as a thread that runs no task, which it does for every thread it starts.
+// Every blockable signal is blocked on this thread, so no handler runs
+// under either register.
+//
+// The task waiting on `word` runs again. It is called after the "over"
+// word is set, so the task may already have gone on, and the program may
+// have ended its scheduler (`schedulerRun` runs once, in `main`): the wake
+// then finds no hook (`lsc_task_notify` checks it) or touches only the
+// scheduler's static words, and the process's exit ends this thread.
+@target("macos-arm64")
+fn wakeTask(word: Addr):
+  home = threadPointer()
+  setThreadPointer(taskBlock().word())
+  notifyWord(word)
+  setThreadPointer(home)
+
+// Whether the task `job`, which waits in `keychainCall`, was asked to stop.
+@target("macos-arm64")
+fn stopRequested(job: Addr) -> bool:
+  home = threadPointer()
+  setThreadPointer(taskBlock().word())
+  requested = taskRequested(job) != 0
+  setThreadPointer(home)
+  requested
+
+// This thread's TPIDRRO_EL0.
+@target("macos-arm64")
+fn threadPointer() -> uint64:
+  asm arm64 -> uint64 in x0:
+    "mrs x0, tpidrro_el0"
+    clobber memory
+
+// Points this thread's TPIDRRO_EL0 at `block`, as runtime/darwin.lsc's
+// `threadBlockSet` does: the arm64 platform call (x16 0x80000000) with x3
+// 2, libsyscall's `_thread_set_tsd_base`. (That export is internal to the
+// program's module, which this unit links beside.)
+@target("macos-arm64")
+fn setThreadPointer(block: uint64):
+  asm arm64:
+    "svc #0x80"
+    use x16 = 2147483648
+    use x0 = block.to(int, wrap)
+    use x3 = 2
+    clobber x0, x1, x16, x17, cc, memory
+
+// The unit's packet of a call whose task left, with its secret's copy, if
+// any.
+@target("macos-arm64")
+fn discard(packet: Addr):
+  copy = packet.offset(56).load(Addr)
+  if not copy.isNull(): unmapSecret(copy, packet.offset(72).load(int))
+  freePacket(packet)
+
+// The unit's packet, its copies zeroed first: the secret is among them.
+@target("macos-arm64")
+fn freePacket(packet: Addr):
+  names = packet.offset(8).load(int).add(packet.offset(24).load(int), wrap)
+  count = names.add(packet.offset(40).load(int), wrap)
+  zero(packet.offset(392), count)
+  systemUnmap(packet, count.add(392, wrap).to(uint64, wrap))
+
+// ---------------------------------------------------------------------
+// The texts, UTF-8, each with its count of bytes.
+
+// "keychain: " (10 bytes).
+@target("macos-arm64")
+fn prefixText() -> Addr:
+  rt.table(uint8, [107, 101, 121, 99, 104, 97, 105, 110, 58, 32])
+
+// "keychain: the service name is empty" (35 bytes).
+@target("macos-arm64")
+fn emptyServiceText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      107
+      101
+      121
+      99
+      104
+      97
+      105
+      110
+      58
+      32
+      116
+      104
+      101
+      32
+      115
+      101
+      114
+      118
+      105
+      99
+      101
+      32
+      110
+      97
+      109
+      101
+      32
+      105
+      115
+      32
+      101
+      109
+      112
+      116
+      121
+    ]
+  )
+
+// "keychain: the service name contains a NUL byte" (46 bytes).
+@target("macos-arm64")
+fn nulServiceText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      107
+      101
+      121
+      99
+      104
+      97
+      105
+      110
+      58
+      32
+      116
+      104
+      101
+      32
+      115
+      101
+      114
+      118
+      105
+      99
+      101
+      32
+      110
+      97
+      109
+      101
+      32
+      99
+      111
+      110
+      116
+      97
+      105
+      110
+      115
+      32
+      97
+      32
+      78
+      85
+      76
+      32
+      98
+      121
+      116
+      101
+    ]
+  )
+
+// "keychain: the account name contains a NUL byte" (46 bytes).
+@target("macos-arm64")
+fn nulAccountText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      107
+      101
+      121
+      99
+      104
+      97
+      105
+      110
+      58
+      32
+      116
+      104
+      101
+      32
+      97
+      99
+      99
+      111
+      117
+      110
+      116
+      32
+      110
+      97
+      109
+      101
+      32
+      99
+      111
+      110
+      116
+      97
+      105
+      110
+      115
+      32
+      97
+      32
+      78
+      85
+      76
+      32
+      98
+      121
+      116
+      101
+    ]
+  )
+
+// "cannot start the keychain's thread" (34 bytes).
+@target("macos-arm64")
+fn noThreadText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      99
+      97
+      110
+      110
+      111
+      116
+      32
+      115
+      116
+      97
+      114
+      116
+      32
+      116
+      104
+      101
+      32
+      107
+      101
+      121
+      99
+      104
+      97
+      105
+      110
+      39
+      115
+      32
+      116
+      104
+      114
+      101
+      97
+      100
+    ]
+  )
+
+// "pthread_create" (14 bytes).
+@target("macos-arm64")
+fn threadName() -> Addr:
+  rt.table(uint8, [112, 116, 104, 114, 101, 97, 100, 95, 99, 114, 101, 97, 116, 101])
+
+// "pthread_sigmask" (15 bytes).
+@target("macos-arm64")
+fn maskName() -> Addr:
+  rt.table(uint8, [112, 116, 104, 114, 101, 97, 100, 95, 115, 105, 103, 109, 97, 115, 107])
+
+// "this program is not on the item's access list; to the keychain, each build of a program is a new program" (104 bytes).
+@target("macos-arm64")
+fn authFailedText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      116
+      104
+      105
+      115
+      32
+      112
+      114
+      111
+      103
+      114
+      97
+      109
+      32
+      105
+      115
+      32
+      110
+      111
+      116
+      32
+      111
+      110
+      32
+      116
+      104
+      101
+      32
+      105
+      116
+      101
+      109
+      39
+      115
+      32
+      97
+      99
+      99
+      101
+      115
+      115
+      32
+      108
+      105
+      115
+      116
+      59
+      32
+      116
+      111
+      32
+      116
+      104
+      101
+      32
+      107
+      101
+      121
+      99
+      104
+      97
+      105
+      110
+      44
+      32
+      101
+      97
+      99
+      104
+      32
+      98
+      117
+      105
+      108
+      100
+      32
+      111
+      102
+      32
+      97
+      32
+      112
+      114
+      111
+      103
+      114
+      97
+      109
+      32
+      105
+      115
+      32
+      97
+      32
+      110
+      101
+      119
+      32
+      112
+      114
+      111
+      103
+      114
+      97
+      109
+    ]
+  )
+
+// "the keychain is locked, or the item needs a prompt, and keychain calls never prompt" (83 bytes).
+@target("macos-arm64")
+fn interactionText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      116
+      104
+      101
+      32
+      107
+      101
+      121
+      99
+      104
+      97
+      105
+      110
+      32
+      105
+      115
+      32
+      108
+      111
+      99
+      107
+      101
+      100
+      44
+      32
+      111
+      114
+      32
+      116
+      104
+      101
+      32
+      105
+      116
+      101
+      109
+      32
+      110
+      101
+      101
+      100
+      115
+      32
+      97
+      32
+      112
+      114
+      111
+      109
+      112
+      116
+      44
+      32
+      97
+      110
+      100
+      32
+      107
+      101
+      121
+      99
+      104
+      97
+      105
+      110
+      32
+      99
+      97
+      108
+      108
+      115
+      32
+      110
+      101
+      118
+      101
+      114
+      32
+      112
+      114
+      111
+      109
+      112
+      116
+    ]
+  )
+
+// "this program may not change or remove the item" (46 bytes).
+@target("macos-arm64")
+fn ownerEditText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      116
+      104
+      105
+      115
+      32
+      112
+      114
+      111
+      103
+      114
+      97
+      109
+      32
+      109
+      97
+      121
+      32
+      110
+      111
+      116
+      32
+      99
+      104
+      97
+      110
+      103
+      101
+      32
+      111
+      114
+      32
+      114
+      101
+      109
+      111
+      118
+      101
+      32
+      116
+      104
+      101
+      32
+      105
+      116
+      101
+      109
+    ]
+  )
+
+// "the request was cancelled" (25 bytes).
+@target("macos-arm64")
+fn cancelledText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      116
+      104
+      101
+      32
+      114
+      101
+      113
+      117
+      101
+      115
+      116
+      32
+      119
+      97
+      115
+      32
+      99
+      97
+      110
+      99
+      101
+      108
+      108
+      101
+      100
+    ]
+  )
+
+// "the program lacks a required entitlement" (40 bytes).
+@target("macos-arm64")
+fn entitlementText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      116
+      104
+      101
+      32
+      112
+      114
+      111
+      103
+      114
+      97
+      109
+      32
+      108
+      97
+      99
+      107
+      115
+      32
+      97
+      32
+      114
+      101
+      113
+      117
+      105
+      114
+      101
+      100
+      32
+      101
+      110
+      116
+      105
+      116
+      108
+      101
+      109
+      101
+      110
+      116
+    ]
+  )
+
+// "there is no default keychain" (28 bytes).
+@target("macos-arm64")
+fn noDefaultText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      116
+      104
+      101
+      114
+      101
+      32
+      105
+      115
+      32
+      110
+      111
+      32
+      100
+      101
+      102
+      97
+      117
+      108
+      116
+      32
+      107
+      101
+      121
+      99
+      104
+      97
+      105
+      110
+    ]
+  )
+
+// "the keychain does not exist" (27 bytes).
+@target("macos-arm64")
+fn noSuchText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      116
+      104
+      101
+      32
+      107
+      101
+      121
+      99
+      104
+      97
+      105
+      110
+      32
+      100
+      111
+      101
+      115
+      32
+      110
+      111
+      116
+      32
+      101
+      120
+      105
+      115
+      116
+    ]
+  )
+
+// "no keychain is available" (24 bytes).
+@target("macos-arm64")
+fn notAvailableText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      110
+      111
+      32
+      107
+      101
+      121
+      99
+      104
+      97
+      105
+      110
+      32
+      105
+      115
+      32
+      97
+      118
+      97
+      105
+      108
+      97
+      98
+      108
+      101
+    ]
+  )
+
+// "the item already exists" (23 bytes).
+@target("macos-arm64")
+fn duplicateText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      116
+      104
+      101
+      32
+      105
+      116
+      101
+      109
+      32
+      97
+      108
+      114
+      101
+      97
+      100
+      121
+      32
+      101
+      120
+      105
+      115
+      116
+      115
+    ]
+  )
+
+// "a parameter is not valid" (24 bytes).
+@target("macos-arm64")
+fn paramText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      97
+      32
+      112
+      97
+      114
+      97
+      109
+      101
+      116
+      101
+      114
+      32
+      105
+      115
+      32
+      110
+      111
+      116
+      32
+      118
+      97
+      108
+      105
+      100
+    ]
+  )
+
+// "out of memory" (13 bytes).
+@target("macos-arm64")
+fn allocateText() -> Addr:
+  rt.table(uint8, [111, 117, 116, 32, 111, 102, 32, 109, 101, 109, 111, 114, 121])
+
+// "the item was not found" (22 bytes).
+@target("macos-arm64")
+fn notFoundText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      116
+      104
+      101
+      32
+      105
+      116
+      101
+      109
+      32
+      119
+      97
+      115
+      32
+      110
+      111
+      116
+      32
+      102
+      111
+      117
+      110
+      100
+    ]
+  )
+
+// "another program changed the item during the call" (48 bytes).
+@target("macos-arm64")
+fn invalidRecordText() -> Addr:
+  rt.table(
+    uint8,
+    [
+      97
+      110
+      111
+      116
+      104
+      101
+      114
+      32
+      112
+      114
+      111
+      103
+      114
+      97
+      109
+      32
+      99
+      104
+      97
+      110
+      103
+      101
+      100
+      32
+      116
+      104
+      101
+      32
+      105
+      116
+      101
+      109
+      32
+      100
+      117
+      114
+      105
+      110
+      103
+      32
+      116
+      104
+      101
+      32
+      99
+      97
+      108
+      108
+    ]
+  )
+
+// "errSecInvalidRecord" (19 bytes).
+@target("macos-arm64")
+fn invalidRecordName() -> Addr:
+  rt.table(
+    uint8,
+    [101, 114, 114, 83, 101, 99, 73, 110, 118, 97, 108, 105, 100, 82, 101, 99, 111, 114, 100]
+  )
+
+// "the call failed" (15 bytes).
+@target("macos-arm64")
+fn failedText() -> Addr:
+  rt.table(uint8, [116, 104, 101, 32, 99, 97, 108, 108, 32, 102, 97, 105, 108, 101, 100])
+
+// "errSecAuthFailed" (16 bytes).
+@target("macos-arm64")
+fn authFailedName() -> Addr:
+  rt.table(uint8, [101, 114, 114, 83, 101, 99, 65, 117, 116, 104, 70, 97, 105, 108, 101, 100])
+
+// "errSecInteractionNotAllowed" (27 bytes).
+@target("macos-arm64")
+fn interactionName() -> Addr:
+  rt.table(
+    uint8,
+    [
+      101
+      114
+      114
+      83
+      101
+      99
+      73
+      110
+      116
+      101
+      114
+      97
+      99
+      116
+      105
+      111
+      110
+      78
+      111
+      116
+      65
+      108
+      108
+      111
+      119
+      101
+      100
+    ]
+  )
+
+// "errSecInvalidOwnerEdit" (22 bytes).
+@target("macos-arm64")
+fn ownerEditName() -> Addr:
+  rt.table(
+    uint8,
+    [
+      101
+      114
+      114
+      83
+      101
+      99
+      73
+      110
+      118
+      97
+      108
+      105
+      100
+      79
+      119
+      110
+      101
+      114
+      69
+      100
+      105
+      116
+    ]
+  )
+
+// "errSecUserCanceled" (18 bytes).
+@target("macos-arm64")
+fn cancelledName() -> Addr:
+  rt.table(
+    uint8,
+    [101, 114, 114, 83, 101, 99, 85, 115, 101, 114, 67, 97, 110, 99, 101, 108, 101, 100]
+  )
+
+// "errSecMissingEntitlement" (24 bytes).
+@target("macos-arm64")
+fn entitlementName() -> Addr:
+  rt.table(
+    uint8,
+    [
+      101
+      114
+      114
+      83
+      101
+      99
+      77
+      105
+      115
+      115
+      105
+      110
+      103
+      69
+      110
+      116
+      105
+      116
+      108
+      101
+      109
+      101
+      110
+      116
+    ]
+  )
+
+// "errSecNoDefaultKeychain" (23 bytes).
+@target("macos-arm64")
+fn noDefaultName() -> Addr:
+  rt.table(
+    uint8,
+    [
+      101
+      114
+      114
+      83
+      101
+      99
+      78
+      111
+      68
+      101
+      102
+      97
+      117
+      108
+      116
+      75
+      101
+      121
+      99
+      104
+      97
+      105
+      110
+    ]
+  )
+
+// "errSecNoSuchKeychain" (20 bytes).
+@target("macos-arm64")
+fn noSuchName() -> Addr:
+  rt.table(
+    uint8,
+    [101, 114, 114, 83, 101, 99, 78, 111, 83, 117, 99, 104, 75, 101, 121, 99, 104, 97, 105, 110]
+  )
+
+// "errSecNotAvailable" (18 bytes).
+@target("macos-arm64")
+fn notAvailableName() -> Addr:
+  rt.table(
+    uint8,
+    [101, 114, 114, 83, 101, 99, 78, 111, 116, 65, 118, 97, 105, 108, 97, 98, 108, 101]
+  )
+
+// "errSecDuplicateItem" (19 bytes).
+@target("macos-arm64")
+fn duplicateName() -> Addr:
+  rt.table(
+    uint8,
+    [101, 114, 114, 83, 101, 99, 68, 117, 112, 108, 105, 99, 97, 116, 101, 73, 116, 101, 109]
+  )
+
+// "errSecParam" (11 bytes).
+@target("macos-arm64")
+fn paramName() -> Addr:
+  rt.table(uint8, [101, 114, 114, 83, 101, 99, 80, 97, 114, 97, 109])
+
+// "errSecAllocate" (14 bytes).
+@target("macos-arm64")
+fn allocateName() -> Addr:
+  rt.table(uint8, [101, 114, 114, 83, 101, 99, 65, 108, 108, 111, 99, 97, 116, 101])
+
+// "errSecItemNotFound" (18 bytes).
+@target("macos-arm64")
+fn notFoundName() -> Addr:
+  rt.table(
+    uint8,
+    [101, 114, 114, 83, 101, 99, 73, 116, 101, 109, 78, 111, 116, 70, 111, 117, 110, 100]
+  )
+
+// "OSStatus" (8 bytes).
+@target("macos-arm64")
+fn statusName() -> Addr:
+  rt.table(uint8, [79, 83, 83, 116, 97, 116, 117, 115])

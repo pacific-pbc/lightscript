@@ -1,0 +1,516 @@
+// A GPU compute example:
+// the plane sweep of stage 0 (plane_sweep.lsc) as three `gpu` kernel runs
+// per frame, timed against 33 ms per 720p frame. The working image is 960
+// by 960 pixels, 921,600 pixels, the same count as 1280 by 720. Results:
+// docs/g2-gpu-sweep.md.
+//
+// Run from a directory whose `data/` holds `RR_CC.png` for the grid views,
+// as for plane_sweep.lsc. Build it with `--memory 4_gib`: the CPU reference
+// and the packed views need more than the default 64 MiB. It writes
+// `sweep_gpu.png`, checks it byte for byte against the CPU sweep of
+// plane_sweep.lsc, and prints the times.
+
+// The side of the square working image, in pixels.
+fn side() -> int in 1..4096:
+  960
+
+// The farthest candidate disparity, and the cost window's radius, as in
+// stage 0's `sweep_window.png`.
+fn reach() -> int in 0..12:
+  12
+
+fn radius() -> int in 0..3:
+  2
+
+struct Spot:
+  name: str
+  dx: int in -1..1
+  dy: int in -1..1
+
+struct View:
+  pixels: Bytes
+  dx: int in -1..1
+  dy: int in -1..1
+
+struct SweepError:
+  message: str
+
+// The direction of view `v`'s grid offset, in the order of `spots` in
+// `main`.
+gpu fn dxOf(v: int in 0..7) -> int in -1..1:
+  if v == 0 or v == 3 or v == 5: -1 elif v == 1 or v == 6: 0 else: 1
+
+gpu fn dyOf(v: int in 0..7) -> int in -1..1:
+  if v <= 2: -1 elif v <= 4: 0 else: 1
+
+// The kernels keep every value in a range that fits 32 bits, since a plain
+// `int` is a 64-bit `long` on the GPU. Each `.min` and `.max` below only
+// restates a bound the arithmetic already keeps, so the checker can prove
+// the range; none of them changes a value.
+gpu fn clampTo(v: int in -65536..16777216, n: int in 1..4096) -> int in 0..4095:
+  if v < 0: 0 elif v >= n: n - 1 else: v.min(4095)
+
+// View `v`'s pixel at `(x, y)`, with the edges extended, its first three
+// channels packed as `c0`, `c1 << 8` and `c2 << 16`. The views are the
+// decoder's BGRA bytes, one view after another, `n * n * 4` bytes each (a
+// `GpuBuffer<uint8>`; BGRA as a camera delivers it).
+gpu fn pixelAt(
+  views: GpuBuffer<uint8>
+  v: int in 0..7
+  x: int in -64..4159
+  y: int in -64..4159
+  n: int in 1..4096
+) -> uint32:
+  at = ((v * n + clampTo(y, n)) * n + clampTo(x, n)) * 4
+  r = (views.get(at) ?: 0).to(uint32, wrap)
+  g = (views.get(at + 1) ?: 0).to(uint32, wrap)
+  b = (views.get(at + 2) ?: 0).to(uint32, wrap)
+  r.bitOr(g.shiftLeft(8, wrap)).bitOr(b.shiftLeft(16, wrap))
+
+// The channel `c` of a packed pixel.
+gpu fn channelOf(pixel: uint32, c: int in 0..2) -> int in 0..255:
+  shift: uint32 = if c == 0: 0 elif c == 1: 8 else: 16
+  pixel.shiftRight(shift).bitAnd(255).min(255).to(int, saturate)
+
+// 64 times the variance of eight samples, from their sum and their sum of
+// squares.
+gpu fn spread(sum: int in 0..2040, sum_sq: int in 0..520200) -> int in -4161600..4161600:
+  sum_sq * 8 - sum * sum
+
+// A pixel's cost at disparity `k`: the sum over its three channels of 64
+// times the variance of the eight views' samples.
+gpu fn costAt(
+  views: GpuBuffer<uint8>
+  x: int in 0..4095
+  y: int in 0..4095
+  k: int in -12..12
+  n: int in 1..4096
+) -> int in -12484800..12484800:
+  let sr: int in 0..2040 = 0
+  let sg: int in 0..2040 = 0
+  let sb: int in 0..2040 = 0
+  let qr: int in 0..520200 = 0
+  let qg: int in 0..520200 = 0
+  let qb: int in 0..520200 = 0
+  let v: int in 0..8 = 0
+  while v < 8:
+    w = v.min(7)
+    sx = x + dxOf(w) * k
+    sy = y + dyOf(w) * k
+    pixel = pixelAt(views, w, sx, sy, n)
+    r = channelOf(pixel, 0)
+    g = channelOf(pixel, 1)
+    b = channelOf(pixel, 2)
+    now sr = (sr + r).min(2040)
+    now sg = (sg + g).min(2040)
+    now sb = (sb + b).min(2040)
+    now qr = (qr + r * r).min(520200)
+    now qg = (qg + g * g).min(520200)
+    now qb = (qb + b * b).min(520200)
+    now v = (v + 1).min(8)
+  spread(sr, qr) + spread(sg, qg) + spread(sb, qb)
+
+// The mean of the eight views' samples of channel `c` at disparity `k`.
+gpu fn meanAt(
+  views: GpuBuffer<uint8>
+  x: int in 0..4095
+  y: int in 0..4095
+  k: int in -12..12
+  c: int in 0..2
+  n: int in 1..4096
+) -> int in 0..255:
+  let sum: int in 0..2040 = 0
+  let v: int in 0..8 = 0
+  while v < 8:
+    w = v.min(7)
+    now sum = (sum + channelOf(pixelAt(views, w, x + dxOf(w) * k, y + dyOf(w) * k, n), c)).min(2040)
+    now v = (v + 1).min(8)
+  sum / 8
+
+// Pass 1: each pixel's cost at every disparity `k` in `-reach..reach`, in
+// slots `p * 25 + (k + 12)`. One run covers every disparity, so the sweep
+// takes two kernel runs, not two per disparity.
+gpu fn planeCosts(
+  i: uint32
+  views: GpuBuffer<uint8>
+  n: int in 1..4096
+  reach: int in 0..12
+  mut costs: GpuBuffer<int32>
+):
+  p = i.to(int64, wrap)
+  if p >= n * n: return
+  q = i.min(16777215).to(int, saturate)
+  x = q % n
+  y = (q / n).min(4095)
+  at = p * 25
+  let slot: int in 0..25 = 12 - reach
+  while slot <= 12 + reach:
+    s = slot.min(24)
+    now costs.set(at + s, costAt(views, x, y, s - 12, n).to(int32, saturate))
+    now slot = (slot + 1).min(25)
+
+// Pass 2: each pixel's cost at every disparity, summed along its row over
+// the window's width, in the same slots. With pass 3's sum down the
+// column, it gives the window sum with 2 * (2 * radius + 1) reads per
+// disparity, not (2 * radius + 1)^2.
+gpu fn rowSums(
+  i: uint32
+  costs: GpuBuffer<int32>
+  n: int in 1..4096
+  reach: int in 0..12
+  radius: int in 0..3
+  mut rows: GpuBuffer<int32>
+):
+  p = i.to(int64, wrap)
+  if p >= n * n: return
+  q = i.min(16777215).to(int, saturate)
+  x = q % n
+  y = (q / n).min(4095)
+  at = p * 25
+  let slot: int in 0..25 = 12 - reach
+  while slot <= 12 + reach:
+    s = slot.min(24)
+    // At most 7 cells of at most 12,484,800 each.
+    let total: int in -87393600..87393600 = 0
+    let dx: int in -3..4 = 0 - radius
+    while dx <= radius:
+      cell = costs.get((y * n + clampTo(x + dx, n)) * 25 + s) ?: 0
+      now total = (
+        total
+        + cell.max(-12484800).min(12484800).to(int, saturate)
+      ).max(-87393600).min(87393600)
+      now dx = (dx + 1).min(4)
+    now rows.set(at + s, total.to(int32, saturate))
+    now slot = (slot + 1).min(25)
+
+// Pass 3: each pixel keeps the first disparity, from `-reach` up, whose
+// cost summed over the window is the lowest, and writes its mean colors.
+// This is the CPU sweep's choice, which replaces the best only on a
+// strictly lower sum.
+gpu fn keepBest(
+  i: uint32
+  views: GpuBuffer<uint8>
+  rows: GpuBuffer<int32>
+  n: int in 1..4096
+  reach: int in 0..12
+  radius: int in 0..3
+  mut best_color: GpuBuffer<uint8>
+):
+  p = i.to(int64, wrap)
+  if p >= n * n: return
+  q = i.min(16777215).to(int, saturate)
+  x = q % n
+  y = (q / n).min(4095)
+  // At most 7 row sums of at most 87,393,600 each.
+  let best: int in -611755200..611755200 = 611755200
+  let best_k: int in -12..12 = 0
+  let first = true
+  let slot: int in 0..25 = 12 - reach
+  while slot <= 12 + reach:
+    s = slot.min(24)
+    let total: int in -611755200..611755200 = 0
+    let dy: int in -3..4 = 0 - radius
+    while dy <= radius:
+      cell = rows.get((clampTo(y + dy, n) * n + x) * 25 + s) ?: 0
+      now total = (
+        total
+        + cell.max(-87393600).min(87393600).to(int, saturate)
+      ).max(-611755200).min(611755200)
+      now dy = (dy + 1).min(4)
+    if first or total < best:
+      now best = total
+      now best_k = s - 12
+      now first = false
+    now slot = (slot + 1).min(25)
+  at = p * 3
+  now best_color.set(at + 0, meanAt(views, x, y, best_k, 0, n).to(uint8, saturate))
+  now best_color.set(at + 1, meanAt(views, x, y, best_k, 1, n).to(uint8, saturate))
+  now best_color.set(at + 2, meanAt(views, x, y, best_k, 2, n).to(uint8, saturate))
+
+// The GPU buffers of one sweep. They are made once, and each frame
+// replaces the views with `buffer.upload`, so a frame allocates
+// nothing on the GPU.
+struct Buffers:
+  views: GpuBuffer<uint8>
+  costs: GpuBuffer<int32>
+  rows: GpuBuffer<int32>
+  colors: GpuBuffer<uint8>
+
+fn makeBuffers[gpu](n: int in 1..4096) -> Buffers | GpuError:
+  count = n * n
+  views_made: GpuBuffer<uint8> | GpuError <= gpu.zeros(count * 32)
+  costs_made: GpuBuffer<int32> | GpuError <= gpu.zeros(count * 25)
+  rows_made: GpuBuffer<int32> | GpuError <= gpu.zeros(count * 25)
+  colors_made: GpuBuffer<uint8> | GpuError <= gpu.zeros(count * 3)
+  Buffers(views: views_made!, costs: costs_made!, rows: rows_made!, colors: colors_made!)
+
+// The eight views' RGB bytes, one view after another.
+fn pack(views: List<View>, n: int in 1..4096) -> Bytes:
+  mut all = Bytes.withCapacity(n * n * 32)
+  for view in views:
+    now all.append(view.pixels)
+  all
+
+// One frame: pack and upload the views, run the three kernels, and
+// download the colors. It prints the frame's times.
+fn frame[gpu, clock, log](
+  buffers: Buffers
+  views: List<View>
+  n: int in 1..4096
+  reach: int in 0..12
+  radius: int in 0..3
+) -> Bytes | GpuError | SweepError:
+  count = n * n
+  t0 = clock.nowMs()
+  packed = pack(views, n)
+  t1 = clock.nowMs()
+  u <= buffers.views.upload(packed)
+  u!
+  t2 = clock.nowMs()
+  threads = count.to(uint32, saturate)
+  costs = buffers.costs
+  rows = buffers.rows
+  colors = buffers.colors
+  r1 <= gpu.run(planeCosts, threads, buffers.views, n, reach, mut costs)
+  if r1:
+    | is GpuFault: return SweepError(message: "planeCosts faulted")
+    | is GpuError: return r1
+    | is null: pass
+  r2 <= gpu.run(rowSums, threads, costs, n, reach, radius, mut rows)
+  if r2:
+    | is GpuFault: return SweepError(message: "rowSums faulted")
+    | is GpuError: return r2
+    | is null: pass
+  r3 <= gpu.run(keepBest, threads, buffers.views, rows, n, reach, radius, mut colors)
+  if r3:
+    | is GpuFault: return SweepError(message: "keepBest faulted")
+    | is GpuError: return r3
+    | is null: pass
+  t3 = clock.nowMs()
+  out <= colors.download()!
+  t4 = clock.nowMs()
+  _ <= log.out(
+    (
+      "frame "
+      + t4.sub(t0, saturate).text()
+      + " ms: pack "
+      + t1.sub(t0, saturate).text()
+      + ", upload "
+      + t2.sub(t1, saturate).text()
+      + ", kernels "
+      + t3.sub(t2, saturate).text()
+      + ", download "
+      + t4.sub(t3, saturate).text()
+    )
+  )
+  out
+
+fn main[proc, log, clock, gpu]():
+  n = side()
+  spots = [
+    Spot(name: "04_04", dx: -1, dy: -1)
+    Spot(name: "04_08", dx: 0, dy: -1)
+    Spot(name: "04_12", dx: 1, dy: -1)
+    Spot(name: "08_04", dx: -1, dy: 0)
+    Spot(name: "08_12", dx: 1, dy: 0)
+    Spot(name: "12_04", dx: -1, dy: 1)
+    Spot(name: "12_08", dx: 0, dy: 1)
+    Spot(name: "12_12", dx: 1, dy: 1)
+  ]
+  mut views: List<View> = []
+  for spot in spots:
+    b <= load("data/" + spot.name + ".png")
+    if b:
+      | is IoError:
+        _ <= log.out(b.message)
+        return
+      | is SweepError:
+        _ <= log.out(b.message)
+        return
+      | else: now views.push(View(pixels: b, dx: spot.dx, dy: spot.dy))
+  budget = GpuBudget(maxBytes: 1024 * 1024 * 1024, maxMs: 10000)
+  made <= makeBuffers[gpu.budget(budget)](n)
+  if made is GpuError:
+    _ <= log.out(made.message)
+    return
+  buffers = made
+  // A first frame warms the pipelines; ten more are timed, and the last is
+  // checked against the CPU sweep.
+  let runs = 0
+  let last: Bytes = Bytes.withCapacity(0)
+  while runs < 11:
+    f <= frame[gpu, clock, log](buffers, views, n, reach(), radius())
+    if f:
+      | is GpuError:
+        _ <= log.out(f.message)
+        return
+      | is SweepError:
+        _ <= log.out(f.message)
+        return
+      | is Bytes: now last = f
+    now runs = runs + 1
+  r <= save("sweep_gpu.png", last)
+  if failed(r).await: return
+  t0 = clock.nowMs()
+  cpu = sweep(views, n, reach(), radius())
+  t1 = clock.nowMs()
+  _ <= log.out("milliseconds for the CPU sweep:")
+  _ <= log.out(t1.sub(t0, saturate))
+  if cpu == last:
+    _ <= log.out("the GPU sweep matches the CPU sweep byte for byte")
+  else:
+    _ <= log.out("the GPU sweep differs from the CPU sweep")
+
+// The CPU sweep of plane_sweep.lsc, the reference, with the side `n`.
+fn sweep(views: List<View>, n: int in 1..4096, reach: int in 0..64, radius: int in 0..8) -> Bytes:
+  mut best_cost: List<int> = []
+  mut best_color: List<int> = []
+  let i = 0
+  while i < n * n:
+    now best_cost.push(9223372036854775807)
+    now best_color.push(0)
+    now best_color.push(0)
+    now best_color.push(0)
+    now i = i + 1
+  let k = 0 - reach
+  while k <= reach:
+    mut costs: List<int> = []
+    mut colors: List<int> = []
+    let y = 0
+    while y < n:
+      let x = 0
+      while x < n:
+        let cost = 0
+        let c = 0
+        while c < 3:
+          let sum = 0
+          let sum_sq = 0
+          for v in views:
+            s = sample(v.pixels, n, x + v.dx * k, y + v.dy * k, c)
+            now sum = sum.add(s, saturate)
+            now sum_sq = sum_sq.add(s * s, saturate)
+          now cost = cost.add(
+            sum_sq.mul(8, saturate).sub(sum.mul(sum, saturate), saturate)
+            saturate
+          )
+          now colors.push(sum / 8)
+          now c = c + 1
+        now costs.push(cost)
+        now x = x + 1
+      now y = y + 1
+    summed = boxSum(costs, n, radius)
+    let p = 0
+    while p < summed.length():
+      cost = summed[p]
+      if p < best_cost.length() and cost < best_cost[p]:
+        now best_cost[p] = cost
+        let j = 0
+        while j < 3:
+          q = (p * 3).add(j, saturate)
+          if q < best_color.length(): now best_color[q] = colors.get(q) ?: 0
+          now j = j + 1
+      now p = p + 1
+    now k = k + 1
+  mut out = Bytes.withCapacity(n * n * 3)
+  for v in best_color:
+    now out.push(v.to(uint8, saturate))
+  out
+
+fn clamp(v: int, n: int in 1..4096) -> int in 0..4095:
+  if v < 0: 0 elif v >= n: n - 1 else: v
+
+fn sample(b: Bytes, n: int in 1..4096, x: int, y: int, c: int in 0..2) -> int in 0..255:
+  i = (clamp(y, n) * n + clamp(x, n)) * 4 + c
+  v = b.get(i) ?: 0
+  v.to(int, saturate)
+
+fn boxSum(values: List<int>, n: int in 1..4096, radius: int in 0..8) -> List<int>:
+  if radius == 0: return values
+  mut out: List<int> = []
+  let y = 0
+  while y < n:
+    let x = 0
+    while x < n:
+      let total = 0
+      let dy = 0 - radius
+      while dy <= radius:
+        let dx = 0 - radius
+        while dx <= radius:
+          v = values.get(clamp(y + dy, n) * n + clamp(x + dx, n)) ?: 0
+          now total = total.add(v, saturate)
+          now dx = dx + 1
+        now dy = dy + 1
+      now out.push(total)
+      now x = x + 1
+    now y = y + 1
+  out
+
+fn load[proc](path: str) -> Bytes | IoError | SweepError:
+  n = side()
+  scale = "scale=" + n.text() + ":" + n.text()
+  p <= proc.start(
+    "/opt/homebrew/bin/ffmpeg"
+    args: [
+      "-v"
+      "error"
+      "-nostdin"
+      "-i"
+      path
+      "-vf"
+      scale
+      "-f"
+      "rawvideo"
+      "-pix_fmt"
+      "bgra"
+      "pipe:1"
+    ]
+  )
+  child = p!
+  mut out = Bytes.withCapacity(n * n * 4)
+  while chunk <:= child.stdout.read(max: 65536):
+    if chunk:
+      | is IoError: return chunk
+      | else: now out.append(chunk)
+  status <= child.wait()
+  if status is IoError: return status
+  if status != 0: return SweepError(message: "ffmpeg could not decode " + path)
+  if out.length() != n * n * 4:
+    return SweepError(message: path + " decoded to the wrong number of bytes")
+  out
+
+fn save[proc](path: str, pixels: Bytes) -> null | IoError | SweepError:
+  n = side()
+  p <= proc.start(
+    "/opt/homebrew/bin/ffmpeg"
+    args: [
+      "-v"
+      "error"
+      "-y"
+      "-f"
+      "rawvideo"
+      "-pix_fmt"
+      "bgr24"
+      "-s",
+      n.text() + "x" + n.text()
+      "-i"
+      "pipe:0"
+      path
+    ]
+  )
+  child = p!
+  await child.stdin.write(pixels)!
+  now child.stdin.close()
+  status <= child.wait()
+  if status is IoError: return status
+  if status != 0: return SweepError(message: "ffmpeg could not write " + path)
+  null
+
+fn failed[log](result: null | IoError | SweepError) -> bool:
+  if result:
+    | is IoError:
+      _ <= log.out(result.message)
+      true
+    | is SweepError:
+      _ <= log.out(result.message)
+      true
+    | else: false

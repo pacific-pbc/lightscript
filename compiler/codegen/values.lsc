@@ -1,0 +1,331 @@
+// Values computed twice in one block, computed once.
+//
+// `reuseValues` looks at a function's ops one extended block at a time:
+// the ops from a label some jump reaches, or the function's start, up to
+// the next such label. A `Branch` out of a block does not end it, since
+// the ops after a branch not taken still run after every op before it;
+// nor does a label no jump reaches but the op before it, as lowering
+// leaves many until jumps.lsc cleans them up. A call of any kind, an
+// `Asm`, a `Syscall` or a print op ends one too, so no value it adds
+// lives across a call (ops.lsc, `Enter.kept`).
+//
+// Within a block, an op that computes what an earlier op of the block
+// computed, from the same operands, is a repeat. Three kinds:
+//
+// 1. A `Load` of the same address, offset, width, sign and `stable` mark,
+//    with no op between that may write memory or acquire: a `Store`, an
+//    atomic op, a `LoadAcquire` (after which no later load may move before
+//    it: ops.lsc), a `FrameAddr` (which zeroes its words) or a `CopyBytes`
+//    (calls end the block). A stable load and a plain one are never each
+//    other's repeat, so a stable load hoist.lsc may move stays one. So two reads of `xs[k]` read the
+//    list's buffer pointer once, and `xs.length()` and `xs[k]` its length.
+// 2. An element's address, lowering's `elementAt` (compiler/lsc2/
+//    lower_lists.lsc): `t = i * s`, `t = t + buffer`, `t = t + c`, of the
+//    same index, buffer and constants, where `s` is not 1, 2, 4 or 8. With
+//    those scales an access folds the three ops into its own address
+//    (target_x86_64.lsc, `elementAddress`), so each computes nothing and
+//    one `t` kept for two accesses would cost more than it saves.
+//    bench/efficiency/small_eq.lsc's eqByHand computed `xs[k]`'s address
+//    (16-byte elements) three times a pass, four instructions each.
+// 3. An `Arith` that cannot trap or saturate (inline.lsc, `arithOf`), a
+//    `Compare` or a `Unary`.
+//
+// Lowering reuses its values' numbers as soon as they are free, so the
+// value the first computation wrote is often written again before the
+// repeat. So a first computation that has a repeat writes a new value of
+// its own, which nothing else writes, and then copies it to its own
+// value; each repeat becomes a `Copy` of that new value. Operands compare
+// by what they hold: a value copied from another holds the same, and a
+// value a computation or a repeat of it wrote holds that computation's
+// result, until it is written again.
+//
+// Apart from that, an element's address with a constant index (`get(0)`'s
+// `t = 0 * s`, `t = t + buffer`, `t = t + c`) becomes one add,
+// `t = buffer + (i * s + c)`.
+//
+// compiler/lsc2 runs it on each function it lowers from a `fn`, before
+// `selectDiamonds` and `hoistInvariants` (lower.lsc, `lowerFunctionCode`).
+// `LSC_REUSE_VALUES=off` turns it off (lower.lsc, `reuseValuesWanted`).
+
+// The ops, and the function's count of values (`Enter.values`), raised by
+// the new values taken.
+pub struct Reused:
+  ops: List<Op>
+  values: int
+
+// The most ops one function may have for `reuseValues` to look at it,
+// which bounds its maps' size and time in a huge generated function;
+// past it the function is left as it was.
+fn reuseOpsLimit() -> int:
+  100000
+
+// What the first walk finds: each repeat's first computation, by the
+// repeat's op index, and the first computations that have a repeat.
+struct Repeats:
+  first_of: Map<int, int>
+  repeated: Map<int, bool>
+
+// `ops` with each repeat (the header) made a copy of a new value that its
+// first computation writes; `values` is the function's count of values.
+pub fn reuseValues(ops: List<Op>, values: int) -> Reused:
+  same = Reused(ops: ops, values: values)
+  if ops.length() > reuseOpsLimit(): return same
+  reached = jumpedLabels(ops)
+  found = findRepeats(ops, reached)
+  let next = values
+  mut fresh = Map<int, int>()
+  mut out: List<Op> = []
+  let changed = false
+  let at = 0
+  while at < ops.length():
+    op = ops.get(at) ?: break
+    element = elementAt(ops, at)
+    width = if element is Element: 3 else: 1
+    if first := found.first_of.get(at):
+      holder = fresh.get(first) ?: -1
+      if holder >= 0:
+        dst = if element is Element: element.t else: (writtenBy(op).get(0) ?: -1)
+        now out.push(Copy(dst: dst, src: holder))
+        now changed = true
+        now at = at.add(width, saturate)
+        continue
+    if found.repeated.has(at):
+      f = next
+      now next = next.add(1, saturate)
+      now fresh[at] = f
+      if element is Element:
+        for made in elementOps(element, f):
+          now out.push(made)
+        now out.push(Copy(dst: element.t, src: f))
+      else:
+        dst = writtenBy(op).get(0) ?: -1
+        now out.push(withDst(op, f))
+        now out.push(Copy(dst: dst, src: f))
+      now changed = true
+      now at = at.add(width, saturate)
+      continue
+    if element is Element:
+      index = element.index
+      if index is Lit:
+        for made in elementOps(element, element.t):
+          now out.push(made)
+        now changed = true
+        now at = at.add(3, saturate)
+        continue
+    now out.push(op)
+    now at = at.add(1, saturate)
+  if not changed: return same
+  Reused(ops: out, values: next)
+
+// The first walk: each repeat's first computation (`Repeats`). It reads
+// each value as a token: what it holds, as the header says.
+fn findRepeats(ops: List<Op>, reached: Map<int, bool>) -> Repeats:
+  mut first_of = Map<int, int>()
+  mut repeated = Map<int, bool>()
+  // Each value's token while the block knows what it holds; a value with
+  // none holds what it held at the block's start (`operandToken`).
+  let mut tokens = Map<int, str>()
+  // Each computation seen, by key, and the op index of its first.
+  let mut seen = Map<str, int>()
+  let mut loads: List<str> = []
+  let epoch = 0
+  let written = 0
+  let at = 0
+  while at < ops.length():
+    op = ops.get(at) ?: break
+    if endsBlock(op, reached):
+      now tokens = Map<int, str>()
+      now seen = Map<str, int>()
+      now loads = []
+      now epoch = epoch.add(1, saturate)
+      now at = at.add(1, saturate)
+      continue
+    if writesMemory(op):
+      for key in loads:
+        now seen.remove(key)
+      now loads = []
+    let key = ""
+    let width = 1
+    let dst = -1
+    element = elementAt(ops, at)
+    if element is Element:
+      index = element.index
+      // An index the access folds (the header's kind 2) is no key, but a
+      // constant one is: its address is one add.
+      if index is Lit or not foldsScale(element.size):
+        now key = (
+          "E|"
+          + operandToken(tokens, epoch, element.index)
+          + "|"
+          + element.size.text()
+          + "|"
+          + operandToken(tokens, epoch, element.buffer)
+          + "|"
+          + element.offset.text()
+        )
+      now width = 3
+      now dst = element.t
+    else:
+      now key = keyOf(op, tokens, epoch)
+      now dst = writtenBy(op).get(0) ?: -1
+    if key != "":
+      if first := seen.get(key):
+        now first_of[at] = first
+        now repeated[first] = true
+      else:
+        now seen[key] = at
+        if op is Load: now loads.push(key)
+      holder = seen.get(key) ?: at
+      now tokens[dst] = "f" + holder.text()
+    else:
+      for w in writtenBy(op):
+        now written = written.add(1, saturate)
+        now tokens[w] = "w" + written.text()
+      if element is Element:
+        now written = written.add(1, saturate)
+        now tokens[element.t] = "w" + written.text()
+      if op is Copy: now tokens[op.dst] = operandToken(tokens, epoch, op.src)
+    now at = at.add(width, saturate)
+  Repeats(first_of: first_of, repeated: repeated)
+
+// Whether `op` ends a block (the header): a label some jump reaches, a
+// call, an `Asm`, a `Syscall` or a print op.
+fn endsBlock(op: Op, reached: Map<int, bool>) -> bool:
+  if op:
+    | is Place: reached.has(op.label)
+    | is Call: true
+    | is CallAddr: true
+    | is Asm: true
+    | is Syscall: true
+    | is PrintString: true
+    | is PrintBytes: true
+    | is PrintInt: true
+    | is PrintBool: true
+    | else: false
+
+// Whether `op` may write memory a `Load` reads, or orders a later load
+// after it (calls end the block).
+fn writesMemory(op: Op) -> bool:
+  if op:
+    | is Store: true
+    | is LoadAcquire: true
+    | is FrameAddr: true
+    | is StoreRelease: true
+    | is CompareSwap: true
+    | is AtomicUpdate: true
+    | is CopyBytes: true
+    | else: false
+
+// The labels some op jumps or branches to, but a `Jump` to the label
+// placed right after it, with only labels between (ops.lsc,
+// `jumpsToNext`), which only falls through.
+fn jumpedLabels(ops: List<Op>) -> Map<int, bool>:
+  mut out = Map<int, bool>()
+  let at = 0
+  while at < ops.length():
+    op = ops.get(at) ?: break
+    if op is Jump:
+      if not jumpsToNext(ops, at, op.label): now out[op.label] = true
+    elif op is Branch:
+      now out[op.label] = true
+    now at = at.add(1, saturate)
+  out
+
+// What `operand` holds, as a key reads it: a constant's value, or its
+// value's token, or, for one the block has not written, the value as it
+// was at the block's start.
+fn operandToken(tokens: Map<int, str>, epoch: int, operand: Operand) -> str:
+  if operand is Lit: return "#" + operand.value.text()
+  tokens.get(operand) ?: ("v" + operand.text() + "@" + epoch.text())
+
+// The key of `op` (the header's kinds 1 and 3), or "".
+fn keyOf(op: Op, tokens: Map<int, str>, epoch: int) -> str:
+  if op is Load:
+    return (
+      "L|"
+      + operandToken(tokens, epoch, op.addr)
+      + "|"
+      + op.offset.text()
+      + "|"
+      + op.width.text()
+      + "|"
+      + (if op.signed: "s" else: "u")
+      + (if op.stable: "|stable" else: "")
+    )
+  if op is Arith:
+    b = op.b
+    count = if b is Lit: b.value else: 0
+    if not (arithOf(op.op, 0, count) is int): return ""
+    a_key = operandToken(tokens, epoch, op.a)
+    b_key = operandToken(tokens, epoch, op.b)
+    // `+`, `*`, `&`, `|` and `^` give the same either way round.
+    swaps = op.op == "+" or op.op == "*" or op.op == "&" or op.op == "|" or op.op == "^"
+    pair = if swaps and b_key < a_key: b_key + "|" + a_key else: a_key + "|" + b_key
+    return "A|" + op.op + "|" + pair
+  if op is Compare:
+    // `==` and `!=` give the same either way round.
+    swaps = op.op == "==" or op.op == "!="
+    pair = operandPair(operandToken(tokens, epoch, op.a), operandToken(tokens, epoch, op.b), swaps)
+    return "C|" + op.op + "|" + pair
+  if op is Unary: return "U|" + op.op + "|" + operandToken(tokens, epoch, op.a)
+  ""
+
+// Two operands' tokens as a key reads them: in order, or, for an op that
+// gives the same either way round (`swaps`), the lesser first.
+fn operandPair(a: str, b: str, swaps: bool) -> str:
+  if swaps and b < a: return b + "|" + a
+  a + "|" + b
+
+// `op`, one of the header's kinds 1 and 3, writing `dst` instead.
+fn withDst(op: Op, dst: int) -> Op:
+  if op:
+    | is Load: Load(...op, dst: dst)
+    | is Arith: Arith(...op, dst: dst)
+    | is Compare: Compare(...op, dst: dst)
+    | is Unary: Unary(...op, dst: dst)
+    | else: op
+
+// An element's address as lowering's `elementAt` computes it: `t = index
+// * size`, `t = t + buffer`, `t = t + offset`.
+struct Element:
+  t: int
+  index: Operand
+  size: int
+  buffer: Operand
+  offset: int
+
+// The three ops of `elementAt` at `at`, or null.
+fn elementAt(ops: List<Op>, at: int) -> Element | null:
+  scaled = ops.get(at) ?: return null
+  plus_buffer = ops.get(at.add(1, saturate)) ?: return null
+  plus_c = ops.get(at.add(2, saturate)) ?: return null
+  if not (scaled is Arith) or not (plus_buffer is Arith) or not (plus_c is Arith): return null
+  t = scaled.dst
+  s = scaled.b
+  c = plus_c.b
+  if scaled.op != "*" or not (s is Lit) or sameValue(scaled.a, t): return null
+  if plus_buffer.op != "+" or plus_buffer.dst != t or not sameValue(plus_buffer.a, t): return null
+  buffer = plus_buffer.b
+  if sameValue(buffer, t): return null
+  if plus_c.op != "+" or plus_c.dst != t or not sameValue(plus_c.a, t) or not (c is Lit):
+    return null
+  Element(t: t, index: scaled.a, size: s.value, buffer: buffer, offset: c.value)
+
+// Whether an access folds an element's address of scale `size` into its
+// own (target_x86_64.lsc, `elementAddress`).
+fn foldsScale(size: int) -> bool:
+  size == 1 or size == 2 or size == 4 or size == 8
+
+// The ops that compute `element`'s address into `dst`: one add where its
+// index is a constant, else `elementAt`'s three.
+fn elementOps(element: Element, dst: int) -> List<Op>:
+  index = element.index
+  if index is Lit:
+    // `i * s + c`, which wraps as the three ops' adds and multiply do.
+    at = index.value.mul(element.size, wrap).add(element.offset, wrap)
+    return [Arith(dst: dst, op: "+", a: element.buffer, b: Lit(value: at))]
+  [
+    Arith(dst: dst, op: "*", a: element.index, b: Lit(value: element.size))
+    Arith(dst: dst, op: "+", a: dst, b: element.buffer)
+    Arith(dst: dst, op: "+", a: dst, b: Lit(value: element.offset))
+  ]

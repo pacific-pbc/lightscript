@@ -1,0 +1,499 @@
+// `@route` and the typed client's derive. A struct carries its route:
+//
+//   @route(post: "/v1/ack", reply: AckResult)
+//   struct AckRequest: ...
+//
+// `routesOf` reads and checks a struct's `@route`s, for the catalog's
+// checks (catalog.lsc, `catalogCheck`) and for the linker, which reads
+// one where `web.request<T>`, `web.reply<T>` or `web.call<T>` names the
+// struct (modules.lsc, `webTypedCall` and `linkRoutes`). `routeSource`
+// writes, beside the codecs and as lsc/json's own (json_codec.lsc,
+// `writeCodecs`), the pure function that gives the route's parts from the
+// request: lib/web/client.lsc's `RouteParts`.
+
+// A piece of a route's pattern: `kind` 0 is the pattern's own text, as
+// "/v1/workers/"; 1 a `:name` segment and 2 a `*name` rest, whose `text`
+// is the field that fills it.
+struct RoutePiece:
+  kind: int
+  text: str
+
+// One `@route`: its method (`GET`, `POST`, `PUT` or `DELETE`), its pattern and the pattern's
+// pieces, its `name:` ("" where it has none), its `reply:` argument (a word or a type, as written)
+// and where the annotation is. Its `auth:` word ("" where it has none), its `max_limit:` (0 where
+// none) and its `paged:` argument, the page reply beside `reply:` (null where none).
+struct RouteSpec:
+  method: str
+  pattern: str
+  pieces: List<RoutePiece>
+  name: str
+  reply: CatalogArg
+  annotation: int
+  line: int
+  col: int
+  auth: str = ""
+  max_limit: int = 0
+  paged: CatalogArg | null = null
+
+// What the linker asks `routeSource` for: the entry it named
+// (`typedRoute{n}`), the request type in the codecs' arena, the route, and
+// the call it reads it for, as a message shows it.
+struct RouteRequest:
+  entry: str
+  ty: int
+  method: str
+  pieces: List<RoutePiece>
+  call: str
+  line: int
+  col: int
+  // The fields that say `@cookie(...)` (`routeCookiesOf`): a cookie jar
+  // sends them, so the request leaves them out of its query and body.
+  cookies: List<str> = []
+
+fn routeExample() -> str:
+  "`@route(post: \"/v1/ack\", reply: AckResult)`"
+
+fn routeMethodLabels() -> List<str>:
+  ["get", "post", "put", "delete"]
+
+// Whether `text` is a field's name: a letter or `_`, then letters, digits
+// and `_`.
+fn routeIdent(text: str) -> bool:
+  b = text.bytes()
+  if b.length() == 0: return false
+  let i = 0
+  for c in b:
+    letter = (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95
+    digit = c >= 48 and c <= 57
+    if not letter and not (digit and i > 0): return false
+    now i = i.add(1, saturate)
+  true
+
+// Whether a pattern's own text may hold byte `c` as it is: ASCII that is
+// not a space, a control character, `?`, `#` or `%`.
+fn routePatternByte(c: uint8) -> bool:
+  c > 32 and c < 127 and c != 63 and c != 35 and c != 37
+
+fn routeBad(arg: CatalogArg, pattern: str, why: str) -> Diagnostic:
+  diagnostic(arg.line, arg.col, f'`@route` pattern ${codecLiteral(pattern)}: ${why}')
+
+// The pieces of `pattern`, each `:name` and `*name` a field of `fields`.
+fn routePieces(pattern: str, fields: List<str>, arg: CatalogArg) -> List<RoutePiece> | Diagnostic:
+  if not pattern.startsWith("/"):
+    return routeBad(arg, pattern, "a pattern starts with `/`, as in \"/v1/ack\"")
+  for c in pattern.bytes():
+    if not routePatternByte(c):
+      return routeBad(
+        arg
+        pattern
+        "a pattern holds no space, control character, `?`, `#`, `%` or byte past ASCII: a query comes from a GET's fields"
+      )
+  mut pieces: List<RoutePiece> = []
+  if pattern == "/":
+    now pieces.push(RoutePiece(kind: 0, text: "/"))
+    return pieces
+  segments = (pattern.slice(1, pattern.length()) ?: "").split("/")
+  mut named: List<str> = []
+  let text = ""
+  let at = 0
+  for segment in segments:
+    now at = at.add(1, saturate)
+    now text = text + "/"
+    if segment == "": return routeBad(arg, pattern, "a pattern has no empty segment")
+    if segment.startsWith(":") or segment.startsWith("*"):
+      rest = segment.startsWith("*")
+      field = segment.slice(1, segment.length()) ?: ""
+      sign = if rest: "*" else: ":"
+      if not routeIdent(field):
+        return routeBad(
+          arg
+          pattern
+          f'`${sign}` is followed by a field\'s name, as in `${sign}id`'
+        )
+      if rest and at != segments.length():
+        return routeBad(
+          arg
+          pattern
+          f'`*${field}` takes the rest of the path, so it is the last segment'
+        )
+      if not fields.contains(field):
+        return routeBad(
+          arg
+          pattern
+          f'`${sign}${field}` is filled from the struct\'s field `${field}`, and it has none'
+        )
+      if named.contains(field): return routeBad(arg, pattern, f'`${field}` fills two segments')
+      now named.push(field)
+      now pieces.push(RoutePiece(kind: 0, text: text))
+      now text = ""
+      now pieces.push(RoutePiece(kind: if rest: 2 else: 1, text: field))
+    elif segment.contains(":") or segment.contains("*"):
+      return routeBad(
+        arg
+        pattern
+        f'`:` and `*` start a segment: `${segment}` holds one inside it'
+      )
+    else:
+      now text = text + segment
+  if text != "": now pieces.push(RoutePiece(kind: 0, text: text))
+  pieces
+
+// `@route` annotation `annotation` on struct `sid`, read and checked.
+fn routeSpecOf(program: Program, sid: int, annotation: int) -> RouteSpec | Diagnostic:
+  a = program.nodes.get(annotation) ?: noNode()
+  mut fields: List<str> = []
+  for fd in fieldDecls(program, sid):
+    now fields.push((program.nodes.get(fd) ?: noNode()).text)
+  let method = ""
+  let pattern = ""
+  let pattern_arg: CatalogArg | null = null
+  let name = ""
+  let reply: CatalogArg | null = null
+  let auth = ""
+  let max_limit = 0
+  let paged: CatalogArg | null = null
+  mut given: List<str> = []
+  for arg in catalogArgs(program, annotation):
+    if not arg.labeled:
+      return diagnostic(
+        arg.line
+        arg.col
+        f'`@route` takes each argument after a label, as in ${routeExample()}'
+      )
+    if given.contains(arg.label):
+      return diagnostic(arg.line, arg.col, f'`@route(${arg.label}:)` is given twice')
+    now given.push(arg.label)
+    if routeMethodLabels().contains(arg.label):
+      if method != "":
+        return diagnostic(
+          arg.line
+          arg.col
+          "`@route` takes one method: one of `get:`, `post:`, `put:` and `delete:`"
+        )
+      if arg.kind != "string":
+        return wrongArg(arg, "route", "a path pattern string, as in \"/v1/ack\"")
+      now method = arg.label.upper()
+      now pattern = arg.raw
+      now pattern_arg = arg
+    elif arg.label == "reply":
+      if arg.kind != "word" and arg.kind != "type":
+        return wrongArg(arg, "route", "the reply's type, as in `reply: AckResult`")
+      now reply = arg
+    elif arg.label == "name":
+      if arg.kind != "string" or arg.raw == "":
+        return wrongArg(arg, "route", "a name for the route, a string such as \"check\"")
+      now name = arg.raw
+    elif arg.label == "auth":
+      if arg.kind != "string" or not routeAuthWord(arg.raw):
+        return diagnostic(
+          arg.line
+          arg.col
+          f'`@route(auth:)` takes the route\'s auth word, a string of lowercase letters, digits, `_` and `-`\n  help: ${routeAuthHelp()}'
+        )
+      now auth = arg.raw
+    elif arg.label == "max_limit":
+      let most = 0
+      if arg.kind == "int":
+        parsed = int.parse(arg.raw)
+        if parsed is int: now most = parsed
+      if most < 1 or most > 10000:
+        return diagnostic(
+          arg.line
+          arg.col
+          "`@route(max_limit:)` takes the most items one page holds, a whole number from 1 to 10000\n  help: write it as a number, as in `max_limit: 200`"
+        )
+      now max_limit = most
+    elif arg.label == "paged":
+      if arg.kind != "type":
+        return diagnostic(
+          arg.line
+          arg.col
+          f'`@route(paged:)` takes the page reply\'s type, `web.Page<T>`\n  help: ${routePagedHelp()}'
+        )
+      now paged = arg
+    else:
+      return diagnostic(
+        arg.line
+        arg.col
+        f'`@route` has no argument `${arg.label}`; it takes one of `get`, `post`, `put` and `delete`, then `reply`, `name`, `auth`, `max_limit` and `paged`'
+      )
+  if method == "":
+    return diagnostic(
+      a.line
+      a.col
+      f'`@route` needs a method and its pattern, as in ${routeExample()}'
+    )
+  replied = (
+    reply
+    ?: return diagnostic(
+      a.line
+      a.col
+      f'`@route` needs `reply:`, the reply\'s type, as in ${routeExample()}'
+    )
+  )
+  at = pattern_arg ?: return diagnostic(a.line, a.col, f'`@route` needs a pattern')
+  pieces = (routePieces(pattern, fields, at))!
+  RouteSpec(
+    method: method
+    pattern: pattern
+    pieces: pieces
+    name: name
+    reply: replied
+    annotation: annotation
+    line: a.line
+    col: a.col
+    auth: auth
+    max_limit: max_limit
+    paged: paged
+  )
+
+// Whether `text` is an auth word: lowercase ASCII letters, digits, `_`
+// and `-`, starting with a letter.
+fn routeAuthWord(text: str) -> bool:
+  b = text.bytes()
+  if b.length() == 0: return false
+  let i = 0
+  for c in b:
+    letter = c >= 97 and c <= 122
+    other = (c >= 48 and c <= 57) or c == 95 or c == 45
+    if not letter and not (other and i > 0): return false
+    now i = i.add(1, saturate)
+  true
+
+fn routeAuthHelp() -> str:
+  "write `auth: \"any\"` for a route any caller the auth step admits may call, `auth: \"public\"` for one with no auth step, or a word of the app's own that its policy hook reads, such as `auth: \"controller\"`"
+
+fn routePagedHelp() -> str:
+  "write the page's type beside the route's other reply, as in `@route(get: \"/v1/list\", reply: List<Delivery>, paged: web.Page<Delivery>, max_limit: 200)`, or make `reply:` itself a `web.Page<T>`"
+
+// Every `@route` of struct `sid`: each with a distinct `name:` where it
+// has more than one.
+fn routesOf(program: Program, sid: int) -> List<RouteSpec> | Diagnostic:
+  s = program.nodes.get(sid) ?: noNode()
+  mut out: List<RouteSpec> = []
+  for id in metaKids(program, sid):
+    a = program.nodes.get(id) ?: continue
+    if a.kind != "annotation" or a.text != "route": continue
+    now out.push((routeSpecOf(program, sid, id))!)
+  if out.length() < 2: return out
+  mut names: List<str> = []
+  for r in out:
+    if r.name == "":
+      return diagnostic(
+        r.line
+        r.col
+        f'`${catalogPath(s.text)}` carries ${out.length()} `@route`s, so each takes `name:`, which a call names as `route: "..."`, as in `@route(post: "/v1/workers/check", reply: CheckAnswer, name: "check")`'
+      )
+    if names.contains(r.name):
+      return diagnostic(
+        r.line
+        r.col
+        f'two `@route`s of `${catalogPath(s.text)}` are named "${r.name}"'
+      )
+    now names.push(r.name)
+  out
+
+// Each field of struct `sid` that says `@cookie("<name>")`: the
+// field's name and the cookie's, in the order declared. The catalog checks
+// the name (catalog.lsc, `checkCookieArgs`); `web.decodeRoute<U>` reads the
+// field from that cookie (route_server.lsc), and the typed client leaves
+// it out of what it sends, since the caller's cookie jar sends cookies.
+fn routeCookiesOf(program: Program, sid: int) -> List<(str, str)>:
+  mut out: List<(str, str)> = []
+  for fd in fieldDecls(program, sid):
+    at = annotationIn(program, metaKids(program, fd), "cookie")
+    if at < 0: continue
+    arg = catalogArgs(program, at).get(0) ?: continue
+    now out.push(((program.nodes.get(fd) ?: noNode()).text, arg.raw))
+  out
+
+// The names of the fields of struct `sid` that `routeCookiesOf` gives.
+fn routeCookieFields(program: Program, sid: int) -> List<str>:
+  mut out: List<str> = []
+  for c in routeCookiesOf(program, sid):
+    (field, _) = c
+    now out.push(field)
+  out
+
+// The value of a field of shape `id` as query or path text, from the
+// expression `value`, or "" where the shape has none here.
+fn routeScalarText(types: CodecTypes, id: int, value: str) -> str:
+  shape = types.shapes.get(id) ?: codecShape("pending")
+  if shape.kind == "string": return value
+  if shape.kind == "int": return value + ".text()"
+  if shape.kind == "bool": return f'(if ${value}: "true" else: "false")'
+  ""
+
+// The derived function of `route`, whose request type is the codecs' type `id`: `fn
+// typedRoute{n}(value: T) -> (str, List<(str, int)>, List<(str, str)>, str | null) | JsonError`,
+// lib/web's `RouteParts`. A GET sends each field that fills no segment as a query pair (a `T |
+// null` only when not null, a `List<T>` once per item); any other method sends the struct's JSON as
+// its body, without the members of the fields that fill a segment. A GET's field that holds
+// lsc/web's `PageAsk` (`page_type`, by its linked name), or one `| null` that is not null, is sent
+// as the page it asks for: `limit`, and `cursor` where it has a position, as `web.nextCursor`
+// writes it.
+fn routeSource(
+  types: CodecTypes
+  route: RouteRequest
+  id: int
+  page_type: str = ""
+) -> str | Diagnostic:
+  shape = types.shapes.get(id) ?: codecShape("pending")
+  if shape.kind != "struct":
+    return diagnostic(
+      route.line
+      route.col
+      f'`${route.call}` needs a struct that carries `@route(...)`'
+    )
+  ty = codecAlias(id)
+  mut out = Bytes.withCapacity(512)
+  emit(
+    mut out
+    f'fn ${route.entry}(value: ${ty}) -> (str, List<(str, int)>, List<(str, str)>, str | null) | JsonError:\n  mut pieces: List<(str, int)> = []\n'
+  )
+  mut filled: List<str> = []
+  for piece in route.pieces:
+    if piece.kind == 0:
+      emit(mut out, f'  now pieces.push((${codecLiteral(piece.text)}, 0))\n')
+      continue
+    now filled.push(piece.text)
+    let at = -1
+    let k = 0
+    for f in shape.field_names:
+      if f == piece.text: now at = k
+      now k = k.add(1, saturate)
+    field_type = shape.field_types.get(at) ?: -1
+    kind = (types.shapes.get(field_type) ?: codecShape("pending")).kind
+    if kind != "string" and kind != "int":
+      return diagnostic(
+        route.line
+        route.col
+        f'`${route.call}`: field `${piece.text}` fills a path segment, so it is a string or an integer'
+      )
+    text = routeScalarText(types, field_type, "value." + piece.text)
+    // An empty string never reaches its route: lsc/web's router matches
+    // no empty `:name` segment and no empty `*name` rest, so the request
+    // is refused here, naming the field, before anything is sent
+    // (lib/web's `routeCall` gives it as a `SendFailed` that never
+    // reached the server).
+    if kind == "string":
+      emit(mut out, routeEmptyPiece(piece.text))
+    emit(mut out, f'  now pieces.push((${text}, ${piece.kind}))\n')
+  // A field a cookie gives is sent by the caller's cookie jar, not here.
+  for c in route.cookies:
+    if not filled.contains(c): now filled.push(c)
+  mut asks = Bytes.withCapacity(256)
+  if route.method == "GET":
+    let k = 0
+    for f in shape.field_names:
+      field_type = shape.field_types.get(k) ?: -1
+      wire = shape.wire.get(k) ?: f
+      named = codecLiteral(if wire == "": f else: wire)
+      now k = k.add(1, saturate)
+      if filled.contains(f): continue
+      field_shape = types.shapes.get(field_type) ?: codecShape("pending")
+      inner_shape = types.shapes.get(field_shape.inner) ?: codecShape("pending")
+      if page_type != "" and field_shape.kind == "struct" and field_shape.name == page_type:
+        emit(mut asks, routePageQuery(f'value.${f}', "  "))
+        continue
+      if (
+        page_type != ""
+        and field_shape.kind == "nullable"
+        and inner_shape.kind == "struct"
+        and inner_shape.name == page_type
+      ):
+        held = "page_" + f
+        asked = routePageQuery(held, "    ")
+        emit(mut asks, f'  ${held} = value.${f}\n  if ${held} is not null:\n${asked}')
+        continue
+      direct = routeScalarText(types, field_type, "value." + f)
+      if direct != "":
+        emit(mut asks, f'  now query.push((${named}, ${direct}))\n')
+        continue
+      inner = routeScalarText(types, field_shape.inner, "item")
+      if inner != "" and field_shape.kind == "nullable":
+        emit(
+          mut asks
+          f'  item_${f} = value.${f}\n  if item_${f} is not null:\n    item = item_${f}\n    now query.push((${named}, ${inner}))\n'
+        )
+        continue
+      if inner != "" and field_shape.kind == "list":
+        emit(mut asks, f'  for item in value.${f}:\n    now query.push((${named}, ${inner}))\n')
+        continue
+      return diagnostic(
+        route.line
+        route.col
+        f'`${route.call}`: field `${f}` goes in the query of a GET, so it is a string, an integer or a bool, or one of those `| null` or in a `List`'
+      )
+  if asks.length() == 0:
+    emit(mut out, "  query: List<(str, str)> = []\n")
+  else:
+    emit(mut out, "  mut query: List<(str, str)> = []\n")
+    now out.append(asks)
+  if route.method == "GET":
+    emit(mut out, f'  ("GET", pieces, query, null)\n\n')
+  elif filled.length() == 0:
+    emit(
+      mut out
+      f'  mut out = typedOut()\n  typedEncode${id}(mut out, value)\n  body = out.outFinish()\n  if body is JsonError: return body\n  (${codecLiteral(route.method)}, pieces, query, body)\n\n'
+    )
+  else:
+    // A field that fills a segment is not sent again: the body is the struct's JSON without its
+    // members.
+    let dropped = ""
+    let k = 0
+    for f in shape.field_names:
+      wire = shape.wire.get(k) ?: f
+      now k = k.add(1, saturate)
+      if not filled.contains(f): continue
+      named = codecLiteral(if wire == "": f else: wire)
+      now dropped = if dropped == "": f'name != ${named}' else: f'${dropped} and name != ${named}'
+    emit(
+      mut out
+      f'  mut out = typedOut()\n  typedEncode${id}(mut out, value)\n  whole = out.outFinish()\n  if whole is JsonError: return whole\n  doc = parse(whole)\n  if doc is JsonError: return doc\n  mut kept: List<str> = []\n  for member in doc.members(doc.root()):\n    (name, node) = member\n    if ${dropped}: now kept.push(quote(name) + ":" + doc.text(node))\n  body = "{" + kept.join(",") + "}"\n  (${codecLiteral(route.method)}, pieces, query, body)\n\n'
+    )
+  bytesText(out)
+
+// The line that refuses an empty string in the path field `field`, which
+// fills a `:name` or `*name` segment: a `JsonError` at the field, said as
+// what to send instead.
+fn routeEmptyPiece(field: str) -> str:
+  message = codecLiteral(
+    f'path field `${field}` is empty: the server routes no empty segment, so give it a value'
+  )
+  path = codecLiteral("$." + field)
+  f'  if value.${field} == "": return JsonError(at: 0, message: ${message}, path: ${path})\n'
+
+// The query pairs of the page `value` (a `web.PageAsk`) asks for, as
+// lib/web/page.lsc reads them: its `limit`, and the cursor of its position
+// where it has one (`web.nextCursor`'s `c1.` and the position, base64url).
+fn routePageQuery(value: str, indent: str) -> str:
+  f'${indent}now query.push(("limit", ${value}.limit.text()))\n${indent}if ${value}.position != "": now query.push(("cursor", "c1." + ${value}.position.bytes().base64Url()))\n'
+
+// A typed call of lsc/web the walk met (modules.lsc, `webTypedCall`): the call's id; `request`,
+// `reply` or `call`, or the server's `routeTable`, `routeNames`, `decodeRoute` or `replyTo`; the
+// request type, linked; the `route:` it names ("" for none); the derived function's entry; the
+// arguments before the labels, and each labeled one or -1 where it is left out.
+struct RouteCall:
+  id: int
+  method: str
+  module: str
+  ty: int
+  route: str
+  entry: str
+  plain: List<int>
+  key: int
+  query: int
+  timeout_ms: int
+  deadline_ns: int
+  line: int
+  col: int
+  // `web.replyTo<T>(got, status:)`'s `status:`, -1 where left out.
+  status: int = -1
+
+// Each name in `names`, in backquotes, joined for a message.
+fn routeNameList(names: List<str>) -> str:
+  mut quoted: List<str> = []
+  for n in names:
+    now quoted.push(f'`${n}`')
+  joinTexts(quoted, ", ")

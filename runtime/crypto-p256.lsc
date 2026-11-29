@@ -1,0 +1,1227 @@
+// ---------------------------------------------------------------------
+// ECDSA on P-256 (FIPS 186-5, section 6.4; SEC 1, section 4.1) with
+// SHA-256, the `crypto` unit's signatures: the public key of a private key,
+// a signature with RFC 6979's deterministic nonce, the check of a point
+// and of a signature, and ECDH, the shared x-coordinate of a private key
+// and a peer's point (`p256Ecdh`, for TLS 1.3's secp256r1 key share). Written for this unit from public designs:
+// 1. the field modulo p and the scalars modulo n in four 64-bit limbs,
+//    least significant first, in Montgomery form (R = 2^256), with
+//    Montgomery's product in the CIOS order on 128-bit products;
+// 2. points in projective coordinates (X : Y : Z), x = X / Z and
+//    y = Y / Z, with the complete formulas of Renes, Costello and Batina
+//    for a = -3 ("Complete addition formulas for prime order elliptic
+//    curves", eprint 2015/1060, algorithms 4 and 6), as Go's
+//    crypto/internal/nistec has them: one formula for every pair of
+//    points, doubling and the identity (0 : 1 : 0) included;
+// 3. k * P with a fixed window of 4 bits, from the top nibble down, each
+//    window read from a table of 1 * P to 15 * P by masks over every
+//    entry;
+// 4. SHA-256 (FIPS 180-4), HMAC-SHA-256 (RFC 2104) and RFC 6979's
+//    HMAC-DRBG (section 3.2), so the private key and the nonce never
+//    leave the unit.
+//
+// Constant time: no branch and no memory index from the private key d,
+// the nonce k, k^-1, the HMAC-DRBG's K and V, or a scalar that a point is
+// multiplied by. Loops and branches count limbs, bits, nibbles, table
+// entries, nonce candidates and message bytes, which are public. Each
+// choice from a secret is a mask through `hiddenMask64`'s volatile store
+// and load (runtime/crypto.lsc). Every value modulo p or n stays below
+// its modulus: each sum, difference and product ends in a masked
+// subtraction or addition of the modulus. Inverses are Fermat powers
+// over the public exponent m - 2. The verdicts (d is in range, a nonce
+// was found, r and s are not 0) are masks too, combined into the word
+// the entry hands back.
+//
+// RFC 6979 draws candidates until one is in [1, n - 1]; a loop on that
+// test would branch on a value derived from d. So the step draws the
+// first four candidates of the RFC's sequence and keeps the first valid
+// one by masks. Each fails with probability about 2^-32; if all four do
+// (about 2^-128), or r or s is 0 (about 2^-256), the verdict is 0 and
+// the call gives a CryptoError, never another signature.
+
+// ---------------------------------------------------------------------
+// The constants, as four 64-bit limbs, least significant first.
+
+// p = 2^256 - 2^224 + 2^192 + 2^96 - 1.
+fn p256P() -> Addr:
+  rt.table(uint64, [0xffffffffffffffff, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001])
+
+// n, the order of the base point.
+fn p256N() -> Addr:
+  rt.table(uint64, [0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000])
+
+// p - 2 and n - 2, the exponents of Fermat's inverse.
+fn p256PMinus2() -> Addr:
+  rt.table(uint64, [0xfffffffffffffffd, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001])
+
+fn p256NMinus2() -> Addr:
+  rt.table(uint64, [0xf3b9cac2fc63254f, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000])
+
+// R mod p and R mod n: one, in Montgomery form.
+fn p256OneP() -> Addr:
+  rt.table(uint64, [0x0000000000000001, 0xffffffff00000000, 0xffffffffffffffff, 0x00000000fffffffe])
+
+fn p256OneN() -> Addr:
+  rt.table(uint64, [0x0c46353d039cdaaf, 0x4319055258e8617b, 0x0000000000000000, 0x00000000ffffffff])
+
+// R^2 mod p and R^2 mod n: `montMul(x, r2)` takes x into Montgomery form.
+fn p256R2P() -> Addr:
+  rt.table(uint64, [0x0000000000000003, 0xfffffffbffffffff, 0xfffffffffffffffe, 0x00000004fffffffd])
+
+fn p256R2N() -> Addr:
+  rt.table(uint64, [0x83244c95be79eea2, 0x4699799c49bd6fa6, 0x2845b2392b6bec59, 0x66e12d94f3d95620])
+
+// The integer 1: `montMul(x, 1)` takes x out of Montgomery form.
+fn p256Plain1() -> Addr:
+  rt.table(uint64, [0x0000000000000001, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000])
+
+// b * R mod p: the curve's b, in Montgomery form.
+fn p256B() -> Addr:
+  rt.table(uint64, [0xd89cdf6229c4bddf, 0xacf005cd78843090, 0xe5a220abf7212ed6, 0xdc30061d04874834])
+
+// The base point G, in Montgomery form, with Z = R mod p.
+fn p256G() -> Addr:
+  rt.table(
+    uint64,
+    [
+      0x79e730d418a9143c
+      0x75ba95fc5fedb601
+      0x79fb732b77622510
+      0x18905f76a53755c6
+      0xddf25357ce95560a
+      0x8b4ab8e4ba19e45c
+      0xd2e88688dd21f325
+      0x8571ff1825885d85
+      0x0000000000000001
+      0xffffffff00000000
+      0xffffffffffffffff
+      0x00000000fffffffe
+    ]
+  )
+
+// -p^-1 and -n^-1 modulo 2^64. p's lowest limb is 2^64 - 1, so its is 1.
+fn p256PInv() -> uint64:
+  1
+
+fn p256NInv() -> uint64:
+  0xccd1c8aaee00bc4f
+
+// ---------------------------------------------------------------------
+// Limbs. No carry comes from the CPU's carry flag: a compiler may take a
+// carry out of a 128-bit sum with `cinc` or `cset` on arm64, conditional
+// instructions, which the unit's first check, of clang's build, refused
+// anywhere in it (that check went with the Rust lsc; ctgrind is the guard
+// now, runtime/crypto.lsc, "Constant time"). So
+// the carry out of x + y and the borrow out of x - y come from the top
+// bits of x, y and the result (Warren, "Hacker's Delight", 2nd edition,
+// section 2-13), and a product's high half from a 128-bit product, which
+// takes no flag. A runtime unit's functions take and give only scalars
+// of 64 bits or fewer and `Addr`, so the low word of a two-word result
+// goes through memory, which an optimizing compiler keeps in registers.
+
+// v itself, through a volatile cell, as `hiddenMask64` (runtime/crypto.lsc)
+// takes its mask, so that the compiler cannot tell which values it takes.
+// A bit that a test gives, and a value whose range would let a compiler
+// read a comparison into what follows, go through here before they meet
+// another value: an optimizing compiler may turn a bit it can see is a
+// comparison's into a select, a `cset` or a branch (clang did, when it
+// built this unit for the Rust lsc).
+fn hidden(v: uint64) -> uint64:
+  // The store below writes the slot before the load reads it.
+  cell = rt.scratch(uint64, 1)
+  cell.storeVolatile(uint64, v)
+  cell.loadVolatile(uint64)
+
+// The carry out of x + y, whose sum modulo 2^64 is s.
+fn carryOut(x: uint64, y: uint64, s: uint64) -> uint64:
+  x.bitAnd(y).bitOr(x.bitOr(y).bitAnd(s.bitNot())).shiftRight(63)
+
+// The borrow out of x - y, whose difference modulo 2^64 is d.
+fn borrowOut(x: uint64, y: uint64, d: uint64) -> uint64:
+  x.bitNot().bitAnd(y).bitOr(x.bitXor(y).bitNot().bitAnd(d)).shiftRight(63)
+
+// The high 64 bits of x * y.
+fn mulHigh(x: uint64, y: uint64) -> uint64:
+  uint128(x).mul(uint128(y), wrap).shiftRight(64).to(uint64, wrap)
+
+// x * y + the limb at `from` + carry: its low 64 bits stored at `to`, and
+// its high 64 bits given back. The sum never passes 128 bits:
+// (2^64 - 1)^2 + 2 (2^64 - 1) = 2^128 - 1.
+fn mac(to: Addr, from: Addr, x: uint64, y: uint64, carry: uint64) -> uint64:
+  t = from.loadAligned(uint64)
+  low = x.mul(y, wrap)
+  s1 = low.add(t, wrap)
+  s2 = s1.add(carry, wrap)
+  to.storeAligned(uint64, s2)
+  mulHigh(x, y).add(carryOut(low, t, s1), wrap).add(carryOut(s1, carry, s2), wrap)
+
+// x + y + carry, for a carry of 0 or 1: the low 64 bits at `to`, and the
+// carry out given back.
+fn addCarry(to: Addr, x: uint64, y: uint64, carry: uint64) -> uint64:
+  s1 = x.add(y, wrap)
+  s2 = s1.add(carry, wrap)
+  to.storeAligned(uint64, s2)
+  carryOut(x, y, s1).bitOr(carryOut(s1, carry, s2))
+
+// x - y - borrow, for a borrow of 0 or 1: the low 64 bits at `to`, and
+// the borrow out given back.
+fn subBorrow(to: Addr, x: uint64, y: uint64, borrow: uint64) -> uint64:
+  d1 = x.sub(y, wrap)
+  d2 = d1.sub(borrow, wrap)
+  to.storeAligned(uint64, d2)
+  borrowOut(x, y, d1).bitOr(borrowOut(d1, borrow, d2))
+
+// 1 if the four limbs at a are all zero, else 0, with no branch: their OR
+// folded to 32 bits, h, then the borrow of h - 1, which h being below
+// 2^32 puts in bit 63 only when h is 0. h goes through `hidden`, so that
+// the compiler cannot read that test into the subtraction.
+fn isZero4(a: Addr) -> uint64:
+  x = a.loadAligned(
+    uint64
+  ).bitOr(
+    a.offset(8).loadAligned(uint64)
+  ).bitOr(a.offset(16).loadAligned(uint64)).bitOr(a.offset(24).loadAligned(uint64))
+  h = hidden(x.shiftRight(32).bitOr(x.bitAnd(4294967295)))
+  hidden(h.sub(1, wrap).shiftRight(63))
+
+// 1 if a < m, else 0: the borrow of a - m.
+fn below4(a: Addr, m: Addr) -> uint64:
+  d = rt.scratch(uint64, 4)
+  let borrow = subBorrow(d, a.loadAligned(uint64), m.loadAligned(uint64), 0)
+  now borrow = subBorrow(
+    d.offset(8)
+    a.offset(8).loadAligned(uint64)
+    m.offset(8).loadAligned(uint64)
+    borrow
+  )
+  now borrow = subBorrow(
+    d.offset(16)
+    a.offset(16).loadAligned(uint64)
+    m.offset(16).loadAligned(uint64)
+    borrow
+  )
+  now borrow = subBorrow(
+    d.offset(24)
+    a.offset(24).loadAligned(uint64)
+    m.offset(24).loadAligned(uint64)
+    borrow
+  )
+  hidden(borrow)
+
+// 1 if the four limbs at a and at b are equal, else 0.
+fn equal4(a: Addr, b: Addr) -> uint64:
+  d = rt.scratch(uint64, 4)
+  let i = 0
+  while i < 32:
+    d.offset(
+      i
+    ).storeAligned(uint64, a.offset(i).loadAligned(uint64).bitXor(b.offset(i).loadAligned(uint64)))
+    now i = i.add(8, wrap)
+  isZero4(d)
+
+// 1 if 1 <= a < n, else 0: a scalar that may be a private key or a
+// nonce. It keeps code of its own; tests/compiler_lsc2_secrets.rs's
+// ctgrind run checks it for a branch from the scalar.
+@noinline
+fn scalarValid(a: Addr) -> uint64:
+  below4(a, p256N()).bitAnd(isZero4(a).bitXor(1))
+
+// The four limbs at `from` copied to `to` where `mask` is all ones, and
+// `to` left as it was where it is 0.
+fn cmov4(to: Addr, from: Addr, mask: uint64):
+  t0 = to.loadAligned(uint64)
+  t1 = to.offset(8).loadAligned(uint64)
+  t2 = to.offset(16).loadAligned(uint64)
+  t3 = to.offset(24).loadAligned(uint64)
+  to.storeAligned(uint64, t0.bitXor(t0.bitXor(from.loadAligned(uint64)).bitAnd(mask)))
+  to.offset(
+    8
+  ).storeAligned(uint64, t1.bitXor(t1.bitXor(from.offset(8).loadAligned(uint64)).bitAnd(mask)))
+  to.offset(
+    16
+  ).storeAligned(uint64, t2.bitXor(t2.bitXor(from.offset(16).loadAligned(uint64)).bitAnd(mask)))
+  to.offset(
+    24
+  ).storeAligned(uint64, t3.bitXor(t3.bitXor(from.offset(24).loadAligned(uint64)).bitAnd(mask)))
+
+// `cmov4` with code of its own, which tests/compiler_lsc2_secrets.rs's
+// ctgrind run checks for a branch from the mask: the masked copy of a
+// nonce candidate.
+@noinline
+fn limbsCmov(to: Addr, from: Addr, mask: uint64):
+  cmov4(to, from, mask)
+
+fn limbsCopy(to: Addr, from: Addr):
+  rt.copy(to, from, 32)
+
+// The 32 big-endian bytes at b as four limbs at `to`.
+fn limbsFromBig(to: Addr, b: Addr):
+  to.storeAligned(uint64, loadBig(b.offset(24)))
+  to.offset(8).storeAligned(uint64, loadBig(b.offset(16)))
+  to.offset(16).storeAligned(uint64, loadBig(b.offset(8)))
+  to.offset(24).storeAligned(uint64, loadBig(b))
+
+// The four limbs at a as 32 big-endian bytes at `to`.
+fn bigFromLimbs(to: Addr, a: Addr):
+  to.store(uint64, swap64(a.offset(24).loadAligned(uint64)))
+  to.offset(8).store(uint64, swap64(a.offset(16).loadAligned(uint64)))
+  to.offset(16).store(uint64, swap64(a.offset(8).loadAligned(uint64)))
+  to.offset(24).store(uint64, swap64(a.loadAligned(uint64)))
+
+// ---------------------------------------------------------------------
+// Arithmetic modulo m, p or n. Each takes values below m and gives one.
+
+// a * b / R mod m, Montgomery's product, in the CIOS order (Koc, Acar and
+// Kaliski, 1996), with `minv` = -m^-1 mod 2^64. The output may be a or b.
+// It keeps code of its own, with no branch. t holds five limbs; its
+// sixth word takes the low limb of q * m + t, which is 0.
+@noinline
+fn montMul(out: Addr, a: Addr, b: Addr, m: Addr, minv: uint64):
+  b0 = b.loadAligned(uint64)
+  b1 = b.offset(8).loadAligned(uint64)
+  b2 = b.offset(16).loadAligned(uint64)
+  b3 = b.offset(24).loadAligned(uint64)
+  m0 = m.loadAligned(uint64)
+  m1 = m.offset(8).loadAligned(uint64)
+  m2 = m.offset(16).loadAligned(uint64)
+  m3 = m.offset(24).loadAligned(uint64)
+  a0 = a.loadAligned(uint64)
+  a1 = a.offset(8).loadAligned(uint64)
+  a2 = a.offset(16).loadAligned(uint64)
+  a3 = a.offset(24).loadAligned(uint64)
+  t = rt.scratch(uint64, 6)
+  t0 = t
+  t1 = t.offset(8)
+  t2 = t.offset(16)
+  t3 = t.offset(24)
+  t4 = t.offset(32)
+  spill = t.offset(40)
+  t0.storeAligned(uint64, 0)
+  t1.storeAligned(uint64, 0)
+  t2.storeAligned(uint64, 0)
+  t3.storeAligned(uint64, 0)
+  t4.storeAligned(uint64, 0)
+  // Round 0: t = (t + a0 * b + q * m) / 2^64, where q makes the sum a
+  // multiple of 2^64.
+  let c = mac(t0, t0, a0, b0, 0)
+  now c = mac(t1, t1, a0, b1, c)
+  now c = mac(t2, t2, a0, b2, c)
+  now c = mac(t3, t3, a0, b3, c)
+  let top = addCarry(t4, t4.loadAligned(uint64), c, 0)
+  let q = t0.loadAligned(uint64).mul(minv, wrap)
+  now c = mac(spill, t0, q, m0, 0)
+  now c = mac(t0, t1, q, m1, c)
+  now c = mac(t1, t2, q, m2, c)
+  now c = mac(t2, t3, q, m3, c)
+  now top = top.add(addCarry(t3, t4.loadAligned(uint64), c, 0), wrap)
+  t4.storeAligned(uint64, top)
+  // Round 1, with a1.
+  now c = mac(t0, t0, a1, b0, 0)
+  now c = mac(t1, t1, a1, b1, c)
+  now c = mac(t2, t2, a1, b2, c)
+  now c = mac(t3, t3, a1, b3, c)
+  now top = addCarry(t4, t4.loadAligned(uint64), c, 0)
+  now q = t0.loadAligned(uint64).mul(minv, wrap)
+  now c = mac(spill, t0, q, m0, 0)
+  now c = mac(t0, t1, q, m1, c)
+  now c = mac(t1, t2, q, m2, c)
+  now c = mac(t2, t3, q, m3, c)
+  now top = top.add(addCarry(t3, t4.loadAligned(uint64), c, 0), wrap)
+  t4.storeAligned(uint64, top)
+  // Round 2, with a2.
+  now c = mac(t0, t0, a2, b0, 0)
+  now c = mac(t1, t1, a2, b1, c)
+  now c = mac(t2, t2, a2, b2, c)
+  now c = mac(t3, t3, a2, b3, c)
+  now top = addCarry(t4, t4.loadAligned(uint64), c, 0)
+  now q = t0.loadAligned(uint64).mul(minv, wrap)
+  now c = mac(spill, t0, q, m0, 0)
+  now c = mac(t0, t1, q, m1, c)
+  now c = mac(t1, t2, q, m2, c)
+  now c = mac(t2, t3, q, m3, c)
+  now top = top.add(addCarry(t3, t4.loadAligned(uint64), c, 0), wrap)
+  t4.storeAligned(uint64, top)
+  // Round 3, with a3.
+  now c = mac(t0, t0, a3, b0, 0)
+  now c = mac(t1, t1, a3, b1, c)
+  now c = mac(t2, t2, a3, b2, c)
+  now c = mac(t3, t3, a3, b3, c)
+  now top = addCarry(t4, t4.loadAligned(uint64), c, 0)
+  now q = t0.loadAligned(uint64).mul(minv, wrap)
+  now c = mac(spill, t0, q, m0, 0)
+  now c = mac(t0, t1, q, m1, c)
+  now c = mac(t1, t2, q, m2, c)
+  now c = mac(t2, t3, q, m3, c)
+  now top = top.add(addCarry(t3, t4.loadAligned(uint64), c, 0), wrap)
+  t4.storeAligned(uint64, top)
+  // t = t4 * 2^256 + t3..t0 is below 2m. Subtract m, and keep t where
+  // that borrows.
+  d = rt.scratch(uint64, 5)
+  let borrow = subBorrow(d, t0.loadAligned(uint64), m0, 0)
+  now borrow = subBorrow(d.offset(8), t1.loadAligned(uint64), m1, borrow)
+  now borrow = subBorrow(d.offset(16), t2.loadAligned(uint64), m2, borrow)
+  now borrow = subBorrow(d.offset(24), t3.loadAligned(uint64), m3, borrow)
+  now borrow = subBorrow(d.offset(32), top, 0, borrow)
+  keep = hiddenMask64(borrow)
+  cmov4(d, t, keep)
+  out.storeAligned(uint64, d.loadAligned(uint64))
+  out.offset(8).storeAligned(uint64, d.offset(8).loadAligned(uint64))
+  out.offset(16).storeAligned(uint64, d.offset(16).loadAligned(uint64))
+  out.offset(24).storeAligned(uint64, d.offset(24).loadAligned(uint64))
+
+// a + b mod m. The output may be a or b. It keeps code of its own, with
+// no branch.
+@noinline
+fn modAdd(out: Addr, a: Addr, b: Addr, m: Addr):
+  r = rt.scratch(uint64, 4)
+  let carry = addCarry(r, a.loadAligned(uint64), b.loadAligned(uint64), 0)
+  now carry = addCarry(
+    r.offset(8)
+    a.offset(8).loadAligned(uint64)
+    b.offset(8).loadAligned(uint64)
+    carry
+  )
+  now carry = addCarry(
+    r.offset(16)
+    a.offset(16).loadAligned(uint64)
+    b.offset(16).loadAligned(uint64)
+    carry
+  )
+  now carry = addCarry(
+    r.offset(24)
+    a.offset(24).loadAligned(uint64)
+    b.offset(24).loadAligned(uint64)
+    carry
+  )
+  // The sum is below 2m: subtract m, and keep the sum where that borrows.
+  d = rt.scratch(uint64, 5)
+  let borrow = subBorrow(d, r.loadAligned(uint64), m.loadAligned(uint64), 0)
+  now borrow = subBorrow(
+    d.offset(8)
+    r.offset(8).loadAligned(uint64)
+    m.offset(8).loadAligned(uint64)
+    borrow
+  )
+  now borrow = subBorrow(
+    d.offset(16)
+    r.offset(16).loadAligned(uint64)
+    m.offset(16).loadAligned(uint64)
+    borrow
+  )
+  now borrow = subBorrow(
+    d.offset(24)
+    r.offset(24).loadAligned(uint64)
+    m.offset(24).loadAligned(uint64)
+    borrow
+  )
+  now borrow = subBorrow(d.offset(32), carry, 0, borrow)
+  keep = hiddenMask64(borrow)
+  cmov4(d, r, keep)
+  out.storeAligned(uint64, d.loadAligned(uint64))
+  out.offset(8).storeAligned(uint64, d.offset(8).loadAligned(uint64))
+  out.offset(16).storeAligned(uint64, d.offset(16).loadAligned(uint64))
+  out.offset(24).storeAligned(uint64, d.offset(24).loadAligned(uint64))
+
+// a - b mod m. The output may be a or b. It keeps code of its own, with
+// no branch.
+@noinline
+fn modSub(out: Addr, a: Addr, b: Addr, m: Addr):
+  d = rt.scratch(uint64, 4)
+  let borrow = subBorrow(d, a.loadAligned(uint64), b.loadAligned(uint64), 0)
+  now borrow = subBorrow(
+    d.offset(8)
+    a.offset(8).loadAligned(uint64)
+    b.offset(8).loadAligned(uint64)
+    borrow
+  )
+  now borrow = subBorrow(
+    d.offset(16)
+    a.offset(16).loadAligned(uint64)
+    b.offset(16).loadAligned(uint64)
+    borrow
+  )
+  now borrow = subBorrow(
+    d.offset(24)
+    a.offset(24).loadAligned(uint64)
+    b.offset(24).loadAligned(uint64)
+    borrow
+  )
+  // a < b: add m back, masked.
+  back = hiddenMask64(borrow)
+  let carry = addCarry(out, d.loadAligned(uint64), m.loadAligned(uint64).bitAnd(back), 0)
+  now carry = addCarry(
+    out.offset(8)
+    d.offset(8).loadAligned(uint64)
+    m.offset(8).loadAligned(uint64).bitAnd(back)
+    carry
+  )
+  now carry = addCarry(
+    out.offset(16)
+    d.offset(16).loadAligned(uint64)
+    m.offset(16).loadAligned(uint64).bitAnd(back)
+    carry
+  )
+  now carry = addCarry(
+    out.offset(24)
+    d.offset(24).loadAligned(uint64)
+    m.offset(24).loadAligned(uint64).bitAnd(back)
+    carry
+  )
+
+// a^e mod m in Montgomery form, for a in Montgomery form and `e` a public
+// exponent, as four limbs: a square for each of its 256 bits, from the
+// top, and a product for each bit that is set. `one` is R mod m.
+fn montPow(out: Addr, a: Addr, e: Addr, m: Addr, minv: uint64, one: Addr):
+  acc = rt.scratch(uint64, 4)
+  base = rt.scratch(uint64, 4)
+  limbsCopy(base, a)
+  limbsCopy(acc, one)
+  let i = 255
+  while i >= 0:
+    montMul(acc, acc, acc, m, minv)
+    word = e.offset(i.shiftRight(6).mul(8, wrap)).loadAligned(uint64)
+    if word.shiftRight(i.bitAnd(63)).bitAnd(1) == 1: montMul(acc, acc, base, m, minv)
+    now i = i.sub(1, wrap)
+  limbsCopy(out, acc)
+
+// The field modulo p, in Montgomery form.
+fn fpMul(out: Addr, a: Addr, b: Addr):
+  montMul(out, a, b, p256P(), p256PInv())
+
+fn fpAdd(out: Addr, a: Addr, b: Addr):
+  modAdd(out, a, b, p256P())
+
+fn fpSub(out: Addr, a: Addr, b: Addr):
+  modSub(out, a, b, p256P())
+
+// a^-1 mod p, for a in Montgomery form: a^(p - 2). 0 gives 0.
+fn fpInvert(out: Addr, a: Addr):
+  montPow(out, a, p256PMinus2(), p256P(), p256PInv(), p256OneP())
+
+// The scalars modulo n, in Montgomery form.
+fn scMul(out: Addr, a: Addr, b: Addr):
+  montMul(out, a, b, p256N(), p256NInv())
+
+// ---------------------------------------------------------------------
+// Points: X, Y and Z, each four limbs in Montgomery form modulo p, 96
+// bytes in all.
+
+fn ptX(pt: Addr) -> Addr:
+  pt
+
+fn ptY(pt: Addr) -> Addr:
+  pt.offset(32)
+
+fn ptZ(pt: Addr) -> Addr:
+  pt.offset(64)
+
+// The identity, (0 : 1 : 0).
+fn ptIdentity(pt: Addr):
+  let i = 0
+  while i < 96:
+    pt.offset(i).storeAligned(uint64, 0)
+    now i = i.add(8, wrap)
+  limbsCopy(ptY(pt), p256OneP())
+
+// p1 + p2: algorithm 4 of Renes, Costello and Batina, for a = -3. Each
+// line names the step it is. The output may be p1 or p2.
+fn ptAdd(out: Addr, p1: Addr, p2: Addr):
+  t0 = rt.scratch(uint64, 4)
+  t1 = rt.scratch(uint64, 4)
+  t2 = rt.scratch(uint64, 4)
+  t3 = rt.scratch(uint64, 4)
+  t4 = rt.scratch(uint64, 4)
+  x3 = rt.scratch(uint64, 4)
+  y3 = rt.scratch(uint64, 4)
+  z3 = rt.scratch(uint64, 4)
+  b = p256B()
+  fpMul(t0, ptX(p1), ptX(p2))  // t0 := X1 * X2
+  fpMul(t1, ptY(p1), ptY(p2))  // t1 := Y1 * Y2
+  fpMul(t2, ptZ(p1), ptZ(p2))  // t2 := Z1 * Z2
+  fpAdd(t3, ptX(p1), ptY(p1))  // t3 := X1 + Y1
+  fpAdd(t4, ptX(p2), ptY(p2))  // t4 := X2 + Y2
+  fpMul(t3, t3, t4)  // t3 := t3 * t4
+  fpAdd(t4, t0, t1)  // t4 := t0 + t1
+  fpSub(t3, t3, t4)  // t3 := t3 - t4
+  fpAdd(t4, ptY(p1), ptZ(p1))  // t4 := Y1 + Z1
+  fpAdd(x3, ptY(p2), ptZ(p2))  // X3 := Y2 + Z2
+  fpMul(t4, t4, x3)  // t4 := t4 * X3
+  fpAdd(x3, t1, t2)  // X3 := t1 + t2
+  fpSub(t4, t4, x3)  // t4 := t4 - X3
+  fpAdd(x3, ptX(p1), ptZ(p1))  // X3 := X1 + Z1
+  fpAdd(y3, ptX(p2), ptZ(p2))  // Y3 := X2 + Z2
+  fpMul(x3, x3, y3)  // X3 := X3 * Y3
+  fpAdd(y3, t0, t2)  // Y3 := t0 + t2
+  fpSub(y3, x3, y3)  // Y3 := X3 - Y3
+  fpMul(z3, b, t2)  // Z3 := b * t2
+  fpSub(x3, y3, z3)  // X3 := Y3 - Z3
+  fpAdd(z3, x3, x3)  // Z3 := X3 + X3
+  fpAdd(x3, x3, z3)  // X3 := X3 + Z3
+  fpSub(z3, t1, x3)  // Z3 := t1 - X3
+  fpAdd(x3, t1, x3)  // X3 := t1 + X3
+  fpMul(y3, b, y3)  // Y3 := b * Y3
+  fpAdd(t1, t2, t2)  // t1 := t2 + t2
+  fpAdd(t2, t1, t2)  // t2 := t1 + t2
+  fpSub(y3, y3, t2)  // Y3 := Y3 - t2
+  fpSub(y3, y3, t0)  // Y3 := Y3 - t0
+  fpAdd(t1, y3, y3)  // t1 := Y3 + Y3
+  fpAdd(y3, t1, y3)  // Y3 := t1 + Y3
+  fpAdd(t1, t0, t0)  // t1 := t0 + t0
+  fpAdd(t0, t1, t0)  // t0 := t1 + t0
+  fpSub(t0, t0, t2)  // t0 := t0 - t2
+  fpMul(t1, t4, y3)  // t1 := t4 * Y3
+  fpMul(t2, t0, y3)  // t2 := t0 * Y3
+  fpMul(y3, x3, z3)  // Y3 := X3 * Z3
+  fpAdd(y3, y3, t2)  // Y3 := Y3 + t2
+  fpMul(x3, t3, x3)  // X3 := t3 * X3
+  fpSub(x3, x3, t1)  // X3 := X3 - t1
+  fpMul(z3, t4, z3)  // Z3 := t4 * Z3
+  fpMul(t1, t3, t0)  // t1 := t3 * t0
+  fpAdd(z3, z3, t1)  // Z3 := Z3 + t1
+  limbsCopy(ptX(out), x3)
+  limbsCopy(ptY(out), y3)
+  limbsCopy(ptZ(out), z3)
+
+// p + p: algorithm 6 of Renes, Costello and Batina, for a = -3. The
+// output may be p.
+fn ptDouble(out: Addr, p: Addr):
+  t0 = rt.scratch(uint64, 4)
+  t1 = rt.scratch(uint64, 4)
+  t2 = rt.scratch(uint64, 4)
+  t3 = rt.scratch(uint64, 4)
+  x3 = rt.scratch(uint64, 4)
+  y3 = rt.scratch(uint64, 4)
+  z3 = rt.scratch(uint64, 4)
+  b = p256B()
+  fpMul(t0, ptX(p), ptX(p))  // t0 := X ^ 2
+  fpMul(t1, ptY(p), ptY(p))  // t1 := Y ^ 2
+  fpMul(t2, ptZ(p), ptZ(p))  // t2 := Z ^ 2
+  fpMul(t3, ptX(p), ptY(p))  // t3 := X * Y
+  fpAdd(t3, t3, t3)  // t3 := t3 + t3
+  fpMul(z3, ptX(p), ptZ(p))  // Z3 := X * Z
+  fpAdd(z3, z3, z3)  // Z3 := Z3 + Z3
+  fpMul(y3, b, t2)  // Y3 := b * t2
+  fpSub(y3, y3, z3)  // Y3 := Y3 - Z3
+  fpAdd(x3, y3, y3)  // X3 := Y3 + Y3
+  fpAdd(y3, x3, y3)  // Y3 := X3 + Y3
+  fpSub(x3, t1, y3)  // X3 := t1 - Y3
+  fpAdd(y3, t1, y3)  // Y3 := t1 + Y3
+  fpMul(y3, x3, y3)  // Y3 := X3 * Y3
+  fpMul(x3, x3, t3)  // X3 := X3 * t3
+  fpAdd(t3, t2, t2)  // t3 := t2 + t2
+  fpAdd(t2, t2, t3)  // t2 := t2 + t3
+  fpMul(z3, b, z3)  // Z3 := b * Z3
+  fpSub(z3, z3, t2)  // Z3 := Z3 - t2
+  fpSub(z3, z3, t0)  // Z3 := Z3 - t0
+  fpAdd(t3, z3, z3)  // t3 := Z3 + Z3
+  fpAdd(z3, z3, t3)  // Z3 := Z3 + t3
+  fpAdd(t3, t0, t0)  // t3 := t0 + t0
+  fpAdd(t0, t3, t0)  // t0 := t3 + t0
+  fpSub(t0, t0, t2)  // t0 := t0 - t2
+  fpMul(t0, t0, z3)  // t0 := t0 * Z3
+  fpAdd(y3, y3, t0)  // Y3 := Y3 + t0
+  fpMul(t0, ptY(p), ptZ(p))  // t0 := Y * Z
+  fpAdd(t0, t0, t0)  // t0 := t0 + t0
+  fpMul(z3, t0, z3)  // Z3 := t0 * Z3
+  fpSub(x3, x3, z3)  // X3 := X3 - Z3
+  fpMul(z3, t0, t1)  // Z3 := t0 * t1
+  fpAdd(z3, z3, z3)  // Z3 := Z3 + Z3
+  fpAdd(z3, z3, z3)  // Z3 := Z3 + Z3
+  limbsCopy(ptX(out), x3)
+  limbsCopy(ptY(out), y3)
+  limbsCopy(ptZ(out), z3)
+
+// The point at `from` copied to `to` where `mask` is all ones, and `to`
+// left as it was where it is 0. It keeps code of its own, with no branch.
+@noinline
+fn ptCmov(to: Addr, from: Addr, mask: uint64):
+  cmov4(to, from, mask)
+  cmov4(to.offset(32), from.offset(32), mask)
+  cmov4(to.offset(64), from.offset(64), mask)
+
+// table[w - 1] at `out`, or the identity for w = 0, w in 0..15: every
+// entry is read, and each kept or not by a mask from w.
+fn ptSelect(out: Addr, table: Addr, w: uint64):
+  ptIdentity(out)
+  let i = 1
+  while i < 16:
+    // i ^ w is below 16, so (i ^ w) - 1 has its top bit set only when
+    // i = w. It goes through `hidden` first, so that the compiler cannot
+    // read that test of equality into the subtraction.
+    same = hidden(i.to(uint64, wrap).bitXor(w)).sub(1, wrap).shiftRight(63)
+    ptCmov(out, table.offset(i.sub(1, wrap).mul(96, wrap)), hiddenMask64(same))
+    now i = i.add(1, wrap)
+
+// Four doublings of acc, then the addition of table[w - 1], or of the
+// identity for w = 0: one window of `ptMul`.
+fn ptWindow(acc: Addr, chosen: Addr, table: Addr, w: uint64):
+  ptDouble(acc, acc)
+  ptDouble(acc, acc)
+  ptDouble(acc, acc)
+  ptDouble(acc, acc)
+  ptSelect(chosen, table, w)
+  ptAdd(acc, acc, chosen)
+
+// k * pt, for the scalar k as four plain limbs, k < 2^256: the table of
+// 1 * pt to 15 * pt, then from the top nibble of k down, four doublings
+// and the addition of the nibble's entry. The limbs are little-endian in
+// memory, as both targets are, so byte j of k is at `k.offset(j)`. The
+// output may be pt.
+fn ptMul(out: Addr, pt: Addr, k: Addr):
+  table = rt.scratch(uint64, 180)
+  rt.copy(table, pt, 96)
+  // Entry j holds (j + 1) * pt: 2 * pt, 3 * pt, then 4 * pt, 5 * pt...
+  let j = 1
+  while j < 15:
+    ptDouble(table.offset(j.mul(96, wrap)), table.offset(j.shiftRight(1).mul(96, wrap)))
+    ptAdd(table.offset(j.add(1, wrap).mul(96, wrap)), table.offset(j.mul(96, wrap)), pt)
+    now j = j.add(2, wrap)
+  acc = rt.scratch(uint64, 12)
+  chosen = rt.scratch(uint64, 12)
+  ptIdentity(acc)
+  let at = 31
+  while at >= 0:
+    byte = k.offset(at).load(uint8)
+    ptWindow(acc, chosen, table, uint64(byte.shiftRight(4)))
+    ptWindow(acc, chosen, table, uint64(byte.bitAnd(15)))
+    now at = at.sub(1, wrap)
+  rt.copy(out, acc, 96)
+
+// The affine x and y of pt, as plain limbs. The identity gives 0 and 0.
+fn ptAffine(x: Addr, y: Addr, pt: Addr):
+  zinv = rt.scratch(uint64, 4)
+  fpInvert(zinv, ptZ(pt))
+  fpMul(x, ptX(pt), zinv)
+  fpMul(y, ptY(pt), zinv)
+  fpMul(x, x, p256Plain1())
+  fpMul(y, y, p256Plain1())
+
+// 1 if the plain limbs x and y are below p and y^2 = x^3 - 3x + b, else
+// 0; and the point (x : y : 1) at `pt`. Public values only.
+fn ptFromAffine(pt: Addr, x: Addr, y: Addr) -> uint64:
+  in_range = below4(x, p256P()).bitAnd(below4(y, p256P()))
+  fpMul(ptX(pt), x, p256R2P())
+  fpMul(ptY(pt), y, p256R2P())
+  limbsCopy(ptZ(pt), p256OneP())
+  left = rt.scratch(uint64, 4)
+  right = rt.scratch(uint64, 4)
+  t = rt.scratch(uint64, 4)
+  fpMul(left, ptY(pt), ptY(pt))
+  fpMul(right, ptX(pt), ptX(pt))
+  fpMul(right, right, ptX(pt))
+  fpAdd(t, ptX(pt), ptX(pt))
+  fpAdd(t, t, ptX(pt))
+  fpSub(right, right, t)
+  fpAdd(right, right, p256B())
+  in_range.bitAnd(equal4(left, right))
+
+// ---------------------------------------------------------------------
+// SHA-256 (FIPS 180-4). A state is 112 bytes: the eight hash words, the
+// 64-byte block it is filling, how much of it is filled, and the total
+// length in bytes.
+
+// x rotated right by n, 1 <= n <= 31.
+fn ror32(x: uint32, n: int in 1..31) -> uint32:
+  x.shiftRight(n).bitOr(x.shiftLeft(32 - n, wrap))
+
+// The state's hash words after one 64-byte block.
+fn sha256Compress(state: Addr, block: Addr):
+  // The message schedule: the first loop writes words 0 to 15, the
+  // second 16 to 63.
+  w = rt.scratch(uint32, 64)
+  let j = 0
+  while j < 16:
+    w.offset(j.mul(4, wrap)).storeAligned(uint32, swap32(block.offset(j.mul(4, wrap)).load(uint32)))
+    now j = j.add(1, wrap)
+  while j < 64:
+    two = w.offset(j.sub(2, wrap).mul(4, wrap)).loadAligned(uint32)
+    fifteen = w.offset(j.sub(15, wrap).mul(4, wrap)).loadAligned(uint32)
+    seven = w.offset(j.sub(7, wrap).mul(4, wrap)).loadAligned(uint32)
+    sixteen = w.offset(j.sub(16, wrap).mul(4, wrap)).loadAligned(uint32)
+    sigma1 = ror32(two, 17).bitXor(ror32(two, 19)).bitXor(two.shiftRight(10))
+    sigma0 = ror32(fifteen, 7).bitXor(ror32(fifteen, 18)).bitXor(fifteen.shiftRight(3))
+    w.offset(
+      j.mul(4, wrap)
+    ).storeAligned(uint32, sigma1.add(seven, wrap).add(sigma0, wrap).add(sixteen, wrap))
+    now j = j.add(1, wrap)
+  let a = state.loadAligned(uint32)
+  let b = state.offset(4).loadAligned(uint32)
+  let c = state.offset(8).loadAligned(uint32)
+  let d = state.offset(12).loadAligned(uint32)
+  let e = state.offset(16).loadAligned(uint32)
+  let f = state.offset(20).loadAligned(uint32)
+  let g = state.offset(24).loadAligned(uint32)
+  let h = state.offset(28).loadAligned(uint32)
+  let round = 0
+  while round < 64:
+    big1 = ror32(e, 6).bitXor(ror32(e, 11)).bitXor(ror32(e, 25))
+    choice = e.bitAnd(f).bitXor(e.bitNot().bitAnd(g))
+    word = sha256Rounds().offset(
+      round.mul(4, wrap)
+    ).loadAligned(uint32).add(w.offset(round.mul(4, wrap)).loadAligned(uint32), wrap)
+    t1 = h.add(big1, wrap).add(choice, wrap).add(word, wrap)
+    big0 = ror32(a, 2).bitXor(ror32(a, 13)).bitXor(ror32(a, 22))
+    majority = a.bitAnd(b).bitXor(a.bitAnd(c)).bitXor(b.bitAnd(c))
+    t2 = big0.add(majority, wrap)
+    now h = g
+    now g = f
+    now f = e
+    now e = d.add(t1, wrap)
+    now d = c
+    now c = b
+    now b = a
+    now a = t1.add(t2, wrap)
+    now round = round.add(1, wrap)
+  state.storeAligned(uint32, state.loadAligned(uint32).add(a, wrap))
+  state.offset(4).storeAligned(uint32, state.offset(4).loadAligned(uint32).add(b, wrap))
+  state.offset(8).storeAligned(uint32, state.offset(8).loadAligned(uint32).add(c, wrap))
+  state.offset(12).storeAligned(uint32, state.offset(12).loadAligned(uint32).add(d, wrap))
+  state.offset(16).storeAligned(uint32, state.offset(16).loadAligned(uint32).add(e, wrap))
+  state.offset(20).storeAligned(uint32, state.offset(20).loadAligned(uint32).add(f, wrap))
+  state.offset(24).storeAligned(uint32, state.offset(24).loadAligned(uint32).add(g, wrap))
+  state.offset(28).storeAligned(uint32, state.offset(28).loadAligned(uint32).add(h, wrap))
+
+fn sha256Init(state: Addr):
+  rt.copy(state, sha256Start(), 32)
+  state.offset(96).storeAligned(int, 0)
+  state.offset(104).storeAligned(uint64, 0)
+
+fn sha256Update(state: Addr, data: Addr, size: int):
+  block = state.offset(32)
+  let filled = state.offset(96).loadAligned(int)
+  let at = 0
+  while at < size:
+    if filled == 0 and size.sub(at, wrap) >= 64:
+      sha256Compress(state, data.offset(at))
+      now at = at.add(64, wrap)
+    else:
+      block.offset(filled).store(uint8, data.offset(at).load(uint8))
+      now filled = filled.add(1, wrap)
+      now at = at.add(1, wrap)
+      if filled == 64:
+        sha256Compress(state, block)
+        now filled = 0
+  state.offset(96).storeAligned(int, filled)
+  total = state.offset(104).loadAligned(uint64)
+  state.offset(104).storeAligned(uint64, total.add(size.to(uint64, wrap), wrap))
+
+// The 32-byte hash, big-endian words.
+fn sha256Final(state: Addr, hash: Addr):
+  block = state.offset(32)
+  let filled = state.offset(96).loadAligned(int)
+  block.offset(filled).store(uint8, 128)
+  now filled = filled.add(1, wrap)
+  if filled > 56:
+    while filled < 64:
+      block.offset(filled).store(uint8, 0)
+      now filled = filled.add(1, wrap)
+    sha256Compress(state, block)
+    now filled = 0
+  while filled < 56:
+    block.offset(filled).store(uint8, 0)
+    now filled = filled.add(1, wrap)
+  // The length in bits, 64 bits big-endian.
+  total = state.offset(104).loadAligned(uint64)
+  block.offset(56).store(uint64, swap64(total.shiftLeft(3, wrap)))
+  sha256Compress(state, block)
+  let i = 0
+  while i < 32:
+    hash.offset(i).store(uint32, swap32(state.offset(i).loadAligned(uint32)))
+    now i = i.add(4, wrap)
+
+// ---------------------------------------------------------------------
+// HMAC-SHA-256 (RFC 2104) with a 32-byte key, and RFC 6979's HMAC-DRBG.
+
+// Starts `state` on the key's inner pad: the key XOR 0x36, then 32 bytes
+// of 0x36.
+fn hmacStart(state: Addr, key: Addr):
+  pad = rt.scratch(uint8, 64)
+  let i = 0
+  while i < 32:
+    pad.offset(i).store(uint8, key.offset(i).load(uint8).bitXor(0x36))
+    pad.offset(i.add(32, wrap)).store(uint8, 0x36)
+    now i = i.add(1, wrap)
+  sha256Init(state)
+  sha256Update(state, pad, 64)
+
+// The 32-byte tag of what `state` took after `hmacStart(state, key)`, at
+// `out`, which may be the key.
+fn hmacFinish(state: Addr, key: Addr, out: Addr):
+  inner = rt.scratch(uint8, 32)
+  sha256Final(state, inner)
+  pad = rt.scratch(uint8, 64)
+  let i = 0
+  while i < 32:
+    pad.offset(i).store(uint8, key.offset(i).load(uint8).bitXor(0x5c))
+    pad.offset(i.add(32, wrap)).store(uint8, 0x5c)
+    now i = i.add(1, wrap)
+  sha256Init(state)
+  sha256Update(state, pad, 64)
+  sha256Update(state, inner, 32)
+  sha256Final(state, out)
+
+// V = HMAC_K(V), on the 32-byte K and V.
+fn drbgNext(k: Addr, v: Addr):
+  state = rt.scratch(uint64, 14)
+  hmacStart(state, k)
+  sha256Update(state, v, 32)
+  hmacFinish(state, k, v)
+
+// K = HMAC_K(V || separator || x || h), then V = HMAC_K(V): RFC 6979's
+// steps d to g, with `seeded` 1. With `seeded` 0, x and h are left out,
+// as the update after a rejected candidate (step h.3) has it.
+fn drbgMix(k: Addr, v: Addr, separator: uint8, x: Addr, h: Addr, seeded: int):
+  state = rt.scratch(uint64, 14)
+  hmacStart(state, k)
+  sha256Update(state, v, 32)
+  byte = rt.scratch(uint8, 1)
+  byte.store(uint8, separator)
+  sha256Update(state, byte, 1)
+  if seeded == 1:
+    sha256Update(state, x, 32)
+    sha256Update(state, h, 32)
+  hmacFinish(state, k, k)
+  drbgNext(k, v)
+
+// RFC 6979's nonce (section 3.2) for P-256 and SHA-256, as four plain
+// limbs at `nonce`, for the private key x and h = bits2octets(H(m)),
+// each 32 big-endian bytes; 1 if one of the first four candidates is in
+// [1, n - 1], else 0. qlen and hlen are both 256, so one HMAC block is a
+// candidate, and bits2int cuts nothing.
+fn rfc6979(nonce: Addr, x: Addr, h: Addr) -> uint64:
+  k = rt.scratch(uint8, 32)
+  v = rt.scratch(uint8, 32)
+  let i = 0
+  while i < 32:
+    k.offset(i).store(uint8, 0)
+    v.offset(i).store(uint8, 1)
+    now i = i.add(1, wrap)
+  drbgMix(k, v, 0, x, h, 1)
+  drbgMix(k, v, 1, x, h, 1)
+  candidate = rt.scratch(uint64, 4)
+  let j = 0
+  while j < 32:
+    nonce.offset(j).storeAligned(uint64, 0)
+    now j = j.add(8, wrap)
+  let found = uint64(0)
+  let tries = 0
+  while tries < 4:
+    if tries > 0: drbgMix(k, v, 0, x, h, 0)
+    drbgNext(k, v)
+    limbsFromBig(candidate, v)
+    valid = scalarValid(candidate)
+    // The first valid candidate: valid now, and none before it.
+    limbsCmov(nonce, candidate, hiddenMask64(valid.bitAnd(found.bitXor(1))))
+    now found = found.bitOr(valid)
+    now tries = tries.add(1, wrap)
+  found
+
+// ---------------------------------------------------------------------
+// The steps' work.
+
+// The SHA-256 of the message as plain limbs, reduced modulo n once: e
+// for the signature, and bits2int(H(m)) mod n, whose 32 big-endian bytes
+// are RFC 6979's bits2octets(H(m)), at `octets`.
+fn digestScalar(e: Addr, octets: Addr, message: Addr, size: int):
+  state = rt.scratch(uint64, 14)
+  sha256Init(state)
+  sha256Update(state, message, size)
+  sha256Final(state, octets)
+  limbsFromBig(e, octets)
+  // e < 2^256 < 2n, so e - n mod n, which adds n back only where e < n,
+  // is e mod n.
+  modSub(e, e, p256N(), p256N())
+  bigFromLimbs(octets, e)
+
+// The public key of the 32-byte big-endian scalar d: 04, x and y, 65
+// bytes at `out`; 1 if 1 <= d < n, else 0.
+fn p256Public(out: Addr, scalar: Addr) -> uint64:
+  d = rt.scratch(uint64, 4)
+  limbsFromBig(d, scalar)
+  valid = scalarValid(d)
+  pt = rt.scratch(uint64, 12)
+  ptMul(pt, p256G(), d)
+  x = rt.scratch(uint64, 4)
+  y = rt.scratch(uint64, 4)
+  ptAffine(x, y, pt)
+  out.store(uint8, 4)
+  bigFromLimbs(out.offset(1), x)
+  bigFromLimbs(out.offset(33), y)
+  valid
+
+// The signature of the message by the 32-byte big-endian scalar d: r
+// and s, 64 bytes at `out`; 1 if 1 <= d < n, a nonce was found, and r
+// and s are not 0, else 0. r = x(k * G) mod n and s = k^-1 (e + r d) mod
+// n (FIPS 186-5, section 6.4.1).
+fn p256SignDigest(out: Addr, scalar: Addr, message: Addr, size: int) -> uint64:
+  d = rt.scratch(uint64, 4)
+  limbsFromBig(d, scalar)
+  let verdict = scalarValid(d)
+  e = rt.scratch(uint64, 4)
+  octets = rt.scratch(uint8, 32)
+  digestScalar(e, octets, message, size)
+  k = rt.scratch(uint64, 4)
+  now verdict = verdict.bitAnd(rfc6979(k, scalar, octets))
+  // r = x(k * G) mod n. x < p < 2n, so x - n mod n is x mod n.
+  pt = rt.scratch(uint64, 12)
+  ptMul(pt, p256G(), k)
+  r = rt.scratch(uint64, 4)
+  y = rt.scratch(uint64, 4)
+  ptAffine(r, y, pt)
+  modSub(r, r, p256N(), p256N())
+  // s = k^-1 (e + r d), in Montgomery form modulo n.
+  km = rt.scratch(uint64, 4)
+  scMul(km, k, p256R2N())
+  montPow(km, km, p256NMinus2(), p256N(), p256NInv(), p256OneN())
+  rm = rt.scratch(uint64, 4)
+  dm = rt.scratch(uint64, 4)
+  em = rt.scratch(uint64, 4)
+  scMul(rm, r, p256R2N())
+  scMul(dm, d, p256R2N())
+  scMul(em, e, p256R2N())
+  s = rt.scratch(uint64, 4)
+  scMul(s, rm, dm)
+  modAdd(s, s, em, p256N())
+  scMul(s, s, km)
+  scMul(s, s, p256Plain1())
+  now verdict = verdict.bitAnd(isZero4(r).bitXor(1)).bitAnd(isZero4(s).bitXor(1))
+  bigFromLimbs(out, r)
+  bigFromLimbs(out.offset(32), s)
+  verdict
+
+// ECDH on P-256 (SEC 1, section 3.3.1; NIST SP 800-56A, section 5.7.1.2,
+// with the full public-key validation of section 5.6.2.3.3): the 32-byte
+// big-endian x-coordinate of d * Q at `out`, for the 32-byte big-endian
+// scalar d at `scalar` and the 65-byte point Q at `point`, 04 || x || y,
+// the peer's public key; 1 if 1 <= d < n, Q is 04 with x and y below p
+// and on the curve, and d * Q is not the point at infinity, else 0. P-256
+// has cofactor 1, so a point on the curve has order n and d * Q is never
+// the identity for such a d and Q; the test of Z is the SP's own step
+// and costs one masked compare. Constant time in d: the scalar
+// multiplication is `ptMul`'s fixed window with masked table reads, the
+// inverse of Z is a Fermat power over the public exponent p - 2, and
+// every verdict is a mask. Q is public, so its checks may take any time,
+// but they are masks too, and `ptMul` runs whatever they find, so the
+// time of a call does not tell an invalid point from a valid one either.
+fn p256Ecdh(out: Addr, scalar: Addr, point: Addr) -> uint64:
+  d = rt.scratch(uint64, 4)
+  limbsFromBig(d, scalar)
+  let verdict = scalarValid(d)
+  x = rt.scratch(uint64, 4)
+  y = rt.scratch(uint64, 4)
+  limbsFromBig(x, point.offset(1))
+  limbsFromBig(y, point.offset(33))
+  q = rt.scratch(uint64, 12)
+  // The first byte is 04: (byte ^ 4) - 1 has its top bit set only then.
+  first = hidden(hidden(uint64(point.load(uint8)).bitXor(4)).sub(1, wrap).shiftRight(63))
+  now verdict = verdict.bitAnd(ptFromAffine(q, x, y)).bitAnd(first)
+  shared = rt.scratch(uint64, 12)
+  ptMul(shared, q, d)
+  now verdict = verdict.bitAnd(isZero4(ptZ(shared)).bitXor(1))
+  sx = rt.scratch(uint64, 4)
+  sy = rt.scratch(uint64, 4)
+  ptAffine(sx, sy, shared)
+  bigFromLimbs(out, sx)
+  verdict
+
+// 1 if the 65 bytes at `point` are 04 and a point of the curve, and, when
+// `signed` is 64, the 64 bytes at `signature` are r and s in [1, n - 1]
+// and a signature of the message by that point (FIPS 186-5, section
+// 6.4.2), else 0. Every input is public.
+fn p256VerifyDigest(point: Addr, message: Addr, size: int, signature: Addr, signed: int) -> uint64:
+  x = rt.scratch(uint64, 4)
+  y = rt.scratch(uint64, 4)
+  limbsFromBig(x, point.offset(1))
+  limbsFromBig(y, point.offset(33))
+  q = rt.scratch(uint64, 12)
+  // The first byte is 04: (byte ^ 4) - 1 has its top bit set only then.
+  first = hidden(hidden(uint64(point.load(uint8)).bitXor(4)).sub(1, wrap).shiftRight(63))
+  let verdict = ptFromAffine(q, x, y).bitAnd(first)
+  if signed != 64: return verdict
+  r = rt.scratch(uint64, 4)
+  s = rt.scratch(uint64, 4)
+  limbsFromBig(r, signature)
+  limbsFromBig(s, signature.offset(32))
+  now verdict = verdict.bitAnd(scalarValid(r)).bitAnd(scalarValid(s))
+  e = rt.scratch(uint64, 4)
+  octets = rt.scratch(uint8, 32)
+  digestScalar(e, octets, message, size)
+  // w = s^-1; u1 = e w and u2 = r w, as plain limbs.
+  w = rt.scratch(uint64, 4)
+  scMul(w, s, p256R2N())
+  montPow(w, w, p256NMinus2(), p256N(), p256NInv(), p256OneN())
+  u1 = rt.scratch(uint64, 4)
+  u2 = rt.scratch(uint64, 4)
+  scMul(u1, e, w)
+  scMul(u2, r, w)
+  // R = u1 * G + u2 * Q, by the complete formulas: R at infinity has
+  // Z = 0.
+  pr = rt.scratch(uint64, 12)
+  pq = rt.scratch(uint64, 12)
+  ptMul(pr, p256G(), u1)
+  ptMul(pq, q, u2)
+  ptAdd(pr, pr, pq)
+  now verdict = verdict.bitAnd(isZero4(ptZ(pr)).bitXor(1))
+  rx = rt.scratch(uint64, 4)
+  ry = rt.scratch(uint64, 4)
+  ptAffine(rx, ry, pr)
+  modSub(rx, rx, p256N(), p256N())
+  verdict.bitAnd(equal4(rx, r))
+
+// 1 if lo <= c <= hi, else 0, for c, lo and hi below 256: each
+// difference borrows into the top bit only when it is negative.
+fn charIn(c: uint64, lo: uint64, hi: uint64) -> uint64:
+  c.sub(lo, wrap).bitOr(hi.sub(c, wrap)).shiftRight(63).bitXor(1)
+
+// The value of a base64url character (RFC 4648, section 5), and in
+// `valid`'s low bit 1 if it is one. No branch and no table: each class
+// adds its value under a mask from a comparison.
+fn base64UrlValue(byte: uint64, valid: Addr) -> uint64:
+  // c is below 256, which the compiler must not know: it could read each
+  // class's range into comparisons.
+  c = hidden(byte)
+  upper = charIn(c, 65, 90)
+  lower = charIn(c, 97, 122)
+  digit = charIn(c, 48, 57)
+  dash = charIn(c, 45, 45)
+  underscore = charIn(c, 95, 95)
+  let value = c.sub(65, wrap).bitAnd(hiddenMask64(upper))
+  now value = value.bitOr(c.sub(71, wrap).bitAnd(hiddenMask64(lower)))
+  now value = value.bitOr(c.add(4, wrap).bitAnd(hiddenMask64(digit)))
+  now value = value.bitOr(uint64(62).bitAnd(hiddenMask64(dash)))
+  now value = value.bitOr(uint64(63).bitAnd(hiddenMask64(underscore)))
+  valid.storeAligned(uint64, hidden(upper.bitOr(lower).bitOr(digit).bitOr(dash).bitOr(underscore)))
+  value.bitAnd(63)
+
+// 1 if the 32 big-endian bytes at `key` are in [1, n - 1], else 0.
+fn keyInRange(key: Addr) -> uint64:
+  d = rt.scratch(uint64, 4)
+  limbsFromBig(d, key)
+  scalarValid(d)
+
+// A private key at `out`, 32 bytes, from `size` bytes at `from`: the 32
+// bytes themselves, or 43 characters of unpadded base64url (a JWK's
+// `d`, `base64Url32`); 1 if the characters are base64url, the last one's
+// two unused bits are 0, and 1 <= d < n, else 0.
+fn p256LoadKey(out: Addr, from: Addr, size: int) -> uint64:
+  if size == 32:
+    rt.copy(out, from, 32)
+    return keyInRange(out)
+  if size != 43: return 0
+  base64Url32(out, from).bitAnd(keyInRange(out))
+
+// 32 bytes at `out` from the 43 characters of unpadded base64url at
+// `from` (RFC 4648, section 5), decoded with no branch and no table on a
+// character: 1 if each is a base64url character and the last one's two
+// unused bits are 0, else 0. P-256's JWK keys and Fernet's keys use it.
+fn base64Url32(out: Addr, from: Addr) -> uint64:
+  let ok = uint64(1)
+  valid = rt.scratch(uint64, 1)
+  // Ten groups of four characters give 30 bytes; the last three give
+  // 18 bits, 2 bytes and 2 bits that must be 0.
+  let group = 0
+  while group < 10:
+    at = from.offset(group.mul(4, wrap))
+    let bits = uint64(0)
+    let i = 0
+    while i < 4:
+      bits_of = base64UrlValue(uint64(at.offset(i).load(uint8)), valid)
+      now ok = ok.bitAnd(valid.loadAligned(uint64))
+      now bits = bits.shiftLeft(6, wrap).bitOr(bits_of)
+      now i = i.add(1, wrap)
+    to = out.offset(group.mul(3, wrap))
+    to.store(uint8, bits.shiftRight(16).to(uint8, wrap))
+    to.offset(1).store(uint8, bits.shiftRight(8).to(uint8, wrap))
+    to.offset(2).store(uint8, bits.to(uint8, wrap))
+    now group = group.add(1, wrap)
+  let tail = uint64(0)
+  let j = 40
+  while j < 43:
+    bits_of = base64UrlValue(uint64(from.offset(j).load(uint8)), valid)
+    now ok = ok.bitAnd(valid.loadAligned(uint64))
+    now tail = tail.shiftLeft(6, wrap).bitOr(bits_of)
+    now j = j.add(1, wrap)
+  out.offset(30).store(uint8, tail.shiftRight(10).to(uint8, wrap))
+  out.offset(31).store(uint8, tail.shiftRight(2).to(uint8, wrap))
+  // The two unused bits are 0: (tail & 3) - 1 borrows only then.
+  ok.bitAnd(hidden(hidden(tail.bitAnd(3)).sub(1, wrap).shiftRight(63)))
+
+// ---------------------------------------------------------------------
+// SHA-256's tables.
+
+fn sha256Rounds() -> Addr:
+  rt.table(
+    uint32,
+    [
+      0x428a2f98
+      0x71374491
+      0xb5c0fbcf
+      0xe9b5dba5
+      0x3956c25b
+      0x59f111f1
+      0x923f82a4
+      0xab1c5ed5
+      0xd807aa98
+      0x12835b01
+      0x243185be
+      0x550c7dc3
+      0x72be5d74
+      0x80deb1fe
+      0x9bdc06a7
+      0xc19bf174
+      0xe49b69c1
+      0xefbe4786
+      0x0fc19dc6
+      0x240ca1cc
+      0x2de92c6f
+      0x4a7484aa
+      0x5cb0a9dc
+      0x76f988da
+      0x983e5152
+      0xa831c66d
+      0xb00327c8
+      0xbf597fc7
+      0xc6e00bf3
+      0xd5a79147
+      0x06ca6351
+      0x14292967
+      0x27b70a85
+      0x2e1b2138
+      0x4d2c6dfc
+      0x53380d13
+      0x650a7354
+      0x766a0abb
+      0x81c2c92e
+      0x92722c85
+      0xa2bfe8a1
+      0xa81a664b
+      0xc24b8b70
+      0xc76c51a3
+      0xd192e819
+      0xd6990624
+      0xf40e3585
+      0x106aa070
+      0x19a4c116
+      0x1e376c08
+      0x2748774c
+      0x34b0bcb5
+      0x391c0cb3
+      0x4ed8aa4a
+      0x5b9cca4f
+      0x682e6ff3
+      0x748f82ee
+      0x78a5636f
+      0x84c87814
+      0x8cc70208
+      0x90befffa
+      0xa4506ceb
+      0xbef9a3f7
+      0xc67178f2
+    ]
+  )
+
+fn sha256Start() -> Addr:
+  rt.table(
+    uint32,
+    [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+  )

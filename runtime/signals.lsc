@@ -1,0 +1,946 @@
+// signals: M13's capture of SIGHUP, SIGINT and SIGTERM as `signals`
+// events, SIGQUIT's too once `signals.capture("quit")` asks for it, and
+// `terminal:`'s suppression of terminal-generated SIGINT and SIGQUIT (on
+// Linux, one a process sends stays an event once `signals.capture` asked
+// for it), of
+// src/runtime-io.c, in LightScript, on Linux and arm64 macOS (the project plan,
+// part 3, item 5.6c, its second step), in the `core` unit after
+// runtime/streams.lsc.
+//
+// The calls are the kernel's: rt_sigaction, rt_sigprocmask, rt_sigsuspend
+// and, at a terminal child's last reap, rt_sigtimedwait, with its 8-byte
+// signal set (runtime/linux.lsc). A handler
+// returns to the kernel through `lsc_signal_return`, which `signalAction`
+// sets as the restorer. The state lasts until the process exits. Every
+// scheduler thread inherits the blocked event signals; only the delivery
+// thread unmasks them, while it waits in sigsuspend. Its pipe stays open,
+// so the handler never writes to a closed or reused number.
+
+@extern("lsc_sys_rt_sigprocmask")
+@target("linux-x86_64", "linux-arm64")
+fn kernelSignalMask(how: int32, set: Addr, old: Addr) -> int
+
+@extern("lsc_sys_rt_sigsuspend")
+@target("linux-x86_64", "linux-arm64")
+fn kernelSignalSuspend(mask: Addr) -> int
+
+@extern("lsc_sys_rt_sigtimedwait")
+@target("linux-x86_64", "linux-arm64")
+fn kernelSignalTimedWait(set: Addr, information: Addr, timeout: Addr) -> int
+
+@extern("lsc_signal_return")
+@target("linux-x86_64", "linux-arm64")
+fn signalReturn()
+
+// On macOS, runtime/darwin.lsc's: sigaction with its own trampoline,
+// the calling thread's mask (`__pthread_sigmask`), and sigsuspend, each
+// with macOS's 32-bit signal set. (`systemSignalAction` is
+// runtime/streams.lsc's.)
+@extern("lsc_sys_sigprocmask")
+@target("macos-arm64")
+fn kernelSignalMask(how: int32, set: Addr, old: Addr) -> int
+
+@extern("lsc_sys_sigsuspend")
+@target("macos-arm64")
+fn kernelSignalSuspend(mask: Addr) -> int
+
+// `struct sigaction`. On Linux, the kernel's, 32 bytes on both targets: 0
+// the handler (0 SIG_DFL, 1 SIG_IGN), 8 the flags, 16 the restorer, 24 the
+// mask. On macOS, the C library's, 16 bytes (xnu's bsd/sys/signal.h),
+// which runtime/darwin.lsc's sigaction takes: 0 the handler, 8 the mask
+// (32 bits), 12 the flags. 32 bytes hold either.
+fn actionSize() -> uint64:
+  32
+
+@target("linux-x86_64", "linux-arm64")
+fn flagsAt() -> int:
+  8
+
+@target("macos-arm64")
+fn flagsAt() -> int:
+  12
+
+@target("linux-x86_64", "linux-arm64")
+fn maskAt() -> int:
+  24
+
+@target("macos-arm64")
+fn maskAt() -> int:
+  8
+
+// sigaction(2): a new action, when there is one, returns through
+// `lsc_signal_return` (SA_RESTORER, 0x04000000), and its handler runs on
+// the thread's signal stack (SA_ONSTACK, which runtime/linux.lsc's
+// rt_sigaction adds to each handler's action). 0, or -1 on failure.
+@target("linux-x86_64", "linux-arm64")
+fn signalAction(number: int32, action: Addr, old: Addr) -> int32:
+  if not action.isNull():
+    action.offset(8).store(uint64, action.offset(8).load(uint64).bitOr(67108864))
+    action.offset(16).store(Addr, rt.function(signalReturn))
+  if systemSignalAction(number, action, old) == 0: int32(0) else: int32(-1)
+
+// On macOS, runtime/darwin.lsc's sigaction gives the kernel its own
+// trampoline, so no restorer is set here.
+@target("macos-arm64")
+fn signalAction(number: int32, action: Addr, old: Addr) -> int32:
+  if systemSignalAction(number, action, old) == 0: int32(0) else: int32(-1)
+
+fn signalMaskChange(how: int32, set: Addr, old: Addr) -> int32:
+  if kernelSignalMask(how, set, old) == 0: int32(0) else: int32(-1)
+
+fn signalSuspend(mask: Addr):
+  kernelSignalSuspend(mask)
+
+// SA_RESTART.
+@target("linux-x86_64", "linux-arm64")
+fn restartFlag() -> int32:
+  268435456
+
+@target("macos-arm64")
+fn restartFlag() -> int32:
+  2
+
+// SIG_BLOCK.
+@target("linux-x86_64", "linux-arm64")
+fn blockHow() -> int32:
+  0
+
+@target("macos-arm64")
+fn blockHow() -> int32:
+  1
+
+fn hupText() -> Addr:
+  text(24)
+
+fn intText() -> Addr:
+  text(25)
+
+fn termText() -> Addr:
+  text(26)
+
+fn quitText() -> Addr:
+  text(65)
+
+// The pipe from the handler to the delivery thread.
+fn signalPipe(index: int32) -> Addr:
+  if index == 0:
+    rt.global(int32, 1, "lsc.io.signal_pipe_0", -1)
+  else:
+    rt.global(int32, 1, "lsc.io.signal_pipe_1", -1)
+
+// The delivery thread's mask in sigsuspend: the one main started with,
+// without the event signals: SIGQUIT's too, unless main started with it
+// blocked (`quitBlockedAtStart`).
+fn signalMask() -> Addr:
+  rt.global(uint64, 16, "lsc.io.signal_mask")
+
+// The events not yet taken, each signal at most once, oldest first. The
+// queue, its count, `signalStopped` and `quitCaptured` are under the
+// lock, as the pending requests are.
+fn signalQueue() -> Addr:
+  rt.global(uint8, 4, "lsc.io.signal_queue")
+
+fn signalCount() -> Addr:
+  rt.global(int32, 1, "lsc.io.signal_count")
+
+// 1 once `lsc_signals_stop` has run: no more events. SIGHUP's and
+// SIGTERM's capture is replaced by their defaults then, SIGINT's too unless
+// a `terminal:` child lives, and SIGQUIT's where `signals.capture("quit")`
+// took it (`signalStop`).
+fn signalStopped() -> Addr:
+  rt.global(int32, 1, "lsc.io.signal_stopped")
+
+// Whether `signals.capture("quit")` has installed SIGQUIT's capture: 1
+// from then until `signals.stop()`. Until it does, SIGQUIT keeps the
+// action and mask it had before `quit` was an event, so a program that
+// never asks still ends on Ctrl-\ unless it started with SIGQUIT ignored
+// or blocked. Under the lock.
+fn quitCaptured() -> Addr:
+  rt.global(int32, 1, "lsc.io.signal_quit_captured")
+
+// 1 once `signals.capture("int")` has run: from then on, while a
+// `terminal:` child lives, a SIGINT a process sends stays an event on
+// Linux (`terminalAction`). Until it does, SIGINT is ignored meanwhile,
+// as system(3) does, so a wrapper that never asks keeps that. Under the
+// lock.
+fn intCaptured() -> Addr:
+  rt.global(int32, 1, "lsc.io.signal_int_captured")
+
+// 1 when main started with SIGQUIT blocked: it stays blocked in every
+// thread, the delivery thread too, so SIGQUIT neither ends the program nor
+// becomes an event, as before `quit` was one, and `signals.capture("quit")`
+// changes nothing. Written once, by `signalsInit`.
+fn quitBlockedAtStart() -> Addr:
+  rt.global(int32, 1, "lsc.io.signal_quit_blocked")
+
+@extern("lsc.secret_catch_hook")
+fn secretCatchHook() -> Addr
+
+@extern("lsc.quit_held")
+fn quitHeld() -> Addr
+
+// runtime/heap.lsc's: SIGQUIT's action changes here, and SIGINT's and
+// SIGQUIT's at a `terminal:` child's start and last reap, are one step
+// each against a secret read's setup, its teardown, and its look at
+// SIGINT's action and kill (runtime/capabilities.lsc).
+@extern("lsc.signal_action_take")
+fn signalActionTake()
+
+@extern("lsc.signal_action_give")
+fn signalActionGive()
+
+// Of SIGHUP, SIGINT, SIGQUIT and SIGTERM, those this process started with
+// ignored (bit n - 1 for signal n), as `nohup` starts it with SIGHUP, or a
+// shell without job control starts a background job with SIGINT and
+// SIGQUIT: these keep
+// SIG_IGN, take no capture and give no event, and children inherit the
+// ignore (processes.lsc, `childDefaults`), as exec keeps it and the Rust
+// lsc kept it. Written once, by `signalsInit`.
+fn signalsKeptIgnored() -> Addr:
+  rt.global(uint64, 1, "lsc.io.signals_kept_ignored")
+
+// Signal `number` (1 to 64) as its bit, as `addSignal` sets it.
+fn signalBit(number: int32) -> uint64:
+  uint64(1).shiftLeft(int(number).sub(1, wrap) % 64, wrap)
+
+fn keptIgnored(number: int32) -> bool:
+  signalsKeptIgnored().load(uint64).bitAnd(signalBit(number)) != 0
+
+// The event signals, SIGHUP, SIGINT, SIGTERM and SIGQUIT, by index from
+// 0. The first three are captured from main's start; SIGQUIT, the last,
+// only once `signals.capture("quit")` asks.
+fn eventSignal(index: int32) -> int32:
+  if index == 0: int32(1) elif index == 1: int32(2) elif index == 2: int32(15) else: int32(3)
+
+// Whether the action at `action` (a `struct sigaction`) is SIG_IGN.
+fn ignores(action: Addr) -> bool:
+  action.load(uint64) == 1
+
+// `terminal:` (as system(3)): while any terminal child lives, from before
+// its spawn until its reap, this process ignores SIGINT (2) and SIGQUIT
+// (3), so a terminal's Ctrl-C or Ctrl-\ reaches only the child. The first
+// child saves the actions, M13's capture included, and the last reap
+// restores them. The child gets the default actions (processes.lsc).
+// Where the saved action is the capture and the program asked for it
+// (`signals.capture("int")` or `("quit")`), on Linux, the signal gets
+// `terminalFilter` rather than the ignore: one a process sent (`kill`) is
+// still an event, so a program can pass it on to the child, and only the
+// terminal's own is the child's alone (`terminalAction`). Under the lock.
+fn terminalCount() -> Addr:
+  rt.global(int32, 1, "lsc.io.terminal_count")
+
+fn terminalSaved(index: int) -> Addr:
+  rt.global(uint64, 8, "lsc.io.terminal_saved").offset(index.mul(32, wrap))
+
+// Signal `number` (1 to 64) added to, or removed from, the set at `set`.
+fn addSignal(set: Addr, number: int32):
+  bit = int(number).sub(1, wrap)
+  word = set.offset(bit / 64 * 8)
+  word.store(uint64, word.load(uint64).bitOr(uint64(1).shiftLeft(bit % 64, wrap)))
+
+fn removeSignal(set: Addr, number: int32):
+  bit = int(number).sub(1, wrap)
+  word = set.offset(bit / 64 * 8)
+  word.store(
+    uint64
+    word.load(uint64).bitAnd(uint64(1).shiftLeft(bit % 64, wrap).bitXor(18446744073709551615))
+  )
+
+// SIG_IGN for `number`, which also drops a pending one (POSIX sigaction).
+// A signal stays pending, untaken, while every thread but the delivery
+// thread blocks it and that thread has not run yet. Linux keeps even an
+// ignored signal pending while the main thread blocks it, since the action
+// may change before it is taken; taken later, it gets that later action.
+fn discardSignal(number: int32):
+  ignore = rt.frame(uint64, 4)
+  ignore.store(Addr, rt.address(1))
+  signalAction(number, ignore, rt.null())
+
+// Whether the signal whose siginfo is at `information` came from a
+// process (kill, sigqueue or tgkill) rather than from the kernel, as a
+// terminal's Ctrl-C does. On Linux, its si_code (at 8) is SI_USER (0) or
+// below for the first, SI_KERNEL (0x80) for a terminal's. macOS gives a
+// terminal's signal and a kill the same siginfo (xnu's `pgsignal` and
+// `kill` both end in `psignal`), so there none counts as sent, and SIGINT
+// and SIGQUIT stay ignored while a terminal child lives.
+@target("linux-x86_64", "linux-arm64")
+fn sentByProcess(information: Addr) -> bool:
+  not information.isNull() and information.offset(8).load(int32) <= 0
+
+@target("macos-arm64")
+fn sentByProcess(information: Addr) -> bool:
+  false
+
+// Whether this target tells the two apart (`sentByProcess`).
+@target("linux-x86_64", "linux-arm64")
+fn filtersTerminal() -> bool:
+  true
+
+@target("macos-arm64")
+fn filtersTerminal() -> bool:
+  false
+
+// SA_RESTART and SA_SIGINFO (4 on Linux; 0x40 and 2 on macOS, unused
+// there: `filtersTerminal`), so the kernel passes the siginfo.
+@target("linux-x86_64", "linux-arm64")
+fn filterFlags() -> int32:
+  268435460
+
+@target("macos-arm64")
+fn filterFlags() -> int32:
+  66
+
+// While a terminal child lives: SIGINT or SIGQUIT sent by a process is the
+// capture's event, as at any other time; the terminal's is dropped, the
+// child's alone (`terminalAction`).
+fn terminalFilter(number: int32, information: Addr, context: Addr):
+  if sentByProcess(information): captureHandler(number)
+
+// The action `number` (2 or 3) takes while a terminal child lives, given
+// the one saved at `saved`: `terminalFilter` where that is the capture,
+// the program asked for it (`signals.capture("quit")` for SIGQUIT, whose
+// capture is the asking, and `signals.capture("int")` for SIGINT,
+// `intCaptured`), and the target tells a terminal's signal from a sent
+// one; otherwise the ignore. The filter's mask is the capture's: no event signal's handler
+// runs inside another's (`signalMain`).
+fn terminalAction(number: int32, saved: Addr):
+  action = rt.frame(uint64, 4)
+  asked = number == 3 or intCaptured().load(int32) != 0
+  if filtersTerminal() and asked and saved.load(Addr).same(rt.function(captureHandler)):
+    action.store(Addr, rt.function(terminalFilter))
+    action.offset(flagsAt()).store(int32, filterFlags())
+    mask = action.offset(maskAt())
+    addSignal(mask, 1)
+    addSignal(mask, 2)
+    addSignal(mask, 3)
+    addSignal(mask, 15)
+  else:
+    action.store(Addr, rt.address(1))
+  signalAction(number, action, rt.null())
+
+// Under the lock. Both actions change under the signal action lock too,
+// SIGINT's included, so a secret read's look at SIGINT's action and its
+// kill (runtime/capabilities.lsc, `readSecret`), one step under that
+// lock, never has a child's start in between.
+fn terminalEnter():
+  count = terminalCount().load(int32)
+  terminalCount().store(int32, count.add(1, wrap))
+  if count != 0: return
+  signalActionTake()
+  // A program a secret read has marked as ending (`lsc.terminal_ending`)
+  // keeps its actions: the ignore could discard the SIGINT that ends it.
+  // The actions are still saved, so the last reap puts back what is there.
+  if terminalEnding().load(int32, acquire) != 0:
+    signalAction(2, rt.null(), terminalSaved(0))
+    signalAction(3, rt.null(), terminalSaved(1))
+  else:
+    signalAction(2, rt.null(), terminalSaved(0))
+    terminalAction(2, terminalSaved(0))
+    signalAction(3, rt.null(), terminalSaved(1))
+    terminalAction(3, terminalSaved(1))
+  signalActionGive()
+
+// Whether `number`'s action now is `terminalFilter`.
+fn filtering(number: int32) -> bool:
+  current = rt.frame(uint64, 4)
+  signalAction(number, rt.null(), current) == 0 and
+  current.load(Addr).same(rt.function(terminalFilter))
+
+// At the last reap, for `number` while `terminalFilter` has it: each one
+// still pending, which the delivery thread has not taken yet, is taken
+// here (rt_sigtimedwait, with no wait) and sorted as the filter would
+// have: one a process sent becomes its event, the terminal's is dropped.
+// Whether one became an event. Elsewhere, `discardSignal`'s ignore drops
+// any pending one.
+// A sender that keeps sending could keep one pending for good, so it takes
+// at most 16, under the lock: one still pending after that reaches the
+// restored capture as an event. However many it took, it queues one event,
+// straight into the queue after the pipe's earlier bytes
+// (`signalDrain`, `queueEvent`), never through the pipe, so a flood can't
+// fill the pipe and lose another signal's byte.
+@target("linux-x86_64", "linux-arm64")
+fn sortPending(number: int32) -> bool:
+  set = rt.frame(uint64, 1)
+  addSignal(set, number)
+  information = rt.frame(uint64, 16)
+  none = rt.frame(uint64, 2)
+  let sent = false
+  let taken = 0
+  while taken < 16 and kernelSignalTimedWait(set, information, none) == int(number):
+    if sentByProcess(information): now sent = true
+    now taken = taken.add(1, wrap)
+  if sent:
+    signalDrain()
+    queueEvent(number.to(uint8, wrap))
+  sent
+
+@target("macos-arm64")
+fn sortPending(number: int32) -> bool:
+  discardSignal(number)
+  false
+
+// Each event signal the kernel holds for this process and the delivery
+// thread has not taken yet, taken here (rt_sigtimedwait, with no wait) and
+// queued after the pipe's events (`signalDrain`), so a `next`, even one
+// that doesn't wait, finds a signal sent before it however late that
+// thread runs. Every thread but that one blocks the event signals, so a
+// signal sent to the process stays pending in the kernel until it runs.
+// Harm it prevents: a check that calls `signals.next(timeout_ms: 0)` right
+// after a child that sent SIGINT and exited missed one the kernel still
+// held on a loaded host, and the command it guards ran.
+// Only a signal whose action now is the capture is taken as its event, or
+// one under the terminal filter, which keeps one a process sent and drops
+// the terminal's (`sortPending`). One at any other action (the default,
+// an ignore, a secret read's handler) is left to that action, and so are
+// SIGINT and SIGQUIT once a secret read has marked the program as ending
+// (`lsc.terminal_ending`), as `terminalLeave` leaves them.
+// The order: the pipe's events first, in the order the handler took them,
+// then the kernel's, lowest number first (SIGHUP, SIGINT, SIGQUIT,
+// SIGTERM), then any the handler wrote meanwhile (`signalAttempt` drains
+// the pipe again). A kind already queued keeps its place, one event a
+// kind (`queueEvent`). A signal the kernel handed to the delivery thread
+// after this took its own, and whose handler has not written its byte by
+// that second drain, is in neither place; that window is the handler's
+// few instructions, and the event reaches the next call.
+// Under the lock, holding the signal action lock across every look and
+// take, so no capture, terminal handoff or secret read changes an action
+// in between (lock order: this lock, then that one, as `terminalLeave`).
+@target("linux-x86_64", "linux-arm64")
+fn takeKernelPending():
+  set = rt.frame(uint64, 1)
+  information = rt.frame(uint64, 16)
+  none = rt.frame(uint64, 2)
+  current = rt.frame(uint64, 4)
+  ending = terminalEnding().load(int32, acquire) != 0
+  signalActionTake()
+  let at = int32(0)
+  while at < 4:
+    number = if at == 0: int32(1) elif at == 1: int32(2) elif at == 2: int32(3) else: int32(15)
+    now at = at.add(1, wrap)
+    if ending and (number == 2 or number == 3): continue
+    if signalAction(number, rt.null(), current) != 0: continue
+    handler = current.load(Addr)
+    if handler.same(rt.function(terminalFilter)):
+      sortPending(number)
+    elif handler.same(rt.function(captureHandler)):
+      set.store(uint64, 0)
+      addSignal(set, number)
+      if kernelSignalTimedWait(set, information, none) == int(number):
+        queueEvent(number.to(uint8, wrap))
+  signalActionGive()
+
+// On macOS nothing is taken: xnu hands a signal sent to the process to one
+// thread that doesn't block it, here the delivery thread, and marks it
+// pending on that thread alone (bsd/kern/kern_sig.c, `psignal_internal`,
+// `uu_siglist`), so no other thread can see or take it (macOS has no
+// sigtimedwait, and sigpending reports the caller's own thread). There a
+// `next` that doesn't wait finds a signal only once the delivery thread has
+// run its handler, as before; a program that must see one sent just before
+// asks with a short wait (`signals.next(timeout_ms: 10)`) (a reading of
+// xnu's source, untested on a Mac).
+@target("macos-arm64")
+fn takeKernelPending():
+  pass
+
+// A pending `number` at the last reap: sorted while the filter has it
+// (`sortPending`), otherwise dropped (`discardSignal`). Whether one became
+// an event.
+fn leavePending(number: int32) -> bool:
+  if filtering(number): return sortPending(number)
+  discardSignal(number)
+  false
+
+// Under the lock, and under the signal action lock for both actions, as
+// `terminalEnter`: a secret read's look and kill never has a reap in
+// between either.
+fn terminalLeave():
+  count = terminalCount().load(int32).sub(1, wrap)
+  terminalCount().store(int32, count)
+  if count != 0: return
+  signalActionTake()
+  // The terminal's Ctrl-C or Ctrl-\ while the child lived was the
+  // child's, even one still pending here: with `signals`, it would
+  // otherwise reach the restored capture as an event, or a later default
+  // action. One a process sent while the filter had it is still an event
+  // (`leavePending`). Once the program is marked as ending
+  // (`lsc.terminal_ending`), a pending SIGINT is kept: it may be a secret
+  // read's ^C that the cleanup thread has not taken yet, the one that ends
+  // the program.
+  let sent = false
+  if terminalEnding().load(int32, acquire) == 0: now sent = leavePending(2)
+  signalAction(2, terminalSaved(0), rt.null())
+  // SIGQUIT's default comes back as a secret read's handler while one has
+  // the terminal quiet (`secretCatchHook`), from the ignore (`quitBack`).
+  if leavePending(3):
+    now sent = true
+  if terminalSaved(1).load(Addr).isNull():
+    quitBack()
+  else:
+    signalAction(3, terminalSaved(1), rt.null())
+  signalActionGive()
+  // The delivery thread wakes only for a signal, so the events taken here
+  // reach a waiting `next` now.
+  if sent:
+    signalDeliver()
+
+// SIGQUIT's default back, from the capture or an ignore (`signalStop`,
+// `terminalLeave`; under the readiness lock and the action lock, so no
+// read's setup or teardown runs meanwhile): a secret read that has the terminal
+// quiet (`secretCatchHook`, runtime/heap.lsc) gets its own handler in its
+// place, in one sigaction, so SIGQUIT does not stand at its default while
+// echo is off. Under the action lock no read sets or clears its hook
+// meanwhile, so the hook read once decides.
+fn quitBack():
+  catcher = secretCatchHook().load(Addr, acquire)
+  if not catcher.isNull():
+    catcher.call(unit, int32(3))
+    return
+  standard = rt.frame(uint64, 4)
+  signalAction(3, standard, rt.null())
+
+// Under the lock, before any event is taken: every byte the handler wrote
+// joins the queue. A duplicate already written cannot wait in a buffer of
+// its own and come back after its earlier event was taken.
+fn signalDrain():
+  byte = rt.frame(uint8, 8)
+  while systemRead(signalPipe(0).load(int32), byte, 1) == 1:
+    queueEvent(byte.load(uint8))
+
+// Under the lock: signal `number`'s event joins the queue, unless the
+// events have stopped or it is there already.
+fn queueEvent(number: uint8):
+  if signalStopped().load(int32) != 0: return
+  count = signalCount().load(int32)
+  let present = false
+  let at = int32(0)
+  while at < count:
+    if signalQueue().offset(int(at)).load(uint8) == number: now present = true
+    now at = at.add(1, wrap)
+  if not present and count < 4:
+    signalQueue().offset(int(count)).store(uint8, number)
+    signalCount().store(int32, count.add(1, wrap))
+
+// The next event's name, a permanent text, as the request's bytes; or no
+// bytes once the events have stopped. The pipe's events, then those the
+// kernel still holds (`takeKernelPending`), then any the delivery thread
+// wrote to the pipe meanwhile, join the queue first.
+fn signalAttempt(request: Addr, time: uint64) -> int32:
+  if signalStopped().load(int32) != 0:
+    request.offset(32).store(Addr, rt.null())
+    request.offset(40).store(uint64, 0)
+    return 1
+  signalDrain()
+  takeKernelPending()
+  signalDrain()
+  count = signalCount().load(int32)
+  if count == 0: return 0
+  queue = signalQueue()
+  number = queue.load(uint8)
+  let at = int32(1)
+  while at < count:
+    queue.offset(int(at).sub(1, wrap)).store(uint8, queue.offset(int(at)).load(uint8))
+    now at = at.add(1, wrap)
+  signalCount().store(int32, count.sub(1, wrap))
+  message = if number == 1:
+    hupText()
+  elif number == 2:
+    intText()
+  elif number == 3:
+    quitText()
+  else:
+    termText()
+  retain(message)
+  request.offset(32).store(Addr, message)
+  request.offset(40).store(uint64, message.offset(32).load(uint64))
+  1
+
+// The handler: the signal's number, one byte, to the pipe. A system call
+// sets no errno, so the handler has none to keep.
+fn captureHandler(number: int32):
+  byte = rt.frame(uint8, 8)
+  byte.store(uint8, number.to(uint8, wrap))
+  systemWrite(signalPipe(1).load(int32), byte, 1)
+
+// The delivery thread. sigsuspend restores the blocked mask when the
+// handler returns, so no second handler runs until this one's byte is
+// drained: even a flood of one signal cannot fill the pipe and lose
+// another. The last reap's sorting queues its events directly
+// (`sortPending`), never through the pipe. Each capture's action blocks all four event signals, SIGQUIT's
+// too (`quitCapture`), so none interrupts another.
+fn signalMain(argument: Addr) -> Addr:
+  while true:
+    signalSuspend(signalMask())
+    lock(guard())
+    signalDeliver()
+    unlock(guard())
+  rt.null()
+
+// Under the lock: every byte the handler wrote joins the queue, and each
+// waiting `next` that can take an event completes.
+fn signalDeliver():
+  signalDrain()
+  let link = pending()
+  while not link.load(Addr).isNull():
+    request = link.load(Addr)
+    if operationOf(request) == signalOperation() and signalAttempt(request, 0) != 0:
+      link.store(Addr, request.load(Addr))
+      complete(request)
+    else:
+      now link = request
+
+// main's first call when it holds `signals`, before any allocation or
+// thread, so every thread after inherits the blocked mask.
+@export("lsc_signals_init")
+fn signalsInit():
+  if signalPipe(0).load(int32) >= 0: return
+  action = rt.frame(uint64, 4)
+  mask = action.offset(maskAt())
+  addSignal(mask, 1)
+  addSignal(mask, 2)
+  addSignal(mask, 3)
+  addSignal(mask, 15)
+  // SIG_BLOCK. The delivery thread keeps the rest of the mask main
+  // inherited. SIGQUIT is blocked too, so that its capture, installed
+  // later by `signals.capture("quit")`, runs on the delivery thread. Until
+  // then the delivery thread takes it at the action it started with,
+  // which by default ends the process as it did before: a blocked signal
+  // goes to a thread that does not block it. One main started with
+  // blocked stays blocked there too (`quitBlockedAtStart`).
+  if signalMaskChange(blockHow(), mask, signalMask()) != 0:
+    taskMust(rt.null())
+  removeSignal(signalMask(), 1)
+  removeSignal(signalMask(), 2)
+  // SIGQUIT only where main did not start with it blocked: one blocked from
+  // the start stays blocked (`quitBlockedAtStart`).
+  if signalMask().load(uint64).bitAnd(signalBit(3)) != 0:
+    quitBlockedAtStart().store(int32, 1)
+  else:
+    removeSignal(signalMask(), 3)
+    quitHeld().store(int32, 1, release)
+  removeSignal(signalMask(), 15)
+  ends = rt.frame(int32, 2)
+  if systemPipe(ends, closeOnExec().bitOr(nonBlocking())) != 0: taskMust(rt.null())
+  let index = int32(0)
+  while index < 2:
+    fd = aboveRuntime(int(ends.offset(int(index).mul(4, wrap)).load(int32)))
+    signalPipe(index).store(int32, if fd < 0: -1 else: fd.to(int32, wrap))
+    if fd < 0 or not nonblocking(fd): taskMust(rt.null())
+    now index = index.add(1, wrap)
+  // A signal this process started with ignored stays ignored (`nohup`).
+  started = rt.frame(uint64, 4)
+  let kept = uint64(0)
+  let at = int32(0)
+  while at < 4:
+    if signalAction(eventSignal(at), rt.null(), started) != 0: taskMust(rt.null())
+    if ignores(started): now kept = kept.bitOr(signalBit(eventSignal(at)))
+    now at = at.add(1, wrap)
+  signalsKeptIgnored().store(uint64, kept)
+  action.store(Addr, rt.function(captureHandler))
+  // SA_RESTART.
+  action.offset(flagsAt()).store(int32, restartFlag())
+  now at = 0
+  while at < 3:
+    number = eventSignal(at)
+    if not keptIgnored(number) and signalAction(number, action, rt.null()) != 0: taskMust(rt.null())
+    now at = at.add(1, wrap)
+  thread = rt.frame(uint64, 1)
+  // A refused start writes one line on stderr and exits 1.
+  failure = threadCreate(thread, rt.null(), rt.function(signalMain), rt.null())
+  if failure != 0: threadStartFailed(failure)
+
+// SIGQUIT's capture: the handler the other events take, so a SIGQUIT is
+// the event "quit" from here on, rather than an end with a core. Nothing
+// changes once the events have stopped, when this process started with
+// SIGQUIT ignored (`signalsKeptIgnored`) or blocked
+// (`quitBlockedAtStart`), or when it is captured already.
+// During a terminal child, the saved capture is installed at the last
+// reap (`terminalLeave`); meanwhile, a SIGQUIT a process sent is an event
+// only on Linux (`terminalAction`). Under the lock.
+fn quitCapture(packet: Addr):
+  lock(guard())
+  if (
+    signalStopped().load(int32) == 0
+    and not keptIgnored(3)
+    and quitBlockedAtStart().load(int32) == 0
+    and quitCaptured().load(int32) == 0
+  ):
+    action = rt.frame(uint64, 4)
+    action.store(Addr, rt.function(captureHandler))
+    // SA_RESTART, and the mask the other three captures have: no event
+    // signal's handler runs inside another's (`signalMain`).
+    action.offset(flagsAt()).store(int32, restartFlag())
+    mask = action.offset(maskAt())
+    addSignal(mask, 1)
+    addSignal(mask, 2)
+    addSignal(mask, 3)
+    addSignal(mask, 15)
+    signalActionTake()
+    if terminalCount().load(int32) != 0:
+      rt.copy(terminalSaved(1), action, actionSize())
+      terminalAction(3, terminalSaved(1))
+      quitCaptured().store(int32, 1)
+    elif signalAction(3, action, rt.null()) == 0:
+      quitCaptured().store(int32, 1)
+    signalActionGive()
+  unlock(guard())
+
+// `signals.capture("quit")`. main's `lsc_signals_init` has run, as for any
+// program that holds `signals`.
+@export("lsc_signals_capture_quit")
+fn signalsCaptureQuit():
+  workerCall(rt.function(quitCapture), rt.null())
+
+// `signals.capture("int")`'s work: from here on a SIGINT a process sends
+// while a `terminal:` child lives is the event "int" on Linux, as it is at
+// any other time (`intCaptured`, `terminalAction`); a terminal child
+// living now gets the filter at once. Nothing changes once the events have
+// stopped, or when this process started with SIGINT ignored. Under the
+// lock.
+fn intCapture(packet: Addr):
+  lock(guard())
+  if signalStopped().load(int32) == 0 and not keptIgnored(2) and intCaptured().load(int32) == 0:
+    intCaptured().store(int32, 1)
+    if terminalCount().load(int32) != 0: terminalAction(2, terminalSaved(0))
+  unlock(guard())
+
+// `signals.capture("int")`. main's `lsc_signals_init` has run, as for any
+// program that holds `signals`.
+@export("lsc_signals_capture_int")
+fn signalsCaptureInt():
+  workerCall(rt.function(intCapture), rt.null())
+
+// The next event: "hup", "int", "term" or, once captured, "quit", at
+// `out` (a buffer and a length); none once the events have stopped.
+@export("lsc_signals_next")
+fn signalsNext(out: Addr):
+  request = rt.frame(uint64, 13)
+  newRequest(request, rt.null(), rt.null(), signalOperation(), rt.function(signalAttempt))
+  suspend(request)
+  out.store(Addr, request.offset(32).load(Addr))
+  out.offset(8).store(uint64, request.offset(40).load(uint64))
+
+// `signals.next(timeout_ms: t)`, an `IoResult` at `out`: the name
+// as its bytes (tag 0), null once the events have stopped (tag 2), or
+// "timed out" when none comes within t milliseconds, 0 or less for none.
+// The readiness thread checks the deadline on each pass, so the wait ends
+// within one 10 ms tick of it; a later event stays queued for the next
+// call.
+//
+// A select reaches this function only through the address its
+// signals arm holds (compiler/lsc2/lower_select.lsc), so a program with no
+// such arm links none of this. With `out`'s low bit set, which no `out` has
+// (it is 8-byte aligned), the select asks for the give-back of the event
+// its look took at the `IoResult` `out` names (`signalsGiveBack`): it ran
+// another arm.
+@export("lsc_signals_next_timeout")
+fn signalsNextTimeout(out: Addr, milliseconds: int):
+  word = out.word()
+  if word.bitAnd(1) != 0:
+    signalsGiveBack(rt.address(word.sub(1, wrap)))
+    return
+  clear(out)
+  request = rt.frame(uint64, 13)
+  newRequest(request, out, rt.null(), signalOperation(), rt.function(signalAttempt))
+  request.offset(80).store(int32, 1)
+  request.offset(64).store(uint64, if milliseconds > 0: milliseconds.to(uint64, wrap) else: 0)
+  suspend(request)
+  if out.load(uint64) != 0: return
+  name = request.offset(32).load(Addr)
+  if name.isNull():
+    out.store(uint64, 2)
+    return
+  out.offset(24).store(Addr, name)
+  out.offset(32).store(uint64, request.offset(40).load(uint64))
+
+// An event a select's look took (`lsc_signals_next_timeout`) goes
+// back to the front of the queue, for the next `next`: the select ran
+// another arm (runtime/channels.lsc, `selectLook`). `result` is the look's
+// `IoResult`; a name (tag 0) goes back, and the result's reference to it
+// goes. A signal of the same kind that came meanwhile is the same event
+// (the queue holds each kind once), so nothing is lost or doubled.
+fn signalsGiveBack(result: Addr):
+  if result.load(uint64) != 0: return
+  name = result.offset(24).load(Addr)
+  if name.isNull(): return
+  number = rt.frame(uint8, 8)
+  number.store(
+    uint8
+    if name.same(hupText()): 1 elif name.same(intText()): 2 elif name.same(quitText()): 3 else: 15
+  )
+  workerCall(rt.function(signalGiveBack), number)
+  rt.release(name)
+  result.offset(24).store(Addr, rt.null())
+  result.offset(32).store(uint64, 0)
+
+// On the worker's stack (`workerCall`), as the pipe's drain makes a system
+// call: the event joins the queue's front, unless the events have stopped
+// or it is there already; then each waiting `next` that can take an event
+// completes, as at a delivery (`signalDeliver`).
+fn signalGiveBack(packet: Addr):
+  number = packet.load(uint8)
+  lock(guard())
+  if signalStopped().load(int32) == 0:
+    count = signalCount().load(int32)
+    let present = false
+    let at = int32(0)
+    while at < count:
+      if signalQueue().offset(int(at)).load(uint8) == number: now present = true
+      now at = at.add(1, wrap)
+    if not present and count < 4:
+      now at = count
+      while at > 0:
+        signalQueue().offset(
+          int(at)
+        ).store(uint8, signalQueue().offset(int(at).sub(1, wrap)).load(uint8))
+        now at = at.sub(1, wrap)
+      signalQueue().store(uint8, number)
+      signalCount().store(int32, count.add(1, wrap))
+  signalDeliver()
+  unlock(guard())
+  // Test only, as runtime/watch.lsc's
+  // `giveBackNote`: in a `--test-clock-hook` build, with
+  // LSC_SELECT_GIVE_BACK_NOTE=1, one line on standard error. The variable
+  // is read through streams.lsc's `stopTestEnvironment`, the core unit's
+  // test-hook reader of the environment; every other build never reads it.
+  if rt.setting(int, "lsc.test_clock_hook") == 0:
+    return
+  note = stopTestEnvironment(
+    rt.table(
+      uint8,
+      [
+        76
+        83
+        67
+        95
+        83
+        69
+        76
+        69
+        67
+        84
+        95
+        71
+        73
+        86
+        69
+        95
+        66
+        65
+        67
+        75
+        95
+        78
+        79
+        84
+        69
+        0
+      ]
+    )
+  )
+  if not note.isNull() and note.load(uint8) == 49:
+    _ = systemWrite(
+      2
+      rt.table(
+        uint8,
+        [
+          108
+          115
+          99
+          58
+          32
+          97
+          32
+          115
+          101
+          108
+          101
+          99
+          116
+          32
+          103
+          97
+          118
+          101
+          32
+          98
+          97
+          99
+          107
+          32
+          97
+          32
+          115
+          105
+          103
+          110
+          97
+          108
+          10
+        ]
+      )
+      33
+    )
+
+fn signalStop(packet: Addr):
+  lock(guard())
+  signalStopped().store(int32, 1)
+  signalCount().store(int32, 0)
+  // The default actions come back, so an operator's kill or Ctrl-C ends
+  // the program again. Only the delivery thread has these signals unmasked
+  // (in sigsuspend), so the next one takes its default action. One that
+  // came before this and that the delivery thread has not taken is dropped
+  // first, as one it took is: it must not get the default action when
+  // that thread runs. A signal this process started with ignored was never
+  // captured, and stays ignored (`signalsKeptIgnored`).
+  standard = rt.frame(uint64, 4)
+  if not keptIgnored(1):
+    discardSignal(1)
+    signalAction(1, standard, rt.null())
+  if not keptIgnored(15):
+    discardSignal(15)
+    signalAction(15, standard, rt.null())
+  // SIGQUIT gets its default back only where `signals.capture("quit")`
+  // took it; while a `terminal:` child lives it goes back to the ignore,
+  // from the filter where it had one (`terminalAction`), and the default
+  // comes back at its reap, as SIGINT's does.
+  if quitCaptured().load(int32) != 0:
+    quitCaptured().store(int32, 0)
+    signalActionTake()
+    if terminalCount().load(int32) != 0:
+      // The default at the reap, or the read's handler then
+      // (`terminalLeave`); the ignore meanwhile, for the filter.
+      rt.copy(terminalSaved(1), standard, actionSize())
+      discardSignal(3)
+    else:
+      // One that came before the stop is dropped first, as for the others.
+      discardSignal(3)
+      quitBack()
+    signalActionGive()
+  // While a `terminal:` child lives, SIGINT goes back to the ignore, in
+  // place of the filter where it had one (`terminalAction`); the default
+  // comes back at its reap.
+  if keptIgnored(2):
+    pass
+  elif terminalCount().load(int32) != 0:
+    rt.copy(terminalSaved(0), standard, actionSize())
+    discardSignal(2)
+  else:
+    discardSignal(2)
+    signalAction(2, standard, rt.null())
+  // Taking, delivering and stopping hold the same lock: a `next` at the
+  // same time either completes here or sees the stop before it can park.
+  let link = pending()
+  while not link.load(Addr).isNull():
+    request = link.load(Addr)
+    if operationOf(request) == signalOperation():
+      link.store(Addr, request.load(Addr))
+      request.offset(32).store(Addr, rt.null())
+      request.offset(40).store(uint64, 0)
+      complete(request)
+    else:
+      now link = request
+  unlock(guard())
+
+@export("lsc_signals_stop")
+fn signalsStop():
+  workerCall(rt.function(signalStop), rt.null())

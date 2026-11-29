@@ -1,0 +1,223 @@
+// OpenSSH's signature format, SSHSIG (PROTOCOL.sshsig in OpenSSH's
+// source), read and checked in LightScript for an Ed25519 key, so the
+// installer runs no ssh-keygen to check a release, and `lsc update`, which
+// still does, need not once it moves onto this library. The release
+// bot writes these; this reads them
+// with the stdlib's `ed25519.verify`, which is strict (docs/ed25519.md).
+//
+// An armored signature is
+//
+//   -----BEGIN SSH SIGNATURE-----
+//   <base64, in lines>
+//   -----END SSH SIGNATURE-----
+//
+// and its blob ("Blob format"):
+//
+//   byte[6] "SSHSIG"
+//   uint32  1 (SIG_VERSION)
+//   string  publickey: string "ssh-ed25519", then string key (32 bytes)
+//   string  namespace
+//   string  reserved (empty)
+//   string  hash_algorithm ("sha512" or "sha256")
+//   string  signature: string "ssh-ed25519", then string sig (64 bytes)
+//
+// The signed data ("Signed Data") is "SSHSIG", then the strings
+// namespace, reserved and hash_algorithm, then string H(message); the key
+// signs those bytes with pure Ed25519. This accepts nothing ssh-keygen
+// refuses, and only the canonical form the release bot writes: it is
+// stricter than ssh-keygen 9.6p1, which also takes SIG_VERSION 0, a
+// non-empty reserved field, text after the footer and certificate keys.
+// Parsing is strict: every length
+// must fit, nothing may follow the last field, and the joined base64 body
+// must be canonical, so one signature has one blob. Its armor may wrap
+// that body at any line width, as ssh-keygen allows, so one signature
+// has many texts: never use the `.sig` text as an identifier.
+
+// The largest armored signature read: an Ed25519 one is about 300 bytes.
+pub fn maxSignature() -> int:
+  8192
+
+// A parsed signature: the signer's key, the namespace and hash it names,
+// and the raw Ed25519 signature.
+pub struct Signature:
+  key: Bytes
+  namespace: str
+  hash_algorithm: str
+  sig: Bytes
+
+// The `SHA256:<base64>` fingerprint of an Ed25519 key, as ssh-keygen
+// prints it and a manifest's `keys` lists it.
+pub fn fingerprint(key: Bytes) -> str:
+  "SHA256:" + hash.sha256(keyBlob(key)).finish().base64(pad: false)
+
+// SSH's `string`: a uint32 length, big-endian, then the bytes.
+pub fn sshString(field: Bytes) -> Bytes:
+  mut b = Bytes()
+  now b.pushU32Be(field.length().to(uint32, saturate))
+  now b.append(field)
+  b
+
+// An Ed25519 public key's blob: string "ssh-ed25519", string key.
+pub fn keyBlob(key: Bytes) -> Bytes:
+  mut b = sshString("ssh-ed25519".bytes())
+  now b.append(sshString(key))
+  b
+
+// The bytes an SSHSIG's key signs, for `digest`, H(message).
+pub fn signedData(namespace: str, hash_algorithm: str, digest: Bytes) -> Bytes:
+  mut b = Bytes()
+  now b.pushUtf8("SSHSIG")
+  now b.append(sshString(namespace.bytes()))
+  now b.append(sshString(Bytes()))
+  now b.append(sshString(hash_algorithm.bytes()))
+  now b.append(sshString(digest))
+  b
+
+// A reader over a blob: each field taken in order, and refused when its
+// length runs past the end.
+struct Cursor:
+  bytes: Bytes
+  at: int
+
+fn takeString(c: Cursor, what: str) -> (Bytes, Cursor) | InstallError:
+  n = c.bytes.u32Be(c.at) ?: return InstallError(message: f'the signature ends before ${what}')
+  from = c.at.add(4, saturate)
+  to = from.add(int(n), saturate)
+  // `slice` gives null, never a clamped copy, when `to` is past the end.
+  field = (
+    c.bytes.slice(from, to)
+    ?: return InstallError(message: f'the signature\'s ${what} runs past its end')
+  )
+  (field, Cursor(bytes: c.bytes, at: to))
+
+// The blob of an armored signature: exactly the header line, base64 lines
+// and the footer line, with a `\n` after each and nothing else. It splits
+// on `\n` itself, so a `\r` anywhere (CRLF line ends included) is refused.
+fn unarmor(text: str) -> Bytes | InstallError:
+  if text.length() > maxSignature():
+    return InstallError(message: f'the signature is longer than ${maxSignature()} bytes')
+  if text.contains("\r"):
+    return InstallError(
+      message: "the signature has a carriage return; its lines must end in \\n alone"
+    )
+  pieces = text.split("\n")
+  // The text ends in `\n`, so the last piece is empty.
+  if not text.endsWith("\n") or pieces.length() < 4:
+    return InstallError(message: "the signature is not an armored SSH signature")
+  all = pieces.slice(0, pieces.length().sub(1, saturate)) ?: pieces
+  if (all.get(0) ?: "") != "-----BEGIN SSH SIGNATURE-----":
+    return InstallError(message: "the signature does not begin -----BEGIN SSH SIGNATURE-----")
+  last = all.length().sub(1, saturate)
+  if (all.get(last) ?: "") != "-----END SSH SIGNATURE-----":
+    return InstallError(message: "the signature does not end -----END SSH SIGNATURE-----")
+  mut body: List<str> = []
+  let i = 1
+  while i < last:
+    line = all.get(i) ?: ""
+    if line == "" or line.contains(" ") or line.contains("\t"):
+      return InstallError(message: "the signature's base64 has a blank line or white space")
+    now body.push(line)
+    now i = i.add(1, saturate)
+  joined = body.join("")
+  blob = Bytes.fromBase64(joined)
+  if blob is ParseError:
+    return InstallError(message: f'the signature is not base64: ${blob.message}')
+  if blob.base64() != joined:
+    return InstallError(message: "the signature's base64 is not canonical")
+  blob
+
+// An armored Ed25519 SSHSIG, parsed and checked for form; no key or
+// namespace is trusted yet (`verify` does that).
+pub fn parseSignature(text: str) -> Signature | InstallError:
+  blob = unarmor(text)!
+  magic = blob.slice(0, 6) ?: return InstallError(message: "the signature is too short")
+  if magic != "SSHSIG".bytes():
+    return InstallError(message: "the signature's blob does not begin SSHSIG")
+  version = blob.u32Be(6) ?: return InstallError(message: "the signature has no version")
+  if version != 1: return InstallError(message: f'the signature has version ${version}, not 1')
+  let c = Cursor(bytes: blob, at: 10)
+  (pub_blob, c1) = takeString(c, "public key")!
+  (namespace, c2) = takeString(c1, "namespace")!
+  (reserved, c3) = takeString(c2, "reserved field")!
+  (algorithm, c4) = takeString(c3, "hash algorithm")!
+  (sig_blob, c5) = takeString(c4, "signature")!
+  if c5.at != blob.length():
+    return InstallError(message: "the signature has bytes after its last field")
+  if reserved.length() != 0:
+    return InstallError(message: "the signature's reserved field is not empty")
+  hash_algorithm = algorithm.text() catch ""
+  if hash_algorithm != "sha512" and hash_algorithm != "sha256":
+    return InstallError(message: "the signature's hash algorithm is neither sha512 nor sha256")
+  space = (
+    namespace.text()
+    catch return InstallError(message: "the signature's namespace is not UTF-8")
+  )
+  if space == "": return InstallError(message: "the signature's namespace is empty")
+  // OpenSSH reads the namespace as a C string, refusing an interior NUL.
+  if namespace.contains(Bytes([0])):
+    return InstallError(message: "the signature's namespace holds a NUL byte")
+  key = ed25519Field(pub_blob, 32, "public key")!
+  sig = ed25519Field(sig_blob, 64, "signature")!
+  Signature(key: key, namespace: space, hash_algorithm: hash_algorithm, sig: sig)
+
+// string "ssh-ed25519", then string of `size` bytes, and nothing after.
+fn ed25519Field(field: Bytes, size: int, what: str) -> Bytes | InstallError:
+  c = Cursor(bytes: field, at: 0)
+  (kind, c1) = takeString(c, what + " type")!
+  if kind != "ssh-ed25519".bytes():
+    return InstallError(message: f'the signature\'s ${what} is not ssh-ed25519')
+  (value, c2) = takeString(c1, what)!
+  if c2.at != field.length() or value.length() != size:
+    return InstallError(message: f'the signature\'s ${what} is not ${size} bytes of ssh-ed25519')
+  value
+
+// A signature's namespace for an error message: it is the signer's text,
+// up to about 6 KiB, so only printable ASCII is shown as itself, every
+// other byte as `\xNN`, and at most 100 bytes of it, then `...`.
+fn namespaceShown(namespace: str) -> str:
+  mut parts: List<str> = []
+  let n = 0
+  for b in namespace.bytes():
+    if n >= 100:
+      now parts.push("...")
+      break
+    // A backslash and a backtick are escaped too: the refusal quotes the
+    // namespace in backticks, which a signer's own backtick would close.
+    if b >= 0x20 and b <= 0x7e and b != 0x5c and b != 0x60:
+      now parts.push(Bytes([b]).text() catch "?")
+    else:
+      now parts.push("\\x" + Bytes([b]).hex())
+    now n = n.add(1, saturate)
+  parts.join("")
+
+// The key of `keys` that made `text`, a signature of `message` in
+// `namespace`; refused unless the signature is well formed, names
+// `namespace`, was made by one of `keys` (32-byte Ed25519 keys) and
+// verifies. Two duties stay with the caller: cap the bytes it reads for
+// `text` before calling (the 8 KiB check runs on text already in memory),
+// and leave every revoked key out of `keys`, since revocation is nothing
+// but that omission. An entry of `keys` that is not 32 bytes never
+// matches, so a key loaded wrongly reads as "not a key this installer
+// trusts" (closed, not open). `keys` is a bare key list: allowed_signers
+// options such as `namespaces=`, `valid-after` and `cert-authority` have
+// no equivalent here.
+pub fn verify(text: str, message: Bytes, namespace: str, keys: List<Bytes>) -> Bytes | InstallError:
+  s = parseSignature(text)!
+  if s.namespace != namespace:
+    return InstallError(
+      message: f'the signature is in the namespace `${namespaceShown(s.namespace)}`, not `${namespace}`'
+    )
+  let known = false
+  for key in keys:
+    if key == s.key: now known = true
+  if not known:
+    return InstallError(
+      message: f'the signature is by ${fingerprint(s.key)}, which is not a key this installer trusts'
+    )
+  digest = if s.hash_algorithm == "sha512":
+    hash.sha512(message).finish()
+  else:
+    hash.sha256(message).finish()
+  if not ed25519.verify(s.key, signedData(s.namespace, s.hash_algorithm, digest), s.sig):
+    return InstallError(message: f'the signature by ${fingerprint(s.key)} does not verify')
+  s.key

@@ -1,0 +1,179 @@
+// The page tests/dom_queue.rs runs in headless Chrome:
+// a send queue that waits out the network (lsc/outbox's `Queue`, kept in
+// the page's storage by lsc/page's `loadQueue` and `saveQueue`, sent by
+// `page.post`). tests/dom_queue/driver.js plays the user and the browser's
+// `onLine`. Send queues one message under the next key ("k1", "k2", ...)
+// and shows it as waiting at once; each change of the page's status
+// that leaves it online sends what waits, one `POST` to `/api/send` a send,
+// with its key in `Idempotency-Key`, and a tick every 250 ms of the page's
+// clock sends what a retry made due (`q.nextAt()`). The queue's owner is
+// who `/api/me` says is signed in; a queue saved under another is dropped,
+// and the page says how many sends it held. While `/api/me` does not
+// answer, or the first load fails, the page loads, saves and sends
+// nothing, and says why.
+import lsc/ui
+import lsc/page
+import lsc/outbox
+
+struct Send {}
+
+struct Changed:
+  change: str
+
+struct Tick {}
+
+type Msg = Send | Changed | Tick
+
+// `ready`: who is signed in is known and the queue loaded, so the page
+// may save and send.
+struct Model:
+  count: int
+  note: str
+  ready: bool
+
+fn keysOf(es: List<outbox.Entry<outbox.Post>>) -> str:
+  es.map(.key).join(" ")
+
+fn view(m: Model, q: outbox.Queue) -> ui.Node<Msg>:
+  send: Msg = Send()
+  online = if q.online: "online" else: "offline"
+  kids: List<ui.Node<Msg>> = [
+    ui.button("send", id: "send", on_click: send)
+    ui.p(f'waiting ${keysOf(q.waiting())}'.trim(), id: "waiting")
+    ui.p(f'sent ${keysOf(q.sent())}'.trim(), id: "sent")
+    ui.p(f'failed ${keysOf(q.failed())}'.trim(), id: "failed")
+    ui.p(online, id: "online")
+    ui.p(m.note, id: "note")
+  ]
+  ui.div(attrs: []):
+    for child in kids:
+      .add(child)
+
+// A subscription: each change of the page's status, as a message.
+fn follow[dom.status](inbox: Channel<ui.Item<Msg>>):
+  while true:
+    c <= dom.status.next()
+    if (change := c):
+      msg: Msg = Changed(change: change)
+      r <= inbox.send(ui.got(msg))
+      if r is ChannelClosed: return
+
+// A subscription: a tick every 250 ms of the page's clock, for the
+// queue's retries.
+fn ticks[clock](inbox: Channel<ui.Item<Msg>>):
+  while true:
+    await clock.sleepMs(250)
+    msg: Msg = Tick()
+    r <= inbox.send(ui.got(msg))
+    if r is ChannelClosed: return
+
+// Who is signed in: what `/api/me` says (the server's stand-in for the
+// app's account), or "" when it does not answer.
+fn whoAmI[net]() -> str:
+  got <= net.get("/api/me")
+  if got is str: return got.trim()
+  ""
+
+// The page's own store, as the queue's.
+fn store() -> page.QueueStore:
+  page.PageStorage() as page.QueueStore
+
+// Reads the queue back from storage first, so a send another tab or a
+// sign-out took out of it is never posted (a failed read sends nothing
+// this turn); then sends each claimed send once, settles it, and saves the
+// queue.
+fn drain[net, clock, storage, log](q: outbox.Queue) -> outbox.Queue:
+  let mut out = q
+  fresh <= page.loadQueue(store(), "sends", q.owner, q.online, outbox.pagePolicy(), known: q)
+  if fresh is outbox.Queue:
+    now out = fresh
+  elif fresh is outbox.Dropped:
+    now out = fresh.queue
+  elif fresh is IoError:
+    _ <= log.err(fresh.message)
+    return q
+  elif fresh is outbox.QueueError:
+    _ <= log.err(fresh.message)
+    return q
+  for e in now out.claim(clock.nowMs()):
+    outcome <= page.post(e, "Idempotency-Key")
+    _ = now out.settle(e.key, outcome, clock.nowMs())
+  _ = now out.keep()
+  saved <= page.saveQueue(store(), "sends", out)
+  if saved is IoError: _ <= log.err(saved.message)
+  if saved is outbox.QueueError: _ <= log.err(saved.message)
+  out
+
+fn main[dom, net, task, log, storage, clock]():
+  s: page.Screen<Msg> = page.screen(64)
+  inbox = s.inbox
+  let mut shown: page.Shown<Msg> = page.empty()
+  me <= whoAmI[net.page()]()
+  loaded <= page.loadQueue(store(), "sends", me, dom.status.online(), outbox.pagePolicy())
+  // What the page shows until a queue loads: nothing, under no owner. It
+  // is never saved or sent (`ready` is false).
+  let mut q = outbox.Queue(
+    owner: ""
+    box: outbox.Outbox()
+    online: dom.status.online()
+    policy: outbox.pagePolicy()
+  )
+  let note = ""
+  let ready = false
+  if loaded is outbox.Queue:
+    now q = loaded
+    now ready = true
+  elif loaded is outbox.Dropped:
+    now q = loaded.queue
+    now ready = true
+    now note = f'dropped ${loaded.count} of another account'
+  elif loaded is IoError:
+    now note = f'not loaded: ${loaded.message}'
+  elif loaded is outbox.QueueError:
+    now note = (
+      if me == "": "not signed in: nothing is sent" else: f'not loaded: ${loaded.message}'
+    )
+  // A send the last page left waiting goes now, if the page is online.
+  if ready:
+    now q <= drain(q)
+  let m = Model(count: 0, note: note, ready: ready)
+  tasks.all:
+    task page.listen(s)
+    task follow(inbox)
+    task ticks(inbox)
+    while true:
+      now shown = page.render(s, shown, view(m, q))
+      if (refused := shown.error): _ <= log.err(refused.message)
+      e <= page.next(s, mut shown)
+      if e is null: break
+      if e is ui.Request: continue
+      if e is ui.Stop: continue
+      if e is ui.Broken:
+        _ <= log.err(e.why)
+        continue
+      msg = e.msg
+      if msg:
+        | is Send:
+          if not m.ready: continue
+          n = m.count.add(1, saturate)
+          now m = Model(...m, count: n)
+          // allow: hand-json: a fixed test body, a message whose text is digits
+          post = outbox.Post(path: "/api/send", body: f'{"text":"message ${n}"}')
+          got = now q.enqueue(f'k${n}', "chat", post, clock.nowMs())
+          if got is outbox.QueueError: now m = Model(...m, note: got.message)
+          saved <= page.saveQueue(store(), "sends", q)
+          if saved is IoError: _ <= log.err(saved.message)
+          // Shown as waiting before any send: the next render comes first.
+          now shown = page.render(s, shown, view(m, q))
+          now q <= drain(q)
+        | is Changed:
+          now q.setOnline(dom.status.online(), clock.nowMs())
+          if not m.ready: continue
+          _ = now q.keep()
+          saved <= page.saveQueue(store(), "sends", q)
+          if saved is IoError: _ <= log.err(saved.message)
+          now q <= drain(q)
+        | is Tick:
+          if not m.ready: continue
+          due = q.nextAt() ?: continue
+          if due <= clock.nowMs(): now q <= drain(q)

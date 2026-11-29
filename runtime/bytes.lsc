@@ -1,0 +1,1396 @@
+// `Bytes`, in place of src/runtime-bytes.ll (docs/runtime-in-lightscript.md,
+// section 8). Immutable bytes share the budgeted sequence layout, a `Span`
+// of the buffer and the length. An N3 edit takes the address of a `mut`
+// binding, the span's slot. Like `List.push`, it makes the buffer unique
+// through lsc.unique and grows it by doubling. Codegen places a binding's
+// `%lsc.seq` 8-byte aligned, so the slot's two words go through
+// `loadAligned` and `storeAligned`, as the .ll's one `%lsc.seq` access did.
+//
+// An offset or count is an `int`. The unsigned comparisons, through
+// `to(uint64, wrap)`, refuse a negative one before any subtraction. Each
+// `if` tests what the IR's branch tested, with the IR's first block as its
+// body, so the backend lays the code out as it did for the IR.
+
+@extern("lsc.string")
+fn newString(data: Addr, length: int) -> Span
+
+@extern("lsc.grow_capacity")
+fn growCapacity(old: Addr, needed: int) -> int
+
+@extern("lsc.unique")
+fn unique(
+  old: Addr
+  length: int
+  required: int
+  element_bytes: int
+  clone: Addr
+  drop: Addr
+) -> Addr
+
+// The first byte of `bytes`: its buffer's data plus its offset. A `Bytes`'
+// second word is a text's, `(offset << 32) | length`, and a `Span` carries
+// that word as its length.
+//
+// Almost every Bytes has offset 0, and its word is its length: one compare
+// of the word with 2^31 - 1 (as an unsigned number, so a negative word
+// fails it) tells that case from a piece's, and the offset 0 path is
+// the plain one. The decode is only for a word above that.
+fn start(bytes: Span) -> Addr:
+  if bytes.length.to(uint64, wrap) <= 2147483647: return rt.data(bytes.data)
+  textData(bytes.data, bytes.length)
+
+// The length of `bytes`: the low half of its second word.
+fn size(bytes: Span) -> int:
+  word = bytes.length
+  if word.to(uint64, wrap) <= 2147483647: return word
+  textLength(word)
+
+// A text's second word is `(offset << 32) | length`, each at most
+// 2147483647, and a text's `Span` carries that word as its length. A
+// `Bytes` has the same word, so these read Bytes too; a word with a
+// larger offset or length is no text, so they stop the program on one.
+fn textLength(word: int) -> int in 0..2147483647:
+  n = word.bitAnd(4294967295)
+  if n < 0 or n > 2147483647 or word < 0:
+    rt.must(rt.null())
+    return 0
+  n
+
+// The data of the text whose buffer is `buffer` and second word `word`.
+// It checks nothing: its reader also takes the same word's `textLength`,
+// the one check that stops the program on a word that is no text.
+fn textData(buffer: Addr, word: int) -> Addr:
+  rt.data(buffer).offset(word.shiftRight(32))
+
+fn none() -> Span:
+  Span(data: rt.null(), length: 0)
+
+// Whether `width` bytes from `offset` lie inside `length`.
+fn inside(length: int, offset: int, width: int) -> bool:
+  (
+    offset.to(uint64, wrap) <= length.to(uint64, wrap)
+    and length.sub(offset, wrap).to(uint64, wrap) >= width.to(uint64, wrap)
+  )
+
+@export("lsc.bytes.get")
+fn get(bytes: Span, index: int) -> (bool, uint8):
+  if index.to(uint64, wrap) < size(bytes).to(uint64, wrap):
+    return (true, start(bytes).offset(index).load(uint8))
+  return (false, uint8(0))
+
+@export("lsc.bytes.slice")
+fn slice(bytes: Span, low: int, high: int) -> (bool, Span):
+  if (
+    low.to(uint64, wrap) <= high.to(uint64, wrap)
+    and high.to(uint64, wrap) <= size(bytes).to(uint64, wrap)
+  ):
+    return (true, newString(start(bytes).offset(low), high.sub(low, wrap)))
+  return (false, none())
+
+@export("lsc.bytes.from_u32_be")
+fn fromU32Be(number: uint32) -> Span:
+  bytes = rt.frame(uint8, 4)
+  bytes.store(uint8, number.shiftRight(24).to(uint8, wrap))
+  bytes.offset(1).store(uint8, number.shiftRight(16).to(uint8, wrap))
+  bytes.offset(2).store(uint8, number.shiftRight(8).to(uint8, wrap))
+  bytes.offset(3).store(uint8, number.to(uint8, wrap))
+  newString(bytes, 4)
+
+@export("lsc.bytes.from_u64_be")
+fn fromU64Be(number: uint64) -> Span:
+  bytes = rt.frame(uint8, 8)
+  let remaining = 8
+  let rest = number
+  while true:
+    index = remaining.sub(1, wrap)
+    bytes.offset(index).store(uint8, rest.to(uint8, wrap))
+    now rest = rest.shiftRight(8)
+    if index == 0: break
+    now remaining = index
+  newString(bytes, 8)
+
+// The high bit of each of a word's eight bytes, 0x8080808080808080: a
+// word of ASCII has none of them set.
+fn highBits() -> uint64:
+  uint64(0).sub(9187201950435737472, wrap)
+
+// Scalar UTF-8: no overlong encoding, no surrogate, nothing above
+// U+10FFFF and no incomplete sequence, reading nothing past the end.
+// tests/programs/utf8-check-strides.lsc checks each case at every offset
+// of the ASCII strides.
+@export("lsc.bytes.valid_utf8")
+fn validUtf8(bytes: Span) -> bool:
+  data = start(bytes)
+  length = size(bytes)
+  high = highBits()
+  let index = 0
+  while index != length:
+    // ASCII 32 bytes, then 8 bytes, at a time: a check a byte at a time
+    // took ~25 ms for 10 MB (jsonbench).
+    while length.sub(index, wrap) >= 32:
+      at = data.offset(index)
+      words = (
+        at.load(
+          uint64
+        ).bitOr(
+          at.offset(8).load(uint64)
+        ).bitOr(at.offset(16).load(uint64)).bitOr(at.offset(24).load(uint64))
+      )
+      if words.bitAnd(high) != 0: break
+      now index = index.add(32, wrap)
+    while length.sub(index, wrap) >= 8 and data.offset(index).load(uint64).bitAnd(high) == 0:
+      now index = index.add(8, wrap)
+    if index == length: break
+    // The word at `index` holds a byte of 128 or more, or fewer than 8
+    // bytes are left: the ASCII bytes before it are stepped over here, at
+    // most 7, rather than each going back through the word tests above.
+    // Each did, at about 25 instructions a byte, beside the non-ASCII of
+    // read_split's input (callgrind).
+    let lead = data.offset(index).load(uint8)
+    while lead < 128:
+      now index = index.add(1, wrap)
+      if index == length: return true
+      now lead = data.offset(index).load(uint8)
+    // A whole sequence at a time: its width and its second byte's bounds
+    // come from the lead, and the rest are 0x80 to 0xBF (`validUpTo`'s
+    // rules: no overlong form, no surrogate, nothing above U+10FFFF). A
+    // byte-at-a-time state machine spent ~2 ms a round on read_split's
+    // 520 KB of non-ASCII.
+    if lead < 194 or lead > 244:
+      return false
+    width = if lead < 224: 2 elif lead < 240: 3 else: 4
+    if length.sub(index, wrap) < width: return false
+    three_lower = if lead == 224: uint8(160) else: uint8(128)
+    lower = if lead == 240: uint8(144) else: three_lower
+    three_upper = if lead == 237: uint8(159) else: uint8(191)
+    upper = if lead == 244: uint8(143) else: three_upper
+    second = data.offset(index.add(1, wrap)).load(uint8)
+    if second < lower or second > upper: return false
+    if width >= 3 and data.offset(index.add(2, wrap)).load(uint8).bitAnd(192) != 128: return false
+    if width == 4 and data.offset(index.add(3, wrap)).load(uint8).bitAnd(192) != 128: return false
+    now index = index.add(width, wrap)
+  true
+
+// `Utf8Error.validUpTo`, how many bytes at the start of `bytes` are
+// valid UTF-8 by `validUtf8`'s rules: the offset of the first byte of the
+// sequence it refuses, or of one cut off by the end. Only `b.text()`'s
+// failure calls it.
+@export("lsc.bytes.valid_up_to")
+fn validUpTo(bytes: Span) -> int:
+  data = start(bytes)
+  length = size(bytes)
+  let index = 0
+  let lead = 0
+  let remaining = uint8(0)
+  let lower = uint8(128)
+  let upper = uint8(191)
+  while index != length:
+    byte = data.offset(index).load(uint8)
+    if remaining == 0:
+      now lead = index
+      if byte < 128:
+        now lower = 128
+        now upper = 191
+      elif byte >= 194 and byte <= 244:
+        long_count = if byte < 240: uint8(2) else: uint8(3)
+        now remaining = if byte < 224: uint8(1) else: long_count
+        three_lower = if byte == 224: uint8(160) else: uint8(128)
+        now lower = if byte == 240: uint8(144) else: three_lower
+        three_upper = if byte == 237: uint8(159) else: uint8(191)
+        now upper = if byte == 244: uint8(143) else: three_upper
+      else:
+        return lead
+    elif byte >= lower and byte <= upper:
+      now remaining = remaining.sub(1, wrap)
+      now lower = 128
+      now upper = 191
+    else:
+      return lead
+    now index = index.add(1, wrap)
+  if remaining == 0: length else: lead
+
+// The length of the valid UTF-8 scalar at `text`, of `length` bytes left,
+// or the negated length of its maximal invalid subpart (at least 1 byte),
+// by `validUtf8`'s rules: runtime/io.lsc's `scalarStep`, which names and
+// paths use (`lsc.io.lossy_string`), so the two replace alike.
+fn scalarStep(text: Addr, length: int) -> int:
+  lead = text.load(uint8)
+  if lead < 128: return 1
+  let need = 0
+  let low = uint8(128)
+  let high = uint8(191)
+  if lead >= 194 and lead <= 223:
+    now need = 2
+  elif lead >= 224 and lead <= 239:
+    now need = 3
+    if lead == 224: now low = 160
+    if lead == 237: now high = 159
+  elif lead >= 240 and lead <= 244:
+    now need = 4
+    if lead == 240: now low = 144
+    if lead == 244: now high = 143
+  else:
+    return -1
+  let used = 1
+  while used < need:
+    if used >= length: return 0.sub(used, wrap)
+    next = text.offset(used).load(uint8)
+    bottom = if used == 1: low else: uint8(128)
+    top = if used == 1: high else: uint8(191)
+    if next < bottom or next > top: return 0.sub(used, wrap)
+    now used = used.add(1, wrap)
+  need
+
+// `b.textLossy()`, and `fs.readTextLossy`'s text, for bytes that
+// `validUtf8` refused (codegen reuses a valid value's buffer instead): a
+// new string of `bytes` with each maximal invalid subpart replaced by one
+// U+FFFD (EF BF BD), as the WHATWG Encoding Standard's decoder and Rust's
+// `String::from_utf8_lossy` replace them. A result past the largest
+// String, 2^31 - 1 bytes, stops the program, as `hex`'s does.
+@export("lsc.bytes.lossy_text")
+fn lossyText(bytes: Span) -> Span:
+  data = start(bytes)
+  length = size(bytes)
+  let size = 0
+  let at = 0
+  while at < length:
+    step = scalarStep(data.offset(at), length.sub(at, wrap))
+    if step > 0:
+      now size = size.add(step, wrap)
+      now at = at.add(step, wrap)
+    else:
+      now size = size.add(3, wrap)
+      now at = at.sub(step, wrap)
+  if size.to(uint64, wrap) > 2147483647:
+    rt.must(rt.null())
+    return none()
+  buffer = rt.must(rt.alloc(size.to(uint64, wrap), rt.null()))
+  into = rt.data(buffer)
+  let to = 0
+  now at = 0
+  while at < length:
+    step = scalarStep(data.offset(at), length.sub(at, wrap))
+    if step > 0:
+      rt.copy(into.offset(to), data.offset(at), step.to(uint64, wrap))
+      now to = to.add(step, wrap)
+      now at = at.add(step, wrap)
+    else:
+      into.offset(to).store(uint8, 239)
+      into.offset(to.add(1, wrap)).store(uint8, 191)
+      into.offset(to.add(2, wrap)).store(uint8, 189)
+      now to = to.add(3, wrap)
+      now at = at.sub(step, wrap)
+  rt.setLength(buffer, size.to(uint64, wrap))
+  Span(data: buffer, length: size)
+
+// Extends the binding at `slot` by `extra` bytes, and gives the address of
+// the first of them.
+//
+// A buffer this binding alone holds, with room, takes the bytes in place
+// without calling lsc.grow_capacity and lsc.unique, which give it back
+// unchanged then (sequences.lsc, `uniqueWith`: sole and room). The
+// reference count drops E2's provenance bit and is read with acquire, and
+// the capacity after it, as `references` and `capacityOf` read them. A
+// static count (a literal's or a kept constant's buffer) is never 1, so
+// such a buffer still goes the long way and is copied.
+//
+// `extra` is a count, from 0 to 2^31 - 1. The second word `word` is the
+// length when the binding has no offset, so one compare of `word + extra`
+// with 2^31 - 1 (unsigned) takes both the length limit and the offset: a
+// word with an offset is above 2^32 and goes to `extendPiece`, which also
+// refuses a length past the limit.
+fn extend(slot: Addr, extra: int) -> Addr:
+  word = slot.offset(8).loadAligned(int)
+  next = word.add(extra, wrap)
+  if next.to(uint64, wrap) <= 2147483647:
+    old = slot.loadAligned(Addr)
+    length = word
+    if not old.isNull():
+      sole = old.load(int, acquire).bitAnd(9223372036854775807) == 1
+      if sole and old.offset(8).loadAligned(int).to(uint64, wrap) >= next.to(uint64, wrap):
+        rt.setLength(old, next.to(uint64, wrap))
+        slot.offset(8).storeAligned(int, next)
+        return rt.data(old).offset(length)
+    buffer = rt.must(unique(old, length, growCapacity(old, next), 1, rt.null(), rt.null()))
+    if buffer.word() != old.word(): rt.release(old)
+    rt.setLength(buffer, next.to(uint64, wrap))
+    slot.storeAligned(Addr, buffer)
+    slot.offset(8).storeAligned(int, next)
+    return rt.data(buffer).offset(length)
+  extendPiece(slot, extra, word)
+
+// `extend` of a binding whose second word `word` holds an offset (or is no
+// length at all, which `textLength` stops the program on): a piece takes
+// the bytes in place past its own end, keeping its offset, when it is the
+// buffer's only holder and the capacity less the offset has room. Else it
+// is compacted: a copy at offset 0 (`unique` copies from the buffer's
+// start, and keeps a sole roomy one as it is).
+fn extendPiece(slot: Addr, extra: int, word: int) -> Addr:
+  old = slot.loadAligned(Addr)
+  length = textLength(word)
+  offset = word.shiftRight(32)
+  limit = 2147483647
+  if extra.to(uint64, wrap) <= limit.sub(length, wrap).to(uint64, wrap):
+    next = length.add(extra, wrap)
+    if not old.isNull():
+      sole = old.load(int, acquire).bitAnd(9223372036854775807) == 1
+      room = old.offset(8).loadAligned(int).to(uint64, wrap)
+      if sole and room >= offset.add(next, wrap).to(uint64, wrap):
+        rt.setLength(old, offset.add(next, wrap).to(uint64, wrap))
+        slot.offset(8).storeAligned(int, word.add(extra, wrap))
+        return textData(old, word).offset(length)
+    buffer = compacted(old, word, next)
+    if buffer.word() != old.word(): rt.release(old)
+    rt.setLength(buffer, next.to(uint64, wrap))
+    slot.storeAligned(Addr, buffer)
+    slot.offset(8).storeAligned(int, next)
+    return rt.data(buffer).offset(length)
+  rt.must(rt.null())
+  rt.null()
+
+// A new buffer of `required` bytes at offset 0, holding the bytes of the
+// text whose buffer is `old` and second word `word`. The caller owns `old`.
+fn compacted(old: Addr, word: int, required: int) -> Addr:
+  length = textLength(word)
+  buffer = rt.must(unique(rt.null(), 0, required, 1, rt.null(), rt.null()))
+  if length != 0: rt.copy(rt.data(buffer), textData(old, word), length.to(uint64, wrap))
+  rt.setLength(buffer, length.to(uint64, wrap))
+  buffer
+
+// Makes the binding's buffer unique at its length, and gives its data.
+// `unique` knows no offset (a List has none), so a buffer with an offset
+// does not go through it: a sole holder is written in place at its
+// offset, and a shared or static buffer is copied to offset 0.
+fn edit(slot: Addr) -> Addr:
+  word = slot.offset(8).loadAligned(int)
+  if word.to(uint64, wrap) <= 2147483647: return editPlain(slot, word)
+  editPiece(slot, word)
+
+// `edit` of a binding with no offset, whose second word is its length.
+fn editPlain(slot: Addr, length: int) -> Addr:
+  old = slot.loadAligned(Addr)
+  buffer = rt.must(unique(old, length, length, 1, rt.null(), rt.null()))
+  if buffer.word() != old.word():
+    rt.release(old)
+    slot.storeAligned(Addr, buffer)
+    slot.offset(8).storeAligned(int, length)
+  rt.data(buffer)
+
+// `edit` of a binding whose second word `word` holds an offset.
+fn editPiece(slot: Addr, word: int) -> Addr:
+  old = slot.loadAligned(Addr)
+  length = textLength(word)
+  sole = old.load(int, acquire).bitAnd(9223372036854775807) == 1
+  if sole: return textData(old, word)
+  copy = compacted(old, word, length)
+  rt.release(old)
+  slot.storeAligned(Addr, copy)
+  slot.offset(8).storeAligned(int, length)
+  rt.data(copy)
+
+// The low `width` bytes of `value`, the least significant first.
+fn storeNumber(at: Addr, width: int, little: bool, value: uint64):
+  if width == 0: return
+  last = width.sub(1, wrap)
+  let rest = value
+  let index = 0
+  while true:
+    position = if little: index else: last.sub(index, wrap)
+    at.offset(position).store(uint8, rest.to(uint8, wrap))
+    now rest = rest.shiftRight(8)
+    now index = index.add(1, wrap)
+    if index == width: break
+
+@export("lsc.bytes.push")
+fn push(slot: Addr, width: int, little: bool, value: uint64):
+  storeNumber(extend(slot, width), width, little, value)
+
+// The range is checked first, so a write that does not fit changes nothing.
+@export("lsc.bytes.write")
+fn write(slot: Addr, offset: int, width: int, little: bool, value: uint64) -> bool:
+  word = slot.offset(8).loadAligned(int)
+  if word.to(uint64, wrap) <= 2147483647:
+    if inside(word, offset, width):
+      storeNumber(editPlain(slot, word).offset(offset), width, little, value)
+      return true
+    return false
+  writePiece(slot, offset, width, little, value, word)
+
+// `write` to a binding whose second word `word` holds an offset.
+fn writePiece(slot: Addr, offset: int, width: int, little: bool, value: uint64, word: int) -> bool:
+  if inside(textLength(word), offset, width):
+    storeNumber(editPiece(slot, word).offset(offset), width, little, value)
+    return true
+  false
+
+// `now b.setBytes(at, source, from, to)`: source bytes `from..to` over the
+// binding's bytes from `at`. Both ranges are checked first, so a copy that
+// does not fit changes nothing. The caller owns `source`, so a binding
+// copied into itself reads the bytes from before the edit.
+@export("lsc.bytes.set_bytes")
+fn setBytes(slot: Addr, at: int, source: Span, from: int, to: int) -> bool:
+  if (
+    from.to(uint64, wrap) <= to.to(uint64, wrap)
+    and to.to(uint64, wrap) <= size(source).to(uint64, wrap)
+  ):
+    count = to.sub(from, wrap)
+    word = slot.offset(8).loadAligned(int)
+    let length = word
+    if word.to(uint64, wrap) > 2147483647: now length = textLength(word)
+    if inside(length, at, count):
+      if count != 0:
+        rt.copy(edit(slot).offset(at), start(source).offset(from), count.to(uint64, wrap))
+      return true
+  false
+
+// The caller owns `other`, so appending a binding to itself copies first.
+// `other` is Bytes, or a String for `pushUtf8`, so its word is decoded.
+@export("lsc.bytes.append")
+fn append(slot: Addr, other: Span):
+  length = size(other)
+  if length != 0:
+    at = extend(slot, length)
+    rt.copy(at, start(other), length.to(uint64, wrap))
+
+// Bytes own no children, so a shorter length needs no copy and keeps the
+// capacity.
+@export("lsc.bytes.truncate")
+fn truncate(slot: Addr, count: int) -> bool:
+  word = slot.offset(8).loadAligned(int)
+  length = textLength(word)
+  if count.to(uint64, wrap) <= length.to(uint64, wrap):
+    // A piece that is its block's only holder zeroes the bytes it drops,
+    // from its offset plus `count` to its old end, so the bytes past a
+    // piece's length are its own only while it is the sole holder: a later
+    // share of it (`c = b`) then holds no byte that a `wipe` of the shared
+    // piece, which zeroes only its own range, would leave (`wipeStorage`).
+    // Offset 0 keeps its bytes, as before; its wipe reaches the whole
+    // capacity.
+    offset = word.shiftRight(32)
+    old = slot.loadAligned(Addr)
+    if offset != 0 and not old.isNull():
+      if old.load(int, acquire).bitAnd(9223372036854775807) == 1:
+        data = rt.data(old).offset(offset)
+        let index = count
+        while index.to(uint64, wrap) < length.to(uint64, wrap):
+          data.offset(index).storeVolatile(uint8, 0)
+          now index = index.add(1, wrap)
+    // The offset stays: only the low half changes.
+    slot.offset(8).storeAligned(int, word.shiftRight(32).shiftLeft(32, wrap).bitOr(count))
+    return true
+  false
+
+// Unsigned LEB128: seven bits a byte, the least significant group first.
+@export("lsc.bytes.push_varint")
+fn pushVarint(slot: Addr, value: uint64):
+  let count = 1
+  let rest = value
+  while true:
+    now rest = rest.shiftRight(7)
+    if rest == 0: break
+    now count = count.add(1, wrap)
+  at = extend(slot, count)
+  let index = 0
+  now rest = value
+  while true:
+    next = index.add(1, wrap)
+    continues = next.to(uint64, wrap) < count.to(uint64, wrap)
+    flag = if continues: uint64(128) else: uint64(0)
+    at.offset(index).store(uint8, rest.bitAnd(127).bitOr(flag).to(uint8, wrap))
+    now rest = rest.shiftRight(7)
+    now index = next
+    if not continues: break
+
+// Refuses a truncated varint, a tenth byte above 1 (more than 64 bits, or
+// more than ten bytes), and a last zero byte after the first, so each
+// value has one encoding. The value, then the offset after it.
+@export("lsc.bytes.varint")
+fn varint(bytes: Span, offset: int) -> (bool, uint64, int):
+  length = size(bytes).to(uint64, wrap)
+  if offset.to(uint64, wrap) < length:
+    data = start(bytes)
+    let index = 0
+    let number = uint64(0)
+    let wide = uint64(128)
+    while wide >= 128:
+      position = offset.add(index, wrap)
+      if position.to(uint64, wrap) >= length: return (false, uint64(0), 0)
+      now wide = uint64(data.offset(position).load(uint8))
+      if index == 9 and wide > 1: return (false, uint64(0), 0)
+      // At most 63: x86-64's and arm64's shifts take the count's low six
+      // bits, so the mask costs nothing.
+      now number = number.bitOr(wide.bitAnd(127).shiftLeft(index.mul(7, wrap).bitAnd(63), wrap))
+      now index = index.add(1, wrap)
+    if wide == 0 and index != 1: return (false, uint64(0), 0)
+    return (true, number, offset.add(index, wrap))
+  return (false, uint64(0), 0)
+
+fn digit(nibble: uint8) -> uint8:
+  nibble.add(if nibble >= 10: uint8(87) else: uint8(48), wrap)
+
+@export("lsc.bytes.hex")
+fn hex(bytes: Span) -> Span:
+  length = size(bytes)
+  count = length.shiftLeft(1, wrap)
+  if count.to(uint64, wrap) <= 2147483647:
+    buffer = rt.must(rt.alloc(count.to(uint64, wrap), rt.null()))
+    target = rt.data(buffer)
+    if length != 0:
+      source = start(bytes)
+      let index = 0
+      while true:
+        octet = source.offset(index).load(uint8)
+        at = target.offset(index.shiftLeft(1, wrap))
+        at.store(uint8, digit(octet.shiftRight(4)))
+        at.offset(1).store(uint8, digit(octet.bitAnd(15)))
+        now index = index.add(1, wrap)
+        if index == length: break
+    rt.setLength(buffer, count.to(uint64, wrap))
+    return Span(data: buffer, length: count)
+  rt.must(rt.null())
+  none()
+
+// A hex digit's value in either case, or 16 for any other byte.
+fn nibble(code: uint8) -> uint8:
+  number = code.sub(48, wrap)
+  letter = code.bitOr(32).sub(97, wrap)
+  if number < 10: number elif letter < 6: letter.add(10, wrap) else: uint8(16)
+
+@export("lsc.bytes.from_hex")
+fn fromHex(text: Span) -> (bool, Span):
+  length = textLength(text.length)
+  if length.bitAnd(1) == 0:
+    count = length.to(uint64, wrap).shiftRight(1).to(int, wrap)
+    buffer = rt.must(rt.alloc(count.to(uint64, wrap), rt.null()))
+    target = rt.data(buffer)
+    if count != 0:
+      source = textData(text.data, text.length)
+      let index = 0
+      while true:
+        at = source.offset(index.shiftLeft(1, wrap))
+        high = nibble(at.load(uint8))
+        low = nibble(at.offset(1).load(uint8))
+        if high.bitOr(low) >= 16:
+          rt.release(buffer)
+          return (false, none())
+        target.offset(index).store(uint8, high.shiftLeft(4, wrap).bitOr(low))
+        now index = index.add(1, wrap)
+        if index == count: break
+    rt.setLength(buffer, count.to(uint64, wrap))
+    return (true, Span(data: buffer, length: count))
+  return (false, none())
+
+// A 6-bit value's base64 character (RFC 4648): the standard
+// alphabet (section 4), or with `url` the URL-safe one (section 5), with
+// `-` and `_` for 62 and 63, as capabilities.lsc's `base64UrlChar`.
+fn base64Digit(value: uint8, url: bool) -> uint8:
+  if value < 26: return value.add(65, wrap)
+  if value < 52: return value.add(71, wrap)
+  if value < 62: return value.sub(4, wrap)
+  if value == 62: return (if url: uint8(45) else: uint8(43))
+  if url: uint8(95) else: uint8(47)
+
+// `b.base64()` and `b.base64Url()`: each 3 bytes become 4
+// characters, and a last group of 1 or 2 bytes becomes 2 or 3 characters,
+// then `=` up to 4 where `pad` holds. A result past the largest String,
+// 2^31 - 1 bytes, stops the program, as `hex`'s does.
+@export("lsc.bytes.base64")
+fn base64(bytes: Span, url: bool, pad: bool) -> Span:
+  length = size(bytes)
+  whole = length / 3
+  rest = length.sub(whole.mul(3, wrap), wrap)
+  let tail = 0
+  if rest != 0: now tail = (if pad: 4 else: rest.add(1, wrap))
+  count = whole.mul(4, wrap).add(tail, wrap)
+  if count.to(uint64, wrap) <= 2147483647:
+    buffer = rt.must(rt.alloc(count.to(uint64, wrap), rt.null()))
+    target = rt.data(buffer)
+    source = start(bytes)
+    let from = 0
+    let to = 0
+    while from != whole.mul(3, wrap):
+      a = source.offset(from).load(uint8)
+      b = source.offset(from.add(1, wrap)).load(uint8)
+      c = source.offset(from.add(2, wrap)).load(uint8)
+      at = target.offset(to)
+      at.store(uint8, base64Digit(a.shiftRight(2), url))
+      at.offset(
+        1
+      ).store(uint8, base64Digit(a.bitAnd(3).shiftLeft(4, wrap).bitOr(b.shiftRight(4)), url))
+      at.offset(
+        2
+      ).store(uint8, base64Digit(b.bitAnd(15).shiftLeft(2, wrap).bitOr(c.shiftRight(6)), url))
+      at.offset(3).store(uint8, base64Digit(c.bitAnd(63), url))
+      now from = from.add(3, wrap)
+      now to = to.add(4, wrap)
+    if rest != 0:
+      a = source.offset(from).load(uint8)
+      b = if rest == 2: source.offset(from.add(1, wrap)).load(uint8) else: uint8(0)
+      at = target.offset(to)
+      at.store(uint8, base64Digit(a.shiftRight(2), url))
+      at.offset(
+        1
+      ).store(uint8, base64Digit(a.bitAnd(3).shiftLeft(4, wrap).bitOr(b.shiftRight(4)), url))
+      if rest == 2:
+        at.offset(2).store(uint8, base64Digit(b.bitAnd(15).shiftLeft(2, wrap), url))
+      elif pad:
+        at.offset(2).store(uint8, 61)
+      if pad: at.offset(3).store(uint8, 61)
+    rt.setLength(buffer, count.to(uint64, wrap))
+    return Span(data: buffer, length: count)
+  rt.must(rt.null())
+  none()
+
+// A base64 character's 6-bit value in the standard alphabet, or with `url`
+// in the URL-safe one, or 64 for any other byte.
+fn base64Value(code: uint8, url: bool) -> uint8:
+  if code >= 65 and code <= 90: return code.sub(65, wrap)
+  if code >= 97 and code <= 122: return code.sub(71, wrap)
+  if code >= 48 and code <= 57: return code.add(4, wrap)
+  if url:
+    if code == 45: return 62
+    if code == 95: return 63
+    return 64
+  if code == 43: return 62
+  if code == 47: return 63
+  64
+
+// ASCII white space, which MIME and PEM put between lines: space, tab,
+// line feed, form feed and carriage return.
+fn base64Space(code: uint8) -> bool:
+  code == 32 or code == 9 or code == 10 or code == 12 or code == 13
+
+// `Bytes.fromBase64(s)` and `Bytes.fromBase64Url(s)`, as lib/base64's
+// decoders read the text: `mode` 0 refuses `=` padding, 1 requires it, to a
+// multiple of 4 characters, and 2 is lenient: it skips white space and
+// takes the padding as optional, but padding that is there must fill the
+// last group, with nothing after it. Each mode refuses a last character
+// with bits set past the data, so each value has one encoding (RFC 4648,
+// section 3.5). The result is a code, the byte offset of the fault and
+// the bytes: code 0 is no fault, and codegen turns each other code into a
+// `ParseError` message.
+fn decodeBase64(text: Span, url: bool, mode: int) -> (int, int, Span):
+  n = textLength(text.length)
+  data = textData(text.data, text.length)
+  let end = n
+  if mode == 1:
+    if n.bitAnd(3) != 0: return (1, n, none())
+    if n != 0 and data.offset(n.sub(1, wrap)).load(uint8) == 61:
+      now end = n.sub(1, wrap)
+      if data.offset(n.sub(2, wrap)).load(uint8) == 61: now end = n.sub(2, wrap)
+  elif mode == 0:
+    if n.bitAnd(3) == 1: return (2, n, none())
+  buffer = rt.must(rt.alloc(n.shiftRight(2).add(1, wrap).mul(3, wrap).to(uint64, wrap), rt.null()))
+  target = rt.data(buffer)
+  let size = 0
+  let acc = 0
+  let bits = 0
+  let count = 0
+  let pads = 0
+  let first_pad = 0
+  let last = 0
+  let at = 0
+  while at != end:
+    code = data.offset(at).load(uint8)
+    if mode == 2 and base64Space(code):
+      now at = at.add(1, wrap)
+      continue
+    if mode == 2 and code == 61:
+      if pads == 0: now first_pad = at
+      now pads = pads.add(1, wrap)
+      now at = at.add(1, wrap)
+      continue
+    if pads != 0:
+      rt.release(buffer)
+      return (3, first_pad, none())
+    value = base64Value(code, url)
+    if value == 64:
+      rt.release(buffer)
+      fault = if code == 61 and mode == 1: 3 elif url: 5 else: 4
+      return (fault, at, none())
+    now acc = acc.shiftLeft(6, wrap).bitOr(int(value)).bitAnd(16777215)
+    now bits = bits.add(6, wrap)
+    if bits >= 8:
+      now bits = bits.sub(8, wrap)
+      target.offset(size).store(uint8, acc.shiftRight(bits).to(uint8, wrap))
+      now size = size.add(1, wrap)
+    now count = count.add(1, wrap)
+    now last = at
+    now at = at.add(1, wrap)
+  let fault = 0
+  let fault_at = 0
+  if mode == 2:
+    rest = count.bitAnd(3)
+    if rest == 1:
+      now fault = 7
+      now fault_at = n
+    elif pads != 0 and (rest == 0 or rest.add(pads, wrap) != 4):
+      now fault = 8
+      now fault_at = first_pad
+  if fault == 0 and acc.bitAnd(1.shiftLeft(bits, wrap).sub(1, wrap)) != 0:
+    now fault = 6
+    now fault_at = if mode == 2: last else: end.sub(1, wrap)
+  if fault != 0:
+    rt.release(buffer)
+    return (fault, fault_at, none())
+  rt.setLength(buffer, size.to(uint64, wrap))
+  (0, 0, Span(data: buffer, length: size))
+
+// The bytes of base64 text, as `decodeBase64` reads it, or false.
+@export("lsc.bytes.from_base64")
+fn fromBase64(text: Span, url: bool, mode: int) -> (bool, Span):
+  (code, _, bytes) = decodeBase64(text, url, mode)
+  (code == 0, bytes)
+
+// Where base64 text that `fromBase64` refused goes wrong: its fault's
+// code and byte offset. Only a refusal calls it, so the decode that
+// succeeds reads the text once.
+@export("lsc.bytes.base64_fault")
+fn base64Fault(text: Span, url: bool, mode: int) -> (bool, int, int):
+  (code, at, _) = decodeBase64(text, url, mode)
+  (code != 0, code, at)
+
+// `Bytes(size: n, fill: x)`: `n` bytes, each `x`. The checker
+// proved `n` in 0..2^31 - 1, the longest value.
+@export("lsc.bytes.filled")
+fn filled(count: int, fill: uint8) -> Span:
+  if count <= 0: return none()
+  if count.to(uint64, wrap) > 2147483647:
+    rt.must(rt.null())
+    return none()
+  buffer = rt.must(rt.alloc(count.to(uint64, wrap), rt.null()))
+  target = rt.data(buffer)
+  let index = 0
+  while index != count:
+    target.offset(index).store(uint8, fill)
+    now index = index.add(1, wrap)
+  rt.setLength(buffer, count.to(uint64, wrap))
+  Span(data: buffer, length: count)
+
+// `Bytes(xs)` of a `List<uint8>`, whose elements are one byte each
+// in the same 16-byte layout: a new value with a copy of them.
+@export("lsc.bytes.copy")
+fn copy(bytes: Span) -> Span:
+  if size(bytes) == 0: return none()
+  newString(start(bytes), size(bytes))
+
+// `a.equalSecret(b)`: whether `a` and `b` hold the same bytes, in
+// time that depends only on their lengths. Lengths that differ answer at
+// once, as Go's subtle.ConstantTimeCompare does: a length is not the
+// secret. Otherwise every byte pair's difference is ORed into a volatile
+// cell, as runtime/ed25519.lsc's `hiddenMask` passes its mask through one.
+// LLVM must make each volatile access the loop makes, so it can neither
+// stop at the first difference nor branch on one; the answer is the cell's
+// last value.
+@export("lsc.bytes.equal_secret")
+fn equalSecret(a: Span, b: Span) -> bool:
+  length = size(a)
+  if length != size(b): return false
+  left = start(a)
+  right = start(b)
+  // The store below writes the cell before the loop reads it.
+  cell = rt.scratch(uint8, 1)
+  cell.storeVolatile(uint8, 0)
+  let index = 0
+  while index != length:
+    difference = left.offset(index).load(uint8).bitXor(right.offset(index).load(uint8))
+    cell.storeVolatile(uint8, cell.loadVolatile(uint8).bitOr(difference))
+    now index = index.add(1, wrap)
+  cell.loadVolatile(uint8) == 0
+
+// `now b.wipe()`: zeroes the buffer `bytes` points at, in place and
+// whoever else holds it, so every other `Bytes` of it, and a String that
+// shares it, reads zeros there after; a slice or a copy is a buffer of its
+// own and is not reached. At offset 0 it zeroes the whole capacity, so
+// bytes a `truncate` left past the length go too. A `Bytes` with an offset
+// (`s.slice(a, c).bytes()`) never copies, and zeroes from its offset only:
+// to the capacity while it is its block's sole holder, and exactly its own
+// bytes, offset to offset plus length, while the block is shared (a String
+// or another piece holds it). The bytes before the offset are never
+// reached. Each store is volatile, as secrets.lsc's `wipe` makes them, so
+// no optimisation drops a store that nothing reads after. A static buffer,
+// whose count has heap.lsc's `staticCount` bits (a literal's, or a
+// computed constant's kept value), may be read-only and holds no secret:
+// false, with nothing written. The empty value's null buffer has nothing
+// to zero: true.
+@export("lsc.bytes.wipe")
+fn wipeStorage(bytes: Span) -> bool:
+  buffer = bytes.data
+  if buffer.isNull(): return true
+  static = staticBits()
+  if buffer.load(uint64, relaxed).bitAnd(static) == static: return false
+  // A piece of a text never copies, so the secret does not stay where it
+  // was. As its block's sole holder it zeroes from its offset to the
+  // capacity, so the bytes a `truncate`, `clear` or an in-place push left
+  // past its length go too: no one else's bytes are there. While the block
+  // is shared it zeroes exactly its own range, from its offset to its end:
+  // an edit of a shared block copies first, and a `truncate` or `clear` of
+  // a piece that was the sole holder zeroed the bytes it dropped
+  // (`truncate`), so no bytes of its own lie past its end, and the bytes
+  // there are the String's or another piece's, which a wipe of this one
+  // must not change. The bytes before the offset are never its own. Offset
+  // 0 zeroes the whole capacity, as before.
+  offset = bytes.length.shiftRight(32)
+  data = rt.data(buffer).offset(offset)
+  sole = buffer.load(int, acquire).bitAnd(9223372036854775807) == 1
+  capacity = if offset == 0 or sole:
+    buffer.offset(8).loadAligned(int).sub(offset, wrap)
+  else:
+    textLength(bytes.length)
+  let index = 0
+  while index.to(uint64, wrap) < capacity.to(uint64, wrap):
+    data.offset(index).storeVolatile(uint8, 0)
+    now index = index.add(1, wrap)
+  true
+
+// heap.lsc's `staticCount`, 2^62 + 2^61: the bits a static buffer's count
+// has and no counted buffer's reaches.
+fn staticBits() -> uint64:
+  6917529027641081856
+
+// A capacity at or below zero gives the empty value, with no buffer.
+@export("lsc.bytes.with_capacity")
+fn withCapacity(capacity: int) -> Span:
+  if capacity > 0:
+    if capacity.to(uint64, wrap) <= 2147483647:
+      return Span(data: rt.must(rt.alloc(capacity.to(uint64, wrap), rt.null())), length: 0)
+    rt.must(rt.null())
+    return none()
+  none()
+
+// `Bytes.tryWithCapacity(n)`: `withCapacity`, but where that stops the
+// process, this gives false and no buffer: a request above 2^31 - 1 bytes,
+// or one the heap budget refuses.
+@export("lsc.bytes.try_with_capacity")
+fn tryWithCapacity(capacity: int) -> (bool, Span):
+  if capacity <= 0: return (true, none())
+  if capacity.to(uint64, wrap) > 2147483647: return (false, none())
+  buffer = rt.tryAlloc(capacity.to(uint64, wrap), rt.null())
+  if buffer.isNull(): return (false, none())
+  (true, Span(data: buffer, length: 0))
+
+// SHA-256 in hardware: `hash.sha256`'s whole blocks, which the hidden
+// `hash` module folds in a call of `hardwareFold`
+// (compiler/lsc2/carried/hash.lsc), which lsc2 lowers to a call of
+// `lsc_sha256_blocks` on x86_64 and arm64 Linux and on arm64 macOS
+// (compiler/lsc2/lower_crypto.lsc, `lowerSha256Fold`). Elsewhere (node,
+// wasm32, bare metal; lsc2 builds no x86_64 macOS program, though the
+// functions below have its side) and on a CPU without the instructions,
+// the module's own compression in LightScript runs, with the same bytes.
+//
+// 1. `chain` is the chaining value as eight 32-bit words, a to h, each in
+//    the machine's order; `data` the `blocks` blocks of 64 bytes, read as
+//    FIPS 180-4 reads them, big-endian words. The entry folds them into
+//    `chain` in place and gives 1, or gives 0 and leaves `chain` as it
+//    was where the CPU has no SHA instructions, or where the kill switch,
+//    LSC_SHA256_SCALAR=1 in the environment, asks for the LightScript.
+//    Both are read once in a process (`sha256Hardware`). The tests run
+//    both ways on one host with the switch and compare them
+//    (tests/hash_hardware.rs).
+// 2. The SHA instructions take the same time whatever the data, and the
+//    loop's only branch is on the block count, which is public: the
+//    caller's length. So the time tells only the length, as the
+//    LightScript's (carried/hash.lsc's head).
+// 3. x86_64 is Intel's SHA-NI loop (the Linux kernel's
+//    arch/x86/crypto/sha256_ni_asm.S, `sha256_ni_transform`); arm64 the
+//    ARMv8 Crypto Extensions' (arch/arm64/crypto/sha2-ce-core.S,
+//    `sha2_ce_transform`), with the round constants in v0 to v15 and the
+//    data in v16 to v19, so its function saves d8 to d15.
+
+// The 64 round constants (FIPS 180-4, 4.2.2), then, on x86_64, the
+// `pshufb` mask that swaps each 32-bit word's bytes, as the loop reads
+// them at 256.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn sha256Table() -> Addr:
+  rt.table(
+    uint32,
+    [
+      1116352408
+      1899447441
+      3049323471
+      3921009573
+      961987163
+      1508970993
+      2453635748
+      2870763221
+      3624381080
+      310598401
+      607225278
+      1426881987
+      1925078388
+      2162078206
+      2614888103
+      3248222580
+      3835390401
+      4022224774
+      264347078
+      604807628
+      770255983
+      1249150122
+      1555081692
+      1996064986
+      2554220882
+      2821834349
+      2952996808
+      3210313671
+      3336571891
+      3584528711
+      113926993
+      338241895
+      666307205
+      773529912
+      1294757372
+      1396182291
+      1695183700
+      1986661051
+      2177026350
+      2456956037
+      2730485921
+      2820302411
+      3259730800
+      3345764771
+      3516065817
+      3600352804
+      4094571909
+      275423344
+      430227734
+      506948616
+      659060556
+      883997877
+      958139571
+      1322822218
+      1537002063
+      1747873779
+      1955562222
+      2024104815
+      2227730452
+      2361852424
+      2428436474
+      2756734187
+      3204031479
+      3329325298
+      66051
+      67438087
+      134810123
+      202182159
+    ]
+  )
+
+// 0 before the first call of `lsc_sha256_blocks` in the process, then 1
+// where it folds in hardware, 2 where it leaves the blocks to the
+// LightScript. Threads that race to the first call each write the same
+// word.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn sha256Mode() -> Addr:
+  rt.global(int, 1, "lsc.sha256.mode")
+
+// "LSC_SHA256_SCALAR", the kill switch: set to 1, every `hash.sha256`
+// runs the LightScript compression.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn sha256SwitchName() -> Addr:
+  rt.table(uint8, [76, 83, 67, 95, 83, 72, 65, 50, 53, 54, 95, 83, 67, 65, 76, 65, 82, 0])
+
+// Whether the environment holds LSC_SHA256_SCALAR=1.
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn sha256SwitchedOff() -> bool:
+  value = switchValue(sha256SwitchName())
+  if value.isNull(): return false
+  value.load(uint8) == 49 and value.offset(1).load(uint8) == 0
+
+// Whether this process folds blocks in hardware: the CPU has the
+// instructions, and the kill switch is off. Read once (`sha256Mode`).
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn sha256Hardware() -> bool:
+  mode = sha256Mode()
+  let known = mode.load(int)
+  if known == 0:
+    now known = if not sha256SwitchedOff() and sha256Cpu(): 1 else: 2
+    mode.store(int, known)
+  known == 1
+
+// The environment's value of `name`, as the kill switch reads it, in
+// every program:
+// - Linux: runtime/linux.lsc's `lsc.environment_value`, which reads the
+//   environment `lsc.start` recorded; every Linux program is scheduled, so
+//   every one runs `lsc.start` (compiler/lsc2/units.lsc, `isScheduled`).
+// - arm64 macOS: a program is scheduled only where it needs the
+//   scheduler, and one that isn't never runs `lsc.start`, so
+//   `lsc.environment_value` gives null there. Such a program's `getenv`
+//   is lsc2's own, which reads the envp its startup function keeps
+//   (compiler/lsc2/lower_io.lsc, `lsc2_keep_environment`, which
+//   units.lsc's `planUnits` links beside it). A scheduled program's
+//   `getenv` is the weak null function (units.lsc, `weakCLibrary`), and
+//   its `lsc.start` recorded the environment. So `getenv` first, where
+//   it is there, else `lsc.environment_value`: one function pointer test.
+// - x86_64 macOS: `getenv`, as runtime/tasks.lsc reads LSC_CPU_WORKERS
+//   there.
+@extern("lsc.environment_value")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn environmentValue(name: Addr) -> Addr
+
+@extern("getenv")
+@target("macos-x86_64", "macos-arm64")
+fn libraryEnvironmentValue(name: Addr) -> Addr
+
+@target("linux-x86_64", "linux-arm64")
+fn switchValue(name: Addr) -> Addr:
+  environmentValue(name)
+
+@target("macos-arm64")
+fn switchValue(name: Addr) -> Addr:
+  if not rt.function(libraryEnvironmentValue).isNull(): return libraryEnvironmentValue(name)
+  environmentValue(name)
+
+@target("macos-x86_64")
+fn switchValue(name: Addr) -> Addr:
+  libraryEnvironmentValue(name)
+
+// `cpuid` of leaf `leaf`, subleaf `sub`: eax, ecx and ebx, each
+// zero-extended.
+@target("linux-x86_64", "macos-x86_64")
+fn cpuidWords(leaf: int, sub: int) -> (int, int, int):
+  asm x86_64 -> (int in rax, int in rcx, int in rdx):
+    "cpuid"
+    "movq %rbx, %rdx"
+    use rax = leaf
+    use rcx = sub
+    clobber rbx
+
+// Whether the CPU has SHA-NI (leaf 7, ebx bit 29) and the SSSE3 and
+// SSE4.1 that the loop's `pshufb`, `palignr` and `pblendw` need (leaf 1,
+// ecx bits 9 and 19). Every x86_64 CPU has leaf 1; leaf 0's eax says
+// whether it has leaf 7.
+@target("linux-x86_64", "macos-x86_64")
+fn sha256Cpu() -> bool:
+  (most, _, _) = cpuidWords(0, 0)
+  if most < 7: return false
+  (_, features, _) = cpuidWords(1, 0)
+  (_, _, extended) = cpuidWords(7, 0)
+  needed = 524800
+  features.bitAnd(needed) == needed and extended.bitAnd(536870912) != 0
+
+// The kernel's AT_HWCAP word: runtime/linux.lsc's.
+@extern("lsc.hardware_caps")
+@target("linux-arm64")
+fn hardwareCaps() -> uint64
+
+// Whether the CPU has the SHA-256 instructions: HWCAP_SHA2, bit 6 of
+// AT_HWCAP.
+@target("linux-arm64")
+fn sha256Cpu() -> bool:
+  hardwareCaps().bitAnd(64) != 0
+
+// Every arm64 Mac has them: Apple's M1 and later (FEAT_SHA256), the only
+// arm64 Macs macOS runs on.
+@target("macos-arm64")
+fn sha256Cpu() -> bool:
+  true
+
+// Item 3's loop over `blocks` blocks, at least 1, with the constants at
+// `table` (`sha256Table`).
+@target("linux-x86_64", "macos-x86_64")
+fn sha256Rounds(chain: Addr, data: Addr, blocks: int, table: Addr):
+  asm x86_64:
+    "movdqu (%rdi), %xmm1"
+    "movdqu 16(%rdi), %xmm2"
+    "movdqu 256(%rcx), %xmm8"
+    "pshufd $177, %xmm1, %xmm1"
+    "pshufd $27, %xmm2, %xmm2"
+    "pshufd $228, %xmm1, %xmm7"
+    "palignr $8, %xmm2, %xmm1"
+    "pblendw $240, %xmm7, %xmm2"
+    "1:"
+    "pshufd $228, %xmm1, %xmm9"
+    "pshufd $228, %xmm2, %xmm10"
+    "movdqu 0(%rsi), %xmm3"
+    "pshufb %xmm8, %xmm3"
+    "movdqu 0(%rcx), %xmm0"
+    "paddd %xmm3, %xmm0"
+    "sha256rnds2 %xmm0, %xmm1, %xmm2"
+    "pshufd $14, %xmm0, %xmm0"
+    "sha256rnds2 %xmm0, %xmm2, %xmm1"
+    "movdqu 16(%rsi), %xmm4"
+    "pshufb %xmm8, %xmm4"
+    "movdqu 16(%rcx), %xmm0"
+    "paddd %xmm4, %xmm0"
+    "sha256rnds2 %xmm0, %xmm1, %xmm2"
+    "pshufd $14, %xmm0, %xmm0"
+    "sha256rnds2 %xmm0, %xmm2, %xmm1"
+    "sha256msg1 %xmm4, %xmm3"
+    "movdqu 32(%rsi), %xmm5"
+    "pshufb %xmm8, %xmm5"
+    "movdqu 32(%rcx), %xmm0"
+    "paddd %xmm5, %xmm0"
+    "sha256rnds2 %xmm0, %xmm1, %xmm2"
+    "pshufd $14, %xmm0, %xmm0"
+    "sha256rnds2 %xmm0, %xmm2, %xmm1"
+    "sha256msg1 %xmm5, %xmm4"
+    "movdqu 48(%rsi), %xmm6"
+    "pshufb %xmm8, %xmm6"
+    "movdqu 48(%rcx), %xmm0"
+    "paddd %xmm6, %xmm0"
+    "sha256rnds2 %xmm0, %xmm1, %xmm2"
+    "pshufd $228, %xmm6, %xmm7"
+    "palignr $4, %xmm5, %xmm7"
+    "paddd %xmm7, %xmm3"
+    "sha256msg2 %xmm6, %xmm3"
+    "pshufd $14, %xmm0, %xmm0"
+    "sha256rnds2 %xmm0, %xmm2, %xmm1"
+    "sha256msg1 %xmm6, %xmm5"
+    "movdqu 64(%rcx), %xmm0"
+    "paddd %xmm3, %xmm0"
+    "sha256rnds2 %xmm0, %xmm1, %xmm2"
+    "pshufd $228, %xmm3, %xmm7"
+    "palignr $4, %xmm6, %xmm7"
+    "paddd %xmm7, %xmm4"
+    "sha256msg2 %xmm3, %xmm4"
+    "pshufd $14, %xmm0, %xmm0"
+    "sha256rnds2 %xmm0, %xmm2, %xmm1"
+    "sha256msg1 %xmm3, %xmm6"
+    "movdqu 80(%rcx), %xmm0"
+    "paddd %xmm4, %xmm0"
+    "sha256rnds2 %xmm0, %xmm1, %xmm2"
+    "pshufd $228, %xmm4, %xmm7"
+    "palignr $4, %xmm3, %xmm7"
+    "paddd %xmm7, %xmm5"
+    "sha256msg2 %xmm4, %xmm5"
+    "pshufd $14, %xmm0, %xmm0"
+    "sha256rnds2 %xmm0, %xmm2, %xmm1"
+    "sha256msg1 %xmm4, %xmm3"
+    "movdqu 96(%rcx), %xmm0"
+    "paddd %xmm5, %xmm0"
+    "sha256rnds2 %xmm0, %xmm1, %xmm2"
+    "pshufd $228, %xmm5, %xmm7"
+    "palignr $4, %xmm4, %xmm7"
+    "paddd %xmm7, %xmm6"
+    "sha256msg2 %xmm5, %xmm6"
+    "pshufd $14, %xmm0, %xmm0"
+    "sha256rnds2 %xmm0, %xmm2, %xmm1"
+    "sha256msg1 %xmm5, %xmm4"
+    "movdqu 112(%rcx), %xmm0"
+    "paddd %xmm6, %xmm0"
+    "sha256rnds2 %xmm0, %xmm1, %xmm2"
+    "pshufd $228, %xmm6, %xmm7"
+    "palignr $4, %xmm5, %xmm7"
+    "paddd %xmm7, %xmm3"
+    "sha256msg2 %xmm6, %xmm3"
+    "pshufd $14, %xmm0, %xmm0"
+    "sha256rnds2 %xmm0, %xmm2, %xmm1"
+    "sha256msg1 %xmm6, %xmm5"
+    "movdqu 128(%rcx), %xmm0"
+    "paddd %xmm3, %xmm0"
+    "sha256rnds2 %xmm0, %xmm1, %xmm2"
+    "pshufd $228, %xmm3, %xmm7"
+    "palignr $4, %xmm6, %xmm7"
+    "paddd %xmm7, %xmm4"
+    "sha256msg2 %xmm3, %xmm4"
+    "pshufd $14, %xmm0, %xmm0"
+    "sha256rnds2 %xmm0, %xmm2, %xmm1"
+    "sha256msg1 %xmm3, %xmm6"
+    "movdqu 144(%rcx), %xmm0"
+    "paddd %xmm4, %xmm0"
+    "sha256rnds2 %xmm0, %xmm1, %xmm2"
+    "pshufd $228, %xmm4, %xmm7"
+    "palignr $4, %xmm3, %xmm7"
+    "paddd %xmm7, %xmm5"
+    "sha256msg2 %xmm4, %xmm5"
+    "pshufd $14, %xmm0, %xmm0"
+    "sha256rnds2 %xmm0, %xmm2, %xmm1"
+    "sha256msg1 %xmm4, %xmm3"
+    "movdqu 160(%rcx), %xmm0"
+    "paddd %xmm5, %xmm0"
+    "sha256rnds2 %xmm0, %xmm1, %xmm2"
+    "pshufd $228, %xmm5, %xmm7"
+    "palignr $4, %xmm4, %xmm7"
+    "paddd %xmm7, %xmm6"
+    "sha256msg2 %xmm5, %xmm6"
+    "pshufd $14, %xmm0, %xmm0"
+    "sha256rnds2 %xmm0, %xmm2, %xmm1"
+    "sha256msg1 %xmm5, %xmm4"
+    "movdqu 176(%rcx), %xmm0"
+    "paddd %xmm6, %xmm0"
+    "sha256rnds2 %xmm0, %xmm1, %xmm2"
+    "pshufd $228, %xmm6, %xmm7"
+    "palignr $4, %xmm5, %xmm7"
+    "paddd %xmm7, %xmm3"
+    "sha256msg2 %xmm6, %xmm3"
+    "pshufd $14, %xmm0, %xmm0"
+    "sha256rnds2 %xmm0, %xmm2, %xmm1"
+    "sha256msg1 %xmm6, %xmm5"
+    "movdqu 192(%rcx), %xmm0"
+    "paddd %xmm3, %xmm0"
+    "sha256rnds2 %xmm0, %xmm1, %xmm2"
+    "pshufd $228, %xmm3, %xmm7"
+    "palignr $4, %xmm6, %xmm7"
+    "paddd %xmm7, %xmm4"
+    "sha256msg2 %xmm3, %xmm4"
+    "pshufd $14, %xmm0, %xmm0"
+    "sha256rnds2 %xmm0, %xmm2, %xmm1"
+    "sha256msg1 %xmm3, %xmm6"
+    "movdqu 208(%rcx), %xmm0"
+    "paddd %xmm4, %xmm0"
+    "sha256rnds2 %xmm0, %xmm1, %xmm2"
+    "pshufd $228, %xmm4, %xmm7"
+    "palignr $4, %xmm3, %xmm7"
+    "paddd %xmm7, %xmm5"
+    "sha256msg2 %xmm4, %xmm5"
+    "pshufd $14, %xmm0, %xmm0"
+    "sha256rnds2 %xmm0, %xmm2, %xmm1"
+    "movdqu 224(%rcx), %xmm0"
+    "paddd %xmm5, %xmm0"
+    "sha256rnds2 %xmm0, %xmm1, %xmm2"
+    "pshufd $228, %xmm5, %xmm7"
+    "palignr $4, %xmm4, %xmm7"
+    "paddd %xmm7, %xmm6"
+    "sha256msg2 %xmm5, %xmm6"
+    "pshufd $14, %xmm0, %xmm0"
+    "sha256rnds2 %xmm0, %xmm2, %xmm1"
+    "movdqu 240(%rcx), %xmm0"
+    "paddd %xmm6, %xmm0"
+    "sha256rnds2 %xmm0, %xmm1, %xmm2"
+    "pshufd $14, %xmm0, %xmm0"
+    "sha256rnds2 %xmm0, %xmm2, %xmm1"
+    "paddd %xmm9, %xmm1"
+    "paddd %xmm10, %xmm2"
+    "addq $64, %rsi"
+    "subq $1, %rdx"
+    "jne 1b"
+    "pshufd $27, %xmm1, %xmm1"
+    "pshufd $177, %xmm2, %xmm2"
+    "pshufd $228, %xmm1, %xmm7"
+    "pblendw $240, %xmm2, %xmm1"
+    "palignr $8, %xmm7, %xmm2"
+    "movdqu %xmm1, (%rdi)"
+    "movdqu %xmm2, 16(%rdi)"
+    use rdi = chain
+    use rsi = data
+    use rdx = blocks
+    use rcx = table
+    clobber memory
+    clobber xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10
+
+@target("linux-arm64", "macos-arm64")
+fn sha256Rounds(chain: Addr, data: Addr, blocks: int, table: Addr):
+  asm arm64:
+    "ld1 {v0.4s-v3.4s}, [x3], #64"
+    "ld1 {v4.4s-v7.4s}, [x3], #64"
+    "ld1 {v8.4s-v11.4s}, [x3], #64"
+    "ld1 {v12.4s-v15.4s}, [x3]"
+    "ld1 {v20.4s-v21.4s}, [x0]"
+    "1:"
+    "ld1 {v16.16b-v19.16b}, [x1], #64"
+    "sub x2, x2, #1"
+    "rev32 v16.16b, v16.16b"
+    "rev32 v17.16b, v17.16b"
+    "rev32 v18.16b, v18.16b"
+    "rev32 v19.16b, v19.16b"
+    "add v25.4s, v16.4s, v0.4s"
+    "mov v22.16b, v20.16b"
+    "mov v23.16b, v21.16b"
+    "sha256su0 v16.4s, v17.4s"
+    "mov v24.16b, v22.16b"
+    "add v26.4s, v17.4s, v1.4s"
+    "sha256h q22, q23, v25.4s"
+    "sha256h2 q23, q24, v25.4s"
+    "sha256su1 v16.4s, v18.4s, v19.4s"
+    "sha256su0 v17.4s, v18.4s"
+    "mov v24.16b, v22.16b"
+    "add v25.4s, v18.4s, v2.4s"
+    "sha256h q22, q23, v26.4s"
+    "sha256h2 q23, q24, v26.4s"
+    "sha256su1 v17.4s, v19.4s, v16.4s"
+    "sha256su0 v18.4s, v19.4s"
+    "mov v24.16b, v22.16b"
+    "add v26.4s, v19.4s, v3.4s"
+    "sha256h q22, q23, v25.4s"
+    "sha256h2 q23, q24, v25.4s"
+    "sha256su1 v18.4s, v16.4s, v17.4s"
+    "sha256su0 v19.4s, v16.4s"
+    "mov v24.16b, v22.16b"
+    "add v25.4s, v16.4s, v4.4s"
+    "sha256h q22, q23, v26.4s"
+    "sha256h2 q23, q24, v26.4s"
+    "sha256su1 v19.4s, v17.4s, v18.4s"
+    "sha256su0 v16.4s, v17.4s"
+    "mov v24.16b, v22.16b"
+    "add v26.4s, v17.4s, v5.4s"
+    "sha256h q22, q23, v25.4s"
+    "sha256h2 q23, q24, v25.4s"
+    "sha256su1 v16.4s, v18.4s, v19.4s"
+    "sha256su0 v17.4s, v18.4s"
+    "mov v24.16b, v22.16b"
+    "add v25.4s, v18.4s, v6.4s"
+    "sha256h q22, q23, v26.4s"
+    "sha256h2 q23, q24, v26.4s"
+    "sha256su1 v17.4s, v19.4s, v16.4s"
+    "sha256su0 v18.4s, v19.4s"
+    "mov v24.16b, v22.16b"
+    "add v26.4s, v19.4s, v7.4s"
+    "sha256h q22, q23, v25.4s"
+    "sha256h2 q23, q24, v25.4s"
+    "sha256su1 v18.4s, v16.4s, v17.4s"
+    "sha256su0 v19.4s, v16.4s"
+    "mov v24.16b, v22.16b"
+    "add v25.4s, v16.4s, v8.4s"
+    "sha256h q22, q23, v26.4s"
+    "sha256h2 q23, q24, v26.4s"
+    "sha256su1 v19.4s, v17.4s, v18.4s"
+    "sha256su0 v16.4s, v17.4s"
+    "mov v24.16b, v22.16b"
+    "add v26.4s, v17.4s, v9.4s"
+    "sha256h q22, q23, v25.4s"
+    "sha256h2 q23, q24, v25.4s"
+    "sha256su1 v16.4s, v18.4s, v19.4s"
+    "sha256su0 v17.4s, v18.4s"
+    "mov v24.16b, v22.16b"
+    "add v25.4s, v18.4s, v10.4s"
+    "sha256h q22, q23, v26.4s"
+    "sha256h2 q23, q24, v26.4s"
+    "sha256su1 v17.4s, v19.4s, v16.4s"
+    "sha256su0 v18.4s, v19.4s"
+    "mov v24.16b, v22.16b"
+    "add v26.4s, v19.4s, v11.4s"
+    "sha256h q22, q23, v25.4s"
+    "sha256h2 q23, q24, v25.4s"
+    "sha256su1 v18.4s, v16.4s, v17.4s"
+    "sha256su0 v19.4s, v16.4s"
+    "mov v24.16b, v22.16b"
+    "add v25.4s, v16.4s, v12.4s"
+    "sha256h q22, q23, v26.4s"
+    "sha256h2 q23, q24, v26.4s"
+    "sha256su1 v19.4s, v17.4s, v18.4s"
+    "mov v24.16b, v22.16b"
+    "add v26.4s, v17.4s, v13.4s"
+    "sha256h q22, q23, v25.4s"
+    "sha256h2 q23, q24, v25.4s"
+    "mov v24.16b, v22.16b"
+    "add v25.4s, v18.4s, v14.4s"
+    "sha256h q22, q23, v26.4s"
+    "sha256h2 q23, q24, v26.4s"
+    "mov v24.16b, v22.16b"
+    "add v26.4s, v19.4s, v15.4s"
+    "sha256h q22, q23, v25.4s"
+    "sha256h2 q23, q24, v25.4s"
+    "mov v24.16b, v22.16b"
+    "sha256h q22, q23, v26.4s"
+    "sha256h2 q23, q24, v26.4s"
+    "add v20.4s, v20.4s, v22.4s"
+    "add v21.4s, v21.4s, v23.4s"
+    "cbnz x2, 1b"
+    "st1 {v20.4s-v21.4s}, [x0]"
+    use x0 = chain
+    use x1 = data
+    use x2 = blocks
+    use x3 = table
+    clobber memory
+    clobber v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13
+    clobber v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26
+
+// Item 1: folds the `blocks` blocks at `data` into `chain` and gives 1,
+// or gives 0 and leaves `chain`.
+@export("lsc_sha256_blocks")
+@target("linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64")
+fn sha256Blocks(chain: Addr, data: Addr, blocks: int) -> int:
+  if blocks <= 0 or not sha256Hardware(): return 0
+  sha256Rounds(chain, data, blocks, sha256Table())
+  1

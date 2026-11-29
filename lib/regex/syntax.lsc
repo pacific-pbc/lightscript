@@ -1,0 +1,816 @@
+// The parser: pattern text to a flat list of syntax nodes.
+
+pub error struct RegexError:
+  at: int
+  message: str
+
+// kind: 0 empty, 1 literal (a = code point), 2 any (a = 1 when `.` also
+// matches a newline), 3 class (a = class index), 4 assertion (a = kind:
+// 0 text start, 1 line start, 2 text end, 3 line end, 4 word boundary,
+// 5 not a word boundary), 5 group (a = capture index, or -1; kids = [body]),
+// 6 concatenation (kids), 7 alternation (kids), 8 repetition (kids = [body],
+// a = minimum, b = maximum or -1, c = 1 when greedy), 9 lookaround (a = 1
+// when it looks behind, b = 1 when negated; kids = [body]), 10
+// backreference (a = group, b = 1 when case-insensitive). `at` is the byte
+// offset in the pattern, for errors.
+struct ReNode:
+  kind: int
+  at: int
+  a: int
+  b: int
+  c: int
+  kids: List<int>
+
+// Flags: 1 = i (case-insensitive), 2 = m (multi-line), 4 = s (dot matches \n).
+fn reFlagIs(flags: int, flag: int) -> bool:
+  flags.bitAnd(flag) != 0
+
+// The most code points a case-insensitive class expands at compile time.
+// Larger classes rely on the match-time variant test alone.
+fn reFoldBudget() -> int:
+  20000
+
+fn reMaxRepeat() -> int:
+  1000
+
+fn reMaxDepth() -> int:
+  1000
+
+// The widest lookaround `compile` accepts, in code points. The Pike VM
+// checks a lookaround at each text offset with a sub-run over at most this
+// many code points, so a search costs at most program size x text length x
+// (this + 1).
+fn reMaxLookWidth() -> int:
+  8
+
+fn reBackrefMessage() -> str:
+  "backreferences are not supported: compile runs in linear time; use compileBacktracking"
+
+// A backreference waiting for its group number: by name, or checked
+// against the group count once the whole pattern is parsed.
+struct ReRef:
+  node: int
+  name: str
+  at: int
+
+// The fewest and the most code points that node `index` matches; the most
+// is -1 when there is no bound. The walk keeps its nodes on `todo`, not on
+// the call stack, which on node holds about 2000 levels of this walk: a
+// tree under 1000 nested groups can be 4000 deep. `combine`
+// marks a concatenation, alternation or repetition whose kids are done;
+// their widths wait on `lows` and `highs`, in order.
+fn reWidth(nodes: List<ReNode>, index: int) -> (int, int):
+  let mut todo: List<int> = [index]
+  let mut combine: List<bool> = [false]
+  let mut lows: List<int> = []
+  let mut highs: List<int> = []
+  while todo.length() > 0:
+    at = now todo.pop() ?: break
+    done = now combine.pop() ?: false
+    node = nodes.get(at) ?: ReNode(kind: 0, at: 0, a: 0, b: 0, c: 0, kids: [])
+    kind = node.kind
+    if not done:
+      if kind == 5:
+        now todo.push(node.kids.get(0) ?: -1)
+        now combine.push(false)
+        continue
+      if kind == 6 or kind == 7 or kind == 8:
+        now todo.push(at)
+        now combine.push(true)
+        let k = node.kids.length()
+        if kind == 8: now k = 1
+        while k > 0:
+          now k = k.sub(1, saturate)
+          now todo.push(node.kids.get(k) ?: -1)
+          now combine.push(false)
+        continue
+      if kind == 1 or kind == 2 or kind == 3:
+        now lows.push(1)
+        now highs.push(1)
+        continue
+      now lows.push(0)
+      now highs.push(if kind == 10: -1 else: 0)
+      continue
+    if kind == 8:
+      body_low = now lows.pop() ?: 0
+      body_high = now highs.pop() ?: 0
+      now lows.push(node.a.mul(body_low, saturate))
+      now highs.push(
+        if:
+          | body_high == 0: 0
+          | node.b < 0 or body_high < 0: -1
+          | else: node.b.mul(body_high, saturate)
+      )
+      continue
+    base = lows.length().sub(node.kids.length(), saturate)
+    let low = -1
+    let high = 0
+    let j = base
+    while j < lows.length():
+      kid_low = lows.get(j) ?: 0
+      kid_high = highs.get(j) ?: 0
+      if kind == 6:
+        now low = low.max(0).add(kid_low, saturate)
+        now high = if high < 0 or kid_high < 0: -1 else: high.add(kid_high, saturate)
+      else:
+        now low = if low < 0: kid_low else: low.min(kid_low)
+        now high = if high < 0 or kid_high < 0: -1 else: high.max(kid_high)
+      now j = j.add(1, saturate)
+    while lows.length() > base:
+      now lows.pop()
+      now highs.pop()
+    now lows.push(low.max(0))
+    now highs.push(high)
+  return (lows.get(0) ?: 0, highs.get(0) ?: 0)
+
+fn reClassEscape(c: int) -> bool:
+  c == 100 or c == 68 or c == 119 or c == 87 or c == 115 or c == 83
+
+// `\d`, `\w`, `\s`, and their uppercase complements, as ranges.
+fn reEscapeRanges(c: int) -> List<ReRange>:
+  name = if:
+    | c == 100 or c == 68: "d"
+    | c == 119 or c == 87: "w"
+    | else: "s"
+  ranges = reNamedRanges(name)
+  if c == 68 or c == 87 or c == 83: return reComplement(ranges)
+  rePairs(ranges)
+
+fn reHexDigit(c: int) -> int in -1..15:
+  if:
+    | c >= 48 and c <= 57: c - 48
+    | c >= 65 and c <= 70: c - 55
+    | c >= 97 and c <= 102: c - 87
+    | else: -1
+
+fn reNameByte(c: int, first: bool) -> bool:
+  (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or (not first and c >= 48 and c <= 57)
+
+// A group or lookaround whose `(` and prefix the parser has read: what its
+// `)` needs.
+struct ReGroup:
+  start: int
+  // The flags to restore at the `)`.
+  outer: int
+  // The capture index, or -1.
+  index: int
+  look: bool
+  behind: int
+  negate: int
+  // The group count when the lookaround opened.
+  groups: int
+
+// An open group on the parser's stack, with the alternation and the
+// concatenation that its `(` interrupted.
+struct ReOpen:
+  group: ReGroup
+  alt_start: int
+  branches: List<int>
+  concat_start: int
+  items: List<int>
+
+// The parse methods add each node to `nodes` and each class to `classes`,
+// lists they take as `mut` parameters, and reParse keeps them in the
+// ReParser it returns. On the JS target a push onto a list held in a
+// struct field copies the whole list first, so building them in
+// ReParser's own fields made a pattern of n nodes cost O(n²) to parse
+// there; a `mut` list parameter takes its pushes in place on every target.
+
+// Adds a node to `nodes`: its index.
+fn reNode(
+  mut nodes: List<ReNode>
+  kind: int
+  at: int
+  a: int
+  b: int
+  c: int
+  kids: List<int>
+) -> int:
+  index = nodes.length()
+  now nodes.push(ReNode(kind: kind, at: at, a: a, b: b, c: c, kids: kids))
+  index
+
+fn reLeaf(mut nodes: List<ReNode>, kind: int, at: int, a: int) -> int:
+  reNode(mut nodes, kind, at, a, 0, 0, [])
+
+// The concatenation of `items`, which starts at `start`.
+fn reConcat(mut nodes: List<ReNode>, start: int, items: List<int>) -> int:
+  if items.length() == 1: return items.get(0) ?: -1
+  if items.length() == 0: return reLeaf(mut nodes, 0, start, 0)
+  reNode(mut nodes, 6, start, 0, 0, 0, items)
+
+// The alternation of `branches`, which starts at `start`.
+fn reAlternation(mut nodes: List<ReNode>, start: int, branches: List<int>) -> int:
+  if branches.length() == 1: return branches.get(0) ?: -1
+  reNode(mut nodes, 7, start, 0, 0, 0, branches)
+
+struct ReParser:
+  pattern: str
+  bytes: Bytes
+  at: int
+  flags: int
+  depth: int
+  root: int
+  // Empty while parsing (see reNode); reParse fills them.
+  nodes: List<ReNode>
+  classes: List<ReClass>
+  names: List<str>
+  // True for compileBacktracking: backreferences and any lookaround.
+  backtrack: bool
+  // The lookarounds that enclose the current offset.
+  looking: int
+  refs: List<ReRef>
+
+  fn peek(self) -> int in -1..255:
+    if self.at >= self.bytes.length(): return -1
+    reByte(self.bytes, self.at)
+
+  fn peekAt(self, offset: int) -> int in -1..255:
+    at = self.at.add(offset, saturate)
+    if at >= self.bytes.length(): return -1
+    reByte(self.bytes, at)
+
+  fn skip(mut self, count: int):
+    now self.at = self.at.add(count, saturate)
+
+  // Adds the case variants of small ranges when folding, then normalizes.
+  fn classNode(
+    self
+    mut nodes: List<ReNode>
+    mut classes: List<ReClass>
+    at: int
+    input: List<ReRange>
+    negated: bool
+  ) -> int:
+    fold = reFlagIs(self.flags, 1)
+    let ranges = input
+    if fold:
+      mut extra: List<ReRange> = []
+      let budget = reFoldBudget()
+      for range in input:
+        size = range.hi.sub(range.lo, saturate)
+        if size < budget:
+          now budget = budget.sub(size.add(1, saturate), saturate)
+          let code = range.lo
+          while code <= range.hi:
+            for variant in reVariants(code):
+              now extra.push(ReRange(lo: variant, hi: variant))
+            now code = code.add(1, saturate)
+      now ranges = input.concat(extra)
+    index = classes.length()
+    now classes.push(reClass(ranges, negated, fold))
+    reNode(mut nodes, 3, at, index, 0, 0, [])
+
+  fn literal(self, mut nodes: List<ReNode>, mut classes: List<ReClass>, at: int, code: int) -> int:
+    if reFlagIs(self.flags, 1):
+      // An ASCII letter folds to itself and its other case alone
+      // (reVariants), so its class is the two one-letter ranges, upper
+      // case first: the class classNode would make, without its copies,
+      // its merge sort and its second reVariants. A case-insensitive
+      // pattern's letters are most of what it compiles.
+      if code >= 65 and code <= 90:
+        index = classes.length()
+        now classes.push(reLetterClass(code))
+        return reNode(mut nodes, 3, at, index, 0, 0, [])
+      if code >= 97 and code <= 122:
+        index = classes.length()
+        now classes.push(reLetterClass(code - 32))
+        return reNode(mut nodes, 3, at, index, 0, 0, [])
+      variants = reVariants(code)
+      if variants.length() > 0:
+        return self.classNode(mut nodes, mut classes, at, [ReRange(lo: code, hi: code)], false)
+    reLeaf(mut nodes, 1, at, code)
+
+  // The pattern from the current offset to its end or an unmatched `)`:
+  // alternatives of concatenations of atoms, each with its repetitions,
+  // where an atom may be a group with alternatives of its own. Open groups
+  // wait on `open`, a list, not on the call stack: node's call stack holds
+  // a few hundred levels of recursive descent, and a pattern may nest 1000
+  // groups. The nodes come out in the order a recursive
+  // descent makes them, each after its kids.
+  fn parseAlt(mut self, mut nodes: List<ReNode>, mut classes: List<ReClass>) -> int | RegexError:
+    let mut open: List<ReOpen> = []
+    let alt_start = self.at
+    let mut branches: List<int> = []
+    let concat_start = self.at
+    let mut items: List<int> = []
+    while true:
+      c = self.peek()
+      if c >= 0 and c != 124 and c != 41:
+        let atom = -1
+        if c == 40:
+          opened_result = now self.openGroup(mut nodes)
+          opened = opened_result!
+          if opened is ReGroup:
+            now open.push(
+              ReOpen(
+                group: opened
+                alt_start: alt_start
+                branches: branches
+                concat_start: concat_start
+                items: items
+              )
+            )
+            now alt_start = self.at
+            now branches = []
+            now concat_start = self.at
+            now items = []
+            continue
+          now atom = opened
+        else:
+          atom_result = now self.parseAtom(mut nodes, mut classes)
+          now atom = atom_result!
+        item_result = now self.parseRepeat(mut nodes, atom)
+        item = item_result!
+        if item >= 0: now items.push(item)
+        continue
+      // The concatenation ends at `|`, `)` or the end of the pattern.
+      branch = reConcat(mut nodes, concat_start, items)
+      now branches.push(branch)
+      if c == 124:
+        now self.skip(1)
+        now concat_start = self.at
+        now items = []
+        continue
+      alt = reAlternation(mut nodes, alt_start, branches)
+      frame = now open.pop() ?: return alt
+      group_result = now self.closeGroup(mut nodes, frame.group, alt)
+      group = group_result!
+      now alt_start = frame.alt_start
+      now branches = frame.branches
+      now concat_start = frame.concat_start
+      now items = frame.items
+      repeated_result = now self.parseRepeat(mut nodes, group)
+      repeated = repeated_result!
+      if repeated >= 0: now items.push(repeated)
+    -1
+
+  // `{n}`, `{n,}` or `{n,m}` at the current offset: (min, max or -1, width),
+  // or null when the text is not a repetition and so reads as a literal `{`.
+  fn counts(self) -> (int, int, int) | null:
+    if self.peek() != 123: return null
+    let i = 1
+    let min = 0
+    let digits = 0
+    while self.peekAt(i) >= 48 and self.peekAt(i) <= 57:
+      now min = min.mul(10, saturate).add(self.peekAt(i) - 48, saturate)
+      now digits = digits.add(1, saturate)
+      now i = i.add(1, saturate)
+    if digits == 0: return null
+    if self.peekAt(i) == 125: return (min, min, i.add(1, saturate))
+    if self.peekAt(i) != 44: return null
+    now i = i.add(1, saturate)
+    if self.peekAt(i) == 125: return (min, -1, i.add(1, saturate))
+    let max = 0
+    now digits = 0
+    while self.peekAt(i) >= 48 and self.peekAt(i) <= 57:
+      now max = max.mul(10, saturate).add(self.peekAt(i) - 48, saturate)
+      now digits = digits.add(1, saturate)
+      now i = i.add(1, saturate)
+    if digits == 0 or self.peekAt(i) != 125: return null
+    return (min, max, i.add(1, saturate))
+
+  fn repeatAhead(self) -> bool:
+    c = self.peek()
+    c == 42 or c == 43 or c == 63 or self.counts() != null
+
+  // The repetition operators after `atom`, the node just parsed, or -1
+  // when the atom made no node (a flag group such as `(?i)`).
+  fn parseRepeat(mut self, mut nodes: List<ReNode>, atom: int) -> int | RegexError:
+    if atom < 0:
+      if self.repeatAhead():
+        return RegexError(at: self.at, message: "missing argument to repetition operator")
+      return -1
+    let body = atom
+    let repeated = false
+    while true:
+      op_at = self.at
+      c = self.peek()
+      let min = 0
+      let max = -1
+      if c == 42:
+        now self.skip(1)
+      else:
+        if c == 43:
+          now min = 1
+          now self.skip(1)
+        else:
+          if c == 63:
+            now max = 1
+            now self.skip(1)
+          else:
+            counted = self.counts() ?: break
+            (low, high, width) = counted
+            if low > reMaxRepeat() or high > reMaxRepeat():
+              return RegexError(at: op_at, message: "repetition count exceeds 1000")
+            if high >= 0 and high < low:
+              return RegexError(at: op_at, message: "repetition minimum exceeds its maximum")
+            now min = low
+            now max = high
+            now self.skip(width)
+      if repeated:
+        return RegexError(at: op_at, message: "repetition operator follows another repetition")
+      let greedy = 1
+      if self.peek() == 63:
+        now greedy = 0
+        now self.skip(1)
+      now body = reNode(mut nodes, 8, op_at, min, max, greedy, [body])
+      now repeated = true
+    body
+
+  // An atom other than a group, which parseAlt opens itself.
+  fn parseAtom(mut self, mut nodes: List<ReNode>, mut classes: List<ReClass>) -> int | RegexError:
+    start = self.at
+    c = self.peek()
+    if c == 91:
+      class_result = now self.parseClass(mut nodes, mut classes)
+      return class_result
+    if c == 92:
+      escaped = now self.parseEscape(mut nodes, mut classes)
+      return escaped
+    if c == 46:
+      now self.skip(1)
+      return reLeaf(mut nodes, 2, start, if reFlagIs(self.flags, 4): 1 else: 0)
+    if c == 94:
+      now self.skip(1)
+      return reLeaf(mut nodes, 4, start, if reFlagIs(self.flags, 2): 1 else: 0)
+    if c == 36:
+      now self.skip(1)
+      return reLeaf(mut nodes, 4, start, if reFlagIs(self.flags, 2): 3 else: 2)
+    if c == 42 or c == 43 or c == 63 or self.counts() != null:
+      return RegexError(at: start, message: "missing argument to repetition operator")
+    (code, width) = reDecode(self.bytes, start)
+    now self.skip(width)
+    self.literal(mut nodes, mut classes, start, code)
+
+  fn parseName(mut self) -> str | RegexError:
+    start = self.at
+    while self.peek() != 62:
+      c = self.peek()
+      if c < 0: return RegexError(at: self.at, message: "missing `>` after the group name")
+      if not reNameByte(c, self.at == start):
+        return RegexError(at: self.at, message: "invalid character in group name")
+      now self.skip(1)
+    name = self.pattern.slice(start, self.at) ?: ""
+    if name == "": return RegexError(at: start, message: "empty group name")
+    if self.names.contains(name):
+      return RegexError(at: start, message: "duplicate group name `" + name + "`")
+    now self.skip(1)
+    name
+
+  // A `(` at the current offset, through its prefix: the group or
+  // lookaround whose body comes next, or an atom without a body (-1 for a
+  // flag group such as `(?i)`, or the node of `(?P=name)`).
+  fn openGroup(mut self, mut nodes: List<ReNode>) -> ReGroup | int | RegexError:
+    start = self.at
+    if self.depth >= reMaxDepth():
+      return RegexError(at: start, message: "groups nest deeper than 1000")
+    now self.skip(1)
+    outer = self.flags
+    let capture = true
+    let name = ""
+    if self.peek() == 63:
+      now self.skip(1)
+      c = self.peek()
+      if c == 80 and self.peekAt(1) == 60:
+        now self.skip(2)
+        name_result = now self.parseName()
+        now name = name_result!
+      else:
+        if c == 60 and self.peekAt(1) != 61 and self.peekAt(1) != 33:
+          now self.skip(1)
+          name_result = now self.parseName()
+          now name = name_result!
+        else:
+          if c == 61 or c == 33 or c == 60:
+            look = now self.openLook(start)
+            return look
+          if c == 80 and self.peekAt(1) == 61:
+            if not self.backtrack: return RegexError(at: start, message: reBackrefMessage())
+            now self.skip(2)
+            name_result = now self.refName(41)
+            ref_name = name_result!
+            return now self.backref(mut nodes, start, -1, ref_name)
+          if c == 62: return RegexError(at: start, message: "atomic groups are not supported")
+          let flags = self.flags
+          let negate = false
+          let scoped = false
+          while true:
+            f = self.peek()
+            if f == 41:
+              now self.skip(1)
+              now self.flags = flags
+              return -1
+            if f == 58:
+              now self.skip(1)
+              now scoped = true
+              break
+            if f < 0: return RegexError(at: start, message: "missing `)`")
+            if f == 45 and not negate:
+              now negate = true
+              now self.skip(1)
+              continue
+            bit = if:
+              | f == 105: 1
+              | f == 109: 2
+              | f == 115: 4
+              | else: return RegexError(at: self.at, message: "unknown flag in group")
+            now flags = if negate: flags.bitAnd(bit.bitNot()) else: flags.bitOr(bit)
+            now self.skip(1)
+          now capture = false
+          now self.flags = flags
+    let index = -1
+    if capture:
+      now index = self.names.length()
+      mut names = self.names
+      now self.names = []
+      now names.push(name)
+      now self.names = names
+    now self.depth = self.depth.add(1, saturate)
+    ReGroup(start: start, outer: outer, index: index, look: false, behind: 0, negate: 0, groups: 0)
+
+  // `(?=`, `(?!`, `(?<=` or `(?<!` at `start`; the offset is past `(?`.
+  // `compile` takes a body without captures or lookaround, at most
+  // reMaxLookWidth() code points wide.
+  fn openLook(mut self, start: int) -> ReGroup | RegexError:
+    let behind = 0
+    if self.peek() == 60:
+      now behind = 1
+      now self.skip(1)
+    negate = if self.peek() == 33: 1 else: 0
+    now self.skip(1)
+    if not self.backtrack and self.looking > 0:
+      return RegexError(
+        at: start
+        message: "lookaround inside lookaround is not supported by compile; use compileBacktracking"
+      )
+    groups = self.names.length()
+    outer = self.flags
+    now self.depth = self.depth.add(1, saturate)
+    now self.looking = self.looking.add(1, saturate)
+    ReGroup(
+      start: start
+      outer: outer
+      index: -1
+      look: true
+      behind: behind
+      negate: negate
+      groups: groups
+    )
+
+  // The `)` that closes `group`, whose body is the node `body`: the group's
+  // or the lookaround's node.
+  fn closeGroup(mut self, mut nodes: List<ReNode>, group: ReGroup, body: int) -> int | RegexError:
+    start = group.start
+    now self.depth = self.depth.sub(1, saturate)
+    if group.look: now self.looking = self.looking.sub(1, saturate)
+    if self.peek() != 41: return RegexError(at: start, message: "missing `)`")
+    now self.skip(1)
+    now self.flags = group.outer
+    if not group.look: return reNode(mut nodes, 5, start, group.index, 0, 0, [body])
+    groups = group.groups
+    behind = group.behind
+    negate = group.negate
+    if not self.backtrack:
+      if self.names.length() != groups:
+        return RegexError(
+          at: start
+          message: "capturing groups inside lookaround are not supported by compile; use `(?:...)` or compileBacktracking"
+        )
+      (_, high) = reWidth(nodes, body)
+      if high < 0 or high > reMaxLookWidth():
+        return RegexError(
+          at: start
+          message: (
+            "lookaround wider than "
+            + reMaxLookWidth().text()
+            + " code points is not supported: compile runs in linear time; use compileBacktracking"
+          )
+        )
+    reNode(mut nodes, 9, start, behind, negate, 0, [body])
+
+  // A group name for a backreference, up to the byte `close`, which it
+  // consumes.
+  fn refName(mut self, close: int) -> str | RegexError:
+    start = self.at
+    while self.peek() != close:
+      c = self.peek()
+      if c < 0:
+        return RegexError(
+          at: self.at
+          message: if close == 62: "missing `>` after the group name" else: "missing `)`"
+        )
+      if not reNameByte(c, self.at == start):
+        return RegexError(at: self.at, message: "invalid character in group name")
+      now self.skip(1)
+    name = self.pattern.slice(start, self.at) ?: ""
+    if name == "": return RegexError(at: start, message: "empty group name")
+    now self.skip(1)
+    name
+
+  // A backreference to `group`, or to the group called `name`; reParse
+  // checks both once every group is known.
+  fn backref(mut self, mut nodes: List<ReNode>, at: int, group: int, name: str) -> int:
+    fold = if reFlagIs(self.flags, 1): 1 else: 0
+    index = reNode(mut nodes, 10, at, group, fold, 0, [])
+    mut refs = self.refs
+    now self.refs = []
+    now refs.push(ReRef(node: index, name: name, at: at))
+    now self.refs = refs
+    index
+
+  // One character after a backslash, at the current offset; `start` is the
+  // backslash. Used outside and inside classes.
+  fn escapeChar(mut self, start: int) -> int | RegexError:
+    c = self.peek()
+    if c < 0: return RegexError(at: start, message: "trailing backslash")
+    now self.skip(1)
+    simple = if:
+      | c == 110: 10
+      | c == 116: 9
+      | c == 114: 13
+      | c == 102: 12
+      | c == 118: 11
+      | c == 97: 7
+      | else: -1
+    if simple >= 0: return simple
+    if c == 120:
+      let value = 0
+      if self.peek() == 123:
+        now self.skip(1)
+        let digits = 0
+        while self.peek() != 125:
+          digit = reHexDigit(self.peek())
+          if digit < 0 or digits >= 6:
+            return RegexError(at: start, message: "`\\x{...}` needs one to six hex digits")
+          now value = value.mul(16, saturate).add(digit, saturate)
+          now digits = digits.add(1, saturate)
+          now self.skip(1)
+        now self.skip(1)
+        if digits == 0:
+          return RegexError(at: start, message: "`\\x{...}` needs one to six hex digits")
+      else:
+        high = reHexDigit(self.peek())
+        low = reHexDigit(self.peekAt(1))
+        if high < 0 or low < 0:
+          return RegexError(at: start, message: "`\\x` needs two hex digits or `{...}`")
+        now value = high * 16 + low
+        now self.skip(2)
+      if value > 1114111 or (value >= 55296 and value <= 57343):
+        return RegexError(at: start, message: "`\\x` escape is not a Unicode scalar value")
+      return value
+    // parseEscape takes `\1` to `\9` outside a class first.
+    if c >= 49 and c <= 57:
+      return RegexError(at: start, message: "backreferences are not supported inside a class")
+    if c == 112 or c == 80:
+      return RegexError(at: start, message: "Unicode property classes (`\\p`) are not supported")
+    alnum = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+    if c < 128 and not alnum: return c
+    letter = self.pattern.slice(start.add(1, saturate), self.at) ?: "?"
+    RegexError(at: start, message: "unknown escape `\\" + letter + "`")
+
+  fn parseEscape(mut self, mut nodes: List<ReNode>, mut classes: List<ReClass>) -> int | RegexError:
+    start = self.at
+    now self.skip(1)
+    c = self.peek()
+    if reClassEscape(c):
+      now self.skip(1)
+      return self.classNode(mut nodes, mut classes, start, reEscapeRanges(c), false)
+    kind = if:
+      | c == 98: 4
+      | c == 66: 5
+      | c == 65: 0
+      | c == 122: 2
+      | else: -1
+    if kind >= 0:
+      now self.skip(1)
+      return reLeaf(mut nodes, 4, start, kind)
+    // `\1` to `\9`, and `\k<name>`.
+    if (c >= 49 and c <= 57) or (c == 107 and self.peekAt(1) == 60):
+      if not self.backtrack: return RegexError(at: start, message: reBackrefMessage())
+      if c == 107:
+        now self.skip(2)
+        name_result = now self.refName(62)
+        ref_name = name_result!
+        return now self.backref(mut nodes, start, -1, ref_name)
+      now self.skip(1)
+      return now self.backref(mut nodes, start, c - 48, "")
+    code_result = now self.escapeChar(start)
+    code = code_result!
+    self.literal(mut nodes, mut classes, start, code)
+
+  fn classChar(mut self) -> int | RegexError:
+    start = self.at
+    if self.peek() == 92:
+      now self.skip(1)
+      code = now self.escapeChar(start)
+      return code
+    (code, width) = reDecode(self.bytes, start)
+    now self.skip(width)
+    code
+
+  fn parseClass(mut self, mut nodes: List<ReNode>, mut classes: List<ReClass>) -> int | RegexError:
+    start = self.at
+    now self.skip(1)
+    let negated = false
+    if self.peek() == 94:
+      now negated = true
+      now self.skip(1)
+    mut ranges: List<ReRange> = []
+    let first = true
+    while true:
+      c = self.peek()
+      if c < 0: return RegexError(at: start, message: "missing `]`")
+      if c == 93 and not first:
+        now self.skip(1)
+        break
+      now first = false
+      if c == 91 and self.peekAt(1) == 58:
+        name_start = self.at
+        rest = self.pattern.slice(self.at.add(2, saturate), self.bytes.length()) ?: ""
+        close = rest.indexOf(":]") ?: return RegexError(at: name_start, message: "missing `:]`")
+        let name = rest.slice(0, close) ?: ""
+        let invert = false
+        if name.startsWith("^"):
+          now invert = true
+          now name = name.slice(1, name.length()) ?: ""
+        named = reNamedRanges(name)
+        if named.length() == 0 or name == "d" or name == "w" or name == "s":
+          return RegexError(at: name_start, message: "unknown POSIX class `[:" + name + ":]`")
+        for range in (if invert: reComplement(named) else: rePairs(named)):
+          now ranges.push(range)
+        now self.skip(close.add(4, saturate))
+        continue
+      if c == 92 and reClassEscape(self.peekAt(1)):
+        for range in reEscapeRanges(self.peekAt(1)):
+          now ranges.push(range)
+        now self.skip(2)
+        continue
+      range_start = self.at
+      low_result = now self.classChar()
+      low = low_result!
+      if self.peek() == 45 and self.peekAt(1) != 93 and self.peekAt(1) >= 0:
+        now self.skip(1)
+        if self.peek() == 92 and reClassEscape(self.peekAt(1)):
+          return RegexError(at: range_start, message: "invalid character class range")
+        high_result = now self.classChar()
+        high = high_result!
+        if high < low: return RegexError(at: range_start, message: "invalid character class range")
+        now ranges.push(ReRange(lo: low, hi: high))
+      else:
+        now ranges.push(ReRange(lo: low, hi: low))
+    self.classNode(mut nodes, mut classes, start, ranges, negated)
+
+fn reParse(pattern: str, backtrack: bool) -> ReParser | RegexError:
+  mut parser = ReParser(
+    pattern: pattern
+    bytes: pattern.bytes()
+    at: 0
+    flags: 0
+    depth: 0
+    root: 0
+    nodes: []
+    classes: []
+    names: [""]
+    backtrack: backtrack
+    looking: 0
+    refs: []
+  )
+  mut nodes: List<ReNode> = []
+  mut classes: List<ReClass> = []
+  root_result = now parser.parseAlt(mut nodes, mut classes)
+  now parser.root = root_result!
+  if parser.at < parser.bytes.length(): return RegexError(at: parser.at, message: "unmatched `)`")
+  // Resolve each backreference now that every group is known; a reference
+  // may come before its group, as in Perl.
+  groups = parser.names.length()
+  for ref in parser.refs:
+    node = nodes.get(ref.node) ?: continue
+    let group = node.a
+    if ref.name != "":
+      let index = 0
+      now group = -1
+      for candidate in parser.names:
+        if candidate == ref.name: now group = index
+        now index = index.add(1, saturate)
+      if group < 0:
+        return RegexError(
+          at: ref.at
+          message: "backreference names unknown group `" + ref.name + "`"
+        )
+    if group >= groups:
+      return RegexError(
+        at: ref.at
+        message: (
+          "backreference to group "
+          + group.text()
+          + ", but the pattern has "
+          + groups.sub(1, saturate).text()
+        )
+      )
+    slot = ref.node
+    if slot >= 0 and slot < nodes.length():
+      now nodes[slot] = ReNode(kind: 10, at: node.at, a: group, b: node.b, c: 0, kids: [])
+  now parser.nodes = nodes
+  now parser.classes = classes
+  parser

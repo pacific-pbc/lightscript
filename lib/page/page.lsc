@@ -1,0 +1,729 @@
+// lsc/page: a view's loop on a page, with lsc/ui's components in it.
+// `lsc/ui` makes the tree and its diff, and stays pure; this package is the
+// part that holds `dom`, and builds for `--target dom` only.
+//
+//   struct Running:                    // a timer or subscription the loop runs
+//     stop: Channel<bool>
+//
+//   s: page.Screen<Msg> = page.screen(64)
+//   let mut shown: page.Shown<Msg> = page.render(s, page.empty(), view(m))
+//   mut running = Map<(int, int), Running>()
+//   tasks.all:
+//     task page.listen(s)
+//     while true:
+//       e <= page.next(s, mut shown)
+//       if (refused := shown.error): _ <= log.err(refused.message)
+//       if e is null: break
+//       if e is ui.Request:            // a component's effect: the app runs it
+//         stop = Channel<bool>(capacity: 1)
+//         if e.lasts: now running[(e.instance, e.id)] = Running(stop: stop)
+//         task page.run[net.page(), clock](s, e, stop)
+//         continue
+//       if e is ui.Stop:               // its instance unmounted, or it ended
+//         if (r := running.get((e.instance, e.id))): _ <= r.stop.send(true)
+//         now running.remove((e.instance, e.id))
+//         continue
+//       ...                            // the app's own message, or ui.Broken
+//       now shown = page.render(s, shown, view(m))
+//       if (refused := shown.error): _ <= log.err(refused.message)
+//     for r in running.values():       // the timers and subscriptions left end
+//       _ <= r.stop.send(true)
+//
+// The stop channel sits in a struct because the node target cannot yet
+// test a `Channel<bool> | null` with `:=` or `is`.
+//
+// 1. The membrane queues what the user did as records, in order. The
+//    listener sends one token per record into the inbox, where effects
+//    send their outcomes (`ui.got`) and `page.run` its replies
+//    (`ui.replied`), so the loop sees them in the order they came, and
+//    `next` takes a token's record only when the loop has it: a record
+//    still waiting is one U2's replay can rebase.
+// 2. A text field's record takes its message from the tree shown when it
+//    is taken, since its text is the field's as the page shows it now;
+//    any other record from the tree shown when the user acted, which
+//    `Shown` keeps while a waiting record names it.
+// 3. `render` applies one patch list. One the membrane refuses changes
+//    nothing; one it stops in the middle is drawn again from nothing, in
+//    the same call, keeping what was typed and every component
+//    instance's state (`ui.remount`).
+// 4. `next` gives a record whose handler is in the app's own view to the
+//    app, as an event. One whose handler is in a component's view runs
+//    that instance's `update` (`ui.route`), and a reply to a component's
+//    request runs its asker's (`ui.answer`): `next` applies the list that
+//    draws what they changed, with no view of the app's, and gives the
+//    loop what their steps asked for, one item per call, in order (the
+//    queue in `Shown`): an out under the root, as the app's event, a
+//    `ui.Request` to run and a `ui.Stop` to end one. Each item an input
+//    queued comes out before `next` takes the next record or reply, and
+//    a render's come after the ones queued before it.
+// 5. `next` runs to its end in a task asked to stop: an item it was
+//    handed as the stop came goes back into `back`, and comes first.
+// 6. A failed root ends the loop: whoever finds it closes the inbox.
+// 7. `r <= page.send(page.Request(...))`: a request whose status, form
+//    body or headers matter. Every HTTP answer is a `Reply`, whatever its
+//    status.
+// 8. `s <= page.stream(page.Request(...))` gives a reply's
+//    status and headers first, then `page.events(s)` its body as
+//    server-sent events, read as `next` asks; it ends with its task.
+import sse
+import ui
+import utf8
+
+// The loop's inbox and the page's grants.
+pub struct Screen<M>:
+  inbox: Channel<ui.Item<M>>
+  // Capacity 1: an item a stop handed back to `next`, which it takes first.
+  back: Channel<ui.Item<M>>
+  grants: ui.Grants
+
+// A tree an earlier render left, while a waiting record names it.
+pub struct Earlier<M>:
+  lists: int
+  mounted: ui.Mounted<M>
+
+// What the page shows: the tree, the patch lists the membrane had applied
+// when it was mounted, the earlier trees a waiting record still names,
+// what the last render refused, or why it mounted again, and what the
+// page's component instances asked of the app's loop that `next` has not
+// given it yet, in order. `error` also names each component instance
+// whose steps asked for effects that the page refused, since its request
+// ids ran out, and how many: the list applied whole, and those effects
+// asked for nothing.
+pub struct Shown<M>:
+  mounted: ui.Mounted<M>
+  lists: int
+  earlier: List<Earlier<M>>
+  error: ui.RenderError | null
+  queue: List<ui.Event<M> | ui.Request | ui.Stop> = []
+
+// The screen of the page's root, with an inbox of `capacity` items.
+pub fn screen<M>[dom](capacity: int in 1..65536) -> Screen<M>:
+  Screen(
+    inbox: Channel<ui.Item<M>>(capacity: capacity)
+    back: Channel<ui.Item<M>>(capacity: 1)
+    grants: ui.Grants(
+      root: dom.grants("root").get(0) ?: ""
+      reads: dom.grants("reads")
+      images: dom.grants("images")
+      links: dom.grants("links")
+      outbound: dom.grants("outbound")
+      saves: dom.grants("saves")
+      form_posts: dom.grants("form-posts")
+    )
+  )
+
+// What the page shows before the first render: nothing.
+pub fn empty<M>() -> Shown<M>:
+  Shown(mounted: ui.emptyRoot(), lists: 0, earlier: [], error: null)
+
+// The listener, a task of the loop's: `task page.listen(s)`. One token
+// per record, in the order the membrane queued them; it ends when the
+// root fails or the inbox closes.
+pub fn listen<M>[dom](s: Screen<M>):
+  inbox = s.inbox
+  let sent = 0
+  while true:
+    queued <= dom.wait(sent)
+    if queued < 0:
+      now inbox.close()
+      return
+    while sent < queued:
+      r <= inbox.send(ui.token(sent))
+      if r is ChannelClosed: return
+      now sent = sent + 1
+
+// Focus the element whose id is `id` after the next render's list, so
+// that the node an update names is in the page by then. A list the
+// membrane refuses, or that stops twice, focuses nothing, and no later
+// list takes the focus up.
+pub fn focus<M>[dom](s: Screen<M>, id: str):
+  _ = s
+  dom.focus(id)
+
+// One render: `view` diffed from what the page shows, applied as one patch
+// list, and what the page shows after it. The first list starts with the
+// print of the instances it mounts (`ui.printPatches`). What the render's
+// component instances asked for, from `init` as they mount, `changed` as
+// their props change, and the outs those sent, joins the end of the queue
+// `next` gives the loop, and each id their `ui.focus` effects named is
+// focused after the list.
+pub fn render<M>[dom](s: Screen<M>, shown: Shown<M>, view: ui.Node<M>) -> Shown<M>:
+  if dom.failed(): return Shown(...shown, error: refusal("the page's root failed"))
+  if shown.lists != dom.lists():
+    end(
+      s
+      "page.render was given a Shown from before the last render: pass the one the last page.render gave back"
+    )
+    return Shown(
+      ...shown
+      error: refusal("page.render was given a Shown from before the last render")
+    )
+  d = ui.diff(shown.mounted, view, s.grants)
+  if shown.lists > 0: return applied(s, shown, d)
+  // The first list gives the membrane the print of the instances it
+  // mounts, which it holds against the server's first paint before it
+  // moves text typed there (`ui.printPatches`).
+  applied(s, shown, ui.Diffed(...d, patches: ui.printPatches(d.mounted).concat(d.patches)))
+
+// `d`, a list that takes what `shown` shows to what `d.mounted` holds,
+// applied, and what the page shows after it, with `d`'s queue after
+// `shown`'s. One the membrane applies whole keeps `d.error`, which can name
+// instances whose steps asked for effects the page refused, since its
+// request ids ran out; those effects asked for nothing. One the membrane
+// refuses changes nothing: not the page, and not what it holds, so an
+// instance that `d` mounted, changed or unmounted stays as it was, and what
+// its steps asked for is dropped with them, with the focus that `ui.focus`
+// or `page.focus` asked for after it. One it stops in the middle leaves the
+// page unknown: the root is reset and `d.mounted` drawn again from nothing,
+// now, as a first mount keeps typed text, with every instance's state,
+// mount number and pending effects kept and nothing asked for again
+// (`ui.remount`); `error` says why, then what `d`'s own checks refused
+// (lists that keep their last good children), then the parts of the page
+// that drawing's own check refused, whose instances leave with their stops,
+// and the focus asked for is taken after it. If that stops too, the root is
+// left empty, and every instance leaves the page: the queue gets the stops
+// for its timers and subscriptions, the focus goes, and `error` ends with
+// why.
+fn applied<M>[dom](s: Screen<M>, shown: Shown<M>, d: ui.Diffed<M>) -> Shown<M>:
+  for f in d.focus:
+    dom.focus(f)
+  out = dom.patch(d.patches)
+  queue = shown.queue.concat(d.queue)
+  if out == "": return Shown(...kept(shown, d.mounted, d.error), queue: queue)
+  if dom.lists() == shown.lists:
+    dropFocus()
+    return Shown(...shown, error: refusal(out))
+  dom.reset()
+  again = ui.remount(d.mounted, s.grants)
+  out_again = dom.patch(again.patches)
+  if out_again == "":
+    return Shown(
+      mounted: again.mounted
+      lists: dom.lists()
+      earlier: []
+      error: joined(refusal(out), [d.error, again.error])
+      queue: queue.concat(again.queue)
+    )
+  dom.reset()
+  dropFocus()
+  none: ui.Mounted<M> = ui.emptyRoot()
+  mut stops: List<ui.Event<M> | ui.Request | ui.Stop> = []
+  for x in ui.allStops(d.mounted):
+    now stops.push(x)
+  Shown(
+    // Mount numbers and request ids are never reused while the page lives.
+    mounted: ui.Mounted(...none, mounts: d.mounted.mounts, ids: d.mounted.ids)
+    lists: dom.lists()
+    earlier: []
+    error: joined(refusal(out), [d.error, again.error, refusal(out_again)])
+    queue: queue.concat(stops)
+  )
+
+// The focus a failed list's render asked for goes with it, rather than
+// wait for a later list, which may draw what the render did not. The
+// membrane focuses no element for "", which no view's id can be.
+fn dropFocus[dom]():
+  dom.focus("")
+
+fn refusal(message: str) -> ui.RenderError:
+  ui.RenderError(message: message, problems: [message])
+
+// `first`, then each of `more` that is set, as one error: the message
+// names each in order, joined by "; then ", so a loop that logs only the
+// message misses none, and the problems are all of theirs.
+fn joined(first: ui.RenderError, more: List<ui.RenderError | null>) -> ui.RenderError:
+  let message = first.message
+  let problems = first.problems
+  for m in more:
+    if (e := m):
+      now message = f'${message}; then ${e.message}'
+      now problems = problems.concat(e.problems)
+  ui.RenderError(message: message, problems: problems)
+
+// The root fails, and the loop ends: `next` gives null, the listener
+// returns, and a send into the inbox gives `ChannelClosed`.
+fn end<M>[dom](s: Screen<M>, why: str):
+  dom.fail(why)
+  inbox = s.inbox
+  now inbox.close()
+
+// What the page shows after a list applied whole: `mounted`, and the
+// trees a waiting record still names.
+fn kept<M>[dom](
+  shown: Shown<M>
+  mounted: ui.Mounted<M>
+  refused: ui.RenderError | null
+) -> Shown<M>:
+  oldest = dom.oldest()
+  mut earlier: List<Earlier<M>> = []
+  for e in shown.earlier:
+    if e.lists >= oldest: now earlier.push(e)
+  if shown.lists >= oldest: now earlier.push(Earlier(lists: shown.lists, mounted: shown.mounted))
+  Shown(mounted: mounted, lists: dom.lists(), earlier: earlier, error: refused, queue: shown.queue)
+
+// The tree shown after `lists` lists, if `shown` still has it.
+fn treeAt<M>(shown: Shown<M>, lists: int) -> ui.Mounted<M> | null:
+  if lists == shown.lists: return shown.mounted
+  for e in shown.earlier:
+    if e.lists == lists: return e.mounted
+  null
+
+// `shown` becomes `after`, a list `next` drew: `next` changes the loop's
+// `Shown` in place. An error from an earlier list of the same call stays:
+// one input's list can fail and queue nothing, so `next` receives again
+// before the loop sees `shown.error`, and the next list must not clear
+// it. The message names each failure in order, the first first, so a loop
+// that logs only the message misses none, and the problems follow.
+// LightScript assigns a `mut` parameter one field at a time, never whole,
+// so `put` copies every field of `Shown`, each from `after` but `error`;
+// tests/dom_app.rs fails if a field of `Shown` is missing here.
+fn put<M>(mut shown: Shown<M>, after: Shown<M>):
+  let why = after.error
+  if (first := shown.error): now why = joined(first, [after.error])
+  now shown.mounted = after.mounted
+  now shown.lists = after.lists
+  now shown.earlier = after.earlier
+  now shown.error = why
+  now shown.queue = after.queue
+
+// The next item for the loop, and `shown` as the page shows it after
+// what `next` drew: the next item a component instance's step queued
+// (an out under the root, as the app's event, a `ui.Request` to run, or
+// a `ui.Stop` to end one); else what the user did, or an effect's
+// outcome, as the app's event; or null once the inbox is closed or the
+// task is asked to stop. A record whose handler is in a component's view,
+// and a reply to a component's request, run that instance's `update`
+// (`ui.route`, `ui.answer`), and `next` applies the list that draws what
+// it changed, with no view of the app's, then gives what its step
+// queued; one it drops (an element with no handler, an instance that
+// has unmounted, a request no longer pending) gives nothing, and `next`
+// receives again. `shown.error` says what each list it drew that failed
+// refused, or why the page was drawn again, and names each instance whose
+// steps asked for effects that the page refused, since its request ids
+// ran out, with how many, in order; it is null when each list it drew
+// applied whole and no step's effect was refused.
+pub fn next<M>[dom](
+  s: Screen<M>
+  mut shown: Shown<M>
+) -> ui.Event<M> | ui.Request | ui.Stop | ui.Broken | null:
+  inbox = s.inbox
+  back = s.back
+  now shown.error = null
+  while true:
+    if dom.failed():
+      now inbox.close()
+      return null
+    if shown.lists != dom.lists():
+      end(
+        s
+        "page.next was given a Shown from before the last render: pass the one the last page.render gave back"
+      )
+      return ui.Broken(why: "page.next was given a Shown from before the last render")
+    queue = shown.queue
+    if (first := queue.first()):
+      now shown.queue = queue.drop(1)
+      return first
+    held <= back.tryReceive()
+    let item = held catch null
+    if item is null:
+      got <= inbox.receive()
+      now item = got
+    if dom.stopping():
+      if (handed := item):
+        ok <= back.trySend(handed)
+        if (ok catch false) == false:
+          end(s, "page.next was called by two tasks at once: only the loop calls it")
+      return null
+    it = item
+    if it is null: return null
+    if (outcome := it.event): return outcome
+    if (r := it.reply):
+      d = ui.answer(shown.mounted, r, s.grants)
+      if d.taken:
+        put(mut shown, applied(s, shown, d))
+      else:
+        // A dropped reply, which its instance may have counted.
+        now shown.mounted = d.mounted
+      continue
+    // A token whose record went, or a record with no handler, is
+    // skipped: the loop receives again.
+    rec = dom.take(it.place)
+    kind = rec.get(0) ?: ""
+    if kind == "": continue
+    if kind == "broken": return ui.Broken(why: rec.get(2) ?: "")
+    let tree = treeAt(shown, int.parse(rec.get(9) ?: "") catch -1)
+    if (rec.get(10) ?: "") == "true": now tree = shown.mounted
+    t = tree
+    if t is null: continue
+    d = ui.route(shown.mounted, t, recordOf(kind, rec), s.grants)
+    if d.taken:
+      dom.known()
+      put(mut shown, applied(s, shown, d))
+      continue
+    // The app's own view holds the handler: its event, and nothing drawn.
+    if (e := d.queue.first()):
+      if e is ui.Request: continue
+      if e is ui.Stop: continue
+      dom.known()
+      return e
+  null
+
+// The record `dom.take` gave, whose type is `kind`, as lsc/ui takes it.
+fn recordOf(kind: str, r: List<str>) -> ui.Record:
+  ui.Record(
+    id: int.parse(r.get(1) ?: "") catch -1
+    event: kind
+    value: r.get(2) ?: ""
+    checked: (r.get(3) ?: "") == "true"
+    key: r.get(4) ?: ""
+    shift: (r.get(5) ?: "") == "true"
+    alt: (r.get(6) ?: "") == "true"
+    ctrl: (r.get(7) ?: "") == "true"
+    meta: (r.get(8) ?: "") == "true"
+  )
+
+// `task page.run[net.page(), clock](s, r, stop)`: runs `r`, a component's
+// request from `next`, with the grants the loop passes, and sends its
+// outcome into `s.inbox` as `ui.replied(ui.reply(r, ok, value))`, which
+// `next` gives the instance that asked:
+//
+// 1. "read" and "post": `net.get(r.path)` or `net.post(r.path, r.body)`,
+//    once; the reply's body, or why it failed. Never stopped: a reply
+//    for an instance that has gone is dropped.
+// 2. "after": after `r.ms` milliseconds, an empty value, unless `stop`
+//    gets a value first.
+// 3. "every" and "poll": each `r.ms` milliseconds, an empty value or the
+//    read of `r.path`, until `stop` gets a value.
+//
+// The stop is cooperative: a task cannot be kept in a map, so the loop
+// keeps `stop` by the pair (instance, id) and sends to it at the `ui.Stop`
+// `next` gives, and this task ends at its next wait. An app may run a
+// request with its own function instead, refuse a kind, or pass narrower
+// grants for a kind or a path: a request is data. A kind it does not know
+// fails, with no request made.
+pub fn run<M>[net, clock](s: Screen<M>, r: ui.Request, stop: Channel<bool>):
+  inbox = s.inbox
+  kind = r.kind
+  if kind == "read" or kind == "post":
+    once <= fetched(r)
+    _ <= inbox.send(ui.replied(once))
+    return
+  if kind == "after":
+    waited <= stop.receive(timeout_ms: r.ms)
+    if waited is TimedOutError: _ <= inbox.send(ui.replied(ui.reply(r, true, "")))
+    return
+  if kind == "every" or kind == "poll":
+    while true:
+      waited <= stop.receive(timeout_ms: r.ms)
+      if waited is TimedOutError:
+        let outcome = ui.reply(r, true, "")
+        if kind == "poll":
+          polled <= fetched(r)
+          now outcome = polled
+        sent <= inbox.send(ui.replied(outcome))
+        if sent is ChannelClosed: return
+      else:
+        return
+  _ <= inbox.send(ui.replied(ui.reply(r, false, f'page.run runs no "${kind}" request')))
+
+// The reply to a read or a post: its body, or why it failed.
+fn fetched[net](r: ui.Request) -> ui.Reply:
+  let got: str | IoError = ""
+  if r.kind == "post":
+    posted <= net.post(r.path, r.body)
+    now got = posted
+  else:
+    read <= net.get(r.path)
+    now got = read
+  if got is IoError: return ui.reply(r, false, got.message)
+  ui.reply(r, true, got)
+
+// A request header, a reply header or a form field: a name and its value.
+pub struct Field:
+  name: str
+  value: str
+
+// A body sent as `application/json`.
+pub struct Json:
+  text: str
+
+// A body sent as `application/x-www-form-urlencoded`: its fields, in
+// order, encoded as a browser encodes a form.
+pub struct Form:
+  fields: List<Field>
+
+// A request to the page's own origin: a `GET` of a path its script's
+// `data-lsc-reads` declares, a `POST` to one `data-lsc-posts` declares, a
+// `PATCH` to one in `data-lsc-patches` or a `DELETE` of one in
+// `data-lsc-deletes`. `method` is one of those four names, exactly.
+// Each header is one its `data-lsc-headers` names; a `GET` or a `DELETE`
+// has no body. The attributes bound what a page may send, not why: send
+// a `PATCH` or `DELETE` on the user's own action, or with a token the
+// server checks, never on a path built from URL input alone
+// (`dom.links.path()`, `dom.links.query(...)`), since another site that
+// links the user there would pick which declared item changes, in a
+// same-origin request the server's checks pass; and declare the
+// narrowest `data-lsc-patches` and `data-lsc-deletes` patterns.
+pub struct Request:
+  method: str = "GET"
+  path: str
+  body: Json | Form | null = null
+  headers: List<Field> = []
+
+// An HTTP answer, whatever its status: its body, and each reply header
+// that the page's `data-lsc-reply-headers` names and the answer carries,
+// in the order that attribute names them.
+pub struct Reply:
+  status: int
+  body: str
+  headers: List<Field>
+
+  // Whether the status is a 2xx. Every status is a `Reply`, so an app
+  // that checks only for `IoError` would take a 500's body as success.
+  fn ok(self) -> bool:
+    self.status >= 200 and self.status <= 299
+
+  // The value of reply header `name`, compared without case, or null.
+  fn header(self, name: str) -> str | null:
+    want = name.lower()
+    for h in self.headers:
+      if h.name.lower() == want: return h.value
+    null
+
+// `r <= page.send(page.Request(...))`: the request, sent as `net.get` and
+// `net.post` send theirs (same origin and credentials, no redirect
+// followed, no cache), and its answer. An `IoError` is what is not an
+// answer: no answer (`unreachable`); a redirect (`sandbox`); a method,
+// path or header the page does not declare, or a form field named
+// `_method` (`sandbox`, and no request is made); a header fetch would
+// refuse or change (not a token, named twice, a value over 4096
+// characters, padded with a space or tab, or beyond printable ASCII) or a
+// body on a `GET` or `DELETE` (`invalid`, and no request is made); a body
+// over 16 MiB (`tooLarge`); or a body or a declared reply header's value
+// that is not UTF-8 or not ASCII (`invalidData`).
+//
+// This function holds no security check, and must never hold one: every
+// check is the membrane's (compiler/lsc2/carried/jsgen-runtime-dom.js), so a raw
+// `net.request` reaches no more than `send` does.
+pub fn send[net](request: Request) -> Reply | IoError:
+  w = wire(request)
+  got <= net.request(request.method, request.path, w.kind, w.text, w.form, w.headers)
+  if got is IoError: return got
+  Reply(
+    status: int.parse(got.get(0) ?: "") catch 0
+    body: got.get(1) ?: ""
+    headers: fieldsFrom(got, 2)
+  )
+
+// A request's body and headers as the membrane's operations take them:
+// `kind` is "none", "json" or "form"; `form` and `headers` hold names and
+// values in turn.
+struct Wire:
+  kind: str
+  text: str
+  form: List<str>
+  headers: List<str>
+
+fn wire(request: Request) -> Wire:
+  let kind = "none"
+  let text = ""
+  mut form: List<str> = []
+  body = request.body
+  if body is Json:
+    now kind = "json"
+    now text = body.text
+  elif body is Form:
+    now kind = "form"
+    for field in body.fields:
+      now form.push(field.name)
+      now form.push(field.value)
+  mut headers: List<str> = []
+  for h in request.headers:
+    now headers.push(h.name)
+    now headers.push(h.value)
+  Wire(kind: kind, text: text, form: form, headers: headers)
+
+// The names and values in turn from `got[from]` on, as Fields.
+fn fieldsFrom(got: List<str>, from: int) -> List<Field>:
+  mut out: List<Field> = []
+  let i = from
+  while i.add(1, saturate) < got.length():
+    now out.push(Field(name: got.get(i) ?: "", value: got.get(i.add(1, saturate)) ?: ""))
+    now i = i.add(2, saturate)
+  out
+
+// The head of a reply whose body is still to come, from `page.stream`: its
+// status and the declared reply headers it carries, whatever the status.
+// Its body is read by `page.events` or `page.text`, once, or dropped by
+// `page.close`, and it ends when the task that opened it ends.
+pub struct OpenReply:
+  status: int
+  headers: List<Field>
+  // The membrane's name for the body, and the reply's `Content-Type`,
+  // which `page.events` checks.
+  body: str
+  content_type: str
+
+  // Whether the status is a 2xx.
+  fn ok(self) -> bool:
+    self.status >= 200 and self.status <= 299
+
+  // The value of reply header `name`, compared without case, or null.
+  fn header(self, name: str) -> str | null:
+    want = name.lower()
+    for h in self.headers:
+      if h.name.lower() == want: return h.value
+    null
+
+// `s <= page.stream(page.Request(...))`: the request, sent under every
+// rule of `page.send`, and its reply's head once it comes. An `IoError`
+// is what is not an answer, as for `page.send`, or a 17th open body on
+// the page (`sandbox`, and no request is made): close one first.
+pub fn stream[net](request: Request) -> OpenReply | IoError:
+  w = wire(request)
+  got <= net.open(request.method, request.path, w.kind, w.text, w.form, w.headers)
+  if got is IoError: return got
+  OpenReply(
+    status: int.parse(got.get(1) ?: "") catch 0
+    headers: fieldsFrom(got, 3)
+    body: got.get(0) ?: ""
+    content_type: got.get(2) ?: ""
+  )
+
+// `page.events(s)`: the body of a 2xx reply whose `Content-Type` is
+// `text/event-stream`, as server-sent events (lsc/sse), read as `next`
+// asks. Any other reply is an `IoError` (`invalidData`), so an app never
+// reads an error's body as events; so is a body that `page.events` or
+// `page.text` has taken already, or that `page.close` dropped
+// (`invalid`).
+pub fn events[net](s: OpenReply) -> Events | IoError:
+  if not s.ok():
+    return InvalidDataError(
+      message: f'page.events: the reply is a ${s.status}, not a 2xx event stream'
+    )
+  kind = (s.content_type.split(";").get(0) ?: "").trim().lower()
+  if kind != "text/event-stream":
+    return InvalidDataError(
+      message: f'page.events: the reply is "${s.content_type}", not text/event-stream'
+    )
+  if not net.take(s.body):
+    return InvalidError(message: "page.events: this reply's body is taken already, or closed")
+  Events(
+    body: s.body
+    decoder: utf8.decoder()
+    parser: sse.parser()
+    queue: []
+    index: 0
+    ended: false
+    failed: null
+  )
+
+// A body read as server-sent events, from `page.events`.
+pub struct Events:
+  body: str
+  decoder: utf8.Utf8Decoder
+  parser: sse.Parser
+  queue: List<sse.Event>
+  index: int
+  ended: bool
+  // The error that ended the stream, which every later `next` gives again.
+  failed: IoError | null
+
+  // `e <= now events.next()`: the next event, `End` once the stream ends,
+  // or an `IoError` that ends it: no answer, bad UTF-8 or a bound of
+  // lsc/sse passed (`invalidData`, `tooLarge`), or a stream that its task's
+  // end, a stop or `page.close` cut, which is never `End`. After an
+  // `IoError`, every call gives that error again.
+  fn next[net](mut self) -> sse.Event | End | IoError:
+    while true:
+      queue = self.queue
+      k = self.index
+      if k >= 0 and k < queue.length():
+        now self.index = k.add(1, saturate)
+        return queue[k]
+      failed = self.failed
+      if failed is IoError: return failed
+      if self.ended: return End
+      piece <= net.chunk(self.body)
+      if piece is IoError:
+        now self.failed = piece
+        return piece
+      if piece.length() == 0:
+        now self.ended = true
+        last = now self.decoder.finish()
+        if last is Utf8Error:
+          cut = InvalidDataError(message: "page.events: the stream ends inside a character")
+          now self.failed = cut
+          return cut
+        // A block that no blank line ended is dropped, as the standard says.
+        return End
+      text = now self.decoder.push(piece)
+      if text is Utf8Error:
+        bad = InvalidDataError(message: "page.events: the stream is not UTF-8: " + text.message)
+        now self.failed = bad
+        _ = net.close(self.body)
+        return bad
+      mut parser = self.parser
+      // A stand-in until the write below: the field lets go of the
+      // parser's partial line, so its appends grow it in place.
+      now self.parser = sse.parser()
+      got = now parser.feed(text)
+      now self.parser = parser
+      if got is TooLargeError:
+        now self.failed = got
+        _ = net.close(self.body)
+        return got
+      now self.queue = got
+      now self.index = 0
+    End
+
+  // The last event ID, which a block with only `id:` changes too.
+  fn lastId(self) -> str:
+    self.parser.lastId()
+
+  // The latest `retry:` value in milliseconds, or null.
+  fn retry(self) -> int | null:
+    self.parser.retry()
+
+  // The `Last-Event-ID` header to open the stream again with, or null when
+  // there is no id or it is one a header cannot carry (more than
+  // printable ASCII, space and tab, a space or tab at an end, or over
+  // 4,096 bytes): then the app opens again without it. The page's
+  // `data-lsc-headers` must name `Last-Event-ID`.
+  fn resume(self) -> Field | null:
+    id = self.parser.lastId()
+    if id == "" or id.length() > 4096 or id.trim() != id: return null
+    for b in id.bytes():
+      if b != uint8(9) and (b < uint8(32) or b > uint8(126)): return null
+    Field(name: "Last-Event-ID", value: id)
+
+// `text <= page.text(s)`: the rest of a reply's body as strict UTF-8, at
+// most 16 MiB, as `page.send` reads one: a 409's body, say. An `IoError`
+// as for `page.events`'s `next`, or a body over 16 MiB (`tooLarge`).
+pub fn text[net](s: OpenReply) -> str | IoError:
+  if not net.take(s.body):
+    return InvalidError(message: "page.text: this reply's body is taken already, or closed")
+  mut decoder = utf8.decoder()
+  let out = ""
+  let total = 0
+  while true:
+    piece <= net.chunk(s.body)
+    if piece is IoError: return piece
+    if piece.length() == 0: break
+    now total = total.add(piece.length(), saturate)
+    if total > 16777216:
+      _ = net.close(s.body)
+      return TooLargeError(message: "page.text: the reply is over 16 MiB")
+    got = now decoder.push(piece)
+    if got is Utf8Error:
+      _ = net.close(s.body)
+      return InvalidDataError(message: "page.text: the reply is not UTF-8")
+    now out = out + got
+  last = now decoder.finish()
+  if last is Utf8Error: return InvalidDataError(message: "page.text: the reply is not UTF-8")
+  out + last
+
+// `page.close(s)`: drops a reply's body, read or not; its request ends.
+// Whether it was still open.
+pub fn close[net](s: OpenReply) -> bool:
+  net.close(s.body)

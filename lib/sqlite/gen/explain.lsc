@@ -1,0 +1,567 @@
+// EXPLAIN QUERY PLAN's lines (OP_Explain): the text where.c and select.c
+// give each loop, sort and subquery, coded where they code it, so that
+// the lines come in SQLite's order under the same parents. explainLine
+// (gen.lsc) codes one; other programs have none.
+
+import parse
+import plan
+import schema
+import func
+import parse.{Ast}
+
+// A FROM item as %S names it: its alias, else its name as written, after
+// its database if one is written. A query in FROM with no alias is
+// "(subquery-N)", or "(join-N)" for a parenthesized join's (SF_NestedFrom).
+fn shownName(g: G, item: int) -> str:
+  ast = g.ast
+  if ast.kind(item) == parse.nkFromSubquery():
+    alias = ast.kid(item, 1)
+    if alias >= 0: return ast.name(alias)
+    sel = ast.kid(item, 0)
+    id = selId(g, ast.kid(sel, 1))
+    return if parse.isNestedFrom(ast, sel): f'(join-${id})' else: f'(subquery-${id})'
+  // A table-valued function keeps its alias after its arguments.
+  alias = ast.kid(item, if ast.kind(item) == parse.nkTableFunction(): 3 else: 2)
+  if alias >= 0: return ast.name(alias)
+  db = ast.kid(item, 0)
+  name = ast.name(ast.kid(item, 1))
+  if db >= 0: return ast.name(db) + "." + name
+  name
+
+// SQLite's number for a SELECT body (selId), a compound's being its last
+// arm's. The parser numbers each SELECT as it ends, a subquery before the
+// query around it; this tree's nodes are made as they end too, so the
+// number is a rank among the cores, and a VALUES counts as selsBefore
+// gives. A view's queries come after the statement's, as selectExpander
+// numbers them again (numberViews).
+fn selId(g: G, body: int) -> int:
+  ast = g.ast
+  let last = body
+  while ast.kind(last) == parse.nkCompound():
+    now last = ast.kid(last, 1)
+  if g.view_path != "":
+    hit = g.view_ids.get(g.view_path + "#" + f'${last}')
+    if hit is int: return hit
+  g.sel_offset.add(selsBefore(ast, last.add(1, saturate), g.views.length() > 0), saturate)
+
+// The SELECTs among the first `n` nodes of a tree, as the parser makes them.
+// A VALUES makes one for its first row, and, as sqlite3MultiValues takes
+// each later row (valuesRuns), one for a row that is an arm of its own and
+// one for the subquery that reads a co-routine it starts. On the right of
+// a compound operator, parse.y puts a VALUES whose rows are not one
+// co-routine in a subquery, which makes one more. A parenthesized join is a
+// SELECT of its own (SF_NestedFrom) unless parse.y splices it in or copies
+// its one item (parsedFrom). `in_view`: the tree is a view's, parsed with
+// the schema.
+fn selsBefore(ast: Ast, n: int, in_view: bool) -> int:
+  mut right = Map<int, bool>()
+  mut first = Map<int, bool>()
+  let j = 0
+  while j < ast.nodes.length():
+    if ast.kind(j) == parse.nkCompound(): now right[ast.kid(j, 1)] = true
+    if ast.kind(j) == parse.nkFrom(): now first[ast.kid(j, 0)] = true
+    now j = j.add(1, saturate)
+  let count = 0
+  let i = 0
+  while i < n:
+    k = ast.kind(i)
+    if k == parse.nkSelectCore():
+      now count = count.add(1, saturate)
+    elif k == parse.nkValues():
+      now count = count.add(valuesSels(ast, i, right.get(i) is bool, in_view), saturate)
+    elif k == parse.nkFromParen() and nestedFrom(ast, i, first.get(i) is bool):
+      now count = count.add(1, saturate)
+    now i = i.add(1, saturate)
+  count
+
+// Whether parenthesized join `item` is a SELECT of its own; `first`, whether
+// it is the first item of its FROM.
+fn nestedFrom(ast: Ast, item: int, first: bool) -> bool:
+  if first and ast.kid(item, 1) < 0 and ast.kid(item, 2) < 0: return false
+  parsedFrom(ast, ast.kid(item, 0)).length() > 1
+
+fn valuesSels(ast: Ast, values: int, right: bool, in_view: bool) -> int:
+  rows = ast.kidsFrom(values, 0)
+  if rows.length() < 2: return 1
+  runs = valuesRunsIn(ast, rows, false, in_view)
+  let count = 0
+  let one = true
+  let r = 0
+  for run in runs:
+    if run == 0: now count = count.add(1, saturate)
+    if run == 1: now count = count.add(2, saturate)
+    if (r == 0 and run != 1) or (r > 0 and run != 2): now one = false
+    now r = r.add(1, saturate)
+  if right and not one: now count = count.add(1, saturate)
+  count
+
+// A level's line (sqlite3WhereExplainOneScan): SCAN, or SEARCH when keys
+// or a range bound it; the table; the index, or the rowid's range; and
+// LEFT-JOIN for the right table of a LEFT JOIN. `columns` are the index's,
+// an automatic index's own; `auto_partial`, whether that one is partial
+// (WHERE_PARTIALIDX).
+fn explainScan(
+  mut g: G
+  level: Level
+  shown: str
+  ix_name: str
+  columns: List<int>
+  auto_partial: bool
+):
+  if g.explain != 2: return
+  lv = level.lv
+  f = lv.flags
+  bounds = f.bitAnd(plan.whereBtmLimit().bitOr(plan.whereTopLimit()))
+  search = bounds != 0 or lv.n_eq > 0
+  let s = (if search: "SEARCH " else: "SCAN ") + shown
+  if f.bitAnd(plan.whereAutoIndex()) != 0:
+    now s = (
+      s
+      + (
+        if auto_partial:
+          " USING AUTOMATIC PARTIAL COVERING INDEX"
+        else:
+          " USING AUTOMATIC COVERING INDEX"
+      )
+      + indexRange(level, columns)
+    )
+  elif lv.index >= 0:
+    now s = (
+      s
+      + (if f.bitAnd(plan.whereIdxOnly()) != 0: " USING COVERING INDEX " else: " USING INDEX ")
+      + ix_name
+      + indexRange(level, columns)
+    )
+  elif f.bitAnd(plan.whereConstraint()) != 0:
+    let r = " USING INTEGER PRIMARY KEY (rowid"
+    if f.bitAnd(plan.whereColumnEq().bitOr(plan.whereColumnIn())) != 0:
+      now r = r + "=?)"
+    elif bounds == plan.whereBtmLimit().bitOr(plan.whereTopLimit()):
+      now r = r + ">? AND rowid<?)"
+    elif f.bitAnd(plan.whereBtmLimit()) != 0:
+      now r = r + ">?)"
+    else:
+      now r = r + "<?)"
+    now s = s + r
+  elif f.bitAnd(plan.whereVirtualTable()) != 0:
+    // The plan's idxStr follows the colon; the built-in modules give none.
+    now s = s + f' VIRTUAL TABLE INDEX ${lv.idx_num}:'
+  if level.is_left: now s = s + " LEFT-JOIN"
+  explainLine(mut g, false, s)
+
+// The keys and range of an index level (explainIndexRange): " (b=? AND
+// c>?)", or nothing when it has neither.
+fn indexRange(level: Level, columns: List<int>) -> str:
+  lv = level.lv
+  btm = lv.flags.bitAnd(plan.whereBtmLimit()) != 0
+  top = lv.flags.bitAnd(plan.whereTopLimit()) != 0
+  if lv.n_eq == 0 and not btm and not top: return ""
+  t = level.src.table
+  let s = " ("
+  let i = 0
+  while i < lv.n_eq:
+    if i > 0: now s = s + " AND "
+    now s = s + indexColumnName(t, columns, i) + "=?"
+    now i = i.add(1, saturate)
+  if btm:
+    now s = s + rangeTerm(t, columns, lv.n_btm, lv.n_eq, i > 0, ">")
+    now i = 1
+  if top: now s = s + rangeTerm(t, columns, lv.n_top, lv.n_eq, i > 0, "<")
+  s + ")"
+
+// One side of a range (explainAppendTerm): "d>?", or "(c,d)>(?,?)" for a
+// row value.
+fn rangeTerm(t: schema.Table, columns: List<int>, n: int, first: int, joined: bool, op: str) -> str:
+  let names = ""
+  let marks = ""
+  let i = 0
+  while i < n:
+    if i > 0:
+      now names = names + ","
+      now marks = marks + ","
+    now names = names + indexColumnName(t, columns, first.add(i, saturate))
+    now marks = marks + "?"
+    now i = i.add(1, saturate)
+  wide = n > 1
+  lead = if joined: " AND " else: ""
+  left = if wide: "(" + names + ")" else: names
+  right = if wide: "(" + marks + ")" else: marks
+  lead + left + op + right
+
+// Column i of an index as explainIndexColumnName names it: its table's
+// column, or "rowid" past the key columns.
+fn indexColumnName(t: schema.Table, columns: List<int>, i: int) -> str:
+  c = columns.get(i) ?: -1
+  col = t.columns.get(c)
+  if col is schema.Column: return col.name
+  "rowid"
+
+// A temp B-tree that a sort or a DISTINCT fills (explainTempTable): "USE
+// TEMP B-TREE FOR ORDER BY", GROUP BY, DISTINCT or count(DISTINCT). This
+// port sorts every ORDER BY term when the loops do not deliver them all,
+// sorts every GROUP BY, and keeps every DISTINCT in an index; 3.54.0 skips
+// the last two when the loops' order allows it.
+fn explainTemp(mut g: G, usage: str):
+  explainLine(mut g, false, "USE TEMP B-TREE FOR " + usage)
+
+// One line for each DISTINCT aggregate of the scope (resetAccumulator).
+fn explainAggDistinct(mut g: G, d: int):
+  if g.explain != 2: return
+  aggs = g.aggs
+  for a in aggs:
+    if a.depth == d and a.distinct >= 0: explainTemp(mut g, func.nameOf(a.f) + "(DISTINCT)")
+
+// An automatic index's Bloom filter (sqlite3WhereExplainBloomFilter):
+// "BLOOM FILTER ON t (x=? AND y=?)", over its key columns.
+fn explainBloom(mut g: G, level: Level, shown: str, columns: List<int>):
+  if g.explain != 2: return
+  t = level.src.table
+  let s = "BLOOM FILTER ON " + shown + " ("
+  let i = 0
+  while i < level.lv.n_eq:
+    if i > 0: now s = s + " AND "
+    now s = s + indexColumnName(t, columns, i) + "=?"
+    now i = i.add(1, saturate)
+  explainLine(mut g, false, s + ")")
+
+// A VALUES's lines. One row is a SELECT with no FROM: "SCAN CONSTANT ROW".
+// More rows are built as sqlite3MultiValues builds them (valuesRuns): a run
+// of rows is a co-routine, "SCAN 3-ROW VALUES CLAUSE", and each other row
+// an arm of its own. Rows that are all arms are one loop
+// (multiSelectValues), "SCAN 3 CONSTANT ROWS", and arms with a run are a
+// COMPOUND QUERY. On the right of a compound operator, rows that are not
+// one run are a co-routine of a subquery in SQLite, which this port does
+// not make; it gives the loop's line. Whether the lines are a COMPOUND QUERY,
+// which the caller closes, and whose arms it lists at their rows
+// (explainArm), so that a subquery in a row, or an IN set's Bloom filter,
+// is under its arm.
+fn explainValues(mut g: G, rows: List<int>, right: bool) -> bool:
+  if g.explain != 2: return false
+  n = rows.length()
+  if n == 1:
+    explainLine(mut g, false, "SCAN CONSTANT ROW")
+    return false
+  runs = valuesRuns(g, rows, false)
+  let arms = 0
+  for r in runs:
+    if r != 2: now arms = arms.add(1, saturate)
+  if arms == 1:
+    explainLine(mut g, false, f'SCAN ${n}-ROW VALUES CLAUSE')
+    return false
+  if arms == n or right:
+    explainLine(mut g, false, f'SCAN ${n} CONSTANT ROWS')
+    return false
+  explainLine(mut g, true, "COMPOUND QUERY")
+  true
+
+// SQLite's numbers for the SELECTs of the views a statement reads. The
+// parser numbers the statement's own (selId); selectExpander numbers each
+// copy of a view's query again as it expands it (Walker.eCode), in the
+// order sqlite3WalkSelect visits them: a SELECT; then the queries of its
+// FROM in order, a WITH table's or a view's where the item names one; then
+// those in its expressions (result columns, WHERE with the ON terms that
+// sqlite3ProcessJoin ANDs onto it, GROUP BY, HAVING, ORDER BY, LIMIT,
+// WINDOW); then a table-valued function's arguments (sqlite3WalkSelectFrom);
+// then the arm before it. A copy is keyed by the FROM items that reached it
+// (G.view_path) and the node of its SELECT.
+fn numberViews(mut g: G, node: int):
+  mut ids = Map<str, int>()
+  numberIn(
+    g
+    g.ast
+    node
+    NumAt(path: "", renum: false, main_view: false, ctes: [], open: [], views: [])
+    g.sel_next
+    mut ids
+  )
+  now g.view_ids = ids
+
+// Where numberViews' walk is. `path`: the FROM items that reached the copy,
+// a view's as "/item" and a WITH table's as "/witem", as viewSource and
+// cteSource extend G.view_path. `renum`: inside a view's copy, whose
+// SELECTs take new numbers. `main_view`: inside a view of main, whose bare
+// names are main's (sqlite3FixSrcList). `ctes`: the WITH tables in scope,
+// innermost last. `open`: those whose queries are being walked, which a
+// reference inside them does not walk again. `views`: the views being
+// walked, as "main.name" or "temp.name"; one that reads itself is circular,
+// which the compile refuses (sqlite3ViewGetColumnNames), so it is not
+// walked again.
+struct NumAt:
+  path: str
+  renum: bool
+  main_view: bool
+  ctes: List<int>
+  open: List<int>
+  views: List<str>
+
+// The walk of `e` of tree `ast`, from number `n`; the number after it.
+fn numberIn(g: G, ast: Ast, e: int, at: NumAt, n: int, mut ids: Map<str, int>) -> int:
+  if e < 0: return n
+  k = ast.kind(e)
+  if k == parse.nkSelect(): return numberSelect(g, ast, e, at, "", n, mut ids)
+  let m = n
+  if k == parse.nkInsert() or k == parse.nkUpdate() or k == parse.nkDelete():
+    // An INSERT's, UPDATE's or DELETE's WITH is the whole statement's
+    // (sqlite3WithPush); its tables are walked where they are used.
+    mut scope = at.ctes
+    w = ast.kid(e, 0)
+    if w >= 0:
+      for c in ast.kidsFrom(w, 0):
+        now scope.push(c)
+    inner = NumAt(
+      path: at.path
+      renum: at.renum
+      main_view: at.main_view
+      ctes: scope
+      open: at.open
+      views: at.views
+    )
+    for c in ast.kidsFrom(e, 1):
+      now m = numberIn(g, ast, c, inner, m, mut ids)
+    return m
+  for c in ast.kidsFrom(e, 0):
+    now m = numberIn(g, ast, c, at, m, mut ids)
+  m
+
+// A query's walk; `rec` is the name of the WITH table it is the query of,
+// or "".
+fn numberSelect(
+  g: G
+  ast: Ast
+  sel: int
+  at: NumAt
+  rec: str
+  n: int
+  mut ids: Map<str, int>
+) -> int:
+  mut scope = at.ctes
+  w = ast.kid(sel, 0)
+  if w >= 0:
+    for c in ast.kidsFrom(w, 0):
+      now scope.push(c)
+  inner = NumAt(
+    path: at.path
+    renum: at.renum
+    main_view: at.main_view
+    ctes: scope
+    open: at.open
+    views: at.views
+  )
+  // The arms from the last, which is the compound's own SELECT, to the
+  // first, and the operator before each but the first.
+  mut arms: List<int> = []
+  mut joins: List<int> = []
+  let b = ast.kid(sel, 1)
+  while ast.kind(b) == parse.nkCompound():
+    now arms.push(ast.kid(b, 1))
+    now joins.push(ast.flags(b))
+    now b = ast.kid(b, 0)
+  now arms.push(b)
+  // A recursive WITH table's query: resolveFromTermToCte walks the arms
+  // before its recursive ones first (pRecTerm), then those.
+  k = recursiveArms(ast, arms, joins, rec)
+  mut order: List<int> = []
+  let i = k
+  while i < arms.length():
+    now order.push(arms.get(i) ?: -1)
+    now i = i.add(1, saturate)
+  now i = 0
+  while i < k:
+    now order.push(arms.get(i) ?: -1)
+    now i = i.add(1, saturate)
+  let m = n
+  for arm in order:
+    now m = numberArm(g, ast, arm, arm != b, inner, m, mut ids)
+  m
+
+// How many arms, from the last, are recursive terms of WITH table `rec`
+// (resolveFromTermToCte): each after a UNION or UNION ALL like the last
+// one's, and naming the table in its FROM.
+fn recursiveArms(ast: Ast, arms: List<int>, joins: List<int>, rec: str) -> int:
+  if rec == "" or joins.length() == 0: return 0
+  last = joins.get(0) ?: 0
+  if last != 1 and last != 2: return 0
+  let k = 0
+  while (
+    k < joins.length()
+    and (joins.get(k) ?: 0) == last
+    and namesTable(ast, arms.get(k) ?: -1, rec)
+  ):
+    now k = k.add(1, saturate)
+  k
+
+fn namesTable(ast: Ast, arm: int, name: str) -> bool:
+  if ast.kind(arm) != parse.nkSelectCore(): return false
+  for item in parsedFrom(ast, ast.kid(arm, 1)):
+    if (
+      ast.kind(item) == parse.nkTableRef()
+      and ast.kid(item, 0) < 0
+      and schema.foldName(ast.name(ast.kid(item, 1))) == name
+    ):
+      return true
+  false
+
+// One arm; `right`, after an operator.
+fn numberArm(
+  g: G
+  ast: Ast
+  arm: int
+  right: bool
+  at: NumAt
+  n: int
+  mut ids: Map<str, int>
+) -> int:
+  let m = n
+  k = ast.kind(arm)
+  if k == parse.nkSelectCore():
+    if at.renum:
+      now m = m.add(1, saturate)
+      now ids[at.path + "#" + f'${arm}'] = m
+    items = parsedFrom(ast, ast.kid(arm, 1))
+    for item in items:
+      now m = numberItem(g, ast, item, at, m, mut ids)
+    for slot in [0, 2]:
+      now m = numberIn(g, ast, ast.kid(arm, slot), at, m, mut ids)
+    for item in items:
+      now m = numberIn(g, ast, onOf(ast, item), at, m, mut ids)
+    for slot in [3, 4, 6, 7, 5]:
+      now m = numberIn(g, ast, ast.kid(arm, slot), at, m, mut ids)
+    return numberArgs(g, ast, items, at, m, mut ids)
+  if k != parse.nkValues() or not at.renum: return numberIn(g, ast, arm, at, m, mut ids)
+  // A view is parsed with the schema, so each row is an arm of its own
+  // (sqlite3MultiValues), the last first. After an operator, parse.y puts
+  // more rows in a SELECT of their own, which is the arm.
+  rows = ast.kidsFrom(arm, 0)
+  wrapped = right and rows.length() > 1
+  if wrapped:
+    now m = m.add(1, saturate)
+    now ids[at.path + "#" + f'${arm}'] = m
+  let r = rows.length()
+  while r > 0:
+    now r = r.sub(1, saturate)
+    now m = m.add(1, saturate)
+    if r == rows.length().sub(1, saturate) and not wrapped: now ids[at.path + "#" + f'${arm}'] = m
+    now m = numberIn(g, ast, rows.get(r) ?: -1, at, m, mut ids)
+  m
+
+// The items of a FROM as parse.y leaves them: a parenthesized join that is
+// the first item, with no alias and no ON or USING, is spliced in.
+fn parsedFrom(ast: Ast, list: int) -> List<int>:
+  mut out: List<int> = []
+  if list < 0: return out
+  let i = 0
+  for item in ast.kidsFrom(list, 0):
+    if (
+      i == 0
+      and ast.kind(item) == parse.nkFromParen()
+      and ast.kid(item, 1) < 0
+      and ast.kid(item, 2) < 0
+    ):
+      for it in parsedFrom(ast, ast.kid(item, 0)):
+        now out.push(it)
+    else:
+      now out.push(item)
+    now i = i.add(1, saturate)
+  out
+
+// The arguments of the table-valued functions among `items`.
+fn numberArgs(g: G, ast: Ast, items: List<int>, at: NumAt, n: int, mut ids: Map<str, int>) -> int:
+  let m = n
+  for item in items:
+    if ast.kind(item) == parse.nkTableFunction():
+      now m = numberIn(g, ast, ast.kid(item, 2), at, m, mut ids)
+  m
+
+// The ON or USING of a FROM item, or -1.
+fn onOf(ast: Ast, item: int) -> int:
+  k = ast.kind(item)
+  if k == parse.nkTableRef(): return ast.kid(item, 4)
+  if k == parse.nkTableFunction(): return ast.kid(item, 4)
+  if k == parse.nkFromSubquery() or k == parse.nkFromParen(): return ast.kid(item, 2)
+  -1
+
+fn numberItem(g: G, ast: Ast, item: int, at: NumAt, n: int, mut ids: Map<str, int>) -> int:
+  k = ast.kind(item)
+  if k == parse.nkFromSubquery(): return numberSelect(g, ast, ast.kid(item, 0), at, "", n, mut ids)
+  if k == parse.nkFromParen():
+    inner = parsedFrom(ast, ast.kid(item, 0))
+    if inner.length() == 1: return numberItem(g, ast, inner.get(0) ?: -1, at, n, mut ids)
+    // parse.y makes the join a SELECT of its own (SF_NestedFrom), whose
+    // ONs are its WHERE.
+    let m = n
+    if at.renum: now m = m.add(1, saturate)
+    for it in inner:
+      now m = numberItem(g, ast, it, at, m, mut ids)
+    for it in inner:
+      now m = numberIn(g, ast, onOf(ast, it), at, m, mut ids)
+    return numberArgs(g, ast, inner, at, m, mut ids)
+  if k != parse.nkTableRef(): return n
+  db = ast.kid(item, 0)
+  name = schema.foldName(ast.name(ast.kid(item, 1)))
+  if db < 0:
+    let i = at.ctes.length()
+    while i > 0:
+      now i = i.sub(1, saturate)
+      c = at.ctes.get(i) ?: -1
+      if schema.foldName(ast.name(ast.kid(c, 0))) == name:
+        for o in at.open:
+          if o == c: return n
+        mut now_open = at.open
+        now now_open.push(c)
+        // Each use walks a copy of its own.
+        use = NumAt(
+          path: at.path + "/w" + f'${item}'
+          renum: at.renum
+          main_view: at.main_view
+          ctes: at.ctes
+          open: now_open
+          views: at.views
+        )
+        return numberSelect(g, ast, ast.kid(c, 2), use, name, n, mut ids)
+  // main.x and temp.x look in that database only; a view of main reads
+  // main's tables only (select.lsc's itemSource).
+  in_db = if db >= 0: schema.foldName(ast.name(db)) elif at.main_view: "main" else: ""
+  let found: schema.Table | null = null
+  if in_db == "temp":
+    now found = schema.findTemp(g.s, name)
+  elif in_db == "main":
+    now found = schema.findMain(g.s, name)
+  else:
+    now found = schema.findTable(g.s, name)
+  t = found ?: return n
+  if not schema.isView(t) or at.path.length() > 2000: return n
+  temp = in_db == "temp" or (in_db == "" and schema.findTempView(g.s, name) != null)
+  key = (if temp: "temp." else: "main.") + schema.foldName(name)
+  for v in at.views:
+    if v == key: return n
+  mut walked = at.views
+  now walked.push(key)
+  // A view sees no WITH around it, and its copy is numbered again.
+  view = NumAt(
+    path: at.path + "/" + f'${item}'
+    renum: true
+    main_view: not temp
+    ctes: []
+    open: []
+    views: walked
+  )
+  numberSelect(g, t.ast, t.ast.kid(t.view, 2), view, "", n, mut ids)
+
+// The arm that starts at row `i` of a VALUES whose rows are arms, as
+// multiSelect lists the arms of a UNION ALL (the first under LEFT-MOST
+// SUBQUERY, the others under UNION ALL), pushed, and its line; the rows it
+// takes.
+fn explainArm(mut g: G, runs: List<int>, i: int) -> int:
+  let k = 1
+  if (runs.get(i) ?: 0) == 1:
+    while (runs.get(i.add(k, saturate)) ?: 0) == 2:
+      now k = k.add(1, saturate)
+  explainLine(mut g, true, if i == 0: "LEFT-MOST SUBQUERY" else: "UNION ALL")
+  explainLine(mut g, false, if k > 1: f'SCAN ${k}-ROW VALUES CLAUSE' else: "SCAN CONSTANT ROW")
+  k
+
+// The lines of an INSERT's VALUES of more rows, which sqlite3Insert codes
+// as a SELECT: those of explainValues. Whether it is a COMPOUND QUERY.
+fn explainInsertValues(mut g: G, rows: List<int>) -> bool:
+  if rows.length() < 2: return false
+  explainValues(mut g, rows, false)

@@ -1,0 +1,2746 @@
+// The runtime's own units in lsc2's programs: lsc2
+// compiles the functions of runtime/ that a program reaches, as the Rust
+// lsc compiles each unit, and links
+// them into the program's ops.
+//
+// A program's ops call a unit's exports as the Rust lsc's code
+// calls them. Only the functions those exports reach are lowered:
+// numbers.lsc's float text only for a program that holds a float,
+// its float parse only for one that parses, and its text of a
+// 128-bit integer only for one that holds such an integer. The
+// units' functions sit between the program's own and heap.lsc's
+// helpers, which all share, as they share the heap's data items.
+
+import codegen
+
+// One file of a unit: its path, for messages, and its text. `sha256` is
+// the sha256 of the text, 64 lowercase hex, where it is known checked: a
+// file read from the region this executable carries, which matched its
+// entry's sha256 as it was read (units_read.lsc, `carriedUnit`). It is ""
+// for a file read from the disk, which nothing checked; the unit cache's
+// key hashes that one itself (units_cache.lsc, `unitFileDigests`).
+struct UnitFile:
+  path: str
+  text: str
+  sha256: str = ""
+
+// A runtime unit: its name and its files, in order.
+struct Unit:
+  name: str
+  files: List<UnitFile>
+
+// The paths, under the runtime directory, of each unit's files. The
+// system unit is both systems' files: each of their functions names its
+// targets, so a build keeps one file's (`keepTarget`), as the Rust lsc
+// links runtime/linux.lsc's unit or runtime/darwin.lsc's.
+fn unitPaths(name: str) -> List<str>:
+  if name == "strings": return ["strings.lsc", "numbers.lsc", "unicode-tables.lsc"]
+  // runtime/freestanding.lsc is bare metal's (`--target aarch64-none`),
+  // each of its functions `@target("none-arm64")`.
+  if name == "system":
+    return ["linux.lsc", "darwin.lsc", "freestanding.lsc"]
+  // The Rust lsc's core unit: its streams, its signals, its processes,
+  // `confine:`'s OS rules and L3.5's cleanups.
+  if name == "core":
+    return ["streams.lsc", "signals.lsc", "processes.lsc", "sandbox.lsc", "cleanups.lsc"]
+  // The Rust lsc's `crypto` unit: its boundary and entries, then X25519,
+  // ChaCha20-Poly1305, AES-128-GCM and P-256
+  // (lower_crypto.lsc), and RSA, which lsc2 added.
+  if name == "crypto":
+    return [
+      "crypto.lsc"
+      "crypto-x25519.lsc"
+      "crypto-chacha20.lsc"
+      "crypto-aes.lsc"
+      "crypto-p256.lsc"
+      "crypto-rsa.lsc"
+    ]
+  [name + ".lsc"]
+
+// A unit made ready for a program: the functions its exports reach, as a
+// program of their own, bound for lowering; each export's function, by
+// symbol, as an index among them; and the symbol of each `@extern`
+// function they call, in order. The `@extern` functions come last, after
+// the unit's own: another unit's export is each one's body.
+struct UnitPlan:
+  program: Program
+  bindings: Bindings
+  exports: Map<str, int>
+  externs: List<str>
+
+// The functions a program's units take, between its own and the helpers:
+// how many, and the function each export the program calls is, by symbol.
+struct UnitSlots:
+  count: int
+  exports: Map<str, int>
+
+fn noUnits() -> UnitSlots:
+  UnitSlots(count: 0, exports: Map<str, int>())
+
+// A unit parsed, cut to a target's functions and checked: what
+// `planChecked` needs of it, whichever of its exports a program wants. So
+// a unit planned again for more exports is not parsed or checked again.
+struct CheckedUnit:
+  whole: Program
+  typed: Typed
+
+// The unit of `name` in `units`, parsed, cut to `target`'s functions and
+// checked; or its first error. An error in a unit is lsc2's own, as one in
+// the Rust lsc's units is the Rust lsc's.
+fn checkedUnit[task](
+  units: List<Unit>
+  name: str
+  target: str
+) -> CheckedUnit | codegen.CodegenError:
+  unit = unitNamed(units, name)!
+  let source = ""
+  mut counts: List<int> = []
+  mut paths: List<str> = []
+  for file in unit.files:
+    now source = source + file.text
+    if not file.text.endsWith("\n"): now source = source + "\n"
+    now counts.push(lineCount(file.text))
+    now paths.push(file.path)
+  parsed = syntax(source)
+  if parsed is Diagnostic:
+    return codegen.CodegenError(
+      message: f'runtime unit `${unit.name}`: ${located(paths, counts, parsed)}'
+    )
+  // The functions whose `@target` names `target`, or that have
+  // none: one of each name. On bare metal only the units with
+  // a bare-metal side keep `none-arm64`'s (`bareUnitTarget`).
+  kept = keepTarget(
+    Program(...parsed, runtime_unit: true)
+    unitTarget(bareUnitTarget(name, target))
+  )
+  if kept is Diagnostic:
+    return codegen.CodegenError(
+      message: f'runtime unit `${unit.name}`: ${located(paths, counts, kept)}'
+    )
+  mut live = Map<int, bool>()
+  for fid in kept.functions:
+    now live[fid] = true
+  mut targeted: List<Func> = []
+  for func in kept.funcs:
+    if live.has(func.node): now targeted.push(func)
+  whole = Program(...kept, funcs: targeted)
+  typed <= typeCheck(whole)
+  if typed is Diagnostic:
+    return codegen.CodegenError(
+      message: f'runtime unit `${unit.name}`: ${located(paths, counts, typed)}'
+    )
+  // A unit's spelling (`Program.spelling`: its lines rebuilt from its
+  // tokens, and each call's and statement's span) serves the checker's help
+  // lines only. Once the unit has checked, nothing reads it (bind,
+  // `planChecked` and lowering do not: lower_cache.lsc's audit of
+  // `Program.spelling`), so it is dropped, which keeps the home's checked
+  // units a quarter smaller (checked_codec_base.lsc).
+  quiet = Spelling(
+    lines: Map<int, str>()
+    calls: Map<int, CallSpan>()
+    statements: Map<int, StatementSpan>()
+  )
+  env = typed.env
+  CheckedUnit(
+    whole: Program(...whole, spelling: quiet)
+    typed: Typed(...typed, env: Env(...env, program: Program(...env.program, spelling: quiet)))
+  )
+
+// The functions of `checked`, unit `unit_name`'s, that the exports
+// `wanted` reach, through calls and `rt.function`, ready to lower; or why
+// there are none. The keychain unit's `@extern`s of Apple's code, in a
+// build for `target` that imports them (lower_keychain.lsc,
+// `keychainImport`), are its own functions, each a call through the word
+// dyld binds, not another unit's export.
+fn planChecked(
+  checked: CheckedUnit
+  wanted: List<str>
+  unit_name: str
+  target: str
+  budgets: Budgets
+) -> UnitPlan | codegen.CodegenError:
+  whole = checked.whole
+  typed = checked.typed
+  // Each export's function, by symbol.
+  mut named = Map<str, str>()
+  for func in whole.funcs:
+    symbol = exportSymbol(whole, func.node)
+    if symbol is str: now named[symbol] = func.name
+  mut reached = Map<str, bool>()
+  mut pending: List<str> = []
+  for symbol in wanted:
+    name = named.get(symbol) ?: return codegen.missing(f'the export `${symbol}` in runtime/')
+    now pending.push(name)
+  mut bodies = Map<str, int>()
+  for func in whole.funcs:
+    now bodies[func.name] = func.body
+  while pending.length() > 0:
+    name = now pending.pop() ?: break
+    if reached.has(name): continue
+    now reached[name] = true
+    body = bodies.get(name) ?: continue
+    for callee in calleesOf(whole, body, target, budgets):
+      if bodies.has(callee) and not reached.has(callee): now pending.push(callee)
+  mut funcs: List<Func> = []
+  mut exports = Map<str, int>()
+  mut outside: List<Func> = []
+  mut externs: List<str> = []
+  for func in whole.funcs:
+    if reached.has(func.name):
+      external = externSymbol(whole, func.node)
+      if external is str:
+        imported = unit_name == "keychain" and keychainImport(external, target) is str
+        if not imported:
+          now outside.push(func)
+          now externs.push(external)
+          continue
+      symbol = exportSymbol(whole, func.node)
+      if symbol is str: now exports[symbol] = funcs.length()
+      now funcs.push(func)
+  for func in outside:
+    now funcs.push(func)
+  program = Program(...whole, funcs: funcs)
+  bindings = bind(program, typed)
+  // A unit has no closures, the only forms `bind` refuses at a place.
+  if bindings is Diagnostic:
+    return codegen.CodegenError(message: bindings.message)
+  if bindings is codegen.CodegenError: return bindings
+  UnitPlan(program: program, bindings: bindings, exports: exports, externs: externs)
+
+// Whether `unit`'s files hold `@export("symbol")`: the unit that gives an
+// `@extern` of `symbol` its body.
+fn exportsSymbol(unit: Unit, symbol: str) -> bool:
+  for file in unit.files:
+    if file.text.contains(f'@export("${symbol}")'): return true
+  false
+
+// The functions that node `id` and the nodes under it call, by name: each
+// `call`, each method, which bind.lsc binds to the unit's own function of
+// that name where the receiver is no struct's, and the function each
+// `rt.function` names. A name the unit has no function for is dropped. An
+// if whose lsc.text_offset comparison settingDecided resolves contributes
+// callees only from its selected branch; comparisons of other settings
+// leave both branches in the scan. So a plain build's units hold no
+// `--text-offset` code at all.
+fn calleesOf(program: Program, id: int, target: str, budgets: Budgets) -> List<str>:
+  mut out: List<str> = []
+  mut stack = [id]
+  while stack.length() > 0:
+    at = now stack.pop() ?: break
+    node = program.nodes.get(at) ?: continue
+    if node.kind == "if":
+      if taken := settingDecided(program.nodes, node.kids.get(0) ?: -1, target, budgets):
+        side = if taken != 0: node.kids.get(1) ?: -1 else: node.kids.get(2) ?: -1
+        if side >= 0: now stack.push(side)
+        continue
+    if node.kind == "call" or node.kind == "method": now out.push(node.text)
+    if node.kind == "method" and node.text == "function":
+      receiver = program.nodes.get(node.kids.get(0) ?: -1) ?: noNode()
+      named = program.nodes.get(node.kids.get(1) ?: -1) ?: noNode()
+      if receiver.kind == "name" and receiver.text == "rt" and named.kind == "name":
+        now out.push(named.text)
+    for kid in node.kids:
+      now stack.push(kid)
+  out
+
+// The program as units.lsc links it: its ops, and the data item and the
+// thread-local item of each symbol that it or a unit linked so far names.
+struct LinkedCode:
+  mut code: codegen.Code
+  mut named: Map<str, int>
+  mut threads: Map<str, int>
+
+// `unit`'s functions linked into `linked`'s ops: the unit's function
+// `i` becomes function `base` + `i`, its calls of heap.lsc's helpers call
+// the program's, at `helpers`, and its labels and strings follow the
+// program's. The unit's own copies of the helpers and of the heap's data
+// items are dropped. Each other data item goes to the program's item of
+// its symbol, where the program or a unit before named that symbol, as a
+// linker joins one symbol's definitions, and after the program's items
+// otherwise; so does each thread-local item. `link` says where each of
+// the unit's functions goes. The program's lists are taken out of
+// `linked` while the unit's are added, so that adding copies none of them.
+fn linkUnit(mut linked: LinkedCode, unit: Lowered, link: UnitLink):
+  mut ops = linked.code.ops
+  mut data = linked.code.data
+  mut strings = linked.code.strings
+  mut tls = linked.code.tls
+  mut named = linked.named
+  mut threads = linked.threads
+  labels = linked.code.labels
+  now linked.code = codegen.Code(...linked.code, ops: [], strings: [], data: [], tls: [])
+  now linked.named = Map<str, int>()
+  now linked.threads = Map<str, int>()
+  shared = heapData(0).length()
+  mut data_at: List<int> = []
+  data_symbols = symbolsByItem(unit.named)
+  let i = 0
+  while i < unit.code.data.length():
+    if i < shared:
+      now data_at.push(i)
+    else:
+      symbol = data_symbols.get(i) ?: ""
+      let at = if symbol == "": -1 else: named.get(symbol) ?: -1
+      if at < 0:
+        now at = data.length()
+        now data.push(unit.code.data.get(i) ?: Bytes.withCapacity(0))
+        if symbol != "": now named[symbol] = at
+      now data_at.push(at)
+    now i = i + 1
+  mut tls_at: List<int> = []
+  tls_symbols = symbolsByItem(unit.threads)
+  now i = 0
+  while i < unit.code.tls.length():
+    symbol = tls_symbols.get(i) ?: ""
+    let at = threads.get(symbol) ?: -1
+    if at < 0:
+      now at = tls.length()
+      now tls.push(unit.code.tls.get(i) ?: Bytes.withCapacity(0))
+      now threads[symbol] = at
+    now tls_at.push(at)
+    now i = i + 1
+  places = ItemPlaces(labels: labels, data: data_at, tls: tls_at, strings: strings.length())
+  let own = false
+  for op in unit.code.ops:
+    if op is codegen.Enter: now own = op.index < link.own
+    if not own: continue
+    now ops.push(relocated(op, link, places))
+  for text in unit.code.strings:
+    now strings.push(text)
+  now linked.code = codegen.Code(
+    ...linked.code
+    ops: ops
+    labels: labels.add(unit.code.labels, saturate)
+    strings: strings
+    data: data
+    tls: tls
+  )
+  now linked.named = named
+  now linked.threads = threads
+
+// Each item's symbol, by the item's index, from `items`, which gives each
+// symbol's item.
+fn symbolsByItem(items: Map<str, int>) -> Map<int, str>:
+  mut out = Map<int, str>()
+  for symbol, index in items:
+    now out[index] = symbol
+  out
+
+// Where `linkUnit` puts a unit's labels, data items, thread-local items
+// and strings: its labels and strings after the program's, at `labels`
+// and `strings`, and its data item `i` at `data[i]`, as its thread-local
+// item `i` at `tls[i]`.
+struct ItemPlaces:
+  labels: int
+  data: List<int>
+  tls: List<int>
+  strings: int
+
+// Where a unit's functions go in the program: its own `own` functions to
+// `base` on, each `@extern` function after them to the function that
+// `externs` gives, and its calls of heap.lsc's helpers, which follow its
+// `count` functions, to the program's, at `helpers`.
+struct UnitLink:
+  own: int
+  count: int
+  base: int
+  helpers: int
+  externs: List<int>
+
+// Op `op` of a unit's function, moved as `linkUnit` moves the unit.
+fn relocated(op: codegen.Op, link: UnitLink, places: ItemPlaces) -> codegen.Op:
+  if op:
+    | is codegen.Enter: codegen.Enter(...op, index: op.index.add(link.base, saturate))
+    | is codegen.Call:
+      callee = linkedFunction(op.callee, link)
+      // A call of a null `@extern` calls address 0, as a call of an
+      // `extern_weak` function that the linker left null does.
+      if callee == nullFunction():
+        codegen.CallAddr(dst: op.dst, target: codegen.Lit(value: 0), args: op.args)
+      else:
+        codegen.Call(...op, callee: callee)
+    | is codegen.FuncAddr:
+      callee = linkedFunction(op.callee, link)
+      if callee == nullFunction():
+        codegen.Copy(dst: op.dst, src: codegen.Lit(value: 0))
+      else:
+        codegen.FuncAddr(...op, callee: callee)
+    | is codegen.Place: codegen.Place(label: op.label.add(places.labels, saturate))
+    | is codegen.Jump: codegen.Jump(...op, label: op.label.add(places.labels, saturate))
+    | is codegen.Branch: codegen.Branch(...op, label: op.label.add(places.labels, saturate))
+    | is codegen.DataAddr: codegen.DataAddr(...op, index: places.data.get(op.index) ?: op.index)
+    | is codegen.ThreadAddr: codegen.ThreadAddr(...op, index: places.tls.get(op.index) ?: op.index)
+    | is codegen.PrintString: codegen.PrintString(index: op.index.add(places.strings, saturate))
+    // Every other kind names no function, label, data item, thread-local
+    // or string that linking moves. Each is listed, with no `else`, so a
+    // kind added to `codegen.Op` must be placed here before this builds.
+    | is codegen.Return:
+      op
+    | is codegen.Copy: op
+    | is codegen.Arith: op
+    | is codegen.Compare: op
+    | is codegen.Checked: op
+    | is codegen.Unary: op
+    | is codegen.FloatArith: op
+    | is codegen.FloatCompare: op
+    | is codegen.FloatConvert: op
+    | is codegen.Select: op
+    | is codegen.Load: op
+    | is codegen.Store: op
+    | is codegen.LoadAcquire: op
+    | is codegen.StoreRelease: op
+    | is codegen.CompareSwap: op
+    | is codegen.AtomicUpdate: op
+    | is codegen.FrameAddr: op
+    | is codegen.CallAddr: op
+    | is codegen.CopyBytes: op
+    | is codegen.EqualBytes: op
+    | is codegen.Syscall: op
+    | is codegen.Asm: op
+    | is codegen.PrintBytes: op
+    | is codegen.PrintInt: op
+    | is codegen.PrintBool: op
+    // Added at link time, after the units are linked (stacks.lsc,
+    // `checkedEntries`).
+    | is codegen.StackCheck:
+      op
+
+fn linkedFunction(callee: int, link: UnitLink) -> int:
+  if callee < link.own: return callee.add(link.base, saturate)
+  if callee < link.count: return link.externs.get(callee.sub(link.own, saturate)) ?: -1
+  callee.sub(link.count, saturate).add(link.helpers, saturate)
+
+// The exports of runtime unit `name` that `program` calls, each once: for
+// the strings unit, in the order of the tree; for the maps unit, each of
+// `mapExports` when the program has a map or a set, or calls a list's
+// `unique`, `lsc_hasher_add` when it feeds a `Hasher`, and
+// `equalityExports` when it compares structurally.
+fn wantedExports(program: Program, facts: TypeFacts, name: str) -> List<str>:
+  if name == "maps":
+    uniques = uniqueElements(program, facts)
+    mut wanted: List<str> = if hasMap(facts) or uniques.length() > 0: mapExports() else: []
+    let hashes = hashesKeys(facts)
+    for element in uniques:
+      if madeKey(facts, element): now hashes = true
+    if hashes: now wanted.push("lsc_hasher_add")
+    // A map key's equals function is `==`.
+    if hashes or hasStructuralEquality(program, facts):
+      for symbol in equalityExports():
+        if not wanted.contains(symbol): now wanted.push(symbol)
+    if printsMap(program, facts):
+      for symbol in showMapExports():
+        if not wanted.contains(symbol): now wanted.push(symbol)
+    return wanted
+  if name == "bytes": return bytesExports(program, facts)
+  // The exit status, which a program's `main` gives through it
+  // (lower.lsc, `stdioStatusOps`), and the record of a failed write that
+  // `print`'s machine code calls (`Code.write_failed`). The print unit's
+  // and lsc2's own writes of standard output and error call its
+  // `lsc.stdio_failed` too, and a Stream's write its
+  // `lsc.stdio_write_result` (lower_io.lsc).
+  if name == "stdio-status":
+    if program.runtime_unit: return []
+    for func in program.funcs:
+      if func.name == "main": return ["lsc.stdio_exit_status", "lsc.stdio_failed"]
+    return []
+  // runtime/math.lsc's, which the `math` functions call (lower_floats.lsc).
+  if name == "math":
+    return mathExports(program, facts)
+  // The sequences unit gives the bytes unit's `@extern`s their bodies
+  // (`linkWithUnits`); a program calls none of its exports itself.
+  if name == "sequences":
+    return []
+  // The tasks unit's, which schedule the program (`isScheduled`), and the
+  // channels unit's that its channel forms call (lower_tasks.lsc).
+  if name == "tasks":
+    return programTaskExports(program, facts)
+  if name == "channels": return taskUnitExports(program, facts, name)
+  // The io, environment, file-locks, files and watch units' are
+  // `capabilityExports` (with a `FileLock`'s `close`, a `FileHandle`'s
+  // methods and a `Watch`'s `next` and `close`, `handleExports`), and the
+  // ed25519
+  // unit's `ed25519Exports` (lower_ed25519.lsc), as the crypto unit's
+  // are `cryptoExports` (lower_crypto.lsc), and the keychain unit's its
+  // operations' (lower_keychain.lsc, `keychainExports`). The
+  // capabilities and system units and lsc2's own only give the `@extern`s
+  // of the units before them their bodies: the capabilities unit, the io
+  // unit's reads and writes of an open file and its error texts. So do the
+  // heap, worker and print units in a scheduled program, whose start wants
+  // the heap unit's `lsc.init`, the services unit, whose exports a
+  // scheduled program with a service wants, the core unit, whose
+  // exports its capability operations want (`linkWithUnits`), and the
+  // resolver unit, whose `lsc_getaddrinfo` the core unit's `net.connect`
+  // calls.
+  if (
+    name == "io"
+    or name == "environment"
+    or name == "file-locks"
+    or name == "files"
+    or name == "watch"
+    or name == "ed25519"
+    or name == "crypto"
+    or name == "keychain"
+    or name == "capabilities"
+    or name == "heap"
+    or name == "worker"
+    or name == "print"
+    or name == "services"
+    or name == "core"
+    or name == "resolver"
+    or name == "system"
+    or name == "lsc2"
+  ):
+    return []
+  // What follows is the strings unit's alone: a unit this function does
+  // not name wants nothing here, so a unit added to `unitNames` is never
+  // asked for the strings unit's exports, which it has none of.
+  if name != "strings":
+    return []
+  every = allNodes(program.nodes.length())
+  stringsWanted(
+    stringsTextCalls(program, facts, every)
+    stringsCharClass(program, facts, every)
+    stringsNumbers(program, facts)
+  )
+
+// The strings unit's exports that `program` calls, in order: its text
+// calls', then `lsc_char_class` where `char_class`, then the numbers'
+// (`stringsTextCalls`, `stringsCharClass`, `stringsNumbers`, three walks
+// of the program; `programExports` runs the first two as tasks of their
+// own and takes the numbers from its stretches, `scanStretch`).
+fn stringsWanted(text_calls: List<str>, char_class: bool, numbers: List<str>) -> List<str>:
+  mut out = text_calls
+  if char_class: now out.push("lsc_char_class")
+  for symbol in numbers:
+    now out.push(symbol)
+  out
+
+// The strings unit's exports that `program`'s text calls call, each once,
+// in the order of the tree, and `lsc_string_code_point_at` after
+// `lsc_string_code_points` wherever `codePoints()` is called, whether or
+// not a `.get` reads it, and `lsc_string_char_at` after `lsc_string_chars`
+// in the same way. A `startsWith` or `endsWith` of a short literal
+// calls nothing (lower_strings.lsc, `inlineAffixText`), so it asks for no
+// `lsc_string_find`.
+// Of `program`'s nodes `ids`: only a `method` or an `optional-method-call`
+// node gives one (`textCallAt`, through `methodReceiverType`), so `ids`
+// may be those alone, ascending (`StretchNodes.calls`), or every node
+// (`allNodes`).
+fn stringsTextCalls(program: Program, facts: TypeFacts, ids: List<int>) -> List<str>:
+  mut seen = Map<str, bool>()
+  mut out: List<str> = []
+  for id in ids:
+    node = program.nodes.get(id) ?: break
+    // `c.codePointText()` of an integer (lower_typed.lsc,
+    // `lowerCodePointText`).
+    if node.text == "codePointText" and codePointTextCall(facts, node):
+      if not seen.has("lsc_code_point_text"):
+        now seen["lsc_code_point_text"] = true
+        now out.push("lsc_code_point_text")
+      continue
+    if inlineAffixText(facts, program.nodes, node) is Bytes: continue
+    call = textCallAt(facts, program.nodes, node) ?: continue
+    if seen.has(call.symbol): continue
+    now seen[call.symbol] = true
+    now out.push(call.symbol)
+    // `s.codePoints().get(i)` calls this instead, with no list
+    // (lower_lists.lsc, `codePointGet`).
+    if call.symbol == "lsc_string_code_points":
+      now out.push("lsc_string_code_point_at")
+    // `s.chars().get(i)` calls this instead, with no list
+    // (lower_lists.lsc, `charGet`).
+    if call.symbol == "lsc_string_chars":
+      now out.push("lsc_string_char_at")
+  out
+
+// Whether method call `node` is `c.codePointText()` of an integer `c`.
+fn codePointTextCall(facts: TypeFacts, node: Node) -> bool:
+  receiver_ty = methodReceiverType(facts, node) ?: return false
+  facts.env.info(receiver_ty).kind == "int"
+
+// `c.isLetter()` and the other Unicode classes of an
+// integer (lower_typed.lsc, `lowerCharClass`): whether `program` asks
+// one. The ASCII classes, `isAscii` on, make no call, so they link no
+// strings unit and no Unicode table.
+// Of `program`'s nodes `ids`, as `stringsTextCalls` takes them: only a
+// call has a receiver (`methodReceiverType`).
+fn stringsCharClass(program: Program, facts: TypeFacts, ids: List<int>) -> bool:
+  for id in ids:
+    node = program.nodes.get(id) ?: break
+    receiver_ty = methodReceiverType(facts, node) ?: continue
+    if facts.env.info(receiver_ty).kind != "int": continue
+    kind = charClasses().indexOf(node.text) ?: continue
+    if kind < 5: return true
+  false
+
+// The strings unit's number exports that `program` calls, in order.
+fn stringsNumbers(program: Program, facts: TypeFacts) -> List<str>:
+  every = allNodes(program.nodes.length())
+  numberExports(numberUsesIn(program, facts, every, nodeTypesOf(facts, every)))
+
+// What `stringsNumbers` reads of a program's nodes: whether any holds a
+// float, parses one, parses an `int`, parses another integer type or with
+// `radix:`, holds a 128-bit integer, or gives an integer's or a float's
+// labeled `text`. `programExports` finds them for stretches of the nodes
+// in tasks and joins them (`joinNumberUses`).
+struct NumberUses:
+  floats: bool
+  parses: bool
+  int_parses: bool
+  radix_parses: bool
+  wide: bool
+  int_formats: bool
+  float_formats: bool
+
+// `parts`, each the `NumberUses` of a stretch of a program's nodes, as
+// one: any of them holds what one of them does.
+fn joinNumberUses(parts: List<NumberUses>) -> NumberUses:
+  let floats = false
+  let parses = false
+  let int_parses = false
+  let radix_parses = false
+  let wide = false
+  let int_formats = false
+  let float_formats = false
+  for part in parts:
+    if part.floats: now floats = true
+    if part.parses: now parses = true
+    if part.int_parses: now int_parses = true
+    if part.radix_parses: now radix_parses = true
+    if part.wide: now wide = true
+    if part.int_formats: now int_formats = true
+    if part.float_formats: now float_formats = true
+  NumberUses(
+    floats: floats
+    parses: parses
+    int_parses: int_parses
+    radix_parses: radix_parses
+    wide: wide
+    int_formats: int_formats
+    float_formats: float_formats
+  )
+
+// The strings unit's number exports that a program with `uses` calls, in
+// order.
+fn numberExports(uses: NumberUses) -> List<str>:
+  mut out: List<str> = []
+  if uses.floats: now out.push("lsc_float_bytes")
+  // A failed parse's `ParseError` asks where the text stopped fitting
+  // (lower_floats.lsc, `parseFailed`).
+  if uses.parses:
+    now out.push("lsc_float_parse")
+    now out.push("lsc_float_parse_error")
+  if uses.int_parses:
+    now out.push("lsc_int_parse")
+    now out.push("lsc_int_parse_error")
+  if uses.radix_parses: now out.push("lsc_int_parse_radix")
+  if uses.wide: now out.push("lsc_int128_bytes")
+  if uses.int_formats: now out.push("lsc_int_format")
+  if uses.float_formats: now out.push("lsc_float_format")
+  out
+
+// The `NumberUses` of `program`'s nodes `ids`, and of the types `types`.
+// Whether a type holds a float is kept for each type the stretch asks of
+// (`holdsFloat`), so a stretch answers as the whole walk did: an answer that
+// a walk still under way gave false is only kept while no type the walk
+// asked of has held one, and then it is false too. Only a `method` or an
+// `optional-method-call` node formats or parses, so `ids` may be those
+// alone, ascending (`StretchNodes.calls`), or every node (`allNodes`); and
+// `floats` and `wide` are whether any of `types` holds a float or a 128-bit
+// integer, so `types` may be each node's (`nodeTypesOf`) or each type once
+// (`StretchNodes.types`): holdsInt128 on every node's type was most of this
+// walk's time (profile, Nov 22).
+fn numberUsesIn(program: Program, facts: TypeFacts, ids: List<int>, types: List<int>) -> NumberUses:
+  // numbers.lsc's float text, for a program with a value that holds a
+  // float at any depth (`holdsFloat`), its float and int parses with
+  // their errors' offsets, and its text of a 128-bit integer, for a
+  // program that holds one anywhere (lower_int128.lsc).
+  let floats = false
+  let parses = false
+  let int_parses = false
+  // Each other integer type's `parse`, and any with `radix:`
+  // (lower_floats.lsc, `intParseRadix`).
+  let radix_parses = false
+  let wide = false
+  // A number's labeled `text` (lower_floats.lsc, `textFormat`).
+  let int_formats = false
+  let float_formats = false
+  mut float_holders = Map<int, bool>()
+  for ty in types:
+    if not floats:
+      held = holdsFloat(facts, ty, mut float_holders)
+      if held: now floats = true
+    if not wide and holdsInt128(facts, ty): now wide = true
+  for id in ids:
+    node = program.nodes.get(id) ?: break
+    // `n?.text(radix: 16)` of an `int | null` formats as `n.text(radix: 16)`
+    // where `n` is not null (lower_typed.lsc, `lowerOptionalCall`), by its
+    // receiver's type without null (`methodReceiverType`). Before, only a
+    // method node counted, so a program whose only labeled `text` was a
+    // `?.` call was refused: "found no label for the runtime export
+    // `lsc_int_format`", or `lsc_float_format` (optional-calls-like-methods.lsc).
+    called = node.kind == "method" or node.kind == "optional-method-call"
+    if called and node.text.startsWith("$text:"):
+      if isFloat(facts, methodReceiverType(facts, node) ?: tyNever()):
+        now float_formats = true
+      else:
+        now int_formats = true
+    if node.kind == "method" and (node.text == "parse" or node.text == "fromText"):
+      receiver_id = node.kids.get(0) ?: -1
+      receiver = program.nodes.get(receiver_id) ?: noNode()
+      if receiver.text == "float64" or receiver.text == "float32": now parses = true
+      if parsed := intTypeId(receiver.text):
+        if parsed == tyInt() and node.kids.length() == 2:
+          now int_parses = true
+        elif not facts.types.has(receiver_id):
+          now radix_parses = true
+  NumberUses(
+    floats: floats
+    parses: parses
+    int_parses: int_parses
+    radix_parses: radix_parses
+    wide: wide
+    int_formats: int_formats
+    float_formats: float_formats
+  )
+
+// Whether a value of type `ty` can be a 128-bit integer: one, or a union
+// with one, as `int128.parse`'s `int128 | ParseError` is, whose text
+// lower_show.lsc writes through `lsc_int128_bytes` too.
+fn holdsInt128(facts: TypeFacts, ty: int) -> bool:
+  t = facts.env.info(ty)
+  if isInt128Info(t): return true
+  if t.kind != "union": return false
+  for part in t.parts:
+    if isInt128(facts, part.ty): return true
+  false
+
+// Whether a value of type `ty` can hold a float, whose text `print`,
+// `debugText` and `log.debug` write through `lsc_float_bytes`
+// (lower_show.lsc): a float, or a union, a list, a map, a tuple or a
+// struct that holds one at any depth, as the `float64 | ParseError` of
+// `float64.fromText(s)` does where no value of the program is a float
+// itself. `seen` keeps each type's answer, and is false for a
+// type being walked, so a recursive type ends.
+fn holdsFloat(facts: TypeFacts, ty: int, mut seen: Map<int, bool>) -> bool:
+  if known := seen.get(ty): return known
+  now seen[ty] = false
+  t = facts.env.info(ty)
+  let held = t.kind == "float"
+  if not held and t.kind != "closure":
+    for part in t.parts:
+      inner = holdsFloat(facts, part.ty, mut seen)
+      if inner: now held = true
+    if shape := facts.shapes.get(ty):
+      for field in shape.types:
+        inner = holdsFloat(facts, field, mut seen)
+        if inner: now held = true
+  now seen[ty] = held
+  held
+
+// The runtime units lsc2 links, by name, in the order their functions
+// follow the program's. The `scheduledUnits` come only into a scheduled
+// program, before the system unit and lsc2's own, whose exports of the
+// same symbols serve a program of one thread (lower_io.lsc,
+// `ownUnitSource`).
+fn unitNames() -> List<str>:
+  [
+    "strings"
+    "maps"
+    "sequences"
+    "bytes"
+    "ed25519"
+    "crypto"
+    "math"
+    "io"
+    "environment"
+    "file-locks"
+    "files"
+    "watch"
+    "capabilities"
+    "heap"
+    "worker"
+    "print"
+    "tasks"
+    "channels"
+    "services"
+    "core"
+    "resolver"
+    "stdio-status"
+    "keychain"
+    "scrub"
+    "secrets"
+    "system"
+    "lsc2"
+  ]
+
+// The tasks unit's exports that `program` calls itself, for its task and
+// channel forms (lower_tasks.lsc). Any of them schedules the program
+// (`isScheduled`).
+fn programTaskExports(program: Program, facts: TypeFacts) -> List<str>:
+  taskUnitExports(program, facts, "tasks")
+
+// Whether the tasks unit's scheduler runs the program's `main`: on Linux
+// and arm64 macOS it always does (`schedulesEveryProgram`). On another
+// target it does where the program calls an export of the tasks unit
+// (`wanted`, from `wantedExports`), one of its capability operations
+// (`capability`) is an export of the core unit of `units`, whose calls
+// park their task, as `clock.sleepMs` does, or of the tasks unit, as
+// `mem.stackBudget()` reads the stack budget that only a scheduled
+// program reserves, or of the file-locks unit, whose
+// `FileLock` the heap unit's release drops at its last reference, as it
+// drops the core unit's handles (`countHandle`), or of the files unit,
+// whose `FileHandle` it drops so too, and whose calls run on an I/O
+// thread (runtime/files.lsc, `lsc_system_call`), or of the watch unit,
+// whose waits are the core unit's event loop's (runtime/watch.lsc), or
+// where it reads a secret (`stdio.readSecret`), whose read runs on an I/O
+// thread, as lsc runs it, and whose cleanup before a fatal stop is the
+// heap unit's `lsc.terminal_hook`, or of the keychain unit, whose
+// call parks its task until the unit's thread has run it
+// (runtime/keychain.lsc, `keychainCall`), or where `schedule` asks for it
+// (`lsc2 --scheduled`).
+fn isScheduled(
+  wanted: Map<str, List<str>>
+  units: ExportIndex
+  capability: List<str>
+  schedule: bool
+  target: str
+) -> bool:
+  if schedule or schedulesEveryProgram(target): return true
+  if (wanted.get("tasks") ?: []).length() > 0: return true
+  // A secret read runs `lsc.read_secret` on an I/O thread, and
+  // its cleanup before a fatal stop is the heap unit's
+  // `lsc.terminal_hook`, which only a scheduled program links.
+  if capability.contains("lsc2.read_secret"):
+    return true
+  for symbol in capability:
+    owner = exporterIn(units, symbol, target)
+    if (
+      owner == "core"
+      or owner == "tasks"
+      or owner == "file-locks"
+      or owner == "files"
+      or owner == "watch"
+      or owner == "keychain"
+    ):
+      return true
+  false
+
+// Whether the tasks unit's scheduler runs every program built for
+// `target`, as the Rust lsc runs every program's `main`: as the first
+// task, on 8 KiB stack segments that grow within `--stack`, with a
+// checked entry on each function (stacks.lsc). So a recursion deeper than
+// the operating system's stack runs, and one deeper than `--stack` stops
+// with the line that names the stack budget, then SIGKILL, not SIGSEGV.
+// arm64 macOS too since an earlier fix: an unscheduled `main` there ran on the
+// operating system's stack, 8,176 KiB under the default `ulimit -s`, and
+// a deep recursion, lib/jsonpath's 600-deep jq `down`, died by SIGSEGV
+// with no line. A bare-metal program (`--target aarch64-none`) is
+// scheduled too: the boot stub's `lsc.entry` runs `osMain` as the
+// scheduler's first task, on the stack arena (heap.lsc, `bareEntryOps`),
+// as the Rust lsc's does.
+fn schedulesEveryProgram(target: str) -> bool:
+  (
+    target == "x86_64-linux"
+    or target == "arm64-linux"
+    or target == "arm64-macos"
+    or target == bareTarget()
+  )
+
+// The exports `main`'s error report calls (heap.lsc, `mainErrorRoute`).
+fn mainErrorExports(bare: bool) -> List<str>:
+  if bare: return ["lsc.print_lock", "lsc.print_unlock", "lsc.write_fd_held"]
+  ["lsc_main_error"]
+
+// `symbol` added to the exports wanted of unit `name`, once.
+fn wantOne(mut wanted: Map<str, List<str>>, name: str, symbol: str):
+  mut more = wanted.get(name) ?: []
+  if not more.contains(symbol):
+    now more.push(symbol)
+    now wanted[name] = more
+
+// The units that only a program the tasks unit's scheduler runs links:
+// runtime/heap.lsc, worker.lsc, print.lsc, tasks.lsc, channels.lsc,
+// services.lsc, the core unit, resolver.lsc and watch.lsc. A program that
+// is not scheduled, which no Linux, arm64 macOS or bare-metal build is
+// (`schedulesEveryProgram`), links none of them.
+fn scheduledUnits() -> List<str>:
+  ["heap", "worker", "print", "tasks", "channels", "services", "core", "resolver", "watch"]
+
+// The target whose functions unit `name` keeps in a build for `target`:
+// `target` itself, but on bare metal, where only the tasks unit, the
+// channels unit and the system unit (runtime/freestanding.lsc) have a
+// `none-arm64` side, the rest keep arm64 Linux's, as the Rust lsc compiled
+// them for its host: their system calls and locks then
+// reach runtime/freestanding.lsc's `lsc_sys_*` and lock
+// exports, which answer as Linux does. Wasm is the one
+// other exception: its scrub unit keeps arm64 Linux's
+// functions, so `nextStart` is the portable body, not x86's
+// assembly; every other unit keeps wasm's own target.
+fn bareUnitTarget(name: str, target: str) -> str:
+  // scrub's only target-specific function is nextStart: arm64's is pure
+  // LightScript, while x86's miss-path accelerator is assembly. Keep the
+  // portable body for wasm; other units still use the x86 syscall ABI.
+  if target == wasmTarget() and name == "scrub":
+    return "arm64-linux"
+  if target != bareTarget(): return target
+  if name == "tasks" or name == "channels" or name == "system": return target
+  "arm64-linux"
+
+// The units a bare-metal build (`--target aarch64-none`) links, as the
+// Rust lsc's freestanding build does: no worker threads,
+// capabilities, files or OS calls, and
+// runtime/freestanding.lsc as the system unit's functions.
+fn bareUnits() -> List<str>:
+  [
+    "strings"
+    "maps"
+    "sequences"
+    "bytes"
+    "heap"
+    "print"
+    "tasks"
+    "channels"
+    "services"
+    "stdio-status"
+    "scrub"
+    "system"
+    "lsc2"
+  ]
+
+// The exports `capability` names, for a scheduled
+// program on Linux or macOS: the print unit's `lsc.log_line` and
+// `lsc.log_bytes` become lsc2's own unit's `lsc2.log_line` and
+// `lsc2.log_bytes`, and a program with a `print` call wants
+// `lsc2.write_line` too (lower_io.lsc, `routedExport` and `printExport`).
+// Those write as the Rust lsc's programs write: each line whole under
+// the print unit's mutex, and a write that waits for a reader on an I/O
+// thread, so its task parks and its worker runs other tasks
+// (lower_io.lsc, `ownUnitSource`). Elsewhere, as for arm64-none,
+// `capability` as it is.
+fn routedSymbols(program: Program, capability: List<str>, target: str) -> List<str>:
+  if not (target.endsWith("-linux") or target.endsWith("-macos")): return capability
+  mut out: List<str> = []
+  for symbol in capability:
+    routed = routedExport(symbol) ?: symbol
+    if not out.contains(routed): now out.push(routed)
+  for node in program.nodes:
+    if node.kind == "call" and node.text == "print":
+      if not out.contains(printExport()): now out.push(printExport())
+      break
+  out
+
+// The tasks unit's exports that a scheduled program calls: its start's
+// `lsc_stack_init` and `lsc_scheduler_run`, each checked entry's slow
+// path's `lsc_stack_call` (stacks.lsc), each loop head's safe point's
+// `lsc_safe_point` (lower_tasks.lsc, `safePoint`), and the two that the
+// unit's own `rt.release` calls (lower_runtime.lsc, `releaseSegment`). A checked
+// entry tests the stack in place, as the unit's `lsc.tasks.stack_fits`
+// does, so it calls no function for that.
+fn taskExports() -> List<str>:
+  [
+    "lsc_stack_init"
+    "lsc_scheduler_run"
+    "lsc_stack_call"
+    "lsc_safe_point"
+    "lsc.tasks.stack_contains"
+    "lsc_stack_free_list"
+  ]
+
+// The tasks unit's safe point for `target`: bare metal's is
+// `lscbare_safe_point`, which reads the core's block (runtime/tasks.lsc).
+fn safePointExport(target: str) -> str:
+  if target == bareTarget(): return "lscbare_safe_point"
+  "lsc_safe_point"
+
+// The C functions that the runtime's units call only where the C library
+// is linked: each is `extern_weak` there, and null
+// where the C library is not linked. lsc2 links no C
+// library; lsc2's own unit gives `getenv` a body,
+// for a program that is not scheduled (`planUnits`).
+fn weakCLibrary() -> List<str>:
+  ["clock_gettime", "fflush", "getauxval", "getenv", "pthread_create", "pthread_join"]
+
+// The function an `@extern` of `weakCLibrary` that no unit exports links
+// to: none, so that a call of it calls address 0 and its address is null
+// (`relocated`).
+fn nullFunction() -> int:
+  -2
+
+// Unit `name` among the units that were read, or why it is missing.
+fn unitNamed(units: List<Unit>, name: str) -> Unit | codegen.CodegenError:
+  for unit in units:
+    if unit.name == name: return unit
+  codegen.CodegenError(message: f'${missingRuntime()} to read the ${name} unit from')
+
+// The name of the first unit that exports `symbol`, or null. It reads no
+// `@target`. On arm64-macos, runtime/io.lsc's `lsc.read_text_open` comes
+// before runtime/capabilities.lsc's macOS copy, which is what lsc2 wants:
+// the macOS copy calls the C library's realpath(3), which no lsc2 program
+// links, and io.lsc's resolves the path with system calls.
+fn exporterOf(units: List<Unit>, symbol: str) -> str | null:
+  for unit in units:
+    if exportsSymbol(unit, symbol): return unit.name
+  null
+
+// The name of the first unit that exports `symbol` for `target`, or null:
+// `exporterOf`, past a unit whose every `@export("symbol")` is followed by
+// an `@target` that leaves `target` out, since `checkedUnit` drops such a
+// function there. `env.cpuCount`'s `lsc_env_cpu_count` is runtime/io.lsc's
+// on Linux and runtime/tasks.lsc's on macOS.
+// On bare metal each unit is read for its own target (`bareUnitTarget`).
+fn exporterOn(units: List<Unit>, symbol: str, target: str) -> str | null:
+  marker = f'@export("${symbol}")\n'
+  for unit in units:
+    named = f'"${unitTarget(bareUnitTarget(unit.name, target))}"'
+    for file in unit.files:
+      text = file.text
+      let from = 0
+      while found := text.indexOf(marker, from: from):
+        start = found.add(marker.length(), saturate)
+        now from = start
+        end = text.indexOf("\n", from: start) ?: text.length()
+        line = text.slice(start, end) ?: ""
+        if not line.startsWith("@target(") or line.contains(named): return unit.name
+  null
+
+// One `@export("symbol")` line of a unit's file: the unit's index in the
+// list `exportIndex` read, and the line after it.
+struct ExportSite:
+  unit: int
+  next: str
+
+// Each symbol the units export, with its `@export` lines in the units'
+// order, then their files', then the text's: what `exporterOn` would scan
+// the units' texts for, read once. An edit build asks a few hundred
+// symbols of about 2 MB of runtime source, and scanning it once for each
+// took about 0.2 s of the units phase.
+struct ExportIndex:
+  units: List<Unit>
+  sites: Map<str, List<ExportSite>>
+
+// The `ExportIndex` of `units`: each `@export("name")` that a newline
+// follows, as `exporterOn`'s marker matches it.
+fn exportIndex(units: List<Unit>) -> ExportIndex:
+  opener = "@export(\""
+  mut sites = Map<str, List<ExportSite>>()
+  let at = 0
+  for unit in units:
+    for file in unit.files:
+      text = file.text
+      let from = 0
+      while found := text.indexOf(opener, from: from):
+        start = found.add(opener.length(), saturate)
+        now from = start
+        close = text.indexOf("\"", from: start) ?: break
+        name = text.slice(start, close) ?: ""
+        if (text.slice(close, close.add(3, saturate)) ?: "") != "\")\n": continue
+        line_start = close.add(3, saturate)
+        line_end = text.indexOf("\n", from: line_start) ?: text.length()
+        mut more = sites.get(name) ?: []
+        now more.push(ExportSite(unit: at, next: text.slice(line_start, line_end) ?: ""))
+        now sites[name] = more
+    now at = at.add(1, saturate)
+  ExportIndex(units: units, sites: sites)
+
+// `exporterOn(index.units, symbol, target)`, from the index: the first
+// unit with an `@export` of `symbol` that no `@target` leaving `target`
+// out follows. A symbol with a quote or a newline, which no unit's
+// `@export` names, is scanned for as `exporterOn` does.
+fn exporterIn(index: ExportIndex, symbol: str, target: str) -> str | null:
+  if symbol.contains("\"") or symbol.contains("\n"): return exporterOn(index.units, symbol, target)
+  for site in index.sites.get(symbol) ?: []:
+    unit = index.units.get(site.unit) ?: continue
+    named = f'"${unitTarget(bareUnitTarget(unit.name, target))}"'
+    if not site.next.startsWith("@target(") or site.next.contains(named): return unit.name
+  null
+
+// How many of `plan`'s functions are the unit's own: all but its
+// `@extern` functions, which come last.
+fn ownCount(plan: UnitPlan) -> int:
+  plan.program.funcs.length().sub(plan.externs.length(), saturate)
+
+// What `linkWithUnits` makes: the code; the function each runtime unit
+// export the program wants is, by symbol; and where the units' functions
+// start and end. The program's own functions come before the units', and
+// heap.lsc's helpers and the functions lsc2 makes after them.
+struct LinkedProgram:
+  code: codegen.Code
+  exports: Map<str, int>
+  units: int
+  helpers: int
+
+// `program`'s ops, with the functions of each runtime unit that it calls
+// linked in, for `target`, and the exports and the units' place in the
+// code (`LinkedProgram`). `units` are the units that were read: each
+// unit's functions follow the program's and the units' before it, and
+// heap.lsc's helpers follow the last. A unit's `@extern` function calls
+// the export of its symbol in another unit, which that unit then makes
+// too. `budgets` are the build's `--memory`
+// and `--stack` (heap.lsc, `Budgets`).
+//
+// Every program for Linux is scheduled, and one for arm64 macOS where it
+// wants an export of the tasks unit or a capability operation's export of
+// the core or the tasks unit, or where `schedule` asks for it (`lsc2
+// --scheduled`; `isScheduled`). Then, as in the Rust lsc's programs, the
+// tasks unit's scheduler runs `main` as the first task, after the system
+// unit's `lsc.start`, the io unit's
+// `lsc_stdio_fill`, the heap unit's `lsc.init` and `lsc_stack_init`
+// (heap.lsc, `startOps`), and the program's functions get checked entries
+// (stacks.lsc).
+//
+// With `inline`, each call of a small leaf function, the program's or a
+// unit's, becomes a copy of its ops (compiler/codegen/inline.lsc), before
+// the checked entries are made, so none is copied into an entry or an
+// adapter, and each entry's bound covers the values its body gained (the
+// pass refuses code whose entries are made, `Code.entries`); `lsc2
+// --inline off` turns it off.
+fn linkWithUnits[task](
+  program: Program
+  bindings: Bindings
+  target: str
+  read: List<Unit>
+  schedule: bool
+  budgets: Budgets
+  places: SourcePlaces
+  inline: bool
+) -> LinkedProgram | codegen.CodegenError:
+  planned <= planUnits(program, bindings, target, read, schedule, budgets)!
+  await linkPlanned(program, bindings, planned, target, budgets, places, inline)
+
+// The runtime units `program` reaches, each planned for the exports
+// wanted of it (`planChecked`), as `linkWithUnits` plans them: the plans
+// by unit name, the exports wanted of each unit, and whether the program
+// is scheduled.
+struct PlannedUnits:
+  plans: Map<str, UnitPlan>
+  wanted: Map<str, List<str>>
+  scheduled: bool
+
+// The first half of `linkWithUnits`: the units `program` reaches, from
+// the units that were read, planned (`askUnits`, then `planAsked`).
+fn planUnits[task](
+  program: Program
+  bindings: Bindings
+  target: str
+  read: List<Unit>
+  schedule: bool
+  budgets: Budgets
+) -> PlannedUnits | codegen.CodegenError:
+  ask <= askUnits(program, bindings, target, read, schedule)!
+  await planAsked(ask, target, budgets, noEmbeddedUnits())
+
+// What `program` asks of the runtime units, before any is planned: the
+// exports wanted of each unit, by name, whether the program is scheduled,
+// and the units it links, of those that were read. The units' functions
+// follow from it alone (`planAsked`, `lowerDone`), with the target and
+// the budgets, so the unit cache keys it (units_cache.lsc).
+struct UnitAsk:
+  wanted: Map<str, List<str>>
+  scheduled: bool
+  units: List<Unit>
+
+// The walks of the whole program that `askUnits` reads: each unit's
+// wanted exports, by `unitNames`' order, then the capability
+// operations', the handles', a select's looks, the ed25519 ops', the
+// crypto engines' and the error traces' exports. Each is a pure function
+// of the program, so running them at once gives what running them one
+// after another gave. An edit build of a large program spent about 0.25 s of its
+// `units` phase in them, one after another.
+// `programExports` runs each other unit's `wantedExports`, the strings unit's
+// text calls and character classes, a select's looks, the ed25519 ops',
+// the crypto engines' and the error traces' as tasks of their own; the
+// capability operations', the handles', the bytes unit's, the tasks and
+// channels units' and the strings unit's numbers come from its stretches
+// (`scanStretch`).
+struct ProgramExports:
+  wanted: List<List<str>>
+  capability: List<str>
+  handles: List<str>
+  looks: List<str>
+  ed25519: List<str>
+  crypto: List<str>
+  traces: List<str>
+
+fn programExports[task](program: Program, bindings: Bindings) -> ProgramExports:
+  facts = bindings.facts
+  checked = bindings.checked
+  // The five longest walks, the capability operations', the handles', the
+  // bytes unit's, the tasks and channels units' and the strings unit's
+  // numbers', each walk one node at a time, so each is run over stretches
+  // of the nodes in tasks (`scanStretch`) and joined in order. Each was
+  // one task over all the nodes, the longest about 60 ms of an edit build
+  // of a large program, with most of the cores idle. Each stretch's
+  // nodes that a walk reads, listed in one pass of its nodes
+  // (`stretchNodes`), so no walk loads every node again: each walk loaded
+  // and tested all of them, 0.7 to 1.4 million in a tool test's build, 90
+  // to 230 ms a walk (profile, Nov 22).
+  stretches = nodeStretches(program.nodes.length(), exportStretch())
+  ticker = tickerNodes(facts)
+  mut listing: List<Task<StretchNodes>> = []
+  for stretch in stretches:
+    now listing.push(task stretchNodes(program, facts, ticker, stretch))
+  // The strings unit's exports are three walks (`stringsWanted`): its
+  // text calls and character classes are tasks of their own here, its
+  // numbers come from the stretches, and they are joined below as
+  // `wantedExports` joins them. The bytes, tasks and channels units' come
+  // from the stretches too.
+  no_symbols: List<str> = []
+  mut wanting: List<Task<List<str>>> = []
+  for name in unitNames():
+    if name == "strings" or name == "bytes" or name == "tasks" or name == "channels":
+      now wanting.push(task unitPlaceholder(no_symbols))
+    else:
+      now wanting.push(task wantedExports(program, facts, name))
+  looks = task selectLookExports(program, facts, checked)
+  ed25519 = task ed25519Exports(program, facts)
+  crypto = task cryptoExports(program, facts)
+  traces = task traceExports(program, facts)
+  listed <= listing
+  mut scanning: List<Task<StretchScan>> = []
+  for nodes in listed:
+    now scanning.push(task scanStretch(program, facts, checked, nodes))
+  calls = allCalls(listed)
+  text_calls = task stringsTextCalls(program, facts, calls)
+  char_class = task stringsCharClass(program, facts, calls)
+  scans <= scanning
+  joined = joinScans(program, scans)
+  wanted_each <= wanting
+  text_symbols <= text_calls
+  has_char_class <= char_class
+  mut wanted = wanted_each
+  let at = 0
+  for name in unitNames():
+    if at >= 0 and at < wanted.length():
+      if name == "strings":
+        now wanted[at] = stringsWanted(text_symbols, has_char_class, joined.numbers)
+      elif name == "bytes":
+        now wanted[at] = joined.bytes
+      elif name == "tasks" or name == "channels":
+        now wanted[at] = taskUnitSymbols(joined.tasks, name)
+    now at = at.add(1, saturate)
+  capability_symbols = joined.capability
+  handle_symbols = joined.handles
+  look_symbols <= looks
+  ed25519_symbols <= ed25519
+  crypto_symbols <= crypto
+  trace_symbols <= traces
+  ProgramExports(
+    wanted: wanted
+    capability: capability_symbols
+    handles: handle_symbols
+    looks: look_symbols
+    ed25519: ed25519_symbols
+    crypto: crypto_symbols
+    traces: trace_symbols
+  )
+
+// `symbols`: the place among `programExports`' tasks of a unit whose
+// exports other tasks give: the strings unit's its own two and the
+// stretches, and the bytes, tasks and channels units' the stretches
+// (`scanStretch`).
+fn unitPlaceholder(symbols: List<str>) -> List<str>:
+  symbols
+
+// The most nodes one of `programExports`' stretches scans. A large program has about
+// 240,000 nodes, so about 30 stretches of a few ms each.
+fn exportStretch() -> int:
+  8192
+
+// A stretch of a program's nodes, from `first` to `end`.
+struct NodeStretch:
+  first: int
+  end: int
+
+// `count` nodes in stretches of at most `most`, in order; one empty
+// stretch where there are none, so a join always has a part.
+fn nodeStretches(count: int, most: int) -> List<NodeStretch>:
+  mut out: List<NodeStretch> = []
+  let first = 0
+  while first < count:
+    end = first.add(most.max(1), saturate).min(count)
+    now out.push(NodeStretch(first: first, end: end))
+    now first = end
+  if out.length() == 0: now out.push(NodeStretch(first: 0, end: 0))
+  out
+
+// What the walks that `programExports` runs over stretches find in one:
+// the capability operations' exports (`capabilityOpsIn`), the handles'
+// (`handleExportsIn`), the bytes unit's (`bytesExportsIn`), the task and
+// channel forms (`taskFormsIn`) and the numbers (`numberUsesIn`).
+struct StretchScan:
+  capability: List<str>
+  handles: List<str>
+  bytes: List<str>
+  tasks: TaskForms
+  numbers: NumberUses
+
+// The walks over a stretch's nodes `nodes` (`stretchNodes`), or over every
+// node of it where `nodes` is `everyNodeOf(facts, stretch)`.
+fn scanStretch(
+  program: Program
+  facts: TypeFacts
+  checked: Checked
+  nodes: StretchNodes
+) -> StretchScan:
+  StretchScan(
+    capability: capabilityOpsIn(program, checked, facts, nodes.calls)
+    handles: handleExportsIn(program, facts, checked, nodes.marked)
+    bytes: bytesExportsIn(program, facts, nodes.marked)
+    tasks: taskFormsIn(program, facts, nodes.marked)
+    numbers: numberUsesIn(program, facts, nodes.calls, nodes.types)
+  )
+
+// The nodes of a stretch that `programExports`' walks read, each list
+// ascending, as `stretchNodes` finds them: `calls`, its `method`,
+// `optional-method-call` and `capability` nodes (the capability
+// operations', the strings unit's and the numbers' walks read only those); `marked`, those and its
+// nodes of `markedKind` or that the checker resolved to a Ticker's or a
+// Semaphore's operation (the handles', the bytes unit's and the task
+// forms' walks read only those); and `types`, its nodes' types, each once,
+// with `tyNever()` for a node with none (the numbers' walk).
+struct StretchNodes:
+  calls: List<int>
+  marked: List<int>
+  types: List<int>
+
+// The kinds of node, besides the calls, that the handles' walk
+// (`handleExportsIn`: fields), the bytes unit's (`bytesBuiltAt`: a
+// `Bytes` literal or call) and the task forms' (`taskFormsIn`) read.
+fn markedKind(k: str) -> bool:
+  (
+    k == "call"
+    or k == "field"
+    or k == "optional-field"
+    or k == "struct-lit"
+    or k == "task"
+    or k == "then"
+    or k == "wait-bind"
+    or k == "tasks"
+    or k == "channel"
+    or k == "select"
+    or k == "wait"
+    or k == "await"
+  )
+
+// The nodes the checker resolved to a Ticker's or a Semaphore's
+// operation, whatever their kind, which the task forms' walk reads
+// (`tickerSemaphoreSymbols`).
+fn tickerNodes(facts: TypeFacts) -> Map<int, bool>:
+  mut out = Map<int, bool>()
+  for (id, resolved) in facts.methods.entries():
+    if tickerSemaphoreSymbols(resolved).length() > 0: now out[id] = true
+  out
+
+// `stretch`'s `StretchNodes`, in one pass of its nodes.
+fn stretchNodes(
+  program: Program
+  facts: TypeFacts
+  ticker: Map<int, bool>
+  stretch: NodeStretch
+) -> StretchNodes:
+  mut calls: List<int> = []
+  mut marked: List<int> = []
+  mut types: List<int> = []
+  mut seen_types = Map<int, bool>()
+  any_ticker = ticker.length() > 0
+  let id = stretch.first
+  while id < stretch.end:
+    node = program.nodes.get(id) ?: break
+    k = node.kind
+    if k == "method" or k == "optional-method-call":
+      now calls.push(id)
+      now marked.push(id)
+    elif k == "capability":
+      // An `fs` narrowing in a call's list calls the io unit's pin
+      // (lower_io.lsc, `capabilityOpsIn`).
+      now calls.push(id)
+    elif markedKind(k) or (any_ticker and ticker.has(id)):
+      now marked.push(id)
+    ty = facts.types.get(id) ?: tyNever()
+    if not seen_types.has(ty):
+      now seen_types[ty] = true
+      now types.push(ty)
+    now id = id.add(1, saturate)
+  StretchNodes(calls: calls, marked: marked, types: types)
+
+// Every node of `stretch`, in each list, and each node's type in order:
+// what the walks read before `stretchNodes`, which the tests hold it to
+// (export_stretches.test.lsc).
+fn everyNodeOf(facts: TypeFacts, stretch: NodeStretch) -> StretchNodes:
+  mut ids: List<int> = []
+  let id = stretch.first
+  while id < stretch.end:
+    now ids.push(id)
+    now id = id.add(1, saturate)
+  StretchNodes(calls: ids, marked: ids, types: nodeTypesOf(facts, ids))
+
+// The ids from 0 up to, not including, `count`: every node of a program
+// of `count` nodes, which
+// the whole walks (`capabilityExports`, `handleExports`, `bytesExports`,
+// `taskSymbols`, `stringsNumbers`) read.
+fn allNodes(count: int) -> List<int>:
+  mut ids: List<int> = []
+  let id = 0
+  while id < count:
+    now ids.push(id)
+    now id = id.add(1, saturate)
+  ids
+
+// Each of nodes `ids`' types, in order, `tyNever()` for one with none.
+fn nodeTypesOf(facts: TypeFacts, ids: List<int>) -> List<int>:
+  mut out: List<int> = []
+  for id in ids:
+    now out.push(facts.types.get(id) ?: tyNever())
+  out
+
+// The stretches' `calls`, in order: every call of the program, ascending.
+fn allCalls(listed: List<StretchNodes>) -> List<int>:
+  mut out: List<int> = []
+  for nodes in listed:
+    for id in nodes.calls:
+      now out.push(id)
+  out
+
+// The stretches' walks joined, as one walk of all the nodes gives them:
+// `capabilityExports`, `handleExports`, `bytesExports`, `taskSymbols` and
+// `stringsNumbers`.
+struct JoinedScans:
+  capability: List<str>
+  handles: List<str>
+  bytes: List<str>
+  tasks: List<str>
+  numbers: List<str>
+
+// `scans`, in the order of their stretches, joined. Each walk's exports
+// are each node's, in order, each kept where it is first, so the
+// stretches' lists, each so, joined in order with each kept where it is
+// first, are the whole walk's (`firstOfEach`).
+fn joinScans(program: Program, scans: List<StretchScan>) -> JoinedScans:
+  mut capability: List<List<str>> = []
+  mut handles: List<List<str>> = []
+  mut bytes: List<List<str>> = []
+  mut tasks: List<TaskForms> = []
+  mut numbers: List<NumberUses> = []
+  for scan in scans:
+    now capability.push(scan.capability)
+    now handles.push(scan.handles)
+    now bytes.push(scan.bytes)
+    now tasks.push(scan.tasks)
+    now numbers.push(scan.numbers)
+  JoinedScans(
+    capability: capabilityExportsOf(program, firstOfEach(capability))
+    handles: firstOfEach(handles)
+    bytes: firstOfEach(bytes)
+    tasks: taskSymbolsOf(program, joinTaskForms(tasks))
+    numbers: numberExports(joinNumberUses(numbers))
+  )
+
+// The texts of `lists`, in order, each kept where it is first.
+fn firstOfEach(lists: List<List<str>>) -> List<str>:
+  mut seen = Map<str, bool>()
+  mut out: List<str> = []
+  for texts in lists:
+    for text in texts:
+      if seen.has(text): continue
+      now seen[text] = true
+      now out.push(text)
+  out
+
+// What `program` asks of the units `read` (`UnitAsk`).
+fn askUnits[task](
+  program: Program
+  bindings: Bindings
+  target: str
+  read: List<Unit>
+  schedule: bool
+) -> UnitAsk | codegen.CodegenError:
+  walked <= programExports(program, bindings)
+  mut wanted = Map<str, List<str>>()
+  let at = 0
+  for name in unitNames():
+    now wanted[name] = walked.wanted.get(at) ?: []
+    now at = at.add(1, saturate)
+  // The core unit's exports that a `Stream`'s or a `Listener`'s methods
+  // call come with the capability operations'.
+  mut capability = walked.capability
+  for symbol in walked.handles:
+    if not capability.contains(symbol): now capability.push(symbol)
+  // A select's Watch and signals arms look through the timed `next`
+  // (lower_select.lsc, `selectLookExports`).
+  for symbol in walked.looks:
+    if not capability.contains(symbol): now capability.push(symbol)
+  // L3.5: a program that registers a cleanup sets the list up at its start
+  // and runs it at its end (lower_io.lsc, `cleanupExports`).
+  for symbol in cleanupExports(program, capability):
+    if not capability.contains(symbol): now capability.push(symbol)
+  // A program that can start a contained child sweeps, at its end, the
+  // containments that its Processes' releases left to a worker
+  // (runtime/processes.lsc, `lsc.contain_exit_sweep`; heap.lsc,
+  // `startRest`).
+  contains = capability.contains("lsc_process_start_contained")
+  settings = capability.contains("lsc_process_start_settings")
+  if (contains or settings) and not capability.contains("lsc.contain_exit_sweep"):
+    now capability.push("lsc.contain_exit_sweep")
+  scheduled = isScheduled(wanted, exportIndex(read), capability, schedule, target)
+  // Scrub-on-write: a scheduled program with no cleanup, whose `main` does
+  // not hold `signals`, makes the same catch with an empty list
+  // (runtime/cleanups.lsc, `lsc_cleanups_init_scrub`), which does nothing
+  // while the switch is off, so a held line goes out at a signal. A
+  // program that is not scheduled, or bare metal's, links no core unit,
+  // and stays among scrub-on-write's documented gaps.
+  if (
+    scheduled
+    and target != bareTarget()
+    and not capability.contains("lsc_cleanups_init")
+    and not capability.contains("lsc_cleanups_exit")
+    and not takesCapability(program, "signals")
+  ):
+    now capability.push("lsc_cleanups_init_scrub")
+  // A scheduled program's text reads and writes call the io unit's
+  // whole operations, which wait for a FIFO's other end on the core
+  // unit's event loop (lower_io.lsc, `textOperation`).
+  if scheduled:
+    for symbol in loopedTextExports(capability):
+      if not capability.contains(symbol): now capability.push(symbol)
+  // A program that is not scheduled links none of `scheduledUnits`, so
+  // each `@extern` goes to the unit it went to before them.
+  // A bare-metal build links only the units the Rust lsc's freestanding
+  // build links (`bareUnits`).
+  bare = target == bareTarget()
+  mut units: List<Unit> = []
+  for unit in read:
+    // The boot stub is assembly, which the image's link reads (image.lsc).
+    if unit.name == bootStubUnit():
+      continue
+    if bare and not bareUnits().contains(unit.name): continue
+    if scheduled or not scheduledUnits().contains(unit.name): now units.push(unit)
+  // `main`'s error report (heap.lsc, `mainErrorOps`): every hosted build
+  // writes it whole through the io unit's `lsc_main_error`, on a system
+  // stack; bare metal, which links no io unit, through the print unit's
+  // mutex and held write. A program with `main` whose link lacks its
+  // route is refused, never written raw or unlocked.
+  if (wanted.get("stdio-status") ?: []).length() > 0:
+    route_unit = if bare: "print" else: "io"
+    for symbol in mainErrorExports(bare):
+      if exporterOf(units, symbol) != route_unit:
+        return codegen.missing(
+          f'the ${route_unit} unit\'s export `${symbol}`, which `main`\'s error report writes through'
+        )
+      wantOne(mut wanted, route_unit, symbol)
+  if scheduled:
+    if exporterOf(units, "lsc_scheduler_run") != "tasks":
+      return codegen.missing("runtime/tasks.lsc's scheduler")
+    for symbol in taskExports():
+      wantOne(
+        mut wanted
+        "tasks"
+        if symbol == "lsc_safe_point": safePointExport(target) else: symbol
+      )
+    if bare:
+      // The boot stub calls `lsc.entry`, which flushes print's buffer at
+      // the end (bare.lsc, `bareEntryOps`).
+      wantOne(mut wanted, "system", "fflush")
+      // lsc2's heap helpers' system calls, which call these on bare
+      // metal (bare.lsc, `bareStubLinked`).
+      for symbol in bareSystemExports():
+        wantOne(mut wanted, "system", symbol)
+      // The `arch` operations' runtime functions: runtime/freestanding.lsc's
+      // and the tasks unit's `lscbare_start_core` (lower_arch.lsc).
+      for symbol in archExports(bindings.facts):
+        owner = (
+          exporterOf(units, symbol)
+          ?: return codegen.missing(f'the export `${symbol}` in runtime/')
+        )
+        wantOne(mut wanted, owner, symbol)
+    else:
+      wantOne(mut wanted, "heap", "lsc.init")
+      wantOne(mut wanted, "system", "lsc.start")
+      // The start fills a closed descriptor 0, 1 or 2 first (heap.lsc,
+      // `startOps`).
+      wantOne(mut wanted, "io", "lsc_stdio_fill")
+    // A service's runner is a task, which the services unit spawns and
+    // sends each request to (lower_services.lsc).
+    if bindings.facts.env.services.length() > 0:
+      wantOne(mut wanted, "services", "lsc.service_new")
+      wantOne(mut wanted, "services", "lsc.service_call")
+  elif (wanted.get("stdio-status") ?: []).length() > 0:
+    // A program with `main` that is not scheduled fills a closed
+    // descriptor 0, 1 or 2 too, before `main` (heap.lsc,
+    // `stdioStatusOps`), so a write to it is not a failed write of
+    // standard output or error.
+    wantOne(mut wanted, "io", "lsc_stdio_fill")
+  // The exports of the capability operations, of the `ed25519` ops
+  // (lower_ed25519.lsc) and of the `crypto` engines (lower_crypto.lsc),
+  // each wanted of the unit that has it: runtime/io.lsc,
+  // runtime/environment.lsc or the core unit; runtime/ed25519.lsc,
+  // `lsc_system_call` and lsc2's own key drop; the crypto unit. A
+  // scheduled program's `print` lines and log writes go through lsc2's
+  // own unit (`routedSymbols`).
+  mut owned = if scheduled: routedSymbols(program, capability, target) else: capability
+  for symbol in walked.ed25519:
+    now owned.push(symbol)
+  for symbol in walked.crypto:
+    now owned.push(symbol)
+  // `hash.sha256`'s whole blocks, where the target has SHA-256
+  // instructions (lower_crypto.lsc, `lowerSha256Fold`): the bytes unit's.
+  if foldsInHardware(program, target):
+    now owned.push(sha256FoldEntry())
+  // An `IoError`'s kind code, from lsc2's own unit (lower_io.lsc, `ioErrorValue`).
+  if buildsIoError(capability):
+    now owned.push("lsc2.io_kind_code")
+  // L3.3: the error traces' add, `main`'s report of one and `e.trace()`,
+  // from lsc2's own unit (lower_traces.lsc).
+  for symbol in walked.traces:
+    now owned.push(symbol)
+  // L3.5: the copy of a narrowed capability that `fs.removeOnExit` keeps
+  // until the exit, from lsc2's own unit (lower_io.lsc, `lowerRemoveOnExit`).
+  if capability.contains("lsc_cleanup_remove"):
+    now owned.push("lsc2.cap_copy")
+  // `stdio.readSecret`'s entry runs through `lsc_system_call`, on an
+  // I/O thread where the program is scheduled (lower_io.lsc,
+  // `lowerReadSecret`).
+  if capability.contains("lsc2.read_secret"):
+    now owned.push("lsc_system_call")
+  exported = exportIndex(units)
+  // The stops past a length limit that name their cause, as `a +
+  // b`'s and a push's, call `lsc.stop_line` (lower_list_methods.lsc,
+  // `stopWithLine`): one call a site, where an inline write of the line
+  // at each `+` made lsc2 itself 4 MB larger. Where the target's runtime
+  // has none, each stop writes its line in line.
+  if exporterIn(exported, "lsc.stop_line", target) is str:
+    now owned.push("lsc.stop_line")
+  for symbol in owned:
+    owner = (
+      exporterIn(exported, symbol, target)
+      ?: return codegen.missing(f'the export `${symbol}` in runtime/')
+    )
+    mut more = wanted.get(owner) ?: []
+    if not more.contains(symbol):
+      now more.push(symbol)
+      now wanted[owner] = more
+  UnitAsk(wanted: wanted, scheduled: scheduled, units: units)
+
+// The units that `ask` reaches, planned. Each unit's check is decoded
+// from `embedded` where the executable carries it for these files
+// (embedded_units.lsc, `checkedOrEmbedded`), else made.
+fn planAsked[task](
+  ask: UnitAsk
+  target: str
+  budgets: Budgets
+  embedded: EmbeddedUnits
+) -> PlannedUnits | codegen.CodegenError:
+  mut wanted = ask.wanted
+  units = ask.units
+  exports = exportIndex(units)
+  scheduled = ask.scheduled
+  // A program whose heap trims reads its kill switch, LSC_HEAP_TRIM,
+  // through `lsc.environment_value` (heap.lsc, `heapTrims`), so it links
+  // it whether or not its own code reads the environment; so does a
+  // scheduled one whose `tryAlloc` has the cached front, for
+  // LSC_TRY_ALLOC_CACHE (heap.lsc, `tryCacheSwitched`).
+  if heapTrims(target, budgets) or (scheduled and tryCacheSwitched(target, budgets)):
+    owner = (
+      exporterIn(exports, "lsc.environment_value", target)
+      ?: return codegen.missing(
+        "the export `lsc.environment_value` in runtime/, which the heap's trims and cached tryAlloc read their kill switches through"
+      )
+    )
+    wantOne(mut wanted, owner, "lsc.environment_value")
+  // Each unit wanted so far is parsed and checked once, each in a task of
+  // its own; a unit first wanted later is checked when the loop below
+  // first plans it. A unit's error waits until the loop plans that unit,
+  // so the error is the first the loop meets, as when each unit was
+  // checked as it was planned.
+  mut checked = Map<str, CheckedUnit>()
+  mut failed = Map<str, codegen.CodegenError>()
+  mut checking: List<str> = []
+  mut handles: List<Task<CheckedUnit | codegen.CodegenError>> = []
+  for name in unitNames():
+    if (wanted.get(name) ?: []).length() == 0: continue
+    now checking.push(name)
+    now handles.push(task checkedOrEmbedded(units, name, target, embedded))
+  results <= handles
+  let at = 0
+  for name in checking:
+    one = results.get(at) ?: return codegen.missing(f'the unit `${name}` checked')
+    now at = at.add(1, saturate)
+    if one is CheckedUnit: now checked[name] = one else: now failed[name] = one
+  // Each unit is planned for the exports wanted of it, and planned again
+  // when another unit's `@extern` wants one more, until none does.
+  mut plans = Map<str, UnitPlan>()
+  mut planned = Map<str, int>()
+  let changed = true
+  while changed:
+    now changed = false
+    for name in unitNames():
+      want = wanted.get(name) ?: []
+      if want.length() == 0 or (planned.get(name) ?: -1) == want.length(): continue
+      if not checked.has(name) and not failed.has(name):
+        one <= checkedOrEmbedded(units, name, target, embedded)
+        if one is CheckedUnit: now checked[name] = one else: now failed[name] = one
+      bad = failed.get(name)
+      if bad is codegen.CodegenError: return bad
+      unit = checked.get(name) ?: return codegen.missing(f'the unit `${name}` checked')
+      plan = planChecked(unit, want, name, target, budgets)!
+      now plans[name] = plan
+      now planned[name] = want.length()
+      for symbol in plan.externs:
+        // The C library's functions that the runtime calls only where it
+        // is linked are null in a scheduled program, which links none.
+        // `getenv` is too, though lsc2's own unit has one: that one reads
+        // the environment the startup function keeps, which runs in the
+        // first task, after the scheduler has read LSC_CPU_WORKERS. With
+        // it null, runtime/linux.lsc's `lsc.environment_value` reads what
+        // `lsc.start` recorded first, as in the Rust lsc's programs.
+        // A unit's export for another target, such as
+        // runtime/freestanding.lsc's `fflush` for bare metal, is no unit's
+        // here (`exporterOn`).
+        if scheduled and weakCLibrary().contains(symbol):
+          if symbol == "getenv" or exporterIn(exports, symbol, target) == null: continue
+        // On bare metal, the boot stub's routines are the `@extern`s that
+        // no unit exports: the image's link finds them (bare.lsc,
+        // `bareStubFunctions`).
+        if target == bareTarget() and bareStubFunctions().contains(symbol):
+          continue
+        // lsc2's heap's `trimIdle`, which no unit exports: the link takes
+        // the helper (`linkUnits`; heap.lsc, `trimIdleHelper`).
+        if symbol == "lsc.heap_trim_idle" or symbol == "lsc.heap_lock_nap":
+          continue
+        owner = (
+          exporterIn(exports, symbol, target)
+          ?: return codegen.missing(f'the export `${symbol}` in runtime/')
+        )
+        mut more = wanted.get(owner) ?: []
+        // lsc2's own `getenv` reads the environment that the startup
+        // function hands `lsc2_keep_environment` (lower_io.lsc).
+        mut adding = [symbol]
+        if symbol == "getenv": now adding.push("lsc2_keep_environment")
+        for added in adding:
+          if not more.contains(added):
+            now more.push(added)
+            now changed = true
+        now wanted[owner] = more
+  PlannedUnits(plans: plans, wanted: wanted, scheduled: scheduled)
+
+// The second half of `linkWithUnits`: `program`'s ops, with the
+// functions of each of `planned`'s units linked in, and with `inline`
+// its small leaf functions inlined, with the exports and the units' place
+// in the code (`LinkedProgram`).
+fn linkPlanned[task](
+  program: Program
+  bindings: Bindings
+  planned: PlannedUnits
+  target: str
+  budgets: Budgets
+  places: SourcePlaces
+  inline: bool
+) -> LinkedProgram | codegen.CodegenError:
+  done <= lowerDone(
+    program
+    bindings
+    planned.scheduled
+    unitsDone(planned)
+    target
+    budgets
+    places
+    inline
+    false
+    noReuse()
+    null
+    false
+  )!
+  done.linked
+
+// One unit as the program links it: its name; the exports wanted of it;
+// its plan's export functions (`UnitPlan.exports`) and `@extern` symbols;
+// how many of its functions are its own (`ownCount`) and how many it has;
+// and its plan where this build planned it, or its ops (`lowerParts`)
+// where they are lowered or came from the unit cache.
+struct UnitDone:
+  name: str
+  want: List<str>
+  exports: Map<str, int>
+  externs: List<str>
+  own: int
+  count: int
+  plan: UnitPlan | null
+  parts: Lowered | null
+
+// `planned`'s units, in the order of `unitNames`, each with its plan.
+fn unitsDone(planned: PlannedUnits) -> List<UnitDone>:
+  mut done: List<UnitDone> = []
+  for name in unitNames():
+    plan = planned.plans.get(name) ?: continue
+    now done.push(
+      UnitDone(
+        name: name
+        want: planned.wanted.get(name) ?: []
+        exports: plan.exports
+        externs: plan.externs
+        own: ownCount(plan)
+        count: plan.program.funcs.length()
+        plan: plan
+        parts: null
+      )
+    )
+  done
+
+// Where `program`'s calls of `done`'s exports go: each unit's functions
+// after the program's own and the units' before it (`UnitSlots`).
+fn unitSlotsOf(program: Program, done: List<UnitDone>) -> UnitSlots | codegen.CodegenError:
+  mut exports = Map<str, int>()
+  let base = program.funcs.length()
+  for unit in done:
+    for symbol in unit.want:
+      index = unit.exports.get(symbol) ?: return codegen.missing(f'the export `${symbol}`')
+      now exports[symbol] = base.add(index, saturate)
+    now base = base.add(unit.own, saturate)
+  UnitSlots(count: base.sub(program.funcs.length(), saturate), exports: exports)
+
+// The program linked with its units (`LinkedProgram`), and where
+// `lowerDone` keeps them, the units, each with its ops as they were
+// before they were linked.
+struct LinkedUnits:
+  linked: LinkedProgram
+  units: List<UnitDone>
+  runs: List<JobDone | null>
+  // With `lowerDone`'s `split`, the entered runs, whose ops joined in
+  // order are the program's; `linked.code.ops` is then empty, and only
+  // `cachedLowerPlanned` takes them, as an `EnteredCode`. Else empty.
+  entered: List<List<codegen.Op>> = []
+  // Each function nothing reaches (`lowerDone`'s `unreached`) whose frame
+  // is past the whole `--stack` budget, or that takes 54 or more
+  // parameters, as a warning at its place: the build goes on.
+  warnings: List<Diagnostic> = []
+  // The program's own functions the inlining copied into their callers,
+  // by linked name (`InlinedRuns.leaves`); none where it did not inline.
+  leaves: List<str> = []
+  // On the entered-runs return only (`split`, not bare metal, no function
+  // names, more than one run): how many ops (the runs' and the checked
+  // entries') `lowerDone` still held as it returned, which its own thread
+  // frees. It is 0 where it gave them to the tasks that enter the runs
+  // (`enteringRuns`), as it does unless `LSC_FREE_OFF_PATH=off`. A build
+  // says it under `LSC_BUILD_CACHE_LOG=1` (units_cache.lsc), and a test
+  // asserts it (tests/compiler_lsc2_build_cache.rs). -1 on every other
+  // return (bare metal, named functions, a single run, an unscheduled
+  // build, a build without `split`): not counted there, and `lowerDone`
+  // frees `made` in its epilogue.
+  held: int = -1
+
+// `program`'s ops with the functions of each unit of `done` linked in,
+// each unit lowered here where its ops did not come with it (`partsOf`),
+// then with `inline` its small leaf functions inlined, as `linkPlanned`
+// gives them; with `keep`, the units each with its ops too, before they
+// are linked or inlined, for the unit cache.
+fn lowerDone[task](
+  program: Program
+  bindings: Bindings
+  scheduled: bool
+  done: List<UnitDone>
+  target: str
+  budgets: Budgets
+  places: SourcePlaces
+  inline: bool
+  keep: bool
+  reuse: LowerReuse
+  start: LoweringStart | null
+  split: bool
+  // Whether the ops it is done with are freed in a task beside the work
+  // after them (`dropLater`), not on this thread: `freeOffPath()`.
+  off_path: bool = false
+  // The program's functions nothing reaches, by node (reach.lsc,
+  // `unreachedFunctions`): one whose frame is past the whole `--stack`
+  // budget, or that takes 54 or more parameters, is a warning, not an
+  // error. Empty where the
+  // build did not look, so each such function is an error, as before.
+  unreached: Map<int, bool> = Map<int, bool>()
+  // Where `reuse` came with its kept runs taken out, the whole of it, which
+  // `lowerProgramFrom` takes and frees once the program is lowered, before
+  // the inlining (`LSC_LOWER_FREE`; units_cache.lsc, `cachedLowerPlanned`).
+  // A closed channel with nothing in it, or none, is `reuse` as it came.
+  reuse_box: Channel<LowerReuse> | null = null
+) -> LinkedUnits | codegen.CodegenError:
+  slots = unitSlotsOf(program, done)!
+  exports = slots.exports
+  mut bases = Map<str, int>()
+  let base = program.funcs.length()
+  for unit in done:
+    now bases[unit.name] = base
+    now base = base.add(unit.own, saturate)
+  // Each unit whose ops did not come with it lowers in a task of its own
+  // while this one lowers the program; a failure is the first in this
+  // order, as when they lowered one after another.
+  mut handles: List<Task<Lowered | codegen.CodegenError>> = []
+  for unit in done:
+    if unit.parts is Lowered: continue
+    now handles.push(task partsOf(unit, target, budgets))
+  // The program's ops go straight into `linked` (`lowerProgramInto`), its
+  // one holder, so linking pushes onto them rather than copying them; and
+  // the units' ops as they were before linking go once they are linked,
+  // unless `keep` keeps them for the unit cache. Neither is held while the
+  // leaves are inlined and the runs joined, which is lsc2's peak in its
+  // own build.
+  mut linked = LinkedCode(code: noCode(), named: Map<str, int>(), threads: Map<str, int>())
+  program_lowered <= lowerProgramFrom(
+    mut linked
+    program
+    bindings
+    target
+    budgets
+    slots
+    places
+    reuse
+    reuse_box
+    start
+  )
+  let units_lowered: List<Lowered | codegen.CodegenError> = []
+  now units_lowered <= handles
+  if program_lowered is codegen.CodegenError: return program_lowered
+  mut kept: List<UnitDone> = []
+  // The functions that get checked entries: the program's, and each
+  // unit's `checkedCallbacks` (stacks.lsc), moved to where it links.
+  mut checked: List<int> = program_lowered.checked
+  made_names = program_lowered.names
+  let at = 0
+  for unit in done:
+    // Its ops as they came, or from its task, in `done`'s order.
+    let picked: Lowered | codegen.CodegenError | null = unit.parts
+    if picked == null:
+      now picked = units_lowered.get(at)
+      now at = at.add(1, saturate)
+    unit_parts = (picked ?: return codegen.missing(f'the unit `${unit.name}` lowered'))!
+    mut externs: List<int> = []
+    for symbol in unit.externs:
+      // A boot stub routine, on bare metal, links as its stand-in, which
+      // `bareStubLinked` makes a function of the image's (bare.lsc).
+      stub = if target == bareTarget(): bareStubCallee(symbol) else: null
+      // The heap's own: `trimIdle`, which runtime/tasks.lsc's idle point
+      // calls (heap.lsc, `trimIdleHelper`).
+      heap = (
+        if symbol == "lsc.heap_trim_idle":
+          base.add(trimIdleHelper(), saturate)
+        elif symbol == "lsc.heap_lock_nap":
+          base.add(heapLockNapHelper(), saturate)
+        else:
+          null
+      )
+      now externs.push(exports.get(symbol) ?: heap ?: stub ?: nullFunction())
+    link = UnitLink(
+      own: unit.own
+      count: unit.count
+      base: bases.get(unit.name) ?: 0
+      helpers: base
+      externs: externs
+    )
+    linkUnit(mut linked, unit_parts, link)
+    for index in unit_parts.checked:
+      now checked.push(link.base.add(index, saturate))
+    if keep: now kept.push(UnitDone(...unit, plan: null, parts: unit_parts))
+  // The units' ops once linked, and below the ops before inlining, go to
+  // a task that frees them beside what follows, rather than here on the
+  // build's one busy thread (about 0.25 s of T2C's wall, Nov 25;
+  // drop_later.lsc); it is waited for once the inlining is done.
+  units_dying = Channel<List<Lowered | codegen.CodegenError>>(capacity: 1)
+  units_dropping = task dropLater(units_dying)
+  if off_path: _ <= units_dying.send(units_lowered)
+  now units_lowered = []
+  now units_dying.close()
+  // The keychain unit's imports of Apple's code, each a data item
+  // that dyld binds, and its thread's start, which `_start` calls first
+  // (lower_keychain.lsc; `Code.imports`, `Code.first`).
+  now linked.code = codegen.Code(
+    ...linked.code
+    imports: codeImports(linked.named, target)
+    first: exports.get("lsc_keychain_start") ?: -1
+    lse_flag: linked.named.get("lsc.lse_atomics") ?: -1
+  )
+  // `--no-traps` and `--plant-trap` (no_traps.lsc), on the linked ops
+  // before the leaves are inlined: the functions' names, for the symbol
+  // table and the findings; the planted function; and the check.
+  // `--symbols` takes the names alone, for the symbol table (heap.lsc,
+  // `Budgets.symbols`).
+  traps = budgets.traps
+  if traps.on or traps.plant != "" or budgets.symbols:
+    scope = TrapScope(units: program.funcs.length(), made: base, exports: exports, target: target)
+    names = functionNames(program, done, linked.code.funcs, made_names)
+    named = codegen.Code(...linked.code, names: names)
+    // Each failure waits for `units_dropping` before it returns, as a `!`
+    // may not (`lsc doc tasks`).
+    was_planted = planted(named, traps.plant, scope)
+    if was_planted is codegen.CodegenError:
+      _ <= units_dropping
+      return was_planted
+    now linked.code = was_planted
+    if traps.on:
+      refused = trapRefusal(linked.code, scope)
+      if refused is codegen.CodegenError:
+        _ <= units_dropping
+        return refused
+  // On bare metal, the functions' names, which the image's scan names its
+  // findings by (bare_scan.lsc) and the stack check its chains by
+  // (bare_stack.lsc); `--plant-trap`'s `irq-` kinds (bare.lsc,
+  // `bareIrqPlanted`); and the check of what `[irq]` code reaches, before
+  // the leaves are inlined (bare.lsc, `bareIrqCheck`).
+  if target == bareTarget():
+    if linked.code.names.length() == 0:
+      names = functionNames(program, done, linked.code.funcs, made_names)
+      now linked.code = codegen.Code(...linked.code, names: names)
+    handlers = bareHandlerFunctions(program)
+    irq_planted = bareIrqPlanted(linked.code, traps.plant, handlers)
+    if irq_planted is codegen.CodegenError:
+      _ <= units_dropping
+      return irq_planted
+    now linked.code = irq_planted
+    if handlers.length() > 0:
+      irq_refused = bareIrqCheck(linked.code.ops, handlers, program, exports, linked.code.names)
+      if irq_refused is codegen.CodegenError:
+        _ <= units_dropping
+        return irq_refused
+  // After the jobs join, the leaves are inlined in runs of whole
+  // functions, as many as the jobs lowered in, each in a task of its own;
+  // the checked entries read the runs' facts in tasks too, and the runs
+  // are joined in order with the entries: the ops are those of one run
+  // over all of them. The ops before inlining are dropped
+  // here, before the join copies them once more, and the join drops each
+  // run as it copies it (stacks.lsc, `enteredRuns`).
+  let mut runs = [linked.code.ops]
+  // The ops before inlining go to a task too, which the build joins once
+  // the checked entries are made, after the work it frees beside. Its
+  // channel is made where its one value is sent, and closed there, as the
+  // units' is: so no wait for the task can come before the close, in any
+  // order, and a failure before it has no channel to close.
+  let ops_dropping: Task<null> | null = null
+  mut leaf_names: List<str> = []
+  if inline:
+    let inlined: (
+      InlinedRuns
+      | codegen.CodegenError
+    ) = codegen.CodegenError(message: inlineErrorPlanted())
+    if traps.plant != inlineErrorPlant():
+      now inlined <= inlinedRuns(
+        linked.code
+        budgets.lower_jobs,
+        exports.get(safePointExport(target)) ?: -1
+        if budgets.lower_forms == "off": null else: program_lowered.form_leaves
+        program_lowered.form_gaps
+        runtimeFirstOf(budgets, target, program.funcs.length(), base)
+      )
+    if inlined is codegen.CodegenError:
+      _ <= units_dropping
+      return inlined
+    now runs = inlined.runs
+    for index in inlined.leaves:
+      if func := program.funcs.get(index): now leaf_names.push(func.name)
+    ops_dying = Channel<List<codegen.Op>>(capacity: 1)
+    now ops_dropping = task dropLater(ops_dying)
+    if off_path: _ <= ops_dying.send(linked.code.ops)
+    now ops_dying.close()
+    now linked.code = codegen.Code(...linked.code, ops: [], labels: inlined.labels)
+  else:
+    // Without inlining (`--inline off`) the layout is the same, so the
+    // heap's helpers, which read the code's bounds by it, hold
+    // (heap.lsc, `StopPlace.laid_first`): the ops are cut where a
+    // function's rank changes, and the pieces laid out in that order.
+    if laid := runtimeFirstOf(budgets, target, program.funcs.length(), base):
+      ops = linked.code.ops
+      cuts = joinedCuts([0, ops.length()], runtimeFirstCuts(ops, laid))
+      mut pieces: List<List<codegen.Op>> = []
+      let i = 1
+      while i < cuts.length():
+        now pieces.push(ops.slice(cuts.get(i.sub(1, saturate)) ?: 0, cuts.get(i) ?: 0) ?: [])
+        now i = i.add(1, saturate)
+      laid_runs = runtimeFirstRuns(pieces, cuts, ops, laid)
+      if laid_runs is codegen.CodegenError:
+        _ <= units_dropping
+        return laid_runs
+      now runs = laid_runs
+    now linked.code = codegen.Code(...linked.code, ops: [])
+  // The units' ops were freed beside the inlining.
+  _ <= units_dropping
+  units_from = program.funcs.length()
+  if not scheduled:
+    await opsDropped(ops_dropping)
+    return LinkedUnits(
+      linked: LinkedProgram(
+        code: codegen.Code(...linked.code, ops: joinedRuns(runs))
+        exports: exports
+        units: units_from
+        helpers: base
+      )
+      units: kept
+      runs: program_lowered.runs
+      leaves: leaf_names
+    )
+  // On bare metal the worker is the core's block's word, not a
+  // thread-local, so the check reads that (target_arm64.lsc,
+  // `emitArm64StackCheck`), and the plan's item is unused.
+  plan = StackPlan(
+    checked: checked
+    call: exports.get("lsc_stack_call") ?: -1
+    worker: if target == bareTarget(): 0 else: linked.threads.get("lsc.tasks.current_worker") ?: -1
+  )
+  if plan.call < 0 or plan.worker < 0:
+    await opsDropped(ops_dropping)
+    return codegen.missing("the tasks unit's stack checks")
+  let mut made: CheckedEntries = noChecked()
+  now made <= checkedEntries(runs, linked.code.funcs, plan, budgets.stack)
+  await opsDropped(ops_dropping)
+  // A function whose frame is past the whole budget could never run: the
+  // first one the program reaches is the build's error. One nothing
+  // reaches is a warning, and the build goes on, so a library's importer
+  // is not stopped by a function it never calls. A
+  // function lsc2 made, or a unit's, is taken as reached.
+  mut warnings: List<Diagnostic> = []
+  for big in made.too_big:
+    (index, bytes) = big
+    let name = "a function lsc2 made"
+    let line = 0
+    let col = 0
+    if f := program.funcs.get(index):
+      if unreached.has(f.node):
+        now warnings.push(
+          diagnostic(
+            f.line
+            f.col
+            f'`${f.name}` needs a frame of ${budgetText(bytes)} or more, past the whole stack budget (--stack ${budgetText(budgets.stack)}), but nothing in this program reaches it, so it builds; a program that calls it could never run it: build that one with a larger --stack, or keep its large values on the heap, as in a List'
+          )
+        )
+        continue
+      now name = f'`${f.name}`'
+      now line = f.line
+      now col = f.col
+    return codegen.CodegenError(
+      message: f'${name} needs a frame of ${budgetText(bytes)} or more, past the whole stack budget (--stack ${budgetText(budgets.stack)}): it could never run; build with a larger --stack, or keep its large values on the heap, as in a List'
+      line: line
+      col: col
+    )
+  // A function so wide that its slow path, which holds its
+  // arguments as a packet, would not fit in the reserve below the limit
+  // where it runs (stacks.lsc, `slowFrameBytes`). On every target that is
+  // 54 parameters or more, counting every one lsc adds (lower.lsc's
+  // `Enter` count): one for a result returned in memory, one for a
+  // faulting `gpu` function's fault word, one for a service method's
+  // state and one for each capability value the function holds where the
+  // program narrows one. The message names how many.
+  // One nothing reaches is a warning, as a too-big frame is above.
+  for wide_one in made.too_wide:
+    (wide, params) = wide_one
+    let name = "a function lsc2 made"
+    let line = 0
+    let col = 0
+    let counted = f'${params} parameters'
+    let unreached_one = false
+    if f := program.funcs.get(wide):
+      now name = f'`${f.name}`'
+      now line = f.line
+      now col = f.col
+      written = f.params.length()
+      if written < params:
+        now counted = f'${params} parameters (${written} written, ${params.sub(written, saturate)} that lsc adds: a result\'s address, a gpu function\'s fault word, its capabilities\' values or a service\'s state)'
+      now unreached_one = unreached.has(f.node)
+    if unreached_one:
+      now warnings.push(
+        diagnostic(
+          line
+          col
+          f'${name} takes ${counted}, more than a function can take and still move to a new stack segment when its own runs out, but nothing in this program reaches it, so it builds; a program that calls it could not build: pass some of them together in a struct'
+        )
+      )
+      continue
+    return codegen.CodegenError(
+      message: f'${name} takes ${counted}, more than a function can take and still move to a new stack segment when its own runs out: pass some of them together in a struct'
+      line: line
+      col: col
+    )
+  // With `split`, the native build's encoder takes the runs as its parts,
+  // so they are entered each in a task and kept, not joined
+  // never on bare metal, whose stub link reads the joined ops, nor where
+  // the functions have names (`--no-traps`, `--symbols`), whose scan and
+  // symbol table read them.
+  if split and target != bareTarget() and linked.code.names.length() == 0 and runs.length() > 1:
+    added = made.added
+    entering = enteringRuns(mut runs, made, off_path)
+    if off_path: now made = noChecked()
+    kept_runs <= entering
+    return LinkedUnits(
+      linked: LinkedProgram(
+        code: codegen.Code(
+          ...linked.code
+          ops: []
+          funcs: linked.code.funcs.add(added, saturate)
+          entries: true
+        )
+        exports: exports
+        units: units_from
+        helpers: base
+      )
+      units: kept
+      runs: program_lowered.runs
+      entered: kept_runs
+      warnings: warnings
+      held: opsHeld(runs, made)
+      leaves: leaf_names
+    )
+  now runs = enteredRuns(runs, made)
+  let entered = codegen.Code(
+    ...linked.code
+    ops: runs.get(0) ?: []
+    funcs: linked.code.funcs.add(made.added, saturate)
+    entries: true
+  )
+  // On bare metal, the boot stub's routines and words, and the `[irq]`
+  // handlers it calls (bare.lsc).
+  if target == bareTarget():
+    handlers = bareHandlerFunctions(program)
+    now entered = bareStubLinked(
+      entered
+      linked.named
+      linked.threads
+      exports
+      handlers
+      bareIrqIndexes(program)
+    )!
+  LinkedUnits(
+    linked: LinkedProgram(code: entered, exports: exports, units: units_from, helpers: base)
+    units: kept
+    runs: program_lowered.runs
+    warnings: warnings
+    leaves: leaf_names
+  )
+
+// `lowerProgramInto`, with `reuse` taken from `box` where it holds one: this
+// frame then holds its last reference, so the decoded hits it keeps are
+// freed as this returns, once joined into the program's one list, and the
+// inlining's lists take their blocks again (`LSC_LOWER_FREE`). Freed here,
+// on the build's thread, not in a `dropLater` task: a task's frees came
+// too late for the inlining to reuse the blocks, and a large app's warm peak
+// fell 0.2 GB that way against 0.5 GB this way (a bench host, Nov 28 2026).
+// Else with `reuse`.
+fn lowerProgramFrom[task](
+  mut linked: LinkedCode
+  program: Program
+  bindings: Bindings
+  target: str
+  budgets: Budgets
+  slots: UnitSlots
+  places: SourcePlaces
+  reuse: LowerReuse
+  box: Channel<LowerReuse> | null
+  start: LoweringStart | null
+) -> ProgramLowered | codegen.CodegenError:
+  if b := box:
+    while whole <:= b.receive():
+      return await lowerProgramInto(
+        mut linked
+        program
+        bindings
+        target
+        budgets
+        slots
+        places
+        whole
+        start
+      )
+  await lowerProgramInto(
+    mut linked
+    program
+    bindings
+    target
+    budgets
+    slots
+    places
+    reuse
+    start
+  )
+
+// `program`'s own ops, lowered (`lowerPartsReusing`, with the modules'
+// kept lowerings of `reuse` from `start`), as `linked`'s code, named data
+// items and thread-local items; and the program's functions that take
+// checked entries, and the runs it lowered afresh, for the lowering
+// cache. Its parts go as it returns, so `linked` holds its ops alone.
+fn lowerProgramInto[task](
+  mut linked: LinkedCode
+  program: Program
+  bindings: Bindings
+  target: str
+  budgets: Budgets
+  slots: UnitSlots
+  places: SourcePlaces
+  reuse: LowerReuse
+  start: LoweringStart | null
+) -> ProgramLowered | codegen.CodegenError:
+  lowered <= lowerPartsReusing(
+    program
+    bindings.checked
+    bindings
+    target
+    budgets
+    slots
+    places
+    reuse
+    start
+  )
+  parts = lowered!
+  now linked.code = parts.code
+  now linked.named = parts.named
+  now linked.threads = parts.threads
+  ProgramLowered(
+    names: parts.made_names
+    checked: parts.checked
+    runs: parts.runs
+    form_leaves: parts.form_leaves
+    form_gaps: parts.form_gaps
+  )
+
+// What `lowerProgramInto` gives besides the ops it moves into `linked`,
+// with the names of the functions lsc2 made where the build names its
+// functions: one with a symbol table, or bare metal (lower.lsc,
+// `madeNames`).
+struct ProgramLowered:
+  names: List<str>
+  checked: List<int>
+  runs: List<JobDone | null>
+  form_leaves: Map<int, FormLeaf> = Map<int, FormLeaf>()
+  form_gaps: int = 0
+
+// A program with no ops, functions or data, which `lowerDone` lowers the
+// program into (`lowerProgramInto`).
+fn noCode() -> codegen.Code:
+  no_ops: List<codegen.Op> = []
+  no_bytes: List<Bytes> = []
+  codegen.Code(
+    ops: no_ops
+    labels: 0
+    funcs: 0
+    main: 0
+    status: false
+    strings: no_bytes
+    data: no_bytes
+    tls: no_bytes
+    write_failed: -1
+    entries: false
+    sites: []
+  )
+
+// The leaves of `code` inlined (compiler/codegen/inline.lsc) in runs of
+// whole functions (`tailRuns` of them), each run in a task of its own
+// where there is more than one; and the first label after the ones the
+// copies took. Each run's copies take their labels from where the runs
+// before it end (`codegen.inlineLabels`), so the runs joined are the ops
+// and labels of one `codegen.inlinedOps` run over all the ops with the
+// same plan (`codegen.inlineLeaves` plans with no safe point, so its ops
+// may differ: it hoists out of no loop that has one).
+struct InlinedRuns:
+  runs: List<List<codegen.Op>>
+  labels: int
+  // The functions the plan copies into their callers, by index: its leaves
+  // and stubs (codegen's inline.lsc, `findLeaves`), which the module
+  // interfaces' verify reads (interfaces.lsc, `ifaceLeafPart`).
+  leaves: List<int> = []
+
+// What `lowerDone`'s task that frees the ops before inlining gave, once
+// it ends; nothing where no task was started (no inlining).
+fn opsDropped[task](dropping: Task<null> | null):
+  started = dropping ?: return
+  _ <= started
+
+// `--plant-trap inline-error` (no_traps.lsc, `plantKinds`): no trap, but
+// `lowerDone` takes the inlining's failure path as if `inlinedRuns` had
+// failed, so a test can drive that path; and its message.
+fn inlineErrorPlant() -> str:
+  "inline-error"
+
+fn inlineErrorPlanted() -> str:
+  "lsc2 planted the inlining's failure (--plant-trap inline-error)"
+
+fn inlinedRuns[task](
+  code: codegen.Code
+  jobs: int
+  safe_point: int
+  // Under `LSC_LOWER_FORMS` (lower_forms.lsc), the kept facts the plan's
+  // leaf walk is checked against (`formLeafDifference`); null where off.
+  form_leaves: Map<int, FormLeaf> | null = null
+  // How many merged functions' facts could not be placed (`form_gaps`).
+  form_gaps: int = 0
+  // Where the runtime goes first (`runtimeFirstOf`): the runs are cut where
+  // a function's place changes and laid out in that order; null keeps them
+  // in the ops' order.
+  layout: RuntimeFirst | null = null
+) -> InlinedRuns | codegen.CodegenError:
+  planned = codegen.inlinePlan(code)!
+  if kept := form_leaves:
+    if form_gaps > 0:
+      return codegen.CodegenError(
+        message: f'LSC_LOWER_FORMS=verify: ${form_gaps} merged functions had no kept facts the merge could place'
+      )
+    differs = formLeafDifference(code.ops, code.sites, code.labels, kept, planned.found)
+    if differs != "":
+      return codegen.CodegenError(
+        message: f'LSC_LOWER_FORMS=verify: the leaf walk over the kept facts found other ${differs} than the walk over every function\'s ops'
+      )
+  plan = codegen.InlinePlan(...planned, safe_point: safe_point)
+  leaves = planned.found.leaves.keys().sorted()
+  let cuts = codegen.x86Parts(code, tailRuns(code, jobs))
+  if laid := layout: now cuts = joinedCuts(cuts, runtimeFirstCuts(code.ops, laid))
+  if cuts.length() <= 2:
+    run = codegen.inlinedOps(plan, code.ops, 0, code.ops.length(), plan.labels)
+    return InlinedRuns(runs: [run.ops], labels: run.labels, leaves: leaves)
+  // Each run but the first begins at an `Enter` (`x86Parts`). One that
+  // began inside a function would leave the calls before its first `Enter`
+  // as they are and count no labels for them, which the check of the
+  // labels below would not see.
+  for cut in cuts:
+    head = code.ops.get(cut)
+    if cut > 0 and head != null and not (head is codegen.Enter):
+      return codegen.CodegenError(message: "lsc2 cut the ops for inlining inside a function")
+  mut counting: List<Task<int>> = []
+  let i = 1
+  while i < cuts.length():
+    first = cuts.get(i.sub(1, saturate)) ?: break
+    end = cuts.get(i) ?: break
+    now counting.push(task codegen.inlineLabels(plan, code.ops, first, end))
+    now i = i.add(1, saturate)
+  counts <= counting
+  mut handles: List<Task<codegen.InlinedOps>> = []
+  mut bases: List<int> = []
+  let labels = plan.labels
+  now i = 1
+  for count in counts:
+    first = cuts.get(i.sub(1, saturate)) ?: break
+    end = cuts.get(i) ?: break
+    now bases.push(labels)
+    now handles.push(task codegen.inlinedOps(plan, code.ops, first, end, labels))
+    now labels = labels.add(count, saturate)
+    now i = i.add(1, saturate)
+  done <= handles
+  mut runs: List<List<codegen.Op>> = []
+  let at = 0
+  for run in done:
+    // Each run ends where the next one's labels begin: a count that
+    // missed a copy would number two labels alike.
+    next = bases.get(at.add(1, saturate)) ?: labels
+    if run.labels != next:
+      return codegen.CodegenError(
+        message: "lsc2 inlined a run of leaves into other labels than it counted for it"
+      )
+    now runs.push(run.ops)
+    now at = at.add(1, saturate)
+  if laid := layout:
+    return InlinedRuns(
+      runs: runtimeFirstRuns(runs, cuts, code.ops, laid)!
+      labels: labels
+      leaves: leaves
+    )
+  InlinedRuns(runs: runs, labels: labels, leaves: leaves)
+
+// Where an x86_64 Linux build lays its functions in its text
+// (`Budgets.runtime_first`), by function index: heap.lsc's helpers
+// (`helpers` up to `made`) first, then the functions lsc2 makes (`made`
+// on), then the runtime units' functions (`units` up to `helpers`), then
+// the program's own (below `units`). The ops hold the program's own
+// first, then the helpers and the functions lsc2 makes, then the units'
+// (`lowerDone`), so any edit to the program moved every function after
+// it, and a hot loop's calls of `alloc` or `release` crossed other page
+// and cache-set boundaries from one build to the next: a json encode
+// bench moved 15 ns a call between two builds whose json code was byte
+// for byte the same, as the runtime's block moved 0x12c40. Laid first,
+// the helpers and the units sit where they did whatever the program
+// holds. The functions lsc2 makes go before the units: laid between the
+// units and the program they cost `select_pingpong` 4.4% (op-cache misses
+// 2.1M against 0.23M a run, on a bench host, Nov 29 2026), and before the
+// units nothing (95.75M cycles against 96.18M); after the program they
+// would move with it, and `release` of a type is as hot as the helpers. The ops of each function are the same either way, and every
+// call, branch and address is a fixup to a label (keep_x86.lsc), so only
+// where each function sits changes; the heap's stop and the checked
+// heap's drops check read the code's bounds for this order
+// (heap.lsc, `StopPlace.laid_first`).
+struct RuntimeFirst:
+  units: int
+  helpers: int
+  made: int
+
+// The layout of a build with `budgets` for `target`, whose program has
+// `units` functions of its own and whose helpers start at function
+// `helpers`; null where the functions stay in the ops' order: under
+// `LSC_RUNTIME_FIRST=off`, and on every target but x86_64 Linux.
+fn runtimeFirstOf(budgets: Budgets, target: str, units: int, helpers: int) -> RuntimeFirst | null:
+  if not runtimeLaidFirst(budgets, target): return null
+  RuntimeFirst(units: units, helpers: helpers, made: helpers.add(helperCount(budgets), saturate))
+
+// Whether a build with `budgets` for `target` lays the runtime first
+// (`RuntimeFirst`): on x86_64 Linux, unless `LSC_RUNTIME_FIRST=off`.
+fn runtimeLaidFirst(budgets: Budgets, target: str) -> bool:
+  budgets.runtime_first and target == "x86_64-linux"
+
+// Where function `index` goes in `laid`'s order: 0 for a helper, 1 for
+// one lsc2 makes, 2 for a unit's function, 3 for the program's own.
+fn runtimeRank(laid: RuntimeFirst, index: int) -> int:
+  if index >= laid.helpers and index < laid.made: return 0
+  if index >= laid.made: return 1
+  if index >= laid.units and index < laid.helpers: return 2
+  3
+
+// The places in `ops` where a function's rank (`runtimeRank`) differs from
+// the one before it, so a run that starts at each holds one rank alone.
+// Each is an `Enter`'s, and the ops are those before the checked entries
+// are made, so nothing falls into it.
+fn runtimeFirstCuts(ops: List<codegen.Op>, laid: RuntimeFirst) -> List<int>:
+  mut cuts: List<int> = []
+  let last = -1
+  let at = 0
+  for op in ops:
+    if op is codegen.Enter:
+      rank = runtimeRank(laid, op.index)
+      if at > 0 and rank != last: now cuts.push(at)
+      now last = rank
+    now at = at.add(1, saturate)
+  cuts
+
+// `a` and `b`, each ascending, as one ascending list with each place once.
+fn joinedCuts(a: List<int>, b: List<int>) -> List<int>:
+  mut out: List<int> = []
+  let i = 0
+  let j = 0
+  while i < a.length() or j < b.length():
+    x = a.get(i) ?: -1
+    y = b.get(j) ?: -1
+    let next = x
+    if x < 0 or (y >= 0 and y < x): now next = y
+    if x == next: now i = i.add(1, saturate)
+    if y == next: now j = j.add(1, saturate)
+    if out.length() == 0 or (out.get(out.length().sub(1, saturate)) ?: -1) != next:
+      now out.push(next)
+  out
+
+// `runs`, run `i` of which holds the ops from `cuts[i]`, in `laid`'s
+// order: each rank's runs (`runtimeRank` of the run's first op) in the
+// order they came, the helpers' first. The ops start with an `Enter`, as
+// lowering makes them: ops before the first function would have no rank,
+// and the heap's helpers read the code's bounds by this order
+// (heap.lsc, `StopPlace.laid_first`), so such ops are lsc2's error, not a
+// quiet fallback to the ops' order.
+fn runtimeFirstRuns(
+  runs: List<List<codegen.Op>>
+  cuts: List<int>
+  ops: List<codegen.Op>
+  laid: RuntimeFirst
+) -> List<List<codegen.Op>> | codegen.CodegenError:
+  if not (ops.get(0) is codegen.Enter):
+    return codegen.CodegenError(
+      message: "lsc2 lays the runtime first only where the ops start with a function"
+    )
+  mut ranks: List<int> = []
+  for cut in cuts:
+    head = ops.get(cut)
+    now ranks.push(if head is codegen.Enter: runtimeRank(laid, head.index) else: 3)
+  mut out: List<List<codegen.Op>> = []
+  let rank = 0
+  while rank <= 3:
+    let i = 0
+    for run in runs:
+      if (ranks.get(i) ?: 3) == rank: now out.push(run)
+      now i = i.add(1, saturate)
+    now rank = rank.add(1, saturate)
+  out
+
+// Whether an x86_64 Linux build lays the runtime before the program
+// (`RuntimeFirst`): yes, unless `LSC_RUNTIME_FIRST` is `off`, its kill
+// switch. It was off by default at first, while the functions lsc2 makes
+// sat between the units and the program, which made `select_pingpong`
+// 2.3 to 4.8% slower; with them before the units, it is not. The build
+// child reads it (main.lsc, driver.lsc, run.lsc) into
+// `Budgets.runtime_first`, and the lowering, build and run keys carry it
+// where it is off (`runtimeFirstKeyWords`): the heap's helpers read the
+// code's bounds by it.
+fn runtimeFirstWanted[env]() -> bool:
+  raw = env.getRaw("LSC_RUNTIME_FIRST") ?: return runtimeFirstOn(null)
+  runtimeFirstOn(raw.textLossy())
+
+// `runtimeFirstWanted` of `LSC_RUNTIME_FIRST`'s text, null where it is
+// unset: only `off` turns it off.
+fn runtimeFirstOn(text: str | null) -> bool:
+  if given := text: return given != "off"
+  true
+
+// What the lowering, build and run keys carry for it: nothing where it is on, the
+// default, and `LSC_RUNTIME_FIRST=off` where it is off.
+fn runtimeFirstKeyWords(on: bool) -> List<str>:
+  if on: return []
+  ["LSC_RUNTIME_FIRST=off"]
+
+// How many runs `inlinedRuns` cuts the ops into: as many as the encoding's
+// parts (`encodeParts`), but no more than `defaultLowerJobs`. Each run
+// walks only its own ops (codegen's inline.lsc, `runStart`), but its facts
+// hold a flag for each function (stacks.lsc, `runsFacts`), so the runs'
+// work still grows with their count times the functions; at a run a
+// function, as `--lower-jobs 0` asks of the encoding, it would be
+// quadratic. The ops are the same for any count.
+fn tailRuns(code: codegen.Code, jobs: int) -> int:
+  parts = encodeParts(code, jobs)
+  if parts > defaultLowerJobs(): return defaultLowerJobs()
+  parts
+
+// `runs` joined in order into one list. `concat` saves little over `push`
+// at stage 2, as each copy of an op retains its buffers, so one pass of
+// `push` beats joining pairs of runs in tasks, whose last join alone
+// copies every op.
+fn joinedRuns(runs: List<List<codegen.Op>>) -> List<codegen.Op>:
+  if runs.length() == 1: return runs.get(0) ?: []
+  mut ops: List<codegen.Op> = []
+  for run in runs:
+    for op in run:
+      now ops.push(op)
+  ops
+
+// `unit`'s ops: those it came with, or its plan lowered. Their `checked`
+// is the unit's own functions that get checked entries, by index among
+// them (`callbacksOf`), and their code's `names` the unit's own functions'
+// names (`ownNames`).
+fn partsOf[task](unit: UnitDone, target: str, budgets: Budgets) -> Lowered | codegen.CodegenError:
+  if parts := unit.parts: return parts
+  plan = unit.plan ?: return codegen.missing(f'the plan of runtime unit `${unit.name}`')
+  lowered <= lowerParts(
+    plan.program
+    plan.bindings.checked
+    plan.bindings
+    target
+    budgets
+    noUnits()
+    noPlaces()
+  )
+  parts = lowered!
+  Lowered(
+    ...parts
+    code: codegen.Code(...parts.code, names: ownNames(plan))
+    checked: callbacksOf(unit.name, plan)
+  )
+
+// The names of `plan`'s own functions, by index among them. They go with
+// the unit's code, which the unit cache keeps (units_cache.lsc,
+// `putNames`), so a build with `--no-traps` names a unit's functions
+// `<unit>.<name>` in its symbol table alike whether it lowered the unit or
+// read it back (no_traps.lsc, `functionNames`).
+fn ownNames(plan: UnitPlan) -> List<str>:
+  own = ownCount(plan)
+  mut names: List<str> = []
+  for func in plan.program.funcs:
+    if names.length() >= own: break
+    now names.push(func.name)
+  names
+
+// The functions of stacks.lsc's `checkedCallbacks` that unit `name`'s
+// `plan` has among its own, by index among them. A unit that does not
+// reach one leaves it out.
+fn callbacksOf(name: str, plan: UnitPlan) -> List<int>:
+  mut wanted = Map<str, bool>()
+  for callback in checkedCallbacks():
+    if callback.unit == name: now wanted[callback.name] = true
+  mut out: List<int> = []
+  own = ownCount(plan)
+  let i = 0
+  for func in plan.program.funcs:
+    if i >= own: break
+    if wanted.has(func.name): now out.push(i)
+    now i = i.add(1, saturate)
+  out
+
+// What `lsc2 --entries` prints of `code`, a program linked with the units
+// `planned` plans (`linkPlanned`): a line for each unit function whose
+// address the code takes, by its unit and its name, in the order they
+// link. It says whether the function has a checked entry, how many
+// `FuncAddr` ops take its index, and for an entry how many take its
+// body's, which should be none. The functions are found by where
+// `lowerDone` links each unit and the entries by their ops, not through
+// `callbacksOf`, so tests/compiler_lsc2_n9.rs finds a listed callback
+// that lost its entry.
+fn callbackEntries(program: Program, planned: PlannedUnits, code: codegen.Code) -> List<str>:
+  mut names = Map<int, str>()
+  mut order: List<int> = []
+  let base = program.funcs.length()
+  for unit in unitsDone(planned):
+    plan = unit.plan ?: continue
+    let i = 0
+    for func in plan.program.funcs:
+      if i >= unit.own: break
+      index = base.add(i, saturate)
+      now names[index] = f'${unit.name} ${func.name}'
+      now order.push(index)
+      now i = i.add(1, saturate)
+    now base = base.add(unit.own, saturate)
+  // An entry's `Enter` comes just before its `StackCheck`, which names
+  // its body (stacks.lsc, `entryOps`).
+  mut bodies = Map<int, int>()
+  mut taken = Map<int, int>()
+  let entered = -1
+  for op in code.ops:
+    if op is codegen.StackCheck and entered >= 0: now bodies[entered] = op.body
+    if op is codegen.FuncAddr: now taken[op.callee] = (taken.get(op.callee) ?: 0).add(1, saturate)
+    now entered = -1
+    if op is codegen.Enter: now entered = op.index
+  mut lines: List<str> = []
+  for index in order:
+    count = taken.get(index) ?: 0
+    if count == 0: continue
+    name = names.get(index) ?: continue
+    if body := bodies.get(index):
+      through_body = taken.get(body) ?: 0
+      now lines.push(f'${name}: entry, ${count} addresses, ${through_body} of its body')
+    else:
+      now lines.push(f'${name}: no entry, ${count} addresses')
+  lines
+
+// The runtime unit exports that the program's own functions, heap.lsc's
+// helpers and the functions lsc2 makes call, each once, in the order of
+// their first call: what `lsc2 --lower` prints after `lowers`. A unit's
+// own calls are left out.
+fn unitCalls(linked: LinkedProgram) -> List<str>:
+  mut symbols = Map<int, str>()
+  for symbol, index in linked.exports:
+    now symbols[index] = symbol
+  mut called: List<str> = []
+  let in_unit = false
+  for op in linked.code.ops:
+    if op is codegen.Enter: now in_unit = op.index >= linked.units and op.index < linked.helpers
+    if in_unit: continue
+    if op is codegen.Call:
+      symbol = symbols.get(op.callee) ?: continue
+      if not called.contains(symbol): now called.push(symbol)
+  called
+
+// How many calls the program's own functions, heap.lsc's helpers and the
+// functions lsc2 makes contain of a function lsc2 makes (`madeFunction`,
+// from index `first` on, after heap.lsc's helpers), a capability copy
+// among them: what `lsc2 --lower` prints as `made calls`. A unit's own
+// are left out.
+fn madeCalls(linked: LinkedProgram, first: int) -> int:
+  let count = 0
+  let in_unit = false
+  for op in linked.code.ops:
+    if op is codegen.Enter: now in_unit = op.index >= linked.units and op.index < linked.helpers
+    if in_unit: continue
+    if op is codegen.Call and op.callee >= first: now count = count.add(1, saturate)
+  count
+
+// How many `FrameAddr`s of `words` words the program's own functions,
+// heap.lsc's helpers and the functions lsc2 makes take: with
+// `workBytes()` / 8 words, the `==` work records that `lsc2 --lower`
+// prints after the unit calls. A unit's own are left out.
+fn ownFrameAreas(linked: LinkedProgram, words: int) -> int:
+  let count = 0
+  let in_unit = false
+  for op in linked.code.ops:
+    if op is codegen.Enter: now in_unit = op.index >= linked.units and op.index < linked.helpers
+    if in_unit: continue
+    if op is codegen.FrameAddr:
+      if op.words == words: now count = count.add(1, saturate)
+  count
+
+// How a unit's error begins when lsc2 found no runtime/ to read it from.
+fn missingRuntime() -> str:
+  "lsc2 found no runtime/"
+
+// Whether lowering failed for want of runtime/: no other path has the
+// unit's functions, so that is the program's error.
+fn isMissingRuntime(e: codegen.CodegenError) -> bool:
+  e.message.startsWith(missingRuntime())

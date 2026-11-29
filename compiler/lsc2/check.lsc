@@ -1,0 +1,460 @@
+// lsc2's checker: the types of the M1 subset, `int` and `bool`, with names,
+// arity and `log`. It gives each expression its type and each binding its
+// slot in the frame, for the code generator.
+//
+// It does not prove ranges (M2): it takes programs that
+// `lsc check` accepts, so every `+`, `-`, `*`, `/` and
+// `%` it compiles is proven not to overflow or divide by
+// zero. A range type, `int in 0..100`, is `int` here.
+//
+// Overflow: N5 documents the gap, and adds no trap. The Rust lsc's code has
+// no run-time checks either (docs/m2-integers.md); it refuses at compile
+// time what it cannot prove. lsc2 does not, so in a program that `lsc
+// check` refuses, `+`, `-` and `*` wrap, and `/` or `%` by zero, or of the
+// least `int` by -1, stops the program with SIGFPE.
+
+// A binding in scope: a parameter, an immutable binding (`x = ...`) or a
+// `let`.
+struct Local:
+  name: str
+  slot: int
+  ty: str
+  mutable: bool
+
+// What the code generator needs from the checker.
+struct Checked:
+  // The type of each expression node: `int`, `bool`, `string` (a literal
+  // that `print` prints), `unit`, `never` (`return`, `break` and
+  // `continue`), `mixed` (an `if` whose branches differ, used as a
+  // statement), or `mode` (`wrap` or `saturate`).
+  types: Map<int, str>
+  // The frame slot of the binding that each `decl`, `assign` and `name`
+  // node names. A function's parameters take its first slots.
+  slots: Map<int, int>
+  // The function, by index, that each `call` and each `method` node
+  // other than `add`, `sub` and `mul` calls.
+  callees: Map<int, int>
+  // Each function's slot count: its parameters, then its locals.
+  frames: List<int>
+  // The value of each `neg` node of an integer literal,
+  // which the parser keeps as `neg` of the literal. Codegen
+  // emits the value and not the kids:
+  // `-9223372036854775808` negates 2^63, which is no `int`.
+  constants: Map<int, int>
+
+fn typeName(t: str) -> str:
+  if:
+    | t == "unit" or t == "null": "no value"
+    | t == "mixed": "an `if` whose branches have different types"
+    | t == "string": "`str`"
+    | else: "`" + t + "`"
+
+// The type of an `if` with branches of types `a` and `b`.
+fn join(a: str, b: str) -> str:
+  if:
+    | a == "never": b
+    | b == "never": a
+    | a == b: a
+    | else: "mixed"
+
+// The builtin types that a call converts to: `int64(x)`, `uint8(x)`.
+fn builtinTypes() -> List<str>:
+  [
+    "int"
+    "int8"
+    "int16"
+    "int32"
+    "int64"
+    "uint8"
+    "uint16"
+    "uint32"
+    "uint64"
+    "float32"
+    "float64"
+    "String"
+    "str"
+    "Bytes"
+  ]
+
+fn isOverflowMethod(name: str) -> bool:
+  name == "add" or name == "sub" or name == "mul"
+
+struct Checker:
+  nodes: List<Node>
+  funcs: List<Func>
+  by_name: Map<str, int>
+  mut types: Map<int, str>
+  mut slots: Map<int, int>
+  mut callees: Map<int, int>
+  mut constants: Map<int, int>
+  mut scope: List<Local>
+  mut count: int
+  mut loops: int
+  mut func: Func
+  // The function N7's checker resolved each call to, where it typed the
+  // program; null where it stood aside.
+  calls: Map<int, CallInstance> | null
+
+  fn nodeAt(self, id: int) -> Node:
+    self.nodes.get(id) ?: noNode()
+
+  fn error(self, id: int, message: str) -> Diagnostic:
+    node = self.nodeAt(id)
+    Diagnostic(line: node.line, col: node.col, message: message, also: [])
+
+  fn refuse(self, id: int, what: str) -> Diagnostic:
+    self.error(id, unsupported(what))
+
+  fn typed(mut self, id: int, t: str) -> str:
+    mut types = self.types
+    now self.types = Map<int, str>()
+    now types[id] = t
+    now self.types = types
+    t
+
+  fn slotted(mut self, id: int, slot: int):
+    mut slots = self.slots
+    now self.slots = Map<int, int>()
+    now slots[id] = slot
+    now self.slots = slots
+
+  fn lookup(self, name: str) -> Local | null:
+    let i = self.scope.length()
+    while i > 0:
+      now i = i - 1
+      local = self.scope.get(i) ?: break
+      if local.name == name: return local
+    null
+
+  fn declare(mut self, id: int, name: str, ty: str, mutable: bool) -> null | Diagnostic:
+    if self.lookup(name) != null:
+      return self.error(
+        id
+        f'`${name}` is already declared; a name is declared once in a function and the blocks inside it'
+      )
+    slot = self.count
+    now self.count = slot.add(1, saturate)
+    mut scope = self.scope
+    now self.scope = []
+    now scope.push(Local(name: name, slot: slot, ty: ty, mutable: mutable))
+    now self.scope = scope
+    now self.slotted(id, slot)
+    null
+
+  // Checks that the expression `id`, of type `t`, has type `want`.
+  fn expect(self, id: int, t: str, want: str) -> null | Diagnostic:
+    if t == want or t == "never": return null
+    self.error(id, f'expected ${typeName(want)}, found ${typeName(t)}')
+
+  fn expr(mut self, id: int) -> str | Diagnostic:
+    node = self.nodeAt(id)
+    k = node.kind
+    kids = node.kids
+    if k == "int": return now self.typed(id, "int")
+    if k == "bool": return now self.typed(id, "bool")
+    if k == "unit": return now self.typed(id, "unit")
+    if k == "bigint": return self.error(id, f'integer literal `${node.text}` does not fit in `int`')
+    if k == "string": return self.refuse(id, "strings other than `print`'s argument")
+    if k == "name":
+      local = self.lookup(node.text) ?: return self.unknownName(id, node.text)
+      now self.slotted(id, local.slot)
+      return now self.typed(id, local.ty)
+    if k == "call":
+      if node.text == "print": return now self.print(id)
+      callee = self.by_name.get(node.text) ?: return self.unknownFunction(id, node.text)
+      return now self.call(id, node.text, callee, kids)
+    if k == "method": return now self.method(id)
+    if k == "neg" or k == "not":
+      want = if k == "neg": "int" else: "bool"
+      operand = kids.get(0) ?: -1
+      // A negated literal is checked as a whole, so
+      // `-9223372036854775808` is `int`'s minimum.
+      literal = self.nodeAt(operand)
+      if k == "neg" and (literal.kind == "int" or literal.kind == "bigint"):
+        mut constants = self.constants
+        now self.constants = Map<int, int>()
+        now constants[id] = if literal.kind == "int": 0.sub(literal.value, wrap) else: literal.value
+        now self.constants = constants
+        now self.typed(operand, "int")
+        return now self.typed(id, "int")
+      self.expect(operand, (now self.expr(operand))!, want)!
+      return now self.typed(id, want)
+    if k == "binary": return now self.binary(id)
+    if k == "if":
+      cond = kids.get(0) ?: -1
+      self.expect(cond, (now self.expr(cond))!, "bool")!
+      then = (now self.block(kids.get(1) ?: -1))!
+      otherwise = kids.get(2) ?: -1
+      if otherwise < 0: return now self.typed(id, "unit")
+      other = (now self.block(otherwise))!
+      return now self.typed(id, join(then, other))
+    if k == "block": return now self.block(id)
+    if k == "return":
+      ret = self.func.ret
+      value = kids.get(0) ?: -1
+      if value < 0:
+        if ret == "int" or ret == "bool":
+          return self.error(id, f'`${self.func.name}` returns ${typeName(ret)}')
+        return now self.typed(id, "never")
+      t = (now self.expr(value))!
+      if ret == "unit" or ret == "null":
+        return self.error(value, f'`${self.func.name}` returns no value')
+      self.expect(value, t, ret)!
+      return now self.typed(id, "never")
+    if k == "break" or k == "continue":
+      if self.loops == 0: return self.error(id, f'`${k}` outside a loop')
+      return now self.typed(id, "never")
+    if k == "decl":
+      ty = kids.get(0) ?: -1
+      value = kids.get(1) ?: -1
+      let t = (now self.expr(value))!
+      if ty >= 0:
+        declared = subsetType(self.nodeAt(ty).text)
+        if declared == "null": return self.refuse(ty, "`null` bindings")
+        self.expect(value, t, declared)!
+        now t = declared
+      if t != "int" and t != "bool":
+        return self.error(value, f'cannot bind ${typeName(t)} to `${node.text}`')
+      declared = now self.declare(id, node.text, t, node.value == 1)
+      declared!
+      return now self.typed(id, "unit")
+    if k == "assign":
+      local = self.lookup(node.text) ?: return self.unknownName(id, node.text)
+      if not local.mutable:
+        return self.error(
+          id
+          f'cannot reassign `${node.text}`: it is an immutable binding; declare it with `let`'
+        )
+      value = kids.get(0) ?: -1
+      self.expect(value, (now self.expr(value))!, local.ty)!
+      now self.slotted(id, local.slot)
+      return now self.typed(id, "unit")
+    if k == "while":
+      cond = kids.get(0) ?: -1
+      self.expect(cond, (now self.expr(cond))!, "bool")!
+      now self.loops = self.loops.add(1, saturate)
+      body = now self.block(kids.get(1) ?: -1)
+      body!
+      now self.loops = self.loops.sub(1, saturate)
+      return now self.typed(id, "unit")
+    self.refuse(id, f'`${k}`')
+
+  fn unknownName(self, id: int, name: str) -> Diagnostic:
+    if self.by_name.has(name): return self.refuse(id, "functions as values")
+    self.error(id, f'unknown name `${name}`')
+
+  fn unknownFunction(self, id: int, name: str) -> Diagnostic:
+    if self.lookup(name) != null: return self.refuse(id, "calling a value")
+    if builtinTypes().contains(name): return self.refuse(id, f'conversions such as `${name}(...)`')
+    self.error(
+      id
+      f'unknown function `${name}`: lsc2 N5 knows `print` and the program\'s own functions'
+    )
+
+  fn block(mut self, id: int) -> str | Diagnostic:
+    saved = self.scope.length()
+    let t = "unit"
+    for stmt in self.nodeAt(id).kids:
+      now t = (now self.expr(stmt))!
+    mut scope = self.scope
+    now self.scope = []
+    while scope.length() > saved:
+      now scope.pop()
+    now self.scope = scope
+    now self.typed(id, t)
+
+  fn print(mut self, id: int) -> str | Diagnostic:
+    kids = self.nodeAt(id).kids
+    if kids.length() != 1:
+      return self.error(id, f'`print` takes 1 argument, found ${kids.length()}')
+    arg = kids.get(0) ?: -1
+    if self.nodeAt(arg).kind == "string":
+      now self.typed(arg, "string")
+    else:
+      t = (now self.expr(arg))!
+      if t != "int" and t != "bool" and t != "never":
+        return self.error(arg, f'cannot print ${typeName(t)}')
+    now self.typed(id, "unit")
+
+  // A call of the function `callee`, named `name`, with `args`.
+  fn call(mut self, id: int, name: str, callee: int, args: List<int>) -> str | Diagnostic:
+    f = self.funcs.get(callee) ?: return self.unknownFunction(id, name)
+    if args.length() != f.params.length():
+      plural = if f.params.length() == 1: "" else: "s"
+      return self.error(
+        id
+        f'`${name}` takes ${f.params.length()} argument${plural}, found ${args.length()}'
+      )
+    if f.log and not self.func.log:
+      return self.error(id, f'`${name}` needs `log`; `${self.func.name}` does not hold it')
+    let i = 0
+    while i < args.length():
+      arg = args.get(i) ?: -1
+      param = f.params.get(i) ?: return self.error(id, "a parameter is missing")
+      self.expect(arg, (now self.expr(arg))!, param.ty)!
+      now i = i + 1
+    mut callees = self.callees
+    now self.callees = Map<int, int>()
+    now callees[id] = callee
+    now self.callees = callees
+    ret = if f.ret == "null": "unit" else: f.ret
+    now self.typed(id, ret)
+
+  // `x.f(args)`: `add`, `sub` and `mul` with an overflow mode, or the
+  // program's function `f(x, args)`.
+  fn method(mut self, id: int) -> str | Diagnostic:
+    node = self.nodeAt(id)
+    kids = node.kids
+    receiver = kids.get(0) ?: -1
+    if isOverflowMethod(node.text):
+      if kids.length() != 3:
+        return self.error(id, f'`${node.text}` needs an overflow mode: `wrap` or `saturate`')
+      self.expect(receiver, (now self.expr(receiver))!, "int")!
+      operand = kids.get(1) ?: -1
+      self.expect(operand, (now self.expr(operand))!, "int")!
+      mode = kids.get(2) ?: -1
+      mode_node = self.nodeAt(mode)
+      if mode_node.kind != "name":
+        return self.error(mode, "expected an overflow mode: `wrap` or `saturate`")
+      if mode_node.text == "checked": return self.refuse(mode, "`checked` arithmetic")
+      if mode_node.text != "wrap" and mode_node.text != "saturate":
+        return self.error(
+          mode
+          f'unknown overflow mode `${mode_node.text}`; use `wrap` or `saturate`'
+        )
+      now self.typed(mode, "mode")
+      return now self.typed(id, "int")
+    // A method that N7's checker resolved to a builtin, a derived method or
+    // a struct's own is not the free function of its name, which is all
+    // that N5 calls by method syntax.
+    if calls := self.calls:
+      let free = false
+      if call := calls.get(id): now free = call.name == node.text
+      if not free: return self.refuse(id, f'the method `${node.text}`')
+    // Where N7's checker stood aside, `compare` and `equals` by method
+    // syntax are still lsc's builtins, never a free function of the name.
+    if self.calls is null and (node.text == "compare" or node.text == "equals"):
+      return self.refuse(id, f'the method `${node.text}`')
+    callee = self.by_name.get(node.text) ?: return self.refuse(id, f'the method `${node.text}`')
+    now self.call(id, node.text, callee, kids)
+
+  fn binary(mut self, id: int) -> str | Diagnostic:
+    node = self.nodeAt(id)
+    op = node.text
+    left = node.kids.get(0) ?: -1
+    right = node.kids.get(1) ?: -1
+    a = (now self.expr(left))!
+    b = (now self.expr(right))!
+    if op == "and" or op == "or":
+      self.expect(left, a, "bool")!
+      self.expect(right, b, "bool")!
+      return now self.typed(id, "bool")
+    if op == "==" or op == "!=":
+      if a == "never" or b == "never" or (a == b and (a == "int" or a == "bool")):
+        return now self.typed(id, "bool")
+      return self.error(id, f'cannot compare ${typeName(a)} with ${typeName(b)}')
+    self.expect(left, a, "int")!
+    self.expect(right, b, "int")!
+    now self.typed(id, if isComparison(op): "bool" else: "int")
+
+  // Checks function `index`: its slot count.
+  fn function(mut self, index: int) -> int | Diagnostic:
+    f = (
+      self.funcs.get(index)
+      ?: return Diagnostic(line: 0, col: 0, message: "no such function", also: [])
+    )
+    now self.func = f
+    now self.scope = []
+    now self.count = 0
+    now self.loops = 0
+    for param in f.params:
+      if self.lookup(param.name) != null:
+        return Diagnostic(
+          line: param.line
+          col: param.col
+          message: f'parameter `${param.name}` is declared twice'
+          also: []
+        )
+      slot = self.count
+      now self.count = slot.add(1, saturate)
+      mut scope = self.scope
+      now self.scope = []
+      now scope.push(Local(name: param.name, slot: slot, ty: param.ty, mutable: false))
+      now self.scope = scope
+    t = (now self.block(f.body))!
+    if (f.ret == "int" or f.ret == "bool") and t != f.ret and t != "never":
+      return Diagnostic(
+        line: f.line
+        col: f.col
+        message: f'`${f.name}` returns ${typeName(f.ret)}, but its body ends with ${typeName(t)}'
+        also: []
+      )
+    self.count
+
+// Checks `program`: what the code generator needs, or the first error.
+// `calls` are N7's, where its checker typed the program.
+fn check(program: Program, calls: Map<int, CallInstance> | null) -> Checked | Diagnostic:
+  mut by_name = Map<str, int>()
+  let i = 0
+  while i < program.funcs.length():
+    f = program.funcs.get(i) ?: break
+    if at := by_name.get(f.name):
+      first = program.funcs.get(at) ?: f
+      return Diagnostic(
+        line: f.line
+        col: f.col
+        message: f'function `${f.name}` is defined twice'
+        also: []
+        first_line: first.line
+        first_col: first.col
+      )
+    now by_name[f.name] = i
+    now i = i + 1
+  main_index = (
+    by_name.get("main")
+    ?: return Diagnostic(line: 1, col: 1, message: noMainMessage(), also: [])
+  )
+  main = (
+    program.funcs.get(main_index)
+    ?: return Diagnostic(line: 1, col: 1, message: noMainMessage(), also: [])
+  )
+  if main.params.length() > 0:
+    return Diagnostic(
+      line: main.line
+      col: main.col
+      message: "`main` takes no parameters"
+      also: []
+    )
+  if main.ret == "bool":
+    return Diagnostic(
+      line: main.line
+      col: main.col
+      message: "`main` returns an exit status (`int in 0..255`), `null`, or error structs"
+      also: []
+    )
+  mut c = Checker(
+    nodes: program.nodes
+    funcs: program.funcs
+    by_name: by_name
+    types: Map<int, str>()
+    slots: Map<int, int>()
+    callees: Map<int, int>()
+    constants: Map<int, int>()
+    scope: []
+    count: 0
+    loops: 0
+    func: main
+    calls: calls
+  )
+  mut frames: List<int> = []
+  let index = 0
+  while index < program.funcs.length():
+    now frames.push((now c.function(index))!)
+    now index = index + 1
+  Checked(
+    types: c.types
+    slots: c.slots
+    callees: c.callees
+    frames: frames
+    constants: c.constants
+  )

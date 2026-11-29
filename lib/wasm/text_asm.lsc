@@ -1,0 +1,1374 @@
+// The text format's modules to the binary format (spec 2.0, chapters 5
+// and 6), without SIMD. `assemble` reads a `(module ...)` or bare module
+// fields. It works in two passes over the tokens: the first defines every
+// identifier (types, functions, tables, memories, globals, elem and data
+// segments, imports first as the text requires) and reads the explicit
+// types; the second encodes each field in order, appending a function
+// type that a type use writes inline and no `type` matches, as the spec
+// says.
+
+const txt_s_func = 0
+const txt_s_table = 1
+const txt_s_mem = 2
+const txt_s_global = 3
+const txt_s_elem = 4
+const txt_s_data = 5
+const txt_s_type = 6
+
+struct TxtFuncType:
+  params: List<int>
+  results: List<int>
+
+struct TxtTypeUse:
+  // The `(type x)` index, or -1.
+  index: int
+  params: List<int>
+  results: List<int>
+  // Each param's identifier, or "".
+  names: List<str>
+  // Whether params or results are written.
+  inline: bool
+
+struct TxtGlobalType:
+  valtype: int
+  mutable: int
+
+// Unsigned LEB128 of `v`, at least 0.
+fn txtU32(mut b: Bytes, v: int):
+  let x = v.max(0)
+  while true:
+    low = x.bitAnd(0x7f)
+    now x = x.shiftRight(7)
+    if x == 0:
+      now b.push(low.to(uint8, wrap))
+      return
+    now b.push(low.bitOr(0x80).to(uint8, wrap))
+
+// Signed LEB128 of `v`.
+fn txtS64(mut b: Bytes, v: int64):
+  let x = v
+  while true:
+    low = x.bitAnd(0x7f)
+    now x = x.shiftRight(7)
+    if (x == 0 and low.bitAnd(0x40) == 0) or (x == -1 and low.bitAnd(0x40) != 0):
+      now b.push(low.to(uint8, wrap))
+      return
+    now b.push(low.bitOr(0x80).to(uint8, wrap))
+
+fn txtName(mut b: Bytes, name: Bytes):
+  txtU32(mut b, name.length())
+  now b.append(name)
+
+// A section: its id, size and content, the content led by `count` unless
+// `count` is -1.
+fn txtSection(mut out: Bytes, id: int, count: int, content: Bytes):
+  mut body = Bytes()
+  if count >= 0: txtU32(mut body, count)
+  now body.append(content)
+  now out.push(id.to(uint8, wrap))
+  txtU32(mut out, body.length())
+  now out.append(body)
+
+fn txtValType(word: str) -> int:
+  if word:
+    | == "i32": 0x7f
+    | == "i64": 0x7e
+    | == "f32": 0x7d
+    | == "f64": 0x7c
+    | == "funcref": 0x70
+    | == "externref": 0x6f
+    | else: -1
+
+fn txtIsRefType(word: str) -> bool:
+  word == "funcref" or word == "externref"
+
+fn txtSpaceName(space: int) -> str:
+  if space:
+    | == txt_s_func: "function"
+    | == txt_s_table: "table"
+    | == txt_s_mem: "memory"
+    | == txt_s_global: "global"
+    | == txt_s_elem: "elem segment"
+    | == txt_s_data: "data segment"
+    | else: "type"
+
+fn txtEofToken() -> TxtToken:
+  TxtToken(kind: txt_eof, text: "", extra: -1, line: 0, column: 0)
+
+struct TxtAsm:
+  toks: List<TxtToken>
+  strs: List<Bytes>
+  ops: Map<str, TxtOp>
+  pos: int = 0
+  types: List<TxtFuncType> = []
+  type_names: Map<str, int> = Map<str, int>()
+  func_names: Map<str, int> = Map<str, int>()
+  table_names: Map<str, int> = Map<str, int>()
+  mem_names: Map<str, int> = Map<str, int>()
+  global_names: Map<str, int> = Map<str, int>()
+  elem_names: Map<str, int> = Map<str, int>()
+  data_names: Map<str, int> = Map<str, int>()
+  // Index counts, from the first pass.
+  n_funcs: int = 0
+  n_tables: int = 0
+  n_mems: int = 0
+  n_globals: int = 0
+  n_elems: int = 0
+  n_datas: int = 0
+  // Running indexes, in the second pass.
+  i_func: int = 0
+  i_table: int = 0
+  i_mem: int = 0
+  i_global: int = 0
+  // The function being encoded.
+  local_names: Map<str, int> = Map<str, int>()
+  labels: List<str> = []
+  body: Bytes
+  // Sections.
+  sec_import: Bytes
+  c_import: int = 0
+  sec_func: Bytes
+  c_func: int = 0
+  sec_table: Bytes
+  c_table: int = 0
+  sec_mem: Bytes
+  c_mem: int = 0
+  sec_global: Bytes
+  c_global: int = 0
+  sec_export: Bytes
+  c_export: int = 0
+  start: int = -1
+  sec_elem: Bytes
+  c_elem: int = 0
+  sec_code: Bytes
+  c_code: int = 0
+  sec_data: Bytes
+  c_data: int = 0
+  uses_data_count: bool = false
+
+  fn tok(self, i: int) -> TxtToken:
+    self.toks.get(i) ?: txtEofToken()
+
+  fn peek(self) -> TxtToken:
+    self.tok(self.pos)
+
+  fn peekAt(self, k: int) -> TxtToken:
+    self.tok(self.pos.add(k, wrap))
+
+  fn advance(mut self):
+    now self.pos = self.pos.add(1, wrap)
+
+  fn skip(mut self, k: int):
+    now self.pos = self.pos.add(k, wrap)
+
+  fn fail(self, message: str) -> TextError:
+    t = self.peek()
+    TextError(message: message, line: t.line, column: t.column)
+
+  fn peekIs(self, kind: int) -> bool:
+    self.peek().kind == kind
+
+  fn peekAtom(self, word: str) -> bool:
+    t = self.peek()
+    t.kind == txt_atom and t.text == word
+
+  // Whether the next tokens are `(` and the keyword `word`.
+  fn isOpen(self, word: str) -> bool:
+    if self.peek().kind != txt_lpar: return false
+    t = self.peekAt(1)
+    t.kind == txt_atom and t.text == word
+
+  fn expectClose(mut self) -> null | TextError:
+    if self.peek().kind != txt_rpar: return self.fail("unexpected token")
+    now self.advance()
+    null
+
+  // An identifier, or "" when the next token is none.
+  fn optId(mut self) -> str:
+    t = self.peek()
+    if t.kind != txt_id: return ""
+    now self.advance()
+    t.text
+
+  fn takeString(mut self) -> Bytes | TextError:
+    t = self.peek()
+    if t.kind != txt_string: return self.fail("unexpected token")
+    now self.advance()
+    self.strs.get(t.extra) ?: Bytes()
+
+  // A name: a string that is UTF-8.
+  fn takeName(mut self) -> Bytes | TextError:
+    t = self.peek()
+    s = (now self.takeString())!
+    if s.text() is Utf8Error:
+      return TextError(message: "malformed UTF-8 encoding", line: t.line, column: t.column)
+    s
+
+  fn takeNat(mut self) -> int | TextError:
+    t = self.peek()
+    if t.kind != txt_atom: return self.fail("unexpected token")
+    v = txtParseNat(t.text)
+    if v is null:
+      c = txtByteAt(t.text.bytes(), 0)
+      return self.fail(if c >= 48 and c <= 57: "unknown operator" else: "unexpected token")
+    if v > 0xffff_ffff: return self.fail("i32 constant out of range")
+    now self.advance()
+    int(v.to(int64, wrap))
+
+  fn takeValType(mut self) -> int | TextError:
+    t = self.peek()
+    if t.kind != txt_atom: return self.fail("unexpected token")
+    v = txtValType(t.text)
+    if v < 0: return self.fail("unknown operator " + t.text)
+    now self.advance()
+    v
+
+  fn names(self, space: int) -> Map<str, int>:
+    if space:
+      | == txt_s_func: self.func_names
+      | == txt_s_table: self.table_names
+      | == txt_s_mem: self.mem_names
+      | == txt_s_global: self.global_names
+      | == txt_s_elem: self.elem_names
+      | == txt_s_data: self.data_names
+      | else: self.type_names
+
+  // Gives `id` (when not "") the index `index` in `space`.
+  fn define(mut self, space: int, id: str, index: int) -> null | TextError:
+    if id == "": return null
+    if self.names(space).has(id):
+      return self.fail("duplicate " + (if space == txt_s_func: "func" else: txtSpaceName(space)))
+    // Take the map out of the field, so the write changes it in place.
+    mut m = self.names(space)
+    now self.setNames(space, Map<str, int>())
+    now m[id] = index
+    now self.setNames(space, m)
+    null
+
+  fn setNames(mut self, space: int, m: Map<str, int>):
+    if space:
+      | == txt_s_func: now self.func_names = m
+      | == txt_s_table: now self.table_names = m
+      | == txt_s_mem: now self.mem_names = m
+      | == txt_s_global: now self.global_names = m
+      | == txt_s_elem: now self.elem_names = m
+      | == txt_s_data: now self.data_names = m
+      | else: now self.type_names = m
+
+  fn isIndex(self) -> bool:
+    t = self.peek()
+    if t.kind == txt_id: return true
+    if t.kind != txt_atom: return false
+    c = txtByteAt(t.text.bytes(), 0)
+    c >= 48 and c <= 57
+
+  // An index in `space`: an identifier defined there, or a number.
+  fn index(mut self, space: int) -> int | TextError:
+    t = self.peek()
+    if t.kind == txt_id:
+      v = self.names(space).get(t.text)
+      if v is null: return self.fail("unknown " + txtSpaceName(space))
+      now self.advance()
+      return v
+    now self.takeNat()!
+
+  fn localIndex(mut self) -> int | TextError:
+    t = self.peek()
+    if t.kind == txt_id:
+      v = self.local_names.get(t.text)
+      if v is null: return self.fail("unknown local")
+      now self.advance()
+      return v
+    now self.takeNat()!
+
+  fn labelIndex(mut self) -> int | TextError:
+    t = self.peek()
+    if t.kind == txt_id:
+      labels = self.labels
+      let i = labels.length() - 1
+      while i >= 0:
+        if i < labels.length() and labels[i] == t.text:
+          now self.advance()
+          return labels.length().sub(1, wrap).sub(i, wrap)
+        now i = i - 1
+      return self.fail("unknown label")
+    now self.takeNat()!
+
+  // `(type x)?`, then params and results.
+  fn typeUse(mut self, named: bool) -> TxtTypeUse | TextError:
+    let index = -1
+    if self.isOpen("type"):
+      now self.skip(2)
+      now index = (now self.index(txt_s_type))!
+      now self.expectClose()!
+    mut params: List<int> = []
+    mut names: List<str> = []
+    mut results: List<int> = []
+    let inline = false
+    while self.isOpen("param"):
+      now self.skip(2)
+      now inline = true
+      if self.peekIs(txt_id):
+        if not named: return self.fail("unexpected token")
+        name = now self.optId()
+        vt = (now self.takeValType())!
+        now params.push(vt)
+        now names.push(name)
+      else:
+        while self.peekIs(txt_atom):
+          vt = (now self.takeValType())!
+          now params.push(vt)
+          now names.push("")
+      now self.expectClose()!
+    while self.isOpen("result"):
+      now self.skip(2)
+      now inline = true
+      while self.peekIs(txt_atom):
+        vt = (now self.takeValType())!
+        now results.push(vt)
+      now self.expectClose()!
+    if self.isOpen("param") or self.isOpen("type"): return self.fail("unexpected token")
+    TxtTypeUse(index: index, params: params, results: results, names: names, inline: inline)
+
+  // A type use's type index: its `(type x)`, which must match what is
+  // written inline, or the first type that matches, or a new one.
+  fn resolveType(mut self, tu: TxtTypeUse) -> int | TextError:
+    if tu.index >= 0:
+      if tu.inline:
+        ft = self.types.get(tu.index)
+        if ft is null: return self.fail("unknown type")
+        if ft.params != tu.params or ft.results != tu.results:
+          return self.fail("inline function type")
+      return tu.index
+    types = self.types
+    let i = 0
+    while i < types.length():
+      ft = types[i]
+      if ft.params == tu.params and ft.results == tu.results: return i
+      now i = i + 1
+    now self.types.push(TxtFuncType(params: tu.params, results: tu.results))
+    types.length()
+
+  fn paramCount(self, tu: TxtTypeUse, ti: int) -> int:
+    if tu.inline: return tu.params.length()
+    ft = self.types.get(ti)
+    if ft is null: return 0
+    ft.params.length()
+
+  fn put(mut self, v: int):
+    now self.body.push(v.to(uint8, wrap))
+
+  fn putU32(mut self, v: int):
+    mut b = Bytes()
+    txtU32(mut b, v)
+    now self.body.append(b)
+
+  fn putS64(mut self, v: int64):
+    mut b = Bytes()
+    txtS64(mut b, v)
+    now self.body.append(b)
+
+  fn putOp(mut self, code: int):
+    if code >= 0xfc00:
+      now self.put(0xfc)
+      now self.putU32(code.sub(0xfc00, wrap))
+    else:
+      now self.put(code)
+
+  // A block type: empty, one result, or a type index.
+  fn blockType(mut self) -> null | TextError:
+    tu = (now self.typeUse(false))!
+    if tu.index >= 0:
+      if tu.inline: (now self.resolveType(tu))!
+      now self.putS64(tu.index)
+      return null
+    if tu.params.length() == 0 and tu.results.length() == 0:
+      now self.put(0x40)
+      return null
+    if tu.params.length() == 0 and tu.results.length() == 1:
+      now self.put(tu.results.get(0) ?: 0x40)
+      return null
+    ti = (now self.resolveType(tu))!
+    now self.putS64(ti)
+    null
+
+  // After `end` or `else`: an identifier must repeat the block's label.
+  fn endLabel(mut self, label: str) -> null | TextError:
+    t = self.peek()
+    if t.kind != txt_id: return null
+    if label == "" or t.text != label: return self.fail("mismatching label")
+    now self.advance()
+    null
+
+  fn pushLabel(mut self, label: str):
+    now self.labels.push(label)
+
+  fn popLabel(mut self):
+    _ = now self.labels.pop()
+
+  // Instructions, flat or folded, up to a `)`, `end` or `else`.
+  fn instrs(mut self) -> null | TextError:
+    while true:
+      t = self.peek()
+      if t.kind == txt_lpar:
+        now self.folded()!
+      elif t.kind == txt_atom:
+        if t.text == "end" or t.text == "else": return null
+        now self.plain()!
+      elif t.kind == txt_rpar or t.kind == txt_eof:
+        return null
+      else:
+        return self.fail("unexpected token")
+    null
+
+  fn expectEnd(mut self) -> null | TextError:
+    if not self.peekAtom("end"): return self.fail("unexpected token")
+    now self.advance()
+    null
+
+  // One plain instruction; a block's whole body, up to its `end`.
+  fn plain(mut self) -> null | TextError:
+    t = self.peek()
+    word = t.text
+    now self.advance()
+    if word == "block" or word == "loop":
+      label = now self.optId()
+      now self.put(if word == "block": 0x02 else: 0x03)
+      now self.blockType()!
+      now self.pushLabel(label)
+      now self.instrs()!
+      now self.expectEnd()!
+      now self.endLabel(label)!
+      now self.popLabel()
+      now self.put(0x0b)
+      return null
+    if word == "if":
+      label = now self.optId()
+      now self.put(0x04)
+      now self.blockType()!
+      now self.pushLabel(label)
+      now self.instrs()!
+      if self.peekAtom("else"):
+        now self.advance()
+        now self.endLabel(label)!
+        now self.put(0x05)
+        now self.instrs()!
+      now self.expectEnd()!
+      now self.endLabel(label)!
+      now self.popLabel()
+      now self.put(0x0b)
+      return null
+    op = self.ops.get(word)
+    if op is null:
+      return TextError(message: "unknown operator " + word, line: t.line, column: t.column)
+    now self.immediates(op)!
+    null
+
+  // One folded instruction, `(` already next.
+  fn folded(mut self) -> null | TextError:
+    now self.advance()
+    t = self.peek()
+    if t.kind != txt_atom: return self.fail("unexpected token")
+    word = t.text
+    if (
+      word == "type"
+      or word == "param"
+      or word == "result"
+      or word == "local"
+      or word == "then"
+      or word == "else"
+    ):
+      return self.fail("unexpected token")
+    now self.advance()
+    if word == "block" or word == "loop":
+      label = now self.optId()
+      now self.put(if word == "block": 0x02 else: 0x03)
+      now self.blockType()!
+      now self.pushLabel(label)
+      now self.instrs()!
+      now self.expectClose()!
+      now self.popLabel()
+      now self.put(0x0b)
+      return null
+    if word == "if":
+      label = now self.optId()
+      bt = (now self.blockTypeAlone())!
+      while self.peekIs(txt_lpar) and not self.isOpen("then"):
+        now self.folded()!
+      now self.put(0x04)
+      now self.body.append(bt)
+      now self.pushLabel(label)
+      if not self.isOpen("then"): return self.fail("unexpected token")
+      now self.skip(2)
+      now self.instrs()!
+      now self.expectClose()!
+      if self.isOpen("else"):
+        now self.skip(2)
+        now self.put(0x05)
+        now self.instrs()!
+        now self.expectClose()!
+      now self.expectClose()!
+      now self.popLabel()
+      now self.put(0x0b)
+      return null
+    op = self.ops.get(word)
+    if op is null:
+      return TextError(message: "unknown operator " + word, line: t.line, column: t.column)
+    encoded = (now self.encodedAlone(op))!
+    while self.peekIs(txt_lpar):
+      now self.folded()!
+    now self.expectClose()!
+    now self.body.append(encoded)
+    null
+
+  // A block type's bytes on their own, set aside as `encodedAlone` does.
+  fn blockTypeAlone(mut self) -> Bytes | TextError:
+    saved = self.body
+    now self.body = Bytes()
+    now self.blockType()!
+    bt = self.body
+    now self.body = saved
+    bt
+
+  // An instruction's bytes on their own, for a folded instruction whose
+  // operands go first. The body is set aside here and put back before this
+  // returns, so nothing holds a second reference to it while the operands
+  // are appended (which would copy it each time).
+  fn encodedAlone(mut self, op: TxtOp) -> Bytes | TextError:
+    saved = self.body
+    now self.body = Bytes()
+    now self.immediates(op)!
+    encoded = self.body
+    now self.body = saved
+    encoded
+
+  // An instruction's opcode and immediates.
+  fn immediates(mut self, op: TxtOp) -> null | TextError:
+    k = op.kind
+    now self.putOp(op.code)
+    if k == txt_k_plain: return null
+    if k == txt_k_mem:
+      let offset = 0
+      let align = op.align
+      t = self.peek()
+      if t.kind == txt_atom and t.text.startsWith("offset="):
+        v = txtParseNat(t.text.slice(7) ?: "")
+        if v is null: return self.fail("unknown operator")
+        if v > 0xffff_ffff: return self.fail("i32 constant out of range")
+        now offset = int(v.to(int64, wrap))
+        now self.advance()
+      t2 = self.peek()
+      if t2.kind == txt_atom and t2.text.startsWith("align="):
+        v = txtParseNat(t2.text.slice(6) ?: "")
+        if v is null: return self.fail("unknown operator")
+        if v == 0 or v > 0xffff_ffff or v.bitAnd(v.sub(1, wrap)) != 0: return self.fail("alignment")
+        now align = 63 - v.leadingZeros()
+        now self.advance()
+      now self.putU32(align)
+      now self.putU32(offset)
+      return null
+    if k == txt_k_local:
+      now self.putU32((now self.localIndex())!)
+      return null
+    if k == txt_k_global:
+      now self.putU32((now self.index(txt_s_global))!)
+      return null
+    if k == txt_k_call or k == txt_k_ref_func:
+      now self.putU32((now self.index(txt_s_func))!)
+      return null
+    if k == txt_k_label:
+      now self.putU32((now self.labelIndex())!)
+      return null
+    if k == txt_k_br_table:
+      mut targets: List<int> = []
+      while self.isIndex():
+        now targets.push((now self.labelIndex())!)
+      if targets.length() == 0: return self.fail("unexpected token")
+      now self.putU32(targets.length() - 1)
+      for x in targets:
+        now self.putU32(x)
+      return null
+    if k == txt_k_call_indirect:
+      table = if self.isIndex(): (now self.index(txt_s_table))! else: 0
+      tu = (now self.typeUse(false))!
+      ti = (now self.resolveType(tu))!
+      now self.putU32(ti)
+      now self.putU32(table)
+      return null
+    if k == txt_k_i32:
+      t = self.peek()
+      if t.kind != txt_atom: return self.fail("unexpected token")
+      v = txtParseInt(t.text, 32)
+      if v is null: return self.fail(txtConstError(t.text))
+      now self.advance()
+      now self.putS64(txtI32Value(v))
+      return null
+    if k == txt_k_i64:
+      t = self.peek()
+      if t.kind != txt_atom: return self.fail("unexpected token")
+      v = txtParseInt(t.text, 64)
+      if v is null: return self.fail(txtConstError(t.text))
+      now self.advance()
+      now self.putS64(v.to(int64, wrap))
+      return null
+    if k == txt_k_f32:
+      t = self.peek()
+      if t.kind != txt_atom: return self.fail("unexpected token")
+      v = txtParseF32(t.text)
+      if v is null: return self.fail(txtConstError(t.text))
+      now self.advance()
+      now self.body.pushU32Le(v)
+      return null
+    if k == txt_k_f64:
+      t = self.peek()
+      if t.kind != txt_atom: return self.fail("unexpected token")
+      v = txtParseF64(t.text)
+      if v is null: return self.fail(txtConstError(t.text))
+      now self.advance()
+      now self.body.pushU64Le(v)
+      return null
+    if k == txt_k_select:
+      if not self.isOpen("result"): return null
+      mut types: List<int> = []
+      while self.isOpen("result"):
+        now self.skip(2)
+        while self.peekIs(txt_atom):
+          now types.push((now self.takeValType())!)
+        now self.expectClose()!
+      // 0x1b was written: make it the typed select.
+      _ = now self.body.truncate(self.body.length() - 1)
+      now self.put(0x1c)
+      now self.putU32(types.length())
+      for vt in types:
+        now self.put(vt)
+      return null
+    if k == txt_k_ref_null:
+      t = self.peek()
+      if t.kind == txt_atom and t.text == "func":
+        now self.put(0x70)
+      elif t.kind == txt_atom and t.text == "extern":
+        now self.put(0x6f)
+      else:
+        return self.fail("unexpected token")
+      now self.advance()
+      return null
+    if k == txt_k_table:
+      now self.putU32(if self.isIndex(): (now self.index(txt_s_table))! else: 0)
+      return null
+    if k == txt_k_table_copy:
+      if self.isIndex():
+        x = (now self.index(txt_s_table))!
+        y = (now self.index(txt_s_table))!
+        now self.putU32(x)
+        now self.putU32(y)
+      else:
+        now self.put(0)
+        now self.put(0)
+      return null
+    if k == txt_k_table_init:
+      // `table.init x y` or `table.init y`, table 0.
+      next = self.peekAt(1)
+      two = (
+        next.kind == txt_id
+        or (
+          next.kind == txt_atom
+          and txtByteAt(next.text.bytes(), 0) >= 48
+          and txtByteAt(next.text.bytes(), 0) <= 57
+        )
+      )
+      let table = 0
+      if two: now table = (now self.index(txt_s_table))!
+      elem = (now self.index(txt_s_elem))!
+      now self.putU32(elem)
+      now self.putU32(table)
+      return null
+    if k == txt_k_elem:
+      now self.putU32((now self.index(txt_s_elem))!)
+      return null
+    if k == txt_k_memory:
+      now self.put(0)
+      return null
+    if k == txt_k_memory_init:
+      now self.uses_data_count = true
+      now self.putU32((now self.index(txt_s_data))!)
+      now self.put(0)
+      return null
+    if k == txt_k_data:
+      now self.uses_data_count = true
+      now self.putU32((now self.index(txt_s_data))!)
+      return null
+    if k == txt_k_memory_copy:
+      now self.put(0)
+      now self.put(0)
+      return null
+    self.fail("unknown operator")
+
+  // Instructions up to a `)`, then `end`, as a constant expression.
+  fn exprBytes(mut self) -> Bytes | TextError:
+    saved = self.body
+    saved_labels = self.labels
+    now self.body = Bytes()
+    now self.labels = []
+    now self.instrs()!
+    if not self.peekIs(txt_rpar): return self.fail("unexpected token")
+    now self.put(0x0b)
+    out = self.body
+    now self.body = saved
+    now self.labels = saved_labels
+    out
+
+  // One folded instruction, then `end`.
+  fn foldedBytes(mut self) -> Bytes | TextError:
+    saved = self.body
+    saved_labels = self.labels
+    now self.body = Bytes()
+    now self.labels = []
+    now self.folded()!
+    now self.put(0x0b)
+    out = self.body
+    now self.body = saved
+    now self.labels = saved_labels
+    out
+
+  // `(offset instr*)` or one folded instruction.
+  fn offsetBytes(mut self) -> Bytes | TextError:
+    if self.isOpen("offset"):
+      now self.skip(2)
+      e = (now self.exprBytes())!
+      now self.expectClose()!
+      return e
+    if not self.peekIs(txt_lpar): return self.fail("unexpected token")
+    now self.foldedBytes()!
+
+  // `(item instr*)` or one folded instruction.
+  fn elemExpr(mut self) -> Bytes | TextError:
+    if self.isOpen("item"):
+      now self.skip(2)
+      e = (now self.exprBytes())!
+      now self.expectClose()!
+      return e
+    if not self.peekIs(txt_lpar): return self.fail("unexpected token")
+    now self.foldedBytes()!
+
+  fn addExport(mut self, name: Bytes, kind: int, index: int):
+    mut b = Bytes()
+    txtName(mut b, name)
+    now b.push(kind.to(uint8, wrap))
+    txtU32(mut b, index)
+    now self.sec_export.append(b)
+    now self.c_export = self.c_export.add(1, wrap)
+
+  // Inline `(export "name")`s of a field.
+  fn inlineExports(mut self, kind: int, index: int) -> null | TextError:
+    while self.isOpen("export"):
+      now self.skip(2)
+      name = (now self.takeName())!
+      now self.expectClose()!
+      now self.addExport(name, kind, index)
+    null
+
+  fn addImport(mut self, module: Bytes, field: Bytes, desc: Bytes):
+    mut b = Bytes()
+    txtName(mut b, module)
+    txtName(mut b, field)
+    now b.append(desc)
+    now self.sec_import.append(b)
+    now self.c_import = self.c_import.add(1, wrap)
+
+  // An inline `(import "m" "n")`, or null when there is none.
+  fn inlineImport(mut self) -> (Bytes, Bytes) | null | TextError:
+    if not self.isOpen("import"): return null
+    now self.skip(2)
+    module = (now self.takeName())!
+    field = (now self.takeName())!
+    now self.expectClose()!
+    (module, field)
+
+  fn limits(mut self) -> Bytes | TextError:
+    mut b = Bytes()
+    lo = (now self.takeNat())!
+    if self.peekIs(txt_atom) and self.isIndex():
+      hi = (now self.takeNat())!
+      now b.push(1)
+      txtU32(mut b, lo)
+      txtU32(mut b, hi)
+    else:
+      now b.push(0)
+      txtU32(mut b, lo)
+    b
+
+  fn tableType(mut self) -> Bytes | TextError:
+    lim = (now self.limits())!
+    t = self.peek()
+    if t.kind != txt_atom or not txtIsRefType(t.text): return self.fail("unexpected token")
+    now self.advance()
+    mut b = Bytes()
+    now b.push(txtValType(t.text).to(uint8, wrap))
+    now b.append(lim)
+    b
+
+  fn globalType(mut self) -> TxtGlobalType | TextError:
+    if self.isOpen("mut"):
+      now self.skip(2)
+      vt = (now self.takeValType())!
+      now self.expectClose()!
+      return TxtGlobalType(valtype: vt, mutable: 1)
+    vt = (now self.takeValType())!
+    TxtGlobalType(valtype: vt, mutable: 0)
+
+  fn funcField(mut self) -> null | TextError:
+    index = self.i_func
+    now self.i_func = index.add(1, wrap)
+    _ = now self.optId()
+    now self.inlineExports(0, index)!
+    imp = (now self.inlineImport())!
+    tu = (now self.typeUse(true))!
+    ti = (now self.resolveType(tu))!
+    if imp is (Bytes, Bytes):
+      (module, field) = imp
+      mut desc = Bytes()
+      now desc.push(0)
+      txtU32(mut desc, ti)
+      now self.addImport(module, field, desc)
+      return null
+    mut fb = Bytes()
+    txtU32(mut fb, ti)
+    now self.sec_func.append(fb)
+    now self.c_func = self.c_func.add(1, wrap)
+    mut local_names = Map<str, int>()
+    let count = 0
+    if tu.inline:
+      for name in tu.names:
+        if name != "":
+          if local_names.has(name): return self.fail("duplicate local")
+          now local_names[name] = count
+        now count = count.add(1, wrap)
+    else:
+      now count = self.paramCount(tu, ti)
+    mut locals: List<int> = []
+    while self.isOpen("local"):
+      now self.skip(2)
+      if self.peekIs(txt_id):
+        name = now self.optId()
+        if local_names.has(name): return self.fail("duplicate local")
+        now local_names[name] = count
+        now count = count.add(1, wrap)
+        now locals.push((now self.takeValType())!)
+      else:
+        while self.peekIs(txt_atom):
+          now locals.push((now self.takeValType())!)
+          now count = count.add(1, wrap)
+      now self.expectClose()!
+    now self.local_names = local_names
+    now self.body = Bytes()
+    now self.labels = []
+    now self.instrs()!
+    now self.put(0x0b)
+    // Locals as runs of one type.
+    mut entry = Bytes()
+    mut groups = Bytes()
+    let runs = 0
+    let i = 0
+    while i < locals.length():
+      vt = locals[i]
+      let j = i
+      while j < locals.length() and locals[j] == vt:
+        now j = j + 1
+      txtU32(mut groups, j.sub(i, wrap))
+      now groups.push(vt.to(uint8, wrap))
+      now runs = runs.add(1, wrap)
+      now i = j.max(i.add(1, wrap))
+    txtU32(mut entry, runs)
+    now entry.append(groups)
+    now entry.append(self.body)
+    mut code = Bytes()
+    txtU32(mut code, entry.length())
+    now code.append(entry)
+    now self.sec_code.append(code)
+    now self.c_code = self.c_code.add(1, wrap)
+    null
+
+  // An elem segment's binary form. `table` is -1 for passive, -2 for
+  // declarative; `funcs` is a list of function indexes or null for
+  // expressions in `exprs` of `reftype`.
+  fn addElem(
+    mut self
+    table: int
+    explicit_table: bool
+    offset: Bytes
+    reftype: int
+    funcs: List<int> | null
+    exprs: List<Bytes>
+  ):
+    mut b = Bytes()
+    if funcs is List<int>:
+      if table == -1:
+        now b.push(1)
+        now b.push(0)
+      elif table == -2:
+        now b.push(3)
+        now b.push(0)
+      elif table == 0 and not explicit_table:
+        now b.push(0)
+        now b.append(offset)
+      else:
+        now b.push(2)
+        txtU32(mut b, table)
+        now b.append(offset)
+        now b.push(0)
+      txtU32(mut b, funcs.length())
+      for f in funcs:
+        txtU32(mut b, f)
+    else:
+      if table == -1:
+        now b.push(5)
+        now b.push(reftype.to(uint8, wrap))
+      elif table == -2:
+        now b.push(7)
+        now b.push(reftype.to(uint8, wrap))
+      elif table == 0 and not explicit_table and reftype == 0x70:
+        now b.push(4)
+        now b.append(offset)
+      else:
+        now b.push(6)
+        txtU32(mut b, table)
+        now b.append(offset)
+        now b.push(reftype.to(uint8, wrap))
+      txtU32(mut b, exprs.length())
+      for e in exprs:
+        now b.append(e)
+    now self.sec_elem.append(b)
+    now self.c_elem = self.c_elem.add(1, wrap)
+
+  fn addData(mut self, mem: int, explicit_mem: bool, offset: Bytes | null, bytes: Bytes):
+    mut b = Bytes()
+    if offset is Bytes:
+      if mem == 0 and not explicit_mem:
+        now b.push(0)
+      else:
+        now b.push(2)
+        txtU32(mut b, mem)
+      now b.append(offset)
+    else:
+      now b.push(1)
+    txtName(mut b, bytes)
+    now self.sec_data.append(b)
+    now self.c_data = self.c_data.add(1, wrap)
+
+  // A function index list: `$f 0 ...`.
+  fn funcList(mut self) -> List<int> | TextError:
+    mut funcs: List<int> = []
+    while self.isIndex():
+      now funcs.push((now self.index(txt_s_func))!)
+    funcs
+
+  fn tableField(mut self) -> null | TextError:
+    index = self.i_table
+    now self.i_table = index.add(1, wrap)
+    _ = now self.optId()
+    now self.inlineExports(1, index)!
+    imp = (now self.inlineImport())!
+    if imp is (Bytes, Bytes):
+      (module, field) = imp
+      tt = (now self.tableType())!
+      mut desc = Bytes()
+      now desc.push(1)
+      now desc.append(tt)
+      now self.addImport(module, field, desc)
+      return null
+    t = self.peek()
+    if t.kind == txt_atom and txtIsRefType(t.text):
+      // `reftype (elem ...)`: a table just big enough, and its segment.
+      rt = txtValType(t.text)
+      now self.advance()
+      if not self.isOpen("elem"): return self.fail("unexpected token")
+      now self.skip(2)
+      let n = 0
+      if self.peekIs(txt_lpar):
+        mut exprs: List<Bytes> = []
+        while self.peekIs(txt_lpar):
+          now exprs.push((now self.elemExpr())!)
+        now n = exprs.length()
+        now self.addElem(index, false, Bytes([0x41, 0, 0x0b]), rt, null, exprs)
+      else:
+        funcs = (now self.funcList())!
+        now n = funcs.length()
+        if rt == 0x70:
+          now self.addElem(index, false, Bytes([0x41, 0, 0x0b]), rt, funcs, [])
+        else:
+          return self.fail("unexpected token")
+      now self.expectClose()!
+      mut b = Bytes()
+      now b.push(rt.to(uint8, wrap))
+      now b.push(1)
+      txtU32(mut b, n)
+      txtU32(mut b, n)
+      now self.sec_table.append(b)
+      now self.c_table = self.c_table.add(1, wrap)
+      return null
+    tt = (now self.tableType())!
+    now self.sec_table.append(tt)
+    now self.c_table = self.c_table.add(1, wrap)
+    null
+
+  fn memoryField(mut self) -> null | TextError:
+    index = self.i_mem
+    now self.i_mem = index.add(1, wrap)
+    _ = now self.optId()
+    now self.inlineExports(2, index)!
+    imp = (now self.inlineImport())!
+    if imp is (Bytes, Bytes):
+      (module, field) = imp
+      lim = (now self.limits())!
+      mut desc = Bytes()
+      now desc.push(2)
+      now desc.append(lim)
+      now self.addImport(module, field, desc)
+      return null
+    if self.isOpen("data"):
+      now self.skip(2)
+      mut bytes = Bytes()
+      while self.peekIs(txt_string):
+        now bytes.append((now self.takeString())!)
+      now self.expectClose()!
+      pages = bytes.length().add(65535, wrap) / 65536
+      mut b = Bytes()
+      now b.push(1)
+      txtU32(mut b, pages)
+      txtU32(mut b, pages)
+      now self.sec_mem.append(b)
+      now self.c_mem = self.c_mem.add(1, wrap)
+      now self.addData(index, false, Bytes([0x41, 0, 0x0b]), bytes)
+      return null
+    lim = (now self.limits())!
+    now self.sec_mem.append(lim)
+    now self.c_mem = self.c_mem.add(1, wrap)
+    null
+
+  fn globalField(mut self) -> null | TextError:
+    index = self.i_global
+    now self.i_global = index.add(1, wrap)
+    _ = now self.optId()
+    now self.inlineExports(3, index)!
+    imp = (now self.inlineImport())!
+    gt = (now self.globalType())!
+    mut desc = Bytes()
+    now desc.push(gt.valtype.to(uint8, wrap))
+    now desc.push(gt.mutable.to(uint8, wrap))
+    if imp is (Bytes, Bytes):
+      (module, field) = imp
+      mut d2 = Bytes()
+      now d2.push(3)
+      now d2.append(desc)
+      now self.addImport(module, field, d2)
+      return null
+    init = (now self.exprBytes())!
+    now desc.append(init)
+    now self.sec_global.append(desc)
+    now self.c_global = self.c_global.add(1, wrap)
+    null
+
+  fn importField(mut self) -> null | TextError:
+    module = (now self.takeName())!
+    field = (now self.takeName())!
+    if not self.peekIs(txt_lpar): return self.fail("unexpected token")
+    word = self.peekAt(1).text
+    now self.skip(2)
+    mut desc = Bytes()
+    if word == "func":
+      now self.i_func = self.i_func.add(1, wrap)
+      _ = now self.optId()
+      tu = (now self.typeUse(true))!
+      ti = (now self.resolveType(tu))!
+      now desc.push(0)
+      txtU32(mut desc, ti)
+    elif word == "table":
+      now self.i_table = self.i_table.add(1, wrap)
+      _ = now self.optId()
+      now desc.push(1)
+      now desc.append((now self.tableType())!)
+    elif word == "memory":
+      now self.i_mem = self.i_mem.add(1, wrap)
+      _ = now self.optId()
+      now desc.push(2)
+      now desc.append((now self.limits())!)
+    elif word == "global":
+      now self.i_global = self.i_global.add(1, wrap)
+      _ = now self.optId()
+      gt = (now self.globalType())!
+      now desc.push(3)
+      now desc.push(gt.valtype.to(uint8, wrap))
+      now desc.push(gt.mutable.to(uint8, wrap))
+    else:
+      return self.fail("unexpected token")
+    now self.expectClose()!
+    now self.addImport(module, field, desc)
+    null
+
+  fn exportField(mut self) -> null | TextError:
+    name = (now self.takeName())!
+    if not self.peekIs(txt_lpar): return self.fail("unexpected token")
+    word = self.peekAt(1).text
+    now self.skip(2)
+    let kind = 0
+    let space = txt_s_func
+    if word:
+      | == "func": pass
+      | == "table":
+        now kind = 1
+        now space = txt_s_table
+      | == "memory":
+        now kind = 2
+        now space = txt_s_mem
+      | == "global":
+        now kind = 3
+        now space = txt_s_global
+      | else: return self.fail("unexpected token")
+    index = (now self.index(space))!
+    now self.expectClose()!
+    now self.addExport(name, kind, index)
+    null
+
+  fn elemField(mut self) -> null | TextError:
+    _ = now self.optId()
+    let table = -1
+    let explicit_table = false
+    let offset = Bytes()
+    if self.peekAtom("declare"):
+      now self.advance()
+      now table = -2
+    else:
+      if self.isOpen("table"):
+        now self.skip(2)
+        now table = (now self.index(txt_s_table))!
+        now explicit_table = true
+        now self.expectClose()!
+        if not self.peekIs(txt_lpar): return self.fail("unexpected token")
+      if self.peekIs(txt_lpar):
+        now offset = (now self.offsetBytes())!
+        if table < 0: now table = 0
+    t = self.peek()
+    if t.kind == txt_atom and t.text == "func":
+      now self.advance()
+      funcs = (now self.funcList())!
+      now self.addElem(table, explicit_table, offset, 0x70, funcs, [])
+      return null
+    if t.kind == txt_atom and txtIsRefType(t.text):
+      rt = txtValType(t.text)
+      now self.advance()
+      mut exprs: List<Bytes> = []
+      while self.peekIs(txt_lpar):
+        now exprs.push((now self.elemExpr())!)
+      now self.addElem(table, explicit_table, offset, rt, null, exprs)
+      return null
+    // The old abbreviation: an active segment's function indexes alone.
+    if table < 0:
+      return self.fail("unexpected token")
+    funcs = (now self.funcList())!
+    now self.addElem(table, explicit_table, offset, 0x70, funcs, [])
+    null
+
+  fn dataField(mut self) -> null | TextError:
+    _ = now self.optId()
+    let mem = 0
+    let explicit_mem = false
+    let offset: Bytes | null = null
+    if self.isOpen("memory"):
+      now self.skip(2)
+      now mem = (now self.index(txt_s_mem))!
+      now explicit_mem = true
+      now self.expectClose()!
+      if not self.peekIs(txt_lpar): return self.fail("unexpected token")
+    if self.peekIs(txt_lpar): now offset = (now self.offsetBytes())!
+    mut bytes = Bytes()
+    while self.peekIs(txt_string):
+      now bytes.append((now self.takeString())!)
+    now self.addData(mem, explicit_mem, offset, bytes)
+    null
+
+  fn startField(mut self) -> null | TextError:
+    if self.start >= 0: return self.fail("multiple start sections")
+    now self.start = (now self.index(txt_s_func))!
+    null
+
+  // The first pass over the fields from `from` to `to`: identifiers,
+  // counts and explicit types.
+  fn scan(mut self, from: int, to: int) -> null | TextError:
+    now self.pos = from
+    let defined = ""
+    while self.pos < to:
+      t = self.peek()
+      if t.kind != txt_lpar: return self.fail("unexpected token")
+      close = t.extra
+      w = self.peekAt(1)
+      if w.kind != txt_atom: return self.fail("unexpected token")
+      word = w.text
+      now self.skip(2)
+      if word == "type":
+        id = now self.optId()
+        if not self.isOpen("func"): return self.fail("unexpected token")
+        now self.skip(2)
+        tu = (now self.typeUse(true))!
+        if tu.index >= 0: return self.fail("unexpected token")
+        now self.expectClose()!
+        // Nothing may follow the function type inside `(type ...)`.
+        if not self.peekIs(txt_rpar):
+          return self.fail("unexpected token")
+        now self.define(txt_s_type, id, self.types.length())!
+        now self.types.push(TxtFuncType(params: tu.params, results: tu.results))
+      elif word == "import":
+        if defined != "": return self.fail("import after " + defined)
+        _ = (now self.takeString())!
+        _ = (now self.takeString())!
+        if not self.peekIs(txt_lpar): return self.fail("unexpected token")
+        kind = self.peekAt(1).text
+        now self.skip(2)
+        id = now self.optId()
+        now self.defineIn(kind, id)!
+      elif word == "func" or word == "table" or word == "memory" or word == "global":
+        id = now self.optId()
+        while self.isOpen("export"):
+          now self.pos = self.peek().extra.add(1, wrap)
+        is_import = self.isOpen("import")
+        if is_import and defined != "": return self.fail("import after " + defined)
+        if not is_import and defined == "": now defined = (if word == "func": "function" else: word)
+        if (
+          word == "table"
+          and not is_import
+          and self.peekIs(txt_atom)
+          and self.peekAt(1).kind == txt_lpar
+        ):
+          now self.n_elems = self.n_elems.add(1, wrap)
+        if word == "memory" and not is_import and self.isOpen("data"):
+          now self.n_datas = self.n_datas.add(1, wrap)
+        now self.defineIn(word, id)!
+      elif word == "elem":
+        id = now self.optId()
+        now self.define(txt_s_elem, id, self.n_elems)!
+        now self.n_elems = self.n_elems.add(1, wrap)
+      elif word == "data":
+        id = now self.optId()
+        now self.define(txt_s_data, id, self.n_datas)!
+        now self.n_datas = self.n_datas.add(1, wrap)
+      elif word == "export" or word == "start":
+        pass
+      else:
+        return TextError(message: "unknown operator " + word, line: w.line, column: w.column)
+      now self.pos = close.add(1, wrap)
+    null
+
+  fn defineIn(mut self, kind: str, id: str) -> null | TextError:
+    if kind == "func":
+      now self.define(txt_s_func, id, self.n_funcs)!
+      now self.n_funcs = self.n_funcs.add(1, wrap)
+    elif kind == "table":
+      now self.define(txt_s_table, id, self.n_tables)!
+      now self.n_tables = self.n_tables.add(1, wrap)
+    elif kind == "memory":
+      now self.define(txt_s_mem, id, self.n_mems)!
+      now self.n_mems = self.n_mems.add(1, wrap)
+    elif kind == "global":
+      now self.define(txt_s_global, id, self.n_globals)!
+      now self.n_globals = self.n_globals.add(1, wrap)
+    else:
+      return self.fail("unexpected token")
+    null
+
+  // The second pass: each field's encoding, in order.
+  fn fields(mut self, from: int, to: int) -> null | TextError:
+    now self.pos = from
+    while self.pos < to:
+      t = self.peek()
+      close = t.extra
+      word = self.peekAt(1).text
+      now self.skip(2)
+      if word:
+        | == "type": now self.pos = close
+        | == "func": (now self.funcField())!
+        | == "table": (now self.tableField())!
+        | == "memory": (now self.memoryField())!
+        | == "global": (now self.globalField())!
+        | == "import": (now self.importField())!
+        | == "export": (now self.exportField())!
+        | == "start": (now self.startField())!
+        | == "elem": (now self.elemField())!
+        | == "data": (now self.dataField())!
+        | else: return self.fail("unknown operator " + word)
+      if self.pos != close: return self.fail("unexpected token")
+      now self.pos = close.add(1, wrap)
+    null
+
+  fn finish(self) -> Bytes:
+    mut out = Bytes([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+    if self.types.length() > 0:
+      mut tb = Bytes()
+      for ft in self.types:
+        now tb.push(0x60)
+        txtU32(mut tb, ft.params.length())
+        for p in ft.params:
+          now tb.push(p.to(uint8, wrap))
+        txtU32(mut tb, ft.results.length())
+        for r in ft.results:
+          now tb.push(r.to(uint8, wrap))
+      txtSection(mut out, 1, self.types.length(), tb)
+    if self.c_import > 0: txtSection(mut out, 2, self.c_import, self.sec_import)
+    if self.c_func > 0: txtSection(mut out, 3, self.c_func, self.sec_func)
+    if self.c_table > 0: txtSection(mut out, 4, self.c_table, self.sec_table)
+    if self.c_mem > 0: txtSection(mut out, 5, self.c_mem, self.sec_mem)
+    if self.c_global > 0: txtSection(mut out, 6, self.c_global, self.sec_global)
+    if self.c_export > 0: txtSection(mut out, 7, self.c_export, self.sec_export)
+    if self.start >= 0:
+      mut sb = Bytes()
+      txtU32(mut sb, self.start)
+      txtSection(mut out, 8, -1, sb)
+    if self.c_elem > 0: txtSection(mut out, 9, self.c_elem, self.sec_elem)
+    if self.uses_data_count:
+      mut cb = Bytes()
+      txtU32(mut cb, self.c_data)
+      txtSection(mut out, 12, -1, cb)
+    if self.c_code > 0: txtSection(mut out, 10, self.c_code, self.sec_code)
+    if self.c_data > 0: txtSection(mut out, 11, self.c_data, self.sec_data)
+    out
+
+// The module whose tokens run from `from` up to `to`: one `(module $id?
+// field*)`, or bare fields.
+fn txtAssembleRange(tt: TxtTokens, from: int, to: int, ops: Map<str, TxtOp>) -> Bytes | TextError:
+  mut a = TxtAsm(
+    toks: tt.toks
+    strs: tt.strs
+    ops: ops
+    body: Bytes()
+    sec_import: Bytes()
+    sec_func: Bytes()
+    sec_table: Bytes()
+    sec_mem: Bytes()
+    sec_global: Bytes()
+    sec_export: Bytes()
+    sec_elem: Bytes()
+    sec_code: Bytes()
+    sec_data: Bytes()
+  )
+  let start = from
+  let stop = to
+  first = a.tok(from)
+  if (
+    first.kind == txt_lpar
+    and a.tok(from.add(1, wrap)).kind == txt_atom
+    and a.tok(from.add(1, wrap)).text == "module"
+  ):
+    close = first.extra
+    if close.add(1, wrap) != to:
+      after = a.tok(close.add(1, wrap))
+      return TextError(message: "unexpected token", line: after.line, column: after.column)
+    now start = from.add(2, wrap)
+    if a.tok(start).kind == txt_id: now start = start.add(1, wrap)
+    now stop = close
+  now a.scan(start, stop)!
+  now a.fields(start, stop)!
+  a.finish()
+
+// A WebAssembly text module, `(module ...)` or its fields alone, to its
+// binary encoding.
+pub fn assemble(text: str) -> Bytes | TextError:
+  tt = txtLex(text)!
+  txtAssembleRange(tt, 0, tt.toks.length() - 1, txtOps())

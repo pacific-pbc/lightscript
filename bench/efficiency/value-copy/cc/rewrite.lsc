@@ -1,0 +1,217 @@
+// The two IR rewrites that cc.sh ran as perl scripts, plain-counts.pl and
+// no-stack-checks.pl, with the same output byte for byte. Each works on the
+// file's bytes, line by line, as perl's `<>` read them: a line keeps its
+// newline, and the last line may have none. A pattern that ends in `$`
+// matches the line without its newline.
+
+// What a rewrite gives: the new IR, the line perl printed to standard
+// error, and perl's exit status (255 when no-stack-checks.pl died).
+struct Rewritten:
+  out: Bytes
+  message: str
+  status: int in 0..255
+
+struct Operands:
+  r: Bytes
+  p: Bytes
+
+// The byte at `at`, or -1 past either end.
+fn byteAt(bytes: Bytes, at: int) -> int:
+  b = bytes.get(at)
+  if b is null: return -1
+  int(b)
+
+// perl's `\w` on bytes: `[A-Za-z0-9_]`.
+fn isWord(c: int) -> bool:
+  (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+
+fn isDigit(c: int) -> bool:
+  c >= 48 and c <= 57
+
+// Whether `bytes` holds `pattern` at `at`.
+fn holds(bytes: Bytes, at: int, pattern: str) -> bool:
+  want = pattern.bytes()
+  if at < 0: return false
+  let i = 0
+  while i < want.length():
+    w = want.get(i) ?: return false
+    got = bytes.get(at.add(i, saturate)) ?: return false
+    if got != w: return false
+    now i = i.add(1, saturate)
+  true
+
+// Whether `bytes` holds exactly `pattern` from `at` to its end.
+fn endsAt(bytes: Bytes, at: int, pattern: str) -> bool:
+  at.add(pattern.length(), saturate) == bytes.length() and holds(bytes, at, pattern)
+
+fn holdsAnywhere(bytes: Bytes, pattern: str) -> bool:
+  let at = 0
+  while at < bytes.length():
+    if holds(bytes, at, pattern): return true
+    now at = at.add(1, saturate)
+  false
+
+// The end of the run of `\w` bytes that starts at `at`.
+fn wordEnd(bytes: Bytes, at: int) -> int:
+  let i = at
+  while isWord(byteAt(bytes, i)):
+    now i = i.add(1, saturate)
+  i
+
+fn part(bytes: Bytes, from: int, to: int) -> Bytes:
+  bytes.slice(from, to) ?: "".bytes()
+
+// The lines of `data`, each with its newline, as perl's `<>` reads them.
+fn lines(data: Bytes) -> List<Bytes>:
+  mut out: List<Bytes> = []
+  let start = 0
+  let i = 0
+  while i < data.length():
+    c = byteAt(data, i)
+    now i = i.add(1, saturate)
+    if c == 10:
+      now out.push(part(data, start, i))
+      now start = i
+  if start < data.length(): now out.push(part(data, start, data.length()))
+  out
+
+// `line` without its newline: what `$` lets a pattern match to.
+fn body(line: Bytes) -> Bytes:
+  if byteAt(line, line.length() - 1) == 10: return part(line, 0, line.length() - 1)
+  line
+
+// `^(%\w+)=atomicrmw <op> ptr(%\w+),i64 1 <order>,align 8$`.
+fn atomic(line: Bytes, op: str, order: str) -> Operands | null:
+  if byteAt(line, 0) != 37: return null
+  r_end = wordEnd(line, 1)
+  if r_end == 1: return null
+  middle = "=atomicrmw " + op + " ptr%"
+  if not holds(line, r_end, middle): return null
+  p_at = r_end.add(middle.length(), saturate).sub(1, saturate)
+  p_end = wordEnd(line, p_at.add(1, saturate))
+  if p_end == p_at.add(1, saturate): return null
+  if not endsAt(line, p_end, ",i64 1 " + order + ",align 8"): return null
+  Operands(r: part(line, 0, r_end), p: part(line, p_at, p_end))
+
+// "$r=load i64,ptr$p,align 8\n$r.n=<op> i64$r,1\nstore i64$r.n,ptr$p,align 8\n".
+fn plainUpdate(o: Operands, op: str) -> Bytes:
+  (
+    o.r
+    + "=load i64,ptr".bytes()
+    + o.p
+    + ",align 8\n".bytes()
+    + o.r
+    + (".n=" + op + " i64").bytes()
+    + o.r
+    + ",1\nstore i64".bytes()
+    + o.r
+    + ".n,ptr".bytes()
+    + o.p
+    + ",align 8\n".bytes()
+  )
+
+// plain-counts.pl: turns lsc.retain's and lsc.release's atomic count
+// updates into a plain load, add or sub, and store.
+fn plainCounts(data: Bytes) -> Rewritten:
+  mut out = Bytes.withCapacity(data.length())
+  let adds = 0
+  let subs = 0
+  for line in lines(data):
+    b = body(line)
+    added = atomic(b, "add", "monotonic")
+    if added is Operands:
+      now out.append(plainUpdate(added, "add"))
+      now adds = adds.add(1, saturate)
+      continue
+    subtracted = atomic(b, "sub", "acq_rel")
+    if subtracted is Operands:
+      now out.append(plainUpdate(subtracted, "sub"))
+      now subs = subs.add(1, saturate)
+      continue
+    now out.append(line)
+  Rewritten(
+    out: out
+    message: "replaced " + adds.text() + " adds and " + subs.text() + " subs"
+    status: 0
+  )
+
+// The name in `^define zeroext i1@(\w+)\(i64%a\)\{$`, or null. The name is
+// `\w` bytes, so its text is ASCII.
+fn checkName(line: Bytes) -> str | null:
+  prefix = "define zeroext i1@"
+  if not holds(line, 0, prefix): return null
+  name_at = prefix.length()
+  name_end = wordEnd(line, name_at)
+  if name_end == name_at: return null
+  if not endsAt(line, name_end, "(i64%a){"): return null
+  name = part(line, name_at, name_end).text()
+  if name is str: return name
+  null
+
+// The register in `^(%\w+)=call i1\@<check>\(i64 \d+\)$`, or null.
+fn checkCall(line: Bytes, check: str) -> Bytes | null:
+  if byteAt(line, 0) != 37: return null
+  r_end = wordEnd(line, 1)
+  if r_end == 1: return null
+  middle = "=call i1@" + check + "(i64 "
+  if not holds(line, r_end, middle): return null
+  let i = r_end.add(middle.length(), saturate)
+  digits_at = i
+  while isDigit(byteAt(line, i)):
+    now i = i.add(1, saturate)
+  if i == digits_at or not endsAt(line, i, ")"): return null
+  part(line, 0, r_end)
+
+// no-stack-checks.pl: makes every stack-segment check succeed, and drops
+// `noinline` from the generated internal functions, which follow the
+// runtime's last function, bzero. With no stack check, perl died: no
+// output, and status 255.
+fn noStackChecks(data: Bytes) -> Rewritten:
+  all = lines(data)
+  let check = ""
+  let found = false
+  for line in all:
+    name = checkName(body(line))
+    if name is str:
+      now check = name
+      now found = true
+      break
+  if not found: return Rewritten(out: "".bytes(), message: "no stack check found", status: 255)
+  mut out = Bytes.withCapacity(data.length())
+  let calls = 0
+  let attrs = 0
+  let generated = false
+  for line in all:
+    b = body(line)
+    if holds(line, 0, "define void@bzero("):
+      now generated = true
+      now out.append(line)
+      continue
+    register = checkCall(b, check)
+    if register is Bytes:
+      now out.append(register + "=or i1 true,false\n".bytes())
+      now calls = calls.add(1, saturate)
+      continue
+    suffix = ")noinline{"
+    cut = b.length() - suffix.length()
+    if (
+      generated
+      and holds(b, 0, "define internal ")
+      and cut >= 16
+      and endsAt(b, cut, suffix)
+      and not holdsAnywhere(b, "@\"lsc.main\"(")
+    ):
+      now out.append(part(b, 0, cut) + "){".bytes() + part(line, b.length(), line.length()))
+      now attrs = attrs.add(1, saturate)
+      continue
+    now out.append(line)
+  message = (
+    "check @"
+    + check
+    + ": replaced "
+    + calls.text()
+    + " calls, removed noinline from "
+    + attrs.text()
+    + " functions"
+  )
+  Rewritten(out: out, message: message, status: 0)

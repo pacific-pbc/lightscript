@@ -1,0 +1,518 @@
+// The jobs server, a durable job queue on River's design: one LightScript
+// service that owns the jobs' state and its append-only log, answers
+// workers' long-poll fetches the moment a job is available, takes the
+// forge's webhook as hints only, and serves admin on a unix socket only
+// its own user reaches.
+//
+// Each change is decided by model.lsc's pure rules, applied to the state
+// in the service, handed to the log writer (store.lsc) in the same
+// service call, and answered only once the writer has synced it: nothing
+// the server answered is lost to a crash. A write or sync that
+// fails stops the server, so its unit restarts it and the replay reads
+// the log (memory may be ahead of disk; nothing unsynced was answered).
+//
+// What it holds: `listen` (two loopback ports and the admin
+// socket), `fs.write` under its state folder, `fs.read` of its
+// credentials folder, `clock`, `random` (lease tokens) and `task`; no
+// `proc` and no outbound `net`, so it sends no mail itself: a discard or
+// a flood enqueues a notice job that the jobs server's host's worker runs with its
+// mail tool's grant.
+
+import http
+import json
+import sha256
+
+// ---- config -----------------------------------------------------------------
+
+// A follower: a host's existing unit that a forge event starts through
+// that host's worker. Landed config, never a call's.
+pub struct Follower:
+  // The unit label the worker starts; also the job's coalesce key and the
+  // name its trigger switch takes.
+  unit: str
+  // Its worker's host: the job goes in queue `host/<host>`.
+  host: str
+  // The mailbox a discard of its job tells.
+  owner: str
+  // How long a run may take before the worker reports Retry.
+  timeout_ms: int in 1..86_400_000
+  // The timer's interval it stands in for: a retry never waits longer.
+  max_backoff_s: int in 1..604_800
+  // 10, River's default trimmed: with a 5-minute cap, a discard about 31
+  // minutes after the first run.
+  max_attempts: int in 1..1000 = 10
+  // Which forge events start it: a push to the route's branch, a release
+  // published or edited to full.
+  on_push: bool = false
+  on_release: bool = false
+
+// A token the server knows: its credential's file name in the
+// credentials folder, and what a call with it may do.
+pub struct Caller:
+  name: str
+  // A worker's host: it may fetch `host/<host>`, and start, beat and end
+  // the jobs it leased. Null for an enqueuer.
+  host: str | null = null
+  // Shared queues it may fetch, beyond its host's.
+  queues: List<str> = []
+  // Kinds it may enqueue; v1's workers enqueue none.
+  kinds: List<str> = []
+  // Told when its enqueues are refused for a flood.
+  owner: str
+
+pub struct ServeConfig:
+  // The log, and the admin socket (`<state_dir>/admin.sock`); mode 0700,
+  // owned by the server's user, whose uid admin's peer check takes.
+  state_dir: str
+  worker_port: int in 1..65535
+  forge_port: int in 1..65535
+  // `$CREDENTIALS_DIRECTORY` (systemd's LoadCredentialEncrypted=): one
+  // file per caller, its token.
+  credentials_dir: str
+  // The repository whose pushes to `branch` and whose releases wake the
+  // followers; any other event is answered and dropped.
+  repo: str
+  branch: str
+  followers: List<Follower>
+  callers: List<Caller>
+  // The kinds an enqueuer may enqueue, with their numbers (model.lsc's
+  // Kind); the `unit` kind's come from each follower.
+  kinds: List<Kind>
+  // Where the notice jobs go: the server host's worker, which has the mail tool.
+  notices_queue: str
+  // Told of a flood at the forge route, which has no caller of its own,
+  // and of a discarded notice job.
+  package_owner: str
+  // Each caller's enqueues a minute, the forge route's included. Harm
+  // prevented: a flood filling the log and the disk. When
+  // hit, the call is refused 429, the caller's EnqueueError says so, and
+  // one notice an hour goes to the caller's owner.
+  enqueues_per_minute: int in 1..1_000_000 = 600
+  // The longest the server holds a fetch waiting for a job: the request's
+  // wait_ms, capped here (15 s, down from 30 s).
+  // Harm prevented: a fetch still waiting for a worker that
+  // died wins the jobs its runs' rescue frees, and that lease, never
+  // started, holds them until the 10 s start window frees them (before
+  // that window, a kill test's rescue took 58 s): a rescue
+  // at worst about 40 s with a 30 s bound, about 30 s with this one. A
+  // worker beats every 10 s, so its runs are rescued 20 to 30 s after it
+  // dies; under 20 s, its fetches have left the line by then. The cost:
+  // an idle worker asks every 15 s, not 30 s. To go back, set this to
+  // 30_000 (one line).
+  // When hit, the fetch is answered with no jobs and the worker asks
+  // again at once.
+  fetch_wait_most_ms: int in 1..60_000 = 15_000
+  // Where the timer writes the health file the host's health check reads
+  // on the jobs server's host (an absolute path; "" writes none). Harm
+  // prevented: a server that stopped answering, a run past its lease that
+  // nobody rescues, a queue that stopped moving or a full disk going
+  // unnoticed once real users are on the queue. It is written at most
+  // every 5 s and at least every 30 s (the timer wakes that often while
+  // it is set), mode 0644, through a rename, so a reader never sees half
+  // of one. A write that fails is logged at most once a minute and the
+  // server goes on: the health check then alerts on the file's age.
+  health_path: str = ""
+  // How many jobs' records the core builds per call while it builds a
+  // compaction's snapshot (servecore.lsc, compactLog and snapshotStep),
+  // answering other calls between them. Harm prevented: the core frozen
+  // for a whole one-shot snapshot, about 340 ms at 1.2 million jobs, every
+  // request waiting behind it (a bench's slowest second during a
+  // compaction fell to 289 completions, under its target of 300). 10,000
+  // is about 5 to 11 ms a call at its slowest (a snapshot bench: 500,000
+  // and 1,200,000 jobs). When hit, a snapshot takes one call per
+  // 10,000 jobs, each after a 1 ms pause, so the compaction finishes a little
+  // later. Kill switch: 0 builds it in one go, as before.
+  snapshot_chunk: int in 0..10_000_000 = 10_000
+  // The log's size, in bytes, past which the writer asks for a
+  // compaction: 64 MiB, store.lsc's defaultLimitBytes. serve_cases sets
+  // it low so a short run compacts; the kill test can't set it yet
+  // (a 30-minute kill test wrote 6.3 MB and never
+  // compacted). The fleet keeps the default.
+  log_limit_bytes: int in 1..1_099_511_627_776 = 67_108_864
+  // The build, for the start line.
+  build: str = ""
+  // Tests only: a fault the log writer injects (store.lsc's StoreFault),
+  // so a test can show a broken log stops the server, or act out a power
+  // cut (power_loss). Null in the fleet.
+  store_fault: StoreFault | null = null
+  // The kill switch for the deferred syncs: false, the default, answers a fetch's grant and a
+  // run's end (not on the job's last attempt) once their lines are
+  // written, and syncs them with the next commit or within
+  // sync_within_ms; enqueue, start and a last-attempt end still wait for
+  // their sync. True waits for every sync before answering, as before.
+  // Harm the deferral risks: a power cut, kernel crash or VM reset (not a
+  // SIGKILL) loses an answered lease, which only frees the job, or an
+  // answered end, which reruns the job about 30 s after the restart. Set
+  // it true (JOBS_SYNC_EVERY_CHANGE=1 in the unit's environment; `lsc-jobs
+  // serve` reads it) to go back.
+  sync_every_change: bool = false
+  // The most a written, unsynced lease or outcome waits for its sync
+  // (lsc/store's LogWriter.sync_within_ms). Harm prevented: on a quiet
+  // server an outcome left unsynced for hours. When hit: one sync no
+  // caller waits on.
+  sync_within_ms: int in 1..60_000 = 50
+  // The kill switch for the prune's index (model.lsc's done_by and
+  // discarded_by): true prunes by walking every ended job, as before. Harm
+  // the index prevents: that walk froze the core about 218 ms a minute at
+  // 1.2 million jobs held, every request waiting behind it (a lease scan bench). Setting it true brings that walk and its stall back; set it
+  // only if the index is found to prune wrongly.
+  prune_by_walk: bool = false
+  // Which router reads, matches and answers requests: "web", lsc/web's
+  // (serve.lsc's header says what it keeps), or "old", the hand router it
+  // replaced, the rollback switch (JOBS_ROUTER=old in the unit's
+  // environment; `lsc-jobs serve` reads it). Both give the same answers;
+  // "old" goes 7 days after "web" is live with no rollback.
+  router: str = "web"
+
+// The router JOBS_ROUTER names (`ServeConfig.router`): unset or "" is
+// "web", anything else as given, which `checkConfig` refuses unless it is
+// "web" or "old", so a typo stops the start.
+pub fn routerOf(word: str | null) -> str:
+  w = word ?: ""
+  if w == "": "web" else: w
+
+// The kind every follower's job takes.
+pub const unit_kind = "unit"
+pub const discard_notice_kind = "discard-notice"
+pub const flood_notice_kind = "flood-notice"
+
+// The ping kind (`lsc-jobs ping`): one no-op job into a host's queue,
+// which its worker answers Done, so an install sees a job run end to end
+// on that host before any follower's trigger is switched on. One try in
+// 10 s, and no discard notice when it fails: the command that sent it
+// waits for it and says so.
+pub const ping_kind = "ping"
+
+pub fn pingKind() -> Kind:
+  Kind(name: ping_kind, timeout_ms: 10_000, max_attempts: 1, max_backoff_s: 1)
+
+// The notice kinds' numbers: a mail send takes seconds; five tries, capped
+// at five minutes apart.
+pub fn noticeKind(name: str) -> Kind:
+  Kind(name: name, timeout_ms: 60_000, max_attempts: 5, max_backoff_s: 300)
+
+// The Kind a follower's job is enqueued with.
+pub fn followerKind(f: Follower) -> Kind:
+  Kind(
+    name: unit_kind
+    timeout_ms: f.timeout_ms
+    max_attempts: f.max_attempts
+    max_backoff_s: f.max_backoff_s
+  )
+
+// A config that can't run, and why, before anything binds or reads.
+pub fn checkConfig(c: ServeConfig) -> null | InvalidError:
+  if not c.state_dir.startsWith("/"): return InvalidError(message: "state_dir is not absolute")
+  if c.health_path != "" and not c.health_path.startsWith("/"):
+    return InvalidError(message: "health_path is not absolute")
+  if c.router != "web" and c.router != "old":
+    return InvalidError(message: f'router is "${c.router}": web or old (JOBS_ROUTER)')
+  if c.worker_port == c.forge_port:
+    return InvalidError(message: "the worker port and the forge port are the same port")
+  mut units = Set<str>()
+  for f in c.followers:
+    if f.unit == "" or f.unit == "*": return InvalidError(message: f'a follower named "${f.unit}"')
+    if units.has(f.unit): return InvalidError(message: f'follower ${f.unit} is named twice')
+    now units.add(f.unit)
+    if f.host == "": return InvalidError(message: f'follower ${f.unit} has no host')
+  mut names = Set<str>()
+  for k in c.callers:
+    if names.has(k.name): return InvalidError(message: f'caller ${k.name} is named twice')
+    now names.add(k.name)
+    if k.name == "" or k.name.contains("/") or k.name.startsWith("."):
+      return InvalidError(message: f'caller "${k.name}" is not a file name')
+  null
+
+// ---- tokens -----------------------------------------------------------------
+
+// The sha256, in hex, of a token: what the server keeps and compares,
+// never the token. A token is 32 random bytes, so its
+// hash names it and gives nothing back.
+pub fn tokenHash(token: str) -> str:
+  sha256.sha256Text(token)
+
+// The callers whose tokens the server found, by token hash. A caller with
+// no credential file is left out (its calls get 401), and the start line
+// names it.
+pub struct Tokens:
+  by_hash: Map<str, Caller>
+  missing: List<str>
+
+// Reads each caller's token from `dir/<name>`, trimming one line end. A
+// token shorter than 16 bytes refuses the start (harm prevented: a
+// guessable token admitting a worker); the error names the credential,
+// and the unit restarts until it is fixed. A token never reaches a log or
+// an answer: only its hash is kept.
+pub fn readTokens[fs](dir: str, callers: List<Caller>) -> Tokens | IoError:
+  mut by_hash = Map<str, Caller>()
+  mut missing: List<str> = []
+  for k in callers:
+    got <= fs.readTextStrict(dir + "/" + k.name)
+    if got is NotFoundError:
+      now missing.push(k.name)
+      continue
+    text = got!
+    token = text.stripSuffix("\n") ?: text
+    if token.length() < 16:
+      return InvalidError(message: f'the credential ${k.name} is shorter than 16 bytes')
+    now by_hash[tokenHash(token)] = k
+  Tokens(by_hash: by_hash, missing: missing)
+
+// The caller a request's `Authorization: Bearer <token>` names, or null.
+pub fn callerOf(t: Tokens, authorization: str | null) -> Caller | null:
+  value = authorization ?: return null
+  token = value.stripPrefix("Bearer ") ?: return null
+  if token == "": return null
+  t.by_hash.get(tokenHash(token))
+
+// The queues `k` may fetch: its host's, and the shared ones it names.
+pub fn queuesOf(k: Caller) -> List<str>:
+  mut qs: List<str> = []
+  if h := k.host: now qs.push("host/" + h)
+  for q in k.queues:
+    if not qs.contains(q): now qs.push(q)
+  qs
+
+// ---- the command under sudo -------------------------------------------------
+
+// Why `lsc-jobs`, run through sudo by the caller whose uid is `sudo_uid`
+// (sudo's own SUDO_UID; "" when sudo set none), refuses `args`, or null
+// when it takes them. It fails closed: only root (SUDO_UID 0) runs every
+// subcommand (the discard mail's ls and retry, an install's ping probe); every other
+// caller, the agent user and any user a later sudoers row admits among
+// them, or a caller sudo didn't name, gets only `triggers off|on [<one
+// follower>]`, the name one of `followers`, and `help`, which prints the
+// usage and opens nothing (an install's probe). An admin runs the rest as
+// root (`sudo -i`, then `sudo -u lsc-jobs ...`).
+// Harm prevented: a sudoers rule lets the agent user run the command as
+// the server's user `lsc-jobs`, and a sudoers argument pattern can match
+// more than one word, so without this any lane on the jobs server's host could run
+// another subcommand (`serve`, `cancel`) as the server's user. When hit,
+// the command exits 2 and says why: the forms it takes and that root runs
+// the rest, or that the name is not one of the followers; the switch is still there to pull.
+pub fn sudoRefusal(sudo_uid: str, args: List<str>, followers: List<Follower>) -> str | null:
+  if sudo_uid == "0": return null
+  if args.length() == 1 and (args.get(0) == "help" or args.get(0) == "--help"): return null
+  only = "under sudo, lsc-jobs runs only `triggers off|on [<one follower>]` and `help`; root runs the rest (`sudo -i` first)"
+  if args.length() < 2 or args.length() > 3: return only
+  if (args.get(0) ?: "") != "triggers": return only
+  word = args.get(1) ?: ""
+  if word != "off" and word != "on": return only
+  name = args.get(2) ?: return null
+  for f in followers:
+    if f.unit == name: return null
+  f'under sudo, "${name}" is not one of the server\'s followers'
+
+// ---- the forge route --------------------------------------------------------
+
+// What a forge event asks for: a push to the
+// branch, a release gone full, or nothing, with why for the log. The event
+// is a hint, trusted for nothing: it names no job, approval, head or
+// verdict, and each follower reads the forge itself.
+pub type ForgeWake = .push | .release | .none
+
+pub struct ForgeHint:
+  wake: ForgeWake
+  why: str
+
+// The hint in a webhook: `event` is its `X-Forgejo-Event` (or
+// `X-Gitea-Event`) header. A push wakes when its `ref` is the branch's;
+// a release when its action is `published` or `updated` and it is neither
+// a draft nor a prerelease (the release bot publishes a release, then
+// edits it to full). The repository must be `repo`.
+pub fn forgeHint(event: str, body: Bytes, repo: str, branch: str) -> ForgeHint:
+  got = json.parseBytes(body)
+  if got is json.JsonError: return ForgeHint(wake: .none, why: "not JSON")
+  doc = got
+  root = doc.root()
+  if doc.kind(root) != "object": return ForgeHint(wake: .none, why: "not a JSON object")
+  r = doc.get(root, "repository") ?: return ForgeHint(wake: .none, why: "no repository")
+  if doc.kind(r) != "object": return ForgeHint(wake: .none, why: "no repository")
+  name = doc.getStringOr(r, "full_name", "")
+  if name != repo: return ForgeHint(wake: .none, why: "not " + repo)
+  if event == "push":
+    ref = doc.getStringOr(root, "ref", "")
+    if ref == "refs/heads/" + branch: return ForgeHint(wake: .push, why: "a push to " + branch)
+    return ForgeHint(wake: .none, why: "a push to " + ref)
+  if event == "release":
+    action = doc.getStringOr(root, "action", "")
+    if action != "published" and action != "updated":
+      return ForgeHint(wake: .none, why: "a release " + action)
+    rel = (
+      doc.get(root, "release")
+      ?: return ForgeHint(wake: .none, why: "a release event with no release")
+    )
+    if doc.getBoolOr(rel, "draft", false): return ForgeHint(wake: .none, why: "a draft release")
+    if doc.getBoolOr(rel, "prerelease", false):
+      return ForgeHint(wake: .none, why: "a prerelease, not full yet")
+    return ForgeHint(wake: .release, why: "a release " + action + ", full")
+  ForgeHint(wake: .none, why: "a " + event + " event")
+
+// The followers a hint wakes.
+pub fn followersWoken(followers: List<Follower>, wake: ForgeWake) -> List<Follower>:
+  mut out: List<Follower> = []
+  for f in followers:
+    if (wake == .push and f.on_push) or (wake == .release and f.on_release): now out.push(f)
+  out
+
+// The enqueue for a follower's trigger: its unit's job in its host's
+// queue, coalesced by unit, so a burst of events makes one waiting job
+// and an event during a run makes one more after it.
+pub fn triggerRequest(f: Follower) -> EnqueueRequest:
+  args = json.encode<UnitArgs>(UnitArgs(unit: f.unit))
+  EnqueueRequest(
+    kind: unit_kind
+    queue: "host/" + f.host
+    args: args
+    unique: Unique(key: f.unit, preset: .coalesce)
+  )
+
+// A `unit` job's args: the unit the worker starts, from its allow list.
+pub struct UnitArgs:
+  unit: str
+
+// ---- the flood limit --------------------------------------------------------
+
+// Each caller's enqueues in the current minute, and when its
+// owner was last told. In memory: a restart forgets it, which at worst
+// lets one more minute's enqueues through and one more notice out.
+pub struct Floods:
+  mut minute: Map<str, int>
+  mut count: Map<str, int>
+  mut told_ms: Map<str, int>
+
+pub fn noFloods() -> Floods:
+  Floods(minute: Map<str, int>(), count: Map<str, int>(), told_ms: Map<str, int>())
+
+// What `floodCheck` decided: let the enqueue through, or refuse it, and
+// whether this refusal tells the owner (once an hour per caller).
+pub struct FloodAnswer:
+  ok: bool
+  tell: bool
+
+// Counts one enqueue by `caller` at `now_ms`, against `per_minute`.
+// `tell` says this refusal should tell the caller's owner (none told in
+// the last hour); the caller marks it told with `floodTold` once the
+// notice job is taken, so a notice the log couldn't take is tried again
+// on the next refusal.
+pub fn floodCheck(mut f: Floods, caller: str, per_minute: int, now_ms: int) -> FloodAnswer:
+  m = now_ms / 60_000
+  mut minute = f.minute
+  mut count = f.count
+  now f.minute = Map<str, int>()
+  now f.count = Map<str, int>()
+  if (minute.get(caller) ?: -1) != m:
+    now minute[caller] = m
+    now count[caller] = 0
+  n = (count.get(caller) ?: 0).add(1, saturate)
+  now count[caller] = n
+  now f.minute = minute
+  now f.count = count
+  if n <= per_minute: return FloodAnswer(ok: true, tell: false)
+  last = f.told_ms.get(caller)
+  if last is int and now_ms.sub(last, saturate) < 3_600_000:
+    return FloodAnswer(ok: false, tell: false)
+  FloodAnswer(ok: false, tell: true)
+
+// Marks `caller`'s owner told of a flood at `now_ms`: no other notice for
+// an hour.
+pub fn floodTold(mut f: Floods, caller: str, now_ms: int):
+  mut told = f.told_ms
+  now f.told_ms = Map<str, int>()
+  now told[caller] = now_ms
+  now f.told_ms = told
+
+// A notice job's args: a mail send's recipient, subject and body.
+pub struct NoticeArgs:
+  to: str
+  subject: str
+  body: str
+
+pub fn noticeRequest(kind: str, queue: str, to: str, subject: str, body: str) -> EnqueueRequest:
+  args = json.encode<NoticeArgs>(NoticeArgs(to: to, subject: subject, body: body))
+  EnqueueRequest(kind: kind, queue: queue, args: args)
+
+// ---- the wire's values ------------------------------------------------------
+
+// The Outcome a worker reported, or why it doesn't read.
+pub fn outcomeOf(w: WireOutcome) -> Outcome | str:
+  if w.kind == "done": return Done()
+  if w.kind == "retry": return Retry(message: w.why)
+  if w.kind == "cancel": return Cancel(reason: w.why)
+  if w.kind == "snooze":
+    if w.ms < 1 or w.ms > 2_592_000_000: return "a snooze of " + w.ms.text() + " ms"
+    return Snooze(ms: w.ms)
+  "an outcome of kind " + w.kind
+
+// The EnqueueRequest a wire enqueue asks for, or why not.
+pub fn enqueueOf(w: EnqueueWire) -> EnqueueRequest | str:
+  let unique: Unique | null = null
+  if key := w.unique_key:
+    preset = w.unique ?: "coalesce"
+    let p: Uniqueness = .coalesce
+    if preset == "once":
+      now p = .once
+    elif preset != "coalesce":
+      return "a unique preset of " + preset
+    let period: int in 1..31_622_400 | null = null
+    if s := w.unique_period_s:
+      if s < 1 or s > 31_622_400: return "a unique period of " + s.text() + " s"
+      now period = s
+    now unique = Unique(key: key, preset: p, period_s: period)
+  EnqueueRequest(kind: w.kind, queue: w.queue, args: w.args, unique: unique, run_at_ms: w.run_at_ms)
+
+// The value of `key` in a query string, percent-decoded ("" when absent).
+pub fn queryValue(query: str, key: str) -> str:
+  for part in query.split("&"):
+    (k, v) = part.cut("=") ?: (part, "")
+    if percentDecode(k) == key: return percentDecode(v)
+  ""
+
+// `s` with each byte outside A-Z a-z 0-9 - . _ ~ written as %XX, for a
+// query value.
+pub fn percentEncode(s: str) -> str:
+  hex = "0123456789ABCDEF".bytes()
+  mut out = Bytes()
+  for c in s.bytes():
+    n = int(c)
+    plain = (
+      (n >= 48 and n <= 57)
+      or (n >= 65 and n <= 90)
+      or (n >= 97 and n <= 122)
+      or n == 45
+      or n == 46
+      or n == 95
+      or n == 126
+    )
+    if plain:
+      now out.push(c)
+    else:
+      now out.push(37)
+      now out.push(hex.get(n / 16) ?: 48)
+      now out.push(hex.get(n % 16) ?: 48)
+  out.textLossy()
+
+fn hexDigit(c: int) -> int in -1..15:
+  if c >= 48 and c <= 57: return c - 48
+  if c >= 65 and c <= 70: return c - 55
+  if c >= 97 and c <= 102: return c - 87
+  -1
+
+// `s` with each %XX read back as its byte; a `%` not followed by two hex
+// digits stays as it is.
+pub fn percentDecode(s: str) -> str:
+  b = s.bytes()
+  mut out = Bytes()
+  let i = 0
+  while i < b.length():
+    byte = b.get(i) ?: uint8(0)
+    if byte == 37 and i.add(2, saturate) < b.length():
+      hi = hexDigit(int(b.get(i.add(1, saturate)) ?: uint8(0)))
+      lo = hexDigit(int(b.get(i.add(2, saturate)) ?: uint8(0)))
+      if hi >= 0 and lo >= 0:
+        now out.push(uint8(hi * 16 + lo))
+        now i = i.add(3, saturate)
+        continue
+    now out.push(byte)
+    now i = i.add(1, saturate)
+  out.textLossy()

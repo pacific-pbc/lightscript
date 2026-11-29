@@ -1,0 +1,629 @@
+// The registry's transparency log: its reading side and `write_atomic`,
+// and its writers, `init`, `prepare`, `commit` and the write lock.
+//
+// An append-only Merkle tree with RFC 6962 hashing: a leaf hashes as
+// SHA-256(0x00 || entry), a node as SHA-256(0x01 || left || right). It is
+// stored in the C2SP tlog-tiles layout for level-0 hash tiles and entry
+// bundles (tiles of 256), under `<registry>/log/tile/`. The checkpoint,
+// `<registry>/log/checkpoint`, names the origin, the tree size and the
+// root hash; its signature (SSHSIG) comes from pkg_sign.lsc.
+//
+// A client reads every level-0 hash and recomputes the root, which checks
+// inclusion and consistency exactly.
+import sha256
+
+// The entries in a full tile.
+const pkg_log_tile = 256
+
+// SHA-256(0x00 || entry).
+fn pkgLogLeafHash(entry: Bytes) -> Bytes:
+  sha256.sha256(Bytes([0]) + entry)
+
+// SHA-256(0x01 || left || right).
+fn pkgLogNodeHash(left: Bytes, right: Bytes) -> Bytes:
+  sha256.sha256(Bytes([1]) + left + right)
+
+// The RFC 6962 root of `leaves`: the empty tree hashes as SHA-256 of
+// nothing; otherwise split at the
+// largest power of two below the size.
+fn pkgLogRoot(leaves: List<Bytes>) -> Bytes:
+  pkgLogRootOf(leaves, 0, leaves.length())
+
+// The root of `leaves[from..to]`.
+fn pkgLogRootOf(leaves: List<Bytes>, from: int, to: int) -> Bytes:
+  n = to.sub(from, saturate)
+  if n <= 0: return sha256.sha256(Bytes())
+  if n == 1: return leaves.get(from) ?: Bytes()
+  // The largest power of two below `n`.
+  let k = 1
+  while k.mul(2, saturate) < n:
+    now k = k.mul(2, saturate)
+  mid = from.add(k, saturate)
+  pkgLogNodeHash(pkgLogRootOf(leaves, from, mid), pkgLogRootOf(leaves, mid, to))
+
+// A tile path in the C2SP encoding: `tile/0/x001/234`, with `.p/<width>`
+// for a partial tile.
+fn pkgLogTilePath(level: str, index: int, width: int) -> str:
+  digits = index.text()
+  groups = (digits.length() + 2) / 3
+  padded = index.text(width: groups * 3, fill: "0")
+  mut parts: List<str> = []
+  let at = 0
+  while at < padded.length():
+    group = padded.slice(at, at.add(3, saturate)) ?: "000"
+    now at = at.add(3, saturate)
+    now parts.push(if at < padded.length(): "x" + group else: group)
+  let path = f'tile/${level}/${joinTexts(parts, "/")}'
+  if width < pkg_log_tile: now path = path + f'.p/${width}'
+  path
+
+// The log in a registry directory, or, for a client, at a registry URL.
+// A served log is only read;
+// every writer works on a directory.
+struct PkgLog:
+  dir: str
+  // The log's URL, for a served registry.
+  url: str | null = null
+
+// A checkpoint: the log's origin, its size and its
+// root hash. The size is a `usize` in the Rust lsc.
+struct PkgCheckpoint:
+  origin: str
+  size: uint64
+  root: Bytes
+
+// The checkpoint's three lines.
+fn pkgCheckpointText(c: PkgCheckpoint) -> str:
+  f'${c.origin}\n${c.size}\n${c.root.hex()}\n'
+
+fn pkgCheckpointEqual(a: PkgCheckpoint, b: PkgCheckpoint) -> bool:
+  a.origin == b.origin and a.size == b.size and a.root == b.root
+
+// A number as Rust's `str::parse` of an unsigned integer reads it: an
+// optional `+`, then decimal digits, within `uint64`.
+fn pkgParseUnsigned(text: str) -> uint64 | null:
+  digits = text.stripPrefix("+") ?: text
+  if digits == "" or digits.startsWith("+"): return null
+  n = uint64.parse(digits)
+  if n is ParseError: return null
+  n
+
+// The value of hex digit `b`, either case, or null.
+fn pkgHexValue(b: uint8) -> int in 0..15 | null:
+  if b >= 48 and b <= 57: return int(b) - 48
+  if b >= 97 and b <= 102: return int(b) - 87
+  if b >= 65 and b <= 70: return int(b) - 55
+  null
+
+// 64 hex digits as 32 bytes, or null: each pair as
+// Rust's `u8::from_str_radix(pair, 16)` reads it,
+// which takes either case and a `+` before one digit.
+fn pkgLogFromHex(text: str) -> Bytes | null:
+  bytes = text.bytes()
+  if bytes.length() != 64: return null
+  mut out = Bytes()
+  let i = 0
+  while i < 64:
+    // A pair that cuts a character is no pair (`str::get`).
+    if text.slice(i, i.add(2, saturate)) is null:
+      return null
+    first = bytes.get(i) ?: 0
+    second = bytes.get(i.add(1, saturate)) ?: 0
+    low = pkgHexValue(second) ?: return null
+    let high: int in 0..15 = 0
+    if first != 43: now high = pkgHexValue(first) ?: return null
+    now out.push(uint8(high * 16 + low))
+    now i = i.add(2, saturate)
+  out
+
+// The three lines of a checkpoint.
+fn pkgCheckpointParse(text: str) -> PkgCheckpoint | CompileError:
+  lines = text.lines()
+  if lines.length() != 3:
+    return CompileError(message: "a checkpoint is three lines: origin, size, root")
+  size = pkgParseUnsigned(lines.get(1) ?: "")
+  if size is null: return CompileError(message: "a checkpoint's size is a number")
+  root = pkgLogFromHex(lines.get(2) ?: "")
+  if root is null: return CompileError(message: "a checkpoint's root is 64 hex digits")
+  PkgCheckpoint(origin: lines.get(0) ?: "", size: size, root: root)
+
+// The log of the registry
+// in directory `registry`.
+fn pkgLogAt(registry: str) -> PkgLog:
+  PkgLog(dir: pkgPathJoin(registry, "log"))
+
+// The log of a registry a client reads.
+fn pkgLogOf(registry: PkgLocation) -> PkgLog:
+  if registry is PkgDir: return pkgLogAt(registry.path)
+  PkgLog(dir: "", url: f'${registry.url}/log')
+
+// One file of the log, from
+// its directory or its URL.
+fn pkgLogRead[clock, env, fs.read, log, proc](
+  registry_log: PkgLog
+  rel: str
+) -> Bytes | CompileError:
+  if url := registry_log.url:
+    got <= pkgRemoteGet(f'${url}/${rel}')
+    return got
+  path = pkgPathJoin(registry_log.dir, rel)
+  bytes <= fs.readBytes(path)
+  if bytes is IoError:
+    reason <= pkgOsReason(path, bytes)
+    return CompileError(message: f'cannot read the log\'s `${path}`: ${reason}')
+  bytes
+
+// Whether `path`, links followed, is a file (`Path::is_file`) or a
+// directory (`Path::is_dir`).
+fn pkgIsKind[fs.read](path: str, kind: str) -> bool:
+  info <= fs.info(path, follow: true)
+  info is FileInfo and info.kind == kind
+
+// Any part of a log (checkpoint, key, tiles, lock) means a log, so a
+// registry with a missing checkpoint fails as a broken log, never as a
+// registry without a log. A bare `log/` holding only packages (a
+// registry without a log, from before the owner `log` was reserved) is not
+// a log, even one with a package named `log/checkpoint`,
+// `log/lock` or `log/tile`: those are directories, and a
+// package's children are versions, never `0` or `entries`.
+fn pkgLogExists[fs.read](log: PkgLog) -> bool:
+  for name in ["checkpoint", "key.pub", "lock"]:
+    found <= pkgIsKind(pkgPathJoin(log.dir, name), "file")
+    if found: return true
+  for name in ["tile/0", "tile/entries"]:
+    found <= pkgIsKind(pkgPathJoin(log.dir, name), "dir")
+    if found: return true
+  false
+
+// A `log/` directory that holds
+// only legacy packages.
+fn pkgLogHoldsPackages[fs.read](log: PkgLog) -> bool:
+  dir <= pkgIsKind(log.dir, "dir")
+  if not dir: return false
+  exists <= pkgLogExists(log)
+  not exists
+
+// The width of the tile at `done` entries of `size`: the rest, at most a
+// tile.
+fn pkgLogWidth(size: uint64, done: int) -> int in 0..256:
+  left = size.sub(done.to(uint64, saturate), saturate)
+  if left > 256: return 256
+  int(left)
+
+// Every entry, in order,
+// from the entry bundles.
+fn pkgLogEntries[clock, env, fs.read, log, proc](
+  registry_log: PkgLog
+  size: uint64
+) -> List<Bytes> | CompileError:
+  mut out: List<Bytes> = []
+  let index = 0
+  while out.length().to(uint64, saturate) < size:
+    width = pkgLogWidth(size, out.length())
+    path = pkgLogTilePath("entries", index, width)
+    bytes <= pkgLogRead(registry_log, path)
+    if bytes is CompileError: return bytes
+    let at = 0
+    let n = 0
+    while n < width:
+      high = bytes.get(at) ?: return CompileError(message: "a log entry bundle is short")
+      low = (
+        bytes.get(at.add(1, saturate))
+        ?: return CompileError(message: "a log entry bundle is short")
+      )
+      length = int(high) * 256 + int(low)
+      now at = at.add(2, saturate)
+      end = at.add(length, saturate)
+      entry = bytes.slice(at, end) ?: return CompileError(message: "a log entry bundle is short")
+      now out.push(entry)
+      now at = end
+      now n = n + 1
+    if at != bytes.length():
+      return CompileError(message: f'the log\'s `${path}` has bytes after its entries')
+    now index = index.add(1, saturate)
+  out
+
+// The level-0 hashes,
+// from the hash tiles.
+fn pkgLogLeafHashes[clock, env, fs.read, log, proc](
+  registry_log: PkgLog
+  size: uint64
+) -> List<Bytes> | CompileError:
+  mut out: List<Bytes> = []
+  let index = 0
+  while out.length().to(uint64, saturate) < size:
+    width = pkgLogWidth(size, out.length())
+    path = pkgLogTilePath("0", index, width)
+    bytes <= pkgLogRead(registry_log, path)
+    if bytes is CompileError: return bytes
+    if bytes.length() != width * 32:
+      return CompileError(message: f'the log\'s `${path}` has the wrong size')
+    let at = 0
+    while at < bytes.length():
+      now out.push(bytes.slice(at, at.add(32, saturate)) ?: Bytes())
+      now at = at.add(32, saturate)
+    now index = index.add(1, saturate)
+  out
+
+// The checkpoint, its signature and the file's bytes exactly as received,
+// for a fork report, read once from one file: the checkpoint's
+// three lines, a blank line, and the armored SSHSIG. One file, so a
+// reader sees both or neither
+// (`signed_checkpoint` is its first two).
+fn pkgLogReceivedCheckpoint[clock, env, fs.read, log, proc](
+  registry_log: PkgLog
+) -> (PkgCheckpoint, str, Bytes) | CompileError:
+  bytes <= pkgLogRead(registry_log, "checkpoint")
+  if bytes is CompileError: return bytes
+  (checkpoint, sig) = pkgLogSplitSigned(bytes)!
+  (checkpoint, sig, bytes)
+
+// The log's checkpoint,
+// its signature unchecked.
+fn pkgLogCheckpoint[clock, env, fs.read, log, proc](
+  registry_log: PkgLog
+) -> PkgCheckpoint | CompileError:
+  received <= pkgLogReceivedCheckpoint(registry_log)
+  if received is CompileError: return received
+  (checkpoint, _, _) = received
+  checkpoint
+
+// Reads the whole log and checks it against `checkpoint`: each entry
+// hashes to its level-0 hash, and the hashes give the root. Gives the
+// entries and the hashes, so a
+// caller never reads them twice.
+fn pkgLogReadChecked[clock, env, fs.read, log, proc](
+  registry_log: PkgLog
+  checkpoint: PkgCheckpoint
+) -> (List<Bytes>, List<Bytes>) | CompileError:
+  entries <= pkgLogEntries(registry_log, checkpoint.size)
+  if entries is CompileError: return entries
+  hashes <= pkgLogLeafHashes(registry_log, checkpoint.size)
+  if hashes is CompileError: return hashes
+  let i = 0
+  while i < entries.length() and i < hashes.length():
+    entry = entries.get(i) ?: Bytes()
+    if pkgLogLeafHash(entry) != (hashes.get(i) ?: Bytes()):
+      return CompileError(message: f'the log\'s entry ${i} does not match its hash')
+    now i = i + 1
+  if pkgLogRoot(hashes) != checkpoint.root:
+    return CompileError(message: "the log's hashes do not give the checkpoint's root")
+  (entries, hashes)
+
+// The empty log's checkpoint, to
+// sign before `init` writes it.
+fn pkgLogEmpty(origin: str) -> PkgCheckpoint:
+  PkgCheckpoint(origin: origin, size: 0, root: pkgLogRoot([]))
+
+// Splits a signed checkpoint file: the checkpoint's three lines, a blank
+// line, and the armored SSHSIG.
+fn pkgLogSplitSigned(bytes: Bytes) -> (PkgCheckpoint, str) | CompileError:
+  text = bytes.text()
+  if text is Utf8Error: return CompileError(message: "the registry's checkpoint is not text")
+  pair = (
+    text.cut("\n\n")
+    ?: return CompileError(message: "the registry's checkpoint has no signature")
+  )
+  (body, sig) = pair
+  checkpoint = pkgCheckpointParse(body + "\n")!
+  // One byte form, as the writer makes it, so the bytes a fork report
+  // quotes are the bytes that were signed.
+  if pkgCheckpointText(checkpoint) + "\n" + sig != text:
+    return CompileError(message: "the registry's checkpoint is not in its canonical form")
+  (checkpoint, sig)
+
+// Checks that `new` extends `old`: the first `old.size` leaves of the log
+// at `new` give `old`'s root.
+fn pkgLogExtends(
+  old: PkgCheckpoint
+  new: PkgCheckpoint
+  hashes: List<Bytes>
+) -> null | CompileError:
+  if old.origin != new.origin:
+    return CompileError(
+      message: f'the log\'s origin changed from `${old.origin}` to `${new.origin}`'
+    )
+  let count = hashes.length()
+  if old.size < count.to(uint64, saturate): now count = old.size.to(int, saturate)
+  if new.size < old.size or pkgLogRootOf(hashes, 0, count) != old.root:
+    return CompileError(
+      message: f'the log\'s checkpoint of size ${new.size} does not extend the one of size ${old.size} seen before: the log forked or shrank; keep both checkpoints and report them'
+    )
+  null
+
+// Writes through a temporary sibling and one rename.
+// The sibling has a random name and is created new,
+// so it never follows a planted symlink.
+fn pkgWriteAtomic[fs.write, random](path: str, bytes: Bytes) -> null | CompileError:
+  dir = parentDir(path)
+  if dir != "":
+    made <= fs.makeDirs(dir)
+    if made is IoError:
+      return CompileError(message: f'cannot create `${dir}`: ${pkgWriteReason(made)}')
+  parts = path.split("/")
+  name = parts.get(parts.length() - 1) ?: ""
+  drawn <= random.hex(bytes: 16)
+  if drawn is IoError: return CompileError(message: f'cannot read /dev/urandom: ${drawn.message}')
+  tmp = pkgPathJoin(dir, f'.${name}.tmp-${drawn}')
+  written <= fs.writeBytes(tmp, bytes, createNew: true)
+  if written is IoError:
+    _ <= fs.remove(tmp)
+    return CompileError(message: f'cannot write `${tmp}`: ${pkgWriteReason(written)}')
+  moved <= fs.rename(tmp, path)
+  if moved is IoError:
+    _ <= fs.remove(tmp)
+    return CompileError(message: f'cannot move `${path}` into place: ${pkgWriteReason(moved)}')
+  null
+
+// An append, computed but not written.
+struct PkgPrepared:
+  // The new entry's index in the log.
+  index: int
+  checkpoint: PkgCheckpoint
+  // Each file the append writes, and its bytes.
+  writes: List<(str, Bytes)>
+
+// Creates the log with its
+// signed empty checkpoint.
+fn pkgLogInit[fs.write, random](
+  registry_log: PkgLog
+  checkpoint: PkgCheckpoint
+  sig: str
+) -> null | CompileError:
+  dir = registry_log.dir
+  if dir != "":
+    made <= fs.makeDirs(dir)
+    if made is IoError:
+      return CompileError(message: f'cannot create `${dir}`: ${pkgWriteReason(made)}')
+  written <= pkgLogWriteCheckpoint(registry_log, checkpoint, sig)
+  written
+
+// The checkpoint and its signature in one file: its three lines, a blank
+// line, and the armored SSHSIG.
+fn pkgLogWriteCheckpoint[fs.write, random](
+  registry_log: PkgLog
+  checkpoint: PkgCheckpoint
+  sig: str
+) -> null | CompileError:
+  text = pkgCheckpointText(checkpoint) + "\n" + sig
+  written <= pkgWriteAtomic(pkgPathJoin(registry_log.dir, "checkpoint"), text.bytes())
+  written
+
+// The writes that append `entry`, and the checkpoint they give, with
+// nothing written yet: the caller
+// signs the checkpoint, then commits.
+fn pkgLogPrepare[clock, env, fs.read, log, proc](
+  registry_log: PkgLog
+  entry: Bytes
+) -> PkgPrepared | CompileError:
+  if entry.length() > 65535: return CompileError(message: "a log entry is at most 65535 bytes")
+  received <= pkgLogReceivedCheckpoint(registry_log)
+  if received is CompileError: return received
+  (old, _, _) = received
+  checked <= pkgLogReadChecked(registry_log, old)
+  if checked is CompileError: return checked
+  (entries, hashes) = checked
+  pkgLogAppended(registry_log.dir, old, entries, hashes, entry)
+
+// The append of `entry` to the log in `dir` whose checkpoint is `old`,
+// whose entries `pkgLogReadChecked` gave with their
+// level-0 hashes. Only the last tile of each kind
+// changes; earlier full tiles stay. A tile's bundle
+// holds each entry after its length in two bytes,
+// big-endian, and its hash tile each entry's leaf hash.
+fn pkgLogAppended(
+  dir: str
+  old: PkgCheckpoint
+  entries: List<Bytes>
+  hashes: List<Bytes>
+  entry: Bytes
+) -> PkgPrepared:
+  index = entries.length()
+  mut all = entries
+  now all.push(entry)
+  mut leaves = hashes
+  now leaves.push(pkgLogLeafHash(entry))
+  tile = index / pkg_log_tile
+  start = tile.mul(pkg_log_tile, saturate)
+  width = all.length().sub(start, saturate)
+  mut bundle = Bytes()
+  for e in all.slice(start, all.length()) ?: []:
+    length = e.length()
+    now bundle.push((length / 256).to(uint8, wrap))
+    now bundle.push((length % 256).to(uint8, wrap))
+    now bundle.append(e)
+  mut tile_hashes = Bytes()
+  for h in leaves.slice(start, leaves.length()) ?: []:
+    now tile_hashes.append(h)
+  bundle_path = pkgPathJoin(dir, pkgLogTilePath("entries", tile, width))
+  hashes_path = pkgPathJoin(dir, pkgLogTilePath("0", tile, width))
+  writes = [(bundle_path, bundle), (hashes_path, tile_hashes)]
+  checkpoint = PkgCheckpoint(
+    origin: old.origin
+    size: all.length().to(uint64, saturate)
+    root: pkgLogRoot(leaves)
+  )
+  PkgPrepared(index: index, checkpoint: checkpoint, writes: writes)
+
+// Writes the tiles, then the signed checkpoint. A reader of the old
+// checkpoint still finds every tile it names, since a partial tile's
+// path names its width.
+fn pkgLogCommit[fs.write, random](
+  registry_log: PkgLog
+  prepared: PkgPrepared
+  sig: str
+) -> null | CompileError:
+  for write in prepared.writes:
+    (path, bytes) = write
+    written <= pkgWriteAtomic(path, bytes)
+    if written is CompileError: return written
+  checkpointed <= pkgLogWriteCheckpoint(registry_log, prepared.checkpoint, sig)
+  checkpointed
+
+// How long the `kill -0` probe of a lock's holder may run, which the Rust
+// lsc does not bound: ten seconds.
+const pkg_lock_probe_ms = 10000
+
+// An exclusive lock on a log while it is written: `log/lock`, created
+// new, removed when the write ends. It holds the writer's pid and start
+// time. A second writer fails at once, and the error says whether the
+// holder still runs; it never takes the lock over, since two takers could
+// both win. The Rust lsc and lsc2 write and read the same
+// file, so their writers exclude each other. The Rust lsc
+// removes the file when its lock is dropped; lsc2's taker
+// removes it with `pkgWriteLockRelease` on every path.
+struct PkgWriteLock:
+  path: str
+
+// The lock file's text: the holder's
+// pid and its start, in Unix seconds.
+fn pkgWriteLockText(pid: int, started: uint64) -> str:
+  f'pid ${pid}\nstarted ${started}\n'
+
+// The log's write lock, `log/lock`.
+fn pkgWriteLockTake[clock, env, fs.read, fs.write, proc, random](
+  registry_log: PkgLog
+) -> PkgWriteLock | CompileError:
+  taken <= pkgWriteLockAt(pkgPathJoin(registry_log.dir, "lock"))
+  taken
+
+// The same lock at any path, such
+// as a witness's state.
+fn pkgWriteLockAt[clock, env, fs.read, fs.write, proc, random](
+  path: str
+) -> PkgWriteLock | CompileError:
+  let tries = 0
+  while true:
+    tried <= pkgWriteLockTry(path, tries)
+    if tried is null:
+      now tries = tries.add(1, saturate)
+      continue
+    return tried
+  CompileError(message: f'cannot create `${path}`')
+
+// One try at the lock at `path`, after `tries` that found it released:
+// the lock, or the error,
+// or null to try again.
+fn pkgWriteLockTry[clock, env, fs.read, fs.write, proc, random](
+  path: str
+  tries: int
+) -> PkgWriteLock | CompileError | null:
+  // The lock is taken in one step that either makes `path` or fails
+  // whole: the holder's text is written to a new file of a random name
+  // beside it, which is then renamed to `path` with `noReplace`, refusing
+  // a lock already there as Rust's `create_new` open does. The Rust lsc
+  // makes the file, then writes it; a write or close that fails after
+  // lsc2's file was made at `path` would leave a lock that nobody
+  // releases, and no `fs` call gives a handle to a file made new. So
+  // the lock appears with its text, and only a lock this writer took
+  // is ever its to release.
+  parts = path.split("/")
+  name = parts.get(parts.length() - 1) ?: ""
+  drawn <= random.hex(bytes: 16)
+  if drawn is IoError: return CompileError(message: f'cannot read /dev/urandom: ${drawn.message}')
+  temp = pkgPathJoin(parentDir(path), f'.${name}.tmp-${drawn}')
+  ours = pkgWriteLockText(proc.selfPid(), pkgNowSeconds())
+  written <= fs.writeText(temp, ours, createNew: true)
+  if written is IoError:
+    _ <= fs.remove(temp)
+    return CompileError(message: f'cannot create `${path}`: ${pkgWriteReason(written)}')
+  made <= fs.rename(temp, path, noReplace: true)
+  if made is null: return PkgWriteLock(path: path)
+  _ <= fs.remove(temp)
+  if ioKindWord(made) != "exists":
+    return CompileError(message: f'cannot create `${path}`: ${pkgWriteReason(made)}')
+  // A file gone before the first read was released
+  // too.
+  read <= fs.readTextStrict(path)
+  let gone = false
+  let text = ""
+  if read is IoError:
+    missing <= missingFile(path, read)
+    now gone = missing
+  else:
+    now text = read
+  held <= pkgWriteLockHeld(path, text)
+  (message, stale) = held
+  // A holder that released the lock and exited between the read and the
+  // probe looks dead. Only a file that still names the dead pid is
+  // stale; one that is gone or changed was released, so try again.
+  let released = gone
+  if not gone and stale:
+    changed <= pkgWriteLockReleased(path, text)
+    now released = changed
+  if released and tries < 3: return null
+  if released:
+    return CompileError(
+      message: f'another writer holds `${path}`: it was taken and released ${tries} times while this writer waited; retry'
+    )
+  CompileError(message: message)
+
+// Ends the write that holds `lock`: removes its file, ignoring a failure,
+// as the Rust lsc's `Drop` for `WriteLock` does.
+fn pkgWriteLockRelease[fs.write](lock: PkgWriteLock):
+  _ <= fs.remove(lock.path)
+
+// True when the lock file no longer reads `text`: it is gone, or a new
+// holder wrote it, so the holder
+// that `text` names released it.
+fn pkgWriteLockReleased[fs.read](path: str, text: str) -> bool:
+  read <= fs.readTextStrict(path)
+  if read is IoError: return true
+  read != text
+
+// The rest of the first line of a
+// lock's `text` that starts with `key`.
+fn pkgWriteLockField(text: str, key: str) -> str | null:
+  for line in textLines(text):
+    if rest := line.stripPrefix(key): return rest
+  null
+
+// The holder's pid that a lock's `text` names: ASCII digits, of a `u32`
+// above 0, as written; else null.
+fn pkgWriteLockPid(text: str) -> str | null:
+  pid = pkgWriteLockField(text, "pid ") ?: return null
+  if not pkgRegistryDigits(pid): return null
+  n = uint64.parse(pid)
+  if n is ParseError: return null
+  if n == 0 or n > 4294967295: return null
+  pid
+
+// The error for a held lock at `path` whose holder is `pid` (null where
+// the lock names none), started at `started`, as `kill -0` found it:
+// `running`, or `unknown` where it could not tell. The flag is true when
+// the holder is not running.
+fn pkgWriteLockMessage(
+  path: str
+  pid: str | null
+  started: str
+  running: bool
+  unknown: bool
+) -> (str, bool):
+  if pid is null:
+    nobody = f'another writer holds `${path}`, which names no holder: if no publish is running, remove the file'
+    return (nobody, false)
+  if running:
+    waiting = f'another writer holds `${path}`: pid ${pid}, started ${started}; wait for it'
+    return (waiting, false)
+  if unknown:
+    unchecked = f'another writer holds `${path}`: pid ${pid}, started ${started}, which this user cannot check; ask its owner, or remove the file if no publish is running'
+    return (unchecked, false)
+  stopped = f'`${path}` names pid ${pid}, started ${started}, which is not running: the writer stopped; remove the file'
+  (stopped, true)
+
+// The error for a held lock whose file reads `text`: its holder, and
+// whether that process runs, by `kill -0 <pid>`.
+// The flag is true when the holder is not running.
+fn pkgWriteLockHeld[env, proc](path: str, text: str) -> (str, bool):
+  pid = pkgWriteLockPid(text)
+  started = pkgWriteLockField(text, "started ") ?: "at an unknown time"
+  holder = pid ?: return pkgWriteLockMessage(path, null, started, false, false)
+  // `kill -0` fails with EPERM for a live process of another user: that
+  // holder may be running, so this never says to remove its lock.
+  probe <= proc.output("kill", args: ["-0", holder], inherit: true, timeout_ms: pkg_lock_probe_ms)
+  let running = false
+  let unknown = true
+  if probe is ProcessOutput:
+    now running = probe.status == 0
+    now unknown = probe.status != 0 and not probe.stderr.textLossy().contains("No such process")
+  pkgWriteLockMessage(path, holder, started, running, unknown)

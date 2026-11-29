@@ -1,0 +1,900 @@
+// What lowering needs from a program that N7's checker (typer.lsc) types
+// in full: the frame slot of each binding, the function each call calls,
+// and each binding's declared type. N5's check.lsc gives the slots and
+// callees for the N5 subset; this gives the same `Checked` for the typed
+// path, by N5's rule: a name is declared once in a function and the blocks
+// inside it, and a block's names end with it.
+
+import codegen
+
+// A binding in scope.
+struct InScope:
+  name: str
+  slot: int
+  // Its declared type, an id into the typer's `Env.types`.
+  ty: int
+
+// The walk over one program.
+struct Binder:
+  // The functions `--reached-only`'s cut dropped (`Program.reach_dropped`):
+  // a call or method the checker resolved to one of them fails here,
+  // naming it, rather than binding no callee (`droppedCallee`).
+  dropped: Map<str, bool> = Map<str, bool>()
+  nodes: List<Node>
+  typed: Typed
+  // Each node's names: a `:=` binding's, in order.
+  names: Map<int, List<str>>
+  // Each function's index, by name: free functions, and `S.m` methods.
+  indexes: Map<str, int>
+  mut scope: List<InScope>
+  mut count: int
+  mut slots: Map<int, int>
+  mut callees: Map<int, int>
+  mut constants: Map<int, int>
+  // The declared type of the binding that each `decl`, `assign` and
+  // `name` node names.
+  mut declared: Map<int, int>
+  // The type each `is` names.
+  mut tests: Map<int, int>
+  // For each `is` of an interface and each `fits`: whether the tested
+  // value's type conforms, or each member of its union, in order.
+  mut conforming: Map<int, List<bool>>
+  // Each closure literal's own frame, by node.
+  mut closures: Map<int, ClosureFrame>
+  // The frame of each closure type whose literal is a copy in a
+  // block call's region (`bindClosure`).
+  mut copied_closures: Map<int, ClosureFrame>
+  // The capability values that a closure literal in the function being
+  // bound carries in its environment (`closingCount`), or in the block
+  // call's region being bound (`regionClosing`).
+  mut closing: int
+  // Which of those values are a `mem` capability's, bit `i` for value
+  // `i` (`memMask`): a closure shares a split's link as it is and copies
+  // each other value (lower_closures.lsc, `closedCapabilities`).
+  mut closing_mems: int
+  // Whether the program splits `mem` (`splitsMemory`): only then is a
+  // value shared as it is (`closing_mems`); elsewhere every one is copied.
+  splits: bool
+  // The capabilities of each block call's region (`regionCaps`);
+  // whether a closure literal in the function being bound may carry
+  // capability values at all (`closingCount`): not in a generator's body
+  // nor in a program that narrows none; and the
+  // `closing` around each region, by region, which a block's copy in it
+  // binds its body with.
+  region_caps: Map<int, List<str>>
+  mut carrying: bool
+  mut outer_closings: Map<int, int>
+  // `envValues`' scan, bit 1 for an
+  // `env.with`, bit 2 for a `log.into` (lower_io.lsc, `scanValue`).
+  env_values: int
+  // Each type's methods, the `methodsByType` of `typed.sigs`, made once,
+  // for each conformance test's `methodNamesIn`. Without it each test read
+  // every signature's name for each type it asked about (`methodNames`):
+  // about 137 ms of CPU of a large program's edit build (Nov 24).
+  method_index: Map<str, List<str>>
+  // Each service's node and kids, to the service's node
+  // (lower_services.lsc, `servicesByNode`), made once.
+  services: Map<int, int>
+
+  fn nodeAt(self, id: int) -> Node:
+    self.nodes.get(id) ?: noNode()
+
+  fn lookup(self, name: str) -> InScope | null:
+    let i = self.scope.length()
+    while i > 0:
+      now i = i - 1
+      bound = self.scope.get(i) ?: break
+      if bound.name == name: return bound
+    null
+
+  fn note(mut self, id: int, bound: InScope):
+    mut slots = self.slots
+    now self.slots = Map<int, int>()
+    now slots[id] = bound.slot
+    now self.slots = slots
+    mut declared = self.declared
+    now self.declared = Map<int, int>()
+    now declared[id] = bound.ty
+    now self.declared = declared
+
+  fn declare(mut self, id: int, name: str, ty: int):
+    bound = now self.push(name, ty)
+    now self.note(id, bound)
+
+  // A new binding in scope, in the next slot.
+  fn push(mut self, name: str, ty: int) -> InScope:
+    bound = InScope(name: name, slot: self.count, ty: ty)
+    now self.count = self.count.add(1, saturate)
+    mut scope = self.scope
+    now self.scope = []
+    now scope.push(bound)
+    now self.scope = scope
+    bound
+
+  // The function call `id` of `text` names: the instance of a generic
+  // function that the call reaches (instances.lsc), or `text`.
+  fn calledName(self, id: int, text: str) -> str:
+    call = self.typed.calls.get(id) ?: return text
+    if isInstanceOf(call.name, text): call.name else: text
+
+  fn callee(mut self, id: int, index: int):
+    mut callees = self.callees
+    now self.callees = Map<int, int>()
+    now callees[id] = index
+    now self.callees = callees
+
+  fn tested(mut self, id: int, ty: int):
+    mut tests = self.tests
+    now self.tests = Map<int, int>()
+    now tests[id] = ty
+    now self.tests = tests
+
+  fn conforms(mut self, id: int, each: List<bool>):
+    mut conforming = self.conforming
+    now self.conforming = Map<int, List<bool>>()
+    now conforming[id] = each
+    now self.conforming = conforming
+
+  fn constant(mut self, id: int, value: int):
+    mut constants = self.constants
+    now self.constants = Map<int, int>()
+    now constants[id] = value
+    now self.constants = constants
+
+  // The type the typer gave node `id`, or `never`'s.
+  fn typeOf(self, id: int) -> int:
+    self.typed.types.get(id) ?: tyNever()
+
+// The walk of node `id` and its kids.
+fn bindNode(mut b: Binder, mut env: Env, id: int) -> null | codegen.CodegenError | Diagnostic:
+  if id < 0: return null
+  node = b.nodeAt(id)
+  k = node.kind
+  if k == "block":
+    saved = b.scope.length()
+    for kid in node.kids:
+      bindNode(mut b, mut env, kid)!
+    mut scope = b.scope
+    now b.scope = []
+    while scope.length() > saved:
+      now scope.pop()
+    now b.scope = scope
+    return null
+  if k == "decl":
+    // The value first: it cannot name the binding it makes.
+    value = node.kids.get(1) ?: -1
+    bindNode(mut b, mut env, value)!
+    // `_ = e` binds no name that the checker lets a program read
+    // (must_handle.lsc), but its value takes a slot of its own,
+    // held to the end of the block as a binding's is, so that a
+    // lock it holds stays held. Each `_` is its own: a block may
+    // have many. Its slot takes a name no program can write, so
+    // a parameter named `_` still reads as itself, as in lsc.
+    annotation = node.kids.get(0) ?: -1
+    let ty = b.typeOf(value)
+    if annotation >= 0:
+      resolved = resolveBound(b.typed, mut env, annotation)
+      if resolved is Declared: now ty = resolved.ty
+    name = if node.text == "_": "_#" + id.text() else: node.text
+    now b.declare(id, name, ty)
+    return null
+  if k == "for" or k == "collection-for":
+    // The iterable first; the loop's name is the `for` node's, and ends
+    // with the body.
+    iter = node.kids.get(0) ?: -1
+    bindNode(mut b, mut env, iter)!
+    saved = b.scope.length()
+    iter_ty = b.typeOf(iter)
+    let element = tyNever()
+    if part := env.parts(iter_ty).get(0): now element = part.ty
+    // A struct's items are its `Iterator<T>`'s `T`.
+    if env.info(iter_ty).kind == "adt":
+      item = iteratorItem(mut env, b.typed.sigs, iter_ty)
+      if item is Declared: now element = item.ty
+    seconds = b.names.get(id) ?: []
+    if seconds.length() == 0:
+      now b.declare(id, node.text, element)
+    else:
+      // `for k, v in pairs`: a slot for each part of the pair, in order;
+      // a map's are its key and its value.
+      parts = env.parts(if env.info(iter_ty).kind == "Map": iter_ty else: element)
+      bound = now b.push(node.text, (parts.get(0) ?: env.plain(tyNever())).ty)
+      now b.note(id, bound)
+      let i = 1
+      for name in seconds:
+        now b.push(name, (parts.get(i) ?: env.plain(tyNever())).ty)
+        now i = i.add(1, saturate)
+    bindNode(mut b, mut env, node.kids.get(1) ?: -1)!
+    mut scope = b.scope
+    now b.scope = []
+    while scope.length() > saved:
+      now scope.pop()
+    now b.scope = scope
+    return null
+  if k == "tuple-bind":
+    // `(a, b) = value`: a slot for each part, `_` too, in order.
+    value = node.kids.get(0) ?: -1
+    bindNode(mut b, mut env, value)!
+    parts = env.parts(b.typeOf(value))
+    let i = 0
+    for name in b.names.get(id) ?: []:
+      bound = now b.push(name, (parts.get(i) ?: env.plain(tyNever())).ty)
+      if i == 0: now b.note(id, bound)
+      now i = i.add(1, saturate)
+    return null
+  if k == "inlined-block":
+    // A block's copy in a region (inline.lsc): its arguments, in
+    // the callee's view, then a slot for each of its parameters, in
+    // order, the first noted at the node, in scope in its body only
+    // (lower_regions.lsc, `lowerInlinedBlock`).
+    count = node.kids.length().sub(1, saturate)
+    let a = 0
+    while a < count:
+      bindNode(mut b, mut env, node.kids.get(a) ?: -1)!
+      now a = a.add(1, saturate)
+    saved = b.scope.length()
+    types = b.typed.block_params.get(id) ?: []
+    let i = 0
+    for name in b.names.get(id) ?: []:
+      ty = (types.get(i) ?: env.plain(tyNever())).ty
+      bound = now b.push(name, ty)
+      if i == 0: now b.note(id, bound)
+      now i = i.add(1, saturate)
+    // Its body runs in the caller's view, with the caller's
+    // capability values (lower_regions.lsc, `lowerInlinedBlock`), so a
+    // closure literal there carries the caller's count.
+    inside = b.closing
+    inside_mems = b.closing_mems
+    now b.closing = b.outer_closings.get(node.value) ?: inside
+    now b.closing_mems = b.outer_closings.get(-1 - node.value) ?: inside_mems
+    bindNode(mut b, mut env, node.kids.get(count) ?: -1)!
+    now b.closing = inside
+    now b.closing_mems = inside_mems
+    mut scope = b.scope
+    now b.scope = []
+    while scope.length() > saved:
+      now scope.pop()
+    now b.scope = scope
+    return null
+  if k == "inlined":
+    // A block call's region (inline.lsc): its arguments, in the
+    // caller's view, then the callee's body, in the region's, whose
+    // capability values are the ones the call passes (lower_regions.lsc,
+    // `regionCapabilities`), so a closure literal there carries that
+    // many (`regionClosing`).
+    outer = b.closing
+    outer_mems = b.closing_mems
+    mut closings = b.outer_closings
+    now b.outer_closings = Map<int, int>()
+    now closings[node.value] = outer
+    // The mask of the values around the region, under a key no region has.
+    now closings[-1 - node.value] = outer_mems
+    now b.outer_closings = closings
+    bound = b.typed.inline_args.get(id) ?: 0
+    saved = b.scope.length()
+    let i = 0
+    for stmt in b.nodeAt(node.kids.get(0) ?: -1).kids:
+      if i == bound:
+        now b.closing = regionClosing(b, id, outer)
+        now b.closing_mems = if b.splits: memMask(b.region_caps.get(id) ?: []) else: 0
+      bindNode(mut b, mut env, stmt)!
+      now i = i.add(1, saturate)
+    now b.closing = outer
+    now b.closing_mems = outer_mems
+    mut scope = b.scope
+    now b.scope = []
+    while scope.length() > saved:
+      now scope.pop()
+    now b.scope = scope
+    return null
+  if k == "select-arm":
+    // S2-18: `v <= ch.receive():` binds `v` to what the arm's wait gives,
+    // in scope in the arm's body only (lower_select.lsc).
+    bindNode(mut b, mut env, node.kids.get(0) ?: -1)!
+    saved = b.scope.length()
+    if node.value == 1: now b.declare(id, node.text, b.typeOf(node.kids.get(0) ?: -1))
+    bindNode(mut b, mut env, node.kids.get(1) ?: -1)!
+    mut scope = b.scope
+    now b.scope = []
+    while scope.length() > saved:
+      now scope.pop()
+    now b.scope = scope
+    return null
+  if k == "wait-bind":
+    // `[a, b] <= f(x), t`: the values first; then a slot for each name, in
+    // order, of what its wait gives: a call's result, as the call runs as
+    // a task, or a task's, or a list of tasks' (lower_tasks.lsc).
+    for value in node.kids:
+      bindNode(mut b, mut env, value)!
+    let i = 0
+    for name in b.names.get(id) ?: []:
+      value = node.kids.get(i) ?: -1
+      let ty = b.typeOf(value)
+      if waitedCallIn(b.nodes, value) < 0:
+        waited = taskWaitResult(mut env, ty)
+        if w := waited: now ty = w.ty
+      bound = now b.push(name, ty)
+      if i == 0: now b.note(id, bound)
+      now i = i.add(1, saturate)
+    return null
+  if k == "walrus":
+    // The value first; the names take slots in order, the first noted at
+    // the `walrus` node. A name stays in scope to the end of the block, as
+    // a later `decl` of the same name takes a slot of its own.
+    value = node.kids.get(0) ?: -1
+    bindNode(mut b, mut env, value)!
+    original = b.typeOf(value)
+    inner = nonNull(env, original)
+    names = b.names.get(id) ?: []
+    let i = 0
+    for name in names:
+      let ty = original
+      if node.text == "fields":
+        for field in now env.fields(inner):
+          if field.name == name: now ty = field.declared.ty
+      elif node.text != "name":
+        rest = node.text == "items-rest" and i == names.length().sub(1, saturate)
+        now ty = if rest: inner else: (env.parts(inner).get(0) ?: env.plain(tyNever())).ty
+      bound = now b.push(name, ty)
+      if i == 0: now b.note(id, bound)
+      now i = i.add(1, saturate)
+    return null
+  if (
+    k == "name"
+    or k == "assign"
+    or k == "mut-arg"
+    or k == "coalesce-assign"
+    or k == "index-assign"
+  ):
+    for kid in node.kids:
+      bindNode(mut b, mut env, kid)!
+    bound = b.lookup(node.text)
+    if bound is InScope: now b.note(id, bound)
+    return null
+  if k == "is" or k == "fits":
+    resolved = resolveBound(b.typed, mut env, node.kids.get(1) ?: -1)
+    if resolved is Declared:
+      now b.tested(id, resolved.ty)
+      // An interface's test: `is` asks for
+      // the declared interface, `fits` for
+      // the fields and methods.
+      target = env.info(resolved.ty).kind
+      if k == "fits" or target == "interface" or target == "Iterator":
+        source = b.typeOf(node.kids.get(0) ?: -1)
+        each = conformance(mut env, b.typed.sigs, b.method_index, source, resolved.ty, k == "fits")
+        now b.conforms(id, each)
+    bindNode(mut b, mut env, node.kids.get(0) ?: -1)!
+    return null
+  if k == "pipe-if" and node.value == 1:
+    // A `| is` of an interface tests the subject as
+    // `x is` does: by the conformance of each member,
+    // not by a tag, as an interface is no member.
+    subject = node.kids.get(0) ?: -1
+    source = b.typeOf(subject)
+    for kid in node.kids:
+      c = b.nodeAt(kid)
+      if kid != subject and c.kind == "case" and c.text == "is":
+        resolved = resolveBound(b.typed, mut env, c.kids.get(0) ?: -1)
+        if resolved is Declared:
+          target = env.info(resolved.ty).kind
+          if target == "interface" or target == "Iterator":
+            each = conformance(mut env, b.typed.sigs, b.method_index, source, resolved.ty, false)
+            now b.conforms(kid, each)
+      bindNode(mut b, mut env, kid)!
+    return null
+  if k == "case" and node.text == "is":
+    resolved = resolveBound(b.typed, mut env, node.kids.get(0) ?: -1)
+    if resolved is Declared: now b.tested(id, resolved.ty)
+    bindNode(mut b, mut env, node.kids.get(1) ?: -1)!
+    return null
+  if k == "neg":
+    literal = b.nodeAt(node.kids.get(0) ?: -1)
+    // As check.lsc folds it: -2^63 wraps
+    // to itself. M27: `-3_mb` too, where
+    // its count fits in `int`.
+    if literal.kind == "int":
+      now b.constant(id, 0.sub(literal.value, wrap))
+    elif (
+      literal.kind == "unit-int"
+      and not decimalAbove(bytesText(literal.data), "9223372036854775807")
+    ):
+      now b.constant(id, 0.sub(literal.value, wrap))
+  if k == "closure": return bindClosure(mut b, mut env, id, node)
+  // A call or method that names a function the cut dropped, as `reachCheck`
+  // reads them (reach.lsc): the function the checker resolved it to, or a
+  // call's own name.
+  if k == "call" or k == "method" or k == "optional-method-call":
+    if b.dropped.length() > 0:
+      if call := b.typed.calls.get(id):
+        if b.dropped.has(call.name): return droppedCallee(call.name, node)
+      if k == "call" and b.dropped.has(node.text): return droppedCallee(node.text, node)
+  if k == "call":
+    // A closure-typed binding in scope, before a function of that name, as
+    // the checker resolves it.
+    bound = b.lookup(node.text)
+    if bound is InScope and env.info(bound.ty).kind == "closure":
+      now b.note(id, bound)
+    elif index := b.indexes.get(b.calledName(id, node.text)):
+      now b.callee(id, index)
+  // The function the checker resolved the method to, when it is the
+  // receiver's struct's own or a free function, or an instance of either,
+  // or the receiver's service's method, which a request calls
+  // (lower_services.lsc). A builtin and a derived method have none here.
+  // In an instance, an interface's method through a type parameter's
+  // bound is the receiver's own (instances.lsc). `x?.m()`'s receiver is
+  // `x` without null.
+  if k == "method" or k == "optional-method-call":
+    receiver_ty = b.typeOf(node.kids.get(0) ?: -1)
+    t = env.info(if k == "method": receiver_ty else: nonNull(env, receiver_ty))
+    if call := b.typed.calls.get(id):
+      // A hasher's method that `link` renamed to a free function of the
+      // caller's module is the hasher's own (typer.lsc, `isLibraryHandle`).
+      parts = node.text.split("::")
+      method = if isLibraryHandle(t.name):
+        parts.get(parts.length().sub(1, saturate)) ?: node.text
+      else:
+        node.text
+      qualified = t.name + "." + method
+      // A Reader's read with labels is its method of the name with `With`
+      // after it (typer.lsc, `readerMethod`).
+      labeled = t.name == streamReaderType() and call.name == qualified + "With"
+      named = call.name == qualified or isInstanceOf(call.name, qualified) or labeled
+      own = (t.kind == "adt" or t.kind == "service") and named
+      if own or not call.name.contains("."):
+        if index := b.indexes.get(call.name): now b.callee(id, index)
+  for kid in node.kids:
+    bindNode(mut b, mut env, kid)!
+  null
+
+// Closure literal `id`'s body, in a frame of its own (lower_closures.lsc):
+// the environment's address in slot 0, then the parameters, then the
+// result's address where it is an aggregate, then each capture. Each
+// capture's slot here, around the literal, is noted for the code that
+// makes the closure. A capture that is not in scope around the literal
+// is a binding from outside the closure around it, which that closure's
+// frame does not hold: lsc2 refuses it at the literal.
+// It carries the capability values of the body that makes it
+// (`closing`) only where its own body reads them (`readsCapabilities`).
+fn bindClosure(
+  mut b: Binder
+  mut env: Env
+  id: int
+  node: Node
+) -> null | codegen.CodegenError | Diagnostic:
+  info = b.typed.closures.get(id) ?: return codegen.missing("a closure's types")
+  mut outer: List<int> = []
+  mut captures: List<int> = []
+  for capture in info.captures:
+    around = (
+      b.lookup(capture.name)
+      ?: return refusedAt(
+        node
+        gapText(
+          f'lsc2 has no closure that captures `${capture.name}` through the closure around it yet'
+        )
+      )
+    )
+    now outer.push(around.slot)
+    now captures.push(capture.declared.ty)
+  saved_scope = b.scope
+  saved_count = b.count
+  now b.scope = []
+  now b.count = 1
+  mut params: List<int> = []
+  let i = 0
+  for name in b.names.get(id) ?: []:
+    ty = (info.param_types.get(i) ?: env.plain(tyNever())).ty
+    now b.push(name, ty)
+    now params.push(ty)
+    now i = i.add(1, saturate)
+  if isAggregateInfo(env.info(info.result.ty)): now b.count = b.count.add(1, saturate)
+  mut inner: List<int> = []
+  let c = 0
+  for capture in info.captures:
+    bound = now b.push(capture.name, captures.get(c) ?: tyNever())
+    now inner.push(bound.slot)
+    now c = c.add(1, saturate)
+  bindNode(mut b, mut env, node.kids.get(0) ?: -1)!
+  caps = if b.closing > 0 and readsCapabilities(b, id): b.closing else: 0
+  frame = ClosureFrame(
+    params: params
+    result: info.result.ty
+    captures: captures
+    slots: b.count
+    outer: outer
+    inner: inner
+    caps: caps
+    mems: if caps > 0: b.closing_mems else: 0
+  )
+  mut frames = b.closures
+  now b.closures = Map<int, ClosureFrame>()
+  now frames[id] = frame
+  now b.closures = frames
+  // A copy of a literal in a block call's region (inline.lsc) keeps a type
+  // that names the literal it copies, which no code binds, with the
+  // types its region gave the literal's (`Inliner.fresh`). Lowering reads
+  // the frame of a closure value through its type (lower_closures.lsc,
+  // `frameOfClosure` and `capturesAny`), so a copy's frame stands for its
+  // type, and the copy's own literal reads its own (`frameOfLiteral`,
+  // `lowerClosureBody`, `lowerClosureDrops`). A call through the type
+  // reads only its parameters and result, which every copy must share
+  // (`sameCallFrame`). The copies may differ in what they capture and in
+  // the capability values they carry, as in functions that hold their
+  // capabilities differently: the type's frame is one that holds
+  // an environment, if any copy's does, so `capturesAny` counts every
+  // copy's environment. A copy that holds none has a null one, which
+  // counting and releasing skip (lower_lists.lsc, `countBuffer`).
+  ty = b.typed.types.get(id) ?: tyNever()
+  if env.info(ty).closure != id:
+    seen = b.copied_closures.get(ty)
+    if seen is ClosureFrame and not sameCallFrame(seen, frame):
+      return refusedAt(
+        node
+        gapText("lsc2 has no closure yet whose copies in block calls take or give different types")
+      )
+    if seen is null or (holdsEnvironment(frame) and not holdsEnvironment(seen)):
+      mut copied = b.copied_closures
+      now b.copied_closures = Map<int, ClosureFrame>()
+      now copied[ty] = frame
+      now b.copied_closures = copied
+  now b.scope = saved_scope
+  now b.count = saved_count
+  null
+
+// Whether two copies' frames agree on what a call of their closure type
+// reads (`bindClosure`): its parameters and its result.
+fn sameCallFrame(a: ClosureFrame, b: ClosureFrame) -> bool:
+  if a.result != b.result: return false
+  if a.params.length() != b.params.length(): return false
+  let i = 0
+  for p in a.params:
+    if p != (b.params.get(i) ?: -1): return false
+    now i = i.add(1, saturate)
+  true
+
+// Whether a closure whose frame is `frame` holds an environment: it
+// captures anything or carries capability values (lower_closures.lsc,
+// `capturesAny`).
+fn holdsEnvironment(frame: ClosureFrame) -> bool:
+  frame.captures.length() > 0 or frame.caps > 0
+
+// The capability values that a closure literal in the body of
+// block call `id`'s region carries (`Binder.closing`): one for each
+// capability of its callee, as the region's values are
+// (lower_regions.lsc, `regionCapabilities`), where they may be narrowed:
+// the caller's are (`outer`, its own `closing`), or the call lists its
+// own, as `one[fs.under(dir)](...)` does. None where the function being
+// bound may carry none (`Binder.carrying`), and none where the region's
+// values are the whole capabilities of a caller that holds each whole:
+// the closure holds them whole too, as in the caller.
+fn regionClosing(b: Binder, id: int, outer: int) -> int:
+  if not b.carrying: return 0
+  caps = b.region_caps.get(id) ?: []
+  // A callee with an optional capability takes a mask, and a deny link
+  // for an absent one that has a value (lower_optional.lsc), whatever its
+  // caller holds: neither is whole, so the closure carries them.
+  if outer == 0 and not b.typed.capability_sources.has(id) and not listsOptional(caps):
+    return 0
+  caps.length()
+
+// Whether closure literal `id`'s body, or a closure or task in it, reads
+// the capability values of the body around it: a call or an operation
+// that passes a runtime capability (`Typed.capability_passes`, where its
+// list is not empty), which lowering refuses where the closure holds no
+// values (lower_io.lsc, `passedCapabilities`, `unheld`). A call to a
+// function that takes none, even with a list such as `plain[](p)` or
+// `plain[log](p)`, reads none: lowering gives it its call as it is
+// (`lowerUnderCapabilities`). A closure that reads none carries none, so
+// it has an environment only where it captures, as before, and the
+// closures this gives values to are the ones lsc2 refused before.
+fn readsCapabilities(b: Binder, id: int) -> bool:
+  mut todo: List<int> = [id]
+  while todo.length() > 0:
+    at = (now todo.pop()) ?: break
+    if (b.typed.capability_passes.get(at) ?: []).length() > 0: return true
+    // A call that passes a mask, and a check that reads the body's
+    // (lower_optional.lsc), read its values too.
+    if b.typed.capability_masks.has(at) or b.typed.capability_checks.has(at):
+      return true
+    node = b.nodes.get(at) ?: continue
+    for kid in node.kids:
+      now todo.push(kid)
+  false
+
+// The slots, callees and declared types of `program`, which the typer
+// typed as `typed`.
+fn bind(program: Program, typed: Typed) -> Bindings | codegen.CodegenError | Diagnostic:
+  mut b = binderOf(program, typed)
+  mut env = typed.env
+  mut bound: List<FunctionBound> = []
+  // A narrowing anywhere, or an `--grant` that narrows one of
+  // `main`'s capabilities (launch_grants.lsc, `grantsNarrow`).
+  narrowed = narrowsIn(program.nodes, program.names) or grantsNarrow(program)
+  splits = splitsMemory(program)
+  for func in program.funcs:
+    one = bindFunction(mut b, mut env, program, typed, func, narrowed, splits)!
+    now bound.push(one)
+  bindingsOf(program, typed, b, env, bound)
+
+// A call to `name`, a function `--reached-only`'s cut dropped, as an error
+// that names it: kept code that calls a dropped function is a wrong cut,
+// and a call bound to no callee would not say so (reach.lsc, `reachCheck`,
+// finds it first where it runs).
+fn droppedCallee(name: str, node: Node) -> codegen.CodegenError:
+  codegen.CodegenError(
+    message: f'lsc2: `${name}` is called at line ${node.line} but --reached-only\'s cut dropped it (reach.lsc); LSC_REACHED_ONLY=off builds every function'
+  )
+
+// A `Binder` for `program`, as `bind` starts it: no function bound yet.
+fn binderOf(program: Program, typed: Typed) -> Binder:
+  mut indexes = Map<str, int>()
+  let index = 0
+  for func in program.funcs:
+    now indexes[func.name] = index
+    now index = index.add(1, saturate)
+  Binder(
+    nodes: program.nodes
+    typed: typed
+    names: program.names
+    indexes: indexes
+    dropped: program.reach_dropped
+    scope: []
+    count: 0
+    slots: Map<int, int>()
+    callees: Map<int, int>()
+    constants: Map<int, int>()
+    declared: Map<int, int>()
+    tests: Map<int, int>()
+    conforming: Map<int, List<bool>>()
+    closures: Map<int, ClosureFrame>()
+    copied_closures: Map<int, ClosureFrame>()
+    closing: 0
+    closing_mems: 0
+    splits: splitsMemory(program)
+    region_caps: regionCaps(program)
+    carrying: false
+    outer_closings: Map<int, int>()
+    env_values: envValues(program)
+    method_index: methodsByType(typed.sigs)
+    services: servicesByNode(program)
+  )
+
+// What binding one function gives besides what it adds to its `Binder`:
+// its return type and parameter types, its frame's size, and its kernel
+// and its service's state, where it has them.
+struct FunctionBound:
+  ret: int
+  params: List<int>
+  frame: int
+  kernel: Kernel | null
+  state: ServiceState | null
+
+// Binds function `func` into `b` and `env`, as `bind` binds each in turn.
+fn bindFunction(
+  mut b: Binder
+  mut env: Env
+  program: Program
+  typed: Typed
+  func: Func
+  narrowed: bool
+  splits: bool
+) -> FunctionBound | codegen.CodegenError | Diagnostic:
+  now b.scope = []
+  now b.count = 0
+  now b.closing = 0
+  now b.closing_mems = 0
+  now b.carrying = false
+  sig = typed.sigs.get(func.name)
+  let ret = tyUnit()
+  mut types: List<int> = []
+  let faulting = false
+  let kernel: Kernel | null = null
+  if sig is Sig:
+    now ret = sig.ret.ty
+    for p in sig.params:
+      now types.push(p.ty)
+    if sig.gpu:
+      made = kernelOf(mut env, sig)
+      now kernel = made
+      now faulting = made.faulting
+  // A service's constructor gives its handle, and its methods take its
+  // state (lower_services.lsc).
+  owner = serviceStateOf(mut env, program, typed, func, b.services)!
+  if owner is ServiceState:
+    if owner.constructor:
+      handle = now env.serviceType(func.name)
+      bindServiceNew(mut b, mut env, owner)!
+      return FunctionBound(
+        ret: handle ?: tyNever()
+        params: types
+        frame: b.count
+        kernel: kernel
+        state: owner
+      )
+  // A generator's body is its sequence's function's, whose first values
+  // hold the sequence's state, item and frame (lower_generators.lsc).
+  if isGenerator(program, func, env.info(ret).kind):
+    now b.count = genFirst()
+  let i = 0
+  for param in func.params:
+    let ty = tyNever()
+    if sig is Sig:
+      if declared := sig.params.get(i): now ty = declared.ty
+    // A parameter's slot is its index, from a generator's first; its
+    // `param` node is not walked.
+    bound = InScope(name: param.name, slot: b.count, ty: ty)
+    now b.count = b.count.add(1, saturate)
+    mut scope = b.scope
+    now b.scope = []
+    now scope.push(bound)
+    now b.scope = scope
+    now i = i.add(1, saturate)
+  // A function that returns an aggregate takes its result's address as
+  // a hidden parameter, after the others.
+  if isAggregateInfo(env.info(ret)):
+    now b.count = b.count.add(1, saturate)
+  // A `gpu` function with a buffer parameter takes its call's fault
+  // word's address last (lower_gpu.lsc).
+  if faulting:
+    now b.count = b.count.add(1, saturate)
+  // Where a capability is narrowed, its capabilities' values come next
+  // (lower_io.lsc, `carriedCount`).
+  now b.count = b.count.add(carriedCount(program, func, narrowed, b.env_values), saturate)
+  // A closure literal in this body carries their values too
+  // (lower_closures.lsc, `closedCapabilities`), but not in a generator's
+  // body, whose bindings keep their references (lower_frees.lsc,
+  // `frees`), so an environment made there would stay: a closure there
+  // carries none, as before, and a call in it that passes one is
+  // refused.
+  if not isGenerator(program, func, env.info(ret).kind):
+    now b.closing = closingCount(program, func, narrowed, b.env_values)
+    if splits: now b.closing_mems = memMask(heldWithMask(program.more.get(func.node) ?: []))
+    now b.carrying = narrowed and not program.runtime_unit
+  // A service's method takes its state's address after those, and its
+  // fields follow it (lower_services.lsc).
+  if owner is ServiceState:
+    bindServiceFields(mut b, owner)
+  bindNode(mut b, mut env, func.body)!
+  FunctionBound(ret: ret, params: types, frame: b.count, kernel: kernel, state: owner)
+
+// The `Bindings` of `program` once each of its functions is bound into
+// `b` and `env`, `bound` giving each one's own part, in order.
+fn bindingsOf(
+  program: Program
+  typed: Typed
+  b: Binder
+  env_bound: Env
+  bound: List<FunctionBound>
+) -> Bindings | codegen.CodegenError | Diagnostic:
+  mut env = env_bound
+  mut frames: List<int> = []
+  mut returns: List<int> = []
+  mut params: List<List<int>> = []
+  mut kernels = Map<int, Kernel>()
+  mut services = Map<int, ServiceState>()
+  for one in bound:
+    if kernel := one.kernel: now kernels[frames.length()] = kernel
+    if state := one.state: now services[frames.length()] = state
+    now returns.push(one.ret)
+    now params.push(one.params)
+    now frames.push(one.frame)
+  table = shapes(mut env)
+  // A closure whose type, or a type in its frame, has no layout
+  // (lower_closures.lsc's `frameOfClosure`), at the first such literal.
+  for id in b.closures.keys().sorted():
+    frame = b.closures.get(id) ?: continue
+    for part in frameTypes(typed.types.get(id) ?: tyNever(), frame):
+      if not table.has(part): return refusedAt(b.nodeAt(id), openClosure())
+  mut equals = Map<int, bool>()
+  mut interfaces = Map<int, Table>()
+  for ty in table.keys():
+    own = customEquals(mut env, typed.sigs, ty)
+    if own: now equals[ty] = true
+    if env.info(ty).kind == "interface":
+      made = tableOf(mut env, typed.sigs, ty, b.method_index)
+      now interfaces[ty] = made
+  Bindings(
+    checked: Checked(
+      types: Map<int, str>()
+      slots: b.slots
+      callees: b.callees
+      frames: frames
+      constants: b.constants
+    )
+    facts: TypeFacts(
+      env: env
+      overflow_traps: typed.overflow_traps
+      types: NodeTypes(base: typed.types)
+      optional: typed.optional_results
+      wait_handles: typed.wait_handles
+      declared: b.declared
+      tests: b.tests
+      conforming: b.conforming
+      shapes: table
+      closures: b.closures
+      copied_closures: b.copied_closures
+      equals: equals
+      interfaces: interfaces
+      kernels: kernels
+      services: services
+      capability_passes: typed.capability_passes
+      capability_masks: typed.capability_masks
+      capability_checks: typed.capability_checks
+      capability_sources: typed.capability_sources
+      methods: typed.methods
+      assignment_roots: typed.assignment_roots
+      inline_args: typed.inline_args
+      block_params: typed.block_params
+      region_caps: b.region_caps
+      sigs: typed.sigs
+      looks_inside: typed.looks_inside
+      narrowing_ids: typed.narrowing_ids
+    )
+    returns: returns
+    params: params
+    functions: b.indexes
+  )
+
+// A refusal at node `node`'s place: a form lsc compiles that lsc2 cannot
+// lower right yet. main.lsc reports it there, as an error, rather than
+// go on to N5's path, which has no closures and no generic functions.
+fn refusedAt(node: Node, message: str) -> Diagnostic:
+  Diagnostic(line: node.line, col: node.col, message: message, also: [])
+
+// What `bind` gives lowering.
+struct Bindings:
+  checked: Checked
+  facts: TypeFacts
+  // Each function's return type and parameter types, by index.
+  returns: List<int>
+  params: List<List<int>>
+  // Each function's index, by name: `rt.function`'s callee.
+  functions: Map<str, int>
+
+// Whether a value of type `source` conforms to interface or struct
+// `target`: one answer, or, for a union, one for each member, in order.
+// `methods` is the `methodsByType` of `sigs` (`Binder.method_index`).
+fn conformance(
+  mut env: Env
+  sigs: Map<str, Sig>
+  methods: Map<str, List<str>>
+  source: int
+  target: int
+  structural: bool
+) -> List<bool>:
+  mut each: List<bool> = []
+  if env.info(source).kind != "union":
+    now each.push(conformsWith(mut env, sigs, methods, source, target, structural) is null)
+    return each
+  for part in env.parts(source):
+    now each.push(conformsWith(mut env, sigs, methods, part.ty, target, structural) is null)
+  each
+
+// The type that type node `id` names. In an instance of a generic
+// function, the copy of a type node holds its concrete type
+// (instances.lsc).
+fn resolveType(types: Map<int, int>, mut env: Env, id: int) -> Declared | Diagnostic:
+  if ty := types.get(id): return env.plain(ty)
+  now env.resolve(id)
+
+// `resolveType`, where a type that inline.lsc copied into a block call's
+// region names a copy of its callee's type parameter, `T$<region>`,
+// which stands for the type the call gave it (`Typed.inline_types`).
+fn resolveBound(typed: Typed, mut env: Env, id: int) -> Declared | Diagnostic:
+  if ty := typed.types.get(id): return env.plain(ty)
+  if typed.inline_types.length() == 0: return now env.resolve(id)
+  now env.resolveWith(id, typed.inline_types)
+
+// The capabilities of the callee of each block call's region, `inlined`
+// node, in the callee's order (inline.lsc), which lower_regions.lsc gives
+// the values the call passes.
+fn regionCaps(program: Program) -> Map<int, List<str>>:
+  mut caps = Map<int, List<str>>()
+  let id = 0
+  for n in program.nodes:
+    // With the mask last where the callee lists an optional capability
+    // (lower_optional.lsc), as a function holds it (lower.lsc, `holds`).
+    if n.kind == "inlined":
+      now caps[id] = heldWithMask(program.more.get(id) ?: [])
+    now id = id.add(1, saturate)
+  caps

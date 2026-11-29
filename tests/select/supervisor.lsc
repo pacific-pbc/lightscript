@@ -1,0 +1,250 @@
+// S2-18: a trigger source as an agent runtime runs one (tests/select.rs, natively and
+// on node): a supervised task that polls every `interval` ms, backs off
+// exponentially after each error in a row up to `ceiling` ms, wakes early
+// on a message, and stops when its supervisor cancels it, all in one
+// `select`. After a warm-up of 10,000 polls, 50,000 more leave the
+// process's memory where the warm-up left it, and 1,000 wakes of a select
+// that is parked (a 60 s sleep arm, a waker that pauses before each
+// wake) leave its memory, its threads and its open files as they were,
+// and so do 100,000 timed acquires of a Semaphore permit that each get
+// their permit (review 3). The arguments: the file that shows this
+// process's resident memory and threads (/proc/self/status, or none), the
+// directory of its open files (/proc/self/fd, or none), and the native
+// runtime's worker count, LSC_CPU_WORKERS (0 on node, or none). Without
+// the first two (macOS has no /proc) the checks here pass at once:
+// tests/select.rs bounds the native program's peak memory there instead.
+// The native runtime starts a worker only when a task is ready and none is
+// idle (`lazyThreads`, runtime/tasks.lsc), and its first I/O thread just
+// before the second worker, so with a worker count the program first
+// starts every worker and that I/O thread (`warmPool`), and a thread the
+// scenario adds after that is one it leaked.
+
+struct Report:
+  polls: int
+  errors: int
+  woken: int
+  backoff: str
+
+// A poll that fails in bursts of five: 990 to 994 of each thousand.
+fn poll(n: int) -> int | IoError:
+  if n % 1000 >= 990 and n % 1000 < 995: return OtherIoError(message: "poll failed")
+  n
+
+fn source[clock](
+  wake: Channel<int>
+  done: Channel<Report>
+  iterations: int in 1..100000
+  interval: int in 0..60000
+  ceiling: int in 1..60000
+):
+  let delay: int in 0..60000 = interval
+  let polls = 0
+  let errors = 0
+  let woken = 0
+  let backoff = ""
+  while polls < iterations:
+    select:
+      w <= wake.receive():
+        now woken = woken.add(1, saturate)
+      await clock.sleepMs(delay):
+        pass
+    r = poll(polls)
+    if r is IoError:
+      now errors = errors.add(1, saturate)
+      now delay = (delay * 2).clamp(1, ceiling)
+      if errors <= 5: now backoff = backoff + f' ${delay}'
+    else:
+      now delay = interval
+    now polls = polls + 1
+  _ <= done.send(Report(polls: polls, errors: errors, woken: woken, backoff: backoff))
+  // Then it waits for wakes until it is cancelled.
+  while true:
+    select:
+      w <= wake.receive():
+        pass
+      await clock.sleepMs(60000):
+        pass
+
+// A field of /proc/self/status, as `VmRSS:` (in kB) or `Threads:`, or 0.
+fn statusField[fs](status: str, field: str) -> int:
+  if status == "": return 0
+  text <= fs.readTextStrict(status)
+  if text is IoError: return 0
+  for line in text.split("\n"):
+    rest = line.stripPrefix(field)
+    if rest is str:
+      n = int.parse((rest.stripSuffix("kB") ?: rest).trim())
+      if n is int: return n
+  0
+
+fn resident[fs](status: str) -> int:
+  kb <= statusField(status, "VmRSS:")
+  kb
+
+// The open files, or 0.
+fn openFiles[fs](fds: str) -> int:
+  if fds == "": return 0
+  names <= fs.list(fds)
+  if names is IoError: return 0
+  names.length()
+
+// A source whose select parks: each pass tells the waker it is about to
+// wait, then waits on a wake and a 60 s sleep, which never ends first.
+fn parkedSource[clock](ready: Channel<int>, wake: Channel<int>, passes: int in 1..100000) -> int:
+  let woken = 0
+  let i = 0
+  while i < passes:
+    _ <= ready.send(i)
+    select:
+      w <= wake.receive():
+        now woken = woken.add(1, saturate)
+      await clock.sleepMs(60000):
+        pass
+    now i = i + 1
+  woken
+
+// `n` timed acquires that each get their permit, as a source that bounds
+// its agent calls takes them; each permit goes back by a release.
+fn timedAcquires[clock](n: int in 1..1000000) -> int:
+  s = Semaphore(permits: 1)
+  let got = 0
+  let i = 0
+  while i < n:
+    r <= s.acquire(timeout_ms: 1000)
+    if r is null:
+      now got = got.add(1, saturate)
+      s.release()
+    now i = i + 1
+  got
+
+// The waker pauses before each wake, so the select is parked when it
+// comes.
+fn parkedRun[clock, task](passes: int in 1..100000) -> int:
+  ready = Channel<int>(capacity: 1)
+  wake = Channel<int>(capacity: 1)
+  h = task parkedSource(ready, wake, passes)
+  let i = 0
+  while i < passes:
+    await ready.receive()
+    await clock.sleepMs(1)
+    _ <= wake.send(i)
+    now i = i + 1
+  woken <= h
+  woken
+
+// Holds its worker, never waiting, until `until`.
+fn spin[clock](until: int) -> int:
+  let n = 0
+  while clock.monoMs() < until:
+    now n = n.add(1, saturate)
+  n
+
+// Starts all `workers` of the native pool before anything else runs. At
+// the start the process holds the main thread and the root task's worker
+// (nothing is printed before this, so no I/O thread); each round of
+// spinning tasks, twice as many as the workers, holds every worker until
+// one deadline 10 ms after the round began, and each task beyond the
+// started workers asks for another, until
+// the process holds `workers` - 1 more workers and, with two or more, the
+// I/O thread that starts just before the second (`startWanted`): `workers`
+// more threads, or none with one. Its `fs` reads run on its worker and
+// start no thread. False if 20 s pass first (tests/select.rs gives the
+// native run `WARM_UP`, 20 s, on top of the scenario's 60). The leak check takes its baseline after this and after the
+// warm-up runs, so a thread they start is not counted.
+fn warmPool[fs, clock, task](status: str, workers: int in 0..1024) -> bool:
+  if status == "" or workers < 1: return true
+  first <= statusField(status, "Threads:")
+  want = if workers >= 2: first.add(workers, saturate) else: first
+  start = clock.monoMs()
+  let seen = first
+  while seen < want and clock.monoMs() - start <= 20000:
+    until = clock.monoMs() + 10
+    mut handles: List<Task<int>> = []
+    let i = 0
+    while i < workers * 2:
+      now handles.push(task spin(until))
+      now i = i + 1
+    for h in handles:
+      _ <= h
+    now seen <= statusField(status, "Threads:")
+  seen >= want
+
+fn run[clock, task, log](iterations: int in 1..100000, wakes: int in 0..100000) -> Report | null:
+  wake = Channel<int>(capacity: 8)
+  done = Channel<Report>(capacity: 1)
+  h = task source(wake, done, iterations, 0, 8)
+  let i = 0
+  while i < wakes:
+    _ <= wake.send(i)
+    now i = i + 1
+  report <= done.receive()
+  // `source` has sent its report, so it is in its last loop: the cancel
+  // ends the 60 s sleep arm of that `select` within 5 s, so a cancel that
+  // waited out the timer fails here, whatever the run's limit.
+  cancel_start = clock.monoMs()
+  c <= h.cancel()
+  _ <= log.out(f'cancelled: ${c is CancelledError and clock.monoMs() - cancel_start < 5000}')
+  report
+
+fn main[args, fs, clock, task, log]():
+  status = args.list().get(0) ?: ""
+  fds = args.list().get(1) ?: ""
+  workers = int.parse(args.list().get(2) ?: "0") catch 0
+  warmed <= warmPool(status, workers.clamp(0, 1024))
+  _ <= log.out(f'pool started: ${warmed}')
+  // A warm-up of 10,000 polls, so node's heap and JIT settle, then 50,000
+  // more.
+  warm <= run(10000, 1000)
+  _ <= log.out(f'warmed up: ${warm is Report}')
+  before <= resident(status)
+  report <= run(50000, 5000)
+  after <= resident(status)
+  if report is Report:
+    _ <= log.out(f'polls: ${report.polls}, errors: ${report.errors}')
+    _ <= log.out(f'backoff:${report.backoff}')
+    _ <= log.out(f'woken early: ${report.woken > 0}')
+  // A resident size that grows by more than 4 MiB over 50,000 polls is a
+  // leak of more than 84 bytes a poll.
+  _ <= log.out(f'memory kept: ${after.sub(before, saturate) < 4096}')
+  // A parked select: its timer and its watchers come and go 1,000 times.
+  warm_parked <= parkedRun(100)
+  threads_before <= statusField(status, "Threads:")
+  files_before <= openFiles(fds)
+  memory_before <= resident(status)
+  woken <= parkedRun(1000)
+  threads_after <= statusField(status, "Threads:")
+  files_after <= openFiles(fds)
+  memory_after <= resident(status)
+  _ <= log.out(f'parked wakes: ${woken.add(warm_parked, saturate)}')
+  // Every worker and the first I/O thread started first (`warmPool`), and
+  // the scenario's `fs` reads run on its workers, so the runtime starts no
+  // thread here: any new one is a leak.
+  _ <= log.out(
+    f'threads kept: ${threads_after == threads_before}, files kept: ${files_after == files_before}'
+  )
+  // 1 MiB over 1,000 parked wakes is a leak of a kilobyte a wake.
+  _ <= log.out(f'parked memory kept: ${memory_after.sub(memory_before, saturate) < 1024}')
+  // Timed acquires: a warm-up, then 100,000 more. 4 MiB over them is a
+  // leak of more than 40 bytes an acquire (each once leaked its unused
+  // `TimedOutError()`, about 55 bytes, natively).
+  warm_timed <= timedAcquires(20000)
+  timed_before <= resident(status)
+  timed <= timedAcquires(100000)
+  timed_after <= resident(status)
+  _ <= log.out(
+    f'timed acquires: ${timed.add(warm_timed, saturate)}, memory kept: ${timed_after.sub(timed_before, saturate) < 4096}'
+  )
+  // A long interval: a wake ends the wait at once.
+  wake = Channel<int>(capacity: 1)
+  done = Channel<Report>(capacity: 1)
+  h = task source(wake, done, 1, 60000, 60000)
+  start = clock.monoMs()
+  _ <= wake.send(1)
+  early <= done.receive()
+  took = clock.monoMs() - start
+  _ <= log.out(f'woke early: ${took < 30000}')
+  // The cancel ends its 60 s sleep arm at once: within 5 s, so a cancel
+  // that waited out the timer fails here, whatever the run's limit.
+  cancel_start = clock.monoMs()
+  c <= h.cancel()
+  _ <= log.out(f'cancelled: ${c is CancelledError and clock.monoMs() - cancel_start < 5000}')

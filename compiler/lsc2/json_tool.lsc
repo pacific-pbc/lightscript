@@ -1,0 +1,882 @@
+// `lsc json [flags] '<jq program>' [file ...]`: jq's command line over
+// lib/jsonpath's jq (`jsonpath.jqRun`), run in lsc's own process. It
+// reads the files in order as one stream, or standard
+// input with none, runs the program as jq does and prints what jq prints,
+// with jq's flags and exit statuses, so a script's `jq` call ports one for
+// one. The program is jq's, not a JSONPath query (☑️ its owner's call:
+// jq programs are what the fleet's scripts carry).
+//
+// The program compiles before any input is read. Without -s, and unless
+// the program calls `input` or `inputs`, each input value runs as soon as
+// it ends, at its closing bracket or quote (a scalar at the byte after it),
+// and its outputs print then, as jq's do.
+//
+// Exit statuses, as jq's: 0; under -e, 1 when the last output is false or
+// null and 4 when there is none; 2 for a usage error, a file it cannot
+// read, input that is not JSON or UTF-8, or a failed write; 3 for a program
+// that does not compile or that lib/jsonpath's subset refuses; 5 for a
+// program that fails as it runs on the last value; 141, quietly, when
+// standard output's reader has gone, as jq's SIGPIPE shows in a shell.
+import json
+import jsonpath
+
+// What `lsc json --help` prints.
+fn jsonUsage() -> str:
+  "
+    usage: lsc json [flags] '<jq program>' [file ...]
+           lsc json [flags] -f <program file> [file ...]
+
+    Runs a jq program on JSON, as jq does: each file in order as one stream
+    of values, or standard input with no file. The program is jq's language
+    (lib/jsonpath's jq subset, `lsc doc jsonpath`).
+
+      -r, --raw-output       print a string output as its text
+      -j, --join-output      as -r, with no newline after each output
+      -c, --compact-output   one line per output
+      -S, --sort-keys        object keys sorted
+      --indent n             n spaces per level, -1 to 7 (0: compact, -1: tab)
+      --tab                  a tab per level
+      -n, --null-input       run once on null; `input` and `inputs` read
+      -s, --slurp            all input values in one array (with -R, one string)
+      -R, --raw-input        each input line is a string
+      -e, --exit-status      exit 1 when the last output is false or null,
+                             4 when there is none
+      -f, --from-file        the first argument is a file holding the program
+      --arg name value       $name is the string value
+      --argjson name text    $name is the JSON text's value
+      --slurpfile name file  $name is the array of the file's JSON values
+      --rawfile name file    $name is the file's text
+      --env                  $ENV and `env` are the environment (not jq's:
+                             without it a program that names them is refused)
+      -M                     no colour (lsc json never colours)
+      -h, --help             this help
+
+    Short flags join, as -rc. A word that starts with `-` and a letter is a
+    flag, so `-1` and `-(1)` are programs; `--` ends the flags, which may
+    come after the program. The last of -c, --tab and --indent wins; a name
+    given twice keeps its first value. A file `-` is standard input.
+    $ARGS.named holds the named arguments.
+
+    Each input value runs as soon as it ends, at its closing bracket or
+    quote (a number, true, false or null at the byte after it), and its
+    outputs print then. With -s, or a program that names `input` or
+    `inputs` (outside a comment or string, though inside a string's
+    `\\(...)`; not as a field, variable or `key:`), the input is read
+    whole first; under -n a program that names neither reads nothing.
+    `now` is read for each run: the values of one read, or one file.
+
+    Unlike jq 1.7: input and files must be UTF-8 (exit 2 after the values,
+    or -R's lines, before the bad byte; with -s, none); input that is not
+    JSON exits 2 (jq 1.7: 5), but bad JSON that `input` or `inputs` reaches
+    is a runtime error, 5, as in jq; jq may then read on past it, and
+    lsc json exits 2 instead, saying so, unless it is at the input's end;
+    `--indent` takes only a number; `$__loc__`, `input_line_number`,
+    `label`, `import`, destructuring and the builtins lib/jsonpath lacks
+    are refused when the program compiles (exit 3); `nan` is not JSON
+    input.
+
+    exit status: 0; under -e, 1 or 4 as above; 2 for a usage error, a file
+    it cannot read, input that is not JSON or a failed write; 3 for a program
+    that does not compile, names an undefined variable or is only comments;
+    5 for a program that fails as it runs on the last value (as jq, a failure
+    on an earlier value alone leaves 0); 141 when standard output's reader
+    has gone (`| head -1`), with no message.
+  ".trimStart()
+
+// The command line, read.
+struct JsonCmd:
+  options: jsonpath.JqOptions
+  program: str
+  from_file: bool
+  files: List<str>
+  // (name, JSON text) of each named argument, in order, for $ARGS.named.
+  named: List<(str, str)>
+  help: bool
+  // --env: $ENV and `env` are the environment.
+  env: bool
+
+// A usage error: its message, which `lsc json` prints with the usage line.
+error struct JsonUsageError:
+  message: str
+
+// A file read for an argument: its text, or the line that says why not.
+struct JsonRead:
+  text: str
+  problem: str
+
+fn jsonRead[fs.read](path: str) -> JsonRead:
+  read <= fs.readTextStrict(path)
+  if read is IoError:
+    return JsonRead(text: "", problem: f'lsc json: could not open ${path}: ${read.message}')
+  JsonRead(text: read, problem: "")
+
+// The value word after flag `flag` at `at`, or the usage error.
+fn jsonValue(given: List<str>, at: int, flag: str, what: str) -> str | JsonUsageError:
+  given.get(at) ?: return JsonUsageError(message: f'${flag} takes ${what}')
+
+// Whether the byte `b` is an ASCII letter.
+fn jsonLetter(b: int) -> bool:
+  (b >= 97 and b <= 122) or (b >= 65 and b <= 90)
+
+// Whether `word` is a flag, as jq reads one: `--` and more, or `-` and a
+// letter. `-`, `-1` and `-(1)` are not.
+fn jsonIsFlag(word: str) -> bool:
+  bytes = word.bytes()
+  if int(bytes.get(0) ?: 0) != 45: return false
+  second = int(bytes.get(1) ?: 0)
+  (second == 45 and bytes.length() > 2) or jsonLetter(second)
+
+// Reads the flags as jq does: short flags may join (`-rc`), flags may come
+// after the program, and `--` ends them. The files `--slurpfile` and
+// `--rawfile` name are read here, each name's first only.
+fn jsonParse[fs.read](given: List<str>) -> JsonCmd | JsonUsageError | JsonRead:
+  mut options = jsonpath.jqOptions()
+  mut positional: List<str> = []
+  mut named: List<(str, str)> = []
+  let from_file = false
+  let help = false
+  let with_env = false
+  let flags_done = false
+  let i = 0
+  while i < given.length():
+    word = given.get(i) ?: ""
+    now i = i.add(1, saturate)
+    if word == "--" and not flags_done:
+      now flags_done = true
+      continue
+    if flags_done or not jsonIsFlag(word):
+      now positional.push(word)
+      continue
+    if word.startsWith("--"):
+      if word == "--raw-output":
+        now options.raw = true
+      elif word == "--join-output":
+        now options.join = true
+      elif word == "--compact-output":
+        now options.compact = true
+        now options.tab = false
+      elif word == "--sort-keys":
+        now options.sort_keys = true
+      elif word == "--tab":
+        now options.tab = true
+        now options.compact = false
+      elif word == "--null-input":
+        now options.null_input = true
+      elif word == "--slurp":
+        now options.slurp = true
+      elif word == "--raw-input":
+        now options.raw_input = true
+      elif word == "--exit-status":
+        now options.exit_status = true
+      elif word == "--from-file":
+        now from_file = true
+      elif word == "--env":
+        now with_env = true
+      elif word == "--monochrome-output":
+        pass
+      elif word == "--help":
+        now help = true
+      elif word == "--indent":
+        text = jsonValue(given, i, word, "a number from -1 to 7")!
+        now i = i.add(1, saturate)
+        n = int.parse(text)
+        if n is ParseError or n < -1 or n > 7:
+          return JsonUsageError(message: f'--indent takes a number from -1 to 7, not `${text}`')
+        // As jq's: the last of -c, --tab and --indent wins; -1 is a tab.
+        if n == -1:
+          now options.tab = true
+          now options.compact = false
+        else:
+          now options.indent = n
+          now options.tab = false
+          now options.compact = n == 0
+      elif ["--arg", "--argjson", "--slurpfile", "--rawfile"].contains(word):
+        what = if word == "--arg" or word == "--argjson":
+          "a name and a value"
+        else:
+          "a name and a file"
+        name = jsonValue(given, i, word, what)!
+        value = jsonValue(given, i.add(1, saturate), word, what)!
+        now i = i.add(2, saturate)
+        // jq keeps a name's first value and never reads a later one.
+        mut seen: List<str> = []
+        for pair in named:
+          (taken, _) = pair
+          now seen.push(taken)
+        if seen.contains(name): continue
+        if word == "--arg":
+          now options.arg(name, value)
+          now named.push((name, jsonQuote(value)))
+        elif word == "--argjson":
+          parsed = now options.argJson(name, value)
+          if parsed is json.JsonError:
+            return JsonUsageError(
+              message: f'--argjson ${name}: the value is not JSON: ${parsed.message}'
+            )
+          now named.push((name, value))
+        else:
+          read <= jsonRead(value)
+          if read.problem != "": return read
+          if word == "--rawfile":
+            now options.rawFile(name, read.text)
+            now named.push((name, jsonQuote(read.text)))
+          else:
+            slurped = now options.slurpFile(name, read.text)
+            if slurped is json.JsonError:
+              return JsonUsageError(
+                message: f'--slurpfile ${name}: ${value} is not JSON: ${slurped.message}'
+              )
+            now named.push((name, jsonSlurpText(read.text)))
+      else:
+        return JsonUsageError(
+          message: f'lsc json does not take ${word}: `lsc json --help` lists its flags'
+        )
+      continue
+    // A group of short flags, as `-rc`.
+    for letter in (word.slice(1, word.length()) ?: "").chars():
+      if letter == "r":
+        now options.raw = true
+      elif letter == "j":
+        now options.join = true
+      elif letter == "c":
+        now options.compact = true
+        now options.tab = false
+      elif letter == "S":
+        now options.sort_keys = true
+      elif letter == "n":
+        now options.null_input = true
+      elif letter == "s":
+        now options.slurp = true
+      elif letter == "R":
+        now options.raw_input = true
+      elif letter == "e":
+        now options.exit_status = true
+      elif letter == "f":
+        now from_file = true
+      elif letter == "M":
+        pass
+      elif letter == "h":
+        now help = true
+      else:
+        return JsonUsageError(
+          message: f'lsc json does not take -${letter}: `lsc json --help` lists its flags'
+        )
+  if help:
+    return JsonCmd(
+      options: options
+      program: ""
+      from_file: false
+      files: []
+      named: named
+      help: true
+      env: false
+    )
+  program = (
+    positional.get(0)
+    ?: return JsonUsageError(
+      message: "lsc json needs a jq program, as `lsc json '.name' file.json`"
+    )
+  )
+  JsonCmd(
+    options: options
+    program: program
+    from_file: from_file
+    files: positional.slice(1, positional.length()) ?: []
+    named: named
+    help: false
+    env: with_env
+  )
+
+// `text` as a JSON string.
+fn jsonQuote(text: str) -> str:
+  json.quote(text)
+
+// The JSON array of the values in `text`, for $ARGS.named; the values were
+// checked when `--slurpfile` read them.
+fn jsonSlurpText(text: str) -> str:
+  mut options = jsonpath.jqOptions()
+  now options.compact = true
+  now options.slurp = true
+  run = jsonpath.jqRun(text, ".", options)
+  if run is jsonpath.JqResult: return run.outputs.get(0) ?: "[]"
+  "[]"
+
+// Whether the byte `b` can be part of a jq name.
+fn jsonNameByte(b: int) -> bool:
+  jsonLetter(b) or (b >= 48 and b <= 57) or b == 95
+
+// Whether the byte `b` is a space, tab or line end.
+fn jsonSpace(b: int) -> bool:
+  b == 32 or b == 9 or b == 10 or b == 13
+
+// Whether `text` is only JSON's whitespace (space, tab, line feed,
+// carriage return), so no input at all; any other byte, as a vertical tab
+// or a no-break space, is input, which jqRun reads as bad JSON.
+fn jsonAllSpace(text: str) -> bool:
+  for byte in text.bytes():
+    if not jsonSpace(int(byte)): return false
+  true
+
+// The first byte at or after `at` that is neither a space nor in a comment
+// (`#` to the line's end), as jq's lexer skips them; the end when none.
+fn jsonSkipGap(bytes: Bytes, at: int) -> int:
+  n = bytes.length()
+  let next = at
+  while next < n:
+    b = int(bytes.get(next) ?: 0)
+    if b == 35:
+      while next < n and int(bytes.get(next) ?: 10) != 10:
+        now next = next.add(1, saturate)
+      continue
+    if not jsonSpace(b): return next
+    now next = next.add(1, saturate)
+  n
+
+// Whether `program` holds nothing but spaces and comments, which jq
+// refuses ("Top-level program not given").
+fn jsonBlank(program: str) -> bool:
+  bytes = program.bytes()
+  jsonSkipGap(bytes, 0) >= bytes.length()
+
+// What a program names that changes how `lsc json` runs it.
+struct JsonNames:
+  // `input` or `inputs`: the input is read whole before the program runs.
+  input: bool
+  // `$ENV` or `env`: refused without --env.
+  env: bool
+
+// The names `program` uses as calls (`input`, `inputs`, `env`) or
+// variables (`$ENV`), read from its text as jq's lexer reads it: not in a
+// comment or a string (but inside a string's `\(...)`), not as a field
+// (`.input`), a longer name (`tool_input`, `$input`) or an object key
+// before its colon (`{input: 1}`; a shorthand key, `{a, input}`, counts as
+// a call). A call that never runs, as in `def f:
+// input;`, still counts.
+fn jsonNamesUsed(program: str) -> JsonNames:
+  bytes = program.bytes()
+  n = bytes.length()
+  // What encloses the current byte, innermost last: 0 a string, 1 a
+  // string's `\(`, or the byte of an open bracket (40, 91 or 123).
+  mut frames: List<int> = []
+  let input = false
+  let env = false
+  // The last byte of code before the current one that is not a space.
+  let last = 0
+  let at = 0
+  while at < n:
+    b = int(bytes.get(at) ?: 0)
+    top = frames.get(frames.length().sub(1, saturate)) ?: -1
+    if top == 0:
+      if b == 92:
+        if int(bytes.get(at.add(1, saturate)) ?: 0) == 40:
+          now frames.push(1)
+          now last = 40
+        now at = at.add(2, saturate)
+        continue
+      if b == 34:
+        now frames.pop()
+        now last = 34
+      now at = at.add(1, saturate)
+      continue
+    if b == 34:
+      now frames.push(0)
+      now at = at.add(1, saturate)
+      continue
+    if b == 35:
+      while at < n and int(bytes.get(at) ?: 10) != 10:
+        now at = at.add(1, saturate)
+      continue
+    if b == 40 or b == 91 or b == 123:
+      now frames.push(b)
+      now last = b
+      now at = at.add(1, saturate)
+      continue
+    if b == 41 or b == 93 or b == 125:
+      if frames.length() > 0: now frames.pop()
+      now last = b
+      now at = at.add(1, saturate)
+      continue
+    if jsonNameByte(b) or b == 36:
+      start = at
+      now at = at.add(1, saturate)
+      while at < n and jsonNameByte(int(bytes.get(at) ?: 0)):
+        now at = at.add(1, saturate)
+      name = program.slice(start, at) ?: ""
+      before_word = last
+      now last = int(bytes.get(at.sub(1, saturate)) ?: 0)
+      if name == "$ENV":
+        now env = true
+        continue
+      if name != "input" and name != "inputs" and name != "env": continue
+      before = if start > 0: int(bytes.get(start.sub(1, saturate)) ?: 0) else: 0
+      if before == 46: continue
+      after = int(bytes.get(jsonSkipGap(bytes, at)) ?: 0)
+      // An object key: right inside `{`, after `{` or `,` and before `:`,
+      // with spaces and comments between. A word before `,` or `}` may be a
+      // shorthand key (`{input}`), but lib/jsonpath also reads `0, inputs,
+      // 2` as one comma expression inside an object's `if` or `def`, so it
+      // counts as a call: the scan errs towards reading.
+      if top == 123 and (before_word == 123 or before_word == 44) and after == 58:
+        continue
+      if name == "env": now env = true else: now input = true
+      continue
+    if not jsonSpace(b): now last = b
+    now at = at.add(1, saturate)
+  JsonNames(input: input, env: env)
+
+// The `^` line under byte `at` of the program's line that holds it.
+fn jsonCaret(program: str, at: int) -> str:
+  before = program.slice(0, at) ?: program
+  start = (before.lastIndexOf("\n") ?: -1).add(1, saturate)
+  rest = program.slice(start, program.length()) ?: ""
+  line = rest.split("\n").get(0) ?: ""
+  column = at.sub(start, saturate)
+  "  " + line + "\n  " + " ".repeat(column) + "^"
+
+// A program that does not compile: its message, as `lsc json` prints it.
+fn jsonCompileMessage(where: str, program: str, e: jsonpath.QueryError) -> str:
+  f'lsc json: ${where} does not compile: ${e.message} (byte ${e.at})\n${jsonCaret(program, e.at)}'
+
+// A run in progress: the program and its options, and what the runs so far
+// add up to, as jq's main loop adds up its runs (jq 1.7's main.c).
+struct JsonRunState:
+  options: jsonpath.JqOptions
+  program: str
+  where: str
+  // The status of the last value run (0 when its last output was neither
+  // false nor null, 1 when it was, 4 with no output, 5 when it failed), and
+  // of the last one that printed and did not fail (4: none did).
+  last_status: int
+  last_output: int
+  // Input that is not JSON (2).
+  bad_input: bool
+  // 0 while the run goes on; else the status to stop with: 2 after a
+  // failed write or input that is not UTF-8, 3 for a program refused when
+  // it first ran, 141 when standard output's reader has gone.
+  stopped: int
+  // The input values run before the current run, so a streamed run's
+  // error names the value's place in the whole stream.
+  values: int
+
+fn jsonRunState(options: jsonpath.JqOptions, program: str, where: str) -> JsonRunState:
+  JsonRunState(
+    options: options
+    program: program
+    where: where
+    last_status: 4
+    last_output: 4
+    bad_input: false
+    stopped: 0
+    values: 0
+  )
+
+// Runs the program on `input` (a piece of the stream, or all of it) and
+// prints what it gives. `now` is the time this run starts, read for each
+// run, so values that come minutes apart see times minutes apart.
+fn jsonRunPiece[clock, log](mut s: JsonRunState, input: str):
+  mut options = s.options
+  now options.setNow(clock.nowMs().to(float64) / 1000.0)
+  now s.options = options
+  run = jsonpath.jqRun(input, s.program, s.options)
+  if run is jsonpath.QueryError:
+    _ <= log.err(jsonCompileMessage(s.where, s.program, run))
+    now s.stopped = 3
+    return
+  if run.text != "":
+    written <= log.outBytes(run.text.bytes())
+    if written is ClosedError:
+      now s.stopped = 141
+      return
+    if written is IoError:
+      _ <= log.err(f'lsc json: could not write standard output: ${written.message}')
+      now s.stopped = 2
+      return
+  // A parse error, jqRun's last line under status 2, names a byte of this
+  // run's input, not a value: it keeps jqRun's number.
+  let index = 0
+  last = run.errors.length().sub(1, saturate)
+  for line in run.errors:
+    parse_line = run.status == 2 and index == last
+    _ <= log.err(jsonErrorLine(line, if parse_line: 0 else: s.values))
+    now index = index.add(1, saturate)
+  now s.values = s.values.add(run.runs, saturate)
+  if run.runs > 0: now s.last_status = run.last_status
+  if run.last_output != 4: now s.last_output = run.last_output
+  if run.status == 2:
+    now s.bad_input = true
+    now s.stopped = 2
+
+// jq's error line as `lsc json` prints it: `lsc json: ` for its leading
+// `jq: `, and the value's place counted over the whole stream: jqRun counts
+// from 1 in each run, after `before` values ran in earlier ones.
+fn jsonErrorLine(line: str, before: int) -> str:
+  if not line.startsWith("jq: "): return line
+  let rest = line.slice(4, line.length()) ?: ""
+  head = "error (at <stdin>:"
+  if before > 0 and rest.startsWith(head):
+    close = rest.indexOf("): ") ?: -1
+    count = int.parse(rest.slice(head.length(), close) ?: "")
+    if close > 0 and count is int:
+      now rest = (
+        head
+        + count.add(before, saturate).text()
+        + (rest.slice(close, rest.length()) ?: "")
+      )
+  "lsc json: " + rest
+
+// The exit status the runs add up to, as jq's: the last value's status
+// (a value that failed before a later one that did not leaves 0), and
+// under -e, when the last value printed nothing, the last output's.
+fn jsonFinalStatus(s: JsonRunState) -> int in 0..255:
+  if s.stopped == 141: return 141
+  if s.stopped == 3: return 3
+  if s.bad_input or s.stopped == 2: return 2
+  if not s.options.exit_status: return (if s.last_status == 5: 5 else: 0)
+  if s.last_status == 5: return 5
+  if s.last_status == 1: return 1
+  if s.last_status == 0: return 0
+  if s.last_output == 1: return 1
+  if s.last_output == 0: return 0
+  4
+
+// The streamed input between runs. Outside -R: the text of a value not yet
+// ended (its pieces, joined once when it ends), how deep its brackets are
+// open, whether it ends inside a string (and after a backslash there), and
+// whether it ends inside a scalar outside brackets (`12`, `null`). With -R:
+// the pieces of a line not yet ended. And the batch: the whole values (with
+// -R the lines) taken since the last run.
+struct JsonStream:
+  value: List<str>
+  depth: int
+  in_string: bool
+  escaped: bool
+  scalar: bool
+  line: List<str>
+  batch: List<str>
+
+fn jsonStream() -> JsonStream:
+  JsonStream(
+    value: []
+    depth: 0
+    in_string: false
+    escaped: false
+    scalar: false
+    line: []
+    batch: []
+  )
+
+// Takes `text`, the next piece of the stream, of any length. With -R, each
+// line it ends goes to the batch. Otherwise each value it ends goes to the
+// batch, and what follows the last of them, a value not yet ended, waits
+// for the text that ends it. A value ends at a space, tab or line end
+// outside brackets and strings, after its closing bracket or quote, before
+// a bracket or quote that opens right after a scalar (`1[`), or at a
+// closing bracket with none open, which is bad JSON that jqRun then
+// reports at once. So `1 [` and `1[` give the 1 to the batch before the
+// `[` closes, and the cut depends only on the bytes, never on how reads
+// split them. Each byte is looked at once.
+fn jsonTakeText(mut st: JsonStream, raw: bool, text: str):
+  if raw:
+    lines = text.split("\n")
+    last = lines.length().sub(1, saturate)
+    let index = 0
+    for part in lines:
+      if index < last:
+        now st.line.push(part)
+        now st.batch.push(st.line.join("") + "\n")
+        now st.line = []
+      elif part != "":
+        now st.line.push(part)
+      now index = index.add(1, saturate)
+    return
+  bytes = text.bytes()
+  // Where the last value this text ends stops, or -1.
+  let cut = -1
+  let at = 0
+  for byte in bytes:
+    b = int(byte)
+    here = at
+    now at = at.add(1, saturate)
+    if st.in_string:
+      if st.escaped:
+        now st.escaped = false
+      elif b == 92:
+        now st.escaped = true
+      elif b == 34:
+        now st.in_string = false
+        if st.depth == 0: now cut = at
+      continue
+    if b == 34 or b == 123 or b == 91:
+      if st.depth == 0 and st.scalar: now cut = here
+      now st.scalar = false
+      if b == 34: now st.in_string = true else: now st.depth = st.depth.add(1, saturate)
+      continue
+    if b == 125 or b == 93:
+      now st.scalar = false
+      now st.depth = st.depth.sub(1, saturate)
+      if st.depth <= 0:
+        now st.depth = 0
+        now cut = at
+      continue
+    if jsonSpace(b):
+      now st.scalar = false
+      if st.depth == 0: now cut = at
+      continue
+    if st.depth == 0: now st.scalar = true
+  if cut < 0:
+    if text != "": now st.value.push(text)
+    return
+  // `cut` is next to an ASCII byte, so it never splits a character.
+  now st.value.push(text.slice(0, cut) ?: text)
+  piece = st.value.join("")
+  now st.value = []
+  if not jsonAllSpace(piece): now st.batch.push(piece + "\n")
+  if cut < bytes.length(): now st.value.push(text.slice(cut, bytes.length()) ?: "")
+
+// The values (with -R, the lines) that `text` ends, as the stream would
+// take them: of input that is not UTF-8, what runs is what its text before
+// the first bad byte ends.
+fn jsonGoodPrefix(raw: bool, text: str) -> str:
+  mut st = jsonStream()
+  jsonTakeText(mut st, raw, text)
+  st.batch.join("")
+
+// Runs the program on the batch, if it holds anything.
+fn jsonRunBatch[clock, log](mut s: JsonRunState, mut st: JsonStream):
+  if st.batch.length() == 0 or s.stopped != 0: return
+  text = st.batch.join("")
+  now st.batch = []
+  await jsonRunPiece(mut s, text)
+
+// Takes `text`, the next piece of the stream, then runs the values it
+// ended: one run for all `text` holds, so a file runs at once and standard
+// input as each read gives it.
+fn jsonTake[clock, log](mut s: JsonRunState, mut st: JsonStream, text: str):
+  if s.stopped != 0: return
+  jsonTakeText(mut st, s.options.raw_input, text)
+  await jsonRunBatch(mut s, mut st)
+
+// The bytes at the end of `b` that start a UTF-8 character and do not yet
+// finish it (0 to 3): a read may cut a character in two. Only a start that
+// more bytes could make valid is held; any other is left for the decoder,
+// which refuses it at once, so bad bytes never wait on an open pipe.
+fn jsonUtf8Tail(b: Bytes) -> int:
+  n = b.length()
+  // The last byte that is not a continuation byte (10xxxxxx), within 3.
+  let k = 1
+  while k <= 3 and k <= n:
+    c = int(b.get(n.sub(k, saturate)) ?: 0)
+    if c.bitAnd(192) != 128: break
+    now k = k.add(1, saturate)
+  if k > 3 or k > n: return 0
+  lead = int(b.get(n.sub(k, saturate)) ?: 0)
+  let need = 0
+  if lead >= 194 and lead <= 223: now need = 2
+  if lead >= 224 and lead <= 239: now need = 3
+  if lead >= 240 and lead <= 244: now need = 4
+  if need <= k: return 0
+  // The second byte's range, as UTF-8 allows it after this lead: no
+  // overlong form, no surrogate, nothing past U+10FFFF.
+  if k >= 2:
+    second = int(b.get(n.sub(k, saturate).add(1, saturate)) ?: 0)
+    let low = 128
+    let high = 191
+    if lead == 224: now low = 160
+    if lead == 237: now high = 159
+    if lead == 240: now low = 144
+    if lead == 244: now high = 143
+    if second < low or second > high: return 0
+  k
+
+// Takes `whole`, the next bytes of the stream, as `jsonTake` does. Bytes
+// that are not UTF-8 stop the run with status 2, after the values (with
+// -R, the lines) that end before the first bad byte, whatever the reads'
+// sizes.
+fn jsonTakeBytes[clock, log](mut s: JsonRunState, mut st: JsonStream, whole: Bytes, what: str):
+  if s.stopped != 0: return
+  text = whole.text()
+  if text is Utf8Error:
+    good = (whole.slice(0, text.validUpTo) ?: Bytes()).text()
+    if good is str: await jsonTake(mut s, mut st, good)
+    if s.stopped != 0: return
+    _ <= log.err(f'lsc json: ${what} is not UTF-8')
+    now s.bad_input = true
+    now s.stopped = 2
+    return
+  await jsonTake(mut s, mut st, text)
+
+// The stream's end: a line or a value not yet ended, which jqRun then
+// runs or reports.
+fn jsonFinish[clock, log](mut s: JsonRunState, mut st: JsonStream):
+  if s.stopped != 0: return
+  if st.line.length() > 0:
+    now st.batch.push(st.line.join("") + "\n")
+    now st.line = []
+  open = st.value.join("")
+  now st.value = []
+  if not jsonAllSpace(open): now st.batch.push(open)
+  await jsonRunBatch(mut s, mut st)
+
+// Reads standard input into the stream as it comes, each read at once but
+// for a character it cut in two, held for the next; false when it could not
+// read, after saying why.
+fn jsonStreamStdin[clock, log, stdio](mut s: JsonRunState, mut st: JsonStream) -> bool:
+  let mut held = Bytes()
+  while s.stopped == 0:
+    data <= stdio.input.read(max: 1048576)
+    if data is IoError:
+      _ <= log.err(f'lsc json: could not read standard input: ${data.message}')
+      return false
+    if data == null:
+      // The end: a character still unfinished is not UTF-8.
+      if held.length() > 0:
+        await jsonTakeBytes(mut s, mut st, held, "standard input")
+      return true
+    now held.append(data)
+    keep = jsonUtf8Tail(held)
+    cut = held.length().sub(keep, saturate)
+    whole = held.slice(0, cut) ?: Bytes()
+    now held = held.slice(cut) ?: Bytes()
+    await jsonTakeBytes(mut s, mut st, whole, "standard input")
+  true
+
+fn jsonTool[clock, env, fs.read, log, stdio](given: List<str>) -> int in 0..255:
+  parsed <= jsonParse(given)
+  if parsed is JsonUsageError:
+    _ <= log.err(
+      f'lsc json: ${parsed.message}\nusage: lsc json [flags] \'<jq program>\' [file ...]; `lsc json --help` says more'
+    )
+    return 2
+  if parsed is JsonRead:
+    _ <= log.err(parsed.problem)
+    return 2
+  cmd = parsed
+  if cmd.help:
+    written <= log.outBytes(jsonUsage().bytes())
+    if written is ClosedError: return 141
+    if written is IoError:
+      _ <= log.err(f'lsc json: could not write standard output: ${written.message}')
+      return 2
+    return 0
+  let program = cmd.program
+  if cmd.from_file:
+    read <= jsonRead(cmd.program)
+    if read.problem != "":
+      _ <= log.err(read.problem)
+      return 2
+    now program = read.text
+  where = if cmd.from_file: cmd.program else: "the program"
+  // Spaces and comments alone are no program, as in jq.
+  if jsonBlank(program):
+    _ <= log.err(f'lsc json: ${where} is empty: give one, as `.`')
+    return 3
+  mut options = cmd.options
+  // $ENV and `env`: the environment with --env, else nothing.
+  mut vars = Map<str, str>()
+  if cmd.env:
+    for entry in env.list():
+      equals = entry.indexOf("=") ?: continue
+      now vars[
+        entry.slice(0, equals)
+        ?: ""
+      ] = entry.slice(equals.add(1, saturate), entry.length()) ?: ""
+  now options.env(vars)
+  // $ARGS, as jq gives it.
+  mut fields: List<str> = []
+  for pair in cmd.named:
+    (name, value) = pair
+    now fields.push(jsonQuote(name) + ":" + value)
+  args_set = now options.argJson("ARGS", "{\"positional\":[],\"named\":{" + fields.join(",") + "}}")
+  if args_set is json.JsonError:
+    _ <= log.err(f'lsc json: $ARGS: ${args_set.message}; please report it as a bug')
+    return 2
+  // The program compiles, and each variable it names is defined, before
+  // any input is read, as in jq: a run on no input, which runs nothing.
+  mut check = options
+  now check.null_input = false
+  now check.slurp = false
+  now check.raw_input = false
+  compiled = jsonpath.jqRun("", program, check)
+  if compiled is jsonpath.QueryError:
+    _ <= log.err(jsonCompileMessage(where, program, compiled))
+    return 3
+  names = jsonNamesUsed(program)
+  if names.env and not cmd.env:
+    _ <= log.err(
+      f'lsc json: ${where} reads the environment ($ENV or `env`), which lsc json gives only with --env'
+    )
+    return 2
+  mut s = jsonRunState(options, program, where)
+  // Under -n, jq reads its input only for `input` and `inputs`.
+  if options.null_input and not names.input:
+    await jsonRunPiece(mut s, "")
+    return jsonFinalStatus(s)
+  paths = if cmd.files.length() == 0: ["-"] else: cmd.files
+  let file_failed = false
+  let stdin_read = false
+  // With -s, or `input` and `inputs`, the program sees the whole input.
+  // Input that is not UTF-8 stops the reading: without -s the program runs
+  // on the values before the first bad byte, as a stream would; with -s,
+  // which runs once on all of it, on nothing, as for bad JSON.
+  if options.slurp or names.input:
+    // Each source's text, joined once at the end, so many files cost time
+    // linear in their total.
+    let mut parts: List<str> = []
+    let bad_utf8 = ""
+    for path in paths:
+      if bad_utf8 != "": break
+      let data = Bytes()
+      if path == "-":
+        if stdin_read: continue
+        now stdin_read = true
+        read <= stdio.input.reader().readAll(max_bytes: 4294967296)
+        if read is IoError:
+          _ <= log.err(f'lsc json: could not read standard input: ${read.message}')
+          now file_failed = true
+          continue
+        now data = read
+      else:
+        read <= fs.readBytes(path)
+        if read is IoError:
+          _ <= log.err(f'lsc json: could not open ${path}: ${read.message}')
+          now file_failed = true
+          continue
+        now data = read
+      text = data.text()
+      if text is Utf8Error:
+        now bad_utf8 = if path == "-": "standard input" else: path
+        good = (data.slice(0, text.validUpTo) ?: Bytes()).text()
+        if good is str:
+          now parts.push(good)
+          before = parts.join("")
+          now parts = [jsonGoodPrefix(options.raw_input and not options.slurp, before)]
+        continue
+      now parts.push(text)
+    if bad_utf8 == "" or not options.slurp: await jsonRunPiece(mut s, parts.join(""))
+    if bad_utf8 != "" and s.stopped == 0:
+      _ <= log.err(f'lsc json: ${bad_utf8} is not UTF-8')
+      now s.bad_input = true
+      now s.stopped = 2
+  else:
+    mut st = jsonStream()
+    for path in paths:
+      if s.stopped != 0: break
+      if path == "-":
+        if stdin_read: continue
+        now stdin_read = true
+        ok <= jsonStreamStdin(mut s, mut st)
+        if not ok: now file_failed = true
+        continue
+      data <= fs.readBytes(path)
+      if data is IoError:
+        _ <= log.err(f'lsc json: could not open ${path}: ${data.message}')
+        now file_failed = true
+        continue
+      await jsonTakeBytes(mut s, mut st, data, path)
+    await jsonFinish(mut s, mut st)
+  status = jsonFinalStatus(s)
+  // An unreadable file is jq's status 2 whatever the runs gave, but a
+  // closed output or a refused program says so first.
+  if file_failed and status != 141 and status != 3:
+    return 2
+  status

@@ -1,0 +1,419 @@
+// x86_64 unwind tables: `.eh_frame`, one
+// CIE and an FDE for each function lsc2 emits, and `.eh_frame_hdr`, the
+// sorted table a tool searches for the FDE of an address (the LSB's
+// "Exception Frames" chapter; DWARF 4, section 6.4). With them gdb's `bt`
+// names every caller, also from a function with no frame (perf's
+// `--call-graph=dwarf` and remote libunwind read the same tables), except
+// in `wipeBelow` and `signalReturn`, which get no FDE (below). A walk of
+// the saved rbp chain cannot: in a function with no frame rbp still holds
+// the caller's frame, so such a walk skips the caller. The tables are
+// found by section name, not through the program headers (compiler/elf,
+// `Unwind`), so an unwinder inside the program does not see them.
+//
+// What each FDE says, by the code lsc2 emits (target_x86_64.lsc):
+// - A function with a frame starts with `push %rbp` (55) and `mov %rsp,
+//   %rbp` (48 89 e5), `emitOp`'s `Enter`: the CFA (the caller's rsp before
+//   its call) is rsp + 8 at the entry, rsp + 16 after the push, with rbp
+//   saved at CFA - 16, and rbp + 16 from the move on. Every other rsp move
+//   in it (`sub` for the frame, pushes around a call, an `asm` block's)
+//   leaves rbp alone, so rbp + 16 holds to its end, its out-of-line code
+//   (`emitColdStubs`, `emitKeepStub`) included, but for `contextSwap`'s
+//   last instructions, which unwind through the task it switches to (its
+//   `popq %rbp` reads the other task's stack): a keep stub is called from
+//   the function and returns into it, so a stop in the stub shows the
+//   function, then its caller. Each return is `mov %rbp, %rsp`, `pop
+//   %rbp`, `ret` (48 89 ec 5d c3): at the `ret` the CFA is rsp + 8 and rbp
+//   the caller's again; after it, the body's rule holds again for the code
+//   that follows (DW_CFA_remember_state and DW_CFA_restore_state).
+// - A function with a frame region (target_x86_64.lsc,
+//   `frameRegion`) starts with no frame, CFA = rsp + 8,
+//   and builds the frame above at the offset the emitter records for it
+//   (`X86Image.frame_marks`, kept with each unit in the encode cache); from
+//   there its rules are a framed function's. The offset comes from the
+//   emitter, not from a search of the bytes, so no other function's bytes
+//   can be taken for a frame's start. Its code from before the region
+//   that goes out of line (`emitFrameless`) has no frame either: it comes
+//   last, from the function's next mark to its end, where the CFA is rsp +
+//   8 again and rbp the caller's.
+// - A function with no frame (`frameless`: a checked entry's test, an
+//   `asm`-only function) is entered by a call and, but for one whose `asm`
+//   moves rsp (below), never moves rsp, so the CFA is rsp + 8 throughout:
+//   the CIE's rule. Two kinds get no FDE, so a tool falls back to its own
+//   guess there instead of trusting a wrong rule (`no_fde`, decided by
+//   codegen from each function's `asm` text, target_x86_64.lsc's
+//   `x86NoFde`, never from its bytes): one whose `asm` writes rsp
+//   in any way (`subq $n, %rsp` as `wipeBelow` does to wipe the 8 KiB
+//   below it, a push or pop, a `lea` or `mov` into rsp, and so on); and
+//   one that is rt_sigreturn (`movl $15, %eax` then `syscall`,
+//   `signalReturn` in runtime/linux.lsc), which a signal handler's `ret`
+//   reaches on the kernel's signal frame rather than a call, so the call
+//   rule would read a word of that frame as a return address.
+// - The preamble's routines (`emitStart` and the print routines) are
+//   described by the rows their emitters note (`UnwindRow`); `_start`'s
+//   return address is undefined, which ends every unwind there.
+// The return address is always at CFA - 8. Callee-saved registers other
+// than rbp are not described: a backtrace needs only the CFA, the return
+// address and rbp, and a tool shows the others as unknown in outer frames.
+//
+// Every address the tables hold is relative (pc-relative or relative to
+// `.eh_frame_hdr`), so they are built from offsets alone: `text` is the
+// text's offset in the file, and the tables go where compiler/elf puts
+// them (`unwindFrameOffset`, `unwindHdrOffset`).
+
+// A rule for the CFA from `at`, a byte offset in the text, on: rsp + `off`
+// (`reg` 7) or rbp + `off` (`reg` 6), with rbp saved at CFA - 16 where
+// `rbp_saved` holds.
+pub struct UnwindRow:
+  at: Off
+  reg: int in 6..7
+  off: int in 8..64
+  rbp_saved: bool
+
+// Code from `start` to `end`, byte offsets in the text, with no frame of
+// lsc2's shape: its rules are `rows`, the first at `start`; `outermost`
+// says its return address is undefined (`_start`).
+pub struct UnwindSpan:
+  start: Off
+  end: Off
+  rows: List<UnwindRow>
+  outermost: bool = false
+
+// One FDE's range and kind: `framed` for the frame described above, built
+// at `prologue` (the function's start, or its frame region's), with none again from `bare_from` to its end where that
+// is not -1 (a frame region's code out of line from before it), `rows` for
+// a span's own rules, else no frame (the CIE's rule).
+struct UnwindFn:
+  start: Off
+  end: Off
+  framed: bool
+  span: UnwindSpan | null
+  prologue: Off = 0
+  bare_from: int = -1
+
+// The two tables, for compiler/elf (`elf.Unwind`).
+pub struct UnwindTables:
+  frame: Bytes
+  hdr: Bytes
+
+import elf
+
+// A byte offset in the text, or in the file around it: below 2 GiB, as
+// compiler/elf keeps every one (`elf.Size`).
+type Off = int in 0..2147483647
+
+// The byte at `at` of `code`, or -1 outside it.
+fn byteAt(code: Bytes, at: int) -> int:
+  int(code.get(at) ?: return -1)
+
+// Whether `code` holds a frame's prologue from byte `at`: `push %rbp`
+// (0x55), then `mov %rsp, %rbp` (0x48 0x89 0xe5). Four reads, with no
+// list to compare with.
+fn framePrologueAt(code: Bytes, at: int) -> bool:
+  (
+    byteAt(code, at) == 0x55
+    and byteAt(code, at.add(1, saturate)) == 0x48
+    and byteAt(code, at.add(2, saturate)) == 0x89
+    and byteAt(code, at.add(3, saturate)) == 0xe5
+  )
+
+// The FDEs of the code: each function from its entry to the next entry or
+// span, or the code's end, sorted by start.
+fn unwindFns(
+  code: Bytes
+  entries: List<int>
+  spans: List<UnwindSpan>
+  frame_marks: List<int>
+  no_fde: Map<int, bool>
+) -> List<UnwindFn>:
+  // The frame regions' marks, in order, for one pass beside the starts.
+  regions = frame_marks.sorted()
+  let r = 0
+  let mut starts: List<Off> = []
+  for e in entries:
+    if e >= 0 and e < code.length() and e <= 2147483647: now starts.push(e)
+  for s in spans:
+    now starts.push(s.start)
+  now starts = starts.sorted()
+  mut out: List<UnwindFn> = []
+  // `starts` is sorted, so a start seen before is the one just before it.
+  let previous = -1
+  let i = 0
+  for start in starts:
+    now i = i.add(1, saturate)
+    if start == previous: continue
+    now previous = start
+    let end: Off = 0
+    full = code.length()
+    if full <= 2147483647: now end = full
+    let j = i
+    while j < starts.length():
+      next = starts.get(j) ?: break
+      if next > start:
+        now end = next
+        break
+      now j = j.add(1, saturate)
+    let span: UnwindSpan | null = null
+    for s in spans:
+      if s.start == start:
+        now span = s
+        if s.end < end: now end = s.end
+    if span is UnwindSpan:
+      now out.push(UnwindFn(start: start, end: end, framed: false, span: span))
+      continue
+    let prologue: Off = start
+    let framed = framePrologueAt(code, start)
+    let bare_from = -1
+    // A function with a frame region (target_x86_64.lsc, `frameRegion`)
+    // starts with no frame and builds it where the emitter says
+    // (`X86Image.frame_marks`), with the same bytes, and its next mark, if
+    // any, is where its code out of line with no frame starts
+    // (`emitFrameless`). Only those functions: one with no frame at all,
+    // or a `frameless` one, keeps the CIE's rule (or gets no FDE,
+    // `no_fde`), whatever its bytes hold.
+    while r < regions.length() and (regions.get(r) ?: 0) < start:
+      now r = r.add(1, saturate)
+    if not framed and r < regions.length():
+      at = regions.get(r) ?: -1
+      if (at >= start and at < end and at <= 2147483647 and framePrologueAt(code, at)):
+        now prologue = at
+        now framed = true
+        after = regions.get(r.add(1, saturate)) ?: -1
+        if after > at.add(4, saturate) and after < end: now bare_from = after
+    if not framed and no_fde.has(start): continue
+    (
+      now out.push(
+        UnwindFn(
+          start: start
+          end: end
+          framed: framed
+          span: null
+          prologue: prologue
+          bare_from: bare_from
+        )
+      )
+    )
+  out
+
+// `value`, at least 0, as unsigned LEB128.
+fn pushUleb(mut out: Bytes, value: int):
+  let v = value
+  while true:
+    byte = v.bitAnd(127)
+    now v = v.shiftRight(7)
+    if v <= 0:
+      now out.push(byte.to(uint8, wrap))
+      return
+    now out.push(byte.add(128, saturate).to(uint8, wrap))
+
+// `value` as signed LEB128.
+fn pushSleb(mut out: Bytes, value: int):
+  let v = value
+  while true:
+    byte = v.bitAnd(127)
+    // An arithmetic shift: the sign stays.
+    now v = v.shiftRight(7)
+    sign = byte >= 64
+    if (v == 0 and not sign) or (v == -1 and sign):
+      now out.push(byte.to(uint8, wrap))
+      return
+    now out.push(byte.add(128, saturate).to(uint8, wrap))
+
+// `value`, which fits 32 bits signed, as 4 little-endian bytes.
+fn pushI32(mut out: Bytes, value: int):
+  now out.pushU32Le(value.to(uint32, wrap))
+
+// DW_CFA_advance_loc in its shortest form, from `from` to `to`.
+fn advance(mut out: Bytes, from: Off, to: Off):
+  d = to - from
+  if d <= 0: return
+  if d < 64:
+    now out.push((0x40 + d).to(uint8, wrap))
+  elif d < 256:
+    now out.push(0x02)
+    now out.push((d).to(uint8, wrap))
+  elif d < 65536:
+    now out.push(0x03)
+    now out.pushU16Le((d).to(uint16, wrap))
+  else:
+    now out.push(0x04)
+    now out.pushU32Le((d).to(uint32, wrap))
+
+// The CFA rule `row` sets, after the state before it.
+fn rowRule(mut out: Bytes, row: UnwindRow):
+  // DW_CFA_def_cfa reg, off.
+  now out.push(0x0c)
+  pushUleb(mut out, row.reg)
+  pushUleb(mut out, row.off)
+  if row.rbp_saved:
+    // DW_CFA_offset rbp, 2 (2 * the data alignment, -8: CFA - 16).
+    now out.push(0x86)
+    now out.push(0x02)
+  else:
+    // DW_CFA_restore rbp: as the CIE says, its value is the caller's.
+    now out.push(0xc6)
+
+// The bytes of a framed function's return: `mov %rbp, %rsp`, `pop %rbp`,
+// `ret`.
+fn epilogueBytes() -> Bytes:
+  Bytes([0x48, 0x89, 0xec, 0x5d, 0xc3])
+
+// The call frame instructions of `f`, in `code`, whose returns are
+// `epilogue` (`epilogueBytes`, made once for every function).
+fn fnInstructions(code: Bytes, f: UnwindFn, epilogue: Bytes) -> Bytes:
+  mut out = Bytes.withCapacity(32)
+  let at: Off = f.start
+  if span := f.span:
+    if span.outermost:
+      // DW_CFA_undefined rip: the unwind ends here.
+      now out.push(0x07)
+      now out.push(0x10)
+    for row in span.rows:
+      if row.at < f.start or row.at >= f.end: continue
+      advance(mut out, at, row.at)
+      now at = row.at
+      rowRule(mut out, row)
+    return out
+  if not f.framed or f.prologue > 2147483000 or f.end > 2147483000: return out
+  // Before the frame (a frame region's start): the CIE's rule, CFA = rsp
+  // + 8. After `push %rbp`: CFA = rsp + 16, rbp at CFA - 16.
+  p = f.prologue
+  advance(mut out, at, p + 1)
+  now out.push(0x0e)
+  now out.push(0x10)
+  now out.push(0x86)
+  now out.push(0x02)
+  // After `mov %rsp, %rbp`: CFA = rbp + 16.
+  advance(mut out, p + 1, p + 4)
+  now at = p + 4
+  now out.push(0x0d)
+  now out.push(0x06)
+  // Each return: at its `ret`, CFA = rsp + 8 with rbp the caller's; after
+  // it, the body's rule again. One slice of the function, searched from
+  // each return on (`indexOf`): a byte at a time it took 4 s of a large
+  // program's link.
+  // The framed code's end: the function's, or where its code with no
+  // frame out of line starts (`f.bare_from`).
+  let framed_end: Off = f.end
+  if f.bare_from > p + 4 and f.bare_from < f.end: now framed_end = f.bare_from
+  let rest = code.slice(p + 4, framed_end) ?: return out
+  let base: Off = p + 4
+  while true:
+    k = rest.indexOf(epilogue) ?: break
+    end_at = base + k + 5
+    if end_at > framed_end: break
+    ret_at: Off = end_at - 1
+    advance(mut out, at, ret_at)
+    // DW_CFA_remember_state, DW_CFA_def_cfa rsp 8, DW_CFA_restore rbp.
+    now out.push(0x0a)
+    now out.push(0x0c)
+    now out.push(0x07)
+    now out.push(0x08)
+    now out.push(0xc6)
+    advance(mut out, ret_at, ret_at + 1)
+    // DW_CFA_restore_state.
+    now out.push(0x0b)
+    now at = end_at
+    now base = end_at
+    now rest = rest.slice(k + 5) ?: break
+  if framed_end < f.end:
+    // From there to the end, no frame: DW_CFA_def_cfa rsp 8,
+    // DW_CFA_restore rbp.
+    advance(mut out, at, framed_end)
+    now out.push(0x0c)
+    now out.push(0x07)
+    now out.push(0x08)
+    now out.push(0xc6)
+  out
+
+// `body`, an entry's bytes after its length, padded with DW_CFA_nop so the
+// entry is a multiple of 8 bytes, after its length word.
+fn pushEntry(mut out: Bytes, body: Bytes):
+  mut padded = body
+  while (padded.length() + 4) % 8 != 0:
+    now padded.push(0)
+  now out.pushU32Le((padded.length()).to(uint32, wrap))
+  now out.append(padded)
+
+// The CIE: version 1, augmentation "zR" with pc-relative 4-byte signed
+// pointers (0x1b), code alignment 1, data alignment -8, the return address
+// in column 16 (rip); at an entry the CFA is rsp + 8 and the return address
+// at CFA - 8.
+fn cieBody() -> Bytes:
+  mut out = Bytes.withCapacity(24)
+  now out.pushU32Le(0)
+  now out.push(1)
+  now out.append("zR".bytes())
+  now out.push(0)
+  pushUleb(mut out, 1)
+  pushSleb(mut out, -8)
+  pushUleb(mut out, 16)
+  pushUleb(mut out, 1)
+  now out.push(0x1b)
+  // DW_CFA_def_cfa rsp, 8; DW_CFA_offset rip, 1.
+  now out.push(0x0c)
+  now out.push(0x07)
+  now out.push(0x08)
+  now out.push(0x90)
+  now out.push(0x01)
+  out
+
+// The tables for the linked `code`, whose byte 0 is the text's first, in an
+// executable laid out as `layout`, with its functions' `entries` (offsets
+// in the code; -1 for one never placed), the preamble's `spans` and where
+// each frame region's frame and its code with no frame out of line start
+// (`frame_marks`, from the emitter), and the functions, by index into
+// `entries`, that get no FDE (`no_fde`, from codegen: `x86NoFde`):
+// `.eh_frame` at `elf.unwindFrameOffset`, `.eh_frame_hdr` at
+// `elf.unwindHdrOffset`. Each FDE's start is pc-relative; the header's
+// table is relative to the header.
+pub fn x86UnwindTables(
+  code: Bytes
+  layout: elf.Layout
+  entries: List<int>
+  spans: List<UnwindSpan>
+  frame_marks: List<int> = []
+  no_fde: List<int> = []
+) -> UnwindTables:
+  text = layout.text_offset
+  frame_at = elf.unwindFrameOffset(layout)
+  mut bare = Map<int, bool>()
+  for index in no_fde:
+    at = entries.get(index) ?: -1
+    if at >= 0: now bare[at] = true
+  fns = unwindFns(code, entries, spans, frame_marks, bare)
+  mut frame = Bytes.withCapacity(64 + fns.length() * 32)
+  pushEntry(mut frame, cieBody())
+  mut table: List<(Off, Off)> = []
+  epilogue = epilogueBytes()
+  for f in fns:
+    start = frame.length()
+    mut body = Bytes.withCapacity(32)
+    // The CIE pointer: from this word, 4 bytes into the entry, back to the
+    // CIE at 0.
+    now body.pushU32Le((start + 4).to(uint32, wrap))
+    // pc_begin, relative to its own place, 8 bytes into the entry.
+    pushI32(mut body, (text + f.start) - (frame_at + start + 8))
+    pushI32(mut body, f.end - f.start)
+    pushUleb(mut body, 0)
+    now body.append(fnInstructions(code, f, epilogue))
+    pushEntry(mut frame, body)
+    pc = text + f.start
+    fde = frame_at + start
+    if pc <= 2147483647 and fde <= 2147483647: now table.push((pc, fde))
+  // The terminator, a zero length.
+  now frame.pushU32Le(0)
+  hdr_start = elf.unwindHdrOffset(layout, frame.length())
+  mut hdr = Bytes.withCapacity(12 + table.length() * 8)
+  // Version 1; eh_frame_ptr pc-relative sdata4 (0x1b); fde_count udata4
+  // (0x03); the table datarel sdata4 (0x3b).
+  now hdr.push(1)
+  now hdr.push(0x1b)
+  now hdr.push(0x03)
+  now hdr.push(0x3b)
+  pushI32(mut hdr, frame_at - (hdr_start + 4))
+  now hdr.pushU32Le((table.length()).to(uint32, wrap))
+  for pair in table:
+    (pc, fde) = pair
+    pushI32(mut hdr, pc - hdr_start)
+    pushI32(mut hdr, fde - hdr_start)
+  UnwindTables(frame: frame, hdr: hdr)

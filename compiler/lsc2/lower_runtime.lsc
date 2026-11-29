@@ -1,0 +1,649 @@
+// lsc2's code for the runtime's own units (N9): `Addr`'s
+// methods and the `rt.*` primitives of docs/runtime-in-lightscript.md,
+// section 2, as ops, where the Rust lsc made LLVM.
+//
+// The allocator primitives use heap.lsc's stopgap heap. `rt.release` calls
+// its `release`, which frees a buffer without a drop callback at its last
+// reference (heap.lsc, `releaseOps`); in the tasks unit, a block of the
+// stack arena, a stack segment or a task's handle, goes back to the
+// arena instead, after a handle's drop callback runs (`releaseSegment`).
+// `rt.releaseInto` is `rt.release`. `rt.dropNow` only evaluates its
+// arguments: it serves drop callbacks, and only `releaseSegment` runs one,
+// for a task's or a channel's handle. What another buffer's callback
+// would release stays.
+
+import codegen
+
+// The width in bytes, and the signedness, of the type that a runtime type
+// argument names. A float is its bits, which no load extends.
+struct Scalar:
+  width: int
+  signed: bool
+
+fn scalarOf(l: Lowering, facts: TypeFacts, arg: int) -> Scalar | codegen.CodegenError:
+  n = l.nodes.get(arg) ?: return codegen.missing("a type argument")
+  if n.text == "Addr" or n.text == "float64": return Scalar(width: 8, signed: false)
+  if n.text == "float32": return Scalar(width: 4, signed: false)
+  if ty := intTypeId(n.text):
+    t = facts.env.info(ty)
+    return Scalar(width: t.bits / 8, signed: t.signed)
+  codegen.CodegenError(message: gapText(f'lsc2 has no `${n.text}` in a runtime unit yet'))
+
+// The code of method call `node` when its receiver is the `rt` namespace
+// or an `Addr`, or null.
+fn lowerRuntime(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  receiver_id = node.kids.get(0) ?: return null
+  receiver = l.nodes.get(receiver_id) ?: return null
+  if receiver.kind == "name" and receiver.text == "rt" and not l.checked.slots.has(receiver_id):
+    return lowerPrimitive(mut l, f, facts, node)
+  ty = facts.types.get(receiver_id) ?: return null
+  if kindOf(facts, ty) == "Addr": return lowerAddrMethod(mut l, f, facts, node)
+  null
+
+// 1 or 0 when the condition `id` of an `if` is known as the build is
+// lowered: `rt.setting(int, "lsc.text_offset") == k` or `!= k`, `k` an
+// integer literal, as a runtime unit tests that build setting
+// (runtime/strings.lsc, `allocate` under `--text-offset`); else null. Only
+// that setting: an `if` on any other (main's `lsc.test_clock_hook`)
+// keeps both sides and its branch, so a plain build stays main's byte for
+// byte (`foldedSetting`). The `if` then lowers only the side it
+// takes (lower.lsc), so a plain build has no test and no other side. The
+// units link only the functions that side calls (units.lsc, `calleesOf`,
+// which asks `settingDecided`, the same test without the check that `rt`
+// is no local: one that was would be lowered with both sides, and a
+// function only the dropped side called would fail the link, not run).
+fn settingCondition(l: Lowering, id: int) -> int | null:
+  node = l.nodes.get(id) ?: return null
+  if node.kind != "binary" or node.kids.length() != 2: return null
+  call = l.nodes.get(node.kids.get(0) ?: -1) ?: return null
+  receiver_id = call.kids.get(0) ?: return null
+  if l.checked.slots.has(receiver_id): return null
+  settingDecided(l.nodes, id, l.target, l.budgets)
+
+// The one build setting an `if` is folded on (`settingDecided`):
+// `--text-offset`'s, whose moved paths a plain build must not hold
+// (the text-offset stage). Folding another would change main's plain builds.
+fn foldedSetting() -> str:
+  "lsc.text_offset"
+
+// `settingCondition` over `nodes`, before lowering (units.lsc,
+// `calleesOf`): 1 or 0 for `rt.setting(<type>, "<name>") == k` or `!= k`,
+// `<name>` the `foldedSetting`, `k` an integer literal, on `target` with
+// `budgets`; else null.
+fn settingDecided(nodes: List<Node>, id: int, target: str, budgets: Budgets) -> int | null:
+  node = nodes.get(id) ?: return null
+  if node.kind != "binary" or node.kids.length() != 2: return null
+  if node.text != "==" and node.text != "!=": return null
+  call = nodes.get(node.kids.get(0) ?: -1) ?: return null
+  if call.text != "setting" or call.kids.length() != 3: return null
+  receiver = nodes.get(call.kids.get(0) ?: -1) ?: return null
+  if receiver.kind != "name" or receiver.text != "rt": return null
+  name = bytesText((nodes.get(call.kids.get(2) ?: -1) ?: noNode()).data)
+  if name != foldedSetting(): return null
+  setting = settingValue(name, target, budgets) ?: return null
+  literal = nodes.get(node.kids.get(1) ?: -1) ?: return null
+  if literal.kind != "int": return null
+  same = setting == literal.value
+  if same == (node.text == "=="): 1 else: 0
+
+// The constant `k` of `a.offset(k)`, an integer literal, or null.
+fn constantOffset(l: Lowering, id: int) -> int | null:
+  n = l.nodes.get(id) ?: return null
+  if n.kind == "int": return n.value
+  if n.kind == "neg": return l.checked.constants.get(id)
+  null
+
+// Where an access through node `id` reaches: the node of its base address
+// and a constant byte offset. `a.offset(k)` with a literal `k` folds into
+// the access, as the units write most fields.
+struct Reach:
+  base: int
+  offset: int
+
+fn reachOf(l: Lowering, facts: TypeFacts, id: int) -> Reach:
+  n = l.nodes.get(id) ?: return Reach(base: id, offset: 0)
+  if n.kind != "method" or n.text != "offset" or n.kids.length() != 2:
+    return Reach(base: id, offset: 0)
+  inner = n.kids.get(0) ?: -1
+  if kindOf(facts, facts.types.get(inner) ?: tyNever()) != "Addr": return Reach(base: id, offset: 0)
+  k = constantOffset(l, n.kids.get(1) ?: -1) ?: return Reach(base: id, offset: 0)
+  if k < -2147483648 or k > 2147483647: return Reach(base: id, offset: 0)
+  Reach(base: inner, offset: k)
+
+// `load` for `loadAligned` and `loadVolatile`, `store` for `storeAligned`
+// and `storeVolatile`, else `m` itself. An aligned access is a plain one
+// at an address that is a multiple of the width, as every one lsc2 makes
+// is; a volatile one is a plain one too, since lsc2 merges no accesses.
+fn plainAccess(m: str) -> str:
+  if m == "loadAligned" or m == "loadVolatile": return "load"
+  if m == "storeAligned" or m == "storeVolatile": return "store"
+  m
+
+// The memory order that node `id` names, or "" where there is none.
+fn orderNamed(l: Lowering, id: int) -> str:
+  n = l.nodes.get(id) ?: return ""
+  n.text
+
+// Value `v`, the bytes an atomic op gives with zeros above, as the value of
+// its type: a signed type narrower than 8 bytes takes copies of its top
+// bit, as `Load` with `signed` gives them.
+fn extended(mut l: Lowering, v: int, scalar: Scalar):
+  if scalar.width >= 8 or not scalar.signed: return
+  op = if scalar.width == 1: "sx8" elif scalar.width == 2: "sx16" else: "sx32"
+  now l.add(codegen.Unary(dst: v, op: op, a: v))
+
+// `a.<method>(...)`: offset; load and store, plain, aligned, volatile or
+// with an order; the atomic forms, `loadAcquire`, `storeRelease`,
+// `compareSwap`, `exchange`, `add` and `sub`; isNull, same, word and call.
+// Each atomic op is of its type's width. `relaxed` is a plain load or
+// store, as LLVM's targets make a monotonic one; every other order of a
+// compare-and-swap or an update is the op's own acquire-release, which is
+// at least as strong.
+fn lowerAddrMethod(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  m = node.text
+  kids = node.kids
+  mark = l.values
+  receiver = kids.get(0) ?: -1
+  plain = plainAccess(m)
+  // `load(T, acquire)` and `store(T, v, release)` order as `loadAcquire`
+  // and `storeRelease` do.
+  acquires = (
+    m == "loadAcquire"
+    or (plain == "load" and orderNamed(l, kids.get(2) ?: -1) == "acquire")
+  )
+  releases = (
+    m == "storeRelease"
+    or (plain == "store" and orderNamed(l, kids.get(3) ?: -1) == "release")
+  )
+  if acquires:
+    scalar = scalarOf(l, facts, kids.get(1) ?: -1)!
+    operands = lowerOperands(mut l, f, [receiver])!
+    now l.release(mark)
+    v = now l.value()
+    now l.add(codegen.LoadAcquire(dst: v, addr: operands.get(0) ?: nothing(), width: scalar.width))
+    extended(mut l, v, scalar)
+    return v
+  if releases:
+    scalar = scalarOf(l, facts, kids.get(1) ?: -1)!
+    operands = lowerOperands(mut l, f, [receiver, kids.get(2) ?: -1])!
+    now l.add(
+      codegen.StoreRelease(
+        addr: operands.get(0) ?: nothing()
+        value: operands.get(1) ?: nothing()
+        width: scalar.width
+      )
+    )
+    now l.release(mark)
+    return nothing()
+  if plain == "load" or plain == "store":
+    scalar = scalarOf(l, facts, kids.get(1) ?: -1)!
+    reach = reachOf(l, facts, receiver)
+    if plain == "load":
+      base = lowerNode(mut l, f, reach.base)!
+      now l.release(mark)
+      v = now l.value()
+      now l.add(
+        codegen.Load(
+          dst: v
+          addr: base
+          offset: reach.offset
+          width: scalar.width
+          signed: scalar.signed
+        )
+      )
+      return v
+    operands = lowerOperands(mut l, f, [reach.base, kids.get(2) ?: -1])!
+    now l.add(
+      codegen.Store(
+        addr: operands.get(0) ?: nothing()
+        offset: reach.offset
+        value: operands.get(1) ?: nothing()
+        width: scalar.width
+      )
+    )
+    now l.release(mark)
+    return nothing()
+  if m == "compareSwap":
+    scalar = scalarOf(l, facts, kids.get(1) ?: -1)!
+    operands = lowerOperands(mut l, f, [receiver, kids.get(2) ?: -1, kids.get(3) ?: -1])!
+    now l.release(mark)
+    v = now l.value()
+    now l.add(
+      codegen.CompareSwap(
+        dst: v
+        addr: operands.get(0) ?: nothing()
+        expected: operands.get(1) ?: nothing()
+        new: operands.get(2) ?: nothing()
+        width: scalar.width
+      )
+    )
+    return v
+  if m == "exchange" or m == "add" or m == "sub":
+    // Each gives the old value, as LLVM's `atomicrmw` does.
+    scalar = scalarOf(l, facts, kids.get(1) ?: -1)!
+    operands = lowerOperands(mut l, f, [receiver, kids.get(2) ?: -1])!
+    now l.release(mark)
+    v = now l.value()
+    now l.add(
+      codegen.AtomicUpdate(
+        dst: v
+        op: if m == "exchange": "swap" elif m == "add": "+" else: "-"
+        addr: operands.get(0) ?: nothing()
+        value: operands.get(1) ?: nothing()
+        width: scalar.width
+      )
+    )
+    extended(mut l, v, scalar)
+    return v
+  if m == "call":
+    // `a.call(T, args...)`: T is the result's type, `unit` for none.
+    rest = kids.slice(2, kids.length()) ?: []
+    mut ids = [receiver]
+    for kid in rest:
+      now ids.push(kid)
+    operands = lowerOperands(mut l, f, ids)!
+    target = operands.get(0) ?: nothing()
+    args = operands.slice(1, operands.length()) ?: []
+    // The call's result goes past the operands, which it reads first.
+    result = now l.value()
+    now l.add(codegen.CallAddr(dst: result, target: target, args: args))
+    now l.release(mark)
+    v = now l.value()
+    now l.add(codegen.Copy(dst: v, src: result))
+    return v
+  operands = lowerOperands(mut l, f, kids)!
+  a = operands.get(0) ?: nothing()
+  now l.release(mark)
+  v = now l.value()
+  if m == "offset":
+    now l.add(codegen.Arith(dst: v, op: "+", a: a, b: operands.get(1) ?: nothing()))
+  elif m == "isNull":
+    now l.add(codegen.Compare(dst: v, op: "==", a: a, b: codegen.Lit(value: 0)))
+  elif m == "same":
+    now l.add(codegen.Compare(dst: v, op: "==", a: a, b: operands.get(1) ?: nothing()))
+  elif m == "word":
+    now l.add(codegen.Copy(dst: v, src: a))
+  else:
+    return codegen.CodegenError(message: gapText(f'lsc2 has no `Addr.${m}` yet'))
+  v
+
+// `rt.<method>(...)`.
+fn lowerPrimitive(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  m = node.text
+  args = node.kids.slice(1, node.kids.length()) ?: []
+  mark = l.values
+  if m == "null": return codegen.Lit(value: 0)
+  if m == "table": return tableAddress(mut l, facts, args)
+  if m == "threadLocal": return threadAddress(mut l, args)
+  if m == "cell":
+    scalar = scalarOf(l, facts, args.get(0) ?: -1)!
+    count = constantOffset(l, args.get(1) ?: -1) ?: return codegen.missing("a cell's count")
+    if count < 0 or count > 4096: return codegen.CodegenError(message: "lsc2 has no cell that size")
+    mut zeros = Bytes.withCapacity(count.mul(scalar.width, saturate))
+    let i = 0
+    while i < count.mul(scalar.width, saturate):
+      now zeros.push(0)
+      now i = i + 1
+    return dataAddress(mut l, zeros)
+  if m == "external" or m == "global" or m == "alignedGlobal":
+    return namedData(mut l, facts, m, args)
+  if m == "setting":
+    name = bytesText((l.nodes.get(args.get(1) ?: -1) ?: noNode()).data)
+    value = (
+      settingValue(name, l.target, l.budgets)
+      ?: return codegen.CodegenError(message: gapText(f'lsc2 has no setting `${name}` yet'))
+    )
+    return codegen.Lit(value: value)
+  // `rt.scratch` is a frame slot that need not be zeroed: lsc2 zeroes it.
+  if m == "frame" or m == "scratch":
+    scalar = scalarOf(l, facts, args.get(0) ?: -1)!
+    count = constantOffset(l, args.get(1) ?: -1) ?: return codegen.missing("a frame's count")
+    if count < 1 or count > 512: return codegen.CodegenError(message: "lsc2 has no frame that size")
+    v = now l.value()
+    area(mut l, v, count.mul(scalar.width, saturate))
+    return v
+  if m == "function":
+    named = l.nodes.get(args.get(0) ?: -1) ?: return codegen.missing("a function")
+    callee = l.functions.get(named.text) ?: return codegen.missing(f'the function `${named.text}`')
+    v = now l.value()
+    now l.add(codegen.FuncAddr(dst: v, callee: callee))
+    return v
+  operands = lowerOperands(mut l, f, args)!
+  first = operands.get(0) ?: nothing()
+  // `rt.tryAlloc` gives 0 where the heap refuses, or is short and cannot
+  // take its reserve back, and never spends the reserve (heap.lsc's
+  // `tryAllocHelper`, runtime/heap.lsc's `lsc.alloc_fallible`).
+  // `rt.alloc` gives 0 too, but only where the block does not fit
+  // even once the reserve is spent, as runtime/heap.lsc's `lsc.alloc`
+  // gives the runtime units null: it passes `alloc` the site that says so
+  // (`refusedSite`), and the unit handles the 0, as under lsc.
+  if m == "alloc" or m == "tryAlloc":
+    // `alloc` sets the length to 0; the drop callback goes in the header's
+    // fourth word, but of a refused 0.
+    helper = if m == "alloc": allocHelper() else: tryAllocHelper()
+    buffer = now l.value()
+    site = codegen.Lit(value: if m == "alloc": refusedSite() else: 0)
+    now l.add(
+      codegen.Call(dst: buffer, callee: l.helpers.add(helper, saturate), args: [first, site])
+    )
+    refused = now l.fresh()
+    none = now l.value()
+    now l.add(codegen.Compare(dst: none, op: "==", a: buffer, b: codegen.Lit(value: 0)))
+    now l.add(codegen.Branch(cond: none, label: refused, when: true))
+    now l.add(
+      codegen.Store(addr: buffer, offset: 24, value: operands.get(1) ?: nothing(), width: 8)
+    )
+    now l.add(codegen.Place(label: refused))
+    now l.release(mark)
+    v = now l.value()
+    now l.add(codegen.Copy(dst: v, src: buffer))
+    return v
+  // `rt.extend(buffer, capacity)`: heap.lsc's `extend` (`extendOps`), the
+  // buffer, which its one holder is about to outgrow, moved whole to a
+  // mapping with room for `capacity` bytes, with no copy of its pages; or
+  // null, and the buffer unchanged, where it cannot be moved (a block under
+  // 1 MiB or not on whole pages, a `--memory` budget, a checked heap, a
+  // target without mremap). runtime/maps.lsc grows a map's buffers so.
+  if m == "extend":
+    moved = now l.value()
+    now l.add(
+      codegen.Call(
+        dst: moved
+        callee: l.helpers.add(extendHelper(), saturate)
+        args: [first, operands.get(1) ?: nothing()]
+      )
+    )
+    now l.release(mark)
+    v = now l.value()
+    now l.add(codegen.Copy(dst: v, src: moved))
+    return v
+  // `rt.shrink(buffer, capacity)`: heap.lsc's `shrink` (`shrinkOps`), the
+  // buffer, whose holder will not use its room past `capacity` bytes
+  // again, cut down in place to a mapping with room for `capacity` bytes, the tail's
+  // pages given back; or null, and the buffer unchanged, where it cannot
+  // be (as `extend`). runtime/maps.lsc gives back a drained map's entries
+  // room so.
+  if m == "shrink":
+    cut = now l.value()
+    now l.add(
+      codegen.Call(
+        dst: cut
+        callee: l.helpers.add(shrinkHelper(), saturate)
+        args: [first, operands.get(1) ?: nothing()]
+      )
+    )
+    now l.release(mark)
+    v = now l.value()
+    now l.add(codegen.Copy(dst: v, src: cut))
+    return v
+  if m == "setLength":
+    // A null buffer has no length to set, as in lsc.set_len.
+    skip = now l.fresh()
+    missing = now l.value()
+    now l.add(codegen.Compare(dst: missing, op: "==", a: first, b: codegen.Lit(value: 0)))
+    now l.add(codegen.Branch(cond: missing, label: skip, when: true))
+    now l.add(codegen.Store(addr: first, offset: 32, value: operands.get(1) ?: nothing(), width: 8))
+    now l.add(codegen.Place(label: skip))
+    now l.release(mark)
+    return nothing()
+  if m == "copy":
+    now l.add(
+      codegen.CopyBytes(
+        to: first
+        from: operands.get(1) ?: nothing()
+        bytes: operands.get(2) ?: nothing()
+      )
+    )
+    now l.release(mark)
+    return nothing()
+  // `rt.releaseInto(buffer, pending)` is a drop callback's release, whose
+  // pending list lets heap.lsc's `drain` free a tree in a loop. The
+  // stopgap heap's release drains its own list, so it is `release`. Of
+  // the callbacks that release so, runtime/channels.lsc's `channelDrop`
+  // and runtime/processes.lsc's `processDrop` run in an lsc2 program
+  // (`releaseSegment`, `releaseDropping`).
+  if m == "release" or m == "releaseInto":
+    // The tasks unit's stack segments go back to its arena.
+    contains = l.functions.get("stackContains") ?: -1
+    free = l.functions.get("stackFreeList") ?: -1
+    if contains >= 0 and free >= 0:
+      releaseSegment(mut l, first, contains, free)
+      now l.release(mark)
+      return nothing()
+    // The core unit's handles close at their last reference, and a
+    // registration that runtime/cleanups.lsc refuses frees its copy of the
+    // capability (`removeRegister`; lsc2's own unit's `capDrop`), even in a
+    // program that keeps no handle.
+    if l.functions.has("handleDrop") or l.functions.has("removeRegister"):
+      skip = now l.fresh()
+      absent = now l.value()
+      now l.add(codegen.Compare(dst: absent, op: "==", a: first, b: lit(0)))
+      now l.add(codegen.Branch(cond: absent, label: skip, when: true))
+      releaseDropping(mut l, first)
+      now l.add(codegen.Place(label: skip))
+      now l.release(mark)
+      return nothing()
+    held = now l.value()
+    now l.add(
+      codegen.Call(dst: held, callee: l.helpers.add(releaseHelper(), saturate), args: [first])
+    )
+    now l.release(mark)
+    return nothing()
+  if m == "dropNow":
+    now l.release(mark)
+    return nothing()
+  now l.release(mark)
+  v = now l.value()
+  if m == "must":
+    // A null buffer stops the program; another is the result. The
+    // stop is the heap's (heap.lsc's `stop`), which writes the heap's line
+    // where the heap refused the block, as lsc.must does.
+    kept = now l.fresh()
+    now l.add(codegen.Copy(dst: v, src: first))
+    now l.add(codegen.Branch(cond: v, label: kept, when: true))
+    stopProgram(mut l)
+    now l.add(codegen.Place(label: kept))
+  elif m == "address":
+    now l.add(codegen.Copy(dst: v, src: first))
+  elif m == "data":
+    now l.add(codegen.Arith(dst: v, op: "+", a: first, b: codegen.Lit(value: headerBytes())))
+  else:
+    return codegen.CodegenError(message: gapText(f'lsc2 has no `rt.${m}` yet'))
+  v
+
+// `rt.table(T, [literals])`: the literals as `T`s, little-endian, in a data
+// item of their own.
+fn tableAddress(
+  mut l: Lowering
+  facts: TypeFacts
+  args: List<int>
+) -> codegen.Operand | codegen.CodegenError:
+  scalar = scalarOf(l, facts, args.get(0) ?: -1)!
+  list = l.nodes.get(args.get(1) ?: -1) ?: return codegen.missing("a table's literals")
+  mut bytes = Bytes.withCapacity(list.kids.length().mul(scalar.width, saturate))
+  for kid in list.kids:
+    n = l.nodes.get(kid) ?: return codegen.missing("a table literal")
+    let value = 0
+    if n.kind == "int":
+      now value = n.value
+    elif n.kind == "hugeint":
+      now value = wrappedDecimal(n.data)
+    elif n.kind == "neg":
+      now value = l.checked.constants.get(kid) ?: return codegen.missing("a negative literal")
+    else:
+      return codegen.CodegenError(message: gapText(f'lsc2 has no `${n.kind}` in a table yet'))
+    let i = 0
+    while i < scalar.width:
+      now bytes.push(value.shiftRight(i.mul(8, saturate)).bitAnd(255).to(uint8, wrap))
+      now i = i + 1
+  dataAddress(mut l, bytes)
+
+// The address of a new data item that holds `bytes`.
+fn dataAddress(mut l: Lowering, bytes: Bytes) -> codegen.Operand:
+  index = dataIndex(l)
+  mut data = l.data
+  now l.data = []
+  now data.push(bytes)
+  now l.data = data
+  v = now l.value()
+  now l.add(codegen.DataAddr(dst: v, index: index))
+  v
+
+// `rt.threadLocal(T, "symbol", initial)`: the address of this thread's
+// item for `symbol`, a word that starts as `initial` in each thread
+// (`Code.tls`). A unit's uses of one symbol share an item, as they share
+// one LLVM global, and units.lsc merges the items of one symbol across
+// units. The Rust lsc calls an accessor at each use, so that the address
+// is the thread's own; here each use reads the thread pointer itself.
+fn threadAddress(mut l: Lowering, args: List<int>) -> codegen.Operand | codegen.CodegenError:
+  symbol = bytesText((l.nodes.get(args.get(1) ?: -1) ?: noNode()).data)
+  let index = l.threads.get(symbol) ?: -1
+  if index < 0:
+    initial = (
+      constantOffset(l, args.get(2) ?: -1)
+      ?: return codegen.missing("a thread-local's initial value")
+    )
+    mut word = Bytes.withCapacity(8)
+    pushWord(mut word, initial)
+    now index = l.tls.length()
+    mut tls = l.tls
+    now l.tls = []
+    now tls.push(word)
+    now l.tls = tls
+    mut threads = l.threads
+    now l.threads = Map<str, int>()
+    now threads[symbol] = index
+    now l.threads = threads
+  v = now l.value()
+  now l.add(codegen.ThreadAddr(dst: v, index: index))
+  v
+
+// `rt.release(buffer)` in the tasks unit, whose `stackContains` and
+// `stackFreeList` are `contains` and `free`, and a program's release of a
+// task's or a channel's handle (lower_tasks.lsc, `countHandle`): a block
+// of the stack arena whose count reaches zero goes back to the arena's
+// free list, as the Rust lsc's `lsc.free_batch` sends it (runtime/tasks.lsc,
+// `freeBatch`), after its drop callback, a task's handle's, runs
+// as runtime/heap.lsc's `drain` runs it. Any other buffer goes to
+// heap.lsc's `release`. Else each segment that `lsc_stack_call` takes
+// would stay taken, and a loop that calls across a segment's end would
+// take a new one each time, twice the size of the last; each task's
+// handle would stay; and `release` would put the block on the heap's free
+// lists.
+//
+// A block of the stopgap heap with a drop callback, such as a channel's
+// handle, runs its callback at the last reference too (`releaseDropping`).
+fn releaseSegment(mut l: Lowering, buffer: codegen.Operand, contains: int, free: int):
+  mark = l.values
+  skip = now l.fresh()
+  heap = now l.fresh()
+  bare = now l.fresh()
+  held = now l.value()
+  now l.add(codegen.Compare(dst: held, op: "==", a: buffer, b: codegen.Lit(value: 0)))
+  now l.add(codegen.Branch(cond: held, label: skip, when: true))
+  now l.add(codegen.Call(dst: held, callee: contains, args: [buffer]))
+  now l.add(codegen.Branch(cond: held, label: heap, when: false))
+  now l.add(
+    codegen.AtomicUpdate(dst: held, op: "-", addr: buffer, value: codegen.Lit(value: 1), width: 8)
+  )
+  // The count's top bit is the heap's provenance bit (runtime/heap.lsc,
+  // `countMask`).
+  now l.add(codegen.Arith(dst: held, op: "&", a: held, b: codegen.Lit(value: 9223372036854775807)))
+  now l.add(codegen.Compare(dst: held, op: "!=", a: held, b: codegen.Lit(value: 1)))
+  now l.add(codegen.Branch(cond: held, label: skip, when: true))
+  // The callback takes the data, its length and a pending list, which the
+  // tasks unit's only callback, `taskDrop`, leaves empty.
+  drop = now l.value()
+  now l.add(codegen.Load(dst: drop, addr: buffer, offset: 24, width: 8, signed: false))
+  now l.add(codegen.Branch(cond: drop, label: bare, when: false))
+  data = now l.value()
+  now l.add(codegen.Arith(dst: data, op: "+", a: buffer, b: codegen.Lit(value: 40)))
+  length = now l.value()
+  now l.add(codegen.Load(dst: length, addr: buffer, offset: 32, width: 8, signed: false))
+  pending = now l.value()
+  area(mut l, pending, 8)
+  now l.add(codegen.Store(addr: pending, offset: 0, value: codegen.Lit(value: 0), width: 8))
+  now l.add(codegen.CallAddr(dst: held, target: drop, args: [data, length, pending]))
+  now l.add(codegen.Place(label: bare))
+  // The free list links blocks through the header's free link.
+  now l.add(codegen.Store(addr: buffer, offset: 16, value: codegen.Lit(value: 0), width: 8))
+  now l.add(codegen.Call(dst: held, callee: free, args: [buffer]))
+  now l.add(codegen.Jump(label: skip))
+  now l.add(codegen.Place(label: heap))
+  releaseDropping(mut l, buffer)
+  now l.add(codegen.Place(label: skip))
+  now l.release(mark)
+
+// The release of `buffer`, a block of lsc2's heap that is not null, that
+// runs its drop callback at the last reference, as heap.lsc's `drain`
+// runs it for the Rust lsc; the stopgap heap's release never does
+// (heap.lsc, `releaseOps`). A block with no callback goes to `release`.
+// The callback takes the data, its length and a pending list. Then the
+// block has no callback and one reference, which `release` frees. The
+// callbacks that run so:
+// 1. a channel's handle's (`releaseSegment`): runtime/channels.lsc's
+//    `channelDrop` releases the values still queued, through lsc2's
+//    "channel.drops", and the queue;
+// 2. a `Stream`'s or a `Listener`'s handle's: runtime/streams.lsc's
+//    `handleDrop` closes its descriptor and releases the copy of a Unix
+//    listener's path;
+// 3. a `Process`' handle's: runtime/processes.lsc's `processDrop` releases
+//    its four streams (the three standard ones and `p.pty`) and its
+//    child's record, in the core unit (`lowerPrimitive`), whose releases
+//    run the streams' `handleDrop`.
+// Each of these releases only buffers that lsc2 or the callback's unit
+// counts, so none frees a buffer that a place still reads.
+fn releaseDropping(mut l: Lowering, buffer: codegen.Operand):
+  mark = l.values
+  skip = now l.fresh()
+  plain = now l.fresh()
+  held = now l.value()
+  drop = now l.value()
+  now l.add(codegen.Load(dst: drop, addr: buffer, offset: 24, width: 8, signed: false))
+  now l.add(codegen.Branch(cond: drop, label: plain, when: false))
+  now l.add(
+    codegen.AtomicUpdate(dst: held, op: "-", addr: buffer, value: codegen.Lit(value: 1), width: 8)
+  )
+  now l.add(codegen.Compare(dst: held, op: "!=", a: held, b: codegen.Lit(value: 1)))
+  now l.add(codegen.Branch(cond: held, label: skip, when: true))
+  bytes = now l.value()
+  now l.add(codegen.Arith(dst: bytes, op: "+", a: buffer, b: codegen.Lit(value: 40)))
+  size = now l.value()
+  now l.add(codegen.Load(dst: size, addr: buffer, offset: 32, width: 8, signed: false))
+  waiting = now l.value()
+  area(mut l, waiting, 8)
+  now l.add(codegen.CallAddr(dst: held, target: drop, args: [bytes, size, waiting]))
+  now l.add(codegen.Store(addr: buffer, offset: 24, value: codegen.Lit(value: 0), width: 8))
+  now l.add(codegen.Store(addr: buffer, offset: 0, value: codegen.Lit(value: 1), width: 8))
+  now l.add(codegen.Place(label: plain))
+  now l.add(
+    codegen.Call(dst: held, callee: l.helpers.add(releaseHelper(), saturate), args: [buffer])
+  )
+  now l.add(codegen.Place(label: skip))
+  now l.release(mark)
+
+// The program stops as lsc.must stops it (runtime/heap.lsc, `lsc.heap_stop`):
+// heap.lsc's `stop` (`heapStopOps`) runs the terminal hook, writes the
+// heap's line only where the heap refused a block, runs the program's
+// cleanups through the cleanup hook and sends SIGKILL. It never
+// returns. Before, this was a bare SIGKILL, which ran no cleanup.
+fn stopProgram(mut l: Lowering):
+  mark = l.values
+  stopped = now l.value()
+  now l.add(codegen.Call(dst: stopped, callee: l.helpers.add(heapStopHelper(), saturate), args: []))
+  now l.release(mark)

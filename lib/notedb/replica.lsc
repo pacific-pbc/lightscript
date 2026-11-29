@@ -1,0 +1,400 @@
+// One paired file's replica: an lsc/ot client of its note, whose tree is
+// the file's lines (lines.lsc), and the journal that rebuilds it after a
+// restart. Pure: the caller holds the file, the sidecar and the network.
+//
+// The journal is every input the client took, in order: each local edit
+// (with its time and the block-id counter after it), each reply and entry
+// from the server, and each disconnect and reconnect. Replaying it on a
+// new client with the same random part gives the same client, ids, in-flight
+// message and buffer included, so a message that may have reached the
+// server is resent byte for byte and the server answers `duplicate`
+// rather than applying it twice (docs/ot.md, The server, item 3.4.1). The
+// caller writes each event to the sidecar before it sends anything the
+// event made: an edit is durable before it leaves the device.
+
+import ot
+import json
+
+// The server key of every note on a NoteDB server that trusts the tailnet
+// (trust.lsc): 64 lowercase hex digits, as the key record needs.
+pub fn tailnetServerKey() -> str:
+  "0000000000000000000000000000000000000000000000000000000000000000"
+
+// Every note starts from this tree, on the server and on each device, so
+// their genesis heads agree: one empty line, whose block id no device mints
+// (minted ids start with `b`).
+pub fn genesisTree() -> ot.Tree:
+  ot.treeOf([ot.paragraph("genesis", "")])
+
+// One input to the client, as the sidecar keeps it.
+pub struct Event:
+  kind: str
+  body: str
+  time: int
+
+struct FixedIds impl ot.IdSource:
+  part: str
+
+  fn random(self) -> str:
+    self.part
+
+pub type Status = .synced | .queued | .stopped
+
+// The most bytes of op one local edit carries, under lsc/ot's 256 KiB
+// body cap (`maxBodyBytes`), with room for the body's other fields. Harm
+// it prevents: an edit the client can never send, which lsc/ot drops with
+// the buffer behind it (`dropUnsendable`).
+pub const edit_bytes = 200_000
+
+// What a local edit did: the message to send now, if any, and the lines
+// of it that did not survive (their line was deleted meanwhile).
+pub struct Ingested:
+  message: ot.Message | null
+  lost: List<str>
+
+// One line's change alone is past `edit_bytes`: nothing was applied.
+pub error struct TooLarge:
+  message: str
+
+pub struct Replica:
+  doc: str
+  author: str
+  random: str
+  mut client: ot.Client
+  mut mint: Mint
+  mut events: List<Event>
+
+  // The text the replica holds: what was agreed, then its own edits not
+  // yet acknowledged. The file should read this once it is written.
+  fn text(self) -> str:
+    textOfTree(self.client.tree)
+
+  // The text at the last revision the server confirmed.
+  fn agreedText(self) -> str:
+    textOfTree(self.client.known_tree)
+
+  fn revision(self) -> int:
+    self.client.known
+
+  fn status(self) -> Status:
+    if self.client.stopped() != null: return .stopped
+    if self.client.in_flight != null or self.client.buffer.length() > 0: return .queued
+    .synced
+
+  // Takes the events made since the last call, for the sidecar.
+  fn takeEvents(mut self) -> List<Event>:
+    out = self.events
+    now self.events = []
+    out
+
+  fn note(mut self, kind: str, body: str, time: int):
+    mut events = self.events
+    now self.events = []
+    now events.push(Event(kind: kind, body: body, time: time))
+    now self.events = events
+
+  // The file now reads `file_text`, and nothing else moved the replica
+  // since it read the replica's text: `ingestOver(self.text(), …)`.
+  fn ingest(mut self, file_text: str, time: int) -> Ingested | ot.OtError | TooLarge:
+    now self.ingestOver(self.text(), file_text, time)
+
+  // Someone wrote `posted` over `base_text`, a text this replica held
+  // earlier: the text the file last held (the sync's `file_seen`), or the
+  // note at the revision an edit form opened at. Their change from the
+  // base, line by line, becomes this device's edit. Where the replica
+  // moved on since the base (entries merged in, its own edits, a crash
+  // before the merged text reached the file), the change is transformed
+  // past the replica's change from the same base with lsc/ot, so it lands
+  // on top of everything else and never undoes it: a whole-form POST must
+  // not mean a whole-note replace op. A change too big for one op body is
+  // made as several edits; one line whose change alone is too big is
+  // refused whole, with nothing applied (`TooLarge`).
+  fn ingestOver(
+    mut self
+    base_text: str
+    posted: str
+    time: int
+  ) -> Ingested | ot.OtError | TooLarge:
+    if posted == base_text: return Ingested(message: null, lost: [])
+    mut mint = self.mint
+    base = treeOfText(base_text, mut mint)
+    person = diffOp(base, posted, mut mint)
+    if person.length() == 0: return Ingested(message: null, lost: [])
+    let op = person
+    mut lost: List<str> = []
+    current = self.text()
+    if current != base_text:
+      mid = diffOp(base, current, mut mint)
+      now op = ot.transform(person, mid, ot.Right())
+      // A piece of the change the replica's own change removed (its line
+      // was deleted meanwhile) is reported, for a conflict copy.
+      for c in person:
+        if ot.transform([c], mid, ot.Right()).length() == 0:
+          if c is ot.TextInsert:
+            now lost.push(splitLines(posted).get(c.block.get(0) ?: 0) ?: c.text)
+          elif c is ot.InsertBlock:
+            now lost.push(c.block.text)
+    if op.length() == 0: return Ingested(message: null, lost: lost)
+    sent = (now self.editChunks(op, mint, time))!
+    now self.mint = mint
+    Ingested(message: sent, lost: lost)
+
+  // A local edit given as an op on the replica's tree as it is now, for a
+  // peer that addresses lines by block id rather than by a file's text
+  // (the Notion bridge, in NoteDB's own repo). `mint` is the
+  // replica's mint after the op's new block ids were taken from a copy of
+  // it. Journalled as "edit"s, as `ingestOver`'s are, so `replay`
+  // rebuilds it, and cut into edits of at most `edit_bytes` the same way.
+  fn applyOp(
+    mut self
+    op: ot.Op
+    mint: Mint
+    time: int
+  ) -> ot.Message | null | ot.OtError | TooLarge:
+    if op.length() == 0: return null
+    sent = (now self.editChunks(op, mint, time))!
+    now self.mint = mint
+    sent
+
+  // Applies `op` to the client as local edits, each at most `edit_bytes`,
+  // journalling each as an "edit" with `mint`'s next id, so `replay`
+  // rebuilds them. Checked whole first: nothing applies when the op does
+  // not fit the tree, or one component alone is past `edit_bytes`
+  // (`TooLarge`). Gives the last message to send. `ingestOver` and
+  // `applyOp` both edit through it; each sets the mint after.
+  fn editChunks(
+    mut self
+    op: ot.Op
+    mint: Mint
+    time: int
+  ) -> ot.Message | null | ot.OtError | TooLarge:
+    checked = ot.apply(self.client.tree, op)
+    if checked is ot.OtError: return checked
+    for c in op:
+      if ot.opBytes([c]) > edit_bytes:
+        return TooLarge(
+          message: (
+            "one line's change is "
+            + ot.opBytes([c]).text()
+            + " bytes; one edit holds "
+            + edit_bytes.text()
+          )
+        )
+    let sent: ot.Message | null = null
+    let mut chunk: ot.Op = []
+    let size = 0
+    let at = 0
+    while at <= op.length():
+      c = op.get(at)
+      let flush = c == null
+      if c is ot.Component:
+        if chunk.length() > 0 and size.add(ot.opBytes([c]), saturate) > edit_bytes: now flush = true
+      if flush and chunk.length() > 0:
+        made = now self.client.edit(chunk, time)
+        if made is ot.OtError: return made
+        if made is ot.Message: now sent = made
+        now self.note("edit", editBody(mint.next, chunk), time)
+        now chunk = []
+        now size = 0
+      if c is ot.Component:
+        now chunk.push(c)
+        now size = size.add(ot.opBytes([c]), saturate)
+      now at = at.add(1, saturate)
+    sent
+
+  // A reply from the server, as `replyJson` wrote it.
+  fn deliverReply(mut self, text: str) -> ot.Message | null | ot.OtError | ot.ClientError:
+    reply = ot.readReplyWire(text, self.doc)!
+    got = now self.client.deliverReply(reply)
+    now self.note("reply", text, 0)
+    got
+
+  // An entry from the server, as `entryWire` wrote it. One the replica
+  // already holds (a pull that overlapped another) is skipped.
+  fn deliverEntry(mut self, text: str) -> ot.Message | null | ot.OtError | ot.ClientError:
+    entry = ot.readEntryWire(text)!
+    if entry.revision <= self.client.known: return null
+    got = now self.client.deliverEntry(entry)
+    now self.note("entry", text, 0)
+    got
+
+  fn disconnect(mut self):
+    now self.client.disconnect()
+    now self.note("disconnect", "", 0)
+
+  fn reconnect(mut self) -> ot.Message | null:
+    got = now self.client.reconnect()
+    now self.note("reconnect", "", 0)
+    got
+
+  // The wire text of the message to send: the batch in flight, which is
+  // sent again unchanged until the server's log shows it, so that the
+  // server's duplicate check, not the device, decides whether it landed.
+  fn outgoing(self) -> str | null:
+    if not self.client.online: return null
+    flight = self.client.in_flight ?: return null
+    ot.wireJson(flight.sent)
+
+  // The server's answer to a pull (hub.lsc, `answer`): its entries in
+  // order, then a refusal of the batch in flight once the entries reach
+  // the refusal's revision (replies and entries reach a client in revision
+  // order, docs/ot.md, The client, item 10). An ack or a duplicate needs
+  // no delivery: the entries carry the batch, and the client takes its own
+  // ops from them. Gives whether the server holds more entries.
+  fn absorb(mut self, text: str) -> Absorbed:
+    pending = self.pendingLines()
+    refused_before = self.client.refusals.length()
+    got = now self.absorbEntries(text)
+    // A refusal that drops this replica's edits puts the agreed text back:
+    // a changed line keeps its block id with its old text, so it is judged
+    // by its text too. Otherwise a merged line keeps its id and only a
+    // removed block is a loss (another device's edit to the same line is
+    // not).
+    let strict = false
+    let at = 0
+    for r in self.client.refusals:
+      if at >= refused_before and r.dropped.length() > 0: now strict = true
+      now at = at.add(1, saturate)
+    let more = false
+    let failure = ""
+    if got:
+      | is bool: now more = got
+      | is ot.OtError: now failure = got.kind + ": " + got.message
+      | is ot.ClientError: now failure = got.message
+      | is ReplayError: now failure = got.message
+    // Judged after whatever applied, also when a later entry failed: a
+    // line an applied entry removed is reported either way.
+    mut still = Map<str, str>()
+    for b in self.client.tree.body:
+      now still[ot.blockId(b)] = b.text
+    mut lost: List<str> = []
+    for (id, line) in pending:
+      now_text = still.get(id)
+      if now_text == null or (strict and now_text != line): now lost.push(line)
+    Absorbed(more: more, lost: lost, error: failure, refused: strict)
+
+  // This replica's lines the server has not confirmed: blocks it inserted,
+  // and blocks whose text it changed, by block id, in order.
+  fn pendingLines(self) -> List<(str, str)>:
+    mut agreed = Map<str, str>()
+    for b in self.client.known_tree.body:
+      now agreed[ot.blockId(b)] = b.text
+    mut out: List<(str, str)> = []
+    for b in self.client.tree.body:
+      id = ot.blockId(b)
+      was = agreed.get(id)
+      if (was == null or was != b.text) and b.text.trim() != "": now out.push((id, b.text))
+    out
+
+  fn absorbEntries(mut self, text: str) -> bool | ot.OtError | ot.ClientError | ReplayError:
+    parsed = json.parseStrict(text)
+    if parsed is json.JsonError:
+      return ReplayError(message: "the answer is not JSON: " + parsed.message)
+    root = parsed.root()
+    entries = (
+      parsed.get(root, "entries")
+      ?: return ReplayError(message: "the answer has no entries")
+    )
+    for node in parsed.items(entries):
+      got = now self.deliverEntry(parsed.text(node))
+      if got is ot.OtError: return got
+      if got is ot.ClientError: return got
+    reply_node = parsed.get(root, "reply")
+    if reply_node is int and not parsed.isNull(reply_node):
+      reply_text = parsed.text(reply_node)
+      reply = ot.readReplyWire(reply_text, self.doc)!
+      if reply is ot.Refused and reply.revision <= self.client.known:
+        got = now self.deliverReply(reply_text)
+        if got is ot.OtError: return got
+        if got is ot.ClientError: return got
+    more_node = parsed.get(root, "more") ?: return false
+    parsed.bool(more_node) catch false
+
+  // Edits the client's user has not taken: refused edits it dropped.
+  fn takeRefusals(mut self) -> List<ot.Refusal>:
+    now self.client.takeRefusals()
+
+// What `absorb` did: whether the server holds more entries, why it
+// stopped part way (if it did), and the lines of this replica's own
+// unconfirmed edits that are gone: their block was removed by the server's
+// ops, or, after a refusal that dropped them, their text was put back. A
+// line merged with another device's edit to it is otherwise not lost: its
+// block is still there. lsc/ot lets a delete win over an edit inside the
+// deleted block (docs/ot.md; vector block-delete-vs-edit-inside), so a
+// line typed here while another device deleted it would vanish; the
+// caller keeps these lines in a conflict copy beside the file, so no edit
+// is lost silently.
+pub struct Absorbed:
+  more: bool
+  lost: List<str>
+  // Why the answer could not be taken whole ("" when it was): what
+  // applied before it stays applied, and `lost` counts it.
+  error: str
+  // A refusal in this answer dropped this replica's edits.
+  refused: bool
+
+fn editBody(mint_next: int, op: ot.Op) -> str:
+  "{\"mint\":" + mint_next.text() + ",\"op\":" + ot.opJson(op) + "}"
+
+pub error struct ReplayError:
+  message: str
+
+// A new replica of `doc` for `author`. `random` is 16 lowercase hex
+// digits, drawn once when the sidecar is made and kept in it.
+pub fn newReplica(author: str, doc: str, random: str) -> Replica | ot.OtError:
+  client = ot.newClient(
+    author
+    doc
+    genesisTree()
+    tailnetServerKey()
+    tailnetSigner()
+    tailnetStatementVerifier(),
+    FixedIds(part: random) as ot.IdSource
+  )!
+  Replica(
+    doc: doc
+    author: author
+    random: random
+    client: client
+    mint: Mint(prefix: "b" + random, next: 0)
+    events: []
+  )
+
+// The replica the journal `events` rebuilds, from a new one.
+pub fn replay(
+  author: str
+  doc: str
+  random: str
+  events: List<Event>
+) -> Replica | ot.OtError | ReplayError:
+  mut r = newReplica(author, doc, random)!
+  let at = 0
+  for e in events:
+    now at = at.add(1, saturate)
+    where = "journal event " + at.text() + " (" + e.kind + ")"
+    if e.kind == "edit":
+      parsed = json.parseStrict(e.body)
+      if parsed is json.JsonError: return ReplayError(message: where + ": " + parsed.message)
+      root = parsed.root()
+      mint_node = parsed.get(root, "mint") ?: return ReplayError(message: where + ": no mint")
+      op_node = parsed.get(root, "op") ?: return ReplayError(message: where + ": no op")
+      next = parsed.int(mint_node)
+      if next is json.JsonError: return ReplayError(message: where + ": " + next.message)
+      op = ot.parseOpText(parsed.text(op_node))!
+      made = now r.client.edit(op, e.time)
+      if made is ot.OtError: return ReplayError(message: where + ": " + made.message)
+      now r.mint = Mint(prefix: r.mint.prefix, next: next)
+    elif e.kind == "reply":
+      reply = ot.readReplyWire(e.body, doc)!
+      // A client error here was one when it first came; replay keeps it.
+      _ = now r.client.deliverReply(reply)
+    elif e.kind == "entry":
+      entry = ot.readEntryWire(e.body)!
+      _ = now r.client.deliverEntry(entry)
+    elif e.kind == "disconnect":
+      now r.client.disconnect()
+    elif e.kind == "reconnect":
+      _ = now r.client.reconnect()
+    else:
+      return ReplayError(message: where + ": unknown kind")
+  r

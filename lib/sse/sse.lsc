@@ -1,0 +1,210 @@
+// Server-sent events, parsed by the WHATWG rules ("Parsing an event stream"
+// and "Interpreting an event stream" in the HTML standard), over text the
+// caller has already decoded as strict UTF-8. Unlike `lsc/http`'s
+// `http.sseParser()`, which takes bytes and replaces bad UTF-8, nothing
+// here replaces a character, and every buffer a server could grow is
+// bounded: a partial line, an event's data and the data of the events one
+// `feed` gives are each at most 1 MiB, and past one `feed` gives a
+// `TooLargeError`, after which the stream is done.
+
+// One dispatched event. `event` is the `event:` field, or "message" when
+// the block had none. `data` joins the block's `data:` lines with "\n".
+// `id` is the last event ID: the latest `id:` field of a block that a
+// blank line ended, kept across events. `retry` is the latest `retry:`
+// field so far, in milliseconds, or null.
+pub struct Event:
+  event: str
+  data: str
+  id: str
+  retry: int | null
+
+// Parses an event stream fed as text in any pieces. A line ends with CR,
+// LF or CRLF; a CRLF split across two pieces counts once. One byte order
+// mark at the start is dropped. At the end of the stream, a block that no
+// blank line ended is dropped, as the standard says.
+pub struct Parser:
+  line: Bytes
+  after_cr: bool
+  first: bool
+  event: str
+  data: Bytes
+  // The last event ID buffer, which an `id:` line sets, and the last event
+  // ID, which each blank line copies from it: a stream cut inside a block
+  // keeps the ID before the block, so a reconnect asks for that block again.
+  id: str
+  last_id: str
+  retry: int | null
+  failed: bool
+
+  // The events that the lines completed by `text` dispatch, in order, or
+  // a `TooLargeError` once a bound is passed; after one, every `feed`
+  // gives it again.
+  fn feed(mut self, text: str) -> List<Event> | TooLargeError:
+    if self.failed: return tooLarge("the stream passed a bound before")
+    data = text.bytes()
+    mut dispatched: List<Event> = []
+    let queued = 0
+    // The field lets go of the partial line, so appends grow it in place.
+    let mut line = self.line
+    now self.line = Bytes.withCapacity(0)
+    let after_cr = self.after_cr
+    let start = 0
+    let i = 0
+    while i < data.length():
+      c = data[i]
+      if c != uint8(10) and c != uint8(13):
+        now after_cr = false
+        now i = i.add(1, saturate)
+        continue
+      if c == uint8(10) and after_cr:
+        // The LF of a CRLF whose CR ended the line already.
+        now after_cr = false
+        now i = i.add(1, saturate)
+        now start = i
+        continue
+      now line.append(data.slice(start, i) ?: Bytes.withCapacity(0))
+      if line.length() > maxBytes(): return now self.fail("a line is over 1 MiB")
+      now after_cr = c == uint8(13)
+      let complete = line
+      if self.first:
+        now self.first = false
+        if byteAt(line, 0) == 239 and byteAt(line, 1) == 187 and byteAt(line, 2) == 191:
+          now complete = line.slice(3, line.length()) ?: Bytes.withCapacity(0)
+      now line = Bytes.withCapacity(0)
+      found = now self.takeLine(complete)
+      if found is TooLargeError: return now self.fail(found.message)
+      if found is Event:
+        // Each type came from a line in this piece or the partial one, so
+        // the data alone needs a bound.
+        now queued = queued.add(found.data.length(), saturate)
+        if queued > maxBytes(): return now self.fail("the events one piece gives are over 1 MiB")
+        now dispatched.push(found)
+      now i = i.add(1, saturate)
+      now start = i
+    now line.append(data.slice(start, data.length()) ?: Bytes.withCapacity(0))
+    if line.length() > maxBytes(): return now self.fail("a line is over 1 MiB")
+    now self.line = line
+    now self.after_cr = after_cr
+    dispatched
+
+  // Marks the stream done after a bound was passed.
+  fn fail(mut self, why: str) -> TooLargeError:
+    now self.failed = true
+    tooLarge(why)
+
+  // The last event ID, as of the last blank line, which a block with only
+  // `id:` changes too.
+  fn lastId(self) -> str:
+    self.last_id
+
+  // The latest `retry:` value, or null, which a block with only `retry:`
+  // changes too.
+  fn retry(self) -> int | null:
+    self.retry
+
+  // One complete line: a blank line dispatches; `:` starts a comment;
+  // else `field: value`, with one space after the colon dropped, or a
+  // whole line that names a field with an empty value.
+  fn takeLine(mut self, line: Bytes) -> Event | TooLargeError | null:
+    if line.length() == 0: return now self.dispatch()
+    if byteAt(line, 0) == 58: return null
+    let name = line
+    let value = Bytes.withCapacity(0)
+    colon = indexOfColon(line)
+    if colon >= 0:
+      now name = line.slice(0, colon) ?: Bytes.withCapacity(0)
+      let from = colon.add(1, saturate)
+      if byteAt(line, from) == 32: now from = from.add(1, saturate)
+      now value = line.slice(from, line.length()) ?: Bytes.withCapacity(0)
+    field = name.text() catch ""
+    if field == "event":
+      now self.event = value.text() catch ""
+    elif field == "data":
+      if self.data.length().add(value.length(), saturate) >= maxBytes():
+        return tooLarge("an event's data is over 1 MiB")
+      // Out of the field first, so the append grows it in place: a join
+      // of N lines costs O(N), not O(N squared).
+      mut joined = self.data
+      now self.data = Bytes.withCapacity(0)
+      now joined.append(value)
+      now joined.push(10)
+      now self.data = joined
+    elif field == "id":
+      if not hasNul(value): now self.id = value.text() catch ""
+    elif field == "retry":
+      ms = parseDigits(value)
+      if ms is int: now self.retry = ms
+    null
+
+  // Dispatches the block: the last event ID becomes the block's, then no
+  // event when no `data:` line came; else the data without its last LF.
+  // The type and data buffers empty either way; the last event ID stays.
+  fn dispatch(mut self) -> Event | null:
+    now self.last_id = self.id
+    data = self.data
+    event = self.event
+    now self.data = Bytes.withCapacity(0)
+    now self.event = ""
+    if data.length() == 0: return null
+    text = data.slice(0, data.length().sub(1, saturate)) ?: Bytes.withCapacity(0)
+    Event(
+      event: if event == "": "message" else: event
+      data: text.text() catch ""
+      id: self.last_id
+      retry: self.retry
+    )
+
+// A parser at the start of a stream.
+pub fn parser() -> Parser:
+  Parser(
+    line: Bytes.withCapacity(0)
+    after_cr: false
+    first: true
+    event: ""
+    data: Bytes.withCapacity(0)
+    id: ""
+    last_id: ""
+    retry: null
+    failed: false
+  )
+
+// The bound on a partial line, an event's data and one feed's events.
+fn maxBytes() -> int:
+  1048576
+
+fn tooLarge(why: str) -> TooLargeError:
+  if why.startsWith("lsc/sse: "): return TooLargeError(message: why)
+  TooLargeError(message: "lsc/sse: " + why)
+
+// The byte at `at` as an int, or -1 past either end.
+fn byteAt(b: Bytes, at: int) -> int in -1..255:
+  found = b.get(at)
+  if found is null: return -1
+  int(found)
+
+fn indexOfColon(b: Bytes) -> int:
+  let i = 0
+  while i < b.length():
+    if b[i] == uint8(58): return i
+    now i = i.add(1, saturate)
+  -1
+
+fn hasNul(b: Bytes) -> bool:
+  let i = 0
+  while i < b.length():
+    if b[i] == uint8(0): return true
+    now i = i.add(1, saturate)
+  false
+
+// A `retry:` value: ASCII digits only, which fit an int, or null.
+fn parseDigits(b: Bytes) -> int | null:
+  if b.length() == 0: return null
+  let value = 0
+  let i = 0
+  while i < b.length():
+    c = byteAt(b, i)
+    if c < 48 or c > 57: return null
+    times = value.mul(10, checked) ?: return null
+    now value = times.add(c.sub(48, saturate), checked) ?: return null
+    now i = i.add(1, saturate)
+  value

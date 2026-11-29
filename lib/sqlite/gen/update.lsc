@@ -1,0 +1,530 @@
+import schema
+import parse
+import ops
+import value
+
+// UPDATE (update.c's sqlite3Update, without its one-pass forms). As for
+// DELETE, the rowids of the rows the WHERE keeps are gathered first. Then
+// for each row: the old row into registers; the new row computed from it;
+// the constraint checks in insert.c's order, under the statement's OR
+// action; then the old entries of the indexes whose keys can change taken
+// out and the new ones put in, and the row written again. An UPSERT's DO
+// UPDATE changes its one conflicting row the same way (upsertUpdate).
+fn updateStatement(mut g: G, node: int) -> null | GenError:
+  // Its WITH is in force for the whole statement (parse.y's `with`); the
+  // table it updates is never a WITH table.
+  n = pushWith(mut g, g.ast.kid(node, 0))
+  r = updateUnder(mut g, node)
+  popWith(mut g, n)
+  r
+
+fn updateUnder(mut g: G, node: int) -> null | GenError:
+  ast = g.ast
+  if ast.kid(node, 6) >= 0: return fail("RETURNING is not supported yet")
+  if ast.kid(node, 4) >= 0: return fail("UPDATE FROM is not supported yet")
+  written_or = stepOrconf(g, ast.flags(node).bitAnd(7))
+  now g.cur_orconf = written_or
+  on_error = conflictAction(written_or)
+  qn = ast.kid(node, 1)
+  t = targetTable(g, qn)!
+  indexed = ast.kid(node, 2)
+  if indexed >= 0: checkIndexedBy(g, t, ast.name(indexed))!
+  if t.root == 1 or t.vtab > 0: return fail(f'table ${schema.messageName(t)} may not be modified')
+  viewColumns(mut g, t, qn)!
+  refuseTriggers(g, t, 3)!
+  if schema.isView(t): return fail(f'cannot modify ${t.name} because it is a view')
+  now g.write = true
+  alias = ast.kid(qn, 2)
+  shown = if alias >= 0: ast.name(alias) else: t.name
+  tc = newCursor(mut g)
+  pushScope(
+    mut g,
+    [
+      Source(
+        name: shown
+        table: t
+        cursor: tc
+        regs: -1
+        aliased: false
+        late: false
+        enames: []
+        temp_view: false
+      )
+    ]
+  )
+  setJoins(
+    mut g
+    depth(g)
+    tableJoins(g, qn, indexed, ast.flags(node).bitAnd(parse.notIndexedFlag()) != 0)
+  )
+  sets = updateSets(mut g, ast.kid(node, 3), t)
+  if sets is GenError:
+    popScope(mut g)
+    return sets
+  // Then the WHERE, before anything is coded.
+  prepped = prepExpr(g, ast.kid(node, 5))
+  if prepped is GenError:
+    popScope(mut g)
+    return prepped
+  gathered = gatherRowids(mut g, node, t, tc)
+  popScope(mut g)
+  rowids = gathered!
+  updateRows(mut g, t, shown, tc, rowids, sets, on_error)
+
+// What each column gets: the SET value's node, or -1 to keep it. The last
+// assignment to a column wins. `rowid` is the new rowid's node, or -1.
+struct Sets:
+  values: List<int>
+  rowid: int
+  names: List<str>  // the columns named, folded, as written (UPDATE OF triggers match them)
+
+// The SET list `list`, each value's names resolved before its column's, as
+// sqlite3Update does.
+fn updateSets(mut g: G, list: int, t: schema.Table) -> Sets | GenError:
+  ast = g.ast
+  mut values: List<int> = []
+  mut named_cols: List<str> = []
+  for c in t.columns:
+    now values.push(-1)
+  let rowid = -1
+  for a in ast.kidsFrom(list, 0):
+    whole = ast.kid(a, 1)
+    names = ast.kid(a, 0)
+    // (a, b) = (x, y) is a = x, b = y (sqlite3ExprForVectorField).
+    vector = ast.flags(a) == 1 and ast.count(names) > 1
+    if vector and ast.kind(whole) != parse.nkVector():
+      return fail(f'not supported yet: ${ast.span(a)}')
+    let i = 0
+    for c in ast.kidsFrom(names, 0):
+      v = if vector: ast.kid(whole, i) else: whole
+      now i = i.add(1, saturate)
+      now named_cols.push(schema.foldName(ast.name(c)))
+      prepExpr(g, v)!
+      maskOf(mut g, v, 1)!
+      col = columnOf(t, ast.name(c))
+      if col == -2: return fail(f'no such column: ${ast.name(c)}')
+      named = t.columns.get(col)
+      if named is schema.Column and named.generated > 0 and col != t.rowid_alias:
+        return fail(f'cannot UPDATE generated column "${named.name}"')
+      if col < 0 or col == t.rowid_alias: now rowid = v
+      if col >= 0: put(mut values, col, v)
+  Sets(values: values, rowid: rowid, names: named_cols)
+
+// Pass 1: the rowids of the rows the WHERE keeps, into a new ephemeral
+// table, which is returned.
+fn gatherRowids(mut g: G, node: int, t: schema.Table, tc: int) -> int | GenError:
+  ast = g.ast
+  sc = g.scopes.get(depth(g)) ?: return fail("internal error: no scope")
+  emit(mut g, ops.opOpenWrite(), tc, t.root, 0, ops.P4Int(v: t.columns.length()), 0)
+  rowids = newCursor(mut g)
+  op(mut g, ops.opOpenEphemeral(), rowids, 1, 0)
+  gathered = newLabel(mut g)
+  loops = openLoops(mut g, sc.sources, ast.kid(node, 5), gathered, wantAll(sc.sources.length()))!
+  // sqlite3Update: any scan but ONEPASS_SINGLE is sqlite3MultiWrite.
+  if not loops.one_row:
+    multiWrite(mut g)
+  r = newReg(mut g)
+  op(mut g, ops.opRowid(), tc, r, 0)
+  empty = newReg(mut g)
+  op(mut g, ops.opMakeRecord(), r, 0, empty)
+  op(mut g, ops.opInsert(), rowids, empty, r)
+  closeLoops(mut g, loops)
+  place(mut g, gathered)
+  rowids
+
+// Pass 2: each gathered row, changed.
+fn updateRows(
+  mut g: G
+  t: schema.Table
+  shown: str
+  tc: int
+  rowids: int
+  sets: Sets
+  on_error: int
+) -> null | GenError:
+  ncols = t.columns.length()
+  replace = on_error == parse.conflictReplace()
+  // REPLACE can delete another row, so it opens every index.
+  indexes = schema.indexesOf(g.s, t)
+  touched = touchedIndexes(t, indexes, sets)
+  mut ics: List<int> = []
+  let i = 0
+  for ix in indexes:
+    if (touched.get(i) ?: false) or replace:
+      ic = newCursor(mut g)
+      emit(mut g, ops.opOpenWrite(), ic, ix.root, 0, ops.P4Key(v: indexKeyInfo(ix)), 0)
+      now ics.push(ic)
+    else:
+      now ics.push(-1)
+    now i = i.add(1, saturate)
+  done = newLabel(mut g)
+  op(mut g, ops.opRewind(), rowids, done, 0)
+  top = addr(g)
+  next = newLabel(mut g)
+  old = newRegs(mut g, ncols.add(1, saturate))
+  op(mut g, ops.opRowid(), rowids, old, 0)
+  op(mut g, ops.opNotExists(), tc, next, old)
+  updateRow(mut g, t, shown, tc, indexes, ics, touched, sets, on_error, old, next, -1)!
+  place(mut g, next)
+  op(mut g, ops.opNext(), rowids, top, 0)
+  place(mut g, done)
+  null
+
+// The indexes whose keys can change: each with a changed column, a
+// generated one among them (changedColumns), a partial index whose WHERE
+// names one (indexWhereClauseMightChange), or all when the rowid changes.
+fn touchedIndexes(t: schema.Table, indexes: List<schema.Index>, sets: Sets) -> List<bool>:
+  changed = changedColumns(t, sets)
+  mut touched: List<bool> = []
+  for ix in indexes:
+    let hit = (
+      sets.rowid >= 0
+      or (ix.where_node >= 0 and namesChanged(withAst(t, ix.ast), ix.where_node, changed, false))
+    )
+    for c in ix.columns:
+      if c >= 0 and (changed.get(c) ?: false): now hit = true
+    now touched.push(hit)
+  touched
+
+// An UPSERT's DO UPDATE (sqlite3UpsertDoUpdate, then sqlite3Update for
+// one row). The table cursor moves to the row whose key conflicted,
+// through the index entry when an index found it (`ic`), and excluded's
+// REAL columns are made real. Then, unless the clause's WHERE is false,
+// that row changes as UPDATE changes one, its constraints under ABORT.
+// `excluded` is the register of the rowid of the row the INSERT would
+// have added, its columns after it. `ics` holds a write cursor on each
+// of `indexes`.
+fn upsertUpdate(
+  mut g: G
+  t: schema.Table
+  shown: str
+  tc: int
+  indexes: List<schema.Index>
+  ics: List<int>
+  clause: int
+  excluded: int
+  ic: int
+) -> null | GenError:
+  ast = g.ast
+  // The DO UPDATE fires the UPDATE triggers: with triggers off it is refused
+  // as an UPDATE is.
+  refuseTriggers(g, t, 3)!
+  ncols = t.columns.length()
+  unchanged = newLabel(mut g)
+  if ic >= 0:
+    r = newReg(mut g)
+    op(mut g, ops.opIdxRowid(), ic, r, 0)
+    op(mut g, ops.opNotExists(), tc, unchanged, r)
+  let j = 0
+  for col in t.columns:
+    if col.affinity == value.affReal():
+      op(
+        mut g
+        ops.opRealAffinity()
+        excluded.add(1, saturate).add(schema.storageOf(t, j), saturate)
+        0
+        0
+      )
+    now j = j.add(1, saturate)
+  pushUpsertScope(
+    mut g,
+    [
+      Source(
+        name: shown
+        table: t
+        cursor: tc
+        regs: -1
+        aliased: false
+        late: false
+        enames: []
+        temp_view: false
+      )
+    ]
+    excluded
+  )
+  sets = updateSets(mut g, ast.kid(clause, 2), t)
+  cond = ast.kid(clause, 3)
+  let r: null | GenError = null
+  if sets is GenError: now r = sets elif cond >= 0: now r = ifFalse(mut g, cond, unchanged, true)
+  popScope(mut g)
+  r!
+  s = sets!
+  old = newRegs(mut g, ncols.add(1, saturate))
+  op(mut g, ops.opRowid(), tc, old, 0)
+  // sqlite3UpsertDoUpdate runs sqlite3Update under OE_Abort, which the
+  // update's triggers' steps take over.
+  saved_or = g.cur_orconf
+  now g.cur_orconf = parse.conflictAbort()
+  updated = updateRow(
+    mut g
+    t
+    shown
+    tc
+    indexes
+    ics
+    touchedIndexes(t, indexes, s)
+    s
+    parse.conflictAbort()
+    old
+    unchanged
+    excluded
+  )
+  now g.cur_orconf = saved_or
+  updated!
+  place(mut g, unchanged)
+  null
+
+// One row's change, with the table cursor on it and its rowid in `old`:
+// the old row into registers; the new row computed from it; the
+// constraint checks in insert.c's order, under `on_error`; then the old
+// entries of the `touched` indexes out and the new ones in, through
+// `ics`, and the row written again. A partial index loses the old entry
+// only when its WHERE was true of the old row, and gains the new one only
+// when it is true of the new. IGNORE goes to `next`. `excluded` is
+// an UPSERT's excluded row, or -1.
+fn updateRow(
+  mut g: G
+  t: schema.Table
+  shown: str
+  tc: int
+  indexes: List<schema.Index>
+  ics: List<int>
+  touched: List<bool>
+  sets: Sets
+  on_error: int
+  old: int
+  next: int
+  excluded: int
+) -> null | GenError:
+  ncols = t.columns.length()
+  replace = on_error == parse.conflictReplace()
+  src = Source(
+    name: shown
+    table: t
+    cursor: tc
+    regs: -1
+    aliased: false
+    late: false
+    enames: []
+    temp_view: false
+  )
+  let j = 0
+  while j < ncols:
+    emitColumn(mut g, src, j, old.add(1, saturate).add(schema.storageOf(t, j), saturate))!
+    now j = j.add(1, saturate)
+  // The new row, its values read from the old one's registers.
+  new = newRegs(mut g, ncols.add(1, saturate))
+  cols = new.add(1, saturate)
+  pushUpsertScope(
+    mut g,
+    [
+      Source(
+        name: shown
+        table: t
+        cursor: tc
+        regs: old
+        aliased: false
+        late: false
+        enames: []
+        temp_view: false
+      )
+    ]
+    excluded
+  )
+  computed = newRow(mut g, t, sets, old, new)
+  popScope(mut g)
+  computed!
+  computeGenerated(mut g, t, cols)!
+  // The BEFORE UPDATE triggers see the new row with its affinities, ahead
+  // of its constraints. They may have deleted or moved the row, which ends
+  // its update, and changed columns the UPDATE leaves, which are read
+  // again (sqlite3Update).
+  before = triggersFor(g, t, 1, 3, sets.names)
+  after = triggersFor(g, t, 2, 3, sets.names)
+  // The row whose old index entries go out: as it was read, or, after
+  // BEFORE triggers, as the table holds it then (sqlite3GenerateRowIndexDelete
+  // reads the cursor), since a trigger may have changed it.
+  let oldsrc = old
+  if before.length() > 0:
+    tableAffinity(mut g, t, cols, false)
+    fireTriggers(mut g, t, before, new, old, next)!
+    op(mut g, ops.opNotExists(), tc, next, old)
+    let r = 0
+    for rc in t.columns:
+      if r != t.rowid_alias and rc.generated == 0 and (sets.values.get(r) ?: -1) < 0:
+        emitColumn(mut g, src, r, cols.add(schema.storageOf(t, r), saturate))!
+      now r = r.add(1, saturate)
+    // The generated columns follow the columns a trigger changed.
+    computeGenerated(mut g, t, cols)!
+    now oldsrc = newRegs(mut g, ncols.add(1, saturate))
+    op(mut g, ops.opSCopy(), old, oldsrc, 0)
+    let q = 0
+    while q < ncols:
+      emitColumn(mut g, src, q, oldsrc.add(1, saturate).add(schema.storageOf(t, q), saturate))!
+      now q = q.add(1, saturate)
+  // NOT NULL on the columns that change, and on the generated ones
+  // (sqlite3GenerateConstraintChecks skips the others); then CHECK, which
+  // sees the values after their affinities (bAffinityDone).
+  notNulls(mut g, t, cols, on_error, next, changedColumns(t, sets))!
+  let affinity_done = false
+  if t.checks.length() > 0:
+    tableAffinity(mut g, t, cols, false)
+    now affinity_done = true
+    checks(mut g, t, new, on_error, next)!
+  // A new rowid must not be another row's.
+  if sets.rowid >= 0:
+    kept = newLabel(mut g)
+    op(mut g, ops.opEq(), old, kept, new)
+    op(mut g, ops.opNotExists(), tc, kept, new)
+    if replace:
+      // sqlite3GenerateConstraintChecks: the index entries deleted first
+      // are writes an abort must undo (sqlite3MultiWrite).
+      if indexes.length() > 0:
+        multiWrite(mut g)
+      deleteRowAt(mut g, t, tc, indexes, ics, new)!
+    else:
+      conflictHalt(
+        mut g
+        on_error
+        next
+        1555
+        f'UNIQUE constraint failed: ${t.name}.${rowidName(t)}'
+      )
+    place(mut g, kept)
+  // Each changed UNIQUE key, past the row's own entry. The affinities
+  // come before the first changed index. A changed partial index's new
+  // record is made here, NULL when its WHERE is not true of the new row,
+  // which skips its uniqueness check.
+  new_row = Source(
+    name: t.name
+    table: t
+    cursor: -1
+    regs: new
+    aliased: false
+    late: false
+    enames: []
+    temp_view: false
+  )
+  old_row = Source(
+    name: t.name
+    table: t
+    cursor: -1
+    regs: oldsrc
+    aliased: false
+    late: false
+    enames: []
+    temp_view: false
+  )
+  mut recs: List<int> = []
+  let i = 0
+  for ix in indexes:
+    ic = ics.get(i) ?: -1
+    now recs.push(-1)
+    if not affinity_done and (touched.get(i) ?: false):
+      tableAffinity(mut g, t, cols, false)
+      now affinity_done = true
+    partial = ix.where_node >= 0 and (touched.get(i) ?: false)
+    let ok = -1
+    let key = -1
+    if partial:
+      now ok = newLabel(mut g)
+      rec = newReg(mut g)
+      put(mut recs, i, rec)
+      op(mut g, ops.opNull(), 0, rec, 0)
+      partialSkip(mut g, ix, new_row, ok)!
+      now key = indexKey(mut g, t, ix, new)
+      op(mut g, ops.opMakeRecord(), key, ix.columns.length().add(1, saturate), rec)
+      if not ix.unique: place(mut g, ok)
+    if ix.unique and (touched.get(i) ?: false):
+      if not partial:
+        now ok = newLabel(mut g)
+        now key = indexKey(mut g, t, ix, new)
+      emit(mut g, ops.opNoConflict(), ic, ok, key, ops.P4Int(v: ix.columns.length()), 0)
+      other = newReg(mut g)
+      op(mut g, ops.opIdxRowid(), ic, other, 0)
+      op(mut g, ops.opEq(), old, ok, other)
+      if replace:
+        deleteRowAt(mut g, t, tc, indexes, ics, other)!
+      else:
+        code = if ix.origin == "pk": 1555 else: 2067
+        conflictHalt(
+          mut g
+          on_error
+          next
+          code
+          f'UNIQUE constraint failed: ${indexColumns(t, ix)}'
+        )
+      place(mut g, ok)
+    now i = i.add(1, saturate)
+  // The old entries out, the new ones in.
+  now i = 0
+  for ix in indexes:
+    if touched.get(i) ?: false:
+      ic = ics.get(i) ?: -1
+      n = ix.columns.length().add(1, saturate)
+      not_in = newLabel(mut g)
+      partialSkip(mut g, ix, old_row, not_in)!
+      old_key = indexKey(mut g, t, ix, oldsrc)
+      op(mut g, ops.opIdxDelete(), ic, old_key, n)
+      place(mut g, not_in)
+      made = recs.get(i) ?: -1
+      if made >= 0:
+        past = newLabel(mut g)
+        op(mut g, ops.opIsNull(), made, past, 0)
+        op(mut g, ops.opIdxInsert(), ic, made, 0)
+        place(mut g, past)
+      else:
+        rec = newReg(mut g)
+        new_key = indexKey(mut g, t, ix, new)
+        op(mut g, ops.opMakeRecord(), new_key, n, rec)
+        op(mut g, ops.opIdxInsert(), ic, rec, 0)
+    now i = i.add(1, saturate)
+  // The row: in place, or under its new rowid, the old one deleted.
+  if not affinity_done:
+    tableAffinity(mut g, t, cols, false)
+  rec = newReg(mut g)
+  op(mut g, ops.opMakeRecord(), cols, schema.nStored(t), rec)
+  if sets.rowid >= 0:
+    op(mut g, ops.opNotExists(), tc, next, old)
+    op(mut g, ops.opDelete(), tc, 0, 0)
+  emit(mut g, ops.opInsert(), tc, rec, new, ops.NoP4(), ops.nChange())
+  fireTriggers(mut g, t, after, new, old, next)!
+  null
+
+// The new row into new..: its rowid, then each column, set or kept. The
+// INTEGER PRIMARY KEY's place in the record is NULL, as for INSERT.
+fn newRow(mut g: G, t: schema.Table, sets: Sets, old: int, new: int) -> null | GenError:
+  if sets.rowid >= 0:
+    expr(mut g, sets.rowid, new)!
+    op(mut g, ops.opMustBeInt(), new, 0, 0)
+    mayAbort(mut g)
+  else:
+    op(mut g, ops.opSCopy(), old, new, 0)
+  let j = 0
+  for col in t.columns:
+    at = schema.storageOf(t, j)
+    target = new.add(1, saturate).add(at, saturate)
+    v = sets.values.get(j) ?: -1
+    if j == t.rowid_alias:
+      op(mut g, ops.opNull(), 0, target, 0)
+    elif col.generated > 0:
+      pass
+    elif v >= 0:
+      expr(mut g, v, target)!
+    else:
+      op(mut g, ops.opSCopy(), old.add(1, saturate).add(at, saturate), target, 0)
+    now j = j.add(1, saturate)
+  null
+
+// An index's key for the row in registers at `row` (its rowid, then its
+// columns): the indexed columns, then the rowid.
+fn indexKey(mut g: G, t: schema.Table, ix: schema.Index, row: int) -> int:
+  nk = ix.columns.length()
+  key = newRegs(mut g, nk.add(1, saturate))
+  let m = 0
+  for col in ix.columns:
+    from = if col < 0: row else: row.add(1, saturate).add(schema.storageOf(t, col), saturate)
+    op(mut g, ops.opSCopy(), from, key.add(m, saturate), 0)
+    now m = m.add(1, saturate)
+  op(mut g, ops.opSCopy(), row, key.add(nk, saturate), 0)
+  key

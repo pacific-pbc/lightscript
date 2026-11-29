@@ -1,0 +1,705 @@
+import json
+
+// The op applied. `count` includes buffered ops it released; `rejected`
+// counts released ops that were rejected (docs/crdt.md, Scope item 6.3).
+// From `applyAll`, `refused` counts ops that a buffer cap refused.
+pub struct Applied:
+  count: int
+  rejected: int
+  refused: int
+
+// The op waits for `missing`, an id not yet applied.
+pub struct Buffered:
+  missing: Id
+
+// The op, or proof, added no version this replica did not hold: an op
+// with this id and this canonical text was applied, buffered or rejected
+// before (docs/crdt.md, "Forks and proofs" item 5).
+pub struct Duplicate {}
+
+// The op was refused, with the ops that waited on it. `count` is at least 1.
+pub struct Rejected:
+  count: int
+
+// The op must wait, but a buffer cap is full. The op is not recorded, so a
+// later apply of it can succeed. `reason` names the cap.
+pub struct Refused:
+  reason: str
+
+// The op or proof is a new version of a seen id, a fork ("Forks and
+// proofs" item 4.1.2). `versions` is how many the replica now holds for
+// `id`; `rebuilt` says whether the replica rebuilt its state (item 4.6).
+pub struct Forked:
+  id: Id
+  versions: int
+  rebuilt: bool
+
+pub type Outcome = Applied | Buffered | Duplicate | Rejected | Refused | Forked
+
+// Buffered ops, in total and per replica of the buffered op's id.
+pub struct Holds:
+  total: int
+  by_replica: Map<str, int>
+
+  fn of(self, replica: str) -> int:
+    self.by_replica.get(replica) ?: 0
+
+  fn add(mut self, replica: str):
+    mut counts = self.by_replica
+    now self.by_replica = Map<str, int>()
+    now counts[replica] = (counts.get(replica) ?: 0).add(1, saturate)
+    now self.by_replica = counts
+    now self.total = self.total.add(1, saturate)
+
+  // A replica with no buffered op has no entry.
+  fn release(mut self, replica: str):
+    mut counts = self.by_replica
+    now self.by_replica = Map<str, int>()
+    left = (counts.get(replica) ?: 0).sub(1, saturate)
+    if left > 0: now counts[replica] = left else: gone = now counts.remove(replica)
+    now self.by_replica = counts
+    now self.total = self.total.sub(1, saturate)
+
+fn crdtOrigin(id: Id, origin: Id | null, role: str) -> null | CrdtError:
+  if origin is Id:
+    if not validReplica(origin.replica):
+      return CrdtError(message: "invalid replica name in " + role + " " + idText(origin))
+    if not validCounter(origin.counter):
+      return CrdtError(message: role + " counter out of range in " + idText(id))
+    if origin.counter >= id.counter:
+      return CrdtError(message: role + " " + idText(origin) + " is not older than " + idText(id))
+  null
+
+// A `value` must be its own canonical JSON text (docs/crdt.md, Scope item
+// 2.9): at most `maxValueBytes()` bytes, JSON with no key named twice, and
+// equal to its RFC 8785 JCS. `opCanonical` splices the text into the op's
+// hashed form unchanged, so any other text would give one op two hashes.
+fn crdtValue(id: Id, value: str) -> null | CrdtError:
+  if value.bytes().length() > maxValueBytes():
+    return CrdtError(message: "value exceeds " + maxValueBytes().text() + " bytes in " + idText(id))
+  parsed = json.parseStrict(value)
+  if parsed is json.JsonError:
+    return CrdtError(message: "value is not JSON in " + idText(id) + ": " + parsed.message)
+  if parsed is json.Doc:
+    canonical = json.jcs(parsed, parsed.root())
+    if canonical is json.JsonError:
+      return CrdtError(
+        message: "value is not canonical JSON in " + idText(id) + ": " + canonical.message
+      )
+    if canonical is str:
+      if canonical != value:
+        return CrdtError(message: "value is not canonical JSON in " + idText(id))
+  null
+
+// Check an op before it touches any state. Replica names must match
+// `[a-z0-9-]{1,64}` (docs/identity/formats.md, "Signed CRDT ops"); an op
+// with an invalid replica, on its own id or an origin, is a CrdtError.
+pub fn validate(op: Op) -> null | CrdtError:
+  id = opId(op)
+  if not validReplica(id.replica): return CrdtError(message: "invalid replica name " + id.replica)
+  if not validCounter(id.counter):
+    return CrdtError(message: "counter out of range in " + idText(id))
+  if op:
+    | is MapSet:
+      if op.key.bytes().length() > maxKeyBytes():
+        return CrdtError(message: "key exceeds " + maxKeyBytes().text() + " bytes in " + idText(id))
+      crdtValue(id, op.value)
+    | is MapDelete:
+      if op.key.bytes().length() > maxKeyBytes():
+        return CrdtError(message: "key exceeds " + maxKeyBytes().text() + " bytes in " + idText(id))
+      null
+    | is SeqInsert:
+      crdtOrigin(id, op.left, "left origin")!
+      crdtOrigin(id, op.right, "right origin")!
+      if op.left != null and op.left == op.right:
+        return CrdtError(message: "left and right origins are equal in " + idText(id))
+      crdtValue(id, op.value)
+    | is SeqDelete: crdtOrigin(id, op.target, "delete target")
+
+// `seen` states: 0 buffered, `n + 1` applied at `history[n]`, `-(n + 1)`
+// rejected at `rejected[n]` (docs/crdt.md, Implementation notes item 6.3).
+// An id that never arrived but lies above its replica's cut is rejected
+// too, so nothing waits forever for an op the cut condemned ("Forks and
+// proofs" item 4.5).
+fn crdtNeed(
+  seen: Map<Id, int>
+  seq: FugueSeq
+  cuts: Map<str, int>
+  id: Id | null
+) -> Id | null | CrdtError:
+  if id is Id:
+    if seq.has(id): return null
+    state = seen.get(id)
+    if state is int:
+      if state > 0: return CrdtError(message: idText(id) + " is not a sequence element")
+      if state < 0: return CrdtError(message: idText(id) + " was rejected")
+    else:
+      if cutRejects(cuts, id): return CrdtError(message: idText(id) + " is above the cut")
+    return id
+  null
+
+// The first dependency of one op that is not applied yet, or null. An
+// error means the op must be rejected: a dependency is a map op or a
+// rejected op.
+fn crdtMissing(
+  seen: Map<Id, int>
+  seq: FugueSeq
+  cuts: Map<str, int>
+  op: Op
+) -> Id | null | CrdtError:
+  if op:
+    | is SeqInsert:
+      left = crdtNeed(seen, seq, cuts, op.left)!
+      if left is Id: return left
+      crdtNeed(seen, seq, cuts, op.right)
+    | is SeqDelete: crdtNeed(seen, seq, cuts, op.target)
+    | else: null
+
+// `crdtMissing` over the effective ops of one received op ("Forks and
+// proofs" item 4.4): the first missing dependency, or the first error.
+fn crdtMissingAll(
+  seen: Map<Id, int>
+  seq: FugueSeq
+  cuts: Map<str, int>
+  ops: List<Op>
+) -> Id | null | CrdtError:
+  for op in ops:
+    missing = crdtMissing(seen, seq, cuts, op)!
+    if missing is Id: return missing
+  null
+
+// The ops a received op stands for. `hide` asks for a delete of the
+// element after the insert (`SeqHide`).
+struct Effect:
+  ops: List<Op>
+  hide: bool
+
+// The effective ops of `op` under the forks held ("Forks and proofs" item
+// 4.4): the op itself for an unforked id; for a forked id, what the
+// resolution of the id's whole version set says. Empty for `Poison`.
+fn crdtEffective(forks: Map<Id, List<Version>>, op: Op) -> Effect:
+  id = opId(op)
+  versions = forks.get(id)
+  if versions is null: return Effect(ops: [op], hide: false)
+  lowest = versions.get(0) ?: return Effect(ops: [op], hide: false)
+  resolved = resolveFork(versions)
+  if resolved:
+    | is MapWinner: Effect(ops: [lowest.op], hide: false)
+    | is SeqValueWinner: Effect(ops: [lowest.op], hide: false)
+    | is SeqHide: Effect(ops: [lowest.op], hide: true)
+    | is SeqDeleteAll:
+      mut deletes: List<Op> = []
+      for target in resolved.targets:
+        now deletes.push(SeqDelete(id: id, target: target))
+      Effect(ops: deletes, hide: false)
+    | is Poison: Effect(ops: [], hide: false)
+    | else: Effect(ops: [op], hide: false)
+
+// Whether `id` is forked. The empty-set test first keeps a hash off the
+// path when no fork is held.
+fn crdtForked(forks: Map<Id, List<Version>>, id: Id) -> bool:
+  forks.length() > 0 and forks.has(id)
+
+// `crdtMissing` over the effective ops of one received op, without an
+// effect list for an unforked id. `place` and `settle` call it only when a
+// fork or a cut is held ("Forks and proofs" item 6).
+fn crdtMissingOf(
+  seen: Map<Id, int>
+  seq: FugueSeq
+  cuts: Map<str, int>
+  forks: Map<Id, List<Version>>
+  id: Id
+  op: Op
+) -> Id | null | CrdtError:
+  if crdtForked(forks, id): return crdtMissingAll(seen, seq, cuts, crdtEffective(forks, op).ops)
+  crdtMissing(seen, seq, cuts, op)
+
+// Apply one op to the map or the sequence. False when the sequence refuses
+// it: an origin or target that is not an element.
+fn crdtApplyOne(mut map: LastWriterMap, mut seq: FugueSeq, each: Op) -> bool:
+  if each:
+    | is MapSet:
+      now map.set(each.id, each.key, each.value)
+      true
+    | is MapDelete:
+      now map.delete(each.id, each.key)
+      true
+    | is SeqInsert: (now seq.insert(each.id, each.left, each.right, each.value)) is not CrdtError
+    | is SeqDelete: (now seq.delete(each.target)) is not CrdtError
+
+// The default bound on buffered ops per replica.
+pub fn defaultMaxPending() -> int:
+  100_000
+
+// The total bound is this many times the per-replica bound.
+pub fn totalPendingFactor() -> int:
+  10
+
+pub fn Doc() -> CrdtDoc:
+  DocWith(defaultMaxPending())
+
+// A replica that buffers at most `maxPending` ops per replica of the
+// buffered op's id, and at most `totalPendingFactor()` times that in
+// total. 0 or less buffers none.
+pub fn DocWith(maxPending: int) -> CrdtDoc:
+  CrdtDoc(
+    map: LwwMap()
+    seq: Fugue()
+    seen: Map<Id, int>()
+    waiting: Map<Id, List<Op>>()
+    holds: Holds(total: 0, by_replica: Map<str, int>())
+    max_pending: maxPending
+    max_total: maxPending.mul(totalPendingFactor(), saturate)
+    refusals: 0
+    clock: 0
+    history: []
+    rejected: []
+    fork_set: Map<Id, List<Version>>()
+    cuts: Map<str, int>()
+    high_water: 0
+    rebuild_count: 0
+  )
+
+// One replica: an LWW map and a Fugue sequence that share one id space.
+// `seen` maps each id to 0 (buffered), `n + 1` (applied, at `history[n]`)
+// or `-(n + 1)` (rejected, at `rejected[n]`). `waiting` holds buffered
+// ops under the id they wait for. `holds` counts them. `refusals` counts
+// `Refused` outcomes. `history` is every applied op in the order applied,
+// which is causal. `forks` holds every version of each forked id, in
+// version order; `cuts` each forked replica's lowest forked counter;
+// `high_water` the greatest counter this replica's key signed; `rebuilds`
+// how many times the state was rebuilt from the log (docs/crdt.md, "Forks
+// and proofs").
+pub struct CrdtDoc:
+  map: LastWriterMap
+  seq: FugueSeq
+  seen: Map<Id, int>
+  waiting: Map<Id, List<Op>>
+  holds: Holds
+  max_pending: int
+  max_total: int
+  refusals: int
+  clock: int
+  history: List<Op>
+  rejected: List<Op>
+  fork_set: Map<Id, List<Version>>
+  cuts: Map<str, int>
+  high_water: int
+  rebuild_count: int
+
+  // Apply one op, buffer it until its origins arrive, reject it, or refuse
+  // it when a buffer cap is full. A second op with a seen id is a
+  // `Duplicate` when its canonical text is the one held, and a `Forked`
+  // otherwise. Only a malformed op is a `CrdtError`.
+  fn apply(mut self, op: Op) -> Outcome | CrdtError:
+    validate(op)!
+    id = opId(op)
+    if self.seen.has(id): return now self.applyVersion(op)
+    if self.fork_set.length() > 0 and self.fork_set.has(id): return now self.applyVersion(op)
+    now self.place(id, op)
+
+  // Apply a fork proof: two ops with one id and different canonical text.
+  // The caller checked both signatures under the replica's bound key, for
+  // example with the reference implementation; this replica never sees a signature. The
+  // proof is keyed by its id, and its versions join the versions held.
+  // `Duplicate` when neither version is new.
+  fn applyProof(mut self, a: Op, b: Op) -> Outcome | CrdtError:
+    validate(a)!
+    validate(b)!
+    id = opId(a)
+    other = opId(b)
+    if other != id:
+      return CrdtError(message: "different id: " + idText(id) + " and " + idText(other))
+    va = versionOf(a)
+    vb = versionOf(b)
+    if va.canonical == vb.canonical: return CrdtError(message: "same bytes: " + idText(id))
+    mut versions = self.held(id)
+    let added = 0
+    for v in [va, vb]:
+      let new = true
+      for held in versions:
+        if held.canonical == v.canonical: now new = false
+      if new:
+        now versions.push(v)
+        now added = added.add(1, saturate)
+    if added == 0: return Duplicate()
+    now self.record(id, versions)
+
+  // The versions held for `id`: the fork's list, or the one op stored.
+  fn held(self, id: Id) -> List<Version>:
+    versions = self.fork_set.get(id)
+    if versions is List<Version>: return versions
+    stored = self.stored(id)
+    if stored is Op: return [versionOf(stored)]
+    []
+
+  // The op stored under a seen id, by its `seen` index, or by a scan of
+  // the buffer for a buffered id.
+  fn stored(self, id: Id) -> Op | null:
+    state = self.seen.get(id) ?: return null
+    if state > 0: return self.history.get(state.sub(1, saturate))
+    if state < 0: return self.rejected.get(0.sub(state, saturate).sub(1, saturate))
+    for list in self.waiting.values():
+      for op in list:
+        if opId(op) == id: return op
+    null
+
+  // A second op with a seen or forked id ("Forks and proofs" item 4.1).
+  fn applyVersion(mut self, op: Op) -> Outcome | CrdtError:
+    id = opId(op)
+    canonical = opCanonical(op)
+    mut versions = self.held(id)
+    for held in versions:
+      if held.canonical == canonical:
+        if self.seen.has(id): return Duplicate()
+        return now self.place(id, op)
+    if versions.length() == 0: return now self.place(id, op)
+    now versions.push(versionOf(op))
+    now self.record(id, versions)
+
+  // Record a new version set for `id` ("Forks and proofs" item 4.3): sort
+  // it, lower the replica's cut, then rebuild when the new set changes
+  // the effect of a seen id or the cut fell below a counter seen from
+  // that replica, else place one version of a new id as if it had
+  // arrived.
+  fn record(mut self, id: Id, versions: List<Version>) -> Forked | CrdtError:
+    sorted = sortVersions(versions)
+    was_seen = self.seen.has(id)
+    // The effect the id has now, when it is applied or buffered: a new
+    // version set with the same effect leaves the state alone, so no
+    // rebuild.
+    applied = self.stored(id)
+    old_effect = if applied is Op and (self.seen.get(id) ?: 0) >= 0:
+      crdtEffective(self.fork_set, applied)
+    else:
+      Effect(ops: [], hide: false)
+    old_cut = self.cuts.get(id.replica)
+    let cut = id.counter
+    let fell = true
+    if old_cut is int:
+      if old_cut <= id.counter:
+        now cut = old_cut
+        now fell = false
+    mut forks = self.fork_set
+    now self.fork_set = Map<Id, List<Version>>()
+    now forks[id] = sorted
+    now self.fork_set = forks
+    mut cuts = self.cuts
+    now self.cuts = Map<str, int>()
+    now cuts[id.replica] = cut
+    now self.cuts = cuts
+    let rebuild = was_seen
+    if applied is Op and old_effect.ops.length() > 0:
+      new_effect = crdtEffective(self.fork_set, applied)
+      if new_effect.ops == old_effect.ops and new_effect.hide == old_effect.hide:
+        now rebuild = false
+    if fell and not rebuild:
+      for seen_id in self.seen.keys():
+        if seen_id.replica == id.replica and seen_id.counter > cut:
+          if (self.seen.get(seen_id) ?: 0) >= 0: now rebuild = true
+      for missing in self.waiting.keys():
+        if missing.replica == id.replica and missing.counter > cut: now rebuild = true
+    if rebuild:
+      rebuilt = (now self.rebuild())!
+    else:
+      // An id already seen keeps its effect; a new id gets one version
+      // placed as if it had arrived.
+      if not was_seen:
+        lowest = sorted.get(0)
+        if lowest is Version: placed = (now self.place(id, lowest.op))!
+    Forked(id: id, versions: sorted.length(), rebuilt: rebuild)
+
+  // Rebuild from the log with the forks and cuts held ("Forks and proofs"
+  // item 4.6): a fresh replica gets the version set first, then every op
+  // applied, rejected or buffered, then one version of each forked id.
+  fn rebuild(mut self) -> null | CrdtError:
+    // The replay holds no more ops than this replica already held, so its
+    // buffer caps are lifted to that count: a rebuild never refuses an op.
+    // The caps apply again to new ops.
+    let held = self.history.length().add(self.rejected.length(), saturate)
+    for list in self.waiting.values():
+      now held = held.add(list.length(), saturate)
+    now held = held.add(self.fork_set.length(), saturate).add(1, saturate)
+    mut fresh = DocWith(held)
+    now fresh.fork_set = self.fork_set
+    now fresh.cuts = self.cuts
+    now fresh.high_water = self.high_water
+    now fresh.refusals = self.refusals
+    now fresh.rebuild_count = self.rebuild_count.add(1, saturate)
+    for op in self.history:
+      outcome = (now fresh.apply(op))!
+    for op in self.rejected:
+      outcome = (now fresh.apply(op))!
+    for list in self.waiting.values():
+      for op in list:
+        outcome = (now fresh.apply(op))!
+    for id in self.fork_set.keys():
+      versions = self.fork_set.get(id) ?: []
+      lowest = versions.get(0)
+      if lowest is Version: outcome = (now fresh.apply(lowest.op))!
+    now self.map = fresh.map
+    now self.seq = fresh.seq
+    now self.seen = fresh.seen
+    now self.waiting = fresh.waiting
+    now self.holds = fresh.holds
+    now self.refusals = fresh.refusals
+    // The clock never goes down: a replay that rejects ops counts fewer,
+    // and a lower clock would let `nextId` reissue a signed counter.
+    if fresh.clock > self.clock:
+      now self.clock = fresh.clock
+    now self.history = fresh.history
+    now self.rejected = fresh.rejected
+    now self.rebuild_count = fresh.rebuild_count
+    null
+
+  // Place an op whose id is new to `seen`: reject it above the cut or
+  // under `Poison`, buffer it, or settle it.
+  fn place(mut self, id: Id, op: Op) -> Outcome | CrdtError:
+    plain = self.fork_set.length() == 0 and self.cuts.length() == 0
+    if not plain:
+      if cutRejects(self.cuts, id):
+        cut_off = now self.settle(op, false)
+        return Rejected(count: cut_off.rejected)
+      if self.fork_set.has(id):
+        effect = crdtEffective(self.fork_set, op)
+        if effect.ops.length() == 0:
+          poisoned = now self.settle(op, false)
+          return Rejected(count: poisoned.rejected)
+    missing = if plain:
+      crdtMissing(self.seen, self.seq, self.cuts, op)
+    else:
+      crdtMissingOf(self.seen, self.seq, self.cuts, self.fork_set, id, op)
+    if missing is Id:
+      let full = ""
+      if self.holds.total >= self.max_total: now full = "maxTotalPending " + self.max_total.text()
+      if self.holds.of(id.replica) >= self.max_pending:
+        now full = "maxPending " + self.max_pending.text() + " for replica " + id.replica
+      if full != "":
+        now self.refusals = self.refusals.add(1, saturate)
+        return Refused(reason: "buffer full: " + idText(id) + " exceeds " + full)
+      mut seen = self.seen
+      now self.seen = Map<Id, int>()
+      now seen[id] = 0
+      now self.seen = seen
+      mut waiting = self.waiting
+      now self.waiting = Map<Id, List<Op>>()
+      mut list = (now waiting.remove(missing)) ?: []
+      now list.push(op)
+      now waiting[missing] = list
+      now self.waiting = waiting
+      mut holds = self.holds
+      now self.holds = Holds(total: 0, by_replica: Map<str, int>())
+      now holds.add(id.replica)
+      now self.holds = holds
+      return Buffered(missing: missing)
+    ready = missing is null
+    settled = now self.settle(op, ready)
+    if ready: return settled
+    Rejected(count: settled.rejected)
+
+  // Apply every op in order. Stop at the first malformed op. An op that a
+  // buffer cap refuses counts in `refused`, and the next op goes on.
+  fn applyAll(mut self, ops: List<Op>) -> Applied | CrdtError:
+    let count = 0
+    let rejected = 0
+    let refused = 0
+    for op in ops:
+      outcome = (now self.apply(op))!
+      if outcome is Applied:
+        now count = count.add(outcome.count, saturate)
+        now rejected = rejected.add(outcome.rejected, saturate)
+      if outcome is Rejected: now rejected = rejected.add(outcome.count, saturate)
+      if outcome is Refused: now refused = refused.add(1, saturate)
+    Applied(count: count, rejected: rejected, refused: refused)
+
+  // Apply a ready op and every buffered op that it releases, or reject an
+  // op and every op that waits on it, transitively. Work lists replace
+  // recursion. A forked id applies its effective ops ("Forks and proofs"
+  // item 4.4).
+  fn settle(mut self, first: Op, ready: bool) -> Applied:
+    forks = self.fork_set
+    cuts = self.cuts
+    plain = forks.length() == 0 and cuts.length() == 0
+    mut map = self.map
+    now self.map = LwwMap()
+    mut seq = self.seq
+    now self.seq = Fugue()
+    mut seen = self.seen
+    now self.seen = Map<Id, int>()
+    mut waiting = self.waiting
+    now self.waiting = Map<Id, List<Op>>()
+    mut history = self.history
+    now self.history = []
+    mut rejected = self.rejected
+    now self.rejected = []
+    mut holds = self.holds
+    now self.holds = Holds(total: 0, by_replica: Map<str, int>())
+    let clock = self.clock
+    let count = 0
+    let failed = 0
+    mut work: List<Op> = []
+    mut doomed: List<Op> = []
+    if ready: now work.push(first) else: now doomed.push(first)
+    while work.length() > 0 or doomed.length() > 0:
+      if doomed.length() > 0:
+        step = (now doomed.pop()) ?: first
+        id = opId(step)
+        now seen[id] = 0.sub(rejected.length(), saturate).sub(1, saturate)
+        now rejected.push(step)
+        now failed = failed.add(1, saturate)
+        waiters = now waiting.remove(id)
+        if waiters is List<Op>:
+          for waiter in waiters:
+            now holds.release(opId(waiter).replica)
+            now doomed.push(waiter)
+      else:
+        step = (now work.pop()) ?: first
+        id = opId(step)
+        let ok = true
+        if not plain and forks.has(id):
+          effect = crdtEffective(forks, step)
+          if effect.ops.length() == 0: now ok = false
+          for each in effect.ops:
+            applied = crdtApplyOne(mut map, mut seq, each)
+            if not applied: now ok = false
+          if ok and effect.hide:
+            hidden = now seq.delete(id)
+            if hidden is CrdtError: now ok = false
+        else:
+          if step:
+            | is MapSet: now map.set(step.id, step.key, step.value)
+            | is MapDelete: now map.delete(step.id, step.key)
+            | is SeqInsert:
+              placed = now seq.insert(step.id, step.left, step.right, step.value)
+              if placed is CrdtError: now ok = false
+            | is SeqDelete:
+              hidden = now seq.delete(step.target)
+              if hidden is CrdtError: now ok = false
+        if ok:
+          now seen[id] = history.length().add(1, saturate)
+          now history.push(step)
+          if id.counter > clock: now clock = id.counter
+          now count = count.add(1, saturate)
+          waiters = now waiting.remove(id)
+          if waiters is List<Op>:
+            for waiter in waiters:
+              missing = if plain:
+                crdtMissing(seen, seq, cuts, waiter)
+              else:
+                crdtMissingOf(seen, seq, cuts, forks, opId(waiter), waiter)
+              // A waiter that waits again keeps its place in the count, so
+              // a release never refuses it.
+              if missing:
+                | is Id:
+                  mut list = (now waiting.remove(missing)) ?: []
+                  now list.push(waiter)
+                  now waiting[missing] = list
+                | is CrdtError:
+                  now holds.release(opId(waiter).replica)
+                  now doomed.push(waiter)
+                | else:
+                  now holds.release(opId(waiter).replica)
+                  now work.push(waiter)
+        else:
+          now doomed.push(step)
+    now self.map = map
+    now self.seq = seq
+    now self.seen = seen
+    now self.waiting = waiting
+    now self.history = history
+    now self.rejected = rejected
+    now self.holds = holds
+    now self.clock = clock
+    Applied(count: count, rejected: failed, refused: 0)
+
+  // The next id this replica should stamp on a local op: one more than the
+  // greater of the clock and the high water ("Forks and proofs" item 4.8).
+  // An error when `replica` is not `[a-z0-9-]{1,64}`, or that counter is
+  // `maxCounter()`.
+  fn nextId(self, replica: str) -> Id | CrdtError:
+    if not validReplica(replica): return CrdtError(message: "invalid replica name " + replica)
+    base = if self.high_water > self.clock: self.high_water else: self.clock
+    if base >= maxCounter():
+      return CrdtError(message: "clock exhausted: counter " + base.text() + " is maxCounter")
+    Id(counter: base.add(1, saturate), replica: replica)
+
+  // The greatest counter this replica's key signed, as the caller persists
+  // it next to the key.
+  fn highWater(self) -> int:
+    self.high_water
+
+  // Record a signed counter. A lower value than the one held is kept out.
+  fn setHighWater(mut self, counter: int):
+    if counter > self.high_water: now self.high_water = counter
+
+  // Ops waiting for a missing origin or target.
+  fn pending(self) -> int:
+    self.holds.total
+
+  // Buffered ops whose id has this replica.
+  fn pendingFrom(self, replica: str) -> int:
+    self.holds.of(replica)
+
+  // The bound on `pendingFrom(replica)` for each replica.
+  fn maxPending(self) -> int:
+    self.max_pending
+
+  // The bound on `pending()`.
+  fn maxTotalPending(self) -> int:
+    self.max_total
+
+  // The number of `Refused` outcomes so far. A refused op that is applied
+  // again later still counts once for each refusal.
+  fn refused(self) -> int:
+    self.refusals
+
+  // Ids that buffered ops wait for.
+  fn missing(self) -> List<Id>:
+    self.waiting.keys().sortedBy(id => id)
+
+  // Every applied op, in causal order. Replaying it alone does not rebuild
+  // this state: a replica that received fork proofs must replay them too,
+  // or the poisoned ids and the resolved versions differ.
+  fn ops(self) -> List<Op>:
+    self.history
+
+  fn mapState(self) -> Map<str, str>:
+    self.map.state()
+
+  fn seqValues(self) -> List<str>:
+    self.seq.values()
+
+  // Every forked id, sorted.
+  fn forks(self) -> List<Id>:
+    self.fork_set.keys().sortedBy(id => id)
+
+  // The versions held for a forked id, in version order; empty otherwise.
+  fn versions(self, id: Id) -> List<Version>:
+    self.fork_set.get(id) ?: []
+
+  // The resolution of a forked id, or null.
+  fn resolution(self, id: Id) -> Resolution | null:
+    versions = self.fork_set.get(id) ?: return null
+    resolved = resolveFork(versions)
+    if resolved is CrdtError: return null
+    resolved
+
+  // The lowest forked counter of `replica`, or null.
+  fn cut(self, replica: str) -> int | null:
+    self.cuts.get(replica)
+
+  // How many times a new version rebuilt the state from the log.
+  fn rebuilds(self) -> int:
+    self.rebuild_count
+
+// Apply every log to one fresh replica. Logs and ops may come in any order.
+// Ops that a buffer cap refuses are skipped, and `refused()` counts them.
+pub fn merge(logs: List<List<Op>>) -> CrdtDoc | CrdtError:
+  mergeWith(defaultMaxPending(), logs)
+
+// `merge` into `DocWith(maxPending)`.
+pub fn mergeWith(maxPending: int, logs: List<List<Op>>) -> CrdtDoc | CrdtError:
+  mut doc = DocWith(maxPending)
+  for log in logs:
+    applied = (now doc.applyAll(log))!
+  doc

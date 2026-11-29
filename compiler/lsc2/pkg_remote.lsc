@@ -1,0 +1,385 @@
+// P3c: where a registry is, for a client that reads it. A local
+// registry is a directory; a served one is an `https://` URL (or
+// `file://`, for tests and mirrors on disk), read through
+// `curl`, as signatures go through `ssh-keygen`, with the Rust
+// lsc's arguments. Only
+// reads go over the network; every writer works on a local copy.
+
+// The largest file a client reads
+// from a served registry, 64 MiB.
+const pkg_max_file = 67108864
+
+// A local registry: its directory (`Location::Dir`).
+struct PkgDir:
+  path: str
+
+// A served registry: `https://...` or `file://...`, with no trailing `/`
+// (`Location::Url`).
+struct PkgUrl:
+  url: str
+
+// A registry a client reads.
+type PkgLocation = PkgDir | PkgUrl
+
+// `name` under `base`, as Rust's `Path::join` gives it: an absolute
+// `name` replaces `base`.
+fn pkgPathJoin(base: str, name: str) -> str:
+  if name.startsWith("/"): return name
+  under(base, name)
+
+// Whether every byte of `text` is an ASCII letter or digit, or one of
+// `extra`'s bytes.
+fn pkgRemoteBytesIn(text: str, extra: str) -> bool:
+  allowed = extra.bytes()
+  for b in text.bytes():
+    if not (b.isAsciiAlphanumeric() or allowed.contains(Bytes([b]))): return false
+  true
+
+// `text` with every trailing `/` removed (Rust's `trim_end_matches('/')`).
+fn pkgTrimSlashes(text: str) -> str:
+  let out = text
+  while out.endsWith("/"):
+    now out = out.slice(0, out.length() - 1) ?: ""
+  out
+
+// A manifest's or a lock's registry text: a URL as written, or a path
+// relative to `base`. Plain `http://` is refused:
+// a served registry is read over TLS or from disk.
+fn pkgLocationParse(text: str, base: str) -> PkgLocation | CompileError:
+  if rest := text.stripPrefix("https://"):
+    // One spelling per registry: a lowercase host and no trailing `/`, so
+    // a pin matches every way of writing it.
+    let host = rest
+    let path = ""
+    if split := rest.cut("/"):
+      (before, after) = split
+      now host = before
+      now path = after
+    now path = pkgTrimSlashes(path)
+    // A host is DNS letters, digits, `-` and `.`, with an optional port:
+    // no userinfo (`x@host`), no trailing dot, nothing that could read as
+    // another host to a pin or to curl.
+    let name = host
+    if pair := host.cut(":"):
+      (before, _) = pair
+      now name = before
+    ok = (
+      name != ""
+      and not name.startsWith(".")
+      and not name.endsWith(".")
+      and not name.contains("..")
+      and pkgRemoteBytesIn(host, "-.:")
+      and pkgRemoteBytesIn(path, "-._/")
+    )
+    if not ok:
+      return CompileError(
+        message: f'`${text}` is not a registry URL: use `https://host/path`, with no user, query or trailing dot'
+      )
+    lower = pkgAsciiLower(host)
+    if path == "": return PkgUrl(url: f'https://${lower}')
+    return PkgUrl(url: f'https://${lower}/${path}')
+  if text.startsWith("file://"): return PkgUrl(url: pkgTrimSlashes(text))
+  if text.contains("://"):
+    return CompileError(
+      message: f'`${text}` is not a registry: use an `https://` URL or a directory'
+    )
+  PkgDir(path: pkgPathJoin(base, text))
+
+// `text` with its ASCII capitals made small, as Rust's
+// `to_ascii_lowercase`.
+fn pkgAsciiLower(text: str) -> str:
+  mut out = Bytes()
+  for b in text.bytes():
+    now out.push(if b >= 65 and b <= 90: b.add(32, wrap) else: b)
+  out.text() catch text
+
+// A place inside `location`: `rel`
+// is `/`-separated and has no `..`.
+fn pkgLocationJoin(location: PkgLocation, rel: str) -> PkgLocation:
+  if location is PkgDir: return PkgDir(path: pkgPathJoin(location.path, rel))
+  PkgUrl(url: f'${location.url}/${rel}')
+
+// The directory of a local registry.
+fn pkgLocationDir(location: PkgLocation) -> str | null:
+  if location is PkgDir: return location.path
+  null
+
+// The registry as messages name it.
+fn pkgLocationDisplay(location: PkgLocation) -> str:
+  if location is PkgDir: return location.path
+  location.url
+
+// A stable name for this registry, for the client's trust record: the
+// canonical directory, or the URL.
+fn pkgLocationId[fs.read](location: PkgLocation) -> str:
+  if location is PkgUrl: return location.url
+  real <= fs.realPath(location.path)
+  if real is IoError: return location.path
+  real
+
+// The bytes of `rel`, a `/`-separated
+// path inside the registry.
+fn pkgLocationRead[clock, env, fs.read, log, proc](
+  location: PkgLocation
+  rel: str
+) -> Bytes | CompileError:
+  if location is PkgUrl:
+    got <= pkgRemoteGet(f'${location.url}/${rel}')
+    return got
+  path = pkgPathJoin(location.path, rel)
+  bytes <= fs.readBytes(path)
+  if bytes is IoError:
+    reason <= pkgOsReason(path, bytes)
+    return CompileError(message: f'cannot read `${path}`: ${reason}')
+  bytes
+
+// `pkgLocationRead`, where a file that does not exist (a missing file, or
+// HTTP 404) is `null`, and every other failure is an error: an outage
+// must never read as "nothing there"; and a file
+// larger than `max` bytes is refused before it is read whole.
+fn pkgLocationReadOptionalMax[clock, env, fs.read, fs.write, log, proc, random](
+  location: PkgLocation
+  rel: str
+  max: int
+) -> Bytes | null | CompileError:
+  if location is PkgUrl:
+    got <= pkgRemoteGetOptional(f'${location.url}/${rel}', max)
+    return got
+  path = pkgPathJoin(location.path, rel)
+  // Rust's `fs::metadata`, which follows a link.
+  info <= fs.info(path, follow: true)
+  if info is IoError:
+    missing <= missingFile(path, info)
+    if missing: return null
+  elif info.kind == "file" and info.size > max:
+    return CompileError(message: f'`${path}` is larger than ${max} bytes')
+  bytes <= fs.readBytes(path)
+  if bytes is IoError:
+    missing <= missingFile(path, bytes)
+    if missing: return null
+    reason <= pkgOsReason(path, bytes)
+    return CompileError(message: f'cannot read `${path}`: ${reason}')
+  bytes
+
+// How long a `curl` may run, which the Rust lsc does not bound: an hour
+//, past any read of `pkg_max_file` bytes.
+const pkg_curl_ms = 3600000
+
+// `bytes` as text, trimmed, as the Rust lsc shows a tool's output
+// (`String::from_utf8_lossy(..).trim()`).
+fn pkgTrimmedText(bytes: Bytes) -> str:
+  bytes.textLossy().trim()
+
+// Why `tool` did not start, in Rust's words (`cannot run curl: {e}`).
+fn pkgCannotRun(tool: str, failure: IoError) -> str:
+  if ioKindWord(failure) == "notFound":
+    return f'cannot run ${tool}: No such file or directory (os error 2)'
+  if ioKindWord(failure) == "permission":
+    return f'cannot run ${tool}: Permission denied (os error 13)'
+  f'cannot run ${tool}: ${failure.message}'
+
+// A registry read is a GET, so one whose connection ended before the
+// registry sent any of its answer is tried again: at most twice, 200 ms
+// and then 1 s later. A host that reloads its config,
+// as pkg.lightscript.org's Caddy does twice a deploy, can reset a
+// connection that comes in that instant: one reset was measured
+// in 2,359 requests on Nov 12 2026, and one failed the whole command.
+const pkg_retries = 2
+
+// How long the retry after `tries` failed tries waits first.
+fn pkgRetryWaitMs(tries: int in 0..1) -> int:
+  if tries == 0: return 200
+  1000
+
+// A front that can't reach its backend for a moment answers 502, 503 or
+// 504: Caddy gives requests on fresh connections a 502 while it rolls back
+// a failed release (about 7 GETs a rollback were measured on Nov 12
+// 2026). A registry read is a GET, so one answered so is tried again too,
+// at most `pkg_retries` times, about 0.5 s and then about 2 s later (the
+// lead's choice). Every other status fails as before, a 500 and a
+// 404 included.
+fn pkgBusyStatus(code: str) -> bool:
+  code == "502" or code == "503" or code == "504"
+
+// How long the retry after `tries` failed tries waits after a busy status,
+// with `jitter` (held to 0..200 ms) spreading the clients that failed
+// together: 400 to 600 ms, then 1.6 to 2.4 s.
+fn pkgBusyWaitMs(tries: int in 0..1, jitter: int) -> int:
+  if jitter < 0: return pkgBusyWaitMs(tries, 0)
+  if jitter > 200: return pkgBusyWaitMs(tries, 200)
+  if tries == 0: return 400 + jitter
+  1600 + jitter * 4
+
+// curl's words for a connection that its peer reset or ended, in the
+// spellings of the system and of curl's TLS libraries, lowercase: the
+// system's reset and broken pipe, OpenSSL's and LibreSSL's
+// `SSL_ERROR_SYSCALL` (an end of file, or a reset with no system words),
+// OpenSSL 3's `unexpected eof`, and GnuTLS's end of file and reset.
+fn pkgPeerEndWords() -> List<str>:
+  [
+    "connection reset"
+    "broken pipe"
+    "ssl_error_syscall"
+    "unexpected eof"
+    "non-properly terminated"
+    "error in the pull function"
+  ]
+
+// Whether a `curl` run that exited `status`, with `code` its
+// `%{http_code}` (`000` before any status line) and `said` its standard
+// error, ended before the registry sent any of its answer, so its GET may
+// be tried again: a connection refused or not made (7), an empty reply
+// (52), or a reset or an end of file in the TLS handshake (35) or in
+// sending or receiving (55, 56), with no status line. Never an answer
+// with a status (a 502, 503 or 504 is `pkgBusyStatus`'s), and never a
+// certificate that does not verify (60, or a 35 that names a
+// certificate): those fail closed, as before.
+fn pkgNoAnswer(status: int, code: str, said: str) -> bool:
+  if code != "000": return false
+  if status == 7 or status == 52: return true
+  if not (status == 35 or status == 55 or status == 56): return false
+  words = pkgAsciiLower(said)
+  if words.contains("certificate"): return false
+  pkgPeerEndWords().any(w => words.contains(w))
+
+// The status `curl --write-out %{http_code}` wrote last on `stdout`: its
+// last three bytes, or "" where there are fewer.
+fn pkgCurlCode(stdout: Bytes) -> str:
+  n = stdout.length()
+  if n < 3: return ""
+  (stdout.slice(n - 3) ?: Bytes()).text() catch ""
+
+// The host (and port) of `url`, as a retry's line names it.
+fn pkgUrlHost(url: str) -> str:
+  rest = url.stripPrefix("https://") ?: url
+  if pair := rest.cut("/"):
+    (host, _) = pair
+    return host
+  rest
+
+// `curl` with `args`, which end with `url` and write `%{http_code}` last
+// on standard output, tried again while it ends with no answer
+// (`pkgNoAnswer`) or is answered 502, 503 or 504 (`pkgBusyStatus`, with
+// `--fail`'s exit 22 or without it), at most `pkg_retries` times after
+// `tries`, with a line on standard error for each retry that names the
+// host and curl's words or the status. Its result is the last try's, so
+// a status that lasts fails as before, named.
+fn pkgCurl[clock, env, log, proc](
+  url: str
+  args: List<str>
+  max_bytes: int
+  tries: int in 0..2
+) -> ProcessOutput | CompileError:
+  out <= proc.output(
+    "curl"
+    args: args
+    inherit: true
+    timeout_ms: pkg_curl_ms
+    max_bytes: max_bytes
+  )
+  if out is IoError: return CompileError(message: pkgCannotRun("curl", out))
+  if tries >= pkg_retries: return out
+  said = pkgTrimmedText(out.stderr)
+  code = pkgCurlCode(out.stdout)
+  host = pkgUrlHost(url)
+  retry = tries + 1
+  if (out.status == 0 or out.status == 22) and pkgBusyStatus(code):
+    busy_wait = pkgBusyWaitMs(tries, clock.monoMs() % 201)
+    _ <= log.err(
+      f'lsc pkg: ${host} answered HTTP ${code}; trying again in ${busy_wait} ms (retry ${retry} of ${pkg_retries})'
+    )
+    await clock.sleepMs(busy_wait)
+    return pkgCurl(url, args, max_bytes, tries + 1).await
+  if not pkgNoAnswer(out.status, code, said): return out
+  wait = pkgRetryWaitMs(tries)
+  words = said.replace("\n", " ")
+  _ <= log.err(
+    f'lsc pkg: no answer from ${host} (${words}); trying again in ${wait} ms (retry ${retry} of ${pkg_retries})'
+  )
+  await clock.sleepMs(wait)
+  return pkgCurl(url, args, max_bytes, tries + 1).await
+
+// `pkgRemoteGet`, with "not found" as `null`: HTTP 404, or a `file://`
+// path that does not exist (curl's
+// exit 37); at most `max` bytes.
+fn pkgRemoteGetOptional[clock, env, fs.read, fs.write, log, proc, random](
+  url: str
+  max: int
+) -> Bytes | null | CompileError:
+  if not (url.startsWith("https://") or url.startsWith("file://")):
+    return CompileError(message: f'`${url}` is not an `https://` URL')
+  scratch <= pkgScratch("lsc-sign")
+  if scratch is CompileError: return scratch
+  got <= pkgRemoteGetInto(url, max, scratch)
+  await pkgScratchDone(scratch)
+  got
+
+fn pkgRemoteGetInto[clock, env, fs.read, log, proc](
+  url: str
+  max: int
+  scratch: str
+) -> Bytes | null | CompileError:
+  body = under(scratch, "body")
+  args = [
+    "--silent"
+    "--show-error"
+    "--location"
+    "--proto"
+    "=https,file"
+    "--proto-redir"
+    "=https"
+    "--max-filesize"
+    max.text()
+    "--write-out"
+    "%{http_code}"
+    "--output"
+    body
+    "--"
+    url
+  ]
+  out <= pkgCurl(url, args, 1048576, 0)
+  if out is CompileError: return out
+  if url.startsWith("file://") and out.status == 37: return null
+  if out.status != 0:
+    return CompileError(message: f'cannot read `${url}`: ${pkgTrimmedText(out.stderr)}')
+  code = pkgTrimmedText(out.stdout)
+  if code == "404": return null
+  // `file://` reports 000; HTTPS reports 2xx for a file it served.
+  if code == "000" or code == "200":
+    bytes <= fs.readBytes(body)
+    if bytes is IoError:
+      reason <= pkgOsReason(body, bytes)
+      return CompileError(message: f'cannot read `${url}`: ${reason}')
+    return bytes
+  CompileError(message: f'cannot read `${url}`: the server answered HTTP ${code}')
+
+// One file over `https://` or `file://`, through `curl`: TLS or disk only,
+// on every redirect too; at most `pkg_max_file` bytes; a failing status is
+// an error. Standard output is the file, then the three
+// bytes of `%{http_code}`, which `pkgCurl` reads.
+fn pkgRemoteGet[clock, env, log, proc](url: str) -> Bytes | CompileError:
+  if not (url.startsWith("https://") or url.startsWith("file://")):
+    return CompileError(message: f'`${url}` is not an `https://` URL')
+  args = [
+    "--fail"
+    "--silent"
+    "--show-error"
+    "--location"
+    "--proto"
+    "=https,file"
+    "--proto-redir"
+    "=https"
+    "--max-filesize"
+    pkg_max_file.text()
+    "--write-out"
+    "%{http_code}"
+    "--"
+    url
+  ]
+  out <= pkgCurl(url, args, pkg_max_file + 3, 0)
+  if out is CompileError: return out
+  if out.status != 0:
+    return CompileError(message: f'cannot read `${url}`: ${pkgTrimmedText(out.stderr)}')
+  n = out.stdout.length()
+  if n < 3: return CompileError(message: f'cannot read `${url}`: curl wrote no status')
+  out.stdout.slice(0, n - 3) ?: Bytes()

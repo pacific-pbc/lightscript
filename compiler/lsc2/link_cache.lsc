@@ -1,0 +1,1762 @@
+// The link cache: a native build of modules keeps what each module's link
+// wrote (`linkUnitsReusing`, modules.lsc), so an edit build links the
+// edited module and replays the rest.
+//
+// A module's link is the loop's `bind` of its imports and its
+// `linkModule`. Its entry holds everything that link wrote: each entry of
+// `renamed`, `program.names`, `const_uses`, `takers`, `call_labels`,
+// `reordered`, `filled_owners` and `filled_left_out` it wrote (the walk
+// notes each, `Linker.wrote`), in or out of its slot, with the value it
+// left; the nodes it appended to `added`; the nodes `adoptType` pushed
+// onto `codec_nodes`, the requests it added to `codecs` and the earlier
+// requests it marked as a root; and the scratch it left (`LinkScratch`).
+// Ids and indexes are kept as they are, absolute: nothing is relocated.
+//
+// Its key is the sha256 of the key's version, lsc2's identity and:
+//
+// 1. G, once a link (`linkGlobalDigest`): every table the loop reads and
+//    no module's link writes, as the passes before the loop left them,
+//    the joined program's node count, and what those passes read of the
+//    whole program (`linkPassInputs`).
+// 2. P, the content as seen of every node a parameter's default points
+//    at, and of every node under it (`linkPointeeDigest`), which
+//    `leftOutArg` and `literalKey` read in any module's link; worked out
+//    again once a link writes one of them.
+// 3. C, the codecs' arena and requests so far (`linkCodecDigest`).
+// 4. X, each entry a link wrote out of its own slot and its own appended
+//    nodes, with its value (`linkCrossWrites`), in order.
+// 5. The module's own: its index, slot and identity; the count of nodes
+//    in `added` when its link begins; the hidden modules and library
+//    namespaces it reaches; its files; its imports' targets; the scratch
+//    its link reads before it sets it; and its nodes as the passes before
+//    the loop left them: the key of its text with the nodes those passes
+//    appended, or for a hidden module every node; with their names,
+//    labels and lists, each entry of `renamed` in its slot as seen, and
+//    every node out of its slot that those reach, as seen
+//    (`linkModuleDigest`).
+//
+// An entry sits in the build cache's directory (cache.lsc) under a key of
+// the module's identity and text (`linkPrekey`), which the build reads
+// before it links (build.lsc, `buildLinked`); the link takes the entry
+// where its stored key is the module's key, and replays it in place of
+// the module's link. A module whose link left a use of another file's import
+// (`Linker.missing`) gets no entry. An entry that does not decode
+// whole is a miss, never an error. `LSC_LINK_CACHE=off` links every
+// module, `=verify` links every module and fails the build where a kept
+// entry differs from the module's link, or where the state after the loop
+// differs from the one the kept and fresh entries replay; any other value
+// but `on` is refused (`linkCacheMode`). Under `off` and `verify` the
+// build cache's executables are neither looked up nor stored
+// (build_cache.lsc). `lsc build`'s plain link and `lsc check`'s, which is
+// the same plain link, keep entries (`checkLinkCache`); `lsc fix`'s links do
+// not (`keep_missing`, `renaming`, `relaxed_bare`).
+
+// What a link reuses of the link cache: whether it is on, whether it
+// checks each kept entry against the module's link (`verify`), lsc2's
+// identity, and each module's kept entry, by its identity
+// (`linkUnitIdentity`).
+// `texts` holds each loaded module's key of its text (`linkPrekey`), by
+// its identity, worked out in tasks before the link: a module's key holds
+// it in place of its parsed nodes (`linkModuleDigest`).
+struct LinkReuse:
+  on: bool
+  verify: bool
+  own: str
+  kept: Map<str, LinkEntry>
+  texts: Map<str, str>
+  // Where the hidden modules look their trees up (tree_cache.lsc).
+  trees: HiddenTrees = HiddenTrees()
+  // Each linked program's `hiddenScan`, made side by side before the link
+  // (build.lsc, `hiddenScansSideBySide`), or null to scan in the link.
+  scans: List<HiddenScan> | null = null
+  // The codecs' tree the last build of this program used (tree_cache.lsc,
+  // `codecTreesFor`), which `linkCodecs` takes where its source is the same.
+  codecs: CodecTrees = CodecTrees()
+  // Whether the link returns each module's program in `Linked.spent`
+  // rather than freeing it at its end: only `buildLinked` asks, since it
+  // frees them in a task while lower runs (`FrontHeld.link_spent`). Every
+  // other caller would hold a second copy of its modules through its check.
+  keep_spent: bool = false
+  // The last link in the same process, which this one patches where it
+  // may (link_patch.lsc); whether this link keeps its own for the next
+  // (`Linked.prior`); and whether a patch is checked against a full link
+  // (`LSC_LINK_PATCH=verify`).
+  prior: List<LinkPrior> = []
+  keep_prior: bool = false
+  patch_verify: bool = false
+
+fn noLinkReuse() -> LinkReuse:
+  LinkReuse(on: false, verify: false, own: "", kept: Map<str, LinkEntry>(), texts: Map<str, str>())
+
+// The scratch a module's link leaves, which the next module's link, or
+// the passes after the loop, may read before they set it.
+struct LinkScratch:
+  qualified: Map<str, int>
+  unqualified: Map<str, ImportedItem>
+  file: int
+  file_qualified: List<Map<str, int>>
+  file_unqualified: List<Map<str, ImportedItem>>
+  file_written: List<Map<str, WrittenImport>>
+  locals: List<Map<str, bool>>
+  type_params: Map<str, bool>
+  current_fn: str
+  receivers: List<str>
+
+// One module's kept link: its key, and what the link wrote (the file's
+// head).
+struct LinkEntry:
+  key: str
+  renamed: List<(int, Node)>
+  names: List<(int, List<str>)>
+  const_uses: List<(int, str)>
+  takers: List<(int, str)>
+  call_labels: List<(int, List<CallLabel>)>
+  reordered: List<(int, List<int>)>
+  filled_owners: List<(int, List<str>)>
+  filled_left_out: List<(int, List<str>)>
+  added: List<Node>
+  codec_nodes: List<Node>
+  codecs: List<CodecRequest>
+  marked: List<int>
+  scratch: LinkScratch
+
+// What a link did with the cache, for the build: each module's name in
+// the log, whether it had an entry and whether the link took it; each
+// entry to store, by module identity; under `verify`, how many kept
+// entries it compared and the first finding ("" for none); and whether
+// the program was linked again without an unreached library module.
+struct LinkReport:
+  names: List<str>
+  had: List<bool>
+  hits: List<bool>
+  stores: List<(str, LinkEntry)>
+  checked: int
+  differs: str
+  relinked: bool
+
+fn noLinkReport() -> LinkReport:
+  no_names: List<str> = []
+  no_flags: List<bool> = []
+  no_stores: List<(str, LinkEntry)> = []
+  LinkReport(
+    names: no_names
+    had: no_flags
+    hits: no_flags
+    stores: no_stores
+    checked: 0
+    differs: ""
+    relinked: false
+  )
+
+// The kinds of table `Linker.noteWrote` notes.
+fn linkWroteRenamed() -> int:
+  0
+
+fn linkWroteNames() -> int:
+  1
+
+fn linkWroteConstUses() -> int:
+  2
+
+fn linkWroteTakers() -> int:
+  3
+
+fn linkWroteCallLabels() -> int:
+  4
+
+fn linkWroteReordered() -> int:
+  5
+
+// `filled_owners` and `filled_left_out`, which `orderLabels` writes
+// together.
+fn linkWroteFilled() -> int:
+  6
+
+fn linkWroteKinds() -> int:
+  7
+
+// A module's identity, which no other module of one program shares: its
+// package and path.
+fn linkUnitIdentity(unit: ModuleUnit) -> str:
+  unit.package + "\n" + joinTexts(unit.path, "/")
+
+// Where a module's link began: how many nodes `added`, `codec_nodes` and
+// `codecs` held, each request's root mark, and how many uses
+// `missing` held.
+struct LinkStart:
+  added: int
+  codec_nodes: int
+  codecs: int
+  roots: List<bool>
+  missing: int
+
+fn linkStartOf(l: Linker) -> LinkStart:
+  mut roots: List<bool> = []
+  for r in l.codecs:
+    now roots.push(r.root)
+  LinkStart(
+    added: l.added.length()
+    codec_nodes: l.codec_nodes.length()
+    codecs: l.codecs.length()
+    roots: roots
+    missing: l.missing.length()
+  )
+
+// The link cache's state through one link's loop.
+struct LinkCaching:
+  on: bool
+  verify: bool
+  own: str
+  kept: Map<str, LinkEntry>
+  texts: Map<str, str>
+  global: Bytes
+  pointees: Bytes
+  pointee_ids: Map<int, bool>
+  pointees_stale: bool
+  codecs: Bytes
+  // `codec_nodes`' and `codecs`' lengths and the count of root marks
+  // that `codecs` was digested at.
+  codec_at: List<int>
+  cross: Bytes
+  cross_digest: Bytes
+  cross_stale: bool
+  // Under `verify`, the state each module's entry replays onto: the kept
+  // one where the key matched, else the fresh one.
+  shadow: Linker | null
+  report: LinkReport
+
+// The link cache's state as `l`'s loop begins: G, with every other part
+// to be worked out at the first module.
+fn linkCachingFor(l: Linker, reuse: LinkReuse, on: bool, passes: Bytes) -> LinkCaching:
+  no_ids = Map<int, bool>()
+  no_at: List<int> = []
+  LinkCaching(
+    on: on
+    verify: reuse.verify
+    own: reuse.own
+    kept: reuse.kept
+    texts: reuse.texts
+    global: if on: linkGlobalDigest(l, passes) else: Bytes.withCapacity(0)
+    pointees: Bytes.withCapacity(0)
+    pointee_ids: no_ids
+    pointees_stale: true
+    codecs: Bytes.withCapacity(0)
+    codec_at: no_at
+    cross: Bytes.withCapacity(0)
+    cross_digest: hash.sha256(Bytes.withCapacity(0)).finish()
+    cross_stale: false
+    shadow: if on and reuse.verify: l else: null
+    report: noLinkReport()
+  )
+
+// The version that heads every key; a new one keys every module afresh.
+// Version 4: each file's own line count (`ModuleUnit.file_sizes`). Version
+// 5: each codec request's `value` (`json.codec<T>()`), which an entry now
+// stores. Version 6: its `warnings` and `fields`, so a kept entry gives
+// back a `decode` that takes `warnings:` and a `json.fields<T>()` call as
+// they were. Version 7: its `spaced` (`json.encode<T>(value, spaced:
+// true)`), so a kept entry gives back an encode that takes `spaced:`.
+// Version 8: its `indent` (`json.encode<T>(value, indent: n)`), the same
+// way. Version 9: its `for_codec`, so a kept entry gives back a codec's or
+// route's own fallible encode entry, not a direct call's. Version 10: its
+// `encode_only` (`web.replyTo<T>`'s codec), so a kept entry gives back a
+// codec with no decoder where the link wrote one. Version 11: its `doc`
+// (`json.decodeDoc<T>(doc, i)`), so a kept entry gives back a `decodeDoc`
+// entry, not a decode of text. Version 12: its `raw`
+// (`json.encodeRaw<T>(value)`), so a kept entry gives back an entry that
+// gives a `json.Raw`, not text. Version 13: each module's place names
+// count from its own first line (tree_cache.lsc, `relativePlaceNames`),
+// and spread helpers are named by what they build (typer_spreads.lsc,
+// `spreadHelperName`), so no kept entry gives back a name counted from the
+// program's first line.
+fn linkKeyVersion() -> str:
+  "lsc2 link cache key 13"
+
+// The first line of each entry's meta file.
+fn linkCacheVersion() -> str:
+  "lsc2-link-cache 1"
+
+fn linkMagic() -> str:
+  "lsc2 link\n"
+
+fn linkFormat() -> int:
+  1
+
+// The decision for module `index` before its link: its key, and its kept
+// entry where that entry's key is it. `unit`, `offset`, `program`,
+// `targets` (its imports' modules) and `placed` (its files) are the
+// loop's; the loop has begun the module (`startModule`, the hidden
+// modules, `library`).
+struct LinkDecision:
+  key: str
+  identity: str
+  kept: LinkEntry | null
+  start: LinkStart
+
+fn linkDecide(
+  mut c: LinkCaching
+  l: Linker
+  unit: ModuleUnit
+  index: int
+  offset: int
+  program: Program
+  parsed: int
+  targets: List<int>
+  placed: UnitFiles
+) -> LinkDecision:
+  if c.pointees_stale:
+    (pointees, ids) = linkPointeeDigest(l)
+    now c.pointees = pointees
+    now c.pointee_ids = ids
+    now c.pointees_stale = false
+  roots = l.codecs.count(r => r.root)
+  at = [l.codec_nodes.length(), l.codecs.length(), roots]
+  if at != c.codec_at:
+    now c.codecs = linkCodecDigest(l)
+    now c.codec_at = at
+  if c.cross_stale:
+    now c.cross_digest = hash.sha256(c.cross).finish()
+    now c.cross_stale = false
+  identity = linkUnitIdentity(unit)
+  mut out = Bytes.withCapacity(4096)
+  digText(mut out, linkKeyVersion())
+  digText(mut out, c.own)
+  putBytes(mut out, c.global)
+  putBytes(mut out, c.pointees)
+  putBytes(mut out, c.codecs)
+  putBytes(mut out, c.cross_digest)
+  digText(mut out, identity)
+  putInt(mut out, index)
+  putInt(mut out, offset)
+  putInt(mut out, l.added.length())
+  for hidden in [
+    l.ed25519
+    l.proc_output
+    l.stream
+    l.fs_listing
+    l.proc_grants
+    l.env_host
+    l.rng
+    l.secret
+  ]:
+    putInt(mut out, hidden)
+  digTextMap(mut out, l.library)
+  digTexts(mut out, placed.names)
+  digInts(mut out, placed.starts)
+  digInts(mut out, targets)
+  // The scratch that `startModule` leaves as it found it.
+  putInt(mut out, l.type_params.length())
+  for name, yes in l.type_params:
+    digText(mut out, name)
+    putBool(mut out, yes)
+  digText(mut out, l.current_fn)
+  digTexts(mut out, l.receivers)
+  text = c.texts.get(identity) ?: ""
+  putBytes(mut out, linkModuleDigest(l, program, offset, text, parsed))
+  key = hash.sha256(out).finish().hex()
+  let kept: LinkEntry | null = null
+  if found := c.kept.get(identity):
+    if found.key == key: now kept = found
+  LinkDecision(key: key, identity: identity, kept: kept, start: linkStartOf(l))
+
+// After module `index`'s link, or in its place: `decided` is
+// `linkDecide`'s. Where the loop links the module, `fresh` is what it
+// wrote (`linkEntryOf`); else null, and the kept entry is replayed onto
+// `l`. Either way, the entry goes into X and, where it reads a parameter's
+// default, makes P stale; under `verify` it is compared with the kept one
+// and replayed onto the shadow state.
+fn linkDone(
+  mut c: LinkCaching
+  mut l: Linker
+  unit: ModuleUnit
+  offset: int
+  program: Program
+  decided: LinkDecision
+  fresh: LinkEntry | null
+):
+  let entry: LinkEntry | null = fresh
+  let hit = false
+  if fresh is null:
+    (
+      if kept := decided.kept:
+        linkReplay(mut l, kept)
+        now entry = kept
+        now hit = true
+    )
+  else:
+    if kept := decided.kept:
+      now hit = true
+      if c.verify and c.report.differs == "":
+        mut found = c.report
+        now c.report = noLinkReport()
+        if encodeLinkEntry(fresh) != encodeLinkEntry(kept):
+          now found.differs = f'the module `${checkUnitName(unit)}`'
+        now found.checked = found.checked.add(1, saturate)
+        now c.report = found
+  mut report = c.report
+  now c.report = noLinkReport()
+  now report.names.push(checkUnitName(unit))
+  now report.had.push(c.kept.has(decided.identity))
+  now report.hits.push(hit and not c.verify)
+  now c.report = report
+  done = entry ?: return
+  if made := fresh:
+    // A module whose link left a use of another file's import is never
+    // kept; nor is a kept one stored again. Nor one that read or made a
+    // typed call's route: its entry would hold none of the linker's
+    // route tables.
+    if decided.kept is null and l.missing.length() == decided.start.missing and not l.route_touched:
+      mut kept_report = c.report
+      now c.report = noLinkReport()
+      now kept_report.stores.push((decided.identity, made))
+      now c.report = kept_report
+  if shadow := c.shadow:
+    mut replayed = shadow
+    now c.shadow = null
+    linkSameStart(mut replayed, l, decided.start)
+    linkReplay(mut replayed, decided.kept ?: done)
+    now c.shadow = replayed
+  // X and P.
+  end = offset.add(program.nodes.length(), saturate)
+  own_added = l.program.nodes.length().add(decided.start.added, saturate)
+  mut cross = c.cross
+  now c.cross = Bytes.withCapacity(0)
+  wrote_cross = linkCrossWrites(mut cross, done, offset, end, own_added)
+  if wrote_cross: now c.cross_stale = true
+  now c.cross = cross
+  if not c.pointees_stale:
+    for pair in done.renamed:
+      (id, _) = pair
+      if c.pointee_ids.has(id): now c.pointees_stale = true
+    for pair in done.names:
+      (id, _) = pair
+      if c.pointee_ids.has(id): now c.pointees_stale = true
+
+// `shadow` begun as module `start`'s link was in `l`: the loop's start of
+// the module (`startModule`, the hidden modules, `library`), which the
+// entry's scratch then replaces.
+fn linkSameStart(mut shadow: Linker, l: Linker, start: LinkStart):
+  // `startModule` ends the module before's section of added nodes, padded,
+  // and begins this one's; so does the shadow (`closeAddedSection`).
+  now shadow.closeAddedSection()
+  now shadow.section_start = shadow.program.nodes.length().add(shadow.added.length(), saturate)
+  now shadow.section_open = true
+  now shadow.index = l.index
+  now shadow.pass = l.pass
+  now shadow.section_pass = l.section_pass
+  now shadow.file_names = l.file_names
+  now shadow.file_starts = l.file_starts
+  now shadow.ed25519 = l.ed25519
+  now shadow.proc_output = l.proc_output
+  now shadow.stream = l.stream
+  now shadow.fs_listing = l.fs_listing
+  now shadow.proc_grants = l.proc_grants
+  now shadow.env_host = l.env_host
+  now shadow.rng = l.rng
+  now shadow.secret = l.secret
+  now shadow.library = l.library
+
+// Under `verify`, once the loop is done: the first table of the state the
+// entries replayed that differs from the state the loop's links left, or
+// "".
+fn linkStateDiffers(l: Linker, shadow: Linker) -> str:
+  if l.renamed != shadow.renamed: return "renamed"
+  if l.renamed_ids != shadow.renamed_ids: return "renamed_ids"
+  if l.added != shadow.added: return "added"
+  if l.sections != shadow.sections: return "sections"
+  if l.program.names != shadow.program.names: return "program.names"
+  if l.const_uses != shadow.const_uses: return "const_uses"
+  if l.takers != shadow.takers: return "takers"
+  if l.call_labels != shadow.call_labels: return "call_labels"
+  if l.reordered != shadow.reordered: return "reordered"
+  if l.filled_owners != shadow.filled_owners: return "filled_owners"
+  if l.filled_left_out != shadow.filled_left_out: return "filled_left_out"
+  if l.codec_nodes != shadow.codec_nodes: return "codec_nodes"
+  if l.codecs != shadow.codecs: return "codecs"
+  if l.missing.length() != shadow.missing.length(): return "missing"
+  if l.index != shadow.index: return "index"
+  if l.qualified != shadow.qualified: return "qualified"
+  if l.unqualified != shadow.unqualified: return "unqualified"
+  if l.file != shadow.file: return "file"
+  if l.file_qualified != shadow.file_qualified: return "file_qualified"
+  if l.file_unqualified != shadow.file_unqualified: return "file_unqualified"
+  if l.file_written != shadow.file_written: return "file_written"
+  if l.written_in != shadow.written_in: return "written_in"
+  if l.locals != shadow.locals: return "locals"
+  if l.type_params != shadow.type_params: return "type_params"
+  if l.current_fn != shadow.current_fn: return "current_fn"
+  if l.receivers != shadow.receivers: return "receivers"
+  ""
+
+// What the loop's link of the module that `decided` began wrote, as
+// `l.wrote` noted it, each entry once, in the order first written, with
+// the value it left.
+fn linkEntryOf(l: Linker, key: str, start: LinkStart) -> LinkEntry:
+  mut seen: List<Map<int, bool>> = []
+  while seen.length() < linkWroteKinds():
+    now seen.push(Map<int, bool>())
+  mut order: List<List<int>> = []
+  while order.length() < linkWroteKinds():
+    no_ids: List<int> = []
+    now order.push(no_ids)
+  for pair in l.wrote:
+    (kind, id) = pair
+    if kind < 0 or kind >= seen.length() or kind >= order.length(): continue
+    if (seen.get(kind) ?: Map<int, bool>()).has(id): continue
+    mut marks = seen[kind]
+    now seen[kind] = Map<int, bool>()
+    now marks[id] = true
+    now seen[kind] = marks
+    mut ids = order[kind]
+    now order[kind] = []
+    now ids.push(id)
+    now order[kind] = ids
+  mut renamed: List<(int, Node)> = []
+  for id in order.get(linkWroteRenamed()) ?: []:
+    now renamed.push((id, l.renamed.get(id) ?: noNode()))
+  mut names: List<(int, List<str>)> = []
+  for id in order.get(linkWroteNames()) ?: []:
+    now names.push((id, l.program.names.get(id) ?: []))
+  mut const_uses: List<(int, str)> = []
+  for id in order.get(linkWroteConstUses()) ?: []:
+    now const_uses.push((id, l.const_uses.get(id) ?: ""))
+  mut takers: List<(int, str)> = []
+  for id in order.get(linkWroteTakers()) ?: []:
+    now takers.push((id, l.takers.get(id) ?: ""))
+  mut call_labels: List<(int, List<CallLabel>)> = []
+  for id in order.get(linkWroteCallLabels()) ?: []:
+    now call_labels.push((id, l.call_labels.get(id) ?: []))
+  mut reordered: List<(int, List<int>)> = []
+  for id in order.get(linkWroteReordered()) ?: []:
+    now reordered.push((id, l.reordered.get(id) ?: []))
+  mut filled_owners: List<(int, List<str>)> = []
+  mut filled_left_out: List<(int, List<str>)> = []
+  for id in order.get(linkWroteFilled()) ?: []:
+    now filled_owners.push((id, l.filled_owners.get(id) ?: []))
+    now filled_left_out.push((id, l.filled_left_out.get(id) ?: []))
+  mut marked: List<int> = []
+  let i = 0
+  for r in l.codecs:
+    if i >= start.codecs: break
+    if r.root and not (start.roots.get(i) ?: true): now marked.push(i)
+    now i = i.add(1, saturate)
+  LinkEntry(
+    key: key
+    renamed: renamed
+    names: names
+    const_uses: const_uses
+    takers: takers
+    call_labels: call_labels
+    reordered: reordered
+    filled_owners: filled_owners
+    filled_left_out: filled_left_out
+    added: l.added.slice(start.added, l.added.length()) ?: []
+    codec_nodes: l.codec_nodes.slice(start.codec_nodes, l.codec_nodes.length()) ?: []
+    codecs: l.codecs.slice(start.codecs, l.codecs.length()) ?: []
+    marked: marked
+    scratch: LinkScratch(
+      qualified: l.qualified
+      unqualified: l.unqualified
+      file: l.file
+      file_qualified: l.file_qualified
+      file_unqualified: l.file_unqualified
+      file_written: l.file_written
+      locals: l.locals
+      type_params: l.type_params
+      current_fn: l.current_fn
+      receivers: l.receivers
+    )
+  )
+
+// `entry` written onto `l` as the module's link would write it: each
+// entry in the order first written, the nodes appended, the codecs'
+// arena, requests and marks, then the scratch.
+fn linkReplay(mut l: Linker, entry: LinkEntry):
+  logging = l.logging
+  now l.logging = false
+  for pair in entry.renamed:
+    (id, node) = pair
+    now l.putRenamed(id, node)
+  now l.logging = logging
+  if entry.names.length() > 0:
+    mut names = l.program.names
+    now l.program = Program(...l.program, names: Map<int, List<str>>())
+    for pair in entry.names:
+      (id, value) = pair
+      now names[id] = value
+    now l.program = Program(...l.program, names: names)
+  if entry.const_uses.length() > 0:
+    mut uses = l.const_uses
+    now l.const_uses = Map<int, str>()
+    for pair in entry.const_uses:
+      (id, value) = pair
+      now uses[id] = value
+    now l.const_uses = uses
+  if entry.takers.length() > 0:
+    mut takers = l.takers
+    now l.takers = Map<int, str>()
+    for pair in entry.takers:
+      (id, value) = pair
+      now takers[id] = value
+    now l.takers = takers
+  if entry.call_labels.length() > 0:
+    mut labels = l.call_labels
+    now l.call_labels = Map<int, List<CallLabel>>()
+    for pair in entry.call_labels:
+      (id, value) = pair
+      now labels[id] = value
+    now l.call_labels = labels
+  if entry.reordered.length() > 0:
+    mut reordered = l.reordered
+    now l.reordered = Map<int, List<int>>()
+    for pair in entry.reordered:
+      (id, value) = pair
+      now reordered[id] = value
+    now l.reordered = reordered
+  if entry.filled_owners.length() > 0:
+    mut owners = l.filled_owners
+    now l.filled_owners = Map<int, List<str>>()
+    for pair in entry.filled_owners:
+      (id, value) = pair
+      now owners[id] = value
+    now l.filled_owners = owners
+    mut left_out = l.filled_left_out
+    now l.filled_left_out = Map<int, List<str>>()
+    for pair in entry.filled_left_out:
+      (id, value) = pair
+      now left_out[id] = value
+    now l.filled_left_out = left_out
+  if entry.added.length() > 0:
+    mut added = l.added
+    now l.added = []
+    for n in entry.added:
+      now added.push(n)
+    now l.added = added
+  if entry.codec_nodes.length() > 0:
+    mut nodes = l.codec_nodes
+    now l.codec_nodes = []
+    for n in entry.codec_nodes:
+      now nodes.push(n)
+    now l.codec_nodes = nodes
+  if entry.marked.length() > 0 or entry.codecs.length() > 0:
+    mut codecs = l.codecs
+    now l.codecs = []
+    for at in entry.marked:
+      if at >= 0 and at < codecs.length(): now codecs[at] = CodecRequest(...codecs[at], root: true)
+    for r in entry.codecs:
+      now codecs.push(r)
+    now l.codecs = codecs
+  s = entry.scratch
+  now l.qualified = s.qualified
+  now l.unqualified = s.unqualified
+  now l.file = s.file
+  now l.file_qualified = s.file_qualified
+  now l.file_unqualified = s.file_unqualified
+  now l.file_written = s.file_written
+  now l.written_in = indexWritten(s.file_written)
+  now l.locals = s.locals
+  now l.type_params = s.type_params
+  now l.current_fn = s.current_fn
+  now l.receivers = s.receivers
+
+// X's part of `entry`, a module's whose own slot is from `offset` to
+// `end` and whose own appended nodes are from `own_added` on: each entry
+// it wrote elsewhere, as its kind, id and value, appended to `out`.
+// Whether it wrote any.
+fn linkCrossWrites(mut out: Bytes, entry: LinkEntry, offset: int, end: int, own_added: int) -> bool:
+  let any = false
+  for pair in entry.renamed:
+    (id, node) = pair
+    if linkOwnId(id, offset, end, own_added): continue
+    putInt(mut out, linkWroteRenamed())
+    putInt(mut out, id)
+    digNode(mut out, node)
+    now any = true
+  for pair in entry.names:
+    (id, value) = pair
+    if linkOwnId(id, offset, end, own_added): continue
+    putInt(mut out, linkWroteNames())
+    putInt(mut out, id)
+    digTexts(mut out, value)
+    now any = true
+  for pair in entry.const_uses:
+    (id, value) = pair
+    if linkOwnId(id, offset, end, own_added): continue
+    putInt(mut out, linkWroteConstUses())
+    putInt(mut out, id)
+    digText(mut out, value)
+    now any = true
+  for pair in entry.takers:
+    (id, value) = pair
+    if linkOwnId(id, offset, end, own_added): continue
+    putInt(mut out, linkWroteTakers())
+    putInt(mut out, id)
+    digText(mut out, value)
+    now any = true
+  for pair in entry.call_labels:
+    (id, value) = pair
+    if linkOwnId(id, offset, end, own_added): continue
+    putInt(mut out, linkWroteCallLabels())
+    putInt(mut out, id)
+    linkDigLabels(mut out, value)
+    now any = true
+  for pair in entry.reordered:
+    (id, value) = pair
+    if linkOwnId(id, offset, end, own_added): continue
+    putInt(mut out, linkWroteReordered())
+    putInt(mut out, id)
+    digInts(mut out, value)
+    now any = true
+  let i = 0
+  for pair in entry.filled_owners:
+    (id, value) = pair
+    now i = i.add(1, saturate)
+    if linkOwnId(id, offset, end, own_added): continue
+    putInt(mut out, linkWroteFilled())
+    putInt(mut out, id)
+    digTexts(mut out, value)
+    (_, left_out) = entry.filled_left_out.get(i.sub(1, saturate)) ?: (id, [])
+    digTexts(mut out, left_out)
+    now any = true
+  any
+
+// Whether `id` is in a module's own slot, from `offset` to `end`, or
+// among its own appended nodes, from `own_added` on.
+fn linkOwnId(id: int, offset: int, end: int, own_added: int) -> bool:
+  (id >= offset and id < end) or id >= own_added
+
+fn linkDigLabels(mut out: Bytes, labels: List<CallLabel>):
+  putInt(mut out, labels.length())
+  for label in labels:
+    digText(mut out, label.name)
+    putInt(mut out, label.line)
+    putInt(mut out, label.col)
+
+// Node `id` as the link reads it (`Linker.nodeAt`), and as the joined
+// program holds it where `renamed` holds another, with its names, labels
+// and order of arguments. `placed` writes each node's and label's line and
+// column; else, for P, their shapes alone: a module's link copies a
+// parameter's default at the call's own place (`copyLiteralAt`,
+// `blockDefault`), never at the default's, so a line added above another
+// module's default moves nothing a link reads.
+fn linkDigSeen(mut out: Bytes, l: Linker, id: int, placed: bool, where: CsCtx):
+  csPutNode(mut out, where, id)
+  if placed: digNode(mut out, l.nodeAt(id)) else: linkDigShape(mut out, where, l.nodeAt(id))
+  if id >= 0 and id < l.program.nodes.length() and (l.renamed_ids.get(id) ?: false):
+    putBool(mut out, true)
+    shown = l.program.nodes.get(id) ?: noNode()
+    if placed: digNode(mut out, shown) else: linkDigShape(mut out, where, shown)
+  else:
+    putBool(mut out, false)
+  digTexts(mut out, l.program.names.get(id) ?: [])
+  labels = l.call_labels.get(id) ?: []
+  if placed:
+    linkDigLabels(mut out, labels)
+  else:
+    putInt(mut out, labels.length())
+    for label in labels:
+      digText(mut out, label.name)
+  if order := l.reordered.get(id):
+    putBool(mut out, true)
+    digInts(mut out, order)
+  else:
+    putBool(mut out, false)
+
+// A node's shape, as P holds it: `digNodeShape` with its kids' ids
+// written as `where` writes them (`csPutNode`).
+fn linkDigShape(mut out: Bytes, where: CsCtx, n: Node):
+  digText(mut out, n.kind)
+  if heldAsWritten(n.kind): digText(mut out, n.text) else: digName(mut out, n.text)
+  putInt(mut out, n.value)
+  putBytes(mut out, n.data)
+  csPutNodes(mut out, where, n.kids)
+
+// Each node from `todo`, and each node under it, as seen
+// (`linkDigSeen`, with its places where `placed`, and its ids as `where`
+// writes them), but those from `offset` to `end`, once each, in the
+// order met.
+fn linkDigReach(
+  mut out: Bytes
+  l: Linker
+  todo: List<int>
+  offset: int
+  end: int
+  mut seen: Map<int, bool>
+  placed: bool
+  where: CsCtx
+):
+  mut stack: List<int> = []
+  let i = todo.length()
+  while i > 0:
+    now i = i.sub(1, saturate)
+    now stack.push(todo.get(i) ?: -1)
+  while stack.length() > 0:
+    popped = now stack.pop()
+    id = popped ?: break
+    if (id >= offset and id < end) or seen.has(id): continue
+    now seen[id] = true
+    linkDigSeen(mut out, l, id, placed, where)
+    mut kids = l.nodeAt(id).kids
+    if id >= 0 and id < l.program.nodes.length():
+      for k in (l.program.nodes.get(id) ?: noNode()).kids:
+        now kids.push(k)
+    let j = kids.length()
+    while j > 0:
+      now j = j.sub(1, saturate)
+      now stack.push(kids.get(j) ?: -1)
+
+// Module `program`'s part of its key, whose slot begins at `offset`: its
+// nodes as the passes before the loop left them, with their names, labels
+// and lists, then each entry of `renamed` in its slot as seen, and each
+// node out of its slot those reach, as seen, then `renamed`'s node -1
+// (`nodeAt` takes a negative id there).
+//
+// Where `text` is the key of the module's text (`linkPrekey`), it stands
+// for the `parsed` nodes the parser made of it: each pass before the loop
+// rewrites a module from its own tree and `linkPassInputs`, which G
+// holds, and appends nodes after the parsed ones (`declareCases`,
+// `computedConsts`, `runtimeDefaults`; `withCallerParameter` writes
+// `renamed`, below), so the parsed count, the nodes from there on, the
+// names and capabilities of those, and the lists hold the rest. Digesting
+// every node of a large program took about 150 ms of an edit build; a text's key is worked out in a task before the link. Else, as
+// for a hidden module, every node is digested.
+fn linkModuleDigest(l: Linker, program: Program, offset: int, text: str, parsed: int) -> Bytes:
+  mut out = Bytes.withCapacity(65536)
+  digText(mut out, text)
+  putInt(mut out, program.nodes.length())
+  if text != "":
+    putInt(mut out, parsed)
+    let at = parsed
+    while at < program.nodes.length():
+      digNode(mut out, program.nodes.get(at) ?: noNode())
+      now at = at.add(1, saturate)
+    for id, texts in program.names:
+      if id >= parsed:
+        putInt(mut out, id)
+        digTexts(mut out, texts)
+    putInt(mut out, -1)
+    for id, texts in program.more:
+      if id >= parsed:
+        putInt(mut out, id)
+        digTexts(mut out, texts)
+    putInt(mut out, -1)
+  else:
+    for n in program.nodes:
+      digNode(mut out, n)
+    linkDigIdLists(mut out, program.names)
+    linkDigIdLists(mut out, program.more)
+    putInt(mut out, program.call_labels.length())
+    for id, labels in program.call_labels:
+      putInt(mut out, id)
+      linkDigLabels(mut out, labels)
+  for ids in [
+    program.imports
+    program.functions
+    program.structs
+    program.interfaces
+    program.aliases
+    program.services
+  ]:
+    digInts(mut out, ids)
+  end = offset.add(program.nodes.length(), saturate)
+  ids = l.renamed_ids
+  mut reach: List<int> = []
+  let id = offset
+  while id < end and id < ids.length():
+    if ids.get(id) ?: false:
+      if found := l.renamed.get(id):
+        putInt(mut out, id)
+        digNode(mut out, found)
+        for k in found.kids:
+          if k < offset or k >= end: now reach.push(k)
+    now id = id.add(1, saturate)
+  putInt(mut out, -1)
+  mut seen = Map<int, bool>()
+  linkDigReach(mut out, l, reach, offset, end, mut seen, true, exactCs())
+  digNode(mut out, l.nodeAt(-1))
+  hash.sha256(out).finish()
+
+fn linkDigIdLists(mut out: Bytes, items: Map<int, List<str>>):
+  putInt(mut out, items.length())
+  for id, texts in items:
+    putInt(mut out, id)
+    digTexts(mut out, texts)
+
+// P: each parameter's default, by its function's linked name, and each
+// node under it, as seen (`linkDigSeen`), with the nodes it took in. Its
+// ids are written where they sit (`csPutNode`: a module's by its item and
+// the offset from the item before, one past the slots by how far past
+// they are), so a statement above a default moves P only where it moves
+// the default within its own declaration; the copies a call takes are its
+// module's own, in its entry.
+fn linkPointeeDigest(l: Linker) -> (Bytes, Map<int, bool>):
+  mut out = Bytes.withCapacity(65536)
+  mut seen = Map<int, bool>()
+  where = CsCtx(relative: true, layout: checkLayoutOf(l.program))
+  putInt(mut out, l.param_defaults.length())
+  for linked, given in l.param_defaults:
+    digText(mut out, linked)
+    csPutNodes(mut out, where, given)
+    mut todo: List<int> = []
+    for d in given:
+      if d >= 0: now todo.push(d)
+    // Each default once: a node another default took in is in P already.
+    linkDigReach(mut out, l, todo, 0, 0, mut seen, false, where)
+  (hash.sha256(out).finish(), seen)
+
+// C: the codecs' arena and requests so far, without their places: a
+// module's link reads an earlier request only to dedupe its own by the
+// type's text (`codecRequest`, `writeCodecType`) and to mark it a root,
+// so a line added above another module's `json.encode<T>` keeps the
+// modules after it. Each module's own arena nodes and requests, with
+// their places, are in its entry.
+fn linkCodecDigest(l: Linker) -> Bytes:
+  mut out = Bytes.withCapacity(4096)
+  putInt(mut out, l.codec_nodes.length())
+  for n in l.codec_nodes:
+    digNodeShape(mut out, n)
+  putInt(mut out, l.codecs.length())
+  for r in l.codecs:
+    putBool(mut out, r.decode)
+    putInt(mut out, r.ty)
+    digText(mut out, r.entry)
+    putBool(mut out, r.root)
+    putBool(mut out, r.value)
+    putBool(mut out, r.warnings)
+    putBool(mut out, r.spaced)
+    putBool(mut out, r.indent)
+    putBool(mut out, r.fields)
+    putBool(mut out, r.for_codec)
+    putBool(mut out, r.encode_only)
+    putBool(mut out, r.doc)
+    putBool(mut out, r.raw)
+  hash.sha256(out).finish()
+
+// The digest of what a link writes after every module's link, for the
+// check cache's content reuse (parser.lsc, `Program.link_after`): every
+// cross-slot write the modules' links made, in order (X as it ends), and
+// the codecs' arena and requests (C as it ends), from which `linkCodecs`
+// makes the codecs and renames their calls.
+fn linkAfterDigest(c: LinkCaching, l: Linker) -> str:
+  mut out = Bytes.withCapacity(128)
+  digText(mut out, "lsc2 link after 1")
+  putBytes(mut out, hash.sha256(c.cross).finish())
+  putBytes(mut out, linkCodecDigest(l))
+  hash.sha256(out).finish().hex()
+
+// What the passes before the loop read of the whole program as they
+// rewrite each module from its own tree: the structs built by `new`
+// (`runtimeDefaults`, `builtByNew`).
+fn linkPassInputs(programs: List<Program>) -> Bytes:
+  mut out = Bytes.withCapacity(4096)
+  linkDigFlags(mut out, builtByNew(programs))
+  out
+
+// G: every table the loop reads that no module's link writes, as the
+// passes before the loop left them (the audit, below), and the joined
+// program's node count; and `passes`, what the passes before the loop
+// read of the whole program as they rewrite each module
+// (`linkPassInputs`).
+fn linkGlobalDigest(l: Linker, passes: Bytes) -> Bytes:
+  mut out = Bytes.withCapacity(1048576)
+  putBytes(mut out, passes)
+  putInt(mut out, l.program.nodes.length())
+  putInt(mut out, l.infos.length())
+  for info in l.infos:
+    digText(mut out, info.prefix)
+    digText(mut out, info.display)
+    linkDigFlags(mut out, info.values)
+    linkDigFlags(mut out, info.types)
+    linkDigFlags(mut out, info.services)
+    linkDigFlags(mut out, info.public)
+    digText(mut out, info.package)
+    digTextPairs(mut out, info.returns)
+    linkDigFlags(mut out, info.consts)
+    linkDigFlags(mut out, info.cases)
+    // Each declaration's name, not its line: only the module being linked
+    // reads its own lines (`noteBare`, through `here()`), and those its
+    // text and first line give, which its own key holds (`linkPrekey`).
+    // So a line added in one module moves no other module's key.
+    putInt(mut out, info.lines.length())
+    for name, _ in info.lines:
+      digText(mut out, name)
+  // Which modules `lsc fix` on this program does not write, which a
+  // refusal's help reads (`visible`).
+  putInt(mut out, l.read_only.length())
+  for ro in l.read_only:
+    putBool(mut out, ro)
+  linkDigFlags(mut out, l.method_names)
+  digTextMap(mut out, l.rests)
+  digTextLists(mut out, l.struct_fields)
+  digTextPairs(mut out, l.alias_targets)
+  putInt(mut out, l.const_values.length())
+  for name, v in l.const_values:
+    digText(mut out, name)
+    digText(mut out, v.kind)
+    digText(mut out, v.int.text())
+    digText(mut out, v.text)
+    putBool(mut out, v.negated)
+    putBool(mut out, v.truth)
+  // Only whether a name is one: the walk asks `computed.has`.
+  putInt(mut out, l.computed.length())
+  for name, _ in l.computed:
+    digText(mut out, name)
+  digTextPairs(mut out, l.constructors)
+  linkDigFlags(mut out, l.selfless)
+  digTextLists(mut out, l.params)
+  putInt(mut out, l.method_params.length())
+  for name, lists in l.method_params:
+    digText(mut out, name)
+    putInt(mut out, lists.length())
+    for names in lists:
+      digTexts(mut out, names)
+  digTextLists(mut out, l.method_fns)
+  digTextPairs(mut out, l.block_receivers)
+  digTextMap(mut out, l.located)
+  // Not `places` or `place_starts`, every file's first line: a module's
+  // link renders only its own calls' places (`callerArg`), in its own
+  // files, whose names, text and first line its own key holds
+  // (`linkPrekey`).
+  putInt(mut out, l.json)
+  putInt(mut out, l.web)
+  putBool(mut out, l.renaming)
+  putBool(mut out, l.relaxed_bare)
+  hash.sha256(out).finish()
+
+fn linkDigFlags(mut out: Bytes, items: Map<str, bool>):
+  putInt(mut out, items.length())
+  for name, yes in items:
+    digText(mut out, name)
+    putBool(mut out, yes)
+
+// An entry: `linkMagic`, `linkFormat`, the names (each String the entry
+// holds, once, in the order met), then its fields in order. An int is
+// `putInt`'s; a String is its index among the names; a list is its
+// length and its items; a Map its length and its pairs, in its order.
+fn encodeLinkEntry(e: LinkEntry) -> Bytes:
+  mut table = LinkNames(at: Map<str, int>(), names: [])
+  mut body = Bytes.withCapacity(65536)
+  linkPutText(mut body, mut table, e.key)
+  putInt(mut body, e.renamed.length())
+  for pair in e.renamed:
+    (id, n) = pair
+    putInt(mut body, id)
+    linkPutNode(mut body, mut table, n)
+  putInt(mut body, e.names.length())
+  for pair in e.names:
+    (id, value) = pair
+    putInt(mut body, id)
+    linkPutTexts(mut body, mut table, value)
+  linkPutIdTexts(mut body, mut table, e.const_uses)
+  linkPutIdTexts(mut body, mut table, e.takers)
+  putInt(mut body, e.call_labels.length())
+  for pair in e.call_labels:
+    (id, labels) = pair
+    putInt(mut body, id)
+    putInt(mut body, labels.length())
+    for label in labels:
+      linkPutText(mut body, mut table, label.name)
+      putInt(mut body, label.line)
+      putInt(mut body, label.col)
+  putInt(mut body, e.reordered.length())
+  for pair in e.reordered:
+    (id, order) = pair
+    putInt(mut body, id)
+    putInts(mut body, order)
+  linkPutIdLists(mut body, mut table, e.filled_owners)
+  linkPutIdLists(mut body, mut table, e.filled_left_out)
+  linkPutNodes(mut body, mut table, e.added)
+  linkPutNodes(mut body, mut table, e.codec_nodes)
+  putInt(mut body, e.codecs.length())
+  for r in e.codecs:
+    putBool(mut body, r.decode)
+    putInt(mut body, r.ty)
+    putInt(mut body, r.line)
+    putInt(mut body, r.col)
+    linkPutText(mut body, mut table, r.entry)
+    putBool(mut body, r.root)
+    putBool(mut body, r.value)
+    putBool(mut body, r.warnings)
+    putBool(mut body, r.spaced)
+    putBool(mut body, r.indent)
+    putBool(mut body, r.fields)
+    // a codec's or route's own encode entry, which stays fallible where
+    // a direct call's may give `str`.
+    putBool(mut body, r.for_codec)
+    // `web.replyTo<T>`'s codec, which only encodes.
+    putBool(mut body, r.encode_only)
+    putBool(mut body, r.doc)
+    putBool(mut body, r.raw)
+  putInts(mut body, e.marked)
+  s = e.scratch
+  linkPutTextInts(mut body, mut table, s.qualified)
+  linkPutItems(mut body, mut table, s.unqualified)
+  putInt(mut body, s.file)
+  putInt(mut body, s.file_qualified.length())
+  for m in s.file_qualified:
+    linkPutTextInts(mut body, mut table, m)
+  putInt(mut body, s.file_unqualified.length())
+  for m in s.file_unqualified:
+    linkPutItems(mut body, mut table, m)
+  putInt(mut body, s.file_written.length())
+  for m in s.file_written:
+    putInt(mut body, m.length())
+    for name, written in m:
+      linkPutText(mut body, mut table, name)
+      linkPutTexts(mut body, mut table, written.path)
+      linkPutText(mut body, mut table, written.alias)
+  putInt(mut body, s.locals.length())
+  for m in s.locals:
+    linkPutFlags(mut body, mut table, m)
+  linkPutFlags(mut body, mut table, s.type_params)
+  linkPutText(mut body, mut table, s.current_fn)
+  linkPutTexts(mut body, mut table, s.receivers)
+  mut out = Bytes.withCapacity(body.length().add(65536, saturate))
+  now out.append(linkMagic().bytes())
+  putInt(mut out, linkFormat())
+  putInt(mut out, table.names.length())
+  for name in table.names:
+    putBytes(mut out, name.bytes())
+  now out.append(body)
+  out
+
+// The names an entry holds, each once, by its index.
+struct LinkNames:
+  at: Map<str, int>
+  names: List<str>
+
+fn linkPutText(mut out: Bytes, mut table: LinkNames, text: str):
+  if at := table.at.get(text):
+    putInt(mut out, at)
+    return
+  at = table.names.length()
+  mut known = table.at
+  now table.at = Map<str, int>()
+  now known[text] = at
+  now table.at = known
+  mut names = table.names
+  now table.names = []
+  now names.push(text)
+  now table.names = names
+  putInt(mut out, at)
+
+fn linkPutTexts(mut out: Bytes, mut table: LinkNames, texts: List<str>):
+  putInt(mut out, texts.length())
+  for text in texts:
+    linkPutText(mut out, mut table, text)
+
+fn linkPutNode(mut out: Bytes, mut table: LinkNames, n: Node):
+  linkPutText(mut out, mut table, n.kind)
+  putInt(mut out, n.line)
+  putInt(mut out, n.col)
+  linkPutText(mut out, mut table, n.text)
+  putInt(mut out, n.value)
+  putBytes(mut out, n.data)
+  putInts(mut out, n.kids)
+
+fn linkPutNodes(mut out: Bytes, mut table: LinkNames, nodes: List<Node>):
+  putInt(mut out, nodes.length())
+  for n in nodes:
+    linkPutNode(mut out, mut table, n)
+
+fn linkPutIdTexts(mut out: Bytes, mut table: LinkNames, items: List<(int, str)>):
+  putInt(mut out, items.length())
+  for pair in items:
+    (id, text) = pair
+    putInt(mut out, id)
+    linkPutText(mut out, mut table, text)
+
+fn linkPutIdLists(mut out: Bytes, mut table: LinkNames, items: List<(int, List<str>)>):
+  putInt(mut out, items.length())
+  for pair in items:
+    (id, texts) = pair
+    putInt(mut out, id)
+    linkPutTexts(mut out, mut table, texts)
+
+fn linkPutTextInts(mut out: Bytes, mut table: LinkNames, items: Map<str, int>):
+  putInt(mut out, items.length())
+  for name, value in items:
+    linkPutText(mut out, mut table, name)
+    putInt(mut out, value)
+
+fn linkPutItems(mut out: Bytes, mut table: LinkNames, items: Map<str, ImportedItem>):
+  putInt(mut out, items.length())
+  for name, item in items:
+    linkPutText(mut out, mut table, name)
+    putInt(mut out, item.module)
+    linkPutText(mut out, mut table, item.name)
+
+fn linkPutFlags(mut out: Bytes, mut table: LinkNames, items: Map<str, bool>):
+  putInt(mut out, items.length())
+  for name, yes in items:
+    linkPutText(mut out, mut table, name)
+    putBool(mut out, yes)
+
+// The entry `data` holds, as `encodeLinkEntry` wrote it, or null where it
+// is not one whole entry of this format.
+fn decodeLinkEntry(data: Bytes) -> LinkEntry | null:
+  magic = linkMagic().bytes()
+  head = data.slice(0, magic.length()) ?: return null
+  if head != magic: return null
+  no_names: List<str> = []
+  mut r = UnitReader(
+    data: data
+    at: magic.length()
+    names: no_names
+    bad: false
+    types_from: -1
+    type_map: []
+    refused: ""
+  )
+  format = takeInt(mut r)
+  if format != linkFormat(): return null
+  name_count = takeCount(mut r)
+  mut names: List<str> = []
+  while names.length() < name_count and not r.bad:
+    bytes = takeBytes(mut r)
+    text = bytes.text()
+    if text is str: now names.push(text) else: return null
+  now r.names = names
+  key = takeName(mut r)
+  n = takeCount(mut r)
+  mut renamed: List<(int, Node)> = []
+  while renamed.length() < n and not r.bad:
+    id = takeInt(mut r)
+    now renamed.push((id, linkTakeNode(mut r)))
+  n_names = takeCount(mut r)
+  mut id_names: List<(int, List<str>)> = []
+  while id_names.length() < n_names and not r.bad:
+    id = takeInt(mut r)
+    now id_names.push((id, takeNames(mut r)))
+  const_uses = linkTakeIdTexts(mut r)
+  takers = linkTakeIdTexts(mut r)
+  n_labels = takeCount(mut r)
+  mut call_labels: List<(int, List<CallLabel>)> = []
+  while call_labels.length() < n_labels and not r.bad:
+    id = takeInt(mut r)
+    count = takeCount(mut r)
+    mut labels: List<CallLabel> = []
+    while labels.length() < count and not r.bad:
+      name = takeName(mut r)
+      line = takeInt(mut r)
+      col = takeInt(mut r)
+      now labels.push(CallLabel(name: name, line: line, col: col))
+    now call_labels.push((id, labels))
+  n_reordered = takeCount(mut r)
+  mut reordered: List<(int, List<int>)> = []
+  while reordered.length() < n_reordered and not r.bad:
+    id = takeInt(mut r)
+    now reordered.push((id, takeInts(mut r)))
+  filled_owners = linkTakeIdLists(mut r)
+  filled_left_out = linkTakeIdLists(mut r)
+  added = linkTakeNodes(mut r)
+  codec_nodes = linkTakeNodes(mut r)
+  n_codecs = takeCount(mut r)
+  mut codecs: List<CodecRequest> = []
+  while codecs.length() < n_codecs and not r.bad:
+    decode = takeBool(mut r)
+    ty = takeInt(mut r)
+    line = takeInt(mut r)
+    col = takeInt(mut r)
+    entry = takeName(mut r)
+    root = takeBool(mut r)
+    value = takeBool(mut r)
+    warnings = takeBool(mut r)
+    spaced = takeBool(mut r)
+    indent = takeBool(mut r)
+    fields = takeBool(mut r)
+    for_codec = takeBool(mut r)
+    encode_only = takeBool(mut r)
+    doc = takeBool(mut r)
+    raw = takeBool(mut r)
+    now codecs.push(
+      CodecRequest(
+        decode: decode
+        ty: ty
+        line: line
+        col: col
+        entry: entry
+        root: root
+        value: value
+        warnings: warnings
+        spaced: spaced
+        indent: indent
+        fields: fields
+        for_codec: for_codec
+        encode_only: encode_only
+        doc: doc
+        raw: raw
+      )
+    )
+  marked = takeInts(mut r)
+  qualified = linkTakeTextInts(mut r)
+  unqualified = linkTakeItems(mut r)
+  file = takeInt(mut r)
+  n_fq = takeCount(mut r)
+  mut file_qualified: List<Map<str, int>> = []
+  while file_qualified.length() < n_fq and not r.bad:
+    now file_qualified.push(linkTakeTextInts(mut r))
+  n_fu = takeCount(mut r)
+  mut file_unqualified: List<Map<str, ImportedItem>> = []
+  while file_unqualified.length() < n_fu and not r.bad:
+    now file_unqualified.push(linkTakeItems(mut r))
+  n_fw = takeCount(mut r)
+  mut file_written: List<Map<str, WrittenImport>> = []
+  while file_written.length() < n_fw and not r.bad:
+    count = takeCount(mut r)
+    mut m = Map<str, WrittenImport>()
+    let i = 0
+    while i < count and not r.bad:
+      name = takeName(mut r)
+      path = takeNames(mut r)
+      alias = takeName(mut r)
+      now m[name] = WrittenImport(path: path, alias: alias)
+      now i = i.add(1, saturate)
+    now file_written.push(m)
+  n_locals = takeCount(mut r)
+  mut locals: List<Map<str, bool>> = []
+  while locals.length() < n_locals and not r.bad:
+    now locals.push(linkTakeFlags(mut r))
+  type_params = linkTakeFlags(mut r)
+  current_fn = takeName(mut r)
+  receivers = takeNames(mut r)
+  if r.bad or r.at != data.length(): return null
+  LinkEntry(
+    key: key
+    renamed: renamed
+    names: id_names
+    const_uses: const_uses
+    takers: takers
+    call_labels: call_labels
+    reordered: reordered
+    filled_owners: filled_owners
+    filled_left_out: filled_left_out
+    added: added
+    codec_nodes: codec_nodes
+    codecs: codecs
+    marked: marked
+    scratch: LinkScratch(
+      qualified: qualified
+      unqualified: unqualified
+      file: file
+      file_qualified: file_qualified
+      file_unqualified: file_unqualified
+      file_written: file_written
+      locals: locals
+      type_params: type_params
+      current_fn: current_fn
+      receivers: receivers
+    )
+  )
+
+fn linkTakeNode(mut r: UnitReader) -> Node:
+  kind = takeName(mut r)
+  line = takeInt(mut r)
+  col = takeInt(mut r)
+  text = takeName(mut r)
+  value = takeInt(mut r)
+  data = takeBytes(mut r)
+  kids = takeInts(mut r)
+  Node(kind: kind, line: line, col: col, text: text, value: value, data: data, kids: kids)
+
+fn linkTakeNodes(mut r: UnitReader) -> List<Node>:
+  n = takeCount(mut r)
+  mut out: List<Node> = []
+  while out.length() < n and not r.bad:
+    now out.push(linkTakeNode(mut r))
+  out
+
+fn linkTakeIdTexts(mut r: UnitReader) -> List<(int, str)>:
+  n = takeCount(mut r)
+  mut out: List<(int, str)> = []
+  while out.length() < n and not r.bad:
+    id = takeInt(mut r)
+    now out.push((id, takeName(mut r)))
+  out
+
+fn linkTakeIdLists(mut r: UnitReader) -> List<(int, List<str>)>:
+  n = takeCount(mut r)
+  mut out: List<(int, List<str>)> = []
+  while out.length() < n and not r.bad:
+    id = takeInt(mut r)
+    now out.push((id, takeNames(mut r)))
+  out
+
+fn linkTakeTextInts(mut r: UnitReader) -> Map<str, int>:
+  n = takeCount(mut r)
+  mut out = Map<str, int>()
+  let i = 0
+  while i < n and not r.bad:
+    name = takeName(mut r)
+    now out[name] = takeInt(mut r)
+    now i = i.add(1, saturate)
+  out
+
+fn linkTakeItems(mut r: UnitReader) -> Map<str, ImportedItem>:
+  n = takeCount(mut r)
+  mut out = Map<str, ImportedItem>()
+  let i = 0
+  while i < n and not r.bad:
+    name = takeName(mut r)
+    module = takeInt(mut r)
+    item = takeName(mut r)
+    now out[name] = ImportedItem(module: module, name: item)
+    now i = i.add(1, saturate)
+  out
+
+fn linkTakeFlags(mut r: UnitReader) -> Map<str, bool>:
+  n = takeCount(mut r)
+  mut out = Map<str, bool>()
+  let i = 0
+  while i < n and not r.bad:
+    name = takeName(mut r)
+    now out[name] = takeBool(mut r)
+    now i = i.add(1, saturate)
+  out
+
+// How many modules link report `report` read back whole.
+fn linkKeptCount(report: LinkReport) -> int:
+  let n = 0
+  for hit in report.hits:
+    if hit: now n = n.add(1, saturate)
+  n
+
+// The link cache's side of `lsc check` (check_source.lsc): the check
+// cache's store, identity and read layer, with `LSC_LINK_CACHE`'s mode;
+// no store where the check cache has none. `CheckCache.link` is
+// `linkCacheMode`'s, read by `lsc check` (check_tool.lsc); "off" elsewhere.
+fn checkLinkCache(check: CheckCache) -> UnitCache:
+  UnitCache(
+    dir: check.dir
+    own: check.own
+    read: check.read
+    log: check.log
+    log_as: check.command
+    used: ""
+    check: check
+    lower: ""
+    lowered: []
+    link: if check.dir == "": "off" else: check.link
+  )
+
+// How `LSC_LINK_CACHE` asks a build to use the link cache: "off",
+// "verify" or "on", the default. Any other value is refused by `main`
+// before any work (lsc_switches.lsc), so a build meant to verify never
+// builds unchecked.
+fn linkCacheMode[env]() -> str:
+  mode = lscSwitchMode("LSC_LINK_CACHE")
+  if mode == "": "on" else: mode
+
+// The key an entry of module `unit` sits under in the build cache: of
+// lsc2's identity, the module's identity, its files, its first line, the
+// line each of its files starts on (`starts`, as the link takes them:
+// `unitFiles`), each file's own line count where its files have line
+// slots (`ModuleUnit.file_sizes`) and its text. A module's text is its
+// files' texts joined, so the text alone does not say where a file ends,
+// and a link renders its own calls' places by file (`callerArg`): a line
+// moved from the end of one file to the start of the next leaves the
+// text as it was and moves the starts, or, where each file has a line
+// slot of its own, the sizes and none of the starts. A hidden module
+// (modules.lsc, `hiddenModules`), which the link adds from lsc's own
+// files, sits under its name alone (`linkHiddenPrekey`). Either way the
+// link takes the entry only where its stored key is the module's
+// (`linkDecide`).
+fn linkPrekey(own: str, unit: ModuleUnit, starts: List<int>) -> str:
+  mut key = Bytes.withCapacity(unit.text.length().add(1024, saturate))
+  keyText(mut key, linkKeyVersion())
+  keyText(mut key, own)
+  keyText(mut key, "module")
+  keyText(mut key, linkUnitIdentity(unit))
+  keyTexts(mut key, unit.files)
+  keyCount(mut key, unit.first_line)
+  keyCount(mut key, starts.length())
+  for start in starts:
+    keyCount(mut key, start)
+  keyCount(mut key, unit.file_sizes.length())
+  for size in unit.file_sizes:
+    keyCount(mut key, size)
+  keyText(mut key, unit.text)
+  hash.sha256(key).finish().hex()
+
+// The line each file of unit `at` of `per_unit` starts on, as the link
+// takes them (`unitFiles`, by position in `Loaded.files` and
+// `Loaded.starts`; `startModule`); none where it has none.
+fn unitStartsAt(per_unit: List<UnitFiles>, at: int) -> List<int>:
+  (per_unit.get(at) ?: UnitFiles(names: [], starts: [])).starts
+
+fn linkHiddenPrekey(own: str, name: str) -> str:
+  mut key = Bytes.withCapacity(256)
+  keyText(mut key, linkKeyVersion())
+  keyText(mut key, own)
+  keyText(mut key, "hidden")
+  keyText(
+    mut key
+    linkUnitIdentity(
+      ModuleUnit(package: "lsc-builtin", path: [name], deps: [], files: [], text: "", first_line: 1)
+    )
+  )
+  hash.sha256(key).finish().hex()
+
+// Every hidden module a link may add (modules.lsc, `hiddenModules`).
+fn linkHiddenNames() -> List<str>:
+  mut out = ["ed25519", "proc", "stream", "fs", "grants", "random", "secret"]
+  for name in libraryNamespaces():
+    now out.push(name)
+  out
+
+// What a build read of the link cache: the reuse its link takes, and the
+// key each module's entry sits under, by the module's identity.
+struct LinkReading:
+  reuse: LinkReuse
+  prekeys: Map<str, str>
+  read_ms: int
+
+fn noLinkReading() -> LinkReading:
+  LinkReading(reuse: noLinkReuse(), prekeys: Map<str, str>(), read_ms: 0)
+
+// An entry read back: its prekey's module identity and what it decodes
+// to, or null.
+struct LinkRead:
+  identity: str
+  entry: LinkEntry | null
+
+// The entry for module `identity` under `prekey` in the cache at `dir`,
+// else in the read layer `layer`.
+fn readLinkEntry[fs.read, fs.write](
+  dir: str
+  prekey: str
+  identity: str
+  layer: str = ""
+) -> LinkRead:
+  hit <= cacheHit(dir, prekey, linkCacheVersion(), read: layer)
+  found = hit ?: return LinkRead(identity: identity, entry: null)
+  bytes <= fs.readBytes(found.program)
+  if bytes is Bytes: return LinkRead(identity: identity, entry: decodeLinkEntry(bytes))
+  LinkRead(identity: identity, entry: null)
+
+// The link cache's part of a build at `cache` of `loaded`: each module's
+// key in the cache, worked out and read in tasks, and the reuse for its
+// link. None where the build has no cache or `LSC_LINK_CACHE=off`.
+fn linkReadingFor[clock, fs.read, fs.write, task](cache: UnitCache, loaded: Loaded) -> LinkReading:
+  if cache.dir == "" or cache.link == "off": return noLinkReading()
+  started = clock.monoMs()
+  per_unit = unitFiles(loaded.units, loaded.files, loaded.starts)
+  mut keying: List<Task<str>> = []
+  let at = 0
+  for unit in loaded.units:
+    starts = unitStartsAt(per_unit, at)
+    // `--absolute-source-paths` changes how a folder dependency's
+    // module renders its calls' places (modules.lsc, `callerFiles`), so
+    // its link is keyed apart.
+    let own = if loaded.absolute_places and unit.folder_dep:
+      cache.own + "\u{0}absolute-source-paths"
+    else:
+      cache.own
+    // The program's own absolutely written files take their names from
+    // its root (modules.lsc, `ownCallerNames`), which the files as written
+    // don't fix (a `.git` made above), so the names key the link too.
+    if not loaded.absolute_places:
+      for file in unit.files:
+        if name := loaded.caller_names.get(file): now own = own + "\u{0}" + file + "\u{0}" + name
+    now keying.push(task linkPrekey(own, unit, starts))
+    now at = at.add(1, saturate)
+  keyed <= keying
+  mut prekeys = Map<str, str>()
+  let i = 0
+  for unit in loaded.units:
+    now prekeys[linkUnitIdentity(unit)] = keyed.get(i) ?: ""
+    now i = i.add(1, saturate)
+  // The loaded modules' keys are of their texts; a hidden module's is not.
+  texts = prekeys
+  for name in linkHiddenNames():
+    identity = linkUnitIdentity(
+      ModuleUnit(package: "lsc-builtin", path: [name], deps: [], files: [], text: "", first_line: 1)
+    )
+    if not prekeys.has(identity): now prekeys[identity] = linkHiddenPrekey(cache.own, name)
+  mut reading: List<Task<LinkRead>> = []
+  for identity, prekey in prekeys:
+    now reading.push(task readLinkEntry(cache.dir, prekey, identity, cache.read))
+  read <= reading
+  mut kept = Map<str, LinkEntry>()
+  for one in read:
+    if entry := one.entry: now kept[one.identity] = entry
+  LinkReading(
+    reuse: LinkReuse(
+      on: true
+      verify: cache.link == "verify"
+      own: cache.own
+      kept: kept
+      texts: texts
+    )
+    prekeys: prekeys
+    read_ms: clock.monoMs().sub(started, saturate)
+  )
+
+// What a build keeps of its link's use of the link cache (`report`): each
+// module's hit or miss on the log, each new entry stored in a task of its
+// own, the keys it read or stored for the prune (`UnitCache.linked`), and
+// under `verify` the finding, which fails the build.
+fn keepLinks[clock, fs.read, fs.write, log, task](
+  mut cache: UnitCache
+  reading: LinkReading
+  report: LinkReport
+) -> null | CompileError:
+  if not reading.reuse.on: return null
+  started = clock.monoMs()
+  if reading.reuse.verify and report.differs != "":
+    return CompileError(
+      message: f'error: lsc2\'s link cache kept another link for ${report.differs} than linking it again gives (LSC_LINK_CACHE=verify)'
+    )
+  let hits = 0
+  let i = 0
+  for name in report.names:
+    hit = report.hits.get(i) ?: false
+    if hit: now hits = hits.add(1, saturate)
+    await unitsCacheLog(cache, f'link cache ${if hit: "hit" else: "miss"} ${name}')
+    now i = i.add(1, saturate)
+  mut handles: List<Task<str | IoError>> = []
+  let bytes = 0
+  for pair in report.stores:
+    (identity, entry) = pair
+    prekey = reading.prekeys.get(identity) ?: continue
+    encoded = encodeLinkEntry(entry)
+    now bytes = bytes.add(encoded.length(), saturate)
+    no_warnings: List<str> = []
+    now handles.push(task cacheStore(cache.dir, prekey, encoded, no_warnings, linkCacheVersion()))
+  stored <= handles
+  for one in stored:
+    if one is IoError: await unitsCacheLog(cache, f'link not stored: ${one.message}')
+  mut used = cache.linked
+  for identity, prekey in reading.prekeys:
+    if reading.reuse.kept.has(identity): now used.push(prekey)
+  for pair in report.stores:
+    (identity, _) = pair
+    if prekey := reading.prekeys.get(identity): now used.push(prekey)
+  now cache.linked = used
+  // Which modules' entries the link kept, for the lowering keys' memo
+  // (lower_key_memo.lsc, `moduleKeyDigest`).
+  now cache.link_hits = report.hits
+  if reading.reuse.verify:
+    await unitsCacheLog(cache, f'link cache verify: ${report.checked} kept modules match')
+  relinked = if report.relinked: ", linked again without an unreached library module" else: ""
+  await unitsCacheLog(
+    cache
+    f'link cache read ${reading.read_ms} ms, ${hits} of ${report.names.length()} modules kept${relinked}, store of ${handles.length()} entries, ${bytes} bytes ${clock.monoMs().sub(started, saturate)} ms'
+  )
+  null
+// The audit: each field of `Linker` and how the link cache holds it. `G`,
+// `P`, `C` and `X` are those parts of the key (the file's head); `M` is
+// the module's own part (`linkDecide`, `linkModuleDigest`); `kept` is a
+// table the loop writes, whose entries an entry holds and `linkReplay`
+// writes; `scratch` is what a module's link sets for itself, which
+// `startModule` resets or `LinkScratch` keeps; `after` is read only
+// before or after the loop, never by a module's link; `fix` is read only
+// in `lsc fix`'s links, which keep nothing; `cache` is the link cache's
+// own; `refused` is a table where a module's link that adds an entry gets
+// no entry of its own (`linkDone`). tests/compiler_lsc2_link_cache.rs
+// fails while a field of `Linker` has no line here, while a `G` field is
+// not in `linkGlobalDigest`, a `P` one not in `linkPointeeDigest`, a
+// `kept` one not in `linkReplay` (or `putRenamed`, which it calls), a
+// `refused` one not in `linkDone`, or a `scratch` one neither reset by
+// `startModule` nor in `LinkScratch`. Where unsure, G.
+//
+// audit Linker.program: M (its nodes by slot, as seen; names, labels and orders by node; G its node count)
+// audit Linker.infos: G (each module's declarations' lines by name only: a link reads only its own module's lines, M)
+// audit Linker.index: M
+// audit Linker.qualified: scratch
+// audit Linker.unqualified: scratch
+// audit Linker.file_names: M (`startModule`, from the module's files)
+// audit Linker.file_starts: M (`startModule`, from the module's files)
+// audit Linker.file: scratch
+// audit Linker.file_qualified: scratch
+// audit Linker.file_unqualified: scratch
+// audit Linker.file_written: scratch
+// audit Linker.written_in: scratch (made from file_written where restored: `indexWritten`)
+// audit Linker.missing: refused
+// audit Linker.locals: scratch
+// audit Linker.type_params: scratch (also M: `startModule` leaves it)
+// audit Linker.method_names: G
+// audit Linker.rests: G
+// audit Linker.struct_fields: G
+// audit Linker.alias_targets: G
+// audit Linker.renamed: kept (M and P read it as seen; X holds an entry written out of the module's own)
+// audit Linker.renamed_ids: kept (`putRenamed` sets it with `renamed`)
+// audit Linker.ed25519: M
+// audit Linker.proc_output: M
+// audit Linker.stream: M
+// audit Linker.fs_listing: M
+// audit Linker.proc_grants: M
+// audit Linker.env_host: M
+// audit Linker.rng: M
+// audit Linker.secret: M
+// audit Linker.library: M
+// audit Linker.added: kept (M its count; M and P read the nodes as seen)
+// audit Linker.section_start: M (where the module's section of `added` began, its count as the link begins, which M holds; only the next module's start reads it, `closeAddedSection`)
+// audit Linker.section_open: M (true through every module's link; only the next module's start reads it)
+// audit Linker.sections: M (each module's section of `added` and its index, which M holds, noted as the next module's start closes it; `linkStateDiffers` holds the shadow's to the loop's)
+// audit Linker.pass: after (which pass is linking, written before each pass's modules and read only by `closeAddedSection` into `section_marks`; no module's link reads it)
+// audit Linker.section_pass: after (the pass that opened the open section, set by `startModule` and read only by `closeAddedSection` into `section_marks`)
+// audit Linker.section_marks: after (each section's pass and size beside `sections`, read only by the link patch after the link, link_patch.lsc)
+// audit Linker.takers: kept
+// audit Linker.json: G
+// audit Linker.codecs: kept (C)
+// audit Linker.codec_nodes: kept (C)
+// audit Linker.codec_source: after (`linkCodecs`)
+// audit Linker.codec_input: after (`linkCodecs`)
+// audit Linker.codec_trees: after (`linkCodecs`' `codecTreeFor`, the codecs' kept tree for the whole program, set once from `LinkReuse.codecs`)
+// audit Linker.codec_used: after (`codecTreeFor`, which only `linkCodecs` calls)
+// audit Linker.codec_prekey: after (`linkCodecs`' key of the kept codecs, made after the loop from G, P, X and lsc/json's link key: codec_kept.lsc)
+// audit Linker.web: G
+// audit Linker.route_calls: after (`linkRoutes`; a module that records one sets `route_touched`, so its link is never kept)
+// audit Linker.route_replies: after (`linkRoutes`; a module whose struct carries `@route` sets `route_touched`)
+// audit Linker.route_requests: after (`linkRoutes`)
+// audit Linker.route_touched: refused (it is what keeps the module's link out of the cache)
+// audit Linker.route_entries: after (`linkRoutes`)
+// audit Linker.route_pageds: after (`linkRoutes`; a module whose struct carries `@route` sets `route_touched`, as for `route_replies`)
+// audit Linker.route_tables: after (`linkRoutes`; the call's module set `route_touched`)
+// audit Linker.route_serves: after (`linkRoutes`; the call's module set `route_touched`)
+// audit Linker.route_eithers: after (`linkRoutes`; the call's module set `route_touched`)
+// audit Linker.located: G
+// audit Linker.places: M (only its own files' entries, which `linkPrekey` holds: their names, the module's text and first line, and each file's start)
+// audit Linker.place_starts: M (its own files' starts, which `linkPrekey` holds, `unitFiles`)
+// audit Linker.const_values: G
+// audit Linker.const_uses: kept
+// audit Linker.computed: G (its names: the walk asks only `computed.has`)
+// audit Linker.runtime_fields: after (only `linkCodecs`' `lazyDecodedDefaults`)
+// audit Linker.new_read_errors: after (only `linkCodecs`' `newReads` writes it and its `decodedByNew` reads it)
+// audit Linker.constructors: G
+// audit Linker.selfless: G
+// audit Linker.current_fn: scratch (also M)
+// audit Linker.params: G
+// audit Linker.method_params: G
+// audit Linker.call_labels: kept (M by node)
+// audit Linker.reordered: kept (M by node)
+// audit Linker.filled_owners: kept
+// audit Linker.filled_left_out: kept
+// audit Linker.param_defaults: P (each function's defaults, and the nodes they point at)
+// audit Linker.method_fns: G
+// audit Linker.block_receivers: G
+// audit Linker.receivers: scratch (also M)
+// audit Linker.renaming: G (true only in `lsc fix`'s links)
+// audit Linker.taken: fix
+// audit Linker.taken_uses: fix
+// audit Linker.taken_aliases: fix
+// audit Linker.taken_stale: fix
+// audit Linker.taken_bare: fix
+// audit Linker.relaxed_bare: G (true only in `lsc fix`'s links)
+// audit Linker.private_uses: fix
+// audit Linker.read_only: G (whether `lsc fix` writes each module, read for a refusal's help)
+// audit Linker.builtins: cache (`builtinName`'s memo of `isBuiltinName`, which a hit leaves unfilled)
+// audit Linker.bare_items: cache (`bareItems`'s index of each module's renamed items, built from `infos`, which a hit leaves unfilled)
+// audit Linker.logging: cache
+// audit Linker.wrote: cache
+//
+// Each read in a module's link of a node that can be in another module's
+// slot, and the part of the key that holds what it reads. The test fails
+// while one names no method of `Linker`.
+//
+// reach Linker.nodeAt: M (a kid of a renamed node in the slot, and each node under it, as seen; X each entry another module wrote)
+// reach Linker.leftOutArg: P (a parameter's default, which another module declares)
+// reach Linker.copyLiteralAt: P
+// reach Linker.literalKey: P
+// reach Linker.blockDefault: P (the default block's parameter names, `program.names`)

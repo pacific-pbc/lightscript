@@ -1,0 +1,486 @@
+// SSHSIG reading and checking (sshsig.lsc): against a corpus ssh-keygen
+// made (OpenSSH 9.6p1, Nov 13 2026; its private key was thrown away),
+// against our own signatures and blobs built field by field, against
+// ssh-keygen itself where /usr/bin/ssh-keygen is installed, and against a
+// seeded fuzzer of both the blob and the armor.
+//
+//   lsc test compiler/lscinstall/tests --filter sshsig
+
+import lsc/testing
+import lsc/testing.{expect, expectEqual}
+import lscinstall.{InstallError, fingerprint, keyBlob, lines, maxSignature, parseSignature, signedData, sshString, verify}
+
+const corpus_key = "AAAAC3NzaC1lZDI1NTE5AAAAIACxkboVwiTPx/AqiJHiGkdE2nCjBE5v+zgQBsGyyG5L"
+const corpus_message = "{\"schema\":1,\"tag\":\"lsc-a1a1a1a1\"}\n"
+const corpus_sig512 = "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgALGRuhXCJM/H8CqIkeIaR0TacK\nMETm/7OBAGwbLIbksAAAALbHNjLXJlbGVhc2UAAAAAAAAABnNoYTUxMgAAAFMAAAALc3No\nLWVkMjU1MTkAAABAIr5qL+1U6wCcg+O50ISPmFTwCvCKXBuUwLSDU7m3i+XmtSuuavRnGq\nKyc/WIRw11f4coyCkPPUwqaHNe78deDA==\n-----END SSH SIGNATURE-----\n"
+const corpus_sig256 = "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgALGRuhXCJM/H8CqIkeIaR0TacK\nMETm/7OBAGwbLIbksAAAALbHNjLXJlbGVhc2UAAAAAAAAABnNoYTI1NgAAAFMAAAALc3No\nLWVkMjU1MTkAAABAAY5HcCAodQKORI78rwRVz13rHNb05Q5/yZL84yegQyJs5cdGMq/3GG\nt2vCV9ZdpTu/HHUrc4RSLarZQin423DQ==\n-----END SSH SIGNATURE-----\n"
+
+// The length of an Ed25519 SSHSIG blob in the `lsc-release` namespace:
+// 6 magic + 4 version + (4 + 51) key + (4 + 11) namespace + 4 reserved
+// + (4 + 6) hash + (4 + 83) signature.
+const blob_length = 181
+
+// The 32 key bytes of an `ssh-ed25519 <base64>` blob.
+fn keyOf(blob_base64: str) -> Bytes:
+  blob = Bytes.fromBase64(blob_base64) catch Bytes()
+  blob.slice(19) ?: Bytes()
+
+// The fields of an SSHSIG blob, each settable, for blobs a test builds.
+struct Fields:
+  version: int = 1
+  key_type: str = "ssh-ed25519"
+  key: Bytes
+  namespace: Bytes
+  reserved: Bytes
+  algorithm: str = "sha512"
+  sig_type: str = "ssh-ed25519"
+  sig: Bytes
+  // Bytes after the key, or the signature, inside its own string: the
+  // outer length counts them, so only the inner end check can refuse.
+  // The hash algorithm's bytes as written, when they aren't `algorithm`'s
+  // UTF-8.
+  algorithm_raw: Bytes | null = null
+  key_extra: Bytes | null = null
+  sig_extra: Bytes | null = null
+
+fn blobOf(f: Fields) -> Bytes:
+  mut key_blob = sshString(f.key_type.bytes())
+  now key_blob.append(sshString(f.key))
+  now key_blob.append(f.key_extra ?: Bytes())
+  mut sig_blob = sshString(f.sig_type.bytes())
+  now sig_blob.append(sshString(f.sig))
+  now sig_blob.append(f.sig_extra ?: Bytes())
+  mut b = Bytes()
+  now b.pushUtf8("SSHSIG")
+  now b.pushU32Be(f.version.to(uint32, saturate))
+  now b.append(sshString(key_blob))
+  now b.append(sshString(f.namespace))
+  now b.append(sshString(f.reserved))
+  now b.append(sshString(f.algorithm_raw ?: f.algorithm.bytes()))
+  now b.append(sshString(sig_blob))
+  b
+
+// The text of a byte string: test namespaces are ASCII and may hold NUL.
+fn textOf(b: Bytes) -> str:
+  b.text() catch ""
+
+// A blob whose signature is `signer`'s real one over its own fields' signed
+// data (a sha512 digest of `message` for any algorithm name other than
+// sha256), so only the field under test can refuse it.
+fn signedFields(signer: Ed25519Key, message: Bytes, f: Fields) -> Fields:
+  digest = if f.algorithm == "sha256":
+    hash.sha256(message).finish()
+  else:
+    hash.sha512(message).finish()
+  sig = signer.sign(signedData(textOf(f.namespace), f.algorithm, digest))
+  Fields(...f, key: signer.publicKey(), sig: sig)
+
+fn baseFields(signer: Ed25519Key) -> Fields:
+  Fields(key: signer.publicKey(), namespace: "lsc-release".bytes(), reserved: Bytes(), sig: Bytes())
+
+// A blob in ssh-keygen's armor, in lines of `width`.
+fn armorWidth(blob: Bytes, width: int in 1..1000) -> str:
+  text = blob.base64()
+  mut out: List<str> = ["-----BEGIN SSH SIGNATURE-----"]
+  let at = 0
+  while at < text.length():
+    now out.push(text.slice(at, at.add(width, saturate).min(text.length())) ?: "")
+    now at = at.add(width, saturate)
+  now out.push("-----END SSH SIGNATURE-----")
+  out.join("\n") + "\n"
+
+fn armorBlob(blob: Bytes) -> str:
+  armorWidth(blob, 70)
+
+// Our own signature of `message`.
+fn ourSignature(signer: Ed25519Key, message: Bytes) -> str:
+  armorBlob(blobOf(signedFields(signer, message, baseFields(signer))))
+
+// The blob of an armored text: the base64 lines between the header and
+// the footer, decoded, or why not.
+fn blobIn(text: str) -> Bytes | testing.TestFailure:
+  all = lines(text)
+  body = all.slice(1, all.length().sub(1, saturate)) ?: []
+  decoded = Bytes.fromBase64(body.join(""))
+  if decoded is ParseError:
+    return testing.TestFailure(
+      message: f'the armor\'s base64 does not decode: ${decoded.message}'
+      at: callerLocation()
+    )
+  decoded
+
+// A fixed linear congruential sequence, so a failing fuzz case reruns the same.
+fn next(state: int) -> int:
+  state.mul(1103515245, wrap).add(12345, wrap).bitAnd(0x7fffffff)
+
+describe "sshsig":
+  it "verifies ssh-keygen's sha512 and sha256 signatures":
+    key = keyOf(corpus_key)
+    expectEqual(key.length(), 32)!
+    for text in [corpus_sig512, corpus_sig256]:
+      got = verify(text, corpus_message.bytes(), "lsc-release", [key])
+      expect(got is Bytes and got == key, debugText(got))!
+    s = parseSignature(corpus_sig256)!
+    expectEqual(s.hash_algorithm, "sha256")!
+    // What `ssh-keygen -lf` prints for the corpus key (OpenSSH 9.6p1).
+    expectEqual(fingerprint(key), "SHA256:gkkNLpQgnLEtFYp4FvYSgdaHt3PIyjOEfY/H5DthQNI")!
+
+  it "finds the signer among several keys, and refuses a signer outside them" [random]:
+    key = keyOf(corpus_key)
+    a <= ed25519.generate()!
+    b <= ed25519.generate()!
+    got = verify(
+      corpus_sig512
+      corpus_message.bytes()
+      "lsc-release",
+      [a.publicKey(), b.publicKey(), key]
+    )
+    expect(got is Bytes and got == key, debugText(got))!
+    // A real signature, by a key the list doesn't hold.
+    by_a = ourSignature(a, corpus_message.bytes())
+    outside = verify(by_a, corpus_message.bytes(), "lsc-release", [b.publicKey(), key])
+    expect(
+      outside is InstallError and outside.message.contains("not a key this installer trusts")
+      debugText(outside)
+    )!
+
+  it "refuses another message, namespace or key":
+    key = keyOf(corpus_key)
+    other = verify(corpus_sig512, (corpus_message + " ").bytes(), "lsc-release", [key])
+    expect(other is InstallError and other.message.contains("does not verify"), debugText(other))!
+    space = verify(corpus_sig512, corpus_message.bytes(), "lsc-fleet", [key])
+    expect(space is InstallError and space.message.contains("namespace"), debugText(space))!
+    mut wrong = key
+    now wrong.set(0, 1)
+    unknown = verify(corpus_sig512, corpus_message.bytes(), "lsc-release", [wrong])
+    expect(
+      unknown is InstallError and unknown.message.contains("not a key this installer trusts")
+      debugText(unknown)
+    )!
+    none = verify(corpus_sig512, corpus_message.bytes(), "lsc-release", [])
+    expect(none is InstallError, "no keys, no trust")!
+
+  it "caps a text at exactly 8192 bytes":
+    key = keyOf(corpus_key)
+    pad = maxSignature().sub(corpus_sig512.length(), saturate)
+    at_cap = corpus_sig512 + "x".repeat(pad)
+    expectEqual(at_cap.length(), maxSignature())!
+    under = verify(at_cap, corpus_message.bytes(), "lsc-release", [key])
+    expect(under is InstallError and not under.message.contains("longer than"), debugText(under))!
+    over = verify(at_cap + "x", corpus_message.bytes(), "lsc-release", [key])
+    expect(over is InstallError and over.message.contains("longer than"), debugText(over))!
+
+  it "shows a signer's namespace short and escaped in its refusal" [random]:
+    signer <= ed25519.generate()!
+    message = "m".bytes()
+    // A long namespace with a right-to-left override (U+202E) and a backtick in it.
+    weird = ("a\u{202e}b`c" + "n".repeat(5000)).bytes()
+    f = signedFields(signer, message, Fields(...baseFields(signer), namespace: weird))
+    got = verify(armorBlob(blobOf(f)), message, "lsc-release", [signer.publicKey()])
+    expect(got is InstallError, debugText(got))!
+    if got is InstallError:
+      expect(got.message.contains("a\\xe2\\x80\\xaeb\\x60c"), got.message)!
+      expect(got.message.contains("..."), got.message)!
+      expect(got.message.length() < 600, f'${got.message.length()} characters')!
+
+  it "accepts any line width ssh-keygen's armor might use, and refuses other armor":
+    key = keyOf(corpus_key)
+    blob = blobIn(corpus_sig512)!
+    // Another wrapping is the same blob: ssh-keygen reads it too.
+    widths: List<int in 1..1000> = [1, 3, 64, 76, 300]
+    for width in widths:
+      got = verify(armorWidth(blob, width), corpus_message.bytes(), "lsc-release", [key])
+      expect(got is Bytes, f'width ${width}: ${debugText(got)}')!
+    // The `==` padding on a line of its own, as a width that splits there
+    // gives it: still the same base64.
+    split = corpus_sig512.replace("deDA==\n", "deDA\n==\n")
+    alone = verify(split, corpus_message.bytes(), "lsc-release", [key])
+    expect(alone is Bytes, f'padding on its own line: ${debugText(alone)}')!
+    footer = "-----END SSH SIGNATURE-----\n"
+    for (
+      bad,
+      why
+    ) in [
+      (corpus_sig512.stripSuffix("\n") ?: "", "no last newline"),
+      (
+        corpus_sig512.replace("-----BEGIN SSH SIGNATURE-----", "-----BEGIN SIGNATURE-----"),
+        "header",
+      ),
+      (corpus_sig512.replace("\nU1NI", "\n U1NI"), "white space"),
+      (corpus_sig512.replace("deDA==", "deDB=="), "non-canonical base64"),
+      ("junk\n" + corpus_sig512, "a line before"),
+      (corpus_sig512 + footer, "a duplicated footer"),
+      (corpus_sig512 + "trailing\n", "a line after the footer"),
+      (corpus_sig512.replace("\n", "\r\n"), "CRLF line ends"),
+      (corpus_sig512.replace("TacK\n", "TacK\r\n"), "one CR inside"),
+      (corpus_sig512.replace("TacK\nMETm", "TacK\n\nMETm"), "a blank line inside"),
+      (corpus_sig512.replace("TacK\nMETm", "TacK=\nMETm"), "padding in the middle"),
+      (corpus_sig512.replace("TacK\nMETm", "TacK\n====\nMETm"), "a padding line")
+    ]:
+      got = verify(bad, corpus_message.bytes(), "lsc-release", [key])
+      expect(got is InstallError, f'refused for ${why}')!
+
+  it "refuses each field of a blob it doesn't take, though the signature is real" [random]:
+    signer <= ed25519.generate()!
+    message = "a release manifest".bytes()
+    base = baseFields(signer)
+    // The control: the builder's own fields verify.
+    good = armorBlob(blobOf(signedFields(signer, message, base)))
+    expect(verify(good, message, "lsc-release", [signer.publicKey()]) is Bytes, good)!
+    // And sha256, the other hash it takes.
+    good256 = armorBlob(blobOf(signedFields(signer, message, Fields(...base, algorithm: "sha256"))))
+    expect(verify(good256, message, "lsc-release", [signer.publicKey()]) is Bytes, good256)!
+    mut nul_space = Bytes()
+    now nul_space.pushUtf8("lsc-release")
+    now nul_space.push(0)
+    now nul_space.pushUtf8("x")
+    long_space = "n".repeat(7000).bytes()
+    real = signedFields(signer, message, base).sig
+    short_sig = real.slice(0, 63) ?: Bytes()
+    for (
+      f,
+      namespace,
+      why
+    ) in [
+      (signedFields(signer, message, Fields(...base, version: 2)), "lsc-release", "version 2"),
+      (
+        signedFields(signer, message, Fields(...base, reserved: "x".bytes())),
+        "lsc-release",
+        "reserved field",
+      ),
+      (
+        signedFields(signer, message, Fields(...base, algorithm: "sha1")),
+        "lsc-release",
+        "hash algorithm",
+      ),
+      (
+        signedFields(signer, message, Fields(...base, namespace: Bytes())),
+        "",
+        "namespace is empty",
+      ),
+      (
+        signedFields(signer, message, Fields(...base, namespace: nul_space)),
+        textOf(nul_space),
+        "NUL",
+      ),
+      (Fields(...base, sig: short_sig), "lsc-release", "not 64 bytes"),
+      // Stricter than ssh-keygen: version 0, a certificate key, and text
+      // that isn't UTF-8.
+      (signedFields(signer, message, Fields(...base, version: 0)), "lsc-release", "version 0"),
+      (
+        signedFields(
+          signer
+          message
+          Fields(...base, key_type: "ssh-ed25519-cert-v01@openssh.com")
+        ),
+        "lsc-release",
+        "public key is not ssh-ed25519",
+      ),
+      (
+        signedFields(signer, message, Fields(...base, namespace: Bytes([0x6c, 0xff, 0x73]))),
+        "lsc-release",
+        "namespace is not UTF-8",
+      ),
+      (
+        signedFields(signer, message, Fields(...base, algorithm_raw: Bytes([0x73, 0xff]))),
+        "lsc-release",
+        "hash algorithm",
+      ),
+      (
+        signedFields(signer, message, Fields(...base, key_type: "ssh-rsa")),
+        "lsc-release",
+        "public key is not ssh-ed25519",
+      ),
+      (
+        signedFields(signer, message, Fields(...base, sig_type: "rsa-sha2-512")),
+        "lsc-release",
+        "signature is not ssh-ed25519",
+      ),
+      (
+        signedFields(signer, message, Fields(...base, namespace: long_space)),
+        textOf(long_space),
+        "longer than",
+      ),
+      // A real sha512 signature relabelled sha256, and the reverse.
+      (
+        Fields(...base, algorithm: "sha256", sig: signedFields(signer, message, base).sig),
+        "lsc-release",
+        "does not verify",
+      ),
+      (
+        Fields(
+          ...base
+          sig: signedFields(signer, message, Fields(...base, algorithm: "sha256")).sig
+        ),
+        "lsc-release",
+        "does not verify",
+      ),
+      // A byte after the key, and after the signature, inside their strings.
+      (
+        signedFields(signer, message, Fields(...base, key_extra: "x".bytes())),
+        "lsc-release",
+        "public key is not 32 bytes",
+      ),
+      (
+        Fields(...signedFields(signer, message, base), sig_extra: "x".bytes()),
+        "lsc-release",
+        "signature is not 64 bytes",
+      )
+    ]:
+      text = armorBlob(blobOf(f))
+      got = verify(text, message, namespace, [signer.publicKey()])
+      expect(got is InstallError and got.message.contains(why), f'${why}: ${debugText(got)}')!
+
+  it "verifies its own signatures and refuses each altered byte" [random]:
+    signer <= ed25519.generate()!
+    message = "a release manifest".bytes()
+    text = ourSignature(signer, message)
+    expect(verify(text, message, "lsc-release", [signer.publicKey()]) is Bytes, text)!
+    blob = blobIn(text)!
+    expectEqual(blob.length(), blob_length)!
+    expect(
+      verify(armorBlob(blob), message, "lsc-release", [signer.publicKey()]) is Bytes
+      "the blob re-armored"
+    )!
+    let i = 0
+    let tried = 0
+    while i < blob.length():
+      mut changed = blob
+      now changed.set(i, (int(blob.get(i) ?: 0) + 1).to(uint8, wrap))
+      bad = armorBlob(changed)
+      expect(
+        verify(bad, message, "lsc-release", [signer.publicKey()]) is InstallError
+        f'byte ${i} altered'
+      )!
+      now tried = tried.add(1, saturate)
+      now i = i.add(1, saturate)
+    expectEqual(tried, blob_length)!
+
+  it "never accepts what a seeded fuzzer makes of a good blob":
+    // The corpus signature, so a reported case reproduces byte for byte.
+    key = keyOf(corpus_key)
+    message = corpus_message.bytes()
+    good = blobIn(corpus_sig512)!
+    expectEqual(good.length(), blob_length)!
+    expect(verify(armorBlob(good), message, "lsc-release", [key]) is Bytes, "the start verifies")!
+    let state = 20261113
+    size = good.length()
+    if size == 0:
+      expect(false, "the good blob is empty")!
+      return null
+    let n = 0
+    let changed_cases = 0
+    while n < 3000:
+      now state = next(state)
+      let mut b = good
+      kind = state % 4
+      at = (state / 4) % size
+      if kind == 0:
+        now b.set(at, (state / 64).bitAnd(0xff).to(uint8, wrap))
+      elif kind == 1:
+        now b = good.slice(0, at) ?: Bytes()
+      elif kind == 2:
+        now b.push((state / 64).bitAnd(0xff).to(uint8, wrap))
+      else:
+        // A length field made huge.
+        now b.set(at, 0xff)
+      if b != good:
+        now changed_cases = changed_cases.add(1, saturate)
+        got = verify(armorBlob(b), message, "lsc-release", [key])
+        expect(got is InstallError, f'fuzz case ${n} (kind ${kind} at ${at}) was accepted')!
+      now n = n.add(1, saturate)
+    // Nearly every case changes the blob; a few set a byte to its own value.
+    expect(changed_cases > 2900, f'only ${changed_cases} cases changed the blob')!
+
+  it "never accepts what a seeded fuzzer makes of good armor":
+    key = keyOf(corpus_key)
+    message = corpus_message.bytes()
+    text = corpus_sig512
+    expect(verify(text, message, "lsc-release", [key]) is Bytes, text)!
+    chars = text.bytes()
+    size = chars.length()
+    if size == 0:
+      expect(false, "the armor is empty")!
+      return null
+    let state = 1113
+    let n = 0
+    while n < 2000:
+      now state = next(state)
+      at = (state / 2) % size
+      old = int(chars.get(at) ?: 0)
+      // A printable ASCII byte other than the old one and other than `\n`:
+      // a newline only re-wraps, which ssh-keygen accepts too.
+      let b = 0x20 + (state / 4096) % 95
+      if b == old: now b = (if old == 0x7e: 0x20 else: old + 1)
+      if old != 0x0a:
+        mut changed = chars
+        now changed.set(at, b.to(uint8, wrap))
+        got = verify(textOf(changed), message, "lsc-release", [key])
+        expect(got is InstallError, f'armor fuzz case ${n} (byte ${at} to ${b}) was accepted')!
+      now n = n.add(1, saturate)
+
+  it "agrees with ssh-keygen both ways, where it is installed" [fs, log, proc, random]:
+    there <= fs.exists("/usr/bin/ssh-keygen")
+    if not (there catch false):
+      _ <= log.err(
+        "sshsig: SKIPPED the ssh-keygen cross-check: /usr/bin/ssh-keygen is not installed"
+      )
+      return null
+    made <= fs.makeTempDir("sshsig-test-")
+    dir = made!
+    // The folder goes on every path, a failure's included.
+    checked <= crossCheck(dir)
+    _ <= fs.removeTree(dir)
+    checked!
+
+// The two-way check against ssh-keygen, in `dir`.
+fn crossCheck[fs, proc, random](dir: str) -> null | testing.Failure | IoError:
+  signer <= ed25519.generate()
+  if signer is IoError: return signer
+  message = "{\"tag\":\"lsc-b2b2b2b2\"}\n".bytes()
+  await fs.writeBytes(dir + "/m.json", message)!
+  await fs.writeText(dir + "/m.json.sig", ourSignature(signer, message))!
+  await fs.writeText(
+    dir + "/allowed",
+    "release ssh-ed25519 " + keyBlob(signer.publicKey()).base64() + "\n"
+  )!
+  // ssh-keygen checks ours.
+  ran <= proc.output(
+    "/usr/bin/ssh-keygen"
+    args: [
+      "-Y"
+      "verify"
+      "-f",
+      dir + "/allowed"
+      "-I"
+      "release"
+      "-n"
+      "lsc-release"
+      "-s",
+      dir + "/m.json.sig"
+    ]
+    input: message
+    timeout_ms: 30000
+  )
+  out = ran!
+  expect(out.status == 0, out.stderr.textLossy() + out.stdout.textLossy())!
+  // We check ssh-keygen's, from a key it makes now.
+  await fs.writeBytes(dir + "/m2.json", message)!
+  made_key <= proc.output(
+    "/usr/bin/ssh-keygen"
+    args: ["-q", "-t", "ed25519", "-N", "", "-C", "t", "-f", dir + "/k"]
+    timeout_ms: 30000
+  )
+  expectEqual(made_key!.status, 0)!
+  signed <= proc.output(
+    "/usr/bin/ssh-keygen"
+    args: ["-q", "-Y", "sign", "-f", dir + "/k", "-n", "lsc-release", dir + "/m2.json"]
+    timeout_ms: 30000
+  )
+  expectEqual(signed!.status, 0)!
+  pub_text <= fs.readTextStrict(dir + "/k.pub")
+  key = keyOf((pub_text!.split(" ")).get(1) ?: "")
+  sig_text <= fs.readTextStrict(dir + "/m2.json.sig")
+  got = verify(sig_text!, message, "lsc-release", [key])
+  expect(got is Bytes, debugText(got))!
+  null

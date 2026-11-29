@@ -1,0 +1,790 @@
+// Closures on the typed
+// path (N9).
+//
+// A closure is 16 bytes: its function's address, then its environment's.
+// The environment is a heap buffer (heap.lsc's `alloc`) whose data holds
+// each capture, in the order of their names, copied in as the literal
+// runs; a closure that captures nothing has none. A closure captures only
+// constants, so the copy is all it needs. Each copy is retained,
+// as any place that holds a value retains what it holds. The
+// environment counts its references, as a list's buffer does:
+// each place that holds the closure holds one (`holdsBuffer`,
+// `countRefs`, lower_lists.lsc), and at the last release the heap
+// runs `closure.drops`, which releases what the captures hold,
+// and frees it (`lowerClosureDrops`; heap.lsc, `releaseOps`).
+//
+// Each literal is a function of its own, made as the program is lowered
+// (lower_equality.lsc's `madeFunction`, kind "closure", whose `ty` is the
+// literal's node). It takes the environment, then its arguments, then its
+// result's address where that is an aggregate, and copies each capture out
+// of the environment into a slot of its own as it starts (bind.lsc's
+// `bindClosure` gives the slots). An argument is lent, as to any function.
+
+import codegen
+
+// A closure literal's function: the types it takes and returns, each
+// capture's type, the slot count of its frame, and each capture's slot
+// around the literal and in the closure's own frame, in the environment's
+// order; and the count of capability values its environment carries
+// after the captures (`closedCapabilities`; bind.lsc, `closingCount`),
+// and which of them are a `mem`'s, as a mask (`mems`, lower_io.lsc,
+// `memMask`).
+struct ClosureFrame:
+  params: List<int>
+  result: int
+  captures: List<int>
+  slots: int
+  outer: List<int>
+  inner: List<int>
+  caps: int
+  mems: int
+
+// The bytes a capture of type `ty` takes in an environment: whole words.
+fn captureBytes(facts: TypeFacts, ty: int) -> int:
+  sizeOf(facts, ty).add(7, saturate) / 8 * 8
+
+// The frame of the closure literal whose type is `ty`. A closure whose
+// type, or a type in its frame, has no layout is refused. The checker
+// leaves a closure's parameters open until its first call, so the type
+// of a closure that returns or captures one it has not called yet holds a
+// type parameter; a closure is 16 bytes whatever it takes, so that type
+// has a layout (layout.lsc, `shapes`). The literal's own parameters and
+// result are its types at its last call (typer.lsc, `specializeClosure`).
+fn frameOfClosure(facts: TypeFacts, ty: int) -> ClosureFrame | codegen.CodegenError:
+  frame = closureFrameOf(facts, ty) ?: return codegen.missing("a closure's frame")
+  for part in frameTypes(ty, frame):
+    if not facts.shapes.has(part): return codegen.CodegenError(message: openClosure())
+  frame
+
+// The frame of a closure of type `ty`: its literal's, or, where the
+// literal is one that a block call's region copies, which no code binds,
+// the frame of a copy of that type (bind.lsc, `bindClosure`).
+fn closureFrameOf(facts: TypeFacts, ty: int) -> ClosureFrame | null:
+  facts.closures.get(facts.env.info(ty).closure) ?: facts.copied_closures.get(ty)
+
+// The frame of closure literal `id`, whose type is `ty`. A copy of a
+// literal in a block call's region (inline.lsc) has a frame of its own,
+// whose captures are the copy's, while its type names the literal it
+// copies (bind.lsc, `bindClosure`).
+fn frameOfLiteral(facts: TypeFacts, id: int, ty: int) -> ClosureFrame | codegen.CodegenError:
+  frame = facts.closures.get(id) ?: return frameOfClosure(facts, ty)
+  for part in frameTypes(ty, frame):
+    if not facts.shapes.has(part): return codegen.CodegenError(message: openClosure())
+  frame
+
+// The types a closure of type `ty` with frame `frame` lays out: its own,
+// its result's, and each parameter's and capture's.
+fn frameTypes(ty: int, frame: ClosureFrame) -> List<int>:
+  mut types = [ty, frame.result]
+  for part in frame.params:
+    now types.push(part)
+  for part in frame.captures:
+    now types.push(part)
+  types
+
+// lsc2's refusal of a closure whose type holds a type parameter.
+fn openClosure() -> str:
+  gapText("lsc2 has no closure of a type the checker leaves open yet")
+
+// Literal `id`: its environment, then the 16 bytes that are the closure.
+// The environment holds each capture, then each capability value the
+// literal carries (`closedCapabilities`), as a copy of its own.
+fn lowerClosure(
+  mut l: Lowering
+  facts: TypeFacts
+  id: int
+) -> codegen.Operand | codegen.CodegenError:
+  closure_ty = facts.types.get(id) ?: tyNever()
+  frame = frameOfLiteral(facts, id, closure_ty)!
+  mark = l.values
+  index = madeFunction(mut l, "closure", id)
+  caps = closedCapabilities(l, frame)!
+  // A split's link goes in as it is, so a closure that holds one must not
+  // outlive the frame that holds the link (`closureMayEscape`).
+  if l.splits and frame.mems != 0 and closureMayEscape(l, facts, id):
+    return codegen.CodegenError(message: escapingSplit())
+  let environment: codegen.Operand = lit(0)
+  if frame.captures.length() > 0 or caps.length() > 0:
+    // the code that copies and releases a closure value counts its
+    // environment only where its type's frame holds one
+    // (`capturesAny`), so an environment that the type's frame does not
+    // count, or a type with no frame, would leak: refuse it instead.
+    if not capturesAny(facts, closure_ty):
+      return codegen.CodegenError(
+        message: gapText(
+          "lsc2 has no closure yet whose environment its type's frame does not count"
+        )
+      )
+    let bytes = caps.length().mul(8, saturate)
+    for ty in frame.captures:
+      now bytes = bytes.add(captureBytes(facts, ty), saturate)
+    buffer = now l.value()
+    now l.add(
+      codegen.Call(dst: buffer, callee: l.helpers.add(allocHelper(), saturate), args: [lit(bytes)])
+    )
+    let offset = headerBytes()
+    let i = 0
+    for ty in frame.captures:
+      captured = frame.outer.get(i) ?: 0
+      storeInto(mut l, facts, buffer, offset, ty, captured, ty)!
+      keepUnless(mut l, facts, false, buffer, offset, ty)
+      now offset = offset.add(captureBytes(facts, ty), saturate)
+      now i = i.add(1, saturate)
+    let at = 0
+    for cap in caps:
+      held = l.values
+      // Design call: a `mem` value is a split's link, shared and not
+      // copied, so what the closure's requests take stays one count
+      // (`lowerCapabilityCopy` would copy its counter); each other value
+      // is a copy of the closure's own, as in a program that does not
+      // split, so it holds its narrowing for as long as it lives.
+      owned = if memBit(frame.mems, at): cap else: copiedCapability(mut l, cap)
+      now at = at.add(1, saturate)
+      now l.add(codegen.Store(addr: buffer, offset: offset, value: owned, width: 8))
+      now l.release(held)
+      now offset = offset.add(8, saturate)
+    setEnvironmentDrops(mut l, facts, buffer, id, frame)
+    now environment = buffer
+  code = now l.value()
+  now l.add(codegen.FuncAddr(dst: code, callee: index))
+  v = areaFor(mut l, facts, closure_ty)
+  now l.add(codegen.Store(addr: v, offset: 0, value: code, width: 8))
+  now l.add(codegen.Store(addr: v, offset: 8, value: environment, width: 8))
+  settle(mut l, mark, v)
+
+// The capability values that a closure literal, whose frame is `frame`,
+// made in the body being walked carries in its environment, after its
+// captures: the body's own, where its function takes their values, each
+// copied as the literal runs (lower_generators.lsc, `copiedCapability`)
+// and released by `closure.drops`, so the closure holds the narrowing
+// for as long as it lives. bind.lsc counts them for the frame
+// (lower_io.lsc, `closingCount`; bind.lsc, `bind`), so that
+// `holdsBuffer` counts an environment that holds only them. None where
+// the function holds each capability whole: the closure holds them
+// whole too (lower_equality.lsc, `madeFunction`). None in a generator's
+// body, whose bindings keep their references: a call in such a closure
+// that passes a capability is refused (lower_io.lsc,
+// `passedCapabilities`). In a program that splits `mem`, a `mem` value
+// goes in as it is, the split's link, which a copy would not share
+// (`lowerClosure`), and every other one is copied. In a block call's
+// region, the region's values, which a call that lists its own may give
+// whole (bind.lsc, `regionClosing`): the environment holds their nulls,
+// which copy and release as nothing. A body whose values are not the
+// count is refused, rather than carry the wrong ones.
+fn closedCapabilities(
+  l: Lowering
+  frame: ClosureFrame
+) -> List<codegen.Operand> | codegen.CodegenError:
+  if frame.caps == 0: return []
+  held = l.caps ?: []
+  if held.length() != frame.caps:
+    return codegen.CodegenError(
+      message: gapText("lsc2 has no capability values for a closure here yet")
+    )
+  held
+
+// Literal `id`'s function, made function `index`: each capture into its
+// slot, then the body.
+fn lowerClosureBody(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  id: int
+) -> null | codegen.CodegenError:
+  frame = facts.closures.get(id) ?: return codegen.missing("a closure's frame")
+  body = (l.nodes.get(id) ?: noNode()).kids.get(0) ?: -1
+  let params = frame.params.length().add(1, saturate)
+  now l.func = index
+  now l.result = frame.result
+  now l.area = 0
+  now l.sret = -1
+  now l.work = -1
+  now l.owned = Map<int, bool>()
+  now l.held = []
+  now l.pins = []
+  now l.counted = Map<int, bool>()
+  now l.body = body
+  // A closure takes no permit (the checker keeps them out).
+  now l.permit_call = -1
+  now l.permit_passes = Map<int, int>()
+  if isAggregate(facts, frame.result):
+    now l.sret = params
+    now params = params.add(1, saturate)
+  now l.slots = frame.slots
+  now l.values = frame.slots
+  now l.most = frame.slots
+  now l.kept = frame.slots
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  // The environment is slot 0.
+  let offset = headerBytes()
+  let i = 0
+  for ty in frame.captures:
+    mark = l.values
+    value = loadFrom(mut l, facts, 0, offset, ty)
+    now l.add(codegen.Copy(dst: frame.inner.get(i) ?: 0, src: value))
+    now l.release(mark)
+    now offset = offset.add(captureBytes(facts, ty), saturate)
+    now i = i.add(1, saturate)
+  // The capability values the environment carries after the captures
+  // (`closedCapabilities`), which the body's calls pass.
+  if frame.caps > 0:
+    mut held: List<codegen.Operand> = []
+    while held.length() < frame.caps:
+      cap = now l.value()
+      now l.add(codegen.Load(dst: cap, addr: 0, offset: offset, width: 8, signed: false))
+      now held.push(cap)
+      now offset = offset.add(8, saturate)
+    now l.caps = held
+  // A closure joins the tasks it starts as it returns, where a scheduler
+  // runs (lower_tasks.lsc), unless its result holds a
+  // task: then its caller's scope does (`handsUp`).
+  if l.exports.has("lsc_task_mark"):
+    openTasks(mut l)!
+    now l.hands_up = handsUpHere(l, facts, frame.result)
+  startUnwinding(mut l, true)
+  // a parameter whose fields the body changes gets a copy of its own
+  // (lower_moves.lsc, `closureCopies`).
+  closureCopies(mut l, facts, id, frame)!
+  body_frame = bodyFrame(l)
+  result = lowerNode(mut l, body_frame, body)!
+  returnValue(mut l, result, body)!
+  finishMade(mut l, index, params, enter)
+
+// A call of the closure at `closure`, of type `ty`, with `args`: its
+// function takes the environment, then each argument as the literal's
+// parameter, then, for an aggregate result, a frame area for it. The
+// closure is evaluated before the arguments, and a copy of it holds a
+// reference to its environment until the call ends:
+// an argument may drop the closure's last other
+// reference. A pin holds the copy, so a `return`,
+// `break` or `continue` in an argument releases it
+// too (`releasePins`, lower_frees.lsc).
+fn callClosure(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  closure: codegen.Operand
+  ty: int
+  args: List<int>
+) -> codegen.Operand | codegen.CodegenError:
+  frame = frameOfClosure(facts, ty)!
+  let callee = closure
+  if frees(l) and holdsBuffer(facts, ty):
+    at = l.area
+    copy = areaFor(mut l, facts, ty)
+    now l.add(codegen.CopyBytes(to: copy, from: closure, bytes: lit(sizeOf(facts, ty))))
+    countRefs(mut l, facts, copy, ty, 1)
+    pin(mut l, facts, at, ty)
+    now callee = copy
+  call = startClosureCall(mut l, facts, callee, frame)
+  operands = lowerOperands(mut l, f, args)!
+  mut froms: List<int> = []
+  let i = 0
+  for arg in args:
+    now froms.push(typeOfNode(facts, l.nodes, arg) ?: frame.params.get(i) ?: tyNever())
+    now i = i.add(1, saturate)
+  endClosureCall(mut l, facts, frame, call, operands, froms)
+
+// A call of a closure begun: the first temporary it used, the area of
+// its aggregate result or -1, and the values that hold the closure's
+// function and environment.
+struct ClosureCall:
+  mark: int
+  result: int
+  code: int
+  environment: int
+
+// The start of a call of the closure at `closure`, whose frame is
+// `frame`: its result's area, then its function and environment, loaded
+// before its arguments are evaluated.
+fn startClosureCall(
+  mut l: Lowering
+  facts: TypeFacts
+  closure: codegen.Operand
+  frame: ClosureFrame
+) -> ClosureCall:
+  mark = l.values
+  result = if isAggregate(facts, frame.result): areaFor(mut l, facts, frame.result) else: -1
+  code = now l.value()
+  environment = now l.value()
+  now l.add(codegen.Load(dst: code, addr: closure, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Load(dst: environment, addr: closure, offset: 8, width: 8, signed: false))
+  ClosureCall(mark: mark, result: result, code: code, environment: environment)
+
+// The end of call `call`: each of `operands`, of the types `froms`, made
+// its parameter's type, then the call. The boxes that the operands'
+// `coerce` makes are released once it returns, as `lowerTypedCall`
+// releases them (lower_families.lsc, `releaseArgumentBoxes`). Until Nov
+// 13 2026 none was: 4 blocks live per call that boxed a new error member
+// (tests/compiler_lsc2_n9/frees-family-calls.lsc).
+fn endClosureCall(
+  mut l: Lowering
+  facts: TypeFacts
+  frame: ClosureFrame
+  call: ClosureCall
+  operands: List<codegen.Operand>
+  froms: List<int>
+) -> codegen.Operand | codegen.CodegenError:
+  mut passed: List<codegen.Operand> = [call.environment]
+  mut boxes: List<ArgumentBox> = []
+  let i = 0
+  for operand in operands:
+    to = frame.params.get(i) ?: tyNever()
+    from = froms.get(i) ?: to
+    converted = coerce(mut l, facts, operand, from, to)!
+    if frees(l) and coercionBoxes(facts, from, to):
+      now boxes.push(ArgumentBox(converted: converted, source: operand, from: from, to: to))
+    now passed.push(converted)
+    now i = i.add(1, saturate)
+  if call.result >= 0:
+    now passed.push(call.result)
+    now l.add(codegen.CallAddr(dst: call.result, target: call.code, args: passed))
+    releaseArgumentBoxes(mut l, facts, boxes)
+    now l.release(call.result.add(1, saturate))
+    return call.result
+  if boxes.length() > 0:
+    // The boxes are read after the call, so the result takes a value past
+    // them, and moves to the call's first temporary after.
+    v = now l.value()
+    now l.add(codegen.CallAddr(dst: v, target: call.code, args: passed))
+    releaseArgumentBoxes(mut l, facts, boxes)
+    return settle(mut l, call.mark, v)
+  now l.release(call.mark)
+  v = now l.value()
+  now l.add(codegen.CallAddr(dst: v, target: call.code, args: passed))
+  v
+
+// `f(x)` of a closure-typed binding, or `(e)(x)` of a closure: null for
+// another call.
+fn lowerClosureCall(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  mark = l.values
+  if node.kind == "call":
+    if not l.checked.slots.has(id): return null
+    ty = facts.declared.get(id) ?: return null
+    if kindOf(facts, ty) != "closure": return null
+    return callClosure(mut l, f, facts, l.slotOf(id), ty, node.kids)
+  callee = node.kids.get(0) ?: -1
+  ty = facts.types.get(callee) ?: return null
+  if kindOf(facts, ty) != "closure": return null
+  closure = lowerNode(mut l, f, callee)!
+  called = callClosure(mut l, f, facts, closure, ty, node.kids.slice(1, node.kids.length()) ?: [])!
+  settle(mut l, mark, called)
+
+// `xs.map(f)`: a new list of `f` of
+// each element, in order. The list is
+// evaluated first, then the closure.
+fn lowerMap(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  list_id = node.kids.get(0) ?: -1
+  closure_id = node.kids.get(1) ?: -1
+  element = listElementOf(facts, facts.types.get(list_id) ?: tyNever())
+  ty = facts.types.get(id) ?: tyNever()
+  produced = listElementOf(facts, ty)
+  closure_ty = facts.types.get(closure_id) ?: tyNever()
+  frame = frameOfClosure(facts, closure_ty)!
+  mark = l.values
+  v = areaFor(mut l, facts, ty)
+  list = lowerNode(mut l, f, list_id)!
+  closure = lowerNode(mut l, f, closure_id)!
+  // S1-13: with a closure that can wait, the loop ends early once the task
+  // must stop, and the list holds the items made so far (lower_cancel.lsc).
+  stops = l.unwind and closureWaits(l, facts, closure_ty)
+  callee = literalCallee(mut l, closure_id)
+  buffer = mappedUntil(mut l, facts, list, closure, element, produced, frame, stops, callee)!
+  length = now l.value()
+  if stops:
+    now l.add(codegen.Load(dst: length, addr: buffer, offset: 32, width: 8, signed: false))
+  else:
+    now l.add(codegen.Load(dst: length, addr: list, offset: 8, width: 8, signed: false))
+  now l.add(codegen.Store(addr: v, offset: 0, value: buffer, width: 8))
+  now l.add(codegen.Store(addr: v, offset: 8, value: length, width: 8))
+  now l.release(v.add(1, saturate))
+  v
+
+// `xs.filter(f)`, `find`, `findIndex`, `any`, `all` and `count` (stdlib
+// S1-06): as in `map`, the closure runs on the elements in
+// order, in the calling task, each lent to it, and the loop
+// stops at the first element that settles the answer. `filter`
+// pushes each element it keeps, retained, on a new list, as
+// `push` does (`pushOn`), so the result holds room for what it
+// keeps, not for the whole input; `find` gives the element as
+// `xs.get(i)` does (`elementResult`). The made function of the
+// closure literal at node `closure_id`, the one whose address
+// `lowerClosure` stores in the closure value, so that a loop
+// calls it by name and the inliner can take its body in; -1
+// where the closure is any other value, as a binding, called
+// through its code word. Call after lowering the closure node.
+fn literalCallee(mut l: Lowering, closure_id: int) -> int:
+  if (l.nodes.get(closure_id) ?: noNode()).kind != "closure": return -1
+  madeFunction(mut l, "closure", closure_id)
+
+fn listPredicate(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  m = node.text
+  list_id = node.kids.get(0) ?: -1
+  closure_id = node.kids.get(1) ?: -1
+  list_ty = facts.types.get(list_id) ?: tyNever()
+  element = listElementOf(facts, list_ty)
+  ty = facts.types.get(id) ?: tyNever()
+  frame = frameOfClosure(facts, facts.types.get(closure_id) ?: tyNever())!
+  // S1-13: with a closure that can wait, the loop ends once the task must
+  // stop, with the answer so far (lower_cancel.lsc).
+  stops = l.unwind and closureWaits(l, facts, facts.types.get(closure_id) ?: tyNever())
+  mark = l.values
+  // What an empty list gives: an empty list, null, -1 (for null), false,
+  // true or 0.
+  kept = if m == "filter": areaFor(mut l, facts, ty) else: -1
+  list = lowerNode(mut l, f, list_id)!
+  closure = lowerNode(mut l, f, closure_id)!
+  callee = literalCallee(mut l, closure_id)
+  answer = now l.value()
+  let start = 0
+  if m == "findIndex": now start = -1
+  if m == "all": now start = 1
+  if m == "find":
+    now l.add(codegen.Copy(dst: answer, src: coerce(mut l, facts, nothing(), tyNull(), ty)!))
+  else:
+    now l.add(codegen.Copy(dst: answer, src: lit(start)))
+  source = now l.value()
+  length = now l.value()
+  now l.add(codegen.Load(dst: source, addr: list, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Load(dst: length, addr: list, offset: 8, width: 8, signed: false))
+  code = now l.value()
+  environment = now l.value()
+  now l.add(codegen.Load(dst: code, addr: closure, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Load(dst: environment, addr: closure, offset: 8, width: 8, signed: false))
+  i = now l.value()
+  now l.add(codegen.Copy(dst: i, src: lit(0)))
+  top = now l.fresh()
+  done = now l.fresh()
+  step = now l.fresh()
+  now l.add(codegen.Place(label: top))
+  turn = l.values
+  more = compared(mut l, "<", i, length)
+  now l.add(codegen.Branch(cond: more, label: done, when: false))
+  at = elementAt(mut l, source, i, sizeOf(facts, element))
+  value = loadFrom(mut l, facts, at, 0, element)
+  arg = coerce(mut l, facts, value, element, frame.params.get(0) ?: element)!
+  hit = now l.value()
+  if callee >= 0:
+    now l.add(codegen.Call(dst: hit, callee: callee, args: [environment, arg]))
+  else:
+    now l.add(codegen.CallAddr(dst: hit, target: code, args: [environment, arg]))
+  // A box that `coerce` made of the element goes once the closure returns,
+  // before either way on (lower_families.lsc, `releaseUsedBox`).
+  releaseUsedBox(mut l, facts, arg, value, element, frame.params.get(0) ?: element)
+  if stops: stopTo(mut l, done)
+  // `all` settles at the first element the closure rejects; the others at
+  // the first it accepts.
+  now l.add(codegen.Branch(cond: hit, label: step, when: m == "all"))
+  if m == "filter":
+    pushOn(mut l, facts, kept, ty, loadFrom(mut l, facts, at, 0, element), element, false)!
+  elif m == "count":
+    now l.add(codegen.Arith(dst: answer, op: "+", a: answer, b: lit(1)))
+  else:
+    if m == "find":
+      now l.add(codegen.Copy(dst: answer, src: elementResult(mut l, facts, at, element, ty)!))
+    elif m == "findIndex":
+      now l.add(codegen.Copy(dst: answer, src: i))
+    else:
+      now l.add(codegen.Copy(dst: answer, src: lit(if m == "any": 1 else: 0)))
+    now l.release(turn)
+    now l.add(codegen.Jump(label: done))
+  now l.add(codegen.Place(label: step))
+  now l.release(turn)
+  now l.add(codegen.Arith(dst: i, op: "+", a: i, b: lit(1)))
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: done))
+  if m == "filter": return settle(mut l, mark, kept)
+  if m != "findIndex": return settle(mut l, mark, answer)
+  // `int | null`: the index, or null for -1.
+  out = now l.value()
+  absent = now l.fresh()
+  end = now l.fresh()
+  missing = compared(mut l, "<", answer, lit(0))
+  now l.add(codegen.Branch(cond: missing, label: absent, when: true))
+  now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, answer, tyInt(), ty)!))
+  now l.release(out.add(1, saturate))
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: absent))
+  now l.add(codegen.Copy(dst: out, src: coerce(mut l, facts, nothing(), tyNull(), ty)!))
+  now l.add(codegen.Place(label: end))
+  settle(mut l, mark, out)
+
+// The buffer of a new list of elements of type `produced`: the closure at
+// `closure`, whose function is `frame`'s, of each element of type
+// `element` of the list whose 16 bytes are at `list`, in order. Each
+// result is the new list's to hold, and goes as its buffer is freed
+// (`setDrops`).
+fn mapped(
+  mut l: Lowering
+  facts: TypeFacts
+  list: codegen.Operand
+  closure: codegen.Operand
+  element: int
+  produced: int
+  frame: ClosureFrame
+) -> codegen.Operand | codegen.CodegenError:
+  mappedUntil(mut l, facts, list, closure, element, produced, frame, false, -1)
+
+// As `mapped`; where `stops`, the loop ends once the task must stop, and
+// the buffer holds the results so far (`stopTo`, lower_cancel.lsc).
+fn mappedUntil(
+  mut l: Lowering
+  facts: TypeFacts
+  list: codegen.Operand
+  closure: codegen.Operand
+  element: int
+  produced: int
+  frame: ClosureFrame
+  stops: bool
+  callee: int
+) -> codegen.Operand | codegen.CodegenError:
+  source = now l.value()
+  length = now l.value()
+  now l.add(codegen.Load(dst: source, addr: list, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Load(dst: length, addr: list, offset: 8, width: 8, signed: false))
+  size = sizeOf(facts, produced)
+  bytes = now l.value()
+  now l.add(codegen.Arith(dst: bytes, op: "*", a: length, b: lit(size)))
+  buffer = now l.value()
+  now l.add(
+    codegen.Call(dst: buffer, callee: l.helpers.add(allocHelper(), saturate), args: [bytes])
+  )
+  code = now l.value()
+  environment = now l.value()
+  now l.add(codegen.Load(dst: code, addr: closure, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Load(dst: environment, addr: closure, offset: 8, width: 8, signed: false))
+  let count = -1
+  if stops: now count = now l.value()
+  mapRange(
+    mut l
+    facts
+    MapRange(
+      source: source
+      buffer: buffer
+      code: code
+      environment: environment
+      from: lit(0)
+      to: length
+      element: element
+      produced: produced
+      frame: frame
+      count: count
+      callee: callee
+    )
+  )!
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: if stops: count else: length, width: 8))
+  setDrops(mut l, facts, buffer, produced)
+  buffer
+
+// What `mapRange` maps: the elements from index `from` to `to` of type
+// `element` at `source`, through the closure whose function is `frame`'s,
+// at `code` with `environment`, into `buffer`'s places as `produced`.
+struct MapRange:
+  source: codegen.Operand
+  buffer: codegen.Operand
+  code: codegen.Operand
+  environment: codegen.Operand
+  from: codegen.Operand
+  to: codegen.Operand
+  element: int
+  produced: int
+  frame: ClosureFrame
+  // S1-13: where it is a value, not -1, the loop ends once the task must
+  // stop, and the value holds the count of results made (`stopTo`).
+  count: int
+  // The closure's own function where the closure is a literal at the
+  // call, as in `xs.map(x => x * 2)`, which each element calls directly,
+  // so that the inliner may take its body into the loop; else -1, and
+  // each element calls the function at `code`.
+  callee: int = -1
+
+// `range.frame`'s closure of each element of `range`, in order, each
+// result stored at its index's place in `range.buffer`, which holds it
+// (`mapped`, and lower_tasks.lsc's `parallelMap`).
+fn mapRange(mut l: Lowering, facts: TypeFacts, range: MapRange) -> null | codegen.CodegenError:
+  i = now l.value()
+  now l.add(codegen.Copy(dst: i, src: range.from))
+  top = now l.fresh()
+  done = now l.fresh()
+  now l.add(codegen.Place(label: top))
+  turn = l.values
+  more = now l.value()
+  now l.add(codegen.Compare(dst: more, op: "<", a: i, b: range.to))
+  now l.add(codegen.Branch(cond: more, label: done, when: false))
+  mapAt(mut l, facts, range, i)!
+  now l.release(turn)
+  now l.add(codegen.Arith(dst: i, op: "+", a: i, b: lit(1)))
+  if range.count >= 0: stopTo(mut l, done)
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: done))
+  if range.count >= 0: now l.add(codegen.Copy(dst: range.count, src: i))
+  null
+
+// `range.frame`'s closure of element `i` of `range.source`, its result
+// stored at index `i` of `range.buffer` (`mapRange`, and lower_tasks.lsc's
+// `lowerParallelPull`, whose workers take each index from a counter).
+fn mapAt(
+  mut l: Lowering
+  facts: TypeFacts
+  range: MapRange
+  i: codegen.Operand
+) -> null | codegen.CodegenError:
+  frame = range.frame
+  size = sizeOf(facts, range.produced)
+  at = elementAt(mut l, range.source, i, sizeOf(facts, range.element))
+  value = loadFrom(mut l, facts, at, 0, range.element)
+  arg = coerce(mut l, facts, value, range.element, frame.params.get(0) ?: range.element)!
+  hidden = isAggregate(facts, frame.result)
+  result = now l.value()
+  if hidden: area(mut l, result, sizeOf(facts, frame.result))
+  mut passed: List<codegen.Operand> = [range.environment, arg]
+  if hidden: now passed.push(result)
+  if range.callee >= 0:
+    now l.add(codegen.Call(dst: result, callee: range.callee, args: passed))
+  else:
+    now l.add(codegen.CallAddr(dst: result, target: range.code, args: passed))
+  // A box that `coerce` made of the element goes once the closure returns
+  // (lower_families.lsc, `releaseUsedBox`).
+  releaseUsedBox(mut l, facts, arg, value, range.element, frame.params.get(0) ?: range.element)
+  place = elementAt(mut l, range.buffer, i, size)
+  storeInto(mut l, facts, place, 0, range.produced, result, frame.result)!
+  null
+
+// Whether a closure of type `ty` holds an environment: its literal
+// captures anything, or carries capability values (`lowerClosure`).
+fn capturesAny(facts: TypeFacts, ty: int) -> bool:
+  frame = closureFrameOf(facts, ty) ?: return false
+  frame.captures.length() > 0 or frame.caps > 0
+
+// Gives environment `buffer` of literal `id`, whose frame is `frame`, the
+// release of what its captures hold, and of the capability values it
+// carries after them, as it is freed: `closure.drops`
+// (`lowerClosureDrops`), at the header word that `setDrops` gives a list's
+// buffer its `drops.T` in (lower_lists.lsc).
+fn setEnvironmentDrops(
+  mut l: Lowering
+  facts: TypeFacts
+  buffer: codegen.Operand
+  id: int
+  frame: ClosureFrame
+):
+  if not l.frees: return
+  let holds = frame.caps > 0
+  for ty in frame.captures:
+    if holdsBuffer(facts, ty): now holds = true
+  if not holds: return
+  mark = l.values
+  drops = now l.value()
+  now l.add(codegen.FuncAddr(dst: drops, callee: madeFunction(mut l, "closure.drops", id)))
+  now l.add(codegen.Store(addr: buffer, offset: 16, value: drops, width: 8))
+  now l.release(mark)
+
+// The ops of made function `index`: `closure.drops(buffer)` for literal
+// `id`, where each capture in environment `buffer` releases what it holds,
+// and each capability value it carries after them its copy of the chain
+// (`closedCapabilities`).
+// heap.lsc's `release` calls it as the environment's last reference goes,
+// before it frees the block, as it calls a list's `drops.T`.
+fn lowerClosureDrops(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  id: int
+) -> null | codegen.CodegenError:
+  frame = facts.closures.get(id) ?: return codegen.missing("a closure's frame")
+  params = 1
+  startMade(mut l, index, params)
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  now l.dropping = 0
+  let offset = headerBytes()
+  for ty in frame.captures:
+    mark = l.values
+    releaseRefs(mut l, facts, offsetOf(mut l, 0, offset), ty)
+    now l.release(mark)
+    now offset = offset.add(captureBytes(facts, ty), saturate)
+  let i = 0
+  while i < frame.caps:
+    // A `mem` value is the split's link, which its owner releases.
+    if not memBit(frame.mems, i):
+      releaseCapability(mut l, 0, offset)
+    now offset = offset.add(8, saturate)
+    now i = i.add(1, saturate)
+  now l.add(codegen.Return(value: lit(0)))
+  now l.dropping = -1
+  finishMade(mut l, index, params, enter)
+
+// lsc2's refusal of a closure that carries `mem` in a program that splits
+// it and may outlive its frame. It fires for any closure that carries
+// capability values (one that passes a runtime capability on or checks an
+// optional one) and is made in a function or block that holds `mem`,
+// whether or not its body uses `mem`: its environment holds the whole
+// list, `mem`'s slot among them.
+fn escapingSplit() -> str:
+  gapText(
+    "lsc2 has no closure that carries `mem` in a program that splits `mem` and may outlive its frame yet: give it directly to a call that takes and gives no closure"
+  )
+
+// Whether closure literal `id` may outlive the frame that holds the
+// `mem.split` link it carries as it is. The compiler has no escape analysis,
+// so this is syntactic and leans to yes: the literal is an operand of a
+// call, a method call or an `invoke`, and neither the call's result nor its
+// other operands may hold a closure (`mayHoldClosure`), so the callee can
+// neither return it nor store it in what it was given; a task joins before
+// the frame ends, as no function hands its tasks up in a program that splits
+// `mem` (`handsUpHere`). A literal bound to a local, returned or stored may
+// escape.
+fn closureMayEscape(l: Lowering, facts: TypeFacts, id: int) -> bool:
+  parent = l.parents.get(id) ?: return true
+  node = l.nodes.get(parent) ?: return true
+  k = node.kind
+  if k != "call" and k != "method" and k != "optional-method-call" and k != "invoke": return true
+  if mayHoldClosure(facts, facts.types.get(parent) ?: tyNever()): return true
+  for kid in node.kids:
+    if kid != id and mayHoldClosure(facts, facts.types.get(kid) ?: tyNever()): return true
+  false
+
+// Whether a value of type `ty` may hold a closure: a closure, a type with
+// one among its parts or fields, or a lazy sequence, an iterator or an
+// interface value, whose contents the type does not show.
+fn mayHoldClosure(facts: TypeFacts, ty: int) -> bool:
+  mut seen: List<int> = []
+  holdsClosureIn(facts, ty, mut seen)
+
+fn holdsClosureIn(facts: TypeFacts, ty: int, mut seen: List<int>) -> bool:
+  if seen.contains(ty): return false
+  now seen.push(ty)
+  k = facts.env.kind(ty)
+  if k == "closure" or k == "Seq" or k == "Iterator" or k == "interface": return true
+  if k == "List" or k == "Channel" or k == "Map" or k == "Set" or k == "Task" or k == "union":
+    for p in facts.env.parts(ty):
+      held = holdsClosureIn(facts, p.ty, mut seen)
+      if held: return true
+  if k == "adt" or k == "tuple":
+    for p in facts.env.parts(ty):
+      held = holdsClosureIn(facts, p.ty, mut seen)
+      if held: return true
+    shape = facts.shapes.get(ty) ?: return false
+    for field in shape.types:
+      held = holdsClosureIn(facts, field, mut seen)
+      if held: return true
+  false

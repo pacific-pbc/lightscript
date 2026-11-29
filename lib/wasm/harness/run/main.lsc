@@ -1,0 +1,320 @@
+import wasm
+
+// Runs a module that wasm-w1's back end built (docs/wasm-vm.md) as
+// tests/wasm/host.mjs does under node, so tests/golden_wasm.rs runs each
+// of its programs on both and compares them. The module imports
+// `lsc:print` `write` and `error` (ptr, len) for standard output and
+// error, and `lsc:random` `fill` (ptr, len), and exports `memory` and
+// `main` () -> i32, the exit status. Usage: `lsc run lib/wasm/harness/run --
+// [--fuel <n>] <file.wasm>`.
+//
+// The host's own lines on standard error start `wasm run: `, where
+// host.mjs's start `host.mjs: `, with the same words after it:
+//   `wasm run: the module did not load: <why>`, status 125, for a file
+//   that can't be read (in node's words for its usual errors), a module
+//   that doesn't decode, validate or link, imports anything else, traps
+//   in its start function or its segments, or prints or fills any bytes
+//   from its start function, before host.mjs has its memory (as node's
+//   instantiate rejects, with V8's words for that last); and, as this
+//   runner's own choice, for one with no `main` (host.mjs throws an
+//   uncaught TypeError) or an import with a param or result that is not
+//   an i32, f32 or f64 (an i64 or a reference), or with more than one
+//   result, where node loads the module and either runs the call its own
+//   way or fails at it;
+//   `wasm run: the module trapped: <message>`, status 134 (SIGABRT's 128 +
+//   6, as a native program's trap), the VM's message for the trap;
+//   `wasm run: the module ran out of fuel: <n>`, status 124, when `--fuel`
+//   is given. Status 124 reports a detected total overrun, an exhausted
+//   budget requiring more fuel, or unaffordable host bytes; a nonempty
+//   start-function host call remains a load error. It is a bound that
+//   node has no counterpart of, so that a runaway program fails rather
+//   than hangs. Finishing on the last unit succeeds. Fuel is what the VM
+//   charges (docs/wasm-vm.md: each straight-line run whole, before it
+//   starts) plus one for each byte a host call prints or fills, paid
+//   before the bytes go out, so it bounds a run's output too. The VM lets
+//   a call's first run overspend its fuel and keeps the overspend as
+//   debt. The first-operation overspend exception requires positive fuel
+//   after debt; a run permits no intervening charge, and a bulk operation
+//   permits at most one unit spent.
+//   The VM may execute beyond the remaining total. The runner detects
+//   this before accepting a return or trap or serving a host call; a
+//   nonempty start-function host call retains its load error.
+//
+// Anything else on the command line, another flag, an empty argument or
+// a second path, is a usage error, status 2; `--fuel` with a count that
+// is missing, empty, negative, not a number or too big for an int is
+// `wasm run: --fuel takes a count`, status 2.
+
+// Fuel per round: the loop goes on while the module runs, so this only
+// sets how often the run comes back here.
+const round_fuel = 100_000_000
+
+// A print or fill of any bytes from the start function: host.mjs has no
+// memory until instantiate returns, so node's instantiate rejects with
+// V8's TypeError, `no_memory_yet`, and the module does not load.
+struct NoMemoryYet {}
+
+const no_memory_yet = "Cannot read properties of null (reading 'buffer')"
+
+// A run's fuel: what is left of `--fuel`'s total, or -1 for no total, and
+// whether the VM has spent more than the total (`over`).
+struct FuelBudget:
+  left: int
+  over: bool = false
+
+fn main[args, fs, log, random, stdio]() -> int in 0..255 | IoError:
+  argv = args.list()
+  let fuel = -1
+  let path = ""
+  let i = 0
+  while i < argv.length():
+    a = argv.get(i) ?: ""
+    if a == "--fuel":
+      n = int.parse(argv.get(i.add(1, saturate)) ?: "") catch -1
+      if n < 0:
+        _ <= log.err("wasm run: --fuel takes a count")
+        return 2
+      now fuel = n
+      now i = i.add(2, saturate)
+    elif a == "" or a.startsWith("-") or path != "":
+      // An empty argument is refused here, not taken as the path: as the
+      // path it would leave `path` empty, so a second one would pass.
+      return usage().await
+    else:
+      now path = a
+      now i = i + 1
+  if path == "": return usage().await
+  read <= fs.readBytes(path)
+  if read is IoError: return notLoaded(unreadable(read, path)).await
+  bytes = read
+  m = wasm.decode(bytes)
+  if m is wasm.DecodeError:
+    return notLoaded(f'malformed module: ${m.message} at byte ${m.offset}').await
+  v = wasm.validate(m)
+  if v is wasm.ValidationError: return notLoaded("invalid module: " + v.message).await
+  mut store = wasm.Store()
+  mut imports: List<wasm.Extern> = []
+  for im in m.imports:
+    key = im.module + " " + im.name
+    known = key == "lsc:print write" or key == "lsc:print error" or key == "lsc:random fill"
+    if not known or im.kind != wasm.func_kind:
+      return notLoaded(
+        f'the module imports ${im.module} ${im.name}, which this host does not give'
+      ).await
+    // Each import takes the type the module gives it, as a JS function
+    // takes any. host.mjs reads each argument with `>>> 0` (`hostArg`) and
+    // returns `undefined`, which an i32 result reads as 0 and a float one
+    // as NaN (`hostResults`). Any other param or result type (an i64, a
+    // funcref or an externref), or more than one result, is this runner's
+    // own refusal, which it doesn't try to emulate: node loads such a
+    // module, then at the call either fails with an uncaught TypeError
+    // (a BigInt for `>>> 0`; `undefined` for an i64 or funcref result or a
+    // list of results), status 1 and no `host.mjs: ` line, or runs it its
+    // own way (a reference param is 0 to `>>> 0`; an externref result
+    // takes `undefined`).
+    func_type = m.types.get(im.type_index) ?: return notLoaded("an import's type is missing").await
+    takes = func_type.params.all(t => numberType(t))
+    gives = func_type.results.length() <= 1 and func_type.results.all(t => numberType(t))
+    if not takes or not gives:
+      return notLoaded(
+        f'the module imports ${im.module} ${im.name} with a type this host does not take'
+      ).await
+    at = now store.hostFunc(func_type, im.module, im.name)
+    now imports.push(wasm.Extern(kind: wasm.func_kind, address: at))
+  inst = wasm.instantiate(mut store, m, imports)
+  if inst is wasm.LinkError: return notLoaded("link: " + inst.message).await
+  if inst is wasm.Trapped: return notLoaded(inst.message).await
+  memory_export = store.export(inst, "memory")
+  memory = if memory_export is wasm.Extern and memory_export.kind == wasm.memory_kind:
+    memory_export.address
+  else:
+    -1
+  // host.mjs would fail with an uncaught TypeError (status 1, no marker);
+  // 125 here is this runner's own choice.
+  main_fn = store.export(inst, "main") ?: return notLoaded("it exports no `main`").await
+  mut budget = FuelBudget(left: fuel)
+  // The start function runs first, as instantiation leaves it to us; node
+  // runs it inside instantiate, so its trap is a module that did not load.
+  start_fn = store.instances.get(inst)?.start
+  if start_fn is int:
+    started <= drive(mut store, mut budget, memory, start_fn, true)
+    if started is IoError: return started
+    if started is NoMemoryYet: return notLoaded(no_memory_yet).await
+    if started is wasm.Trapped: return notLoaded(started.message).await
+    if started is wasm.OutOfFuel: return outOfFuel(fuel).await
+  o <= drive(mut store, mut budget, memory, main_fn.address, false)
+  if o is IoError: return o
+  if o is NoMemoryYet: return notLoaded(no_memory_yet).await
+  if o is wasm.Trapped:
+    _ <= log.err("wasm run: the module trapped: " + o.message)
+    return 134
+  if o is wasm.OutOfFuel: return outOfFuel(fuel).await
+  status = if o is wasm.Returned: (o.values.get(0) ?: 0).to(uint8, wrap) else: 1
+  int(status)
+
+// Why the module's file could not be read, in node's words for
+// readFileSync's usual failures, so the line is host.mjs's; else the
+// error's own.
+fn unreadable(e: IoError, path: str) -> str:
+  if e is NotFoundError: return f'ENOENT: no such file or directory, open \'${path}\''
+  if e is PermissionError: return f'EACCES: permission denied, open \'${path}\''
+  if e is IsDirError: return "EISDIR: illegal operation on a directory, read"
+  e.message
+
+fn notLoaded[log](why: str) -> int in 0..255:
+  _ <= log.err("wasm run: the module did not load: " + why)
+  125
+
+fn outOfFuel[log](fuel: int) -> int in 0..255:
+  _ <= log.err(f'wasm run: the module ran out of fuel: ${fuel}')
+  124
+
+fn usage[log]() -> int in 0..255:
+  _ <= log.err("usage: lsc run lib/wasm/harness/run -- [--fuel <n>] <module.wasm>")
+  2
+
+// The fuel for the next round: a whole round, or what is left of the
+// budget when that is less, plus `debt`, what the VM owes
+// (`Store.fuel_debt`): `spend` charged it to the budget when it grew, so
+// the fuel that pays it off is not taken from the budget twice, and it
+// settles even when nothing is left of the budget.
+fn roundOf(budget: FuelBudget, debt: int) -> int:
+  if budget.left < 0: return round_fuel
+  budget.left.add(debt, saturate).min(round_fuel)
+
+// Takes what the round that was handed `given` spent off the budget, from
+// `Store.fuel_left`, which lsc/wasm sets for every `invoke`, `resume` and
+// `answer`: all of it when the call ends before the run loop (a host
+// function called or answered straight from `invoke`, or a refusal);
+// otherwise what the run loop left, after it deducted debt (the first
+// frame's setup included), so a round can leave 0 having run no
+// instruction. What the round overspent, the growth of `Store.fuel_debt`
+// from `debt` (what it was before the round), is charged too, and the
+// debt it paid is not charged again: a round whose charge passes what is
+// left of the total sets `over`. Every round that ran is charged once,
+// the last one too, whatever it gave.
+fn spend(mut budget: FuelBudget, store: wasm.Store, given: int, debt: int):
+  if budget.left < 0: return
+  used = given.sub(store.fuel_left, saturate).max(0)
+  spent = used.add(store.fuel_debt.sub(debt, saturate), saturate)
+  after = budget.left.sub(spent, saturate)
+  if after < 0: now budget.over = true
+  now budget.left = after.max(0)
+
+// Runs a call to `func` to its end: more fuel when a round runs out, while
+// the budget lasts, and the host's answer to each import it calls. Gives
+// `Returned` or `Trapped` when the VM finishes or traps, or `OutOfFuel`
+// when another round needs an exhausted budget, a run cost more than the
+// budget had left or a host call outside the start function cannot afford
+// its bytes. In the start function (`starting`), the
+// module's memory is not the host's yet, as host.mjs has none until
+// instantiate returns, so a print or fill of any bytes gives
+// `NoMemoryYet`.
+fn drive[random, stdio](
+  mut store: wasm.Store
+  mut budget: FuelBudget
+  memory: int
+  func: int
+  starting: bool
+) -> wasm.Outcome | NoMemoryYet | IoError:
+  let given = roundOf(budget, store.fuel_debt)
+  let debt = store.fuel_debt
+  let o = wasm.invoke(mut store, func, [], given)
+  spend(mut budget, store, given, debt)
+  while not (o is wasm.Returned or o is wasm.Trapped):
+    now debt = store.fuel_debt
+    now given = roundOf(budget, debt)
+    if o is wasm.OutOfFuel:
+      // The budget is spent, or a run cost more than it had left.
+      if given == 0 or budget.over:
+        return o
+      now o = wasm.resume(mut store, given)
+      spend(mut budget, store, given, debt)
+    elif o is wasm.HostCall:
+      call_type = (store.funcs.get(o.func)?.type) ?: wasm.FuncType(params: [], results: [])
+      start = hostArg(call_type, o.args, 0)
+      len = hostArg(call_type, o.args, 1)
+      if starting and len > 0: return NoMemoryYet()
+      // The run that reached the call was more than the total had left.
+      if budget.over:
+        return wasm.OutOfFuel()
+      // The bytes are paid for too, one fuel each, before any goes out,
+      // so a budget bounds what a run prints and fills as well as what it
+      // runs: a call whose bytes the budget can't cover ends the run.
+      if budget.left >= 0:
+        if len > budget.left: return wasm.OutOfFuel()
+        now budget.left = budget.left.sub(len, saturate)
+        now given = roundOf(budget, debt)
+      if o.name == "fill":
+        // As host.mjs: random bytes 65,536 at a time, and none for a
+        // length of 0 wherever its pointer is.
+        let at = 0
+        let ok = true
+        while ok and at < len:
+          n = len.sub(at, saturate).min(65_536)
+          if n <= 0: break
+          got <= random.bytes(n)
+          now ok = wasm.writeMemory(mut store, memory, start.add(at, saturate), got!)
+          now at = at.add(n, saturate)
+        if not ok:
+          now o = wasm.answerTrap(mut store, "out of bounds memory access")
+          continue
+      elif len > 0:
+        chunk = memorySlice(store, memory, start, len)
+        if chunk == null:
+          now o = wasm.answerTrap(mut store, "out of bounds memory access")
+          continue
+        out = chunk
+        if o.name == "write": await stdio.output.write(out)! else: await stdio.error.write(out)!
+      // The host answers with the remaining allowance; instructions in an
+      // already charged run may finish with no fuel left.
+      results = hostResults(call_type)
+      now o = wasm.answer(mut store, results, given)
+      spend(mut budget, store, given, debt)
+  // A return or trap in a run the total didn't cover is out of fuel.
+  if budget.over:
+    return wasm.OutOfFuel()
+  o
+
+// An i32, f32 or f64: the types whose host.mjs conversions this runner
+// emulates.
+fn numberType(t: int) -> bool:
+  t == wasm.i32_type or t == wasm.f32_type or t == wasm.f64_type
+
+// Argument `at` of a host call as host.mjs's `x >>> 0` reads it: an i32's
+// bits unsigned; a float truncated toward 0 and taken modulo 2^32, NaN and
+// the infinities 0; a missing argument (`undefined`) 0.
+fn hostArg(call_type: wasm.FuncType, args: List<int64>, at: int) -> int:
+  v = args.get(at) ?: return 0
+  t = call_type.params.get(at) ?: wasm.i32_type
+  if t == wasm.f64_type: return toUint32(float64.fromBits(v.to(uint64, wrap)))
+  if t == wasm.f32_type: return toUint32(float32.fromBits(v.to(uint32, wrap)).to(float64))
+  int(v.to(uint32, wrap))
+
+// JavaScript's ToUint32 of a number.
+fn toUint32(x: float64) -> int:
+  if not x.isFinite(): return 0
+  t = x.trunc()
+  // Exact: scaling by a power of 2, `floor` and the difference, which is
+  // an integer below 2^32, are each exact in float64.
+  m = t - (t / 4294967296.0).floor() * 4294967296.0
+  m.to(int, truncate, saturate)
+
+// A host function's results as host.mjs's `undefined` gives them: 0 for an
+// i32, the canonical NaN for a float (V8's bits for ToNumber(undefined)).
+fn hostResults(call_type: wasm.FuncType) -> List<int64>:
+  call_type.results.map(
+    t => if t == wasm.f32_type:
+      int64(0x7fc00000)
+    elif t == wasm.f64_type:
+      int64(0x7ff8000000000000)
+    else:
+      int64(0)
+  )
+
+// Bytes `start` to `start + len` of a memory, or null past its end. The
+// memory is read here and let go before the caller answers, so the next
+// write inside the module doesn't copy it.
+fn memorySlice(store: wasm.Store, memory: int, start: int, len: int) -> Bytes | null:
+  data = store.memoryBytes(memory) ?: Bytes()
+  data.slice(start, start.add(len, saturate))

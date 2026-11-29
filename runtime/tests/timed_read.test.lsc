@@ -1,0 +1,206 @@
+// A timed read of a quiet pipe ends at its deadline, not at the readiness
+// thread's next 10 ms pass (runtime/streams.lsc). Before, every timed read
+// that found nothing joined the pending list, and only the thread's pass,
+// after its fixed 10 ms wait, checked deadlines, so 100 reads with
+// `timeout_ms: 0`, 1 or 5 of a quiet child's stdout took about 1,010 ms.
+// Now:
+// - `timeout_ms: 0` (or less) is one try, then "timed out" at once
+//   (`submit`), as docs/m8-processes-sockets.md says ("0 or less: no
+//   wait");
+// - for t > 0 the thread's wait ends at the nearest pending deadline
+//   (`nearestDeadline`, `readinessWait`), and a read whose deadline comes
+//   inside the wait the thread is already in wakes it through the wake
+//   pipe, so the thread waits again for no longer than that deadline.
+// Each case reads the stdout of a `/bin/sleep 60` child, which writes
+// nothing, and kills the child after.
+// Native only, as the rest of this folder.
+// targets: native
+import lsc/testing.{expect}
+
+// The microseconds since `start`, a `clock.monoNs()` reading.
+fn trMicros[clock](start: int) -> int:
+  clock.monoNs().sub(start, saturate) / 1000
+
+// Whether `got`, a read's result, is the "timed out" failure.
+fn trTimedOut(got: Bytes | IoError | null) -> bool:
+  got is IoError and got.message.contains("timed out")
+
+it "100 reads of a quiet pipe with timeout 0 take under 50 ms" [proc, clock]:
+  started <= proc.start("/bin/sleep", args: ["60"])
+  let p = started!
+  // One read first, so the readiness thread has started and the child's
+  // pipe is set up before the timed loop.
+  _ <= p.stdout.read(max: 65536, timeout_ms: 0)
+  start = clock.monoNs()
+  let timed_out = 0
+  let i = 0
+  while i < 100:
+    got <= p.stdout.read(max: 65536, timeout_ms: 0)
+    if trTimedOut(got): now timed_out = timed_out.add(1, saturate)
+    now i = i.add(1, saturate)
+  took = trMicros(start)
+  now p.kill(force: true)
+  _ <= p.wait()
+  expect(timed_out == 100, f'${timed_out} of 100 reads timed out')!
+  expect(took < 50000, f'100 zero-timeout reads took ${took} µs')!
+
+// A 5 ms read ends after its 5 ms (the clock's milliseconds can make it
+// 4.x), and not at a 10 ms pass. A loaded host can be late, so it needs
+// one try of up to 10 in 5 to 15 ms, and none early.
+it "a 5 ms read of a quiet pipe returns in 5 to 15 ms" [proc, clock]:
+  started <= proc.start("/bin/sleep", args: ["60"])
+  let p = started!
+  _ <= p.stdout.read(max: 65536, timeout_ms: 0)
+  mut took: List<int> = []
+  let early = false
+  let within = false
+  while took.length() < 10 and not within:
+    start = clock.monoNs()
+    got <= p.stdout.read(max: 65536, timeout_ms: 5)
+    t = trMicros(start)
+    now took.push(t)
+    if not trTimedOut(got): now early = true
+    if t < 4000: now early = true
+    if t >= 4000 and t <= 15000: now within = true
+  now p.kill(force: true)
+  _ <= p.wait()
+  expect(
+    not early
+    f'a 5 ms read ended early or did not time out: ${took.map(t => t.text()).join(", ")} µs'
+  )!
+  expect(within, f'no 5 ms read in 5 to 15 ms: ${took.map(t => t.text()).join(", ")} µs')!
+
+// The wake: a 3 ms read made while the readiness thread is already in a
+// 10 ms wait (blocked_poll.lsc's `pollFreshMark`: a wait that began after
+// the mark) ends within 6 ms of the mark. Without the wake it ends when
+// that wait does, 10 ms or more after the mark, so no try could. As with
+// the prompt cases, one try of up to `promptTries()` is enough.
+it "a 3 ms read made inside a 10 ms wait returns in under 6 ms" [env, fs, proc, clock]:
+  here <= isolatedHere("a 3 ms read made inside a 10 ms wait returns in under 6 ms")
+  if not here!: return null
+  started <= proc.start("/bin/sleep", args: ["60"])
+  let p = started!
+  _ <= p.stdout.read(max: 65536, timeout_ms: 0)
+  mut took: List<int> = []
+  let within = false
+  while took.length() < promptTries() and not within:
+    marked <= pollFreshMark()
+    if marked < 0:
+      now took.push(-1)
+      continue
+    got <= p.stdout.read(max: 65536, timeout_ms: 3)
+    t = trMicros(marked)
+    now took.push(if trTimedOut(got): t else: -1)
+    if trTimedOut(got) and t < 6000: now within = true
+  now p.kill(force: true)
+  _ <= p.wait()
+  expect(within, f'no 3 ms read under 6 ms of the mark: ${took.map(t => t.text()).join(", ")} µs')!
+
+// The wait's rule (blocked_poll.lsc, `readinessTimeout`): while an 8 ms
+// read waits, the readiness thread's wait is shorter than 10 ms. A try
+// reads the thread's syscall file while the read waits; one try of up to
+// `promptTries()` that sees a wait of 1 to 9 ms is enough.
+fn trReader(stream: Stream, ms: int) -> null:
+  let s = stream
+  _ <= s.read(max: 64, timeout_ms: ms)
+  null
+
+it "while an 8 ms read waits, the readiness wait is under 10 ms" [env, fs, proc, clock, task]:
+  here <= isolatedHere("while an 8 ms read waits, the readiness wait is under 10 ms")
+  if not here!: return null
+  found <= readinessSyscallFile()
+  file = found ?: ""
+  if file == "": return null
+  started <= proc.start("/bin/sleep", args: ["60"])
+  let p = started!
+  _ <= p.stdout.read(max: 65536, timeout_ms: 0)
+  let tries = 0
+  let shorter = false
+  mut seen: List<int> = []
+  while tries < promptTries() and not shorter:
+    now tries = tries.add(1, saturate)
+    h = task trReader(p.stdout, 8)
+    limit = clock.monoNs().add(12000000, saturate)
+    while clock.monoNs() < limit and not shorter:
+      line <= fs.readTextStrict(file)
+      if line is str:
+        ms = readinessTimeout(line)
+        if ms >= 0 and ms < 10:
+          now seen.push(ms)
+          if ms >= 1: now shorter = true
+    _ <= h
+  now p.kill(force: true)
+  _ <= p.wait()
+  expect(
+    shorter
+    f'no readiness wait under 10 ms in ${tries} tries (seen: ${seen.map(t => t.text()).join(", ")})'
+  )!
+
+// The same at-once timeout for the other timed requests `submit` ends: a
+// write to a full pipe, a process wait on a live child and an accept with
+// no connection, each 100 times with `timeout_ms: 0`, under 50 ms, all
+// "timed out". (A connect is not among them: it gets no try in `submit`,
+// so it still waits for a pass.)
+it "100 writes to a full pipe with timeout 0 take under 50 ms" [proc, clock]:
+  started <= proc.start("/bin/sleep", args: ["60"])
+  let p = started!
+  // Fill the child's stdin, which it never reads: writes of 64 KiB until
+  // one times out.
+  chunk = "x".repeat(65536).bytes()
+  let filled = false
+  let n = 0
+  while n < 64 and not filled:
+    wrote <= p.stdin.write(chunk, timeout_ms: 0)
+    if wrote is IoError: now filled = true
+    now n = n.add(1, saturate)
+  start = clock.monoNs()
+  let timed_out = 0
+  let i = 0
+  while i < 100:
+    wrote <= p.stdin.write("y".bytes(), timeout_ms: 0)
+    if wrote is IoError and wrote.message.contains("timed out"):
+      now timed_out = timed_out.add(1, saturate)
+    now i = i.add(1, saturate)
+  took = trMicros(start)
+  now p.kill(force: true)
+  _ <= p.wait()
+  expect(filled, "the pipe never filled")!
+  expect(timed_out == 100, f'${timed_out} of 100 writes timed out')!
+  expect(took < 50000, f'100 zero-timeout writes took ${took} µs')!
+
+it "100 waits on a live child with timeout 0 take under 50 ms" [proc, clock]:
+  started <= proc.start("/bin/sleep", args: ["60"])
+  let p = started!
+  _ <= p.wait(timeout_ms: 0)
+  start = clock.monoNs()
+  let timed_out = 0
+  let i = 0
+  while i < 100:
+    got <= p.wait(timeout_ms: 0)
+    if got is IoError and got.message.contains("timed out"):
+      now timed_out = timed_out.add(1, saturate)
+    now i = i.add(1, saturate)
+  took = trMicros(start)
+  now p.kill(force: true)
+  _ <= p.wait()
+  expect(timed_out == 100, f'${timed_out} of 100 waits timed out')!
+  expect(took < 50000, f'100 zero-timeout waits took ${took} µs')!
+
+it "100 accepts with no connection and timeout 0 take under 50 ms" [fs, listen, clock]:
+  dir <= fs.makeTempDir("lsc-timed-accept-")
+  made <= listen.unix(dir! + "/s.sock")
+  let l = made!
+  _ <= l.accept(timeout_ms: 0)
+  start = clock.monoNs()
+  let timed_out = 0
+  let i = 0
+  while i < 100:
+    got <= l.accept(timeout_ms: 0)
+    if got is IoError and got.message.contains("timed out"):
+      now timed_out = timed_out.add(1, saturate)
+    now i = i.add(1, saturate)
+  took = trMicros(start)
+  now l.close()
+  _ <= fs.removeTree(dir!)
+  expect(timed_out == 100, f'${timed_out} of 100 accepts timed out')!
+  expect(took < 50000, f'100 zero-timeout accepts took ${took} µs')!

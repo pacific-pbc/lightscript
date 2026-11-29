@@ -1,0 +1,568 @@
+// S2-18 in lsc2's checker: `select:`, `clock.tickerMs(n)` and its
+// `Ticker`, and a `Semaphore` and its permit rules
+// (docs/m7-tasks.md, "Select", item 9.4). The native code
+// generators build them all (lower_select.lsc, and
+// lower_tasks.lsc's `lowerParallelMapLimit`). The node target
+// builds them (js_select.lsc) apart from a `select` arm on a
+// `Watch` or on `signals.next()`, which it refuses as lsc's does.
+//
+// The permit rules, as lsc has them:
+// 1. A release needs an earlier take of the same semaphore, in a scope
+//    that is still open: the call's, or a loop pass's that has not ended.
+// 2. A take in a sibling `select` arm, or in an `if` or `|` branch, does
+//    not count for a release in another one.
+// 3. No take or release in a closure, a generator, a service's field
+//    initializer, or a function that returns a task.
+// 4. A `while` or `for` pass that takes a permit cannot start a task into
+//    a `tasks.all:` or `tasks.settle:` block opened outside the pass.
+
+// The most arms a `select` takes, `else:` aside (`SELECT_ARMS_MAX`).
+fn selectArmsMax() -> int:
+  32
+
+// The longest period of a `clock.tickerMs(n)`, as a `clock.sleepMs` may
+// sleep (`TICKER_MS_MAX`).
+fn tickerMsMax() -> int:
+  2147483647
+
+// The most ticks one `t.next()` gives (`TICKS_MAX`).
+fn ticksMax() -> int:
+  1000000000
+
+// The most permits a `Semaphore` has, as a channel's capacity
+// (`PERMITS_MAX`).
+fn permitsMax() -> int:
+  1000000
+
+fn tickerMethodsHelp() -> str:
+  "a `Ticker` has `n <= t.next()`, which waits for the next tick and gives the ticks since the one taken last"
+
+fn semaphoreMethodsHelp() -> str:
+  "a `Semaphore` has `await s.acquire()`, `r <= s.acquire(timeout_ms: t)` (`null`, or `TimedOutError` past `t` ms), `s.tryAcquire()` (a `bool`, never waiting) and `s.release()` (a `bool`: false when this call holds no permit); a permit goes back by itself when the call that took it returns"
+
+// S2-18 review 3: why a closure takes no permit.
+fn permitCallHelp() -> str:
+  "a permit belongs to the function call that takes it, and goes back as that call returns: take it in a function the closure calls, as in `xs.parallelMap(x => handle(s, x).await, limit: 4)` with `await s.acquire()` in `handle`"
+
+// S2-18 review 4: the help of a release whose only take is in another arm
+// or branch.
+fn permitSiblingHelp() -> str:
+  "only one arm of a `select`, or one branch of an `if` or a `|>`, runs at a time, and a permit taken in one goes back as that call, or that pass of the loop, ends, before another pass could run this release: take and release the permit in the same arm or branch, have the task that does the work take its own (`await s.acquire()` in the function it runs), or count the work in flight with a counter instead"
+
+// S2-18 review 4: the help of a task that runs on after its pass's permit
+// went back.
+fn permitTaskHelp() -> str:
+  "a permit taken in a loop's body goes back as that pass of the loop ends, but a `tasks.all:` or `tasks.settle:` block around the loop waits for the tasks the pass starts only when the loop ends, so the permit bounds none of them: have the task take its own permit (`await s.acquire()` in the function it runs), or bound the work with `xs.parallelMap(f, limit: n)` or with `n` tasks that read a channel"
+
+// A pass of a `while` or `for` statement, whose permits go back
+// as it ends: the semaphores it has taken permits of so far,
+// each its receiver's `pathText`, or "" for a receiver that is
+// no path; how many task blocks were open as it started; the
+// first task it starts into one of those (a node, or -1); and
+// the semaphore of its first take, once `has_took`.
+struct PermitPass:
+  permits: List<str>
+  task_depth: int
+  outliving: int
+  took: str
+  has_took: bool
+
+// The takes of a `select`'s arms, or an `if`'s or a `|`'s branches, while
+// they are checked: the length of the list a take goes to,
+// and of `sibling_permits`, as the construct starts; the
+// takes of the branches that go on; and whether no path
+// reaches the construct, whose branches then keep every take.
+struct PermitBranches:
+  start: int
+  siblings: int
+  joined: List<str>
+  dead: bool
+
+fn newPermitPass(task_depth: int) -> PermitPass:
+  PermitPass(permits: [], task_depth: task_depth, outliving: -1, took: "", has_took: false)
+
+// Whether `permits` holds a take of `key`'s semaphore; a receiver that is
+// no path ("") matches any.
+fn permitTaken(permits: List<str>, key: str) -> bool:
+  for taken in permits:
+    if key == "" or taken == "" or taken == key: return true
+  false
+
+// The length of the list a take goes to now: the innermost pass's, or the
+// call's (`permit_target`).
+fn permitTargetLength(typer: Typer) -> int:
+  last = typer.permit_passes.length().sub(1, saturate)
+  if frame := typer.permit_passes.get(last): return frame.permits.length()
+  typer.call_permits.length()
+
+// The takes from `start` on, out of the list a take goes to now.
+fn permitSplit(mut typer: Typer, start: int) -> List<str>:
+  last = typer.permit_passes.length().sub(1, saturate)
+  if frame := typer.permit_passes.get(last):
+    if start >= frame.permits.length(): return []
+    taken = frame.permits.slice(start, frame.permits.length()) ?: []
+    kept = frame.permits.slice(0, start) ?: frame.permits
+    mut passes = typer.permit_passes.slice(0, last) ?: []
+    now passes.push(PermitPass(...frame, permits: kept))
+    now typer.permit_passes = passes
+    return taken
+  if start >= typer.call_permits.length(): return []
+  taken = typer.call_permits.slice(start, typer.call_permits.length()) ?: []
+  now typer.call_permits = typer.call_permits.slice(0, start) ?: typer.call_permits
+  taken
+
+// `more` onto the list a take goes to now.
+fn permitExtend(mut typer: Typer, more: List<str>):
+  if more.length() == 0: return
+  last = typer.permit_passes.length().sub(1, saturate)
+  if frame := typer.permit_passes.get(last):
+    mut passes = typer.permit_passes.slice(0, last) ?: []
+    now passes.push(PermitPass(...frame, permits: frame.permits.concat(more)))
+    now typer.permit_passes = passes
+    return
+  now typer.call_permits = typer.call_permits.concat(more)
+
+// S2-18 review 4: the start of a construct whose arms or branches exclude
+// each other; `dead` when no path reaches it (`permit_branches`).
+fn permitBranches(typer: Typer, dead: bool) -> PermitBranches:
+  PermitBranches(
+    start: permitTargetLength(typer)
+    siblings: typer.sibling_permits.length()
+    joined: []
+    dead: dead
+  )
+
+// The takes since the construct started, out of the list a take goes to,
+// so the next arm or branch does not see them (`permit_takes_since`).
+fn permitTakesSince(mut typer: Typer, branches: PermitBranches) -> List<str>:
+  taken = permitSplit(mut typer, branches.start)
+  now typer.sibling_permits = typer.sibling_permits.concat(taken)
+  taken
+
+// The end of one arm or branch; `goes_on` when a path leaves its end, so
+// that its takes hold after the construct (`permit_branch_end`).
+fn permitBranchEnd(mut typer: Typer, mut branches: PermitBranches, goes_on: bool):
+  taken = permitTakesSince(mut typer, branches)
+  if goes_on or branches.dead: now branches.joined = branches.joined.concat(taken)
+
+// The end of the construct: the takes of the branches that go on join the
+// call's or the pass's (`permit_branches_join`).
+fn permitBranchesJoin(mut typer: Typer, branches: PermitBranches):
+  now typer.sibling_permits = (
+    typer.sibling_permits.slice(0, branches.siblings)
+    ?: typer.sibling_permits
+  )
+  permitExtend(mut typer, branches.joined)
+
+// S2-18 review 4: task `id` starts where a task block that opened outside a
+// loop's pass owns it, so it runs on after the pass ends
+// (`permit_task_started`).
+fn permitTaskStarted(mut typer: Typer, id: int):
+  depth = typer.task_scopes.length()
+  if depth == 0 or typer.permit_passes.length() == 0: return
+  mut passes = typer.permit_passes
+  now typer.permit_passes = []
+  let i = 0
+  while i < passes.length():
+    frame = passes.get(i) ?: break
+    if depth <= frame.task_depth and frame.outliving < 0:
+      now passes[i] = PermitPass(...frame, outliving: id)
+    now i = i.add(1, saturate)
+  now typer.permit_passes = passes
+
+// The pass the innermost `while` or `for` statement opened, taken off.
+fn permitPassPop(mut typer: Typer) -> PermitPass:
+  last = typer.permit_passes.length().sub(1, saturate)
+  frame = typer.permit_passes.get(last) ?: newPermitPass(0)
+  now typer.permit_passes = typer.permit_passes.slice(0, last) ?: []
+  frame
+
+fn permitPassPush(mut typer: Typer):
+  mut passes = typer.permit_passes
+  now typer.permit_passes = []
+  now passes.push(newPermitPass(typer.task_scopes.length()))
+  now typer.permit_passes = passes
+
+// S2-18 review 4: a pass that takes a permit and starts a task that runs on
+// after the pass gives the permit back is refused, since the permit would
+// bound nothing (`permit_pass_end`).
+fn permitPassEnd(typer: Typer, frame: PermitPass) -> null | Diagnostic:
+  if frame.outliving < 0 or not frame.has_took: return null
+  name = if frame.took == "": "s" else: frame.took
+  withHelp(
+    typer.at(
+      frame.outliving
+      f'this task runs on after its pass of the loop gives back the permit of `${name}` that the pass took'
+    )
+    permitTaskHelp()
+  )
+
+// S2-18 review 3: a permit belongs to the function call that took it, and
+// goes back as the call ends, or, taken in a `while` or `for` loop's body,
+// as that pass ends. So a closure or a generator takes none, and
+// `s.release()` gives back a permit only where this function has taken
+// one of `s`'s before, in a scope still open (`permit_rules`).
+fn permitRules(
+  mut typer: Typer
+  mut env: Env
+  id: int
+  receiver: int
+  method: str
+  release: bool
+) -> null | Diagnostic:
+  if typer.closure_returns.length() > 0:
+    return withHelp(
+      typer.at(id, f'a closure cannot call `${method}` on a `Semaphore`')
+      permitCallHelp()
+    )
+  if env.kind(typer.ret.ty) == "Seq":
+    return withHelp(
+      typer.at(id, f'a generator cannot call `${method}` on a `Semaphore`')
+      "a permit would stay taken while its reader keeps the generator: call a function that takes the permit, does the work and returns, and yield what it returns"
+    )
+  if typer.service_init:
+    return withHelp(
+      typer.at(id, f'a service\'s field cannot call `${method}` on a `Semaphore`')
+      "a permit belongs to the function call that takes it, and no call of yours sets a service's fields: take it in one of the service's methods"
+    )
+  key = typer.pathText(receiver) ?: ""
+  if not release:
+    // S2-18 review 4: the task a function returns runs on after the call
+    // gives its permits back.
+    returns_task = holdsTask(mut env, typer.ret.ty)
+    if returns_task:
+      return withHelp(
+        typer.at(id, f'a function that returns a task cannot call `${method}` on a `Semaphore`')
+        "a permit goes back as the call that took it returns, and the task this function returns runs on after that, so the permit would bound nothing: take it in the function the task runs, as `await s.acquire()` in `work` for `task work(s, x)`"
+      )
+    last = typer.permit_passes.length().sub(1, saturate)
+    if frame := typer.permit_passes.get(last):
+      mut permits = frame.permits
+      now permits.push(key)
+      took = if frame.has_took: frame.took else: key
+      mut passes = typer.permit_passes.slice(0, last) ?: []
+      now passes.push(PermitPass(...frame, permits: permits, took: took, has_took: true))
+      now typer.permit_passes = passes
+    else:
+      mut permits = typer.call_permits
+      now typer.call_permits = []
+      now permits.push(key)
+      now typer.call_permits = permits
+    return null
+  if permitTaken(typer.call_permits, key): return null
+  for frame in typer.permit_passes:
+    if permitTaken(frame.permits, key): return null
+  name = if key == "": "s" else: key
+  if permitTaken(typer.sibling_permits, key):
+    return withHelp(
+      typer.at(
+        id
+        f'`${name}.release()` has no permit to give back: this function takes `${name}`\'s only in another arm or branch, which does not run with this one'
+      )
+      permitSiblingHelp()
+    )
+  withHelp(
+    typer.at(
+      id
+      f'`${name}.release()` gives back a permit that this function took, and it takes none of `${name}`\'s before here'
+    )
+    f'a permit belongs to the function call that took it, and goes back by itself when that call returns, or, taken in a loop\'s body, when that pass of the loop ends: take it with `await ${name}.acquire()` in this function before the release. Another task\'s permit is not this function\'s to give back: have each task take its own, or start the work with `xs.parallelMap(f, limit: n)`'
+  )
+
+// Whether `arg` is an integer literal outside `lo..hi`, as lsc's
+// `ExprKind::Int` test is: a negated literal is no literal here.
+fn literalOutsideRange(typer: Typer, arg: int, lo: int, hi: int) -> bool:
+  n = typer.nodeAt(arg)
+  if not isLiteralKind(n.kind): return false
+  value = literalValue(n)
+  value.below(boundOf(lo)) or boundOf(hi).below(value)
+
+// `clock.tickerMs(n)`: `n` proven in 1..tickerMsMax(), as a literal or a
+// ranged value (`ticker_new`).
+fn tickerNew(mut typer: Typer, mut env: Env, arg: int) -> Typing | Diagnostic:
+  if literalOutsideRange(typer, arg, 1, tickerMsMax()):
+    return typer.at(arg, f'`clock.tickerMs(n)` ticks each 1 to ${tickerMsMax()} ms')
+  period = env.declared(tyInt(), rangeInts(1, tickerMsMax()))
+  fitted = now typer.elementValue(mut env, arg, period)
+  fitted!
+  Typing(ty: tyTicker(), range: rangeEmpty())
+
+// `Semaphore(permits: n)`: `n` proven in 1..permitsMax() (`semaphore_new`).
+fn semaphoreNew(mut typer: Typer, mut env: Env, id: int, given: List<int>) -> Typing | Diagnostic:
+  typer.checkWait(id, "Semaphore", false)!
+  help = "write `s = Semaphore(permits: n)`, for `n` tasks at once"
+  if given.length() != 1:
+    return withHelp(typer.at(id, "`Semaphore` takes one argument, `permits:`"), help)
+  g = given.get(0) ?: -1
+  label = typer.nodeAt(g).text
+  if label != "permits": return withHelp(typer.at(g, f'unexpected argument label `${label}`'), help)
+  value = typer.kid(g, 0)
+  if literalOutsideRange(typer, value, 1, permitsMax()):
+    return typer.at(value, f'a `Semaphore` has 1 to ${permitsMax()} permits')
+  permits = env.declared(tyInt(), rangeInts(1, permitsMax()))
+  fitted = now typer.elementValue(mut env, value, permits)
+  fitted!
+  now typer.noteResolved(id, "SemaphoreNew")
+  Typing(ty: tySemaphore(), range: rangeEmpty())
+
+// A `Ticker`'s or a `Semaphore`'s method (`ticker_semaphore_method`).
+fn tickerSemaphoreMethod(
+  mut typer: Typer
+  mut env: Env
+  id: int
+  receiver: int
+  method: str
+  args: List<int>
+  rt: int
+  marked: bool
+) -> Typing | Diagnostic:
+  label = (typer.program.more.get(id) ?: []).get(0) ?: ""
+  timed = args.length() == 1 and label != "" and label != unlabeledDeadline()
+  let resolved = ""
+  let arity = 0
+  let waits = true
+  let help = semaphoreMethodsHelp()
+  if rt == tyTicker():
+    now help = tickerMethodsHelp()
+    if method != "next":
+      return withHelp(typer.at(id, f'unknown method `${method}` for `Ticker`'), help)
+    now resolved = "TickerNext"
+  elif method == "acquire":
+    now resolved = "SemaphoreAcquire"
+    if timed: now arity = 1
+  elif method == "tryAcquire":
+    now resolved = "SemaphoreTryAcquire"
+    now waits = false
+  elif method == "release":
+    now resolved = "SemaphoreRelease"
+    now waits = false
+  else:
+    return withHelp(typer.at(id, f'unknown method `${method}` for `Semaphore`'), help)
+  typer.immutableMethod(id, marked)!
+  if args.length() != arity:
+    count = if resolved == "SemaphoreAcquire": "0 or 1" else: f'${arity}'
+    return withHelp(
+      typer.at(id, f'`${method}` takes ${count} arguments, found ${args.length()}')
+      help
+    )
+  waited = typer.checkWait(id, method, waits)
+  if failed := waited:
+    if waits and typer.waiting != id:
+      call = if resolved == "TickerNext": "n <= t.next()" else: "await s.acquire()"
+      return typer.at(id, f'`${method}` waits; write `${call}`')
+    return failed
+  if timed:
+    typer.labeledDeadline(id, "acquire", "r <= s.acquire(timeout_ms: t)")!
+    clocked = now typer.requireCapabilities(id, "s.acquire(timeout_ms:)", ["clock"])
+    clocked!
+    fitted = now typer.elementValue(mut env, args.get(0) ?: -1, env.plain(tyInt()))
+    fitted!
+  checked_ok = now typer.expr(mut env, receiver, -1)
+  checked_ok!
+  if resolved != "TickerNext":
+    ruled = permitRules(mut typer, mut env, id, receiver, method, resolved == "SemaphoreRelease")
+    ruled!
+  if waits:
+    mut waiting = typer.waiting_methods
+    now typer.waiting_methods = Map<int, bool>()
+    now waiting[id] = true
+    now typer.waiting_methods = waiting
+  now typer.noteResolved(id, resolved)
+  if resolved == "TickerNext": return Typing(ty: tyInt(), range: rangeInts(1, ticksMax()))
+  if resolved == "SemaphoreAcquire" and timed:
+    timed_out = now env.instantiate("TimedOutError", [])
+    ty = now env.union([env.plain(tyNull()), env.plain(timed_out)])
+    return Typing(ty: ty, range: rangeEmpty())
+  if resolved == "SemaphoreAcquire": return Typing(ty: tyUnit(), range: rangeEmpty())
+  Typing(ty: tyBool(), range: rangeEmpty())
+
+// A `select` arm's wait with a trailing `!` (`select_arm_bang`).
+fn selectArmBang(typer: Typer, at: int) -> Diagnostic:
+  withHelp(
+    typer.at(at, "a `select` arm's wait cannot take `!`")
+    "bind the result and bubble it in the arm's body: `r <= ch.send(x):` then `r!`"
+  )
+
+// A `select` arm's wait with a trailing `catch` (`select_arm_catch`).
+fn selectArmCatch(typer: Typer, at: int) -> Diagnostic:
+  withHelp(
+    typer.at(at, "a `select` arm's wait cannot take `catch`")
+    "bind the result and replace its error in the arm's body: `r <= ch.send(x):` then `v = r catch fallback`"
+  )
+
+// What one arm waits on, checked before the bodies: its binding's type and
+// range, and the task bindings its own wait marked waited.
+struct SelectArmTyping:
+  declared: Declared
+  range: RangeSet
+  own: List<int>
+
+// `select:` (`select_stmt`). Each arm is a wait the program could write on
+// its own line, and is checked as that line. The arms' operands are
+// evaluated once, in order, as the select starts; then one arm's operation
+// goes on, and that arm's body runs. Each body starts from the state
+// before the select, and the state after it joins the bodies', as the
+// branches of an `if` join.
+fn selectStmt(mut typer: Typer, mut env: Env, id: int) -> null | Diagnostic:
+  mut arms: List<int> = []
+  let otherwise = -1
+  for kid in typer.nodeAt(id).kids:
+    k = typer.nodeAt(kid).kind
+    if k == "select-arm": now arms.push(kid)
+    if k == "select-else": now otherwise = kid
+  if arms.length() > selectArmsMax():
+    return withHelp(
+      typer.at(id, f'a `select` takes at most ${selectArmsMax()} arms, found ${arms.length()}')
+      "gather the sources into fewer channels: several senders can share one channel"
+    )
+  // S2-18 review 4: one arm runs, so an arm's permits, its acquire's
+  // included, are not its siblings'.
+  mut permits = permitBranches(typer, not typer.flow.live)
+  mut typed: List<SelectArmTyping> = []
+  mut takes: List<List<str>> = []
+  for arm in arms:
+    wait = typer.kid(arm, 0)
+    w = typer.nodeAt(wait)
+    // The parser puts a trailing `!` or `catch` outside the wait
+    // (`waitNode`), as for `r <= f()!`.
+    if w.kind == "bubble":
+      return selectArmBang(typer, wait)
+    if w.kind == "coalesce": return selectArmCatch(typer, wait)
+    op = typer.kid(wait, 0)
+    if typer.nodeAt(op).kind == "bubble": return selectArmBang(typer, op)
+    live = typer.flow.live
+    before = typer.flow.waited
+    found = (now typer.expr(mut env, wait, -1))!
+    now takes.push(permitTakesSince(mut typer, permits))
+    selectOp(typer, env, wait, op)!
+    mut own: List<int> = []
+    if live and typer.flow.live:
+      mut kept: List<int> = []
+      for w_id in typer.flow.waited:
+        if before.contains(w_id): now kept.push(w_id) else: now own.push(w_id)
+      now typer.flow = Flow(...typer.flow, waited: kept)
+    a = typer.nodeAt(arm)
+    if a.value == 1 and found.ty == tyUnit():
+      return withHelp(
+        typer.at(arm, "this arm's wait gives no value to bind")
+        "write `await` for the arm, as in `await clock.sleepMs(100):`"
+      )
+    now typed.push(
+      SelectArmTyping(declared: env.declared(found.ty, found.range), range: found.range, own: own)
+    )
+  entry = typer.flow
+  let after = deadFlow()
+  let i = 0
+  for arm in arms:
+    t = typed.get(i) ?: break
+    taken = takes.get(i) ?: []
+    now i = i.add(1, saturate)
+    now typer.flow = entry
+    if typer.flow.live:
+      mut flow = typer.flow
+      now typer.flow = deadFlow()
+      for w_id in t.own:
+        now flow.wait(w_id)
+      now typer.flow = flow
+    permitExtend(mut typer, taken)
+    now typer.pushScope()
+    a = typer.nodeAt(arm)
+    wait = typer.kid(arm, 0)
+    if a.value == 1:
+      declared = now typer.declare(mut env, a.text, arm, t.declared, t.range, false, false)
+      declared!
+      now typer.bindTaskOrigin(a.text, wait)
+      now typer.bindDetachedProcess(a.text, wait)
+    now typer.discard_tail = true
+    checked_body = now typer.block(mut env, typer.kid(arm, 1), -1)
+    checked_body!
+    now typer.popScope()
+    state = restrictFlow(now typer.takeFlow(), entry)
+    permitBranchEnd(mut typer, mut permits, state.live)
+    now after = now typer.typerJoin(mut env, after, state)
+  if otherwise >= 0:
+    now typer.flow = entry
+    now typer.discard_tail = true
+    checked_else = now typer.block(mut env, typer.kid(otherwise, 0), -1)
+    checked_else!
+    state = restrictFlow(now typer.takeFlow(), entry)
+    permitBranchEnd(mut typer, mut permits, state.live)
+    now after = now typer.typerJoin(mut env, after, state)
+  permitBranchesJoin(mut typer, permits)
+  now typer.flow = after
+  null
+
+// The operation the arm whose wait is `wait`, of the operation `op`, runs,
+// or the error for one a `select` cannot wait on (`select_op`).
+fn selectOp(typer: Typer, env: Env, wait: int, op: int) -> null | Diagnostic:
+  if typer.wait_handles.has(wait):
+    if env.kind(typer.typeAt(op) ?: tyNever()) != "Task":
+      return withHelp(
+        typer.at(
+          op
+          "a `select` arm waits on one task; wait for a list of tasks outside a `select`"
+        )
+        selectArmsHelp()
+      )
+    if typer.nodeAt(op).kind != "name":
+      return withHelp(
+        typer.at(
+          op
+          "a `select` arm waits on a task by its name: start it first, `h = task f(x)`, then `r <= h:`"
+        )
+        selectArmsHelp()
+      )
+    return null
+  call = typer.waitedCall(op)
+  if call < 0:
+    return withHelp(
+      typer.at(op, "a `select` arm waits on a call or a task handle")
+      selectArmsHelp()
+    )
+  c = typer.nodeAt(call)
+  // An arm waits on one thing that is there: `ch?.receive()` on a null
+  // `ch` would have nothing to wait on.
+  if c.kind == "optional-method-call":
+    return withHelp(
+      typer.at(op, f'a `select` arm cannot wait on an optional call, `?.${c.text}()`')
+      "narrow it first, as in `if ch is null: return` before the `select`, then write `v <= ch.receive():`"
+    )
+  let name = "call"
+  let count = 0
+  if c.kind == "method":
+    now name = c.text
+    now count = c.kids.length().sub(1, saturate)
+  elif c.kind == "call":
+    now name = c.text
+    now count = c.kids.length()
+  elif c.kind == "invoke":
+    now name = "closure"
+    now count = c.kids.length().sub(1, saturate)
+  resolved = typer.resolved_methods.get(call) ?: ""
+  timed = withHelp(
+    typer.at(op, "a `select` arm takes no `timeout_ms:`")
+    "add an arm for the deadline: `await clock.sleepMs(t):`"
+  )
+  waits_once = (
+    resolved == "ChannelReceive"
+    or resolved == "WatchNext"
+    or resolved == "SemaphoreAcquire"
+    or resolved == "Capability|SignalsNext"
+  )
+  if waits_once and count == 0: return null
+  if resolved == "ChannelSend" or resolved == "Capability|SleepMs" or resolved == "TickerNext":
+    return null
+  if waits_once: return timed
+  if (
+    resolved == "ChannelTryReceive"
+    or resolved == "ChannelTrySend"
+    or resolved == "SemaphoreTryAcquire"
+  ):
+    return withHelp(
+      typer.at(
+        op
+        f'`${name}` never waits, so a `select` arm cannot take it; write `ch.receive()`, `ch.send(v)` or `s.acquire()`, and `else:` for the arm that runs when no arm is ready'
+      )
+      selectArmsHelp()
+    )
+  withHelp(typer.at(op, f'a `select` arm cannot wait on `${name}`'), selectArmsHelp())

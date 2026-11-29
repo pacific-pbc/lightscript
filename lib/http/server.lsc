@@ -1,0 +1,735 @@
+// The server side: a request head parsed as bytes arrive, its body
+// framing, a response writer, and the WebSocket opening handshake (RFC
+// 6455 section 4.2). The parsers do no I/O, so they run in a node library
+// as well as in a program; `readRequest` reads one request from a `Stream`.
+
+import sha1
+
+// A request the server refuses, with the status code to answer:
+// 1. 400: a malformed request line, header or body framing;
+// 2. 413: a body longer than `RequestLimits.body_bytes`;
+// 3. 414: a request line longer than `RequestLimits.head_bytes`;
+// 4. 417: an `Expect` other than `100-continue`;
+// 5. 431: a head longer than `head_bytes`, or more header lines than
+//    `header_lines`;
+// 6. 501: a transfer coding other than `chunked`;
+// 7. 505: an HTTP major version other than 1;
+// 8. from `webSocketUpgrade` only: 405 and 426.
+// The message never quotes the request's bytes, only a header's name.
+// `encodeRefusal` writes the answer. It also knows 408, for a host that
+// sets its own deadline on a request (docs/l6-http.md). `reply`, when not
+// null, is the whole answer the app's `RequestLimits.body_too_large` gave
+// for a 413, or its `RequestLimits.refused` gave for any refusal, which
+// `encodeRefusal` sends in place of its own.
+pub error struct RequestError:
+  status: int
+  message: str
+  reply: Bytes | null = null
+
+fn refuse(status: int, message: str) -> RequestError:
+  RequestError(status: status, message: message)
+
+// The 413 for a body past `limit` bytes: `length` is the declared
+// Content-Length, or for a chunked body the bytes read so far. With a
+// `hook`, its answer goes in `reply`.
+fn bodyTooLong(limit: int, length: int, hook: BodyTooLarge | null) -> RequestError:
+  e = refuse(413, f'the body is longer than ${limit} bytes')
+  if hook is null: return e
+  RequestError(...e, reply: refusalBytes(hook.reply(limit, length), e))
+
+// The answer an app gives to a request lsc/http refuses: a status from
+// 400 to 599, its headers and its body. lsc/http adds `Connection: close`
+// (the connection closes after it, as after its own refusal) and, when the
+// app gave none, the Content-Length, and drops any `Connection` header of
+// the app's.
+pub struct Refusal:
+  status: int = 413
+  headers: List<Header> = []
+  body: Bytes
+
+// An app's answer to a request whose body passes
+// `RequestLimits.body_bytes`, in place of lsc/http's plain-text 413, so
+// that it can word the refusal ("send photos only; a video is too
+// large"). `limit` is `body_bytes`; `length` is the request's
+// Content-Length, or for a chunked body the bytes read so far (more than
+// `limit`). It runs while the request is parsed, before any handler, and
+// holds no capability. lsc/web sets one by default (an RFC 9457 problem).
+pub interface BodyTooLarge:
+  fn reply(self, limit: int, length: int) -> Refusal
+
+// An app's answer to every request `readRequest` refuses
+// (`RequestLimits.refused`): `status` and lsc/http's `message` in, the
+// whole answer out. The message names what was refused, which can be a
+// header's name the sender chose: an app whose answers must echo nothing
+// of the request ignores it. It covers `readRequest` (and so lsc/web's
+// connection) only, not an app that drives `requestParserWith` and `feed`
+// itself.
+pub interface Refused:
+  fn reply(self, status: int, message: str) -> Refusal
+
+// The bytes of an app's refusal, or `e`'s own plain answer when lsc/http
+// refuses to write it (a status outside 400 to 599, a header it refuses).
+// It always says `Connection: close`: first, in place of any other
+// Connection header the app gave, or where the app put it when its one
+// Connection header already says close.
+fn refusalBytes(r: Refusal, e: RequestError) -> Bytes:
+  if r.status < 400 or r.status > 599: return encodeRefusal(e)
+  given = findHeader(r.headers, "connection") ?: ""
+  closes = countHeader(r.headers, "connection") == 1 and trimOws(given).lower() == "close"
+  mut headers: List<Header> = if closes:
+    r.headers
+  else:
+    [Header(name: "Connection", value: "close")]
+  if not closes:
+    for h in withoutHeader(r.headers, "connection"):
+      now headers.push(h)
+  encoded = encodeResponse(r.status, reasonFor(r.status), headers, r.body)
+  if encoded is Bytes: return encoded
+  encodeRefusal(e)
+
+// What one request may take.
+// 1. `head_bytes`: the request line, the header lines and the blank line,
+//    line ends and empty lines before the request line included.
+// 2. `header_lines`: the header lines.
+// 3. `body_bytes`: the body, checked against its Content-Length before
+//    any of it is read, and as a chunked body's data arrives.
+// 4. `read_timeout_ms`: how long each read of the connection waits for a
+//    byte, or null for no limit. Past it the read gives
+//    `IoError("timed out")`. It bounds each read, not the whole request:
+//    a deadline for the whole request is the caller's, which holds
+//    `clock` (docs/l6-http.md, "The server side", item 2).
+// 5. `body_too_large`: the app's answer to a body past `body_bytes`
+//    (`BodyTooLarge`), or null for lsc/http's own plain-text 413.
+// 6. `refused`: the app's answer to every other refusal (`Refused`): a
+//    malformed head (400), a request line past `head_bytes` (414), a head
+//    past `head_bytes` or `header_lines` (431), an `Expect` other than
+//    100-continue (417), a malformed body (400), an unsupported coding or
+//    version (501, 505), and a body past `body_bytes` (413) when
+//    `body_too_large` is null. With both set, `body_too_large` keeps its 413. Null for
+//    lsc/http's own plain-text answers. An answer lsc/http can't write (a
+//    status outside 400 to 599, a header it refuses) falls back to its own.
+//    A read that times out is an `IoError`, not a refusal, and gets none.
+pub struct RequestLimits:
+  head_bytes: int
+  header_lines: int
+  body_bytes: int
+  read_timeout_ms: int | null
+  body_too_large: BodyTooLarge | null = null
+  refused: Refused | null = null
+
+// 16 KiB of head (node's own default), 100 header lines, 1 MiB of body,
+// and 30 seconds for each read.
+pub fn requestLimits() -> RequestLimits:
+  RequestLimits(head_bytes: 16384, header_lines: 100, body_bytes: 1048576, read_timeout_ms: 30000)
+
+// A request's body, decoded by the head's framing and bounded by
+// `limit` bytes. With `chunked` false, `length` is the Content-Length (0
+// when the request has none).
+pub struct RequestBody:
+  decoder: BodyDecoder
+  chunked: bool
+  length: int
+  limit: int
+  seen: int
+  // The app's answer to a body past `limit` (`RequestLimits`).
+  too_large: BodyTooLarge | null = null
+
+  // The body bytes in `data`, or an error: a malformed chunked body
+  // (400) or a body past the limit (413). Once `done()`, feed nothing
+  // more: the bytes after the body's end are in `leftover()`.
+  fn feed(mut self, data: Bytes) -> Bytes | RequestError:
+    mut decoder = self.decoder
+    piece = now decoder.feed(data)
+    now self.decoder = decoder
+    if piece is HttpError: return refuse(400, piece.message)
+    now self.seen = self.seen.add(piece.length(), saturate)
+    if self.seen > self.limit: return bodyTooLong(self.limit, self.seen, self.too_large)
+    piece
+
+  fn done(self) -> bool:
+    self.decoder.done
+
+  // The bytes after the body's end, from the feed that ended it: the
+  // start of the next request on the connection.
+  fn leftover(self) -> Bytes:
+    self.decoder.leftover()
+
+  // At the end of the connection: an error for a body that is not whole.
+  fn finish(self) -> null | RequestError:
+    ended = self.decoder.finish()
+    if ended is HttpError: return refuse(400, ended.message)
+    null
+
+// A request line and its headers. `version` is "HTTP/1.1" or "HTTP/1.0";
+// a later 1.x minor reads as "HTTP/1.1" (RFC 9110 section 2.5). `target`
+// is the request target as sent, such as "/notes?x=1", "*" or
+// "example.com:443".
+pub struct RequestHead:
+  method: str
+  target: str
+  version: str
+  headers: Headers
+  body: RequestBody
+
+  // Whether the connection stays open after the answer (RFC 9112 section
+  // 9.3): not after `Connection: close`; for HTTP/1.0, only after
+  // `Connection: keep-alive`.
+  fn keepAlive(self) -> bool:
+    let alive = self.version == "HTTP/1.1"
+    for item in listItems(self.headers, "connection"):
+      lower = asciiLower(item)
+      if lower == "close": return false
+      if lower == "keep-alive": now alive = true
+    alive
+
+  // Whether the client waits for `100 Continue` before it sends the body.
+  fn expectsContinue(self) -> bool:
+    expect = self.headers.get("expect") ?: return false
+    self.version == "HTTP/1.1" and asciiLower(expect) == "100-continue"
+
+// Reads a request head from bytes fed in any pieces. `feed` gives the
+// head once its blank line arrives, and `rest` then holds the bytes after
+// it: the start of the body, or of the next request. A line ends with
+// CRLF, or with a bare LF (RFC 9112 section 2.2). Empty lines before the
+// request line are skipped (the same section).
+pub struct RequestParser:
+  buf: Bytes
+  first: int
+  line_start: int
+  scan: int
+  lines: int
+  limits: RequestLimits
+  rest: Bytes
+
+  fn feed(mut self, data: Bytes) -> RequestHead | null | RequestError:
+    mut buf = self.buf
+    // The field lets go of the buffer, so the append below can grow it in
+    // place rather than copy it.
+    now self.buf = noBytes()
+    now buf.append(data)
+    limit = self.limits.head_bytes
+    let first = self.first
+    let start = self.line_start
+    let lines = self.lines
+    let i = self.scan
+    while i < buf.length():
+      if byteAt(buf, i) == 10:
+        if i >= limit: return headTooLong(first, limit)
+        let end = i
+        if end > start and byteAt(buf, end.sub(1, saturate)) == 13: now end = end.sub(1, saturate)
+        if end == start and first >= 0:
+          head = parseRequest(buf.slice(first, start) ?: noBytes(), self.limits)!
+          now self.rest = buf.slice(i.add(1, saturate), buf.length()) ?: noBytes()
+          return head
+        if end > start:
+          if first < 0:
+            now first = start
+          else:
+            now lines = lines.add(1, saturate)
+            if lines > self.limits.header_lines:
+              return refuse(
+                431
+                f'the request has more than ${self.limits.header_lines} header lines'
+              )
+        now start = i.add(1, saturate)
+      now i = i.add(1, saturate)
+    if buf.length() > limit: return headTooLong(first, limit)
+    now self.buf = buf
+    now self.first = first
+    now self.line_start = start
+    now self.lines = lines
+    now self.scan = i
+    null
+
+fn headTooLong(first: int, limit: int) -> RequestError:
+  if first < 0: return refuse(414, f'the request line is longer than ${limit} bytes')
+  refuse(431, f'the request head is longer than ${limit} bytes')
+
+// A request parser with the default limits.
+pub fn requestParser() -> RequestParser:
+  requestParserWith(requestLimits())
+
+pub fn requestParserWith(limits: RequestLimits) -> RequestParser:
+  RequestParser(
+    buf: noBytes()
+    first: -1
+    line_start: 0
+    scan: 0
+    lines: 0
+    limits: limits
+    rest: noBytes()
+  )
+
+// The index of the first `c` in `b` at or after `from`, or -1.
+fn byteIndex(b: Bytes, c: int, from: int) -> int:
+  let i = from
+  while i < b.length():
+    if byteAt(b, i) == c: return i
+    now i = i.add(1, saturate)
+  -1
+
+struct RequestLine:
+  method: str
+  target: str
+  version: str
+
+// `method SP request-target SP HTTP-version`, with one space each, as RFC
+// 9112 section 3 writes it.
+fn parseRequestLine(line: Bytes) -> RequestLine | RequestError:
+  bad = refuse(400, "malformed request line")
+  sp1 = byteIndex(line, 32, 0)
+  if sp1 <= 0: return bad
+  sp2 = byteIndex(line, 32, sp1.add(1, saturate))
+  if sp2 < 0 or byteIndex(line, 32, sp2.add(1, saturate)) >= 0: return bad
+  method = lossyText(line.slice(0, sp1) ?: noBytes())
+  if not isToken(method): return refuse(400, "the method is not a token")
+  target = lossyText(line.slice(sp1.add(1, saturate), sp2) ?: noBytes())
+  if not isTarget(target):
+    return refuse(
+      400
+      "the request target is empty or holds a control character or a non-ASCII byte"
+    )
+  v = line.slice(sp2.add(1, saturate), line.length()) ?: noBytes()
+  prefix = "HTTP/".bytes()
+  if v.length() != 8: return bad
+  let k = 0
+  while k < prefix.length():
+    if byteAt(v, k) != byteAt(prefix, k): return bad
+    now k = k.add(1, saturate)
+  major = digitAt(v, 5)
+  minor = digitAt(v, 7)
+  if major < 0 or minor < 0 or byteAt(v, 6) != char'.': return bad
+  if major != 1: return refuse(505, "the HTTP version is not 1.x")
+  version = if minor == 0: "HTTP/1.0" else: "HTTP/1.1"
+  RequestLine(method: method, target: target, version: version)
+
+// `name: value`, where the name is a token right before the colon (RFC
+// 9112 section 5.1) and the value holds no control character but a tab.
+// A line that starts with white space (obs-fold, section 5.2) is refused.
+fn parseHeaderLine(line: Bytes) -> Header | RequestError:
+  if isOws(byteAt(line, 0)): return refuse(400, "a header line starts with white space")
+  colon = byteIndex(line, 58, 0)
+  if colon < 0: return refuse(400, "a header line has no colon")
+  name = lossyText(line.slice(0, colon) ?: noBytes())
+  if not isToken(name): return refuse(400, "a header name is not a token")
+  let i = colon.add(1, saturate)
+  while i < line.length():
+    c = byteAt(line, i)
+    if (c < 32 and c != 9) or c == 127:
+      return refuse(400, f'the value of ${name} holds a control character')
+    now i = i.add(1, saturate)
+  value = lossyText(line.slice(colon.add(1, saturate), line.length()) ?: noBytes())
+  Header(name: name, value: trimOws(value))
+
+// The request line, the headers and the body framing of a whole head.
+fn parseRequest(b: Bytes, limits: RequestLimits) -> RequestHead | RequestError:
+  lines = splitLines(b)
+  first = lines.get(0) ?: return refuse(400, "malformed request line")
+  for line in lines:
+    if byteIndex(line, 13, 0) >= 0: return refuse(400, "a line holds a bare CR")
+  start = parseRequestLine(first)!
+  mut headers: List<Header> = []
+  let i = 1
+  while i < lines.length():
+    now headers.push(parseHeaderLine(lines[i])!)
+    now i = i.add(1, saturate)
+  all = Headers(list: headers)
+  hosts = countHeader(headers, "host")
+  if hosts > 1: return refuse(400, "a request can have one Host header")
+  if hosts == 0 and start.version == "HTTP/1.1":
+    return refuse(400, "an HTTP/1.1 request needs a Host header")
+  expect = all.get("expect")
+  if expect is str and asciiLower(expect) != "100-continue":
+    return refuse(417, "the only Expect this server meets is 100-continue")
+  body = requestFraming(all, start.version, limits)!
+  RequestHead(
+    method: start.method
+    target: start.target
+    version: start.version
+    headers: all
+    body: body
+  )
+
+fn requestBody(
+  decoder: BodyDecoder
+  chunked: bool
+  length: int
+  limits: RequestLimits
+) -> RequestBody:
+  RequestBody(
+    decoder: decoder
+    chunked: chunked
+    length: length
+    limit: limits.body_bytes
+    seen: 0
+    too_large: limits.body_too_large
+  )
+
+// How the body of a request with these headers is framed (RFC 9112
+// section 6.3): chunked when `Transfer-Encoding` is `chunked`; else
+// `Content-Length` bytes; else none. Refused: `Transfer-Encoding` with
+// `Content-Length` or in HTTP/1.0, or with `chunked` not last or twice
+// (400); a coding before `chunked` (501); a Content-Length that is not
+// digits or whose repeats disagree (400), or that passes the body limit
+// (413).
+fn requestFraming(
+  headers: Headers
+  version: str
+  limits: RequestLimits
+) -> RequestBody | RequestError:
+  if headers.has("transfer-encoding"):
+    if version == "HTTP/1.0": return refuse(400, "an HTTP/1.0 request cannot use Transfer-Encoding")
+    if headers.has("content-length"):
+      return refuse(400, "a request cannot have both Transfer-Encoding and Content-Length")
+    codings = listItems(headers, "transfer-encoding")
+    let chunks = 0
+    for coding in codings:
+      if asciiLower(coding) == "chunked": now chunks = chunks.add(1, saturate)
+    last = codings.get(codings.length().sub(1, saturate)) ?: ""
+    if asciiLower(last) != "chunked" or chunks > 1:
+      return refuse(400, "chunked must be the last transfer coding, once")
+    if codings.length() > 1:
+      return refuse(501, "the only transfer coding this server decodes is chunked")
+    mut decoder = chunkedBody()
+    // The refusal goes back to the client and into the host's logs, so it
+    // quotes none of the request's bytes.
+    now decoder.quotes = false
+    return requestBody(decoder, true, 0, limits)
+  if headers.has("content-length"):
+    lengths = listItems(headers, "content-length")
+    first = lengths.get(0) ?: return refuse(400, "invalid Content-Length")
+    for item in lengths:
+      if item != first: return refuse(400, "Content-Length values disagree")
+    size = parseDecimal(first) ?: return refuse(400, "invalid Content-Length")
+    if size > limits.body_bytes: return bodyTooLong(limits.body_bytes, size, limits.body_too_large)
+    return requestBody(lengthBody(size), false, size, limits)
+  requestBody(lengthBody(0), false, 0, limits)
+
+// A request read whole from a connection: its head, its body, and the
+// bytes read after it, which start the next request.
+pub struct ServerRequest:
+  head: RequestHead
+  body: Bytes
+  rest: Bytes
+
+// Reads one request from `s`, after the bytes `start` that were read
+// already, such as the last request's `rest`. Null when the connection
+// closes before a byte of a new request. Each read waits at most
+// `limits.read_timeout_ms`, the wait for a kept-alive connection's next
+// request included. For a client that expects `100 Continue`, writes it
+// before it reads the body. The connection stays open: the caller answers
+// and closes it.
+pub fn readRequest(
+  s: Stream
+  start: Bytes
+  limits: RequestLimits
+) -> ServerRequest | RequestError | IoError | null:
+  got <= readRequestOwn(s, start, limits)
+  hook = limits.refused
+  if got is RequestError and got.reply == null and hook is Refused:
+    return RequestError(...got, reply: refusalBytes(hook.reply(got.status, got.message), got))
+  got
+
+// `readRequest` with lsc/http's own refusals (`RequestLimits.refused`
+// aside).
+fn readRequestOwn(
+  s: Stream
+  start: Bytes
+  limits: RequestLimits
+) -> ServerRequest | RequestError | IoError | null:
+  mut parser = requestParserWith(limits)
+  let data = start
+  let seen = start.length()
+  let found: RequestHead | null = null
+  while found == null:
+    got = now parser.feed(data)
+    if got is RequestError: return got
+    now found = got
+    if found == null:
+      chunk <= readSome(s, limits.read_timeout_ms)
+      if chunk is IoError: return chunk
+      if chunk is null:
+        if seen == 0: return null
+        return refuse(400, "the connection closed before the request head ended")
+      now seen = seen.add(chunk.length(), saturate)
+      now data = chunk
+  head = found
+  mut body = head.body
+  if body.done(): return ServerRequest(head: head, body: noBytes(), rest: parser.rest)
+  if head.expectsContinue(): await s.write("HTTP/1.1 100 Continue\r\n\r\n".bytes())!
+  mut all = noBytes()
+  let piece = parser.rest
+  while true:
+    got = now body.feed(piece)
+    if got is RequestError: return got
+    now all.append(got)
+    if body.done(): return ServerRequest(head: head, body: all, rest: body.leftover())
+    chunk <= readSome(s, limits.read_timeout_ms)
+    if chunk is IoError: return chunk
+    if chunk is null:
+      body.finish()!
+      return refuse(400, "the connection closed inside the body")
+    now piece = chunk
+  refuse(400, "the connection closed inside the body")
+
+// No control character but a tab: what a reason phrase may hold.
+fn isReason(s: str) -> bool:
+  b = s.bytes()
+  let i = 0
+  while i < b.length():
+    c = int(b[i])
+    if (c < 32 and c != 9) or c == 127: return false
+    now i = i.add(1, saturate)
+  true
+
+// A response's bytes: `HTTP/1.1 <status> <reason>`, the headers in order,
+// `Content-Length` for a body when the headers have none, a blank line,
+// and the body. A `body` of null writes no body and no Content-Length of
+// its own: an answer to HEAD, or a 304, may still give the caller's.
+// Refused: a status outside 100 to 599, a reason with a control
+// character, a header name that is not a token or a value with a control
+// character, a `Transfer-Encoding` header, and a caller's
+// `Content-Length` that is not digits, disagrees with the body as a
+// number, or comes twice. A 1xx,
+// 204 or 304 response has no body, and a 1xx or 204 no Content-Length
+// (RFC 9110 sections 6.4.1 and 8.6), so those are refused too. Friction
+// log, Runtime 5 (Nov 4 2026): for those an empty `Bytes` is no body, as
+// null is; only a body with bytes in it is refused. A 205 has no content
+// as well, and is refused one with bytes, but goes out with
+// `Content-Length: 0`, which tells its client there is none.
+pub fn encodeResponse(
+  status: int
+  reason: str
+  headers: List<Header>
+  given_body: Bytes | null
+) -> Bytes | HttpError:
+  bodyless = status < 200 or status == 204 or status == 304
+  empty = given_body is Bytes and given_body.length() == 0
+  // A 205 has no content either, but a client reads its body by its
+  // framing, so it goes out with `Content-Length: 0` (RFC 9110 section
+  // 15.3.6): a body of bytes is refused, and none is an empty one.
+  reset = status == 205
+  if reset and given_body is Bytes and given_body.length() > 0:
+    size = if given_body.length() == 1: "1 byte" else: f'${given_body.length()} bytes'
+    return fail(f'a 205 response has no content, but this one has ${size}; pass null')
+  body: Bytes | null = if reset: Bytes() elif bodyless and empty: null else: given_body
+  if status < 100 or status > 599: return fail(f'the status is not between 100 and 599: ${status}')
+  if not isReason(reason): return fail("the reason holds a control character")
+  for h in headers:
+    if not isToken(h.name): return fail(f'the header name is not a token: "${h.name}"')
+    if not isFieldValue(h.value): return fail(f'the value of ${h.name} holds a control character')
+  if findHeader(headers, "transfer-encoding") != null:
+    return fail("a response cannot set Transfer-Encoding; pass the whole body")
+  if bodyless and body is Bytes:
+    size = if body.length() == 1: "1 byte" else: f'${body.length()} bytes'
+    return fail(f'a ${status} response has no body, but this one has ${size}; pass null')
+  lengths = countHeader(headers, "content-length")
+  if (status < 200 or status == 204) and lengths > 0:
+    return fail(f'a ${status} response cannot set Content-Length')
+  if lengths > 1: return fail("a response can set Content-Length only once")
+  size = if body is Bytes: body.length().text() else: ""
+  given = findHeader(headers, "content-length")
+  // Its syntax is checked with a body or without one (an answer to HEAD,
+  // or a 304, goes with the caller's), and it is compared with the body
+  // as a number, so `02` agrees with a 2-byte body (#984 item 1).
+  if given is str:
+    stated = trimOws(given)
+    if not isDigits(stated):
+      return fail(f'the Content-Length header is not a number of bytes: "${stated}"')
+    if body is Bytes and (parseDecimal(stated) ?: -1) != body.length():
+      return fail(f'the Content-Length header says ${stated}, but the body has ${size} bytes')
+  let head = "HTTP/1.1 " + status.text() + " " + reason + "\r\n"
+  for h in headers:
+    now head = head + headerLine(h.name, h.value)
+  if body is Bytes and lengths == 0: now head = head + headerLine("Content-Length", size)
+  now head = head + "\r\n"
+  mut out = head.bytes()
+  if body is Bytes: now out.append(body)
+  out
+
+// The bytes that `encodeAnswer` wrote, and what it left out to write
+// them.
+pub struct ResponseBytes:
+  bytes: Bytes
+  // What the status could not carry and the response went without, for
+  // the server's log, such as "a 204 response has no body; sent it
+  // without its 2 bytes". "" when it went without nothing.
+  dropped: str
+
+// The headers without any named `name`, without ASCII case.
+fn withoutHeader(headers: List<Header>, name: str) -> List<Header>:
+  want = asciiLower(name)
+  mut kept: List<Header> = []
+  for h in headers:
+    if asciiLower(h.name) != want: now kept.push(h)
+  kept
+
+// The answer to a `method` request, as `encodeResponse` writes it, but
+// with what the response cannot carry left out, rather than the whole
+// response refused (#950: a handler's 204 with a body was never sent).
+// It leaves out the body of a 1xx, 204, 205 or 304, the Content-Length of
+// a 1xx or 204, and a 205's Content-Length other than 0 (a 205 goes with
+// `Content-Length: 0`), and says so in `dropped`. An answer to HEAD goes without
+// its body as well, and keeps the body's Content-Length unless the caller
+// gave one; HEAD asks for that, so it is not in `dropped`. A caller's
+// Content-Length that disagrees with the body is refused, as is
+// everything `encodeResponse` refuses on other grounds: send
+// `encodeServerError(head_only: method == "HEAD")` then, and log why.
+pub fn encodeAnswer(
+  method: str
+  status: int
+  reason: str
+  headers: List<Header>
+  body: Bytes | null
+) -> ResponseBytes | HttpError:
+  bodyless = status < 200 or status == 204 or status == 205 or status == 304
+  unsized = status < 200 or status == 204
+  let mut sent = headers
+  mut notes: List<str> = []
+  if unsized and countHeader(headers, "content-length") > 0:
+    now sent = withoutHeader(headers, "content-length")
+    now notes.push(f'a ${status} response cannot set Content-Length; sent it without one')
+  // A 205 goes out with `Content-Length: 0`; a caller's other length
+  // went with the body it drops.
+  if status == 205:
+    given_length = findHeader(sent, "content-length")
+    if given_length is str and (parseDecimal(trimOws(given_length)) ?: -1) != 0:
+      now sent = withoutHeader(sent, "content-length")
+      now notes.push(
+        f'a 205 response has no content; sent it with Content-Length: 0, not ${trimOws(given_length)}'
+      )
+  let sent_body: Bytes | null = body
+  if body is Bytes:
+    if bodyless:
+      if body.length() > 0:
+        size = if body.length() == 1: "1 byte" else: f'${body.length()} bytes'
+        now notes.push(f'a ${status} response has no body; sent it without its ${size}')
+      now sent_body = null
+    elif method == "HEAD":
+      size = body.length().text()
+      given = findHeader(sent, "content-length")
+      // A length that is not digits is refused by `encodeResponse`.
+      if (
+        given is str
+        and countHeader(sent, "content-length") == 1
+        and isDigits(trimOws(given))
+        and (parseDecimal(trimOws(given)) ?: -1) != body.length()
+      ):
+        return fail(
+          f'the Content-Length header says ${trimOws(given)}, but the body has ${size} bytes'
+        )
+      if given is null: now sent.push(Header(name: "Content-Length", value: size))
+      now sent_body = null
+  bytes = encodeResponse(status, reason, sent, sent_body)!
+  ResponseBytes(bytes: bytes, dropped: notes.join("; "))
+
+// The reason phrase of each status that `RequestError` carries.
+fn reasonFor(status: int) -> str:
+  phrase = reasonPhrase(status)
+  if phrase == "": return "Error"
+  phrase
+
+// The answer to a refused request: its status, `Connection: close`, a
+// plain-text body of the message, and the headers its status needs: for
+// 405, `Allow: GET` (only the WebSocket handshake gives 405); for 426,
+// `Upgrade: websocket` and `Sec-WebSocket-Version: 13` (RFC 9110 section
+// 15.5.22, RFC 6455 section 4.4). Close the connection after it. For a
+// 413 whose `reply` the app's `RequestLimits.body_too_large` gave, that
+// reply, which says `Connection: close` too.
+pub fn encodeRefusal(e: RequestError) -> Bytes:
+  given = e.reply
+  if given is Bytes: return given
+  mut headers: List<Header> = [Header(name: "Connection", value: "close")]
+  if e.status == 405: now headers.push(Header(name: "Allow", value: "GET"))
+  if e.status == 426:
+    now headers.push(Header(name: "Upgrade", value: "websocket"))
+    now headers.push(Header(name: "Sec-WebSocket-Version", value: "13"))
+  now headers.push(Header(name: "Content-Type", value: "text/plain; charset=utf-8"))
+  status = if e.status >= 100 and e.status <= 599: e.status else: 400
+  message = if isFieldValue(e.message): e.message else: "the request is refused"
+  encoded = encodeResponse(status, reasonFor(status), headers, (message + "\n").bytes())
+  if encoded is Bytes: return encoded
+  "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".bytes()
+
+// Friction log, Runtime 5: the answer to send when `encodeResponse`
+// refused the one the server meant, in place of nothing: `500 Internal
+// Server Error`, `Connection: close`, and a plain-text body that says so.
+// The refusal's message stays out of the body (it can quote a header); the
+// caller logs it and closes the connection after this. With `head_only`,
+// for a HEAD request, the body is left out and its Content-Length kept,
+// as a response to HEAD has none (RFC 9110 section 9.3.2; #984).
+pub fn encodeServerError(head_only: bool = false) -> Bytes:
+  body = "the server could not encode its response\n"
+  head = "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n"
+  content = "Content-Type: text/plain; charset=utf-8\r\n"
+  length = "Content-Length: " + body.bytes().length().text() + "\r\n\r\n"
+  (head + content + length + (if head_only: "" else: body)).bytes()
+
+// The GUID that RFC 6455 section 1.3 joins to each key.
+fn webSocketGuid() -> str:
+  "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+// The `Sec-WebSocket-Accept` value for a `Sec-WebSocket-Key`: the base64
+// of the SHA-1 of the key and the GUID (RFC 6455 section 4.2.2).
+pub fn webSocketAccept(key: str) -> str:
+  sha1.sha1((key + webSocketGuid()).bytes()).base64()
+
+// A request that opens a WebSocket: its key, the accept value, and the
+// subprotocols and extensions it offers, in order.
+pub struct WebSocketUpgrade:
+  key: str
+  accept: str
+  protocols: List<str>
+  extensions: List<str>
+
+// Whether a comma-separated header holds `token`, without ASCII case.
+fn listHas(headers: Headers, name: str, token: str) -> bool:
+  for item in listItems(headers, name):
+    if asciiLower(item) == token: return true
+  false
+
+// Whether `head` opens a WebSocket (RFC 6455 section 4.2.1), with the
+// statuses of the note server's `handshakeFault`: 405 for a method other
+// than GET; 400 for HTTP/1.0 or a body; 426 without `Upgrade: websocket`;
+// 400 without `Connection: Upgrade`; 426 without one
+// `Sec-WebSocket-Version: 13`; 400 without one `Sec-WebSocket-Key` of 16
+// bytes in base64. It does not check `Origin`: a server that browsers
+// reach checks it before the 101 (RFC 6455 section 10.2).
+pub fn webSocketUpgrade(head: RequestHead) -> WebSocketUpgrade | RequestError:
+  h = head.headers
+  if head.method != "GET": return refuse(405, "a WebSocket opens with GET")
+  if head.version != "HTTP/1.1": return refuse(400, "a WebSocket opens over HTTP/1.1")
+  if not head.body.done(): return refuse(400, "a WebSocket handshake has no body")
+  if not listHas(h, "upgrade", "websocket"): return refuse(426, "Upgrade: websocket is required")
+  if not listHas(h, "connection", "upgrade"): return refuse(400, "Connection: Upgrade is required")
+  versions = h.values("sec-websocket-version")
+  if versions.length() != 1 or (versions.get(0) ?: "") != "13":
+    return refuse(426, "Sec-WebSocket-Version: 13 is required")
+  keys = h.values("sec-websocket-key")
+  key = keys.get(0) ?: ""
+  decoded = Bytes.fromBase64(key)
+  if keys.length() != 1 or decoded is ParseError or decoded.length() != 16:
+    return refuse(400, "a Sec-WebSocket-Key of 16 bytes is required")
+  WebSocketUpgrade(
+    key: key
+    accept: webSocketAccept(key)
+    protocols: listItems(h, "sec-websocket-protocol")
+    extensions: listItems(h, "sec-websocket-extensions")
+  )
+
+// The `101 Switching Protocols` answer to `upgrade`, choosing `protocol`
+// when it is not null: it must be one the client offered. After these
+// bytes the connection carries WebSocket frames.
+pub fn webSocketResponse(upgrade: WebSocketUpgrade, protocol: str | null) -> Bytes | HttpError:
+  mut headers: List<Header> = [
+    Header(name: "Upgrade", value: "websocket")
+    Header(name: "Connection", value: "Upgrade")
+    Header(name: "Sec-WebSocket-Accept", value: upgrade.accept)
+  ]
+  if protocol is str:
+    let offered = false
+    for p in upgrade.protocols:
+      if p == protocol: now offered = true
+    if not offered: return fail(f'the client did not offer the subprotocol "${protocol}"')
+    now headers.push(Header(name: "Sec-WebSocket-Protocol", value: protocol))
+  encodeResponse(101, "Switching Protocols", headers, null)

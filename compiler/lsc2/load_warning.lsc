@@ -1,0 +1,167 @@
+// The load warning (docs/reference.md, "Commands", item 18): when `lsc build`,
+// `check` or `test` starts on a host whose 1-minute load is above twice the
+// host's online CPUs, lsc prints one warning line on standard error that says
+// to run the work on a PR-isolated build host, started from a trusted checkout
+// of main (the route runs its launcher where it is started, so never from the
+// candidate's own checkout), or prints the host's `LSC_LOAD_WARNING_HINT` in place of that advice. It never refuses. When
+// writing the warning succeeds, standard output, the remaining standard error
+// and the exit status are unchanged. A failed warning write follows the normal
+// stdio rules (runtime/stdio-status.lsc) and can turn success into exit 141 for
+// a broken pipe or 1 for another write failure. The reason: a shared host hit 7
+// times its CPUs with 127 local lsc processes.
+//
+// It says nothing where it cannot tell (no /proc/loadavg, as on macOS),
+// where neither `LSC_LOAD_WARNING_HINT` is set nor (until the fallbacks go) a nonempty PATH entry contains a file or link named as the older host picker (`loadPickHostOnPath`),
+// under `LSC_LOAD_WARNING=off`, and where the command already runs where
+// it was placed: in a child of lsc (`LSC_PARENT_IDENTITY`, run.lsc's
+// `lsc2ChildEnv`), under a host reservation (`LSC_RESERVED_HOST`, `LSC_RESERVED_JOBS`, or the older `PICK_HOST`, `PICK_JOBS`: `ssh` sets
+// them on the build host; `run` sets them for a command on this machine,
+// which then says nothing), under our CI (`LSC_CI_PIDS`), or where
+// `LSC_TEST_COMPILER` names the lsc under test (our CI, Bazel); cargo's
+// tests set `LSC_LOAD_WARNING=off` (.cargo/config.toml,
+// Bazel's Rust test rules). It reads /proc/loadavg and the host's
+// online CPUs (/sys/devices/system/cpu/online; where that can't be read,
+// `env.cpuCount()`, which reads the affinity mask and the cgroup's CPU
+// quota files), and only above the threshold looks at PATH's entries with
+// `lstat`. No child process.
+
+// The variables under which lsc says nothing (above).
+fn loadQuietVariables() -> List<str>:
+  [
+    "LSC_PARENT_IDENTITY"
+    "LSC_RESERVED_HOST"
+    "LSC_RESERVED_JOBS"
+    "PICK_HOST"
+    "PICK_JOBS"
+    "LSC_CI_PIDS"
+    "LSC_TEST_COMPILER"
+  ]
+
+// The first field of /proc/loadavg's text, the 1-minute load, as written
+// (`7.12`), or null where it is no decimal.
+fn loadField(text: str) -> str | null:
+  first = text.trim().split(" ").get(0) ?: return null
+  if first == "": return null
+  let dots = 0
+  for b in first.bytes():
+    c = int(b)
+    if c == 46: now dots = dots.add(1, saturate) elif not isDigit(c): return null
+  if dots > 1 or first.startsWith(".") or first.endsWith("."): return null
+  first
+
+// A load as written, in hundredths: `7.12` is 712, `7.1` is 710 and `7`
+// is 700; digits past the second decimal are dropped.
+fn loadHundredths(field: str) -> int:
+  let whole = 0
+  let fraction = 0
+  let decimals = 0
+  let after = false
+  for b in field.bytes():
+    c = int(b)
+    if c == 46:
+      now after = true
+      continue
+    digit = c.sub(48, saturate)
+    if after:
+      (
+        if decimals < 2:
+          now fraction = fraction.mul(10, saturate).add(digit, saturate)
+          now decimals = decimals.add(1, saturate)
+      )
+    else:
+      now whole = whole.mul(10, saturate).add(digit, saturate)
+  while decimals < 2:
+    now fraction = fraction.mul(10, saturate)
+    now decimals = decimals.add(1, saturate)
+  whole.mul(100, saturate).add(fraction, saturate)
+
+// A count of digits `text` holds as a number, or null where it holds
+// anything else or nothing.
+fn loadNumber(text: str) -> int | null:
+  if text == "": return null
+  let n = 0
+  for b in text.bytes():
+    c = int(b)
+    if not isDigit(c): return null
+    now n = n.mul(10, saturate).add(c.sub(48, saturate), saturate)
+  n
+
+// The CPUs a Linux CPU list names, as /sys/devices/system/cpu/online
+// writes it (`0-63`, `0-3,8-11`, `0`), or null where it is no such list.
+fn loadCpuList(text: str) -> int | null:
+  list = text.trim()
+  if list == "": return null
+  let count = 0
+  for part in list.split(","):
+    dash = part.indexOf("-")
+    if at := dash:
+      from = loadNumber(part.slice(0, at) ?: "") ?: return null
+      to = loadNumber(part.slice(at.add(1, saturate), part.length()) ?: "") ?: return null
+      if to < from: return null
+      span = to.sub(from, saturate)
+      now count = count.add(span, saturate).add(1, saturate)
+    else:
+      _ = loadNumber(part) ?: return null
+      now count = count.add(1, saturate)
+  if count < 1: return null
+  count
+
+// Whether a load of `hundredths` is above twice `cpus`.
+fn loadTooHigh(hundredths: int, cpus: int) -> bool:
+  hundredths > cpus.mul(200, saturate)
+
+// The warning for `command` at `load` (as /proc/loadavg writes it) on
+// `cpus` online CPUs: run it on a PR-isolated build host, started from a
+// trusted checkout of main, whose launcher runs where it is started.
+// With the host's `hint` (LSC_LOAD_WARNING_HINT), the line ends with it in
+// place of the generic advice.
+fn loadWarningLine(command: str, load: str, cpus: int, hint: str = "") -> str:
+  if hint != "": return f'warning: this host is at ${load} on ${cpus} online CPUs; ${hint}'
+  f'warning: this host is at ${load} on ${cpus} online CPUs; run `lsc ${command} <paths>` on a PR-isolated build host instead, started from a trusted checkout of main, never from the candidate checkout'
+
+// Whether the older host picker's binary is in one of PATH's folders: a
+// file or a link there.
+// An empty entry, which a shell reads as the working folder, is skipped.
+fn loadPickHostOnPath[env, fs.read]() -> bool:
+  path = diagValue("PATH") ?: return false
+  for dir in path.split(":"):
+    if dir == "": continue
+    info <= fs.info(diagJoin(dir, "pick-host"))
+    if info is FileInfo and (info.kind == "file" or info.kind == "link"): return true
+  false
+
+// The host's online CPUs: /sys/devices/system/cpu/online's count, else
+// `env.cpuCount()` (the CPUs this process may use). `LSC_CPU_ONLINE_FILE`,
+// for lsc's own tests, reads another file in its place.
+fn loadOnlineCpus[env, fs.read]() -> int:
+  file = diagValue("LSC_CPU_ONLINE_FILE") ?: "/sys/devices/system/cpu/online"
+  read <= fs.readBytes(file)
+  if read is Bytes:
+    if counted := loadCpuList(read.textLossy()): return counted
+  env.cpuCount()
+
+// The warning for `command` where the host's load calls for one (above),
+// else null. `LSC_LOADAVG_FILE`, for lsc's own tests, reads another file
+// in place of /proc/loadavg.
+fn loadWarningFor[env, fs.read](command: str) -> str | null:
+  if (diagValue("LSC_LOAD_WARNING") ?: "") == "off": return null
+  for name in loadQuietVariables():
+    if (diagValue(name) ?: "") != "": return null
+  file = diagValue("LSC_LOADAVG_FILE") ?: "/proc/loadavg"
+  read <= fs.readBytes(file)
+  if read is IoError: return null
+  field = loadField(read.textLossy()) ?: return null
+  cpus <= loadOnlineCpus()
+  if not loadTooHigh(loadHundredths(field), cpus): return null
+  // On where the host says where to run such work (LSC_LOAD_WARNING_HINT,
+  // host_settings.lsc); until the release that drops the fallbacks, also
+  // where a host picker is on PATH.
+  hint = loadWarningHintText()
+  if hint == "":
+    named <= loadPickHostOnPath()
+    if not named: return null
+  loadWarningLine(command, field, cpus, hint)
+
+// Prints the warning for `command` where there is one (`loadWarningFor`).
+fn loadWarning[env, fs.read, log](command: str):
+  if line <:= loadWarningFor(command): _ <= log.err(line)

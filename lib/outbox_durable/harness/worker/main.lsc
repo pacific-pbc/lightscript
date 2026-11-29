@@ -1,0 +1,155 @@
+import json
+import outbox
+import outbox_durable
+import retry
+
+// A process that shares a durable outbox folder with another, for
+// lib/outbox_durable/multiproc/durable_procs.test.lsc. Modes (first argument):
+//
+//   hold DIR KEY READY RELEASE SENDS PIDFILE NAME [LIMIT_BYTES]
+//     claims KEY, appends "NAME KEY" to SENDS (the request leaves), writes
+//     READY, then waits for the file RELEASE (the test kills it first).
+//     LIMIT_BYTES, when given, is the Durable's compaction threshold.
+//   churn DIR NAME N SHARED SENDS PIDFILE
+//     offers N keys of its own and SHARED keys that every churn offers, then
+//     claims, appends "NAME KEY" to SENDS and settles Accepted until all of
+//     them are sent. Exit 0; 3 or 4 on a fault, which it prints.
+
+fn open(dir: str, name: str, limit: int | null = null) -> outbox_durable.Durable<str>:
+  outbox_durable.Durable(
+    dir: dir
+    codec: json.codec<outbox.EvOffer<str> | outbox.EvOther>()
+    name: name
+    limit_bytes: limit
+  )
+
+fn policy() -> outbox.Policy:
+  outbox.Policy(
+    backoff: retry.Backoff(first_ms: 10, max_ms: 100)
+    patience_ms: 600_000
+    gave_up: "no answer"
+  )
+
+fn entry(key: str, group: str, now_ms: int) -> outbox.Entry<str>:
+  outbox.Entry(
+    key: key
+    group: group
+    fingerprint: "x"
+    payload: key
+    queued_at: now_ms
+    next_at: now_ms
+  )
+
+fn arg[args](i: int) -> str:
+  args.list().get(i) ?: ""
+
+fn main[fs, task, clock, random, proc, args, log]() -> int in 0..255:
+  mode = arg(0)
+  if mode == "hold": return await hold()
+  if mode == "churn": return await churn()
+  _ <= log.err("worker: unknown mode " + mode)
+  2
+
+fn hold[fs, task, clock, random, proc, args, log]() -> int in 0..255:
+  dir = arg(1)
+  key = arg(2)
+  d = open(dir, arg(7), int.parse(arg(8)) catch null)
+  _ <= fs.writeText(arg(6), proc.selfPid().text())
+  got <= outbox_durable.claim(d, clock.nowMs())
+  if got is outbox_durable.DurableError:
+    _ <= log.err("worker hold: " + got.message)
+    return 3
+  for c in got:
+    if c.entry.key == key:
+      _ <= fs.appendText(arg(5), f'${arg(7)} ${key}\n')
+      _ <= fs.writeText(arg(3), "claimed")
+      let waited = 0
+      while waited < 60_000:
+        there <= fs.exists(arg(4))
+        if there is bool and there: break
+        await clock.sleepMs(20)
+        now waited = waited.add(20, saturate)
+      _ <= outbox_durable.settleClaim(d, c, outbox.Accepted(), policy(), clock.nowMs())
+      return 0
+  _ <= log.err("worker hold: " + key + " was not claimed")
+  3
+
+fn offerAll[fs, task, clock](d: outbox_durable.Durable<str>, keys: List<str>) -> str:
+  let i = 0
+  while i < keys.length():
+    began <= outbox_durable.begin(d, 20_000)
+    if began is outbox_durable.DurableError: return began.message
+    mut txn = began
+    let j = 0
+    while j < 10 and i < keys.length():
+      k = keys.get(i) ?: ""
+      _ = now txn.offer(entry(k, "g-" + k, clock.nowMs()))
+      now i = i.add(1, saturate)
+      now j = j.add(1, saturate)
+    done <= outbox_durable.end(txn)
+    if done is outbox_durable.DurableError: return done.message
+  ""
+
+fn allSent[fs, clock](d: outbox_durable.Durable<str>, keys: List<str>) -> bool | str:
+  began <= outbox_durable.begin(d, 20_000)
+  if began is outbox_durable.DurableError: return began.message
+  let all = true
+  for k in keys:
+    e = began.box.get(k)
+    if e == null or e.phase != .sent: now all = false
+  await outbox_durable.abandon(began)
+  all
+
+fn churn[fs, task, clock, random, proc, args, log]() -> int in 0..255:
+  dir = arg(1)
+  name = arg(2)
+  n = int.parse(arg(3)) catch 0
+  shared = int.parse(arg(4)) catch 0
+  sends = arg(5)
+  d = open(dir, name)
+  _ <= fs.writeText(arg(6), proc.selfPid().text())
+  mut keys: List<str> = []
+  let i = 0
+  while i < n:
+    now keys.push(f'${name}-${i}')
+    now i = i.add(1, saturate)
+  let j = 0
+  while j < shared:
+    now keys.push(f's-${j}')
+    now j = j.add(1, saturate)
+  bad <= offerAll(d, keys)
+  if bad != "":
+    _ <= log.err("worker churn: offer: " + bad)
+    return 3
+  let waited = 0
+  while waited < 120_000:
+    got <= outbox_durable.claim(d, clock.nowMs(), wait_ms: 20_000)
+    if got is outbox_durable.DurableError:
+      _ <= log.err("worker churn: claim: " + got.message)
+      return 3
+    for c in got:
+      _ <= fs.appendText(sends, f'${name} ${c.entry.key}\n')
+      s <= outbox_durable.settleClaim(
+        d
+        c
+        outbox.Accepted()
+        policy()
+        clock.nowMs()
+        wait_ms: 20_000
+      )
+      if s is outbox_durable.DurableError:
+        _ <= log.err("worker churn: settle: " + s.message)
+        return 3
+      if s.stale:
+        _ <= log.err("worker churn: settle of " + c.entry.key + " was stale")
+        return 3
+    if got.length() == 0:
+      fin <= allSent(d, keys)
+      if fin is str:
+        _ <= log.err("worker churn: " + fin)
+        return 3
+      if fin: return 0
+      await clock.sleepMs(5)
+      now waited = waited.add(5, saturate)
+  _ <= log.err("worker churn: timed out")
+  4

@@ -1,0 +1,924 @@
+// Names: which table and column a reference means (resolve.c's
+// lookupName), and what affinity and collation an expression carries
+// (sqlite3ExprAffinity, sqlite3ExprCollSeq).
+
+import schema
+import func
+import parse
+import value
+import tokenize
+import parse.{Ast}
+
+// A table in a FROM clause, open on `cursor`.
+struct Source:
+  name: str  // its alias, or its name as written
+  table: schema.Table
+  cursor: int
+  regs: int  // -1; or a row in registers: the rowid in regs, column i in regs + 1 + i
+  aliased: bool  // it has an alias, which alone names it
+  late: bool  // a FROM query or WITH table, typed only after its SELECT is walked (sqlite3SelectAddTypeInfo)
+  // The SELECT of a parenthesized join (SF_NestedFrom): what each column answers to; else none.
+  enames: List<EName>
+  temp_view: bool  // a TEMP view, which answers to `temp` and not to `main`
+
+// What a column of the SELECT of a parenthesized join answers to, as its
+// ExprList_item's zEName: `db.tab.col` (ENAME_TAB); or for a table's rowid,
+// which the SELECT adds as a column of its own, `db.tab` and any rowid name
+// (ENAME_ROWID). `db` is "*" for an item with no schema (schemaless).
+struct EName:
+  db: str
+  tab: str
+  col: str
+  rowid: bool
+
+// One SELECT's names. In `agg_mode` its columns read the registers an
+// aggregate query copied them to, and its aggregate calls their results.
+// While `use_aliases` is set (its WHERE), a name no table has can be one
+// of its result columns' AS names (`aliases`), as in resolveAlias.
+struct Scope:
+  sources: List<Source>
+  agg_mode: bool
+  aliases: List<Alias>
+  use_aliases: bool
+  joins: Joins
+  excluded: int  // -1; or the row an upsert would insert, held as Source.regs holds one, which `excluded.x` reads
+  from: int  // the FROM that gives `sources`, or -1
+
+// What a FROM clause's joins add to its WHERE, as sqlite3ProcessJoin
+// adds it: each ON term, with the table a LEFT JOIN's term belongs to
+// (-1 for an inner join's, which is a WHERE term like any other); and as
+// bits, the right tables of LEFT JOINs, and the tables joined by an outer
+// or a CROSS JOIN, which keep their place in the order (whereLoopAddAll's
+// mPrereq). With them, each table's INDEXED BY or NOT INDEXED, which the
+// planner obeys.
+struct Joins:
+  on: List<int>
+  on_left: List<int>
+  nested: int  // the first ON terms in `on`, of parenthesized joins, which come before the WHERE's
+  left: int
+  outer: int  // JT_OUTER
+  cross: int  // JT_CROSS
+  indexed_by: List<str>  // for each table, the index its INDEXED BY names, or ""
+  not_indexed: int  // the tables NOT INDEXED, as bits
+  shown: List<str>  // for each table, its name as EXPLAIN QUERY PLAN gives it (%S)
+  args: List<int>  // for each table, a table-valued function's arguments (an nkList), or -1
+
+fn noJoins() -> Joins:
+  Joins(
+    on: []
+    on_left: []
+    nested: 0
+    left: 0
+    outer: 0
+    cross: 0
+    indexed_by: []
+    not_indexed: 0
+    shown: []
+    args: []
+  )
+
+// An UPDATE's or a DELETE's one table `qn`, with its INDEXED BY name (or
+// -1) and whether it is NOT INDEXED.
+fn tableJoins(g: G, qn: int, indexed: int, not_indexed: bool) -> Joins:
+  named = if indexed >= 0: g.ast.name(indexed) else: ""
+  Joins(
+    on: []
+    on_left: []
+    nested: 0
+    left: 0
+    outer: 0
+    cross: 0
+    indexed_by: [named]
+    not_indexed: if not_indexed: 1 else: 0
+    shown: [shownName(g, qn)]
+    args: [-1]
+  )
+
+struct Alias:
+  name: str
+  expr: int
+
+// An aggregate call of the scope at `depth`, accumulating in `reg`. With
+// DISTINCT, `distinct` is the ephemeral index of the arguments seen.
+struct AggCall:
+  depth: int
+  node: int
+  reg: int
+  f: func.FuncRef
+  distinct: int
+
+// A column an aggregate query shows through: a copy of the scope's column
+// from the last row the loop visited (SQLite's AggInfo columns).
+struct AggCol:
+  depth: int
+  source: int
+  column: int
+  reg: int
+
+// What a column reference means.
+struct ColRef:
+  depth: int
+  source: int  // -1 for an UPSERT's excluded row
+  column: int  // -1 for the rowid
+  table: schema.Table
+
+fn pushScope(mut g: G, sources: List<Source>):
+  mut ss = g.scopes
+  now g.scopes = []
+  now ss.push(
+    Scope(
+      sources: sources
+      agg_mode: false
+      aliases: []
+      use_aliases: false
+      joins: noJoins()
+      excluded: -1
+      from: -1
+    )
+  )
+  now g.scopes = ss
+
+// A SELECT's scope, whose `sources` are FROM `from`'s items.
+fn pushFromScope(mut g: G, sources: List<Source>, from: int):
+  mut ss = g.scopes
+  now g.scopes = []
+  now ss.push(
+    Scope(
+      sources: sources
+      agg_mode: false
+      aliases: []
+      use_aliases: false
+      joins: noJoins()
+      excluded: -1
+      from: from
+    )
+  )
+  now g.scopes = ss
+
+// An UPSERT's DO UPDATE scope: its table, and `excluded`, the row the
+// INSERT would have added, in registers from `excluded` (its rowid, then
+// its columns).
+fn pushUpsertScope(mut g: G, sources: List<Source>, excluded: int):
+  mut ss = g.scopes
+  now g.scopes = []
+  now ss.push(
+    Scope(
+      sources: sources
+      agg_mode: false
+      aliases: []
+      use_aliases: false
+      joins: noJoins()
+      excluded: excluded
+      from: -1
+    )
+  )
+  now g.scopes = ss
+
+fn popScope(mut g: G):
+  mut ss = g.scopes
+  now g.scopes = []
+  now ss.pop()
+  now g.scopes = ss
+
+fn depth(g: G) -> int:
+  g.scopes.length().sub(1, saturate)
+
+fn setAggMode(mut g: G, d: int, on: bool):
+  sc = g.scopes.get(d) ?: return
+  mut ss = g.scopes
+  now g.scopes = []
+  put(
+    mut ss
+    d
+    Scope(
+      sources: sc.sources
+      agg_mode: on
+      aliases: sc.aliases
+      use_aliases: sc.use_aliases
+      joins: sc.joins
+      excluded: sc.excluded
+      from: sc.from
+    )
+  )
+  now g.scopes = ss
+
+// Turns the alias names of the scope at `d` on or off; gives the old
+// setting.
+fn useAliases(mut g: G, d: int, on: bool) -> bool:
+  sc = g.scopes.get(d) ?: return false
+  mut ss = g.scopes
+  now g.scopes = []
+  put(
+    mut ss
+    d
+    Scope(
+      sources: sc.sources
+      agg_mode: sc.agg_mode
+      aliases: sc.aliases
+      use_aliases: on
+      joins: sc.joins
+      excluded: sc.excluded
+      from: sc.from
+    )
+  )
+  now g.scopes = ss
+  sc.use_aliases
+
+// Replaces the sources of the scope at `d`: GROUP BY reads its tables'
+// columns from registers once they are sorted.
+fn setSources(mut g: G, d: int, sources: List<Source>):
+  sc = g.scopes.get(d) ?: return
+  mut ss = g.scopes
+  now g.scopes = []
+  put(
+    mut ss
+    d
+    Scope(
+      sources: sources
+      agg_mode: sc.agg_mode
+      aliases: sc.aliases
+      use_aliases: sc.use_aliases
+      joins: sc.joins
+      excluded: sc.excluded
+      from: sc.from
+    )
+  )
+  now g.scopes = ss
+
+fn setAliases(mut g: G, d: int, aliases: List<Alias>):
+  sc = g.scopes.get(d) ?: return
+  mut ss = g.scopes
+  now g.scopes = []
+  put(
+    mut ss
+    d
+    Scope(
+      sources: sc.sources
+      agg_mode: sc.agg_mode
+      aliases: aliases
+      use_aliases: sc.use_aliases
+      joins: sc.joins
+      excluded: sc.excluded
+      from: sc.from
+    )
+  )
+  now g.scopes = ss
+
+fn setJoins(mut g: G, d: int, joins: Joins):
+  sc = g.scopes.get(d) ?: return
+  mut ss = g.scopes
+  now g.scopes = []
+  put(
+    mut ss
+    d
+    Scope(
+      sources: sc.sources
+      agg_mode: sc.agg_mode
+      aliases: sc.aliases
+      use_aliases: sc.use_aliases
+      joins: joins
+      excluded: sc.excluded
+      from: sc.from
+    )
+  )
+  now g.scopes = ss
+
+// Whether a folded name is one of the rowid's names.
+fn isRowidKey(key: str) -> bool:
+  key == "rowid" or key == "oid" or key == "_rowid_"
+
+// The column `name` of a source's table: its position, -1 for a rowid
+// name the table has no column for, or -2.
+fn columnOf(t: schema.Table, name: str) -> int:
+  columnOfKey(t, schema.foldName(name))
+
+// columnOf for a name already folded.
+fn columnOfKey(t: schema.Table, key: str) -> int:
+  c = schema.columnIndexKey(t, key)
+  if c >= 0: return c
+  if isRowidKey(key) and not t.without_rowid: return -1
+  -2
+
+// A result column's AS name used in the WHERE of its own SELECT, at depth
+// `depth`: its expression stands in for the name.
+struct AliasRef:
+  depth: int
+  name: str
+  expr: int
+
+// The column a nkColumn node names, searching the scopes from the
+// innermost out. Records how far out the reference reached. An alias is
+// not a column here.
+fn resolveColumn(mut g: G, e: int) -> ColRef | GenError:
+  r = lookupName(mut g, e)!
+  if r is ColRef: return r
+  fail(f'no such column: ${g.ast.span(e)}')
+
+// Whether FROM item `src` has no schema (pTab->pSchema 0): a FROM query, a
+// WITH table, the recursive table, or a parenthesized join's SELECT; not
+// a table, a virtual table or a view (root -1, not `late`).
+fn schemaless(src: Source) -> bool:
+  t = src.table
+  t.vtab == 0 and t.root <= 0 and (src.late or t.root != -1)
+
+// Whether `src` answers to the qualifier `tab` of a column name, and to
+// its database `db` ("" for none), as lookupName matches a FROM item: a
+// table of main, a view, or the temp schema table, only in its own
+// database; then by its alias or name; but a schema table under no alias
+// by SQLite's name for it, or its other names (isValidSchemaTableName). An
+// item with no schema, a FROM query, a WITH table or a parenthesized join's
+// SELECT, matches the database `*` alone, which no item with a schema
+// matches (resolve.c 421: pTab->pSchema against pSchema).
+fn qualifies(src: Source, tab: str, db: str) -> bool:
+  t = src.table
+  temp = schema.isTempSchema(t)
+  if db != "" and schemaless(src) != (db == "*"): return false
+  in_temp = temp or src.temp_view
+  own_db = t.root > 0 or (t.vtab == 0 and not schemaless(src))
+  if own_db and ((db == "temp" and not in_temp) or (db == "main" and in_temp)): return false
+  if t.root != 1 or src.aliased: return schema.sameName(src.name, tab)
+  key = schema.foldName(tab)
+  if temp:
+    if key == "sqlite_temp_master" or key == "sqlite_temp_schema": return true
+    return db != "" and (key == "sqlite_master" or key == "sqlite_schema")
+  key == "sqlite_master" or key == "sqlite_schema"
+
+// What a nkColumn node names: a column, or in a WHERE an alias, which a
+// scope's own columns hide (lookupName).
+fn lookupName(mut g: G, e: int) -> ColRef | AliasRef | GenError:
+  ast = g.ast
+  n = ast.count(e)
+  col_name = ast.name(ast.kid(e, n.sub(1, saturate)))
+  qualifier = if n >= 2: ast.name(ast.kid(e, n.sub(2, saturate))) else: ""
+  // A table's own CHECK or generated column ignores a database qualifier
+  // (NC_IsCheck), as sqlite3ResolveSelfReference resolved it.
+  qualified = n == 3 and not g.ddl
+  db = if qualified: schema.foldName(ast.name(ast.kid(e, 0))) else: ""
+  if qualified and db != "main" and db != "temp": return fail(f'no such column: ${ast.span(e)}')
+  lookupParts(mut g, col_name, qualifier, db, n == 2, ast.span(e))
+
+// lookupName for column `col_name` of table `qualifier` ("" for none) in
+// database `db` ("" for none); `two_part` for a name written `x.y`. `shown`
+// is the name as the messages give it.
+fn lookupParts(
+  mut g: G
+  col_name: str
+  qualifier: str
+  db: str
+  two_part: bool
+  shown: str
+) -> ColRef | AliasRef | GenError:
+  key = schema.foldName(col_name)
+  let d = depth(g)
+  while d >= 0:
+    sc = g.scopes.get(d) ?: break
+    // A trigger's scope 0 holds NEW and OLD, which only a qualified name
+    // finds: a bare column is its statement's own table's (or none).
+    if g.trig_active and d == 0 and qualifier == "":
+      now d = d.sub(1, saturate)
+      continue
+    let found = -1
+    let found_col = -2
+    let matches = 0
+    if hasNested(sc.sources):
+      m = nestedMatch(sc.sources, key, qualifier, db)
+      now matches = m.count
+      now found = m.source
+      now found_col = m.column
+    else:
+      let i = 0
+      for src in sc.sources:
+        if qualifier == "" or qualifies(src, qualifier, db):
+          c = columnOfKey(src.table, key)
+          if c >= 0 or (c == -1 and (qualifier != "" or sc.sources.length() == 1)):
+            now matches = matches.add(1, saturate)
+            if found < 0:
+              now found = i
+              now found_col = c
+        now i = i.add(1, saturate)
+    if matches > 1: return fail(f'ambiguous column name: ${shown}')
+    if matches == 1:
+      src = sc.sources.get(found) ?: break
+      now g.ref_depth = g.ref_depth.min(d)
+      now g.type_reach = g.type_reach.min(d)
+      return ColRef(depth: d, source: found, column: found_col, table: src.table)
+    // excluded.x, which only a name no table of the scope has reaches. Its
+    // source is -1, and it reads a register, with no affinity or collation.
+    if two_part and sc.excluded >= 0 and schema.foldName(qualifier) == "excluded":
+      src = sc.sources.get(0) ?: break
+      c = columnOfKey(src.table, key)
+      if c >= -1:
+        now g.ref_depth = g.ref_depth.min(d)
+        now g.type_reach = g.type_reach.min(d)
+        return ColRef(depth: d, source: -1, column: c, table: src.table)
+    if qualifier == "" and sc.use_aliases:
+      for a in sc.aliases:
+        if schema.sameName(a.name, col_name):
+          if d != depth(g):
+            return fail(f'not supported yet: ${col_name}, an alias of an outer query')
+          return AliasRef(depth: d, name: a.name, expr: a.expr)
+    now d = d.sub(1, saturate)
+  fail(f'no such column: ${shown}')
+
+fn hasNested(sources: List<Source>) -> bool:
+  for src in sources:
+    if src.enames.length() > 0: return true
+  false
+
+// What nestedMatch finds in one scope: how many columns the name matches
+// (more than one is ambiguous), and the last one's source and column.
+struct Match:
+  count: int
+  source: int
+  column: int
+
+// lookupName's search of the FROM of a scope that holds the SELECT of a
+// parenthesized join (SF_NestedFrom). Such a SELECT's columns answer to
+// their ENames first; then, if none did and the name has a table, the
+// SELECT answers to its own alias, and the column is the first of that
+// name. A rowid name that no column has is the rowid of the one table or
+// rowid column that could give it (cntTab), and ambiguous if there are more.
+fn nestedMatch(sources: List<Source>, key: str, qualifier: str, db: str) -> Match:
+  let cnt = 0
+  let cnt_tab = 0
+  let source = -1
+  let column = -2
+  let nested = false
+  let i = 0
+  for src in sources:
+    let done = false
+    if src.enames.length() > 0:
+      let hit = false
+      let j = 0
+      for e in src.enames:
+        if enameMatches(e, key, qualifier, db) and (not e.rowid or cnt == 0):
+          if not e.rowid:
+            now cnt = cnt.add(1, saturate)
+            now hit = true
+          now cnt_tab = cnt_tab.add(1, saturate)
+          now source = i
+          now column = j
+          now nested = true
+        now j = j.add(1, saturate)
+      now done = hit or qualifier == ""
+    if not done and (qualifier == "" or qualifies(src, qualifier, db)):
+      c = schema.columnIndexKey(src.table, key)
+      if c >= 0:
+        now cnt = cnt.add(1, saturate)
+        now source = i
+        now column = c
+        now nested = src.enames.length() > 0
+      if cnt == 0 and not src.table.without_rowid:
+        now cnt_tab = cnt_tab.add(1, saturate)
+        now source = i
+        now nested = false
+    now i = i.add(1, saturate)
+  if cnt == 0 and cnt_tab >= 1 and source >= 0 and isRowidKey(key):
+    now cnt = cnt_tab
+    if not nested: now column = -1
+  Match(count: cnt, source: source, column: column)
+
+// sqlite3MatchEName: whether a column that answers to `e` is column `key`
+// (folded) of table `qualifier` in database `db`, each "" for any. A rowid
+// column is any rowid name.
+fn enameMatches(e: EName, key: str, qualifier: str, db: str) -> bool:
+  if db != "" and not schema.sameName(e.db, db): return false
+  if qualifier != "" and not schema.sameName(e.tab, qualifier): return false
+  if e.rowid: return isRowidKey(key)
+  schema.foldName(e.col) == key
+
+// The affinity an expression carries into a comparison, or 0 for none
+// (sqlite3ExprAffinity): a column's own, a CAST's type, or a subquery's
+// first column's.
+fn exprAffinity(mut g: G, e: int) -> int:
+  ast = g.ast
+  k = ast.kind(e)
+  if k == parse.nkColumn():
+    r = lookupName(mut g, e)
+    if r is GenError: return 0
+    if r is AliasRef:
+      was = useAliases(mut g, r.depth, false)
+      a = exprAffinity(mut g, r.expr)
+      useAliases(mut g, r.depth, was)
+      return a
+    if r.source < 0 or lateRef(g, r): return 0
+    // NEW.x and OLD.x are TK_TRIGGER, which has no affinity (its collation
+    // is its column's).
+    if g.trig_active and r.depth == 0:
+      return 0
+    if r.column < 0 or r.column == r.table.rowid_alias: return value.affInteger()
+    c = r.table.columns.get(r.column) ?: return 0
+    return c.affinity
+  if k == parse.nkCast():
+    t = ast.kid(e, 1)
+    return value.typeAffinity(if t >= 0: parse.dequote(ast.span(t)) else: "")
+  if k == parse.nkCollate(): return exprAffinity(mut g, ast.kid(e, 0))
+  if k == parse.nkSubquery(): return subqueryAffinity(mut g, ast.kid(e, 0))
+  0
+
+// The first result column of a subquery, read in the scope of its
+// rightmost SELECT: its affinity, or its collation. A leading star stands
+// for the first column it expands to, as after sqlite3SelectPrep. A VALUES
+// has no scope of its own.
+fn subqueryAffinity(mut g: G, sel: int) -> int:
+  n = pushWith(mut g, g.ast.kid(sel, 0))
+  r = subqueryAffinityUnder(mut g, sel, true)
+  popWith(mut g, n)
+  r
+
+// The same for x IN (SELECT ...). sqlite3CodeRhsOfIN and the WHERE terms
+// read the query before it is coded, and it codes a copy (expr.c, around
+// exprINAffinity), so no FROM query in it is flattened: its FROM is as
+// sqlite3SelectPrep left it.
+fn inSubqueryAffinity(mut g: G, sel: int) -> int:
+  saved_ctx = g.from_ctx
+  saved_at = g.from_at
+  saved_eager = g.eager_types
+  now g.from_ctx = noFromCtx()
+  now g.from_at = 0
+  now g.eager_types = false
+  n = pushWith(mut g, g.ast.kid(sel, 0))
+  r = subqueryAffinityUnder(mut g, sel, false)
+  popWith(mut g, n)
+  now g.from_ctx = saved_ctx
+  now g.from_at = saved_at
+  now g.eager_types = saved_eager
+  r
+
+fn subqueryAffinityUnder(mut g: G, sel: int, flat: bool) -> int:
+  ast = g.ast
+  core = subqueryCore(g, sel)
+  if ast.kind(core) == parse.nkValues():
+    h = valuesHead(g, sel)
+    saved_v = g.ref_depth
+    a = exprAffinity(mut g, ast.kid(h.row, 0))
+    now g.ref_depth = saved_v
+    return a
+  first = subqueryFirst(g, sel)
+  if first < 0 and not subqueryStar(g, sel): return 0
+  // Read at code time (codeCompare comes after the subquery is coded), its
+  // FROM is as core() makes it, flattenings in. A late typing pass (a
+  // floor) reads it as sqlite3SelectAddTypeInfo left it.
+  saved_ctx = g.from_ctx
+  if flat and g.type_floor < 0:
+    items = fromItems(g, ast.kid(core, 1))
+    if items is List<FromItem>:
+      own = ast.kind(ast.kid(sel, 1)) != parse.nkCompound()
+      now g.from_ctx = fromCtx(g, core, items, DestScalar(reg: -1, done: -1), own, noLim())
+  sources = fromSources(mut g, ast.kid(core, 1), false)
+  now g.from_ctx = saved_ctx
+  if sources is GenError: return 0
+  saved = g.ref_depth
+  pushFromScope(mut g, sources, ast.kid(core, 1))
+  let a = 0
+  if first >= 0:
+    now a = exprAffinity(mut g, first)
+  else:
+    star = starColumn(mut g, core)
+    if star is ColRef:
+      c = star.table.columns.get(star.column)
+      if c is schema.Column: now a = c.affinity
+  popScope(mut g)
+  now g.ref_depth = saved
+  a
+
+fn subqueryCollation(mut g: G, sel: int) -> Coll | GenError:
+  n = pushWith(mut g, g.ast.kid(sel, 0))
+  r = subqueryCollationUnder(mut g, sel)
+  popWith(mut g, n)
+  r
+
+// The same for x IN (SELECT ...), as inSubqueryAffinity reads it.
+fn inSubqueryCollation(mut g: G, sel: int) -> Coll | GenError:
+  saved_ctx = g.from_ctx
+  saved_at = g.from_at
+  saved_eager = g.eager_types
+  now g.from_ctx = noFromCtx()
+  now g.from_at = 0
+  now g.eager_types = false
+  r = subqueryCollation(mut g, sel)
+  now g.from_ctx = saved_ctx
+  now g.from_at = saved_at
+  now g.eager_types = saved_eager
+  r
+
+fn subqueryCollationUnder(mut g: G, sel: int) -> Coll | GenError:
+  ast = g.ast
+  core = subqueryCore(g, sel)
+  if ast.kind(core) == parse.nkValues():
+    h = valuesHead(g, sel)
+    saved_v = g.ref_depth
+    vc = exprCollation(mut g, ast.kid(h.row, 0))
+    now g.ref_depth = saved_v
+    hc = vc!
+    if h.column:
+      return Coll(code: if hc.code >= 0: hc.code else: value.collBinary(), explicit: false)
+    return hc
+  first = subqueryFirst(g, sel)
+  if first < 0 and not subqueryStar(g, sel): return Coll(code: -1, explicit: false)
+  sources = fromSources(mut g, ast.kid(core, 1), false)!
+  saved = g.ref_depth
+  pushFromScope(mut g, sources, ast.kid(core, 1))
+  let c: Coll | GenError = Coll(code: -1, explicit: false)
+  if first >= 0:
+    now c = exprCollation(mut g, first)
+  else:
+    star = starColumn(mut g, core)
+    if star is ColRef: now c = columnCollation(star)
+  popScope(mut g)
+  now g.ref_depth = saved
+  c
+
+// The column a core's leading star stands for first, in the current scope.
+fn starColumn(mut g: G, core: int) -> ColRef | null:
+  cols = expandColumns(mut g, g.ast.kid(core, 0))
+  if cols is GenError: return null
+  rc = cols.get(0) ?: return null
+  sc = g.scopes.get(depth(g)) ?: return null
+  src = sc.sources.get(rc.source) ?: return null
+  ColRef(depth: depth(g), source: rc.source, column: rc.column, table: src.table)
+
+// A subquery's rightmost SELECT or VALUES, x.pSelect: parse.y hands up a
+// compound's last arm, linked to the ones before it, and its result list is
+// the one sqlite3ExprAffinity and sqlite3BinaryCompareCollSeq read. Then
+// that arm's first result column's expression, or -1 for a star or VALUES.
+fn subqueryCore(g: G, sel: int) -> int:
+  ast = g.ast
+  body = ast.kid(sel, 1)
+  if ast.kind(body) == parse.nkCompound(): return ast.kid(body, 1)
+  body
+
+// The row of a subquery's rightmost VALUES that its first column comes
+// from (valuesRuns): the last row, if that is an arm of its own; else the
+// first row of the co-routine or wrapped subquery the last row is in, whose
+// column is a column reference (`column`), BINARY if the row has no
+// collation.
+struct ValuesHead:
+  row: int
+  column: bool
+
+fn valuesHead(g: G, sel: int) -> ValuesHead:
+  ast = g.ast
+  body = ast.kid(sel, 1)
+  right = ast.kind(body) == parse.nkCompound()
+  values = if right: ast.kid(body, 1) else: body
+  rows = ast.kidsFrom(values, 0)
+  runs = valuesRuns(g, rows, right)
+  let i = rows.length().sub(1, saturate)
+  if (runs.get(i) ?: 0) == 0: return ValuesHead(row: rows.get(i) ?: -1, column: false)
+  while i > 0 and (runs.get(i) ?: 0) != 1:
+    now i = i.sub(1, saturate)
+  ValuesHead(row: rows.get(i) ?: -1, column: true)
+
+fn subqueryFirst(g: G, sel: int) -> int:
+  ast = g.ast
+  body = subqueryCore(g, sel)
+  if ast.kind(body) != parse.nkSelectCore(): return -1
+  first = ast.kid(ast.kid(body, 0), 0)
+  if ast.kind(first) != parse.nkResultColumn(): return -1
+  ast.kid(first, 0)
+
+// Whether a subquery's rightmost SELECT starts with `*` or `t.*`.
+fn subqueryStar(g: G, sel: int) -> bool:
+  ast = g.ast
+  body = subqueryCore(g, sel)
+  if ast.kind(body) != parse.nkSelectCore(): return false
+  ast.kind(ast.kid(ast.kid(body, 0), 0)) == parse.nkStar()
+
+// sqlite3CompareAffinity: the affinity for comparing `e` with a side of
+// affinity `aff2`.
+fn compareAffinity(mut g: G, e: int, aff2: int) -> int:
+  pairAffinity(exprAffinity(mut g, e), aff2)
+
+fn pairAffinity(aff1: int, aff2: int) -> int:
+  if aff1 > value.affNone() and aff2 > value.affNone():
+    if aff1 >= value.affNumeric() or aff2 >= value.affNumeric(): return value.affNumeric()
+    return value.affBlob()
+  if aff1 <= value.affNone(): return aff2.max(value.affNone())
+  aff1
+
+// The affinity a comparison of `left` with `right` applies (binaryCompareP5).
+fn comparisonAffinity(mut g: G, left: int, right: int) -> int:
+  left_aff = exprAffinity(mut g, left)
+  compareAffinity(mut g, right, left_aff)
+
+// An expression's collation (sqlite3ExprCollSeq): (code, explicit).
+// `explicit` is SQLite's EP_Collate: a COLLATE anywhere in the expression,
+// outside a subquery. The code is found by walking down: a COLLATE gives
+// its own; a column its declared one, or BINARY, since sqlite3ExprCollSeq
+// finds the default for a column that declares none; CAST, unary + and a
+// row value's first item pass to their operand; any other node passes to
+// its first operand that has a COLLATE. The rowid, and the INTEGER PRIMARY
+// KEY that is it, have none (-1), nor does an expression with no COLLATE.
+struct Coll:
+  code: int
+  explicit: bool
+
+fn exprCollation(mut g: G, e: int) -> Coll | GenError:
+  ast = g.ast
+  explicit = hasCollate(ast, e)
+  let p = e
+  while p >= 0:
+    k = ast.kind(p)
+    if k == parse.nkCollate():
+      name = ast.name(ast.kid(p, 1))
+      c = collationCode(name)
+      if c < 0: return fail(f'no such collation sequence: ${name}')
+      return Coll(code: c, explicit: explicit)
+    if k == parse.nkColumn():
+      r = lookupName(mut g, p)
+      if r is GenError: return Coll(code: -1, explicit: explicit)
+      // An alias stands for a copy of its expression, flags and all, but
+      // the nodes above it took theirs from the name (resolveAlias).
+      if r is AliasRef:
+        was = useAliases(mut g, r.depth, false)
+        c = exprCollation(mut g, r.expr)
+        useAliases(mut g, r.depth, was)
+        if p == e or c is GenError: return c
+        return Coll(code: c.code, explicit: explicit)
+      if lateRef(g, r): return Coll(code: value.collBinary(), explicit: explicit)
+      c = columnCollation(r)!
+      return Coll(code: c.code, explicit: explicit)
+    if (
+      k == parse.nkCast()
+      or (k == parse.nkUnary() and ast.flags(p) == tokenize.tkPlus())
+      or k == parse.nkVector()
+    ):
+      now p = ast.kid(p, 0)
+      continue
+    if not hasCollate(ast, p): break
+    now p = collateOperand(ast, p)
+  Coll(code: -1, explicit: explicit)
+
+// EP_Collate: whether a COLLATE appears in `e` outside any subquery.
+fn hasCollate(ast: Ast, e: int) -> bool:
+  if e < 0: return false
+  k = ast.kind(e)
+  if k == parse.nkCollate(): return true
+  if k == parse.nkSubquery() or k == parse.nkExists(): return false
+  if k == parse.nkInSelect(): return hasCollate(ast, ast.kid(e, 0))
+  for kid in ast.kidsFrom(e, 0):
+    if hasCollate(ast, kid): return true
+  false
+
+// The operand sqlite3ExprCollSeq follows from a node that has a COLLATE
+// below it: its left operand if that has one, else the right operand or
+// the first item of its list that has one. LIKE's list puts the pattern
+// before the operand (like(pattern, x, escape)), and CASE's list runs
+// WHEN, THEN, ..., ELSE.
+fn collateOperand(ast: Ast, e: int) -> int:
+  k = ast.kind(e)
+  let mut order: List<int> = []
+  if k == parse.nkLike():
+    now order = [ast.kid(e, 1), ast.kid(e, 0), ast.kid(e, 2)]
+  elif k == parse.nkFunction():
+    now order = ast.kidsFrom(ast.kid(e, 1), 0)
+  elif k == parse.nkCase():
+    now order = [ast.kid(e, 0)]
+    for x in ast.kidsFrom(e, 2):
+      now order.push(x)
+    now order.push(ast.kid(e, 1))
+  else:
+    now order = ast.kidsFrom(e, 0)
+  for x in order:
+    if hasCollate(ast, x): return x
+  -1
+
+fn columnCollation(r: ColRef) -> Coll | GenError:
+  if r.source < 0: return Coll(code: -1, explicit: false)
+  if r.column < 0 or r.column == r.table.rowid_alias: return Coll(code: -1, explicit: false)
+  c = r.table.columns.get(r.column) ?: return Coll(code: -1, explicit: false)
+  if c.collation == "": return Coll(code: value.collBinary(), explicit: false)
+  code = collationCode(c.collation)
+  if code < 0: return fail(f'no such collation sequence: ${c.collation}')
+  Coll(code: code, explicit: false)
+
+// A column of a FROM query or WITH table outside the query being typed.
+// sqlite3SelectAddTypeInfo types a FROM item only after the walk of its
+// SELECT, which a query inside that SELECT is part of, so the column has
+// no affinity and no collation yet (select.c 156038).
+fn lateRef(g: G, r: ColRef) -> bool:
+  if r.depth >= g.type_floor or r.source < 0: return false
+  sc = g.scopes.get(r.depth) ?: return false
+  s = sc.sources.get(r.source) ?: return false
+  s.late
+
+// sqlite3BinaryCompareCollSeq: the collation for comparing two expressions.
+fn compareCollation(mut g: G, left: int, right: int) -> int | GenError:
+  l = exprCollation(mut g, left)!
+  if l.explicit: return l.code
+  r = exprCollation(mut g, right)!
+  if r.explicit: return r.code
+  if l.code >= 0: return l.code
+  if r.code >= 0: return r.code
+  value.collBinary()
+
+// ---------------------------------------------------------------------
+// Aggregates.
+
+// The function a nkFunction node calls, found at prepare as SQLite does.
+fn findFunction(g: G, e: int) -> func.FuncRef | GenError:
+  ast = g.ast
+  name = ast.name(ast.kid(e, 0))
+  args = ast.kid(e, 1)
+  n = if args >= 0: ast.count(args) else: 0
+  f = func.find(name, n)
+  // A table's own expression let an unknown function by when the schema
+  // was read; coded, any function it cannot call is unknown
+  // (sqlite3ExprCodeTarget's TK_FUNCTION).
+  if f is func.FuncError:
+    if g.ddl: return fail(f'unknown function: ${name}()')
+    return GenError(code: f.code, message: f.message)
+  f
+
+// The aggregate calls in `e`, outside any subquery, appended to `out`.
+fn collectAggs(g: G, e: int, mut out: List<int>) -> null | GenError:
+  if e < 0: return null
+  ast = g.ast
+  k = ast.kind(e)
+  if k == parse.nkSubquery() or k == parse.nkExists() or k == parse.nkInSelect():
+    if k == parse.nkInSelect(): collectAggs(g, ast.kid(e, 0), mut out)!
+    return null
+  if k == parse.nkFunction():
+    // A window call is not this query's aggregate; one in its arguments
+    // or window is.
+    if ast.kid(e, 4) >= 0:
+      let j = 1
+      while j < ast.count(e):
+        collectAggs(g, ast.kid(e, j), mut out)!
+        now j = j.add(1, saturate)
+      return null
+    misused = windowOnlyError(g, e)
+    if misused is GenError: return misused
+    f = findFunction(g, e)!
+    if func.isAggregate(f):
+      now out.push(e)
+      return null
+  if k == parse.nkName(): return null
+  let i = 0
+  while i < ast.count(e):
+    collectAggs(g, ast.kid(e, i), mut out)!
+    now i = i.add(1, saturate)
+  null
+
+// The aggregate calls in `e` that its code reaches, appended to `out`. An
+// AND or OR is coded as sqlite3ExprSimplifiedAndOr leaves it
+// (exprCodeTargetAndOr), so a call in the operand it drops is never coded,
+// and never "misuse of aggregate" (sqlite3ExprCodeTarget's
+// TK_AGG_FUNCTION). `outer_on`: `e` is a LEFT JOIN's ON term, which keeps
+// both operands.
+fn collectCodedAggs(mut g: G, e: int, outer_on: bool, mut out: List<int>) -> null | GenError:
+  if e < 0: return null
+  ast = g.ast
+  k = ast.kind(e)
+  if k == parse.nkBinary() and (ast.flags(e) == parse.opAnd() or ast.flags(e) == parse.opOr()):
+    s = simplifiedAndOr(mut g, e, outer_on)
+    if s != e: return collectCodedAggs(mut g, s, outer_on, mut out)
+  if k == parse.nkSubquery() or k == parse.nkExists() or k == parse.nkName(): return null
+  if k == parse.nkFunction():
+    if ast.kid(e, 4) >= 0: return collectAggs(g, e, mut out)
+    misused = windowOnlyError(g, e)
+    if misused is GenError: return misused
+    f = findFunction(g, e)!
+    if func.isAggregate(f):
+      now out.push(e)
+      return null
+  if k == parse.nkInSelect(): return collectCodedAggs(mut g, ast.kid(e, 0), outer_on, mut out)
+  let i = 0
+  while i < ast.count(e):
+    collectCodedAggs(mut g, ast.kid(e, i), outer_on, mut out)!
+    now i = i.add(1, saturate)
+  null
+
+// The register of the aggregate call `e` in a scope in agg mode, or -1.
+fn aggReg(g: G, e: int) -> int:
+  for a in g.aggs:
+    if a.node == e:
+      sc = g.scopes.get(a.depth) ?: return -1
+      if sc.agg_mode: return a.reg
+  -1
+
+// The register holding column `r` for an aggregate query's output.
+fn aggColReg(mut g: G, r: ColRef) -> int:
+  for c in g.agg_cols:
+    if c.depth == r.depth and c.source == r.source and c.column == r.column: return c.reg
+  reg = newReg(mut g)
+  mut cs = g.agg_cols
+  now g.agg_cols = []
+  now cs.push(AggCol(depth: r.depth, source: r.source, column: r.column, reg: reg))
+  now g.agg_cols = cs
+  reg
+
+// The aggregate calls that the code of WHERE term list `e` reaches: the
+// WHERE is split at each AND, under any COLLATE, likely(), unlikely() or
+// likelihood() (whereSplit's sqlite3ExprSkipCollateAndLikely), and each
+// term coded alone, so only an AND or OR inside a term drops an operand
+// (collectCodedAggs).
+fn collectWhereAggs(mut g: G, e: int, outer_on: bool, mut out: List<int>) -> null | GenError:
+  if e < 0: return null
+  ast = g.ast
+  s = skipCollateLikely(ast, e)
+  if ast.kind(s) == parse.nkBinary() and ast.flags(s) == parse.opAnd():
+    collectWhereAggs(mut g, ast.kid(s, 0), outer_on, mut out)!
+    return collectWhereAggs(mut g, ast.kid(s, 1), outer_on, mut out)
+  collectCodedAggs(mut g, e, outer_on, mut out)

@@ -1,0 +1,1349 @@
+// The arm64 assembler: GNU-syntax assembly text in; the bytes of its text
+// and read-only data, the size of its bss, its symbols, and the fields
+// left for the link out. It reads the subset that the bare-metal boot stub
+// uses, runtime/boot-aarch64.s, and refuses
+// anything else with the line's number and text, never a guess:
+// 1. A statement per line: labels first (`name:`; `.Lname:`, which stays
+//    local; and `0:`, which `0b` and `0f` name), then an instruction, a
+//    directive or a macro's name. `//` starts a comment.
+// 2. `.macro name params` to `.endm`, with `\param`, `\@` (how many macros
+//    were used before this one) and `\()`; `.rept n` to `.endr`; `.if
+//    expr`, `.else`, `.endif` and `.error "text"`; `.equ name, expr`.
+// 3. `.section` with a `.text*` ("ax"), `.rodata*` ("a") or `.bss*` ("aw",
+//    @nobits) name; `.global`, `.weak`, `.type` and `.size`; `.balign`,
+//    `.space`, `.word`, `.quad`, `.ascii`, `.asciz`; and `.ltorg`.
+// 4. An expression: numbers (decimal, `0x`, `0b`, octal after a 0), `'c'`,
+//    `.equ` names, parentheses, unary `-`, `~` and `+`, and the binary
+//    operators at GNU's levels: `*`, `/`, `%`, `<<` and `>>` bind tightest,
+//    then `|`, `&` and `^`, then `+` and `-`.
+// 5. The instructions of asm_instructions.lsc, with `:lo12:sym` in an ADD,
+//    a load or a store, `adrp` to a symbol, and `ldr xt, =sym` from a
+//    literal pool that `.ltorg`, or the end of its section, writes.
+//
+// The sections of one kind join in the order of their first use, each at a
+// multiple of its own alignment, with zeros between, as ld.lld places
+// input sections: the stub's 64-byte header, then `.text.boot` at 2048.
+// Within a section `.balign` pads text with NOPs and data with zeros, as
+// LLVM's assembler does, and raises the section's alignment.
+//
+// `assemble` fills no field that depends on where the sections load: each
+// branch, ADRP, ADR, `:lo12:` and `.quad` of a symbol is a fixup. A target
+// that is a local label becomes a place in a section; one that is
+// `.global`, `.weak` or not defined here keeps its name. `linkAssembled`
+// fills them once each section's address is known, with the program's own
+// symbols, as ld.lld links them: a program's definition of a `.weak` symbol
+// wins, and an undefined weak symbol is 0 (an ADRP or ADR of it gives its
+// own place, and a branch to it goes to the next instruction).
+// tests/compiler_arm64_assemble.rs checks the stub's bytes against clang's
+// assembler and ld.lld.
+
+// What went wrong, with the line it went wrong at (0 for none) in
+// `message`.
+pub error struct AsmError:
+  line: int
+  message: str
+
+// The kinds of section: text (code and data that loads with it), read-only
+// data, and bss (zeros, which take no bytes in the file).
+pub fn textKind() -> int in 0..2:
+  0
+
+pub fn rodataKind() -> int in 0..2:
+  1
+
+pub fn bssKind() -> int in 0..2:
+  2
+
+// The fixup kind of a doubleword that holds a symbol's address, `.quad sym`
+// or a literal pool's entry. Kinds 0 to 8 are labels.lsc's.
+pub fn abs64() -> int in 0..9:
+  9
+
+// A symbol the text defines, other than a temporary one (`.L`, `0:` and
+// the literal pools' entries): its section's kind and its offset in the
+// joined sections of that kind.
+pub struct AsmSymbol:
+  name: str
+  section: int in 0..2
+  offset: int
+  global: bool
+  weak: bool
+
+// A local label's place: a section's kind and an offset in it, and the
+// label's name as the text writes it (`0:` and a literal pool's entry
+// have none of their own), for an error.
+pub struct AsmPlace:
+  section: int in 0..2
+  offset: int
+  name: str
+
+// A field to fill at link time: the word (or, for `abs64`, the doubleword)
+// at `offset` in the text or the read-only data, as `kind`, for `target`,
+// which is a symbol's name or a local label's place. `line` is the line
+// that wrote it.
+pub struct AsmFixup:
+  section: int in 0..1
+  offset: int
+  kind: int in 0..9
+  target: str | AsmPlace
+  line: int
+
+// What `assemble` makes of a text.
+pub struct Assembled:
+  text: Bytes
+  text_align: int
+  rodata: Bytes
+  rodata_align: int
+  bss_size: int
+  bss_align: int
+  symbols: List<AsmSymbol>
+  undefined_weak: List<str>
+  fixups: List<AsmFixup>
+
+// A source line: its text without the comment, its number, and the number
+// of the line whose macro or `.rept` wrote it (0 for none).
+struct Src:
+  text: str
+  line: int
+  from: int
+
+// An error before it has its line.
+error struct Bad:
+  message: str
+
+// One input section: its bytes (none for bss), its size and its alignment.
+struct Chunk:
+  name: str
+  kind: int in 0..2
+  bytes: Bytes
+  size: int
+  align: int
+
+// A label's place while assembling: an input section and an offset in it.
+struct Def:
+  chunk: int
+  offset: int
+  line: int
+
+// A field that waits for `symbol`, in input section `chunk`.
+struct Pending:
+  chunk: int
+  offset: int
+  kind: int in 0..9
+  symbol: str
+  line: int
+
+struct Macro:
+  params: List<str>
+  body: List<Src>
+
+// An entry of a literal pool: the symbol whose address it holds, and its
+// label.
+struct PoolEntry:
+  symbol: str
+  label: str
+
+// An `.if` that is open: whether the lines around it are assembled,
+// whether its own are, and whether it has had its `.else`.
+struct Branch:
+  outer: bool
+  taken: bool
+  other: bool
+  line: int
+
+// The assembler's state. The current input section's name, kind, bytes,
+// size and alignment are fields of their own; `park` puts them in
+// `chunks` when another section is chosen.
+struct State:
+  mut chunks: Map<int, Chunk>
+  mut chunk_ids: Map<str, int>
+  mut current: int
+  mut name: str
+  mut kind: int in 0..2
+  mut code: Bytes
+  mut size: int
+  mut align: int
+  mut defs: Map<str, Def>
+  mut equs: Map<str, int>
+  mut globals: Map<str, bool>
+  mut weaks: Map<str, bool>
+  mut pending: List<Pending>
+  mut macros: Map<str, Macro>
+  mut numbered: Map<str, int>
+  mut uses: int
+  mut pools: Map<int, List<PoolEntry>>
+  mut pool_count: int
+  mut branches: List<Branch>
+  mut depth: int
+
+// How deep macros and `.rept` may nest.
+fn deepest() -> int:
+  32
+
+fn located(src: Src, message: str) -> AsmError:
+  where = if src.from > 0: f' (written by line ${src.from})' else: ""
+  AsmError(line: src.line, message: f'line ${src.line}: ${message}: `${src.text}`${where}')
+
+fn bad(src: Src, failure: Bad) -> AsmError:
+  located(src, failure.message)
+
+// The byte at `i` of `b`, or 0 past either end.
+fn byteAt(b: Bytes, i: int) -> int:
+  int(b.get(i) ?: 0)
+
+// A byte of a name: a letter, a digit, `_`, `.` or `$`.
+fn nameByte(c: int) -> bool:
+  (
+    (c >= 97 and c <= 122)
+    or (c >= 65 and c <= 90)
+    or (c >= 48 and c <= 57)
+    or c == 95
+    or c == 46
+    or c == 36
+  )
+
+fn digitByte(c: int) -> bool:
+  c >= 48 and c <= 57
+
+// Whether `text` is a symbol's name: a name byte that is not a digit,
+// then name bytes.
+fn isName(text: str) -> bool:
+  b = text.bytes()
+  if b.length() == 0 or digitByte(byteAt(b, 0)): return false
+  let i = 0
+  while i < b.length():
+    if not nameByte(byteAt(b, i)): return false
+    now i = i + 1
+  true
+
+// Whether `text` is one or more digits: a numbered label.
+fn isNumber(text: str) -> bool:
+  b = text.bytes()
+  if b.length() == 0: return false
+  let i = 0
+  while i < b.length():
+    if not digitByte(byteAt(b, i)): return false
+    now i = i + 1
+  true
+
+// `text` up to its `//` comment. A `//` inside a string or a `'c'` is not
+// one.
+fn uncommented(text: str) -> str:
+  b = text.bytes()
+  let i = 0
+  let quoted = false
+  while i < b.length():
+    c = byteAt(b, i)
+    if quoted:
+      if c == 92: now i = i.add(1, saturate) elif c == 34: now quoted = false
+    elif c == 34:
+      now quoted = true
+    elif c == 39:
+      now i = i.add(1, saturate)
+      if byteAt(b, i.add(1, saturate)) == 39: now i = i.add(1, saturate)
+    elif c == 47 and byteAt(b, i.add(1, saturate)) == 47:
+      return text.slice(0, i) ?: text
+    now i = i.add(1, saturate)
+  text
+
+// The text's lines, numbered from 1, without their comments.
+fn sourceLines(source: str) -> List<Src>:
+  mut out: List<Src> = []
+  let n = 0
+  for raw in source.split("\n"):
+    now n = n.add(1, saturate)
+    text = uncommented(raw.stripSuffix("\r") ?: raw).trim()
+    now out.push(Src(text: text, line: n, from: 0))
+  out
+
+// The first word of `text`, and the rest, trimmed.
+fn firstWord(text: str) -> (str, str):
+  b = text.bytes()
+  let i = 0
+  while i < b.length():
+    c = byteAt(b, i)
+    if c == 32 or c == 9: return (text.slice(0, i) ?: text, (text.slice(i) ?: "").trim())
+    now i = i + 1
+  (text, "")
+
+// `text` split at its commas, each piece trimmed. A comma inside brackets,
+// parentheses, a string or a `'c'` does not split. No text gives no
+// pieces.
+fn splitOperands(text: str) -> List<str>:
+  mut out: List<str> = []
+  if text.trim() == "": return out
+  b = text.bytes()
+  let start = 0
+  let depth = 0
+  let quoted = false
+  let i = 0
+  while i < b.length():
+    c = byteAt(b, i)
+    if quoted:
+      if c == 92: now i = i.add(1, saturate) elif c == 34: now quoted = false
+    elif c == 34:
+      now quoted = true
+    elif c == 39:
+      now i = i.add(1, saturate)
+      if byteAt(b, i.add(1, saturate)) == 39: now i = i.add(1, saturate)
+    elif c == 91 or c == 40:
+      now depth = depth.add(1, saturate)
+    elif c == 93 or c == 41:
+      now depth = depth.sub(1, saturate)
+    elif c == 44 and depth == 0:
+      now out.push((text.slice(start, i) ?: "").trim())
+      now start = i.add(1, saturate)
+    now i = i.add(1, saturate)
+  now out.push((text.slice(start) ?: "").trim())
+  out
+
+// A new state, in the default section `.text`, which LLVM's assembler
+// aligns to 4 bytes.
+fn freshState() -> State:
+  State(
+    chunks: Map<int, Chunk>()
+    chunk_ids: Map(".text": 0)
+    current: 0
+    name: ".text"
+    kind: textKind()
+    code: Bytes()
+    size: 0
+    align: 4
+    defs: Map<str, Def>()
+    equs: Map<str, int>()
+    globals: Map<str, bool>()
+    weaks: Map<str, bool>()
+    pending: []
+    macros: Map<str, Macro>()
+    numbered: Map<str, int>()
+    uses: 0
+    pools: Map<int, List<PoolEntry>>()
+    pool_count: 0
+    branches: []
+    depth: 0
+  )
+
+// Assembles `source`, or gives the first error, with its line.
+pub fn assemble(source: str) -> Assembled | AsmError:
+  mut st = freshState()
+  run(mut st, sourceLines(source))!
+  open = st.branches
+  if top := open.get(open.length() - 1):
+    return AsmError(line: top.line, message: f'line ${top.line}: this `.if` has no `.endif`')
+  finish(mut st)
+
+// Whether the lines here are assembled: they are unless an `.if` around
+// them was false.
+fn active(st: State) -> bool:
+  open = st.branches
+  top = open.get(open.length() - 1) ?: return true
+  top.outer and top.taken
+
+// The lowercase first word of a line.
+fn keyword(src: Src) -> str:
+  (word, _) = firstWord(src.text)
+  word.lower()
+
+// The lines from `start` to the one that closes the block a `.macro` or
+// `.rept` opened (`close`), and the index after it, or null when no line
+// closes it. A `.rept` inside a `.rept` nests; a `.macro` inside a
+// `.macro` is refused where the inner one runs.
+fn block(lines: List<Src>, start: int, open: str, close: str) -> (List<Src>, int) | null:
+  mut body: List<Src> = []
+  let depth = 0
+  let i = start
+  while i < lines.length():
+    src = lines.get(i) ?: return null
+    word = keyword(src)
+    if word == close:
+      if depth == 0: return (body, i + 1)
+      now depth = depth - 1
+    elif word == open:
+      now depth = depth.add(1, saturate)
+    now body.push(src)
+    now i = i + 1
+  null
+
+// Assembles `lines` in order.
+fn run(mut st: State, lines: List<Src>) -> null | AsmError:
+  let i = 0
+  while i < lines.length():
+    src = lines.get(i) ?: return null
+    now i = i + 1
+    word = keyword(src)
+    if word == ".if" or word == ".else" or word == ".endif":
+      conditional(mut st, src, word)!
+      continue
+    if not active(st):
+      if word == ".macro" or word == ".rept":
+        close = if word == ".macro": ".endm" else: ".endr"
+        (_, after) = block(lines, i, word, close) ?: return located(src, f'no `${close}` closes it')
+        now i = after
+      continue
+    if word == ".macro":
+      found = block(lines, i, ".macro", ".endm") ?: return located(src, "no `.endm` closes it")
+      (body, after) = found
+      now i = after
+      define(mut st, src, body)!
+    elif word == ".rept":
+      found = block(lines, i, ".rept", ".endr") ?: return located(src, "no `.endr` closes it")
+      (body, after) = found
+      now i = after
+      repeat(mut st, src, body)!
+    elif word == ".endm" or word == ".endr":
+      return located(src, f'no `.macro` or `.rept` is open for this `${word}`')
+    else:
+      statement(mut st, src)!
+  null
+
+// `.if expr`, `.else` and `.endif`.
+fn conditional(mut st: State, src: Src, word: str) -> null | AsmError:
+  mut open = st.branches
+  now st.branches = []
+  if word == ".if":
+    outer = if top := open.get(open.length() - 1): top.outer and top.taken else: true
+    let taken = false
+    if outer:
+      (_, rest) = firstWord(src.text)
+      value = evaluate(rest, st.equs)
+      if value is Bad:
+        now st.branches = open
+        return bad(src, value)
+      now taken = value != 0
+    now open.push(Branch(outer: outer, taken: taken, other: false, line: src.line))
+    now st.branches = open
+    return null
+  top = now open.pop() ?: return located(src, f'no `.if` is open for this `${word}`')
+  if word == ".else":
+    if top.other:
+      now st.branches = open
+      return located(src, "this `.if` has had its `.else`")
+    now open.push(Branch(...top, taken: not top.taken, other: true))
+  now st.branches = open
+  null
+
+// `.macro name params`: `body` runs at each use of `name`.
+fn define(mut st: State, src: Src, body: List<Src>) -> null | AsmError:
+  (_, rest) = firstWord(src.text)
+  (name, list) = firstWord(rest)
+  if not isName(name): return located(src, f'`${name}` is not a macro name')
+  if st.macros.has(name): return located(src, f'the macro `${name}` is defined twice')
+  mut params: List<str> = []
+  for piece in list.split(","):
+    for param in piece.fields():
+      if not isName(param): return located(src, f'`${param}` is not a parameter name')
+      now params.push(param)
+  for line in body:
+    if keyword(line) == ".macro": return located(line, "a macro may not define a macro")
+  mut macros = st.macros
+  now st.macros = Map<str, Macro>()
+  now macros[name] = Macro(params: params, body: body)
+  now st.macros = macros
+  null
+
+// One deeper into macros and `.rept`, or the error past `deepest`.
+fn deeper(mut st: State, src: Src) -> null | AsmError:
+  depth = st.depth
+  if depth >= deepest(): return located(src, f'macros and `.rept` nest more than ${deepest()} deep')
+  now st.depth = depth + 1
+  null
+
+fn shallower(mut st: State):
+  depth = st.depth
+  if depth > 0: now st.depth = depth - 1
+
+// `.rept n`: `body` `n` times, 0 to 65536.
+fn repeat(mut st: State, src: Src, body: List<Src>) -> null | AsmError:
+  (_, rest) = firstWord(src.text)
+  count = evaluate(rest, st.equs)
+  if count is Bad: return bad(src, count)
+  if count < 0 or count > 65536: return located(src, f'`.rept` takes 0 to 65536, not ${count}')
+  lines = [for line in body: Src(...line, from: src.line)]
+  deeper(mut st, src)!
+  let n = 0
+  while n < count:
+    run(mut st, lines)!
+    now n = n + 1
+  shallower(mut st)
+  null
+
+// `name args`: the macro's body with each `\param` its argument, `\@` the
+// number of macros used before this one, and `\()` nothing.
+fn expand(mut st: State, src: Src, name: str, macro: Macro, args: str) -> null | AsmError:
+  values = splitOperands(args)
+  if values.length() != macro.params.length():
+    return located(
+      src
+      f'the macro `${name}` takes ${macro.params.length()} arguments, not ${values.length()}'
+    )
+  count = st.uses
+  now st.uses = count.add(1, saturate)
+  lines = [
+    for line in macro.body: Src(
+      text: substitute(line.text, macro.params, values, count)
+      line: line.line
+      from: src.line
+    )
+  ]
+  deeper(mut st, src)!
+  run(mut st, lines)!
+  shallower(mut st)
+  null
+
+// `text` with its `\param`, `\@` and `\()` written out. A `\` before
+// anything else stays, as in a string's `\x64`.
+fn substitute(text: str, params: List<str>, values: List<str>, count: int) -> str:
+  b = text.bytes()
+  let out = ""
+  let start = 0
+  let i = 0
+  while i < b.length():
+    if byteAt(b, i) == 92:
+      next = byteAt(b, i.add(1, saturate))
+      if next == 64:
+        now out = out + (text.slice(start, i) ?: "") + count.text()
+        now i = i.add(2, saturate)
+        now start = i
+        continue
+      if next == 40 and byteAt(b, i.add(2, saturate)) == 41:
+        now out = out + (text.slice(start, i) ?: "")
+        now i = i.add(3, saturate)
+        now start = i
+        continue
+      let end = i.add(1, saturate)
+      while end < b.length() and nameByte(byteAt(b, end)):
+        now end = end + 1
+      word = text.slice(i.add(1, saturate), end) ?: ""
+      let k = 0
+      let found = false
+      while k < params.length() and not found:
+        if params.get(k) == word:
+          now out = out + (text.slice(start, i) ?: "") + (values.get(k) ?: "")
+          now start = end
+          now found = true
+        now k = k + 1
+      now i = if found: end else: i.add(1, saturate)
+      continue
+    now i = i + 1
+  out + (text.slice(start) ?: "")
+
+// One statement: its labels, then a directive, a macro's use or an
+// instruction.
+fn statement(mut st: State, src: Src) -> null | AsmError:
+  let rest = src.text
+  while true:
+    b = rest.bytes()
+    let i = 0
+    while i < b.length() and nameByte(byteAt(b, i)):
+      now i = i + 1
+    if i == 0 or byteAt(b, i) != 58: break
+    label = rest.slice(0, i) ?: ""
+    defineLabel(mut st, src, label)!
+    now rest = (rest.slice(i.add(1, saturate)) ?: "").trim()
+  if rest == "": return null
+  (word, args) = firstWord(rest)
+  if word.startsWith("."): return directive(mut st, src, word.lower(), args)
+  if macro := st.macros.get(word): return expand(mut st, src, word, macro, args)
+  instruction(mut st, src, word.lower(), args)
+
+// Where the next byte goes in the current section.
+fn here(st: State) -> int:
+  if st.kind == bssKind(): st.size else: st.code.length()
+
+// Defines `label` here. A numbered one (`0:`) may be defined again; each
+// definition is its own label, which `0b` names after it and `0f` before
+// it.
+fn defineLabel(mut st: State, src: Src, label: str) -> null | AsmError:
+  let name = label
+  if isNumber(label):
+    count = st.numbered.get(label) ?: 0
+    mut numbered = st.numbered
+    now st.numbered = Map<str, int>()
+    now numbered[label] = count.add(1, saturate)
+    now st.numbered = numbered
+    now name = f'${label}:${count}'
+  elif not isName(label):
+    return located(src, f'`${label}` is not a label')
+  if st.defs.has(name): return located(src, f'`${label}` is defined twice')
+  if st.equs.has(name): return located(src, f'`${label}` is an `.equ` constant')
+  mut defs = st.defs
+  now st.defs = Map<str, Def>()
+  now defs[name] = Def(chunk: st.current, offset: here(st), line: src.line)
+  now st.defs = defs
+  null
+
+// The label a branch or ADR names: `0b`, the last `0:` before it; `0f`,
+// the next one after it; or a symbol's name.
+fn labelTarget(numbered: Map<str, int>, text: str) -> str | Bad:
+  if text.length() >= 2:
+    digits = text.slice(0, text.length() - 1) ?: ""
+    way = text.slice(text.length() - 1) ?: ""
+    if isNumber(digits) and (way == "b" or way == "f"):
+      count = numbered.get(digits) ?: 0
+      if way == "f": return f'${digits}:${count}'
+      if count == 0: return Bad(message: f'`${text}` names no `${digits}:` before it')
+      return f'${digits}:${count.sub(1, saturate)}'
+  if not isName(text): return Bad(message: f'expected a label, found `${text}`')
+  text
+
+// Puts the current section in `chunks`.
+fn park(mut st: State):
+  chunk = Chunk(name: st.name, kind: st.kind, bytes: st.code, size: st.size, align: st.align)
+  mut chunks = st.chunks
+  now st.chunks = Map<int, Chunk>()
+  now chunks[st.current] = chunk
+  now st.chunks = chunks
+
+// Makes input section `id` the current one.
+fn resume(mut st: State, id: int):
+  chunk = st.chunks.get(id) ?: Chunk(name: "", kind: textKind(), bytes: Bytes(), size: 0, align: 1)
+  now st.current = id
+  now st.name = chunk.name
+  now st.kind = chunk.kind
+  now st.code = chunk.bytes
+  now st.size = chunk.size
+  now st.align = chunk.align
+
+// `.section name, flags[, type]`: the section `name`, new or used before.
+fn section(mut st: State, src: Src, args: str) -> null | AsmError:
+  parts = splitOperands(args)
+  if parts.length() < 2 or parts.length() > 3:
+    return located(src, "`.section` takes a name, flags and, for bss, @nobits")
+  name = unquoted(parts.get(0) ?: "")
+  flags = unquoted(parts.get(1) ?: "")
+  section_type = parts.get(2) ?: ""
+  let kind = textKind()
+  let wanted = "ax"
+  let nobits = false
+  if name == ".text" or name.startsWith(".text."):
+    pass
+  elif name == ".rodata" or name.startsWith(".rodata."):
+    now kind = rodataKind()
+    now wanted = "a"
+  elif name == ".bss" or name.startsWith(".bss."):
+    now kind = bssKind()
+    now wanted = "aw"
+    now nobits = true
+  else:
+    return located(src, f'the section `${name}` is not a `.text`, `.rodata` or `.bss` one')
+  if flags != wanted: return located(src, f'`${name}` takes the flags "${wanted}", not "${flags}"')
+  types = if nobits: ["@nobits", "%nobits"] else: ["", "@progbits", "%progbits"]
+  if not types.contains(section_type):
+    return located(src, f'`${name}` does not take the type `${section_type}`')
+  park(mut st)
+  existing = st.chunk_ids.get(name)
+  if existing is int:
+    resume(mut st, existing)
+    return null
+  id = st.chunk_ids.length()
+  mut ids = st.chunk_ids
+  now st.chunk_ids = Map<str, int>()
+  now ids[name] = id
+  now st.chunk_ids = ids
+  now st.current = id
+  now st.name = name
+  now st.kind = kind
+  now st.code = Bytes()
+  now st.size = 0
+  now st.align = 1
+  null
+
+// A string operand without its quotes, or the operand itself.
+fn unquoted(text: str) -> str:
+  if text.length() >= 2 and text.startsWith("\"") and text.endsWith("\""):
+    return text.slice(1, text.length() - 1) ?: text
+  text
+
+fn directive(mut st: State, src: Src, word: str, args: str) -> null | AsmError:
+  if word == ".section": return section(mut st, src, args)
+  if word == ".equ": return equate(mut st, src, args)
+  if word == ".global" or word == ".weak":
+    for name in splitOperands(args):
+      if not isName(name): return located(src, f'`${name}` is not a symbol')
+      if word == ".global":
+        mut globals = st.globals
+        now st.globals = Map<str, bool>()
+        now globals[name] = true
+        now st.globals = globals
+      else:
+        mut weaks = st.weaks
+        now st.weaks = Map<str, bool>()
+        now weaks[name] = true
+        now st.weaks = weaks
+    return null
+  if word == ".type":
+    parts = splitOperands(args)
+    kinds = ["%object", "@object", "%function", "@function"]
+    if (
+      parts.length() != 2
+      or not isName(parts.get(0) ?: "")
+      or not kinds.contains(parts.get(1) ?: "")
+    ):
+      return located(src, "`.type` takes a symbol and %object or %function")
+    return null
+  if word == ".size":
+    parts = splitOperands(args)
+    if parts.length() != 2 or not isName(parts.get(0) ?: ""):
+      return located(src, "`.size` takes a symbol and a size")
+    size = evaluate(parts.get(1) ?: "", st.equs)
+    if size is Bad: return bad(src, size)
+    return null
+  if word == ".error": return located(src, f'.error: ${unquoted(args)}')
+  if word == ".ltorg":
+    if args != "": return located(src, "`.ltorg` takes nothing")
+    flushPool(mut st)
+    return null
+  if st.kind == bssKind():
+    if word == ".balign": return balign(mut st, src, args)
+    if word == ".space": return space(mut st, src, args)
+    if word == ".word" or word == ".quad" or word == ".ascii" or word == ".asciz":
+      return located(src, f'`${word}` writes bytes, which bss does not hold: use `.space`')
+    return located(src, f'lsc\'s assembler has no `${word}` directive')
+  if word == ".balign": return balign(mut st, src, args)
+  if word == ".space": return space(mut st, src, args)
+  if word == ".word": return words(mut st, src, args)
+  if word == ".quad": return quads(mut st, src, args)
+  if word == ".ascii" or word == ".asciz": return strings(mut st, src, args, word == ".asciz")
+  located(src, f'lsc\'s assembler has no `${word}` directive')
+
+// `.equ name, expr`.
+fn equate(mut st: State, src: Src, args: str) -> null | AsmError:
+  parts = splitOperands(args)
+  if parts.length() != 2: return located(src, "`.equ` takes a name and a value")
+  name = parts.get(0) ?: ""
+  if not isName(name): return located(src, f'`${name}` is not a name')
+  if st.equs.has(name) or st.defs.has(name): return located(src, f'`${name}` is defined twice')
+  value = evaluate(parts.get(1) ?: "", st.equs)
+  if value is Bad: return bad(src, value)
+  mut equs = st.equs
+  now st.equs = Map<str, int>()
+  now equs[name] = value
+  now st.equs = equs
+  null
+
+// The bytes that bring the current section to a multiple of `n`, a power
+// of two from 1 to 65536: NOPs in text (zeros first, for an offset that
+// is not a whole number of words), zeros in data.
+fn balign(mut st: State, src: Src, args: str) -> null | AsmError:
+  parts = splitOperands(args)
+  if parts.length() != 1: return located(src, "`.balign` takes one alignment, and no fill")
+  n = evaluate(parts.get(0) ?: "", st.equs)
+  if n is Bad: return bad(src, n)
+  if n < 1 or n > 65536:
+    return located(src, f'the alignment ${n} is not a power of two from 1 to 65536')
+  if n.bitAnd(n - 1) != 0:
+    return located(src, f'the alignment ${n} is not a power of two from 1 to 65536')
+  pad = padding(here(st), n)
+  if st.align < n: now st.align = n
+  if st.kind == bssKind():
+    now st.size = st.size.add(pad, saturate)
+    return null
+  if st.kind == textKind():
+    now st.code.append(Bytes(size: pad % 4))
+    let k = 0
+    while k < pad / 4:
+      now st.code.pushU32Le(0xd503201f)
+      now k = k + 1
+    return null
+  now st.code.append(Bytes(size: pad))
+  null
+
+// The bytes from `offset` to the next multiple of `n`.
+fn padding(offset: int, n: int in 1..65536) -> int in 0..65535:
+  rest = offset % n
+  if rest <= 0: return 0
+  span = n - rest
+  if span < 0: return 0
+  span
+
+// `.space n`: `n` zero bytes, 0 to 16 MiB.
+fn space(mut st: State, src: Src, args: str) -> null | AsmError:
+  parts = splitOperands(args)
+  if parts.length() != 1: return located(src, "`.space` takes one size, and no fill")
+  n = evaluate(parts.get(0) ?: "", st.equs)
+  if n is Bad: return bad(src, n)
+  if n < 0 or n > 16777216: return located(src, f'`.space` takes 0 to 16777216 bytes, not ${n}')
+  if st.kind == bssKind():
+    now st.size = st.size.add(n, saturate)
+  else:
+    now st.code.append(Bytes(size: n))
+  null
+
+// `.word e, ...`: each a 32-bit word, signed or not.
+fn words(mut st: State, src: Src, args: str) -> null | AsmError:
+  parts = splitOperands(args)
+  if parts.length() == 0: return located(src, "`.word` takes a value")
+  for part in parts:
+    value = evaluate(part, st.equs)
+    if value is Bad: return bad(src, value)
+    if value < -2147483648 or value > 4294967295:
+      return located(src, f'${value} does not fit in a 32-bit word')
+    now st.code.pushU32Le(value.to(uint32, wrap))
+  null
+
+// `.quad e, ...`: each a doubleword, a value or a symbol's address.
+fn quads(mut st: State, src: Src, args: str) -> null | AsmError:
+  parts = splitOperands(args)
+  if parts.length() == 0: return located(src, "`.quad` takes a value")
+  for part in parts:
+    if isName(part) and not st.equs.has(part):
+      refer(mut st, abs64(), part, src)
+      now st.code.pushU64Le(uint64(0))
+    else:
+      value = evaluate(part, st.equs)
+      if value is Bad: return bad(src, value)
+      now st.code.pushU64Le(value.to(uint64, wrap))
+  null
+
+// `.ascii "..."` and `.asciz "..."`, which adds a 0 after each string.
+fn strings(mut st: State, src: Src, args: str, zero: bool) -> null | AsmError:
+  parts = splitOperands(args)
+  if parts.length() == 0: return located(src, "`.ascii` takes a string")
+  for part in parts:
+    bytes = stringBytes(part)
+    if bytes is Bad: return bad(src, bytes)
+    now st.code.append(bytes)
+    if zero: now st.code.push(0)
+  null
+
+// The bytes of a string literal, with its escapes: `\\`, `\"`, `\n`,
+// `\t`, `\r`, `\b`, `\f`, `\x` and hex digits, and up to three octal
+// digits.
+fn stringBytes(text: str) -> Bytes | Bad:
+  b = text.bytes()
+  n = b.length()
+  if n < 2 or byteAt(b, 0) != 34 or byteAt(b, n - 1) != 34:
+    return Bad(message: f'expected a string in double quotes, found `${text}`')
+  mut out = Bytes()
+  let i = 1
+  while i < n - 1:
+    c = byteAt(b, i)
+    if c == 34: return Bad(message: f'a `"` inside `${text}` needs a `\\`')
+    if c != 92:
+      now out.push(c.to(uint8, wrap))
+      now i = i + 1
+      continue
+    e = byteAt(b, i + 1)
+    now i = i.add(2, saturate)
+    if e == 120:
+      let value = 0
+      let digits = 0
+      while i < n - 1 and hexValue(byteAt(b, i)) >= 0 and value <= 255:
+        now value = value.mul(16, saturate).add(hexValue(byteAt(b, i)), saturate)
+        now digits = digits + 1
+        now i = i + 1
+      if digits == 0 or value > 255:
+        return Bad(message: f'a `\\x` escape in `${text}` takes one byte of hex digits')
+      now out.push(value.to(uint8, wrap))
+    elif e >= 48 and e <= 55:
+      let value = e - 48
+      let digits = 1
+      while digits < 3 and byteAt(b, i) >= 48 and byteAt(b, i) <= 55 and i < n - 1:
+        now value = value.mul(8, saturate).add(byteAt(b, i) % 8, saturate)
+        now digits = digits + 1
+        now i = i + 1
+      if value > 255: return Bad(message: f'an octal escape in `${text}` is past 255')
+      now out.push(value.to(uint8, wrap))
+    else:
+      escaped = if e:
+        | == 92: 92
+        | == 34: 34
+        | == 110: 10
+        | == 116: 9
+        | == 114: 13
+        | == 98: 8
+        | == 102: 12
+        | else: -1
+      if escaped < 0: return Bad(message: f'`${text}` has an escape lsc\'s assembler does not know')
+      now out.push(escaped.to(uint8, wrap))
+  out
+
+// A hex digit's value, or -1.
+fn hexValue(c: int) -> int in -1..15:
+  if c >= 48 and c <= 57: return c - 48
+  if c >= 97 and c <= 102: return c - 87
+  if c >= 65 and c <= 70: return c - 55
+  -1
+
+// Records that the field the current section writes next waits for
+// `symbol`.
+fn refer(mut st: State, kind: int in 0..9, symbol: str, src: Src):
+  now st.pending.push(
+    Pending(chunk: st.current, offset: here(st), kind: kind, symbol: symbol, line: src.line)
+  )
+
+// The label of the current section's literal pool entry for `symbol`,
+// made if the pool has none yet.
+fn poolEntry(mut st: State, symbol: str) -> str:
+  entries = st.pools.get(st.current) ?: []
+  for entry in entries:
+    if entry.symbol == symbol: return entry.label
+  label = f'=${st.pool_count}'
+  now st.pool_count = st.pool_count.add(1, saturate)
+  mut grown = entries
+  now grown.push(PoolEntry(symbol: symbol, label: label))
+  mut pools = st.pools
+  now st.pools = Map<int, List<PoolEntry>>()
+  now pools[st.current] = grown
+  now st.pools = pools
+  label
+
+// Writes the current section's literal pool: each entry on a multiple of
+// 8 bytes, zeros before it, as LLVM's assembler writes one.
+fn flushPool(mut st: State):
+  entries = st.pools.get(st.current) ?: []
+  if entries.length() == 0: return
+  mut pools = st.pools
+  now st.pools = Map<int, List<PoolEntry>>()
+  now pools[st.current] = []
+  now st.pools = pools
+  if st.align < 8: now st.align = 8
+  for entry in entries:
+    pad = (8 - st.code.length() % 8) % 8
+    now st.code.append(Bytes(size: pad))
+    mut defs = st.defs
+    now st.defs = Map<str, Def>()
+    now defs[entry.label] = Def(chunk: st.current, offset: st.code.length(), line: 0)
+    now st.defs = defs
+    now st.pending.push(
+      Pending(
+        chunk: st.current
+        offset: st.code.length()
+        kind: abs64()
+        symbol: entry.symbol
+        line: 0
+      )
+    )
+    now st.code.pushU64Le(uint64(0))
+
+// One instruction, in the current section, which must be text, at a whole
+// number of words.
+fn instruction(mut st: State, src: Src, mnemonic: str, args: str) -> null | AsmError:
+  if st.kind != textKind():
+    return located(src, f'an instruction goes in a `.text` section, not in `${st.name}`')
+  if st.code.length() % 4 != 0:
+    return located(src, f'an instruction at offset ${st.code.length()}, not on a word')
+  out = encodeInstruction(st.numbered, st.equs, mnemonic, splitOperands(args))
+  if out is Bad: return bad(src, out)
+  if out.symbol != "":
+    target = if out.pooled: poolEntry(mut st, out.symbol) else: out.symbol
+    refer(mut st, out.kind, target, src)
+  now st.code.append(out.code)
+  null
+
+// A symbol that only this text sees: `.L`, a numbered label or a pool's
+// entry.
+fn temporary(name: str) -> bool:
+  name.startsWith(".L") or name.startsWith("=") or name.contains(":")
+
+// A label's name as the text writes it: `0:` for each numbered one, and
+// "the literal pool" for a pool's entry.
+fn shownName(name: str) -> str:
+  if name.startsWith("="): return "the literal pool"
+  (number, _) = name.cut(":") ?: (name, "")
+  if name.contains(":"): f'`${number}:`' else: f'`${name}`'
+
+fn alignUp(offset: int, align: int) -> int:
+  if align <= 1: return offset
+  rest = offset % align
+  if rest == 0: offset else: offset.add(align.sub(rest, saturate), saturate)
+
+// The pools left open, then the sections of each kind joined, the symbols
+// and the fixups.
+fn finish(mut st: State) -> Assembled | AsmError:
+  park(mut st)
+  let id = 0
+  while id < st.chunk_ids.length():
+    if (st.pools.get(id) ?: []).length() > 0:
+      resume(mut st, id)
+      flushPool(mut st)
+      park(mut st)
+    now id = id + 1
+  mut text = Bytes()
+  mut rodata = Bytes()
+  let bss = 0
+  let text_align = 1
+  let rodata_align = 1
+  let bss_align = 1
+  mut bases = Map<int, int>()
+  let k = 0
+  while k < st.chunk_ids.length():
+    chunk = st.chunks.get(k) ?: Chunk(name: "", kind: textKind(), bytes: Bytes(), size: 0, align: 1)
+    used = (
+      chunk.bytes.length() > 0
+      or chunk.size > 0
+      or st.defs.values().map(def => def.chunk).contains(k)
+    )
+    if used:
+      if chunk.kind == bssKind():
+        base = alignUp(bss, chunk.align)
+        now bases[k] = base
+        now bss = base.add(chunk.size, saturate)
+        if chunk.align > bss_align: now bss_align = chunk.align
+      else:
+        let length = if chunk.kind == textKind(): text.length() else: rodata.length()
+        base = alignUp(length, chunk.align)
+        pad = base.sub(length, saturate)
+        if pad < 0 or pad > 65536: return AsmError(line: 0, message: f'`${chunk.name}` is too big')
+        now bases[k] = base
+        if chunk.kind == textKind():
+          now text.append(Bytes(size: pad))
+          now text.append(chunk.bytes)
+          if chunk.align > text_align: now text_align = chunk.align
+        else:
+          now rodata.append(Bytes(size: pad))
+          now rodata.append(chunk.bytes)
+          if chunk.align > rodata_align: now rodata_align = chunk.align
+    now k = k + 1
+  mut symbols: List<AsmSymbol> = []
+  for name, def in st.defs:
+    if not temporary(name):
+      chunk_kind = (
+        st.chunks.get(def.chunk)
+        ?: Chunk(name: "", kind: textKind(), bytes: Bytes(), size: 0, align: 1)
+      ).kind
+      offset = (bases.get(def.chunk) ?: 0).add(def.offset, saturate)
+      now symbols.push(
+        AsmSymbol(
+          name: name
+          section: chunk_kind
+          offset: offset
+          global: st.globals.has(name)
+          weak: st.weaks.has(name)
+        )
+      )
+  mut undefined_weak: List<str> = []
+  for name, _ in st.weaks:
+    if not st.defs.has(name): now undefined_weak.push(name)
+  mut fixups: List<AsmFixup> = []
+  for p in st.pending:
+    chunk = (
+      st.chunks.get(p.chunk)
+      ?: Chunk(name: "", kind: textKind(), bytes: Bytes(), size: 0, align: 1)
+    )
+    section = if chunk.kind == rodataKind(): 1 else: 0
+    offset = (bases.get(p.chunk) ?: 0).add(p.offset, saturate)
+    let target: str | AsmPlace = p.symbol
+    if def := st.defs.get(p.symbol):
+      if not st.globals.has(p.symbol) and not st.weaks.has(p.symbol):
+        def_kind = (st.chunks.get(def.chunk) ?: chunk).kind
+        now target = AsmPlace(
+          section: def_kind
+          offset: (bases.get(def.chunk) ?: 0).add(def.offset, saturate)
+          name: shownName(p.symbol)
+        )
+    elif temporary(p.symbol):
+      (number, _) = p.symbol.cut(":") ?: (p.symbol, "")
+      label = if p.symbol.contains(":"): f'${number}f' else: p.symbol
+      return AsmError(line: p.line, message: f'line ${p.line}: `${label}` names no label after it')
+    now fixups.push(
+      AsmFixup(section: section, offset: offset, kind: p.kind, target: target, line: p.line)
+    )
+  Assembled(
+    text: text
+    text_align: text_align
+    rodata: rodata
+    rodata_align: rodata_align
+    bss_size: bss
+    bss_align: bss_align
+    symbols: symbols
+    undefined_weak: undefined_weak
+    fixups: fixups
+  )
+
+// Where each section loads.
+pub struct AsmAddresses:
+  text: int in 0..281474976710655
+  rodata: int in 0..281474976710655
+  bss: int in 0..281474976710655
+
+// The address of `kind`'s section.
+fn sectionAddress(at: AsmAddresses, kind: int in 0..2) -> int:
+  if kind:
+    | == 0: at.text
+    | == 1: at.rodata
+    | else: at.bss
+
+// The address of a symbol the text defines.
+pub fn asmSymbolAddress(symbol: AsmSymbol, at: AsmAddresses) -> int:
+  sectionAddress(at, symbol.section).add(symbol.offset, saturate)
+
+// The text and the read-only data with every field filled.
+pub struct AsmLinked:
+  text: Bytes
+  rodata: Bytes
+
+// Fills every fixup of `assembled` for sections at `at`, with `externals`
+// the program's symbols: the addresses of what the text refers to but
+// does not define, and of any `.weak` symbol the program defines over the
+// text's. A program's symbol that the text defines `.global` is an error,
+// as a duplicate symbol is to ld.lld; so is a symbol that neither defines,
+// unless the text calls it `.weak`, and a section at an address that is
+// not a multiple of its alignment.
+pub fn linkAssembled(
+  assembled: Assembled
+  at: AsmAddresses
+  externals: Map<str, int>
+) -> AsmLinked | AsmError:
+  aligned("text", at.text, assembled.text_align)!
+  aligned("rodata", at.rodata, assembled.rodata_align)!
+  aligned("bss", at.bss, assembled.bss_align)!
+  mut defined = Map<str, AsmSymbol>()
+  for symbol in assembled.symbols:
+    if symbol.global or symbol.weak: now defined[symbol.name] = symbol
+  mut text = assembled.text
+  mut rodata = assembled.rodata
+  for fixup in assembled.fixups:
+    base = if fixup.section == 1: at.rodata else: at.text
+    pc = base.add(fixup.offset, saturate)
+    target = fixup.target
+    let to = 0
+    let name = ""
+    if target is AsmPlace:
+      now to = sectionAddress(at, target.section).add(target.offset, saturate)
+      now name = target.name
+    else:
+      now name = f'`${target}`'
+      own = defined.get(target)
+      theirs = externals.get(target)
+      if own is AsmSymbol:
+        if theirs is int and not own.weak:
+          return AsmError(
+            line: fixup.line
+            message: f'line ${fixup.line}: `${target}` is defined both here and by the program'
+          )
+        now to = theirs ?: asmSymbolAddress(own, at)
+      elif theirs is int:
+        now to = theirs
+      elif assembled.undefined_weak.contains(target):
+        // ld.lld's undefined weak symbol: 0 for an absolute field, this
+        // field's own place for ADRP and ADR, the next instruction for a
+        // branch.
+        now to = (
+          if fixup.kind:
+            | == 0: pc.add(4, saturate)
+            | == 1: pc.add(4, saturate)
+            | == 5: pc.add(4, saturate)
+            | == 2: pc
+            | == 4: pc
+            | else: 0
+        )
+      else:
+        return AsmError(
+          line: fixup.line
+          message: f'line ${fixup.line}: `${target}` is not defined here or by the program'
+        )
+    outside = AsmError(
+      line: fixup.line
+      message: f'line ${fixup.line}: a fixup lies outside its section'
+    )
+    kind = fixup.kind
+    if kind == abs64():
+      address = to.to(uint64, wrap)
+      let written = false
+      if fixup.section == 1:
+        now written = now rodata.setU64Le(fixup.offset, address)
+      else:
+        now written = now text.setU64Le(fixup.offset, address)
+      if not written: return outside
+      continue
+    if kind > 8:
+      return AsmError(line: fixup.line, message: f'line ${fixup.line}: no fixup is kind ${kind}')
+    field_kind: int in 0..8 = kind
+    bits = fill(field_kind, pc, to, name)
+    if bits is LabelError:
+      return AsmError(line: fixup.line, message: f'line ${fixup.line}: ${bits.message}')
+    section = if fixup.section == 1: rodata else: text
+    word = section.u32Le(fixup.offset) ?: return outside
+    cleared = word.bitAnd(fieldBits(field_kind).bitNot())
+    sum = int(cleared).add(bits, checked) ?: return outside
+    filled = sum.to(uint32, checked) ?: return outside
+    if fixup.section == 1:
+      _ = now rodata.setU32Le(fixup.offset, filled)
+    else:
+      _ = now text.setU32Le(fixup.offset, filled)
+  AsmLinked(text: text, rodata: rodata)
+
+// Refuses a section at an address that is not a multiple of its alignment.
+fn aligned(name: str, address: int, align: int) -> null | AsmError:
+  if align > 0 and address % align != 0:
+    return AsmError(
+      line: 0
+      message: f'the ${name} at 0x${address.text(radix: 16)} is not on a multiple of its alignment, ${align}'
+    )
+  null
+
+// A cursor over an expression's text.
+struct Cursor:
+  source: str
+  text: Bytes
+  mut at: int
+
+fn peek(c: Cursor) -> int:
+  byteAt(c.text, c.at)
+
+fn peekAfter(c: Cursor) -> int:
+  byteAt(c.text, c.at.add(1, saturate))
+
+fn advance(mut c: Cursor, by: int in 1..2):
+  now c.at = c.at.add(by, saturate)
+
+fn skipSpace(mut c: Cursor):
+  while peek(c) == 32 or peek(c) == 9:
+    now c.at = c.at.add(1, saturate)
+
+fn overflowed() -> Bad:
+  Bad(message: "the expression overflows 64 bits")
+
+// The value of `text`: numbers, `'c'`, `.equ` names, parentheses, unary
+// `-`, `~` and `+`, and `* / % << >>` above `| & ^` above `+ -`.
+fn evaluate(text: str, equs: Map<str, int>) -> int | Bad:
+  mut c = Cursor(source: text, text: text.bytes(), at: 0)
+  value = sum(mut c, equs)!
+  skipSpace(mut c)
+  if c.at < c.text.length(): return Bad(message: f'cannot read `${text.trim()}` as an expression')
+  value
+
+fn sum(mut c: Cursor, equs: Map<str, int>) -> int | Bad:
+  let value = bits(mut c, equs)!
+  skipSpace(mut c)
+  while peek(c) == 43 or peek(c) == 45:
+    plus = peek(c) == 43
+    advance(mut c, 1)
+    right = bits(mut c, equs)!
+    next = if plus: value.add(right, checked) else: value.sub(right, checked)
+    now value = next ?: return overflowed()
+    skipSpace(mut c)
+  value
+
+fn bits(mut c: Cursor, equs: Map<str, int>) -> int | Bad:
+  let value = term(mut c, equs)!
+  skipSpace(mut c)
+  while peek(c) == 124 or peek(c) == 38 or peek(c) == 94:
+    op = peek(c)
+    advance(mut c, 1)
+    right = term(mut c, equs)!
+    now value = if op:
+      | == 124: value.bitOr(right)
+      | == 38: value.bitAnd(right)
+      | else: value.bitXor(right)
+    skipSpace(mut c)
+  value
+
+// Whether a `*`, `/`, `%`, `<<` or `>>` comes next.
+fn termOperator(c: Cursor) -> bool:
+  op = peek(c)
+  op == 42 or
+  op == 47 or
+  op == 37 or
+  (op == 60 and peekAfter(c) == 60) or
+  (op == 62 and peekAfter(c) == 62)
+
+fn term(mut c: Cursor, equs: Map<str, int>) -> int | Bad:
+  let value = unary(mut c, equs)!
+  skipSpace(mut c)
+  while termOperator(c):
+    op = peek(c)
+    advance(mut c, if op == 60 or op == 62: 2 else: 1)
+    right = unary(mut c, equs)!
+    if op == 42:
+      now value = value.mul(right, checked) ?: return overflowed()
+    elif op == 47 or op == 37:
+      now value = divide(value, right, op == 37)!
+    else:
+      amount = imm6(right)!
+      if op == 60:
+        let shifted = value
+        let k = 0
+        while k < amount:
+          now shifted = shifted.mul(2, checked) ?: return overflowed()
+          now k = k + 1
+        now value = shifted
+      else:
+        now value = value.shiftRight(amount)
+    skipSpace(mut c)
+  value
+
+// `a / b`, or `a % b` (`remainder`), truncated toward zero.
+fn divide(a: int, b: int, remainder: bool) -> int | Bad:
+  if b == 0: return Bad(message: "the expression divides by zero")
+  if b > 0: return (if remainder: a % b else: a / b)
+  if b == -1:
+    if remainder: return 0
+    return 0.sub(a, checked) ?: overflowed()
+  positive = 0.sub(b, checked) ?: return overflowed()
+  if positive <= 0: return overflowed()
+  if remainder: return a % positive
+  0.sub(a / positive, checked) ?: overflowed()
+
+fn unary(mut c: Cursor, equs: Map<str, int>) -> int | Bad:
+  skipSpace(mut c)
+  op = peek(c)
+  if op == 45:
+    advance(mut c, 1)
+    value = unary(mut c, equs)!
+    return 0.sub(value, checked) ?: overflowed()
+  if op == 126:
+    advance(mut c, 1)
+    return unary(mut c, equs)!.bitNot()
+  if op == 43:
+    advance(mut c, 1)
+    return unary(mut c, equs)
+  primary(mut c, equs)
+
+fn primary(mut c: Cursor, equs: Map<str, int>) -> int | Bad:
+  skipSpace(mut c)
+  first = peek(c)
+  if first == 40:
+    advance(mut c, 1)
+    value = sum(mut c, equs)!
+    skipSpace(mut c)
+    if peek(c) != 41: return Bad(message: f'a `(` in `${c.source.trim()}` has no `)`')
+    advance(mut c, 1)
+    return value
+  if first == 39:
+    ch = peekAfter(c)
+    if ch < 32 or ch > 126 or ch == 39 or ch == 92:
+      return Bad(
+        message: f'lsc\'s assembler takes a `\'c\'` of one plain character, in `${c.source.trim()}`'
+      )
+    advance(mut c, 2)
+    if peek(c) == 39: advance(mut c, 1)
+    return ch
+  if digitByte(first): return number(mut c)
+  if nameByte(first):
+    start = c.at
+    while nameByte(peek(c)):
+      advance(mut c, 1)
+    name = c.source.slice(start, c.at) ?: ""
+    return (
+      equs.get(name)
+      ?: Bad(message: f'`${name}` is not a constant: only an `.equ` name goes in an expression')
+    )
+  Bad(message: f'expected a value in `${c.source.trim()}`')
+
+// A number: decimal, hex after `0x`, binary after `0b`, octal after a 0.
+fn number(mut c: Cursor) -> int | Bad:
+  let radix = 10
+  if peek(c) == 48:
+    next = peekAfter(c)
+    if next == 120 or next == 88:
+      now radix = 16
+      advance(mut c, 2)
+    elif next == 98 or next == 66:
+      now radix = 2
+      advance(mut c, 2)
+    elif digitByte(next):
+      now radix = 8
+      advance(mut c, 1)
+  let value = 0
+  let digits = 0
+  while hexValue(peek(c)) >= 0 and hexValue(peek(c)) < radix:
+    d = hexValue(peek(c))
+    scaled = value.mul(radix, checked) ?: return overflowed()
+    now value = scaled.add(d, checked) ?: return overflowed()
+    now digits = digits.add(1, saturate)
+    advance(mut c, 1)
+  if digits == 0 or nameByte(peek(c)):
+    return Bad(message: f'cannot read a number in `${c.source.trim()}`')
+  value

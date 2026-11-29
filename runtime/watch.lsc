@@ -1,0 +1,3814 @@
+// fs.watch: `w <= fs.watch(path)` and `fs.watch(path, recursive: true)`,
+// and `e <= w.next()`, a wait for the next change to a file, a directory,
+// or every directory under one, as a `WatchEvent`: what happened
+// ("created", "modified", "removed", "renamed", "overflow") and to which
+// path (docs/m11-files.md, "Watching a path"). A unit of its own: only a
+// program that calls `fs.watch` takes it (lower_io.lsc), on Linux and on
+// macOS.
+//
+// The wait is the event loop's `lsc_io_poll_stoppable`
+// (runtime/streams.lsc): the loop calls `nextPoll` under its lock at once
+// and then on each 10 ms pass, until it gives 1, and a stop (a cancel, a
+// `within`) ends the wait at once, as it ends a sleep. `nextPoll` reads the
+// system's hints and takes an event that waits, under the loop's lock; when
+// directories are to be listed, it claims the watch for its task (`busy`),
+// which lists them on its own system stack, outside the loop's lock, so a
+// big directory never holds up another task's I/O (a burst of 50,000 names
+// held the lock for 15 s), and then hands the watch back. The lock rule: a
+// watch's state (its queue, its directories and its maps) changes only
+// under the loop's lock while no pass runs (`busy` is 0), or in the pass of
+// the task that claimed it, or in its drop, when nothing else holds it. So
+// each poll that changes it, `nextPoll`, `requeuePoll` and `closePoll`,
+// gives 0 while another task's pass runs, and the loop calls it again on
+// its next pass: `next`, a stopped task's event going back, and `close`
+// from several tasks take turns (a requeue raced a pass's pushes). A pass
+// lists at most 64 directories, stops listing once 4,096 names changed, and
+// gives at most 1,024 "created"; the rest wait for the next pass
+// (`settle`), and each step of a pass is linear in its names, or n log n
+// (`pairCandidates`).
+//
+// What the system says is only a hint of where to look. The watch keeps,
+// for each directory it watches, the names in it, sorted by bytes, with
+// each one's inode and type. A hint that a directory's names changed makes
+// it dirty; a pass lists each dirty directory again and compares: a name
+// gone is "removed", a new one "created", and a name gone and a name come
+// with the same inode, on the same device, in one pass, is "renamed". So
+// Linux and macOS give the same events for the same changes, and node,
+// which compares the same way (compiler/lsc2/carried/jsgen-runtime-watch.js), does too. The
+// hints:
+// 1. Linux: one inotify descriptor, a watch on each directory (on the file
+//    itself for a file), each event naming the entry. A create, delete or
+//    move makes the directory dirty; a write to a file in it, or its mode
+//    or times changing, is "modified" at once.
+// 2. macOS (arm64): a kqueue of the watch's own, with an EVFILT_VNODE filter
+//    on an O_EVTONLY descriptor for each directory and each regular file. A
+//    directory's NOTE_WRITE makes it dirty; a file's NOTE_WRITE, NOTE_EXTEND
+//    or NOTE_ATTRIB is "modified". The watches in a process hold at most
+//    half the soft RLIMIT_NOFILE, a quarter for regular files, which rises
+//    once, to the hard limit or 10,240 at most, when they need more
+//    (`takeDescriptor`).
+//
+// Each listing opens its directory again from the root without following
+// links. On Linux, `lsc.io.open_path` opens the parent with openat2 or the
+// directory walk, then opens the last name with openat and O_PATH |
+// O_NOFOLLOW; macOS uses O_NOFOLLOW_ANY. So a directory moved out of the
+// tree, or swapped for a link, is never read, under `fs.under` or not.
+//
+// The events wait in a queue of at most 4,096; a "modified" whose path
+// has a "created" or "modified" waiting is dropped (`waitsLike`). Past the
+// bound, and whenever the watch cannot follow part of the tree (the
+// kernel's queue overflowed, a directory could not be listed or watched,
+// memory ran out, the descriptor budget on macOS), one "overflow" for the
+// root joins the queue; the program lists the tree again. A directory not
+// followed is tried again at its parent's next listing (`retryDirs`).
+
+@extern("lsc_system_call")
+fn systemCall(callback: Addr, packet: Addr)
+
+@extern("lsc_io_poll_wait")
+fn pollWait(context: Addr, poll: Addr, deadline: uint64) -> int32
+
+// The same wait, but a stop ends it at once (`next`'s).
+@extern("lsc_io_poll_stoppable")
+fn pollStoppable(context: Addr, poll: Addr, deadline: uint64) -> int32
+
+// The stoppable wait, ending `milliseconds` from now on the loop's
+// own clock.
+@extern("lsc_io_poll_stoppable_ms")
+fn pollStoppableMs(context: Addr, poll: Addr, milliseconds: int) -> int32
+
+@extern("lsc.mono_ns")
+fn monoNs() -> int
+
+// Whether the current task was asked to stop (runtime/tasks.lsc).
+@extern("lsc.task_stopping")
+fn taskStopping() -> bool
+
+@extern("lsc_sys_fstat")
+fn systemFstat(fd: int32, status: Addr) -> int
+
+@extern("lsc_sys_fstatat")
+fn systemFstatat(dir: int32, path: Addr, status: Addr, flags: int32) -> int
+
+@extern("lsc_sys_read")
+fn systemRead(fd: int32, data: Addr, length: uint64) -> int
+
+@extern("lsc_sys_close")
+fn systemClose(fd: int32) -> int
+
+@extern("lsc_sys_openat")
+fn systemOpenat(dir: int32, path: Addr, flags: int32, mode: int32) -> int
+
+@extern("lsc_sys_getdents64")
+fn systemGetdents(fd: int32, entries: Addr, n: uint64) -> int
+
+@extern("lsc.string")
+fn newString(bytes: Addr, length: int) -> Span
+
+@extern("lsc_sys_inotify_init1")
+@target("linux-x86_64", "linux-arm64")
+fn systemNotifyInit(flags: int32) -> int
+
+@extern("lsc_sys_inotify_add_watch")
+@target("linux-x86_64", "linux-arm64")
+fn systemNotifyWatch(fd: int32, path: Addr, mask: uint32) -> int
+
+@extern("lsc_sys_inotify_rm_watch")
+@target("linux-x86_64", "linux-arm64")
+fn systemNotifyRemove(fd: int32, wd: int32) -> int
+
+@extern("lsc.io.text_path")
+fn ioTextPath(cap: Addr, path: Span, resolved: Addr) -> int32
+
+@extern("lsc.io.open_path")
+@target("linux-x86_64", "linux-arm64")
+fn ioOpenPath(canonical: Addr) -> int
+
+@extern("lsc_sys_open")
+@target("macos-arm64")
+fn systemOpen(path: Addr, flags: int32, mode: int32) -> int
+
+// The lock table's close (runtime/io.lsc).
+@extern("lsc.io.close_file")
+@target("macos-arm64")
+fn ioCloseFile(fd: int32) -> int
+
+@extern("lsc_sys_kqueue")
+@target("macos-arm64")
+fn systemQueue() -> int
+
+@extern("lsc_sys_kevent64")
+@target("macos-arm64")
+fn systemQueueEvents(
+  fd: int32
+  changes: Addr
+  change_count: int32
+  events: Addr
+  event_count: int32
+  flags: uint32
+  timeout: Addr
+) -> int
+
+@extern("lsc_sys_getrlimit")
+@target("macos-arm64")
+fn systemGetLimit(resource: int32, limits: Addr) -> int
+
+@extern("lsc_sys_setrlimit")
+@target("macos-arm64")
+fn systemSetLimit(resource: int32, limits: Addr) -> int
+
+@extern("lsc_lock")
+@target("macos-arm64")
+fn spinLock(word: Addr)
+
+@extern("lsc_unlock")
+@target("macos-arm64")
+fn spinUnlock(word: Addr)
+
+// ---------------------------------------------------------------------
+// The kinds: 1 "created", 2 "modified", 3 "removed", 4 "renamed",
+// 5 "overflow".
+
+fn createdKind() -> int32:
+  1
+
+fn modifiedKind() -> int32:
+  2
+
+fn removedKind() -> int32:
+  3
+
+fn renamedKind() -> int32:
+  4
+
+fn overflowKind() -> int32:
+  5
+
+fn kindText(kind: int32) -> Span:
+  if kind == createdKind(): return newString(rt.table(uint8, [99, 114, 101, 97, 116, 101, 100]), 7)
+  if kind == modifiedKind():
+    return newString(rt.table(uint8, [109, 111, 100, 105, 102, 105, 101, 100]), 8)
+  if kind == removedKind():
+    return newString(rt.table(uint8, [114, 101, 109, 111, 118, 101, 100]), 7)
+  if kind == renamedKind(): return newString(rt.table(uint8, [114, 101, 110, 97, 109, 101, 100]), 7)
+  newString(rt.table(uint8, [111, 118, 101, 114, 102, 108, 111, 119]), 8)
+
+// The most events that wait; an "overflow" may wait beyond them.
+fn maxEvents() -> int:
+  4096
+
+// The most dirty directories one pass lists, so a pass holds the loop's
+// lock for a bounded time; the rest wait for the next pass.
+fn passBudget() -> int:
+  64
+
+// A pass lists no more directories once this many names changed in the
+// ones it listed (one directory is listed whatever its size).
+fn passNames() -> int:
+  4096
+
+// The most "created" one pass gives; the rest come in the passes after,
+// before any directory is listed again (`settle`).
+fn passCreations() -> int:
+  1024
+
+// What `openEvents` gives past the descriptor budget (macOS), which no
+// system call gives.
+fn budgetCode() -> int:
+  -1024
+
+// The deepest directory a recursive watch follows, below the root; a
+// deeper one is an "overflow", as `fs.removeTree` enters at most 128.
+fn maxDepth() -> int32:
+  128
+
+// ---------------------------------------------------------------------
+// A watch's payload, 288 bytes:
+//   0 int32  the queue's descriptor: inotify's on Linux, the kqueue on
+//            macOS; -1 once closed
+//   4 int32  flags (below)
+//   8 Addr   the path as the program gave it (a buffer), 16 its length
+//  24 Addr   the path resolved, NUL-ended (a buffer), 32 its length
+//  40 Addr   the directories (a buffer of 80-byte records), 48 their
+//            count, 56 their capacity
+//  64 Addr   the events (a buffer of 56-byte records), 72 the first one
+//            waiting, 80 the end of those waiting, 88 the capacity
+//  96 int    how many directory records have `unlistedMark`
+//            (`setUnlisted`, `relistUnder`)
+// 104 Addr   those records' indexes (a buffer: its capacity as an int32 at
+//            0, how many it holds at 4, the int32 indexes from 8), so
+//            `relistUnder` walks them, not every record; it holds fewer
+//            than the count only when growing it found no memory
+// 112 Addr   the work area, 16,384 bytes: a path at 0, a read at 4,096
+// 120 int32  a file's watch: its inotify watch descriptor (Linux), its
+//            O_EVTONLY descriptor (macOS); -1 for a directory
+// 124 int32  whether an "overflow" waits
+// 128 uint64 a watched file's inode (Linux)
+// 136 Addr   one pass's candidates (a buffer of 56-byte records), 144
+//            their count, 152 their capacity
+// 160 int32  macOS: whether a regular file went unwatched for the
+//            descriptor budget, which one "overflow" said (`follow`)
+// 164 int32  the first free directory record, -1 for none
+// 168 int    how many "created", "removed", "renamed" and "overflow"
+//            events joined the queue (`push`)
+// 176 int    how many directory records are dirty (`setDirty`)
+// 184 int    the candidate a pass's "created" go on from (`emitCreations`)
+// 192 int32  whether a pass's "created" are left for the next pass
+// 196 int32  whether records wait for `reap`
+// 200 int    the number of the first event waiting (`push`, `waitsLike`)
+// 208 int32  how many reads of the hints in a row stopped at their bound
+//            with hints left (`drain`), 0 once one read them all
+// 212 to 223 unused
+// 224 int32  whether a task's pass runs, outside the loop's lock (`busy`)
+// 232 to 239 unused
+// 240        a map (`mapFind`): on Linux each watch descriptor's directory
+//            record; on macOS each regular file's O_EVTONLY descriptor's
+//            entry name
+// 264        a map: for each path with a "created" or "modified" waiting,
+//            by its hash, the number of the last such event (`waitsLike`)
+
+fn recursiveFlag() -> int32:
+  1
+
+fn directoryFlag() -> int32:
+  2
+
+// Ended: every event has been queued, and once they are taken `next`
+// gives null.
+fn endedFlag() -> int32:
+  4
+
+fn closedFlag() -> int32:
+  8
+
+// The root went: the next pass removes the tree, then ends.
+fn goneFlag() -> int32:
+  16
+
+fn queueFd(watch: Addr) -> int32:
+  watch.load(int32)
+
+fn flags(watch: Addr) -> int32:
+  watch.offset(4).load(int32)
+
+fn hasFlag(watch: Addr, flag: int32) -> bool:
+  flags(watch).bitAnd(flag) != 0
+
+fn setFlag(watch: Addr, flag: int32):
+  watch.offset(4).store(int32, flags(watch).bitOr(flag))
+
+fn work(watch: Addr) -> Addr:
+  rt.data(watch.offset(112).load(Addr))
+
+// ---------------------------------------------------------------------
+// Bytes.
+
+// `length` bytes at `data` in a new buffer, or null with no memory.
+fn copied(data: Addr, length: int) -> Addr:
+  buffer = rt.alloc(length.to(uint64, wrap), rt.null())
+  if buffer.isNull(): return buffer
+  if length > 0: rt.copy(rt.data(buffer), data, length.to(uint64, wrap))
+  rt.setLength(buffer, length.to(uint64, wrap))
+  buffer
+
+// A buffer's bytes, or null for an absent one.
+fn bytesOf(buffer: Addr) -> Addr:
+  if buffer.isNull(): return buffer
+  rt.data(buffer)
+
+// A text's second word is `(offset << 32) | length`, each
+// at most 2147483647, and a text's `Span` carries that word as its
+// length. A word with a larger offset or length is no text, so these stop
+// the program on one. The texts this file makes itself (`copied`) have
+// offset 0.
+fn textLength(word: int) -> int in 0..2147483647:
+  n = word.bitAnd(4294967295)
+  if n < 0 or n > 2147483647 or word < 0:
+    rt.must(rt.null())
+    return 0
+  n
+
+// The data of the text whose buffer is `buffer` and second word `word`.
+// It checks nothing: its reader also takes the same word's `textLength`,
+// the one check that stops the program on a word that is no text.
+fn textData(buffer: Addr, word: int) -> Addr:
+  rt.data(buffer).offset(word.shiftRight(32))
+
+// -1, 0 or 1: how the `a_length` bytes at `a` sort against the
+// `b_length` bytes at `b`, byte by byte, a prefix first.
+fn compareBytes(a: Addr, a_length: int, b: Addr, b_length: int) -> int:
+  shorter = if a_length < b_length: a_length else: b_length
+  let at = 0
+  while at < shorter:
+    p = a.offset(at).load(uint8)
+    q = b.offset(at).load(uint8)
+    if p < q: return -1
+    if p > q: return 1
+    now at = at.add(1, wrap)
+  if a_length < b_length: return -1
+  if a_length > b_length: return 1
+  0
+
+fn sameBytes(a: Addr, a_length: int, b: Addr, b_length: int) -> bool:
+  a_length == b_length and compareBytes(a, a_length, b, b_length) == 0
+
+// FNV-1a over the `length` bytes at `data`.
+fn hashBytes(data: Addr, length: int) -> uint64:
+  // The offset basis, 14695981039346656037, as 2^64 less 3750763034362895579.
+  let hash = uint64(0).sub(3750763034362895579, wrap)
+  let at = 0
+  while at < length:
+    now hash = hash.bitXor(uint64(data.offset(at).load(uint8))).mul(1099511628211, wrap)
+    now at = at.add(1, wrap)
+  hash
+
+// Appends the `length` bytes at `data` to `out` at `at`, after a "/" when
+// something comes before them that does not end in one: the new end.
+fn appendPart(out: Addr, at: int, data: Addr, length: int) -> int:
+  if length == 0: return at
+  let to = at
+  if to > 0 and out.offset(to.sub(1, wrap)).load(uint8) != 47:
+    out.offset(to).store(uint8, 47)
+    now to = to.add(1, wrap)
+  rt.copy(out.offset(to), data, length.to(uint64, wrap))
+  to.add(length, wrap)
+
+// The length of the valid UTF-8 scalar at `text`, of `length` bytes left,
+// or the negated length of its maximal invalid subpart: runtime/io.lsc's
+// `scalarStep`, so a path here is replaced as `fs.readLink` replaces a
+// link's text.
+fn scalarStep(text: Addr, length: int) -> int:
+  lead = text.load(uint8)
+  if lead < 128: return 1
+  let need = 0
+  let low = uint8(128)
+  let high = uint8(191)
+  if lead >= 194 and lead <= 223:
+    now need = 2
+  elif lead >= 224 and lead <= 239:
+    now need = 3
+    if lead == 224: now low = 160
+    if lead == 237: now high = 159
+  elif lead >= 240 and lead <= 244:
+    now need = 4
+    if lead == 240: now low = 144
+    if lead == 244: now high = 143
+  else:
+    return -1
+  let used = 1
+  while used < need:
+    if used >= length: return 0.sub(used, wrap)
+    next = text.offset(used).load(uint8)
+    bottom = if used == 1: low else: uint8(128)
+    top = if used == 1: high else: uint8(191)
+    if next < bottom or next > top: return 0.sub(used, wrap)
+    now used = used.add(1, wrap)
+  need
+
+// `raw`, a buffer of `length` bytes, as a String's buffer and length: the
+// same buffer when it is UTF-8, else a new one with each invalid part one
+// U+FFFD, and `raw` released. A null buffer with no memory.
+fn textOf(raw: Addr, length: int) -> (Addr, int):
+  data = rt.data(raw)
+  let size = 0
+  let at = 0
+  let valid = true
+  while at < length:
+    step = scalarStep(data.offset(at), length.sub(at, wrap))
+    if step > 0:
+      now size = size.add(step, wrap)
+      now at = at.add(step, wrap)
+    else:
+      now valid = false
+      now size = size.add(3, wrap)
+      now at = at.sub(step, wrap)
+  if valid: return (raw, length)
+  buffer = rt.alloc(size.to(uint64, wrap), rt.null())
+  if buffer.isNull():
+    rt.release(raw)
+    return (buffer, 0)
+  into = rt.data(buffer)
+  let to = 0
+  now at = 0
+  while at < length:
+    step = scalarStep(data.offset(at), length.sub(at, wrap))
+    if step > 0:
+      rt.copy(into.offset(to), data.offset(at), step.to(uint64, wrap))
+      now to = to.add(step, wrap)
+      now at = at.add(step, wrap)
+    else:
+      into.offset(to).store(uint8, 239)
+      into.offset(to.add(1, wrap)).store(uint8, 191)
+      into.offset(to.add(2, wrap)).store(uint8, 189)
+      now to = to.add(3, wrap)
+      now at = at.sub(step, wrap)
+  rt.setLength(buffer, size.to(uint64, wrap))
+  rt.release(raw)
+  (buffer, size)
+
+// The path of `name` in the directory `rel` (relative to the root) as the
+// program would write it: the root as it gave it, then `rel`, then
+// `name`, joined by "/" as `fs.walk` joins them; a String's buffer and
+// length, or a null buffer with no memory.
+fn pathOf(watch: Addr, rel: Addr, rel_length: int, name: Addr, name_length: int) -> (Addr, int):
+  root = watch.offset(8).load(Addr)
+  root_length = watch.offset(16).load(int)
+  bound = root_length.add(rel_length, wrap).add(name_length, wrap).add(2, wrap)
+  raw = rt.alloc(bound.to(uint64, wrap), rt.null())
+  if raw.isNull(): return (raw, 0)
+  data = rt.data(raw)
+  let at = appendPart(data, 0, rt.data(root), root_length)
+  now at = appendPart(data, at, rel, rel_length)
+  now at = appendPart(data, at, name, name_length)
+  rt.setLength(raw, at.to(uint64, wrap))
+  textOf(raw, at)
+
+// `rel` and `name` joined by "/", for a directory's own `rel`: a buffer
+// and its length, or a null buffer with no memory.
+fn relOf(rel: Addr, rel_length: int, name: Addr, name_length: int) -> (Addr, int):
+  bound = rel_length.add(name_length, wrap).add(1, wrap)
+  buffer = rt.alloc(bound.to(uint64, wrap), rt.null())
+  if buffer.isNull(): return (buffer, 0)
+  data = rt.data(buffer)
+  let at = appendPart(data, 0, rel, rel_length)
+  now at = appendPart(data, at, name, name_length)
+  rt.setLength(buffer, at.to(uint64, wrap))
+  (buffer, at)
+
+// The root's resolved path, "/" and `rel`, NUL-ended, into the work
+// area's path: false when it would be 4,096 bytes or longer.
+fn resolvedInto(watch: Addr, rel: Addr, rel_length: int, out: Addr) -> bool:
+  root = watch.offset(24).load(Addr)
+  root_length = watch.offset(32).load(int)
+  if root_length.add(rel_length, wrap).add(2, wrap) > 4095: return false
+  let at = appendPart(out, 0, rt.data(root), root_length)
+  now at = appendPart(out, at, rel, rel_length)
+  out.offset(at).store(uint8, 0)
+  true
+
+// ---------------------------------------------------------------------
+// Maps (a table indexed by Linux's watch descriptors grew with every
+// directory ever followed, since inotify never gives a descriptor twice; a
+// scan of the queue for each "modified", and on macOS of a directory's
+// entries for each file's hint, held the loop's lock for seconds under a
+// storm of writes). A map of uint64 keys, by open addressing with linear
+// probing, in the payload at `at`: 0 its slots (a buffer), 8 their count, a
+// power of two (0 before the first `mapPut`), 16 how many are taken. A
+// slot, 24 bytes: 0 its key, 8 its value (0 for a free slot), 16 one more
+// word. At most half the slots are taken, and a map shrinks once an eighth
+// or fewer are, so its size follows what it holds.
+
+fn slotSize() -> int:
+  24
+
+fn mapSlot(watch: Addr, at: int, index: int) -> Addr:
+  rt.data(watch.offset(at).load(Addr)).offset(index.mul(slotSize(), wrap))
+
+// A key's first slot: Fibonacci hashing (2^64 / φ, 11400714819323198485, as
+// 2^64 less 7046029254386353131), its high bits folded in.
+fn mapHome(key: uint64, mask: int) -> int:
+  mixed = key.mul(uint64(0).sub(7046029254386353131, wrap), wrap)
+  mixed.bitXor(mixed.shiftRight(29)).bitAnd(mask.to(uint64, wrap)).to(int, wrap)
+
+// The slot of `key` in the map at `at`, or null.
+fn mapFind(watch: Addr, at: int, key: uint64) -> Addr:
+  capacity = watch.offset(at.add(8, wrap)).load(int)
+  if capacity == 0: return rt.null()
+  mask = capacity.sub(1, wrap)
+  let index = mapHome(key, mask)
+  while true:
+    slot = mapSlot(watch, at, index)
+    if slot.offset(8).load(uint64) == 0: return rt.null()
+    if slot.load(uint64) == key: return slot
+    now index = index.add(1, wrap).bitAnd(mask)
+  rt.null()
+
+// `key` takes `value` (not 0) and `extra` in the map at `at`: false with no
+// memory.
+fn mapPut(watch: Addr, at: int, key: uint64, value: uint64, extra: uint64) -> bool:
+  capacity = watch.offset(at.add(8, wrap)).load(int)
+  count = watch.offset(at.add(16, wrap)).load(int)
+  if count.add(1, wrap).mul(2, wrap) > capacity:
+    next = if capacity == 0: 16 else: capacity.mul(2, wrap)
+    if not mapResize(watch, at, next): return false
+  mask = watch.offset(at.add(8, wrap)).load(int).sub(1, wrap)
+  let index = mapHome(key, mask)
+  while true:
+    slot = mapSlot(watch, at, index)
+    if slot.offset(8).load(uint64) == 0:
+      watch.offset(
+        at.add(16, wrap)
+      ).store(int, watch.offset(at.add(16, wrap)).load(int).add(1, wrap))
+      slot.store(uint64, key)
+      slot.offset(8).store(uint64, value)
+      slot.offset(16).store(uint64, extra)
+      return true
+    if slot.load(uint64) == key:
+      slot.offset(8).store(uint64, value)
+      slot.offset(16).store(uint64, extra)
+      return true
+    now index = index.add(1, wrap).bitAnd(mask)
+  false
+
+// The map at `at` takes `capacity` slots (a power of two, past twice what it
+// holds): false with no memory, the map as it was.
+fn mapResize(watch: Addr, at: int, capacity: int) -> bool:
+  buffer = rt.alloc(capacity.mul(slotSize(), wrap).to(uint64, wrap), rt.null())
+  if buffer.isNull(): return false
+  data = rt.data(buffer)
+  let index = 0
+  while index < capacity:
+    data.offset(index.mul(slotSize(), wrap).add(8, wrap)).store(uint64, 0)
+    now index = index.add(1, wrap)
+  old = watch.offset(at).load(Addr)
+  old_capacity = watch.offset(at.add(8, wrap)).load(int)
+  mask = capacity.sub(1, wrap)
+  now index = 0
+  while index < old_capacity:
+    slot = rt.data(old).offset(index.mul(slotSize(), wrap))
+    if slot.offset(8).load(uint64) != 0:
+      let to = mapHome(slot.load(uint64), mask)
+      while data.offset(to.mul(slotSize(), wrap).add(8, wrap)).load(uint64) != 0:
+        now to = to.add(1, wrap).bitAnd(mask)
+      rt.copy(data.offset(to.mul(slotSize(), wrap)), slot, uint64(24))
+    now index = index.add(1, wrap)
+  rt.release(old)
+  watch.offset(at).store(Addr, buffer)
+  watch.offset(at.add(8, wrap)).store(int, capacity)
+  true
+
+// `key` leaves the map at `at`: each slot after it in its run that may move
+// back does (backward shift), so no slot is ever a tombstone.
+fn mapRemove(watch: Addr, at: int, key: uint64):
+  capacity = watch.offset(at.add(8, wrap)).load(int)
+  if capacity == 0: return
+  mask = capacity.sub(1, wrap)
+  let hole = mapHome(key, mask)
+  while true:
+    slot = mapSlot(watch, at, hole)
+    if slot.offset(8).load(uint64) == 0: return
+    if slot.load(uint64) == key: break
+    now hole = hole.add(1, wrap).bitAnd(mask)
+  let next = hole
+  while true:
+    now next = next.add(1, wrap).bitAnd(mask)
+    moving = mapSlot(watch, at, next)
+    if moving.offset(8).load(uint64) == 0: break
+    home = mapHome(moving.load(uint64), mask)
+    // It stays when its home lies after the hole, up to it, going round.
+    stays = if hole <= next: (hole < home and home <= next) else: (hole < home or home <= next)
+    if not stays:
+      rt.copy(mapSlot(watch, at, hole), moving, uint64(24))
+      now hole = next
+  mapSlot(watch, at, hole).offset(8).store(uint64, 0)
+  count = watch.offset(at.add(16, wrap)).load(int).sub(1, wrap)
+  watch.offset(at.add(16, wrap)).store(int, count)
+  if capacity > 16 and count.mul(8, wrap) < capacity: mapResize(watch, at, capacity / 2)
+
+fn mapFree(watch: Addr, at: int):
+  rt.release(watch.offset(at).load(Addr))
+  watch.offset(at).store(Addr, rt.null())
+  watch.offset(at.add(8, wrap)).store(int, 0)
+  watch.offset(at.add(16, wrap)).store(int, 0)
+
+// The map from watch descriptors (Linux) or file descriptors (macOS).
+fn handleMap() -> int:
+  240
+
+// The map from paths with a "created" or "modified" waiting.
+fn waitingMap() -> int:
+  264
+
+// ---------------------------------------------------------------------
+// The queue of events. A record, 56 bytes: 0 the kind (int32), 8 the
+// path (a String's buffer), 16 its length, 24 the old path for "renamed"
+// (or null), 32 its length, 40 the path's hash, 48 the count at 168 when
+// it joined.
+
+fn eventSize() -> int:
+  56
+
+fn eventAt(watch: Addr, index: int) -> Addr:
+  rt.data(watch.offset(64).load(Addr)).offset(index.mul(eventSize(), wrap))
+
+fn releaseEvent(event: Addr):
+  rt.release(event.offset(8).load(Addr))
+  rt.release(event.offset(24).load(Addr))
+
+// Whether a "modified" of `path` is nothing new: a "created" or "modified"
+// of it waits, and no "created", "removed", "renamed" or "overflow" came
+// after it, which could make a later event of the path one of another
+// file. Only a "modified" is ever dropped as one that waits. The last
+// "created" or "modified" of each path waiting is in the waiting map, by
+// the path's hash, as its event's number plus one (the events are numbered
+// in the order they joined; the first one waiting has the number at 200),
+// so the check is one look, where a scan of the queue's last events for
+// each "modified" held the loop's lock for seconds under a storm of writes
+// to many files.
+fn waitsLike(watch: Addr, kind: int32, path: Addr, length: int, hash: uint64) -> bool:
+  if kind != modifiedKind(): return false
+  slot = mapFind(watch, waitingMap(), hash)
+  if slot.isNull(): return false
+  head = watch.offset(72).load(int)
+  at = head.add(slot.offset(8).load(int).sub(1, wrap).sub(watch.offset(200).load(int), wrap), wrap)
+  if at < head or at >= watch.offset(80).load(int): return false
+  event = eventAt(watch, at)
+  if event.offset(48).load(int) != watch.offset(168).load(int): return false
+  if event.offset(40).load(uint64) != hash: return false
+  waiting = event.load(int32)
+  if waiting != modifiedKind() and waiting != createdKind(): return false
+  sameBytes(bytesOf(event.offset(8).load(Addr)), event.offset(16).load(int), bytesOf(path), length)
+
+// Room for one more event at the queue's end: the records waiting move to
+// the front, or the buffer grows, to at most `maxEvents` and one.
+fn eventRoom(watch: Addr) -> bool:
+  head = watch.offset(72).load(int)
+  end = watch.offset(80).load(int)
+  capacity = watch.offset(88).load(int)
+  if end < capacity: return true
+  if head > 0:
+    data = rt.data(watch.offset(64).load(Addr))
+    count = end.sub(head, wrap)
+    let at = 0
+    while at < count:
+      rt.copy(
+        data.offset(at.mul(eventSize(), wrap))
+        data.offset(at.add(head, wrap).mul(eventSize(), wrap))
+        eventSize().to(uint64, wrap)
+      )
+      now at = at.add(1, wrap)
+    watch.offset(72).store(int, 0)
+    watch.offset(80).store(int, count)
+    return true
+  limit = maxEvents().add(1, wrap)
+  if capacity >= limit: return false
+  let next = if capacity == 0: 16 else: capacity.mul(2, wrap)
+  if next > limit: now next = limit
+  buffer = rt.alloc(next.mul(eventSize(), wrap).to(uint64, wrap), rt.null())
+  if buffer.isNull(): return false
+  old = watch.offset(64).load(Addr)
+  if not old.isNull():
+    rt.copy(rt.data(buffer), rt.data(old), end.mul(eventSize(), wrap).to(uint64, wrap))
+    rt.release(old)
+  watch.offset(64).store(Addr, buffer)
+  watch.offset(88).store(int, next)
+  true
+
+// The root's path as given, for an "overflow".
+fn rootText(watch: Addr) -> (Addr, int):
+  raw = copied(rt.data(watch.offset(8).load(Addr)), watch.offset(16).load(int))
+  if raw.isNull(): return (raw, 0)
+  textOf(raw, watch.offset(16).load(int))
+
+// One "overflow" for the root joins the queue, unless one waits.
+fn postOverflow(watch: Addr):
+  if watch.offset(124).load(int32) != 0: return
+  if not eventRoom(watch): return
+  (path, length) = rootText(watch)
+  if path.isNull(): return
+  end = watch.offset(80).load(int)
+  event = eventAt(watch, end)
+  event.store(int32, overflowKind())
+  event.offset(8).store(Addr, path)
+  event.offset(16).store(int, length)
+  event.offset(24).store(Addr, rt.null())
+  event.offset(32).store(int, 0)
+  event.offset(40).store(uint64, hashBytes(rt.data(path), length))
+  shape = watch.offset(168).load(int).add(1, wrap)
+  watch.offset(168).store(int, shape)
+  event.offset(48).store(int, shape)
+  watch.offset(80).store(int, end.add(1, wrap))
+  watch.offset(124).store(int32, 1)
+
+// An event joins the queue, taking `path` and `from` (String buffers, the
+// second null but for "renamed"): a "modified" dropped when one like it
+// waits (`waitsLike`), an "overflow" in its place when `maxEvents` wait.
+fn push(watch: Addr, kind: int32, path: Addr, length: int, from: Addr, from_length: int):
+  if path.isNull():
+    rt.release(from)
+    postOverflow(watch)
+    return
+  hash = hashBytes(rt.data(path), length)
+  if waitsLike(watch, kind, path, length, hash):
+    rt.release(path)
+    rt.release(from)
+    return
+  waiting = watch.offset(80).load(int).sub(watch.offset(72).load(int), wrap)
+  if waiting.sub(int(watch.offset(124).load(int32)), wrap) >= maxEvents() or not eventRoom(watch):
+    rt.release(path)
+    rt.release(from)
+    postOverflow(watch)
+    return
+  end = watch.offset(80).load(int)
+  event = eventAt(watch, end)
+  event.store(int32, kind)
+  event.offset(8).store(Addr, path)
+  event.offset(16).store(int, length)
+  event.offset(24).store(Addr, from)
+  event.offset(32).store(int, from_length)
+  event.offset(40).store(uint64, hash)
+  let shape = watch.offset(168).load(int)
+  if kind != modifiedKind():
+    now shape = shape.add(1, wrap)
+    watch.offset(168).store(int, shape)
+  event.offset(48).store(int, shape)
+  if kind == modifiedKind() or kind == createdKind():
+    // With no memory for the map, a later "modified" is not dropped.
+    number = watch.offset(200).load(int).add(end.sub(watch.offset(72).load(int), wrap), wrap)
+    mapPut(watch, waitingMap(), hash, number.add(1, wrap).to(uint64, wrap), 0)
+  watch.offset(80).store(int, end.add(1, wrap))
+
+// An event of `kind` for `name` in the directory `index` (or the
+// directory itself, with no name).
+fn pushAt(watch: Addr, kind: int32, index: int, name: Addr, name_length: int):
+  // Past the bound with an "overflow" waiting, the event is lost whatever
+  // it is: no path is made for it.
+  waiting = watch.offset(80).load(int).sub(watch.offset(72).load(int), wrap)
+  if watch.offset(124).load(int32) != 0 and waiting.sub(1, wrap) >= maxEvents(): return
+  dir = dirAt(watch, index)
+  (
+    path,
+    length,
+  ) = pathOf(watch, bytesOf(dir.load(Addr)), dir.offset(8).load(int), name, name_length)
+  push(watch, kind, path, length, rt.null(), 0)
+
+// The first event waiting, out of the queue, into `out`: the kind's text,
+// the path and the old path, three Strings (the last null but for
+// "renamed"); and its kind, hash and count of shapes into `raw` (int32,
+// uint64, int, at 0, 8 and 16), which `requeue` puts back. False when none
+// waits.
+fn dequeue(watch: Addr, out: Addr, raw: Addr) -> bool:
+  head = watch.offset(72).load(int)
+  end = watch.offset(80).load(int)
+  if head >= end: return false
+  event = eventAt(watch, head)
+  kind = event.load(int32)
+  text = kindText(kind)
+  out.store(Addr, text.data)
+  out.offset(8).store(int, text.length)
+  out.offset(16).store(Addr, event.offset(8).load(Addr))
+  out.offset(24).store(int, event.offset(16).load(int))
+  out.offset(32).store(Addr, event.offset(24).load(Addr))
+  out.offset(40).store(int, event.offset(32).load(int))
+  raw.store(int32, kind)
+  raw.offset(8).store(uint64, event.offset(40).load(uint64))
+  raw.offset(16).store(int, event.offset(48).load(int))
+  if kind == overflowKind(): watch.offset(124).store(int32, 0)
+  number = watch.offset(200).load(int)
+  if kind == modifiedKind() or kind == createdKind():
+    slot = mapFind(watch, waitingMap(), event.offset(40).load(uint64))
+    if not slot.isNull() and slot.offset(8).load(int) == number.add(1, wrap):
+      mapRemove(watch, waitingMap(), event.offset(40).load(uint64))
+  watch.offset(200).store(int, number.add(1, wrap))
+  next = head.add(1, wrap)
+  if next >= end:
+    watch.offset(72).store(int, 0)
+    watch.offset(80).store(int, 0)
+  else:
+    watch.offset(72).store(int, next)
+  true
+
+// An event `dequeue` took for a task that was asked to stop before it had
+// it goes back to the head of the queue, for the next `next`, with its
+// kind, hash and count of shapes from `raw`, and the path and old path
+// from `out`, whose kind's text is released. Under the loop's lock with no
+// pass running (`requeuePoll`). An "overflow" goes back only when none
+// waits since. With `maxEvents` waiting already, or no room, the event is
+// lost and one "overflow" says so: the queue's last slot stays the
+// overflow's (a requeue into it left `postOverflow` no room, so later
+// events went with no "overflow").
+fn requeue(watch: Addr, out: Addr, raw: Addr):
+  rt.release(out.load(Addr))
+  path = out.offset(16).load(Addr)
+  from = out.offset(32).load(Addr)
+  kind = raw.load(int32)
+  if (
+    hasFlag(watch, closedFlag())
+    or (kind == overflowKind() and watch.offset(124).load(int32) != 0)
+  ):
+    rt.release(path)
+    rt.release(from)
+    return
+  waiting = watch.offset(80).load(int).sub(watch.offset(72).load(int), wrap)
+  if waiting.sub(int(watch.offset(124).load(int32)), wrap) >= maxEvents():
+    rt.release(path)
+    rt.release(from)
+    postOverflow(watch)
+    return
+  let head = watch.offset(72).load(int)
+  if head == 0:
+    // Room for one more, then each record one on.
+    if not eventRoom(watch):
+      rt.release(path)
+      rt.release(from)
+      postOverflow(watch)
+      return
+    end = watch.offset(80).load(int)
+    let at = end
+    while at > 0:
+      rt.copy(eventAt(watch, at), eventAt(watch, at.sub(1, wrap)), eventSize().to(uint64, wrap))
+      now at = at.sub(1, wrap)
+    watch.offset(80).store(int, end.add(1, wrap))
+  else:
+    now head = head.sub(1, wrap)
+    watch.offset(72).store(int, head)
+  event = eventAt(watch, head)
+  event.store(int32, kind)
+  event.offset(8).store(Addr, path)
+  event.offset(16).store(int, out.offset(24).load(int))
+  event.offset(24).store(Addr, from)
+  event.offset(32).store(int, out.offset(40).load(int))
+  event.offset(40).store(uint64, raw.offset(8).load(uint64))
+  event.offset(48).store(int, raw.offset(16).load(int))
+  number = watch.offset(200).load(int).sub(1, wrap)
+  watch.offset(200).store(int, number)
+  if kind == overflowKind(): watch.offset(124).store(int32, 1)
+  hash = raw.offset(8).load(uint64)
+  if (
+    (kind == modifiedKind() or kind == createdKind())
+    and mapFind(watch, waitingMap(), hash).isNull()
+  ):
+    mapPut(watch, waitingMap(), hash, number.add(1, wrap).to(uint64, wrap), 0)
+
+// ---------------------------------------------------------------------
+// The directories. A record, 80 bytes: 0 its path relative to the root (a
+// buffer, null for the root), 8 its length, 16 its entries (a buffer of
+// 40-byte records, sorted by name), 24 their count, 32 their capacity, 40
+// its handle (int32: the inotify watch descriptor on Linux, the O_EVTONLY
+// descriptor on macOS; -1 for none), 44 its parent's index (int32, -1 for
+// the root; for a free record, the next free one), 48 its state (int32: 0
+// free, 1 in use, 2 removed in this pass), 52 whether it is dirty (int32),
+// 56 its device (uint64), 64 its depth below the root (int32), 68 its
+// marks (int32: a pass's `markRemovals`, `quietMark` and `unlistedMark`),
+// 72 its inode from its first listing's `fstat` (uint64, 0 before it).
+//
+// An entry, 40 bytes: 0 its name (a buffer), 8 its length, 16 its inode,
+// 24 its type (uint8, getdents's: 4 a directory, 8 a regular file, 10 a
+// link), 28 its directory's index when the watch follows it (int32, else
+// -1), 32 its O_EVTONLY descriptor on macOS (int32, else -1), 36 its flags
+// (int32: `replacedBit`, `renamedBit`, `newBit`, `retryBit`, `quietBit`).
+
+fn dirSize() -> int:
+  80
+
+fn entrySize() -> int:
+  40
+
+fn dirAt(watch: Addr, index: int) -> Addr:
+  rt.data(watch.offset(40).load(Addr)).offset(index.mul(dirSize(), wrap))
+
+fn dirCount(watch: Addr) -> int:
+  watch.offset(48).load(int)
+
+// Whether the record `index` is a directory the watch follows: in use
+// (1), not free (0) nor removed in this pass (2), which keeps its path for
+// the pass's events until `reap` frees it.
+fn live(watch: Addr, index: int) -> bool:
+  index >= 0 and index < dirCount(watch) and dirAt(watch, index).offset(48).load(int32) == 1
+
+fn entryAt(dir: Addr, index: int) -> Addr:
+  rt.data(dir.offset(16).load(Addr)).offset(index.mul(entrySize(), wrap))
+
+fn isDirectoryType(kind: uint8) -> bool:
+  kind == 4
+
+fn isDirty(watch: Addr, index: int) -> bool:
+  dirAt(watch, index).offset(52).load(int32) != 0
+
+// Whether the directory record `index` is dirty, with the count at 176 of
+// those that are, so a pass with none dirty lists nothing at once.
+fn setDirty(watch: Addr, index: int, dirty: bool):
+  dir = dirAt(watch, index)
+  if (dir.offset(52).load(int32) != 0) == dirty: return
+  dir.offset(52).store(int32, if dirty: 1 else: 0)
+  count = watch.offset(176).load(int)
+  watch.offset(176).store(int, if dirty: count.add(1, wrap) else: count.sub(1, wrap))
+
+fn dirtyCount(watch: Addr) -> int:
+  watch.offset(176).load(int)
+
+fn markDirty(watch: Addr, index: int):
+  if live(watch, index): setDirty(watch, index, true)
+
+fn markAllDirty(watch: Addr):
+  let index = 0
+  while index < dirCount(watch):
+    markDirty(watch, index)
+    now index = index.add(1, wrap)
+
+// Room for one more record in the growing array whose buffer, count and
+// capacity are at `at`, 8 and 16 on in `holder`.
+fn room(holder: Addr, at: int, size: int) -> bool:
+  count = holder.offset(at.add(8, wrap)).load(int)
+  capacity = holder.offset(at.add(16, wrap)).load(int)
+  if count < capacity: return true
+  next = if capacity == 0: 8 else: capacity.mul(2, wrap)
+  buffer = rt.alloc(next.mul(size, wrap).to(uint64, wrap), rt.null())
+  if buffer.isNull(): return false
+  old = holder.offset(at).load(Addr)
+  if not old.isNull():
+    rt.copy(rt.data(buffer), rt.data(old), count.mul(size, wrap).to(uint64, wrap))
+    rt.release(old)
+  holder.offset(at).store(Addr, buffer)
+  holder.offset(at.add(16, wrap)).store(int, next)
+  true
+
+// A new directory record, dirty and unwatched, taking `rel`: its index,
+// or -1 with no memory (and `rel` released).
+fn newDir(watch: Addr, rel: Addr, rel_length: int, parent: int, depth: int32) -> int:
+  let index = int(watch.offset(164).load(int32))
+  if index >= 0:
+    watch.offset(164).store(int32, dirAt(watch, index).offset(44).load(int32))
+  else:
+    if not room(watch, 40, dirSize()):
+      rt.release(rel)
+      return -1
+    now index = dirCount(watch)
+    watch.offset(48).store(int, index.add(1, wrap))
+  dir = dirAt(watch, index)
+  dir.store(Addr, rel)
+  dir.offset(8).store(int, rel_length)
+  dir.offset(16).store(Addr, rt.null())
+  dir.offset(24).store(int, 0)
+  dir.offset(32).store(int, 0)
+  dir.offset(40).store(int32, -1)
+  dir.offset(44).store(int32, parent.to(int32, wrap))
+  dir.offset(48).store(int32, 1)
+  dir.offset(52).store(int32, 0)
+  dir.offset(56).store(uint64, 0)
+  dir.offset(64).store(int32, depth)
+  dir.offset(68).store(int32, 0)
+  dir.offset(72).store(uint64, 0)
+  setDirty(watch, index, true)
+  index
+
+// The record goes back on the free list, its path and entries released
+// (not the entries' names, which the caller has released or moved).
+fn freeDir(watch: Addr, index: int):
+  if dirAt(watch, index).offset(48).load(int32) == 0: return
+  if marked(watch, index, unlistedMark()): unlistedLess(watch, index)
+  setDirty(watch, index, false)
+  dir = dirAt(watch, index)
+  rt.release(dir.load(Addr))
+  rt.release(dir.offset(16).load(Addr))
+  dir.store(Addr, rt.null())
+  dir.offset(16).store(Addr, rt.null())
+  dir.offset(24).store(int, 0)
+  dir.offset(32).store(int, 0)
+  dir.offset(48).store(int32, 0)
+  dir.offset(44).store(int32, watch.offset(164).load(int32))
+  watch.offset(164).store(int32, index.to(int32, wrap))
+
+// The entry named `name` in the directory `index`, by binary search: its
+// index, or -1.
+fn findEntry(watch: Addr, index: int, name: Addr, name_length: int) -> int:
+  dir = dirAt(watch, index)
+  let low = 0
+  let high = dir.offset(24).load(int)
+  while low < high:
+    middle = low.add(high, wrap) / 2
+    entry = entryAt(dir, middle)
+    order = compareBytes(rt.data(entry.load(Addr)), entry.offset(8).load(int), name, name_length)
+    if order == 0: return middle
+    if order < 0: now low = middle.add(1, wrap) else: now high = middle
+  -1
+
+// ---------------------------------------------------------------------
+// One pass's candidates: each name gone (2) or come (1) in a listing, with
+// a copy of its entry, so a name gone in one directory and come in
+// another with the same inode pair as "renamed". A record, 64 bytes: 0 the
+// kind (int32), 4 the directory's index (int32), 8 the entry (40 bytes),
+// 48 its pair's index (int32, -1 for none), 52 the directory's device's
+// low bits (int32), 56 its twin's index (int32, -1 for none): for a name
+// replaced, its file gone and its file come, which `compare` makes
+// together, and which alone have one directory and one name in a pass.
+
+fn candidateSize() -> int:
+  64
+
+fn twinOf(watch: Addr, index: int) -> int:
+  int(candidateAt(watch, index).offset(56).load(int32))
+
+fn candidateAt(watch: Addr, index: int) -> Addr:
+  rt.data(watch.offset(136).load(Addr)).offset(index.mul(candidateSize(), wrap))
+
+fn candidateCount(watch: Addr) -> int:
+  watch.offset(144).load(int)
+
+// A candidate: its index, or -1 with no memory.
+fn addCandidate(watch: Addr, kind: int32, index: int, entry: Addr, device: uint64) -> int:
+  if not room(watch, 136, candidateSize()): return -1
+  count = candidateCount(watch)
+  candidate = candidateAt(watch, count)
+  candidate.store(int32, kind)
+  candidate.offset(4).store(int32, index.to(int32, wrap))
+  rt.copy(candidate.offset(8), entry, uint64(40))
+  candidate.offset(48).store(int32, -1)
+  candidate.offset(52).store(int32, device.to(int32, wrap))
+  candidate.offset(56).store(int32, -1)
+  watch.offset(144).store(int, count.add(1, wrap))
+  count
+
+// ---------------------------------------------------------------------
+// Listing a directory again.
+
+fn dotName(name: Addr) -> bool:
+  if name.load(uint8) != 46: return false
+  second = name.offset(1).load(uint8)
+  second == 0 or (second == 46 and name.offset(2).load(uint8) == 0)
+
+fn nameLength(name: Addr, limit: int) -> int:
+  let at = 0
+  while at < limit and name.offset(at).load(uint8) != 0:
+    now at = at.add(1, wrap)
+  at
+
+// Whether a failed open means the directory is not there (any more):
+// missing, no directory, or a link where the path had a directory.
+@target("linux-x86_64", "linux-arm64")
+fn notThere(code: int) -> bool:
+  code == -2 or code == -20 or code == -40
+
+@target("macos-arm64", "macos-x86_64")
+fn notThere(code: int) -> bool:
+  code == -2 or code == -20 or code == -62
+
+// Sorts the `count` entries at `entries` by name, insertion for a short
+// run and merging through `spare` (as many bytes) for a long one.
+fn sortEntries(entries: Addr, count: int, spare: Addr):
+  if count < 2: return
+  if count <= 16 or spare.isNull():
+    insertionSort(entries, count)
+    return
+  let width = 16
+  let start = 0
+  while start < count:
+    run = if count.sub(start, wrap) < width: count.sub(start, wrap) else: width
+    insertionSort(entries.offset(start.mul(entrySize(), wrap)), run)
+    now start = start.add(width, wrap)
+  let from = entries
+  let to = spare
+  while width < count:
+    let low = 0
+    while low < count:
+      middle = if low.add(width, wrap) < count: low.add(width, wrap) else: count
+      high = if middle.add(width, wrap) < count: middle.add(width, wrap) else: count
+      mergeRuns(from, to, low, middle, high)
+      now low = high
+    swap = from
+    now from = to
+    now to = swap
+    now width = width.mul(2, wrap)
+  if not from.same(entries): rt.copy(entries, from, count.mul(entrySize(), wrap).to(uint64, wrap))
+
+fn entryBefore(a: Addr, b: Addr) -> bool:
+  (
+    compareBytes(
+      rt.data(a.load(Addr))
+      a.offset(8).load(int)
+      rt.data(b.load(Addr))
+      b.offset(8).load(int)
+    )
+    < 0
+  )
+
+fn insertionSort(entries: Addr, count: int):
+  held = rt.scratch(uint64, 5)
+  let at = 1
+  while at < count:
+    rt.copy(held, entries.offset(at.mul(entrySize(), wrap)), uint64(40))
+    let place = at
+    while (
+      place > 0
+      and entryBefore(held, entries.offset(place.sub(1, wrap).mul(entrySize(), wrap)))
+    ):
+      rt.copy(
+        entries.offset(place.mul(entrySize(), wrap))
+        entries.offset(place.sub(1, wrap).mul(entrySize(), wrap))
+        uint64(40)
+      )
+      now place = place.sub(1, wrap)
+    rt.copy(entries.offset(place.mul(entrySize(), wrap)), held, uint64(40))
+    now at = at.add(1, wrap)
+
+fn mergeRuns(from: Addr, to: Addr, low: int, middle: int, high: int):
+  let i = low
+  let j = middle
+  let k = low
+  while k < high:
+    take_left = (
+      j >= high
+      or (
+        i < middle
+        and not entryBefore(
+          from.offset(j.mul(entrySize(), wrap))
+          from.offset(i.mul(entrySize(), wrap))
+        )
+      )
+    )
+    source = if take_left: i else: j
+    rt.copy(
+      to.offset(k.mul(entrySize(), wrap))
+      from.offset(source.mul(entrySize(), wrap))
+      uint64(40)
+    )
+    if take_left: now i = i.add(1, wrap) else: now j = j.add(1, wrap)
+    now k = k.add(1, wrap)
+
+// The type of `name` in the directory open as `fd`, for a file system
+// whose listing gives none (DT_UNKNOWN): lstat's, or `vanishedType()` when
+// the name went between the listing and its lstat (ENOENT, 2 on Linux and
+// macOS), which `compare` reads, as node's `$watchStatGone`.
+fn typeByStat(fd: int32, name: Addr, status: Addr) -> uint8:
+  got = systemFstatat(fd, name, status, symlinkNoFollow())
+  if got == -2: return vanishedType()
+  if got != 0: return 0
+  mode = status.offset(modeAt()).load(uint32).bitAnd(61440)
+  if mode == 16384: return 4
+  if mode == 32768: return 8
+  if mode == 40960: return 10
+  0
+
+// A name listed that was gone before its lstat (`typeByStat`): no type
+// getdents or lstat gives.
+fn vanishedType() -> uint8:
+  255
+
+// Lists the directory `index` again and compares the names with what it
+// held: each name gone becomes a "removed" candidate, each new one, or one
+// whose inode or type changed, a "created" one, and the new listing,
+// sorted, takes the old one's place. A directory that is not there at its
+// path keeps its names, and its parent is listed again, which says
+// whether it went, and its entries with it, or moved (`moved`): listed
+// under its old path in the pass that renames it, it would read as
+// emptied. The root not there ends the watch. One that cannot be listed
+// otherwise keeps its names, and the watch gives "overflow". A directory
+// removed while it is read is not there either: getdents gives ENOENT.
+fn relist(watch: Addr, index: int):
+  setDirty(watch, index, false)
+  dir = dirAt(watch, index)
+  // Its path names another directory now, if any: not this one's names.
+  if index != 0 and lostDir(watch, index):
+    goneFrom(watch, index)
+    return
+  fd = openListing(watch, bytesOf(dir.load(Addr)), dir.offset(8).load(int))
+  if fd < 0 and not notThere(fd):
+    // Listed again at its next change of mode (`unlistedMark`, `hint`).
+    setUnlisted(watch, index)
+    postOverflow(watch)
+    return
+  if fd < 0:
+    goneFrom(watch, index)
+    return
+  // The new listing: a buffer of entries, then sorted.
+  holder = rt.scratch(uint64, 3)
+  holder.store(Addr, rt.null())
+  holder.offset(8).store(int, 0)
+  holder.offset(16).store(int, 0)
+  let device = dirAt(watch, index).offset(56).load(uint64)
+  let failed = false
+  let missing = false
+  if fd >= 0:
+    file = fd.to(int32, wrap)
+    status = work(watch).offset(12288)
+    if systemFstat(file, status) == 0:
+      // Another directory at its path, as when it was renamed away and
+      // one renamed to its name, is not this one: its names are not
+      // listed here (as `lostDir`), and the parent's listing says what
+      // went where.
+      inode = status.offset(8).load(uint64)
+      known = dirAt(watch, index).offset(72).load(uint64)
+      if known != 0 and (inode != known or deviceOf(status) != device):
+        closeListing(file)
+        goneFrom(watch, index)
+        return
+      dirAt(watch, index).offset(72).store(uint64, inode)
+      now device = deviceOf(status)
+    entries = work(watch).offset(4096)
+    let reading = true
+    while reading:
+      got = systemGetdents(file, entries, uint64(4096))
+      if got < 0:
+        now failed = true
+        now missing = notThere(got)
+        break
+      if got == 0: break
+      let at = 0
+      while at < got:
+        record = entries.offset(at)
+        now at = at.add(int(record.offset(16).load(uint16)), wrap)
+        name = record.offset(19)
+        if dotName(name): continue
+        length = nameLength(name, 256)
+        let kind = record.offset(18).load(uint8)
+        if kind == 0: now kind = typeByStat(file, name, status)
+        buffer = copied(name, length)
+        if buffer.isNull() or not room(holder, 0, entrySize()):
+          rt.release(buffer)
+          now failed = true
+          now reading = false
+          break
+        count = holder.offset(8).load(int)
+        entry = rt.data(holder.load(Addr)).offset(count.mul(entrySize(), wrap))
+        entry.store(Addr, buffer)
+        entry.offset(8).store(int, length)
+        entry.offset(16).store(uint64, record.load(uint64))
+        entry.offset(24).store(uint64, 0)
+        entry.offset(24).store(uint8, kind)
+        entry.offset(28).store(int32, -1)
+        entry.offset(32).store(int32, -1)
+        entry.offset(36).store(int32, 0)
+        holder.offset(8).store(int, count.add(1, wrap))
+    closeListing(file)
+  new_count = holder.offset(8).load(int)
+  new_entries = holder.load(Addr)
+  if failed:
+    // A listing cut short would read as names removed: keep the old one.
+    releaseEntries(new_entries, new_count)
+    rt.release(new_entries)
+    if missing:
+      goneFrom(watch, index)
+      return
+    markDirty(watch, index)
+    postOverflow(watch)
+    return
+  if new_count > 1:
+    spare = rt.alloc(new_count.mul(entrySize(), wrap).to(uint64, wrap), rt.null())
+    sortEntries(rt.data(new_entries), new_count, bytesOf(spare))
+    rt.release(spare)
+  compare(watch, index, new_entries, new_count, device)
+  dir_now = dirAt(watch, index)
+  if marked(watch, index, unlistedMark()): unlistedLess(watch, index)
+  listed = quietMark().bitOr(unlistedMark()).bitXor(-1)
+  dir_now.offset(68).store(int32, dir_now.offset(68).load(int32).bitAnd(listed))
+  retryDirs(watch, index)
+
+// Whether the directory record `sub` lost its watch: the directory was
+// removed. A directory made in its place, which can have its freed inode,
+// is another one, with names of its own to list.
+fn lostDir(watch: Addr, sub: int) -> bool:
+  sub >= 0 and live(watch, sub) and dirAt(watch, sub).offset(40).load(int32) < 0
+
+// The directory `index` is not at its path: its parent is listed again,
+// or, for the root, the watch ends.
+fn goneFrom(watch: Addr, index: int):
+  if index == 0:
+    setFlag(watch, goneFlag())
+  else:
+    markDirty(watch, int(dirAt(watch, index).offset(44).load(int32)))
+
+// The old entries of `index` against the new, sorted listing, which takes
+// their place: the old record for a name kept, so it keeps its watches.
+fn compare(watch: Addr, index: int, new_entries: Addr, new_count: int, device: uint64):
+  dir = dirAt(watch, index)
+  old_entries = dir.offset(16).load(Addr)
+  old_count = dir.offset(24).load(int)
+  let i = 0
+  let j = 0
+  while i < old_count or j < new_count:
+    old = if i < old_count: rt.data(old_entries).offset(i.mul(entrySize(), wrap)) else: rt.null()
+    new = if j < new_count: rt.data(new_entries).offset(j.mul(entrySize(), wrap)) else: rt.null()
+    let order = 0
+    if old.isNull():
+      now order = 1
+    elif new.isNull():
+      now order = -1
+    else:
+      now order = compareBytes(
+        rt.data(old.load(Addr))
+        old.offset(8).load(int)
+        rt.data(new.load(Addr))
+        new.offset(8).load(int)
+      )
+    if order < 0:
+      gone(watch, index, old, device)
+      now i = i.add(1, wrap)
+    elif order > 0:
+      // A new name gone before its lstat is kept as any unstated one.
+      if new.offset(24).load(uint8) == vanishedType():
+        new.offset(24).store(uint8, 0)
+      came(watch, index, new, device)
+      now j = j.add(1, wrap)
+    elif (
+      new.offset(24).load(uint8) == vanishedType()
+      and old.offset(36).load(int32).bitAnd(vanishedBit()) == 0
+    ):
+      // A name the directory held, gone before its lstat: it keeps its
+      // record, as node keeps it (`$watchStatGone`), and its going lists
+      // the directory again. With no type it read as another file at its
+      // path, so a directory being removed gave "created" before its
+      // "removed". The record is marked (`vanishedBit`), so this happens
+      // once in a row: see below.
+      rt.release(new.load(Addr))
+      rt.copy(new, old, uint64(40))
+      new.offset(36).store(int32, new.offset(36).load(int32).bitOr(vanishedBit()))
+      markDirty(watch, index)
+      now i = i.add(1, wrap)
+      now j = j.add(1, wrap)
+    else:
+      // The bound: a held name gone before its lstat twice in a row, as a
+      // stale listing gives it (an NFS, FUSE or SMB cache that lists a
+      // name lstat no longer finds), reads as it did before the record was
+      // kept, with no type, and lists nothing again. Without it, each pass
+      // would list the directory again at once, for as long as the cache
+      // stays stale, and keep a core busy.
+      if new.offset(24).load(uint8) == vanishedType():
+        new.offset(24).store(uint8, 0)
+      same = (
+        old.offset(16).load(uint64) == new.offset(16).load(uint64)
+        and isDirectoryType(old.offset(24).load(uint8))
+        == isDirectoryType(new.offset(24).load(uint8))
+        and not lostDir(watch, int(old.offset(28).load(int32)))
+      )
+      if same:
+        rt.release(new.load(Addr))
+        rt.copy(new, old, uint64(40))
+        // Still here: a hint that it was renamed away is spent; a
+        // directory not followed is tried again (`retryDirs`).
+        new.offset(36).store(int32, new.offset(36).load(int32).bitAnd(retryBit()))
+      else:
+        // Replaced: the name's new file has its own event, "renamed" or
+        // "created", and the old one gives no "removed" (`dropEntry`).
+        old.offset(36).store(int32, old.offset(36).load(int32).bitOr(replacedBit()))
+        was = gone(watch, index, old, device)
+        come_at = came(watch, index, new, device)
+        if was >= 0 and come_at >= 0:
+          candidateAt(watch, was).offset(56).store(int32, come_at.to(int32, wrap))
+          candidateAt(watch, come_at).offset(56).store(int32, was.to(int32, wrap))
+      now i = i.add(1, wrap)
+      now j = j.add(1, wrap)
+  dir_now = dirAt(watch, index)
+  rt.release(old_entries)
+  dir_now.offset(16).store(Addr, new_entries)
+  dir_now.offset(24).store(int, new_count)
+  dir_now.offset(32).store(int, new_count)
+  dir_now.offset(56).store(uint64, device)
+
+// A name gone: its entry becomes a candidate, which owns its name and
+// watches from here. With no memory, it is dropped now, as removed, with
+// an "overflow".
+fn gone(watch: Addr, index: int, entry: Addr, device: uint64) -> int:
+  added = addCandidate(watch, 2, index, entry, device)
+  if added >= 0: return added
+  held = rt.scratch(uint64, 5)
+  rt.copy(held, entry, uint64(40))
+  dropEntry(watch, index, held, false)
+  postOverflow(watch)
+  -1
+
+// A name come: a candidate that borrows its name, which the listing owns.
+// Until its event, the entry is new: a removal in the same pass gives it
+// no "removed".
+fn came(watch: Addr, index: int, entry: Addr, device: uint64) -> int:
+  let flags = entry.offset(36).load(int32).bitOr(newBit())
+  // The first listing of a directory followed on a retry: no "created".
+  if marked(watch, index, quietMark()):
+    now flags = flags.bitOr(quietBit())
+  entry.offset(36).store(int32, flags)
+  added = addCandidate(watch, 1, index, entry, device)
+  if added < 0: postOverflow(watch)
+  added
+
+fn releaseEntries(entries: Addr, count: int):
+  let at = 0
+  while at < count:
+    rt.release(rt.data(entries).offset(at.mul(entrySize(), wrap)).load(Addr))
+    now at = at.add(1, wrap)
+
+// ---------------------------------------------------------------------
+// A pass: list the dirty directories, pair the names gone with the names
+// come, and give the events.
+
+// Lists at most `budget` dirty directories (-1 for no bound), in index
+// order, and no more once `passNames` names changed in those it listed;
+// then gives each candidate's event (none when `quiet`, for the listing a
+// new watch starts with): at most `passCreations` "created" a pass, but
+// all of them when `quiet`. "Created" left over come first in the passes
+// after, before any directory is listed again, since their names are the
+// listings' (a burst of 50,000 names held the loop's lock for 15 s).
+// Whether work is left: a dirty directory, or "created" to give.
+fn settle(watch: Addr, budget: int, quiet: bool) -> bool:
+  if watch.offset(192).load(int32) != 0:
+    if not emitCreations(watch, quiet): return true
+    endPass(watch)
+    return dirtyCount(watch) > 0
+  if hasFlag(watch, goneFlag()):
+    rootGone(watch, quiet)
+    reap(watch)
+    return false
+  if dirtyCount(watch) == 0: return false
+  let listed = 0
+  let index = 0
+  while index < dirCount(watch) and dirtyCount(watch) > 0:
+    if budget >= 0 and listed >= budget: break
+    if listed > 0 and candidateCount(watch) >= passNames(): break
+    if live(watch, index) and isDirty(watch, index):
+      relist(watch, index)
+      now listed = listed.add(1, wrap)
+    now index = index.add(1, wrap)
+  if candidateCount(watch) > 0:
+    pairCandidates(watch)
+    emitChanges(watch, quiet)
+    watch.offset(184).store(int, 0)
+    watch.offset(192).store(int32, 1)
+    if not emitCreations(watch, quiet): return true
+  endPass(watch)
+  dirtyCount(watch) > 0
+
+// The pass's candidates are done, and each record it removed is freed.
+fn endPass(watch: Addr):
+  watch.offset(192).store(int32, 0)
+  watch.offset(184).store(int, 0)
+  watch.offset(144).store(int, 0)
+  reap(watch)
+
+// Frees each directory record a pass removed.
+fn reap(watch: Addr):
+  if watch.offset(196).load(int32) == 0: return
+  watch.offset(196).store(int32, 0)
+  let index = 0
+  while index < dirCount(watch):
+    if dirAt(watch, index).offset(48).load(int32) == 2: freeDir(watch, index)
+    now index = index.add(1, wrap)
+
+// An entry's flags, at 36: this bit when a pass found its name replaced
+// (`compare`), and the next when a hint said it was renamed away.
+fn replacedBit() -> int32:
+  1
+
+fn renamedBit() -> int32:
+  2
+
+// An entry's flag from its listing to its "created" or "renamed".
+fn newBit() -> int32:
+  4
+
+// A directory the watch did not follow when its name came (it could not
+// be opened, or watched): its parent's listings try it again
+// (`retryDirs`).
+fn retryBit() -> int32:
+  8
+
+// A name come in a directory's first listing after a retry followed it:
+// no "created" (`follow`).
+fn quietMark() -> int32:
+  4
+
+fn quietBit() -> int32:
+  16
+
+// A directory the watch follows that it could not list (`relist`: it could
+// not be opened, as one whose mode lets it be written to and not read): it
+// keeps its names, and its next change of mode (IN_ATTRIB on its own
+// watch, `hint`) lists it again, as a directory the watch could not follow
+// is tried again (`retryBit`). Before, nothing listed it again until a
+// name in it changed, so a name made in it while it could not be read
+// never came.
+fn unlistedMark() -> int32:
+  8
+
+// Marks the directory `index` `unlistedMark`, counted once, and adds it to
+// the list at 104 (`relistUnder`).
+fn setUnlisted(watch: Addr, index: int):
+  if marked(watch, index, unlistedMark()): return
+  addMark(watch, index, unlistedMark())
+  watch.offset(96).store(int, watch.offset(96).load(int).add(1, wrap))
+  let list = watch.offset(104).load(Addr)
+  let capacity = 0
+  let held = 0
+  if not list.isNull():
+    now capacity = int(rt.data(list).load(int32))
+    now held = int(rt.data(list).offset(4).load(int32))
+  if held == capacity:
+    next = if capacity == 0: 8 else: capacity.mul(2, wrap)
+    grown = if listTestNoMemory():
+      rt.null()
+    else:
+      rt.alloc(next.mul(4, wrap).add(8, wrap).to(uint64, wrap), rt.null())
+    // No memory: the list stays short of the count, and `relistUnder`
+    // walks every record instead.
+    if grown.isNull():
+      return
+    if not list.isNull():
+      rt.copy(rt.data(grown).offset(8), rt.data(list).offset(8), held.mul(4, wrap).to(uint64, wrap))
+      rt.release(list)
+    rt.data(grown).store(int32, next.to(int32, wrap))
+    watch.offset(104).store(Addr, grown)
+    now list = grown
+  rt.data(list).offset(8).offset(held.mul(4, wrap)).store(int32, index.to(int32, wrap))
+  rt.data(list).offset(4).store(int32, held.add(1, wrap).to(int32, wrap))
+
+// The test hook for the list at 104 (tests/fs_watch.rs,
+// `a_name_made_under_a_directory_comes_when_the_unlisted_list_cannot_grow`):
+// with LSC_TEST_WATCH_LIST_NOMEM set, growing the list finds no memory, so
+// `relistUnder` takes its walk of every record. Only a build with the
+// test-only `--test-clock-hook` reads the variable (runtime/linux.lsc,
+// `waitClockRead`), once per process.
+fn listTestNoMemory() -> bool:
+  if rt.setting(int, "lsc.test_clock_hook") == 0: return false
+  state = rt.global(int, 1, "lsc.watch.test_list_nomem")
+  if state.load(int) == 0:
+    value = environmentValue(
+      rt.table(
+        uint8,
+        [
+          76
+          83
+          67
+          95
+          84
+          69
+          83
+          84
+          95
+          87
+          65
+          84
+          67
+          72
+          95
+          76
+          73
+          83
+          84
+          95
+          78
+          79
+          77
+          69
+          77
+          0
+        ]
+      )
+    )
+    state.store(int, if value.isNull(): 1 else: 2)
+  state.load(int) == 2
+
+// The directory `index` loses `unlistedMark`: one fewer counted, and out of
+// the list at 104 (the last index moves into its place).
+fn unlistedLess(watch: Addr, index: int):
+  left = watch.offset(96).load(int)
+  if left > 0: watch.offset(96).store(int, left.sub(1, wrap))
+  list = watch.offset(104).load(Addr)
+  if list.isNull(): return
+  data = rt.data(list)
+  held = int(data.offset(4).load(int32))
+  let at = 0
+  while at < held:
+    if int(data.offset(8).offset(at.mul(4, wrap)).load(int32)) == index:
+      last = held.sub(1, wrap)
+      data.offset(
+        8
+      ).offset(at.mul(4, wrap)).store(int32, data.offset(8).offset(last.mul(4, wrap)).load(int32))
+      data.offset(4).store(int32, last.to(int32, wrap))
+      return
+    now at = at.add(1, wrap)
+
+// IN_ATTRIB on the directory `index`: it, if the watch could not list it,
+// and each directory under it that the watch could not list
+// (`unlistedMark`), marked dirty, so the next pass lists them. A mode put
+// back on an ancestor gives no IN_ATTRIB on the directories under it, and
+// one that lacked its search bit kept them from being opened. Each marked
+// directory's ancestry is followed up through its parents' indexes, at most
+// the watch's depth. The marked directories come from the list at 104, so
+// the cost follows how many are marked, not how many the watch has (a
+// directory that stays unreadable cost a walk of every record per
+// IN_ATTRIB: 7 µs at 10,100 directories); every record is walked only when
+// the list is short of the count (no memory to grow it), and nothing while
+// none is marked.
+fn relistUnder(watch: Addr, index: int):
+  count = watch.offset(96).load(int)
+  if count <= 0: return
+  list = watch.offset(104).load(Addr)
+  if not list.isNull() and int(rt.data(list).offset(4).load(int32)) == count:
+    data = rt.data(list)
+    let at = 0
+    while at < count:
+      relistIfUnder(watch, int(data.offset(8).offset(at.mul(4, wrap)).load(int32)), index)
+      now at = at.add(1, wrap)
+    return
+  let at = 0
+  while at < dirCount(watch):
+    if live(watch, at) and marked(watch, at, unlistedMark()): relistIfUnder(watch, at, index)
+    now at = at.add(1, wrap)
+
+// The marked directory `at` is marked dirty if it is `index` or under it.
+fn relistIfUnder(watch: Addr, at: int, index: int):
+  let up = at
+  let hops = 0
+  while up >= 0 and hops <= int(maxDepth()).add(1, wrap):
+    if up == index:
+      markDirty(watch, at)
+      return
+    if up == 0: return
+    now up = int(dirAt(watch, up).offset(44).load(int32))
+    now hops = hops.add(1, wrap)
+
+// A record `compare` kept for a name gone before its lstat: the next
+// such reading in a row is not kept again (`compare`, "The bound"). A
+// `same` match clears it.
+fn vanishedBit() -> int32:
+  32
+
+fn markRenamed(entry: Addr):
+  entry.offset(36).store(int32, entry.offset(36).load(int32).bitOr(renamedBit()))
+
+// Whether a name gone may pair with one come of the same inode, as one
+// file renamed. A file removed frees its inode, and the file system can
+// give it to the next one made: on Linux, only a name that IN_MOVED_FROM
+// named pairs.
+@target("linux-x86_64", "linux-arm64")
+fn renamedAway(entry: Addr) -> bool:
+  entry.offset(36).load(int32).bitAnd(renamedBit()) != 0
+
+// On macOS a directory the watch follows and a regular file have their
+// own descriptor, which NOTE_RENAME marks; any other name, which has
+// none, pairs by its inode alone.
+@target("macos-arm64", "macos-x86_64")
+fn renamedAway(entry: Addr) -> bool:
+  if entry.offset(36).load(int32).bitAnd(renamedBit()) != 0: return true
+  entry.offset(28).load(int32) < 0 and entry.offset(32).load(int32) < 0
+
+// Each name come takes the first name gone, not yet taken, with its
+// inode, its kind (a directory or not) and its device, when a hint said
+// the name gone was renamed away (`renamedAway`). The names gone that may
+// pair are sorted by those, as a buffer of their indices, and each name
+// come finds its own by binary search: n log n, where a scan for each
+// pair held the loop's lock for seconds on a burst of thousands. A pass
+// with no name gone pairs nothing.
+fn pairCandidates(watch: Addr):
+  count = candidateCount(watch)
+  let gone = 0
+  let came = 0
+  let at = 0
+  while at < count:
+    candidate = candidateAt(watch, at)
+    kind = candidate.load(int32)
+    if kind == 1: now came = came.add(1, wrap)
+    if kind == 2 and renamedAway(candidate.offset(8)): now gone = gone.add(1, wrap)
+    now at = at.add(1, wrap)
+  if gone == 0 or came == 0: return
+  buffer = rt.alloc(gone.mul(8, wrap).to(uint64, wrap), rt.null())
+  if buffer.isNull():
+    pairByScan(watch)
+    return
+  items = rt.data(buffer)
+  let n = 0
+  now at = 0
+  while at < count:
+    candidate = candidateAt(watch, at)
+    if candidate.load(int32) == 2 and renamedAway(candidate.offset(8)):
+      items.offset(n.mul(4, wrap)).store(int32, at.to(int32, wrap))
+      now n = n.add(1, wrap)
+    now at = at.add(1, wrap)
+  sorted = sortPairs(watch, items, n, items.offset(n.mul(4, wrap)))
+  now at = 0
+  while at < count:
+    came_at = candidateAt(watch, at)
+    if came_at.load(int32) == 1:
+      let low = 0
+      let high = n
+      while low < high:
+        middle = low.add(high, wrap) / 2
+        if pairOrder(watch, int(sorted.offset(middle.mul(4, wrap)).load(int32)), at) < 0:
+          now low = middle.add(1, wrap)
+        else:
+          now high = middle
+      while low < n:
+        other = int(sorted.offset(low.mul(4, wrap)).load(int32))
+        if pairOrder(watch, other, at) != 0: break
+        gone_at = candidateAt(watch, other)
+        if gone_at.offset(48).load(int32) < 0:
+          gone_at.offset(48).store(int32, at.to(int32, wrap))
+          came_at.offset(48).store(int32, other.to(int32, wrap))
+          break
+        now low = low.add(1, wrap)
+    now at = at.add(1, wrap)
+  rt.release(buffer)
+
+// `pairCandidates` with no memory for its order: a scan for each name
+// come.
+fn pairByScan(watch: Addr):
+  count = candidateCount(watch)
+  let at = 0
+  while at < count:
+    came_at = candidateAt(watch, at)
+    if came_at.load(int32) == 1:
+      let other = 0
+      while other < count:
+        gone_at = candidateAt(watch, other)
+        if (
+          gone_at.load(int32) == 2
+          and gone_at.offset(48).load(int32) < 0
+          and pairOrder(watch, other, at) == 0
+          and renamedAway(gone_at.offset(8))
+        ):
+          gone_at.offset(48).store(int32, at.to(int32, wrap))
+          came_at.offset(48).store(int32, other.to(int32, wrap))
+          break
+        now other = other.add(1, wrap)
+    now at = at.add(1, wrap)
+
+// How the candidates `a` and `b` sort by inode, then device, then kind (a
+// directory or not): -1, 0 (a pair, when a hint allows) or 1.
+fn pairOrder(watch: Addr, a: int, b: int) -> int:
+  x = candidateAt(watch, a)
+  y = candidateAt(watch, b)
+  p = x.offset(24).load(uint64)
+  q = y.offset(24).load(uint64)
+  if p < q: return -1
+  if p > q: return 1
+  d = x.offset(52).load(int32)
+  e = y.offset(52).load(int32)
+  if d < e: return -1
+  if d > e: return 1
+  s = isDirectoryType(x.offset(32).load(uint8))
+  t = isDirectoryType(y.offset(32).load(uint8))
+  if s == t: return 0
+  if t: -1 else: 1
+
+// Sorts the `count` candidate indices (int32) at `items` by `pairOrder`,
+// equal ones in the order they had, merging through `spare` (as many
+// bytes): whichever of the two holds them sorted.
+fn sortPairs(watch: Addr, items: Addr, count: int, spare: Addr) -> Addr:
+  let from = items
+  let to = spare
+  let width = 1
+  while width < count:
+    let low = 0
+    while low < count:
+      middle = if low.add(width, wrap) < count: low.add(width, wrap) else: count
+      high = if middle.add(width, wrap) < count: middle.add(width, wrap) else: count
+      let i = low
+      let j = middle
+      let k = low
+      while k < high:
+        let take_left = j >= high
+        if not take_left and i < middle:
+          right = int(from.offset(j.mul(4, wrap)).load(int32))
+          left = int(from.offset(i.mul(4, wrap)).load(int32))
+          now take_left = pairOrder(watch, right, left) >= 0
+        source = if take_left: i else: j
+        to.offset(k.mul(4, wrap)).store(int32, from.offset(source.mul(4, wrap)).load(int32))
+        if take_left: now i = i.add(1, wrap) else: now j = j.add(1, wrap)
+        now k = k.add(1, wrap)
+      now low = high
+    swap = from
+    now from = to
+    now to = swap
+    now width = width.mul(2, wrap)
+  from
+
+// Whether the name the pair come at `at` takes had a file, renamed away
+// in this pass, whose "renamed" has not gone yet: its twin, the name's
+// old file, is paired with a name come not given yet.
+fn nameTaken(watch: Addr, at: int) -> bool:
+  twin = twinOf(watch, at)
+  if twin < 0: return false
+  gone_at = candidateAt(watch, twin)
+  pair = int(gone_at.offset(48).load(int32))
+  gone_at.load(int32) == 2 and
+  pair >= 0 and
+  pair != at and
+  candidateAt(watch, pair).load(int32) == 1
+
+// Whether the pair come at `at` takes a name whose old file is gone, not
+// renamed away, and not removed yet: its twin.
+fn overReplaced(watch: Addr, at: int) -> bool:
+  twin = twinOf(watch, at)
+  if twin < 0: return false
+  gone_at = candidateAt(watch, twin)
+  gone_at.load(int32) == 2 and gone_at.offset(48).load(int32) < 0
+
+// The pairs' "renamed": one whose name's old file is renamed too waits
+// for that one. With `all` false, one over a name replaced waits, and so
+// does one that waits on it; with `all` true, a cycle of them, which no
+// order replays, goes as the listings found them. A name moved into a
+// directory the pass removed is "removed". A rename frees its old name,
+// and the pair that takes that name, which may have waited for it, goes
+// next (`renameChain`): a chain of renames is one round, not one round a
+// rename.
+fn renames(watch: Addr, quiet: bool, all: bool):
+  let blocking = true
+  let going = true
+  while going:
+    let waiting = false
+    let done = false
+    let at = 0
+    while at < candidateCount(watch):
+      if readyPair(watch, at, all):
+        if blocking and nameTaken(watch, at):
+          now waiting = true
+        else:
+          renameChain(watch, at, quiet, all, blocking)
+          now done = true
+      now at = at.add(1, wrap)
+    if not waiting:
+      now going = false
+    elif not done:
+      if all: now blocking = false else: now going = false
+
+// Whether the candidate `at` is a pair come whose "renamed" may go: not
+// given yet, and, with `all` false, not over a name replaced.
+fn readyPair(watch: Addr, at: int, all: bool) -> bool:
+  candidate = candidateAt(watch, at)
+  if candidate.load(int32) != 1 or candidate.offset(48).load(int32) < 0: return false
+  all or not overReplaced(watch, at)
+
+// Gives the pair come `first`, then, while the pair that takes the name
+// its old file left (that file's twin) may go, that one, and so on.
+fn renameChain(watch: Addr, first: int, quiet: bool, all: bool, blocking: bool):
+  entry = rt.scratch(uint64, 5)
+  let at = first
+  while at >= 0:
+    candidate = candidateAt(watch, at)
+    pair = int(candidate.offset(48).load(int32))
+    gone = candidateAt(watch, pair)
+    next = twinOf(watch, pair)
+    index = int(candidate.offset(4).load(int32))
+    if live(watch, index):
+      rt.copy(entry, candidate.offset(8), uint64(40))
+      moved(watch, index, entry, pair, quiet)
+    else:
+      // Moved into a directory this pass removed: gone with it.
+      rt.copy(entry, gone.offset(8), uint64(40))
+      dropEntry(watch, int(gone.offset(4).load(int32)), entry, quiet)
+      gone.store(int32, 3)
+    candidate.store(int32, 3)
+    now at = -1
+    if next >= 0 and readyPair(watch, next, all):
+      if not blocking or not nameTaken(watch, next): now at = next
+
+// One pass's marks on the directory records, at 68, for the names
+// replaced: 1 on a directory that a name gone, not renamed and not
+// removed yet, names (this pass removes it), and 2 on each directory such
+// a name is in, and each above it. Set only when a name replaced waits,
+// and cleared after them. A mark whose name was removed since is on a
+// directory whose names under it went with it, so it is never read.
+fn markRemovals(watch: Addr) -> bool:
+  count = candidateCount(watch)
+  let any = false
+  let at = 0
+  while at < count:
+    candidate = candidateAt(watch, at)
+    if (
+      candidate.load(int32) == 2
+      and candidate.offset(48).load(int32) < 0
+      and candidate.offset(44).load(int32).bitAnd(replacedBit()) != 0
+    ):
+      now any = true
+      break
+    now at = at.add(1, wrap)
+  if not any: return false
+  now at = 0
+  while at < count:
+    candidate = candidateAt(watch, at)
+    if candidate.load(int32) == 2 and candidate.offset(48).load(int32) < 0:
+      sub = int(candidate.offset(36).load(int32))
+      if sub >= 0 and sub < dirCount(watch): addMark(watch, sub, 1)
+      let up = int(candidate.offset(4).load(int32))
+      let hops = 0
+      while up >= 0 and up < dirCount(watch) and hops <= dirCount(watch):
+        if marked(watch, up, 2): break
+        addMark(watch, up, 2)
+        now up = int(dirAt(watch, up).offset(44).load(int32))
+        now hops = hops.add(1, wrap)
+    now at = at.add(1, wrap)
+  true
+
+fn addMark(watch: Addr, index: int, mark: int32):
+  dir = dirAt(watch, index)
+  dir.offset(68).store(int32, dir.offset(68).load(int32).bitOr(mark))
+
+fn marked(watch: Addr, index: int, mark: int32) -> bool:
+  (
+    index >= 0
+    and index < dirCount(watch)
+    and dirAt(watch, index).offset(68).load(int32).bitAnd(mark) != 0
+  )
+
+fn clearMarks(watch: Addr):
+  let index = 0
+  while index < dirCount(watch):
+    dir = dirAt(watch, index)
+    kept = quietMark().bitOr(unlistedMark())
+    dir.offset(68).store(int32, dir.offset(68).load(int32).bitAnd(kept))
+    now index = index.add(1, wrap)
+
+// Whether this pass removes the directory record `index`: it, or one
+// above it, is what a name gone and not renamed named (`markRemovals`).
+fn dying(watch: Addr, index: int) -> bool:
+  let at = index
+  let hops = 0
+  while at > 0 and hops <= dirCount(watch):
+    if marked(watch, at, 1): return true
+    now at = int(dirAt(watch, at).offset(44).load(int32))
+    now hops = hops.add(1, wrap)
+  false
+
+// Whether the candidate `at` is a name gone unpaired, not removed yet, in
+// the directory `top` or under it.
+fn removable(watch: Addr, at: int, top: int) -> bool:
+  candidate = candidateAt(watch, at)
+  if candidate.load(int32) != 2 or candidate.offset(48).load(int32) >= 0: return false
+  under(watch, int(candidate.offset(4).load(int32)), top)
+
+fn depthOf(watch: Addr, at: int) -> int:
+  int(dirAt(watch, int(candidateAt(watch, at).offset(4).load(int32))).offset(64).load(int32))
+
+// The candidate `at`'s "removed", after each entry under it.
+fn removeOne(watch: Addr, at: int, top: int, quiet: bool, entry: Addr):
+  candidate = candidateAt(watch, at)
+  if top >= 0:
+    flags = candidate.offset(44).load(int32)
+    candidate.offset(44).store(int32, flags.bitAnd(replacedBit().bitXor(-1)))
+  rt.copy(entry, candidate.offset(8), uint64(40))
+  dropEntry(watch, int(candidate.offset(4).load(int32)), entry, quiet)
+  candidate.store(int32, 3)
+
+// Each name gone unpaired in the directory `top` or under it (in every
+// directory when `top` is -1, else only when `markRemovals` marked `top`),
+// the deepest directory's first: "removed", after each entry under it.
+// One under `top` goes with it, so a name replaced there is removed, not
+// replaced. The names go in order by a count of each depth, then in the
+// order the listings found them; which names go does not change as they
+// go.
+fn removeGone(watch: Addr, top: int, quiet: bool):
+  if top >= 0 and not marked(watch, top, 2): return
+  entry = rt.scratch(uint64, 5)
+  count = candidateCount(watch)
+  let deepest = -1
+  let matched = 0
+  let at = 0
+  while at < count:
+    if removable(watch, at, top):
+      depth = depthOf(watch, at)
+      if depth > deepest: now deepest = depth
+      now matched = matched.add(1, wrap)
+    now at = at.add(1, wrap)
+  if matched == 0: return
+  levels = deepest.add(1, wrap)
+  starts = rt.alloc(levels.mul(8, wrap).to(uint64, wrap), rt.null())
+  order = rt.alloc(matched.mul(4, wrap).to(uint64, wrap), rt.null())
+  if starts.isNull() or order.isNull():
+    rt.release(starts)
+    rt.release(order)
+    removeByLevel(watch, top, deepest, quiet, entry)
+    return
+  base = rt.data(starts)
+  let level = 0
+  while level < levels:
+    base.offset(level.mul(8, wrap)).store(int, 0)
+    now level = level.add(1, wrap)
+  // Each depth's count, the deepest at 0; then where its names start.
+  now at = 0
+  while at < count:
+    if removable(watch, at, top):
+      slot = base.offset(deepest.sub(depthOf(watch, at), wrap).mul(8, wrap))
+      slot.store(int, slot.load(int).add(1, wrap))
+    now at = at.add(1, wrap)
+  let running = 0
+  now level = 0
+  while level < levels:
+    slot = base.offset(level.mul(8, wrap))
+    held = slot.load(int)
+    slot.store(int, running)
+    now running = running.add(held, wrap)
+    now level = level.add(1, wrap)
+  names = rt.data(order)
+  now at = 0
+  while at < count:
+    if removable(watch, at, top):
+      slot = base.offset(deepest.sub(depthOf(watch, at), wrap).mul(8, wrap))
+      place = slot.load(int)
+      names.offset(place.mul(4, wrap)).store(int32, at.to(int32, wrap))
+      slot.store(int, place.add(1, wrap))
+    now at = at.add(1, wrap)
+  let done = 0
+  while done < matched:
+    removeOne(watch, int(names.offset(done.mul(4, wrap)).load(int32)), top, quiet, entry)
+    now done = done.add(1, wrap)
+  rt.release(starts)
+  rt.release(order)
+
+// `removeGone` with no memory for its order: a scan for each depth.
+fn removeByLevel(watch: Addr, top: int, deepest: int, quiet: bool, entry: Addr):
+  let level = deepest
+  while level >= 0:
+    let at = 0
+    while at < candidateCount(watch):
+      if removable(watch, at, top) and depthOf(watch, at) == level:
+        removeOne(watch, at, top, quiet, entry)
+      now at = at.add(1, wrap)
+    now level = level.sub(1, wrap)
+
+// Whether the directory record `index` is `top` or under it; every one
+// is, when `top` is -1.
+fn under(watch: Addr, index: int, top: int) -> bool:
+  if top < 0: return true
+  let at = index
+  let hops = 0
+  while at >= 0 and at < dirCount(watch) and hops <= dirCount(watch):
+    if at == top: return true
+    now at = int(dirAt(watch, at).offset(44).load(int32))
+    now hops = hops.add(1, wrap)
+  false
+
+// The candidates' events but "created", in an order that replays: first
+// each pair, "renamed", in the order the listings found them but a name's
+// old file before the one that takes its name, and what the watch
+// followed under the old name it follows under the new; but not yet one
+// over a name whose old file is replaced, nor one that waits on it. Then
+// what was under each name replaced and not renamed away, "removed",
+// before the name's new file takes its path: each name gone in it,
+// deepest first, then the rest of it. Then the pairs left; then each name
+// gone unpaired, "removed", the deepest directory's first and each after
+// every entry under it. Each name come unpaired is "created" after these
+// (`emitCreations`). A record a removal ended keeps its path until
+// `reap`, so every event of the pass names the path it had. A candidate
+// done is kind 3.
+fn emitChanges(watch: Addr, quiet: bool):
+  entry = rt.scratch(uint64, 5)
+  renames(watch, quiet, false)
+  marks = markRemovals(watch)
+  let at = 0
+  while at < candidateCount(watch):
+    candidate = candidateAt(watch, at)
+    flags = candidate.offset(44).load(int32)
+    if (
+      candidate.load(int32) == 2
+      and candidate.offset(48).load(int32) < 0
+      and flags.bitAnd(replacedBit()) != 0
+    ):
+      index = int(candidate.offset(4).load(int32))
+      if dying(watch, index):
+        // Its directory goes too, and the new file with it, unseen: the
+        // old one's "removed" comes with the rest.
+        candidate.offset(44).store(int32, flags.bitXor(replacedBit()))
+      else:
+        sub = int(candidate.offset(36).load(int32))
+        if sub >= 0: removeGone(watch, sub, quiet)
+        rt.copy(entry, candidate.offset(8), uint64(40))
+        dropEntry(watch, index, entry, quiet)
+        candidate.store(int32, 3)
+    now at = at.add(1, wrap)
+  if marks: clearMarks(watch)
+  renames(watch, quiet, true)
+  removeGone(watch, -1, quiet)
+
+// Each name come unpaired, "created", in the order the listings found
+// them, from the candidate at 184, and the watch follows it (a
+// directory, when recursive; a regular file, on macOS): at most
+// `passCreations` unless `quiet`. A name come into a directory this pass
+// removed is gone with it. Whether none is left.
+fn emitCreations(watch: Addr, quiet: bool) -> bool:
+  entry = rt.scratch(uint64, 5)
+  count = candidateCount(watch)
+  let at = watch.offset(184).load(int)
+  let given = 0
+  while at < count:
+    if not quiet and given >= passCreations():
+      watch.offset(184).store(int, at)
+      return false
+    candidate = candidateAt(watch, at)
+    index = int(candidate.offset(4).load(int32))
+    if candidate.load(int32) == 1 and candidate.offset(48).load(int32) < 0 and live(watch, index):
+      rt.copy(entry, candidate.offset(8), uint64(40))
+      name = rt.data(entry.load(Addr))
+      length = entry.offset(8).load(int)
+      if not quiet and entry.offset(36).load(int32).bitAnd(quietBit()) == 0:
+        pushAt(watch, createdKind(), index, name, length)
+      found = findEntry(watch, index, name, length)
+      if found >= 0:
+        // Its listing's flags, which a hint may have set since.
+        held = entryAt(dirAt(watch, index), found)
+        held.offset(
+          36
+        ).store(int32, held.offset(36).load(int32).bitAnd(newBit().bitOr(quietBit()).bitXor(-1)))
+      follow(watch, index, entry, false)
+      now given = given.add(1, wrap)
+    now at = at.add(1, wrap)
+  watch.offset(184).store(int, at)
+  true
+
+// "renamed": the name gone (candidate `pair`) is the entry come into the
+// directory `index` as `entry`.
+fn moved(watch: Addr, index: int, entry: Addr, pair: int, quiet: bool):
+  old = candidateAt(watch, pair)
+  old_index = int(old.offset(4).load(int32))
+  old_name = old.offset(8).load(Addr)
+  old_length = old.offset(16).load(int)
+  sub = int(old.offset(36).load(int32))
+  fd = old.offset(40).load(int32)
+  // A directory not followed is tried again under its new name.
+  kept = old.offset(44).load(int32).bitAnd(retryBit())
+  name = rt.data(entry.load(Addr))
+  length = entry.offset(8).load(int)
+  if not quiet:
+    old_dir = dirAt(watch, old_index)
+    (
+      from,
+      from_length,
+    ) = pathOf(
+      watch
+      bytesOf(old_dir.load(Addr))
+      old_dir.offset(8).load(int)
+      rt.data(old_name)
+      old_length
+    )
+    new_dir = dirAt(watch, index)
+    (
+      path,
+      path_length,
+    ) = pathOf(watch, bytesOf(new_dir.load(Addr)), new_dir.offset(8).load(int), name, length)
+    if from.isNull():
+      rt.release(path)
+      postOverflow(watch)
+    else:
+      push(watch, renamedKind(), path, path_length, from, from_length)
+  rt.release(old_name)
+  found = findEntry(watch, index, name, length)
+  if found < 0:
+    if sub >= 0: removeTree(watch, sub, true)
+    closeFileEvents(watch, fd)
+    return
+  target = entryAt(dirAt(watch, index), found)
+  target.offset(36).store(int32, kept)
+  target.offset(28).store(int32, sub.to(int32, wrap))
+  target.offset(32).store(int32, fd)
+  if fd >= 0:
+    watchFile(watch, fd, index)
+    noteFile(watch, fd, target)
+  if sub >= 0:
+    dir = dirAt(watch, index)
+    (rel, rel_length) = relOf(bytesOf(dir.load(Addr)), dir.offset(8).load(int), name, length)
+    if rel.isNull():
+      removeTree(watch, sub, true)
+      target.offset(28).store(int32, -1)
+      postOverflow(watch)
+      return
+    moveTree(watch, sub, index, rel, rel_length)
+    // Listed again at its new path: a name made in it around the move.
+    markDirty(watch, sub)
+
+// The directory `sub` and every one under it take the path `rel` in place
+// of the one they had, under the directory `parent`, and are listed
+// again there.
+fn moveTree(watch: Addr, sub: int, parent: int, rel: Addr, rel_length: int):
+  moving = dirAt(watch, sub)
+  old_rel = moving.load(Addr)
+  old_length = moving.offset(8).load(int)
+  moving.store(Addr, rel)
+  moving.offset(8).store(int, rel_length)
+  moving.offset(44).store(int32, parent.to(int32, wrap))
+  depth = dirAt(watch, parent).offset(64).load(int32).add(1, wrap)
+  shift = depth.sub(dirAt(watch, sub).offset(64).load(int32), wrap)
+  dirAt(watch, sub).offset(64).store(int32, depth)
+  let at = 0
+  while at < dirCount(watch):
+    if at != sub and live(watch, at):
+      dir = dirAt(watch, at)
+      length = dir.offset(8).load(int)
+      text = bytesOf(dir.load(Addr))
+      if (
+        length > old_length
+        and text.offset(old_length).load(uint8) == 47
+        and compareBytes(text, old_length, bytesOf(old_rel), old_length) == 0
+      ):
+        rest = length.sub(old_length, wrap)
+        (
+          next,
+          next_length,
+        ) = relOf(bytesOf(rel), rel_length, text.offset(old_length.add(1, wrap)), rest.sub(1, wrap))
+        if not next.isNull():
+          rt.release(dir.load(Addr))
+          dir.store(Addr, next)
+          dir.offset(8).store(int, next_length)
+          dir.offset(64).store(int32, dir.offset(64).load(int32).add(shift, wrap))
+          // A listing at the old path in the pass before failed, and a
+          // name made since has had its hint: listed again.
+          setDirty(watch, at, true)
+    now at = at.add(1, wrap)
+  rt.release(old_rel)
+
+// The watch follows a name come into the directory `index`: a directory,
+// when recursive, gets a record and a watch, dirty so that its names are
+// listed; a regular file, on macOS, an O_EVTONLY descriptor. A directory
+// it cannot follow (it cannot be opened or watched, no memory, past the
+// descriptor budget) is an "overflow", and its parent's next listings try
+// it again (`retryDirs`, `retry` true): with no event while it fails, and
+// once it is followed, its names listed with no "created" and one
+// "overflow", since the program listed the tree again without them.
+fn follow(watch: Addr, index: int, entry: Addr, retry: bool):
+  kind = entry.offset(24).load(uint8)
+  name = rt.data(entry.load(Addr))
+  length = entry.offset(8).load(int)
+  if isDirectoryType(kind):
+    if not hasFlag(watch, recursiveFlag()): return
+    dir = dirAt(watch, index)
+    depth = dir.offset(64).load(int32).add(1, wrap)
+    if depth > maxDepth():
+      if not retry: postOverflow(watch)
+      return
+    (rel, rel_length) = relOf(bytesOf(dir.load(Addr)), dir.offset(8).load(int), name, length)
+    if rel.isNull():
+      unfollowed(watch, index, name, length, retry)
+      return
+    sub = newDir(watch, rel, rel_length, index, depth)
+    if sub < 0:
+      unfollowed(watch, index, name, length, retry)
+      return
+    status = watchDir(watch, sub)
+    if status != 0:
+      freeDir(watch, sub)
+      // Gone already: the directory's next listing says so.
+      if notThere(status):
+        (if not retry: markDirty(watch, index))
+      else:
+        unfollowed(watch, index, name, length, retry)
+      return
+    found = findEntry(watch, index, name, length)
+    if found >= 0: entryAt(dirAt(watch, index), found).offset(28).store(int32, sub.to(int32, wrap))
+    if retry:
+      addMark(watch, sub, quietMark())
+      postOverflow(watch)
+    return
+  if kind != 8 or not watchesFiles(): return
+  fd = openEntry(watch, index, name, length)
+  if fd < 0:
+    if fd == budgetCode():
+      // Past the descriptor budget (macOS): the file's writes give no
+      // "modified", which one "overflow" a watch says.
+      if watch.offset(160).load(int32) == 0:
+        watch.offset(160).store(int32, 1)
+        postOverflow(watch)
+    elif not notThere(fd):
+      postOverflow(watch)
+    return
+  watchFile(watch, fd.to(int32, wrap), index)
+  found = findEntry(watch, index, name, length)
+  if found >= 0:
+    held = entryAt(dirAt(watch, index), found)
+    held.offset(32).store(int32, fd.to(int32, wrap))
+    noteFile(watch, fd.to(int32, wrap), held)
+  else:
+    closeEvents(fd.to(int32, wrap))
+
+// A directory `name` in the directory `index` the watch could not follow:
+// an "overflow" the first time, and its parent's listings try it again.
+fn unfollowed(watch: Addr, index: int, name: Addr, length: int, retry: bool):
+  if not retry: postOverflow(watch)
+  found = findEntry(watch, index, name, length)
+  if found >= 0:
+    held = entryAt(dirAt(watch, index), found)
+    held.offset(36).store(int32, held.offset(36).load(int32).bitOr(retryBit()))
+
+// Each directory in the directory `index`, kept from its last listing,
+// that the watch could not follow: tried again (`follow`).
+fn retryDirs(watch: Addr, index: int):
+  if not hasFlag(watch, recursiveFlag()): return
+  entry = rt.scratch(uint64, 5)
+  let at = 0
+  while live(watch, index) and at < dirAt(watch, index).offset(24).load(int):
+    held = entryAt(dirAt(watch, index), at)
+    flags = held.offset(36).load(int32)
+    if (
+      flags.bitAnd(retryBit()) != 0
+      and flags.bitAnd(newBit()) == 0
+      and held.offset(28).load(int32) < 0
+    ):
+      held.offset(36).store(int32, flags.bitXor(retryBit()))
+      rt.copy(entry, held, uint64(40))
+      follow(watch, index, entry, true)
+    now at = at.add(1, wrap)
+
+// A name gone for good: "removed", after each entry under it when the
+// watch followed it; its watches end, and its name is released. A name
+// replaced in the pass (`compare`) gives no "removed" of its own, but each
+// entry under a directory it named does.
+fn dropEntry(watch: Addr, index: int, entry: Addr, quiet: bool):
+  sub = int(entry.offset(28).load(int32))
+  if sub >= 0: removeTree(watch, sub, quiet)
+  closeFileEvents(watch, entry.offset(32).load(int32))
+  flags = entry.offset(36).load(int32)
+  replaced = flags.bitAnd(replacedBit()) != 0
+  if not quiet and not replaced and flags.bitAnd(newBit()) == 0:
+    pushAt(watch, removedKind(), index, rt.data(entry.load(Addr)), entry.offset(8).load(int))
+  rt.release(entry.load(Addr))
+
+// Every entry under the directory `sub`, deepest first, is "removed"; the
+// directory's watch ends, and its record waits for `reap` with its path.
+// Its own "removed" is the caller's.
+fn removeTree(watch: Addr, sub: int, quiet: bool):
+  if not live(watch, sub): return
+  entry = rt.scratch(uint64, 5)
+  let at = 0
+  while at < dirAt(watch, sub).offset(24).load(int):
+    rt.copy(entry, entryAt(dirAt(watch, sub), at), uint64(40))
+    dropEntry(watch, sub, entry, quiet)
+    now at = at.add(1, wrap)
+  dir = dirAt(watch, sub)
+  dir.offset(24).store(int, 0)
+  unwatchDir(watch, sub)
+  setDirty(watch, sub, false)
+  dirAt(watch, sub).offset(48).store(int32, 2)
+  watch.offset(196).store(int32, 1)
+
+// The root went: each entry under it is "removed", deepest first, then the
+// root, and the watch ends.
+fn rootGone(watch: Addr, quiet: bool):
+  watch.offset(4).store(int32, flags(watch).bitAnd(goneFlag().bitXor(-1)))
+  if hasFlag(watch, directoryFlag()) and live(watch, 0): removeTree(watch, 0, quiet)
+  if not quiet:
+    (path, length) = rootText(watch)
+    push(watch, removedKind(), path, length, rt.null(), 0)
+  setFlag(watch, endedFlag())
+
+// ---------------------------------------------------------------------
+// The payload.
+
+fn closeFd(fd: int32):
+  if fd >= 0: systemClose(fd)
+
+// Under the loop's lock, or in the drop: every descriptor closes, every
+// record and event is released.
+fn shut(watch: Addr):
+  if hasFlag(watch, closedFlag()): return
+  setFlag(watch, closedFlag())
+  let index = 0
+  while index < dirCount(watch):
+    if dirAt(watch, index).offset(48).load(int32) != 0:
+      dir = dirAt(watch, index)
+      let at = 0
+      while at < dir.offset(24).load(int):
+        entry = entryAt(dir, at)
+        closeEvents(entry.offset(32).load(int32))
+        rt.release(entry.load(Addr))
+        now at = at.add(1, wrap)
+      closeDirHandle(dir.offset(40).load(int32))
+      rt.release(dir.load(Addr))
+      rt.release(dir.offset(16).load(Addr))
+    now index = index.add(1, wrap)
+  rt.release(watch.offset(40).load(Addr))
+  watch.offset(40).store(Addr, rt.null())
+  watch.offset(48).store(int, 0)
+  watch.offset(56).store(int, 0)
+  let at = watch.offset(72).load(int)
+  while at < watch.offset(80).load(int):
+    releaseEvent(eventAt(watch, at))
+    now at = at.add(1, wrap)
+  rt.release(watch.offset(64).load(Addr))
+  watch.offset(64).store(Addr, rt.null())
+  rt.release(watch.offset(104).load(Addr))
+  watch.offset(104).store(Addr, rt.null())
+  watch.offset(96).store(int, 0)
+  watch.offset(72).store(int, 0)
+  watch.offset(80).store(int, 0)
+  watch.offset(88).store(int, 0)
+  // A pass's candidates are emitted before it ends, but "created" left
+  // for a later pass, whose names their listings hold: none is held here.
+  rt.release(watch.offset(136).load(Addr))
+  watch.offset(136).store(Addr, rt.null())
+  watch.offset(144).store(int, 0)
+  watch.offset(192).store(int32, 0)
+  closeFileHandle(watch.offset(120).load(int32))
+  watch.offset(120).store(int32, -1)
+  closeFd(queueFd(watch))
+  watch.store(int32, -1)
+  mapFree(watch, handleMap())
+  mapFree(watch, waitingMap())
+  rt.release(watch.offset(112).load(Addr))
+  watch.offset(112).store(Addr, rt.null())
+  rt.release(watch.offset(8).load(Addr))
+  watch.offset(8).store(Addr, rt.null())
+  rt.release(watch.offset(24).load(Addr))
+  watch.offset(24).store(Addr, rt.null())
+
+fn watchDrop(data: Addr, length: uint64, pending_list: Addr):
+  shut(data)
+
+// Releases a watch's payload that no `Watch` holds yet, on a failed start:
+// shuts it (`watchDrop`'s work), then releases it with no callback. lsc2's
+// heap never runs a runtime unit's callback and keeps every block that has
+// one (compiler/lsc2/heap.lsc, `releaseOps`), so `rt.release(buffer)` kept
+// the payload and whichever child allocations had succeeded, with its
+// descriptor open.
+// The Rust lsc's heap ran `watchDrop` there, which does the same.
+fn releaseWatch(buffer: Addr):
+  shut(rt.data(buffer))
+  buffer.offset(24).store(Addr, rt.null())
+  rt.release(buffer)
+
+// A new payload, with the root's paths copied: null with no memory.
+fn newWatch(fd: int32, given: Span, resolved: Addr, resolved_length: int, recursive: bool) -> Addr:
+  buffer = rt.alloc(288, rt.function(watchDrop))
+  if buffer.isNull():
+    closeFd(fd)
+    return buffer
+  watch = rt.data(buffer)
+  let at = 0
+  while at < 288:
+    watch.offset(at).store(uint64, 0)
+    now at = at.add(8, wrap)
+  watch.store(int32, fd)
+  watch.offset(4).store(int32, if recursive: recursiveFlag() else: 0)
+  watch.offset(120).store(int32, -1)
+  watch.offset(164).store(int32, -1)
+  given_length = textLength(given.length)
+  given_copy = copied(textData(given.data, given.length), given_length)
+  resolved_copy = copied(resolved, resolved_length)
+  area = rt.alloc(16384, rt.null())
+  watch.offset(8).store(Addr, given_copy)
+  watch.offset(16).store(int, given_length)
+  watch.offset(24).store(Addr, resolved_copy)
+  watch.offset(32).store(int, resolved_length)
+  watch.offset(112).store(Addr, area)
+  if given_copy.isNull() or resolved_copy.isNull() or area.isNull():
+    releaseWatch(buffer)
+    return rt.null()
+  buffer
+
+// The listing every new watch of a directory starts with: every
+// directory under it is listed and watched, giving no event.
+fn seed(watch: Addr):
+  let rounds = 0
+  while settle(watch, -1, true):
+    now rounds = rounds.add(1, wrap)
+    if rounds > 1000000: break
+
+// S_IFDIR in `status`'s mode.
+fn isDirectory(status: Addr) -> bool:
+  status.offset(modeAt()).load(uint32).bitAnd(61440) == 16384
+
+@target("linux-x86_64")
+fn modeAt() -> int:
+  24
+
+@target("linux-arm64")
+fn modeAt() -> int:
+  16
+
+@target("macos-x86_64", "macos-arm64")
+fn modeAt() -> int:
+  4
+
+@target("linux-x86_64", "linux-arm64")
+fn deviceOf(status: Addr) -> uint64:
+  status.load(uint64)
+
+@target("macos-x86_64", "macos-arm64")
+fn deviceOf(status: Addr) -> uint64:
+  uint64(status.load(uint32))
+
+@target("linux-x86_64", "linux-arm64")
+fn symlinkNoFollow() -> int32:
+  256
+
+@target("macos-x86_64", "macos-arm64")
+fn symlinkNoFollow() -> int32:
+  32
+
+// fs.readText's failure texts, a new string each (runtime/capabilities.lsc).
+fn failedText() -> Span:
+  newString(
+    rt.table(uint8, [102, 105, 108, 101, 32, 73, 47, 79, 32, 102, 97, 105, 108, 101, 100])
+    15
+  )
+
+// "too many open files", of kind "other" (compiler/lsc2/io_kinds.lsc).
+fn tooManyText() -> Span:
+  newString(
+    rt.table(
+      uint8,
+      [116, 111, 111, 32, 109, 97, 110, 121, 32, 111, 112, 101, 110, 32, 102, 105, 108, 101, 115]
+    )
+    19
+  )
+
+fn permissionText() -> Span:
+  newString(
+    rt.table(
+      uint8,
+      [112, 101, 114, 109, 105, 115, 115, 105, 111, 110, 32, 100, 101, 110, 105, 101, 100]
+    )
+    17
+  )
+
+// An `IoResult` (the tag at 0, 1 for an error; the handle at 8; the number
+// at 16; the bytes at 24, a buffer and its length): `fs.readText`'s
+// failure of kind code `kind` (compiler/lsc2/io_kinds.lsc, `ioKinds`),
+// which the number holds: "permission denied" for a narrowing's refusal
+// (4, sandbox), else "file I/O failed", as fs.readText's kind codes go.
+fn failWatch(out: Addr, kind: int32):
+  message = if kind == 4: permissionText() else: failedText()
+  out.store(uint64, 1)
+  out.offset(8).store(Addr, rt.null())
+  out.offset(16).store(int, int(kind))
+  out.offset(24).store(Addr, message.data)
+  out.offset(32).store(int, message.length)
+
+fn succeed(out: Addr, buffer: Addr):
+  out.store(uint64, 0)
+  out.offset(8).store(Addr, buffer)
+  out.offset(16).store(int, 0)
+  out.offset(24).store(Addr, rt.null())
+  out.offset(32).store(int, 0)
+
+// ---------------------------------------------------------------------
+// Linux: inotify.
+
+// IN_MODIFY (2), IN_ATTRIB (4), IN_MOVED_FROM (64), IN_MOVED_TO (128),
+// IN_CREATE (256), IN_DELETE (512), IN_DELETE_SELF (1024), IN_MOVE_SELF
+// (2048), IN_ONLYDIR (0x1000000) and IN_EXCL_UNLINK (0x4000000), for a
+// directory. The kernel adds IN_UNMOUNT, IN_Q_OVERFLOW and IN_IGNORED
+// itself.
+fn directoryMask() -> uint32:
+  83890118
+
+// IN_MODIFY, IN_ATTRIB, IN_DELETE_SELF and IN_MOVE_SELF, for a file.
+fn fileMask() -> uint32:
+  3078
+
+@target("linux-x86_64", "linux-arm64")
+fn watchesFiles() -> bool:
+  false
+
+@target("linux-x86_64")
+fn readFlags() -> int32:
+  // O_RDONLY, O_DIRECTORY (65536) and O_CLOEXEC (524288).
+  589824
+
+@target("linux-arm64")
+fn readFlags() -> int32:
+  // O_RDONLY, O_DIRECTORY (16384) and O_CLOEXEC (524288).
+  540672
+
+// The directory `rel` under the root is opened for listing from the root's
+// resolved path. `lsc.io.open_path` opens its parent with openat2 or the
+// directory walk, then its last name with openat and O_PATH | O_NOFOLLOW;
+// `openListing` then opens "." relative to that descriptor. A descriptor,
+// or a negated error number.
+@target("linux-x86_64", "linux-arm64")
+fn openListing(watch: Addr, rel: Addr, rel_length: int) -> int:
+  path = work(watch)
+  if not resolvedInto(watch, rel, rel_length, path): return -36
+  opened = ioOpenPath(path)
+  if opened < 0: return opened
+  dot = rt.table(uint8, [46, 0])
+  fd = systemOpenat(opened.to(int32, wrap), dot, readFlags(), 0)
+  systemClose(opened.to(int32, wrap))
+  fd
+
+@target("linux-x86_64", "linux-arm64")
+fn closeListing(fd: int32):
+  systemClose(fd)
+
+// An inotify watch on the directory record `sub`, through
+// /proc/self/fd/N of its O_PATH descriptor: 0, or a negated error number.
+@target("linux-x86_64", "linux-arm64")
+fn watchDir(watch: Addr, sub: int) -> int:
+  dir = dirAt(watch, sub)
+  path = work(watch)
+  if not resolvedInto(watch, bytesOf(dir.load(Addr)), dir.offset(8).load(int), path): return -36
+  opened = ioOpenPath(path)
+  if opened < 0: return opened
+  name = rt.scratch(uint64, 4)
+  procName(opened.to(int32, wrap), name)
+  added = systemNotifyWatch(queueFd(watch), name, directoryMask())
+  systemClose(opened.to(int32, wrap))
+  if added < 0: return added
+  wd = added.to(int32, wrap)
+  // A directory reached twice (a bind mount) has one watch: the second
+  // record is not followed.
+  if dirOfWd(watch, wd) >= 0:
+    return -40
+  if not mapWd(watch, wd, sub):
+    systemNotifyRemove(queueFd(watch), wd)
+    return -12
+  dirAt(watch, sub).offset(40).store(int32, wd)
+  0
+
+// The directory record `sub`'s watch ends.
+@target("linux-x86_64", "linux-arm64")
+fn unwatchDir(watch: Addr, sub: int):
+  dir = dirAt(watch, sub)
+  wd = dir.offset(40).load(int32)
+  if wd < 0: return
+  unmapWd(watch, wd)
+  systemNotifyRemove(queueFd(watch), wd)
+  dir.offset(40).store(int32, -1)
+
+@target("linux-x86_64", "linux-arm64")
+fn closeDirHandle(fd: int32):
+  return
+
+@target("linux-x86_64", "linux-arm64")
+fn closeFileHandle(fd: int32):
+  return
+
+@target("linux-x86_64", "linux-arm64")
+fn openEntry(watch: Addr, index: int, name: Addr, length: int) -> int:
+  -95
+
+@target("linux-x86_64", "linux-arm64")
+fn watchFile(watch: Addr, fd: int32, index: int):
+  return
+
+@target("linux-x86_64", "linux-arm64")
+fn closeEvents(fd: int32):
+  closeFd(fd)
+
+// Linux watches no file on its own: an entry holds no descriptor.
+@target("linux-x86_64", "linux-arm64")
+fn noteFile(watch: Addr, fd: int32, entry: Addr):
+  return
+
+@target("linux-x86_64", "linux-arm64")
+fn closeFileEvents(watch: Addr, fd: int32):
+  closeEvents(fd)
+
+// The directory record a watch descriptor names, or -1: in the handle map,
+// whose size follows the directories followed (a table indexed by
+// descriptor grew by doublings with every directory ever followed, since
+// inotify never gives a descriptor twice).
+@target("linux-x86_64", "linux-arm64")
+fn dirOfWd(watch: Addr, wd: int32) -> int:
+  if wd < 0: return -1
+  slot = mapFind(watch, handleMap(), int(wd).to(uint64, wrap))
+  if slot.isNull(): return -1
+  slot.offset(8).load(int).sub(1, wrap)
+
+@target("linux-x86_64", "linux-arm64")
+fn mapWd(watch: Addr, wd: int32, index: int) -> bool:
+  mapPut(watch, handleMap(), int(wd).to(uint64, wrap), index.add(1, wrap).to(uint64, wrap), 0)
+
+@target("linux-x86_64", "linux-arm64")
+fn unmapWd(watch: Addr, wd: int32):
+  if wd >= 0: mapRemove(watch, handleMap(), int(wd).to(uint64, wrap))
+
+// `path` (a buffer and a length), resolved in full as fs.readText resolves
+// it (`lsc.io.text_path`), must lie under each narrowing of `cap`; a
+// failure has fs.readText's kind. Its file or directory is opened without
+// following links: `lsc.io.open_path` opens the parent with openat2 or the
+// directory walk, then the last name with openat and O_PATH | O_NOFOLLOW.
+// The watch goes on that descriptor through /proc/self/fd/N, preserving
+// the protection against following a swapped-in directory link out of the
+// narrowing. A directory is then listed, and with `recursive` every
+// directory under it.
+@target("linux-x86_64", "linux-arm64")
+fn startWatch(out: Addr, path: Addr, recursive: bool, cap: Addr):
+  if path.load(Addr).isNull(): return failWatch(out, if cap.isNull(): 1 else: 4)
+  text = Span(data: path.load(Addr), length: path.offset(8).load(int))
+  resolved = rt.scratch(uint64, 512)
+  checked = ioTextPath(cap, text, resolved)
+  if checked != -1: return failWatch(out, checked)
+  opened = ioOpenPath(resolved)
+  if opened < 0: return failWatch(out, 0)
+  file = opened.to(int32, wrap)
+  status = rt.scratch(uint64, 18)
+  stat_ok = systemFstat(file, status) == 0
+  is_directory = stat_ok and isDirectory(status)
+  // IN_NONBLOCK and IN_CLOEXEC.
+  made = systemNotifyInit(526336)
+  if made < 0:
+    systemClose(file)
+    // EMFILE: the process's descriptors, or the user's inotify instances
+    // (fs.inotify.max_user_instances, 128 by default; one a watch) are
+    // all taken. ENFILE: the system's.
+    if made == -24 or made == -23:
+      message = tooManyText()
+      out.store(uint64, 1)
+      out.offset(8).store(Addr, rt.null())
+      out.offset(16).store(int, 0)
+      out.offset(24).store(Addr, message.data)
+      out.offset(32).store(int, message.length)
+      return
+    return failWatch(out, 0)
+  fd = made.to(int32, wrap)
+  name = rt.scratch(uint64, 4)
+  procName(file, name)
+  added = systemNotifyWatch(fd, name, if is_directory: directoryMask() else: fileMask())
+  systemClose(file)
+  if added < 0:
+    systemClose(fd)
+    return failWatch(out, 0)
+  buffer = newWatch(fd, text, resolved, nameLength(resolved, 4096), recursive)
+  if buffer.isNull(): return failWatch(out, 0)
+  watch = rt.data(buffer)
+  if is_directory:
+    setFlag(watch, directoryFlag())
+    root = newDir(watch, rt.null(), 0, -1, 0)
+    if root != 0 or not mapWd(watch, added.to(int32, wrap), 0):
+      releaseWatch(buffer)
+      return failWatch(out, 0)
+    dirAt(watch, 0).offset(40).store(int32, added.to(int32, wrap))
+    seed(watch)
+  else:
+    watch.offset(120).store(int32, added.to(int32, wrap))
+    if stat_ok: watch.offset(128).store(uint64, status.offset(8).load(uint64))
+  succeed(out, buffer)
+
+// "/proc/self/fd/" and `fd`'s digits, NUL-ended, into `out` (32 bytes).
+fn procName(fd: int32, out: Addr):
+  prefix = rt.table(uint8, [47, 112, 114, 111, 99, 47, 115, 101, 108, 102, 47, 102, 100, 47])
+  rt.copy(out, prefix, 14)
+  digits = rt.scratch(uint8, 12)
+  let value = int(fd)
+  let count = 0
+  while true:
+    digits.offset(count).store(uint8, (value % 10).add(48, wrap).to(uint8, wrap))
+    now count = count.add(1, wrap)
+    now value = value / 10
+    if value == 0: break
+  let at = 0
+  while at < count:
+    out.offset(
+      at.add(14, wrap)
+    ).store(uint8, digits.offset(count.sub(1, wrap).sub(at, wrap)).load(uint8))
+    now at = at.add(1, wrap)
+  out.offset(count.add(14, wrap)).store(uint8, 0)
+
+// Whether the watched file is still at its path: an IN_ATTRIB also comes
+// when its last link goes, which no write follows.
+@target("linux-x86_64", "linux-arm64")
+fn fileStays(watch: Addr) -> bool:
+  status = rt.scratch(uint64, 18)
+  path = rt.data(watch.offset(24).load(Addr))
+  if systemFstatat(-100, path, status, symlinkNoFollow()) != 0: return false
+  status.offset(8).load(uint64) == watch.offset(128).load(uint64)
+
+// The events inotify holds, into hints: a directory dirty, a file's
+// "modified", an "overflow", the root gone. A read takes at most
+// `drainHints` of them, under the loop's lock (under a storm of writes to
+// a thousand files, reads of every event the kernel held, and a scan of
+// the queue for each "modified", held the lock for seconds), never
+// stopping between an IN_MOVED_FROM and the event after it, its
+// IN_MOVED_TO. A pass lists only after a read that left nothing
+// (`passDue`), so a rename's IN_MOVED_FROM is read in the pass that lists
+// its directory, and the rename pairs (past 1,024 renames between two
+// reads, the rest split into "removed" and "created").
+@target("linux-x86_64", "linux-arm64")
+fn drain(watch: Addr):
+  fd = queueFd(watch)
+  if fd < 0: return
+  events = work(watch).offset(4096)
+  let handled = 0
+  let moving = false
+  while true:
+    if handled >= drainHints() and not moving:
+      behind(watch)
+      return
+    got = systemRead(fd, events, 4096)
+    if got <= 0:
+      watch.offset(208).store(int32, 0)
+      return
+    let at = 0
+    // `struct inotify_event`: wd, mask, cookie and len, 16 bytes, then
+    // len bytes of name, NUL-padded.
+    while at.add(16, wrap) <= got:
+      event = events.offset(at)
+      wd = event.load(int32)
+      mask = event.offset(4).load(uint32)
+      size = int(event.offset(12).load(uint32))
+      now at = at.add(16, wrap).add(size, wrap)
+      hint(watch, wd, mask, event.offset(16), nameLength(event.offset(16), size))
+      now handled = handled.add(1, wrap)
+      // IN_MOVED_FROM.
+      now moving = mask.bitAnd(64) != 0
+
+@target("linux-x86_64", "linux-arm64")
+fn hint(watch: Addr, wd: int32, mask: uint32, name: Addr, length: int):
+  // IN_Q_OVERFLOW: events were lost; every directory is listed again.
+  if mask.bitAnd(16384) != 0:
+    postOverflow(watch)
+    markAllDirty(watch)
+    return
+  // IN_DELETE_SELF, IN_MOVE_SELF, IN_UNMOUNT, IN_IGNORED.
+  self_gone = mask.bitAnd(44032) != 0
+  if not hasFlag(watch, directoryFlag()):
+    if wd != watch.offset(120).load(int32): return
+    if self_gone:
+      setFlag(watch, goneFlag())
+    elif mask.bitAnd(2) != 0 or (mask.bitAnd(4) != 0 and fileStays(watch)):
+      (path, path_length) = rootText(watch)
+      push(watch, modifiedKind(), path, path_length, rt.null(), 0)
+    elif mask.bitAnd(4) != 0:
+      setFlag(watch, goneFlag())
+    return
+  index = dirOfWd(watch, wd)
+  if index < 0: return
+  if length == 0:
+    if index == 0 and self_gone:
+      setFlag(watch, goneFlag())
+    elif mask.bitAnd(4) != 0:
+      // IN_ATTRIB on a directory: a mode put back may let it, or a
+      // directory under it whose path passes through it, be read again.
+      relistUnder(watch, index)
+    elif mask.bitAnd(32768) != 0:
+      // IN_IGNORED: the kernel ended the watch (its directory went). Its
+      // parent's listing says what has its name now (`lostDir`).
+      unmapWd(watch, wd)
+      dirAt(watch, index).offset(40).store(int32, -1)
+      if index != 0: markDirty(watch, int(dirAt(watch, index).offset(44).load(int32)))
+    return
+  // IN_MOVED_FROM, IN_MOVED_TO, IN_CREATE, IN_DELETE.
+  if mask.bitAnd(960) != 0:
+    markDirty(watch, index)
+  // IN_MOVED_FROM: the name was renamed away, so it may pair.
+  if mask.bitAnd(64) != 0:
+    moved_from = findEntry(watch, index, name, length)
+    if moved_from >= 0: markRenamed(entryAt(dirAt(watch, index), moved_from))
+  // IN_MODIFY or IN_ATTRIB on a name that is not a directory (IN_ISDIR),
+  // but not one whose "created" waits for a later pass (`emitCreations`).
+  if mask.bitAnd(6) != 0 and mask.bitAnd(1073741824) == 0:
+    found = findEntry(watch, index, name, length)
+    if found >= 0:
+      held = entryAt(dirAt(watch, index), found)
+      if (
+        not isDirectoryType(held.offset(24).load(uint8))
+        and held.offset(36).load(int32).bitAnd(newBit()) == 0
+      ):
+        pushAt(watch, modifiedKind(), index, name, length)
+  // IN_ATTRIB on a directory the watch could not follow, as a `chmod`
+  // that lets it be read: its parent's listing tries it again.
+  if mask.bitAnd(4) != 0 and mask.bitAnd(1073741824) != 0:
+    found = findEntry(watch, index, name, length)
+    if (
+      found >= 0
+      and entryAt(dirAt(watch, index), found).offset(36).load(int32).bitAnd(retryBit()) != 0
+    ):
+      markDirty(watch, index)
+
+// ---------------------------------------------------------------------
+// macOS (arm64): a kqueue with an EVFILT_VNODE filter on each directory and
+// each regular file.
+
+// NOTE_DELETE (1), NOTE_WRITE (2), NOTE_EXTEND (4), NOTE_ATTRIB (8),
+// NOTE_RENAME (32) and NOTE_REVOKE (64). An append to a file can come as
+// NOTE_EXTEND alone, and a truncate as NOTE_ATTRIB, which XNU posts from
+// its setattr path (note-api-lead, for SQLite's -wal file).
+fn vnodeFlags() -> uint32:
+  111
+
+// A kevent's udata: the directory record's index, with this bit for a
+// file in it.
+fn fileTag() -> uint64:
+  4294967296
+
+@target("macos-arm64", "macos-x86_64")
+fn watchesFiles() -> bool:
+  true
+
+// The directory `rel` under the root, opened to list by its path from the
+// root's real path, with no link anywhere on it (O_RDONLY, O_DIRECTORY,
+// O_CLOEXEC and O_NOFOLLOW_ANY).
+@target("macos-arm64")
+fn openListing(watch: Addr, rel: Addr, rel_length: int) -> int:
+  path = work(watch)
+  if not resolvedInto(watch, rel, rel_length, path): return -63
+  opened = systemOpen(path, 554696704, 0)
+  if opened == -24 or opened == -23:
+    if raiseLimit(watch): return systemOpen(path, 554696704, 0)
+  opened
+
+@target("macos-arm64")
+fn closeListing(fd: int32):
+  systemClose(fd)
+
+// The O_EVTONLY descriptor for `name` in the directory `index`, by path
+// from the root's real path with no link on it (O_EVTONLY, O_NONBLOCK,
+// O_CLOEXEC and O_NOFOLLOW_ANY), with O_DIRECTORY for a directory: a
+// descriptor, or a negated error number.
+// Past the descriptor budget (`takeDescriptor`), `budgetCode`.
+@target("macos-arm64")
+fn openEvents(watch: Addr, rel: Addr, rel_length: int, directory: bool) -> int:
+  path = work(watch)
+  if not resolvedInto(watch, rel, rel_length, path): return -63
+  if not takeDescriptor(if directory: 1 else: 2): return budgetCode()
+  opened_flags = if directory: int32(554729476) else: int32(553680900)
+  let opened = systemOpen(path, opened_flags, 0)
+  if opened == -24 or opened == -23:
+    if raiseLimit(watch): now opened = systemOpen(path, opened_flags, 0)
+  if opened < 0: giveDescriptor()
+  opened
+
+@target("macos-arm64")
+fn openEntry(watch: Addr, index: int, name: Addr, length: int) -> int:
+  dir = dirAt(watch, index)
+  (rel, rel_length) = relOf(bytesOf(dir.load(Addr)), dir.offset(8).load(int), name, length)
+  if rel.isNull(): return -12
+  opened = openEvents(watch, rt.data(rel), rel_length, false)
+  rt.release(rel)
+  opened
+
+// The descriptor budget. On macOS a watch holds a descriptor for each
+// directory and each regular file it follows, so every watch in the
+// process holds, in all, at most half the soft RLIMIT_NOFILE for its
+// directories, and a quarter for its regular files: the rest of the
+// process keeps half its descriptors (a watch on a tree of 30,000 files
+// held 30,040, and every other open in the process failed, or the event
+// loop's kqueue did and the process stopped). A directory past it is not
+// followed, and a regular file not watched, with an "overflow" (`follow`).
+// The state, under a spin lock of its own: 0 the descriptors the watches
+// hold, 8 the budget (0 before it is read), 16 whether the soft limit was
+// raised.
+@target("macos-arm64")
+fn budgetGuard() -> Addr:
+  rt.global(int32, 1, "lsc.watch.budget_guard")
+
+@target("macos-arm64")
+fn budgetState() -> Addr:
+  rt.global(int, 3, "lsc.watch.budget")
+
+// Half the soft RLIMIT_NOFILE (8), or 128 when it cannot be read.
+@target("macos-arm64")
+fn halfLimit() -> int:
+  limits = rt.scratch(uint64, 2)
+  if systemGetLimit(8, limits) != 0: return 128
+  soft = limits.load(uint64)
+  if soft > 1073741824: return 536870912
+  soft.to(int, wrap) / 2
+
+// Takes a descriptor from the budget for the root (`kind` 0, which always
+// may), a directory (1) or a regular file (2): whether the watch may open
+// it. Short of one, the soft limit is raised once (`raiseSoft`).
+@target("macos-arm64")
+fn takeDescriptor(kind: int) -> bool:
+  state = budgetState()
+  spinLock(budgetGuard())
+  if state.offset(8).load(int) == 0: state.offset(8).store(int, halfLimit())
+  held = state.load(int)
+  let budget = state.offset(8).load(int)
+  wanted = if kind == 2: budget / 2 else: budget
+  if kind != 0 and held >= wanted and state.offset(16).load(int) == 0:
+    state.offset(16).store(int, 1)
+    if raiseSoft():
+      now budget = halfLimit()
+      state.offset(8).store(int, budget)
+  share = if kind == 2: budget / 2 else: budget
+  allowed = kind == 0 or held < share
+  if allowed: state.store(int, held.add(1, wrap))
+  spinUnlock(budgetGuard())
+  allowed
+
+@target("macos-arm64")
+fn giveDescriptor():
+  state = budgetState()
+  spinLock(budgetGuard())
+  held = state.load(int)
+  if held > 0: state.store(int, held.sub(1, wrap))
+  spinUnlock(budgetGuard())
+
+// The soft RLIMIT_NOFILE (8) rises to the hard one, but not past OPEN_MAX
+// (10,240): under launchd it is 256, too few for a Voice Memos folder of
+// a few hundred recordings. Whether it rose.
+@target("macos-arm64")
+fn raiseSoft() -> bool:
+  limits = rt.scratch(uint64, 2)
+  if systemGetLimit(8, limits) != 0: return false
+  soft = limits.load(uint64)
+  hard = limits.offset(8).load(uint64)
+  goal = if hard < 10240: hard else: uint64(10240)
+  if soft >= goal: return false
+  limits.store(uint64, goal)
+  systemSetLimit(8, limits) == 0
+
+// Once a process, when an open finds no descriptor free: `raiseSoft`.
+@target("macos-arm64")
+fn raiseLimit(watch: Addr) -> bool:
+  state = budgetState()
+  spinLock(budgetGuard())
+  let rose = false
+  if state.offset(16).load(int) == 0:
+    state.offset(16).store(int, 1)
+    now rose = raiseSoft()
+    if rose: state.offset(8).store(int, halfLimit())
+  spinUnlock(budgetGuard())
+  rose
+
+// Registers `fd` in the kqueue with `udata`: false when the kernel
+// refuses.
+@target("macos-arm64")
+fn register(watch: Addr, fd: int32, udata: uint64) -> bool:
+  // `struct kevent64_s`: the ident, EVFILT_VNODE (-4), EV_ADD and EV_CLEAR
+  // (33), the note flags, data, udata; ext 0.
+  change = rt.scratch(uint64, 6)
+  change.store(uint64, int(fd).to(uint64, wrap))
+  change.offset(8).store(int16, -4)
+  change.offset(10).store(uint16, 33)
+  change.offset(12).store(uint32, vnodeFlags())
+  change.offset(16).store(uint64, 0)
+  change.offset(24).store(uint64, udata)
+  change.offset(32).store(uint64, 0)
+  change.offset(40).store(uint64, 0)
+  zero = rt.scratch(uint64, 2)
+  zero.store(uint64, 0)
+  zero.offset(8).store(uint64, 0)
+  systemQueueEvents(queueFd(watch), change, 1, rt.null(), 0, 0, zero) >= 0
+
+@target("macos-arm64")
+fn watchFile(watch: Addr, fd: int32, index: int):
+  if not register(watch, fd, fileTag().bitOr(index.to(uint64, wrap))): postOverflow(watch)
+
+// An O_EVTONLY descriptor on the directory record `sub`, in the kqueue: 0,
+// or a negated error number.
+@target("macos-arm64")
+fn watchDir(watch: Addr, sub: int) -> int:
+  dir = dirAt(watch, sub)
+  opened = openEvents(watch, bytesOf(dir.load(Addr)), dir.offset(8).load(int), true)
+  if opened < 0: return opened
+  fd = opened.to(int32, wrap)
+  if not register(watch, fd, sub.to(uint64, wrap)):
+    closeEvents(fd)
+    return -5
+  dirAt(watch, sub).offset(40).store(int32, fd)
+  0
+
+@target("macos-arm64")
+fn unwatchDir(watch: Addr, sub: int):
+  dir = dirAt(watch, sub)
+  closeEvents(dir.offset(40).load(int32))
+  dir.offset(40).store(int32, -1)
+
+@target("macos-arm64")
+fn closeDirHandle(fd: int32):
+  closeEvents(fd)
+
+@target("macos-arm64")
+fn closeFileHandle(fd: int32):
+  closeEvents(fd)
+
+// macOS's O_EVTONLY descriptor is one on the watched file, and XNU drops
+// every POSIX lock the process holds on a file at the close of any
+// descriptor for it, so it closes through the lock table, which holds the
+// close back while a FileHandle holds a lock on the file
+// (docs/file-handle.md, "Native", item 5). Its place in the budget is
+// free again.
+@target("macos-arm64")
+fn closeEvents(fd: int32):
+  if fd < 0: return
+  ioCloseFile(fd)
+  giveDescriptor()
+
+// The entry whose O_EVTONLY descriptor is `fd` (a regular file's), by its
+// name (a buffer and its length) in the handle map, so a file's hint finds
+// its entry by one look and a binary search of its directory (`hint`),
+// where a scan of the directory's entries for each hint held the loop's
+// lock for a second and more under a storm of writes to a few thousand
+// files. With no memory for it, the file's writes give no "modified", and
+// one "overflow" says so. An entry's name is the same buffer from its
+// first listing to its removal or rename (`compare` keeps the old record
+// of a name kept), and a rename notes it again (`moved`).
+@target("macos-arm64", "macos-x86_64")
+fn noteFile(watch: Addr, fd: int32, entry: Addr):
+  if fd < 0: return
+  if (
+    not mapPut(
+      watch
+      handleMap()
+      int(fd).to(uint64, wrap)
+      entry.load(uint64)
+      entry.offset(8).load(uint64)
+    )
+  ):
+    postOverflow(watch)
+
+// A regular file's descriptor closes, and leaves the handle map.
+@target("macos-arm64", "macos-x86_64")
+fn closeFileEvents(watch: Addr, fd: int32):
+  if fd < 0: return
+  mapRemove(watch, handleMap(), int(fd).to(uint64, wrap))
+  closeEvents(fd)
+
+// `path`, resolved and checked as on Linux (`lsc.io.text_path`), is then
+// opened by its resolved name.
+@target("macos-arm64")
+fn startWatch(out: Addr, path: Addr, recursive: bool, cap: Addr):
+  if path.load(Addr).isNull(): return failWatch(out, if cap.isNull(): 1 else: 4)
+  text = Span(data: path.load(Addr), length: path.offset(8).load(int))
+  canonical = rt.scratch(uint64, 512)
+  checked = ioTextPath(cap, text, canonical)
+  if checked != -1: return failWatch(out, checked)
+  // O_EVTONLY, O_NOFOLLOW and O_CLOEXEC: a descriptor for events only,
+  // which does not keep the volume from unmounting.
+  opened = systemOpen(canonical, 16810240, 0)
+  if opened < 0: return failWatch(out, 0)
+  file = opened.to(int32, wrap)
+  // The root's descriptor counts in the budget, which it may always pass.
+  takeDescriptor(0)
+  status = rt.scratch(uint64, 18)
+  is_directory = systemFstat(file, status) == 0 and isDirectory(status)
+  made = systemQueue()
+  if made < 0:
+    closeEvents(file)
+    return failWatch(out, 0)
+  queue = made.to(int32, wrap)
+  buffer = newWatch(queue, text, canonical, nameLength(canonical, 4096), recursive)
+  if buffer.isNull():
+    closeEvents(file)
+    return failWatch(out, 0)
+  watch = rt.data(buffer)
+  if is_directory:
+    setFlag(watch, directoryFlag())
+    root = newDir(watch, rt.null(), 0, -1, 0)
+    if root != 0 or not register(watch, file, 0):
+      closeEvents(file)
+      releaseWatch(buffer)
+      return failWatch(out, 0)
+    dirAt(watch, 0).offset(40).store(int32, file)
+    seed(watch)
+  else:
+    watch.offset(120).store(int32, file)
+    if not register(watch, file, fileTag().bitOr(4294967295)):
+      releaseWatch(buffer)
+      return failWatch(out, 0)
+  succeed(out, buffer)
+
+// The events the kqueue holds, 64 at a time with no wait, into hints, at
+// most `drainHints` a read (EV_CLEAR keeps at most one a descriptor); a
+// pass lists only after a read that left nothing, as on Linux.
+@target("macos-arm64")
+fn drain(watch: Addr):
+  fd = queueFd(watch)
+  if fd < 0: return
+  events = work(watch).offset(4096)
+  zero = rt.scratch(uint64, 2)
+  zero.store(uint64, 0)
+  zero.offset(8).store(uint64, 0)
+  let handled = 0
+  while true:
+    if handled >= drainHints():
+      behind(watch)
+      return
+    got = systemQueueEvents(fd, rt.null(), 0, events, 64, 0, zero)
+    if got <= 0:
+      watch.offset(208).store(int32, 0)
+      return
+    let at = 0
+    while at < got:
+      event = events.offset(at.mul(48, wrap))
+      hint(
+        watch
+        event.load(uint64).to(int32, wrap)
+        event.offset(12).load(uint32)
+        event.offset(24).load(uint64)
+      )
+      now at = at.add(1, wrap)
+    now handled = handled.add(got, wrap)
+    if got < 64:
+      watch.offset(208).store(int32, 0)
+      return
+
+@target("macos-arm64")
+fn hint(watch: Addr, fd: int32, flags_seen: uint32, udata: uint64):
+  // NOTE_DELETE, NOTE_RENAME, NOTE_REVOKE.
+  went = flags_seen.bitAnd(97) != 0
+  // NOTE_WRITE, NOTE_EXTEND, NOTE_ATTRIB.
+  changed = flags_seen.bitAnd(14) != 0
+  if not hasFlag(watch, directoryFlag()):
+    if fd != watch.offset(120).load(int32): return
+    if went:
+      setFlag(watch, goneFlag())
+    elif changed:
+      (path, length) = rootText(watch)
+      push(watch, modifiedKind(), path, length, rt.null(), 0)
+    return
+  index = udata.bitAnd(4294967295).to(int, wrap)
+  if not live(watch, index): return
+  if udata.bitAnd(fileTag()) == 0:
+    if dirAt(watch, index).offset(40).load(int32) != fd: return
+    if went:
+      if index == 0:
+        setFlag(watch, goneFlag())
+      else:
+        parent = int(dirAt(watch, index).offset(44).load(int32))
+        markDirty(watch, parent)
+        if flags_seen.bitAnd(32) != 0: markSubRenamed(watch, parent, index)
+        // NOTE_DELETE: the directory was removed, and its descriptor
+        // sees nothing more (`lostDir`).
+        if flags_seen.bitAnd(1) != 0:
+          unwatchDir(watch, index)
+    // A directory's NOTE_WRITE: a name in it was created, removed or
+    // renamed.
+    if flags_seen.bitAnd(2) != 0:
+      markDirty(watch, index)
+    return
+  // A regular file's: its entry by its name in the handle map
+  // (`noteFile`).
+  slot = mapFind(watch, handleMap(), int(fd).to(uint64, wrap))
+  if slot.isNull(): return
+  found = findEntry(watch, index, rt.data(slot.offset(8).load(Addr)), slot.offset(16).load(int))
+  if found < 0: return
+  entry = entryAt(dirAt(watch, index), found)
+  if entry.offset(32).load(int32) != fd: return
+  if changed:
+    pushAt(watch, modifiedKind(), index, rt.data(entry.load(Addr)), entry.offset(8).load(int))
+  if went: markDirty(watch, index)
+  if flags_seen.bitAnd(32) != 0: markRenamed(entry)
+
+// NOTE_RENAME on the directory `sub`: its entry in `parent` was renamed.
+@target("macos-arm64")
+fn markSubRenamed(watch: Addr, parent: int, sub: int):
+  if not live(watch, parent): return
+  dir = dirAt(watch, parent)
+  let at = 0
+  while at < dir.offset(24).load(int):
+    entry = entryAt(dir, at)
+    if int(entry.offset(28).load(int32)) == sub:
+      markRenamed(entry)
+      return
+    now at = at.add(1, wrap)
+
+// macOS on x86_64 has no raw kqueue call in the runtime: fs.watch fails.
+@target("macos-x86_64")
+fn startWatch(out: Addr, path: Addr, recursive: bool, cap: Addr):
+  failWatch(out, 0)
+
+@target("macos-x86_64")
+fn drain(watch: Addr):
+  return
+
+@target("macos-x86_64")
+fn openListing(watch: Addr, rel: Addr, rel_length: int) -> int:
+  -78
+
+@target("macos-x86_64")
+fn closeListing(fd: int32):
+  systemClose(fd)
+
+@target("macos-x86_64")
+fn openEntry(watch: Addr, index: int, name: Addr, length: int) -> int:
+  -78
+
+@target("macos-x86_64")
+fn watchFile(watch: Addr, fd: int32, index: int):
+  return
+
+@target("macos-x86_64")
+fn watchDir(watch: Addr, sub: int) -> int:
+  -78
+
+@target("macos-x86_64")
+fn unwatchDir(watch: Addr, sub: int):
+  return
+
+@target("macos-x86_64")
+fn closeDirHandle(fd: int32):
+  closeFd(fd)
+
+@target("macos-x86_64")
+fn closeFileHandle(fd: int32):
+  closeFd(fd)
+
+@target("macos-x86_64")
+fn closeEvents(fd: int32):
+  closeFd(fd)
+
+// ---------------------------------------------------------------------
+// The calls.
+
+// A start's packet, 4 words: the result, the path, the capability and
+// whether the watch is recursive.
+fn startCall(packet: Addr):
+  startWatch(
+    packet.load(Addr)
+    packet.offset(8).load(Addr),
+    packet.offset(24).load(int) != 0
+    packet.offset(16).load(Addr)
+  )
+
+// `fs.watch(path, recursive: r)` under `cap`: a Watch at `out`'s handle, or
+// its error. The start runs on a system stack, which holds its 4,096-byte
+// path buffers, as runtime/io.lsc's file calls do.
+@export("lsc_fs_watch")
+fn fsWatch(out: Addr, path: Addr, recursive: int, cap: Addr):
+  packet = rt.frame(uint64, 4)
+  packet.store(Addr, out)
+  packet.offset(8).store(Addr, path)
+  packet.offset(16).store(Addr, cap)
+  packet.offset(24).store(int, recursive)
+  systemCall(rt.function(startCall), packet)
+
+// A poll's packet, 6 words: 0 the watch's payload, 8 the event record the
+// call fills (48 bytes: the kind, the path and the old path, each a
+// String; a null kind for none: the watch is closed or ended), 16 whether
+// the poll claimed a pass for its task (int32), 20 whether it may (int32),
+// 24 the event's kind, hash and count of shapes (`dequeue`), for a
+// `requeue`.
+//
+// Under the loop's lock: the hints are read and an event that waits is
+// taken. With none, and directories to list (or "created" left, or the
+// root gone), the watch is claimed for the task (224, `busy`), which runs
+// the pass outside the lock (`pass`). While another task's pass runs, the
+// watch is not touched.
+fn nextPoll(packet: Addr) -> int32:
+  watch = packet.load(Addr)
+  out = packet.offset(8).load(Addr)
+  if hasFlag(watch, closedFlag()): return 1
+  if busy(watch): return 0
+  if not hasFlag(watch, endedFlag()): drain(watch)
+  if dequeue(watch, out, packet.offset(24)): return 1
+  if hasFlag(watch, endedFlag()): return 1
+  if packet.offset(20).load(int32) != 0 and passDue(watch):
+    watch.offset(224).store(int32, 1)
+    packet.offset(16).store(int32, 1)
+    return 1
+  0
+
+fn busy(watch: Addr) -> bool:
+  watch.offset(224).load(int32) != 0
+
+// Whether a pass has work: a dirty directory, "created" left, the root
+// gone; and may list: the last read of the hints left none (`drain`), or
+// reads have stopped at their bound with hints left `behindPasses` times
+// in a row, as under a storm of writes that outruns the reads, so the
+// passes still come.
+fn passDue(watch: Addr) -> bool:
+  work_left = (
+    dirtyCount(watch) > 0
+    or watch.offset(192).load(int32) != 0
+    or hasFlag(watch, goneFlag())
+  )
+  stopped = watch.offset(208).load(int32)
+  work_left and (stopped == 0 or stopped >= behindPasses())
+
+// The most hints one read of the system's takes (`drain`): a few
+// milliseconds of the loop's lock.
+fn drainHints() -> int:
+  4096
+
+fn behindPasses() -> int32:
+  16
+
+// A read of the hints stopped at its bound with hints left.
+fn behind(watch: Addr):
+  stopped = watch.offset(208).load(int32)
+  if stopped < 1000000: watch.offset(208).store(int32, stopped.add(1, wrap))
+
+fn settleCall(packet: Addr):
+  settle(packet.load(Addr), passBudget(), false)
+
+fn releasePoll(packet: Addr) -> int32:
+  packet.load(Addr).offset(224).store(int32, 0)
+  1
+
+// The pass `nextPoll` claimed for this task, on its system stack outside
+// the loop's lock, which holds a listing's path buffers; then the watch
+// goes back, under the lock. A stop asked meanwhile waits for both: the
+// pass is bounded, and the watch is never left claimed.
+fn runPass(packet: Addr):
+  systemCall(rt.function(settleCall), packet)
+  pollWait(packet, rt.function(releasePoll), 18446744073709551615)
+
+fn clearEvent(out: Addr):
+  let at = 0
+  while at < 48:
+    out.offset(at).store(uint64, 0)
+    now at = at.add(8, wrap)
+
+// The event goes back under the loop's lock once no pass runs: another
+// task's pass pushes to the same queue and map outside the lock, so a
+// requeue meanwhile could move a record it writes, or a map it resizes
+// (the lock rule, at the top). It waits for that pass to end, as
+// `nextPoll` and `closePoll` do; the pass is bounded.
+fn requeuePoll(packet: Addr) -> int32:
+  watch = packet.load(Addr)
+  if busy(watch): return 0
+  requeue(watch, packet.offset(8).load(Addr), packet.offset(24))
+  1
+
+// An event taken for a task that was asked to stop since goes back to the
+// watch, for the next `next` (a cancel that came between the poll's take
+// and the task's check dropped the event, with no "overflow"): `out` is
+// cleared, and the task stops at the check after its call. Once this check
+// has passed, the program's check after the call does not stop the task
+// for an event it has (lower_cancel.lsc): it stops at its next wait.
+fn keepUnlessStopping(packet: Addr):
+  out = packet.offset(8).load(Addr)
+  if out.load(Addr).isNull() or not taskStopping(): return
+  pollWait(packet, rt.function(requeuePoll), 18446744073709551615)
+  clearEvent(out)
+
+// `w.next()`: the next event into `out` (48 bytes: the kind, the path and
+// the old path, each a buffer and a length), or a null kind once the
+// watch is closed or ended. A stop ends the wait at once with a null kind,
+// and the task stops at the check after it; the poll is not called once
+// the stop is asked, so no event is taken for it, and an event taken
+// before goes back (`keepUnlessStopping`).
+@export("lsc_watch_next")
+fn watchNext(out: Addr, handle: Addr):
+  packet = rt.frame(uint64, 6)
+  packet.store(Addr, rt.data(handle))
+  packet.offset(8).store(Addr, out)
+  packet.offset(20).store(int32, 1)
+  while true:
+    clearEvent(out)
+    packet.offset(16).store(int32, 0)
+    pollStoppable(packet, rt.function(nextPoll), 18446744073709551615)
+    if packet.offset(16).load(int32) == 0:
+      keepUnlessStopping(packet)
+      return
+    runPass(packet)
+
+// `w.next(timeout_ms: t)`: an `IoResult` at `result`, tag 0 with
+// the event in `out`, null once the watch is closed or ended (tag 2), or
+// "timed out" (tag 1) when no event comes within `milliseconds`, 0 or less
+// for one pass and one check. The loop checks the deadline on each 10 ms
+// pass; a pass the call runs counts in its time. A change that comes
+// later waits in the watch for the next call. A deadline over 0
+// whose clock can't be read (`monoNs` answers 0) is never guessed: the
+// call looks as it does past its deadline, so a change or an end that has
+// come is still given, and otherwise fails with the clock's error
+// (`clockFailure`) rather than "timed out". 0 or less needs no clock.
+// A select reaches this function only through the address its
+// Watch arm holds (compiler/lsc2/lower_select.lsc), so a program with no
+// Watch arm links none of this. The handle's two low bits, which no handle
+// has set (it is 8-byte aligned), say what the select asks:
+// 0. A look, as `w.next(timeout_ms: milliseconds)`.
+// 1. A look, `milliseconds` 0, that keeps the queue's own record of an
+//    event it takes (24 bytes) at `result` + 8 to + 32, which a success
+//    leaves zero: the select moves it out and zeroes them again
+//    (runtime/channels.lsc, `selectLook`).
+// 2. That event's give-back: the record at `result` + 8 goes back with the
+//    event at `out` to the front of the watch's queue (`watchGiveBack`),
+//    and both are cleared: the select ran another arm.
+@export("lsc_watch_next_timeout")
+fn watchNextTimeout(result: Addr, out: Addr, handle: Addr, milliseconds: int):
+  word = handle.word()
+  mode = word.bitAnd(3)
+  if mode == 0:
+    watchNextKeeping(result, out, handle, milliseconds, rt.null())
+    return
+  real = rt.address(word.sub(mode, wrap))
+  raw = rt.frame(uint64, 3)
+  if mode == 1:
+    raw.store(uint64, 0)
+    raw.offset(8).store(uint64, 0)
+    raw.offset(16).store(uint64, 0)
+    watchNextKeeping(result, out, real, 0, raw)
+    // A stop asked before the look ends its wait at once, with nothing
+    // taken ("timed out", as at the deadline: `pollStoppableMs`); one that
+    // came after its poll took an event gives that back and says null
+    // (`keepUnlessStopping`). Either way the look has no event. (A stop
+    // after that check leaves the event with the look, which runs its arm.)
+    if taskStopping() and out.load(Addr).isNull():
+      systemCall(rt.function(stopNote), raw)
+    if result.load(uint64) == 0 and not out.load(Addr).isNull(): rt.copy(result.offset(8), raw, 24)
+    return
+  rt.copy(raw, result.offset(8), 24)
+  succeed(result, rt.null())
+  watchGiveBack(out, real, raw)
+
+// An event a select's look took goes back to the front of the watch's
+// queue, as a stop's does (`keepUnlessStopping`), for the next `next`:
+// the select that took it ran another arm. `out` is cleared.
+fn watchGiveBack(out: Addr, handle: Addr, raw: Addr):
+  if out.load(Addr).isNull(): return
+  packet = rt.frame(uint64, 6)
+  packet.store(Addr, rt.data(handle))
+  packet.offset(8).store(Addr, out)
+  rt.copy(packet.offset(24), raw, 24)
+  pollWait(packet, rt.function(requeuePoll), 18446744073709551615)
+  clearEvent(out)
+  systemCall(rt.function(giveBackNote), packet)
+
+// Test only: in a build with the test-only `--test-clock-hook`
+// (runtime/linux.lsc, `waitClockRead`), LSC_SELECT_GIVE_BACK_NOTE=1 makes
+// each give-back of a select's Watch look, and each such look that a stop
+// ended, write one line on standard error, so tests/select.rs can show its
+// give-back cases took those paths. Every build without the flag, a prod
+// build included, never reads the variable.
+@extern("lsc_sys_write")
+fn systemWrite(fd: int32, data: Addr, length: uint64) -> int
+
+@extern("lsc.environment_value")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn environmentValue(name: Addr) -> Addr
+
+@extern("getenv")
+@target("macos-x86_64")
+fn environmentValue(name: Addr) -> Addr
+
+// On the system stack (`systemCall`): the note's line, where the variable
+// is "1".
+fn giveBackNote(packet: Addr):
+  if rt.setting(int, "lsc.test_clock_hook") == 0: return
+  value = environmentValue(
+    rt.table(
+      uint8,
+      [
+        76
+        83
+        67
+        95
+        83
+        69
+        76
+        69
+        67
+        84
+        95
+        71
+        73
+        86
+        69
+        95
+        66
+        65
+        67
+        75
+        95
+        78
+        79
+        84
+        69
+        0
+      ]
+    )
+  )
+  if value.isNull() or value.load(uint8) != 49: return
+  _ = systemWrite(
+    2
+    rt.table(
+      uint8,
+      [
+        108
+        115
+        99
+        58
+        32
+        97
+        32
+        115
+        101
+        108
+        101
+        99
+        116
+        32
+        103
+        97
+        118
+        101
+        32
+        98
+        97
+        99
+        107
+        32
+        97
+        32
+        87
+        97
+        116
+        99
+        104
+        32
+        101
+        118
+        101
+        110
+        116
+        10
+      ]
+    )
+    38
+  )
+
+// On the system stack: the line for a select's look that ran for a task
+// asked to stop, and so took no event.
+fn stopNote(packet: Addr):
+  if rt.setting(int, "lsc.test_clock_hook") == 0: return
+  value = environmentValue(
+    rt.table(
+      uint8,
+      [
+        76
+        83
+        67
+        95
+        83
+        69
+        76
+        69
+        67
+        84
+        95
+        71
+        73
+        86
+        69
+        95
+        66
+        65
+        67
+        75
+        95
+        78
+        79
+        84
+        69
+        0
+      ]
+    )
+  )
+  if value.isNull() or value.load(uint8) != 49: return
+  _ = systemWrite(
+    2
+    rt.table(
+      uint8,
+      [
+        108
+        115
+        99
+        58
+        32
+        97
+        32
+        115
+        101
+        108
+        101
+        99
+        116
+        39
+        115
+        32
+        87
+        97
+        116
+        99
+        104
+        32
+        108
+        111
+        111
+        107
+        32
+        115
+        97
+        119
+        32
+        97
+        32
+        115
+        116
+        111
+        112
+        10
+      ]
+    )
+    38
+  )
+
+// `watchNextTimeout`'s body; with `raw` not null, an event taken leaves its
+// queue record there too.
+fn watchNextKeeping(result: Addr, out: Addr, handle: Addr, milliseconds: int, raw: Addr):
+  packet = rt.frame(uint64, 6)
+  packet.store(Addr, rt.data(handle))
+  packet.offset(8).store(Addr, out)
+  succeed(result, rt.null())
+  start = monoNs()
+  let first = true
+  // Once a read of the clock has failed, it stands for the rest of the
+  // call, whatever a later read gives.
+  let unread = false
+  while true:
+    clearEvent(out)
+    let left = milliseconds
+    if milliseconds > 0:
+      current = monoNs()
+      if start == 0 or current == 0: now unread = true
+      now left = if unread: 0 else: milliseconds.sub(current.sub(start, wrap) / 1000000, wrap)
+    packet.offset(16).store(int32, 0)
+    // Past the deadline, a last look takes an event that waits, with no
+    // pass, so the call ends.
+    packet.offset(20).store(int32, if first or left > 0: 1 else: 0)
+    now first = false
+    got = pollStoppableMs(packet, rt.function(nextPoll), left)
+    if packet.offset(16).load(int32) == 0:
+      // The wait's own read of the clock failed (runtime/streams.lsc,
+      // `clockFailed`), or this call's did and nothing had come.
+      if got == 2 or (got == 0 and unread):
+        clockFailure(result)
+        return
+      if got == 0:
+        message = newString(rt.table(uint8, [116, 105, 109, 101, 100, 32, 111, 117, 116]), 9)
+        result.store(uint64, 1)
+        result.offset(24).store(Addr, message.data)
+        result.offset(32).store(int, message.length)
+        return
+      keepUnlessStopping(packet)
+      if out.load(Addr).isNull():
+        result.store(uint64, 2)
+      elif not raw.isNull():
+        rt.copy(raw, packet.offset(24), 24)
+      return
+    runPass(packet)
+
+// "the monotonic clock could not be read" at `result`, an
+// `OtherIoError`, as runtime/streams.lsc's `clockText`.
+fn clockFailure(result: Addr):
+  message = newString(
+    rt.table(
+      uint8,
+      [
+        116
+        104
+        101
+        32
+        109
+        111
+        110
+        111
+        116
+        111
+        110
+        105
+        99
+        32
+        99
+        108
+        111
+        99
+        107
+        32
+        99
+        111
+        117
+        108
+        100
+        32
+        110
+        111
+        116
+        32
+        98
+        101
+        32
+        114
+        101
+        97
+        100
+      ]
+    )
+    37
+  )
+  result.store(uint64, 1)
+  result.offset(24).store(Addr, message.data)
+  result.offset(32).store(int, message.length)
+
+// A task's pass runs outside the lock: the close waits for its end.
+fn closePoll(packet: Addr) -> int32:
+  watch = packet.load(Addr)
+  if busy(watch): return 0
+  shut(watch)
+  1
+
+// `w.close()`: the watch ends, and each `next` waiting on it, now or
+// later, gives null.
+@export("lsc_watch_close")
+fn watchClose(handle: Addr):
+  packet = rt.frame(uint64, 1)
+  packet.store(Addr, rt.data(handle))
+  pollWait(packet, rt.function(closePoll), 18446744073709551615)

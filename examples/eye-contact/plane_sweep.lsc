@@ -1,0 +1,235 @@
+// Stage 0 of the eight-webcam eye-contact study: rebuild the center view
+// of a light-field grid from a ring of eight outer views, by plane sweep, on
+// the CPU. `ffmpeg` decodes the inputs and encodes the outputs; LightScript
+// reads and writes raw RGB through its pipes.
+//
+// Run from a directory whose `data/` holds `RR_CC.png` for the grid views
+// below, such as the Stanford "Lego Knights" rectified grid. It writes
+// `sweep.png` (the plane sweep) and `mean.png` (the plain average, the
+// baseline with no depth).
+
+// The side of the square working image, in pixels.
+fn side() -> int in 1..4096:
+  256
+
+// One input grid view: its file name, and the direction of its grid offset
+// from the center, so a candidate disparity `k` reads it shifted by
+// `(dx * k, dy * k)`.
+struct Spot:
+  name: str
+  dx: int in -1..1
+  dy: int in -1..1
+
+// One input view: its pixels, and the direction of its grid offset.
+struct View:
+  pixels: Bytes
+  dx: int in -1..1
+  dy: int in -1..1
+
+// An `ffmpeg` run that failed, or gave the wrong number of bytes.
+struct SweepError:
+  message: str
+
+fn load[proc](path: str) -> Bytes | IoError | SweepError:
+  n = side()
+  scale = "scale=" + n.text() + ":" + n.text()
+  p <= proc.start(
+    "/opt/homebrew/bin/ffmpeg"
+    args: [
+      "-v"
+      "error"
+      "-nostdin"
+      "-i"
+      path
+      "-vf"
+      scale
+      "-f"
+      "rawvideo"
+      "-pix_fmt"
+      "rgb24"
+      "pipe:1"
+    ]
+  )
+  child = p!
+  mut out = Bytes.withCapacity(n * n * 3)
+  while chunk <:= child.stdout.read(max: 65536):
+    if chunk:
+      | is IoError: return chunk
+      | else: now out.append(chunk)
+  status <= child.wait()
+  if status is IoError: return status
+  if status != 0: return SweepError(message: "ffmpeg could not decode " + path)
+  if out.length() != n * n * 3:
+    return SweepError(message: path + " decoded to the wrong number of bytes")
+  out
+
+fn save[proc](path: str, pixels: Bytes) -> null | IoError | SweepError:
+  n = side()
+  p <= proc.start(
+    "/opt/homebrew/bin/ffmpeg"
+    args: [
+      "-v"
+      "error"
+      "-y"
+      "-f"
+      "rawvideo"
+      "-pix_fmt"
+      "rgb24"
+      "-s",
+      n.text() + "x" + n.text()
+      "-i"
+      "pipe:0"
+      path
+    ]
+  )
+  child = p!
+  await child.stdin.write(pixels)!
+  now child.stdin.close()
+  status <= child.wait()
+  if status is IoError: return status
+  if status != 0: return SweepError(message: "ffmpeg could not write " + path)
+  null
+
+// Prints a failed load or save, and says whether the run must stop.
+fn failed[log](result: null | IoError | SweepError) -> bool:
+  if result:
+    | is IoError:
+      _ <= log.out(result.message)
+      true
+    | is SweepError:
+      _ <= log.out(result.message)
+      true
+    | else: false
+
+fn clamp(v: int, n: int in 1..4096) -> int in 0..4095:
+  if v < 0: 0 elif v >= n: n - 1 else: v
+
+// The channel `c` of the pixel at `(x, y)`, with the edges extended.
+fn sample(b: Bytes, x: int, y: int, c: int in 0..2) -> int in 0..255:
+  n = side()
+  i = (clamp(y, n) * n + clamp(x, n)) * 3 + c
+  v = b.get(i) ?: 0
+  v.to(int, saturate)
+
+fn main[proc, log, clock]():
+  n = side()
+  spots = [
+    Spot(name: "04_04", dx: -1, dy: -1)
+    Spot(name: "04_08", dx: 0, dy: -1)
+    Spot(name: "04_12", dx: 1, dy: -1)
+    Spot(name: "08_04", dx: -1, dy: 0)
+    Spot(name: "08_12", dx: 1, dy: 0)
+    Spot(name: "12_04", dx: -1, dy: 1)
+    Spot(name: "12_08", dx: 0, dy: 1)
+    Spot(name: "12_12", dx: 1, dy: 1)
+  ]
+  mut views: List<View> = []
+  for spot in spots:
+    b <= load("data/" + spot.name + ".png")
+    if b:
+      | is IoError:
+        _ <= log.out(b.message)
+        return
+      | is SweepError:
+        _ <= log.out(b.message)
+        return
+      | else: now views.push(View(pixels: b, dx: spot.dx, dy: spot.dy))
+  mean = sweep(views, n, 0, 0)
+  r0 <= save("mean.png", mean)
+  if failed(r0).await: return
+  t0 = clock.nowMs()
+  pixel = sweep(views, n, 12, 0)
+  t1 = clock.nowMs()
+  r1 <= save("sweep.png", pixel)
+  if failed(r1).await: return
+  t2 = clock.nowMs()
+  window = sweep(views, n, 12, 2)
+  t3 = clock.nowMs()
+  r2 <= save("sweep_window.png", window)
+  if failed(r2).await: return
+  _ <= log.out("wrote mean.png, sweep.png and sweep_window.png")
+  _ <= log.out("milliseconds for the sweep per pixel, then for the sweep with the window:")
+  _ <= log.out(t1.sub(t0, saturate))
+  _ <= log.out(t3.sub(t2, saturate))
+
+// The plane sweep: for each candidate disparity `k` in `-reach..reach`, the
+// cost of each pixel is the variance of the eight views' samples, summed
+// over a square window of radius `radius`. Each pixel keeps the mean color
+// at its lowest-cost `k`. With `reach` 0, it is the plain mean.
+fn sweep(views: List<View>, n: int in 1..4096, reach: int in 0..64, radius: int in 0..8) -> Bytes:
+  mut best_cost: List<int> = []
+  mut best_color: List<int> = []
+  let i = 0
+  while i < n * n:
+    now best_cost.push(9223372036854775807)
+    now best_color.push(0)
+    now best_color.push(0)
+    now best_color.push(0)
+    now i = i + 1
+  let k = 0 - reach
+  while k <= reach:
+    mut costs: List<int> = []
+    mut colors: List<int> = []
+    let y = 0
+    while y < n:
+      let x = 0
+      while x < n:
+        let cost = 0
+        let c = 0
+        while c < 3:
+          let sum = 0
+          let sum_sq = 0
+          for v in views:
+            s = sample(v.pixels, x + v.dx * k, y + v.dy * k, c)
+            now sum = sum.add(s, saturate)
+            now sum_sq = sum_sq.add(s * s, saturate)
+          // 64 times the variance of the eight samples.
+          now cost = cost.add(
+            sum_sq.mul(8, saturate).sub(sum.mul(sum, saturate), saturate)
+            saturate
+          )
+          now colors.push(sum / 8)
+          now c = c + 1
+        now costs.push(cost)
+        now x = x + 1
+      now y = y + 1
+    summed = boxSum(costs, n, radius)
+    let p = 0
+    while p < summed.length():
+      cost = summed[p]
+      if p < best_cost.length() and cost < best_cost[p]:
+        now best_cost[p] = cost
+        let j = 0
+        while j < 3:
+          q = (p * 3).add(j, saturate)
+          if q < best_color.length(): now best_color[q] = colors.get(q) ?: 0
+          now j = j + 1
+      now p = p + 1
+    now k = k + 1
+  mut out = Bytes.withCapacity(n * n * 3)
+  for v in best_color:
+    now out.push(v.to(uint8, saturate))
+  out
+
+// The sum of `values`, an `n` by `n` image, over the square window of
+// radius `radius` around each pixel, with the edges extended.
+fn boxSum(values: List<int>, n: int in 1..4096, radius: int in 0..8) -> List<int>:
+  if radius == 0: return values
+  mut out: List<int> = []
+  let y = 0
+  while y < n:
+    let x = 0
+    while x < n:
+      let total = 0
+      let dy = 0 - radius
+      while dy <= radius:
+        let dx = 0 - radius
+        while dx <= radius:
+          v = values.get(clamp(y + dy, n) * n + clamp(x + dx, n)) ?: 0
+          now total = total.add(v, saturate)
+          now dx = dx + 1
+        now dy = dy + 1
+      now out.push(total)
+      now x = x + 1
+    now y = y + 1
+  out

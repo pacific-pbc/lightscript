@@ -1,0 +1,557 @@
+// The interface: a connection, Database, and the statements run on it,
+// over vm's seam (vm.lsc), as main.c, legacy.c and vdbeapi.c put
+// sqlite3_open, sqlite3_exec, sqlite3_prepare_v2, sqlite3_step and
+// sqlite3_column_* over the VDBE. docs/api.md has the design. Failures
+// are SqlError values (errors.lsc); results are Rows of Row (row.lsc).
+//
+// A statement runs to its end inside one call, so no statement is ever
+// left half-run, holding its transaction open, by a caller that drops it.
+//
+// This package is pure. An in-memory database, memory(), needs no
+// capability; a database file is opened by the `disk` package, which has
+// `fs`, and comes here through openOn with its Btree.
+import value.{Value, SqlNull, SqlInt, SqlReal, SqlText, SqlBlob}
+import value
+import btree
+import ops
+import parse
+import vm
+import os
+
+// One statement, compiled. tail is where the next one starts in the SQL
+// it came from. A statement can run any number of times; if the schema
+// has changed since it was compiled, it is compiled again as it runs, as
+// sqlite3_prepare_v2's are. The Statement keeps the program it was
+// prepared with, so columns() names its columns, and each later run
+// compiles again (docs/api.md, "Not yet", item 5).
+pub struct Statement:
+  program: ops.Program
+  tail: int
+  // The program's ops split for the loop (vm.splitOf), made once at the
+  // compile, not at each run.
+  split: vm.Split
+  // Whether the connection had triggers off when the program was compiled;
+  // a run compiles it again when the setting has changed since
+  // (sqlite3_db_config expires prepared statements as its flags change).
+  triggers_off: bool
+
+  // The statement's text, from its first token to its last; sqlite3_sql
+  // also keeps the spaces and semicolon after it.
+  fn sql(self) -> str:
+    self.program.sql
+
+  // sqlite3_column_name, for each result column.
+  fn columns(self) -> List<str>:
+    vm.columnNames(self.program)
+
+  // sqlite3_bind_parameter_count.
+  fn paramCount(self) -> int:
+    vm.paramCount(self.program)
+
+  // sqlite3_bind_parameter_name: parameter i (from 1) with its prefix,
+  // or null for a bare ? or one out of range.
+  fn paramName(self, i: int) -> str | null:
+    vm.paramName(self.program, i)
+
+// A connection: sqlite3*. A Database is a value: keep it in one `mut`
+// binding, and call its changing methods with `now`. Once closed, exec,
+// query, prepare, run and runPartial are SQLITE_MISUSE; lastInsertRowid
+// and totalChanges give 0, and inTransaction false.
+pub struct Database:
+  // The engine's connection; null once closed, and while a call holds it
+  // (vm's own pattern, so that it is never copied as it changes).
+  mut db: vm.Db | null
+  // The statement cache: the statements of each SQL text exec and query
+  // ran, compiled, so that SQL run again is not parsed and compiled again
+  // (docs/api.md, "The statement cache"). One entry for each text, its
+  // statements in order. Null until the first, and while a call holds it,
+  // so that it is not copied as it changes.
+  mut cache: Map<str, Script> | null = null
+  // The count of cache lookups, which orders its entries by their last use.
+  mut uses: int = 0
+  // The count of statements the cache gave, compiled, with no compile.
+  mut hits: int = 0
+  // The count of statements the cache holds, over all its texts.
+  mut kept: int = 0
+  // vm.compileStamp(db) as the last call that held the connection left
+  // it: every method that can change the schema or its flags sets it as
+  // it puts the connection back (prepare, runStatement, vacuumInto); seed,
+  // setTime and setProgress change neither.
+  mut stamp: int = 0
+
+  // sqlite3_exec without a callback: each statement of `sql` in turn,
+  // its rows read and dropped, up to the first that fails.
+  fn exec(mut self, sql: str) -> null | SqlError:
+    if self.db == null: return closed()
+    if sql.length() > cacheMaxSql(): return now self.execEach(sql)
+    let sc = now self.takeScript(sql)
+    // The statements as this run compiled them, from the first that was
+    // compiled again (`from`) on; the kept ones before it stand. Once
+    // they would pass cacheMaxStatements, `keep` is false: the text is
+    // not kept, and the rest compile and drop one at a time, as before
+    // the cache.
+    let mut fresh: List<Cached> = []
+    let from = -1
+    let keep = true
+    let done = sc.done
+    let failed: SqlError | null = null
+    let i = 0
+    let at = 0
+    while true:
+      let c: Cached | null = null
+      k = sc.stmts.get(i)
+      if from < 0 and k is Cached and k.stamp == self.stamp:
+        now self.hits = self.hits.add(1, saturate)
+        now c = k
+      elif from < 0 and k == null and sc.done:
+        break
+      else:
+        if from < 0:
+          now from = i
+          // Only reaching the end below marks a compiled run done.
+          now done = false
+        // prepare changes no schema, so the stamp before it is the one
+        // it compiles at.
+        stamp = self.stamp
+        st = now self.prepare(sql, at)
+        if st is SqlError:
+          now failed = st
+          break
+        s = st ?: null
+        if s == null:
+          now done = true
+          break
+        if s is Statement:
+          made = Cached(program: s.program, tail: s.tail, stamp: stamp, split: s.split)
+          if keep and from.add(fresh.length(), saturate) < cacheMaxStatements():
+            now fresh.push(made)
+          elif keep:
+            now keep = false
+            now fresh = []
+          now c = made
+      run = c ?: break
+      r = now self.runStatement(
+        Statement(
+          program: run.program
+          tail: run.tail
+          split: run.split
+          triggers_off: self.triggersOff()
+        ),
+        []
+        false
+      )
+      e = r.error
+      if e is SqlError:
+        now failed = e
+        break
+      now at = run.tail
+      now i = i.add(1, saturate)
+    if from >= 0 and not keep:
+      now self.dropScript(sql)
+      return failed
+    if from >= 0:
+      // A compile from statement `from` on: the kept ones before it, then
+      // this run's. The ones after where it stopped are dropped, and
+      // `done` holds only if it reached the end.
+      kept = sc.stmts.slice(0, from) ?: []
+      now sc = Script(stmts: kept.concat(fresh), done: done, used: sc.used)
+    now self.putScript(sql, sc)
+    failed
+
+  // The one statement in `sql`, run with `params` (params[0] is ?1), and
+  // its rows. SQL after the statement, other than spaces, comments and
+  // semicolons, is SQLITE_MISUSE: use exec for several statements. SQL
+  // with no statement gives no rows.
+  fn query(mut self, sql: str, params: List<Value>) -> Rows | SqlError:
+    if self.db == null: return closed()
+    if sql.length() > cacheMaxSql(): return now self.queryOnce(sql, params)
+    let sc = now self.takeScript(sql)
+    k = sc.stmts.get(0)
+    let c: Cached | null = null
+    if k is Cached and k.stamp == self.stamp:
+      now self.hits = self.hits.add(1, saturate)
+      now c = k
+    elif k == null and sc.done:
+      now self.putScript(sql, sc)
+      return noRows()
+    else:
+      stamp = self.stamp
+      st = now self.prepare(sql, 0)
+      if st is SqlError:
+        now self.putScript(sql, sc)
+        return st
+      if st == null:
+        now self.putScript(sql, Script(stmts: [], done: true, used: sc.used))
+        return noRows()
+      if st is Statement:
+        made = Cached(program: st.program, tail: st.tail, stamp: stamp, split: st.split)
+        // The text after it is parsed once, at a compile: one statement
+        // and the end is the script, done; anything else is kept as its
+        // first statement alone.
+        only = parse.parseOne(sql, st.tail) == null
+        now sc = Script(stmts: [made], done: only, used: sc.used)
+        now c = made
+    now self.putScript(sql, sc)
+    one = c ?: return noRows()
+    // More than one statement: the misuse, as main's query gave it.
+    if not (sc.done and sc.stmts.length() == 1):
+      if parse.parseOne(sql, one.tail) != null:
+        return misuse("query runs one statement: use exec for several")
+    now self.run(
+      Statement(
+        program: one.program
+        tail: one.tail
+        split: one.split
+        triggers_off: self.triggersOff()
+      )
+      params
+    )
+
+  // exec with no cache, as it ran before the cache: SQL longer than
+  // cacheMaxSql.
+  fn execEach(mut self, sql: str) -> null | SqlError:
+    let at = 0
+    while true:
+      st = now self.prepare(sql, at)
+      if st == null: return null
+      if st is SqlError: return st
+      s = st ?: return null
+      r = now self.runStatement(s, [], false)
+      e = r.error
+      if e is SqlError: return e
+      now at = s.tail
+    null
+
+  // query with no cache, as it ran before the cache.
+  fn queryOnce(mut self, sql: str, params: List<Value>) -> Rows | SqlError:
+    st = now self.prepare(sql, 0)
+    if st is SqlError: return st
+    s = st ?: return noRows()
+    more = parse.parseOne(sql, s.tail)
+    if more != null: return misuse("query runs one statement: use exec for several")
+    now self.run(s, params)
+
+  // `sql`'s entry, out of the cache for the caller to change and put back
+  // (putScript), marked used; an empty one when there is none.
+  fn takeScript(mut self, sql: str) -> Script:
+    now self.uses = self.uses.add(1, saturate)
+    c = self.cache
+    if c is Map<str, Script>:
+      hit = c.get(sql)
+      if hit is Script: return Script(...hit, used: self.uses)
+    Script(stmts: [], done: false, used: self.uses)
+
+  // Puts `sql`'s entry back, evicting the least recently used entry first
+  // when it is new and the cache is full. An entry with nothing in it is
+  // not kept.
+  fn putScript(mut self, sql: str, sc: Script):
+    n = sc.stmts.length()
+    if n == 0 and not sc.done: return
+    mut cache = self.cache ?: Map<str, Script>()
+    now self.cache = null
+    old = cache.get(sql)
+    if old is Script and old.stmts.length() == n:
+      // The same statements (a hit, or compiled again in place).
+      now cache[sql] = sc
+      now self.cache = cache
+      return
+    if old is Script:
+      now cache.remove(sql)
+      now self.kept = self.kept.sub(old.stmts.length(), saturate).max(0)
+    if n <= cacheMaxStatements():
+      while (
+        cache.length() > 0
+        and (cache.length() >= cacheCap() or self.kept.add(n, saturate) > cacheMaxStatements())
+      ):
+        gone = evictOldest(mut cache)
+        now self.kept = self.kept.sub(gone, saturate).max(0)
+      now cache[sql] = sc
+      now self.kept = self.kept.add(n, saturate)
+    now self.cache = cache
+
+  // Drops `sql`'s entry, if the cache holds one.
+  fn dropScript(mut self, sql: str):
+    mut cache = self.cache ?: return
+    now self.cache = null
+    old = cache.get(sql)
+    if old is Script:
+      now cache.remove(sql)
+      now self.kept = self.kept.sub(old.stmts.length(), saturate).max(0)
+    now self.cache = cache
+
+  // sqlite3_prepare_v2: the statement at byte `at` of `sql`, or null when
+  // only spaces, comments and semicolons are left.
+  fn prepare(mut self, sql: str, at: int) -> Statement | null | SqlError:
+    mut db = self.db ?: return closed()
+    now self.db = null
+    p = vm.prepare(mut db, sql, at)
+    now self.stamp = vm.compileStamp(db)
+    now self.db = db
+    if p is vm.EngineError: return errorOf(p.code, p.message)
+    prepared = p ?: return null
+    Statement(
+      program: prepared.program
+      tail: prepared.tail
+      split: vm.splitOf(prepared.program)
+      triggers_off: vm.triggersOff(db)
+    )
+
+  // Runs `st` with `params` to its end, and gives its rows. The count of
+  // params must be its paramCount: SQLITE_RANGE otherwise.
+  fn run(mut self, st: Statement, params: List<Value>) -> Rows | SqlError:
+    p = now self.runPartial(st, params)
+    e = p.error ?: return p.rows
+    e
+
+  // As run, but a run that fails partway gives the rows before the error
+  // as well as the error, as a caller of sqlite3_step sees them.
+  // sqllogictest's driver keeps such rows (slt_sqlite.c), so its corpus
+  // expects them.
+  fn runPartial(mut self, st: Statement, params: List<Value>) -> Partial:
+    n = st.paramCount()
+    if params.length() != n:
+      return Partial(
+        rows: noRows()
+        error: Range(
+          code: 25
+          message: f'the statement has ${n} parameters, and ${params.length()} were given'
+        )
+      )
+    now self.runStatement(st, params, true)
+
+  // How many SQL texts the statement cache holds (docs/api.md, "The
+  // statement cache").
+  fn cachedTexts(self) -> int:
+    c = self.cache ?: return 0
+    c.length()
+
+  // How many statements the statement cache holds, over all its texts.
+  fn cachedStatements(self) -> int:
+    self.kept
+
+  // How many statements the statement cache has given, compiled, with no
+  // compile, since the connection opened.
+  fn cacheHits(self) -> int:
+    self.hits
+
+  // sqlite3_last_insert_rowid.
+  fn lastInsertRowid(self) -> int:
+    db = self.db ?: return 0
+    vm.lastInsertRowid(db)
+
+  // sqlite3_total_changes64.
+  fn totalChanges(self) -> int:
+    db = self.db ?: return 0
+    vm.totalChanges(db)
+
+  // The seed of random() and randomblob(): their PRNG starts again from
+  // its first 44 bytes, padded with zeros, as SQLite's does from the
+  // VFS's xRandomness. A new Database is seeded with zeros, so every one
+  // gives the same sequence until it is seeded; disk.openDatabase seeds
+  // from the OS, and disk.randomSeed gives a seed for memory().
+  // `.testctrl prng_seed N` is the 4 bytes of N, little-endian.
+  fn seed(mut self, seed: Bytes):
+    mut db = self.db ?: return
+    now self.db = null
+    vm.seedRandom(mut db, seed)
+    now self.db = db
+
+  fn triggersOff(self) -> bool:
+    db = self.db ?: return false
+    vm.triggersOff(db)
+
+  // Whether triggers fire (SQLITE_DBCONFIG_ENABLE_TRIGGER). Off in a new
+  // Database, unlike SQLite's default: a trigger in a file someone else
+  // made must not run on our first write, so a caller opts in. With them off, an INSERT, UPDATE or DELETE that
+  // a trigger of the table would fire on is refused ("triggers are not
+  // supported yet: name"), and nothing is skipped silently. Statements kept
+  // from before are compiled again. disk.OpenOptions.triggers sets it at
+  // the open.
+  fn setTriggers(mut self, on: bool):
+    mut db = self.db ?: return
+    now self.db = null
+    vm.setTriggers(mut db, on)
+    now self.stamp = vm.compileStamp(db)
+    now self.db = db
+
+  // The time that 'now', CURRENT_TIMESTAMP and their kin read, in
+  // milliseconds since 1970 (clock.nowMs()), as the VFS's
+  // xCurrentTimeInt64 gives it. The package is pure, so a caller with
+  // `clock` sets it; it holds until set again. Before it is set, those
+  // are an error, "no clock", where SQLite's give NULL when the VFS has
+  // no clock (docs/api.md, "Decisions", item 4).
+  fn setTime(mut self, unix_ms: int):
+    mut db = self.db ?: return
+    now self.db = null
+    vm.setTime(mut db, unix_ms.add(210866760000000, saturate))
+    now self.db = db
+
+  // Inside BEGIN ... COMMIT: sqlite3_get_autocommit is 0.
+  fn inTransaction(self) -> bool:
+    db = self.db ?: return false
+    not vm.autocommit(db)
+
+  // sqlite3_progress_handler: `p` is asked every `n` virtual machine ops of
+  // each statement, and a statement it stops ends with SQLITE_INTERRUPT
+  // (Interrupt 9, "interrupted"): an interrupted write rolls back the whole
+  // transaction, as SQLite's does, and an interrupted read leaves it. `n`
+  // below 1, or null, turns it off. The connection closes the handler when
+  // another replaces it and at its own close; on a closed connection, `p`
+  // is closed here. docs/api.md, "Bounding a statement", has the deadline
+  // use.
+  fn setProgress(mut self, n: int, p: os.Progress | null):
+    d = self.db
+    if d is vm.Db:
+      mut db = d
+      now self.db = null
+      vm.setProgress(mut db, n, p)
+      now self.db = db
+    elif p is os.Progress:
+      mut q = p
+      now q.close()
+
+  // sqlite3_close: a transaction still open rolls back, and the database
+  // closes. Closing a closed database does nothing.
+  fn close(mut self):
+    now self.cache = null
+    now self.kept = 0
+    mut db = self.db ?: return
+    now self.db = null
+    vm.close(mut db)
+
+  // VACUUM INTO a Btree the caller opened over the output file
+  // (disk.vacuumInto): it comes back committed, for the caller to close.
+  // On an error the caller closes its own.
+  fn vacuumInto(mut self, into: btree.Btree) -> btree.Btree | SqlError:
+    mut db = self.db ?: return closed()
+    now self.db = null
+    r = vm.vacuumInto(mut db, into)
+    now self.stamp = vm.compileStamp(db)
+    now self.db = db
+    if r is vm.EngineError: return errorOf(r.code, r.message)
+    r
+
+  // What VACUUM INTO gives before it opens its output, as
+  // sqlite3RunVacuum does: closed, inside a transaction, or null when it
+  // can go on (disk.vacuumInto).
+  fn vacuumRefused(self) -> SqlError | null:
+    db = self.db ?: return closed()
+    r = vm.vacuumRefused(db)
+    if r is vm.EngineError: return errorOf(r.code, r.message)
+    null
+
+  // Steps a run of `st` to its end or its first error. Its rows are kept
+  // if `keep`.
+  fn runStatement(mut self, st: Statement, params: List<Value>, keep: bool) -> Partial:
+    mut db = self.db ?: return Partial(rows: noRows(), error: closed())
+    now self.db = null
+    // A statement prepared under the other trigger setting is compiled
+    // again, as a run does when the schema has changed.
+    let program = st.program
+    let split = st.split
+    if st.triggers_off != vm.triggersOff(db):
+      p = vm.prepare(mut db, st.program.sql, 0)
+      if p is vm.EngineError:
+        now self.stamp = vm.compileStamp(db)
+        now self.db = db
+        return Partial(rows: noRows(), error: errorOf(p.code, p.message))
+      again = p ?: null
+      if again is vm.Prepared:
+        now program = again.program
+        now split = vm.splitOf(again.program)
+    mut run = vm.startSplit(program, split, params)
+    ran = vm.runAll(mut db, mut run, keep)
+    rows = ran.rows.map(v => Row(values: v))
+    let changes = 0
+    let failed: SqlError | null = null
+    o = ran.out
+    if o is vm.Done: now changes = o.changes
+    if o is vm.EngineError: now failed = errorOf(o.code, o.message)
+    vm.finish(mut db, run)
+    now self.stamp = vm.compileStamp(db)
+    now self.db = db
+    Partial(
+      rows: Rows(columns: vm.columnNames(run.program), rows: rows, changes: changes)
+      error: failed
+    )
+
+// One SQL text's entry in the statement cache: its statements, compiled,
+// in order (stmts[i + 1] starts at stmts[i].tail); `done` when they are
+// all of its statements, nothing but spaces, comments and semicolons
+// after the last; and the lookup count of its last use.
+struct Script:
+  stmts: List<Cached>
+  done: bool
+  used: int
+
+// A statement in the statement cache: its program and tail as prepare
+// gives them, and the vm.compileStamp it was compiled at. It is used only
+// at that stamp.
+struct Cached:
+  program: ops.Program
+  tail: int
+  stamp: int
+  split: vm.Split
+
+// Drops the least recently used entry, and gives how many statements it
+// held.
+fn evictOldest(mut cache: Map<str, Script>) -> int:
+  let oldest = ""
+  let at = 9223372036854775807
+  let n = 0
+  for k, v in cache:
+    if v.used < at:
+      now oldest = k
+      now at = v.used
+      now n = v.stmts.length()
+  if at == 9223372036854775807: return 0
+  now cache.remove(oldest)
+  n
+
+// The cache's limits. They protect memory: each kept statement holds its
+// compiled program and its split ops, about 4.7 KB together for a short
+// INSERT (about 2.6 KB and 2.1 KB, by RSS on the bench, Nov 26), and each
+// text its SQL. Without them a program that runs ever-new SQL (values
+// written into the text, not bound as parameters) would grow the cache
+// without end. The cache holds at most 64 texts (cacheCap) and 128
+// statements over all of them (cacheMaxStatements): about 0.6 MB when
+// they are short INSERTs, more for longer programs, since the limits
+// count statements, not their size. A new text that would pass either
+// evicts the texts used least recently until it fits, and an evicted
+// text is compiled again if it runs again. A text longer than 8 KiB
+// (cacheMaxSql) or with more than 128 statements (a long script of
+// INSERTs, a migration, a dump) is not kept at all, and runs as it did
+// before the cache, each statement compiled as exec reaches it.
+fn cacheCap() -> int:
+  64
+
+fn cacheMaxSql() -> int:
+  8192
+
+fn cacheMaxStatements() -> int:
+  128
+
+// A run that may have failed partway: the rows before the error, and the
+// error, null when it ran to its end.
+pub struct Partial:
+  rows: Rows
+  error: SqlError | null
+
+fn noRows() -> Rows:
+  Rows(columns: [], rows: [], changes: 0)
+
+// An empty database in memory: SQLite's ":memory:". It needs no
+// capability.
+pub fn memory() -> Database | SqlError:
+  openOn(btree.memory(btree.OpenFlags(omit_journal: false, single: true, unordered: false)))
+
+// A connection on `main`, a Btree the caller opened: how the `disk`
+// package opens a file, with the Btree over its pager. The schema is read
+// now, so a file that is not a database fails here.
+pub fn openOn(main: btree.Btree) -> Database | SqlError:
+  db = vm.newDb(main)
+  if db is vm.EngineError: return errorOf(db.code, db.message)
+  Database(db: db, stamp: vm.compileStamp(db))
+
+fn closed() -> SqlError:
+  misuse("the database is closed")

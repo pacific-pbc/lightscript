@@ -1,0 +1,2200 @@
+// The run-time half of `json.encode<T>(value)` and `json.decode<T>(text)`
+// (stdlib S1-21). lsc writes an encoder and a decoder for each type that a
+// program names this way, at link time, as functions
+// of this package that call the ones below. Only
+// `DecodeError` and `Problem` are `pub`: a program
+// reaches the rest only through `encode` and `decode`.
+//
+// A decode does not stop at the first problem: each reader below adds what
+// it found wrong to a `TypedSink` and gives `TypedBad`, and the decoder of
+// the value that holds it goes on with the next member or item. So a
+// `DecodeError` lists every problem of the text, the first 100 in full.
+// A problem's `path` is a JSON Pointer to the value, and its `message`
+// starts with the value's JSONPath, as in `$.items[3].name: expected a
+// string, found a number`. `at` is the value's byte offset in the text: a
+// key's for an unknown field, the object's for a missing one.
+//
+// lib/json imports no other package, so that a vendored copy of it stays
+// one folder: `Bytes` are base64 by the built-ins `b.base64()` and
+// `Bytes.fromBase64(s)` (S2-10), standard alphabet and `=` padding.
+
+// The text the encoders write, with the first failure, which sticks.
+// `depth` counts the containers open, which may not pass 512, as `parse`
+// allows. The encoders append to `text` and change `depth` with field
+// writes of their own (json_codec.lsc, `codecEncoder`, `codecEnter` and
+// `codecFieldWrites`), apart from the float, bytes and raw writers below:
+// natively `now out.text = out.text + chunk` grows the one buffer in
+// place, and on node it passes no `mut self` box per write.
+struct TypedOut:
+  text: str
+  depth: int
+  failure: JsonError | null
+  // The JSONPath and offset of the outermost `Secret` being written, ""
+  // outside one: a failure inside it is told at it, with no inner path,
+  // offset or value, as `json.decode` tells a problem inside one.
+  secret: str = ""
+  secret_at: int = 0
+  // The deepest a `Raw` member's containers reached, counting those
+  // around it, as `outRaw` wrote it: its depth plus its proof's, or plus
+  // what `outRaw`'s own check of its text found. A `json.encodeRaw<T>` entry
+  // proves its text with it (json_codec.lsc, `codecRawBound`).
+  raw_deepest: int = 0
+
+  fn outAppend(mut self, chunk: str):
+    let text = self.text
+    now self.text = ""
+    now text = text + chunk
+    now self.text = text
+
+  // The failure at the end of the text so far: its path is the value that
+  // would go there.
+  fn outFail(mut self, detail: str):
+    if self.failure != null: return
+    if self.secret != "":
+      now self.failInSecret("", self.insideSecret() + "a value could not be written")
+      return
+    at = self.text.length()
+    path = jsonPathAt(self.text, at)
+    now self.failure = JsonError(at: at, message: path + ": " + detail, path: path)
+
+  // A container that does not open: the failure past 512 of them, unless
+  // one stuck already. An encoder opens one with field writes of its own
+  // (json_codec.lsc, `codecEnter`): it stops, and calls this, where
+  // `failure` is set or `depth` is 512 already, and else adds one to
+  // `depth`, and takes it away again at the container's end.
+  fn outTooDeep(mut self):
+    if self.failure != null: return
+    now self.outFail("nesting depth exceeds 512")
+
+  fn outFloat(mut self, value: float64):
+    text = number(value)
+    if text is JsonError:
+      now self.outFail("a JSON number is finite, and this float is " + value.text())
+      return
+    now self.outAppend(text)
+
+  // A float32 as its own shortest text, `0.1` rather than the float64
+  // `0.10000000149011612`: either reads back as the same float32.
+  fn outFloat32(mut self, value: float32):
+    if not value.isFinite():
+      now self.outFail("a JSON number is finite, and this float is " + value.text())
+      return
+    text = value.text()
+    now self.outAppend(
+      if text.endsWith(".0"): text.slice(0, text.length().sub(2, saturate)) ?: text else: text
+    )
+
+  fn outBytes(mut self, value: Bytes):
+    now self.outAppend("\"" + value.base64() + "\"")
+
+  // A `Raw`'s bytes, unchanged, once they hold one JSON value that fits in
+  // the depth left, as `JsonWriter.raw` checks them, and, where they hold an
+  // object, no object in them repeats a key, so encode never writes what
+  // `json.decode` of the same type refuses; else the failure at its place,
+  // which quotes none of the bytes. `Raw.of` and a decode check both already,
+  // but a program can write a `mut` binding's `source` (fields are not
+  // read-only), so encode checks again unless `source` is still the text
+  // `Raw.of` or a `json.encodeRaw<T>` entry proved and the proof's depth fits
+  // the depth left (`Raw.proof`): the depth around the value is known only
+  // here.
+  // The check is one pass that builds no document
+  // (`jsonRawFitsUniqueWith`, which also gives the depth it found); only a
+  // refused text is scanned again, to say why.
+  fn outRaw(mut self, value: Raw):
+    if self.failure != null: return
+    text = value.source
+    left = 512.sub(self.depth, saturate)
+    // What `Raw.of` or an `encodeRaw` entry proved, while `source` is still
+    // the text it proved it
+    // of: one compare of the bytes, no scan.
+    if proof := value.proof:
+      if proof.deepest <= left and text == proof.text:
+        now self.outAppend(text)
+        reached = self.depth.add(proof.deepest, saturate)
+        if reached > self.raw_deepest: now self.raw_deepest = reached
+        return
+    mut keyset = jsonKeySet()
+    checked = jsonRawFitsUniqueWith(text, left, mut keyset)
+    if checked:
+      now self.outAppend(text)
+      reached = self.depth.add(keyset.deepest, saturate)
+      if reached > self.raw_deepest: now self.raw_deepest = reached
+      return
+    if not jsonRawFits(text, left):
+      now self.outFail("expected one JSON value within the nesting depth left (512 in all)")
+      return
+    now self.outFail("expected one JSON value whose objects repeat no key")
+
+  // The encoder starts a `Secret`'s value: true where it is the outermost,
+  // which `outLeaveSecret` then closes.
+  fn outEnterSecret(mut self) -> bool:
+    if self.secret != "": return false
+    at = self.text.length()
+    now self.secret = jsonPathAt(self.text, at)
+    now self.secret_at = at
+    true
+
+  fn outLeaveSecret(mut self, entered: bool):
+    if entered: now self.secret = ""
+
+  // "inside it, " where the value being written is inside the open secret,
+  // "" where it is the secret's own value, as decode words the two.
+  fn insideSecret(self) -> str:
+    if self.text.length() != self.secret_at: "inside it, " else: ""
+
+  // The failure inside the secret being written, at it: `detail` names no
+  // place, key or value inside it.
+  // `lead` starts the message, as `check_failed: ` does a check's.
+  fn failInSecret(mut self, lead: str, detail: str):
+    if self.failure != null: return
+    path = self.secret
+    now self.failure = JsonError(
+      at: self.secret_at
+      message: lead + path + ": " + detail
+      path: path
+    )
+
+  // A model's `@check` on field `field`, whose JSON name it is, refused
+  // the value about to be written: the failure,
+  // at the field's JSONPath, says `check_failed: ` and the check's
+  // `expected` text.
+  fn outCheck(mut self, field: str, expected: str):
+    if self.failure != null: return
+    if self.secret != "":
+      now self.failInSecret("check_failed: ", "inside it, its check refused a value")
+      return
+    at = self.text.length()
+    path = jsonPathAt(self.text, at) + jsonPathKey(field)
+    now self.failure = JsonError(
+      at: at
+      message: "check_failed: " + path + ": expected " + expected
+      path: path
+    )
+
+  // A model's `@check` on the member at position `index` of a `shape:
+  // array` struct, field `name`, refused the value about to be written:
+  // `outCheck`'s failure at the
+  // position's JSONPath, whose message adds the field's name.
+  fn outCheckAt(mut self, index: int, name: str, expected: str):
+    if self.failure != null: return
+    if self.secret != "":
+      now self.failInSecret("check_failed: ", "inside it, its check refused a value")
+      return
+    at = self.text.length()
+    path = jsonPathAt(self.text, at) + "[" + index.text() + "]"
+    now self.failure = JsonError(
+      at: at
+      message: "check_failed: " + path + typedLabel(name) + ": expected " + expected
+      path: path
+    )
+
+  // A model's struct `@check` refused the value about to be written, at
+  // `refusal.path`, a JSON Pointer inside it. Only its first step is told,
+  // and only where it names one of the struct's declared `fields` (JSON
+  // names, or in a `shape: array` struct, `positional`, the fields' names
+  // by position), since there is no text yet to resolve a later step in;
+  // any other path is told at the struct, a malformed one with a note that
+  // quotes nothing of it.
+  fn outRefusal(mut self, refusal: Refusal, fields: List<str>, positional: bool):
+    if self.failure != null: return
+    if self.secret != "":
+      // At the secret's own value, as a `Secret<Pin>` whose check refuses
+      // at `""` or at a path that is no JSON Pointer (told at the struct
+      // itself), it is told at the secret, as decode tells it.
+      inside = if refusal.path == "" or typedPointerBad(refusal.path):
+        self.insideSecret()
+      else:
+        "inside it, "
+      now self.failInSecret("check_failed: ", inside + "its check refused a value")
+      return
+    at = self.text.length()
+    let path = jsonPathAt(self.text, at)
+    let label = ""
+    note = if typedPointerBad(refusal.path): typedPointerNote() else: ""
+    step = typedFirstStep(refusal.path, fields, positional)
+    if step >= 0:
+      if positional:
+        now path = path + "[" + step.text() + "]"
+        now label = typedLabel(fields.get(step) ?: "")
+      else:
+        now path = path + jsonPathKey(fields.get(step) ?: "")
+    now self.failure = JsonError(
+      at: at
+      message: "check_failed: " + path + label + ": expected " + refusal.expected + note
+      path: path
+    )
+
+  // `outRefusal` for a struct whose fields named in `secrets` (by JSON
+  // name, or by position in a `shape: array` struct) hold a `Secret`: a
+  // refusal whose path points into one is told at that field, with no
+  // inner path and not the check's own text.
+  fn outRefusalIn(
+    mut self
+    refusal: Refusal
+    secrets: List<str>
+    fields: List<str>
+    positional: bool
+  ):
+    if self.failure != null: return
+    if self.secret == "" and not typedPointerBad(refusal.path) and refusal.path != "":
+      parts = refusal.path.split("/")
+      first = (parts.get(1) ?: "").replace("~1", "/").replace("~0", "~")
+      if secrets.contains(first):
+        at = self.text.length()
+        // In a `shape: array` struct, `secrets` are positions.
+        step = if positional: "[" + first + "]" else: jsonPathKey(first)
+        path = jsonPathAt(self.text, at) + step
+        inside = if parts.length() > 2: "inside it, " else: ""
+        now self.failure = JsonError(
+          at: at
+          message: "check_failed: " + path + ": " + inside + "its check refused a value"
+          path: path
+        )
+        return
+    now self.outRefusal(refusal, fields, positional)
+
+  // The text in a block of its own length. The encoders grow `text` by
+  // appends, and an append that runs out of room doubles the buffer
+  // (compiler/lsc2/lower_strings.lsc, `appendedText`), so the finished
+  // text has up to as much room again unused, and `compact()` keeps such
+  // a text as it is (a block of at most about twice its bytes,
+  // runtime/strings.lsc `roomFits`). A caller that kept what
+  // `encode` gave, or the values it decoded from it, whose strings share
+  // its block, kept that room too: 20,000 texts of about 350 bytes took
+  // 12.8 MB, against 8.6 MB for the same texts written with `+`.
+  // `repeat(1)` writes the text once into a new block of exactly its
+  // length (runtime/strings.lsc, `stringRepeat`), and the grown one is
+  // freed: 8.8 MB, for about 2% more time an encode.
+  fn outFinish(self) -> str | JsonError:
+    failure = self.failure
+    if failure != null: return failure
+    self.text.repeat(1)
+
+// `text`, compact JSON as encode writes it, with a space after each `,`
+// and `:` outside a string: what `json.encode<T>(value, spaced: true)`
+// gives, for text a person reads, or the `", "` and `": "` that hand-written
+// JSON had (a pass after the encoder
+// rather than a second emit; tool paths, not hot ones). A string's
+// contents, escaped quotes included, are left as they are. A `json.Raw`
+// member's bytes get the same treatment: a separator already followed by
+// whitespace (a Raw decoded from spaced or indented text) gets no second
+// space, and a compact one gets its space, so `{"a": 1}` and `{"a":1}`
+// both come out as `{"a": 1}`.
+fn typedSpaced(text: str) -> str:
+  mut out: List<str> = []
+  let quoted = false
+  let escaped = false
+  let pending = false
+  for ch in text.chars():
+    if pending:
+      now pending = false
+      if ch != " " and ch != "\n" and ch != "\t" and ch != "\r": now out.push(" ")
+    now out.push(ch)
+    if quoted:
+      if escaped:
+        now escaped = false
+      elif ch == "\\":
+        now escaped = true
+      elif ch == "\"":
+        now quoted = false
+    elif ch == "\"":
+      now quoted = true
+    elif ch == "," or ch == ":":
+      now pending = true
+  if pending: now out.push(" ")
+  out.join("")
+
+// `text`, JSON as encode writes it, laid out as Python's
+// `json.dumps(value, indent=n)` lays it out: a newline and `n` more spaces
+// after each `{` or `[`, a newline at the level before each `}` or `]`,
+// `,` at a line's end, `: ` between a key and its value, and an empty `{}`
+// or `[]` kept on one line. A string's contents are left as they are.
+// Whitespace outside strings is dropped first, so a `json.Raw` member,
+// spaced or indented as it came, is laid out the same way. `n` below 0
+// counts as 0 (each value on its own line, none indented).
+fn typedIndented(text: str, n: int) -> str:
+  step = if n > 0: " ".repeat(n) else: ""
+  cs = [for c in text.chars(): c]
+  mut out: List<str> = []
+  let quoted = false
+  let escaped = false
+  let depth = 0
+  let i = 0
+  while i < cs.length():
+    ch = cs.get(i) ?: ""
+    now i = i.add(1, saturate)
+    if quoted:
+      now out.push(ch)
+      if escaped:
+        now escaped = false
+      elif ch == "\\":
+        now escaped = true
+      elif ch == "\"":
+        now quoted = false
+      continue
+    if ch == " " or ch == "\n" or ch == "\t" or ch == "\r": continue
+    if ch == "\"":
+      now quoted = true
+      now out.push(ch)
+    elif ch == "{" or ch == "[":
+      // An empty object or list stays `{}` or `[]`.
+      let j = i
+      while j < cs.length() and [" ", "\n", "\t", "\r"].contains(cs.get(j) ?: ""):
+        now j = j.add(1, saturate)
+      close = if ch == "{": "}" else: "]"
+      if (cs.get(j) ?: "") == close:
+        now out.push(ch + close)
+        now i = j.add(1, saturate)
+      else:
+        now depth = depth.add(1, saturate)
+        now out.push(ch + "\n" + step.repeat(depth))
+    elif ch == "}" or ch == "]":
+      now depth = if depth > 0: depth.sub(1, saturate) else: 0
+      now out.push("\n" + step.repeat(depth) + ch)
+    elif ch == ",":
+      now out.push(",\n" + step.repeat(depth))
+    elif ch == ":":
+      now out.push(": ")
+    else:
+      now out.push(ch)
+  out.join("")
+
+// `text`, a finite float's shortest round-trip text as `.text()` gives it
+// (`2.0`, `0.1`, or with an exponent), laid out as serde_json lays out a
+// float64: the ryu crate's `format64`, as serde_json's `to_string` writes
+// an `f64`. `serdeNumber` (writer.lsc) gives it; every other writer keeps
+// `number`'s text. With the digits `d` (no leading or trailing zeros, `n`
+// of them) and `k` the place of the decimal point (the value is 0.d times
+// 10^k):
+// - 0 <= k - n and k <= 16: the digits, `k - n` zeros, `.0` (`2.0`,
+//   `100.0`, `1234567890123456.0`);
+// - 0 < k <= 16: the digits with the point inside (`12.34`);
+// - -5 < k <= 0: `0.`, `-k` zeros, the digits (`0.001234`);
+// - else one digit: `1e16`, `1e-7`; else `1.234e33`, `1.5e-7`.
+// A `-` stays in front; `-0.0` is `-0.0`.
+fn typedFloatText(text: str) -> str:
+  let rest = text
+  let sign = ""
+  if rest.startsWith("-"):
+    now sign = "-"
+    now rest = rest.slice(1, rest.length()) ?: rest
+  // The exponent, where the text has one.
+  let exp10 = 0
+  parts = rest.replace("E", "e").split("e")
+  if parts.length() == 2:
+    now rest = parts.get(0) ?: rest
+    e = int.parse((parts.get(1) ?: "0").replace("+", ""))
+    if e is int: now exp10 = e
+  // The digits around the point.
+  halves = rest.split(".")
+  whole = halves.get(0) ?: ""
+  fraction = halves.get(1) ?: ""
+  let digits = whole + fraction
+  let k = whole.length().add(exp10, saturate)
+  // No leading zeros: each one moves the point left.
+  let lead = 0
+  while lead < digits.length() and (digits.slice(lead, lead.add(1, saturate)) ?: "") == "0":
+    now lead = lead.add(1, saturate)
+  if lead == digits.length(): return sign + "0.0"
+  now digits = digits.slice(lead, digits.length()) ?: digits
+  now k = k.sub(lead, saturate)
+  let end = digits.length()
+  while end > 1 and (digits.slice(end.sub(1, saturate), end) ?: "") == "0":
+    now end = end.sub(1, saturate)
+  now digits = digits.slice(0, end) ?: digits
+  n = digits.length()
+  if k >= n and k <= 16: return sign + digits + "0".repeat(k.sub(n, saturate)) + ".0"
+  if k > 0 and k <= 16:
+    return sign + (digits.slice(0, k) ?: digits) + "." + (digits.slice(k, n) ?: "")
+  if k > -5 and k <= 0: return sign + "0." + "0".repeat(0.sub(k, saturate)) + digits
+  shown = k.sub(1, saturate).text()
+  if n == 1: return sign + digits + "e" + shown
+  sign + (digits.slice(0, 1) ?: digits) + "." + (digits.slice(1, n) ?: "") + "e" + shown
+
+fn typedOut() -> TypedOut:
+  TypedOut(text: "", depth: 0, failure: null)
+
+// The text a sure encode writes: `json.encode<T>` of a type that holds no
+// float, no `Raw` and no `@check`, nested at most 512 deep and not holding
+// itself, whose entry gives `str`. Its encoders (json_codec.lsc,
+// `codecEncoder` with `sure`, `typedEncodeSure<n>`) write strings, ints and
+// bools with field writes, as `TypedOut`'s do, and Bytes with `outBytes`. It
+// has no failing writer and no `failure`: an encoder of a float, a `Raw` or a
+// `@check` written against it does not compile, so a type wrongly taken as
+// sure fails lsc's own build rather than writing partial text. It keeps no
+// depth: json_codec.lsc's `codecEmitSure` refuses a type nested past 512 or
+// holding itself, and the link with it, so no program builds with such an
+// encoder.
+struct TypedSureOut:
+  text: str
+
+  fn outAppend(mut self, chunk: str):
+    let text = self.text
+    now self.text = ""
+    now text = text + chunk
+    now self.text = text
+
+  fn outBytes(mut self, value: Bytes):
+    now self.outAppend("\"" + value.base64() + "\"")
+
+  // The text, in a block of its own length (`TypedOut.outFinish`).
+  fn outText(self) -> str:
+    self.text.repeat(1)
+
+fn typedSureOut() -> TypedSureOut:
+  TypedSureOut(text: "")
+
+// What `json.decode<T>(text)` gives when `text` does not hold a `T`:
+// every problem the decode found. `object` is the model the call reads,
+// `T` as the program writes it (`BuildResult`, `models.Item`,
+// `List<Item>`), so a program that decodes several can tell which one
+// refused the text. `message` is the first
+// problem's, with how many more there are; `at` is the first problem's
+// byte offset. `problems` holds the first 100 in the order of the text (a
+// missing field at its object's start, before the problems of its
+// members), and `more` counts the rest.
+pub error struct DecodeError:
+  object: str
+  message: str
+  at: int
+  problems: List<Problem>
+  more: int
+
+  // The HTTP status of an RFC 9457 response to text with these problems:
+  // 400 when the text is not JSON (RFC 9110 section 15.5.1), else 422,
+  // since the text is JSON that does not hold a `T` (section 15.5.21).
+  fn status(self) -> int:
+    for p in self.problems:
+      if p.code == "invalid_json": return 400
+    422
+
+  // The problems as a JSON array, for the `problems` member of an RFC
+  // 9457 problem document: each is `{"path", "code", "expected", "got"}`,
+  // the Catalog standard's shape, with no `got` when it is `""`.
+  fn problemsJson(self) -> str:
+    mut items: List<str> = []
+    for p in self.problems:
+      // allow: hand-json: the codec's own run-time half cannot encode through the codec it implements
+      let item = "{\"path\":" + quote(p.path) + ",\"code\":" + quote(p.code)
+      // allow: hand-json: the codec's own run-time half cannot encode through the codec it implements
+      now item = item + ",\"expected\":" + quote(p.expected)
+      if p.got != "":
+        // allow: hand-json: the codec's own run-time half cannot encode through the codec it implements
+        now item = item + ",\"got\":" + quote(p.got)
+      now items.push(item + "}")
+    "[" + items.join(",") + "]"
+
+// One thing wrong with a decoded text.
+// 1. `path`: the value's JSON Pointer (RFC 6901), as in `/items/3/qty`;
+//    `""` is the whole text. A missing field's is where it would be.
+// 2. `at`: the value's byte offset in the text: a key's for an unknown
+//    field, the object's for a missing one.
+// 3. `code`: what kind of problem, for a program or a client to test:
+//    `invalid_json`, `duplicate_key`, `wrong_type`, `out_of_range` (a
+//    tag that names no member of a union too), `invalid_format`,
+//    `missing_field` or `unknown_field`; and for a model's rules:
+//    `written_default` (`@wire(omit:)`),
+//    `partial_group` (`@wire(group:)`), `too_large` and `too_deep`
+//    (`@wire(max_bytes:)` and `max_depth:`) and `check_failed`
+//    (`@check`); and `item_dropped`, a warning, never an error, for an
+//    item `@wire(items: lenient)` dropped, and `member_ignored`, a
+//    warning too, for a `@wire(bad: absent)` member whose value was of
+//    another JSON type, or a `@wire(bad: null)` member written as
+//    `null`, read as absent: only `decode`'s `warnings:` list
+//    gets either.
+// 4. `expected`: what the type takes there, as in `an int in 0..100`;
+//    `no field of this name` for an unknown field.
+// 5. `got`: the JSON kind the text has there, as `doc.kind` names it
+//    (`null`, `bool`, `number`, `string`, `list`, `object`), never the
+//    value, as the Catalog standard has it; `""` for a missing or unknown
+//    field and for text that is not JSON.
+// 6. `message`: the JSONPath and the problem in words, as in
+//    `$.items[3].qty: expected an int in 0..100, found a number out of
+//    range`. It names no value either.
+pub struct Problem:
+  path: str
+  at: int
+  code: str
+  expected: str
+  got: str
+  message: str
+
+// What a model's struct `@check` function gives for a value it refuses:
+// `path`, a JSON Pointer relative to the struct (`""` for the struct
+// itself, `/end_ms` for a field), and `expected`, a noun phrase for what
+// the rule accepts there, as "an end after the start", which the problem's
+// `expected` and message carry. `json.decode` makes it a `check_failed`
+// problem, and `json.encode` a `JsonError` whose message starts
+// `check_failed: `. `expected` is a string literal or a constant whose
+// value is one, which the compiler checks, and `path` is told only as far
+// as it names one of the struct's declared fields, then, on decode, places
+// in the text read (`typedRefusal`, `TypedOut.outRefusal`), so neither can
+// carry a value the check computed.
+pub struct Refusal:
+  path: str
+  expected: str
+
+// One member of a struct as its codecs read and write it, as
+// `json.fields<T>()` gives them, one per field in the order declared.
+// A constant lsc writes for `T` beside its
+// codecs, from the same facts, so it can't drift from what `decode` and
+// `encode` do.
+// 1. `name`: the member's JSON name (`@wire("...")`, or the field's name
+//    in the struct's `case:`); in a `shape: array` struct, its position,
+//    as `"0"`.
+// 2. `field`: the field's name in LightScript.
+// 3. `omit`: `"default"` or `"null"` for its `@wire(omit:)`, else `""`.
+// 4. `group`: its `@wire(group:)`, else `""`.
+// 5. `required`: whether the struct's own strict read, as a root, refuses
+//    the member absent: it has no initializer and is not `T | null`, or
+//    the struct says `@wire(absent: reject)` and the field has no
+//    `omit:`. A lenient read (`nested: lenient`, `read: lenient`) is not
+//    in it, so a struct that says `@wire(read: lenient)`, which every
+//    read of it reads leniently, still gives its strict read here: what
+//    it requires as written, not what a decode of it refuses.
+// 6. `secret`: whether the field holds a `Secret` (`Secret<T>`, or a
+//    `List`, `Map` or `| null` of one), which `encode` leaves out unless
+//    the struct says `@wire(secrets: send)`.
+pub struct Field:
+  name: str
+  field: str
+  omit: str
+  group: str
+  required: bool
+  secret: bool
+
+// One JSON value kept as its exact bytes, for a field the program carries
+// and never reads. `json.Raw.of(text)` is the one way to make one: it
+// takes the text without the JSON whitespace around it, so `Raw.of(" 1 ")`
+// holds `1`, and refuses a text that is not one JSON value or holds an
+// object that repeats a key (`json.decode` refuses one), with a
+// `JsonError` that gives a byte offset and quotes none of the text.
+// `.text()` gives the bytes back. As a field, `json.decode` keeps the
+// member's value's bytes as the text has them, whitespace inside it
+// included, and `json.encode` writes them unchanged, after checking they
+// are one value that fits in the nesting depth left at their place and
+// repeats no key (`TypedOut.outRaw`): a program can still write a `mut`
+// binding's `source`, since fields are not read-only, so encode checks in
+// full unless `source` is still the text `Raw.of` or `json.encodeRaw<T>`
+// proved (`Raw.proof`). A `json.Raw | null` field reads a member that is
+// `null` as `null`, not as a `Raw` holding `null`. To read into one,
+// `json.parse(raw.text())`.
+pub struct Raw:
+  source: str
+  // What `Raw.of`, or a `json.encodeRaw<T>` entry through
+  // `typedRawProven`, proved of its text (`RawProof`), or null. Encode
+  // skips its scan while `source` still equals the proof's text and the
+  // proof's depth fits the depth left (`TypedOut.outRaw`); a program that
+  // writes `source`, or copies in another `Raw`'s proof, gets the full
+  // check, as before. Nothing else reads it.
+  proof: RawProof | null = null
+
+  // Outside the struct, `Raw(...)` calls this, which takes a text only
+  // lsc/json makes (`RawText`), so no literal builds a `Raw`; `of`, a
+  // decode and the `encodeRaw` entries (`typedRawProven`) make one.
+  // Writing `source` through a `mut` binding is still
+  // possible, which `TypedOut.outRaw` checks on encode.
+  fn new(checked: RawText) -> Raw:
+    if checked.deepest < 0: return Self(source: checked.source)
+    Self(source: checked.source, proof: RawProof(text: checked.source, deepest: checked.deepest))
+
+  fn of(text: str) -> Raw | JsonError:
+    bytes = text.bytes()
+    let start = 0
+    let end = bytes.length()
+    while start < end and typedJsonSpace(jsonByte(bytes, start)):
+      now start = start.add(1, saturate)
+    while end > start and typedJsonSpace(jsonByte(bytes, end.sub(1, saturate))):
+      now end = end.sub(1, saturate)
+    trimmed = text.slice(start, end) ?: ""
+    // One pass that builds no document; only a refused text is parsed, to
+    // say where.
+    mut keyset = jsonKeySet()
+    ok = jsonRawFitsUniqueWith(trimmed, 512, mut keyset)
+    if ok: return Self(source: trimmed, proof: RawProof(text: trimmed, deepest: keyset.deepest))
+    parsed = parse(trimmed)
+    if parsed is JsonError:
+      return JsonError(
+        at: parsed.at.add(start, saturate)
+        message: "json.Raw: not one JSON value: " + parsed.message
+        path: ""
+      )
+    unique = jsonUniqueKeys(parsed)
+    if unique is JsonError:
+      return JsonError(
+        at: unique.at.add(start, saturate)
+        message: (
+          "json.Raw: an object repeats a key, at byte "
+          + unique.at.add(start, saturate).text()
+        )
+        path: ""
+      )
+    Self(source: trimmed)
+
+  fn text(self) -> str:
+    self.source
+
+  // Two `Raw`s are equal when their bytes are: what `of` proved of one
+  // (`proof`) is not part of its value.
+  fn equals(self, other: Raw) -> bool:
+    self.source == other.source
+
+  fn hash(self, mut into: Hasher):
+    now into.add(self.source)
+
+// A text `Raw.of` or a decode checked, or an `encodeRaw` entry proved
+// (`typedRawProven`), which only lsc/json makes, so no other package
+// builds a `Raw` with a literal (`Raw.new`). `deepest`, when not -1, is
+// what an encoder proved of it (`typedRawProven`): `new` keeps
+// it as the `Raw`'s proof.
+struct RawText:
+  source: str
+  deepest: int = -1
+
+// A `json.encodeRaw<T>(value)` entry's `Raw` (json_codec.lsc,
+// `CodecRequest.raw`): `text`, the output of an encode that did not fail
+// of a type that holds no cycle, is one JSON value whose objects repeat no
+// key: by construction, and by `outRaw`'s check of each `Raw` member. So
+// it needs no scan. `deepest` is the type's static upper bound on its
+// containers' nesting (`codecEmitSure`), or, for a type that can fail, the
+// larger of `codecRawBound` and `TypedOut.raw_deepest`: never below the
+// value's real depth, so `outRaw`'s
+// `deepest <= left` stays sound; near 512 a value shallower than its
+// type's bound falls back to the full check, so it is never written
+// wrongly. Not `pub`: only the derived entries call it.
+fn typedRawProven(text: str, deepest: int) -> Raw:
+  Raw(RawText(source: text, deepest: deepest))
+
+// What `Raw.of` or an `encodeRaw` entry proved (`Raw.proof`): `text`, the
+// same String as the `Raw`'s `source` then (no second copy), is one JSON
+// value whose objects repeat no key, its containers nesting at most
+// `deepest` deep (0 for a scalar): exact from `Raw.of`; from `encodeRaw`
+// (`typedRawProven`), the type's static bound, or for a type that can fail
+// the larger of that bound and its deepest `Raw` member as written.
+// Only lsc/json makes one. It guards mistakes, not a forger: a program can
+// still copy one out of a `Raw` into a `mut` binding, rewrite its fields
+// and put it back (fields are not read-only), and then encode writes that
+// text unchecked. That takes deliberate code in the program itself, not
+// input, so the worst case is the program's own bad output, which a
+// hand-spliced String could write anyway (docs/l1-json.md, item 15).
+struct RawProof:
+  text: str
+  deepest: int
+
+// Whether byte `b` is JSON whitespace: space, tab, line feed or carriage
+// return.
+fn typedJsonSpace(b: int) -> bool:
+  b == 32 or b == 9 or b == 10 or b == 13
+
+// JSON Pointer `pointer`, relative to a value, as the JSONPath steps after
+// that value's path: `/items/3/first name` is `.items[3]["first name"]`.
+// A step of digits alone is a list's index.
+fn typedPointerPath(pointer: str) -> str:
+  if pointer == "": return ""
+  let path = ""
+  let first = true
+  for part in pointer.split("/"):
+    if first:
+      now first = false
+      continue
+    key = part.replace("~1", "/").replace("~0", "~")
+    let digits = key.length() > 0
+    for c in key.bytes():
+      if c < 48 or c > 57: now digits = false
+    now path = path + (if digits: "[" + key + "]" else: jsonPathKey(key))
+  path
+
+// How many problems a `DecodeError` keeps in full.
+fn typedProblemLimit() -> int:
+  100
+
+// What a reader gives for a value it could not read, once it has added
+// why to the sink.
+struct TypedBad:
+  found: bool
+
+fn typedBad() -> TypedBad:
+  TypedBad(found: true)
+
+// A `Secret`'s value in the text: its bytes, and where it is.
+struct TypedSecret:
+  start: int
+  end: int
+  path: str
+  pointer: str
+
+// The problems one decode has found so far.
+struct TypedSink:
+  // The problems kept in full, in the order of the text (by `at`, then in
+  // the order found): the first `typedProblemLimit()`. A problem inside a
+  // secret is kept as `typedSecretProblem` tells it, at the secret.
+  problems: List<Problem>
+  // How many problems come after those, each secret's one counted once.
+  more: int
+  // The `Secret`s the decode has entered, outermost only, in the order of
+  // the text: `add` tells the first problem inside one at the secret, by
+  // the JSON kind, never by a key, a length or an offset in it, and
+  // leaves out the rest uncounted, since how many there are would tell
+  // its shape.
+  secrets: List<TypedSecret>
+  // Each secret that has its problem, by its start: the offset in the
+  // text of that problem inside it, so that an earlier one takes its
+  // place. Null until a problem inside a secret is told, so that a decode
+  // of a type with no secret makes no map.
+  told: Map<int, int> | null
+  // The member of each key that an object repeats, found by a scan of the
+  // object (`scanObject`, `scanTree`). `error` tells them once the decode
+  // knows where each secret is. A tolerant struct adds a repeated field of
+  // its own here as it reads it (`scanned([child])`).
+  repeats: List<int>
+  // Whether the type holds a `Secret` anywhere (`typedParse`). Then a
+  // repeated key in an object that the decode did not read could be in a
+  // secret, which the decode never entered: it is told with no place.
+  hidden: bool
+  // The objects the decode read, where `hidden`; null until it reads one.
+  read: Map<int, bool> | null
+  // Whether a repeated key has been told with no place: the rest are not
+  // told or counted.
+  placeless: bool
+  // The document, once `typedParse` has read it.
+  doc: Doc | null
+  // The member a `shape: array` struct's decoder reads now, and its
+  // field's name, which a problem at it adds to its message, as
+  // ``$.marks[3][2] (`value`): expected an int``; -1 for none.
+  label_node: int = -1
+  label: str = ""
+  // How many `@wire(items: lenient)` items are
+  // being read, one inside another; while any is, each problem goes to
+  // `held`, not to `problems`, and the item's reader takes back the ones
+  // it added (`itemEnd`).
+  holding: int = 0
+  held: List<Problem> = []
+  // Each secret `hold` marked told (`told`), by the length `held` had then
+  // and the secret's start, so a dropped item takes back its marks too and
+  // a later problem in the same secret is still told.
+  held_told: List<(int, int)> = []
+  // The indexes in `held` of problems inside a secret's value, not at the
+  // secret's own value, which `typedSecretProblem` tells at the secret
+  // all the same, so `badEnd` sets none of them aside.
+  held_inner: List<int> = []
+  // Each `item_dropped` and `member_ignored` warning, which `decode`'s
+  // `warnings:` list gets, all of them, uncapped.
+  warnings: List<Problem> = []
+  // Whether the call reads `warnings`: a `json.decode<T>` or
+  // `json.decodeDoc<T>` call without `warnings:` sets it false, and then a
+  // `@wire(bad: absent)` member whose JSON kind its reader refuses at once,
+  // or a `@wire(bad: null)` member written as `null`, is set aside by its
+  // tag, with no problem or warning built (json_codec.lsc,
+  // `codecStructBody`).
+  keep_warnings: bool = true
+
+  // The decode enters a `Secret` at node `node`. While it decodes one, each
+  // secret it enters is inside it, so only the last can hold `node`, and
+  // the decode reads the text in order, so the secrets stay in it.
+  fn enterSecret(mut self, doc: Doc, node: int):
+    item = doc.nodes.get(node) ?: return
+    if last := self.secrets.last():
+      if last.start <= item.start and item.start < last.end: return
+    mut secrets = self.secrets
+    now self.secrets = []
+    entered = TypedSecret(
+      start: item.start
+      end: item.end
+      path: jsonPathOf(doc, node)
+      pointer: jsonPointerOf(doc, node)
+    )
+    // In order: a secret that starts before one already entered is put
+    // before it, which the walk never does, so that `typedSecretAt`
+    // still finds it.
+    let at = secrets.length()
+    while at > 0:
+      before = secrets.get(at.sub(1, saturate)) ?: break
+      if before.start < entered.start: break
+      now at = at.sub(1, saturate)
+    if at >= 0 and at <= secrets.length():
+      now secrets.insert(at, entered)
+    else:
+      now secrets.push(entered)
+    now self.secrets = secrets
+
+  // The decode read node `node` as an object.
+  fn readObject(mut self, node: int):
+    mut read = self.read ?: Map<int, bool>()
+    now self.read = null
+    now read[node] = true
+    now self.read = read
+
+  // The repeated members `found`, added to `repeats` for `error` to tell: a
+  // scan's, or one a tolerant struct's decoder found (`scanned([child])`).
+  fn scanned(mut self, found: List<int>):
+    if found.length() == 0: return
+    mut repeats = self.repeats
+    now self.repeats = []
+    for child in found:
+      now repeats.push(child)
+    now self.repeats = repeats
+
+  // The members of object `node` whose key an earlier member of it has.
+  fn scanObject(mut self, doc: Doc, node: int):
+    (found, _, _) = jsonRepeatsIn(doc, "", node, -1, true)
+    now self.scanned(found)
+
+  // The members of every object in the value at `node`, nested ones too.
+  fn scanTree(mut self, doc: Doc, node: int):
+    item = doc.nodes.get(node) ?: return
+    end = if item.next > node: item.next else: node.add(1, saturate)
+    (found, _, _) = jsonRepeatsIn(doc, "", node, end, false)
+    now self.scanned(found)
+
+  // The decoder of a `shape: array` struct reads member `node`, field
+  // `name` (`label_node`).
+  fn labelled(mut self, node: int, name: str):
+    now self.label_node = node
+    now self.label = name
+
+  // `held` cut back to its first `mark` problems, and `held_inner` with it.
+  fn heldTo(mut self, mark: int):
+    now self.held = self.held.slice(0, mark) ?: self.held
+    mut inner: List<int> = []
+    for at in self.held_inner:
+      if at < mark: now inner.push(at)
+    now self.held_inner = inner
+
+  // An `@wire(items: lenient)` item starts: its problems are held from
+  // here (`holding`), and this is where they start in `held`.
+  fn itemStart(mut self) -> int:
+    now self.holding = self.holding.add(1, saturate)
+    self.held.length()
+
+  // Item `child` of a lenient list or map ends: where it was `bad` or a
+  // problem was held for it since `mark`, it is dropped, its problems
+  // taken back, and an `item_dropped` warning added at it, whose message is
+  // the first of them. True where it was
+  // dropped. `expected` is what the item's type takes. Inside a `Secret`
+  // the warning is told at the secret, once, as a problem is.
+  fn itemEnd(mut self, doc: Doc, child: int, mark: int, bad: bool, expected: str) -> bool:
+    now self.holding = self.holding.sub(1, saturate)
+    if not bad and self.held.length() <= mark: return false
+    first = self.held.get(mark)
+    now self.heldTo(mark)
+    now self.untellHeld(mark)
+    at = typedStart(doc, child)
+    let warning = Problem(
+      path: jsonPointerOf(doc, child)
+      at: at
+      code: "item_dropped"
+      expected: expected
+      got: doc.kind(child)
+      message: if p := first: p.message else: jsonPathOf(doc, child) + ": an item that did not read"
+    )
+    if secret := typedSecretAt(self.secrets, at):
+      for w in self.warnings:
+        if w.path == secret.pointer: return true
+      now warning = Problem(
+        path: secret.pointer
+        at: secret.start
+        code: "item_dropped"
+        expected: expected
+        got: ""
+        message: secret.path + ": inside it, an item was dropped"
+      )
+    mut warnings = self.warnings
+    now self.warnings = []
+    now warnings.push(warning)
+    now self.warnings = warnings
+    true
+
+  // The secrets that `hold` marked told for problems held since `mark`,
+  // which their item or member took back, are no longer told. With no
+  // secret marked, as in a type with none, it changes nothing.
+  fn untellHeld(mut self, mark: int):
+    if self.held_told.length() == 0: return
+    mut marks: List<(int, int)> = []
+    mut told = self.told ?: Map<int, int>()
+    now self.told = null
+    for pair in self.held_told:
+      (at_held, start) = pair
+      if at_held >= mark: now told.remove(start) else: now marks.push(pair)
+    now self.told = told
+    now self.held_told = marks
+
+  // A `@wire(bad: absent)` member, `child`, ends: where every problem held
+  // for it since `mark` (`itemStart`) is a `wrong_type` at the member itself,
+  // they are taken back, a `member_ignored` warning is added at it, whose
+  // message is the first of them with ", read as absent" after it (for a
+  // member that is a `Secret`, "<its path>: a value of another type, read as
+  // absent"), and it reads as absent: true. Any other problem, a check's, one
+  // inside the value, or one inside a `Secret` that holds the member, is kept
+  // as it would be without the label: false. `expected` is what the
+  // field's type takes.
+  fn badEnd(mut self, doc: Doc, child: int, mark: int, expected: str) -> bool:
+    now self.holding = self.holding.sub(1, saturate)
+    if self.held.length() <= mark: return false
+    start = typedStart(doc, child)
+    pointer = jsonPointerOf(doc, child)
+    secret = typedSecretAt(self.secrets, start)
+    let only = true
+    for p in self.held.slice(mark, self.held.length()) ?: []:
+      if p.code != "wrong_type" or p.path != pointer: now only = false
+    // Inside a secret every problem is told at the secret, so a problem
+    // inside the member's value has the member's pointer too: `hold`
+    // marks each such one (`held_inner`).
+    if s := secret:
+      if s.start != start: now only = false
+    for at in self.held_inner:
+      if at >= mark: now only = false
+    if not only: return now self.badKept(mark)
+    first = self.held.get(mark)
+    now self.heldTo(mark)
+    now self.untellHeld(mark)
+    let warning = Problem(
+      path: pointer
+      at: start
+      code: "member_ignored"
+      expected: expected
+      got: doc.kind(child)
+      message: (
+        (if p := first: p.message else: jsonPathOf(doc, child) + ": a value of another type")
+        + ", read as absent"
+      )
+    )
+    if s := secret:
+      now warning = Problem(
+        path: s.pointer
+        at: s.start
+        code: "member_ignored"
+        expected: expected
+        got: ""
+        message: s.path + ": a value of another type, read as absent"
+      )
+    mut warnings = self.warnings
+    now self.warnings = []
+    now warnings.push(warning)
+    now self.warnings = warnings
+    true
+
+  // A `@wire(bad: null)` member, `child`, ends: a member written as `null`
+  // is set aside as `badEnd` sets aside one of another type; for any other
+  // value, every problem held for it since `mark` is kept as it would be
+  // without the label: false.
+  fn badNullEnd(mut self, doc: Doc, child: int, mark: int, expected: str) -> bool:
+    if doc.kind(child) == "null": return now self.badEnd(doc, child, mark, expected)
+    now self.holding = self.holding.sub(1, saturate)
+    if self.held.length() <= mark: return false
+    now self.badKept(mark)
+
+  // The problems held since `mark` for a `bad:` member that is not set
+  // aside are kept: still held for an item around it, or told now, in the
+  // order of the text; the secrets they marked told stay marked. False.
+  fn badKept(mut self, mark: int) -> bool:
+    if self.holding > 0: return false
+    kept = self.held.slice(mark, self.held.length()) ?: []
+    now self.heldTo(mark)
+    mut marks: List<(int, int)> = []
+    for pair in self.held_told:
+      (at_held, _) = pair
+      if at_held < mark: now marks.push(pair)
+    now self.held_told = marks
+    for p in kept:
+      now self.keepOrCount(p)
+    false
+
+  // Adds a problem about node `node`, or, with `field`, about that member
+  // of object `node`. Inside a secret, it is told at the secret, unless an
+  // earlier one there is; past the limit it only counts.
+  fn add(
+    mut self
+    doc: Doc
+    node: int
+    field: str | null
+    at: int
+    code: str
+    expected: str
+    got: str
+    detail: str
+  ):
+    // Outside a secret, a problem that would come after the last one kept
+    // only counts, so its path is not built; one an item holds is kept
+    // until the item ends.
+    if (
+      self.holding == 0
+      and typedSecretAt(self.secrets, at) is null
+      and self.problems.length() >= typedProblemLimit()
+    ):
+      if last := self.problems.last():
+        if at >= last.at:
+          now self.more = self.more.add(1, saturate)
+          return
+    label = if field is null and node == self.label_node: typedLabel(self.label) else: ""
+    now self.addProblem(
+      typedProblem(doc, node, field, at, code, expected, got, label + ": " + detail)
+    )
+
+  // Adds `problem`, built at its place: inside a secret, it is told at the
+  // secret, in the secret's form (`typedSecretProblem`), unless an earlier
+  // one there is, and the rest there are neither told nor counted; past the
+  // limit it only counts. `add` and a struct check's refusal
+  // (`typedRefusal`) both come here.
+  fn addProblem(mut self, problem: Problem):
+    at = problem.at
+    if self.holding > 0:
+      now self.hold(problem)
+      return
+    if secret := typedSecretAt(self.secrets, at):
+      prior = self.told?.get(secret.start)
+      if prior is int and prior <= at: return
+      mut told = self.told ?: Map<int, int>()
+      now self.told = null
+      now told[secret.start] = at
+      now self.told = told
+      shown = typedSecretProblem(secret, problem)
+      if prior is int: now self.replace(shown) else: now self.keep(shown)
+      return
+    now self.keepOrCount(problem)
+
+  // Holds `problem` for the lenient item being read (`holding`), as it
+  // would be told: inside a secret, at the secret, once.
+  fn hold(mut self, problem: Problem):
+    let shown = problem
+    if secret := typedSecretAt(self.secrets, problem.at):
+      prior = self.told?.get(secret.start)
+      if prior is int: return
+      mut told = self.told ?: Map<int, int>()
+      now self.told = null
+      now told[secret.start] = problem.at
+      now self.told = told
+      mut marks = self.held_told
+      now self.held_told = []
+      now marks.push((self.held.length(), secret.start))
+      now self.held_told = marks
+      now shown = typedSecretProblem(secret, problem)
+      if problem.path != secret.pointer:
+        mut inner = self.held_inner
+        now self.held_inner = []
+        now inner.push(self.held.length())
+        now self.held_inner = inner
+    mut held = self.held
+    now self.held = []
+    now held.push(shown)
+    now self.held = held
+
+  // Keeps `problem`, as `add` keeps one outside a secret: past the limit,
+  // one that would come after the last kept only counts.
+  fn keepOrCount(mut self, problem: Problem):
+    if self.problems.length() >= typedProblemLimit():
+      if last := self.problems.last():
+        if problem.at >= last.at:
+          now self.more = self.more.add(1, saturate)
+          return
+    now self.keep(problem)
+
+  // Keeps `problem` in the order of the text, after each kept problem at
+  // its offset or before it; past the limit, the last is counted instead.
+  fn keep(mut self, problem: Problem):
+    let mut problems = self.problems
+    now self.problems = []
+    let late = true
+    if last := problems.last(): now late = last.at <= problem.at
+    if late:
+      now problems.push(problem)
+    else:
+      mut ordered: List<Problem> = []
+      let placed = false
+      for p in problems:
+        if not placed and p.at > problem.at:
+          now ordered.push(problem)
+          now placed = true
+        now ordered.push(p)
+      if not placed: now ordered.push(problem)
+      now problems = ordered
+    if problems.length() > typedProblemLimit():
+      now problems.pop()
+      now self.more = self.more.add(1, saturate)
+    now self.problems = problems
+
+  // Puts `problem`, a secret's, in the place of the one kept at its
+  // offset, the secret's earlier problem. If that one was past the limit,
+  // the count already holds it.
+  fn replace(mut self, problem: Problem):
+    mut problems = self.problems
+    now self.problems = []
+    mut swapped: List<Problem> = []
+    for p in problems:
+      now swapped.push(if p.at == problem.at and p.path == problem.path: problem else: p)
+    now self.problems = swapped
+
+  // Tells repeated key `child`, a member of an object, once the decode is
+  // done (`error` calls it for each member in `repeats`: a scan's, and a
+  // tolerant struct's repeated field, which its decoder pushes there with
+  // `scanned([child])` at once, so a lenient item that holds one is dropped
+  // and the decode still fails): in a secret, at the secret; where the type
+  // holds a secret and the decode did not read its object, with no place;
+  // else at the member, with its key.
+  fn repeat(mut self, doc: Doc, child: int):
+    item = doc.nodes.get(child) ?: return
+    at = item.key_start
+    if (
+      self.hidden
+      and typedSecretAt(self.secrets, at) is null
+      and not (self.read?.has(item.parent) ?: false)
+    ):
+      if self.placeless: return
+      now self.placeless = true
+      now self.keep(
+        Problem(
+          path: ""
+          at: 0
+          code: "duplicate_key"
+          expected: "each key once in an object"
+          got: ""
+          message: "$: an object repeats a key (its type holds a secret, so no place in it is told)"
+        )
+      )
+      return
+    key = jsonDecode(doc.source, at, item.key_end)
+    now self.add(
+      doc
+      child
+      null
+      at
+      "duplicate_key"
+      "each key once in an object"
+      "",
+      "duplicate object key: " + quote(key)
+    )
+
+  // Whether the decode found a problem: a repeated key leaves a value to
+  // decode, so the value can be good where the text is not.
+  fn failed(self) -> bool:
+    self.problems.length() > 0 or self.repeats.length() > 0
+
+  // "expected `expected`, found ..." about node `node`, which names its
+  // kind and never its value: "found a number out of range".
+  fn found(mut self, doc: Doc, node: int, code: str, expected: str):
+    found = typedFound(doc, node) + (if code == "out_of_range": " out of range" else: "")
+    now self.add(
+      doc
+      node
+      null
+      typedStart(doc, node)
+      code
+      expected
+      doc.kind(node),
+      "expected " + expected + ", found " + found
+    )
+
+  // The error of a decode of model `object`, with its problems in the
+  // order of the text (a missing field at its object's start), each
+  // repeated key among them.
+  fn error(self, object: str) -> DecodeError:
+    mut sink = self
+    if doc := self.doc:
+      for child in self.repeats:
+        now sink.repeat(doc, child)
+    problems = sink.problems
+    first = (
+      problems.get(0)
+      ?: return DecodeError(
+        object: object
+        message: "the text did not decode"
+        at: 0
+        problems: []
+        more: 0
+      )
+    )
+    rest = problems.length().sub(1, saturate).add(sink.more, saturate)
+    let message = first.message
+    if rest == 1: now message = message + " (and 1 more problem)"
+    if rest > 1: now message = message + " (and " + rest.text() + " more problems)"
+    DecodeError(object: object, message: message, at: first.at, problems: problems, more: sink.more)
+
+fn typedSink() -> TypedSink:
+  TypedSink(
+    problems: []
+    more: 0
+    secrets: []
+    told: null
+    repeats: []
+    hidden: false
+    read: null
+    placeless: false
+    doc: null
+  )
+
+// Problem `code` about node `node`, or, with `field`, about that member of
+// object `node`: its JSON Pointer, and a message that starts with its
+// JSONPath, then `detail`, which starts with its `: `.
+fn typedProblem(
+  doc: Doc
+  node: int
+  field: str | null
+  at: int
+  code: str
+  expected: str
+  got: str
+  detail: str
+) -> Problem:
+  let path = jsonPathOf(doc, node)
+  let pointer = jsonPointerOf(doc, node)
+  if field is str:
+    now path = path + jsonPathKey(field)
+    now pointer = pointer + jsonPointerKey(field)
+  Problem(path: pointer, at: at, code: code, expected: expected, got: got, message: path + detail)
+
+// ` (`value`)`: what a message adds after a `shape: array` member's path,
+// the field's name; "" for none.
+fn typedLabel(name: str) -> str:
+  if name == "": "" else: " (`" + typedName(name) + "`)"
+
+// The secret whose value holds byte `at` of the text, if any: `secrets`
+// are in the order of the text, and none holds another.
+fn typedSecretAt(secrets: List<TypedSecret>, at: int) -> TypedSecret | null:
+  let low = 0
+  let high = secrets.length()
+  while low < high:
+    middle = low.add(high.sub(low, saturate) / 2, saturate)
+    secret = secrets.get(middle) ?: return null
+    if at < secret.start:
+      now high = middle
+    elif at >= secret.end:
+      now low = middle.add(1, saturate)
+    else:
+      return secret
+  null
+
+// `name`, a member's name or a tag's, as a message shows it: each control
+// character escaped, and `"` and `\`, as `quote` escapes them in JSON, so
+// that a name from `@wire("...")` writes no raw `\r` to a log.
+fn typedName(name: str) -> str:
+  quoted = quote(name)
+  quoted.slice(1, quoted.length().sub(1, saturate)) ?: name
+
+// Problem `p`, inside `secret`, told at the secret: the secret's path and
+// offset, and a message that names the JSON kind and what the type takes,
+// never a key, a length or an offset inside it.
+fn typedSecretProblem(secret: TypedSecret, p: Problem) -> Problem:
+  found = if p.got == "": "" else: typedArticle(p.got)
+  let detail = "expected " + p.expected + ", found " + found
+  if p.code == "out_of_range": now detail = detail + " out of range"
+  if p.code == "invalid_format": now detail = detail + " in another form"
+  if p.code == "missing_field": now detail = "a field is missing"
+  if p.code == "unknown_field": now detail = "a member names no field"
+  if p.code == "duplicate_key": now detail = "an object repeats a key"
+  // A check's `expected` text is not repeated inside a secret: a struct
+  // check's is the check's own, made when it runs, so it could hold the
+  // secret's value; a field check's is a literal, but told the same way,
+  // so the one form holds for both.
+  checked = p.code == "check_failed"
+  if checked: now detail = "its check refused a value"
+  inside = if p.path == secret.pointer: "" else: "inside it, "
+  Problem(
+    path: secret.pointer
+    at: secret.start
+    code: p.code
+    expected: if checked: "a value its check accepts" else: p.expected
+    got: p.got
+    message: secret.path + ": " + inside + detail
+  )
+
+// `kind`, a JSON kind (`Doc.kind`), as `typedFound` words it: "a string",
+// "an object", "null".
+fn typedArticle(kind: str) -> str:
+  if kind == "null": return "null"
+  if kind == "object": return "an object"
+  "a " + kind
+
+// The byte offset of node `node`, or 0 when there is none.
+fn typedStart(doc: Doc, node: int) -> int:
+  item = doc.nodes.get(node)
+  if item is JsonNode: item.start else: 0
+
+// The document `decode` reads. A text that is not JSON is one problem,
+// `invalid_json`, and there is nothing more to read. A repeated key is
+// the decode's to find in the objects it reads, not the parse's, by the
+// rule in `typedObjectScan`'s note. Where the type holds a
+// `Secret` (`secret`), the syntax error could be inside it, before the
+// decode knows where any secret is, so it is told with no place: no path,
+// no offset and no word of what is wrong there.
+fn typedParse(text: str, secret: bool, mut sink: TypedSink) -> Doc | TypedBad:
+  // Compacted once, as `parse` compacts it, so the
+  // error's pointer below reads shared bytes rather than copying a piece
+  // for each key; `parse`'s own compact of it is then free.
+  source = text.compact()
+  doc = parse(source)
+  if doc is JsonError and secret:
+    now sink.keep(
+      Problem(
+        path: ""
+        at: 0
+        code: "invalid_json"
+        expected: "JSON text"
+        got: ""
+        message: "$: the text is not JSON (its type holds a secret, so no place in it is told)"
+      )
+    )
+    return typedBad()
+  if doc is JsonError:
+    pointer = jsonPointerAt(source, doc.at)
+    now sink.keep(
+      Problem(
+        path: pointer
+        at: doc.at
+        code: "invalid_json"
+        expected: "JSON text"
+        got: ""
+        message: doc.path + ": " + doc.message
+      )
+    )
+    return typedBad()
+  typedUse(doc, secret, mut sink)
+  doc
+
+// The sink of a decode that reads `doc`, set up as `typedParse` leaves it
+// for the decode of a text: `secret` says whether the type holds a
+// `Secret` anywhere. `json.decodeDoc<T>(doc, i)`'s entry builds the same
+// sink in place for a `Doc` the caller parsed (json_codec.lsc).
+fn typedUse(doc: Doc, secret: bool, mut sink: TypedSink):
+  now sink.hidden = secret
+  now sink.doc = doc
+
+// What node `node` is, for "found ...": its kind, never its value, so
+// that a problem cannot show a password or a card number.
+fn typedFound(doc: Doc, node: int) -> str:
+  kind = doc.kind(node)
+  if kind:
+    | == "null": "null"
+    | == "object": "an object"
+    | else: "a " + kind
+
+// A `wrong_type` problem at node `node`, "expected `expected`, found
+// ...", and `TypedBad`. The leaf readers test a node's tag in place and
+// call this only for a node of another kind, so that a read that succeeds
+// builds no `JsonNode | TypedBad` (`typedNode`).
+fn typedWrong(doc: Doc, node: int, expected: str, mut sink: TypedSink) -> TypedBad:
+  now sink.found(doc, node, "wrong_type", expected)
+  typedBad()
+
+// Node `node` when its tag is `tag`, else a `wrong_type` problem,
+// "expected `expected`, found ...".
+fn typedNode(
+  doc: Doc
+  node: int
+  tag: int
+  expected: str
+  mut sink: TypedSink
+) -> JsonNode | TypedBad:
+  item = doc.nodes.get(node)
+  if item is JsonNode and item.tag == tag: return item
+  now sink.found(doc, node, "wrong_type", expected)
+  typedBad()
+
+// Object `node`, which the sink records as read where the type holds a
+// secret (`TypedSink.repeat`).
+fn typedObject(doc: Doc, node: int, mut sink: TypedSink) -> JsonNode | TypedBad:
+  item = typedNode(doc, node, 5, "an object", mut sink)
+  if item is JsonNode and sink.hidden: now sink.readObject(node)
+  item
+
+// Object `node`, as `typedObject` reads it, whose members are all checked
+// for a repeated key. A `Map`, a struct that says `@wire(unknown: reject)`
+// or `@wire(absent: reject)`, and a `json.Raw` value's objects are read
+// this way: a repeated key is a problem there (`duplicate_key`). Any other
+// struct is tolerant: it refuses a repeated field it names, as it reads the
+// member, and stops reading the object; a key it does not name is ignored
+// as any unknown key is, repeated or not, since no field of it could take
+// the repeat (`json.parseStrict` still refuses every repeat).
+fn typedObjectScan(doc: Doc, node: int, mut sink: TypedSink) -> JsonNode | TypedBad:
+  item = typedObject(doc, node, mut sink)
+  if item is JsonNode: now sink.scanObject(doc, node)
+  item
+
+fn typedList(doc: Doc, node: int, mut sink: TypedSink) -> JsonNode | TypedBad:
+  typedNode(doc, node, 4, "a list", mut sink)
+
+// The member or item after `child`; `end` when there is none.
+fn typedNext(doc: Doc, child: int, end: int) -> int:
+  item = doc.nodes.get(child) ?: return end
+  if item.next <= child: return end
+  item.next
+
+// The source span of member `child`'s key. This codec no longer calls it,
+// but codecs written by an older lsc do: the pinned lsc in CI checks
+// this tree with its own generator. Remove it once the lsc that CI pins
+// writes codecs that no longer call it.
+fn typedKeySpan(doc: Doc, child: int) -> (int, int):
+  item = doc.nodes.get(child) ?: return (0, 0)
+  (item.key_start, item.key_end)
+
+// The key of member `child`, unescaped.
+fn typedKey(doc: Doc, child: int) -> str:
+  item = doc.nodes.get(child) ?: return ""
+  jsonDecode(doc.source, item.key_start, item.key_end)
+
+// Whether the key at `start..end` of the source (`bytes` is the source's)
+// decodes to `key`: `jsonKeyIs`, which decodes only a key written with an
+// escape.
+fn typedKeyIs(doc: Doc, bytes: Bytes, start: int, end: int, key: str) -> bool:
+  jsonKeyIs(doc.source, bytes, start, end, key, key.bytes())
+
+// A member that no field of `shown` names, under `@wire(unknown:
+// reject)`: at its key.
+fn typedUnknown(doc: Doc, child: int, key: str, shown: str, fields: str, mut sink: TypedSink):
+  item = doc.nodes.get(child)
+  at = if item is JsonNode: item.key_start else: 0
+  have = if fields == "": "no fields" else: fields
+  now sink.add(
+    doc
+    child
+    null
+    at
+    "unknown_field"
+    "no field of this name"
+    "",
+    "unknown field " + quote(key) + ": `" + shown + "` has " + have
+  )
+
+// A field of `shown` that object `node` lacks: at the object, and at the
+// path the field would have. `expected` is what the field takes.
+fn typedMissing(doc: Doc, node: int, field: str, shown: str, expected: str, mut sink: TypedSink):
+  now sink.add(
+    doc
+    node
+    field
+    typedStart(doc, node)
+    "missing_field"
+    expected
+    "",
+    "missing field `" + typedName(field) + "` of `" + shown + "`"
+  )
+
+// A field that object `node` lacks where only its struct's `@wire(absent:
+// reject)` makes it required: `typedMissing`'s problem, with `rule`'s note
+// (`typedRuleNote`).
+fn typedAbsent(
+  doc: Doc
+  node: int
+  field: str
+  shown: str
+  expected: str
+  rule: str
+  mut sink: TypedSink
+):
+  now sink.add(
+    doc
+    node
+    field
+    typedStart(doc, node)
+    "missing_field"
+    expected
+    "",
+    "missing field `" + typedName(field) + "` of `" + shown + "`" + typedRuleNote(rule)
+  )
+
+// A `shape: array` struct `shown` whose list
+// `node` ends before position `index`, field `name`, which it needs: a
+// `missing_field` problem at the path the position would have, as
+// `/marks/3/3`. `rule` is the note of `@wire(absent: reject)` where only
+// it makes the position needed (`typedRuleNote`).
+fn typedMissingAt(
+  doc: Doc
+  node: int
+  index: int
+  name: str
+  shown: str
+  expected: str
+  rule: str
+  mut sink: TypedSink
+):
+  now sink.addProblem(
+    Problem(
+      path: jsonPointerOf(doc, node) + "/" + index.text()
+      at: typedStart(doc, node)
+      code: "missing_field"
+      expected: expected
+      got: ""
+      message: (
+        jsonPathOf(doc, node)
+        + "["
+        + index.text()
+        + "]: missing field `"
+        + typedName(name)
+        + "` of `"
+        + shown
+        + "`"
+        + typedRuleNote(rule)
+      )
+    )
+  )
+
+// Item `child` of `shape: array` struct `shown`,
+// the first past its `count` members, under `@wire(unknown: reject)`: an
+// `unknown_field` problem at the item.
+fn typedUnknownItem(doc: Doc, child: int, shown: str, count: int, mut sink: TypedSink):
+  members = if count == 1: "1 member" else: count.text() + " members"
+  now sink.add(
+    doc
+    child
+    null
+    typedStart(doc, child)
+    "unknown_field"
+    "no item past the last member"
+    "",
+    "an item past the last member: `" + shown + "` has " + members
+  )
+
+// A `@check` on the member at position `index` of a `shape: array`
+// struct, field `name`, refused its value: `typedCheckFailed`'s problem,
+// at the position.
+fn typedCheckFailedAt(
+  doc: Doc
+  node: int
+  index: int
+  name: str
+  expected: str
+  rule: str
+  mut sink: TypedSink
+):
+  now sink.addProblem(
+    Problem(
+      path: jsonPointerOf(doc, node) + "/" + index.text()
+      at: typedStart(doc, node)
+      code: "check_failed"
+      expected: expected
+      got: ""
+      message: (
+        jsonPathOf(doc, node)
+        + "["
+        + index.text()
+        + "]"
+        + typedLabel(name)
+        + ": expected "
+        + expected
+        + ", which its check refused"
+        + typedRuleNote(rule)
+      )
+    )
+  )
+
+// What a `--dev` or test build adds to a model rule's problem:
+// ` (@wire(omit:) at schema.lsc:12)`, the attribute
+// behind it and where it is written; a prod build passes "" and adds
+// nothing, so a response names no source.
+fn typedRuleNote(rule: str) -> str:
+  if rule == "": "" else: " (" + rule + ")"
+
+// A member that `@wire(omit: ...)` leaves out at its value, written out at
+// that value: each value has one byte form, so it is a `written_default`
+// problem, at the member.
+fn typedWrittenDefault(doc: Doc, child: int, rule: str, mut sink: TypedSink):
+  now sink.add(
+    doc
+    child
+    null
+    typedStart(doc, child)
+    "written_default"
+    "the member left out at this value"
+    doc.kind(child),
+    "is written out at the value it is left out at" + typedRuleNote(rule)
+  )
+
+// Group `group` of object `node`, at their omit values, is written whole:
+// it is left out at them, so a `written_default` problem at its first
+// member, `field`.
+fn typedWrittenGroup(doc: Doc, node: int, group: str, field: str, rule: str, mut sink: TypedSink):
+  now sink.add(
+    doc
+    node
+    field
+    typedStart(doc, node)
+    "written_default",
+    "group `" + typedName(group) + "` left out at these values"
+    "",
+    (
+      "group `"
+      + typedName(group)
+      + "` is written out at the values it is left out at"
+      + typedRuleNote(rule)
+    )
+  )
+
+// Group `group` of object `node`, whose members are left out together, is
+// partly there: `field`, a member's JSON name, is missing. A
+// `partial_group` problem, at the missing member's path.
+fn typedPartialGroup(doc: Doc, node: int, group: str, field: str, rule: str, mut sink: TypedSink):
+  now sink.add(
+    doc
+    node
+    field
+    typedStart(doc, node)
+    "partial_group",
+    "every member of group `" + typedName(group) + "` or none"
+    "",
+    (
+      "is missing, and other members of group `"
+      + typedName(group)
+      + "` are there: the group is written whole or left out"
+      + typedRuleNote(rule)
+    )
+  )
+
+// A field's `@check` refused its value: a `check_failed` problem at the
+// field's path, with the check's `expected` text, a noun phrase for what
+// the check accepts, as "a sha256".
+fn typedCheckFailed(doc: Doc, node: int, field: str, expected: str, rule: str, mut sink: TypedSink):
+  now sink.add(
+    doc
+    node
+    field
+    typedStart(doc, node)
+    "check_failed"
+    expected
+    "",
+    "expected " + expected + ", which its check refused" + typedRuleNote(rule)
+  )
+
+// A struct's `@check` refused object `node` (or, for a `shape: array`
+// struct, `positional`, list `node`): a `check_failed` problem at
+// `refusal.path` inside it, told only as far as it names a declared field
+// or a place in the text read, since a
+// check builds the path when it runs and could put a value it computed
+// in it:
+// 1. its first step is kept where it names one of `fields`, the struct's
+//    JSON names (or, positional, its fields' names, a step naming one by
+//    its position), whether or not the text holds that member, so a
+//    refusal at an absent `end` is still told at `/end`; a first step
+//    that names no field is told at the struct;
+// 2. each later step is kept while the text holds it, from that member
+//    down, and the problem is placed at the deepest place reached;
+// 3. a path that is no JSON Pointer, as `end_ms` for `/end_ms`, is the
+//    check's own bug, told at the struct, with a note that says so and
+//    quotes nothing of it.
+//
+// A kept path into one of the struct's own `Secret` fields, as
+// `/creds/root`, is told at that secret, as any problem inside it is:
+// the struct's fields are read, and their secrets
+// entered, before its check runs, so the secret is found by its pointer.
+fn typedRefusal(
+  doc: Doc
+  node: int
+  refusal: Refusal
+  fields: List<str>
+  positional: bool
+  rule: str
+  mut sink: TypedSink
+):
+  let at = typedStart(doc, node)
+  bad = typedPointerBad(refusal.path)
+  let inside = ""
+  let label = ""
+  step = if bad: -1 else: typedFirstStep(refusal.path, fields, positional)
+  if step >= 0:
+    parts = refusal.path.split("/")
+    first = parts.get(1) ?: ""
+    now inside = "/" + first
+    if positional: now label = typedLabel(fields.get(step) ?: "")
+    let place = typedMember(doc, node, typedUnescape(first))
+    let i = 2
+    while i < parts.length() and place >= 0:
+      part = parts.get(i) ?: ""
+      next = typedMember(doc, place, typedUnescape(part))
+      if next < 0: break
+      now inside = inside + "/" + part
+      now label = ""
+      now place = next
+      now i = i.add(1, saturate)
+    full = jsonPointerOf(doc, node) + inside
+    for secret in sink.secrets:
+      if full == secret.pointer or full.startsWith(secret.pointer + "/"):
+        now at = secret.start
+        break
+  note = if bad: typedPointerNote() else: ""
+  problem = Problem(
+    path: jsonPointerOf(doc, node) + inside
+    at: at
+    code: "check_failed"
+    expected: refusal.expected
+    got: ""
+    message: (
+      jsonPathOf(doc, node)
+      + typedPointerPath(inside)
+      + label
+      + ": expected "
+      + refusal.expected
+      + ", which its check refused"
+      + note
+      + typedRuleNote(rule)
+    )
+  )
+  now sink.addProblem(problem)
+
+// The index in `fields` of the field that `pointer`'s first step names (a
+// JSON name; in a `positional` struct, a position), or -1: for no first
+// step, a step that names no field, and a path that is no JSON Pointer.
+fn typedFirstStep(pointer: str, fields: List<str>, positional: bool) -> int:
+  if pointer == "" or typedPointerBad(pointer): return -1
+  first = typedUnescape(pointer.split("/").get(1) ?: "")
+  if positional:
+    if first == "" or (first.length() > 1 and first.startsWith("0")): return -1
+    for c in first.bytes():
+      if c < 48 or c > 57: return -1
+    index = int.parse(first)
+    if index is int and index >= 0 and index < fields.length(): return index
+    return -1
+  let i = 0
+  for f in fields:
+    if f == first: return i
+    now i = i.add(1, saturate)
+  -1
+
+// A JSON Pointer's step with its escapes read: `~1` is `/`, `~0` is `~`.
+fn typedUnescape(step: str) -> str:
+  step.replace("~1", "/").replace("~0", "~")
+
+// The member of object `node` whose key is `step`, or the item of list
+// `node` at position `step`; -1 where the text holds none.
+fn typedMember(doc: Doc, node: int, step: str) -> int:
+  item = doc.nodes.get(node) ?: return -1
+  let child = node.add(1, saturate)
+  if item.tag == 5:
+    while child < item.next:
+      if typedKey(doc, child) == step: return child
+      now child = typedNext(doc, child, item.next)
+    return -1
+  if item.tag != 4: return -1
+  index = int.parse(step)
+  if index is not int: return -1
+  if step.length() > 1 and step.startsWith("0"): return -1
+  let at = 0
+  while child < item.next:
+    if at == index: return child
+    now at = at.add(1, saturate)
+    now child = typedNext(doc, child, item.next)
+  -1
+
+// Whether `pointer`, a struct check's `Refusal.path`, is no JSON Pointer:
+// one that is not empty starts with `/`.
+fn typedPointerBad(pointer: str) -> bool:
+  pointer != "" and not pointer.startsWith("/")
+
+// What a message adds for a `Refusal.path` that is no JSON Pointer. It
+// quotes nothing of the path, which the check built when it ran.
+fn typedPointerNote() -> str:
+  " (its check gave a path that is no JSON Pointer, which starts with `/`)"
+
+// `@wire(max_bytes: N, max_depth: D)` on the struct a `json.decode<T>`
+// reads: `text` over `bytes` bytes is a `too_large` problem at `""`, and a
+// container opened deeper than `depth` a `too_deep` one where it opens,
+// both found before the text is parsed, so a huge or deep body is never
+// decoded. -1 is no limit. Where the type holds a `Secret` anywhere
+// (`secret`), the deep container could be inside one, before the decode
+// knows where any secret is, so `too_deep` is told with no place, as
+// `typedParse` tells text that is not JSON; `too_large` is always at `""`,
+// and names the whole text's length and the limit. `object` is the model
+// the call reads, and `rule` the note a `--dev` or test build adds
+// (`typedRuleNote`), which names the cap's attribute in the source, never
+// a place in the text.
+fn typedLimits(
+  text: str
+  object: str
+  bytes: int
+  depth: int
+  secret: bool
+  rule: str
+) -> null | DecodeError:
+  if bytes >= 0 and text.length() > bytes:
+    message = (
+      "$: is "
+      + text.length().text()
+      + " bytes, over its limit of "
+      + bytes.text()
+      + typedRuleNote(rule)
+    )
+    return DecodeError(
+      object: object
+      message: message
+      at: 0
+      problems: [
+        Problem(
+          path: ""
+          at: 0
+          code: "too_large"
+          expected: "at most " + bytes.text() + " bytes"
+          got: ""
+          message: message
+        )
+      ]
+      more: 0
+    )
+  if depth < 0: return null
+  let open = 0
+  let in_string = false
+  let escaped = false
+  let at = 0
+  for c in text.bytes():
+    if in_string:
+      if escaped:
+        now escaped = false
+      elif c == 0x5c:
+        now escaped = true
+      elif c == 0x22:
+        now in_string = false
+    elif c == 0x22:
+      now in_string = true
+    elif c == 0x7b or c == 0x5b:
+      if open >= depth:
+        message = if secret:
+          (
+            "$: nests deeper than "
+            + depth.text()
+            + " (its type holds a secret, so no place in it is told)"
+            + typedRuleNote(rule)
+          )
+        else:
+          jsonPathAt(text, at) + ": nests deeper than " + depth.text() + typedRuleNote(rule)
+        place = if secret: 0 else: at
+        return DecodeError(
+          object: object
+          message: message
+          at: place
+          problems: [
+            Problem(
+              path: if secret: "" else: jsonPointerAt(text, at)
+              at: place
+              code: "too_deep"
+              expected: "at most " + depth.text() + " levels of nesting"
+              got: ""
+              message: message
+            )
+          ]
+          more: 0
+        )
+      now open = open.add(1, saturate)
+    elif c == 0x7d or c == 0x5d:
+      now open = open.sub(1, saturate)
+    now at = at.add(1, saturate)
+  null
+
+// A struct with a `fn new` that can fail: `json.decode` builds it with `new`,
+// and `new` gave its error for the object at `node`, whose fields read well.
+// It is a `refused` problem, which names no value, as the others don't.
+fn typedRefused(doc: Doc, node: int, shown: str, mut sink: TypedSink):
+  now sink.add(
+    doc
+    node
+    null
+    typedStart(doc, node)
+    "refused",
+    "a value `" + shown + ".new` accepts"
+    "",
+    "`" + shown + ".new` refused it"
+  )
+
+// The name of a case: node `node` is a string, one of `values`.
+// One that is not a string is a `wrong_type` problem, and another string
+// `out_of_range`, which never shows the string, as for a union's tag
+// (`typedTag`); each expects "one of `read`, `write`".
+fn typedCase(doc: Doc, node: int, values: List<str>, mut sink: TypedSink) -> str | TypedBad:
+  mut names: List<str> = []
+  for value in values:
+    now names.push("`" + typedName(value) + "`")
+  expected = "one of " + names.join(", ")
+  item = typedNode(doc, node, 3, expected, mut sink)
+  if item is TypedBad: return item
+  value = jsonDecode(doc.source, item.start, item.end)
+  if values.contains(value): return value
+  now sink.add(
+    doc
+    node
+    null
+    item.start
+    "out_of_range"
+    expected
+    "string",
+    "expected " + expected + ", found another string"
+  )
+  typedBad()
+
+// The tag of object `node`, a value of union `shown`: member `tag`, which
+// ends before `end`, and holds one of `values`. A missing tag is a
+// `missing_field` problem, one that is not a string `wrong_type`, and
+// another string `out_of_range`, which never shows the string; each
+// expects "one of `card`, `bank`".
+fn typedTag(
+  doc: Doc
+  node: int
+  end: int
+  tag: str
+  shown: str
+  values: List<str>
+  mut sink: TypedSink
+) -> str | TypedBad:
+  // The tag member is found by its key's source bytes, as a struct's
+  // fields are (`typedKeyIs`), and the refusal's `expected` text is made
+  // only for a refusal: building it for every value cost a record
+  // decode (a map of 9 tagged prop values) a third of its instructions,
+  // `quote` and `typedName` on each member's name (a callgrind profile).
+  bytes = doc.source.bytes()
+  let child = node.add(1, saturate)
+  while child < end:
+    item = doc.nodes.get(child)
+    if item is JsonNode and typedKeyIs(doc, bytes, item.key_start, item.key_end, tag):
+      if item.tag == 3:
+        value = jsonDecode(doc.source, item.start, item.end)
+        if values.contains(value): return value
+        expected = typedTagExpected(values)
+        now sink.add(
+          doc
+          child
+          null
+          item.start
+          "out_of_range"
+          expected
+          "string",
+          "expected " + expected + ", found another string"
+        )
+        return typedBad()
+      now sink.found(doc, child, "wrong_type", typedTagExpected(values))
+      return typedBad()
+    now child = typedNext(doc, child, end)
+  typedMissing(doc, node, tag, shown, typedTagExpected(values), mut sink)
+  typedBad()
+
+// What a tag member takes: "one of `a`, `b`", each value as `typedName`
+// writes it.
+fn typedTagExpected(values: List<str>) -> str:
+  mut names: List<str> = []
+  for value in values:
+    now names.push("`" + typedName(value) + "`")
+  "one of " + names.join(", ")
+
+fn typedBool(doc: Doc, node: int, mut sink: TypedSink) -> bool | TypedBad:
+  item = doc.nodes.get(node) ?: return typedWrong(doc, node, "a bool", mut sink)
+  if item.tag != 1: return typedWrong(doc, node, "a bool", mut sink)
+  jsonByte(doc.source.bytes(), item.start) == 116
+
+fn typedString(doc: Doc, node: int, mut sink: TypedSink) -> str | TypedBad:
+  item = doc.nodes.get(node) ?: return typedWrong(doc, node, "a string", mut sink)
+  if item.tag != 3: return typedWrong(doc, node, "a string", mut sink)
+  jsonDecode(doc.source, item.start, item.end)
+
+// A `String in lo..hi` takes a length in bytes in that range.
+fn typedLength(doc: Doc, node: int, range: str, length: int, mut sink: TypedSink) -> TypedBad:
+  expected = "a String of " + range + " bytes"
+  now sink.add(
+    doc
+    node
+    null
+    typedStart(doc, node)
+    "out_of_range"
+    expected
+    "string",
+    "expected " + expected + ", found " + length.text() + " bytes"
+  )
+  typedBad()
+
+// A key of a `Map<String in lo..hi, V>` takes a length in bytes in that
+// range: at the key.
+fn typedKeyLength(doc: Doc, child: int, range: str, length: int, mut sink: TypedSink):
+  item = doc.nodes.get(child)
+  at = if item is JsonNode: item.key_start else: 0
+  expected = "a key of " + range + " bytes"
+  now sink.add(
+    doc
+    child
+    null
+    at
+    "out_of_range"
+    expected
+    "string",
+    "expected " + expected + ", found " + length.text() + " bytes"
+  )
+
+// Bytes are standard base64 (RFC 4648 section 4), with padding: the
+// canonical encoding only, as `Bytes.fromBase64(s)` reads it, whose
+// refusal gives the reason and the byte offset in the text.
+// A `Raw` field's value: its bytes as the text
+// has them, any JSON kind. The text parsed whole, and a decode refuses a
+// repeated key anywhere in it, so they are one value `Raw.of` takes.
+fn typedRaw(doc: Doc, node: int, mut sink: TypedSink) -> Raw:
+  now sink.scanTree(doc, node)
+  Raw(RawText(source: doc.text(node)))
+
+fn typedBytes(doc: Doc, node: int, mut sink: TypedSink) -> Bytes | TypedBad:
+  text = typedString(doc, node, mut sink)
+  if text is TypedBad: return text
+  value = Bytes.fromBase64(text)
+  if value is ParseError:
+    expected = "base64 (RFC 4648, with `=` padding)"
+    now sink.add(
+      doc
+      node
+      null
+      typedStart(doc, node)
+      "invalid_format"
+      expected
+      "string",
+      "expected " + expected + ": " + value.message + " at byte " + value.at.text()
+    )
+    return typedBad()
+  value
+
+fn typedFloat(doc: Doc, node: int, mut sink: TypedSink) -> float64 | TypedBad:
+  item = doc.nodes.get(node) ?: return typedWrong(doc, node, "a number", mut sink)
+  if item.tag != 2: return typedWrong(doc, node, "a number", mut sink)
+  value = doc.float(node)
+  if value is JsonError:
+    now sink.found(doc, node, "out_of_range", "a finite float64")
+    return typedBad()
+  value
+
+fn typedFloat32(doc: Doc, node: int, mut sink: TypedSink) -> float32 | TypedBad:
+  wide = typedFloat(doc, node, mut sink)
+  if wide is TypedBad: return wide
+  narrow = wide.to(float32, nearest)
+  if narrow.isInfinite():
+    now sink.found(doc, node, "out_of_range", "a finite float32")
+    return typedBad()
+  narrow
+
+// Integer node `node`: an integer token, with no fraction or exponent;
+// else a `wrong_type` problem that names `expected`.
+fn typedInteger(doc: Doc, node: int, expected: str, mut sink: TypedSink) -> JsonNode | TypedBad:
+  item = typedNode(doc, node, 2, expected, mut sink)
+  if item is TypedBad: return item
+  bytes = doc.source.bytes()
+  let at = item.start
+  while at < item.end:
+    c = jsonByte(bytes, at)
+    if c == 46 or c == 69 or c == 101:
+      now sink.found(doc, node, "wrong_type", expected)
+      return typedBad()
+    now at = at.add(1, saturate)
+  item
+
+// "expected a uint8, found a number out of range": an `out_of_range` problem.
+fn typedRange(doc: Doc, node: int, expected: str, mut sink: TypedSink) -> TypedBad:
+  now sink.found(doc, node, "out_of_range", expected)
+  typedBad()
+
+// An `int`, with every problem named as `expected`: "an int", or a range
+// type's or a narrower integer's own words, as "an int in 0..100".
+// Accumulates negative digits, so that the signed minimum fits.
+fn typedInt(doc: Doc, node: int, expected: str, mut sink: TypedSink) -> int | TypedBad:
+  // `typedInteger`'s tests, in place.
+  item = doc.nodes.get(node) ?: return typedWrong(doc, node, expected, mut sink)
+  if item.tag != 2: return typedWrong(doc, node, expected, mut sink)
+  bytes = doc.source.bytes()
+  let scan = item.start
+  while scan < item.end:
+    c = jsonByte(bytes, scan)
+    if c == 46 or c == 69 or c == 101: return typedWrong(doc, node, expected, mut sink)
+    now scan = scan.add(1, saturate)
+  negative = jsonByte(bytes, item.start) == 45
+  let at = if negative: item.start.add(1, saturate) else: item.start
+  let value = 0
+  while at < item.end:
+    digit = jsonByte(bytes, at).sub(48, saturate)
+    product = value.mul(10, checked) ?: return typedRange(doc, node, expected, mut sink)
+    now value = product.sub(digit, checked) ?: return typedRange(doc, node, expected, mut sink)
+    now at = at.add(1, saturate)
+  if negative: return value
+  0.sub(value, checked) ?: typedRange(doc, node, expected, mut sink)
+
+fn typedInt8(doc: Doc, node: int, expected: str, mut sink: TypedSink) -> int8 | TypedBad:
+  value = typedInt(doc, node, expected, mut sink)
+  if value is TypedBad: return value
+  value.to(int8, checked) ?: typedRange(doc, node, expected, mut sink)
+
+fn typedInt16(doc: Doc, node: int, expected: str, mut sink: TypedSink) -> int16 | TypedBad:
+  value = typedInt(doc, node, expected, mut sink)
+  if value is TypedBad: return value
+  value.to(int16, checked) ?: typedRange(doc, node, expected, mut sink)
+
+fn typedInt32(doc: Doc, node: int, expected: str, mut sink: TypedSink) -> int32 | TypedBad:
+  value = typedInt(doc, node, expected, mut sink)
+  if value is TypedBad: return value
+  value.to(int32, checked) ?: typedRange(doc, node, expected, mut sink)
+
+fn typedUint8(doc: Doc, node: int, expected: str, mut sink: TypedSink) -> uint8 | TypedBad:
+  value = typedInt(doc, node, expected, mut sink)
+  if value is TypedBad: return value
+  value.to(uint8, checked) ?: typedRange(doc, node, expected, mut sink)
+
+fn typedUint16(doc: Doc, node: int, expected: str, mut sink: TypedSink) -> uint16 | TypedBad:
+  value = typedInt(doc, node, expected, mut sink)
+  if value is TypedBad: return value
+  value.to(uint16, checked) ?: typedRange(doc, node, expected, mut sink)
+
+fn typedUint32(doc: Doc, node: int, expected: str, mut sink: TypedSink) -> uint32 | TypedBad:
+  value = typedInt(doc, node, expected, mut sink)
+  if value is TypedBad: return value
+  value.to(uint32, checked) ?: typedRange(doc, node, expected, mut sink)
+
+// `-0` is 0; any other `-` is out of range.
+fn typedUint64(doc: Doc, node: int, expected: str, mut sink: TypedSink) -> uint64 | TypedBad:
+  item = typedInteger(doc, node, expected, mut sink)
+  if item is TypedBad: return item
+  bytes = doc.source.bytes()
+  negative = jsonByte(bytes, item.start) == 45
+  let at = if negative: item.start.add(1, saturate) else: item.start
+  let value: uint64 = 0
+  while at < item.end:
+    digit = jsonByte(bytes, at).sub(48, saturate).to(uint64, saturate)
+    product = value.mul(10, checked) ?: return typedRange(doc, node, expected, mut sink)
+    now value = product.add(digit, checked) ?: return typedRange(doc, node, expected, mut sink)
+    now at = at.add(1, saturate)
+  if negative and value != 0: return typedRange(doc, node, expected, mut sink)
+  value
+
+fn typedInt128(doc: Doc, node: int, expected: str, mut sink: TypedSink) -> int128 | TypedBad:
+  item = typedInteger(doc, node, expected, mut sink)
+  if item is TypedBad: return item
+  bytes = doc.source.bytes()
+  negative = jsonByte(bytes, item.start) == 45
+  let at = if negative: item.start.add(1, saturate) else: item.start
+  let value: int128 = 0
+  while at < item.end:
+    digit = jsonByte(bytes, at).sub(48, saturate).to(int128, saturate)
+    product = value.mul(10, checked) ?: return typedRange(doc, node, expected, mut sink)
+    now value = product.sub(digit, checked) ?: return typedRange(doc, node, expected, mut sink)
+    now at = at.add(1, saturate)
+  if negative: return value
+  let zero: int128 = 0
+  zero.sub(value, checked) ?: typedRange(doc, node, expected, mut sink)
+
+fn typedUint128(doc: Doc, node: int, expected: str, mut sink: TypedSink) -> uint128 | TypedBad:
+  item = typedInteger(doc, node, expected, mut sink)
+  if item is TypedBad: return item
+  bytes = doc.source.bytes()
+  negative = jsonByte(bytes, item.start) == 45
+  let at = if negative: item.start.add(1, saturate) else: item.start
+  let value: uint128 = 0
+  while at < item.end:
+    digit = jsonByte(bytes, at).sub(48, saturate).to(uint128, saturate)
+    product = value.mul(10, checked) ?: return typedRange(doc, node, expected, mut sink)
+    now value = product.add(digit, checked) ?: return typedRange(doc, node, expected, mut sink)
+    now at = at.add(1, saturate)
+  if negative and value != 0: return typedRange(doc, node, expected, mut sink)
+  value
+
+// A codec of one type `T`, for generic code that reads or writes a `T`
+// it can't name.
+// `json.codec<Config>()`, written where the type is concrete, gives one:
+// lsc writes a struct for `Config` beside its codecs whose `decode` and
+// `encode` call the same functions as `json.decode<Config>(text)` and
+// `json.encode<Config>(value)`, so they give exactly what those give.
+// Generic code takes one as a parameter and calls `codec.decode(text)`.
+// Where the type is concrete, call `json.decode<Config>(text)` itself.
+pub interface Codec<T>:
+  fn decode(self, text: str) -> T | DecodeError
+  // What `json.decodeDoc<T>(doc, i)` gives: node `i` of a `Doc` the caller
+  // parsed, read as `decode` reads the root after it parses the text.
+  fn decodeDoc(self, doc: Doc, i: int) -> T | DecodeError
+  fn encode(self, value: T) -> str | JsonError
+  // What `json.encode<T>(value, spaced: true)` gives: a space after each
+  // `,` and `:` outside a string. A method of its own, since an interface
+  // method's parameter takes no default.
+  fn encodeSpaced(self, value: T) -> str | JsonError
+  // What `json.encode<T>(value, indent: n)` gives: json.dumps(indent=n)'s
+  // layout.
+  fn encodeIndented(self, value: T, indent: int) -> str | JsonError

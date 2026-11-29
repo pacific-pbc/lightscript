@@ -1,0 +1,795 @@
+// The release check (the Catalog standard, section 6.2;
+// docs/l11-catalog-web.md, "The release check"): compares a release's
+// Catalog with the previous release's, both as `lsc catalog --dump` prints
+// them, and refuses a version too small for the changes, and a
+// deprecation this release adds whose sunset is less than 90 days away.
+
+import json
+import time
+
+// A dump that does not parse, or a version that is not `major.minor.patch`.
+pub error struct ReleaseError:
+  message: str
+
+// One change between the two Catalogs: its level ("major", "minor" or
+// "patch"), where it is, such as `orders.create input.lines[].quantity`,
+// and what changed.
+pub struct Change:
+  level: str
+  at: str
+  what: str
+
+// The check's result.
+// 1. `level`: what the changes need, "major", "minor", "patch" or "none".
+// 2. `changes`: each change, operations in the new Catalog's order.
+// 3. `refusals`: why the release is refused, empty when it may ship.
+pub struct Release:
+  level: str
+  changes: List<Change>
+  refusals: List<str>
+
+  fn ok(self) -> bool:
+    self.refusals.length() == 0
+
+  // One line per change, then one per refusal.
+  fn lines(self) -> List<str>:
+    mut out: List<str> = []
+    for c in self.changes:
+      now out.push(c.level + ": " + c.at + ": " + c.what)
+    for r in self.refusals:
+      now out.push("refused: " + r)
+    out
+
+// The days a deprecation this release adds must run before its sunset.
+fn sunsetDays() -> int:
+  90
+
+// Compares `old` and `new`, two `lsc catalog --dump` documents, for a
+// release from `old_version` to `new_version` on `release_ms`, Unix
+// milliseconds. The version must be greater, by at least the level the
+// changes need: major for a change that can break a client, minor for an
+// addition, patch for text.
+pub fn releaseCheck(
+  old: str
+  new: str
+  old_version: str
+  new_version: str
+  release_ms: int
+) -> Release | ReleaseError:
+  from = (
+    parseVersion(old_version)
+    ?: return ReleaseError(message: f'the old version "${old_version}" is not major.minor.patch')
+  )
+  to = (
+    parseVersion(new_version)
+    ?: return ReleaseError(message: f'the new version "${new_version}" is not major.minor.patch')
+  )
+  old_side = side(old, "the old Catalog")!
+  new_side = side(new, "the new Catalog")!
+  mut d = Diff(
+    old: old_side
+    new: new_side
+    release_ms: release_ms
+    changes: []
+    refusals: []
+    seen: []
+    queue: []
+  )
+  now d.operations()
+  let level = "none"
+  for c in d.changes:
+    if rank(c.level) > rank(level): now level = c.level
+  mut refusals = d.refusals
+  bump = bumpOf(from, to)
+  if bump == "none" or bump == "lower":
+    now refusals.push(f'the new version ${new_version} is not greater than ${old_version}')
+  elif rank(bump) < rank(level):
+    now refusals.push(
+      f'the changes need a ${level} release, and ${old_version} to ${new_version} is a ${bump} one'
+    )
+  Release(level: level, changes: d.changes, refusals: refusals)
+
+fn rank(level: str) -> int:
+  if level:
+    | == "major": 3
+    | == "minor": 2
+    | == "patch": 1
+    | else: 0
+
+// The step from one version to the next: "major", "minor", "patch", "none"
+// for the same version, or "lower".
+fn bumpOf(from: Version, to: Version) -> str:
+  if to.major != from.major: return (if to.major > from.major: "major" else: "lower")
+  if to.minor != from.minor: return (if to.minor > from.minor: "minor" else: "lower")
+  if to.patch != from.patch: return (if to.patch > from.patch: "patch" else: "lower")
+  "none"
+
+// One parsed dump, with its operations and items by path.
+struct Side:
+  doc: json.Doc
+  ops: List<str>
+  op_nodes: Map<str, int>
+  items: Map<str, int>
+
+fn side(text: str, name: str) -> Side | ReleaseError:
+  doc = json.parse(text)
+  if doc is json.JsonError: return ReleaseError(message: name + " is not JSON: " + doc.message)
+  root = doc.root()
+  mut ops: List<str> = []
+  mut op_nodes = Map<str, int>()
+  operations = (
+    doc.get(root, "operations")
+    ?: return ReleaseError(message: name + " has no operations: it is not a Catalog dump")
+  )
+  for node in doc.items(operations):
+    path = doc.getStringOr(node, "path", "")
+    if path != "" and not op_nodes.has(path):
+      now ops.push(path)
+      now op_nodes[path] = node
+  mut items = Map<str, int>()
+  listed = doc.get(root, "items")
+  if listed is int:
+    for node in doc.items(listed):
+      path = doc.getStringOr(node, "path", "")
+      if path != "": now items[path] = node
+  Side(doc: doc, ops: ops, op_nodes: op_nodes, items: items)
+
+// A shape's form, its one key: "int", "union", "ref" and so on.
+fn form(doc: json.Doc, shape: int) -> str:
+  doc.keys(shape).get(0) ?: ""
+
+// A shape's inner value, the value of its one key.
+fn inner(doc: json.Doc, shape: int) -> int:
+  doc.items(shape).get(0) ?: -1
+
+fn effectsRank(effects: str) -> int:
+  if effects:
+    | == "read": 1
+    | == "sensitive": 2
+    | == "write": 3
+    | == "destructive": 4
+    | else: 0
+
+// The comparison, as it goes.
+struct Diff:
+  old: Side
+  new: Side
+  release_ms: int
+  changes: List<Change>
+  refusals: List<str>
+  seen: List<str>
+  queue: List<Pending>
+
+  fn add(mut self, level: str, at: str, what: str):
+    mut changes = self.changes
+    now self.changes = []
+    now changes.push(Change(level: level, at: at, what: what))
+    now self.changes = changes
+
+  fn refuse(mut self, reason: str):
+    mut refusals = self.refusals
+    now self.refusals = []
+    now refusals.push(reason)
+    now self.refusals = refusals
+
+  // A deprecation this release adds, at `at`, with `deprecated` its
+  // arguments node (`use`, `sunset`) in the new Catalog.
+  fn deprecation(mut self, at: str, doc: json.Doc, deprecated: int):
+    sunset = doc.getStringOr(deprecated, "sunset", "")
+    let what = "deprecated"
+    if sunset != "": now what = what + ", sunset " + sunset
+    now self.add("minor", at, what)
+    if sunset == "":
+      now self.refuse(at + " is deprecated with no sunset")
+      return
+    date = time.parseDate(sunset)
+    if date is ParseError:
+      now self.refuse(at + "'s sunset \"" + sunset + "\" is not YYYY-MM-DD")
+      return
+    sunset_ms = date.epochDay().mul(86400000, saturate)
+    earliest = self.release_ms.add(sunsetDays().mul(86400000, saturate), saturate)
+    if sunset_ms < earliest:
+      now self.refuse(
+        f'${at}\'s sunset ${sunset} is less than ${sunsetDays()} days after the release'
+      )
+
+  fn operations(mut self):
+    for path in self.old.ops:
+      if not self.new.op_nodes.has(path): now self.add("major", path, "operation removed")
+    for path in self.new.ops:
+      n = self.new.op_nodes.get(path) ?: continue
+      o = self.old.op_nodes.get(path)
+      if o is int:
+        now self.operation(path, o, n)
+      else:
+        now self.add("minor", path, "operation added")
+    now self.drain()
+    now self.unreached()
+    now self.drain()
+    now self.deprecations()
+
+  // Compares each pair of declared types queued so far, and those they
+  // queue in turn. A queue, not recursion, so the depth of the calls is
+  // the nesting of one type's own shape, however long the chain of
+  // structs that reach each other.
+  fn drain(mut self):
+    let i = 0
+    while true:
+      p = self.queue.get(i) ?: break
+      now i = i.add(1, saturate)
+      now self.compareDeclared(p.old_name, p.new_name, p.input, p.at)
+    now self.queue = []
+
+  // Each struct or error struct in both Catalogs that no operation in both
+  // reached, by its own path, as an output: a field removed is still
+  // major.
+  fn unreached(mut self):
+    // A struct the old Catalog had and the new one does not: generated
+    // clients name it.
+    for path in self.old.items:
+      if self.new.items.has(path): continue
+      item = self.old.items.get(path) ?: continue
+      if isStructKind(self.old.doc.getStringOr(item, "kind", "")):
+        now self.add("major", path, "type removed")
+    for path in self.new.items:
+      if not self.old.items.has(path): continue
+      // Only structs, on either side: an alias is compared where it is
+      // used, by what it stands for, and its own entry says nothing of
+      // direction.
+      new_item = self.new.items.get(path) ?: continue
+      old_item = self.old.items.get(path) ?: continue
+      new_kind = self.new.doc.getStringOr(new_item, "kind", "")
+      old_kind = self.old.doc.getStringOr(old_item, "kind", "")
+      if not isStructKind(new_kind) and not isStructKind(old_kind): continue
+      if (
+        self.seen.contains(f'true ${path} ${path}')
+        or self.seen.contains(f'false ${path} ${path}')
+      ):
+        continue
+      now self.declared(path, path, false, path)
+
+  fn operation(mut self, path: str, o: int, n: int):
+    od = self.old.doc
+    nd = self.new.doc
+    old_effects = od.getStringOr(o, "effects", "")
+    new_effects = nd.getStringOr(n, "effects", "")
+    if effectsRank(new_effects) > effectsRank(old_effects):
+      now self.add("major", path, f'effects raised from ${old_effects} to ${new_effects}')
+    elif effectsRank(new_effects) < effectsRank(old_effects):
+      now self.add("minor", path, f'effects lowered from ${old_effects} to ${new_effects}')
+    old_cost = od.getIntOr(o, "cost", 1)
+    new_cost = nd.getIntOr(n, "cost", 1)
+    if old_cost != new_cost:
+      now self.add("minor", path, f'cost changed from ${old_cost} to ${new_cost}')
+    now self.scopes(path, o, n)
+    if textOf(od, od.get(o, "doc")) != textOf(nd, nd.get(n, "doc")):
+      now self.add("patch", path, "documentation changed")
+    now self.params(path, o, n)
+    old_result = od.get(o, "returns_shape")
+    new_result = nd.get(n, "returns_shape")
+    if old_result is int and new_result is int:
+      now self.shape(old_result, new_result, false, false, path + " result", 0)
+    elif old_result is int:
+      now self.add("major", path, "result removed")
+    elif new_result is int:
+      now self.add("major", path, "result added where there was none")
+
+  // A scope the call newly needs breaks a client granted the old ones.
+  fn scopes(mut self, path: str, o: int, n: int):
+    old_scopes = strings(self.old.doc, self.old.doc.get(o, "scopes"))
+    new_scopes = strings(self.new.doc, self.new.doc.get(n, "scopes"))
+    for s in new_scopes:
+      if not old_scopes.contains(s): now self.add("major", path, "needs the scope " + s)
+    for s in old_scopes:
+      if not new_scopes.contains(s): now self.add("minor", path, "no longer needs the scope " + s)
+
+  // The parameters, as the input's fields. A `data: String` parameter is
+  // the host's, not an argument.
+  fn params(mut self, path: str, o: int, n: int):
+    od = self.old.doc
+    nd = self.new.doc
+    old_params = arguments(od, od.get(o, "params"))
+    new_params = arguments(nd, nd.get(n, "params"))
+    // One struct parameter: its fields are the arguments.
+    if old_params.length() == 1 and new_params.length() == 1:
+      os = od.get(old_params.get(0) ?: -1, "shape") ?: -1
+      ns = nd.get(new_params.get(0) ?: -1, "shape") ?: -1
+      if isStruct(self.old, os) and isStruct(self.new, ns):
+        now self.shape(os, ns, true, false, path + " input", 0)
+        return
+    now self.members(od, old_params, nd, new_params, true, path + " input", "parameter", 0)
+
+  // Named members, parameters or fields, on one side and the other.
+  // Deprecations are checked apart, over every operation and item.
+  fn members(
+    mut self
+    od: json.Doc
+    old_list: List<int>
+    nd: json.Doc
+    new_list: List<int>
+    input: bool
+    at: str
+    noun: str
+    depth: int
+  ):
+    mut old_names: List<str> = []
+    for m in old_list:
+      name = od.getStringOr(m, "name", "")
+      now old_names.push(name)
+      here = at + "." + name
+      found = memberNamed(nd, new_list, name)
+      if found is null:
+        now self.add("major", here, noun + " removed")
+        continue
+      nm = found
+      os = od.get(m, "shape") ?: -1
+      ns = nd.get(nm, "shape") ?: -1
+      now self.shape(os, ns, input, false, here, depth)
+      if textOf(od, od.get(m, "doc")) != textOf(nd, nd.get(nm, "doc")):
+        now self.add("patch", here, "documentation changed")
+    for m in new_list:
+      name = nd.getStringOr(m, "name", "")
+      if old_names.contains(name): continue
+      here = at + "." + name
+      shape = nd.get(m, "shape") ?: -1
+      if input and not takesNull(self.new, shape, 0):
+        now self.add("major", here, "required " + noun + " added")
+      elif input:
+        now self.add("minor", here, "optional " + noun + " added")
+      else:
+        now self.add("minor", here, noun + " added")
+
+  // Whether the pair of shapes `o` and `n` was compared already in this
+  // direction, marking it compared. Node numbers are fixed within a dump,
+  // so each pair is compared once, and recursive types end.
+  fn visit(mut self, o: int, n: int, input: bool) -> bool:
+    key = f'${input} ${o} ${n}'
+    if self.seen.contains(key): return true
+    mut seen = self.seen
+    now self.seen = []
+    now seen.push(key)
+    now self.seen = seen
+    false
+
+  // Compares two shapes, `input` for what the client sends and else for
+  // what it gets. `open` says the union is marked `@open` in both
+  // Catalogs, so a client handles a member it does not know.
+  fn shape(mut self, o: int, n: int, input: bool, open: bool, at: str, depth: int):
+    // One type's own shape nests this deep only in a pathological dump;
+    // refuse it rather than pass it or run out of stack.
+    if depth > 256:
+      now self.refuse(at + ": a type's shape nests more than 256 deep; review the release by hand")
+      return
+    again = now self.visit(o, n, input)
+    if again: return
+    od = self.old.doc
+    nd = self.new.doc
+    of = form(od, o)
+    nf = form(nd, n)
+    next = depth.add(1, saturate)
+    // Aliases: compare what they stand for. A struct stays a ref.
+    old_alias = if of == "ref": aliasOf(self.old, refName(od, o)) else: null
+    new_alias = if nf == "ref": aliasOf(self.new, refName(nd, n)) else: null
+    if old_alias is int or new_alias is int:
+      oi = old_alias ?: o
+      ni = new_alias ?: n
+      both_open = (
+        old_alias is int
+        and new_alias is int
+        and isOpen(self.old, refName(od, o))
+        and isOpen(self.new, refName(nd, n))
+      )
+      now self.shape(oi, ni, input, both_open, at, next)
+      return
+    if of == "optional" or nf == "optional":
+      oi = if of == "optional": inner(od, o) else: o
+      ni = if nf == "optional": inner(nd, n) else: n
+      if of == "optional" and nf != "optional":
+        if input:
+          now self.add("major", at, "no longer takes null")
+        else:
+          now self.add("minor", at, "no longer gives null")
+      if nf == "optional" and of != "optional":
+        if input:
+          now self.add("minor", at, "now takes null")
+        else:
+          now self.add("major", at, "may now give null")
+      now self.shape(oi, ni, input, open, at, next)
+      return
+    if of == "union" or nf == "union":
+      now self.union(o, n, input, open, at, next)
+      return
+    if of != nf:
+      now self.add("major", at, f'type changed from ${of} to ${nf}')
+      return
+    if of:
+      | == "int": now self.range(o, n, input, at, "min", "max")
+      | == "string": now self.range(o, n, input, at, "min_bytes", "max_bytes")
+      | == "list": now self.shape(inner(od, o), inner(nd, n), input, false, at + "[]", next)
+      | == "map":
+        om = inner(od, o)
+        nm = inner(nd, n)
+        now self.shape(
+          od.get(om, "key") ?: -1,
+          nd.get(nm, "key") ?: -1
+          input
+          false,
+          at + "{key}"
+          next
+        )
+        now self.shape(
+          od.get(om, "value") ?: -1,
+          nd.get(nm, "value") ?: -1
+          input
+          false,
+          at + "{}"
+          next
+        )
+      | == "tuple": now self.parts(od.items(inner(od, o)), nd.items(inner(nd, n)), input, at, next)
+      | == "ref": now self.declared(refName(od, o), refName(nd, n), input, at)
+      | == "apply":
+        oa = inner(od, o)
+        na = inner(nd, n)
+        // A generic type: its arguments, then its definition.
+        now self.parts(
+          od.items(od.get(oa, "args") ?: -1)
+          nd.items(nd.get(na, "args") ?: -1)
+          input
+          at
+          next
+        )
+        now self.declared(od.getStringOr(oa, "ref", ""), nd.getStringOr(na, "ref", ""), input, at)
+      | else:
+        if textOf(od, o) != textOf(nd, n): now self.add("major", at, f'type changed (${of})')
+
+  // The parts of a tuple, or a generic type's arguments, in order.
+  fn parts(mut self, old_parts: List<int>, new_parts: List<int>, input: bool, at: str, depth: int):
+    if old_parts.length() != new_parts.length():
+      now self.add("major", at, f'${old_parts.length()} parts became ${new_parts.length()}')
+      return
+    let i = 0
+    while i < old_parts.length() and i < new_parts.length():
+      now self.shape(old_parts[i], new_parts[i], input, false, f'${at}.${i}', depth)
+      now i = i + 1
+
+  // Two bounded forms, `int` (`min`, `max`) or `string` (`min_bytes`,
+  // `max_bytes`): a narrower input or a wider output breaks a client.
+  fn range(mut self, o: int, n: int, input: bool, at: str, low: str, high: str):
+    od = self.old.doc
+    nd = self.new.doc
+    oi = inner(od, o)
+    ni = inner(nd, n)
+    old_type = od.getStringOr(oi, "type", "")
+    new_type = nd.getStringOr(ni, "type", "")
+    if old_type != new_type:
+      now self.add("major", at, f'type changed from ${old_type} to ${new_type}')
+      return
+    old_low = bound(od, oi, low)
+    old_high = bound(od, oi, high)
+    new_low = bound(nd, ni, low)
+    new_high = bound(nd, ni, high)
+    narrower = above(new_low, old_low) or below(new_high, old_high)
+    wider = above(old_low, new_low) or below(old_high, new_high)
+    what = f'range changed from ${rangeText(old_low, old_high)} to ${rangeText(new_low, new_high)}'
+    if input:
+      (
+        if narrower:
+          now self.add("major", at, "input " + what)
+        elif wider:
+          now self.add("minor", at, "input " + what)
+      )
+    else:
+      if wider:
+        now self.add("major", at, "output " + what)
+      elif narrower:
+        now self.add("minor", at, "output " + what)
+
+  // Queues two declared types to compare, once per pair and direction: a
+  // struct reached by several operations is compared once.
+  fn declared(mut self, old_name: str, new_name: str, input: bool, at: str):
+    key = f'${input} ${old_name} ${new_name}'
+    if self.seen.contains(key): return
+    mut seen = self.seen
+    now self.seen = []
+    now seen.push(key)
+    now self.seen = seen
+    mut queue = self.queue
+    now self.queue = []
+    now queue.push(Pending(old_name: old_name, new_name: new_name, input: input, at: at))
+    now self.queue = queue
+
+  // Two declared types by name, structs by their fields.
+  fn compareDeclared(mut self, old_name: str, new_name: str, input: bool, at: str):
+    od = self.old.doc
+    nd = self.new.doc
+    oi = self.old.items.get(old_name)
+    ni = self.new.items.get(new_name)
+    if oi is null or ni is null:
+      if old_name != new_name:
+        now self.add("major", at, f'type changed from ${old_name} to ${new_name}')
+      return
+    old_item = oi
+    new_item = ni
+    old_kind = od.getStringOr(old_item, "kind", "")
+    new_kind = nd.getStringOr(new_item, "kind", "")
+    if old_kind != new_kind:
+      now self.add("major", at, f'${old_name} changed from ${old_kind} to ${new_kind}')
+      return
+    // Another declared type in the same place is a changed type, even with
+    // the same fields: generated clients name it.
+    if old_name != new_name:
+      now self.add("major", at, f'type changed from ${old_name} to ${new_name}')
+    // Type parameters go by position: `Pair<A, B>` turned `Pair<B, A>`,
+    // with the same fields, swaps what each field holds.
+    old_params = strings(od, od.get(old_item, "type_params"))
+    new_params = strings(nd, nd.get(new_item, "type_params"))
+    if old_params.join(", ") != new_params.join(", "):
+      now self.add(
+        "major"
+        at
+        f'${new_name}: type parameters changed from <${old_params.join(", ")}> to <${new_params.join(", ")}>'
+      )
+    if old_kind == "struct" or old_kind == "error struct":
+      old_fields = od.items(od.get(old_item, "fields") ?: -1)
+      new_fields = nd.items(nd.get(new_item, "fields") ?: -1)
+      now self.members(od, old_fields, nd, new_fields, input, at, "field", 0)
+      return
+    // An alias, generic or not, reached through `apply`: what it stands for.
+    if old_kind == "type":
+      os = od.get(old_item, "shape") ?: -1
+      ns = nd.get(new_item, "shape") ?: -1
+      both_open = isOpen(self.old, old_name) and isOpen(self.new, new_name)
+      now self.shape(os, ns, input, both_open, at, 0)
+
+  // Two unions, or a union and one shape: their members, each matched at
+  // most once, by the name of a declared type, by form when one member
+  // has it, else by the whole shape.
+  fn union(mut self, o: int, n: int, input: bool, open: bool, at: str, depth: int):
+    od = self.old.doc
+    nd = self.new.doc
+    old_members = unionMembers(od, o)
+    new_members = unionMembers(nd, n)
+    mut old_keys: List<str> = []
+    for m in old_members:
+      now old_keys.push(memberKey(od, m, old_members, nd, new_members))
+    mut new_keys: List<str> = []
+    for m in new_members:
+      now new_keys.push(memberKey(nd, m, new_members, od, old_members))
+    let i = 0
+    while i < old_members.length() and i < old_keys.length():
+      key = old_keys[i]
+      m = old_members[i]
+      now i = i + 1
+      at_new = indexOfKey(new_keys, key)
+      if at_new is int:
+        now self.shape(m, new_members.get(at_new) ?: -1, input, false, at + "|" + key, depth)
+      else:
+        now self.add("major", at, "union member " + key + " removed")
+    for key in new_keys:
+      if old_keys.contains(key): continue
+      if input:
+        now self.add("minor", at, "union member " + key + " added")
+      elif open:
+        now self.add("minor", at, "union member " + key + " added to an @open union")
+      else:
+        now self.add("major", at, "union member " + key + " added")
+
+  // Each deprecation this release adds or moves, on an operation, a
+  // parameter or a field, wherever it is reached from.
+  fn deprecations(mut self):
+    od = self.old.doc
+    nd = self.new.doc
+    for path in self.new.ops:
+      n = self.new.op_nodes.get(path) ?: continue
+      o = self.old.op_nodes.get(path)
+      old_dep = if o is int: od.get(o, "deprecated") else: null
+      new_dep = nd.get(n, "deprecated")
+      now self.deprecationOf(path, old_dep, new_dep)
+      let old_params: List<int> = []
+      if o is int: now old_params = od.items(od.get(o, "params") ?: -1)
+      for p in nd.items(nd.get(n, "params") ?: -1):
+        name = nd.getStringOr(p, "name", "")
+        before = memberNamed(od, old_params, name)
+        old_p = if before is int: annotation(od, before, "deprecated") else: null
+        now self.deprecationOf(path + " input." + name, old_p, annotation(nd, p, "deprecated"))
+    for path in self.new.items:
+      n = self.new.items.get(path) ?: continue
+      o = self.old.items.get(path)
+      let old_fields: List<int> = []
+      if o is int: now old_fields = od.items(od.get(o, "fields") ?: -1)
+      for f in nd.items(nd.get(n, "fields") ?: -1):
+        name = nd.getStringOr(f, "name", "")
+        before = memberNamed(od, old_fields, name)
+        old_f = if before is int: annotation(od, before, "deprecated") else: null
+        now self.deprecationOf(path + "." + name, old_f, annotation(nd, f, "deprecated"))
+
+  fn deprecationOf(mut self, at: str, old_dep: int | null, new_dep: int | null):
+    if new_dep is int:
+      if old_dep is int:
+        old_sunset = self.old.doc.getStringOr(old_dep, "sunset", "")
+        new_sunset = self.new.doc.getStringOr(new_dep, "sunset", "")
+        if old_sunset == new_sunset: return
+        // A later sunset gives clients more time: it is not held to the
+        // 90 days again. (YYYY-MM-DD compares as text.)
+        if old_sunset != "" and new_sunset > old_sunset:
+          now self.add("minor", at, f'sunset moved from ${old_sunset} to ${new_sunset}')
+          return
+      now self.deprecation(at, self.new.doc, new_dep)
+    elif old_dep is int:
+      now self.add("minor", at, "no longer deprecated")
+
+// The members of a union shape, or the one shape that is not a union.
+fn unionMembers(doc: json.Doc, shape: int) -> List<int>:
+  if form(doc, shape) == "union": return doc.items(inner(doc, shape))
+  [shape]
+
+// How a union member is matched: a declared type by its name; any other
+// shape by its form when no other member on either side has that form,
+// else by the whole shape, so `List<int> | List<String>` matches each
+// list to its own.
+fn memberKey(
+  doc: json.Doc
+  shape: int
+  own: List<int>
+  other_doc: json.Doc
+  other: List<int>
+) -> str:
+  f = form(doc, shape)
+  if f == "ref": return refName(doc, shape)
+  if formCount(doc, own, f) < 2 and formCount(other_doc, other, f) < 2: return f
+  f + " " + textOf(doc, shape)
+
+fn formCount(doc: json.Doc, shapes: List<int>, f: str) -> int:
+  let n = 0
+  for m in shapes:
+    if form(doc, m) == f: now n = n.add(1, saturate)
+  n
+
+fn indexOfKey(keys: List<str>, key: str) -> int | null:
+  let i = 0
+  for k in keys:
+    if k == key: return i
+    now i = i.add(1, saturate)
+  null
+
+// Whether an input shape takes null, through aliases.
+fn takesNull(s: Side, shape: int, depth: int) -> bool:
+  f = form(s.doc, shape)
+  if f == "optional" or f == "null": return true
+  if f == "union":
+    for m in s.doc.items(inner(s.doc, shape)):
+      if form(s.doc, m) == "null": return true
+    return false
+  if depth > 16: return false
+  // An alias, or a generic alias applied, takes null when what it stands
+  // for does.
+  let name = ""
+  if f == "ref": now name = refName(s.doc, shape)
+  if f == "apply": now name = s.doc.getStringOr(inner(s.doc, shape), "ref", "")
+  if name == "": return false
+  target = aliasOf(s, name) ?: return false
+  takesNull(s, target, depth.add(1, saturate))
+
+// The shape a type alias stands for, or null for a path that is not one.
+fn aliasOf(s: Side, path: str) -> int | null:
+  item = s.items.get(path) ?: return null
+  if s.doc.getStringOr(item, "kind", "") != "type": return null
+  s.doc.get(item, "shape")
+
+// Whether the alias at `path` is marked `@open`.
+fn isOpen(s: Side, path: str) -> bool:
+  item = s.items.get(path) ?: return false
+  annotation(s.doc, item, "open") is int
+
+// The node of the annotation `name` on `node`, its `args` or the
+// annotation itself, or null.
+fn annotation(doc: json.Doc, node: int, name: str) -> int | null:
+  list = doc.get(node, "annotations") ?: return null
+  for a in doc.items(list):
+    if doc.getStringOr(a, "name", "") == name: return doc.get(a, "args") ?: a
+  null
+
+fn memberNamed(doc: json.Doc, list: List<int>, name: str) -> int | null:
+  for m in list:
+    if doc.getStringOr(m, "name", "") == name: return m
+  null
+
+// An operation's arguments: its parameters but a `data: String`.
+fn arguments(doc: json.Doc, params: int | null) -> List<int>:
+  mut out: List<int> = []
+  list = params ?: return out
+  for p in doc.items(list):
+    // `str` and `String` name one type.
+    ty = doc.getStringOr(p, "type", "")
+    if doc.getStringOr(p, "name", "") == "data" and (ty == "String" or ty == "str"): continue
+    now out.push(p)
+  out
+
+fn strings(doc: json.Doc, list: int | null) -> List<str>:
+  mut out: List<str> = []
+  node = list ?: return out
+  for i in doc.items(node):
+    s = doc.string(i)
+    if s is str: now out.push(s)
+  out
+
+// A node's canonical JSON, or "" for none.
+fn textOf(doc: json.Doc, node: int | null) -> str:
+  n = node ?: return ""
+  text = json.jcs(doc, n)
+  if text is str: return text
+  doc.text(n)
+
+// The type a `ref` shape names, or "".
+fn refName(doc: json.Doc, shape: int) -> str:
+  name = doc.string(inner(doc, shape))
+  if name is str: return name
+  ""
+
+// A shape's bound as the dump writes it, or null for none. Kept as text: a
+// `uint64` bound can be past an int's range.
+fn bound(doc: json.Doc, node: int, key: str) -> str | null:
+  n = doc.get(node, key) ?: return null
+  doc.text(n)
+
+// Whether the lower bound `a` is above `b`, none being the lowest.
+fn above(a: str | null, b: str | null) -> bool:
+  x = a ?: return false
+  y = b ?: return true
+  greater(x, y)
+
+// Whether the upper bound `a` is below `b`, none being the highest.
+fn below(a: str | null, b: str | null) -> bool:
+  x = a ?: return false
+  y = b ?: return true
+  greater(y, x)
+
+// Whether the integer `a` is greater than `b`, each written as JSON writes
+// an integer: an optional `-`, then digits with no leading zero.
+fn greater(a: str, b: str) -> bool:
+  x = a.bytes()
+  y = b.bytes()
+  x_negative = (x.get(0) ?: uint8(0)) == uint8(45)
+  y_negative = (y.get(0) ?: uint8(0)) == uint8(45)
+  if x_negative != y_negative: return y_negative
+  // The same sign: the longer magnitude is the larger, else the first
+  // digit that differs.
+  let larger = false
+  let same = true
+  if x.length() != y.length():
+    now larger = x.length() > y.length()
+    now same = false
+  else:
+    let i = 0
+    while i < x.length() and same:
+      p = x.get(i) ?: uint8(0)
+      q = y.get(i) ?: uint8(0)
+      if p != q:
+        now larger = p > q
+        now same = false
+      now i = i + 1
+  if same: return false
+  if x_negative: return not larger
+  larger
+
+fn rangeText(low: str | null, high: str | null) -> str:
+  l = low ?: ""
+  h = high ?: ""
+  if l == "" and h == "": return "any"
+  l + ".." + h
+
+// Whether `shape` is a ref to a struct of the dump.
+fn isStruct(s: Side, shape: int) -> bool:
+  if form(s.doc, shape) != "ref": return false
+  item = s.items.get(refName(s.doc, shape)) ?: return false
+  s.doc.getStringOr(item, "kind", "") == "struct"
+
+fn isStructKind(kind: str) -> bool:
+  kind == "struct" or kind == "error struct"
+
+// Two declared types waiting to be compared.
+struct Pending:
+  old_name: str
+  new_name: str
+  input: bool
+  at: str

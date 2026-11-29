@@ -1,0 +1,824 @@
+// jobs.backstop's unit tests: the pure decision against fake records and an injected clock,
+// then backstopBegin and backstopEnd against real files in a temp folder
+// and a fake po that logs each call.
+//
+//   lsc test lib/jobs
+//
+// Not here: a later push making a `retryable` job available at once,
+// which is the model's enqueue rule and its own test (lib/jobs/tests).
+
+// Native only: on node, `lsc test` builds this folder as a program with
+// `--main`, which refuses the package's `pub` functions (`pub fn
+// encodeWorker`), as
+// lib/jobs/tests is native only.
+// targets: native
+import json
+import testing.{expect, expectEqual}
+
+const bs_t0 = 1_795_300_000_000
+const bs_fleet = "bike.pny.lsc-fleet"
+const bs_minute = 60_000
+
+fn bsWorker(age_ms: int, units: List<str>) -> WorkerFile:
+  WorkerFile(v: 1, written_ms: bs_t0.sub(age_ms, saturate), host: "mac", units: units, proto: 1)
+
+fn bsLive() -> WorkerFile:
+  bsWorker(10_000, [bs_fleet, "bike.pny.lsc-follow"])
+
+fn bsRecord(id: int, state: RecordState, enqueued_ago: int) -> UnitRecord:
+  UnitRecord(
+    v: 1
+    job_id: id
+    enqueued_ms: bs_t0.sub(enqueued_ago, saturate)
+    timeout_ms: 20 * bs_minute
+    written_ms: bs_t0.sub(enqueued_ago, saturate)
+    state: state
+    outcome: null
+  )
+
+// A Seen with the worker live, no record, the last success 10 minutes ago
+// and nothing owed: the quiet case each test changes one thing of.
+fn bsSeen() -> Seen:
+  Seen(
+    now_ms: bs_t0
+    unit: bs_fleet
+    worker: bsLive()
+    record: null
+    last_ok_ms: bs_t0 - 10 * bs_minute
+    stale_alarm_ms: null
+    owed: false
+  )
+
+describe "decide":
+  it "exits when the worker is live, nothing is owed and the last success is recent":
+    d = decide(bsSeen())
+    expectEqual(d.run, false)!
+    expectEqual(d.why, Why.quiet)!
+    expectEqual(d.alarm, null)!
+    expect(d.line.contains("exit"), d.line)!
+
+  it "runs a trigger job the record holds open, with its id":
+    s = bsSeen()
+    d = decide(Seen(...s, record: bsRecord(41, .open, 2_000)))
+    expectEqual(d.run, true)!
+    expectEqual(d.why, Why.job)!
+    expectEqual(d.job_id, 41)!
+
+  it "runs an open job even with no worker file, as a timer run that saw it":
+    s = bsSeen()
+    d = decide(Seen(...s, worker: null, record: bsRecord(7, .open, 2_000)))
+    expectEqual(d.why, Why.job)!
+    expectEqual(d.job_id, 7)!
+
+  it "runs and alarms a dead worker even while its record holds an open job":
+    s = bsSeen()
+    d = decide(
+      Seen(...s, worker: bsWorker(20 * bs_minute, [bs_fleet]), record: bsRecord(42, .open, 2_000))
+    )
+    expectEqual(d.why, Why.job)!
+    expectEqual(d.job_id, 42)!
+    alarm = d.alarm
+    if alarm != null:
+      expect(alarm.subject.contains("dead or refused"), alarm.subject)!
+    else:
+      expect(false, "an alarm")!
+    unreadable = decide(Seen(...s, worker: readWorker("x"), record: bsRecord(42, .open, 2_000)))
+    expect(unreadable.alarm != null, "an alarm for a worker file it can't read")!
+
+  it "doesn't count an open job past its deadline as open":
+    s = bsSeen()
+    // timeout 20 minutes: written 21 minutes ago, its worker gave up on it.
+    late = decide(Seen(...s, record: bsRecord(43, .open, 21 * bs_minute)))
+    expectEqual(late.why, Why.quiet)!
+    expectEqual(late.job_id, null)!
+    expectEqual(inHand(bsRecord(43, .open, 26 * bs_minute), bs_t0), false)!
+    // One written in the future (a clock stepped back) still is.
+    expectEqual(decide(Seen(...s, record: bsRecord(44, .open, -5 * bs_minute))).why, Why.job)!
+
+  it "doesn't count an open job a run already answered with a success as open":
+    s = bsSeen()
+    answered = UnitRecord(
+      ...bsRecord(45, .open, 2_000)
+      outcome: RunOutcome(job_id: 45, ok: true, at_ms: bs_t0, why: "checked")
+    )
+    expectEqual(decide(Seen(...s, record: answered)).why, Why.quiet)!
+    // An outcome left from an earlier job doesn't answer this one, nor does a failure.
+    stale = UnitRecord(...answered, job_id: 46)
+    expectEqual(decide(Seen(...s, record: stale)).why, Why.job)!
+    failed = UnitRecord(
+      ...answered
+      outcome: RunOutcome(job_id: 45, ok: false, at_ms: bs_t0, why: "x")
+    )
+    expectEqual(decide(Seen(...s, record: failed)).why, Why.job)!
+
+  it "runs and alarms a unit record it can't read, so a format drift is loud":
+    s = bsSeen()
+    d = decide(Seen(...s, record: readRecord("{\"v\": 2, \"job_id\": 1}")))
+    expectEqual(d.run, true)!
+    expectEqual(d.why, Why.bad_record)!
+    expectEqual(d.job_id, null)!
+    alarm = d.alarm
+    if alarm != null:
+      expect(alarm.subject.contains("can't be read"), alarm.subject)!
+    else:
+      expect(false, "an alarm")!
+    expectEqual(
+      decide(Seen(...s, record: readRecord("x"), stale_alarm_ms: bs_t0 - bs_minute)).alarm
+      null
+    )!
+    // With a dead worker too, the line and the alarm name both.
+    d2 = decide(Seen(...s, worker: bsWorker(20 * bs_minute, [bs_fleet]), record: readRecord("x")))
+    expectEqual(d2.why, Why.bad_record)!
+    expect(d2.line.contains("dead or refused"), d2.line)!
+    alarm2 = d2.alarm
+    if alarm2 != null:
+      expect(alarm2.body.contains("The worker is also dead or refused"), alarm2.body)!
+    else:
+      expect(false, "an alarm")!
+
+  it "doesn't run for a retryable or done job: the server retries it":
+    s = bsSeen()
+    expectEqual(decide(Seen(...s, record: bsRecord(8, .retryable, 2_000))).why, Why.quiet)!
+    expectEqual(decide(Seen(...s, record: bsRecord(8, .done, 2_000))).why, Why.quiet)!
+
+  it "keeps today's cadence with no worker file, and doesn't alarm":
+    s = bsSeen()
+    d = decide(Seen(...s, worker: null))
+    expectEqual(d.run, true)!
+    expectEqual(d.why, Why.no_worker)!
+    expectEqual(d.alarm, null)!
+
+  it "keeps today's cadence when a fresh worker file doesn't list the unit (triggers off), with no alarm":
+    s = bsSeen()
+    d = decide(Seen(...s, worker: bsWorker(5_000, ["bike.pny.lsc-follow"])))
+    expectEqual(d.run, true)!
+    expectEqual(d.why, Why.switched_off)!
+    expectEqual(d.alarm, null)!
+
+  it "counts a worker file live up to a minute old, and not live past it":
+    s = bsSeen()
+    expectEqual(decide(Seen(...s, worker: bsWorker(bs_minute, [bs_fleet]))).why, Why.quiet)!
+    past = decide(Seen(...s, worker: bsWorker(bs_minute + 1, [bs_fleet])))
+    expectEqual(past.why, Why.not_live)!
+    expectEqual(past.run, true)!
+    expectEqual(past.alarm, null)!
+
+  it "alarms a worker file 10 minutes old, as a failure, and runs":
+    s = bsSeen()
+    d = decide(Seen(...s, worker: bsWorker(10 * bs_minute, [bs_fleet])))
+    expectEqual(d.run, true)!
+    expectEqual(d.why, Why.stale)!
+    expect(d.alarm != null, "an alarm")!
+    nine = decide(Seen(...s, worker: bsWorker(10 * bs_minute - 1, [bs_fleet])))
+    expectEqual(nine.why, Why.not_live)!
+    expectEqual(nine.alarm, null)!
+
+  it "alarms a stale worker at most once an hour per host":
+    s = Seen(...bsSeen(), worker: bsWorker(20 * bs_minute, [bs_fleet]))
+    within = decide(Seen(...s, stale_alarm_ms: bs_t0 - 30 * bs_minute))
+    expectEqual(within.alarm, null)!
+    expect(within.line.contains("alarm held"), within.line)!
+    expectEqual(within.run, true)!
+    expect(decide(Seen(...s, stale_alarm_ms: bs_t0 - 60 * bs_minute)).alarm != null, "an hour on")!
+    expect(
+      decide(Seen(...s, stale_alarm_ms: bs_t0 + bs_minute)).alarm != null
+      "a stamp from the future"
+    )!
+
+  it "alarms a worker file it can't read":
+    s = bsSeen()
+    d = decide(Seen(...s, worker: readWorker("{\"v\": 2}")))
+    expectEqual(d.why, Why.stale)!
+    expect(d.alarm != null, "an alarm")!
+
+  it "keeps today's cadence for a worker file from the future (a clock stepped back)":
+    s = bsSeen()
+    d = decide(Seen(...s, worker: bsWorker(-2 * bs_minute, [bs_fleet])))
+    expectEqual(d.why, Why.not_live)!
+    expectEqual(d.alarm, null)!
+
+  it "runs an owed run on a live worker":
+    s = bsSeen()
+    d = decide(Seen(...s, owed: true))
+    expectEqual(d.run, true)!
+    expectEqual(d.why, Why.owed)!
+
+  it "runs as the backstop 30 minutes after the last success, or with none":
+    s = bsSeen()
+    expectEqual(decide(Seen(...s, last_ok_ms: bs_t0 - 30 * bs_minute)).why, Why.due)!
+    expectEqual(decide(Seen(...s, last_ok_ms: bs_t0 - 30 * bs_minute + 1)).why, Why.quiet)!
+    expectEqual(decide(Seen(...s, last_ok_ms: null)).why, Why.due)!
+    expectEqual(decide(Seen(...s, last_ok_ms: bs_t0 + bs_minute)).why, Why.due)!
+
+  it "keeps today's cadence on a live worker after a failed run, until one succeeds":
+    s = bsSeen()
+    d = decide(Seen(...s, failed: true))
+    expectEqual(d.run, true)!
+    expectEqual(d.why, Why.failed)!
+    expectEqual(decide(Seen(...s, failed: false)).why, Why.quiet)!
+    // An open job still names itself, so its outcome is written.
+    expectEqual(decide(Seen(...s, failed: true, record: bsRecord(4, .open, 1_000))).why, Why.job)!
+
+fn bsFound(work: bool) -> RunFound:
+  RunFound(succeeded: true, found_work: work, detail: "")
+
+describe "inHand and missCheck":
+  it "finds nothing to check on a run that found no work":
+    d = decide(Seen(...bsSeen(), last_ok_ms: null))
+    expectEqual(missCheck(d, bsFound(false), null, bs_t0), MissCheck.none)!
+
+  it "checks only a live worker's backstop runs, owed, failed or due":
+    s = bsSeen()
+    job = decide(Seen(...s, record: bsRecord(3, .open, 1_000)))
+    expectEqual(missCheck(job, bsFound(true), null, bs_t0), MissCheck.none)!
+    gone = decide(Seen(...s, worker: null))
+    expectEqual(missCheck(gone, bsFound(true), null, bs_t0), MissCheck.none)!
+    owed = decide(Seen(...s, owed: true))
+    expectEqual(missCheck(owed, bsFound(true), null, bs_t0), MissCheck.look_again)!
+    failed = decide(Seen(...s, failed: true))
+    expectEqual(failed.why, Why.failed)!
+    expectEqual(missCheck(failed, bsFound(true), null, bs_t0), MissCheck.look_again)!
+    due = decide(Seen(...s, last_ok_ms: null))
+    expectEqual(missCheck(due, bsFound(true), null, bs_t0), MissCheck.look_again)!
+
+  it "counts a retryable record as in hand for an hour after the worker wrote it, not after":
+    // Written 59 minutes ago: in hand; 60 minutes ago: its job was discarded long since.
+    expectEqual(inHand(bsRecord(7, .retryable, 59 * bs_minute), bs_t0), true)!
+    expectEqual(inHand(bsRecord(7, .retryable, 60 * bs_minute), bs_t0), false)!
+
+  it "counts a running or retryable trigger job as in hand":
+    d = decide(Seen(...bsSeen(), last_ok_ms: null))
+    expectEqual(missCheck(d, bsFound(true), bsRecord(5, .open, 1_000), bs_t0), MissCheck.in_hand)!
+    expectEqual(
+      missCheck(d, bsFound(true), bsRecord(5, .retryable, 50 * bs_minute), bs_t0)
+      MissCheck.in_hand
+    )!
+
+  it "counts a job enqueued within its timeout plus 5 minutes as in hand, and not after":
+    d = decide(Seen(...bsSeen(), last_ok_ms: null))
+    // timeout 20 minutes, so the window is 25.
+    expectEqual(
+      missCheck(d, bsFound(true), bsRecord(6, .done, 25 * bs_minute - 1), bs_t0)
+      MissCheck.in_hand
+    )!
+    expectEqual(
+      missCheck(d, bsFound(true), bsRecord(6, .done, 25 * bs_minute), bs_t0)
+      MissCheck.look_again
+    )!
+    expectEqual(
+      missCheck(d, bsFound(true), bsRecord(6, .cancelled, 40 * bs_minute), bs_t0)
+      MissCheck.look_again
+    )!
+
+  it "looks again with no record, or one it can't read":
+    d = decide(Seen(...bsSeen(), last_ok_ms: null))
+    expectEqual(missCheck(d, bsFound(true), null, bs_t0), MissCheck.look_again)!
+    expectEqual(missCheck(d, bsFound(true), readRecord("not json"), bs_t0), MissCheck.look_again)!
+
+  it "finds a job that appears within the 60 s in hand, and none still not":
+    later = bs_t0 + 60_000
+    expectEqual(inHand(bsRecord(9, .open, -50_000), later), true)!
+    expectEqual(inHand(null, later), false)!
+
+  it "counts a record from the future as in hand, so a clock step doesn't alarm":
+    expectEqual(inHand(bsRecord(9, .done, -5 * bs_minute), bs_t0), true)!
+
+  it "with a known start, counts only work begun within 30 minutes, and a job enqueued since it":
+    d = decide(Seen(...bsSeen(), last_ok_ms: null))
+    full = bs_t0 - 10 * bs_minute
+    work = RunFound(succeeded: true, found_work: true, work_since_ms: full, detail: "lsc-0920de45")
+    // No job since the release went full: look again.
+    expectEqual(
+      missCheck(d, work, bsRecord(20, .done, 11 * bs_minute), bs_t0)
+      MissCheck.look_again
+    )!
+    expectEqual(missCheck(d, work, null, bs_t0), MissCheck.look_again)!
+    // A job enqueued when it went full, in any state, has it.
+    expectEqual(missCheck(d, work, bsRecord(21, .done, 10 * bs_minute), bs_t0), MissCheck.in_hand)!
+    expectEqual(
+      missCheck(d, work, bsRecord(21, .retryable, 9 * bs_minute), bs_t0)
+      MissCheck.in_hand
+    )!
+    // A release that went full 30 minutes ago or more (a yank, a hand promotion): no alarm.
+    old = RunFound(...work, work_since_ms: bs_t0 - 30 * bs_minute)
+    expectEqual(missCheck(d, old, null, bs_t0), MissCheck.none)!
+    // One from the future (a clock stepped back): no alarm.
+    expectEqual(
+      missCheck(d, RunFound(...work, work_since_ms: bs_t0 + bs_minute), null, bs_t0)
+      MissCheck.none
+    )!
+    // The look again uses the same rule.
+    expectEqual(inHandAgain(work, bsRecord(22, .open, 9 * bs_minute), bs_t0), true)!
+    expectEqual(inHandAgain(work, bsRecord(22, .open, 12 * bs_minute), bs_t0), false)!
+
+describe "withOutcome":
+  it "writes the run's outcome for its own job, keeping the rest":
+    r = bsRecord(12, .open, 1_000)
+    out = withOutcome(r, 12, false, "promoted lsc-0920de45 is not full yet", bs_t0)
+    if out is UnitRecord:
+      expectEqual(out.state, RecordState.open)!
+      expectEqual(out.enqueued_ms, r.enqueued_ms)!
+      expectEqual(
+        out.outcome
+        RunOutcome(
+          job_id: 12
+          ok: false
+          at_ms: bs_t0
+          why: "promoted lsc-0920de45 is not full yet"
+        )
+      )!
+    else:
+      expect(false, "the outcome is written")!
+
+  it "writes nothing when the record now names another job":
+    expectEqual(withOutcome(bsRecord(13, .open, 1_000), 12, true, "ok", bs_t0), null)!
+    expectEqual(withOutcome(null, 12, true, "ok", bs_t0), null)!
+
+describe "the files":
+  it "reads back what the worker writes":
+    w = bsLive()
+    text = encodeWorker(w)
+    if text is str: expectEqual(readWorker(text), w)! else: expect(false, text.message)!
+    r = UnitRecord(
+      ...bsRecord(14, .retryable, 1_000)
+      outcome: RunOutcome(job_id: 14, ok: false, at_ms: bs_t0, why: "x")
+    )
+    rtext = encodeRecord(r)
+    if rtext is str: expectEqual(readRecord(rtext), r)! else: expect(false, rtext.message)!
+
+  it "reads no file as null, and a bad one as Unreadable":
+    expectEqual(readWorker(null), null)!
+    expect(readWorker("{}") is Unreadable, "a worker file with no fields")!
+    expect(readRecord("{\"state\": \"lost\"}") is Unreadable, "a record with an unknown state")!
+
+// ---- backstopBegin and backstopEnd, on real files ---------------------------
+
+// A fake po in `dir` that appends its arguments, one per line, to
+// `dir/po-calls`, and exits 0.
+fn bsFakePo[fs](dir: str) -> str | IoError:
+  path = dir + "/po"
+  script = (
+    "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '"
+    + dir
+    + "/po-calls'\nprintf -- '--\\n' >> '"
+    + dir
+    + "/po-calls'\n"
+  )
+  await fs.writeAtomic(path, script, mode: 0o755)!
+  path
+
+// The account's home as env.homeDir() gives it, under the caller's grant.
+fn bsHomeIn[env]() -> str:
+  env.homeDir() catch ""
+
+fn bsPoCalls[fs](dir: str) -> str:
+  text <= fs.readTextStrict(dir + "/po-calls")
+  if text is str: text else: ""
+
+fn bsBackstopIn(dir: str, po: str) -> Backstop:
+  Backstop(
+    unit: bs_fleet
+    dir: dir
+    host: "mac"
+    owner: "owner-a"
+    sender: "lsc-fleet"
+    po: po
+    recheck_ms: 10
+  )
+
+fn bsWriteWorker[fs](dir: str, w: WorkerFile) -> null | IoError:
+  text = encodeWorker(w)
+  if text is json.JsonError: return OtherIoError(message: text.message)
+  await fs.writeAtomic(dir + "/worker", text + "\n")!
+  null
+
+fn bsWriteRecord[fs](dir: str, r: UnitRecord) -> null | IoError:
+  text = encodeRecord(r)
+  if text is json.JsonError: return OtherIoError(message: text.message)
+  await fs.writeAtomic(dir + "/" + bs_fleet, text + "\n")!
+  null
+
+describe "backstopBegin and backstopEnd":
+  it "mails a stale worker once, then not again within the hour" [fs, proc, clock]:
+    made <= fs.makeTempDir("jobs-backstop-")
+    dir = made!
+    po <= bsFakePo(dir)
+    b = bsBackstopIn(dir, po!)
+    t = clock.nowMs()
+    await bsWriteWorker(
+      dir
+      WorkerFile(
+        v: 1
+        written_ms: t.sub(20 * bs_minute, saturate)
+        host: "mac"
+        units: [bs_fleet]
+        proto: 1
+      )
+    )!
+    g <= backstopBegin(b, false)
+    first = g!
+    expectEqual(first.decision.why, Why.stale)!
+    mailed <= bsPoCalls(dir)
+    expect(mailed.contains("mac: jobs worker is dead or refused"), mailed)!
+    expect(mailed.contains("owner-a"), "mailed the owner")!
+    g2 <= backstopBegin(b, false)
+    expectEqual(g2!.decision.alarm, null)!
+    mailed2 <= bsPoCalls(dir)
+    expectEqual(mailed2.split("jobs worker is dead or refused:").length(), 2)!
+    await fs.removeTree(dir)!
+
+  it "writes an open job's outcome and stamps a success" [fs, proc, clock]:
+    made <= fs.makeTempDir("jobs-backstop-")
+    dir = made!
+    po <= bsFakePo(dir)
+    b = bsBackstopIn(dir, po!)
+    t = clock.nowMs()
+    await bsWriteWorker(
+      dir
+      WorkerFile(v: 1, written_ms: t, host: "mac", units: [bs_fleet], proto: 1)
+    )!
+    await bsWriteRecord(
+      dir
+      UnitRecord(
+        v: 1
+        job_id: 77
+        enqueued_ms: t
+        timeout_ms: 20 * bs_minute
+        written_ms: t
+        state: .open
+        outcome: null
+      )
+    )!
+    g <= backstopBegin(b, false)
+    gate = g!
+    expectEqual(gate.decision.job_id, 77)!
+    e <= backstopEnd(
+      b
+      gate
+      RunFound(succeeded: true, found_work: true, detail: "sent lsc-0920de45")
+    )
+    expect(e!.lines.length() == 1, "one line")!
+    text <= fs.readTextStrict(dir + "/" + bs_fleet)
+    r = readRecord(text!)
+    if r is UnitRecord:
+      (
+        if o := r.outcome:
+          expectEqual(o.job_id, 77)!
+          expectEqual(o.ok, true)!
+        else:
+          expect(false, "an outcome")!
+      )
+    else:
+      expect(false, "a readable record")!
+    stamp <= fs.exists(dir + "/" + bs_fleet + ".last")
+    expectEqual(stamp!, true)!
+    // With the success stamped and the job answered, the next timer run exits.
+    if r is UnitRecord:
+      await bsWriteRecord(dir, UnitRecord(...r, state: .done))!
+    again <= backstopBegin(b, false)
+    expectEqual(again!.decision.why, Why.quiet)!
+    mailed <= bsPoCalls(dir)
+    expectEqual(mailed, "")!
+    await fs.removeTree(dir)!
+
+  it "alarms a miss a backstop run finds with no trigger in hand, after looking again" [
+    fs
+    proc
+    clock
+  ]:
+    made <= fs.makeTempDir("jobs-backstop-")
+    dir = made!
+    po <= bsFakePo(dir)
+    b = bsBackstopIn(dir, po!)
+    t = clock.nowMs()
+    await bsWriteWorker(
+      dir
+      WorkerFile(v: 1, written_ms: t, host: "mac", units: [bs_fleet], proto: 1)
+    )!
+    g <= backstopBegin(b, false)
+    gate = g!
+    expectEqual(gate.decision.why, Why.due)!
+    e <= backstopEnd(
+      b
+      gate
+      RunFound(succeeded: false, found_work: true, detail: "main moved to 5de8607d")
+    )
+    ended = e!
+    expect(ended.lines.join("\n").contains("MISS"), ended.lines.join("\n"))!
+    mailed <= bsPoCalls(dir)
+    expect(mailed.contains("mac: jobs trigger missed: bike.pny.lsc-fleet"), mailed)!
+    expect(mailed.contains("none enqueued within its timeout plus 5 minutes"), mailed)!
+    expect(mailed.contains("tried the work itself and failed: main moved to 5de8607d"), mailed)!
+    expect(not mailed.contains("did the work itself"), mailed)!
+    // A failed run writes no success stamp, and leaves the failure state.
+    stamp <= fs.exists(dir + "/" + bs_fleet + ".last")
+    expectEqual(stamp!, false)!
+    failed <= fs.exists(dir + "/" + bs_fleet + ".failed")
+    expectEqual(failed!, true)!
+    await fs.removeTree(dir)!
+
+  it "doesn't alarm when a trigger job has the work in hand" [fs, proc, clock]:
+    made <= fs.makeTempDir("jobs-backstop-")
+    dir = made!
+    po <= bsFakePo(dir)
+    b = bsBackstopIn(dir, po!)
+    t = clock.nowMs()
+    await bsWriteWorker(
+      dir
+      WorkerFile(v: 1, written_ms: t, host: "mac", units: [bs_fleet], proto: 1)
+    )!
+    g <= backstopBegin(b, true)
+    gate = g!
+    expectEqual(gate.decision.why, Why.owed)!
+    await bsWriteRecord(
+      dir
+      UnitRecord(
+        v: 1
+        job_id: 78
+        enqueued_ms: t
+        timeout_ms: 20 * bs_minute
+        written_ms: t
+        state: .retryable
+        outcome: null
+      )
+    )!
+    e <= backstopEnd(b, gate, RunFound(succeeded: true, found_work: true, detail: "main moved"))
+    expect(e!.lines.join("\n").contains("in hand"), "in hand")!
+    mailed <= bsPoCalls(dir)
+    expectEqual(mailed, "")!
+    await fs.removeTree(dir)!
+
+  it "logs an alarm and mails nothing when the owner is none" [fs, proc, clock]:
+    made <= fs.makeTempDir("jobs-backstop-")
+    dir = made!
+    po <= bsFakePo(dir)
+    b = Backstop(...bsBackstopIn(dir, po!), owner: "none")
+    t = clock.nowMs()
+    await bsWriteWorker(
+      dir
+      WorkerFile(
+        v: 1
+        written_ms: t.sub(20 * bs_minute, saturate)
+        host: "mac"
+        units: [bs_fleet]
+        proto: 1
+      )
+    )!
+    g <= backstopBegin(b, false)
+    gate = g!
+    expect(gate.decision.alarm != null, "an alarm")!
+    expect(gate.lines.join("\n").contains("not mailed (owner none)"), gate.lines.join("\n"))!
+    mailed <= bsPoCalls(dir)
+    expectEqual(mailed, "")!
+    await fs.removeTree(dir)!
+
+  it "gives po the environment it names, HOME included (alarms were lost without it)" [
+    fs
+    proc
+    clock
+  ]:
+    made <= fs.makeTempDir("jobs-backstop-")
+    dir = made!
+    // A po that, as the real one, refuses with no HOME, and else records it.
+    po = dir + "/po-home"
+    await fs.writeAtomic(
+      po,
+      (
+        "#!/bin/sh\nif [ -z \"$HOME\" ]; then echo 'po: no home directory: HOME is not set and the account has none' >&2; exit 1; fi\n"
+        + "printf '%s\\n' \"home=$HOME\" >> '"
+        + dir
+        + "/po-calls'\n"
+      )
+      mode: 0o755
+    )!
+    t = clock.nowMs()
+    stale = WorkerFile(
+      v: 1
+      written_ms: t.sub(20 * bs_minute, saturate)
+      host: "mac"
+      units: [bs_fleet]
+      proto: 1
+    )
+    await bsWriteWorker(dir, stale)!
+    // The default, an empty environment: the mail fails, as it did, and the line says so.
+    g <= backstopBegin(bsBackstopIn(dir, po), false)
+    said = g!.lines.join("\n")
+    expect(said.contains("mail to owner-a failed (po exited 1: po: no home directory"), said)!
+    await fs.remove(dir + "/stale-alarm.last")!
+    // With poEnv's HOME, added to an environment that had none: mailed, and po saw it.
+    b = Backstop(...bsBackstopIn(dir, po), env: poEnv(["PATH=/usr/bin:/bin"], "/h/mac"))
+    g2 <= backstopBegin(b, false)
+    said2 = g2!.lines.join("\n")
+    expect(said2.contains("mailed owner-a"), said2)!
+    calls <= bsPoCalls(dir)
+    expectEqual(calls, "home=/h/mac\n")!
+    await fs.removeTree(dir)!
+
+  it "gives po this program's HOME when the Backstop sets no env and the caller grants env" [
+    fs
+    proc
+    clock
+    env
+  ]:
+    made <= fs.makeTempDir("jobs-backstop-")
+    dir = made!
+    po = dir + "/po-home"
+    await fs.writeAtomic(
+      po,
+      (
+        "#!/bin/sh\nif [ -z \"$HOME\" ]; then echo 'po: no home directory' >&2; exit 1; fi\n"
+        + "printf '%s\\n' \"home=$HOME\" >> '"
+        + dir
+        + "/po-calls'\n"
+      )
+      mode: 0o755
+    )!
+    t = clock.nowMs()
+    await bsWriteWorker(
+      dir
+      WorkerFile(
+        v: 1
+        written_ms: t.sub(20 * bs_minute, saturate)
+        host: "mac"
+        units: [bs_fleet]
+        proto: 1
+      )
+    )!
+    g <= backstopBegin[
+      fs
+      clock
+      proc
+      env.with(["HOME=/h/inherited"])
+    ](bsBackstopIn(dir, po), false)
+    said = g!.lines.join("\n")
+    expect(said.contains("mailed owner-a"), said)!
+    calls <= bsPoCalls(dir)
+    expectEqual(calls, "home=/h/inherited\n")!
+    await fs.removeTree(dir)!
+
+  it "gives po the account's home and this program's PATH when HOME is empty" [
+    fs
+    proc
+    clock
+    env
+  ]:
+    made <= fs.makeTempDir("jobs-backstop-")
+    dir = made!
+    po = dir + "/po-home"
+    await fs.writeAtomic(
+      po,
+      (
+        "#!/bin/sh\nif [ -z \"$HOME\" ]; then echo 'po: no home directory' >&2; exit 1; fi\n"
+        + "printf '%s\\n' \"home=$HOME\" \"path=$PATH\" >> '"
+        + dir
+        + "/po-calls'\n"
+      )
+      mode: 0o755
+    )!
+    t = clock.nowMs()
+    await bsWriteWorker(
+      dir
+      WorkerFile(
+        v: 1
+        written_ms: t.sub(20 * bs_minute, saturate)
+        host: "mac"
+        units: [bs_fleet]
+        proto: 1
+      )
+    )!
+    acct = bsHomeIn[env.with(["HOME=", "PATH=/usr/bin:/bin"])]()
+    expect(acct != "", "the account has a home")!
+    g <= backstopBegin[
+      fs
+      clock
+      proc
+      env.with(["HOME=", "PATH=/usr/bin:/bin"])
+    ](bsBackstopIn(dir, po), false)
+    said = g!.lines.join("\n")
+    expect(said.contains("mailed owner-a"), said)!
+    calls <= bsPoCalls(dir)
+    expectEqual(calls, "home=" + acct + "\npath=/usr/bin:/bin\n")!
+    await fs.removeTree(dir)!
+
+  it "poEnv adds HOME only where the environment has none":
+    expectEqual(poEnv(["PATH=/bin"], "/h/a"), ["PATH=/bin", "HOME=/h/a"])!
+    expectEqual(poEnv(["HOME=/h/b", "PATH=/bin"], "/h/a"), ["HOME=/h/b", "PATH=/bin"])!
+    expectEqual(poEnv(["PATH=/bin"], ""), ["PATH=/bin"])!
+    expectEqual(poEnv(["HOMEX=1"], "/h/a"), ["HOMEX=1", "HOME=/h/a"])!
+
+  it "goes on when po fails or is missing, and says the owner wasn't told" [fs, proc, clock]:
+    made <= fs.makeTempDir("jobs-backstop-")
+    dir = made!
+    failing = dir + "/po-fails"
+    await fs.writeAtomic(failing, "#!/bin/sh\necho 'po: no route' >&2\nexit 3\n", mode: 0o755)!
+    t = clock.nowMs()
+    await bsWriteWorker(
+      dir
+      WorkerFile(
+        v: 1
+        written_ms: t.sub(20 * bs_minute, saturate)
+        host: "mac"
+        units: [bs_fleet]
+        proto: 1
+      )
+    )!
+    g <= backstopBegin(bsBackstopIn(dir, failing), false)
+    gate = g!
+    expectEqual(gate.decision.why, Why.stale)!
+    said = gate.lines.join("\n")
+    expect(said.contains("mail to owner-a failed (po exited 3: po: no route)"), said)!
+    // A missing po: the stamp is an hour's, so clear it to let the next alarm out.
+    await fs.remove(dir + "/stale-alarm.last")!
+    g2 <= backstopBegin(bsBackstopIn(dir, dir + "/no-such-po"), false)
+    gate2 = g2!
+    said2 = gate2.lines.join("\n")
+    expect(said2.contains("mail to owner-a failed ("), said2)!
+    await fs.removeTree(dir)!
+
+  it "runs every timer run after a failed timer run with no job record, until a success removes the state" [
+    fs
+    proc
+    clock
+  ]:
+    made <= fs.makeTempDir("jobs-backstop-")
+    dir = made!
+    po <= bsFakePo(dir)
+    b = bsBackstopIn(dir, po!)
+    t = clock.nowMs()
+    await bsWriteWorker(
+      dir
+      WorkerFile(v: 1, written_ms: t, host: "mac", units: [bs_fleet], proto: 1)
+    )!
+    // A success 10 minutes ago: the timer run would exit, but it is owed.
+    await fs.writeAtomic(
+      dir + "/" + bs_fleet + ".last",
+      t.sub(10 * bs_minute, saturate).text() + "\n"
+    )!
+    g <= backstopBegin(b, true)
+    first = g!
+    expectEqual(first.decision.why, Why.owed)!
+    e <= backstopEnd(
+      b
+      first
+      RunFound(succeeded: false, found_work: false, detail: "promoted lsc-0920de45 is not full yet")
+    )
+    _ = e!
+    // The next timer run, nothing owed and the last success recent, runs anyway.
+    g2 <= backstopBegin(b, false)
+    second = g2!
+    expectEqual(second.decision.why, Why.failed)!
+    e2 <= backstopEnd(
+      b
+      second
+      RunFound(succeeded: true, found_work: false, detail: "sent lsc-0920de45")
+    )
+    _ = e2!
+    gone <= fs.exists(dir + "/" + bs_fleet + ".failed")
+    expectEqual(gone!, false)!
+    g3 <= backstopBegin(b, false)
+    expectEqual(g3!.decision.why, Why.quiet)!
+    await fs.removeTree(dir)!
+
+  it "words a miss of work with a known start by its own rule" [fs, proc, clock]:
+    made <= fs.makeTempDir("jobs-backstop-")
+    dir = made!
+    po <= bsFakePo(dir)
+    b = bsBackstopIn(dir, po!)
+    t = clock.nowMs()
+    await bsWriteWorker(
+      dir
+      WorkerFile(v: 1, written_ms: t, host: "mac", units: [bs_fleet], proto: 1)
+    )!
+    // A job for earlier work, enqueued 20 minutes ago and done: not in hand for this release.
+    await bsWriteRecord(
+      dir
+      UnitRecord(
+        v: 1
+        job_id: 80
+        enqueued_ms: t.sub(20 * bs_minute, saturate)
+        timeout_ms: 20 * bs_minute
+        written_ms: t.sub(20 * bs_minute, saturate)
+        state: .done
+        outcome: null
+      )
+    )!
+    g <= backstopBegin(b, false)
+    gate = g!
+    full = t.sub(5 * bs_minute, saturate)
+    e <= backstopEnd(
+      b
+      gate
+      RunFound(succeeded: true, found_work: true, work_since_ms: full, detail: "lsc-0920de45")
+    )
+    ended = e!
+    expect(ended.lines.join("\n").contains("MISS"), ended.lines.join("\n"))!
+    mailed <= bsPoCalls(dir)
+    expect(
+      mailed.contains(
+        "found work begun 5 min ago (lsc-0920de45) with no trigger job enqueued since"
+      )
+      mailed
+    )!
+    expect(not mailed.contains("timeout plus 5 minutes"), mailed)!
+    expect(mailed.contains("The run did the work itself."), mailed)!
+    await fs.removeTree(dir)!

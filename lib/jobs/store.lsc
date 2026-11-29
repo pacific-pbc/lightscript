@@ -1,0 +1,582 @@
+import json
+import store
+
+// lsc/jobs's log store, on the post
+// office store's pattern: one server owns an
+// append-only log, each change is one line appended and synced before the
+// call that made it is answered, and a replay of the log gives the same
+// state.
+//
+// Each line is `<16 hex digits> <the record's JSON>\n`, the digits the
+// first 8 bytes of the sha256 of the JSON, so a replay can tell a whole
+// record from a torn or damaged one. A log lsc/store's log wrote may start
+// with one header line of the same shape, naming format `lsc/jobs` and
+// `store_log` 1; a replay skips it. A replay applies records up to the
+// first line that is torn (no line end) or damaged (its sum doesn't
+// match), and stops there: it never applies a record past a bad one, so
+// the state is one the log really held. The bytes from the bad line on
+// are kept in a file beside the log, never deleted, and the log is cut
+// back to its last whole record. A line whose sum matches but whose
+// record this package can't read (a newer lsc/jobs wrote it), a log with
+// no Began first, and a Began of a newer version are refused instead
+// (LogError), and the log is left as it is: those bytes are as written,
+// so cutting them would lose synced records.
+//
+// Group commit: in each service call the server decides its records (the
+// rules are pure), hands them to the writer (LogWriter.submit, which
+// never blocks), and applies them to its state only once the writer has
+// taken them, so a refused call (Full, Stopped) changes nothing. It
+// answers the call once the writer's reply comes.
+//
+// The writer and its compaction are lsc/store's (lib/store/log.lsc, which
+// began as this file's): it takes every batch waiting, writes them in one
+// write, syncs once and replies to each; past the log's limit each reply
+// says compact_due, and the server hands it a snapshot of its state
+// (LogWriter.compact), or starts one built a chunk per call
+// (LogWriter.compactLater, servecore.lsc's snapshotStep), whose batches
+// committed during the build are its tail. A crash at any step leaves a
+// whole log, and a `.compact` found at start is removed.
+//
+// The file: a log lsc/store's writer has compacted, or that openLog made,
+// starts with lsc/store's header line (format "lsc/jobs"), which replayLog
+// skips; a log from before the move to lsc/store has none, and replays
+// the same (Nov 24 2026).
+
+pub fn logName() -> str:
+  "jobs.log"
+
+// The log's size at which batches' replies ask for a compaction: 64 MiB,
+// about 100,000 jobs' records (a job's four records take about 670 bytes),
+// so about 3 minutes at the target throughput of 500 jobs a second, and days
+// at our rate today. On a build host (lib/jobs/harness/storebench) a
+// compaction of 168,000 jobs, 58 MB, took 1.2 s and its replay 3.3 s.
+pub fn defaultLimitBytes() -> int:
+  67_108_864
+
+// How many batches may wait for the writer, by default. Past it, submit
+// refuses (Full), so a stuck disk can't grow memory without end: the
+// server changes nothing, answers 503 and the client retries.
+pub fn queueCapacity() -> int in 1..1_000_000:
+  65_536
+
+// How much of the log a replay reads at once.
+fn pieceBytes() -> int:
+  1_048_576
+
+pub error struct LogError:
+  message: str
+
+// The sum a line carries: the first 8 bytes of the JSON's sha256, in hex.
+fn sumOf(text: str) -> str:
+  (hash.sha256(text.bytes()).finish().slice(0, 8) ?: Bytes()).hex()
+
+// One record as its line, with the line end.
+pub fn encodeLine(c: Change) -> str | json.JsonError:
+  text = json.encode<Change>(c)
+  f'${sumOf(text)} ${text}\n'
+
+// What one line, without its line end, holds.
+pub struct ReadLine:
+  // Its record, when the sum matches and the record reads.
+  change: Change | null = null
+  // The sum matches: the line is as it was written.
+  whole: bool = false
+
+// A line's JSON, without its line end, when its sum matches; else null.
+fn wholeBody(line: Bytes) -> str | null:
+  text = line.text() catch ""
+  if text.length() < 18: return null
+  if (text.indexOf(" ") ?: -1) != 16: return null
+  sum = text.slice(0, 16) ?: return null
+  body = text.slice(17) ?: return null
+  if sumOf(body) != sum: return null
+  body
+
+pub fn readLine(line: Bytes) -> ReadLine:
+  body = wholeBody(line) ?: return ReadLine()
+  ReadLine(change: json.decode<Change>(body) catch null, whole: true)
+
+@wire(unknown: ignore)
+struct StoreHeader:
+  store_log: int
+  format: str
+  version: int
+
+// The jobs log format version an lsc/store header may name: the version
+// this build writes (jobsLogFormat).
+fn jobsHeaderVersion() -> int:
+  jobsLogFormat().version
+
+// Whether a line, without its line end, is a whole lsc/store log header
+// for lsc/jobs records (`{"store_log":1,"format":"lsc/jobs","version":1}`,
+// lib/store/log.lsc's `headerLine`):
+// true to skip it; a LogError for one this build can't read (another
+// `store_log`, or a newer version); false for a line that is no such
+// header, which replay then reads as a record.
+fn storeHeader(line: Bytes) -> bool | LogError:
+  body = wholeBody(line) ?: return false
+  h = json.decode<StoreHeader>(body) catch null
+  hd = h ?: return false
+  if hd.format != "lsc/jobs": return false
+  if hd.store_log != 1:
+    return LogError(
+      message: f'an lsc/store header of store_log ${hd.store_log}; this lsc/jobs reads 1'
+    )
+  if hd.version > jobsHeaderVersion():
+    return LogError(
+      message: f'written by a newer lsc/jobs (header version ${hd.version}; this one reads ${jobsHeaderVersion()})'
+    )
+  true
+
+// One line's record; null when the line is damaged or holds no record
+// this package reads (readLine tells the two apart).
+pub fn decodeLine(line: Bytes) -> Change | null:
+  readLine(line).change
+
+// What a replay found.
+pub struct Replayed:
+  state: State
+  records: int
+  // The bytes of whole records, from the log's start: where the next
+  // append goes.
+  good_bytes: int
+  // The bytes past them, a torn last record or a damaged one and every
+  // one after it; 0 when the log was whole.
+  dropped_bytes: int
+  // The file those bytes were kept in, beside the log; "" when none.
+  kept_in: str
+
+// Replays the log at `path`: applies its records in order, at monotonic
+// time `mono_ms`, up to its first torn or damaged line. When it stops
+// before the end, it keeps the bytes from there on in
+// `<path>.dropped-<now_ms>` (synced) and cuts the log back to its whole
+// records (synced), so the next append starts a line of its own. It
+// refuses (LogError), leaving the log as it is: a line whose sum matches
+// but whose record it can't read; a first record that is not a Began, or
+// none (a damaged Began, whose cut would restart the ids at 1); and a
+// Began of a newer version than this package writes. One lsc/store
+// header line before the first record is skipped and counted in
+// good_bytes; one of another `store_log` or a newer version is refused.
+pub fn replayLog[fs](path: str, now_ms: int, mono_ms: int) -> Replayed | IoError | LogError:
+  h <= fs.open(path, write: true, create: false, noFollow: true)
+  let f = h!
+  sized <= f.size()
+  if sized is IoError:
+    now f.close()
+    return sized
+  mut st = emptyState()
+  let records = 0
+  let good = 0
+  let headed = false
+  // The log's bytes from file offset `pos`; the next line starts at
+  // `start` in them, and `i` scans for its end.
+  let pos = 0
+  let buf = Bytes()
+  let start = 0
+  let i = 0
+  while true:
+    if i >= buf.length():
+      read_at = pos.add(buf.length(), saturate)
+      if read_at >= sized: break
+      n = sized.sub(read_at, saturate).min(pieceBytes())
+      got <= f.readAt(read_at, n)
+      if got is IoError:
+        now f.close()
+        return got
+      if got.length() == 0: break
+      now buf = (buf.slice(start) ?: Bytes()) + got
+      now pos = pos.add(start, saturate)
+      now i = i.sub(start, saturate)
+      now start = 0
+      continue
+    if (buf.get(i) ?: 0) == 10:
+      raw = buf.slice(start, i) ?: Bytes()
+      hdr = if records == 0 and not headed: storeHeader(raw) else: false
+      if hdr is LogError:
+        now f.close()
+        return LogError(message: f'${path}: ${hdr.message}; the log is left as it is')
+      if hdr:
+        // lsc/store's header (lib/store/log.lsc), which
+        // lib/jobs writes once it moves onto that log, with a Began as the
+        // first record after it: skipped, so this build can still replay a
+        // log a later one wrote (a rollback).
+        now headed = true
+        now good = pos.add(i, saturate).add(1, saturate)
+        now start = i.add(1, saturate)
+        now i = i.add(1, saturate)
+        continue
+      line = readLine(raw)
+      if line.whole and line.change == null:
+        now f.close()
+        return LogError(
+          message: f'${path}: the line at byte ${pos.add(start, saturate)} is whole but holds no record this lsc/jobs reads (a newer one wrote it?); the log is left as it is'
+        )
+      c = line.change ?: break
+      if records == 0 and not (c is Began):
+        now f.close()
+        return LogError(
+          message: f'${path}: its first record is not a Began; the log is left as it is'
+        )
+      if c is Began:
+        if c.version > logVersion():
+          now f.close()
+          return LogError(
+            message: f'${path} was written by a newer lsc/jobs (log version ${c.version}; this one reads ${logVersion()})'
+          )
+      now st.apply(c, mono_ms)
+      now records = records.add(1, saturate)
+      now good = pos.add(i, saturate).add(1, saturate)
+      now start = i.add(1, saturate)
+    now i = i.add(1, saturate)
+  if records == 0:
+    now f.close()
+    return LogError(
+      message: f'${path}: no whole Began first (a damaged or empty log); the log is left as it is'
+    )
+  dropped = sized.sub(good, saturate)
+  let kept = ""
+  if dropped > 0:
+    rest <= f.readAt(good, dropped)
+    if rest is IoError:
+      now f.close()
+      return rest
+    now kept = f'${path}.dropped-${now_ms}'
+    w <= fs.writeAtomic(kept, rest, mode: 0o600)
+    if w is IoError:
+      now f.close()
+      return w
+    cut <= f.truncate(good)
+    if cut is IoError:
+      now f.close()
+      return cut
+    synced <= f.sync()
+    if synced is IoError:
+      now f.close()
+      return synced
+  now f.close()
+  Replayed(state: st, records: records, good_bytes: good, dropped_bytes: dropped, kept_in: kept)
+
+// The log's writer is lsc/store's (lib/store/log.lsc): group commit,
+// a failed write or sync stopping the log, and the background compaction
+// throttled to about a third of the disk, all as this file had them
+// before they moved there. A compaction's snapshot is encoded a chunk at a
+// time on a task of run's, paced the same way (carryBridges). A batch's
+// records are encoded and summed in submit, on the core, where before the
+// writer did it in flush: a few records a call. Its replies, and its
+// refusals, are lsc/store's.
+pub type Synced = store.Synced
+
+pub type Full = store.Full
+
+pub type Stopped = store.Stopped
+
+// The format lsc/store's header names in a jobs log: written at the head
+// of a new log and of each compacted one (replayLog skips it).
+pub fn jobsLogFormat() -> store.LogFormat:
+  store.LogFormat(name: "lsc/jobs", version: 1)
+
+// Faults the writer acts out, for tests only (the crash tests, and
+// serve_cases.lsc through ServeConfig.store_fault; the fleet's config
+// passes none): `compact_stop` ends a compaction as a crash would, after its step
+// n: 1, part of the snapshot written; 2, all written; 3, synced; 4, renamed
+// (the folder not synced). `write_fail` and `sync_fail` fail each batch's
+// write or sync, as a disk that refuses it would. `power_loss` acts out a
+// power cut: the leases and outcomes the server defers (submitWritten)
+// stay in memory until the next sync, so a SIGKILL drops them
+// (lsc/store's LogFault.power_loss; the kill test's --power-loss).
+pub struct StoreFault:
+  compact_stop: int in 0..4 = 0
+  write_fail: bool = false
+  sync_fail: bool = false
+  power_loss: bool = false
+
+// The change types a commit may answer once written, before their sync:
+// a fetch's lease
+// (Leased) and a run's outcome (Ended). A batch holding any other type
+// waits for its sync whatever its caller asked (servecore.lsc, commit),
+// so a route deferred by mistake still syncs; sync_cases.lsc checks the
+// routes that must wait.
+pub fn deferrable(c: Change) -> bool:
+  c is Leased or c is Ended
+
+// A compaction's snapshot on its way to lsc/store's writer: the records
+// as the server's core builds them, and lsc/store's channel for their
+// texts. LogWriter.run encodes them on a task of its own, off the core, a
+// chunk at a time (carryBridges).
+struct Bridge:
+  changes: Channel<List<Change>>
+  texts: Channel<List<str>>
+
+// The writer of one log: the server's service hands it batches of
+// records, and its task (run) writes them through lsc/store's writer.
+pub struct LogWriter:
+  inner: store.LogWriter
+  bridges: Channel<Bridge>
+  // For tests only: submit takes every batch as one that did not encode.
+  fail_encode: bool = false
+  // For tests only: submit adds an empty text to every batch, which
+  // lsc/store refuses.
+  bad_text: bool = false
+
+  // Hands `changes` to the writer, never waiting, and gives the channel
+  // its reply comes on: Synced once they are synced, or the IoError that
+  // stopped the log. Full when the queue's batches wait, Stopped after
+  // stop(): then the writer has not taken them, and the server applies
+  // none of them. A batch that does not encode, or that lsc/store refuses
+  // (no Change can do either today: no floats, and JSON text holds no raw
+  // line end), breaks the log (lsc/store's breakLog) and is Stopped: the
+  // server applies it no more than a refused one, no later batch is taken,
+  // and run gives the error back, so the server exits and its restart
+  // replays the log, as for a failed write (serve.lsc).
+  fn submit(self, changes: List<Change>) -> Channel<Synced | IoError> | Full | Stopped:
+    texts = encodeAll(changes)
+    if self.fail_encode:
+      stopped <= breakFor(self, "a batch did not encode: a test's fault (fail_encode)")
+      return stopped
+    // bad_text (tests only) hands lsc/store a text it refuses.
+    got <= self.inner.submit(if self.bad_text: texts.concat([""]) else: texts)
+    if got is store.LogError:
+      stopped <= breakFor(self, "lsc/store refused a batch: " + got.message)
+      return stopped
+    got
+
+  // As submit, but the reply comes once `changes` are written, before
+  // they are synced (lsc/store's submitWritten): for the leases and the
+  // outcomes that replay and the leases cover. A batch that does not
+  // encode breaks the log as
+  // submit's does.
+  fn submitWritten(self, changes: List<Change>) -> Channel<Synced | IoError> | Full | Stopped:
+    texts = encodeAll(changes)
+    if self.fail_encode:
+      stopped <= breakFor(self, "a batch did not encode: a test's fault (fail_encode)")
+      return stopped
+    got <= self.inner.submitWritten(if self.bad_text: texts.concat([""]) else: texts)
+    if got is store.LogError:
+      stopped <= breakFor(self, "lsc/store refused a batch: " + got.message)
+      return stopped
+    got
+
+  // submitWritten when `deferred`, else submit.
+  fn submitAs(
+    self
+    changes: List<Change>
+    deferred: bool
+  ) -> Channel<Synced | IoError> | Full | Stopped:
+    if deferred:
+      got <= self.submitWritten(changes)
+      return got
+    plain <= self.submit(changes)
+    plain
+
+  // A reply once every batch handed in before it is synced (lsc/store's
+  // barrier): what a reader of the state waits for, so it never reports a
+  // change a power cut could still take back.
+  fn barrier(self) -> Channel<Synced | IoError> | Full | Stopped:
+    got <= self.inner.barrier()
+    got
+
+  // Hands the writer a snapshot of the state (State.snapshot) to compact
+  // the log to. Hand it in the same service call that took it, so it falls
+  // between the batches before and after it, as the state does.
+  // It goes as a compactLater whose snapshot is already built, so its
+  // encoding happens off the core, a chunk at a time, as compactLater's.
+  fn compact(self, snapshot: List<Change>) -> Channel<Synced | IoError> | Full | Stopped:
+    got <= self.compactLater()
+    if got is Full or got is Stopped: return got
+    _ <= got.snapshot.trySend(snapshot)
+    got.reply
+
+  // A compaction whose snapshot comes later: the reply channel, and the
+  // channel to send the snapshot on once it is built. Hand it in the
+  // service call that starts the build (startSnapshot), so the snapshot
+  // falls between the batches before and after it, as the state it holds
+  // does; the batches handed in while it is built are the compaction's
+  // tail. Closing `snapshot` with nothing sent fails the compaction, which
+  // stops the log.
+  fn compactLater(self) -> CompactLater | Full | Stopped:
+    got <= self.inner.compactLater()
+    if got is Full or got is Stopped: return got
+    changes = Channel<List<Change>>(capacity: 1)
+    sent <= self.bridges.trySend(Bridge(changes: changes, texts: got.snapshot))
+    if sent != true:
+      // No run to carry it: the compaction fails, as an abandoned build's.
+      let t = got.snapshot
+      now t.close()
+    CompactLater(reply: got.reply, snapshot: changes)
+
+  // Breaks the log: lsc/store's breakLog (its queue closes, and run gives
+  // `e` back once it has written the batches handed in before, unless a
+  // failed write, sync or compaction broke the log first) and the
+  // bridges closed, as stop() does, so run's tasks end and the server
+  // exits for its restart to replay the log (submit's failed encode; the
+  // core's failLog).
+  fn breakLog(self, e: IoError):
+    await self.inner.breakLog(e)
+    let b = self.bridges
+    now b.close()
+
+  // No more batches: run ends once it has written those waiting and
+  // finished any compaction under way.
+  fn stop(mut self):
+    now self.inner.stop()
+    now self.bridges.close()
+
+  // The writer task, from `start_bytes` (Replayed.good_bytes): lsc/store's
+  // writer, and a task that encodes each compactLater's snapshot for it.
+  // Gives back the error that stopped the log, if one did.
+  fn run[fs, task, clock](
+    self
+    start_bytes: int
+    fault: StoreFault | null = null
+  ) -> null | IoError:
+    ff = fault ?: StoreFault()
+    lf = store.LogFault(
+      compact_stop: ff.compact_stop
+      write_fail: ff.write_fail
+      sync_fail: ff.sync_fail
+      power_loss: ff.power_loss
+    )
+    let ended: null | IoError = null
+    tasks.all:
+      task carryBridges(self.bridges)
+      got <= self.inner.run(start_bytes, fault: lf)
+      now ended = got
+    ended
+
+// What compactLater gives: where the compaction's reply comes, and where
+// its snapshot goes once built.
+pub struct CompactLater:
+  reply: Channel<Synced | IoError>
+  snapshot: Channel<List<Change>>
+
+// Each compactLater's snapshot, once the core sends it, encoded and handed
+// on to lsc/store's writer; one that never comes (its channel closed) or
+// doesn't encode closes the writer's, which fails that compaction.
+fn carryBridges[clock](bridges: Channel<Bridge>):
+  while true:
+    b <= bridges.receive()
+    br = b ?: return
+    came <= br.changes.receive()
+    let t = br.texts
+    if came == null:
+      now t.close()
+      continue
+    c = came
+    // A chunk at a time, paced as lsc/store paces its writes: after each
+    // chunk the task sleeps twice the chunk's encode time (at most
+    // 500 ms), so the encoding takes about a third of a CPU; with
+    // lsc/store's sums and writes, paced on a task of their own, a
+    // compaction can take somewhat more CPU in all than the old snapshot
+    // task's one third, up to about two thirds when the sums cost as much
+    // as the encoding. At most
+    // lsc/store's 4 MiB slice being written and three chunks of text are
+    // held at once: the one lsc/store is reading, the one in its channel
+    // and the one being sent; never the whole snapshot.
+    // lsc/store closes the channel when it won't take the snapshot (the
+    // log broken, the compaction failed): stop at the first refused send.
+    let at = 0
+    let ok = true
+    while at < c.length():
+      piece = c.slice(at, at.add(bridgeChunk(), saturate).min(c.length())) ?: []
+      started = clock.monoMs()
+      texts = encodeAll(piece)
+      took = clock.monoMs().sub(started, saturate)
+      sent <= t.send(texts)
+      if sent is ChannelClosed:
+        now ok = false
+        break
+      now at = at.add(piece.length(), saturate)
+      if at < c.length(): await clock.sleepMs(took.mul(2, saturate).clamp(1, 500))
+    if ok: _ <= t.send([]) else: now t.close()
+
+// How many records a snapshot chunk holds: about 1 MiB of text at a
+// jobs record's 150 to 250 bytes, a quarter of lsc/store's 4 MiB slice.
+fn bridgeChunk() -> int:
+  5_000
+
+fn encodeAll(changes: List<Change>) -> List<str>:
+  mut texts: List<str> = []
+  for c in changes:
+    now texts.push(json.encode<Change>(c))
+  texts
+
+// Breaks `w`'s log and gives the Stopped that says why.
+fn breakFor(w: LogWriter, why: str) -> Stopped:
+  message = "the jobs log is broken: " + why
+  await w.breakLog(OtherIoError(message: message))
+  Stopped(message: message)
+
+// Writes `snapshot` as a new log in `<path>.compact` (mode 0600), syncs
+// it, renames it over `path` and syncs `dir`, giving the new log's size.
+// `ff.compact_stop` ends it early, as a crash at that step would. For the
+// store bench and tests; the server compacts through LogWriter.
+pub fn compactLog[fs](path: str, dir: str, snapshot: List<Change>, ff: StoreFault) -> int | IoError:
+  next = path + ".compact"
+  mut lines: List<str> = [store.logHeaderLine(jobsLogFormat())]
+  for c in snapshot:
+    line = encodeLine(c)
+    if line is json.JsonError: return OtherIoError(message: "encode: " + line.message)
+    now lines.push(line)
+  bytes = lines.join("").bytes()
+  if ff.compact_stop == 1:
+    await fs.writeBytes(next, bytes.slice(0, bytes.length() / 2) ?: bytes, mode: 0o600)!
+    return OtherIoError(message: "a crash after half the snapshot (a test's fault)")
+  await fs.writeBytes(next, bytes, mode: 0o600)!
+  if ff.compact_stop == 2: return OtherIoError(message: "a crash before the sync (a test's fault)")
+  h <= fs.open(next, write: true, create: false, noFollow: true)
+  let g = h!
+  synced <= g.sync()
+  now g.close()
+  synced!
+  if ff.compact_stop == 3:
+    return OtherIoError(message: "a crash before the rename (a test's fault)")
+  await fs.rename(next, path)!
+  if ff.compact_stop == 4:
+    return OtherIoError(message: "a crash before the folder's sync (a test's fault)")
+  await fs.syncDir(dir)!
+  bytes.length()
+
+// What openLog gives: the replayed state and the log's writer, whose run
+// the server starts as a task from `replayed.good_bytes`.
+pub struct Opened:
+  replayed: Replayed
+  writer: LogWriter
+
+// Opens the jobs log in `dir` (the server's state folder): makes it, mode
+// 0600, with lsc/store's header and a Began record when there is none;
+// removes a `.compact` left by a compaction that crashed before its
+// rename; and replays it. `queue_capacity` is how many batches may wait
+// for the writer.
+pub fn openLog[fs](
+  dir: str
+  now_ms: int
+  mono_ms: int
+  limit_bytes: int = defaultLimitBytes()
+  queue_capacity: int in 1..1_000_000 = queueCapacity()
+  // lsc/store's LogWriter.sync_within_ms: the most a written, unsynced
+  // lease or outcome waits for its sync.
+  sync_within_ms: int in 1..60_000 = 50
+) -> Opened | IoError | LogError:
+  path = dir + "/" + logName()
+  next = path + ".compact"
+  left <= fs.exists(next)
+  if left!: await fs.remove(next)!
+  there <= fs.exists(path)
+  if not there!:
+    first = encodeLine(Began(version: logVersion(), next_id: 1, at_ms: now_ms))
+    if first is json.JsonError: return OtherIoError(message: "encode: " + first.message)
+    await fs.writeAtomic(path, store.logHeaderLine(jobsLogFormat()) + first, mode: 0o600)!
+  r <= replayLog(path, now_ms, mono_ms)
+  replayed = r!
+  writer = LogWriter(
+    inner: store.LogWriter(
+      ...store.logWriter(dir, logName(), jobsLogFormat(), limit_bytes, queue_capacity)
+      sync_within_ms: sync_within_ms
+    )
+    // A compactLater's bridge waits here until run's task takes it. The
+    // server sends one compaction at a time (servecore.lsc, compactLog),
+    // so one waits at most; 16 leaves room. Past it compactLater closes
+    // the snapshot's channel, the compaction fails and the log stops.
+    bridges: Channel<Bridge>(capacity: 16)
+  )
+  Opened(replayed: replayed, writer: writer)

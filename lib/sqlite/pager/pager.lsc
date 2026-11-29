@@ -1,0 +1,1579 @@
+// pager: SQLite's pager in rollback mode (pager.c), over an os.File for
+// the database and one for its journal (docs/file-layer.md, "pager").
+//
+// Pages are Bytes. Dirty pages stay in memory until commit, so the
+// database file changes only inside commit, after the journal is synced:
+// a rollback drops the dirty pages, and the journal is played back only
+// when it is hot, or when a commit failed after it began writing the
+// database. Savepoints keep the page images they need in memory, as
+// SQLite's in-memory sub-journal does. The journal mode is TRUNCATE on a
+// file and MEMORY in memory; PERSIST, OFF and MEMORY can be set
+// (docs/file-layer.md, "pager", item 8).
+import os
+import wal
+
+// The states of pager.c, PAGER_OPEN to PAGER_ERROR.
+pub fn stateOpen() -> int in 0..6:
+  0
+
+pub fn stateReader() -> int in 0..6:
+  1
+
+pub fn stateWriterLocked() -> int in 0..6:
+  2
+
+pub fn stateWriterCachemod() -> int in 0..6:
+  3
+
+pub fn stateWriterDbmod() -> int in 0..6:
+  4
+
+pub fn stateWriterFinished() -> int in 0..6:
+  5
+
+pub fn stateError() -> int in 0..6:
+  6
+
+// SQLITE_VERSION_NUMBER, written at header offset 96 on each commit.
+pub fn versionNumber() -> int:
+  3054000
+
+pub struct Options:
+  // An in-memory database: journal_mode=MEMORY, no sync, no file locks.
+  memory: bool
+  // synchronous=OFF.
+  no_sync: bool
+  // synchronous=FULL or EXTRA (fullSync): the journal is synced before
+  // its header's record count is written, as well as after.
+  full_sync: bool
+  // Seeds the journal nonce (sqlite3_randomness for cksumInit).
+  seed: int
+  // The most clean pages kept (cache_size).
+  cache_pages: int in 0..1000000
+  // PAGER_OMIT_JOURNAL, for an ephemeral database: no journal and no
+  // undo, so a rollback or a savepoint rollback keeps the writes.
+  omit_journal: bool
+  // A database file opened read-only (sqlite3PagerIsreadonly): a hot
+  // journal can't be rolled back, and the B-tree refuses to write.
+  read_only: bool
+
+// A savepoint: the page images as they were when it was opened, for the
+// pages written since, and the database size then. An empty image is a
+// page taken with no content (getNoContent): a rollback leaves it.
+struct Savepoint:
+  orig: Map<int, Bytes>
+  n_orig: int
+
+pub struct Pager:
+  mut file: os.File
+  mut journal: os.File
+  // no_sync and full_sync change with setFlags.
+  mut opts: Options
+  mut page_size: int in 512..65536
+  mut state: int in 0..6
+  mut lock: int in 0..4
+  // The database size in pages, as the open transaction sees it; at its
+  // start; and in the file.
+  mut db_size: int in 0..4294967295
+  mut db_orig_size: int in 0..4294967295
+  mut db_file_size: int in 0..4294967295
+  mut clean: Map<int, Bytes>
+  mut dirty: Map<int, Bytes>
+  // The pages whose originals are in the journal (pInJournal).
+  mut journaled: Map<int, bool>
+  // Dirty pages not to be written at commit (PGHDR_DONT_WRITE): freelist
+  // leaves, whose bytes no one reads.
+  mut dont_write: Map<int, bool>
+  mut journal_off: int
+  mut journal_hdr: int
+  mut n_rec: int
+  mut nonce: uint32
+  mut savepoints: List<Savepoint>
+  mut change_count_done: bool
+  // The error that put the pager in the ERROR state.
+  mut err: int
+  mut rng: uint64
+  // Header bytes 24..40 of page 1 when the cache was last valid: another
+  // process's commit changes the change counter there.
+  mut header: Bytes
+  // journal_mode, PAGER_JOURNALMODE_*: 1 persist, 2 off, 3 truncate, 4
+  // memory. The pager keeps no other (keepsJournalMode).
+  mut journal_mode: int in 0..5
+  // The journal under journal_mode=MEMORY (sqlite3MemJournalOpen). A hot
+  // journal is still looked for in the journal file, and played from it.
+  mut jmem: os.File
+  // The flags of each sync (syncFlags): syncFull() under PAGER_FULLFSYNC.
+  mut sync_flags: int
+  // cache_size (PCache.szCache): pages, or KiB if negative.
+  mut cache_size: int
+  // The database file's name, for sqlite3PagerFilename.
+  mut name: str
+  // The write-ahead log (docs/wal.md): over the -wal file that the open
+  // passed, or over an in-memory file when it passed none (has_log
+  // false). wal_on while the pager reads and writes through it
+  // (pagerUseWal). In heap-memory mode the pager then holds EXCLUSIVE on
+  // the database file; over the process's index (openWithShm), SHARED.
+  mut log: wal.Wal
+  mut has_log: bool
+  mut wal_on: bool
+  // Bytes 24..28 of page 1 as last read (dbFileVers): a WAL commit that
+  // writes page 1 sets its change counter to this plus one
+  // (pager_write_changecounter).
+  mut file_vers: uint32
+  // wal_autocheckpoint: after a commit that leaves this many frames or
+  // more in the log, a PASSIVE checkpoint; 0 never.
+  mut autockpt: int
+  // The busy handler (BusyHandler with sqliteDefaultBusyCallback): how
+  // long a lock wait may last in ms (busy_timeout, 0 for none); the
+  // waits since the statement began (nBusy, -1 once it gave up); and
+  // what it sleeps with, or null, and then no wait sleeps.
+  mut busy_timeout: int
+  mut busy_count: int
+  mut sleeper: os.Sleeper | null
+
+  // pager_shared_lock: a read lock, the hot-journal check and playback,
+  // and the cache check against the change counter. PAGER_OPEN to
+  // PAGER_READER.
+  fn sharedLock(mut self) -> null | os.Rc:
+    if self.state == stateError():
+      e = now self.recover()
+      if e is os.Rc: return e
+    if self.state != stateOpen(): return null
+    if not self.opts.memory and not self.wal_on:
+      got = now self.waitOnLock(os.sharedLock())
+      if got is os.Rc: return got
+      hot = now self.hasHotJournal()
+      if hot is os.Rc:
+        now self.unlockFile(os.noLock())
+        return hot
+      if hot:
+        // pagerSharedLock: a read-only connection can't play it back.
+        if self.opts.read_only:
+          now self.unlockFile(os.noLock())
+          return os.Rc(code: 776)
+        played = now self.rollbackHot()
+        if played is os.Rc:
+          now self.unlockFile(os.noLock())
+          return played
+      checked = now self.checkCache()
+      if checked is os.Rc:
+        now self.unlockFile(os.noLock())
+        return checked
+      found = now self.openLogIfPresent()
+      if found is os.Rc:
+        now self.unlockFile(os.noLock())
+        return found
+    if self.wal_on:
+      // pagerBeginReadTransaction: a snapshot of the log; the cache goes
+      // if another commit came since this connection's last one.
+      began = now self.beginLogRead()
+      if began is os.Rc: return began
+    sized = now self.readSize()
+    if sized is os.Rc:
+      // pager_unlock: in WAL mode the read ends, and EXCLUSIVE stays.
+      if self.wal_on:
+        now self.endLogRead()
+      elif not self.opts.memory:
+        now self.unlockFile(os.noLock())
+      return sized
+    now self.state = stateReader()
+    null
+
+  // pager_unlock, for a reader with no transaction: back to PAGER_OPEN.
+  // From the ERROR state, once the Btree holds no page, pager_unlock
+  // drops the cache and goes back to PAGER_OPEN, and leaves the journal
+  // hot for the next reader. Here recover() plays it back at once; if
+  // that fails, the pager stays in ERROR, and the next sharedLock tries
+  // again. It drops its lock then, unless the journal is jmem
+  // (journal_mode=MEMORY): jmem holds the only copy of the old pages, and
+  // its later playback would overwrite what another connection committed
+  // while no lock was held.
+  fn unlock(mut self):
+    if self.state == stateError():
+      r = now self.recover()
+      if r is os.Rc and not self.opts.memory and not self.memJournal():
+        now self.unlockFile(os.noLock())
+      return
+    if self.state != stateReader(): return
+    if self.wal_on:
+      // In WAL mode the read ends, and EXCLUSIVE stays (pager_unlock).
+      now self.endLogRead()
+    elif not self.opts.memory:
+      now self.unlockFile(os.noLock())
+    now self.state = stateOpen()
+
+  // sqlite3PagerBegin: a write transaction. RESERVED is taken now, and
+  // with `exclusive` (exFlag: BEGIN EXCLUSIVE, VACUUM) EXCLUSIVE too, but
+  // in WAL mode. The journal is started at the first page written. Where
+  // EXCLUSIVE is refused, the pager stays a reader that holds RESERVED
+  // until it unlocks, as SQLite's does.
+  fn begin(mut self) -> null | os.Rc:
+    now self.beginWith(false)
+
+  fn beginWith(mut self, exclusive: bool) -> null | os.Rc:
+    if self.state == stateError(): return os.Rc(code: self.err)
+    if self.state != stateReader(): return os.Rc(code: 21)
+    if self.wal_on:
+      w = now self.log.beginWrite()
+      if w is os.Rc: return w
+    elif not self.opts.memory:
+      got = now self.lockFile(os.reservedLock())
+      if got is os.Rc: return got
+      if exclusive:
+        ex = now self.waitOnLock(os.exclusiveLock())
+        if ex is os.Rc: return ex
+    now self.state = stateWriterLocked()
+    now self.db_orig_size = self.db_size
+    now self.change_count_done = false
+    null
+
+  // sqlite3PagerIsreadonly.
+  fn readOnly(self) -> bool:
+    self.opts.read_only
+
+  fn pageSize(self) -> int in 512..65536:
+    self.page_size
+
+  // sqlite3PagerSetPagesize, while the database is empty and no
+  // transaction has written: the cache is dropped, and in a read or write
+  // state the database's size is counted again in the new page size, as
+  // SQLite counts it from the file.
+  fn setPageSize(mut self, n: int) -> null | os.Rc:
+    if not powerOfTwo(n, 512, 65536): return os.Rc(code: 21)
+    if self.state > stateWriterLocked(): return os.Rc(code: 21)
+    now self.page_size = n.max(512).min(65536)
+    now self.clean = Map<int, Bytes>()
+    now self.dirty = Map<int, Bytes>()
+    if self.state == stateOpen(): return null
+    r = now self.readSize()
+    if r is os.Rc: return r
+    if self.state == stateWriterLocked(): now self.db_orig_size = self.db_size
+    null
+
+  fn pageCount(self) -> int:
+    self.db_size
+
+  fn inWrite(self) -> bool:
+    self.state >= stateWriterLocked() and self.state <= stateWriterFinished()
+
+  // The lock held on the database file (0 none to 4 EXCLUSIVE), and
+  // whether the pager is in the ERROR state.
+  fn heldLock(self) -> int in 0..4:
+    self.lock
+
+  fn inError(self) -> bool:
+    self.state == stateError()
+
+  // Page pgno from the cache, dirty or clean, or null: what get gives with
+  // no read and no change (sqlite3PagerLookup). So a caller that holds
+  // the pager in a field can read a cached page without taking it out.
+  fn cached(self, pgno: int) -> Bytes | null:
+    if self.state == stateError() or self.state == stateOpen(): return null
+    d = self.dirty.get(pgno)
+    if d != null: return d
+    self.clean.get(pgno)
+
+  // sqlite3PagerGet: page pgno's bytes, page_size long. A page past the
+  // end of the database reads as zeros.
+  fn get(mut self, pgno: int) -> Bytes | os.Rc:
+    if pgno < 1 or pgno > 4294967294: return os.Rc(code: 11)
+    if self.state == stateError(): return os.Rc(code: self.err)
+    if self.state == stateOpen(): return os.Rc(code: 21)
+    d = self.dirty.get(pgno)
+    if d != null: return d
+    c = self.clean.get(pgno)
+    if c != null: return c
+    if pgno > self.db_size: return zeros(self.page_size)
+    // readDbPage: in WAL mode the newest frame of the page in this
+    // snapshot, if the log has one; else the database file.
+    let data = Bytes.withCapacity(0)
+    let frame = 0
+    if self.wal_on:
+      found = now self.log.findFrame(pgno)
+      if found is os.Rc: return found
+      now frame = found
+    if frame > 0:
+      fd = now self.log.readFrame(frame, self.page_size)
+      if fd is os.Rc: return fd
+      now data = fd
+    elif pgno > self.db_file_size:
+      return zeros(self.page_size)
+    else:
+      r = now self.file.read(pgno.sub(1, saturate).mul(self.page_size, saturate), self.page_size)
+      if r is os.Rc: return r
+      now data = r.data
+    if pgno == 1: now self.file_vers = data.u32Be(24) ?: uint32(0)
+    if self.clean.length() >= self.cachePages(): now self.clean = Map<int, Bytes>()
+    now self.putClean(pgno, data)
+    data
+
+  // sqlite3PagerWrite, then the new bytes: the original goes to the
+  // journal first, once per transaction, and to each open savepoint that
+  // has not seen the page yet.
+  fn put(mut self, pgno: int, data: Bytes) -> null | os.Rc:
+    if self.state == stateError(): return os.Rc(code: self.err)
+    if not self.inWrite(): return os.Rc(code: 21)
+    if pgno < 1 or pgno > 4294967294: return os.Rc(code: 11)
+    if data.length() != self.page_size: return os.Rc(code: 21)
+    started = now self.startWrite()
+    if started is os.Rc: return started
+    // In WAL mode nothing is journaled: the log keeps the old pages.
+    to_journal = (
+      not self.wal_on
+      and pgno <= self.db_orig_size
+      and not (self.journaled.get(pgno) ?: false)
+    )
+    needs_old = not self.noJournal() and (to_journal or self.savepointsWant(pgno))
+    if needs_old:
+      old = now self.get(pgno)
+      if old is os.Rc: return now self.fail(old)
+      if to_journal:
+        w = now self.journalPage(pgno, old)
+        if w is os.Rc: return now self.fail(w)
+      now self.saveForSavepoints(pgno, old)
+    now self.putDirty(pgno, data)
+    if self.dont_write.has(pgno):
+      mut dw = self.dont_write
+      now self.dont_write = Map<int, bool>()
+      now dw.remove(pgno)
+      now self.dont_write = dw
+    if pgno > self.db_size: now self.db_size = pgno.max(0).min(4294967295)
+    null
+
+  // sqlite3PagerDontWrite: a dirty page that commit need not write, when no
+  // savepoint is open. Writing it again undoes this.
+  fn dontWrite(mut self, pgno: int):
+    if self.opts.memory or self.savepoints.length() > 0 or not self.dirty.has(pgno): return
+    mut dw = self.dont_write
+    now self.dont_write = Map<int, bool>()
+    now dw[pgno] = true
+    now self.dont_write = dw
+
+  // sqlite3PagerGet with PAGER_GET_NOCONTENT: a page about to be
+  // overwritten, whose old bytes no one needs. It is zeros even when it is
+  // cached, since getPageNormal clears the page (pager.c 5630-5678). Its
+  // original is never journaled (pInJournal), and no open savepoint keeps
+  // it (addToSavepointBitvecs).
+  fn getNoContent(mut self, pgno: int) -> Bytes | os.Rc:
+    if pgno < 1 or pgno > 4294967294: return os.Rc(code: 11)
+    if self.state == stateError(): return os.Rc(code: self.err)
+    if not self.inWrite(): return os.Rc(code: 21)
+    if pgno <= self.db_orig_size: now self.markJournaled(pgno)
+    now self.saveForSavepoints(pgno, Bytes.withCapacity(0))
+    zeros(self.page_size)
+
+  // sqlite3PagerTruncateImage: the database ends at page n when the
+  // transaction commits. As in SQLite, it comes right before the commit:
+  // a savepoint rolled back after it does not bring the pages back.
+  fn truncateImage(mut self, n: int) -> null | os.Rc:
+    if self.state == stateError(): return os.Rc(code: self.err)
+    if not self.inWrite(): return os.Rc(code: 21)
+    if n < 0 or n > self.db_size: return os.Rc(code: 21)
+    started = now self.startWrite()
+    if started is os.Rc: return started
+    now self.db_size = n.max(0).min(4294967295)
+    mut ds = self.dirty
+    now self.dirty = Map<int, Bytes>()
+    for k in ds.keys():
+      if k > n: now ds.remove(k)
+    now self.dirty = ds
+    null
+
+  // sqlite3PagerCommitPhaseOne and PhaseTwo: the change counter, then the
+  // journal synced with its record count, then the pages, the size and a
+  // sync of the database, then the journal finished (finishJournal).
+  // Under journal_mode=OFF there is no journal, but EXCLUSIVE is still
+  // taken before the database is written (syncJournal).
+  fn commit(mut self) -> null | os.Rc:
+    if self.state == stateError(): return os.Rc(code: self.err)
+    if self.state == stateReader(): return null
+    if not self.inWrite(): return os.Rc(code: 21)
+    if self.state == stateWriterLocked():
+      // Nothing was written. vdbeCommit takes EXCLUSIVE all the same, for
+      // each database in a write transaction (sqlite3PagerExclusiveLock,
+      // vdbeaux.c 2985), but in WAL mode. Where it is refused, the
+      // transaction stays.
+      if not self.wal_on and not self.opts.memory:
+        ex = now self.waitOnLock(os.exclusiveLock())
+        if ex is os.Rc: return ex
+      now self.endTransaction()
+      return null
+    if self.wal_on: return now self.commitLog()
+    counted = now self.incrChangeCounter()
+    if counted is os.Rc: return now self.fail(counted)
+    if not self.opts.memory:
+      if not self.noJournal():
+        cut = now self.journalCutPages()
+        if cut is os.Rc: return now self.fail(cut)
+      synced = now self.syncJournal()
+      if synced is os.Rc:
+        if synced.code == 5: return synced
+        return now self.fail(synced)
+    now self.state = stateWriterDbmod()
+    written = now self.writeDirty()
+    if written is os.Rc: return now self.fail(written)
+    now self.state = stateWriterFinished()
+    if not self.noJournal():
+      ended = now self.finishJournal(self.memJournal())
+      if ended is os.Rc: return now self.fail(ended)
+    now self.commitCache()
+    now self.endTransaction()
+    null
+
+  // sqlite3PagerRollback: drop the transaction's pages. The database
+  // file is untouched until commit, so the journal is played back only if
+  // a commit failed after it began writing. In the ERROR state it returns
+  // the error and keeps the state, until unlock or sharedLock recovers.
+  fn rollback(mut self) -> null | os.Rc:
+    if self.state == stateError(): return os.Rc(code: self.err)
+    if not self.inWrite(): return null
+    if self.wal_on:
+      // sqlite3WalUndo: no frame was written before the commit, so the
+      // dirty pages go and the log is as the transaction found it.
+      now self.dirty = Map<int, Bytes>()
+      now self.db_size = self.db_orig_size
+      u = now self.log.undo()
+      now self.endTransaction()
+      if u is os.Rc: return now self.fail(u)
+      return null
+    if self.noJournal():
+      // No undo was kept. In memory the writes stay, as they do in
+      // SQLite. A file's were never written, as the file changes only at
+      // commit, so they are dropped, as SQLite drops them with its cache
+      // when it puts the pager in the ERROR state (sqlite3PagerRollback).
+      if self.opts.memory:
+        return now self.commit()
+      now self.dirty = Map<int, Bytes>()
+      now self.db_size = self.db_orig_size
+      now self.endTransaction()
+      return null
+    if self.state >= stateWriterDbmod():
+      // A commit that failed after writing the database: play the
+      // journal back (pager_playback, not hot).
+      played = now self.playback(self.memJournal())
+      if played is os.Rc: return now self.fail(played)
+    now self.dirty = Map<int, Bytes>()
+    now self.db_size = self.db_orig_size
+    // A journal was opened at the first write (pager_end_transaction).
+    if self.journal_off > 0:
+      ended = now self.finishJournal(self.memJournal())
+      if ended is os.Rc: return now self.fail(ended)
+    now self.endTransaction()
+    null
+
+  // sqlite3PagerOpenSavepoint: savepoints up to n are open.
+  fn openSavepoint(mut self, n: int) -> null | os.Rc:
+    if not self.inWrite(): return os.Rc(code: 21)
+    mut ss = self.savepoints
+    now self.savepoints = []
+    while ss.length() < n:
+      now ss.push(Savepoint(orig: Map<int, Bytes>(), n_orig: self.db_size))
+    now self.savepoints = ss
+    null
+
+  // sqlite3PagerSavepoint: release (keep the changes) or roll back to
+  // savepoint i. Rolling back keeps savepoint i open, empty; releasing
+  // closes it. Rolling back to -1 undoes the whole transaction and closes
+  // every savepoint, and the transaction stays open: the file is not
+  // written before commit, so the pages its journal holds are the file's.
+  fn savepoint(mut self, rollback: bool, i: int) -> null | os.Rc:
+    if rollback and self.noJournal():
+      // No undo was kept: the writes stay, and savepoint i stays open. So
+      // does SQLite's, whose savepoint playback needs an open journal.
+      keep = i.add(1, saturate).max(0).min(self.savepoints.length())
+      now self.savepoints = self.savepoints.slice(0, keep) ?: []
+      return null
+    if rollback and i == -1:
+      if self.state == stateError(): return os.Rc(code: self.err)
+      if not self.inWrite(): return null
+      now self.dirty = Map<int, Bytes>()
+      now self.dont_write = Map<int, bool>()
+      now self.db_size = self.db_orig_size
+      now self.savepoints = []
+      return null
+    if i < 0 or i >= self.savepoints.length(): return null
+    if rollback:
+      s = self.savepoints.get(i) ?: return null
+      for pgno, page in s.orig:
+        if page.length() == 0: continue
+        now self.restore(pgno, page)
+      now self.db_size = s.n_orig.max(0).min(4294967295)
+      mut ds = self.dirty
+      now self.dirty = Map<int, Bytes>()
+      for k in ds.keys():
+        if k > s.n_orig: now ds.remove(k)
+      now self.dirty = ds
+    keep = if rollback: i + 1 else: i
+    mut ss = self.savepoints
+    now self.savepoints = []
+    mut kept: List<Savepoint> = []
+    let k = 0
+    while k < keep and k < ss.length():
+      sp = ss.get(k) ?: break
+      if rollback and k == i:
+        now kept.push(Savepoint(orig: Map<int, Bytes>(), n_orig: sp.n_orig))
+      else:
+        now kept.push(sp)
+      now k = k + 1
+    now self.savepoints = kept
+    null
+
+  // The database file's bytes as they stand, committed pages only, as
+  // sqlite3_serialize gives them for a database on a file.
+  fn image(mut self) -> Bytes | os.Rc:
+    if self.wal_on: return now self.logImage()
+    mut f = self.file
+    n = now f.size()
+    if n is os.Rc:
+      now self.file = f
+      return n
+    r = now f.read(0, n)
+    now self.file = f
+    if r is os.Rc: return r
+    r.data
+
+  fn close(mut self):
+    if self.inWrite(): r = now self.rollback()
+    now self.unlock()
+    // sqlite3WalClose: with EXCLUSIVE on the database file, a checkpoint,
+    // and the log cut to nothing (docs/wal.md, "What the engine does
+    // differently", item 2). In normal locking mode another connection
+    // here may hold the file, and then the log stays as it is for it. A
+    // read-only connection does not try. The file's lock goes after it,
+    // as pagerUnlockAndRollback drops it.
+    if self.wal_on and self.state == stateOpen():
+      let held = false
+      if not self.opts.read_only:
+        got = now self.lockFile(os.exclusiveLock())
+        now held = got == null
+      mut f = self.file
+      c = now self.log.close(mut f, self.walSyncFlags(), self.page_size, held)
+      now self.file = f
+    else:
+      now self.log.closeFile()
+    now self.wal_on = false
+    if not self.opts.memory: now self.unlockFile(os.noLock())
+    now self.file.close()
+    now self.journal.close()
+    now self.jmem.close()
+    // The sleeping task ends with the connection.
+    s = self.sleeper
+    if s is os.Sleeper:
+      mut z = s
+      now z.close()
+      now self.sleeper = null
+
+  // ---- settings ----
+
+  // sqlite3PagerGetJournalMode.
+  fn journalMode(self) -> int in 0..5:
+    self.journal_mode
+
+  // Whether the pager keeps journal mode `mode`. In memory, OFF and
+  // MEMORY, as sqlite3PagerSetJournalMode allows; on a file, PERSIST,
+  // OFF, TRUNCATE and MEMORY, and WAL if the open passed a -wal file
+  // (openWithLog). DELETE needs the os layer to delete a file.
+  fn keepsJournalMode(self, mode: int) -> bool:
+    if self.opts.memory: return mode == 2 or mode == 4
+    if mode == 5: return self.has_log
+    mode >= 1 and mode <= 4
+
+  // sqlite3PagerOkToChangeJournalMode: not once a write transaction has
+  // changed the cache, nor while the journal holds a transaction.
+  fn okToChangeJournalMode(self) -> bool:
+    self.state < stateWriterCachemod() and self.journal_off == 0
+
+  // sqlite3PagerSetJournalMode: the mode in force after it. A mode the
+  // pager does not keep leaves the mode as it was, as does a change that
+  // okToChangeJournalMode refuses. SQLite deletes the journal file on
+  // leaving PERSIST or TRUNCATE; here it stays, as PERSIST leaves its
+  // header zeroed and TRUNCATE leaves it empty, so it is not hot.
+  // While the log is open the mode stays WAL: closeLog comes first.
+  fn setJournalMode(mut self, mode: int) -> int in 0..5:
+    if self.wal_on: return self.journal_mode
+    if self.keepsJournalMode(mode) and self.okToChangeJournalMode():
+      now self.journal_mode = mode.max(0).min(5)
+    self.journal_mode
+
+  // sqlite3PagerLockingMode: a file is in normal mode (0) until EXCLUSIVE
+  // is in the pager. An in-memory database is in exclusive mode (1), as
+  // sqlite3PagerOpen sets exclusiveMode for a temp file and
+  // sqlite3PagerLockingMode never changes it.
+  // In WAL mode in heap-memory mode the pager holds EXCLUSIVE, as in
+  // exclusive mode (docs/wal.md, takeaway 2.3); with the process's index
+  // it is in normal mode.
+  fn lockingMode(self) -> int in 0..1:
+    if self.opts.memory: return 1
+    if self.wal_on and self.log.heap: return 1
+    0
+
+  // sqlite3PagerSetFlags: the synchronous level in bits 0-2 (1 OFF, 2
+  // NORMAL, 3 FULL, 4 EXTRA), and PAGER_FULLFSYNC (0x08) for syncFull()
+  // in each sync. An in-memory database never syncs. PAGER_CACHESPILL
+  // does nothing: the pager never spills.
+  fn setFlags(mut self, flags: int):
+    level = flags.bitAnd(7)
+    o = self.opts
+    let no_sync = level == 1
+    let full_sync = level >= 3
+    if o.memory:
+      now no_sync = true
+      now full_sync = false
+    now self.opts = Options(
+      memory: o.memory
+      no_sync: no_sync
+      full_sync: full_sync
+      seed: o.seed
+      cache_pages: o.cache_pages
+      omit_journal: o.omit_journal
+      read_only: o.read_only
+    )
+    now self.sync_flags = syncFlags(no_sync, flags.bitAnd(8) != 0)
+
+  // sqlite3PagerSetCachesize: n pages, or n KiB if negative.
+  fn setCacheSize(mut self, n: int):
+    now self.cache_size = n
+
+  // numberOfCachePages: a KiB size counts each page with its MemPage,
+  // 136 bytes on a 64-bit build (ROUND8(sizeof(MemPage)), the pager's
+  // nExtra).
+  fn cachePages(self) -> int in 0..1000000:
+    if self.cache_size >= 0: return self.cache_size.max(0).min(1000000)
+    n = self.cache_size.mul(-1024, saturate) / self.page_size.add(136, saturate).max(1)
+    n.max(0).min(1000000)
+
+  fn setFilename(mut self, name: str):
+    now self.name = name
+
+  // sqlite3PagerFilename(pPager, 1): "" for an in-memory database.
+  fn filename(self) -> str:
+    if self.opts.memory: return ""
+    self.name
+
+  // ---- the write-ahead log ----
+
+  fn walOn(self) -> bool:
+    self.wal_on
+
+  // walSyncFlags (sqlite3PagerSetFlags): the commit's sync in bits 0 and
+  // 1 under synchronous=FULL or EXTRA, the checkpoint's and the log
+  // header's in bits 2 and 3.
+  fn walSyncFlags(self) -> int:
+    if self.opts.no_sync or self.opts.memory: return 0
+    let f = self.sync_flags.mul(4, saturate)
+    if self.opts.full_sync: now f = f.bitOr(self.sync_flags)
+    f
+
+  // pagerOpenWalIfPresent, at a read from PAGER_OPEN outside WAL mode. A
+  // -wal that is not empty opens WAL mode over a database that is not;
+  // over an empty one it is cut, as SQLite deletes it. An empty -wal is
+  // the engine's stand-in for none, so with one, a pending WAL mode falls
+  // back to TRUNCATE, as SQLite's falls back to DELETE.
+  fn openLogIfPresent(mut self) -> null | os.Rc:
+    if not self.has_log: return null
+    sz = now self.log.size()
+    if sz is os.Rc: return sz
+    if sz == 0:
+      if self.journal_mode == 5: now self.journal_mode = 3
+      return null
+    n = now self.file.size()
+    if n is os.Rc: return n
+    if n == 0: return now self.log.clear()
+    now self.openLog()
+
+  // sqlite3PagerOpenWal and pagerOpenWal, then the log opened over the
+  // -wal file.
+  // In normal locking mode, with the process's index (openWithShm), the
+  // pager keeps SHARED, and the log maps the index, which pins the file
+  // against other processes (docs/wal.md, "The shared index").
+  // In heap-memory mode, which is exclusive locking mode, the log's index
+  // is this connection's alone, so the pager takes EXCLUSIVE first.
+  // A read-only connection can't take a write lock on its file
+  // (SQLITE_IOERR_LOCK). Over a log with frames it fails here, as SQLite in
+  // exclusive locking mode does, unless another connection here pins the
+  // file already. Over an empty log it keeps SHARED and reads every page
+  // from the database file (docs/wal.md, "What the engine does
+  // differently", item 7). The next read starts in WAL mode, from
+  // PAGER_OPEN. In memory there is no log, and the pager stays as it is
+  // (sqlite3PagerOpenWal on a temp file).
+  fn openLog(mut self) -> null | os.Rc:
+    if self.wal_on: return null
+    if self.opts.memory: return null
+    if not self.has_log: return os.Rc(code: 14)
+    let level = os.exclusiveLock()
+    let need_pin = true
+    if self.opts.read_only:
+      sz = now self.log.size()
+      if sz is os.Rc: return sz
+      if sz == 0:
+        now level = os.sharedLock()
+        now need_pin = false
+    if not self.log.heap: now level = os.sharedLock()
+    got = now self.lockFile(level)
+    if got is os.Rc: return got
+    seed = int(now self.random32())
+    sector = self.log.file.sectorSize()
+    now self.log = wal.reopen(self.log, self.opts.read_only, self.fileCaps(), sector, seed)
+    if not self.log.heap:
+      m = now self.log.map(need_pin)
+      if m is os.Rc: return m
+    now self.wal_on = true
+    now self.journal_mode = 5
+    now self.state = stateOpen()
+    null
+
+  // sqlite3PagerCloseWal, to leave WAL mode: a checkpoint, then the log
+  // cut to nothing. The rollback journal is used from the next
+  // transaction, and EXCLUSIVE stays until that one ends, as in SQLite.
+  fn closeLog(mut self) -> null | os.Rc:
+    if not self.wal_on: return null
+    if self.state != stateOpen(): return os.Rc(code: 21)
+    // pagerExclusiveLock first: a read-only connection fails here, and
+    // stays in WAL mode. Its file is open read-only, so in SQLite the OS
+    // refuses the write lock with SQLITE_IOERR_LOCK; here the registry
+    // would grant it with no OS call while the file is pinned.
+    if self.opts.read_only:
+      return os.Rc(code: 3850)
+    locked = now self.lockFile(os.exclusiveLock())
+    if locked is os.Rc: return locked
+    mut f = self.file
+    r = now self.log.finish(mut f, self.walSyncFlags(), self.page_size)
+    now self.file = f
+    if r is os.Rc:
+      // A failed checkpoint keeps WAL mode, and drops to SHARED but in
+      // exclusive mode (pager.c, sqlite3PagerCloseWal).
+      if self.lockingMode() == 0:
+        now self.unlockFile(os.sharedLock())
+      return r
+    now self.log.unmap(true)
+    now self.wal_on = false
+    now self.clean = Map<int, Bytes>()
+    null
+
+  // pagerBeginReadTransaction.
+  fn beginLogRead(mut self) -> null | os.Rc:
+    now self.log.endRead()
+    c = now self.log.beginReadSleeping(self.sleeper)
+    if c is os.Rc:
+      now self.clean = Map<int, Bytes>()
+      return c
+    if c: now self.clean = Map<int, Bytes>()
+    null
+
+  fn endLogRead(mut self):
+    now self.log.endRead()
+
+  // CommitPhaseOne in WAL mode (pagerWalFrames): the dirty pages up to the
+  // database's size, in page order, appended as one commit; page 1 alone
+  // if none is dirty. Page 1's change counter is the one last read plus
+  // one (pager_write_changecounter). No change counter is written
+  // otherwise, and nothing is journaled.
+  fn commitLog(mut self) -> null | os.Rc:
+    mut pages: List<wal.Page> = []
+    for pgno in self.dirty.keys().sorted():
+      if pgno > self.db_size: continue
+      page = self.dirty.get(pgno) ?: continue
+      now pages.push(wal.Page(pgno: pgno, data: page))
+    if pages.length() == 0:
+      p1 = now self.get(1)
+      if p1 is os.Rc: return now self.fail(p1)
+      now pages.push(wal.Page(pgno: 1, data: p1))
+    first = pages.get(0) ?: wal.Page(pgno: 0, data: Bytes.withCapacity(0))
+    if first.pgno == 1:
+      mut d = first.data
+      counter = self.file_vers.add(uint32(1), wrap)
+      ok1 = now d.setU32Be(24, counter)
+      ok2 = now d.setU32Be(92, counter)
+      ok3 = now d.setU32Be(96, uint32(3054000))
+      if pages.length() > 0: now pages[0] = wal.Page(pgno: 1, data: d)
+      if self.dirty.has(1): now self.putDirty(1, d)
+    r = now self.log.frames(self.page_size, pages, self.db_size, true, self.walSyncFlags())
+    if r is os.Rc: return now self.fail(r)
+    now self.commitCache()
+    now self.endTransaction()
+    null
+
+  // The database's pages as this snapshot has them, from the log or the
+  // file: sqlite3_serialize's way for a database in WAL mode.
+  fn logImage(mut self) -> Bytes | os.Rc:
+    opened = self.state == stateOpen()
+    if opened:
+      s = now self.sharedLock()
+      if s is os.Rc: return s
+    mut out = Bytes.withCapacity(self.db_size.mul(self.page_size, saturate).min(1073741824))
+    let p = 1
+    let rc: null | os.Rc = null
+    while p <= self.db_size:
+      d = now self.get(p)
+      if d is os.Rc:
+        now rc = d
+        break
+      now out.append(d)
+      now p = p.add(1, saturate)
+    if opened: now self.unlock()
+    if rc is os.Rc: return rc
+    out
+
+  // The -wal file is open read-only, as unixOpen falls back to where
+  // read-write is refused (sqlite3WalOpen's WAL_RDONLY): its checkpoints
+  // and write transactions are SQLITE_READONLY.
+  fn markLogReadOnly(mut self):
+    now self.log.markLogReadOnly()
+
+  // sqlite3PagerCheckpoint, outside a transaction: busy, the log's
+  // frames, and those in the database, as PRAGMA wal_checkpoint gives
+  // them; 0, -1, -1 outside WAL mode.
+  fn checkpoint(mut self, mode: int) -> List<int> | os.Rc:
+    if not self.wal_on: return [0, -1, -1]
+    if self.state != stateOpen(): return os.Rc(code: 6)
+    mut f = self.file
+    c = now self.log.checkpoint(mut f, mode, self.walSyncFlags(), self.page_size)
+    now self.file = f
+    if c is os.Rc: return c
+    busy = if c.busy: 1 else: 0
+    [busy, c.log, c.done]
+
+  // sqlite3PagerWalCallback: the log's frames after the last commit, once.
+  fn walCallback(mut self) -> int:
+    if not self.wal_on: return 0
+    now self.log.takeCallback()
+
+  // sqlite3_wal_autocheckpoint: n frames, or never for n of 0 or less.
+  fn setAutocheckpoint(mut self, n: int):
+    now self.autockpt = n.max(0)
+
+  fn autocheckpoint(self) -> int:
+    self.autockpt
+
+  // ---- inside ----
+
+  fn noJournal(self) -> bool:
+    self.journal_mode == 2
+
+  // The transaction's journal is jmem, not the journal file.
+  fn memJournal(self) -> bool:
+    self.journal_mode == 4
+
+  // A journal's I/O: jmem's if `mem`, else the journal file's.
+  fn jRead(mut self, mem: bool, offset: int, n: int) -> os.Read | os.Rc:
+    if mem:
+      r = now self.jmem.read(offset, n)
+      return r
+    r = now self.journal.read(offset, n)
+    r
+
+  fn jWrite(mut self, mem: bool, offset: int, data: Bytes) -> null | os.Rc:
+    if mem:
+      r = now self.jmem.write(offset, data)
+      return r
+    r = now self.journal.write(offset, data)
+    r
+
+  fn jSize(mut self, mem: bool) -> int | os.Rc:
+    if mem:
+      r = now self.jmem.size()
+      return r
+    r = now self.journal.size()
+    r
+
+  fn jTruncate(mut self, mem: bool, size: int) -> null | os.Rc:
+    if mem:
+      r = now self.jmem.truncate(size)
+      return r
+    r = now self.journal.truncate(size)
+    r
+
+  fn lockFile(mut self, level: int) -> null | os.Rc:
+    if level <= self.lock: return null
+    r = now self.file.lock(level)
+    if r is os.Rc: return r
+    now self.lock = level.max(0).min(4)
+    null
+
+  // pager_wait_on_lock: the lock, tried again while the busy handler
+  // sleeps. SQLite waits so for NO_LOCK to SHARED and RESERVED to
+  // EXCLUSIVE, and not for SHARED to RESERVED, nor for the EXCLUSIVE of a
+  // hot journal's rollback (sqlite3PagerSetBusyHandler).
+  fn waitOnLock(mut self, level: int) -> null | os.Rc:
+    while true:
+      r = now self.lockFile(level)
+      if r is os.Rc and r.code == 5:
+        again = now self.invokeBusy()
+        if not again: return r
+      else:
+        return r
+    null
+
+  // sqlite3InvokeBusyHandler with sqliteDefaultBusyCallback: a sleep, and
+  // true to try the lock again; false once the timeout is spent, and then
+  // false until the count is reset.
+  fn invokeBusy(mut self) -> bool:
+    if self.busy_count < 0 or self.busy_timeout <= 0: return false
+    d = os.busyDelay(self.busy_count, self.busy_timeout)
+    let slept = false
+    s = self.sleeper
+    if d > 0 and s is os.Sleeper:
+      mut z = s
+      now slept = now z.sleep(d)
+      now self.sleeper = z
+    if not slept:
+      now self.busy_count = -1
+      return false
+    now self.busy_count = self.busy_count.add(1, saturate)
+    true
+
+  // sqlite3_busy_timeout: 0 or less turns the wait off. The count starts
+  // again (sqlite3_busy_handler, main.c 1830).
+  fn setBusyTimeout(mut self, ms: int):
+    now self.busy_timeout = ms.max(0)
+    now self.busy_count = 0
+
+  // The count from 0 again, as each sqlite3_step and prepare does
+  // (vdbe.c 958, prepare.c 892).
+  fn resetBusy(mut self):
+    now self.busy_count = 0
+
+  // What the busy handler sleeps with; the pager's close closes it.
+  fn setSleeper(mut self, s: os.Sleeper | null):
+    now self.sleeper = s
+
+  fn unlockFile(mut self, level: int):
+    if level >= self.lock: return
+    r = now self.file.unlock(level)
+    now self.lock = level.max(0).min(4)
+
+  // A write to this transaction's journal.
+  fn journalWrite(mut self, offset: int, data: Bytes) -> null | os.Rc:
+    now self.jWrite(self.memJournal(), offset, data)
+
+  // The first change of a transaction opens the journal: PAGER_WRITER_LOCKED
+  // to PAGER_WRITER_CACHEMOD.
+  fn startWrite(mut self) -> null | os.Rc:
+    if self.state != stateWriterLocked(): return null
+    if self.noJournal() or self.wal_on:
+      now self.state = stateWriterCachemod()
+      return null
+    started = now self.openJournal()
+    if started is os.Rc: return now self.fail(started)
+    now self.state = stateWriterCachemod()
+    null
+
+  // One record: the page as it was at the start of the transaction.
+  fn journalPage(mut self, pgno: int, old: Bytes) -> null | os.Rc:
+    rec = record(pgno, old, self.nonce)
+    w = now self.journalWrite(self.journal_off, rec)
+    if w is os.Rc: return w
+    now self.journal_off = self.journal_off.add(rec.length(), saturate)
+    now self.n_rec = self.n_rec.add(1, saturate)
+    now self.markJournaled(pgno)
+    null
+
+  // A commit that makes the database smaller journals the pages it cuts
+  // off first, so that a rollback can put them back
+  // (sqlite3PagerCommitPhaseOne). They are read with db_size set back to
+  // the original size; past it, get gives zeros.
+  fn journalCutPages(mut self) -> null | os.Rc:
+    size = self.db_size
+    if size >= self.db_orig_size: return null
+    now self.db_size = self.db_orig_size
+    let i = size.add(1, saturate)
+    let rc: null | os.Rc = null
+    while i <= self.db_orig_size:
+      if not (self.journaled.get(i) ?: false):
+        old = now self.get(i)
+        if old is os.Rc:
+          now rc = old
+          break
+        w = now self.journalPage(i, old)
+        if w is os.Rc:
+          now rc = w
+          break
+      now i = i.add(1, saturate)
+    now self.db_size = size
+    rc
+
+  // A sync of the journal file.
+  fn journalSync(mut self, flags: int) -> null | os.Rc:
+    if self.opts.no_sync or self.opts.memory: return null
+    r = now self.journal.sync(flags)
+    r
+
+  // hasHotJournal: a journal with a nonzero first byte, over a database
+  // that is not empty, that no process is writing (no RESERVED lock). A
+  // journal that exists but does not open, whose calls give
+  // SQLITE_CANTOPEN, is taken as hot, as pager.c's hasHotJournal does.
+  fn hasHotJournal(mut self) -> bool | os.Rc:
+    jsize = now self.journal.size()
+    if jsize is os.Rc:
+      if jsize.code != 14: return jsize
+    elif jsize == 0:
+      return false
+    reserved = now self.file.checkReservedLock()
+    dsize = now self.file.size()
+    if reserved is os.Rc: return reserved
+    if reserved: return false
+    if dsize is os.Rc: return dsize
+    if dsize == 0: return false
+    if jsize is os.Rc: return true
+    first = now self.journal.read(0, 1)
+    if first is os.Rc: return first
+    return (first.data.get(0) ?: uint8(0)) != uint8(0)
+
+  // A hot journal: take EXCLUSIVE, play it back, and go back to SHARED.
+  fn rollbackHot(mut self) -> null | os.Rc:
+    got = now self.lockFile(os.exclusiveLock())
+    if got is os.Rc: return got
+    now self.clean = Map<int, Bytes>()
+    sized = now self.readSize()
+    if sized is os.Rc: return sized
+    played = now self.playback(false)
+    if played is os.Rc: return played
+    now self.unlockFile(os.sharedLock())
+    null
+
+  // pager_playback: copy each record's page back into the database, for
+  // every header in the journal, truncate the database to its original
+  // size, sync it, and finish the journal. The journal is jmem if `mem`,
+  // else the journal file. A record whose checksum is wrong ends it, as
+  // in pager_playback_one_page: under journal_mode=PERSIST with an nRec
+  // of 0xffffffff, an earlier transaction's records follow this one's,
+  // with another nonce.
+  fn playback(mut self, mem: bool) -> null | os.Rc:
+    jsz = now self.jSize(mem)
+    if jsz is os.Rc: return jsz
+    let off = 0
+    let first = true
+    let saved_page_size = self.page_size
+    let sector = 512
+    let truncated = false
+    while true:
+      hdr_off = if first: 0 else: nextHeaderOffset(off, sector.max(1).min(65536))
+      if hdr_off.add(sector, saturate) > jsz and not first: break
+      hr = now self.jRead(mem, hdr_off, 28)
+      if hr is os.Rc: return hr
+      if hr.short: break
+      h = hr.data
+      if (h.slice(0, 8) ?: Bytes.withCapacity(0)) != magic(): break
+      let n_rec = u32At(h, 8)
+      nonce = h.u32Be(12) ?: uint32(0)
+      orig = u32At(h, 16)
+      if first:
+        sec = u32At(h, 20)
+        ps0 = u32At(h, 24)
+        ps = if ps0 == 0: self.page_size else: ps0
+        if not powerOfTwo(ps, 512, 65536) or not powerOfTwo(sec, 32, 65536): break
+        now sector = sec
+        now self.page_size = ps.max(512).min(65536)
+      now off = hdr_off.add(sector, saturate)
+      rec_size = self.page_size.add(8, saturate)
+      if n_rec == 0xffffffff: now n_rec = jsz.sub(off, saturate) / rec_size.max(1)
+      if not truncated:
+        t = now self.truncateFile(orig)
+        if t is os.Rc: return t
+        now truncated = true
+        now self.db_size = orig.max(0).min(4294967295)
+      let u = 0
+      let stop = false
+      while u < n_rec:
+        rr = now self.jRead(mem, off, rec_size)
+        if rr is os.Rc: return rr
+        if rr.short:
+          now stop = true
+          break
+        rec = rr.data
+        pgno = u32At(rec, 0)
+        page = rec.slice(4, 4 + self.page_size) ?: Bytes.withCapacity(0)
+        sum = rec.u32Be(4 + self.page_size) ?: uint32(0)
+        now off = off.add(rec_size, saturate)
+        if pgno == 0:
+          now stop = true
+          break
+        if checksum(nonce, page) != sum:
+          now stop = true
+          break
+        if pgno <= self.db_size:
+          w = now self.fileWrite(pgno.sub(1, saturate).mul(self.page_size, saturate), page)
+          if w is os.Rc: return w
+          if pgno > self.db_file_size: now self.db_file_size = pgno.max(0).min(4294967295)
+        now u = u + 1
+      if stop: break
+      now first = false
+    now self.page_size = saved_page_size.max(512).min(65536)
+    now self.clean = Map<int, Bytes>()
+    s = now self.fileSync()
+    if s is os.Rc: return s
+    // How far the journal was read, as pager_end_transaction sees it.
+    now self.journal_off = off
+    now self.finishJournal(mem)
+
+  // pager_truncate: the file made `pages` pages long. A shorter file is
+  // grown by writing its last page as zeros, so that playback puts back
+  // a database that a commit cut.
+  fn truncateFile(mut self, pages: int) -> null | os.Rc:
+    sz = now self.file.size()
+    if sz is os.Rc: return sz
+    want = pages.mul(self.page_size, saturate)
+    if sz > want:
+      t = now self.file.truncate(want)
+      if t is os.Rc: return t
+    elif sz.add(self.page_size, saturate) <= want:
+      w = now self.fileWrite(want.sub(self.page_size, saturate), zeros(self.page_size))
+      if w is os.Rc: return w
+    now self.db_file_size = pages.max(0).min(4294967295)
+    null
+
+  fn fileWrite(mut self, offset: int, data: Bytes) -> null | os.Rc:
+    r = now self.file.write(offset, data)
+    r
+
+  fn fileSync(mut self) -> null | os.Rc:
+    if self.opts.no_sync or self.opts.memory: return null
+    r = now self.file.sync(self.sync_flags)
+    r
+
+  // The file's size in pages, for db_size and db_file_size. In WAL mode
+  // db_size is the snapshot's, if the log holds a commit (pagerPagecount).
+  fn readSize(mut self) -> null | os.Rc:
+    sz = now self.file.size()
+    if sz is os.Rc: return sz
+    pages = (
+      sz.add(self.page_size, saturate).sub(1, saturate)
+      / self.page_size
+    ).max(0).min(4294967295)
+    now self.db_size = pages
+    now self.db_file_size = pages
+    if self.wal_on:
+      n = self.log.dbSize()
+      if n > 0: now self.db_size = n.max(0).min(4294967295)
+    null
+
+  // The cache is good while page 1's bytes 24..40 (the change counter
+  // and what follows) are the same as when it was filled.
+  fn checkCache(mut self) -> null | os.Rc:
+    r = now self.file.read(24, 16)
+    if r is os.Rc: return r
+    if r.data != self.header:
+      now self.clean = Map<int, Bytes>()
+      now self.header = r.data
+    null
+
+  // pager_open_journal and writeJournalHdr. The magic and an nRec of
+  // 0xffffffff are written now, not at the commit's journal sync, under
+  // no_sync, for a memory journal, or on a SAFE_APPEND database file
+  // (writeJournalHdr, pager.c line 1532 at 3.54.0).
+  fn openJournal(mut self) -> null | os.Rc:
+    if self.memJournal():
+      // A new memory journal is empty (sqlite3MemJournalOpen).
+      t = now self.jTruncate(true, 0)
+      if t is os.Rc: return t
+    now self.nonce = if self.opts.memory: uint32(0) else: now self.random32()
+    sector = self.sectorSize()
+    caps = self.fileCaps()
+    final = (
+      self.opts.memory
+      or self.opts.no_sync
+      or self.memJournal()
+      or (caps.bitAnd(os.iocapSafeAppend()) != 0)
+    )
+    h = header(
+      final
+      self.nonce
+      self.db_orig_size
+      sector
+      self.page_size
+      sector.min(self.page_size)
+    )
+    let at = 0
+    while at < sector:
+      w = now self.journalWrite(at, h)
+      if w is os.Rc: return w
+      now at = at.add(h.length().max(1), saturate)
+    now self.journal_hdr = 0
+    now self.journal_off = sector
+    now self.n_rec = 0
+    now self.journaled = Map<int, bool>()
+    now self.dont_write = Map<int, bool>()
+    null
+
+  // setSectorSize: 512 for an in-memory database or a file with
+  // SQLITE_IOCAP_POWERSAFE_OVERWRITE, else the database file's sector size
+  // as sqlite3SectorSize clamps it. It sizes the journal's headers.
+  fn sectorSize(self) -> int in 32..65536:
+    if self.opts.memory: return 512
+    if self.fileCaps().bitAnd(os.iocapPowersafeOverwrite()) != 0: return 512
+    s = self.file.sectorSize()
+    if s < 32: return 512
+    s.min(65536)
+
+  // The database file's device characteristics. SQLite asks the database
+  // file, not the journal, for SAFE_APPEND and SEQUENTIAL (syncJournal,
+  // writeJournalHdr).
+  fn fileCaps(self) -> int:
+    self.file.characteristics()
+
+  // syncJournal: EXCLUSIVE; then, for a journal file under sync, the
+  // journal synced, its magic and nRec written, and synced again.
+  fn syncJournal(mut self) -> null | os.Rc:
+    got = now self.waitOnLock(os.exclusiveLock())
+    if got is os.Rc: return got
+    if self.opts.no_sync or self.noJournal() or self.memJournal(): return null
+    caps = self.fileCaps()
+    if caps.bitAnd(os.iocapSafeAppend()) == 0:
+      // Under journal_mode=PERSIST an earlier, longer transaction's
+      // header can follow this one's records. Its first byte is zeroed,
+      // so that a hot rollback does not go on into it.
+      next = nextHeaderOffset(self.journal_off, self.sectorSize())
+      old = now self.jRead(false, next, 8)
+      if old is os.Rc: return old
+      if not old.short and old.data == magic():
+        z = now self.journalWrite(next, zeros(1))
+        if z is os.Rc: return z
+      if self.opts.full_sync and caps.bitAnd(os.iocapSequential()) == 0:
+        s = now self.journalSync(self.sync_flags)
+        if s is os.Rc: return s
+      mut h = magic()
+      now h.pushU32Be(self.n_rec.to(uint32, saturate))
+      w = now self.journalWrite(self.journal_hdr, h)
+      if w is os.Rc: return w
+    if caps.bitAnd(os.iocapSequential()) == 0:
+      // SQLITE_SYNC_DATAONLY joins SQLITE_SYNC_FULL here.
+      flags = if self.sync_flags == os.syncFull():
+        self.sync_flags.bitOr(os.syncDataOnly())
+      else:
+        self.sync_flags
+      s = now self.journalSync(flags)
+      if s is os.Rc: return s
+    null
+
+  // pager_incr_changecounter: page 1's change counter goes up by one, and
+  // the version-valid-for number and SQLITE_VERSION_NUMBER follow it. It
+  // counts on from the counter as the file had it (dbFileVers), not from
+  // page 1's bytes, which a copy (backup.c) replaces; with no file page 1
+  // yet, from page 1's own.
+  fn incrChangeCounter(mut self) -> null | os.Rc:
+    if self.change_count_done or self.db_size == 0: return null
+    p = now self.get(1)
+    if p is os.Rc: return p
+    mut page = p
+    old = if self.header.length() >= 4: self.header.u32Be(0) else: page.u32Be(24)
+    counter = (old ?: uint32(0)).add(uint32(1), wrap)
+    ok1 = now page.setU32Be(24, counter)
+    ok2 = now page.setU32Be(92, counter)
+    ok3 = now page.setU32Be(96, uint32(3054000))
+    w = now self.put(1, page)
+    if w is os.Rc: return w
+    now self.change_count_done = true
+    null
+
+  // pager_write_pagelist: the dirty pages in page order, then the file
+  // cut or grown to db_size pages, then synced.
+  fn writeDirty(mut self) -> null | os.Rc:
+    keys = self.dirty.keys().sorted()
+    let top = 0
+    for pgno in keys:
+      if pgno > self.db_size or self.dont_write.has(pgno): continue
+      page = self.dirty.get(pgno) ?: continue
+      w = now self.fileWrite(pgno.sub(1, saturate).mul(self.page_size, saturate), page)
+      if w is os.Rc: return w
+      now top = pgno
+    if self.db_size < self.db_file_size:
+      t = now self.truncateFile(self.db_size)
+      if t is os.Rc: return t
+    elif self.db_size > self.db_file_size and top < self.db_size:
+      // The last page was not written (a freelist leaf): grow the file to
+      // the database's size, as CommitPhaseOne's pager_truncate does.
+      t = now self.truncateFile(self.db_size)
+      if t is os.Rc: return t
+    now self.db_file_size = self.db_size
+    now self.fileSync()
+
+  // pager_end_transaction's journal step, for jmem if `mem`, else for the
+  // journal file. jmem is emptied. Under journal_mode=PERSIST the file's
+  // header is zeroed, and synced unless no_sync (zeroJournalHdr). In any
+  // other mode the file is cut to zero bytes, and synced under
+  // full_sync: TRUNCATE's step, which here also stands in for the delete
+  // that follows a hot rollback under OFF or MEMORY.
+  fn finishJournal(mut self, mem: bool) -> null | os.Rc:
+    if mem:
+      t = now self.jTruncate(true, 0)
+      if t is os.Rc: return t
+    elif self.journal_mode == 1:
+      (
+        if self.journal_off > 0:
+          w = now self.jWrite(false, 0, zeros(28))
+          if w is os.Rc: return w
+          s = now self.journalSync(os.syncDataOnly().bitOr(self.sync_flags))
+          if s is os.Rc: return s
+      )
+    else:
+      t = now self.jTruncate(false, 0)
+      if t is os.Rc: return t
+      if self.opts.full_sync:
+        s = now self.journalSync(self.sync_flags)
+        if s is os.Rc: return s
+    now self.journal_off = 0
+    now self.journal_hdr = 0
+    now self.n_rec = 0
+    null
+
+  // The committed pages become the clean cache, and page 1's header is
+  // remembered for the next cache check.
+  fn commitCache(mut self):
+    mut ds = self.dirty
+    now self.dirty = Map<int, Bytes>()
+    for pgno, page in ds:
+      if pgno <= self.db_size: now self.putClean(pgno, page)
+    p1 = self.clean.get(1)
+    if p1 != null: now self.header = p1.slice(24, 40) ?: self.header
+
+  // pager_end_transaction: back to PAGER_READER, holding SHARED.
+  fn endTransaction(mut self):
+    now self.dirty = Map<int, Bytes>()
+    now self.journaled = Map<int, bool>()
+    now self.dont_write = Map<int, bool>()
+    now self.savepoints = []
+    now self.n_rec = 0
+    if self.wal_on:
+      now self.log.endWrite()
+    elif not self.opts.memory:
+      now self.unlockFile(os.sharedLock())
+    now self.state = stateReader()
+
+  // An I/O error inside a write transaction: the ERROR state (pager_error),
+  // until the unlock after the rollback recovers.
+  fn fail(mut self, rc: os.Rc) -> os.Rc:
+    if rc.code == 5: return rc
+    now self.state = stateError()
+    now self.err = rc.code
+    rc
+
+  // From the ERROR state: play back whatever the journal holds, drop the
+  // cache, and go back to PAGER_OPEN with no lock. Under
+  // journal_mode=MEMORY that is jmem, which SQLite would have lost with
+  // the pager's lock; under OFF there is none.
+  fn recover(mut self) -> null | os.Rc:
+    if self.wal_on:
+      // No journal: what a failed commit wrote to the log is past the
+      // log's last commit, so no reader sees it (pager_unlock). An error
+      // in restartLog can leave the write lock with no read lock, so the
+      // write ends first, as pager_unlock does in PAGER_ERROR.
+      now self.log.endWrite()
+      now self.log.endRead()
+    elif not self.opts.memory:
+      got = now self.lockFile(os.exclusiveLock())
+      if got is os.Rc: return got
+      if not self.noJournal():
+        played = now self.playback(self.memJournal())
+        if played is os.Rc: return played
+    now self.clean = Map<int, Bytes>()
+    now self.dirty = Map<int, Bytes>()
+    now self.journaled = Map<int, bool>()
+    now self.dont_write = Map<int, bool>()
+    now self.savepoints = []
+    if not self.opts.memory and not self.wal_on: now self.unlockFile(os.noLock())
+    now self.state = stateOpen()
+    now self.err = 0
+    null
+
+  fn restore(mut self, pgno: int, page: Bytes):
+    now self.putDirty(pgno, page)
+
+  fn savepointsWant(self, pgno: int) -> bool:
+    for s in self.savepoints:
+      if pgno <= s.n_orig and s.orig.get(pgno) == null: return true
+    false
+
+  fn saveForSavepoints(mut self, pgno: int, old: Bytes):
+    mut ss = self.savepoints
+    now self.savepoints = []
+    let i = 0
+    while i < ss.length():
+      s = ss.get(i) ?: break
+      if pgno <= s.n_orig and s.orig.get(pgno) == null:
+        mut o = s.orig
+        now o[pgno] = old
+        now ss[i] = Savepoint(orig: o, n_orig: s.n_orig)
+      now i = i + 1
+    now self.savepoints = ss
+
+  fn putClean(mut self, pgno: int, page: Bytes):
+    mut cs = self.clean
+    now self.clean = Map<int, Bytes>()
+    now cs[pgno] = page
+    now self.clean = cs
+
+  fn putDirty(mut self, pgno: int, page: Bytes):
+    mut ds = self.dirty
+    now self.dirty = Map<int, Bytes>()
+    now ds[pgno] = page
+    now self.dirty = ds
+    // A page is clean only from its read to its first write, so most writes
+    // leave the clean map as it is, with no copy out and back.
+    if not self.clean.has(pgno):
+      return
+    mut cs = self.clean
+    now self.clean = Map<int, Bytes>()
+    now cs.remove(pgno)
+    now self.clean = cs
+
+  fn markJournaled(mut self, pgno: int):
+    mut js = self.journaled
+    now self.journaled = Map<int, bool>()
+    now js[pgno] = true
+    now self.journaled = js
+
+  // xorshift64*, seeded from Options.seed: the journal nonce.
+  fn random32(mut self) -> uint32:
+    let x = self.rng
+    now x = x.bitXor(x.shiftRight(12))
+    now x = x.bitXor(x.shiftLeft(25, wrap))
+    now x = x.bitXor(x.shiftRight(27))
+    now self.rng = x
+    x.mul(uint64(0x2545F4914F6CDD1D), wrap).shiftRight(32).to(uint32, wrap)
+
+// A pager over the database file and its journal, in PAGER_OPEN.
+pub fn open(file: os.File, journal_file: os.File, opts: Options, page_size: int) -> Pager:
+  make(
+    file
+    journal_file
+    wal.open(os.memFile() as os.File, opts.read_only, 0, 512, opts.seed)
+    false
+    opts
+    page_size
+  )
+
+// A pager over the database file, its journal and its -wal file, which
+// the open found or made (docs/wal.md, "The interface", item 3). A -wal
+// that is not empty puts the pager in WAL mode at its first read, as
+// pagerOpenWalIfPresent does, and `journal_mode=WAL` can be set.
+pub fn openWithLog(
+  file: os.File
+  journal_file: os.File
+  log_file: os.File
+  opts: Options
+  page_size: int
+) -> Pager:
+  make(
+    file
+    journal_file
+    wal.open(log_file, opts.read_only, 0, 512, opts.seed),
+    not opts.memory
+    opts
+    page_size
+  )
+
+// openWithLog, with the process's wal-index for the database file
+// (os.tableShm over the lock registry): in WAL mode the pager then holds
+// SHARED, and other connections here read and write the file too
+// (docs/wal.md, "The shared index").
+pub fn openWithShm(
+  file: os.File
+  journal_file: os.File
+  log_file: os.File
+  shm: os.Shm
+  opts: Options
+  page_size: int
+) -> Pager:
+  make(
+    file
+    journal_file
+    wal.openShared(log_file, shm, opts.read_only, 0, 512, opts.seed),
+    not opts.memory
+    opts
+    page_size
+  )
+
+fn make(
+  file: os.File
+  journal_file: os.File
+  log: wal.Wal
+  has_log: bool
+  opts: Options
+  page_size: int
+) -> Pager:
+  seed = opts.seed.to(uint64, wrap).bitOr(uint64(1))
+  // TRUNCATE on a file; OFF under omit_journal; MEMORY in memory.
+  let mode = 3
+  if opts.memory: now mode = 4
+  if opts.omit_journal: now mode = 2
+  Pager(
+    file: file
+    journal: journal_file
+    opts: opts
+    page_size: page_size.max(512).min(65536)
+    state: stateOpen()
+    lock: os.noLock()
+    db_size: 0
+    db_orig_size: 0
+    db_file_size: 0
+    clean: Map<int, Bytes>()
+    dirty: Map<int, Bytes>()
+    journaled: Map<int, bool>()
+    dont_write: Map<int, bool>()
+    journal_off: 0
+    journal_hdr: 0
+    n_rec: 0
+    nonce: uint32(0)
+    savepoints: []
+    change_count_done: false
+    err: 0
+    rng: seed
+    header: Bytes.withCapacity(0)
+    journal_mode: mode
+    jmem: os.memFile() as os.File
+    sync_flags: syncFlags(opts.no_sync, false)
+    cache_size: opts.cache_pages
+    name: ""
+    log: log
+    has_log: has_log
+    wal_on: false
+    file_vers: uint32(0)
+    autockpt: 1000
+    busy_timeout: 0
+    busy_count: 0
+    sleeper: null
+  )
+
+// syncFlags: none under no_sync, else SQLITE_SYNC_FULL under
+// PAGER_FULLFSYNC and SQLITE_SYNC_NORMAL without.
+fn syncFlags(no_sync: bool, fullfsync: bool) -> int:
+  if no_sync: return 0
+  if fullfsync: return os.syncFull()
+  os.syncNormal()
+
+// A pager over two in-memory files: the in-memory database.
+pub fn memory(page_size: int) -> Pager:
+  opts = Options(
+    memory: true
+    no_sync: true
+    full_sync: false
+    seed: 0
+    cache_pages: 1000000
+    omit_journal: false
+    read_only: false
+  )
+  open(os.memFile() as os.File, os.memFile() as os.File, opts, page_size)
+
+// An in-memory database with no journal: OpenEphemeral's.
+pub fn ephemeral(page_size: int) -> Pager:
+  opts = Options(
+    memory: true
+    no_sync: true
+    full_sync: false
+    seed: 0
+    cache_pages: 1000000
+    omit_journal: true
+    read_only: false
+  )
+  open(os.memFile() as os.File, os.memFile() as os.File, opts, page_size)
+
+// n zero bytes, doubled from one byte: about log2(n) appends, where a push
+// a byte made node a new value a byte.
+fn zeros(n: int) -> Bytes:
+  mut out = Bytes.withCapacity(n)
+  if n <= 0: return out
+  now out.push(uint8(0))
+  while out.length() < n:
+    take = n.sub(out.length(), saturate).min(out.length())
+    now out.append(out.slice(0, take) ?: Bytes.withCapacity(0))
+  out

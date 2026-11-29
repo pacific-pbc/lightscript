@@ -1,0 +1,1249 @@
+// lsc/catalog_web's cases over requests in memory: versions and
+// deprecation, cost-based rate limits, and the meter's events.
+// tests/catalog_web.rs runs this program natively and on node; it prints
+// each table's count, then the total.
+
+import catalog_web
+import web
+import http
+import json
+
+error struct TestFailure:
+  message: str
+
+struct Check:
+  name: str
+  got: str
+  want: str
+
+fn report[log](checks: List<Check>) -> null | TestFailure:
+  let failed = 0
+  for c in checks:
+    if c.got != c.want:
+      now failed = failed.add(1, saturate)
+      _ <= log.out("FAIL " + c.name)
+      _ <= log.out("  got:  " + http.jsonString(c.got))
+      _ <= log.out("  want: " + http.jsonString(c.want))
+  if failed > 0: return TestFailure(message: f'${failed} catalog_web cases failed')
+  null
+
+fn check(name: str, got: str, want: str) -> Check:
+  Check(name: name, got: got, want: want)
+
+struct Note:
+  id: int
+  title: str
+
+struct NewNote:
+  title: str
+
+fn objectSchema() -> str:
+  "{\"type\":\"object\"}"
+
+fn ops() -> List<web.Op>:
+  [
+    web.op("notes.create", "Create a note", "write", objectSchema())
+    web.op("notes.old", "Create a note, the old way", "write", objectSchema())
+    web.op("notes.import", "Import many notes", "write", objectSchema())
+  ]
+
+fn dispatch(call: web.Call) -> web.Outcome:
+  input = json.decode<NewNote>(call.args)
+  if input is json.DecodeError: return web.invalid(call.path(), input)
+  web.done(json.encode<Note>(Note(id: 1, title: input.title)))
+
+fn bodyText(r: web.Reply) -> str:
+  b = r.body ?: return "-"
+  t = b.text()
+  if t is str: return t
+  "(not UTF-8)"
+
+// The status, the headers that are not Content-Type, and the body.
+fn shown(r: web.Reply) -> str:
+  let out = r.status.text()
+  for h in r.headers:
+    if h.name != "Content-Type": now out = out + " " + h.name + "=" + h.value
+  out + " " + bodyText(r)
+
+fn serve(mut app: web.App, req: web.Request, now_ms: int) -> web.Reply:
+  step = now app.begin(req, now_ms)
+  if step:
+    | is web.Reply: step
+    | is web.Call: now app.finish(step, dispatch(step))
+    | is web.Routed: now app.answer(step, web.textReply(200, "ok"))
+    // No app here calls requireAuth, so no auth step comes.
+    | is web.Auth:
+      web.textReply(500, "no auth step without requireAuth")
+
+fn post(target: str, body: str, principal: str) -> web.Request:
+  web.request(
+    "POST"
+    target,
+    [
+      http.Header(name: "Content-Type", value: "application/json")
+      http.Header(name: "X-Principal", value: principal)
+    ]
+    body.bytes()
+  )
+
+fn create(principal: str) -> web.Request:
+  post("/api/v1/notes/create", "{\"title\":\"a\"}", principal)
+
+fn call(id: int, tool: str, principal: str) -> web.Request:
+  post(
+    "/mcp/v1"
+    f'{"jsonrpc":"2.0","id":${id},"method":"tools/call","params":{"name":"${tool}","arguments":{"title":"m"}}}'
+    principal
+  )
+
+// A stand-in for authentication: the caller is the `X-Principal` header,
+// and its tenant the part before a `/`.
+struct HeaderAuth impl web.Middleware:
+  name: str
+
+  fn before(mut self, req: web.Request) -> web.Request | web.Reply | http.Problem:
+    who = req.header("x-principal") ?: return req
+    if who == "": return req
+    at = who.indexOf("/")
+    if at is int: return req.withPrincipal(who, who.slice(0, at) ?: "")
+    req.withPrincipal(who, "")
+
+  fn after(mut self, req: web.Request, reply: web.Reply) -> web.Reply:
+    reply
+
+fn errorText(v: catalog_web.Versioning | catalog_web.VersioningError) -> str:
+  if v is catalog_web.VersioningError: return "error: " + v.message
+  "built"
+
+fn limiterText(v: catalog_web.RateLimiter | catalog_web.RateLimitError) -> str:
+  if v is catalog_web.RateLimitError: return "error: " + v.message
+  "built"
+
+// 2026-11-05 and 2027-03-31, 00:00 UTC.
+fn nov5() -> int in 0..2000000000000:
+  1793836800000
+
+fn mar31() -> int in 0..2000000000000:
+  1806451200000
+
+fn versionApp(prefix: str) -> web.App:
+  mut app = web.app("notes", "1.4.0", ops(), web.noAuth("a test"))
+  deprecated = [
+    catalog_web.Deprecated(
+      path: "notes.old"
+      replacement: "notes.create"
+      since_ms: nov5()
+      sunset_ms: mar31()
+    )
+  ]
+  v = catalog_web.versioning("1.4.0", prefix, deprecated)
+  if v is catalog_web.Versioning: now app.use(v as web.Middleware)
+  app
+
+fn versionCases() -> List<Check>:
+  mut app = versionApp("https://notes.example/api/v1/catalog/")
+  mut bare = versionApp("")
+  one = [catalog_web.Deprecated(path: "a.b", replacement: "", since_ms: 10, sunset_ms: 5)]
+  twice = [
+    catalog_web.Deprecated(path: "a.b", replacement: "", since_ms: 1, sunset_ms: 5)
+    catalog_web.Deprecated(path: "a.b", replacement: "", since_ms: 1, sunset_ms: 5)
+  ]
+  [
+    check(
+      "a version is major.minor.patch"
+      errorText(catalog_web.versioning("1.4", "", []))
+      "error: the Catalog version \"1.4\" is not major.minor.patch"
+    )
+    check(
+      "no leading zero"
+      errorText(catalog_web.versioning("1.04.0", "", []))
+      "error: the Catalog version \"1.04.0\" is not major.minor.patch"
+    )
+    check(
+      "a sunset before its deprecation"
+      errorText(catalog_web.versioning("1.0.0", "", one))
+      "error: the sunset of a.b comes before its deprecation (RFC 9745)"
+    )
+    check(
+      "deprecated twice"
+      errorText(catalog_web.versioning("1.0.0", "", twice))
+      "error: a.b is deprecated twice"
+    )
+    check(
+      "a prefix with a space"
+      errorText(catalog_web.versioning("1.0.0", "https://x/ y", []))
+      "error: the documentation prefix may not hold `>`, a space or a control character"
+    )
+    check(
+      "every reply carries the version"
+      shown(serve(mut app, create(""), nov5()))
+      "200 Catalog-Version=1.4.0 {\"id\":1,\"title\":\"a\"}"
+    )
+    check(
+      "a deprecated call's headers"
+      shown(serve(mut app, post("/api/v1/notes/old", "{\"title\":\"a\"}", ""), nov5() + 1000))
+      "200 Catalog-Version=1.4.0 Deprecation=@1793836800 Sunset=Wed, 31 Mar 2027 00:00:00 GMT Link=<https://notes.example/api/v1/catalog/notes.old>; rel=\"deprecation\" {\"id\":1,\"title\":\"a\"}"
+    )
+    check(
+      "no Link without a prefix"
+      shown(serve(mut bare, post("/api/v1/notes/old", "{\"title\":\"a\"}", ""), nov5()))
+      "200 Catalog-Version=1.4.0 Deprecation=@1793836800 Sunset=Wed, 31 Mar 2027 00:00:00 GMT {\"id\":1,\"title\":\"a\"}"
+    )
+    check(
+      "a deprecated call on MCP starts with the notice"
+      shown(serve(mut app, call(1, "notes.old", ""), nov5()))
+      "200 Catalog-Version=1.4.0 Deprecation=@1793836800 Sunset=Wed, 31 Mar 2027 00:00:00 GMT Link=<https://notes.example/api/v1/catalog/notes.old>; rel=\"deprecation\" {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":\"Deprecated: notes.old is removed on 2027-03-31; use notes.create.\"},{\"type\":\"text\",\"text\":\"{\\\"id\\\":1,\\\"title\\\":\\\"m\\\"}\"}],\"structuredContent\":{\"id\":1,\"title\":\"m\"},\"isError\":false}}"
+    )
+    check(
+      "410 at the sunset"
+      shown(serve(mut app, post("/api/v1/notes/old", "{\"title\":\"a\"}", ""), mar31()))
+      "410 Catalog-Version=1.4.0 {\"type\":\"about:blank\",\"title\":\"Gone\",\"status\":410,\"detail\":\"notes.old was removed on 2027-03-31; use notes.create\",\"code\":\"gone\",\"use\":\"notes.create\"}"
+    )
+    check(
+      "gone on MCP is a tool error"
+      shown(serve(mut app, call(2, "notes.old", ""), mar31() + 1))
+      "200 Catalog-Version=1.4.0 {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":\"Gone: notes.old was removed on 2027-03-31; use notes.create\"}],\"structuredContent\":{\"type\":\"about:blank\",\"title\":\"Gone\",\"status\":410,\"detail\":\"notes.old was removed on 2027-03-31; use notes.create\",\"code\":\"gone\",\"use\":\"notes.create\"},\"isError\":true}}"
+    )
+    check(
+      "tools/list carries the version",
+      (
+        serve(
+          mut app
+          post("/mcp/v1", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}", "")
+          nov5()
+        ).header("catalog-version")
+        ?: "none"
+      )
+      "1.4.0"
+    )
+    check("an HTTP date", catalog_web.httpDate(0), "Thu, 01 Jan 1970 00:00:00 GMT")
+  ]
+
+fn limitedApp(policies: List<catalog_web.Policy>, most: int in 1..10000000) -> web.App:
+  mut app = web.app("notes", "1.4.0", ops(), web.noAuth("a test"))
+  now app.use(HeaderAuth(name: "auth") as web.Middleware)
+  costs = [
+    catalog_web.Cost(path: "notes.create", units: 2)
+    catalog_web.Cost(path: "notes.import", units: 5)
+  ]
+  limiter = catalog_web.rateLimiter(costs, policies, most)
+  if limiter is catalog_web.RateLimiter: now app.use(limiter as web.Middleware)
+  app
+
+fn perCaller() -> catalog_web.Policy:
+  catalog_web.Policy(name: "per-caller", kind: "principal", quota: 3, window_s: 60)
+
+fn limitCases() -> List<Check>:
+  mut app = limitedApp([perCaller()], 1000)
+  t = nov5()
+  first = shown(serve(mut app, create("ana"), t))
+  second = shown(serve(mut app, create("ana"), t))
+  other = shown(serve(mut app, create("bo"), t))
+  later = shown(serve(mut app, create("ana"), t + 20000))
+  mcp = shown(serve(mut app, call(4, "notes.create", "ana"), t + 20000))
+  big = shown(serve(mut app, post("/api/v1/notes/import", "{\"title\":\"a\"}", "ana"), t))
+  listed = shown(
+    serve(mut app, post("/mcp/v1", "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}", "bo"), t)
+  )
+  mut global = limitedApp(
+    [catalog_web.Policy(name: "each-op", kind: "global", quota: 2, window_s: 1)]
+    1000
+  )
+  g1 = shown(serve(mut global, create("ana"), t))
+  g2 = shown(serve(mut global, create("bo"), t + 500))
+  g3 = shown(serve(mut global, create("bo"), t + 1000))
+  mut tenants = limitedApp(
+    [
+      catalog_web.Policy(name: "per-op", kind: "principal_op", quota: 4, window_s: 10)
+      catalog_web.Policy(name: "per-tenant", kind: "tenant", quota: 10, window_s: 10)
+    ]
+    1000
+  )
+  ta = shown(serve(mut tenants, create("acme/ana"), t))
+  tb = shown(serve(mut tenants, create("acme/bo"), t))
+  tc = shown(serve(mut tenants, create("acme/cy"), t))
+  td = shown(serve(mut tenants, create("solo"), t))
+  mut small = limitedApp([perCaller()], 1)
+  s1 = shown(serve(mut small, create("ana"), t))
+  s2 = shown(serve(mut small, create("bo"), t))
+  s3 = shown(serve(mut small, create("bo"), t + 40000))
+  mut pair = limitedApp(
+    [perCaller(), catalog_web.Policy(name: "each-op", kind: "global", quota: 2, window_s: 1)]
+    2
+  )
+  p1 = shown(serve(mut pair, create("ana"), t))
+  p2 = shown(serve(mut pair, create("bo"), t + 1500))
+  [
+    check(
+      "a charged call reports its bucket"
+      first
+      "200 RateLimit-Policy=\"per-caller\";q=3;w=60 RateLimit=\"per-caller\";r=1;t=40 {\"id\":1,\"title\":\"a\"}"
+    )
+    check(
+      "over the limit is 429 with Retry-After"
+      second
+      "429 Retry-After=20 RateLimit-Policy=\"per-caller\";q=3;w=60 RateLimit=\"per-caller\";r=1;t=40 {\"type\":\"about:blank\",\"title\":\"Too Many Requests\",\"status\":429,\"detail\":\"notes.create costs 2 units, more than the caller has left; retry in 20 s (policy \\\"per-caller\\\")\",\"code\":\"rate_limited\",\"retry_after_s\":20,\"policy\":\"per-caller\"}"
+    )
+    check(
+      "each caller has its own bucket"
+      other
+      "200 RateLimit-Policy=\"per-caller\";q=3;w=60 RateLimit=\"per-caller\";r=1;t=40 {\"id\":1,\"title\":\"a\"}"
+    )
+    check(
+      "the bucket refills"
+      later
+      "200 RateLimit-Policy=\"per-caller\";q=3;w=60 RateLimit=\"per-caller\";r=0;t=60 {\"id\":1,\"title\":\"a\"}"
+    )
+    check(
+      "on MCP it is a tool error, with no Retry-After"
+      mcp
+      "200 RateLimit-Policy=\"per-caller\";q=3;w=60 RateLimit=\"per-caller\";r=0;t=60 {\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":\"Too Many Requests: notes.create costs 2 units, more than the caller has left; retry in 40 s (policy \\\"per-caller\\\")\"}],\"structuredContent\":{\"type\":\"about:blank\",\"title\":\"Too Many Requests\",\"status\":429,\"detail\":\"notes.create costs 2 units, more than the caller has left; retry in 40 s (policy \\\"per-caller\\\")\",\"code\":\"rate_limited\",\"retry_after_s\":40,\"policy\":\"per-caller\"},\"isError\":true}}"
+    )
+    check(
+      "a cost over the quota never fits"
+      big
+      "429 RateLimit-Policy=\"per-caller\";q=3;w=60 RateLimit=\"per-caller\";r=0;t=60 {\"type\":\"about:blank\",\"title\":\"Too Many Requests\",\"status\":429,\"detail\":\"notes.import costs 5 units, more than the 3 that the policy \\\"per-caller\\\" allows per 60 s\",\"code\":\"over_quota\",\"policy\":\"per-caller\"}"
+    )
+    check(
+      "a call that is not an operation is not charged"
+      listed
+      "200 RateLimit-Policy=\"per-caller\";q=3;w=60 RateLimit=\"per-caller\";r=1;t=40 {\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{}}"
+    )
+    check("a global bucket is never reported", g1, "200 {\"id\":1,\"title\":\"a\"}")
+    check(
+      "a global limit names no policy"
+      g2
+      "429 Retry-After=1 {\"type\":\"about:blank\",\"title\":\"Too Many Requests\",\"status\":429,\"detail\":\"notes.create costs 2 units, more than the caller has left; retry in 1 s\",\"code\":\"rate_limited\",\"retry_after_s\":1}"
+    )
+    check("a global bucket refills", g3, "200 {\"id\":1,\"title\":\"a\"}")
+    check(
+      "the bucket closest to its limit is reported"
+      ta
+      "200 RateLimit-Policy=\"per-op\";q=4;w=10 RateLimit=\"per-op\";r=2;t=5 {\"id\":1,\"title\":\"a\"}"
+    )
+    check(
+      "each principal has its own operation bucket"
+      tb
+      "200 RateLimit-Policy=\"per-op\";q=4;w=10 RateLimit=\"per-op\";r=2;t=5 {\"id\":1,\"title\":\"a\"}"
+    )
+    check(
+      "a tenant's bucket runs low"
+      tc
+      "200 RateLimit-Policy=\"per-tenant\";q=10;w=10 RateLimit=\"per-tenant\";r=4;t=6 {\"id\":1,\"title\":\"a\"}"
+    )
+    check(
+      "a caller with no tenant takes no tenant bucket"
+      td
+      "200 RateLimit-Policy=\"per-op\";q=4;w=10 RateLimit=\"per-op\";r=2;t=5 {\"id\":1,\"title\":\"a\"}"
+    )
+    check(
+      "the most buckets",
+      s1 + " | " + s2
+      "200 RateLimit-Policy=\"per-caller\";q=3;w=60 RateLimit=\"per-caller\";r=1;t=40 {\"id\":1,\"title\":\"a\"} | 503 Retry-After=1 RateLimit-Policy=\"per-caller\";q=3;w=60 RateLimit=\"per-caller\";r=3;t=0 {\"type\":\"about:blank\",\"title\":\"Service Unavailable\",\"status\":503,\"detail\":\"the rate limiter holds its most buckets\",\"code\":\"rate_limiter_full\"}"
+    )
+    check(
+      "a full bucket is dropped for a new one"
+      s3
+      "200 RateLimit-Policy=\"per-caller\";q=3;w=60 RateLimit=\"per-caller\";r=1;t=40 {\"id\":1,\"title\":\"a\"}"
+    )
+    check(
+      "a dropped bucket the call needs is counted again",
+      p1 + " | " + p2
+      "200 RateLimit-Policy=\"per-caller\";q=3;w=60 RateLimit=\"per-caller\";r=1;t=40 {\"id\":1,\"title\":\"a\"} | 503 Retry-After=1 RateLimit-Policy=\"per-caller\";q=3;w=60 RateLimit=\"per-caller\";r=3;t=0 {\"type\":\"about:blank\",\"title\":\"Service Unavailable\",\"status\":503,\"detail\":\"the rate limiter holds its most buckets\",\"code\":\"rate_limiter_full\"}"
+    )
+    check(
+      "an unknown kind"
+      limiterText(
+        catalog_web.rateLimiter(
+          [],
+          [catalog_web.Policy(name: "x", kind: "ip", quota: 1, window_s: 1)]
+          10
+        )
+      )
+      "error: the policy \"x\" has the kind \"ip\"; a kind is principal, principal_op, tenant or global"
+    )
+    check(
+      "a name that cannot go in a header"
+      limiterText(
+        catalog_web.rateLimiter(
+          [],
+          [catalog_web.Policy(name: "a\"b", kind: "global", quota: 1, window_s: 1)]
+          10
+        )
+      )
+      "error: the policy name \"a\"b\" is not letters, digits, -, _ and ."
+    )
+    check(
+      "a cost given twice"
+      limiterText(
+        catalog_web.rateLimiter(
+          [catalog_web.Cost(path: "a.b", units: 1), catalog_web.Cost(path: "a.b", units: 2)],
+          []
+          10
+        )
+      )
+      "error: the cost of a.b is given twice"
+    )
+  ]
+
+fn meterCases() -> List<Check>:
+  mut app = limitedApp([perCaller()], 1000)
+  costs = [catalog_web.Cost(path: "notes.create", units: 2)]
+  step = now app.begin(create("acme/ana"), nov5())
+  let got = "no call"
+  if step is web.Call:
+    e = catalog_web.meterEvent(step.request, costs)
+    if e is catalog_web.MeterEvent:
+      now got = f'${e.request_id} ${e.principal} ${e.tenant} ${e.operation} ${e.units} ${e.at_ms}'
+  listed = now app.begin(
+    post("/mcp/v1", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", "ana")
+    nov5()
+  )
+  let none = "a reply"
+  if listed is web.Call: now none = "a call"
+  [
+    check("a call's event", got, "r1 acme/ana acme notes.create 2 1793836800000")
+    check("tools/list makes no event", none, "a reply")
+  ]
+
+// The release check's fixtures: a small Catalog dump, in parts, so each
+// case changes one.
+fn createOp() -> str:
+  f'{"path":"notes.create","effects":"write","cost":1,"scopes":["notes:write"],"doc":{"summary":"Create a note."},"params":[{"name":"input","type":"notes.NewNote","shape":{"ref":"notes.NewNote"}}],"returns_shape":{"ref":"notes.Note"}}'
+
+fn getOp() -> str:
+  f'{"path":"notes.get","effects":"read","cost":1,"scopes":["notes:read"],"doc":{"summary":"Read a note."},"params":[{"name":"id","type":"int in 1..1000","shape":{"int":{"type":"int","min":1,"max":1000}}}],"returns_shape":{"union":[{"ref":"notes.Note"},{"ref":"notes.NoSuchNote"}]}}'
+
+fn newNoteItem() -> str:
+  f'{"path":"notes.NewNote","kind":"struct","fields":[{"name":"title","type":"String in 1..80","shape":{"string":{"min_bytes":1,"max_bytes":80}}},{"name":"tags","type":"List<str> | null","shape":{"optional":{"list":{"string":{}}}}},{"name":"stage","type":"notes.Draft | notes.Done","shape":{"union":[{"ref":"notes.Draft"},{"ref":"notes.Done"}]}}]}'
+
+fn noteItem() -> str:
+  f'{"path":"notes.Note","kind":"struct","fields":[{"name":"id","type":"int","shape":{"int":{"type":"int"}}},{"name":"title","type":"String in 1..80","shape":{"string":{"min_bytes":1,"max_bytes":80}}},{"name":"stage","type":"notes.Stage","shape":{"ref":"notes.Stage"}}]}'
+
+fn otherItems() -> str:
+  f'{"path":"notes.NoSuchNote","kind":"error struct","fields":[{"name":"id","type":"int","shape":{"int":{"type":"int"}}}]},{"path":"notes.Stage","kind":"type","type":"notes.Draft | notes.Done","shape":{"union":[{"ref":"notes.Draft"},{"ref":"notes.Done"}]},"annotations":[{"name":"open"}]},{"path":"notes.Draft","kind":"struct","fields":[]},{"path":"notes.Done","kind":"struct","fields":[]},{"path":"notes.Archived","kind":"struct","fields":[]}'
+
+// An operation `notes.ids` with this result shape, in the place of
+// `notes.get`.
+fn resultOp(result: str) -> str:
+  f'{"path":"notes.ids","effects":"read","cost":1,"scopes":[],"params":[],"returns_shape":${result}}'
+
+// `notes.ids` with no result.
+fn noResultOp() -> str:
+  f'{"path":"notes.ids","effects":"read","cost":1,"scopes":[],"params":[]}'
+
+// `notes.get` taking a `uint64 in 0..<max>`.
+fn wideOp(max: str) -> str:
+  f'{"path":"notes.get","effects":"read","cost":1,"scopes":["notes:read"],"params":[{"name":"id","shape":{"int":{"type":"uint64","min":0,"max":${max}}}}],"returns_shape":{"ref":"notes.Note"}}'
+
+// A Catalog whose one operation gives `Pair<String, int>`, where
+// `struct Pair<params>` holds `left: A` and `right: B`.
+fn pairDump(params: str) -> str:
+  pair = f'{"path":"p.Pair","kind":"struct","type_params":["${params}"],"fields":[{"name":"left","shape":{"param":"A"}},{"name":"right","shape":{"param":"B"}}]}'
+  f'{"v":2,"operations":[{"path":"p.get","effects":"read","params":[],"returns_shape":{"apply":{"ref":"p.Pair","args":[{"string":{}},{"int":{"type":"int"}}]}}}],"items":[${pair}]}'
+
+fn resultOf() -> str:
+  f'{"apply":{"ref":"notes.Result","args":[{"ref":"notes.Note"}]}}'
+
+// A generic alias, `type Result<T> = T | NoSuchNote`, and `more` members.
+fn resultItem(more: str) -> str:
+  f'{"path":"notes.Result","kind":"type","type_params":["T"],"shape":{"union":[{"param":"T"},{"ref":"notes.NoSuchNote"}${more}]}}'
+
+// An operation that takes one `n: notes.Count`.
+fn countOp() -> str:
+  f'{"path":"notes.count","effects":"read","cost":1,"scopes":[],"params":[{"name":"n","shape":{"ref":"notes.Count"}}],"returns_shape":{"int":{"type":"int"}}}'
+
+// `type Count = int in 0..<max>`.
+fn countItem(max: str) -> str:
+  f'{"path":"notes.Count","kind":"type","shape":{"int":{"type":"int","min":0,"max":${max}}}}'
+
+// A Catalog whose one operation gives `c.S0`, where each `c.S<i>` holds
+// an optional `next: c.S<i+1>`, `count` structs in all.
+fn chain(count: int in 1..1000) -> str:
+  let items = ""
+  let i = 0
+  while i < count:
+    if items != "": now items = items + ","
+    let fields = ""
+    if i + 1 < count: now fields = f'{"name":"next","shape":{"optional":{"ref":"c.S${i + 1}"}}}'
+    now items = items + f'{"path":"c.S${i}","kind":"struct","fields":[${fields}]}'
+    now i = i + 1
+  f'{"v":2,"operations":[{"path":"c.first","effects":"read","params":[],"returns_shape":{"ref":"c.S0"}}],"items":[${items}]}'
+
+// A recursive alias: `type Tree = List<List<Tree>>`.
+fn treeItem() -> str:
+  f'{"path":"notes.Tree","kind":"type","shape":{"list":{"list":{"ref":"notes.Tree"}}}}'
+
+fn boxOf() -> str:
+  f'{"apply":{"ref":"notes.Box","args":[{"ref":"notes.Note"}]}}'
+
+// A generic struct, `Box<T>`, with a `value: T` and `more`, a field or "".
+fn boxItem(more: str) -> str:
+  let fields = f'{"name":"value","shape":{"param":"T"}}'
+  if more != "": now fields = fields + "," + more
+  f'{"path":"notes.Box","kind":"struct","type_params":["T"],"fields":[${fields}]}'
+
+fn dumpOf(create: str, get: str, new_note: str, note: str, other: str) -> str:
+  f'{"v":2,"operations":[${create},${get}],"items":[${new_note},${note},${other}]}'
+
+fn base() -> str:
+  dumpOf(createOp(), getOp(), newNoteItem(), noteItem(), otherItems())
+
+fn releaseText(r: catalog_web.Release | catalog_web.ReleaseError) -> str:
+  if r is catalog_web.ReleaseError: return "error: " + r.message
+  let out = r.level + (if r.ok(): " ok" else: " refused")
+  for line in r.lines():
+    now out = out + " | " + line
+  out
+
+// `new` against the base Catalog, for a release from 1.4.0 to `version`.
+fn against(new: str, version: str) -> str:
+  releaseText(catalog_web.releaseCheck(base(), new, "1.4.0", version, nov5()))
+
+fn releaseCases() -> List<Check>:
+  b = base()
+  deprecated = createOp().replace(
+    "\"cost\":1,"
+    "\"cost\":1,\"deprecated\":{\"use\":\"notes.add\",\"sunset\":\"2027-03-31\"},"
+  )
+  soon = createOp().replace(
+    "\"cost\":1,"
+    "\"cost\":1,\"deprecated\":{\"use\":\"notes.add\",\"sunset\":\"2026-12-31\"},"
+  )
+  old_soon = dumpOf(soon, getOp(), newNoteItem(), noteItem(), otherItems())
+  [
+    check("no change", against(b, "1.4.1"), "none ok")
+    check(
+      "the same version"
+      against(b, "1.4.0")
+      "none refused | refused: the new version 1.4.0 is not greater than 1.4.0"
+    )
+    check(
+      "an operation removed"
+      against(
+        dumpOf(createOp(), "{\"path\":\"notes.list\"}", newNoteItem(), noteItem(), otherItems())
+        "1.5.0"
+      )
+      "major refused | major: notes.get: operation removed | minor: notes.list: operation added | refused: the changes need a major release, and 1.4.0 to 1.5.0 is a minor one"
+    )
+    check(
+      "an operation added"
+      against(
+        dumpOf(
+          createOp(),
+          getOp() + ",{\"path\":\"notes.list\",\"effects\":\"read\"}"
+          newNoteItem()
+          noteItem()
+          otherItems()
+        )
+        "1.5.0"
+      )
+      "minor ok | minor: notes.list: operation added"
+    )
+    check(
+      "a required input field added"
+      against(
+        dumpOf(
+          createOp()
+          getOp()
+          newNoteItem().replace(
+            "{\"name\":\"tags\""
+            "{\"name\":\"body\",\"shape\":{\"string\":{}}},{\"name\":\"tags\""
+          )
+          noteItem()
+          otherItems()
+        )
+        "2.0.0"
+      )
+      "major ok | major: notes.create input.body: required field added"
+    )
+    check(
+      "an optional input field added"
+      against(
+        dumpOf(
+          createOp()
+          getOp()
+          newNoteItem().replace(
+            "{\"name\":\"tags\""
+            "{\"name\":\"body\",\"shape\":{\"optional\":{\"string\":{}}}},{\"name\":\"tags\""
+          )
+          noteItem()
+          otherItems()
+        )
+        "1.4.1"
+      )
+      "minor refused | minor: notes.create input.body: optional field added | refused: the changes need a minor release, and 1.4.0 to 1.4.1 is a patch one"
+    )
+    check(
+      "an output field added and one removed, once for a type two operations give"
+      against(
+        dumpOf(
+          createOp()
+          getOp()
+          newNoteItem()
+          noteItem().replace("{\"name\":\"id\"", "{\"name\":\"key\"")
+          otherItems()
+        )
+        "2.0.0"
+      )
+      "major ok | major: notes.create result.id: field removed | minor: notes.create result.key: field added"
+    )
+    check(
+      "an input range narrowed"
+      against(
+        dumpOf(
+          createOp()
+          getOp().replace("\"max\":1000", "\"max\":100")
+          newNoteItem()
+          noteItem()
+          otherItems()
+        )
+        "1.5.0"
+      )
+      "major refused | major: notes.get input.id: input range changed from 1..1000 to 1..100 | refused: the changes need a major release, and 1.4.0 to 1.5.0 is a minor one"
+    )
+    check(
+      "an input range widened"
+      against(
+        dumpOf(
+          createOp()
+          getOp().replace("\"max\":1000", "\"max\":5000")
+          newNoteItem()
+          noteItem()
+          otherItems()
+        )
+        "1.5.0"
+      )
+      "minor ok | minor: notes.get input.id: input range changed from 1..1000 to 1..5000"
+    )
+    check(
+      "an output range widened"
+      against(
+        dumpOf(
+          createOp()
+          getOp()
+          newNoteItem()
+          noteItem().replace("\"max_bytes\":80", "\"max_bytes\":200")
+          otherItems()
+        )
+        "2.0.0"
+      )
+      "major ok | major: notes.create result.title: output range changed from 1..80 to 1..200"
+    )
+    check(
+      "an output union member added"
+      against(
+        dumpOf(
+          createOp()
+          getOp().replace(
+            "{\"ref\":\"notes.NoSuchNote\"}"
+            "{\"ref\":\"notes.NoSuchNote\"},{\"ref\":\"notes.Archived\"}"
+          )
+          newNoteItem()
+          noteItem()
+          otherItems()
+        )
+        "1.5.0"
+      )
+      "major refused | major: notes.get result: union member notes.Archived added | refused: the changes need a major release, and 1.4.0 to 1.5.0 is a minor one"
+    )
+    check(
+      "a member added to an @open union"
+      against(
+        dumpOf(
+          createOp()
+          getOp()
+          newNoteItem()
+          noteItem()
+          otherItems().replace(
+            "{\"ref\":\"notes.Done\"}]},\"annotations\""
+            "{\"ref\":\"notes.Done\"},{\"ref\":\"notes.Archived\"}]},\"annotations\""
+          )
+        )
+        "1.5.0"
+      )
+      "minor ok | minor: notes.create result.stage: union member notes.Archived added to an @open union"
+    )
+    check(
+      "an input union member removed"
+      against(
+        dumpOf(
+          createOp()
+          getOp()
+          newNoteItem().replace(
+            "{\"ref\":\"notes.Draft\"},{\"ref\":\"notes.Done\"}"
+            "{\"ref\":\"notes.Draft\"}"
+          )
+          noteItem()
+          otherItems()
+        )
+        "2.0.0"
+      )
+      "major ok | major: notes.create input.stage: union member notes.Done removed"
+    )
+    check(
+      "an input union member added"
+      against(
+        dumpOf(
+          createOp()
+          getOp()
+          newNoteItem().replace(
+            "{\"ref\":\"notes.Done\"}]}}]}"
+            "{\"ref\":\"notes.Done\"},{\"ref\":\"notes.Archived\"}]}}]}"
+          )
+          noteItem()
+          otherItems()
+        )
+        "1.5.0"
+      )
+      "minor ok | minor: notes.create input.stage: union member notes.Archived added"
+    )
+    check(
+      "an input made to refuse null"
+      against(
+        dumpOf(
+          createOp()
+          getOp()
+          newNoteItem().replace(
+            "{\"optional\":{\"list\":{\"string\":{}}}}"
+            "{\"list\":{\"string\":{}}}"
+          )
+          noteItem()
+          otherItems()
+        )
+        "2.0.0"
+      )
+      "major ok | major: notes.create input.tags: no longer takes null"
+    )
+    check(
+      "a field's type changed"
+      against(
+        dumpOf(
+          createOp()
+          getOp()
+          newNoteItem()
+          noteItem().replace(
+            "{\"name\":\"id\",\"type\":\"int\",\"shape\":{\"int\":{\"type\":\"int\"}}}"
+            "{\"name\":\"id\",\"type\":\"String\",\"shape\":{\"string\":{}}}"
+          )
+          otherItems()
+        )
+        "2.0.0"
+      )
+      "major ok | major: notes.create result.id: type changed from int to string"
+    )
+    check(
+      "effects raised"
+      against(
+        dumpOf(
+          createOp()
+          getOp().replace("\"effects\":\"read\"", "\"effects\":\"write\"")
+          newNoteItem()
+          noteItem()
+          otherItems()
+        )
+        "1.5.0"
+      )
+      "major refused | major: notes.get: effects raised from read to write | refused: the changes need a major release, and 1.4.0 to 1.5.0 is a minor one"
+    )
+    check(
+      "a scope added"
+      against(
+        dumpOf(
+          createOp().replace("[\"notes:write\"]", "[\"notes:write\",\"notes:admin\"]")
+          getOp()
+          newNoteItem()
+          noteItem()
+          otherItems()
+        )
+        "2.0.0"
+      )
+      "major ok | major: notes.create: needs the scope notes:admin"
+    )
+    check(
+      "a cost changed"
+      against(
+        dumpOf(
+          createOp().replace("\"cost\":1", "\"cost\":5")
+          getOp()
+          newNoteItem()
+          noteItem()
+          otherItems()
+        )
+        "1.5.0"
+      )
+      "minor ok | minor: notes.create: cost changed from 1 to 5"
+    )
+    check(
+      "documentation changed"
+      against(
+        dumpOf(
+          createOp().replace("Create a note.", "Make a note.")
+          getOp()
+          newNoteItem()
+          noteItem()
+          otherItems()
+        )
+        "1.4.1"
+      )
+      "patch ok | patch: notes.create: documentation changed"
+    )
+    check(
+      "a deprecation added"
+      against(dumpOf(deprecated, getOp(), newNoteItem(), noteItem(), otherItems()), "1.5.0")
+      "minor ok | minor: notes.create: deprecated, sunset 2027-03-31"
+    )
+    check(
+      "a sunset less than 90 days away"
+      against(dumpOf(soon, getOp(), newNoteItem(), noteItem(), otherItems()), "1.5.0")
+      "minor refused | minor: notes.create: deprecated, sunset 2026-12-31 | refused: notes.create's sunset 2026-12-31 is less than 90 days after the release"
+    )
+    check(
+      "an earlier release's deprecation is not checked again"
+      releaseText(catalog_web.releaseCheck(old_soon, old_soon, "1.4.0", "1.4.1", nov5()))
+      "none ok"
+    )
+    check(
+      "two lists in a union are told apart"
+      releaseText(
+        catalog_web.releaseCheck(
+          dumpOf(
+            createOp()
+            resultOp("{\"list\":{\"int\":{\"type\":\"int\"}}}")
+            newNoteItem()
+            noteItem()
+            otherItems()
+          )
+          dumpOf(
+            createOp()
+            resultOp(
+              "{\"union\":[{\"list\":{\"int\":{\"type\":\"int\"}}},{\"list\":{\"string\":{}}}]}"
+            )
+            newNoteItem()
+            noteItem()
+            otherItems()
+          )
+          "1.4.0"
+          "1.5.0"
+          nov5()
+        )
+      )
+      "major refused | major: notes.ids result: union member list {\"list\":{\"string\":{}}} added | refused: the changes need a major release, and 1.4.0 to 1.5.0 is a minor one"
+    )
+    check(
+      "a recursive alias ends"
+      releaseText(
+        catalog_web.releaseCheck(
+          dumpOf(
+            createOp()
+            resultOp("{\"ref\":\"notes.Tree\"}")
+            newNoteItem()
+            noteItem(),
+            otherItems() + "," + treeItem()
+          )
+          dumpOf(
+            createOp()
+            resultOp("{\"list\":{\"ref\":\"notes.Tree\"}}")
+            newNoteItem()
+            noteItem(),
+            otherItems() + "," + treeItem()
+          )
+          "1.4.0"
+          "1.4.1"
+          nov5()
+        )
+      )
+      "none ok"
+    )
+    check(
+      "a generic type's definition is compared"
+      releaseText(
+        catalog_web.releaseCheck(
+          dumpOf(
+            createOp()
+            resultOp(boxOf())
+            newNoteItem()
+            noteItem(),
+            (
+              otherItems()
+              + ","
+              + boxItem("{\"name\":\"size\",\"shape\":{\"int\":{\"type\":\"int\"}}}")
+            )
+          )
+          dumpOf(
+            createOp()
+            resultOp(boxOf())
+            newNoteItem()
+            noteItem(),
+            otherItems() + "," + boxItem("")
+          )
+          "1.4.0"
+          "1.5.0"
+          nov5()
+        )
+      )
+      "major refused | major: notes.ids result.size: field removed | refused: the changes need a major release, and 1.4.0 to 1.5.0 is a minor one"
+    )
+    check(
+      "a union made @open in this release is still closed to old clients"
+      releaseText(
+        catalog_web.releaseCheck(
+          dumpOf(
+            createOp()
+            getOp()
+            newNoteItem()
+            noteItem()
+            otherItems().replace(",\"annotations\":[{\"name\":\"open\"}]", "")
+          )
+          dumpOf(
+            createOp()
+            getOp()
+            newNoteItem()
+            noteItem()
+            otherItems().replace(
+              "{\"ref\":\"notes.Done\"}]},\"annotations\""
+              "{\"ref\":\"notes.Done\"},{\"ref\":\"notes.Archived\"}]},\"annotations\""
+            )
+          )
+          "1.4.0"
+          "1.5.0"
+          nov5()
+        )
+      )
+      "major refused | major: notes.create result.stage: union member notes.Archived added | refused: the changes need a major release, and 1.4.0 to 1.5.0 is a minor one"
+    )
+    check(
+      "a new field's deprecation is held to 90 days"
+      against(
+        dumpOf(
+          createOp()
+          getOp()
+          newNoteItem().replace(
+            "{\"name\":\"tags\""
+            "{\"name\":\"body\",\"shape\":{\"optional\":{\"string\":{}}},\"annotations\":[{\"name\":\"deprecated\",\"args\":{\"sunset\":\"2026-12-31\"}}]},{\"name\":\"tags\""
+          )
+          noteItem()
+          otherItems()
+        )
+        "1.5.0"
+      )
+      "minor refused | minor: notes.create input.body: optional field added | minor: notes.NewNote.body: deprecated, sunset 2026-12-31 | refused: notes.NewNote.body's sunset 2026-12-31 is less than 90 days after the release"
+    )
+    check(
+      "a field of an alias that takes null is optional"
+      against(
+        dumpOf(
+          createOp()
+          getOp()
+          newNoteItem().replace(
+            "{\"name\":\"tags\""
+            "{\"name\":\"body\",\"shape\":{\"ref\":\"notes.MaybeText\"}},{\"name\":\"tags\""
+          )
+          noteItem(),
+          (
+            otherItems()
+            + ",{\"path\":\"notes.MaybeText\",\"kind\":\"type\",\"shape\":{\"optional\":{\"string\":{}}}}"
+          )
+        )
+        "1.5.0"
+      )
+      "minor ok | minor: notes.create input.body: optional field added"
+    )
+    check(
+      "a generic alias's body is compared"
+      releaseText(
+        catalog_web.releaseCheck(
+          dumpOf(
+            createOp()
+            resultOp(resultOf())
+            newNoteItem()
+            noteItem(),
+            otherItems() + "," + resultItem("")
+          )
+          dumpOf(
+            createOp()
+            resultOp(resultOf())
+            newNoteItem()
+            noteItem(),
+            otherItems() + "," + resultItem(",{\"ref\":\"notes.Archived\"}")
+          )
+          "1.4.0"
+          "1.4.1"
+          nov5()
+        )
+      )
+      "major refused | major: notes.ids result: union member notes.Archived added | refused: the changes need a major release, and 1.4.0 to 1.4.1 is a patch one"
+    )
+    check(
+      "another struct with the same fields is a changed type"
+      releaseText(
+        catalog_web.releaseCheck(
+          dumpOf(
+            createOp()
+            resultOp("{\"ref\":\"notes.Draft\"}")
+            newNoteItem()
+            noteItem()
+            otherItems()
+          )
+          dumpOf(
+            createOp()
+            resultOp("{\"ref\":\"notes.Done\"}")
+            newNoteItem()
+            noteItem()
+            otherItems()
+          )
+          "1.4.0"
+          "1.4.1"
+          nov5()
+        )
+      )
+      "major refused | major: notes.ids result: type changed from notes.Draft to notes.Done | refused: the changes need a major release, and 1.4.0 to 1.4.1 is a patch one"
+    )
+    check(
+      "a later sunset is not held to 90 days again"
+      releaseText(
+        catalog_web.releaseCheck(
+          old_soon
+          dumpOf(
+            soon.replace("2026-12-31", "2027-01-15")
+            getOp()
+            newNoteItem()
+            noteItem()
+            otherItems()
+          )
+          "1.4.0"
+          "1.4.1"
+          nov5()
+        )
+      )
+      "minor refused | minor: notes.create: sunset moved from 2026-12-31 to 2027-01-15 | refused: the changes need a minor release, and 1.4.0 to 1.4.1 is a patch one"
+    )
+    check(
+      "a struct no operation reaches is compared too"
+      against(
+        dumpOf(
+          createOp()
+          getOp()
+          newNoteItem()
+          noteItem()
+          otherItems().replace(
+            "{\"path\":\"notes.NoSuchNote\",\"kind\":\"error struct\",\"fields\":[{\"name\":\"id\",\"type\":\"int\",\"shape\":{\"int\":{\"type\":\"int\"}}}]}"
+            "{\"path\":\"notes.NoSuchNote\",\"kind\":\"error struct\",\"fields\":[]}"
+          ).replace(
+            "{\"path\":\"notes.Archived\",\"kind\":\"struct\",\"fields\":[]}"
+            "{\"path\":\"notes.Archived\",\"kind\":\"struct\",\"fields\":[{\"name\":\"at\",\"shape\":{\"int\":{\"type\":\"int\"}}}]}"
+          )
+        )
+        "2.0.0"
+      )
+      "major ok | major: notes.get result|notes.NoSuchNote.id: field removed | minor: notes.Archived.at: field added"
+    )
+    check(
+      "an input alias widened is minor, not swept as an output"
+      releaseText(
+        catalog_web.releaseCheck(
+          dumpOf(
+            createOp()
+            countOp()
+            newNoteItem()
+            noteItem(),
+            otherItems() + "," + countItem("10")
+          )
+          dumpOf(
+            createOp()
+            countOp()
+            newNoteItem()
+            noteItem(),
+            otherItems() + "," + countItem("20")
+          )
+          "1.4.0"
+          "1.5.0"
+          nov5()
+        )
+      )
+      "minor ok | minor: notes.count input.n: input range changed from 0..10 to 0..20"
+    )
+    check(
+      "an unreached struct that became an alias"
+      against(
+        dumpOf(
+          createOp()
+          getOp()
+          newNoteItem()
+          noteItem()
+          otherItems().replace(
+            "{\"path\":\"notes.Archived\",\"kind\":\"struct\",\"fields\":[]}"
+            "{\"path\":\"notes.Archived\",\"kind\":\"type\",\"shape\":{\"int\":{\"type\":\"int\"}}}"
+          )
+        )
+        "1.4.1"
+      )
+      "major refused | major: notes.Archived: notes.Archived changed from struct to type | refused: the changes need a major release, and 1.4.0 to 1.4.1 is a patch one"
+    )
+    check(
+      "a chain of 300 structs is no change"
+      releaseText(catalog_web.releaseCheck(chain(300), chain(300), "1.4.0", "1.4.1", nov5()))
+      "none ok"
+    )
+    check(
+      "an unreached struct removed"
+      against(
+        dumpOf(
+          createOp()
+          getOp()
+          newNoteItem()
+          noteItem()
+          otherItems().replace(
+            ",{\"path\":\"notes.Archived\",\"kind\":\"struct\",\"fields\":[]}"
+            ""
+          )
+        )
+        "1.5.0"
+      )
+      "major refused | major: notes.Archived: type removed | refused: the changes need a major release, and 1.4.0 to 1.5.0 is a minor one"
+    )
+    check(
+      "a field of a generic alias that takes null is optional"
+      against(
+        dumpOf(
+          createOp()
+          getOp()
+          newNoteItem().replace(
+            "{\"name\":\"tags\""
+            "{\"name\":\"body\",\"shape\":{\"apply\":{\"ref\":\"notes.Maybe\",\"args\":[{\"string\":{}}]}}},{\"name\":\"tags\""
+          )
+          noteItem(),
+          (
+            otherItems()
+            + ",{\"path\":\"notes.Maybe\",\"kind\":\"type\",\"type_params\":[\"T\"],\"shape\":{\"optional\":{\"param\":\"T\"}}}"
+          )
+        )
+        "1.5.0"
+      )
+      "minor ok | minor: notes.create input.body: optional field added"
+    )
+    check(
+      "a uint64 input range narrowed past an int's range"
+      releaseText(
+        catalog_web.releaseCheck(
+          dumpOf(
+            createOp()
+            wideOp("18446744073709551615")
+            newNoteItem()
+            noteItem()
+            otherItems()
+          )
+          dumpOf(
+            createOp()
+            wideOp("18446744073709551614")
+            newNoteItem()
+            noteItem()
+            otherItems()
+          )
+          "1.4.0"
+          "1.4.1"
+          nov5()
+        )
+      )
+      "major refused | major: notes.get input.id: input range changed from 0..18446744073709551615 to 0..18446744073709551614 | refused: the changes need a major release, and 1.4.0 to 1.4.1 is a patch one"
+    )
+    check(
+      "a negative bound below another"
+      releaseText(
+        catalog_web.releaseCheck(
+          dumpOf(
+            createOp()
+            getOp().replace("\"min\":1,", "\"min\":-5,")
+            newNoteItem()
+            noteItem()
+            otherItems()
+          )
+          dumpOf(
+            createOp()
+            getOp().replace("\"min\":1,", "\"min\":-12,")
+            newNoteItem()
+            noteItem()
+            otherItems()
+          )
+          "1.4.0"
+          "1.5.0"
+          nov5()
+        )
+      )
+      "minor ok | minor: notes.get input.id: input range changed from -5..1000 to -12..1000"
+    )
+    check(
+      "type parameters swapped"
+      releaseText(
+        catalog_web.releaseCheck(
+          pairDump("A\", \"B")
+          pairDump("B\", \"A")
+          "1.4.0"
+          "1.4.1"
+          nov5()
+        )
+      )
+      "major refused | major: p.get result: p.Pair: type parameters changed from <A, B> to <B, A> | refused: the changes need a major release, and 1.4.0 to 1.4.1 is a patch one"
+    )
+    check(
+      "a result removed"
+      releaseText(
+        catalog_web.releaseCheck(
+          dumpOf(
+            createOp()
+            resultOp("{\"int\":{\"type\":\"int\"}}")
+            newNoteItem()
+            noteItem()
+            otherItems()
+          )
+          dumpOf(createOp(), noResultOp(), newNoteItem(), noteItem(), otherItems())
+          "1.4.0"
+          "1.4.1"
+          nov5()
+        )
+      )
+      "major refused | major: notes.ids: result removed | refused: the changes need a major release, and 1.4.0 to 1.4.1 is a patch one"
+    )
+    check(
+      "a result added where there was none"
+      releaseText(
+        catalog_web.releaseCheck(
+          dumpOf(createOp(), noResultOp(), newNoteItem(), noteItem(), otherItems())
+          dumpOf(
+            createOp()
+            resultOp("{\"int\":{\"type\":\"int\"}}")
+            newNoteItem()
+            noteItem()
+            otherItems()
+          )
+          "1.4.0"
+          "1.5.0"
+          nov5()
+        )
+      )
+      "major refused | major: notes.ids: result added where there was none | refused: the changes need a major release, and 1.4.0 to 1.5.0 is a minor one"
+    )
+    check(
+      "a dump that is not JSON"
+      releaseText(catalog_web.releaseCheck("{", b, "1.4.0", "1.4.1", nov5()))
+      "error: the old Catalog is not JSON: expected an object key string"
+    )
+    check(
+      "a version that is not semantic"
+      releaseText(catalog_web.releaseCheck(b, b, "1.4", "1.4.1", nov5()))
+      "error: the old version \"1.4\" is not major.minor.patch"
+    )
+  ]
+
+fn main[log]() -> null | TestFailure:
+  versions = versionCases()
+  limits = limitCases()
+  meter = meterCases()
+  release = releaseCases()
+  await report(versions.concat(limits).concat(meter).concat(release))!
+  _ <= log.out(
+    f'versions=${versions.length()} limits=${limits.length()} meter=${meter.length()} release=${release.length()}'
+  )
+  total = versions.length() + limits.length() + meter.length() + release.length()
+  _ <= log.out(f'catalog_web unit cases passed: ${total}')
+  null

@@ -1,0 +1,334 @@
+import wasm
+
+// The spec-test runner: carries out each command of a .wast script on
+// lsc/wasm and counts the ones that pass (docs/wasm-vm.md, "The spec
+// tests"). A command it can't carry out counts as a failure.
+
+// The fuel one action may spend before it counts as a failure.
+const action_fuel = 200_000_000
+
+// A script's run: the store, the instances by name and the last one, and
+// the names `register` gave.
+struct Run:
+  mut store: wasm.Store
+  mut named: Map<str, int>
+  mut registered: Map<str, int>
+  mut last: int
+  mut passed: int
+  mut failed: int
+  // The first failures, as `line: what`.
+  mut notes: List<str>
+  // Refusals of the right kind with another message.
+  mut differ: List<int>
+
+  fn fail(mut self, line: int, why: str):
+    now self.failed = self.failed.add(1, saturate)
+    if self.notes.length() < 8: now self.notes.push(f'${line}: ${why}')
+
+  // A refusal of the right kind whose message differs from the
+  // script's: counted, and named in the first notes.
+  fn diagnostic(mut self, line: int, got: str, want: str):
+    if got != "" and (got.startsWith(want) or want.startsWith(got)): return
+    now self.differ.push(line)
+    if self.notes.length() < 8: now self.notes.push(f'${line}: diagnostic "${got}", want "${want}"')
+
+  fn pass(mut self):
+    now self.passed = self.passed.add(1, saturate)
+
+// The spectest module the scripts import from (the spec's
+// interpreter/host/spectest.ml).
+fn spectest(mut store: wasm.Store) -> int:
+  i = wasm.i32_type
+  l = wasm.i64_type
+  f = wasm.f32_type
+  d = wasm.f64_type
+  mut exports = Map<str, wasm.Extern>()
+  prints: List<(str, List<int>)> = [
+    ("print", []),
+    ("print_i32", [i]),
+    ("print_i64", [l]),
+    ("print_f32", [f]),
+    ("print_f64", [d]),
+    ("print_i32_f32", [i, f]),
+    ("print_f64_f64", [d, d])
+  ]
+  for p in prints:
+    (name, params) = p
+    at = now store.hostFunc(wasm.FuncType(params: params, results: []), "spectest", name)
+    now exports[name] = wasm.Extern(kind: wasm.func_kind, address: at)
+  now exports[
+    "global_i32"
+  ] = wasm.Extern(
+    kind: wasm.global_kind
+    address: now store.addGlobal(wasm.GlobalType(value: i, mutable: false), 666)
+  )
+  now exports[
+    "global_i64"
+  ] = wasm.Extern(
+    kind: wasm.global_kind
+    address: now store.addGlobal(wasm.GlobalType(value: l, mutable: false), 666)
+  )
+  now exports[
+    "global_f32"
+  ] = wasm.Extern(
+    kind: wasm.global_kind
+    address: now store.addGlobal(wasm.GlobalType(value: f, mutable: false), 0x4426a666)
+  )
+  now exports[
+    "global_f64"
+  ] = wasm.Extern(
+    kind: wasm.global_kind
+    address: now store.addGlobal(wasm.GlobalType(value: d, mutable: false), 0x4084d4cccccccccd)
+  )
+  table = now store.addTable(
+    wasm.TableType(elem: wasm.funcref_type, limits: wasm.SizeLimits(min: 10, max: 20))
+  )
+  if table is int: now exports["table"] = wasm.Extern(kind: wasm.table_kind, address: table)
+  memory = now store.addMemory(wasm.SizeLimits(min: 1, max: 2))
+  if memory is int: now exports["memory"] = wasm.Extern(kind: wasm.memory_kind, address: memory)
+  wasm.hostInstance(mut store, exports)
+
+// The bytes of a script module: binary as given, text as assembled, quote
+// assembled now; or why there are none.
+fn moduleBytes(sm: wasm.ScriptModule) -> Bytes | str:
+  src = sm.source
+  if src:
+    | is wasm.BinaryModule: src.bytes
+    | is wasm.TextModule:
+      e = src.error
+      if e is wasm.TextError: return "text: " + e.message
+      src.bytes
+    | is wasm.QuoteModule:
+      r = wasm.assemble(src.text)
+      if r is wasm.TextError: return "text: " + r.message
+      r
+
+// Runs a call to the end, answering the spectest imports (they print
+// nothing here).
+fn finish(mut store: wasm.Store, first: wasm.Outcome) -> wasm.Outcome:
+  let o = first
+  let rounds = 0
+  let refills = 0
+  // Host calls are answered; fuel is given again a few times (a bulk
+  // operation may wait for a fresh run), then the action counts as stuck.
+  while (o is wasm.HostCall or (o is wasm.OutOfFuel and refills < 4)) and rounds < 1_000_000:
+    if o is wasm.OutOfFuel:
+      now refills = refills + 1
+      now o = wasm.resume(mut store, action_fuel)
+    else:
+      now o = wasm.answer(mut store, [], action_fuel)
+    now rounds = rounds + 1
+  if not (o is wasm.Returned or o is wasm.Trapped): wasm.cancel(mut store)
+  o
+
+// Loads a script module: gives its instance, or what stopped it, as
+// "decode: ...", "invalid: ...", "link: ...", "trap: ..." or "text: ...".
+fn load(mut run: Run, sm: wasm.ScriptModule) -> int | str:
+  bytes = moduleBytes(sm)
+  if bytes is str: return bytes
+  m = wasm.decode(bytes)
+  if m is wasm.DecodeError: return "decode: " + m.message
+  v = wasm.validate(m)
+  if v is wasm.ValidationError: return "invalid: " + v.message
+  mut imports: List<wasm.Extern> = []
+  for im in m.imports:
+    inst = run.registered.get(im.module) ?: return "link: unknown import " + im.module
+    ex = (
+      run.store.export(inst, im.name)
+      ?: return "link: unknown import " + im.module + "." + im.name
+    )
+    now imports.push(ex)
+  mut store = run.store
+  now run.store = wasm.Store()
+  r = wasm.instantiate(mut store, m, imports)
+  if r is wasm.LinkError:
+    now run.store = store
+    return "link: " + r.message
+  if r is wasm.Trapped:
+    now run.store = store
+    return "trap: " + r.message
+  start = store.instances.get(r)?.start
+  if start is int:
+    o = finish(mut store, wasm.invoke(mut store, start, [], action_fuel))
+    now run.store = store
+    if o is wasm.Trapped: return "trap: " + o.message
+    if not (o is wasm.Returned): return "trap: start did not return"
+  else:
+    now run.store = store
+  r
+
+fn instanceOf(run: Run, name: str | null) -> int:
+  if name is str: return run.named.get(name) ?: -1
+  run.last
+
+fn argSlot(c: wasm.ConstValue) -> int64:
+  if c.is_null: return wasm.null_ref
+  c.bits
+
+// Carries out an action: its results, or "trap: ..." and the like.
+fn act(mut run: Run, action: wasm.Action) -> List<int64> | str:
+  if action:
+    | is wasm.Invoke:
+      inst = instanceOf(run, action.module)
+      ex = run.store.export(inst, action.field) ?: return "no export " + action.field
+      mut store = run.store
+      now run.store = wasm.Store()
+      o = finish(
+        mut store
+        wasm.invoke(mut store, ex.address, action.args.map(c => argSlot(c)), action_fuel)
+      )
+      now run.store = store
+      if o:
+        | is wasm.Returned: o.values
+        | is wasm.Trapped: "trap: " + o.message
+        | is wasm.OutOfFuel: "out of fuel"
+        | is wasm.HostCall: "host call left unanswered"
+    | is wasm.GetGlobal:
+      inst = instanceOf(run, action.module)
+      ex = run.store.export(inst, action.field) ?: return "no export " + action.field
+      v = run.store.globalValue(ex.address) ?: return "no global " + action.field
+      [v]
+
+// Whether slot `v` is the value `want` describes.
+fn matches(v: int64, want: wasm.ConstValue) -> bool:
+  if want.is_null: return v == wasm.null_ref
+  if want.pattern == "ref.func" or want.pattern == "ref.extern": return v != wasm.null_ref
+  if want.kind:
+    | == "i32": v.to(int32, wrap) == want.bits.to(int32, wrap)
+    | == "f32":
+      bits = v.bitAnd(0xffffffff)
+      if want.pattern == "nan:canonical": return bits.bitAnd(0x7fffffff) == 0x7fc00000
+      if want.pattern == "nan:arithmetic": return bits.bitAnd(0x7fc00000) == 0x7fc00000
+      bits == want.bits.bitAnd(0xffffffff)
+    | == "f64":
+      if want.pattern == "nan:canonical": return v.bitAnd(int64.max) == 0x7ff8000000000000
+      if want.pattern == "nan:arithmetic": return v.bitAnd(0x7ff8000000000000) == 0x7ff8000000000000
+      v == want.bits
+    | else: v == want.bits
+
+fn shown(values: List<int64>) -> str:
+  "[" + values.map(v => v.text()).join(", ") + "]"
+
+fn command(mut run: Run, c: wasm.Command):
+  if c:
+    | is wasm.ScriptModule:
+      r = load(mut run, c)
+      if r is int:
+        now run.last = r
+        n = c.name
+        if n is str:
+          mut named = run.named
+          now named[n] = r
+          now run.named = named
+        now run.pass()
+      else:
+        now run.fail(c.line, "module: " + r)
+    | is wasm.Register:
+      inst = instanceOf(run, c.module)
+      mut registered = run.registered
+      now registered[c.as_name] = inst
+      now run.registered = registered
+      now run.pass()
+    | is wasm.DoAction:
+      r = act(mut run, c.action)
+      if r is str: now run.fail(0, r) else: now run.pass()
+    | is wasm.AssertReturn:
+      r = act(mut run, c.action)
+      if r is str:
+        now run.fail(c.line, r)
+        return
+      let ok = r.length() == c.expected.length()
+      let i = 0
+      while i < r.length() and ok:
+        want = c.expected.get(i)
+        if want is wasm.ConstValue and not matches(r.get(i) ?: 0, want): now ok = false
+        now i = i + 1
+      if ok: now run.pass() else: now run.fail(c.line, "got " + shown(r))
+    | is wasm.AssertTrap:
+      action = c.action
+      sm = c.module
+      if action is wasm.Action:
+        r = act(mut run, action)
+        if r is str and trapMatches(r, c.message):
+          now run.pass()
+        else:
+          now run.fail(c.line, "no trap \"" + c.message + "\": " + debugShown(r))
+      elif sm is wasm.ScriptModule:
+        r = load(mut run, sm)
+        if r is str and trapMatches(r, c.message):
+          now run.pass()
+        else:
+          now run.fail(c.line, "no trap \"" + c.message + "\": " + debugShown(r))
+      else:
+        // Neither an action nor a module: a failure, never a skip.
+        now run.fail(c.line, "an assert_trap with nothing to run")
+    | is wasm.AssertExhaustion:
+      r = act(mut run, c.action)
+      if r is str and r == "trap: call stack exhausted":
+        now run.pass()
+      else:
+        now run.fail(c.line, "no exhaustion: " + debugShown(r))
+    | is wasm.AssertInvalid:
+      r = load(mut run, c.module)
+      if r is str and r.startsWith("invalid: "):
+        now run.pass()
+        now run.diagnostic(c.line, r.slice(9) ?: "", c.message)
+      else:
+        now run.fail(c.line, "valid: " + debugShown(r))
+    | is wasm.AssertMalformed:
+      r = load(mut run, c.module)
+      if r is str and (r.startsWith("decode: ") or r.startsWith("text: ")):
+        now run.pass()
+        now run.diagnostic(c.line, r.slice(if r.startsWith("text: "): 6 else: 8) ?: "", c.message)
+      else:
+        now run.fail(c.line, "not malformed: " + debugShown(r))
+    | is wasm.AssertUnlinkable:
+      r = load(mut run, c.module)
+      if r is str and r.startsWith("link: "):
+        now run.pass()
+        now run.diagnostic(c.line, r.slice(6) ?: "", c.message)
+      else:
+        now run.fail(c.line, "linked: " + debugShown(r))
+
+fn debugShown(r: List<int64> | str | int) -> str:
+  if r:
+    | is str: r
+    | is int: "instance " + r.text()
+    | is List<int64>: shown(r)
+
+// A script's counts: (passed, total, notes), or the parse error.
+fn runScript(text: str) -> (int, int, List<str>, List<int>):
+  parsed = wasm.parseScript(text)
+  if parsed is wasm.TextError: return (0, 1, [f'parse: ${parsed.line}: ${parsed.message}'], [])
+  runCommands(parsed)
+
+// The counts of carrying out `commands` on a fresh store, as `runScript`
+// gives them.
+fn runCommands(commands: List<wasm.Command>) -> (int, int, List<str>, List<int>):
+  mut store = wasm.Store()
+  spec = spectest(mut store)
+  mut run = Run(
+    store: store
+    named: Map<str, int>()
+    registered: Map("spectest": spec)
+    last: -1
+    passed: 0
+    failed: 0
+    notes: []
+    differ: []
+  )
+  for c in commands:
+    command(mut run, c)
+  (run.passed, run.passed.add(run.failed, saturate), run.notes, run.differ)
+
+// Whether outcome text `r` is the trap the script expects: the messages
+// agree as far as the shorter goes, as the reference interpreter's own
+// runner reads them (it says "uninitialized element 2" where we stop
+// before the index).
+fn trapMatches(r: str, want: str) -> bool:
+  if not r.startsWith("trap: "): return false
+  got = r.slice(6) ?: ""
+  // An empty message from the VM matches nothing.
+  got !=
+  "" and
+  (got.startsWith(want) or want.startsWith(got))

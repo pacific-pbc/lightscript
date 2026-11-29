@@ -1,0 +1,818 @@
+// `lsc pkg add` and `lsc pkg update`.
+//
+// Both choose a release with `pkgPick` (pkg_pick.lsc: the newest at least
+// 3 days old, unless the command names one), edit package.lsc with
+// pkg_manifest_edit.lsc, then run what `lsc pkg lock` runs. If the lock
+// fails, package.lsc goes back as it was: nothing changes halfway. `add`
+// takes several packages, in one edit and one lock.
+
+// A release `add` or `update` can choose, with what it declares: `caps`,
+// sorted, and its log entry, when the registry has a log.
+// From a log, `caps` are the entry's plain words until
+// `pkgOfferedDeclared` takes the release's own package.lsc's,
+// with any `?`.
+struct PkgOffered:
+  cand: PkgCandidate
+  caps: List<str>
+  logged: PkgRelease | null
+
+// Every release of `pkg` in `registry`: from its log, each checked as
+// `lsc pkg lock` checks one; or, from a registry directory with no log,
+// each version's directory, with no time and no marks.
+fn pkgOffered[clock, env, fs.read, fs.write, log, proc, random](
+  registry: PkgLocation
+  cache: str
+  pkg: str
+) -> List<PkgOffered> | CompileError | Diagnostic:
+  found <= pkgOfferedFrom(registry, cache, pkg)
+  if found is CompileError:
+    return CompileError(
+      message: f'cannot read the releases of `${pkg}` from the registry ${pkgLocationDisplay(registry)}: ${found.message}'
+    )
+  found
+
+fn pkgOfferedFrom[clock, env, fs.read, fs.write, log, proc, random](
+  registry: PkgLocation
+  cache: str
+  pkg: str
+) -> List<PkgOffered> | CompileError | Diagnostic:
+  has_log <= pkgHasLogAt(registry)
+  if has_log:
+    trust <= pkgLoadTrust(cache, registry)
+    read <= pkgReleases(registry, trust!, pkg)
+    (releases, seen) = read!
+    saved <= pkgSaveSeen(cache, registry, seen)
+    saved!
+    mut logged: List<PkgOffered> = []
+    for r in releases:
+      now logged.push(
+        PkgOffered(
+          cand: PkgCandidate(
+            version: r.version
+            published: r.published
+            yanked: r.yanked
+            blocked: r.blocked
+          )
+          caps: r.caps
+          logged: r
+        )
+      )
+    return logged
+  // A pinned registry with no log now is hiding it, as `lock` says.
+  pinned <= pkgPinned(cache, registry)
+  if pinned:
+    return CompileError(
+      message: f'`${pkgLocationDisplay(registry)}` had a log, whose key this client pinned, but shows none now: the registry may be hiding its log'
+    )
+  dir = (
+    pkgLocationDir(registry)
+    ?: return CompileError(message: "a served registry always has a log")
+  )
+  versions <= pkgStoreVersions(dir, pkg)
+  mut out: List<PkgOffered> = []
+  for version in versions:
+    path = pkgPathJoin(pkgVersionDir(dir, pkg, version), "package.lsc")
+    text <= fs.readTextStrict(path)
+    if text is IoError:
+      reason <= pkgOsReason(path, text)
+      return CompileError(message: f'cannot read `${path}`: ${reason}')
+    manifest = (manifestAt(text, path))!
+    now out.push(
+      PkgOffered(
+        cand: PkgCandidate(version: version, published: null, yanked: null, blocked: null)
+        caps: manifest.capabilities.sorted()
+        logged: null
+      )
+    )
+  out
+
+// A package directory's manifest, its text and how to show its path:
+// `path` is where it is read and
+// written, `shown` how messages name it.
+struct PkgAddRoot:
+  dir: str
+  path: str
+  shown: str
+  text: str
+  manifest: Manifest
+
+fn pkgAddRoot[fs.read](dir: str) -> PkgAddRoot | CompileError | Diagnostic:
+  path = under(dir, "package.lsc")
+  shown = f'${pkgTrimSlashes(dir)}/package.lsc'
+  read <= fs.readTextStrict(path)
+  if read is IoError:
+    reason <= pkgOsReason(path, read)
+    return CompileError(message: f'cannot read ${shown}: ${reason}')
+  manifest = (manifestAt(read, shown))!
+  PkgAddRoot(dir: dir, path: path, shown: shown, text: read, manifest: manifest)
+
+// `<dir>/package.lock`
+// as messages name it.
+fn pkgAddLockShown(root: PkgAddRoot) -> str:
+  f'${pkgTrimSlashes(root.dir)}/package.lock'
+
+// Words for a list of
+// capabilities, widest first.
+fn pkgCapsText(caps: List<str>) -> str:
+  joinTexts(pkgAuditSorted(caps), ", ")
+
+// Where a release comes from, for the person to check before the edit
+// (the grant it would give, and where the release came from).
+fn pkgOriginText[env, proc](
+  o: PkgOffered
+  registry: PkgLocation
+  at_time: uint64
+) -> str | CompileError:
+  shown = pkgLocationDisplay(registry)
+  r = (o.logged ?: return f'from ${shown} (a registry with no log: unsigned, no publish time)')
+  when = if r.published is null: "has no publish time" else: pkgPickAge(r.published, at_time)
+  fingerprint <= pkgSignFingerprint(r.key)
+  key = fingerprint!
+  f'from ${shown}, log entry ${r.index}, signed by the owner `${pkgOwnerOf(r.name)}` with key ${key}; it ${when}'
+
+// One package `add` takes: its spec's package and local name, and what
+// it asks for.
+struct PkgWanted:
+  pkg: str
+  short: str
+  want: PkgWant
+
+// One package `add` takes: its spec, the release picked, and whether the
+// command named that exact version.
+struct PkgAdding:
+  pkg: str
+  short: str
+  version: PkgVersion
+  exact: bool
+  chosen: PkgOffered
+
+// The release of `version` among `offers`, or null.
+fn pkgOfferAt(offers: List<PkgOffered>, version: PkgVersion) -> PkgOffered | null:
+  for o in offers:
+    if pkgVersionEqual(o.cand.version, version): return o
+  null
+
+// `offered` with the capabilities its release's own package.lsc declares,
+// where it comes from a log: the log records each as its plain word, `fs`
+// for `fs?` (pkg_registry_write.lsc, `pkgLogCaps`), so the `?` comes from
+// the release, which must agree with its log entry on every plain word.
+fn pkgOfferedDeclared[clock, env, fs.read, fs.write, log, proc, random](
+  registry: PkgLocation
+  cache: str
+  pkg: str
+  offered: PkgOffered
+) -> PkgOffered | CompileError | Diagnostic:
+  logged = offered.logged ?: return offered
+  version = offered.cand.version
+  got <= pkgReleaseSnapshot(registry, cache, pkg, version)
+  if got is CompileError: return got
+  (snapshot, found) = got
+  // Its files must be the verified tree of the entry it was offered
+  // from: a registry whose log is gone now gives an unsigned snapshot,
+  // which never stands in for it.
+  if failed := pkgSameRelease(pkg, version, logged, found):
+    return failed
+  declared = pkgDeclaredIn(pkg, version, snapshot, offered.caps)
+  if declared is CompileError or declared is Diagnostic: return declared
+  PkgOffered(...offered, caps: declared)
+
+// Null where `found`, the release whose files were read, is the verified
+// log entry `logged` that `pkg` at `version` was offered from, with the
+// same tree; else the error: none was verified (the registry shows no log
+// now), or another tree.
+fn pkgSameRelease(
+  pkg: str
+  version: PkgVersion
+  logged: PkgRelease
+  found: PkgRelease | null
+) -> CompileError | null:
+  shown = f'`${pkg}` ${pkgVersionText(version)}'
+  release = (
+    found
+    ?: return CompileError(
+      message: f'${shown} was offered from its registry\'s log, which it shows no longer: its files cannot be checked against that entry'
+    )
+  )
+  if release.tree != logged.tree:
+    return CompileError(
+      message: f'${shown}\'s files are tree ${release.tree} now, not ${logged.tree} as its log entry was when offered'
+    )
+  null
+
+// The capabilities the release `pkg` at `version` declares in `snapshot`'s
+// package.lsc, sorted, which must agree with `logged`, its log entry's
+// plain words, on every plain word; the release's package.lsc missing,
+// not text or not a manifest is the error that says so.
+fn pkgDeclaredIn(
+  pkg: str
+  version: PkgVersion
+  snapshot: PkgSnapshot
+  logged: List<str>
+) -> List<str> | CompileError | Diagnostic:
+  manifest = pkgSnapshotManifest(pkg, version, snapshot)
+  if manifest is CompileError or manifest is Diagnostic: return manifest
+  declared = manifest.capabilities.sorted()
+  if pkgLogCaps(declared) != pkgLogCaps(logged):
+    return CompileError(
+      message: f'`${pkg}` ${pkgVersionText(version)}\'s package.lsc declares ${pkgCapsText(declared)}, but its log entry records ${pkgCapsText(logged)}'
+    )
+  declared
+
+// The candidates of `offers`, in order.
+fn pkgOfferCandidates(offers: List<PkgOffered>) -> List<PkgCandidate>:
+  mut out: List<PkgCandidate> = []
+  for o in offers:
+    now out.push(o.cand)
+  out
+
+// The required capabilities of `caps` that none of `held` covers, `fs`
+// or `fs?` alike. An optional one, `fs?`, is never outside: a grant may
+// leave it out.
+fn pkgCapsOutside(caps: List<str>, held: List<str>) -> List<str>:
+  mut out: List<str> = []
+  for c in caps:
+    if c.endsWith("?"): continue
+    let covered = false
+    for h in held:
+      if covers(plainCapability(h), c): now covered = true
+    if not covered: now out.push(c)
+  out
+
+// The grant `lsc pkg add` writes for a release that declares `caps`, from
+// a package that declares `declared`: each capability as the release
+// declares it, but `fs?` where the package declares only `fs?` (a grant
+// never exceeds its declaration), and none of an optional one the
+// package does not declare.
+fn pkgGrantFor(caps: List<str>, declared: List<str>) -> List<str>:
+  mut out: List<str> = []
+  for c in caps:
+    plain = plainCapability(c)
+    let any = false
+    let required = false
+    for d in declared:
+      if covers(plainCapability(d), plain):
+        now any = true
+        if not d.endsWith("?"): now required = true
+    if not any: continue
+    now out.push(if c.endsWith("?") or required: c else: plain + "?")
+  out
+
+// `lsc pkg add <dir> <owner/name>[@<version>|@<line>]...`. Each package
+// is picked and checked as if it were added alone; then every `Dep` goes
+// into one edit and one lock, all or nothing, so a program that imports
+// two new packages can take
+// both at once.
+fn pkgAdd[args, clock, env, fs.read, fs.write, log, proc, random, task](
+  dir: str
+  specs: List<str>
+) -> null | CompileError | Diagnostic:
+  read_root <= pkgAddRoot(dir)
+  root = read_root!
+  // Every spec parses, and names a package and a local name of its own,
+  // before the registry is read.
+  mut wanted: List<PkgWanted> = []
+  for spec in specs:
+    parsed = (pkgPickParseSpec(spec))!
+    (pkg, want) = parsed
+    let short = pkg
+    if pair := pkg.cut("/"):
+      (_, name) = pair
+      now short = name
+    for w in wanted:
+      if w.pkg == pkg:
+        return CompileError(message: f'`${pkg}` is given twice: name each package once')
+    for w in wanted:
+      if w.short == short:
+        return CompileError(
+          message: f'`${w.pkg}` and `${pkg}` would both be named `${short}` in ${root.shown}: add one, then add the other by hand under another name'
+        )
+    for d in root.manifest.deps:
+      if d.pkg != "" and d.pkg == pkg:
+        return CompileError(
+          message: f'`${pkg}` is already a dependency in ${root.shown}, as `${d.name}`: run `lsc pkg update ${dir} ${pkg}`'
+        )
+      if d.name == short:
+        return CompileError(
+          message: f'${root.shown} already has a dependency named `${short}`: add `${pkg}` by hand under another name'
+        )
+    now wanted.push(PkgWanted(pkg: pkg, short: short, want: want))
+  registry_text = root.manifest.registry ?: pkgDefaultRegistry()
+  registry = (pkgLocationParse(registry_text, dir))!
+  cache = (pkgCacheDir())!
+  at_time = pkgNowSeconds()
+  mut adding: List<PkgAdding> = []
+  let i = 0
+  for w in wanted:
+    pkg = w.pkg
+    offered <= pkgOffered(registry, cache, pkg)
+    offers = offered!
+    if offers.length() == 0:
+      return CompileError(
+        message: f'`${pkg}` has no releases in the registry ${pkgLocationDisplay(registry)}: check the name'
+      )
+    // The command that takes a version: this one, with this package's
+    // version named and every other spec as given.
+    let before = f'lsc pkg add ${dir} '
+    let after = ""
+    let j = 0
+    for spec in specs:
+      if j < i: now before = before + spec + " "
+      if j > i: now after = after + " " + spec
+      now j = j.add(1, saturate)
+    take = PkgTake(before: before + pkg + "@", after: after)
+    picked = (pkgPick(pkg, pkgOfferCandidates(offers), w.want, null, at_time, take))!
+    picked_offer = (
+      pkgOfferAt(offers, picked.version)
+      ?: return CompileError(message: "the pick is a release")
+    )
+    declared <= pkgOfferedDeclared(registry, cache, pkg, picked_offer)
+    chosen = declared!
+    version = picked.version
+    for note in picked.notes:
+      _ <= log.err(note)
+    // A package grants only what it declares itself, so a capability
+    // the root does not declare would fail the lock: say so first.
+    missing = pkgCapsOutside(chosen.caps, root.manifest.capabilities)
+    if missing.length() > 0:
+      them = if missing.length() == 1: "it" else: "them"
+      return CompileError(
+        message: f'`${pkg}` ${pkgVersionText(version)} declares ${pkgCapsText(missing)}, which `${root.manifest.name}` does not declare, and a package can grant only what it declares: declare ${them} in `capabilities:` in ${root.shown}, and use them in the functions that call `${pkg}`, then run the command again'
+      )
+    exact = w.want is PkgWantExact
+    now adding.push(
+      PkgAdding(pkg: pkg, short: w.short, version: version, exact: exact, chosen: chosen)
+    )
+    now i = i.add(1, saturate)
+  for a in adding:
+    shown_version = pkgVersionText(a.version)
+    origin <= pkgOriginText(a.chosen, registry, at_time)
+    from_text = origin!
+    _ <= log.out(f'adding ${a.pkg} ${shown_version} ${from_text}')
+    grant = pkgGrantFor(a.chosen.caps, root.manifest.capabilities)
+    // Optional ones the root does not
+    // declare are left out, and the package goes without them.
+    mut left_out: List<str> = []
+    for c in a.chosen.caps:
+      if c.endsWith("?") and pkgCapsOutside([plainCapability(c)], grant).length() > 0:
+        now left_out.push(c)
+    if a.chosen.caps.length() == 0:
+      _ <= log.out(
+        f'granted to ${a.pkg}: nothing. It declares no capabilities, so it can do no IO.'
+      )
+    elif grant.length() == 0:
+      _ <= log.out(
+        f'granted to ${a.pkg}: nothing. It declares only optional capabilities, ${pkgCapsText(left_out)}, which ${root.shown} does not declare, so it goes without them.'
+      )
+    else:
+      // As the release declares them, or `fs?` for a required `fs` where
+      // the root declares only `fs?` (`pkgGrantFor`).
+      described = if grant == a.chosen.caps.sorted():
+        f'These are the capabilities ${a.pkg} ${shown_version} declares'
+      else:
+        f'${a.pkg} ${shown_version} declares ${pkgCapsText(a.chosen.caps)}, and ${root.shown} grants no more than it declares'
+      _ <= log.out(
+        f'GRANTED to ${a.pkg}: ${pkgCapsText(grant)}. ${described}; read the `grant:` in ${root.shown} before you commit it.'
+      )
+      if left_out.length() > 0:
+        _ <= log.out(
+          f'left out of the grant: ${pkgCapsText(left_out)}, optional in ${a.pkg}, which ${root.shown} does not declare, so it goes without them.'
+        )
+  if root.manifest.registry is null:
+    _ <= log.out(f'${root.shown} names no registry: writing `registry: "${pkgDefaultRegistry()}"`')
+  // One edit with every `Dep`, in the order given; only the first writes
+  // `registry:`, when the manifest names none.
+  let edited = root.text
+  for a in adding:
+    added = pkgEditAddDep(
+      edited
+      a.short
+      a.pkg
+      pkgVersionText(a.version)
+      pkgGrantFor(a.chosen.caps, root.manifest.capabilities)
+      pkgDefaultRegistry()
+    )
+    if added is CompileError:
+      return CompileError(message: f'cannot edit ${root.shown}: ${added.message}')
+    now edited = added
+  mut accept: List<PkgAccept> = []
+  mut yanked: List<(str, PkgVersion)> = []
+  mut named: List<(str, PkgVersion)> = []
+  for a in adding:
+    now accept.push(PkgAccept(kind: "NewPackage", pkg: a.pkg))
+    if a.chosen.cand.yanked is str: now yanked.push((a.pkg, a.version))
+    if a.exact: now named.push((a.pkg, a.version))
+  implied = PkgImplied(accept: accept, yanked: yanked, age_at: at_time, named: named)
+  written <= pkgWriteThenLock(root, edited, implied)
+  written!
+  for a in adding:
+    selected <= pkgAddSelected(root, a.pkg, pkgVersionLine(a.version), a.version)
+    _ <= log.out(
+      f'added ${a.pkg} ${pkgVersionText(a.version)} to ${root.shown} as `${a.short}`; ${selected}'
+    )
+  null
+
+// What the new lock selects for `pkg` on `line`, said plainly: Minimal
+// Version Selection may pick a newer
+// version that another package needs.
+fn pkgAddSelected[fs.read](root: PkgAddRoot, pkg: str, line: PkgLine, minimum: PkgVersion) -> str:
+  read <= fs.readTextStrict(under(root.dir, "package.lock"))
+  if read is str:
+    lock = pkgLockParse(read)
+    if lock is PkgLock:
+      for p in lock.packages:
+        if p.only_requirements or p.name != pkg: continue
+        v = pkgLockedVersion(p) ?: continue
+        if not pkgLineEqual(pkgVersionLine(v), line): continue
+        if pkgVersionEqual(v, minimum): return f'package.lock selects ${pkg} ${pkgVersionText(v)}'
+        return f'package.lock selects ${pkg} ${pkgVersionText(v)}, which another package in the build requires'
+  "package.lock is written"
+
+// `lsc pkg lock <dir>`, with what `add` or `update`
+// brings to it: the program loaded and linked, each
+// package held to its manifest's capabilities, then the
+// lock written, as pkg.lsc's `pkgLockOrVendor` writes it.
+fn pkgLockDir[args, clock, env, fs.read, fs.write, log, proc, random, task](
+  dir: str
+  implied: PkgImplied
+) -> null | CompileError | Diagnostic:
+  // A package whose `targets` leave out native reads for the
+  // first it lists, its files and its
+  // checks (targets.lsc, `packageTarget`).
+  target <= packageTarget(dir)
+  mixed <= directoryManifest(dir, [])
+  if mixed is Diagnostic or mixed is CompileError: return mixed
+  locking <= pkgReadPackagesLocking(dir, false, null)
+  if locking is Diagnostic or locking is CompileError: return locking
+  set = locking
+  read_directory <= loadDirectoryAt(dir, target, set)
+  if read_directory is Diagnostic or read_directory is CompileError: return read_directory
+  if read_directory is IoError:
+    message <= unreadable(dir, read_directory)
+    return CompileError(message: message)
+  found = read_directory
+  linking <= linkLoaded(dir, found.loaded, found.program, PackageSet(...set, locking: true))
+  if linking is Diagnostic or linking is CompileError: return linking
+  written <= pkgWriteLock(set, false, implied)
+  written
+
+// Writes the edited manifest, then runs `lsc pkg lock`. If the lock
+// fails, the manifest goes back as it was. Neither write replaces an
+// edit someone made while the command read the registry: each first
+// checks that the file holds what the command last saw.
+// Where lsc2 stands aside in the lock, the manifest
+// goes back too, and the stand-aside is the result.
+fn pkgWriteThenLock[args, clock, env, fs.read, fs.write, log, proc, random, task](
+  root: PkgAddRoot
+  edited: str
+  implied: PkgImplied
+) -> null | CompileError | Diagnostic:
+  seen <= fs.readTextStrict(root.path)
+  if not (seen is str and seen == root.text):
+    return CompileError(
+      message: f'${root.shown} changed while the command ran, so it is left as it is: run the command again'
+    )
+  written <= pkgWriteAtomic(root.path, edited.bytes())
+  if written is CompileError:
+    return CompileError(message: f'cannot write ${root.shown}: ${written.message}')
+  locked <= pkgLockDir(root.dir, implied)
+  if locked is null: return null
+  failure = if locked is Diagnostic:
+    f'${root.dir}: stands aside: ${locked.message}'
+  else:
+    locked.message
+  lock = pkgAddLockShown(root)
+  again <= fs.readTextStrict(root.path)
+  if not (again is str and again == edited):
+    return CompileError(
+      message: f'${failure}\n${root.shown} changed while the command ran, so it is left as it is; ${lock} is unchanged'
+    )
+  restored <= pkgWriteAtomic(root.path, root.text.bytes())
+  if restored is CompileError:
+    return CompileError(
+      message: f'${failure}\ncannot put ${root.shown} back as it was (${restored.message}): it holds the edit, and ${lock} is unchanged'
+    )
+  if locked is Diagnostic: return locked
+  CompileError(message: f'${failure}\n${root.shown} and ${lock} are unchanged')
+
+// One dependency `update` moves.
+struct PkgUpdateChange:
+  name: str
+  pkg: str
+  from: PkgVersion
+  to: PkgVersion
+
+// `lsc pkg update <dir> <owner/name>[@<version>|@<line>]`, or with no
+// package, `--all`: each registry
+// dependency within its line.
+fn pkgUpdate[args, clock, env, fs.read, fs.write, log, proc, random, task](
+  dir: str
+  spec: str | null
+) -> null | CompileError | Diagnostic:
+  read_root <= pkgAddRoot(dir)
+  root = read_root!
+  mut registry_deps: List<ManifestDep> = []
+  for d in root.manifest.deps:
+    if d.pkg != "": now registry_deps.push(d)
+  let targets = registry_deps
+  let want: PkgWant = PkgWantNewest()
+  if given := spec:
+    parsed = (pkgPickParseSpec(given))!
+    (pkg, asked) = parsed
+    mut matching: List<ManifestDep> = []
+    for d in registry_deps:
+      if d.pkg == pkg: now matching.push(d)
+    if matching.length() == 0:
+      return CompileError(
+        message: f'`${pkg}` is not a registry dependency in ${root.shown}: add it with `lsc pkg add ${dir} ${pkg}`'
+      )
+    if matching.length() > 1 and not (asked is PkgWantNewest):
+      mut names: List<str> = []
+      for d in matching:
+        now names.push(f'`${d.name}`')
+      return CompileError(
+        message: f'${root.shown} has ${matching.length()} dependencies on `${pkg}` (${joinTexts(names, ", ")}): update each line with `lsc pkg update ${dir} ${pkg}`, or edit their versions by hand'
+      )
+    now targets = matching
+    now want = asked
+  elif registry_deps.length() == 0:
+    _ <= log.out(f'nothing to update: ${root.shown} has no registry dependencies')
+    return null
+  registry_text = (
+    root.manifest.registry
+    ?: return CompileError(
+      message: f'${root.shown} names no `registry:`, where its registry dependencies come from'
+    )
+  )
+  registry = (pkgLocationParse(registry_text, dir))!
+  cache = (pkgCacheDir())!
+  let old_lock: PkgLock | null = null
+  old_text <= fs.readTextStrict(under(dir, "package.lock"))
+  if old_text is str:
+    parsed_lock = pkgLockParse(old_text)
+    if parsed_lock is PkgLock: now old_lock = parsed_lock
+  at_time = pkgNowSeconds()
+  mut changes: List<PkgUpdateChange> = []
+  mut yanked: List<(str, PkgVersion)> = []
+  mut named: List<(str, PkgVersion)> = []
+  let blocks = ""
+  for dep in targets:
+    pkg = dep.pkg
+    min_text = dep.version
+    req = (pkgRequirementParse(min_text))!
+    line = pkgRequirementLine(req)
+    offered <= pkgOffered(registry, cache, pkg)
+    offers = offered!
+    if offers.length() == 0:
+      return CompileError(
+        message: f'`${pkg}` has no releases in the registry ${pkgLocationDisplay(registry)}: check the name'
+      )
+    cands = pkgOfferCandidates(offers)
+    take = PkgTake(before: f'lsc pkg update ${dir} ${pkg}@')
+    tried = pkgPick(pkg, cands, want, line, at_time, take)
+    if tried is CompileError:
+      // Every release on the line is younger than 3 days: an unnamed
+      // update keeps the minimum, and `--all` goes on to the next.
+      newest = pkgPickAllYoung(cands, line, at_time)
+      if want is PkgWantNewest and newest is PkgVersion:
+        _ <= log.out(
+          f'${pkg}: nothing to update: no release on line ${pkgLineText(line)} is at least 3 days old'
+        )
+        if pkgVersionCompare(newest, req.min) > 0: _ <= log.err(f'note: ${tried.message}')
+        continue
+      return tried
+    picked = tried
+    for note in picked.notes:
+      _ <= log.err(note)
+    to = picked.version
+    to_line = pkgVersionLine(to)
+    // Nothing to do: the minimum is already there, or past what the age
+    // rule allows on its line.
+    exact = want is PkgWantExact
+    below = pkgVersionCompare(to, req.min) < 0
+    if pkgVersionEqual(to, req.min) or (not exact and pkgLineEqual(to_line, line) and below):
+      _ <= log.out(
+        f'${pkg}: nothing to update: its minimum, ${min_text}, is already at or past ${pkgVersionText(to)}, the newest release on line ${pkgLineText(to_line)} at least 3 days old'
+      )
+      continue
+    // Only a named version lowers a minimum, on any line.
+    if below:
+      if not exact:
+        return CompileError(
+          message: f'`${pkg}` ${pkgVersionText(to)}, the pick on line ${pkgLineText(to_line)}, is below the minimum ${min_text}: an update lowers a minimum only when the command names the version, as in `${pkgTakeText(take, to)}`'
+        )
+      _ <= log.out(
+        f'${pkg}: lowers the minimum from ${min_text} to ${pkgVersionText(to)}, as the command names it'
+      )
+    let from = req.min
+    if lock := old_lock:
+      for p in lock.packages:
+        if p.only_requirements or p.name != pkg: continue
+        v = pkgLockedVersion(p) ?: continue
+        if pkgLineEqual(pkgVersionLine(v), line):
+          now from = v
+          break
+    picked_offer = pkgOfferAt(offers, to) ?: return CompileError(message: "the pick is a release")
+    declared <= pkgOfferedDeclared(registry, cache, pkg, picked_offer)
+    new = declared!
+    // The release it moves from, with its declared words too, so the
+    // summary compares like with like. Where the registry does not offer
+    // it (gone from it, or never published, as a package.lsc minimum may
+    // be), or its release cannot be read, as a blocked one cannot,
+    // the summary says the capabilities are not compared, and why: an
+    // empty list, or the log's plain words, would show a change that is
+    // not there or hide `fs?` made `fs` (review rounds 6 to 8). The
+    // update still goes on.
+    let old = pkgOfferAt(offers, from)
+    let uncompared = ""
+    if old is null: now uncompared = f'`${pkg}` ${pkgVersionText(from)} is not in the registry'
+    if was := old:
+      old_declared <= pkgOfferedDeclared(registry, cache, pkg, was)
+      if old_declared is PkgOffered:
+        now old = old_declared
+      elif old_declared is CompileError:
+        now uncompared = old_declared.message.split("\n").get(0) ?: old_declared.message
+      else:
+        now uncompared = old_declared.message.split("\n").get(0) ?: old_declared.message
+    outside = pkgCapsOutside(new.caps, dep.grant)
+    block <= pkgUpdateSummary(
+      dir
+      registry
+      cache
+      pkg
+      from
+      old
+      to
+      new
+      dep.grant
+      outside
+      uncompared
+    )
+    if outside.length() > 0:
+      _ <= log.outBytes((blocks + block).bytes())
+      stay = if pkgLineEqual(to_line, line):
+        "or stay on an older release"
+      else:
+        f'or stay on ${pkgLineText(line)}.x'
+      mut quoted: List<str> = []
+      for c in outside:
+        now quoted.push(f'`${c}`')
+      listed = joinTexts(quoted, ", ")
+      return CompileError(
+        message: f'${pkg} ${pkgVersionText(to)} asks for ${listed}, which its grant does not allow: add ${listed} to the grant in ${root.shown}, ${stay}'
+      )
+    now blocks = blocks + block
+    if new.cand.yanked is str: now yanked.push((pkg, to))
+    if exact: now named.push((pkg, to))
+    now changes.push(PkgUpdateChange(name: dep.name, pkg: pkg, from: from, to: to))
+  if changes.length() == 0:
+    _ <= log.out(f'nothing to update in ${root.shown}')
+    return null
+  _ <= log.outBytes(blocks.bytes())
+  let edited = root.text
+  for c in changes:
+    moved = pkgEditSetDepVersion(edited, c.name, pkgVersionText(c.to))
+    if moved is CompileError:
+      return CompileError(message: f'cannot edit ${root.shown}: ${moved.message}')
+    now edited = moved
+  implied = PkgImplied(accept: [], yanked: yanked, age_at: at_time, named: named)
+  written <= pkgWriteThenLock(root, edited, implied)
+  written!
+  for c in changes:
+    selected <= pkgAddSelected(root, c.pkg, pkgVersionLine(c.to), c.to)
+    _ <= log.out(
+      f'updated ${c.pkg} ${pkgVersionText(c.from)} -> ${pkgVersionText(c.to)} in ${root.shown}; ${selected}'
+    )
+  null
+
+// What an update changes, in this shape:
+// versions, capabilities against the grant, owner and key, new
+// dependencies, and the source, with
+// the `lsc pkg diff` that shows it.
+fn pkgUpdateSummary[clock, env, fs.read, fs.write, log, proc, random](
+  dir: str
+  registry: PkgLocation
+  cache: str
+  pkg: str
+  from: PkgVersion
+  old: PkgOffered | null
+  to: PkgVersion
+  new: PkgOffered
+  grant: List<str>
+  outside: List<str>
+  // Why the old release's capabilities are not compared, as one the
+  // registry does not offer or one that cannot be read, or "" where
+  // they are.
+  uncompared: str
+) -> str:
+  from_text = pkgVersionText(from)
+  to_text = pkgVersionText(to)
+  let out = f'${pkg} ${from_text} -> ${to_text}\n'
+  let old_caps: List<str> = []
+  if before := old: now old_caps = before.caps
+  mut moves: List<str> = []
+  for c in pkgAuditSorted(new.caps):
+    if not old_caps.contains(c): now moves.push(f'+ ${c}')
+  for c in pkgAuditSorted(old_caps):
+    if not new.caps.contains(c): now moves.push(f'- ${c}')
+  shown_moves = if:
+    | uncompared != "": f'not compared (${uncompared})'
+    | moves.length() == 0: "unchanged"
+    | else: joinTexts(moves, " ")
+  if outside.length() == 0:
+    now out = out + f'  capabilities: ${shown_moves}\n'
+  else:
+    // Rust's `{moves:<14}`: at least 14 characters, padded with spaces,
+    // and one space where the text is longer, so a long one, as `+ clock
+    // - clock?` or a "not compared" reason, never runs into the bracket.
+    width = shown_moves.chars().length()
+    pad = if width < 14: " ".repeat(14 - width) else: " "
+    now out = (
+      out
+      + f'  capabilities: ${shown_moves}${pad}(not in grant: [${joinTexts(grant, ", ")}])\n'
+    )
+  owner = pkgOwnerOf(pkg)
+  let old_logged: PkgRelease | null = null
+  if before := old: now old_logged = before.logged
+  let key = "none: the registry has no log"
+  let keys_moved = " (unchanged)"
+  if b := new.logged:
+    let same = false
+    if a := old_logged:
+      now same = a.key == b.key
+      if b.owner_since > a.index:
+        now keys_moved = f' (its keys changed at log entry ${b.owner_since})'
+    if same:
+      now key = "unchanged"
+    else:
+      fp <= pkgSignFingerprint(b.key)
+      now key = if fp is str: fp else: fp.message
+  // The dependencies and the source, from both releases' checked files.
+  compared <= pkgUpdateCompared(registry, cache, pkg, from, old, to)
+  let deps = "not compared"
+  let source = ""
+  if compared is CompileError:
+    now source = f'not compared: ${compared.message}'
+  else:
+    (added, files, plus, minus) = compared
+    now deps = if added.length() == 0: "none" else: joinTexts(added, ", ")
+    plural = if files == 1: "" else: "s"
+    now source = f'${files} file${plural} changed, +${plus} -${minus}'
+  now out = out + f'  owner: ${owner}${keys_moved}   key: ${key}   new deps: ${deps}\n'
+  now out = out + f'  source: ${source}    lsc pkg diff ${dir} ${pkg} ${from_text} ${to_text}\n'
+  // A line may hold text from the registry: escape it, as `audit` does.
+  let text = ""
+  for line in textLines(out):
+    now text = text + pkgAuditPrintable(line) + "\n"
+  text
+
+// The registry dependencies a release's package.lsc names, as
+// `<pkg> <version>`.
+fn pkgSnapshotDeps(snapshot: PkgSnapshot) -> List<str> | CompileError:
+  let text: str | null = null
+  for file in snapshot.files:
+    (path, bytes) = file
+    if path == "package.lsc":
+      decoded = bytes.text()
+      if decoded is str: now text = decoded
+      break
+  found = text ?: return CompileError(message: "a release has no package.lsc")
+  manifest = parseManifest(found)
+  if manifest is Diagnostic: return CompileError(message: manifest.message)
+  mut out: List<str> = []
+  for d in manifest.deps:
+    if d.pkg != "": now out.push(f'${d.pkg} ${d.version}')
+  out
+
+// The registry dependencies `to` adds over `from`, and the files, lines
+// added and lines removed in the source diff between them; an error
+// where either release
+// cannot be read.
+fn pkgUpdateCompared[clock, env, fs.read, fs.write, log, proc, random](
+  registry: PkgLocation
+  cache: str
+  pkg: str
+  from: PkgVersion
+  old: PkgOffered | null
+  to: PkgVersion
+) -> (List<str>, int, int, int) | CompileError:
+  if old is null: return CompileError(message: f'${pkgVersionText(from)} is not a release')
+  read_a <= pkgReleaseSnapshot(registry, cache, pkg, from)
+  (snap_a, _) = read_a!
+  read_b <= pkgReleaseSnapshot(registry, cache, pkg, to)
+  (snap_b, _) = read_b!
+  da = pkgSnapshotDeps(snap_a)!
+  db = pkgSnapshotDeps(snap_b)!
+  mut added: List<str> = []
+  for d in db:
+    if not da.contains(d): now added.push(d)
+  diffed <= pkgSourceDiff(snap_a, from, snap_b, to)
+  diff = diffed!
+  let files = 0
+  let plus = 0
+  let minus = 0
+  for line in textLines(diff):
+    if line.startsWith("diff -ru ") or line.startsWith("Only in "):
+      now files = files.add(1, saturate)
+    if line.startsWith("+") and not line.startsWith("+++"): now plus = plus.add(1, saturate)
+    if line.startsWith("-") and not line.startsWith("---"): now minus = minus.add(1, saturate)
+  (added, files, plus, minus)

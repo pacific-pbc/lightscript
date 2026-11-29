@@ -1,0 +1,3925 @@
+// lsc2's arm64 targets: the ops of ops.lsc to arm64 code through
+// compiler/arm64, then to a static arm64 Linux ELF executable through
+// compiler/elf, or to an arm64 macOS Mach-O executable
+// through compiler/macho.
+//
+// Each value has its own 8-byte slot of the frame. A def-use web of a
+// value may be in a register instead, one that no op in its interval
+// writes (`arm64Allocation`): x2 to x15 or x19 to x28, or, for a web live
+// across a call, one of x19 to x28, which a call keeps. With `lsc2
+// --regalloc off`, a value below `Enter.kept` lives in its slot, and the
+// values from `kept` on, which hold nothing across a call or a print, live
+// in x9 to x15, up to 7 of them; past 7, the first ones get slots too
+// (`keptOnArm64`). Linux arm64 has no red zone below sp, as x86_64's
+// target uses for these. Each op computes from the registers its operands
+// are in straight into its result's (`armSrc`, `armDst`): an operand that is a
+// constant or in its slot is loaded into x0, x1 or x17 first, and a result
+// that lives in its slot is computed in x0 and stored. x16 reaches a slot
+// past 4095 words, and x17 a frame address past 4095 bytes, and carries
+// an outgoing stack argument. The ops that load
+// registers of their own load them as one parallel move
+// (`armParallelMove`). A function pushes its frame record, x29 and
+// x30, points x29 at it, and then makes the rest of its frame below,
+// rounded up to 16 bytes so that sp stays aligned: from sp up, the
+// outgoing arguments that do not fit in registers, then the frame area
+// that `FrameAddr` hands out, word j at [sp + 8 * (outgoing + j)], then
+// value k's slot at [sp + 8 * (outgoing + area + k)], then, just below the
+// frame record, a word for each of x19 to x28 that the function changes,
+// rounded up to pairs, which the prologue saves and each return restores
+// relative to x29 (`Allocation.saved`, `armSaves`). sp does not move in
+// the body, so every slot is a positive offset from it.
+//
+// A load or store reaches `addr` + `offset` from the register `addr` is
+// in, or through x1, which adds an offset past 12 bits through x0
+// (`armBase`). `LoadAcquire` and `StoreRelease` are
+// `ldar` and `stlr`, of the op's width. `CompareSwap` and `AtomicUpdate`
+// are the exclusive pair of that width, `ldaxr` then `stlxr`, tried again
+// while the store fails; when the bytes are not the expected ones, `clrex`
+// drops the exclusive mark before `CompareSwap` gives 0. On macOS they are
+// one LSE instruction each instead, with the same acquire and release:
+// `casal`, and `ldaddal` or `swpal` (`lseAtomics`).
+//
+// A float op moves its operands' bits from x0 and x1 into d0 and d1 (s0
+// and s1 for a float32) with `fmov`, computes there, and moves the
+// result's bits back into x0.
+//
+// Calls pass 64-bit integers as AAPCS64 does: the first eight arguments in
+// x0 to x7, the rest on the stack, and the result in x0. A function moves
+// its parameters into their values' registers or slots on entry. A call
+// may change every register but sp, x29 and the caller's frame, and, with
+// the allocator, x19 to x28, which the callee saves if it changes them.
+//
+// `print` writes the bytes the x86_64 target writes, through the same
+// system calls by their arm64 numbers: `write` is 64, `exit_group` 94 and
+// `rt_sigaction` 134. arm64 has no `poll`, so a write that would block
+// waits in `ppoll` (73), with no timeout. A failed write is recorded for
+// the exit status through `Code.write_failed`, as on x86_64.
+//
+// The program starts at `_start`, the first byte of its text, which
+// ignores SIGPIPE, calls `main`, and exits with its status.
+//
+// Thread-local storage, on Linux, is ELF's variant I, local-exec: a
+// thread's pointer, tpidr_el0, points at its 16-byte control block, and
+// the items of its block follow it. `ThreadAddr` reads tpidr_el0 and adds
+// the item's offset. In a program with thread-locals, `_start` first gives
+// the main thread its block, which the data holds. On macOS the kernel
+// writes the CPU number into tpidr_el0 at each switch, so the thread
+// pointer is tpidrro_el0, which only the kernel's `thread_set_tsd_base`
+// call sets: `_start` points it at the main thread's block, and
+// runtime/darwin.lsc each thread it starts at the block in its mapping.
+// Each block starts as zeros, as every thread-local starts at 0.
+//
+// On macOS, the code is the same but for its system calls, and it never
+// touches x18, which Darwin reserves. A BSD system call takes its number
+// in x16 and runs `svc #0x80`; the kernel flags an error in the carry and
+// returns the positive errno in x0, which the code then negates, so that
+// what reads the result sees -errno, as on Linux. `sigaction` is 46, and
+// its `struct __sigaction` (the handler, the trampoline, the mask and the
+// flags) takes the bytes that Linux's takes; `write` is 4, `exit` 1, and
+// a write that would block (EAGAIN, 35 on Darwin) waits in `poll` (230).
+// The numbers are compiler/darwin's, which CI checks against XNU's
+// tables. dyld calls `_start` as a `main`, after libSystem's
+// initializers (compiler/macho), and the program calls none of it.
+
+import arm64
+import darwin
+import elf
+import macho
+
+// The labels the code of every op may need.
+pub struct Arm64:
+  // Each function's entry, by index.
+  entries: List<arm64.Label>
+  // The label of each of the ops' labels, by number.
+  marks: List<arm64.Label>
+  // Each of `Code.data`, by index.
+  data: List<arm64.Label>
+  // Each of `Code.strings`, and its size, by index.
+  strings: List<arm64.Label>
+  sizes: List<int>
+  print_int: arm64.Label
+  print_bool: arm64.Label
+  print_line: arm64.Label
+  write_all: arm64.Label
+  // The entry of `Code.write_failed`, which a failed write of `print`
+  // calls, or null.
+  write_failed: arm64.Label | null
+  // "true\n" and "false\n".
+  true_text: arm64.Label
+  false_text: arm64.Label
+  // Each of `Code.tls`, by index: its offset from the thread pointer.
+  threads: List<int>
+  // The main thread's control block, where its thread pointer points, in a
+  // program with thread-locals.
+  tcb: arm64.Label | null
+  // On arm64 Linux, the byte that says whether this CPU has LSE's atomics
+  // (runtime/linux.lsc's `lsc.lse_atomics`), or null on macOS, where every
+  // core has them and each site is LSE's alone, on bare metal, and in a
+  // program that doesn't link it, where each site is the exclusive pair.
+  lse: arm64.Label | null
+  // Whether the code is for macOS, whose system calls differ.
+  macos: bool
+  // Whether the code is for bare metal (`Code.bare`): no `_start`, no
+  // system call, and print writes through the boot stub's console.
+  bare: bool
+  // On bare metal, the stub's `lscbare_console_write`, which `writeAll`
+  // ends in, or null.
+  console: arm64.Label | null
+  // On bare metal, the `[irq]` functions by index (`Code.bare_irq`), the
+  // stub's `lscbare_panic`, and the text it prints when one's frame would
+  // pass the exception stack's bound (`emitArm64ExceptionBound`).
+  irq: Map<int, bool>
+  panic: arm64.Label | null
+  exhausted: arm64.Label | null
+  // Each function's site for its marker, by index, or none (`markerSites`).
+  sites: List<int>
+  // Each function's name, by index (`Code.names`), or empty: what a
+  // missing entry's error names (ops.lsc, `missingFunction`).
+  names: List<str> = []
+
+fn x(n: int in 0..30) -> arm64.Reg:
+  arm64.reg(n)
+
+// System call `on_linux` on Linux, or `on_macos` on macOS, whose arguments
+// are in x0 up: Linux's `svc #0` with the number in x8, or Darwin's `svc
+// #0x80` with it in x16, and x0 negated where the carry flags an error.
+// It changes x0, and, on macOS, x1, x16 and x17.
+fn emitSvc(
+  g: Arm64
+  mut code: Bytes
+  mut labels: arm64.Labels
+  on_linux: int
+  on_macos: int
+) -> null | arm64.LabelError:
+  if not g.macos:
+    arm64.movImm(mut code, x(8), on_linux)
+    arm64.svc(mut code, 0)
+    return null
+  done = now labels.fresh()
+  arm64.movImm(mut code, x(16), on_macos)
+  arm64.svc(mut code, 128)
+  arm64.bcondTo(mut code, mut labels, arm64.ccLo(), done)!
+  arm64.neg(mut code, x(0), x(0))
+  arm64.placeHere(code, mut labels, done)
+
+// The encoder's refusal of an operand, as this target's error. Each
+// operand this target gives a form that can refuse one is a constant the
+// form takes, so none is refused today; a change that broke that stops
+// here, rather than leave out an instruction and break the frame.
+fn encoded(result: null | arm64.OperandError) -> null | CodegenError:
+  if result is arm64.OperandError:
+    return CodegenError(message: f'the arm64 encoder refuses an operand: ${result.message}')
+  null
+
+// The room for `words` 8-byte words, rounded up to 16 bytes.
+fn room(words: int) -> int:
+  (words.add(1, saturate) / 2).mul(16, saturate)
+
+// sp moves up by `bytes` (`add`), or down (`sub`), in at most two
+// instructions: up to 16 MiB.
+fn moveSp(mut code: Bytes, bytes: int, up: bool) -> null | CodegenError:
+  if bytes < 0 or bytes > 16777215:
+    return CodegenError(message: f'lsc2 cannot move sp by ${bytes} bytes on arm64')
+  high = bytes / 4096
+  low = bytes % 4096
+  if high > 0:
+    if up:
+      arm64.addImm(mut code, arm64.sp(), arm64.sp(), high, true)
+    else:
+      arm64.subImm(mut code, arm64.sp(), arm64.sp(), high, true)
+  if low > 0:
+    if up:
+      arm64.addImm(mut code, arm64.sp(), arm64.sp(), low, false)
+    else:
+      arm64.subImm(mut code, arm64.sp(), arm64.sp(), low, false)
+  null
+
+// `r` becomes the word at [`base` + 8 * `words`]; past an unsigned
+// offset's reach, x16 holds the word index.
+fn loadWord(mut code: Bytes, r: arm64.Reg, base: arm64.RegOrSp, words: int):
+  if words >= 0 and words <= 4095:
+    arm64.ldrImm(mut code, r, base, words)
+    return
+  arm64.movImm(mut code, x(16), words)
+  arm64.ldrIndexed(mut code, r, base, x(16))
+
+// The word at [`base` + 8 * `words`] becomes `r`.
+fn storeWord(mut code: Bytes, r: arm64.Reg, base: arm64.RegOrSp, words: int):
+  if words >= 0 and words <= 4095:
+    arm64.strImm(mut code, r, base, words)
+    return
+  arm64.movImm(mut code, x(16), words)
+  arm64.strIndexed(mut code, r, base, x(16))
+
+// The registers of `saved`, a set (`Allocation.saved`), in number order:
+// those of x19 to x28 it holds.
+fn armSavedRegs(saved: int) -> List<int>:
+  mut regs: List<int> = []
+  let n = 19
+  while n <= 28:
+    if holds(saved, n): now regs.push(n)
+    now n = n.add(1, saturate)
+  regs
+
+// The words just below the frame record that the saves of `saved` take: a
+// word a register, rounded up to pairs, so that sp stays 16-byte aligned.
+fn armSaveWords(saved: int) -> int:
+  n = armSavedRegs(saved).length()
+  n.add(n % 2, saturate)
+
+// The prologue's saves of the registers of `saved` (`Allocation.saved`),
+// or, with `load`, a return's restores of them, relative to x29: in number
+// order, two to an `stp` or `ldp` at [x29 - 16 * (j + 1)] for pair j, and
+// an odd last one alone, by `stur` or `ldur`. They lie in the frame, above
+// sp, which the prologue has already moved below them and each return
+// moves up only after.
+fn armSaves(mut code: Bytes, saved: int, load: bool) -> null | CodegenError:
+  regs = armSavedRegs(saved)
+  let j = 0
+  while j >= 0 and j < 5:
+    first = regs.get(j.mul(2, saturate)) ?: break
+    second = regs.get(j.mul(2, saturate).add(1, saturate)) ?: -1
+    words = 0.sub(j.add(1, saturate).mul(2, saturate), saturate)
+    if words < -64 or words > 63:
+      return CodegenError(message: f'lsc2 has no arm64 save at ${words} words from x29')
+    bytes = words.mul(8, saturate)
+    if bytes < -256 or bytes > 255:
+      return CodegenError(message: f'lsc2 has no arm64 save at ${bytes} bytes from x29')
+    if second >= 0:
+      if load:
+        encoded(arm64.ldp(mut code, regOf(first), regOf(second), x(29), words))!
+      else:
+        encoded(arm64.stp(mut code, regOf(first), regOf(second), x(29), words))!
+    elif load:
+      arm64.ldur(mut code, regOf(first), x(29), bytes)
+    else:
+      arm64.stur(mut code, regOf(first), x(29), bytes)
+    now j = j.add(1, saturate)
+  null
+
+// The frame below the values of the function whose ops are being
+// emitted: its outgoing stack arguments and its frame area, in words;
+// and how many of its values have slots, as `kept` says.
+struct ArmFrame:
+  out: int
+  area: int
+  kept: int
+  // A function with no frame (`frameless`): its `Enter` only places its
+  // label, and its returns only return.
+  bare: bool
+  // The function's `Enter`, by op, and the registers its webs are in
+  // (`arm64Allocation`), or none; `on` where the allocator ran, which
+  // gives every value a slot.
+  from: int
+  alloc: Allocation
+  on: bool
+  // The function's stub for its calls that keep (`emitArmKeepStub`), or
+  // null where it has none.
+  keep_stub: arm64.Label | null = null
+
+// How many of the values of the function `op` enters have slots with
+// `--regalloc off`: those below `op.kept`, every parameter, and the first
+// ones from `kept` on when more than x9 to x15 can hold remain.
+fn keptOnArm64(op: Enter) -> int:
+  let kept = op.kept
+  if op.values.sub(kept, saturate) > 7: now kept = op.values.sub(7, saturate)
+  if kept < op.params: now kept = op.params
+  kept
+
+// Where the current function's values are: value k below `kept` in its
+// slot, `below` words up from sp, and value k from `kept` on in x(9 + k -
+// kept). With the allocator (`on`), every value has a slot, and the web
+// of a value that op `at` (its `Enter` is op 0) reads or writes may be in
+// a register of `alloc` instead.
+struct Slots:
+  below: int
+  kept: int
+  at: int
+  alloc: Allocation
+  on: bool
+
+// Register x(`n`), by its number, as the allocator and the moves name it.
+fn regOf(n: int) -> arm64.Reg:
+  if n < 0 or n > 30: return x(0)
+  x(n)
+
+// The register value `v` is in where the op being emitted reads it, or -1
+// for its slot (`readRegister`).
+fn armPlace(slots: Slots, v: int) -> int:
+  readRegister(slots.alloc, slots.at, v)
+
+// The register the op's write `j` goes into (`writeRegister`), or -1 for
+// its value's slot.
+fn armPlaceOfWrite(slots: Slots, j: int) -> int:
+  writeRegister(slots.alloc, slots.at, j)
+
+// The register that holds value `v`, from `slots.kept` on: keptOnArm64
+// leaves at most 7 such values, so `v` - `kept` is 0 to 6. Past that,
+// which keptOnArm64 rules out, it gives x15 rather than stop, as its
+// callers write code and return no error.
+fn temporary(slots: Slots, v: int) -> arm64.Reg:
+  n = v.sub(slots.kept, saturate)
+  if n < 0 or n > 6: return x(15)
+  x(n + 9)
+
+// `r` becomes `operand`, which the op being emitted reads: a constant, or
+// a value in its register or its slot.
+fn armRead(mut code: Bytes, slots: Slots, r: arm64.Reg, operand: Operand):
+  if operand is Lit:
+    arm64.movImm(mut code, r, operand.value)
+    return
+  reg = armPlace(slots, operand)
+  if reg >= 0:
+    if reg != r.n: arm64.movReg(mut code, r, regOf(reg))
+    return
+  if operand >= slots.kept:
+    arm64.movReg(mut code, r, temporary(slots, operand))
+    return
+  loadWord(mut code, r, arm64.sp(), slots.below.add(operand, saturate))
+
+// Value `v`, the op's write `j`, becomes `r`: in its register, or its
+// slot.
+fn armWrite(mut code: Bytes, slots: Slots, j: int, v: int, r: arm64.Reg):
+  reg = armPlaceOfWrite(slots, j)
+  if reg >= 0:
+    if reg != r.n: arm64.movReg(mut code, regOf(reg), r)
+    return
+  if v >= slots.kept:
+    arm64.movReg(mut code, temporary(slots, v), r)
+    return
+  storeWord(mut code, r, arm64.sp(), slots.below.add(v, saturate))
+
+// `r` becomes the word at [sp + 8 * `words`], the slot a parallel move
+// reads; past an unsigned offset's reach, `r` itself holds the word
+// index, so the move touches no register but its own target, and the
+// moves into x16 and x17 may go in any order (`armParallelMove`).
+fn loadSlotInto(mut code: Bytes, r: arm64.Reg, words: int):
+  if words >= 0 and words <= 4095:
+    arm64.ldrImm(mut code, r, arm64.sp(), words)
+    return
+  arm64.movImm(mut code, r, words)
+  arm64.ldrIndexed(mut code, r, arm64.sp(), r)
+
+// The move of `operand`, which the op being emitted reads, into register
+// `to`, by number.
+fn armMoveInto(slots: Slots, to: int, operand: Operand) -> Move:
+  if operand is Lit: return Move(to: to, from: -1, operand: operand)
+  Move(to: to, from: armPlace(slots, operand), operand: operand)
+
+// The parallel move `moves` (`sequenced`), through register `scratch`
+// where they form a cycle, each move as `armMove` makes it.
+fn armParallelMove(
+  mut code: Bytes
+  slots: Slots
+  moves: List<Move>
+  scratch: int
+) -> null | CodegenError:
+  for m in sequenced(moves, scratch)!:
+    armMove(mut code, slots, m)
+  null
+
+// One move: from a register, one `mov`; of a constant, a `mov` of it; and
+// from a slot, a load (`loadSlotInto`).
+fn armMove(mut code: Bytes, slots: Slots, m: Move):
+  to = regOf(m.to)
+  operand = m.operand
+  if m.from >= 0:
+    arm64.movReg(mut code, to, regOf(m.from))
+  elif operand is Lit:
+    arm64.movImm(mut code, to, operand.value)
+  else:
+    loadSlotInto(mut code, to, slots.below.add(operand, saturate))
+
+// `r` becomes sp + `bytes`; past 12 bits, through x17.
+fn spPlus(mut code: Bytes, r: arm64.Reg, bytes: int):
+  if bytes >= 0 and bytes <= 4095:
+    arm64.addImm(mut code, r, arm64.sp(), bytes, false)
+    return
+  arm64.movSp(mut code, r, arm64.sp())
+  arm64.movImm(mut code, x(17), bytes)
+  arm64.addReg(mut code, r, r, x(17))
+
+// x1 becomes `operand` + `offset`, the address a load or store reaches; an
+// offset past 12 bits, or below 0, goes through x0, which a store fills
+// with its value only after this.
+fn armAddress(mut code: Bytes, slots: Slots, operand: Operand, offset: int):
+  armRead(mut code, slots, x(1), operand)
+  if offset == 0: return
+  if offset > 0 and offset <= 4095:
+    arm64.addImm(mut code, x(1), x(1), offset, false)
+    return
+  arm64.movImm(mut code, x(0), offset)
+  arm64.addReg(mut code, x(1), x(1), x(0))
+
+// The base register of a load or store at `operand` + `offset`: the
+// register `operand` is in, at an offset of 0; x1, as that register plus
+// an offset up to 4095; or else x1 as `armAddress` makes it.
+fn armBase(mut code: Bytes, slots: Slots, operand: Operand, offset: int) -> arm64.Reg:
+  if operand is int:
+    reg = armPlace(slots, operand)
+    if reg >= 0 and offset == 0: return regOf(reg)
+    if reg >= 0 and offset > 0 and offset <= 4095:
+      arm64.addImm(mut code, x(1), regOf(reg), offset, false)
+      return x(1)
+  armAddress(mut code, slots, operand, offset)
+  x(1)
+
+// The register `operand`, which the op being emitted reads, is in: its
+// web's register, or, with `--regalloc off`, its temporary (`temporary`);
+// or else `scratch`, a register that holds no value (x0, x1 or x17), with
+// the constant or the slot's word loaded into it.
+fn armSrc(mut code: Bytes, slots: Slots, operand: Operand, scratch: arm64.Reg) -> arm64.Reg:
+  if operand is int:
+    reg = armPlace(slots, operand)
+    if reg >= 0: return regOf(reg)
+    if operand >= slots.kept: return temporary(slots, operand)
+  armRead(mut code, slots, scratch, operand)
+  scratch
+
+// The register the op's write `j` is computed in: its web's register, or
+// else `scratch`, which `armWrite` then stores in the value's slot or
+// moves to its temporary.
+fn armDst(slots: Slots, j: int, scratch: arm64.Reg) -> arm64.Reg:
+  reg = armPlaceOfWrite(slots, j)
+  if reg >= 0: return regOf(reg)
+  scratch
+
+// The condition that holds when `cc` does not. arm64 pairs each with its
+// negation in the low bit: eq and ne, hs and lo, and on to gt and le.
+fn armNegated(cc: arm64.Cond) -> arm64.Cond:
+  code = cc.code.bitXor(1)
+  if code >= 0 and code <= 14: return arm64.cond(code)
+  cc
+
+// The condition a `Branch` at `at` on `cond` takes from the flags of the
+// op just before it, which no code between them changes: a `Compare` that
+// wrote `cond` sets them by its comparison, and a `Checked` whose flag is
+// `cond` by its overflow, V for `add` and `sub`, and for `mul` Z clear
+// where the high half of the product is not its sign. Null
+// for any other.
+fn armFusedCc(ops: List<Op>, at: int, cond: Operand) -> arm64.Cond | null:
+  if at < 1: return null
+  if cond is int:
+    before = ops.get(at.sub(1, saturate)) ?: return null
+    if before is Compare and before.dst == cond:
+      cc = compareCond(before.op)
+      if cc is arm64.Cond: return cc
+      return null
+    if before is Checked and before.flag == cond:
+      if before.op == "mul": return arm64.ccNe()
+      if before.op == "add" or before.op == "sub": return arm64.ccVs()
+  null
+
+// Whether op `at` leaves its write `j`, value `v`, unwritten: when the op
+// after it is a `Branch` on `v`, which takes the flags instead, as long
+// as `armFusedCc` gives a condition, and `v`'s web ends at that read, so
+// no other op reads this write. Never without webs (`--regalloc off`, or a
+// function `inSlots`), as it cannot tell.
+fn armWriteSkipped(ops: List<Op>, at: int, slots: Slots, v: int, j: int) -> bool:
+  next = ops.get(at.add(1, saturate)) ?: return false
+  if armFusedCc(ops, at.add(1, saturate), v) is null: return false
+  if next is Branch:
+    cond = next.cond
+    if cond is int and cond == v:
+      // Through `slots`, not a bound copy of its ranges (`readRegister`).
+      k = slots.at
+      if k < 0 or k.add(1, saturate) >= slots.alloc.ranges.count: return false
+      first = slots.alloc.ranges.write_at.get(k) ?: return false
+      after = slots.alloc.ranges.write_at.get(k.add(1, saturate)) ?: return false
+      w = first.add(j, saturate)
+      if w >= after: return false
+      web = slots.alloc.ranges.webs.get(slots.alloc.ranges.write_webs.get(w) ?: -1) ?: return false
+      return web.end == k.add(1, saturate).mul(2, saturate)
+  false
+
+// `r` cut to its low `width` bytes, with zeros above, as the exclusive
+// load of that width gives the bytes at an address; `what` names the op
+// for a width no form has.
+fn narrowed(mut code: Bytes, r: arm64.Reg, width: int, what: str) -> null | CodegenError:
+  if:
+    | width == 8: pass
+    | width == 4: arm64.movReg32(mut code, r, r)
+    | width == 2: arm64.uxth(mut code, r, r)
+    | width == 1: arm64.uxtb(mut code, r, r)
+    | else: return unknownWidth(what, width)
+  null
+
+// Whether `CompareSwap` and `AtomicUpdate` are LSE's one instruction
+// (`casal`, `ldaddal`, `swpal`) alone, with no exclusive pair: on macOS,
+// where every core is Apple silicon, which has LSE. On an M4 (a Mac CI host,
+// Nov 25) an uncontended `ldaxr`/`stlxr` increment took 3.4 ns and
+// `ldaddal` 1.6 ns, and a lock taken with the pair 5.6 ns against 1.0 ns
+// with `casa`; a scheduled program counts its references with these, so
+// a large real-world program paid for the pair.
+// arm64 Linux can't assume LSE, since a core before ARMv8.1 has
+// none: where the program links runtime/linux.lsc's `lsc.lse_atomics`
+// (`Arm64.lse`), each site has both and the flag picks one at run time,
+// and without it each site is the pair.
+fn lseAtomics(g: Arm64) -> bool:
+  g.macos and not g.bare
+
+// The size field of a `width`-byte LSE form: 0 for a byte to 3 for a
+// doubleword.
+fn atomicSize(width: int, what: str) -> int in 0..3 | CodegenError:
+  if:
+    | width == 8: 3
+    | width == 4: 2
+    | width == 2: 1
+    | width == 1: 0
+    | else: unknownWidth(what, width)
+
+// `ldaxr` of `width` bytes at x1 into x0: the start of an exclusive pair.
+fn exclusiveLoad(mut code: Bytes, width: int, what: str) -> null | CodegenError:
+  if:
+    | width == 8: arm64.ldaxr(mut code, x(0), x(1))
+    | width == 4: arm64.ldaxr32(mut code, x(0), x(1))
+    | width == 2: arm64.ldaxrh(mut code, x(0), x(1))
+    | width == 1: arm64.ldaxrb(mut code, x(0), x(1))
+    | else: return unknownWidth(what, width)
+  null
+
+// `stlxr` of the low `width` bytes of `r` at x1, with its status in w4:
+// the end of an exclusive pair.
+fn exclusiveStore(mut code: Bytes, width: int, r: arm64.Reg, what: str) -> null | CodegenError:
+  if:
+    | width == 8: encoded(arm64.stlxr(mut code, x(4), r, x(1)))!
+    | width == 4: encoded(arm64.stlxr32(mut code, x(4), r, x(1)))!
+    | width == 2: encoded(arm64.stlxrh(mut code, x(4), r, x(1)))!
+    | width == 1: encoded(arm64.stlxrb(mut code, x(4), r, x(1)))!
+    | else: return unknownWidth(what, width)
+  null
+
+// The arguments of a call: the first eight in x0 to x7, the rest through
+// x17 into the outgoing words at sp.
+fn armArguments(mut code: Bytes, slots: Slots, args: List<Operand>):
+  let i = 0
+  for arg in args:
+    if i < 8:
+      armRead(mut code, slots, x(i.bitAnd(7)), arg)
+    else:
+      armRead(mut code, slots, x(17), arg)
+      storeWord(mut code, x(17), arm64.sp(), i.sub(8, saturate))
+    now i = i.add(1, saturate)
+
+// The arguments of a call, with the allocator: those past the eighth
+// first, into the outgoing words at sp, from their registers or through
+// x17; then the moves into x0 to x7, which the caller makes as one
+// parallel move.
+fn armPassArguments(mut code: Bytes, slots: Slots, args: List<Operand>) -> List<Move>:
+  let i = 0
+  for arg in args:
+    if i >= 8:
+      reg = if arg is int: armPlace(slots, arg) else: -1
+      if reg >= 0:
+        storeWord(mut code, regOf(reg), arm64.sp(), i.sub(8, saturate))
+      else:
+        armRead(mut code, slots, x(17), arg)
+        storeWord(mut code, x(17), arm64.sp(), i.sub(8, saturate))
+    now i = i.add(1, saturate)
+  mut moves: List<Move> = []
+  now i = 0
+  for arg in args:
+    if i < 8: now moves.push(armMoveInto(slots, i, arg))
+    now i = i.add(1, saturate)
+  moves
+
+// A scratch register for the parallel move into an `Asm` op's `use`
+// registers, by number: the first of x17, x16 and x0 to x15 that is no
+// move's target. The block may change any register a call may change
+// (`arm64Clobbers`), and a value lives in a register across it only in one
+// of x19 to x28, which this never picks.
+fn armAsmScratch(moves: List<Move>) -> int:
+  mut order = [17, 16]
+  let n = 0
+  while n <= 15:
+    now order.push(n)
+    now n = n + 1
+  for r in order:
+    let taken = false
+    for m in moves:
+      if m.to == r: now taken = true
+    if not taken: return r
+  -1
+
+// The register an `Asm` op names, `x0` to `x30`. With `--regalloc off`,
+// values past `kept` live in x9 to x15 (keptOnArm64), so no use or result
+// is there, nor with the allocator, so that a block builds either way; x16
+// carries the offset of a slot past 4095 words, so no result is in it, or
+// in x17. x18 is Darwin's, and x29 holds the frame record.
+fn asmReg(name: str, result: bool) -> arm64.Reg | CodegenError:
+  let n = 0
+  while n >= 0 and n <= 30:
+    if name == f'x${n}':
+      if n >= 9 and n <= 15:
+        return CodegenError(
+          message: f'lsc2 keeps values in x9 to x15, so an `asm` block has no use or result in `${name}`'
+        )
+      if n == 18 or n == 29 or (result and (n == 16 or n == 17)): break
+      return x(n)
+    now n = n.add(1, saturate)
+  CodegenError(message: f'lsc2 has no arm64 register `${name}` for an `asm` block')
+
+// The code of an `Asm` op's lines, as LLVM's assembler reads them and the
+// runtime's units write them on Linux: the system call wrappers, the
+// thread start, the signal return and the thread pointer
+// (runtime/linux.lsc), `lsc_start` (runtime/start.lsc), the task switch
+// (runtime/tasks.lsc, `contextSwap` and `saveControl`), the wipe of the
+// stack and the registers (runtime/ed25519.lsc and runtime/crypto.lsc,
+// `wipeBelow`) and the stack probe that tests/compiler_lsc2_secrets.rs
+// adds to its copy of the runtime; and Darwin's `svc #0x80`. Each `N:`
+// line gets a label of this op's own, fresh, so that two copies of one
+// block never share one (asm.lsc, `LocalLabels`).
+//
+// The frame across a block: a value's slot is a positive offset from sp,
+// which does not move in the body, and a value lives in a register across
+// an `Asm` only in one of x19 to x28 that the block does not name
+// (`arm64Clobbers`); so the code after a block, which writes its results,
+// and the epilogue (the restores, `mov sp, x29`, `ldp x29, x30`, `ret`)
+// read only sp, x29, the slots and those registers. `contextSwap` steps
+// sp 128 bytes down, pushes its resume address with x29, x30, d8 to d15,
+// fpcr and fpsr and x0, stores sp into `from`, loads `to`'s and pops the
+// same; a swap into another context, and later back into this one,
+// resumes at this block's own `1:`, which adds the 128 back, with sp and
+// x29 as this context left them, so its slots are as they were.
+fn armAsmLines(
+  mut code: Bytes
+  mut labels: arm64.Labels
+  lines: List<str>
+) -> null | CodegenError | arm64.LabelError:
+  now labels.startAsm(lines.join("; "))
+  locals = localLabels(lines)
+  mut marks: List<arm64.Label> = []
+  while marks.length() < locals.lines.length():
+    now marks.push(now labels.fresh())
+  let at = 0
+  for line in lines:
+    armAsmLine(mut code, mut labels, locals, marks, at, line)!
+    now at = at.add(1, saturate)
+  now labels.endAsm()
+  null
+
+// The register an operand `x0` to `x30` names: any, x9 to x15, x16, x17,
+// x18 and x29 included, which a line may move where a `use` or a result
+// may not.
+fn armReg(text: str) -> arm64.Reg | null:
+  let n = 0
+  while n >= 0 and n <= 30:
+    if text == f'x${n}': return x(n)
+    now n = n.add(1, saturate)
+  null
+
+// The register an operand names in a field whose 31 is `sp`: `x0` to
+// `x30`, or `sp`.
+fn armRegOrSp(text: str) -> arm64.RegOrSp | null:
+  if text == "sp": return arm64.sp()
+  armReg(text)
+
+// The register an operand names in a field whose 31 is `xzr`: `x0` to
+// `x30`, or `xzr`.
+fn armRegOrZr(text: str) -> arm64.RegOrZr | null:
+  if text == "xzr": return arm64.xzr()
+  armReg(text)
+
+// The register an operand `w0` to `w30`, or `wzr`, names: the low 32 bits
+// of the `x` register of that number, which a 32-bit or narrower load or
+// store moves.
+fn armWordReg(text: str) -> arm64.RegOrZr | null:
+  if text == "wzr": return arm64.xzr()
+  if not text.startsWith("w"): return null
+  armReg("x" + (text.slice(1, text.length()) ?: ""))
+
+// Whether a line of `mnemonic` whose first operand is `first` is one of
+// bare metal's narrow device accesses (`armAsmLine`): `ldrb`, `ldrh`,
+// `strb` and `strh`, or `ldr` and `str` of a `w` register.
+fn armNarrowAccess(mnemonic: str, first: str) -> bool:
+  if ["ldrb", "ldrh", "strb", "strh"].contains(mnemonic): return true
+  (mnemonic == "ldr" or mnemonic == "str") and first.startsWith("w")
+
+// The float64 register an operand `d0` to `d31` names.
+fn armFloatReg(text: str) -> arm64.FReg | null:
+  let n = 0
+  while n >= 0 and n <= 31:
+    if text == f'd${n}': return d(n)
+    now n = n.add(1, saturate)
+  null
+
+// The register an operand names as `v<n>` with the arrangement or lane
+// `view` after it: `v0.16b`, `v8.d[1]`.
+fn armVectorReg(text: str, view: str) -> arm64.FReg | null:
+  let n = 0
+  while n >= 0 and n <= 31:
+    if text == f'v${n}${view}': return d(n)
+    now n = n.add(1, saturate)
+  null
+
+// The register an operand `q0` to `q31` names, all 128 bits of it.
+fn armQuadReg(text: str) -> arm64.FReg | null:
+  let n = 0
+  while n >= 0 and n <= 31:
+    if text == f'q${n}': return d(n)
+    now n = n.add(1, saturate)
+  null
+
+// A register list of LD1 or ST1, `{v0.16b-v3.16b}` or `{v4.4s}`: its first
+// register, how many (1 to 4, wrapping after v31) and the arrangement's
+// size field, 0 for `.16b`, 1 `.8h`, 2 `.4s`, 3 `.2d`. A list written
+// with commas is not one: `asmParts` splits it.
+struct ArmVectorList:
+  first: arm64.FReg
+  count: int in 1..4
+  size: int in 0..3
+
+fn armVectorList(text: str) -> ArmVectorList | null:
+  if not text.startsWith("{") or not text.endsWith("}"): return null
+  ends = (text.slice(1, text.length() - 1) ?: "").split("-")
+  if ends.length() < 1 or ends.length() > 2: return null
+  let size = 0
+  while size >= 0 and size <= 3:
+    view = [".16b", ".8h", ".4s", ".2d"].get(size) ?: ""
+    first = armVectorReg((ends.get(0) ?: "").trim(), view)
+    if first is arm64.FReg:
+      if ends.length() == 1: return ArmVectorList(first: first, count: 1, size: size)
+      last = armVectorReg((ends.get(1) ?: "").trim(), view) ?: return null
+      count = (last.n - first.n + 32) % 32 + 1
+      if count < 1 or count > 4: return null
+      return ArmVectorList(first: first, count: count, size: size)
+    now size = size.add(1, saturate)
+  null
+
+// `ld1` (`load`) or `st1` of the list `list` at `mem`, a plain `[xN]` or
+// `[sp]`, with a post-index of `post` bytes, which must be the list's 16
+// bytes a register, or null for none.
+fn armVectorListAccess(
+  mut code: Bytes
+  load: bool
+  list: str
+  mem: str
+  post: int | null
+  unknown: CodegenError
+) -> null | CodegenError:
+  registers = armVectorList(list) ?: return unknown
+  at = armMem(mem) ?: return unknown
+  if at.pre or at.offset != 0: return unknown
+  if post is int:
+    if post != registers.count * 16: return unknown
+  arm64.vectorList(
+    mut code
+    load
+    registers.first
+    registers.count
+    registers.size
+    at.base,
+    post is int
+  )
+  null
+
+// The vector registers of `list`, as a set: bit n for v<n>.
+fn armVectorListSet(list: ArmVectorList) -> int:
+  let set = 0
+  let k = 0
+  while k < list.count:
+    now set = set.bitOr(1.shiftLeft((list.first.n + k) % 32, wrap))
+    now k = k.add(1, saturate)
+  set
+
+// The immediate an operand `#128` or `#-16` gives, in decimal.
+fn armImm(text: str) -> int | null:
+  if not text.startsWith("#"): return null
+  decimal(text.slice(1, text.length()) ?: "")
+
+// The memory an operand `[x0]`, `[sp, #-16]` or, pre-indexed, `[sp,
+// #-16]!` names: the base, the offset in bytes and whether the base moves
+// first. A post-index offset is the operand after it (`[sp], #16`).
+struct ArmMem:
+  base: arm64.RegOrSp
+  offset: int
+  pre: bool
+
+fn armMem(text: str) -> ArmMem | null:
+  pre = text.endsWith("!")
+  inner = if pre: text.slice(0, text.length() - 1) ?: "" else: text
+  if not inner.startsWith("[") or not inner.endsWith("]"): return null
+  fields = (inner.slice(1, inner.length() - 1) ?: "").split(",")
+  base = armRegOrSp((fields.get(0) ?: "").trim()) ?: return null
+  let offset = 0
+  if fields.length() == 2:
+    now offset = armImm((fields.get(1) ?: "").trim()) ?: return null
+  elif fields.length() != 1:
+    return null
+  if pre and fields.length() != 2: return null
+  ArmMem(base: base, offset: offset, pre: pre)
+
+// The base and the index of a register-offset memory operand `[x3, x5]`
+// (no shift), or null.
+fn armIndexedMem(text: str) -> (arm64.RegOrSp, arm64.RegOrZr) | null:
+  if not text.startsWith("[") or not text.endsWith("]"): return null
+  fields = (text.slice(1, text.length() - 1) ?: "").split(",")
+  if fields.length() != 2: return null
+  base = armRegOrSp((fields.get(0) ?: "").trim()) ?: return null
+  index = armRegOrZr((fields.get(1) ?: "").trim()) ?: return null
+  (base, index)
+
+// Whether `text` is a register-offset memory operand (`armIndexedMem`).
+fn armIndexed(text: str) -> bool:
+  found = armIndexedMem(text)
+  not (found is null)
+
+// The label a reference `1f` or `1b` in the line at `at` names.
+fn armAsmTarget(
+  locals: LocalLabels
+  marks: List<arm64.Label>
+  reference: (int, bool)
+  at: int
+  line: str
+) -> arm64.Label | CodegenError:
+  (number, forward) = reference
+  index = referredLabel(locals, number, forward, at, line)!
+  marks.get(index) ?: missing(f'`${number}:`')
+
+// A pair's offset in doublewords, from one in bytes that is a multiple of
+// 8 within the pair forms' reach, else null.
+fn pairWords(bytes: int) -> int in -64..63 | null:
+  if bytes % 8 != 0 or bytes < -512 or bytes > 504: return null
+  bytes / 8
+
+// `stp` or `ldp` (`load`) of two registers, `x` or `d` ones, at `mem`,
+// with a post-index offset of `post` bytes after a plain `[base]`, or
+// null for none: `stp x29, x9, [sp, #-16]!` pushes a pair, `ldp x29, x9,
+// [sp], #16` pops one, and `stp x9, x10, [x0]` stores one. An operand
+// that is none of these gives `unknown`, the line's error; one the
+// encoder refuses, its own.
+fn armPair(
+  mut code: Bytes
+  load: bool
+  first: str
+  second: str
+  mem: ArmMem
+  post: int | null
+  unknown: CodegenError
+) -> null | CodegenError:
+  let bytes = mem.offset
+  if post is int:
+    if mem.pre or mem.offset != 0: return unknown
+    now bytes = post
+  words = pairWords(bytes) ?: return unknown
+  if first.startsWith("d"):
+    dt = armFloatReg(first) ?: return unknown
+    dt2 = armFloatReg(second) ?: return unknown
+    if post is int:
+      if load: return encoded(arm64.ldpFloatPost(mut code, dt, dt2, mem.base, words))
+      return encoded(arm64.stpFloatPost(mut code, dt, dt2, mem.base, words))
+    if mem.pre:
+      if load: return encoded(arm64.ldpFloatPre(mut code, dt, dt2, mem.base, words))
+      return encoded(arm64.stpFloatPre(mut code, dt, dt2, mem.base, words))
+    if load: return encoded(arm64.ldpFloat(mut code, dt, dt2, mem.base, words))
+    return encoded(arm64.stpFloat(mut code, dt, dt2, mem.base, words))
+  rt = armRegOrZr(first) ?: return unknown
+  rt2 = armRegOrZr(second) ?: return unknown
+  if post is int:
+    if load: return encoded(arm64.ldpPost(mut code, rt, rt2, mem.base, words))
+    return encoded(arm64.stpPost(mut code, rt, rt2, mem.base, words))
+  if mem.pre:
+    if load: return encoded(arm64.ldpPre(mut code, rt, rt2, mem.base, words))
+    return encoded(arm64.stpPre(mut code, rt, rt2, mem.base, words))
+  if load: return encoded(arm64.ldp(mut code, rt, rt2, mem.base, words))
+  encoded(arm64.stp(mut code, rt, rt2, mem.base, words))
+
+// The code of `line`, the line at `at` of an `Asm` op's lines: a local
+// label, or one instruction, with the operands in LLVM's order, the
+// destination first.
+fn armAsmLine(
+  mut code: Bytes
+  mut labels: arm64.Labels
+  locals: LocalLabels
+  marks: List<arm64.Label>
+  at: int
+  line: str
+) -> null | CodegenError | arm64.LabelError:
+  unknown = CodegenError(message: f'lsc2 has no arm64 code for the `asm` line `${line}`')
+  if localDefinition(line) is int:
+    index = definedLabel(locals, at)!
+    mark = marks.get(index) ?: return missing(f'`asm` line ${at}')
+    arm64.placeHere(code, mut labels, mark)!
+    return null
+  parts = asmParts(line)
+  m = parts.mnemonic
+  ops = parts.operands
+  a = ops.get(0) ?: ""
+  b = ops.get(1) ?: ""
+  c = ops.get(2) ?: ""
+  if ops.length() == 0:
+    if m == "isb":
+      arm64.isb(mut code)
+    elif m == "yield":
+      arm64.spinHint(mut code)
+    elif m == "wfi":
+      // Bare metal's waits (runtime/tasks.lsc's `none-arm64` functions).
+      arm64.wfi(mut code)
+    elif m == "wfe":
+      arm64.wfe(mut code)
+    else:
+      return unknown
+    return null
+  if ops.length() == 1:
+    if m == "svc":
+      if not a.startsWith("#"): return unknown
+      imm = svcImmediate(a.slice(1, a.length()) ?: "") ?: return unknown
+      arm64.svc(mut code, imm)
+    elif m == "udf" or m == "brk":
+      imm = armImm(a) ?: return unknown
+      if imm < 0 or imm > 65535: return unknown
+      if m == "udf": arm64.udf(mut code, imm) else: arm64.brk(mut code, imm)
+    elif m == "br" or m == "blr":
+      r = armReg(a) ?: return unknown
+      if m == "br": arm64.br(mut code, r) else: arm64.blr(mut code, r)
+    elif m == "dsb" or m == "dmb":
+      // A barrier with its option, `dsb ishst`, as bare metal writes them.
+      option = arm64.barrierOption(a) ?: return unknown
+      if m == "dsb": arm64.dsb(mut code, option) else: arm64.dmb(mut code, option)
+    elif m.startsWith("b."):
+      cc = armCond(m.slice(2, m.length()) ?: "") ?: return unknown
+      reference = localReference(a) ?: return unknown
+      target = armAsmTarget(locals, marks, reference, at, line)!
+      arm64.bcondTo(mut code, mut labels, cc, target)!
+    elif m == "b":
+      reference = localReference(a) ?: return unknown
+      target = armAsmTarget(locals, marks, reference, at, line)!
+      arm64.bTo(mut code, mut labels, target)!
+    else:
+      return unknown
+    return null
+  if ops.length() == 2:
+    if m == "sha256su0":
+      // SHA-256 in hardware: `sha256su0 v0.4s, v1.4s`.
+      rd = armVectorReg(a, ".4s") ?: return unknown
+      rn = armVectorReg(b, ".4s") ?: return unknown
+      arm64.sha256su0(mut code, rd, rn)
+    elif m == "rev32":
+      rd = armVectorReg(a, ".16b") ?: return unknown
+      rn = armVectorReg(b, ".16b") ?: return unknown
+      arm64.rev32Bytes(mut code, rd, rn)
+    elif m == "mov" and a.endsWith(".16b"):
+      // `mov v0.16b, v1.16b`: a whole register.
+      rd = armVectorReg(a, ".16b") ?: return unknown
+      rn = armVectorReg(b, ".16b") ?: return unknown
+      arm64.movVector(mut code, rd, rn)
+    elif m == "ld1" or m == "st1":
+      // `ld1 {v0.4s}, [x1]`, `st1 {v0.16b-v3.16b}, [sp]`.
+      return armVectorListAccess(mut code, m == "ld1", a, b, null, unknown)
+    elif m == "adr" or m == "cbnz" or m == "cbz":
+      r = armReg(a) ?: return unknown
+      reference = localReference(b) ?: return unknown
+      target = armAsmTarget(locals, marks, reference, at, line)!
+      if m == "adr":
+        arm64.adrTo(mut code, mut labels, r, target)!
+      elif m == "cbnz":
+        arm64.cbnzTo(mut code, mut labels, r, target)!
+      else:
+        arm64.cbzTo(mut code, mut labels, r, target)!
+    elif m == "ldrb" and armIndexed(b):
+      // `ldrb w9, [x3, x5]`: the byte at x3 + x5, zero-extended.
+      rt = armWordReg(a) ?: return unknown
+      (base, index) = armIndexedMem(b) ?: return unknown
+      arm64.ldrbIndexed(mut code, rt, base, index)
+    elif m == "ldrsw":
+      // `ldrsw x6, [x10]` or `[x10, #8]`: a word sign-extended.
+      rt = armRegOrZr(a) ?: return unknown
+      mem = armMem(b) ?: return unknown
+      offset = mem.offset
+      if mem.pre or offset % 4 != 0 or offset < 0 or offset > 16380: return unknown
+      arm64.ldrswImm(mut code, rt, mem.base, offset / 4)
+    elif m == "mvn":
+      rd = armRegOrZr(a) ?: return unknown
+      rm = armRegOrZr(b) ?: return unknown
+      arm64.mvn(mut code, rd, rm)
+    elif m == "dc" and a == "zva":
+      // `dc zva, x9`: zeros the block at x9, bare metal's way of zeroing
+      // the pages it maps (runtime/freestanding.lsc, `zeroPages`).
+      rt = armRegOrZr(b) ?: return unknown
+      arm64.sys(mut code, dcZva(), rt)
+    elif m == "str" and a.startsWith("q"):
+      rt = armQuadReg(a) ?: return unknown
+      mem = armMem(b) ?: return unknown
+      offset = mem.offset
+      if mem.pre or offset % 16 != 0 or offset < 0 or offset > 65520: return unknown
+      arm64.strQ(mut code, rt, mem.base, offset / 16)
+    elif m == "movi":
+      rd = armVectorReg(a, ".16b") ?: return unknown
+      value = armImm(b) ?: return unknown
+      if value < 0 or value > 255: return unknown
+      arm64.moviBytes(mut code, rd, value)
+    elif m == "fmov" and a.startsWith("x"):
+      // `fmov x0, d1`, `byteScan`'s: a vector register's low 64 bits into
+      // a general register.
+      rd = armRegOrZr(a) ?: return unknown
+      rn = armFloatReg(b) ?: return unknown
+      arm64.fmovToGeneral(mut code, rd, rn, true)
+    elif m == "fmov":
+      // `fmov d8, x9`, the stack probe's: a general register's 64 bits
+      // into the low half of a vector register, and zeros above.
+      rd = armFloatReg(a) ?: return unknown
+      rn = armRegOrZr(b) ?: return unknown
+      arm64.fmovToFloat(mut code, rd, rn, true)
+    elif m == "dup":
+      // `dup v0.2d, x3`, `byteScan`'s: a general register's 64 bits in
+      // both halves.
+      rd = armVectorReg(a, ".2d") ?: return unknown
+      rn = armRegOrZr(b) ?: return unknown
+      arm64.dupDoublewords(mut code, rd, rn)
+    elif armNarrowAccess(m, a):
+      // Bare metal's `arch.mmio` accesses (compiler/lsc2/lower_arch.lsc):
+      // one load or store of 1, 2 or 4 bytes through a `w` register at a
+      // plain `[xN]`, as the Rust lsc's inline assembly wrote them, so a
+      // device register moves at exactly its width. A load zero-extends.
+      rt = armWordReg(a) ?: return unknown
+      mem = armMem(b) ?: return unknown
+      if mem.pre or mem.offset != 0: return unknown
+      if m == "ldrb":
+        arm64.ldrbImm(mut code, rt, mem.base, 0)
+      elif m == "strb":
+        arm64.strbImm(mut code, rt, mem.base, 0)
+      elif m == "ldrh":
+        arm64.ldrhImm(mut code, rt, mem.base, 0)
+      elif m == "strh":
+        arm64.strhImm(mut code, rt, mem.base, 0)
+      elif m == "ldr":
+        arm64.ldr32Imm(mut code, rt, mem.base, 0)
+      else:
+        arm64.str32Imm(mut code, rt, mem.base, 0)
+    elif m == "ldr" or m == "str":
+      rt = armRegOrZr(a) ?: return unknown
+      mem = armMem(b) ?: return unknown
+      offset = mem.offset
+      if mem.pre or offset % 8 != 0 or offset < 0 or offset > 32760: return unknown
+      words = offset / 8
+      if m == "ldr":
+        arm64.ldrImm(mut code, rt, mem.base, words)
+      else:
+        arm64.strImm(mut code, rt, mem.base, words)
+    elif m == "mov":
+      if a.startsWith("v"):
+        rd = armVectorReg(a, ".d[1]") ?: return unknown
+        rn = armRegOrZr(b) ?: return unknown
+        arm64.movHighFromGeneral(mut code, rd, rn)
+      elif a == "sp" or b == "sp":
+        rd = armRegOrSp(a) ?: return unknown
+        rn = armRegOrSp(b) ?: return unknown
+        arm64.movSp(mut code, rd, rn)
+      elif b.startsWith("#"):
+        rd = armReg(a) ?: return unknown
+        value = armImm(b) ?: return unknown
+        arm64.movImm(mut code, rd, value)
+      else:
+        rd = armRegOrZr(a) ?: return unknown
+        rm = armRegOrZr(b) ?: return unknown
+        arm64.movReg(mut code, rd, rm)
+    elif m == "cmp":
+      rn = armRegOrZr(a) ?: return unknown
+      rm = armRegOrZr(b) ?: return unknown
+      arm64.cmpReg(mut code, rn, rm)
+    elif m == "mrs":
+      rt = armRegOrZr(a) ?: return unknown
+      if b == "fpcr":
+        arm64.mrsFpcr(mut code, rt)
+      elif b == "fpsr":
+        arm64.mrsFpsr(mut code, rt)
+      elif b == "tpidr_el0":
+        arm64.mrsTpidr(mut code, rt)
+      elif b == "cntvct_el0":
+        arm64.mrs(mut code, rt, arm64.cntvctEl0())
+      elif b == "tpidrro_el0":
+        arm64.mrs(mut code, rt, arm64.tpidrroEl0())
+      else:
+        register = systemRegister(b) ?: namedRegister(b, false) ?: return unknown
+        arm64.mrs(mut code, rt, register)
+    elif m == "cset":
+      rd = armRegOrZr(a) ?: return unknown
+      arm64.cset(mut code, rd, armCond(b) ?: return unknown)
+    elif m == "msr" and (a == "daifset" or a == "daifclr"):
+      // Bare metal masks and unmasks interrupts: `msr daifset, #2`.
+      imm = armImm(b) ?: return unknown
+      if imm < 0: return unknown
+      if imm > 15: return unknown
+      field = if a == "daifset": arm64.daifSet() else: arm64.daifClr()
+      encoded(arm64.msrPstate(mut code, field, imm))!
+    elif m == "msr":
+      rt = armRegOrZr(b) ?: return unknown
+      if a == "fpcr":
+        arm64.msrFpcr(mut code, rt)
+      elif a == "fpsr":
+        arm64.msrFpsr(mut code, rt)
+      elif a == "tpidr_el0":
+        arm64.msrTpidr(mut code, rt)
+      else:
+        // By its encoding, `s3_0_c12_c12_1`, as bare metal's `arch.sysreg`
+        // writes name the registers the boot stub does not, or by name;
+        // either way only a register MSR may write (`writableEncoding`,
+        // `namedRegister`), as MSR to a read-only one traps.
+        if systemRegister(a) is arm64.SystemRegister:
+          register = (
+            writableEncoding(a)
+            ?: return CodegenError(
+              message: f'lsc2 writes a system register by its encoding only as bare metal writes one with `arch.sysreg`, not `${a}`, in the `asm` line `${line}`'
+            )
+          )
+          arm64.msr(mut code, register, rt)
+          return null
+        register = namedRegister(a, true) ?: return unknown
+        arm64.msr(mut code, register, rt)
+    else:
+      return unknown
+    return null
+  if ops.length() == 3 and (m == "sha256h" or m == "sha256h2"):
+    // SHA-256 in hardware: `sha256h q0, q1, v2.4s`.
+    rd = armQuadReg(a) ?: return unknown
+    rn = armQuadReg(b) ?: return unknown
+    rm = armVectorReg(c, ".4s") ?: return unknown
+    if m == "sha256h":
+      arm64.sha256h(mut code, rd, rn, rm)
+    else:
+      arm64.sha256h2(mut code, rd, rn, rm)
+    return null
+  if ops.length() == 3 and (m == "sha256su1" or (m == "add" and a.startsWith("v"))):
+    // `sha256su1 v0.4s, v1.4s, v2.4s`, and `add` of four words.
+    rd = armVectorReg(a, ".4s") ?: return unknown
+    rn = armVectorReg(b, ".4s") ?: return unknown
+    rm = armVectorReg(c, ".4s") ?: return unknown
+    if m == "sha256su1":
+      arm64.sha256su1(mut code, rd, rn, rm)
+    else:
+      arm64.addWords(mut code, rd, rn, rm)
+    return null
+  if ops.length() == 3 and (m == "ld1" or m == "st1"):
+    // `ld1 {v0.16b-v3.16b}, [x1], #64`: post-indexed past the registers.
+    post = armImm(c) ?: return unknown
+    return armVectorListAccess(mut code, m == "ld1", a, b, post, unknown)
+  if ops.length() == 3 and m == "add" and not (armRegOrZr(c) is null):
+    // `add x10, x10, x9` or `add x2, x3, xzr`: the shifted-register form,
+    // with no shift (xzr is a register here too).
+    rd = armRegOrZr(a) ?: return unknown
+    rn = armRegOrZr(b) ?: return unknown
+    rm = armRegOrZr(c) ?: return unknown
+    arm64.addReg(mut code, rd, rn, rm)
+    return null
+  if ops.length() == 3 and m == "lsl":
+    rd = armRegOrZr(a) ?: return unknown
+    rn = armRegOrZr(b) ?: return unknown
+    amount = armImm(c) ?: return unknown
+    if amount < 0 or amount > 63: return unknown
+    arm64.lslImm(mut code, rd, rn, amount)
+    return null
+  if ops.length() == 3 and (m == "add" or m == "sub"):
+    rd = armRegOrSp(a) ?: return unknown
+    rn = armRegOrSp(b) ?: return unknown
+    let imm = armImm(c) ?: return unknown
+    // A multiple of 4096 past 12 bits, `#8192`, is 12 bits shifted left
+    // by 12, as LLVM's assembler encodes it.
+    shifted = imm > 4095 and imm % 4096 == 0
+    if shifted: now imm = imm / 4096
+    if imm < 0 or imm > 4095: return unknown
+    if m == "add":
+      arm64.addImm(mut code, rd, rn, imm, shifted)
+    else:
+      arm64.subImm(mut code, rd, rn, imm, shifted)
+    return null
+  if ops.length() == 3 and (m == "cmeq" or m == "addp" or (m == "and" and a.startsWith("v"))):
+    // `byteScan`'s byte forms: `cmeq v1.16b, v1.16b, v0.16b`, `and` and
+    // `addp` the same way.
+    rd = armVectorReg(a, ".16b") ?: return unknown
+    rn = armVectorReg(b, ".16b") ?: return unknown
+    rm = armVectorReg(c, ".16b") ?: return unknown
+    if m == "cmeq":
+      arm64.cmeqBytes(mut code, rd, rn, rm)
+    elif m == "addp":
+      arm64.addpBytes(mut code, rd, rn, rm)
+    else:
+      arm64.andVector(mut code, rd, rn, rm)
+    return null
+  if ops.length() == 3 and m == "and":
+    rd = armRegOrSp(a) ?: return unknown
+    rn = armRegOrZr(b) ?: return unknown
+    value = armImm(c) ?: return unknown
+    encoded(arm64.andImm(mut code, rd, rn, value))!
+    return null
+  if (ops.length() == 3 or ops.length() == 4) and (m == "stp" or m == "ldp"):
+    mem = armMem(c) ?: return unknown
+    let post: int | null = null
+    if ops.length() == 4: now post = armImm(ops.get(3) ?: "") ?: return unknown
+    return armPair(mut code, m == "ldp", a, b, mem, post, unknown)
+  unknown
+
+// The condition `cset`'s operand names, `eq` to `le`, as `b.<cc>` names
+// it, or null. `al` is not one: `cset` of it is `movz`.
+fn armCond(text: str) -> arm64.Cond | null:
+  let code = 0
+  while code >= 0 and code <= 13:
+    cc = arm64.cond(code)
+    if cc.suffix() == text: return cc
+    now code = code.add(1, saturate)
+  null
+
+// The system register an operand `s3_3_c14_c0_6` names by its encoding,
+// or null: op0 2 or 3, op1 0 to 7, CRn and CRm 0 to 15, op2 0 to 7.
+fn systemRegister(text: str) -> arm64.SystemRegister | null:
+  if not text.startsWith("s"): return null
+  fields = (text.slice(1, text.length()) ?: "").split("_")
+  if fields.length() != 5: return null
+  crn_text = fields.get(2) ?: ""
+  crm_text = fields.get(3) ?: ""
+  if not crn_text.startsWith("c") or not crm_text.startsWith("c"): return null
+  op0 = digits(fields.get(0) ?: "") ?: return null
+  op1 = digits(fields.get(1) ?: "") ?: return null
+  crn = digits(crn_text.slice(1, crn_text.length()) ?: "") ?: return null
+  crm = digits(crm_text.slice(1, crm_text.length()) ?: "") ?: return null
+  op2 = digits(fields.get(4) ?: "") ?: return null
+  if op0 < 2 or op0 > 3 or op1 > 7 or crn > 15 or crm > 15 or op2 > 7: return null
+  arm64.SystemRegister(op0: op0, op1: op1, crn: crn, crm: crm, op2: op2)
+
+// The system register that `msr` may write by its encoding (`text`, as
+// `systemRegister` reads it), or null: only those that bare metal's
+// `arch.sysreg` writes name by their encoding (compiler/lsc2/lower_arch.lsc,
+// `archRegister`), CNTV_CTL_EL0, CNTV_TVAL_EL0, ICC_SRE_EL1, ICC_PMR_EL1,
+// ICC_IGRPEN1_EL1, ICC_EOIR1_EL1 and ICC_CTLR_EL1, each writable at EL1.
+// `namedRegister` refuses a read-only name; an encoding names any register,
+// so this allows the few the lowering writes and no other, rather than
+// list which of all the rest are read-only. The boot stub
+// (runtime/boot-aarch64.s) names every register it writes.
+fn writableEncoding(text: str) -> arm64.SystemRegister | null:
+  writable = [
+    "s3_3_c14_c3_1"
+    "s3_3_c14_c3_0"
+    "s3_0_c12_c12_5"
+    "s3_0_c4_c6_0"
+    "s3_0_c12_c12_7"
+    "s3_0_c12_c12_1"
+    "s3_0_c12_c12_4"
+  ]
+  if not writable.contains(text): return null
+  systemRegister(text)
+
+// `dc zva`: SYS #3, C7, C4, #1, which zeros the DCZID_EL0-sized block at
+// its register's address.
+fn dcZva() -> arm64.SysOp:
+  arm64.SysOp(name: "dc zva", op1: 3, crn: 7, crm: 4, op2: 1, register: true)
+
+// The system register `name` names, by the names the boot stub uses
+// (compiler/arm64, `systemRegisterNamed`), or null; when `writing`, null
+// for one that MSR may not write.
+fn namedRegister(name: str, writing: bool) -> arm64.SystemRegister | null:
+  named = arm64.systemRegisterNamed(name) ?: return null
+  if writing and not named.writable: return null
+  named.register
+
+// `text` as a decimal integer of at most two digits, with no sign, or null.
+fn digits(text: str) -> int in 0..99 | null:
+  if text.length() == 0 or text.length() > 2 or text.startsWith("-"): return null
+  value = decimal(text) ?: return null
+  if value < 0 or value > 99: return null
+  value
+
+// `svc`'s immediate, in decimal or with `0x` in hex: 0 to 65535, or null.
+fn svcImmediate(text: str) -> int in 0..65535 | null:
+  let digits = text
+  let base = 10
+  if text.startsWith("0x"):
+    now digits = text.slice(2, text.length()) ?: ""
+    now base = 16
+  if digits == "": return null
+  let value = 0
+  bytes = digits.bytes()
+  let i = 0
+  while i < bytes.length():
+    b = bytes.get(i) ?: 0
+    now i = i.add(1, saturate)
+    let digit = 16
+    if b >= 48 and b <= 57: now digit = int(b) - 48
+    if base == 16 and b >= 97 and b <= 102: now digit = int(b) - 87
+    if digit >= base: return null
+    now value = value.mul(base, saturate).add(digit, saturate)
+    if value > 65535: return null
+  if value < 0 or value > 65535: return null
+  value
+
+// The label of the ops' label `label`.
+fn markOfArm64(g: Arm64, label: int) -> arm64.Label | CodegenError:
+  g.marks.get(label) ?: missing(f'label ${label}')
+
+// The condition `op` compares for: as signed integers, or, with a `u`, as
+// unsigned ones.
+fn compareCond(op: str) -> arm64.Cond | CodegenError:
+  if:
+    | op == "==": arm64.ccEq()
+    | op == "!=": arm64.ccNe()
+    | op == "<": arm64.ccLt()
+    | op == "<=": arm64.ccLe()
+    | op == ">": arm64.ccGt()
+    | op == ">=": arm64.ccGe()
+    | op == "<u": arm64.ccLo()
+    | op == "<=u": arm64.ccLs()
+    | op == ">u": arm64.ccHi()
+    | op == ">=u": arm64.ccHs()
+    | else: unknownOp("comparison", op)
+
+// The code of `op`, op `at` of `ops`, in a function whose frame below its
+// values is `frame`. Each op computes in its result's register (`armDst`:
+// x0 where the result is in its slot) from its operands where they are
+// (`armSrc`: their registers, or x0, x1 and x17 loaded from a constant or
+// a slot), the three-address forms. An op may write x0, x1, x16 and x17 at any time,
+// as they hold no value, and any other register, its result's included,
+// only after it has read each operand that may be in it; the ops that
+// load registers of their own load them as one parallel move
+// (`armParallelMove`). So a web that ends at the op's read, or starts at
+// its write, may be in a register the op writes (allocate.lsc).
+// With `--regalloc off`, every value but `keptOnArm64`'s temporaries is
+// in its slot, and each op takes the same forms.
+fn emitArm64Op(
+  g: Arm64
+  ops: List<Op>
+  frame: ArmFrame
+  at: int
+  mut code: Bytes
+  mut labels: arm64.Labels
+  op: Op
+) -> null | CodegenError | arm64.LabelError:
+  slots = Slots(
+    below: frame.out.add(frame.area, saturate)
+    kept: frame.kept
+    at: at.sub(frame.from, saturate)
+    alloc: frame.alloc
+    on: frame.on
+  )
+  if op:
+    | is Enter:
+      entry = g.entries.get(op.index) ?: return missingFunction(g.names, op.index)
+      // L3.4: the function's marker, just before its entry (`siteMarker`):
+      // 16 bytes, so the entry stays on 4.
+      if g.sites.length() > 0:
+        now code.append(siteMarker(g.sites.get(op.index) ?: 0))
+      arm64.placeHere(code, mut labels, entry)!
+      if frame.bare: return null
+      saved = frame.alloc.saved
+      words = frame.kept.add(slots.below, saturate).add(armSaveWords(saved), saturate)
+      // An `[irq]` function on bare metal checks the exception stack's
+      // bound for its whole frame, the frame record's 16 bytes included,
+      // before it moves sp or stores anything.
+      if g.irq.has(op.index):
+        emitArm64ExceptionBound(g, mut code, mut labels, room(words).add(16, saturate))!
+      encoded(arm64.stpPre(mut code, x(29), x(30), arm64.sp(), -2))!
+      arm64.movSp(mut code, x(29), arm64.sp())
+      // A checked body's stack: the frame record and the frame. It must
+      // fit the bound its entry tested.
+      if bound := checkedBound(ops, at):
+        stack = room(words).add(16, saturate)
+        if stack > bound: return frameOverBound(op.index, stack, bound)
+      moveSp(mut code, room(words), false)!
+      // Each register a call keeps that the function changes, before a
+      // parameter moves into one.
+      armSaves(mut code, saved, false)!
+      if slots.on: return armEnter(mut code, slots, op.params)
+      let i = 0
+      while i < op.params:
+        if i < 8:
+          armWrite(mut code, slots, i, i, x(i.bitAnd(7)))
+        else:
+          // Above the frame record.
+          loadWord(mut code, x(9), x(29), i.sub(8, saturate).add(2, saturate))
+          armWrite(mut code, slots, i, i, x(9))
+        now i = i.add(1, saturate)
+    | is Return:
+      armRead(mut code, slots, x(0), op.value)
+      if not frame.bare:
+        armSaves(mut code, frame.alloc.saved, true)!
+        arm64.movSp(mut code, arm64.sp(), x(29))
+        encoded(arm64.ldpPost(mut code, x(29), x(30), arm64.sp(), 2))!
+      arm64.ret(mut code, x(30))
+    // A copy into a register, or from one into a slot, is one move;
+    // between two slots it goes through x0.
+    | is Copy:
+      to = armPlaceOfWrite(slots, 0)
+      src = op.src
+      from = if src is int: armPlace(slots, src) else: -1
+      if to >= 0:
+        armRead(mut code, slots, regOf(to), src)
+      elif from >= 0:
+        armWrite(mut code, slots, 0, op.dst, regOf(from))
+      else:
+        armRead(mut code, slots, x(0), src)
+        armWrite(mut code, slots, 0, op.dst, x(0))
+    | is Arith: emitArm64ArithIn(mut code, slots, op, armZx32Fused(ops, slots, at))!
+    // `cmp` from the operands where they are, `b` as an immediate from 0
+    // to 4095, then `cset` into the result's register, unless the
+    // `Branch` after it takes the flags and nothing else reads the value
+    // (`armWriteSkipped`).
+    | is Compare:
+      cc = compareCond(op.op)!
+      left = armSrc(mut code, slots, op.a, x(0))
+      right = op.b
+      if right is Lit and right.value >= 0 and right.value <= 4095:
+        arm64.cmpImm(mut code, left, right.value)
+      else:
+        arm64.cmpReg(mut code, left, armSrc(mut code, slots, right, x(1)))
+      if not armWriteSkipped(ops, at, slots, op.dst, 0):
+        res = armDst(slots, 0, x(0))
+        arm64.cset(mut code, res, cc)
+        armWrite(mut code, slots, 0, op.dst, res)
+    // The result in its register, then the flag, x1 where it is in its
+    // slot; `cset` and the result's store change no flag. `mul` takes the
+    // high half of the product into x17 before `mul` writes the result,
+    // which may be in `a`'s or `b`'s register.
+    | is Checked:
+      left = armSrc(mut code, slots, op.a, x(0))
+      right = armSrc(mut code, slots, op.b, x(1))
+      res = armDst(slots, 0, x(0))
+      let cc = arm64.ccVs()
+      if op.op == "add":
+        arm64.addsReg(mut code, res, left, right)
+      elif op.op == "sub":
+        arm64.subsReg(mut code, res, left, right)
+      elif op.op == "mul":
+        // The product fits when its high 64 bits are its sign.
+        arm64.smulh(mut code, x(17), left, right)
+        arm64.mul(mut code, res, left, right)
+        arm64.cmpAsr(mut code, x(17), res, 63)
+        now cc = arm64.ccNe()
+      else:
+        return unknownOp("checked", op.op)
+      armWrite(mut code, slots, 0, op.dst, res)
+      if not armWriteSkipped(ops, at, slots, op.flag, 1):
+        f = armDst(slots, 1, x(1))
+        arm64.cset(mut code, f, cc)
+        armWrite(mut code, slots, 1, op.flag, f)
+    | is Unary:
+      // A `zx32` whose `Arith` computed in 32 bits (`armZx32Fused`) has
+      // its result already: it emits nothing.
+      if op.op == "zx32" and at > 0:
+        before = Slots(
+          below: slots.below
+          kept: slots.kept
+          at: slots.at.sub(1, saturate)
+          alloc: slots.alloc
+          on: slots.on
+        )
+        if armZx32Fused(ops, before, at.sub(1, saturate)): return null
+      a = armSrc(mut code, slots, op.a, x(0))
+      res = armDst(slots, 0, x(0))
+      if op.op == "-":
+        arm64.neg(mut code, res, a)
+      elif op.op == "not":
+        arm64.cmpImm(mut code, a, 0)
+        arm64.cset(mut code, res, arm64.ccEq())
+      elif op.op == "zx8":
+        arm64.uxtb(mut code, res, a)
+      elif op.op == "zx16":
+        arm64.uxth(mut code, res, a)
+      elif op.op == "zx32":
+        arm64.movReg32(mut code, res, a)
+      elif op.op == "sx8":
+        arm64.sxtb(mut code, res, a)
+      elif op.op == "sx16":
+        arm64.sxth(mut code, res, a)
+      elif op.op == "sx32":
+        arm64.sxtw(mut code, res, a)
+      elif op.op == "ctz" or op.op == "ctznz":
+        // The bits reversed, so the lowest 1 bit is the highest: `clz`
+        // then counts the 0 bits below it, 64 for 0.
+        arm64.rbit(mut code, res, a)
+        arm64.clz(mut code, res, res)
+      elif op.op == "clz":
+        arm64.clz(mut code, res, a)
+      else:
+        return unknownOp("unary", op.op)
+      armWrite(mut code, slots, 0, op.dst, res)
+    | is FloatArith:
+      wide = floatWide(op.width)!
+      armRead(mut code, slots, x(0), op.a)
+      armRead(mut code, slots, x(1), op.b)
+      arm64.fmovToFloat(mut code, d(0), x(0), wide)
+      arm64.fmovToFloat(mut code, d(1), x(1), wide)
+      emitArm64FloatArith(mut code, op.op, wide)!
+      arm64.fmovToGeneral(mut code, x(0), d(0), wide)
+      armWrite(mut code, slots, 0, op.dst, x(0))
+    | is FloatCompare:
+      wide = floatWide(op.width)!
+      cc = floatCompareCond(op.op)!
+      armRead(mut code, slots, x(0), op.a)
+      armRead(mut code, slots, x(1), op.b)
+      arm64.fmovToFloat(mut code, d(0), x(0), wide)
+      arm64.fmovToFloat(mut code, d(1), x(1), wide)
+      arm64.fcmp(mut code, d(0), d(1), wide)
+      arm64.cset(mut code, x(0), cc)
+      armWrite(mut code, slots, 0, op.dst, x(0))
+    | is FloatConvert:
+      armRead(mut code, slots, x(0), op.a)
+      emitArm64FloatConvert(mut code, op.op)!
+      armWrite(mut code, slots, 0, op.dst, x(0))
+    // `csel` from the operands where they are, a constant `a` through x0,
+    // `b` through x1 and the condition through x17; a constant condition
+    // picks its operand here.
+    | is Select:
+      res = armDst(slots, 0, x(0))
+      cond = op.cond
+      if cond is Lit:
+        armRead(mut code, slots, res, if cond.value != 0: op.a else: op.b)
+      else:
+        test = armSrc(mut code, slots, cond, x(17))
+        left = armSrc(mut code, slots, op.a, x(0))
+        right = armSrc(mut code, slots, op.b, x(1))
+        arm64.cmpImm(mut code, test, 0)
+        arm64.csel(mut code, res, left, right, arm64.ccNe())
+      armWrite(mut code, slots, 0, op.dst, res)
+    | is Place: arm64.placeHere(code, mut labels, markOfArm64(g, op.label)!)!
+    // A jump to the label right after it falls there instead (`jumpsToNext`).
+    | is Jump:
+      (
+        if not jumpsToNext(ops, at, op.label):
+          arm64.bTo(mut code, mut labels, markOfArm64(g, op.label)!)!
+      )
+    // On the flags of the op before it (`armFusedCc`), one `b.cond`; else
+    // the condition is tested where it is.
+    | is Branch:
+      mark = markOfArm64(g, op.label)!
+      cond = op.cond
+      fused = armFusedCc(ops, at, cond)
+      if fused is arm64.Cond:
+        arm64.bcondTo(mut code, mut labels, if op.when: fused else: armNegated(fused), mark)!
+        return null
+      r = armSrc(mut code, slots, cond, x(0))
+      if op.when:
+        arm64.cbnzTo(mut code, mut labels, r, mark)!
+      else:
+        arm64.cbzTo(mut code, mut labels, r, mark)!
+    | is Call:
+      entry = g.entries.get(op.callee) ?: return missingFunction(g.names, op.callee)
+      // A call that keeps calls its function's stub, which calls `entry`
+      // (`emitArmKeepStub`); it takes no argument and writes no result.
+      if op.keeps:
+        stub = frame.keep_stub ?: return missing("the stub of a call that keeps")
+        arm64.blTo(mut code, mut labels, stub)!
+        return null
+      if slots.on:
+        moves = armPassArguments(mut code, slots, op.args)
+        armParallelMove(mut code, slots, moves, 17)!
+      else:
+        armArguments(mut code, slots, op.args)
+      arm64.blTo(mut code, mut labels, entry)!
+      armWrite(mut code, slots, 0, op.dst, x(0))
+    // With the allocator, the target goes into x16 in the same parallel
+    // move as the arguments, so x17, which no argument takes, breaks a
+    // cycle.
+    | is CallAddr:
+      if slots.on:
+        mut moves = armPassArguments(mut code, slots, op.args)
+        now moves.push(armMoveInto(slots, 16, op.target))
+        armParallelMove(mut code, slots, moves, 17)!
+      else:
+        armArguments(mut code, slots, op.args)
+        armRead(mut code, slots, x(16), op.target)
+      arm64.blr(mut code, x(16))
+      armWrite(mut code, slots, 0, op.dst, x(0))
+    // A load goes straight into its value's register, if it has one, from
+    // an address in a register where it is.
+    | is Load:
+      base = armBase(mut code, slots, op.addr, op.offset)
+      to = armPlaceOfWrite(slots, 0)
+      r = if to >= 0: regOf(to) else: x(0)
+      if:
+        | op.width == 8: arm64.ldrImm(mut code, r, base, 0)
+        | op.width == 4 and op.signed: arm64.ldrswImm(mut code, r, base, 0)
+        | op.width == 4: arm64.ldr32Imm(mut code, r, base, 0)
+        | op.width == 2 and op.signed: arm64.ldrshImm(mut code, r, base, 0)
+        | op.width == 2: arm64.ldrhImm(mut code, r, base, 0)
+        | op.width == 1 and op.signed: arm64.ldrsbImm(mut code, r, base, 0)
+        | op.width == 1: arm64.ldrbImm(mut code, r, base, 0)
+        | else: return unknownWidth("load", op.width)
+      if to < 0: armWrite(mut code, slots, 0, op.dst, x(0))
+    // A value in a register is stored from there.
+    | is Store:
+      base = armBase(mut code, slots, op.addr, op.offset)
+      value = op.value
+      from = if value is int: armPlace(slots, value) else: -1
+      r = if from >= 0: regOf(from) else: x(0)
+      if from < 0: armRead(mut code, slots, x(0), value)
+      if:
+        | op.width == 8: arm64.strImm(mut code, r, base, 0)
+        | op.width == 4: arm64.str32Imm(mut code, r, base, 0)
+        | op.width == 2: arm64.strhImm(mut code, r, base, 0)
+        | op.width == 1: arm64.strbImm(mut code, r, base, 0)
+        | else: return unknownWidth("store", op.width)
+    // The address and the value where they are, else in x1 and x0, and the
+    // loaded bytes straight into the result's register.
+    | is LoadAcquire:
+      address = armSrc(mut code, slots, op.addr, x(1))
+      res = armDst(slots, 0, x(0))
+      if:
+        | op.width == 8: arm64.ldar(mut code, res, address)
+        | op.width == 4: arm64.ldar32(mut code, res, address)
+        | op.width == 2: arm64.ldarh(mut code, res, address)
+        | op.width == 1: arm64.ldarb(mut code, res, address)
+        | else: return unknownWidth("atomic load", op.width)
+      armWrite(mut code, slots, 0, op.dst, res)
+    | is StoreRelease:
+      address = armSrc(mut code, slots, op.addr, x(1))
+      value = armSrc(mut code, slots, op.value, x(0))
+      if:
+        | op.width == 8: arm64.stlr(mut code, value, address)
+        | op.width == 4: arm64.stlr32(mut code, value, address)
+        | op.width == 2: arm64.stlrh(mut code, value, address)
+        | op.width == 1: arm64.stlrb(mut code, value, address)
+        | else: return unknownWidth("atomic store", op.width)
+    // The exclusive load gives the bytes with zeros above, so `expected`
+    // in x2 is cut to the width first, and the compare sees only the
+    // bytes. With the allocator, the address, `expected` and `new` load
+    // into x1, x2 and x3 as one parallel move through x16, as any of them
+    // may be in x2, x3 or x4.
+    | is CompareSwap:
+      again = now labels.fresh()
+      differs = now labels.fresh()
+      done = now labels.fresh()
+      if slots.on:
+        moves = [
+          armMoveInto(slots, 1, op.addr)
+          armMoveInto(slots, 2, op.expected)
+          armMoveInto(slots, 3, op.new)
+        ]
+        armParallelMove(mut code, slots, moves, 16)!
+      else:
+        armRead(mut code, slots, x(1), op.addr)
+        armRead(mut code, slots, x(2), op.expected)
+        armRead(mut code, slots, x(3), op.new)
+      narrowed(mut code, x(2), op.width, "compare-and-swap")!
+      lse_flag = g.lse
+      if lse_flag is arm64.Label:
+        llsc = now labels.fresh()
+        lse_size = (atomicSize(op.width, "compare-and-swap"))!
+        arm64.adrpTo(mut code, mut labels, x(4), lse_flag)!
+        arm64.addLo12To(mut code, mut labels, x(4), x(4), lse_flag)!
+        arm64.ldrbImm(mut code, x(4), x(4), 0)
+        arm64.cbzTo(mut code, mut labels, x(4), llsc)!
+        arm64.movReg(mut code, x(0), x(2))
+        arm64.casal(mut code, lse_size, x(0), x(3), x(1))
+        arm64.cmpReg(mut code, x(0), x(2))
+        arm64.cset(mut code, x(0), arm64.ccEq())
+        arm64.bTo(mut code, mut labels, done)!
+        arm64.placeHere(code, mut labels, llsc)!
+      if lseAtomics(g):
+        // x0 takes `expected`, and `casal` leaves the bytes it found there,
+        // which equal `expected` exactly when it stored `new`.
+        size = (atomicSize(op.width, "compare-and-swap"))!
+        arm64.movReg(mut code, x(0), x(2))
+        arm64.casal(mut code, size, x(0), x(3), x(1))
+        arm64.cmpReg(mut code, x(0), x(2))
+        arm64.cset(mut code, x(0), arm64.ccEq())
+        armWrite(mut code, slots, 0, op.dst, x(0))
+        return null
+      arm64.placeHere(code, mut labels, again)!
+      exclusiveLoad(mut code, op.width, "compare-and-swap")!
+      arm64.cmpReg(mut code, x(0), x(2))
+      arm64.bcondTo(mut code, mut labels, arm64.ccNe(), differs)!
+      // w4 is 1 when another core's store broke the mark: try again.
+      exclusiveStore(mut code, op.width, x(3), "compare-and-swap")!
+      arm64.cbnzTo(mut code, mut labels, x(4), again)!
+      arm64.movz(mut code, x(0), 1, 0)
+      arm64.bTo(mut code, mut labels, done)!
+      arm64.placeHere(code, mut labels, differs)!
+      arm64.clrex(mut code)
+      arm64.movz(mut code, x(0), 0, 0)
+      arm64.placeHere(code, mut labels, done)!
+      armWrite(mut code, slots, 0, op.dst, x(0))
+    // The old bytes land in x0 through the exclusive load, and the new
+    // ones go through x3; the store writes only the low bytes of x3, so
+    // the sum or difference wraps at the width. With the allocator, the
+    // address and the value load into x1 and x2 as one parallel move.
+    | is AtomicUpdate:
+      again = now labels.fresh()
+      if slots.on:
+        moves = [armMoveInto(slots, 1, op.addr), armMoveInto(slots, 2, op.value)]
+        armParallelMove(mut code, slots, moves, 16)!
+      else:
+        armRead(mut code, slots, x(1), op.addr)
+        armRead(mut code, slots, x(2), op.value)
+      updated = now labels.fresh()
+      update_flag = g.lse
+      if update_flag is arm64.Label:
+        update_llsc = now labels.fresh()
+        update_size = (atomicSize(op.width, "atomic update"))!
+        arm64.adrpTo(mut code, mut labels, x(4), update_flag)!
+        arm64.addLo12To(mut code, mut labels, x(4), x(4), update_flag)!
+        arm64.ldrbImm(mut code, x(4), x(4), 0)
+        arm64.cbzTo(mut code, mut labels, x(4), update_llsc)!
+        if:
+          | op.op == "swap": arm64.swpal(mut code, update_size, x(2), x(0), x(1))
+          | op.op == "+": arm64.ldaddal(mut code, update_size, x(2), x(0), x(1))
+          | op.op == "-":
+            arm64.neg(mut code, x(3), x(2))
+            arm64.ldaddal(mut code, update_size, x(3), x(0), x(1))
+          | else: return unknownOp("atomic update", op.op)
+        arm64.bTo(mut code, mut labels, updated)!
+        arm64.placeHere(code, mut labels, update_llsc)!
+      if lseAtomics(g):
+        // The old bytes land in x0; a difference adds the negated value,
+        // which wraps at the width as the sum does.
+        size = (atomicSize(op.width, "atomic update"))!
+        if:
+          | op.op == "swap": arm64.swpal(mut code, size, x(2), x(0), x(1))
+          | op.op == "+": arm64.ldaddal(mut code, size, x(2), x(0), x(1))
+          | op.op == "-":
+            arm64.neg(mut code, x(3), x(2))
+            arm64.ldaddal(mut code, size, x(3), x(0), x(1))
+          | else: return unknownOp("atomic update", op.op)
+        armWrite(mut code, slots, 0, op.dst, x(0))
+        return null
+      arm64.placeHere(code, mut labels, again)!
+      exclusiveLoad(mut code, op.width, "atomic update")!
+      if:
+        | op.op == "swap": arm64.movReg(mut code, x(3), x(2))
+        | op.op == "+": arm64.addReg(mut code, x(3), x(0), x(2))
+        | op.op == "-": arm64.subReg(mut code, x(3), x(0), x(2))
+        | else: return unknownOp("atomic update", op.op)
+      exclusiveStore(mut code, op.width, x(3), "atomic update")!
+      arm64.cbnzTo(mut code, mut labels, x(4), again)!
+      arm64.placeHere(code, mut labels, updated)!
+      armWrite(mut code, slots, 0, op.dst, x(0))
+    | is FrameAddr:
+      spPlus(mut code, x(0), frame.out.add(op.at, saturate).mul(8, saturate))
+      // An area written whole right after (`zeroed` false) keeps its
+      // bytes as they are.
+      if op.zeroed:
+        // The words become 0: one store each, up to `zeroStores()`, or a
+        // loop through x2 and x3.
+        if op.words <= zeroStores():
+          let j = 0
+          while j < op.words and j < 4096:
+            if j >= 0: arm64.strImm(mut code, arm64.xzr(), x(0), j)
+            now j = j.add(1, saturate)
+        else:
+          zero = now labels.fresh()
+          arm64.movImm(mut code, x(2), op.words)
+          arm64.movReg(mut code, x(3), x(0))
+          arm64.placeHere(code, mut labels, zero)!
+          encoded(arm64.strPost(mut code, arm64.xzr(), x(3), 8))!
+          arm64.subImm(mut code, x(2), x(2), 1, false)
+          arm64.cbnzTo(mut code, mut labels, x(2), zero)!
+      armWrite(mut code, slots, 0, op.dst, x(0))
+    | is DataAddr:
+      item = g.data.get(op.index) ?: return missing("a data item")
+      res = armDst(slots, 0, x(0))
+      arm64.adrpTo(mut code, mut labels, res, item)!
+      arm64.addLo12To(mut code, mut labels, res, res, item)!
+      armWrite(mut code, slots, 0, op.dst, res)
+    // tpidr_el0 holds the thread pointer, or tpidrro_el0 on macOS, and the
+    // item lies past it; an offset past 12 bits goes through x1.
+    | is ThreadAddr:
+      offset = g.threads.get(op.index) ?: return missing("a thread-local item")
+      if offset < 0: return missing("a thread-local item on bare metal")
+      res = armDst(slots, 0, x(0))
+      armThreadPointer(g, mut code, res)
+      if offset >= 0 and offset <= 4095:
+        arm64.addImm(mut code, res, res, offset, false)
+      else:
+        arm64.movImm(mut code, x(1), offset)
+        arm64.addReg(mut code, res, res, x(1))
+      armWrite(mut code, slots, 0, op.dst, res)
+    | is FuncAddr:
+      entry = g.entries.get(op.callee) ?: return missingFunction(g.names, op.callee)
+      res = armDst(slots, 0, x(0))
+      arm64.adrpTo(mut code, mut labels, res, entry)!
+      arm64.addLo12To(mut code, mut labels, res, res, entry)!
+      armWrite(mut code, slots, 0, op.dst, res)
+    | is CopyBytes:
+      // 8 bytes at a time from the first up, as x86_64's target copies,
+      // while x3 counts the words down; then the last 0 to 7 bytes one at a
+      // time, while x3 counts up to x2. A constant count of bytes, up to
+      // `unrolledCopy()`, moves each word and then each byte left in the
+      // same order, through x4, with no loop. With the allocator, x0, x1
+      // and the loop's x2 load as one parallel move.
+      count = unrolled(op.bytes)
+      if slots.on:
+        mut moves = [armMoveInto(slots, 0, op.to), armMoveInto(slots, 1, op.from)]
+        if count is null: now moves.push(armMoveInto(slots, 2, op.bytes))
+        armParallelMove(mut code, slots, moves, 17)!
+      else:
+        armRead(mut code, slots, x(0), op.to)
+        armRead(mut code, slots, x(1), op.from)
+      if count is int:
+        let k = 0
+        while k.add(8, saturate) <= count and k >= 0 and k < 4096:
+          arm64.ldrImm(mut code, x(4), x(1), k / 8)
+          arm64.strImm(mut code, x(4), x(0), k / 8)
+          now k = k.add(8, saturate)
+        while k < count and k >= 0 and k < 4096:
+          arm64.ldrbImm(mut code, x(4), x(1), k)
+          arm64.strbImm(mut code, x(4), x(0), k)
+          now k = k.add(1, saturate)
+        return null
+      words = now labels.fresh()
+      tail = now labels.fresh()
+      next = now labels.fresh()
+      done = now labels.fresh()
+      if not slots.on: armRead(mut code, slots, x(2), op.bytes)
+      arm64.lsrImm(mut code, x(3), x(2), 3)
+      arm64.cbzTo(mut code, mut labels, x(3), tail)!
+      arm64.placeHere(code, mut labels, words)!
+      encoded(arm64.ldrPost(mut code, x(4), x(1), 8))!
+      encoded(arm64.strPost(mut code, x(4), x(0), 8))!
+      arm64.subImm(mut code, x(3), x(3), 1, false)
+      arm64.cbnzTo(mut code, mut labels, x(3), words)!
+      arm64.placeHere(code, mut labels, tail)!
+      encoded(arm64.andImm(mut code, x(2), x(2), 7))!
+      arm64.movz(mut code, x(3), 0, 0)
+      arm64.cbzTo(mut code, mut labels, x(2), done)!
+      arm64.placeHere(code, mut labels, next)!
+      arm64.ldrbIndexed(mut code, x(4), x(1), x(3))
+      arm64.strbIndexed(mut code, x(4), x(0), x(3))
+      arm64.addImm(mut code, x(3), x(3), 1, false)
+      arm64.cmpReg(mut code, x(3), x(2))
+      arm64.bcondTo(mut code, mut labels, arm64.ccLo(), next)!
+      arm64.placeHere(code, mut labels, done)!
+    // 16 bytes a step, each side's as one `ldp` of two words, their xors
+    // or'd into one test; then the last 1 to 15 as the 16 that end at the
+    // last byte, which overlap bytes already compared. Under 16, the first
+    // word and the one ending at the last byte (8 or 4 bytes each), and
+    // under 4 a byte at a time. No load reads before `a` or `b` or past
+    // their `bytes`th byte. With the
+    // allocator, x0, x1 and x2 load as one parallel move, as `CopyBytes`'s
+    // do; the result leaves in x0.
+    | is EqualBytes:
+      if slots.on:
+        moves = [
+          armMoveInto(slots, 0, op.a)
+          armMoveInto(slots, 1, op.b)
+          armMoveInto(slots, 2, op.bytes)
+        ]
+        armParallelMove(mut code, slots, moves, 17)!
+      else:
+        armRead(mut code, slots, x(0), op.a)
+        armRead(mut code, slots, x(1), op.b)
+        armRead(mut code, slots, x(2), op.bytes)
+      big = now labels.fresh()
+      small = now labels.fresh()
+      under8 = now labels.fresh()
+      under4 = now labels.fresh()
+      bytes = now labels.fresh()
+      same = now labels.fresh()
+      differ = now labels.fresh()
+      done = now labels.fresh()
+      arm64.cmpImm(mut code, x(2), 16)
+      arm64.bcondTo(mut code, mut labels, arm64.ccLo(), small)!
+      arm64.placeHere(code, mut labels, big)!
+      encoded(arm64.ldpPost(mut code, x(3), x(4), x(0), 2))!
+      encoded(arm64.ldpPost(mut code, x(5), x(6), x(1), 2))!
+      arm64.eorReg(mut code, x(3), x(3), x(5))
+      arm64.eorReg(mut code, x(4), x(4), x(6))
+      arm64.orrReg(mut code, x(3), x(3), x(4))
+      arm64.cbnzTo(mut code, mut labels, x(3), differ)!
+      arm64.subImm(mut code, x(2), x(2), 16, false)
+      arm64.cmpImm(mut code, x(2), 16)
+      arm64.bcondTo(mut code, mut labels, arm64.ccHs(), big)!
+      arm64.cbzTo(mut code, mut labels, x(2), same)!
+      arm64.addReg(mut code, x(0), x(0), x(2))
+      arm64.addReg(mut code, x(1), x(1), x(2))
+      encoded(arm64.ldp(mut code, x(3), x(4), x(0), -2))!
+      encoded(arm64.ldp(mut code, x(5), x(6), x(1), -2))!
+      arm64.eorReg(mut code, x(3), x(3), x(5))
+      arm64.eorReg(mut code, x(4), x(4), x(6))
+      arm64.orrReg(mut code, x(3), x(3), x(4))
+      arm64.cbnzTo(mut code, mut labels, x(3), differ)!
+      arm64.bTo(mut code, mut labels, same)!
+      arm64.placeHere(code, mut labels, small)!
+      arm64.cmpImm(mut code, x(2), 8)
+      arm64.bcondTo(mut code, mut labels, arm64.ccLo(), under8)!
+      arm64.ldrImm(mut code, x(3), x(0), 0)
+      arm64.ldrImm(mut code, x(5), x(1), 0)
+      arm64.addReg(mut code, x(0), x(0), x(2))
+      arm64.addReg(mut code, x(1), x(1), x(2))
+      arm64.subImm(mut code, x(0), x(0), 8, false)
+      arm64.subImm(mut code, x(1), x(1), 8, false)
+      arm64.ldrImm(mut code, x(4), x(0), 0)
+      arm64.ldrImm(mut code, x(6), x(1), 0)
+      arm64.eorReg(mut code, x(3), x(3), x(5))
+      arm64.eorReg(mut code, x(4), x(4), x(6))
+      arm64.orrReg(mut code, x(3), x(3), x(4))
+      arm64.cbnzTo(mut code, mut labels, x(3), differ)!
+      arm64.bTo(mut code, mut labels, same)!
+      arm64.placeHere(code, mut labels, under8)!
+      arm64.cmpImm(mut code, x(2), 4)
+      arm64.bcondTo(mut code, mut labels, arm64.ccLo(), under4)!
+      arm64.ldr32Imm(mut code, x(3), x(0), 0)
+      arm64.ldr32Imm(mut code, x(5), x(1), 0)
+      arm64.addReg(mut code, x(0), x(0), x(2))
+      arm64.addReg(mut code, x(1), x(1), x(2))
+      arm64.subImm(mut code, x(0), x(0), 4, false)
+      arm64.subImm(mut code, x(1), x(1), 4, false)
+      arm64.ldr32Imm(mut code, x(4), x(0), 0)
+      arm64.ldr32Imm(mut code, x(6), x(1), 0)
+      arm64.eorReg(mut code, x(3), x(3), x(5))
+      arm64.eorReg(mut code, x(4), x(4), x(6))
+      arm64.orrReg(mut code, x(3), x(3), x(4))
+      arm64.cbnzTo(mut code, mut labels, x(3), differ)!
+      arm64.bTo(mut code, mut labels, same)!
+      arm64.placeHere(code, mut labels, under4)!
+      arm64.cbzTo(mut code, mut labels, x(2), same)!
+      arm64.placeHere(code, mut labels, bytes)!
+      arm64.ldrbImm(mut code, x(3), x(0), 0)
+      arm64.ldrbImm(mut code, x(5), x(1), 0)
+      arm64.cmpReg(mut code, x(3), x(5))
+      arm64.bcondTo(mut code, mut labels, arm64.ccNe(), differ)!
+      arm64.addImm(mut code, x(0), x(0), 1, false)
+      arm64.addImm(mut code, x(1), x(1), 1, false)
+      arm64.subImm(mut code, x(2), x(2), 1, false)
+      arm64.cbnzTo(mut code, mut labels, x(2), bytes)!
+      arm64.placeHere(code, mut labels, same)!
+      arm64.movz(mut code, x(0), 1, 0)
+      arm64.bTo(mut code, mut labels, done)!
+      arm64.placeHere(code, mut labels, differ)!
+      arm64.movz(mut code, x(0), 0, 0)
+      arm64.placeHere(code, mut labels, done)!
+      armWrite(mut code, slots, 0, op.dst, x(0))
+    // With the allocator, the arguments load as one parallel move, through
+    // x17, which none takes.
+    | is Syscall:
+      if op.args.length() > 6:
+        return CodegenError(message: f'lsc2 has no system call with ${op.args.length()} arguments')
+      let i = 0
+      mut moves: List<Move> = []
+      for arg in op.args:
+        if slots.on:
+          now moves.push(armMoveInto(slots, i, arg))
+        else:
+          armRead(mut code, slots, x(i.bitAnd(7)), arg)
+        now i = i.add(1, saturate)
+      if slots.on: armParallelMove(mut code, slots, moves, 17)!
+      // The ops give the target's own number.
+      emitSvc(g, mut code, mut labels, op.number, op.number)!
+      armWrite(mut code, slots, 0, op.dst, x(0))
+    | is Asm:
+      // lsc2 keeps no value in a vector register across a block, but
+      // refuses one that writes a vector register it does not name
+      // (`arm64UnnamedVectors`). Bare metal has no vector register in use
+      // anywhere: the boot stub never turns the FP unit on, `bareRefusal`
+      // refuses floats, and naming them would save d8 to d15, which traps
+      // there; so a block's `br` or `blr` there clobbers none.
+      if not g.bare:
+        arm64UnnamedVectors(op)!
+      if slots.on: return armAsm(mut code, mut labels, slots, op)
+      // Reading a slot past 4095 words takes x16 (loadWord), so the uses
+      // in x17 and then in x16 go in last.
+      for last in ["", "x17", "x16"]:
+        for u in op.uses:
+          late = u.register == "x17" or u.register == "x16"
+          if (last == "" and not late) or u.register == last:
+            reg = (asmReg(u.register, false))!
+            armRead(mut code, slots, reg, u.value)
+      armAsmLines(mut code, mut labels, op.lines)!
+      let j = 0
+      for r in op.results:
+        reg = (asmReg(r.register, true))!
+        armWrite(mut code, slots, j, r.dst, reg)
+        now j = j.add(1, saturate)
+    | is PrintBytes:
+      if slots.on:
+        moves = [armMoveInto(slots, 1, op.addr), armMoveInto(slots, 2, op.length)]
+        armParallelMove(mut code, slots, moves, 17)!
+      else:
+        armRead(mut code, slots, x(1), op.addr)
+        armRead(mut code, slots, x(2), op.length)
+      arm64.blTo(mut code, mut labels, g.print_line)!
+    | is PrintString:
+      text = g.strings.get(op.index) ?: return missing("a string")
+      size = g.sizes.get(op.index) ?: 0
+      arm64.adrpTo(mut code, mut labels, x(1), text)!
+      arm64.addLo12To(mut code, mut labels, x(1), x(1), text)!
+      // The string ends with its line feed. One too long for `printLine`'s
+      // buffer goes out as the Rust lsc writes it: the text, then the line
+      // feed.
+      if size.sub(1, saturate) > printLineLimit():
+        arm64.movImm(mut code, x(2), size.sub(1, saturate))
+        arm64.blTo(mut code, mut labels, g.print_line)!
+      else:
+        arm64.movImm(mut code, x(2), size)
+        arm64.blTo(mut code, mut labels, g.write_all)!
+    | is PrintInt:
+      armRead(mut code, slots, x(0), op.value)
+      arm64.blTo(mut code, mut labels, g.print_int)!
+    | is PrintBool:
+      armRead(mut code, slots, x(0), op.value)
+      arm64.blTo(mut code, mut labels, g.print_bool)!
+    | is StackCheck: emitArm64StackCheck(g, frame, mut code, mut labels, op)!
+  null
+
+// An `Enter`'s `params` parameters, with the allocator: those that arrive
+// in x0 to x7 and keep their slots are stored first, then the rest move to
+// their own registers as one parallel move, through x16, which none
+// arrives in; then those on the stack, above the frame record, which no
+// register holds, into their registers, or through x17 into their slots.
+fn armEnter(mut code: Bytes, slots: Slots, params: int) -> null | CodegenError:
+  mut moves: List<Move> = []
+  let i = 0
+  while i < params and i < 8:
+    to = armPlaceOfWrite(slots, i)
+    if to >= 0:
+      now moves.push(Move(to: to, from: i, operand: i))
+    else:
+      storeWord(mut code, regOf(i), arm64.sp(), slots.below.add(i, saturate))
+    now i = i.add(1, saturate)
+  armParallelMove(mut code, slots, moves, 16)!
+  while i < params:
+    above = i.sub(8, saturate).add(2, saturate)
+    to = armPlaceOfWrite(slots, i)
+    if to >= 0:
+      loadWord(mut code, regOf(to), x(29), above)
+    else:
+      loadWord(mut code, x(17), x(29), above)
+      storeWord(mut code, x(17), arm64.sp(), slots.below.add(i, saturate))
+    now i = i.add(1, saturate)
+  null
+
+// An `Asm` op, with the allocator: its uses go in as one parallel move,
+// and its results come out as one, those kept in slots first, from the
+// registers the block left them in, through x16, which no result is in.
+// A value lives in a register across a block only in one of x19 to x28
+// that it does not name, so the scratch of the uses' move may be any
+// register a call may change that no early move targets (`armAsmScratch`).
+// As without the allocator, the uses in x17 and then in x16 go in last, so
+// Darwin's number is set just before its `svc`, unless one comes from
+// another use's register, which the parallel move then orders.
+fn armAsm(
+  mut code: Bytes
+  mut labels: arm64.Labels
+  slots: Slots
+  op: Asm
+) -> null | CodegenError | arm64.LabelError:
+  mut uses: List<Move> = []
+  for u in op.uses:
+    reg = (asmReg(u.register, false))!
+    now uses.push(armMoveInto(slots, reg.n, u.value))
+  let targets = 0
+  for m in uses:
+    if m.to != 16 and m.to != 17: now targets = targets.bitOr(1.shiftLeft(m.to, wrap))
+  mut early: List<Move> = []
+  for m in uses:
+    late = (m.to == 16 or m.to == 17) and not holds(targets, m.from)
+    if not late: now early.push(m)
+  armParallelMove(mut code, slots, early, armAsmScratch(early))!
+  for r in [17, 16]:
+    for m in uses:
+      if m.to == r and not holds(targets, m.from): armMove(mut code, slots, m)
+  armAsmLines(mut code, mut labels, op.lines)!
+  mut results: List<Move> = []
+  let j = 0
+  for r in op.results:
+    reg = (asmReg(r.register, true))!
+    to = armPlaceOfWrite(slots, j)
+    if to >= 0:
+      now results.push(Move(to: to, from: reg.n, operand: r.dst))
+    else:
+      storeWord(mut code, reg, arm64.sp(), slots.below.add(r.dst, saturate))
+    now j = j.add(1, saturate)
+  armParallelMove(mut code, slots, results, 16)
+
+// A checked entry's test, in its function with no frame, so that sp, x29
+// and x30 are what the caller's `bl` left and a branch is a tail call. x16
+// takes the worker, from the thread pointer, then the worker's limit; x17
+// takes sp less the limit, and `subs` sets the flags: `b.ls` goes to the
+// slow path when sp is at or below the limit. Then `b.hi` goes to the body
+// when x17 is above `bound`, which past 12 bits goes through x16; else
+// `b` goes to the slow path, which a `b.cond`'s 1 MiB may not reach. An
+// offset past an `ldr`'s reach goes through x17.
+fn emitArm64StackCheck(
+  g: Arm64
+  frame: ArmFrame
+  mut code: Bytes
+  mut labels: arm64.Labels
+  op: StackCheck
+) -> null | CodegenError | arm64.LabelError:
+  if not frame.bare:
+    return CodegenError(message: "lsc2's stack check runs only in a function with no frame")
+  body = g.entries.get(op.body) ?: return missingFunction(g.names, op.body)
+  slow = g.entries.get(op.slow) ?: return missingFunction(g.names, op.slow)
+  // On bare metal the worker is the core's block's word 32
+  // (runtime/freestanding.lsc), not a thread-local.
+  offset = if g.bare: 32 else: g.threads.get(op.worker) ?: return missing("a thread-local item")
+  armThreadPointer(g, mut code, x(16))
+  loadAt(mut code, x(16), offset)
+  arm64.cbzTo(mut code, mut labels, x(16), body)!
+  loadAt(mut code, x(16), op.limit)
+  arm64.movSp(mut code, x(17), arm64.sp())
+  arm64.subsReg(mut code, x(17), x(17), x(16))
+  grow = now labels.fresh()
+  arm64.bcondTo(mut code, mut labels, arm64.ccLs(), grow)!
+  bound = op.bound
+  if bound >= 0 and bound <= 4095:
+    arm64.cmpImm(mut code, x(17), bound)
+  else:
+    arm64.movImm(mut code, x(16), bound)
+    arm64.cmpReg(mut code, x(17), x(16))
+  arm64.bcondTo(mut code, mut labels, arm64.ccHi(), body)!
+  arm64.placeHere(code, mut labels, grow)!
+  arm64.bTo(mut code, mut labels, slow)!
+  null
+
+// `at` becomes the word at `at` + `offset`; an offset that is not 8 times
+// 0 to 4095 goes through x17.
+fn loadAt(mut code: Bytes, at: arm64.Reg, offset: int):
+  words = offset / 8
+  if offset % 8 == 0 and words >= 0 and words <= 4095:
+    arm64.ldrImm(mut code, at, at, words)
+    return
+  arm64.movImm(mut code, x(17), offset)
+  arm64.addReg(mut code, at, at, x(17))
+  arm64.ldrImm(mut code, at, at, 0)
+
+// The registers x(`low`) to x(`high`), as a set: bit n stands for x(n).
+fn armSpan(low: int, high: int) -> int:
+  let mask = 0
+  let n = low
+  while n <= high and n >= 0 and n <= 30:
+    now mask = mask.bitOr(1.shiftLeft(n, wrap))
+    now n = n + 1
+  mask
+
+// The registers in `regs`, as a set: bit n stands for x(n).
+fn armSet(regs: List<int>) -> int:
+  let mask = 0
+  for n in regs:
+    now mask = mask.bitOr(armSpan(n, n))
+  mask
+
+// The registers a call may change, as AAPCS64 lets a callee change them:
+// x0 to x17, and x30, the link register; and on Linux x18, which only
+// Darwin reserves. A callee keeps x19 to x28, as a function that uses one
+// will save it in its prologue.
+fn armCallerSaved(macos: bool) -> int:
+  armSpan(0, if macos: 17 else: 18).bitOr(armSet([30]))
+
+// The registers a call keeps, as AAPCS64 asks a callee to: x19 to x28. A
+// function whose code changes one saves it in its prologue and restores it
+// at each return (`Allocation.saved`). x29 is the frame's, and x18, which Darwin reserves, is
+// never given out.
+fn armCalleeSaved() -> int:
+  armSpan(19, 28)
+
+// The register a name `x0` to `x30` gives, as a set, or 0 for another
+// name: a `clobber` line's `memory`, `cc` or vector register.
+fn armNameBit(name: str) -> int:
+  reg = armReg(name) ?: return 0
+  armSet([reg.n])
+
+// The registers an `Asm` op names, as a set: each of its `clobber`, `use`
+// and `result` lines' registers but x29, the frame's.
+fn arm64Named(op: Asm) -> int:
+  let set = 0
+  for name in op.clobbers:
+    now set = set.bitOr(armNameBit(name))
+  for u in op.uses:
+    now set = set.bitOr(armNameBit(u.register))
+  for r in op.results:
+    now set = set.bitOr(armNameBit(r.register))
+  set.bitAnd(armSet([29]).bitNot())
+
+// The number of the vector register an operand names: `v<n>` with an
+// arrangement or a lane after it (`v0.16b`, `v8.d[1]`), or a view of its
+// low bits, `q<n>`, `d<n>`, `s<n>`, `h<n>` or `b<n>`; null for another
+// operand.
+fn armVectorNumber(text: str) -> int | null:
+  if text.length() < 2: return null
+  head = text.slice(0, 1) ?: ""
+  let digits = text.slice(1, text.length()) ?: ""
+  if head == "v":
+    dot = digits.indexOf(".") ?: return null
+    now digits = digits.slice(0, dot) ?: ""
+  elif not ["q", "d", "s", "h", "b"].contains(head):
+    return null
+  n = decimal(digits) ?: return null
+  if n >= 0 and n <= 31: return n
+  null
+
+// What an operand that names a register writes when a line writes it, as
+// a set: `x0` to `x30`, or `w0` to `w30`, which writes its whole `x`
+// register; any view of a vector register (`armVectorNumber`); none for
+// `xzr`, `wzr` or `sp`. Null for an operand that names no register,
+// which a rule of `arm64AsmWrites` then refuses.
+fn armOperandWrites(text: str) -> AsmWrites | null:
+  if text == "sp" or text == "xzr" or text == "wzr": return AsmWrites(general: 0, vectors: 0)
+  if reg := armReg(text): return AsmWrites(general: armSet([reg.n]), vectors: 0)
+  word = armWordReg(text)
+  if word is arm64.Reg: return AsmWrites(general: armSet([word.n]), vectors: 0)
+  n = armVectorNumber(text) ?: return null
+  AsmWrites(general: 0, vectors: 1.shiftLeft(n, wrap))
+
+// The base register an address moves, as a set: a pre-index
+// (`[sp, #-16]!`) moves it first and a post-index (`post`, `[sp], #16`)
+// after, and `sp`, the frame's, is in no set. -1 for an address that is
+// none of `armMem`'s, or a pre-index with a post-index.
+fn armMoves(text: str, post: bool) -> int:
+  mem = armMem(text) ?: return -1
+  if mem.pre and post: return -1
+  if not mem.pre and not post: return 0
+  base = mem.base
+  if base is arm64.Reg: return armSet([base.n])
+  0
+
+// Whether a load or store `m` of operands `ops` has a shape `armAsmLine`
+// takes (`armPair`, `armNarrowAccess`): `ldr` and `str` of an `x`
+// register, or of a `w` register at a plain `[xN]`, and `str` of a `q`
+// register, at an address that does not move; `ldrb` and `ldrh` (and
+// `strb`, `strh`) of a `w` register at a plain `[xN]`, and `ldrb` at a
+// register offset; `ldrsw` of an `x` register; `ldp` and `stp` of two `x`
+// or two `d` registers, at an offset, a pre-index or a post-index (a
+// fourth operand). A shape it does not take is refused with its error,
+// as no shape here may write what a rule does not count.
+fn armAccessShape(m: str, ops: List<str>) -> bool:
+  a = ops.get(0) ?: ""
+  b = ops.get(1) ?: ""
+  if m == "ldp" or m == "stp":
+    mem = armMem(ops.get(2) ?: "") ?: return false
+    if ops.length() == 4:
+      if mem.pre or mem.offset != 0 or armImm(ops.get(3) ?: "") is null: return false
+    elif ops.length() != 3:
+      return false
+    if a.startsWith("d"): return armFloatReg(a) is arm64.FReg and armFloatReg(b) is arm64.FReg
+    return not (armRegOrZr(a) is null) and not (armRegOrZr(b) is null)
+  if ops.length() != 2: return false
+  if m == "ldrb" and armIndexed(b): return not (armWordReg(a) is null)
+  mem = armMem(b) ?: return false
+  if mem.pre: return false
+  if armNarrowAccess(m, a): return not (armWordReg(a) is null) and mem.offset == 0
+  if m == "str" and a.startsWith("q"): return armQuadReg(a) is arm64.FReg
+  if m == "ldr" or m == "str" or m == "ldrsw": return not (armRegOrZr(a) is null)
+  false
+
+// Whether an operand names a general register, `x0` to `x30` or `xzr`.
+fn armGeneral(text: str) -> bool:
+  not (armRegOrZr(text) is null)
+
+// Whether an operand names a vector register with the arrangement or
+// lane `view` (`armVectorReg`).
+fn armVector(text: str, view: str) -> bool:
+  armVectorReg(text, view) is arm64.FReg
+
+// Whether a line of `m`, one that writes its first operand alone, has
+// operands `ops` of a shape `armAsmLine` takes, so that its write is
+// counted only for a line that builds; any other shape is refused with
+// `armAsmLine`'s error.
+fn armWritesFirstShape(m: str, ops: List<str>) -> bool:
+  a = ops.get(0) ?: ""
+  b = ops.get(1) ?: ""
+  c = ops.get(2) ?: ""
+  if ops.length() == 2:
+    if m == "sha256su0": return armVector(a, ".4s") and armVector(b, ".4s")
+    if m == "rev32": return armVector(a, ".16b") and armVector(b, ".16b")
+    if m == "movi": return armVector(a, ".16b") and armImm(b) is int
+    if m == "dup": return armVector(a, ".2d") and armGeneral(b)
+    if m == "mvn": return armGeneral(a) and armGeneral(b)
+    if m == "cset": return armGeneral(a) and armCond(b) is arm64.Cond
+    if m == "adr":
+      label = localReference(b)
+      return armReg(a) is arm64.Reg and not (label is null)
+    if m == "fmov":
+      if a.startsWith("x"): return armGeneral(a) and armFloatReg(b) is arm64.FReg
+      return armFloatReg(a) is arm64.FReg and armGeneral(b)
+    if m == "mrs":
+      if not armGeneral(a): return false
+      if ["fpcr", "fpsr", "tpidr_el0", "cntvct_el0", "tpidrro_el0"].contains(b): return true
+      if systemRegister(b) is arm64.SystemRegister: return true
+      return namedRegister(b, false) is arm64.SystemRegister
+    if m == "mov":
+      if a.endsWith(".16b"): return armVector(a, ".16b") and armVector(b, ".16b")
+      if a.startsWith("v"): return armVector(a, ".d[1]") and armGeneral(b)
+      if a == "sp" or b == "sp": return not (armRegOrSp(a) is null) and not (armRegOrSp(b) is null)
+      if b.startsWith("#"): return armReg(a) is arm64.Reg and armImm(b) is int
+      return armGeneral(a) and armGeneral(b)
+    return false
+  if ops.length() != 3: return false
+  if m == "sha256h" or m == "sha256h2":
+    return armQuadReg(a) is arm64.FReg and armQuadReg(b) is arm64.FReg and armVector(c, ".4s")
+  if m == "sha256su1" or (m == "add" and a.startsWith("v")):
+    return armVector(a, ".4s") and armVector(b, ".4s") and armVector(c, ".4s")
+  if m == "cmeq" or m == "addp" or (m == "and" and a.startsWith("v")):
+    return armVector(a, ".16b") and armVector(b, ".16b") and armVector(c, ".16b")
+  if m == "add" and armGeneral(c): return armGeneral(a) and armGeneral(b)
+  if m == "lsl": return armGeneral(a) and armGeneral(b) and armImm(c) is int
+  if m == "add" or m == "sub":
+    return not (armRegOrSp(a) is null) and not (armRegOrSp(b) is null) and armImm(c) is int
+  if m == "and": return not (armRegOrSp(a) is null) and armGeneral(b) and armImm(c) is int
+  false
+
+// The registers an `Asm` op's lines write, as `armAsmLine` builds their
+// code. Each rule matches a mnemonic and the shapes of its operands, as
+// `armAsmLine` takes them (`armAccessShape`, `armWritesFirstShape`), so a
+// line or shape it cannot build is refused with its own error, never
+// counted as writing less than it does. A `w` register
+// writes its `x` register, and a pair pushed or popped its base. The
+// general registers: each line's destination, both of an `ldp`, the base
+// of a pair that moves it, the base of an `ld1` or `st1` that
+// post-indexes it, x0 for `svc`, and on macOS x1, x16 and x17 too
+// (`emitSvc`), and for `blr` every register a call may change; the vector
+// registers: the destination of `movi`, `fmov`, `mov vN.d[1]`, `dup`, an
+// `ldp` of `d` registers and the SHA-256 and byte-scan forms (`byteScan`), each
+// register an `ld1` loads, and for `blr` all 32, as a call keeps only the
+// low halves of v8 to v15, but for a `blr` that a `udf` or a `brk` after
+// it ends the block (`trapEnds`): it never comes back into the block, so
+// no code reads what it changed, as in `lsc_start` (runtime/start.lsc),
+// which has no frame to save d8 to d15 in. A block with a `br`, or that
+// takes a local label's own address (`adr x9, 1f`), writes every register:
+// `contextSwap`'s `br` leaves for another context, which may have changed
+// any of them by the time this one resumes, and a label's address is a
+// resume address that another context may jump to.
+// sp and x29, the frame's, are left out. A line or shape this has no rule
+// for is refused, with `armAsmLine`'s error, so that one `armAsmLine`
+// learns is refused here until this learns what it writes.
+fn arm64AsmWrites(op: Asm) -> AsmWrites | CodegenError:
+  // v0 to v31.
+  every_vector = 4294967295
+  let set = 0
+  let vectors = 0
+  let reentered = false
+  let at = 0
+  for line in op.lines:
+    now at = at.add(1, saturate)
+    if localDefinition(line) is int: continue
+    unknown = CodegenError(message: f'lsc2 has no arm64 code for the `asm` line `${line}`')
+    parts = asmParts(line)
+    m = parts.mnemonic
+    ops = parts.operands
+    count = ops.length()
+    a = ops.get(0) ?: ""
+    b = ops.get(1) ?: ""
+    c = ops.get(2) ?: ""
+    let written = -1
+    let vector = 0
+    if count == 0:
+      // Bare metal's waits, as runtime/tasks.lsc's `none-arm64` functions
+      // write them: `wfi` and `wfe` write no register.
+      if m == "isb" or m == "yield" or m == "wfi" or m == "wfe":
+        now written = 0
+    elif count == 1:
+      if m == "svc" and a.startsWith("#"):
+        now written = armSet([0, 1, 16, 17])
+      elif (m == "udf" or m == "brk") and armImm(a) is int:
+        now written = 0
+      elif (m == "dsb" or m == "dmb") and not (arm64.barrierOption(a) is null):
+        now written = 0
+      elif m.startsWith("b.") or m == "b":
+        jump = localReference(a)
+        if not (jump is null): now written = 0
+      elif m == "blr" and armReg(a) is arm64.Reg:
+        now written = armCallerSaved(false)
+        if not trapEnds(op.lines, at, ["udf", "brk"]): now vector = every_vector
+      elif m == "br" and armReg(a) is arm64.Reg:
+        now written = 0
+        now reentered = true
+    elif ["ldr", "ldrb", "ldrh", "ldrsw", "ldp", "str", "strb", "strh", "stp"].contains(m):
+      // One register, or a pair, at an address (`armAccessShape`): a pair
+      // pushed or popped moves its base, and a load writes its registers.
+      if armAccessShape(m, ops):
+        now written = 0
+        if m == "ldp" or m == "stp": now written = armMoves(c, count == 4)
+        if m.startsWith("ld"):
+          names = if m == "ldp": [a, b] else: [a]
+          for name in names:
+            got = armOperandWrites(name) ?: return unknown
+            now written = written.bitOr(got.general)
+            now vector = vector.bitOr(got.vectors)
+    elif m == "ld1" or m == "st1":
+      // A load writes its registers, a store none, at a plain base, which
+      // a post-index moves.
+      list = armVectorList(a) ?: return unknown
+      mem = armMem(b) ?: return unknown
+      if not mem.pre and mem.offset == 0:
+        if count == 2:
+          now written = 0
+        elif count == 3 and armImm(c) is int:
+          now written = armMoves(b, true)
+      if m == "ld1": now vector = armVectorListSet(list)
+    elif count == 2 and (m == "cbnz" or m == "cbz") and armReg(a) is arm64.Reg:
+      jump = localReference(b)
+      if not (jump is null): now written = 0
+    elif count == 2 and m == "cmp" and not (armRegOrZr(a) is null) and not (armRegOrZr(b) is null):
+      now written = 0
+    elif count == 2 and m == "msr" and (armImm(b) is int or not (armRegOrZr(b) is null)):
+      // A system register, or `daifset` and `daifclr`: no general or
+      // vector register.
+      now written = 0
+    elif count == 2 and m == "dc" and a == "zva" and not (armRegOrZr(b) is null):
+      now written = 0
+    elif (
+      (count == 2 or count == 3)
+      and [
+        "mov"
+        "mvn"
+        "movi"
+        "fmov"
+        "dup"
+        "mrs"
+        "cset"
+        "adr"
+        "add"
+        "sub"
+        "and"
+        "lsl"
+        "cmeq"
+        "addp"
+        "rev32"
+        "sha256su0"
+        "sha256su1"
+        "sha256h"
+        "sha256h2"
+      ].contains(m)
+    ):
+      // Each writes its first operand, its destination, alone.
+      if not armWritesFirstShape(m, ops):
+        return unknown
+      first = armOperandWrites(a) ?: return unknown
+      now written = first.general
+      now vector = first.vectors
+      if m == "adr":
+        label = localReference(b)
+        if not (label is null): now reentered = true
+    if written < 0: return unknown
+    now set = set.bitOr(written)
+    now vectors = vectors.bitOr(vector)
+  if reentered:
+    now set = set.bitOr(armSpan(0, 30))
+    now vectors = every_vector
+  AsmWrites(general: set.bitAnd(armSet([29]).bitNot()), vectors: vectors)
+
+// The error for an `Asm` op whose lines write a register a call keeps
+// that none of its `clobber`, `use` or `result` lines names: with the
+// allocator a value may live in that register across the block, and the
+// function would not save it. Null when it names each one.
+fn arm64Undeclared(op: Asm) -> null | CodegenError:
+  writes = arm64AsmWrites(op)!
+  missing = writes.general.bitAnd(armCalleeSaved()).bitAnd(arm64Named(op).bitNot())
+  if missing == 0: return null
+  mut names: List<str> = []
+  for n in armSavedRegs(missing):
+    now names.push(f'x${n}')
+  CodegenError(
+    message: f'lsc2 found an `asm` block that writes ${names.join(", ")} with no `clobber` line that names it'
+  )
+
+// The error for an `Asm` op whose lines write a vector register that none
+// of its `clobber` lines names (asm.lsc, `unnamedVectors`), with the
+// allocator or without it. Null when it names each one.
+fn arm64UnnamedVectors(op: Asm) -> null | CodegenError:
+  writes = arm64AsmWrites(op)!
+  unnamedVectors(op, writes.vectors, "v", 32)
+
+// The registers the code `emitArm64Op` gives `op` writes, on macOS if
+// `macos`, else on Linux, as a set: bit n stands for x(n). A value cannot
+// be in one of them across `op`, besides its results' registers. Most ops compute
+// in their result's register and need x0 and x1 at most, for operands and
+// results in slots, and x17 (`armSrc`, `armDst`); x2 to x4 hold values,
+// so the ops that write them say so. Every op that reads or writes a
+// value may take x16, for a slot past 4095 words (`loadWord`
+// and `storeWord`), and x17, for a frame address past 4095 bytes
+// (`spPlus`), so each set but a label's and a jump's holds both. x29, the
+// frame record, is in no set: an `Enter` sets it, a `Return` restores it,
+// and every other op leaves it. A call, and a print op, which calls
+// `printInt`, `printBool`, `printLine` or `writeAll`, writes every register
+// a call may change. An `Asm` op writes those too, as its uses load
+// through a scratch register and its results leave through x16, and each
+// register its `clobber`, `use` and `result` lines name. A `Return` also
+// restores the registers its function saved (`Allocation.saved`), which are
+// in no set: no web of the function outlives it. tests/compiler_codegen.rs
+// checks each op's code against its set.
+pub fn arm64Clobbers(op: Op, macos: bool) -> int:
+  far = armSet([16, 17])
+  x0 = armSet([0]).bitOr(far)
+  x01 = armSpan(0, 1).bitOr(far)
+  if op:
+    // The parameters past the eighth come from above the frame record
+    // through x9, or, with the allocator, through x17; its parallel move
+    // breaks a cycle through x16.
+    | is Enter:
+      (if op.params > 8: armSet([9]).bitOr(far) else: far)
+    // `ldp x29, x30` restores the caller's frame record.
+    | is Return:
+      armSet([0, 30]).bitOr(far)
+    | is Copy: x0
+    // `+sat` and `-sat` take the limit in x3, through x4; `%` and `%u`
+    // the quotient in x17, and `rotl` and `rotl32` their negated count in x1
+    // (`emitArm64Arith`).
+    | is Arith:
+      (if op.op == "+sat" or op.op == "-sat": armSpan(0, 4).bitOr(far) else: x01)
+    | is Compare: x01
+    // `mul` takes the high half of the product in x17.
+    | is Checked:
+      x01
+    | is Unary: x0
+    | is FloatArith: x01
+    | is FloatCompare: x01
+    | is FloatConvert: x0
+    // The condition in x17 where it is in its slot.
+    | is Select:
+      x01
+    | is Place: 0
+    | is Jump: 0
+    | is Branch: x0
+    // A call that keeps writes x30 alone, with its `bl`: its stub restores
+    // the rest (`emitArmKeepStub`).
+    | is Call:
+      (if op.keeps: armSet([30]) else: armCallerSaved(macos))
+    | is CallAddr: armCallerSaved(macos)
+    // An offset past 12 bits, or below 0, goes through x0 (`armAddress`).
+    | is Load:
+      x01
+    | is Store: x01
+    | is LoadAcquire: x01
+    | is StoreRelease: x01
+    | is CompareSwap: armSpan(0, 4).bitOr(far)
+    | is AtomicUpdate: armSpan(0, 4).bitOr(far)
+    // Past `zeroStores()` words, a loop through x2 and x3.
+    | is FrameAddr:
+      (if op.words <= zeroStores(): x0 else: armSet([0, 2, 3]).bitOr(far))
+    | is DataAddr: x0
+    // An item's offset past 12 bits goes through x1; the op does not say
+    // where its item lies.
+    | is ThreadAddr:
+      x01
+    | is FuncAddr: x0
+    // A constant count up to `unrolledCopy()` moves through x4 alone; the
+    // loop counts in x2 and x3.
+    | is CopyBytes:
+      (if unrolled(op.bytes) is int: armSet([0, 1, 4]).bitOr(far) else: armSpan(0, 4).bitOr(far))
+    // The addresses and count in x0 to x2, which step, and the words in
+    // x3 to x6.
+    | is EqualBytes:
+      armSpan(0, 6).bitOr(far)
+    // Each argument's register and the result in x0; on Linux the number
+    // in x8, and on macOS in x16, with x1 and x17, which `emitSvc` says
+    // Darwin's system calls may change.
+    | is Syscall:
+      args = armSpan(0, op.args.length().sub(1, saturate)).bitOr(x0)
+      if macos: args.bitOr(armSet([1])) else: args.bitOr(armSet([8]))
+    | is Asm: armCallerSaved(macos).bitOr(arm64Named(op))
+    | is PrintString: armCallerSaved(macos)
+    | is PrintBytes: armCallerSaved(macos)
+    | is PrintInt: armCallerSaved(macos)
+    | is PrintBool: armCallerSaved(macos)
+    // The worker and its limit in x16, the stack's room in x17
+    // (`emitArm64StackCheck`).
+    | is StackCheck:
+      far
+
+// The registers a value may be in between ops on arm64, in the order the allocator tries
+// them: first those a call may change, x2 to x15, then those a call keeps
+// (`armCalleeSaved`), which only a web live across a call-like op
+// (`Web.calls`) must take. x9 to x15 come first, as no call takes an argument in them; then
+// x8, which holds a Linux system call's number; then x7, x6 and x5, the
+// last arguments; then x2, x3 and x4, which more ops write (`arm64Clobbers`:
+// the atomics, `CopyBytes`, `+sat` and `-sat`, a long `FrameAddr`, a
+// `Syscall`'s arguments). x0 and x1 stay the ops' scratch, for operands
+// and results in slots. x16
+// and x17 carry far slots and outgoing arguments, and x18 is Darwin's.
+// x16 must stay unallocatable: branch relaxation overwrites it when a B
+// or BL is too far for a branch fixup.
+fn armAllocatable() -> List<int>:
+  [9, 10, 11, 12, 13, 14, 15, 8, 7, 6, 5, 2, 3, 4, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+
+// The registers of `armAllocatable()` that a call may change, x2 to x15,
+// as a set: bit n stands for x(n).
+fn armCallerUsable() -> int:
+  armSpan(2, 15)
+
+// The register a value an op reads or writes at x(`n`) would best be in:
+// x(`n`) itself, if a value may be in it, else -1.
+fn armHint(n: int) -> int:
+  if holds(armCallerUsable().bitOr(armCalleeSaved()), n): return n
+  -1
+
+// The hints of the webs that op `k` reads in `operands`, each into the
+// register of `regs` at its place, by number: a value read from the
+// register it must go into needs no move.
+fn armHintOperands(
+  mut hints: List<int>
+  ranges: LiveRanges
+  k: int
+  first: int
+  operands: List<Operand>
+  regs: List<int>
+):
+  let r = (ranges.read_at.get(k) ?: 0).add(first, saturate)
+  let i = 0
+  for operand in operands:
+    if operand is int:
+      reg = regs.get(i) ?: -1
+      hintWeb(mut hints, ranges.read_webs.get(r) ?: -1, armHint(reg))
+      now r = r.add(1, saturate)
+    now i = i.add(1, saturate)
+
+// The register an `Asm` op's use or result names, by number, or -1 where
+// it names none a value may be in.
+fn armNamed(name: str) -> int:
+  for n in armAllocatable():
+    if name == f'x${n}': return n
+  -1
+
+// The registers of the webs of the function whose `Enter` is op `from`
+// (allocate.lsc), on arm64, for macOS if `macos`, as for x86_64: a web live into
+// the `Enter`'s block stays in its slot; a web live across a call-like op (`Web.calls`; while
+// calls are counted by liveness, one whose interval only covers a call where its
+// value is dead counts none; past the pair budget, or where a pair's node
+// has no web, every call in the interval counts) may take only a register
+// a call keeps (`armCalleeSaved`), and any other a register of
+// `armAllocatable()`, each one that no op in its interval writes
+// (`arm64Clobbers`). Each web that a fixed-register op reads or writes, a
+// parameter, an argument, or an `Asm` op's use or result, prefers that
+// register, as a call's convention asks. The registers a call keeps that
+// the function's webs are in, or that its ops write, are the ones its
+// prologue saves (`Allocation.saved`). An `Asm` op that writes one of
+// those without naming it is refused (`arm64Undeclared`).
+pub fn arm64Allocation(ops: List<Op>, from: int, macos: bool) -> Allocation | CodegenError:
+  ranges = liveRanges(ops, from)!
+  order = armAllocatable()
+  callee = armCalleeSaved()
+  usable = armCallerUsable().bitOr(callee)
+  // The ops that write a register a value may be in: each by its place,
+  // and what it writes of those registers. A call-like op counts only the
+  // registers a call keeps that it writes, an `Asm` op's: a web live across
+  // it is in no other, and a web whose interval covers it while its value
+  // is dead there loses nothing the call changes. `changed` holds those an op writes, and
+  // `marked_before`, for each op, how many marked ops come before it.
+  mut marked: List<int> = []
+  mut marked_sets: List<int> = []
+  mut marked_before: List<int> = []
+  let changed = 0
+  mut hints = filled(ranges.webs.length(), -1)
+  args = [0, 1, 2, 3, 4, 5, 6, 7]
+  let k = 0
+  while k < ranges.count:
+    op = ops.get(from.add(k, saturate)) ?: break
+    if op is Asm: arm64Undeclared(op)!
+    clobbers = arm64Clobbers(op, macos)
+    now changed = changed.bitOr(clobbers.bitAnd(callee))
+    let set = clobbers.bitAnd(usable)
+    if callLike(op): now set = clobbers.bitAnd(callee)
+    now marked_before.push(marked.length())
+    if set != 0:
+      now marked.push(k)
+      now marked_sets.push(set)
+    if op:
+      | is Enter:
+        let p = 0
+        while p < op.params and p < 8:
+          web = ranges.write_webs.get((ranges.write_at.get(k) ?: 0).add(p, saturate)) ?: -1
+          hintWeb(mut hints, web, armHint(p))
+          now p = p.add(1, saturate)
+      | is Call: armHintOperands(mut hints, ranges, k, 0, op.args, args)
+      | is CallAddr:
+        skip = if op.target is int: 1 else: 0
+        armHintOperands(mut hints, ranges, k, skip, op.args, args)
+      | is Syscall: armHintOperands(mut hints, ranges, k, 0, op.args, args)
+      | is Asm:
+        mut values: List<Operand> = []
+        mut named: List<int> = []
+        for u in op.uses:
+          now values.push(u.value)
+          now named.push(armNamed(u.register))
+        armHintOperands(mut hints, ranges, k, 0, values, named)
+        let j = 0
+        for result in op.results:
+          web = ranges.write_webs.get((ranges.write_at.get(k) ?: 0).add(j, saturate)) ?: -1
+          hintWeb(mut hints, web, armNamed(result.register))
+          now j = j.add(1, saturate)
+      | else: pass
+    now k = k.add(1, saturate)
+  allowed = webRegisters(ranges, usable, callee, marked, marked_sets, marked_before, noReloading())
+  registers = linearScan(ranges, order, allowed, hints, [])
+  let saved = changed
+  for r in registers:
+    if holds(callee, r): now saved = saved.bitOr(1.shiftLeft(r, wrap))
+  Allocation(ranges: ranges, registers: registers, saved: saved)
+
+// `Arith` in its result's register (`armDst`), from its operands where
+// they are (`armSrc`): `b` as an immediate where the instruction takes
+// one (`+` and `-` of -4095 to 4095, `&`, `|` and `^` of a bitmask, and a
+// shift or rotation by a constant, by its count's low six bits, as by a
+// register), else from its register or x1. `+sat` and `-sat` compute in
+// x0 from x0 and x1, as their limit takes x3 and x4.
+fn emitArm64ArithIn(
+  mut code: Bytes
+  slots: Slots
+  op: Arith
+  w32: bool = false
+) -> null | CodegenError:
+  o = op.op
+  if o == "+sat" or o == "-sat":
+    armRead(mut code, slots, x(0), op.a)
+    armRead(mut code, slots, x(1), op.b)
+    emitArm64Arith(mut code, o, x(0), x(0), x(1))!
+    armWrite(mut code, slots, 0, op.dst, x(0))
+    return null
+  a = armSrc(mut code, slots, op.a, x(0))
+  res = armDst(slots, 0, x(0))
+  b = op.b
+  if b is Lit:
+    immediate = if w32:
+      armArithImm32(mut code, o, res, a, b.value)!
+    else:
+      armArithImm(mut code, o, res, a, b.value)!
+    if immediate:
+      armWrite(mut code, slots, 0, op.dst, res)
+      return null
+  if w32:
+    emitArm64Arith32(mut code, o, res, a, armSrc(mut code, slots, b, x(1)))!
+  else:
+    emitArm64Arith(mut code, o, res, a, armSrc(mut code, slots, b, x(1)))!
+  armWrite(mut code, slots, 0, op.dst, res)
+  null
+
+// Whether op `at` (`slots.at` in its function) is an `Arith` that
+// `emitArm64ArithIn` computes in 32 bits, on `w` registers, because the op
+// right after it is a `zx32` of its result into itself, as a `uint32`
+// result made to wrap is lowered (compiler/lsc2/lower_typed.lsc,
+// `canonical`): `+`, `-`, `*`, `&`, `|` and `^`, whose low 32 bits depend
+// only on their operands' low 32 bits, and `<<` by a constant from 1 to
+// 31. A write of a `w` register clears the high 32 bits, so the result is
+// the `zx32`'s, and the `zx32` emits nothing: one `mov w, w` fewer each,
+// as x86_64 does. Not a shift by more, which the 32-bit
+// form counts modulo 32, and not division or the saturating ops. And only
+// where both writes go to the same place (`writeRegister`): the allocator
+// gives each write a web of its own, and a call's argument hint or a call
+// the `zx32`'s value lives across can put them apart. With `--regalloc off` both writes are the same value's, in the
+// same slot or temporary.
+fn armZx32Fused(ops: List<Op>, slots: Slots, at: int) -> bool:
+  op = ops.get(at) ?: return false
+  if not (op is Arith): return false
+  o = op.op
+  let ok32 = o == "+" or o == "-" or o == "*" or o == "&" or o == "|" or o == "^"
+  if o == "<<":
+    b = op.b
+    if b is Lit: now ok32 = b.value >= 1 and b.value <= 31
+  if not ok32: return false
+  next = ops.get(at.add(1, saturate)) ?: return false
+  if not (next is Unary): return false
+  if next.op != "zx32" or next.dst != op.dst: return false
+  a = next.a
+  if not (a is int) or a != op.dst: return false
+  if not slots.on: return true
+  k = slots.at
+  writeRegister(slots.alloc, k, 0) == writeRegister(slots.alloc, k.add(1, saturate), 0)
+
+// `armArithImm` in 32 bits (`armZx32Fused`): `res` becomes the low 32 bits
+// of `a` `o` `value`, zero-extended, with `value` as an immediate where the
+// 32-bit instruction takes it; false where it does not, and nothing is
+// written.
+fn armArithImm32(
+  mut code: Bytes
+  o: str
+  res: arm64.Reg
+  a: arm64.Reg
+  value: int
+) -> bool | CodegenError:
+  if o == "<<":
+    if value >= 1 and value <= 31:
+      arm64.lslImm32(mut code, res, a, value)
+      return true
+    return false
+  if o == "+" or o == "-":
+    if value >= 0 and value <= 4095:
+      if o == "+":
+        arm64.addImm32(mut code, res, a, value, false)
+      else:
+        arm64.subImm32(mut code, res, a, value, false)
+      return true
+    if value >= -4095 and value < 0:
+      minus = 0.sub(value, saturate)
+      if minus >= 1 and minus <= 4095:
+        if o == "+":
+          arm64.subImm32(mut code, res, a, minus, false)
+        else:
+          arm64.addImm32(mut code, res, a, minus, false)
+        return true
+    return false
+  if (o == "&" or o == "|" or o == "^") and arm64.bitmask32(value) is arm64.Bitmask:
+    if:
+      | o == "&": encoded(arm64.andImm32(mut code, res, a, value))!
+      | o == "|": encoded(arm64.orrImm32(mut code, res, a, value))!
+      | else: encoded(arm64.eorImm32(mut code, res, a, value))!
+    return true
+  false
+
+// `emitArm64Arith` in 32 bits (`armZx32Fused`), for the ops that
+// `armZx32Fused` takes: `res` becomes the low 32 bits of `a` `o` `b`,
+// zero-extended. (`<<` reaches here only by a constant, which
+// `armArithImm32` takes.)
+fn emitArm64Arith32(
+  mut code: Bytes
+  o: str
+  res: arm64.Reg
+  a: arm64.Reg
+  b: arm64.Reg
+) -> null | CodegenError:
+  if:
+    | o == "+": arm64.addReg32(mut code, res, a, b)
+    | o == "-": arm64.subReg32(mut code, res, a, b)
+    | o == "*": arm64.mul32(mut code, res, a, b)
+    | o == "&": arm64.andReg32(mut code, res, a, b)
+    | o == "|": arm64.orrReg32(mut code, res, a, b)
+    | o == "^": arm64.eorReg32(mut code, res, a, b)
+    | else: return unknownOp("32-bit arithmetic", o)
+  null
+
+// `res` becomes `a` `o` `value` with `value` as an immediate, where the
+// instruction takes it as one (`emitArm64ArithIn`); false where it does
+// not, and nothing is written.
+fn armArithImm(
+  mut code: Bytes
+  o: str
+  res: arm64.Reg
+  a: arm64.Reg
+  value: int
+) -> bool | CodegenError:
+  if shiftOp(o):
+    count = value.bitAnd(63)
+    if count >= 0 and count <= 63:
+      emitArm64ShiftImm(mut code, o, res, a, count)!
+      return true
+    return false
+  if o == "+" or o == "-":
+    if value >= 0 and value <= 4095:
+      if o == "+":
+        arm64.addImm(mut code, res, a, value, false)
+      else:
+        arm64.subImm(mut code, res, a, value, false)
+      return true
+    if value >= -4095 and value < 0:
+      minus = 0.sub(value, saturate)
+      if minus >= 1 and minus <= 4095:
+        if o == "+":
+          arm64.subImm(mut code, res, a, minus, false)
+        else:
+          arm64.addImm(mut code, res, a, minus, false)
+        return true
+    return false
+  if (o == "&" or o == "|" or o == "^") and arm64.bitmask(value) is arm64.Bitmask:
+    if:
+      | o == "&": encoded(arm64.andImm(mut code, res, a, value))!
+      | o == "|": encoded(arm64.orrImm(mut code, res, a, value))!
+      | else: encoded(arm64.eorImm(mut code, res, a, value))!
+    return true
+  false
+
+// `Arith` `o`: `res` becomes `a` `o` `b`. Each instruction reads its
+// operands before it writes `res`, so `res` may be `a`'s or `b`'s register.
+// `%` and `%u` take the quotient in x17, and `rotl` and `rotl32` negate
+// their count into x1, which `a` never is. The shifts by a register count by its low
+// six bits, as the ops' shifts do. `+sat` and `-sat`, from x0 and x1 into
+// x0 (`emitArm64ArithIn`), first make x3 the limit: `int`'s maximum,
+// exclusive-or x0's sign spread over all 64 bits; a `csel` takes it when
+// the result overflowed.
+fn emitArm64Arith(
+  mut code: Bytes
+  o: str
+  res: arm64.Reg
+  a: arm64.Reg
+  b: arm64.Reg
+) -> null | CodegenError:
+  if o == "+":
+    arm64.addReg(mut code, res, a, b)
+  elif o == "-":
+    arm64.subReg(mut code, res, a, b)
+  elif o == "*":
+    arm64.mul(mut code, res, a, b)
+  elif o == "^":
+    arm64.eorReg(mut code, res, a, b)
+  elif o == "&":
+    arm64.andReg(mut code, res, a, b)
+  elif o == "|":
+    arm64.orrReg(mut code, res, a, b)
+  elif o == "<<":
+    arm64.lslReg(mut code, res, a, b)
+  elif o == ">>":
+    arm64.asrReg(mut code, res, a, b)
+  elif o == ">>>":
+    arm64.lsrReg(mut code, res, a, b)
+  elif o == "rotl":
+    // Left by n is right by -n, mod 64.
+    arm64.neg(mut code, x(1), b)
+    arm64.rorReg(mut code, res, a, x(1))
+  elif o == "rotl32":
+    // The same in 32 bits: right by -n, mod 32.
+    arm64.neg(mut code, x(1), b)
+    arm64.rorReg32(mut code, res, a, x(1))
+  elif o == "/":
+    arm64.sdiv(mut code, res, a, b)
+  elif o == "%":
+    // a - (a / b) * b.
+    arm64.sdiv(mut code, x(17), a, b)
+    arm64.msub(mut code, res, x(17), b, a)
+  elif o == "/u":
+    arm64.udiv(mut code, res, a, b)
+  elif o == "%u":
+    arm64.udiv(mut code, x(17), a, b)
+    arm64.msub(mut code, res, x(17), b, a)
+  elif o == "+sat" or o == "-sat":
+    arm64.asrImm(mut code, x(3), x(0), 63)
+    arm64.movImm(mut code, x(4), 9223372036854775807)
+    arm64.eorReg(mut code, x(3), x(3), x(4))
+    if o == "+sat":
+      arm64.addsReg(mut code, x(0), x(0), x(1))
+    else:
+      arm64.subsReg(mut code, x(0), x(0), x(1))
+    arm64.csel(mut code, x(0), x(3), x(0), arm64.ccVs())
+  else:
+    return unknownOp("arithmetic", o)
+  null
+
+// `res` becomes `a` shifted or rotated by `count`, a constant, as
+// `emitArm64Arith` does by a register: `lsl`, `asr` or `lsr` with the
+// count as an immediate. A rotation left by n is `ror` by 64 - n, mod 64,
+// as an immediate too (`extr`). `rotl32` is `ror w` by 32 - n, mod 32
+// (`rorImm32`).
+fn emitArm64ShiftImm(
+  mut code: Bytes
+  op: str
+  res: arm64.Reg
+  a: arm64.Reg
+  count: int in 0..63
+) -> null | CodegenError:
+  if:
+    | op == "<<": arm64.lslImm(mut code, res, a, count)
+    | op == ">>": arm64.asrImm(mut code, res, a, count)
+    | op == ">>>": arm64.lsrImm(mut code, res, a, count)
+    | op == "rotl": arm64.rorImm(mut code, res, a, (64 - count) % 64)
+    | op == "rotl32": arm64.rorImm32(mut code, res, a, (32 - count % 32) % 32)
+    | else: return unknownOp("shift", op)
+  null
+
+fn d(n: int in 0..31) -> arm64.FReg:
+  arm64.freg(n)
+
+// `FloatArith`: d0 becomes d0 `op` d1 (s0 and s1 for float32), in that
+// order. With two quiet NaNs arm64 keeps the first's, as x86_64 does; with
+// a signaling NaN it keeps the first signaling one, quieted, where x86_64
+// keeps the first operand's whatever the second is.
+fn emitArm64FloatArith(mut code: Bytes, op: str, wide: bool) -> null | CodegenError:
+  if op == "+":
+    arm64.fadd(mut code, d(0), d(0), d(1), wide)
+  elif op == "-":
+    arm64.fsub(mut code, d(0), d(0), d(1), wide)
+  elif op == "*":
+    arm64.fmul(mut code, d(0), d(0), d(1), wide)
+  elif op == "/":
+    arm64.fdiv(mut code, d(0), d(0), d(1), wide)
+  else:
+    return unknownOp("float arithmetic", op)
+  null
+
+// The condition after `fcmp` that `op` holds for, as IEEE 754 compares
+// (float.lsc, `fcmp`): `!=` is NE, which an unordered compare sets, and
+// the rest hold only when ordered, as LLVM picks them for `fcmp oeq`,
+// `olt`, `ole`, `ogt` and `oge`.
+fn floatCompareCond(op: str) -> arm64.Cond | CodegenError:
+  if:
+    | op == "==": arm64.ccEq()
+    | op == "!=": arm64.ccNe()
+    | op == "<": arm64.ccMi()
+    | op == "<=": arm64.ccLs()
+    | op == ">": arm64.ccGt()
+    | op == ">=": arm64.ccGe()
+    | else: unknownOp("float comparison", op)
+
+// `FloatConvert`: x0 becomes `op` of x0, through d0 (s0 for a float32). A
+// float32's bits come out of `fmov w0, s0`, with zeros above. `scvtf` and
+// `ucvtf` round a 64-bit integer to nearest even, and `fcvtzs` and
+// `fcvtzu` go toward zero and saturate, giving 0 for NaN, as LLVM's
+// `fptosi.sat` and `fptoui.sat` do.
+fn emitArm64FloatConvert(mut code: Bytes, op: str) -> null | CodegenError:
+  f = d(0)
+  if op == "sqrt64" or op == "sqrt32":
+    wide = op == "sqrt64"
+    arm64.fmovToFloat(mut code, f, x(0), wide)
+    arm64.fsqrt(mut code, f, f, wide)
+    arm64.fmovToGeneral(mut code, x(0), f, wide)
+  elif op == "f32>f64":
+    arm64.fmovToFloat(mut code, f, x(0), false)
+    arm64.fcvtWiden(mut code, f, f)
+    arm64.fmovToGeneral(mut code, x(0), f, true)
+  elif op == "f64>f32":
+    arm64.fmovToFloat(mut code, f, x(0), true)
+    arm64.fcvtNarrow(mut code, f, f)
+    arm64.fmovToGeneral(mut code, x(0), f, false)
+  elif op == "s>f64" or op == "s>f32":
+    wide = op == "s>f64"
+    arm64.scvtf(mut code, f, x(0), wide)
+    arm64.fmovToGeneral(mut code, x(0), f, wide)
+  elif op == "u>f64" or op == "u>f32":
+    wide = op == "u>f64"
+    arm64.ucvtf(mut code, f, x(0), wide)
+    arm64.fmovToGeneral(mut code, x(0), f, wide)
+  elif op == "f64>s" or op == "f32>s":
+    wide = op == "f64>s"
+    arm64.fmovToFloat(mut code, f, x(0), wide)
+    arm64.fcvtzs(mut code, x(0), f, wide)
+  elif op == "f64>u" or op == "f32>u":
+    wide = op == "f64>u"
+    arm64.fmovToFloat(mut code, f, x(0), wide)
+    arm64.fcvtzu(mut code, x(0), f, wide)
+  else:
+    return unknownOp("float conversion", op)
+  null
+
+// Compares x0 with `value`, through x9: for the error numbers the kernel
+// returns, such as -4 (EINTR) and -11 (EAGAIN).
+fn compareErrno(mut code: Bytes, value: int):
+  arm64.movImm(mut code, x(9), value)
+  arm64.cmpReg(mut code, x(0), x(9))
+
+// `rd` becomes the thread pointer: TPIDR_EL0 on Linux, TPIDRRO_EL0 on
+// macOS, and on bare metal TPIDR_EL1, the core's block, which the boot
+// stub and runtime/tasks.lsc's `startCore` set (op0 3, op1 0, CRn 13,
+// CRm 0, op2 4).
+fn armThreadPointer(g: Arm64, mut code: Bytes, rd: arm64.Reg):
+  if g.bare:
+    arm64.mrs(mut code, rd, arm64.SystemRegister(op0: 3, op1: 0, crn: 13, crm: 0, op2: 4))
+  elif g.macos:
+    arm64.mrs(mut code, rd, arm64.tpidrroEl0())
+  else:
+    arm64.mrsTpidr(mut code, rd)
+
+// On bare metal, the label of the boot stub's `lscbare_console_write`
+// among `entries`, the functions' labels: function `c.stub_from + k` is
+// the stub's `c.stub_functions[k]` (`Code.stub_functions`). Null for
+// other code, or where the program calls no stub routine of that name.
+fn bareStubLabel(c: Code, entries: List<arm64.Label>, symbol: str) -> arm64.Label | null:
+  if not c.bare: return null
+  let k = 0
+  for name in c.stub_functions:
+    if name == symbol: return entries.get(c.stub_from.add(k, saturate))
+    now k = k.add(1, saturate)
+  null
+
+// On bare metal, the `[irq]` functions of `c`, by index (`Code.bare_irq`).
+fn bareIrqSet(c: Code) -> Map<int, bool>:
+  mut set = Map<int, bool>()
+  if not c.bare: return set
+  for index in c.bare_irq:
+    now set[index] = true
+  set
+
+// The bound of an `[irq]` function's frame, before its `Enter`
+// takes `stack` bytes, the frame record's included, and before it
+// stores anything: where sp less `stack` is below this core's
+// bound, the word at TPIDR_EL1 + 56 (the exception stack's bottom
+// + 1,024, or `osCore`'s scheduler stack's), or where `stack` is
+// past sp, it calls the stub's `lscbare_panic` with "exception
+// stack exhausted", with sp as the caller left it, which the bound
+// before it checked. It reads and writes only x16 and x17, which a
+// call may change and no parameter is in, and x0 and x30 on the
+// way to the panic, which never returns. A `stack` of any size
+// goes through x17. The load of the bound is one 8-byte `ldr`.
+fn emitArm64ExceptionBound(
+  g: Arm64
+  mut code: Bytes
+  mut labels: arm64.Labels
+  stack: int
+) -> null | CodegenError | arm64.LabelError:
+  panic = g.panic ?: return missing("the boot stub's `lscbare_panic`")
+  text = g.exhausted ?: return missing("the text of an exhausted exception stack")
+  exhausted = now labels.fresh()
+  room = now labels.fresh()
+  arm64.movSp(mut code, x(16), arm64.sp())
+  arm64.movImm(mut code, x(17), stack)
+  arm64.subsReg(mut code, x(16), x(16), x(17))
+  arm64.bcondTo(mut code, mut labels, arm64.ccLo(), exhausted)!
+  armThreadPointer(g, mut code, x(17))
+  arm64.ldrImm(mut code, x(17), x(17), 7)
+  arm64.cmpReg(mut code, x(16), x(17))
+  arm64.bcondTo(mut code, mut labels, arm64.ccHs(), room)!
+  arm64.placeHere(code, mut labels, exhausted)!
+  arm64.adrpTo(mut code, mut labels, x(0), text)!
+  arm64.addLo12To(mut code, mut labels, x(0), x(0), text)!
+  arm64.blTo(mut code, mut labels, panic)!
+  arm64.placeHere(code, mut labels, room)!
+  null
+
+// `_start`: sets the main thread's thread pointer, in a program with
+// thread-locals; ignores SIGPIPE, calls `main` and exits with its status.
+fn emitArm64Start(
+  g: Arm64
+  mut code: Bytes
+  mut labels: arm64.Labels
+  c: Code
+) -> null | CodegenError | arm64.LabelError:
+  // On macOS, dyld calls `main` as C does, with argv in x1 (dyld's
+  // dyldMain.cpp, `start`). argv points just past argc on the stack the
+  // process started with (dyld's `KernelArgs`), so argv less 8 is that
+  // stack, as Linux gives it. x10 keeps it across the system calls.
+  if g.macos:
+    // `Code.first`, the keychain unit's `lsc_keychain_start`, runs before
+    // anything else, while the main thread still holds what dyld gave it
+    // (runtime/keychain.lsc), as the Rust lsc's `main`
+    // called it first. x19, which it keeps as a callee must,
+    // holds the stack meanwhile. `_start` never returns, so
+    // the x19 and x30 of dyld's call are not kept.
+    if c.first >= 0:
+      first = g.entries.get(c.first) ?: return missing("the function `_start` calls first")
+      arm64.subImm(mut code, x(19), x(1), 8, false)
+      arm64.blTo(mut code, mut labels, first)!
+      arm64.movReg(mut code, x(10), x(19))
+    else:
+      arm64.subImm(mut code, x(10), x(1), 8, false)
+  // The thread pointer becomes the address of the main thread's control
+  // block: tpidr_el0 on Linux; on macOS tpidrro_el0, which only the
+  // kernel writes, through the arm64 platform call (x16 0x80000000) with
+  // x3 2, libsyscall's `_thread_set_tsd_base`, as runtime/darwin.lsc's
+  // `lsc.thread_block_set` points each thread it starts at its block.
+  // The block
+  // is zeros, as every thread-local starts at 0.
+  tcb = g.tcb
+  if tcb is arm64.Label:
+    if g.macos:
+      arm64.adrpTo(mut code, mut labels, x(0), tcb)!
+      arm64.addLo12To(mut code, mut labels, x(0), x(0), tcb)!
+      arm64.movImm(mut code, x(3), darwin.platformSetTsdBase())
+      arm64.movImm(mut code, x(16), darwin.platformCall())
+      arm64.svc(mut code, 128)
+    else:
+      arm64.adrpTo(mut code, mut labels, x(9), tcb)!
+      arm64.addLo12To(mut code, mut labels, x(9), x(9), tcb)!
+      arm64.msrTpidr(mut code, x(9))
+  // rt_sigaction(SIGPIPE, &{handler: SIG_IGN}, NULL, 8): the kernel's
+  // sigaction is the handler, the flags, the restorer and the mask. On
+  // macOS, sigaction(SIGPIPE, &{handler: SIG_IGN}, NULL): the same 32
+  // bytes are a `struct __sigaction` of SIG_IGN, and x3 goes unread.
+  arm64.subImm(mut code, arm64.sp(), arm64.sp(), 32, false)
+  arm64.movz(mut code, x(9), 1, 0)
+  encoded(arm64.stp(mut code, x(9), arm64.xzr(), arm64.sp(), 0))!
+  encoded(arm64.stp(mut code, arm64.xzr(), arm64.xzr(), arm64.sp(), 2))!
+  arm64.movz(mut code, x(0), 13, 0)
+  arm64.movSp(mut code, x(1), arm64.sp())
+  arm64.movz(mut code, x(2), 0, 0)
+  arm64.movz(mut code, x(3), 8, 0)
+  emitSvc(g, mut code, mut labels, 134, darwin.sigaction())!
+  arm64.addImm(mut code, arm64.sp(), arm64.sp(), 32, false)
+  // `main` takes the stack the process started with, as on x86_64
+  // (target_x86_64.lsc, `emitStart`).
+  if g.macos:
+    arm64.movReg(mut code, x(0), x(10))
+  else:
+    arm64.movSp(mut code, x(0), arm64.sp())
+  entry = g.entries.get(c.main) ?: return missing("`main`")
+  arm64.blTo(mut code, mut labels, entry)!
+  if not c.status: arm64.movz(mut code, x(0), 0, 0)
+  // exit_group(status), or, on macOS, exit(status).
+  emitSvc(g, mut code, mut labels, 94, darwin.exit())!
+  null
+
+// `writeAll`: writes x2 bytes from x1 to standard output. A system call
+// changes only x0 on Linux; on macOS it may change x1 too, which x10
+// keeps.
+fn emitArm64WriteAll(
+  g: Arm64
+  mut code: Bytes
+  mut labels: arm64.Labels
+) -> null | CodegenError | arm64.LabelError:
+  again = now labels.fresh()
+  wait = now labels.fresh()
+  failed = now labels.fresh()
+  done = now labels.fresh()
+  arm64.placeHere(code, mut labels, g.write_all)!
+  // On bare metal, the boot stub's `lscbare_console_write(x0 data, x1
+  // length)` writes every byte to the UART and returns to `writeAll`'s
+  // caller; it uses only x0 to x15 and no stack (runtime/boot-aarch64.s).
+  if g.bare:
+    console = g.console ?: return missing("the boot stub's `lscbare_console_write`")
+    arm64.movReg(mut code, x(0), x(1))
+    arm64.movReg(mut code, x(1), x(2))
+    arm64.bTo(mut code, mut labels, console)!
+    return null
+  arm64.placeHere(code, mut labels, again)!
+  arm64.cmpImm(mut code, x(2), 0)
+  arm64.bcondTo(mut code, mut labels, arm64.ccLe(), done)!
+  // write(1, x1, x2).
+  arm64.movz(mut code, x(0), 1, 0)
+  if g.macos: arm64.movReg(mut code, x(10), x(1))
+  emitSvc(g, mut code, mut labels, 64, darwin.write())!
+  if g.macos: arm64.movReg(mut code, x(1), x(10))
+  // EINTR: write again. EAGAIN (11 on Linux, 35 on macOS): wait, then
+  // write again.
+  compareErrno(mut code, -4)
+  arm64.bcondTo(mut code, mut labels, arm64.ccEq(), again)!
+  compareErrno(mut code, if g.macos: -35 else: -11)
+  arm64.bcondTo(mut code, mut labels, arm64.ccEq(), wait)!
+  // Another error, or no progress: stop, with the error in x0.
+  arm64.cmpImm(mut code, x(0), 0)
+  arm64.bcondTo(mut code, mut labels, arm64.ccLe(), failed)!
+  arm64.addReg(mut code, x(1), x(1), x(0))
+  arm64.subReg(mut code, x(2), x(2), x(0))
+  arm64.bTo(mut code, mut labels, again)!
+  // ppoll(&{fd: 1, events: POLLOUT}, 1, NULL, NULL, 0), or, on macOS,
+  // poll(&{fd: 1, events: POLLOUT}, 1, -1); a pollfd is 8 bytes on both.
+  // x10 and x11 keep x1 and x2.
+  arm64.placeHere(code, mut labels, wait)!
+  arm64.movReg(mut code, x(10), x(1))
+  arm64.movReg(mut code, x(11), x(2))
+  arm64.movImm(mut code, x(9), 17179869185)
+  encoded(arm64.strPre(mut code, x(9), arm64.sp(), -16))!
+  arm64.movSp(mut code, x(0), arm64.sp())
+  arm64.movz(mut code, x(1), 1, 0)
+  if g.macos:
+    arm64.movImm(mut code, x(2), -1)
+  else:
+    arm64.movz(mut code, x(2), 0, 0)
+    arm64.movz(mut code, x(3), 0, 0)
+    arm64.movz(mut code, x(4), 0, 0)
+  emitSvc(g, mut code, mut labels, 73, darwin.poll())!
+  arm64.addImm(mut code, arm64.sp(), arm64.sp(), 16, false)
+  arm64.movReg(mut code, x(1), x(10))
+  arm64.movReg(mut code, x(2), x(11))
+  // Ready, or interrupted: write again. Another error: stop, with no
+  // error of the write's.
+  compareErrno(mut code, -4)
+  arm64.bcondTo(mut code, mut labels, arm64.ccEq(), again)!
+  arm64.cmpImm(mut code, x(0), 0)
+  arm64.bcondTo(mut code, mut labels, arm64.ccGt(), again)!
+  arm64.movz(mut code, x(0), 0, 0)
+  // The rest is lost: `Code.write_failed(1, x0)` records it for the exit
+  // status, in a frame record of its own, as this is a leaf otherwise.
+  arm64.placeHere(code, mut labels, failed)!
+  recorder = g.write_failed
+  if recorder is arm64.Label:
+    encoded(arm64.stpPre(mut code, x(29), x(30), arm64.sp(), -2))!
+    arm64.movReg(mut code, x(1), x(0))
+    arm64.movz(mut code, x(0), 1, 0)
+    arm64.blTo(mut code, mut labels, recorder)!
+    encoded(arm64.ldpPost(mut code, x(29), x(30), arm64.sp(), 2))!
+  arm64.placeHere(code, mut labels, done)!
+  arm64.ret(mut code, x(30))
+  null
+
+// `printBool`: prints x0, 0 or 1, as `false` or `true`.
+fn emitArm64PrintBool(
+  g: Arm64
+  mut code: Bytes
+  mut labels: arm64.Labels
+) -> null | arm64.LabelError:
+  no = now labels.fresh()
+  arm64.placeHere(code, mut labels, g.print_bool)!
+  arm64.cbzTo(mut code, mut labels, x(0), no)!
+  arm64.adrpTo(mut code, mut labels, x(1), g.true_text)!
+  arm64.addLo12To(mut code, mut labels, x(1), x(1), g.true_text)!
+  arm64.movz(mut code, x(2), 5, 0)
+  arm64.bTo(mut code, mut labels, g.write_all)!
+  arm64.placeHere(code, mut labels, no)!
+  arm64.adrpTo(mut code, mut labels, x(1), g.false_text)!
+  arm64.addLo12To(mut code, mut labels, x(1), x(1), g.false_text)!
+  arm64.movz(mut code, x(2), 6, 0)
+  arm64.bTo(mut code, mut labels, g.write_all)
+
+// `printInt`: prints x0 in decimal. It divides a value that is zero or
+// negative, so `int`'s minimum needs no negation; `sdiv` and `msub` then
+// leave each digit, negated. The digits go into a 32-byte buffer above the
+// frame record, last digit first, from the buffer's end: x3 walks it down.
+fn emitArm64PrintInt(
+  g: Arm64
+  mut code: Bytes
+  mut labels: arm64.Labels
+) -> null | CodegenError | arm64.LabelError:
+  digit = now labels.fresh()
+  unsigned = now labels.fresh()
+  arm64.placeHere(code, mut labels, g.print_int)!
+  encoded(arm64.stpPre(mut code, x(29), x(30), arm64.sp(), -6))!
+  arm64.movSp(mut code, x(29), arm64.sp())
+  arm64.addImm(mut code, x(3), arm64.sp(), 48, false)
+  arm64.movz(mut code, x(9), 10, 0)
+  arm64.subImm(mut code, x(3), x(3), 1, false)
+  arm64.strbImm(mut code, x(9), x(3), 0)
+  // x5 keeps the value, for its sign; x0 becomes -|x0|.
+  arm64.movReg(mut code, x(5), x(0))
+  arm64.cmpImm(mut code, x(0), 0)
+  arm64.neg(mut code, x(6), x(0))
+  arm64.csel(mut code, x(0), x(0), x(6), arm64.ccLt())
+  arm64.movz(mut code, x(7), 10, 0)
+  arm64.movz(mut code, x(10), 48, 0)
+  arm64.placeHere(code, mut labels, digit)!
+  // x6 is x0 / 10, and x9 the digit, `0` minus x0's remainder.
+  arm64.sdiv(mut code, x(6), x(0), x(7))
+  arm64.msub(mut code, x(9), x(6), x(7), x(0))
+  arm64.subReg(mut code, x(9), x(10), x(9))
+  arm64.subImm(mut code, x(3), x(3), 1, false)
+  arm64.strbImm(mut code, x(9), x(3), 0)
+  arm64.movReg(mut code, x(0), x(6))
+  arm64.cbnzTo(mut code, mut labels, x(0), digit)!
+  arm64.cmpImm(mut code, x(5), 0)
+  arm64.bcondTo(mut code, mut labels, arm64.ccGe(), unsigned)!
+  arm64.movz(mut code, x(9), 45, 0)
+  arm64.subImm(mut code, x(3), x(3), 1, false)
+  arm64.strbImm(mut code, x(9), x(3), 0)
+  arm64.placeHere(code, mut labels, unsigned)!
+  arm64.movReg(mut code, x(1), x(3))
+  arm64.addImm(mut code, x(2), arm64.sp(), 48, false)
+  arm64.subReg(mut code, x(2), x(2), x(3))
+  arm64.blTo(mut code, mut labels, g.write_all)!
+  encoded(arm64.ldpPost(mut code, x(29), x(30), arm64.sp(), 6))!
+  arm64.ret(mut code, x(30))
+  null
+
+// `printLine`: prints the x2 bytes at x1, then a line feed, as x86_64's
+// `printLine` does: a text of up to `printLineLimit()` (1,023) bytes is
+// copied, as `CopyBytes` copies, into a 1,024-byte buffer below the frame
+// record, with the line feed after it, and written whole by one
+// `writeAll`; a longer one is written as it is, and then the line feed,
+// the last byte of `true\n`. x0 walks the buffer, x3 counts, x4 carries
+// each word or byte, and x5 keeps the length. It takes 1,056 bytes of
+// stack: the frame record, the buffer and `writeAll`'s `pollfd`.
+fn emitArm64PrintLine(
+  g: Arm64
+  mut code: Bytes
+  mut labels: arm64.Labels
+) -> null | CodegenError | arm64.LabelError:
+  long = now labels.fresh()
+  words = now labels.fresh()
+  tail = now labels.fresh()
+  next = now labels.fresh()
+  done = now labels.fresh()
+  limit = printLineLimit()
+  if limit < 0 or limit > 1023:
+    return CodegenError(
+      message: f'arm64 `printLine` has no 1,024-byte buffer for a limit of ${limit}'
+    )
+  arm64.placeHere(code, mut labels, g.print_line)!
+  encoded(arm64.stpPre(mut code, x(29), x(30), arm64.sp(), -2))!
+  arm64.movSp(mut code, x(29), arm64.sp())
+  arm64.cmpImm(mut code, x(2), limit)
+  arm64.bcondTo(mut code, mut labels, arm64.ccHi(), long)!
+  arm64.subImm(mut code, arm64.sp(), arm64.sp(), 1024, false)
+  arm64.movSp(mut code, x(0), arm64.sp())
+  arm64.movReg(mut code, x(5), x(2))
+  arm64.lsrImm(mut code, x(3), x(2), 3)
+  arm64.cbzTo(mut code, mut labels, x(3), tail)!
+  arm64.placeHere(code, mut labels, words)!
+  encoded(arm64.ldrPost(mut code, x(4), x(1), 8))!
+  encoded(arm64.strPost(mut code, x(4), x(0), 8))!
+  arm64.subImm(mut code, x(3), x(3), 1, false)
+  arm64.cbnzTo(mut code, mut labels, x(3), words)!
+  arm64.placeHere(code, mut labels, tail)!
+  encoded(arm64.andImm(mut code, x(2), x(2), 7))!
+  arm64.movz(mut code, x(3), 0, 0)
+  arm64.cbzTo(mut code, mut labels, x(2), done)!
+  arm64.placeHere(code, mut labels, next)!
+  arm64.ldrbIndexed(mut code, x(4), x(1), x(3))
+  arm64.strbIndexed(mut code, x(4), x(0), x(3))
+  arm64.addImm(mut code, x(3), x(3), 1, false)
+  arm64.cmpReg(mut code, x(3), x(2))
+  arm64.bcondTo(mut code, mut labels, arm64.ccLo(), next)!
+  arm64.placeHere(code, mut labels, done)!
+  arm64.movz(mut code, x(4), 10, 0)
+  arm64.strbIndexed(mut code, x(4), x(0), x(3))
+  arm64.movSp(mut code, x(1), arm64.sp())
+  arm64.addImm(mut code, x(2), x(5), 1, false)
+  arm64.blTo(mut code, mut labels, g.write_all)!
+  arm64.addImm(mut code, arm64.sp(), arm64.sp(), 1024, false)
+  encoded(arm64.ldpPost(mut code, x(29), x(30), arm64.sp(), 2))!
+  arm64.ret(mut code, x(30))
+  // The text, then the line feed.
+  arm64.placeHere(code, mut labels, long)!
+  arm64.blTo(mut code, mut labels, g.write_all)!
+  arm64.adrpTo(mut code, mut labels, x(1), g.true_text)!
+  arm64.addLo12To(mut code, mut labels, x(1), x(1), g.true_text)!
+  arm64.addImm(mut code, x(1), x(1), 4, false)
+  arm64.movz(mut code, x(2), 1, 0)
+  encoded(arm64.ldpPost(mut code, x(29), x(30), arm64.sp(), 2))!
+  arm64.bTo(mut code, mut labels, g.write_all)!
+  null
+
+// The code and data of `c` for an arm64 target, before `link`: each data
+// label with its offset in the data, and the thread-local image, if any.
+// lsc2's `--timings` times the two apart (`arm64Linked`).
+pub struct Arm64Image:
+  code: Bytes
+  data: Bytes
+  labels: arm64.Labels
+  placements: List<(arm64.Label, int)>
+  tls: elf.Tls | null
+  // Each function's entry label and each of `Code.data`'s labels, by
+  // index, for a link that places some itself: the bare-metal image places
+  // the boot stub's routines and words there (compiler/lsc2/image.lsc).
+  entries: List<arm64.Label> = []
+  items: List<arm64.Label> = []
+  // On macOS, the libraries past libSystem that the program loads and the
+  // symbols it imports from them, each with its word's offset in `data`
+  // (`Code.imports`; compiler/macho, `importing`).
+  libraries: List<str> = []
+  imports: List<macho.Import> = []
+
+// The code and data of `c`, for macOS if `macos`, else for Linux, with
+// values in registers where `regalloc` holds, as in `arm64Executable`:
+// its ops encoded one after another.
+pub fn arm64Image(
+  c: Code
+  macos: bool
+  regalloc: bool
+) -> Arm64Image | CodegenError | arm64.LabelError:
+  start = arm64Start(c, macos)!
+  mut code = start.code
+  mut labels = start.labels
+  emitArm64Range(start.g, c, 0, c.ops.length(), regalloc, mut code, mut labels)!
+  // Its size is final once each branch reaches its label (`arm64.relax`).
+  _ = arm64.relax(mut code, mut labels)!
+  Arm64Image(
+    code: code
+    data: start.data
+    labels: labels
+    placements: start.placements
+    tls: start.tls
+    entries: start.g.entries
+    items: start.g.data
+    libraries: start.libraries
+    imports: start.imports
+  )
+
+// What every function's code shares, made before any op is encoded: the
+// labels of the functions' entries, the ops' labels, the data, the strings
+// and the preamble's routines; the preamble's code; and the data with its
+// labels' places, and on macOS its imports (`Arm64Image`). Encoding in
+// parts starts each part from it (`arm64Part`), as x86_64's does
+// (`X86Start`).
+pub struct Arm64Start:
+  g: Arm64
+  code: Bytes
+  labels: arm64.Labels
+  data: Bytes
+  placements: List<(arm64.Label, int)>
+  tls: elf.Tls | null
+  libraries: List<str> = []
+  imports: List<macho.Import> = []
+
+// The code of a run of ops, encoded into a buffer of its own: its offsets
+// count from the buffer's start, and the labels it made follow its
+// `Arm64Start`'s (`arm64.joinLabels`).
+pub struct Arm64Part:
+  code: Bytes
+  labels: arm64.Labels
+
+// Ops `first` to `end` of `c` as one part. `first` is 0 or the place of an
+// `Enter`, so the part starts where the serial walk would start a frame
+// (`codegen.x86Parts` cuts the ops for either target), and the part's
+// words are the serial walk's: every instruction is one word, and every
+// branch, call and address is a fixup that `link` fills, so no word
+// depends on where it sits.
+pub fn arm64Part(
+  start: Arm64Start
+  c: Code
+  first: int
+  end: int
+  regalloc: bool
+) -> Arm64Part | CodegenError | arm64.LabelError:
+  mut code = Bytes.withCapacity(4096)
+  mut labels = arm64.partLabels(start.labels)
+  emitArm64Range(start.g, c, first, end, regalloc, mut code, mut labels)!
+  Arm64Part(code: code, labels: labels)
+
+// `start`'s code with `parts` after it, in order, and their labels joined:
+// the image `arm64Image` makes, byte for byte, where the parts are `c`'s
+// ops in order.
+pub fn arm64Joined(start: Arm64Start, parts: List<Arm64Part>) -> Arm64Image | arm64.LabelError:
+  mut code = start.code
+  mut labels = start.labels
+  shared = arm64.labelCount(start.labels)
+  for part in parts:
+    arm64.joinLabels(mut labels, part.labels, code.length(), shared)!
+    now code.append(part.code)
+  // Relaxed once whole, as `arm64Image` relaxes, so the bytes are the same.
+  _ = arm64.relax(mut code, mut labels)!
+  Arm64Image(
+    code: code
+    data: start.data
+    labels: labels
+    placements: start.placements
+    tls: start.tls
+    entries: start.g.entries
+    items: start.g.data
+    libraries: start.libraries
+    imports: start.imports
+  )
+
+// The symbols of `image`'s text (`textSymbols`), where `image` is `c`'s
+// for Linux or macOS (`arm64Image`, or `arm64Joined` of its parts):
+// `arm64Start` makes each function's entry label first, so function i's
+// is label i.
+pub fn arm64Symbols(c: Code, image: Arm64Image) -> List<elf.Symbol> | CodegenError:
+  mut entries: List<int> = []
+  while entries.length() < c.funcs:
+    now entries.push(image.labels.offset(arm64.Label(id: entries.length())) ?: -1)
+  textSymbols(c, entries, image.code.length(), false)
+
+// Encodes ops `first` to `end` of `c` into `code` and `labels`, with each
+// function's values in registers where `regalloc` holds
+// (`arm64Allocation`), else as `keptOnArm64` keeps them.
+fn emitArm64Range(
+  g: Arm64
+  c: Code
+  first: int
+  end: int
+  regalloc: bool
+  mut code: Bytes
+  mut labels: arm64.Labels
+) -> null | CodegenError | arm64.LabelError:
+  // The current function's outgoing stack arguments and frame area, and
+  // its webs' registers where `regalloc` holds.
+  let frame = ArmFrame(
+    out: 0
+    area: 0
+    kept: 0
+    bare: false
+    from: 0
+    alloc: noAllocation()
+    on: false
+  )
+  let at = first
+  // The stub of the function so far for its calls that keep, and their
+  // callee: it goes after the function's code, before the next `Enter`.
+  let stub: arm64.Label | null = null
+  let stub_callee = -1
+  while at < end:
+    op = c.ops.get(at) ?: break
+    if op is Enter:
+      emitArmKeepStub(g, mut code, mut labels, stub, stub_callee)!
+      now stub = null
+      now stub_callee = -1
+      now frame = armFrameOf(c.ops, at, op, regalloc, g.macos)!
+      callee = keepCallee(c.ops, at.add(1, saturate))!
+      if callee >= 0:
+        made = now labels.fresh()
+        now stub = made
+        now stub_callee = callee
+        now frame = ArmFrame(...frame, keep_stub: made)
+    emitArm64Op(g, c.ops, frame, at, mut code, mut labels, op)!
+    now at = at.add(1, saturate)
+  emitArmKeepStub(g, mut code, mut labels, stub, stub_callee)!
+  null
+
+// The registers the stub of a call that keeps saves, in pairs
+// (`emitArmKeepStub`): every register a call may change (`armCallerSaved`)
+// but x18 on macOS, which Darwin reserves, so x0 to x17, x18 on Linux,
+// and x30, which the stub's own `bl` changes; xzr fills the last pair on
+// macOS. Ten pairs, 160 bytes, keep the stack on 16 bytes.
+fn armKeptPairs(macos: bool) -> List<arm64.RegOrZr>:
+  mut regs: List<arm64.RegOrZr> = [
+    x(0)
+    x(1)
+    x(2)
+    x(3)
+    x(4)
+    x(5)
+    x(6)
+    x(7)
+    x(8)
+    x(9)
+    x(10)
+    x(11)
+    x(12)
+    x(13)
+    x(14)
+    x(15)
+    x(16)
+    x(17)
+  ]
+  if macos: now regs.push(arm64.xzr()) else: now regs.push(x(18))
+  now regs.push(x(30))
+  regs
+
+// The stub of the calls that keep of a function (ops.lsc, `Call`), after
+// its code: it saves `armKeptPairs`, calls `callee`, restores them and
+// returns through x30. Its saves are on the stack it runs on, a task's
+// own, so a task switch inside `callee` keeps them as it keeps the task's
+// frames.
+fn emitArmKeepStub(
+  g: Arm64
+  mut code: Bytes
+  mut labels: arm64.Labels
+  stub: arm64.Label | null
+  callee: int
+) -> null | CodegenError | arm64.LabelError:
+  if stub is null: return null
+  entry = g.entries.get(callee) ?: return missingFunction(g.names, callee)
+  arm64.placeHere(code, mut labels, stub)!
+  regs = armKeptPairs(g.macos)
+  let i = 0
+  while i.add(1, saturate) < regs.length():
+    a = regs.get(i) ?: arm64.xzr()
+    b = regs.get(i.add(1, saturate)) ?: arm64.xzr()
+    encoded(arm64.stpPre(mut code, a, b, arm64.sp(), -2))!
+    now i = i.add(2, saturate)
+  arm64.blTo(mut code, mut labels, entry)!
+  while i >= 2:
+    now i = i.sub(2, saturate)
+    a = regs.get(i) ?: arm64.xzr()
+    b = regs.get(i.add(1, saturate)) ?: arm64.xzr()
+    encoded(arm64.ldpPost(mut code, a, b, arm64.sp(), 2))!
+  arm64.ret(mut code, x(30))
+  null
+
+// The frame of the function that `op`, op `at` of `ops`, enters: its
+// outgoing stack arguments and frame area, and its values in registers
+// where `regalloc` holds (`arm64Allocation`), else as `keptOnArm64` keeps
+// them; none for a function with no frame (`frameless`).
+fn armFrameOf(
+  ops: List<Op>
+  at: int
+  op: Enter
+  regalloc: bool
+  macos: bool
+) -> ArmFrame | CodegenError:
+  next = at.add(1, saturate)
+  bare = frameless(ops, next)
+  on = regalloc and not bare
+  let alloc = noAllocation()
+  let kept = keptOnArm64(op)
+  if on:
+    now alloc = arm64Allocation(ops, at, macos)!
+    now kept = op.values
+  if regalloc and bare: armBareKeeps(ops, next, op.index)!
+  ArmFrame(
+    out: outgoing(ops, next, 8)
+    area: frameArea(ops, next)
+    kept: kept
+    bare: bare
+    from: at
+    alloc: alloc
+    on: on
+  )
+
+// The bytes of stack that `frame` takes below the stack pointer its
+// function was called with, as its `Enter` lays it out (`emitArm64Op`):
+// the frame record, then the room for the kept values, the outgoing
+// arguments, the frame area and the saved registers; none for a function
+// with no frame.
+fn armFrameBytes(frame: ArmFrame) -> int:
+  if frame.bare: return 0
+  below = frame.out.add(frame.area, saturate)
+  words = frame.kept.add(below, saturate).add(armSaveWords(frame.alloc.saved), saturate)
+  room(words).add(16, saturate)
+
+// The bytes of stack that the frame of the function whose `Enter` is op
+// `at` of `c` takes on Linux or bare metal (`armFrameBytes`), with values
+// in registers where `regalloc` holds, as `arm64Image` lays it out. An
+// `asm` block's own pushes and the print helpers' frames are not in it.
+// lsc2's bare-metal build sums them along the `[irq]` handlers' calls
+// (compiler/lsc2/bare_stack.lsc).
+pub fn arm64FrameBytes(c: Code, at: int, regalloc: bool) -> int | CodegenError:
+  op = c.ops.get(at) ?: return missing("a function's `Enter`")
+  if op is Enter:
+    frame = armFrameOf(c.ops, at, op, regalloc, false)!
+    return armFrameBytes(frame)
+  missing("a function's `Enter`")
+
+// `Arm64Start` for `c`, for macOS if `macos`, else for Linux: its shared
+// labels, its data and the preamble.
+pub fn arm64Start(c: Code, macos: bool) -> Arm64Start | CodegenError | arm64.LabelError:
+  arm64StartSited(c, macos, markerSites(c))
+
+// `arm64Start`, with each function's site for its marker given
+// (`markerSites`, or `markerSitesOfRuns` where `c`'s ops are kept as runs
+// and `c.ops` is empty). Nothing else here reads `c.ops`.
+pub fn arm64StartSited(
+  c: Code
+  macos: bool
+  sites: List<int>
+) -> Arm64Start | CodegenError | arm64.LabelError:
+  mut labels = arm64.labels()
+  mut entries: List<arm64.Label> = []
+  while entries.length() < c.funcs:
+    now entries.push(now labels.fresh())
+  mut marks: List<arm64.Label> = []
+  while marks.length() < c.labels:
+    now marks.push(now labels.fresh())
+  // The data: each of `Code.data` on a 16-byte boundary, then each string
+  // `print` prints, then `true` and `false`, each with its line feed. The
+  // data segment starts on a page.
+  mut data = Bytes.withCapacity(64)
+  mut items: List<arm64.Label> = []
+  mut strings: List<arm64.Label> = []
+  mut sizes: List<int> = []
+  mut placements: List<(arm64.Label, int)> = []
+  mut item_offsets: List<int> = []
+  for item in c.data:
+    while data.length() % 16 != 0:
+      now data.push(0)
+    label = now labels.fresh()
+    now items.push(label)
+    now placements.push((label, data.length()))
+    now item_offsets.push(data.length())
+    now data.append(item)
+  imported = macosImports(c, macos, item_offsets)!
+  for text in c.strings:
+    label = now labels.fresh()
+    now strings.push(label)
+    now sizes.push(text.length())
+    now placements.push((label, data.length()))
+    now data.append(text)
+  // "true\n": `printLine` also takes its line feed from byte 4.
+  true_text = now labels.fresh()
+  now placements.push((true_text, data.length()))
+  now data.append("true\n".bytes())
+  false_text = now labels.fresh()
+  now placements.push((false_text, data.length()))
+  now data.append("false\n".bytes())
+  // With thread-locals: their image, for PT_TLS, on 16 bytes; then the
+  // main thread's block, on 64 bytes: its control block, where the thread
+  // pointer points, and a copy of the image from the control block's end,
+  // rounded up to the block's alignment.
+  image = tlsImage(c.tls)
+  // On macOS every thread's block but the main thread's is a fresh, zeroed
+  // mapping (runtime/darwin.lsc), so each thread-local starts at 0, as
+  // `rt.threadLocal` requires.
+  if macos:
+    let k = 0
+    while k < image.bytes.length():
+      if (image.bytes.get(k) ?: 0) != 0:
+        return CodegenError(
+          message: "lsc2's thread-locals start at 0 on macOS: a new thread's block is zeroed memory"
+        )
+      now k = k.add(1, saturate)
+  let tls: elf.Tls | null = null
+  let mut threads: List<int> = []
+  let tcb: arm64.Label | null = null
+  // Bare metal has no thread-locals: each item is a word of the core's
+  // block at TPIDR_EL1 (`Code.bare_threads`), and there is no image.
+  if c.bare:
+    now threads = c.bare_threads
+  elif c.tls.length() > 0:
+    while data.length() % 16 != 0:
+      now data.push(0)
+    now tls = elf.Tls(offset: data.length(), size: image.bytes.length(), align: tlsAlign())
+    now data.append(image.bytes)
+    while data.length() % 64 != 0:
+      now data.push(0)
+    label = now labels.fresh()
+    now placements.push((label, data.length()))
+    now tcb = label
+    control = tlsRound(tlsControl(false))
+    let k = 0
+    while k < control:
+      now data.push(0)
+      now k = k.add(1, saturate)
+    now data.append(image.bytes)
+    for offset in image.offsets:
+      now threads.push(offset.add(control, saturate))
+  // On arm64 Linux, runtime/linux.lsc's `lsc.lse_atomics` byte, where the
+  // program links it (`Code.lse_flag`).
+  let lse: arm64.Label | null = null
+  if not macos and not c.bare and c.lse_flag >= 0: now lse = items.get(c.lse_flag)
+  print_int = now labels.fresh()
+  print_bool = now labels.fresh()
+  print_line = now labels.fresh()
+  write_all = now labels.fresh()
+  g = Arm64(
+    entries: entries
+    marks: marks
+    data: items
+    strings: strings
+    sizes: sizes
+    print_int: print_int
+    print_bool: print_bool
+    print_line: print_line
+    write_all: write_all
+    write_failed: if c.write_failed >= 0: entries.get(c.write_failed) else: null
+    true_text: true_text
+    false_text: false_text
+    threads: threads
+    tcb: tcb
+    lse: lse
+    macos: macos
+    bare: c.bare
+    console: bareStubLabel(c, entries, "lscbare_console_write")
+    irq: bareIrqSet(c)
+    panic: bareStubLabel(c, entries, "lscbare_panic")
+    exhausted: items.get(c.bare_exhausted)
+    sites: sites
+    names: c.names
+  )
+  mut code = Bytes.withCapacity(4096)
+  // On bare metal the boot stub starts the program, at `lsc.entry`
+  // (`Code.main`), so the text has no `_start`.
+  if not c.bare:
+    emitArm64Start(g, mut code, mut labels, c)!
+  emitArm64WriteAll(g, mut code, mut labels)!
+  emitArm64PrintBool(g, mut code, mut labels)!
+  emitArm64PrintInt(g, mut code, mut labels)!
+  emitArm64PrintLine(g, mut code, mut labels)!
+  Arm64Start(
+    g: g
+    code: code
+    labels: labels
+    data: data
+    placements: placements
+    tls: tls
+    libraries: imported.libraries
+    imports: imported.imports
+  )
+
+// `Code.imports` for compiler/macho (`importing`): the libraries past
+// libSystem, in the order an import first names each, so the first is
+// ordinal 2; and each import with its library's ordinal and its word's
+// offset in the data, `item_offsets` giving each data item's. Code for any
+// other target than macOS, which loads no library, may import nothing and
+// call nothing first (`Code.first`).
+struct MacosImports:
+  libraries: List<str>
+  imports: List<macho.Import>
+
+fn macosImports(c: Code, macos: bool, item_offsets: List<int>) -> MacosImports | CodegenError:
+  if not macos and (c.imports.length() > 0 or c.first >= 0):
+    return CodegenError(
+      message: "lsc2 imports from Apple's libraries, and calls a function before `_start` sets the thread pointer, only in a program for arm64 macOS"
+    )
+  mut libraries: List<str> = []
+  mut imports: List<macho.Import> = []
+  for one in c.imports:
+    word = item_offsets.get(one.item) ?: return missing(f'the word of the import `${one.name}`')
+    // libSystem, which every file loads, is ordinal 1.
+    let ordinal = 1
+    if one.library != macho.libSystem():
+      if not libraries.contains(one.library): now libraries.push(one.library)
+      now ordinal = 2
+      for path in libraries:
+        if path == one.library: break
+        now ordinal = ordinal.add(1, saturate)
+    now imports.push(macho.Import(name: one.name, library: ordinal, word: word))
+  MacosImports(libraries: libraries, imports: imports)
+
+// The error for a function with no frame (`frameless`), function `index`
+// whose `Enter` comes before op `from`, where an `Asm` block names or
+// writes (`arm64AsmWrites`) a register a call keeps: the function has
+// nowhere to save it, and with the allocator its caller may keep a value
+// there. The runtime's
+// such functions, `lsc_signal_return` (runtime/linux.lsc) and `wipeBelow`
+// (runtime/ed25519.lsc, runtime/crypto.lsc), name and write none.
+fn armBareKeeps(ops: List<Op>, from: int, index: int) -> null | CodegenError:
+  let i = from
+  while i >= 0 and i < ops.length():
+    op = ops[i]
+    if op is Enter: break
+    if op is Asm:
+      writes = arm64AsmWrites(op)!
+      if arm64Named(op).bitOr(writes.general).bitAnd(armCalleeSaved()) != 0:
+        return CodegenError(
+          message: f'lsc2 found an `asm` block that changes x19 to x28 in function ${index}, which has no frame to save it in'
+        )
+    now i = i.add(1, saturate)
+  null
+
+// `image`'s code, linked to load at `text_addr`, with its data at
+// `data_addr`. Every instruction is 4 bytes, and the image's branches are
+// relaxed (`arm64.relax`), so the code's size is final before `link`, and
+// the data's labels can be placed first.
+fn linkedArm64(
+  image: Arm64Image
+  text_addr: int in 0..281474976710655
+  data_addr: int in 0..281474976710655
+) -> Bytes | arm64.LabelError:
+  mut labels = image.labels
+  base = data_addr - text_addr
+  for label, offset in image.placements:
+    placed = now labels.place(label, base.add(offset, saturate))
+    placed!
+  mut code = image.code
+  arm64.link(mut code, labels, text_addr)!
+  code
+
+// The arm64 Linux executable of `c`, with values in registers where
+// `regalloc` holds (`arm64Allocation`), else as `lsc2 --regalloc off`
+// keeps them (`keptOnArm64`).
+pub fn arm64Executable(
+  c: Code
+  regalloc: bool
+) -> Bytes | CodegenError | arm64.LabelError | elf.ElfError:
+  image = arm64Image(c, false, regalloc)!
+  arm64Linked(image)
+
+// The arm64 Linux executable of `image`, `arm64Image(c, false, regalloc)`.
+pub fn arm64Linked(image: Arm64Image) -> Bytes | arm64.LabelError | elf.ElfError:
+  machine = elf.arm64Linux()
+  layout = elf.layoutWith(machine, image.code.length(), image.data.length(), image.tls)
+  code = linkedArm64(image, layout.text_addr, layout.data_addr)!
+  elf.executableWith(machine, code, image.data, 0, image.tls)
+
+// The arm64 macOS executable of `c`: a Mach-O that compiler/macho lays
+// out and signs, which starts at `_start`, the text's first byte. Its
+// values are in registers where `regalloc` holds, as in `arm64Executable`.
+pub fn arm64MacosExecutable(
+  c: Code
+  regalloc: bool
+) -> Bytes | CodegenError | arm64.LabelError | macho.MachoError:
+  image = arm64Image(c, true, regalloc)!
+  arm64MacosLinked(image)
+
+// The arm64 macOS executable of `image`, `arm64Image(c, true, regalloc)`,
+// loading and importing what `Code.imports` names.
+pub fn arm64MacosLinked(image: Arm64Image) -> Bytes | arm64.LabelError | macho.MachoError:
+  arm64MacosLinkedWith(image, [])
+
+// `arm64MacosLinked`, with the symbol table of `symbols` (lsc2's
+// `--no-traps` or `--symbols`), in one layout: a file that imports cannot
+// be laid out again by `macho.withSymbols`.
+pub fn arm64MacosLinkedWith(
+  image: Arm64Image
+  symbols: List<macho.Symbol>
+) -> Bytes | arm64.LabelError | macho.MachoError:
+  layout = macho.layoutLoading(image.code.length(), image.data.length(), image.libraries)
+  code = linkedArm64(image, layout.text_addr, layout.data_addr)!
+  macho.importing(code, image.data, 0, image.libraries, image.imports, symbols)

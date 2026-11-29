@@ -1,0 +1,504 @@
+// writedb: a database written by our B-tree, for the dev-only sqlite3
+// 3.54.0 to open and check (docs/file-layer.md, "Tests"). Never run by
+// CI, which has no sqlite3.
+//
+//   writedb <path> <page size> <rows> <delete every nth, 0 for none>
+//
+// It makes table t(a INTEGER PRIMARY KEY, b TEXT, c BLOB) and index
+// t_b on t(b), fills them in one transaction, deletes every nth row in
+// a second, and writes the file.
+import fault
+import sqlite/api
+import sqlite/btree
+import sqlite/os
+import sqlite/pager
+import sqlite/record
+import sqlite/value
+import sqlite/wal
+
+struct Probe impl btree.UnpackedRecord:
+  key: List<value.Value>
+  mut bad: bool
+
+  fn compare(mut self, entry: Bytes) -> int:
+    r = record.compareKey(entry, self.key, self.key.length(), 0, binary(self.key.length()))
+    if r.corrupt: now self.bad = true
+    r.rc
+
+  fn corrupt(self) -> bool:
+    self.bad
+
+fn binary(n: int) -> record.KeyInfo:
+  mut colls: List<int> = []
+  mut flags: List<int> = []
+  while colls.length() < n:
+    now colls.push(value.collBinary())
+    now flags.push(0)
+  record.KeyInfo(colls: colls, sort_flags: flags)
+
+struct RecordOrder impl btree.KeyOrder:
+  fn compareRecords(self, a: Bytes, b: Bytes) -> int | btree.Rc:
+    vs = record.decodeRecord(b) ?: return btree.Rc(code: 11)
+    r = record.compareKey(a, vs, vs.length(), 0, binary(vs.length()))
+    if r.corrupt: return btree.Rc(code: 11)
+    r.rc
+
+fn sqlText(s: str) -> value.Value:
+  value.SqlText(v: s.bytes())
+
+// Row i's b: a word from i, so the index order differs from rowid order.
+fn bOf(i: int) -> str:
+  f'row ${(i.mul(7919, saturate) % 100003).text()} ${i.text()}'
+
+// Row i's c: a blob of one letter, long enough to overflow for every
+// 37th row. In SQL: CAST(printf('%.*c', n, char(65 + i % 26)) AS BLOB).
+fn cOf(i: int) -> Bytes:
+  n = if i % 37 == 0: 5000 + i.max(0) % 3000 else: i.max(0) % 40
+  mut b = Bytes.withCapacity(n)
+  let k = 0
+  while k < n:
+    now b.push(uint8(65 + i.max(0) % 26))
+    now k = k + 1
+  b
+
+fn rc(r: btree.Rc) -> str:
+  "rc " + r.code.text()
+
+// The roots fill's createTable calls give t and t_b in a new file.
+fn tableRoot() -> int:
+  2
+
+fn indexRoot() -> int:
+  3
+
+fn options(seed: int) -> pager.Options:
+  pager.Options(
+    memory: false
+    no_sync: false
+    full_sync: true
+    seed: seed
+    cache_pages: 100000
+    omit_journal: false
+    read_only: false
+  )
+
+// The first transaction: the schema, then `rows` rows of t and their t_b
+// entries.
+fn fill(mut bt: btree.Btree, rows: int) -> null | str:
+  b1 = now bt.beginTrans(true)
+  if b1 is btree.Rc: return "begin " + rc(b1)
+  t = now bt.createTable(true)
+  if t is btree.Rc: return "create t " + rc(t)
+  ix = now bt.createTable(false)
+  if ix is btree.Rc: return "create t_b " + rc(ix)
+  if t != tableRoot() or ix != indexRoot(): return f'roots ${t} and ${ix}'
+  sc = now bt.tableCursor(1, true)
+  if sc is btree.Rc: return "schema cursor " + rc(sc)
+  r1 = record.encodeRecord(
+    [
+      sqlText("table")
+      sqlText("t")
+      sqlText("t")
+      value.SqlInt(v: t)
+      sqlText("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c BLOB)")
+    ]
+  )
+  r2 = record.encodeRecord(
+    [
+      sqlText("index")
+      sqlText("t_b")
+      sqlText("t")
+      value.SqlInt(v: ix)
+      sqlText("CREATE INDEX t_b ON t(b)")
+    ]
+  )
+  ins = btree.InsertFlags(append: false, save_position: false)
+  w1 = now bt.tableInsert(sc, 1, r1, 0, ins)
+  if w1 is btree.Rc: return "schema 1 " + rc(w1)
+  w2 = now bt.tableInsert(sc, 2, r2, 0, ins)
+  if w2 is btree.Rc: return "schema 2 " + rc(w2)
+  now bt.closeCursor(sc)
+  // The schema cookie, the schema format, the text encoding (UTF-8).
+  m1 = now bt.updateMeta(1, 1)
+  m2 = now bt.updateMeta(2, 4)
+  m5 = now bt.updateMeta(5, 1)
+  tc = now bt.tableCursor(t, true)
+  if tc is btree.Rc: return "t cursor " + rc(tc)
+  ic = now bt.indexCursor(ix, true, RecordOrder() as btree.KeyOrder)
+  if ic is btree.Rc: return "t_b cursor " + rc(ic)
+  let i = 1
+  while i <= rows:
+    // The index first, then the table, as sqlite3CompleteInsertion does.
+    row = record.encodeRecord([value.SqlNull(), sqlText(bOf(i)), value.SqlBlob(v: cOf(i))])
+    key = [sqlText(bOf(i)), value.SqlInt(v: i)]
+    mut probe = Probe(key: key, bad: false)
+    wi = now bt.indexInsert(ic, record.encodeRecord(key), mut probe, ins)
+    if wi is btree.Rc: return f'index insert ${i} ' + rc(wi)
+    w = now bt.tableInsert(tc, i, row, 0, ins)
+    if w is btree.Rc: return f'insert ${i} ' + rc(w)
+    now i = i.add(1, saturate)
+  now bt.closeCursor(tc)
+  now bt.closeCursor(ic)
+  c1 = now bt.commit()
+  if c1 is btree.Rc: return "commit " + rc(c1)
+  null
+
+// The second transaction: every nth row and its t_b entry deleted.
+fn thin(mut bt: btree.Btree, rows: int, nth: int) -> null | str:
+  b2 = now bt.beginTrans(true)
+  if b2 is btree.Rc: return "begin 2 " + rc(b2)
+  tc = now bt.tableCursor(tableRoot(), true)
+  if tc is btree.Rc: return "t cursor " + rc(tc)
+  ic = now bt.indexCursor(indexRoot(), true, RecordOrder() as btree.KeyOrder)
+  if ic is btree.Rc: return "t_b cursor " + rc(ic)
+  let j = nth
+  while j <= rows:
+    // The index entry first, then the row, as sqlite3GenerateRowDelete.
+    key = [sqlText(bOf(j)), value.SqlInt(v: j)]
+    mut probe = Probe(key: key, bad: false)
+    si = now bt.indexMoveto(ic, mut probe)
+    if si is btree.Rc: return f'index seek ${j} ' + rc(si)
+    if si == 0:
+      d = now bt.delete(ic, btree.DeleteFlags(save_position: false, aux_delete: false))
+      if d is btree.Rc: return f'index delete ${j} ' + rc(d)
+    s = now bt.tableMoveto(tc, j)
+    if s is btree.Rc: return f'seek ${j} ' + rc(s)
+    if s == 0:
+      d = now bt.delete(tc, btree.DeleteFlags(save_position: false, aux_delete: false))
+      if d is btree.Rc: return f'delete ${j} ' + rc(d)
+    now j = j.add(nth.max(1), saturate)
+  now bt.closeCursor(tc)
+  now bt.closeCursor(ic)
+  c2 = now bt.commit()
+  if c2 is btree.Rc: return "commit 2 " + rc(c2)
+  null
+
+fn build(page_size: int, rows: int, nth: int) -> Bytes | str:
+  opened = btree.openPaged(
+    pager.open(os.memFile() as os.File, os.memFile() as os.File, options(1), page_size)
+  )
+  if opened is btree.Rc: return "open " + rc(opened)
+  mut bt = opened
+  f = fill(mut bt, rows)
+  if f is str: return f
+  if nth > 0:
+    t = thin(mut bt, rows, nth)
+    if t is str: return t
+  img = now bt.serialize()
+  if img is btree.Rc: return "serialize " + rc(img)
+  img
+
+// A second transaction for `writedb big`: rows from rows + 1 on, each
+// with a c of 10,000,000 zero bytes (an overflow chain), until c's bytes
+// pass `bytes`. Past 1 GiB the file reaches the lock-byte page (2^30 /
+// page size + 1), which allocation skips.
+fn grow(mut bt: btree.Btree, rows: int, bytes: int) -> int | str:
+  b2 = now bt.beginTrans(true)
+  if b2 is btree.Rc: return "begin 2 " + rc(b2)
+  tc = now bt.tableCursor(tableRoot(), true)
+  if tc is btree.Rc: return "t cursor " + rc(tc)
+  ic = now bt.indexCursor(indexRoot(), true, RecordOrder() as btree.KeyOrder)
+  if ic is btree.Rc: return "t_b cursor " + rc(ic)
+  mut zeros = Bytes.withCapacity(10000000)
+  while zeros.length() < 10000000:
+    now zeros.push(uint8(0))
+  ins = btree.InsertFlags(append: false, save_position: false)
+  let i = rows.add(1, saturate)
+  let total = 0
+  while total < bytes:
+    row = record.encodeRecord([value.SqlNull(), sqlText(bOf(i)), value.SqlBlob(v: zeros)])
+    key = [sqlText(bOf(i)), value.SqlInt(v: i)]
+    mut probe = Probe(key: key, bad: false)
+    wi = now bt.indexInsert(ic, record.encodeRecord(key), mut probe, ins)
+    if wi is btree.Rc: return f'index insert ${i} ' + rc(wi)
+    w = now bt.tableInsert(tc, i, row, 0, ins)
+    if w is btree.Rc: return f'insert ${i} ' + rc(w)
+    now total = total.add(zeros.length(), saturate)
+    now i = i.add(1, saturate)
+  now bt.closeCursor(tc)
+  now bt.closeCursor(ic)
+  c2 = now bt.commit()
+  if c2 is btree.Rc: return "commit 2 " + rc(c2)
+  i.sub(rows.add(1, saturate), saturate)
+
+struct Big:
+  rows: int
+  file: Bytes
+  check: str
+
+// `rows` rows as fill writes them, then grow's rows to `bytes`; the
+// number of grow's rows, and the file.
+fn buildBig(page_size: int, rows: int, bytes: int) -> Big | str:
+  opened = btree.openPaged(
+    pager.open(os.memFile() as os.File, os.memFile() as os.File, options(1), page_size)
+  )
+  if opened is btree.Rc: return "open " + rc(opened)
+  mut bt = opened
+  f = fill(mut bt, rows)
+  if f is str: return f
+  g = grow(mut bt, rows, bytes)
+  if g is str: return g
+  // Our integrity_check over t and t_b, as sqlite3 runs it after.
+  b3 = now bt.beginTrans(false)
+  r = now bt.integrityCheck([1, tableRoot(), indexRoot()], 100)
+  check = if r is btree.Rc: rc(r) elif r.n_err == 0: "ok" else: f'${r.n_err} errors: ${r.message}'
+  img = now bt.serialize()
+  if img is btree.Rc: return "serialize " + rc(img)
+  Big(rows: g, file: img, check: check)
+
+fn memOf(b: Bytes) -> os.MemFile:
+  mut f = os.memFile()
+  w = now f.write(0, b)
+  f
+
+fn bytesOf(f0: os.MemFile) -> Bytes:
+  mut f = f0
+  n = now f.size()
+  if n is os.Rc or n == 0: return Bytes.withCapacity(0)
+  r = now f.read(0, n)
+  if r is os.Rc: return Bytes.withCapacity(0)
+  r.data
+
+// The second transaction on a fault.Disk that holds `start` and no
+// journal, with the power going at operation `cut` (-1: never). Its
+// outcome, or the failure after a crash.
+fn thinOnDisk(
+  d: fault.Disk
+  start: Bytes
+  page_size: int
+  rows: int
+  nth: int
+  seed: int
+  cut: int
+) -> str:
+  await d.reset(memOf(start), os.memFile())
+  await d.crashAt(cut)
+  opened = btree.openPaged(
+    pager.open(fault.database(d) as os.File, fault.journal(d) as os.File, options(seed), page_size)
+  )
+  if opened is btree.Rc: return "open " + rc(opened)
+  mut bt = opened
+  t = thin(mut bt, rows, nth)
+  now bt.close()
+  if t is str: return t
+  "ok"
+
+// count(*) and sum(a) of t, as real sqlite3 prints them, with rows
+// 1..rows and every nth deleted (0 for none).
+fn summary(rows: int, nth: int) -> str:
+  k = if nth > 0: rows / nth else: 0
+  n = rows.sub(k, saturate)
+  s = (
+    rows.mul(rows.add(1, saturate), saturate)
+    / 2
+  ).sub(nth.mul(k.mul(k.add(1, saturate), saturate), saturate) / 2, saturate)
+  f'${n}|${s}'
+
+// The crash loop real SQLite checks (the reverse crossing): the second
+// transaction, cut by a power loss at each of its operations, with
+// `seeds` choices each of which unsynced writes land. Every run that
+// leaves a journal SQLite takes as hot (a first byte other than 0, beside
+// a database that is not empty) is written as <dir>/c<n>s<seed>.db and
+// its -journal, for sqlite3 to open, roll back and check. Every other run
+// of seed 1 is written as <dir>/n<n>s1.db, with its journal if it has
+// one: SQLite must find it whole without a rollback.
+fn crash[log, fs.write](dir: str, page_size: int, rows: int, nth: int, seeds: int) -> int in 0..255:
+  start = build(page_size, rows, 0)
+  if start is str:
+    _ <= log.err("writedb: " + start)
+    return 1
+  d = fault.newDisk()
+  whole <= thinOnDisk(d, start, page_size, rows, nth, 1, -1)
+  if whole != "ok":
+    _ <= log.err("writedb: the transaction alone: " + whole)
+    return 1
+  total <= d.count()
+  let hot_runs = 0
+  let other_runs = 0
+  let runs = 0
+  let n = 1
+  while n <= total:
+    let seed = 1
+    while seed <= seeds:
+      r <= thinOnDisk(d, start, page_size, rows, nth, seed, n)
+      db <= d.afterCrash(0, seed)
+      jr <= d.afterCrash(1, seed)
+      now runs = runs.add(1, saturate)
+      jb = bytesOf(jr)
+      dbb = bytesOf(db)
+      hot = jb.length() > 0 and (jb.get(0) ?: uint8(0)) != uint8(0) and dbb.length() > 0
+      if hot or seed == 1:
+        base = if hot: f'${dir}/c${n}s${seed}.db' else: f'${dir}/n${n}s${seed}.db'
+        w1 <= fs.writeBytes(base, dbb)
+        if w1 is IoError:
+          _ <= log.err("writedb: " + base + ": " + w1.message)
+          return 1
+        if jb.length() > 0:
+          w2 <= fs.writeBytes(base + "-journal", jb)
+          if w2 is IoError:
+            _ <= log.err("writedb: " + base + "-journal: " + w2.message)
+            return 1
+        if hot:
+          now hot_runs = hot_runs.add(1, saturate)
+        else:
+          now other_runs = other_runs.add(1, saturate)
+      now seed = seed.add(1, saturate)
+    now n = n.add(1, saturate)
+  _ <= log.out(
+    f'${total} operations, ${runs} runs, ${hot_runs} hot journals and ${other_runs} other seed-1 outcomes written to ${dir}'
+  )
+  _ <= log.out(f'old ${summary(rows, 0)}')
+  _ <= log.out(f'new ${summary(rows, nth)}')
+  0
+
+fn number(s: str) -> int:
+  value.atoi64(s.bytes()).v
+
+fn main[log, args, fs.write, task]() -> int in 0..255:
+  a = args.list()
+  if a.length() == 3 and (a.get(0) ?: "") == "wal":
+    wr <= walOut(a.get(1) ?: "", number(a.get(2) ?: ""))
+    return wr
+  if a.length() == 6 and (a.get(0) ?: "") == "crash":
+    r <= crash(
+      a.get(1) ?: ""
+      number(a.get(2) ?: "")
+      number(a.get(3) ?: "")
+      number(a.get(4) ?: "")
+      number(a.get(5) ?: "")
+    )
+    return r
+  if a.length() == 5 and (a.get(0) ?: "") == "big":
+    bpath = a.get(1) ?: ""
+    rows = number(a.get(3) ?: "")
+    big = buildBig(number(a.get(2) ?: ""), rows, number(a.get(4) ?: ""))
+    if big is str:
+      _ <= log.err("writedb: " + big)
+      return 1
+    n = big.rows
+    img = big.file
+    wb <= fs.writeBytes(bpath, img)
+    if wb is IoError:
+      _ <= log.err("writedb: " + bpath + ": " + wb.message)
+      return 1
+    _ <= log.out(
+      f'${bpath}: ${img.length()} bytes, ${rows} rows and ${n} rows of 10000000 zero bytes; our integrity_check: ${big.check}'
+    )
+    return 0
+  if a.length() != 4:
+    _ <= log.out("usage: writedb <path> <page size> <rows> <delete every nth>")
+    _ <= log.out("       writedb crash <dir> <page size> <rows> <delete every nth> <seeds>")
+    _ <= log.out("       writedb big <path> <page size> <rows> <bytes of blobs>")
+    _ <= log.out("       writedb wal <dir> <rows>")
+    return 2
+  path = a.get(0) ?: ""
+  out = build(number(a.get(1) ?: ""), number(a.get(2) ?: ""), number(a.get(3) ?: ""))
+  if out is str:
+    _ <= log.err("writedb: " + out)
+    return 1
+  w <= fs.writeBytes(path, out)
+  if w is IoError:
+    _ <= log.err("writedb: " + path + ": " + w.message)
+    return 1
+  _ <= log.out(f'${path}: ${out.length()} bytes')
+  0
+
+// `writedb wal <dir> <rows>`: the crossing out (docs/wal.md, "Tests",
+// item 5.2). Through the api over tests/deps/fault, with wal_autocheckpoint
+// off, the engine makes t and its index t_b in WAL mode, inserts the rows
+// 20 to a transaction, then updates every third and deletes every fifth.
+// The database and -wal are written as they are before the close, with
+// every commit still in the log: <dir>/wal-out.db and its -wal, for
+// sqlite3 to recover, read and check; and <dir>/wal-out.db-index, the
+// index the engine recovers from that -wal, laid out as a -shm file. It
+// prints the engine's answers to the queries sqlite3 is to give the same
+// answers to.
+fn walOut[log, fs.write](dir: str, rows: int) -> int in 0..255:
+  d = fault.newDisk()
+  await d.reset(os.memFile(), os.memFile())
+  opened = btree.openPaged(
+    pager.openWithLog(
+      fault.powersafe(fault.database(d)) as os.File,
+      fault.journal(d) as os.File,
+      fault.log(d) as os.File
+      options(7)
+      4096
+    )
+  )
+  if opened is btree.Rc:
+    _ <= log.err("writedb: open " + rc(opened))
+    return 1
+  db0 = api.openOn(opened)
+  if db0 is api.SqlError:
+    _ <= log.err("writedb: open " + api.errorMessage(db0))
+    return 1
+  mut db = db0
+  let sql = "PRAGMA wal_autocheckpoint=0; PRAGMA journal_mode=wal; CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT); CREATE INDEX t_b ON t(b);"
+  let i = 1
+  while i <= rows:
+    if i % 20 == 1: now sql = sql + " BEGIN;"
+    now sql = sql + " INSERT INTO t VALUES(" + i.text() + ", '" + bOf(i) + "');"
+    if i % 20 == 0 or i == rows: now sql = sql + " COMMIT;"
+    now i = i.add(1, saturate)
+  now sql = sql + " UPDATE t SET b = 'new ' || b WHERE a % 3 = 0; DELETE FROM t WHERE a % 5 = 0;"
+  e = now db.exec(sql)
+  if e is api.SqlError:
+    _ <= log.err("writedb: " + api.errorMessage(e))
+    return 1
+  for q in walQueries():
+    r = now db.query(q, [])
+    _ <= log.out(q + " -> " + rowsText(r))
+  db_img <= d.image(0)
+  lg_img <= d.image(2)
+  path = dir + "/wal-out.db"
+  w1 <= fs.writeBytes(path, bytesOf(db_img))
+  if w1 is IoError:
+    _ <= log.err("writedb: " + path + ": " + w1.message)
+    return 1
+  w2 <= fs.writeBytes(path + "-wal", bytesOf(lg_img))
+  if w2 is IoError:
+    _ <= log.err("writedb: " + path + "-wal: " + w2.message)
+    return 1
+  // The index a fresh Wal recovers from that -wal at its first read: to
+  // compare with the -shm sqlite3 builds from it (item 5.3).
+  mut fresh = wal.open(
+    memOf(bytesOf(lg_img)) as os.File
+    true
+    os.iocapPowersafeOverwrite()
+    512
+    1
+  )
+  begun = now fresh.beginRead()
+  if begun is os.Rc:
+    _ <= log.err(f'writedb: read the -wal: rc ${begun.code}')
+    return 1
+  w3 <= fs.writeBytes(path + "-index", fresh.indexBytes())
+  if w3 is IoError:
+    _ <= log.err("writedb: " + path + "-index: " + w3.message)
+    return 1
+  _ <= log.out(
+    f'${path}: ${bytesOf(db_img).length()} bytes, -wal ${bytesOf(lg_img).length()} bytes'
+  )
+  now db.close()
+  0
+
+fn walQueries() -> List<str>:
+  [
+    "PRAGMA journal_mode"
+    "SELECT count(*), sum(a), min(b), max(b) FROM t"
+    "SELECT count(*) FROM t WHERE b < 'o'"
+    "PRAGMA integrity_check"
+  ]
+
+fn rowsText(r: api.Rows | api.SqlError) -> str:
+  if r is api.SqlError: return "error: " + api.errorMessage(r)
+  let out = ""
+  for row in r.rows:
+    let s = ""
+    let i = 0
+    while i < row.length():
+      t = row.text(i) ?: ""
+      now s = if i == 0: t else: s + "|" + t
+      now i = i.add(1, saturate)
+    now out = if out == "": s else: out + " " + s
+  out

@@ -1,0 +1,1264 @@
+// Expressions: expr.c's sqlite3ExprCodeTarget, sqlite3ExprIfTrue and
+// sqlite3ExprIfFalse. Every operand gets a register of its own, so no
+// expression's code overwrites another's.
+
+import parse
+import ops
+import func
+import schema
+import value
+import tokenize
+import record
+import parse.{Ast}
+
+// Compiles `e` into register `target`.
+fn expr(mut g: G, e: int, target: int) -> null | GenError:
+  ast = g.ast
+  k = ast.kind(e)
+  if k == parse.nkColumn(): return column(mut g, e, target)
+  if k == parse.nkNumber():
+    literal(mut g, ast.numberText(e), ast.flags(e), false, target)!
+    return null
+  if k == parse.nkString():
+    emit(
+      mut g
+      ops.opString8()
+      0
+      target
+      0
+      ops.P4Bytes(v: parse.dequote(ast.span(e)).bytes())
+      0
+    )
+    return null
+  if k == parse.nkNull():
+    op(mut g, ops.opNull(), 0, target, 0)
+    return null
+  if k == parse.nkBinary(): return binary(mut g, e, target)
+  if k == parse.nkUnary(): return unary(mut g, e, target)
+  if k == parse.nkCase(): return caseExpr(mut g, e, target)
+  if k == parse.nkBetween(): return between(mut g, e, target)
+  if k == parse.nkInList(): return inValue(mut g, e, target)
+  if k == parse.nkInSelect(): return inSelect(mut g, e, target)
+  if k == parse.nkInTable(): return inTable(mut g, e, target)
+  if k == parse.nkFunction(): return function(mut g, e, target)
+  if k == parse.nkLike(): return like(mut g, e, target)
+  if k == parse.nkCtime():
+    // CURRENT_TIME, CURRENT_DATE and CURRENT_TIMESTAMP: calls of
+    // current_time() and its kin (parse.y's term rule).
+    f = func.find(schema.foldName(ast.span(e)), 0)
+    if f is func.FuncError: return GenError(code: f.code, message: f.message)
+    emit(mut g, ops.opFunction(), 0, 0, target, ops.P4Func(f: f, coll: value.collBinary()), 0)
+    // sqlite3VdbeAddFunctionCall: with no clock, the call is an error.
+    mayAbort(mut g)
+    return null
+  if k == parse.nkSubquery() or k == parse.nkExists(): return subquery(mut g, e, target)
+  if k == parse.nkNullTest():
+    r = exprTemp(mut g, ast.kid(e, 0))!
+    done = newLabel(mut g)
+    op(mut g, ops.opInteger(), 1, target, 0)
+    test = if ast.flags(e) == 1: ops.opIsNull() else: ops.opNotNull()
+    op(mut g, test, r, done, 0)
+    op(mut g, ops.opInteger(), 0, target, 0)
+    place(mut g, done)
+    return null
+  if k == parse.nkCast():
+    expr(mut g, ast.kid(e, 0), target)!
+    t = ast.kid(e, 1)
+    aff = value.typeAffinity(if t >= 0: parse.dequote(ast.span(t)) else: "")
+    op(mut g, ops.opCast(), target, aff, 0)
+    return null
+  // TK_COLLATE codes its operand alone. The name is looked up only where a
+  // collation is used (sqlite3ExprCollSeq): a comparison, a sort, an index.
+  if k == parse.nkCollate():
+    return expr(mut g, ast.kid(e, 0), target)
+  if k == parse.nkVariable():
+    // A table's own parameter, which only a schema read lets in, is NULL
+    // (exprNodeIsConstant).
+    if g.ddl:
+      op(mut g, ops.opNull(), 0, target, 0)
+      return null
+    let n = g.param_at.get(e) ?: -1
+    if n < 0: now n = variable(mut g, ast.span(e))!
+    op(mut g, ops.opVariable(), n, target, 0)
+    return null
+  if k == parse.nkBlob():
+    b = blobLiteral(ast.span(e)) ?: return fail(f'malformed blob literal: ${ast.span(e)}')
+    emit(mut g, ops.opBlob(), b.length(), target, 0, ops.P4Bytes(v: b), 0)
+    return null
+  if k == parse.nkVector(): return fail("row value misused")
+  if k == parse.nkRaise(): return raiseExpr(mut g, e)
+  fail(f'not supported yet: ${ast.span(e)}')
+
+// `e` in a new register.
+fn exprReg(mut g: G, e: int) -> int | GenError:
+  r = newReg(mut g)
+  expr(mut g, e, r)!
+  r
+
+// `e` in a register, as sqlite3ExprCodeTemp codes an operand. A constant
+// one (sqlite3ExprIsConstantNotJoin, under any COLLATE or likely()) SQLite
+// codes once, where the program starts (sqlite3ExprCodeRunJustOnce): one
+// that calls a function at once, with nothing inside it put off; any other
+// in sqlite3FinishCoding, which returns first if an error came. So a "row
+// value misused" in such a constant waits for the end of the statement
+// (G.misused_later), and any other error wins over it.
+fn exprTemp(mut g: G, e: int) -> int | GenError:
+  x = skipCollateLikely(g.ast, e)
+  if not g.const_ok or g.outer_on: return exprReg(mut g, e)
+  constant = constantExpr(mut g, x)
+  if not constant: return exprReg(mut g, e)
+  r = newReg(mut g)
+  exprOnce(mut g, x, r)!
+  r
+
+// `e` into `target`, as sqlite3ExprCodeExprList codes a function's argument
+// (SQLITE_ECEL_FACTOR): a constant one once, as exprTemp codes it.
+fn exprArg(mut g: G, e: int, target: int) -> null | GenError:
+  if not g.const_ok or g.outer_on: return expr(mut g, e, target)
+  constant = constantExpr(mut g, e)
+  if not constant: return expr(mut g, e, target)
+  exprOnce(mut g, e, target)
+
+// A constant `e` into `target`, as sqlite3ExprCodeRunJustOnce codes it, with
+// nothing inside it put off: one that calls a function at once, behind
+// OP_Once; any other in sqlite3FinishCoding, which clears okConstFactor too.
+fn exprOnce(mut g: G, e: int, target: int) -> null | GenError:
+  saved = g.const_ok
+  now g.const_ok = false
+  res = expr(mut g, e, target)
+  now g.const_ok = saved
+  if callsFunction(g.ast, e): return res
+  if res is GenError and res.message == "row value misused":
+    now g.misused_later = true
+    return null
+  res
+
+// `e` in a register, with no constant in it put off: an IN's left side,
+// which sqlite3ExprCodeIN codes with okConstFactor clear.
+fn exprRegNow(mut g: G, e: int) -> int | GenError:
+  saved = g.const_ok
+  now g.const_ok = false
+  r = exprReg(mut g, e)
+  now g.const_ok = saved
+  r
+
+// Whether `e` calls a function anywhere (EP_HasFunc): a call, LIKE or GLOB,
+// or CURRENT_TIME and its kin.
+fn callsFunction(ast: Ast, e: int) -> bool:
+  if e < 0: return false
+  k = ast.kind(e)
+  if k == parse.nkFunction() or k == parse.nkLike() or k == parse.nkCtime(): return true
+  for kid in ast.kidsFrom(e, 0):
+    if callsFunction(ast, kid): return true
+  false
+
+// ---------------------------------------------------------------------
+// Leaves.
+
+// A numeric literal, negated when `neg` (codeInteger and codeReal): an
+// integer that fits is an integer, a decimal one too big is a real, and a
+// hex one too big is an error.
+fn literal(mut g: G, text: str, flags: int, neg: bool, target: int) -> null | GenError:
+  digits = joinWith(text.split("_"), "")
+  b = digits.bytes()
+  hex = (
+    b.length() > 2
+    and int(b.get(0) ?: uint8(0)) == char'0'
+    and (int(b.get(1) ?: uint8(0)) == char'x' or int(b.get(1) ?: uint8(0)) == char'X')
+  )
+  if hex:
+    let v = 0
+    let i = 2
+    while i < b.length():
+      c = int(b.get(i) ?: uint8(0))
+      d = if c >= 48 and c <= 57:
+        c - 48
+      elif c >= 97 and c <= 102:
+        c - 87
+      elif c >= 65 and c <= 70:
+        c - 55
+      else:
+        0
+      if v.bitAnd(-1152921504606846976) != 0:
+        return fail(f'hex literal too big: ${if neg: "-" else: ""}${text}')
+      now v = v.shiftLeft(4, wrap).bitOr(d)
+      now i = i.add(1, saturate)
+    integer(mut g, if neg: v.mul(-1, wrap) else: v, target)
+    return null
+  if flags.bitAnd(1) == 0:
+    let v = 0
+    let ok = true
+    let i = 0
+    while i < b.length():
+      d = int(b.get(i) ?: uint8(48)) - 48
+      now i = i.add(1, saturate)
+      times = v.mul(10, checked)
+      if times == null:
+        now ok = false
+        break
+      next = if neg: (times ?: 0).sub(d, checked) else: (times ?: 0).add(d, checked)
+      if next == null:
+        now ok = false
+        break
+      now v = next ?: 0
+    if ok:
+      integer(mut g, v, target)
+      return null
+  r = realLiteral(digits)
+  emit(mut g, ops.opReal(), 0, target, 0, ops.P4Real(v: if neg: 0.0 - r else: r), 0)
+  null
+
+fn integer(mut g: G, v: int, target: int):
+  if v >= -2147483648 and v <= 2147483647:
+    op(mut g, ops.opInteger(), v, target, 0)
+  else:
+    emit(mut g, ops.opInt64(), 0, target, 0, ops.P4Int(v: v), 0)
+
+// The value of a decimal literal with a fraction or an exponent
+// (sqlite3AtoF, as the parser's TK_FLOAT takes it).
+fn realLiteral(text: str) -> float64:
+  value.atoF(text.bytes()).r
+
+// x'...' as bytes, or null when a digit is not hex or the count is odd.
+fn blobLiteral(text: str) -> Bytes | null:
+  b = text.bytes()
+  n = b.length()
+  if n < 3: return null
+  digits = b.slice(2, n.sub(1, saturate)) ?: return null
+  if digits.length() % 2 != 0: return null
+  mut out = Bytes.withCapacity(digits.length() / 2)
+  let i = 0
+  while i.add(1, saturate) < digits.length():
+    hi = hexDigit(int(digits.get(i) ?: uint8(0)))
+    lo = hexDigit(int(digits.get(i.add(1, saturate)) ?: uint8(0)))
+    if hi < 0 or lo < 0: return null
+    now out.push(uint8(hi.mul(16, saturate).add(lo, saturate).min(255).max(0)))
+    now i = i.add(2, saturate)
+  out
+
+fn hexDigit(c: int) -> int:
+  if c >= 48 and c <= 57: return c - 48
+  if c >= 97 and c <= 102: return c - 87
+  if c >= 65 and c <= 70: return c - 55
+  -1
+
+// The number of a parameter (sqlite3ExprAssignVarNumber): ? takes the next
+// number; ?NNN takes NNN; a named one keeps the number its first use got.
+// The statement's parameters numbered as sqlite3ExprAssignVarNumber numbers
+// them while it is parsed, in the order they are written, so a term coded
+// twice (a range's bound, then its test) keeps one number.
+fn numberParams(mut g: G, stmt: int) -> null | GenError:
+  ast = g.ast
+  top = ast.node(stmt)
+  let i = 0
+  for n in ast.nodes:
+    if n.kind == parse.nkVariable() and n.start >= top.start and n.end <= top.end:
+      num = variable(mut g, ast.span(i))!
+      mut at = g.param_at
+      now g.param_at = Map<int, int>()
+      now at[i] = num
+      now g.param_at = at
+    now i = i.add(1, saturate)
+  null
+
+fn variable(mut g: G, text: str) -> int | GenError:
+  b = text.bytes()
+  if b.length() == 1:
+    mut ps = g.params
+    now g.params = []
+    now ps.push("")
+    n = ps.length()
+    now g.params = ps
+    return n
+  if int(b.get(0) ?: uint8(0)) == char'?':
+    let n = 0
+    let i = 1
+    while i < b.length():
+      c = int(b.get(i) ?: uint8(48))
+      if c < 48 or c > 57 or n > 100000:
+        return fail("variable number must be between ?1 and ?32766")
+      now n = n.mul(10, saturate).add(c - 48, saturate)
+      now i = i.add(1, saturate)
+    if n < 1 or n > 32766: return fail("variable number must be between ?1 and ?32766")
+    mut ps = g.params
+    now g.params = []
+    while ps.length() < n:
+      now ps.push("")
+    // It names its slot only if nothing has (sqlite3ExprAssignVarNumber).
+    if (ps.get(n.sub(1, saturate)) ?: "") == "":
+      put(mut ps, n.sub(1, saturate), text)
+    now g.params = ps
+    return n
+  let i = 0
+  for p in g.params:
+    now i = i.add(1, saturate)
+    if p == text: return i
+  mut ps = g.params
+  now g.params = []
+  now ps.push(text)
+  n = ps.length()
+  now g.params = ps
+  n
+
+// A column, read from its cursor, or from the registers an aggregate query
+// or a row being inserted holds it in. A double-quoted name that names no
+// column is a string (SQLite's double-quoted string literals), and a bare
+// TRUE or FALSE is 1 or 0 (sqlite3ExprIdToTrueFalse).
+fn column(mut g: G, e: int, target: int) -> null | GenError:
+  r = lookupName(mut g, e)
+  if r is GenError:
+    ast = g.ast
+    word = schema.foldName(ast.span(e))
+    if ast.count(e) == 1 and (word == "true" or word == "false"):
+      op(mut g, ops.opInteger(), if word == "true": 1 else: 0, target, 0)
+      return null
+    if ast.count(e) == 1 and ast.span(e).startsWith("\""):
+      emit(mut g, ops.opString8(), 0, target, 0, ops.P4Bytes(v: ast.name(e).bytes()), 0)
+      return null
+    return r
+  if r is AliasRef:
+    mut inside: List<int> = []
+    collectAggs(g, r.expr, mut inside)!
+    alias_scope = g.scopes.get(r.depth)
+    in_agg = if alias_scope is Scope: alias_scope.agg_mode else: false
+    if inside.length() > 0 and not in_agg:
+      first = inside.get(0) ?: -1
+      return fail(f'misuse of aggregate: ${g.ast.name(g.ast.kid(first, 0))}()')
+    was = useAliases(mut g, r.depth, false)
+    done = expr(mut g, r.expr, target)
+    useAliases(mut g, r.depth, was)
+    return done
+  sc = g.scopes.get(r.depth) ?: return fail("internal error: no scope")
+  if r.source < 0:
+    from = if r.column < 0 or r.column == r.table.rowid_alias:
+      sc.excluded
+    else:
+      sc.excluded.add(1, saturate).add(schema.storageOf(r.table, r.column), saturate)
+    op(mut g, ops.opSCopy(), from, target, 0)
+    return null
+  if sc.agg_mode:
+    reg = aggColReg(mut g, r)
+    op(mut g, ops.opSCopy(), reg, target, 0)
+    return null
+  src = sc.sources.get(r.source) ?: return fail("internal error: no source")
+  emitColumn(mut g, src, r.column, target)
+
+// Column `col` of a source (-1 for the rowid) into `target`, as
+// sqlite3ExprCodeGetColumnOfTable reads it, or from a row in registers as
+// TK_COLUMN under iSelfTab does. REAL columns read as reals
+// (OP_RealAffinity), and a VIRTUAL column is computed from the row.
+fn emitColumn(mut g: G, src: Source, col: int, target: int) -> null | GenError:
+  t = src.table
+  c = t.columns.get(col)
+  real = c is schema.Column and c.affinity == value.affReal()
+  if src.regs >= 0:
+    from = if col < 0 or col == t.rowid_alias:
+      src.regs
+    else:
+      src.regs.add(1, saturate).add(schema.storageOf(t, col), saturate)
+    op(mut g, ops.opSCopy(), from, target, 0)
+    if real and col != t.rowid_alias: op(mut g, ops.opRealAffinity(), target, 0, 0)
+    return null
+  if col < 0 or col == t.rowid_alias:
+    op(mut g, ops.opRowid(), src.cursor, target, 0)
+    return null
+  if t.vtab > 0:
+    op(mut g, ops.opVColumn(), src.cursor, col, target)
+    return null
+  if c is schema.Column and c.generated == schema.genVirtual():
+    return virtualColumn(mut g, t, src.cursor, col, target)
+  op(mut g, ops.opColumn(), src.cursor, schema.storageOf(t, col), target)
+  if real: op(mut g, ops.opRealAffinity(), target, 0, 0)
+  null
+
+// ---------------------------------------------------------------------
+// Operators.
+
+fn unary(mut g: G, e: int, target: int) -> null | GenError:
+  ast = g.ast
+  operand = ast.kid(e, 0)
+  t = ast.flags(e)
+  if t == tokenize.tkMinus():
+    if ast.kind(operand) == parse.nkNumber():
+      return literal(mut g, ast.numberText(operand), ast.flags(operand), true, target)
+    zero = newReg(mut g)
+    op(mut g, ops.opInteger(), 0, zero, 0)
+    r = exprTemp(mut g, operand)!
+    op(mut g, ops.opSubtract(), r, zero, target)
+    return null
+  if t == tokenize.tkPlus(): return expr(mut g, operand, target)
+  r = exprTemp(mut g, operand)!
+  if t == tokenize.tkBitnot():
+    op(mut g, ops.opBitNot(), r, target, 0)
+  else:
+    op(mut g, ops.opNot(), r, target, 0)
+  null
+
+// The VM opcode of a comparison operator, with its P5 flags, or (0, 0).
+struct Cmp:
+  code: int
+  flags: int
+
+// x IS TRUE, IS FALSE, IS NOT TRUE and IS NOT FALSE (TK_TRUTH): an IS or
+// IS NOT whose right side, under any COLLATE, is a TRUE or FALSE that
+// names no column (resolveExprStep). `value` is the word's, and `is_not`
+// marks IS NOT.
+struct Truth:
+  value: bool
+  is_not: bool
+
+fn truthTest(mut g: G, e: int) -> Truth | null:
+  ast = g.ast
+  if ast.kind(e) != parse.nkBinary(): return null
+  o = ast.flags(e)
+  differ = o == parse.opIsNot() or o == parse.opIsDistinct()
+  if not differ and o != parse.opIs() and o != parse.opIsNotDistinct(): return null
+  r = skipCollate(ast, ast.kid(e, 1))
+  if ast.kind(r) != parse.nkColumn() or ast.count(r) != 1: return null
+  word = truthWord(mut g, r)
+  if not word: return null
+  Truth(value: schema.foldName(ast.span(r)) == "true", is_not: differ)
+
+fn comparison(o: int) -> Cmp:
+  if:
+    | o == parse.opEq(): Cmp(code: ops.opEq(), flags: 0)
+    | o == parse.opNe(): Cmp(code: ops.opNe(), flags: 0)
+    | o == parse.opLt(): Cmp(code: ops.opLt(), flags: 0)
+    | o == parse.opLe(): Cmp(code: ops.opLe(), flags: 0)
+    | o == parse.opGt(): Cmp(code: ops.opGt(), flags: 0)
+    | o == parse.opGe(): Cmp(code: ops.opGe(), flags: 0)
+    | o == parse.opIs() or o == parse.opIsNotDistinct(): Cmp(code: ops.opEq(), flags: ops.nullEq())
+    | o == parse.opIsNot() or o == parse.opIsDistinct(): Cmp(code: ops.opNe(), flags: ops.nullEq())
+    | else: Cmp(code: 0, flags: 0)
+
+// The comparison that is true where `code` is false.
+fn negated(code: int) -> int:
+  if:
+    | code == ops.opEq(): ops.opNe()
+    | code == ops.opNe(): ops.opEq()
+    | code == ops.opLt(): ops.opGe()
+    | code == ops.opLe(): ops.opGt()
+    | code == ops.opGt(): ops.opLe()
+    | else: ops.opLt()
+
+fn arithmetic(o: int) -> int:
+  if:
+    | o == parse.opPlus(): ops.opAdd()
+    | o == parse.opMinus(): ops.opSubtract()
+    | o == parse.opStar(): ops.opMultiply()
+    | o == parse.opSlash(): ops.opDivide()
+    | o == parse.opRem(): ops.opRemainder()
+    | o == parse.opConcat(): ops.opConcat()
+    | o == parse.opBitAnd(): ops.opBitAnd()
+    | o == parse.opBitOr(): ops.opBitOr()
+    | o == parse.opLshift(): ops.opShiftLeft()
+    | o == parse.opRshift(): ops.opShiftRight()
+    | else: 0
+
+// exprCodeTargetAndOr: an AND or OR into `target`. One with an operand that
+// is always true or false is the other operand, or that one, made 0 or 1
+// (sqlite3ExprSimplifiedAndOr), so the operand dropped never runs. Else
+// both run, the right first when only the left holds a subquery; a
+// subquery operand run second is skipped when the first decides the result.
+fn andOr(mut g: G, e: int, target: int) -> null | GenError:
+  ast = g.ast
+  is_and = ast.flags(e) == parse.opAnd()
+  alt = simplifiedAndOr(mut g, e, g.outer_on)
+  if alt != e:
+    r = exprReg(mut g, alt)!
+    op(mut g, ops.opAnd(), r, r, target)
+    return null
+  skip_op = if is_and: ops.opIfNot() else: ops.opIf()
+  left = ast.kid(e, 0)
+  right = ast.kid(e, 1)
+  let skip = 0
+  let skips = false
+  let decided = -1
+  let r1 = -1
+  let r2 = -1
+  if rhsFirst(ast, e):
+    now r2 = exprReg(mut g, right)!
+    now decided = r2
+    now skip = newLabel(mut g)
+    now skips = true
+    op(mut g, skip_op, r2, skip, 0)
+    now r1 = exprTemp(mut g, left)!
+  else:
+    now r1 = exprReg(mut g, left)!
+    if hasSubquery(ast, right):
+      now decided = r1
+      now skip = newLabel(mut g)
+      now skips = true
+      op(mut g, skip_op, r1, skip, 0)
+    now r2 = exprTemp(mut g, right)!
+  op(mut g, if is_and: ops.opAnd() else: ops.opOr(), r2, r1, target)
+  if skips:
+    done = newLabel(mut g)
+    op(mut g, ops.opGoto(), 0, done, 0)
+    place(mut g, skip)
+    op(mut g, ops.opOr(), decided, decided, target)
+    place(mut g, done)
+  null
+
+// exprEvalRhsFirst: the left operand holds a subquery and the right none.
+fn rhsFirst(ast: Ast, e: int) -> bool:
+  hasSubquery(ast, ast.kid(e, 0)) and not hasSubquery(ast, ast.kid(e, 1))
+
+fn binary(mut g: G, e: int, target: int) -> null | GenError:
+  ast = g.ast
+  o = ast.flags(e)
+  left = ast.kid(e, 0)
+  right = ast.kid(e, 1)
+  if o == parse.opAnd() or o == parse.opOr(): return andOr(mut g, e, target)
+  tr = truthTest(mut g, e)
+  if tr is Truth:
+    // OP_IsTrue: NULL is false for IS TRUE and IS NOT FALSE, true for the
+    // other two, and IS NOT and FALSE each invert.
+    r = exprTemp(mut g, left)!
+    emit(
+      mut g
+      ops.opIsTrue()
+      r
+      target
+      if tr.value: 0 else: 1
+      ops.P4Int(v: if tr.value != tr.is_not: 0 else: 1)
+      0
+    )
+    return null
+  c = comparison(o)
+  if c.code != 0:
+    sameSize(mut g, e, left, right)!
+    r1 = exprTemp(mut g, left)!
+    r2 = exprTemp(mut g, right)!
+    compareRegs(mut g, c.code, c.flags.bitOr(ops.storeP2()), left, r1, right, r2, target)!
+    return null
+  a = arithmetic(o)
+  if a == 0: return fail(f'not supported yet: ${ast.span(e)}')
+  r1 = exprTemp(mut g, left)!
+  r2 = exprTemp(mut g, right)!
+  op(mut g, a, r2, r1, target)
+  null
+
+// A comparison's operands as wide: sqlite3ExprVectorSize gives a row
+// value's width, a subquery's result columns as its rightmost SELECT has
+// them, and 1 for anything else. Two row values as wide are not compared
+// yet. Resolving checks the widths before any code, with a subquery's star
+// counted as one where the SELECT was not expanded first (resolveExprStep;
+// prep.lsc walks the statements that gen compiles, and this check stands in
+// for it elsewhere). A width that differs only once the star is expanded is
+// the subquery's own error when it is coded. `x IS NULL` and its kin are
+// TK_ISNULL or TK_NOTNULL (parse.y's binaryToUnaryIfNull), with no width to
+// check.
+fn sameSize(mut g: G, e: int, left: int, right: int) -> null | GenError:
+  ast = g.ast
+  if isNullForm(ast, e): return null
+  nl = vectorSize(mut g, left)!
+  nr = vectorSize(mut g, right)!
+  if nl != nr:
+    if genWidth(ast, left) != genWidth(ast, right): return fail("row value misused")
+    if nl == 1 and ast.kind(right) == parse.nkSubquery():
+      return fail(f'sub-select returns ${nr} columns - expected 1')
+    if nr == 1 and ast.kind(left) == parse.nkSubquery(): return fail("row value misused")
+    return fail(f'not supported yet: ${ast.span(e)}')
+  if nl > 1: return fail(f'not supported yet: ${g.ast.span(e)}')
+  null
+
+fn vectorSize(mut g: G, e: int) -> int | GenError:
+  ast = g.ast
+  k = ast.kind(e)
+  if k == parse.nkVector(): return ast.count(e)
+  if k == parse.nkSubquery():
+    sel = ast.kid(e, 0)
+    n = pushWith(mut g, ast.kid(sel, 0))
+    r = bodyWidth(mut g, subqueryCore(g, sel))
+    popWith(mut g, n)
+    return r
+  1
+
+// A comparison of `lnode` (in register lreg) with `rnode` (in rreg), under
+// their comparison affinity and collation: it jumps to p2, or with
+// storeP2 stores its result there.
+fn compareRegs(
+  mut g: G
+  code: int
+  flags: int
+  lnode: int
+  lreg: int
+  rnode: int
+  rreg: int
+  p2: int
+) -> null | GenError:
+  aff = comparisonAffinity(mut g, lnode, rnode)
+  // x IS [NOT] NULL is TK_ISNULL or TK_NOTNULL (binaryToUnaryIfNull), which
+  // looks up no collation: an unknown name is no error there.
+  null_test = flags.bitAnd(ops.nullEq()) != 0 and g.ast.kind(rnode) == parse.nkNull()
+  let coll = value.collBinary()
+  if null_test:
+    c = compareCollation(mut g, lnode, rnode)
+    if c is int: now coll = c
+  else:
+    now coll = compareCollation(mut g, lnode, rnode)!
+  emit(mut g, code, rreg, p2, lreg, ops.P4Int(v: coll), aff.bitOr(flags))
+  null
+
+fn between(mut g: G, e: int, target: int) -> null | GenError:
+  ast = g.ast
+  x = ast.kid(e, 0)
+  lo = ast.kid(e, 1)
+  hi = ast.kid(e, 2)
+  sameSize(mut g, e, x, lo)!
+  sameSize(mut g, e, x, hi)!
+  rx = exprTemp(mut g, x)!
+  rlo = exprTemp(mut g, lo)!
+  t1 = newReg(mut g)
+  compareRegs(mut g, ops.opGe(), ops.storeP2(), x, rx, lo, rlo, t1)!
+  rhi = exprTemp(mut g, hi)!
+  t2 = newReg(mut g)
+  compareRegs(mut g, ops.opLe(), ops.storeP2(), x, rx, hi, rhi, t2)!
+  op(mut g, ops.opAnd(), t1, t2, target)
+  if ast.flags(e).bitAnd(parse.notFlag()) != 0: op(mut g, ops.opNot(), target, target, 0)
+  null
+
+// x IN (list): true when an item equals x; else NULL when x or an item is
+// NULL; else false (sqlite3ExprCodeIN, with its comparison per item). The
+// affinity is x's alone, and the collation x's.
+fn inList(mut g: G, e: int, target: int) -> null | GenError:
+  ast = g.ast
+  x = ast.kid(e, 0)
+  items = ast.kidsFrom(e, 1)
+  is_not = ast.flags(e).bitAnd(parse.notFlag()) != 0
+  if items.length() == 0:
+    op(mut g, ops.opInteger(), if is_not: 1 else: 0, target, 0)
+    return null
+  rx = exprRegNow(mut g, x)!
+  aff = exprAffinity(mut g, x)
+  xc = exprCollation(mut g, x)!
+  coll = if xc.code >= 0: xc.code else: value.collBinary()
+  found = newLabel(mut g)
+  null_seen = newLabel(mut g)
+  done = newLabel(mut g)
+  ck = newReg(mut g)
+  op(mut g, ops.opBitAnd(), rx, rx, ck)
+  noop = inNoop(mut g, e, items)
+  for item in items:
+    ri = if noop: exprTemp(mut g, item)! else: exprReg(mut g, item)!
+    if canBeNull(g, item): op(mut g, ops.opBitAnd(), ck, ri, ck)
+    emit(mut g, ops.opEq(), ri, found, rx, ops.P4Int(v: coll), aff)
+  op(mut g, ops.opIsNull(), ck, null_seen, 0)
+  op(mut g, ops.opInteger(), if is_not: 1 else: 0, target, 0)
+  op(mut g, ops.opGoto(), 0, done, 0)
+  place(mut g, null_seen)
+  op(mut g, ops.opNull(), 0, target, 0)
+  op(mut g, ops.opGoto(), 0, done, 0)
+  place(mut g, found)
+  op(mut g, ops.opInteger(), if is_not: 0 else: 1, target, 0)
+  place(mut g, done)
+  null
+
+// x [NOT] IN (list) as a value. SQLite parses x NOT IN as NOT over x IN, and
+// TK_NOT codes its operand with sqlite3ExprCodeTemp, so a constant one waits
+// as exprTemp's does. ifFalse and ifTrue code either through inList, as they
+// code TK_IN with sqlite3ExprCodeIN.
+fn inValue(mut g: G, e: int, target: int) -> null | GenError:
+  is_not = g.ast.flags(e).bitAnd(parse.notFlag()) != 0
+  if not is_not or not g.const_ok or g.outer_on: return inList(mut g, e, target)
+  constant = constantExpr(mut g, e)
+  if not constant: return inList(mut g, e, target)
+  exprOnce(mut g, e, target)
+
+// x [NOT] IN (list) in a new register.
+fn inListReg(mut g: G, e: int) -> int | GenError:
+  r = newReg(mut g)
+  inList(mut g, e, r)!
+  r
+
+// Whether sqlite3FindInIndex answers IN_INDEX_NOOP for the list of IN `e`:
+// one with an item that is not constant, or with at most 2 items. Its items
+// are each an operand (sqlite3ExprCodeTemp). Else sqlite3CodeRhsOfIN fills a
+// table with them, each coded with sqlite3ExprCode, at once. A column that
+// constant propagation fixed counts as constant (sqlite3InRhsIsConstant).
+fn inNoop(mut g: G, e: int, items: List<int>) -> bool:
+  if items.length() <= 2: return true
+  for item in items:
+    constant = constantExpr(mut g, item)
+    if not constant:
+      fixed = fixedConstant(mut g, null, e, item, -1, 0)
+      if not fixed: return true
+  false
+
+// Whether `e` can be NULL (sqlite3ExprCanBeNull, for literals only).
+fn canBeNull(g: G, e: int) -> bool:
+  k = g.ast.kind(e)
+  not (k == parse.nkNumber() or k == parse.nkString() or k == parse.nkBlob())
+
+// iif(c1, v1, c2, v2, ..., [else]) and if(): a CASE with no base over the
+// arguments, its last one the ELSE when their count is odd, as
+// INLINEFUNC_iif codes it. Only the value chosen runs.
+fn iifCall(mut g: G, args: List<int>, target: int) -> null | GenError:
+  done = newLabel(mut g)
+  let i = 0
+  while i.add(1, saturate) < args.length():
+    w = args.get(i) ?: break
+    then = args.get(i.add(1, saturate)) ?: break
+    next = newLabel(mut g)
+    ifFalse(mut g, w, next, true)!
+    expr(mut g, then, target)!
+    op(mut g, ops.opGoto(), 0, done, 0)
+    place(mut g, next)
+    now i = i.add(2, saturate)
+  last = args.get(i)
+  if last is int: expr(mut g, last, target)! else: op(mut g, ops.opNull(), 0, target, 0)
+  place(mut g, done)
+  null
+
+// CASE [x] WHEN w THEN r ... [ELSE e] END. With x, each WHEN is the test
+// x = w; without, the WHEN itself. A NULL test is false.
+fn caseExpr(mut g: G, e: int, target: int) -> null | GenError:
+  ast = g.ast
+  base = ast.kid(e, 0)
+  otherwise = ast.kid(e, 1)
+  done = newLabel(mut g)
+  let rbase = 0
+  // exprCodeVector: a row value base is coded a field at a time, so its
+  // error comes from the comparison, at once.
+  if base >= 0:
+    now rbase = (
+      if ast.kind(base) == parse.nkVector(): exprReg(mut g, base)! else: exprTemp(mut g, base)!
+    )
+  let i = 2
+  while i.add(1, saturate) < ast.count(e):
+    w = ast.kid(e, i)
+    then = ast.kid(e, i.add(1, saturate))
+    next = newLabel(mut g)
+    if base >= 0:
+      rw = exprTemp(mut g, w)!
+      compareRegs(mut g, ops.opNe(), ops.jumpIfNull(), base, rbase, w, rw, next)!
+    else:
+      ifFalse(mut g, w, next, true)!
+    expr(mut g, then, target)!
+    op(mut g, ops.opGoto(), 0, done, 0)
+    place(mut g, next)
+    now i = i.add(2, saturate)
+  if otherwise >= 0: expr(mut g, otherwise, target)! else: op(mut g, ops.opNull(), 0, target, 0)
+  place(mut g, done)
+  null
+
+// A function call: an aggregate's result in an aggregate query's output,
+// coalesce and ifnull inline (they stop at the first value not NULL),
+// likely, unlikely and likelihood as their first argument alone
+// (INLINEFUNC_unlikely), iif and if as a CASE (INLINEFUNC_iif), or
+// OP_Function over the arguments.
+fn function(mut g: G, e: int, target: int) -> null | GenError:
+  // SQLite codes a constant call once, at once (sqlite3ExprCodeRunJustOnce
+  // from TK_FUNCTION), with nothing inside it put off.
+  if g.const_ok and not g.outer_on and g.ast.kid(e, 4) < 0:
+    constant = constantExpr(mut g, e)
+    if constant:
+      now g.const_ok = false
+      r = functionCall(mut g, e, target)
+      now g.const_ok = true
+      return r
+  functionCall(mut g, e, target)
+
+fn functionCall(mut g: G, e: int, target: int) -> null | GenError:
+  ast = g.ast
+  name = ast.name(ast.kid(e, 0))
+  // A window call has its value in a register while its row is shown;
+  // anywhere else it is misused (resolve.c's NC_AllowWin).
+  if ast.kid(e, 4) >= 0:
+    for w in g.wins:
+      if w.node == e:
+        op(mut g, ops.opSCopy(), w.reg, target, 0)
+        return null
+    return fail(f'misuse of window function ${name}()')
+  if ast.kid(e, 2) >= 0 or ast.kid(e, 3) >= 0: return fail(f'not supported yet: ${ast.span(e)}')
+  misused = windowOnlyError(g, e)
+  if misused is GenError: return misused
+  f = findFunction(g, e)!
+  if func.isAggregate(f):
+    reg = aggReg(g, e)
+    if reg < 0:
+      return fail(
+        if g.ddl: f'unknown function: ${name}()' else: f'misuse of aggregate function ${name}()'
+      )
+    op(mut g, ops.opSCopy(), reg, target, 0)
+    return null
+  args = ast.kid(e, 1)
+  arg_nodes = if args >= 0: ast.kidsFrom(args, 0) else: []
+  lower = schema.foldName(name)
+  if lower == "coalesce" or lower == "ifnull":
+    done = newLabel(mut g)
+    let i = 0
+    for a in arg_nodes:
+      expr(mut g, a, target)!
+      now i = i.add(1, saturate)
+      if i < arg_nodes.length(): op(mut g, ops.opNotNull(), target, done, 0)
+    place(mut g, done)
+    return null
+  if func.isUnlikely(f):
+    first = arg_nodes.get(0) ?: return fail(f'wrong number of arguments to function ${name}()')
+    return expr(mut g, first, target)
+  if func.isIif(f): return iifCall(mut g, arg_nodes, target)
+  base = newRegs(mut g, arg_nodes.length())
+  let i = 0
+  let coll = -1
+  for a in arg_nodes:
+    exprArg(mut g, a, base.add(i, saturate))!
+    if coll < 0 and func.needsCollation(f):
+      c = exprCollation(mut g, a)!
+      now coll = c.code
+    now i = i.add(1, saturate)
+  // P5: where a pure function runs, as OP_PureFunc's P5 says, for
+  // sqlite3NotPureFunc (sqlite3VdbeAddFunctionCall).
+  emit(
+    mut g
+    ops.opFunction()
+    arg_nodes.length()
+    base
+    target
+    ops.P4Func(f: f, coll: if coll < 0: value.collBinary() else: coll)
+    if func.pure(f): g.self_ref else: 0
+  )
+  // sqlite3VdbeAddFunctionCall: a function may raise an error.
+  mayAbort(mut g)
+  null
+
+// x [NOT] LIKE y [ESCAPE z] and x [NOT] GLOB y: parse.y makes them
+// like(y, x[, z]) and glob(y, x), and puts NOT LIKE's NOT over the call.
+fn like(mut g: G, e: int, target: int) -> null | GenError:
+  if g.ast.flags(e).bitAnd(parse.notFlag()) == 0: return likeCall(mut g, e, target)
+  r = newReg(mut g)
+  likeCall(mut g, e, r)!
+  op(mut g, ops.opNot(), r, target, 0)
+  null
+
+// The call of a LIKE or GLOB without its NOT. REGEXP and MATCH stay
+// refused: 3.54.0 has no built-in regexp(), and its MATCH (func.c 2350-2351,
+// sqlite3_overload_function) only fails, with "unable to use function
+// MATCH in the requested context".
+fn likeCall(mut g: G, e: int, target: int) -> null | GenError:
+  // parse.y makes it a TK_FUNCTION, so a constant one is coded once, at once,
+  // as function() codes it.
+  if g.const_ok and not g.outer_on:
+    constant = constantExpr(mut g, e)
+    if constant:
+      now g.const_ok = false
+      r = likeCallNow(mut g, e, target)
+      now g.const_ok = true
+      return r
+  likeCallNow(mut g, e, target)
+
+fn likeCallNow(mut g: G, e: int, target: int) -> null | GenError:
+  ast = g.ast
+  code = ast.flags(e).bitAnd(parse.notFlag().bitNot())
+  if code != parse.likeLike() and code != parse.likeGlob():
+    return fail(f'not supported yet: ${ast.span(e)}')
+  mut args: List<int> = [ast.kid(e, 1), ast.kid(e, 0)]
+  if ast.kid(e, 2) >= 0: now args.push(ast.kid(e, 2))
+  f = func.find(likeName(ast, e), args.length())
+  if f is func.FuncError: return GenError(code: f.code, message: f.message)
+  base = newRegs(mut g, args.length())
+  let i = 0
+  for a in args:
+    exprArg(mut g, a, base.add(i, saturate))!
+    now i = i.add(1, saturate)
+  p4 = ops.P4Func(f: f, coll: value.collBinary())
+  p5 = if func.pure(f): g.self_ref else: 0
+  emit(mut g, ops.opFunction(), args.length(), base, target, p4, p5)
+  mayAbort(mut g)
+  null
+
+// The LIKE_KW token between a LIKE's operands as written, LIKE or GLOB in
+// any case. It names the function in SQLite's messages (parse.y's
+// likeop), so `x GLOB y ESCAPE z` gives "wrong number of arguments to
+// function GLOB()".
+fn likeName(ast: Ast, e: int) -> str:
+  from = ast.node(ast.kid(e, 0)).end
+  to = ast.node(ast.kid(e, 1)).start
+  between = ast.text.slice(from, to) ?: return "like"
+  for t in tokenize.tokenize(between):
+    if t.kind == tokenize.tkLikeKw(): return between.slice(t.start, t.end) ?: "like"
+  "like"
+
+// A scalar subquery or EXISTS. One that reads nothing of the query around
+// it runs once (OP_Once) and keeps its value. EXPLAIN QUERY PLAN shows
+// either as SCALAR SUBQUERY N (sqlite3CodeSubselect), CORRELATED when it
+// runs for each row.
+fn subquery(mut g: G, e: int, target: int) -> null | GenError:
+  ast = g.ast
+  exists = ast.kind(e) == parse.nkExists()
+  sel = ast.kid(e, 0)
+  r = newReg(mut g)
+  have = newLabel(mut g)
+  once_n = newOnce(mut g)
+  once_at = op(mut g, ops.opOnce(), once_n, have, 0)
+  if exists: op(mut g, ops.opInteger(), 0, r, 0) else: op(mut g, ops.opNull(), 0, r, 0)
+  saved = g.ref_depth
+  now g.ref_depth = 1000000
+  enclosing = depth(g)
+  dest: Dest = if exists: DestExists(reg: r, done: have) else: DestScalar(reg: r, done: have)
+  id = selId(g, ast.kid(sel, 1))
+  shown_at = explainLine(mut g, true, f'SCALAR SUBQUERY ${id}')
+  saved_sub = g.sub_sel
+  now g.sub_sel = sel
+  coded = selectInto(mut g, sel, dest)
+  now g.sub_sel = saved_sub
+  coded!
+  explainPop(mut g)
+  correlated = g.ref_depth <= enclosing
+  now g.ref_depth = saved.min(g.ref_depth)
+  if correlated:
+    noop(mut g, once_at)
+    explainRetext(mut g, shown_at, f'CORRELATED SCALAR SUBQUERY ${id}')
+  place(mut g, have)
+  op(mut g, ops.opSCopy(), r, target, 0)
+  null
+
+// x IN (SELECT ...) (sqlite3ExprCodeIN): over the rowids or an index of
+// the table when the query is only its column (inOpen); else over an
+// ephemeral index, built once unless the subquery is correlated. FALSE
+// when the subquery has no rows; else NULL when x is NULL; TRUE when x is
+// found; else NULL when the subquery gave a NULL, and FALSE otherwise. The
+// rows and x take the comparison's affinity (exprINAffinity), and the
+// index its collation.
+fn inSelect(mut g: G, e: int, target: int) -> null | GenError:
+  inQuery(mut g, e, g.ast, g.ast.kid(e, 1), target)
+
+// x IN [schema.]table[(args)], which parse.y makes x IN (SELECT * FROM
+// table[(args)]): the query is parsed from the names' and arguments' own
+// text and compiled from its own tree.
+fn inTable(mut g: G, e: int, target: int) -> null | GenError:
+  tree = parse.parse(inTableQuery(g.ast, e))
+  if tree is parse.SyntaxError: return fail(tree.message)
+  inQuery(mut g, e, tree, tree.kid(tree.root, 0), target)
+
+// The text of the query x IN [schema.]table[(args)] stands for.
+fn inTableQuery(ast: Ast, e: int) -> str:
+  db = ast.kid(e, 1)
+  name = ast.kid(e, 2)
+  args = ast.kid(e, 3)
+  table = if db >= 0: ast.span(db) + "." + ast.span(name) else: ast.span(name)
+  "SELECT * FROM " + table + (if args >= 0: ast.span(args) else: "")
+
+// The ephemeral index an IN's query fills, and the affinity its rows and
+// x take.
+struct InSet:
+  cursor: int
+  aff: str
+  filter: int  // its Bloom filter, or -1
+
+// x IN the query `sel` of tree `tree`.
+fn inQuery(mut g: G, e: int, tree: parse.Ast, sel: int, target: int) -> null | GenError:
+  ast = g.ast
+  // sqlite3ExprCodeIN tests the Bloom filter only where a miss and a NULL go
+  // the same way (destIfFalse == destIfNull).
+  same = g.in_same
+  now g.in_same = false
+  x = ast.kid(e, 0)
+  if ast.kind(x) == parse.nkVector(): return fail(f'not supported yet: ${ast.span(e)}')
+  x_aff = exprAffinity(mut g, x)
+  xc = exprCollation(mut g, x)!
+  saved_ast = g.ast
+  setAst(mut g, tree)
+  cand = inCandidate(mut g, sel)
+  setAst(mut g, saved_ast)
+  if cand is InCandidate:
+    found = inOpen(mut g, x, cand, false)!
+    if found is InSource:
+      return inMember(mut g, e, found, pairAffinity(inColumnAffinity(cand), x_aff), target)
+  setAst(mut g, tree)
+  filled = inSetFill(mut g, sel, x_aff, xc, true)
+  setAst(mut g, saved_ast)
+  set = filled!
+  r = exprRegNow(mut g, x)!
+  if set.aff != "": emit(mut g, ops.opAffinity(), r, 1, 0, ops.P4Str(v: set.aff), 0)
+  eph = set.cursor
+  done = newLabel(mut g)
+  yes = newLabel(mut g)
+  smallest = newReg(mut g)
+  op(mut g, ops.opInteger(), 0, target, 0)
+  op(mut g, ops.opRewind(), eph, done, 0)
+  op(mut g, ops.opColumn(), eph, 0, smallest)
+  op(mut g, ops.opNull(), 0, target, 0)
+  op(mut g, ops.opIsNull(), r, done, 0)
+  missed = newLabel(mut g)
+  if set.filter >= 0 and same:
+    emit(mut g, ops.opFilter(), set.filter, missed, r, ops.P4Int(v: 1), filterRegs())
+  emit(mut g, ops.opFound(), eph, yes, r, ops.P4Int(v: 1), 0)
+  place(mut g, missed)
+  // NULLs sort first, so the smallest entry says whether there is one.
+  op(mut g, ops.opIsNull(), smallest, done, 0)
+  op(mut g, ops.opInteger(), 0, target, 0)
+  op(mut g, ops.opGoto(), 0, done, 0)
+  place(mut g, yes)
+  op(mut g, ops.opInteger(), 1, target, 0)
+  place(mut g, done)
+  if ast.flags(e).bitAnd(parse.notFlag()) != 0: op(mut g, ops.opNot(), target, target, 0)
+  null
+
+// x IN the rowids or an index of a table (inOpen), as sqlite3ExprCodeIN
+// tests it: FALSE when there are no entries; else NULL when x is NULL;
+// TRUE when x is found; else NULL when the column holds a NULL, which an
+// ascending index has first and a descending one last (sqlite3SetHasNullFlag);
+// FALSE otherwise. A rowid is never NULL, and OP_SeekRowid gives x numeric
+// affinity itself; x takes the comparison's affinity `aff` for an index.
+fn inMember(mut g: G, e: int, src: InSource, aff: int, target: int) -> null | GenError:
+  ast = g.ast
+  r = exprRegNow(mut g, ast.kid(e, 0))!
+  if not src.rowid and aff > value.affBlob():
+    emit(mut g, ops.opAffinity(), r, 1, 0, ops.P4Str(v: affChar(aff)), 0)
+  cur = src.cursor
+  done = newLabel(mut g)
+  yes = newLabel(mut g)
+  missed = newLabel(mut g)
+  edge = newReg(mut g)
+  op(mut g, ops.opInteger(), 0, target, 0)
+  op(mut g, if src.desc: ops.opLast() else: ops.opRewind(), cur, done, 0)
+  if not src.rowid: op(mut g, ops.opColumn(), cur, 0, edge)
+  op(mut g, ops.opNull(), 0, target, 0)
+  op(mut g, ops.opIsNull(), r, done, 0)
+  if src.rowid:
+    op(mut g, ops.opSeekRowid(), cur, missed, r)
+    op(mut g, ops.opGoto(), 0, yes, 0)
+  else:
+    emit(mut g, ops.opFound(), cur, yes, r, ops.P4Int(v: 1), 0)
+    op(mut g, ops.opIsNull(), edge, done, 0)
+  place(mut g, missed)
+  op(mut g, ops.opInteger(), 0, target, 0)
+  op(mut g, ops.opGoto(), 0, done, 0)
+  place(mut g, yes)
+  op(mut g, ops.opInteger(), 1, target, 0)
+  place(mut g, done)
+  if ast.flags(e).bitAnd(parse.notFlag()) != 0: op(mut g, ops.opNot(), target, target, 0)
+  null
+
+// The query's rows into a new ephemeral index, under the collation and
+// affinity of comparing them with x.
+fn inSetFill(mut g: G, sel: int, x_aff: int, xc: Coll, bloom_ok: bool) -> InSet | GenError:
+  width = selectWidth(mut g, sel)!
+  if width != 1: return fail(f'sub-select returns ${width} columns - expected 1')
+  aff = pairAffinity(inSubqueryAffinity(mut g, sel), x_aff)
+  sc = inSubqueryCollation(mut g, sel)!
+  coll = if:
+    | xc.explicit: xc.code
+    | sc.explicit: sc.code
+    | xc.code >= 0: xc.code
+    | sc.code >= 0: sc.code
+    | else: value.collBinary()
+  eph = newCursor(mut g)
+  built = newLabel(mut g)
+  once_n = newOnce(mut g)
+  once_at = op(mut g, ops.opOnce(), once_n, built, 0)
+  emit(
+    mut g
+    ops.opOpenEphemeral()
+    eph
+    1
+    0
+    ops.P4Key(v: record.KeyInfo(colls: [coll], sort_flags: [0]))
+    0
+  )
+  // A Bloom filter of the set, where x is tested for membership and the
+  // collation is BINARY (sqlite3FindInIndex's bloomOk, sqlite3CodeRhsOfIN).
+  // A correlated set, and one filled through a sorter, has none.
+  let filter = -1
+  if bloom_ok and coll == value.collBinary():
+    now filter = newRegs(mut g, filterRegs())
+    op(mut g, ops.opNull(), 0, filter, filter.add(filterRegs(), saturate).sub(1, saturate))
+  saved_bloom = g.bloom_at
+  now g.bloom_at = []
+  saved = g.ref_depth
+  now g.ref_depth = 1000000
+  enclosing = depth(g)
+  aff_text = if aff > value.affBlob(): affChar(aff) else: ""
+  id = selId(g, g.ast.kid(sel, 1))
+  shown_at = explainLine(mut g, true, f'LIST SUBQUERY ${id}')
+  // sqlite3CodeRhsOfIN codes a copy of the query (sqlite3SelectDup).
+  saved_dup = g.dup_sel
+  now g.dup_sel = true
+  saved_sub = g.sub_sel
+  now g.sub_sel = sel
+  filled = selectInto(mut g, sel, DestSet(cursor: eph, aff: aff_text, first: false, bloom: filter))
+  now g.dup_sel = saved_dup
+  now g.sub_sel = saved_sub
+  added = g.bloom_at
+  now g.bloom_at = saved_bloom
+  filled!
+  explainPop(mut g)
+  correlated = g.ref_depth <= enclosing
+  now g.ref_depth = saved.min(g.ref_depth)
+  if correlated:
+    noop(mut g, once_at)
+    explainRetext(mut g, shown_at, f'CORRELATED LIST SUBQUERY ${id}')
+  if correlated or added.length() == 0:
+    for a in added:
+      noop(mut g, a)
+    now filter = -1
+  place(mut g, built)
+  InSet(cursor: eph, aff: aff_text, filter: filter)
+
+// ---------------------------------------------------------------------
+// Conditions: jumps on an expression's truth.
+
+// Jumps to `label` when `e` is false, or NULL if `jump_if_null`.
+fn ifFalse(mut g: G, e: int, label: int, jump_if_null: bool) -> null | GenError:
+  ast = g.ast
+  k = ast.kind(e)
+  jin = if jump_if_null: ops.jumpIfNull() else: 0
+  if k == parse.nkBinary():
+    o = ast.flags(e)
+    left = ast.kid(e, 0)
+    right = ast.kid(e, 1)
+    if o == parse.opAnd() or o == parse.opOr():
+      alt = simplifiedAndOr(mut g, e, g.outer_on)
+      if alt != e: return ifFalse(mut g, alt, label, jump_if_null)
+      first = if rhsFirst(ast, e): right else: left
+      second = if first == right: left else: right
+      if o == parse.opAnd():
+        ifFalse(mut g, first, label, jump_if_null)!
+        return ifFalse(mut g, second, label, jump_if_null)
+      skip = newLabel(mut g)
+      ifTrue(mut g, first, skip, not jump_if_null)!
+      ifFalse(mut g, second, label, jump_if_null)!
+      place(mut g, skip)
+      return null
+    tr = truthTest(mut g, e)
+    if tr is Truth:
+      // IS TRUE and IS NOT FALSE are false where x is false, or NULL for IS
+      // TRUE; the other two where x is true, or NULL for IS FALSE.
+      if tr.value != tr.is_not:
+        return ifFalse(mut g, left, label, not tr.is_not)
+      return ifTrue(mut g, left, label, not tr.is_not)
+    c = comparison(o)
+    if c.code != 0:
+      sameSize(mut g, e, left, right)!
+      r1 = exprTemp(mut g, left)!
+      r2 = exprTemp(mut g, right)!
+      flags = if c.flags != 0: c.flags else: jin
+      return compareRegs(mut g, negated(c.code), flags, left, r1, right, r2, label)
+  if k == parse.nkUnary() and ast.flags(e) == tokenize.tkNot():
+    return ifTrue(mut g, ast.kid(e, 0), label, jump_if_null)
+  // NOT LIKE: the call, then the NOT above it as ifTrue codes it.
+  if k == parse.nkLike() and ast.flags(e).bitAnd(parse.notFlag()) != 0:
+    r = newReg(mut g)
+    likeCall(mut g, e, r)!
+    op(mut g, ops.opIf(), r, label, if jump_if_null: 1 else: 0)
+    return null
+  if k == parse.nkNullTest():
+    r = exprTemp(mut g, ast.kid(e, 0))!
+    op(mut g, if ast.flags(e) == 1: ops.opNotNull() else: ops.opIsNull(), r, label, 0)
+    return null
+  if k == parse.nkBetween() and ast.flags(e).bitAnd(parse.notFlag()) == 0:
+    x = ast.kid(e, 0)
+    sameSize(mut g, e, x, ast.kid(e, 1))!
+    sameSize(mut g, e, x, ast.kid(e, 2))!
+    rx = exprTemp(mut g, x)!
+    lo = ast.kid(e, 1)
+    rlo = exprTemp(mut g, lo)!
+    compareRegs(mut g, ops.opLt(), jin, x, rx, lo, rlo, label)!
+    hi = ast.kid(e, 2)
+    rhi = exprTemp(mut g, hi)!
+    return compareRegs(mut g, ops.opGt(), jin, x, rx, hi, rhi, label)
+  // x IN (list) where NULL counts as false: an Eq for each item, and a jump
+  // when none matched (sqlite3ExprCodeIN with destIfNull == destIfFalse).
+  if (
+    k == parse.nkInList()
+    and ast.flags(e).bitAnd(parse.notFlag()) == 0
+    and jump_if_null
+    and ast.count(e) > 1
+  ):
+    x = ast.kid(e, 0)
+    rx = exprRegNow(mut g, x)!
+    aff = exprAffinity(mut g, x)
+    xc = exprCollation(mut g, x)!
+    coll = if xc.code >= 0: xc.code else: value.collBinary()
+    ok = newLabel(mut g)
+    items = ast.kidsFrom(e, 1)
+    noop = inNoop(mut g, e, items)
+    for item in items:
+      ri = if noop: exprTemp(mut g, item)! else: exprReg(mut g, item)!
+      emit(mut g, ops.opEq(), ri, ok, rx, ops.P4Int(v: coll), aff)
+    op(mut g, ops.opGoto(), 0, label, 0)
+    place(mut g, ok)
+    return null
+  // ExprAlwaysFalse jumps, and ExprAlwaysTrue codes nothing.
+  never = alwaysTruth(mut g, e, false, g.outer_on)
+  if never:
+    op(mut g, ops.opGoto(), 0, label, 0)
+    return null
+  always = alwaysTruth(mut g, e, true, g.outer_on)
+  if always: return null
+  now g.in_same = inQueryTest(g, e) and jump_if_null != (ast.flags(e).bitAnd(parse.notFlag()) != 0)
+  // TK_IN goes to sqlite3ExprCodeIN, never put off as a whole.
+  got = if k == parse.nkInList(): inListReg(mut g, e) else: exprTemp(mut g, e)
+  now g.in_same = false
+  r = got!
+  op(mut g, ops.opIfNot(), r, label, if jump_if_null: 1 else: 0)
+  null
+
+// Jumps to `label` when `e` is true, or NULL if `jump_if_null`.
+fn ifTrue(mut g: G, e: int, label: int, jump_if_null: bool) -> null | GenError:
+  ast = g.ast
+  k = ast.kind(e)
+  jin = if jump_if_null: ops.jumpIfNull() else: 0
+  if k == parse.nkBinary():
+    o = ast.flags(e)
+    left = ast.kid(e, 0)
+    right = ast.kid(e, 1)
+    if o == parse.opAnd() or o == parse.opOr():
+      alt = simplifiedAndOr(mut g, e, g.outer_on)
+      if alt != e: return ifTrue(mut g, alt, label, jump_if_null)
+      first = if rhsFirst(ast, e): right else: left
+      second = if first == right: left else: right
+      if o == parse.opOr():
+        ifTrue(mut g, first, label, jump_if_null)!
+        return ifTrue(mut g, second, label, jump_if_null)
+      skip = newLabel(mut g)
+      ifFalse(mut g, first, skip, not jump_if_null)!
+      ifTrue(mut g, second, label, jump_if_null)!
+      place(mut g, skip)
+      return null
+    tr = truthTest(mut g, e)
+    if tr is Truth:
+      // IS TRUE and IS NOT FALSE are true where x is true, or NULL for IS
+      // NOT FALSE; the other two where x is false, or NULL for IS NOT TRUE.
+      if tr.value != tr.is_not:
+        return ifTrue(mut g, left, label, tr.is_not)
+      return ifFalse(mut g, left, label, tr.is_not)
+    c = comparison(o)
+    if c.code != 0:
+      sameSize(mut g, e, left, right)!
+      r1 = exprTemp(mut g, left)!
+      r2 = exprTemp(mut g, right)!
+      flags = if c.flags != 0: c.flags else: jin
+      return compareRegs(mut g, c.code, flags, left, r1, right, r2, label)
+  if k == parse.nkUnary() and ast.flags(e) == tokenize.tkNot():
+    return ifFalse(mut g, ast.kid(e, 0), label, jump_if_null)
+  if k == parse.nkLike() and ast.flags(e).bitAnd(parse.notFlag()) != 0:
+    r = newReg(mut g)
+    likeCall(mut g, e, r)!
+    op(mut g, ops.opIfNot(), r, label, if jump_if_null: 1 else: 0)
+    return null
+  if k == parse.nkNullTest():
+    r = exprTemp(mut g, ast.kid(e, 0))!
+    op(mut g, if ast.flags(e) == 1: ops.opIsNull() else: ops.opNotNull(), r, label, 0)
+    return null
+  // ExprAlwaysTrue jumps, and ExprAlwaysFalse codes nothing.
+  always = alwaysTruth(mut g, e, true, g.outer_on)
+  if always:
+    op(mut g, ops.opGoto(), 0, label, 0)
+    return null
+  never = alwaysTruth(mut g, e, false, g.outer_on)
+  if never: return null
+  now g.in_same = inQueryTest(g, e) and jump_if_null == (ast.flags(e).bitAnd(parse.notFlag()) != 0)
+  got = if k == parse.nkInList(): inListReg(mut g, e) else: exprTemp(mut g, e)
+  now g.in_same = false
+  r = got!
+  op(mut g, ops.opIf(), r, label, if jump_if_null: 1 else: 0)
+  null
+
+// Whether `e` is x [NOT] IN a query, which ifFalse and ifTrue code as a value
+// that they test. SQLite codes x NOT IN as NOT over x IN.
+fn inQueryTest(g: G, e: int) -> bool:
+  k = g.ast.kind(e)
+  k == parse.nkInSelect() or k == parse.nkInTable()

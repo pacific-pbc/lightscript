@@ -1,0 +1,981 @@
+// The tree cache: the parsed tree of each
+// imported module of a program, whether the loader parsed it or took its text from
+// the imports memo (`LSC_TREE_STORE`, below), and of each hidden module the link adds (`hiddenTree`, below), kept in the build
+// cache so an edit build reads it rather than parsing the module again
+// (`treesFilled`, modules.lsc). An entry is keyed by lsc's own
+// identity, the module's text and its lines' layout (`treeKey`), and
+// holds the tree as the checked codec writes it (`cuPutProgram`, checked_codec.lsc), so an entry is only ever read by
+// the lsc that wrote it, for the very text it parsed. Reading a tree took
+// about a seventh of parsing it: a large program's 43 memo modules parsed serially in
+// 1007 to 1149 ms and read back in 143 to 157 ms (a CI host, Nov 24).
+//
+// An entry is the codec's bytes and then the sha256 of those bytes, as
+// 64 hex digits (`sealedTree`): an entry cut short, or changed in place,
+// fails its seal and counts as a miss, so the module parses and its entry
+// is written again.
+//
+// `LSC_SOURCES_CACHE` is `on` (the default), `off` (no entry read or
+// written: main's path) or `verify` (every module parses, and each tree
+// read, encoded again, and its parse, encoded, must both be exactly the
+// entry's bytes, which also sees the order of the tree's maps, or the
+// build fails).
+
+// The mode `LSC_SOURCES_CACHE` gives; `main` refused any value that is not
+// a mode before any work (lsc_switches.lsc).
+fn sourcesCacheMode[env]() -> str:
+  mode = lscSwitchMode("LSC_SOURCES_CACHE")
+  if mode == "": "on" else: mode
+
+// The mode `LSC_TREE_STORE` gives: `on`, the default, keeps the tree of
+// each module the loader parsed (one whose text the memo did not know) as
+// well as of each the memo supplied that had no entry, so the first build
+// of a module fills the cache and the next program that imports it reads
+// its tree; `off` keeps only the latter, as before. A module's entry is
+// the same either way (`treeKey`).
+fn treeStoreMode[env]() -> str:
+  mode = lscSwitchMode("LSC_TREE_STORE")
+  if mode == "": "on" else: mode
+
+// The mode `LSC_TREE_MOVE` gives: where each kept tree read is keyed and
+// moved to its module's first line (`movedTree`). "tasks", the default:
+// in the task that reads it, beside the other modules'; "serial": on the
+// build's thread, one module after another, as before (the kill switch);
+// "verify": in the tasks, and again on the build's thread, and the build
+// fails where the two trees' bytes differ.
+fn treeMoveMode[env]() -> str:
+  mode = lscSwitchMode("LSC_TREE_MOVE")
+  if mode == "": "tasks" else: mode
+
+// The first line of an entry's meta file, so no entry of another kind is
+// read as one.
+fn treeCacheVersion() -> str:
+  "lsc2-tree-cache 3"
+
+// The cache's key for module `unit`'s tree, under lsc's own identity `own` (never the memo's salt,
+// which `lsc test` sets to a fixed phrase): its text and its files' layout, `file_lines`
+// counted from the module's own first line, and `file_sizes` (modules.lsc), which place its lines
+// within it. No program-wide position: an entry holds the tree as if the module began on line 1,
+// moved to the module's own first line as it is read (`movedTree`), so a module that starts at
+// another line in another program, its files included, reads the same entry.
+//
+// The text goes in as its sha256 (`treeTextDigest`), which the read keeps
+// (`TreeRead.text`, `TreeFresh.text`), so the module interfaces' verify
+// takes it rather than hashing every module's text again (modules.lsc,
+// `Loaded.source_digests`).
+fn treeKey(own: str, unit: ModuleUnit) -> str:
+  treeKeyFrom(own, unit, treeTextDigest(unit.text))
+
+// The sha256 of a module's text, in hex.
+fn treeTextDigest(text: str) -> str:
+  hash.sha256(text.bytes()).finish().hex()
+
+// `treeKey` with the text's digest given.
+fn treeKeyFrom(own: str, unit: ModuleUnit, text_digest: str) -> str:
+  let text = "lsc2 tree 2\n" + own + "\nlines"
+  for n in unit.file_lines:
+    now text = text + " " + n.sub(unit.first_line, saturate).text()
+  now text = text + "\nsizes"
+  for n in unit.file_sizes:
+    now text = text + " " + n.text()
+  now text = text + "\n" + text_digest
+  hash.sha256(text.bytes()).finish().hex()
+
+// `program` as the checked codec writes it.
+fn encodeTree(program: Program) -> Bytes:
+  mut w = CuWriter(
+    out: Bytes.withCapacity(262144)
+    texts: Map<str, int>()
+    env_mode: 0
+    env_nodes: []
+  )
+  cuPutProgram(mut w, program)
+  w.out
+
+// The seal of an entry's codec bytes `tree`: their sha256 in hex.
+fn treeSeal(tree: Bytes) -> str:
+  hash.sha256(tree).finish().hex()
+
+// An entry for the codec bytes `tree`: the bytes, then their seal.
+fn sealedTree(tree: Bytes) -> Bytes:
+  mut out = Bytes.withCapacity(tree.length().add(64, saturate))
+  now out.append(tree)
+  now out.append(treeSeal(tree).bytes())
+  out
+
+// The codec bytes of entry `bytes`, or null where its seal does not match:
+// cut short, or changed in place.
+fn unsealedTree(bytes: Bytes) -> Bytes | null:
+  if bytes.length() < 64: return null
+  end = bytes.length().sub(64, saturate)
+  tree = bytes.slice(0, end) ?: return null
+  seal = bytes.slice(end, bytes.length()) ?: return null
+  if seal.text() != treeSeal(tree): return null
+  tree
+
+// The tree an entry's `bytes` hold, or null where they are not one whole
+// tree: the reader went wrong, or stopped before the end.
+fn decodeTree(bytes: Bytes) -> Program | null:
+  mut r = CuReader(data: bytes, at: 0, bad: false, texts: [], shared: [])
+  program = cuTakeWhole(mut r)
+  if r.bad or r.at != bytes.length(): return null
+  program
+
+// What one entry's read found for the module at `at` of the load: its
+// tree, with the codec bytes it was read from, or none.
+struct TreeRead:
+  at: int
+  key: str
+  tree: Program | null
+  bytes: Bytes
+  // Whether `tree` is moved to the module's first line already
+  // (`readTreeMoved`).
+  moved: bool = false
+  // The module's text's digest its key was made from (`treeTextDigest`),
+  // or "" where the caller keyed it.
+  text: str = ""
+
+// What one module the loader parsed needs of the tree cache: its key, and
+// its tree moved to line 1 where no entry holds it yet (null where one
+// does).
+struct TreeFresh:
+  key: str
+  stored: Program | null
+  // The module's text's digest (`treeTextDigest`).
+  text: str = ""
+
+// Whether the cache at `dir`, or the read layer `layer`, has an entry for
+// `key`. In `dir` it is a hit as a read makes it (`cacheHit`): the meta
+// file names this lsc's version and the program that is there, and its
+// time, when the entry was last used, is renewed, with one meta file
+// written. Without that renewal another build's prune, which removes the
+// entries used least recently, could remove an entry this build kept the
+// key of. A damaged entry is not present: it is stored again. In the layer
+// the meta file's being there is enough, and nothing there is written.
+fn treePresent[fs.read, fs.write](dir: str, key: str, layer: str) -> bool:
+  hit <= cacheHit(dir, key, treeCacheVersion())
+  if hit is CacheHit: return true
+  if layer == "": return false
+  there <= fs.info(under(layer, key) + ".meta")
+  there is not IoError
+
+// `TreeFresh` of module `unit`, whose tree `parsed` the loader made, moved
+// `by` lines to line 1 where it is to be stored.
+fn treeFreshFor[fs.read, fs.write](
+  dir: str
+  own: str
+  unit: ModuleUnit
+  parsed: Program
+  by: int
+  layer: str = ""
+) -> TreeFresh:
+  digest = treeTextDigest(unit.text)
+  key = treeKeyFrom(own, unit, digest)
+  present <= treePresent(dir, key, layer)
+  if present: return TreeFresh(key: key, stored: null, text: digest)
+  TreeFresh(key: key, stored: movedTree(parsed, 0.sub(by, saturate)), text: digest)
+
+fn readTreeEntry[fs.read, fs.write](dir: str, key: str, at: int, layer: str = "") -> TreeRead:
+  missed = TreeRead(at: at, key: key, tree: null, bytes: Bytes())
+  hit <= cacheHit(dir, key, treeCacheVersion(), read: layer)
+  found = hit ?: return missed
+  read <= fs.readBytes(found.program)
+  if read is IoError: return missed
+  tree = unsealedTree(read) ?: return missed
+  program = decodeTree(tree) ?: return missed
+  TreeRead(at: at, key: key, tree: program, bytes: tree)
+
+// `readTreeEntry` of module `at`'s entry, keyed in the task (`treeKey`),
+// with the tree read moved `by` lines to the module's first line
+// (`movedTree`): the same function, on the same inputs, as the build's
+// thread would call after the read (`treesFilledFrom`), so modules move
+// side by side. On a large program's edit build the keys and moves took about 0.48 s
+// of the build's thread, one module after another (Nov 27 2026). `moved`
+// says the tree is moved; `bytes` stay the entry's.
+fn readTreeMoved[fs.read, fs.write](
+  dir: str
+  own: str
+  unit: ModuleUnit
+  at: int
+  by: int
+  layer: str = ""
+) -> TreeRead:
+  digest = treeTextDigest(unit.text)
+  got <= readTreeEntry(dir, treeKeyFrom(own, unit, digest), at, layer)
+  read = TreeRead(...got, text: digest)
+  tree = read.tree ?: return read
+  TreeRead(...read, tree: movedTree(tree, by), moved: true)
+
+// `readTreeEntry` of module `at`'s entry, keyed in the task, not moved
+// (`LSC_TREE_MOVE=serial` and `verify`), with the text's digest kept.
+fn readTreeKeyed[fs.read, fs.write](
+  dir: str
+  own: str
+  unit: ModuleUnit
+  at: int
+  layer: str = ""
+) -> TreeRead:
+  digest = treeTextDigest(unit.text)
+  read <= readTreeEntry(dir, treeKeyFrom(own, unit, digest), at, layer)
+  TreeRead(...read, text: digest)
+
+// Module `name`'s tree as the build takes it, from `one`, read with the
+// cache on: `tree`, `one`'s, where its task moved it already
+// (`readTreeMoved`), else `tree` moved `by` lines here. Under
+// `LSC_TREE_MOVE=verify` a tree moved in its task is checked against this
+// thread's own move of the entry's bytes, decoded again, and a difference
+// fails the build.
+fn placedTree(
+  one: TreeRead
+  tree: Program
+  by: int
+  move: str
+  name: str
+) -> Program | CompileError:
+  if not one.moved: return movedTree(tree, by)
+  if move != "verify": return tree
+  serial = movedTree(decodeTree(one.bytes) ?: tree, by)
+  if encodeTree(serial) != encodeTree(tree):
+    return CompileError(
+      message: f'error: LSC_TREE_MOVE=verify: module `${name}`\'s tree moved in its task differs from its move on the build\'s thread'
+    )
+  tree
+
+// The sources with every tree filled (`sourcesFilled`), the trees read
+// from the cache where it has them; the keys this build read or found present, which the
+// prune keeps; the trees parsed for want of an entry, to store once the
+// build is done; and what the log says.
+struct TreesFilled:
+  sources: BuildSources
+  used: List<str>
+  stores: List<(str, Program)>
+  hits: int
+  misses: int
+
+// `sourcesFilled` of `sources`, with the cache at `dir` (none where it is
+// "") for lsc `own` in `mode`. A module the loader parsed keeps its tree;
+// one it took from the memo is read where an entry holds it, and parsed
+// where none does. With `mode` `on` and `fresh` `on` (`LSC_TREE_STORE`), the
+// tree of each module the loader parsed, `#!` scripts aside, is stored too
+// where neither this cache nor the read layer holds it, so the build that
+// parses a module is the one that fills the cache. Under `verify` every
+// module parses, and a tree read that differs from its parse is an error.
+fn treesFilledFrom[fs.read, fs.write, task](
+  dir: str
+  own: str
+  mode: str
+  sources: BuildSources
+  layer: str = ""
+  move: str = "tasks"
+  fresh: str = "on"
+) -> TreesFilled | CompileError:
+  no_keys: List<str> = []
+  no_stores: List<(str, Program)> = []
+  if dir == "" or own == "" or mode == "off":
+    return TreesFilled(
+      sources: sourcesFilled(sources)
+      used: no_keys
+      stores: no_stores
+      hits: 0
+      misses: 0
+    )
+  loaded = sources.loaded
+  // Each tree read is moved in its task (`readTreeMoved`), where the cache
+  // is on and `LSC_TREE_MOVE` is not "serial"; under `LSC_SOURCES_CACHE=
+  // verify` the reads stay as read, for the checks below.
+  in_tasks = mode == "on" and move != "serial"
+  mut reading: List<Task<TreeRead>> = []
+  mut freshening: List<Task<TreeFresh>> = []
+  mut fresh_at: List<int> = []
+  let i = 1
+  while i < loaded.units.length():
+    unit = loaded.units.get(i) ?: break
+    parsed = loaded.programs.get(i)
+    if parsed is Program:
+      if mode == "on" and fresh == "on" and not unit.text.startsWith("#!"):
+        now freshening.push(task treeFreshFor(dir, own, unit, parsed, unitShift(loaded, i), layer))
+        now fresh_at.push(i)
+    elif not unit.text.startsWith("#!"):
+      if in_tasks:
+        now reading.push(task readTreeMoved(dir, own, unit, i, unitShift(loaded, i), layer))
+      else:
+        now reading.push(task readTreeKeyed(dir, own, unit, i, layer))
+    now i = i.add(1, saturate)
+  read <= reading
+  fresh_read <= freshening
+  mut programs = loaded.programs
+  mut used: List<str> = []
+  mut missed: List<(int, str)> = []
+  mut digests = Map<int, str>()
+  for one in read:
+    if one.text != "": now digests[one.at] = one.text
+    if tree := one.tree:
+      now used.push(one.key)
+      if mode == "on":
+        unit = loaded.units.get(one.at)
+        name = if unit is ModuleUnit: unit.path.join(".") else: f'#${one.at}'
+        placed = placedTree(one, tree, unitShift(loaded, one.at), move, name)
+        if placed is CompileError: return placed
+        now programs[one.at] = placed
+    else:
+      now missed.push((one.at, one.key))
+  kept = sourcesFilled(withPrograms(sources, programs))
+  if mode == "verify":
+    for one in read:
+      if tree := one.tree:
+        parsed = kept.loaded.programs.get(one.at)
+        by = unitShift(loaded, one.at)
+        moved = movedTree(tree, by)
+        // `==` does not see a map's order, which lsc2 depends on
+        // (checked_codec_base.lsc): the tree read, encoded again, and its
+        // parse moved to line 1, encoded, must both be the entry's very
+        // bytes, and the tree read, moved to the module's lines, must be
+        // its parse, encoded alike.
+        if (
+          parsed is null
+          or moved != parsed
+          or encodeTree(movedTree(parsed ?: tree, 0.sub(by, saturate))) != one.bytes
+          or encodeTree(tree) != one.bytes
+          or encodeTree(moved) != encodeTree(parsed ?: tree)
+        ):
+          unit = loaded.units.get(one.at)
+          name = if unit is ModuleUnit: unit.path.join(".") else: f'#${one.at}'
+          return CompileError(
+            message: f'error: LSC_SOURCES_CACHE=verify: the kept tree of module `${name}` differs from its parse'
+          )
+  hits = used.length()
+  mut stores: List<(str, Program)> = []
+  // The modules the loader parsed: each entry there already is kept from
+  // the prune; each without one is stored.
+  let fresh_index = 0
+  for one in fresh_read:
+    if tree := one.stored: now stores.push((one.key, tree)) else: now used.push(one.key)
+    if at := fresh_at.get(fresh_index):
+      if one.text != "": now digests[at] = one.text
+    now fresh_index = fresh_index.add(1, saturate)
+  for pair in missed:
+    (at, key) = pair
+    if parsed := kept.loaded.programs.get(at):
+      now stores.push((key, movedTree(parsed, 0.sub(unitShift(loaded, at), saturate))))
+  TreesFilled(
+    sources: withSourceDigests(kept, digests)
+    used: used
+    stores: stores
+    hits: hits
+    misses: missed.length()
+  )
+
+// How far module `at` of `loaded` sits from line 1: its `first_line`
+// less one, which `movedTree` moves a kept tree by.
+fn unitShift(loaded: Loaded, at: int) -> int:
+  unit = loaded.units.get(at) ?: return 0
+  unit.first_line.sub(1, saturate)
+
+// `sources` with `programs` as its load's trees, in the directory's load
+// too where there is one.
+fn withPrograms(sources: BuildSources, programs: Map<int, Program>) -> BuildSources:
+  loaded = Loaded(...sources.loaded, programs: programs)
+  if found := sources.found:
+    return BuildSources(
+      ...sources
+      loaded: loaded
+      found: LoadedDirectory(...found, loaded: loaded)
+    )
+  BuildSources(...sources, loaded: loaded)
+
+// `sources` with `digests` as its load's text digests
+// (`Loaded.source_digests`), in the directory's load too where there is one.
+fn withSourceDigests(sources: BuildSources, digests: Map<int, str>) -> BuildSources:
+  loaded = Loaded(...sources.loaded, source_digests: digests)
+  if found := sources.found:
+    return BuildSources(
+      ...sources
+      loaded: loaded
+      found: LoadedDirectory(...found, loaded: loaded)
+    )
+  BuildSources(...sources, loaded: loaded)
+
+// What `storeTrees` stored: the keys written, and how many failed.
+struct TreesStored:
+  keys: List<str>
+  failed: int
+
+// Each of `stores` written into the cache at `dir`, side by side.
+fn storeTrees[clock, fs.read, fs.write, task](
+  dir: str
+  stores: List<(str, Program)>
+) -> TreesStored:
+  mut handles: List<Task<str | IoError>> = []
+  mut keys: List<str> = []
+  no_warnings: List<str> = []
+  for pair in stores:
+    (key, program) = pair
+    now keys.push(key)
+    now handles.push(
+      task cacheStore(dir, key, sealedTree(encodeTree(program)), no_warnings, treeCacheVersion())
+    )
+  stored <= handles
+  mut kept: List<str> = []
+  let failed = 0
+  let i = 0
+  for one in stored:
+    if one is IoError:
+      now failed = failed.add(1, saturate)
+    elif key := keys.get(i):
+      now kept.push(key)
+    now i = i.add(1, saturate)
+  TreesStored(keys: kept, failed: failed)
+
+// `readTreeEntry` with only `fs.read`, for the link's hidden modules
+// (link.lsc, `pushHidden`), whose texts are known only inside the link,
+// which writes nothing: the entry is whole where its meta file's first
+// line is `treeCacheVersion()` and its second names the program file that
+// is there, as `cacheHitAt` checks. Its time is renewed by the build after
+// the link (build.lsc, `buildLinked`), which also keeps its key from that
+// build's prune (`UnitCache.trees`).
+fn readTreeEntryAt[fs.read](dir: str, key: str) -> TreeRead:
+  missed = TreeRead(at: 0, key: key, tree: null, bytes: Bytes())
+  meta <= fs.readTextStrict(under(dir, key) + ".meta")
+  if meta is IoError: return missed
+  lines = meta.split("\n")
+  if (lines.get(0) ?: "") != treeCacheVersion(): return missed
+  identity <= programIdentity(under(dir, key))
+  if identity == null or (lines.get(1) ?: "") != identity: return missed
+  read <= fs.readBytes(under(dir, key))
+  if read is IoError: return missed
+  tree = unsealedTree(read) ?: return missed
+  program = decodeTree(tree) ?: return missed
+  TreeRead(at: 0, key: key, tree: program, bytes: tree)
+
+// Where the link's hidden modules look their trees up: the cache's
+// folder and lsc's identity, and `LSC_SOURCES_CACHE`'s mode; none where
+// `dir` is "".
+struct HiddenTrees:
+  dir: str = ""
+  own: str = ""
+  mode: str = "off"
+
+// What the link's hidden modules did with the tree cache: the keys of the
+// trees read, and the trees parsed for want of an entry, which the build
+// stores (build.lsc, `buildLinked`).
+struct HiddenTreesUsed:
+  kept: List<str> = []
+  parsed: List<(str, Program)> = []
+
+// The tree of hidden module `unit`: read from the cache where `trees`
+// holds it, else parsed with `syntax`, as `pushHidden` parsed it. Under
+// `verify` it parses too and fails where the entry's bytes are not the
+// parse's, or the tree read, encoded again, is not them.
+fn hiddenTree[fs.read](
+  trees: HiddenTrees
+  unit: ModuleUnit
+  mut used: HiddenTreesUsed
+) -> Program | Diagnostic | CompileError:
+  if trees.dir == "" or trees.own == "" or trees.mode == "off": return syntax(unit.text)
+  key = treeKey(trees.own, unit)
+  got <= readTreeEntryAt(trees.dir, key)
+  if tree := got.tree:
+    if trees.mode == "on":
+      now used.kept.push(key)
+      return tree
+    parsed = syntax(unit.text)
+    if parsed is Diagnostic: return parsed
+    if parsed != tree or encodeTree(parsed) != got.bytes or encodeTree(tree) != got.bytes:
+      return CompileError(
+        message: f'error: LSC_SOURCES_CACHE=verify: the kept tree of the hidden `${unit.path.join(".")}` module differs from its parse'
+      )
+    now used.kept.push(key)
+    return parsed
+  parsed = syntax(unit.text)
+  if parsed is Program: now used.parsed.push((key, parsed))
+  parsed
+
+// The json codecs' tree: the
+// link writes the codecs' source (`writeCodecs`, json_codec.lsc) and
+// parsed it on every build, about 0.45 s of today's edit build of a large program,
+// one thread, though the text changes only when a codec request or a type
+// a codec reads does. The parse is kept here as a module's is: under
+// `codecTreeKey`, lsc's identity and the text, as a tree entry. The link
+// is pure and learns the text only inside it, so the build reads, before
+// the link, the tree the last build of the same program used, which a
+// pointer entry (`codecPointerKey`) names; the link takes it where its
+// key is the key of the text it wrote, and parses the text otherwise
+// (modules.lsc, `codecTreeFor`). `LSC_CODEC_TREE` rules it, with
+// `LSC_SOURCES_CACHE` over it (`codecTreeModeWith`).
+
+// The mode `LSC_CODEC_TREE` gives: `on` (the default), `off` (the codecs
+// parse every build, as before, and every other kept tree is untouched)
+// or `verify` (they parse too, and a kept tree that is not their parse
+// fails the build); `main` refused any other value before any work
+// (lsc_switches.lsc).
+// `LSC_SOURCES_CACHE=off` turns it off as well (build.lsc).
+fn codecTreeMode[env]() -> str:
+  mode = lscSwitchMode("LSC_CODEC_TREE")
+  if mode == "": "on" else: mode
+
+// `LSC_LINK_CODECS`'s mode, "off", "verify" or "on" (codec_kept.lsc): the
+// kept link of the json codecs. It needs their kept tree, so `codecTreesFor`
+// gives it where that is on.
+fn codecLinkMode[env]() -> str:
+  mode = lscSwitchMode("LSC_LINK_CODECS")
+  if mode == "": "on" else: mode
+
+// The codecs' tree's mode, from the tree cache's `sources` and
+// `LSC_CODEC_TREE`'s `codecs`: off where either is off, else `verify`
+// where either is, so the nightly's `LSC_SOURCES_CACHE=verify`
+// (the edit-and-verify bench) compares the codecs' tree too, else on.
+fn codecTreeModeWith(sources: str, codecs: str) -> str:
+  if sources == "off" or codecs == "off": return "off"
+  if sources == "verify" or codecs == "verify": return "verify"
+  "on"
+
+// The first line of a codec pointer entry's meta file.
+fn codecPointerVersion() -> str:
+  "lsc2-codec-pointer 1"
+
+// The tree entry's key for the codecs' source `source`, under lsc's own
+// identity `own`. The codecs' nodes are placed after the program's, and
+// their lines are the source's own, so the text is the whole input of
+// their parse.
+fn codecTreeKey(own: str, source: str) -> str:
+  hash.sha256(("lsc2 codec tree\n" + own + "\n" + source).bytes()).finish().hex()
+
+// The pointer entry's key for the program built from `path` by lsc `own`.
+fn codecPointerKey(own: str, path: str) -> str:
+  hash.sha256(("lsc2 codec pointer\n" + own + "\n" + path).bytes()).finish().hex()
+
+// The codec tree the last build of this program used, which the link may
+// take, and how: the cache's mode and lsc's identity. `key` is "" where
+// there is none, or the cache is off.
+struct CodecTrees:
+  mode: str = "off"
+  own: str = ""
+  key: str = ""
+  tree: Program | null = null
+  // `LSC_LINK_CODECS`'s mode for this link (codec_kept.lsc; "off" where the
+  // tree's is), and the last build's kept link of the codecs.
+  link: str = "off"
+  kept: CodecKept | null = null
+
+// What the link did with the codecs' tree: the key it read, or the key and
+// tree it parsed for want of one, which the build stores (`storeCodecTree`).
+// Both are "" where the program writes no codecs or the cache is off.
+struct CodecTreeUsed:
+  kept: str = ""
+  // Whether the kept tree was compared with a parse (`verify`).
+  compared: bool = false
+  parsed: str = ""
+  tree: Program | null = null
+  // What the link did with the kept link of the codecs (codec_kept.lsc):
+  // "" where it did nothing, else "kept", "linked" (a miss), "compared"
+  // (`verify`) or "off" (the kept link is off); the key of the kept entry it took, or the entry
+  // it made, which the build stores.
+  link: str = ""
+  link_key: str = ""
+  link_made: CodecKept | null = null
+
+// The fewest CPU workers a build must have for `cachedBuildWith` to start
+// the codecs' tree read early (`codecTreeEarly`). Measured on a large program's edit
+// build, a bench host exclusive, the base against the early read: with 16 workers, parse
+// 1577 -> 1509 ms over 8 paired rounds, wall inside its spread; pinned to 4 (`taskset -c 0-3`), parse
+// 1830 -> 1766 and 1846 -> 1793 ms over two sets of 8, but wall 17078 ->
+// 17211 ms over the 16 rounds, the read competing with a front that
+// already keeps every one of 4 workers busy. So a build with 4 or fewer
+// reads in place, as before; 5 to 15 have not been measured.
+fn codecTreeEarlyMinWorkers() -> int:
+  5
+
+// The CPU workers this build's runtime runs, nearly as runtime/tasks.lsc's
+// `workerCount` sizes them: `LSC_CPU_WORKERS` where it is a count from 1
+// to 8192, else the CPUs `env.cpuCount()` counts (the affinity mask and the
+// cgroup's CPU quota, rounded down, where the runtime rounds up and reads
+// cgroup v2 only), capped by `LSC_RESERVED_JOBS` (else the older `PICK_JOBS`) where it is such a count
+// (`cpuWorkersFrom`). `LSC_JOBS` sizes the check's jobs, not the workers.
+fn buildCpuWorkers[env]() -> int:
+  cpuWorkersFrom(
+    env.getRaw("LSC_CPU_WORKERS")?.textLossy() ?: ""
+    env.cpuCount()
+    reservedJobsText()
+  )
+
+// `buildCpuWorkers` from `LSC_CPU_WORKERS`'s text `given`, the CPUs `cpus`
+// and the reservation's text `pick_jobs` (`LSC_RESERVED_JOBS`, else the older `PICK_JOBS`): `given` where it is a count from 1 to
+// 8192; else `cpus`, capped by `pick_jobs` where that is such a count.
+fn cpuWorkersFrom(given: str, cpus: int, pick_jobs: str) -> int:
+  set = int.parse(given)
+  if set is int and set >= 1 and set <= 8192: return set
+  jobs = int.parse(pick_jobs)
+  if jobs is int and jobs >= 1 and jobs <= 8192 and jobs < cpus: return jobs
+  cpus
+
+// Whether this build starts the codecs' tree read early: the switch on and
+// enough workers (`codecTreeEarlyWith`).
+fn codecTreeEarly[env]() -> bool:
+  codecTreeEarlyWith(codecTreeEarlyMode(), buildCpuWorkers())
+
+// `codecTreeEarly` for the switch's mode `mode` and `workers` CPU workers.
+fn codecTreeEarlyWith(mode: str, workers: int) -> bool:
+  mode == "on" and workers >= codecTreeEarlyMinWorkers()
+
+// `LSC_CODEC_TREE_EARLY`: "on" (unset) starts the read of the json codecs' kept tree
+// (`codecTreesFor`) as a task when the build starts, where the build has `codecTreeEarlyMinWorkers`
+// CPU workers or more (`codecTreeEarly`), so it overlaps the tree fill and the link's own reads,
+// and `buildLinked` takes it where it read it before; "off", or fewer workers, reads it there, on
+// the build's thread, as before. Only a build of modules or of a loaded program, the kinds that can
+// reach `buildLinked`, starts it (build_cache.lsc, `cachedBuildWith`); a loaded program that turns
+// out to be one module with no imports compiles without the link, and its early read goes unused,
+// on another core. The read and its result are the same either way: its inputs (the cache's folder,
+// lsc's identity, the modes and the program's path) are all known at the start, and it reads
+// nothing the build makes. A profile of a large program's edit build put it at about 92 ms on the
+// build's thread.
+fn codecTreeEarlyMode[env]() -> str:
+  mode = lscSwitchMode("LSC_CODEC_TREE_EARLY")
+  if mode == "": "on" else: mode
+
+// The codecs' trees for the program at `path`: what the read
+// `cachedBuildWith` starts with the build, where `LSC_CODEC_TREE_EARLY` is
+// on, sent on `started` (`codecTreesSent`), else read now. The read comes
+// by a channel, not a task handle: a handle passed down would have to be
+// waited before each of `buildFrom`'s returns, and the task that sends
+// stays `cachedBuildWith`'s, which waits for it as it returns.
+fn codecTreesTaken[fs.read, fs.write](
+  cache: UnitCache
+  path: str
+  started: Channel<CodecTrees> | null
+) -> CodecTreesGot:
+  if ch := started:
+    if trees <:= ch.receive(): return CodecTreesGot(trees: trees, early: true)
+  got_now <= codecTreesFor(cache.dir, cache.own, cache.codecs, path, link: cache.codec_link)
+  CodecTreesGot(trees: got_now, early: false)
+
+// The codecs' trees `codecTreesTaken` gave, and whether they came from the
+// read started with the build (`early`) or were read in place, which the
+// cache's log says (`lsc build: codecs tree read: early` or `in place`).
+struct CodecTreesGot:
+  trees: CodecTrees
+  early: bool
+
+// `codecTreesFor`, its result sent on `ch` (a task of `cachedBuildWith`'s),
+// where `early`; else `ch` closed, so the link reads in place.
+fn codecTreesSent[fs.read, fs.write](
+  ch: Channel<CodecTrees>
+  early: bool
+  dir: str
+  own: str
+  mode: str
+  path: str
+  link: str
+):
+  if not early:
+    now ch.close()
+    return
+  trees <= codecTreesFor(dir, own, mode, path, link: link)
+  _ <= ch.send(trees)
+
+// The codec tree the pointer at `dir` names for the program at `path`,
+// read before the link (build.lsc, `buildLinked`); none where the cache is
+// off, or the pointer or its tree is missing or not whole.
+fn codecTreesFor[fs.read, fs.write](
+  dir: str
+  own: str
+  mode: str
+  path: str
+  link: str = "off"
+) -> CodecTrees:
+  if dir == "" or own == "" or mode == "off": return CodecTrees()
+  let kept: CodecKept | null = null
+  if link != "off":
+    read <= readCodecKept(dir, own, path)
+    now kept = read
+  off = CodecTrees(mode: mode, own: own, link: link, kept: kept)
+  hit <= cacheHit(dir, codecPointerKey(own, path), codecPointerVersion())
+  found = hit ?: return off
+  text <= fs.readTextStrict(found.program)
+  if text is IoError: return off
+  key = text.trim()
+  if key.length() != 64: return off
+  got <= readTreeEntry(dir, key, 0)
+  tree = got.tree ?: return off
+  CodecTrees(mode: mode, own: own, key: key, tree: tree, link: link, kept: kept)
+
+// The keys `storeCodecTree` leaves for the prune to keep, and whether a
+// store failed.
+struct CodecTreeStored:
+  keys: List<str>
+  failed: bool
+
+// After the link: a parsed codec tree stored, a kept one's time renewed,
+// and the pointer for the program at `path` set to the tree's key.
+fn storeCodecTree[clock, fs.read, fs.write, task](
+  dir: str
+  own: str
+  path: str
+  used: CodecTreeUsed
+) -> CodecTreeStored:
+  let key = used.kept
+  let failed = false
+  if tree := used.tree:
+    now key = used.parsed
+    stored <= storeTrees(dir, [(key, tree)])
+    if stored.failed > 0: now failed = true
+  elif key != "":
+    _ <= cacheHit(dir, key, treeCacheVersion())
+  if key == "": return CodecTreeStored(keys: [], failed: false)
+  pointer = codecPointerKey(own, path)
+  no_warnings: List<str> = []
+  wrote <= cacheStore(dir, pointer, key.bytes(), no_warnings, codecPointerVersion())
+  if wrote is IoError: now failed = true
+  CodecTreeStored(keys: if failed: [] else: [key, pointer], failed: failed)
+
+// A module's tree is kept at its lines as if the module began on line 1, and moved to its own first
+// line when read (`movedTree`), so a module that starts at another line in another program, as a
+// dependency does behind each program's own code, reads the same entry (`treeKey`; a large
+// program's test programs each parsed the same shared module again). The parser writes a module's
+// absolute lines into these places of its tree, and `movedTree` moves each of them:
+// - each node's `line`, and a `const`'s `:` place in its `data`
+//   (`L:C`, parser.lsc's `colon`);
+// - each function's `line`, and each parameter's;
+// - each call label's `line` (`call_labels`);
+// - each arrow note's `line`, and its edits' `line` and `end_line`;
+// - the spelling: its lines, keyed by line, and each call's and
+//   statement's span, `line` and `end_line` (keyed by node id);
+// - each test's `line` and its spans' lines (test_blocks.lsc);
+// - the chain sites' lines (blocks.lsc), and `file_starts`;
+// - a `trailing-block`'s `value`, the line of its first chain line
+//   (parser.lsc, `chainLines`);
+// - place texts `L:C` in `more` (an `asm`'s arch, a narrowing's place,
+//   a call's `timeout_ms:` label);
+// - the names the parser makes from a place, `$for<L>_<C>`, `$part<L>_<C>`
+//   and `$arg<L>_<C>`, wherever a name sits: a node's text, `names`,
+//   `more`, a function's or parameter's name.
+// `LSC_SOURCES_CACHE=verify` parses each module too and fails the build
+// where the moved tree's bytes are not the parse's, so a place this list
+// misses fails loudly rather than reading wrong.
+fn movedTree(p: Program, by: int) -> Program:
+  if by == 0: return p
+  mut nodes: List<Node> = []
+  for n in p.nodes:
+    let data = n.data
+    if n.kind == "const" and n.value == 1: now data = movedPlace(data.textLossy(), by).bytes()
+    text = if heldAsWritten(n.kind): n.text else: movedName(n.text, by)
+    // A `trailing-block`'s value is the line of its first chain line
+    // (parser.lsc, `chainLines`; blocks.lsc, `chainedLine`).
+    value = if n.kind == "trailing-block": movedLine(n.value, by) else: n.value
+    now nodes.push(Node(...n, line: movedLine(n.line, by), text: text, value: value, data: data))
+  mut funcs: List<Func> = []
+  for f in p.funcs:
+    mut params: List<Param> = []
+    for q in f.params:
+      now params.push(Param(...q, name: movedName(q.name, by), line: movedLine(q.line, by)))
+    now funcs.push(
+      Func(...f, name: movedName(f.name, by), line: movedLine(f.line, by), params: params)
+    )
+  // A node that holds the program's own text (`heldAsWritten`: a doc's
+  // lines, an annotation's argument) keeps its text and names as written,
+  // though they take a place's form; an `asm` node's `more` place is the
+  // parser's own (its arch's, which runtime_check.lsc's `archPosition`
+  // reads), and moves.
+  mut names = Map<int, List<str>>()
+  for id, list in p.names:
+    now names[id] = if writtenAt(p, id): list else: list.map(s => movedName(s, by))
+  mut more = Map<int, List<str>>()
+  for id, list in p.more:
+    now more[
+      id
+    ] = if asmAt(p, id):
+      list.map(s => movedPlace(s, by))
+    elif writtenAt(p, id):
+      list
+    else:
+      list.map(s => movedName(movedPlace(s, by), by))
+  mut call_labels = Map<int, List<CallLabel>>()
+  for id, labels in p.call_labels:
+    now call_labels[id] = labels.map(l => CallLabel(...l, line: movedLine(l.line, by)))
+  mut arrows: List<ArrowNote> = []
+  for a in p.arrows:
+    edits = a.edits.map(
+      e => ArrowEdit(...e, line: movedLine(e.line, by), end_line: movedLine(e.end_line, by))
+    )
+    now arrows.push(ArrowNote(...a, line: movedLine(a.line, by), edits: edits))
+  mut lines = Map<int, str>()
+  for line, text in p.spelling.lines:
+    now lines[movedLine(line, by)] = text
+  mut calls = Map<int, CallSpan>()
+  for id, s in p.spelling.calls:
+    now calls[id] = CallSpan(...s, line: movedLine(s.line, by), end_line: movedLine(s.end_line, by))
+  mut statements = Map<int, StatementSpan>()
+  for id, s in p.spelling.statements:
+    now statements[
+      id
+    ] = StatementSpan(...s, line: movedLine(s.line, by), end_line: movedLine(s.end_line, by))
+  mut tests: List<TestCase> = []
+  for t in p.tests:
+    spans = t.spans.map(((a, b)) => (movedLine(a, by), movedLine(b, by)))
+    now tests.push(TestCase(...t, line: movedLine(t.line, by), spans: spans))
+  mut chain = Map<int, List<int>>()
+  for line, ids in p.chain_sites.lines:
+    now chain[movedLine(line, by)] = ids
+  Program(
+    ...p
+    nodes: nodes
+    funcs: funcs
+    names: names
+    more: more
+    call_labels: call_labels
+    arrows: arrows
+    spelling: Spelling(lines: lines, calls: calls, statements: statements)
+    tests: tests
+    chain_sites: ChainSites(...p.chain_sites, lines: chain)
+    file_starts: p.file_starts.map(s => movedLine(s, by))
+  )
+
+// Line `line` moved `by`, where it is a line of the module's text; a
+// line the parser leaves at 0 or below, for a node it made with no place,
+// stays, and so does one of the text a test build writes, 2^30 lines down
+// whatever the module's first line (test_blocks.lsc, `writtenLines`).
+fn movedLine(line: int, by: int) -> int:
+  if line <= 0 or line >= writtenLines(): return line
+  line.add(by, saturate)
+
+// Whether node `id` of `p` is an `asm` block.
+fn asmAt(p: Program, id: int) -> bool:
+  node = p.nodes.get(id) ?: return false
+  node.kind == "asm"
+
+// Whether node `id` of `p` holds the program's own text (cases.lsc,
+// `heldAsWritten`).
+fn writtenAt(p: Program, id: int) -> bool:
+  node = p.nodes.get(id) ?: return false
+  heldAsWritten(node.kind)
+
+// `p`, a module's own tree whose first line in the joined text is
+// `first_line` and whose tag is `tag` (modules.lsc, `moduleNameTag`), with
+// each name the parser made from a place (cases.lsc, `placeNameStem`:
+// `$for<L>_<C>`, `$part<L>_<C>`, `$arg<L>_<C>`) made
+// `<stem><tag>_<L>_<C>`, its line counted from the module's first, from 1,
+// or, in a later file of a module laid out a file at a time, from its
+// file's first line under its file's tag (modules.lsc, `fileNameTag`)
+// (`relativeName`), wherever a name sits: a node's text, `names`, `more`,
+// a function's or parameter's name. Its lines stay the joined text's.
+// The link writes each module so (modules.lsc, `linkUnitsReusing`), so
+// such a name is the same in every program that holds the module, and a
+// line above the module moves it not at all: a check cache's kept run
+// holds its locals by name (check_cache.lsc, the module content's place
+// names), and the lowering cache's run keys write node texts. The typer's
+// accessor parameter counts the same way (cases.lsc, `accessorParam`).
+fn relativePlaceNames(
+  p: Program
+  first_line: int
+  tag: str
+  // Each file's first line in the joined text, for a module of several
+  // files laid out a file at a time (`ModuleUnit.file_lines`), and each
+  // file's tag (modules.lsc, `fileNameTag`): a name in a file but the
+  // first counts its line from its file's first, under its file's tag
+  // (modules.lsc, `madeNamePlace`, as the typer's accessor parameter counts).
+  file_lines: List<int> = []
+  file_tags: List<str> = []
+) -> Program:
+  if first_line <= 1 and tag == "": return p
+  // Only what changes is written again, and a text that does not start with `$` is passed over
+  // before anything else is asked of it: most of a module's nodes, functions and side-table entries
+  // hold no name made from a place, and copying every one of them for every module, kept or not,
+  // cost a large program's link about 230 ms.
+  mut nodes = p.nodes
+  let at = 0
+  for n in p.nodes:
+    if n.text.startsWith("$") and not heldAsWritten(n.kind):
+      text = relativeName(n.text, first_line, tag, file_lines, file_tags)
+      if text != n.text and at < nodes.length(): now nodes[at] = Node(...n, text: text)
+    now at = at.add(1, saturate)
+  mut funcs = p.funcs
+  let fat = 0
+  for f in p.funcs:
+    if f.name.startsWith("$") or paramsHoldPlace(f.params):
+      params = [
+        for q in f.params: Param(
+          ...q
+          name: relativeName(q.name, first_line, tag, file_lines, file_tags)
+        )
+      ]
+      if fat < funcs.length():
+        now funcs[
+          fat
+        ] = Func(
+          ...f
+          name: relativeName(f.name, first_line, tag, file_lines, file_tags)
+          params: params
+        )
+    now fat = fat.add(1, saturate)
+  mut names = p.names
+  for id, list in p.names:
+    if listHoldsPlace(list) and not writtenAt(p, id):
+      now names[id] = list.map(s => relativeName(s, first_line, tag, file_lines, file_tags))
+  mut more = p.more
+  for id, list in p.more:
+    if listHoldsPlace(list) and not (asmAt(p, id) or writtenAt(p, id)):
+      now more[id] = list.map(s => relativeName(s, first_line, tag, file_lines, file_tags))
+  Program(...p, nodes: nodes, funcs: funcs, names: names, more: more)
+
+// Whether a parameter of `params` has a name starting with `$`, as each
+// name made from a place does (`relativeName`).
+fn paramsHoldPlace(params: List<Param>) -> bool:
+  for q in params:
+    if q.name.startsWith("$"): return true
+  false
+
+// Whether a text of `list` starts with `$`, as each name made from a
+// place does (`relativeName`).
+fn listHoldsPlace(list: List<str>) -> bool:
+  for s in list:
+    if s.startsWith("$"): return true
+  false
+
+// `name` as `<stem><tag>_<L>_<C>`, its line counted from `first_line`,
+// from 1, where it is a name the parser makes from a place, `<stem><L>_<C>`
+// (cases.lsc, `placeNameStem`), on a line of the module's text, or, in a
+// later file of a module laid out a file at a time, counted from its file's
+// first line under its file's tag (modules.lsc, `fileNameTag`); with no
+// `tag`, `<stem><L>_<C>`; else `name`. A line before `first_line`, or of
+// the text a test build writes (`movedLine`), stays, and so does a name
+// that already holds a tag.
+fn relativeName(
+  name: str
+  first_line: int
+  tag: str
+  file_lines: List<int> = []
+  file_tags: List<str> = []
+) -> str:
+  if not name.startsWith("$"): return name
+  stem = placeNameStem(name) ?: return name
+  rest = name.stripPrefix(stem) ?: return name
+  if not placeDigits(rest, uint8(95)): return name
+  (line, col) = rest.cut("_") ?: return name
+  n = int.parse(line) catch return name
+  if n < first_line or n >= writtenLines(): return name
+  // In a file of a module of several but its first: from its file's
+  // first line, under its file's tag (modules.lsc, `madeNamePlace`).
+  f = csFirstAtLeast(file_lines, n.add(1, saturate)).sub(1, saturate)
+  if f > 0 and tag != "":
+    file_first = file_lines.get(f) ?: first_line
+    file_tag = file_tags.get(f) ?: tag
+    return f'${stem}${file_tag}_${n.sub(file_first, saturate).add(1, saturate)}_${col}'
+  moved = n.sub(first_line, saturate).add(1, saturate)
+  if tag == "": return f'${stem}${moved}_${col}'
+  f'${stem}${tag}_${moved}_${col}'
+
+// `text` moved `by` lines where it is a place `L:C` the parser writes
+// (cases.lsc, `isLineCol`); else `text`.
+fn movedPlace(text: str, by: int) -> str:
+  if not isLineCol(text): return text
+  (line, col) = text.cut(":") ?: return text
+  n = int.parse(line) catch return text
+  f'${n.add(by, saturate)}:${col}'
+
+// `name` moved `by` lines where it is a name lsc2 makes from a place
+// (cases.lsc, `placeNameStem`: `$for<L>_<C>` and the like); else `name`.
+fn movedName(name: str, by: int) -> str:
+  stem = placeNameStem(name) ?: return name
+  rest = name.stripPrefix(stem) ?: return name
+  if not placeDigits(rest, uint8(95)): return name
+  (line, col) = rest.cut("_") ?: return name
+  n = int.parse(line) catch return name
+  f'${stem}${n.add(by, saturate)}_${col}'

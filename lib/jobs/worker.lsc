@@ -1,0 +1,610 @@
+// The jobs worker: a loop that leases jobs from the
+// jobs server, runs each one's body as a task, beats for it and reports
+// its outcome. A host's worker main builds a WorkerConfig and a Runner
+// (HostKinds, unitkind.lsc, for the `unit`, notice and `ping` kinds) and calls
+// `work`, which returns only when its installed binary has changed, so
+// `keep_alive` starts the new build.
+//
+// For each leased job: `/v1/start` first, and the body runs only on an
+// `ok` answer (`cancel` reports Cancel without running it; `lost` drops
+// it). As the body starts, the start report goes to `/v1/started` with
+// the lease, once and not tried again: the server reads the cross-host start
+// latency from it on its own clock. While it runs, a heartbeat goes every
+// `beat_ms`. The body is cancelled at its kind's `timeout_ms` (reported
+// Retry), when a beat answers `lost` (nothing reported: the server rescued
+// it) or `cancel` (reported Cancel), and when no beat has been answered for
+// `cut_off_ms` (nothing reported: the server's 30 s rescue takes it). A
+// body's error is a Retry, and nothing a body does crashes the worker
+// (AGENTS.md principle 3). The outcome goes to `/v1/end`, tried again
+// briefly, and is dropped once the answer is `lost`.
+//
+// The worker file (`<state_dir>/worker`, backstop.lsc's WorkerFile) is
+// written only on an answer from the server that carries the units
+// whose triggers are on (a fetch's, a start's, a beat's): when the units,
+// the protocol or the host differ from its last write, or when its
+// `written_ms` is worker_refresh_ms old. An answer that would change only
+// `written_ms` writes nothing, so a busy worker writes it about every
+// 20 s, not three times a job. It is written whole and renamed over the
+// old file, with no fsync: the server holds every lease, and the file
+// holds nothing the server's next answer doesn't give again (the
+// field-by-field table is in prs/, jobs-worker-file-syncs). A refusal (a 409 between protocol versions two apart, a token
+// refused) writes nothing, so the file goes stale and each follower's
+// backstop runs as today and alarms.
+
+import json
+
+// One leased job as its body sees it: no lease, which only the worker's
+// calls to the server carry.
+pub struct JobCtx:
+  id: int
+  kind: str
+  queue: str
+  // JSON text the kind decodes and checks.
+  args: str
+  // This run, from 1.
+  attempt: int
+  max_attempts: int
+  timeout_ms: int
+  // When it was enqueued, by the server's clock.
+  created_ms: int
+
+  // The job's idempotency key, the same on every attempt: name each side
+  // effect by it, as a forge comment's marker, an HTTP `Idempotency-Key` or a
+  // file's name, so a second run writes nothing twice.
+  fn key(self) -> str:
+    f'job-${self.id}'
+
+// The kinds a worker runs. A job carries data, never code: the worker
+// runs only kinds compiled into it, through this. `runJob` passes each kind
+// only the grants it names (`proc.only`, `fs.under`), as HostKinds does.
+pub interface Runner:
+  // The units this worker may start (the `unit` kind's allow list: its
+  // own host's units). The worker file lists only those of the server's units
+  // that are here too, so a unit the server lists and this worker would not
+  // start keeps today's cadence.
+  units: List<str>
+
+  // Runs one job's body. An error is a Retry with its message.
+  fn runJob[proc, fs, clock, env](self, job: JobCtx) -> Outcome | IoError
+
+  // After the run: `outcome` as reported, or null when nothing was
+  // (the lease was lost or cut off); `recorded` when the server took it.
+  fn ended[fs, clock](self, job: JobCtx, outcome: Outcome | null, recorded: bool) -> null | IoError
+
+pub struct WorkerConfig:
+  client: Client
+  // This host's name, for the worker file and the log.
+  host: str
+  // The queues it fetches: its own host's (`host/<name>`) and the shared
+  // ones its token names.
+  queues: List<str>
+  kinds: List<str>
+  // Jobs run at once, so a unit held up to its own deadline doesn't hold
+  // another unit's job behind it.
+  slots: int in 1..64
+  // `~/.local/state/jobs`: the worker file and the unit records.
+  state_dir: str
+  // The worker's own installed binary: between jobs, when its size,
+  // modified time or inode differ from what they were at the start, `work`
+  // returns, so the service manager starts the new build. Null: never.
+  binary: str | null
+  // How long a fetch waits on the server for a job (with the 15 s bound the
+  // server holds a fetch to, so a dead worker's fetch leaves its line before
+  // a rescue frees a job); the read's timeout is this plus 10 s.
+  wait_ms: int in 0..60000 = 15_000
+  // How often a running job's heartbeat goes.
+  beat_ms: int in 1..60000 = 10_000
+  // How long a running body goes on with no beat answered before the worker
+  // cancels it: before the server's 30 s rescue runs it again, so two runs
+  // don't overlap. Nothing is reported then.
+  cut_off_ms: int in 1..600000 = 20_000
+  // The waits between fetches the server didn't answer (or refused): the
+  // first, doubling to the most (1, 2, 4 ... 30 s).
+  reconnect_first_ms: int in 1..60000 = 1000
+  reconnect_most_ms: int in 1..600000 = 30_000
+
+// The wait before the next fetch after `failures` in a row (from 1):
+// `first_ms` doubled each time, at most `most_ms`.
+pub fn reconnectWaitMs(
+  failures: int
+  first_ms: int in 1..60000
+  most_ms: int in 1..600000
+) -> int in 1..600000:
+  let wait: int = first_ms.min(most_ms)
+  let n = 1
+  while n < failures and wait < most_ms:
+    now wait = wait.add(wait, saturate).min(most_ms)
+    now n = n.add(1, saturate)
+  wait.clamp(1, 600_000)
+
+// What a running body's watch does next.
+//   run_on: wait `wait_ms` for the body, a beat's answer or the next limit.
+//   deadline: its kind's `timeout_ms` has passed: cancel it, report Retry.
+//   cut_off: no beat answered for `cut_off_ms`: cancel it, report nothing.
+pub type Stop = .run_on | .deadline | .cut_off
+
+pub struct Pace:
+  stop: Stop
+  wait_ms: int
+
+// The 20 s cut-off and the deadline, from monotonic readings: the body
+// started at `started_ms`, the last beat was answered (or the start, at
+// first) at `heard_ms`. The deadline wins when both have passed.
+pub fn pace(now_ms: int, started_ms: int, timeout_ms: int, heard_ms: int, cut_off_ms: int) -> Pace:
+  ran = now_ms.sub(started_ms, saturate)
+  if ran >= timeout_ms: return Pace(stop: .deadline, wait_ms: 0)
+  quiet = now_ms.sub(heard_ms, saturate)
+  if quiet >= cut_off_ms: return Pace(stop: .cut_off, wait_ms: 0)
+  left = timeout_ms.sub(ran, saturate).min(cut_off_ms.sub(quiet, saturate))
+  Pace(stop: .run_on, wait_ms: left.max(1))
+
+// An outcome as `/v1/end` carries it.
+pub fn wireOf(o: Outcome) -> WireOutcome:
+  if o:
+    | is Done: WireOutcome(kind: "done")
+    | is Retry: WireOutcome(kind: "retry", why: o.message)
+    | is Cancel: WireOutcome(kind: "cancel", why: o.reason)
+    | is Snooze: WireOutcome(kind: "snooze", ms: o.ms)
+
+// How old the worker file's `written_ms` may get before an answer that
+// changes nothing else rewrites it. The backstop counts a file older than
+// live_ms (60 s) as not live; an idle worker's fetch is answered at least
+// every `wait_ms` (15 s), so the file stays under about 35 s old while the
+// server answers. Harm prevented: a live worker read as dead. When hit:
+// the next answer rewrites the file.
+pub const worker_refresh_ms = 20_000
+
+// Whether `next`, built from an answer, is to be written over `last`,
+// the last write (null before the first): when anything but `written_ms`
+// differs, when the clock stepped back, or when `last` is `refresh_ms`
+// old.
+pub fn workerFileDue(last: WorkerFile | null, next: WorkerFile, refresh_ms: int) -> bool:
+  l = last ?: return true
+  if WorkerFile(...l, written_ms: next.written_ms) != next: return true
+  if next.written_ms < l.written_ms: return true
+  next.written_ms.sub(l.written_ms, saturate) >= refresh_ms
+
+// The worker file's last write, shared by the fetch loop and the slots.
+service FileMemo:
+  let last: WorkerFile | null = null
+
+  fn get() -> WorkerFile | null:
+    last
+
+  fn put(w: WorkerFile):
+    now last = w
+
+// What each answer's note on the worker file needs: the units this worker
+// may start, the last write, and a turn, so one write runs at a time.
+struct FileNotes:
+  allowed: List<str>
+  memo: FileMemo
+  turn: Semaphore
+
+// The units a worker file lists: the server's units whose triggers are
+// on, those this worker may start, in the server's order.
+pub fn listedUnits(server_units: List<str>, allowed: List<str>) -> List<str>:
+  [for u in server_units: if allowed.contains(u): u]
+
+// The body's view of a leased job.
+pub fn ctxOf(j: WireJob) -> JobCtx:
+  JobCtx(
+    id: j.id
+    kind: j.kind
+    queue: j.queue
+    args: j.args
+    attempt: j.attempt
+    max_attempts: j.max_attempts
+    timeout_ms: j.timeout_ms
+    created_ms: j.created_ms
+  )
+
+// The installed binary's identity: a rename over it (an install) changes
+// the inode, a write in place the size or the modified time.
+pub struct BinaryStamp:
+  size: int
+  modified_ns: int
+  inode: int
+  device: int
+
+// Whether the binary changed since `first`, the stamp read at the start.
+// A read that failed, at the start or now, is no change: the worker runs
+// on, and checks again between the next jobs.
+pub fn binaryChanged(first: BinaryStamp | null, latest: BinaryStamp | null) -> bool:
+  if first is BinaryStamp and latest is BinaryStamp: return first != latest
+  false
+
+// ---- the loop ----------------------------------------------------------
+
+// Runs jobs until the installed binary changes, then returns null once
+// no job is running. An IoError only when the state folder can't be made;
+// every failure after that is logged, and the loop goes on.
+pub fn work[net, clock, task, proc, fs, env, log](
+  cfg: WorkerConfig
+  runner: Runner
+) -> null | IoError:
+  await fs.makeDirs(cfg.state_dir)!
+  first <= binaryStamp(cfg.binary)
+  await workerSay(
+    f'jobs worker on ${cfg.host}: ${cfg.slots} slots; queues ${cfg.queues.join(" ")}; kinds ${cfg.kinds.join(" ")}; units ${runner.units.join(" ")}'
+  )
+  todo = Channel<WireJob>(capacity: 64)
+  freed = Channel<int>(capacity: 64)
+  file = FileNotes(allowed: runner.units, memo: FileMemo(), turn: Semaphore(permits: 1))
+  // A fixed pool of slots takes the leased jobs (a task per job in a
+  // block that runs this long would keep every one: docs/reference.md,
+  // "Tasks", item 3). The fetch loop closes `todo` when it ends, and each
+  // slot ends then.
+  tasks.all:
+    let i = 0
+    while i < cfg.slots:
+      task slot(cfg, runner, file, todo, freed)
+      now i = i + 1
+    task fetchLoop(cfg, file, todo, freed, first)
+  null
+
+fn workerSay[log](line: str):
+  _ <= log.out(line)
+
+fn binaryStamp[fs, log](path: str | null) -> BinaryStamp | null:
+  p = path ?: return null
+  info <= fs.info(p, follow: true)
+  if info is IoError:
+    await workerSay(
+      f'jobs worker: can\'t read ${p} (${info.message}): no restart on a new build until it reads'
+    )
+    return null
+  BinaryStamp(size: info.size, modified_ns: info.modifiedNs, inode: info.inode, device: info.device)
+
+// Leases jobs for the free slots and hands them on, until the binary
+// changes with no job running.
+fn fetchLoop[net, clock, fs, log](
+  cfg: WorkerConfig
+  file: FileNotes
+  todo: Channel<WireJob>
+  freed: Channel<int>
+  first: BinaryStamp | null
+):
+  let busy = 0
+  let failures = 0
+  while true:
+    if busy >= cfg.slots:
+      f <= freed.receive()
+      if f == null: break
+      now busy = busy.sub(1, saturate).max(0)
+      continue
+    let more = true
+    while more:
+      f <= freed.tryReceive()
+      if f is int and busy > 0: now busy = busy.sub(1, saturate) else: now more = false
+    if busy == 0:
+      latest <= binaryStamp(cfg.binary)
+      if binaryChanged(first, latest):
+        await workerSay(
+          f'jobs worker on ${cfg.host}: its binary changed; it ends so the new build starts'
+        )
+        break
+    free = cfg.slots.sub(busy, saturate).clamp(1, 64)
+    got <= fetchOnce(cfg, free)
+    if got is FetchAnswer:
+      now failures = 0
+      wrote <= noteAnswer[fs.under(cfg.state_dir), clock](cfg, file, got.units, got.proto)
+      if wrote is IoError: await workerSay("jobs worker: the worker file: " + wrote.message)
+      for j in got.jobs:
+        _ <= todo.send(j)
+        now busy = busy.add(1, saturate)
+    else:
+      now failures = failures.add(1, saturate)
+      wait = reconnectWaitMs(failures, cfg.reconnect_first_ms, cfg.reconnect_most_ms)
+      await workerSay(f'jobs worker: fetch: ${got.message}; again in ${wait} ms')
+      await clock.sleepMs(wait)
+  now todo.close()
+
+// Why a call got no answer the worker can use.
+struct Unheard:
+  message: str
+
+fn fetchOnce[net](cfg: WorkerConfig, free: int in 1..64) -> FetchAnswer | Unheard:
+  req = FetchRequest(
+    proto: proto_version
+    queues: cfg.queues
+    kinds: cfg.kinds
+    max: free
+    wait_ms: cfg.wait_ms
+  )
+  body = json.encode<FetchRequest>(req)
+  got <= call(cfg.client, "/v1/fetch", body, cfg.wait_ms + 10_000)
+  if got is IoError: return Unheard(message: got.message)
+  if got.status != 200: return Unheard(message: refusalText(got))
+  a = json.decode<FetchAnswer>(got.text)
+  if a is json.DecodeError:
+    return Unheard(message: "the server's answer does not read: " + a.message)
+  a
+
+// Writes the worker file for an answer that listed `server_units`, when
+// workerFileDue says so: a new file, renamed over the old one, so a
+// reader sees the old file or the new one, never a part. No fsync: a
+// process that dies loses nothing (the kernel has the file), and a power
+// cut that loses the last write leaves an older file, or on some file
+// systems an empty one, which the backstop reads as not live or
+// unreadable and runs its follower on today's cadence until the worker's
+// first answer after the restart writes it again.
+fn noteAnswer[fs, clock](
+  cfg: WorkerConfig
+  file: FileNotes
+  server_units: List<str>
+  proto: int
+) -> null | IoError:
+  w = WorkerFile(
+    v: 1
+    written_ms: clock.nowMs()
+    host: cfg.host
+    units: listedUnits(server_units, file.allowed)
+    proto: proto.clamp(0, 65535)
+  )
+  await file.turn.acquire()
+  last <= file.memo.get()
+  if not workerFileDue(last, w, worker_refresh_ms): return null
+  text = encodeWorker(w)
+  if text is json.JsonError:
+    return OtherIoError(message: "the worker file does not encode: " + text.message)
+  path = cfg.state_dir + "/worker"
+  tmp = cfg.state_dir + "/.worker.tmp"
+  await fs.writeText(tmp, text + "\n")!
+  await fs.rename(tmp, path)!
+  await file.memo.put(w)
+  null
+
+// One slot: runs the jobs handed to it, one at a time, until `todo`
+// closes.
+fn slot[net, clock, task, proc, fs, env, log](
+  cfg: WorkerConfig
+  runner: Runner
+  file: FileNotes
+  todo: Channel<WireJob>
+  freed: Channel<int>
+):
+  while j <:= todo.receive():
+    await runLeased(cfg, runner, file, j)
+    _ <= freed.send(1)
+
+// What a start or a beat got: the pulse (`ok`, `lost`, `cancel`), or ""
+// with why, and whether trying again may help (no answer, a 429 or 5xx).
+struct Said:
+  pulse: str
+  why: str
+  transient: bool
+
+// One `/v1/start`, `/v1/started` or `/v1/beat` for `j`: with `whole`,
+// within `timeout_ms` in all (callWithin); otherwise `timeout_ms` for each
+// read and 5 s for the connection (call).
+fn pulseOnce[net, clock, fs, log](
+  cfg: WorkerConfig
+  file: FileNotes
+  path: str
+  j: WireJob
+  timeout_ms: int in 1..600000
+  whole: bool
+) -> Said:
+  body = json.encode<LeaseRequest>(LeaseRequest(proto: proto_version, id: j.id, lease: j.lease))
+  let got: Answer | IoError = OtherIoError(message: "not sent")
+  if whole:
+    now got <= callWithin(cfg.client, path, body, timeout_ms)
+  else:
+    now got <= call(cfg.client, path, body, timeout_ms)
+  if got is IoError: return Said(pulse: "", why: got.message, transient: true)
+  if got.status != 200:
+    return Said(pulse: "", why: refusalText(got), transient: retryable(got.status))
+  a = json.decode<PulseAnswer>(got.text)
+  if a is json.DecodeError:
+    return Said(pulse: "", why: "the server's answer does not read: " + a.message, transient: false)
+  wrote <= noteAnswer[fs.under(cfg.state_dir), clock](cfg, file, a.units, a.proto)
+  if wrote is IoError: await workerSay("jobs worker: the worker file: " + wrote.message)
+  Said(pulse: a.pulse, why: "", transient: false)
+
+// How long the worker's start may take in all: the server's start window
+// (startWindowMs(), counted from the lease) less a second for the fetch's
+// answer to arrive and the server to read the start; past it the server
+// has leased the job again and a start only gets `lost`.
+const start_budget_ms = 9_000
+
+// The longest one `/v1/start` try may take, its connection and its
+// answer together (callWithin). Three tries with their half-second and
+// one-second gaps fill the budget, so a try the server never answers
+// still leaves room for another.
+const start_try_ms = 2_500
+
+// The most tries one start gets: a few quick tries are worth it against a
+// quick refusal or a busy server, and more only load a server that is
+// already struggling.
+const start_tries = 3
+
+// `/v1/start`, tried at most start_tries times, half a second and then a
+// second apart, when the server didn't answer or was busy, all within
+// start_budget_ms: a start that never gets through costs the job the
+// server's start window, with no attempt counted, and the job
+// is leased again. Each try gets start_try_ms, or what the budget has left,
+// for its connection and its answer together: three silent tries end at about
+// 9 s. A server that sends its answer a byte at a time can still hold one try
+// longer (the limit is on each read), and its start then reads `lost`.
+fn startJob[net, clock, fs, log](cfg: WorkerConfig, file: FileNotes, j: WireJob) -> Said:
+  deadline = clock.monoMs().add(start_budget_ms, saturate)
+  let said = Said(pulse: "", why: "not tried", transient: true)
+  let tries = 0
+  let wait = 500
+  while tries < start_tries:
+    left = deadline.sub(clock.monoMs(), saturate)
+    if left < 1: return said
+    now tries = tries + 1
+    try_ms = left.min(start_try_ms).clamp(1, 600000)
+    now said <= pulseOnce(cfg, file, "/v1/start", j, try_ms, true)
+    if said.pulse != "" or not said.transient: return said
+    if tries >= start_tries or clock.monoMs().add(wait, saturate) >= deadline: return said
+    await clock.sleepMs(wait)
+    now wait = wait.add(wait, saturate)
+  said
+
+// How a body's run ended when nothing is to be reported.
+struct Dropped:
+  why: str
+
+fn runLeased[net, clock, task, proc, fs, env, log](
+  cfg: WorkerConfig
+  runner: Runner
+  file: FileNotes
+  j: WireJob
+):
+  job = ctxOf(j)
+  name = f'job ${j.id} (${j.kind}, attempt ${j.attempt})'
+  started <= startJob(cfg, file, j)
+  if started.pulse == "cancel":
+    await finish(cfg, runner, j, job, Cancel(reason: "cancelled before it started"))
+    return
+  if started.pulse != "ok":
+    why = if started.pulse == "": started.why else: "the lease is " + started.pulse
+    await workerSay(f'jobs worker: ${name}: not run: ${why}')
+    return
+  heard = Channel<Said>(capacity: 4)
+  b = task beat(cfg, file, j, heard)
+  told = task startReport(cfg, file, j, heard)
+  h = task runBody(runner, job)
+  end <= watchBody(h, heard, job.timeout_ms, cfg.cut_off_ms)
+  _ <= b.cancel()
+  // The report lands before the outcome, which ends the lease it carries;
+  // a quick body's report is often still on its way. A dropped run's
+  // lease is gone, so its report is not waited for.
+  if end is Dropped:
+    _ <= told.cancel()
+  else:
+    await told
+  if end is Dropped:
+    await workerSay(f'jobs worker: ${name}: stopped, nothing reported: ${end.why}')
+    settled <= runner.ended(job, null, false)
+    if settled is IoError:
+      await workerSay(f'jobs worker: ${name}: after the run: ${settled.message}')
+    return
+  await finish(cfg, runner, j, job, end)
+
+// The start report, sent beside the body as it starts, and
+// waited for (at most its 10 s call) before the outcome is reported. Its
+// answer is a pulse, as a beat's is, so it goes on `heard` too: `lost` or
+// `cancel` there stops the body as a beat's would. A report that gets no
+// answer is not tried again: the beats carry the lease, and only the
+// cross-host latency reading misses it.
+fn startReport[net, clock, fs, log](
+  cfg: WorkerConfig
+  file: FileNotes
+  j: WireJob
+  heard: Channel<Said>
+):
+  said <= pulseOnce(cfg, file, "/v1/started", j, 10_000, false)
+  if said.pulse == "":
+    await workerSay(f'jobs worker: job ${j.id}: the start report: ${said.why}')
+    return
+  _ <= heard.send(said)
+
+// The body, its error a Retry.
+fn runBody[proc, fs, clock, env](runner: Runner, job: JobCtx) -> Outcome:
+  got <= runner.runJob(job)
+  if got is IoError: return Retry(message: got.message)
+  got
+
+// A heartbeat every `beat_ms` while the body runs; each answer, or the
+// lack of one, goes on `heard`. The watch cancels this when the body ends.
+fn beat[net, clock, fs, log](cfg: WorkerConfig, file: FileNotes, j: WireJob, heard: Channel<Said>):
+  while true:
+    await clock.sleepMs(cfg.beat_ms)
+    said <= pulseOnce(cfg, file, "/v1/beat", j, cfg.beat_ms, false)
+    _ <= heard.send(said)
+
+// Waits for the body `h`, and cancels it at its deadline (Retry), on a
+// `lost` beat (Dropped), on a `cancel` beat (Cancel) or when no beat has
+// been answered for `cut_off_ms` (Dropped). Every way out has waited for
+// `h` or cancelled it.
+fn watchBody[clock](
+  h: Task<Outcome>
+  heard: Channel<Said>
+  timeout_ms: int
+  cut_off_ms: int
+) -> Outcome | Dropped:
+  started = clock.monoMs()
+  let heard_ms = started
+  while true:
+    p = pace(clock.monoMs(), started, timeout_ms, heard_ms, cut_off_ms)
+    if p.stop == .deadline:
+      _ <= h.cancel()
+      return Retry(message: f'timed out after ${timeout_ms} ms')
+    if p.stop == .cut_off:
+      _ <= h.cancel()
+      return Dropped(
+        why: f'no heartbeat answered for ${cut_off_ms} ms; the server\'s rescue runs it again'
+      )
+    select:
+      r <= h:
+        return r
+      s <= heard.receive():
+        if s is Said:
+          if s.pulse == "ok": now heard_ms = clock.monoMs()
+          if s.pulse == "lost":
+            _ <= h.cancel()
+            return Dropped(why: "a heartbeat answered lost: the server rescued it")
+          if s.pulse == "cancel":
+            _ <= h.cancel()
+            return Cancel(reason: "jobs cancel, while it ran")
+      await clock.sleepMs(p.wait_ms):
+        pass
+  Dropped(why: "the watch ended")
+
+// What `/v1/end` got: whether the server recorded the outcome, and why
+// not.
+struct Reported:
+  recorded: bool
+  why: str
+
+// Reports `o` and tells the runner.
+fn finish[net, clock, fs, log](
+  cfg: WorkerConfig
+  runner: Runner
+  j: WireJob
+  job: JobCtx
+  o: Outcome
+):
+  name = f'job ${j.id} (${j.kind}, attempt ${j.attempt})'
+  w = wireOf(o)
+  shown = if w.why == "": w.kind else: w.kind + ": " + w.why
+  r <= report(cfg, j, w)
+  if r.recorded:
+    await workerSay(f'jobs worker: ${name}: ${shown}')
+  else:
+    await workerSay(f'jobs worker: ${name}: ${shown}; not recorded: ${r.why}')
+  settled <= runner.ended(job, o, r.recorded)
+  if settled is IoError: await workerSay(f'jobs worker: ${name}: after the run: ${settled.message}')
+
+// `/v1/end`, tried again at 0.5, 1, 2 and 4 s while the server doesn't
+// answer or is busy, for at most `cut_off_ms` in all: past the server's
+// 30 s rescue the lease is gone and the report would be `lost` anyway.
+// A `lost` answer, or a refusal that would come again, ends it at once.
+fn report[net, clock](cfg: WorkerConfig, j: WireJob, w: WireOutcome) -> Reported:
+  body = json.encode<EndRequest>(
+    EndRequest(proto: proto_version, id: j.id, lease: j.lease, outcome: w)
+  )
+  deadline = clock.monoMs().add(cfg.cut_off_ms, saturate)
+  let wait = 500
+  let last = "not tried"
+  while true:
+    got <= call(cfg.client, "/v1/end", body, 10_000)
+    if got is IoError:
+      now last = got.message
+    elif got.status == 200:
+      a = json.decode<EndAnswer>(got.text)
+      if a is json.DecodeError:
+        return Reported(recorded: false, why: "the server's answer does not read: " + a.message)
+      if a.pulse == "ok": return Reported(recorded: true, why: "")
+      return Reported(recorded: false, why: "the lease is " + a.pulse)
+    else:
+      now last = refusalText(got)
+      if not retryable(got.status): return Reported(recorded: false, why: last)
+    if clock.monoMs().add(wait, saturate) > deadline: return Reported(recorded: false, why: last)
+    await clock.sleepMs(wait)
+    now wait = wait.add(wait, saturate).min(4000)
+  Reported(recorded: false, why: last)

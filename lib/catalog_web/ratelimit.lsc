@@ -1,0 +1,296 @@
+// Cost-based rate limits (the Catalog standard, section 7;
+// docs/l11-catalog-web.md, "Rate limits"): a middleware with token buckets in
+// memory, charged each operation's cost, that answers a call over a limit
+// with 429 and tells each caller where it stands in `RateLimit-Policy`
+// and `RateLimit` (draft-ietf-httpapi-ratelimit-headers-11).
+
+import web
+import http
+
+// A refused limiter setup: a policy of an unknown kind, a name that cannot
+// go in a header, a name or a cost listed twice.
+pub error struct RateLimitError:
+  message: str
+
+// An operation's cost in units, as the Catalog dump's `cost`. An operation
+// with none costs 1.
+pub struct Cost:
+  path: str
+  units: int in 1..1000000
+
+// One token bucket policy: `quota` units, up to 1,000,000, refilled evenly
+// over `window_s` seconds, up to 366 days, so a full bucket holds `quota` and refills at `quota /
+// window_s` units a second. Its `kind` says whose bucket a call takes:
+// 1. "principal": the caller's own, over all operations;
+// 2. "principal_op": the caller's own, for each operation apart;
+// 3. "tenant": the caller's tenant's, over all its principals; a caller
+//    with no tenant has none;
+// 4. "global": each operation's, over all callers.
+// `name` is the policy's name in `RateLimit-Policy`: letters, digits,
+// `-`, `_` and `.`.
+pub struct Policy:
+  name: str
+  kind: str
+  quota: int in 1..1000000
+  window_s: int in 1..31622400
+
+// One bucket: `level` units in thousandths, from 0 to the quota's, as of
+// `at_ms`. `carry` is the refill that has not made a whole thousandth
+// yet, in thousandths times `window_s`.
+struct Bucket:
+  level: int
+  carry: int
+  at_ms: int
+
+type BucketKey = (str, str, str)
+
+// The middleware. Build it with `rateLimiter`, which checks its parts.
+// Only `/api` and `/mcp` calls of an operation are charged; MCP's
+// `initialize` and `tools/list` and the app's routes are not.
+// 1. A call must fit every bucket that applies, and is charged in all of
+//    them or none.
+// 2. A call that does not fit is the problem `rate_limited`, 429, with
+//    `retry_after_s`, the longest wait of the buckets it does not fit, and
+//    `policy`, that bucket's policy when it is the caller's own. `/api`
+//    sends it with `Retry-After`; MCP sends it as a tool execution error
+//    in a 200, so the model sees it, with no `Retry-After`.
+// 3. A call whose cost is more than a bucket's quota can never fit: it is
+//    429 `over_quota`, with no `Retry-After`.
+// 4. Every `/api` and `/mcp` reply carries `RateLimit-Policy` and
+//    `RateLimit` for the caller's own bucket closest to its limit: `r`
+//    rounded down, `t` the seconds until it is full, rounded up. A global
+//    bucket is never reported; a caller with no bucket of its own gets
+//    neither header.
+// 5. The buckets live in memory, at most `most_buckets`. When a new one
+//    would pass that, the full ones are dropped (a full bucket is the same
+//    as none), at most once a second; when none can go, the call is 503
+//    `rate_limiter_full`, with `Retry-After: 1`.
+pub struct RateLimiter impl web.Middleware:
+  costs: List<Cost>
+  policies: List<Policy>
+  most_buckets: int in 1..10000000
+  buckets: Map<BucketKey, Bucket>
+  waits: Map<str, int>
+  dropped_ms: int
+
+  fn before(mut self, req: web.Request) -> web.Request | web.Reply | http.Problem:
+    if req.surface != "api" and req.surface != "mcp": return req
+    path = req.op ?: return req
+    cost = costOf(self.costs, path)
+    units = cost * 1000
+    mut keys: List<BucketKey> = []
+    mut states: List<Bucket> = []
+    let wait_s = 0
+    let wait_policy = ""
+    for p in self.policies:
+      k = keyOf(p, req, path) ?: continue
+      if units > capacity(p): return overQuota(path, cost, p)
+      b = refill(self.buckets.get(k) ?: full(p, req.now_ms), p, req.now_ms)
+      if b.level < units:
+        w = secondsFor(p, b, units.sub(b.level, saturate))
+        if w > wait_s:
+          now wait_s = w
+          now wait_policy = if p.kind == "global": "" else: p.name
+      now keys.push(k)
+      now states.push(b)
+    if wait_s > 0:
+      now self.noteWait(req.id, wait_s)
+      return rateLimited(path, cost, wait_s, wait_policy)
+    if self.buckets.length().add(missing(self.buckets, keys), saturate) > self.most_buckets:
+      now self.dropFull(req.now_ms)
+      // Dropping may take a bucket this call needs; count again.
+      if self.buckets.length().add(missing(self.buckets, keys), saturate) > self.most_buckets:
+        now self.noteWait(req.id, 1)
+        return web.problem(503, "rate_limiter_full", "the rate limiter holds its most buckets")
+    mut buckets = self.buckets
+    now self.buckets = Map<BucketKey, Bucket>()
+    let i = 0
+    while i < keys.length() and i < states.length():
+      k = keys[i]
+      b = states[i]
+      now buckets[k] = Bucket(...b, level: b.level.sub(units, saturate))
+      now i = i + 1
+    now self.buckets = buckets
+    req
+
+  // `Retry-After` on a 429 or 503 this middleware gave, and the
+  // `RateLimit` headers on every `/api` and `/mcp` reply.
+  fn after(mut self, req: web.Request, reply: web.Reply) -> web.Reply:
+    let out = reply
+    mut waits = self.waits
+    now self.waits = Map<str, int>()
+    wait = now waits.remove(req.id)
+    now self.waits = waits
+    if wait is int and (reply.status == 429 or reply.status == 503):
+      now out = out.withHeader("Retry-After", wait.text())
+    if req.surface != "api" and req.surface != "mcp": return out
+    let shown: Policy | null = null
+    let shown_bucket = Bucket(level: 0, carry: 0, at_ms: 0)
+    let shown_share = 0
+    for p in self.policies:
+      if p.kind == "global": continue
+      if p.kind == "principal_op" and req.op is null: continue
+      k = keyOf(p, req, req.op ?: "") ?: continue
+      b = refill(self.buckets.get(k) ?: full(p, req.now_ms), p, req.now_ms)
+      share = b.level.mul(1000000, saturate) / capacity(p)
+      if shown is null or share < shown_share:
+        now shown = p
+        now shown_bucket = b
+        now shown_share = share
+    p = shown ?: return out
+    remaining = shown_bucket.level / 1000
+    reset = secondsFor(p, shown_bucket, capacity(p).sub(shown_bucket.level, saturate))
+    now out = out.withHeader("RateLimit-Policy", f'"${p.name}";q=${p.quota};w=${p.window_s}')
+    out.withHeader("RateLimit", f'"${p.name}";r=${remaining};t=${reset}')
+
+  // Remembers the `Retry-After` of request `id` for `after`.
+  fn noteWait(mut self, id: str, seconds: int):
+    mut waits = self.waits
+    now self.waits = Map<str, int>()
+    now waits[id] = seconds
+    now self.waits = waits
+
+  // Drops each bucket that is full at `now_ms`. It looks at every bucket,
+  // so it runs at most once a second: until then a call that needs a new
+  // bucket is refused.
+  fn dropFull(mut self, now_ms: int):
+    if now_ms >= self.dropped_ms and now_ms.sub(self.dropped_ms, saturate) < 1000: return
+    now self.dropped_ms = now_ms
+    mut kept = Map<BucketKey, Bucket>()
+    for k in self.buckets:
+      b = self.buckets.get(k) ?: continue
+      p = policyNamed(self.policies, k) ?: continue
+      if refill(b, p, now_ms).level < capacity(p): now kept[k] = b
+    now self.buckets = kept
+
+// The limiter, once its parts check: each policy's kind is known and its
+// name can go in a header, and no policy name and no cost's path is given
+// twice. `most_buckets` bounds the memory the buckets take.
+pub fn rateLimiter(
+  costs: List<Cost>
+  policies: List<Policy>
+  most_buckets: int in 1..10000000
+) -> RateLimiter | RateLimitError:
+  mut names: List<str> = []
+  for p in policies:
+    if not ["principal", "principal_op", "tenant", "global"].contains(p.kind):
+      return RateLimitError(
+        message: f'the policy "${p.name}" has the kind "${p.kind}"; a kind is principal, principal_op, tenant or global'
+      )
+    if not tokenName(p.name):
+      return RateLimitError(
+        message: f'the policy name "${p.name}" is not letters, digits, -, _ and .'
+      )
+    if names.contains(p.name):
+      return RateLimitError(message: f'the policy "${p.name}" is given twice')
+    now names.push(p.name)
+  mut paths: List<str> = []
+  for c in costs:
+    if paths.contains(c.path):
+      return RateLimitError(message: f'the cost of ${c.path} is given twice')
+    now paths.push(c.path)
+  RateLimiter(
+    costs: costs
+    policies: policies
+    most_buckets: most_buckets
+    buckets: Map<BucketKey, Bucket>()
+    waits: Map<str, int>()
+    dropped_ms: -1000000
+  )
+
+// The cost of operation `path`, 1 when `costs` does not list it.
+pub fn costOf(costs: List<Cost>, path: str) -> int in 1..1000000:
+  for c in costs:
+    if c.path == path: return c.units
+  1
+
+// Whether `name` is letters, digits, `-`, `_` and `.`, and not empty.
+fn tokenName(name: str) -> bool:
+  if name == "": return false
+  for c in name.bytes():
+    letter = (c >= uint8(97) and c <= uint8(122)) or (c >= uint8(65) and c <= uint8(90))
+    digit = c >= uint8(48) and c <= uint8(57)
+    if not letter and not digit and c != uint8(45) and c != uint8(95) and c != uint8(46):
+      return false
+  true
+
+// The bucket of policy `p` that a call of `path` by `req`'s caller takes,
+// or null when the policy does not apply to it.
+fn keyOf(p: Policy, req: web.Request, path: str) -> BucketKey | null:
+  if p.kind:
+    | == "principal": (p.name, req.principal, "")
+    | == "principal_op": (p.name, req.principal, path)
+    | == "tenant": (if req.tenant == "": null else: (p.name, req.tenant, ""))
+    | == "global": (p.name, "", path)
+    | else: null
+
+fn policyNamed(policies: List<Policy>, k: BucketKey) -> Policy | null:
+  (name, _, _) = k
+  for p in policies:
+    if p.name == name: return p
+  null
+
+// A full bucket's level, in thousandths.
+fn capacity(p: Policy) -> int in 1000..1000000000:
+  p.quota * 1000
+
+fn full(p: Policy, now_ms: int) -> Bucket:
+  Bucket(level: capacity(p), carry: 0, at_ms: now_ms)
+
+// `b` refilled to `now_ms`: `quota / window_s` thousandths a millisecond,
+// exactly, up to the quota. A clock that goes back refills nothing. The
+// products stay under 2^63: the gap is at most a window, 3.2e10 ms, and
+// the quota at most 1e6.
+fn refill(b: Bucket, p: Policy, now_ms: int) -> Bucket:
+  if now_ms <= b.at_ms: return b
+  cap = capacity(p)
+  if b.level >= cap: return Bucket(level: cap, carry: 0, at_ms: now_ms)
+  // A bucket refills from empty in `window_s` seconds; a longer gap fills
+  // it whatever the carry.
+  elapsed = now_ms.sub(b.at_ms, saturate).min(p.window_s.mul(1000, saturate).add(1, saturate))
+  total = elapsed.mul(p.quota, saturate).add(b.carry, saturate)
+  added = total / p.window_s
+  level = b.level.add(added, saturate)
+  if level >= cap: return Bucket(level: cap, carry: 0, at_ms: now_ms)
+  Bucket(level: level, carry: total % p.window_s, at_ms: now_ms)
+
+// The whole seconds until `b` has `need` more thousandths, rounded up.
+fn secondsFor(p: Policy, b: Bucket, need: int) -> int:
+  if need <= 0: return 0
+  // Thousandths times window_s still to come, a millisecond giving quota.
+  owed = need.mul(p.window_s, saturate).sub(b.carry, saturate).max(0)
+  ms = ceilDiv(owed, p.quota)
+  ceilDiv(ms, 1000)
+
+fn ceilDiv(a: int, b: int in 1..1000000000) -> int:
+  if a <= 0: return 0
+  q = a / b
+  if a % b > 0: return q.add(1, saturate)
+  q
+
+fn rateLimited(path: str, cost: int, wait_s: int, policy: str) -> http.Problem:
+  let detail = f'${path} costs ${cost} units, more than the caller has left; retry in ${wait_s} s'
+  if policy != "": now detail = detail + f' (policy "${policy}")'
+  p = web.problem(429, "rate_limited", detail).withInt("retry_after_s", wait_s)
+  if policy == "": return p
+  p.withString("policy", policy)
+
+fn overQuota(path: str, cost: int, p: Policy) -> http.Problem:
+  if p.kind == "global":
+    return web.problem(
+      429
+      "over_quota"
+      f'${path} costs ${cost} units, more than a limit of this server allows at once'
+    )
+  web.problem(
+    429
+    "over_quota"
+    f'${path} costs ${cost} units, more than the ${p.quota} that the policy "${p.name}" allows per ${p.window_s} s'
+  ).withString("policy", p.name)
+
+// How many of `keys` have no bucket yet.
+fn missing(buckets: Map<BucketKey, Bucket>, keys: List<BucketKey>) -> int:
+  let n = 0
+  for k in keys:
+    if not buckets.has(k): now n = n.add(1, saturate)
+  n

@@ -1,0 +1,3656 @@
+// sandbox: the OS rules that `proc.start(..., confine: grants)` holds a
+// child to, in the `core` unit after runtime/processes.lsc. It is a port
+// of the Rust lsc's `plan`, `filter` and `imp::confine`, the Rust lsc's
+// `lsc run --os-sandbox`, with no FFI: the start makes the same system
+// calls itself. The Rust file, src/os_sandbox.rs, went with the Rust lsc's
+// sources, and each Rust name below is a part of it.
+//
+// The work splits as lsc's does (`Landlock::prepare`, `restrict` and
+// `fill`):
+// 1. In the parent (`sandboxLayers`, from runtime/processes.lsc's
+//    `startCall`): the plan for the grants; each rule's path opened
+//    O_PATH, and a trial ruleset made from them and closed, so a bad rule
+//    is an error before the start; and the seccomp program, in the
+//    parent's memory. Without `env`, the start cuts the child's
+//    environment to the runtime's own variables (`sandboxKept`).
+// 2. In the vfork child (`sandboxChild`, from `spawnSteps` after the file
+//    actions and before execve): PR_SET_NO_NEW_PRIVS; every descriptor
+//    above stderr close-on-exec; a new ruleset of the opened paths, the
+//    child's own /proc/self and the files behind its final stdin, stdout
+//    and stderr; landlock_restrict_self; `secret_fd:`'s pipe placed on its
+//    descriptor; and PR_SET_SECCOMP. Each is a
+//    system call that allocates nothing, on the child's own stack.
+//
+// The stdio rules (`stdioRule`) are lsc's: they let the child open
+// /dev/stdout, /dev/stderr or /proc/self/fd/<n> again. Each is a rule on
+// the file behind the descriptor, with the read or write access it was
+// opened for (never TRUNCATE or IOCTL_DEV), where that file is a regular
+// file, a character device such as a terminal, or a named pipe. So a confined child,
+// and every program it starts, can open the file behind its own stdin,
+// stdout or stderr, redirected or inherited, by any path that reaches it,
+// with that access, even in a folder `fs.write` leaves out or the grants
+// give no access to: such a file is no channel the child must not write.
+// Where the grants give no other access to the file, a reopen can't
+// truncate a regular file (Landlock ABI 3), so with stdout a file
+// `> /dev/stdout` fails where `>> /dev/stdout` works (the kernel
+// truncates no terminal or named pipe), nor make a device's ioctls
+// through the new descriptor (ABI 5). A socket
+// gets no rule (`stdioRule` skips it), and an unnamed pipe none either
+// (the kernel refuses a rule on a pipefs file, and a failed step adds no
+// rule), so a pipe is the safe channel. The layers leave the
+// stdio rules out (bit 4) only where the grants give `fs_read` and
+// `fs_write` with nothing left out: Landlock then handles no file access
+// a rule could allow.
+//
+// What each grant leaves the child (the Rust lsc's module comment, for
+// a child rather than a program; the rules and the filter here are the
+// same rules and filter):
+// 1. File system (Landlock): `fs` whole, with nothing left out, leaves
+//    file access whole, but for `exec` (item 2). Otherwise every file
+//    access Landlock handles is denied (opening to read, write or `exec`,
+//    listing, making, removing and renaming; truncating from Linux 6.2,
+//    device ioctls from 6.10) except: reads anywhere with `fs.read`;
+//    writes anywhere with `fs.write`, but in what it leaves out (below),
+//    and folder listings anywhere with it, kept folders included; the
+//    child's own program file, to `exec` it; /dev/null, unless the grants
+//    give both `fs.read` and `fs.write` (then it is a file like any other,
+//    under the rules for what `fs.write` leaves out); the files behind
+//    its stdin, stdout and stderr, as each was opened (the stdio rules,
+//    above); reads beneath its own /proc/self and of /sys/fs/cgroup (the
+//    scheduler's worker count); /etc/hosts and /etc/resolv.conf with
+//    `net`, for the resolver; /etc/passwd with `env`, for
+//    `env.userName()`; with `env` or `env.host`, reads of /proc/meminfo,
+//    /proc/loadavg and /proc/stat, and beneath the cgroup2 mount the
+//    starter sees where it is not /sys/fs/cgroup (`sandboxCgroupRule`),
+//    for `env.memory()`, `env.load()`, `env.bootMs()` and `env.limits()`;
+//    making a socket file with `listen`, for
+//    `listen.unix`: anywhere without `fs.write` or with write paths, and with
+//    a whole `fs.write`
+//    only where it may write; and, with `proc` but no `fs.read`, reads and `exec` in the
+//    system's program and library folders, and reads beneath /etc, so a
+//    child it starts can run. Without `fs.write`, seccomp also refuses
+//    changing a file's mode, owner, times or extended attributes, and
+//    truncating one by its path (`metadataNumber`): Landlock holds none of
+//    those metadata changes, and truncating only from Linux 6.2 (ABI 3).
+//    Files the child holds open already are not held: every descriptor
+//    above stderr but `secret_fd:`'s pipe, placed after this pass,
+//    closes at `exec` (`closeAboveStderrAtExec`). Moving a file to another folder needs
+//    Linux 5.19 (Landlock ABI 2) or later under any Landlock rules, even
+//    with `fs` (EXDEV before; `proc.sandboxWarnings` says so).
+// 2. Starting programs: without `proc`, Landlock lets the child `exec`
+//    only its own file (started with `image:`, the start's path, and the
+//    sealed memfd the parent made, which needs no rule),
+//    and seccomp refuses `execveat` and `memfd_create`. From Linux 6.12 (ABI 6), Landlock also keeps it from
+//    signalling any process outside its own rules. Before ABI 6, without
+//    `proc`, seccomp holds signals instead (`signalsOwnOnly`): `kill`
+//    with a signal other than 0, `tkill`, `tgkill`, `rt_sigqueueinfo`
+//    and `rt_tgsigqueueinfo` go only to the child's own pid, and so does
+//    `F_SETOWN`; `F_SETOWN_EX`, `FIOSETOWN`, `SIOCSPGRP` and
+//    `pidfd_send_signal` are refused. Before ABI 6, without `proc`, it
+//    also starts no new process: `fork` and `vfork` are refused, `clone`
+//    is allowed only with `CLONE_THREAD`, and `clone3` answers ENOSYS
+//    (limit 6). On every ABI, without `proc`,
+//    `prlimit64`, `sched_setaffinity`, `sched_setscheduler`,
+//    `sched_setparam` and `sched_setattr` are allowed only on pid 0,
+//    `setpriority` only as `PRIO_PROCESS` on who 0, and `ioprio_set` only
+//    as `IOPRIO_WHO_PROCESS` on who 0. Without `proc`, on every ABI, seccomp
+//    also answers the System V
+//    IPC calls (`shm*`, `sem*`, `msg*`) and the POSIX message queue calls
+//    (`mq_*`) with ENOSYS, as a kernel built without them does (limit 7).
+// 3. Network: without `net` or `listen`, seccomp refuses `socket` and
+//    `socketpair`. Without `net`, it refuses `connect`, so the child
+//    reaches no TCP port, no unix socket (D-Bus, an agent, a container
+//    daemon) and no peer by TCP Fast Open (its sends' MSG_FASTOPEN, with
+//    `listen`); with `listen` alone, `socket` and `socketpair` make only
+//    stream sockets of the unix, IPv4 and IPv6 families, since a datagram
+//    socket sends without `connect`; and from Linux 6.12 Landlock refuses
+//    abstract unix sockets outside its rules. Without `listen`, seccomp
+//    refuses `listen`, and Landlock (Linux 6.7, ABI 4, and later) refuses
+//    binding a TCP port.
+// 4. Environment: without `env`, the child starts with only the
+//    variables the runtime reads for itself (`sandboxKept`), so a secret
+//    in the starter's environment is not in its memory.
+// 5. Always: seccomp refuses io_uring, whose operations no seccomp filter
+//    sees, and the terminal ioctls TIOCSTI and TIOCLINUX, which could type
+//    commands into the shell that started the program; on x86_64 it
+//    refuses the i386 calls and every number from 512 up (x32's calls,
+//    and the range 512 to 547, which a kernel before 5.4 also served to a
+//    64-bit caller); and it answers `keyctl`, `add_key` and `request_key`
+//    with ENOSYS, as a kernel without keyrings does. Every refusal is
+//    an error the child sees (EPERM from seccomp, ENOSYS for the keyrings
+//    and, without `proc`, for System V IPC and POSIX message queues, and
+//    before ABI 6 for `clone3`; from Landlock, EACCES for a file or a TCP port, EXDEV for a
+//    move it can't allow, and EPERM for a signal or an abstract unix
+//    socket), never a kill.
+//
+// Where the kernel has no Landlock or no seccomp filter, and off Linux,
+// the start fails closed unless the grants say `best_effort`: then it
+// applies the layers this system has, and the caller warns of the others
+// (`proc.sandboxWarnings`).
+//
+// The grants as the start's packet carries them (int32 at 116), as each
+// back end packs a `proc.Grants`: bit 0 `fs_read`, 1 `fs_write`, 2 `net`, 3
+// `listen`, 4 `proc`, 5 `env`, 6 `best_effort`, 7 always, so 0 is no
+// `confine:` at all, 8 `keep_out_starter` and 9 `env_host` (the host's
+// facts, which `env` holds too).
+//
+// Paths: the packet's String at 168, as
+// compiler/lsc2/carried/proc_grants.lsc's `grantsText` packs it, also
+// carries the paths of `fs_read_under` and `fs_write_under`, a list of
+// (absolute path, read or write) pairs (`confinePaths`). With paths for
+// `fs.read`, its rules give reads beneath those paths only, where without
+// them they give reads beneath /; with paths for `fs.write`, its writes are
+// beneath those paths only, less what `fs.write` leaves out
+// (`underWrites`). Either way the child keeps what the runtime itself
+// needs, as a child without that grant does: its own program file,
+// /dev/null, its own /proc/self, the scheduler's cgroup files, and with
+// `proc` the system's program and library folders and /etc
+// (`landlockPrepare`). A grant with no paths keeps the rules rooted at /,
+// as before.
+//
+// `fs.write` leaves out lsc's own files (the Rust lsc's `kept_out`):
+// lsc's folder, `${XDG_CACHE_HOME:-$HOME/.cache}/lsc`; the account's own
+// lsc folder, `<home>/.cache/lsc` from /etc/passwd, where that file names
+// a home (`accountCacheFolder`), or `<folder>/lsc` where
+// /etc/lsc/account-cache names `<folder>` for the uid
+// (`accountCacheFileFolder`); `/var/tmp/lsc-<uid>`, where a confined
+// `lsc run` builds when the account's folder can't be used, made where
+// missing and left out where it is this uid's, mode 0700
+// (`confinedScratchFolder`); and, with `keep_out_starter`, the folder of
+// the program that starts the child; without `proc`, /sys/fs/cgroup
+// (`cgroupKeptOut`); and the folders the starter's own
+// `LSC_CONFINE_KEEP_OUT` names (`keepOutFolders`; `sandboxBeside`).
+// Landlock only allows, so the writes are allowed by one rule for each
+// entry beside every folder on the way to those, which the parent lists
+// into the block's records and the child opens again as it adds each
+// (`besideRule`). Before it lists them, the parent removes each file in
+// lsc's folder that has a second name, which would reach the file from
+// where the child may write (`removeSecondNames`).
+
+@extern("lsc_sys_readlinkat")
+@target("linux-x86_64", "linux-arm64")
+fn systemReadlinkat(dir: int32, path: Addr, text: Addr, n: uint64) -> int
+
+// openat2(2), Linux 5.6 on (runtime/linux.lsc), for the paths of a grant
+// (`underRule`): every kernel with Landlock (5.13) has it.
+@extern("lsc_sys_openat2")
+@target("linux-x86_64", "linux-arm64")
+fn systemOpenat2(dir: int32, path: Addr, how: Addr, size: uint64) -> int
+
+// fchmod(2): runtime/linux.lsc's and runtime/darwin.lsc's.
+@extern("lsc_sys_fchmod")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn systemFchmod(fd: int32, mode: int32) -> int
+
+// getuid(2): runtime/linux.lsc's and runtime/darwin.lsc's.
+@extern("lsc_sys_getuid")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn systemRealUser() -> int
+
+// getlogin(2): runtime/darwin.lsc's, for the account's home on macOS
+// (`accountFolder`).
+@extern("lsc_sys_getlogin")
+@target("macos-arm64")
+fn systemLoginName(name: Addr, n: uint64) -> int
+
+// `getenv`'s: runtime/linux.lsc's.
+@extern("lsc.environment_value")
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn environmentValue(name: Addr) -> Addr
+
+// macOS's (runtime/darwin.lsc): getentropy, for the stage's nonce, and
+// proc_pidpath, for this program's own file.
+@extern("lsc_sys_getrandom")
+@target("macos-arm64")
+fn systemRandom(data: Addr, length: uint64, flags: uint32) -> int
+
+@extern("lsc_sys_proc_pidpath")
+@target("macos-arm64")
+fn systemProgramPath(pid: int, path: Addr, n: uint64) -> int
+
+// runtime/linux.lsc's: the path a start from an image gave this program,
+// or null (`starterFolder`).
+@extern("lsc.image_path")
+@target("linux-x86_64", "linux-arm64")
+fn starterImagePath() -> Addr
+
+@extern("lsc_sys_prctl")
+@target("linux-x86_64", "linux-arm64")
+fn systemProcessControl(option: int32, a: int, b: int, c: int, d: int) -> int
+
+@extern("lsc_sys_landlock_create_ruleset")
+@target("linux-x86_64", "linux-arm64")
+fn systemLandlockCreate(attr: Addr, size: int, flags: uint32) -> int
+
+@extern("lsc_sys_landlock_add_rule")
+@target("linux-x86_64", "linux-arm64")
+fn systemLandlockAdd(ruleset: int32, kind: int32, attr: Addr, flags: uint32) -> int
+
+@extern("lsc_sys_landlock_restrict_self")
+@target("linux-x86_64", "linux-arm64")
+fn systemLandlockRestrict(ruleset: int32, flags: uint32) -> int
+
+@extern("lsc_sys_getrlimit")
+@target("linux-x86_64", "linux-arm64")
+fn systemLimit(resource: int32, limits: Addr) -> int
+
+fn grantFsRead() -> int32:
+  1
+
+fn grantFsWrite() -> int32:
+  2
+
+fn grantNet() -> int32:
+  4
+
+fn grantListen() -> int32:
+  8
+
+fn grantProc() -> int32:
+  16
+
+fn grantEnv() -> int32:
+  32
+
+fn grantBestEffort() -> int32:
+  64
+
+fn grantKeepOutStarter() -> int32:
+  256
+
+// `env.host`, the host's facts, which `env` holds too.
+fn grantEnvHost() -> int32:
+  512
+
+// Bit 1024 is `proc.signal`'s, which nothing here reads yet. With
+// Landlock active and no file system grant permitting the /proc reads
+// attach needs, attach fails; `fs.read` can permit it. Without `proc`,
+// Landlock ABI 6 or later keeps the signal scope even when `proc.signal`
+// is granted.
+
+fn granted(bits: int32, grant: int32) -> bool:
+  bits.bitAnd(grant) != 0
+
+// ---------------------------------------------------------------------
+// The environment without `env`: the variables `keptName` keeps.
+
+// The constant texts: the plan's paths, then the variables a child without
+// `env` keeps, each NUL-ended (compiler/lsc2/lower_io.lsc, `sandboxTexts`).
+fn sandboxTexts() -> Addr:
+  rt.external(uint8, 232, "lsc.io.sandbox")
+
+// The variables the runtime reads for itself, which a child without `env`
+// keeps: runtime/tasks.lsc's worker count and its log, `args.script()`'s
+// name from `lsc run`, and the folder for temporary files. Whether the
+// `length` bytes at `name` are one of them.
+fn keptName(name: Addr, length: int) -> bool:
+  (
+    keptAt(name, length, 174, 15)
+    or keptAt(name, length, 190, 19)
+    or keptAt(name, length, 210, 14)
+    or keptAt(name, length, 225, 6)
+  )
+
+fn keptAt(name: Addr, length: int, at: int, kept: int) -> bool:
+  if length != kept: return false
+  text = sandboxTexts().offset(at)
+  let index = 0
+  while index < length:
+    if name.offset(index).load(uint8) != text.offset(index).load(uint8): return false
+    now index = index.add(1, wrap)
+  true
+
+// Whether the environment entry `entry` (a 16-byte string) is a NAME=value
+// whose name is a kept variable.
+fn keptEntry(entry: Addr) -> bool:
+  word = entry.offset(8).load(int)
+  length = textLength(word)
+  if length == 0: return false
+  text = textData(entry.load(Addr), word)
+  let at = 0
+  while at < length and text.offset(at).load(uint8) != 61:
+    now at = at.add(1, wrap)
+  at < length and keptName(text, at)
+
+// The child's environment without `env`: of the `count` entries at `list`,
+// the start's own (`env:`, with `inherit:`'s), those whose names the
+// runtime reads, in order, as a new buffer, with their number at `kept`.
+// Only the start's list is read, never this process's environment, so the
+// cut only narrows. An `env:` entry that the cut would drop is an error,
+// never dropped silently: null, with -1 at `kept`. Null with -2 when the
+// buffer cannot be had, and null with 0 when nothing is kept.
+fn sandboxKept(list: Addr, count: int, given: Addr, given_count: int, kept: Addr) -> Addr:
+  let index = 0
+  while index < given_count:
+    if not keptEntry(given.offset(index.mul(16, wrap))):
+      kept.store(int, -1)
+      return rt.null()
+    now index = index.add(1, wrap)
+  kept.store(int, 0)
+  if count == 0: return rt.null()
+  buffer = rt.tryAlloc(count.mul(16, wrap).to(uint64, wrap), rt.null())
+  if buffer.isNull():
+    kept.store(int, -2)
+    return rt.null()
+  data = rt.data(buffer)
+  let n = 0
+  now index = 0
+  while index < count:
+    entry = list.offset(index.mul(16, wrap))
+    if keptEntry(entry):
+      rt.copy(data.offset(n.mul(16, wrap)), entry, 16)
+      now n = n.add(1, wrap)
+    now index = index.add(1, wrap)
+  kept.store(int, n)
+  buffer
+
+// ---------------------------------------------------------------------
+// The kernel's support, for `proc.sandboxWarnings` (compiler/lsc2/carried/proc_grants.lsc):
+// the Landlock ABI version in bits 0 to 7 (0 for none), bit 8 when the
+// kernel takes a seccomp filter, and the system in bits 16 to 23: 1 Linux,
+// 2 macOS (node's runtime gives 3).
+@export("lsc_proc_sandbox_support")
+@target("linux-x86_64", "linux-arm64")
+fn sandboxSupport() -> int:
+  let support = landlockVersion()
+  if seccompAvailable(): now support = support.bitOr(256)
+  support.bitOr(65536)
+
+// On macOS, bit 9 says a confined start applies a Seatbelt profile
+// (`seatbeltOn`).
+@export("lsc_proc_sandbox_support")
+@target("macos-arm64")
+fn sandboxSupport() -> int:
+  if seatbeltOn(): 131584 else: 131072
+
+// landlock_create_ruleset's version query (a null attribute of size 0 and
+// LANDLOCK_CREATE_RULESET_VERSION, 1): the ABI, or 0 where the kernel has
+// none (before 5.13, or `landlock` not among its LSMs).
+@target("linux-x86_64", "linux-arm64")
+fn landlockVersion() -> int:
+  abi = systemLandlockCreate(rt.null(), 0, 1)
+  if abi > 0 and abi < 256: abi else: 0
+
+// PR_GET_SECCOMP (21): the calling thread's mode, or EINVAL where the
+// kernel is built without seccomp.
+@target("linux-x86_64", "linux-arm64")
+fn seccompAvailable() -> bool:
+  systemProcessControl(21, 0, 0, 0, 0) >= 0
+
+// ---------------------------------------------------------------------
+// The plan (the Rust lsc's `plan` and `Landlock::prepare`).
+//
+// Landlock's file rights (linux/landlock.h), by bit: EXECUTE 1, WRITE_FILE
+// 2, READ_FILE 4, READ_DIR 8, REMOVE_DIR 16, REMOVE_FILE 32, MAKE_CHAR 64,
+// MAKE_DIR 128, MAKE_REG 256, MAKE_SOCK 512, MAKE_FIFO 1024, MAKE_BLOCK
+// 2048, MAKE_SYM 4096, REFER 8192 (ABI 2), TRUNCATE 16384 (ABI 3) and
+// IOCTL_DEV 32768 (ABI 5). READ is READ_FILE and READ_DIR (12); WRITE is
+// every right from WRITE_FILE up but READ_FILE and READ_DIR (65522); ALL
+// is all of them (65535); and a rule on a file, not a folder, holds only
+// EXECUTE, WRITE_FILE, READ_FILE, TRUNCATE and IOCTL_DEV (49159).
+// The TCP rights (ABI 4): BIND_TCP 1, CONNECT_TCP 2. The scopes (ABI 6):
+// abstract unix sockets 1, signals 2.
+//
+// The block the parent fills and the child reads, 1,464 bytes: 0 the
+// layers (int32: 1 Landlock, 2 seccomp, 4 the stdio rules, 8 the child
+// writes its pid into the filter's signal checks); 8 the ruleset
+// attribute, `struct landlock_ruleset_attr` (handled_access_fs,
+// handled_access_net and scoped, a uint64 each); 32 its size for this
+// kernel (8, 16 or 24); 40 the rights beneath the child's own /proc/self;
+// 48 the number of rules; 56 the filter's length, in instructions; 64 the
+// `struct sock_fprog` (its length, a uint16, then at 72 the program's
+// address); 88 the rules, 16 bytes each, up to 20, each a
+// `struct landlock_path_beneath_attr` (the rights, a uint64, then the
+// O_PATH descriptor, an int32, which the kernel reads packed); 408 the
+// filter, 8 bytes an instruction, up to 128; and 1440 the records of the
+// rules beside the paths `fs.write` leaves out (`besideRecords`), a buffer
+// of this heap or null, then at 1448 the bytes of them used and at 1456
+// its capacity. Each record is its rights (uint64), its size in bytes
+// (uint64, a multiple of 8), then its path, NUL-ended.
+fn sandboxBlockWords() -> int:
+  183
+
+// How many rules the block holds (at 88, 16 bytes each, to 408): 20. The
+// most any grant set adds is 19 (no `fs.read`, with `fs.write`, `proc`,
+// `net` and `env`, on a host with /libx32 and a cgroup2 mount other than
+// /sys/fs/cgroup), so the twentieth fits; a twenty-first rule used to be
+// dropped silently. tests/os_sandbox.rs,
+// `the_widest_grants_that_still_narrow_fit_and_work`, starts that set
+// wherever it runs. The block's layout (`sandboxBlockWords`) and the
+// message for -1004 (compiler/lsc2/lower_io.lsc,
+// `proc_confine_rules_full`, which says 20) change with it.
+fn ruleCapacity() -> int:
+  20
+
+// The most calls the filter denies by number (`deniedCalls`): 40 (the
+// System V IPC and POSIX message queue calls are jumps to the ENOSYS
+// return, not denied calls). The
+// most any grant set denies is 33 on x86_64 and 25 on arm64 (no `net`,
+// `listen`, `proc` or `fs.write`, below Landlock ABI 6, where
+// pidfd_send_signal, fork and vfork are denied too: `signalsOwnOnly`). `sandboxFilter`'s `denied` frame holds 40 too (`rt.frame`
+// takes a literal), and the message for -1005
+// (compiler/lsc2/lower_io.lsc, `proc_confine_filter_full`) says 40: both
+// change with it.
+fn deniedCapacity() -> int:
+  40
+
+// The most instructions the filter holds: 128, starting at byte 408 and
+// ending at byte 1432, with eight spare bytes before the records at 1440.
+// The most any grant set needs is 126 on x86_64 (`listen` without `net`,
+// `proc` or `fs.write`, below Landlock ABI 6: 63; the other-process checks'
+// 7 jumps and 10 instructions; the IPC checks' 18 jumps; the signal checks'
+// 6 jumps, 9 instructions, 2 more in ioctl's block and 1 denied call; limit
+// 6's 2 jumps, 2 instructions and 2 denied calls, fork and vfork, which
+// arm64 lacks, with its header's 1 and 6 metadata calls fewer, so 117
+// there; and the keyrings' 3 jumps and their ENOSYS
+// return). The message for -1005
+// (compiler/lsc2/lower_io.lsc, `proc_confine_filter_full`) says 128.
+fn filterCapacity() -> int:
+  128
+
+// The grants need more rules than the block holds (`ruleCapacity`): the
+// start fails, naming the table (runtime/processes.lsc, `confineFailure`).
+fn rulesFull() -> int:
+  -1004
+
+// The grants need more denied calls (`deniedCapacity`) or instructions
+// (`filterCapacity`) than the filter holds: the start fails, since a call
+// left off the list would be allowed.
+fn filterFull() -> int:
+  -1005
+
+// The rights a kernel of Landlock ABI `abi` knows.
+fn supportedRights(abi: int) -> uint64:
+  if abi <= 0: return 0
+  if abi == 1: return 8191
+  if abi == 2: return 16383
+  if abi <= 4: return 32767
+  65535
+
+// The layers this system holds for the grants `bits`, made ready in
+// `block` (`sandboxBlockWords` words) for the child: 0, or what stops the
+// start: -1000 when the kernel has no Landlock, -1001 when it has no
+// seccomp filter, -1002 off Linux, each only without `best_effort`;
+// -1003 for a value of `LSC_CONFINE_KEEP_OUT` the start refuses
+// (`keepOutInvalid`); -1004 when the grants need more Landlock rules than
+// the block holds (`rulesFull`), and -1005 more denied calls or filter
+// instructions than the filter holds (`filterFull`), so no rule or denial
+// is ever dropped; -1007 for a grant's path the start refuses
+// (`confinePathsInvalid`); or the negated error number of a rule that
+// could not be made ready. `paths` is the grants' packed String
+// (`confinePaths`), or null. The rules'
+// descriptors in `block` are open after a 0, until `sandboxClose`; after
+// any other result none is.
+@target("linux-x86_64", "linux-arm64")
+fn sandboxLayers(block: Addr, bits: int32, program: Addr, paths: Addr) -> int:
+  block.store(int32, 0)
+  block.offset(48).store(int, 0)
+  block.offset(1440).store(Addr, rt.null())
+  block.offset(1448).store(int, 0)
+  block.offset(1456).store(int, 0)
+  block.offset(56).store(int, 0)
+  abi = landlockVersion()
+  seccomp = seccompAvailable()
+  if not granted(bits, grantBestEffort()):
+    if abi == 0: return -1000
+    if not seccomp: return -1001
+  if abi > 0:
+    prepared = landlockPrepare(block, bits, program, abi, paths)
+    if prepared < 0:
+      sandboxClose(block)
+      return prepared
+  if seccomp:
+    signals = signalsOwnOnly(bits, abi)
+    length = sandboxFilter(block, bits, signals)
+    if length < 0:
+      sandboxClose(block)
+      return length
+    block.offset(56).store(int, length)
+    block.offset(64).store(uint16, length.to(uint16, wrap))
+    block.offset(72).store(Addr, block.offset(408))
+    block.store(int32, block.load(int32).bitOr(2))
+    // Bit 8: the child writes its own pid into the signal check
+    // (`sandboxChild`), which the parent can't know before the start.
+    if signals:
+      block.store(int32, block.load(int32).bitOr(8))
+  0
+
+// Whether the filter holds signals to the child's own process: without
+// `proc`, on a kernel whose Landlock has no signal scope (ABI below 6,
+// Linux 6.12), which from ABI 6 keeps a program without `proc` from
+// signalling any process outside its own rules (`landlockPrepare`).
+// Without it, on Linux 6.8, a program not granted `proc` could signal any
+// process of the same user.
+fn signalsOwnOnly(bits: int32, abi: int) -> bool:
+  abi < 6 and not granted(bits, grantProc())
+
+// macOS: no layer in the child. With the switch on (`seatbeltOn`), the
+// parent builds a Seatbelt profile from the grants (`seatbeltProfile`)
+// into a buffer the block holds at 1440, and the start runs the child
+// through sandbox-exec with a report stage (runtime/processes.lsc,
+// `seatbeltArgs` and `spawn`). With it off, as before: refused (-1002),
+// or unconfined under `best_effort`.
+@target("macos-arm64")
+fn sandboxLayers(block: Addr, bits: int32, program: Addr, paths: Addr) -> int:
+  block.store(int32, 0)
+  block.offset(48).store(int, 0)
+  block.offset(1440).store(Addr, rt.null())
+  block.offset(1448).store(int, 0)
+  block.offset(1456).store(int, 0)
+  if not seatbeltOn():
+    if not granted(bits, grantBestEffort()): return -1002
+    return 0
+  // A grant's paths, checked as on Linux before any rule is written
+  // (`seatbeltPathsCheck`).
+  checked = seatbeltPathsCheck(paths)
+  if checked < 0: return checked
+  buffer = rt.tryAlloc(seatbeltBytes().to(uint64, wrap), rt.null())
+  if buffer.isNull(): return seatbeltMemory()
+  area = rt.data(buffer)
+  area.store(Addr, rt.null())
+  area.offset(56).store(Addr, rt.null())
+  block.offset(1440).store(Addr, buffer)
+  made = seatbeltProfile(area, bits, program, paths)
+  if made < 0:
+    // The start fails before the spawn, so `sandboxClose` never runs.
+    rt.release(buffer)
+    block.offset(1440).store(Addr, rt.null())
+    // With no file of its own for the stage, `best_effort` starts the
+    // child unconfined, as it does when sandbox-exec can't apply.
+    if made == seatbeltNoSelf() and granted(bits, grantBestEffort()):
+      return 0
+    known = (
+      made == seatbeltNoSelf()
+      or made == seatbeltFull()
+      or made == keepOutInvalid()
+      or made == noAccountHome()
+      or made == confinePathsInvalid()
+    )
+    return if known: made else: seatbeltFolders()
+  area.offset(40).store(int, made)
+  0
+
+// Closes the rules' O_PATH descriptors and gives back the records of the
+// rules beside the paths `fs.write` leaves out, once the child has
+// executed or ended, or the start failed.
+fn sandboxClose(block: Addr):
+  seatbeltClose(block)
+  count = block.offset(48).load(int)
+  let index = 0
+  while index < count:
+    systemClose(block.offset(index.mul(16, wrap).add(96, wrap)).load(int32))
+    now index = index.add(1, wrap)
+  block.offset(48).store(int, 0)
+  records = block.offset(1440).load(Addr)
+  if not records.isNull():
+    rt.release(records)
+    block.offset(1440).store(Addr, rt.null())
+  block.offset(1448).store(int, 0)
+  block.offset(1456).store(int, 0)
+
+// `plan` and `Landlock::prepare`: the ruleset attribute for ABI `abi`,
+// each rule whose path exists opened O_PATH, and a ruleset made of them
+// once, then closed, so a rule that cannot be added fails here, before the
+// start. With paths for `fs.read` or `fs.write` in `paths`, that grant's
+// rules are beneath its paths, not /, and the rules a child without it
+// gets for the runtime's own needs stay (the module comment's "Paths"). 0,
+// or a negated error number.
+@target("linux-x86_64", "linux-arm64")
+fn landlockPrepare(block: Addr, bits: int32, program: Addr, abi: int, paths: Addr) -> int:
+  read = granted(bits, grantFsRead())
+  write = granted(bits, grantFsWrite())
+  checked = confinePathsCheck(paths)
+  if checked < 0: return checked
+  // A grant with paths reads or writes beneath them only; one without
+  // reads or writes beneath /, as before.
+  read_under = read and confinePathCount(paths, 114) > 0
+  write_under = write and confinePathCount(paths, 119) > 0
+  read_all = read and not read_under
+  write_all = write and not write_under
+  whole = read_all and write_all
+  starts = granted(bits, grantProc())
+  // `fs.write` leaves out lsc's own files, without `proc` /sys/fs/cgroup,
+  // and the folders `LSC_CONFINE_KEEP_OUT` names: its writes are allowed by the block's
+  // records, beside them (`sandboxBeside`), and with paths only those
+  // beneath them (`underWrites`). Only here, with `fs.write` and
+  // Landlock, is the variable read.
+  let narrowed = false
+  if write:
+    beside = sandboxBeside(block, bits, if write_under: paths else: rt.null())
+    if beside < 0: return beside
+    now narrowed = beside > 0
+  // `exec` is handled even when the file system is whole: without `proc`
+  // the child may start only itself, and with it the domain still keeps
+  // the child from tracing a process outside it. REFER is handled and
+  // allowed everywhere, since a domain that does not allow it refuses
+  // every move into another folder. Where `fs.write` leaves paths out, or
+  // has paths of its own beside a whole `fs.read`, the writes are handled
+  // too (EXECUTE and WRITE, 65523).
+  let all: uint64 = 65535
+  if whole and narrowed:
+    now all = 65523
+  elif whole:
+    now all = 8193
+  elif read_all and write_under:
+    now all = 65523
+  handled = all.bitAnd(supportedRights(abi))
+  let tcp: uint64 = 0
+  if abi >= 4:
+    if not granted(bits, grantNet()): now tcp = tcp.bitOr(2)
+    if not granted(bits, grantListen()): now tcp = tcp.bitOr(1)
+  let scoped: uint64 = 0
+  if abi >= 6:
+    // A program without `proc` keeps the signal scope even when granted
+    // `proc.signal`, so a `proc.Handle` it made under `fs.read` (whose
+    // rule gives /proc's reads) signals only within this sandbox.
+    if not starts:
+      now scoped = scoped.bitOr(2)
+    if not granted(bits, grantNet()): now scoped = scoped.bitOr(1)
+  size = if abi >= 6: 24 elif abi >= 4: 16 else: 8
+  block.offset(8).store(uint64, handled)
+  block.offset(16).store(uint64, tcp)
+  block.offset(24).store(uint64, scoped)
+  block.offset(32).store(int, size)
+  exec = if starts: uint64(1) else: uint64(0)
+  texts = sandboxTexts()
+  let added = 0
+  if whole:
+    now added = sandboxRule(block, texts, uint64(8192).bitOr(exec))
+  elif read_all and write_under:
+    // Reads are not handled, so they hold anywhere; the writes are the
+    // records' (`underWrites`), and /dev/null's, as for a child without
+    // `fs.write`: READ_FILE, WRITE_FILE, TRUNCATE and IOCTL_DEV, cut to
+    // what the ruleset handles.
+    now added = sandboxRule(block, texts, uint64(8192).bitOr(exec))
+    if added == 0: now added = sandboxRule(block, texts.offset(2), 49158)
+    // `listen.unix` makes its socket's file anywhere, as without
+    // `fs.write`: the write paths narrow writes, not `listen`.
+    if added == 0 and granted(bits, grantListen()):
+      now added = sandboxRule(block, texts, 512)
+  else:
+    if read_all: now added = sandboxRule(block, texts, uint64(12).bitOr(exec))
+    if added == 0 and write_all and narrowed:
+      // A write resolves its path and opens the parent folder anywhere,
+      // and writes beside the paths left out (the records).
+      now added = sandboxRule(block, texts, 8)
+    elif added == 0 and write_all:
+      // A write resolves its path and opens the parent folder.
+      now added = sandboxRule(block, texts, 65530)
+    elif added == 0 and not write_all and granted(bits, grantListen()):
+      // `listen.unix` makes its socket's file: anywhere, without
+      // `fs.write` or with write paths, which narrow writes, not
+      // `listen`.
+      now added = sandboxRule(block, texts, 512)
+    // /dev/null: READ_FILE, WRITE_FILE, TRUNCATE and IOCTL_DEV.
+    if added == 0:
+      now added = sandboxRule(block, texts.offset(2), 49158)
+    // The scheduler's worker count reads the cgroup's CPU quota.
+    if added == 0:
+      now added = sandboxRule(block, texts.offset(12), 12)
+    if added == 0 and starts and not read_all:
+      // A child the child starts finds its program and libraries in the
+      // system's program and library folders, and most read /etc.
+      let at = 0
+      while added == 0 and at < 7:
+        now added = sandboxRule(block, texts.offset(systemFolder(at)), 13)
+        now at = at.add(1, wrap)
+      if added == 0: now added = sandboxRule(block, texts.offset(70), 12)
+    if added == 0 and granted(bits, grantNet()) and not read_all:
+      // The resolver's files: READ_FILE.
+      now added = sandboxRule(block, texts.offset(75), 4)
+      if added == 0: now added = sandboxRule(block, texts.offset(86), 4)
+    if added == 0 and granted(bits, grantEnv()) and not read_all:
+      // `env.userName()` reads /etc/passwd.
+      now added = sandboxRule(block, texts.offset(103), 4)
+    // `env.memory()`, `env.load()` and `env.bootMs()` read these three files
+    // of /proc: READ_FILE. The cgroup files of `env.limits()` are the
+    // scheduler's rule's, above, where the cgroup2 mount is /sys/fs/cgroup,
+    // else `sandboxCgroupRule`'s; /proc/self/cgroup and mountinfo are the
+    // child's own /proc/self.
+    host = granted(bits, grantEnv()) or granted(bits, grantEnvHost())
+    if added == 0 and host and not read_all:
+      now added = sandboxRule(block, rt.external(uint8, 14, "lsc.io.host_meminfo"), 4)
+      if added == 0:
+        now added = sandboxRule(block, rt.external(uint8, 14, "lsc.io.host_loadavg"), 4)
+      if added == 0: now added = sandboxRule(block, rt.external(uint8, 11, "lsc.io.host_stat"), 4)
+      // `env.limits()` reads the cgroup2 mount the process sees, which
+      // need not be /sys/fs/cgroup.
+      if added == 0:
+        now added = sandboxCgroupRule(block)
+    // `fs.read`'s paths, READ and, with `proc`, EXECUTE beneath each, in
+    // the records (`underRecords`).
+    if added == 0 and read_under:
+      now added = underRecords(block, paths, uint64(12).bitOr(exec))
+  // The child's own `exec` of the program comes after the rules, so its
+  // file is always readable and executable, wherever it is. A start from
+  // an image (`proc.start(image:)`) names its start's path here, the file
+  // its bytes came from; the memfd it executes takes no rule and needs
+  // none (Landlock holds no exec of it). One by a bare name passes no
+  // program, and gets no such rule.
+  if added == 0 and not program.isNull():
+    now added = sandboxRule(block, program, 5)
+  if added < 0: return added
+  block.offset(40).store(uint64, if whole: uint64(0) else: uint64(12).bitAnd(handled))
+  // Unless the grants are whole and nothing is narrowed, the stdio rules
+  // are on (layer bit 4): the child keeps the access its stdin, stdout
+  // and stderr were opened for, by any path (the module comment's
+  // stdio-rules paragraph, above).
+  layers = if whole and not narrowed: int32(1) else: int32(5)
+  block.store(int32, block.load(int32).bitOr(layers))
+  trialRuleset(block)
+
+// This process's cgroup v2 directory (runtime/tasks.lsc, `cgroupDir`):
+// the directory's length is the first of the two words at `lengths`,
+// and its mount point's the second.
+@extern("lsc.cgroup_dir")
+@target("linux-x86_64", "linux-arm64")
+fn cgroupDir(path: Addr, lengths: Addr) -> int
+
+// A rule that lets `env.limits()` read beneath the cgroup2 mount this
+// process sees (READ_FILE and READ_DIR), where it is not /sys/fs/cgroup,
+// which the scheduler's rule has. None where there is no such mount, or
+// where it is the root, which would hold every file. 0, or a negated
+// error number.
+@target("linux-x86_64", "linux-arm64")
+fn sandboxCgroupRule(block: Addr) -> int:
+  path = rt.scratch(uint64, 512)
+  lengths = rt.frame(int, 2)
+  if cgroupDir(path, lengths) < 0: return 0
+  mount = lengths.offset(8).load(int)
+  if mount <= 1 or mount >= 4096: return 0
+  // /sys/fs/cgroup has the scheduler's rule already.
+  usual = rt.external(uint8, 14, "lsc.io.cgroup_mount")
+  if mount == 14:
+    let same = true
+    let at = 0
+    while same and at < 14:
+      now same = path.offset(at).load(uint8) == usual.offset(at).load(uint8)
+      now at = at.add(1, wrap)
+    if same: return 0
+  path.offset(mount).store(uint8, 0)
+  sandboxRule(block, path, 12)
+
+// Where each of the system's program and library folders starts in
+// `sandboxTexts`: /usr, /bin, /sbin, /lib, /lib32, /lib64 and /libx32.
+fn systemFolder(index: int) -> int:
+  if index == 0: return 27
+  if index == 1: return 32
+  if index == 2: return 37
+  if index == 3: return 43
+  if index == 4: return 48
+  if index == 5: return 55
+  62
+
+// One rule: the rights `access` beneath the NUL-ended `path`, or on it
+// when it is a file, cut to what the ruleset handles. A path that is
+// missing, that this user cannot reach, or under a file adds nothing the
+// child could use, so it adds no rule. 0, or a negated error number:
+// `rulesFull` (-1004) when the block holds `ruleCapacity` rules already,
+// so the start fails rather than leave the child without a rule its
+// grants give it.
+@target("linux-x86_64", "linux-arm64")
+fn sandboxRule(block: Addr, path: Addr, access: uint64) -> int:
+  let allowed = access.bitAnd(block.offset(8).load(uint64))
+  if allowed == 0: return 0
+  // O_PATH (010000000 on both) and O_CLOEXEC: the rule names the file;
+  // nothing reads it.
+  opened = systemOpenat(here(), path, int32(2097152).bitOr(fileCloseOnExec()), 0)
+  // ENOENT, EACCES and ENOTDIR.
+  if opened == -2 or opened == -13 or opened == -20:
+    return 0
+  if opened < 0: return opened
+  fd = opened.to(int32, wrap)
+  status = rt.scratch(uint64, 18)
+  // fstat fills `status` when it gives 0; only then is it read. A folder
+  // is S_IFDIR (0040000).
+  folder = (
+    systemFstat(fd, status) == 0
+    and status.offset(modeAt()).load(uint32).bitAnd(61440) == 16384
+  )
+  if not folder: now allowed = allowed.bitAnd(49159)
+  count = block.offset(48).load(int)
+  if allowed == 0:
+    systemClose(fd)
+    return 0
+  if count >= ruleCapacity():
+    systemClose(fd)
+    return rulesFull()
+  record = block.offset(count.mul(16, wrap).add(88, wrap))
+  record.store(uint64, allowed)
+  record.offset(8).store(int32, fd)
+  record.offset(12).store(int32, 0)
+  block.offset(48).store(int, count.add(1, wrap))
+  0
+
+// A ruleset of `block`'s attribute and rules, made and closed, so that an
+// error shows before the start, and no start adds to another's ruleset.
+@target("linux-x86_64", "linux-arm64")
+fn trialRuleset(block: Addr) -> int:
+  made = systemLandlockCreate(block.offset(8), block.offset(32).load(int), 0)
+  if made < 0: return made
+  ruleset = made.to(int32, wrap)
+  added = landlockFill(block, ruleset)
+  systemClose(ruleset)
+  added
+
+// Adds `block`'s rules to `ruleset`. 0, or the negated error number of
+// the first that failed. Makes only system calls.
+@target("linux-x86_64", "linux-arm64")
+fn landlockFill(block: Addr, ruleset: int32) -> int:
+  count = block.offset(48).load(int)
+  let index = 0
+  while index < count:
+    // LANDLOCK_RULE_PATH_BENEATH (1).
+    added = systemLandlockAdd(ruleset, 1, block.offset(index.mul(16, wrap).add(88, wrap)), 0)
+    if added < 0: return added
+    now index = index.add(1, wrap)
+  // The rules beside the paths `fs.write` leaves out, one record each.
+  records = block.offset(1440).load(Addr)
+  if records.isNull(): return 0
+  data = rt.data(records)
+  used = block.offset(1448).load(int)
+  handled = block.offset(8).load(uint64)
+  attr = rt.frame(uint64, 2)
+  how = rt.frame(uint64, 3)
+  status = rt.scratch(uint64, 18)
+  let at = 0
+  while at < used:
+    record = data.offset(at)
+    rights = record.load(uint64)
+    // A grant's path (`underMark`) is opened with no symlink on the way;
+    // an entry beside a path left out, as before.
+    let added = 0
+    if rights.bitAnd(underMark()) != 0:
+      now added = underRule(ruleset, record.offset(16), rights.bitAnd(handled), attr, status, how)
+    else:
+      now added = besideRule(ruleset, record.offset(16), rights.bitAnd(handled), attr, status)
+    if added < 0: return added
+    now at = at.add(record.offset(8).load(int), wrap)
+  0
+
+// One rule beside a path `fs.write` leaves out (the Rust lsc's
+// `open_beside`): the rights `access` beneath the NUL-ended `path`, opened
+// again without following a last symlink, so an entry that a symlink
+// replaced since the parent listed it gets no rule: a rule holds the file
+// a path reaches, and a symlink could reach a path left out. A file gets
+// only a file's rights. A path that is gone, that this user cannot reach,
+// or under a file adds none. 0, or a negated error number. Makes only
+// system calls: the parent's trial and the vfork child both run it.
+@target("linux-x86_64", "linux-arm64")
+fn besideRule(ruleset: int32, path: Addr, access: uint64, attr: Addr, status: Addr) -> int:
+  if access == 0: return 0
+  // O_PATH, O_NOFOLLOW and O_CLOEXEC.
+  opened = systemOpenat(here(), path, int32(2097152).bitOr(noFollow()).bitOr(fileCloseOnExec()), 0)
+  // ENOENT, EACCES, ENOTDIR and ELOOP.
+  if opened == -2 or opened == -13 or opened == -20 or opened == -40:
+    return 0
+  if opened < 0: return opened
+  fd = opened.to(int32, wrap)
+  stated = systemFstat(fd, status)
+  if stated != 0:
+    systemClose(fd)
+    return if stated < 0: stated else: -5
+  // S_IFLNK (0120000) and S_IFDIR (0040000).
+  kind = status.offset(modeAt()).load(uint32).bitAnd(61440)
+  let allowed = access
+  if kind == 40960: now allowed = 0 elif kind != 16384: now allowed = allowed.bitAnd(49159)
+  let added = 0
+  if allowed != 0:
+    attr.store(uint64, allowed)
+    attr.offset(8).store(int32, fd)
+    attr.offset(12).store(int32, 0)
+    // LANDLOCK_RULE_PATH_BENEATH (1).
+    now added = systemLandlockAdd(ruleset, 1, attr, 0)
+  systemClose(fd)
+  if added < 0: added else: 0
+
+// O_NOFOLLOW, which differs between the targets (macOS's from xnu's
+// bsd/sys/fcntl.h).
+@target("linux-x86_64")
+fn noFollow() -> int32:
+  131072
+
+@target("linux-arm64")
+fn noFollow() -> int32:
+  32768
+
+@target("macos-arm64")
+fn noFollow() -> int32:
+  256
+
+// ---------------------------------------------------------------------
+// A grant's paths, in
+// the parent but `underRule`, which the child runs too.
+//
+// `paths` is the grants' String as compiler/lsc2/carried/proc_grants.lsc's
+// `grantsText` packs it (runtime/processes.lsc, `confineBits`, reads the
+// number it begins with): after that number, for each path a NUL byte,
+// `r` (114) for `fs_read_under` or `w` (119) for `fs_write_under`, and
+// the path. These are the (absolute path, read or write) pairs the rules
+// are made from.
+
+// The most paths a start takes: 64. A launch grant gives at most two
+// (`fs.read.under` and `fs.write.under`), so only a `proc.Grants` built by
+// hand reaches it. The harm it prevents: each write path is checked
+// against every record beside lsc's folder (`underWrites`), so a list
+// without end would make the start slow, and its records' memory grow,
+// for no access it adds. Past it the start fails of kind `invalid`
+// (`confinePathsInvalid`) and nothing runs.
+fn confinePathLimit() -> int:
+  64
+
+// A grant's path the start refuses: a pair that is not `r` or `w` and an
+// absolute path of 1 to 4,095 bytes; a path with a `.`, `..` or empty
+// part, so its text is not the one canonical name the rules and the
+// paths left out are compared by (`underWrites`); a path with a symlink
+// on the way, which a rule would follow to another file than the one its
+// text names (`fs.realPath` gives a path with none); or more than
+// `confinePathLimit` paths. The start fails of kind `invalid`, naming the
+// grants (runtime/processes.lsc, `confineFailure`), rather than give a
+// rule on a path other than the one named.
+fn confinePathsInvalid() -> int:
+  -1007
+
+// The mark a record's rights carry when it is a grant's path, which
+// `landlockFill` opens with `underRule`, never `besideRule`: bit 32, which
+// no Landlock right uses, so cutting the rights to what the ruleset
+// handles drops it.
+fn underMark() -> uint64:
+  4294967296
+
+// The text of `paths`, the grants' String or null: its data at `data`,
+// and its length, 0 for null.
+fn confineText(paths: Addr, data: Addr) -> int:
+  if paths.isNull(): return 0
+  word = paths.offset(8).load(int)
+  length = textLength(word)
+  data.store(Addr, textData(paths.load(Addr), word))
+  length
+
+// The first pair's start in the `length` bytes at `text`, after the number
+// and its NUL, or -1 where there is no pair.
+fn confineFirst(text: Addr, length: int) -> int:
+  let at = 0
+  while at < length:
+    if text.offset(at).load(uint8) == 0: return at.add(1, wrap)
+    now at = at.add(1, wrap)
+  -1
+
+// Where the pair that starts at `at` ends: the next NUL byte, or `length`.
+fn confineEnd(text: Addr, length: int, at: int) -> int:
+  let end = at
+  while end < length and text.offset(end).load(uint8) != 0:
+    now end = end.add(1, wrap)
+  end
+
+// How many of `paths`' pairs are of kind `kind` (`r` 114 or `w` 119).
+fn confinePathCount(paths: Addr, kind: uint8) -> int:
+  data = rt.frame(Addr, 1)
+  length = confineText(paths, data)
+  text = data.load(Addr)
+  let count = 0
+  let at = confineFirst(text, length)
+  while at >= 0:
+    end = confineEnd(text, length, at)
+    if end > at and text.offset(at).load(uint8) == kind: now count = count.add(1, wrap)
+    now at = if end < length: end.add(1, wrap) else: -1
+  count
+
+// Whether the `length` bytes at `path` are an absolute path with no `.`,
+// `..` or empty part: / itself, or `/a/b` with no `/` at its end.
+fn confinePathPlain(path: Addr, length: int) -> bool:
+  if length < 1 or path.load(uint8) != 47: return false
+  if length == 1: return true
+  if path.offset(length.sub(1, wrap)).load(uint8) == 47: return false
+  let at = 1
+  while at < length:
+    let end = at
+    while end < length and path.offset(end).load(uint8) != 47:
+      now end = end.add(1, wrap)
+    part = end.sub(at, wrap)
+    if part == 0: return false
+    dot = path.offset(at).load(uint8) == 46
+    if dot and part == 1: return false
+    if dot and part == 2 and path.offset(at.add(1, wrap)).load(uint8) == 46: return false
+    now at = end.add(1, wrap)
+  true
+
+// The NUL-ended `path` opened O_PATH with no symlink on the way, its last
+// part included (openat2's RESOLVE_NO_SYMLINKS 4 and RESOLVE_NO_MAGICLINKS
+// 2), with `how` (3 words) for openat2's `struct open_how`: a descriptor,
+// or a negated error number, ELOOP (-40) for a symlink. Makes only system
+// calls: the parent's check and the vfork child both run it.
+@target("linux-x86_64", "linux-arm64")
+fn openUnder(path: Addr, how: Addr) -> int:
+  how.store(int, int(int32(2097152).bitOr(fileCloseOnExec())))
+  how.offset(8).store(int, 0)
+  how.offset(16).store(int, 6)
+  systemOpenat2(here(), path, how, 24)
+
+// 0 where each of `paths`' pairs is one the start takes, or none is
+// given; else `confinePathsInvalid` (-1007) for the first it refuses, or
+// the negated error number of a path that could not be checked. A path
+// that is missing, that this user cannot reach, or under a file passes:
+// it gets no rule (`underRule`), so the child can't use it.
+@target("linux-x86_64", "linux-arm64")
+fn confinePathsCheck(paths: Addr) -> int:
+  data = rt.frame(Addr, 1)
+  length = confineText(paths, data)
+  if length == 0: return 0
+  text = data.load(Addr)
+  named = rt.scratch(uint64, 512)
+  how = rt.frame(uint64, 3)
+  let count = 0
+  let at = confineFirst(text, length)
+  while at >= 0:
+    end = confineEnd(text, length, at)
+    if end <= at: return confinePathsInvalid()
+    kind = text.offset(at).load(uint8)
+    if kind != 114 and kind != 119: return confinePathsInvalid()
+    size = end.sub(at, wrap).sub(1, wrap)
+    if size >= 4096: return confinePathsInvalid()
+    path = text.offset(at.add(1, wrap))
+    if not confinePathPlain(path, size): return confinePathsInvalid()
+    now count = count.add(1, wrap)
+    if count > confinePathLimit(): return confinePathsInvalid()
+    rt.copy(named, path, size.to(uint64, wrap))
+    named.offset(size).store(uint8, 0)
+    opened = openUnder(named, how)
+    if opened == -40: return confinePathsInvalid()
+    if opened >= 0:
+      systemClose(opened.to(int32, wrap))
+    elif opened != -2 and opened != -13 and opened != -20:
+      return opened
+    now at = if end < length: end.add(1, wrap) else: -1
+  0
+
+// One rule for a grant's path (`underMark`): the rights `access` beneath
+// the NUL-ended `path`, opened with no symlink on the way (`openUnder`),
+// so a symlink put in since the parent checked it gets no rule, and the
+// rule holds the file the path's text names. A file gets only a file's
+// rights. A path that is gone, that this user cannot reach, that is
+// under a file or that now has a symlink on the way adds none. 0, or a
+// negated error number. Makes only system calls: the parent's trial and
+// the vfork child both run it.
+@target("linux-x86_64", "linux-arm64")
+fn underRule(
+  ruleset: int32
+  path: Addr
+  access: uint64
+  attr: Addr
+  status: Addr
+  how: Addr
+) -> int:
+  if access == 0: return 0
+  opened = openUnder(path, how)
+  // ENOENT, EACCES, ENOTDIR and ELOOP.
+  if opened == -2 or opened == -13 or opened == -20 or opened == -40:
+    return 0
+  if opened < 0: return opened
+  fd = opened.to(int32, wrap)
+  stated = systemFstat(fd, status)
+  if stated != 0:
+    systemClose(fd)
+    return if stated < 0: stated else: -5
+  // S_IFDIR (0040000).
+  let allowed = access
+  if status.offset(modeAt()).load(uint32).bitAnd(61440) != 16384:
+    now allowed = allowed.bitAnd(49159)
+  let added = 0
+  if allowed != 0:
+    attr.store(uint64, allowed)
+    attr.offset(8).store(int32, fd)
+    attr.offset(12).store(int32, 0)
+    // LANDLOCK_RULE_PATH_BENEATH (1).
+    now added = systemLandlockAdd(ruleset, 1, attr, 0)
+  systemClose(fd)
+  if added < 0: added else: 0
+
+// A record of the rights `access` beneath the `length` bytes at `path`,
+// marked as a grant's path (`underMark`), after the block's records
+// (`recordSpace`). 0, or ENOMEM (-12).
+@target("linux-x86_64", "linux-arm64")
+fn underRecord(block: Addr, path: Addr, length: int, access: uint64) -> int:
+  record_size = (length.add(24, wrap) / 8).mul(8, wrap)
+  room = recordSpace(block, record_size)
+  if room < 0: return room
+  used = block.offset(1448).load(int)
+  record = rt.data(block.offset(1440).load(Addr)).offset(used)
+  rt.copy(record.offset(16), path, length.to(uint64, wrap))
+  record.offset(16).offset(length).store(uint8, 0)
+  record.store(uint64, access.bitOr(underMark()))
+  record.offset(8).store(int, record_size)
+  block.offset(1448).store(int, used.add(record_size, wrap))
+  0
+
+// A record for each of `paths`' read paths (`r`), with the rights
+// `access`. 0, or ENOMEM (-12).
+@target("linux-x86_64", "linux-arm64")
+fn underRecords(block: Addr, paths: Addr, access: uint64) -> int:
+  data = rt.frame(Addr, 1)
+  length = confineText(paths, data)
+  text = data.load(Addr)
+  let at = confineFirst(text, length)
+  while at >= 0:
+    end = confineEnd(text, length, at)
+    if end > at and text.offset(at).load(uint8) == 114:
+      size = end.sub(at, wrap).sub(1, wrap)
+      added = underRecord(block, text.offset(at.add(1, wrap)), size, access)
+      if added < 0: return added
+    now at = if end < length: end.add(1, wrap) else: -1
+  0
+
+// Whether the `length` bytes at `path` name one of `paths`' write paths
+// (`w`) or a path beneath one (`keptUnder`).
+fn beneathWritePath(paths: Addr, path: Addr, length: int) -> bool:
+  data = rt.frame(Addr, 1)
+  size = confineText(paths, data)
+  text = data.load(Addr)
+  let at = confineFirst(text, size)
+  while at >= 0:
+    end = confineEnd(text, size, at)
+    if end > at and text.offset(at).load(uint8) == 119:
+      under = text.offset(at.add(1, wrap))
+      if keptUnder(path, length, under, end.sub(at, wrap).sub(1, wrap)): return true
+    now at = if end < size: end.add(1, wrap) else: -1
+  false
+
+// `fs.write` with paths: of the records beside the `count` paths left out
+// at `base` (`besideRecords`), only those beneath a write path stay; then
+// each write path gets a record of its own. One beneath a path left out
+// (lsc's folder, the starter's, a kept folder) or that is one gets none:
+// a write there is refused as for `fs.write` without paths. One that holds
+// a path left out, as `$HOME` holds lsc's folder, gets READ_DIR (8) only,
+// so it lists its folders; its writes are the records beside the route,
+// as for `fs.write` without paths. Any other gets WRITE and READ_DIR
+// (65530), as / does for `fs.write` without paths. 0, or ENOMEM (-12).
+@target("linux-x86_64", "linux-arm64")
+fn underWrites(block: Addr, base: Addr, count: int, paths: Addr) -> int:
+  records = block.offset(1440).load(Addr)
+  if not records.isNull():
+    data = rt.data(records)
+    used = block.offset(1448).load(int)
+    let at = 0
+    let kept = 0
+    while at < used:
+      record = data.offset(at)
+      record_size = record.offset(8).load(int)
+      path = record.offset(16)
+      if beneathWritePath(paths, path, keptLength(path)):
+        if kept != at: rt.copy(data.offset(kept), record, record_size.to(uint64, wrap))
+        now kept = kept.add(record_size, wrap)
+      now at = at.add(record_size, wrap)
+    block.offset(1448).store(int, kept)
+  text_at = rt.frame(Addr, 1)
+  length = confineText(paths, text_at)
+  text = text_at.load(Addr)
+  let at = confineFirst(text, length)
+  while at >= 0:
+    end = confineEnd(text, length, at)
+    if end > at and text.offset(at).load(uint8) == 119:
+      path = text.offset(at.add(1, wrap))
+      size = end.sub(at, wrap).sub(1, wrap)
+      let below = false
+      let above = false
+      let slot = 0
+      while slot < count:
+        left = base.offset(slot.mul(4096, wrap))
+        left_length = keptLength(left)
+        if keptUnder(path, size, left, left_length): now below = true
+        if keptUnder(left, left_length, path, size): now above = true
+        now slot = slot.add(1, wrap)
+      if not below:
+        added = underRecord(block, path, size, if above: uint64(8) else: uint64(65530))
+        if added < 0: return added
+    now at = if end < length: end.add(1, wrap) else: -1
+  0
+
+// ---------------------------------------------------------------------
+// The paths `fs.write` leaves out (the Rust lsc's `kept_out`, `route`
+// and `sibling_rules`), in the parent.
+
+// The most paths left out, each in a slot of 4,096 bytes: 106. lsc's
+// folder and its route (40 symlinks on the way, where the kernel gives
+// ELOOP, or folders a '..' leaves) take what they need, as before, and so
+// do the account's own lsc folder and its route (`accountCacheFolder`),
+// where it is another path and the accounts file names a home, or
+// `<folder>/lsc` where /etc/lsc/account-cache names `<folder>` for the uid
+// (`accountCacheFileFolder`), and
+// `/var/tmp/lsc-<uid>` and its route (`confinedScratchFolder`), where it
+// is this uid's and another path; then
+// without `proc`, /sys/fs/cgroup (`cgroupKeptOut`, one slot where no
+// symlink is on its way); then the folders `LSC_CONFINE_KEEP_OUT` names, at most 16, and the symlinks
+// and folders on their way (`keepOutFolders`) share what is left; one slot
+// always stays for the starter's folder. 64 slots more than before is
+// about 4 a kept folder, but they are shared, not reserved: a value whose
+// routes need more is refused (`keepOutInvalid`). lsc's own route may now
+// take up to 104 slots through `..` folders (105 with `proc` or
+// `LSC_CONFINE_CGROUP_WRITE=1`, where /sys/fs/cgroup takes none), where
+// it was capped at 41.
+fn keptSlots() -> int:
+  106
+
+// The most folders `LSC_CONFINE_KEEP_OUT` may name.
+fn keepOutLimit() -> int:
+  16
+
+// A value of `LSC_CONFINE_KEEP_OUT` the start refuses: a part that is not
+// absolute, a part of 4,096 bytes or more, more than `keepOutLimit`
+// folders, or folders whose routes need more slots than there are. The
+// start fails of kind `invalid`, naming the variable
+// (runtime/processes.lsc, `confineFailure`).
+fn keepOutInvalid() -> int:
+  -1003
+
+// With `keep_out_starter`, the accounts file (`accountsFile`) has no line
+// for this process's uid with an absolute home, so the start cannot name
+// the account's own lsc folder to leave it out (`accountCacheFolder`).
+// The start fails, naming the file (runtime/processes.lsc,
+// `confineFailure`), rather than start a child that could write the kept
+// programs and grants files of `lsc run --os-sandbox`. An account that
+// only a name service knows (NSS, some containers) meets it unless
+// /etc/lsc/account-cache has a line for its uid
+// (`accountCacheFileFolder`): a passwd line for it, such a line, or
+// a start without `keep_out_starter` gets past it.
+fn noAccountHome() -> int:
+  -1006
+
+// The paths left out for the grants `bits`: lsc's folder,
+// `${XDG_CACHE_HOME:-$HOME/.cache}/lsc` (an absolute `XDG_CACHE_HOME`,
+// else an absolute `HOME`), with each symlink and each folder a '..'
+// leaves on the way to it (`keptRoute`); the account's own lsc folder,
+// `<home>/.cache/lsc` with `<home>` from the accounts file, the same way,
+// where it is another path and the file names a home
+// (`accountCacheFolder`), or `<folder>/lsc` where /etc/lsc/account-cache
+// names `<folder>` for the uid (`accountCacheFileFolder`);
+// `/var/tmp/lsc-<uid>` the same way, made where missing, where it is this
+// uid's, mode 0700, and another path (`confinedScratchFolder`); with
+// `keep_out_starter` the folder of this process's own program; then the
+// records of the rules beside them, in `block` (`besideRecords`). Between
+// the two, without `proc`, /sys/fs/cgroup (`cgroupKeptOut`), then the
+// folders `LSC_CONFINE_KEEP_OUT` names (`keepOutFolders`). Before, each
+// file in lsc's folder that has a second name is removed
+// (`removeSecondNames`); the kept folders' are not. With `paths`, the
+// grants' packed String where `fs.write` has paths of its own (else null),
+// only the records beneath those paths stay, and each gets its own
+// (`underWrites`). The number of paths left out, or a negated error
+// number: ENOMEM (-12) without the memory, ENAMETOOLONG (-36) for a path
+// of 4,096 bytes or more, ELOOP (-40) past 40 symlinks or a folder too
+// deep to check, `keepOutInvalid` (-1003) for a value of the variable the
+// start refuses, `noAccountHome` (-1006) with `keep_out_starter` for an
+// account the accounts file has no home for, or why the environment, the
+// accounts file, the program's own path or a file in lsc's folder cannot
+// be read or removed. Each fails the start rather than leave a path in.
+@target("linux-x86_64", "linux-arm64")
+fn sandboxBeside(block: Addr, bits: int32, paths: Addr) -> int:
+  // The slots, then the walk's queue and its spare room, 4,096 bytes
+  // each, then 8,192 bytes for the folders' entries.
+  slots = keptSlots().mul(4096, wrap)
+  area = rt.tryAlloc(slots.add(16384, wrap).to(uint64, wrap), rt.null())
+  if area.isNull(): return -12
+  base = rt.data(area)
+  queue = base.offset(slots)
+  spare = queue.offset(4096)
+  // The account's lsc folder, in the room the records take only at the
+  // end (`besideRecords`).
+  account = spare.offset(4096)
+  let count = 0
+  // The path as the environment gives it, in the spare room, which the
+  // walk copies to its queue first.
+  found = cacheFolder(spare)
+  let result = if found < 0: found else: 0
+  // The account's own lsc folder too, whatever the environment says: a
+  // confined child whose `XDG_CACHE_HOME` or `HOME` names another folder
+  // can't write the kept programs a confined `lsc run` keeps there. Every
+  // confined start leaves it out where the accounts file names a home,
+  // else where /etc/lsc/account-cache names a folder for the uid
+  // (`accountOrCacheFolder`). With `keep_out_starter` (`lsc run
+  // --os-sandbox`, which keeps its state there) an account with neither
+  // fails the start; any other start goes on without it, as it has no
+  // state there to guard. Where it is the path the environment gives, it
+  // is left out once.
+  let own = 0
+  if result == 0:
+    now own = accountOrCacheFolder(account, queue)
+    if own < 0 and granted(bits, grantKeepOutStarter()):
+      now result = own
+    elif own < 0:
+      now own = 0
+    elif found > 0:
+      named = keptLength(spare)
+      if named == keptLength(account) and keptSame(spare, account, named): now own = 0
+  if result == 0 and found > 0:
+    now result = keptRoute(spare, base, 0, queue, spare)
+    if result > 0:
+      now count = result
+      // lsc's folder, the last path of its route.
+      now result = removeSecondNames(base.offset(count.sub(1, wrap).mul(4096, wrap)))
+  if result == 0 and own > 0:
+    // One slot for it and one kept for the starter's.
+    if count.add(2, wrap) > keptSlots():
+      now result = -40
+    else:
+      routed = keptRoute(account, base, count, queue, spare)
+      if routed < 0:
+        now result = routed
+      else:
+        // The account's lsc folder, the last path of its route; walked for
+        // second names unless the environment's route ended there too.
+        last = base.offset(routed.sub(1, wrap).mul(4096, wrap))
+        let walked = false
+        if count > 0:
+          first = base.offset(count.sub(1, wrap).mul(4096, wrap))
+          reached = keptLength(first)
+          now walked = reached == keptLength(last) and keptSame(first, last, reached)
+        now count = routed
+        if not walked: now result = removeSecondNames(last)
+  // The fixed folder a confined `lsc run` builds in where the account's lsc
+  // folder can't be used, `/var/tmp/lsc-<uid>` (`confinedScratchFolder`),
+  // made where missing and left out the same way where it is this uid's
+  // (`confinedScratchReady`), so a confined program of another run can't
+  // rewrite a program or its grants there between that build and its start. A
+  // child may not make, remove or rename an entry directly in /var/tmp, a
+  // folder on its way; it writes the existing ones and beneath them.
+  if result == 0:
+    size = confinedScratchFolder(account)
+    // The walk's queue, free until `keptRoute` copies the path to it,
+    // takes the status.
+    if confinedScratchReady(account, queue) and not keptAlready(base, count, account, size):
+      // One slot for it and one kept for the starter's.
+      if count.add(2, wrap) > keptSlots():
+        now result = -40
+      else:
+        routed = keptRoute(account, base, count, queue, spare)
+        if routed < 0:
+          now result = routed
+        else:
+          now count = routed
+          now result = removeSecondNames(base.offset(count.sub(1, wrap).mul(4096, wrap)))
+  if result == 0 and not granted(bits, grantProc()):
+    routed = cgroupKeptOut(base, count, queue, spare)
+    if routed < 0: now result = routed else: now count = routed
+  if result == 0:
+    folders = keepOutFolders(base, count, queue, spare)
+    if folders < 0: now result = folders else: now count = folders
+  if result == 0 and granted(bits, grantKeepOutStarter()):
+    now result = starterFolder(base.offset(count.mul(4096, wrap)))
+    if result == 0: now count = count.add(1, wrap)
+  if result == 0 and count > 0: now result = besideRecords(block, base, count, spare.offset(4096))
+  // With `fs.write`'s paths, only the writes beneath them
+  // (`underWrites`).
+  if result == 0 and not paths.isNull():
+    now result = underWrites(block, base, count, paths)
+  rt.release(area)
+  if result < 0: result else: count
+
+// The folders this process's own `LSC_CONFINE_KEEP_OUT` names, a deny-list
+// read at each confined start that grants `fs.write` where the kernel has
+// Landlock (without `fs.write` it is not read: the child may then make no
+// files or folders, though `listen` still lets it make a socket anywhere
+// and its standard streams stay as given; without Landlock, under
+// `best_effort`, nothing reads it): absolute paths
+// separated by ':', each left out of `fs.write` as lsc's folder is
+// (`keptRoute`, from slot `count` of `base`), so a confined child, and
+// everything it starts, can't write in them, but the files behind its own
+// stdio (the stdio rules, above), nor make, remove or rename an entry of a
+// folder on the way to them. The rules are the child's, so a
+// grandchild started with the variable unset is still kept out. Unlike
+// lsc's folder, a file with a second name elsewhere is not removed here
+// (the folders are the program's own data): an existing hard link from
+// where the child may write still reaches the file, and the kernel refuses
+// a new one (REFER).
+// Empty parts are skipped. Landlock holds writes, makes, removes and
+// renames, not everything: see docs/reference.md for what a kept folder
+// still allows (the child's own stdio files, truncate before Landlock ABI
+// 3, metadata calls, a bind mount). The new number of slots, or a negated error number:
+// `keepOutInvalid` (-1003) for a part that is not absolute, a part of
+// 4,096 bytes or more, past `keepOutLimit` folders, or routes past the
+// slots; or `keptRoute`'s other errors.
+@target("linux-x86_64", "linux-arm64")
+fn keepOutFolders(base: Addr, count: int, queue: Addr, spare: Addr) -> int:
+  // LSC_CONFINE_KEEP_OUT, NUL-ended.
+  value = environmentValue(
+    rt.table(
+      uint8,
+      [76, 83, 67, 95, 67, 79, 78, 70, 73, 78, 69, 95, 75, 69, 69, 80, 95, 79, 85, 84, 0]
+    )
+  )
+  if value.isNull(): return count
+  let slots = count
+  let folders = 0
+  let at = 0
+  while value.offset(at).load(uint8) != 0:
+    let end = at
+    while value.offset(end).load(uint8) != 0 and value.offset(end).load(uint8) != 58:
+      now end = end.add(1, wrap)
+    size = end.sub(at, wrap)
+    if size > 0:
+      if value.offset(at).load(uint8) != 47: return keepOutInvalid()
+      if size >= 4096: return keepOutInvalid()
+      now folders = folders.add(1, wrap)
+      if folders > keepOutLimit(): return keepOutInvalid()
+      // One slot for this folder and one kept for the starter's.
+      if slots.add(2, wrap) > keptSlots():
+        return keepOutInvalid()
+      rt.copy(spare, value.offset(at), size.to(uint64, wrap))
+      spare.offset(size).store(uint8, 0)
+      routed = keptRoute(spare, base, slots, queue, spare)
+      // Past the slots (too many symlinks on the way): the value's doing.
+      if routed == -40:
+        return keepOutInvalid()
+      if routed < 0: return routed
+      now slots = routed
+    now at = if value.offset(end).load(uint8) == 58: end.add(1, wrap) else: end
+  slots
+
+// /sys/fs/cgroup, left out of `fs.write` as lsc's folder is
+// (`keptRoute`, from slot `count` of `base`), unless the starter's own
+// `LSC_CONFINE_CGROUP_WRITE` is "1", the kill switch. There systemd
+// delegates the user's own cgroups (user@<uid>.service), which the user
+// owns: a confined child granted `fs.write` could write `cgroup.kill` or
+// `cgroup.freeze` and end or freeze the user's services. Only without
+// `proc`, which `sandboxBeside` checks: a child granted `proc` already
+// signals any process of the user (no signal check or scope holds it),
+// which is what `cgroup.kill` and `cgroup.freeze` do, and its
+// `proc.start(contain: true)` makes and writes cgroups beneath its own.
+// A child without `proc` starts nothing, so it never needs to write one;
+// the runtime only reads them there (`env.limits()`, the scheduler's CPU
+// quota), and reads stay as `fs.read` gives them. A cgroup2 mount
+// elsewhere is not left out. The new number of slots, or a negated error
+// number: `keptRoute`'s, with ELOOP (-40) past the slots.
+@target("linux-x86_64", "linux-arm64")
+fn cgroupKeptOut(base: Addr, count: int, queue: Addr, spare: Addr) -> int:
+  // LSC_CONFINE_CGROUP_WRITE, NUL-ended.
+  value = environmentValue(
+    rt.table(
+      uint8,
+      [
+        76
+        83
+        67
+        95
+        67
+        79
+        78
+        70
+        73
+        78
+        69
+        95
+        67
+        71
+        82
+        79
+        85
+        80
+        95
+        87
+        82
+        73
+        84
+        69
+        0
+      ]
+    )
+  )
+  if not value.isNull() and value.load(uint8) == 49 and value.offset(1).load(uint8) == 0:
+    return count
+  // One slot for it and one kept for the starter's.
+  if count.add(2, wrap) > keptSlots():
+    return -40
+  // "/sys/fs/cgroup", NUL-ended.
+  path = rt.table(uint8, [47, 115, 121, 115, 47, 102, 115, 47, 99, 103, 114, 111, 117, 112, 0])
+  rt.copy(spare, path, uint64(15))
+  keptRoute(spare, base, count, queue, spare)
+
+// lsc's folder as the environment names it, NUL-ended at `out` (4,096
+// bytes): 1, 0 where there is none, or ENAMETOOLONG (-36). The
+// environment is the process's own, as `getenv` reads it
+// (`lsc.environment_value`, runtime/linux.lsc), as the Rust lsc reads it
+// with `std::env::var_os`.
+@target("linux-x86_64", "linux-arm64")
+fn cacheFolder(out: Addr) -> int:
+  // XDG_CACHE_HOME, NUL-ended.
+  xdg = environmentValue(
+    rt.table(uint8, [88, 68, 71, 95, 67, 65, 67, 72, 69, 95, 72, 79, 77, 69, 0])
+  )
+  if not xdg.isNull() and xdg.load(uint8) == 47:
+    // "/lsc".
+    return keptJoin(out, xdg, rt.table(uint8, [47, 108, 115, 99]), 4)
+  // HOME, NUL-ended.
+  home = environmentValue(rt.table(uint8, [72, 79, 77, 69, 0]))
+  if not home.isNull() and home.load(uint8) == 47:
+    // "/.cache/lsc".
+    return keptJoin(
+      out
+      home
+      rt.table(uint8, [47, 46, 99, 97, 99, 104, 101, 47, 108, 115, 99])
+      11
+    )
+  0
+
+// The folder `lsc run --os-sandbox` builds in where the account's own
+// lsc folder can't be used, `/var/tmp/lsc-<uid>` for this process's real
+// uid (getuid(2), as compiler/lsc2/run.lsc's `confinedScratchRoot` takes
+// it from `proc.selfIds()`), NUL-ended at `out`: fixed, never from the
+// environment, so every confined start names the folder lsc2 builds in.
+// In /var/tmp, not /tmp: the route to a folder left out takes no new
+// entries, so its parent loses direct new entries for confined programs,
+// and /var/tmp is almost never written directly, where /tmp is
+// (`fs.makeTempDir`, `TMPDIR`). Its length.
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn confinedScratchFolder(out: Addr) -> int:
+  // "/var/tmp/lsc-".
+  rt.copy(out, rt.table(uint8, [47, 118, 97, 114, 47, 116, 109, 112, 47, 108, 115, 99, 45]), 13)
+  uid = systemRealUser()
+  let digits = 1
+  let rest = uid
+  while rest >= 10:
+    now rest = rest / 10
+    now digits = digits.add(1, wrap)
+  let at = digits
+  now rest = uid
+  while at > 0:
+    now at = at.sub(1, wrap)
+    out.offset(13.add(at, wrap)).store(uint8, (rest % 10).to(uint8, wrap).add(48, wrap))
+    now rest = rest / 10
+  length = 13.add(digits, wrap)
+  out.offset(length).store(uint8, 0)
+  length
+
+// Whether the folder at `path` (`confinedScratchFolder`) is one to leave
+// out: made first, mode 0700, where it is missing (EEXIST is fine), then
+// opened without following a link at its name and checked by fstat
+// (`status`, 144 bytes): a folder this uid owns with mode 0700, which
+// lsc2 builds in (compiler/lsc2/run.lsc, `confinedScratchIn`). The
+// descriptor is set to 0700 after a make, as the umask may narrow the
+// make's mode. So a confined program started after this change always
+// has the folder left out, since it exists, made by its own start, before
+// its rules are made, and can't make it first itself. Anything else, a
+// link, another owner, another mode, or a make that fails otherwise (no
+// /var/tmp, a read-only one), is skipped, not a failure: another account
+// that made the name first must not stop every confined start of this
+// one. Then lsc2 refuses to build there, naming the folder and why, and
+// nothing builds in it.
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn confinedScratchReady(path: Addr, status: Addr) -> bool:
+  // 0700.
+  made = systemMkdirat(here(), path, 448)
+  // EEXIST (17).
+  if made != 0 and made != -17:
+    return false
+  opened = systemOpenat(here(), path, directoryOnly().bitOr(noFollow()).bitOr(fileCloseOnExec()), 0)
+  if opened < 0: return false
+  fd = opened.to(int32, wrap)
+  let ready = true
+  if made == 0 and systemFchmod(fd, 448) != 0: now ready = false
+  if ready and systemFstat(fd, status) != 0: now ready = false
+  systemClose(fd)
+  if not ready: return false
+  mode = status.offset(modeAt()).load(uint32).bitAnd(65535)
+  // A folder (S_IFDIR, 0040000) of mode 0700, owned by this uid.
+  if mode.bitAnd(61440) != 16384 or mode.bitAnd(4095) != 448:
+    return false
+  int(status.offset(ownerAt()).load(uint32)) == systemRealUser()
+
+// `st_uid` in a `struct stat`: 4 bytes at 28 on x86_64 Linux, at 24 on
+// arm64 Linux (asm-generic/stat.h), at 16 on macOS (`stat64`).
+@target("linux-x86_64")
+fn ownerAt() -> int:
+  28
+
+@target("linux-arm64")
+fn ownerAt() -> int:
+  24
+
+@target("macos-arm64")
+fn ownerAt() -> int:
+  16
+
+// Whether one of the `count` paths at `base` (4,096 bytes each) is the
+// NUL-ended `path`, `length` bytes.
+fn keptAlready(base: Addr, count: int, path: Addr, length: int) -> bool:
+  let slot = 0
+  while slot < count:
+    kept = base.offset(slot.mul(4096, wrap))
+    if keptLength(kept) == length and keptSame(kept, path, length): return true
+    now slot = slot.add(1, wrap)
+  false
+
+// The accounts file the start reads the account's home from: /etc/passwd,
+// NUL-ended. A function of its own so that a test's patched runtime can
+// name a fixture instead (tests/confined_cache_home.rs), and never touch
+// the CI account's own `~/.cache`.
+fn accountsFile() -> Addr:
+  // "/etc/passwd", NUL-ended.
+  rt.table(uint8, [47, 101, 116, 99, 47, 112, 97, 115, 115, 119, 100, 0])
+
+// The account's own lsc folder, `<home>/.cache/lsc`, NUL-ended at `out`
+// (4,096 bytes), `<home>` being the home the accounts file
+// (`accountsFile`) gives this process's real uid (getuid(2), as
+// compiler/lsc2/cache.lsc's `accountCacheHomeDir` takes it), with `room`
+// (4,096 bytes) to read the home into: 1, or a negated error number:
+// `noAccountHome` (-1006) where the file is missing, has no line for the
+// uid or gives it a home that is not absolute (`accountHomeIn`), ENOMEM
+// (-12) without the memory for the file, ENAMETOOLONG (-36) for a path of
+// 4,096 bytes or more, or why the file cannot be read. The runtime links
+// no C library, so this is not getpwuid(3), and an account only a name
+// service knows (NSS) has no home here.
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn accountCacheFolder(out: Addr, room: Addr) -> int:
+  found = accountLookup(accountsFile(), false, room)
+  if found < 0: return found
+  // "/.cache/lsc".
+  keptJoin(out, room, rt.table(uint8, [47, 46, 99, 97, 99, 104, 101, 47, 108, 115, 99]), 11)
+
+// The root-owned file that names a cache home for an account with no home
+// of its own (compiler/lsc2/cache.lsc's `account_cache_file`).
+fn accountCacheFile() -> Addr:
+  // "/etc/lsc/account-cache", NUL-ended.
+  rt.table(
+    uint8,
+    [
+      47
+      101
+      116
+      99
+      47
+      108
+      115
+      99
+      47
+      97
+      99
+      99
+      111
+      117
+      110
+      116
+      45
+      99
+      97
+      99
+      104
+      101
+      0
+    ]
+  )
+
+// The lsc folder in the cache home the account-cache file
+// (`accountCacheFile`) names for this process's real uid, `<folder>/lsc`,
+// NUL-ended at `out`, with `room` to read the folder into: 1, or
+// `noAccountHome` where the file is missing or has no line for the uid
+// (`accountCacheIn`), or a negated error number. compiler/lsc2/cache.lsc's
+// `accountCacheFileHome` keeps a confined `lsc run`'s state there only
+// where the file and the folders on the way to it are root's alone and the
+// folder is this uid's, mode 0700; this side takes any line for the uid,
+// so the folder lsc keeps its state in is always one a confined start
+// leaves out.
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn accountCacheFileFolder(out: Addr, room: Addr) -> int:
+  found = accountLookup(accountCacheFile(), true, room)
+  if found < 0: return found
+  // "/lsc".
+  keptJoin(out, room, rt.table(uint8, [47, 108, 115, 99]), 4)
+
+// The account's lsc folder as the accounts file gives it
+// (`accountCacheFolder`), else as the account-cache file gives it
+// (`accountCacheFileFolder`), in compiler/lsc2/cache.lsc's
+// `accountCacheHome`'s order; Linux's (macOS's is `accountFolder`).
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn accountOrCacheFolder(out: Addr, room: Addr) -> int:
+  listed = accountCacheFolder(out, room)
+  if listed != noAccountHome(): return listed
+  accountCacheFileFolder(out, room)
+
+// The folder the file at `path` gives this process's real uid, NUL-ended
+// at `room` (4,096 bytes): the accounts file's home (`accountHomeIn`), or
+// with `cache` the account-cache file's folder (`accountCacheIn`). Its
+// length, or `noAccountHome` where the file is missing, empty or has no
+// usable line, ENOMEM (-12) without the memory for the file, ENAMETOOLONG
+// (-36) for a path of 4,096 bytes or more, or why the file cannot be read.
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn accountLookup(path: Addr, cache: bool, room: Addr) -> int:
+  opened = systemOpenat(here(), path, fileCloseOnExec(), 0)
+  if opened == -2: return noAccountHome()
+  if opened < 0: return opened
+  fd = opened.to(int32, wrap)
+  status = rt.scratch(uint64, 18)
+  stated = systemFstat(fd, status)
+  if stated < 0:
+    systemClose(fd)
+    return stated
+  size = status.offset(sizeAt()).load(int)
+  if size <= 0:
+    systemClose(fd)
+    return noAccountHome()
+  buffer = rt.tryAlloc(size.to(uint64, wrap), rt.null())
+  if buffer.isNull():
+    systemClose(fd)
+    return -12
+  text = rt.data(buffer)
+  let got = 0
+  let reading = true
+  let result = 0
+  while reading and got < size:
+    n = systemRead(fd, text.offset(got), size.sub(got, wrap).to(uint64, wrap))
+    // EINTR (-4) reads again.
+    if n == 0:
+      now reading = false
+    elif n < 0 and n != -4:
+      now result = n
+      now reading = false
+    elif n > 0:
+      now got = got.add(n, wrap)
+  systemClose(fd)
+  if result == 0:
+    now result = (
+      if cache:
+        accountCacheIn(text, got, systemRealUser(), room)
+      else:
+        accountHomeIn(text, got, systemRealUser(), room)
+    )
+  rt.release(buffer)
+  result
+
+// The folder of the first line of the account-cache file's text, the
+// `length` bytes at `text`, whose uid is `uid`, NUL-ended at `out` (4,096
+// bytes): its length, or `noAccountHome` (-1006) where no line has the
+// uid, or the first that has it is not `<uid> <folder>` with one space and
+// an absolute folder holding no space or tab, or ENAMETOOLONG (-36) for a
+// folder of 4,096 bytes or more. Lines end at '\n'; a line starting '#' is
+// a comment; the uid is 1 to 10 ASCII digits. compiler/lsc2/cache.lsc's
+// `accountCacheLine` reads the text by the same rules, but for one: this
+// side also takes a folder holding U+FFFD or bytes that are not UTF-8,
+// which the compiler refuses, so it only ever leaves out more.
+fn accountCacheIn(text: Addr, length: int, uid: int, out: Addr) -> int:
+  let line = 0
+  while line < length:
+    let end = line
+    while end < length and text.offset(end).load(uint8) != 10:
+      now end = end.add(1, wrap)
+    if end > line and text.offset(line).load(uint8) != 35:
+      let at = line
+      let id = 0
+      let digits = 0
+      while (
+        at < end
+        and digits < 11
+        and text.offset(at).load(uint8) >= 48
+        and text.offset(at).load(uint8) <= 57
+      ):
+        now id = id.mul(10, wrap).add(int(text.offset(at).load(uint8)).sub(48, wrap), wrap)
+        now digits = digits.add(1, wrap)
+        now at = at.add(1, wrap)
+      spaced = at < end and text.offset(at).load(uint8) == 32
+      if digits > 0 and digits < 11 and spaced and id == uid:
+        from = at.add(1, wrap)
+        size = end.sub(from, wrap)
+        if size == 0 or text.offset(from).load(uint8) != 47: return noAccountHome()
+        let i = from
+        while i < end:
+          b = text.offset(i).load(uint8)
+          if b == 32 or b == 9: return noAccountHome()
+          now i = i.add(1, wrap)
+        if size >= 4096: return -36
+        rt.copy(out, text.offset(from), size.to(uint64, wrap))
+        out.offset(size).store(uint8, 0)
+        return size
+    now line = end.add(1, wrap)
+  noAccountHome()
+
+// `st_size`: 8 bytes at 48 on both Linux targets (asm-generic/stat.h),
+// at 96 in macOS's `struct stat64` (xnu's bsd/sys/stat.h).
+@target("linux-x86_64", "linux-arm64")
+fn sizeAt() -> int:
+  48
+
+@target("macos-arm64")
+fn sizeAt() -> int:
+  96
+
+// The home field of the first line of the accounts file's text, the
+// `length` bytes at `text` (`name:password:uid:gid:gecos:home:shell`),
+// whose uid field is `uid`, NUL-ended at `out` (4,096 bytes): its length,
+// or `noAccountHome` (-1006) where no line has the uid, or the first that
+// has it gives no home or one that is not absolute, or ENAMETOOLONG (-36)
+// for a home of 4,096 bytes or more. Lines end at '\n'. A line starting
+// with '+', '-' or '#' is NIS's or a comment and is skipped, as
+// runtime/io.lsc's `accountFields` skips it. A uid field is 1 to 10 ASCII
+// digits followed by ':'. The first line with the uid wins, as
+// getpwuid(3) takes it. compiler/lsc2/cache.lsc's `accountHome` reads the
+// text by the same rules, and also refuses a home holding U+FFFD, as it
+// reads the file lossily, so `lsc run --os-sandbox` keeps its state in the
+// folder its confined starts leave out.
+fn accountHomeIn(text: Addr, length: int, uid: int, out: Addr) -> int:
+  let line = 0
+  while line < length:
+    let end = line
+    while end < length and text.offset(end).load(uint8) != 10:
+      now end = end.add(1, wrap)
+    lead = text.offset(line).load(uint8)
+    if end > line and lead != 43 and lead != 45 and lead != 35:
+      // The uid field starts after the second ':'.
+      let at = line
+      let colons = 0
+      while at < end and colons < 2:
+        if text.offset(at).load(uint8) == 58: now colons = colons.add(1, wrap)
+        now at = at.add(1, wrap)
+      let id = 0
+      let digits = 0
+      while (
+        colons == 2
+        and at < end
+        and digits < 11
+        and text.offset(at).load(uint8) >= 48
+        and text.offset(at).load(uint8) <= 57
+      ):
+        now id = id.mul(10, wrap).add(int(text.offset(at).load(uint8)).sub(48, wrap), wrap)
+        now digits = digits.add(1, wrap)
+        now at = at.add(1, wrap)
+      ended = at < end and text.offset(at).load(uint8) == 58
+      if colons == 2 and digits > 0 and digits < 11 and ended and id == uid:
+        // The home field starts after the fifth ':'.
+        while at < end and colons < 5:
+          if text.offset(at).load(uint8) == 58: now colons = colons.add(1, wrap)
+          now at = at.add(1, wrap)
+        let stop = at
+        while stop < end and text.offset(stop).load(uint8) != 58:
+          now stop = stop.add(1, wrap)
+        size = stop.sub(at, wrap)
+        if colons < 5 or size == 0 or text.offset(at).load(uint8) != 47: return noAccountHome()
+        if size >= 4096: return -36
+        rt.copy(out, text.offset(at), size.to(uint64, wrap))
+        out.offset(size).store(uint8, 0)
+        return size
+    now line = end.add(1, wrap)
+  noAccountHome()
+
+// The most folders deep `secondNamesIn` walks, counting the folder it
+// starts from, each listed in 4,096 bytes of its own, as
+// the Rust lsc's `SCAN_DEPTH`.
+fn scanDepth() -> int:
+  64
+
+// ELOOP, negated: Linux's 40, macOS's 62 (xnu's bsd/sys/errno.h), which
+// runtime/darwin.lsc's calls give as the kernel does.
+@target("linux-x86_64", "linux-arm64")
+fn loopError() -> int:
+  -40
+
+@target("macos-arm64")
+fn loopError() -> int:
+  -62
+
+// `st_nlink`: 8 bytes at 16 on x86_64 Linux, 4 bytes at 20 on arm64 Linux
+// (asm-generic/stat.h).
+@target("linux-x86_64")
+fn namesOf(status: Addr) -> uint64:
+  status.offset(16).load(uint64)
+
+@target("linux-arm64")
+fn namesOf(status: Addr) -> uint64:
+  uint64(status.offset(20).load(uint32))
+
+// macOS's `struct stat64`: 2 bytes at 6, after st_mode.
+@target("macos-arm64")
+fn namesOf(status: Addr) -> uint64:
+  uint64(status.offset(6).load(uint16))
+
+// Removes each regular file in the NUL-ended folder `path`, and in each
+// folder beneath it, that has a second name, as the Rust lsc's
+// `remove_second_names` does, so that when the child starts no name
+// outside lsc's folder reaches a file in it: Landlock checks a write by
+// the path it is made through, so a hard link made earlier where the
+// child may write would write the file left out. The child cannot make a
+// new one, as Landlock refuses a link from a folder its rules give no
+// right in. A symlink is not followed. 0, also where `path` is missing or
+// is not a folder; else a negated error number: ENOMEM (-12), ELOOP
+// (`loopError`: Linux's -40, macOS's -62) for a folder more than
+// `scanDepth` deep, or why an entry cannot be
+// checked or removed. Each fails the start rather than leave a second
+// name in.
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn removeSecondNames(path: Addr) -> int:
+  opened = systemOpenat(here(), path, directoryOnly().bitOr(noFollow()).bitOr(fileCloseOnExec()), 0)
+  // ENOENT, ENOTDIR, or ELOOP (`loopError`) for a last part that is a
+  // symlink.
+  if opened == -2 or opened == -20 or opened == loopError():
+    return 0
+  if opened < 0: return opened
+  fd = opened.to(int32, wrap)
+  area = rt.tryAlloc(scanDepth().mul(4096, wrap).to(uint64, wrap), rt.null())
+  if area.isNull():
+    systemClose(fd)
+    return -12
+  result = secondNamesIn(fd, rt.data(area), scanDepth())
+  rt.release(area)
+  result
+
+// Removes each regular file with a second name in the folder open as
+// `fd`, and beneath it to `depth` folders down in all, listing the folder
+// with the first 4,096 bytes at `entries` and each folder beneath with the
+// next; then closes `fd`. 0, or a negated error number
+// (`removeSecondNames`).
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn secondNamesIn(fd: int32, entries: Addr, depth: int) -> int:
+  status = rt.scratch(uint64, 18)
+  let result = 0
+  let reading = true
+  while reading:
+    got = systemGetdents(fd, entries, 4096)
+    if got == 0:
+      now reading = false
+    elif got < 0:
+      (
+        // EINTR reads again. ENOENT is a folder removed since it was
+        // opened (Linux lists a removed folder as ENOENT): nothing in it
+        // is left to check, as for an entry gone before `secondNameAt`
+        // opens it. Another process's lsc builds remove folders in lsc's
+        // folder all the time (CI jobs share one), and the start failed
+        // for it (tests/os_sandbox.rs).
+        if got == -2:
+          now reading = false
+        elif got != -4:
+          now result = got
+          now reading = false
+      )
+    else:
+      // `struct linux_dirent64`: d_reclen (uint16) at 16, d_type (uint8)
+      // at 18, d_name at 19.
+      let at = 0
+      while result == 0 and at < got:
+        entry = entries.offset(at)
+        now at = at.add(int(entry.offset(16).load(uint16)), wrap)
+        name = entry.offset(19)
+        size = keptLength(name)
+        dots = (
+          (size == 1 and name.load(uint8) == 46)
+          or (size == 2 and name.load(uint8) == 46 and name.offset(1).load(uint8) == 46)
+        )
+        if not dots:
+          now result = secondNameAt(
+            fd
+            name
+            entry.offset(18).load(uint8)
+            entries.offset(4096)
+            depth
+            status
+          )
+      if result != 0: now reading = false
+  systemClose(fd)
+  result
+
+// The entry `name` of the folder open as `fd`, of the kind `kind`
+// (`d_type`), for `secondNamesIn`: a folder is walked, with `entries` for
+// its list; a regular file with a second name is removed; anything else,
+// a symlink among them, stays, and so does an entry gone before it is
+// checked. 0, or a negated error number.
+@target("linux-x86_64", "linux-arm64", "macos-arm64")
+fn secondNameAt(fd: int32, name: Addr, kind: uint8, entries: Addr, depth: int, status: Addr) -> int:
+  // DT_DIR (4); DT_REG (8), and DT_UNKNOWN (0), which `fstatat` tells.
+  let folder = kind == 4
+  if kind == 8 or kind == 0:
+    stated = systemFstatat(fd, name, status, noFollowAt())
+    if stated == -2: return 0
+    if stated < 0: return stated
+    mode = status.offset(modeAt()).load(uint32).bitAnd(61440)
+    // S_IFREG (0100000).
+    if mode == 32768:
+      if namesOf(status) <= 1: return 0
+      removed = systemUnlinkat(fd, name, 0)
+      if removed < 0 and removed != -2: return removed
+      return 0
+    // S_IFDIR (040000).
+    now folder = mode == 16384
+  if not folder: return 0
+  if depth <= 1: return loopError()
+  opened = systemOpenat(fd, name, directoryOnly().bitOr(noFollow()).bitOr(fileCloseOnExec()), 0)
+  if opened == -2: return 0
+  if opened < 0: return opened
+  secondNamesIn(opened.to(int32, wrap), entries, depth.sub(1, wrap))
+
+// The NUL-ended `value`, then `suffix` (`size` bytes), NUL-ended at `out`:
+// 1, or ENAMETOOLONG (-36) where they would not fit in 4,096 bytes.
+fn keptJoin(out: Addr, value: Addr, suffix: Addr, size: int) -> int:
+  length = keptLength(value)
+  total = length.add(size, wrap)
+  if total >= 4096: return -36
+  rt.copy(out, value, length.to(uint64, wrap))
+  rt.copy(out.offset(length), suffix, size.to(uint64, wrap))
+  out.offset(total).store(uint8, 0)
+  1
+
+// Whether the `length` bytes at `a` and at `b` are the same.
+fn keptSame(a: Addr, b: Addr, length: int) -> bool:
+  let at = 0
+  while at < length:
+    if a.offset(at).load(uint8) != b.offset(at).load(uint8): return false
+    now at = at.add(1, wrap)
+  true
+
+// The length of the NUL-ended text at `text`.
+fn keptLength(text: Addr) -> int:
+  let length = 0
+  while text.offset(length).load(uint8) != 0:
+    now length = length.add(1, wrap)
+  length
+
+// The folder of this process's own program, made canonical by the kernel
+// (/proc/self/exe), NUL-ended at `out` (4,096 bytes): 0, or a negated
+// error number. A program started from an image runs from a memfd,
+// "/memfd:<name> (deleted)", whose folder would be "/": its folder is
+// then that of the path its starter gave (runtime/linux.lsc,
+// `lsc.image_path`), and with none it is ENOENT (-2), never "/".
+@target("linux-x86_64", "linux-arm64")
+fn starterFolder(out: Addr) -> int:
+  // /proc/self/exe, NUL-ended.
+  exe = rt.table(uint8, [47, 112, 114, 111, 99, 47, 115, 101, 108, 102, 47, 101, 120, 101, 0])
+  let n = systemReadlinkat(here(), exe, out, 4095)
+  if n < 0: return n
+  if n == 0 or n >= 4095: return -36
+  memfd = rt.table(uint8, [47, 109, 101, 109, 102, 100, 58])
+  let i = 0
+  while i < 7 and i < n and out.offset(i).load(uint8) == memfd.offset(i).load(uint8):
+    now i = i.add(1, wrap)
+  if i == 7:
+    given = starterImagePath()
+    if given.isNull(): return -2
+    now n = 0
+    while given.offset(n).load(uint8) != 0:
+      if n >= 4095: return -36
+      out.offset(n).store(uint8, given.offset(n).load(uint8))
+      now n = n.add(1, wrap)
+  let cut = n.sub(1, wrap)
+  while cut > 0 and out.offset(cut).load(uint8) != 47:
+    now cut = cut.sub(1, wrap)
+  if out.load(uint8) != 47: return -2
+  // A program in / has / for its folder.
+  out.offset(if cut == 0: 1 else: cut).store(uint8, 0)
+  0
+
+// The paths to leave out so that the absolute NUL-ended path `raw` stays
+// out of reach, as the Rust lsc's `route` finds them, each NUL-ended
+// in a slot of 4,096 bytes of `base` from slot `count` on: each symlink
+// the kernel follows on the way, where the symlink is; each folder a '..'
+// leaves, unless a path left out from `count` on is beneath it already;
+// then the path it reaches, made canonical, with the rest that does not
+// exist yet after the longest part that does, as written ('.' dropped,
+// '..' taking the last part away). A symlink on the way is left out
+// itself, so that no program can replace it, nor a folder on the way to
+// it, to send a later lookup elsewhere; the kernel looks a '..' up in the
+// folder it leaves, so that folder stays where it is too. The walk keeps
+// what is left of the path in `queue`, and reads a symlink into `spare`
+// (4,096 bytes each; `raw` may be `spare`). The new number of slots, or a
+// negated error number: ELOOP (-40) past 40 symlinks or past the slots
+// (one stays for the starter's folder), ENAMETOOLONG (-36), or readlink's
+// error.
+@target("linux-x86_64", "linux-arm64")
+fn keptRoute(raw: Addr, base: Addr, count: int, queue: Addr, spare: Addr) -> int:
+  status = rt.scratch(uint64, 18)
+  length = keptLength(raw)
+  if length >= 4096: return -36
+  rt.copy(queue, raw, length.add(1, wrap).to(uint64, wrap))
+  let slot = count
+  let current = base.offset(slot.mul(4096, wrap))
+  current.store(uint8, 47)
+  current.offset(1).store(uint8, 0)
+  let n = 1
+  let links = 0
+  let at = 0
+  // Past a part that is missing or out of reach, the rest as written.
+  let missing = false
+  while queue.offset(at).load(uint8) != 0:
+    while queue.offset(at).load(uint8) == 47:
+      now at = at.add(1, wrap)
+    let end = at
+    while queue.offset(end).load(uint8) != 0 and queue.offset(end).load(uint8) != 47:
+      now end = end.add(1, wrap)
+    part = end.sub(at, wrap)
+    dot = part == 1 and queue.offset(at).load(uint8) == 46
+    up = (
+      part == 2
+      and queue.offset(at).load(uint8) == 46
+      and queue.offset(at.add(1, wrap)).load(uint8) == 46
+    )
+    if up:
+      if n > 1 and not keptBeneath(base, count, slot, current, n):
+        // The folder stays in its slot; the walk goes on from its parent
+        // in the next.
+        if slot.add(3, wrap) > keptSlots():
+          return -40
+        next = current.offset(4096)
+        rt.copy(next, current, n.add(1, wrap).to(uint64, wrap))
+        now slot = slot.add(1, wrap)
+        now current = next
+      while n > 1 and current.offset(n.sub(1, wrap)).load(uint8) != 47:
+        now n = n.sub(1, wrap)
+      // The '/' before the part, unless it is the root's.
+      if n > 1:
+        now n = n.sub(1, wrap)
+      current.offset(n).store(uint8, 0)
+      now at = end
+    elif part == 0 or dot:
+      now at = end
+    else:
+      folder = n
+      slash = if n == 1: 0 else: 1
+      if n.add(slash, wrap).add(part, wrap) >= 4096: return -36
+      if slash == 1:
+        current.offset(n).store(uint8, 47)
+        now n = n.add(1, wrap)
+      rt.copy(current.offset(n), queue.offset(at), part.to(uint64, wrap))
+      now n = n.add(part, wrap)
+      current.offset(n).store(uint8, 0)
+      now at = end
+      // fstatat without following a last symlink fills `status` when it
+      // gives 0.
+      if not missing and systemFstatat(here(), current, status, noFollowAt()) != 0:
+        now missing = true
+      // S_IFLNK (0120000).
+      if not missing and status.offset(modeAt()).load(uint32).bitAnd(61440) == 40960:
+        now links = links.add(1, wrap)
+        if links > 40 or slot.add(3, wrap) > keptSlots(): return -40
+        target = systemReadlinkat(here(), current, spare, 4095)
+        if target < 0: return target
+        if target == 0 or target >= 4095: return -36
+        // The symlink stays in its slot; the walk goes on from its folder,
+        // or from / for an absolute target, in the next.
+        next = current.offset(4096)
+        rt.copy(next, current, folder.to(uint64, wrap))
+        now slot = slot.add(1, wrap)
+        now current = next
+        now n = if spare.load(uint8) == 47: 1 else: folder
+        current.offset(n).store(uint8, 0)
+        // The queue: the target, then what is left after the symlink.
+        left = keptLength(queue.offset(end))
+        if target.add(left, wrap) >= 4095: return -36
+        rt.copy(spare.offset(target), queue.offset(end), left.add(1, wrap).to(uint64, wrap))
+        rt.copy(queue, spare, target.add(left, wrap).add(1, wrap).to(uint64, wrap))
+        now at = 0
+  slot.add(1, wrap)
+
+// Whether one of the paths in the slots of `base` from `from` up to `to`
+// is the `length` bytes at `path` or beneath them (`keptUnder`).
+fn keptBeneath(base: Addr, from: int, to: int, path: Addr, length: int) -> bool:
+  let slot = from
+  while slot < to:
+    kept = base.offset(slot.mul(4096, wrap))
+    if keptUnder(kept, keptLength(kept), path, length): return true
+    now slot = slot.add(1, wrap)
+  false
+
+// Whether the `length` bytes at `path` name `prefix` (`size` bytes) or a
+// path beneath it, by whole parts, as Rust's `Path::starts_with`: every
+// path is absolute, so a `prefix` of 1 byte is /.
+fn keptUnder(path: Addr, length: int, prefix: Addr, size: int) -> bool:
+  if length < size or not keptSame(path, prefix, size): return false
+  length == size or size == 1 or path.offset(size).load(uint8) == 47
+
+// The records of the rules beside the `count` canonical paths at `base`
+// (4,096 bytes each), into `block` (the Rust lsc's `sibling_rules`):
+// each entry of / and of each folder that holds one of them, but the paths
+// left out, the folders on the way and symlinks. A folder walked for an
+// earlier path, or beneath a path left out, is not walked again, and one
+// that cannot be listed adds none. `entries` is room for a folder's
+// entries, 8,192 bytes. 0, or ENOMEM (-12).
+@target("linux-x86_64", "linux-arm64")
+fn besideRecords(block: Addr, base: Addr, count: int, entries: Addr) -> int:
+  let slot = 0
+  while slot < count:
+    kept = base.offset(slot.mul(4096, wrap))
+    let cut = keptLength(kept)
+    while cut > 0:
+      now cut = cut.sub(1, wrap)
+      if kept.offset(cut).load(uint8) == 47:
+        // The folder: `kept` up to `cut`, or / at 0.
+        folder = if cut == 0: 1 else: cut
+        let skip = false
+        let other = 0
+        while other < count:
+          path = base.offset(other.mul(4096, wrap))
+          length = keptLength(path)
+          // Walked for an earlier path, as a folder on the way to it.
+          if other < slot and length > folder and keptUnder(path, length, kept, folder):
+            now skip = true
+          if keptUnder(kept, folder, path, length): now skip = true
+          now other = other.add(1, wrap)
+        if not skip:
+          listed = listBeside(block, base, count, kept, folder, entries)
+          if listed < 0: return listed
+    now slot = slot.add(1, wrap)
+  0
+
+// The records for the entries of the folder named by the `length` bytes
+// at `folder`, listed with the room at `entries` (8,192 bytes). 0, or
+// ENOMEM (-12).
+@target("linux-x86_64", "linux-arm64")
+fn listBeside(block: Addr, base: Addr, count: int, folder: Addr, length: int, entries: Addr) -> int:
+  saved = folder.offset(length).load(uint8)
+  folder.offset(length).store(uint8, 0)
+  // O_RDONLY, O_DIRECTORY and O_CLOEXEC.
+  opened = systemOpenat(here(), folder, directoryOnly().bitOr(fileCloseOnExec()), 0)
+  folder.offset(length).store(uint8, saved)
+  if opened < 0: return 0
+  fd = opened.to(int32, wrap)
+  let result = 0
+  let reading = true
+  while reading:
+    got = systemGetdents(fd, entries, 8192)
+    if got <= 0:
+      (
+        // EINTR reads again; any other error, or the end, stops.
+        if got != -4:
+          now reading = false
+      )
+    else:
+      // `struct linux_dirent64`: d_reclen (uint16) at 16, d_type (uint8)
+      // at 18, d_name at 19.
+      let at = 0
+      while at < got:
+        entry = entries.offset(at)
+        name = entry.offset(19)
+        size = keptLength(name)
+        dots = (
+          (size == 1 and name.load(uint8) == 46)
+          or (size == 2 and name.load(uint8) == 46 and name.offset(1).load(uint8) == 46)
+        )
+        // DT_LNK (10): a symlink gets no rule; `besideRule` checks again.
+        if not dots and entry.offset(18).load(uint8) != 10:
+          added = addRecord(block, base, count, folder, length, name, size)
+          if added < 0:
+            now result = added
+            now reading = false
+            now at = got
+        now at = at.add(int(entry.offset(16).load(uint16)), wrap)
+  systemClose(fd)
+  result
+
+// Room for `record_size` more bytes of records in `block`: the records
+// grow by doubling from 16,384 bytes. 0, or ENOMEM (-12).
+@target("linux-x86_64", "linux-arm64")
+fn recordSpace(block: Addr, record_size: int) -> int:
+  records = block.offset(1440).load(Addr)
+  used = block.offset(1448).load(int)
+  capacity = block.offset(1456).load(int)
+  if used.add(record_size, wrap) <= capacity: return 0
+  let grown_capacity = if capacity == 0: 16384 else: capacity.mul(2, wrap)
+  while used.add(record_size, wrap) > grown_capacity:
+    now grown_capacity = grown_capacity.mul(2, wrap)
+  grown = rt.tryAlloc(grown_capacity.to(uint64, wrap), rt.null())
+  if grown.isNull(): return -12
+  if not records.isNull():
+    rt.copy(rt.data(grown), rt.data(records), used.to(uint64, wrap))
+    rt.release(records)
+  block.offset(1440).store(Addr, grown)
+  block.offset(1456).store(int, grown_capacity)
+  0
+
+// A record for the entry `name` (`size` bytes) of the folder named by the
+// `length` bytes at `folder`, unless it is one of the `count` paths left
+// out at `base` or a folder on the way to one. The records grow by
+// doubling from 16,384 bytes. 0, or ENOMEM (-12).
+@target("linux-x86_64", "linux-arm64")
+fn addRecord(
+  block: Addr
+  base: Addr
+  count: int
+  folder: Addr
+  length: int
+  name: Addr
+  size: int
+) -> int:
+  // The path: the folder, a '/' unless the folder is /, then the name.
+  slash = if length == 1: 0 else: 1
+  path_length = length.add(slash, wrap).add(size, wrap)
+  // The rights, the size, then the path and its NUL, to a multiple of 8.
+  record_size = (path_length.add(24, wrap) / 8).mul(8, wrap)
+  room = recordSpace(block, record_size)
+  if room < 0: return room
+  used = block.offset(1448).load(int)
+  record = rt.data(block.offset(1440).load(Addr)).offset(used)
+  path = record.offset(16)
+  rt.copy(path, folder, length.to(uint64, wrap))
+  if slash == 1: path.offset(length).store(uint8, 47)
+  rt.copy(path.offset(length.add(slash, wrap)), name, size.to(uint64, wrap))
+  path.offset(path_length).store(uint8, 0)
+  let other = 0
+  while other < count:
+    kept = base.offset(other.mul(4096, wrap))
+    if keptUnder(kept, keptLength(kept), path, path_length): return 0
+    now other = other.add(1, wrap)
+  // WRITE (65522), cut to what the ruleset handles as the rule is added.
+  record.store(uint64, 65522)
+  record.offset(8).store(int, record_size)
+  block.offset(1448).store(int, used.add(record_size, wrap))
+  0
+
+// ---------------------------------------------------------------------
+// The filter (the Rust lsc's `filter`): the seccomp program for the
+// grants as classic BPF, in `block` at 408, and its length. Every refusal
+// is EPERM, but ENOSYS for the keyrings and, without `proc`, for System V
+// IPC and POSIX message queues and, with `signalsOwnOnly`, for `clone3`,
+// never a kill. The data each instruction reads is the kernel's
+// `struct seccomp_data`: the call's number at 0, its arch at 4, its
+// arguments at 16 + 8 * i, of which the filter compares the low word only
+// (little-endian on both).
+//
+// The program: the arch, refused unless it is this one (an i386 call
+// through `int 0x80` has other numbers); the number; on x86_64, every
+// number from 512 up (x32's calls, and the range 512 to 547 that a kernel
+// before 5.4 also served to a 64-bit caller); each denied call; a jump for
+// each call refused for some arguments only (ioctl's TIOCSTI and
+// TIOCLINUX always, and FIOSETOWN and SIOCSPGRP with `signalsOwnOnly`;
+// with `listen` but no `net` the sockets and sends; without `proc` the
+// other-process calls; with `signalsOwnOnly` the signal calls, fcntl,
+// clone and clone3;
+// the three keyring calls always; without `proc` the 18 System V IPC and
+// POSIX message queue calls); allow; each of those calls' blocks; then the
+// shared allow, deny and the ENOSYS return the keyring, IPC and clone3
+// calls share.
+// Its length, or `filterFull` (-1005), before any instruction is written,
+// when the denied calls or the program would not fit.
+@target("linux-x86_64", "linux-arm64")
+fn sandboxFilter(block: Addr, bits: int32, signals: bool) -> int:
+  program = block.offset(408)
+  // `deniedCapacity` words (`rt.frame` takes a literal).
+  denied = rt.frame(int, 40)
+  count = deniedCalls(denied, bits, signals)
+  if count < 0: return filterFull()
+  stream = granted(bits, grantListen()) and not granted(bits, grantNet())
+  header = filterHeader()
+  // ioctl's block: TIOCSTI and TIOCLINUX, and with `signals` FIOSETOWN
+  // and SIOCSPGRP too.
+  ioctls = if signals: 5 else: 3
+  let checks = if stream: 6 else: 1
+  let blocks = if stream: ioctls.add(20, wrap) else: ioctls
+  // keyctl, add_key and request_key, always: three jumps to the ENOSYS
+  // return after `deny`.
+  now checks = checks.add(3, wrap)
+  // Without `proc`, on every ABI: the calls that change another process of
+  // this user's limits, priority or scheduling, which neither Landlock nor the
+  // kernel holds beyond the user: seven jumps, and their blocks, 10
+  // instructions.
+  others = not granted(bits, grantProc())
+  if others:
+    now checks = checks.add(7, wrap)
+    now blocks = blocks.add(10, wrap)
+    // And the System V IPC and POSIX message queue calls, which reach
+    // another process's objects by key, id or name and which no Landlock
+    // right holds: 18 jumps to the ENOSYS return (`ipcCalls`).
+    now checks = checks.add(ipcCalls(), wrap)
+  if signals:
+    // Six jumps (kill, tkill, tgkill, rt_sigqueueinfo, rt_tgsigqueueinfo
+    // and fcntl), and the fcntl, kill and own-pid blocks, 9 instructions;
+    // and limit 6's two jumps (clone to the thread check, clone3 to the
+    // ENOSYS return) and the thread check, 2 instructions.
+    now checks = checks.add(8, wrap)
+    now blocks = blocks.add(11, wrap)
+  allow_now = header.add(count, wrap).add(checks, wrap)
+  first = allow_now.add(1, wrap)
+  allow = first.add(blocks, wrap)
+  deny = allow.add(1, wrap)
+  no_call = deny.add(1, wrap)
+  if no_call.add(1, wrap) > filterCapacity(): return filterFull()
+  // BPF_LD | BPF_W | BPF_ABS (0x20), BPF_JMP | BPF_JEQ | BPF_K (0x15),
+  // BPF_JGE (0x35), BPF_JSET (0x45), BPF_ALU | BPF_AND | BPF_K (0x54) and
+  // BPF_RET | BPF_K (0x06).
+  loadWord(program, 0, 4)
+  jump(program, 1, 21, 2, deny, auditArch())
+  loadWord(program, 2, 0)
+  if header == 4: jump(program, 3, 53, deny, 4, 512)
+  let index = 0
+  while index < count:
+    place = header.add(index, wrap)
+    jump(
+      program
+      place
+      21
+      deny
+      place.add(1, wrap)
+      denied.offset(index.mul(8, wrap)).load(int).to(uint64, wrap)
+    )
+    now index = index.add(1, wrap)
+  at = header.add(count, wrap)
+  jump(program, at, 21, first, at.add(1, wrap), callNumber(7).to(uint64, wrap))
+  if stream:
+    socket = first.add(ioctls, wrap)
+    pair = socket.add(7, wrap)
+    sendto = pair.add(7, wrap)
+    sendmsg = sendto.add(2, wrap)
+    sendmmsg = sendmsg.add(2, wrap)
+    jump(program, at.add(1, wrap), 21, socket, at.add(2, wrap), callNumber(0).to(uint64, wrap))
+    jump(program, at.add(2, wrap), 21, pair, at.add(3, wrap), callNumber(1).to(uint64, wrap))
+    jump(program, at.add(3, wrap), 21, sendto, at.add(4, wrap), callNumber(4).to(uint64, wrap))
+    jump(program, at.add(4, wrap), 21, sendmsg, at.add(5, wrap), callNumber(5).to(uint64, wrap))
+    jump(program, at.add(5, wrap), 21, sendmmsg, at.add(6, wrap), callNumber(6).to(uint64, wrap))
+  // The blocks after the stream's: prlimit64 and the four sched_set calls to
+  // the pid-0 check, setpriority and ioprio_set to their own.
+  zero = first.add(ioctls, wrap).add(if stream: 20 else: 0, wrap)
+  priority = zero.add(2, wrap)
+  io_priority = priority.add(4, wrap)
+  if others:
+    let next = at.add(if stream: 6 else: 1, wrap)
+    jump(program, next, 21, zero, next.add(1, wrap), callNumber(17).to(uint64, wrap))
+    now next = next.add(1, wrap)
+    jump(program, next, 21, zero, next.add(1, wrap), callNumber(18).to(uint64, wrap))
+    now next = next.add(1, wrap)
+    jump(program, next, 21, zero, next.add(1, wrap), callNumber(19).to(uint64, wrap))
+    now next = next.add(1, wrap)
+    jump(program, next, 21, zero, next.add(1, wrap), callNumber(20).to(uint64, wrap))
+    now next = next.add(1, wrap)
+    jump(program, next, 21, zero, next.add(1, wrap), callNumber(21).to(uint64, wrap))
+    now next = next.add(1, wrap)
+    jump(program, next, 21, priority, next.add(1, wrap), callNumber(22).to(uint64, wrap))
+    now next = next.add(1, wrap)
+    jump(program, next, 21, io_priority, next.add(1, wrap), callNumber(23).to(uint64, wrap))
+  if signals:
+    // The blocks before `allow` (`signalsOwnOnly`): clone's thread check's
+    // 2, fcntl's 5, kill's 2 and the own-pid check's 2. kill goes to its own block, which lets
+    // signal 0 through (`proc.alive`'s look, which sends nothing);
+    // tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo, whose first
+    // argument is the thread (tkill: the main thread's id is the pid, as
+    // musl's `raise` sends), the thread group or the pid signalled, to the
+    // own-pid check; fcntl to its block.
+    own = allow.sub(2, wrap)
+    kill_zero = allow.sub(4, wrap)
+    owner = allow.sub(9, wrap)
+    let from = at.add(if stream: 6 else: 1, wrap).add(if others: 7 else: 0, wrap)
+    jump(program, from, 21, kill_zero, from.add(1, wrap), callNumber(10).to(uint64, wrap))
+    now from = from.add(1, wrap)
+    jump(program, from, 21, own, from.add(1, wrap), callNumber(11).to(uint64, wrap))
+    now from = from.add(1, wrap)
+    jump(program, from, 21, own, from.add(1, wrap), callNumber(12).to(uint64, wrap))
+    now from = from.add(1, wrap)
+    jump(program, from, 21, own, from.add(1, wrap), callNumber(13).to(uint64, wrap))
+    now from = from.add(1, wrap)
+    jump(program, from, 21, own, from.add(1, wrap), callNumber(14).to(uint64, wrap))
+    now from = from.add(1, wrap)
+    jump(program, from, 21, owner, from.add(1, wrap), callNumber(16).to(uint64, wrap))
+    // clone to the thread check, and clone3, whose flags are behind a
+    // pointer no filter can read, ENOSYS, so glibc's pthread_create falls
+    // back to clone.
+    now from = from.add(1, wrap)
+    jump(program, from, 21, allow.sub(11, wrap), from.add(1, wrap), callNumber(45).to(uint64, wrap))
+    now from = from.add(1, wrap)
+    jump(program, from, 21, no_call, from.add(1, wrap), callNumber(46).to(uint64, wrap))
+  // keyctl, add_key and request_key: the child inherits the session
+  // keyring, which usually links the user's, so it could read the secrets
+  // the user's other processes keep there; no capability grants them, and
+  // the runtime makes none of these calls. ENOSYS, as from a kernel built
+  // without keyrings, which software takes as "no keyrings here", where
+  // EPERM reads as a refusal.
+  let keyring_at = at.add(
+    if stream: 6 else: 1
+    wrap
+  ).add(if others: 7 else: 0, wrap).add(if signals: 8 else: 0, wrap)
+  jump(program, keyring_at, 21, no_call, keyring_at.add(1, wrap), callNumber(24).to(uint64, wrap))
+  now keyring_at = keyring_at.add(1, wrap)
+  jump(program, keyring_at, 21, no_call, keyring_at.add(1, wrap), callNumber(25).to(uint64, wrap))
+  now keyring_at = keyring_at.add(1, wrap)
+  jump(program, keyring_at, 21, no_call, keyring_at.add(1, wrap), callNumber(26).to(uint64, wrap))
+  // Without `proc`, System V IPC (shm*, sem*, msg*) and POSIX message
+  // queues (mq_*): ENOSYS, as from a kernel built without them, which the
+  // runtime never makes and software takes as "no IPC here".
+  if others:
+    let ipc_at = keyring_at.add(1, wrap)
+    let ipc = 0
+    while ipc < ipcCalls():
+      jump(
+        program
+        ipc_at
+        21
+        no_call
+        ipc_at.add(1, wrap)
+        callNumber(ipcCallsFrom().add(ipc, wrap)).to(uint64, wrap)
+      )
+      now ipc_at = ipc_at.add(1, wrap)
+      now ipc = ipc.add(1, wrap)
+  // SECCOMP_RET_ALLOW.
+  instruction(program, allow_now, 6, 0, 0, 2147418112)
+  // ioctl: TIOCSTI (0x5412) and TIOCLINUX (0x541c), which could type into
+  // the shell that started the program, by their request's low word.
+  loadWord(program, first, 24)
+  jump(program, first.add(1, wrap), 21, deny, first.add(2, wrap), 21522)
+  if signals:
+    // And FIOSETOWN (0x8901) and SIOCSPGRP (0x8902), which name the
+    // process or group a descriptor's SIGIO goes to (`signalsOwnOnly`).
+    jump(program, first.add(2, wrap), 21, deny, first.add(3, wrap), 21532)
+    jump(program, first.add(3, wrap), 21, deny, first.add(4, wrap), 35073)
+    jump(program, first.add(4, wrap), 21, deny, allow, 35074)
+  else:
+    jump(program, first.add(2, wrap), 21, deny, allow, 21532)
+  if stream:
+    // A socket or a pair: only a stream socket of the unix, IPv4 or IPv6
+    // family, since a datagram one sends without `connect` (a pair is of
+    // the unix family only, but a datagram one could still send to any
+    // socket file by its path).
+    let kind = first.add(ioctls, wrap)
+    let round = 0
+    while round < 2:
+      family = kind
+      sort = family.add(4, wrap)
+      loadWord(program, family, 16)
+      jump(program, family.add(1, wrap), 21, sort, family.add(2, wrap), 1)
+      jump(program, family.add(2, wrap), 21, sort, family.add(3, wrap), 2)
+      jump(program, family.add(3, wrap), 21, sort, deny, 10)
+      loadWord(program, sort, 24)
+      instruction(program, sort.add(1, wrap), 84, 0, 0, 15)
+      jump(program, sort.add(2, wrap), 21, allow, deny, 1)
+      now kind = kind.add(7, wrap)
+      now round = round.add(1, wrap)
+    // The sends, by their flags' argument (sendto's 3, sendmsg's 2,
+    // sendmmsg's 3): no TCP Fast Open (MSG_FASTOPEN, 0x20000000), which
+    // connects.
+    sends = kind
+    loadWord(program, sends, 40)
+    jump(program, sends.add(1, wrap), 69, deny, allow, 536870912)
+    loadWord(program, sends.add(2, wrap), 32)
+    jump(program, sends.add(3, wrap), 69, deny, allow, 536870912)
+    loadWord(program, sends.add(4, wrap), 40)
+    jump(program, sends.add(5, wrap), 69, deny, allow, 536870912)
+  if others:
+    // prlimit64, sched_setaffinity, sched_setscheduler, sched_setparam and
+    // sched_setattr only on this process (pid 0, their first argument),
+    // as the runtime makes them.
+    loadWord(program, zero, 16)
+    jump(program, zero.add(1, wrap), 21, allow, deny, 0)
+    // setpriority only PRIO_PROCESS (0) on this process (who 0).
+    loadWord(program, priority, 16)
+    jump(program, priority.add(1, wrap), 21, priority.add(2, wrap), deny, 0)
+    loadWord(program, priority.add(2, wrap), 24)
+    jump(program, priority.add(3, wrap), 21, allow, deny, 0)
+    // ioprio_set only IOPRIO_WHO_PROCESS (1) on this process (who 0).
+    loadWord(program, io_priority, 16)
+    jump(program, io_priority.add(1, wrap), 21, io_priority.add(2, wrap), deny, 1)
+    loadWord(program, io_priority.add(2, wrap), 24)
+    jump(program, io_priority.add(3, wrap), 21, allow, deny, 0)
+  if signals:
+    // clone only with CLONE_THREAD (0x10000) in its flags, its first
+    // argument on both arches: a thread of this process, never a new
+    // process that would keep this filter (limit 6).
+    thread = allow.sub(11, wrap)
+    loadWord(program, thread, 16)
+    jump(program, thread.add(1, wrap), 69, allow, deny, 65536)
+    // fcntl: F_SETOWN (8) only to this process (its third argument), so
+    // no descriptor's SIGIO goes to another process or group, and
+    // F_SETOWN_EX (15), whose owner is behind a pointer, never; any other
+    // command is allowed. Its pid constant is the eighth instruction
+    // from the end.
+    owner = allow.sub(9, wrap)
+    loadWord(program, owner, 24)
+    jump(program, owner.add(1, wrap), 21, owner.add(3, wrap), owner.add(2, wrap), 8)
+    jump(program, owner.add(2, wrap), 21, deny, allow, 15)
+    loadWord(program, owner.add(3, wrap), 32)
+    jump(program, owner.add(4, wrap), 21, allow, deny, 0)
+    // kill: signal 0 (its second argument), which sends nothing, to any
+    // pid, so `proc.alive` reads ESRCH for a pid that is gone, as on ABI
+    // 6; any other signal to the own-pid check.
+    kill_zero = allow.sub(4, wrap)
+    loadWord(program, kill_zero, 24)
+    jump(program, kill_zero.add(1, wrap), 21, allow, kill_zero.add(2, wrap), 0)
+    // The own-pid check: allowed only to this process (its pid as the
+    // first argument's low word; pid_t is 32 bits), so 0 (its process
+    // group), -1 (every process) and any other pid are EPERM. Its constant
+    // is the fourth instruction from the end. Both constants are 0 here:
+    // the child writes its own pid into them (`sandboxChild`).
+    own = allow.sub(2, wrap)
+    loadWord(program, own, 16)
+    jump(program, own.add(1, wrap), 21, allow, deny, 0)
+  instruction(program, allow, 6, 0, 0, 2147418112)
+  // SECCOMP_RET_ERRNO | EPERM.
+  instruction(program, deny, 6, 0, 0, 327681)
+  // SECCOMP_RET_ERRNO | ENOSYS (38), the keyrings', the IPC calls' and
+  // clone3's answer.
+  instruction(program, no_call, 6, 0, 0, 327718)
+  no_call.add(1, wrap)
+
+// The instruction at `index`: its code, its two jumps and its constant
+// (`struct sock_filter`, 8 bytes).
+@target("linux-x86_64", "linux-arm64")
+fn instruction(program: Addr, index: int, code: int, yes: int, no: int, k: uint64):
+  at = program.offset(index.mul(8, wrap))
+  at.store(uint16, code.to(uint16, wrap))
+  at.offset(2).store(uint8, yes.to(uint8, wrap))
+  at.offset(3).store(uint8, no.to(uint8, wrap))
+  at.offset(4).store(uint32, k.to(uint32, wrap))
+
+// A load of the word of `struct seccomp_data` at `offset`.
+@target("linux-x86_64", "linux-arm64")
+fn loadWord(program: Addr, index: int, offset: uint64):
+  instruction(program, index, 32, 0, 0, offset)
+
+// A conditional jump at `index` to the instructions `yes` and `no`, each
+// after it.
+@target("linux-x86_64", "linux-arm64")
+fn jump(program: Addr, index: int, code: int, yes: int, no: int, k: uint64):
+  next = index.add(1, wrap)
+  instruction(program, index, code, yes.sub(next, wrap), no.sub(next, wrap), k)
+
+// The calls the filter refuses outright for the grants `bits`, their
+// numbers on this arch at `out`, as `plan` lists them; their count, or -1
+// when they are more than `deniedCapacity`. A call this arch lacks is left
+// out.
+@target("linux-x86_64", "linux-arm64")
+fn deniedCalls(out: Addr, bits: int32, signals: bool) -> int:
+  connects = granted(bits, grantNet())
+  listens = granted(bits, grantListen())
+  let count = 0
+  if not connects and not listens:
+    now count = denyCall(out, count, callNumber(0))
+    now count = denyCall(out, count, callNumber(1))
+  if not connects: now count = denyCall(out, count, callNumber(2))
+  if not listens: now count = denyCall(out, count, callNumber(3))
+  if not granted(bits, grantProc()):
+    now count = denyCall(out, count, callNumber(8))
+    now count = denyCall(out, count, callNumber(9))
+  if signals:
+    // pidfd_send_signal, whose target is a descriptor no filter can see,
+    // and `pidfd_open` opens one for any pid (`signalsOwnOnly`).
+    now count = denyCall(out, count, callNumber(15))
+    // fork and vfork (x86_64 only): a process forked without `exec`
+    // keeps this filter, whose own-pid checks name its parent, so it
+    // could signal its parent, and once the parent has ended any process
+    // of the user that takes its pid. Threads (`clone` with
+    // CLONE_THREAD) stay allowed.
+    now count = denyCall(out, count, callNumber(47))
+    now count = denyCall(out, count, callNumber(48))
+  if not granted(bits, grantFsWrite()):
+    let index = 0
+    while index < 21:
+      now count = denyCall(out, count, metadataNumber(index))
+      now index = index.add(1, wrap)
+  // io_uring_setup, io_uring_enter and io_uring_register (425 to 427 on
+  // both), whose operations no seccomp filter sees.
+  now count = denyCall(out, count, 425)
+  now count = denyCall(out, count, 426)
+  denyCall(out, count, 427)
+
+@target("linux-x86_64", "linux-arm64")
+fn denyCall(out: Addr, count: int, number: int) -> int:
+  if count < 0 or number <= 0: return count
+  // A call the list has no room for would be allowed: -1, which every
+  // later `denyCall` keeps and `sandboxFilter` refuses.
+  if count >= deniedCapacity():
+    return -1
+  out.offset(count.mul(8, wrap)).store(int, number)
+  count.add(1, wrap)
+
+// The instructions before the denied calls: the arch, its check and the
+// number, and on x86_64 the refusal from 512 up.
+@target("linux-x86_64")
+fn filterHeader() -> int:
+  4
+
+@target("linux-arm64")
+fn filterHeader() -> int:
+  3
+
+// AUDIT_ARCH_X86_64 and AUDIT_ARCH_AARCH64 (linux/audit.h).
+@target("linux-x86_64")
+fn auditArch() -> uint64:
+  3221225534
+
+@target("linux-arm64")
+fn auditArch() -> uint64:
+  3221225655
+
+// How many System V IPC and POSIX message queue calls the filter answers
+// with ENOSYS without `proc` (`sandboxFilter`), and where they start in
+// `callNumber`'s table: shmget, shmat, shmctl, shmdt, semget, semop,
+// semctl, semtimedop, msgget, msgsnd, msgrcv, msgctl, mq_open, mq_unlink,
+// mq_timedsend, mq_timedreceive, mq_notify and mq_getsetattr.
+fn ipcCalls() -> int:
+  18
+
+fn ipcCallsFrom() -> int:
+  27
+
+// A call's number on this arch (x86_64's syscall_64.tbl, arm64's
+// asm-generic/unistd.h): 0 socket, 1 socketpair, 2 connect, 3 listen, 4
+// sendto, 5 sendmsg, 6 sendmmsg, 7 ioctl, 8 execveat, 9 memfd_create, 10
+// kill, 11 tkill, 12 tgkill, 13 rt_sigqueueinfo, 14 rt_tgsigqueueinfo and
+// 15 pidfd_send_signal, 16 fcntl, 17 prlimit64, 18 sched_setaffinity,
+// 19 sched_setscheduler, 20 sched_setparam, 21 sched_setattr, 22
+// setpriority, 23 ioprio_set, 24 keyctl, 25 add_key, 26 request_key, and
+// 27 to 44 the System V IPC and POSIX message queue calls, in `ipcCalls`'s
+// order; 45 clone, 46 clone3, 47 fork and 48 vfork (0 on arm64, which has
+// neither).
+@target("linux-x86_64")
+fn callNumber(call: int) -> int:
+  rt.table(
+    int,
+    [
+      41
+      53
+      42
+      50
+      44
+      46
+      307
+      16
+      322
+      319
+      62
+      200
+      234
+      129
+      297
+      424
+      72
+      302
+      203
+      144
+      142
+      314
+      141
+      251
+      250
+      248
+      249
+      29
+      30
+      31
+      67
+      64
+      65
+      66
+      220
+      68
+      69
+      70
+      71
+      240
+      241
+      242
+      243
+      244
+      245
+      56
+      435
+      57
+      58
+    ]
+  ).offset(call.mul(8, wrap)).load(int)
+
+@target("linux-arm64")
+fn callNumber(call: int) -> int:
+  rt.table(
+    int,
+    [
+      198
+      199
+      203
+      201
+      206
+      211
+      269
+      29
+      281
+      279
+      129
+      130
+      131
+      138
+      240
+      424
+      25
+      261
+      122
+      119
+      118
+      274
+      140
+      30
+      219
+      217
+      218
+      194
+      196
+      195
+      197
+      190
+      193
+      191
+      192
+      186
+      189
+      188
+      187
+      180
+      181
+      182
+      183
+      184
+      185
+      220
+      435
+      0
+      0
+    ]
+  ).offset(call.mul(8, wrap)).load(int)
+
+// The calls that change a file's mode, owner, times or extended
+// attributes, or truncate it by its path, which Landlock does not hold
+// (truncating only from 6.2), so that without `fs.write` the filter
+// refuses them (the Rust lsc's `METADATA`): truncate, chmod, fchmod,
+// fchmodat, fchmodat2, chown, fchown, lchown, fchownat, utime, utimes,
+// futimesat, utimensat, setxattr, lsetxattr, fsetxattr, setxattrat,
+// removexattr, lremovexattr, fremovexattr and removexattrat. 0 where the
+// arch has no such call (arm64 has only the `*at` forms).
+@target("linux-x86_64")
+fn metadataNumber(index: int) -> int:
+  rt.table(
+    int,
+    [
+      76
+      90
+      91
+      268
+      452
+      92
+      93
+      94
+      260
+      132
+      235
+      261
+      280
+      188
+      189
+      190
+      463
+      197
+      198
+      199
+      466
+    ]
+  ).offset(index.mul(8, wrap)).load(int)
+
+@target("linux-arm64")
+fn metadataNumber(index: int) -> int:
+  rt.table(
+    int,
+    [45, 0, 52, 53, 452, 0, 55, 0, 54, 0, 0, 0, 88, 5, 6, 7, 463, 14, 15, 16, 466]
+  ).offset(index.mul(8, wrap)).load(int)
+
+// ---------------------------------------------------------------------
+// The child's steps (the Rust lsc's `imp::confine`'s `pre_exec`), in
+// the vfork child after the file actions, on its own stack: only system
+// calls, nothing allocated. 0, or the negated error number of the step
+// that failed, which fails the start: no program runs without the rules
+// it asked for. `secret` is the read end of the start's `secret_fd:` pipe
+// (above 9, close-on-exec) and `secret_fd` the descriptor it becomes, or
+// both -1 for none (runtime/processes.lsc, `confineInChild`): the one
+// descriptor above stderr the start gives the child on purpose.
+@target("linux-x86_64", "linux-arm64")
+fn sandboxChild(block: Addr, secret: int32, secret_fd: int32) -> int:
+  // PR_SET_NO_NEW_PRIVS (38): Landlock and an unprivileged seccomp filter
+  // both need it; a set-user-ID program the child starts then gains
+  // nothing.
+  privileged = systemProcessControl(38, 1, 0, 0, 0)
+  if privileged < 0: return privileged
+  // Every descriptor above stderr that the child holds without
+  // close-on-exec closes at `exec`: an open file is authority no rule
+  // holds. The child has its own descriptor table, so this also covers one
+  // opened after the parent's own pass (`closeOnExecAbove`).
+  closed = closeAboveStderrAtExec()
+  if closed < 0: return closed
+  layers = block.load(int32)
+  if layers.bitAnd(1) != 0:
+    restricted = landlockRestrict(block, layers.bitAnd(4) != 0)
+    if restricted < 0: return restricted
+  // `secret_fd:`'s pipe onto its descriptor, after Landlock: the paths
+  // the parent opened for the rules (`sandboxRule`, O_PATH) may hold any
+  // number from 3 to 9, and the dup2 would replace one before the ruleset
+  // read it. Now they only close at `exec`, and the dup2 clears
+  // close-on-exec on the secret's copy. It is a pipe that holds only the
+  // secret's bytes, which the start was asked to give the child, not a
+  // file a rule would hold.
+  if secret_fd >= 0:
+    placed = systemDuplicate(secret, secret_fd, 0)
+    if placed < 0: return placed
+  if layers.bitAnd(8) != 0:
+    // The signal checks' constants, the fourth and the eighth instruction
+    // from the end (`sandboxFilter`): this child's pid, which `exec` keeps.
+    // Under CLONE_VM the block is the parent's too, which reads it no more.
+    length = block.offset(56).load(int)
+    me = systemProcessId().to(uint32, wrap)
+    program = block.offset(408)
+    program.offset(length.sub(4, wrap).mul(8, wrap)).offset(4).store(uint32, me)
+    program.offset(length.sub(8, wrap).mul(8, wrap)).offset(4).store(uint32, me)
+  if layers.bitAnd(2) != 0:
+    // PR_SET_SECCOMP (22) with SECCOMP_MODE_FILTER (2).
+    filtered = systemProcessControl(22, 2, block.offset(64).word().to(int, wrap), 0, 0)
+    if filtered < 0: return filtered
+  0
+
+// close_range(2) with CLOSE_RANGE_CLOEXEC (Linux 5.11), or where it is
+// missing or refused (an outer seccomp policy), each descriptor below the
+// soft RLIMIT_NOFILE (7), at most 2^20, one fcntl each.
+@target("linux-x86_64", "linux-arm64")
+fn closeAboveStderrAtExec() -> int:
+  if systemCloseRange(3, 4294967295, 4) == 0: return 0
+  limits = rt.frame(uint64, 2)
+  limited = systemLimit(7, limits)
+  if limited < 0: return limited
+  soft = limits.load(uint64)
+  end = if soft > 1048576: 1048576 else: soft.to(int, wrap)
+  let fd = 3
+  while fd < end:
+    // F_SETFD (2), FD_CLOEXEC (1): a descriptor that is not open gives
+    // EBADF, which is fine.
+    systemFcntl(fd.to(int32, wrap), 2, 1)
+    now fd = fd.add(1, wrap)
+  0
+
+// `Landlock::restrict` and `fill`: a new ruleset of the block's rules, the
+// child's own /proc/self (only the child can name it) and, with `stdio`,
+// the files behind its stdin, stdout and stderr; then
+// landlock_restrict_self. The ruleset closes either way.
+@target("linux-x86_64", "linux-arm64")
+fn landlockRestrict(block: Addr, stdio_rules: bool) -> int:
+  made = systemLandlockCreate(block.offset(8), block.offset(32).load(int), 0)
+  if made < 0: return made
+  ruleset = made.to(int32, wrap)
+  let result = landlockFill(block, ruleset)
+  attr = rt.frame(uint64, 2)
+  own = block.offset(40).load(uint64)
+  paths = sandboxTexts()
+  if result == 0 and own != 0:
+    // /proc/self is the child's own /proc/<pid> now, and stays so across
+    // `exec`.
+    dir = systemOpenat(here(), paths.offset(115), int32(2097152).bitOr(fileCloseOnExec()), 0)
+    if dir >= 0:
+      attr.store(uint64, own)
+      attr.offset(8).store(int32, dir.to(int32, wrap))
+      now result = systemLandlockAdd(ruleset, 1, attr, 0)
+      systemClose(dir.to(int32, wrap))
+  if result == 0 and stdio_rules:
+    status = rt.scratch(uint64, 18)
+    let fd = int32(0)
+    while fd < 3:
+      stdioRule(
+        block
+        ruleset
+        fd
+        paths.offset(int(fd).mul(16, wrap).add(126, wrap))
+        attr
+        status
+      )
+      now fd = fd.add(1, wrap)
+  if result == 0: now result = systemLandlockRestrict(ruleset, 0)
+  systemClose(ruleset)
+  if result < 0: result else: 0
+
+// A rule for the file behind descriptor `fd`, through the NUL-ended
+// /proc/self/fd/<fd> at `path`, with the access the descriptor was opened
+// for: a regular file, a character device (a terminal) or a named pipe,
+// never a folder or a block device. A pipe or a socket needs none, since
+// Landlock does not hold files that have no path. An O_PATH descriptor
+// reads and writes nothing, though its access mode reads as O_RDONLY, so
+// it gets none; nor does access mode 3. A step that fails adds no rule.
+@target("linux-x86_64", "linux-arm64")
+fn stdioRule(block: Addr, ruleset: int32, fd: int32, path: Addr, attr: Addr, status: Addr):
+  // F_GETFL (3).
+  flags = systemFcntl(fd, 3, 0)
+  if flags < 0 or flags.bitAnd(2097152) != 0: return
+  mode = flags.bitAnd(3)
+  opened = if mode == 0:
+    uint64(4)
+  elif mode == 1:
+    uint64(2)
+  elif mode == 2:
+    uint64(6)
+  else:
+    uint64(0)
+  allowed = opened.bitAnd(block.offset(8).load(uint64))
+  if allowed == 0: return
+  // fstat fills `status` when it gives 0; only then is it read. S_IFREG
+  // (0100000), S_IFCHR (0020000) and S_IFIFO (0010000).
+  if systemFstat(fd, status) != 0:
+    return
+  kind = status.offset(modeAt()).load(uint32).bitAnd(61440)
+  if kind != 32768 and kind != 8192 and kind != 4096: return
+  file = systemOpenat(here(), path, int32(2097152).bitOr(fileCloseOnExec()), 0)
+  if file < 0: return
+  attr.store(uint64, allowed)
+  attr.offset(8).store(int32, file.to(int32, wrap))
+  systemLandlockAdd(ruleset, 1, attr, 0)
+  systemClose(file.to(int32, wrap))
+
+// ---------------------------------------------------------------------
+// macOS: Seatbelt through Apple's sandbox-exec.
+//
+// The parent builds the profile here, from the grants, into one buffer
+// that the block holds at 1440 (`sandboxLayers`), laid out as:
+// 0, the child's argv for sandbox-exec, and 8, its environment, which
+// runtime/processes.lsc's `seatbeltArgs` fills; 16, the start pipe's write
+// end and 24, the stage's `LSC_CONFINE_STAGE=<fd>:<nonce>` entry, which
+// macOS's `spawn` fills once the pipe is made (`seatbeltMarker`); 32, the
+// nonce; 40, the profile's length; 56, the buffer `seatbeltArgs` allocates
+// for the argv and environment; 64, this program's own file (4,096
+// bytes); then a path's scratch (4,096 bytes), the entry (64 bytes), a
+// folder's path and a second path's room (4,096 bytes each) and the
+// profile (`seatbeltProfileBytes`).
+
+fn seatbeltSelfAt() -> int:
+  64
+
+fn seatbeltScratchAt() -> int:
+  4160
+
+fn seatbeltMarkerAt() -> int:
+  8256
+
+// A folder's path for `keptRules` (4,096 bytes).
+fn seatbeltFolderAt() -> int:
+  8320
+
+// A second path's room for `keptRules` (4,096 bytes).
+fn seatbeltSpareAt() -> int:
+  12416
+
+fn seatbeltProfileAt() -> int:
+  16512
+
+// The profile's room, NUL included: past it the start fails
+// (`seatbeltFull`), rather than starting with a rule left out.
+fn seatbeltProfileBytes() -> int:
+  131072
+
+fn seatbeltBytes() -> int:
+  seatbeltProfileAt().add(seatbeltProfileBytes(), wrap)
+
+// The start's refusals on macOS (runtime/processes.lsc, `confineFailure`):
+// sandbox-exec could not be started; it ran and exited 71, the profile
+// not applied; it ended without the report stage, or this program's own
+// file could not be found for it; the profile did not fit.
+fn seatbeltExecFailed() -> int:
+  -1008
+
+fn seatbeltNotApplied() -> int:
+  -1009
+
+fn seatbeltNoStage() -> int:
+  -1010
+
+fn seatbeltFull() -> int:
+  -1011
+
+// This program's own file could not be found (proc_pidpath), so the
+// report stage can't run; the start fails before sandbox-exec, as it would
+// after it, and `best_effort` starts it unconfined.
+fn seatbeltNoSelf() -> int:
+  -1012
+
+// lsc's folders could not be checked or cleared (`keptRules`: a second
+// name not removed, a folder too deep, a read that failed), with its own
+// text rather than Linux's Landlock one.
+fn seatbeltFolders() -> int:
+  -1013
+
+// No memory for the profile's buffer, or for sandbox-exec's argv and
+// environment (runtime/processes.lsc, `seatbeltArgs`), with its own text
+// rather than Linux's Landlock one.
+fn seatbeltMemory() -> int:
+  -1014
+
+// The nth of compiler/lsc2/lower_io.lsc's `seatbeltTexts`, NUL-ended: 0
+// the rules every profile has; 1, 2, 4 and 5 the starts of a file-read,
+// process-exec, file-read-data and file-write-data literal rule, and 8 of
+// a kept folder's deny, which 3 ends; 6 `fs.read`'s rules, 7 `fs.write`'s,
+// 9 `net`'s, 10 `listen`'s, 11 `listen`'s socket files without
+// `fs.write`, 12 `proc`'s, 13 those of `env` or `env.host`; 14
+// sandbox-exec's path, 15 its "-p", 16 "LSC_CONFINE_STAGE=", 17
+// "LSC_CONFINE_MACOS", 18 "on", 19 "refuse", 20 the start of a deny of
+// one folder on the way to a kept one, 21 `env`'s read of /etc/passwd,
+// 22 and 23 the starts of a grant's read and write path rules, 24
+// "/bin/sh" and 25 the rules its start needs.
+fn seatbeltText(index: int) -> Addr:
+  base = rt.external(uint8, 2745, "lsc.io.seatbelt")
+  let at = 0
+  let left = index
+  while left > 0:
+    while base.offset(at).load(uint8) != 0:
+      now at = at.add(1, wrap)
+    now at = at.add(1, wrap)
+    now left = left.sub(1, wrap)
+  base.offset(at)
+
+// Whether a confined start on macOS applies a profile: the starter's
+// `LSC_CONFINE_MACOS`, "on" or "refuse" (the kill switch), else the
+// default (`seatbeltDefault`).
+fn seatbeltOn() -> bool:
+  value = environmentValue(seatbeltText(17))
+  if value.isNull(): return seatbeltDefault()
+  if seatbeltSame(value, seatbeltText(18)): return true
+  if seatbeltSame(value, seatbeltText(19)): return false
+  seatbeltDefault()
+
+// The default: on. `LSC_CONFINE_MACOS=refuse` in the starter's environment
+// is the kill switch.
+fn seatbeltDefault() -> bool:
+  true
+
+fn seatbeltSame(a: Addr, b: Addr) -> bool:
+  let i = 0
+  while a.offset(i).load(uint8) != 0 and a.offset(i).load(uint8) == b.offset(i).load(uint8):
+    now i = i.add(1, wrap)
+  a.offset(i).load(uint8) == b.offset(i).load(uint8)
+
+// Gives back the buffer `seatbeltArgs` allocated; `sandboxClose` then gives
+// back the profile's.
+@target("linux-x86_64", "linux-arm64")
+fn seatbeltClose(block: Addr):
+  return
+
+@target("macos-arm64")
+fn seatbeltClose(block: Addr):
+  buffer = block.offset(1440).load(Addr)
+  if buffer.isNull(): return
+  area = rt.data(buffer)
+  args = area.offset(56).load(Addr)
+  if not args.isNull():
+    rt.release(args)
+    area.offset(56).store(Addr, rt.null())
+
+// The profile for the grants `bits`, NUL-ended at the area's profile: its
+// length, or a refusal (`seatbeltNoSelf`, `seatbeltFull`, `keptRules`').
+// `program` is the absolute, NUL-ended path the child executes.
+@target("macos-arm64")
+fn seatbeltProfile(area: Addr, bits: int32, program: Addr, paths: Addr) -> int:
+  self = area.offset(seatbeltSelfAt())
+  found = systemProgramPath(systemProcessId(), self, 4096)
+  if found <= 0 or found >= 4096: return seatbeltNoSelf()
+  scratch = area.offset(seatbeltScratchAt())
+  out = area.offset(seatbeltProfileAt())
+  let at = rulesAdd(out, 0, seatbeltText(0))
+  // This program's file, which sandbox-exec executes as the report stage,
+  // and the child's: dyld reads each, and each is executed.
+  now at = pathRules(out, at, 1, self, scratch)
+  now at = pathRules(out, at, 2, self, scratch)
+  now at = pathRules(out, at, 1, program, scratch)
+  now at = pathRules(out, at, 2, program, scratch)
+  // macOS's /bin/sh starts the shell /private/var/select/sh names in its
+  // place (texts 24 and 25).
+  if seatbeltSame(program, seatbeltText(24)):
+    now at = rulesAdd(out, at, seatbeltText(25))
+  now at = stdioRules(out, at, scratch)
+  // A grant with paths reads or writes beneath them only (texts 22 and
+  // 23), as Linux's `landlockPrepare` holds it; one without them is whole
+  // (texts 6 and 7). Other processes' facts and folder listings anywhere
+  // come only with the whole grant, as Linux's reads beneath /proc and
+  // its listings beside the kept folders do.
+  read_under = granted(bits, grantFsRead()) and confinePathCount(paths, 114) > 0
+  write_under = granted(bits, grantFsWrite()) and confinePathCount(paths, 119) > 0
+  if granted(bits, grantFsRead()):
+    if read_under:
+      now at = underPathRules(out, at, paths, 114, 22)
+    else:
+      now at = rulesAdd(out, at, seatbeltText(6))
+  if granted(bits, grantFsWrite()):
+    if write_under:
+      now at = underPathRules(out, at, paths, 119, 23)
+    else:
+      now at = rulesAdd(out, at, seatbeltText(7))
+  if granted(bits, grantNet()): now at = rulesAdd(out, at, seatbeltText(9))
+  // Socket files anywhere without `fs.write` or with write paths, as on
+  // Linux; with a whole `fs.write`, where it may write.
+  if granted(bits, grantListen()):
+    now at = rulesAdd(out, at, seatbeltText(10))
+    if not granted(bits, grantFsWrite()) or write_under:
+      now at = rulesAdd(out, at, seatbeltText(11))
+  if granted(bits, grantProc()): now at = rulesAdd(out, at, seatbeltText(12))
+  if granted(bits, grantEnv()) or granted(bits, grantEnvHost()):
+    now at = rulesAdd(out, at, seatbeltText(13))
+  // `env.userName()` reads /etc/passwd first, on macOS too, before the
+  // session's login name (runtime/io.lsc, `userNameInto`), as Linux's
+  // `env` allows it.
+  if granted(bits, grantEnv()):
+    now at = rulesAdd(out, at, seatbeltText(21))
+  // What `fs.write` leaves out, denied after its allow: Seatbelt takes
+  // the last rule that matches.
+  if granted(bits, grantFsWrite()):
+    now at = keptRules(
+      out
+      at
+      bits
+      self
+      scratch
+      area.offset(seatbeltFolderAt())
+      area.offset(seatbeltSpareAt())
+    )
+  if at < 0: return at
+  out.offset(at).store(uint8, 0)
+  at
+
+// One `(allow file-read* (subpath ...))` (text 22) or `file-write*`
+// (text 23) rule for each of `paths`' pairs of kind `kind` (`r` 114 or `w`
+// 119) that this user can open now, with no symlink on the way
+// (`seatbeltPathHeld`), as Linux's `underRule` opens each again with no
+// symlink on the way: a path that is missing, that this user can't open,
+// or that has gained a symlink since `seatbeltPathsCheck` gets none, so
+// the child can't use it.
+@target("macos-arm64")
+fn underPathRules(out: Addr, at: int, paths: Addr, kind: uint8, start: int) -> int:
+  data = rt.frame(Addr, 1)
+  length = confineText(paths, data)
+  text = data.load(Addr)
+  named = rt.scratch(uint64, 512)
+  real = rt.scratch(uint64, 512)
+  let end = at
+  let pair = confineFirst(text, length)
+  while pair >= 0:
+    stop = confineEnd(text, length, pair)
+    if stop > pair and text.offset(pair).load(uint8) == kind:
+      size = stop.sub(pair, wrap).sub(1, wrap)
+      rt.copy(named, text.offset(pair.add(1, wrap)), size.to(uint64, wrap))
+      named.offset(size).store(uint8, 0)
+      if seatbeltPathHeld(named, real) == 1: now end = pathRule(out, end, start, named)
+    now pair = if stop < length: stop.add(1, wrap) else: -1
+  end
+
+// The NUL-ended `path` opened with O_NOFOLLOW (its last part a symlink:
+// ELOOP) and named again by the kernel (F_GETPATH, into `real`, 4,096
+// bytes): 1 where that name is the path's own text, so no part on the way
+// is a symlink; 0 where it differs (a symlink on the way); or the open's
+// or F_GETPATH's negated error number, ELOOP (`loopError`) among them.
+@target("macos-arm64")
+fn seatbeltPathHeld(path: Addr, real: Addr) -> int:
+  // O_RDONLY, O_NONBLOCK (4) so a FIFO does not wait, O_NOFOLLOW (256)
+  // and O_CLOEXEC.
+  opened = systemOpenat(here(), path, 16777476, 0)
+  if opened < 0: return opened
+  fd = opened.to(int32, wrap)
+  got = systemFcntl(fd, 50, real.word().to(int, wrap))
+  systemClose(fd)
+  if got < 0: return got
+  if seatbeltSame(real, path): 1 else: 0
+
+// 0 where each of `paths`' pairs is one the start takes, or none is
+// given; else `confinePathsInvalid` (-1007) for the first it refuses, or
+// the negated error number of a path that could not be checked. As
+// Linux's `confinePathsCheck`: `r` or `w`, an absolute plain path of 1
+// to 4,095 bytes, at most `confinePathLimit`; and no symlink on the way,
+// its last part included, here read as the path the kernel gives the open
+// file (F_GETPATH) being the path's own text, so /tmp/x, whose /tmp leads
+// to /private/tmp, is refused as Linux refuses it: `fs.realPath` gives
+// the path to grant. A path that is missing, that this user can't open,
+// or under a file passes, and gets no rule (`underPathRules`), which
+// opens each again the same way.
+@target("macos-arm64")
+fn seatbeltPathsCheck(paths: Addr) -> int:
+  data = rt.frame(Addr, 1)
+  length = confineText(paths, data)
+  if length == 0: return 0
+  text = data.load(Addr)
+  named = rt.scratch(uint64, 512)
+  real = rt.scratch(uint64, 512)
+  let count = 0
+  let at = confineFirst(text, length)
+  while at >= 0:
+    end = confineEnd(text, length, at)
+    if end <= at: return confinePathsInvalid()
+    kind = text.offset(at).load(uint8)
+    if kind != 114 and kind != 119: return confinePathsInvalid()
+    size = end.sub(at, wrap).sub(1, wrap)
+    if size >= 4096: return confinePathsInvalid()
+    path = text.offset(at.add(1, wrap))
+    if not confinePathPlain(path, size): return confinePathsInvalid()
+    now count = count.add(1, wrap)
+    if count > confinePathLimit(): return confinePathsInvalid()
+    rt.copy(named, path, size.to(uint64, wrap))
+    named.offset(size).store(uint8, 0)
+    held = seatbeltPathHeld(named, real)
+    if held == 0 or held == loopError(): return confinePathsInvalid()
+    // ENOENT (2), EACCES (13) and ENOTDIR (20) pass: such a path gets no
+    // rule (`underPathRules`), so the child can't use it.
+    if held < 0 and held != -2 and held != -13 and held != -20:
+      return held
+    now at = if end < length: end.add(1, wrap) else: -1
+  0
+
+// The NUL-ended `text` added at `at` of the profile `out`: the new end, or
+// `seatbeltFull` once it would pass the profile's room. A negative `at`,
+// a refusal already, passes through.
+fn rulesAdd(out: Addr, at: int, text: Addr) -> int:
+  if at < 0: return at
+  let end = at
+  let i = 0
+  while text.offset(i).load(uint8) != 0:
+    if end >= seatbeltProfileBytes().sub(1, wrap): return seatbeltFull()
+    out.offset(end).store(uint8, text.offset(i).load(uint8))
+    now end = end.add(1, wrap)
+    now i = i.add(1, wrap)
+  end
+
+// The NUL-ended `path` as an SBPL string, its '"' and '\' escaped.
+fn quotedAdd(out: Addr, at: int, path: Addr) -> int:
+  if at < 0: return at
+  limit = seatbeltProfileBytes().sub(1, wrap)
+  let end = at
+  if end >= limit: return seatbeltFull()
+  out.offset(end).store(uint8, 34)
+  now end = end.add(1, wrap)
+  let i = 0
+  while path.offset(i).load(uint8) != 0:
+    byte = path.offset(i).load(uint8)
+    if byte == 34 or byte == 92:
+      if end >= limit: return seatbeltFull()
+      out.offset(end).store(uint8, 92)
+      now end = end.add(1, wrap)
+    if end >= limit: return seatbeltFull()
+    out.offset(end).store(uint8, byte)
+    now end = end.add(1, wrap)
+    now i = i.add(1, wrap)
+  if end >= limit: return seatbeltFull()
+  out.offset(end).store(uint8, 34)
+  end.add(1, wrap)
+
+// One rule: the text `start`, then `path` quoted, then "))" (text 3).
+fn pathRule(out: Addr, at: int, start: int, path: Addr) -> int:
+  rulesAdd(out, quotedAdd(out, rulesAdd(out, at, seatbeltText(start)), path), seatbeltText(3))
+
+// The rule for `path` as written, and as the kernel names it where that
+// differs: Seatbelt matches the names symlinks lead to, and macOS's
+// /tmp, /var and /etc lead into /private. A path that does not exist yet
+// gets the /private name of those three as well.
+@target("macos-arm64")
+fn pathRules(out: Addr, at: int, start: int, path: Addr, scratch: Addr) -> int:
+  // Empty unless a second name is written there below.
+  scratch.store(uint8, 0)
+  let end = pathRule(out, at, start, path)
+  // O_RDONLY, with O_NONBLOCK (4) so a FIFO does not wait and O_CLOEXEC
+  // (0x1000000).
+  fd = systemOpenat(here(), path, 16777220, 0)
+  if fd >= 0:
+    // F_GETPATH (50): the path the kernel has for it.
+    got = systemFcntl(fd.to(int32, wrap), 50, scratch.word().to(int, wrap))
+    systemClose(fd.to(int32, wrap))
+    if got >= 0 and not seatbeltSame(scratch, path): now end = pathRule(out, end, start, scratch)
+    return end
+  if privateLink(path):
+    // "/private".
+    prefix = rt.table(uint8, [47, 112, 114, 105, 118, 97, 116, 101, 0])
+    rt.copy(scratch, prefix, uint64(8))
+    let i = 0
+    while i < 4086 and path.offset(i).load(uint8) != 0:
+      scratch.offset(i.add(8, wrap)).store(uint8, path.offset(i).load(uint8))
+      now i = i.add(1, wrap)
+    scratch.offset(i.add(8, wrap)).store(uint8, 0)
+    now end = pathRule(out, end, start, scratch)
+  end
+
+// Whether `path` is /tmp, /var or /etc, or beneath one.
+fn privateLink(path: Addr) -> bool:
+  if path.load(uint8) != 47: return false
+  a = path.offset(1).load(uint8)
+  b = path.offset(2).load(uint8)
+  c = path.offset(3).load(uint8)
+  d = path.offset(4).load(uint8)
+  named = (
+    (a == 116 and b == 109 and c == 112)
+    or (a == 118 and b == 97 and c == 114)
+    or (a == 101 and b == 116 and c == 99)
+  )
+  named and (d == 0 or d == 47)
+
+// The files behind this process's stdin, stdout and stderr, which a child
+// that shares them uses: read where each was opened to read, written
+// where it was opened to write (runtime/sandbox.lsc's stdio rules on
+// Linux). A pipe or socket has no path and needs no rule.
+@target("macos-arm64")
+fn stdioRules(out: Addr, at: int, scratch: Addr) -> int:
+  let end = at
+  status = rt.scratch(uint64, 18)
+  let fd = int32(0)
+  while fd < 3:
+    if systemFstat(fd, status) == 0:
+      kind = status.offset(4).load(uint16).bitAnd(61440)
+      // S_IFREG, S_IFCHR or S_IFIFO.
+      if kind == 32768 or kind == 8192 or kind == 4096:
+        flags = systemFcntl(fd, 3, 0)
+        if flags >= 0 and systemFcntl(fd, 50, scratch.word().to(int, wrap)) >= 0:
+          access = flags.bitAnd(3)
+          if access == 0 or access == 2: now end = pathRule(out, end, 4, scratch)
+          if access == 1 or access == 2: now end = pathRule(out, end, 5, scratch)
+    now fd = fd.add(1, wrap)
+  end
+
+// `fs.write`'s denies (Linux's `sandboxBeside`), each a folder kept out
+// with every folder on the way to it (`keptFolder`): lsc's folder as the
+// environment names it; the account's own lsc folder, whatever the
+// environment says (`accountFolder`), a confined `lsc run`'s state;
+// `/var/tmp/lsc-<uid>`, made where missing and left out where it is this
+// uid's, mode 0700, where a confined `lsc run` builds when it can't use
+// the account's folder (`confinedScratchFolder`); the folders the
+// starter's `LSC_CONFINE_KEEP_OUT` names; and with `keep_out_starter` the
+// starter's own folder. Before, each file with a second name in the two
+// lsc folders and `/var/tmp/lsc-<uid>` is removed (`removeSecondNames`),
+// as on Linux: Seatbelt matches the path a write is made through, so a
+// hard link made earlier where the child may write would write a file kept
+// out. The new end, or a refusal: `keepOutInvalid` for a value of the
+// variable it refuses, `noAccountHome` with `keep_out_starter` for an
+// account with no home, or why a second name can't be removed.
+@target("macos-arm64")
+fn keptRules(
+  out: Addr
+  at: int
+  bits: int32
+  self: Addr
+  scratch: Addr
+  folder: Addr
+  spare: Addr
+) -> int:
+  let end = at
+  if lscFolder(folder) > 0:
+    removed = removeSecondNames(folder)
+    if removed < 0: return removed
+    now end = keptFolder(out, end, folder, scratch, spare)
+  own = accountFolder(folder, spare)
+  if own < 0 and granted(bits, grantKeepOutStarter()): return own
+  if own > 0:
+    removed = removeSecondNames(folder)
+    if removed < 0: return removed
+    now end = keptFolder(out, end, folder, scratch, spare)
+  // `/var/tmp/lsc-<uid>`, made where missing and left out where it is
+  // this uid's, mode 0700 (`confinedScratchReady`).
+  if confinedScratchFolder(folder) > 0 and confinedScratchReady(folder, spare):
+    removed = removeSecondNames(folder)
+    if removed < 0: return removed
+    now end = keptFolder(out, end, folder, scratch, spare)
+  // LSC_CONFINE_KEEP_OUT, NUL-ended.
+  value = environmentValue(
+    rt.table(
+      uint8,
+      [76, 83, 67, 95, 67, 79, 78, 70, 73, 78, 69, 95, 75, 69, 69, 80, 95, 79, 85, 84, 0]
+    )
+  )
+  if not value.isNull():
+    let folders = 0
+    let from = 0
+    while value.offset(from).load(uint8) != 0:
+      let stop = from
+      while value.offset(stop).load(uint8) != 0 and value.offset(stop).load(uint8) != 58:
+        now stop = stop.add(1, wrap)
+      size = stop.sub(from, wrap)
+      if size > 0:
+        if value.offset(from).load(uint8) != 47 or size >= 4096: return keepOutInvalid()
+        now folders = folders.add(1, wrap)
+        if folders > keepOutLimit(): return keepOutInvalid()
+        rt.copy(folder, value.offset(from), size.to(uint64, wrap))
+        folder.offset(size).store(uint8, 0)
+        now end = keptFolder(out, end, folder, scratch, spare)
+      now from = if value.offset(stop).load(uint8) == 58: stop.add(1, wrap) else: stop
+  if granted(bits, grantKeepOutStarter()):
+    let cut = 0
+    let i = 0
+    while self.offset(i).load(uint8) != 0:
+      if self.offset(i).load(uint8) == 47: now cut = i
+      now i = i.add(1, wrap)
+    rt.copy(folder, self, cut.to(uint64, wrap))
+    folder.offset(if cut == 0: 1 else: cut).store(uint8, 0)
+    if cut == 0: folder.store(uint8, 47)
+    now end = keptFolder(out, end, folder, scratch, spare)
+  end
+
+// The account's own lsc folder, `<home>/.cache/lsc`, NUL-ended at `out`,
+// with `room` (4,096 bytes each): from the accounts file's line for this
+// process's uid where it has one (`accountCacheFolder`, as on Linux), else
+// `/Users/<login name>` where that folder is this uid's (macOS keeps its
+// users in Open Directory, not /etc/passwd), else the one folder under
+// /Users this uid owns with a Library folder it owns (runtime/darwin.lsc's
+// `usersHome`, which env.homeDir() takes too; compiler/lsc2/cache.lsc's
+// `accountCacheHome` takes the same four, in the same order: last, the
+// folder /etc/lsc/account-cache names for the uid, `<folder>/lsc`
+// (`accountCacheFileFolder`)). 1, or `noAccountHome`, or a negated error
+// number.
+@target("macos-arm64")
+fn accountFolder(out: Addr, room: Addr) -> int:
+  listed = accountCacheFolder(out, room)
+  if listed != noAccountHome(): return listed
+  named = loginFolder(room)
+  if named == 0 and usersHome(room, systemRealUser()) == 0:
+    // Last, the account-cache file's folder (`accountCacheFileFolder`), as
+    // compiler/lsc2/cache.lsc's `accountCacheHome` takes it last.
+    return accountCacheFileFolder(out, room)
+  // "/.cache/lsc".
+  keptJoin(out, room, rt.table(uint8, [47, 46, 99, 97, 99, 104, 101, 47, 108, 115, 99]), 11)
+
+// `/Users/<login name>`, NUL-ended at `room`, where that folder is this
+// uid's (`accountFolder`): 1, else 0.
+@target("macos-arm64")
+fn loginFolder(room: Addr) -> int:
+  // "/Users/".
+  users = rt.table(uint8, [47, 85, 115, 101, 114, 115, 47, 0])
+  rt.copy(room, users, uint64(7))
+  named = systemLoginName(room.offset(7), uint64(255))
+  if named <= 0: return 0
+  let i = 0
+  while i < named:
+    if room.offset(i.add(7, wrap)).load(uint8) == 47: return 0
+    now i = i.add(1, wrap)
+  room.offset(named.add(7, wrap)).store(uint8, 0)
+  status = rt.scratch(uint64, 18)
+  if systemFstatat(here(), room, status, noFollowAt()) != 0: return 0
+  // A folder (S_IFDIR) whose owner, st_uid at 16, is this uid.
+  if status.offset(4).load(uint16).bitAnd(61440) != 16384:
+    return 0
+  if int(status.offset(16).load(uint32)) != systemRealUser(): return 0
+  1
+
+// runtime/darwin.lsc's: the one folder under /Users that `uid` owns with a
+// Library folder it owns, NUL-ended at `home`; its length, or 0.
+@extern("lsc.users_home")
+@target("macos-arm64")
+fn usersHome(home: Addr, uid: int) -> int
+
+// A kept folder's denies: the folder and everything beneath it, as
+// written and as the kernel names it (`pathRules`); then each folder on
+// the way to it, itself only, so that a child with `fs.write` can't
+// replace one with a symlink (or make it one before lsc does) and send a
+// later run's state elsewhere, as Linux leaves the route's symlinks and
+// folders out (`keptRoute`).
+@target("macos-arm64")
+fn keptFolder(out: Addr, at: int, folder: Addr, scratch: Addr, spare: Addr) -> int:
+  let end = pathRules(out, at, 8, folder, scratch)
+  now end = wayRules(out, end, folder, spare)
+  if scratch.load(uint8) == 47 and not seatbeltSame(scratch, folder):
+    now end = wayRules(out, end, scratch, spare)
+  end
+
+// "(deny file-write* (literal ...))" (text 20) for each folder on the way
+// to the NUL-ended `path`, / left out, copied through `room`.
+@target("macos-arm64")
+fn wayRules(out: Addr, at: int, path: Addr, room: Addr) -> int:
+  if path.load(uint8) != 47: return at
+  let end = at
+  let i = 1
+  while path.offset(i).load(uint8) != 0:
+    if path.offset(i).load(uint8) == 47:
+      rt.copy(room, path, i.to(uint64, wrap))
+      room.offset(i).store(uint8, 0)
+      now end = pathRule(out, end, 20, room)
+    now i = i.add(1, wrap)
+  end
+
+// lsc's folder, NUL-ended at `out` (4,096 bytes), as Linux's
+// `cacheFolder` names it: `$XDG_CACHE_HOME/lsc`, else `$HOME/.cache/lsc`.
+// Its length, or 0 where neither names an absolute folder.
+@target("macos-arm64")
+fn lscFolder(out: Addr) -> int:
+  // XDG_CACHE_HOME, NUL-ended.
+  xdg = environmentValue(
+    rt.table(uint8, [88, 68, 71, 95, 67, 65, 67, 72, 69, 95, 72, 79, 77, 69, 0])
+  )
+  if not xdg.isNull() and xdg.load(uint8) == 47:
+    // "/lsc".
+    return joined(out, xdg, rt.table(uint8, [47, 108, 115, 99, 0]))
+  // HOME, NUL-ended.
+  home = environmentValue(rt.table(uint8, [72, 79, 77, 69, 0]))
+  if not home.isNull() and home.load(uint8) == 47:
+    // "/.cache/lsc".
+    return joined(out, home, rt.table(uint8, [47, 46, 99, 97, 99, 104, 101, 47, 108, 115, 99, 0]))
+  0
+
+fn joined(out: Addr, first: Addr, second: Addr) -> int:
+  let at = 0
+  let i = 0
+  while first.offset(i).load(uint8) != 0:
+    if at >= 4095: return 0
+    out.offset(at).store(uint8, first.offset(i).load(uint8))
+    now at = at.add(1, wrap)
+    now i = i.add(1, wrap)
+  now i = 0
+  while second.offset(i).load(uint8) != 0:
+    if at >= 4095: return 0
+    out.offset(at).store(uint8, second.offset(i).load(uint8))
+    now at = at.add(1, wrap)
+    now i = i.add(1, wrap)
+  out.offset(at).store(uint8, 0)
+  at
+
+// The stage's entry, `LSC_CONFINE_STAGE=<fd>:<nonce>`, written into the
+// area once the start pipe's write end `fd` is known (macOS's `spawn`,
+// runtime/processes.lsc), with a nonce of 16 random bytes as 32 hex
+// digits: 0, or getentropy's negated error number.
+@target("macos-arm64")
+fn seatbeltMarker(area: Addr, fd: int32) -> int:
+  raw = rt.frame(uint8, 16)
+  got = systemRandom(raw, uint64(16), uint32(0))
+  if got < 0: return got
+  entry = area.offset(seatbeltMarkerAt())
+  name = seatbeltText(16)
+  let at = 0
+  while name.offset(at).load(uint8) != 0:
+    entry.offset(at).store(uint8, name.offset(at).load(uint8))
+    now at = at.add(1, wrap)
+  // The descriptor, in decimal.
+  digits = rt.frame(uint8, 12)
+  let n = int(fd)
+  let count = 0
+  while count == 0 or n > 0:
+    digits.offset(count).store(uint8, (n % 10).add(48, wrap).to(uint8, wrap))
+    now n = n / 10
+    now count = count.add(1, wrap)
+  while count > 0:
+    now count = count.sub(1, wrap)
+    entry.offset(at).store(uint8, digits.offset(count).load(uint8))
+    now at = at.add(1, wrap)
+  entry.offset(at).store(uint8, 58)
+  now at = at.add(1, wrap)
+  nonce = entry.offset(at)
+  hex = rt.table(uint8, [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102])
+  let i = 0
+  while i < 16:
+    byte = raw.offset(i).load(uint8)
+    entry.offset(at).store(uint8, hex.offset(int(byte) / 16).load(uint8))
+    entry.offset(at.add(1, wrap)).store(uint8, hex.offset(int(byte) % 16).load(uint8))
+    now at = at.add(2, wrap)
+    now i = i.add(1, wrap)
+  entry.offset(at).store(uint8, 0)
+  area.offset(16).store(int32, fd)
+  area.offset(24).store(Addr, entry)
+  area.offset(32).store(Addr, nonce)
+  0

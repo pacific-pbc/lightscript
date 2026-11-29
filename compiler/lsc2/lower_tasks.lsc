@@ -1,0 +1,2257 @@
+// Tasks on lsc2's typed path (N9), through the
+// tasks unit's exports (runtime/tasks.lsc): `lsc_task_spawn`,
+// `lsc_task_wait`, `lsc_task_mark`, `lsc_task_join` and
+// `lsc_task_yield`. A program whose tasks unit is not linked
+// has none of them, and a task in it is refused.
+//
+// `task f(a, b)` evaluates the call's operands where it stands, in order,
+// and copies each into a packet: a heap buffer (heap.lsc's `alloc`) whose
+// data holds the task's result, then each operand, each in whole words.
+// `lsc_task_spawn` takes the packet, the packet's run function and its
+// drop function, and gives the task's handle. The run function (made
+// function "task.run", whose `ty` is the call node) calls the call with
+// each operand loaded from the packet (`Lowering.given`), stores the
+// result at the packet's start, and joins the tasks the call started.
+// The drop function ("task.drop") releases the handles among the
+// operands and a called closure's environment, then the packet; the
+// tasks unit calls it as the handle's last reference goes.
+//
+// A task that holds a `mem.split` carries its link as any narrowed
+// capability's (`carriedInto`), so it counts through the same link as the
+// body that started it (`mem.split`'s link).
+//
+// `<= t` and `t.await` of a task give `lsc_task_wait`'s packet, whose
+// result they copy out; of a list of tasks, a new list of their results.
+// `[a, b] <= f(x), t` starts a task for each call, then waits for each
+// value in order. `t.then.map(g)` is a task that waits for `t` and calls
+// `g` with its result. A wait of anything else is a call that does I/O:
+// the program yields to the scheduler first, as the Rust lsc's does,
+// except before a channel's `send` or `receive` without a deadline, which
+// the channels unit lets yield once in each 64 (`turnsItself`).
+//
+// A handle counts the places that hold it, as a list's buffer does
+// (lower_lists.lsc), in one atomic step each (`countHandle`): the
+// scheduler's threads count the same handle. In a scheduled program a
+// buffer's count changes in atomic steps too (`countBuffer`), so tasks
+// share values, as the Rust lsc's do. A packet holds a reference of its
+// own to each buffer its operands and its result hold, which its drop
+// releases; a wait's result takes references of its own.
+//
+// `Channel<T>(capacity: n)` is a handle from the channels unit
+// (runtime/channels.lsc), and its `send`, `receive` and `close` call that
+// unit's exports. A channel's handle counts as a task's does. A value
+// that a send gives the channel moves to it, and a receive moves it out;
+// the channel's drop, which runs at its handle's last reference
+// (lower_runtime.lsc, `releaseSegment`), releases the values that no
+// receive took ("channel.drops").
+//
+// A function that holds `task`, a closure and a task block each mark
+// where their tasks start (`lsc_task_mark`), and join them as they end or
+// return (`lsc_task_join`), as `begin_task_scope` and `cleanup_from` do.
+
+import codegen
+
+// The packet of a task that runs call `call`: its result's type; the
+// operands it carries, each node's type and offset in the packet; the
+// closure the call calls, where the call names a closure binding, with
+// its type and offset, or -1; the offset and count of the capability
+// values it carries (`carriedInto`); and the packet's data bytes. The
+// packet of `task within(ms: n, f(x))` (`within`) carries `n` and the
+// handle of `f(x)`'s task, which started in the parent, as its operands
+// (lower_cancel.lsc, `lowerWithin`).
+struct TaskPacket:
+  call: int
+  result: int
+  kids: List<int>
+  types: List<int>
+  offsets: List<int>
+  closure: int
+  closure_at: int
+  caps_at: int
+  caps: int
+  bytes: int
+  within: bool
+
+// The call that `task` node `id` starts, under its capabilities or `now`.
+fn spawnedCall(l: Lowering, id: int) -> int:
+  underCapabilities(l, (l.nodes.get(id) ?: noNode()).kids.get(0) ?: -1)
+
+// The call at node `id`, under its capability list or `now`, if any, as
+// in `f[net.only(host, port)](x)`: the call, whose task's packet carries
+// the list's operands, and whose run narrows with them (`narrowingOf`).
+fn underCapabilities(l: Lowering, id: int) -> int:
+  let call = id
+  while true:
+    node = l.nodes.get(call) ?: break
+    if node.kind != "capabilities" and node.kind != "now": break
+    now call = node.kids.get(0) ?: -1
+  call
+
+// The call that a grouped wait runs as a task for its value `id`: `id`
+// itself, or the call under its capabilities, `!` or `now`; or -1 for a
+// task or a list of tasks, as the checker's `waitedCall` tells them apart.
+fn waitedCallIn(nodes: List<Node>, id: int) -> int:
+  node = nodes.get(id) ?: return -1
+  k = node.kind
+  if k == "call" or k == "invoke" or k == "method" or k == "optional-method-call": return id
+  if k == "capabilities" or k == "bubble" or k == "now":
+    return waitedCallIn(nodes, node.kids.get(0) ?: -1)
+  -1
+
+// The packet of a task that runs call `call`, or why lsc2 cannot start it
+// yet.
+fn taskPacket(l: Lowering, facts: TypeFacts, call: int) -> TaskPacket | codegen.CodegenError:
+  node = l.nodes.get(call) ?: return codegen.missing("a task's call")
+  result = typeOfNode(facts, l.nodes, call) ?: return codegen.missing("a task's result")
+  let offset = headerBytes().add(captureBytes(facts, result), saturate)
+  if node.kind == "call" and node.text == "$within":
+    return TaskPacket(
+      call: call
+      result: result
+      kids: node.kids
+      types: [tyInt(), tyInt()]
+      offsets: [offset, offset.add(8, saturate)]
+      closure: -1
+      closure_at: -1
+      caps_at: offset.add(16, saturate)
+      caps: 0
+      bytes: offset.add(16, saturate).sub(headerBytes(), saturate)
+      within: true
+    )
+  mut kids: List<int> = []
+  mut types: List<int> = []
+  mut offsets: List<int> = []
+  // A capability list's operands, each narrowing's text and port, come
+  // first; the run function narrows
+  // with them (`lowerTaskRun`).
+  narrowing = narrowingOf(l, call)
+  mut operands: List<int> = []
+  if narrowing >= 0:
+    caps = (l.nodes.get(narrowing) ?: noNode()).kids
+    for cap in caps.slice(1, caps.length()) ?: []:
+      for kid in (l.nodes.get(cap) ?: noNode()).kids:
+        now operands.push(kid)
+  for kid in node.kids:
+    now operands.push(kid)
+  for kid in operands:
+    k = l.nodes.get(kid) ?: noNode()
+    if k.kind == "mut-arg":
+      return codegen.CodegenError(
+        message: gapText("lsc2 has no task of a call that takes a `mut` argument yet")
+      )
+    // A name that no binding holds, such as `log` or a module's, is no
+    // value: the run function reads it as the call does.
+    if k.kind == "name" and not l.checked.slots.has(kid):
+      continue
+    ty = typeOfNode(facts, l.nodes, kid) ?: return codegen.missing("a task operand's type")
+    now kids.push(kid)
+    now types.push(ty)
+    now offsets.push(offset)
+    now offset = offset.add(captureBytes(facts, ty), saturate)
+  let closure = -1
+  let closure_at = -1
+  if node.kind == "call" and l.checked.slots.has(call):
+    declared = facts.declared.get(call) ?: tyNever()
+    if kindOf(facts, declared) == "closure":
+      now closure = declared
+      now closure_at = offset
+      now offset = offset.add(captureBytes(facts, declared), saturate)
+  if closure >= 0 and narrowing >= 0:
+    return codegen.CodegenError(
+      message: gapText("lsc2 has no capability list on a task's call of a closure yet")
+    )
+  caps_at = offset
+  caps = l.tasked.get(call) ?: 0
+  now offset = offset.add(caps.mul(8, saturate), saturate)
+  bytes = offset.sub(headerBytes(), saturate)
+  TaskPacket(
+    call: call
+    result: result
+    kids: kids
+    types: types
+    offsets: offsets
+    closure: closure
+    closure_at: closure_at
+    caps_at: caps_at
+    caps: caps
+    bytes: if bytes < 8: 8 else: bytes
+    within: false
+  )
+
+// Where the body that starts the task of call `call` holds a narrowed
+// capability: its capability values, which the task's packet carries, so
+// that the task's call passes them and narrows them further, as its body
+// would (`lowerTaskRun`). The packet holds a copy of each narrowing of its
+// own (lower_generators.lsc, `copiedCapability`), which its drop
+// releases (`lowerTaskDrop`): a task that a function or closure
+// hands up runs on after it returns (`handsUp`), so a narrowing in its frame, or in a
+// closure's environment, may be gone before the task reads it (a
+// checked run of tests/programs/task-narrowed-capability.lsc). In a
+// program that splits `mem` the values go as they are, since a copy
+// of a split's link would not share its count, and no function hands
+// its tasks up there. Each is null where the body holds every
+// capability whole: the task holds them whole too
+// (`wholeCapabilities`), and its packet carries none.
+fn carriedInto(mut l: Lowering, call: int):
+  if not l.carried or wholeCapabilities(l) is List<codegen.Operand>: return
+  held = l.caps ?: return
+  if held.length() == 0: return
+  mut tasked = l.tasked
+  now l.tasked = Map<int, int>()
+  now tasked[call] = held.length()
+  now l.tasked = tasked
+
+// The `capabilities` node that gives call `call` its capability list, as
+// in `task f[fs.read.under(dir)](x)`, through any `now`, or -1.
+fn narrowingOf(l: Lowering, call: int) -> int:
+  let at = call
+  while true:
+    parent = l.parents.get(at) ?: return -1
+    node = l.nodes.get(parent) ?: return -1
+    if node.kind == "capabilities" and (node.kids.get(0) ?: -1) == at: return parent
+    if node.kind != "now": return -1
+    now at = parent
+  -1
+
+// The function of the tasks unit's export `symbol`, or the refusal of a
+// program whose tasks unit is not linked.
+fn taskExport(l: Lowering, symbol: str) -> int | codegen.CodegenError:
+  (
+    l.exports.get(symbol)
+    ?: codegen.CodegenError(message: gapText("lsc2 has no scheduler to run tasks yet"))
+  )
+
+// `task` node `id`: the task of its call. `task f(x)!`, a statement of a
+// task block, marks its task with its site there (lower_cancel.lsc).
+fn lowerSpawn(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+) -> codegen.Operand | codegen.CodegenError:
+  if site := l.bubble_sites.get(id): return spawnBubbling(mut l, f, facts, id, site)
+  if taskBubble(l, id) >= 0:
+    return codegen.CodegenError(
+      message: "lsc2 has no `task f(x)!` outside a task block's statements"
+    )
+  spawnCall(mut l, f, facts, spawnedCall(l, id), stackOf(l, id))
+
+// `task(stack: n) f(x)`'s `n`, the second kid of `task` node `id`, or -1.
+fn stackOf(l: Lowering, id: int) -> int:
+  (l.nodes.get(id) ?: noNode()).kids.get(1) ?: -1
+
+// A task that runs call `call`: the call's operands, its packet, and the
+// handle `lsc_task_spawn` gives, in a new temporary. With `stack` not -1,
+// `task(stack: n)`'s `n`, read first, sizes the task's first stack segment
+// (`lsc_task_spawn_sized`).
+fn spawnCall(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  call: int
+  stack: int
+) -> codegen.Operand | codegen.CodegenError:
+  if stack < 0: return spawnCallWithin(mut l, f, facts, call, [], false, nothing())
+  mark = l.values
+  sized = lowerOperands(mut l, f, [stack])!
+  handle = spawnCallWithin(mut l, f, facts, call, sized, false, nothing())!
+  settle(mut l, mark, handle)
+
+// As `spawnCall`, with `sized` the stack size it read, if any. When
+// `bounded`, the call is `within(ms: n, ...)`'s, and its task starts
+// through `lsc_task_spawn_within` with `ms`, which is `n`
+// (lower_cancel.lsc, `lowerWithin`). `task(stack: s) within(...)` gives
+// `s` to the call's own task, which runs the work, not to the task that
+// waits for it.
+fn spawnCallWithin(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  call: int
+  sized: List<codegen.Operand>
+  bounded: bool
+  ms: codegen.Operand
+) -> codegen.Operand | codegen.CodegenError:
+  carriedInto(mut l, call)
+  packet = taskPacket(l, facts, call)!
+  own = if packet.within: 0 else: sized.length()
+  spawn = taskExport(l, spawnSymbol(bounded, own > 0))!
+  mark = l.values
+  let operands: List<codegen.Operand> = []
+  if packet.within:
+    now operands = withinOperands(mut l, f, facts, packet, sized)!
+  else:
+    now operands = lowerOperands(mut l, f, packet.kids)!
+  buffer = now l.value()
+  now l.add(
+    codegen.Call(
+      dst: buffer
+      callee: l.helpers.add(allocHelper(), saturate)
+      args: [lit(packet.bytes)]
+    )
+  )
+  let i = 0
+  // `task within(...)`'s drop releases its call's handle.
+  let counts = holdsBuffer(facts, packet.result) or packet.within
+  clearResult(mut l, facts, buffer, packet.result)
+  for operand in operands:
+    ty = packet.types.get(i) ?: tyNever()
+    at = packet.offsets.get(i) ?: 0
+    storeInto(mut l, facts, buffer, at, ty, operand, ty)!
+    // The packet holds references of its own to what the operand holds:
+    // a new value's, and a binding's, retained.
+    if holdsBuffer(facts, ty):
+      now counts = true
+      keep(mut l, facts, packet.kids.get(i) ?: -1, buffer, at, ty)
+    now i = i.add(1, saturate)
+  // The packet holds a reference of its own to a closure's environment.
+  if packet.closure >= 0:
+    closure = l.slotOf(call)
+    storeInto(mut l, facts, buffer, packet.closure_at, packet.closure, closure, packet.closure)!
+    if holdsBuffer(facts, packet.closure):
+      now counts = true
+      keepUnless(mut l, facts, false, buffer, packet.closure_at, packet.closure)
+  if packet.caps > 0:
+    let at = packet.caps_at
+    for cap in l.caps ?: []:
+      let carried = cap
+      if not l.splits: now carried = copiedCapability(mut l, cap)
+      now l.add(codegen.Store(addr: buffer, offset: at, value: carried, width: 8))
+      now at = at.add(8, saturate)
+    if not l.splits: now counts = true
+  run = now l.value()
+  now l.add(codegen.FuncAddr(dst: run, callee: madeFunction(mut l, "task.run", call)))
+  drop = now l.value()
+  dropped = if counts: call else: -1
+  now l.add(codegen.FuncAddr(dst: drop, callee: madeFunction(mut l, "task.drop", dropped)))
+  handle = now l.value()
+  mut args: List<codegen.Operand> = [run, buffer, drop]
+  if bounded: now args.push(ms)
+  if own > 0:
+    for bytes in sized:
+      now args.push(bytes)
+  now l.add(codegen.Call(dst: handle, callee: spawn, args: args))
+  settle(mut l, mark, handle)
+
+// The tasks unit's export that starts a task: with a deadline
+// (`bounded`), with its first stack segment's size (`sized`), both, or
+// neither.
+fn spawnSymbol(bounded: bool, sized: bool) -> str:
+  if bounded and sized: return "lsc_task_spawn_within_sized"
+  if bounded: return "lsc_task_spawn_within"
+  if sized: return "lsc_task_spawn_sized"
+  "lsc_task_spawn"
+
+// The run function of the task of call `call`, made function `index`: the
+// call, with each operand from the packet, its result stored in the
+// packet, and the join of the tasks it started.
+fn lowerTaskRun(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  call: int
+) -> null | codegen.CodegenError:
+  packet = taskPacket(l, facts, call)!
+  params = 1
+  startMade(mut l, index, params)
+  startUnwinding(mut l, true)
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  // S1-13: a task asked to stop before it ran never runs. `task
+  // within(...)` runs, since its step is what stops its call
+  // (`lsc_task_within` gives up at once).
+  if not packet.within:
+    stopBeforeRun(mut l)
+  openTasks(mut l)!
+  saved = l.given
+  mut given = l.given
+  now l.given = Map<int, codegen.Operand>()
+  // The packet is slot 0.
+  let i = 0
+  for kid in packet.kids:
+    loaded = loadFrom(mut l, facts, 0, packet.offsets.get(i) ?: 0, packet.types.get(i) ?: tyNever())
+    now given[kid] = loaded
+    now i = i.add(1, saturate)
+  now l.given = given
+  // The capability values of the body that started the task, where it
+  // held a narrowed one (`carriedInto`).
+  if packet.caps > 0:
+    mut held: List<codegen.Operand> = []
+    let at = packet.caps_at
+    while held.length() < packet.caps:
+      cap = now l.value()
+      now l.add(codegen.Load(dst: cap, addr: 0, offset: at, width: 8, signed: false))
+      now held.push(cap)
+      now at = at.add(8, saturate)
+    now l.caps = held
+  f = bodyFrame(l)
+  let value: codegen.Operand = nothing()
+  if packet.closure >= 0:
+    closure = loadFrom(mut l, facts, 0, packet.closure_at, packet.closure)
+    node = l.nodes.get(call) ?: noNode()
+    // No node holds the call, so its pin is released here.
+    pins = l.pins.length()
+    now value = callClosure(mut l, f, facts, closure, packet.closure, node.kids)!
+    releasePins(mut l, l.facts, pins, value)
+    // S1-13: the closure can be asked to stop during its call, as a
+    // function can, so the run checks after it as `lowerNode` does.
+    unwindAfter(mut l, l.facts, call, node, value)
+  else:
+    // A call with a capability list of its own runs under it: each
+    // narrowing is made here, from its operands in the packet, of the
+    // capability values the task holds (lower_io.lsc,
+    // `lowerCapabilities`).
+    narrowing = narrowingOf(l, call)
+    now value = lowerNode(mut l, f, if narrowing >= 0: narrowing else: call)!
+  // A wait that is the task's own, as `task ch.receive()`, `task
+  // h.cancel()` or `task within(...)`: no `<=` holds it here, so the run
+  // checks after it (lower_cancel.lsc). A call of a function checks
+  // inside the function, and after the call already.
+  if ownWait(l, facts, call):
+    // S2-02: a `task w.next()` that gave an event keeps it
+    // (`deliveredEvent`).
+    event = deliveredEvent(l, facts, call, packet.result)
+    releases = [Releasing(value: value, ty: packet.result, fresh: isFresh(l, call))]
+    stopCheckUnless(mut l, facts, value, packet.result, event, releases)
+  // Whether the result is new, judged while the operands are still the
+  // packet's (`Lowering.given`), never new: a result that shares an
+  // operand's buffer, as `task makeText().bytes()`'s does, is retained, so
+  // it outlives `releaseOperands` below.
+  fresh_result = isFresh(l, call)
+  now l.given = saved
+  if kindOf(facts, packet.result) != "never":
+    storeInto(mut l, facts, 0, headerBytes(), packet.result, value, packet.result)!
+    // A closure's result holds its own references, as `map` stores it.
+    if packet.closure < 0:
+      keepUnless(mut l, facts, fresh_result, 0, headerBytes(), packet.result)
+  // The call is done with its operands: the run lets go of them here
+  // (`releaseOperands`).
+  if not packet.within:
+    releaseOperands(mut l, facts, packet)
+  // A grouped wait with `!` and the end of a task block with `task f(x)!`
+  // stop the other tasks once one ends with an error (`lsc.task_failed`).
+  reportFailure(mut l, facts, value, packet.result)
+  joinTasks(mut l, 0)
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, params, enter)
+
+// The drop function of the packet of the task of call `call`, made
+// function `index`: the release of what its result and each operand
+// hold, and of the closure that the call calls, if any, then of the
+// packet. The packets that hold no buffer share the one of call -1.
+fn lowerTaskDrop(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  call: int
+) -> null | codegen.CodegenError:
+  params = 1
+  startMade(mut l, index, params)
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  if call >= 0:
+    packet = taskPacket(l, facts, call)!
+    releaseAt(mut l, facts, headerBytes(), packet.result)
+    let i = 0
+    for ty in packet.types:
+      releaseAt(mut l, facts, packet.offsets.get(i) ?: 0, ty)
+      now i = i.add(1, saturate)
+    if packet.closure >= 0: releaseAt(mut l, facts, packet.closure_at, packet.closure)
+    // The packet's own copies of its narrowings (`carriedInto`).
+    if not l.splits:
+      let k = 0
+      while k < packet.caps:
+        releaseCapability(mut l, 0, packet.caps_at.add(k.mul(8, saturate), saturate))
+        now k = k.add(1, saturate)
+    if packet.within:
+      handle = now l.value()
+      now l.add(
+        codegen.Load(
+          dst: handle
+          addr: 0
+          offset: packet.offsets.get(1) ?: 0
+          width: 8
+          signed: false
+        )
+      )
+      countHandle(mut l, handle, -1)
+  releaseBuffer(mut l, 0)
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, params, enter)
+
+// In a task's run, once its call is done: the release of what each
+// operand of plain data holds (`exitFree`, lower_frees.lsc), with zeros
+// left in its words, so the drop releases nothing of it. The drop runs
+// where the task's handle is let go, on the waiter's thread, on purpose
+// (runtime/tasks.lsc, `finishLocked`), so before, a value handed
+// to a task was always freed there: a list a task took and the parent
+// let go of was freed on the parent's thread as it waited, not in the
+// task (seen in an edit build's runs). A handle's,
+// closure's or interface value's release runs code, so it stays with the
+// drop, in the program's own order, as does every operand of a task
+// stopped before it ran or while its call waited. The result already
+// holds references of its own (`keep` above).
+fn releaseOperands(mut l: Lowering, facts: TypeFacts, packet: TaskPacket):
+  let i = 0
+  for ty in packet.types:
+    at = packet.offsets.get(i) ?: 0
+    now i = i.add(1, saturate)
+    if holdsBuffer(facts, ty) and exitFree(facts, ty):
+      releaseAt(mut l, facts, at, ty)
+      clearBytes(mut l, 0, at, captureBytes(facts, ty))
+
+// In a made function whose slot 0 is a packet: the release of what the
+// value of type `ty` at the packet's `offset` holds.
+fn releaseAt(mut l: Lowering, facts: TypeFacts, offset: int, ty: int):
+  if not holdsBuffer(facts, ty): return
+  mark = l.values
+  releaseRefs(mut l, facts, offsetOf(mut l, 0, offset), ty)
+  now l.release(mark)
+
+// The words of a result of type `ty` that holds a buffer, at the start of
+// the data of new packet `buffer`, set to 0, so that a drop before the run
+// stores the result releases nothing.
+fn clearResult(mut l: Lowering, facts: TypeFacts, buffer: codegen.Operand, ty: int):
+  if not holdsBuffer(facts, ty): return
+  let word = 0
+  while word < captureBytes(facts, ty):
+    offset = headerBytes().add(word, saturate)
+    now l.add(codegen.Store(addr: buffer, offset: offset, value: lit(0), width: 8))
+    now word = word.add(8, saturate)
+
+// A made function's frame, with `params` parameters, before its `Enter`.
+fn startMade(mut l: Lowering, index: int, params: int):
+  now l.func = index
+  now l.result = tyUnit()
+  now l.area = 0
+  now l.sret = -1
+  now l.work = -1
+  now l.gen = null
+  now l.owned = Map<int, bool>()
+  now l.held = []
+  now l.pins = []
+  now l.counted = Map<int, bool>()
+  now l.temps = Map<int, bool>()
+  now l.body = -1
+  now l.slots = params
+  now l.values = params
+  now l.most = params
+  now l.kept = params
+  now l.permit_call = -1
+  now l.permit_passes = Map<int, int>()
+
+// `<= value` or `value.await` of a task or a list of tasks: its result,
+// or theirs in a new list. A handle or a list that no place holds, such
+// as a `task` expression's, is released after.
+fn lowerTaskWait(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  value: int
+) -> codegen.Operand | codegen.CodegenError:
+  ty = facts.types.get(value) ?: return codegen.missing("a waited task's type")
+  mark = l.values
+  handle = lowerNode(mut l, f, value)!
+  got = waitedValue(mut l, facts, handle, ty, waitIsLast(l, value))!
+  if isFresh(l, value): releaseWaited(mut l, facts, handle, ty)
+  settle(mut l, mark, got)
+
+// Whether the wait of node `value` is the last thing that can read
+// its handle's result, so the result can move out of the handle
+// (`waitedResult`): a new handle that no place holds (`x <= task f()`), or
+// a binding that a `decl` of this body made and that nothing else in the
+// body names, before or after, by lower_moves.lsc's `named` count, which
+// a shadowing name only raises. A handle read again after its wait, as `h
+// = t` then `h?.cancel()` (tests/compiler_lsc2_n9/frees-new-results.lsc),
+// or copied before it, keeps its result, and so does a parameter, which
+// its caller still holds with no reference of its own (a call passes a
+// Task argument uncounted), and a closure's
+// captured handle, whose `decl` is outside the closure's body. The
+// runtime also moves only from a handle with one reference
+// (`lsc_task_result_taken`), which a counted copy raises.
+fn waitIsLast(l: Lowering, value: int) -> bool:
+  if isFresh(l, value): return true
+  node = l.nodes.get(value) ?: return false
+  if node.kind != "name" or l.body < 0: return false
+  if not declaredIn(l, l.body, node.text, l.slotOf(value)): return false
+  named(l.nodes, [l.body], node.text) == 1
+
+// Whether a `decl` under node `body` binds `name` to slot `slot`: the
+// binding is the body's own, not a parameter's or an outer one's.
+fn declaredIn(l: Lowering, body: int, name: str, slot: int) -> bool:
+  mut stack = [body]
+  while stack.length() > 0:
+    at = now stack.pop() ?: break
+    node = l.nodes.get(at) ?: continue
+    if (
+      node.kind == "decl"
+      and node.text == name
+      and l.checked.slots.has(at)
+      and l.slotOf(at) == slot
+    ):
+      return true
+    for kid in node.kids:
+      now stack.push(kid)
+  false
+
+// What a wait of `waited`, a task's handle or a list of them of type
+// `ty`, gives.
+fn waitedValue(
+  mut l: Lowering
+  facts: TypeFacts
+  waited: codegen.Operand
+  ty: int
+  last: bool
+) -> codegen.Operand | codegen.CodegenError:
+  if kindOf(facts, ty) == "Task":
+    return waitedResult(mut l, facts, waited, resultOf(facts, ty), last)
+  waitedList(mut l, facts, waited, resultOf(facts, listElementOf(facts, ty)))
+
+// After a wait of `waited`, of type `ty`, that no place holds: its
+// release, a handle's or a list's.
+fn releaseWaited(mut l: Lowering, facts: TypeFacts, waited: codegen.Operand, ty: int):
+  if kindOf(facts, ty) == "Task":
+    countHandle(mut l, waited, -1)
+  else:
+    releaseRefs(mut l, facts, waited, ty)
+
+// The result type of task type `ty`.
+fn resultOf(facts: TypeFacts, ty: int) -> int:
+  (facts.env.parts(ty).get(0) ?: return tyNever()).ty
+
+// The result, of type `result`, of the task whose handle is `handle`,
+// copied out of the packet that `lsc_task_wait` gives, with references of
+// its own. Then `lsc_task_result_taken` drops the packet's
+// own references at once where no one else holds the handle,
+// so the result has one holder and an in-place
+// change after the wait copies nothing; a handle held
+// elsewhere keeps its packet until its drop, as before.
+fn waitedResult(
+  mut l: Lowering
+  facts: TypeFacts
+  handle: codegen.Operand
+  result: int
+  last: bool
+) -> codegen.Operand | codegen.CodegenError:
+  wait = taskExport(l, "lsc_task_wait")!
+  packet = now l.value()
+  now l.add(codegen.Call(dst: packet, callee: wait, args: [handle]))
+  got = loadFrom(mut l, facts, packet, headerBytes(), result)
+  if not isAggregate(facts, result):
+    if holdsBuffer(facts, result):
+      countSelf(mut l, facts, got, result, 1)
+      if last: resultTaken(mut l, handle)!
+    return got
+  copy = areaFor(mut l, facts, result)
+  now l.add(codegen.CopyBytes(to: copy, from: got, bytes: lit(sizeOf(facts, result))))
+  countRefs(mut l, facts, copy, result, 1)
+  if last and holdsBuffer(facts, result): resultTaken(mut l, handle)!
+  copy
+
+// After a wait that took its result's references (`waitedResult`): the
+// packet's own go where the handle has no other holder.
+fn resultTaken(mut l: Lowering, handle: codegen.Operand) -> null | codegen.CodegenError:
+  taken = taskExport(l, "lsc_task_result_taken")!
+  done = now l.value()
+  now l.add(codegen.Call(dst: done, callee: taken, args: [handle]))
+  now l.release(done.add(1, saturate))
+  null
+
+// The results, of type `result`, of the tasks of the list at `list`, in
+// order, in a new list. The list keeps its
+// handles. The waits run in a function of their
+// own, made function "task.waits" of `result`, so
+// that the frame of a function that waits for a
+// list, such as a deep recursion's, stays small.
+fn waitedList(
+  mut l: Lowering
+  facts: TypeFacts
+  list: codegen.Operand
+  result: int
+) -> codegen.Operand | codegen.CodegenError:
+  v = now l.value()
+  area(mut l, v, 16)
+  done = now l.value()
+  waits = madeFunction(mut l, "task.waits", result)
+  now l.add(codegen.Call(dst: done, callee: waits, args: [list, v]))
+  now l.release(v.add(1, saturate))
+  v
+
+// Made function `index`, "task.waits" of `result`: the waits for the
+// tasks of the list at slot 0, whose results it writes at slot 1 as a
+// new list, which stays empty for an empty list (`waitedList`).
+fn lowerTaskWaits(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  result: int
+) -> null | codegen.CodegenError:
+  params = 2
+  startMade(mut l, index, params)
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  size = sizeOf(facts, result)
+  handles = now l.value()
+  now l.add(codegen.Load(dst: handles, addr: 0, offset: 0, width: 8, signed: false))
+  length = now l.value()
+  now l.add(codegen.Load(dst: length, addr: 0, offset: 8, width: 8, signed: false))
+  done = now l.fresh()
+  now l.add(codegen.Branch(cond: compared(mut l, "==", length, lit(0)), label: done, when: true))
+  buffer = now l.value()
+  bytes = temp(mut l, "*", length, lit(size))
+  now l.add(
+    codegen.Call(dst: buffer, callee: l.helpers.add(allocHelper(), saturate), args: [bytes])
+  )
+  at = now l.value()
+  now l.add(codegen.Copy(dst: at, src: lit(0)))
+  top = now l.fresh()
+  end = now l.fresh()
+  now l.add(codegen.Place(label: top))
+  now l.add(codegen.Branch(cond: compared(mut l, "<u", at, length), label: end, when: false))
+  slot = elementAt(mut l, handles, at, 8)
+  handle = now l.value()
+  now l.add(codegen.Load(dst: handle, addr: slot, offset: 0, width: 8, signed: false))
+  got = waitedResult(mut l, facts, handle, result, false)!
+  storeInto(mut l, facts, elementAt(mut l, buffer, at, size), 0, result, got, result)!
+  now l.release(at.add(1, saturate))
+  now l.add(codegen.Arith(dst: at, op: "+", a: at, b: lit(1)))
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: end))
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: length, width: 8))
+  setDrops(mut l, facts, buffer, result)
+  now l.add(codegen.Store(addr: 1, offset: 0, value: buffer, width: 8))
+  now l.add(codegen.Store(addr: 1, offset: 8, value: length, width: 8))
+  now l.add(codegen.Place(label: done))
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, params, enter)
+
+// `[a, b] <= f(x), t`, `wait-bind` node `id`: each value first, in order,
+// where a call starts a task of its own and any other value is a task or
+// a list of tasks; then each wait, in order, which releases the handle of
+// a task that a call started; then each name's binding, in order. A `!`
+// after a call applies to the call's waited result. The
+// waits all come before the first `!`, so its return leaves
+// no handle unreleased; a list's results, a new list, are
+// bound as its wait ends, so that the return releases them
+// too. S1-13 (lower_cancel.lsc): after each wait, the task
+// stops if it was asked to; and in a `tasks.all:` block,
+// with an element's `!`, the tasks are waited for together,
+// and once a `!` element fails, the others are asked to
+// stop (`lsc.task_wait_group`): the waits skip those that
+// stopped, and the failed element's `!` returns its error.
+fn lowerWaitBind(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  statement = l.stmt == id
+  mut started: List<codegen.Operand> = []
+  // S1-13: a later value can be asked to stop, and the stop's exit then
+  // releases each handle, task or list of tasks that only the wait holds
+  // (`pinWaited`).
+  mut waited_pins: List<int> = []
+  for value in node.kids:
+    call = waitedCallIn(l.nodes, value)
+    let operand: codegen.Operand = nothing()
+    let held = false
+    let held_ty = -1
+    if call >= 0:
+      now operand = spawnCall(mut l, f, facts, call, -1)!
+      now held = true
+    else:
+      now operand = lowerNode(mut l, f, value)!
+      ty = facts.types.get(value) ?: tyNever()
+      k = kindOf(facts, ty)
+      now held = (k == "Task" or k == "List") and isFresh(l, value)
+      now held_ty = ty
+    if held:
+      at = pinWaited(mut l, facts, operand, held_ty)
+      if at >= 0: now waited_pins.push(at)
+    now started.push(operand)
+  // From here each wait, or the check after it (`waitBindCheck`),
+  // releases the values. The pins of the calls' operands stay, for the
+  // node's end to release.
+  unpinWaited(mut l, waited_pins)
+  group = groupsWaits(l, facts, node)
+  let failed: codegen.Operand = nothing()
+  if group: now failed = waitGroup(mut l, facts, node, started)!
+  mut results: List<codegen.Operand> = []
+  mut skipped: List<codegen.Operand> = []
+  let i = 0
+  for value in node.kids:
+    waited = started.get(i) ?: nothing()
+    slot = l.slotOf(id).add(i, saturate)
+    now i = i.add(1, saturate)
+    call = waitedCallIn(l.nodes, value)
+    if call < 0:
+      ty = facts.types.get(value) ?: tyNever()
+      if group and kindOf(facts, ty) == "Task":
+        grouped = groupedResult(mut l, facts, failed, waited, resultOf(facts, ty))!
+        now results.push(grouped.value)
+        now skipped.push(grouped.skipped)
+      else:
+        now results.push(waitedValue(mut l, facts, waited, ty, waitIsLast(l, value))!)
+        now skipped.push(nothing())
+      if isFresh(l, value): releaseWaited(mut l, facts, waited, ty)
+      if kindOf(facts, ty) == "List":
+        bindWaited(mut l, facts, statement, slot, results.get(i.sub(1, saturate)) ?: nothing(), ty)!
+      waitBindCheck(mut l, facts, node, started, results, i)
+      continue
+    result = typeOfNode(facts, l.nodes, call) ?: tyNever()
+    if group:
+      grouped = groupedResult(mut l, facts, failed, waited, result)!
+      now results.push(grouped.value)
+      now skipped.push(grouped.skipped)
+    else:
+      now results.push(waitedResult(mut l, facts, waited, result, true)!)
+      now skipped.push(nothing())
+    countHandle(mut l, waited, -1)
+    waitBindCheck(mut l, facts, node, started, results, i)
+  now i = 0
+  for value in node.kids:
+    got = results.get(i) ?: nothing()
+    skip = skipped.get(i) ?: nothing()
+    slot = l.slotOf(id).add(i, saturate)
+    now i = i.add(1, saturate)
+    inner = l.values
+    call = waitedCallIn(l.nodes, value)
+    if call < 0:
+      ty = facts.types.get(value) ?: tyNever()
+      if kindOf(facts, ty) == "Task":
+        bindWaited(mut l, facts, statement, slot, got, resultOf(facts, ty))!
+      now l.release(inner)
+      continue
+    ty = typeOfNode(facts, l.nodes, value) ?: tyNever()
+    let v = got
+    if value != call:
+      // An element that a grouped wait stopped has no result, and its `!`
+      // returns nothing: its binding is 0, which holds no reference.
+      let out = 0
+      let over = -1
+      if group:
+        if isAggregate(facts, ty):
+          now out = areaFor(mut l, facts, ty)
+        else:
+          zero = now l.value()
+          now l.add(codegen.Copy(dst: zero, src: lit(0)))
+          now out = zero
+        now over = now l.fresh()
+        now l.add(codegen.Branch(cond: skip, label: over, when: true))
+      saved = l.given
+      mut given = l.given
+      now l.given = Map<int, codegen.Operand>()
+      now given[call] = got
+      now l.given = given
+      now v = lowerNode(mut l, f, value)!
+      now l.given = saved
+      if group:
+        if isAggregate(facts, ty):
+          now l.add(codegen.CopyBytes(to: out, from: v, bytes: lit(sizeOf(facts, ty))))
+        else:
+          now l.add(codegen.Copy(dst: out, src: v))
+        now l.add(codegen.Place(label: over))
+        now v = out
+    bindWaited(mut l, facts, statement, slot, v, ty)!
+    now l.release(inner)
+  now l.release(mark)
+  nothing()
+
+// Whether wait-bind node `node` waits for its tasks together: in a
+// `tasks.all:` block, with two tasks or more, one of which is a
+// call's with `!`.
+fn groupsWaits(l: Lowering, facts: TypeFacts, node: Node) -> bool:
+  if not inStoppingGroup(l) or not l.exports.has("lsc.task_wait_group"): return false
+  let tasks = 0
+  let bubbles = false
+  for value in node.kids:
+    if groupedTask(l, facts, value):
+      now tasks = tasks.add(1, saturate)
+      if bubblesWait(l, value): now bubbles = true
+  tasks >= 2 and bubbles
+
+// Whether element `value` of a grouped wait is a task: a call's, or a
+// task's handle, not a list.
+fn groupedTask(l: Lowering, facts: TypeFacts, value: int) -> bool:
+  if waitedCallIn(l.nodes, value) >= 0: return true
+  kindOf(facts, facts.types.get(value) ?: tyNever()) == "Task"
+
+// Whether element `value` of a grouped wait is a call with `!`.
+fn bubblesWait(l: Lowering, value: int) -> bool:
+  node = l.nodes.get(value) ?: return false
+  if node.kind == "bubble": return waitedCallIn(l.nodes, value) >= 0
+  if node.kind == "capabilities" or node.kind == "now":
+    return bubblesWait(l, node.kids.get(0) ?: -1)
+  false
+
+// `lsc.task_wait_group` over the tasks of wait-bind node `node`, whose
+// handles are `started`, in order, each with whether its element is a
+// call with `!`: whether one of those failed, in a new temporary.
+fn waitGroup(
+  mut l: Lowering
+  facts: TypeFacts
+  node: Node
+  started: List<codegen.Operand>
+) -> codegen.Operand | codegen.CodegenError:
+  grouped = taskExport(l, "lsc.task_wait_group")!
+  let count = 0
+  for value in node.kids:
+    if groupedTask(l, facts, value): now count = count.add(1, saturate)
+  failed = now l.value()
+  handles = now l.value()
+  area(mut l, handles, count.mul(8, saturate))
+  flags = now l.value()
+  area(mut l, flags, count)
+  let at = 0
+  let i = 0
+  for value in node.kids:
+    handle = started.get(i) ?: nothing()
+    now i = i.add(1, saturate)
+    if not groupedTask(l, facts, value): continue
+    now l.add(codegen.Store(addr: handles, offset: at.mul(8, saturate), value: handle, width: 8))
+    flag = if bubblesWait(l, value): 1 else: 0
+    now l.add(codegen.Store(addr: flags, offset: at, value: lit(flag), width: 1))
+    now at = at.add(1, saturate)
+  now l.add(codegen.Call(dst: failed, callee: grouped, args: [handles, flags, lit(count)]))
+  now l.release(failed.add(1, saturate))
+  failed
+
+// The result of a task of a grouped wait, and whether it has none.
+struct GroupedResult:
+  value: codegen.Operand
+  skipped: codegen.Operand
+
+// The wait for the task of handle `handle`, of result type `result`, in a
+// grouped wait that gave `failed`: when one failed, `lsc_task_stop`, else
+// `lsc_task_wait`. A task that stopped at a wait gives no packet, so its
+// result is 0, and `skipped` holds.
+fn groupedResult(
+  mut l: Lowering
+  facts: TypeFacts
+  failed: codegen.Operand
+  handle: codegen.Operand
+  result: int
+) -> GroupedResult | codegen.CodegenError:
+  stop = taskExport(l, "lsc_task_stop")!
+  wait = taskExport(l, "lsc_task_wait")!
+  packet = now l.value()
+  stopped = now l.fresh()
+  waited = now l.fresh()
+  now l.add(codegen.Branch(cond: failed, label: stopped, when: true))
+  now l.add(codegen.Call(dst: packet, callee: wait, args: [handle]))
+  now l.add(codegen.Jump(label: waited))
+  now l.add(codegen.Place(label: stopped))
+  now l.add(codegen.Call(dst: packet, callee: stop, args: [handle]))
+  now l.add(codegen.Place(label: waited))
+  skipped = now l.value()
+  now l.add(codegen.Compare(dst: skipped, op: "==", a: packet, b: lit(0)))
+  let out = 0
+  if isAggregate(facts, result):
+    now out = areaFor(mut l, facts, result)
+  else:
+    now out = now l.value()
+    now l.add(codegen.Copy(dst: out, src: lit(0)))
+  k = kindOf(facts, result)
+  if k != "unit" and k != "never" and k != "null":
+    mark = l.values
+    none = now l.fresh()
+    now l.add(codegen.Branch(cond: skipped, label: none, when: true))
+    got = packetResult(mut l, facts, packet, result)
+    if isAggregate(facts, result):
+      now l.add(codegen.CopyBytes(to: out, from: got, bytes: lit(sizeOf(facts, result))))
+    else:
+      now l.add(codegen.Copy(dst: out, src: got))
+    now l.add(codegen.Place(label: none))
+    now l.release(mark)
+  GroupedResult(value: out, skipped: skipped)
+
+// After the wait for element `done - 1` of wait-bind node `node`: the
+// check, whose stop releases the results so far that no binding holds
+// yet, and the handles not yet waited for that the wait owns.
+fn waitBindCheck(
+  mut l: Lowering
+  facts: TypeFacts
+  node: Node
+  started: List<codegen.Operand>
+  results: List<codegen.Operand>
+  done: int
+):
+  if not l.unwind: return
+  mut releases: List<Releasing> = []
+  let i = 0
+  for value in node.kids:
+    call = waitedCallIn(l.nodes, value)
+    if i < done:
+      got = results.get(i) ?: nothing()
+      if call >= 0:
+        now releases.push(
+          Releasing(value: got, ty: typeOfNode(facts, l.nodes, call) ?: tyNever(), fresh: true)
+        )
+      else:
+        ty = facts.types.get(value) ?: tyNever()
+        // A list's results are bound already.
+        if kindOf(facts, ty) == "Task":
+          now releases.push(Releasing(value: got, ty: resultOf(facts, ty), fresh: true))
+    else:
+      handle = started.get(i) ?: nothing()
+      if call >= 0:
+        // A call's handle, which only the wait holds.
+        now releases.push(Releasing(value: handle, ty: -1, fresh: true))
+      else:
+        now releases.push(
+          Releasing(
+            value: handle
+            ty: facts.types.get(value) ?: tyNever()
+            fresh: isFresh(l, value)
+          )
+        )
+    now i = i.add(1, saturate)
+  stopCheck(mut l, facts, releases)
+
+// A waited value `value` of type `ty`, new, bound to the binding in
+// `slot`, which holds it to its scope's end when the wait is a statement.
+fn bindWaited(
+  mut l: Lowering
+  facts: TypeFacts
+  statement: bool
+  slot: int
+  value: codegen.Operand
+  ty: int
+) -> null | codegen.CodegenError:
+  bindValue(mut l, facts, slot, value, ty, true)!
+  now l.own(slot)
+  holdSlot(mut l, facts, statement, slot, ty)
+  null
+
+// A wait of `value`, a call that does I/O, not a task: a yield to the
+// scheduler, where one runs, then the call. A channel's `send` or
+// `receive` without a deadline yields in the channels unit instead, once
+// in each budget of operations (`turnsItself`).
+fn lowerIoWait(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  value: int
+) -> codegen.Operand | codegen.CodegenError:
+  if turnsItself(facts, l.nodes, value): return lowerNode(mut l, f, value)
+  if yielded := l.exports.get("lsc_task_yield"):
+    mark = l.values
+    done = now l.value()
+    now l.add(codegen.Call(dst: done, callee: yielded, args: []))
+    now l.release(mark)
+  lowerNode(mut l, f, value)
+
+// Whether node `value`, the value of a `<=` or `.await`, is a channel's
+// `send` or `receive` without a deadline: the channels unit's
+// `lsc.channel_send` and `lsc.channel_receive` start with
+// `taskChannelTurn` (runtime/tasks.lsc), which lets the worker's other
+// tasks run once in each 64 operations, so the wait yields no more
+// itself. Before, each one yielded here as well, before every operation,
+// whatever the budget said.
+fn turnsItself(facts: TypeFacts, nodes: List<Node>, value: int) -> bool:
+  node = nodes.get(value) ?: return false
+  if node.kind != "method" and node.kind != "optional-method-call": return false
+  if kindOf(facts, methodReceiverType(facts, node) ?: tyNever()) != "Channel": return false
+  node.text == "send" or (node.text == "receive" and node.kids.length() == 1)
+
+// A task block, `tasks.all:` or `tasks.settle:` node `node`: its
+// block, between the mark of a task scope and its join. No code reads the
+// block's value, so its last statement's new handle or value is released,
+// as any statement's is. S1-13 (lower_cancel.lsc): a `tasks.all:`
+// block's failure exits ask its tasks to stop (`stopFailedGroups`); with a
+// `task f(x)!` statement, its end returns the error of the first such
+// task that failed, once the others stopped (`bubbleExit`); and its join
+// is a wait, after which the task stops if it was asked to.
+fn lowerAwaitBlock(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  openTasks(mut l)!
+  depth = l.task_scopes.length().sub(1, saturate)
+  marker = l.task_scopes.get(depth) ?: return codegen.missing("a task block's marker")
+  stopping = l.stopping
+  if node.text == "all":
+    mut all = l.stopping
+    now l.stopping = []
+    now all.push(marker)
+    now l.stopping = all
+  body = node.kids.get(0) ?: -1
+  sites = bubbleSites(l, body)
+  if sites.length() > 0:
+    mut numbered = l.bubble_sites
+    now l.bubble_sites = Map<int, int>()
+    let k = 1
+    for site in sites:
+      now numbered[site] = k
+      now k = k.add(1, saturate)
+    now l.bubble_sites = numbered
+  value = lowerNode(mut l, f, body)!
+  discardTask(mut l, body, value)
+  discardFresh(mut l, body, value)
+  if sites.length() > 0:
+    joined = taskExport(l, "lsc_task_join_bubbling")!
+    failed = now l.value()
+    now l.add(codegen.Call(dst: failed, callee: joined, args: [marker]))
+    now l.task_scopes = l.task_scopes.slice(0, depth) ?: []
+    now l.stopping = stopping
+    bubbleExit(mut l, facts, failed, sites)!
+  else:
+    joinTasks(mut l, depth)
+    now l.task_scopes = l.task_scopes.slice(0, depth) ?: []
+    now l.stopping = stopping
+  stopCheck(mut l, facts, [])
+  now l.release(mark)
+  nothing()
+
+// `cpu.noYield:` or `cpu.cold:`: the body as a plain block, whose value is
+// dropped. Inside `cpu.noYield:` its loops have no safe point
+// (`safePoint`), so the task keeps its worker until the block ends, as
+// lsc builds it. lsc2
+// has no cold marks yet.
+fn lowerCpuBlock(mut l: Lowering, f: Frame, node: Node) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  body = node.kids.get(0) ?: -1
+  no_yield = node.text == "noYield"
+  if no_yield: now l.no_yield = l.no_yield.add(1, saturate)
+  value = lowerNode(mut l, f, body)!
+  if no_yield: now l.no_yield = l.no_yield.sub(1, saturate)
+  discardTask(mut l, body, value)
+  discardFresh(mut l, body, value)
+  now l.release(mark)
+  nothing()
+
+// Hosted preemption:
+// a safe point at the head of a loop of the program's, as lsc puts one at
+// each. It reads this thread's preempt word, the tasks unit's
+// thread-local `lsc.tasks.preempt`, which the scheduler's supervisor
+// sets when the worker's task has run for a whole 10 ms tick while
+// another task waits for that worker, and then calls
+// `lsc_safe_point`, which clears it and yields (runtime/tasks.lsc,
+// `hostedSafePoint`). It reads the word's address afresh at each
+// safe point, as a task can change threads at a tick
+// (`shareWaiting`). Without it a task that computes keeps
+// its worker from every task bound there until it waits: `main`
+// after a sleep, and so the stop `main` asks for, which came only
+// after the stopping task had started tasks that then ran.
+// None in a runtime unit, whose lowering has no `lsc_safe_point`
+// among its exports, in a program that is not scheduled, which links
+// no tasks unit, nor inside `cpu.noYield:`. On bare metal the word
+// is the core's block's first (bare.lsc, `bareThreads`) and the call
+// `lscbare_safe_point`, as the Rust lsc's freestanding safe point.
+fn safePoint(mut l: Lowering):
+  if l.no_yield > 0 or not l.program_lines: return
+  yielding = l.exports.get(safePointExport(l.target)) ?: return
+  mark = l.values
+  word = now l.value()
+  now l.add(codegen.ThreadAddr(dst: word, index: preemptWord(mut l)))
+  now l.add(codegen.Load(dst: word, addr: word, offset: 0, width: 8, signed: false))
+  done = now l.fresh()
+  now l.add(codegen.Branch(cond: word, label: done, when: false))
+  // A call that keeps every register a value may be in (codegen's
+  // `Call.keeps`): it runs once a tick at most, and as a plain call it left
+  // every value carried around the loop only the registers a call keeps.
+  // Hosted only: bare metal's `lscbare_safe_point` runs in the core's 1 KiB
+  // stack reserve, which the stub's 160 bytes of saves are not yet shown
+  // to fit.
+  ignored = now l.value()
+  keeps = l.target != bareTarget()
+  now l.add(codegen.Call(dst: ignored, callee: yielding, args: [], keeps: keeps))
+  now l.add(codegen.Place(label: done))
+  now l.release(mark)
+
+// The thread-local item of the preempt word, `lsc.tasks.preempt`, which
+// the program names as the tasks unit does, so the link joins the two
+// (units.lsc, `linkUnit`), as it joins a data item of one symbol.
+fn preemptWord(mut l: Lowering) -> int:
+  symbol = "lsc.tasks.preempt"
+  if index := l.threads.get(symbol): return index
+  index = l.tls.length()
+  mut tls = l.tls
+  now l.tls = []
+  now tls.push(zeroBytes(8))
+  now l.tls = tls
+  mut threads = l.threads
+  now l.threads = Map<str, int>()
+  now threads[symbol] = index
+  now l.threads = threads
+  index
+
+// A new task scope: its marker, in a new temporary that the scope keeps.
+fn openTasks(mut l: Lowering) -> null | codegen.CodegenError:
+  marked = taskExport(l, "lsc_task_mark")!
+  marker = now l.value()
+  now l.add(codegen.Call(dst: marker, callee: marked, args: []))
+  mut scopes = l.task_scopes
+  now l.task_scopes = []
+  now scopes.push(marker)
+  now l.task_scopes = scopes
+  null
+
+// The joins of the task scopes from `depth` on, innermost first, as a
+// `return`, `break` or `continue` leaves them or a scope ends. The scopes
+// stay open, for the code after a jump.
+fn joinTasks(mut l: Lowering, depth: int):
+  join = l.exports.get("lsc_task_join") ?: return
+  mark = l.values
+  let i = l.task_scopes.length()
+  while i > depth:
+    now i = i.sub(1, saturate)
+    marker = l.task_scopes.get(i) ?: break
+    done = now l.value()
+    now l.add(codegen.Call(dst: done, callee: join, args: [marker]))
+    now l.release(mark)
+
+// A function or closure whose result
+// type holds a task (`Task<T>`, or a List, Set or union that holds one:
+// the checker's `storageType` keeps tasks out of tuples, Maps, Channels,
+// struct fields and generics; this walk also visits tuples, Maps and
+// Channels, harmlessly, and the typer's `holdsTask`, which node uses, also
+// visits struct fields) does not wait, as it returns, for
+// the tasks its own scope started: they stay the running task's, so its
+// caller's scope waits for each one nobody waited for, and a stop of the
+// caller stops them. So `xs.map(x => task f(x))` starts every task before
+// the first ends. A `tasks.all:` or `tasks.settle:` block the return
+// leaves still waits for its own tasks, a stop's exit still stops and
+// joins them all (`stopSteps`), and a task's end joins every task it
+// started (runtime/tasks.lsc, `taskStart`).
+fn handsUp(facts: TypeFacts, ty: int) -> bool:
+  mut seen: List<int> = []
+  resultHoldsTask(facts, ty, mut seen)
+
+fn resultHoldsTask(facts: TypeFacts, ty: int, mut seen: List<int>) -> bool:
+  if seen.contains(ty): return false
+  now seen.push(ty)
+  k = facts.env.kind(ty)
+  if k == "Task": return true
+  if k == "List" or k == "Channel" or k == "Map" or k == "Set" or k == "union" or k == "tuple":
+    for p in facts.env.parts(ty):
+      held = resultHoldsTask(facts, p.ty, mut seen)
+      if held: return true
+  false
+
+// The first task scope a return joins: 1, past the function's own scope,
+// where it hands its tasks up (`handsUp`), else 0, all of them.
+fn returnJoinDepth(l: Lowering) -> int:
+  if l.hands_up and l.task_scopes.length() > 0: 1 else: 0
+
+// `handsUp` for the function or closure being walked: never in a program
+// that splits `mem`, whose tasks carry their narrowings as they are
+// (`carriedInto`), so they must end before the frame that holds them.
+fn handsUpHere(l: Lowering, facts: TypeFacts, ty: int) -> bool:
+  if l.splits: return false
+  handsUp(facts, ty)
+
+// Whether a value of kind `k` is a handle that lsc2 counts with
+// `countHandle`: a task's or a channel's, the core unit's `Stream`,
+// `Listener`, `Process` or `Cleanup` (L3.5), the file-locks unit's
+// `FileLock`, the files unit's `FileHandle`, the watch unit's `Watch`, or
+// the channels unit's `Ticker` or `Semaphore` (S2-18).
+// A Ticker and a Semaphore are blocks of `rt.alloc`, as
+// a channel is, with no drop. A service's handle is the
+// services unit's (runtime/services.lsc, `serviceNew`),
+// whose drop closes its queue, so the runner ends and
+// frees the state (uncounted, each instance and
+// its runner's stack lived to the program's end).
+fn isHandle(k: str) -> bool:
+  (
+    k == "service"
+    or k == "Task"
+    or k == "Channel"
+    or k == "Stream"
+    or k == "Listener"
+    or k == "Process"
+    or k == "Cleanup"
+    or k == "FileLock"
+    or k == "FileHandle"
+    or k == "DirHandle"
+    or k == "Watch"
+    or k == "Ticker"
+    or k == "Semaphore"
+  )
+
+// Adds `delta`, 1 or -1, to the count of handle `handle` (`isHandle`),
+// which may be null, in one atomic step: another worker may count it too.
+// A release goes as the tasks unit's own `rt.release` goes
+// (lower_runtime.lsc, `releaseSegment`): a task's handle is a block of the
+// stack arena, and the others are lsc2's heap's. At the last reference,
+// the handle's drop callback runs: a `Stream`'s or a `Listener`'s closes
+// its descriptor (runtime/streams.lsc, `handleDrop`), and a `Process`'
+// releases its streams (runtime/processes.lsc, `processDrop`). The heap
+// unit's `lsc.release` takes none of them: it frees into its own
+// allocator.
+fn countHandle(mut l: Lowering, handle: codegen.Operand, delta: int):
+  if delta < 0:
+    contains = l.exports.get("lsc.tasks.stack_contains") ?: return
+    free = l.exports.get("lsc_stack_free_list") ?: return
+    releaseSegment(mut l, handle, contains, free)
+    return
+  mark = l.values
+  skip = now l.fresh()
+  done = now l.value()
+  now l.add(codegen.Compare(dst: done, op: "==", a: handle, b: lit(0)))
+  now l.add(codegen.Branch(cond: done, label: skip, when: true))
+  now l.add(codegen.AtomicUpdate(dst: done, op: "+", addr: handle, value: lit(1), width: 8))
+  // In a checked build, the count it found is checked, as `countBuffer`
+  // checks a buffer's (checked_heap.lsc, `countCheckOps`).
+  if l.budgets.heap.on:
+    test = now l.value()
+    bad = now l.fresh()
+    fault = l.helpers.add(heapFaultHelper(), saturate)
+    for op in countCheckOps(done, handle, 0, test, fault, skip, bad):
+      now l.add(op)
+  now l.add(codegen.Place(label: skip))
+  now l.release(mark)
+
+// After statement `id`, whose value `value` no code reads: a handle that a
+// `task` statement gave is released.
+fn discardTask(mut l: Lowering, id: int, value: codegen.Operand):
+  node = l.nodes.get(id) ?: return
+  if node.kind == "block":
+    discardTask(mut l, node.kids.get(node.kids.length().sub(1, saturate)) ?: -1, value)
+    return
+  if node.kind == "task": countHandle(mut l, value, -1)
+
+// Whether function `func` of `program` holds `task`, so it marks where its
+// tasks start and joins them as it returns (unless it hands them up:
+// `handsUp`).
+fn holdsTasks(program: Program, func: Func) -> bool:
+  plainCapabilities(program.more.get(func.node) ?: []).contains("task")
+
+// The tasks and channels units' exports that `program`'s task and channel
+// forms call.
+fn taskSymbols(program: Program, facts: TypeFacts) -> List<str>:
+  taskSymbolsOf(program, taskFormsIn(program, facts, allNodes(program.nodes.length())))
+
+// What `taskSymbols` reads of a program's nodes: whether any starts a
+// task, is a `.then`, a task with a stack size, a `tasks` scope, a wait
+// that yields, or a channel's form, and the channel calls' exports, each
+// once, in the order of the tree. units.lsc's `programExports` finds them
+// for stretches of the nodes in tasks and joins them (`joinTaskForms`).
+struct TaskForms:
+  starts: bool
+  thens: bool
+  sized: bool
+  scopes: bool
+  yields: bool
+  channels: bool
+  answers: List<str>
+
+// `parts`, each the `TaskForms` of a stretch of a program's nodes, in
+// order, as one: the `TaskForms` of all of them.
+fn joinTaskForms(parts: List<TaskForms>) -> TaskForms:
+  let starts = false
+  let thens = false
+  let sized = false
+  let scopes = false
+  let yields = false
+  let channels = false
+  mut answers: List<str> = []
+  for part in parts:
+    if part.starts: now starts = true
+    if part.thens: now thens = true
+    if part.sized: now sized = true
+    if part.scopes: now scopes = true
+    if part.yields: now yields = true
+    if part.channels: now channels = true
+    for symbol in part.answers:
+      if not answers.contains(symbol): now answers.push(symbol)
+  TaskForms(
+    starts: starts
+    thens: thens
+    sized: sized
+    scopes: scopes
+    yields: yields
+    channels: channels
+    answers: answers
+  )
+
+// The `TaskForms` of `program`'s nodes `ids`. Only a `method` or
+// `optional-method-call` node, a node of units.lsc's `markedKind`, or one
+// the checker resolved to a Ticker's or a Semaphore's operation
+// (`tickerSemaphoreSymbols`) sets one, so `ids` may be those nodes alone,
+// ascending (`StretchNodes.marked`), or every node (`allNodes`).
+fn taskFormsIn(program: Program, facts: TypeFacts, ids: List<int>) -> TaskForms:
+  let starts = false
+  let thens = false
+  let sized = false
+  let scopes = false
+  let yields = false
+  let channels = false
+  // S1-12's channel calls: a timed receive, `tryReceive` and `trySend`.
+  mut answers: List<str> = []
+  for id in ids:
+    node = program.nodes.get(id) ?: break
+    k = node.kind
+    if k == "task" or k == "then" or k == "wait-bind": now starts = true
+    if k == "then": now thens = true
+    // S1-13's `within(ms: n, f(x))` runs `f(x)` as a task of its own
+    // (lower_cancel.lsc, `lowerWithin`).
+    if k == "call" and node.text == "$within":
+      now starts = true
+    // `task(stack: n) f(x)`.
+    if k == "task" and node.kids.length() > 1:
+      now sized = true
+    if k == "tasks": now scopes = true
+    if k == "channel": now channels = true
+    // S2-18: a `select` waits in the channels unit's `lsc.select`
+    // (lower_select.lsc).
+    if k == "select":
+      now channels = true
+      if not answers.contains("lsc.select"): now answers.push("lsc.select")
+    // S2-18: a Semaphore, a Ticker, their methods and the permit marks are
+    // the channels unit's (lower_select.lsc).
+    for symbol in tickerSemaphoreSymbols(facts.methods.get(id) ?: ""):
+      now channels = true
+      if not answers.contains(symbol): now answers.push(symbol)
+    // A `?.` call, as `ch?.tryReceive()` of a `Channel<int> | null`, calls
+    // the same export where its receiver is not null: `lowerOptionalCall`
+    // (lower_typed.lsc) lowers it as the method call, so it counts by its
+    // receiver's type without null (`methodReceiverType`), here and in
+    // `mapsInTasks`. Before, only a method node counted, so a program that
+    // called `tryReceive`, `trySend`, a timed `receive` or `parallelMap`
+    // only through `?.` was refused: "lsc2 has no scheduler to run tasks
+    // yet" (our probes, Nov 13 2026;
+    // optional-calls-like-methods.lsc).
+    called = k == "method" or k == "optional-method-call"
+    if called:
+      receiver = methodReceiverType(facts, node) ?: tyNever()
+      if kindOf(facts, receiver) == "Channel":
+        // Each of a channel's methods that `lowerChannelMethod` lowers
+        // calls the channels unit, though the program makes no channel
+        // itself, as a function that is passed one does (lsc-sqlite's
+        // os/sleep.lsc).
+        m = node.text
+        if m == "send" or m == "receive" or m == "close" or m == "tryReceive" or m == "trySend":
+          now channels = true
+        let symbol = ""
+        if node.text == "receive" and node.kids.length() == 2:
+          now symbol = "lsc.channel_receive_until"
+        if node.text == "tryReceive": now symbol = "lsc.channel_try_receive"
+        if node.text == "trySend": now symbol = "lsc.channel_try_send"
+        if symbol != "" and not answers.contains(symbol): now answers.push(symbol)
+    if called and mapsInTasks(facts, node): now starts = true
+    // A channel's `send` or `receive` without a deadline yields in the
+    // channels unit (`turnsItself`).
+    if k == "wait" or k == "await":
+      waited = node.kids.get(0) ?: -1
+      if not waitsOnTask(facts, id) and not turnsItself(facts, program.nodes, waited):
+        now yields = true
+  TaskForms(
+    starts: starts
+    thens: thens
+    sized: sized
+    scopes: scopes
+    yields: yields
+    channels: channels
+    answers: answers
+  )
+
+// The tasks and channels units' exports that the task and channel forms
+// `forms` of `program`'s nodes call (`taskSymbols`).
+fn taskSymbolsOf(program: Program, forms: TaskForms) -> List<str>:
+  starts = forms.starts
+  thens = forms.thens
+  sized = forms.sized
+  scopes = forms.scopes
+  yields = forms.yields
+  channels = forms.channels
+  answers = forms.answers
+  // Any of these schedules the program for arm64 macOS too (units.lsc,
+  // `isScheduled`). A program that starts no task marks and joins none,
+  // though a function holds `task`, such as a `main` that waits for a
+  // service's call.
+  scheduled = starts or scopes or channels
+  mut out: List<str> = []
+  if starts:
+    now out.push("lsc_task_spawn")
+    now out.push("lsc_task_wait")
+    now out.push("lsc_task_result_taken")
+  if sized: now out.push("lsc_task_spawn_sized")
+  // A `.then`'s task starts parked on its receiver's (`lowerThen`).
+  if thens:
+    now out.push("lsc_task_spawn_then")
+  // Each function that holds `task` marks and joins its tasks
+  // (`holdsTasks`).
+  if scheduled:
+    now out.push("lsc_task_mark")
+    now out.push("lsc_task_join")
+  // A wait for a call that does I/O yields to the scheduler first.
+  if scheduled and yields:
+    now out.push("lsc_task_yield")
+  // S1-13's checks and stops (lower_cancel.lsc).
+  if scheduled:
+    for symbol in cancelSymbols(program):
+      now out.push(symbol)
+    // S1-13: the hidden `stream` module's read of a stop request, where a
+    // task starts, and the clear of `main`'s stop before the exit flush
+    // (lower_streams.lsc) wherever `lsc.task_unwinding` is linked, so that
+    // a program with Writers and channels but no task gets
+    // `flushAfterStop`'s ops too.
+    for symbol in streamStopSymbols(program, starts):
+      now out.push(symbol)
+  if channels:
+    for symbol in [
+      "lsc.channel_new"
+      "lsc.channel_send"
+      "lsc.channel_receive"
+      "lsc.channel_close"
+    ]:
+      now out.push(symbol)
+    for symbol in answers:
+      now out.push(symbol)
+  // A write under `log.into` sends to its channel
+  // (lower_io.lsc, `logInto`), whether or not this stretch of the
+  // program makes the channel.
+  if logIntoIn(program.nodes):
+    now out.push(logIntoExport())
+  out
+
+// The packet of `then` node `id`, `receiver.then.map(callback)`: the new
+// task's result type, the receiver's result type, the callback's closure
+// type, the offsets of the receiver's handle and of the closure, and the
+// packet's data bytes. The new task's result comes first.
+struct ThenPacket:
+  output: int
+  input: int
+  closure: int
+  handle_at: int
+  closure_at: int
+  bytes: int
+
+// The packet of `then` node `id`, or why lsc2 cannot start it yet.
+fn thenPacket(l: Lowering, facts: TypeFacts, id: int) -> ThenPacket | codegen.CodegenError:
+  node = l.nodes.get(id) ?: return codegen.missing("a `.then`")
+  receiver_ty = facts.types.get(node.kids.get(0) ?: -1) ?: return codegen.missing("a task's type")
+  input = (facts.env.parts(receiver_ty).get(0) ?: return codegen.missing("a task's result")).ty
+  then_ty = facts.types.get(id) ?: return codegen.missing("a task's type")
+  output = (facts.env.parts(then_ty).get(0) ?: return codegen.missing("a task's result")).ty
+  closure = (
+    typeOfNode(facts, l.nodes, node.kids.get(1) ?: -1)
+    ?: return codegen.missing("a callback")
+  )
+  frameOfClosure(facts, closure)!
+  handle_at = headerBytes().add(captureBytes(facts, output), saturate)
+  closure_at = handle_at.add(8, saturate)
+  bytes = closure_at.add(captureBytes(facts, closure), saturate).sub(headerBytes(), saturate)
+  ThenPacket(
+    output: output
+    input: input
+    closure: closure
+    handle_at: handle_at
+    closure_at: closure_at
+    bytes: bytes
+  )
+
+// `receiver.then.map(callback)`, `then` node `id`: a task that waits for
+// the receiver's and calls the callback with its result.
+// The packet holds a reference to the receiver's handle,
+// and a copy of the closure that holds a reference to its
+// environment. `lsc_task_spawn_then` keeps the new task
+// parked until the receiver's is done, so it never runs
+// before it, nor on another worker only to wait for it.
+fn lowerThen(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  spawn = taskExport(l, "lsc_task_spawn_then")!
+  packet = thenPacket(l, facts, id)!
+  receiver = node.kids.get(0) ?: -1
+  mark = l.values
+  handle = lowerNode(mut l, f, receiver)!
+  if not isFresh(l, receiver): countHandle(mut l, handle, 1)
+  closure = lowerNode(mut l, f, node.kids.get(1) ?: -1)!
+  buffer = now l.value()
+  now l.add(
+    codegen.Call(
+      dst: buffer
+      callee: l.helpers.add(allocHelper(), saturate)
+      args: [lit(packet.bytes)]
+    )
+  )
+  now l.add(codegen.Store(addr: buffer, offset: packet.handle_at, value: handle, width: 8))
+  storeInto(mut l, facts, buffer, packet.closure_at, packet.closure, closure, packet.closure)!
+  keep(mut l, facts, node.kids.get(1) ?: -1, buffer, packet.closure_at, packet.closure)
+  clearResult(mut l, facts, buffer, packet.output)
+  run = now l.value()
+  now l.add(codegen.FuncAddr(dst: run, callee: madeFunction(mut l, "then.run", id)))
+  drop = now l.value()
+  now l.add(codegen.FuncAddr(dst: drop, callee: madeFunction(mut l, "then.drop", id)))
+  started = now l.value()
+  now l.add(codegen.Call(dst: started, callee: spawn, args: [run, buffer, drop, handle]))
+  settle(mut l, mark, started)
+
+// The run function of `then` node `id`, made function `index`: the wait
+// for the receiver's result, the callback's call with it, and the result
+// stored in the packet.
+fn lowerThenRun(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  id: int
+) -> null | codegen.CodegenError:
+  packet = thenPacket(l, facts, id)!
+  wait = taskExport(l, "lsc_task_wait")!
+  frame = frameOfClosure(facts, packet.closure)!
+  params = 1
+  startMade(mut l, index, params)
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  // S1-13: a continuation stopped before it ran neither waits for its
+  // handle nor runs; and a task that stopped gives no result, so its
+  // `.then` stops with it (lower_cancel.lsc).
+  startUnwinding(mut l, true)
+  stopBeforeRun(mut l)
+  openTasks(mut l)!
+  // The packet is slot 0; the receiver's packet lives while this one
+  // holds its handle.
+  handle = now l.value()
+  now l.add(codegen.Load(dst: handle, addr: 0, offset: packet.handle_at, width: 8, signed: false))
+  waited = now l.value()
+  now l.add(codegen.Call(dst: waited, callee: wait, args: [handle]))
+  stopCheck(mut l, facts, [])
+  now l.unwind = false
+  got = loadFrom(mut l, facts, waited, headerBytes(), packet.input)
+  closure = offsetOf(mut l, 0, packet.closure_at)
+  call = startClosureCall(mut l, facts, closure, frame)
+  value = endClosureCall(mut l, facts, frame, call, [got], [packet.input])!
+  if kindOf(facts, frame.result) != "never":
+    storeInto(mut l, facts, 0, headerBytes(), packet.output, value, frame.result)!
+  joinTasks(mut l, 0)
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, params, enter)
+
+// The drop function of `then` node `id`'s packet, made function `index`:
+// the release of the receiver's handle, of what the result holds and of
+// the closure, then of the packet.
+fn lowerThenDrop(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  id: int
+) -> null | codegen.CodegenError:
+  packet = thenPacket(l, facts, id)!
+  params = 1
+  startMade(mut l, index, params)
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  handle = now l.value()
+  now l.add(codegen.Load(dst: handle, addr: 0, offset: packet.handle_at, width: 8, signed: false))
+  countHandle(mut l, handle, -1)
+  releaseAt(mut l, facts, headerBytes(), packet.output)
+  releaseAt(mut l, facts, packet.closure_at, packet.closure)
+  releaseBuffer(mut l, 0)
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, params, enter)
+
+// Whether a wait of node `value` gives a new list: `value` is a list of
+// tasks, whose results the wait copies to a list of its own.
+fn waitsForList(l: Lowering, facts: TypeFacts | null, value: int) -> bool:
+  if facts is TypeFacts:
+    ty = facts.types.get(value) ?: return false
+    return kindOf(facts, ty) == "List" and waitsForTasks(facts.env, ty)
+  false
+
+// `Channel<T>(capacity: n)`: a handle from the channels unit's
+// `lsc.channel_new`. Where an element holds a buffer, the channel's drop
+// releases the elements still in its queue with made function
+// "channel.drops" of the element type (`lowerChannelDrops`), as the Rust
+// lsc's element callback does. S2-18: a capacity set at run time is the
+// node's second kid, which the
+// checker proved in 1..1000000.
+fn lowerChannel(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  element = resultOf(facts, facts.types.get(id) ?: tyNever())
+  create = taskExport(l, "lsc.channel_new")!
+  let capacity = lit((boundOfText(node.text) ?: boundZero()).toInt() ?: 0)
+  if node.text == "":
+    at = node.kids.get(1) ?: return codegen.missing("a channel's capacity")
+    value = lowerNode(mut l, f, at)!
+    now capacity = coerce(mut l, facts, value, facts.types.get(at) ?: tyInt(), tyInt())!
+  drops = now l.value()
+  if holdsBuffer(facts, element):
+    now l.add(codegen.FuncAddr(dst: drops, callee: madeFunction(mut l, "channel.drops", element)))
+  else:
+    now l.add(codegen.Copy(dst: drops, src: lit(0)))
+  handle = now l.value()
+  now l.add(
+    codegen.Call(dst: handle, callee: create, args: [capacity, lit(sizeOf(facts, element)), drops])
+  )
+  handle
+
+// Made function `index`, "channel.drops" of element type `ty`: the
+// release of what each of the `count` elements from address `data` holds,
+// as the channels unit's drop calls it (runtime/channels.lsc,
+// `channelDrop`), with its pending list, which lsc2's releases do not use.
+fn lowerChannelDrops(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  ty: int
+) -> null | codegen.CodegenError:
+  params = 3
+  startMade(mut l, index, params)
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  at = now l.value()
+  now l.add(codegen.Copy(dst: at, src: lit(0)))
+  top = now l.fresh()
+  done = now l.fresh()
+  now l.add(codegen.Place(label: top))
+  now l.add(codegen.Branch(cond: compared(mut l, "<u", at, 1), label: done, when: false))
+  element = now l.value()
+  now l.add(codegen.Arith(dst: element, op: "*", a: at, b: lit(sizeOf(facts, ty))))
+  now l.add(codegen.Arith(dst: element, op: "+", a: element, b: 0))
+  releaseRefs(mut l, facts, element, ty)
+  now l.release(at.add(1, saturate))
+  now l.add(codegen.Arith(dst: at, op: "+", a: at, b: lit(1)))
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: done))
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, params, enter)
+
+// `ch.send(x)`, `ch.receive()` and `ch.close()` of a channel, through the
+// channels unit's `lsc.channel_send`, `lsc.channel_receive` and
+// `lsc.channel_close`; null for another method. A send copies the value
+// from a frame area, with references of its own, and a receive copies one
+// into a frame area, whose references move to the receiver (`makesList`).
+// A send gives `null`, or `ChannelClosed` where the channel is closed; a
+// receive gives the value, or `null` where the channel is closed and
+// empty.
+fn lowerChannelMethod(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  receiver_id = node.kids.get(0) ?: -1
+  channel_ty = facts.types.get(receiver_id) ?: return null
+  if kindOf(facts, channel_ty) != "Channel": return null
+  m = node.text
+  if (m == "receive" and node.kids.length() == 2) or m == "trySend" or m == "tryReceive":
+    return lowerChannelAnswer(mut l, f, facts, id, node, channel_ty)
+  if m != "send" and m != "receive" and m != "close": return null
+  callee = taskExport(l, f'lsc.channel_${m}')!
+  element = resultOf(facts, channel_ty)
+  ty = facts.types.get(id) ?: tyNever()
+  mark = l.values
+  value_id = node.kids.get(1) ?: -1
+  kids = if m == "send": [receiver_id, value_id] else: [receiver_id]
+  operands = lowerOperands(mut l, f, kids)!
+  handle = operands.get(0) ?: nothing()
+  done = now l.value()
+  let out = nothing()
+  if m == "close":
+    now l.add(codegen.Call(dst: done, callee: callee, args: [handle]))
+  elif m == "send":
+    slot = areaFor(mut l, facts, element)
+    value_ty = facts.types.get(value_id) ?: element
+    value = operands.get(1) ?: nothing()
+    storeInto(mut l, facts, slot, 0, element, value, value_ty)!
+    // The value moves to the channel with references of its own; a send
+    // that a closed channel refuses releases them. An error member boxed
+    // as its family keeps them as lower_families.lsc's `keepConverted` says.
+    keepConverted(mut l, facts, isFresh(l, value_id), slot, 0, element, value, value_ty)
+    now l.add(codegen.Call(dst: done, callee: callee, args: [handle, slot]))
+    if holdsBuffer(facts, element):
+      sent = now l.fresh()
+      now l.add(codegen.Branch(cond: done, label: sent, when: true))
+      releaseRefs(mut l, facts, slot, element)
+      now l.add(codegen.Place(label: sent))
+    u = areaFor(mut l, facts, ty)
+    tag = now l.value()
+    sent = lit(memberIndex(facts, ty, tyNull()))
+    closed = lit(memberNamed(facts, ty, "ChannelClosed"))
+    now l.add(codegen.Select(dst: tag, cond: done, a: sent, b: closed))
+    now l.add(codegen.Store(addr: u, offset: 0, value: tag, width: tagStoreWidth()))
+    now out = u
+  else:
+    slot = areaFor(mut l, facts, element)
+    now l.add(codegen.Call(dst: done, callee: callee, args: [handle, slot]))
+    u = areaFor(mut l, facts, ty)
+    absent = now l.fresh()
+    end = now l.fresh()
+    now l.add(codegen.Branch(cond: done, label: absent, when: false))
+    storeInto(mut l, facts, u, 0, ty, loadFrom(mut l, facts, slot, 0, element), element)!
+    now l.add(codegen.Jump(label: end))
+    now l.add(codegen.Place(label: absent))
+    storeInto(mut l, facts, u, 0, ty, nothing(), tyNull())!
+    now l.add(codegen.Place(label: end))
+    now out = u
+  if isFresh(l, receiver_id): countHandle(mut l, handle, -1)
+  settle(mut l, mark, out)
+
+// S1-12: `ch.receive(timeout_ms: t)`, `ch.tryReceive()` and
+// `ch.trySend(v)`, method node `id` on a channel of type
+// `channel_ty`, through the channels unit's
+// `lsc.channel_receive_until`, `lsc.channel_try_receive` and
+// `lsc.channel_try_send`. Each answers a number (`channel_outcome`):
+// 1, a value, or true for a send; 0, null, or false for a send; any
+// other, `TimedOut` for the timed receive and `ChannelClosed` for
+// the others. A try-send's value moves to the channel only on 1;
+// otherwise its references are released, as a refused send's are.
+fn lowerChannelAnswer(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+  channel_ty: int
+) -> codegen.Operand | codegen.CodegenError:
+  m = node.text
+  let symbol = "lsc.channel_try_send"
+  if m == "receive": now symbol = "lsc.channel_receive_until"
+  if m == "tryReceive": now symbol = "lsc.channel_try_receive"
+  callee = taskExport(l, symbol)!
+  element = resultOf(facts, channel_ty)
+  ty = facts.types.get(id) ?: tyNever()
+  sends = m == "trySend"
+  mark = l.values
+  receiver_id = node.kids.get(0) ?: -1
+  value_id = node.kids.get(1) ?: -1
+  kids = if m == "tryReceive": [receiver_id] else: [receiver_id, value_id]
+  operands = lowerOperands(mut l, f, kids)!
+  handle = operands.get(0) ?: nothing()
+  slot = areaFor(mut l, facts, element)
+  got = now l.value()
+  if sends:
+    value_ty = facts.types.get(value_id) ?: element
+    value = operands.get(1) ?: nothing()
+    storeInto(mut l, facts, slot, 0, element, value, value_ty)!
+    // An error member boxed as its family (lower_families.lsc).
+    keepConverted(mut l, facts, isFresh(l, value_id), slot, 0, element, value, value_ty)
+    now l.add(codegen.Call(dst: got, callee: callee, args: [handle, slot]))
+    if holdsBuffer(facts, element):
+      moved = now l.fresh()
+      taken = compared(mut l, "==", got, lit(1))
+      now l.add(codegen.Branch(cond: taken, label: moved, when: true))
+      releaseRefs(mut l, facts, slot, element)
+      now l.add(codegen.Place(label: moved))
+  elif m == "receive":
+    ms = operands.get(1) ?: lit(0)
+    now l.add(codegen.Call(dst: got, callee: callee, args: [handle, slot, ms]))
+  else:
+    now l.add(codegen.Call(dst: got, callee: callee, args: [handle, slot]))
+  u = areaFor(mut l, facts, ty)
+  first = now l.fresh()
+  empty = now l.fresh()
+  end = now l.fresh()
+  one = compared(mut l, "==", got, lit(1))
+  now l.add(codegen.Branch(cond: one, label: first, when: true))
+  zero = compared(mut l, "==", got, lit(0))
+  now l.add(codegen.Branch(cond: zero, label: empty, when: true))
+  if m == "receive":
+    // `TimedOutError()`: its message is "timed out".
+    timed_out = (
+      waitErrorType(facts, ty, "TimedOutError")
+      ?: return codegen.missing("the `TimedOutError` of a timed receive")
+    )
+    e = areaFor(mut l, facts, timed_out)
+    builtinDefaults(mut l, facts, e, timed_out, [])!
+    storeInto(mut l, facts, u, 0, ty, e, timed_out)!
+  else:
+    closed = lit(memberNamed(facts, ty, "ChannelClosed"))
+    now l.add(codegen.Store(addr: u, offset: 0, value: closed, width: tagStoreWidth()))
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: first))
+  if sends:
+    storeInto(mut l, facts, u, 0, ty, lit(1), tyBool())!
+  else:
+    storeInto(mut l, facts, u, 0, ty, loadFrom(mut l, facts, slot, 0, element), element)!
+  now l.add(codegen.Jump(label: end))
+  now l.add(codegen.Place(label: empty))
+  if sends:
+    storeInto(mut l, facts, u, 0, ty, lit(0), tyBool())!
+  else:
+    storeInto(mut l, facts, u, 0, ty, nothing(), tyNull())!
+  now l.add(codegen.Place(label: end))
+  if isFresh(l, receiver_id): countHandle(mut l, handle, -1)
+  settle(mut l, mark, u)
+
+// The exports of runtime unit `name` that `program`'s task and channel
+// forms call (`taskSymbols`): the tasks unit's or the channels unit's
+// (units.lsc, `wantedExports`).
+fn taskUnitExports(program: Program, facts: TypeFacts, name: str) -> List<str>:
+  taskUnitSymbols(taskSymbols(program, facts), name)
+
+// Those of `symbols`, `taskSymbols`' exports, that runtime unit `name`
+// exports, in order.
+fn taskUnitSymbols(symbols: List<str>, name: str) -> List<str>:
+  mut out: List<str> = []
+  for symbol in symbols:
+    if taskSymbolUnit(symbol) == name: now out.push(symbol)
+  out
+
+// The runtime unit that exports `symbol`, one of `taskSymbols`.
+fn taskSymbolUnit(symbol: str) -> str:
+  if symbol.startsWith("lsc.channel_") or symbol == "lsc.select": return "channels"
+  if symbol.startsWith("lsc.semaphore_") or symbol == "lsc.ticker_new": return "channels"
+  if symbol == "lsc.permit_mark" or symbol == "lsc.permits_to": return "channels"
+  "tasks"
+
+// S2-18: the channels unit's exports that a node the checker resolved to
+// `resolved` calls (lower_select.lsc): `Semaphore(permits: n)`,
+// `clock.tickerMs(n)`, a Ticker's `next` and a Semaphore's methods, and,
+// where a call takes or releases a permit, its marks.
+fn tickerSemaphoreSymbols(resolved: str) -> List<str>:
+  if resolved == "SemaphoreNew": return ["lsc.semaphore_new"]
+  if resolved == "Capability|TickerMs": return ["lsc.ticker_new"]
+  if resolved == "TickerNext": return ["lsc.select"]
+  if resolved == "SemaphoreAcquire": return ["lsc.select", "lsc.permit_mark", "lsc.permits_to"]
+  if resolved == "SemaphoreTryAcquire":
+    return ["lsc.semaphore_try_acquire", "lsc.permit_mark", "lsc.permits_to"]
+  if resolved == "SemaphoreRelease":
+    return ["lsc.semaphore_release", "lsc.permit_mark", "lsc.permits_to"]
+  []
+
+// `xs.parallelMap(f)`, `parallelMap` node `id`: `xs.map(f)` in at most 16
+// tasks, each over a range of the list, joined before the new list is
+// read. The tasks share the list, the closure and the
+// new list's buffer, which this task holds until it
+// joins them; what their elements and captures hold, the
+// tasks count in atomic steps (`countBuffer`). Each
+// task's packet holds the list's buffer, the new buffer,
+// the closure's code and environment, and its range.
+fn lowerParallelMap(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  spawn = taskExport(l, "lsc_task_spawn")!
+  marked = taskExport(l, "lsc_task_mark")!
+  join = taskExport(l, "lsc_task_join")!
+  shape = parallelShape(facts, id, node)!
+  mark = l.values
+  v = areaFor(mut l, facts, facts.types.get(id) ?: tyNever())
+  list = lowerNode(mut l, f, node.kids.get(0) ?: -1)!
+  closure = lowerNode(mut l, f, node.kids.get(1) ?: -1)!
+  source = now l.value()
+  length = now l.value()
+  now l.add(codegen.Load(dst: source, addr: list, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Load(dst: length, addr: list, offset: 8, width: 8, signed: false))
+  bytes = temp(mut l, "*", length, lit(sizeOf(facts, shape.produced)))
+  buffer = now l.value()
+  now l.add(
+    codegen.Call(dst: buffer, callee: l.helpers.add(allocHelper(), saturate), args: [bytes])
+  )
+  marker = now l.value()
+  now l.add(codegen.Call(dst: marker, callee: marked, args: []))
+  rounded = temp(mut l, "+", length, lit(15))
+  chunk = temp(mut l, "/u", rounded, lit(16))
+  first = now l.value()
+  now l.add(codegen.Copy(dst: first, src: lit(0)))
+  top = now l.fresh()
+  done = now l.fresh()
+  now l.add(codegen.Place(label: top))
+  turn = l.values
+  more = compared(mut l, "<u", first, length)
+  now l.add(codegen.Branch(cond: more, label: done, when: false))
+  next = temp(mut l, "+", first, chunk)
+  last = now l.value()
+  beyond = compared(mut l, ">u", next, length)
+  now l.add(codegen.Select(dst: last, cond: beyond, a: length, b: next))
+  packet = now l.value()
+  now l.add(
+    codegen.Call(dst: packet, callee: l.helpers.add(allocHelper(), saturate), args: [lit(48)])
+  )
+  code = now l.value()
+  environment = now l.value()
+  now l.add(codegen.Load(dst: code, addr: closure, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Load(dst: environment, addr: closure, offset: 8, width: 8, signed: false))
+  let at = headerBytes()
+  for word in [source, buffer, code, environment, first, last]:
+    now l.add(codegen.Store(addr: packet, offset: at, value: word, width: 8))
+    now at = at.add(8, saturate)
+  run = now l.value()
+  now l.add(codegen.FuncAddr(dst: run, callee: madeFunction(mut l, "parallel.run", id)))
+  drop = now l.value()
+  now l.add(codegen.FuncAddr(dst: drop, callee: madeFunction(mut l, "task.drop", -1)))
+  handle = now l.value()
+  now l.add(codegen.Call(dst: handle, callee: spawn, args: [run, packet, drop]))
+  countHandle(mut l, handle, -1)
+  now l.add(codegen.Copy(dst: first, src: last))
+  now l.release(turn)
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: done))
+  joined = now l.value()
+  now l.add(codegen.Call(dst: joined, callee: join, args: [marker]))
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: length, width: 8))
+  setDrops(mut l, facts, buffer, shape.produced)
+  now l.add(codegen.Store(addr: v, offset: 0, value: buffer, width: 8))
+  now l.add(codegen.Store(addr: v, offset: 8, value: length, width: 8))
+  now l.release(v.add(1, saturate))
+  v
+
+// The types of `parallelMap` node `id`: its list's elements, its
+// results, and its closure's function; or why lsc2 cannot run it in
+// tasks yet. A `?.` call's, `xs?.parallelMap(f)` of a `List<T> | null`, are
+// its method call's: `lowerOptionalCall` (lower_typed.lsc) lowers that
+// with the list's type without null and the call's own result
+// (`TypeFacts.optional`), but the workers' functions (`lowerParallelRun`,
+// `lowerParallelPull`) are made later, from the program's facts, whose
+// types of the list and the call hold null, and from the `?.` node. So the
+// list's type is read without null (`methodReceiverType`) and the result's
+// as the call's own. Before, once the program linked the tasks unit for
+// it (`taskSymbols`), the workers read the list's elements as `T | null`'s
+// and stored results of the wrong type: `xs?.parallelMap(f)` crashed
+// (SIGSEGV), and with `limit:` gave garbage (our probes, Nov 13
+// 2026; optional-calls-like-methods.lsc).
+struct ParallelShape:
+  element: int
+  produced: int
+  frame: ClosureFrame
+
+fn parallelShape(facts: TypeFacts, id: int, node: Node) -> ParallelShape | codegen.CodegenError:
+  element = listElementOf(facts, methodReceiverType(facts, node) ?: tyNever())
+  result = if node.kind == "optional-method-call": facts.optional.get(id) else: facts.types.get(id)
+  produced = listElementOf(facts, result ?: tyNever())
+  closure = facts.types.get(node.kids.get(1) ?: -1) ?: tyNever()
+  ParallelShape(element: element, produced: produced, frame: frameOfClosure(facts, closure)!)
+
+// The run function of `parallelMap` node `id`, made function `index`: the
+// closure of each element of its packet's range, each result at its place
+// in the new buffer (lower_closures.lsc, `mapRange`).
+fn lowerParallelRun(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  id: int
+) -> null | codegen.CodegenError:
+  node = l.nodes.get(id) ?: return codegen.missing("a `parallelMap`")
+  shape = parallelShape(facts, id, node)!
+  params = 1
+  startMade(mut l, index, params)
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  openTasks(mut l)!
+  // The packet is slot 0.
+  mut words: List<codegen.Operand> = []
+  let at = headerBytes()
+  while words.length() < 6:
+    word = now l.value()
+    now l.add(codegen.Load(dst: word, addr: 0, offset: at, width: 8, signed: false))
+    now words.push(word)
+    now at = at.add(8, saturate)
+  mapRange(
+    mut l
+    facts
+    MapRange(
+      source: words.get(0) ?: nothing()
+      buffer: words.get(1) ?: nothing()
+      code: words.get(2) ?: nothing()
+      environment: words.get(3) ?: nothing()
+      from: words.get(4) ?: nothing()
+      to: words.get(5) ?: nothing()
+      element: shape.element
+      produced: shape.produced
+      frame: shape.frame
+      count: -1
+    )
+  )!
+  joinTasks(mut l, 0)
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, params, enter)
+
+// S2-18: `xs.parallelMap(f, limit: n)`, `$parallelMap:limit` node `id`:
+// `min(n, length)` tasks, the workers, each take the next element's
+// index from a shared counter and store the closure's result at its
+// place in the new list, until none is left or the worker must stop
+// (`lowerParallelPull`). The new list's bytes start as zeros, so a stop
+// leaves it whole, with a zero value where no call ran, and the check
+// after the call releases it. As in `lowerParallelMap`, this task holds
+// the list, the closure and the new buffer until it joins the workers,
+// and a stop of this task asks them to stop too. The counter is a block
+// of its own, released after the join. Each worker's packet holds the
+// list's buffer, the new buffer, the closure's code and environment,
+// the length and the counter's address.
+fn lowerParallelMapLimit(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  spawn = taskExport(l, "lsc_task_spawn")!
+  marked = taskExport(l, "lsc_task_mark")!
+  join = taskExport(l, "lsc_task_join")!
+  shape = parallelShape(facts, id, node)!
+  v = areaFor(mut l, facts, facts.types.get(id) ?: tyNever())
+  list = lowerNode(mut l, f, node.kids.get(0) ?: -1)!
+  closure = lowerNode(mut l, f, node.kids.get(1) ?: -1)!
+  limit_id = node.kids.get(2) ?: -1
+  given = lowerNode(mut l, f, limit_id)!
+  limit = coerce(mut l, facts, given, facts.types.get(limit_id) ?: tyInt(), tyInt())!
+  source = now l.value()
+  length = now l.value()
+  now l.add(codegen.Load(dst: source, addr: list, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Load(dst: length, addr: list, offset: 8, width: 8, signed: false))
+  bytes = temp(mut l, "*", length, lit(sizeOf(facts, shape.produced)))
+  buffer = now l.value()
+  now l.add(
+    codegen.Call(dst: buffer, callee: l.helpers.add(allocHelper(), saturate), args: [bytes])
+  )
+  zeroBytesAfter(mut l, buffer, bytes)
+  counter = now l.value()
+  now l.add(
+    codegen.Call(dst: counter, callee: l.helpers.add(allocHelper(), saturate), args: [lit(8)])
+  )
+  now l.add(codegen.Store(addr: counter, offset: headerBytes(), value: lit(0), width: 8))
+  next = temp(mut l, "+", counter, lit(headerBytes()))
+  fewer = compared(mut l, "<u", limit, length)
+  workers = now l.value()
+  now l.add(codegen.Select(dst: workers, cond: fewer, a: limit, b: length))
+  marker = now l.value()
+  now l.add(codegen.Call(dst: marker, callee: marked, args: []))
+  w = now l.value()
+  now l.add(codegen.Copy(dst: w, src: lit(0)))
+  top = now l.fresh()
+  done = now l.fresh()
+  now l.add(codegen.Place(label: top))
+  turn = l.values
+  more = compared(mut l, "<u", w, workers)
+  now l.add(codegen.Branch(cond: more, label: done, when: false))
+  packet = now l.value()
+  now l.add(
+    codegen.Call(dst: packet, callee: l.helpers.add(allocHelper(), saturate), args: [lit(48)])
+  )
+  code = now l.value()
+  environment = now l.value()
+  now l.add(codegen.Load(dst: code, addr: closure, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Load(dst: environment, addr: closure, offset: 8, width: 8, signed: false))
+  let at = headerBytes()
+  for word in [source, buffer, code, environment, length, next]:
+    now l.add(codegen.Store(addr: packet, offset: at, value: word, width: 8))
+    now at = at.add(8, saturate)
+  run = now l.value()
+  now l.add(codegen.FuncAddr(dst: run, callee: madeFunction(mut l, "parallel.pull", id)))
+  drop = now l.value()
+  now l.add(codegen.FuncAddr(dst: drop, callee: madeFunction(mut l, "task.drop", -1)))
+  handle = now l.value()
+  now l.add(codegen.Call(dst: handle, callee: spawn, args: [run, packet, drop]))
+  countHandle(mut l, handle, -1)
+  now l.add(codegen.Arith(dst: w, op: "+", a: w, b: lit(1)))
+  now l.release(turn)
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: done))
+  joined = now l.value()
+  now l.add(codegen.Call(dst: joined, callee: join, args: [marker]))
+  releaseBuffer(mut l, counter)
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: length, width: 8))
+  setDrops(mut l, facts, buffer, shape.produced)
+  now l.add(codegen.Store(addr: v, offset: 0, value: buffer, width: 8))
+  now l.add(codegen.Store(addr: v, offset: 8, value: length, width: 8))
+  now l.release(v.add(1, saturate))
+  v
+
+// The `bytes` bytes of `buffer` after its header become zeros: 8 at a
+// time, then one at a time (`lowerParallelMapLimit`).
+fn zeroBytesAfter(mut l: Lowering, buffer: codegen.Operand, bytes: codegen.Operand):
+  mark = l.values
+  at = temp(mut l, "+", buffer, lit(headerBytes()))
+  end = temp(mut l, "+", at, bytes)
+  // `at` is a heap address, far above 7, so `end - 7` cannot wrap.
+  words_end = temp(mut l, "-", end, lit(7))
+  words = now l.fresh()
+  tail = now l.fresh()
+  done = now l.fresh()
+  now l.add(codegen.Place(label: words))
+  turn = l.values
+  whole = compared(mut l, "<u", at, words_end)
+  now l.add(codegen.Branch(cond: whole, label: tail, when: false))
+  now l.add(codegen.Store(addr: at, offset: 0, value: lit(0), width: 8))
+  now l.add(codegen.Arith(dst: at, op: "+", a: at, b: lit(8)))
+  now l.release(turn)
+  now l.add(codegen.Jump(label: words))
+  now l.add(codegen.Place(label: tail))
+  left = compared(mut l, "<u", at, end)
+  now l.add(codegen.Branch(cond: left, label: done, when: false))
+  now l.add(codegen.Store(addr: at, offset: 0, value: lit(0), width: 1))
+  now l.add(codegen.Arith(dst: at, op: "+", a: at, b: lit(1)))
+  now l.release(turn)
+  now l.add(codegen.Jump(label: tail))
+  now l.add(codegen.Place(label: done))
+  now l.release(mark)
+
+// The worker of `$parallelMap:limit` node `id`, made function `index`
+// (`lowerParallelMapLimit`): until its task must stop, it takes the next
+// index from the counter in its packet and, while that is below the
+// length, stores the closure's result for that element at its place in
+// the new buffer (lower_closures.lsc, `mapAt`).
+fn lowerParallelPull(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  id: int
+) -> null | codegen.CodegenError:
+  node = l.nodes.get(id) ?: return codegen.missing("a `parallelMap` with `limit:`")
+  shape = parallelShape(facts, id, node)!
+  params = 1
+  startMade(mut l, index, params)
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  openTasks(mut l)!
+  // The packet is slot 0.
+  mut words: List<codegen.Operand> = []
+  let at = headerBytes()
+  while words.length() < 6:
+    word = now l.value()
+    now l.add(codegen.Load(dst: word, addr: 0, offset: at, width: 8, signed: false))
+    now words.push(word)
+    now at = at.add(8, saturate)
+  length = words.get(4) ?: nothing()
+  range = MapRange(
+    source: words.get(0) ?: nothing()
+    buffer: words.get(1) ?: nothing()
+    code: words.get(2) ?: nothing()
+    environment: words.get(3) ?: nothing()
+    from: lit(0)
+    to: length
+    element: shape.element
+    produced: shape.produced
+    frame: shape.frame
+    count: -1
+  )
+  top = now l.fresh()
+  done = now l.fresh()
+  now l.add(codegen.Place(label: top))
+  turn = l.values
+  // A worker asked to stop, before it ran or after a call, takes no more
+  // elements.
+  stopTo(mut l, done)
+  i = now l.value()
+  now l.add(
+    codegen.AtomicUpdate(dst: i, op: "+", addr: words.get(5) ?: nothing(), value: lit(1), width: 8)
+  )
+  more = compared(mut l, "<u", i, length)
+  now l.add(codegen.Branch(cond: more, label: done, when: false))
+  mapAt(mut l, facts, range, i)!
+  now l.release(turn)
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: done))
+  joinTasks(mut l, 0)
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, params, enter)
+
+// Whether method node `node` is a `parallelMap` that maps a list in tasks
+// (`lowerParallelMap`), with or without `limit:` (`lowerParallelMapLimit`);
+// or `?.` node `node` is, by its receiver's type without null
+// (`taskSymbols`).
+fn mapsInTasks(facts: TypeFacts, node: Node) -> bool:
+  if node.text != "parallelMap" and node.text != "$parallelMap:limit": return false
+  receiver = methodReceiverType(facts, node) ?: return false
+  kindOf(facts, receiver) == "List"

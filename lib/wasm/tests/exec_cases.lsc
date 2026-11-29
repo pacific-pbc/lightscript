@@ -1,0 +1,1373 @@
+import testing.{expect, expectEqual, Failure}
+import wasm
+
+// The interpreter's own cases, on hand-encoded modules: a constant, a
+// loop, deep recursion, fuel, and a call out to the embedder.
+
+// The outcome of calling export `name` of `bytes` with `args`, as text:
+// `[v, ...]`, `trap: <message>`, `fuel`, `host <module>.<name>` or the
+// error that stopped it before the call.
+fn outcomeText(o: wasm.Outcome) -> str:
+  if o:
+    | is wasm.Returned: "[" + o.values.map(v => v.text()).join(", ") + "]"
+    | is wasm.Trapped: "trap: " + o.message
+    | is wasm.OutOfFuel: "fuel"
+    | is wasm.HostCall: "host " + o.module + "." + o.name
+
+fn runExport(bytes: Bytes, name: str, args: List<int64>, fuel: int) -> str:
+  m = wasm.decode(bytes)
+  if m is wasm.DecodeError: return "decode: " + m.message
+  v = wasm.validate(m)
+  if v is wasm.ValidationError: return "invalid: " + v.message
+  mut store = wasm.Store()
+  inst = wasm.instantiate(mut store, m, [])
+  if inst is wasm.LinkError: return "link: " + inst.message
+  if inst is wasm.Trapped: return "start trap: " + inst.message
+  ex = store.export(inst, name) ?: return "no export " + name
+  outcomeText(wasm.invoke(mut store, ex.address, args, fuel))
+
+fn module(types: str, funcs: str, body_section: str) -> Bytes:
+  (
+    Bytes.fromHex("0061736d01000000" + types + funcs + "070501016600" + "00" + body_section)
+    ?: Bytes()
+  )
+
+fn execCases() -> null | Failure:
+  // (func (export "f") (result i32) (i32.const 42))
+  expectEqual(
+    runExport(module("010501600001" + "7f", "03020100", "0a06010400412a0b"), "f", [], 100)
+    "[42]"
+  )!
+  // (func (export "f") (param i32) (result i32) (local i32): sum 1..n
+  // in a block and loop with br_if.
+  sum = module(
+    "01060160017f017f"
+    "03020100",
+    (
+      "0a23"
+      + "0121"
+      + "01017f"
+      + "02400340"
+      + "2000450d01"
+      + "200120006a2101"
+      + "200041016b2100"
+      + "0c00"
+      + "0b0b"
+      + "2001"
+      + "0b"
+    )
+  )
+  expectEqual(runExport(sum, "f", [10], 10_000), "[55]")!
+  expectEqual(runExport(sum, "f", [0], 10_000), "[0]")!
+  // Out of fuel: the loop wants about 11 instructions a round.
+  expectEqual(runExport(sum, "f", [1000], 100), "fuel")!
+  // (func $f (result i32) (call $f)): the call stack runs out, as a trap.
+  expectEqual(
+    runExport(module("010501600001" + "7f", "03020100", "0a0601040010000b"), "f", [], 10_000_000)
+    "trap: call stack exhausted"
+  )!
+  // i32.div_s by zero, and unreachable.
+  expectEqual(
+    runExport(module("010501600001" + "7f", "03020100", "0a09010700410141006d0b"), "f", [], 100)
+    "trap: integer divide by zero"
+  )!
+  expectEqual(
+    runExport(module("010401600000", "03020100", "0a050103" + "00000b"), "f", [], 100)
+    "trap: unreachable"
+  )!
+  // A table of 2,000,000 elements, past the store's default limit of a
+  // million: refused at link time, never allocated.
+  big_table = Bytes.fromHex("0061736d01000000" + "040601700080897a") ?: Bytes()
+  expectEqual(runExport(big_table, "f", [], 100), "link: table size is past the store's limit")!
+  null
+
+// Fuel spent, then resumed until the call ends.
+fn resumeCases() -> null | Failure:
+  bytes = module(
+    "01060160017f017f"
+    "03020100",
+    (
+      "0a23"
+      + "0121"
+      + "01017f"
+      + "02400340"
+      + "2000450d01"
+      + "200120006a2101"
+      + "200041016b2100"
+      + "0c00"
+      + "0b0b"
+      + "2001"
+      + "0b"
+    )
+  )
+  m = wasm.decode(bytes)
+  if m is wasm.Module:
+    mut store = wasm.Store()
+    inst = wasm.instantiate(mut store, m, [])
+    if inst is int:
+      ex = store.export(inst, "f")
+      if ex is wasm.Extern:
+        let o = wasm.invoke(mut store, ex.address, [100], 50)
+        let rounds = 0
+        while o is wasm.OutOfFuel and rounds < 1000:
+          now o = wasm.resume(mut store, 50)
+          now rounds = rounds + 1
+        expectEqual(outcomeText(o), "[5050]")!
+        expect(rounds > 10, "it took more than 10 rounds")!
+        return null
+  expect(false, "the module didn't load")
+
+// The outcome of export `name` of a text module, as `runExport` gives it.
+fn runText(text: str, name: str, args: List<int64>) -> str:
+  b = wasm.assemble(text)
+  if b is wasm.TextError: return "text: " + b.message
+  runExport(b, name, args, 1_000_000)
+
+// `depth` nested blocks around a constant.
+fn nested(depth: int in 0..10000) -> str:
+  mut open = Bytes()
+  mut close = Bytes()
+  let i = 0
+  while i < depth:
+    now open.pushUtf8("(block ")
+    now close.pushUtf8(")")
+    now i = i + 1
+  "(module (func (export \"f\") (result i32) " +
+  (open.text() catch "") +
+  (close.text() catch "") +
+  " (i32.const 5)))"
+
+// Hardening cases: a reference local starts as null, a host answer must
+// have the callee's arity, and the text parser bounds its nesting.
+fn hardeningCases() -> null | Failure:
+  // A funcref local that was never set is null, not function 0.
+  refs = "(module (type $t (func (result i32))) (table 1 funcref) (func $a (type $t) (i32.const 7)) (func (export \"f\") (result i32) (local funcref) (table.set 0 (i32.const 0) (local.get 0)) (call_indirect (type $t) (i32.const 0))))"
+  expectEqual(runText(refs, "f", []), "trap: uninitialized element")!
+  expectEqual(runText(nested(240), "f", []), "[5]")!
+  expectEqual(runText(nested(260), "f", []), "text: nesting too deep")!
+  // A host function that should give an i32, answered with nothing.
+  host = wasm.assemble(
+    "(module (import \"env\" \"g\" (func $g (result i32))) (func (export \"f\") (result i32) (call $g)))"
+  )
+  if host is Bytes:
+    m = wasm.decode(host)
+    if m is wasm.Module:
+      mut store = wasm.Store()
+      g = now store.hostFunc(wasm.FuncType(params: [], results: [wasm.i32_type]), "env", "g")
+      inst = wasm.instantiate(mut store, m, [wasm.Extern(kind: wasm.func_kind, address: g)])
+      if inst is int:
+        f = store.export(inst, "f")
+        if f is wasm.Extern:
+          first = wasm.invoke(mut store, f.address, [], 1000)
+          expectEqual(outcomeText(first), "host env.g")!
+          expectEqual(
+            outcomeText(wasm.answer(mut store, [], 1000))
+            "trap: the host answered with the wrong number of results"
+          )!
+          again = wasm.invoke(mut store, f.address, [], 1000)
+          expectEqual(outcomeText(again), "host env.g")!
+          expectEqual(outcomeText(wasm.answer(mut store, [41], 1000)), "[41]")!
+          return null
+  expect(false, "the host module didn't load")
+
+// A binary module containing one function with 2^doublings i32 results
+// and an unreachable body.
+fn finalEndResults(doublings: int in 0..30) -> Bytes:
+  mut results = Bytes()
+  now results.push(0x7f)
+  let i = 0
+  while i < doublings:
+    half = results
+    now results.append(half)
+    now i = i + 1
+  mut types = Bytes()
+  now types.push(1)
+  now types.push(0x60)
+  now types.push(0)
+  now types.pushVarint(uint64(results.length()))
+  now types.append(results)
+  mut m = Bytes.fromHex("0061736d01000000") ?: Bytes()
+  now m.push(0x01)
+  now m.pushVarint(uint64(types.length()))
+  now m.append(types)
+  now m.append(Bytes.fromHex("03020100" + "0a05010300000b") ?: Bytes())
+  m
+
+// A function of `depth` nested empty blocks, in binary: the validator and
+// the loader must take it in linear time (a copy of the control stack per
+// block made it quadratic).
+fn deepBlocks(depth: int in 0..1000000) -> Bytes:
+  mut body = Bytes()
+  now body.push(0)
+  let i = 0
+  while i < depth:
+    now body.push(0x02)
+    now body.push(0x40)
+    now i = i + 1
+  let j = 0
+  while j <= depth:
+    now body.push(0x0b)
+    now j = j + 1
+  mut code = Bytes()
+  now code.push(1)
+  now code.pushVarint(uint64(body.length()))
+  now code.append(body)
+  mut m = (
+    Bytes.fromHex("0061736d01000000" + "010401600000" + "03020100" + "070501016600" + "00")
+    ?: Bytes()
+  )
+  now m.push(0x0a)
+  now m.pushVarint(uint64(code.length()))
+  now m.append(code)
+  m
+
+// More hardening cases: work that must stay linear, and a call's state kept
+// across a host call.
+fn budgetCases() -> null | Failure:
+  expectEqual(runExport(deepBlocks(50_000), "f", [], 1_000_000), "[]")!
+  // This native case performs 10,000 one-element copies inside a
+  // million-element table and expects completion within 1,000,000 fuel;
+  // main skips it on JavaScript targets.
+  copies = "(module (table 1000000 funcref) (func (export \"f\") (local i32) (loop (table.copy (i32.const 0) (i32.const 1) (i32.const 1)) (local.set 0 (i32.add (local.get 0) (i32.const 1))) (br_if 0 (i32.lt_u (local.get 0) (i32.const 10000))))))"
+  want_copies = if wasm.copiesOnWrite(): "fuel" else: "[]"
+  expectEqual(runText(copies, "f", []), want_copies)!
+  // A global and a memory write before a host call are there after it.
+  kept = wasm.assemble(
+    "(module (import \"env\" \"g\" (func $g)) (memory 1) (global $x (mut i32) (i32.const 0)) (func (export \"f\") (result i32) (global.set $x (i32.const 5)) (i32.store (i32.const 8) (i32.const 7)) (call $g) (i32.add (global.get $x) (i32.load (i32.const 8)))))"
+  )
+  if kept is Bytes:
+    m = wasm.decode(kept)
+    if m is wasm.Module:
+      mut store = wasm.Store()
+      g = now store.hostFunc(wasm.FuncType(params: [], results: []), "env", "g")
+      inst = wasm.instantiate(mut store, m, [wasm.Extern(kind: wasm.func_kind, address: g)])
+      if inst is int:
+        f = store.export(inst, "f")
+        if f is wasm.Extern:
+          expectEqual(outcomeText(wasm.invoke(mut store, f.address, [], 1_000_000)), "host env.g")!
+          expectEqual(outcomeText(wasm.answer(mut store, [], 1_000_000)), "[12]")!
+          return null
+  expect(false, "the module didn't load")
+
+// Function 0 declares `runs` empty local runs; function 1, exported as
+// "f", calls it in a loop forever.
+fn emptyRuns(runs: int in 0..1000000) -> Bytes:
+  mut callee = Bytes()
+  now callee.pushVarint(uint64(runs))
+  let i = 0
+  while i < runs:
+    now callee.push(0x00)
+    now callee.push(0x7f)
+    now i = i + 1
+  now callee.push(0x0b)
+  caller = Bytes.fromHex("00" + "0340" + "1000" + "0c00" + "0b" + "0b") ?: Bytes()
+  mut code = Bytes()
+  now code.push(2)
+  now code.pushVarint(uint64(callee.length()))
+  now code.append(callee)
+  now code.pushVarint(uint64(caller.length()))
+  now code.append(caller)
+  mut m = (
+    Bytes.fromHex("0061736d01000000" + "010401600000" + "0303020000" + "070501016600" + "01")
+    ?: Bytes()
+  )
+  now m.push(0x0a)
+  now m.pushVarint(uint64(code.length()))
+  now m.append(code)
+  m
+
+// Empty local runs cost nothing per call, and a type declaration takes
+// nothing after its function type.
+fn roundFourCases() -> null | Failure:
+  expectEqual(runExport(emptyRuns(100_000), "f", [], 30_000), "fuel")!
+  expectEqual(runText("(module (type (func) garbage))", "f", []), "text: unexpected token")!
+  null
+
+// An i32 argument is read from its low 32 bits, and a bulk operation's cost
+// is checked before it runs.
+fn roundFiveCases() -> null | Failure:
+  widen = "(module (func (export \"f\") (param i32) (result i64) (i64.extend_i32_s (local.get 0))))"
+  expectEqual(runText(widen, "f", [4294967295]), "[-1]")!
+  // A 1 MiB fill adds 65,536 fuel to its one-instruction charge; with an
+  // initial budget of 10, it waits for the next run, which executes it
+  // first and records the overspend as debt.
+  // This case runs only natively; main returns before it on JavaScript
+  // targets.
+  if wasm.copiesOnWrite():
+    return null
+  fill = wasm.assemble(
+    "(module (memory 16) (func (export \"f\") (drop (i32.const 1)) (memory.fill (i32.const 0) (i32.const 7) (i32.const 1048576))))"
+  )
+  if fill is Bytes:
+    m = wasm.decode(fill)
+    if m is wasm.Module:
+      mut store = wasm.Store()
+      inst = wasm.instantiate(mut store, m, [])
+      if inst is int:
+        f = store.export(inst, "f")
+        if f is wasm.Extern:
+          expectEqual(outcomeText(wasm.invoke(mut store, f.address, [], 10)), "fuel")!
+          // It stopped before the fill with some of its 10 unspent.
+          left_before = store.fuel_left
+          expect(
+            left_before > 0 and left_before < 10
+            f'fuel_left before the fill: ${left_before}'
+          )!
+          // The fill runs, and leaves the run owing about 65,000.
+          expectEqual(outcomeText(wasm.resume(mut store, 100)), "fuel")!
+          expectEqual(store.fuel_debt > 60_000, true)!
+          // A run in debt has none left, never less than none.
+          expectEqual(store.fuel_left, 0)!
+          // A run that pays the debt goes on to the end, and keeps what it
+          // didn't spend of 70,000 in `fuel_left`.
+          expectEqual(outcomeText(wasm.resume(mut store, 70_000)), "[]")!
+          left = store.fuel_left
+          expect(left > 0 and left < 10_000, f'fuel_left after the fill: ${left}')!
+          return null
+  expect(false, "the fill module didn't load")
+
+// Natively, this loop over a 4 MiB memory exhausts the 1,000,000 fuel
+// supplied by runText; each store instruction costs one fuel. Main skips
+// this case on JavaScript targets.
+fn roundSixCases() -> null | Failure:
+  stores = "(module (memory 64) (func (export \"f\") (loop (i32.store8 (i32.const 0) (i32.const 0)) (br 0))))"
+  expectEqual(runText(stores, "f", []), "fuel")!
+  // The locals limit counts the params too: 50,001 params and no locals.
+  mut params = Bytes()
+  let i = 0
+  while i < 50_001:
+    now params.pushUtf8(" i32")
+    now i = i + 1
+  many = wasm.assemble("(module (func (param" + (params.text() catch "") + ")))")
+  if many is Bytes:
+    m = wasm.decode(many)
+    if m is wasm.Module:
+      v = wasm.validate(m)
+      expectEqual(if v is wasm.ValidationError: v.message else: "valid", "too many locals")!
+      return null
+  expect(false, "the params module didn't assemble")!
+  null
+
+// Dropping a segment changes the segment list in place. This native case
+// repeatedly drops segment 0 in a module with 100,000 segments and exhausts
+// the 1,000,000 fuel supplied by runText. Main skips this case on
+// JavaScript targets.
+fn roundSevenCases() -> null | Failure:
+  mut segments = Bytes()
+  let i = 0
+  while i < 100_000:
+    now segments.pushUtf8(" (data \"\")")
+    now i = i + 1
+  drops = (
+    "(module"
+    + (segments.text() catch "")
+    + " (func (export \"f\") (loop (data.drop 0) (br 0))))"
+  )
+  expectEqual(runText(drops, "f", []), "fuel")!
+  null
+
+// `call_indirect` compares interned type ids, so two separately declared
+// types of 1,000 results each still match, in one compare: the recursion
+// goes on (no "indirect call type mismatch") until the call stack runs out.
+fn roundTenCases() -> null | Failure:
+  mut results = Bytes()
+  let i = 0
+  while i < 1000:
+    now results.pushUtf8(" i32")
+    now i = i + 1
+  r = results.text() catch ""
+  big = (
+    "(module (type $a (func (result"
+    + r
+    + "))) (type $b (func (result"
+    + r
+    + "))) (table 1 funcref) (elem (i32.const 0) $f) (func $f (export \"f\") (type $a) (call_indirect (type $b) (i32.const 0))))"
+  )
+  expectEqual(runText(big, "f", []), "trap: call stack exhausted")!
+  null
+
+// The first store of a text module, its instance, and export "f".
+fn loaded(text: str) -> (wasm.Store, int, int) | str:
+  b = wasm.assemble(text)
+  if b is wasm.TextError: return "text: " + b.message
+  m = wasm.decode(b)
+  if m is wasm.DecodeError: return "decode: " + m.message
+  v = wasm.validate(m)
+  if v is wasm.ValidationError: return "invalid: " + v.message
+  mut store = wasm.Store()
+  inst = wasm.instantiate(mut store, m, [])
+  if inst is wasm.LinkError: return "link: " + inst.message
+  if inst is wasm.Trapped: return "trap: " + inst.message
+  f = store.export(inst, "f") ?: return "no export f"
+  (store, inst, f.address)
+
+// Follow-up cases: refusals that change nothing, the host answer and cancel
+// contracts, the first frame's fuel, the validator's operand cap and the
+// spec runner's empty assert_trap. The indexed ref.func refusal is
+// refFuncResultCases, below.
+fn followUpCases() -> null | Failure:
+  // A module refused for its memory budget, or for an import, adds no type
+  // id to the store.
+  big = wasm.decode(
+    wasm.assemble("(module (type (func (result i32))) (memory 4097))") catch Bytes()
+  )
+  if not (big is wasm.Module): return expect(false, "the 4,097-page module didn't decode")
+  if big is wasm.Module:
+    mut store = wasm.Store()
+    before = store.type_keys.length()
+    r = wasm.instantiate(mut store, big, [])
+    expect(r is wasm.LinkError, "a 4,097-page memory is past the default budget")!
+    expectEqual(store.type_keys.length(), before)!
+  imported = wasm.decode(
+    (
+      wasm.assemble(
+        "(module (type (func (result i64))) (import \"env\" \"g\" (func (result i32))))"
+      )
+      catch Bytes()
+    )
+  )
+  if not (imported is wasm.Module): return expect(false, "the import module didn't decode")
+  if imported is wasm.Module:
+    mut store = wasm.Store()
+    g = now store.hostFunc(wasm.FuncType(params: [], results: [wasm.i64_type]), "env", "g")
+    before = store.type_keys.length()
+    r = wasm.instantiate(mut store, imported, [wasm.Extern(kind: wasm.func_kind, address: g)])
+    expect(r is wasm.LinkError, "an import of another type doesn't link")!
+    expectEqual(store.type_keys.length(), before)!
+  // answerTrap on a call waiting for the host: the trap comes back with its
+  // message, and the store takes the next call.
+  waits = wasm.decode(
+    (
+      wasm.assemble(
+        "(module (import \"env\" \"g\" (func $g)) (func (export \"f\") (result i32) (call $g) (i32.const 3)))"
+      )
+      catch Bytes()
+    )
+  )
+  if not (waits is wasm.Module): return expect(false, "the waiting module didn't decode")
+  if waits is wasm.Module:
+    mut store = wasm.Store()
+    g = now store.hostFunc(wasm.FuncType(params: [], results: []), "env", "g")
+    inst = wasm.instantiate(mut store, waits, [wasm.Extern(kind: wasm.func_kind, address: g)])
+    if not (inst is int): return expect(false, "the waiting module didn't link")
+    if inst is int:
+      f = store.export(inst, "f") ?: return expect(false, "no export f")
+      expectEqual(outcomeText(wasm.invoke(mut store, f.address, [], 100)), "host env.g")!
+      expectEqual(
+        outcomeText(wasm.answerTrap(mut store, "the host refused"))
+        "trap: the host refused"
+      )!
+      expectEqual(outcomeText(wasm.invoke(mut store, f.address, [], 100)), "host env.g")!
+      expectEqual(outcomeText(wasm.answer(mut store, [], 100)), "[3]")!
+  // answerTrap: refused on an idle store and on one out of fuel (which then
+  // goes on); the case above takes it on a call waiting for the host.
+  loop_text = "(module (func (export \"f\") (result i32) (local i32) (loop (local.set 0 (i32.add (local.get 0) (i32.const 1))) (br_if 0 (i32.lt_u (local.get 0) (i32.const 100)))) (local.get 0)))"
+  l = loaded(loop_text)
+  if l is str: return expect(false, "the loop module: " + l)
+  (s0, _, f0) = l
+  mut store = s0
+  expectEqual(outcomeText(wasm.answerTrap(mut store, "x")), "trap: no host call to answer")!
+  expectEqual(outcomeText(wasm.invoke(mut store, f0, [], 50)), "fuel")!
+  expectEqual(outcomeText(wasm.answerTrap(mut store, "x")), "trap: no host call to answer")!
+  let o = wasm.resume(mut store, 50)
+  let rounds = 0
+  while o is wasm.OutOfFuel and rounds < 100:
+    now o = wasm.resume(mut store, 50)
+    now rounds = rounds + 1
+  expectEqual(outcomeText(o), "[100]")!
+  // cancel: drops the call and its stack, keeps the debt.
+  expectEqual(outcomeText(wasm.invoke(mut store, f0, [], 50)), "fuel")!
+  now store.fuel_debt = 7
+  wasm.cancel(mut store)
+  expectEqual(store.stack.length(), 0)!
+  expectEqual(store.fuel_debt, 7)!
+  expect(not store.running, "cancel ends the call")!
+  // The first frame's operand room costs fuel: 400 values on the stack at
+  // once cost about 25 before the first instruction, so 10 fuel runs none.
+  mut pushes = Bytes()
+  let i = 0
+  while i < 400:
+    now pushes.pushUtf8(" (i32.const 1)")
+    now i = i + 1
+  mut drops = Bytes()
+  let j = 0
+  while j < 400:
+    now drops.pushUtf8(" (drop)")
+    now j = j + 1
+  wide = loaded(
+    "(module (func (export \"f\")" + (pushes.text() catch "") + (drops.text() catch "") + "))"
+  )
+  if wide is str: return expect(false, "the wide module: " + wide)
+  (s1, _, f1) = wide
+  mut wide_store = s1
+  expectEqual(outcomeText(wasm.invoke(mut wide_store, f1, [], 10)), "fuel")!
+  expectEqual(wide_store.pc, 0)!
+  // The validator's operand cap: a call of 7,000 results made 600 times.
+  mut results = Bytes()
+  let k = 0
+  while k < 7000:
+    now results.pushUtf8(" i32")
+    now k = k + 1
+  mut calls = Bytes()
+  let c = 0
+  while c < 600:
+    now calls.pushUtf8(" (call $g)")
+    now c = c + 1
+  many = (
+    "(module (type $t (func (result"
+    + (results.text() catch "")
+    + "))) (func $g (type $t) (unreachable)) (func"
+    + (calls.text() catch "")
+    + " (unreachable)))"
+  )
+  mm = wasm.decode(wasm.assemble(many) catch Bytes())
+  if mm is wasm.Module:
+    v = wasm.validate(mm)
+    expectEqual(
+      if v is wasm.ValidationError: v.message else: "valid"
+      "the module is too large to validate"
+    )!
+  else:
+    return expect(false, "the many-results module didn't decode")
+  // The cap holds at every push: a body whose final `end` would push 4,000,001
+  // results is refused there, with no instruction after it, and before
+  // the results go on the stack.
+  mut wide_results: List<int> = []
+  let r = 0
+  while r < 4_000_001:
+    now wide_results.push(wasm.i32_type)
+    now r = r + 1
+  unreachable_end: List<int64> = [0x00, 0x0b]
+  huge = wasm.Module(
+    types: [wasm.FuncType(params: [], results: wide_results)]
+    imports: []
+    funcs: [wasm.Func(type_index: 0, locals: [], code: unreachable_end, offset: 0)]
+    tables: []
+    memories: []
+    globals: []
+    exports: []
+    start: null
+    elems: []
+    datas: []
+    data_count: null
+    customs: []
+  )
+  hv = wasm.validate(huge)
+  expectEqual(
+    if hv is wasm.ValidationError: hv.message else: "valid"
+    "the module is too large to validate"
+  )!
+  // A single push past the cap is refused too: a block leaves exactly
+  // 4,000,000 results (allowed), and the `i32.const` after it is one too
+  // many. Without the check the body's `end` would say "type mismatch".
+  mut full_results: List<int> = []
+  let q = 0
+  while q < 4_000_000:
+    now full_results.push(wasm.i32_type)
+    now q = q + 1
+  one_more: List<int64> = [0x02, 0, 0x00, 0x0b, 0x41, 0, 0x0b]
+  full = wasm.Module(
+    types: [
+      wasm.FuncType(params: [], results: full_results)
+      wasm.FuncType(params: [], results: [])
+    ]
+    imports: []
+    funcs: [wasm.Func(type_index: 1, locals: [], code: one_more, offset: 0)]
+    tables: []
+    memories: []
+    globals: []
+    exports: []
+    start: null
+    elems: []
+    datas: []
+    data_count: null
+    customs: []
+  )
+  fv = wasm.validate(full)
+  expectEqual(
+    if fv is wasm.ValidationError: fv.message else: "valid"
+    "the module is too large to validate"
+  )!
+  // The same refusal through the decoder: a binary module of 4,194,304
+  // results whose body is `unreachable`, so only its final `end` pushes
+  // them; the push-time check refuses it there.
+  binary_end = wasm.decode(finalEndResults(22))
+  if binary_end is wasm.Module:
+    bv = wasm.validate(binary_end)
+    expectEqual(
+      if bv is wasm.ValidationError: bv.message else: "valid"
+      "the module is too large to validate"
+    )!
+  else:
+    return expect(false, "the final-end module didn't decode")
+  // The spec runner counts an assert_trap with neither an action nor a
+  // module as a failure (the parser never makes one, so it is built here).
+  empty: wasm.Command = wasm.AssertTrap(line: 7, action: null, module: null, message: "unreachable")
+  (passed, total, notes, _) = runCommands([empty])
+  expectEqual(passed, 0)!
+  expectEqual(total, 1)!
+  expectEqual(notes, ["7: an assert_trap with nothing to run"])!
+  null
+
+// An indexed ref.func result, by number or by name, is refused. Parser
+// only, so it runs on every target, before main's JS early return.
+fn refFuncResultCases() -> null | Failure:
+  numbered = wasm.parseScript(
+    "(module (func (export \"f\") (result funcref) (ref.null func)))\n(assert_return (invoke \"f\") (ref.func 0))"
+  )
+  expectEqual(
+    if numbered is wasm.TextError: numbered.message else: "parsed"
+    "indexed ref.func results are not supported"
+  )!
+  named = wasm.parseScript(
+    "(module (func $h (export \"f\") (result funcref) (ref.null func)))\n(assert_return (invoke \"f\") (ref.func $h))"
+  )
+  expectEqual(
+    if named is wasm.TextError: named.message else: "parsed"
+    "indexed ref.func results are not supported"
+  )!
+  null
+
+// A call into a callee with 400 operand slots and no locals costs 25 fuel
+// more than its instructions: with 20 fuel a run stops in debt, and runs
+// that pay it go on to the end.
+fn nestedRoomCases() -> null | Failure:
+  mut pushes = Bytes()
+  let i = 0
+  while i < 400:
+    now pushes.pushUtf8(" (i32.const 1)")
+    now i = i + 1
+  mut drops = Bytes()
+  let j = 0
+  while j < 400:
+    now drops.pushUtf8(" (drop)")
+    now j = j + 1
+  text = (
+    "(module (func $wide"
+    + (pushes.text() catch "")
+    + (drops.text() catch "")
+    + ") (func (export \"f\") (result i32) (call $wide) (i32.const 9)))"
+  )
+  l = loaded(text)
+  if l is str: return expect(false, "the nested module: " + l)
+  (s0, _, f0) = l
+  mut store = s0
+  first = wasm.invoke(mut store, f0, [], 20)
+  expectEqual(outcomeText(first), "fuel")!
+  expect(store.fuel_debt > 0, "the call into the wide callee left the run in debt")!
+  let o = wasm.resume(mut store, 1000)
+  let rounds = 0
+  while o is wasm.OutOfFuel and rounds < 50:
+    now o = wasm.resume(mut store, 1000)
+    now rounds = rounds + 1
+  expectEqual(outcomeText(o), "[9]")!
+  expectEqual(store.fuel_debt, 0)!
+
+// `fuel_left` is exactly 0 when a round spends all its fuel and stops at a
+// host call, a return or a trap, so an embedder that charges
+// `given - fuel_left` per round charges each of them in full (plus what
+// `fuel_debt` grew by, since whole runs are charged).
+fn fuelLeftCases() -> null | Failure:
+  calls = wasm.assemble("(module (import \"h\" \"g\" (func)) (func (export \"f\") (call 0)))")
+  if not (calls is Bytes): return expect(false, "the host-call module didn't assemble")
+  m = wasm.decode(calls)
+  if not (m is wasm.Module): return expect(false, "the host-call module didn't decode")
+  mut store = wasm.Store()
+  g = now store.hostFunc(wasm.FuncType(params: [], results: []), "h", "g")
+  inst = wasm.instantiate(mut store, m, [wasm.Extern(kind: wasm.func_kind, address: g)])
+  if not (inst is int): return expect(false, "the host-call module didn't instantiate")
+  f = store.export(inst, "f") ?: return expect(false, "no export f")
+  // The body, `call 0` and `end`, is one straight-line run of 2, paid whole
+  // before it starts: with 1 the round starts it anyway, as a call's first
+  // run does, stops at the host call with none left and owes 1.
+  expectEqual(outcomeText(wasm.invoke(mut store, f.address, [], 1)), "host h.g")!
+  expectEqual(store.fuel_left, 0)!
+  expectEqual(store.fuel_debt, 1)!
+  // The answer's 1 pays the debt, and with nothing left the round still
+  // finishes the paid run: it returns with none left and no debt.
+  expectEqual(outcomeText(wasm.answer(mut store, [], 1)), "[]")!
+  expectEqual(store.fuel_left, 0)!
+  expectEqual(store.fuel_debt, 0)!
+  // Given 5, the invoke pays the run's 2 and leaves 3; the answer's round
+  // runs the paid `end` and leaves all 5.
+  expectEqual(outcomeText(wasm.invoke(mut store, f.address, [], 5)), "host h.g")!
+  expectEqual(store.fuel_left, 3)!
+  expectEqual(outcomeText(wasm.answer(mut store, [], 5)), "[]")!
+  expectEqual(store.fuel_left, 5)!
+  // `unreachable` costs 1: with 1 it traps with none left.
+  traps = wasm.assemble("(module (func (export \"t\") unreachable))")
+  if not (traps is Bytes): return expect(false, "the trap module didn't assemble")
+  tm = wasm.decode(traps)
+  if not (tm is wasm.Module): return expect(false, "the trap module didn't decode")
+  mut tstore = wasm.Store()
+  tinst = wasm.instantiate(mut tstore, tm, [])
+  if not (tinst is int): return expect(false, "the trap module didn't instantiate")
+  t = tstore.export(tinst, "t") ?: return expect(false, "no export t")
+  expectEqual(outcomeText(wasm.invoke(mut tstore, t.address, [], 1)), "trap: unreachable")!
+  expectEqual(tstore.fuel_left, 0)!
+  // A call that ends before the run loop spends none of its fuel: an
+  // early trap, ...
+  expectEqual(outcomeText(wasm.invoke(mut tstore, 999, [], 3)), "trap: unknown function")!
+  expectEqual(tstore.fuel_left, 3)!
+  // ... and an export that is itself an import, called and answered
+  // straight from `invoke`, whatever an earlier run left.
+  direct = wasm.assemble("(module (import \"h\" \"g\" (func)) (export \"f\" (func 0)))")
+  if not (direct is Bytes): return expect(false, "the direct module didn't assemble")
+  dm = wasm.decode(direct)
+  if not (dm is wasm.Module): return expect(false, "the direct module didn't decode")
+  dg = now tstore.hostFunc(wasm.FuncType(params: [], results: []), "h", "g")
+  dinst = wasm.instantiate(mut tstore, dm, [wasm.Extern(kind: wasm.func_kind, address: dg)])
+  if not (dinst is int): return expect(false, "the direct module didn't instantiate")
+  df = tstore.export(dinst, "f") ?: return expect(false, "no export f")
+  expectEqual(outcomeText(wasm.invoke(mut tstore, df.address, [], 7)), "host h.g")!
+  expectEqual(tstore.fuel_left, 7)!
+  expectEqual(outcomeText(wasm.answer(mut tstore, [], 9)), "[]")!
+  expectEqual(tstore.fuel_left, 9)!
+  // An answer that traps for its results spends none either.
+  expectEqual(outcomeText(wasm.invoke(mut tstore, df.address, [], 2)), "host h.g")!
+  expectEqual(
+    outcomeText(wasm.answer(mut tstore, [1], 4))
+    "trap: the host answered with the wrong number of results"
+  )!
+  expectEqual(tstore.fuel_left, 4)!
+  null
+
+// The least fuel with which export "f" of `text`, called with `args`,
+// returns and owes nothing: the count of instructions it runs, as main's
+// loop charged them (each 1, `nop`, `block`, `loop` and a block's `end`
+// 0), when nothing it does costs by size. -1 if it needs more than
+// `most`.
+fn leastFuel(text: str, args: List<int64>, most: int in 0..10000) -> int | str:
+  let k = 0
+  while k <= most:
+    l = loaded(text)
+    if l is str: return l
+    (s0, _, f) = l
+    mut store = s0
+    o = wasm.invoke(mut store, f, args, k)
+    if o is wasm.Returned and store.fuel_debt == 0: return k
+    now k = k + 1
+  -1
+
+// Export "f" of `text`, called with `args` and any fuel from `first`,
+// the cost of its first straight-line run, to one less than the `least`
+// that completes, stops out of fuel owing nothing, as main's loop
+// stopped before an instruction it couldn't pay for; a resume with
+// `least` more then gives `want` and owes nothing, while one with less
+// than the rest doesn't complete owing nothing. A loop that paid into a
+// run it couldn't cover would owe, and one that skipped paying for the
+// run it stopped at would complete on less.
+fn stopsShort(
+  text: str
+  args: List<int64>
+  first: int in 0..10000
+  least: int in 1..10000
+  want: str
+) -> null | Failure:
+  let k = first
+  while k < least:
+    l = loaded(text)
+    if l is str: return expect(false, "the module: " + l)
+    (s0, _, f) = l
+    mut store = s0
+    expectEqual(outcomeText(wasm.invoke(mut store, f, args, k)), "fuel")!
+    expectEqual(store.fuel_debt, 0)!
+    expectEqual(outcomeText(wasm.resume(mut store, least)), want)!
+    expectEqual(store.fuel_debt, 0)!
+    // Less than the rest: the stop left the run it couldn't pay for
+    // still to pay, so `least - 1` in all can't complete owing nothing.
+    if k < least - 1:
+      l2 = loaded(text)
+      if l2 is str: return expect(false, "the module: " + l2)
+      (s1, _, f2) = l2
+      mut short = s1
+      _ = wasm.invoke(mut short, f2, args, k)
+      o = wasm.resume(mut short, least - k - 1)
+      expect(
+        not (o is wasm.Returned and short.fuel_debt == 0)
+        f'fuel ${k}, then ${least - k - 1}, completed owing nothing'
+      )!
+    now k = k + 1
+  null
+
+// The outcome of export "f" of `text` with `args`, run `slice` fuel at a
+// time: invoked, then resumed until it isn't out of fuel.
+fn sliced(text: str, args: List<int64>, slice: int) -> str:
+  l = loaded(text)
+  if l is str: return l
+  (s0, _, f) = l
+  mut store = s0
+  let o = wasm.invoke(mut store, f, args, slice)
+  let rounds = 0
+  while o is wasm.OutOfFuel and rounds < 10_000:
+    now o = wasm.resume(mut store, slice)
+    now rounds = rounds + 1
+  outcomeText(o)
+
+// `text` repeated `n` times.
+fn repeated(text: str, n: int in 0..10000) -> str:
+  mut out = Bytes()
+  let i = 0
+  while i < n:
+    now out.pushUtf8(text)
+    now i = i + 1
+  out.text() catch ""
+
+// The register loop: these cases check completed-run instruction counts,
+// debt-only resumes and value-preserving folds, and fused branches after an
+// elided wrap and bulk operations at an exact budget.
+fn speedReviewCases() -> null | Failure:
+  fuelExactCases()!
+  debtResumeCases()!
+  keptBranchCases()!
+  foldingCases()!
+  wrapBranchCases()!
+  bulkExactCases()!
+  zeroBalanceCases()!
+  null
+
+// A bulk operation or `memory.grow` that leaves exactly 0 fuel lets the
+// rest of its run, already paid, finish; only an overspend ends the call.
+// Each module's least fuel is its instructions (the function's end
+// included) and one per 16 bytes or elements the operation touches: with
+// that much the call returns owing nothing, as an instruction-at-a-time
+// count gives. Zero-size operations too.
+fn bulkExactCases() -> null | Failure:
+  func = "(module (memory 1 2) (table 64 funcref) (func (export \"f\") (result i32) "
+  cases = [
+    ("(memory.grow (i32.const 0))", 3, "[1]"),
+    ("(memory.grow (i32.const 1))", 3 + 4096, "[1]"),
+    ("(memory.fill (i32.const 0) (i32.const 7) (i32.const 0)) (i32.const 4)", 6, "[4]"),
+    ("(memory.fill (i32.const 0) (i32.const 7) (i32.const 32)) (i32.const 4)", 8, "[4]"),
+    ("(memory.copy (i32.const 0) (i32.const 32) (i32.const 0)) (i32.const 4)", 6, "[4]"),
+    ("(memory.copy (i32.const 0) (i32.const 32) (i32.const 32)) (i32.const 4)", 8, "[4]"),
+    ("(table.fill (i32.const 0) (ref.null func) (i32.const 0)) (i32.const 4)", 6, "[4]"),
+    ("(table.fill (i32.const 0) (ref.null func) (i32.const 32)) (i32.const 4)", 8, "[4]"),
+    ("(table.copy (i32.const 0) (i32.const 32) (i32.const 0)) (i32.const 4)", 6, "[4]"),
+    ("(table.copy (i32.const 0) (i32.const 32) (i32.const 32)) (i32.const 4)", 8, "[4]"),
+    ("(table.grow (ref.null func) (i32.const 0))", 4, "[64]")
+  ]
+  for (body, least, want) in cases:
+    text = func + body + "))"
+    expectEqual(leastFuel(text, [], 5000), least)!
+    l = loaded(text)
+    if l is str: return expect(false, "the module: " + l)
+    (s0, _, f) = l
+    mut store = s0
+    expectEqual(outcomeText(wasm.invoke(mut store, f, [], least)), want)!
+    expectEqual(store.fuel_debt, 0)!
+  // The upgrade entry's example (docs/upgrading/next): `i32.const 7` and
+  // the function's end are one run of 2, which one fuel at the call's
+  // start still runs, returning owing 1.
+  seven = loaded("(module (func (export \"f\") (result i32) (i32.const 7)))")
+  if seven is str: return expect(false, "the module: " + seven)
+  (s7, _, f7) = seven
+  mut store7 = s7
+  expectEqual(outcomeText(wasm.invoke(mut store7, f7, [], 1)), "[7]")!
+  expectEqual(store7.fuel_debt, 1)!
+  null
+
+// Export "f" of a module importing `h.g` (function 0, no params or
+// results) with `rest`'s fields after the import, instantiated.
+fn hostLoaded(rest: str) -> (wasm.Store, int) | str:
+  b = wasm.assemble("(module (import \"h\" \"g\" (func)) " + rest + ")")
+  if b is wasm.TextError: return "text: " + b.message
+  m = wasm.decode(b)
+  if m is wasm.DecodeError: return "decode: " + m.message
+  v = wasm.validate(m)
+  if v is wasm.ValidationError: return "invalid: " + v.message
+  mut store = wasm.Store()
+  g = now store.hostFunc(wasm.FuncType(params: [], results: []), "h", "g")
+  inst = wasm.instantiate(mut store, m, [wasm.Extern(kind: wasm.func_kind, address: g)])
+  if inst is wasm.LinkError: return "link: " + inst.message
+  if inst is wasm.Trapped: return "trap: " + inst.message
+  f = store.export(inst, "f") ?: return "no export f"
+  (store, f.address)
+
+// A resume or answer whose fuel just pays its debt leaves a zero balance. A
+// call starting with zero fuel after debt may continue instructions in an
+// already charged run, but cannot overspend a new run or bulk-operation
+// charge. Nested-frame setup and branch/return value moves remain charged
+// without deferral and may create debt. A branch into a new run, a
+// function's entry run and a bulk operation's charge each stop it out of
+// fuel, and the next call with fuel goes on from there. These fixtures
+// incur no frame-setup or value-move charge, so their zero-balance
+// suspension leaves no debt. Each module's first run, `call 0` and what
+// follows up to its next charge, is paid when it starts.
+fn zeroBalanceCases() -> null | Failure:
+  // A counterexample: with 2 the first run (`call 0` and `br 0`) is paid
+  // and stops at the host call with none left; the answer with 0 reaches
+  // the branch to `unreachable`'s run, which it must not start.
+  l = hostLoaded("(func (export \"f\") (call 0) (block (br 0)) unreachable)")
+  if l is str: return expect(false, "the branch module: " + l)
+  (s0, f) = l
+  mut store = s0
+  expectEqual(outcomeText(wasm.invoke(mut store, f, [], 2)), "host h.g")!
+  expectEqual(store.fuel_left, 0)!
+  expectEqual(store.fuel_debt, 0)!
+  expectEqual(outcomeText(wasm.answer(mut store, [], 0)), "fuel")!
+  expectEqual(store.fuel_debt, 0)!
+  expectEqual(outcomeText(wasm.resume(mut store, 10)), "trap: unreachable")!
+  // Invoked with 1, each module's first run overspends and stops at the
+  // host call owing the rest; an answer with exactly that debt has a zero
+  // balance. A `br_if` into a new run, a call (the callee's entry run)
+  // and, natively, a bulk operation's charge must each wait.
+  mut cases: List<(str, List<int64>, str)> = [
+    (
+      "(func (export \"f\") (param i32) (call 0) (block (br_if 0 (local.get 0))) unreachable)",
+      [1],
+      "trap: unreachable",
+    ),
+    (
+      "(func (export \"f\") (param i32) (call 0) (block (br_if 0 (i32.eqz (local.get 0)))) unreachable)",
+      [0],
+      "trap: unreachable",
+    ),
+    (
+      "(func (result i32) (i32.const 7)) (func (export \"f\") (result i32) (call 0) (call 1))",
+      [],
+      "[7]",
+    )
+  ]
+  // On a JS target taking the memory out costs fuel at each call's start
+  // (roundFiveCases), and a write copies it.
+  if not wasm.copiesOnWrite():
+    now cases.push(
+      (
+        "(memory 1) (func (export \"f\") (call 0) (memory.fill (i32.const 0) (i32.const 9) (i32.const 4096)))",
+        [],
+        "[]",
+      )
+    )
+    now cases.push(
+      (
+        "(memory 1) (func (export \"f\") (call 0) (memory.copy (i32.const 0) (i32.const 4096) (i32.const 4096)))",
+        [],
+        "[]",
+      )
+    )
+    now cases.push(
+      (
+        "(table 64 funcref) (func (export \"f\") (call 0) (table.copy (i32.const 0) (i32.const 32) (i32.const 32)))",
+        [],
+        "[]",
+      )
+    )
+  for (rest, args, want) in cases:
+    c = hostLoaded(rest)
+    if c is str: return expect(false, rest + ": " + c)
+    (cs, cf) = c
+    mut s = cs
+    expectEqual(outcomeText(wasm.invoke(mut s, cf, args, 1)), "host h.g")!
+    debt = s.fuel_debt
+    expect(debt > 0, rest + ": the first run left no debt")!
+    expectEqual(outcomeText(wasm.answer(mut s, [], debt)), "fuel")!
+    expect(s.fuel_debt == 0, rest + ": the zero-balance answer left debt")!
+    got = outcomeText(wasm.resume(mut s, 1000))
+    expect(got == want, rest + ": " + got + ", not " + want)!
+  if wasm.copiesOnWrite(): return null
+  // A resume that pays a bulk operation's debt exactly finishes the paid
+  // rest of its run, then stops at the branch into the next run: the
+  // fill waits for a call of its own, runs first in the next call and
+  // owes the rest.
+  fills = "(module (memory 1) (func (export \"f\") (memory.fill (i32.const 0) (i32.const 1) (i32.const 4096)) (block (br 0)) unreachable))"
+  r = loaded(fills)
+  if r is str: return expect(false, "the fill module: " + r)
+  (rs, _, rf) = r
+  mut fs = rs
+  expectEqual(outcomeText(wasm.invoke(mut fs, rf, [], 10)), "fuel")!
+  expectEqual(outcomeText(wasm.resume(mut fs, 100)), "fuel")!
+  fill_debt = fs.fuel_debt
+  expect(fill_debt > 0, "the fill left no debt")!
+  expectEqual(int((fs.memoryBytes(0)?.get(0)) ?: 0), 1)!
+  expectEqual(outcomeText(wasm.resume(mut fs, fill_debt)), "fuel")!
+  expectEqual(fs.fuel_debt, 0)!
+  expectEqual(outcomeText(wasm.resume(mut fs, 10)), "trap: unreachable")!
+  null
+
+// An `i32.wrap_i64` dropped before an `if` or `br_if` leaves the i64
+// result's high bits in the value the fused branch reads, so the branch
+// must test its low 32 bits. Each case adds to make 4294967296 (low half 0,
+// so false) or 4294967297 (true), with a constant (the `_imm` form) and
+// with a local (the register form), run whole and sliced 1 to 8 fuel at a
+// time, so both run loops take the branch; the kept form goes through
+// main's loop at any fuel.
+fn wrapBranchCases() -> null | Failure:
+  high = int64(4294967295)
+  forms = ["(i64.const 1)", "(local.get 1)"]
+  for y in forms:
+    cond = "(i32.wrap_i64 (i64.add (local.get 0) " + y + "))"
+    head = "(module (func (export \"f\") (param i64 i64) (result i32) "
+    if_text = head + "(if (result i32) " + cond + " (then (i32.const 7)) (else (i32.const 9)))))"
+    brif = head + "(block (br_if 0 " + cond + ") (return (i32.const 7))) (i32.const 9)))"
+    kept = head + "(block (result i32) (br_if 0 (i32.const 3) " + cond + ") (drop) (i32.const 5))))"
+    let slice = 0
+    while slice <= 8:
+      expectEqual(wholeOrSliced(if_text, [high, 1], slice), "[9]")!
+      expectEqual(wholeOrSliced(if_text, [high + 1, 1], slice), "[7]")!
+      expectEqual(wholeOrSliced(brif, [high, 1], slice), "[7]")!
+      expectEqual(wholeOrSliced(brif, [high + 1, 1], slice), "[9]")!
+      expectEqual(wholeOrSliced(kept, [high, 1], slice), "[5]")!
+      expectEqual(wholeOrSliced(kept, [high + 1, 1], slice), "[3]")!
+      now slice = slice + 1
+  null
+
+// Export "f" of `text` run whole (`runText`) when `slice` is 0, else
+// `sliced`.
+fn wholeOrSliced(text: str, args: List<int64>, slice: int) -> str:
+  if slice == 0: return runText(text, "f", args)
+  sliced(text, args, slice)
+
+// A dead `else` or `end`, after a `br`, `return`, `unreachable` or
+// `br_table`, charges nothing to the run before it.
+fn fuelExactCases() -> null | Failure:
+  // return: 1.
+  expectEqual(leastFuel("(module (func (export \"f\") (return)))", [], 20), 1)!
+  // A then-arm that ends in `br`: local.get, if, i32.const, br and the
+  // function's end, 5; the else-arm: local.get, if, i32.const and the end,
+  // 4.
+  then_br = "(module (func (export \"f\") (param i32) (result i32) (block (result i32) (if (result i32) (local.get 0) (then (i32.const 1) (br 1)) (else (i32.const 2))))))"
+  expectEqual(leastFuel(then_br, [1], 40), 5)!
+  expectEqual(leastFuel(then_br, [0], 40), 4)!
+  stopsShort(then_br, [1], 2, 5, "[1]")!
+  stopsShort(then_br, [0], 2, 4, "[2]")!
+  // A loop that ends in `br 0`, right before the function's end: 7 for the
+  // test and the if, then `br 0` (1) or `return` (1), three rounds: 24.
+  loop_br = "(module (func (export \"f\") (local i32) (loop (if (i32.ge_u (local.tee 0 (i32.add (local.get 0) (i32.const 1))) (i32.const 3)) (then (return))) (br 0))))"
+  expectEqual(leastFuel(loop_br, [], 100), 24)!
+  stopsShort(loop_br, [], 7, 24, "[]")!
+  // A loop that ends in `br 0` with dead code after it in its block: 8 a
+  // round and `br 0` (1), five rounds less the last `br 0`, then local.get
+  // and the end: 46.
+  loop_tail = "(module (func (export \"f\") (result i32) (local i32) (block (loop (local.set 0 (i32.add (local.get 0) (i32.const 1))) (br_if 1 (i32.ge_u (local.get 0) (i32.const 5))) (br 0)) (i32.const 99) (drop)) (local.get 0)))"
+  expectEqual(leastFuel(loop_tail, [], 200), 46)!
+  stopsShort(loop_tail, [], 8, 46, "[5]")!
+  // A then-arm that ends in `unreachable`, and a `br_table` before a dead
+  // `end`: local.get, if, then i32.const and the end (4), and
+  // local.get, br_table, i32.const and the end (4).
+  then_trap = "(module (func (export \"f\") (param i32) (result i32) (if (local.get 0) (then (unreachable))) (i32.const 3)))"
+  expectEqual(leastFuel(then_trap, [0], 40), 4)!
+  stopsShort(then_trap, [0], 2, 4, "[3]")!
+  table = "(module (func (export \"f\") (param i32) (result i32) (block (block (br_table 0 1 (local.get 0))) (i32.const 8) (drop)) (i32.const 3)))"
+  expectEqual(leastFuel(table, [1], 40), 4)!
+  expectEqual(leastFuel(table, [0], 40), 6)!
+  stopsShort(table, [1], 2, 4, "[3]")!
+  stopsShort(table, [0], 2, 6, "[3]")!
+  // Runs of 2 or more at every kind of branch, so a loop that paid into
+  // a run it couldn't cover would owe. A fused `if`: its test (4); a
+  // then-arm of 2 and the jump past the else (3), or an else-arm of 2;
+  // then local.get, i32.const, i32.add and the end (4).
+  fused_if = "(module (func (export \"f\") (param i32) (result i32) (local i32) (if (i32.lt_s (local.get 0) (i32.const 5)) (then (local.set 1 (i32.const 1)) (nop)) (else (local.set 1 (i32.const 2)))) (i32.add (local.get 1) (i32.const 10))))"
+  expectEqual(leastFuel(fused_if, [0], 40), 11)!
+  expectEqual(leastFuel(fused_if, [9], 40), 10)!
+  stopsShort(fused_if, [0], 4, 11, "[11]")!
+  stopsShort(fused_if, [9], 4, 10, "[12]")!
+  // The same with a plain condition: local.get and if (2).
+  plain_if = "(module (func (export \"f\") (param i32) (result i32) (local i32) (if (local.get 0) (then (local.set 1 (i32.const 1)) (nop)) (else (local.set 1 (i32.const 2)))) (i32.add (local.get 1) (i32.const 10))))"
+  expectEqual(leastFuel(plain_if, [1], 40), 9)!
+  expectEqual(leastFuel(plain_if, [0], 40), 8)!
+  stopsShort(plain_if, [1], 2, 9, "[11]")!
+  stopsShort(plain_if, [0], 2, 8, "[12]")!
+  // A fused `br_if` that keeps a value: i32.const, the test and br_if
+  // (5); falling through, drop and i32.const (2); then i32.const,
+  // i32.add and the end (3).
+  fused_br_if = "(module (func (export \"f\") (param i32) (result i32) (block (result i32) (i32.const 1) (br_if 0 (i32.eq (local.get 0) (i32.const 3))) (drop) (i32.const 2)) (i32.const 10) (i32.add)))"
+  expectEqual(leastFuel(fused_br_if, [0], 40), 10)!
+  expectEqual(leastFuel(fused_br_if, [3], 40), 8)!
+  stopsShort(fused_br_if, [0], 5, 10, "[12]")!
+  stopsShort(fused_br_if, [3], 5, 8, "[11]")!
+  // The same with a plain condition: i32.const, local.get and br_if (3).
+  plain_br_if = "(module (func (export \"f\") (param i32) (result i32) (block (result i32) (i32.const 1) (br_if 0 (local.get 0)) (drop) (i32.const 2)) (i32.const 10) (i32.add)))"
+  expectEqual(leastFuel(plain_br_if, [0], 40), 8)!
+  expectEqual(leastFuel(plain_br_if, [1], 40), 6)!
+  stopsShort(plain_br_if, [0], 3, 8, "[12]")!
+  stopsShort(plain_br_if, [1], 3, 6, "[11]")!
+  // A plain `br_if` that keeps nothing: local.get and br_if (2); taken,
+  // local.get, i32.const, i32.add and the end (4); falling through,
+  // i32.const and local.set (2) first.
+  bare_br_if = "(module (func (export \"f\") (param i32) (result i32) (block (br_if 0 (local.get 0)) (local.set 0 (i32.const 5)) (nop)) (i32.add (local.get 0) (i32.const 10))))"
+  expectEqual(leastFuel(bare_br_if, [1], 40), 6)!
+  expectEqual(leastFuel(bare_br_if, [0], 40), 8)!
+  stopsShort(bare_br_if, [1], 2, 6, "[11]")!
+  stopsShort(bare_br_if, [0], 2, 8, "[15]")!
+  null
+
+// A resume with less fuel than the debt pays it off and runs nothing, not
+// even a bulk operation in the middle of a straight-line run.
+fn debtResumeCases() -> null | Failure:
+  // Native only: on a JS target taking the memory out costs fuel at each
+  // call's start (roundFiveCases).
+  if wasm.copiesOnWrite():
+    return null
+  fills = "(module (memory 16) (func (export \"f\") (memory.fill (i32.const 0) (i32.const 7) (i32.const 1048576)) (memory.fill (i32.const 0) (i32.const 8) (i32.const 1048576))))"
+  l = loaded(fills)
+  if l is str: return expect(false, "the fill module: " + l)
+  (s0, _, f) = l
+  mut store = s0
+  // The run is paid, then the first fill waits for a call of its own.
+  expectEqual(outcomeText(wasm.invoke(mut store, f, [], 10)), "fuel")!
+  // That call does the fill, about 65,536, and owes the rest.
+  expectEqual(outcomeText(wasm.resume(mut store, 100)), "fuel")!
+  debt = store.fuel_debt
+  pc = store.pc
+  expect(debt > 60_000, "the first fill left the call in debt")!
+  expectEqual(int((store.memoryBytes(0)?.get(0)) ?: 0), 7)!
+  // Below the debt: nothing runs, and the debt goes down by the fuel.
+  expectEqual(outcomeText(wasm.resume(mut store, 100)), "fuel")!
+  expectEqual(store.fuel_debt, debt.sub(100, saturate))!
+  expectEqual(store.pc, pc)!
+  expectEqual(int((store.memoryBytes(0)?.get(0)) ?: 0), 7)!
+  // Paid off, the second fill runs.
+  expectEqual(outcomeText(wasm.resume(mut store, debt.add(70_000, saturate))), "[]")!
+  expectEqual(int((store.memoryBytes(0)?.get(0)) ?: 0), 8)!
+  null
+
+// A taken `br_if` that keeps a value, out of fuel at the run it goes to,
+// then resumed: the kept value, moved down over the one under it, is
+// where the block's end reads it.
+fn keptBranchCases() -> null | Failure:
+  kept = "(module (func (export \"f\") (param i32) (result i32) (block (result i32) (i32.const 3) (i32.const 10) (local.get 0) (br_if 0) (drop) (drop) (i32.const 20)) (i32.const 1) (i32.add)))"
+  let slice = 1
+  while slice <= 8:
+    expectEqual(sliced(kept, [1], slice), "[11]")!
+    expectEqual(sliced(kept, [0], slice), "[21]")!
+    now slice = slice + 1
+  // br_table and br that keep values, sliced too.
+  table = "(module (func (export \"f\") (param i32) (result i32) (block (result i32) (block (result i32) (i32.const 7) (i32.const 4) (local.get 0) (br_table 0 1)) (i32.const 100) (i32.add)) (i32.const 1) (i32.add)))"
+  let s = 1
+  while s <= 8:
+    expectEqual(sliced(table, [0], s), "[105]")!
+    expectEqual(sliced(table, [1], s), "[5]")!
+    now s = s + 1
+  null
+
+// The loader's folding: a local read before the same local is set, an
+// `i32.wrap_i64` dropped before an instruction that reads only the low 32
+// bits, and more values waiting than the loader keeps.
+fn foldingCases() -> null | Failure:
+  // The first local.get is read after the local.set: x - (x + 1).
+  read_set = "(module (func (export \"f\") (param i32) (result i32) (local.get 0) (local.set 0 (i32.add (local.get 0) (i32.const 1))) (local.get 0) (i32.sub)))"
+  expectEqual(runText(read_set, "f", [10]), "[-1]")!
+  read_tee = "(module (func (export \"f\") (param i32) (result i32) (i32.sub (local.get 0) (local.tee 0 (i32.mul (local.get 0) (i32.const 3))))))"
+  expectEqual(runText(read_tee, "f", [10]), "[-20]")!
+  read_const = "(module (func (export \"f\") (param i32) (result i32) (local.get 0) (local.set 0 (i32.const 4)) (local.get 0) (i32.sub)))"
+  expectEqual(runText(read_const, "f", [10]), "[6]")!
+  // i32.wrap_i64 of a value with high bits.
+  high = int64(4294967296)
+  eqz = "(module (func (export \"f\") (param i64) (result i32) (i32.eqz (i32.wrap_i64 (local.get 0)))))"
+  expectEqual(runText(eqz, "f", [high]), "[1]")!
+  expectEqual(runText(eqz, "f", [high + 5]), "[0]")!
+  brif = "(module (func (export \"f\") (param i64) (result i32) (block (br_if 0 (i32.wrap_i64 (local.get 0))) (return (i32.const 7))) (i32.const 9)))"
+  expectEqual(runText(brif, "f", [high]), "[7]")!
+  expectEqual(runText(brif, "f", [high + 1]), "[9]")!
+  load = "(module (memory 1) (func (export \"f\") (param i64) (result i32) (i32.store (i32.const 4) (i32.const 77)) (i32.load (i32.wrap_i64 (local.get 0)))))"
+  expectEqual(runText(load, "f", [high + 4]), "[77]")!
+  div = "(module (func (export \"f\") (param i64) (result i32) (i32.div_u (i32.wrap_i64 (local.get 0)) (i32.const 2))))"
+  expectEqual(runText(div, "f", [high * 10 + 8]), "[4]")!
+  expectEqual(runText(div, "f", [-16]), "[2147483640]")!
+  by = "(module (func (export \"f\") (param i64) (result i32) (i32.div_u (i32.const 100) (i32.wrap_i64 (local.get 0)))))"
+  expectEqual(runText(by, "f", [high]), "trap: integer divide by zero")!
+  expectEqual(runText(by, "f", [high + 3]), "[33]")!
+  // Twenty constants waiting, then nineteen adds: past the 16 the loader
+  // keeps, they are written to their slots.
+  consts = (
+    "(module (func (export \"f\") (result i32)"
+    + repeated(" (i32.const 1)", 20)
+    + repeated(" (i32.add)", 19)
+    + "))"
+  )
+  expectEqual(runText(consts, "f", []), "[20]")!
+  // Eighteen reads of a local, the local set, one more read: the reads
+  // before the set keep the old value.
+  reads = (
+    "(module (func (export \"f\") (param i32) (result i32)"
+    + repeated(" (local.get 0)", 18)
+    + " (local.set 0 (i32.const 100)) (local.get 0)"
+    + repeated(" (i32.add)", 18)
+    + "))"
+  )
+  expectEqual(runText(reads, "f", [2]), "[136]")!
+  null
+
+// Each function compiles at its first call, not at `instantiate`
+// (`compileFunc`): a callee compiled in the middle of a run traps and
+// stops for fuel as one compiled up front did, and a function reached
+// first through a table, another instance or after the `answer` to a
+// host call compiles against its own instance.
+fn lazyCompileCases() -> null | Failure:
+  // A callee whose first call traps; a second call traps again.
+  traps = "(module (func $g (result i32) (unreachable)) (func (export \"f\") (result i32) (call $g)))"
+  l = loaded(traps)
+  if l is str: return expect(false, "the module: " + l)
+  (s0, _, f) = l
+  mut store = s0
+  expectEqual(outcomeText(wasm.invoke(mut store, f, [], 100)), "trap: unreachable")!
+  compiled = store.code.length()
+  expectEqual(outcomeText(wasm.invoke(mut store, f, [], 100)), "trap: unreachable")!
+  // The second call compiles nothing.
+  expectEqual(store.code.length(), compiled)!
+  compilesOnceCases()!
+  // Out of fuel at a callee's first run, the callee compiled by the call
+  // that stops: f's run is the call and its end (2), g's the constant
+  // and its end (2).
+  calls = "(module (func $g (result i32) (i32.const 7)) (func (export \"f\") (result i32) (call $g)))"
+  expectEqual(leastFuel(calls, [], 40), 4)!
+  stopsShort(calls, [], 2, 4, "[7]")!
+  // A callee with 16 locals and room for 17 operands: its first call
+  // charges them as a call to a function compiled up front did, one per
+  // 16 slots (2), on top of f's 2 and g's 17 constants, 16 adds and its
+  // end (34).
+  room = (
+    "(module (func $g (result i32) (local i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)"
+    + repeated(" (i32.const 1)", 17)
+    + repeated(" (i32.add)", 16)
+    + ") (func (export \"f\") (result i32) (call $g)))"
+  )
+  expectEqual(runText(room, "f", []), "[17]")!
+  expectEqual(leastFuel(room, [], 200), 38)!
+  // Deep recursion compiles once and still runs out of stack as a trap.
+  expectEqual(
+    runText("(module (func $r (call $r)) (func (export \"f\") (call $r)))", "f", [])
+    "trap: call stack exhausted"
+  )!
+  // fib, with its callee compiled at the first of many calls.
+  fib = "(module (func $fib (param i32) (result i32) (if (result i32) (i32.lt_s (local.get 0) (i32.const 2)) (then (local.get 0)) (else (i32.add (call $fib (i32.sub (local.get 0) (i32.const 1))) (call $fib (i32.sub (local.get 0) (i32.const 2))))))) (func (export \"f\") (param i32) (result i32) (call $fib (local.get 0))))"
+  expectEqual(runText(fib, "f", [15]), "[610]")!
+  expectEqual(sliced(fib, [15], 7), "[610]")!
+  // A function reached first through call_indirect.
+  indirect = "(module (type $t (func (result i32))) (table 2 funcref) (elem (i32.const 0) $a $b) (func $a (result i32) (i32.const 11)) (func $b (result i32) (i32.const 22)) (func (export \"f\") (param i32) (result i32) (call_indirect (type $t) (local.get 0))))"
+  expectEqual(runText(indirect, "f", [1]), "[22]")!
+  expectEqual(runText(indirect, "f", [0]), "[11]")!
+  hostFirstCases()!
+  crossInstanceCases()!
+  zeroMemoryCases()!
+  linkBodiesCases()!
+  null
+
+// What the store keeps of a module to compile its functions later: its
+// function bodies (`Linking.bodies`) and its type list, not its data
+// segments or custom sections, so a data segment's bytes and custom
+// sections aren't held for the store's life. A module with a 3-byte
+// data segment and two functions: its link holds the two bodies, and the
+// segment, once placed, is dropped from the store as before.
+fn linkBodiesCases() -> null | Failure:
+  text = "(module (memory 1) (data (i32.const 0) \"abc\") (func $g (result i32) (i32.load8_u (i32.const 2))) (func (export \"f\") (result i32) (call $g)))"
+  b = wasm.assemble(text)
+  if b is wasm.TextError: return expect(false, "text: " + b.message)
+  m = wasm.decode(b)
+  if m is wasm.DecodeError: return expect(false, "decode: " + m.message)
+  expectEqual(m.datas.length(), 1)!
+  mut store = wasm.Store()
+  inst = wasm.instantiate(mut store, m, [])
+  if not (inst is int): return expect(false, "the module didn't link")
+  expectEqual(store.links.length(), 1)!
+  expectEqual((store.links.get(0)?.bodies ?: []).length(), 2)!
+  // The active segment was dropped once placed: the store's copy is empty.
+  expectEqual(store.datas.length(), 1)!
+  expectEqual(store.datas.get(0)?.length() ?: -1, 0)!
+  f = store.export(inst, "f") ?: return expect(false, "no export f")
+  // 'c', read from the placed segment.
+  expectEqual(outcomeText(wasm.invoke(mut store, f.address, [], 100)), "[99]")!
+  null
+
+// A memory starts as zeros, as does every page `memory.grow` adds, now
+// that both are copied from one zeroed piece (ops.lsc, `zeroPages`): the
+// last word of a 3-page memory, its size, and the last word after growing
+// by 2, with a write before the grow to show it stays.
+fn zeroMemoryCases() -> null | Failure:
+  text = "(module (memory 3) (func (export \"f\") (result i64) (local i64) (i32.store (i32.const 100) (i32.const 9)) (local.set 0 (i64.extend_i32_u (i32.load (i32.const 196604)))) (local.set 0 (i64.add (local.get 0) (i64.extend_i32_u (memory.size)))) (drop (memory.grow (i32.const 2))) (local.set 0 (i64.add (local.get 0) (i64.extend_i32_u (i32.load (i32.const 327676))))) (local.set 0 (i64.add (local.get 0) (i64.extend_i32_u (memory.size)))) (i64.add (local.get 0) (i64.extend_i32_u (i32.load (i32.const 100))))))"
+  // 0 + 3 + 0 + 5 + 9.
+  expectEqual(runText(text, "f", []), "[17]")!
+  // Every byte of 2 pages, then of 2 more grown, ORed together, 8 at a time.
+  every = "(module (memory 2) (func $or (param i32) (result i64) (local i32 i64) (block (loop (br_if 1 (i32.ge_u (local.get 1) (local.get 0))) (local.set 2 (i64.or (local.get 2) (i64.load (local.get 1)))) (local.set 1 (i32.add (local.get 1) (i32.const 8))) (br 0))) (local.get 2)) (func (export \"f\") (result i64) (local i64) (local.set 0 (call $or (i32.const 131072))) (drop (memory.grow (i32.const 2))) (i64.or (local.get 0) (call $or (i32.const 262144)))))"
+  expectEqual(runText(every, "f", []), "[0]")!
+  null
+
+// Each function compiles once, at its first call, whether that is an
+// `invoke` or a call inside a run: f calls g twice, and g is an export
+// too. Nothing is compiled at `instantiate`, and g run first compiles g
+// alone, so f stays uncompiled until it is reached. Run f first, then g,
+// and the code is as long as running g first, then f; a second `invoke`
+// of either adds nothing.
+fn compilesOnceCases() -> null | Failure:
+  text = "(module (func $g (export \"g\") (result i32) (i32.const 7)) (func (export \"f\") (result i32) (i32.add (call $g) (call $g))))"
+  b = wasm.assemble(text)
+  if b is wasm.TextError: return expect(false, "text: " + b.message)
+  m = wasm.decode(b)
+  if m is wasm.DecodeError: return expect(false, "decode: " + m.message)
+  mut inner_first = wasm.Store()
+  i1 = wasm.instantiate(mut inner_first, m, [])
+  if not (i1 is int): return expect(false, "the module didn't link")
+  // `instantiate` compiles nothing.
+  expectEqual(inner_first.code.length(), 0)!
+  f1 = inner_first.export(i1, "f") ?: return expect(false, "no export f")
+  g1 = inner_first.export(i1, "g") ?: return expect(false, "no export g")
+  expectEqual(outcomeText(wasm.invoke(mut inner_first, f1.address, [], 100)), "[14]")!
+  after_f = inner_first.code.length()
+  expectEqual(outcomeText(wasm.invoke(mut inner_first, f1.address, [], 100)), "[14]")!
+  expectEqual(inner_first.code.length(), after_f)!
+  // g, compiled by f's first inner call, is not compiled again by invoke.
+  expectEqual(outcomeText(wasm.invoke(mut inner_first, g1.address, [], 100)), "[7]")!
+  expectEqual(inner_first.code.length(), after_f)!
+  mut g_first = wasm.Store()
+  i2 = wasm.instantiate(mut g_first, m, [])
+  if not (i2 is int): return expect(false, "the module didn't link")
+  expectEqual(g_first.code.length(), 0)!
+  f2 = g_first.export(i2, "f") ?: return expect(false, "no export f")
+  g2 = g_first.export(i2, "g") ?: return expect(false, "no export g")
+  expectEqual(outcomeText(wasm.invoke(mut g_first, g2.address, [], 100)), "[7]")!
+  after_g = g_first.code.length()
+  // g's first call compiled g's code, and f, not called yet, is still
+  // uncompiled: the code grew, and is shorter than f's and g's together.
+  expect(after_g > 0, "g run first compiled no code")!
+  expect(
+    after_g < after_f
+    f'g run first left ${after_g} words of code, not fewer than f and g together (${after_f})'
+  )!
+  expectEqual(outcomeText(wasm.invoke(mut g_first, g2.address, [], 100)), "[7]")!
+  expectEqual(g_first.code.length(), after_g)!
+  expectEqual(outcomeText(wasm.invoke(mut g_first, f2.address, [], 100)), "[14]")!
+  // f's two inner calls of g, run before g's own invoke, compiled g once.
+  expectEqual(g_first.code.length(), after_f)!
+  null
+
+// A host call before a callee's first call: f calls the host, then g,
+// which compiles only once the answer resumes the run.
+fn hostFirstCases() -> null | Failure:
+  text = "(module (import \"h\" \"f\" (func $h (param i32) (result i32))) (func $g (param i32) (result i32) (i32.mul (local.get 0) (i32.const 3))) (func (export \"f\") (result i32) (call $g (call $h (i32.const 5)))))"
+  b = wasm.assemble(text)
+  if b is wasm.TextError: return expect(false, "text: " + b.message)
+  m = wasm.decode(b)
+  if m is wasm.DecodeError: return expect(false, "decode: " + m.message)
+  mut store = wasm.Store()
+  h = now store.hostFunc(wasm.FuncType(params: [wasm.i32_type], results: [wasm.i32_type]), "h", "f")
+  inst = wasm.instantiate(mut store, m, [wasm.Extern(kind: wasm.func_kind, address: h)])
+  if not (inst is int): return expect(false, "the module didn't link")
+  f = store.export(inst, "f") ?: return expect(false, "no export f")
+  o = wasm.invoke(mut store, f.address, [], 100)
+  expectEqual(outcomeText(o), "host h.f")!
+  if o is wasm.HostCall: expectEqual(o.args, [5])!
+  expectEqual(outcomeText(wasm.answer(mut store, [8], 100)), "[24]")!
+  // Again, with g compiled now: a new answer goes through it.
+  expectEqual(outcomeText(wasm.invoke(mut store, f.address, [], 100)), "host h.f")!
+  expectEqual(outcomeText(wasm.answer(mut store, [2], 100)), "[6]")!
+  null
+
+// A function exported by one instance and imported by another: its first
+// call, from the second instance, compiles it against the first's global.
+fn crossInstanceCases() -> null | Failure:
+  a_text = "(module (global $g i32 (i32.const 42)) (func (export \"get\") (result i32) (global.get $g)))"
+  b_text = "(module (import \"a\" \"get\" (func $get (result i32))) (global $g i32 (i32.const 1)) (func (export \"f\") (result i32) (i32.add (call $get) (global.get $g))))"
+  a = wasm.decode(wasm.assemble(a_text) catch Bytes())
+  bm = wasm.decode(wasm.assemble(b_text) catch Bytes())
+  if not (a is wasm.Module and bm is wasm.Module): return expect(false, "the modules didn't decode")
+  mut store = wasm.Store()
+  ia = wasm.instantiate(mut store, a, [])
+  if not (ia is int): return expect(false, "a didn't link")
+  get = store.export(ia, "get") ?: return expect(false, "no export get")
+  ib = wasm.instantiate(mut store, bm, [get])
+  if not (ib is int): return expect(false, "b didn't link")
+  f = store.export(ib, "f") ?: return expect(false, "no export f")
+  expectEqual(outcomeText(wasm.invoke(mut store, f.address, [], 100)), "[43]")!
+  expectEqual(outcomeText(wasm.invoke(mut store, get.address, [], 100)), "[42]")!
+  null

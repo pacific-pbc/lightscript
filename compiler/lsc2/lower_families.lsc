@@ -1,0 +1,862 @@
+// Error families on the typed path (N9).
+//
+// A family value is an interface value (lower_interfaces.lsc): the
+// address of a payload, a heap buffer whose data is a copy of the member,
+// then the address of the member's table for the family. The table's
+// entries are the copier, one getter per family field, and then the
+// address of the member's descriptor, a heap buffer whose data is
+//
+//   id, show, report, count, families, trace, then `count` pairs
+//  (id, table)
+//
+// `id` is `familyId` of the member's linked name, so a test of one member
+// compares two numbers. `show` is the member's `show.T` (lower_show.lsc).
+// `report` writes the member as `main`'s error (`lowerFamilyReport`), and
+// is 0 where `main` returns no family. `families` is the address of the
+// pairs: a family's id and the member's table for that family, in the
+// order of the member's `impl`, so a test of another family, and a change
+// of family, read the list (`familyFind`). L3.3: `trace` is the offset of
+// the member's trace word in its data, so a family value reads and adds
+// to its member's trace whichever member it holds (lower_traces.lsc).
+//
+// The Rust lsc's descriptor and tables are constants. lsc2 has no data
+// that holds a function's address yet, so a function of lsc2's makes each
+// member's descriptor and tables at its first box, and a data cell holds
+// the descriptor from then on (`lowerFamilyDescriptor`). A member named on
+// its own stays unboxed, as any struct is; `familyConvert` boxes it where a
+// family is expected.
+//
+// A payload is counted as an interface value's is: each place
+// that holds a family value holds a reference to its payload
+// (lower_lists.lsc, `holdsBuffer`), and the last release frees it. Its
+// one element is the member, whose `drops.T` releases what the member
+// holds (`setDrops`), which the box retained. A box that a call's
+// argument makes, where a parameter's type expects the family, is the
+// call's, which releases it once the call returns
+// (`releaseArgumentBoxes`). A place that keeps a value that `coerce`
+// boxed, a binding, a field, an element or a result, takes its references
+// as `keepConverted` says, as the box has them already. A member read
+// from a box is a copy of the member's bytes, borrowed, as a union's
+// payload is, and a binding read that way never moves out
+// (`familyUnboxes`). Until Nov 13 2026 a box made from a new member, by a
+// return, a declared local or a `| null` result, kept what the member
+// holds forever, and a member read from a box retained what it holds with
+// no release to match: 3 blocks live per pass in our probe
+// under `--checked-heap` (tests/compiler_lsc2_n9/frees-family-boxes.lsc).
+
+import codegen
+
+// FNV-1a over `name`'s bytes: the
+// stable id of a member or a family.
+fn familyId(name: str) -> int:
+  let hash = -3750763034362895579
+  for byte in name.bytes():
+    now hash = hash.bitXor(byte.to(int, wrap)).mul(1099511628211, wrap)
+  hash
+
+// The offset of word `word` of a descriptor's data.
+fn descriptorWord(word: int) -> int:
+  headerBytes().add(word.mul(8, saturate), saturate)
+
+// The offset of the descriptor's pair `index`, its family's id, then its
+// table one word on.
+fn descriptorPair(index: int) -> int:
+  descriptorWord(index.mul(2, saturate).add(6, saturate))
+
+// Whether `ty` is a family, or a union with a family among its members.
+fn holdsFamily(facts: TypeFacts, ty: int) -> bool:
+  for m in facts.env.members(ty):
+    if facts.env.familyOf(m.ty) != null: return true
+  false
+
+// Whether a value of the union member `member` can be a `to`: it fits, or
+// it is a family that can hold one of
+// `to`'s members (by `Env.intersect`).
+fn familyReaches(facts: TypeFacts, member: int, to: int) -> bool:
+  env = facts.env
+  if env.fits(to, member): return true
+  family = env.familyOf(member) ?: return false
+  for t in env.members(to):
+    if env.isMember(t.ty, family) or env.familyOf(t.ty) != null: return true
+  false
+
+// The interface type of family `name`.
+fn familyType(facts: TypeFacts, name: str) -> int | codegen.CodegenError:
+  (
+    facts.env.interned.get(typeKey("interface", name, -1, []))
+    ?: codegen.missing(f'the family `${name}`')
+  )
+
+// The descriptor of the member that the value of family type `family` at
+// `value` holds, in a new temporary: the table's last entry.
+fn familyDescriptorOf(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  family: int
+) -> int | codegen.CodegenError:
+  table = tableFor(facts, family)!
+  fields = table.fields.length()
+  d = now l.value()
+  now l.add(codegen.Load(dst: d, addr: value, offset: 8, width: 8, signed: false))
+  now l.add(
+    codegen.Load(
+      dst: d
+      addr: d
+      offset: entryOffset(fields.add(1, saturate))
+      width: 8
+      signed: false
+    )
+  )
+  d
+
+// The member's table for the family whose id is `id`, of the value of
+// family type `family` at `value`, or 0 when its member is not in that
+// family: a walk of the descriptor's pairs, as `@lsc.family.find` walks
+// them. In a new temporary.
+fn familyFind(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  family: int
+  id: int
+) -> int | codegen.CodegenError:
+  found = now l.value()
+  now l.add(codegen.Copy(dst: found, src: lit(0)))
+  mark = l.values
+  d = familyDescriptorOf(mut l, facts, value, family)!
+  count = now l.value()
+  now l.add(codegen.Load(dst: count, addr: d, offset: descriptorWord(3), width: 8, signed: false))
+  at = now l.value()
+  now l.add(codegen.Load(dst: at, addr: d, offset: descriptorWord(4), width: 8, signed: false))
+  wanted = now l.value()
+  now l.add(codegen.Copy(dst: wanted, src: lit(id)))
+  scratch = now l.value()
+  head = now l.fresh()
+  step = now l.fresh()
+  done = now l.fresh()
+  now l.add(codegen.Place(label: head))
+  now l.add(codegen.Branch(cond: count, label: done, when: false))
+  now l.add(codegen.Load(dst: scratch, addr: at, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Compare(dst: scratch, op: "==", a: scratch, b: wanted))
+  now l.add(codegen.Branch(cond: scratch, label: step, when: false))
+  now l.add(codegen.Load(dst: found, addr: at, offset: 8, width: 8, signed: false))
+  now l.add(codegen.Jump(label: done))
+  now l.add(codegen.Place(label: step))
+  now l.add(codegen.Arith(dst: at, op: "+", a: at, b: lit(16)))
+  now l.add(codegen.Arith(dst: count, op: "-", a: count, b: lit(1)))
+  now l.add(codegen.Jump(label: head))
+  now l.add(codegen.Place(label: done))
+  now l.release(mark)
+  found
+
+// Whether the value of family type `family` at `value` (no union) is a
+// `target`, as 1 or 0: a member compares the descriptor's id, another
+// family reads its list.
+fn familyValueIs(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  family: int
+  target: int
+) -> codegen.Operand | codegen.CodegenError:
+  env = facts.env
+  name = env.info(family).name
+  for t in env.members(target):
+    if t.ty == family: return lit(1)
+  result = now l.value()
+  now l.add(codegen.Copy(dst: result, src: lit(0)))
+  mark = l.values
+  for t in env.members(target):
+    info = env.info(t.ty)
+    if info.kind == "adt" and env.isMember(t.ty, name):
+      d = familyDescriptorOf(mut l, facts, value, family)!
+      wanted = now l.value()
+      now l.add(codegen.Copy(dst: wanted, src: lit(familyId(info.name))))
+      now l.add(codegen.Load(dst: d, addr: d, offset: descriptorWord(0), width: 8, signed: false))
+      now l.add(codegen.Compare(dst: d, op: "==", a: d, b: wanted))
+      now l.add(codegen.Arith(dst: result, op: "|", a: result, b: d))
+    elif other := env.familyOf(t.ty):
+      table = familyFind(mut l, facts, value, family, familyId(other))!
+      now l.add(codegen.Compare(dst: table, op: "!=", a: table, b: lit(0)))
+      now l.add(codegen.Arith(dst: result, op: "|", a: result, b: table))
+    now l.release(mark)
+  result
+
+// `is` where the value's type `from` or the tested `target` holds a
+// family, as 1 or 0, or null for a test the union code makes as it is. A
+// union member that is a family is tested only when the tag selects it, as
+// its payload is read.
+fn familyIs(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  from: int
+  target: int
+) -> codegen.Operand | codegen.CodegenError | null:
+  if not holdsFamily(facts, from) and not holdsFamily(facts, target): return null
+  env = facts.env
+  if kindOf(facts, from) != "union":
+    if env.familyOf(from) != null: return familyValueIs(mut l, facts, value, from, target)
+    return lit(if env.fits(target, from): 1 else: 0)
+  result = now l.value()
+  now l.add(codegen.Copy(dst: result, src: lit(0)))
+  tag = tagOf(mut l, value)
+  mark = l.values
+  end = now l.fresh()
+  let i = 0
+  for member in env.parts(from):
+    whole = env.fits(target, member.ty)
+    part = not whole and env.familyOf(member.ty) != null and familyReaches(facts, member.ty, target)
+    if whole or part:
+      next = now l.fresh()
+      same = compared(mut l, "==", tag, lit(i))
+      now l.add(codegen.Branch(cond: same, label: next, when: false))
+      if whole:
+        now l.add(codegen.Copy(dst: result, src: lit(1)))
+      else:
+        payload = offsetOf(mut l, value, 8)
+        test = familyValueIs(mut l, facts, payload, member.ty, target)!
+        now l.add(codegen.Copy(dst: result, src: test))
+      now l.add(codegen.Jump(label: end))
+      now l.add(codegen.Place(label: next))
+      now l.release(mark)
+    now i = i.add(1, saturate)
+  now l.add(codegen.Place(label: end))
+  now l.release(mark)
+  result
+
+// `x is T`, node `id`, or a `| is T` case, node `id`, of the subject `x`
+// at `value`, of type `from`, where a family is involved (`familyIs`):
+// whether it holds, negated by `| is not` and `is not`. Null otherwise.
+fn familyTest(
+  mut l: Lowering
+  facts: TypeFacts
+  id: int
+  value: codegen.Operand
+  from: int
+  negated: bool
+) -> codegen.Operand | codegen.CodegenError | null:
+  tested = facts.tests.get(id) ?: return null
+  if not holdsFamily(facts, from) and not holdsFamily(facts, tested): return null
+  held = familyIs(mut l, facts, value, from, tested)
+  if held is codegen.CodegenError: return held
+  test = held ?: return null
+  if not negated: return test
+  v = now l.value()
+  now l.add(codegen.Arith(dst: v, op: "^", a: test, b: lit(1)))
+  v
+
+// A place for a value of `ty` that the branches of a conversion fill: an
+// area, for an aggregate, or a temporary that starts as 0.
+fn familyPlace(mut l: Lowering, facts: TypeFacts, ty: int) -> int:
+  if isAggregate(facts, ty): return areaFor(mut l, facts, ty)
+  v = now l.value()
+  now l.add(codegen.Copy(dst: v, src: lit(0)))
+  v
+
+// `value`, of type `ty`, into `place` (`familyPlace`).
+fn fillPlace(
+  mut l: Lowering
+  facts: TypeFacts
+  place: int
+  ty: int
+  value: codegen.Operand
+) -> null | codegen.CodegenError:
+  if isAggregate(facts, ty): return storeInto(mut l, facts, place, 0, ty, value, ty)
+  now l.add(codegen.Copy(dst: place, src: value))
+  null
+
+// `coerce` and `narrowed` where `from` or `to` holds a family, or null for
+// the cases the union code handles as they are. A member is boxed where
+// its family is expected; a family value narrowed to a member is that
+// member read from the box, borrowed, as a union's payload is; one
+// narrowed to another family takes the member's table for it; one
+// narrowed to a union of members
+// and families is tested for each.
+fn familyConvert(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  from: int
+  to: int
+) -> codegen.Operand | codegen.CodegenError | null:
+  if from == to: return null
+  if not holdsFamily(facts, from) and not holdsFamily(facts, to): return null
+  fk = kindOf(facts, from)
+  tk = kindOf(facts, to)
+  if fk == "never" or tk == "never": return null
+  env = facts.env
+  if fk == "union":
+    place = familyPlace(mut l, facts, to)
+    tag = tagOf(mut l, value)
+    mark = l.values
+    end = now l.fresh()
+    let i = 0
+    for member in env.parts(from):
+      if familyReaches(facts, member.ty, to):
+        next = now l.fresh()
+        same = compared(mut l, "==", tag, lit(i))
+        now l.add(codegen.Branch(cond: same, label: next, when: false))
+        now l.release(mark)
+        payload = loadFrom(mut l, facts, value, 8, member.ty)
+        converted = coerce(mut l, facts, payload, member.ty, to)!
+        fillPlace(mut l, facts, place, to, converted)!
+        now l.add(codegen.Jump(label: end))
+        now l.add(codegen.Place(label: next))
+        now l.release(mark)
+      now i = i.add(1, saturate)
+    now l.add(codegen.Place(label: end))
+    now l.release(place.add(1, saturate))
+    return place
+  if env.familyOf(from) != null:
+    // The member, copied out of the payload, borrowed: the payload holds
+    // what it holds, as a union holds its payload's, so a place that keeps
+    // the copy retains it (lower_lists.lsc, `keep`), and a return of a
+    // binding read this way retains it and still releases the binding
+    // (`familyUnboxes`, `movesOut`). The copy retained what it holds until
+    // Nov 13 2026, from before payloads were freed, and nothing
+    // released that: each read of a narrowed binding that a place kept or
+    // a call took left 3 blocks live (our probe,
+    // tests/compiler_lsc2_n9/frees-family-boxes.lsc).
+    if tk == "adt":
+      out = areaFor(mut l, facts, to)
+      mark = l.values
+      payload = now l.value()
+      now l.add(codegen.Load(dst: payload, addr: value, offset: 0, width: 8, signed: false))
+      member = offsetOf(mut l, payload, headerBytes())
+      now l.add(
+        codegen.CopyBytes(to: out, from: member, bytes: codegen.Lit(value: sizeOf(facts, to)))
+      )
+      now l.release(mark)
+      return out
+    if other := env.familyOf(to):
+      out = areaFor(mut l, facts, to)
+      mark = l.values
+      table = familyFind(mut l, facts, value, from, familyId(other))!
+      payload = now l.value()
+      now l.add(codegen.Load(dst: payload, addr: value, offset: 0, width: 8, signed: false))
+      now l.add(codegen.Store(addr: out, offset: 0, value: payload, width: 8))
+      now l.add(codegen.Store(addr: out, offset: 8, value: table, width: 8))
+      now l.release(mark)
+      return out
+    if tk == "union" and memberIndex(facts, to, from) < 0:
+      place = familyPlace(mut l, facts, to)
+      mark = l.values
+      end = now l.fresh()
+      for target in env.parts(to):
+        if familyReaches(facts, from, target.ty):
+          next = now l.fresh()
+          test = familyValueIs(mut l, facts, value, from, target.ty)!
+          now l.add(codegen.Branch(cond: test, label: next, when: false))
+          now l.release(mark)
+          narrowed_value = coerce(mut l, facts, value, from, target.ty)!
+          converted = coerce(mut l, facts, narrowed_value, target.ty, to)!
+          fillPlace(mut l, facts, place, to, converted)!
+          now l.add(codegen.Jump(label: end))
+          now l.add(codegen.Place(label: next))
+          now l.release(mark)
+      now l.add(codegen.Place(label: end))
+      now l.release(place.add(1, saturate))
+      return place
+    return null
+  if env.familyOf(to) != null and fk == "adt": return boxedMember(mut l, facts, value, from, to)
+  null
+
+// The member `value`, of struct type `source`, as a value of its family
+// `target`: a new payload with a copy of it, which retains what it holds,
+// and the member's table for the family, from its descriptor.
+fn boxedMember(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  source: int
+  target: int
+) -> codegen.Operand | codegen.CodegenError:
+  env = facts.env
+  family = env.info(target).name
+  let index = -1
+  let i = 0
+  for name in env.families(env.info(source).name):
+    if name == family: now index = i
+    now i = i.add(1, saturate)
+  if index < 0: return codegen.missing(f'`${env.text(source)}`\'s table for `${family}`')
+  out = areaFor(mut l, facts, target)
+  mark = l.values
+  d = now l.value()
+  now l.add(
+    codegen.Call(dst: d, callee: madeFunction(mut l, "family.descriptor", source), args: [])
+  )
+  table = now l.value()
+  pair = descriptorPair(index)
+  now l.add(
+    codegen.Load(dst: table, addr: d, offset: pair.add(8, saturate), width: 8, signed: false)
+  )
+  payload = now l.value()
+  now l.add(
+    codegen.Call(
+      dst: payload
+      callee: l.helpers.add(allocHelper(), saturate)
+      args: [lit(sizeOf(facts, source))]
+    )
+  )
+  storeInto(mut l, facts, payload, headerBytes(), source, value, source)!
+  keepUnless(mut l, facts, false, payload, headerBytes(), source)
+  boxDrops(mut l, facts, payload, source)
+  now l.add(codegen.Store(addr: out, offset: 0, value: payload, width: 8))
+  now l.add(codegen.Store(addr: out, offset: 8, value: table, width: 8))
+  now l.release(mark)
+  out
+
+// Gives `payload`, a new payload of a member of type `member`, its one
+// element, the member, and the release of what that holds as the payload
+// is freed (lower_lists.lsc, `setDrops`).
+fn boxDrops(mut l: Lowering, facts: TypeFacts, payload: codegen.Operand, member: int):
+  now l.add(codegen.Store(addr: payload, offset: 32, value: lit(1), width: 8))
+  setDrops(mut l, facts, payload, member)
+
+// A call's argument whose `coerce` to its parameter's type boxed a member
+// (`coercionBoxes`): the value it made, `converted`, of type `to`, from
+// `source`, of type `from`.
+struct ArgumentBox:
+  converted: codegen.Operand
+  source: codegen.Operand
+  from: int
+  to: int
+
+// Whether `coerce` boxes a member, or a member inside a tuple or a union,
+// as a value of type `from` becomes type `to` (`familyConvert`,
+// `boxedMember`): `coerce`'s own walk, without its code.
+fn coercionBoxes(facts: TypeFacts, from: int, to: int) -> bool:
+  if from == to: return false
+  fk = kindOf(facts, from)
+  tk = kindOf(facts, to)
+  if fk == "never" or tk == "never": return false
+  env = facts.env
+  if holdsFamily(facts, from) or holdsFamily(facts, to):
+    if fk == "union":
+      for member in env.parts(from):
+        if familyReaches(facts, member.ty, to) and coercionBoxes(facts, member.ty, to): return true
+      return false
+    if env.familyOf(from) != null: return false
+    if env.familyOf(to) != null and fk == "adt": return true
+  if tk == "tuple" and fk == "tuple":
+    if env.sameRepresentation(from, to): return false
+    source = facts.shapes.get(from) ?: return false
+    target = facts.shapes.get(to) ?: return false
+    let i = 0
+    for part_to in target.types:
+      part_from = source.types.get(i) ?: part_to
+      if coercionBoxes(facts, part_from, part_to): return true
+      now i = i.add(1, saturate)
+    return false
+  if tk != "union": return false
+  if fk == "union":
+    if sameMembers(facts, from, to): return false
+    for part in env.parts(from):
+      member = env.parts(to).get(fittingMember(facts, to, part.ty)) ?: continue
+      if coercionBoxes(facts, part.ty, member.ty): return true
+    return false
+  member = env.parts(to).get(fittingMember(facts, to, from)) ?: return false
+  coercionBoxes(facts, from, member.ty)
+
+// Whether `familyConvert` reads a member out of a family value's box, a
+// copy that holds no references of its own, as a value of type `from` is
+// read as type `to`: `familyConvert`'s own walk, without its code, as
+// `coercionBoxes` is `coerce`'s. A binding read so never moves out
+// (lower_interfaces.lsc, `readsBindingInside`): its payload holds what the
+// member holds, so a return retains the copy and releases the binding.
+fn familyUnboxes(facts: TypeFacts, from: int, to: int) -> bool:
+  if from == to: return false
+  if not holdsFamily(facts, from) and not holdsFamily(facts, to): return false
+  fk = kindOf(facts, from)
+  tk = kindOf(facts, to)
+  if fk == "never" or tk == "never": return false
+  env = facts.env
+  if fk == "union":
+    for member in env.parts(from):
+      if familyReaches(facts, member.ty, to) and familyUnboxes(facts, member.ty, to): return true
+    return false
+  if env.familyOf(from) == null: return false
+  if tk == "adt": return true
+  if env.familyOf(to) != null: return false
+  if tk == "union" and memberIndex(facts, to, from) < 0:
+    for target in env.parts(to):
+      if familyReaches(facts, from, target.ty) and familyUnboxes(facts, from, target.ty):
+        return true
+  false
+
+// After `storeInto` put `value`, of type `from`, into the place at `base`
+// + `offset` as type `to`: the place's references, as `keepUnless` takes
+// them, `fresh` where `value` is new, also where `coerce` boxed a member
+// (`coercionBoxes`). A box is new, with the one reference to its payload,
+// and has retained what its member holds (`boxedMember`); the rest of the
+// place is a copy of `value`'s bytes. So a new `value`, whose references
+// move to the place and which no other place releases, gives up what each
+// boxed member holds (`releaseBoxedMembers`), and a place that retains a
+// `value` that is not new gives back the box's reference that took one too
+// many (`releaseBoxes`). Before Nov 13 2026 only a return of a value that
+// is not new did either: a new member boxed by a return, a declared local
+// or a `| null` result kept 3 blocks live per pass (our probe,
+// tests/compiler_lsc2_n9/frees-family-boxes.lsc), and a member in a
+// binding boxed by a declared local, its box too.
+fn keepConverted(
+  mut l: Lowering
+  facts: TypeFacts
+  fresh: bool
+  base: codegen.Operand
+  offset: int
+  to: int
+  value: codegen.Operand
+  from: int
+):
+  if not coercionBoxes(facts, from, to):
+    keepUnless(mut l, facts, fresh, base, offset, to)
+    return
+  mark = l.values
+  at = offsetOf(mut l, base, offset)
+  if not fresh:
+    countRefs(mut l, facts, at, to, 1)
+    releaseBoxes(mut l, facts, at, value, from, to)
+  elif frees(l):
+    releaseBoxedMembers(mut l, facts, at, value, from, to)
+  now l.release(mark)
+
+// Releases each box that `coerce` made as it made `source`, a value of
+// type `from`, the value `converted` of type `to`, along `coerce`'s walk
+// (`coercionBoxes`): a box's payload, which the call that `converted` was
+// an argument of has returned from, and whose parameter took references
+// of its own where it kept the value, or which a place that retained
+// `converted` holds one reference too many to (`keepConverted`).
+fn releaseBoxes(
+  mut l: Lowering
+  facts: TypeFacts
+  converted: codegen.Operand
+  source: codegen.Operand
+  from: int
+  to: int
+):
+  releaseAlongBoxes(mut l, facts, converted, source, from, to, false)
+
+// Releases, once, what each member that `coerce` boxed as it made
+// `source`, a new value of type `from`, the value `converted` of type `to`,
+// holds: the box retained it (`boxedMember`), and `source`'s own
+// references moved to the place that keeps `converted`, which releases
+// only the box's (`keepConverted`). The box holds the other reference, so
+// none of them ends here.
+fn releaseBoxedMembers(
+  mut l: Lowering
+  facts: TypeFacts
+  converted: codegen.Operand
+  source: codegen.Operand
+  from: int
+  to: int
+):
+  releaseAlongBoxes(mut l, facts, converted, source, from, to, true)
+
+// `coerce`'s walk from `source`, of type `from`, to `converted`, of type
+// `to`, to each box it made (`coercionBoxes`): there, the release of the
+// box's payload (`releaseBoxes`), or, with `members`, of what the boxed
+// member at `source` holds (`releaseBoxedMembers`).
+fn releaseAlongBoxes(
+  mut l: Lowering
+  facts: TypeFacts
+  converted: codegen.Operand
+  source: codegen.Operand
+  from: int
+  to: int
+  members: bool
+):
+  if not coercionBoxes(facts, from, to): return
+  env = facts.env
+  fk = kindOf(facts, from)
+  tk = kindOf(facts, to)
+  mark = l.values
+  if holdsFamily(facts, from) or holdsFamily(facts, to):
+    if fk == "union":
+      let i = 0
+      for member in env.parts(from):
+        if familyReaches(facts, member.ty, to) and coercionBoxes(facts, member.ty, to):
+          next = now l.fresh()
+          tag = tagOf(mut l, source)
+          now l.add(codegen.Compare(dst: tag, op: "!=", a: tag, b: lit(i)))
+          now l.add(codegen.Branch(cond: tag, label: next, when: true))
+          payload_at = offsetOf(mut l, source, 8)
+          releaseAlongBoxes(mut l, facts, converted, payload_at, member.ty, to, members)
+          now l.add(codegen.Place(label: next))
+          now l.release(mark)
+        now i = i.add(1, saturate)
+      return
+    if env.familyOf(to) != null and fk == "adt":
+      if members:
+        // The box holds them too, so the count stays above 0.
+        countRefs(mut l, facts, source, from, -1)
+      else:
+        payload = now l.value()
+        now l.add(codegen.Load(dst: payload, addr: converted, offset: 0, width: 8, signed: false))
+        releaseBuffer(mut l, payload)
+      now l.release(mark)
+      return
+  if tk == "tuple" and fk == "tuple":
+    shape_from = facts.shapes.get(from) ?: return
+    shape_to = facts.shapes.get(to) ?: return
+    let i = 0
+    for part_to in shape_to.types:
+      part_from = shape_from.types.get(i) ?: part_to
+      at = offsetOf(mut l, converted, shape_to.offsets.get(i) ?: 0)
+      from_at = offsetOf(mut l, source, shape_from.offsets.get(i) ?: 0)
+      releaseAlongBoxes(mut l, facts, at, from_at, part_from, part_to, members)
+      now l.release(mark)
+      now i = i.add(1, saturate)
+    return
+  if fk == "union":
+    let i = 0
+    for part in env.parts(from):
+      if member := env.parts(to).get(fittingMember(facts, to, part.ty)):
+        if coercionBoxes(facts, part.ty, member.ty):
+          next = now l.fresh()
+          tag = tagOf(mut l, source)
+          now l.add(codegen.Compare(dst: tag, op: "!=", a: tag, b: lit(i)))
+          now l.add(codegen.Branch(cond: tag, label: next, when: true))
+          at = offsetOf(mut l, converted, 8)
+          payload_at = offsetOf(mut l, source, 8)
+          releaseAlongBoxes(mut l, facts, at, payload_at, part.ty, member.ty, members)
+          now l.add(codegen.Place(label: next))
+          now l.release(mark)
+      now i = i.add(1, saturate)
+    return
+  member = env.parts(to).get(fittingMember(facts, to, from)) ?: return
+  member_at = offsetOf(mut l, converted, 8)
+  releaseAlongBoxes(mut l, facts, member_at, source, from, member.ty, members)
+  now l.release(mark)
+
+// After a call returns: releases the boxes that its arguments `boxes`
+// made (`releaseBoxes`).
+fn releaseArgumentBoxes(mut l: Lowering, facts: TypeFacts, boxes: List<ArgumentBox>):
+  for b in boxes:
+    releaseBoxes(mut l, facts, b.converted, b.source, b.from, b.to)
+
+// After a call of a closure that a list method makes, or after a compare,
+// which `coerce` gave `converted`, of type `to`, made from `source`, of
+// type `from`: the release of each box that made (`releaseBoxes`), as
+// `releaseArgumentBoxes` releases a call's, where the program frees. With
+// no box it adds nothing. Until Nov 13 2026 these boxes were never
+// released: 4 blocks live per member boxed (our probes,
+// tests/compiler_lsc2_n9/frees-family-closures.lsc and
+// frees-family-compares.lsc).
+fn releaseUsedBox(
+  mut l: Lowering
+  facts: TypeFacts
+  converted: codegen.Operand
+  source: codegen.Operand
+  from: int
+  to: int
+):
+  if frees(l): releaseBoxes(mut l, facts, converted, source, from, to)
+
+// Appends the printed form of the family value of type `family` at `at`,
+// which is its member's:
+// the descriptor's `show`.
+fn familyShow(
+  mut l: Lowering
+  facts: TypeFacts
+  family: int
+  at: codegen.Operand
+  acc: codegen.Operand
+) -> null | codegen.CodegenError:
+  mark = l.values
+  d = familyDescriptorOf(mut l, facts, at, family)!
+  show = now l.value()
+  now l.add(codegen.Load(dst: show, addr: d, offset: descriptorWord(1), width: 8, signed: false))
+  data = now l.value()
+  now l.add(codegen.Load(dst: data, addr: at, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Arith(dst: data, op: "+", a: data, b: lit(headerBytes())))
+  now l.add(codegen.CallAddr(dst: show, target: show, args: [data, acc]))
+  now l.release(mark)
+  null
+
+// The field `name` of the value at `value`, of the union type `ty` whose
+// members all join one family that declares the field, read from whichever
+// member it holds, borrowed, as the narrower type `to` the checker gives
+// it. A `null` member, which `x?.f`
+// tests first, has no branch.
+fn familyUnionField(
+  mut l: Lowering
+  facts: TypeFacts
+  value: codegen.Operand
+  ty: int
+  name: str
+  to: int
+) -> codegen.Operand | codegen.CodegenError:
+  env = facts.env
+  place = familyPlace(mut l, facts, to)
+  tag = tagOf(mut l, value)
+  mark = l.values
+  end = now l.fresh()
+  let i = 0
+  for member in env.parts(ty):
+    if member.ty == tyNull():
+      now i = i.add(1, saturate)
+      continue
+    next = now l.fresh()
+    same = compared(mut l, "==", tag, lit(i))
+    now l.add(codegen.Branch(cond: same, label: next, when: false))
+    now l.release(mark)
+    payload = offsetOf(mut l, value, 8)
+    let field: codegen.Operand = nothing()
+    let field_ty = to
+    if env.familyOf(member.ty) != null:
+      table = tableFor(facts, member.ty)!
+      index = fieldIndex(table, name)
+      if index < 0: return codegen.missing(f'field `${name}`')
+      now field_ty = (
+        table.fields.get(index)
+        ?: return codegen.missing(f'field `${name}`')
+      ).declared.ty
+      result = if isAggregate(facts, field_ty): areaFor(mut l, facts, field_ty) else: -1
+      now field = fieldThrough(mut l, facts, payload, table, index, result)!
+    else:
+      shape = (
+        facts.shapes.get(member.ty)
+        ?: return codegen.missing(f'the layout of `${env.text(member.ty)}`')
+      )
+      let found = -1
+      let j = 0
+      for each in shape.names:
+        if each == name: now found = j
+        now j = j.add(1, saturate)
+      offset = shape.offsets.get(found) ?: return codegen.missing(f'field `${name}`')
+      now field_ty = shape.types.get(found) ?: to
+      now field = loadFrom(mut l, facts, payload, offset, field_ty)
+    converted = narrowed(mut l, facts, field, field_ty, to)!
+    fillPlace(mut l, facts, place, to, converted)!
+    now l.add(codegen.Jump(label: end))
+    now l.add(codegen.Place(label: next))
+    now l.release(mark)
+    now i = i.add(1, saturate)
+  now l.add(codegen.Place(label: end))
+  now l.release(place.add(1, saturate))
+  place
+
+// Whether `main` returns a value that may hold a family, so each member's
+// descriptor needs its report.
+fn mainReportsFamily(l: Lowering, facts: TypeFacts) -> bool:
+  main = l.functions.get("main") ?: return false
+  holdsFamily(facts, l.returns.get(main) ?: tyUnit())
+
+// Made function `index`, `family.descriptor` of member type `made.ty`: the
+// member's descriptor, made with its table for each family it joins at
+// the first call, and held in a data cell from then on.
+fn lowerFamilyDescriptor(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  made: Made
+) -> null | codegen.CodegenError:
+  env = facts.env
+  member = made.ty
+  name = env.info(member).name
+  families = env.families(name)
+  count = families.length()
+  shape = facts.shapes.get(member) ?: return codegen.missing(f'the layout of `${env.text(member)}`')
+  now l.func = index
+  now l.area = 0
+  now l.sret = -1
+  now l.work = -1
+  now l.gen = null
+  now l.owned = Map<int, bool>()
+  now l.slots = 0
+  now l.values = 0
+  now l.most = 0
+  now l.kept = 0
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: 0, values: 0, kept: 0, noinline: false))
+  cell_index = dataIndex(l)
+  mut zeros = Bytes.withCapacity(16)
+  while zeros.length() < 16:
+    now zeros.push(0)
+  mut data = l.data
+  now l.data = []
+  now data.push(zeros)
+  now l.data = data
+  cell = now l.value()
+  now l.add(codegen.DataAddr(dst: cell, index: cell_index))
+  d = now l.value()
+  // Acquire, so a worker that finds the cell filled reads the entries
+  // stored before it, on arm64 too.
+  now l.add(codegen.LoadAcquire(dst: d, addr: cell, width: 8))
+  done = now l.fresh()
+  now l.add(codegen.Branch(cond: d, label: done, when: true))
+  now l.add(
+    codegen.Call(
+      dst: d
+      callee: l.helpers.add(allocHelper(), saturate)
+      args: [lit(count.mul(2, saturate).add(6, saturate).mul(8, saturate))]
+    )
+  )
+  word = now l.value()
+  now l.add(codegen.Copy(dst: word, src: lit(familyId(name))))
+  now l.add(codegen.Store(addr: d, offset: descriptorWord(0), value: word, width: 8))
+  now l.add(codegen.FuncAddr(dst: word, callee: madeFunction(mut l, "show", member)))
+  now l.add(codegen.Store(addr: d, offset: descriptorWord(1), value: word, width: 8))
+  if mainReportsFamily(l, facts):
+    now l.add(codegen.FuncAddr(dst: word, callee: madeFunction(mut l, "family.report", member)))
+    now l.add(codegen.Store(addr: d, offset: descriptorWord(2), value: word, width: 8))
+  else:
+    now l.add(codegen.Store(addr: d, offset: descriptorWord(2), value: lit(0), width: 8))
+  now l.add(codegen.Store(addr: d, offset: descriptorWord(3), value: lit(count), width: 8))
+  now l.add(codegen.Arith(dst: word, op: "+", a: d, b: lit(descriptorPair(0))))
+  now l.add(codegen.Store(addr: d, offset: descriptorWord(4), value: word, width: 8))
+  now l.add(codegen.Store(addr: d, offset: descriptorWord(5), value: lit(shape.trace), width: 8))
+  table = now l.value()
+  let j = 0
+  for family in families:
+    family_ty = familyType(facts, family)!
+    family_table = tableFor(facts, family_ty)!
+    fields = family_table.fields.length()
+    now l.add(
+      codegen.Call(
+        dst: table
+        callee: l.helpers.add(allocHelper(), saturate)
+        args: [lit(fields.add(2, saturate).mul(8, saturate))]
+      )
+    )
+    let entry = 0
+    while entry <= fields:
+      made_entry = madeEntry(mut l, "interface", member, family_ty, entry)
+      now l.add(codegen.FuncAddr(dst: word, callee: made_entry))
+      now l.add(codegen.Store(addr: table, offset: entryOffset(entry), value: word, width: 8))
+      now entry = entry.add(1, saturate)
+    now l.add(
+      codegen.Store(addr: table, offset: entryOffset(fields.add(1, saturate)), value: d, width: 8)
+    )
+    pair = descriptorPair(j)
+    now l.add(codegen.Copy(dst: word, src: lit(familyId(family))))
+    now l.add(codegen.Store(addr: d, offset: pair, value: word, width: 8))
+    now l.add(codegen.Store(addr: d, offset: pair.add(8, saturate), value: table, width: 8))
+    now j = j.add(1, saturate)
+  // Release: the entries are stored before the cell names them.
+  now l.add(codegen.StoreRelease(addr: cell, value: d, width: 8))
+  now l.add(codegen.Place(label: done))
+  now l.add(codegen.Return(value: d))
+  finishMade(mut l, index, 0, enter)
+
+// Made function `index`, `family.report` of member type `made.ty`, which
+// takes the address of a member's data and writes it as `main`'s error,
+// as `main`'s own report of the struct writes it (heap.lsc,
+// `errorReportOps`).
+fn lowerFamilyReport(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  made: Made
+) -> null | codegen.CodegenError:
+  mut ops: List<codegen.Op> = [
+    codegen.Enter(index: index, params: 1, values: 6, kept: 6, noinline: false)
+  ]
+  for op in errorReportOps(mut l, facts, made.ty, 0, 0, true)!:
+    now ops.push(op)
+  now ops.push(codegen.Return(value: lit(0)))
+  for op in ops:
+    now l.add(op)
+  null

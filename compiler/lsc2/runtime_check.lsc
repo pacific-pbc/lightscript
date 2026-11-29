@@ -1,0 +1,1355 @@
+// The runtime's own primitives in lsc2's checker, as lsc checks
+// them (docs/runtime-in-lightscript.md, section 2): the type
+// `Addr`, its methods, the `rt.*` namespace and `@export`,
+// which only a runtime unit (`Program.runtime_unit`) may use. A
+// program gets the Rust lsc's messages: `rt.*` is a runtime
+// primitive, `@target` and `@export` go only in runtime/, and
+// `Addr` is no type (types.lsc, `resolveInner`).
+//
+// Ported too: `asm` and `@target` (`keepTarget` and `asmExpr`), `rt.address`, and the global forms
+// (`rt.global`, `rt.alignedGlobal`, `rt.external`, `rt.threadLocal` and `rt.setting`), whose
+// symbols must agree across the unit (`runtimeGlobal`, `refuseSymbolClashes`). Not ported yet:
+// `rt.copyBlock`. A unit that uses it stands aside; a program gets lsc's line for it. The
+// `Addr` methods are ported: memory orders, volatile and aligned access, `exchange`, `add` and
+// `sub`. `Span` (types.lsc), `@extern` and `@noinline` are ported too.
+
+// The names `rt.*` takes, for
+// the message a program gets.
+fn rtOperations() -> List<str>:
+  [
+    "address"
+    "global"
+    "alignedGlobal"
+    "external"
+    "threadLocal"
+    "setting"
+    "alloc"
+    "tryAlloc"
+    "extend"
+    "shrink"
+    "must"
+    "data"
+    "setLength"
+    "release"
+    "releaseInto"
+    "dropNow"
+    "copy"
+    "copyBlock"
+    "null"
+    "function"
+    "table"
+    "cell"
+    "frame"
+    "scratch"
+  ]
+
+// The `rt.*` forms of a unit that lsc2 does not check yet (this file's
+// head): at one, the checker stands aside.
+fn unportedOperations() -> List<str>:
+  ["copyBlock"]
+
+// The most `T`s one `rt.frame` or `rt.scratch` takes: 4 KiB of 64-bit
+// words.
+fn frameLimit() -> int:
+  512
+
+// The type `Addr`, interned on first use.
+fn addrType(mut env: Env) -> int:
+  now env.primitive("Addr", "Addr", false, 0)
+
+fn uint64Type() -> int:
+  intTypeId("uint64") ?: tyInt()
+
+// A scalar that a runtime unit can load, store, pass and return: an
+// integer of at most 64 bits, a float or `Addr`.
+fn runtimeScalar(env: Env, ty: int) -> bool:
+  t = env.info(ty)
+  small = t.kind == "int" and t.bits <= 64
+  small or t.kind == "float" or t.kind == "Addr"
+
+// The type that argument `arg` of `load`, `rt.table` and the rest names:
+// an integer type of at most 64 bits, a float or `Addr`.
+fn runtimeTypeArgument(typer: Typer, mut env: Env, arg: int, name: str) -> int | Diagnostic:
+  n = typer.nodeAt(arg)
+  if n.kind == "name" and typer.lookup(n.text) is null:
+    if n.text == "float32": return tyFloat32()
+    if n.text == "float64": return tyFloat64()
+    if n.text == "Addr": return addrType(mut env)
+    if ty := intTypeId(n.text):
+      if env.info(ty).bits <= 64: return ty
+  typer.at(
+    arg
+    f'`${name}` takes a type first: an integer type of at most 64 bits, a float or `Addr`'
+  )
+
+// Each of `args` checked against its type in `types`, in order.
+fn fitArguments(
+  mut typer: Typer
+  mut env: Env
+  args: List<int>
+  types: List<int>
+) -> null | Diagnostic:
+  let i = 0
+  for arg in args:
+    ty = types.get(i) ?: tyNever()
+    fitted = now typer.elementValue(mut env, arg, env.plain(ty))
+    fitted!
+    now i = i.add(1, saturate)
+  null
+
+// An atomic access's type: an integer, or `Addr` where `addr` allows it
+// (a load, store, exchange or compare-and-swap with an order).
+fn atomicType(typer: Typer, env: Env, arg: int, ty: int, addr: bool) -> null | Diagnostic:
+  k = env.kind(ty)
+  if k == "int" or (addr and k == "Addr"): return null
+  if addr: return typer.at(arg, "an atomic access takes an integer type or `Addr`")
+  typer.at(arg, "an atomic access takes an integer type")
+
+// The memory orders, given
+// last as `wrap` is.
+fn allOrders() -> List<str>:
+  ["relaxed", "acquire", "release", "acquireRelease"]
+
+// Node `arg`, given last to `method`: a name that no binding holds, one
+// of the memory orders `allowed`.
+fn memoryOrder(typer: Typer, arg: int, method: str, allowed: List<str>) -> null | Diagnostic:
+  n = typer.nodeAt(arg)
+  if n.kind == "name" and typer.lookup(n.text) is null and allowed.contains(n.text): return null
+  let names = ""
+  for order in allowed:
+    now names = if names == "": f'`${order}`' else: names + ", " + f'`${order}`'
+  typer.at(arg, f'`${method}` takes its memory order last: ${names}')
+
+// `rt.<method>(...)`, where `rt` names no binding: its type, or, in a
+// program, the error for a primitive and null for another method.
+fn runtimeNamespace(
+  mut typer: Typer
+  mut env: Env
+  id: int
+  method: str
+  args: List<int>
+  marked: bool
+) -> Typing | Diagnostic | null:
+  if not typer.program.runtime_unit:
+    if rtOperations().contains(method):
+      return typer.at(
+        id
+        f'`rt.${method}` is a runtime primitive: only the runtime\'s own files (runtime/) use it'
+      )
+    return null
+  if unportedOperations().contains(method): return aside(f'`rt.${method}`')
+  typer.immutableMethod(id, marked)!
+  name = "rt." + method
+  typer.checkWait(id, name, false)!
+  addr = addrType(mut env)
+  word = uint64Type()
+  none = rangeEmpty()
+  if method == "alloc" or method == "tryAlloc":
+    typer.operationArity(id, name, args, 2)!
+    fitArguments(mut typer, mut env, args, [word, addr])!
+    return Typing(ty: addr, range: none)
+  // `rt.extend(buffer, capacity)`: the buffer moved to a larger mapping,
+  // or null (lower_runtime.lsc).
+  if method == "extend":
+    typer.operationArity(id, name, args, 2)!
+    fitArguments(mut typer, mut env, args, [addr, word])!
+    return Typing(ty: addr, range: none)
+  // `rt.shrink(buffer, capacity)`: the buffer cut down in place to a
+  // mapping with room for `capacity` bytes, or null (lower_runtime.lsc).
+  if method == "shrink":
+    typer.operationArity(id, name, args, 2)!
+    fitArguments(mut typer, mut env, args, [addr, word])!
+    return Typing(ty: addr, range: none)
+  if method == "must" or method == "data":
+    typer.operationArity(id, name, args, 1)!
+    fitArguments(mut typer, mut env, args, [addr])!
+    return Typing(ty: addr, range: none)
+  if method == "setLength":
+    typer.operationArity(id, name, args, 2)!
+    fitArguments(mut typer, mut env, args, [addr, word])!
+    return Typing(ty: tyUnit(), range: none)
+  if method == "release":
+    typer.operationArity(id, name, args, 1)!
+    fitArguments(mut typer, mut env, args, [addr])!
+    return Typing(ty: tyUnit(), range: none)
+  if method == "releaseInto":
+    typer.operationArity(id, name, args, 2)!
+    fitArguments(mut typer, mut env, args, [addr, addr])!
+    return Typing(ty: tyUnit(), range: none)
+  if method == "dropNow" or method == "copy":
+    typer.operationArity(id, name, args, 3)!
+    fitArguments(mut typer, mut env, args, [addr, addr, word])!
+    return Typing(ty: tyUnit(), range: none)
+  if method == "null":
+    typer.operationArity(id, name, args, 0)!
+    return Typing(ty: addr, range: none)
+  if method == "function":
+    typer.operationArity(id, name, args, 1)!
+    arg = args.get(0) ?: -1
+    target = typer.nodeAt(arg)
+    if target.kind != "name" or typer.lookup(target.text) is Binding:
+      return typer.at(arg, "`rt.function` takes the name of a function")
+    sig = (
+      typer.sigs.get(target.text)
+      ?: return typer.at(arg, "`rt.function` takes the name of a function")
+    )
+    if sig.type_params.length() > 0 or sig.capabilities.length() > 0:
+      return typer.at(
+        arg
+        f'`rt.function(${target.text})`: a callback takes no type parameter and no capability'
+      )
+    return Typing(ty: addr, range: none)
+  if method == "table":
+    typer.operationArity(id, name, args, 2)!
+    first = args.get(0) ?: -1
+    ty = (runtimeTypeArgument(typer, mut env, first, name))!
+    if env.kind(ty) != "int": return typer.at(first, "`rt.table` holds integers")
+    list = args.get(1) ?: -1
+    if typer.nodeAt(list).kind != "list":
+      return typer.at(list, "`rt.table` takes a list of integer literals")
+    // Each item is a literal, so its range is its value: checked directly,
+    // which keeps the 30,000 numbers of the Unicode tables cheap to check.
+    full = env.full(ty)
+    for item in typer.nodeAt(list).kids:
+      value = (
+        typer.literalBound(item)
+        ?: return typer.at(item, "`rt.table` takes a list of integer literals")
+      )
+      if not full.contains(value):
+        return typer.at(item, f'this literal does not fit in `${env.text(ty)}`')
+    return Typing(ty: addr, range: none)
+  // `rt.scratch` is an `rt.frame` slot that is not zeroed.
+  if method == "cell" or method == "frame" or method == "scratch":
+    typer.operationArity(id, name, args, 2)!
+    runtimeTypeArgument(typer, mut env, args.get(0) ?: -1, name)!
+    count = args.get(1) ?: -1
+    n = typer.nodeAt(count)
+    most = if method == "cell": 1048576 else: frameLimit()
+    if n.kind != "int" or n.value < 1 or n.value > most:
+      return typer.at(count, f'`${name}` takes a count literal from 1 to ${most}')
+    return Typing(ty: addr, range: none)
+  if method == "address":
+    typer.operationArity(id, name, args, 1)!
+    fitArguments(mut typer, mut env, args, [word])!
+    return Typing(ty: addr, range: none)
+  if method == "global" or method == "alignedGlobal":
+    aligned = method == "alignedGlobal"
+    if aligned:
+      typer.operationArity(id, name, args, 4)!
+    elif args.length() < 3 or args.length() > 4:
+      return typer.at(
+        id
+        "`rt.global` takes a type, a count, the symbol and, for a count of 1, an initial value"
+      )
+    ty = (runtimeTypeArgument(typer, mut env, args.get(0) ?: -1, name))!
+    count = (globalCount(typer, args.get(1) ?: -1, name))!
+    symbol = (globalSymbol(typer, args.get(2) ?: -1, name))!
+    let initial = boundZero()
+    let align = globalAlign()
+    if value := args.get(3):
+      if aligned:
+        n = typer.nodeAt(value)
+        if n.kind != "int" or not globalAlignments().contains(n.value):
+          return typer.at(
+            value
+            "`rt.alignedGlobal` takes its alignment last: a power of two from 16 to 4096"
+          )
+        now align = n.value
+      elif count == 1 and env.kind(ty) == "int":
+        now initial = (initialLiteral(typer, env, value, ty, "rt.global"))!
+      else:
+        return typer.at(value, "only an integer `rt.global` of count 1 takes an initial value")
+    form = if aligned: "`rt.alignedGlobal`" else: "`rt.global`"
+    used = GlobalUse(form: form, ty: ty, count: count, initial: initial, align: align)
+    runtimeGlobal(mut typer, id, symbol, used)!
+    return Typing(ty: addr, range: none)
+  // `rt.external(T, "symbol")`, or `rt.external(T, n, "symbol")` for `n`
+  // of them: a global that the runtime's LLVM text defines.
+  if method == "external":
+    if args.length() < 2 or args.length() > 3:
+      return typer.at(id, "`rt.external` takes a type, an optional count and the symbol")
+    ty = (runtimeTypeArgument(typer, mut env, args.get(0) ?: -1, name))!
+    let count = 1
+    if args.length() == 3: now count = (globalCount(typer, args.get(1) ?: -1, name))!
+    symbol = (globalSymbol(typer, args.get(args.length().sub(1, saturate)) ?: -1, name))!
+    used = GlobalUse(form: "`rt.external`", ty: ty, count: count, initial: boundZero(), align: 0)
+    runtimeGlobal(mut typer, id, symbol, used)!
+    return Typing(ty: addr, range: none)
+  if method == "threadLocal" or method == "setting":
+    arity = if method == "setting": 2 else: 3
+    typer.operationArity(id, name, args, arity)!
+    first = args.get(0) ?: -1
+    ty = (runtimeTypeArgument(typer, mut env, first, name))!
+    if env.kind(ty) != "int":
+      return typer.at(first, f'`${name}` takes an integer type of at most 64 bits')
+    symbol = (globalSymbol(typer, args.get(1) ?: -1, name))!
+    if method == "setting":
+      used = GlobalUse(form: "`rt.setting`", ty: ty, count: 0, initial: boundZero(), align: 0)
+      runtimeGlobal(mut typer, id, symbol, used)!
+      return Typing(ty: ty, range: env.full(ty))
+    initial = (initialLiteral(typer, env, args.get(2) ?: -1, ty, name))!
+    // A thread's block starts as zeroed
+    // memory on macOS, with no template.
+    if not initial.isZero():
+      return typer.at(
+        args.get(2) ?: -1
+        "`rt.threadLocal` starts at 0: a new thread's block is zeroed memory; store the value plus an offset, as runtime/worker.lsc's slot does"
+      )
+    used = GlobalUse(form: "`rt.threadLocal`", ty: ty, count: 1, initial: initial, align: 0)
+    runtimeGlobal(mut typer, id, symbol, used)!
+    return Typing(ty: addr, range: none)
+  typer.at(id, f'unknown runtime primitive `${name}`')
+
+// One use of a global's symbol, which every other use in the unit must
+// repeat: the form that names it, its type, its
+// count (0 for `rt.setting`, which has no storage
+// of its own), its initial value and its alignment.
+struct GlobalUse:
+  form: str
+  ty: int
+  count: int
+  initial: Bound
+  align: int
+
+  fn same(self, other: GlobalUse) -> bool:
+    (
+      self.form == other.form
+      and self.ty == other.ty
+      and self.count == other.count
+      and self.initial.same(other.initial)
+      and self.align == other.align
+    )
+
+// A global's use, and the first position in the source of any use of its
+// symbol, where `refuseSymbolClashes` puts the symbol.
+struct GlobalFirst:
+  used: GlobalUse
+  line: int
+  col: int
+
+// `rt.global`'s alignment, and the least `rt.alignedGlobal` takes.
+fn globalAlign() -> int:
+  16
+
+// The alignments `rt.alignedGlobal` takes: the powers of two from 16 to
+// 4096.
+fn globalAlignments() -> List<int>:
+  [16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
+
+// A global form's count, a literal from 1 to 2^20.
+fn globalCount(typer: Typer, arg: int, name: str) -> int | Diagnostic:
+  n = typer.nodeAt(arg)
+  if n.kind != "int" or n.value < 1 or n.value > 1048576:
+    return typer.at(arg, f'`${name}` takes a count literal from 1 to 1048576')
+  n.value
+
+// A global form's symbol, a string
+// literal that `runtimeSymbol` takes.
+fn globalSymbol(typer: Typer, arg: int, name: str) -> str | Diagnostic:
+  n = typer.nodeAt(arg)
+  symbol = bytesText(n.data)
+  if n.kind != "string" or not runtimeSymbol(symbol):
+    return typer.at(arg, f'`${name}` takes its symbol as a string: letters, digits, `_` and `.`')
+  symbol
+
+// An initial value: an integer literal, negated or not, that fits in
+// integer type `ty`.
+fn initialLiteral(typer: Typer, env: Env, value: int, ty: int, form: str) -> Bound | Diagnostic:
+  if literal := typer.literalBound(value):
+    if env.full(ty).contains(literal): return literal
+  typer.at(
+    value
+    f'`${form}`\'s initial value is an integer literal that fits in `${env.text(ty)}`'
+  )
+
+// Each use of one symbol in a unit must agree with the first, in form,
+// type, count, initial value and alignment. The
+// table keeps the earliest position of any use.
+fn runtimeGlobal(mut typer: Typer, id: int, symbol: str, used: GlobalUse) -> null | Diagnostic:
+  n = typer.nodeAt(id)
+  mut globals = typer.runtime_globals
+  if earlier := globals.get(symbol):
+    if earlier.used.form != used.form:
+      return typer.at(
+        id
+        f'the global `${symbol}` is named by ${earlier.used.form} and by ${used.form}: one form per symbol'
+      )
+    if not earlier.used.same(used):
+      return typer.at(
+        id
+        f'the global `${symbol}` is used with another type, count, initial value or alignment'
+      )
+    if n.line > earlier.line or (n.line == earlier.line and n.col >= earlier.col): return null
+  now typer.runtime_globals = Map<str, GlobalFirst>()
+  now globals[symbol] = GlobalFirst(used: used, line: n.line, col: n.col)
+  now typer.runtime_globals = globals
+  null
+
+// Whether node `id` is the address of an `rt.frame` or `rt.scratch` slot,
+// in a runtime unit: the call itself, a binding that holds one, an
+// `offset` from one, or an `if` whose branch
+// ends in one. A call may take such an address,
+// since it returns before the slot dies, but it
+// is never returned, stored or captured.
+fn frameAddress(typer: Typer, id: int) -> bool:
+  if not typer.program.runtime_unit: return false
+  n = typer.nodeAt(id)
+  if n.kind == "method" and (n.text == "frame" or n.text == "scratch"):
+    r = typer.nodeAt(typer.kid(id, 0))
+    return r.kind == "name" and r.text == "rt" and typer.lookup("rt") is null
+  if n.kind == "method" and n.text == "offset": return frameAddress(typer, typer.kid(id, 0))
+  if n.kind == "name":
+    if b := typer.lookup(n.text): return typer.frame_locals.contains(b.id)
+    return false
+  if n.kind == "if":
+    for branch in [typer.kid(id, 1), typer.kid(id, 2)]:
+      block = typer.nodeAt(branch)
+      tail = block.kids.get(block.kids.length().sub(1, saturate)) ?: -1
+      if block.kind == "block" and tail >= 0 and frameAddress(typer, tail): return true
+  false
+
+// Marks binding `name`, just bound or assigned node `value`, as holding a
+// frame address when `value` is one. The mark stays for the function.
+fn bindFrameAddress(mut typer: Typer, name: str, value: int):
+  if not frameAddress(typer, value): return
+  b = typer.lookup(name) ?: return
+  mut locals = typer.frame_locals
+  now typer.frame_locals = []
+  now locals.push(b.id)
+  now typer.frame_locals = locals
+
+// The error for a frame address that would outlive its slot.
+fn frameEscape(typer: Typer, how: str) -> str:
+  f'an `rt.frame` or `rt.scratch` address cannot be ${how}: the slot dies when `${typer.function_name}` returns'
+
+// A method of an `Addr` value.
+fn addrMethod(
+  mut typer: Typer
+  mut env: Env
+  id: int
+  receiver: int
+  method: str
+  args: List<int>
+  marked: bool
+) -> Typing | Diagnostic:
+  typer.immutableMethod(id, marked)!
+  typer.checkWait(id, method, false)!
+  addr = addrType(mut env)
+  checked_ok = now typer.expr(mut env, receiver, addr)
+  checked_ok!
+  first = args.get(0) ?: -1
+  let result = tyUnit()
+  if method == "offset":
+    typer.operationArity(id, method, args, 1)!
+    fitArguments(mut typer, mut env, args, [tyInt()])!
+    now result = addr
+  elif method == "load" and args.length() == 2:
+    ty = (runtimeTypeArgument(typer, mut env, first, method))!
+    atomicType(typer, env, first, ty, true)!
+    memoryOrder(typer, args.get(1) ?: -1, method, ["relaxed", "acquire"])!
+    now result = ty
+  elif (
+    method == "load"
+    or method == "loadAcquire"
+    or method == "loadVolatile"
+    or method == "loadAligned"
+  ):
+    typer.operationArity(id, method, args, 1)!
+    ty = (runtimeTypeArgument(typer, mut env, first, method))!
+    if method == "loadAcquire": atomicType(typer, env, first, ty, false)!
+    now result = ty
+  elif (
+    method == "store"
+    or method == "storeRelease"
+    or method == "storeVolatile"
+    or method == "storeAligned"
+  ):
+    ordered = method == "store" and args.length() == 3
+    if not ordered: typer.operationArity(id, method, args, 2)!
+    ty = (runtimeTypeArgument(typer, mut env, first, method))!
+    stored = args.get(1) ?: -1
+    fitArguments(mut typer, mut env, [stored], [ty])!
+    if frameAddress(typer, stored): return typer.at(stored, frameEscape(typer, "stored"))
+    if ordered:
+      atomicType(typer, env, first, ty, true)!
+      memoryOrder(typer, args.get(2) ?: -1, method, ["relaxed", "release"])!
+    elif method == "storeRelease":
+      atomicType(typer, env, first, ty, false)!
+  elif method == "compareSwap":
+    ordered = args.length() == 4
+    if not ordered: typer.operationArity(id, method, args, 3)!
+    ty = (runtimeTypeArgument(typer, mut env, first, method))!
+    atomicType(typer, env, first, ty, ordered)!
+    fitArguments(mut typer, mut env, args.slice(1, 3) ?: [], [ty, ty])!
+    // The new value is stored; the expected one is only compared.
+    swapped = args.get(2) ?: -1
+    if frameAddress(typer, swapped): return typer.at(swapped, frameEscape(typer, "stored"))
+    if ordered: memoryOrder(typer, args.get(3) ?: -1, method, allOrders())!
+    now result = tyBool()
+  elif method == "exchange" or method == "add" or method == "sub":
+    typer.operationArity(id, method, args, 3)!
+    ty = (runtimeTypeArgument(typer, mut env, first, method))!
+    atomicType(typer, env, first, ty, method == "exchange")!
+    value = args.get(1) ?: -1
+    fitArguments(mut typer, mut env, [value], [ty])!
+    if method == "exchange" and frameAddress(typer, value):
+      return typer.at(value, frameEscape(typer, "stored"))
+    memoryOrder(typer, args.get(2) ?: -1, method, allOrders())!
+    now result = ty
+  elif method == "isNull":
+    typer.operationArity(id, method, args, 0)!
+    now result = tyBool()
+  elif method == "same":
+    typer.operationArity(id, method, args, 1)!
+    fitArguments(mut typer, mut env, args, [addr])!
+    now result = tyBool()
+  elif method == "word":
+    typer.operationArity(id, method, args, 0)!
+    now result = uint64Type()
+  elif method == "call":
+    if args.length() == 0: return typer.at(id, "`call` takes the result type first")
+    head = typer.nodeAt(first)
+    now result = if head.kind == "name" and head.text == "unit":
+      tyUnit()
+    else:
+      (runtimeTypeArgument(typer, mut env, first, method))!
+    for arg in args.slice(1, args.length()) ?: []:
+      found = (now typer.expr(mut env, arg, -1))!
+      if not runtimeScalar(env, found.ty):
+        return typer.at(
+          arg
+          f'`call` passes integers, floats and `Addr`, not `${env.text(found.ty)}`'
+        )
+  else:
+    return typer.at(id, f'unknown method `${method}` for `Addr`')
+  Typing(ty: result, range: env.full(result))
+
+// `@export("symbol")` on function node `fid` of a runtime unit: the
+// symbol, or null; in a program,
+// `@export` is an error.
+fn exportSymbol(program: Program, fid: int) -> str | Diagnostic | null:
+  symbolAnnotation(program, fid, "export")
+
+// `@extern("symbol")` on function node `fid` of a runtime unit: the
+// symbol of the function it declares, defined in another
+// unit, or null. It has no body, so no `@export`.
+fn externSymbol(program: Program, fid: int) -> str | Diagnostic | null:
+  symbol = symbolAnnotation(program, fid, "extern")!
+  if symbol is str:
+    f = program.nodes.get(fid) ?: noNode()
+    if e := annotationOn(program, f, "export"):
+      return diagnostic(e.line, e.col, "an `@extern` function has no body to `@export`")
+  symbol
+
+// `@noinline` on function node `fid`: in a runtime unit
+// only, once, with no argument, and on a function with a
+// body; whether the function has the mark. Both compilers
+// keep the function's calls as calls: lsc2's lowering sets
+// the function's `Enter.noinline` (lower.lsc, `isNoinline`),
+// which its inliner honours (compiler/codegen/inline.lsc).
+fn noinlineMark(program: Program, fid: int) -> bool | Diagnostic:
+  f = program.nodes.get(fid) ?: return false
+  mut marks: List<Node> = []
+  for kid in f.kids:
+    a = program.nodes.get(kid) ?: continue
+    if a.kind == "annotation" and a.text == "noinline": now marks.push(a)
+  mark = marks.get(0) ?: return false
+  if not program.runtime_unit:
+    return diagnostic(
+      mark.line
+      mark.col
+      "`@noinline` goes only in the runtime's own files (runtime/)"
+    )
+  if marks.length() > 1:
+    return diagnostic(mark.line, mark.col, f'`@noinline` is given twice on `${f.text}`')
+  if mark.kids.length() != 0:
+    return diagnostic(mark.line, mark.col, "`@noinline` takes no argument")
+  if annotationOn(program, f, "extern") is Node:
+    return diagnostic(mark.line, mark.col, "an `@extern` function has no body to keep out of line")
+  true
+
+// Whether function node `fid` has `@noinline`, which `noinlineMark` allows
+// only in a runtime unit.
+fn isNoinline(program: Program, fid: int) -> bool:
+  f = program.nodes.get(fid) ?: return false
+  annotationOn(program, f, "noinline") is Node
+
+// Annotation `@<name>("symbol")` on function node `fid`: one string, a
+// symbol, in a runtime unit only.
+fn symbolAnnotation(program: Program, fid: int, name: str) -> str | Diagnostic | null:
+  f = program.nodes.get(fid) ?: return null
+  mut found: List<Node> = []
+  for kid in f.kids:
+    a = program.nodes.get(kid) ?: continue
+    if a.kind == "annotation" and a.text == name: now found.push(a)
+  a = found.get(0) ?: return null
+  if not program.runtime_unit:
+    return diagnostic(a.line, a.col, f'`@${name}` goes only in the runtime\'s own files (runtime/)')
+  if found.length() > 1:
+    return diagnostic(a.line, a.col, f'`@${name}` is given twice on `${f.text}`')
+  arg = program.nodes.get(a.kids.get(0) ?: -1) ?: noNode()
+  shown = bytesText(arg.data)
+  if (
+    a.kids.length() != 1
+    or arg.value != 0
+    or not shown.startsWith("string(\"")
+    or not shown.endsWith("\")")
+  ):
+    return diagnostic(a.line, a.col, f'`@${name}` takes one string, the symbol')
+  symbol = unescaped(shown.slice(8, shown.length().sub(2, saturate)) ?: "")
+  if not runtimeSymbol(symbol):
+    return diagnostic(
+      a.line
+      a.col
+      f'`@${name}("${symbol}")` is not a symbol: letters, digits, `_` and `.`'
+    )
+  symbol
+
+// The string that dump.lsc's `quoted` shows as `shown`, between its
+// quotes: each `\"`, `\\`, `\n`, `\t`, `\r` and `\u{...}` undone.
+fn unescaped(shown: str) -> str:
+  bytes = shown.bytes()
+  mut out = Bytes.withCapacity(bytes.length())
+  let i = 0
+  while i < bytes.length():
+    c = bytes.get(i) ?: uint8(0)
+    now i = i.add(1, saturate)
+    if c != 92:
+      now out.push(c)
+      continue
+    e = bytes.get(i) ?: uint8(0)
+    now i = i.add(1, saturate)
+    if e == 110:
+      now out.push(10)
+    elif e == 116:
+      now out.push(9)
+    elif e == 114:
+      now out.push(13)
+    elif e == 117:
+      // `\u{` and one or two hex digits: a control byte.
+      let value = 0
+      now i = i.add(1, saturate)
+      while i < bytes.length() and (bytes.get(i) ?: uint8(125)) != 125:
+        d = int(bytes.get(i) ?: uint8(48))
+        digit = if d >= 97: d - 87 else: d - 48
+        now value = value.mul(16, saturate).add(digit, saturate)
+        now i = i.add(1, saturate)
+      now i = i.add(1, saturate)
+      now out.push(value.to(uint8, wrap))
+    else:
+      now out.push(e)
+  text = out.text()
+  if text is str: text else: ""
+
+// Whether `name` is a symbol a unit may define: a letter or `_`, then
+// letters, digits, `_` and `.`, as C's identifiers and the runtime's own
+// `lsc.` symbols are.
+fn runtimeSymbol(name: str) -> bool:
+  bytes = name.bytes()
+  if bytes.length() == 0: return false
+  let i = 0
+  while i < bytes.length():
+    b = bytes.get(i) ?: 0
+    letter = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+    later = (b >= 48 and b <= 57) or b == 46
+    if not letter and not (later and i > 0): return false
+    now i = i.add(1, saturate)
+  true
+
+// The functions lsc's catalog checks, in its order: the free
+// functions and struct methods, then each interface's methods.
+fn catalogFunctions(program: Program) -> List<int>:
+  mut out = program.functions
+  for id in program.interfaces:
+    for kid in (program.nodes.get(id) ?: noNode()).kids:
+      if (program.nodes.get(kid) ?: noNode()).kind == "fn": now out.push(kid)
+  out
+
+// Whether function node `f` has an annotation other than `@export`, and in
+// a unit `@extern` and `@noinline`: what lsc's catalog checks and lsc2
+// does not. In a program, catalog.lsc refuses `@extern`. A doc is checked
+// (typer.lsc, `docSections` on a unit's docs), so it stands nothing aside:
+// a unit's docstrings never turn its checks off.
+fn uncheckedMeta(program: Program, f: Node) -> bool:
+  for kid in f.kids:
+    m = program.nodes.get(kid) ?: continue
+    own = m.text == "extern" or m.text == "noinline"
+    symbol = m.text == "export" or (program.runtime_unit and own)
+    if m.kind == "annotation" and not symbol: return true
+  false
+
+// The scopes: each has a class it
+// knows, and a name of its own.
+fn checkScopes(program: Program) -> null | Diagnostic:
+  mut seen: List<str> = []
+  for id in program.scopes:
+    s = program.nodes.get(id) ?: continue
+    class = (program.names.get(id) ?: []).get(0) ?: ""
+    if class != "read" and class != "sensitive" and class != "write":
+      return diagnostic(
+        s.line
+        s.col
+        f'scope `${s.text}` has class `${class}`; a class is `read`, `sensitive` or `write`'
+      )
+    if seen.contains(s.text):
+      return diagnostic(s.line, s.col, f'scope `${s.text}` is declared twice')
+    now seen.push(s.text)
+  null
+
+// Function node `f`'s first annotation `name`, or null.
+fn annotationOn(program: Program, f: Node, name: str) -> Node | null:
+  for kid in f.kids:
+    m = program.nodes.get(kid) ?: continue
+    if m.kind == "annotation" and m.text == name: return m
+  null
+
+// A program's error for `@target` at annotation `t`,
+// which lsc's catalog gives before `@export`'s. A
+// unit drops `@target` before the catalog's checks.
+fn targetOutside(t: Node) -> Diagnostic:
+  diagnostic(t.line, t.col, "`@target` goes only in the runtime's own files (runtime/)")
+
+// The targets a unit's `@target` names: the
+// four hosts, then bare metal, which has no OS.
+fn unitTargets() -> List<str>:
+  ["linux-x86_64", "linux-arm64", "macos-x86_64", "macos-arm64", "none-arm64"]
+
+// lsc2's name for a target, such as `x86_64-linux`, as a unit's
+// `@target` names it: `linux-x86_64`.
+fn unitTarget(target: str) -> str:
+  // Until a later step adds runtime/wasm.lsc, wasm32 lowers the
+  // units as x86_64 Linux, whose system calls the module answers itself
+  // (compiler/codegen/target_wasm32.lsc).
+  if target == wasmTarget():
+    return "linux-x86_64"
+  parts = target.split("-")
+  f'${parts.get(1) ?: ""}-${parts.get(0) ?: ""}'
+
+// Where `asm` node `id` names its architecture: the parser keeps the
+// position as "line:col".
+fn archPosition(program: Program, id: int) -> (int, int):
+  n = program.nodes.get(id) ?: noNode()
+  at = ((program.more.get(id) ?: []).get(0) ?: "").split(":")
+  line = (boundOfText(at.get(0) ?: "") ?: boundOf(n.line)).toInt() ?: n.line
+  col = (boundOfText(at.get(1) ?: "") ?: boundOf(n.col)).toInt() ?: n.col
+  return (line, col)
+
+// The registers an `asm` block may name, by architecture: the general
+// registers, less the stack pointer, the frame pointer and, on arm64,
+// x18, which macOS reserves.
+fn asmRegisters(arch: str) -> List<str> | null:
+  if arch == "x86_64":
+    return [
+      "rax"
+      "rbx"
+      "rcx"
+      "rdx"
+      "rsi"
+      "rdi"
+      "r8"
+      "r9"
+      "r10"
+      "r11"
+      "r12"
+      "r13"
+      "r14"
+      "r15"
+    ]
+  if arch == "arm64":
+    return [
+      "x0"
+      "x1"
+      "x2"
+      "x3"
+      "x4"
+      "x5"
+      "x6"
+      "x7"
+      "x8"
+      "x9"
+      "x10"
+      "x11"
+      "x12"
+      "x13"
+      "x14"
+      "x15"
+      "x16"
+      "x17"
+      "x19"
+      "x20"
+      "x21"
+      "x22"
+      "x23"
+      "x24"
+      "x25"
+      "x26"
+      "x27"
+      "x28"
+      "x30"
+    ]
+  null
+
+// The vector registers, which an `asm` block may name only as clobbers,
+// since a `use` or a result is an integer: xmm0 to xmm15 on x86_64, v0 to
+// v31 on arm64.
+fn asmVectorRegisters(arch: str) -> List<str>:
+  if arch == "x86_64":
+    return [
+      "xmm0"
+      "xmm1"
+      "xmm2"
+      "xmm3"
+      "xmm4"
+      "xmm5"
+      "xmm6"
+      "xmm7"
+      "xmm8"
+      "xmm9"
+      "xmm10"
+      "xmm11"
+      "xmm12"
+      "xmm13"
+      "xmm14"
+      "xmm15"
+    ]
+  if arch == "arm64":
+    return [
+      "v0"
+      "v1"
+      "v2"
+      "v3"
+      "v4"
+      "v5"
+      "v6"
+      "v7"
+      "v8"
+      "v9"
+      "v10"
+      "v11"
+      "v12"
+      "v13"
+      "v14"
+      "v15"
+      "v16"
+      "v17"
+      "v18"
+      "v19"
+      "v20"
+      "v21"
+      "v22"
+      "v23"
+      "v24"
+      "v25"
+      "v26"
+      "v27"
+      "v28"
+      "v29"
+      "v30"
+      "v31"
+    ]
+  []
+
+// `asm` in a runtime unit. Its type is unit with no result, the
+// result's type with one, or a tuple with several. The checker
+// proves nothing about the instructions; it checks the registers
+// against the architecture the block names, and the values'
+// types: the results, then the `use` lines, then the clobbers.
+// Whether the architecture is the build's, `keepTarget` checks.
+fn asmExpr(mut typer: Typer, mut env: Env, id: int) -> Typing | Diagnostic:
+  n = typer.nodeAt(id)
+  arch = n.text
+  registers = asmRegisters(arch) ?: []
+  if registers.length() == 0:
+    (line, col) = archPosition(typer.program, id)
+    return diagnostic(line, col, "`asm` names its architecture: `x86_64` or `arm64`")
+  vectors = asmVectorRegisters(arch)
+  mut parts: List<Declared> = []
+  mut results: List<str> = []
+  mut used: List<str> = []
+  for kid in n.kids:
+    k = typer.nodeAt(kid)
+    if k.kind != "asm-clobber" and vectors.contains(k.text):
+      return typer.at(
+        kid
+        f'`${k.text}` is a vector register: an `asm` block names it only as a clobber'
+      )
+    if k.kind != "asm-clobber" and not registers.contains(k.text):
+      return typer.at(kid, f'`${k.text}` is not an ${arch} register an `asm` block may name')
+    if k.kind == "asm-output":
+      if results.contains(k.text): return typer.at(kid, f'`${k.text}` holds two results')
+      now results.push(k.text)
+      declared = (now env.resolve(typer.kid(kid, 0)))!
+      wide = env.kind(declared.ty) == "int" and env.info(declared.ty).bits == 64
+      if not wide and env.kind(declared.ty) != "Addr":
+        return typer.at(kid, "an `asm` result is a 64-bit integer or `Addr`")
+      now parts.push(declared)
+    elif k.kind == "asm-use":
+      if used.contains(k.text): return typer.at(kid, f'`${k.text}` is used twice')
+      now used.push(k.text)
+      value = typer.kid(kid, 0)
+      found = (now typer.expr(mut env, value, -1))!
+      ty = found.ty
+      small = env.kind(ty) == "int" and env.info(ty).bits <= 64
+      if not small and env.kind(ty) != "Addr":
+        return typer.at(
+          value
+          f'`use` takes an integer of at most 64 bits or an `Addr`, not `${env.text(ty)}`'
+        )
+    else:
+      // A darwin system call zeroes x18 (XNU's locore.s), but no value
+      // lives there, so no block clobbers it.
+      if arch == "arm64" and k.text == "x18":
+        return typer.at(
+          kid
+          "`x18` is the platform register: no value lives in it, so no block clobbers it"
+        )
+      known = registers.contains(k.text) or vectors.contains(k.text)
+      if k.text != "memory" and k.text != "cc" and not known:
+        return typer.at(kid, f'`${k.text}` is not an ${arch} register an `asm` block may name')
+      if results.contains(k.text):
+        return typer.at(kid, f'`${k.text}` holds a result, so it is not clobbered')
+  ty = if parts.length() == 0:
+    tyUnit()
+  elif parts.length() == 1 and n.value == 0:
+    (parts.get(0) ?: env.plain(tyUnit())).ty
+  else:
+    now env.tuple(parts)
+  range = if env.kind(ty) == "int": env.full(ty) else: rangeEmpty()
+  Typing(ty: ty, range: range)
+
+// An annotation argument's string, with no label, or null.
+fn annotationString(arg: Node) -> str | null:
+  shown = bytesText(arg.data)
+  if arg.value != 0 or not shown.startsWith("string(\"") or not shown.endsWith("\")"): return null
+  unescaped(shown.slice(8, shown.length().sub(2, saturate)) ?: "")
+
+// What lsc's `keep_target` does to a unit before the checker
+// sees it, for `target`, a unit's name for it (`unitTarget`):
+// each function whose `@target` does not name `target` leaves
+// the program, the rest lose their `@target`, and an `asm`
+// block for the other architecture is an error. A dropped
+// function's nodes and each `@target`'s become `dropped`, so
+// that no walk over all of the nodes sees them.
+fn keepTarget(program: Program, target: str) -> Program | Diagnostic:
+  let mut nodes = program.nodes
+  mut kept: List<int> = []
+  mut dropped: List<int> = []
+  mut gone: List<int> = []
+  for fid in program.functions:
+    f = nodes.get(fid) ?: continue
+    mut targets: List<str> = []
+    mut kids: List<int> = []
+    for kid in f.kids:
+      a = nodes.get(kid) ?: continue
+      if a.kind != "annotation" or a.text != "target":
+        now kids.push(kid)
+        continue
+      now gone.push(kid)
+      if targets.length() > 0:
+        return diagnostic(a.line, a.col, f'`@target` is given twice on `${f.text}`')
+      for arg in a.kids:
+        n = nodes.get(arg) ?: continue
+        name = annotationString(n) ?: ""
+        if not unitTargets().contains(name):
+          return diagnostic(
+            n.line
+            n.col
+            f'`@target` takes target names: ${joinTexts(unitTargets(), ", ")}'
+          )
+        now targets.push(name)
+      if targets.length() == 0:
+        return diagnostic(a.line, a.col, "`@target` names at least one target")
+    if targets.length() == 0 or targets.contains(target):
+      if fid >= 0 and fid < nodes.length(): now nodes[fid] = Node(...f, kids: kids)
+      now kept.push(fid)
+    else:
+      now dropped.push(fid)
+      now gone.push(fid)
+  mut stack = gone
+  while stack.length() > 0:
+    id = now stack.pop() ?: break
+    n = nodes.get(id) ?: continue
+    if id >= 0 and id < nodes.length(): now nodes[id] = Node(...n, kind: "dropped")
+    for kid in n.kids:
+      now stack.push(kid)
+  mut items: List<int> = []
+  for id in program.items:
+    if not dropped.contains(id): now items.push(id)
+  kept_program = Program(...program, nodes: nodes, functions: kept, items: items)
+  arch = target.split("-").get(1) ?: ""
+  for fid in kept:
+    f = nodes.get(fid) ?: continue
+    body = f.kids.get(f.kids.length().sub(1, saturate)) ?: continue
+    // The body's nodes in source order: each node before its kids.
+    mut walk = [body]
+    while walk.length() > 0:
+      id = now walk.pop() ?: break
+      n = nodes.get(id) ?: continue
+      if n.kind == "asm" and n.text != arch and (n.text == "x86_64" or n.text == "arm64"):
+        (line, col) = archPosition(kept_program, id)
+        return diagnostic(
+          line
+          col
+          f'`asm ${n.text}` in a build for ${target}: put its function under `@target`'
+        )
+      let i = n.kids.length()
+      while i > 0:
+        now i = i.sub(1, saturate)
+        now walk.push(n.kids.get(i) ?: -1)
+  kept_program
+
+// What lsc's catalog checks before anything else, as far as lsc2 ports
+// it: the scopes, then each function's `@target`, in a program, and
+// `@export`, in a program (an error) or a unit (its symbol), then a
+// unit's `@extern`. A function's other annotations and its doc come next
+// in lsc's catalog, and lsc2 does not check them, so after one the
+// checker stands aside. A unit's `@target`s are gone before this, where
+// `keepTarget` ran first, as `--check-unit` runs it; a unit that still
+// has one stands aside before anything. `checkLinkedWith` runs this on
+// a unit; a program's catalog is catalog.lsc's (`catalogCheck`).
+fn refuseRuntimeForms(program: Program) -> null | Diagnostic:
+  if program.runtime_unit:
+    for fid in program.functions:
+      f = program.nodes.get(fid) ?: continue
+      if annotationOn(program, f, "target") is Node: return aside("annotations")
+  checkScopes(program)!
+  for fid in catalogFunctions(program):
+    f = program.nodes.get(fid) ?: noNode()
+    if t := annotationOn(program, f, "target"): return targetOutside(t)
+    exportSymbol(program, fid)!
+    externSymbol(program, fid)!
+    noinlineMark(program, fid)!
+    if uncheckedMeta(program, f): return aside("annotations")
+  null
+
+// One use of a symbol in a unit, for `refuseSymbolClashes`: where it is,
+// and the form or annotation that names it.
+struct SymbolUse:
+  line: int
+  col: int
+  symbol: str
+  label: str
+
+// One symbol, one function or global, in a unit, and none of the names
+// `rt.` starts, which are the unit's
+// own functions': each `@export` and
+// `@extern`, and each global at its
+// first use, in source order.
+fn refuseSymbolClashes(program: Program, typed: Typed) -> null | Diagnostic:
+  mut uses: List<SymbolUse> = []
+  for symbol, first in typed.globals:
+    now uses.push(
+      SymbolUse(line: first.line, col: first.col, symbol: symbol, label: first.used.form)
+    )
+  for fid in program.functions:
+    f = program.nodes.get(fid) ?: continue
+    for kind in ["export", "extern"]:
+      symbol = (symbolAnnotation(program, fid, kind))!
+      if symbol is str:
+        a = annotationOn(program, f, kind) ?: continue
+        now uses.push(SymbolUse(line: a.line, col: a.col, symbol: symbol, label: f'`@${kind}`'))
+  mut named = Map<str, str>()
+  mut done: List<int> = []
+  while done.length() < uses.length():
+    // The earliest use not yet taken.
+    let next = -1
+    let i = 0
+    for u in uses:
+      if not done.contains(i):
+        earliest = uses.get(next) ?: u
+        if next < 0 or u.line < earliest.line or (u.line == earliest.line and u.col < earliest.col):
+          now next = i
+      now i = i.add(1, saturate)
+    now done.push(next)
+    u = uses.get(next) ?: break
+    if u.symbol.startsWith("rt."):
+      return diagnostic(
+        u.line
+        u.col
+        f'${u.label} names `${u.symbol}`: a symbol that starts with `rt.` is the unit\'s own function\'s'
+      )
+    if earlier := named.get(u.symbol):
+      return diagnostic(
+        u.line
+        u.col
+        f'${u.label} names `${u.symbol}`, which this unit\'s ${earlier} already names: one symbol, one function or global'
+      )
+    now named[u.symbol] = u.label
+  null
+
+// Where the checker stands aside in a program, the first runtime-only form
+// in it, in the Rust lsc's order: `@target` and
+// `@export`; then `Addr` as a type, where the program
+// has no type of that name, in the declarations and then
+// in the bodies, together with `rt.<op>`. N5 compiles
+// none of them, so lsc's message is the right refusal.
+// Null when there is none, or when an annotation lsc2
+// does not check comes first. lsc2 reads no module, so
+// what an import brings is out of its reach.
+//
+// The sweep reports the first runtime-only form, not lsc's first error:
+// lsc's check of a doc (two `when:` sections), a type error and an
+// unknown type before it are lsc2's to miss, and lsc2 names a later line.
+// It walks no service's body; N5 refuses a service anyway. In a function
+// that binds `rt` anywhere, lsc2 cannot tell whether `rt` is in scope at
+// an `rt.<op>`, so at the first one it stands aside for that function and
+// goes on to the next: a later function's runtime form is lsc's error
+// too. If none comes, the program goes to N5, which refuses an
+// `rt.<op>` that is not a method of the local `rt`.
+fn sweepRuntimeForms(program: Program) -> null | Diagnostic:
+  if program.runtime_unit or program.imports.length() > 0: return null
+  for fid in catalogFunctions(program):
+    f = program.nodes.get(fid) ?: noNode()
+    if t := annotationOn(program, f, "target"): return targetOutside(t)
+    exportSymbol(program, fid)!
+    if uncheckedMeta(program, f): return null
+  // A type of the program's own named `Addr`: lsc resolves
+  // `Addr` after the structs, aliases, interfaces and services.
+  let addr = true
+  mut named = typeItems(program)
+  for id in program.services:
+    now named.push(id)
+  for id in named:
+    if (program.nodes.get(id) ?: noNode()).text == "Addr": now addr = false
+  // The declarations: fields and aliases, then signatures. Where a struct
+  // or a function has a type parameter named `Addr`, it is that.
+  mut declared: List<int> = []
+  for id in typeItems(program):
+    if ownsAddr(program, id): continue
+    for kid in (program.nodes.get(id) ?: noNode()).kids:
+      if (program.nodes.get(kid) ?: noNode()).kind != "fn": now declared.push(kid)
+  for fid in catalogFunctions(program):
+    if not ownsAddr(program, fid):
+      f = program.nodes.get(fid) ?: continue
+      for kid in f.kids.slice(0, f.kids.length().sub(1, saturate)) ?: []:
+        now declared.push(kid)
+  if addr:
+    for id in declared:
+      found = runtimeFormIn(program, id, true, false, false)
+      if found is Diagnostic: return found
+  // The bodies.
+  for fid in program.functions:
+    f = program.nodes.get(fid) ?: continue
+    body = f.kids.get(f.kids.length().sub(1, saturate)) ?: -1
+    typed_addr = addr and not ownsAddr(program, fid)
+    found = runtimeFormIn(program, body, typed_addr, true, bindsRt(program, fid))
+    if found is Diagnostic:
+      if isAside(found): continue
+      return found
+  null
+
+// The program's type declarations: its structs, aliases and interfaces.
+fn typeItems(program: Program) -> List<int>:
+  mut out = program.structs
+  for id in program.aliases:
+    now out.push(id)
+  for id in program.interfaces:
+    now out.push(id)
+  out
+
+// Whether function or struct `id` has a type parameter named `Addr`. A
+// method's names hold its struct's type parameters too.
+fn ownsAddr(program: Program, id: int) -> bool:
+  (program.names.get(id) ?: []).contains("Addr")
+
+// Whether function `fid` has a parameter or a binding named `rt`.
+fn bindsRt(program: Program, fid: int) -> bool:
+  mut stack = [fid]
+  while stack.length() > 0:
+    id = now stack.pop() ?: break
+    n = program.nodes.get(id) ?: continue
+    named = n.kind == "param" or n.kind == "decl" or n.kind == "for" or n.kind == "collection-for"
+    if named and n.text == "rt": return true
+    binds = n.kind == "for" or n.kind == "collection-for" or n.kind == "walrus"
+    if (
+      (binds or n.kind == "tuple-bind" or n.kind == "closure" or n.kind == "trailing-block")
+      and (program.names.get(id) ?: []).contains("rt")
+    ):
+      return true
+    for kid in n.kids:
+      now stack.push(kid)
+  false
+
+// The first runtime-only form at node `root` or under it, in source
+// order: `Addr` as a type, if `addr`, and `rt.<op>` or `rt.<name>`, if
+// `rt`. Where `bound` (a binding named `rt` may be in scope), an `rt.` is
+// an aside.
+fn runtimeFormIn(
+  program: Program
+  root: int
+  addr: bool
+  rt: bool
+  bound: bool
+) -> Diagnostic | null:
+  mut stack = [root]
+  while stack.length() > 0:
+    id = now stack.pop() ?: break
+    n = program.nodes.get(id) ?: continue
+    if addr and n.kind == "type" and n.text == "Addr":
+      return diagnostic(n.line, n.col, "unknown type `Addr`")
+    if rt and (n.kind == "method" or n.kind == "field"):
+      r = program.nodes.get(n.kids.get(0) ?: -1) ?: noNode()
+      if r.kind == "name" and r.text == "rt":
+        if bound: return aside("`rt` bound in the function")
+        // Only a call names a runtime primitive.
+        if n.kind == "field" or not rtOperations().contains(n.text):
+          return diagnostic(r.line, r.col, "unknown name `rt`")
+        return diagnostic(
+          n.line
+          n.col
+          f'`rt.${n.text}` is a runtime primitive: only the runtime\'s own files (runtime/) use it'
+        )
+    // The kids, the first on top.
+    let i = n.kids.length()
+    while i > 0:
+      now i = i.sub(1, saturate)
+      kid = n.kids.get(i) ?: -1
+      if kid >= 0: now stack.push(kid)
+  null
+
+// A type that any runtime function may take or return.
+fn unitScalar(env: Env, ty: int) -> bool:
+  k = env.kind(ty)
+  runtimeScalar(env, ty) or k == "bool" or k == "unit" or k == "never"
+
+// Whether `ty` is a runtime unit's `Span` (types.lsc, `newEnv`): a unit
+// has no struct of its own, so the one named `Span` is it.
+fn isSpan(env: Env, ty: int) -> bool:
+  t = env.info(ty)
+  env.program.runtime_unit and t.kind == "adt" and t.name == "Span"
+
+// A tuple of `unitScalar`s and `Span`s, which a function that is not
+// exported may take and return, as `asm` results, and a body may hold.
+fn scalarTuple(env: Env, ty: int) -> bool:
+  if env.kind(ty) != "tuple": return false
+  for p in env.parts(ty):
+    if not unitScalar(env, p.ty) and not isSpan(env, p.ty): return false
+  true
+
+// The results a dotted export may return as a literal struct, as LLVM
+// writes them.
+fn tupleResults() -> List<str>:
+  ["{ i1, i8 }", "{ i1, i32 }", "{ i1, i64 }", "{ i1, i64, i64 }", "{ i1, %lsc.seq }"]
+
+// The LLVM type of a runtime
+// unit's scalar or `Span`.
+fn llvmScalar(env: Env, ty: int) -> str:
+  t = env.info(ty)
+  if t.kind == "bool": return "i1"
+  if t.kind == "int": return f'i${t.bits}'
+  if t.kind == "Addr": return "ptr"
+  if t.kind == "float": return (if t.bits == 32: "float" else: "double")
+  if isSpan(env, ty): return "%lsc.seq"
+  "void"
+
+// Whether tuple `ty` has one of `tupleResults`' shapes.
+fn tupleResult(env: Env, ty: int) -> bool:
+  let shape = "{ "
+  let first = true
+  for p in env.parts(ty):
+    if not first: now shape = shape + ", "
+    now shape = shape + llvmScalar(env, p.ty)
+    now first = false
+  tupleResults().contains(shape + " }")
+
+// A runtime unit sits under the managed layer: its functions take and
+// return scalars, `Addr` and `Span`, and it has no capability, no type
+// parameter, no service and no type of its own. Inside
+// the unit, a function may also take and return a tuple
+// of them. An export or an `@extern` takes no tuple, and
+// only a dotted export returns one, in `tupleResults`'
+// shapes. A C name takes and returns no `Span`.
+fn refuseInUnit(program: Program, typed: Typed) -> null | Diagnostic:
+  if not program.runtime_unit: return null
+  first = program.nodes.get(program.functions.get(0) ?: -1) ?: noNode()
+  if (
+    program.structs.length() > 0
+    or program.aliases.length() > 0
+    or program.interfaces.length() > 0
+    or program.services.length() > 0
+    or program.imports.length() > 0
+  ):
+    return diagnostic(
+      first.line
+      first.col
+      "a runtime unit has only functions: no type, service, interface or import"
+    )
+  env = typed.env
+  for fid in program.functions:
+    f = program.nodes.get(fid) ?: continue
+    sig = typed.sigs.get(f.text) ?: continue
+    if sig.type_params.length() > 0 or sig.capabilities.length() > 0 or sig.gpu:
+      return diagnostic(
+        f.line
+        f.col
+        f'runtime function `${f.text}` takes no type parameter and no capability'
+      )
+    exported_as = exportSymbol(program, fid)!
+    external = externSymbol(program, fid)!
+    symbol = if exported_as is str: exported_as else: external
+    bodiless = external is str
+    exported = symbol is str
+    // A symbol with a dot is the runtime's own, which LLVM code alone
+    // calls, so it may take and return `bool` and `Span`, and return a
+    // tuple.
+    c_name = symbol is str and not symbol.contains(".")
+    mut all = sig.params
+    now all.push(sig.ret)
+    let i = 0
+    for d in all:
+      result = i == sig.params.length()
+      now i = i.add(1, saturate)
+      tuple = scalarTuple(env, d.ty)
+      span = isSpan(env, d.ty)
+      allowed = (
+        unitScalar(env, d.ty)
+        or (span and not c_name)
+        or (tuple and not exported)
+        or (
+          tuple
+          and result
+          and exported
+          and not c_name
+          and not bodiless
+          and tupleResult(env, d.ty)
+        )
+      )
+      if allowed: continue
+      shown = env.text(d.ty)
+      let shapes = ""
+      for shape in tupleResults():
+        now shapes = if shapes == "": shape else: shapes + ", " + shape
+      message = if result and tuple and exported and not c_name and not bodiless:
+        f'exported `${f.text}` returns `${shown}`: a dotted export returns a tuple only as ${shapes}'
+      elif span:
+        f'runtime function `${f.text}` uses `Span`: a C name takes and returns no `Span`, as only a dotted symbol passes `%lsc.seq`'
+      elif tuple and not result:
+        f'runtime function `${f.text}` takes `${shown}`: no export or `@extern` takes a tuple'
+      elif tuple and bodiless:
+        f'external `${f.text}` returns `${shown}`: an `@extern` returns no tuple'
+      elif tuple:
+        f'exported `${f.text}` returns `${shown}`: a C export returns no tuple, as only a dotted one does'
+      else:
+        f'runtime function `${f.text}` uses `${shown}`: a runtime unit has only scalars and `Addr`'
+      return diagnostic(f.line, f.col, message)
+    if exported:
+      let bad = sig.mutables.contains(true)
+      for d in all:
+        if c_name and env.kind(d.ty) == "bool": now bad = true
+      if bad:
+        what = if bodiless: "external" else: "exported"
+        return diagnostic(
+          f.line
+          f.col
+          f'${what} `${f.text}` takes no `mut` parameter and no `bool`: C has neither'
+        )
+  // Inside a function, 128-bit integers are scalars too (number text).
+  for id, ty in typed.types:
+    inner = unitScalar(env, ty) or scalarTuple(env, ty) or env.kind(ty) == "int" or isSpan(env, ty)
+    if not inner:
+      return diagnostic(
+        first.line
+        first.col
+        f'a runtime unit has only scalars, `Addr`, `Span` and tuples of them, not `${env.text(ty)}`'
+      )
+  null

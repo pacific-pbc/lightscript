@@ -1,0 +1,646 @@
+// Window functions (window.c): lag(), row_number(), rank() and dense_rank(),
+// over one window with PARTITION BY and ORDER BY; their frames are ignored,
+// as SQLite ignores them. SQLite
+// rewrites such a query into one over a subquery sorted by the window
+// (sqlite3WindowRewrite), keeps each partition in an ephemeral table
+// (windowCacheFrame is true for lag), and reads lag's row from it by rowid
+// (windowReturnOneRow). This module does the same in two passes over a
+// sorter, as an aggregate query's GROUP BY does.
+
+import parse
+import schema
+import func
+import record
+import ops
+import value
+
+// A window call in the result or the ORDER BY of the core being shown, and
+// the register that holds its value for the row (pWin->regResult).
+struct WinCall:
+  node: int
+  reg: int
+
+// The window calls in `e`, outside any subquery, appended to `out`; one
+// inside another's arguments or window is not looked into.
+fn collectWindows(g: G, e: int, mut out: List<int>):
+  if e < 0: return
+  ast = g.ast
+  k = ast.kind(e)
+  if k == parse.nkSubquery() or k == parse.nkExists() or k == parse.nkInSelect():
+    if k == parse.nkInSelect(): collectWindows(g, ast.kid(e, 0), mut out)
+    return
+  if k == parse.nkFunction() and ast.kid(e, 4) >= 0:
+    now out.push(e)
+    return
+  if k == parse.nkName(): return
+  let i = 0
+  while i < ast.count(e):
+    collectWindows(g, ast.kid(e, i), mut out)
+    now i = i.add(1, saturate)
+
+// The built-in functions that are window functions only (window.c's
+// aWindowFuncs, less the aggregates).
+fn windowOnly(name: str) -> bool:
+  lower = schema.foldName(name)
+  [
+    "row_number"
+    "rank"
+    "dense_rank"
+    "percent_rank"
+    "cume_dist"
+    "ntile"
+    "lead"
+    "lag"
+    "first_value"
+    "last_value"
+    "nth_value"
+  ].contains(lower)
+
+// Whether a window-only function takes `n` arguments: lead and lag one to
+// three, ntile, first_value and last_value one, nth_value two, the rest
+// none (window.c's aWindowFuncs).
+fn windowArgsOk(name: str, n: int) -> bool:
+  lower = schema.foldName(name)
+  if lower == "lead" or lower == "lag": return n >= 1 and n <= 3
+  if lower == "ntile" or lower == "first_value" or lower == "last_value": return n == 1
+  if lower == "nth_value": return n == 2
+  n == 0
+
+// The error for a window-only function called without OVER, or null.
+fn windowOnlyError(g: G, e: int) -> GenError | null:
+  ast = g.ast
+  name = ast.name(ast.kid(e, 0))
+  if ast.kid(e, 4) >= 0 or not windowOnly(name): return null
+  args = ast.kid(e, 1)
+  n = if args >= 0: ast.count(args) else: 0
+  if not windowArgsOk(name, n): return fail(f'wrong number of arguments to function ${name}()')
+  fail(f'misuse of window function ${name}()')
+
+// A RANGE frame with an offset bound over a window whose ORDER BY has other
+// than one term, which sqlite3WindowUpdate refuses before it drops lag's
+// frame.
+fn rangeOffsetMisused(ast: parse.Ast, over: int) -> bool:
+  frame = ast.kid(over, 3)
+  if frame < 0 or ast.flags(frame).bitAnd(15) != 1: return false
+  let offset = false
+  for bound in ast.kidsFrom(frame, 0):
+    if bound < 0: continue
+    f = ast.flags(bound)
+    if f == 2 or f == 4: now offset = true
+  order = ast.kid(over, 2)
+  terms = if order >= 0: ast.count(order) else: 0
+  offset and terms != 1
+
+// The window functions the engine runs: lag and the ranking functions, whose
+// frames SQLite replaces (sqlite3WindowUpdate).
+fn engineWindow(name: str) -> bool:
+  lower = schema.foldName(name)
+  lower == "lag" or lower == "row_number" or lower == "rank" or lower == "dense_rank"
+
+// Whether `name` is rank or dense_rank, which compare their rows' peers.
+fn peerWindow(name: str) -> bool:
+  lower = schema.foldName(name)
+  lower == "rank" or lower == "dense_rank"
+
+// The expressions a call keeps in its row of the ephemeral table, after the
+// tables' columns: lag's arguments, rank's and dense_rank's ORDER BY terms
+// (the peer key), none for row_number.
+fn callArgs(g: G, w: int) -> List<int>:
+  ast = g.ast
+  name = ast.name(ast.kid(w, 0))
+  if peerWindow(name):
+    order = ast.kid(ast.kid(w, 4), 2)
+    mut out: List<int> = []
+    if order >= 0:
+      for t in ast.kidsFrom(order, 0):
+        now out.push(ast.kid(t, 0))
+    return out
+  args = ast.kid(w, 1)
+  if schema.foldName(name) == "lag" and args >= 0: return ast.kidsFrom(args, 0)
+  []
+
+// The tree with the frame taken off the window of each call the engine runs
+// (engineWindow), as sqlite3WindowUpdate replaces those functions' frames
+// before resolving the window; the
+// frame's names, subqueries and calls are then read by nothing. A RANGE
+// frame that update refuses is kept, for checkWindow to refuse.
+fn dropLagFrames(ast: parse.Ast) -> parse.Ast:
+  mut kids = ast.kids
+  let dropped = false
+  let i = 0
+  for n in ast.nodes:
+    if n.kind == parse.nkFunction() and engineWindow(ast.name(ast.kid(i, 0))):
+      over = ast.kid(i, 4)
+      if (
+        ast.kind(over) == parse.nkWindow()
+        and ast.kid(over, 3) >= 0
+        and not rangeOffsetMisused(ast, over)
+      ):
+        slot = ast.node(over).kids.add(3, saturate)
+        if slot >= 0 and slot < kids.length():
+          now kids[slot] = -1
+          now dropped = true
+    now i = i.add(1, saturate)
+  if not dropped: return ast
+  parse.Ast(text: ast.text, nodes: ast.nodes, kids: kids, root: ast.root)
+
+// A window call the engine runs: lag, with one to three arguments, or
+// row_number, rank or dense_rank, with none; no FILTER or DISTINCT, and a
+// window of its own with no base window. Its frame is ignored, as
+// sqlite3WindowUpdate replaces it. Other window functions are refused.
+fn checkWindow(mut g: G, e: int) -> null | GenError:
+  ast = g.ast
+  name = ast.name(ast.kid(e, 0))
+  args = ast.kid(e, 1)
+  n = if args >= 0: ast.count(args) else: 0
+  if not engineWindow(name):
+    if not windowOnly(name):
+      f = findFunction(g, e)!
+      if not func.isAggregate(f): return fail(f'${name}() may not be used as a window function')
+    elif not windowArgsOk(name, n):
+      return fail(f'wrong number of arguments to function ${name}()')
+    return fail(
+      f'window functions other than lag(), row_number(), rank() and dense_rank() are not supported yet: ${name}()'
+    )
+  if not windowArgsOk(name, n): return fail(f'wrong number of arguments to function ${name}()')
+  if ast.kid(e, 2) >= 0: return fail(f'ORDER BY may not be used with non-aggregate ${name}()')
+  if ast.flags(e).bitAnd(1) != 0: return fail("DISTINCT is not supported for window functions")
+  over = ast.kid(e, 4)
+  if ast.kind(over) != parse.nkWindow(): return fail(f'no such window: ${ast.name(over)}')
+  base = ast.kid(over, 0)
+  if base >= 0: return fail(f'no such window: ${ast.name(base)}')
+  if rangeOffsetMisused(ast, over):
+    return fail("RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression")
+  if ast.kid(e, 3) >= 0:
+    return fail("FILTER clause may only be used with aggregate window functions")
+  // A window call inside another is misused (resolve.c NC_AllowWin).
+  mut inner: List<int> = []
+  collectWindows(g, args, mut inner)
+  collectWindows(g, ast.kid(over, 1), mut inner)
+  collectWindows(g, ast.kid(over, 2), mut inner)
+  first = inner.get(0)
+  if first is int: return fail(f'misuse of window function ${ast.name(ast.kid(first, 0))}()')
+  null
+
+// The window a call is over, as text: its PARTITION BY and its ORDER BY.
+fn windowKey(g: G, e: int) -> str:
+  ast = g.ast
+  over = ast.kid(e, 4)
+  part = ast.kid(over, 1)
+  order = ast.kid(over, 2)
+  p = if part >= 0: ast.span(part) else: ""
+  o = if order >= 0: ast.span(order) else: ""
+  f'${p.length()}:${p}|${o}'
+
+// The window calls of a core's result and ORDER BY, checked; all over one
+// window. A window call in its WHERE, ON, GROUP BY or HAVING is misused.
+fn coreWindows(mut g: G, node: int, cols: List<ResultCol>, order: int) -> List<int> | GenError:
+  ast = g.ast
+  mut misused: List<int> = []
+  collectWindows(g, ast.kid(node, 2), mut misused)
+  sc = g.scopes.get(depth(g))
+  if sc is Scope:
+    for on in sc.joins.on:
+      collectWindows(g, on, mut misused)
+  collectWindows(g, ast.kid(node, 3), mut misused)
+  collectWindows(g, ast.kid(node, 4), mut misused)
+  bad = misused.get(0)
+  if bad is int: return fail(f'misuse of window function ${ast.name(ast.kid(bad, 0))}()')
+  mut wins: List<int> = []
+  for rc in cols:
+    collectWindows(g, rc.expr, mut wins)
+  if order >= 0:
+    for term in ast.kidsFrom(order, 0):
+      collectWindows(g, ast.kid(term, 0), mut wins)
+  for w in wins:
+    checkWindow(mut g, w)!
+  w0 = wins.get(0)
+  // sqlite3WindowRewrite makes a query whose result holds the window's
+  // PARTITION BY and ORDER BY terms, then each call's arguments, and
+  // sqlite3SubqueryColumnTypes looks up each one's collation, before any
+  // code. The last error stays (sqlite3ErrorMsg).
+  if w0 is int:
+    over = ast.kid(w0, 4)
+    mut terms: List<int> = []
+    part = if over >= 0: ast.kid(over, 1) else: -1
+    if part >= 0:
+      for x in ast.kidsFrom(part, 0):
+        now terms.push(x)
+    worder = if over >= 0: ast.kid(over, 2) else: -1
+    if worder >= 0:
+      for t in ast.kidsFrom(worder, 0):
+        now terms.push(ast.kid(t, 0))
+    for w in wins:
+      args = ast.kid(w, 1)
+      if args >= 0:
+        for x in ast.kidsFrom(args, 0):
+          now terms.push(x)
+    let err: GenError | null = null
+    for x in terms:
+      c = exprCollation(mut g, x)
+      if c is GenError: now err = c
+    if err is GenError: return err
+  if w0 is int:
+    key = windowKey(g, w0)
+    for w in wins:
+      if windowKey(g, w) != key:
+        return fail("window functions over different windows are not supported yet")
+  wins
+
+// The rows of a core with window calls `wins` (sqlite3WindowCodeStep, for
+// lag, row_number, rank and dense_rank). The rows of the FROM and WHERE come in the window's order, its
+// PARTITION BY and then its ORDER BY: from the loops, when the plan gives
+// that order, as it gives the rewrite's subquery its ORDER BY; else
+// through a sorter. They go into an ephemeral table, numbered from 1, with
+// each call's kept values (callArgs) after the row; when a partition ends,
+// each of its rows is shown, with each call's value worked out from its row
+// and the partition's start.
+fn windowRows(
+  mut g: G
+  node: int
+  sources: List<Source>
+  where: int
+  wins: List<int>
+  out: Output
+  want: Want
+) -> null | GenError:
+  ast = g.ast
+  d = depth(g)
+  w0 = wins.get(0) ?: return fail("internal error: no window")
+  over = ast.kid(w0, 4)
+  part = ast.kid(over, 1)
+  part_exprs = if part >= 0: ast.kidsFrom(part, 0) else: []
+  np = part_exprs.length()
+  terms = windowSortTerms(mut g, wins)!
+  nk = terms.length()
+  let width = 0
+  for src in sources:
+    now width = width.add(1, saturate).add(src.table.columns.length(), saturate)
+  mut part_colls: List<int> = []
+  mut part_flags: List<int> = []
+  mut colls: List<int> = []
+  mut flags: List<int> = []
+  for t in terms:
+    if colls.length() < np:
+      now part_colls.push(t.coll)
+      now part_flags.push(t.flags)
+    now colls.push(t.coll)
+    now flags.push(t.flags)
+  part_info = record.KeyInfo(colls: part_colls, sort_flags: part_flags)
+  info = record.KeyInfo(colls: colls, sort_flags: flags)
+  // Each row in the table: the tables' columns, then each call's kept
+  // values (callArgs).
+  mut arg_at: List<int> = []
+  let total = width
+  for w in wins:
+    now arg_at.push(total)
+    now total = total.add(callArgs(g, w).length(), saturate)
+  ws = newCursor(mut g)
+  sorter_at = emit(mut g, ops.opSorterOpen(), ws, nk.add(width, saturate), 0, ops.P4Key(v: info), 0)
+  eph = newCursor(mut g)
+  op(mut g, ops.opOpenEphemeral(), eph, total, 0)
+  app = newCursor(mut g)
+  op(mut g, ops.opOpenDup(), app, eph, 0)
+  // n: the rowid of the last row in; start: the first of the partition.
+  n = newReg(mut g)
+  start = newReg(mut g)
+  op(mut g, ops.opInteger(), 0, n, 0)
+  op(mut g, ops.opInteger(), 1, start, 0)
+  row = newRegs(mut g, total)
+  part_regs = PartRegs(
+    prev: newRegs(mut g, np)
+    cur: newRegs(mut g, np)
+    cmp: newReg(mut g)
+    n: np
+    info: part_info
+  )
+  r_flush = newReg(mut g)
+  flush = newLabel(mut g)
+  // The loops. EXPLAIN QUERY PLAN shows them as the co-routine of the
+  // subquery the rewrite makes, numbered after every SELECT so far.
+  sub_id = g.sel_next.add(1, saturate)
+  now g.sel_next = sub_id
+  co = explainLine(mut g, true, f'CO-ROUTINE (subquery-${sub_id})')
+  scanned = newLabel(mut g)
+  loops = whereLoops(mut g, sources, where, scanned, want)!
+  direct = loops.n_ob_sat == nk
+  if direct:
+    noop(mut g, sorter_at)
+    let i = 0
+    for e in part_exprs:
+      expr(mut g, e, part_regs.cur.add(i, saturate))!
+      now i = i.add(1, saturate)
+    partitionBreak(mut g, part_regs, n, r_flush, flush)
+    sourceColumns(mut g, sources, row)!
+    rowIn(mut g, wins, row, total, arg_at, n, eph, -1, np)!
+  else:
+    explainTemp(mut g, "ORDER BY")
+    kb = newRegs(mut g, nk.add(width, saturate))
+    let i = 0
+    for t in terms:
+      expr(mut g, t.expr, kb.add(i, saturate))!
+      now i = i.add(1, saturate)
+    sourceColumns(mut g, sources, kb.add(nk, saturate))!
+    rec = newReg(mut g)
+    op(mut g, ops.opMakeRecord(), kb, nk.add(width, saturate), rec)
+    op(mut g, ops.opSorterInsert(), ws, rec, 0)
+  closeLoops(mut g, loops)
+  place(mut g, scanned)
+  if co >= 0: explainPop(mut g)
+  explainLine(mut g, false, f'SCAN (subquery-${sub_id})')
+  // From here the tables' columns are in `row`.
+  mut held: List<Source> = []
+  let off = 0
+  for src in sources:
+    now held.push(
+      Source(
+        name: src.name
+        table: src.table
+        cursor: src.cursor
+        regs: row.add(off, saturate)
+        aliased: src.aliased
+        late: src.late
+        enames: src.enames
+        temp_view: src.temp_view
+      )
+    )
+    now off = off.add(1, saturate).add(src.table.columns.length(), saturate)
+  setSources(mut g, d, held)
+  if not direct:
+    end = newLabel(mut g)
+    op(mut g, ops.opSorterSort(), ws, end, 0)
+    top = addr(g)
+    let i = 0
+    while i < np:
+      op(mut g, ops.opColumn(), ws, i, part_regs.cur.add(i, saturate))
+      now i = i.add(1, saturate)
+    partitionBreak(mut g, part_regs, n, r_flush, flush)
+    now i = 0
+    while i < width:
+      op(mut g, ops.opColumn(), ws, nk.add(i, saturate), row.add(i, saturate))
+      now i = i.add(1, saturate)
+    rowIn(mut g, wins, row, total, arg_at, n, eph, ws, np)!
+    op(mut g, ops.opSorterNext(), ws, top, 0)
+    place(mut g, end)
+  // The last partition, if there was a row.
+  none = newLabel(mut g)
+  op(mut g, ops.opIfNot(), n, none, 1)
+  op(mut g, ops.opGosub(), r_flush, flush, 0)
+  place(mut g, none)
+  after = newLabel(mut g)
+  op(mut g, ops.opGoto(), 0, after, 0)
+  // The subroutine that shows a partition: rows start to n.
+  place(mut g, flush)
+  shown = newLabel(mut g)
+  op(mut g, ops.opSeekRowid(), eph, shown, start)
+  each = addr(g)
+  let i = 0
+  while i < width:
+    op(mut g, ops.opColumn(), eph, i, row.add(i, saturate))
+    now i = i.add(1, saturate)
+  mut calls: List<WinCall> = []
+  let k = 0
+  for w in wins:
+    reg = newReg(mut g)
+    wname = schema.foldName(ast.name(ast.kid(w, 0)))
+    if wname == "row_number":
+      rowNumberValue(mut g, eph, start, reg)
+    elif peerWindow(wname):
+      peerValue(mut g, w, eph, arg_at.get(k) ?: 0, start, reg, wname == "rank")
+    else:
+      lagValue(mut g, w, eph, app, arg_at.get(k) ?: 0, start, reg)
+    now calls.push(WinCall(node: w, reg: reg))
+    now k = k.add(1, saturate)
+  saved = g.wins
+  now g.wins = calls
+  shown_row = outputRow(mut g, out)
+  now g.wins = saved
+  if shown_row is GenError: return shown_row
+  op(mut g, ops.opNext(), eph, each, 0)
+  place(mut g, shown)
+  op(mut g, ops.opCopy(), n, start, 0)
+  op(mut g, ops.opAddImm(), start, 1, 0)
+  op(mut g, ops.opReturn(), r_flush, 0, 0)
+  place(mut g, after)
+  setSources(mut g, d, sources)
+  null
+
+// The registers that find where a partition ends: the last row's
+// PARTITION BY values, this row's, and their comparison.
+struct PartRegs:
+  prev: int
+  cur: int
+  cmp: int
+  n: int
+  info: record.KeyInfo
+
+// With this row's PARTITION BY values in `cur`: when they differ from the
+// last row's, the subroutine `flush` shows the partition that ended.
+fn partitionBreak(mut g: G, p: PartRegs, n: int, r_flush: int, flush: int):
+  if p.n == 0: return
+  first_row = newLabel(mut g)
+  same = newLabel(mut g)
+  op(mut g, ops.opIfNot(), n, first_row, 1)
+  emit(mut g, ops.opCompare(), p.prev, p.cur, p.cmp, ops.P4Key(v: p.info), 0)
+  op(mut g, ops.opIfNot(), p.cmp, same, 1)
+  op(mut g, ops.opGosub(), r_flush, flush, 0)
+  place(mut g, first_row)
+  op(mut g, ops.opCopy(), p.cur, p.prev, p.n.sub(1, saturate))
+  place(mut g, same)
+
+// Each source's rowid and columns, from register `at` on.
+fn sourceColumns(mut g: G, sources: List<Source>, at: int) -> null | GenError:
+  let base = at
+  for src in sources:
+    op(mut g, ops.opRowid(), src.cursor, base, 0)
+    let c = 0
+    while c < src.table.columns.length():
+      emitColumn(
+        mut g
+        src
+        c
+        base.add(1, saturate).add(schema.storageOf(src.table, c), saturate)
+      )!
+      now c = c.add(1, saturate)
+    now base = base.add(1, saturate).add(src.table.columns.length(), saturate)
+  null
+
+// With the tables' columns in `row`: each call's kept values (callArgs) after
+// them (a rank's peer key from the sorter `ws`, when there is one, whose
+// ORDER BY columns follow its np PARTITION BY ones), and the row into the
+// table as row n + 1.
+fn rowIn(
+  mut g: G
+  wins: List<int>
+  row: int
+  total: int
+  arg_at: List<int>
+  n: int
+  eph: int
+  ws: int
+  np: int
+) -> null | GenError:
+  ast = g.ast
+  let k = 0
+  for w in wins:
+    base = arg_at.get(k) ?: 0
+    let j = 0
+    peer = peerWindow(ast.name(ast.kid(w, 0)))
+    for a in callArgs(g, w):
+      at = row.add(base, saturate).add(j, saturate)
+      if peer and ws >= 0:
+        // The sorter holds the ORDER BY values after the PARTITION BY
+        // ones: read them, as sqlite3 computes each term once per row.
+        op(mut g, ops.opColumn(), ws, np.add(j, saturate), at)
+      else:
+        expr(mut g, a, at)!
+      now j = j.add(1, saturate)
+    now k = k.add(1, saturate)
+  in_rec = newReg(mut g)
+  op(mut g, ops.opMakeRecord(), row, total, in_rec)
+  op(mut g, ops.opAddImm(), n, 1, 0)
+  op(mut g, ops.opInsert(), eph, in_rec, n)
+  null
+
+// row_number() for the row of `eph`: its place in the partition, from 1.
+fn rowNumberValue(mut g: G, eph: int, start: int, reg: int):
+  op(mut g, ops.opRowid(), eph, reg, 0)
+  op(mut g, ops.opSubtract(), start, reg, reg)
+  op(mut g, ops.opAddImm(), reg, 1, 0)
+
+// rank() or dense_rank() for the row of `eph`, shown in order: 1 for the
+// first row of a partition; else, when its peer key (the ORDER BY values,
+// kept in the row at `arg_col`) differs from the last row's, rank is its
+// place in the partition and dense_rank the last value plus one; peers keep
+// the value before. Without an ORDER BY every row is a peer. `reg` and the
+// last key stay in registers from row to row.
+fn peerValue(mut g: G, w: int, eph: int, arg_col: int, start: int, reg: int, is_rank: bool):
+  ast = g.ast
+  nk = callArgs(g, w).length()
+  first = newLabel(mut g)
+  save = newLabel(mut g)
+  at = newReg(mut g)
+  cur = newRegs(mut g, nk)
+  prev = newRegs(mut g, nk)
+  cmp = newReg(mut g)
+  op(mut g, ops.opRowid(), eph, at, 0)
+  let i = 0
+  while i < nk:
+    op(mut g, ops.opColumn(), eph, arg_col.add(i, saturate), cur.add(i, saturate))
+    now i = i.add(1, saturate)
+  op(mut g, ops.opEq(), start, first, at)
+  if nk == 0:
+    op(mut g, ops.opGoto(), 0, save, 0)
+  else:
+    mut colls: List<int> = []
+    mut flags: List<int> = []
+    for t in ast.kidsFrom(ast.kid(ast.kid(w, 4), 2), 0):
+      c = exprCollation(mut g, ast.kid(t, 0))
+      if c is Coll and c.code >= 0: now colls.push(c.code) else: now colls.push(value.collBinary())
+      now flags.push(termFlags(g, t))
+    info = record.KeyInfo(colls: colls, sort_flags: flags)
+    emit(mut g, ops.opCompare(), prev, cur, cmp, ops.P4Key(v: info), 0)
+    op(mut g, ops.opIfNot(), cmp, save, 1)
+    if is_rank:
+      op(mut g, ops.opSubtract(), start, at, reg)
+      op(mut g, ops.opAddImm(), reg, 1, 0)
+    else:
+      op(mut g, ops.opAddImm(), reg, 1, 0)
+    op(mut g, ops.opGoto(), 0, save, 0)
+  place(mut g, first)
+  op(mut g, ops.opInteger(), 1, reg, 0)
+  place(mut g, save)
+  if nk > 0: op(mut g, ops.opCopy(), cur, prev, nk.sub(1, saturate))
+
+// lag(x [, offset [, default]]) for the row of `eph` (windowReturnOneRow):
+// the default, NULL if there is none; then x of the row offset rows back
+// (1 if there is no offset), if it is in the partition and no more than
+// one row ahead, read through `app`.
+fn lagValue(mut g: G, w: int, eph: int, app: int, arg_col: int, start: int, reg: int):
+  ast = g.ast
+  n_args = ast.count(ast.kid(w, 1))
+  done = newLabel(mut g)
+  at = newReg(mut g)
+  if n_args < 3:
+    op(mut g, ops.opNull(), 0, reg, 0)
+  else:
+    op(mut g, ops.opColumn(), eph, arg_col.add(2, saturate), reg)
+  op(mut g, ops.opRowid(), eph, at, 0)
+  // sqlite3WindowCodeStep shows a row once the next one is in its table,
+  // so a negative offset reaches the next row at most: `last`.
+  last = newReg(mut g)
+  op(mut g, ops.opCopy(), at, last, 0)
+  op(mut g, ops.opAddImm(), last, 1, 0)
+  // A negative P2 is a label to op(), so the offset 1 is a register too.
+  back = newReg(mut g)
+  if n_args < 2:
+    op(mut g, ops.opInteger(), 1, back, 0)
+  else:
+    op(mut g, ops.opColumn(), eph, arg_col.add(1, saturate), back)
+  op(mut g, ops.opSubtract(), back, at, at)
+  // SQLite's table holds the partition alone; here a row before start is
+  // another partition's.
+  op(mut g, ops.opLt(), start, done, at)
+  op(mut g, ops.opGt(), last, done, at)
+  op(mut g, ops.opSeekRowid(), app, done, at)
+  op(mut g, ops.opColumn(), app, arg_col, reg)
+  place(mut g, done)
+
+// Whether a SELECT core has a window call in its result or its ORDER BY
+// (Select.pWin).
+fn coreWindowed(g: G, core: int) -> bool:
+  mut wins: List<int> = []
+  collectWindows(g, g.ast.kid(core, 0), mut wins)
+  collectWindows(g, g.ast.kid(core, 6), mut wins)
+  wins.length() > 0
+
+// The window's PARTITION BY, ascending, then its ORDER BY: the sort list
+// sqlite3WindowRewrite gives its subquery as ORDER BY. None with no window.
+fn windowSortTerms(mut g: G, wins: List<int>) -> List<SortTerm> | GenError:
+  mut terms: List<SortTerm> = []
+  w0 = wins.get(0) ?: return terms
+  ast = g.ast
+  over = ast.kid(w0, 4)
+  part = ast.kid(over, 1)
+  order = ast.kid(over, 2)
+  if part >= 0:
+    for e in ast.kidsFrom(part, 0):
+      c = exprCollation(mut g, e)!
+      now terms.push(
+        SortTerm(col: -1, expr: e, coll: if c.code >= 0: c.code else: value.collBinary(), flags: 0)
+      )
+  if order >= 0:
+    for t in ast.kidsFrom(order, 0):
+      e = ast.kid(t, 0)
+      c = exprCollation(mut g, e)!
+      now terms.push(
+        SortTerm(
+          col: -1
+          expr: e
+          coll: if c.code >= 0: c.code else: value.collBinary()
+          flags: termFlags(g, t)
+        )
+      )
+  terms
+
+// Whether the ORDER BY `sort` is the start of the window's PARTITION BY and
+// ORDER BY, term for term, which the rows come in already: the same text,
+// collation and direction (sqlite3ExprListCompare in sqlite3WindowRewrite).
+fn windowSorts(mut g: G, sort: List<SortTerm>, cols: List<ResultCol>, wins: List<int>) -> bool:
+  if sort.length() == 0: return false
+  terms = windowSortTerms(mut g, wins)
+  if terms is GenError: return false
+  if sort.length() > terms.length(): return false
+  ast = g.ast
+  let i = 0
+  for t in sort:
+    let e = t.expr
+    if t.col >= 0:
+      rc = cols.get(t.col) ?: return false
+      now e = rc.expr
+    if e < 0: return false
+    w = terms.get(i) ?: return false
+    if t.flags != w.flags or t.coll != w.coll: return false
+    if ast.span(skipCollateLikely(ast, w.expr)) != ast.span(skipCollateLikely(ast, e)): return false
+    now i = i.add(1, saturate)
+  true

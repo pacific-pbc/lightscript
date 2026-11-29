@@ -1,0 +1,1241 @@
+// `lsc refactor rewrite`'s edits and their proof: each match's
+// rewrite as one edit of its file's text, where the code it matched becomes the rule's `rewrite:`
+// with each hole's code copied as written, comments inside it too; then the program checked again,
+// and the edits refused unless it checks with no new warning, every node the edits keep has the
+// type it had, and every name they keep reads the binding it read.
+
+// A part of an edit's text copied from the text before: `length` bytes
+// from byte `from` before, at byte `at` of the edit's text. A hole's code
+// that spans lines is one piece a line, as its lines may move.
+struct RwPiece:
+  from: int
+  length: int
+  at: int
+
+// One edit of a file: bytes `start` to `end` of the text before become
+// `text`. `names` are the bytes of `text` where it writes the name a name
+// hole matched. `line` is the line it starts on, `rule` the rule's id.
+struct RwEdit:
+  start: int
+  end: int
+  text: str
+  pieces: List<RwPiece>
+  names: List<int>
+  rule: str
+  line: int
+
+// Why a match makes no edit.
+error struct RwRefused:
+  message: str
+
+// A file's edits, sorted and none overlapping, its text after them, and
+// where each edit starts in that text.
+struct RwFileEdits:
+  index: int
+  edits: List<RwEdit>
+  after: str
+  starts: List<int>
+
+// The kinds of node whose code needs no parentheses wherever it lands.
+fn rwAtomic(kind: str) -> bool:
+  (
+    kind == "name"
+    or kind == "int"
+    or kind == "float"
+    or kind == "string"
+    or kind == "bool"
+    or kind == "null"
+    or kind == "unit"
+    or kind == "end"
+    or kind == "bigint"
+    or kind == "hugeint"
+    or kind == "list"
+    or kind == "tuple"
+    or kind == "call"
+    or kind == "invoke"
+    or kind == "method"
+    or kind == "typed-method"
+    or kind == "optional-method-call"
+    or kind == "field"
+    or kind == "optional-field"
+    or kind == "index"
+    or kind == "struct-lit"
+    or kind == "empty-map"
+    or kind == "dot-name"
+  )
+
+// Whether code of kind `kind` needs parentheses where hole node `hole`
+// stands in the rewrite: as an operand, a receiver or a base.
+fn rwNeedsParens(tree: RwTree, parent: int, hole: int, kind: str) -> bool:
+  if rwAtomic(kind) or parent < 0: return false
+  p = tree.node(parent)
+  k = p.kind
+  if (
+    k == "binary"
+    or k == "not"
+    or k == "neg"
+    or k == "is"
+    or k == "fits"
+    or k == "interface-as"
+    or k == "coalesce"
+    or k == "bubble"
+    or k == "then-bubble"
+    or k == "wait"
+    or k == "await"
+    or k == "task"
+  ):
+    return true
+  first = p.kids.get(0) ?: -1
+  receiver = (
+    k == "method"
+    or k == "optional-method-call"
+    or k == "field"
+    or k == "optional-field"
+    or k == "index"
+    or k == "then"
+    or k == "invoke"
+  )
+  receiver and first == hole
+
+// Each node's parent in `tree`, by its index, or -1.
+fn rwParents(tree: RwTree) -> List<int>:
+  mut out: List<int> = []
+  for n in tree.program.nodes:
+    now out.push(-1)
+  let id = 0
+  for n in tree.program.nodes:
+    for kid in n.kids:
+      if kid >= 0 and kid < out.length(): now out[kid] = id
+    now id = id.add(1, saturate)
+  out
+
+// Text being built, with the pieces copied into it.
+struct RwText:
+  out: str
+  pieces: List<RwPiece>
+  names: List<int>
+
+  fn length(self) -> int:
+    self.out.bytes().length()
+
+// `gap`, text of the rewrite between its tokens, with each line it starts
+// indented as the match is (`base`) plus as deep as the rewrite's line is
+// past its own first.
+fn rwGap(gap: str, base: str) -> str:
+  bytes = gap.bytes()
+  mut out = Bytes.withCapacity(bytes.length())
+  let i = 0
+  while i < bytes.length():
+    c = byteAt(bytes, i)
+    now i = i.add(1, saturate)
+    if c != 10:
+      now out.push(c.to(uint8, wrap))
+      continue
+    now out.push(10)
+    let spaces = 0
+    while i < bytes.length() and byteAt(bytes, i) == 32:
+      now spaces = spaces.add(1, saturate)
+      now i = i.add(1, saturate)
+    // A blank line stays blank.
+    if i < bytes.length() and byteAt(bytes, i) == 10:
+      continue
+    now out.append(base.bytes())
+    now out.append(rwSpaces(spaces.sub(2, saturate)).bytes())
+  textOf(out)
+
+// Copies the code of target node `id` into `text`, its lines after the
+// first moved from indentation `old_indent` to `new_indent`, and notes
+// each line as a piece. False where it moves the code and a line after
+// the first is indented less than `old_indent`, as a multiline string's
+// can be, whose text moving only some of its lines would change.
+fn rwCopyCode(
+  target: RwTarget
+  id: int
+  old_indent: int
+  new_indent: int
+  mut text: RwText
+) -> bool:
+  tree = target.tree
+  rwCopySpan(target, tree.startOf(id), tree.endOf(id), old_indent, new_indent, mut text)
+
+// `rwCopyCode` of the bytes `start` to `end`, as a sequence hole's code
+// is copied: from its first node's start to its last's end, with the
+// comments between them.
+fn rwCopySpan(
+  target: RwTarget
+  start: int
+  end: int
+  old_indent: int
+  new_indent: int
+  mut text: RwText
+) -> bool:
+  bytes = target.tree.bytes
+  let from = start
+  let k = start
+  let first = true
+  let shallow = false
+  while k <= end:
+    at_end = k == end
+    if at_end or byteAt(bytes, k) == 10:
+      // The line from `from` to `k`.
+      if not first:
+        let spaces = 0
+        while from < k and byteAt(bytes, from) == 32:
+          now spaces = spaces.add(1, saturate)
+          now from = from.add(1, saturate)
+        let wanted = spaces
+        if spaces >= old_indent:
+          now wanted = spaces.sub(old_indent, saturate).add(new_indent, saturate)
+        elif from < k:
+          now shallow = true
+        if from < k: now text.out = text.out + rwSpaces(wanted)
+      now text.pieces.push(RwPiece(from: from, length: k.sub(from, saturate), at: text.length()))
+      now text.out = text.out + sliceText(bytes, from, k)
+      if at_end: break
+      now text.out = text.out + "\n"
+      now first = false
+      now from = k.add(1, saturate)
+    now k = k.add(1, saturate)
+  not shallow or old_indent == new_indent
+
+// The last token of the sequence hole whose name is token `at`: the
+// field `hole_seq__x: hole_seq__x` of a struct literal is three.
+fn rwSeqExtent(tokens: List<Token>, at: int) -> int:
+  t = tokens.get(at) ?: return at
+  colon = tokens.get(at.add(1, saturate)) ?: return at
+  value = tokens.get(at.add(2, saturate)) ?: return at
+  if colon.kind == ":" and value.text == t.text: return at.add(2, saturate)
+  at
+
+// The end of token `t` in the rewrite's text.
+fn rwTokenEnd(rewrite: RwTree, t: Token) -> int:
+  rewrite.offsetAt(t.line, t.col).add(t.text.bytes().length(), saturate)
+
+// The bytes of the rewrite's text to leave out, each an empty sequence
+// with what separates it from its neighbours: the comma before it, else
+// the comma after it, else the line break before it, so that no stray
+// `, ` or blank line is left.
+fn rwDrops(rewrite: RwTree, m: RwMatch) -> List<(int, int)>:
+  tokens = rewrite.tokens
+  mut out: List<(int, int)> = []
+  let i = 0
+  while i < tokens.length():
+    here = i
+    t = tokens.get(here) ?: eofToken()
+    now i = i.add(1, saturate)
+    if t.kind != "name" or not rwIsSeqHole(t.text) or t.line < 1: continue
+    last = rwSeqExtent(tokens, here)
+    now i = last.add(1, saturate)
+    b = m.bound.get(t.text) ?: continue
+    s = b.seq ?: continue
+    if s.items.length() > 0: continue
+    start = rewrite.offsetAt(t.line, t.col)
+    end = rwTokenEnd(rewrite, tokens.get(last) ?: t)
+    prev = if here > 0: tokens.get(here.sub(1, saturate)) ?: eofToken() else: eofToken()
+    next = tokens.get(last.add(1, saturate)) ?: eofToken()
+    if prev.kind == "," and here > 1:
+      before = tokens.get(here.sub(2, saturate)) ?: prev
+      now out.push((rwTokenEnd(rewrite, before), end))
+    elif next.kind == ",":
+      after = tokens.get(last.add(2, saturate)) ?: eofToken()
+      if after.line >= 1 and after.kind != "eof":
+        now out.push((start, rewrite.offsetAt(after.line, after.col)))
+      else:
+        now out.push((start, rwTokenEnd(rewrite, next)))
+    elif prev.line >= 1:
+      now out.push((rwTokenEnd(rewrite, prev), end))
+    else:
+      now out.push((start, end))
+  out
+
+// Whether token `t` of the rewrite is a sequence hole that stands for a
+// block's statements.
+fn rwSeqOfStatements(rewrite: RwTree, parents: List<int>, t: Token) -> bool:
+  let id = 0
+  for n in rewrite.program.nodes:
+    here = id
+    now id = id.add(1, saturate)
+    if n.kind != "name" or n.text != t.text or n.line != t.line or n.col != t.col: continue
+    return rewrite.node(parents.get(here) ?: -1).kind == "block"
+  false
+
+// Whether each of statements `items` after the first starts its line at
+// indentation `indent`, as a colon block's must and a `{ }` block's need
+// not: a copy moves them all by the first's change.
+fn rwInLine(tree: RwTree, items: List<int>, indent: int) -> bool:
+  let k = 1
+  while k < items.length():
+    start = tree.startOf(items.get(k) ?: -1)
+    if not tree.firstOnLine(start) or tree.indentOf(tree.lineOf(start)).length() != indent:
+      return false
+    now k = k.add(1, saturate)
+  true
+
+// The rewrite's tokens from byte `from` to byte `to` of its text, with
+// each hole replaced by what it matched.
+fn rwRenderRange(
+  rewrite: RwTree
+  parents: List<int>
+  holes: Map<str, int>
+  from: int
+  to: int
+  m: RwMatch
+  target: RwTarget
+  base: str
+  mut text: RwText
+) -> null | RwRefused:
+  tokens = rewrite.tokens
+  drops = rwDrops(rewrite, m)
+  let cursor = from
+  let ti = 0
+  while ti < tokens.length():
+    here = ti
+    now ti = ti.add(1, saturate)
+    t = tokens.get(here) ?: eofToken()
+    if t.kind == "eof" or t.line < 1: continue
+    at = rewrite.offsetAt(t.line, t.col)
+    if at < from or at >= to: continue
+    // An empty sequence, and the comma or line it stood on.
+    let dropped = false
+    for drop in drops:
+      (drop_from, drop_to) = drop
+      if at >= drop_from and at < drop_to:
+        if cursor < drop_from:
+          now text.out = text.out + rwGap(rewrite.between(cursor, drop_from), base)
+        if drop_to > cursor: now cursor = drop_to
+        now dropped = true
+        break
+    if dropped: continue
+    now text.out = text.out + rwGap(rewrite.between(cursor, at), base)
+    now cursor = at.add(t.text.bytes().length(), saturate)
+    if t.kind == "name" and rwIsSeqHole(t.text):
+      b = (
+        m.bound.get(t.text)
+        ?: return RwRefused(
+          message: f'the rewrite writes ${rwHoleShown(t.text)}, which matched nothing'
+        )
+      )
+      s = (b.seq ?: return RwRefused(message: f'${rwHoleShown(t.text)} matched no sequence'))
+      // A struct literal's field, `hole_seq__x: hole_seq__x`, is one hole.
+      last = rwSeqExtent(tokens, here)
+      if last > here:
+        lt = tokens.get(last) ?: t
+        now cursor = rewrite.offsetAt(lt.line, lt.col).add(lt.text.bytes().length(), saturate)
+        now ti = last.add(1, saturate)
+      if s.items.length() == 0: continue
+      // The first node's line, which a lead comment shares the indentation
+      // of (`rwLeadStart`).
+      first = target.tree.startOf(s.items.get(0) ?: -1)
+      old_indent = target.tree.indentOf(target.tree.lineOf(first)).length()
+      if rwSeqOfStatements(rewrite, parents, t):
+        // Statements written on a block's head, `for $x in $xs: $...body`,
+        // would land at the head's indentation, out of the block, all but
+        // one statement with no comment above it.
+        if not rewrite.firstOnLine(at) and (s.items.length() > 1 or s.from != first):
+          return RwRefused(
+            message: f'the rewrite writes ${rwHoleShown(t.text)} on its block\'s first line, and it matched more than one statement, or one under a comment: write it on a line of its own'
+          )
+        // Statements of a `{ }` block at other indentations would land in
+        // other blocks.
+        if not rwInLine(target.tree, s.items, old_indent):
+          return RwRefused(
+            message: f'${rwHoleShown(t.text)} matched statements that do not each start a line at one indentation, as a `{ }` block\'s need not: format the file (`lsc fmt`) and run it again'
+          )
+      new_indent = base.length().add(rewrite.indentOf(t.line).length().sub(2, saturate), saturate)
+      copied = rwCopySpan(target, s.from, s.to, old_indent, new_indent, mut text)
+      if not copied:
+        return RwRefused(
+          message: f'${rwHoleShown(t.text)} holds a line indented less than its first, as a multiline string\'s can be, which moving it would change'
+        )
+      continue
+    if t.kind != "name" or not rwIsHole(t.text):
+      now text.out = text.out + t.text
+      continue
+    b = (
+      m.bound.get(t.text)
+      ?: return RwRefused(
+        message: f'the rewrite writes ${rwHoleShown(t.text)}, which matched nothing'
+      )
+    )
+    if b.node < 0:
+      now text.names.push(text.length())
+      now text.out = text.out + b.name
+      continue
+    if not target.tree.spanned(b.node):
+      return RwRefused(message: f'${rwHoleShown(t.text)} matched code with no place in the file')
+    hole = holes.get(f'${t.line}:${t.col}') ?: -1
+    parens = rwNeedsParens(rewrite, parents.get(hole) ?: -1, hole, target.tree.node(b.node).kind)
+    old_indent = target.tree.indentOf(target.tree.lineOf(target.tree.startOf(b.node))).length()
+    new_indent = base.length().add(rewrite.indentOf(t.line).length().sub(2, saturate), saturate)
+    if parens: now text.out = text.out + "("
+    copied = rwCopyCode(target, b.node, old_indent, new_indent, mut text)
+    if not copied:
+      return RwRefused(
+        message: f'${rwHoleShown(t.text)} holds a line indented less than its first, as a multiline string\'s can be, which moving it would change'
+      )
+    if parens: now text.out = text.out + ")"
+  now text.out = text.out + rwGap(rewrite.between(cursor, to), base)
+  null
+
+// The edit that match `m` of `rule` makes, or why it makes none.
+fn rwRender(rule: RwCompiled, m: RwMatch, target: RwTarget) -> RwEdit | RwRefused:
+  rewrite = rule.rewrite_code ?: return RwRefused(message: "the rule only finds")
+  tree = target.tree
+  first = m.nodes.get(0) ?: return RwRefused(message: "an empty match")
+  last = m.nodes.get(m.nodes.length().sub(1, saturate)) ?: first
+  for id in m.nodes:
+    if not tree.spanned(id): return RwRefused(message: "the match has no place in the file")
+  start = tree.startOf(first)
+  end = tree.endOf(last)
+  if end <= start: return RwRefused(message: "the match has no place in the file")
+  if not rewrite.expression:
+    if not tree.firstOnLine(start) or not tree.lastOnLine(end):
+      return RwRefused(message: "the statements share a line with other code")
+  base = tree.indentOf(tree.lineOf(start))
+  // The comments inside the match, each of which must be inside a hole's
+  // code that the rewrite copies. Where the file's comments could not be
+  // read, none can be shown kept, so the match is left, as it is for a
+  // comment the rewrite would drop.
+  comments = target.comments
+  if comments is Diagnostic:
+    return RwRefused(
+      message: f'the file\'s comments could not be read, so the rewrite might drop one: line ${comments.line}: ${comments.message}'
+    )
+  for comment in comments:
+    (at, said) = comment
+    if at < start or at >= end: continue
+    let carried = false
+    for name, b in m.bound:
+      if b.node >= 0 and at >= tree.startOf(b.node) and at < tree.endOf(b.node): now carried = true
+      if s := b.seq:
+        if at >= s.from and at < s.to: now carried = true
+    if not carried: return RwRefused(message: f'the rewrite would drop the comment `${said}`')
+  r = rewrite.tree
+  parents = rwParents(r)
+  mut holes = Map<str, int>()
+  let id = 0
+  for n in r.program.nodes:
+    if n.kind == "name" and rwIsHole(n.text): now holes[f'${n.line}:${n.col}'] = id
+    now id = id.add(1, saturate)
+  // An expression rewrite whose top is an operator, a closure or `?:`
+  // lands in parentheses where the match stood as an operand, a receiver
+  // or a base: `m.getOr(k, 0) + 1` to `(m.get(k) ?: 0) + 1`,
+  // not `m.get(k) ?: 0 + 1`, which adds before it falls back.
+  // A match already in parentheses, `(m.getOr(k, 0)).add(1, saturate)`,
+  // keeps them and takes none of its own.
+  let wrap = false
+  if rewrite.expression and rewrite.roots.length() == 1 and not tree.inParens(start, end):
+    top = rewrite.roots.get(0) ?: -1
+    now wrap = rwNeedsParens(tree, rwParents(tree).get(first) ?: -1, first, r.node(top).kind)
+  mut text = RwText(out: if wrap: "(" else: "", pieces: [], names: [])
+  let k = 0
+  let written = 0
+  for root in rewrite.roots:
+    rs = r.startOf(root)
+    re = r.endOf(root)
+    here = k
+    now k = k.add(1, saturate)
+    // A statement that is an empty sequence writes nothing, not a line.
+    seq = rwSeqName(r, root)
+    if seq != "":
+      if s := (m.bound.get(seq) ?: RwBound(node: -1, name: "")).seq:
+        if s.items.length() == 0: continue
+    if written > 0:
+      // The line break and indentation between two statements.
+      before_root = rewrite.roots.get(here.sub(1, saturate)) ?: root
+      now text.out = text.out + rwGap(r.between(r.endOf(before_root), rs), base)
+    now written = written.add(1, saturate)
+    rn = r.node(root)
+    value = rn.kids.get(1) ?: -1
+    head = rwKeptHead(rule, m, target, root)
+    if rn.kind == "decl" and head != "" and value >= 0:
+      // `$out = e` keeps the matched declaration's `let` and type.
+      now text.out = text.out + head
+      rwRenderRange(r, parents, holes, r.startOf(value), re, m, target, base, mut text)!
+      continue
+    rwRenderRange(r, parents, holes, rs, re, m, target, base, mut text)!
+  if wrap: now text.out = text.out + ")"
+  // Statements that become nothing go with their lines.
+  let edit_start = start
+  let edit_end = end
+  if not rewrite.expression and text.out == "":
+    now edit_start = tree.lineStart(tree.lineOf(start))
+    now edit_end = tree.lineEndAfter(end)
+    // A comment after the last statement, on its line, would go with it.
+    for comment in comments:
+      (at, said) = comment
+      if at >= end and at < edit_end:
+        return RwRefused(message: f'the rewrite would drop the comment `${said}`')
+  RwEdit(
+    start: edit_start
+    end: edit_end
+    text: text.out
+    pieces: text.pieces
+    names: text.names
+    rule: rule.rule.id
+    line: tree.lineOf(start)
+  )
+
+// For a rewrite's `$out = e` whose `$out` a `$out = ...` of the match
+// matched as a declaration with `let`, `mut` or a type: that
+// declaration's text up to its value, as `let out: List<int> = `; else "".
+fn rwKeptHead(rule: RwCompiled, m: RwMatch, target: RwTarget, root: int) -> str:
+  r = (rule.rewrite_code ?: return "").tree
+  rn = r.node(root)
+  if rn.kind != "decl" or rn.value != 0 or (rn.kids.get(0) ?: -1) >= 0 or not rwIsHole(rn.text):
+    return ""
+  b = m.bound.get(rn.text) ?: return ""
+  for id in m.nodes:
+    t = target.tree.node(id)
+    if t.kind != "decl" or t.text != b.name: continue
+    value = t.kids.get(1) ?: -1
+    if value < 0 or not target.tree.spanned(value): return ""
+    return target.tree.between(target.tree.startOf(id), target.tree.startOf(value))
+  ""
+
+// `text` with `edits` made, sorted by where they start, and where each
+// starts after them; an edit that overlaps one before it is left out,
+// and named in the third list.
+fn rwApply(text: str, edits: List<RwEdit>) -> (str, List<RwEdit>, List<int>, List<RwEdit>):
+  let mut sorted: List<RwEdit> = []
+  for e in edits:
+    mut next: List<RwEdit> = []
+    let placed = false
+    for s in sorted:
+      if not placed and e.start < s.start:
+        now next.push(e)
+        now placed = true
+      now next.push(s)
+    if not placed: now next.push(e)
+    now sorted = next
+  bytes = text.bytes()
+  mut out = Bytes.withCapacity(bytes.length())
+  mut kept: List<RwEdit> = []
+  mut starts: List<int> = []
+  mut overlapping: List<RwEdit> = []
+  let done = 0
+  for e in sorted:
+    if e.start < done:
+      now overlapping.push(e)
+      continue
+    now out.append(cut(bytes, done, e.start))
+    now starts.push(out.length())
+    now out.append(e.text.bytes())
+    now kept.push(e)
+    now done = e.end
+  now out.append(cut(bytes, done, bytes.length()))
+  (textOf(out), kept, starts, overlapping)
+
+// Where byte `at` of a file's text before its edits is after them, or
+// -1 inside code an edit replaced and did not copy.
+fn rwMapByte(f: RwFileEdits, at: int) -> int:
+  let shift_from = 0
+  let shift_to = 0
+  let i = 0
+  for e in f.edits:
+    if at < e.start: break
+    new_start = f.starts.get(i) ?: 0
+    now i = i.add(1, saturate)
+    if at < e.end:
+      for p in e.pieces:
+        if at >= p.from and at < p.from.add(p.length, saturate):
+          return new_start.add(p.at, saturate).add(at.sub(p.from, saturate), saturate)
+      return -1
+    now shift_from = e.end
+    now shift_to = new_start.add(e.text.bytes().length(), saturate)
+  at.sub(shift_from, saturate).add(shift_to, saturate)
+
+// Whether byte `at` of a file's text after its edits is inside an edit's
+// text, and not in a piece copied from before.
+fn rwWritten(f: RwFileEdits, at: int) -> bool:
+  let i = 0
+  for e in f.edits:
+    new_start = f.starts.get(i) ?: 0
+    now i = i.add(1, saturate)
+    new_end = new_start.add(e.text.bytes().length(), saturate)
+    if at < new_start or at >= new_end: continue
+    for p in e.pieces:
+      from = new_start.add(p.at, saturate)
+      if at >= from and at < from.add(p.length, saturate): return false
+    return true
+  false
+
+// The byte of a file's text before its edits that a piece copied to byte
+// `at` after them, or -1 where no piece copied it. A hole written twice
+// has two pieces from the same bytes; this finds the source of either.
+fn rwSourceByte(f: RwFileEdits, at: int) -> int:
+  let i = 0
+  for e in f.edits:
+    new_start = f.starts.get(i) ?: 0
+    now i = i.add(1, saturate)
+    new_end = new_start.add(e.text.bytes().length(), saturate)
+    if at < new_start or at >= new_end: continue
+    for p in e.pieces:
+      from = new_start.add(p.at, saturate)
+      if at >= from and at < from.add(p.length, saturate):
+        return p.from.add(at.sub(from, saturate), saturate)
+    return -1
+  -1
+
+// A place in the joined text: the file's index, and the byte in it.
+struct RwPlace:
+  file: int
+  at: int
+
+// The file that joined line `line` is in, by its index, or -1.
+fn rwFileOf(starts: List<int>, line: int) -> int:
+  let found = -1
+  let i = 0
+  for s in starts:
+    if s <= line: now found = i
+    now i = i.add(1, saturate)
+  found
+
+// The joined program as rebuilt after edits: each module's text made of
+// its files' texts, its first line kept, and each file's first line.
+struct RwRebuilt:
+  units: List<ModuleUnit>
+  starts: List<int>
+
+// `units` with each file's text `texts`, or why they cannot be: a module
+// whose text is not its files', or one that grew past the lines the next
+// module leaves it.
+fn rwRebuild(
+  units: List<ModuleUnit>
+  starts: List<int>
+  before: List<str>
+  texts: List<str>
+) -> RwRebuilt | str:
+  mut out: List<ModuleUnit> = []
+  mut new_starts: List<int> = []
+  let next_file = 0
+  let u = 0
+  for unit in units:
+    end = unitEnd(unit)
+    // A module whose files take line slots keeps them, each at its new
+    // size's slot (`ModuleUnit.file_sizes`).
+    slotted = unit.file_sizes.length() > 0
+    let old_text = ""
+    let new_text = ""
+    let line = unit.first_line
+    mut file_lines: List<int> = []
+    mut file_sizes: List<int> = []
+    while next_file < starts.length() and (starts.get(next_file) ?: 0) < end:
+      if (starts.get(next_file) ?: 0) < unit.first_line: break
+      now new_starts.push(line)
+      now file_lines.push(line)
+      now old_text = old_text + joinedText(before.get(next_file) ?: "")
+      text = joinedText(texts.get(next_file) ?: "")
+      now new_text = new_text + text
+      size = sourceLines(text)
+      now file_sizes.push(size)
+      now line = line.add(if slotted: fileLineSlot(size) else: size, saturate)
+      now next_file = next_file.add(1, saturate)
+    if old_text != unit.text and unit.text != "":
+      return f'the module of ${shownPath(unit.files.get(0) ?: "")} is not its files\' text, which lsc2 refactor rewrite needs'
+    now u = u.add(1, saturate)
+    if after := units.get(u):
+      if line > after.first_line:
+        return f'the module of ${shownPath(unit.files.get(0) ?: "")} grew past the room the joined text leaves it'
+    // A module the loader laid out a file at a time stays so, at its
+    // files' new first lines (`ModuleUnit.file_lines`).
+    lines = if unit.file_lines.length() > 0 and not new_text.startsWith("#!"): file_lines else: []
+    sizes = if slotted and lines.length() > 0: file_sizes else: []
+    now out.push(ModuleUnit(...unit, text: new_text, file_lines: lines, file_sizes: sizes))
+  while new_starts.length() < starts.length():
+    now new_starts.push(starts.get(new_starts.length()) ?: 1)
+  RwRebuilt(units: out, starts: new_starts)
+
+// The node ids of `checked`'s own and dependency modules: those before
+// the hidden modules `rfCheck` links after them, and before the nodes made
+// after linking (`Program.linked_nodes`: the link walk's copies, placed at
+// their originals' tokens, and the codecs', placed on lines of their own
+// generated text). Neither has a place of its own in the program's text,
+// so no place pairs them; the code they come from is paired instead.
+fn rwOwnLimit(checked: RfChecked, units: int) -> int:
+  program = checked.program
+  let limit = program.module_bases.get(units) ?: program.nodes.length()
+  linked = checked.source.linked_nodes
+  if linked > 0 and linked < limit: now limit = linked
+  if checked.source.nodes.length() < limit: now limit = checked.source.nodes.length()
+  limit
+
+// Each node of `program` below `limit` that has a place, by its place and
+// kind, `line:col:kind`, in id order. The parser can make two nodes of a
+// kind at one token.
+fn rwPlaceKeys(program: Program, limit: int) -> Map<str, List<int>>:
+  mut at = Map<str, List<int>>()
+  let id = 0
+  for n in program.nodes:
+    if id >= limit: break
+    if n.line >= 1:
+      key = f'${n.line}:${n.col}:${n.kind}'
+      now at[key] = (at.get(key) ?: []).concat([id])
+    now id = id.add(1, saturate)
+  at
+
+// The node of `at` at the place `key` names (`<line>:<col>:<kind>`), of
+// any kind, when exactly one node is there and it read no local (`named`
+// has no entry for it); else -1, which the copy check takes as "cannot
+// tell". So more than one node there, or one that read a local, keeps
+// the generic refusal: neither can let an edit through.
+fn rwLoneUnnamedAt(at: Map<str, List<int>>, key: str, named: Map<int, int>) -> int:
+  parts = key.split(":")
+  if parts.length() != 3: return -1
+  prefix = (parts.get(0) ?: "") + ":" + (parts.get(1) ?: "") + ":"
+  let found = -1
+  let count = 0
+  for k in at.keys():
+    if not k.startsWith(prefix): continue
+    for id in at.get(k) ?: []:
+      now found = id
+      now count = count.add(1, saturate)
+  if count != 1 or found < 0 or named.has(found): return -1
+  found
+
+// The node of `at` that each of `keys` names, in order: the only one with
+// that key, or, where several nodes share a key on both sides, the one in
+// the same place among them, by id order, when both sides hold as many;
+// else -1 where `at` has none and -2 where it cannot tell which. A key ""
+// names none.
+fn rwPaired(keys: List<str>, at: Map<str, List<int>>) -> List<int>:
+  mut counts = Map<str, int>()
+  for key in keys:
+    if key != "": now counts[key] = (counts.get(key) ?: 0).add(1, saturate)
+  mut seen = Map<str, int>()
+  mut out: List<int> = []
+  for key in keys:
+    if key == "":
+      now out.push(-1)
+      continue
+    ids = at.get(key) ?: []
+    k = seen.get(key) ?: 0
+    now seen[key] = k.add(1, saturate)
+    if ids.isEmpty():
+      now out.push(-1)
+    elif ids.length() == (counts.get(key) ?: 0):
+      now out.push(ids.get(k) ?: -1)
+    else:
+      now out.push(-2)
+  out
+
+// The proof: null if the program with `edited`'s texts checks
+// with no warning it did not have, and every node outside the edits, or
+// copied by them, has the type and reads the binding it did; else why
+// not. `before` is the program checked before the edits.
+fn rwProve[args, fs.read, task](
+  units: List<ModuleUnit>
+  files: List<str>
+  starts: List<int>
+  texts: List<str>
+  before: RfChecked
+  edited: List<RwFileEdits>
+) -> null | str:
+  mut after_texts = texts
+  mut by_file = Map<int, RwFileEdits>()
+  for f in edited:
+    now by_file[f.index] = f
+    j = f.index
+    if j >= 0 and j < after_texts.length(): now after_texts[j] = f.after
+  rebuilt = rwRebuild(units, starts, texts, after_texts)
+  if rebuilt is str: return rebuilt
+  rechecking <= rfCheck(rebuilt.units, files, rebuilt.starts)
+  if rechecking is RfFailed:
+    d = rechecking.d
+    if d.line == 0: return "after the rewrite: " + d.message
+    (file, line) = rfLocate(files, rebuilt.starts, d.line)
+    return f'after the rewrite, ${file}:${line}:${d.col}: ${d.message}'
+  after = rechecking
+  // The warnings.
+  mut had = Map<str, int>()
+  for w in before.warnings:
+    now had[w.message] = (had.get(w.message) ?: 0).add(1, saturate)
+  for w in after.warnings:
+    left = had.get(w.message) ?: 0
+    if left == 0: return "the rewrite adds a warning: " + w.message
+    now had[w.message] = left.sub(1, saturate)
+  // Each file's text and line starts, before and after.
+  mut old_bytes: List<Bytes> = []
+  mut old_lines: List<List<int>> = []
+  mut new_bytes: List<Bytes> = []
+  mut new_lines: List<List<int>> = []
+  let i = 0
+  for text in texts:
+    ob = text.bytes()
+    now old_bytes.push(ob)
+    now old_lines.push(rfLineStarts(ob))
+    nb = (after_texts.get(i) ?: text).bytes()
+    now new_bytes.push(nb)
+    now new_lines.push(rfLineStarts(nb))
+    now i = i.add(1, saturate)
+  limit = rwOwnLimit(before, units.length())
+  after_limit = rwOwnLimit(after, units.length())
+  after_at = rwPlaceKeys(after.program, after_limit)
+  no_edits = RwFileEdits(index: -1, edits: [], after: "", starts: [])
+  // Each node's place after the edits, as a key of `after_at`, or "" for
+  // one with no place or one an edit replaced; then the node after the
+  // edits that each one is.
+  mut moved: List<str> = []
+  let id = 0
+  for n in before.program.nodes:
+    if id >= limit: break
+    now id = id.add(1, saturate)
+    if n.line < 1:
+      now moved.push("")
+      continue
+    now moved.push(
+      rwMovedKey(
+        n.line
+        n.col
+        n.kind
+        starts
+        rebuilt.starts
+        old_bytes
+        old_lines
+        new_bytes
+        new_lines
+        by_file
+        no_edits
+      )
+    )
+  paired = rwPaired(moved, after_at)
+  now id = 0
+  for n in before.program.nodes:
+    if id >= limit: break
+    here = id
+    now id = id.add(1, saturate)
+    if (moved.get(here) ?: "") == "": continue
+    aid = paired.get(here) ?: -1
+    was_named = before.typed.named.has(here)
+    if aid == -2:
+      return f'after the rewrite, `${n.kind}` nodes at ${rwShownAt(files, starts, n.line)} share a place, and the proof cannot tell which one this is'
+    if aid < 0:
+      if was_named:
+        return f'after the rewrite, `${n.text}` at ${rwShownAt(files, starts, n.line)} is gone'
+      continue
+    if ty := before.typed.types.get(here):
+      if after_ty := after.typed.types.get(aid):
+        was = before.typed.env.text(ty)
+        now_is = after.typed.env.text(after_ty)
+        if was != now_is:
+          return f'the rewrite changes the type at ${rwShownAt(files, starts, n.line)} from ${was} to ${now_is}'
+    if not was_named: continue
+    // `named` holds the id of the local a node reads; the node that
+    // declares it is the local's `LocalInfo.node`.
+    bl = before.typed.named.get(here) ?: -1
+    al = after.typed.named.get(aid) ?: -1
+    if al < 0:
+      return f'after the rewrite, `${n.text}` at ${rwShownAt(files, starts, n.line)} reads no binding'
+    bi = before.typed.locals.get(bl) ?: rwNoLocal()
+    ai = after.typed.locals.get(al) ?: rwNoLocal()
+    bd = bi.node
+    ad = ai.node
+    bn = before.program.nodes.get(bd) ?: noNode()
+    an = after.program.nodes.get(ad) ?: noNode()
+    b_placed = bd >= 0 and bd < limit and bn.line >= 1
+    a_placed = ad >= 0 and ad < after_limit and an.line >= 1
+    if not b_placed or not a_placed:
+      // A binding with no place in the program's own code, such as a
+      // hidden module's: the same name, with no place, on both sides.
+      if b_placed or a_placed or bi.name != ai.name:
+        return f'after the rewrite, `${n.text}` at ${rwShownAt(files, starts, n.line)} reads another binding'
+      continue
+    if (moved.get(bd) ?: "") != "":
+      if (paired.get(bd) ?: -1) != ad:
+        return f'after the rewrite, `${n.text}` at ${rwShownAt(files, starts, n.line)} reads another binding'
+      continue
+    // Its declaration was in code an edit replaced: it must read one the
+    // edit writes.
+    if not rwInEdit(an.line, an.col, rebuilt.starts, new_bytes, new_lines, by_file, no_edits):
+      return f'after the rewrite, `${n.text}` at ${rwShownAt(files, starts, n.line)} reads another binding'
+  // Each name the edits write, not copy, must not read a binding of the
+  // program's from outside the edits.
+  let aid = 0
+  for n in after.program.nodes:
+    if aid >= after_limit: break
+    here = aid
+    now aid = aid.add(1, saturate)
+    if n.kind != "name" or n.line < 1: continue
+    if not rwInEdit(n.line, n.col, rebuilt.starts, new_bytes, new_lines, by_file, no_edits):
+      continue
+    al = after.typed.named.get(here) ?: continue
+    ai = after.typed.locals.get(al) ?: continue
+    ad = ai.node
+    if ad < 0 or ad >= after_limit: continue
+    an = after.program.nodes.get(ad) ?: continue
+    if an.line < 1: continue
+    if not rwInEdit(an.line, an.col, rebuilt.starts, new_bytes, new_lines, by_file, no_edits):
+      // A name hole's name reads what the match's read (`RwEdit.names`).
+      if rwNameWritten(n.line, n.col, rebuilt.starts, new_bytes, new_lines, by_file, no_edits):
+        continue
+      return f'the `${n.text}` the rewrite writes at ${rwShownAt(files, rebuilt.starts, n.line)} would read the program\'s own `${ai.name}`, declared at ${rwShownAt(files, rebuilt.starts, an.line)}'
+  // Each call of a plain name the edits write, `foo(x)`, must not call a local closure of the
+  // program's. `Typed.calls` records a call only of a function (a call of a local is in
+  // `Typed.named`). A call that no function took is refused where a binding of its name, declared
+  // outside the edits, stands earlier in the same function. A call the checker records nothing for,
+  // such as a struct literal, `Set(...)` or a width conversion like `int64(x)`, is refused there
+  // too, which can refuse an edit that was safe; the refusal says why.
+  mut declared_at = Map<str, List<int>>()
+  for _, info in after.typed.locals:
+    if info.node < 0 or info.node >= after_limit: continue
+    dn = after.program.nodes.get(info.node) ?: continue
+    if dn.line < 1: continue
+    if rwInEdit(dn.line, dn.col, rebuilt.starts, new_bytes, new_lines, by_file, no_edits): continue
+    now declared_at[info.name] = (declared_at.get(info.name) ?: []).concat([dn.line])
+  now aid = 0
+  for n in after.program.nodes:
+    if aid >= after_limit: break
+    here = aid
+    now aid = aid.add(1, saturate)
+    if n.kind != "call" or n.line < 1 or n.text.startsWith("$"): continue
+    lines = declared_at.get(n.text) ?: continue
+    if after.typed.calls.has(here): continue
+    if not rwInEdit(n.line, n.col, rebuilt.starts, new_bytes, new_lines, by_file, no_edits):
+      continue
+    // A name hole's name calls what the match's called.
+    if rwNameWritten(n.line, n.col, rebuilt.starts, new_bytes, new_lines, by_file, no_edits):
+      continue
+    from = rwFunctionLine(after.program, after_limit, n.line)
+    for line in lines:
+      if line >= from and line <= n.line:
+        return f'the call of `${n.text}` the rewrite writes at ${rwShownAt(files, rebuilt.starts, n.line)} would call the program\'s own `${n.text}` declared at ${rwShownAt(files, rebuilt.starts, line)}'
+  // Each node the edits keep or copy that reads a local after them must be one that read a local
+  // before them, which the pairing above checked. A kept `limit` that read the program's constant
+  // `limit`, or a kept `bump()` that called its function `bump`, read none (a constant and a
+  // function are not locals). It must not come to read a local that the rewrite writes, or one that
+  // a hole copies out of its block, as `$...body` can. So the check holds wherever that local's
+  // declaration is. A later copy of a hole written twice has no pair: it is held to the local that
+  // the hole's first copy reads (below).
+  mut before_of = Map<int, int>()
+  let before_id = 0
+  for p in paired:
+    if p >= 0: now before_of[p] = before_id
+    now before_id = before_id.add(1, saturate)
+  // The nodes before the edits by place, made only when a copy needs them.
+  let before_at = Map<str, List<int>>()
+  now aid = 0
+  for n in after.program.nodes:
+    if aid >= after_limit: break
+    here = aid
+    now aid = aid.add(1, saturate)
+    if n.line < 1: continue
+    al = after.typed.named.get(here) ?: continue
+    if before.typed.named.has(before_of.get(here) ?: -1): continue
+    ai = after.typed.locals.get(al) ?: continue
+    if ai.node < 0 or ai.node >= after_limit: continue
+    an = after.program.nodes.get(ai.node) ?: continue
+    if an.line < 1: continue
+    if rwInEdit(n.line, n.col, rebuilt.starts, new_bytes, new_lines, by_file, no_edits): continue
+    shown = rwShownAt(files, rebuilt.starts, n.line)
+    declared = rwShownAt(files, rebuilt.starts, an.line)
+    // A hole the rewrite writes twice copies its code twice, and the
+    // pairing holds only the first copy to the node it copies
+    // (`rwMapByte`). A later copy must read the local that the first copy
+    // reads. The matcher
+    // matches a hole's occurrences only where they read the same binding
+    // (`rwSame`), so the code each copy replaces read that local too.
+    source = rwCopiedKey(
+      n.line
+      n.col
+      n.kind
+      starts
+      rebuilt.starts
+      old_bytes
+      old_lines
+      new_bytes
+      new_lines
+      by_file
+    )
+    if source != "":
+      if before_at.length() == 0: now before_at = rwPlaceKeys(before.program, limit)
+      copies = after_at.get(f'${n.line}:${n.col}:${n.kind}') ?: []
+      sources = before_at.get(source) ?: []
+      let src = -1
+      if copies.length() == sources.length():
+        let k = 0
+        for c in copies:
+          if c == here: now src = sources.get(k) ?: -1
+          now k = k.add(1, saturate)
+      if before.typed.named.has(src):
+        if (after.typed.named.get(paired.get(src) ?: -1) ?: -1) == al: continue
+        return f'after the rewrite, the copy of `${n.text}` at ${shown} would read the local `${ai.name}` declared at ${declared}, not the local that the code it copies reads'
+      if src < 0 and sources.length() == 0 and copies.length() == 1:
+        // The code a copy copies can be another kind of node at the same
+        // place: a constant's name is its value's node (`int`) before the
+        // edits and a name after them, once a local of that name is in
+        // scope, as when `log.out(limit)` moves into a loop whose body
+        // declares `limit`. Only one node there, reading no local,
+        // gives the message below; anything else still refuses as unknown
+        // (`rwLoneUnnamedAt`).
+        now src = rwLoneUnnamedAt(before_at, source, before.typed.named)
+      if src >= 0:
+        return f'after the rewrite, the copy of `${n.text}` at ${shown} would read the local `${ai.name}` declared at ${declared}, where the code it copies read no local'
+      return f'after the rewrite, the proof cannot tell which code the copy of `${n.text}` at ${shown} copies'
+    if before_of.has(here):
+      return f'after the rewrite, `${n.text}` at ${shown} would read the local `${ai.name}` declared at ${declared}, where it read no local before'
+    return f'after the rewrite, `${n.text}` at ${shown} would read the local `${ai.name}` declared at ${declared}, where no node read a local before'
+  // The check above holds a later copy that reads a local. A later copy
+  // of code that read a local must also not come to read none: moved out
+  // of that local's scope, it would read the program's constant of the
+  // same name instead, which leaves no node of the copy's kind at its
+  // place, so no check that starts from the nodes after the edits sees
+  // it: `for limit in [4]` with `log.out(limit)` twice in it, the second
+  // moved after the loop, printed 10 where it printed 4. So this
+  // check starts from the code before the edits, and holds each later
+  // copy to the local that the first copy reads. It shares `before_at`
+  // with the check above.
+  now id = 0
+  for n in before.program.nodes:
+    if id >= limit: break
+    here = id
+    now id = id.add(1, saturate)
+    if n.line < 1: continue
+    bl = before.typed.named.get(here) ?: continue
+    places = rwCopyPlaces(
+      n.line
+      n.col
+      starts
+      rebuilt.starts
+      old_bytes
+      old_lines
+      new_bytes
+      new_lines
+      by_file
+    )
+    if places.length() < 2: continue
+    bi = before.typed.locals.get(bl) ?: rwNoLocal()
+    // The pairing above checked the first copy, and it reads this local.
+    first = after.typed.named.get(paired.get(here) ?: -1) ?: -1
+    // The node's place among the nodes of its kind at its place, by id
+    // order: a copy's node is the one in the same place at the copy's.
+    if before_at.length() == 0:
+      now before_at = rwPlaceKeys(before.program, limit)
+    group = before_at.get(f'${n.line}:${n.col}:${n.kind}') ?: [here]
+    let own = 0
+    let k = 0
+    for g in group:
+      if g == here: now own = k
+      now k = k.add(1, saturate)
+    let c = 0
+    for place in places:
+      now c = c.add(1, saturate)
+      if c == 1: continue
+      (line, col) = place
+      shown = rwShownAt(files, rebuilt.starts, line)
+      copies = after_at.get(f'${line}:${col}:${n.kind}') ?: []
+      if copies.length() > 0 and copies.length() != group.length():
+        return f'after the rewrite, `${n.kind}` nodes at ${shown} share a place, and the proof cannot tell which one copies `${n.text}`'
+      al = after.typed.named.get(copies.get(own) ?: -1) ?: -1
+      if al == first and first >= 0: continue
+      if al >= 0:
+        ai = after.typed.locals.get(al) ?: rwNoLocal()
+        return f'after the rewrite, the copy of `${n.text}` at ${shown} would read another local `${ai.name}`, not the local `${bi.name}` that the code it copies reads'
+      return f'after the rewrite, the copy of `${n.text}` at ${shown} would not read the local `${bi.name}` that the code it copies reads'
+  null
+
+// The local that a missing `Typed.locals` entry stands for: no name and
+// no declaring node.
+fn rwNoLocal() -> LocalInfo:
+  LocalInfo(name: "", node: -1, declared: 0)
+
+// The line of the last function of `program`, below node `limit`, that
+// starts at or before joined line `line`, or 1.
+fn rwFunctionLine(program: Program, limit: int, line: int) -> int:
+  let found = 1
+  for f in program.functions:
+    if f < 0 or f >= limit: continue
+    fl = (program.nodes.get(f) ?: noNode()).line
+    if fl >= 1 and fl <= line and fl > found: now found = fl
+  found
+
+fn rwShownAt(files: List<str>, starts: List<int>, line: int) -> str:
+  (file, at) = rfLocate(files, starts, line)
+  f'${file}:${at}'
+
+// The key in the program after the edits of the place joined
+// `line`:`col` names before them, or "" where an edit replaced it.
+//
+// A place on a line no edit touches keeps its column, and only its line
+// moves. That also holds for a node the compiler made rather than parsed,
+// such as a type of cases' holder (cases.lsc, `declareCases`), which
+// stands on its declaration's lines at columns of its own, past a line's
+// end or past the file's last line, where no byte of the text names it.
+fn rwMovedKey(
+  line: int
+  col: int
+  kind: str
+  starts: List<int>
+  new_starts: List<int>
+  old_bytes: List<Bytes>
+  old_lines: List<List<int>>
+  new_bytes: List<Bytes>
+  new_lines: List<List<int>>
+  by_file: Map<int, RwFileEdits>
+  no_edits: RwFileEdits
+) -> str:
+  fi = rwFileOf(starts, line)
+  if fi < 0: return ""
+  local = line.sub(starts.get(fi) ?: 1, saturate).add(1, saturate)
+  first = new_starts.get(fi) ?: 1
+  f = by_file.get(fi) ?: no_edits
+  // A file the edits leave alone: only its first joined line can move.
+  if f.index < 0:
+    return f'${first.add(local, saturate).sub(1, saturate)}:${col}:${kind}'
+  ob = old_bytes.get(fi) ?: return ""
+  ol = old_lines.get(fi) ?: return ""
+  nb = new_bytes.get(fi) ?: return ""
+  nl = new_lines.get(fi) ?: return ""
+  if local > ol.length():
+    // Past the file's last line, below every edit.
+    shift = nl.length().sub(ol.length(), saturate)
+    return f'${first.add(local, saturate).add(shift, saturate).sub(1, saturate)}:${col}:${kind}'
+  line_start = ol.get(local.sub(1, saturate)) ?: 0
+  line_end = ol.get(local) ?: ob.length()
+  if not rwTouched(f, line_start, line_end):
+    moved_start = rwMapByte(f, line_start)
+    if moved_start < 0: return ""
+    (new_line, _) = rwLineCol(nb, nl, moved_start)
+    return f'${first.add(new_line, saturate).sub(1, saturate)}:${col}:${kind}'
+  moved = rwMapByte(f, rfByteOf(ob, ol, local, col))
+  if moved < 0: return ""
+  (new_line, new_col) = rwLineCol(nb, nl, moved)
+  f'${first.add(new_line, saturate).sub(1, saturate)}:${new_col}:${kind}'
+
+// The place before the edits, as a key of `rwPlaceKeys`, of the code that
+// an edit's piece copied to joined `line`:`col` after them, or "" where no
+// piece copied it.
+fn rwCopiedKey(
+  line: int
+  col: int
+  kind: str
+  starts: List<int>
+  new_starts: List<int>
+  old_bytes: List<Bytes>
+  old_lines: List<List<int>>
+  new_bytes: List<Bytes>
+  new_lines: List<List<int>>
+  by_file: Map<int, RwFileEdits>
+) -> str:
+  place = rwNewPlace(line, col, new_starts, new_bytes, new_lines)
+  if place.file < 0: return ""
+  f = by_file.get(place.file) ?: return ""
+  from = rwSourceByte(f, place.at)
+  if from < 0: return ""
+  ob = old_bytes.get(place.file) ?: return ""
+  ol = old_lines.get(place.file) ?: return ""
+  (old_line, old_col) = rwLineCol(ob, ol, from)
+  first = starts.get(place.file) ?: 1
+  f'${first.add(old_line, saturate).sub(1, saturate)}:${old_col}:${kind}'
+
+// The joined line and column after the edits of each copy that the edits'
+// pieces make of joined `line`:`col` before them, in the order the pieces
+// stand: one for code an edit copies once, two for a hole the rewrite
+// writes twice, and none for code that no edit copies.
+fn rwCopyPlaces(
+  line: int
+  col: int
+  starts: List<int>
+  new_starts: List<int>
+  old_bytes: List<Bytes>
+  old_lines: List<List<int>>
+  new_bytes: List<Bytes>
+  new_lines: List<List<int>>
+  by_file: Map<int, RwFileEdits>
+) -> List<(int, int)>:
+  fi = rwFileOf(starts, line)
+  if fi < 0: return []
+  f = by_file.get(fi) ?: return []
+  ob = old_bytes.get(fi) ?: return []
+  ol = old_lines.get(fi) ?: return []
+  nb = new_bytes.get(fi) ?: return []
+  nl = new_lines.get(fi) ?: return []
+  local = line.sub(starts.get(fi) ?: 1, saturate).add(1, saturate)
+  if local > ol.length(): return []
+  at = rfByteOf(ob, ol, local, col)
+  first = new_starts.get(fi) ?: 1
+  mut out: List<(int, int)> = []
+  let i = 0
+  for e in f.edits:
+    new_start = f.starts.get(i) ?: 0
+    now i = i.add(1, saturate)
+    if at < e.start or at >= e.end: continue
+    for p in e.pieces:
+      if at < p.from or at >= p.from.add(p.length, saturate): continue
+      moved = new_start.add(p.at, saturate).add(at.sub(p.from, saturate), saturate)
+      (new_line, new_col) = rwLineCol(nb, nl, moved)
+      now out.push((first.add(new_line, saturate).sub(1, saturate), new_col))
+  out
+
+// Whether an edit of `f` replaces any of bytes `from` to `to` before it, a
+// line with its line break, or ends just where the line starts, having
+// replaced the break before it.
+fn rwTouched(f: RwFileEdits, from: int, to: int) -> bool:
+  for e in f.edits:
+    if e.start < to and e.end >= from: return true
+  false
+
+// The line and column (characters, from 1) of byte `at`.
+fn rwLineCol(bytes: Bytes, lines: List<int>, at: int) -> (int, int):
+  let lo = 0
+  let hi = lines.length()
+  while lo < hi:
+    mid = lo.add(hi.sub(lo, saturate) / 2, saturate)
+    if (lines.get(mid) ?: 0) <= at: now lo = mid.add(1, saturate) else: now hi = mid
+  line = if lo < 1: 1 else: lo
+  start = lines.get(line.sub(1, saturate)) ?: 0
+  (line, charCount(bytes, start, at).add(1, saturate))
+
+// The file and byte, after the edits, of joined `line`:`col` after them.
+fn rwNewPlace(
+  line: int
+  col: int
+  new_starts: List<int>
+  new_bytes: List<Bytes>
+  new_lines: List<List<int>>
+) -> RwPlace:
+  fi = rwFileOf(new_starts, line)
+  if fi < 0: return RwPlace(file: -1, at: -1)
+  local = line.sub(new_starts.get(fi) ?: 1, saturate).add(1, saturate)
+  nb = new_bytes.get(fi) ?: return RwPlace(file: -1, at: -1)
+  nl = new_lines.get(fi) ?: return RwPlace(file: -1, at: -1)
+  RwPlace(file: fi, at: rfByteOf(nb, nl, local, col))
+
+// Whether joined `line`:`col` after the edits is in an edit's text and not
+// copied from before.
+fn rwInEdit(
+  line: int
+  col: int
+  new_starts: List<int>
+  new_bytes: List<Bytes>
+  new_lines: List<List<int>>
+  by_file: Map<int, RwFileEdits>
+  no_edits: RwFileEdits
+) -> bool:
+  place = rwNewPlace(line, col, new_starts, new_bytes, new_lines)
+  if place.file < 0: return false
+  f = by_file.get(place.file) ?: no_edits
+  if f.index < 0: return false
+  rwWritten(f, place.at)
+
+// Whether joined `line`:`col` after the edits is where an edit wrote the
+// name a name hole matched.
+fn rwNameWritten(
+  line: int
+  col: int
+  new_starts: List<int>
+  new_bytes: List<Bytes>
+  new_lines: List<List<int>>
+  by_file: Map<int, RwFileEdits>
+  no_edits: RwFileEdits
+) -> bool:
+  place = rwNewPlace(line, col, new_starts, new_bytes, new_lines)
+  if place.file < 0: return false
+  f = by_file.get(place.file) ?: no_edits
+  if f.index < 0: return false
+  let i = 0
+  for e in f.edits:
+    new_start = f.starts.get(i) ?: 0
+    now i = i.add(1, saturate)
+    for at in e.names:
+      if place.at == new_start.add(at, saturate): return true
+  false

@@ -1,0 +1,852 @@
+// The validator: `validate` checks that a decoded module is well typed, as
+// the spec's validation rules say
+// (https://webassembly.github.io/spec/core/valid/), with the algorithm of
+// its appendix: an operand stack of value types and a stack of control
+// frames, where an unreachable frame's stack is polymorphic. A module that
+// passes it can't go wrong in a way the interpreter would have to check
+// at run time, apart from the traps the spec defines.
+
+pub error struct ValidationError:
+  message: str
+  // The function whose body failed (its index among all functions, the
+  // imported ones first), or -1 for a module-level check.
+  func: int
+
+// A type on the operand stack that an unreachable frame made up: it fits
+// any type.
+const unknown_type = 0
+
+// The most work (type pushes, pops and checks) the validator spends on a
+// module, so a small module can't keep it busy for long: about a
+// second, and far past what real modules take.
+const validation_work = 50_000_000
+
+// The function validator's operand stack holds at most 4,000,000 types,
+// matching the run's default `stack_slots`; `push` and `pushAll` refuse
+// before exceeding that limit. It bounds that stack, not total
+// validation memory.
+const validation_operands = 4_000_000
+
+// The most locals (params included) a function may have for `local` to
+// read their types from one list (`Checker.flat_locals`).
+const flat_locals = 256
+
+// The most pages a 32-bit memory may have: 4 GiB.
+const most_pages = 65536
+
+// A control frame of a function body being checked.
+struct Frame:
+  // The opcode that opened it: block, loop, if, or 0 for the body.
+  op: int64
+  params: List<int>
+  results: List<int>
+  height: int
+  unreachable: bool
+
+  // The types a branch to this frame carries: a loop's params, any other
+  // frame's results.
+  fn labelTypes(self) -> List<int>:
+    if self.op == 0x03: self.params else: self.results
+
+// What a function body may refer to.
+struct Context:
+  types: List<FuncType>
+  // The type index of every function, the imported ones first.
+  funcs: List<int>
+  tables: List<TableType>
+  memories: List<SizeLimits>
+  globals: List<GlobalType>
+  // The reference type of each element segment.
+  elems: List<int>
+  // The data segments' count, or null with no data count section.
+  data_count: int | null
+  // The functions `ref.func` may name in a body.
+  refs: Set<int>
+
+// The checker of one function body. Its per-instruction helpers give a
+// plain value and, at the first error, record it (`bad`) instead of
+// returning a `ValidationError`: a union return per pop cost most of
+// validating (a profile of main's validator, Nov 15). Helpers preserve
+// the first error while continuing the instruction (what they give then
+// may be a stand-in, such as `unknown_type`, or an ordinary value);
+// `checkBody` returns it before the next instruction, as an early return
+// did, and `fail` gives that first one too.
+struct Checker:
+  ctx: Context
+  func: int
+  // The locals as runs: each run's type, and the index just past it.
+  locals: List<int>
+  local_ends: List<int>
+  // Each local's type, for a function with at most `flat_locals` of
+  // them; empty otherwise.
+  flat_locals: List<int>
+  results: List<int>
+  mut values: List<int>
+  mut frames: List<Frame>
+  // The work spent on the module so far, against `validation_work`.
+  mut work: int
+  // The innermost frame's height and whether it is unreachable, kept
+  // beside `frames` so a pop reads two fields and copies no `Frame`.
+  mut height: int = 0
+  mut dead: bool = false
+  // The first error a helper found, if any.
+  mut failed: bool = false
+  mut message: str = ""
+
+  // The error to return: the first one recorded, or else `message`.
+  fn fail(self, message: str) -> ValidationError:
+    ValidationError(message: if self.failed: self.message else: message, func: self.func)
+
+  fn bad(mut self, message: str):
+    if not self.failed:
+      now self.failed = true
+      now self.message = message
+
+  // Pushes one type, refusing (`bad`) before the stack would pass
+  // `validation_operands`.
+  fn push(mut self, t: int):
+    if self.values.length() >= validation_operands:
+      now self.bad("the module is too large to validate")
+      return
+    now self.values.push(t)
+
+  // Pushes a list of types, refusing (`bad`) before any of them goes on
+  // when the stack would pass `validation_operands`: an `end` or a call
+  // pushes a whole type's results at once.
+  fn pushAll(mut self, ts: List<int>):
+    if self.values.length().add(ts.length(), saturate) > validation_operands:
+      now self.bad("the module is too large to validate")
+      return
+    now self.work = self.work.add(ts.length(), saturate)
+    for t in ts:
+      now self.values.push(t)
+
+  // The innermost frame, read without holding the list, so changing the
+  // list later copies nothing.
+  fn top(self) -> Frame | null:
+    self.frames.get(self.frames.length() - 1)
+
+  // Pops any value: its type, or `unknown_type` from an unreachable frame.
+  fn popAny(mut self) -> int:
+    if self.frames.length() == 0 or (self.values.length() == self.height and not self.dead):
+      now self.bad("type mismatch")
+      return unknown_type
+    if self.values.length() == self.height: return unknown_type
+    t = now self.values.pop()
+    t ?: unknown_type
+
+  fn pop(mut self, want: int) -> int:
+    got = now self.popAny()
+    if got != want and got != unknown_type and want != unknown_type: now self.bad("type mismatch")
+    if got == unknown_type: return want
+    got
+
+  fn popAll(mut self, ts: List<int>):
+    now self.work = self.work.add(ts.length(), saturate)
+    let i = ts.length() - 1
+    while i >= 0:
+      _ = now self.pop(ts.get(i) ?: unknown_type)
+      now i = i - 1
+
+  fn pushFrame(mut self, op: int64, params: List<int>, results: List<int>):
+    now self.height = self.values.length()
+    now self.dead = false
+    now self.frames.push(
+      Frame(
+        op: op
+        params: params
+        results: results
+        height: self.values.length()
+        unreachable: false
+      )
+    )
+    now self.pushAll(params)
+
+  fn popFrame(mut self) -> Frame | ValidationError:
+    frame = self.top() ?: return self.fail("type mismatch")
+    now self.popAll(frame.results)
+    if self.failed: return self.fail("type mismatch")
+    if self.values.length() != frame.height: return self.fail("type mismatch")
+    _ = now self.frames.pop()
+    now self.refreshTop()
+    frame
+
+  // Reads the innermost frame's height and reachability again, after a
+  // frame is popped.
+  fn refreshTop(mut self):
+    top = self.top()
+    if top is Frame:
+      now self.height = top.height
+      now self.dead = top.unreachable
+    else:
+      now self.height = 0
+      now self.dead = false
+
+  // Drops the frame's operands, one pop each (each counted as work, as
+  // pushing them was), and marks it unreachable.
+  fn setUnreachable(mut self):
+    frame = self.top()
+    if frame is Frame:
+      while self.values.length() > frame.height:
+        _ = now self.values.pop()
+      _ = now self.frames.pop()
+      now self.frames.push(Frame(...frame, unreachable: true))
+      now self.dead = true
+
+  // The types a branch to label `depth` carries.
+  fn label(mut self, depth: int64) -> List<int>:
+    at = self.frames.length() - 1 - int(depth.max(-1).min(2147483647))
+    if depth < 0 or at < 0:
+      now self.bad("unknown label")
+      return []
+    frame = self.frames.get(at) ?: return []
+    frame.labelTypes()
+
+  // A local's type: read from `flat_locals` in a function with at most
+  // `flat_locals` locals, else a binary search of the runs' ends.
+  fn local(mut self, index: int64) -> int:
+    if index < 0:
+      now self.bad("unknown local")
+      return unknown_type
+    if self.flat_locals.length() > 0 or self.local_ends.length() == 0:
+      t = self.flat_locals.get(int(index.min(2147483647)))
+      if t is int: return t
+      now self.bad("unknown local")
+      return unknown_type
+    let lo = 0
+    let hi = self.local_ends.length()
+    while lo < hi:
+      mid = lo.add((hi - lo).shiftRight(1), saturate)
+      if (self.local_ends.get(mid) ?: 0) > index: now hi = mid else: now lo = mid.add(1, saturate)
+    if lo >= self.locals.length():
+      now self.bad("unknown local")
+      return unknown_type
+    self.locals.get(lo) ?: unknown_type
+
+  fn global(mut self, index: int64) -> GlobalType:
+    at = int(index.max(-1).min(2147483647))
+    if at < 0 or at >= self.ctx.globals.length():
+      now self.bad("unknown global")
+      return GlobalType(value: unknown_type, mutable: true)
+    self.ctx.globals.get(at) ?: GlobalType(value: unknown_type, mutable: true)
+
+  fn table(mut self, index: int64) -> TableType:
+    at = int(index.max(-1).min(2147483647))
+    if at < 0 or at >= self.ctx.tables.length():
+      now self.bad("unknown table")
+      return TableType(elem: unknown_type, limits: SizeLimits(min: 0, max: null))
+    self.ctx.tables.get(at) ?: TableType(elem: unknown_type, limits: SizeLimits(min: 0, max: null))
+
+  fn funcType(mut self, type_index: int64) -> FuncType:
+    at = int(type_index.max(-1).min(2147483647))
+    if at < 0 or at >= self.ctx.types.length():
+      now self.bad("unknown type")
+      return FuncType(params: [], results: [])
+    self.ctx.types.get(at) ?: FuncType(params: [], results: [])
+
+  fn memory(mut self, index: int64):
+    if index < 0 or index >= self.ctx.memories.length(): now self.bad("unknown memory")
+
+  // A block type's params and results.
+  fn blockType(mut self, bt: int64) -> FuncType:
+    if bt == empty_block: return FuncType(params: [], results: [])
+    if bt < 0: return FuncType(params: [], results: [int(bt.max(-255).min(0)) * -1])
+    now self.funcType(bt)
+
+  // A unary or binary operation: pops `count` values of type `param`,
+  // pushes `result`.
+  fn op(mut self, param: int, count: int, result: int):
+    now self.work = self.work.add(count, saturate)
+    _ = now self.pop(param)
+    if count == 2: _ = now self.pop(param)
+    now self.push(result)
+
+// The types of a numeric operation (opcodes 0x45 to 0xc4 and the
+// saturating conversions), as one int, so checking one allocates
+// nothing: its params' type (they all have one), plus their count times
+// 0x100, plus its result's type times 0x10000; -1 for any other opcode.
+fn numericType(op: int64) -> int:
+  i = i32_type
+  l = i64_type
+  f = f32_type
+  d = f64_type
+  if op == 0x45: return sig(i, 1, i)
+  if op >= 0x46 and op <= 0x4f: return sig(i, 2, i)
+  if op == 0x50: return sig(l, 1, i)
+  if op >= 0x51 and op <= 0x5a: return sig(l, 2, i)
+  if op >= 0x5b and op <= 0x60: return sig(f, 2, i)
+  if op >= 0x61 and op <= 0x66: return sig(d, 2, i)
+  if op >= 0x67 and op <= 0x69: return sig(i, 1, i)
+  if op >= 0x6a and op <= 0x78: return sig(i, 2, i)
+  if op >= 0x79 and op <= 0x7b: return sig(l, 1, l)
+  if op >= 0x7c and op <= 0x8a: return sig(l, 2, l)
+  if op >= 0x8b and op <= 0x91: return sig(f, 1, f)
+  if op >= 0x92 and op <= 0x98: return sig(f, 2, f)
+  if op >= 0x99 and op <= 0x9f: return sig(d, 1, d)
+  if op >= 0xa0 and op <= 0xa6: return sig(d, 2, d)
+  if op:
+    | == 0xa7: sig(l, 1, i)
+    | == 0xa8: sig(f, 1, i)
+    | == 0xa9: sig(f, 1, i)
+    | == 0xaa: sig(d, 1, i)
+    | == 0xab: sig(d, 1, i)
+    | == 0xac: sig(i, 1, l)
+    | == 0xad: sig(i, 1, l)
+    | == 0xae: sig(f, 1, l)
+    | == 0xaf: sig(f, 1, l)
+    | == 0xb0: sig(d, 1, l)
+    | == 0xb1: sig(d, 1, l)
+    | == 0xb2: sig(i, 1, f)
+    | == 0xb3: sig(i, 1, f)
+    | == 0xb4: sig(l, 1, f)
+    | == 0xb5: sig(l, 1, f)
+    | == 0xb6: sig(d, 1, f)
+    | == 0xb7: sig(i, 1, d)
+    | == 0xb8: sig(i, 1, d)
+    | == 0xb9: sig(l, 1, d)
+    | == 0xba: sig(l, 1, d)
+    | == 0xbb: sig(f, 1, d)
+    | == 0xbc: sig(f, 1, i)
+    | == 0xbd: sig(d, 1, l)
+    | == 0xbe: sig(i, 1, f)
+    | == 0xbf: sig(l, 1, d)
+    | == 0xc0: sig(i, 1, i)
+    | == 0xc1: sig(i, 1, i)
+    | == 0xc2: sig(l, 1, l)
+    | == 0xc3: sig(l, 1, l)
+    | == 0xc4: sig(l, 1, l)
+    | == prefix_fc + 0: sig(f, 1, i)
+    | == prefix_fc + 1: sig(f, 1, i)
+    | == prefix_fc + 2: sig(d, 1, i)
+    | == prefix_fc + 3: sig(d, 1, i)
+    | == prefix_fc + 4: sig(f, 1, l)
+    | == prefix_fc + 5: sig(f, 1, l)
+    | == prefix_fc + 6: sig(d, 1, l)
+    | == prefix_fc + 7: sig(d, 1, l)
+    | else: -1
+
+fn sig(param: int in 0..255, count: int in 1..2, result: int in 0..255) -> int:
+  param + count * 0x100 + result * 0x10000
+
+// A load or store's value type, the log2 of its natural alignment, and
+// whether it stores: for opcodes 0x28 to 0x3e.
+fn memoryAccess(op: int64) -> (int, int, bool):
+  if op:
+    | == 0x28: (i32_type, 2, false)
+    | == 0x29: (i64_type, 3, false)
+    | == 0x2a: (f32_type, 2, false)
+    | == 0x2b: (f64_type, 3, false)
+    | == 0x2c: (i32_type, 0, false)
+    | == 0x2d: (i32_type, 0, false)
+    | == 0x2e: (i32_type, 1, false)
+    | == 0x2f: (i32_type, 1, false)
+    | == 0x30: (i64_type, 0, false)
+    | == 0x31: (i64_type, 0, false)
+    | == 0x32: (i64_type, 1, false)
+    | == 0x33: (i64_type, 1, false)
+    | == 0x34: (i64_type, 2, false)
+    | == 0x35: (i64_type, 2, false)
+    | == 0x36: (i32_type, 2, true)
+    | == 0x37: (i64_type, 3, true)
+    | == 0x38: (f32_type, 2, true)
+    | == 0x39: (f64_type, 3, true)
+    | == 0x3a: (i32_type, 0, true)
+    | == 0x3b: (i32_type, 1, true)
+    | == 0x3c: (i64_type, 0, true)
+    | == 0x3d: (i64_type, 1, true)
+    | else: (i64_type, 2, true)
+
+fn isRefType(t: int) -> bool:
+  t == funcref_type or t == externref_type
+
+fn isNumType(t: int) -> bool:
+  t == i32_type or t == i64_type or t == f32_type or t == f64_type
+
+// The immediate at `at` in `code`.
+fn imm(code: List<int64>, at: int) -> int64:
+  code.get(at) ?: 0
+
+// Checks one function body: `code` from `start` to its final `end`,
+// with the frame for the body already pushed.
+fn checkBody(mut c: Checker, code: List<int64>) -> null | ValidationError:
+  let pc = 0
+  n = code.length()
+  while pc < n:
+    now c.work = c.work.add(1, saturate)
+    if c.work > validation_work: return c.fail("the module is too large to validate")
+    // Read with the bounds proved here, not through `get` and its union.
+    op = code[pc]
+    p1 = pc + 1
+    p2 = pc + 2
+    a = if p1 < n: code[p1] else: 0
+    b = if p2 < n: code[p2] else: 0
+    let width = 1
+    // The most common first, each its width: local.get, i32.const, the
+    // loads and stores and the numeric operations.
+    if op == 0x20:
+      now width = 2
+      now c.push(now c.local(a))
+    elif op == 0x41:
+      now width = 2
+      now c.push(i32_type)
+    elif op >= 0x45 and op <= 0xc4:
+      numeric = numericType(op)
+      now c.op(numeric.bitAnd(0xff), numeric.shiftRight(8).bitAnd(0xff), numeric.shiftRight(16))
+    elif op >= 0x28 and op <= 0x3e:
+      now width = 3
+      checkOther(mut c, op, a, b)
+    else:
+      now width = 1 + opImmediates(op).max(0)
+      if op:
+        | == 0x00: now c.setUnreachable()
+        | == 0x01: pass
+        | == 0x02:
+          t = now c.blockType(a)
+          now c.popAll(t.params)
+          now c.pushFrame(op, t.params, t.results)
+        | == 0x03:
+          t = now c.blockType(a)
+          now c.popAll(t.params)
+          now c.pushFrame(op, t.params, t.results)
+        | == 0x04:
+          t = now c.blockType(a)
+          _ = now c.pop(i32_type)
+          now c.popAll(t.params)
+          now c.pushFrame(op, t.params, t.results)
+        | == 0x05:
+          frame = (now c.popFrame())!
+          if frame.op != 0x04: return c.fail("else without if")
+          now c.pushFrame(0x05, frame.params, frame.results)
+        | == 0x0b:
+          frame = (now c.popFrame())!
+          // An `if` with no `else` must leave its params as its results.
+          if frame.op == 0x04 and frame.params != frame.results:
+            return c.fail("type mismatch")
+          now c.pushAll(frame.results)
+        | == 0x0c:
+          ts = now c.label(a)
+          now c.popAll(ts)
+          now c.setUnreachable()
+        | == 0x0d:
+          _ = now c.pop(i32_type)
+          ts = now c.label(a)
+          now c.popAll(ts)
+          now c.pushAll(ts)
+        | == 0x0e:
+          count = int(a.max(0).min(2147483647))
+          now width = 2 + count + 1
+          _ = now c.pop(i32_type)
+          default = now c.label(imm(code, pc.add(2 + count, saturate)))
+          arity = default.length()
+          // Each label is checked once, however often the table names it,
+          // so the work is the distinct labels times the arity, at most the
+          // nesting times the arity.
+          mut seen = Set<int64>()
+          let i = 0
+          while i < count:
+            depth = imm(code, pc.add(2 + i, saturate))
+            // A label already checked costs nothing more, not even reading
+            // its types.
+            if seen.has(depth):
+              now i = i + 1
+              continue
+            ts = now c.label(depth)
+            if ts.length() != arity: return c.fail("type mismatch")
+            now seen.add(depth)
+            now c.work = c.work.add(arity.add(1, saturate), saturate)
+            if c.work > validation_work: return c.fail("the module is too large to validate")
+            // Each target's types must take the values on the stack.
+            mut popped: List<int> = []
+            let k = ts.length() - 1
+            while k >= 0:
+              got = now c.popAny()
+              want = ts.get(k) ?: unknown_type
+              if got != want and got != unknown_type and want != unknown_type:
+                return c.fail("type mismatch")
+              now popped.push(got)
+              now k = k - 1
+            let j = popped.length() - 1
+            while j >= 0:
+              now c.push(popped.get(j) ?: unknown_type)
+              now j = j - 1
+            now i = i + 1
+          now c.popAll(default)
+          now c.setUnreachable()
+        | == 0x0f:
+          now c.popAll(c.results)
+          now c.setUnreachable()
+        | == 0x10:
+          type_index = (
+            c.ctx.funcs.get(int(a.max(-1).min(2147483647)))
+            ?: return c.fail("unknown function")
+          )
+          t = now c.funcType(int64(type_index))
+          now c.popAll(t.params)
+          now c.pushAll(t.results)
+        | == 0x11:
+          table = now c.table(b)
+          if table.elem != funcref_type: return c.fail("type mismatch")
+          t = now c.funcType(a)
+          _ = now c.pop(i32_type)
+          now c.popAll(t.params)
+          now c.pushAll(t.results)
+        | == 0x1a: _ = now c.popAny()
+        | == 0x1b:
+          _ = now c.pop(i32_type)
+          t1 = now c.popAny()
+          t2 = now c.popAny()
+          // Without a type, select takes only numbers.
+          if (
+            (t1 != unknown_type and not isNumType(t1))
+            or (t2 != unknown_type and not isNumType(t2))
+          ):
+            return c.fail("type mismatch")
+          if t1 != t2 and t1 != unknown_type and t2 != unknown_type: return c.fail("type mismatch")
+          now c.push(if t1 == unknown_type: t2 else: t1)
+        | == 0x1c:
+          count = int(a.max(0).min(2147483647))
+          now width = 2 + count
+          if count != 1: return c.fail("invalid result arity")
+          t = int(imm(code, pc.add(2, saturate)).max(0).min(255))
+          _ = now c.pop(i32_type)
+          _ = now c.pop(t)
+          _ = now c.pop(t)
+          now c.push(t)
+        | == 0x20: now c.push(now c.local(a))
+        | == 0x21: _ = now c.pop(now c.local(a))
+        | == 0x22:
+          t = now c.local(a)
+          _ = now c.pop(t)
+          now c.push(t)
+        | == 0x23: now c.push((now c.global(a)).value)
+        | == 0x24:
+          g = now c.global(a)
+          if not g.mutable: return c.fail("global is immutable")
+          _ = now c.pop(g.value)
+        | == 0x25:
+          t = now c.table(a)
+          _ = now c.pop(i32_type)
+          now c.push(t.elem)
+        | == 0x26:
+          t = now c.table(a)
+          _ = now c.pop(t.elem)
+          _ = now c.pop(i32_type)
+        | == 0x3f:
+          now c.memory(0)
+          now c.push(i32_type)
+        | == 0x40:
+          now c.memory(0)
+          _ = now c.pop(i32_type)
+          now c.push(i32_type)
+        | == 0x41: now c.push(i32_type)
+        | == 0x42: now c.push(i64_type)
+        | == 0x43: now c.push(f32_type)
+        | == 0x44: now c.push(f64_type)
+        | == 0xd0: now c.push(int(a.max(0).min(255)))
+        | == 0xd1:
+          t = now c.popAny()
+          if t != unknown_type and not isRefType(t): return c.fail("type mismatch")
+          now c.push(i32_type)
+        | == 0xd2:
+          f = int(a.max(-1).min(2147483647))
+          if f < 0 or f >= c.ctx.funcs.length(): return c.fail("unknown function")
+          if not c.ctx.refs.has(f): return c.fail("undeclared function reference")
+          now c.push(funcref_type)
+        | else: checkOther(mut c, op, a, b)
+    // The first error an instruction's helpers found ends the check.
+    if c.failed:
+      return c.fail("")
+    now pc = pc.add(width, saturate)
+  if c.frames.length() != 0: return c.fail("unexpected end")
+  null
+
+// The memory, numeric, table and bulk operations: an error is recorded
+// on `c` (`Checker.bad`), so this returns nothing.
+fn checkOther(mut c: Checker, op: int64, a: int64, b: int64):
+  if op >= 0x28 and op <= 0x3e:
+    now c.memory(0)
+    (t, natural, stores) = memoryAccess(op)
+    if a < 0 or a > natural:
+      now c.bad("alignment must not be larger than natural")
+      return
+    if stores:
+      _ = now c.pop(t)
+      _ = now c.pop(i32_type)
+    else:
+      _ = now c.pop(i32_type)
+      now c.push(t)
+    return
+  numeric = numericType(op)
+  if numeric >= 0:
+    now c.op(numeric.bitAnd(0xff), numeric.shiftRight(8).bitAnd(0xff), numeric.shiftRight(16))
+    return
+  i = i32_type
+  if op:
+    | == prefix_fc + 8:
+      now c.memory(b)
+      dc = c.ctx.data_count
+      if dc == null:
+        now c.bad("data count section required")
+        return
+      if a < 0 or a >= dc:
+        now c.bad("unknown data segment")
+        return
+      now c.popAll([i, i, i])
+    | == prefix_fc + 9:
+      dc = c.ctx.data_count
+      if dc == null:
+        now c.bad("data count section required")
+        return
+      if a < 0 or a >= dc: now c.bad("unknown data segment")
+    | == prefix_fc + 10:
+      now c.memory(0)
+      now c.popAll([i, i, i])
+    | == prefix_fc + 11:
+      now c.memory(0)
+      now c.popAll([i, i, i])
+    | == prefix_fc + 12:
+      t = now c.table(b)
+      e = c.ctx.elems.get(int(a.max(-1).min(2147483647)))
+      if e == null:
+        now c.bad("unknown elem segment")
+        return
+      if e != t.elem:
+        now c.bad("type mismatch")
+        return
+      now c.popAll([i, i, i])
+    | == prefix_fc + 13: (if a < 0 or a >= c.ctx.elems.length(): now c.bad("unknown elem segment"))
+    | == prefix_fc + 14:
+      dst = now c.table(a)
+      src = now c.table(b)
+      if dst.elem != src.elem:
+        now c.bad("type mismatch")
+        return
+      now c.popAll([i, i, i])
+    | == prefix_fc + 15:
+      t = now c.table(a)
+      now c.popAll([t.elem, i])
+      now c.push(i)
+    | == prefix_fc + 16:
+      _ = now c.table(a)
+      now c.push(i)
+    | == prefix_fc + 17:
+      t = now c.table(a)
+      now c.popAll([i, t.elem, i])
+    | else: now c.bad("illegal opcode")
+
+fn checkLimits(l: SizeLimits, most: int, message: str) -> null | ValidationError:
+  if l.min > most: return ValidationError(message: message, func: -1)
+  top = l.max
+  if top is int:
+    if top > most: return ValidationError(message: message, func: -1)
+    if l.min > top:
+      return ValidationError(message: "size minimum must not be greater than maximum", func: -1)
+  null
+
+// A constant expression of type `want`: one constant, `ref.null`,
+// `ref.func` or `global.get` of an imported immutable global, then `end`.
+fn checkConst(
+  ctx: Context
+  e: ConstExpr
+  want: int
+  imported_globals: int
+) -> null | ValidationError:
+  code = e.code
+  mut types: List<int> = []
+  let pc = 0
+  let ended = false
+  while pc < code.length() and not ended:
+    op = imm(code, pc)
+    a = imm(code, pc.add(1, saturate))
+    if op:
+      | == 0x41: now types.push(i32_type)
+      | == 0x42: now types.push(i64_type)
+      | == 0x43: now types.push(f32_type)
+      | == 0x44: now types.push(f64_type)
+      | == 0xd0: now types.push(int(a.max(0).min(255)))
+      | == 0xd2:
+        if a < 0 or a >= ctx.funcs.length():
+          return ValidationError(message: "unknown function", func: -1)
+        now types.push(funcref_type)
+      | == 0x23:
+        g = (
+          ctx.globals.get(int(a.max(-1).min(2147483647)))
+          ?: return ValidationError(message: "unknown global", func: -1)
+        )
+        if a >= imported_globals: return ValidationError(message: "unknown global", func: -1)
+        if g.mutable: return ValidationError(message: "constant expression required", func: -1)
+        now types.push(g.value)
+      | == 0x0b: now ended = true
+      | else: return ValidationError(message: "constant expression required", func: -1)
+    now pc = pc.add(1 + opImmediates(op).max(0), saturate)
+  if types != [want]: return ValidationError(message: "type mismatch", func: -1)
+  null
+
+// Every function index a constant expression names with `ref.func`.
+fn refsOf(e: ConstExpr, mut into: Set<int>):
+  code = e.code
+  let pc = 0
+  while pc < code.length():
+    op = imm(code, pc)
+    if op == 0xd2: now into.add(int(imm(code, pc.add(1, saturate)).max(0).min(2147483647)))
+    now pc = pc.add(1 + opImmediates(op).max(0), saturate)
+
+// Checks that `m` is valid.
+pub fn validate(m: Module) -> null | ValidationError:
+  if copiesOnWrite(): return ValidationError(message: js_refusal, func: -1)
+  mut funcs: List<int> = []
+  mut tables: List<TableType> = []
+  mut memories: List<SizeLimits> = []
+  mut globals: List<GlobalType> = []
+  let imported_globals = 0
+  for im in m.imports:
+    if im.kind:
+      | == func_kind:
+        if im.type_index < 0 or im.type_index >= m.types.length():
+          return ValidationError(message: "unknown type", func: -1)
+        now funcs.push(im.type_index)
+      | == table_kind:
+        checkLimits(im.table.limits, 4_294_967_295, "table size must be at most 2^32-1")!
+        now tables.push(im.table)
+      | == memory_kind:
+        checkLimits(im.memory, most_pages, "memory size must be at most 65536 pages (4GiB)")!
+        now memories.push(im.memory)
+      | else:
+        now globals.push(im.global)
+        now imported_globals = imported_globals + 1
+  for f in m.funcs:
+    if f.type_index < 0 or f.type_index >= m.types.length():
+      return ValidationError(message: "unknown type", func: -1)
+    now funcs.push(f.type_index)
+  for t in m.tables:
+    checkLimits(t.limits, 4_294_967_295, "table size must be at most 2^32-1")!
+    now tables.push(t)
+  for mem in m.memories:
+    checkLimits(mem, most_pages, "memory size must be at most 65536 pages (4GiB)")!
+    now memories.push(mem)
+  if memories.length() > 1: return ValidationError(message: "multiple memories", func: -1)
+  // The functions bodies may take a reference to: those named outside
+  // the bodies (in globals, exports and element segments).
+  mut refs = Set<int>()
+  for g in m.globals:
+    refsOf(g.init, mut refs)
+  for e in m.exports:
+    if e.kind == func_kind: now refs.add(e.index)
+  for seg in m.elems:
+    for item in seg.items:
+      refsOf(item, mut refs)
+  mut elem_types: List<int> = []
+  for seg in m.elems:
+    now elem_types.push(seg.elem)
+  ctx_globals_so_far = globals
+  // A global's initializer sees only the imported globals.
+  ctx0 = Context(
+    types: m.types
+    funcs: funcs
+    tables: tables
+    memories: memories
+    globals: ctx_globals_so_far
+    elems: elem_types
+    data_count: m.data_count
+    refs: refs
+  )
+  for g in m.globals:
+    checkConst(ctx0, g.init, g.type.value, imported_globals)!
+    now globals.push(g.type)
+  ctx = Context(...ctx0, globals: globals)
+  // Exports: each index in range, each name once.
+  mut names = Set<str>()
+  for e in m.exports:
+    count = if e.kind:
+      | == func_kind: funcs.length()
+      | == table_kind: tables.length()
+      | == memory_kind: memories.length()
+      | else: globals.length()
+    if e.index < 0 or e.index >= count:
+      kind_name = if e.kind:
+        | == func_kind: "function"
+        | == table_kind: "table"
+        | == memory_kind: "memory"
+        | else: "global"
+      return ValidationError(message: "unknown " + kind_name, func: -1)
+    if names.has(e.name): return ValidationError(message: "duplicate export name", func: -1)
+    now names.add(e.name)
+  start = m.start
+  if start is int:
+    type_index = funcs.get(start) ?: return ValidationError(message: "unknown function", func: -1)
+    t = m.types.get(type_index) ?: return ValidationError(message: "unknown type", func: -1)
+    if t.params.length() != 0 or t.results.length() != 0:
+      return ValidationError(message: "start function", func: -1)
+  for seg in m.elems:
+    for item in seg.items:
+      checkConst(ctx, item, seg.elem, imported_globals)!
+    if seg.mode == active_mode:
+      table = tables.get(seg.table) ?: return ValidationError(message: "unknown table", func: -1)
+      if table.elem != seg.elem: return ValidationError(message: "type mismatch", func: -1)
+      checkConst(ctx, seg.offset, i32_type, imported_globals)!
+  for seg in m.datas:
+    if seg.mode == active_mode:
+      if seg.memory < 0 or seg.memory >= memories.length():
+        return ValidationError(message: "unknown memory", func: -1)
+      checkConst(ctx, seg.offset, i32_type, imported_globals)!
+  // The bodies.
+  imported_funcs = funcs.length() - m.funcs.length()
+  let index = 0
+  let work = 0
+  for f in m.funcs:
+    t = m.types.get(f.type_index) ?: return ValidationError(message: "unknown type", func: -1)
+    mut locals: List<int> = t.params
+    // Setting up the locals is work too: a type's params, once per
+    // function that has it.
+    now work = work.add(t.params.length(), saturate).add(f.locals.length(), saturate)
+    if work > validation_work:
+      return ValidationError(
+        message: "the module is too large to validate"
+        func: imported_funcs.add(index, saturate)
+      )
+    mut ends: List<int> = []
+    let total = 0
+    for p in t.params:
+      now total = total.add(1, saturate)
+      now ends.push(total)
+    // Params count toward the limit as locals do.
+    if total > 50_000:
+      return ValidationError(message: "too many locals", func: imported_funcs.add(index, saturate))
+    for run in f.locals:
+      now total = total.add(run.count, saturate)
+      if total > 50_000:
+        return ValidationError(
+          message: "too many locals"
+          func: imported_funcs.add(index, saturate)
+        )
+      now locals.push(run.type)
+      now ends.push(total)
+    // A function with few locals gets each one's type in a list of its
+    // own, so `local` reads it at once; one with many keeps the runs and
+    // their binary search, so a few bytes of declarations can't make the
+    // validator build a long list. Building it counts as work.
+    mut flat: List<int> = []
+    if total <= flat_locals:
+      now work = work.add(total, saturate)
+      let r = 0
+      while r < locals.length():
+        kind = locals.get(r) ?: unknown_type
+        upto = ends.get(r) ?: 0
+        while flat.length() < upto:
+          now flat.push(kind)
+        now r = r + 1
+    mut c = Checker(
+      ctx: ctx
+      func: imported_funcs.add(index, saturate)
+      locals: locals
+      local_ends: ends
+      flat_locals: flat
+      results: t.results
+      values: []
+      work: work
+      frames: [Frame(op: 0, params: [], results: t.results, height: 0, unreachable: false)]
+    )
+    checkBody(mut c, f.code)!
+    now work = c.work
+    now index = index.add(1, saturate)
+  null

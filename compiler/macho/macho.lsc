@@ -1,0 +1,1055 @@
+// An arm64 macOS executable, MH_EXECUTE, for dyld, that lists libSystem
+// and calls none of it: no symbols, no imports, no relocations, and an
+// ad-hoc code signature.
+//
+// dyld halts a program that loads no libSystem.B.dylib (dyld-1378
+// dyldMain.cpp, `prepare`), and a release kernel runs no arm64 program
+// without dyld (xnu-12377 mach_loader.c). So the file has one
+// LC_LOAD_DYLIB, /usr/lib/libSystem.B.dylib: dyld loads libSystem and runs
+// its initializers, and the program's own code calls none of it. Every
+// call the program makes is a raw system call. The file is:
+//
+//   0x0      the Mach-O header, 32 bytes, then the load commands
+//   ...      zeros, so the text starts on 16 bytes
+//   ...      the text (code), in __TEXT, read and execute
+//   ...      zeros to the next 16 KiB boundary
+//   0x4000k  the data, in __DATA, read and write, then zeros to 16 KiB
+//   ...      __LINKEDIT: the empty chained fixups, the symbol table and
+//            its strings where `withSymbols` writes one, then the
+//            signature
+//
+// A file that carries a region (`withSegment`), as a release lsc2 carries
+// lsc's own files, has a fifth segment of one section, read only, between
+// __DATA and __LINKEDIT, so the signature covers it. Its load command
+// takes 152 more bytes than the text's place leaves, so its header, text
+// and data start 16 KiB later: four of `adrp`'s 4 KiB pages, so the code
+// that `layout`'s addresses linked runs there without a change.
+//
+// __PAGEZERO maps nothing over the low 4 GiB, so __TEXT, which holds the
+// header too, loads at 0x100000000. Segments start on 16 KiB, the arm64
+// macOS page. The shape is the one `ld64.lld` gives a program with one
+// __text and one __data section, less the exports, function starts,
+// data-in-code and UUID. It keeps the empty LC_DYLD_CHAINED_FIXUPS,
+// LC_SYMTAB and LC_DYSYMTAB that `ld64.lld` writes. lsc2's `--no-traps` and
+// `--symbols` fill the symbol table (`withSymbols`): one local symbol for
+// each function, so a test can read each function's bytes from outside.
+//
+// The signature is a SuperBlob holding one CodeDirectory: SHA-256 of each
+// 4 KiB page of the file up to the signature, no special slots, flags
+// adhoc and linker-signed, as `ld64` writes. macOS on arm64 runs no
+// unsigned code, so `executable` always signs. The CodeDirectory's
+// identifier names the program: `executable` writes `lsc`, and
+// `signedAs` signs a file again under another, as `ld64` names a program
+// for its output file; lsc2 names each program it writes so
+// (compiler/lsc2/home_file.lsc, `signedFor`).
+//
+// The one exception to "imports nothing" (`linked`): a program that calls
+// `keychain.*` imports what runtime/keychain.lsc declares from Apple's
+// Security.framework, CoreFoundation and libSystem's pthread calls,
+// as the Rust lsc linked it. Such a
+// file also loads each of those `libraries`, after libSystem; holds an
+// 8-byte word in its data for each import, which dyld writes the symbol's
+// address into; lists each in its chained fixups, with the library's
+// ordinal, and chains the words into binds, one chain a page; and names
+// each in its symbol table as an undefined external, so `nm -u` lists
+// them, as `ld64` writes them. It drops MH_NOUNDEFS from its header. A
+// file with no import is byte for byte what it was before.
+import sha256
+
+pub error struct MachoError:
+  message: str
+
+type Size = int in 0..2147483647
+
+// Where the parts of an executable go. Each `addr` is a virtual address,
+// each `offset` a file offset.
+pub struct Layout:
+  text_offset: int in 0..16384
+  text_addr: int in 4294967296..4294983680
+  text_size: Size
+  data_offset: int in 0..2147500032
+  data_addr: int in 4294967296..6442467328
+  data_size: Size
+
+// Where __TEXT, and so the file's first byte, loads.
+fn base() -> int in 4294967296..4294967296:
+  0x100000000
+
+// The library every file loads, ordinal 1 of its imports.
+pub fn libSystem() -> str:
+  "/usr/lib/libSystem.B.dylib"
+
+// `n` rounded up to a multiple of 16384, the arm64 macOS page.
+fn alignPage(n: int in 0..1073741824) -> int in 0..1073758208:
+  (n + 16383) / 16384 * 16384
+
+// `n` rounded up to a multiple of 16.
+fn align16(n: int in 0..16384) -> int in 0..16384:
+  (n + 15) / 16 * 16
+
+// The load commands, in order, and their sizes: four LC_SEGMENT_64
+// (__PAGEZERO, __TEXT with one section, __DATA with one section,
+// __LINKEDIT), LC_DYLD_CHAINED_FIXUPS, LC_SYMTAB, LC_DYSYMTAB,
+// LC_LOAD_DYLINKER, LC_BUILD_VERSION, LC_MAIN, LC_LOAD_DYLIB and
+// LC_CODE_SIGNATURE; with a region (`carries`), a fifth LC_SEGMENT_64 with
+// one section, before __LINKEDIT's; and an LC_LOAD_DYLIB for each of
+// `libraries`, after libSystem's.
+fn commandCount(carries: bool, libraries: List<str>) -> uint32:
+  plain = if carries: 13 else: 12
+  plain.add(libraries.length(), saturate).to(uint32, wrap)
+
+fn commandsSize(carries: bool, libraries: List<str>) -> int in 0..2048:
+  plain = 72 + 152 + 152 + 72 + 16 + 24 + 80 + 32 + 24 + 24 + 56 + 16
+  let size = if carries: plain + 152 else: plain
+  for path in libraries:
+    now size = size.add(dylibSize(path), saturate)
+  // `checkImports` holds the libraries to four of at most 200 bytes each,
+  // so this is never cut; `laidOut` checks the commands' size it writes.
+  total = size
+  if total > 2048: return 2048
+  if total < 0: return 0
+  total
+
+// The most libraries a file loads besides libSystem, and the longest path
+// of one: `commandsSize` stays under 2 KiB.
+fn mostLibraries() -> int:
+  4
+
+fn longestLibrary() -> int:
+  200
+
+// The most imports a file has, and the longest name of one: each
+// import's index fits a bind's 24 bits, and each name's offset, at most
+// 4096 times 1026 bytes, a DYLD_CHAINED_IMPORT's 23 (`chainedImports`).
+fn mostImports() -> int:
+  4096
+
+fn longestImport() -> int:
+  1024
+
+// An LC_LOAD_DYLIB of `path`: its 24 bytes, then the path and a NUL,
+// padded to 8 bytes.
+fn dylibSize(path: str) -> int in 0..256:
+  n = path.bytes().length()
+  if n > 200: return 256
+  (24 + n + 1 + 7) / 8 * 8
+
+// The layout of an executable with `text_size` bytes of code and `data_size`
+// bytes of data. A code generator places its data labels from it, before
+// `link`: a label at `data_addr + k - text_addr` is the data's byte k, and
+// an `adrp` sees each address as the loaded program will.
+pub fn layout(text_size: Size, data_size: Size) -> Layout:
+  layoutLoading(text_size, data_size, [])
+
+// `layout`, for a file that loads `libraries` too (`importing`): their
+// load commands come before the text, which starts later by their size.
+pub fn layoutLoading(text_size: Size, data_size: Size, libraries: List<str>) -> Layout:
+  text_offset = align16(32 + commandsSize(false, libraries))
+  // The data starts on the first 16 KiB page after the text.
+  data_offset = (text_offset + text_size + 16383) / 16384 * 16384
+  Layout(
+    text_offset: text_offset
+    text_addr: base() + text_offset
+    text_size: text_size
+    data_offset: data_offset
+    data_addr: base() + data_offset
+    data_size: data_size
+  )
+
+// A field of exactly 16 bytes: `name`, then NUL padding.
+fn pushName(mut out: Bytes, name: str):
+  bytes = name.bytes()
+  let i = 0
+  while i < 16:
+    now out.push(bytes.get(i) ?: 0)
+    now i = i + 1
+
+// One LC_SEGMENT_64 with `sections` section headers after it.
+struct Segment:
+  name: str
+  addr: int in 0..17179869184
+  size: int in 0..17179869184
+  offset: int in 0..17179869184
+  file_size: int in 0..17179869184
+  prot: uint32
+  sections: int in 0..1
+
+fn pushSegment(mut out: Bytes, s: Segment):
+  now out.pushU32Le(0x19)  // LC_SEGMENT_64
+  now out.pushU32Le(uint32(72 + 80 * s.sections))
+  pushName(mut out, s.name)
+  now out.pushU64Le(uint64(s.addr))
+  now out.pushU64Le(uint64(s.size))
+  now out.pushU64Le(uint64(s.offset))
+  now out.pushU64Le(uint64(s.file_size))
+  now out.pushU32Le(s.prot)  // maxprot
+  now out.pushU32Le(s.prot)  // initprot
+  now out.pushU32Le(uint32(s.sections))
+  now out.pushU32Le(0)  // flags
+
+// One section_64 header.
+fn pushSection(
+  mut out: Bytes
+  name: str
+  segment: str
+  addr: int in 0..17179869184
+  size: Size
+  offset: int in 0..4294967295
+  align: uint32
+  flags: uint32
+):
+  pushName(mut out, name)
+  pushName(mut out, segment)
+  now out.pushU64Le(uint64(addr))
+  now out.pushU64Le(uint64(size))
+  now out.pushU32Le(uint32(offset))
+  now out.pushU32Le(align)  // a power of two
+  now out.pushU32Le(0)  // reloff
+  now out.pushU32Le(0)  // nreloc
+  now out.pushU32Le(flags)
+  now out.pushU32Le(0)  // reserved1
+  now out.pushU32Le(0)  // reserved2
+  now out.pushU32Le(0)  // reserved3
+
+// A symbol the file imports, which dyld binds as it loads the file: its
+// name, with no leading underscore, as `SecItemAdd`; its library, by the
+// ordinal it has among the libraries the file loads, 1 for libSystem and
+// 2 on for those `importing` names, in order; and the offset in the data
+// of the 8-byte word that dyld writes the symbol's address into, which
+// the code loads it from.
+pub struct Import:
+  name: str
+  library: int
+  word: int
+
+// Why `libraries` and `imports` cannot go in a file with `data_size`
+// bytes of data, or null: at most `mostLibraries()` libraries, each an
+// absolute path of at most `longestLibrary()` bytes with no NUL; at most
+// `mostImports()` imports, each named in at most `longestImport()` bytes,
+// with no NUL, with a library the file loads, and its own
+// word, on 8 bytes, inside the data; no name twice. Every limit is far
+// past what the keychain unit asks for.
+fn checkImports(libraries: List<str>, imports: List<Import>, data_size: Size) -> null | MachoError:
+  if libraries.length() > mostLibraries():
+    return MachoError(
+      message: f'a file loads at most ${mostLibraries()} libraries besides libSystem'
+    )
+  for path in libraries:
+    long = path.bytes().length() > longestLibrary()
+    if not path.startsWith("/") or long or path.contains("\u{0}"):
+      return MachoError(message: f'`${path}` is no library path a file can load')
+  if imports.length() > mostImports():
+    return MachoError(message: f'a file has at most ${mostImports()} imports')
+  mut names = Map<str, bool>()
+  mut words = Map<int, bool>()
+  for one in imports:
+    if one.name.bytes().length() > longestImport():
+      return MachoError(message: f'the name of an import is longer than ${longestImport()} bytes')
+    if one.name == "" or one.name.contains("\u{0}") or names.has(one.name):
+      return MachoError(message: f'the import `${one.name}` is empty, holds a NUL or comes twice')
+    if one.library < 1 or one.library > libraries.length().add(1, saturate):
+      return MachoError(message: f'the import `${one.name}` names no library the file loads')
+    if one.word < 0 or one.word % 8 != 0 or one.word > data_size - 8 or words.has(one.word):
+      return MachoError(message: f'the import `${one.name}` has no word of its own in the data')
+    now names[one.name] = true
+    now words[one.word] = true
+  null
+
+// An import's bind in the data: its index among the imports, which the
+// bind names, and its word's offset in the data.
+struct Bind:
+  index: int
+  word: int
+
+// The binds of `imports`, by their words, lowest first.
+fn byWord(imports: List<Import>) -> List<Bind>:
+  mut out: List<Bind> = []
+  let k = 0
+  for one in imports:
+    now out.push(Bind(index: k, word: one.word))
+    now k = k.add(1, saturate)
+  out.sortedBy(bind => bind.word)
+
+// The data, with each import's word a DYLD_CHAINED_PTR_64_OFFSET bind:
+// its import's index in the low 24 bits, no addend, and in bits 51 to 62
+// the 4-byte strides to the next bind in its 16 KiB page, or 0 for a
+// page's last; bit 63 says it binds. `ordered` is `byWord`'s.
+fn boundData(data: Bytes, ordered: List<Bind>) -> Bytes:
+  if ordered.length() == 0: return data
+  mut out = Bytes.withCapacity(data.length())
+  let from = 0
+  let i = 0
+  while i < ordered.length():
+    one = ordered.get(i) ?: break
+    now out.append(data.slice(from, one.word) ?: Bytes.withCapacity(0))
+    let next = 0
+    if later := ordered.get(i.add(1, saturate)):
+      if later.word / 16384 == one.word / 16384: now next = later.word.sub(one.word, saturate) / 4
+    now out.pushU32Le(one.index.to(uint32, wrap).bitAnd(0xffffff))
+    now out.pushU32Le(next.to(uint32, wrap).shiftLeft(19, wrap).bitOr(0x80000000))
+    now from = one.word.add(8, saturate)
+    now i = i.add(1, saturate)
+  now out.append(data.slice(from, data.length()) ?: Bytes.withCapacity(0))
+  out
+
+// The chained-fixups blob for `imports` (`chainedImports`), or
+// `chainedFixups`' for a file with none.
+fn fixupsFor(
+  segments: int in 4..5
+  imports: List<Import>
+  ordered: List<Bind>
+  data_offset: int
+  data_pages: int
+) -> Bytes:
+  if imports.length() == 0: return chainedFixups(segments)
+  chainedImports(segments, imports, ordered, data_offset, data_pages)
+
+// The chained-fixups blob of a file with imports: the header; a
+// dyld_chained_starts_in_image of `segments` segments, where only __DATA,
+// segment 2, has starts: a dyld_chained_starts_in_segment of
+// DYLD_CHAINED_PTR_64_OFFSET pointers in `data_pages` pages of 16 KiB from
+// `data_offset`, each page's first bind or none (0xffff); then each
+// import, a DYLD_CHAINED_IMPORT (its library's ordinal in the low 8 bits,
+// not weak, and its name's offset from bit 9); then the names, each with
+// its underscore and a NUL. Padded to 8 bytes, as `ld64.lld` pads it.
+fn chainedImports(
+  segments: int in 4..5
+  imports: List<Import>
+  ordered: List<Bind>
+  data_offset: int
+  data_pages: int
+) -> Bytes:
+  // The starts in image, at 32: the count, then an offset for each
+  // segment; __DATA's starts follow, on 8 bytes.
+  starts_size = 4 + 4 * segments
+  segment_at = (starts_size + 7) / 8 * 8
+  segment_size = data_pages.mul(2, saturate).add(22, saturate)
+  imports_offset = segment_size.add(32 + segment_at + 3, saturate) / 4 * 4
+  symbols_offset = imports_offset.add(imports.length().mul(4, saturate), saturate)
+  mut out = Bytes.withCapacity(symbols_offset)
+  now out.pushU32Le(0)  // fixups_version
+  now out.pushU32Le(32)  // starts_offset
+  now out.pushU32Le(imports_offset.to(uint32, wrap))
+  now out.pushU32Le(symbols_offset.to(uint32, wrap))
+  now out.pushU32Le(imports.length().to(uint32, wrap))  // imports_count
+  now out.pushU32Le(1)  // imports_format: DYLD_CHAINED_IMPORT
+  now out.pushU32Le(0)  // symbols_format: not compressed
+  now out.pushU32Le(0)  // padding to starts_offset
+  now out.pushU32Le(segments.to(uint32, wrap))  // seg_count
+  let s = 0
+  while s < segments:
+    now out.pushU32Le(if s == 2: segment_at.to(uint32, wrap) else: 0)
+    now s = s + 1
+  padTo(mut out, 32 + segment_at)
+  now out.pushU32Le(segment_size.to(uint32, wrap))  // size
+  now out.pushU16Le(16384)  // page_size
+  now out.pushU16Le(6)  // pointer_format: DYLD_CHAINED_PTR_64_OFFSET
+  now out.pushU64Le(data_offset.to(uint64, wrap))  // segment_offset
+  now out.pushU32Le(0)  // max_valid_pointer
+  now out.pushU16Le(data_pages.to(uint16, wrap))  // page_count
+  let page = 0
+  let i = 0
+  while page < data_pages:
+    let start = 0xffff
+    while i < ordered.length():
+      one = ordered.get(i) ?: break
+      at = one.word / 16384
+      if at > page: break
+      if at == page and start == 0xffff: now start = one.word % 16384
+      now i = i.add(1, saturate)
+    now out.pushU16Le(start.to(uint16, wrap))
+    now page = page.add(1, saturate)
+  padTo(mut out, imports_offset)
+  let name_at = 0
+  for one in imports:
+    entry = one.library.to(
+      uint32
+      wrap
+    ).bitAnd(0xff).bitOr(name_at.to(uint32, wrap).shiftLeft(9, wrap))
+    now out.pushU32Le(entry)
+    now name_at = name_at.add(one.name.bytes().length() + 2, saturate)
+  for one in imports:
+    now out.append(("_" + one.name).bytes())
+    now out.push(0)
+  padTo(mut out, (out.length() + 7) / 8 * 8)
+  out
+
+// The chained-fixups blob for a file with nothing to fix up: a header
+// with no imports, then a dyld_chained_starts_in_image of `segments`
+// segments, four or, with a region, five, none with starts. dyld holds
+// `seg_count` to the file's segments. `fixupsSize()` bytes, as
+// `ld64.lld` writes it.
+fn chainedFixups(segments: int in 4..5) -> Bytes:
+  mut out = Bytes.withCapacity(fixupsSize())
+  now out.pushU32Le(0)  // fixups_version
+  now out.pushU32Le(32)  // starts_offset
+  now out.pushU32Le(56)  // imports_offset
+  now out.pushU32Le(56)  // symbols_offset
+  now out.pushU32Le(0)  // imports_count
+  now out.pushU32Le(1)  // imports_format: DYLD_CHAINED_IMPORT
+  now out.pushU32Le(0)  // symbols_format
+  now out.pushU32Le(0)  // padding to starts_offset
+  now out.pushU32Le(uint32(segments))  // seg_count
+  let i = 0
+  while i < segments:
+    now out.pushU32Le(0)  // seg_info_offset: no starts
+    now i = i + 1
+  // Padding to 8 bytes, after four.
+  if segments == 4:
+    now out.pushU32Le(0)
+  out
+
+fn fixupsSize() -> int in 0..56:
+  56
+
+// The identifier `executable` signs every file under: the CodeDirectory
+// names the code it signs. lsc2 signs each program it writes again under
+// its file's name (`signedAs`) after its build cache, so the programs the
+// cache keeps name nothing of their own.
+fn defaultIdentifier() -> str:
+  "lsc"
+
+// The most bytes of an identifier `signedAs` takes: a file's name, which
+// it is, is at most 255 bytes on macOS.
+fn longestIdentifier() -> int in 1024..1024:
+  1024
+
+// The bytes of `identifier`, which `signedAs` holds to
+// `longestIdentifier()`; a longer one counts as that many, so a caller
+// checks first.
+fn identifierSize(identifier: str) -> int in 0..1024:
+  size = identifier.bytes().length()
+  if size > 1024: return 1024
+  size
+
+// Where the CodeDirectory starts in the SuperBlob: after its 12-byte header
+// and one 8-byte index entry, aligned on 8, as `ld64.lld` puts it.
+fn directoryOffset() -> int in 24..24:
+  24
+
+// Where the CodeDirectory's hashes start, from its own start: after its
+// 88-byte header (version 0x20400), the `size` bytes of its identifier and
+// a NUL, padded so the hashes start on 16 bytes in the SuperBlob, as
+// `ld64.lld` pads them: 104 for `lsc`, and for any name of 15 bytes or
+// fewer.
+fn hashOffset(size: int in 0..1024) -> int in 104..1128:
+  (24 + 88 + size + 1 + 15) / 16 * 16 - 24
+
+// The CodeDirectory: its header and an identifier of `size` bytes, then
+// one 32-byte hash per page.
+fn codeDirectorySize(pages: int in 0..524288, size: int in 0..1024) -> int in 0..16778344:
+  hashOffset(size) + 32 * pages
+
+fn signatureSize(pages: int in 0..524288, size: int in 0..1024) -> int in 0..16778368:
+  directoryOffset() + codeDirectorySize(pages, size)
+
+// The number of 4 KiB pages in `n` bytes, the last one perhaps partial.
+fn pageCount(n: int in 0..2147483647) -> int in 0..524288:
+  (n + 4095) / 4096
+
+// The SHA-256 of each 4 KiB page of `file`, the last one perhaps partial,
+// 32 bytes each, in order.
+fn pageHashes(file: Bytes) -> Bytes:
+  code_limit = file.length()
+  mut out = Bytes.withCapacity(32 * pageCount(code_limit))
+  let at = 0
+  while at < code_limit:
+    end = if at + 4096 < code_limit: at + 4096 else: code_limit
+    page = file.slice(at, end) ?: Bytes.withCapacity(0)
+    now out.append(sha256.sha256(page))
+    now at = at + 4096
+  out
+
+// The ad-hoc signature of `file`, which ends where the signature begins,
+// under `defaultIdentifier()`. `text_size` is the size of __TEXT in the
+// file, which the CodeDirectory's exec segment fields name.
+fn signature(file: Bytes, text_size: int in 0..4294967295) -> Bytes:
+  signatureOf(file.length(), pageHashes(file), text_size, defaultIdentifier())
+
+// The ad-hoc signature, under `identifier`, of a file that ends where the
+// signature begins, `code_limit` bytes, whose pages' SHA-256 `hashes`
+// holds (`pageHashes`). Every field is big-endian. `text_size` is the size
+// of __TEXT in the file, which the CodeDirectory's exec segment fields
+// name. The identifier is at most `longestIdentifier()` bytes, with no
+// NUL (`signedAs`).
+fn signatureOf(
+  code_limit: int in 0..2147483647
+  hashes: Bytes
+  text_size: int in 0..4294967295
+  identifier: str
+) -> Bytes:
+  pages = pageCount(code_limit)
+  size = identifierSize(identifier)
+  cd_size = codeDirectorySize(pages, size)
+  hash_offset = hashOffset(size)
+  mut out = Bytes.withCapacity(signatureSize(pages, size))
+  // SuperBlob: CSMAGIC_EMBEDDED_SIGNATURE, length, one blob.
+  now out.pushU32Be(0xfade0cc0)
+  now out.pushU32Be(uint32(signatureSize(pages, size)))
+  now out.pushU32Be(1)
+  // Its index: CSSLOT_CODEDIRECTORY, then padding to the directory.
+  now out.pushU32Be(0)
+  now out.pushU32Be(uint32(directoryOffset()))
+  padTo(mut out, directoryOffset())
+  // CodeDirectory: CSMAGIC_CODEDIRECTORY, length, version 0x20400, flags
+  // adhoc (0x2) and linker-signed (0x20000).
+  now out.pushU32Be(0xfade0c02)
+  now out.pushU32Be(uint32(cd_size))
+  now out.pushU32Be(0x20400)
+  now out.pushU32Be(0x20002)
+  now out.pushU32Be(uint32(hash_offset))
+  now out.pushU32Be(88)  // identOffset
+  now out.pushU32Be(0)  // nSpecialSlots
+  now out.pushU32Be(uint32(pages))  // nCodeSlots
+  now out.pushU32Be(uint32(code_limit))
+  now out.push(32)  // hashSize
+  now out.push(2)  // hashType: SHA-256
+  now out.push(0)  // platform
+  now out.push(12)  // pageSize: 2^12
+  now out.pushU32Be(0)  // spare2
+  now out.pushU32Be(0)  // scatterOffset
+  now out.pushU32Be(0)  // teamOffset
+  now out.pushU32Be(0)  // spare3
+  now out.pushU64Be(0)  // codeLimit64
+  now out.pushU64Be(0)  // execSegBase
+  now out.pushU64Be(uint64(text_size))  // execSegLimit
+  now out.pushU64Be(1)  // execSegFlags: CS_EXECSEG_MAIN_BINARY
+  // The identifier, then its NUL and the padding to the hashes.
+  now out.append(identifier.bytes())
+  padTo(mut out, directoryOffset() + hash_offset)
+  now out.append(hashes)
+  out
+
+// `image`, an executable compiler/macho wrote, signed under `identifier`
+// in place of the identifier it has, as `ld64` and `ld64.lld` name a
+// program for its output file: lsc2 names each program it writes for its
+// file, so `-o build/app` gives `Identifier=app` in `codesign -dvvv`
+// (compiler/lsc2/home_file.lsc, `signedFor`). Only the signature and the
+// two header fields that hold its size change, LC_CODE_SIGNATURE's size
+// and __LINKEDIT's, so the code limit stays and every page's hash but the
+// first, which holds the header, is the one `image` has. Under the
+// identifier `image` has, it is `image`. An identifier with a NUL or of
+// more than `longestIdentifier()` bytes is an error, and so is an image
+// whose signature is not one this file writes (`signatureOf`).
+pub fn signedAs(image: Bytes, identifier: str) -> Bytes | MachoError:
+  name = identifier.bytes()
+  if name.contains(Bytes([0])): return MachoError(message: "the identifier holds a NUL")
+  if name.length() > longestIdentifier():
+    return MachoError(message: f'the identifier is longer than ${longestIdentifier()} bytes')
+  bad = MachoError(message: "the executable is not one compiler/macho wrote")
+  if (image.u32Le(0) ?: 0) != 0xfeedfacf: return bad
+  count = int(image.u32Le(16) ?: 0)
+  // The header and its load commands are in the first page.
+  commands_end = 32 + int(image.u32Le(20) ?: 0)
+  if commands_end > 4096: return bad
+  let at = 32
+  let i = 0
+  let signature_command = -1
+  let linkedit_command = -1
+  while i < count:
+    kind = image.u32Le(at) ?: return bad
+    size = int(image.u32Le(at.add(4, saturate)) ?: 0)
+    if size < 8 or at.add(size, saturate) > commands_end: return bad
+    if kind == 0x1d: now signature_command = at
+    segment_name = image.slice(at.add(8, saturate), at.add(24, saturate)) ?: Bytes()
+    if kind == 0x19 and segment_name == linkeditName(): now linkedit_command = at
+    now at = at.add(size, saturate)
+    now i = i.add(1, saturate)
+  if signature_command < 0 or linkedit_command < 0: return bad
+  sig_at = int(image.u32Le(signature_command.add(8, saturate)) ?: 0)
+  sig_size = int(image.u32Le(signature_command.add(12, saturate)) ?: 0)
+  if sig_at > 0x7fffffff: return bad
+  if sig_at + sig_size != image.length(): return bad
+  // The SuperBlob: one CodeDirectory, at 24; the CodeDirectory: version
+  // 0x20400, the identifier at 88, a hash for each page up to the
+  // signature, and __TEXT's size in the 32 bits `laidOut` gives it.
+  if (image.u32Be(sig_at) ?: 0) != 0xfade0cc0 or (image.u32Be(sig_at + 8) ?: 0) != 1:
+    return bad
+  if (image.u32Be(sig_at + 12) ?: 1) != 0 or (image.u32Be(sig_at + 16) ?: 0) != 24: return bad
+  cd = sig_at + 24
+  if (image.u32Be(cd) ?: 0) != 0xfade0c02 or (image.u32Be(cd + 8) ?: 0) != 0x20400: return bad
+  if (image.u32Be(cd + 20) ?: 0) != 88 or int(image.u32Be(cd + 32) ?: 0) != sig_at: return bad
+  pages = pageCount(sig_at)
+  if pages < 1 or int(image.u32Be(cd + 28) ?: 0) != pages: return bad
+  if (image.u32Be(cd + 72) ?: 1) != 0: return bad
+  text_size = int(image.u32Be(cd + 76) ?: 0)
+  hash_offset = int(image.u32Be(cd + 16) ?: 0)
+  if 24 + hash_offset + 32 * pages != sig_size: return bad
+  // The identifier it has: from 88 to its NUL.
+  head = image.slice(cd + 88, cd + hash_offset) ?: return bad
+  if (head.indexOf(Bytes([0])) ?: -1) < 0: return bad
+  // __LINKEDIT ends with the signature: its file size, and its size in
+  // memory, the whole pages that hold it, as `laidOut` writes them.
+  if (image.u32Le(linkedit_command.add(44, saturate)) ?: 1) != 0:
+    return bad
+  linkedit_offset = int(image.u32Le(linkedit_command.add(40, saturate)) ?: 0)
+  new_size = signatureSize(pages, identifierSize(identifier))
+  linkedit_size = sig_at - linkedit_offset + new_size
+  if linkedit_size < 0: return bad
+  if linkedit_size > 1073741824: return bad
+  mut out = image.slice(0, sig_at) ?: return bad
+  sized = now out.setU32Le(signature_command.add(12, saturate), uint32(new_size))
+  filed = now out.setU64Le(linkedit_command.add(48, saturate), uint64(linkedit_size))
+  mapped = now out.setU64Le(linkedit_command.add(32, saturate), uint64(alignPage(linkedit_size)))
+  if not (sized and filed and mapped): return bad
+  // Every page is hashed again, not only the first: a page that changed
+  // after the file was signed (a region written over its zeros) would
+  // keep its old hash, and macOS kills the program with "Code Signature
+  // Invalid" when it first touches that page (seen on a Mac CI host,
+  // Nov 26 2026: two __DATA pages). A file signed right hashes the same.
+  now out.append(signatureOf(sig_at, pageHashes(out), text_size, identifier))
+  out
+
+// __LINKEDIT's name as a load command holds it: 16 bytes, NUL padded.
+fn linkeditName() -> Bytes:
+  mut out = Bytes.withCapacity(16)
+  pushName(mut out, "__LINKEDIT")
+  out
+
+fn padTo(mut out: Bytes, size: int):
+  while out.length() < size:
+    now out.push(0)
+
+// The executable file: `text` runs from its byte `entry`, and `data`
+// follows in its own segment, as `layout` places them. The file is signed.
+// Each of the text and the data may be up to 512 MiB, which keeps the whole
+// file under 2 GiB and every file offset in the 32 bits Mach-O gives it.
+pub fn executable(text: Bytes, data: Bytes, entry: Size) -> Bytes | MachoError:
+  laidOut(text, data, entry, null, [], [], [])
+
+// `executable`, loading `libraries` after libSystem and binding `imports`
+// (the head comment), with the symbol table of `symbols` as `withSymbols`
+// gives it, and each import in it too. The code must be linked to
+// `layoutLoading(text, data, libraries)`'s addresses. With no library, import
+// or symbol, it is `executable`.
+pub fn importing(
+  text: Bytes
+  data: Bytes
+  entry: Size
+  libraries: List<str>
+  imports: List<Import>
+  symbols: List<Symbol>
+) -> Bytes | MachoError:
+  laidOut(text, data, entry, null, symbols, libraries, imports)
+
+// A region a file carries: its segment's and its section's names, and its
+// bytes.
+struct Region:
+  segment: str
+  section: str
+  bytes: Bytes
+
+// `image`, an executable that `executable` wrote, carrying `region` as a
+// segment `segment` with one section `section`, mapped read only, between
+// __DATA and __LINKEDIT, so its ad-hoc signature covers it and macOS runs
+// the file: a release lsc2 carries lsc's files as `__LSC_HOME`. The text, data
+// and entry are `image`'s, 16 KiB later in the file and in memory. The
+// region may be up to 512 MiB, and each name up to 16 bytes. An image not
+// laid out as `executable` lays one out, such as one that carries a region
+// or has a symbol table already, is an error.
+pub fn withSegment(image: Bytes, segment: str, section: str, region: Bytes) -> Bytes | MachoError:
+  if segment.bytes().length() > 16 or section.bytes().length() > 16:
+    return MachoError(message: "a segment's or a section's name is over 16 bytes")
+  parts = executableParts(image)!
+  no_symbols: List<Symbol> = []
+  no_libraries: List<str> = []
+  no_imports: List<Import> = []
+  carried = Region(segment: segment, section: section, bytes: region)
+  laidOut(parts.text, parts.data, parts.entry, carried, no_symbols, no_libraries, no_imports)
+
+// A function in the text, for a symbol table (`withSymbols`): its name,
+// and its first byte, in bytes from the text's start. Mach-O's nlist_64
+// holds no size, so a reader takes each function to end where the next
+// symbol starts, or the 16-byte marker before it (compiler/codegen/ops.lsc,
+// `siteMarker`), or the text ends.
+pub struct Symbol:
+  name: str
+  offset: int
+
+// `image`, an executable that `executable` wrote, with a symbol table of
+// `symbols` (`symbolTable`), each a local symbol in __text at the text's
+// address and its offset, so llvm-objdump names and disassembles each
+// function from its first byte. lsc2 writes one under `--no-traps` or
+// `--symbols` (compiler/lsc2/no_traps.lsc), and a test scans each
+// function's bytes from it (tests/compiler_lsc2_no_traps.rs), as
+// compiler/elf's `withSymbols` does for Linux. The table and its strings go
+// in __LINKEDIT after the chained fixups, so the text, the data and the
+// entry keep their places and the program runs as `image` does; the
+// signature, made again, covers the table. A symbol outside the text, or an
+// image not laid out as `executable` lays one out, such as one that carries
+// a region or has a symbol table already, is an error.
+pub fn withSymbols(image: Bytes, symbols: List<Symbol>) -> Bytes | MachoError:
+  parts = executableParts(image)!
+  laidOut(parts.text, parts.data, parts.entry, null, symbols, [], [])
+
+// What `executableParts` reads back from an executable that `executable`
+// wrote: its text, its data, and its entry, from the text's start.
+struct Parts:
+  text: Bytes
+  data: Bytes
+  entry: Size
+
+// The text, data and entry of `image`, an executable that `executable`
+// wrote: one with no region and no symbols, which `withSegment` and
+// `withSymbols` lay out again. Any other image is an error.
+fn executableParts(image: Bytes) -> Parts | MachoError:
+  bad = MachoError(message: "the executable is not one compiler/macho wrote")
+  if (image.u32Le(0) ?: 0) != 0xfeedfacf: return bad
+  // A file that loads more libraries, one that imports (`importing`), is
+  // refused here: its parts are not where this reads them.
+  if (image.u32Le(16) ?: 0) != commandCount(false, []):
+    return bad
+  if int(image.u32Le(20) ?: 0) != commandsSize(false, []): return bad
+  // The commands `laidOut` writes: __TEXT's at 104, with its section at
+  // 176; __DATA's at 256, with its section at 328; LC_SYMTAB at 496;
+  // LC_MAIN at 656.
+  if (image.slice(112, 118) ?: Bytes.withCapacity(0)) != "__TEXT".bytes():
+    return bad
+  if (image.slice(264, 270) ?: Bytes.withCapacity(0)) != "__DATA".bytes(): return bad
+  if (image.u32Le(656) ?: 0) != 0x80000028: return bad
+  // No symbols and no strings: laying the file out again would drop them.
+  if (image.u32Le(496) ?: 0) != 0x2:
+    return bad
+  if (image.u32Le(508) ?: 1) != 0 or (image.u32Le(516) ?: 1) != 0: return bad
+  text_size = int(image.u32Le(216) ?: 0)
+  text_offset = int(image.u32Le(224) ?: 0)
+  data_size = int(image.u32Le(368) ?: 0)
+  data_offset = int(image.u32Le(376) ?: 0)
+  entry_offset = int(image.u32Le(664) ?: 0)
+  if (image.u32Le(220) ?: 1) != 0 or (image.u32Le(372) ?: 1) != 0 or (image.u32Le(668) ?: 1) != 0:
+    return bad
+  if text_offset != align16(32 + commandsSize(false, [])): return bad
+  if text_size > 0x20000000 or data_size > 0x20000000: return bad
+  entry = entry_offset - text_offset
+  if entry < 0 or entry > 0x7fffffff: return bad
+  text = image.slice(text_offset, text_offset + text_size) ?: return bad
+  data = image.slice(data_offset, data_offset + data_size) ?: return bad
+  Parts(text: text, data: data, entry: entry)
+
+// The nlist_64 entries of a symbol table and its strings
+// (`symbolTable`).
+struct SymbolTable:
+  entries: Bytes
+  strings: Bytes
+
+// The symbol table of `symbols` (`withSymbols`), for a text of
+// `text_size` bytes at `text_addr`: each a local N_SECT symbol in section
+// 1, __text, 16 bytes, in the order given; then each of `imports`, an
+// undefined external (N_UNDF | N_EXT) with its underscore and its
+// library's ordinal in n_desc's high byte, as `ld64` writes an import.
+// The strings start with a space and a NUL, as `ld64` writes them, then
+// each name and its NUL, then NULs to 8 bytes. With no symbols and no
+// imports, both are empty, as `executable` leaves them. A symbol outside
+// the text is an error.
+fn symbolTable(
+  symbols: List<Symbol>
+  imports: List<Import>
+  text_addr: int in 4294967296..4295000064
+  text_size: Size
+) -> SymbolTable | MachoError:
+  mut entries = Bytes.withCapacity(4096)
+  mut strings = Bytes.withCapacity(4096)
+  if symbols.length() == 0 and imports.length() == 0:
+    return SymbolTable(entries: entries, strings: strings)
+  now strings.push(0x20)
+  now strings.push(0)
+  for symbol in symbols:
+    offset = symbol.offset
+    if offset < 0 or offset >= text_size:
+      return MachoError(message: f'the symbol `${symbol.name}` lies outside the text')
+    name = (
+      strings.length().to(uint32, checked)
+      ?: return MachoError(message: "the symbol names are 4 GiB or more")
+    )
+    now entries.pushU32Le(name)  // n_strx
+    now entries.push(0x0e)  // n_type: N_SECT, not N_EXT
+    now entries.push(1)  // n_sect: __text
+    now entries.pushU16Le(0)  // n_desc
+    now entries.pushU64Le(uint64(text_addr + offset))  // n_value
+    now strings.append(symbol.name.bytes())
+    now strings.push(0)
+  for one in imports:
+    name = (
+      strings.length().to(uint32, checked)
+      ?: return MachoError(message: "the symbol names are 4 GiB or more")
+    )
+    now entries.pushU32Le(name)  // n_strx
+    now entries.push(0x01)  // n_type: N_UNDF | N_EXT
+    now entries.push(0)  // n_sect: none
+    now entries.pushU16Le(one.library.to(uint16, wrap).shiftLeft(8, wrap))  // n_desc
+    now entries.pushU64Le(0)  // n_value
+    now strings.append(("_" + one.name).bytes())
+    now strings.push(0)
+  while strings.length() % 8 != 0:
+    now strings.push(0)
+  SymbolTable(entries: entries, strings: strings)
+
+// The file `executable` writes, carrying `region` (`withSegment`) where it
+// is not null, with the symbol table of `symbols` (`withSymbols`), loading
+// `libraries` and binding `imports` (`importing`).
+fn laidOut(
+  text: Bytes
+  data: Bytes
+  entry: Size
+  region: Region | null
+  symbols: List<Symbol>
+  libraries: List<str>
+  imports: List<Import>
+) -> Bytes | MachoError:
+  text_size = text.length()
+  data_size = data.length()
+  if text_size > 0x20000000 or data_size > 0x20000000:
+    return MachoError(message: "the text or the data is larger than 512 MiB")
+  checkImports(libraries, imports, data_size)!
+  if entry >= text_size:
+    return MachoError(
+      message: f'the entry point ${entry} is outside the ${text_size} bytes of text'
+    )
+  // arm64 fetches instructions 4 bytes aligned, so LC_MAIN must point at a
+  // multiple of 4; an unaligned entry faults on the first instruction.
+  if entry % 4 != 0:
+    return MachoError(message: f'the entry point ${entry} is not a multiple of 4')
+  let carried = Bytes.withCapacity(0)
+  let carries = false
+  if r := region:
+    now carried = r.bytes
+    now carries = true
+  region_size = carried.length()
+  if region_size > 0x20000000: return MachoError(message: "the region is larger than 512 MiB")
+  // A file that carries a region starts its text and data one page later
+  // (the head comment).
+  head = if carries: 16384 else: 0
+  l = layoutLoading(text_size, data_size, libraries)
+  text_offset = l.text_offset + head
+  text_addr = l.text_addr + head
+  // `l.data_offset`, one page later with a region, in the range the size
+  // check above gives it.
+  data_offset = alignPage(text_offset + text_size)
+  data_addr = base() + data_offset
+  // __DATA is at least one page, even with no data.
+  data_segment_size = alignPage(if data_size == 0: 1 else: data_size)
+  region_offset = data_offset + data_segment_size
+  region_segment_size = if carries: alignPage(region_size) else: 0
+  linkedit_offset = region_offset + region_segment_size
+  ordered = byWord(imports)
+  fixups = fixupsFor(
+    if carries: 5 else: 4
+    imports
+    ordered
+    data_offset,
+    data_segment_size / 16384
+  )
+  fixups_size = fixups.length()
+  table = symbolTable(symbols, imports, text_addr, text_size)!
+  entries_size = table.entries.length()
+  strings_size = table.strings.length()
+  // 64 MiB each holds four million functions, and keeps __LINKEDIT under
+  // the 1 GiB `alignPage` takes.
+  if entries_size > 0x4000000 or strings_size > 0x4000000 or fixups_size > 0x4000000:
+    return MachoError(message: "the fixups, the symbol table or its names are larger than 64 MiB")
+  // The symbol table follows the fixups, on 8 bytes as both their sizes
+  // are multiples of 8, and its strings follow it. The signature starts
+  // on 16 bytes after them, as `ld64` puts it.
+  signature_gap = (fixups_size + entries_size + strings_size + 15) / 16 * 16
+  signature_offset = linkedit_offset + signature_gap
+  // Each part is at most 512 MiB, so this never holds; it says so to the
+  // checker, which does not relate the parts to the sizes checked above.
+  too_big = MachoError(message: "the file would be 2 GiB or more")
+  if signature_offset > 0x7fffffff: return too_big
+  table_offset = linkedit_offset.add(fixups_size, saturate).to(uint32, checked) ?: return too_big
+  strings_offset = (
+    linkedit_offset.add(fixups_size + entries_size, saturate).to(uint32, checked)
+    ?: return too_big
+  )
+  pages = pageCount(signature_offset)
+  signature_size = signatureSize(pages, identifierSize(defaultIdentifier()))
+  linkedit_size = signature_gap + signature_size
+  mut out = Bytes.withCapacity(signature_offset + signature_size)
+  // The header: MH_MAGIC_64, CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL,
+  // MH_EXECUTE, then flags MH_NOUNDEFS, MH_DYLDLINK, MH_TWOLEVEL, MH_PIE;
+  // a file that imports has undefined symbols, so not MH_NOUNDEFS.
+  now out.pushU32Le(0xfeedfacf)
+  now out.pushU32Le(0x0100000c)
+  now out.pushU32Le(0)
+  now out.pushU32Le(2)
+  now out.pushU32Le(commandCount(carries, libraries))
+  now out.pushU32Le(uint32(commandsSize(carries, libraries)))
+  now out.pushU32Le(if imports.length() == 0: 0x00200085 else: 0x00200084)
+  now out.pushU32Le(0)  // reserved
+  pushSegment(
+    mut out
+    Segment(
+      name: "__PAGEZERO"
+      addr: 0
+      size: base()
+      offset: 0
+      file_size: 0
+      prot: 0
+      sections: 0
+    )
+  )
+  pushSegment(
+    mut out
+    Segment(
+      name: "__TEXT"
+      addr: base()
+      size: data_offset
+      offset: 0
+      file_size: data_offset
+      prot: 5  // read, execute
+      sections: 1
+    )
+  )
+  // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS, aligned on 4.
+  pushSection(mut out, "__text", "__TEXT", text_addr, text_size, text_offset, 2, 0x80000400)
+  pushSegment(
+    mut out
+    Segment(
+      name: "__DATA"
+      addr: data_addr
+      size: data_segment_size
+      offset: data_offset
+      file_size: data_segment_size
+      prot: 3  // read, write
+      sections: 1
+    )
+  )
+  pushSection(mut out, "__data", "__DATA", data_addr, data_size, data_offset, 0, 0)
+  if r := region:
+    // The region: read only, S_REGULAR, on 16 bytes.
+    pushSegment(
+      mut out
+      Segment(
+        name: r.segment
+        addr: base() + region_offset
+        size: region_segment_size
+        offset: region_offset
+        file_size: region_segment_size
+        prot: 1  // read
+        sections: 1
+      )
+    )
+    pushSection(
+      mut out
+      r.section
+      r.segment,
+      base() + region_offset
+      region_size
+      region_offset
+      4
+      0
+    )
+  pushSegment(
+    mut out
+    Segment(
+      name: "__LINKEDIT"
+      addr: base() + linkedit_offset
+      size: alignPage(linkedit_size)
+      offset: linkedit_offset
+      file_size: linkedit_size
+      prot: 1  // read
+      sections: 0
+    )
+  )
+  // LC_DYLD_CHAINED_FIXUPS: the blob at the start of __LINKEDIT.
+  now out.pushU32Le(0x80000034)
+  now out.pushU32Le(16)
+  now out.pushU32Le(uint32(linkedit_offset))
+  now out.pushU32Le(uint32(fixups_size))
+  // LC_SYMTAB: the symbols and their strings at the end of the fixups;
+  // with none (`executable`), no symbols and no strings there.
+  symbol_count = uint32(entries_size / 16)
+  local_count = symbols.length().to(uint32, wrap)
+  now out.pushU32Le(0x2)
+  now out.pushU32Le(24)
+  now out.pushU32Le(table_offset)  // symoff
+  now out.pushU32Le(symbol_count)  // nsyms
+  now out.pushU32Le(strings_offset)  // stroff
+  now out.pushU32Le(uint32(strings_size))  // strsize
+  // LC_DYSYMTAB: the local symbols first, ilocalsym 0, then the empty run
+  // of defined externals, then the imports, the undefined externals, as
+  // `ld64` orders them; every other count and offset zero. With no
+  // symbols, every field is zero.
+  now out.pushU32Le(0xb)
+  now out.pushU32Le(80)
+  now out.pushU32Le(0)  // ilocalsym
+  now out.pushU32Le(local_count)  // nlocalsym
+  now out.pushU32Le(local_count)  // iextdefsym
+  now out.pushU32Le(0)  // nextdefsym
+  now out.pushU32Le(local_count)  // iundefsym
+  now out.pushU32Le(imports.length().to(uint32, wrap))  // nundefsym
+  for _ in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]:
+    now out.pushU32Le(0)
+  // LC_LOAD_DYLINKER: /usr/lib/dyld, the name at offset 12, NUL padded.
+  now out.pushU32Le(0xe)
+  now out.pushU32Le(32)
+  now out.pushU32Le(12)
+  now out.append("/usr/lib/dyld".bytes())
+  padTo(mut out, out.length() + 7)
+  // LC_BUILD_VERSION: macOS, minos 11.0 and sdk 11.0, the first arm64
+  // macOS; no tools. The file has no LC_UUID: dyld enforces one only when the
+  // sdk is macOS 14.0 or later (dyld-1378 MachOFile.cpp enforceFormat,
+  // Malformed::noUUID, sdk >= 0x000E0000), so the sdk 11.0 here keeps the
+  // UUID-less file legal.
+  now out.pushU32Le(0x32)
+  now out.pushU32Le(24)
+  now out.pushU32Le(1)  // PLATFORM_MACOS
+  now out.pushU32Le(0xb0000)  // minos
+  now out.pushU32Le(0xb0000)  // sdk
+  now out.pushU32Le(0)  // ntools
+  // LC_MAIN: the entry as a file offset; the default stack size.
+  now out.pushU32Le(0x80000028)
+  now out.pushU32Le(24)
+  now out.pushU64Le(uint64(text_offset + entry))
+  now out.pushU64Le(0)
+  // LC_LOAD_DYLIB: /usr/lib/libSystem.B.dylib, the name at offset 24, NUL
+  // padded. The timestamp and versions are those of the macOS startup
+  // check's libSystem probe.
+  now out.pushU32Le(0xc)
+  now out.pushU32Le(56)
+  now out.pushU32Le(24)
+  now out.pushU32Le(2)  // timestamp
+  now out.pushU32Le(0x10000)  // current_version 1.0.0
+  now out.pushU32Le(0x10000)  // compatibility_version 1.0.0
+  now out.append(libSystem().bytes())
+  padTo(mut out, out.length() + 6)
+  // An LC_LOAD_DYLIB for each library past libSystem, as libSystem's, its
+  // path NUL padded to 8 bytes (`dylibSize`): ordinals 2 on.
+  for path in libraries:
+    size = dylibSize(path)
+    end = out.length() + size
+    now out.pushU32Le(0xc)
+    now out.pushU32Le(size.to(uint32, wrap))
+    now out.pushU32Le(24)
+    now out.pushU32Le(2)  // timestamp
+    now out.pushU32Le(0x10000)  // current_version 1.0.0
+    now out.pushU32Le(0x10000)  // compatibility_version 1.0.0
+    now out.append(path.bytes())
+    padTo(mut out, end)
+  // LC_CODE_SIGNATURE: the signature at the end of __LINKEDIT.
+  now out.pushU32Le(0x1d)
+  now out.pushU32Le(16)
+  now out.pushU32Le(uint32(signature_offset))
+  now out.pushU32Le(uint32(signature_size))
+  // The load commands must fill exactly the space commandsSize() reserves;
+  // `padTo` below does nothing on an overrun, so catch it here rather than
+  // write a file whose text starts in the wrong place.
+  reserved = 32 + commandsSize(carries, libraries)
+  if out.length() != reserved:
+    return MachoError(
+      message: f'the load commands wrote ${out.length()} bytes, not the ${reserved} reserved'
+    )
+  padTo(mut out, text_offset)
+  now out.append(text)
+  padTo(mut out, data_offset)
+  now out.append(boundData(data, ordered))
+  padTo(mut out, region_offset)
+  now out.append(carried)
+  padTo(mut out, linkedit_offset)
+  now out.append(fixups)
+  now out.append(table.entries)
+  now out.append(table.strings)
+  padTo(mut out, signature_offset)
+  sig = signature(out, data_offset)
+  now out.append(sig)
+  out

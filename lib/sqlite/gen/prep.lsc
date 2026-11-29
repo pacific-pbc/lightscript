@@ -1,0 +1,1183 @@
+// Names resolved before any code is generated, in SQLite's order, so that a
+// statement with more than one error gives the error SQLite gives. For a
+// SELECT that is select.c's sqlite3SelectPrep: sqlite3SelectExpand looks up
+// the FROM tables and expands the stars of every SELECT in the tree, and
+// then resolve.c resolves the names (resolveSelectStep for each SELECT,
+// resolveExprStep for each expression). A DELETE's or an UPDATE's
+// expressions, and an INSERT's one row of VALUES, are resolved on their own
+// (sqlite3ResolveExprNames), each subquery prepared when the walk reaches
+// it.
+//
+// The walks only find errors. They run on a copy of G, and the code is
+// generated after them as before; the errors SQLite finds while coding come
+// after these. A construct gen does not support yet stops a walk with no
+// error of its own, so that gen's own message comes in its place.
+
+import parse
+import schema
+import func
+import parse.{Ast}
+
+// What a walk carries (resolve.c's NameContext flags): whether an aggregate
+// may be called (NC_AllowAgg) and whether one was (NC_HasAgg); whether the
+// subqueries it meets were expanded before it, as sqlite3SelectPrep expands
+// a whole SELECT, or are each prepared when the walk reaches them; and
+// whether it met a construct gen does not support.
+struct Walk:
+  allow_agg: bool
+  has_agg: bool
+  expanded: bool
+  unsupported: bool
+
+fn newWalk(expanded: bool) -> Walk:
+  Walk(allow_agg: false, has_agg: false, expanded: expanded, unsupported: false)
+
+// ---------------------------------------------------------------------
+// Entry points.
+
+// sqlite3SelectPrep's error for the SELECT `sel`, if it gives one.
+fn prepSelect(g: G, sel: int) -> null | GenError:
+  mut h = g
+  mut st = newWalk(true)
+  mut errs: List<GenError> = []
+  prepare(mut h, mut st, mut errs, sel)
+  verdict(errs)
+
+// prepSelect on a view's query (viewSource). The views it finds clean
+// stay in g.prepped, so the walk that reached the view prepares none of
+// them again. A statement's own prepSelect works on a copy of G and keeps
+// none, so its code prepares each view once more.
+fn prepView(mut g: G, sel: int, memo: str) -> null | GenError:
+  mut h = g
+  mut st = newWalk(true)
+  mut errs: List<GenError> = []
+  prepare(mut h, mut st, mut errs, sel)
+  now g.prepped = h.prepped
+  // The cursors the walk gave the query's FROM items, which each use of
+  // the view adds (viewSource).
+  mut tabs = h.view_tabs
+  now h.view_tabs = Map<str, int>()
+  now tabs[memo] = h.n_tab.sub(g.n_tab, saturate)
+  now g.view_tabs = tabs
+  verdict(errs)
+
+// sqlite3ResolveExprNames's error for `e` in the innermost scope alone,
+// where no aggregate may be called: a DELETE's or an UPDATE's WHERE, or the
+// value of a SET, a DO UPDATE's too.
+fn prepExpr(g: G, e: int) -> null | GenError:
+  if e < 0: return null
+  sc = g.scopes.get(depth(g)) ?: return null
+  mut h = g
+  now h.scopes = [sc]
+  // A trigger's NEW and OLD, in scope 0, are in sight of a step's WHERE.
+  if g.trig_active and depth(g) > 0:
+    first = g.scopes.get(0)
+    if first is Scope: now h.scopes = [first, sc]
+  mut st = newWalk(false)
+  mut errs: List<GenError> = []
+  walk(mut h, mut st, mut errs, e)
+  verdict(errs)
+
+// The scopes a LIMIT or an INSERT's one row of VALUES sees: none, but a
+// trigger's NEW and OLD.
+fn triggerScopes(g: G) -> List<Scope>:
+  if not g.trig_active: return []
+  first = g.scopes.get(0)
+  if first is Scope: return [first]
+  []
+
+// sqlite3ResolveExprListNames's error for an INSERT's one row of VALUES, in
+// no scope: the values in turn, up to the first with an error.
+fn prepRow(g: G, row: int) -> null | GenError:
+  mut h = g
+  now h.scopes = triggerScopes(g)
+  mut st = newWalk(false)
+  mut errs: List<GenError> = []
+  for e in h.ast.kidsFrom(row, 0):
+    walk(mut h, mut st, mut errs, e)
+    if errs.length() > 0 or st.unsupported: break
+  verdict(errs)
+
+// The error SQLite leaves: the last one noted, as sqlite3ErrorMsg replaces
+// the one before.
+fn verdict(errs: List<GenError>) -> null | GenError:
+  last = errs.get(errs.length().sub(1, saturate))
+  if last is GenError: return last
+  null
+
+// Notes an error; gen's own "not supported yet" stops the walk with no
+// error of its own instead.
+fn note(mut st: Walk, mut errs: List<GenError>, e: GenError):
+  if e.message.startsWith("not supported yet") or e.message.endsWith("is not supported yet"):
+    now st.unsupported = true
+    return
+  now errs.push(e)
+
+// The parse-time error of a statement's VALUES (sqlite3MultiValues): a
+// constant row after a constant first row joins a co-routine as the row is
+// parsed, and one of another width than the first is refused there, before
+// anything else is looked at.
+fn valuesParseError(g: G, node: int) -> null | GenError:
+  ast = g.ast
+  if ast.kind(node) == parse.nkValues():
+    rows = ast.kidsFrom(node, 0)
+    runs = valuesRuns(g, rows, false)
+    let width = 0
+    let r = 0
+    for row in rows:
+      run = runs.get(r) ?: 0
+      if run == 1: now width = ast.count(row)
+      if run == 2 and ast.count(row) != width:
+        return fail("all VALUES must have the same number of terms")
+      now r = r.add(1, saturate)
+  for kid in ast.kidsFrom(node, 0):
+    if kid >= 0: valuesParseError(g, kid)!
+  null
+
+// sqlite3SelectPrep on the SELECT `sel`: all of it expanded, then resolved.
+// True when the walk stops.
+fn prepare(mut h: G, mut st: Walk, mut errs: List<GenError>, sel: int) -> bool:
+  stop = expand(mut h, mut st, mut errs, sel)
+  if stop or errs.length() > 0: return true
+  resolveSelect(mut h, mut st, mut errs, sel)
+
+// ---------------------------------------------------------------------
+// The SELECTs of a compound.
+
+// One SELECT of a compound as SQLite chains them (Select.pPrior): a core;
+// one row of VALUES; a run of constant rows that sqlite3MultiValues reads
+// through a co-routine, as a SELECT * from it; or a VALUES of more rows on
+// the right of an operator, which parse.y makes one SELECT. `op` is the
+// operator before it (a compound's flags), and `values` is SF_Values, which
+// gives a width error VALUES' own message.
+struct Unit:
+  node: int  // the core, the row (nkList), the run's first row, or the VALUES
+  kind: int  // 0 core, 1 row, 2 run, 3 VALUES on the right
+  op: int
+  values: bool
+
+fn unitCore() -> int:
+  0
+
+fn unitRow() -> int:
+  1
+
+fn unitRun() -> int:
+  2
+
+fn unitValues() -> int:
+  3
+
+// The SELECTs of a body, from the first to the last. A VALUES of more rows
+// that begins the body is a row or a run each, joined by UNION ALL.
+fn unitsOf(g: G, body: int) -> List<Unit> | GenError:
+  ast = g.ast
+  mut arms: List<int> = []
+  mut joins: List<int> = []
+  let b = body
+  while ast.kind(b) == parse.nkCompound():
+    now arms.insert(0, ast.kid(b, 1))
+    now joins.insert(0, ast.flags(b))
+    now b = ast.kid(b, 0)
+  now arms.insert(0, b)
+  now joins.insert(0, 0)
+  mut out: List<Unit> = []
+  let i = 0
+  for arm in arms:
+    o = joins.get(i) ?: 0
+    k = ast.kind(arm)
+    if k == parse.nkValues():
+      rows = ast.kidsFrom(arm, 0)
+      if rows.length() == 1:
+        now out.push(Unit(node: rows.get(0) ?: -1, kind: unitRow(), op: o, values: true))
+      elif i > 0:
+        now out.push(Unit(node: arm, kind: unitValues(), op: o, values: false))
+      else:
+        runs = valuesRuns(g, rows, false)
+        let r = 0
+        for row in rows:
+          run = runs.get(r) ?: 0
+          o2 = if r == 0: o else: 2
+          if run == 0: now out.push(Unit(node: row, kind: unitRow(), op: o2, values: true))
+          if run == 1: now out.push(Unit(node: row, kind: unitRun(), op: o2, values: true))
+          now r = r.add(1, saturate)
+    elif k == parse.nkSelectCore():
+      now out.push(Unit(node: arm, kind: unitCore(), op: o, values: false))
+    else:
+      return fail(f'not supported yet: ${ast.span(arm)}')
+    now i = i.add(1, saturate)
+  out
+
+// A unit's width once expanded: a core's result columns, stars counted by
+// their tables' columns; a row's values; a run's or a VALUES' first row's.
+fn unitWidth(mut h: G, u: Unit) -> int:
+  ast = h.ast
+  if u.kind == unitRow() or u.kind == unitRun(): return ast.count(u.node)
+  if u.kind == unitValues(): return ast.count(ast.kid(u.node, 0))
+  sources = fromSources(mut h, ast.kid(u.node, 1), false)
+  if sources is GenError: return ast.count(ast.kid(u.node, 0))
+  pushFromScope(mut h, sources, ast.kid(u.node, 1))
+  cols = expandColumns(mut h, ast.kid(u.node, 0))
+  popScope(mut h)
+  if cols is GenError: return ast.count(ast.kid(u.node, 0))
+  cols.length()
+
+// ---------------------------------------------------------------------
+// Expansion (sqlite3SelectExpand's selectExpander).
+
+// From the last SELECT to the first: each one's FROM items in turn, a
+// subquery there expanded first; then its stars; then the subqueries of its
+// expressions, in the order sqlite3WalkSelectExpr visits them, with the ON
+// terms in its WHERE.
+fn expand(mut h: G, mut st: Walk, mut errs: List<GenError>, sel: int) -> bool:
+  n = pushWith(mut h, h.ast.kid(sel, 0))
+  stop = expandUnder(mut h, mut st, mut errs, sel)
+  popWith(mut h, n)
+  stop
+
+fn expandUnder(mut h: G, mut st: Walk, mut errs: List<GenError>, sel: int) -> bool:
+  expandBody(mut h, mut st, mut errs, h.ast.kid(sel, 1))
+
+fn expandBody(mut h: G, mut st: Walk, mut errs: List<GenError>, body: int) -> bool:
+  ast = h.ast
+  us = unitsOf(h, body)
+  if us is GenError:
+    note(mut st, mut errs, us)
+    return true
+  let i = us.length().sub(1, saturate)
+  while i >= 0:
+    u = us.get(i) ?: break
+    let stop = false
+    if u.kind == unitCore():
+      now stop = expandCore(mut h, mut st, mut errs, u.node)
+    elif u.kind == unitRow():
+      for e in ast.kidsFrom(u.node, 0):
+        now stop = expandIn(mut h, mut st, mut errs, e)
+        if stop: break
+    elif u.kind == unitValues():
+      rows = ast.kidsFrom(u.node, 0)
+      let r = rows.length().sub(1, saturate)
+      while r >= 0 and not stop:
+        for e in ast.kidsFrom(rows.get(r) ?: -1, 0):
+          now stop = expandIn(mut h, mut st, mut errs, e)
+          if stop: break
+        now r = r.sub(1, saturate)
+    if stop: return true
+    now i = i.sub(1, saturate)
+  false
+
+// One core's FROM, then its stars (selectExpander). An error found by
+// then, in the FROM or before it, stops the walk (select.c 6209); a
+// star's own error is noted and the walk goes on to the expressions.
+fn expandCore(mut h: G, mut st: Walk, mut errs: List<GenError>, core: int) -> bool:
+  ast = h.ast
+  if ast.kid(core, 5) >= 0:
+    now st.unsupported = true
+    return true
+  items = fromItems(h, ast.kid(core, 1))
+  if items is GenError:
+    note(mut st, mut errs, items)
+    return true
+  // sqlite3SrcListAssignCursors, unless the FROM around this SELECT gave
+  // its items cursors already.
+  pre = tabPreTake(mut h, core)
+  if not pre:
+    n = assignCursors(mut h, items, ast.kid(core, 1))
+    now h.n_tab = h.n_tab.add(n, saturate)
+  mut sources: List<Source> = []
+  for it in items:
+    if ast.kind(it.node) == parse.nkFromSubquery():
+      stop = expand(mut h, mut st, mut errs, ast.kid(it.node, 0))
+      if stop or errs.length() > 0: return true
+    hit = if recOfItem(h, it.node) is RecFrame: null else: cteOfItem(h, it.node)
+    if hit is CteHit:
+      stop = expandCte(mut h, mut st, mut errs, hit, it.node)
+      if stop or errs.length() > 0: return true
+    now h.view_use = 0
+    src = itemSource(mut h, it.node, false)
+    if src is GenError:
+      note(mut st, mut errs, src)
+      return true
+    // selectExpander walks a view's query at each use, and its FROM items
+    // take cursors (select.c 6191-6193), which the nesting guard counts.
+    // The other walks that reach the view (unitWidth, resolve) add none.
+    if ast.kind(it.node) == parse.nkTableRef() and hit == null:
+      now h.n_tab = h.n_tab.add(h.view_use, saturate)
+    now sources.push(src)
+  if errs.length() > 0: return true
+  leak = spliceLeak(h, ast.kid(core, 1), sources)
+  if leak is GenError:
+    note(mut st, mut errs, leak)
+    return true
+  pushFromScope(mut h, sources, ast.kid(core, 1))
+  cols = expandColumns(mut h, ast.kid(core, 0))
+  popScope(mut h)
+  if cols is GenError: note(mut st, mut errs, cols)
+  mut exprs: List<int> = []
+  for rc in ast.kidsFrom(ast.kid(core, 0), 0):
+    if ast.kind(rc) == parse.nkResultColumn(): now exprs.push(ast.kid(rc, 0))
+  now exprs.push(ast.kid(core, 2))
+  for it in items:
+    now exprs.push(it.on)
+  for e in funcArgs(ast, items):
+    now exprs.push(e)
+  group = ast.kid(core, 3)
+  if group >= 0:
+    for e in ast.kidsFrom(group, 0):
+      now exprs.push(e)
+  now exprs.push(ast.kid(core, 4))
+  order = ast.kid(core, 6)
+  if order >= 0:
+    for term in ast.kidsFrom(order, 0):
+      now exprs.push(ast.kid(term, 0))
+  limit = ast.kid(core, 7)
+  if limit >= 0:
+    now exprs.push(ast.kid(limit, 0))
+    now exprs.push(ast.kid(limit, 1))
+  for e in exprs:
+    stop = expandIn(mut h, mut st, mut errs, e)
+    if stop: return true
+  false
+
+// A FROM item that names a WITH table (resolveFromTermToCte): the table's
+// query expanded, in its own tree under its own WITH and those outside it,
+// where naming the table again is a circular reference.
+fn expandCte(mut h: G, mut st: Walk, mut errs: List<GenError>, hit: CteHit, item: int) -> bool:
+  bad = cteRefError(h, hit, item)
+  if bad is GenError:
+    note(mut st, mut errs, bad)
+    return true
+  saved = cteEnter(mut h, hit, f'circular reference: ${cteName(h, hit)}')
+  stop = expandCteQuery(mut h, mut st, mut errs, hit)
+  cteLeave(mut h, saved)
+  stop
+
+// expandCte in the WITH's own tree. A recursive table's setup comes first;
+// then, the table bound (resolveFromTermToCte), its recursive terms, last
+// to first, where naming it again is "multiple recursive references".
+fn expandCteQuery(mut h: G, mut st: Walk, mut errs: List<GenError>, hit: CteHit) -> bool:
+  ast = h.ast
+  sel = ast.kid(hit.cte, 2)
+  shape = recShape(h, sel, cteName(h, hit))
+  if shape is GenError:
+    note(mut st, mut errs, shape)
+    return true
+  if shape.terms.length() > 0: now h.n_tab = h.n_tab.add(1, saturate)
+  // select.c 5900-5911: past SQLITE_LIMIT_EXPR_DEPTH cursors, or WITH
+  // tables that deep, "nested too deep", which also ends a chain of WITH
+  // tables that each name the one before twice, whose expansion doubles at
+  // each step.
+  if h.n_tab >= exprDepthLimit():
+    now h.nest_sel = h.n_tab
+  now h.nest_sel = h.nest_sel.add(1, saturate)
+  if h.nest_sel >= exprDepthLimit():
+    note(mut st, mut errs, fail("VIEWs and/or subqueries nested too deep"))
+    return true
+  stop = expandCteBody(mut h, mut st, mut errs, hit, shape, sel)
+  now h.nest_sel = h.nest_sel.sub(1, saturate)
+  stop
+
+fn expandCteBody(
+  mut h: G
+  mut st: Walk
+  mut errs: List<GenError>
+  hit: CteHit
+  shape: RecShape
+  sel: int
+) -> bool:
+  ast = h.ast
+  if shape.terms.length() == 0: return expand(mut h, mut st, mut errs, sel)
+  n = pushWith(mut h, ast.kid(sel, 0))
+  stop = expandRecursive(mut h, mut st, mut errs, hit, shape)
+  popWith(mut h, n)
+  stop
+
+// sqlite3SrcListAssignCursors: the cursors a FROM's items take, one each,
+// and for a subquery among them, those of its FROM (its last SELECT's),
+// which are marked so that its expansion does not count them again.
+// `items` is FROM `from` with its parentheses spliced; the subqueries the
+// parser made of them take one each too (nestedFroms).
+fn assignCursors(mut h: G, items: List<FromItem>, from: int) -> int:
+  ast = h.ast
+  let n = items.length().add(nestedFroms(ast, from), saturate)
+  for it in items:
+    // A recursive table's own item has its cursor already (iRecTab).
+    if recOfItem(h, it.node) is RecFrame:
+      now n = n.sub(1, saturate)
+    if ast.kind(it.node) != parse.nkFromSubquery(): continue
+    body = ast.kid(ast.kid(it.node, 0), 1)
+    last = if ast.kind(body) == parse.nkCompound(): ast.kid(body, 1) else: body
+    if ast.kind(last) != parse.nkSelectCore(): continue
+    mut pre = h.tab_pre
+    now h.tab_pre = []
+    now pre.push(TabPre(node: last, text: ast.text))
+    now h.tab_pre = pre
+    sub = fromItems(h, ast.kid(last, 1))
+    if sub is List<FromItem>: now n = n.add(assignCursors(mut h, sub, ast.kid(last, 1)), saturate)
+  n
+
+// The FROM subqueries the parser makes of the parenthesized joins in FROM
+// `from` (parse.y, seltablist ::= stl_prefix LP seltablist RP), as
+// SF_NestedFrom queries: one for each, unless the list comes first with no
+// alias and no ON or USING, which splices it in, or holds one item, which
+// it unwraps.
+fn nestedFroms(ast: Ast, from: int) -> int:
+  if from < 0: return 0
+  let n = 0
+  let i = 0
+  for item in ast.kidsFrom(from, 0):
+    if ast.kind(item) == parse.nkFromParen():
+      inner = ast.kid(item, 0)
+      now n = n.add(nestedFroms(ast, inner), saturate)
+      spliced = i == 0 and ast.kid(item, 1) < 0 and ast.kid(item, 2) < 0
+      if not spliced and parsedItems(ast, inner) > 1: now n = n.add(1, saturate)
+    now i = i.add(1, saturate)
+  n
+
+// How many items the parser leaves in FROM `from`: a parenthesized list
+// that comes first with no alias and no ON or USING counts as its own.
+fn parsedItems(ast: Ast, from: int) -> int:
+  let n = 0
+  let i = 0
+  for item in ast.kidsFrom(from, 0):
+    if (
+      i == 0
+      and ast.kind(item) == parse.nkFromParen()
+      and ast.kid(item, 1) < 0
+      and ast.kid(item, 2) < 0
+    ):
+      now n = n.add(parsedItems(ast, ast.kid(item, 0)), saturate)
+    else:
+      now n = n.add(1, saturate)
+    now i = i.add(1, saturate)
+  n
+
+// Whether the FROM of `core` was given cursors by a FROM around it; the
+// mark is taken.
+fn tabPreTake(mut h: G, core: int) -> bool:
+  let found = false
+  mut keep: List<TabPre> = []
+  for p in h.tab_pre:
+    if not found and p.node == core and p.text == h.ast.text:
+      now found = true
+    else:
+      now keep.push(p)
+  if found: now h.tab_pre = keep
+  found
+
+// SQLITE_LIMIT_EXPR_DEPTH, which also bounds how deep WITH tables nest.
+fn exprDepthLimit() -> int:
+  1000
+
+fn expandRecursive(
+  mut h: G
+  mut st: Walk
+  mut errs: List<GenError>
+  hit: CteHit
+  shape: RecShape
+) -> bool:
+  stop = expandBody(mut h, mut st, mut errs, shape.setup)
+  if stop or errs.length() > 0: return true
+  frame = recFrame(mut h, hit, shape)
+  if frame is GenError:
+    note(mut st, mut errs, frame)
+    return true
+  setCteErr(mut h, cteKey(h, hit), f'multiple recursive references: ${cteName(h, hit)}')
+  pushRec(mut h, frame)
+  let out = false
+  let i = shape.terms.length().sub(1, saturate)
+  while i >= 0:
+    arm = shape.terms.get(i) ?: break
+    now out = expandCore(mut h, mut st, mut errs, arm)
+    if out: break
+    now i = i.sub(1, saturate)
+  popRec(mut h)
+  out
+
+// The subqueries of `e`, expanded in the order sqlite3WalkExpr meets them:
+// an IN's left side before its query.
+fn expandIn(mut h: G, mut st: Walk, mut errs: List<GenError>, e: int) -> bool:
+  if e < 0: return false
+  ast = h.ast
+  k = ast.kind(e)
+  if k == parse.nkSubquery() or k == parse.nkExists():
+    return expand(mut h, mut st, mut errs, ast.kid(e, 0))
+  if k == parse.nkInSelect():
+    stop = expandIn(mut h, mut st, mut errs, ast.kid(e, 0))
+    if stop: return true
+    return expand(mut h, mut st, mut errs, ast.kid(e, 1))
+  if k == parse.nkInTable():
+    stop = expandIn(mut h, mut st, mut errs, ast.kid(e, 0))
+    if stop: return true
+    return expandInTable(mut h, mut st, mut errs, e)
+  if k == parse.nkFunction() and (ast.kid(e, 2) >= 0 or ast.kid(e, 3) >= 0 or ast.kid(e, 4) >= 0):
+    now st.unsupported = true
+    return true
+  for kid in walkOrder(ast, e):
+    stop = expandIn(mut h, mut st, mut errs, kid)
+    if stop: return true
+  false
+
+// x IN [schema.]table[(args)], which parse.y makes x IN (SELECT * FROM
+// table[(args)]): that query expanded from its own tree, as gen compiles
+// it (inTable).
+fn expandInTable(mut h: G, mut st: Walk, mut errs: List<GenError>, e: int) -> bool:
+  tree = parse.parse(inTableQuery(h.ast, e))
+  if tree is parse.SyntaxError:
+    note(mut st, mut errs, fail(tree.message))
+    return true
+  saved = h.ast
+  setAst(mut h, tree)
+  stop = expand(mut h, mut st, mut errs, tree.kid(tree.root, 0))
+  setAst(mut h, saved)
+  stop
+
+// ---------------------------------------------------------------------
+// Resolution (resolveSelectStep).
+
+// A whole SELECT, in the scopes around it: from its last SELECT to its
+// first, each resolved and then checked against the width of the one to
+// its right; then a compound's ORDER BY.
+fn resolveSelect(mut h: G, mut st: Walk, mut errs: List<GenError>, sel: int) -> bool:
+  n = pushWith(mut h, h.ast.kid(sel, 0))
+  stop = resolveSelectUnder(mut h, mut st, mut errs, sel)
+  popWith(mut h, n)
+  stop
+
+fn resolveSelectUnder(mut h: G, mut st: Walk, mut errs: List<GenError>, sel: int) -> bool:
+  ast = h.ast
+  was = st.expanded
+  now st.expanded = true
+  stop = resolveBody(mut h, mut st, mut errs, ast.kid(sel, 1))
+  now st.expanded = was
+  stop
+
+fn resolveBody(mut h: G, mut st: Walk, mut errs: List<GenError>, body: int) -> bool:
+  ast = h.ast
+  us = unitsOf(h, body)
+  if us is GenError:
+    note(mut st, mut errs, us)
+    return true
+  n = us.length()
+  let i = n.sub(1, saturate)
+  let right_width = -1
+  let right_values = false
+  let right_op = 0
+  while i >= 0:
+    u = us.get(i) ?: break
+    stop = resolveUnit(mut h, mut st, mut errs, u, n == 1)
+    if stop or errs.length() > 0 or st.unsupported: return true
+    w = unitWidth(mut h, u)
+    if right_width >= 0 and w != right_width:
+      if right_values:
+        note(mut st, mut errs, fail("all VALUES must have the same number of terms"))
+      else:
+        note(
+          mut st
+          mut errs
+          fail(
+            f'SELECTs to the left and right of ${opName(right_op)} do not have the same number of result columns'
+          )
+        )
+      return true
+    now right_width = w
+    now right_values = u.values
+    now right_op = u.op
+    now i = i.sub(1, saturate)
+  last = us.get(n.sub(1, saturate))
+  if n > 1 and last is Unit and last.kind == unitCore():
+    order = ast.kid(last.node, 6)
+    if order >= 0:
+      return resolveCompoundOrder(mut h, mut st, mut errs, body, order, right_width.max(0))
+  false
+
+fn resolveUnit(mut h: G, mut st: Walk, mut errs: List<GenError>, u: Unit, own_order: bool) -> bool:
+  if u.kind == unitCore(): return resolveCore(mut h, mut st, mut errs, u.node, own_order)
+  if u.kind == unitRow(): return resolveRow(mut h, mut st, mut errs, u.node)
+  // A VALUES on the right is the query in the FROM of the SELECT around
+  // it, resolved in the scopes around that.
+  if u.kind == unitValues():
+    return resolveBody(mut h, mut st, mut errs, u.node)
+  false
+
+// One row of VALUES: a SELECT with no FROM, whose values are its result
+// columns.
+fn resolveRow(mut h: G, mut st: Walk, mut errs: List<GenError>, row: int) -> bool:
+  saved = st
+  now st.allow_agg = true
+  now st.has_agg = false
+  pushScope(mut h, [])
+  let stop = false
+  for e in h.ast.kidsFrom(row, 0):
+    walk(mut h, mut st, mut errs, e)
+    if errs.length() > 0 or st.unsupported:
+      now stop = true
+      break
+  popScope(mut h)
+  now st.allow_agg = saved.allow_agg
+  now st.has_agg = saved.has_agg
+  stop
+
+// One SELECT: its LIMIT, where no name is seen; the queries in its FROM, in
+// the scopes around it; then in its own scope its result columns, its
+// HAVING, its WHERE with the ON terms after it, its ORDER BY (a compound's
+// waits for all its SELECTs) and its GROUP BY.
+fn resolveCore(
+  mut h: G
+  mut st: Walk
+  mut errs: List<GenError>
+  core: int
+  own_order: bool
+) -> bool:
+  ast = h.ast
+  saved = st
+  if ast.kid(core, 5) >= 0:
+    now st.unsupported = true
+    return true
+  limit = ast.kid(core, 7)
+  if limit >= 0:
+    outer = h.scopes
+    now h.scopes = triggerScopes(h)
+    now st.allow_agg = false
+    // TK_LIMIT, its limit on the left and its offset on the right.
+    stop = walk(mut h, mut st, mut errs, ast.kid(limit, 0))
+    // A function's error is noted and the walk goes on (WRC_Prune), so an
+    // error in the offset can be the last one.
+    if not stop:
+      walk(mut h, mut st, mut errs, ast.kid(limit, 1))
+    now h.scopes = outer
+    now st.allow_agg = saved.allow_agg
+    if errs.length() > 0 or st.unsupported: return true
+  items = fromItems(h, ast.kid(core, 1))
+  if items is GenError:
+    note(mut st, mut errs, items)
+    return true
+  for it in items:
+    if ast.kind(it.node) == parse.nkFromSubquery():
+      stop = resolveSelect(mut h, mut st, mut errs, ast.kid(it.node, 0))
+      if stop or errs.length() > 0: return true
+    // A WITH table's query, as SQLite's copy of it in the FROM.
+    hit = if recOfItem(h, it.node) is RecFrame: null else: cteOfItem(h, it.node)
+    if hit is CteHit:
+      saved_cte = cteEnter(mut h, hit, f'circular reference: ${cteName(h, hit)}')
+      stop = resolveCte(mut h, mut st, mut errs, hit)
+      cteLeave(mut h, saved_cte)
+      if stop or errs.length() > 0: return true
+  sources = fromSources(mut h, ast.kid(core, 1), false)
+  if sources is GenError:
+    note(mut st, mut errs, sources)
+    return true
+  pushFromScope(mut h, sources, ast.kid(core, 1))
+  stop = resolveInScope(mut h, mut st, mut errs, core, items, own_order)
+  popScope(mut h)
+  now st.allow_agg = saved.allow_agg
+  now st.has_agg = saved.has_agg
+  stop
+
+// The arguments of the FROM clause's table-valued functions, in order.
+fn funcArgs(ast: Ast, items: List<FromItem>) -> List<int>:
+  mut out: List<int> = []
+  for it in items:
+    if ast.kind(it.node) == parse.nkTableFunction() and ast.kid(it.node, 2) >= 0:
+      for e in ast.kidsFrom(ast.kid(it.node, 2), 0):
+        now out.push(e)
+  out
+
+fn resolveInScope(
+  mut h: G
+  mut st: Walk
+  mut errs: List<GenError>
+  core: int
+  items: List<FromItem>
+  own_order: bool
+) -> bool:
+  ast = h.ast
+  d = depth(h)
+  list = ast.kid(core, 0)
+  now st.allow_agg = true
+  now st.has_agg = false
+  mut aliases: List<Alias> = []
+  for rc in ast.kidsFrom(list, 0):
+    if ast.kind(rc) != parse.nkResultColumn(): continue
+    e = ast.kid(rc, 0)
+    walk(mut h, mut st, mut errs, e)
+    if errs.length() > 0 or st.unsupported: return true
+    alias = ast.kid(rc, 1)
+    if alias >= 0: now aliases.push(Alias(name: ast.name(alias), expr: e))
+  group = ast.kid(core, 3)
+  // Aggregates in the result, or a GROUP BY, make an aggregate query; else
+  // none may be called in the HAVING or the WHERE.
+  is_agg = group >= 0 or st.has_agg
+  now st.allow_agg = is_agg
+  setAliases(mut h, d, aliases)
+  useAliases(mut h, d, true)
+  having = ast.kid(core, 4)
+  if having >= 0:
+    if not is_agg:
+      note(mut st, mut errs, fail("HAVING clause on a non-aggregate query"))
+      return true
+    walk(mut h, mut st, mut errs, having)
+    if errs.length() > 0 or st.unsupported: return true
+  // The WHERE and the ON terms are one expression: WHERE AND on1 AND on2.
+  let stop = walk(mut h, mut st, mut errs, ast.kid(core, 2))
+  for it in items:
+    if stop: break
+    now stop = walk(mut h, mut st, mut errs, it.on)
+  // Then the table-valued functions' arguments (resolveSelectStep).
+  for e in funcArgs(ast, items):
+    if stop: break
+    now stop = walk(mut h, mut st, mut errs, e)
+  if errs.length() > 0 or st.unsupported: return true
+  now st.allow_agg = true
+  n = resultWidth(mut h, list)
+  order = ast.kid(core, 6)
+  if order >= 0 and own_order:
+    now stop = orderGroup(mut h, mut st, mut errs, order, list, n, false)
+    if stop: return true
+  if group >= 0:
+    now stop = orderGroup(mut h, mut st, mut errs, group, list, n, true)
+    if stop: return true
+  false
+
+// The number of result columns of a SELECT in its own scope, stars counted
+// by their tables' columns.
+fn resultWidth(mut h: G, list: int) -> int:
+  cols = expandColumns(mut h, list)
+  if cols is GenError: return h.ast.count(list)
+  cols.length()
+
+// resolveOrderGroupBy: each term the AS name of a result column (ORDER BY
+// only), a column's number, or an expression; then each number checked
+// against the result's width (sqlite3ResolveOrderGroupBy). After them, no
+// GROUP BY term may hold an aggregate.
+fn orderGroup(
+  mut h: G
+  mut st: Walk
+  mut errs: List<GenError>
+  terms: int
+  list: int
+  n: int
+  group: bool
+) -> bool:
+  ast = h.ast
+  word = if group: "GROUP" else: "ORDER"
+  mut nums: List<int> = []
+  mut aggs: List<bool> = []
+  let i = 0
+  for term in ast.kidsFrom(terms, 0):
+    now i = i.add(1, saturate)
+    e = if group: term else: ast.kid(term, 0)
+    e2 = withoutCollate(ast, e)
+    if not group and asName(ast, e2, list):
+      now nums.push(0)
+      now aggs.push(false)
+      continue
+    iv = termInteger(h, e2)
+    if iv != null:
+      v = iv ?: 0
+      if v < 1 or v > 65535:
+        note(
+          mut st
+          mut errs
+          fail(f'${ordinal(i)} ${word} BY term out of range - should be between 1 and ${n}')
+        )
+        return true
+      now nums.push(v)
+      now aggs.push(false)
+      continue
+    now nums.push(0)
+    now st.has_agg = false
+    walk(mut h, mut st, mut errs, e)
+    if errs.length() > 0 or st.unsupported: return true
+    alias_agg = aliasAgg(mut h, e)
+    now aggs.push(st.has_agg or alias_agg)
+  now i = 0
+  for v in nums:
+    now i = i.add(1, saturate)
+    if v > n:
+      note(
+        mut st
+        mut errs
+        fail(f'${ordinal(i)} ${word} BY term out of range - should be between 1 and ${n}')
+      )
+      return true
+  if not group: return false
+  now i = 0
+  for v in nums:
+    let agg = aggs.get(i) ?: false
+    if v > 0: now agg = resultAgg(mut h, list, v)
+    if agg:
+      note(mut st, mut errs, fail("aggregate functions are not allowed in the GROUP BY clause"))
+      return true
+    now i = i.add(1, saturate)
+  false
+
+// A term under its COLLATEs.
+fn withoutCollate(ast: Ast, e: int) -> int:
+  let p = e
+  while ast.kind(p) == parse.nkCollate():
+    now p = ast.kid(p, 0)
+  p
+
+// resolveAsName: whether a lone name is the AS name of a result column.
+fn asName(ast: Ast, e: int, list: int) -> bool:
+  if ast.kind(e) != parse.nkColumn() or ast.count(e) != 1: return false
+  for rc in ast.kidsFrom(list, 0):
+    if ast.kind(rc) == parse.nkResultColumn():
+      alias = ast.kid(rc, 1)
+      if alias >= 0 and schema.sameName(ast.name(alias), ast.name(ast.kid(e, 0))): return true
+  false
+
+// Whether a lone name stands for an alias whose expression calls an
+// aggregate: resolveAlias puts that expression, EP_Agg and all, in its
+// place.
+fn aliasAgg(mut h: G, e: int) -> bool:
+  if h.ast.kind(e) != parse.nkColumn(): return false
+  r = lookupName(mut h, e)
+  if not (r is AliasRef): return false
+  a = r ?: return false
+  hasAgg(h, a.expr)
+
+// Whether result column `v` (from 1) calls an aggregate.
+fn resultAgg(mut h: G, list: int, v: int) -> bool:
+  cols = expandColumns(mut h, list)
+  if cols is GenError: return false
+  rc = cols.get(v.sub(1, saturate)) ?: return false
+  rc.expr >= 0 and hasAgg(h, rc.expr)
+
+fn hasAgg(g: G, e: int) -> bool:
+  mut calls: List<int> = []
+  r = collectAggs(g, e, mut calls)
+  r == null and calls.length() > 0
+
+// resolveCompoundOrderBy: each term of a compound's ORDER BY a number in
+// range, which is checked first, or the AS name or the expression of a
+// result column of one of its SELECTs; the first that is neither is refused
+// after all of them.
+fn resolveCompoundOrder(
+  mut h: G
+  mut st: Walk
+  mut errs: List<GenError>
+  body: int
+  order: int
+  n: int
+) -> bool:
+  ast = h.ast
+  terms = ast.kidsFrom(order, 0)
+  let i = 0
+  for term in terms:
+    now i = i.add(1, saturate)
+    iv = termInteger(h, withoutCollate(ast, ast.kid(term, 0)))
+    if iv != null:
+      v = iv ?: 0
+      if v < 1 or v > n:
+        note(
+          mut st
+          mut errs
+          fail(f'${ordinal(i)} ORDER BY term out of range - should be between 1 and ${n}')
+        )
+        return true
+  mut cores: List<int> = []
+  let b = body
+  while ast.kind(b) == parse.nkCompound():
+    now cores.insert(0, ast.kid(b, 1))
+    now b = ast.kid(b, 0)
+  now cores.insert(0, b)
+  now i = 0
+  for term in terms:
+    now i = i.add(1, saturate)
+    e = withoutCollate(ast, ast.kid(term, 0))
+    if termInteger(h, e) != null: continue
+    let col = -1
+    for c in cores:
+      if col >= 0: break
+      m = matchResult(mut h, c, e)
+      if m is GenError:
+        note(mut st, mut errs, m)
+        return true
+      now col = m
+    if col < 0:
+      note(
+        mut st
+        mut errs
+        fail(f'${ordinal(i)} ORDER BY term does not match any column in the result set')
+      )
+      return true
+  false
+
+// ---------------------------------------------------------------------
+// Expressions (resolveExprStep).
+
+// The walk of `e`, each node before its operands; true when the walk stops
+// there. A name that names nothing stops it. So does any other node but a
+// name or a function once an error is noted, before its operands. A
+// function notes its own errors, walks its arguments up to one that stops,
+// and lets the walk go on (WRC_Prune).
+fn walk(mut h: G, mut st: Walk, mut errs: List<GenError>, e: int) -> bool:
+  if e < 0: return false
+  if st.unsupported: return true
+  ast = h.ast
+  k = ast.kind(e)
+  if k == parse.nkColumn(): return walkName(mut h, mut st, mut errs, e)
+  if k == parse.nkFunction(): return walkFunction(mut h, mut st, mut errs, e)
+  o = ast.flags(e)
+  // -> and ->> are functions (parse.y).
+  if k == parse.nkBinary() and (o == parse.opPtr() or o == parse.opPtr2()):
+    for a in [ast.kid(e, 0), ast.kid(e, 1)]:
+      stop = walk(mut h, mut st, mut errs, a)
+      if stop: break
+    return false
+  // NOT LIKE, NOT BETWEEN and NOT IN have a NOT above them (parse.y).
+  in_kind = k == parse.nkInList() or k == parse.nkInSelect() or k == parse.nkInTable()
+  if (
+    (k == parse.nkLike() or k == parse.nkBetween() or in_kind)
+    and o.bitAnd(parse.notFlag()) != 0
+    and errs.length() > 0
+  ):
+    return true
+  // `x LIKE y ESCAPE z` is like(y, x, z), whose name resolves first, as
+  // walkFunction resolves a call's.
+  if k == parse.nkLike():
+    code = o.bitAnd(parse.notFlag().bitNot())
+    if code == parse.likeLike() or code == parse.likeGlob():
+      f = func.find(likeName(ast, e), if ast.kid(e, 2) >= 0: 3 else: 2)
+      if f is func.FuncError: now errs.push(GenError(code: f.code, message: f.message))
+    for a in [ast.kid(e, 1), ast.kid(e, 0), ast.kid(e, 2)]:
+      stop = walk(mut h, mut st, mut errs, a)
+      if stop: break
+    return false
+  if k == parse.nkSubquery() or k == parse.nkExists():
+    stop = walkSubquery(mut h, mut st, mut errs, ast.kid(e, 0))
+    return stop or errs.length() > 0
+  // An IN's query is resolved first, then its left side. The parser makes
+  // x IN ((SELECT ...)) an IN (SELECT ...) too.
+  if k == parse.nkInSelect():
+    stop = walkSubquery(mut h, mut st, mut errs, ast.kid(e, 1))
+    if stop or errs.length() > 0: return true
+    return walk(mut h, mut st, mut errs, ast.kid(e, 0))
+  if k == parse.nkInTable():
+    if not st.expanded:
+      stop = expandInTable(mut h, mut st, mut errs, e)
+      if stop: return true
+    if errs.length() > 0: return true
+    return walk(mut h, mut st, mut errs, ast.kid(e, 0))
+  // x ISNULL, and x IS NULL, which parse.y makes the same: the operand is
+  // walked, and the walk goes on.
+  if k == parse.nkNullTest() or isNullForm(ast, e):
+    walk(mut h, mut st, mut errs, ast.kid(e, 0))
+    return false
+  // x IS name, a COLLATE on the name skipped: the name first. TRUE or
+  // FALSE makes it TK_TRUTH, which has no width to check and goes on to
+  // its left side whatever was noted.
+  if (
+    k == parse.nkBinary()
+    and isIsOp(o)
+    and ast.kind(withoutCollate(ast, ast.kid(e, 1))) == parse.nkColumn()
+    and ast.count(withoutCollate(ast, ast.kid(e, 1))) == 1
+  ):
+    right = withoutCollate(ast, ast.kid(e, 1))
+    stop = walkName(mut h, mut st, mut errs, right)
+    if stop: return true
+    truth = truthWord(mut h, right)
+    if not truth:
+      misused = misusedWidth(mut h, st, e)
+      if misused: note(mut st, mut errs, fail("row value misused"))
+      if errs.length() > 0: return true
+    left_stop = walk(mut h, mut st, mut errs, ast.kid(e, 0))
+    if left_stop: return true
+    return errs.length() > 0
+  misused = misusedWidth(mut h, st, e)
+  if misused: note(mut st, mut errs, fail("row value misused"))
+  if errs.length() > 0: return true
+  for kid in walkOrder(ast, e):
+    stop = walk(mut h, mut st, mut errs, kid)
+    if stop: return true
+  false
+
+// The operands of `e` in the order sqlite3WalkExpr visits them: the left
+// operand, then the right or the list. CASE's list runs WHEN, THEN, ...,
+// ELSE; LIKE's is like(y, x, z); a CAST's type and a COLLATE's name are no
+// operands.
+fn walkOrder(ast: Ast, e: int) -> List<int>:
+  k = ast.kind(e)
+  mut out: List<int> = []
+  if k == parse.nkCase():
+    if ast.kid(e, 0) >= 0: now out.push(ast.kid(e, 0))
+    for x in ast.kidsFrom(e, 2):
+      now out.push(x)
+    if ast.kid(e, 1) >= 0: now out.push(ast.kid(e, 1))
+    return out
+  if k == parse.nkLike():
+    for x in [ast.kid(e, 1), ast.kid(e, 0), ast.kid(e, 2)]:
+      if x >= 0: now out.push(x)
+    return out
+  if k == parse.nkFunction():
+    args = ast.kid(e, 1)
+    return if args >= 0: ast.kidsFrom(args, 0) else: out
+  if k == parse.nkCollate() or k == parse.nkCast(): return [ast.kid(e, 0)]
+  for kid in ast.kidsFrom(e, 0):
+    if kid >= 0:
+      kk = ast.kind(kid)
+      if kk != parse.nkName() and kk != parse.nkType(): now out.push(kid)
+  out
+
+// A subquery the walk meets: expanded first when the walk's SELECT was not
+// (resolveSelectStep's call of sqlite3SelectPrep), then resolved.
+fn walkSubquery(mut h: G, mut st: Walk, mut errs: List<GenError>, sel: int) -> bool:
+  if not st.expanded:
+    stop = expand(mut h, mut st, mut errs, sel)
+    if stop or errs.length() > 0: return true
+  resolveSelect(mut h, mut st, mut errs, sel)
+
+// A name (lookupName): a column of a scope, from the innermost out, or the
+// AS name of a result column where those are seen; else a double-quoted
+// string, or TRUE or FALSE. Anything else stops the walk with its error.
+fn walkName(mut h: G, mut st: Walk, mut errs: List<GenError>, e: int) -> bool:
+  ast = h.ast
+  r = lookupName(mut h, e)
+  if r is ColRef: return false
+  if r is AliasRef:
+    if not st.allow_agg and hasAgg(h, r.expr):
+      note(mut st, mut errs, fail(f'misuse of aliased aggregate ${r.name}'))
+      return true
+    n = width(mut h, st, r.expr)
+    if n != 1:
+      note(mut st, mut errs, fail("row value misused"))
+      return true
+    return false
+  word = schema.foldName(ast.span(e))
+  if ast.count(e) == 1 and (ast.span(e).startsWith("\"") or word == "true" or word == "false"):
+    return false
+  note(mut st, mut errs, r)
+  true
+
+// Whether a lone name is TRUE or FALSE: no column or alias has its name.
+fn truthWord(mut h: G, e: int) -> bool:
+  ast = h.ast
+  word = schema.foldName(ast.span(e))
+  if word != "true" and word != "false": return false
+  r = lookupName(mut h, e)
+  r is GenError
+
+// A function call: no such function, the wrong number of arguments, a
+// likelihood() whose second argument is no probability, or an aggregate
+// where none may be called, each noted with the walk going on through its
+// arguments, which may call no aggregate of their own when it is one.
+fn walkFunction(mut h: G, mut st: Walk, mut errs: List<GenError>, e: int) -> bool:
+  ast = h.ast
+  if ast.kid(e, 2) >= 0 or ast.kid(e, 3) >= 0 or ast.kid(e, 4) >= 0:
+    now st.unsupported = true
+    return true
+  args = ast.kid(e, 1)
+  n = if args >= 0: ast.count(args) else: 0
+  name = ast.name(ast.kid(e, 0))
+  f = func.find(name, n)
+  misused = windowOnlyError(h, e)
+  let is_agg = false
+  if misused is GenError:
+    now errs.push(misused)
+  elif f is func.FuncError:
+    now errs.push(GenError(code: f.code, message: f.message))
+  elif func.isUnlikely(f) and n == 2 and not probability(ast, ast.kid(args, 1)):
+    now errs.push(fail(f'second argument to ${name}() must be a constant between 0.0 and 1.0'))
+  elif func.isAggregate(f):
+    if st.allow_agg:
+      now is_agg = true
+    else:
+      now errs.push(fail(f'misuse of aggregate function ${name}()'))
+  saved = st.allow_agg
+  if is_agg: now st.allow_agg = false
+  if args >= 0:
+    for a in ast.kidsFrom(args, 0):
+      stop = walk(mut h, mut st, mut errs, a)
+      if stop: break
+  now st.allow_agg = saved
+  if is_agg: now st.has_agg = true
+  false
+
+// exprProbability: whether likelihood()'s second argument is a FLOAT
+// literal of 1.0 or less. An integer, a sign, a COLLATE or any other
+// expression is not one.
+fn probability(ast: Ast, e: int) -> bool:
+  if ast.kind(e) != parse.nkNumber() or ast.flags(e).bitAnd(1) == 0: return false
+  realLiteral(joinWith(ast.span(e).split("_"), "")) <= 1.0
+
+// resolveExprStep's check of a comparison or a BETWEEN, before its
+// operands: both sides as wide (sqlite3ExprVectorSize). x IN (a constant)
+// is x = +constant (parse.y), unless x is a row value.
+fn misusedWidth(mut h: G, st: Walk, e: int) -> bool:
+  ast = h.ast
+  k = ast.kind(e)
+  if k == parse.nkBetween():
+    n = width(mut h, st, ast.kid(e, 0))
+    let nr = width(mut h, st, ast.kid(e, 1))
+    if nr == n: now nr = width(mut h, st, ast.kid(e, 2))
+    return n != nr
+  if k == parse.nkInList():
+    left = ast.kid(e, 0)
+    if (
+      ast.count(e) != 2
+      or ast.kind(left) == parse.nkVector()
+      or not parsedConst(h.ast, ast.kid(e, 1), false)
+    ):
+      return false
+    return width(mut h, st, left) != 1
+  if k != parse.nkBinary(): return false
+  o = ast.flags(e)
+  if (
+    not isIsOp(o)
+    and o != parse.opEq()
+    and o != parse.opNe()
+    and o != parse.opLt()
+    and o != parse.opLe()
+    and o != parse.opGt()
+    and o != parse.opGe()
+  ):
+    return false
+  nl = width(mut h, st, ast.kid(e, 0))
+  nr = width(mut h, st, ast.kid(e, 1))
+  nl != nr
+
+// sqlite3ExprVectorSize: a row value's terms, or the result columns of a
+// subquery's last SELECT, where a star counts its tables' columns once the
+// SELECT is expanded and one before; else 1. A run of VALUES, or a VALUES
+// on the right, is a SELECT * before it is expanded.
+fn width(mut h: G, st: Walk, e: int) -> int:
+  ast = h.ast
+  k = ast.kind(e)
+  if k == parse.nkVector(): return ast.count(e)
+  if k != parse.nkSubquery(): return 1
+  sel = ast.kid(e, 0)
+  us = unitsOf(h, ast.kid(sel, 1))
+  if us is GenError: return 1
+  last = us.get(us.length().sub(1, saturate)) ?: return 1
+  if st.expanded:
+    // Its stars were expanded under its own WITH.
+    n = pushWith(mut h, ast.kid(sel, 0))
+    w = unitWidth(mut h, last)
+    popWith(mut h, n)
+    return w
+  if last.kind == unitCore(): return ast.count(ast.kid(last.node, 0))
+  if last.kind == unitRow(): return ast.count(last.node)
+  1
+
+// A WITH table's query resolved in its own tree; a recursive one with
+// its table bound in its recursive terms.
+fn resolveCte(mut h: G, mut st: Walk, mut errs: List<GenError>, hit: CteHit) -> bool:
+  ast = h.ast
+  sel = ast.kid(hit.cte, 2)
+  shape = recShape(h, sel, cteName(h, hit))
+  if shape is GenError:
+    note(mut st, mut errs, shape)
+    return true
+  if shape.terms.length() == 0: return resolveSelect(mut h, mut st, mut errs, sel)
+  n = pushWith(mut h, ast.kid(sel, 0))
+  frame = recFrame(mut h, hit, shape)
+  popWith(mut h, n)
+  if frame is GenError:
+    note(mut st, mut errs, frame)
+    return true
+  pushRec(mut h, frame)
+  stop = resolveSelect(mut h, mut st, mut errs, sel)
+  popRec(mut h)
+  stop

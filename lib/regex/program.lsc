@@ -1,0 +1,313 @@
+// The compiler: syntax nodes to a Pike VM program, or to a program for the
+// backtracking engine.
+
+// op: 0 match, 1 char (x = code point), 2 any (x = 1 when it matches a
+// newline), 3 class (x = class index), 4 split (x is preferred, then y),
+// 5 jump (x), 6 save (x = capture slot), 7 assertion (x = kind).
+// The Pike VM also has 8 lookaround (x = index into the lookaround list).
+// The backtracking engine also has 9 backreference (x = group, y = 1 when
+// case-insensitive), 10 lookaround start (x = index into the lookaround
+// list, y = the instruction after its end), 11 lookaround end, 12 mark
+// (x = slot; saves the offset as 6 does), 13 check (x = slot; fails when
+// the offset equals the slot, so a loop pass that matched nothing ends
+// the loop), and 14 close (x = group, y = the slot that 6 saved the
+// group's start in; sets both of the group's slots).
+//
+// The fields are `int32`s, so the Pike VM reads them as numbers on the JS
+// targets (vm.lsc). Make an instruction from `int` operands with reInst.
+struct ReInst:
+  op: int32
+  x: int32
+  y: int32
+
+// An instruction from `int` operands. Every operand of a program that runs
+// fits `int32`: a code point is at most 1114111; a class, group or
+// lookaround index is below the pattern's length, at most 2147483647; an
+// instruction's offset is about reMaxProgram() at most; and a slot or
+// register that does not fit makes compile refuse the program (more than
+// reMaxThreadSlots() thread slots), or a search allocate a list longer than
+// 2147483647 elements, which stops the program in either width. So
+// `saturate` changes no operand a search reads.
+fn reInst(op: int, x: int, y: int) -> ReInst:
+  ReInst(op: op.to(int32, saturate), x: x.to(int32, saturate), y: y.to(int32, saturate))
+
+// One lookaround. For the Pike VM, `program` is its body as a separate
+// program that ends with a match; the backtracking engine keeps the body
+// inline and leaves `program` empty. `min` and `max` are the body's width
+// in code points; `max` is -1 when unbounded.
+struct ReLook:
+  behind: bool
+  negate: bool
+  min: int
+  max: int
+  program: List<ReInst>
+
+// What the emitter needs besides the nodes: which engine, the first slot
+// free for a register (the backtracking engine's group starts and loop
+// marks), and the size limit.
+struct ReMode:
+  backtrack: bool
+  base: int
+  limit: int
+
+// The largest program, in instructions.
+fn reMaxProgram() -> int:
+  50000
+
+// A thread list holds at most one thread per character test (ops 0 to 3),
+// each with one offset per capture slot. The VM's other lists hold a few
+// ints per instruction and one thread's offsets (vm.lsc, reAdd). So their
+// product and reMaxProgram() bound the memory of a run, and compile
+// refuses a product above this.
+fn reMaxThreadSlots() -> int:
+  1000000
+
+// The code points that can start a match, or null when a match can start
+// with an empty-width step, any character, or a negated class. Assertions narrow nothing here. A search
+// skips text that this set refuses.
+fn reFirst(prog: List<ReInst>, classes: List<ReClass>) -> ReClass | null:
+  mut seen: List<bool> = []
+  for inst in prog:
+    now seen.push(false)
+  mut ranges: List<ReRange> = []
+  let fold = false
+  mut stack = [0]
+  while stack.length() > 0:
+    pc = now stack.pop() ?: break
+    if pc < 0 or pc >= seen.length(): continue
+    if seen[pc]: continue
+    now seen[pc] = true
+    inst = prog.get(pc) ?: continue
+    op = inst.op
+    // A backreference can match the empty text.
+    if op == 0 or op == 2 or op == 9 or op == 11:
+      return null
+    if op == 1: now ranges.push(ReRange(lo: int(inst.x), hi: int(inst.x)))
+    if op == 3:
+      cls = classes.get(int(inst.x)) ?: return null
+      if cls.negated: return null
+      if cls.fold: now fold = true
+      for range in rePairs(cls.ranges):
+        now ranges.push(range)
+    if op == 4:
+      now stack.push(int(inst.y))
+      now stack.push(int(inst.x))
+    if op == 5: now stack.push(int(inst.x))
+    // An assertion or a lookaround only narrows where a match starts, so
+    // step past it.
+    if op == 6 or op == 7 or op == 8 or op == 12 or op == 13 or op == 14:
+      now stack.push(pc.add(1, saturate))
+    if op == 10: now stack.push(int(inst.y))
+  reClass(ranges, false, fold)
+
+fn rePatch(mut prog: List<ReInst>, at: int, inst: ReInst):
+  if at >= 0 and at < prog.length(): now prog[at] = inst
+
+// A fresh register slot; `regs` counts those taken.
+fn reRegister(mut regs: List<int>, mode: ReMode) -> int:
+  slot = mode.base.add(regs.length(), saturate)
+  now regs.push(slot)
+  slot
+
+// One step of reEmit's walk. kind: 0 emit node `node`; 1 close the group
+// `node` (a = the register that holds its start); 2 emit kid `a` of the
+// alternation `node`; 3 end alternative: patch the split at `a` and add the
+// jump to the end; 4 copy `a` of the repetition `node`; 5 check the size
+// after a copy of the repetition `node`; 6 close the loop of the
+// repetition `node` that starts at `a` (b = its guard register, or -1); 7
+// close the `*`-style loop of `node` whose split is at `a` (b = its guard);
+// 8 close the backtracking lookaround `a` that starts at `b`.
+struct ReTask:
+  kind: int
+  node: int
+  a: int
+  b: int
+
+fn reTooLarge(at: int, limit: int) -> RegexError:
+  RegexError(
+    at: at
+    message: "pattern too large: its program exceeds " + limit.text() + " instructions"
+  )
+
+// Emits node `index` and its kids, in the order of a depth-first walk. The
+// walk keeps its steps on `work`, not on the call stack: node's call stack
+// holds a few hundred levels of a recursive emitter, and a pattern may nest
+// 1000 groups. An alternation's jumps and a bounded
+// repetition's splits wait on `pending` until its end patches them; each
+// construct takes back only what it put there, after its kids are done.
+//
+// x{min,max} (kind 8) emits min copies, then either a loop (no maximum) or
+// max - min optional copies that each skip straight to the end. For the
+// backtracking engine, a loop whose body can match the empty text also
+// marks the offset at each pass and refuses to go round again from the same
+// offset, which is what the Pike VM does by holding one thread per
+// instruction and offset.
+fn reEmit(
+  nodes: List<ReNode>
+  index: int
+  mut prog: List<ReInst>
+  mut looks: List<ReLook>
+  mut regs: List<int>
+  mode: ReMode
+) -> null | RegexError:
+  limit = mode.limit
+  let mut work: List<ReTask> = [ReTask(kind: 0, node: index, a: 0, b: 0)]
+  let mut pending: List<int> = []
+  while work.length() > 0:
+    job = now work.pop() ?: break
+    node = nodes.get(job.node) ?: continue
+    step = job.kind
+    body = node.kids.get(0) ?: -1
+    if step == 0:
+      if prog.length() > limit: return reTooLarge(node.at, limit)
+      kind = node.kind
+      if kind == 1: now prog.push(reInst(1, node.a, 0))
+      if kind == 2: now prog.push(reInst(2, node.a, 0))
+      if kind == 3: now prog.push(reInst(3, node.a, 0))
+      if kind == 4: now prog.push(reInst(7, node.a, 0))
+      if kind == 5:
+        if node.a >= 0:
+          let start = -1
+          if mode.backtrack:
+            // The group keeps its last whole value until it closes again,
+            // so a backreference inside a repeated group sees the last pass.
+            now start = reRegister(mut regs, mode)
+            now prog.push(reInst(6, start, 0))
+          else:
+            now prog.push(reInst(6, node.a.mul(2, saturate), 0))
+          now work.push(ReTask(kind: 1, node: job.node, a: start, b: 0))
+        now work.push(ReTask(kind: 0, node: body, a: 0, b: 0))
+      if kind == 6:
+        let k = node.kids.length()
+        while k > 0:
+          now k = k.sub(1, saturate)
+          now work.push(ReTask(kind: 0, node: node.kids.get(k) ?: -1, a: 0, b: 0))
+      if kind == 7: now work.push(ReTask(kind: 2, node: job.node, a: 0, b: 0))
+      if kind == 8: now work.push(ReTask(kind: 4, node: job.node, a: 0, b: 0))
+      if kind == 9:
+        (low, high) = reWidth(nodes, body)
+        look = looks.length()
+        if mode.backtrack:
+          now looks.push(
+            ReLook(behind: node.a == 1, negate: node.b == 1, min: low, max: high, program: [])
+          )
+          now work.push(ReTask(kind: 8, node: job.node, a: look, b: prog.length()))
+          now prog.push(reInst(10, look, -1))
+          now work.push(ReTask(kind: 0, node: body, a: 0, b: 0))
+        else:
+          // The parser refused lookaround inside lookaround, so the body
+          // adds no entry of its own to `looks`, and this call goes one
+          // level deep.
+          mut sub: List<ReInst> = []
+          reEmit(nodes, body, mut sub, mut looks, mut regs, mode)!
+          now sub.push(ReInst(op: 0, x: 0, y: 0))
+          now looks.push(
+            ReLook(behind: node.a == 1, negate: node.b == 1, min: low, max: high, program: sub)
+          )
+          now prog.push(reInst(8, look, 0))
+      if kind == 10: now prog.push(reInst(9, node.a, node.b))
+      continue
+    if step == 1:
+      if mode.backtrack:
+        now prog.push(reInst(14, node.a, job.a))
+      else:
+        now prog.push(reInst(6, node.a.mul(2, saturate).add(1, saturate), 0))
+      continue
+    if step == 2:
+      i = job.a
+      count = node.kids.length()
+      if i >= count:
+        // The end of the alternation: each alternative's jump goes here.
+        end = prog.length()
+        let left = count.sub(1, saturate)
+        while left > 0:
+          jump = now pending.pop() ?: break
+          rePatch(mut prog, jump, reInst(5, end, 0))
+          now left = left.sub(1, saturate)
+        continue
+      now work.push(ReTask(kind: 2, node: job.node, a: i.add(1, saturate), b: 0))
+      if i < count.sub(1, saturate):
+        split = prog.length()
+        now prog.push(reInst(4, split.add(1, saturate), -1))
+        now work.push(ReTask(kind: 3, node: job.node, a: split, b: 0))
+      now work.push(ReTask(kind: 0, node: node.kids.get(i) ?: -1, a: 0, b: 0))
+      continue
+    if step == 3:
+      split = job.a
+      now pending.push(prog.length())
+      now prog.push(ReInst(op: 5, x: -1, y: 0))
+      rePatch(mut prog, split, reInst(4, split.add(1, saturate), prog.length()))
+      continue
+    min = node.a
+    max = node.b
+    greedy = node.c == 1
+    if step == 4:
+      i = job.a
+      // With no maximum and min >= 1, the last required copy becomes the
+      // loop.
+      required = if max < 0 and min > 0: min.sub(1, saturate) else: min
+      if i < required or (max >= 0 and i < max):
+        now work.push(ReTask(kind: 4, node: job.node, a: i.add(1, saturate), b: 0))
+        now work.push(ReTask(kind: 5, node: job.node, a: 0, b: 0))
+        if i >= required:
+          // An optional copy: a split that the end patches.
+          now pending.push(prog.length())
+          now prog.push(ReInst(op: 4, x: -1, y: -1))
+        now work.push(ReTask(kind: 0, node: body, a: 0, b: 0))
+        continue
+      if max >= 0:
+        end = prog.length()
+        let left = max.sub(required, saturate)
+        while left > 0:
+          split = now pending.pop() ?: break
+          first = split.add(1, saturate)
+          rePatch(mut prog, split, if greedy: reInst(4, first, end) else: reInst(4, end, first))
+          now left = left.sub(1, saturate)
+        continue
+      let guard = -1
+      if mode.backtrack:
+        (body_low, _) = reWidth(nodes, body)
+        if body_low == 0: now guard = reRegister(mut regs, mode)
+      if min > 0:
+        now work.push(ReTask(kind: 6, node: job.node, a: prog.length(), b: guard))
+        if guard >= 0: now prog.push(reInst(12, guard, 0))
+        now work.push(ReTask(kind: 0, node: body, a: 0, b: 0))
+        continue
+      now work.push(ReTask(kind: 7, node: job.node, a: prog.length(), b: guard))
+      now prog.push(ReInst(op: 4, x: -1, y: -1))
+      if guard >= 0: now prog.push(reInst(12, guard, 0))
+      now work.push(ReTask(kind: 0, node: body, a: 0, b: 0))
+      continue
+    if step == 5:
+      if prog.length() > limit: return reTooLarge(node.at, limit)
+      continue
+    if step == 6:
+      top = job.a
+      guard = job.b
+      if guard < 0:
+        after = prog.length().add(1, saturate)
+        if greedy: now prog.push(reInst(4, top, after)) else: now prog.push(reInst(4, after, top))
+        continue
+      // split, then (check, jump top) to go round again.
+      split = prog.length()
+      again = split.add(1, saturate)
+      after = split.add(3, saturate)
+      if greedy: now prog.push(reInst(4, again, after)) else: now prog.push(reInst(4, after, again))
+      now prog.push(reInst(13, guard, 0))
+      now prog.push(reInst(5, top, 0))
+      continue
+    if step == 7:
+      split = job.a
+      guard = job.b
+      if guard >= 0: now prog.push(reInst(13, guard, 0))
+      now prog.push(reInst(5, split, 0))
+      end = prog.length()
+      first = split.add(1, saturate)
+      rePatch(mut prog, split, if greedy: reInst(4, first, end) else: reInst(4, end, first))
+      continue
+    if step == 8:
+      look = job.a
+      start = job.b
+      now prog.push(reInst(11, look, 0))
+      rePatch(mut prog, start, reInst(10, look, prog.length()))
+  null

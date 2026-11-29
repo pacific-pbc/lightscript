@@ -1,0 +1,835 @@
+// Could running a piece of SQLite's test Tcl change the database, or the
+// connection the next case runs on? The answer decides whether the cases
+// after it are extracted.
+//
+// It looks, without evaluating anything, at every command the code would
+// run: the SQL it hands to SQLite, the commands known to change state, and
+// the bodies of the procs it calls, with literal arguments bound to the
+// proc's parameters. A command it doesn't know, and that isn't a proc, is
+// assumed to change nothing; the extracted cases are checked against real
+// SQLite, which catches a wrong assumption.
+import tcl
+
+pub struct Proc:
+  params: List<str>
+  defaults: List<str>  // "" where there is none
+  has_default: List<bool>
+  body: str
+  line: int
+
+fn literalAt(c: tcl.Command, i: int) -> str:
+  w = c.words.get(i)
+  if w is null: return ""
+  if not w.literal: return ""
+  w.value
+
+// The procs a script defines at its top level, or inside `ifcapable`.
+pub fn collectProcs(cmds: List<tcl.Command>, mut into: Map<str, Proc>):
+  for c in cmds:
+    n = literalAt(c, 0)
+    if n == "proc" and c.words.length() == 4:
+      name = literalAt(c, 1)
+      aw = c.words.get(2)
+      bw = c.words.get(3)
+      if name == "" or aw is null or bw is null or not aw.literal or not bw.literal: continue
+      args = tcl.parseList(aw.value)
+      if args is tcl.TclError: continue
+      mut params: List<str> = []
+      mut defaults: List<str> = []
+      mut has: List<bool> = []
+      for a in args:
+        parts = tcl.parseList(a)
+        if parts is tcl.TclError: continue
+        now params.push(parts.get(0) ?: "")
+        now defaults.push(parts.get(1) ?: "")
+        now has.push(parts.length() > 1)
+      now into[
+        name
+      ] = Proc(params: params, defaults: defaults, has_default: has, body: bw.value, line: bw.line)
+    elif n == "ifcapable":
+      let i = 2
+      while i < c.words.length():
+        w = c.words.get(i)
+        now i = i.add(1, saturate)
+        if w is null or not w.braced: continue
+        sub = tcl.parseScript(w.value, w.line)
+        if sub is List<tcl.Command>: collectProcs(sub, mut into)
+
+// --- SQL ---------------------------------------------------------------
+
+fn at(b: Bytes, i: int) -> int in 0..255:
+  int(b.get(i) ?: uint8(0))
+
+fn isWordByte(c: int) -> bool:
+  (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c >= 128
+
+struct Token:
+  text: str  // a word, upper-cased; or one punctuation character
+  word: bool
+  raw: str  // a word as written, a quoted name or string without its quotes, or ""
+
+// SQL's words and punctuation, with strings, quoted names and comments
+// skipped: enough to find the statements that write.
+fn sqlTokens(sql: str) -> List<Token>:
+  b = sql.bytes()
+  n = b.length()
+  mut out: List<Token> = []
+  let i = 0
+  while i < n:
+    c = at(b, i)
+    if c == 39 or c == 34 or c == 96:
+      let j = i.add(1, saturate)
+      while j < n:
+        if at(b, j) == c:
+          if at(b, j.add(1, saturate)) == c and j.add(1, saturate) < n:
+            now j = j.add(2, saturate)
+            continue
+          break
+        now j = j.add(1, saturate)
+      now out.push(Token(text: "'", word: false, raw: sql.slice(i.add(1, saturate), j) ?: ""))
+      now i = j.add(1, saturate)
+      continue
+    if c == 91:
+      let j = i.add(1, saturate)
+      while j < n and at(b, j) != 93:
+        now j = j.add(1, saturate)
+      now out.push(Token(text: "'", word: false, raw: sql.slice(i.add(1, saturate), j) ?: ""))
+      now i = j.add(1, saturate)
+      continue
+    if c == 45 and at(b, i.add(1, saturate)) == 45:
+      while i < n and at(b, i) != 10:
+        now i = i.add(1, saturate)
+      continue
+    if c == 47 and at(b, i.add(1, saturate)) == 42:
+      now i = i.add(2, saturate)
+      while i < n and not (at(b, i) == 42 and at(b, i.add(1, saturate)) == 47):
+        now i = i.add(1, saturate)
+      now i = i.add(2, saturate)
+      continue
+    if isWordByte(c):
+      let j = i
+      while j < n and isWordByte(at(b, j)):
+        now j = j.add(1, saturate)
+      w = sql.slice(i, j) ?: ""
+      now out.push(Token(text: w.upper(), word: true, raw: w))
+      now i = j
+      continue
+    if c == 32 or c == 9 or c == 10 or c == 13 or c == 12 or c == 11:
+      now i = i.add(1, saturate)
+      continue
+    now out.push(Token(text: sql.slice(i, i.add(1, saturate)) ?: "?", word: false, raw: ""))
+    now i = i.add(1, saturate)
+  out
+
+// SQLite's IdChar (tokenize.c): a letter, a digit, `_`, `$` or any byte
+// from 0x80 (global.c's sqlite3CtypeMap, flag 0x46).
+fn isIdChar(c: int) -> bool:
+  isWordByte(c) or c == 36
+
+// The end of a `$`, `:` or `@` token that starts at `i`, as tokenize.c's
+// CC_DOLLAR and CC_VARALPHA read it, Tcl's forms included: `$a::b` and
+// `$a(b)`. The same `i` when no identifier character follows, which
+// SQLite reads as TK_ILLEGAL.
+fn variableEnd(b: Bytes, i: int) -> int:
+  n = b.length()
+  let j = i.add(1, saturate)
+  let chars = 0
+  while j < n:
+    c = at(b, j)
+    if isIdChar(c):
+      now chars = chars.add(1, saturate)
+      now j = j.add(1, saturate)
+    elif c == 40 and chars > 0:
+      now j = j.add(1, saturate)
+      while j < n and at(b, j) != 41 and not isSpace(at(b, j)):
+        now j = j.add(1, saturate)
+      if j < n and at(b, j) == 41: return j.add(1, saturate)
+      return i
+    elif c == 58 and at(b, j.add(1, saturate)) == 58:
+      now j = j.add(2, saturate)
+    else:
+      break
+  if chars == 0: return i
+  j
+
+// sqlite3Isspace: a space, or 0x09 to 0x0d.
+fn isSpace(c: int) -> bool:
+  c == 32 or (c >= 9 and c <= 13)
+
+// The first parameter in `sql` that tclsqlite binds to a Tcl variable, or
+// "": a `$name`, `:name` or `@name` token (tclsqlite.c:1490-1493), as
+// SQLite's tokenizer reads one. A `$` inside a name (`a$b`), a string, a
+// quoted name or a comment is not one. tclsqlite binds no `?`, `?NNN` or
+// `#name`, so those are NULL, as with no binding at all.
+pub fn parameter(sql: str) -> str:
+  b = sql.bytes()
+  n = b.length()
+  let i = 0
+  while i < n:
+    c = at(b, i)
+    if c == 39 or c == 34 or c == 96:
+      let j = i.add(1, saturate)
+      while j < n:
+        if at(b, j) == c:
+          if at(b, j.add(1, saturate)) == c and j.add(1, saturate) < n:
+            now j = j.add(2, saturate)
+            continue
+          break
+        now j = j.add(1, saturate)
+      now i = j.add(1, saturate)
+    elif c == 91:
+      let j = i.add(1, saturate)
+      while j < n and at(b, j) != 93:
+        now j = j.add(1, saturate)
+      now i = j.add(1, saturate)
+    elif c == 45 and at(b, i.add(1, saturate)) == 45:
+      while i < n and at(b, i) != 10:
+        now i = i.add(1, saturate)
+    elif c == 47 and at(b, i.add(1, saturate)) == 42:
+      now i = i.add(2, saturate)
+      while i < n and not (at(b, i) == 42 and at(b, i.add(1, saturate)) == 47):
+        now i = i.add(1, saturate)
+      now i = i.add(2, saturate)
+    elif c == 36 or c == 58 or c == 64:
+      j = variableEnd(b, i)
+      if j > i: return sql.slice(i, j) ?: ""
+      now i = i.add(1, saturate)
+    elif isWordByte(c):
+      let j = i
+      while j < n and isIdChar(at(b, j)):
+        now j = j.add(1, saturate)
+      now i = j
+    else:
+      now i = i.add(1, saturate)
+  ""
+
+fn isWriteKeyword(w: str) -> bool:
+  (
+    w == "INSERT"
+    or w == "UPDATE"
+    or w == "DELETE"
+    or w == "CREATE"
+    or w == "DROP"
+    or w == "ALTER"
+    or w == "ATTACH"
+    or w == "DETACH"
+    or w == "VACUUM"
+    or w == "REINDEX"
+    or w == "ANALYZE"
+    or w == "BEGIN"
+    or w == "COMMIT"
+    or w == "ROLLBACK"
+    or w == "SAVEPOINT"
+    or w == "RELEASE"
+  )
+
+// Pragmas that only read, with or without an argument in parentheses.
+fn isReadPragma(name: str) -> bool:
+  (
+    name == "TABLE_INFO"
+    or name == "TABLE_XINFO"
+    or name == "INDEX_LIST"
+    or name == "INDEX_INFO"
+    or name == "INDEX_XINFO"
+    or name == "FOREIGN_KEY_LIST"
+    or name == "FOREIGN_KEY_CHECK"
+    or name == "INTEGRITY_CHECK"
+    or name == "QUICK_CHECK"
+    or name == "TABLE_LIST"
+    or name == "DATABASE_LIST"
+    or name == "COLLATION_LIST"
+    or name == "FUNCTION_LIST"
+    or name == "MODULE_LIST"
+    or name == "PRAGMA_LIST"
+    or name == "COMPILE_OPTIONS"
+    or name == "PAGE_COUNT"
+    or name == "FREELIST_COUNT"
+    or name == "DATA_VERSION"
+  )
+
+// Pragmas that change something even with no argument.
+fn isActionPragma(name: str) -> bool:
+  (
+    name == "OPTIMIZE"
+    or name == "SHRINK_MEMORY"
+    or name == "WAL_CHECKPOINT"
+    or name == "INCREMENTAL_VACUUM"
+  )
+
+// The first thing in `sql` that writes or changes the connection, or "".
+pub fn sqlEffect(sql: str) -> str:
+  t = sqlTokens(sql)
+  let i = 0
+  while i < t.length():
+    k = t.get(i)
+    now i = i.add(1, saturate)
+    if k is null or not k.word: continue
+    if isWriteKeyword(k.text): return f'SQL ${k.text}'
+    // fts3_tokenizer(name, pointer) registers a tokenizer, and
+    // load_extension() loads code that can register anything.
+    if k.text == "FTS3_TOKENIZER" or k.text == "LOAD_EXTENSION":
+      next = t.get(i)
+      if next is Token and next.text == "(": return f'SQL ${k.text.lower()}'
+    if k.text == "REPLACE":
+      next = t.get(i)
+      if next is null or next.text != "(": return "SQL REPLACE"
+    if k.text == "PRAGMA":
+      let j = i
+      a = t.get(j)
+      b2 = t.get(j.add(1, saturate))
+      if a is Token and b2 is Token and b2.text == ".": now j = j.add(2, saturate)
+      name = (t.get(j) ?: Token(text: "", word: false, raw: "")).text
+      after = (t.get(j.add(1, saturate)) ?: Token(text: "", word: false, raw: "")).text
+      if after == "=": return f'SQL PRAGMA ${name.lower()} ='
+      if after == "(" and not isReadPragma(name): return f'SQL PRAGMA ${name.lower()}(...)'
+      if isActionPragma(name): return f'SQL PRAGMA ${name.lower()}'
+  ""
+
+// --- Tcl ----------------------------------------------------------------
+
+// Subcommands of a connection that change it.
+fn isConnectionChange(sub: str) -> bool:
+  (
+    sub == "close"
+    or sub == "func"
+    or sub == "function"
+    or sub == "collate"
+    or sub == "collation_needed"
+    or sub == "nullvalue"
+    or sub == "null"
+    or sub == "enable_load_extension"
+    or sub == "deserialize"
+    or sub == "restore"
+    or sub == "backup"
+    or sub == "incrblob"
+    or sub == "config"
+    or sub == "copy"
+    or sub == "progress"
+    or sub == "authorizer"
+    or sub == "auth"
+    or sub == "update_hook"
+    or sub == "commit_hook"
+    or sub == "rollback_hook"
+    or sub == "wal_hook"
+    or sub == "preupdate"
+    or sub == "unlock_notify"
+    or sub == "busy"
+    or sub == "trace"
+    or sub == "trace_v2"
+    or sub == "profile"
+  )
+
+// Another connection's name: db2, db3 and so on.
+fn isOtherConnection(name: str) -> bool:
+  b = name.bytes()
+  if not name.startsWith("db") or b.length() < 3: return false
+  let i = 2
+  while i < b.length():
+    if at(b, i) < 48 or at(b, i) > 57: return false
+    now i = i.add(1, saturate)
+  true
+
+// The C variables the test library links into Tcl (Tcl_LinkVar) whose
+// value changes what SQLite does, not just counts it: setting one is a
+// state change, as a C command is.
+pub fn isLinkedSetting(name: str) -> bool:
+  n = if name.startsWith("::"): name.slice(2, name.length()) ?: name else: name
+  linked = (
+    n == "sqlite_fts3_enable_parentheses"
+    or n.startsWith("sqlite_io_error_")
+    or n.startsWith("sqlite_diskfull")
+    or n == "sqlite_interrupt_count"
+    or n == "sqlite_current_time"
+    or n == "sqlite_temp_directory"
+    or n == "sqlite_data_directory"
+    or n.startsWith("sqlite_static_bind_")
+    or n == "sqlite_memdebug_vfs_oom_test"
+    or n == "sqlite_hostid_num"
+  )
+  linked
+
+// Commands that change the database file, the connection or the library.
+fn stateCommand(c: tcl.Command, name: str) -> str:
+  w1 = literalAt(c, 1)
+  if name == "db" and isConnectionChange(w1): return f'db ${w1}'
+  // Another connection's backup or restore writes a database file, which
+  // can be test.db.
+  if isOtherConnection(name) and (w1 == "backup" or w1 == "restore"):
+    return f'${name} ${w1}'
+  // Setting a C-linked variable to 0 puts it back as a file starts it.
+  if name == "set" and c.words.length() == 3 and isLinkedSetting(w1) and literalAt(c, 2) != "0":
+    return f'set ${w1}'
+  if name == "sqlite3":
+    if w1 == "db": return "sqlite3 db (reopens it)"
+    return ""
+  if name == "file":
+    if w1 == "delete" or w1 == "copy" or w1 == "rename" or w1 == "attributes" or w1 == "link":
+      return f'file ${w1}'
+    return ""
+  if (
+    name == "forcedelete"
+    or name == "delete_file"
+    or name == "copy_file"
+    or name == "forcecopy"
+    or name == "reset_db"
+    or name == "do_not_use_codec"
+    or name == "load_static_extension"
+    or name == "optimization_control"
+    or name == "testvfs"
+    or name == "sqlite3_shutdown"
+    or name == "sqlite3_initialize"
+    or name == "sqlite3_limit"
+    or name == "sqlite3_test_control"
+    or name == "sqlite3_extended_result_codes"
+    or name == "sqlite3_close"
+    or name == "sqlite3_close_v2"
+    or name == "sqlite3_busy_timeout"
+    or name == "sqlite3_reset_auto_extension"
+    or name == "sqlite3_deserialize"
+    or name == "sqlite3_db_cacheflush"
+    or name == "sqlite3_db_release_memory"
+    or name == "sqlite3_release_memory"
+    // C test commands that register a collation, a function or a module,
+    // change a setting, or write through a connection of their own.
+    or name
+    == "add_test_collate"
+    or name == "add_test_utf16bin_collate"
+    or name == "add_test_function"
+    or name == "install_fts3_rank_function"
+    or name == "sqlite3_drop_modules"
+    or name == "sqlite3_autovacuum_pages"
+    or name == "sqlite3demo_superlock"
+    or name == "dbconfig_maindbname_icecube"
+  ):
+    return name
+  if name.startsWith("sqlite3_test_control") or name.startsWith("thread_"): return name
+  if name == "sqlite3_db_config_lookaside": return ""
+  if (
+    name.startsWith("faultsim_")
+    or name.startsWith("register_")
+    or name.startsWith("sqlite3_create_")
+    or name.startsWith("sqlite3_config")
+    or name.startsWith("sqlite3_db_config")
+    or name.startsWith("sqlite3_enable_")
+    or name.startsWith("sqlite3_auto_extension")
+    or name.startsWith("sqlite3_wal_")
+    or name.startsWith("sqlite3_soft_heap")
+    or name.startsWith("sqlite3_hard_heap")
+    or name.startsWith("sqlite3_open")
+    or name.startsWith("db_save")
+    or name.startsWith("db_restore")
+    or name.startsWith("db_delete")
+    or name.startsWith("hexio_write")
+    or name.startsWith("drop_all_")
+    or name.startsWith("test_set_config")
+  ):
+    return name
+  ""
+
+// Where a command's SQL is: the index of the word, or -1.
+fn sqlWordIndex(c: tcl.Command, name: str) -> int:
+  if (
+    name == "execsql"
+    or name == "catchsql"
+    or name == "execsql2"
+    or name == "execsql_timed"
+    or name == "explain"
+    or name == "explain_i"
+  ):
+    return 1
+  if (
+    name.startsWith("sqlite3_exec")
+    or name.startsWith("sqlite3_prepare")
+    or name.startsWith("sqlite3_get_table")
+  ):
+    return 2
+  w1 = literalAt(c, 1)
+  if w1 == "eval" or w1 == "one" or w1 == "onecolumn" or w1 == "exists": return 2
+  if name == "do_execsql_test" or name == "do_catchsql_test": return (if w1 == "-db": 4 else: 2)
+  -1
+
+pub struct Env:
+  vars: Map<str, str>  // variables whose value is a known literal
+  calls: List<str>  // the procs being followed, outermost first
+
+// A word's value: literal, or a variable whose value is known.
+fn wordValue(w: tcl.Word, env: Env) -> str | null:
+  if w.literal: return w.value
+  if w.braced: return null
+  tcl.substitute(w.raw, env.vars)
+
+fn subEffects(w: tcl.Word, procs: Map<str, Proc>, env: Env, depth: int) -> str:
+  if w.braced: return ""
+  for s in tcl.substitutions(w.raw):
+    sub = tcl.parseScript(s, w.line)
+    if sub is tcl.TclError: return "a substitution that does not parse"
+    e = scriptEffect(sub, procs, env, depth)
+    if e != "": return e
+  ""
+
+fn commandEffect(c: tcl.Command, procs: Map<str, Proc>, env: Env, depth: int) -> str:
+  w0 = c.words.get(0)
+  if w0 is null: return ""
+  name0 = wordValue(w0, env)
+  if name0 is null:
+    if not w0.raw.startsWith("["): return f'a dynamic command (${w0.raw})'
+  name = name0 ?: ""
+  if name == "proc" or name == "finish_test" or name == "source": return ""
+  // These act only under the wal permutation; the extracted cases are the
+  // plain run's.
+  if name == "wal_set_journal_mode" or name == "wal_check_journal_mode":
+    return ""
+  // The command's own words, after substitution.
+  let i = 0
+  while i < c.words.length():
+    w = c.words.get(i)
+    now i = i.add(1, saturate)
+    if w is null: continue
+    e = subEffects(w, procs, env, depth)
+    if e != "": return e
+  if name == "": return ""
+  s = stateCommand(c, name)
+  if s != "": return s
+  if name == "do_test":
+    bw = c.words.get(2)
+    if bw is null: return ""
+    if not bw.braced:
+      // A quoted body whose substitutions are all known is a script too
+      // (e_changes.test's `"concat \[execsql {$sql}\] \[db changes\]"`),
+      // as is one that `subst -nocommands` makes (do_realnum_test).
+      qv = wordValue(bw, env) ?: nocommandsValue(bw, env)
+      if qv is str:
+        qb = tcl.parseScript(qv, bw.line)
+        if qb is tcl.TclError: return "a do_test body that does not parse"
+        return scriptEffect(qb, procs, env, depth)
+      return listBodyEffect(bw, procs, env, depth)
+    body = tcl.parseScript(bw.value, bw.line)
+    if body is tcl.TclError: return "a do_test body that does not parse"
+    return scriptEffect(body, procs, env, depth)
+  k = sqlWordIndex(c, name)
+  if k >= 0:
+    sw = c.words.get(k)
+    if sw is tcl.Word:
+      v = wordValue(sw, env) ?: nocommandsValue(sw, env)
+      if v is str:
+        e = sqlEffect(v)
+        if e != "": return e
+      elif sw.raw.startsWith("$") or sw.raw.startsWith("["):
+        return f'SQL from ${sw.raw}'
+      else:
+        e = sqlEffect(sw.raw)
+        if e != "": return e
+    // `db eval SQL ?array? script` runs the script for each row.
+    let j = k.add(1, saturate)
+    while j < c.words.length():
+      w = c.words.get(j)
+      now j = j.add(1, saturate)
+      if w is null or not w.braced: continue
+      sub = tcl.parseScript(w.value, w.line)
+      if sub is List<tcl.Command>:
+        e = scriptEffect(sub, procs, env, depth)
+        if e != "": return e
+    return ""
+  p = procs.get(name)
+  if p is Proc:
+    // A recursive call adds nothing to what the outer call is finding.
+    if env.calls.contains(name):
+      return ""
+    if depth >= 8: return f'procs nested too deep at ${name}'
+    // Bind the literal arguments to the parameters.
+    mut vars = Map<str, str>()
+    let a = 0
+    while a < p.params.length():
+      pn = p.params.get(a) ?: ""
+      aw = c.words.get(a.add(1, saturate))
+      if pn == "args":
+        now a = a.add(1, saturate)
+        continue
+      if aw is tcl.Word:
+        v = wordValue(aw, env)
+        if v is str: now vars[pn] = v
+      elif p.has_default.get(a) ?: false:
+        now vars[pn] = p.defaults.get(a) ?: ""
+      now a = a.add(1, saturate)
+    body = tcl.parseScript(p.body, p.line)
+    if body is tcl.TclError: return f'proc ${name} does not parse'
+    mut calls = env.calls
+    now calls.push(name)
+    e = scriptEffect(body, procs, Env(vars: vars, calls: calls), depth.add(1, saturate))
+    if e != "": return f'${name}: ${e}'
+    return ""
+  // `uplevel [list cmd arg...]` and `eval [list ...]` run that command
+  // (e_changes.test's do_changes_test, tester.tcl's do_realnum_test).
+  if name == "uplevel" or name == "eval":
+    jc = joinedCommand(c, name)
+    if jc is tcl.Command:
+      e = commandEffect(jc, procs, env, depth)
+      if e != "": return e
+  // Tcl's own commands that run scripts, and evaluate expressions, which
+  // can hold command substitutions. Any other command's braced words are
+  // data: a command that runs one of its arguments is a proc, followed above.
+  for si in scriptWords(c, name):
+    w = c.words.get(si)
+    if w is null or not w.braced: continue
+    sub = tcl.parseScript(w.value, w.line)
+    if sub is tcl.TclError: return f'a ${name} body that does not parse'
+    e = scriptEffect(sub, procs, env, depth)
+    if e != "": return e
+  for xi in exprWords(c, name):
+    w = c.words.get(xi)
+    if w is null or not w.braced: continue
+    for sx in tcl.substitutions(w.value):
+      sub = tcl.parseScript(sx, w.line)
+      if sub is tcl.TclError: return "an expression that does not parse"
+      e = scriptEffect(sub, procs, env, depth)
+      if e != "": return e
+  ""
+
+fn range(from: int, to: int) -> List<int>:
+  mut out: List<int> = []
+  let i = from
+  while i < to:
+    now out.push(i)
+    now i = i.add(1, saturate)
+  out
+
+// The words of `if` that are bodies (`then`, `elseif` and `else` aside).
+fn ifBodies(c: tcl.Command) -> List<int>:
+  mut out: List<int> = []
+  let i = 2
+  let expect_body = true
+  while i < c.words.length():
+    v = literalAt(c, i)
+    if v == "then" or v == "else":
+      now expect_body = true
+    elif v == "elseif":
+      now i = i.add(1, saturate)
+      now expect_body = true
+    elif expect_body:
+      now out.push(i)
+      now expect_body = false
+    now i = i.add(1, saturate)
+  out
+
+fn ifExprs(c: tcl.Command) -> List<int>:
+  mut out: List<int> = [1]
+  let i = 2
+  while i < c.words.length():
+    if literalAt(c, i) == "elseif": now out.push(i.add(1, saturate))
+    now i = i.add(1, saturate)
+  out
+
+fn scriptWords(c: tcl.Command, name: str) -> List<int>:
+  n = c.words.length()
+  if name == "if": return ifBodies(c)
+  if name == "while": return [2]
+  if name == "for": return [1, 3, 4]
+  if name == "foreach" or name == "lmap": return [n.sub(1, saturate)]
+  if name == "catch" or name == "time": return [1]
+  if name == "eval": return range(1, n)
+  if name == "uplevel": return range(1, n)
+  if name == "ifcapable": return range(2, n)
+  if name == "db" and literalAt(c, 1) == "transaction": return [n.sub(1, saturate)]
+  []
+
+fn exprWords(c: tcl.Command, name: str) -> List<int>:
+  if name == "if": return ifExprs(c)
+  if name == "while": return [1]
+  if name == "for": return [2]
+  if name == "expr": return range(1, c.words.length())
+  []
+
+fn scriptEffect(cmds: List<tcl.Command>, procs: Map<str, Proc>, env: Env, depth: int) -> str:
+  for c in cmds:
+    e = commandEffect(c, procs, env, depth)
+    if e != "": return e
+  ""
+
+// What running `c` could change, or "" for nothing.
+pub fn effectOf(c: tcl.Command, procs: Map<str, Proc>, env: Env) -> str:
+  commandEffect(c, procs, env, 0)
+
+// The command a word `[list cmd arg...]` builds, or null for any other
+// word.
+fn listCommand(w: tcl.Word) -> tcl.Command | null:
+  if w.braced or not (w.raw.startsWith("[") and w.raw.endsWith("]")): return null
+  subs = tcl.substitutions(w.raw)
+  if subs.length() != 1: return null
+  inner = tcl.parseScript(subs.get(0) ?: "", w.line)
+  if inner is tcl.TclError: return null
+  if inner.length() != 1: return null
+  lc = inner.get(0)
+  if lc is null: return null
+  if literalAt(lc, 0) != "list": return null
+  tcl.Command(words: lc.words.slice(1, lc.words.length()) ?: [], line: lc.line)
+
+// The one command `uplevel ?level? arg...` or `eval arg...` runs, when an
+// argument is `[list ...]`: they join their arguments, so each of those
+// gives its elements, and any other word gives itself
+// (`uplevel do_execsql_test $name [list $sql] [list $res]`). Null when no
+// argument is a list: a braced script is followed as a script.
+fn joinedCommand(c: tcl.Command, name: str) -> tcl.Command | null:
+  let from = 1
+  if name == "uplevel":
+    l = literalAt(c, 1)
+    if l.startsWith("#") or isLevel(l): now from = 2
+  mut words: List<tcl.Word> = []
+  let lists = 0
+  for w in c.words.slice(from, c.words.length()) ?: []:
+    lc = listCommand(w)
+    if lc is tcl.Command:
+      now lists = lists.add(1, saturate)
+      for x in lc.words:
+        now words.push(x)
+    else:
+      now words.push(w)
+  if lists == 0 or words.length() == 0: return null
+  tcl.Command(words: words, line: c.line)
+
+// A level `uplevel` takes as its first argument: digits.
+fn isLevel(l: str) -> bool:
+  b = l.bytes()
+  if b.length() == 0: return false
+  let i = 0
+  while i < b.length():
+    if at(b, i) < 48 or at(b, i) > 57: return false
+    now i = i.add(1, saturate)
+  true
+
+// A body `[subst -nocommands {...}]`: the script it makes, when every
+// variable in it is known.
+fn nocommandsValue(w: tcl.Word, env: Env) -> str | null:
+  if w.braced or not (w.raw.startsWith("[") and w.raw.endsWith("]")): return null
+  subs = tcl.substitutions(w.raw)
+  if subs.length() != 1: return null
+  inner = tcl.parseScript(subs.get(0) ?: "", w.line)
+  if inner is tcl.TclError: return null
+  if inner.length() != 1: return null
+  sc = inner.get(0)
+  if sc is null or sc.words.length() != 3: return null
+  if literalAt(sc, 0) != "subst" or literalAt(sc, 1) != "-nocommands": return null
+  tw = sc.words.get(2)
+  if tw is null or not tw.braced: return null
+  tcl.substituteVars(tw.raw, env.vars)
+
+// A do_test body built as `[list cmd arg...]` runs that one command.
+fn listBodyEffect(w: tcl.Word, procs: Map<str, Proc>, env: Env, depth: int) -> str:
+  lc = listCommand(w)
+  if lc is null: return "a do_test body that is not literal"
+  commandEffect(lc, procs, env, depth)
+
+// What evaluating the conditions of an `if` could change, or "": an `if`
+// that is assumed not taken still evaluates them (dbdata.test's
+// `if {[catch {db enable_load_extension 1}] ...}`).
+pub fn conditionEffect(c: tcl.Command, procs: Map<str, Proc>, env: Env) -> str:
+  for xi in ifExprs(c):
+    w = c.words.get(xi)
+    if w is null: continue
+    src = if w.braced: w.value else: w.raw
+    for sx in tcl.substitutions(src):
+      sub = tcl.parseScript(sx, w.line)
+      if sub is tcl.TclError: return "an expression that does not parse"
+      e = scriptEffect(sub, procs, env, 0)
+      if e != "": return e
+  ""
+
+// A name SQL can write bare: SQLite's identifier characters only.
+fn isBareName(n: str) -> bool:
+  b = n.bytes()
+  if b.length() == 0: return false
+  let i = 0
+  while i < b.length():
+    if not isIdChar(at(b, i)): return false
+    now i = i.add(1, saturate)
+  true
+
+// The first of `names` (upper-cased) that `sql` uses, or "". A name is
+// used as a word, or quoted (`COLLATE "reverse sort"`); one that is not an
+// identifier, such as an operator a Tcl function replaces (`db func ->`),
+// is used wherever its text is. Listing the functions or collations
+// (`pragma_function_list`) uses them all.
+pub fn mentions(sql: str, names: List<str>) -> str:
+  if names.length() == 0: return ""
+  up = sql.upper()
+  for n in names:
+    if not isBareName(n) and up.contains(n): return n
+  for t in sqlTokens(sql):
+    if t.word:
+      for n in names:
+        if t.text == n: return n
+      if t.text.endsWith("FUNCTION_LIST") or t.text.endsWith("COLLATION_LIST"): return t.text
+    elif t.text == "'":
+      q = t.raw.upper()
+      for n in names:
+        if q == n: return n
+  ""
+
+// The functions an fts4 table calls by name: its `compress=` and
+// `uncompress=` options, upper-cased.
+pub fn ftsFunctions(sql: str) -> List<str>:
+  t = sqlTokens(sql)
+  mut out: List<str> = []
+  let i = 0
+  while i.add(2, saturate) < t.length():
+    k = t.get(i) ?: Token(text: "", word: false, raw: "")
+    eq = t.get(i.add(1, saturate)) ?: Token(text: "", word: false, raw: "")
+    v = t.get(i.add(2, saturate)) ?: Token(text: "", word: false, raw: "")
+    now i = i.add(1, saturate)
+    if not (k.text == "COMPRESS" or k.text == "UNCOMPRESS") or eq.text != "=": continue
+    if v.word: now out.push(v.text) elif v.text == "'": now out.push(v.raw.upper())
+  out
+
+// The files `sql` attaches, as written: `ATTACH 'test.db2' AS aux` gives
+// test.db2. "?" stands for one whose name is an expression.
+pub fn attachedNames(sql: str) -> List<str>:
+  t = sqlTokens(sql)
+  mut out: List<str> = []
+  let i = 0
+  while i < t.length():
+    k = t.get(i) ?: Token(text: "", word: false, raw: "")
+    now i = i.add(1, saturate)
+    if not k.word or k.text != "ATTACH": continue
+    let j = i
+    if (t.get(j) ?: k).text == "DATABASE": now j = j.add(1, saturate)
+    f = t.get(j) ?: Token(text: "", word: false, raw: "")
+    after = t.get(j.add(1, saturate)) ?: Token(text: "", word: false, raw: "")
+    named = (f.word or f.text == "'") and after.text == "AS"
+    now out.push(if named: f.raw else: "?")
+  out
+
+// The files `sql` writes with VACUUM INTO, as written: `VACUUM INTO
+// 'test.db3'` gives test.db3. "?" stands for one whose name is an
+// expression.
+pub fn vacuumIntoNames(sql: str) -> List<str>:
+  t = sqlTokens(sql)
+  mut out: List<str> = []
+  let i = 0
+  while i < t.length():
+    k = t.get(i) ?: Token(text: "", word: false, raw: "")
+    now i = i.add(1, saturate)
+    if not k.word or k.text != "VACUUM": continue
+    let j = i
+    if (t.get(j) ?: k).text != "INTO": now j = j.add(1, saturate)
+    if (t.get(j) ?: k).text != "INTO": continue
+    f = t.get(j.add(1, saturate)) ?: Token(text: "", word: false, raw: "")
+    // The string is the name only if the statement ends after it, so
+    // `'test' || '.db3'` gives "?".
+    after = t.get(j.add(2, saturate))
+    ends = after is null or after.text == ";"
+    now out.push(if f.text == "'" and ends: f.raw else: "?")
+  out
+
+// Whether `sql` is one VACUUM statement and nothing else, a `;` after
+// it aside.
+pub fn vacuumAlone(sql: str) -> bool:
+  t = sqlTokens(sql)
+  let n = t.length()
+  while n > 0 and (t.get(n.sub(1, saturate)) ?: Token(text: "", word: false, raw: "")).text == ";":
+    now n = n.sub(1, saturate)
+  first = t.get(0) ?: Token(text: "", word: false, raw: "")
+  if not first.word or first.text != "VACUUM": return false
+  let i = 1
+  while i < n:
+    if (t.get(i) ?: first).text == ";": return false
+    now i = i.add(1, saturate)
+  true

@@ -1,0 +1,242 @@
+// `/mcp`: MCP over Streamable HTTP, with JSON responses only and no
+// session (docs/l10-web.md, "MCP"). Each operation is one tool, named by
+// its path. It answers handshake-era clients (2025-11-25 and 2025-06-18,
+// the versions with no JSON-RPC batches, with `initialize`) and 2026-07-28
+// clients (`server/discover`, the version in `_meta`), as
+// lib/catalog_server's stdio transport does.
+
+import http
+import json
+
+// The protocol version a 2026-07-28 request names in `_meta`.
+fn currentVersion() -> str:
+  "2026-07-28"
+
+// The handshake-era versions `initialize` answers, newest first.
+fn handshakeVersions() -> List<str>:
+  ["2025-11-25", "2025-06-18"]
+
+fn knownVersion(v: str) -> bool:
+  v == currentVersion() or handshakeVersions().contains(v)
+
+// A JSON-RPC result.
+fn rpcResult(id: str, result: str) -> str:
+  "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}"
+
+// A JSON-RPC error.
+fn rpcError(id: str, code: int, message: str) -> str:
+  fault = "{\"code\":" + code.text() + ",\"message\":" + http.jsonString(message) + "}"
+  "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":" + fault + "}"
+
+// A `tools/call` result: a text block for each notice, then one text
+// block of `text`; and `structured` as `structuredContent` when it is a
+// JSON object (MCP allows only an object there).
+fn toolResult(notices: List<str>, text: str, structured: str, is_error: bool) -> str:
+  let blocks = ""
+  for line in notices:
+    now blocks = blocks + "{\"type\":\"text\",\"text\":" + http.jsonString(line) + "},"
+  now blocks = blocks + "{\"type\":\"text\",\"text\":" + http.jsonString(text) + "}"
+  let out = "{\"resultType\":\"complete\",\"content\":[" + blocks + "]"
+  if structured.trim().startsWith("{"): now out = out + ",\"structuredContent\":" + structured
+  out + ",\"isError\":" + (if is_error: "true" else: "false") + "}"
+
+fn serverInfo(app: App) -> str:
+  "{\"name\":" + http.jsonString(app.name) + ",\"version\":" + http.jsonString(app.version) + "}"
+
+fn capabilitiesJson() -> str:
+  "{\"tools\":{\"listChanged\":false}}"
+
+// The tool of one operation: its name, title, description, input schema,
+// output schema when it has one, and hints from its effects.
+fn toolJson(o: Op) -> str:
+  let out = "{\"name\":" + http.jsonString(o.path) + ",\"title\":" + http.jsonString(o.summary)
+  let description = o.summary
+  if o.description != "": now description = o.description
+  now out = out + ",\"description\":" + http.jsonString(description)
+  now out = out + ",\"inputSchema\":" + o.input_schema
+  output = o.output_schema
+  if output is str: now out = out + ",\"outputSchema\":" + output
+  read = if o.effects == "read": "true" else: "false"
+  destructive = if o.effects == "destructive": "true" else: "false"
+  out +
+  ",\"annotations\":{\"readOnlyHint\":" +
+  read +
+  ",\"destructiveHint\":" +
+  destructive +
+  ",\"openWorldHint\":false}}"
+
+fn toolsJson(app: App) -> str:
+  let out = "["
+  for o in app.ops:
+    if out != "[": now out = out + ","
+    now out = out + toolJson(o)
+  out + "]"
+
+// A JSON-RPC id as JSON text: a string or an integer; null for any other.
+fn idText(doc: json.Doc, node: int) -> str | null:
+  kind = doc.kind(node)
+  if kind == "string":
+    value = doc.string(node)
+    if value is str: return http.jsonString(value)
+    return null
+  if kind == "number":
+    value = doc.int(node)
+    if value is int: return value.text()
+  null
+
+fn rpc(status: int, text: str) -> Target:
+  answered("mcp", jsonReply(status, text))
+
+// Where an MCP request goes: an answer, or a `tools/call` of an operation.
+fn mcpTarget(app: App, req: Request) -> Target:
+  if req.method != "POST":
+    // No SSE stream is offered, so GET is 405 (Streamable HTTP, "Listening
+    // for Messages from the Server").
+    return answered(
+      "mcp"
+      problemReply(
+        problem(405, "method_not_allowed", "send MCP messages with POST")
+      ).withHeader("Allow", "POST")
+    )
+  if not isJson(req.header("content-type")):
+    return answered(
+      "mcp"
+      problemReply(
+        problem(
+          415
+          "unsupported_media_type"
+          "send MCP messages as Content-Type: application/json"
+        )
+      )
+    )
+  header_version = req.header("mcp-protocol-version")
+  if header_version is str and not knownVersion(header_version):
+    return answered(
+      "mcp"
+      problemReply(
+        problem(
+          400
+          "unsupported_protocol_version",
+          "this server does not speak MCP " + header_version
+        )
+      )
+    )
+  text = req.body.text()
+  if text is Utf8Error:
+    return rpc(400, rpcError("null", -32700, "Parse error: the body is not UTF-8"))
+  parsed = json.parseStrict(text)
+  if parsed is json.JsonError: return rpc(400, rpcError("null", -32700, "Parse error"))
+  doc = parsed
+  root = doc.root()
+  if doc.kind(root) == "list":
+    return rpc(
+      400
+      rpcError("null", -32600, "Invalid Request: a JSON-RPC batch is refused; send one message")
+    )
+  if doc.kind(root) != "object":
+    return rpc(400, rpcError("null", -32600, "Invalid Request: a message is a JSON object"))
+  id_node = doc.get(root, "id")
+  let id = "null"
+  if id_node is int:
+    found = idText(doc, id_node)
+    if found is null:
+      return rpc(
+        400
+        rpcError("null", -32600, "Invalid Request: the id must be a string or an integer")
+      )
+    now id = found
+  if doc.getStringOr(root, "jsonrpc", "") != "2.0":
+    return rpc(400, rpcError(id, -32600, "Invalid Request: jsonrpc must be \"2.0\""))
+  // A notification, or a client's response to a server request, gets 202
+  // and no content.
+  if id_node is null:
+    return answered("mcp", emptyReply(202))
+  if (
+    doc.get(root, "method") is null
+    and (doc.get(root, "result") is int or doc.get(root, "error") is int)
+  ):
+    return answered("mcp", emptyReply(202))
+  method = doc.getString(root, "method")
+  if method is json.JsonError:
+    return rpc(400, rpcError(id, -32600, "Invalid Request: method must be a string"))
+  params_node = doc.get(root, "params")
+  let params = -1
+  if params_node is int:
+    if doc.kind(params_node) != "object":
+      return rpc(200, rpcError(id, -32602, "Invalid params: params must be an object"))
+    now params = params_node
+  if method == "initialize":
+    let version = handshakeVersions().get(0) ?: "2025-06-18"
+    if params >= 0:
+      asked = doc.getStringOr(params, "protocolVersion", "")
+      if handshakeVersions().contains(asked): now version = asked
+    let result = "{\"protocolVersion\":" + http.jsonString(version)
+    now result = result + ",\"capabilities\":" + capabilitiesJson()
+    now result = result + ",\"serverInfo\":" + serverInfo(app)
+    if app.instructions != "":
+      now result = result + ",\"instructions\":" + http.jsonString(app.instructions)
+    return rpc(200, rpcResult(id, result + "}"))
+  // A 2026-07-28 request names its version in `_meta`.
+  if params >= 0:
+    meta = doc.get(params, "_meta")
+    if meta is int and doc.kind(meta) == "object":
+      named = doc.get(meta, "io.modelcontextprotocol/protocolVersion")
+      if named is int:
+        v = doc.string(named)
+        if v is json.JsonError or v != currentVersion():
+          return rpc(
+            200
+            rpcError(
+              id,
+              -32022,
+              "Unsupported protocol version: a version in _meta must be " + currentVersion()
+            )
+          )
+  if method == "ping": return rpc(200, rpcResult(id, "{}"))
+  if method == "server/discover":
+    let result = (
+      "{\"resultType\":\"complete\",\"supportedVersions\":["
+      + http.jsonString(currentVersion())
+      + "]"
+    )
+    now result = result + ",\"capabilities\":" + capabilitiesJson()
+    now result = result + ",\"serverInfo\":" + serverInfo(app)
+    if app.instructions != "":
+      now result = result + ",\"instructions\":" + http.jsonString(app.instructions)
+    return rpc(200, rpcResult(id, result + "}"))
+  if method == "tools/list":
+    if params >= 0 and doc.get(params, "cursor") is int:
+      return rpc(
+        200
+        rpcError(id, -32602, "Invalid params: no cursor is valid; tools/list has one page")
+      )
+    return rpc(200, rpcResult(id, "{\"resultType\":\"complete\",\"tools\":" + toolsJson(app) + "}"))
+  if method != "tools/call": return rpc(200, rpcError(id, -32601, "Method not found: " + method))
+  if params < 0:
+    return rpc(200, rpcError(id, -32602, "Invalid params: tools/call needs params with a name"))
+  name = doc.getString(params, "name")
+  if name is json.JsonError:
+    return rpc(200, rpcError(id, -32602, "Invalid params: name must be a string"))
+  found = app.findOp(name)
+  if found is null:
+    near = didYouMean(name, opPaths(app.ops))
+    let message = "Unknown tool: " + name
+    if near.length() > 0: now message = message + "; did you mean " + (near.get(0) ?: "") + "?"
+    return rpc(200, rpcError(id, -32602, message))
+  o = found
+  let args = "{}"
+  arguments = doc.get(params, "arguments")
+  if arguments is int:
+    if doc.kind(arguments) != "object":
+      return rpc(200, rpcError(id, -32602, "Invalid params: arguments must be an object"))
+    now args = doc.text(arguments)
+  Target(
+    surface: "mcp"
+    op_path: o.path
+    op: o
+    args: args
+    rpc_id: id
+    rpc_call: true
+    route: null
+    answer: null
+  )

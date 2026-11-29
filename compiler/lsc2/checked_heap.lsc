@@ -1,0 +1,1018 @@
+// lsc2's checked heap: `--checked-heap` and `--checked-heap=widen:<seed>`.
+// A build switch for tests that changes only heap.lsc's helpers and the count
+// operations lsc2 writes inline (lower_lists.lsc, `countBuffer`;
+// lower_tasks.lsc, `countHandle`), so a use of a freed block stops the
+// program with a report at the first count operation that touches it,
+// rather than at a later crash, or never. Release builds never pass it,
+// and a build without it makes the same ops as
+// before.
+//
+// 1. Poison: every block the heap frees has its data bytes filled with
+//    0xDB, as the Rust lsc's poisoned golden build fills them, and
+//    its count, drop callback and length words set to
+//    `poisonWord()`, eight bytes of 0xDB. The words the allocator
+//    keeps stay: the capacity it sizes the block by and the free
+//    link at word 16, which the quarantine and then a free list link
+//    it through. The poison count has bit 62 set and bit 61 clear,
+//    so it never passes for a data item's count (heap.lsc,
+//    `dataCount`, `skipStaticOps`), and the checks below see it.
+// 2. Quarantine: a freed block waits in a FIFO of up to
+//    `quarantineBytes()` before a free list may hand it out again, so a
+//    stale pointer reads poison, not another value's bytes. A thread keeps
+//    no cache of its own in a checked build (heap.lsc, `threadsCache`), so
+//    every free goes through the heap's lock, which guards the FIFO too. A
+//    block of 1 MiB or more, a mapping of its own, is unmapped at once, so
+//    a later touch faults. Where `alloc` would stop for want of memory,
+//    the FIFO first goes back to the free lists (`quarantineFlushOps`).
+// 3. Count checks: a retain whose add finds the count at 0 or at the
+//    poison, and a release that finds it at 0 (it would go below) or at
+//    the poison, call `heapFault`, which writes one line on stderr naming
+//    the operation, the block's address and size, and the function that
+//    did it, found as the out-of-memory stop finds it (heap.lsc,
+//    `siteTextOps`), then stops the program with SIGKILL. So `--no-traps`
+//    passes for a checked build. The count's top bit, the stack arena's
+//    provenance bit (runtime/heap.lsc, `countMask`), is masked off before
+//    the test for 0.
+// 4. Window widening, `widen:<seed>`: in `grow` right after it releases
+//    an old buffer that was shared, the window of an earlier race, and after one in 64
+//    releases that leave a buffer that holds others shared (its count
+//    still above 0 and a drops function at word 16; `sampledWidenMask`),
+//    the thread spins for a seeded pseudo-random time of up to
+//    `widenNanos()` (`widenOps`), so that a race that needs another
+//    thread's drop inside a window of a few microseconds gets a far wider
+//    one. The seed makes each spin's length, and which releases spin,
+//    reproducible, not the interleaving.
+//
+// `--plant-heap-bug <kind>`, for tests/compiler_lsc2_checked_heap.rs only
+// and in no usage line, adds a bug of that kind at the start of the
+// program's `main`, so the test sees each check fire (`plantHeapOps`).
+// Only a dev build (`--dev`) takes it (main.lsc), as it builds a real bug
+// even without `--checked-heap`.
+
+import codegen
+
+// A build's checked heap: `on` with `--checked-heap`; `widen` and `seed`
+// with `--checked-heap=widen:<seed>`; and the kind `--plant-heap-bug`
+// plants, or "".
+struct HeapCheck:
+  on: bool
+  widen: bool
+  seed: int
+  plant: str
+
+fn noHeapCheck() -> HeapCheck:
+  HeapCheck(on: false, widen: false, seed: 0, plant: "")
+
+// A build's words without `--checked-heap` and `--plant-heap-bug`, and
+// what they ask for.
+struct HeapCheckTaken:
+  rest: List<str>
+  heap: HeapCheck
+
+// The kinds `--plant-heap-bug` takes: a block released twice, a block
+// retained once it is freed, a block whose drops word is not a function,
+// a block never released, a freed block a list still holds, which a
+// push's `grow` copies and releases (`grow-freed`), and a block released
+// with a runtime unit's drop callback still set, which the stopgap heap
+// keeps (`kept-callback`; heap.lsc, `keptBlockOps`). Two kinds plant no
+// bug in `main` but break the borrowed locals' rules (borrow_fields.lsc;
+// tests/compiler_lsc2_borrow_reads.rs): `borrow-writes` borrows a field or
+// an element whatever its scope writes of the field or the list, and
+// `borrow-owned` releases a borrowed element at its scope's end as if it
+// held references of its own, as a moved, returned or captured one would
+// be.
+fn plantHeapKinds() -> List<str>:
+  [
+    "release-twice"
+    "retain-freed"
+    "bad-drops"
+    "leak"
+    "grow-freed"
+    "kept-callback"
+    "borrow-writes"
+    "borrow-owned"
+  ]
+
+// Whether `kind` is one that `plantHeapOps` plants in `main`, not one of
+// the element locals' (`plantHeapKinds`).
+fn plantsInMain(kind: str) -> bool:
+  kind != "" and kind != "borrow-writes" and kind != "borrow-owned"
+
+// `--checked-heap`, `--checked-heap=widen:<seed>` and `--plant-heap-bug
+// <kind>`, each once at most, anywhere among the words of lsc2's own build
+// (main.lsc) before `--`, as `--no-traps` is taken (no_traps.lsc,
+// `takeTraps`): the words from `--` on are the program's, kept as they
+// are (driver.lsc, `flagsEnd`).
+fn takeHeapCheck(given: List<str>) -> HeapCheckTaken | Usage:
+  end = flagsEnd(given)
+  mut rest: List<str> = []
+  let on = false
+  let widen = false
+  let seed = 0
+  let plant = ""
+  let i = 0
+  while i < given.length():
+    word = given.get(i) ?: ""
+    at = i
+    now i = i.add(1, saturate)
+    if at >= end:
+      now rest.push(word)
+    elif word == "--checked-heap" or word.startsWith("--checked-heap="):
+      if on: return Usage(message: "`--checked-heap` is given twice")
+      now on = true
+      if word.startsWith("--checked-heap="):
+        mode = word.slice(15, word.length()) ?: ""
+        if not mode.startsWith("widen:"):
+          return Usage(
+            message: f'`--checked-heap=` takes `widen:<seed>`, not `${mode}`, e.g. --checked-heap=widen:1'
+          )
+        parsed = int.parse(mode.slice(6, mode.length()) ?: "")
+        if parsed is ParseError:
+          return Usage(
+            message: f'`--checked-heap=widen:` takes a whole number as its seed, not `${mode.slice(6, mode.length()) ?: ""}`'
+          )
+        now widen = true
+        now seed = parsed
+    elif word == "--plant-heap-bug":
+      if plant != "": return Usage(message: "`--plant-heap-bug` is given twice")
+      now plant = given.get(i) ?: ""
+      now i = i.add(1, saturate)
+      if not plantHeapKinds().contains(plant):
+        return Usage(
+          message: f'`--plant-heap-bug` takes one of ${joinTexts(plantHeapKinds(), ", ")}, not `${plant}`'
+        )
+    else:
+      now rest.push(word)
+  HeapCheckTaken(rest: rest, heap: HeapCheck(on: on, widen: widen, seed: seed, plant: plant))
+
+// The poison: 0xDB in each of a word's eight bytes, as a signed word. Bit
+// 62 is set and bit 61 clear, so a poisoned count is never a data item's
+// (heap.lsc, `dataCount`); nor is it any live block's count, which counts
+// places and stays far below 2^62.
+fn poisonWord() -> int:
+  -2604246222170760229
+
+// A count word without its top bit, the stack arena's provenance bit
+// (runtime/heap.lsc, `countMask`).
+fn countBits() -> int:
+  9223372036854775807
+
+// The bytes of freed blocks the quarantine holds before the oldest goes
+// to a free list: 16 MiB, or a quarter of a `--memory` budget of `memory`
+// bytes where that is less.
+fn quarantineBytes(memory: int) -> int:
+  if memory != 0 and memory / 4 < 16777216: return memory / 4
+  16777216
+
+// The longest spin of window widening, in nanoseconds: about 50 µs.
+fn widenNanos() -> int:
+  50000
+
+// The mask of `widen`'s draw for a release that leaves a container
+// shared (heap.lsc, `checkedReleaseFrontOps`): one such release in 64
+// spins, as programs that share lists across tasks make many such
+// releases. `grow`'s spin after it releases an old buffer that was
+// shared, the window of that earlier race, passes 0: every one spins.
+fn sampledWidenMask() -> int:
+  63
+
+// The helpers a checked build adds after heap.lsc's own, by their offset
+// from `Lowering.helpers` (heap.lsc, `helperCount`).
+fn heapFaultHelper() -> int:
+  22
+
+fn widenHelper() -> int:
+  23
+
+// The heap cell's word (heap.lsc, `heapCell`) that holds the bytes of the
+// blocks in the quarantine: one of the two words a plain build's trims
+// alone otherwise use (heap.lsc, `trimMissesOffset`); a checked build
+// never trims.
+// `mem.taken()` leaves them out (lower_io.lsc, `lowerMemory`), as a
+// plain build would have taken those blocks again from its free lists
+// rather than bump new ones, so a program that checks its heap stays flat
+// sees the same under a checked heap. It is a word of the heap
+// cell, not of the quarantine's item, so that a program's own functions,
+// lowered before the helpers, can read it.
+fn quarantinedOffset() -> int:
+  24
+
+fn heapLeaksHelper() -> int:
+  24
+
+// The heap cell's word (heap.lsc, `heapCell`) that counts the blocks
+// live, the other of its two words a plain build's trims alone otherwise
+// use (heap.lsc, `trimSeenOffset`): `alloc` adds 1 for
+// each block it gives, and a release takes 1 for each block it frees
+// (`liveCountOps`). A block that a release keeps because its drop
+// callback is set stays counted, as the stopgap heap never frees it
+// (heap.lsc, `keptBlockOps`): a runtime unit's block released bare, which
+// is a leak, or an `Ed25519Key`'s buffer, which lsc2 keeps by design
+// (lower_ed25519.lsc, `ed25519Key`), one block a key. The leak check
+// reports it (`heapLeaksOps`).
+fn liveOffset() -> int:
+  32
+
+// Adds `delta` to the count of live blocks in one atomic step, with
+// values `scratch` and `scratch` + 1.
+fn liveCountOps(delta: int, scratch: int) -> List<codegen.Op>:
+  [
+    codegen.DataAddr(dst: scratch, index: heapCell())
+    codegen.Arith(dst: scratch, op: "+", a: scratch, b: codegen.Lit(value: liveOffset()))
+    codegen.AtomicUpdate(
+      dst: scratch.add(1, saturate)
+      op: "+"
+      addr: scratch
+      value: codegen.Lit(value: delta)
+      width: 8
+    )
+  ]
+
+// The names of the checked heap's data items in `Lowering.named`, which
+// no `rt.global` can take: the quarantine (its head and its tail), the
+// fault report's lock and line, and the widening's counter, each on a
+// cache line of its own.
+fn quarantineSymbol() -> str:
+  "lsc2 heap quarantine"
+
+fn faultLockSymbol() -> str:
+  "lsc2 heap fault lock"
+
+fn faultLineSymbol() -> str:
+  "lsc2 heap fault line"
+
+fn widenCounterSymbol() -> str:
+  "lsc2 heap widen counter"
+
+// The data item named `symbol` in `Lowering.named`, reserved the first
+// time with `text`'s bytes.
+fn namedText(mut l: Lowering, symbol: str, text: str) -> int:
+  if found := l.named.get(symbol): return found
+  at = dataIndex(l)
+  mut data = l.data
+  now l.data = []
+  now data.push(text.bytes())
+  now l.data = data
+  mut named = l.named
+  now l.named = Map<str, int>()
+  now named[symbol] = at
+  now l.named = named
+  at
+
+// The fixed pieces of the fault line (`heapFaultOps`).
+fn faultPieces() -> List<str>:
+  [
+    "lsc: checked heap: "
+    "retain of "
+    "release of "
+    "a freed block 0x"
+    "a block with no references 0x"
+    " ("
+    " bytes)"
+    " in "
+    "a block 0x"
+    " whose drops word 0x"
+    " is not code"
+  ]
+
+// Checks the count `old` that a count operation of `kind` (0 a retain, 1
+// a release) found on `buffer`: at the poison or at 0, it calls
+// `heapFault`, helper `fault`, which never returns; else it goes on at
+// label `ok`, which the caller places next. Value `scratch` is written;
+// label `bad` is placed here.
+fn countCheckOps(
+  old: codegen.Operand
+  buffer: codegen.Operand
+  kind: int
+  scratch: int
+  fault: int
+  ok: int
+  bad: int
+) -> List<codegen.Op>:
+  [
+    codegen.Compare(dst: scratch, op: "==", a: old, b: codegen.Lit(value: poisonWord()))
+    codegen.Branch(cond: scratch, label: bad, when: true)
+    codegen.Arith(dst: scratch, op: "&", a: old, b: codegen.Lit(value: countBits()))
+    codegen.Branch(cond: scratch, label: ok, when: true)
+    codegen.Place(label: bad)
+    codegen.Call(dst: scratch, callee: fault, args: [codegen.Lit(value: kind), buffer, old])
+  ]
+
+// What a release of a build needs to check (heap.lsc, `releaseOps` and
+// `lockedReleaseOps`): the quarantine's data item, or -1 in a plain build;
+// the bytes it holds at most (`quarantineBytes`); `heapFault`'s index, or
+// -1; and for the drops check (`dropsCheckOps`) the program's first
+// function, whose entry starts the code (heap.lsc, `StopPlace`), or -1
+// where the check is off; and whether `alloc` maps each block of 1 MiB or
+// more at its size class (`classes`: a growable heap), so that a freed
+// block of another size, one `extend` moved or one cut from the spare or
+// the spent reserve, is unmapped, not kept (heap.lsc, `largeReleaseOps`);
+// and `trim`'s index, which a release that lists a block counts its bytes
+// for and calls, or -1 where trims are off (heap.lsc, `trimCountOps`).
+struct FreeChecks:
+  quarantine: int
+  limit: int
+  fault: int
+  code: int
+  classes: bool
+  trim: int
+
+// The drops check: a checked release
+// that is about to call the drops function in value 1 of the buffer in
+// value 0 checks first that its address is in the program's code. Each
+// drops function lsc2 makes, or a runtime unit's own, comes after
+// `checks.code`: the program's first function (heap.lsc, `StopPlace`), or
+// `alloc` where the runtime is laid first (units.lsc, `runtimeLaidFirst`),
+// and
+// the data, whose first item is the heap cell, starts after the code in
+// an ELF executable and a Mach-O one alike (compiler/elf/elf.lsc,
+// compiler/macho/macho.lsc). A drops word outside those bounds, such as
+// a heap address, the poison or another stray word, calls `heapFault`
+// as kind 2, which never returns; else the release goes on at label
+// `sane`, placed here. Values 3 and 4 are scratch. The bound is the
+// code's, not the build's exact list of drops functions: that list
+// would have to include each runtime unit's made functions, which are
+// not known where the release is made.
+fn dropsCheckOps(checks: FreeChecks, bad: int, sane: int) -> List<codegen.Op>:
+  if checks.code < 0: return []
+  [
+    codegen.FuncAddr(dst: 3, callee: checks.code)
+    codegen.Arith(dst: 3, op: "-", a: 3, b: codegen.Lit(value: 16))
+    codegen.Compare(dst: 4, op: "<u", a: 1, b: 3)
+    codegen.Branch(cond: 4, label: bad, when: true)
+    codegen.DataAddr(dst: 3, index: heapCell())
+    codegen.Compare(dst: 4, op: "<u", a: 1, b: 3)
+    codegen.Branch(cond: 4, label: sane, when: true)
+    codegen.Place(label: bad)
+    codegen.Call(dst: 3, callee: checks.fault, args: [codegen.Lit(value: 2), 0, 1])
+    codegen.Place(label: sane)
+  ]
+
+// The values the checked free uses past a release's own (`checkedFreeOps`).
+fn checkedFreeValues() -> int:
+  3
+
+// The labels it uses.
+fn checkedFreeLabels() -> int:
+  8
+
+// The checked heap's free of the block in value 0, from `releaseOps` or
+// `lockedReleaseOps` once its drops function, if any, has run: it poisons
+// a block below 1 MiB, then, under the heap's lock (`locked`, the lock's
+// ops, empty in a program with one thread), puts it at the tail of the
+// quarantine and moves the oldest blocks to the free lists of their sizes
+// while the quarantine holds more than `limit` bytes; a block of 1 MiB or
+// more is unmapped at once, and gives its bytes back to a `--memory`
+// budget (heap.lsc, `returnedOffset`). Then it jumps to `freed`, where
+// the release gives the lock back. Values 1 to 4 are scratch, as in
+// `releaseOps`, value 2 the block's size; it uses the values from `first`
+// to `first` + 2 and the labels from `labels` to `labels` + 7.
+fn checkedFreeOps(
+  calls: SystemCalls
+  quarantine: int
+  limit: int
+  locked: List<codegen.Op>
+  first: int
+  labels: int
+  freed: int
+) -> List<codegen.Op>:
+  q = first
+  victim = first.add(1, saturate)
+  cursor = first.add(2, saturate)
+  locking = labels
+  fill = labels.add(1, saturate)
+  append = labels.add(2, saturate)
+  tailed = labels.add(3, saturate)
+  evict = labels.add(4, saturate)
+  popped = labels.add(5, saturate)
+  listed = labels.add(6, saturate)
+  unmap = labels.add(7, saturate)
+  poison = codegen.Lit(value: poisonWord())
+  // The block leaves the count of live blocks (`liveOffset`) first, with
+  // values 1 and 2.
+  counted = liveCountOps(-1, 1)
+  head: List<codegen.Op> = [
+    codegen.Load(dst: 2, addr: 0, offset: 8, width: 8, signed: false)
+    codegen.Arith(dst: 2, op: "+", a: 2, b: codegen.Lit(value: 55))
+    codegen.Arith(dst: 2, op: "&", a: 2, b: codegen.Lit(value: -16))
+    codegen.Compare(dst: 1, op: ">=u", a: 2, b: codegen.Lit(value: chunkBytes()))
+    codegen.Branch(cond: 1, label: locking, when: true)
+    // The poison, with no lock: the block is this release's alone. Its
+    // size is at least 48 bytes, a multiple of 16, so its data is a
+    // whole number of words, at least one.
+    codegen.Copy(dst: victim, src: poison)
+    codegen.Store(addr: 0, offset: 0, value: victim, width: 8)
+    codegen.Store(addr: 0, offset: 24, value: victim, width: 8)
+    codegen.Store(addr: 0, offset: 32, value: victim, width: 8)
+    codegen.Arith(dst: cursor, op: "+", a: 0, b: codegen.Lit(value: headerBytes()))
+    codegen.Arith(dst: 1, op: "+", a: 0, b: 2)
+    codegen.Place(label: fill)
+    codegen.Store(addr: cursor, offset: 0, value: victim, width: 8)
+    codegen.Arith(dst: cursor, op: "+", a: cursor, b: codegen.Lit(value: 8))
+    codegen.Compare(dst: 3, op: "<u", a: cursor, b: 1)
+    codegen.Branch(cond: 3, label: fill, when: true)
+    codegen.Place(label: locking)
+  ]
+  queued: List<codegen.Op> = [
+    codegen.Compare(dst: 1, op: ">=u", a: 2, b: codegen.Lit(value: chunkBytes()))
+    codegen.Branch(cond: 1, label: unmap, when: true)
+    // The block joins the quarantine's tail through its free link.
+    codegen.DataAddr(dst: q, index: quarantine)
+    codegen.Store(addr: 0, offset: 16, value: codegen.Lit(value: 0), width: 8)
+    codegen.Load(dst: 1, addr: q, offset: 8, width: 8, signed: false)
+    codegen.Branch(cond: 1, label: append, when: true)
+    codegen.Store(addr: q, offset: 0, value: 0, width: 8)
+    codegen.Jump(label: tailed)
+    codegen.Place(label: append)
+    codegen.Store(addr: 1, offset: 16, value: 0, width: 8)
+    codegen.Place(label: tailed)
+    codegen.Store(addr: q, offset: 8, value: 0, width: 8)
+    codegen.DataAddr(dst: 3, index: heapCell())
+    codegen.Load(dst: 1, addr: 3, offset: quarantinedOffset(), width: 8, signed: false)
+    codegen.Arith(dst: 1, op: "+", a: 1, b: 2)
+    codegen.Store(addr: 3, offset: quarantinedOffset(), value: 1, width: 8)
+    // While it holds more than its limit, the oldest block leaves its
+    // head for the free list of its size, as `releaseOps` lists a block;
+    // where mmap gives no table for the lists, that block stays out.
+    codegen.Place(label: evict)
+    codegen.DataAddr(dst: 3, index: heapCell())
+    codegen.Load(dst: 1, addr: 3, offset: quarantinedOffset(), width: 8, signed: false)
+    codegen.Compare(dst: 1, op: ">u", a: 1, b: codegen.Lit(value: limit))
+    codegen.Branch(cond: 1, label: freed, when: false)
+    codegen.Load(dst: victim, addr: q, offset: 0, width: 8, signed: false)
+    codegen.Load(dst: 1, addr: victim, offset: 16, width: 8, signed: false)
+    codegen.Store(addr: q, offset: 0, value: 1, width: 8)
+    codegen.Branch(cond: 1, label: popped, when: true)
+    codegen.Store(addr: q, offset: 8, value: codegen.Lit(value: 0), width: 8)
+    codegen.Place(label: popped)
+    codegen.Load(dst: 2, addr: victim, offset: 8, width: 8, signed: false)
+    codegen.Arith(dst: 2, op: "+", a: 2, b: codegen.Lit(value: 55))
+    codegen.Arith(dst: 2, op: "&", a: 2, b: codegen.Lit(value: -16))
+    codegen.Load(dst: 1, addr: 3, offset: quarantinedOffset(), width: 8, signed: false)
+    codegen.Arith(dst: 1, op: "-", a: 1, b: 2)
+    codegen.Store(addr: 3, offset: quarantinedOffset(), value: 1, width: 8)
+    codegen.Load(dst: 4, addr: 3, offset: 16, width: 8, signed: false)
+    codegen.Branch(cond: 4, label: listed, when: true)
+    codegen.Syscall(
+      dst: 4
+      number: calls.mmap
+      args: [
+        codegen.Lit(value: 0)
+        codegen.Lit(value: 524288)
+        codegen.Lit(value: 3)
+        codegen.Lit(value: calls.map_flags)
+        codegen.Lit(value: -1)
+        codegen.Lit(value: 0)
+      ]
+    )
+    codegen.Compare(dst: 1, op: ">=u", a: 4, b: codegen.Lit(value: -4095))
+    codegen.Branch(cond: 1, label: evict, when: true)
+    codegen.Store(addr: 3, offset: 16, value: 4, width: 8)
+    codegen.Place(label: listed)
+    codegen.Arith(dst: 1, op: ">>>", a: 2, b: codegen.Lit(value: 1))
+    codegen.Arith(dst: 3, op: "+", a: 4, b: 1)
+    codegen.Load(dst: 1, addr: 3, offset: 0, width: 8, signed: false)
+    codegen.Store(addr: victim, offset: 16, value: 1, width: 8)
+    codegen.Store(addr: 3, offset: 0, value: victim, width: 8)
+    codegen.Jump(label: evict)
+    // A block of 1 MiB or more: unmapped at once.
+    codegen.Place(label: unmap)
+    codegen.DataAddr(dst: 3, index: heapCell())
+    codegen.Load(dst: 4, addr: 3, offset: returnedOffset(), width: 8, signed: false)
+    codegen.Arith(dst: 4, op: "+", a: 4, b: 2)
+    codegen.Store(addr: 3, offset: returnedOffset(), value: 4, width: 8)
+    codegen.Syscall(dst: 1, number: calls.munmap, args: [0, 2])
+    codegen.Jump(label: freed)
+  ]
+  counted.concat(head).concat(locked).concat(queued)
+
+// The values `quarantineFlushOps` uses, from its `first` on.
+fn quarantineFlushValues() -> int:
+  5
+
+// The labels it uses.
+fn quarantineFlushLabels() -> int:
+  3
+
+// The part of a checked build's `alloc` that, where the heap has no block
+// for it, before `alloc`'s reclaim (heap.lsc, `reclaimOps`) and the stop,
+// moves every block in the quarantine to the free list of its size, so
+// that the quarantine never makes a program run out of memory that would
+// not otherwise: the reclaim then sees them. Value 1 holds the heap's
+// cell, as in `allocOps`; it uses the values from `first` to `first` + 4
+// and the labels from `labels` to `labels` + 2, and goes on past its last
+// op.
+fn quarantineFlushOps(
+  calls: SystemCalls
+  quarantine: int
+  first: int
+  labels: int
+) -> List<codegen.Op>:
+  q = first
+  victim = first.add(1, saturate)
+  scratch = first.add(2, saturate)
+  size = first.add(3, saturate)
+  slot = first.add(4, saturate)
+  next = labels
+  have = labels.add(1, saturate)
+  done = labels.add(2, saturate)
+  [
+    codegen.DataAddr(dst: q, index: quarantine)
+    codegen.Place(label: next)
+    codegen.Load(dst: victim, addr: q, offset: 0, width: 8, signed: false)
+    codegen.Branch(cond: victim, label: done, when: false)
+    codegen.Load(dst: scratch, addr: victim, offset: 16, width: 8, signed: false)
+    codegen.Store(addr: q, offset: 0, value: scratch, width: 8)
+    codegen.Load(dst: size, addr: victim, offset: 8, width: 8, signed: false)
+    codegen.Arith(dst: size, op: "+", a: size, b: codegen.Lit(value: 55))
+    codegen.Arith(dst: size, op: "&", a: size, b: codegen.Lit(value: -16))
+    codegen.Load(dst: slot, addr: 1, offset: 16, width: 8, signed: false)
+    codegen.Branch(cond: slot, label: have, when: true)
+    codegen.Syscall(
+      dst: slot
+      number: calls.mmap
+      args: [
+        codegen.Lit(value: 0)
+        codegen.Lit(value: 524288)
+        codegen.Lit(value: 3)
+        codegen.Lit(value: calls.map_flags)
+        codegen.Lit(value: -1)
+        codegen.Lit(value: 0)
+      ]
+    )
+    codegen.Compare(dst: scratch, op: ">=u", a: slot, b: codegen.Lit(value: -4095))
+    codegen.Branch(cond: scratch, label: next, when: true)
+    codegen.Store(addr: 1, offset: 16, value: slot, width: 8)
+    codegen.Place(label: have)
+    codegen.Arith(dst: scratch, op: ">>>", a: size, b: codegen.Lit(value: 1))
+    codegen.Arith(dst: slot, op: "+", a: slot, b: scratch)
+    codegen.Load(dst: scratch, addr: slot, offset: 0, width: 8, signed: false)
+    codegen.Store(addr: victim, offset: 16, value: scratch, width: 8)
+    codegen.Store(addr: slot, offset: 0, value: victim, width: 8)
+    codegen.Jump(label: next)
+    codegen.Place(label: done)
+    codegen.Store(addr: q, offset: 8, value: codegen.Lit(value: 0), width: 8)
+    codegen.Store(addr: 1, offset: quarantinedOffset(), value: codegen.Lit(value: 0), width: 8)
+  ]
+
+// The data items `heapFaultOps` reads: its lock, its line's buffer, and
+// each of `faultPieces()`, reserved in `l` the first time.
+struct FaultItems:
+  lock: int
+  line: int
+  pieces: List<int>
+
+fn faultItems(mut l: Lowering) -> FaultItems:
+  lock = namedZeros(mut l, faultLockSymbol(), 64)
+  line = namedZeros(mut l, faultLineSymbol(), 512)
+  mut pieces: List<int> = []
+  for piece in faultPieces():
+    now pieces.push(namedText(mut l, f'lsc2 heap fault: ${piece}', piece))
+  FaultItems(lock: lock, line: line, pieces: pieces)
+
+// Piece `n` of `faultPieces()` onto `heapFaultOps`' line: its buffer in
+// value 3, its bytes so far in value 4, with values 5 and 7 for scratch.
+fn pieceOps(items: FaultItems, n: int) -> List<codegen.Op>:
+  text = faultPieces().get(n) ?: ""
+  [
+    codegen.DataAddr(dst: 7, index: items.pieces.get(n) ?: 0)
+    codegen.Arith(dst: 5, op: "+", a: 3, b: 4)
+    codegen.CopyBytes(to: 5, from: 7, bytes: codegen.Lit(value: text.length()))
+    codegen.Arith(dst: 4, op: "+", a: 4, b: codegen.Lit(value: text.length()))
+  ]
+
+// `heapFault(kind, buffer, old)`: the checked heap's stop, which never
+// returns, for a count operation of `kind` (0 a retain, 1 a release) that
+// found count `old` on `buffer`: the poison, or 0 (`countCheckOps`); or,
+// as kind 2, for a release that found drops word `old` on `buffer`
+// outside the code (`dropsCheckOps`). It writes one line on stderr, as
+// `lsc: checked heap: retain of a freed block 0x00007f0012345670 (48 bytes) in main (prog.lsc:3)`,
+// or for kind 2 `release of a block 0x… (8 bytes) whose drops word 0x… is not code in …`,
+// then sends itself SIGKILL, again should that return, as the heap's
+// out-of-memory stop ends (heap.lsc, `allocOps`). The size is the block's
+// capacity word. The place is the function that called the count
+// operation, found as the out-of-memory stop finds it (heap.lsc,
+// `siteTextOps`): for an inline count, the function itself; for a
+// release, the function that called `release`. Where none is found, or
+// the program records no places (`StopPlace`), the line ends after the
+// size. One thread at a time writes it: a second fault waits on the
+// lock, spinning, until the first one's SIGKILL ends the program.
+fn heapFaultOps(
+  index: int
+  labels: int
+  calls: SystemCalls
+  items: FaultItems
+  place: StopPlace
+  alloc: int
+) -> HelperOps:
+  // 0: kind; 1: buffer; 2: the count found; 3: the line's buffer; 4: its
+  // bytes so far; 5 and 6: scratch; 7: a piece's address; 8 to 15: the
+  // place's search (`siteTextOps`), which leaves the place's text in 13
+  // and its length in 14.
+  out = 3
+  at = 4
+  scratch = 5
+  digit = 6
+  piece = 7
+  site = 8
+  text = site.add(5, saturate)
+  length = site.add(6, saturate)
+  go = labels
+  wait = labels.add(1, saturate)
+  released = labels.add(2, saturate)
+  freed = labels.add(3, saturate)
+  digits = labels.add(4, saturate)
+  plain = labels.add(5, saturate)
+  again = labels.add(6, saturate)
+  roomy = labels.add(7, saturate)
+  unreferenced = labels.add(8, saturate)
+  // Label 9 is the capacity's loop, and the place's search takes the
+  // labels from 10 (`siteTextOps`).
+  dropped = labels.add(10.add(siteTextLabels(), saturate), saturate)
+  sized = labels.add(11.add(siteTextLabels(), saturate), saturate)
+  let mut ops: List<codegen.Op> = [
+    codegen.Enter(index: index, params: 3, values: 16, kept: 16, noinline: true)
+    codegen.DataAddr(dst: scratch, index: items.lock)
+    codegen.AtomicUpdate(
+      dst: digit
+      op: "swap"
+      addr: scratch
+      value: codegen.Lit(value: 1)
+      width: 8
+    )
+    codegen.Branch(cond: digit, label: go, when: false)
+    codegen.Place(label: wait)
+    codegen.Asm(lines: [calls.spin_hint], uses: [], results: [], clobbers: [])
+    codegen.Jump(label: wait)
+    codegen.Place(label: go)
+    codegen.DataAddr(dst: out, index: items.line)
+    codegen.Copy(dst: at, src: codegen.Lit(value: 0))
+  ]
+  now ops = ops.concat(pieceOps(items, 0))
+  now ops.push(codegen.Branch(cond: 0, label: released, when: true))
+  now ops = ops.concat(pieceOps(items, 1))
+  now ops.push(codegen.Jump(label: freed))
+  now ops.push(codegen.Place(label: released))
+  now ops = ops.concat(pieceOps(items, 2))
+  now ops.push(codegen.Place(label: freed))
+  now ops.push(codegen.Compare(dst: scratch, op: "==", a: 0, b: codegen.Lit(value: 2)))
+  now ops.push(codegen.Branch(cond: scratch, label: dropped, when: true))
+  now ops.push(codegen.Compare(dst: scratch, op: "==", a: 2, b: codegen.Lit(value: poisonWord())))
+  now ops.push(codegen.Branch(cond: scratch, label: unreferenced, when: false))
+  now ops = ops.concat(pieceOps(items, 3))
+  now ops.push(codegen.Jump(label: digits))
+  now ops.push(codegen.Place(label: dropped))
+  now ops = ops.concat(pieceOps(items, 8))
+  now ops.push(codegen.Jump(label: digits))
+  now ops.push(codegen.Place(label: unreferenced))
+  now ops = ops.concat(pieceOps(items, 4))
+  // The address in 16 hex digits.
+  now ops.push(codegen.Place(label: digits))
+  now ops = ops.concat(hexWordOps(1))
+  now ops = ops.concat(pieceOps(items, 5))
+  // The capacity in decimal: its digits from the line's last 24 bytes
+  // down, then onto the line, as heap.lsc's `textOps` writes a number.
+  count_loop = labels.add(9, saturate)
+  decimal: List<codegen.Op> = [
+    codegen.Load(dst: digit, addr: 1, offset: 8, width: 8, signed: false)
+    codegen.Arith(dst: piece, op: "+", a: out, b: codegen.Lit(value: 512))
+    codegen.Place(label: count_loop)
+    codegen.Arith(dst: scratch, op: "%u", a: digit, b: codegen.Lit(value: 10))
+    codegen.Arith(dst: scratch, op: "+", a: scratch, b: codegen.Lit(value: 48))
+    codegen.Arith(dst: piece, op: "-", a: piece, b: codegen.Lit(value: 1))
+    codegen.Store(addr: piece, offset: 0, value: scratch, width: 1)
+    codegen.Arith(dst: digit, op: "/u", a: digit, b: codegen.Lit(value: 10))
+    codegen.Branch(cond: digit, label: count_loop, when: true)
+    codegen.Arith(dst: digit, op: "+", a: out, b: codegen.Lit(value: 512))
+    codegen.Arith(dst: digit, op: "-", a: digit, b: piece)
+    codegen.Arith(dst: scratch, op: "+", a: out, b: at)
+    codegen.CopyBytes(to: scratch, from: piece, bytes: digit)
+    codegen.Arith(dst: at, op: "+", a: at, b: digit)
+  ]
+  now ops = ops.concat(decimal)
+  now ops = ops.concat(pieceOps(items, 6))
+  // A bad drops word, after the size: ` whose drops word 0x`, the word in
+  // 16 hex digits, and ` is not code`.
+  now ops.push(codegen.Compare(dst: scratch, op: "==", a: 0, b: codegen.Lit(value: 2)))
+  now ops.push(codegen.Branch(cond: scratch, label: sized, when: false))
+  now ops = ops.concat(pieceOps(items, 9))
+  now ops = ops.concat(hexWordOps(2))
+  now ops = ops.concat(pieceOps(items, 10))
+  now ops.push(codegen.Place(label: sized))
+  // The place, where the program records places: ` in ` and its text, cut
+  // to the room the line has left before its line feed.
+  if place.table >= 0:
+    now ops = ops.concat(siteTextOps(place, alloc, site, labels.add(10, saturate), plain, 3, false))
+    now ops = ops.concat(pieceOps(items, 7))
+    room: List<codegen.Op> = [
+      codegen.Arith(dst: scratch, op: "-", a: codegen.Lit(value: 511), b: at)
+      codegen.Compare(dst: digit, op: ">u", a: length, b: scratch)
+      codegen.Branch(cond: digit, label: roomy, when: false)
+      codegen.Copy(dst: length, src: scratch)
+      codegen.Place(label: roomy)
+      codegen.Arith(dst: scratch, op: "+", a: out, b: at)
+      codegen.CopyBytes(to: scratch, from: text, bytes: length)
+      codegen.Arith(dst: at, op: "+", a: at, b: length)
+    ]
+    now ops = ops.concat(room)
+  ending: List<codegen.Op> = [
+    codegen.Place(label: plain)
+    codegen.Arith(dst: scratch, op: "+", a: out, b: at)
+    codegen.Store(addr: scratch, offset: 0, value: codegen.Lit(value: 10), width: 1)
+    codegen.Arith(dst: at, op: "+", a: at, b: codegen.Lit(value: 1))
+    codegen.Syscall(dst: scratch, number: calls.write, args: [codegen.Lit(value: 2), out, at])
+    codegen.Place(label: again)
+    codegen.Syscall(dst: scratch, number: calls.getpid, args: [])
+    codegen.Syscall(dst: scratch, number: calls.kill, args: killArgs(calls, scratch))
+    codegen.Jump(label: again)
+  ]
+  now ops = ops.concat(ending)
+  HelperOps(ops: ops, labels: 12.add(siteTextLabels(), saturate))
+
+// Value `value` onto `heapFaultOps`' line in 16 hex digits: its buffer in
+// value 3, its bytes so far in value 4, with values 5 to 7 for scratch.
+fn hexWordOps(value: int) -> List<codegen.Op>:
+  out = 3
+  at = 4
+  scratch = 5
+  digit = 6
+  piece = 7
+  mut ops: List<codegen.Op> = [
+    codegen.DataAddr(dst: piece, index: hexData())
+    codegen.Arith(dst: scratch, op: "+", a: out, b: at)
+  ]
+  let nibble = 0
+  while nibble < 16:
+    shift = 60 - nibble * 4
+    now ops.push(codegen.Arith(dst: digit, op: ">>>", a: value, b: codegen.Lit(value: shift)))
+    now ops.push(codegen.Arith(dst: digit, op: "&", a: digit, b: codegen.Lit(value: 15)))
+    now ops.push(codegen.Arith(dst: digit, op: "+", a: digit, b: piece))
+    now ops.push(codegen.Load(dst: digit, addr: digit, offset: 0, width: 1, signed: false))
+    now ops.push(codegen.Store(addr: scratch, offset: nibble, value: digit, width: 1))
+    now nibble = nibble + 1
+  now ops.push(codegen.Arith(dst: at, op: "+", a: at, b: codegen.Lit(value: 16)))
+  ops
+
+// clock_gettime(2)'s number on `target`'s Linux, or 0 where the widening
+// reads no clock by system call: macOS reads arm64's virtual count, and
+// bare metal only spins.
+fn clockCall(target: str) -> int:
+  if target == "x86_64-linux": return 228
+  if target == "arm64-linux": return 113
+  0
+
+// For `widenOps`: CLOCK_MONOTONIC by system call `number`, into the two
+// words at value 3's address, as nanoseconds into value `dst`, with value
+// `scratch`; value 2 takes the call's answer.
+fn clockReadOps(number: int, dst: int, scratch: int) -> List<codegen.Op>:
+  [
+    codegen.Syscall(dst: 2, number: number, args: [codegen.Lit(value: 1), 3])
+    codegen.Load(dst: dst, addr: 3, offset: 0, width: 8, signed: false)
+    codegen.Arith(dst: dst, op: "*", a: dst, b: codegen.Lit(value: 1000000000))
+    codegen.Load(dst: scratch, addr: 3, offset: 8, width: 8, signed: false)
+    codegen.Arith(dst: dst, op: "+", a: dst, b: scratch)
+  ]
+
+// `widen(mask)`: window widening's spin (`--checked-heap=widen:<seed>`).
+// It draws the next number of a global counter, which every thread adds 1
+// to in one atomic step, and mixes it with the build's seed through
+// splitmix64. Where the mix's bits from 32 up, and `mask`, have no bit in
+// common, it spins for the mix's remainder by `widenNanos()` + 1
+// nanoseconds (`mask` 0: every call spins), else it returns at once: on Linux by CLOCK_MONOTONIC, read by system call between
+// spin-wait hints; on macOS by arm64's virtual count, which ticks at 24
+// MHz on Apple's chips (125 ns for 3 ticks); on bare metal, a hint per 32
+// nanoseconds, a rough guess. A seed gives the same spins in the same
+// order of draws.
+fn widenOps(
+  index: int
+  labels: int
+  calls: SystemCalls
+  target: str
+  counter: int
+  seed: int
+) -> HelperOps:
+  spin = labels
+  done = labels.add(1, saturate)
+  // 0: the mask; 1: the draw, then the spin's length; 2: scratch; 3: the
+  // clock's two words; 4 to 7: the start and the clock; 8: the counter's
+  // address.
+  let mut ops: List<codegen.Op> = [
+    codegen.Enter(index: index, params: 1, values: 9, kept: 9, noinline: true)
+    codegen.DataAddr(dst: 8, index: counter)
+    codegen.AtomicUpdate(dst: 1, op: "+", addr: 8, value: codegen.Lit(value: 1), width: 8)
+    codegen.Arith(dst: 1, op: "*", a: 1, b: codegen.Lit(value: -7046029254386353131))
+    codegen.Arith(dst: 1, op: "+", a: 1, b: codegen.Lit(value: seed))
+    codegen.Arith(dst: 2, op: ">>>", a: 1, b: codegen.Lit(value: 30))
+    codegen.Arith(dst: 1, op: "^", a: 1, b: 2)
+    codegen.Arith(dst: 1, op: "*", a: 1, b: codegen.Lit(value: -4658895280553007687))
+    codegen.Arith(dst: 2, op: ">>>", a: 1, b: codegen.Lit(value: 27))
+    codegen.Arith(dst: 1, op: "^", a: 1, b: 2)
+    codegen.Arith(dst: 1, op: "*", a: 1, b: codegen.Lit(value: -7723592293110705685))
+    codegen.Arith(dst: 2, op: ">>>", a: 1, b: codegen.Lit(value: 31))
+    codegen.Arith(dst: 1, op: "^", a: 1, b: 2)
+    // A draw whose bits from 32 up meet the mask spins; the others return.
+    codegen.Arith(dst: 2, op: ">>>", a: 1, b: codegen.Lit(value: 32))
+    codegen.Arith(dst: 2, op: "&", a: 2, b: 0)
+    codegen.Branch(cond: 2, label: done, when: true)
+    codegen.Arith(dst: 1, op: "%u", a: 1, b: codegen.Lit(value: widenNanos().add(1, saturate)))
+  ]
+  hint = codegen.Asm(lines: [calls.spin_hint], uses: [], results: [], clobbers: [])
+  clock_call = clockCall(target)
+  if clock_call > 0:
+    now ops.push(codegen.FrameAddr(dst: 3, at: 0, words: 2))
+    now ops = ops.concat(clockReadOps(clock_call, 4, 5))
+    now ops.push(codegen.Place(label: spin))
+    now ops.push(hint)
+    now ops = ops.concat(clockReadOps(clock_call, 6, 7))
+    now ops.push(codegen.Arith(dst: 6, op: "-", a: 6, b: 4))
+    now ops.push(codegen.Compare(dst: 7, op: "<u", a: 6, b: 1))
+    now ops.push(codegen.Branch(cond: 7, label: spin, when: true))
+  elif target == "arm64-macos":
+    count = codegen.Asm(
+      lines: ["mrs x0, cntvct_el0"]
+      uses: []
+      results: [codegen.AsmResult(dst: 6, register: "x0")]
+      clobbers: []
+    )
+    now ops.push(codegen.Arith(dst: 1, op: "*", a: 1, b: codegen.Lit(value: 3)))
+    now ops.push(codegen.Arith(dst: 1, op: "/u", a: 1, b: codegen.Lit(value: 125)))
+    start = codegen.Asm(
+      lines: ["mrs x0, cntvct_el0"]
+      uses: []
+      results: [codegen.AsmResult(dst: 4, register: "x0")]
+      clobbers: []
+    )
+    now ops.push(start)
+    now ops.push(codegen.Place(label: spin))
+    now ops.push(hint)
+    now ops.push(count)
+    now ops.push(codegen.Arith(dst: 6, op: "-", a: 6, b: 4))
+    now ops.push(codegen.Compare(dst: 7, op: "<u", a: 6, b: 1))
+    now ops.push(codegen.Branch(cond: 7, label: spin, when: true))
+  else:
+    now ops.push(codegen.Arith(dst: 1, op: ">>>", a: 1, b: codegen.Lit(value: 5)))
+    now ops.push(codegen.Place(label: spin))
+    now ops.push(codegen.Branch(cond: 1, label: done, when: false))
+    now ops.push(hint)
+    now ops.push(codegen.Arith(dst: 1, op: "-", a: 1, b: codegen.Lit(value: 1)))
+    now ops.push(codegen.Jump(label: spin))
+  now ops.push(codegen.Place(label: done))
+  now ops.push(codegen.Return(value: codegen.Lit(value: 0)))
+  HelperOps(ops: ops, labels: 2)
+
+// `heapLeaks()`: the leak check's report, which a scheduled program's
+// start calls once the scheduler has run every task (heap.lsc,
+// `startRest`): one line on stderr, `heap: <n> blocks live`, where
+// `n` counts the blocks `alloc` gave that no release freed, a block kept
+// for its drop callback among them (`liveOffset`). A program that
+// releases all it made, and makes no `Ed25519Key`, prints `heap: 0 blocks
+// live`, so a test can expect that line. `n` is signed: below 0 says the
+// count itself is wrong. The line is built in the fault line's buffer,
+// which no fault uses then.
+fn heapLeaksOps(
+  index: int
+  labels: int
+  calls: SystemCalls
+  line: int
+  head: int
+  tail: int
+) -> HelperOps:
+  // 0: the line's buffer; 1: its bytes so far; 2: the count; 3: scratch;
+  // 4: a piece's address; 5: the digits' cursor, from the buffer's end
+  // down.
+  digits = labels
+  positive = labels.add(1, saturate)
+  ops: List<codegen.Op> = [
+    codegen.Enter(index: index, params: 0, values: 6, kept: 6, noinline: true)
+    codegen.DataAddr(dst: 0, index: line)
+    codegen.DataAddr(dst: 4, index: head)
+    codegen.CopyBytes(to: 0, from: 4, bytes: codegen.Lit(value: 6))
+    codegen.Copy(dst: 1, src: codegen.Lit(value: 6))
+    codegen.DataAddr(dst: 3, index: heapCell())
+    codegen.Load(dst: 2, addr: 3, offset: liveOffset(), width: 8, signed: false)
+    codegen.Compare(dst: 3, op: "<", a: 2, b: codegen.Lit(value: 0))
+    codegen.Branch(cond: 3, label: positive, when: false)
+    codegen.Arith(dst: 2, op: "-", a: codegen.Lit(value: 0), b: 2)
+    codegen.Store(addr: 0, offset: 6, value: codegen.Lit(value: 45), width: 1)
+    codegen.Copy(dst: 1, src: codegen.Lit(value: 7))
+    codegen.Place(label: positive)
+    codegen.Arith(dst: 5, op: "+", a: 0, b: codegen.Lit(value: 512))
+    codegen.Place(label: digits)
+    codegen.Arith(dst: 3, op: "%u", a: 2, b: codegen.Lit(value: 10))
+    codegen.Arith(dst: 3, op: "+", a: 3, b: codegen.Lit(value: 48))
+    codegen.Arith(dst: 5, op: "-", a: 5, b: codegen.Lit(value: 1))
+    codegen.Store(addr: 5, offset: 0, value: 3, width: 1)
+    codegen.Arith(dst: 2, op: "/u", a: 2, b: codegen.Lit(value: 10))
+    codegen.Branch(cond: 2, label: digits, when: true)
+    codegen.Arith(dst: 2, op: "+", a: 0, b: codegen.Lit(value: 512))
+    codegen.Arith(dst: 2, op: "-", a: 2, b: 5)
+    codegen.Arith(dst: 3, op: "+", a: 0, b: 1)
+    codegen.CopyBytes(to: 3, from: 5, bytes: 2)
+    codegen.Arith(dst: 1, op: "+", a: 1, b: 2)
+    codegen.DataAddr(dst: 4, index: tail)
+    codegen.Arith(dst: 3, op: "+", a: 0, b: 1)
+    codegen.CopyBytes(to: 3, from: 4, bytes: codegen.Lit(value: 13))
+    codegen.Arith(dst: 1, op: "+", a: 1, b: codegen.Lit(value: 13))
+    codegen.Syscall(dst: 3, number: calls.write, args: [codegen.Lit(value: 2), 0, 1])
+    codegen.Return(value: codegen.Lit(value: 0))
+  ]
+  HelperOps(ops: ops, labels: 2)
+
+// The checked heap's helpers, after heap.lsc's own at `first`
+// (`heapFaultHelper`, `widenHelper`). A build without `widen:` gets a
+// `widen` that returns at once, which nothing calls.
+fn addCheckedHelpers(mut l: Lowering, first: int, calls: SystemCalls, place: StopPlace):
+  items = faultItems(mut l)
+  alloc = first.add(allocHelper(), saturate)
+  addOps(
+    mut l
+    heapFaultOps(first.add(heapFaultHelper(), saturate), l.labels, calls, items, place, alloc)
+  )
+  widen_at = first.add(widenHelper(), saturate)
+  if l.budgets.heap.widen:
+    counter = namedZeros(mut l, widenCounterSymbol(), 64)
+    addOps(mut l, widenOps(widen_at, l.labels, calls, l.target, counter, l.budgets.heap.seed))
+  else:
+    returned: List<codegen.Op> = [
+      codegen.Enter(index: widen_at, params: 1, values: 1, kept: 1, noinline: true)
+      codegen.Return(value: codegen.Lit(value: 0))
+    ]
+    addOps(mut l, HelperOps(ops: returned, labels: 0))
+  head = namedText(mut l, "lsc2 heap leaks: head", "heap: ")
+  tail = namedText(mut l, "lsc2 heap leaks: tail", " blocks live\n")
+  leaks = heapLeaksOps(
+    first.add(heapLeaksHelper(), saturate)
+    l.labels
+    calls
+    items.line
+    head
+    tail
+  )
+  addOps(mut l, leaks)
+
+// `--plant-heap-bug <kind>`'s bug, at the start of `main`'s body
+// (lower.lsc): a block of 8 bytes from `alloc`, released, then released
+// again (`release-twice`) or retained (`retain-freed`), the retain
+// written as `countBuffer` writes one; or given the poison as its drops
+// word, then released (`bad-drops`); or never released (`leak`); or given
+// a drop callback word, which nothing calls, then released
+// (`kept-callback`), as a runtime unit that released a block with its
+// callback still set did (an `fs.list` bug once). So each check sees its own
+// kind of bug in the program's own function.
+fn plantHeapOps(mut l: Lowering):
+  kind = l.budgets.heap.plant
+  if not plantsInMain(kind): return
+  mark = l.values
+  block = now l.value()
+  done = now l.value()
+  now l.add(
+    codegen.Call(
+      dst: block
+      callee: l.helpers.add(allocHelper(), saturate)
+      args: [codegen.Lit(value: 8)]
+    )
+  )
+  if kind == "leak":
+    now l.release(mark)
+    return
+  release_it = l.helpers.add(releaseHelper(), saturate)
+  // A list whose buffer is the freed block, in a second block's bytes: its
+  // push's `grow` finds the poisoned count, so `growRest` copies the list
+  // and releases the old buffer, which `heapFault` names in `main` across
+  // `release`, `growRest` and `grow`'s front (`siteTextOps`, 3 frames).
+  if kind == "grow-freed":
+    now l.add(codegen.Call(dst: done, callee: release_it, args: [block]))
+    holder = now l.value()
+    list = now l.value()
+    now l.add(
+      codegen.Call(
+        dst: holder
+        callee: l.helpers.add(allocHelper(), saturate)
+        args: [codegen.Lit(value: 16)]
+      )
+    )
+    now l.add(codegen.Arith(dst: list, op: "+", a: holder, b: codegen.Lit(value: headerBytes())))
+    now l.add(codegen.Store(addr: list, offset: 0, value: block, width: 8))
+    now l.add(codegen.Store(addr: list, offset: 8, value: codegen.Lit(value: 0), width: 8))
+    now l.add(
+      codegen.Call(
+        dst: done
+        callee: l.helpers.add(growHelper(), saturate)
+        args: [list, codegen.Lit(value: 8), codegen.Lit(value: 1)]
+      )
+    )
+    now l.release(mark)
+    return
+  if kind == "bad-drops":
+    now l.add(
+      codegen.Store(addr: block, offset: 16, value: codegen.Lit(value: poisonWord()), width: 8)
+    )
+  if kind == "kept-callback":
+    now l.add(codegen.Store(addr: block, offset: 24, value: codegen.Lit(value: 1), width: 8))
+  release = l.helpers.add(releaseHelper(), saturate)
+  now l.add(codegen.Call(dst: done, callee: release, args: [block]))
+  if kind == "release-twice":
+    now l.add(codegen.Call(dst: done, callee: release, args: [block]))
+  elif kind == "retain-freed":
+    countBuffer(mut l, block, 1)
+  now l.release(mark)

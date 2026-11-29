@@ -1,0 +1,623 @@
+// DEFLATE encoding (RFC 1951): zlib's LZ77 parse at each of its levels
+// (hash chains over the last 32 KiB, greedy matching at levels 1 to 3 and
+// lazy matching at 4 to 9, with zlib's chain lengths), then each run of
+// up to 16383 symbols as a stored, fixed or dynamic block, whichever is
+// shortest. The output is a function of the input and the level alone, the
+// same on every target and in every run.
+
+// A byte offset into Bytes, which hold at most 2^31 - 1 bytes.
+type Offset = int in 0..2147483647
+
+// An offset in the encoder's loops: a uint32, which node holds as a number
+// where it would hold an `int` as a bigint, and which an offset plus a
+// match length cannot overflow.
+type Pos = uint32 in 0..2147483647
+
+// zlib's parameters of a level (deflate.c, `configuration_table`): stop
+// looking at a match of `nice` bytes, look for a lazy match only after one
+// shorter than `lazy`, follow at most `chain` candidates, and a quarter of
+// them after a match of `good` bytes.
+struct Plan:
+  good: uint32 in 0..258
+  lazy: uint32 in 0..258
+  nice: uint32 in 3..258
+  chain: uint32 in 1..4096
+  slow: bool
+
+fn planOf(level: int) -> Plan:
+  if level:
+    | == 1: Plan(good: 4, lazy: 4, nice: 8, chain: 4, slow: false)
+    | == 2: Plan(good: 4, lazy: 5, nice: 16, chain: 8, slow: false)
+    | == 3: Plan(good: 4, lazy: 6, nice: 32, chain: 32, slow: false)
+    | == 4: Plan(good: 4, lazy: 4, nice: 16, chain: 16, slow: true)
+    | == 5: Plan(good: 8, lazy: 16, nice: 32, chain: 32, slow: true)
+    | == 6: Plan(good: 8, lazy: 16, nice: 128, chain: 128, slow: true)
+    | == 7: Plan(good: 8, lazy: 32, nice: 128, chain: 256, slow: true)
+    | == 8: Plan(good: 32, lazy: 128, nice: 258, chain: 1024, slow: true)
+    | else: Plan(good: 32, lazy: 258, nice: 258, chain: 4096, slow: true)
+
+// The most symbols a block holds (zlib's lit_bufsize - 1 at memLevel 8).
+fn blockSymbols() -> int:
+  16383
+
+// The length code, 0 to 28, of each match length 0 to 258 (3 and up are
+// used), as zlib's _length_code.
+fn lengthCodes() -> List<int32>:
+  extra = lengthExtra()
+  mut codes: List<int32> = [0, 0, 0]
+  let code = 0
+  while code < 28:
+    count = 1.shiftLeft(int(extra.get(code) ?: 0), wrap)
+    let k = 0
+    while k < count:
+      now codes.push(int32(code))
+      now k = k + 1
+    now code = code + 1
+  // 258 has a code of its own, though 227 plus 31 would also give it.
+  if codes.length() > 258:
+    now codes[258] = 28
+  codes
+
+// The distance code, 0 to 29, of a distance: `table[d - 1]` for d up to
+// 256, else `table[256 + (d - 1) / 128]`, as zlib's _dist_code.
+fn distanceCodes() -> List<int32>:
+  extra = distanceExtra()
+  mut codes: List<int32> = []
+  let code = 0
+  while code < 16:
+    count = 1.shiftLeft(int(extra.get(code) ?: 0), wrap)
+    let k = 0
+    while k < count:
+      now codes.push(int32(code))
+      now k = k + 1
+    now code = code + 1
+  // Distances 257 and up are looked up by (d - 1) / 128, which is 2 for
+  // the first of them: entries 256 and 257 are never read.
+  now codes.push(0)
+  now codes.push(0)
+  while code < 30:
+    count = 1.shiftLeft(int(extra.get(code) ?: 0) - 7, wrap)
+    let k = 0
+    while k < count:
+      now codes.push(int32(code))
+      now k = k + 1
+    now code = code + 1
+  codes
+
+fn distanceCode(codes: List<int32>, distance: int32) -> int32:
+  if distance <= 256: return codes.get(int(distance) - 1) ?: 0
+  codes.get(int(distance.sub(1, wrap).shiftRight(7)) + 256) ?: 0
+
+// The hash chains: the head of each hash, then the link of each position
+// mod 32768, each the last earlier position with the same hash, or -1. A
+// hash has 9 to 15 bits, enough for the input: zlib's 15 for 16 KiB and
+// up, fewer for less, so a short input does not fill 64 Ki entries.
+struct Chains:
+  shift: int32 in 3..5
+  mask: uint32
+  heads: int32 in 512..32768
+
+fn chainsFor(n: Pos) -> Chains:
+  let bits: int32 in 9..15 = 9
+  while bits < 15 and 1.to(uint32, wrap).shiftLeft(bits, wrap) < n:
+    now bits = bits + 1
+  heads = 1.to(int32, wrap).shiftLeft(bits, wrap).max(512).min(32768)
+  Chains(shift: (bits + 2) / 3, mask: uint32(heads - 1), heads: heads)
+
+// `count` copies of `value` after `list`'s elements.
+fn fill(mut list: List<int32>, count: int, value: int32):
+  let i: int32 = 0
+  while int(i) < count:
+    now list.push(value)
+    now i = i.add(1, wrap)
+
+// Inserts the string at `at` into the hash chains and gives the chain's
+// old head: the last earlier string whose three bytes hash the same, or
+// -1. The hash is zlib's UPDATE_HASH three times.
+fn insert(data: Bytes, mut chains: List<int32>, at: Pos, shape: Chains) -> int32:
+  a = uint32(data.get(int(at)) ?: 0)
+  b = uint32(data.get(int(at + 1)) ?: 0)
+  c = uint32(data.get(int(at + 2)) ?: 0)
+  shift = shape.shift
+  h = int(
+    a.shiftLeft(
+      shift.add(shift, wrap)
+      wrap
+    ).bitXor(b.shiftLeft(shift, wrap)).bitXor(c).bitAnd(shape.mask)
+  )
+  slot = int(at.bitAnd(32767)) + int(shape.heads)
+  old = chains.get(h) ?: -1
+  if h < chains.length(): now chains[h] = int32(at)
+  if slot < chains.length(): now chains[slot] = old
+  old
+
+// The longest match for the bytes at `at` among the candidates on the
+// chain from `candidate`, longer than `shortest`: its length times 65536
+// plus its distance, or 0 when none is longer. zlib's longest_match, with
+// a window of 32767 bytes behind `at`.
+fn longestMatch(
+  data: Bytes
+  chains: List<int32>
+  heads: int32 in 512..32768
+  at: Pos
+  candidate: Pos
+  shortest: uint32 in 0..258
+  plan: Plan
+  n: Pos
+) -> int32:
+  most = n.sub(at, wrap).min(258)
+  nice = plan.nice.min(most)
+  let chain = plan.chain
+  if shortest >= plan.good: now chain = chain / 4
+  let best: uint32 in 0..258 = shortest
+  let found: uint32 in 0..32767 = 0
+  let c: Pos = candidate
+  while best < most:
+    d = at.sub(c, wrap)
+    if d == 0 or d > 32767: break
+    if (
+      (data.get(int(c + best)) ?: 0) == (data.get(int(at + best)) ?: 0)
+      and (data.get(int(c)) ?: 0) == (data.get(int(at)) ?: 0)
+      and (data.get(int(c + 1)) ?: 0) == (data.get(int(at + 1)) ?: 0)
+    ):
+      let length: uint32 in 2..258 = 2
+      while length < most and (data.get(int(c + length)) ?: 0) == (data.get(int(at + length)) ?: 0):
+        now length = length + 1
+      if length > best:
+        now best = length
+        now found = d
+        if length >= nice: break
+    if chain <= 1: break
+    now chain = chain - 1
+    next = chains.get(int(c.bitAnd(32767)) + int(heads)) ?: -1
+    if next < 0: break
+    now c = uint32(next)
+  if found == 0: return 0
+  int32(best * 65536 + found)
+
+// A deflate stream's bits in order: `acc` holds `count` of them, fewer
+// than 8 between calls, below the ones already in `out`.
+struct Bits:
+  acc: uint32
+  count: int32
+
+// `value`'s low `count` bits after `bits`, whole bytes moved to `out`.
+fn put(mut out: Bytes, bits: Bits, value: int32, count: int32) -> Bits:
+  let acc = bits.acc.bitOr(value.bitAnd(0xffff).to(uint32, wrap).shiftLeft(bits.count, wrap))
+  let held = bits.count.add(count, wrap)
+  while held >= 8:
+    now out.push(uint8(acc.bitAnd(255)))
+    now acc = acc.shiftRight(8)
+    now held = held.sub(8, wrap)
+  Bits(acc: acc, count: held)
+
+// `bits` padded with zero bits to a byte.
+fn align(mut out: Bytes, bits: Bits) -> Bits:
+  if bits.count > 0: now out.push(uint8(bits.acc.bitAnd(255)))
+  Bits(acc: 0, count: 0)
+
+// Stored blocks of `data[from..to]`, the last one final when `last` is.
+fn storedBlocks(
+  mut out: Bytes
+  start: Bits
+  data: Bytes
+  from: Offset
+  to: Offset
+  last: bool
+) -> Bits:
+  let bits = start
+  let at: Offset = from
+  let first = true
+  while first or at < to:
+    now first = false
+    size = (to - at).min(65535).max(0)
+    final = last and to - at <= size
+    now bits = put(mut out, bits, if final: 1 else: 0, 3)
+    now bits = align(mut out, bits)
+    now out.pushU16Le(uint16(size))
+    now out.pushU16Le(uint16(size).bitNot())
+    now out.append(data.slice(at, at + size) ?: Bytes())
+    now at = (at + size).min(2147483647)
+  bits
+
+// The fixed literal and length code lengths, and the fixed distance ones.
+fn fixedLengths() -> List<int32>:
+  fixedLiterals()
+
+fn fixedDistanceLengths() -> List<int32>:
+  filled(30, 5)
+
+// The run-length coding of a block's code lengths (RFC 1951, 3.2.7): each
+// item is a code length symbol (0 to 18) times 128 plus its extra bits.
+fn runLengths(lengths: List<int32>) -> List<int32>:
+  mut items: List<int32> = []
+  n = lengths.length().min(1000)
+  let i: int in 0..1000 = 0
+  while i < n:
+    value = lengths.get(i) ?: 0
+    let run: int in 1..1000 = 1
+    while run < n - i and (lengths.get(i + run) ?: 0) == value:
+      now run = run + 1
+    now i = (i + run).min(1000)
+    let left: int in 0..1000 = run
+    if value == 0:
+      while left >= 11:
+        take = left.min(138)
+        now items.push(int32(18 * 128 + take - 11))
+        now left = (left - take).max(0)
+      if left >= 3:
+        now items.push(int32(17 * 128 + left - 3))
+        now left = 0
+      while left > 0:
+        now items.push(0)
+        now left = left - 1
+    else:
+      symbol = value.bitAnd(15).mul(128, wrap)
+      now items.push(symbol)
+      now left = left - 1
+      while left >= 3:
+        take = left.min(6)
+        now items.push(int32(16 * 128 + take - 3))
+        now left = (left - take).max(0)
+      while left > 0:
+        now items.push(symbol)
+        now left = left - 1
+  items
+
+// The extra bits of a code length symbol.
+fn runExtraBits(symbol: int32) -> int32:
+  if symbol == 16: 2 elif symbol == 17: 3 elif symbol == 18: 7 else: 0
+
+// The bits that `tokens` take with literal and length code lengths
+// `literal_lengths` and distance code lengths `distance_lengths`, the end
+// code included. A token is a literal's byte, or a match's length (3 to
+// 258) times 65536 plus its distance (1 to 32768).
+fn tokenBits(
+  tokens: List<int32>
+  literal_lengths: List<int32>
+  distance_lengths: List<int32>
+  length_codes: List<int32>
+  distance_codes: List<int32>
+) -> int:
+  extra = lengthExtra()
+  dextra = distanceExtra()
+  // At most 16384 tokens of at most 48 bits each: no wrap happens.
+  let total: int32 = 0
+  for token in tokens:
+    if token < 256:
+      now total = total.add(literal_lengths.get(int(token)) ?: 0, wrap)
+    else:
+      code = length_codes.get(int(token.shiftRight(16))) ?: 0
+      dcode = distanceCode(distance_codes, token.bitAnd(65535))
+      now total = total.add(
+        literal_lengths.get(int(code) + 257) ?: 0
+        wrap
+      ).add(extra.get(int(code)) ?: 0, wrap)
+      now total = total.add(
+        distance_lengths.get(int(dcode)) ?: 0
+        wrap
+      ).add(dextra.get(int(dcode)) ?: 0, wrap)
+  int(total.add(literal_lengths.get(256) ?: 0, wrap))
+
+// `tokens`' codes and extra bits, then the end code. `acc` holds 32 bits
+// and `held` is below 8 before each code, so whole bytes are written out
+// before a code would pass 32: after a length code and its extra bits (at
+// most 15 + 5), and after a distance code (at most 15), whose extra bits
+// (at most 13) then go in on their own.
+fn putTokens(
+  mut out: Bytes
+  start: Bits
+  tokens: List<int32>
+  literal_lengths: List<int32>
+  distance_lengths: List<int32>
+  length_codes: List<int32>
+  distance_codes: List<int32>
+) -> Bits:
+  literal_codes = codesOf(literal_lengths)
+  distance_bits = codesOf(distance_lengths)
+  base = lengthBase()
+  extra = lengthExtra()
+  dbase = distanceBase()
+  dextra = distanceExtra()
+  let acc = start.acc
+  let held = start.count
+  for token in tokens:
+    if token < 256:
+      now acc = acc.bitOr(
+        (literal_codes.get(int(token)) ?: 0).to(uint32, wrap).shiftLeft(held, wrap)
+      )
+      now held = held.add(literal_lengths.get(int(token)) ?: 0, wrap)
+    else:
+      length = token.shiftRight(16)
+      distance = token.bitAnd(65535)
+      code = length_codes.get(int(length)) ?: 0
+      now acc = acc.bitOr(
+        (literal_codes.get(int(code) + 257) ?: 0).to(uint32, wrap).shiftLeft(held, wrap)
+      )
+      now held = held.add(literal_lengths.get(int(code) + 257) ?: 0, wrap)
+      bits = extra.get(int(code)) ?: 0
+      if bits > 0:
+        value = length.sub(base.get(int(code)) ?: 0, wrap)
+        now acc = acc.bitOr(value.to(uint32, wrap).shiftLeft(held, wrap))
+        now held = held.add(bits, wrap)
+      while held >= 8:
+        now out.push(uint8(acc.bitAnd(255)))
+        now acc = acc.shiftRight(8)
+        now held = held.sub(8, wrap)
+      dcode = distanceCode(distance_codes, distance)
+      now acc = acc.bitOr(
+        (distance_bits.get(int(dcode)) ?: 0).to(uint32, wrap).shiftLeft(held, wrap)
+      )
+      now held = held.add(distance_lengths.get(int(dcode)) ?: 0, wrap)
+      while held >= 8:
+        now out.push(uint8(acc.bitAnd(255)))
+        now acc = acc.shiftRight(8)
+        now held = held.sub(8, wrap)
+      dbits = dextra.get(int(dcode)) ?: 0
+      if dbits > 0:
+        value = distance.sub(dbase.get(int(dcode)) ?: 0, wrap)
+        now acc = acc.bitOr(value.to(uint32, wrap).shiftLeft(held, wrap))
+        now held = held.add(dbits, wrap)
+    while held >= 8:
+      now out.push(uint8(acc.bitAnd(255)))
+      now acc = acc.shiftRight(8)
+      now held = held.sub(8, wrap)
+  put(
+    mut out
+    Bits(acc: acc, count: held),
+    literal_codes.get(256) ?: 0,
+    literal_lengths.get(256) ?: 0
+  )
+
+// `list[index]` plus one, where `index` is in it.
+fn bump(mut list: List<int32>, index: int):
+  if index >= 0 and index < list.length(): now list[index] = list[index].add(1, wrap)
+
+// One block of `tokens`, which cover `data[from..to]`: dynamic, fixed or
+// stored, whichever is shortest, a tie going to fixed over dynamic and to
+// either over stored.
+fn writeBlock(
+  mut out: Bytes
+  start: Bits
+  tokens: List<int32>
+  data: Bytes
+  from: Offset
+  to: Offset
+  last: bool
+  length_codes: List<int32>
+  distance_codes: List<int32>
+) -> Bits:
+  // Frequencies, the end code counted once.
+  mut literal_freqs = filled(286, 0)
+  mut distance_freqs = filled(30, 0)
+  for token in tokens:
+    i = if token < 256: int(token) else: int(length_codes.get(int(token.shiftRight(16))) ?: 0) + 257
+    if i >= 0 and i < literal_freqs.length(): now literal_freqs[i] = literal_freqs[i].add(1, wrap)
+    if token >= 256:
+      j = int(distanceCode(distance_codes, token.bitAnd(65535)))
+      if j >= 0 and j < distance_freqs.length():
+        now distance_freqs[j] = distance_freqs[j].add(1, wrap)
+  bump(mut literal_freqs, 256)
+  literal = codeLengths(literal_freqs, 15)
+  distance = codeLengths(distance_freqs, 15)
+  let literal_count: int in 257..286 = 286
+  while literal_count > 257 and (literal.get(literal_count - 1) ?: 0) == 0:
+    now literal_count = literal_count - 1
+  let distance_count: int in 1..30 = 30
+  while distance_count > 1 and (distance.get(distance_count - 1) ?: 0) == 0:
+    now distance_count = distance_count - 1
+  items = runLengths(literal.take(literal_count).concat(distance.take(distance_count)))
+  mut run_freqs = filled(19, 0)
+  for item in items:
+    bump(mut run_freqs, int(item.shiftRight(7)))
+  run_lengths = codeLengths(run_freqs, 7)
+  order = codeLengthOrder()
+  let order_count: int in 4..19 = 19
+  while (
+    order_count > 4
+    and (run_lengths.get(int(order.get(order_count - 1) ?: 0).max(0)) ?: 0) == 0
+  ):
+    now order_count = order_count - 1
+  // Each block's size in bits, its 3-bit header included.
+  let dynamic = 3 + 5 + 5 + 4 + 3 * order_count
+  for item in items:
+    s = item.shiftRight(7)
+    now dynamic = dynamic.add(
+      int(run_lengths.get(int(s).max(0)) ?: 0) + int(runExtraBits(s))
+      saturate
+    )
+  now dynamic = dynamic.add(
+    tokenBits(tokens, literal, distance, length_codes, distance_codes)
+    saturate
+  )
+  fixed_literal = fixedLengths()
+  fixed_distance = fixedDistanceLengths()
+  fixed = tokenBits(
+    tokens
+    fixed_literal
+    fixed_distance
+    length_codes
+    distance_codes
+  ).add(3, saturate)
+  // A stored block starts on a byte: the header's 3 bits, then padding,
+  // then LEN and NLEN, for each block of up to 65535 bytes.
+  stored_bytes = (to - from).max(0)
+  pieces = ((stored_bytes + 65534) / 65535).max(1)
+  padding = (8 - (int(start.count).max(0).min(7) + 3) % 8) % 8
+  stored = 3 + padding + 32 + stored_bytes * 8 + (pieces - 1) * 40
+  if stored < dynamic.min(fixed): return storedBlocks(mut out, start, data, from, to, last)
+  let bits = put(mut out, start, if last: 1 else: 0, 1)
+  if fixed <= dynamic:
+    now bits = put(mut out, bits, 1, 2)
+    return putTokens(
+      mut out
+      bits
+      tokens
+      fixed_literal
+      fixed_distance
+      length_codes
+      distance_codes
+    )
+  now bits = put(mut out, bits, 2, 2)
+  now bits = put(mut out, bits, int32(literal_count - 257), 5)
+  now bits = put(mut out, bits, int32(distance_count - 1), 5)
+  now bits = put(mut out, bits, int32(order_count - 4), 4)
+  let k = 0
+  while k < order_count:
+    now bits = put(mut out, bits, run_lengths.get(int(order.get(k) ?: 0).max(0)) ?: 0, 3)
+    now k = k + 1
+  run_codes = codesOf(run_lengths)
+  for item in items:
+    s = int(item.shiftRight(7)).max(0)
+    now bits = put(mut out, bits, run_codes.get(s) ?: 0, run_lengths.get(s) ?: 0)
+    extra = runExtraBits(item.shiftRight(7))
+    if extra > 0: now bits = put(mut out, bits, item.bitAnd(127), extra)
+  putTokens(mut out, bits, tokens, literal, distance, length_codes, distance_codes)
+
+// A match's token.
+fn matchToken(length: uint32 in 3..258, distance: uint32 in 1..32768) -> int32:
+  int32(length * 65536 + distance)
+
+// The raw DEFLATE stream of `data` at `level`, 0 (stored) to 9.
+fn encodeDeflate(data: Bytes, level: int in 0..9) -> Bytes:
+  deflateWithin(data, level, 9223372036854775807) ?: Bytes()
+
+// The bytes of stored blocks of `size` bytes: 5 for each 65535 of them,
+// and for an empty one.
+fn storedLength(size: int) -> int:
+  pieces = ((size.max(0).min(2147483647) + 65534) / 65535).max(1)
+  size.max(0).add(pieces.mul(5, saturate), saturate)
+
+// `encodeDeflate`, or null once the stream is more than `budget` bytes:
+// stored data is measured before it is written, and other data after
+// each block, so that no more than one block (at most 16383 symbols, so
+// under 64 KiB) is made past `budget` before it stops.
+fn deflateWithin(data: Bytes, level: int in 0..9, budget: int) -> Bytes | null:
+  size: Offset = data.length().max(0).min(2147483647)
+  if level == 0 and storedLength(size) > budget: return null
+  mut out = Bytes.withCapacity((size / 2 + 64).min(budget.max(0).add(64, saturate)))
+  if level == 0:
+    storedBlocks(mut out, Bits(acc: 0, count: 0), data, 0, size, true)
+    return out
+  if size == 0:
+    // One fixed block that holds only its end code.
+    if budget < 2:
+      return null
+    now out.push(3)
+    now out.push(0)
+    return out
+  n: Pos = uint32(size)
+  plan = planOf(level)
+  length_codes = lengthCodes()
+  distance_codes = distanceCodes()
+  shape = chainsFor(n)
+  mut chains: List<int32> = []
+  fill(mut chains, int(shape.heads) + size.min(32768), -1)
+  let mut tokens: List<int32> = []
+  let bits = Bits(acc: 0, count: 0)
+  let block_from: Pos = 0
+  let at: Pos = 0
+  // The lazy parse's state: the match found for the byte before `at`, and
+  // whether that byte is still to be sent.
+  let prev_length: uint32 in 2..258 = 2
+  let prev_distance: uint32 in 1..32768 = 1
+  let pending = false
+  while at < n:
+    // Insert the string at `at`; its chain starts at the old head, which
+    // is a candidate when it is less than 32 KiB back.
+    let candidate: Pos = 0
+    let usable = false
+    if n.sub(at, wrap) >= 3:
+      old = insert(data, mut chains, at, shape)
+      if old >= 0:
+        now candidate = uint32(old)
+        back = at.sub(candidate, wrap)
+        now usable = back >= 1 and back <= 32768
+    if plan.slow:
+      let length: uint32 in 2..258 = 2
+      let distance: uint32 in 1..32768 = 1
+      if usable and prev_length < plan.lazy:
+        found = longestMatch(data, chains, shape.heads, at, candidate, prev_length, plan, n)
+        if found > 0:
+          now length = uint32(found.shiftRight(16)).max(2).min(258)
+          now distance = uint32(found.bitAnd(65535)).max(1).min(32768)
+          // A match of 3 more than 4 KiB back costs more than its literals
+          // (zlib's TOO_FAR).
+          if length == 3 and distance > 4096:
+            now length = 2
+      if prev_length >= 3 and length <= prev_length:
+        // Send the match found for the byte before; insert the strings it
+        // covers past `at`.
+        now tokens.push(matchToken(prev_length, prev_distance))
+        stop = (at + prev_length - 1).min(n)
+        let next: Pos = (at + 1).min(n)
+        while next < stop:
+          if n.sub(next, wrap) >= 3: insert(data, mut chains, next, shape)
+          now next = next + 1
+        now at = stop
+        now pending = false
+        now prev_length = 2
+        now prev_distance = 1
+      elif pending:
+        now tokens.push(int32(data.get(int(at) - 1) ?: 0))
+        now prev_length = length
+        now prev_distance = distance
+        now at = (at + 1).min(n)
+      else:
+        now pending = true
+        now prev_length = length
+        now prev_distance = distance
+        now at = (at + 1).min(n)
+    else:
+      let length: uint32 in 0..258 = 0
+      let distance: uint32 in 1..32768 = 1
+      if usable:
+        found = longestMatch(data, chains, shape.heads, at, candidate, 2, plan, n)
+        if found > 0:
+          now length = uint32(found.shiftRight(16)).max(3).min(258)
+          now distance = uint32(found.bitAnd(65535)).max(1).min(32768)
+      if length >= 3:
+        now tokens.push(matchToken(length.max(3), distance))
+        stop = (at + length).min(n)
+        if length <= plan.lazy:
+          // Insert the strings the match covers past `at`.
+          let next: Pos = (at + 1).min(n)
+          while next < stop:
+            if n.sub(next, wrap) >= 3: insert(data, mut chains, next, shape)
+            now next = next + 1
+        now at = stop
+      else:
+        now tokens.push(int32(data.get(int(at)) ?: 0))
+        now at = (at + 1).min(n)
+    if tokens.length() >= blockSymbols():
+      // The block covers the bytes up to `at`, less one that waits.
+      to: Pos = if pending and at >= 1: at - 1 else: at
+      now bits = writeBlock(
+        mut out
+        bits
+        tokens
+        data
+        int(block_from)
+        int(to)
+        false
+        length_codes
+        distance_codes
+      )
+      now tokens = []
+      now block_from = to
+      if out.length() > budget: return null
+  if pending: now tokens.push(int32(data.get(size - 1) ?: 0))
+  now bits = writeBlock(
+    mut out
+    bits
+    tokens
+    data
+    int(block_from)
+    size
+    true
+    length_codes
+    distance_codes
+  )
+  align(mut out, bits)
+  if out.length() > budget: return null
+  out

@@ -1,0 +1,387 @@
+fn coordinateProxy[proc, clock, task, signals, log.stderr](
+  program: str
+  host: str
+  id: str
+  ssh: bool
+  port: Port
+  config: str | null
+  remote: str
+  environment: List<str>
+  input: Stream
+  output: Stream
+) -> int in 0..255:
+  events = Channel<ProxyEvent>(capacity: 16)
+  ticks = Channel<bool>(capacity: 1)
+  reads = Channel<int>(capacity: 1)
+  writes = Channel<TcpWrite>(capacity: 1)
+  timer = task proxyTicks(ticks, events)
+  input_reader = task proxyReadInput(input, reads, events)
+  output_writer = task proxyWriteOutput(output, writes, events)
+  signal_watcher = task proxyWatchSignals(events)
+  _ <= ticks.send(true)
+
+  mut replay = newReplay(16 * 1024 * 1024)
+  mut inbox = Inbox(received: 0)
+  let pending = Inbox(received: 0)
+  no_writes: List<TcpWrite> = []
+  mut queued = Queue(incoming: no_writes, outgoing: no_writes)
+  let unwritten = 0
+  let input_reading = false
+  let output_writing = false
+  let output_failed = false
+  let ended: int | null = null
+  let remote_close: uint64 | null = null
+  let close_received_at: int | null = null
+  let close_sent = false
+  let close_written = false
+  let peer: ProxyTransport | null = null
+  let peer_workers: List<Task<null>> = []
+  let peer_waiters: List<Task<int | IoError>> = []
+  let generation = 0
+  let resume = false
+  let ready = false
+  let received_frame = false
+  let peer_reading = false
+  let peer_writing = false
+  let broken = false
+  let peer_eof = false
+  let transport_status: int | IoError | null = null
+  no_frames: List<Frame> = []
+  let mut replies = Queue(incoming: no_frames, outgoing: no_frames)
+  let receipt: uint64 | null = null
+  let ping: uint64 | null = null
+  let nonce: uint64 = 0
+  let cursor: uint64 = 0
+  let next_attempt = clock.nowMs()
+  let delay = 0
+  let last_frame = clock.nowMs()
+  let last_contact = last_frame
+  let progress = last_frame
+  let probing: int | null = null
+  let next_ping = last_frame.add(2000, saturate)
+  let announced = false
+  let status: int in 0..255 = 0
+
+  while true:
+    let time = clock.nowMs()
+    end = ended
+    if end is int:
+      if time >= end.add(5000, saturate): break
+    received_at = close_received_at
+    if received_at is int:
+      if time >= received_at.add(5000, saturate): break
+
+    closing = remote_close
+    if closing is uint64:
+      if inbox.received == closing:
+        now output.close()
+        // Flush the final Ack after output drains, even for an empty stream.
+        if broken or peer is null or (not peer_writing and receipt is null):
+          break
+
+    if peer is null and time >= next_attempt:
+      arguments = proxyArguments(host, id, ssh, resume, port, config, remote)
+      started <= proc.start(program, args: arguments, env: environment)
+      if started is Process:
+        // Finish the prior task lists before replacing their local bindings.
+        _ <= closeProxyTransport(peer, peer_workers, peer_waiters)
+        now generation = generation.add(1, saturate)
+        peer_reads = Channel<bool>(capacity: 1)
+        peer_writes = Channel<Bytes>(capacity: 1)
+        now peer_workers = [
+          task proxyReadFrames(started.stdout, generation, peer_reads, events)
+          task proxyWriteFrames(started.stdin, generation, peer_writes, events)
+          task proxyDrainErrors(started.stderr)
+        ]
+        now peer_waiters = [task proxyWait(started, generation, events)]
+        now peer = ProxyTransport(process: started, reads: peer_reads, writes: peer_writes)
+        now last_frame = clock.nowMs()
+        now next_ping = last_frame.add(2000, saturate)
+        queuePush(mut replies, Hello(session: id, received: inbox.received))
+      else:
+        now next_attempt = clock.nowMs().add(delay, saturate)
+        now delay = if delay == 0: 500 else: delay.mul(2, saturate)
+        if delay > 10000: now delay = 10000
+
+    if not output_writing and not output_failed:
+      job = queuePop(mut queued)
+      if job is TcpWrite:
+        _ <= writes.send(job)
+        now output_writing = true
+
+    // A read permit reserves its entire result in the 16 MiB Replay.
+    if not input_reading and ended is null and remote_close is null:
+      space = replay.capacity.sub(replay.length(), saturate)
+      if space > 0:
+        size = if space > maxData(): maxData() else: space
+        _ <= reads.send(size)
+        now input_reading = true
+
+    current = peer
+    if current is ProxyTransport:
+      if not peer_writing and not broken:
+        let response = queuePop(mut replies)
+        ack = receipt
+        heartbeat = ping
+        if response is null and heartbeat is uint64:
+          now response = Ping(nonce: heartbeat)
+          now ping = null
+          if probing is null: now probing = clock.nowMs()
+        if response is null and ack is uint64:
+          now response = Ack(offset: ack)
+          now receipt = null
+        if response is null and ready and remote_close is null and cursor < replay.sent():
+          remaining = replay.resendChunk(cursor, maxData())
+          if remaining is Bytes:
+            now response = Data(offset: cursor, bytes: remaining)
+            now cursor = cursor.add(uint64(remaining.length()), saturate)
+        if (
+          response is null
+          and ready
+          and ended is not null
+          and not input_reading
+          and not close_sent
+          and remote_close is null
+        ):
+          now response = Close(offset: replay.sent())
+          now close_sent = true
+        if response is not null:
+          encoded = encode(response)
+          if encoded is Bytes:
+            _ <= current.writes.send(encoded)
+            now peer_writing = true
+      // Reading Hello never waits for our Hello or replay writes to finish.
+      if not peer_reading and not peer_eof:
+        _ <= current.reads.send(true)
+        now peer_reading = true
+
+    event <= events.receive()
+    if event is null: break
+    let disconnect = false
+    let end_input = false
+    if event:
+      | is PeerClosed:
+        (
+          if event.generation == generation and peer is ProxyTransport:
+            // A failed write does not mean stdout is drained.
+            now broken = true
+        )
+      | is TransportEof:
+        (
+          if event.generation == generation and peer is ProxyTransport:
+            now peer_eof = true
+            now peer_reading = false
+            if event.failed: now disconnect = true
+        )
+      | is PeerWritten:
+        (
+          if event.generation == generation:
+            now peer_writing = false
+            if close_sent: now close_written = true
+        )
+      | is TransportExit:
+        (
+          if event.generation == generation and peer is ProxyTransport:
+            // Process exit may precede buffered Data and Close on stdout.
+            now transport_status = event.status
+        )
+      | is PeerFrame:
+        (
+          if event.generation == generation and peer is ProxyTransport:
+            now peer_reading = false
+            now received_frame = true
+            now last_frame = clock.nowMs()
+            now last_contact = last_frame
+            now probing = null
+            let advanced = false
+            frame = event.frame
+            if not ready:
+              (
+                if frame is Hello:
+                  if frame.session != id:
+                    _ <= log.err("steady: the session was lost")
+                    now status = 1
+                    break
+                  remaining = replay.resendChunk(frame.received, 0)
+                  if remaining is ReplayGap:
+                    _ <= log.err("steady: the session was lost")
+                    now status = 1
+                    break
+                  elif remaining is BadOffset:
+                    now disconnect = true
+                  else:
+                    now cursor = frame.received
+                    now ready = true
+                    // Only an accepted Hello proves that a session exists.
+                    now resume = true
+                    now delay = 0
+                    now advanced = true
+                    // S3 frees Replay on Ack, not Hello. Repeat the receipt
+                    // even when no Data remains to trigger a fresh Ack.
+                    now receipt = inbox.received
+                    // Hello's receipt also frees bytes when its previous Ack died.
+                    result = now replay.ack(frame.received)
+                else:
+                  now disconnect = true
+              )
+            else:
+              if frame:
+                | is Hello: now disconnect = true
+                | is Data:
+                  mut next = pending
+                  bytes = now next.accept(frame)
+                  if remote_close is not null:
+                    now disconnect = true
+                  elif bytes is BadOffset:
+                    now disconnect = true
+                  elif bytes.length() == 0:
+                    now receipt = inbox.received
+                  elif bytes.length() > replay.capacity.sub(unwritten, saturate):
+                    // Only written bytes are acknowledged. Thus the session's
+                    // replay bounds queued plus in-flight output, even on resume.
+                    now disconnect = true
+                  else:
+                    now pending = next
+                    now advanced = true
+                    now unwritten = unwritten.add(bytes.length(), saturate)
+                    queuePush(mut queued, TcpWrite(bytes: bytes, received: pending.received))
+                | is Ack:
+                  before = replay.base
+                  result = now replay.ack(frame.offset)
+                  if result is BadOffset:
+                    now disconnect = true
+                  elif cursor < replay.base:
+                    now cursor = replay.base
+                  if replay.base > before: now advanced = true
+                | is Ping: queuePush(mut replies, Pong(nonce: frame.nonce))
+                | is Pong: (if replay.length() == 0: now advanced = true)
+                | is Close:
+                  // All prior Data is held, but output may still be queued.
+                  if frame.offset != pending.received:
+                    now disconnect = true
+                  else:
+                    now remote_close = frame.offset
+                    // The bound includes blocked output and is never renewed.
+                    if close_received_at is null:
+                      now close_received_at = clock.nowMs()
+                    now receipt = inbox.received
+            if advanced: now progress = clock.nowMs()
+            if ready and not disconnect and advanced and announced:
+              _ <= log.err("steady: reconnected")
+              now announced = false
+        )
+      | is ProxySignal: now end_input = true
+      | is TcpRead:
+        now input_reading = false
+        bytes = event.result
+        if bytes is Bytes:
+          if replay.length() == 0: now progress = clock.nowMs()
+          result = now replay.add(bytes)
+          if result is ReplayFull:
+            now status = 1
+            break
+        elif ended is null:
+          if bytes is IoError:
+            now status = 1
+            break
+          now end_input = true
+      | is TcpWritten:
+        now output_writing = false
+        if event.failed:
+          // A failed stdout write means the outer ssh left, even if its
+          // signal has not arrived. Never acknowledge the failed write.
+          now end_input = true
+          now output_failed = true
+          now writes.close()
+          now output.close()
+        else:
+          now inbox.received = event.received
+          now unwritten = unwritten.sub(event.size, saturate)
+          if peer is ProxyTransport: now receipt = event.received
+      | is SessionTick:
+        _ <= ticks.send(true)
+        now time = clock.nowMs()
+        let stalled = (not ready or broken or peer_eof) and time > last_contact.add(2000, saturate)
+        if replay.length() > 0 and time > progress.add(2000, saturate): now stalled = true
+        probe = probing
+        if probe is int:
+          if time > probe.add(2000, saturate): now stalled = true
+        if resume and not announced and stalled:
+          seconds = time.sub(last_contact, saturate) / 1000
+          _ <= log.err("steady: reconnecting (last contact " + seconds.text() + " s ago)")
+          now announced = true
+        if peer is ProxyTransport and remote_close is null:
+          // Connecting and authenticating need longer than a live heartbeat.
+          timeout = if received_frame: 6000 else: 30000
+          if time >= last_frame.add(timeout, saturate):
+            now disconnect = true
+          elif time >= next_ping:
+            now nonce = nonce.add(1, saturate)
+            now ping = nonce
+            now next_ping = time.add(2000, saturate)
+
+    if end_input and ended is null:
+      now ended = clock.nowMs()
+      now reads.close()
+      now input.close()
+      // The pending read may already hold bytes. Account for its event
+      // before Close, even when close() wakes it with IoError instead.
+
+    exited = transport_status
+    // EOF and process exit can precede the last writer's completion event.
+    // Wait for that result before deciding whether Close reached the peer.
+    if peer_eof and exited is not null and (not peer_writing or broken):
+      if remote_close is null:
+        if exited is int:
+          if exited == 3:
+            _ <= log.err("steady: the session ended")
+            now status = 1
+            break
+          if exited == 0 and close_written and replay.length() == 0: break
+        now disconnect = true
+      else:
+        // Keep queued output alive after its transport has ended.
+        now broken = true
+
+    if disconnect:
+      code <= closeProxyTransport(peer, peer_workers, peer_waiters)
+      now peer_workers = []
+      now peer_waiters = []
+      now peer = null
+      if code is int:
+        if code == 3:
+          _ <= log.err("steady: the session ended")
+          now status = 1
+          break
+      now ready = false
+      now received_frame = false
+      now peer_reading = false
+      now peer_writing = false
+      now broken = false
+      now peer_eof = false
+      now transport_status = null
+      now close_sent = false
+      now close_written = false
+      now remote_close = null
+      now probing = null
+      now replies = Queue(incoming: no_frames, outgoing: no_frames)
+      now receipt = null
+      now ping = null
+      now next_attempt = clock.nowMs().add(delay, saturate)
+      now delay = if delay == 0: 500 else: delay.mul(2, saturate)
+      if delay > 10000: now delay = 10000
+
+  // Closing shared handles releases blocked workers before main joins them.
+  now events.close()
+  now ticks.close()
+  now reads.close()
+  now writes.close()
+  now input.close()
+  now output.close()
+  _ <= closeProxyTransport(peer, peer_workers, peer_waiters)
+  await input_reader
+  await output_writer
+  await timer
+  signals.stop()
+  await signal_watcher
+  status

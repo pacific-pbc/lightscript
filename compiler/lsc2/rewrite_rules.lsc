@@ -1,0 +1,1179 @@
+// `lsc refactor rewrite`'s rule files: the reader of a `.lscq` file's outline, and each rule's code
+// parsed by lsc2's own lexer and parser.
+//
+// The outline, indented two spaces a level:
+//
+//   /// doc lines
+//   rule <id>:
+//     kind: suggest | fix | migration
+//     message: "<one line>"
+//     match:
+//       <code with holes>
+//     where:
+//       <one condition a line>
+//     rewrite:
+//       <code with the match's holes>
+//     example <name>:
+//       before:
+//         <a whole program>
+//       after:            (or `unchanged:`, with no `after:`)
+//         <a whole program>
+//
+//   /// doc lines
+//   pattern <name>($a, $...b):
+//     match:
+//       <code with holes>
+//     where:
+//       <one condition a line>
+//
+// A hole is `$` and a name, outside a string and a comment; `$_` matches
+// anything and binds nothing, and where an expression goes it stands only
+// in a rule without `rewrite:`, which would drop its code. The
+// reader writes each hole as the name `hole__<name>`, which the lexer
+// reads as any name, so the parser does not change. A sequence hole,
+// `$...rest`, is the name `hole_seq__rest`, and, as a field of
+// a struct literal, the field `hole_seq__rest: hole_seq__rest`
+// (`rwSeqFields`).
+//
+// A named pattern is used in a `match:`, where a node or a statement
+// goes, as `$name($x, $...ys)`, and in `where:` as
+// `$z.matches($name(...))`. The reader expands each use into the pattern's
+// code (`rwExpandUse`): its parameters become the use's holes, its other
+// holes `$h__of__<name>__<n>`, its own for each use, and its `where:`
+// joins the rule's. A pattern may not use itself, directly or not, and
+// `import` of another file's patterns is not read yet.
+
+// One example of a rule: a whole program before, and after or, for
+// `unchanged`, the same.
+struct RwExample:
+  name: str
+  line: int
+  before: str
+  after: str
+  unchanged: bool
+
+// One rule, as read from its file. `line` is the line of `rule`, and each
+// section's `_line` the line of its first line of code.
+struct RwRule:
+  id: str
+  file: str
+  line: int
+  doc: List<str>
+  kind: str
+  message: str
+  match_code: List<str>
+  match_line: int
+  where_code: List<str>
+  where_line: int
+  rewrite_code: List<str>
+  rewrite_line: int
+  examples: List<RwExample>
+  // Each `$x.matches($name(...))` of `where:`, which reads
+  // `$x.matches(<index>)` once expanded.
+  matchers: List<RwMatcherCode>
+
+// A named pattern, as read from its file: its parameters as written,
+// `$a` or `$...b`.
+struct RwNamed:
+  name: str
+  line: int
+  params: List<str>
+  match_code: List<str>
+  match_line: int
+  where_code: List<str>
+  where_line: int
+
+// A `$x.matches($name(...))` of `where:`: the named pattern's code and
+// conditions, with the use's holes.
+struct RwMatcherCode:
+  code: List<str>
+  line: int
+  where_code: List<str>
+  where_line: int
+
+// A use of a named pattern in a line of code: `$name(args)` from byte
+// `start` to before byte `end`, on line `line` of the file.
+struct RwUse:
+  name: str
+  args: List<str>
+  line: int
+  start: int
+  end: int
+
+// What expanding uses has made so far: how many uses, which numbers each
+// use's own holes, the conditions of the patterns used, and the
+// `matches` of `where:`.
+struct RwExpansion:
+  count: int
+  where_code: List<str>
+  matchers: List<RwMatcherCode>
+
+// A rule file that the reader refuses, or a rule whose code it cannot use:
+// `<file>:<line>: <what>`.
+error struct RwBadRule:
+  message: str
+
+fn rwBad(file: str, line: int, what: str) -> RwBadRule:
+  RwBadRule(message: f'${file}:${line}: ${what}')
+
+// The prefix a hole's name takes in the parsed code.
+fn rwHolePrefix() -> str:
+  "hole__"
+
+fn rwIsHole(name: str) -> bool:
+  name.startsWith(rwHolePrefix())
+
+// The prefix a sequence hole's name takes in the parsed code.
+fn rwSeqPrefix() -> str:
+  "hole_seq__"
+
+fn rwIsSeqHole(name: str) -> bool:
+  name.startsWith(rwSeqPrefix())
+
+// A hole's name as the rule writes it, `$xs` or `$...rest`, from the
+// parsed name; a named pattern's own hole, `$x__of__p__1`, as `$x` of
+// the pattern.
+fn rwHoleShown(name: str) -> str:
+  let shown = "$" + (name.stripPrefix(rwHolePrefix()) ?: name)
+  if rwIsSeqHole(name): now shown = "$..." + (name.stripPrefix(rwSeqPrefix()) ?: name)
+  parts = shown.split("__of__")
+  if parts.length() != 2: return shown
+  owner = ((parts.get(1) ?: "").split("__")).get(0) ?: ""
+  f'${parts.get(0) ?: shown} (of the pattern `${owner}`)'
+
+fn rwNameByte(c: int in 0..255) -> bool:
+  isLetter(c) or isDigit(c) or c == 95
+
+// What `rwHoled` is reading: code, with how many `{` it holds open
+// (`depth`); or a quoted literal, with the byte that closes it (`mark`),
+// whether a `${` in it opens code (`interpolates`), and, for a raw
+// string, how many `#` follow its closing quote (`hashes`; -1 for any
+// other literal, where a `\` escapes the byte after it).
+struct RwScan:
+  code: bool
+  depth: int
+  mark: int
+  interpolates: bool
+  hashes: int
+
+fn rwCodeScan(depth: int) -> RwScan:
+  RwScan(code: true, depth: depth, mark: 0, interpolates: false, hashes: -1)
+
+// Whether `n` hash signs start at `bytes[at]`.
+fn rwHashesAt(bytes: Bytes, at: int, n: int) -> bool:
+  let k = 0
+  while k < n:
+    if byteAt(bytes, at.add(k, saturate)) != 35: return false
+    now k = k.add(1, saturate)
+  true
+
+// How many line breaks come before `bytes[at]`.
+fn rwLineAt(bytes: Bytes, at: int) -> int:
+  let n = 0
+  let k = 0
+  while k < at and k < bytes.length():
+    if byteAt(bytes, k) == 10: now n = n.add(1, saturate)
+    now k = k.add(1, saturate)
+  n
+
+// `code`, a section's lines joined, with each hole written as a name:
+// `$name` as `hole__name`, `$_` as `hole___` and `$...name` as
+// `hole_seq__name`. Matching never looks inside a string or a comment, so a `$` in one is
+// text and stays, as does a `$` before anything but a name; the code of an interpolation,
+// `f'${$x}'`, is code, and its holes are holes. Also the line, from 0, of the first `$...`
+// that no name follows, as `$..._`, which the reader refuses, or -1.
+fn rwHoled(code: str) -> (str, int):
+  bytes = code.bytes()
+  mut out = Bytes.withCapacity(bytes.length().add(16, saturate))
+  mut stack: List<RwScan> = [rwCodeScan(0)]
+  let sequence = -1
+  let i = 0
+  while i < bytes.length():
+    c = byteAt(bytes, i)
+    next = byteAt(bytes, i.add(1, saturate))
+    top = stack.get(stack.length().sub(1, saturate)) ?: rwCodeScan(0)
+    if not top.code:
+      if top.hashes >= 0:
+        // A raw string ends at its quote and its hash signs.
+        if c == 39 and rwHashesAt(bytes, i.add(1, saturate), top.hashes):
+          end = i.add(1, saturate).add(top.hashes, saturate)
+          now out.append(cut(bytes, i, end))
+          now i = end
+          now stack.pop()
+          continue
+      elif c == 92:
+        // An escape: the backslash and the byte after it, so `\"` does
+        // not end the string and `\${` opens no code.
+        now out.push(c.to(uint8, wrap))
+        now i = i.add(1, saturate)
+        if i < bytes.length():
+          now out.push(byteAt(bytes, i).to(uint8, wrap))
+          now i = i.add(1, saturate)
+        continue
+      elif c == top.mark:
+        now stack.pop()
+      elif c == 36 and next == 123 and top.interpolates:
+        now out.append("\${".bytes())
+        now i = i.add(2, saturate)
+        now stack.push(rwCodeScan(0))
+        continue
+      now out.push(c.to(uint8, wrap))
+      now i = i.add(1, saturate)
+      continue
+    if commentStartsAt(bytes, i):
+      // A comment, `//` or `#`, to the end of its line.
+      let end = i
+      while end < bytes.length() and byteAt(bytes, end) != 10:
+        now end = end.add(1, saturate)
+      now out.append(cut(bytes, i, end))
+      now i = end
+      continue
+    if c == 36 and (isLetter(next) or next == 95):
+      now out.append(rwHolePrefix().bytes())
+      now i = i.add(1, saturate)
+      while i < bytes.length() and rwNameByte(byteAt(bytes, i)):
+        now out.push(byteAt(bytes, i).to(uint8, wrap))
+        now i = i.add(1, saturate)
+      continue
+    dots = (
+      next == 46
+      and byteAt(bytes, i.add(2, saturate)) == 46
+      and byteAt(bytes, i.add(3, saturate)) == 46
+    )
+    if c == 36 and dots and isLetter(byteAt(bytes, i.add(4, saturate))):
+      now out.append(rwSeqPrefix().bytes())
+      now i = i.add(4, saturate)
+      while i < bytes.length() and rwNameByte(byteAt(bytes, i)):
+        now out.push(byteAt(bytes, i).to(uint8, wrap))
+        now i = i.add(1, saturate)
+      continue
+    if c == 36 and dots and sequence < 0: now sequence = rwLineAt(bytes, i)
+    (prefix, length) = literalPrefix(bytes, i)
+    if prefix != "":
+      // `f'`, `char'` or `raw'`, `raw#'` and so on: the prefix, any hash
+      // signs and the opening quote.
+      raw = prefix == "raw" or prefix == "r"
+      hashes = if raw: rawHashes(bytes, i.add(length, saturate)).max(0) else: -1
+      opening = i.add(length, saturate).add(hashes.max(0), saturate).add(1, saturate)
+      now out.append(cut(bytes, i, opening))
+      now i = opening
+      now stack.push(
+        RwScan(code: false, depth: 0, mark: 39, interpolates: prefix == "f", hashes: hashes)
+      )
+      continue
+    if c == 34:
+      now stack.push(RwScan(code: false, depth: 0, mark: 34, interpolates: false, hashes: -1))
+    elif c == 123:
+      now stack.pop()
+      now stack.push(rwCodeScan(top.depth.add(1, saturate)))
+    elif c == 125 and top.depth > 0:
+      now stack.pop()
+      now stack.push(rwCodeScan(top.depth.sub(1, saturate)))
+    elif c == 125 and stack.length() > 1:
+      // The `}` that closes an interpolation: back in its string.
+      now stack.pop()
+    now out.push(c.to(uint8, wrap))
+    now i = i.add(1, saturate)
+  (textOf(out), sequence)
+
+// Whether the `(` at byte `at` opens a struct literal's fields: the name
+// before it is a type's, PascalCase, as `Point(` or `shapes.Point(`, and
+// not `Map(`, whose items are pairs.
+fn rwOpensFields(bytes: Bytes, at: int) -> bool:
+  let k = at
+  while k > 0 and rwNameByte(byteAt(bytes, k.sub(1, saturate))):
+    now k = k.sub(1, saturate)
+  if k == at or not isUpper(byteAt(bytes, k)): return false
+  sliceText(bytes, k, at) != "Map"
+
+// `text` with each sequence hole that stands as a struct literal's field,
+// `Point(x: 1, hole_seq__rest)`, written as a field the parser reads
+// there, `hole_seq__rest: hole_seq__rest`. Strings and comments stay.
+fn rwSeqFields(text: str) -> str:
+  bytes = text.bytes()
+  mut out = Bytes.withCapacity(bytes.length().add(16, saturate))
+  // Each bracket open here: whether it opens a struct literal's fields.
+  mut open: List<bool> = []
+  let quote = 0
+  let i = 0
+  while i < bytes.length():
+    c = byteAt(bytes, i)
+    if quote != 0:
+      now out.push(c.to(uint8, wrap))
+      now i = i.add(1, saturate)
+      if c == 92 and i < bytes.length():
+        now out.push(byteAt(bytes, i).to(uint8, wrap))
+        now i = i.add(1, saturate)
+      elif c == quote:
+        now quote = 0
+      continue
+    if c == 34 or c == 39:
+      now quote = c
+    elif commentStartsAt(bytes, i):
+      while i < bytes.length() and byteAt(bytes, i) != 10:
+        now out.push(byteAt(bytes, i).to(uint8, wrap))
+        now i = i.add(1, saturate)
+      continue
+    elif c == 40:
+      now open.push(rwOpensFields(bytes, i))
+    elif c == 91 or c == 123:
+      now open.push(false)
+    elif c == 41 or c == 93 or c == 125:
+      now open.pop()
+    elif rwNameByte(c) and (i == 0 or not rwNameByte(byteAt(bytes, i.sub(1, saturate)))):
+      let end = i
+      while end < bytes.length() and rwNameByte(byteAt(bytes, end)):
+        now end = end.add(1, saturate)
+      name = sliceText(bytes, i, end)
+      fields = open.get(open.length().sub(1, saturate)) ?: false
+      if rwIsSeqHole(name) and fields:
+        now out.append((name + ": " + name).bytes())
+      else:
+        now out.append(name.bytes())
+      now i = end
+      continue
+    now out.push(c.to(uint8, wrap))
+    now i = i.add(1, saturate)
+  textOf(out)
+
+// The number of leading spaces of `line`.
+fn rwIndent(line: str) -> int:
+  bytes = line.bytes()
+  let n = 0
+  while n < bytes.length() and byteAt(bytes, n) == 32:
+    now n = n.add(1, saturate)
+  n
+
+// `line` without its first `n` bytes, which are spaces.
+fn rwDedent(line: str, n: int) -> str:
+  bytes = line.bytes()
+  if bytes.length() <= n: return ""
+  sliceText(bytes, n, bytes.length())
+
+// Whether `line` holds only spaces.
+fn rwBlank(line: str) -> bool:
+  rwIndent(line) == line.bytes().length()
+
+// The lines of a section: every line after `from` indented at least
+// `indent`, blank lines among them, dedented by `indent`, without blank
+// lines at the end; and the index of the first line past them.
+fn rwSection(lines: List<str>, from: int, indent: int) -> (List<str>, int):
+  mut out: List<str> = []
+  let i = from
+  while i < lines.length():
+    line = lines.get(i) ?: ""
+    if not rwBlank(line) and rwIndent(line) < indent: break
+    now out.push(rwDedent(line, indent))
+    now i = i.add(1, saturate)
+  while out.length() > 0 and rwBlank(out.get(out.length().sub(1, saturate)) ?: ""):
+    now out.pop()
+  (out, i)
+
+// The text of a `"..."` value, as a message is written.
+fn rwQuoted(value: str) -> str | null:
+  if not value.startsWith("\"") or not value.endsWith("\"") or value.length() < 2: return null
+  value.slice(1, value.length().sub(1, saturate)) ?: null
+
+// Every rule in the rule file `text`, named `file` in messages, with each
+// use of a named pattern expanded.
+fn rwReadRules(file: str, text: str) -> List<RwRule> | RwBadRule:
+  lines = text.split("\n")
+  mut rules: List<RwRule> = []
+  mut patterns = Map<str, RwNamed>()
+  mut order: List<str> = []
+  let mut doc: List<str> = []
+  let i = 0
+  while i < lines.length():
+    line = lines.get(i) ?: ""
+    number = i.add(1, saturate)
+    if rwBlank(line):
+      now i = i.add(1, saturate)
+      continue
+    if rwIndent(line) != 0:
+      return rwBad(file, number, "a line indented where a rule starts: write `rule <id>:`")
+    if line.startsWith("///"):
+      now doc.push((line.stripPrefix("///") ?: "").trimStart())
+      now i = i.add(1, saturate)
+      continue
+    if line.trimStart().startsWith("###"):
+      // A `###` line opens or closes a block comment, which this reader
+      // doesn't follow yet: refuse rather than read the rules inside it
+      // as live. It trims as isCommentLine does, so no
+      // leading tab or CR takes a `###` past this to the comment skip.
+      return rwBad(
+        file
+        number
+        "a rule file takes no `###` block comment: comment out each line with `#` or `//`"
+      )
+    if isCommentLine(line):
+      now i = i.add(1, saturate)
+      continue
+    if line == "import" or line.startsWith("import ") or line.startsWith("import\""):
+      return rwBad(
+        file
+        number
+        "a rule file can't import patterns from another file (`import`): write the pattern in this file"
+      )
+    if line.startsWith("pattern "):
+      head = (rwReadNamedHead(file, line, number))!
+      (name, params) = head
+      read = rwReadNamed(file, lines, i.add(1, saturate), name, params, number)
+      if read is RwBadRule: return read
+      (named, next) = read
+      if patterns.has(name):
+        return rwBad(
+          file
+          number
+          f'the pattern `${name}` is written twice: give each its own name'
+        )
+      now patterns[name] = named
+      now order.push(name)
+      now doc = []
+      now i = next
+      continue
+    if not line.startsWith("rule ") or not line.endsWith(":"):
+      return rwBad(file, number, "expected `rule <id>:` or `pattern <name>($a, ...):`")
+    id = (line.slice(5, line.length().sub(1, saturate)) ?: "").trim()
+    if id == "" or id.contains(" "):
+      return rwBad(file, number, "a rule's id is one kebab-case word, as `concat-to-flat-map`")
+    read = rwReadRule(file, lines, i.add(1, saturate), id, number, doc)
+    if read is RwBadRule: return read
+    (rule, next) = read
+    for seen in rules:
+      if seen.id == id: return rwBad(file, number, f'the rule `${id}` is written twice')
+    now rules.push(rule)
+    now doc = []
+    now i = next
+  mut checked = Map<str, bool>()
+  for name in order:
+    rwCheckNamed(file, name, patterns, [], mut checked)!
+  mut out: List<RwRule> = []
+  for rule in rules:
+    now out.push(rwExpandRule(rule, patterns)!)
+  out
+
+// The rule `id` whose lines start at `from`, and the index past it.
+fn rwReadRule(
+  file: str
+  lines: List<str>
+  from: int
+  id: str
+  line: int
+  doc: List<str>
+) -> (RwRule, int) | RwBadRule:
+  let kind = ""
+  let message = ""
+  let mut match_code: List<str> = []
+  let match_line = 0
+  let mut where_code: List<str> = []
+  let where_line = 0
+  let mut rewrite_code: List<str> = []
+  let rewrite_line = 0
+  mut examples: List<RwExample> = []
+  let i = from
+  while i < lines.length():
+    text = lines.get(i) ?: ""
+    number = i.add(1, saturate)
+    if rwBlank(text):
+      now i = i.add(1, saturate)
+      continue
+    if rwIndent(text) == 0: break
+    if rwIndent(text) != 2: return rwBad(file, number, "a rule's parts are indented two spaces")
+    part = rwDedent(text, 2)
+    if part.startsWith("kind:"):
+      now kind = (part.stripPrefix("kind:") ?: "").trim()
+      if kind != "suggest" and kind != "fix" and kind != "migration":
+        return rwBad(file, number, "`kind:` is `suggest`, `fix` or `migration`")
+      now i = i.add(1, saturate)
+      continue
+    if part.startsWith("message:"):
+      quoted = (
+        rwQuoted((part.stripPrefix("message:") ?: "").trim())
+        ?: return rwBad(file, number, "write `message: \"...\"`")
+      )
+      now message = quoted
+      now i = i.add(1, saturate)
+      continue
+    if part == "match:" or part == "where:" or part == "rewrite:":
+      (code, next) = rwSection(lines, i.add(1, saturate), 4)
+      if code.length() == 0:
+        return rwBad(file, number, f'`${part}` needs code below it, indented four spaces')
+      first = number.add(1, saturate)
+      if part == "match:":
+        now match_code = code
+        now match_line = first
+      elif part == "where:":
+        now where_code = code
+        now where_line = first
+      else:
+        now rewrite_code = code
+        now rewrite_line = first
+      now i = next
+      continue
+    if part.startsWith("example ") and part.endsWith(":"):
+      name = (part.slice(8, part.length().sub(1, saturate)) ?: "").trim()
+      read = rwReadExample(file, lines, i.add(1, saturate), name, number)
+      if read is RwBadRule: return read
+      (example, next) = read
+      now examples.push(example)
+      now i = next
+      continue
+    return rwBad(
+      file
+      number
+      f'`${part}` is no part of a rule: write `kind:`, `message:`, `match:`, `where:`, `rewrite:` or `example <name>:`'
+    )
+  if kind == "": return rwBad(file, line, f'the rule `${id}` needs `kind:`')
+  if match_code.length() == 0: return rwBad(file, line, f'the rule `${id}` needs `match:`')
+  let changed = false
+  let kept = false
+  for e in examples:
+    if e.unchanged: now kept = true else: now changed = true
+  if rewrite_code.length() > 0 and not changed:
+    return rwBad(file, line, f'the rule `${id}` needs an example with `before:` and `after:`')
+  if not kept:
+    return rwBad(
+      file
+      line
+      f'the rule `${id}` needs an example with `before:` and `unchanged:`, of code it must leave alone'
+    )
+  rule = RwRule(
+    id: id
+    file: file
+    line: line
+    doc: doc
+    kind: kind
+    message: message
+    match_code: match_code
+    match_line: match_line
+    where_code: where_code
+    where_line: where_line
+    rewrite_code: rewrite_code
+    rewrite_line: rewrite_line
+    examples: examples
+    matchers: []
+  )
+  (rule, i)
+
+// The example `name` whose lines start at `from`, and the index past it.
+fn rwReadExample(
+  file: str
+  lines: List<str>
+  from: int
+  name: str
+  line: int
+) -> (RwExample, int) | RwBadRule:
+  let before = ""
+  let after = ""
+  let has_before = false
+  let has_after = false
+  let unchanged = false
+  let i = from
+  while i < lines.length():
+    text = lines.get(i) ?: ""
+    number = i.add(1, saturate)
+    if rwBlank(text):
+      now i = i.add(1, saturate)
+      continue
+    if rwIndent(text) < 4: break
+    part = rwDedent(text, 4)
+    if part != "before:" and part != "after:" and part != "unchanged:":
+      return rwBad(file, number, "an example holds `before:`, then `after:` or `unchanged:`")
+    (code, next) = rwSection(lines, i.add(1, saturate), 6)
+    if code.length() == 0:
+      return rwBad(file, number, f'`${part}` needs a program below it, indented six spaces')
+    program = joinTexts(code, "\n") + "\n"
+    if part == "before:":
+      now before = program
+      now has_before = true
+    elif part == "after:":
+      now after = program
+      now has_after = true
+    else:
+      now before = program
+      now has_before = true
+      now unchanged = true
+    now i = next
+  if not has_before:
+    return rwBad(file, line, f'the example `${name}` needs `before:` or `unchanged:`')
+  if not unchanged and not has_after:
+    return rwBad(file, line, f'the example `${name}` needs `after:`')
+  if unchanged and has_after:
+    return rwBad(file, line, f'the example `${name}` has `after:` and `unchanged:`: give one')
+  (RwExample(name: name, line: line, before: before, after: after, unchanged: unchanged), i)
+
+// A use of the pattern `name` as a message shows it.
+fn rwUseShown(name: str) -> str:
+  "`$" + name + "(...)`"
+
+// Whether byte `c`, after a `$`, starts a hole's or a pattern's name. A
+// `$name(` is always a use of a pattern, even `$_x(`, which names none.
+fn rwStartsName(c: int in 0..255) -> bool:
+  isLetter(c) or c == 95
+
+// The most uses of named patterns that one rule or pattern expands to,
+// so that a chain of patterns that each use the next twice stops loudly.
+fn rwMostUses() -> int:
+  1000
+
+// Whether `text` is a hole as a pattern's parameter or a use's argument
+// is written: `$x` or `$...xs`, and, where `blank` allows, `$_`.
+fn rwIsHoleArg(text: str, blank: bool) -> bool:
+  if text == "$_": return blank
+  bytes = text.bytes()
+  if not text.startsWith("$"): return false
+  let at = 1
+  if text.startsWith("$..."): now at = 4
+  first = byteAt(bytes, at)
+  if at >= bytes.length() or not (isLetter(first) or first == 95): return false
+  if text == "$..._": return false
+  let i = at
+  while i < bytes.length():
+    if not rwNameByte(byteAt(bytes, i)): return false
+    now i = i.add(1, saturate)
+  true
+
+// The name and parameters of the head `pattern <name>($a, $...b):` on
+// line `number`.
+fn rwReadNamedHead(file: str, line: str, number: int) -> (str, List<str>) | RwBadRule:
+  head = (line.stripPrefix("pattern ") ?: "").trim()
+  write = "write `pattern <name>($a, $...b):`, a camelCase name and its holes"
+  open = head.indexOf("(") ?: return rwBad(file, number, write)
+  if not head.endsWith("):"): return rwBad(file, number, write)
+  name = (head.slice(0, open) ?: "").trim()
+  inner = (head.slice(open.add(1, saturate), head.length().sub(2, saturate)) ?: "").trim()
+  bytes = name.bytes()
+  if bytes.length() == 0 or not isLower(byteAt(bytes, 0)):
+    return rwBad(file, number, f'a pattern\'s name is camelCase, as `emptyList`: ${write}')
+  let b = 0
+  while b < bytes.length():
+    c = byteAt(bytes, b)
+    if not isLetter(c) and not isDigit(c):
+      return rwBad(file, number, f'a pattern\'s name is camelCase, as `emptyList`: ${write}')
+    now b = b.add(1, saturate)
+  mut params: List<str> = []
+  if inner != "":
+    for part in inner.split(","):
+      param = part.trim()
+      if not rwIsHoleArg(param, false):
+        return rwBad(
+          file
+          number
+          f'the pattern `${name}` takes `${param}`: a parameter is a named hole, as `$x` or `$...xs`'
+        )
+      bare = param.stripPrefix("$...") ?: (param.stripPrefix("$") ?: param)
+      for seen in params:
+        if (seen.stripPrefix("$...") ?: (seen.stripPrefix("$") ?: seen)) == bare:
+          return rwBad(
+            file
+            number
+            f'the pattern `${name}` takes ${"$" + bare} twice: give each its own name'
+          )
+      now params.push(param)
+  (name, params)
+
+// The pattern `name` whose lines start at `from`, and the index past it:
+// its `match:` and its optional `where:`.
+fn rwReadNamed(
+  file: str
+  lines: List<str>
+  from: int
+  name: str
+  params: List<str>
+  line: int
+) -> (RwNamed, int) | RwBadRule:
+  let mut match_code: List<str> = []
+  let match_line = 0
+  let mut where_code: List<str> = []
+  let where_line = 0
+  let i = from
+  while i < lines.length():
+    text = lines.get(i) ?: ""
+    number = i.add(1, saturate)
+    if rwBlank(text):
+      now i = i.add(1, saturate)
+      continue
+    if rwIndent(text) == 0: break
+    if rwIndent(text) != 2: return rwBad(file, number, "a pattern's parts are indented two spaces")
+    part = rwDedent(text, 2)
+    if part != "match:" and part != "where:":
+      return rwBad(
+        file
+        number
+        f'`${part}` is no part of a pattern: a pattern holds `match:` and `where:`, and `kind:`, `rewrite:` and examples belong to the rule that uses it'
+      )
+    (code, next) = rwSection(lines, i.add(1, saturate), 4)
+    if code.length() == 0:
+      return rwBad(file, number, f'`${part}` needs code below it, indented four spaces')
+    if part == "match:":
+      now match_code = code
+      now match_line = number.add(1, saturate)
+    else:
+      now where_code = code
+      now where_line = number.add(1, saturate)
+    now i = next
+  if match_code.length() == 0: return rwBad(file, line, f'the pattern `${name}` needs `match:`')
+  named = RwNamed(
+    name: name
+    line: line
+    params: params
+    match_code: match_code
+    match_line: match_line
+    where_code: where_code
+    where_line: where_line
+  )
+  (named, i)
+
+// Whether `line` writes a use of a named pattern, `$name(`.
+fn rwHasUse(line: str) -> bool:
+  bytes = line.bytes()
+  let i = 0
+  while i < bytes.length():
+    if byteAt(bytes, i) == 36 and rwStartsName(byteAt(bytes, i.add(1, saturate))):
+      let end = i.add(1, saturate)
+      while end < bytes.length() and rwNameByte(byteAt(bytes, end)):
+        now end = end.add(1, saturate)
+      if byteAt(bytes, end) == 40: return true
+      now i = end
+      continue
+    now i = i.add(1, saturate)
+  false
+
+fn rwHasUses(lines: List<str>) -> bool:
+  for line in lines:
+    if rwHasUse(line): return true
+  false
+
+// Each use of a named pattern in `line`, line `number` of `file`:
+// `$name(` and its arguments, holes, to the `)` that closes it.
+fn rwUses(file: str, line: str, number: int) -> List<RwUse> | RwBadRule:
+  bytes = line.bytes()
+  mut out: List<RwUse> = []
+  let i = 0
+  while i < bytes.length():
+    if byteAt(bytes, i) != 36 or not rwStartsName(byteAt(bytes, i.add(1, saturate))):
+      now i = i.add(1, saturate)
+      continue
+    let end = i.add(1, saturate)
+    while end < bytes.length() and rwNameByte(byteAt(bytes, end)):
+      now end = end.add(1, saturate)
+    if byteAt(bytes, end) != 40:
+      now i = end
+      continue
+    name = sliceText(bytes, i.add(1, saturate), end)
+    let depth = 0
+    let close = -1
+    let k = end
+    while k < bytes.length():
+      c = byteAt(bytes, k)
+      if c == 40 or c == 91 or c == 123:
+        now depth = depth.add(1, saturate)
+      elif c == 41 or c == 93 or c == 125:
+        now depth = depth.sub(1, saturate)
+        if depth == 0:
+          now close = k
+          break
+      now k = k.add(1, saturate)
+    if close < 0:
+      return rwBad(
+        file
+        number
+        f'${rwUseShown(name)} has no `)` on its line: write a use of a pattern on one line'
+      )
+    inner = sliceText(bytes, end.add(1, saturate), close).trim()
+    mut args: List<str> = []
+    if inner != "":
+      for part in inner.split(","):
+        arg = part.trim()
+        if not rwIsHoleArg(arg, true):
+          return rwBad(
+            file
+            number
+            f'${rwUseShown(name)} passes `${arg}`: a pattern takes holes of the rule, as `$x`, `$...xs` or `$_`'
+          )
+        now args.push(arg)
+    now out.push(RwUse(name: name, args: args, line: number, start: i, end: close.add(1, saturate)))
+    now i = close.add(1, saturate)
+  out
+
+// Each hole `line` writes, `$x` or `$...xs`, but not a use's `$name(`.
+fn rwHoleTokens(line: str) -> List<str>:
+  bytes = line.bytes()
+  mut out: List<str> = []
+  let i = 0
+  while i < bytes.length():
+    if byteAt(bytes, i) != 36:
+      now i = i.add(1, saturate)
+      continue
+    let at = i.add(1, saturate)
+    dots = (
+      byteAt(bytes, at) == 46
+      and byteAt(bytes, i.add(2, saturate)) == 46
+      and byteAt(bytes, i.add(3, saturate)) == 46
+    )
+    if dots: now at = i.add(4, saturate)
+    first = byteAt(bytes, at)
+    if not (isLetter(first) or first == 95):
+      now i = at
+      continue
+    let end = at
+    while end < bytes.length() and rwNameByte(byteAt(bytes, end)):
+      now end = end.add(1, saturate)
+    if dots or byteAt(bytes, end) != 40: now out.push(sliceText(bytes, i, end))
+    now i = end
+  out
+
+// `line` of a named pattern's code with each hole that `map` names written
+// as the use passes it, and each other hole but `$_` given `suffix`, so
+// that it is its own to the use. A use of another pattern stays.
+fn rwSubstitute(line: str, map: Map<str, str>, suffix: str) -> str:
+  bytes = line.bytes()
+  mut out = Bytes.withCapacity(bytes.length().add(32, saturate))
+  let i = 0
+  while i < bytes.length():
+    c = byteAt(bytes, i)
+    if c != 36:
+      now out.push(c.to(uint8, wrap))
+      now i = i.add(1, saturate)
+      continue
+    let at = i.add(1, saturate)
+    dots = (
+      byteAt(bytes, at) == 46
+      and byteAt(bytes, i.add(2, saturate)) == 46
+      and byteAt(bytes, i.add(3, saturate)) == 46
+    )
+    if dots: now at = i.add(4, saturate)
+    first = byteAt(bytes, at)
+    if not (isLetter(first) or first == 95):
+      now out.push(c.to(uint8, wrap))
+      now i = i.add(1, saturate)
+      continue
+    let end = at
+    while end < bytes.length() and rwNameByte(byteAt(bytes, end)):
+      now end = end.add(1, saturate)
+    written = sliceText(bytes, i, end)
+    if not dots and byteAt(bytes, end) == 40:
+      now out.append(written.bytes())
+    elif passed := map.get(written):
+      now out.append(passed.bytes())
+    elif written == "$_":
+      now out.append(written.bytes())
+    else:
+      now out.append((written + suffix).bytes())
+    now i = end
+  textOf(out)
+
+// The code of a use of a named pattern: its `match:` with the use's holes
+// for its parameters and its other holes its own to this use, and each
+// pattern it uses expanded in turn. Its `where:` joins `ex.where_code`.
+fn rwExpandUse(
+  file: str
+  use: RwUse
+  patterns: Map<str, RwNamed>
+  stack: List<str>
+  mut ex: RwExpansion
+) -> List<str> | RwBadRule:
+  named = (
+    patterns.get(use.name)
+    ?: return rwBad(
+      file
+      use.line
+      f'${rwUseShown(use.name)} uses a named pattern, and this file has no `pattern ${use.name}`: write it, or name a pattern the file has'
+    )
+  )
+  let cycle = false
+  mut chain: List<str> = []
+  for s in stack:
+    if s == use.name: now cycle = true
+    if cycle: now chain.push(s)
+  if cycle:
+    now chain.push(use.name)
+    return rwBad(
+      file
+      use.line
+      f'the pattern `${use.name}` uses itself (${joinTexts(chain, " -> ")}), so matching would not end: match the part that repeats with a sequence hole, as `$...rest`'
+    )
+  if use.args.length() != named.params.length():
+    return rwBad(
+      file
+      use.line
+      f'${rwUseShown(use.name)} passes ${rfPlural(use.args.length(), "hole")}, and the pattern takes ${rfPlural(named.params.length(), "hole")}: ${joinTexts(named.params, ", ")}'
+    )
+  mut map = Map<str, str>()
+  let k = 0
+  for param in named.params:
+    arg = use.args.get(k) ?: "$_"
+    now k = k.add(1, saturate)
+    many = param.startsWith("$...")
+    if many and not arg.startsWith("$..."):
+      return rwBad(
+        file
+        use.line
+        f'the pattern `${use.name}` takes ${param}, a sequence, and ${rwUseShown(use.name)} passes `${arg}`: pass a sequence hole, as `$...xs`'
+      )
+    if not many and arg.startsWith("$..."):
+      return rwBad(
+        file
+        use.line
+        f'the pattern `${use.name}` takes ${param}, one node, and ${rwUseShown(use.name)} passes `${arg}`: pass a hole, as `$x`'
+      )
+    if arg == "$_":
+      let writes = 0
+      for line in named.match_code.concat(named.where_code):
+        for t in rwHoleTokens(line):
+          if t == param: now writes = writes.add(1, saturate)
+      if writes > 1:
+        return rwBad(
+          file
+          use.line
+          f'the pattern `${use.name}` writes ${param} more than once, in `match:` or `where:`, and `$_` matches anything and binds nothing: pass a named hole'
+        )
+    now map[param] = arg
+  now ex.count = ex.count.add(1, saturate)
+  if ex.count > rwMostUses():
+    return rwBad(
+      file
+      use.line
+      f'the patterns used here expand to over ${rwMostUses()} uses, as a pattern that uses another twice at each level does: match the part that repeats with a sequence hole, as `$...rest`'
+    )
+  suffix = f'__of__${use.name}__${ex.count}'
+  inner = stack.concat([use.name])
+  mut where_code: List<str> = []
+  for line in named.where_code:
+    now where_code.push(rwSubstitute(line, map, suffix))
+  conditions = (rwExpandWhere(file, where_code, named.where_line, patterns, inner, mut ex))!
+  for c in conditions:
+    now ex.where_code.push(c)
+  mut code: List<str> = []
+  for line in named.match_code:
+    now code.push(rwSubstitute(line, map, suffix))
+  rwExpandCode(file, code, named.match_line, patterns, inner, mut ex)
+
+// The lines of `match:`, the first of them line `first` of `file`, with
+// each use of a named pattern expanded: a use on a line of its own by its
+// lines, indented as the use is, and one inside a line by its one line,
+// an expression, in parentheses.
+fn rwExpandCode(
+  file: str
+  lines: List<str>
+  first: int
+  patterns: Map<str, RwNamed>
+  stack: List<str>
+  mut ex: RwExpansion
+) -> List<str> | RwBadRule:
+  mut out: List<str> = []
+  let k = 0
+  for line in lines:
+    number = first.add(k, saturate)
+    now k = k.add(1, saturate)
+    uses = (rwUses(file, line, number))!
+    if uses.length() == 0:
+      now out.push(line)
+      continue
+    indent = rwIndent(line)
+    whole = uses.get(0) ?: RwUse(name: "", args: [], line: 0, start: 0, end: 0)
+    if (
+      uses.length() == 1
+      and whole.start == indent
+      and whole.end == line.trimEnd().bytes().length()
+    ):
+      body = (rwExpandUse(file, whole, patterns, stack, mut ex))!
+      for b in body:
+        if rwBlank(b): now out.push("") else: now out.push(" ".repeat(indent) + b)
+      continue
+    bytes = line.bytes()
+    let written = ""
+    let at = 0
+    for use in uses:
+      body = (rwExpandUse(file, use, patterns, stack, mut ex))!
+      one = body.get(0) ?: ""
+      if body.length() != 1:
+        return rwBad(
+          file
+          number
+          f'the pattern `${use.name}` is more than one line, and ${rwUseShown(use.name)} stands inside a line: write it on a line of its own'
+        )
+      parsed = (rwParsePattern(file, number, [one], "match:"))!
+      if not parsed.expression:
+        return rwBad(
+          file
+          number
+          f'the pattern `${use.name}` matches statements, and ${rwUseShown(use.name)} stands where an expression goes: write it on a line of its own'
+        )
+      now written = written + sliceText(bytes, at, use.start) + "(" + one + ")"
+      now at = use.end
+    now out.push(written + sliceText(bytes, at, bytes.length()))
+  out
+
+// The lines of `where:`, the first of them line `first` of `file`, with
+// each `$x.matches($name(...))` written `$x.matches(<n>, <its holes>)`:
+// `<n>` indexes `ex.matchers`, which gains the named pattern's code and
+// conditions for this use, and the holes passed stay for the check that
+// `match:` has them.
+fn rwExpandWhere(
+  file: str
+  lines: List<str>
+  first: int
+  patterns: Map<str, RwNamed>
+  stack: List<str>
+  mut ex: RwExpansion
+) -> List<str> | RwBadRule:
+  mut out: List<str> = []
+  let k = 0
+  for line in lines:
+    number = first.add(k, saturate)
+    now k = k.add(1, saturate)
+    uses = (rwUses(file, line, number))!
+    tested = line.split(".matches(").length().sub(1, saturate)
+    bytes = line.bytes()
+    let written = ""
+    let at = 0
+    for use in uses:
+      before = sliceText(bytes, 0, use.start)
+      if not before.endsWith(".matches(") or byteAt(bytes, use.end) != 41:
+        wanted = "$x.matches($" + use.name + "(...))"
+        return rwBad(
+          file
+          number
+          f'`where:` tests a hole against a named pattern with `.matches`: write `${wanted}`'
+        )
+      saved = ex.where_code
+      now ex.where_code = []
+      code = (rwExpandUse(file, use, patterns, stack, mut ex))!
+      conditions = ex.where_code
+      now ex.where_code = saved
+      let match_line = 0
+      let where_line = 0
+      if named := patterns.get(use.name):
+        now match_line = named.match_line
+        now where_line = if named.where_line > 0: named.where_line else: named.match_line
+      now ex.matchers.push(
+        RwMatcherCode(code: code, line: match_line, where_code: conditions, where_line: where_line)
+      )
+      mut passed: List<str> = [f'${ex.matchers.length().sub(1, saturate)}']
+      for arg in use.args:
+        if arg != "$_": now passed.push(arg)
+      now written = written + sliceText(bytes, at, use.start) + joinTexts(passed, ", ")
+      now at = use.end
+    if tested != uses.length():
+      return rwBad(
+        file
+        number
+        "`.matches` tests a hole against a named pattern: write `$x.matches($name(...))`"
+      )
+    now out.push(written + sliceText(bytes, at, bytes.length()))
+  out
+
+// A refusal of the named pattern `name`, or null: the patterns it uses,
+// first, and then its own code, as a rule's `match:` and `where:` with its
+// parameters as holes. `checked` holds the patterns that passed.
+fn rwCheckNamed(
+  file: str
+  name: str
+  patterns: Map<str, RwNamed>
+  stack: List<str>
+  mut checked: Map<str, bool>
+) -> null | RwBadRule:
+  if checked.has(name): return null
+  named = patterns.get(name) ?: return null
+  inner = stack.concat([name])
+  // What it writes, at its own lines, before what it uses.
+  _ = (rwParsePattern(file, named.match_line, named.match_code, "match:"))!
+  let k = 0
+  for line in named.match_code.concat(named.where_code):
+    let number = named.match_line.add(k, saturate)
+    if k >= named.match_code.length():
+      now number = named.where_line.add(k.sub(named.match_code.length(), saturate), saturate)
+    now k = k.add(1, saturate)
+    uses = (rwUses(file, line, number))!
+    for use in uses:
+      if not patterns.has(use.name):
+        return rwBad(
+          file
+          number
+          f'${rwUseShown(use.name)} uses a named pattern, and this file has no `pattern ${use.name}`: write it, or name a pattern the file has'
+        )
+      for s in inner:
+        if s == use.name:
+          mut chain: List<str> = []
+          let on = false
+          for t in inner:
+            if t == use.name: now on = true
+            if on: now chain.push(t)
+          now chain.push(use.name)
+          return rwBad(
+            file
+            number
+            f'the pattern `${use.name}` uses itself (${joinTexts(chain, " -> ")}), so matching would not end: match the part that repeats with a sequence hole, as `$...rest`'
+          )
+      rwCheckNamed(file, use.name, patterns, inner, mut checked)!
+  for param in named.params:
+    let found = false
+    for line in named.match_code:
+      for t in rwHoleTokens(line):
+        if t == param: now found = true
+    if not found:
+      return rwBad(
+        file
+        named.line
+        f'the pattern `${name}` takes ${param}, and its `match:` does not write it: write it there, or drop it'
+      )
+  use = RwUse(name: name, args: named.params, line: named.line, start: 0, end: 0)
+  mut ex = RwExpansion(count: 0, where_code: [], matchers: [])
+  code = (rwExpandUse(file, use, patterns, stack, mut ex))!
+  rule = RwRule(
+    id: name
+    file: file
+    line: named.line
+    doc: []
+    kind: "suggest"
+    message: ""
+    match_code: code
+    match_line: named.match_line
+    where_code: ex.where_code
+    where_line: if named.where_line > 0: named.where_line else: named.match_line
+    rewrite_code: []
+    rewrite_line: 0
+    examples: []
+    matchers: ex.matchers
+  )
+  _ = (rwCompile(rule))!
+  now checked[name] = true
+  null
+
+// `rule` with each use of a named pattern expanded: in `match:`, by the
+// pattern's code, whose conditions join `where:`, and in `where:`, as
+// `matches` of it. `rewrite:` writes code, so it uses none.
+fn rwExpandRule(rule: RwRule, patterns: Map<str, RwNamed>) -> RwRule | RwBadRule:
+  file = rule.file
+  let k = 0
+  for line in rule.rewrite_code:
+    number = rule.rewrite_line.add(k, saturate)
+    now k = k.add(1, saturate)
+    uses = (rwUses(file, line, number))!
+    if use := uses.get(0):
+      return rwBad(
+        file
+        number
+        f'`rewrite:` writes code, and ${rwUseShown(use.name)} matches code: write the code itself in `rewrite:`'
+      )
+  let tests = rwHasUses(rule.match_code) or rwHasUses(rule.where_code)
+  for line in rule.where_code:
+    if line.contains(".matches("): now tests = true
+  if not tests: return rule
+  // The rule's own code, at its own lines, first.
+  if rwHasUses(rule.match_code):
+    _ = (rwParsePattern(file, rule.match_line, rule.match_code, "match:"))!
+  mut ex = RwExpansion(count: 0, where_code: [], matchers: [])
+  own = (rwExpandWhere(file, rule.where_code, rule.where_line, patterns, [], mut ex))!
+  code = (rwExpandCode(file, rule.match_code, rule.match_line, patterns, [], mut ex))!
+  mut where_code = own
+  for c in ex.where_code:
+    now where_code.push(c)
+  RwRule(
+    ...rule
+    match_code: code
+    where_code: where_code
+    where_line: if rule.where_line > 0: rule.where_line else: rule.match_line
+    matchers: ex.matchers
+  )

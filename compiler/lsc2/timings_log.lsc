@@ -1,0 +1,1008 @@
+// lsc's timings log (docs/timings-log.md): each `fmt`, `check`, `build`,
+// `run` and `test` records one local JSON line for analysis, so how long
+// lsc takes can be read rather than measured by hand; `lsc stats` reads
+// it (stats_tool.lsc). The goal: the stats can be checked from the log,
+// with no other observability needed.
+//
+// A record holds measurements, the command's result, and lsc's, the
+// repo's, the host's and the lane's names; never source text, an
+// argument or a path. The repo's name is the basename of its remote URL's
+// path (`timingsRepoName`); the head is its commit. `LSC_TIMINGS_LOG=off`
+// disables log writes; another nonempty value selects the path; unset or
+// empty, the default. A logging error is ignored and never replaces the
+// command's result (`timingsWriteHeld`).
+//
+// A timed command sends what it measures while it runs (`measure`) to a
+// channel that `main` reads once it ends (`timingsRecord`): each phase's
+// milliseconds, as `--timings` prints them (timings.lsc), the files and
+// lines it read, and its caches' answers.
+
+// The commands the log times.
+fn timingsCommands() -> List<str>:
+  ["fmt", "check", "build", "run", "test"]
+
+// A log at or past this size is renamed to `<path>.1` before a write:
+// about 20,000 records. The hourly collector (a later PR) is to take both
+// files.
+fn timingsMaxBytes() -> int:
+  8388608
+
+// One thing a timed command measured: a phase's milliseconds (`kind`
+// "phase"), a count (`kind` "count": "files" or "lines"), or a cache's
+// answer (`kind` "cache", `name` "hit", "miss" or "off", `value` 1 each).
+struct Measure:
+  kind: str
+  name: str
+  value: int
+
+// Room in the channel for this many measures; one that finds it full is
+// dropped, so a measure never waits.
+fn measuresRoom() -> int in 1..1000000:
+  256
+
+// The channel a timed command sends its measures to.
+fn measures() -> Channel<Measure>:
+  Channel<Measure>(capacity: measuresRoom())
+
+// The channel where the log is on, else null. With logging off, no
+// context is gathered, no measures are delivered and no record is
+// written; `main`'s clock read at its start, `timingsRecord`'s at its end
+// and the loader's line-total bookkeeping still occur.
+fn timingsSink[env]() -> Channel<Measure> | null:
+  if timingsPath() is null: return null
+  measures()
+
+// Sends a measure to `sink` where there is one, without waiting for room.
+fn measure(sink: Channel<Measure> | null, kind: str, name: str, value: int):
+  if to := sink: _ <= to.trySend(Measure(kind: kind, name: name, value: value))
+
+// A phase's milliseconds, for `sink`.
+fn measurePhase(sink: Channel<Measure> | null, name: str, ms: int):
+  await measure(sink, "phase", name, ms)
+
+// A count, for `sink`.
+fn measureCount(sink: Channel<Measure> | null, name: str, value: int):
+  await measure(sink, "count", name, value)
+
+// A cache's answer, "hit", "miss" or "off", for `sink`.
+fn measureCache(sink: Channel<Measure> | null, answer: str):
+  await measure(sink, "cache", answer, 1)
+
+// The log's path, or null where it is off: `LSC_TIMINGS_LOG` where it is
+// set and not `off`, else beside the diagnostics log, in
+// `$XDG_STATE_HOME/lightscript` or `~/.local/state/lightscript`.
+fn timingsPath[env]() -> str | null:
+  given = diagValue("LSC_TIMINGS_LOG") ?: ""
+  if given == "off": return null
+  if given != "": return given
+  state = diagValue("XDG_STATE_HOME") ?: ""
+  if state.startsWith("/"): return diagJoin(diagJoin(state, "lightscript"), "timings.jsonl")
+  home = diagValue("HOME") ?: ""
+  if home == "": return null
+  diagJoin(home, ".local/state/lightscript/timings.jsonl")
+
+// Whether the log's path came from `LSC_TIMINGS_LOG`.
+fn timingsOverride[env]() -> bool:
+  given = diagValue("LSC_TIMINGS_LOG") ?: ""
+  given != "" and given != "off"
+
+// `text` kept to the bytes a label may hold (letters, digits, `.`, `_`
+// and `-`), at most `max` of them: what the log keeps of a host, a lane
+// or a repo name.
+fn timingsLabel(text: str, max: int) -> str:
+  mut out = Bytes.withCapacity(32)
+  for b in text.bytes():
+    c = int(b)
+    if out.length() < max and (isWord(c) or c == 45 or c == 46): now out.push(b)
+  textOf(out)
+
+// The lane that ran the command: `PO_AGENT`, else `LSC_AGENT`, as a
+// label; else the lane an agent account's user name carries; or "".
+fn timingsLane[env]() -> str:
+  for name in ["PO_AGENT", "LSC_AGENT"]:
+    if value := diagValue(name):
+      label = timingsLabel(value, 64)
+      if label != "": return label
+  user = env.userName()
+  if user is str: return timingsClipLane(user)
+  ""
+
+// The lane an agent account's user name carries, as a label, or "".
+fn timingsClipLane(user: str) -> str:
+  if not user.startsWith("clip-"): return ""
+  timingsLabel(user.slice(5, user.length()) ?: "", 64)
+
+// The repo the command ran in and its head, from the `.git` above the
+// working directory, read as files (no `git` child, which would cost
+// more than the log may): null where there is none.
+struct TimingsRepo:
+  name: str
+  head: str
+
+// The repo's name from a remote's URL: the basename of the URL's path,
+// without `.git`, as a label; "" where the URL has no path. The authority
+// (host, user, password), a query and a fragment are never read, so no
+// credential in the URL can reach the record. The URL's forms, as git
+// takes them: `scheme://[user@]host[:port]/path`, scp's
+// `[user@]host:path`, and a local path.
+fn timingsRepoName(url: str) -> str:
+  let rest = url.trim()
+  // A query or a fragment, which may hold a token, is cut first.
+  if q := rest.indexOf("?"):
+    now rest = rest.slice(0, q) ?: ""
+  if f := rest.indexOf("#"): now rest = rest.slice(0, f) ?: ""
+  let path = rest
+  if scheme := rest.indexOf("://"):
+    after = rest.slice(scheme.add(3, saturate), rest.length()) ?: ""
+    slash = after.indexOf("/") ?: return ""
+    now path = after.slice(slash, after.length()) ?: ""
+  elif colon := rest.indexOf(":"):
+    // scp's form: no `/` before the first `:`. A bracketed (IPv6) host is
+    // not read: its colons are not the separator, so no repo is named.
+    head = rest.slice(0, colon) ?: ""
+    if head.contains("["): return ""
+    if not head.contains("/"): now path = rest.slice(colon.add(1, saturate), rest.length()) ?: ""
+  while path.endsWith("/"):
+    now path = path.slice(0, path.length().sub(1, saturate)) ?: ""
+  if path.endsWith(".git"): now path = path.slice(0, path.length().sub(4, saturate)) ?: ""
+  cut = path.lastIndexOf("/") ?: -1
+  timingsLabel(path.slice(cut.add(1, saturate), path.length()) ?: "", 64)
+
+// A git config value, parsed as git parses the supported part of its
+// syntax: double quotes, the escapes `\\`, `\"`, `\t`, `\n` and `\b`, and a
+// `;` or `#` comment outside quotes, trimmed outside quotes; "" for a
+// malformed or unsupported value (an unterminated quote, another escape,
+// or a line continued by a final backslash), which then names no repo.
+fn timingsConfigValue(raw: str) -> str:
+  bytes = raw.bytes()
+  mut out = Bytes()
+  let quoted = false
+  let i = 0
+  // Where the value's text ends outside quotes, to drop trailing blanks.
+  let kept = 0
+  while i < bytes.length():
+    c = int(bytes.get(i) ?: 0)
+    now i = i.add(1, saturate)
+    if c == 92:
+      if i >= bytes.length(): return ""
+      e = int(bytes.get(i) ?: 0)
+      now i = i.add(1, saturate)
+      if e == 92 or e == 34:
+        now out.push(e.to(uint8, wrap))
+      elif e == 116:
+        now out.push(9)
+      elif e == 110:
+        now out.push(10)
+      elif e == 98:
+        now out.push(8)
+      else:
+        return ""
+      now kept = out.length()
+      continue
+    if c == 34:
+      now quoted = not quoted
+      now kept = out.length()
+      continue
+    if not quoted and (c == 59 or c == 35): break
+    if not quoted and (c == 32 or c == 9) and out.length() == 0: continue
+    now out.push(c.to(uint8, wrap))
+    if quoted or not (c == 32 or c == 9): now kept = out.length()
+  if quoted: return ""
+  textOf(out.slice(0, kept) ?: Bytes())
+
+// Whether a config line goes on to the next: an unescaped backslash
+// immediately before the physical newline (a trailing `\r` aside) continues
+// a git config value, except inside a comment (`;` or `#` outside quotes).
+fn timingsContinues(line: str) -> bool:
+  bytes = line.bytes()
+  let end = bytes.length()
+  if end > 0 and int(bytes.get(end.sub(1, saturate)) ?: 0) == 13: now end = end.sub(1, saturate)
+  let quoted = false
+  let escaped = false
+  let i = 0
+  while i < end:
+    c = int(bytes.get(i) ?: 0)
+    now i = i.add(1, saturate)
+    if escaped:
+      now escaped = false
+      continue
+    if c == 92:
+      now escaped = true
+      continue
+    if c == 34:
+      now quoted = not quoted
+      continue
+    if not quoted and (c == 59 or c == 35): return false
+  escaped
+
+// The URL of the remote `origin` in a git config's `text`, else of its
+// first remote, else "".
+fn timingsRemoteUrl(text: str) -> str:
+  let section = ""
+  let first = ""
+  // A config with a value continued onto the next line is not parsed
+  // further: where continuations are, which lines hold values is no
+  // longer certain, so it names no remote at all.
+  lines = text.split("\n")
+  for line in lines:
+    if timingsContinues(line): return ""
+  for line in lines:
+    t = line.trim()
+    if t.startsWith("["):
+      now section = t
+      continue
+    if not section.startsWith("[remote ") or not t.startsWith("url"): continue
+    eq = t.indexOf("=") ?: continue
+    key = (t.slice(0, eq) ?: "").trim()
+    if key != "url": continue
+    url = timingsConfigValue(t.slice(eq.add(1, saturate), t.length()) ?: "")
+    if section == "[remote \"origin\"]": return url
+    if first == "": now first = url
+  first
+
+// The text of the file at `path`, or "" where it is not a regular file
+// this user owns (`timingsReadFile`): a `.git` another user put above the
+// working directory, or a FIFO there, is never read.
+// Oversized or nonregular files are skipped after opening and checking
+// their metadata (`timingsReadFile`).
+fn timingsRead[fs.read](path: str) -> str:
+  read <= timingsReadFile(path, timingsReadMax())
+  if found := read: return found.textLossy()
+  ""
+
+// The bytes of the file at `path`, read through a handle opened with no
+// link followed (`fs.open`, which opens only a regular file, and never
+// blocks on a FIFO), whose own `info` (fstat) must say a regular file this
+// user owns of at most `max` bytes; else null. So a file swapped in at the
+// path between a check and the read is never read.
+fn timingsReadFile[fs.read](path: str, max: int) -> Bytes | null:
+  opened <= fs.open(path, write: false, create: false, noFollow: true)
+  if opened is IoError: return null
+  let handle = opened
+  info <= handle.info()
+  if info is IoError or info.kind != "file" or not info.mine or info.size > max:
+    now handle.close()
+    return null
+  read <= handle.readAt(0, info.size)
+  now handle.close()
+  if read is Bytes: return read
+  null
+
+// The largest `.git` file the log reads but `packed-refs`, in bytes.
+fn timingsReadMax() -> int:
+  65536
+
+// Whether `text` is a commit: 40 or 64 lowercase hex digits.
+fn timingsCommit(text: str) -> bool:
+  lowerHex(text, 40) or lowerHex(text, 64)
+
+// The commit `ref`, as `refs/heads/main`, names in the git directory
+// `common`: its loose file, else its `packed-refs` line, else "".
+fn timingsRef[fs.read](common: str, ref: str) -> str:
+  if ref.contains("..") or ref.startsWith("/"): return ""
+  loose <= timingsRead(diagJoin(common, ref))
+  sha = loose.trim()
+  if timingsCommit(sha): return sha
+  // Files above `packedRefsMax` are skipped; a head stored only there is
+  // omitted until a loose ref is available (the branch's next commit).
+  // Reading lightscript's 609 KB one cost a record about 0.4 to 0.5 ms on
+  // Nov 16 (a PR host: 0.87 to 0.97 ms with the read, 0.47 without).
+  packed <= timingsReadFile(diagJoin(common, "packed-refs"), packedRefsMax())
+  if found := packed: return packedRefCommit(found, ref)
+  ""
+
+// The largest `packed-refs` the log reads for a head, in bytes.
+fn packedRefsMax() -> int:
+  131072
+
+// The commit of `ref`'s line in a `packed-refs` file's bytes (at most
+// `packedRefsMax` of them), or "". The line is found by its bytes, not by
+// splitting the file, and its commit is the text from the line's start,
+// 40 or 64 digits.
+fn packedRefCommit(packed: Bytes, ref: str) -> str:
+  at = packed.indexOf((" " + ref + "\n").bytes()) ?: return ""
+  from = if at > 65: at.sub(65, saturate) else: 0
+  window = packed.slice(from, at) ?: return ""
+  start = window.lastIndexOf("\n".bytes())
+  let commit = window
+  if line_start := start:
+    now commit = window.slice(line_start.add(1, saturate), window.length()) ?: Bytes()
+  elif from > 0:
+    return ""
+  text = commit.textLossy()
+  if timingsCommit(text): return text
+  ""
+
+// The repo of the git directory `git_dir` (a checkout's `.git`, or a
+// worktree's), whose shared directory a `commondir` file names.
+fn timingsRepoAt[fs.read](git_dir: str) -> TimingsRepo:
+  let common = git_dir
+  // Only a worktree's git directory, `<common>/worktrees/<name>`, has a
+  // `commondir`, so a checkout's costs no read.
+  if git_dir.contains("/worktrees/"):
+    named <= timingsRead(diagJoin(git_dir, "commondir"))
+    pointed = named.trim()
+    if pointed != "": now common = diagJoin(git_dir, pointed)
+  head_text <= timingsRead(diagJoin(git_dir, "HEAD"))
+  head = head_text.trim()
+  let sha = ""
+  if head.startsWith("ref: "):
+    found <= timingsRef(common, (head.slice(5, head.length()) ?: "").trim())
+    now sha = found
+  elif timingsCommit(head):
+    now sha = head
+  config <= timingsRead(diagJoin(common, "config"))
+  TimingsRepo(name: timingsRepoName(timingsRemoteUrl(config)), head: sha)
+
+// The repo above the working directory, or null: the nearest `.git`, a
+// directory or a worktree's file that names one (`gitdir: <dir>`).
+fn timingsRepo[env, fs.read]() -> TimingsRepo | null:
+  let dir = diagCwd()
+  if not dir.startsWith("/"): return null
+  let steps = 0
+  while steps < 64:
+    now steps = steps.add(1, saturate)
+    dot = diagJoin(dir, ".git")
+    info <= fs.info(dot)
+    if info is FileInfo:
+      // Only this user's own `.git` names the repo: another user's above
+      // the working directory, as a stray `/tmp/.git`, names none.
+      if not info.mine:
+        return null
+      if info.kind == "dir":
+        at <= timingsRepoAt(dot)
+        return at
+      if info.kind == "file":
+        text <= timingsRead(dot)
+        line = text.trim()
+        if line.startsWith("gitdir: "):
+          git_dir = (line.slice(8, line.length()) ?: "").trim()
+          at <= timingsRepoAt(diagJoin(dir, git_dir))
+          return at
+        return null
+    if dir == "/": return null
+    now dir = diagParent(dir)
+  null
+
+// What a command's measures add up to: each phase's milliseconds, summed
+// where a phase ran twice (the time was spent twice), in the order they
+// first came; and the last count and the last cache answer, so a build
+// that loads again (build_cache.lsc, `memoFailed`) counts its sources and
+// its answer once.
+struct TimingsTotals:
+  phases: List<(str, int)>
+  files: int
+  lines: int
+  hits: int
+  misses: int
+  off: int
+  // The kept units lsc2's encode cache found differ from encoding them
+  // again, which made the build encode every unit afresh (compile.lsc,
+  // `x86PartsChecked`); 0 for none.
+  encode_differed: int = 0
+  // Early cutoff (compile.lsc, `encodeCutoffVerdictOf`): builds whose
+  // cutoff sample compared any kept unit with encoding it again, the kept
+  // units it compared, the kept units the packs held (the share's
+  // denominator), and the kept units any build under the cutoff found
+  // differ.
+  early_cutoff_verified: int = 0
+  early_cutoff_units_compared: int = 0
+  early_cutoff_units_kept: int = 0
+  early_cutoff_mismatch: int = 0
+  // Check cutoff (check_cache.lsc, `checkCutoffMeasures`): the kept check
+  // runs compared with checking them again, and those that differed.
+  check_cutoff_compared: int = 0
+  check_cutoff_mismatch: int = 0
+  check_cutoff_skipped: int = 0
+  check_cutoff_capped: int = 0
+  // The times a check's loop applied the deferred tables before a run,
+  // not at the barrier after it (check_cache.lsc, `checkLinkedKept`).
+  check_loop_barriers: int = 0
+  // Under `LSC_REST_REUSE` (rest_reuse.lsc): the modules a check keyed, those
+  // whose rest lists it read from the last build's, and, under "verify",
+  // those it checked against gathering them.
+  rest_reuse_modules: int = 0
+  rest_reuse_kept: int = 0
+  rest_reuse_verified: int = 0
+  // Under `LSC_MODULE_INTERFACES=verify` (interfaces.lsc): the modules
+  // whose stamp and interface reads agreed with the last build's, and those
+  // where only the stamp moved, or only a read.
+  iface_agree: int = 0
+  iface_key_only: int = 0
+  iface_iface_only: int = 0
+  // And the modules it compared none for: their own text moved, or the
+  // last build had no record of them; so a build under verify that
+  // compared nothing still says it ran.
+  iface_text: int = 0
+  iface_new: int = 0
+
+// Every measure in `sink` now, added up.
+fn timingsTotals(sink: Channel<Measure>) -> TimingsTotals:
+  let mut phases: List<(str, int)> = []
+  // -1: not measured, which leaves the field out; 0 is a count.
+  let files = -1
+  let lines = -1
+  let hits = 0
+  let misses = 0
+  let off = 0
+  let encode_differed = 0
+  let early_cutoff_verified = 0
+  let early_cutoff_units_compared = 0
+  let early_cutoff_units_kept = 0
+  let early_cutoff_mismatch = 0
+  let check_cutoff_compared = 0
+  let check_cutoff_mismatch = 0
+  let check_cutoff_skipped = 0
+  let check_cutoff_capped = 0
+  let check_loop_barriers = 0
+  let rest_reuse_modules = 0
+  let rest_reuse_kept = 0
+  let rest_reuse_verified = 0
+  let iface_agree = 0
+  let iface_key_only = 0
+  let iface_iface_only = 0
+  let iface_text = 0
+  let iface_new = 0
+  let taken = 0
+  while taken < measuresRoom():
+    now taken = taken.add(1, saturate)
+    got <= sink.tryReceive()
+    if got is ChannelClosed: break
+    m = got ?: break
+    if m.kind == "phase":
+      let found = false
+      mut next: List<(str, int)> = []
+      for (name, ms) in phases:
+        if name == m.name:
+          now next.push((name, ms.add(m.value, saturate)))
+          now found = true
+        else:
+          now next.push((name, ms))
+      if not found: now next.push((m.name, m.value))
+      now phases = next
+    elif m.kind == "count":
+      if m.name == "files": now files = m.value
+      if m.name == "lines": now lines = m.value
+      if m.name == "encode_differed": now encode_differed = encode_differed.add(m.value, saturate)
+      if m.name == "early_cutoff_verified":
+        now early_cutoff_verified = early_cutoff_verified.add(m.value, saturate)
+      if m.name == "early_cutoff_units_compared":
+        now early_cutoff_units_compared = early_cutoff_units_compared.add(m.value, saturate)
+      if m.name == "early_cutoff_units_kept":
+        now early_cutoff_units_kept = early_cutoff_units_kept.add(m.value, saturate)
+      if m.name == "early_cutoff_mismatch":
+        now early_cutoff_mismatch = early_cutoff_mismatch.add(m.value, saturate)
+      if m.name == "check_cutoff_compared":
+        now check_cutoff_compared = check_cutoff_compared.add(m.value, saturate)
+      if m.name == "check_cutoff_mismatch":
+        now check_cutoff_mismatch = check_cutoff_mismatch.add(m.value, saturate)
+      if m.name == "check_cutoff_skipped":
+        now check_cutoff_skipped = check_cutoff_skipped.add(m.value, saturate)
+      if m.name == "check_cutoff_capped":
+        now check_cutoff_capped = check_cutoff_capped.add(m.value, saturate)
+      if m.name == "check_loop_barriers":
+        now check_loop_barriers = check_loop_barriers.add(m.value, saturate)
+      if m.name == "rest_reuse_modules":
+        now rest_reuse_modules = rest_reuse_modules.add(m.value, saturate)
+      if m.name == "rest_reuse_kept": now rest_reuse_kept = rest_reuse_kept.add(m.value, saturate)
+      if m.name == "rest_reuse_verified":
+        now rest_reuse_verified = rest_reuse_verified.add(m.value, saturate)
+      if m.name == "iface_agree": now iface_agree = iface_agree.add(m.value, saturate)
+      if m.name == "iface_key_only": now iface_key_only = iface_key_only.add(m.value, saturate)
+      if m.name == "iface_iface_only":
+        now iface_iface_only = iface_iface_only.add(m.value, saturate)
+      if m.name == "iface_text": now iface_text = iface_text.add(m.value, saturate)
+      if m.name == "iface_new": now iface_new = iface_new.add(m.value, saturate)
+    elif m.kind == "cache":
+      now hits = if m.name == "hit": 1 else: 0
+      now misses = if m.name == "miss": 1 else: 0
+      now off = if m.name == "off": 1 else: 0
+  TimingsTotals(
+    phases: phases
+    files: files
+    lines: lines
+    hits: hits
+    misses: misses
+    off: off
+    encode_differed: encode_differed
+    early_cutoff_verified: early_cutoff_verified
+    early_cutoff_units_compared: early_cutoff_units_compared
+    early_cutoff_units_kept: early_cutoff_units_kept
+    early_cutoff_mismatch: early_cutoff_mismatch
+    check_cutoff_compared: check_cutoff_compared
+    check_cutoff_mismatch: check_cutoff_mismatch
+    check_cutoff_skipped: check_cutoff_skipped
+    check_cutoff_capped: check_cutoff_capped
+    check_loop_barriers: check_loop_barriers
+    rest_reuse_modules: rest_reuse_modules
+    rest_reuse_kept: rest_reuse_kept
+    rest_reuse_verified: rest_reuse_verified
+    iface_agree: iface_agree
+    iface_key_only: iface_key_only
+    iface_iface_only: iface_iface_only
+    iface_text: iface_text
+    iface_new: iface_new
+  )
+
+// The lines of `loaded`'s files: module loads reuse the loader's line
+// total (modules.lsc, `Loaded.lines`); a load without a stored total, as a
+// standalone file's, is scanned here, only where the log is on.
+fn loadedLines(loaded: Loaded) -> int:
+  if loaded.lines > 0: return loaded.lines
+  let lines = 0
+  for unit in loaded.units:
+    now lines = lines.add(sourceLines(unit.text), saturate)
+  lines
+
+// A program's files and lines, as it is loaded, for `sink`.
+fn measureLoaded(sink: Channel<Measure> | null, loaded: Loaded):
+  if to := sink:
+    await measureCount(to, "files", loaded.files.length())
+    await measureCount(to, "lines", loadedLines(loaded))
+
+// `files` sources whose text is `source`, for `sink`.
+fn measureSources(sink: Channel<Measure> | null, files: int, source: str):
+  if to := sink:
+    await measureCount(to, "files", files)
+    await measureCount(to, "lines", sourceLines(source))
+
+// What a record says beyond its totals.
+struct TimingsFacts:
+  time: int
+  lsc: str
+  command: str
+  repo: TimingsRepo | null
+  wall_ms: int
+  exit: int
+  host: str
+  lane: str
+
+// One record, a line of JSON (docs/timings-log.md, "A record").
+fn timingsLine(facts: TimingsFacts, totals: TimingsTotals) -> str:
+  let r = diagNum("{", "v", 1)
+  now r = diagNum(r, "time", facts.time)
+  now r = diagStr(r, "source", "lsc")
+  now r = diagStr(r, "lsc", facts.lsc)
+  now r = diagStr(r, "command", facts.command)
+  if repo := facts.repo:
+    if repo.name != "": now r = diagStr(r, "repo", repo.name)
+    if repo.head != "": now r = diagStr(r, "head", repo.head)
+  // A count the command did not measure (docs/timings-log.md, `files`,
+  // `lines`) is left out; a measured 0 is written.
+  if totals.files >= 0:
+    now r = diagNum(r, "files", totals.files)
+  if totals.lines >= 0: now r = diagNum(r, "lines", totals.lines)
+  now r = diagNum(r, "wall_ms", facts.wall_ms)
+  let phases = diagKey(r, "phases") + "{"
+  for (name, ms) in totals.phases:
+    now phases = diagNum(phases, name, ms)
+  now r = phases + "}"
+  now r = diagNum(r, "cache_hits", totals.hits)
+  now r = diagNum(r, "cache_misses", totals.misses)
+  if totals.off > 0: now r = diagNum(r, "cache_off", totals.off)
+  if totals.encode_differed > 0: now r = diagNum(r, "encode_differed", totals.encode_differed)
+  if totals.early_cutoff_verified > 0:
+    now r = diagNum(r, "early_cutoff_verified", totals.early_cutoff_verified)
+  if totals.early_cutoff_units_compared > 0:
+    now r = diagNum(r, "early_cutoff_units_compared", totals.early_cutoff_units_compared)
+  if totals.early_cutoff_units_kept > 0:
+    now r = diagNum(r, "early_cutoff_units_kept", totals.early_cutoff_units_kept)
+  if totals.early_cutoff_mismatch > 0:
+    now r = diagNum(r, "early_cutoff_mismatch", totals.early_cutoff_mismatch)
+  if totals.check_cutoff_compared > 0:
+    now r = diagNum(r, "check_cutoff_compared", totals.check_cutoff_compared)
+  if totals.check_cutoff_mismatch > 0:
+    now r = diagNum(r, "check_cutoff_mismatch", totals.check_cutoff_mismatch)
+  if totals.check_cutoff_skipped > 0:
+    now r = diagNum(r, "check_cutoff_skipped", totals.check_cutoff_skipped)
+  if totals.check_cutoff_capped > 0:
+    now r = diagNum(r, "check_cutoff_capped", totals.check_cutoff_capped)
+  if totals.check_loop_barriers > 0:
+    now r = diagNum(r, "check_loop_barriers", totals.check_loop_barriers)
+  if totals.rest_reuse_modules > 0:
+    now r = diagNum(r, "rest_reuse_modules", totals.rest_reuse_modules)
+  if totals.rest_reuse_kept > 0: now r = diagNum(r, "rest_reuse_kept", totals.rest_reuse_kept)
+  if totals.rest_reuse_verified > 0:
+    now r = diagNum(r, "rest_reuse_verified", totals.rest_reuse_verified)
+  if totals.iface_agree > 0: now r = diagNum(r, "iface_agree", totals.iface_agree)
+  if totals.iface_key_only > 0: now r = diagNum(r, "iface_key_only", totals.iface_key_only)
+  if totals.iface_iface_only > 0: now r = diagNum(r, "iface_iface_only", totals.iface_iface_only)
+  if totals.iface_text > 0: now r = diagNum(r, "iface_text", totals.iface_text)
+  if totals.iface_new > 0: now r = diagNum(r, "iface_new", totals.iface_new)
+  now r = diagNum(r, "exit", facts.exit)
+  if facts.host != "": now r = diagStr(r, "host", facts.host)
+  if facts.lane != "": now r = diagStr(r, "lane", facts.lane)
+  diagFinish(r)
+
+// The exit status a command's result gives (main.lsc's return): 0 for
+// null, the status for an int, else 1, as lsc exits with any error,
+// `Usage` included (docs/m12-exit-status.md, item 1.3).
+fn timingsExit(
+  result: int | null | Usage | CompileError | IoError | StoodAside | LayoutError
+) -> int:
+  if result is int: return result
+  if result is null: return 0
+  1
+
+// `lsc`'s code digest, cut to 16 digits, which names a release without
+// reading its file (home.lsc, `codeDigest`), or `dev` for a build with
+// none.
+fn timingsVersion() -> str:
+  digest = codeDigest()
+  if digest is str: return digest.slice(0, 16) ?: digest
+  "dev"
+
+// The variable through which a child that `lsc`'s front door starts
+// (front.lsc, `wrappedRun`) hands its measures to its parent: the file to
+// write them to, in place of a record.
+fn timingsHandOffVariable() -> str:
+  "LSC_TIMINGS_MEASURES"
+
+// Whether a parent gave this process a hand-off file
+// (`timingsHandOffVariable`), so it is timed whatever its command, and
+// hands its measures there (main.lsc).
+fn timingsHandedOff[env]() -> bool:
+  (diagValue(timingsHandOffVariable()) ?: "") != ""
+
+// `sink`'s measures written to `path`, one `<kind> <name> <value>` line
+// each, for the parent that reads them (`timingsTakeHandOff`).
+fn timingsHandOff[fs.write](path: str, sink: Channel<Measure>) -> bool:
+  mut lines: List<str> = []
+  let taken = 0
+  while taken < measuresRoom():
+    now taken = taken.add(1, saturate)
+    got <= sink.tryReceive()
+    if got is ChannelClosed: break
+    m = got ?: break
+    now lines.push(f'${m.kind} ${timingsLabel(m.name, 64)} ${m.value}')
+  wrote <= fs.writeText(path, lines.join("\n") + "\n", createNew: true, mode: 0o600)
+  wrote is null
+
+// Room for the measures of `lsc test`'s builds (tester.lsc, `testRun`)
+// between two reads of them (`timingsGatherPhases`): about 20 entries each
+// (phases, counts and cache answers) for some 3,000 builds; a measure that
+// finds it full is dropped, so a build never waits. `lsc test` reads them
+// as each test ends, so a run of any number of builds is summed whole.
+fn timingsBuildsRoom() -> int in 1..1000000:
+  65536
+
+// The phases read so far from `lsc test`'s builds, summed by name, in the
+// order they first came (`timingsGatherPhases`).
+struct PhaseSums:
+  sums: Map<str, int>
+  order: List<str>
+
+fn noPhaseSums() -> PhaseSums:
+  no_order: List<str> = []
+  PhaseSums(sums: Map<str, int>(), order: no_order)
+
+// Every measure `from` holds now, its phases added to `into` by name. Other measures (a build's
+// files, lines and cache answers) are left out: the record's counts are the test run's own. `lsc
+// test` calls it as each test ends, so `from` is emptied while the builds go on: read once at the
+// end, a run of more than about 3,000 builds filled it, and the phases past that were dropped
+// without a word.
+fn timingsGatherPhases(from: Channel<Measure>, mut into: PhaseSums):
+  mut sums = into.sums
+  now into.sums = Map<str, int>()
+  mut order = into.order
+  no_order: List<str> = []
+  now into.order = no_order
+  let taken = 0
+  while taken < timingsBuildsRoom():
+    now taken = taken.add(1, saturate)
+    got <= from.tryReceive()
+    if got is ChannelClosed: break
+    m = got ?: break
+    if m.kind != "phase": continue
+    if had := sums.get(m.name):
+      now sums[m.name] = had.add(m.value, saturate)
+    else:
+      now sums[m.name] = m.value
+      now order.push(m.name)
+  now into.sums = sums
+  now into.order = order
+
+// `sums`' phases, each sent once to `to`: so `lsc test`'s many builds fit
+// the run's own channel (`measuresRoom`).
+fn timingsSendPhases(sums: PhaseSums, to: Channel<Measure>):
+  for name in sums.order:
+    await measurePhase(to, name, sums.sums.get(name) ?: 0)
+
+// The phases `from` holds, summed by name, each sent once to `to`
+// (`timingsGatherPhases`, then `timingsSendPhases`).
+fn timingsForwardPhases(from: Channel<Measure>, to: Channel<Measure>):
+  mut sums = noPhaseSums()
+  await timingsGatherPhases(from, mut sums)
+  await timingsSendPhases(sums, to)
+
+// The measures a child handed off at `path`, sent to `sink`; a line that
+// is not one is skipped.
+fn timingsTakeHandOff[fs.read](path: str, sink: Channel<Measure>):
+  read <= timingsReadFile(path, 1048576)
+  text = (read ?: return).textLossy()
+  for line in text.split("\n"):
+    words = line.split(" ")
+    if words.length() != 3: continue
+    kind = words.get(0) ?: ""
+    if not ["phase", "count", "cache"].contains(kind): continue
+    value = diagU64(words.get(2) ?: "") ?: continue
+    await measure(sink, kind, timingsLabel(words.get(1) ?: "", 64), value)
+
+// Appends the record of `command`, which started at `started_ms` by
+// `clock.monoMs` and gave `result`, with what `sink` holds. Silent: a
+// record that cannot be written is dropped.
+fn timingsRecord[clock, env, fs.write](
+  command: str
+  started_ms: int
+  result: int | null | Usage | CompileError | IoError | StoodAside | LayoutError
+  sink: Channel<Measure> | null
+  context: TimingsContext | null
+):
+  wall = clock.monoMs().sub(started_ms, saturate)
+  measured = sink ?: return
+  // A child of the front door hands its measures to its parent, which
+  // writes the record (`timingsHandOff`).
+  if handoff := diagValue(timingsHandOffVariable()):
+    if handoff != "":
+      _ <= timingsHandOff(handoff, measured)
+      return
+  known = context ?: return
+  facts = TimingsFacts(
+    time: clock.nowMs() / 1000
+    lsc: timingsVersion()
+    command: command
+    repo: known.repo
+    wall_ms: wall
+    exit: timingsExit(result)
+    host: known.host
+    lane: known.lane
+  )
+  totals <= timingsTotals(measured)
+  line = timingsLine(facts, totals)
+  limit = (diagU64(env.getRaw("LSC_TIMINGS_LOG_MAX_BYTES")?.textLossy() ?: "") ?: timingsMaxBytes())
+  held = known.opened ?: return
+  _ <= timingsWriteHeld(held, known.path, line, limit)
+
+// What the context task gathers beside the command: the log's path, the
+// repo, the host and the lane; only the last three are fields of the
+// record. `main` runs `timingsContext` as a task beside the command and
+// awaits it after; context work still unfinished when the command ends
+// adds to the command's time.
+struct TimingsContext:
+  path: str
+  repo: TimingsRepo | null
+  host: str
+  lane: str
+  // The log's folder and the log, opened and checked by the context task
+  // (`timingsOpenLog`). The record locks the log, reads handle and name
+  // metadata, checks identity, and appends or rotates; rotation requires
+  // reopening the current name. Null where they could not be opened, and
+  // then no record is written.
+  opened: TimingsOpened | null = null
+
+// The context of a record, or null where the log is off.
+fn timingsContext[env, fs.read, fs.write]() -> TimingsContext | null:
+  path = timingsPath() ?: return null
+  // A child that hands its measures off writes no record.
+  if (diagValue(timingsHandOffVariable()) ?: "") != "":
+    return null
+  repo <= timingsRepo()
+  named = env.hostname()
+  host = if named is str: timingsLabel(named, 64) else: ""
+  opened <= timingsOpenLog(path, timingsOverride())
+  TimingsContext(path: path, repo: repo, host: host, lane: timingsLane(), opened: opened)
+
+// The log at `path` opened for a record through a folder handle opened
+// and checked once, so nothing after that check is found by path again;
+// the context task opens it beside the command, and the record locks and
+// writes (`timingsWriteHeld`). Null where it cannot be:
+// 1. `path` must name a file (`diagNamesFile`, which refuses U+FFFD for
+//    bytes that are not UTF-8). Missing directories are created through
+//    held parents with requested mode 0700, reduced by the process umask;
+//    each directory created, or found made by another writer meanwhile, is
+//    checked for ownership and absence of group or other permission bits
+//    (the existing directory the walk starts from is not checked;
+//    `timingsMakeFolders`). Then its folder is opened and held
+//    (`fs.openDir`, the last name not followed).
+// 2. The held folder must belong to this user. A default folder (`named`
+//    false) must have no group or other permission bits; a named folder
+//    must have no group or other write bits. Existing modes are never
+//    tightened: a folder wider than that gets no record
+//    (`timingsFolderSafe`). These mode checks constrain Linux POSIX
+//    access ACLs; macOS ACL grants are not checked.
+// 3. In the held folder the log is opened by its name alone (openat,
+//    O_NOFOLLOW, O_NONBLOCK: a link, a FIFO or a folder there is refused,
+//    and nothing waits). A new log is created exclusively at exactly
+//    0600. The held log must be regular, owned by this user, and have no
+//    group or other permission bits; otherwise no record is written and
+//    its mode remains unchanged. macOS ACL grants are not checked.
+// Ancestors created, or found made by another writer, during the
+// directory-creation walk are checked; other ancestors are not checked.
+// Writes use the checked, held log folder regardless of later path
+// changes.
+struct TimingsOpened:
+  folder: DirHandle
+  log: FileHandle
+
+fn timingsOpenLog[fs.read, fs.write](path: str, named: bool) -> TimingsOpened | null:
+  if not diagNamesFile(path): return null
+  dir = diagParent(path)
+  name = timingsLogName(path)
+  let opened <= fs.openDir(dir, write: true)
+  if opened is IoError:
+    made <= timingsMakeFolders(dir)
+    folder_made = made ?: return null
+    now opened = folder_made
+  if opened is IoError: return null
+  let folder = opened
+  safe <= timingsFolderSafe(folder, named)
+  if not safe:
+    now folder.close()
+    return null
+  log <= timingsOpenIn(folder, name)
+  if handle := log: return TimingsOpened(folder: folder, log: handle)
+  now folder.close()
+  null
+
+// The log's own name in its folder.
+fn timingsLogName(path: str) -> str:
+  path.slice((path.lastIndexOf("/") ?: -1).add(1, saturate), path.length()) ?: ""
+
+// Whether the held `folder` passes. Checks the held directory's ownership
+// and permission bits. The default directory must have no group or other
+// permission bits; a named directory must have no group or other write
+// bits. macOS ACL grants are not checked. Nothing is changed by path: a
+// folder that is wider gets no record.
+fn timingsFolderSafe(folder: DirHandle, named: bool) -> bool:
+  info <= folder.info()
+  if info is IoError or info.kind != "dir" or not info.mine: return false
+  if not named: return info.mode.bitAnd(63) == 0
+  info.mode.bitAnd(18) == 0
+
+// The missing folders of `dir` made one level at a time through handles,
+// from its nearest folder that is there. Missing directories are created
+// through held parents with requested mode 0700, reduced by the process
+// umask; each directory created, or found made by another writer meanwhile,
+// is checked for ownership and absence of group or other permission bits
+// (the existing directory the walk starts from is not checked). No mode is
+// set by name. The last one held, or null.
+fn timingsMakeFolders[fs.read, fs.write](dir: str) -> DirHandle | null:
+  let base = dir
+  let tail: List<str> = []
+  let steps = 0
+  let parent: DirHandle | null = null
+  while steps <= dir.length():
+    now steps = steps.add(1, saturate)
+    opened <= fs.openDir(base, write: true)
+    if opened is DirHandle:
+      now parent = opened
+      break
+    if base == "/" or base == ".": return null
+    cut = base.lastIndexOf("/") ?: -1
+    now tail = [base.slice(cut.add(1, saturate), base.length()) ?: ""].concat(tail)
+    now base = if cut < 0: "." elif cut == 0: "/" else: base.slice(0, cut) ?: "."
+  let held = parent ?: return null
+  for part in tail:
+    // An empty or `.` part (as in `a//b` or `a/./b`) names the folder
+    // already held; `..` is refused, so nothing leaves the held folder.
+    if part == "" or part == ".":
+      continue
+    if part == "..":
+      now held.close()
+      return null
+    let next <= held.makeDir(part, mode: 0o700)
+    if next is IoError:
+      // Another writer made it first: open what is there and check it.
+      now next <= held.openDir(part)
+    now held.close()
+    if next is IoError: return null
+    now held = next
+    info <= held.info()
+    if info is IoError or info.kind != "dir" or not info.mine or info.mode.bitAnd(63) != 0:
+      now held.close()
+      return null
+  held
+
+// The log `name` in the held `folder`, opened for writing, made exactly
+// 0600 where missing, and checked on its own descriptor; null where it is
+// not a regular file this user owns with no group or other permission bits
+// (such a log gets no record: nothing is changed by path, and existing
+// modes are unchanged). macOS ACL grants are not checked.
+fn timingsOpenIn(folder: DirHandle, name: str) -> FileHandle | null:
+  let opened <= folder.open(name, write: true, create: false)
+  if opened is IoError:
+    now opened <= folder.open(name, write: true, create: true, exclusive: true, mode: 0o600)
+    if opened is IoError:
+      // Another writer made it between the two opens.
+      now opened <= folder.open(name, write: true, create: false)
+  if opened is IoError: return null
+  let handle = opened
+  info <= handle.info()
+  if info is IoError or info.kind != "file" or not info.mine:
+    now handle.close()
+    return null
+  if info.mode.bitAnd(63) != 0:
+    now handle.close()
+    return null
+  handle
+
+// Writes `line` to the log `held` holds. Each append or rename holds the
+// opened inode's record lock. After rotation, the writer unlocks and
+// reopens the current name before attempting the append. Under the lock,
+// before every append and rotation, the handle must still be the file at
+// the name (device and inode), so no write lands in an unlinked or
+// renamed log. A stale descriptor is reopened before this writer applies
+// its own limit to the current log; a smaller limit can cause another
+// rotation. A log with something in it at or past
+// `limit` is renamed to `<name>.1` in the held folder, where `.1` is a
+// regular file of this user's or confirmed missing (any other answer
+// refuses the rotation); an empty log takes the record whatever the
+// limit, so a limit of 0 rotates once per record and still writes it.
+// The lock is released before every close. Closes both handles. Whether
+// it wrote; a failure is ignored by the caller, though a rotation may
+// have happened.
+fn timingsWriteHeld[clock](held: TimingsOpened, path: str, line: str, limit: int) -> bool:
+  folder = held.folder
+  name = timingsLogName(path)
+  let log: FileHandle | null = held.log
+  let tries = 0
+  let wrote = false
+  while tries < 4:
+    now tries = tries.add(1, saturate)
+    if log is null: now log <= timingsOpenIn(folder, name)
+    handle = log ?: break
+    locked <= timingsLock(handle)
+    if not locked: break
+    step <= timingsStepHeld(folder, handle, name, line, limit)
+    _ <= handle.unlock(0, 1)
+    if step == "wrote":
+      now wrote = true
+      break
+    if step == "failed": break
+    // "again": the log was rotated, by this writer or another; the next
+    // pass opens the name again.
+    now handle.close()
+    now log = null
+  if open := log: now open.close()
+  now folder.close()
+  wrote
+
+// One locked step of `timingsWriteHeld`: "wrote", "again" (the handle is
+// no longer the file at the name, or this step rotated it) or "failed".
+fn timingsStepHeld(folder: DirHandle, handle: FileHandle, name: str, line: str, limit: int) -> str:
+  own <= handle.info()
+  at_name <= folder.infoAt(name)
+  if own is IoError: return "failed"
+  if not (at_name is FileInfo) or own.device != at_name.device or own.inode != at_name.inode:
+    return "again"
+  size = own.size
+  if size == 0 or size < limit:
+    put <= handle.writeAt(size, line.bytes())
+    return if put is null: "wrote" else: "failed"
+  old <= folder.infoAt(name + ".1")
+  if not timingsArchiveClear(old): return "failed"
+  moved <= folder.rename(name, name + ".1")
+  if moved is IoError: return "failed"
+  "again"
+
+// Whether a rotation may rename the log over `.1`, from what `.1`'s
+// stat gave: a regular file of this user's, or confirmed missing. Any
+// other file or any other error refuses the rotation, and both files are
+// left as they are.
+fn timingsArchiveClear(old: FileInfo | IoError) -> bool:
+  if old is FileInfo: return old.kind == "file" and old.mine
+  ioKindWord(old) == "notFound" or old.message == "not found"
+
+// The log's record lock (its first byte), in up to 50 nonblocking
+// tries, sleeping 10 ms after a conflict; whether it holds it. The
+// caller must unlock it before closing the log: a close alone releases
+// no lock (docs/file-handle.md, "Closing").
+fn timingsLock[clock](log: FileHandle) -> bool:
+  let tries = 0
+  while tries < 50:
+    now tries = tries.add(1, saturate)
+    got <= log.lock(0, 1, shared: false)
+    if got is bool and got: return true
+    if got is IoError: return false
+    await clock.sleepMs(10)
+  false

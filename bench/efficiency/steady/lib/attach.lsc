@@ -1,0 +1,254 @@
+struct Command:
+  mode: str
+  id: str
+  port: Port
+  host: str
+  transport: str | null
+  config: str | null
+  remote: str
+  resume: bool
+
+fn parsePort(text: str) -> Port | null:
+  bytes = text.bytes()
+  if bytes.length() == 0: return null
+  let value = 0
+  let i = 0
+  while i < bytes.length():
+    digit = bytes.get(i) ?: return null
+    if digit < 48 or digit > 57: return null
+    scaled = value.mul(10, checked) ?: return null
+    now value = scaled.add(int(digit) - 48, checked) ?: return null
+    if value > 65535: return null
+    now i = i + 1
+  if value < 1 or value > 65535: return null
+  Port(value)
+
+fn parseCommand(values: List<str>) -> Command | null:
+  mode = values.get(0) ?: return null
+  if mode == "proxy":
+    // `steady proxy [--transport PATH] [--port N] [--ssh-config FILE]
+    // [--remote-path PATH] HOST`, flags in any order.
+    let transport: str | null = null
+    let config: str | null = null
+    let remote: str | null = null
+    let port = Port(22)
+    let index = 1
+    while index.add(1, saturate) < values.length():
+      flag = values.get(index) ?: return null
+      value = values.get(index.add(1, saturate)) ?: return null
+      if flag == "--transport" and transport == null:
+        first = value.bytes().get(0) ?: 0
+        if first != 47: return null
+        now transport = value
+      elif flag == "--ssh-config" and config == null:
+        first = value.bytes().get(0) ?: 0
+        if first != 47: return null
+        now config = value
+      elif flag == "--remote-path" and remote == null:
+        // The server's steady, where sshd's PATH for commands lacks it. ssh
+        // hands the remote command to the server's shell, so the path must be
+        // one shell word: absolute, and only [A-Za-z0-9._/-].
+        if not shellWordPath(value):
+          return null
+        now remote = value
+      else:
+        if flag != "--port" or port != Port(22): return null
+        now port = parsePort(value) ?: return null
+      now index = index.add(2, saturate)
+    if index.add(1, saturate) != values.length(): return null
+    host = values.get(index) ?: return null
+    first = host.bytes().get(0) ?: 0
+    if first == 0: return null
+    return Command(
+      mode: mode
+      id: ""
+      port: port
+      host: host
+      transport: transport
+      config: config
+      remote: remote ?: "steady"
+      resume: false
+    )
+  if mode != "attach" and mode != "session": return null
+  let port = Port(22)
+  let resume = false
+  let has_port = false
+  let index = 1
+  while index < values.length() - 1:
+    flag = values.get(index) ?: return null
+    if flag == "--port" and not has_port:
+      text = values.get(index + 1) ?: return null
+      now port = parsePort(text) ?: return null
+      now has_port = true
+      now index = index + 2
+    else:
+      if flag != "--resume" or mode != "attach" or resume: return null
+      now resume = true
+      now index = index + 1
+  if index != values.length() - 1: return null
+  id = values.get(index) ?: return null
+  Command(
+    mode: mode
+    id: id
+    port: port
+    host: ""
+    transport: null
+    config: null
+    remote: "steady"
+    resume: resume
+  )
+
+fn secureDirectory[fs](directory: str) -> bool:
+  // Only this check holds HOME: confinement to .steady cannot create .steady.
+  made <= fs.makeDir(directory, mode: 0o700)
+  if made is IoError:
+    if made.message != "already exists": return false
+  info <= fs.info(directory)
+  if info is IoError: return false
+  info.kind == "dir" and info.mine and info.mode == 0o700
+
+fn liveSessions[fs, net](directory: str) -> int | IoError:
+  result <= fs.list(directory)
+  names = result!
+  let live = 0
+  for name in names:
+    bytes = name.bytes()
+    length = bytes.length()
+    if length < 5: continue
+    suffix = bytes.slice(length - 5, length) ?: continue
+    if suffix != ".sock".bytes(): continue
+    socket = directory + "/" + name
+    connection <= net.unix[net.onlyPath(socket)](socket)
+    if connection:
+      | is IoError:
+        removed <= fs.remove(socket)
+        if removed is IoError:
+          // A competing attach may remove the same dead socket first.
+          if removed.message == "not found":
+            continue
+          return removed
+      | else:
+        now connection.close()
+        now live = live.add(1, saturate)
+  live
+
+fn executable[fs.read](path: str) -> bool:
+  info <= fs.info(path)
+  if info is IoError: return false
+  if info.kind != "file": return false
+  mode = info.mode
+  mode % 2 == 1 or (mode / 8) % 2 == 1 or (mode / 64) % 2 == 1
+
+fn findProgram[fs](path: str, name: str) -> str | null:
+  bytes = path.bytes()
+  let start = 0
+  let end = 0
+  while end <= bytes.length():
+    value = bytes.get(end) ?: 58
+    if value == 58:
+      entry_bytes = bytes.slice(start, end) ?: return null
+      // Relative PATH entries cannot authorize an absolute proc.start path.
+      first = entry_bytes.get(0) ?: 0
+      if first == 47:
+        entry = entry_bytes.text()
+        if entry is str:
+          candidate = entry + "/" + name
+          found <= executable[fs.under(entry)](candidate)
+          if found: return candidate
+      now start = end + 1
+    now end = end + 1
+  null
+
+fn findSteady[fs](path: str) -> str | null:
+  result <= findProgram(path, "steady")
+  result
+
+fn launchSession[proc](path: str, command: Command, home: str, search_path: str) -> bool:
+  child <= proc.start(
+    path
+    args: ["session", "--port", command.port.number.text(), command.id]
+    env: ["HOME=" + home, "PATH=" + search_path]
+    detach: true
+  )
+  if child is IoError: return false
+  true
+
+fn copyBytes(source: Stream, destination: Stream, done: Channel<bool>):
+  while chunk <:= source.read(max: 65536):
+    if chunk is IoError: break
+    written <= destination.write(chunk)
+    if written is IoError: break
+  _ <= done.send(true)
+
+fn relay[task](connection: Stream, input: Stream, output: Stream):
+  done = Channel<bool>(capacity: 2)
+  tasks.all:
+    task copyBytes(input, connection, done)
+    task copyBytes(connection, output, done)
+    await done.receive()
+    // A shared close wakes the other task even if its read or write is parked.
+    now connection.close()
+    now input.close()
+    now output.close()
+    now done.close()
+
+fn runAttach[fs, net, proc, clock, task, log.stderr](
+  command: Command
+  home: str
+  path: str
+  directory: str
+  socket: str
+  executable: str | null
+  input: Stream
+  output: Stream
+) -> int in 0..255 | IoError:
+  first <= net.unix[net.onlyPath(socket)](socket)
+  if first is Stream:
+    await relay(first, input, output)
+    return 0
+  if command.resume:
+    _ <= log.err("steady: no such session")
+    return 3
+  result <= liveSessions[fs.under(directory), net](directory)
+  count = result!
+  if count >= 32:
+    _ <= log.err("steady: too many sessions")
+    return 1
+  // Start the session from this very executable: sshd's PATH for commands
+  // may not hold steady (macOS gives /usr/bin:/bin:/usr/sbin:/sbin).
+  let program = executable
+  if program is null: now program <= findSteady(path)
+  if program is str:
+    launched <= launchSession[proc.only(program)](program, command, home, path)
+    if launched:
+      deadline = clock.nowMs().add(5000, saturate)
+      while clock.nowMs() < deadline:
+        await clock.sleepMs(50)
+        connection <= net.unix[net.onlyPath(socket)](socket)
+        if connection is Stream:
+          await relay(connection, input, output)
+          return 0
+  _ <= log.err("steady: the session did not start")
+  1
+
+fn shellWordPath(path: str) -> bool:
+  bytes = path.bytes()
+  first = bytes.get(0) ?: return false
+  if first != 47: return false
+  let i = 0
+  while i < bytes.length():
+    c = bytes.get(i) ?: return false
+    if (
+      not (
+        (c >= 65 and c <= 90)
+        or (c >= 97 and c <= 122)
+        or (c >= 48 and c <= 57)
+        or c == 46
+        or c == 95
+        or c == 47
+        or c == 45
+      )
+    ):
+      return false
+    now i = i + 1
+  true

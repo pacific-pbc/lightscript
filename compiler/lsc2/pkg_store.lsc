@@ -1,0 +1,254 @@
+// P2: a local registry directory and the
+// content-addressed cache: its reading side, and
+// `lsc pkg publish`'s copy (`pkgStorePublish`), lock
+// (`pkgStoreWriteLock`) and archive (`pkgWriteArchive`).
+//
+// The registry holds each published version as a directory,
+// `<registry>/<owner>/<name>/<version>/`, the layout P3 serves over HTTPS.
+// The cache holds each fetched package once, `<cache>/<hex of its tree
+// hash>/`. Neither is trusted: every read takes a snapshot and checks its
+// tree hash against the one expected.
+
+// Whether a directory is at `path` once links are followed, as Rust's
+// `Path::is_dir` tells: any failure is no.
+fn pkgIsDir[fs.read](path: str) -> bool:
+  info <= fs.info(path, follow: true)
+  info is FileInfo and info.kind == "dir"
+
+// Whether anything is at `path` once links are followed, as Rust's
+// `Path::exists` tells: any failure is no.
+fn pkgExists[fs.read](path: str) -> bool:
+  info <= fs.info(path, follow: true)
+  info is FileInfo
+
+// The published versions of `pkg` (`owner/name`),
+// in order: each directory under it whose name is a
+// version. A registry that cannot be read has none.
+fn pkgStoreVersions[fs.read](registry: str, pkg: str) -> List<PkgVersion>:
+  dir = pkgPathJoin(registry, pkg)
+  listed <= fs.listRaw(dir)
+  if listed is IoError: return []
+  mut out: List<PkgVersion> = []
+  for raw in listed:
+    name = raw.text()
+    if name is Utf8Error: continue
+    version = pkgVersionParse(name)
+    if version is CompileError: continue
+    folder <= pkgIsDir(pkgPathJoin(dir, name))
+    if folder: now out.push(version)
+  out.sortedWith((a, b) => pkgVersionCompare(a, b))
+
+// Where a published version's files are.
+fn pkgVersionDir(registry: str, pkg: str, version: PkgVersion) -> str:
+  pkgPathJoin(pkgPathJoin(registry, pkg), pkgVersionText(version))
+
+// Copies the package in `src` into the registry as `pkg`
+// at `version`, and gives its tree hash. The package
+// rules of the tree hash hold, so the registry never
+// holds a package that a fetch would refuse; a version
+// already there is refused, since versions are permanent.
+fn pkgStorePublish[fs.read, fs.write, proc, random](
+  registry: str
+  pkg: str
+  version: PkgVersion
+  src: str
+) -> str | CompileError:
+  // `<registry>/log/` is the registry's log, never a package's directory.
+  if (pkg.split("/").get(0) ?: "") == "log":
+    return CompileError(
+      message: f'`${pkg}` cannot be published: the owner `log` is reserved for the registry\'s log'
+    )
+  snap <= pkgSnapshot(src)
+  if snap is CompileError: return snap
+  target = pkgVersionDir(registry, pkg, version)
+  there <= pkgExists(target)
+  if there:
+    return CompileError(
+      message: f'`${pkg}` ${pkgVersionText(version)} is already published: versions are permanent, so publish a new version'
+    )
+  written <= pkgWriteAtomically(snap, target)
+  if written is CompileError: return written
+  // Another publisher may have won the rename; then the registry holds
+  // their bytes, and this publish did not happen.
+  stored <= pkgSnapshot(target)
+  if stored is CompileError: return stored
+  if stored.hash != snap.hash:
+    return CompileError(
+      message: f'`${pkg}` ${pkgVersionText(version)} was published by another process at the same moment: versions are permanent, so publish a new version'
+    )
+  archived <= pkgWriteArchive(registry, snap)
+  if archived is CompileError: return archived
+  snap.hash
+
+// The write lock of a registry without a log, `.publish-lock` at its
+// root: `lsc pkg publish` holds it from the version check
+// (Q12) to the rename, so two publishes cannot both check
+// against a line that the other is changing. A registry
+// with a log takes the log's lock instead. The taker
+// releases it with `pkgWriteLockRelease` on every path.
+fn pkgStoreWriteLock[clock, env, fs.read, fs.write, proc, random](
+  registry: str
+) -> PkgWriteLock | CompileError:
+  made <= pkgMadeDirs(registry)
+  if made is CompileError: return made
+  lock <= pkgWriteLockAt(pkgPathJoin(registry, ".publish-lock"))
+  lock
+
+// Where a release's archive sits:
+// `archives/<tree hex>` (P3c).
+fn pkgArchivePath(registry: str, hash: str) -> str | CompileError:
+  key = pkgCacheKey(hash)!
+  pkgPathJoin(pkgPathJoin(registry, "archives"), key)
+
+// Writes a release's archive, so a static server can serve it by its
+// tree hash (P3c).
+fn pkgWriteArchive[fs.write, random](registry: str, snap: PkgSnapshot) -> null | CompileError:
+  path = pkgArchivePath(registry, snap.hash)!
+  written <= pkgWriteAtomic(path, pkgArchive(snap))
+  written
+
+// The cache directory: `$LSC_CACHE`,
+// else `$HOME/.cache/lsc/pkg`.
+fn pkgCacheDir[env]() -> str | CompileError:
+  if dir := (env.getRaw("LSC_CACHE")?.textLossy()): return dir
+  home = (
+    env.getRaw("HOME")?.textLossy()
+    ?: return CompileError(message: "HOME is not set: set LSC_CACHE to a cache directory")
+  )
+  pkgPathJoin(home, ".cache/lsc/pkg")
+
+// The hex of tree hash `hash`, the name of its folder in the cache and of
+// its archive.
+fn pkgCacheKey(hash: str) -> str | CompileError:
+  hex = if hash.startsWith("sha256:"): hash.slice(7, hash.length()) ?: "" else: ""
+  if not lowerHex(hex, 64): return CompileError(message: f'`${hash}` is not a tree hash')
+  hex
+
+// `fetch`, from a registry a client reads: a directory
+// as in P2, or a served registry (P3c), from which the
+// archive named by the log's tree hash is read and
+// checked in memory before anything is written.
+fn pkgStoreFetchAt[clock, env, fs.read, fs.write, log, proc](
+  registry: PkgLocation
+  cache: str
+  pkg: str
+  version: PkgVersion
+  expected: str | null
+) -> str | CompileError:
+  if dir := pkgLocationDir(registry):
+    fetched <= pkgStoreFetch(dir, cache, pkg, version, expected)
+    return fetched
+  url = pkgLocationDisplay(registry)
+  want = (
+    expected
+    ?: return CompileError(
+      message: f'`${url}` serves releases only by the tree hash its log states'
+    )
+  )
+  key = pkgCacheKey(want)!
+  target = pkgPathJoin(cache, key)
+  there <= pkgExists(target)
+  if there: return want
+  bytes <= pkgLocationRead(registry, f'archives/${key}')
+  if bytes is CompileError: return bytes
+  snap = pkgUnarchive(bytes, want)
+  if snap is CompileError:
+    return CompileError(
+      message: f'`${pkg}` ${pkgVersionText(version)} from `${url}`: ${snap.message}'
+    )
+  written <= pkgWriteAtomically(snap, target)
+  if written is CompileError: return written
+  snap.hash
+
+// Reads the package `pkg` at `version` from the registry into the cache,
+// and returns its tree hash. When `expected` is given,
+// a different hash is an error and nothing is stored.
+fn pkgStoreFetch[fs.read, fs.write, proc](
+  registry: str
+  cache: str
+  pkg: str
+  version: PkgVersion
+  expected: str | null
+) -> str | CompileError:
+  src = pkgVersionDir(registry, pkg, version)
+  found <= pkgIsDir(src)
+  if not found:
+    return CompileError(
+      message: f'`${pkg}` ${pkgVersionText(version)} is not in the registry `${registry}`'
+    )
+  snap <= pkgSnapshot(src)
+  if snap is CompileError: return snap
+  if want := expected:
+    if snap.hash != want:
+      return CompileError(
+        message: f'`${pkg}` ${pkgVersionText(version)} in the registry has tree hash ${snap.hash}, but the lock records ${want}: either the lock was edited or the registry changed a published version; run `lsc pkg lock` and review the diff'
+      )
+  target = pkgPathJoin(cache, pkgCacheKey(snap.hash)!)
+  there <= pkgExists(target)
+  if not there:
+    written <= pkgWriteAtomically(snap, target)
+    if written is CompileError: return written
+  snap.hash
+
+// Reads a cached package and checks its tree hash.
+// The caller compiles from the returned bytes, not
+// from the directory, so a change to the cache
+// after this check cannot reach the build.
+fn pkgReadCached[fs.read](cache: str, hash: str) -> PkgSnapshot | CompileError:
+  dir = pkgPathJoin(cache, pkgCacheKey(hash)!)
+  read <= pkgReadChecked(dir, hash, "lsc pkg fetch")
+  read
+
+// Reads a package tree from `dir` and
+// checks its hash against `hash`; `fix`
+// names the command that restores it.
+fn pkgReadChecked[fs.read](dir: str, hash: str, fix: str) -> PkgSnapshot | CompileError:
+  found <= pkgIsDir(dir)
+  if not found: return CompileError(message: f'`${dir}` is missing: run `${fix}`')
+  snap <= pkgSnapshot(dir)
+  if snap is CompileError: return snap
+  if snap.hash != hash:
+    return CompileError(
+      message: f'`${dir}` has tree hash ${snap.hash}, but the lock records ${hash}: its files changed; delete the directory and run `${fix}`'
+    )
+  snap
+
+// Rust's `fs::create_dir_all(dir)`, which takes "" as made; the message
+// for a failure as `write_atomically` words it.
+fn pkgMadeDirs[fs.write](dir: str) -> null | CompileError:
+  if dir == "": return null
+  made <= fs.makeDirs(dir)
+  if made is IoError: return CompileError(message: f'cannot create `${dir}`: ${updateReason(made)}')
+  null
+
+// Writes `snap` to `target` through a sibling temporary directory and one
+// rename, so a reader never
+// sees half a package.
+fn pkgWriteAtomically[fs.read, fs.write, proc](
+  snap: PkgSnapshot
+  target: str
+) -> null | CompileError:
+  // Rust's `Path::parent` is none for "" and for `/`.
+  if target == "" or trailingTrimmed(target) == "/":
+    return CompileError(message: "a package directory needs a parent")
+  parent = parentDir(trailingTrimmed(target))
+  await pkgMadeDirs(parent)!
+  tmp = pkgPathJoin(parent, f'.tmp-${proc.selfPid()}-${lastPart(target) ?: "pkg"}')
+  _ <= fs.removeTree(tmp)
+  for file in snap.files:
+    (path, bytes) = file
+    full = pkgPathJoin(tmp, path)
+    await pkgMadeDirs(parentDir(full))!
+    wrote <= fs.writeBytes(full, bytes)
+    if wrote is IoError:
+      return CompileError(message: f'cannot write `${full}`: ${updateReason(wrote)}')
+  if snap.files.length() == 0: await pkgMadeDirs(tmp)!
+  moved <= fs.rename(tmp, target)
+  if moved is IoError:
+    // Another process stored the same content first.
+    stored <= pkgIsDir(target)
+    if stored:
+      _ <= fs.removeTree(tmp)
+      return null
+    return CompileError(message: f'cannot move `${target}` into place: ${updateReason(moved)}')
+  null

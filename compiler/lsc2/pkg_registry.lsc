@@ -1,0 +1,1376 @@
+// A registry with a log, read side: owners, signed releases, and the
+// client's checks (P3a).
+//
+// Each release is an entry in the log, a statement signed by its owner's
+// keys. The log's checkpoint is signed by the registry's log key. A client
+// pins the log key, keeps the newest checkpoint it has seen, and refuses a
+// release that is not in the log, is not signed by enough of its owner's
+// keys, or whose tree hash differs from the statement's.
+//
+// The log's writers (`registry init` and `rotate-key`, `owner`, `yank`,
+// `block`) and `publish` append entries with this file's
+// statements and encoding, and look entries up with its functions.
+import sha256
+
+// An owner, as its log entry states it.
+struct PkgOwner:
+  name: str
+  threshold: int
+  keys: List<str>
+
+// A release, as its log entry states it.
+struct PkgRelease:
+  name: str
+  version: PkgVersion
+  tree: str
+  caps: List<str>
+  // The log index of the entry.
+  index: int
+  // The first key whose signature verified.
+  key: str
+  // The reason, if the owner yanked it (P3b).
+  yanked: str | null
+  // The reason and who, if its files are blocked (P3b).
+  blocked: str | null
+  // The log index of the newest entry that set its owner's keys.
+  owner_since: int
+  // When the log writer appended it, in Unix seconds (P6): the line
+  // `published <seconds>` after the owner's signatures. The owner's keys
+  // do not sign it; the checkpoint does. `null` for a release written
+  // before P6, whose age is unknown.
+  published: uint64 | null
+
+// Where a P3b statement sits: its registry's log origin, and the index of
+// the entry it follows. A
+// statement bound to both cannot be replayed later in the same log, nor
+// into another log.
+struct PkgPlace:
+  origin: str
+  after: int
+
+// An owner's first entry, which
+// the log key alone authorizes.
+struct PkgOwnerEntry:
+  owner: PkgOwner
+
+// An owner update (P3b): new keys and threshold, signed by the owner's
+// keys as of its place
+// and by its new keys.
+struct PkgOwnerUpdateEntry:
+  statement: str
+  place: PkgPlace
+  owner: PkgOwner
+  sigs: List<str>
+
+// A release, signed by
+// its owner's keys.
+struct PkgReleaseEntry:
+  statement: str
+  name: str
+  version: PkgVersion
+  tree: str
+  caps: List<str>
+  sigs: List<str>
+  // The writer's `published <seconds>` line, after the signatures (P6).
+  published: uint64 | null
+
+// A yank, or with `yanked` false
+// an unyank, of a release (P3b).
+struct PkgYankEntry:
+  statement: str
+  place: PkgPlace
+  name: str
+  version: PkgVersion
+  yanked: bool
+  reason: str
+  sigs: List<str>
+
+// A block of a release's files (P3b), by its owner or by the registry's
+// operator.
+struct PkgBlockEntry:
+  statement: str
+  place: PkgPlace
+  name: str
+  version: PkgVersion
+  by_operator: bool
+  reason: str
+  sigs: List<str>
+
+// A log-key rotation (P5b), signed by the key it replaces and by the new
+// key, in the namespace
+// `lightscript-log-key`.
+struct PkgLogKeyEntry:
+  statement: str
+  origin: str
+  // The previous rotation's index, or `null` for the first.
+  previous: int | null
+  key: str
+  sigs: List<str>
+
+// An entry of the log.
+type PkgEntry = (
+  PkgOwnerEntry
+  | PkgOwnerUpdateEntry
+  | PkgReleaseEntry
+  | PkgYankEntry
+  | PkgBlockEntry
+  | PkgLogKeyEntry
+)
+
+// Rust's `usize::MAX` as a log index: past every entry, for a lookup over
+// the whole log, as `find_owner` makes and the writers' calls of
+// `owner_entry_before` and `yank_after` do.
+const pkg_index_max = 9223372036854775807
+
+// An owner's entry: its name,
+// its threshold and its keys.
+fn pkgOwnerEntryText(owner: PkgOwner) -> str:
+  let text = f'lightscript-owner v1\nowner ${owner.name}\nthreshold ${owner.threshold}\n'
+  for k in owner.keys:
+    now text = text + f'key ${k}\n'
+  text
+
+// The text the owner's keys sign: the release's name, version, tree hash
+// and capabilities. The tree hash covers `package.lsc`, so a signature
+// also binds the release's dependency
+// requirements and grants.
+fn pkgReleaseStatement(name: str, version: PkgVersion, tree: str, caps: List<str>) -> str:
+  shown = if caps.length() == 0: "-" else: joinTexts(caps, " ")
+  f'lightscript-release v1\nname ${name}\nversion ${pkgVersionText(version)}\ntree ${tree}\ncaps ${shown}\n'
+
+// The text an owner update's previous keys and its new keys sign (P3b):
+// the owner's new threshold and keys, after the entry that set its
+// current keys. A key rotation, a revocation and a transfer are all owner
+// updates.
+fn pkgOwnerUpdateStatement(owner: PkgOwner, place: PkgPlace) -> str:
+  let text = f'lightscript-owner-update v1\norigin ${place.origin}\nafter ${place.after}\nowner ${owner.name}\nthreshold ${owner.threshold}\n'
+  for k in owner.keys:
+    now text = text + f'key ${k}\n'
+  text
+
+// The text an owner signs to yank a release, or to take a yank back
+// (P3b), after the release's previous yank or unyank, or after the
+// release itself.
+// The newest holds.
+fn pkgYankStatement(
+  name: str
+  version: PkgVersion
+  yanked: bool
+  reason: str
+  place: PkgPlace
+) -> str:
+  kind = if yanked: "yank" else: "unyank"
+  f'lightscript-${kind} v1\norigin ${place.origin}\nafter ${place.after}\nname ${name}\nversion ${pkgVersionText(version)}\nreason ${reason}\n'
+
+// The text an owner, or the operator's log key, signs to block a
+// release's files (P3b),
+// after the release.
+fn pkgBlockStatement(
+  name: str
+  version: PkgVersion
+  by_operator: bool
+  reason: str
+  place: PkgPlace
+) -> str:
+  by = if by_operator: "operator" else: "owner"
+  f'lightscript-block v1\norigin ${place.origin}\nafter ${place.after}\nname ${name}\nversion ${pkgVersionText(version)}\nby ${by}\nreason ${reason}\n'
+
+// The text a log-key rotation's old and new keys sign (P5b): the log's
+// origin, the previous rotation (so none can be replayed), and the new
+// key.
+fn pkgLogKeyStatement(origin: str, previous: int | null, key: str) -> str:
+  after = if previous is int: previous.text() else: "none"
+  f'lightscript-log-key v1\norigin ${origin}\nafter ${after}\nkey ${key}\n'
+
+// The `sig <hex>` lines
+// that end an entry.
+fn pkgSigLines(lines: List<str>) -> List<str> | CompileError:
+  mut sigs: List<str> = []
+  for line in lines:
+    hexed = (
+      line.stripPrefix("sig ")
+      ?: return CompileError(message: "a log entry ends with `sig` lines")
+    )
+    bytes = pkgUnhex(hexed) ?: return CompileError(message: "a log entry's signature is hex")
+    text = bytes.text()
+    if text is Utf8Error: return CompileError(message: "a log entry's signature is text")
+    now sigs.push(text)
+  sigs
+
+// The bytes `text` spells in pairs of hex digits, each pair as Rust's
+// `u8::from_str_radix(pair, 16)` reads it: digits of either case, or a
+// `+` and one digit; null for an odd length or any other pair. The
+// canonical-form check then
+// refuses all but lowercase pairs.
+fn pkgUnhex(text: str) -> Bytes | null:
+  bytes = text.bytes()
+  if bytes.length() % 2 != 0: return null
+  mut out = Bytes.withCapacity(bytes.length() / 2)
+  let i = 0
+  while i < bytes.length():
+    first = byteAt(bytes, i)
+    low = hexValue(byteAt(bytes, i.add(1, saturate)))
+    if low < 0: return null
+    let value = low
+    if first != 43:
+      high = hexValue(first)
+      if high < 0: return null
+      now value = high * 16 + low
+    now out.push(value.to(uint8, saturate))
+    now i = i.add(2, saturate)
+  out
+
+// Whether `text` is one or more ASCII digits.
+fn pkgRegistryDigits(text: str) -> bool:
+  bytes = text.bytes()
+  if bytes.length() == 0: return false
+  let i = 0
+  while i < bytes.length():
+    if not isDigit(byteAt(bytes, i)): return false
+    now i = i.add(1, saturate)
+  true
+
+// `text` as Rust's `str::parse` reads a `usize`: an optional `+`, then
+// one or more ASCII digits; null for anything else. lsc2 holds a log
+// index or a threshold as an `int`, so a number past the largest `int`
+// is null too, where the Rust lsc reads up to `usize::MAX`.
+fn pkgRegistryNumber(text: str) -> int | null:
+  digits = text.stripPrefix("+") ?: text
+  if not pkgRegistryDigits(digits): return null
+  n = int.parse(digits)
+  if n is ParseError: return null
+  n
+
+// `text` as Rust's `str::parse` reads a `u64`: an optional `+`, then one
+// or more ASCII digits that fit; null for anything else.
+fn pkgRegistryU64(text: str) -> uint64 | null:
+  digits = text.stripPrefix("+") ?: text
+  if not pkgRegistryDigits(digits): return null
+  n = uint64.parse(digits)
+  if n is ParseError: return null
+  n
+
+// A release's capabilities: sorted, distinct words of `[a-z_.]`
+// (`caps a  b` held an empty one). The
+// writer and the reader run the same rule, so no writer makes an entry
+// that readers refuse. A capability name outside `[a-z_.]` would need a
+// new entry version.
+fn pkgCheckCaps(caps: List<str>) -> null | CompileError:
+  let ok = true
+  for c in caps:
+    if not pkgCapWord(c): now ok = false
+  let i = 1
+  while i < caps.length():
+    if (caps.get(i.sub(1, saturate)) ?: "") >= (caps.get(i) ?: ""): now ok = false
+    now i = i.add(1, saturate)
+  if ok: return null
+  CompileError(
+    message: f'a release\'s capabilities `${joinTexts(caps, " ")}` are not sorted, distinct words'
+  )
+
+// Whether `cap` is a
+// word of `[a-z_.]`.
+fn pkgCapWord(cap: str) -> bool:
+  bytes = cap.bytes()
+  if bytes.length() == 0: return false
+  let i = 0
+  while i < bytes.length():
+    c = byteAt(bytes, i)
+    if not ((c >= 97 and c <= 122) or c == 95 or c == 46): return false
+    now i = i.add(1, saturate)
+  true
+
+// A yank's or a block's reason: one line of 1 to 200 characters, counted
+// in UTF-8 bytes as the
+// Rust lsc counts them.
+fn pkgCheckReason(reason: str) -> null | CompileError:
+  // No control characters and no bidi overrides, which could hide text
+  // from the person who reads `audit`.
+  let bad = reason == "" or reason.length() > 200
+  for c in reason.codePoints():
+    if pkgAuditUnsafeChar(int(c)): now bad = true
+  if bad: return CompileError(message: "a reason is one line of 1 to 200 printable characters")
+  null
+
+// The one byte form of an entry: its statement, then a `sig` line per
+// signature, in lowercase hex, then
+// a release's `published` line (P6).
+fn pkgEntryEncode(e: PkgEntry) -> str:
+  if e:
+    | is PkgOwnerEntry: pkgOwnerEntryText(e.owner)
+    | is PkgOwnerUpdateEntry: pkgEntrySigned(e.statement, e.sigs)
+    | is PkgReleaseEntry:
+      text = pkgEntrySigned(e.statement, e.sigs)
+      published = e.published
+      if published is uint64: text + f'published ${published}\n' else: text
+    | is PkgYankEntry: pkgEntrySigned(e.statement, e.sigs)
+    | is PkgBlockEntry: pkgEntrySigned(e.statement, e.sigs)
+    | is PkgLogKeyEntry: pkgEntrySigned(e.statement, e.sigs)
+
+// `statement`, then a `sig <hex>`
+// line per signature.
+fn pkgEntrySigned(statement: str, sigs: List<str>) -> str:
+  let text = statement
+  for s in sigs:
+    now text = text + f'sig ${s.bytes().hex()}\n'
+  text
+
+// Parses an entry, and refuses one whose bytes are not its one form
+// (`threshold +1`, `\r\n`, uppercase
+// hex), so each entry has one encoding.
+fn pkgEntryParse(bytes: Bytes) -> PkgEntry | CompileError:
+  entry = pkgEntryFields(bytes)!
+  if pkgEntryEncode(entry).bytes() != bytes:
+    return CompileError(message: "a log entry is not in its canonical form")
+  entry
+
+// The fields of entry `bytes`, by
+// the kind its first line names.
+fn pkgEntryFields(bytes: Bytes) -> PkgEntry | CompileError:
+  text = bytes.text()
+  if text is Utf8Error: return CompileError(message: "a log entry is not UTF-8")
+  lines = textLines(text)
+  kind = lines.get(0) ?: ""
+  if kind == "lightscript-owner v1": return pkgEntryOwner(lines, false)
+  if kind == "lightscript-owner-update v1": return pkgEntryOwner(lines, true)
+  if kind == "lightscript-release v1": return pkgEntryRelease(lines)
+  if kind == "lightscript-yank v1": return pkgEntryYank(lines, true)
+  if kind == "lightscript-unyank v1": return pkgEntryYank(lines, false)
+  if kind == "lightscript-block v1": return pkgEntryBlock(lines)
+  if kind == "lightscript-log-key v1": return pkgEntryLogKey(lines)
+  CompileError(message: "a log entry has an unknown kind")
+
+// The text after `key` and a
+// space on line `at` of an entry.
+fn pkgEntryField(lines: List<str>, at: int, key: str) -> str | CompileError:
+  line = lines.get(at) ?: return CompileError(message: f'a log entry needs `${key}`')
+  line.stripPrefix(key + " ") ?: CompileError(message: f'a log entry needs `${key}`')
+
+// The `origin` and `after` lines of
+// a P3b statement, at line `at`.
+fn pkgEntryPlace(lines: List<str>, at: int) -> PkgPlace | CompileError:
+  origin = pkgEntryField(lines, at, "origin")!
+  after_text = pkgEntryField(lines, at.add(1, saturate), "after")!
+  after = (
+    pkgRegistryNumber(after_text)
+    ?: return CompileError(message: "a log entry's `after` is a number")
+  )
+  PkgPlace(origin: origin, after: after)
+
+// An owner entry, or with
+// `update` an owner update.
+fn pkgEntryOwner(lines: List<str>, update: bool) -> PkgEntry | CompileError:
+  let at = 1
+  let place: PkgPlace | null = null
+  if update:
+    now place = pkgEntryPlace(lines, at)!
+    now at = 3
+  name = pkgEntryField(lines, at, "owner")!
+  threshold_text = pkgEntryField(lines, at.add(1, saturate), "threshold")!
+  threshold = (
+    pkgRegistryNumber(threshold_text)
+    ?: return CompileError(message: "an owner entry's `threshold` is a number")
+  )
+  now at = at.add(2, saturate)
+  mut keys: List<str> = []
+  while key := (lines.get(at) ?: "").stripPrefix("key "):
+    now keys.push(key)
+    now at = at.add(1, saturate)
+  owner = PkgOwner(name: name, threshold: threshold, keys: keys)
+  rest = lines.slice(at, lines.length()) ?: []
+  if p := place:
+    sigs = pkgSigLines(rest)!
+    return PkgOwnerUpdateEntry(
+      statement: pkgOwnerUpdateStatement(owner, p)
+      place: p
+      owner: owner
+      sigs: sigs
+    )
+  if rest.length() > 0: return CompileError(message: "an owner entry lists keys")
+  PkgOwnerEntry(owner: owner)
+
+// A release entry.
+fn pkgEntryRelease(lines: List<str>) -> PkgEntry | CompileError:
+  name = pkgEntryField(lines, 1, "name")!
+  version = pkgVersionParse(pkgEntryField(lines, 2, "version")!)!
+  tree = pkgEntryField(lines, 3, "tree")!
+  caps_text = pkgEntryField(lines, 4, "caps")!
+  caps: List<str> = if caps_text == "-": [] else: caps_text.split(" ")
+  pkgCheckCaps(caps)!
+  // The writer's time follows the signatures (P6); the canonical form
+  // check refuses `+1`, `01` and a line anywhere else.
+  let rest = lines.slice(5, lines.length()) ?: []
+  let published: uint64 | null = null
+  last = rest.get(rest.length().sub(1, saturate)) ?: ""
+  if time := last.stripPrefix("published "):
+    stamp = (
+      pkgRegistryU64(time)
+      ?: return CompileError(message: "a release's `published` is a number")
+    )
+    now published = stamp
+    now rest = rest.slice(0, rest.length().sub(1, saturate)) ?: []
+  sigs = pkgSigLines(rest)!
+  PkgReleaseEntry(
+    statement: pkgReleaseStatement(name, version, tree, caps)
+    name: name
+    version: version
+    tree: tree
+    caps: caps
+    sigs: sigs
+    published: published
+  )
+
+// A yank entry, or with
+// `yanked` false an unyank.
+fn pkgEntryYank(lines: List<str>, yanked: bool) -> PkgEntry | CompileError:
+  place = pkgEntryPlace(lines, 1)!
+  name = pkgEntryField(lines, 3, "name")!
+  version = pkgVersionParse(pkgEntryField(lines, 4, "version")!)!
+  reason = pkgEntryField(lines, 5, "reason")!
+  pkgCheckReason(reason)!
+  sigs = pkgSigLines(lines.slice(6, lines.length()) ?: [])!
+  PkgYankEntry(
+    statement: pkgYankStatement(name, version, yanked, reason, place)
+    place: place
+    name: name
+    version: version
+    yanked: yanked
+    reason: reason
+    sigs: sigs
+  )
+
+// A block entry.
+fn pkgEntryBlock(lines: List<str>) -> PkgEntry | CompileError:
+  place = pkgEntryPlace(lines, 1)!
+  name = pkgEntryField(lines, 3, "name")!
+  version = pkgVersionParse(pkgEntryField(lines, 4, "version")!)!
+  by = pkgEntryField(lines, 5, "by")!
+  let by_operator = false
+  if by == "operator":
+    now by_operator = true
+  elif by != "owner":
+    return CompileError(message: "a block is `by owner` or `by operator`")
+  reason = pkgEntryField(lines, 6, "reason")!
+  pkgCheckReason(reason)!
+  sigs = pkgSigLines(lines.slice(7, lines.length()) ?: [])!
+  PkgBlockEntry(
+    statement: pkgBlockStatement(name, version, by_operator, reason, place)
+    place: place
+    name: name
+    version: version
+    by_operator: by_operator
+    reason: reason
+    sigs: sigs
+  )
+
+// A log-key rotation entry.
+fn pkgEntryLogKey(lines: List<str>) -> PkgEntry | CompileError:
+  origin = pkgEntryField(lines, 1, "origin")!
+  after = pkgEntryField(lines, 2, "after")!
+  let previous: int | null = null
+  if after != "none":
+    now previous = (
+      pkgRegistryNumber(after)
+      ?: return CompileError(message: "a log-key entry's `after` is a number or `none`")
+    )
+  key = pkgEntryField(lines, 3, "key")!
+  pkgSignCheckKey(key)!
+  sigs = pkgSigLines(lines.slice(4, lines.length()) ?: [])!
+  PkgLogKeyEntry(
+    statement: pkgLogKeyStatement(origin, previous, key)
+    origin: origin
+    previous: previous
+    key: key
+    sigs: sigs
+  )
+
+// The owner part of a package
+// name: `lsc` in `lsc/json`.
+fn pkgOwnerOf(pkg: str) -> str:
+  pkg.split("/").get(0) ?: pkg
+
+// An owner name is a name part of a package name, `[a-z0-9_]{2,40}`, so it
+// can never break an entry's lines
+// or name a directory like `log`.
+fn pkgCheckOwnerName(name: str) -> null | CompileError:
+  bytes = name.bytes()
+  let ok = bytes.length() >= 2 and bytes.length() <= 40 and name != "log"
+  let i = 0
+  while ok and i < bytes.length():
+    c = byteAt(bytes, i)
+    if not ((c >= 97 and c <= 122) or isDigit(c) or c == 95): now ok = false
+    now i = i.add(1, saturate)
+  if ok: return null
+  CompileError(
+    message: f'`${debugEscaped(name)}` is not an owner name: use 2 to 40 lowercase letters, digits and `_` (not `log`)'
+  )
+
+// The distinct keys of `keys` whose signature over `statement` is among
+// `sigs`.
+fn pkgSigners[env, fs.write, proc, random](
+  keys: List<str>
+  namespace: str
+  statement: str
+  sigs: List<str>
+) -> List<str>:
+  mut signed_by: List<str> = []
+  for sig in sigs:
+    for k in keys:
+      if signed_by.contains(k): continue
+      verified <= pkgSignVerify(k, namespace, statement.bytes(), sig)
+      if verified is CompileError: continue
+      now signed_by.push(k)
+      break
+  signed_by
+
+// The checks `add_owner` makes on write, which the reader makes too: the
+// name, each key once, and a threshold
+// from 1 to the number of keys.
+fn pkgCheckOwner(o: PkgOwner) -> null | CompileError:
+  pkgCheckOwnerName(o.name)!
+  mut keys: List<str> = []
+  for k in o.keys:
+    pkgSignCheckKey(k)!
+    if keys.contains(k): return CompileError(message: f'the owner `${o.name}` lists one key twice')
+    now keys.push(k)
+  if o.threshold == 0 or o.threshold > keys.length():
+    return CompileError(
+      message: f'the owner `${o.name}` has threshold ${o.threshold} with ${keys.length()} keys'
+    )
+  null
+
+// Whether `entry` names release `pkg` at `version`.
+fn pkgNamesRelease(name: str, entry_version: PkgVersion, pkg: str, version: PkgVersion) -> bool:
+  name == pkg and pkgVersionCompare(entry_version, version) == 0
+
+// The owner `entry` sets keys for, if it is an owner entry or an owner
+// update.
+fn pkgEntryOwnerSet(entry: PkgEntry) -> PkgOwner | null:
+  if entry is PkgOwnerEntry: return entry.owner
+  if entry is PkgOwnerUpdateEntry: return entry.owner
+  null
+
+// The index of the newest entry before `index` that set the keys of the
+// owner `name`.
+fn pkgOwnerEntryBefore(entries: List<(int, PkgEntry)>, name: str, index: int) -> int | null:
+  let found: int | null = null
+  for i, e in entries:
+    if i >= index: break
+    if o := pkgEntryOwnerSet(e):
+      if o.name == name: now found = i
+  found
+
+// The index a yank or unyank of a release at `index` must follow: the
+// release's previous yank or
+// unyank, or the release itself.
+fn pkgYankAfter(
+  entries: List<(int, PkgEntry)>
+  pkg: str
+  version: PkgVersion
+  index: int
+) -> int | null:
+  release = pkgReleaseEntry(entries, pkg, version) ?: return null
+  if release >= index: return null
+  let last: int | null = null
+  for i, e in entries:
+    if i >= index: break
+    if e is PkgYankEntry:
+      if pkgNamesRelease(e.name, e.version, pkg, version): now last = i
+  last ?: release
+
+// `message`, as the
+// registry's misbehavior.
+fn pkgMisbehaved(message: str) -> CompileError:
+  CompileError(message: f'${message}: the registry misbehaved')
+
+// Whether two optional log indexes are the same.
+fn pkgSameIndex(a: int | null, b: int | null) -> bool:
+  if a is int and b is int: return a == b
+  a == null and b == null
+
+// That the P3b statement at entry `i` names this log's `origin` and
+// follows `expected`, its
+// actual predecessor.
+fn pkgPlaced(i: int, place: PkgPlace, expected: int | null, origin: str) -> null | CompileError:
+  if place.origin != origin:
+    return pkgMisbehaved(f'the log\'s entry ${i} is for the log `${place.origin}`, not `${origin}`')
+  if not pkgSameIndex(place.after, expected):
+    shown = if expected is int: expected.text() else: "missing"
+    return pkgMisbehaved(
+      f'the log\'s entry ${i} follows entry ${place.after}, but its predecessor is ${shown}: a replayed statement'
+    )
+  null
+
+// The key of release `name` at `version` in the fold's maps: a name is
+// one line, so the line break keeps every pair apart.
+fn pkgReleaseKey(name: str, version: PkgVersion) -> str:
+  name + "\n" + pkgVersionText(version)
+
+// Every entry in the log, after checking the log, in one pass. Owners are
+// folded in order: an owner update must be signed by the owner's keys as
+// of its position, at their threshold; by its new keys, at theirs; and by
+// every key it adds. Each P3b statement names this log's origin and its
+// actual predecessor, so none can be replayed. The client refuses what
+// the writer refuses: a second `lightscript-owner v1` entry for one
+// owner, a second release of one version, a yank or block before its
+// release, a yank of a yanked release or an unyank of one that is not,
+// and a second block. Only an owner
+// update's signatures need IO: this counts
+// them, between the fold's pure steps.
+fn pkgReadEntries[env, fs.write, proc, random](
+  entries: List<Bytes>
+  origin: str
+) -> List<(int, PkgEntry)> | CompileError:
+  parsed = pkgParseEntries(entries)!
+  mut fold = pkgFoldStart(origin)
+  for i, e in parsed:
+    if e is PkgOwnerUpdateEntry:
+      before = pkgFoldUpdateBefore(fold, i, e)!
+      old <= pkgSigners(before.keys, pkgSignRelease(), e.statement, e.sigs)
+      signed_new <= pkgSigners(e.owner.keys, pkgSignRelease(), e.statement, e.sigs)
+      pkgFoldUpdate(mut fold, i, e, before, old, signed_new)!
+    else:
+      pkgFoldEntry(mut fold, i, e)!
+  parsed
+
+// Each entry of the log
+// parsed, with its index.
+fn pkgParseEntries(entries: List<Bytes>) -> List<(int, PkgEntry)> | CompileError:
+  mut parsed: List<(int, PkgEntry)> = []
+  for bytes in entries:
+    entry = pkgEntryParse(bytes)!
+    now parsed.push((parsed.length(), entry))
+  parsed
+
+// The fold of the log's entries so far: each owner's
+// newest key entry, each release's entry, its newest
+// yank or unyank, and the blocked releases.
+struct PkgFold:
+  origin: str
+  owners: Map<str, PkgOwner>
+  owner_index: Map<str, int>
+  releases: Map<str, int>
+  yank_index: Map<str, int>
+  yank_state: Map<str, bool>
+  blocked: Map<str, bool>
+  last_log_key: int | null
+  // The newest release time so far, and its entry: times never go down
+  // along the log (P6), so a log-key holder can backdate a release only
+  // to the time of the one before it.
+  last_time: uint64 | null
+  last_time_entry: int
+
+// The fold before the first entry of the log `origin`.
+fn pkgFoldStart(origin: str) -> PkgFold:
+  PkgFold(
+    origin: origin
+    owners: Map<str, PkgOwner>()
+    owner_index: Map<str, int>()
+    releases: Map<str, int>()
+    yank_index: Map<str, int>()
+    yank_state: Map<str, bool>()
+    blocked: Map<str, bool>()
+    last_log_key: null
+    last_time: null
+    last_time_entry: 0
+  )
+
+// `owner`'s keys, as entry `i` sets them.
+fn pkgFoldOwner(mut fold: PkgFold, owner: PkgOwner, i: int):
+  mut owners = fold.owners
+  now fold.owners = Map<str, PkgOwner>()
+  now owners[owner.name] = owner
+  now fold.owners = owners
+  mut indexes = fold.owner_index
+  now fold.owner_index = Map<str, int>()
+  now indexes[owner.name] = i
+  now fold.owner_index = indexes
+
+// Entry `i`, `e`, folded: any entry but an owner update, whose signatures
+// `pkgReadEntries` counts.
+fn pkgFoldEntry(mut fold: PkgFold, i: int, e: PkgEntry) -> null | CompileError:
+  origin = fold.origin
+  if e:
+    | is PkgLogKeyEntry:
+      // A rotation names this log and the rotation before it; its
+      // signatures are checked from the pinned key, in `pkgCurrentLogKey`.
+      if e.origin != origin:
+        return pkgMisbehaved(f'the log\'s entry ${i} is for the log `${e.origin}`, not `${origin}`')
+      if not pkgSameIndex(e.previous, fold.last_log_key):
+        return pkgMisbehaved(
+          f'the log\'s key rotation at entry ${i} does not follow the one before it: a replayed statement'
+        )
+      now fold.last_log_key = i
+    | is PkgOwnerEntry:
+      o = e.owner
+      checked = pkgCheckOwner(o)
+      if checked is CompileError: return pkgMisbehaved(checked.message)
+      if fold.owners.has(o.name):
+        return pkgMisbehaved(f'the log has two entries for the owner `${o.name}`')
+      pkgFoldOwner(mut fold, o, i)
+    | is PkgReleaseEntry:
+      key = pkgReleaseKey(e.name, e.version)
+      if fold.releases.has(key):
+        return pkgMisbehaved(
+          f'the log has two releases of `${e.name}` ${pkgVersionText(e.version)}'
+        )
+      mut releases = fold.releases
+      now fold.releases = Map<str, int>()
+      now releases[key] = i
+      now fold.releases = releases
+      published = e.published
+      if published is uint64:
+        before = fold.last_time
+        if before is uint64 and published < before:
+          return pkgMisbehaved(
+            f'the log\'s release at entry ${i} is stamped ${published}, before the release at entry ${fold.last_time_entry} (${before})'
+          )
+        now fold.last_time = published
+        now fold.last_time_entry = i
+    | is PkgYankEntry:
+      key = pkgReleaseKey(e.name, e.version)
+      expected = fold.yank_index.get(key) ?: fold.releases.get(key)
+      pkgPlaced(i, e.place, expected, origin)!
+      if (fold.yank_state.get(key) ?: false) == e.yanked:
+        state = if e.yanked: "yanks a yanked" else: "unyanks a not yanked"
+        return pkgMisbehaved(
+          f'the log\'s entry ${i} ${state} `${e.name}` ${pkgVersionText(e.version)}'
+        )
+      mut indexes = fold.yank_index
+      now fold.yank_index = Map<str, int>()
+      now indexes[key] = i
+      now fold.yank_index = indexes
+      mut states = fold.yank_state
+      now fold.yank_state = Map<str, bool>()
+      now states[key] = e.yanked
+      now fold.yank_state = states
+    | is PkgBlockEntry:
+      key = pkgReleaseKey(e.name, e.version)
+      pkgPlaced(i, e.place, fold.releases.get(key), origin)!
+      if fold.blocked.has(key):
+        return pkgMisbehaved(f'the log blocks `${e.name}` ${pkgVersionText(e.version)} twice')
+      mut blocked = fold.blocked
+      now fold.blocked = Map<str, bool>()
+      now blocked[key] = true
+      now fold.blocked = blocked
+    | is PkgOwnerUpdateEntry:
+      // Never folded without its signatures counted: refuse, rather than
+      // take an update no one checked.
+      return CompileError(
+        message: f'the log\'s entry ${i} is an owner update: its signatures are counted first'
+      )
+  null
+
+// An owner update's checks before its signatures: its owner, which must
+// exist, and its place, after the entry that set the owner's keys. Gives
+// the owner's keys before it.
+fn pkgFoldUpdateBefore(fold: PkgFold, i: int, e: PkgOwnerUpdateEntry) -> PkgOwner | CompileError:
+  owner = e.owner
+  checked = pkgCheckOwner(owner)
+  if checked is CompileError: return pkgMisbehaved(checked.message)
+  before = (
+    fold.owners.get(owner.name)
+    ?: return pkgMisbehaved(f'the log updates the owner `${owner.name}` before it exists')
+  )
+  since = fold.owner_index.get(owner.name) ?: 0
+  pkgPlaced(i, e.place, since, fold.origin)!
+  before
+
+// An owner update at entry `i`, folded once its signatures are counted:
+// `old` are the keys of `before`, the owner's keys before it, that signed
+// it, and `signed_new`
+// those of its new keys.
+fn pkgFoldUpdate(
+  mut fold: PkgFold
+  i: int
+  e: PkgOwnerUpdateEntry
+  before: PkgOwner
+  old: List<str>
+  signed_new: List<str>
+) -> null | CompileError:
+  owner = e.owner
+  let added_unsigned = false
+  for k in owner.keys:
+    if not before.keys.contains(k) and not signed_new.contains(k): now added_unsigned = true
+  if old.length() < before.threshold or signed_new.length() < owner.threshold or added_unsigned:
+    return pkgMisbehaved(
+      f'the log\'s update of the owner `${owner.name}` at entry ${i} has ${old.length()} of ${before.threshold} signatures of the old keys and ${signed_new.length()} of ${owner.threshold} of the new, and every added key must sign'
+    )
+  pkgFoldOwner(mut fold, owner, i)
+  null
+
+// The log's checkpoint and its
+// entries, read and folded.
+fn pkgRegistryRead[clock, env, fs.read, fs.write, log, proc, random](
+  registry_log: PkgLog
+) -> (PkgCheckpoint, List<(int, PkgEntry)>) | CompileError:
+  received <= pkgLogReceivedCheckpoint(registry_log)
+  if received is CompileError: return received
+  (checkpoint, _, _) = received
+  checked <= pkgLogReadChecked(registry_log, checkpoint)
+  if checked is CompileError: return checked
+  (entries, _) = checked
+  parsed <= pkgReadEntries(entries, checkpoint.origin)
+  if parsed is CompileError: return parsed
+  (checkpoint, parsed)
+
+// Whether one of `sigs` is `key`'s signature over the rotation's
+// statement, in
+// `lightscript-log-key`.
+fn pkgLogKeySigned[env, fs.write, proc, random](key: str, rotation: PkgLogKeyEntry) -> bool:
+  for s in rotation.sigs:
+    verified <= pkgSignVerify(key, pkgSignLogKey(), rotation.statement.bytes(), s)
+    if not (verified is CompileError): return true
+  false
+
+// The log key that signs the checkpoint (P5b): the pinned key, followed
+// through each rotation entry, in order. Each rotation must be signed by
+// the key it replaces and by the new key, in `lightscript-log-key`. A
+// client follows a rotation only inside a checkpoint that meets the
+// witness quorum, which
+// `pkgCheckedLog` checks next.
+fn pkgCurrentLogKey[env, fs.write, proc, random](
+  entries: List<(int, PkgEntry)>
+  pinned: str
+) -> str | CompileError:
+  // A client that pinned a later key, such as a first-use client after a
+  // rotation, starts after the rotation that installed it; the chain
+  // before it was the old keys' business.
+  let start = 0
+  let position = 0
+  for _, e in entries:
+    now position = position.add(1, saturate)
+    if e is PkgLogKeyEntry:
+      if e.key == pinned: now start = position
+  let key = pinned
+  now position = 0
+  for i, e in entries:
+    here = position
+    now position = position.add(1, saturate)
+    if here < start: continue
+    if e is PkgLogKeyEntry:
+      by_old <= pkgLogKeySigned(key, e)
+      let signed = by_old
+      if signed:
+        by_new <= pkgLogKeySigned(e.key, e)
+        now signed = by_new
+      if not signed:
+        return CompileError(
+          message: f'the log\'s key rotation at entry ${i} is not signed by the key it replaces and by the new key: the registry misbehaved'
+        )
+      now key = e.key
+  key
+
+// `pkgCurrentLogKey` over a log's
+// raw entries, for a witness (P5b).
+fn pkgLogKeyFor[env, fs.write, proc, random](
+  raw: List<Bytes>
+  origin: str
+  pinned: str
+) -> str | CompileError:
+  entries <= pkgReadEntries(raw, origin)
+  if entries is CompileError: return entries
+  key <= pkgCurrentLogKey(entries, pinned)
+  key
+
+// The owner `name` as of log position `index`: its newest owner or owner
+// update entry before `index`.
+fn pkgOwnerAt(entries: List<(int, PkgEntry)>, name: str, index: int) -> PkgOwner | null:
+  let found: PkgOwner | null = null
+  for i, e in entries:
+    if i >= index: break
+    if o := pkgEntryOwnerSet(e):
+      if o.name == name: now found = o
+  found
+
+// The owner `name` now.
+fn pkgFindOwner(entries: List<(int, PkgEntry)>, name: str) -> PkgOwner | null:
+  pkgOwnerAt(entries, name, pkg_index_max)
+
+// The log index of the newest entry
+// that set the owner's keys, or 0.
+fn pkgOwnerSince(entries: List<(int, PkgEntry)>, name: str) -> int:
+  let found = 0
+  for i, e in entries:
+    if o := pkgEntryOwnerSet(e):
+      if o.name == name: now found = i
+  found
+
+// The log index of a
+// release's entry.
+fn pkgReleaseEntry(entries: List<(int, PkgEntry)>, pkg: str, version: PkgVersion) -> int | null:
+  for i, e in entries:
+    if e is PkgReleaseEntry:
+      if pkgNamesRelease(e.name, e.version, pkg, version): return i
+  null
+
+// The newest yank or unyank of a release,
+// and its first block, unverified.
+fn pkgMarks(
+  entries: List<(int, PkgEntry)>
+  pkg: str
+  version: PkgVersion
+) -> (PkgYankEntry | null, PkgBlockEntry | null):
+  let yank: PkgYankEntry | null = null
+  let block: PkgBlockEntry | null = null
+  for _, e in entries:
+    if e is PkgYankEntry:
+      if pkgNamesRelease(e.name, e.version, pkg, version): now yank = e
+    elif e is PkgBlockEntry:
+      if pkgNamesRelease(e.name, e.version, pkg, version): now block ?= e
+  (yank, block)
+
+// The clock, in Unix seconds; 0 before 1970.
+fn pkgNowSeconds[clock]() -> uint64:
+  ms = clock.nowMs()
+  if ms < 0: return uint64(0)
+  (ms / 1000).to(uint64, saturate)
+
+// What a client keeps per registry: the log key it trusts, the origin a
+// compiled trust root pins (P3c), and
+// the newest checkpoint it has seen.
+struct PkgTrust:
+  log_key: str
+  origin: str | null
+  seen: PkgCheckpoint | null
+  // The pinned witness keys, their quorum, and the oldest cosignature
+  // accepted (P5a); none for a registry trusted on first use.
+  witnesses: List<str>
+  quorum: int
+  max_age: uint64
+
+// The client's folder for
+// `registry` under the cache:
+// `<cache>/registries/<sha256 hex of the registry's id>`.
+fn pkgTrustDir[fs.read](cache: str, registry: PkgLocation) -> str:
+  id <= pkgLocationId(registry)
+  under(under(cache, "registries"), sha256.sha256Text(id))
+
+// The client's trust in `registry`, kept under the cache directory. A
+// registry with a compiled trust root uses its key and origin; any other
+// is pinned by its first use
+// (trust on first use, P3a).
+fn pkgLoadTrust[clock, env, fs.read, fs.write, log, proc, random](
+  cache: str
+  registry: PkgLocation
+) -> PkgTrust | CompileError:
+  trust <= pkgLoadTrustWith(cache, registry, pkgTrustRoots())
+  trust
+
+// `pkgLoadTrust`, with the
+// trust roots given, for tests.
+fn pkgLoadTrustWith[clock, env, fs.read, fs.write, log, proc, random](
+  cache: str
+  registry: PkgLocation
+  roots: List<PkgTrustRoot>
+) -> PkgTrust | CompileError:
+  dir <= pkgTrustDir(cache, registry)
+  kept <= fs.readTextStrict(under(dir, "checkpoint"))
+  let seen: PkgCheckpoint | null = null
+  if kept is str: now seen = pkgCheckpointParse(kept)!
+  if registry is PkgUrl:
+    found = pkgTrustRootFor(registry.url, roots)!
+    if root := found:
+      // The client never takes the server's word for the key: it starts
+      // from the compiled key and follows the log's own rotations (P5b),
+      // so the served `key.pub`, which holds the latest key after a
+      // rotation, is not compared.
+      return PkgTrust(
+        log_key: root.key
+        origin: root.origin
+        seen: seen
+        witnesses: root.witnesses
+        quorum: root.quorum
+        max_age: root.max_age
+      )
+  pinned = under(dir, "key.pub")
+  held <= fs.readTextStrict(pinned)
+  if held is str:
+    return PkgTrust(
+      log_key: held.trim()
+      origin: null
+      seen: seen
+      witnesses: []
+      quorum: 0
+      max_age: uint64(0)
+    )
+  offered <= pkgLocationRead(registry, "log/key.pub")
+  if offered is CompileError:
+    return CompileError(
+      message: f'`${pkgLocationDisplay(registry)}` has no log key: the registry has no log'
+    )
+  key = offered.textLossy().trim()
+  written <= pkgWriteAtomic(pinned, (key + "\n").bytes())
+  if written is CompileError: return written
+  PkgTrust(log_key: key, origin: null, seen: seen, witnesses: [], quorum: 0, max_age: uint64(0))
+
+// A checkpoint the client verified, with its file exactly as received and
+// the key that verified it: many clients and few witnesses means a client
+// is the most likely one to see a
+// fork.
+struct PkgSeen:
+  checkpoint: PkgCheckpoint
+  received: PkgReceived
+
+// Keeps `seen` as the newest checkpoint seen, if it is newer: the signed
+// file in `received`, then the
+// plain `checkpoint` beside it.
+fn pkgSaveSeen[fs.read, fs.write, random](
+  cache: str
+  registry: PkgLocation
+  seen: PkgSeen
+) -> null | CompileError:
+  dir <= pkgTrustDir(cache, registry)
+  kept <= fs.readTextStrict(under(dir, "checkpoint"))
+  let newer = true
+  if kept is str:
+    current = pkgCheckpointParse(kept)
+    if current is PkgCheckpoint: now newer = current.size <= seen.checkpoint.size
+  if newer:
+    received <= pkgForkKeep(under(dir, "received"), seen.received)
+    if received is CompileError: return received
+    written <= pkgWriteAtomic(under(dir, "checkpoint"), pkgCheckpointText(seen.checkpoint).bytes())
+    if written is CompileError: return written
+  null
+
+// Whether `path`, links followed, is a file (Rust's `Path::is_file`) or a
+// directory (`Path::is_dir`): `kind` is "file" or "dir".
+fn pkgRegistryIsKind[fs.read](path: str, kind: str) -> bool:
+  info <= fs.info(path, follow: true)
+  info is FileInfo and info.kind == kind
+
+// A registry directory with a log (P3a); one without is P2's.
+// Any part of a log (checkpoint, key, tiles, lock) means a log,
+// so a registry with a missing checkpoint fails as a broken log,
+// never as a P2 registry. A bare `log/` holding only packages (a
+// P2 registry from before the owner `log` was reserved) is not a
+// log, even one with a package named `log/checkpoint`,
+// `log/lock` or `log/tile`: those are directories, and a
+// package's children are versions, never `0` or `entries`.
+fn pkgHasLog[fs.read](registry: str) -> bool:
+  found <= pkgLogExists(pkgLogAt(registry))
+  found
+
+// A registry a client reads has a log: a directory with one, or any
+// served registry, which is
+// only ever a log (P3c).
+fn pkgHasLogAt[fs.read](registry: PkgLocation) -> bool:
+  dir = pkgLocationDir(registry) ?: return true
+  found <= pkgHasLog(dir)
+  found
+
+// True once this client pinned a log key for `registry`. A pinned
+// registry without a log is a
+// downgrade, never a P2 registry.
+fn pkgPinned[fs.read](cache: str, registry: PkgLocation) -> bool:
+  dir <= pkgTrustDir(cache, registry)
+  found <= pkgRegistryIsKind(under(dir, "key.pub"), "file")
+  found
+
+// The origin of the newest checkpoint this client verified for
+// `registry`, with no network
+// (P4c: review records name it).
+fn pkgSeenOrigin[fs.read](cache: str, registry: PkgLocation) -> str | null:
+  dir <= pkgTrustDir(cache, registry)
+  text <= fs.readTextStrict(under(dir, "checkpoint"))
+  if text is IoError: return null
+  checkpoint = pkgCheckpointParse(text)
+  if checkpoint is CompileError: return null
+  checkpoint.origin
+
+// The offline trust record (P3b): the yanks and blocks of the releases a
+// client checked, kept in the cache so an offline build can refuse a
+// blocked release. Each mark is only as fresh as the `lock` or `fetch`
+// that checked its release, so each names that check's checkpoint size
+// and time.
+struct PkgStatus:
+  marks: List<PkgMark>
+
+// One release's yank or
+// block in the trust record.
+struct PkgMark:
+  name: str
+  version: str
+  // `yanked` or `blocked`.
+  kind: str
+  // The checkpoint size and Unix time of the check.
+  size: uint64
+  time: uint64
+  reason: str
+
+// The yank or block of a release, as a message that names the check's
+// age: `(true, ...)` for a block.
+fn pkgStatusMark(status: PkgStatus, name: str, version: PkgVersion) -> (bool, str) | null:
+  v = pkgVersionText(version)
+  if found := pkgStatusFind(status, name, v, "blocked"): return (true, found)
+  if found := pkgStatusFind(status, name, v, "yanked"): return (false, found)
+  null
+
+// The message of the first mark
+// of `kind` for `name` at `v`.
+fn pkgStatusFind(status: PkgStatus, name: str, v: str, kind: str) -> str | null:
+  for m in status.marks:
+    if m.name == name and m.version == v and m.kind == kind:
+      return f'`${name}` ${v} is ${kind}: ${m.reason} (as of the registry\'s log at size ${m.size}, Unix time ${m.time}, from the last `lsc pkg lock` or `lsc pkg fetch`)'
+  null
+
+// The trust record of `registry`; empty where there is none, and without
+// a line that does not read.
+fn pkgLoadStatus[fs.read](cache: str, registry: PkgLocation) -> PkgStatus:
+  dir <= pkgTrustDir(cache, registry)
+  read <= fs.readTextStrict(under(dir, "status"))
+  text = if read is str: read else: ""
+  mut marks: List<PkgMark> = []
+  for line in textLines(text):
+    w = line.split(" ", limit: 6)
+    if w.length() != 6: continue
+    size = pkgRegistryU64(w.get(3) ?: "")
+    time = pkgRegistryU64(w.get(4) ?: "")
+    if size is uint64 and time is uint64:
+      now marks.push(
+        PkgMark(
+          name: w.get(0) ?: ""
+          version: w.get(1) ?: ""
+          kind: w.get(2) ?: ""
+          size: size
+          time: time
+          reason: w.get(5) ?: ""
+        )
+      )
+  PkgStatus(marks: marks)
+
+// Records `release`'s yank and block in the trust record, as of
+// `checkpoint`, replacing what the
+// record held for that release.
+fn pkgSaveStatus[clock, fs.read, fs.write, random](
+  cache: str
+  registry: PkgLocation
+  release: PkgRelease
+  checkpoint: PkgCheckpoint
+) -> null | CompileError:
+  status <= pkgLoadStatus(cache, registry)
+  v = pkgVersionText(release.version)
+  mut marks: List<PkgMark> = []
+  for m in status.marks:
+    if not (m.name == release.name and m.version == v): now marks.push(m)
+  time = pkgNowSeconds()
+  yanked = release.yanked
+  if yanked is str:
+    now marks.push(
+      PkgMark(
+        name: release.name
+        version: v
+        kind: "yanked"
+        size: checkpoint.size
+        time: time
+        reason: yanked
+      )
+    )
+  blocked = release.blocked
+  if blocked is str:
+    now marks.push(
+      PkgMark(
+        name: release.name
+        version: v
+        kind: "blocked"
+        size: checkpoint.size
+        time: time
+        reason: blocked
+      )
+    )
+  let text = ""
+  for m in marks:
+    now text = text + f'${m.name} ${m.version} ${m.kind} ${m.size} ${m.time} ${m.reason}\n'
+  dir <= pkgTrustDir(cache, registry)
+  written <= pkgWriteAtomic(under(dir, "status"), text.bytes())
+  written
+
+// The client's check of one release: the checkpoint's signature under the
+// pinned key, the log against the checkpoint, the checkpoint against the
+// one seen before, the owner's signatures as of the release's position,
+// its yank and block, and the statement. Gives the release and the
+// checkpoint to keep.
+fn pkgVerifyRelease[clock, env, fs.read, fs.write, log, proc, random](
+  registry: PkgLocation
+  trust: PkgTrust
+  pkg: str
+  version: PkgVersion
+) -> (PkgRelease, PkgSeen) | CompileError:
+  checked <= pkgCheckedLog(registry, trust)
+  if checked is CompileError: return checked
+  (entries, seen) = checked
+  index = (
+    pkgReleaseEntry(entries, pkg, version)
+    ?: return CompileError(
+      message: f'`${pkg}` ${pkgVersionText(version)} is not in the registry\'s log: it was not published there'
+    )
+  )
+  release <= pkgCheckedRelease(entries, trust, index)
+  if release is CompileError: return release
+  (release, seen)
+
+// Every release of `pkg` in the registry's log, oldest entry first, each
+// checked as `pkgVerifyRelease` checks one (P6: `lsc pkg add` and
+// `update` choose among them). A package with no release is an empty
+// list.
+fn pkgReleases[clock, env, fs.read, fs.write, log, proc, random](
+  registry: PkgLocation
+  trust: PkgTrust
+  pkg: str
+) -> (List<PkgRelease>, PkgSeen) | CompileError:
+  checked <= pkgCheckedLog(registry, trust)
+  if checked is CompileError: return checked
+  (entries, seen) = checked
+  mut releases: List<PkgRelease> = []
+  for i, e in entries:
+    if e is PkgReleaseEntry:
+      if e.name == pkg:
+        release <= pkgCheckedRelease(entries, trust, i)
+        if release is CompileError: return release
+        now releases.push(release)
+  (releases, seen)
+
+// One read of the checkpoint and the log, checked: the checkpoint's
+// signature under the pinned key (followed through the log's rotations),
+// its origin, the witnesses' quorum, and that it extends the one seen
+// before. Every check
+// sees the same state.
+fn pkgCheckedLog[clock, env, fs.read, fs.write, log, proc, random](
+  registry: PkgLocation
+  trust: PkgTrust
+) -> (List<(int, PkgEntry)>, PkgSeen) | CompileError:
+  registry_log = pkgLogOf(registry)
+  // One read of the checkpoint and its signature, and one read of the
+  // log: every check below sees the same state.
+  received <= pkgLogReceivedCheckpoint(registry_log)
+  if received is CompileError: return received
+  (checkpoint, sig, bytes) = received
+  // The log is read first, against the checkpoint's root, so its key
+  // rotations can be followed from the pinned key (P5b); the checkpoint
+  // must then be signed by the key they lead to.
+  read <= pkgLogReadChecked(registry_log, checkpoint)
+  if read is CompileError: return read
+  (raw, hashes) = read
+  entries <= pkgReadEntries(raw, checkpoint.origin)
+  if entries is CompileError: return entries
+  log_key <= pkgCurrentLogKey(entries, trust.log_key)
+  if log_key is CompileError: return log_key
+  verified <= pkgSignVerify(
+    log_key
+    pkgSignCheckpoint()
+    pkgCheckpointText(checkpoint).bytes()
+    sig
+  )
+  if verified is CompileError:
+    return CompileError(
+      message: f'the registry\'s checkpoint is not signed by its pinned log key: ${verified.message}'
+    )
+  // A compiled trust root pins the origin too, so a log that shares a key cannot pose as another.
+  if origin := trust.origin:
+    if origin != checkpoint.origin:
+      return CompileError(
+        message: f'the registry\'s log has the origin `${checkpoint.origin}`, but this `lsc` pins `${origin}`'
+      )
+  // The pinned witnesses' quorum, on exactly this checkpoint (P5a).
+  quorum <= pkgWitnessCheckQuorum(
+    registry
+    checkpoint
+    trust.witnesses
+    trust.quorum
+    trust.max_age
+    pkgNowSeconds()
+  )
+  if quorum is CompileError: return quorum
+  if seen := trust.seen: pkgLogExtends(seen, checkpoint, hashes)!
+  (entries, PkgSeen(checkpoint: checkpoint, received: PkgReceived(key: log_key, bytes: bytes)))
+
+// Whether the owner as of entry `at`
+// signed `statement` at its threshold.
+fn pkgOwnerSigned[env, fs.write, proc, random](
+  entries: List<(int, PkgEntry)>
+  owner_name: str
+  at: int
+  statement: str
+  sigs: List<str>
+) -> bool:
+  owner = pkgOwnerAt(entries, owner_name, at) ?: return false
+  signed_by <= pkgSigners(owner.keys, pkgSignRelease(), statement, sigs)
+  signed_by.length() >= owner.threshold
+
+// The release at log entry `index` of a checked log: signed by its
+// owner's keys as of its position, with its yank and block, each signed
+// as its kind requires.
+fn pkgCheckedRelease[env, fs.write, proc, random](
+  entries: List<(int, PkgEntry)>
+  trust: PkgTrust
+  index: int
+) -> PkgRelease | CompileError:
+  let found: PkgReleaseEntry | null = null
+  for i, e in entries:
+    if i == index:
+      if e is PkgReleaseEntry: now found = e
+      break
+  // The Rust lsc stops here (`unreachable!`): every caller passes the
+  // index of a release.
+  r = found ?: return CompileError(message: f'the log\'s entry ${index} is not a release')
+  pkg = r.name
+  version = r.version
+  shown = pkgVersionText(version)
+  owner_name = pkgOwnerOf(pkg)
+  // The owner's keys as of the release's position: a rotation later does
+  // not unsign it.
+  owner = (
+    pkgOwnerAt(entries, owner_name, index)
+    ?: return CompileError(
+      message: f'the owner `${owner_name}` is not in the registry\'s log before `${pkg}` ${shown}'
+    )
+  )
+  signed_by <= pkgSigners(owner.keys, pkgSignRelease(), r.statement, r.sigs)
+  if signed_by.length() < owner.threshold:
+    return CompileError(
+      message: f'`${pkg}` ${shown} has ${signed_by.length()} valid signatures of the owner `${owner_name}`, which needs ${owner.threshold}'
+    )
+  // A yank or block counts only when signed as its kind requires, by the
+  // owner's keys as of its own position, or by the log key.
+  let yanked: str | null = null
+  let blocked: str | null = null
+  for i, e in entries:
+    if e is PkgYankEntry:
+      if pkgNamesRelease(e.name, e.version, pkg, version):
+        signed <= pkgOwnerSigned(entries, owner_name, i, e.statement, e.sigs)
+        if not signed:
+          return CompileError(
+            message: f'the log\'s yank of `${pkg}` ${shown} at entry ${i} is not signed by its owner: the registry misbehaved'
+          )
+        now yanked = if e.yanked: e.reason else: null
+    elif e is PkgBlockEntry:
+      if pkgNamesRelease(e.name, e.version, pkg, version):
+        let ok = false
+        if e.by_operator:
+          for s in e.sigs:
+            verified <= pkgSignVerify(trust.log_key, pkgSignOperator(), e.statement.bytes(), s)
+            if not (verified is CompileError):
+              now ok = true
+              break
+        else:
+          signed <= pkgOwnerSigned(entries, owner_name, i, e.statement, e.sigs)
+          now ok = signed
+        if not ok:
+          return CompileError(
+            message: f'the log\'s block of `${pkg}` ${shown} at entry ${i} is not signed: the registry misbehaved'
+          )
+        if blocked == null:
+          by = if e.by_operator: "the registry's operator" else: "its owner"
+          now blocked = f'${e.reason} (blocked by ${by})'
+  PkgRelease(
+    name: pkg
+    version: version
+    tree: r.tree
+    caps: r.caps
+    index: index
+    key: signed_by.get(0) ?: ""
+    yanked: yanked
+    blocked: blocked
+    owner_since: pkgOwnerSince(entries, owner_name)
+    published: r.published
+  )

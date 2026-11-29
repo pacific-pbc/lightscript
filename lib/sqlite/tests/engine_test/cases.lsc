@@ -1,0 +1,757 @@
+// The engine end to end: SQL in, rows or errors out, through vm's
+// prepare and step on an in-memory Btree, against what SQLite 3.54.0's
+// shell printed for the same statements (recorded.lsc).
+import sqlite/btree
+import sqlite/value
+import sqlite/value.{Value, SqlNull, SqlInt, SqlReal, SqlText, SqlBlob}
+import sqlite/vm
+import check
+
+struct Case:
+  sql: List<str>
+  want: List<str>
+
+// A value as the shell's tabs mode shows it (sqlite3_column_text), with
+// .nullvalue NULL. Text goes through output_csv's quoting.
+fn show(v: Value) -> str:
+  if v is SqlInt: return f'${v.v}'
+  if v is SqlReal: return value.realText(v.v)
+  if v is SqlText: return csvText(v.v)
+  if v is SqlBlob: return csvText(v.v)
+  "NULL"
+
+// shell.c's output_csv with a tab separator: the text in double quotes,
+// its own doubled, when it is empty or has a byte needCsvQuote marks (a
+// control byte, space, ", ', DEL or any byte past 127).
+fn csvText(b: Bytes) -> str:
+  t = b.text()
+  if not (t is str): return "?"
+  s = t ?: ""
+  let quote = b.length() == 0
+  let i = 0
+  while i < b.length():
+    c = b.get(i) ?: uint8(0)
+    if c <= uint8(32) or c == uint8(34) or c == uint8(39) or c >= uint8(127): now quote = true
+    now i = i.add(1, saturate)
+  if not quote: return s
+  let out = ""
+  let first = true
+  for piece in s.split("\""):
+    now out = if first: piece else: out + "\"\"" + piece
+    now first = false
+  "\"" + out + "\""
+
+// A row of EXPLAIN QUERY PLAN: its id, its parent's id, and its text.
+struct EqpRow:
+  id: int
+  parent: int
+  detail: str
+
+// The rows as the shell draws them (eqp_render): "QUERY PLAN", then each
+// row under its parent, in the order they came. Each child but the last
+// starts "|--" and the last "`--"; their own children go below them,
+// indented "|  " or "   ". No rows draw nothing.
+fn eqpLines(rows: List<EqpRow>) -> List<str>:
+  mut out: List<str> = []
+  if rows.length() == 0: return out
+  now out.push("QUERY PLAN")
+  eqpLevel(rows, 0, "", mut out)
+  out
+
+fn eqpLevel(rows: List<EqpRow>, parent: int, prefix: str, mut out: List<str>):
+  mut kids: List<EqpRow> = []
+  for r in rows:
+    if r.parent == parent and r.id != parent: now kids.push(r)
+  let i = 0
+  for r in kids:
+    last = i == kids.length().sub(1, saturate)
+    now out.push(prefix + (if last: "`--" else: "|--") + r.detail)
+    eqpLevel(rows, r.id, prefix + (if last: "   " else: "|  "), mut out)
+    now i = i.add(1, saturate)
+
+// A row's value as text.
+fn eqpText(v: Value) -> str:
+  if v is SqlInt: return f'${v.v}'
+  if v is SqlText:
+    t = v.v.text()
+    if t is str: return t
+  ""
+
+fn eqpInt(v: Value) -> int:
+  if v is SqlInt: return v.v
+  -1
+
+// Every statement of `sql` in turn, as the shell runs a line: its rows,
+// or "error: " and the message, after which the line's later statements
+// are skipped.
+fn runLine(mut db: vm.Db, sql: str, mut out: List<str>):
+  let at = 0
+  while true:
+    p = vm.prepare(mut db, sql, at)
+    if p is vm.EngineError:
+      now out.push(f'error: ${p.message}')
+      return
+    if p == null: return
+    prep = p ?: return
+    now at = prep.tail
+    mut r = vm.start(prep.program, [])
+    plan = prep.program.explain == 2
+    mut eqp: List<EqpRow> = []
+    while true:
+      s = vm.step(mut db, mut r)
+      if s is vm.EngineError:
+        now out.push(f'error: ${s.message}')
+        return
+      if s is vm.Done:
+        vm.finish(mut db, r)
+        break
+      if s is vm.Row and plan:
+        now eqp.push(
+          EqpRow(
+            id: eqpInt(s.values.get(0) ?: SqlNull())
+            parent: eqpInt(s.values.get(1) ?: SqlNull())
+            detail: eqpText(s.values.get(3) ?: SqlNull())
+          )
+        )
+      elif s is vm.Row:
+        let line = ""
+        let first = true
+        for v in s.values:
+          now line = if first: show(v) else: line + "|" + show(v)
+          now first = false
+        now out.push(line)
+    for l in eqpLines(eqp):
+      now out.push(l)
+
+fn outcome(c: Case) -> List<str>:
+  mut out: List<str> = []
+  bt = btree.memory(btree.OpenFlags(omit_journal: false, single: true, unordered: false))
+  d = vm.newDb(bt)
+  if d is vm.EngineError: return [f'error: ${d.message}']
+  mut db = d
+  mut setup: List<str> = []
+  for line in prelude():
+    runLine(mut db, line, mut setup)
+  if setup.length() > 0: return ["prelude: " + (setup.get(0) ?: "")]
+  for line in c.sql:
+    runLine(mut db, line, mut out)
+  out
+
+fn joined(lines: List<str>) -> str:
+  let s = ""
+  for l in lines:
+    now s = s + l + "\n"
+  s
+
+pub fn run[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  for c in cases():
+    now counts = check.tally(
+      counts
+      check.same("engine", c.sql.get(0) ?: "", joined(outcome(c)), joined(c.want)).await
+    )
+  counts
+
+// Parameters, which the shell's cases cannot bind: their count, names and
+// values, as the 3.54.0 shell gave them with `.parameter set`. Each `?` is
+// numbered once, in the order the statement is written, however many
+// times its term is coded (a range's bound, then its test).
+struct ParamCase:
+  sql: str
+  params: List<Value>
+  count: int
+  names: str
+  want: str
+
+fn paramCases() -> List<ParamCase>:
+  [
+    ParamCase(
+      sql: "SELECT b FROM t WHERE a > ?"
+      params: [SqlInt(v: 1)]
+      count: 1
+      names: "-"
+      want: "y\nz\n"
+    )
+    ParamCase(
+      sql: "SELECT b FROM t WHERE a > ? AND a < ?"
+      params: [SqlInt(v: 1), SqlInt(v: 3)]
+      count: 2
+      names: "-,-"
+      want: "y\n"
+    )
+    ParamCase(
+      sql: "SELECT b FROM t WHERE a BETWEEN ? AND ?"
+      params: [SqlInt(v: 2), SqlInt(v: 3)]
+      count: 2
+      names: "-,-"
+      want: "y\nz\n"
+    )
+    ParamCase(
+      sql: "SELECT ?, b FROM t WHERE a = ?"
+      params: [SqlInt(v: 7), SqlInt(v: 2)]
+      count: 2
+      names: "-,-"
+      want: "7|y\n"
+    )
+    ParamCase(
+      sql: "SELECT :x, ?, :x, ?5, ?"
+      params: [SqlInt(v: 1), SqlInt(v: 2), SqlInt(v: 3), SqlInt(v: 4), SqlInt(v: 5), SqlInt(v: 6)]
+      count: 6
+      names: ":x,-,-,-,?5,-"
+      want: "1|2|1|5|6\n"
+    )
+    ParamCase(
+      sql: "SELECT :a, ?1, :a"
+      params: [SqlInt(v: 7)]
+      count: 1
+      names: ":a"
+      want: "7|7|7\n"
+    )
+    ParamCase(
+      sql: "SELECT ?2, :a"
+      params: [SqlInt(v: 1), SqlInt(v: 2), SqlInt(v: 3)]
+      count: 3
+      names: "-,?2,:a"
+      want: "2|3\n"
+    )
+    // Two anonymous parameters are two expressions: no range a <= ?1 from the OR.
+    ParamCase(
+      sql: "SELECT a FROM t WHERE a < ? OR a = ?"
+      params: [SqlInt(v: 2), SqlInt(v: 3)]
+      count: 2
+      names: "-,-"
+      want: "1\n3\n"
+    )
+    ParamCase(
+      sql: "INSERT INTO t VALUES(?, ?) ON CONFLICT(a) DO UPDATE SET b = ? || excluded.b WHERE ?"
+      params: [SqlInt(v: 2), SqlText(v: "q".bytes()), SqlText(v: "p".bytes()), SqlInt(v: 1)]
+      count: 4
+      names: "-,-,-,-"
+      want: ""
+    )
+  ]
+
+fn paramOutcome(c: ParamCase) -> str:
+  bt = btree.memory(btree.OpenFlags(omit_journal: false, single: true, unordered: false))
+  d = vm.newDb(bt)
+  if d is vm.EngineError: return f'error: ${d.message}'
+  mut db = d
+  mut setup: List<str> = []
+  runLine(
+    mut db
+    "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT); INSERT INTO t VALUES(1, 'x'), (2, 'y'), (3, 'z')"
+    mut setup
+  )
+  if setup.length() > 0: return "setup: " + (setup.get(0) ?: "")
+  p = vm.prepare(mut db, c.sql, 0)
+  if p is vm.EngineError: return f'error: ${p.message}'
+  prep = p ?: return "no statement"
+  n = vm.paramCount(prep.program)
+  let names = ""
+  let i = 1
+  while i <= n:
+    name = vm.paramName(prep.program, i) ?: "-"
+    now names = if i == 1: name else: names + "," + name
+    now i = i.add(1, saturate)
+  mut r = vm.start(prep.program, c.params)
+  let rows = ""
+  while true:
+    s = vm.step(mut db, mut r)
+    if s is vm.EngineError: return rows + f'error: ${s.message}\n'
+    if s is vm.Done:
+      vm.finish(mut db, r)
+      break
+    if s is vm.Row:
+      let line = ""
+      let first = true
+      for v in s.values:
+        now line = if first: show(v) else: line + "|" + show(v)
+        now first = false
+      now rows = rows + line + "\n"
+  f'${n} ${names}\n${rows}'
+
+pub fn runParams[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  for c in paramCases():
+    now counts = check.tally(
+      counts
+      check.same("engine params", c.sql, paramOutcome(c), f'${c.count} ${c.names}\n${c.want}').await
+    )
+  counts
+
+// Statements stepped in turn on one connection, which the shell cannot do:
+// a transaction ending while another statement is part way through, as
+// the 3.54.0 library gave them (steps.lsc). A script line is `open N sql`,
+// `step N`, `reset N` or `final N` for statement N, `auto` for
+// sqlite3_get_autocommit, or else SQL run as runLine does. A row of
+// EXPLAIN QUERY PLAN is its detail alone: its ids are op addresses, which
+// this port does not keep.
+fn stepOutcome(script: List<str>) -> List<str>:
+  mut out: List<str> = []
+  bt = btree.memory(btree.OpenFlags(omit_journal: false, single: true, unordered: false))
+  d = vm.newDb(bt)
+  if d is vm.EngineError: return [f'error: ${d.message}']
+  mut db = d
+  mut runs = Map<int, vm.Run>()
+  for line in script:
+    words = line.split(" ")
+    verb = words.get(0) ?: ""
+    k = parseDigit(words.get(1) ?: "")
+    if verb == "open" and k >= 0:
+      p = vm.prepare(mut db, line.slice(7, line.length()) ?: "", 0)
+      if p is vm.EngineError:
+        now out.push(f'${k}: error ${p.message}')
+        continue
+      prep = p ?: continue
+      now runs[k] = vm.start(prep.program, [])
+    elif verb == "step" and k >= 0:
+      mut r = runs.get(k) ?: continue
+      s = vm.step(mut db, mut r)
+      now runs[k] = r
+      if s is vm.EngineError:
+        now out.push(f'${k}: error ${s.message}')
+      elif s is vm.Done:
+        now out.push(f'${k}: done')
+      elif s is vm.Row and r.program.explain == 2:
+        now out.push(f'${k}: row ${show(s.values.get(3) ?: SqlNull())}')
+      elif s is vm.Row:
+        let row = ""
+        let first = true
+        for v in s.values:
+          now row = if first: show(v) else: row + "|" + show(v)
+          now first = false
+        now out.push(f'${k}: row ${row}')
+    elif (verb == "reset" or verb == "final") and k >= 0:
+      r = runs.get(k) ?: continue
+      vm.finish(mut db, r)
+      if verb == "reset": now runs[k] = vm.start(r.program, []) else: now runs.remove(k)
+    elif line == "auto":
+      now out.push(if vm.autocommit(db): "auto 1" else: "auto 0")
+    else:
+      runLine(mut db, line, mut out)
+  out
+
+fn parseDigit(s: str) -> int:
+  if s.length() != 1: return -1
+  c = s.bytes().get(0) ?: return -1
+  if c < uint8(48) or c > uint8(57): return -1
+  int(c) - 48
+
+pub fn runSteps[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  for c in stepCases():
+    now counts = check.tally(
+      counts
+      check.same(
+        "engine steps",
+        c.sql.get(1) ?: ""
+        joined(stepOutcome(c.sql))
+        joined(c.want)
+      ).await
+    )
+  counts
+
+// What the engine refuses that SQLite 3.54.0 accepts, so no recording
+// can hold it: the message, and that nothing was created.
+struct Refusal:
+  sql: str
+  want: str
+
+fn refusals() -> List<Refusal>:
+  [
+    Refusal(
+      sql: "CREATE TABLE s(a INT PRIMARY KEY) WITHOUT ROWID, STRICT"
+      want: "error: WITHOUT ROWID tables are not supported yet"
+    )
+    Refusal(
+      sql: "CREATE TABLE nn(a NOT NULL ON CONFLICT IGNORE)"
+      want: "error: ON CONFLICT clauses are not supported yet"
+    )
+    Refusal(
+      sql: "CREATE TABLE nn(a INT CONSTRAINT k NOT NULL ON CONFLICT REPLACE DEFAULT 0)"
+      want: "error: ON CONFLICT clauses are not supported yet"
+    )
+    Refusal(
+      sql: "PRAGMA foreign_keys = ON"
+      want: "error: foreign key enforcement is not supported yet"
+    )
+    Refusal(
+      sql: "PRAGMA temp.user_version"
+      want: "error: this statement is not supported yet: PRAGMA temp.user_version"
+    )
+    Refusal(sql: "PRAGMA encoding = 'UTF-16le'", want: "error: UTF-16 databases are not supported")
+    Refusal(
+      sql: "PRAGMA index_list(t)"
+      want: "error: this statement is not supported yet: PRAGMA index_list"
+    )
+    Refusal(
+      sql: "VACUUM INTO 'x.db'"
+      want: "error: VACUUM INTO a file is not supported in a statement: use disk.vacuumInto"
+    )
+    Refusal(
+      sql: "SELECT ntile(2) OVER ()"
+      want: "error: window functions other than lag(), row_number(), rank() and dense_rank() are not supported yet: ntile()"
+    )
+    Refusal(
+      sql: "SELECT sum(1) OVER ()"
+      want: "error: window functions other than lag(), row_number(), rank() and dense_rank() are not supported yet: sum()"
+    )
+    Refusal(
+      sql: "SELECT lag(1) OVER (), count(*)"
+      want: "error: window functions in an aggregate query are not supported yet"
+    )
+    Refusal(
+      sql: "SELECT lag(1) OVER (ORDER BY 1), lag(2) OVER (ORDER BY 2)"
+      want: "error: window functions over different windows are not supported yet"
+    )
+    Refusal(
+      sql: "SELECT row_number() OVER (ORDER BY 1), rank() OVER (ORDER BY 2)"
+      want: "error: window functions over different windows are not supported yet"
+    )
+    Refusal(
+      sql: "SELECT rank() OVER (ORDER BY 1), lag(2) OVER (PARTITION BY 3)"
+      want: "error: window functions over different windows are not supported yet"
+    )
+    Refusal(sql: "SELECT lag(1) OVER w WINDOW w AS ()", want: "error: WINDOW is not supported yet")
+    Refusal(
+      sql: "SELECT date('now')"
+      want: "error: no clock: date() needs the current time, and none is set"
+    )
+    Refusal(
+      sql: "SELECT CURRENT_TIMESTAMP"
+      want: "error: no clock: current_timestamp() needs the current time, and none is set"
+    )
+    // 3.54.0 gives 0: the `*` reads `_rowid_:1` from the query around it.
+    Refusal(
+      sql: "SELECT (SELECT count(*) FROM (SELECT * FROM (sqlite_schema JOIN (SELECT 1 AS _rowid_) ON 1) AS j)) FROM (SELECT 7 AS [_rowid_:1])"
+      want: "error: not supported yet: _rowid_:1, a column of a parenthesized join"
+    )
+    // 3.54.0 gives 1|1|1: the ON sees its own parentheses alone.
+    Refusal(
+      sql: "SELECT * FROM (SELECT 1 AS a), ((SELECT 1 AS p) JOIN (SELECT 1 AS a) ON p = a)"
+      want: "error: not supported yet: a in ((SELECT 1 AS p) JOIN (SELECT 1 AS a) ON p = a), which names a column outside it"
+    )
+  ]
+
+// Refusals that need tables first: the message after the setup.
+struct SetupRefusal:
+  setup: str
+  sql: str
+  want: str
+
+fn setupRefusals() -> List<SetupRefusal>:
+  outer_alias = "CREATE TABLE s(x); INSERT INTO s VALUES(-9223372036854775808), (2); CREATE TABLE tj(c); CREATE INDEX tj_c ON tj(c); INSERT INTO tj VALUES(2), (3)"
+  // An outer query's result alias in an IN query's ORDER BY. 3.54.0 gives
+  // "integer overflow" for the first two and the row 2 for the third. The
+  // in-place IN must not skip the ORDER BY and return a row.
+  [
+    SetupRefusal(
+      setup: outer_alias
+      sql: "SELECT x AS q FROM s WHERE x IN (SELECT c FROM tj ORDER BY abs(q))"
+      want: "error: not supported yet: q, an alias of an outer query"
+    )
+    SetupRefusal(
+      setup: outer_alias
+      sql: "SELECT x AS q FROM s WHERE x IN (SELECT c FROM tj ORDER BY (SELECT abs(q)))"
+      want: "error: not supported yet: q, an alias of an outer query"
+    )
+    SetupRefusal(
+      setup: outer_alias
+      sql: "SELECT x AS q FROM s WHERE x IN (SELECT c FROM tj ORDER BY q)"
+      want: "error: not supported yet: q, an alias of an outer query"
+    )
+  ]
+
+pub fn runRefusals[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  for c in refusals():
+    mut out: List<str> = []
+    bt = btree.memory(btree.OpenFlags(omit_journal: false, single: true, unordered: false))
+    d = vm.newDb(bt)
+    if d is vm.EngineError:
+      now out.push(f'error: ${d.message}')
+    else:
+      mut db = d
+      runLine(mut db, c.sql, mut out)
+      runLine(mut db, "SELECT count(*) FROM sqlite_schema", mut out)
+    now counts = check.tally(
+      counts
+      check.same("engine refusals", c.sql, joined(out), c.want + "\n0\n").await
+    )
+  for c in setupRefusals():
+    mut out: List<str> = []
+    bt = btree.memory(btree.OpenFlags(omit_journal: false, single: true, unordered: false))
+    d = vm.newDb(bt)
+    if d is vm.EngineError:
+      now out.push(f'error: ${d.message}')
+    else:
+      mut db = d
+      runLine(mut db, c.setup, mut out)
+      runLine(mut db, c.sql, mut out)
+    now counts = check.tally(
+      counts
+      check.same("engine refusals", c.sql, joined(out), c.want + "\n").await
+    )
+  counts
+
+// Column names, which the shell's tabs mode doesn't print: each
+// statement's, as the 3.54.0 shell's `.headers on` showed them after
+// CREATE TABLE t(a, b).
+struct NameCase:
+  sql: str
+  want: str
+
+fn nameCases() -> List<NameCase>:
+  [
+    NameCase(sql: "PRAGMA busy_timeout", want: "timeout")
+    NameCase(sql: "PRAGMA busy_timeout = 10", want: "timeout")
+    NameCase(sql: "PRAGMA main.application_id", want: "application_id")
+    NameCase(sql: "PRAGMA user_version", want: "user_version")
+    NameCase(sql: "PRAGMA table_info(t)", want: "cid|name|type|notnull|dflt_value|pk")
+    NameCase(sql: "PRAGMA table_xinfo(t)", want: "cid|name|type|notnull|dflt_value|pk|hidden")
+    NameCase(sql: "PRAGMA integrity_check(t)", want: "integrity_check")
+    NameCase(sql: "PRAGMA quick_check", want: "quick_check")
+    NameCase(sql: "PRAGMA journal_mode = off", want: "journal_mode")
+    NameCase(sql: "PRAGMA locking_mode = normal", want: "locking_mode")
+    NameCase(sql: "PRAGMA synchronous", want: "synchronous")
+    NameCase(sql: "PRAGMA cache_size", want: "cache_size")
+    NameCase(sql: "PRAGMA encoding", want: "encoding")
+    NameCase(sql: "PRAGMA foreign_keys", want: "foreign_keys")
+    NameCase(sql: "PRAGMA trusted_schema", want: "trusted_schema")
+    NameCase(sql: "EXPLAIN SELECT a FROM t", want: "addr|opcode|p1|p2|p3|p4|p5|comment")
+    NameCase(sql: "EXPLAIN QUERY PLAN SELECT a FROM t", want: "id|parent|notused|detail")
+    // A name with no AS is the text from its first token to the token after
+    // it: parentheses and comments kept, spaces at the ends dropped.
+    NameCase(
+      sql: "SELECT (0 AND 1) + 1, (1) + 2, 1 + 1 /* c */ FROM t"
+      want: "(0 AND 1) + 1|(1) + 2|1 + 1 /* c */"
+    )
+    NameCase(
+      sql: "SELECT (a), (a) + b, a /* x */, ( a + b )  FROM t"
+      want: "a|(a) + b|a|( a + b )"
+    )
+    NameCase(sql: "SELECT 1 -- c\n, 2 FROM t", want: "1 -- c|2")
+    NameCase(sql: "SELECT 1 /* x */ /* y */ AS q, -(a) FROM t", want: "q|-(a)")
+    NameCase(
+      sql: "SELECT (a) COLLATE nocase, likely((a)), (SELECT 1) FROM t"
+      want: "(a) COLLATE nocase|likely((a))|(SELECT 1)"
+    )
+  ]
+
+fn namesOf(sql: str) -> str:
+  bt = btree.memory(btree.OpenFlags(omit_journal: false, single: true, unordered: false))
+  d = vm.newDb(bt)
+  if d is vm.EngineError: return f'error: ${d.message}'
+  mut db = d
+  mut out: List<str> = []
+  runLine(mut db, "CREATE TABLE t(a, b)", mut out)
+  p = vm.prepare(mut db, sql, 0)
+  if p is vm.EngineError: return f'error: ${p.message}'
+  prep = p ?: return "no statement"
+  let s = ""
+  let first = true
+  for n in vm.columnNames(prep.program):
+    now s = if first: n else: s + "|" + n
+    now first = false
+  s
+
+pub fn runNames[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  for c in nameCases():
+    now counts = check.tally(
+      counts
+      check.same("engine names", c.sql, namesOf(c.sql), c.want).await
+    )
+  counts
+
+// EXPLAIN, whose listing the shell's cases cannot compare: it lists this
+// engine's program, which starts at OP_Init, and runs none of it.
+pub fn runExplain[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  bt = btree.memory(btree.OpenFlags(omit_journal: false, single: true, unordered: false))
+  d = vm.newDb(bt)
+  if d is vm.EngineError:
+    return check.tally(counts, check.same("engine explain", "open", d.message, "").await)
+  mut db = d
+  mut setup: List<str> = []
+  runLine(mut db, "CREATE TABLE t(a, b)", mut setup)
+  mut listed: List<str> = []
+  runLine(mut db, "EXPLAIN INSERT INTO t VALUES(1, 2)", mut listed)
+  first = listed.get(0) ?: ""
+  now counts = check.tally(
+    counts
+    check.same("engine explain", "the first line", first.split("|").get(1) ?: "", "Init").await
+  )
+  mut after: List<str> = []
+  runLine(mut db, "SELECT count(*) FROM t", mut after)
+  now counts = check.tally(
+    counts
+    check.same("engine explain", "the rows after", joined(after), "0\n").await
+  )
+  counts
+
+// The SELECT numbers that EXPLAIN QUERY PLAN shows for the queries of
+// views, which selectExpander numbers again in each copy it expands (gen's
+// numberViews), against the 3.54.0 shell's. Only the numbers are compared:
+// the lines around them differ where SQLite flattens a view or runs it as
+// a co-routine, which this engine does not.
+struct PlanNumbers:
+  sql: str
+  want: str
+
+fn planNumberCases() -> List<PlanNumbers>:
+  [
+    PlanNumbers(sql: "SELECT * FROM vg", want: "3")
+    PlanNumbers(sql: "SELECT * FROM t3, vg WHERE vg.q = t3.p", want: "3")
+    PlanNumbers(sql: "SELECT * FROM vs", want: "3")
+    PlanNumbers(sql: "SELECT * FROM vf", want: "5")
+    PlanNumbers(sql: "SELECT * FROM vc", want: "5,3")
+    PlanNumbers(sql: "SELECT * FROM vv", want: "4,6")
+    PlanNumbers(sql: "SELECT (SELECT 1), * FROM (SELECT 2), vs", want: "2,5,2,1")
+    PlanNumbers(sql: "WITH c AS (SELECT * FROM vg) SELECT * FROM c, vs", want: "4,6")
+    PlanNumbers(sql: "SELECT * FROM vpar", want: "4")
+    PlanNumbers(sql: "SELECT * FROM t1, (t2 JOIN t3 ON t3.p = t2.z), vg", want: "4")
+    PlanNumbers(sql: "SELECT * FROM vpar2", want: "5,4")
+    PlanNumbers(sql: "SELECT * FROM vpar3", want: "3,4")
+    PlanNumbers(
+      sql: "SELECT * FROM t1, (t2 JOIN t3 ON t3.p = t2.z) WHERE a IN (SELECT 1 FROM t2)"
+      want: "2"
+    )
+    PlanNumbers(sql: "SELECT * FROM (t1, t2), vg", want: "3")
+    PlanNumbers(sql: "SELECT * FROM t1, (t2), vg", want: "3")
+    PlanNumbers(
+      sql: "WITH RECURSIVE r(n) AS (SELECT q FROM vg UNION ALL SELECT n + 1 FROM r, vg AS g2 WHERE n < 3) SELECT * FROM r"
+      want: "5,7"
+    )
+    PlanNumbers(sql: "SELECT * FROM vrec", want: "5,7")
+    PlanNumbers(
+      sql: "WITH c AS MATERIALIZED (SELECT * FROM vg) SELECT * FROM c WHERE q IN (SELECT q FROM c)"
+      want: "5,2"
+    )
+    PlanNumbers(
+      sql: "WITH s AS (SELECT a, b FROM vw) INSERT INTO w SELECT * FROM s WHERE true ON CONFLICT(a) DO UPDATE SET b = (SELECT b FROM s)"
+      want: "5,3,7"
+    )
+    PlanNumbers(sql: "SELECT * FROM main.vm, vg", want: "3,5")
+    PlanNumbers(sql: "SELECT * FROM vm, vg", want: "4")
+    PlanNumbers(sql: "SELECT * FROM vtf, vg", want: "4,3,6")
+    PlanNumbers(sql: "SELECT * FROM vval3", want: "6,3")
+    PlanNumbers(sql: "SELECT * FROM d1", want: "error: view d1 is circularly defined")
+  ]
+
+// The numbers after "SUBQUERY " and "(subquery-" in a plan's lines, in order;
+// or the error line, if there is one.
+fn planNumbers(lines: List<str>) -> str:
+  let s = ""
+  for l in lines:
+    if l.startsWith("error: "): return l
+    words = l.split(" ")
+    let i = 0
+    while i < words.length():
+      w = words.get(i) ?: ""
+      let n = ""
+      if w == "SUBQUERY":
+        now n = words.get(i.add(1, saturate)) ?: ""
+      elif w.startsWith("(subquery-"):
+        now n = w.slice(10, w.length().sub(1, saturate)) ?: ""
+      if n != "": now s = (if s == "": n else: s + "," + n)
+      now i = i.add(1, saturate)
+  s
+
+pub fn runPlanNumbers[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  bt = btree.memory(btree.OpenFlags(omit_journal: false, single: true, unordered: false))
+  d = vm.newDb(bt)
+  if d is vm.EngineError:
+    return check.tally(counts, check.same("engine plan numbers", "open", d.message, "").await)
+  mut db = d
+  mut setup: List<str> = []
+  for line in [
+    "CREATE TABLE t2(z)"
+    "CREATE TABLE t3(p, q)"
+    "CREATE VIEW vg AS SELECT q FROM t3 WHERE q IN (SELECT z FROM t2) LIMIT 5"
+    "CREATE VIEW vs AS SELECT q, (SELECT max(z) FROM t2) AS m FROM t3 LIMIT 5"
+    "CREATE VIEW vf AS SELECT a.z FROM (SELECT z FROM t2 LIMIT 3) AS a, (SELECT z + 1 AS z FROM t2 LIMIT 2) AS b WHERE a.z IN (SELECT q FROM t3) LIMIT 4"
+    "CREATE VIEW vc AS SELECT z FROM t2 WHERE z > (SELECT 1) UNION ALL SELECT q FROM t3 WHERE q IN (SELECT 2) LIMIT 6"
+    "CREATE VIEW vv AS SELECT * FROM vg, vs LIMIT 7"
+    "CREATE TABLE t1(a)"
+    "CREATE TABLE w(a PRIMARY KEY, b)"
+    "CREATE VIEW vw AS SELECT a, b FROM w WHERE a IN (SELECT z FROM t2) LIMIT 9"
+    "CREATE VIEW vpar AS SELECT t1.a FROM t1, (t2 JOIN t3 ON t3.p = t2.z) WHERE t1.a IN (SELECT z FROM t2 WHERE z > 3) LIMIT 2"
+    "CREATE VIEW vpar2 AS SELECT t1.a FROM t1, (t2 JOIN t3 ON t3.p IN (SELECT a FROM t1 WHERE a > 4)) WHERE t1.a IN (SELECT z FROM t2 WHERE z > 3) LIMIT 2"
+    "CREATE VIEW vpar3 AS SELECT t1.a FROM (t1 JOIN t3 ON t3.p IN (SELECT z FROM t2 WHERE z > 4)), t2 WHERE t1.a IN (SELECT z FROM t2 WHERE z > 3) LIMIT 2"
+    "CREATE VIEW vrec AS WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < (SELECT count(*) FROM vg)) SELECT n FROM r"
+    "CREATE VIEW vtf AS SELECT value FROM json_each((SELECT json_group_array(z) FROM t2)) WHERE value IN (SELECT q FROM t3) LIMIT 3"
+    "CREATE VIEW vval3 AS SELECT z FROM t2 UNION ALL VALUES(1),(2),((SELECT max(q) FROM t3)) UNION ALL SELECT p FROM t3 WHERE p IN (SELECT a FROM t1)"
+    "CREATE VIEW vm AS SELECT q, (SELECT max(z) FROM t2) AS m FROM t3 LIMIT 5"
+    "CREATE TEMP VIEW vm AS SELECT 1 AS q, 2 AS m"
+    "CREATE VIEW d1 AS SELECT * FROM d2 AS a, d2 AS b"
+    "CREATE VIEW d2 AS SELECT * FROM d1"
+  ]:
+    runLine(mut db, line, mut setup)
+  if setup.length() > 0:
+    return check.tally(
+      counts
+      check.same("engine plan numbers", "setup", setup.get(0) ?: "", "").await
+    )
+  for c in planNumberCases():
+    mut out: List<str> = []
+    runLine(mut db, "EXPLAIN QUERY PLAN " + c.sql, mut out)
+    now counts = check.tally(
+      counts
+      check.same("engine plan numbers", c.sql, planNumbers(out), c.want).await
+    )
+  counts
+
+// An IN's Bloom filter in EXPLAIN's listing: the count of OP_Filter, "/",
+// the count of OP_FilterAdd, as the 3.54.0 shell listed them. The set
+// always adds its rows, and sqlite3ExprCodeIN tests the filter only where
+// a miss and a NULL go the same way (destIfFalse == destIfNull).
+struct FilterCase:
+  sql: str
+  want: str
+
+fn filterCases() -> List<FilterCase>:
+  [
+    FilterCase(sql: "SELECT p IN (SELECT q FROM t2) FROM t1", want: "0/1")
+    FilterCase(sql: "SELECT * FROM t1 WHERE p IN (SELECT q FROM t2)", want: "1/1")
+    FilterCase(sql: "SELECT * FROM t1 WHERE p NOT IN (SELECT q FROM t2)", want: "0/1")
+    FilterCase(sql: "SELECT CASE WHEN p IN (SELECT q FROM t2) THEN 1 END FROM t1", want: "1/1")
+    FilterCase(sql: "SELECT * FROM t1 WHERE (p IN (SELECT q FROM t2)) IS NULL", want: "0/1")
+    FilterCase(sql: "SELECT * FROM t1 WHERE p IN (SELECT q FROM t2) OR p = 1", want: "1/1")
+    FilterCase(sql: "SELECT * FROM t1 WHERE NOT (p IN (SELECT q FROM t2))", want: "0/1")
+    FilterCase(sql: "SELECT * FROM t1 WHERE NOT (p NOT IN (SELECT q FROM t2))", want: "1/1")
+    FilterCase(sql: "SELECT * FROM t1 WHERE p NOT IN (SELECT q FROM t2) OR p IS NULL", want: "0/1")
+    FilterCase(
+      sql: "SELECT * FROM t1 WHERE p IN (SELECT q FROM t2) AND p NOT IN (SELECT q + 1 FROM t2)"
+      want: "1/2"
+    )
+    FilterCase(sql: "SELECT * FROM t1 WHERE p NOT IN t2", want: "0/1")
+  ]
+
+fn filterCounts(lines: List<str>) -> str:
+  let tests = 0
+  let adds = 0
+  for line in lines:
+    code = line.split("|").get(1) ?: ""
+    if code == "Filter": now tests = tests.add(1, saturate)
+    if code == "FilterAdd": now adds = adds.add(1, saturate)
+  f'${tests}/${adds}'
+
+pub fn runFilters[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  bt = btree.memory(btree.OpenFlags(omit_journal: false, single: true, unordered: false))
+  d = vm.newDb(bt)
+  if d is vm.EngineError:
+    return check.tally(counts, check.same("engine filters", "open", d.message, "").await)
+  mut db = d
+  mut setup: List<str> = []
+  runLine(mut db, "CREATE TABLE t1(p); CREATE TABLE t2(q)", mut setup)
+  for c in filterCases():
+    mut listed: List<str> = []
+    runLine(mut db, "EXPLAIN " + c.sql, mut listed)
+    now counts = check.tally(
+      counts
+      check.same("engine filters", c.sql, filterCounts(listed), c.want).await
+    )
+  counts

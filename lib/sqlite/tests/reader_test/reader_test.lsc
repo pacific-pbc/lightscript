@@ -1,0 +1,281 @@
+// reader_test: lsc/sqlite_reader on real files, all synthetic. It exercises
+// the registry the service shares with the process, not only its answers:
+// two files read from two tasks; a writer in another process
+// (/usr/bin/sqlite3) and one in this process, on the same registry,
+// committing between reads; a deadline; a slow read of one file beside a
+// read of another; the file replaced; a missing file and an unreadable one;
+// shutdown, with no lock left held, and a read after it; a read queued past
+// its deadline; the host's allow-list; and which engine errors may go to
+// another route. Native only; it needs /usr/bin/sqlite3, as xproc_test.
+import sqlite/api
+import sqlite/os
+import check
+import disk
+import reader
+import registry
+
+pub fn run[log, fs, proc, task, random, clock](dir: str) -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  a = dir + "/reader-a.db"
+  b = dir + "/reader-b.db"
+  made <= sqlite3(a, "PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(1);")
+  made2 <= sqlite3(b, "PRAGMA journal_mode=WAL; CREATE TABLE u(y); INSERT INTO u VALUES(10), (20);")
+  now counts <= same(counts, "setup", made + " " + made2, "ok ok")
+  reg = registry.newRegistry()
+  requests = Channel<reader.Request>(capacity: 16)
+  server = task reader.serve(reg, [dir + "/"], requests)
+
+  // Two files, read from two tasks at once: each answer is its file's.
+  t1 = task readMany(requests, a, "SELECT count(*) FROM t", 20)
+  t2 = task readMany(requests, b, "SELECT sum(y) FROM u", 20)
+  r1 <= t1
+  r2 <= t2
+  now counts <= same(counts, "two files from two tasks", r1 + " " + r2, "1 x20 30 x20")
+
+  // A writer in another process commits between reads: the next read
+  // sees it, on the connection the service kept.
+  w1 <= sqlite3(a, "INSERT INTO t VALUES(2);")
+  seen <= shown(requests, a, "SELECT count(*) FROM t")
+  now counts <= same(counts, "another process's commit", w1 + " " + seen, "ok 2")
+
+  // A writer in this process, on the same registry, writes while the
+  // service holds its connection; neither drops the other's locks.
+  mut o = disk.options()
+  now o.wal = true
+  now o.locks = registry.table(reg) as os.LockTable
+  now o.shared_index = true
+  // A shared_index connection needs a busy sleeper (lsc/sqlite_disk).
+  wreq = Channel<int>(capacity: 1)
+  wreply = Channel<int>(capacity: 1)
+  wsleeper = task registry.sleepLoop(wreq, wreply)
+  now o.sleeper = os.ChannelSleeper(req: wreq, reply: wreply) as os.Sleeper
+  opened <= disk.openDatabase(a, o)
+  let inproc = "no writer"
+  if opened is api.SqlError:
+    now inproc = "open: " + api.errorMessage(opened)
+  else:
+    mut w = opened
+    wrote = now w.exec("INSERT INTO t VALUES(3)")
+    after <= shown(requests, a, "SELECT count(*) FROM t")
+    wrote2 = now w.exec("INSERT INTO t VALUES(4)")
+    after2 <= shown(requests, a, "SELECT count(*) FROM t")
+    now w.close()
+    now inproc = f'${execText(wrote)} ${after} ${execText(wrote2)} ${after2}'
+  let wq = wreq
+  now wq.close()
+  _ <= wsleeper
+  now counts <= same(counts, "a writer on the same registry", inproc, "ok 3 ok 4")
+
+  // A deadline: a read that never ends on its own is TimedOut, and the
+  // next read of the file works.
+  slow = "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r) SELECT count(*) FROM r"
+  late <= reader.read(requests, a, slow, [], 200)
+  again <= shown(requests, a, "SELECT count(*) FROM t")
+  now counts <= same(counts, "a deadline", errName(late) + " " + again, "TimedOut 4")
+
+  // One file's slow read doesn't hold another file's read: b answers
+  // while a's read runs to its 1.5 s deadline.
+  started = clock.monoMs()
+  long = task timedRead(requests, a, slow, 1500)
+  await clock.sleepMs(50)
+  quick <= shown(requests, b, "SELECT sum(y) FROM u")
+  quick_ms = clock.monoMs().sub(started, saturate)
+  long_out <= long
+  // A read queued behind that one past its own deadline is TimedOut
+  // without running: its file's worker is busy until 1.5 s.
+  long2 = task timedRead(requests, a, slow, 1500)
+  await clock.sleepMs(50)
+  queued <= timedRead(requests, a, "SELECT count(*) FROM t", 200)
+  long2_out <= long2
+  now counts <= same(
+    counts
+    "a slow read of one file beside another's"
+    f'${quick} ${quick_ms < 1000} ${long_out} queued ${queued} ${long2_out}'
+    "30 true TimedOut queued TimedOut TimedOut"
+  )
+
+  // A Request built by hand, with a deadline an hour out, is served
+  // (serve caps it at 60 s from receipt; showing the cap itself would take
+  // a 60 s read, so this case shows only that such a request is answered).
+  far = Channel<reader.Answer>(capacity: 1)
+  sentfar <= requests.send(
+    reader.Request(
+      path: b
+      sql: "SELECT sum(y) FROM u"
+      params: []
+      deadline_ms: clock.monoMs().add(3600000, saturate)
+      reply: far
+    )
+  )
+  let farout = "no answer"
+  if gotfar <:= far.receive(): now farout = errName(gotfar.out)
+  now counts <= same(counts, "a hand-built far deadline", farout, "rows")
+
+  // A path outside the allow-list: NotAllowed, nothing opened. A relative
+  // path and one with ".." are refused the same way.
+  outside <= reader.read(requests, "/etc/passwd", "SELECT 1", [], 1000)
+  dotted <= reader.read(requests, dir + "/../x.db", "SELECT 1", [], 1000)
+  relative <= reader.read(requests, "reader-a.db", "SELECT 1", [], 1000)
+  now counts <= same(
+    counts
+    "the allow-list"
+    f'${errName(outside)} ${errName(dotted)} ${errName(relative)}'
+    "NotAllowed NotAllowed NotAllowed"
+  )
+
+  // Q2's test: only a format the engine doesn't read, and the engine's own
+  // refusals of a feature, may go to another route. Each refusal here is
+  // the engine's own: a schema clause it refuses at load (sqlite3 made the
+  // file), a feature in the SQL, an unknown function.
+  e = dir + "/reader-e.db"
+  m4 <= sqlite3(e, "CREATE TABLE oc(a UNIQUE ON CONFLICT REPLACE);")
+  atload <= reader.read(requests, e, "SELECT count(*) FROM oc", [], 1000)
+  let atload_u = "rows"
+  if atload is api.SqlError:
+    now atload_u = f'${api.errorCode(atload)} ${reader.unsupported(atload)}'
+  now counts <= same(
+    counts
+    "unsupported: a schema refused at load",
+    m4 + " " + atload_u
+    "ok 11 true"
+  )
+  nofn <= reader.read(requests, a, "SELECT nosuchfn(1)", [], 1000)
+  let nofn_unsupported = false
+  if nofn is api.SqlError: now nofn_unsupported = reader.unsupported(nofn)
+  u1 = reader.unsupported(api.errorOf(26, "file is not a database"))
+  u2 = reader.unsupported(api.errorOf(1, "VACUUM INTO an attached database is not supported yet"))
+  u3 = reader.unsupported(api.errorOf(5, "database is locked"))
+  u4 = reader.unsupported(api.errorOf(9, "interrupted"))
+  u5 = reader.unsupported(api.errorOf(1, "no such table: t"))
+  u6 = reader.unsupported(api.errorOf(14, "unable to open database file"))
+  now counts <= same(
+    counts
+    "unsupported"
+    f'${nofn_unsupported} ${u1} ${u2} ${u3} ${u4} ${u5} ${u6}'
+    "true true true false false false false"
+  )
+
+  // The file replaced by a rename over it: the next read is the new
+  // file's.
+  c = dir + "/reader-c.db"
+  c2 = dir + "/reader-c2.db"
+  m1 <= sqlite3(c, "PRAGMA journal_mode=WAL; CREATE TABLE v(z); INSERT INTO v VALUES(1);")
+  before <= shown(requests, c, "SELECT count(*) FROM v")
+  m2 <= sqlite3(c2, "CREATE TABLE v(z); INSERT INTO v VALUES(1), (2), (3), (4), (5);")
+  moved <= fs.rename(c2, c)
+  replaced <= shown(requests, c, "SELECT count(*) FROM v")
+  now counts <= same(
+    counts
+    "the file replaced"
+    f'${m1} ${before} ${m2} ${moved is IoError} ${replaced}'
+    "ok 1 ok false 5"
+  )
+
+  // A missing file is SQLITE_CANTOPEN; an unreadable one is Refused,
+  // unless this runs as root, which reads it anyway.
+  gone <= reader.read(requests, dir + "/reader-none.db", "SELECT 1", [], 1000)
+  d = dir + "/reader-d.db"
+  m3 <= sqlite3(d, "CREATE TABLE w(q); INSERT INTO w VALUES(1);")
+  shut <= proc.output("/bin/chmod", args: ["000", d], timeout_ms: 10000)
+  root <= fs.readBytes(d)
+  denied <= reader.read(requests, d, "SELECT count(*) FROM w", [], 1000)
+  want_denied = if root is IoError: "Refused" else: "rows"
+  now counts <= same(
+    counts
+    "a missing file and an unreadable one"
+    f'${errName(gone)} ${errName(denied)}',
+    "CantOpen " + want_denied
+  )
+  _ <= proc.output("/bin/chmod", args: ["600", d], timeout_ms: 10000)
+
+  // A database the process may read whose -shm it may not open: the open
+  // fails as CANTOPEN, and the probe of the -shm finds the refusal behind
+  // it, so the read is Refused (rows as root, which opens it anyway).
+  f = dir + "/reader-f.db"
+  m5 <= sqlite3(f, "PRAGMA journal_mode=WAL; CREATE TABLE s(r); INSERT INTO s VALUES(1);")
+  touched <= fs.writeBytes(f + "-shm", Bytes())
+  shm_shut <= proc.output("/bin/chmod", args: ["000", f + "-shm"], timeout_ms: 10000)
+  shm_denied <= reader.read(requests, f, "SELECT count(*) FROM s", [], 1000)
+  now counts <= same(
+    counts
+    "a readable database whose -shm is refused"
+    f'${m5} ${touched is IoError} ${errName(shm_denied)}',
+    "ok false " + want_denied
+  )
+  _ <= proc.output("/bin/chmod", args: ["600", f + "-shm"], timeout_ms: 10000)
+
+  // Shutdown: the channel closed, the service ends with its counts, the
+  // registry holds no lock, and a read after it is Closed.
+  let q = requests
+  now q.close()
+  ended <= server
+  held <= reg.count()
+  after_end <= reader.read(requests, a, "SELECT 1", [], 1000)
+  now counts <= same(
+    counts
+    "shutdown"
+    f'files ${ended.opens >= 4} timed_out ${ended.timed_out} refused ${ended.refused} reopened ${ended.reopened >= 3} locked ${held} ${errName(after_end)}',
+    (
+      "files true timed_out 4 refused "
+      + (if root is IoError: "2" else: "0")
+      + " reopened true locked 0 Closed"
+    )
+  )
+  counts
+
+// `n` reads of `sql` on `path`, each answer as text, folded: "<answer>
+// x<n>" when all agree, else the first that differs.
+fn readMany[clock](requests: Channel<reader.Request>, path: str, sql: str, n: int) -> str:
+  let first = ""
+  let i = 0
+  while i < n:
+    got <= shown(requests, path, sql)
+    if i == 0: now first = got
+    if got != first: return f'read ${i}: ${got}, first ${first}'
+    now i = i.add(1, saturate)
+  first + " x" + n.text()
+
+fn timedRead[clock](
+  requests: Channel<reader.Request>
+  path: str
+  sql: str
+  ms: int in 1..60000
+) -> str:
+  got <= reader.read(requests, path, sql, [], ms)
+  errName(got)
+
+// One read's first column of its first row, or its error's name.
+fn shown[clock](requests: Channel<reader.Request>, path: str, sql: str) -> str:
+  got <= reader.read(requests, path, sql, [], 5000)
+  if got is api.Rows:
+    row = got.rows.first() ?: return "no rows"
+    return row.text(0) ?: "NULL"
+  errName(got)
+
+fn errName(r: api.Rows | reader.ReadError) -> str:
+  if r is api.Rows: return "rows"
+  if r is reader.Refused: return "Refused"
+  if r is reader.TimedOut: return "TimedOut"
+  if r is reader.Closed: return "Closed"
+  if r is reader.Full: return "Full"
+  if r is reader.NotAllowed: return "NotAllowed"
+  if r is api.CantOpen: return "CantOpen"
+  f'Sql ${api.errorCode(r)}: ${api.errorMessage(r)}'
+
+fn execText(r: null | api.SqlError) -> str:
+  if r is api.SqlError: return api.errorMessage(r)
+  "ok"
+
+// /usr/bin/sqlite3 on `path` with `sql`: "ok" or what went wrong.
+fn sqlite3[proc](path: str, sql: str) -> str:
+  ran <= proc.output(
+    "/usr/bin/sqlite3"
+    args: ["-cmd", ".timeout 5000", path, sql]
+    timeout_ms: 30000
+  )
+  if ran is IoError: return "sqlite3: " + ran.message
+  if ran.status != 0: return f'sqlite3 ${ran.status}: ${(ran.stderr.textLossy()).trim()}'
+  "ok"
+
+fn same[log](counts: check.Counts, name: str, got: str, want: str) -> check.Counts:
+  check.tally(counts, check.same("reader", name, got, want).await)

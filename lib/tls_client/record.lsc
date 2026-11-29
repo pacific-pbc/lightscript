@@ -1,0 +1,280 @@
+// The record layer of TLS 1.3 (RFC 8446, sections 5.1 to 5.5;
+// docs/l8-tls.md, part 4): records cut from the bytes the server sends,
+// and records sealed and opened with the AEAD of the cipher suite, which
+// the builtin `crypto` namespace runs (option B: the keys, the AEADs and
+// the tag compare stay in its runtime unit on native, and in node:crypto
+// on node).
+//
+// 1. A record is a 5-byte header (its content type, the legacy version,
+//    which is ignored, and the length) and its fragment.
+// 2. A fragment is at most 2^14 bytes, or 2^14 + 256 when it is sealed;
+//    past that it is record_overflow (22), checked from the header, before
+//    the fragment is read.
+// 3. A sealed record's type is application_data (23); its plaintext is the
+//    content, the real content type, and zero padding. The nonce is the
+//    IV XOR the record's sequence number, left-padded to 12 bytes, and
+//    the additional data is the header as it came.
+// 4. A record that does not open is bad_record_mac (20); a plaintext of
+//    more than 2^14 + 1 bytes is record_overflow, and one with no content
+//    type (all zero) is unexpected_message (10).
+
+import tls
+import tls.{TlsError, alertInternalError}
+
+fn contentChangeCipherSpec() -> int in 0..255:
+  20
+
+fn contentAlert() -> int in 0..255:
+  21
+
+fn contentHandshake() -> int in 0..255:
+  22
+
+fn contentApplicationData() -> int in 0..255:
+  23
+
+// The cipher suites (RFC 8446, appendix B.4) this package offers.
+fn suiteAes128GcmSha256() -> int in 0..65535:
+  4865
+
+fn suiteChacha20Poly1305Sha256() -> int in 0..65535:
+  4867
+
+// The most bytes of content in one record (RFC 8446, section 5.1).
+fn maxFragment() -> int:
+  16384
+
+// The most bytes of a sealed record's fragment (RFC 8446, section 5.2).
+fn maxSealedFragment() -> int:
+  16640
+
+// The most bytes of a record's plaintext: the content and its type.
+fn maxInnerPlaintext() -> int:
+  16385
+
+// The most records one key protects, in each direction (docs/l8-tls.md,
+// part 4): 2^24, below the 2^24.5 full records that RFC 8446 section
+// 5.5 allows AES-128-GCM.
+fn maxRecordsPerKey() -> int in 2..16777216:
+  16777216
+
+// The records that one direction's key protects: none before the
+// ServerHello (`suite` 0), then the handshake keys, then the application
+// keys, which each KeyUpdate replaces. `seq` counts the records sealed or
+// opened under the key; `limit` is the most it may protect, which only
+// the tests set below `maxRecordsPerKey`.
+struct Protection:
+  suite: int in 0..65535
+  // `wipeProtection` zeroes these three.
+  mut secret: Bytes
+  mut key: Bytes
+  mut iv: Bytes
+  seq: int in 0..33554432
+  limit: int in 2..16777216
+
+// No protection: the records before the ServerHello.
+fn plaintext(limit: int in 2..16777216) -> Protection:
+  none = Bytes.withCapacity(0)
+  Protection(suite: 0, secret: none, key: none, iv: none, seq: 0, limit: limit)
+
+// The protection of a traffic secret under `suite`, from its first
+// record: AES-128-GCM's key is 16 bytes and ChaCha20-Poly1305's 32
+// (RFC 8446, section 7.3).
+fn protection(
+  suite: int in 0..65535
+  secret: Bytes
+  limit: int in 2..16777216
+) -> Protection | TlsError:
+  key_length = if suite == suiteAes128GcmSha256(): 16 else: 32
+  keys = tls.trafficKeys(secret, key_length)
+  if keys is tls.KeyScheduleError:
+    return TlsError(alert: alertInternalError(), message: keys.message)
+  Protection(suite: suite, secret: secret, key: keys.key, iv: keys.iv, seq: 0, limit: limit)
+
+// The protection after a KeyUpdate (RFC 8446, section 7.2): the next
+// traffic secret, its keys, and the sequence number back at 0.
+fn updated(p: Protection) -> Protection | TlsError:
+  protection(p.suite, tls.nextTrafficSecret(p.secret), p.limit)
+
+// Zeroes the storage of `b` with `Bytes.wipe`: natively, every holder of
+// that buffer reads zeros after, whoever it is (a field, another binding,
+// the handshake's copy of a traffic secret that a `Protection` shares, a
+// `Keys` that holds it for a stopped connect), so no copy of the secret
+// stays in it. A slice is a buffer of its own: whoever makes one wipes its
+// source (lib/tls/keyschedule.lsc, `hkdfExpand`). Bytes of a literal are
+// static and hold no secret; the wipe's `InvalidError` for them is dropped.
+// node makes no claim: its memory is the JavaScript engine's
+// (docs/l8-tls.md, "Risks and open questions", item 11).
+fn wipeBytes(b: Bytes):
+  mut held = b
+  _ = now held.wipe()
+
+// Zeroes the traffic secret, key and IV of `p` (`wipeBytes`): a key that a
+// KeyUpdate retires, as RFC 8446 section 7.2 asks ("implementations SHOULD
+// delete the previous secret and keys"), and the keys of a connection
+// that is closed or has failed, or of a handshake that is over.
+fn wipeProtection(p: Protection):
+  wipeBytes(p.secret)
+  wipeBytes(p.key)
+  wipeBytes(p.iv)
+
+// `p` with one more record counted.
+fn counted(p: Protection) -> Protection:
+  seq = p.seq
+  if seq >= 33554432: return p
+  Protection(...p, seq: seq + 1)
+
+// The nonce of the record numbered `seq` (RFC 8446, section 5.3): the IV
+// XOR the number as 8 big-endian bytes, left-padded with zeros to 12.
+fn recordNonce(iv: Bytes, seq: int in 0..33554432) -> Bytes:
+  number = Bytes.fromU64Be(uint64(seq))
+  mut nonce = Bytes.withCapacity(12)
+  let i = 0
+  while i < 12:
+    a = iv.get(i) ?: uint8(0)
+    b = if i < 4: uint8(0) else: number.get(i - 4) ?: uint8(0)
+    now nonce.push(a.bitXor(b))
+    now i = i + 1
+  nonce
+
+// A record's 5-byte header: its type, the version 0x0303 (0x0301 for the
+// first ClientHello, as RFC 8446 section 5.1 allows), and the length.
+fn recordHeader(kind: int in 0..255, version: int in 0..65535, length: int in 0..65535) -> Bytes:
+  mut header = Bytes.withCapacity(5)
+  now header.push(kind.to(uint8, wrap))
+  now header.pushU16Be(uint16(version))
+  now header.pushU16Be(uint16(length))
+  header
+
+// A plaintext record of `content`, which is at most 2^14 bytes.
+fn plainRecord(kind: int in 0..255, version: int in 0..65535, content: Bytes) -> Bytes:
+  length = content.length().min(65535).max(0)
+  recordHeader(kind, version, length) + content
+
+// `content` of type `kind` sealed under `p` as the record numbered
+// `p.seq`: the caller counts it. `content` is at most 2^14 bytes.
+fn sealRecord(p: Protection, kind: int in 0..255, content: Bytes) -> Bytes | TlsError:
+  mut inner = Bytes.withCapacity(content.length().add(1, saturate))
+  now inner.append(content)
+  now inner.push(kind.to(uint8, wrap))
+  length = inner.length().add(16, saturate)
+  // 16640 is `maxSealedFragment`.
+  if length > 16640:
+    return TlsError(
+      alert: alertInternalError()
+      message: "a record of " + content.length().text() + " bytes is too long to seal"
+    )
+  header = recordHeader(contentApplicationData(), 771, length)
+  nonce = recordNonce(p.iv, p.seq)
+  sealed = if p.suite == suiteAes128GcmSha256():
+    crypto.aes128GcmSeal(p.key, nonce, header, inner)
+  else:
+    crypto.chacha20Poly1305Seal(p.key, nonce, header, inner)
+  // The nonce is the IV itself at sequence number 0 and the IV with the
+  // number XORed in after: it goes as the keys do (`wipeBytes`).
+  wipeBytes(nonce)
+  if sealed is crypto.CryptoError:
+    return TlsError(alert: alertInternalError(), message: sealed.message)
+  header + sealed
+
+// A record as it came: its header and its fragment.
+struct Record:
+  kind: int in 0..255
+  header: Bytes
+  fragment: Bytes
+
+// The record of `input` that starts at `at`, or null when the input does
+// not hold all of it yet. `sealed` says whether the server's records are
+// protected now, which allows a longer fragment. A type that is not one
+// of the four is unexpected_message, and a length over the limit
+// record_overflow, each from the header alone.
+fn recordAt(input: Bytes, at: int in 0..16777216, sealed: bool) -> Record | null | TlsError:
+  if input.length().sub(at, saturate) < 5: return null
+  kind = int(input.get(at) ?: uint8(0))
+  length = int(input.u16Be(at + 3) ?: uint16(0))
+  if kind < contentChangeCipherSpec() or kind > contentApplicationData():
+    return TlsError(
+      alert: alertUnexpectedMessage()
+      message: (
+        "the server sent a record of content type "
+        + kind.text()
+        + ", which TLS 1.3 does not have"
+      )
+    )
+  limit = if sealed: maxSealedFragment() else: maxFragment()
+  if length > limit:
+    return TlsError(
+      alert: alertRecordOverflow()
+      message: (
+        "the server sent a record of "
+        + length.text()
+        + " bytes, over the limit of "
+        + limit.text()
+      )
+    )
+  end = at + 5 + length
+  if input.length() < end: return null
+  header = input.slice(at, at + 5) ?: return null
+  fragment = input.slice(at + 5, end) ?: return null
+  Record(kind: kind, header: header, fragment: fragment)
+
+// A record's content after it is opened: its real type and its bytes.
+struct Opened:
+  kind: int in 0..255
+  content: Bytes
+
+// Opens `r` under `p` as the record numbered `p.seq` (RFC 8446, section
+// 5.2): the caller counts it. A record whose outer type is not
+// application_data is unexpected_message; one that fails its tag is
+// bad_record_mac; a plaintext of more than 2^14 + 1 bytes is
+// record_overflow; one that is all zero, or whose type is not alert,
+// handshake or application_data, is unexpected_message.
+fn openRecord(p: Protection, r: Record) -> Opened | TlsError:
+  if r.kind != contentApplicationData():
+    return TlsError(
+      alert: alertUnexpectedMessage()
+      message: (
+        "the server sent a record of content type "
+        + r.kind.text()
+        + " without protection, after the keys changed"
+      )
+    )
+  nonce = recordNonce(p.iv, p.seq)
+  opened = if p.suite == suiteAes128GcmSha256():
+    crypto.aes128GcmOpen(p.key, nonce, r.header, r.fragment)
+  else:
+    crypto.chacha20Poly1305Open(p.key, nonce, r.header, r.fragment)
+  wipeBytes(nonce)
+  if opened is crypto.CryptoError:
+    return TlsError(
+      alert: alertBadRecordMac()
+      message: "a record from the server does not decrypt"
+    )
+  if opened.length() > maxInnerPlaintext():
+    return TlsError(
+      alert: alertRecordOverflow()
+      message: (
+        "a record from the server holds "
+        + opened.length().text()
+        + " bytes of plaintext, over the limit of "
+        + maxInnerPlaintext().text()
+      )
+    )
+  // The content type is the last byte that is not zero; the zeros after
+  // it are padding (RFC 8446, section 5.4).
+  let end = opened.length()
+  while end > 0 and (opened.get(end - 1) ?: uint8(0)) == uint8(0):
+    now end = end - 1
+  if end == 0:
+    return TlsError(
+      alert: alertUnexpectedMessage()
+      message: "a record from the server has no content type, only padding"
+    )
+  kind = int(opened.get(end - 1) ?: uint8(0))
+  if kind != contentAlert() and kind != contentHandshake() and kind != contentApplicationData():
+    return TlsError(
+      alert: alertUnexpectedMessage()
+      message: "a protected record from the server has content type " + kind.text()
+    )
+  content = opened.slice(0, end - 1) ?: Bytes.withCapacity(0)
+  Opened(kind: kind, content: content)

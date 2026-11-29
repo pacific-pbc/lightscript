@@ -1,0 +1,1023 @@
+// The loader's rewrite: each function body, validated, becomes register
+// code the run loop reads without a control stack or an operand stack
+// pointer. A value's place on the wasm operand stack is fixed at compile
+// time (its height), so every operand is a slot of the frame: a local
+// (0 to the locals' count) or a stack place above them. An instruction
+// names the slots it reads and the slot it writes, so `local.get`,
+// constants and most `local.set`s cost no instruction of their own: a
+// `local.get` or a constant waits on the compile-time stack until an
+// instruction reads it, and a `local.set` of the value the last
+// instruction made makes that instruction write the local instead.
+//
+// Every branch carries its target, how many values it keeps and where
+// they move, so `br`, `br_if`, `br_table` and the end of an `if` are one
+// jump each; indexes become store addresses; dead code after a branch is
+// dropped.
+//
+// Fuel is charged once per straight-line run: each run starts with
+// `op_fuel`, which holds the count of wasm instructions in the run, and a
+// call stops for fuel there or at a branch that pays for its target's
+// run, or before or after a bulk operation or `memory.grow` (exec.lsc,
+// `run`). A run charge exceeding the remaining fuel stops the call unless
+// the call began with positive fuel after debt and has spent none of that
+// balance.
+// A run starts at the function's start, at each branch target (a loop's
+// start, an `else`, the end of a block a branch leaves), after each
+// conditional branch, and after dead code (an `else` or `end` that
+// follows a `br`, `br_table`, `return` or `unreachable`), so a run is
+// entered only at its top and left only at its bottom (or by a trap or a
+// call), and dead code is never counted in a live run. Each instruction
+// counts 1 and `nop`, `block`, `loop` and a block's `end` 0, as on the
+// stack loop before. Each run is charged its instruction count on entry,
+// including any suffix left unexecuted by a trap or cancellation
+// (docs/wasm-vm.md, "The API", item 2).
+//
+// The code is a flat List<int64>: an opcode and its immediates. The
+// register forms are below, numbered from 1000; any other opcode is a
+// wasm opcode run by the generic path, `[op, top, immediates...]`, with
+// its operands on the stack below slot `top`, as a stack machine would
+// have them. The op_bin, op_bin_imm, op_unary, op_load, op_select and
+// op_global_get forms pack their opcode, operation and destination into
+// the first word; other forms use their documented layouts. The packed
+// word is `op | sub << 16 | (d + 1) << 32` (`packed`): the opcode, the
+// wasm operation it does where it does several, and its destination slot
+// d, so the run loop reads one word for the three. Written below as
+// `[op/sub/d, ...]`.
+
+// The start of a straight-line run: [op_fuel, cost].
+const op_fuel = 1000
+
+// [op_mov, d, s]: slot d gets slot s.
+const op_mov = 1001
+
+// [op_const, d, value].
+const op_const = 1002
+
+// Every branch target is followed by a cost: the target is the first
+// instruction of a straight-line run, past its `op_fuel`, and the cost is
+// that run's, which the branch pays itself, as `op_fuel` would
+// (`foldFuel`); a cost of -1 pays nothing. A conditional branch ends with
+// `ft`, the cost of the run that starts right after it, which it pays when
+// it falls through, then goes on past that run's `op_fuel`. A run charge
+// exceeding the remaining fuel stops the call unless the call began with
+// positive fuel after debt and has spent none of that balance. A branch
+// stopped that way stops at the `op_fuel` it would have skipped.
+
+// [op_jump, target, cost].
+const op_jump = 1003
+
+// [op_jump_if_false, c, target, cost, ft]: jumps when slot c, an i32, is
+// 0.
+const op_jump_if_false = 1004
+
+// [op_br, target, cost, keep, from, to]: moves `keep` values from slot
+// `from` to slot `to`, then jumps. A target of -1 returns.
+const op_br = 1005
+
+// [op_br_if, c, target, cost, keep, from, to, ft]: branches as `op_br`
+// when slot c, an i32, isn't 0.
+const op_br_if = 1006
+
+// [op_br_table, i, count, then count + 1 targets' (target, cost, keep,
+// from, to), the default last].
+const op_br_table = 1007
+
+// [op_return, from, count]: the function's `count` results are at slot
+// `from` up.
+const op_return = 1008
+
+// [op_call, callee, base]: the args are at slot `base` up, and the
+// results come back there.
+const op_call = 1009
+
+// [op_call_indirect, table, type index, base, i]: the args at `base` up,
+// and the table index in slot i.
+const op_call_indirect = 1010
+
+// [op_global_get/0/d, address] and [op_global_set, s, address].
+const op_global_get = 1011
+const op_global_set = 1012
+
+// [op_select/0/d, a, b, c]: d gets a when slot c isn't 0, else b.
+const op_select = 1013
+
+// [op_load/wasm op/d, address slot, offset].
+const op_load = 1014
+
+// [op_store/wasm op, address slot, value slot, offset].
+const op_store = 1015
+
+// [op_unary/wasm op/d, s]: clz, ctz, popcnt and the sign extensions.
+const op_unary = 1016
+
+// [op_bin/wasm op/d, a, b] and [op_bin_imm/wasm op/d, a, value]: the
+// integer binary operations that never trap (`isPureBinary`). They are the
+// highest opcodes, so the run loop tells them apart with one compare.
+const op_bin = 1100
+const op_bin_imm = 1101
+
+// A binary operation and the branch on its result. A fused branch tests
+// the low 32 bits of the arithmetic result; an elided i32.wrap_i64 can
+// leave its high bits set.
+// [op_bin_br_if/wasm op, a, b, target, cost, keep, from, to, ft] branches
+// as `op_br_if` when the result isn't 0, and [op_bin_jump_if_false/wasm
+// op, a, b, target, cost, ft] jumps when it is 0; the `_imm` forms take a
+// value for b.
+const op_bin_br_if = 1102
+const op_bin_imm_br_if = 1103
+const op_bin_jump_if_false = 1104
+const op_bin_imm_jump_if_false = 1105
+
+// The operand or destination that is the run loop's `acc`, not a slot
+// (`operand`).
+const acc_slot = -1
+
+// An instruction's first word: `op`, `sub` (below 65536) and destination
+// slot `d` (-1, `acc_slot`, or a slot below 2^31 - 1).
+fn packed(op: int64, sub: int64, d: int64) -> int64:
+  op.bitOr(sub.shiftLeft(16, wrap)).bitOr(d.add(1, wrap).shiftLeft(32, wrap))
+
+// The destination slot a first word holds.
+fn dstOf(word: int64) -> int64:
+  word.shiftRight(32).sub(1, wrap)
+
+// The first word with destination slot `d`.
+fn withDst(word: int64, d: int64) -> int64:
+  word.bitAnd(0xffffffff).bitOr(d.add(1, wrap).shiftLeft(32, wrap))
+
+// How many values the compile-time stack keeps unmaterialized: past it,
+// they are all written to their slots, so a `local.set` looks at no more
+// than this many.
+const pending_limit = 16
+
+// What a compile-time stack place holds: its own slot's value, a local's
+// value not copied yet, or a constant not written yet.
+const in_slot = 0
+const in_local = 1
+const in_const = 2
+
+// A block being compiled.
+struct Block:
+  op: int64
+  // The height below the block's params: the slot of its first value.
+  height: int
+  params: int
+  results: int
+  // Where a loop starts.
+  start: int
+  // The last place to write the end's address into (a forward branch's
+  // target, or an `if`'s jump past its then-arm), or -1. Each such place
+  // holds the one before it until the end patches them, so the chain
+  // costs one slot per branch and no list.
+  fixups: int
+  // The `op_jump_if_false` target of an `if` with no `else` yet, or -1.
+  else_fixup: int
+
+// What the compiler needs of a function's instance: made by `instantiate`
+// and kept in `Store.links`, so a function compiles at its first call
+// (exec.lsc, `compileFunc`).
+struct Linking:
+  // The module's own function bodies, by index among them: with `types`,
+  // the part of the decoded module a compile reads. The store keeps
+  // these, not the whole module, so a module's data segments and custom
+  // sections are not held for the store's life.
+  bodies: List<Func>
+  types: List<FuncType>
+  funcs: List<int>
+  tables: List<int>
+  memories: List<int>
+  globals: List<int>
+  elems: List<int>
+  datas: List<int>
+  // The type of each of the module's functions, by its index (imports
+  // first), to know a callee's arity.
+  func_types: List<FuncType>
+
+// The code being written and the compile-time stack.
+struct Emit:
+  mut out: List<int64>
+  // For each stack place from the locals up: what it holds (`in_slot`,
+  // `in_local` or `in_const`) and the local or the constant.
+  mut kinds: List<int>
+  mut values: List<int64>
+  // The places that don't hold their own value, lowest first.
+  mut pending: List<int>
+  locals: int
+  // The stack's height: the slot the next value goes to.
+  h: int = 0
+  // Where the current run's `op_fuel` holds its cost, or -1.
+  fuel_at: int = -1
+  // The wasm instructions counted in the current run.
+  cost: int = 0
+  // Where the last instruction's destination slot is in `out`, while its
+  // result is the value on top of the stack; else -1.
+  last_dst: int = -1
+  // Where each branch target is in `out`, a cost after it, and each
+  // fall-through cost (`foldFuel`).
+  mut targets: List<int>
+  mut falls: List<int>
+
+fn immAt(code: List<int64>, at: int) -> int64:
+  code.get(at) ?: 0
+
+fn addr(list: List<int>, index: int64) -> int64:
+  int64(list.get(int(index.max(-1).min(2147483647))) ?: -1)
+
+fn blockArity(types: List<FuncType>, bt: int64) -> (int, int):
+  if bt == empty_block: return (0, 0)
+  if bt < 0: return (0, 1)
+  t = types.get(int(bt.min(2147483647))) ?: FuncType(params: [], results: [])
+  (t.params.length(), t.results.length())
+
+fn emit1(mut e: Emit, a: int64):
+  now e.out.push(a)
+  now e.last_dst = -1
+
+fn emit2(mut e: Emit, a: int64, b: int64):
+  now e.out.push(a)
+  now e.out.push(b)
+  now e.last_dst = -1
+
+fn emit3(mut e: Emit, a: int64, b: int64, c: int64):
+  now e.out.push(a)
+  now e.out.push(b)
+  now e.out.push(c)
+  now e.last_dst = -1
+
+fn kindAt(e: Emit, place: int) -> int:
+  e.kinds.get(place.sub(e.locals, saturate)) ?: in_slot
+
+fn valueAt(e: Emit, place: int) -> int64:
+  e.values.get(place.sub(e.locals, saturate)) ?: 0
+
+fn setKind(mut e: Emit, place: int, kind: int, v: int64):
+  at = place.sub(e.locals, saturate)
+  if at < 0: return
+  // Taken out while they change, so nothing else holds them.
+  mut kinds = e.kinds
+  now e.kinds = []
+  mut values = e.values
+  now e.values = []
+  while kinds.length() <= at:
+    now kinds.push(in_slot)
+    now values.push(0)
+  if at < kinds.length(): now kinds[at] = kind
+  if at < values.length(): now values[at] = v
+  now e.kinds = kinds
+  now e.values = values
+
+// Writes the value a pending place stands for into its slot.
+fn materialize(mut e: Emit, place: int):
+  kind = kindAt(e, place)
+  if kind == in_local:
+    emit3(mut e, op_mov, int64(place), valueAt(e, place))
+  elif kind == in_const:
+    emit3(mut e, op_const, int64(place), valueAt(e, place))
+  setKind(mut e, place, in_slot, 0)
+
+// Writes every pending place into its slot: before code that a branch
+// can reach or leave, and before an instruction that reads the stack
+// itself.
+fn flushAll(mut e: Emit):
+  if e.pending.length() == 0: return
+  for place in e.pending:
+    materialize(mut e, place)
+  now e.pending = []
+
+// Writes the pending places that hold local `x`'s value, before `x`
+// changes; gives whether there were any.
+fn flushLocal(mut e: Emit, x: int64) -> bool:
+  let any = false
+  for place in e.pending:
+    if kindAt(e, place) == in_local and valueAt(e, place) == x: now any = true
+  if not any: return false
+  mut kept: List<int> = []
+  for place in e.pending:
+    if kindAt(e, place) == in_local and valueAt(e, place) == x:
+      materialize(mut e, place)
+    else:
+      now kept.push(place)
+  now e.pending = kept
+  true
+
+fn pushPending(mut e: Emit, kind: int, v: int64):
+  if e.pending.length() >= pending_limit: flushAll(mut e)
+  setKind(mut e, e.h, kind, v)
+  now e.pending.push(e.h)
+  now e.h = e.h.add(1, saturate)
+  now e.last_dst = -1
+
+// The result of the instruction just written, whose packed first word
+// (`packed`) is at `dst_at` in `out`, is the new top of the stack.
+fn pushResult(mut e: Emit, dst_at: int):
+  setKind(mut e, e.h, in_slot, 0)
+  now e.h = e.h.add(1, saturate)
+  now e.last_dst = dst_at
+
+// Pops the top value: (kind, the local or constant, its place).
+fn pop(mut e: Emit) -> (int, int64, int):
+  now e.h = e.h.sub(1, saturate).max(e.locals)
+  place = e.h
+  kind = kindAt(e, place)
+  v = valueAt(e, place)
+  if kind != in_slot:
+    if (e.pending.get(e.pending.length() - 1) ?: -1) == place: _ = now e.pending.pop()
+    setKind(mut e, place, in_slot, 0)
+  (kind, v, place)
+
+// The slot that holds a popped value: a constant is written to its place
+// first.
+fn slotOf(mut e: Emit, kind: int, v: int64, place: int) -> int64:
+  if kind == in_local: return v
+  if kind == in_const: emit3(mut e, op_const, int64(place), v)
+  int64(place)
+
+// Writes `v` at `at` in the code.
+fn patchOut(mut e: Emit, at: int, v: int64):
+  mut out = e.out
+  now e.out = []
+  patch(mut out, at, v)
+  now e.out = out
+
+// Points the chain of forward-branch targets from `first` at `end`.
+fn patchChain(mut e: Emit, first: int, end: int):
+  mut out = e.out
+  now e.out = []
+  let at = first
+  while at >= 0 and at < out.length():
+    next = int(out[at].max(-1).min(2147483647))
+    now out[at] = int64(end)
+    now at = next
+  now e.out = out
+
+// The slot an instruction reads a popped value from. A value that the
+// last instruction made, `last` being where its destination is in the
+// code, goes through the run loop's `acc` instead of a stack slot: the
+// value is read once, by this instruction, and nothing that can be a
+// branch target comes between the two. No intervening instruction
+// overwrites this value; Store.acc preserves it if execution suspends
+// before its consumer.
+fn operand(mut e: Emit, kind: int, v: int64, place: int, last: int) -> int64:
+  if kind == in_slot and madeLast(e, last, place):
+    patchOut(mut e, last, withDst(e.out.get(last) ?: 0, acc_slot))
+    return acc_slot
+  slotOf(mut e, kind, v, place)
+
+// Whether the instruction whose first word is at `last` (`last_dst`)
+// wrote slot `place`.
+fn madeLast(e: Emit, last: int, place: int) -> bool:
+  last >= 0 and dstOf(e.out.get(last) ?: 0) == int64(place)
+
+// Puts the current run's cost in its `op_fuel`.
+fn closeRun(mut e: Emit):
+  patchOut(mut e, e.fuel_at, int64(e.cost))
+
+// Starts a straight-line run here, unless the current one is still empty.
+fn startRun(mut e: Emit):
+  if e.fuel_at >= 0 and e.fuel_at == e.out.length() - 1 and e.cost == 0:
+    now e.last_dst = -1
+    return
+  closeRun(mut e)
+  emit2(mut e, op_fuel, 0)
+  now e.fuel_at = e.out.length() - 1
+  now e.cost = 0
+
+fn count(mut e: Emit):
+  now e.cost = e.cost.add(1, saturate)
+
+// Marks places `from` to `to` (not included) as holding their own values.
+fn slotsFrom(mut e: Emit, from: int, to: int):
+  let p = from
+  while p < to:
+    setKind(mut e, p, in_slot, 0)
+    now p = p.add(1, saturate)
+
+// Whether wasm operation `op` is an integer binary operation that never
+// traps and whose operands may swap.
+fn commutes(op: int64) -> bool:
+  (
+    op == 0x46
+    or op == 0x47
+    or op == 0x6a
+    or op == 0x6c
+    or op == 0x71
+    or op == 0x72
+    or op == 0x73
+    or op == 0x51
+    or op == 0x52
+    or op == 0x7c
+    or op == 0x7e
+    or op == 0x83
+    or op == 0x84
+    or op == 0x85
+  )
+
+// Writes `[form/op/d, a, b]`, its result, slot d, on top of the stack.
+fn emitBin(mut e: Emit, form: int64, op: int64, a: int64, b: int64, dst: int):
+  now e.out.push(packed(form, op, int64(dst)))
+  at = e.out.length() - 1
+  now e.out.push(a)
+  now e.out.push(b)
+  pushResult(mut e, at)
+
+// `op` on the top two values, as `op_bin` or `op_bin_imm`. The result
+// goes to the lower place, the first operand's.
+fn emitBinary(mut e: Emit, op: int64):
+  last = e.last_dst
+  (bk, bv, bp) = pop(mut e)
+  (ak, av, ap) = pop(mut e)
+  if ak == in_const and bk != in_const and commutes(op):
+    // The constant goes second: x op c.
+    x = operand(mut e, bk, bv, bp, last)
+    emitBin(mut e, op_bin_imm, op, x, av, ap)
+    return
+  a = operand(mut e, ak, av, ap, last)
+  if bk == in_const:
+    emitBin(mut e, op_bin_imm, op, a, bv, ap)
+    return
+  b = operand(mut e, bk, bv, bp, last)
+  emitBin(mut e, op_bin, op, a, b, ap)
+
+// `op` with a constant second operand on the top value.
+fn emitWithImm(mut e: Emit, op: int64, imm: int64):
+  last = e.last_dst
+  (ak, av, ap) = pop(mut e)
+  a = operand(mut e, ak, av, ap, last)
+  emitBin(mut e, op_bin_imm, op, a, imm, ap)
+
+// When the value at `place`, just popped, is what the last instruction
+// made and that is an `op_bin` or `op_bin_imm`, takes the instruction back
+// out of the code and gives its form, operation and operands, so the
+// branch on it does the operation itself.
+fn takeLastBin(mut e: Emit, kind: int, place: int) -> (int64, int64, int64, int64) | null:
+  at = e.last_dst
+  if kind != in_slot or at < 0 or at != e.out.length() - 3: return null
+  if not madeLast(e, at, place): return null
+  word = e.out.get(at) ?: 0
+  form = word.bitAnd(0xffff)
+  if form != op_bin and form != op_bin_imm: return null
+  op = word.shiftRight(16).bitAnd(0xffff)
+  a = e.out.get(at + 1) ?: 0
+  b = e.out.get(at + 2) ?: 0
+  let i = 0
+  while i < 3:
+    _ = now e.out.pop()
+    now i = i + 1
+  now e.last_dst = -1
+  (form, op, a, b)
+
+// `local.set x` (and, with `tee`, `local.tee x`).
+fn emitSet(mut e: Emit, x: int64, tee: bool):
+  (kind, v, place) = pop(mut e)
+  if kind == in_local and v == x:
+    // The local's own value: nothing changes.
+    if tee:
+      pushPending(mut e, in_local, x)
+    return
+  last = e.last_dst
+  had_reads = flushLocal(mut e, x)
+  if (kind == in_slot and not had_reads and madeLast(e, last, place)):
+    // The last instruction made the value: it writes the local instead.
+    patchOut(mut e, last, withDst(e.out.get(last) ?: 0, x))
+    now e.last_dst = -1
+    if tee: pushPending(mut e, in_local, x)
+    return
+  if kind == in_const:
+    emit3(mut e, op_const, x, v)
+    if tee: pushPending(mut e, in_const, v)
+    return
+  src = if kind == in_local: v else: int64(place)
+  emit3(mut e, op_mov, x, src)
+  if tee:
+    if kind == in_local:
+      pushPending(mut e, in_local, v)
+    else:
+      setKind(mut e, place, in_slot, 0)
+      now e.h = e.h.add(1, saturate)
+
+// The compiled code of function body `f`, and the most operand slots it
+// uses above its locals.
+fn compileBody(link: Linking, f: Func) -> (List<int64>, int):
+  t = link.types.get(f.type_index) ?: FuncType(params: [], results: [])
+  let locals = t.params.length()
+  for run in f.locals:
+    now locals = locals.add(run.count, saturate)
+  code = f.code
+  mut e = Emit(
+    out: []
+    kinds: []
+    values: []
+    pending: []
+    locals: locals
+    h: locals
+    targets: []
+    falls: []
+  )
+  mut blocks: List<Block> = [
+    Block(
+      op: 0
+      height: locals
+      params: 0
+      results: t.results.length()
+      start: 0
+      fixups: -1
+      else_fixup: -1
+    )
+  ]
+  startRun(mut e)
+  let most = locals
+  // While > 0, the code is dead: the count of blocks opened inside it.
+  let dead = 0
+  let is_dead = false
+  // Whether this `else` or `end` ends dead code: nothing falls through to
+  // it, so it costs nothing and the code after it is a new run, which
+  // only its block's branches reach, if any.
+  let ends_dead = false
+  let pc = 0
+  n = code.length()
+  while pc < n:
+    // Read with the bounds proved here, not through `get` and its union.
+    op = code[pc]
+    p1 = pc + 1
+    p2 = pc + 2
+    a = if p1 < n: code[p1] else: 0
+    b = if p2 < n: code[p2] else: 0
+    let width = 1 + opImmediates(op).max(0)
+    if op == 0x0e: now width = 2 + int(a.max(0).min(2147483647)) + 1
+    if op == 0x1c: now width = 2 + int(a.max(0).min(2147483647))
+    now ends_dead = false
+    if is_dead:
+      if op == 0x02 or op == 0x03 or op == 0x04: now dead = dead.add(1, saturate)
+      if op == 0x0b and dead > 0:
+        now dead = dead.sub(1, saturate)
+        now pc = pc.add(width, saturate)
+        continue
+      if op == 0x05 and dead > 0:
+        now pc = pc.add(width, saturate)
+        continue
+      if op != 0x0b and op != 0x05:
+        now pc = pc.add(width, saturate)
+        continue
+      now is_dead = false
+      now ends_dead = true
+      // The block's end is reached only by its branches: the stack holds
+      // its results, as they leave them, each in its slot.
+      now e.pending = []
+      last = blocks.length() - 1
+      if last >= 0 and last < blocks.length():
+        top = blocks[last].height.add(blocks[last].results, saturate)
+        slotsFrom(mut e, blocks[last].height, top)
+        now e.h = top
+      now e.last_dst = -1
+    if op:
+      | == 0x00:
+        count(mut e)
+        emit2(mut e, 0x00, int64(e.h))
+        now is_dead = true
+      | == 0x01: pass
+      | == 0x02:
+        (params, results) = blockArity(link.types, a)
+        now blocks.push(
+          Block(
+            op: op
+            height: e.h.sub(params, saturate)
+            params: params
+            results: results
+            start: -1
+            fixups: -1
+            else_fixup: -1
+          )
+        )
+      | == 0x03:
+        (params, results) = blockArity(link.types, a)
+        flushAll(mut e)
+        startRun(mut e)
+        now blocks.push(
+          Block(
+            op: op
+            height: e.h.sub(params, saturate)
+            params: params
+            results: results
+            start: e.out.length() - 2
+            fixups: -1
+            else_fixup: -1
+          )
+        )
+      | == 0x04:
+        (params, results) = blockArity(link.types, a)
+        count(mut e)
+        last = e.last_dst
+        (ck, cv, cp) = pop(mut e)
+        fused = takeLastBin(mut e, ck, cp)
+        flushAll(mut e)
+        if fused is (int64, int64, int64, int64):
+          // The branch does the operation that made its condition: the
+          // operands are locals, constants or slots above the ones the
+          // flush wrote, so writing those first changes nothing it reads.
+          (form, bop, x, y) = fused
+          fused_op = if form == op_bin: op_bin_jump_if_false else: op_bin_imm_jump_if_false
+          now e.out.push(packed(fused_op, bop, acc_slot))
+          now e.out.push(x)
+          now e.out.push(y)
+        else:
+          c = operand(mut e, ck, cv, cp, last)
+          now e.out.push(op_jump_if_false)
+          now e.out.push(c)
+        target_at = pushTarget(mut e, 0)
+        pushFall(mut e)
+        now blocks.push(
+          Block(
+            op: op
+            height: e.h.sub(params, saturate)
+            params: params
+            results: results
+            start: -1
+            fixups: -1
+            else_fixup: target_at
+          )
+        )
+        startRun(mut e)
+      | == 0x05:
+        last = blocks.length() - 1
+        if last >= 0 and last < blocks.length():
+          blk = blocks[last]
+          let fixups = blk.fixups
+          if not ends_dead:
+            // The then-arm falls through to here: it jumps past the
+            // else-arm. One that ended in a branch needs no jump.
+            count(mut e)
+            flushAll(mut e)
+            now e.out.push(op_jump)
+            now fixups = pushTarget(mut e, int64(blk.fixups))
+          closeRun(mut e)
+          now e.fuel_at = -1
+          patchOut(mut e, blk.else_fixup, int64(e.out.length()))
+          _ = now blocks.pop()
+          now blocks.push(Block(...blk, fixups: fixups, else_fixup: -1))
+          now e.pending = []
+          top = blk.height.add(blk.params, saturate)
+          slotsFrom(mut e, blk.height, top)
+          now e.h = top
+          startRun(mut e)
+      | == 0x0b:
+        last = blocks.length() - 1
+        if last >= 0 and last < blocks.length():
+          blk = blocks[last]
+          flushAll(mut e)
+          if blk.op == 0:
+            // The function's end returns, unless nothing reaches it: a
+            // branch to the function's block is a return of its own.
+            if not ends_dead:
+              count(mut e)
+              from = e.h.sub(blk.results, saturate)
+              emit3(mut e, op_return, int64(from), int64(blk.results))
+          elif ends_dead or blk.fixups >= 0 or blk.else_fixup >= 0:
+            // A branch comes here, or nothing does: a new run starts, so
+            // what follows is never charged to the run before.
+            closeRun(mut e)
+            now e.fuel_at = -1
+            end = e.out.length()
+            patchChain(mut e, blk.fixups, end)
+            if blk.else_fixup >= 0: patchOut(mut e, blk.else_fixup, int64(end))
+            startRun(mut e)
+          _ = now blocks.pop()
+          top = blk.height.add(blk.results, saturate)
+          slotsFrom(mut e, blk.height, top)
+          now e.h = top
+          now e.last_dst = -1
+      | == 0x0c:
+        count(mut e)
+        flushAll(mut e)
+        emitBranch(mut e, mut blocks, op_br, a)
+        now is_dead = true
+      | == 0x0d:
+        count(mut e)
+        last = e.last_dst
+        (ck, cv, cp) = pop(mut e)
+        fused = takeLastBin(mut e, ck, cp)
+        flushAll(mut e)
+        if fused is (int64, int64, int64, int64):
+          // As for `if`: the operands are not among the slots the flush
+          // wrote.
+          (form, bop, x, y) = fused
+          fused_op = if form == op_bin: op_bin_br_if else: op_bin_imm_br_if
+          now e.out.push(packed(fused_op, bop, acc_slot))
+          now e.out.push(x)
+          now e.out.push(y)
+        else:
+          c = operand(mut e, ck, cv, cp, last)
+          now e.out.push(op_br_if)
+          now e.out.push(c)
+        emitBranch(mut e, mut blocks, -1, a)
+        pushFall(mut e)
+        startRun(mut e)
+      | == 0x0e:
+        count(mut e)
+        last = e.last_dst
+        (ik, iv, ip) = pop(mut e)
+        flushAll(mut e)
+        index = operand(mut e, ik, iv, ip, last)
+        targets = int(a.max(0).min(2147483647))
+        now e.out.push(op_br_table)
+        now e.out.push(index)
+        now e.out.push(int64(targets))
+        let i = 0
+        while i <= targets:
+          emitBranch(mut e, mut blocks, -1, immAt(code, pc.add(2 + i, saturate)))
+          now i = i + 1
+        now is_dead = true
+      | == 0x0f:
+        count(mut e)
+        flushAll(mut e)
+        results = (blocks.get(0)?.results) ?: 0
+        emit3(mut e, op_return, int64(e.h.sub(results, saturate)), int64(results))
+        now is_dead = true
+      | == 0x10:
+        count(mut e)
+        flushAll(mut e)
+        callee = addr(link.funcs, a)
+        ft = (
+          link.func_types.get(int(a.max(-1).min(2147483647)))
+          ?: FuncType(params: [], results: [])
+        )
+        base = e.h.sub(ft.params.length(), saturate)
+        emit3(mut e, op_call, callee, int64(base))
+        top = base.add(ft.results.length(), saturate)
+        slotsFrom(mut e, base, top)
+        now e.h = top
+      | == 0x11:
+        count(mut e)
+        flushAll(mut e)
+        ft = link.types.get(int(a.max(-1).min(2147483647))) ?: FuncType(params: [], results: [])
+        base = e.h.sub(1 + ft.params.length(), saturate)
+        now e.out.push(op_call_indirect)
+        now e.out.push(addr(link.tables, b))
+        now e.out.push(a)
+        now e.out.push(int64(base))
+        emit1(mut e, int64(e.h.sub(1, saturate)))
+        top = base.add(ft.results.length(), saturate)
+        slotsFrom(mut e, base, top)
+        now e.h = top
+      | == 0x1a:
+        count(mut e)
+        _ = pop(mut e)
+        now e.last_dst = -1
+      | == 0x1b: emitSelect(mut e)
+      | == 0x1c: emitSelect(mut e)
+      | == 0x20:
+        count(mut e)
+        pushPending(mut e, in_local, a)
+      | == 0x21:
+        count(mut e)
+        emitSet(mut e, a, false)
+      | == 0x22:
+        count(mut e)
+        emitSet(mut e, a, true)
+      | == 0x23:
+        count(mut e)
+        now e.out.push(packed(op_global_get, 0, int64(e.h)))
+        dst_at = e.out.length() - 1
+        now e.out.push(addr(link.globals, a))
+        pushResult(mut e, dst_at)
+      | == 0x24:
+        count(mut e)
+        last = e.last_dst
+        (sk, sv, sp) = pop(mut e)
+        s = operand(mut e, sk, sv, sp, last)
+        emit3(mut e, op_global_set, s, addr(link.globals, a))
+      | == 0x41:
+        count(mut e)
+        pushPending(mut e, in_const, a)
+      | == 0x42:
+        count(mut e)
+        pushPending(mut e, in_const, a)
+      | == 0x43:
+        count(mut e)
+        pushPending(mut e, in_const, a)
+      | == 0x44:
+        count(mut e)
+        pushPending(mut e, in_const, a)
+      | == 0xd0:
+        count(mut e)
+        pushPending(mut e, in_const, null_ref)
+      | == 0xd2:
+        count(mut e)
+        pushPending(mut e, in_const, addr(link.funcs, a))
+      | == 0x45:
+        count(mut e)
+        emitWithImm(mut e, 0x46, 0)
+      | == 0x50:
+        count(mut e)
+        emitWithImm(mut e, 0x51, 0)
+      | == 0xa7:
+        // i32.wrap_i64: the low half, sign-extended, as i32.add of 0 makes.
+        // When the next instruction reads only the low 32 bits of the top
+        // value, as a load's address, an i32 operation's operands and a
+        // branch's condition are read, it needs nothing done.
+        count(mut e)
+        next = immAt(code, pc.add(width, saturate))
+        reads_low = (
+          (next >= 0x28 and next <= 0x35)
+          or (next >= 0x45 and next <= 0x4f)
+          or (next >= 0x6a and next <= 0x78)
+          or next == 0x04
+          or next == 0x0d
+        )
+        if not reads_low: emitWithImm(mut e, 0x6a, 0)
+      | == 0xac:
+        // i64.extend_i32_s: an i32's slot is already its value
+        // sign-extended, so the value stays where it is.
+        count(mut e)
+      | == 0xad:
+        count(mut e)
+        emitWithImm(mut e, 0x83, 0xffffffff)
+      | else:
+        count(mut e)
+        last = e.last_dst
+        if isPureBinary(op):
+          emitBinary(mut e, op)
+        elif op >= 0x28 and op <= 0x35:
+          (ak, av, ap) = pop(mut e)
+          s = operand(mut e, ak, av, ap, last)
+          now e.out.push(packed(op_load, op, int64(ap)))
+          dst_at = e.out.length() - 1
+          now e.out.push(s)
+          now e.out.push(b)
+          pushResult(mut e, dst_at)
+        elif op >= 0x36 and op <= 0x3e:
+          (vk, vv, vp) = pop(mut e)
+          (ak, av, ap) = pop(mut e)
+          sa = operand(mut e, ak, av, ap, last)
+          sv = operand(mut e, vk, vv, vp, last)
+          now e.out.push(packed(op_store, op, acc_slot))
+          now e.out.push(sa)
+          now e.out.push(sv)
+          emit1(mut e, b)
+        elif (
+          op == 0x67
+          or op == 0x68
+          or op == 0x69
+          or op == 0x79
+          or op == 0x7a
+          or op == 0x7b
+          or (op >= 0xc0 and op <= 0xc4)
+        ):
+          (ak, av, ap) = pop(mut e)
+          s = operand(mut e, ak, av, ap, last)
+          now e.out.push(packed(op_unary, op, int64(ap)))
+          dst_at = e.out.length() - 1
+          now e.out.push(s)
+          pushResult(mut e, dst_at)
+        else:
+          // The generic path reads its operands from the stack's slots.
+          flushAll(mut e)
+          mut out = e.out
+          now e.out = []
+          now e.h = compileOther(link, mut out, op, a, b, e.h)
+          now e.out = out
+          now e.last_dst = -1
+          if e.h > e.locals: setKind(mut e, e.h.sub(1, saturate), in_slot, 0)
+    if e.h > most: now most = e.h
+    now pc = pc.add(width, saturate)
+  closeRun(mut e)
+  foldFuel(mut e)
+  (e.out, most.sub(locals, saturate).max(0))
+
+fn emitSelect(mut e: Emit):
+  count(mut e)
+  last = e.last_dst
+  (ck, cv, cp) = pop(mut e)
+  (bk, bv, bp) = pop(mut e)
+  (ak, av, ap) = pop(mut e)
+  sa = operand(mut e, ak, av, ap, last)
+  sb = operand(mut e, bk, bv, bp, last)
+  sc = operand(mut e, ck, cv, cp, last)
+  now e.out.push(packed(op_select, 0, int64(ap)))
+  dst_at = e.out.length() - 1
+  now e.out.push(sa)
+  now e.out.push(sb)
+  now e.out.push(sc)
+  pushResult(mut e, dst_at)
+
+fn patch(mut out: List<int64>, at: int, target: int):
+  if at >= 0 and at < out.length(): now out[at] = int64(target)
+
+// A branch to label `depth`: as `op` with its immediates, or, with `op`
+// -1, only the immediates (a `br_if` or `br_table` target), the values it
+// keeps on top of the stack. A branch out of the body returns.
+fn emitBranch(mut e: Emit, mut blocks: List<Block>, op: int64, depth: int64):
+  at = blocks.length() - 1 - int(depth.max(0).min(2147483647))
+  if at < 0 or at >= blocks.length(): return
+  blk = blocks[at]
+  if op >= 0: now e.out.push(op)
+  if blk.op == 0x03:
+    _ = pushTarget(mut e, int64(blk.start))
+    now e.out.push(int64(blk.params))
+    now e.out.push(int64(e.h.sub(blk.params, saturate)))
+  elif blk.op == 0:
+    _ = pushTarget(mut e, -1)
+    now e.out.push(int64(blk.results))
+    now e.out.push(int64(e.h.sub(blk.results, saturate)))
+  else:
+    target_at = pushTarget(mut e, int64(blk.fixups))
+    now blocks[at] = Block(...blk, fixups: target_at)
+    now e.out.push(int64(blk.results))
+    now e.out.push(int64(e.h.sub(blk.results, saturate)))
+  now e.out.push(int64(blk.height))
+  now e.last_dst = -1
+
+// Writes a branch target (or, for a forward branch, the fixup chain's
+// link until the end patches it) and its cost; gives where the target is.
+fn pushTarget(mut e: Emit, target: int64) -> int:
+  now e.out.push(target)
+  at = e.out.length() - 1
+  now e.targets.push(at)
+  now e.out.push(0)
+  now e.last_dst = -1
+  at
+
+// Writes a conditional branch's fall-through cost.
+fn pushFall(mut e: Emit):
+  now e.out.push(0)
+  now e.falls.push(e.out.length() - 1)
+  now e.last_dst = -1
+
+// Points each branch target past the `op_fuel` it names, with that run's
+// cost beside it, and writes each fall-through cost, so a branch pays for
+// the run it goes to and the loop dispatches no `op_fuel` there. Runs
+// last, when every run's cost is known.
+fn foldFuel(mut e: Emit):
+  mut out = e.out
+  now e.out = []
+  for at in e.targets:
+    t = int((out.get(at) ?: -1).max(-1).min(2147483647))
+    cost_at = at.add(1, saturate)
+    if t >= 0 and (out.get(t) ?: 0) == op_fuel:
+      run_cost = out.get(t.add(1, saturate)) ?: 0
+      patch(mut out, at, t.add(2, saturate))
+      patch(mut out, cost_at, run_cost)
+    else:
+      patch(mut out, cost_at, -1)
+  for at in e.falls:
+    next = at.add(1, saturate)
+    if (out.get(next) ?: 0) == op_fuel:
+      patch(mut out, at, out.get(next.add(1, saturate)) ?: 0)
+    else:
+      patch(mut out, at, -1)
+  now e.out = out
+
+// The generic operations: float, trapping integer, conversion, table,
+// memory size and grow, and bulk operations, as `[op, top,
+// immediates...]`; gives the new height. Loads, stores, the integer unary
+// operations and the integer binary ones that can't trap have register
+// forms (`compileBody`) and never come here.
+fn compileOther(link: Linking, mut out: List<int64>, op: int64, a: int64, b: int64, h: int) -> int:
+  now out.push(op)
+  now out.push(int64(h))
+  // Unary float operations and conversions keep the height; binary ones
+  // take one off.
+  if op >= 0x8b and op <= 0x91:
+    return h
+  if op >= 0x99 and op <= 0x9f: return h
+  if op >= 0xa7 and op <= 0xc4: return h
+  if op >= 0x46 and op <= 0xa6: return h.sub(1, saturate)
+  if op >= prefix_fc and op <= prefix_fc + 7: return h
+  if op:
+    | == 0x25:
+      now out.push(addr(link.tables, a))
+      h
+    | == 0x26:
+      now out.push(addr(link.tables, a))
+      h.sub(2, saturate)
+    | == 0x3f: h.add(1, saturate)
+    | == 0x40: h
+    | == 0xd1: h
+    | == prefix_fc + 8:
+      now out.push(addr(link.datas, a))
+      h.sub(3, saturate)
+    | == prefix_fc + 9:
+      now out.push(addr(link.datas, a))
+      h
+    | == prefix_fc + 10: h.sub(3, saturate)
+    | == prefix_fc + 11: h.sub(3, saturate)
+    | == prefix_fc + 12:
+      now out.push(addr(link.tables, b))
+      now out.push(addr(link.elems, a))
+      h.sub(3, saturate)
+    | == prefix_fc + 13:
+      now out.push(addr(link.elems, a))
+      h
+    | == prefix_fc + 14:
+      now out.push(addr(link.tables, a))
+      now out.push(addr(link.tables, b))
+      h.sub(3, saturate)
+    | == prefix_fc + 15:
+      now out.push(addr(link.tables, a))
+      h.sub(1, saturate)
+    | == prefix_fc + 16:
+      now out.push(addr(link.tables, a))
+      h.add(1, saturate)
+    | == prefix_fc + 17:
+      now out.push(addr(link.tables, a))
+      h.sub(3, saturate)
+    | else: h

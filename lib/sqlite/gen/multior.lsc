@@ -1,0 +1,419 @@
+// A level that visits the rows of each term of an OR in turn (wherecode.c's
+// case 5, WHERE_MULTI_OR). Each term, with the other terms that it can take
+// along (pAndExpr), is coded as a WHERE of its own (sqlite3WhereBegin with
+// WHERE_OR_SUBCLAUSE) over the level's table, and the tables not yet open,
+// which that WHERE does not loop over. Each row it finds is skipped if an
+// earlier term found it, and otherwise runs the loop body as a subroutine.
+//
+// SQLite keeps the rowids found in a RowSet (OP_RowSetTest). This port
+// keeps them in an ephemeral index, as SQLite does a WITHOUT ROWID table's
+// keys; each term's index has a cursor of its own, where SQLite reopens
+// one (OP_ReopenIdx); and the loop body reads the table's row, not the
+// index the terms share (pCoveringIdx).
+
+import ops
+import record
+import value
+import plan
+import parse
+import schema
+import parse.{Ast}
+
+// What a MULTI_OR level takes from the WHERE around it. An OR term's WHERE
+// numbers its tables anew: the level's table first, then the tables not
+// yet open. `scope_of` gives each table of the WHERE being coded its place
+// among the scope's `sources`, which the analysis numbers terms by.
+struct OrCtx:
+  sources: List<Source>
+  joins: Joins
+  want: Want
+  all: int  // the scope's tables, as bits
+  scope_of: List<int>
+  later: List<int>  // the tables of the levels after this one
+
+// The scope's number for table `c` of the WHERE being coded; a table that
+// WHERE does not have is 1000000 past its scope number.
+fn scopeTable(ctx: OrCtx, c: int) -> int:
+  if c >= 1000000: return c.sub(1000000, saturate)
+  if c >= 0 and c < 64: return ctx.scope_of.get(c) ?: c
+  c
+
+fn orLoop(
+  mut g: G
+  ts: List<ATerm>
+  mut coded: List<bool>
+  mut nchild: List<int>
+  level: Level
+  ctx: OrCtx
+) -> Loop | GenError:
+  lv = level.lv
+  ti = lv.terms.get(0) ?: return fail("internal error: no OR term")
+  or_term = ts.get(ti) ?: return fail("internal error: no OR term")
+  ret = newReg(mut g)
+  found = newCursor(mut g)
+  emit(
+    mut g
+    ops.opOpenEphemeral()
+    found
+    1
+    0
+    ops.P4Key(v: record.KeyInfo(colls: [value.collBinary()], sort_flags: [0]))
+    0
+  )
+  rowid = newReg(mut g)
+  ret_init = op(mut g, ops.opInteger(), 0, ret, 0)
+  // The other terms each OR term's WHERE takes too: those not yet coded,
+  // with no subquery, that this table's join lets it test.
+  mut ands: List<ATerm> = []
+  if ts.length() > 1:
+    let i = 0
+    for a in ts:
+      if (
+        i != ti
+        and not a.virtual
+        and not (coded.get(i) ?: true)
+        and a.op.bitAnd(plan.woAll()) != 0
+        and a.node >= 0
+        and not hasSubquery(g.ast, a.node)
+        and exprReady(ctx, a, level)
+      ):
+        now ands.push(a)
+      now i = i.add(1, saturate)
+  body = newLabel(mut g)
+  explainLine(mut g, true, "MULTI-INDEX OR")
+  let untested = false
+  last = or_term.clause.length().sub(1, saturate)
+  let ii = 0
+  for ot in or_term.clause:
+    if ot.left == lv.source or ot.op.bitAnd(plan.woAnd()) != 0:
+      explainLine(mut g, true, f'INDEX ${ii.add(1, saturate)}')
+      // A term the analysis made (a commuted copy, or `x > NULL`) is coded
+      // as the term it came from, which finds the same rows or more.
+      node = if ot.node >= 0: ot.node else: (or_term.clause.get(ot.parent) ?: ot).node
+      if node < 0: return fail("internal error: an OR term with no expression")
+      sub = subWhere(mut g, ctx, level, or_term, node, ands)!
+      // The first term's rows are not looked for, and the last term's not
+      // kept (RowSetTest's iSet).
+      op(mut g, ops.opRowid(), level.src.cursor, rowid, 0)
+      skip = newLabel(mut g)
+      if ii != 0: emit(mut g, ops.opFound(), found, skip, rowid, ops.P4Int(v: 1), 0)
+      if ii != last:
+        rec = newReg(mut g)
+        op(mut g, ops.opMakeRecord(), rowid, 1, rec)
+        op(mut g, ops.opIdxInsert(), found, rec, 0)
+      op(mut g, ops.opGosub(), ret, body, 0)
+      place(mut g, skip)
+      if sub.untested: now untested = true
+      closeLoops(mut g, sub.where)
+      place(mut g, sub.done)
+      explainPop(mut g)
+    now ii = ii.add(1, saturate)
+  explainPop(mut g)
+  // OP_Return before any term's row ends the level (iRetInit).
+  o = g.code.get(ret_init) ?: return fail("internal error: no op")
+  patch(mut g, ret_init, ops.Op(code: o.code, p1: addr(g), p2: o.p2, p3: o.p3, p4: o.p4, p5: o.p5))
+  op(mut g, ops.opGoto(), 0, level.brk, 0)
+  place(mut g, body)
+  top = addr(g)
+  // The OR needs no test of its own unless a term read a table not yet open.
+  if not untested:
+    disableTerm(ts, mut coded, mut nchild, ti, level)
+  Loop(
+    cursor: ret
+    step: ops.opReturn()
+    top: top
+    cont: newLabel(mut g)
+    done: level.brk
+    found: -1
+    first: 0
+    nulls: []
+    guard: -1
+    gosub: true
+  )
+
+// whereExprIsReady: at a LEFT JOIN's table, only its own ON terms, once
+// the join's table is open.
+fn exprReady(ctx: OrCtx, a: ATerm, level: Level) -> bool:
+  s = scopeTable(ctx, level.lv.source)
+  if ctx.joins.left.bitAnd(1.shiftLeft(s, wrap)) == 0: return true
+  if not a.outer_on: return false
+  cursorBit(a.join).bitAnd(level.not_ready) == 0
+
+// EP_Subquery: `e` holds a subquery.
+fn hasSubquery(ast: Ast, e: int) -> bool:
+  if e < 0: return false
+  if isSubquery(ast.kind(e)): return true
+  // sqlite3ExprAddCollateToken sets no EP_Subquery on a COLLATE, and the
+  // node above takes its flags from the COLLATE alone.
+  if ast.kind(e) == parse.nkCollate():
+    return false
+  for kid in ast.kidsFrom(e, 0):
+    if hasSubquery(ast, kid): return true
+  false
+
+// One OR term's WHERE, opened: its loops, where its constant terms jump
+// (pWInfo->iBreak), and whether it left a term untested because the term
+// reads a table not yet open.
+struct SubWhere:
+  where: Where
+  done: int
+  untested: bool
+
+// The WHERE of OR term `node`: the term split at AND, then `ands`. The
+// terms are analyzed as the scope numbers its tables, then numbered as
+// this WHERE does. Only the first table is planned, with no automatic
+// index.
+fn subWhere(
+  mut g: G
+  ctx: OrCtx
+  level: Level
+  or_term: ATerm
+  node: int
+  ands: List<ATerm>
+) -> SubWhere | GenError:
+  s = scopeTable(ctx, level.lv.source)
+  src = ctx.sources.get(s) ?: return fail("internal error: no source")
+  mut scope_of: List<int> = [s]
+  for l in ctx.later:
+    now scope_of.push(scopeTable(ctx, l))
+  n = scope_of.length()
+  mut map: List<int> = []
+  for x in ctx.sources:
+    now map.push(-1)
+  let k = 0
+  for si in scope_of:
+    put(mut map, si, k)
+    now k = k.add(1, saturate)
+  let mut ts: List<ATerm> = []
+  mut parts: List<int> = []
+  splitTerms(g, node, false, mut parts)
+  for e in parts:
+    now ts.push(baseTerm(g, e, or_term.outer_on, scopeTable(ctx, or_term.join)))
+  for a in ands:
+    now ts.push(baseTerm(g, a.node, a.outer_on, scopeTable(ctx, a.join)))
+  // A table-valued function's arguments, which the term's WHERE adds again
+  // (sqlite3WhereTabFuncArgs).
+  args = ctx.joins.args.get(s) ?: -1
+  if args >= 0:
+    let col = schema.hiddenFrom(src.table)
+    for arg in g.ast.kidsFrom(args, 0):
+      now ts.push(argTerm(arg, s, col, ctx.joins.left.bitAnd(1.shiftLeft(s, wrap)) != 0))
+      now col = col.add(1, saturate)
+  n_base = ts.length()
+  analyzeClause(mut g, mut ts, true, ctx.all)!
+  mut tables: List<plan.Table> = []
+  for si in scope_of:
+    t = planTable(ctx.sources.get(si) ?: src, si, ctx.joins)
+    now tables.push(if tables.length() == 0: noAutoIndex(t) else: t)
+  mut infos: List<plan.Index> = []
+  mut indexes: List<schema.Index> = []
+  tableIndexes(g, src, s, ctx.joins, ctx.want, 0, mut infos, mut indexes)!
+  pterms = renumberTerms(
+    planTerms(mut g, ts, partsOf(Indexes(infos: infos, indexes: indexes), scope_of, ctx.sources))!
+    map
+  )
+  now ts = renumberATerms(ts, map)
+  q = plan.Query(
+    tables: tables
+    indexes: infos
+    terms: pterms
+    n_base: n_base
+    order: []
+    result: []
+    want_distinct: false
+    n_result: 0
+    query_loop: g.query_loop
+    n_level: 1
+    limit: -1
+  )
+  p = plan.plan(q)
+  lv = p.levels.get(0) ?: return fail("no query solution")
+  saved_ql = g.query_loop
+  now g.query_loop = g.query_loop.add(p.n_row_out, saturate)
+  ix = indexes.get(lv.index)
+  let ic = -1
+  if ix is schema.Index:
+    now ic = newCursor(mut g)
+    emit(mut g, ops.opOpenRead(), ic, ix.root, 0, ops.P4Key(v: indexKeyInfo(ix)), 0)
+  mut coded: List<bool> = []
+  mut nchild: List<int> = []
+  for a in ts:
+    now coded.push(false)
+    now nchild.push(a.n_child)
+  // A term that reads none of its tables is tested once, before the loop.
+  done = newLabel(mut g)
+  let i = 0
+  while i < n_base:
+    a = ts.get(i) ?: break
+    if not a.virtual and a.prereq_all == 0 and (a.always_false or deterministicExpr(g, a.node)):
+      if a.always_false: op(mut g, ops.opGoto(), 0, done, 0) else: termIfFalse(mut g, a, done)!
+      put(mut coded, i, true)
+    now i = i.add(1, saturate)
+  all = if n >= 64: -1 else: 1.shiftLeft(n, wrap).sub(1, wrap)
+  brk = newLabel(mut g)
+  sub_level = Level(
+    src: src
+    lv: lv
+    brk: brk
+    halt: brk
+    is_left: false
+    not_ready: all.bitAnd(1.bitNot())
+    ready: 1
+  )
+  let mut loops: List<Loop> = []
+  if lv.flags.bitAnd(plan.whereMultiOr()) != 0:
+    mut later: List<int> = []
+    let j = 1
+    while j < n:
+      now later.push(j)
+      now j = j.add(1, saturate)
+    sub_ctx = OrCtx(
+      sources: ctx.sources
+      joins: ctx.joins
+      want: ctx.want
+      all: ctx.all
+      scope_of: scope_of
+      later: later
+    )
+    now loops = [orLoop(mut g, ts, mut coded, mut nchild, sub_level, sub_ctx)!]
+  else:
+    auto = AutoIndex(
+      cursor: -1
+      partial: false
+      filter: -1
+      terms: []
+      columns: []
+      colls: []
+      fill_from: 0
+      fill_to: 0
+    )
+    now loops = levelLoops(
+      mut g
+      ts
+      mut coded
+      mut nchild
+      sub_level
+      Indexes(infos: infos, indexes: indexes)
+      ic
+      auto
+    )!
+    if ix is schema.Index: applyPartial(mut g, ts, mut coded, ix, src.table, s)
+  inner = loops.get(loops.length().sub(1, saturate)) ?: return fail("internal error: no loop")
+  codeFilters(mut g, ts, mut coded, n_base, 1, false, inner.cont)!
+  // The term's line comes after its loop starts; it names a LEFT JOIN's
+  // table as one.
+  if lv.flags.bitAnd(plan.whereMultiOr()) == 0:
+    shown = ctx.joins.shown.get(s) ?: src.name
+    is_left = ctx.joins.left.bitAnd(1.shiftLeft(s, wrap)) != 0
+    explainScan(
+      mut g
+      Level(
+        src: src
+        lv: lv
+        brk: brk
+        halt: brk
+        is_left: is_left
+        not_ready: sub_level.not_ready
+        ready: 1
+      )
+      shown
+      if ix is schema.Index: ix.name else: ""
+      if ix is schema.Index: ix.columns else: []
+      false
+    )
+  let untested = false
+  let j = 0
+  for a in ts:
+    if not a.virtual and not (coded.get(j) ?: true): now untested = true
+    now j = j.add(1, saturate)
+  SubWhere(
+    where: Where(loops: loops, n_ob_sat: 0, saved_query_loop: saved_ql, one_row: false)
+    done: done
+    untested: untested
+  )
+
+fn noAutoIndex(t: plan.Table) -> plan.Table:
+  plan.Table(
+    ident: t.ident
+    row_est: t.row_est
+    sz_row: t.sz_row
+    rowid_alias: t.rowid_alias
+    left: t.left
+    outer: t.outer
+    cross: t.cross
+    auto_ok: false
+    ephemeral: t.ephemeral
+    indexed_by: t.indexed_by
+    not_indexed: t.not_indexed
+    affs: t.affs
+    vtab: t.vtab
+    hidden: t.hidden
+    n_hidden: t.n_hidden
+  )
+
+// ---------------------------------------------------------------------
+// Numbering an OR term's WHERE: `map` gives each scope table's number in
+// it, or -1.
+
+fn renumber(c: int, map: List<int>) -> int:
+  if c < 0 or c >= 64: return c
+  m = map.get(c) ?: -1
+  if m >= 0: return m
+  c.add(1000000, saturate)
+
+fn renumberMask(mask: int, map: List<int>) -> int:
+  let out = 0
+  let i = 0
+  for m in map:
+    if m >= 0 and mask.bitAnd(cursorBit(i)) != 0: now out = out.bitOr(cursorBit(m))
+    now i = i.add(1, saturate)
+  out
+
+fn renumberATerms(ts: List<ATerm>, map: List<int>) -> List<ATerm>:
+  mut out: List<ATerm> = []
+  for a in ts:
+    mut x = a
+    now x.left = renumber(a.left, map)
+    now x.prereq_right = renumberMask(a.prereq_right, map)
+    now x.prereq_all = renumberMask(a.prereq_all, map)
+    now x.indexable = renumberMask(a.indexable, map)
+    now x.join = renumber(a.join, map)
+    now x.clause = renumberATerms(a.clause, map)
+    now out.push(x)
+  out
+
+fn renumberTerms(ts: List<plan.Term>, map: List<int>) -> List<plan.Term>:
+  mut out: List<plan.Term> = []
+  for t in ts:
+    mut refs: List<plan.Ref> = []
+    for r in t.refs:
+      now refs.push(plan.Ref(source: renumber(r.source, map), column: r.column))
+    now out.push(
+      plan.Term(
+        op: t.op
+        left: renumber(t.left, map)
+        column: t.column
+        prereq_right: renumberMask(t.prereq_right, map)
+        prereq_all: renumberMask(t.prereq_all, map)
+        virtual: t.virtual
+        vnull: t.vnull
+        parent: t.parent
+        outer_on: t.outer_on
+        join: renumber(t.join, map)
+        aff: t.aff
+        coll: t.coll
+        n_in: t.n_in
+        in_select: t.in_select
+        rhs: renumber(t.rhs, map)
+        rhs_column: t.rhs_column
+        rhs_bare: t.rhs_bare
+        rhs_small: t.rhs_small
+        ob_aff_ok: t.ob_aff_ok
+        refs: refs
+        indexable: renumberMask(t.indexable, map)
+        clause: renumberTerms(t.clause, map)
+        clause_base: t.clause_base
+        implies: t.implies
+      )
+    )
+  out

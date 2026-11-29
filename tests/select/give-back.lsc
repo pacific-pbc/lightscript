@@ -1,0 +1,178 @@
+// The paths of a waiting select that keeps its turn,
+// each forced by a test-only hook of a `--test-clock-hook` build
+// (runtime/channels.lsc, `selectTestMs`), which waits with the select's
+// worker given to the other tasks, so a task lands in the window on one
+// worker or on several. tests/select.rs builds it with the
+// flag, sets the hooks per case (the first argument), and counts the
+// runtime's LSC_SELECT_GIVE_BACK_NOTE lines on standard error.
+// 1. held: LSC_TEST_SELECT_HOLD_MS holds the claim after each unserved
+//    wake; values and a close come meanwhile, stay on the channel, and the
+//    select must see them when it gives the claim back (`selectRequeue`).
+// 2. watch: LSC_TEST_SELECT_LOOK_MS waits before each Watch look with the
+//    claim given back; a value served meanwhile wins, and the event that
+//    look then takes goes back to the watch.
+// 3. signal: the same for a signals arm.
+// 4. stop: with a 200 ms wait, a cancel at 40 ms lands during it, and the
+//    look then sees the stop: it takes no event, and the select stops. A
+//    round whose select ran first only counts its event.
+// Each prints counts that must be exact: every value and every event taken
+// once.
+
+fn sendSpaced[clock](ch: Channel<int>, count: int in 0..100, gap: int in 0..1000) -> int:
+  let i = 1
+  while i <= count:
+    await clock.sleepMs(gap)
+    _ <= ch.send(i)
+    now i = i + 1
+  now ch.close()
+  count
+
+// The sum of the values a select of `ch` and a Watch takes until the close.
+fn selectSum(ch: Channel<int>, w: Watch) -> int:
+  let sum = 0
+  let open = true
+  while open:
+    select:
+      v <= ch.receive():
+        if v is int: now sum = sum.add(v, saturate) else: now open = false
+      e <= w.next():
+        pass
+  sum
+
+// 1 for a value, 2 for a "created" Watch event, 4 for another event, -1
+// at a close.
+fn selectOne(ch: Channel<int>, w: Watch) -> int:
+  let got = 0
+  select:
+    v <= ch.receive():
+      now got = if v is int: 1 else: -1
+    e <= w.next():
+      now got = if e is WatchEvent and e.kind == "created": 2 else: 4
+  got
+
+// 1 for a value, 3 for a signal, -1 at a close.
+fn selectOneSignal[signals](ch: Channel<int>) -> int:
+  let got = 0
+  select:
+    v <= ch.receive():
+      now got = if v is int: 1 else: -1
+    sig <= signals.next():
+      now got = 3
+  got
+
+fn after[fs, clock](ms: int in 0..1000, file: str) -> bool:
+  await clock.sleepMs(ms)
+  wrote <= fs.writeText(file, "x")
+  wrote is null
+
+fn sendAfter[clock](ch: Channel<int>, ms: int in 0..1000, v: int) -> bool:
+  await clock.sleepMs(ms)
+  sent <= ch.send(v)
+  sent is null
+
+fn raiseAfter[proc, clock](ms: int in 0..1000, name: str) -> bool:
+  await clock.sleepMs(ms)
+  await raise(name)
+
+fn raise[proc](name: str) -> bool:
+  sent <= proc.output(
+    "/bin/sh"
+    args: ["-c", f'kill -${name} ${proc.selfPid()}']
+    timeout_ms: 10000
+  )
+  sent is ProcessOutput and sent.status == 0
+
+// Events named f<round> that are "created", taken from `w` within 300 ms.
+fn drainCreated(w: Watch) -> int:
+  let n = 0
+  let more = true
+  while more:
+    e <= w.next(timeout_ms: 300)
+    if e is WatchEvent: (if e.kind == "created": now n = n.add(1, saturate)) else: now more = false
+  n
+
+fn main[args, fs, proc, task, clock, signals, log]() -> null | IoError:
+  case = args.list().get(0) ?: ""
+  made <= fs.makeTempDir("give-back-")
+  dir = made!
+  started <= fs.watch(dir)
+  w = started!
+  ch = Channel<int>(capacity: 1)
+  rounds = 6
+  if case == "held":
+    s = task sendSpaced(ch, 5, 25)
+    got <= within(ms: 20000, selectSum(ch, w))
+    _ <= s.cancel()
+    if got is int: _ <= log.out(f'held: sum ${got}') else: _ <= log.out("held: hung")
+  if case == "watch":
+    let values = 0
+    let events = 0
+    let i = 0
+    while i < rounds:
+      // The select parks first; the file comes after its first wake, the
+      // value during the wait before its next look.
+      f = task after(15, f'${dir}/f${i}')
+      v = task sendAfter(ch, 30, i)
+      let got_value = false
+      while not got_value:
+        r <= selectOne(ch, w)
+        if r == 1:
+          now values = values.add(1, saturate)
+          now got_value = true
+        if r == 2: now events = events.add(1, saturate)
+      await f
+      await v
+      now i = i + 1
+    now events = events.add(drainCreated(w).await, saturate)
+    _ <= log.out(f'watch: ${values} values, ${events} events of ${rounds}')
+  if case == "signal":
+    let values = 0
+    let signals_taken = 0
+    let i = 0
+    while i < rounds:
+      // The select parks first; the SIGHUP comes after its first wake, the
+      // value during the wait before its next look.
+      h = task raiseAfter(15, "HUP")
+      v = task sendAfter(ch, 30, i)
+      r <= selectOneSignal(ch)
+      await h
+      await v
+      if r == 1: now values = values.add(1, saturate)
+      if r == 3:
+        now signals_taken = signals_taken.add(1, saturate)
+        _ <= ch.receive()
+        now values = values.add(1, saturate)
+      if r == 1:
+        sig <= signals.next(timeout_ms: 2000)
+        if sig == "hup": now signals_taken = signals_taken.add(1, saturate)
+      extra <= signals.next(timeout_ms: 100)
+      if extra is str: now signals_taken = signals_taken.add(1, saturate)
+      now i = i + 1
+    _ <= log.out(f'signal: ${values} values, ${signals_taken} signals of ${rounds}')
+  if case == "stop":
+    let stopped = 0
+    let events = 0
+    let stale = 0
+    let i = 0
+    while i < rounds:
+      f = task after(15, f'${dir}/f${i}')
+      h = task selectOne(ch, w)
+      await clock.sleepMs(40)
+      r <= h.cancel()
+      await f
+      if r is CancelledError: now stopped = stopped.add(1, saturate)
+      if r == 2: now events = events.add(1, saturate)
+      // The stopped look took no event: it is still in the watch, for this
+      // round's count and not for the next round's select.
+      now events = events.add(drainCreated(w).await, saturate)
+      _ <= ch.send(i)
+      left <= ch.tryReceive()
+      if left != i: now stale = stale.add(1, saturate)
+      now i = i + 1
+    // A round whose select ran its arm before the cancel is fine; the
+    // stopped looks show in the runtime's note lines (tests/select.rs).
+    some = if stopped > 0: "some" else: "none"
+    _ <= log.out(f'stop: ${some} stopped, ${events} events of ${rounds}, ${stale} stale')
+  now w.close()
+  _ <= fs.removeTree(dir)
+  null

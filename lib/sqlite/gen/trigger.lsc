@@ -1,0 +1,286 @@
+// Triggers (trigger.c's sqlite3CodeRowTrigger, codeRowTrigger and
+// codeTriggerProgram). SQLite codes a trigger's body as a sub-program that
+// OP_Program runs at each row the trigger fires for. Here the body is coded
+// in line, at each place its trigger fires: the INSERT, UPDATE or DELETE
+// codes a call of fireTriggers where SQLite codes OP_Program, and the
+// register block of the NEW row, or of the OLD row, is what OP_Program's
+// frame gives the sub-program. The meaning is the same:
+//
+//  1. Row triggers only (FOR EACH ROW, which SQLite takes for the default):
+//     BEFORE and AFTER on INSERT, UPDATE, UPDATE OF columns and DELETE,
+//     with an optional WHEN. A table's triggers run newest first, as
+//     SQLite's list of them does.
+//  2. NEW and OLD are tables of scope 0 of the body, found only by a
+//     qualified name (new.x, old.x, new.rowid); a bare name is the table of
+//     the statement it is in. NEW has no OLD, and DELETE no NEW, as in
+//     sqlite3.
+//  3. A step is an INSERT, UPDATE, DELETE or SELECT. It fires the triggers
+//     of the table it changes. A trigger is not entered again while it
+//     runs (recursive_triggers is off, and the engine has no pragma for
+//     it): the stack of the triggers being coded is what OP_Program's
+//     frames are, and a trigger on it is skipped where SQLite's OP_Program
+//     would not run it (vdbe.c, OP_Program).
+//  4. RAISE(IGNORE) jumps to the end of the row the trigger fired for, the
+//     jump OP_Program's P2 gives; RAISE(ABORT | FAIL | ROLLBACK, msg) halts
+//     with SQLITE_CONSTRAINT_TRIGGER and `msg`.
+//  5. The OR action of the statement that fires a trigger, if it has one,
+//     replaces the steps' own (codeTriggerProgram's orconf).
+//  6. The body's changes are not counted by changes() nor change the last
+//     insert rowid; they count toward total_changes (sqlite3VdbeFrameRestore).
+//
+// What fires where: INSERT fires BEFORE after the new row's values are made
+// and before any constraint is checked, AFTER once the row is in; UPDATE the
+// same around its row, and an UPSERT's DO UPDATE fires the UPDATE triggers
+// of its one row; DELETE fires BEFORE with the row still there and AFTER
+// when it is gone. REPLACE's deletes fire nothing (recursive_triggers off).
+
+import schema
+import parse
+import ops
+
+// Whether UPDATE OF trigger `tr` names a column in `names` (checkColumnOverlap).
+fn overlaps(tr: schema.Trigger, names: List<str>) -> bool:
+  list = tr.ast.kid(tr.node, 1)
+  if list < 0: return false
+  for c in tr.ast.kidsFrom(list, 0):
+    key = schema.foldName(tr.ast.name(c))
+    for n in names:
+      if n == key: return true
+  false
+
+// The triggers of `t` that fire at `time` (1 BEFORE, 2 AFTER) for `event` (1
+// DELETE, 2 INSERT, 3 UPDATE), newest first. An UPDATE OF trigger fires only
+// when the UPDATE sets one of its columns, by `names` (folded).
+fn triggersFor(
+  g: G
+  t: schema.Table
+  time: int
+  event: int
+  names: List<str>
+) -> List<schema.Trigger>:
+  mut out: List<schema.Trigger> = []
+  // A schema with no trigger, the common one, costs this test.
+  if g.s.triggers.length() == 0:
+    return out
+  all = schema.triggersOf(g.s, t)
+  let i = all.length()
+  while i > 0:
+    now i = i.sub(1, saturate)
+    tr = all.get(i) ?: continue
+    if tr.time != time: continue
+    if tr.event == event or (event == 3 and tr.event == 4 and overlaps(tr, names)): now out.push(tr)
+  out
+
+// The row of a table in registers, as a trigger's NEW or OLD.
+fn rowSource(name: str, t: schema.Table, regs: int) -> Source:
+  Source(
+    name: name
+    table: t
+    cursor: -1
+    regs: regs
+    aliased: true
+    late: false
+    enames: []
+    temp_view: false
+  )
+
+// The key a running trigger has on the stack: its database and its folded
+// name, as OP_Program's frame keys the trigger object, which a same-named
+// trigger of another database is not. The database is the trigger's own
+// (schema.Trigger.db). Every trigger the engine loads today is main's (db 0:
+// schema.triggers is main's, TEMP triggers are refused at CREATE, and no
+// write path reaches an attached database), so no statement can meet two
+// triggers of one name in different databases yet and no test can reach the
+// difference. A path that loads TEMP or attached triggers sets their `db`,
+// and this key then keeps them apart with no change here.
+fn triggerKey(tr: schema.Trigger) -> str:
+  tr.db.text() + ":" + schema.foldName(tr.name)
+
+fn onStack(g: G, tr: schema.Trigger) -> bool:
+  key = triggerKey(tr)
+  for n in g.trig_stack:
+    if n == key: return true
+  false
+
+// Codes `list`'s triggers for the row of `t` in registers: `new_regs` is the
+// NEW row, its rowid then its columns, or -1 for none; `old_regs` the same
+// for OLD. RAISE(IGNORE) jumps to `ignore`.
+fn fireTriggers(
+  mut g: G
+  t: schema.Table
+  list: List<schema.Trigger>
+  new_regs: int
+  old_regs: int
+  ignore: int
+) -> null | GenError:
+  for tr in list:
+    if onStack(g, tr): continue
+    expandTrigger(mut g, t, tr, new_regs, old_regs, ignore)!
+  null
+
+// One trigger's WHEN and steps, coded in line (codeRowTrigger).
+fn expandTrigger(
+  mut g: G
+  t: schema.Table
+  tr: schema.Trigger
+  new_regs: int
+  old_regs: int
+  ignore: int
+) -> null | GenError:
+  // sqlite3's SQLITE_MAX_TRIGGER_DEPTH, which OP_Program checks as it runs.
+  if g.trig_stack.length() >= 1000:
+    return fail("too many levels of trigger recursion")
+  // The bound of this port: a body coded in line at each place it fires.
+  now g.trig_count = g.trig_count.add(1, saturate)
+  if g.trig_count > 4000:
+    return fail("too many trigger bodies in one statement (more than 4000 coded in line)")
+  // A trigger's own errors, as the engine words a refusal of its steps.
+  mayAbort(mut g)
+  multiWrite(mut g)
+  saved_ast = g.ast
+  saved_scopes = g.scopes
+  saved_withs = g.withs
+  saved_active = g.trig_active
+  saved_ignore = g.trig_ignore
+  saved_orconf = g.trig_orconf
+  saved_cur = g.cur_orconf
+  saved_ref = g.ref_depth
+  saved_reach = g.type_reach
+  saved_ddl = g.ddl
+  saved_self = g.self_ref
+  start = addr(g)
+  mut st = g.trig_stack
+  now g.trig_stack = []
+  now st.push(triggerKey(tr))
+  now g.trig_stack = st
+  setAst(mut g, dropLagFrames(tr.ast))
+  now g.withs = []
+  now g.scopes = []
+  now g.ddl = false
+  now g.self_ref = 0
+  mut rows: List<Source> = []
+  if new_regs >= 0: now rows.push(rowSource("new", t, new_regs))
+  if old_regs >= 0: now rows.push(rowSource("old", t, old_regs))
+  pushScope(mut g, rows)
+  now g.trig_active = true
+  now g.trig_ignore = ignore
+  // The steps use the firing statement's OR action when it has one.
+  now g.trig_orconf = saved_cur
+  end = newLabel(mut g)
+  when = tr.ast.kid(tr.node, 3)
+  if when >= 0:
+    prepExpr(g, when)!
+    ifFalse(mut g, when, end, true)!
+  for step in tr.ast.kidsFrom(tr.ast.kid(tr.node, 4), 0):
+    triggerStep(mut g, step)!
+  place(mut g, end)
+  setAst(mut g, saved_ast)
+  now g.scopes = saved_scopes
+  now g.withs = saved_withs
+  now g.trig_active = saved_active
+  now g.trig_ignore = saved_ignore
+  now g.trig_orconf = saved_orconf
+  now g.cur_orconf = saved_cur
+  now g.ref_depth = saved_ref
+  now g.type_reach = saved_reach
+  now g.ddl = saved_ddl
+  now g.self_ref = saved_self
+  mut after = g.trig_stack
+  now g.trig_stack = []
+  now after.pop()
+  now g.trig_stack = after
+  uncounted(mut g, start)
+  null
+
+// One step of a trigger's body (codeTriggerProgram).
+fn triggerStep(mut g: G, step: int) -> null | GenError:
+  k = g.ast.kind(step)
+  if k == parse.nkInsert(): return insertStatement(mut g, step)
+  if k == parse.nkUpdate(): return updateStatement(mut g, step)
+  if k == parse.nkDelete(): return deleteStatement(mut g, step)
+  // A SELECT is coded and its rows dropped (SRT_Discard).
+  prepSelect(g, step)!
+  width = selectWidth(mut g, step)!
+  eph = newCursor(mut g)
+  op(mut g, ops.opOpenEphemeral(), eph, width, 0)
+  selectInto(mut g, step, DestTable(cursor: eph))
+
+// The OR action a step runs under: the firing statement's, if it wrote one,
+// else the step's own, as written (0 for none).
+fn stepOrconf(g: G, written: int) -> int:
+  if g.trig_active and g.trig_orconf != 0: return g.trig_orconf
+  written
+
+// The ops from `from` on count toward total_changes but not changes(), and
+// do not set the last insert rowid: what a trigger's body changes.
+fn uncounted(mut g: G, from: int):
+  mut c = g.code
+  now g.code = []
+  let i = from
+  while i < c.length():
+    o = c.get(i) ?: break
+    if o.code == ops.opInsert():
+      p5 = o.p5.bitAnd(-4).bitOr(if o.p5.bitAnd(1) != 0: ops.triggerChange() else: 0)
+      put(mut c, i, ops.Op(code: o.code, p1: o.p1, p2: o.p2, p3: o.p3, p4: o.p4, p5: p5))
+    elif o.code == ops.opDelete():
+      p5 = o.p5.bitAnd(-2).bitOr(if o.p5.bitAnd(1) != 0: ops.triggerChange() else: 0)
+      put(mut c, i, ops.Op(code: o.code, p1: o.p1, p2: o.p2, p3: o.p3, p4: o.p4, p5: p5))
+    elif o.code == ops.opClear() and o.p3 == 1:
+      put(mut c, i, ops.Op(code: o.code, p1: o.p1, p2: o.p2, p3: 2, p4: o.p4, p5: o.p5))
+    now i = i.add(1, saturate)
+  now g.code = c
+
+// RAISE (sqlite3ExprCodeTarget, TK_RAISE).
+fn raiseExpr(mut g: G, e: int) -> null | GenError:
+  ast = g.ast
+  if not g.trig_active: return fail("RAISE() may only be used within a trigger-program")
+  kind = ast.flags(e)
+  if kind == 1:
+    op(mut g, ops.opGoto(), 0, g.trig_ignore, 0)
+    return null
+  action = if kind == 2:
+    parse.conflictRollback()
+  elif kind == 3:
+    parse.conflictAbort()
+  else:
+    parse.conflictFail()
+  if action == parse.conflictAbort(): mayAbort(mut g)
+  message = ast.kid(e, 0)
+  if ast.kind(message) == parse.nkString():
+    emit(mut g, ops.opHalt(), 1811, action, 0, ops.P4Str(v: parse.dequote(ast.span(message))), 0)
+    return null
+  reg = exprReg(mut g, message)!
+  emit(mut g, ops.opHalt(), 1811, action, reg, ops.NoP4(), 0)
+  null
+
+// The firing of `before` triggers of `t` for an INSERT's new row
+// (insert.c, "Run the BEFORE ... triggers"): NEW is a copy of the row's
+// values with their affinities, its rowid -1 where none is given yet, since
+// the row is not in the table. `rowid` holds the rowid as given (or NULL),
+// `cols` the column values, as insertRow has them.
+fn beforeInsert(
+  mut g: G
+  t: schema.Table
+  list: List<schema.Trigger>
+  rowid: int
+  has_rowid: bool
+  cols: int
+  ignore: int
+) -> null | GenError:
+  if list.length() == 0: return null
+  ncols = t.columns.length()
+  view = newRegs(mut g, ncols.add(1, saturate))
+  if has_rowid:
+    op(mut g, ops.opSCopy(), rowid, view, 0)
+    given = newLabel(mut g)
+    op(mut g, ops.opNotNull(), view, given, 0)
+    op(mut g, ops.opInteger(), -1, view, 0)
+    place(mut g, given)
+    op(mut g, ops.opMustBeInt(), view, 0, 0)
+    mayAbort(mut g)
+  else:
+    op(mut g, ops.opInteger(), -1, view, 0)
+  if ncols > 0: op(mut g, ops.opCopy(), cols, view.add(1, saturate), ncols.sub(1, saturate))
+  computeGenerated(mut g, t, view.add(1, saturate))!
+  tableAffinity(mut g, t, view.add(1, saturate), false)
+  fireTriggers(mut g, t, list, view, -1, ignore)

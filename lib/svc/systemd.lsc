@@ -1,0 +1,460 @@
+// systemd: user units (`systemctl --user`), a `.service` for each job and a
+// `.timer` beside it for a schedule.
+
+// The properties `status` reads with `systemctl --user show`.
+fn showProperties() -> List<str>:
+  ["LoadState", "ActiveState", "SubState", "MainPID", "ExecMainCode", "ExecMainStatus"]
+
+fn systemctl[proc](m: Systemd, args: List<str>) -> ProcessOutput | IoError:
+  vars = [
+    "XDG_RUNTIME_DIR=" + m.runtime_dir,
+    "DBUS_SESSION_BUS_ADDRESS=unix:path=" + m.runtime_dir + "/bus"
+    "LC_ALL=C"
+    "SYSTEMD_PAGER="
+    "SYSTEMD_COLORS=0"
+  ]
+  await run(m.tool, ["--user"].concat(args), vars, m.timeout_ms)
+
+// `systemctl --user args`, which must exit 0.
+fn systemctlOk[proc](m: Systemd, args: List<str>) -> null | IoError:
+  out <= systemctl(m, args)
+  o = out!
+  if o.status != 0: return failed(m.tool, ["--user"].concat(args), o)
+  null
+
+// `systemctl --user args`, whose exit status does not matter: stopping or
+// disabling a unit that is not there fails, which is fine. Only an error
+// that kept it from running counts; `quiesce` checks the outcome instead.
+fn systemctlAny[proc](m: Systemd, args: List<str>) -> null | IoError:
+  out <= systemctl(m, args)
+  out!
+  null
+
+// Stops and disables `unit`, and checks that it is so: systemd's own
+// answer to `stop` or `disable` of a unit that is not there differs from
+// version to version, so the exit status is not what counts, the state
+// afterwards is. A unit still active or still enabled is an IoError.
+fn quiesce[proc](m: Systemd, unit: str) -> null | IoError:
+  await systemctlAny(m, ["stop", unit])!
+  await systemctlAny(m, ["disable", unit])!
+  args = ["show", unit, "--property=ActiveState,UnitFileState"]
+  out <= systemctl(m, args)
+  o = out!
+  if o.status != 0: return failed(m.tool, ["--user"].concat(args), o)
+  let active: str | null = null
+  let file_state: str | null = null
+  for line in o.stdout.textLossy().split("\n"):
+    if v := line.stripPrefix("ActiveState="): now active = v
+    if v := line.stripPrefix("UnitFileState="): now file_state = v
+  a = active ?: return OtherIoError(message: f'systemctl --user show ${unit}: no ActiveState line')
+  f = (
+    file_state
+    ?: return OtherIoError(message: f'systemctl --user show ${unit}: no UnitFileState line')
+  )
+  if a != "inactive" and a != "failed":
+    return OtherIoError(message: f'${unit} is still ${a} after systemctl --user stop')
+  if f.startsWith("enabled"):
+    return OtherIoError(message: f'${unit} is still ${f} after systemctl --user disable')
+  null
+
+// An IoError when `<label>.timer` or `<label>.service` is masked, which
+// `install` and `remove` check before they stop, write or delete
+// anything: a mask is someone's stop. `systemctl --user is-enabled` reads
+// the unit files on disk, so it says `masked` for a link to /dev/null in
+// `dir` even before a daemon-reload, and `masked-runtime` for one under
+// /run (`systemctl --user mask --runtime`); the package holds no
+// `fs.read` to read the link itself. Its exit status does not count (it
+// is 1 for a masked unit and for one that is not there). `dir`, the user
+// config folder, outranks /run: while a unit file of that name is in
+// `dir`, a runtime mask does not apply and `is-enabled` says the file's
+// state (`disabled`, say), so it says `masked-runtime` only when `dir`
+// holds no such file (seen on systemd 255).
+// `install` refuses both kinds (`runtime_too`): it would write the unit
+// over the link in `dir`, or into `dir` above the /run link, and either
+// way lift the stop. `remove` refuses only `masked`: deleting the link in
+// `dir` would lift that mask, but stop, disable and the deletes in `dir`
+// leave the /run link, and the unit reads `masked-runtime` after (the
+// same run), so a runtime mask outlives it. `doing` is what the
+// caller would do to the mask, as "install will not write over it". The
+// refusal names the command that lifts that kind of mask: plain
+// `unmask` changes `dir`, and `unmask --runtime` changes /run.
+fn refuseMasked[proc](m: Systemd, label: str, doing: str, runtime_too: bool) -> null | IoError:
+  for unit in [label + ".timer", label + ".service"]:
+    out <= systemctl(m, ["is-enabled", unit])
+    said = out!.stdout.textLossy().trim()
+    runtime = said.startsWith("masked-runtime")
+    if said.startsWith("masked") and (runtime_too or not runtime):
+      unmask = if runtime: "unmask --runtime" else: "unmask"
+      return OtherIoError(
+        message: f'${unit} is masked (systemctl --user is-enabled says ${said}): a mask is a stop someone set, so ${doing}; unmask it first with systemctl --user ${unmask} ${unit}'
+      )
+  null
+
+fn scheduled(spec: Spec) -> bool:
+  spec.every_s != null or spec.calendar.length() > 0
+
+fn timerPath(m: Systemd, label: str) -> str:
+  m.dir + "/" + label + ".timer"
+
+// `text` with each `%` doubled, so systemd reads no specifier in it.
+fn noSpecifiers(text: str) -> str:
+  text.replace("%", "%%")
+
+// `word` as one word of a command line in a unit file: in double quotes,
+// with `\` and `"` escaped and `%` doubled, so systemd expands no
+// specifier. `$` stays single: the command line starts with `:`, which
+// turns off systemd's variable expansion for every word, argv[0]
+// included (with `$$` doubled instead, systemd 255 still expands argv[0]
+// and looks for the program under a `$$` name).
+fn quotedWord(word: str) -> str:
+  "\"" + noSpecifiers(word.replace("\\", "\\\\").replace("\"", "\\\"")) + "\""
+
+// `NAME=value` as one `Environment=` assignment, in double quotes.
+fn quotedAssignment(name: str, value: str) -> str:
+  "\"" + noSpecifiers((name + "=" + value).replace("\\", "\\\\").replace("\"", "\\\"")) + "\""
+
+// The `.service` unit `install` writes for `spec`.
+pub fn serviceUnit(spec: Spec) -> str:
+  mut lines: List<str> = ["# Written by lsc/svc's install; its remove deletes it.", "[Unit]"]
+  now lines.push("Description=" + spec.label)
+  if spec.keep_alive: now lines.push("StartLimitIntervalSec=0")
+  now lines.push("")
+  now lines.push("[Service]")
+  now lines.push(if spec.keep_alive: "Type=simple" else: "Type=oneshot")
+  mut words: List<str> = [quotedWord(spec.program)]
+  for a in spec.args:
+    now words.push(quotedWord(a))
+  now lines.push("ExecStart=:" + words.join(" "))
+  if p := spec.working_dir: now lines.push("WorkingDirectory=" + noSpecifiers(p))
+  for (name, value) in spec.environment:
+    now lines.push("Environment=" + quotedAssignment(name, value))
+  for name in spec.credentials:
+    now lines.push("ImportCredential=" + name)
+  if p := spec.stdout: now lines.push("StandardOutput=append:" + noSpecifiers(p))
+  if p := spec.stderr: now lines.push("StandardError=append:" + noSpecifiers(p))
+  if n := spec.nice: now lines.push("Nice=" + n.text())
+  if spec.low_priority_io: now lines.push("IOSchedulingClass=idle")
+  if n := spec.max_run_s: now lines.push("TimeoutStartSec=" + n.text() + "s")
+  if spec.keep_alive:
+    now lines.push("Restart=always")
+    now lines.push("RestartSec=" + (spec.restart_wait_s ?: 10).text() + "s")
+  if spec.keep_alive or (spec.run_at_load and not scheduled(spec)):
+    now lines.push("")
+    now lines.push("[Install]")
+    now lines.push("WantedBy=default.target")
+  lines.join("\n") + "\n"
+
+// The `.timer` unit `install` writes beside the service for a scheduled
+// `spec`, or null for one with no schedule.
+pub fn timerUnit(spec: Spec) -> str | null:
+  if not scheduled(spec): return null
+  mut lines: List<str> = ["# Written by lsc/svc's install; its remove deletes it.", "[Unit]"]
+  now lines.push("Description=" + spec.label + " (schedule)")
+  now lines.push("")
+  now lines.push("[Timer]")
+  // No `OnActiveSec=`: on systemd 255 each `systemctl --user daemon-reload`
+  // re-arms it, so `OnActiveSec=1s` ran the job again on every reload (a
+  // worktree-clean job, every 13 to 33 minutes instead of hourly), and
+  // `OnActiveSec=<every_s>` never fired where the user manager reloads
+  // often, each reload moving its first elapse later (a disk-space job).
+  // `OnBootSec=` is fixed at boot, so a reload doesn't move it; one already
+  // past when the timer starts elapses at once (systemd.timer(5)), and not
+  // again on a reload.
+  if n := spec.every_s:
+    // An interval job's first run is at install: `install` starts it,
+    // which anchors `OnUnitActiveSec` even where the timer's own
+    // `OnBootSec` is still to come. Where that is past, the timer elapses
+    // at once as well, and the two starts are usually one run; a job that
+    // ends before install's start arrives runs twice, once. After a
+    // reboot, a `run_at_load` job runs at once (`OnBootSec=1s`), as
+    // launchd's RunAtLoad does at load; any other runs at boot + every_s.
+    // Then every_s after each run.
+    boot = if spec.run_at_load: 1 else: n
+    now lines.push("OnBootSec=" + boot.text() + "s")
+    now lines.push("OnUnitActiveSec=" + n.text() + "s")
+  elif spec.run_at_load:
+    // A calendar job run at load: once when the timer starts (install,
+    // or a boot), as `OnBootSec=1s` is past by then.
+    now lines.push("OnBootSec=1s")
+  zone = if z := spec.time_zone: " " + z else: ""
+  for c in spec.calendar:
+    now lines.push("OnCalendar=" + calendarText(c) + zone)
+  now lines.push("AccuracySec=1s")
+  if n := spec.jitter_s: now lines.push("RandomizedDelaySec=" + n.text() + "s")
+  if spec.catch_up: now lines.push("Persistent=true")
+  now lines.push("Unit=" + spec.label + ".service")
+  now lines.push("")
+  now lines.push("[Install]")
+  now lines.push("WantedBy=timers.target")
+  lines.join("\n") + "\n"
+
+// `c` as systemd's `OnCalendar` writes it: `Mon *-*-* 09:17:00`.
+fn calendarText(c: Calendar) -> str:
+  days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+  day_name = if w := c.weekday: (days.get(w) ?: "Sun") + " " else: ""
+  day_name +
+  "*-" +
+  twoDigits(c.month) +
+  "-" +
+  twoDigits(c.day) +
+  " " +
+  twoDigits(c.hour) +
+  ":" +
+  twoDigits(c.minute) +
+  ":00"
+
+fn twoDigits(n: int | null) -> str:
+  if v := n:
+    if v < 10: return "0" + v.text()
+    return v.text()
+  "*"
+
+fn installSystemd[proc, fs.write](m: Systemd, spec: Spec) -> null | IoError:
+  service_unit = spec.label + ".service"
+  timer_unit = spec.label + ".timer"
+  await makeDir(m.dir)!
+  // Each failure after the first stop says what it left behind, as the
+  // hand-written installers' errors did; systemctl's words alone would
+  // leave a caller thinking the old job still runs. The sentence fits the
+  // step that failed.
+  //
+  // An older copy stops first, as launchd's bootout stops one, and what it
+  // enabled (a timer, or the service at login) is disabled while its files
+  // are still there, so it stays off unless this one enables it again. A
+  // stop or disable that fails may have stopped one unit and not the other.
+  stopped <= stopBoth(m, timer_unit, service_unit)
+  if stopped is IoError:
+    return withLeft(
+      stopped
+      f'${spec.label} may be partly stopped now: check `systemctl --user status ${service_unit}`, then run its install again'
+    )
+  // Once both old units are stopped and disabled, a failed step leaves the
+  // job down (and its timer, if it had one, maybe deleted).
+  written <= writeAndReload(m, spec)
+  if written is IoError:
+    return withLeft(written, f'${spec.label} is stopped and disabled now: run its install again')
+  // An enable that took and a start that failed leave it enabled but not
+  // running.
+  on <= enableAndStart(m, spec, timer_unit, service_unit)
+  if on is IoError: return withLeft(on, f'${spec.label} is not running now: run its install again')
+  null
+
+// `e`'s message, then what the failed install left behind.
+fn withLeft(e: IoError, left: str) -> IoError:
+  OtherIoError(message: e.message + "; " + left)
+
+fn stopBoth[proc](m: Systemd, timer_unit: str, service_unit: str) -> null | IoError:
+  await quiesce(m, timer_unit)!
+  await quiesce(m, service_unit)!
+  null
+
+fn writeAndReload[proc, fs.write](m: Systemd, spec: Spec) -> null | IoError:
+  await fs.writeAtomic(pathOf(m, spec.label), serviceUnit(spec), mode: fileMode(spec))!
+  if t := timerUnit(spec):
+    await fs.writeAtomic(timerPath(m, spec.label), t, mode: 0o644)!
+  else:
+    await removeIfThere(timerPath(m, spec.label))!
+  await systemctlOk(m, ["daemon-reload"])!
+  null
+
+fn enableAndStart[proc](
+  m: Systemd
+  spec: Spec
+  timer_unit: str
+  service_unit: str
+) -> null | IoError:
+  if scheduled(spec):
+    await systemctlOk(m, ["enable", "--now", timer_unit])!
+    // An interval job's first run, at install, which anchors its timer's
+    // `OnUnitActiveSec` (`timerUnit`). A calendar job keeps its schedule.
+    if spec.every_s != null:
+      await systemctlOk(m, ["--no-block", "start", service_unit])!
+  elif spec.keep_alive:
+    await systemctlOk(m, ["enable", "--now", service_unit])!
+  elif spec.run_at_load:
+    await systemctlOk(m, ["enable", service_unit])!
+    await systemctlOk(m, ["--no-block", "start", service_unit])!
+  null
+
+fn removeSystemd[proc, fs.write](m: Systemd, label: str) -> null | IoError:
+  service_unit = label + ".service"
+  timer_unit = label + ".timer"
+  await quiesce(m, timer_unit)!
+  await quiesce(m, service_unit)!
+  // Under a grant of ~/.config (grantOf) a units folder that isn't there
+  // can't be told from a refusal by fs.remove, so it is made first, as
+  // install makes it: then a file that isn't there is nothing to delete.
+  await makeDir(m.dir)!
+  await removeIfThere(timerPath(m, label))!
+  await removeIfThere(pathOf(m, label))!
+  await systemctlOk(m, ["daemon-reload"])!
+  await systemctlAny(m, ["reset-failed", service_unit])!
+  left <= statusSystemd(m, label)
+  l = left!
+  if l.running:
+    return OtherIoError(
+      message: f'${service_unit} still runs after systemctl --user stop: ${l.state}'
+    )
+  null
+
+fn statusSystemd[proc](m: Systemd, label: str) -> Status | IoError:
+  args = ["show", label + ".service", "--property=" + showProperties().join(",")]
+  out <= systemctl(m, args)
+  o = out!
+  if o.status != 0: return failed(m.tool, ["--user"].concat(args), o)
+  text = o.stdout.text()
+  if text is Utf8Error:
+    return OtherIoError(message: f'systemctl --user show ${label}.service: its answer is not UTF-8')
+  readSystemdShow(label, text)
+
+fn kickSystemd[proc](m: Systemd, label: str) -> null | IoError:
+  await systemctlOk(m, ["--no-block", "restart", label + ".service"])!
+  null
+
+// What `start` reads of a unit at each step, from one `systemctl show`:
+// its Status, its `ActiveState`, and its `InvocationID`, the id systemd
+// gives each run when it starts ("" before the first).
+struct UnitRun:
+  status: Status
+  active: str
+  invocation: str
+
+fn showRun[proc](m: Systemd, label: str) -> UnitRun | IoError:
+  props = showProperties().concat(["InvocationID"])
+  args = ["show", label + ".service", "--property=" + props.join(",")]
+  out <= systemctl(m, args)
+  o = out!
+  if o.status != 0: return failed(m.tool, ["--user"].concat(args), o)
+  text = o.stdout.text()
+  if text is Utf8Error:
+    return OtherIoError(message: f'systemctl --user show ${label}.service: its answer is not UTF-8')
+  readSystemdRun(label, text)
+
+// The UnitRun in `text`, what `systemctl --user show <label>.service`
+// printed for the Status's properties and `InvocationID`, read as
+// `readSystemdShow` reads them. An `InvocationID` that is missing, given
+// twice, or neither empty nor 32 hex digits is an IoError naming it.
+fn readSystemdRun(label: str, text: str) -> UnitRun | IoError:
+  props = showProperties().concat(["InvocationID"])
+  got = readShowLines(label, text, props)!
+  id = got.get("InvocationID") ?: ""
+  if id != "" and not isHexId(id):
+    return showUnreadable(label, 0, "InvocationID=" + id, "InvocationID is not 32 hex digits")
+  UnitRun(status: statusOf(label, got)!, active: got.get("ActiveState") ?: "", invocation: id)
+
+fn isHexId(id: str) -> bool:
+  b = id.bytes()
+  if b.length() != 32: return false
+  for c in b:
+    if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)): return false
+  true
+
+// Whether a unit in `active` (its `ActiveState`) runs nothing now: a
+// oneshot run has ended, as has one that failed.
+fn runEnded(active: str) -> bool:
+  active == "inactive" or active == "failed"
+
+fn startSystemd[proc, clock](
+  m: Systemd
+  label: str
+  timeout_ms: int in 1..604800000
+) -> Status | IoError:
+  deadline = clock.monoMs().add(timeout_ms, saturate)
+  unit = label + ".service"
+  let wait_ms = first_wait_ms
+  let seen <= showRun(m, label)!
+  // A run already going may have read what the caller has since changed:
+  // let it end, then start one of our own.
+  while not runEnded(seen.active):
+    if clock.monoMs() >= deadline:
+      return startTimedOut(label, timeout_ms, "the run already going", runText(seen))
+    now wait_ms <= nap(wait_ms, deadline)
+    now seen <= showRun(m, label)!
+  before = seen.invocation
+  await systemctlOk(m, ["--no-block", "start", unit])!
+  now wait_ms = first_wait_ms
+  now seen <= showRun(m, label)!
+  // A new id says a run began after the read above; ended, it is done.
+  while seen.invocation == before or not runEnded(seen.active):
+    if clock.monoMs() >= deadline:
+      return startTimedOut(label, timeout_ms, "the run it started", runText(seen))
+    now wait_ms <= nap(wait_ms, deadline)
+    now seen <= showRun(m, label)!
+  seen.status
+
+fn runText(r: UnitRun) -> str:
+  id = if r.invocation == "": "none" else: r.invocation
+  f'${r.status.state}, InvocationID ${id}'
+
+// The Status in `text`, what `systemctl --user show <label>.service
+// --property=LoadState,ActiveState,SubState,MainPID,ExecMainCode,ExecMainStatus`
+// printed: `Name=value` lines. A property missing or given twice, a line
+// that is not `Name=value`, or a number that does not read is an IoError
+// naming the line. `last_exit` is ExecMainStatus when ExecMainCode is 1
+// (CLD_EXITED), else null: 0 is "has not exited", 2 and 3 a signal.
+pub fn readSystemdShow(label: str, text: str) -> Status | IoError:
+  got = readShowLines(label, text, showProperties())!
+  statusOf(label, got)
+
+// The values of `props` in `show`'s `Name=value` lines, each exactly once;
+// lines of other properties are skipped.
+fn readShowLines(label: str, text: str, props: List<str>) -> Map<str, str> | IoError:
+  mut got = Map<str, str>()
+  let n = 0
+  for line in text.split("\n"):
+    now n = n.add(1, saturate)
+    if line == "": continue
+    pair = line.cut("=") ?: return showUnreadable(label, n, line, "not Name=value")
+    (key, value) = pair
+    if not props.contains(key): continue
+    if got.has(key): return showUnreadable(label, n, line, "a second " + key)
+    now got[key] = value
+  for key in props:
+    if not got.has(key): return showUnreadable(label, 0, "", "no " + key + " line")
+  got
+
+// The Status in `got`, the values of `showProperties()`.
+fn statusOf(label: str, got: Map<str, str>) -> Status | IoError:
+  for key in ["LoadState", "ActiveState", "SubState"]:
+    if (got.get(key) ?: "") == "": return showUnreadable(label, 0, key + "=", key + " is empty")
+  load = got.get("LoadState") ?: ""
+  active = got.get("ActiveState") ?: ""
+  sub = got.get("SubState") ?: ""
+  main_pid = int.parse(got.get("MainPID") ?: "")
+  if not (main_pid is int) or main_pid < 0:
+    return showUnreadable(
+      label
+      0,
+      "MainPID=" + (got.get("MainPID") ?: "")
+      "MainPID is not a process id"
+    )
+  code = int.parse(got.get("ExecMainCode") ?: "")
+  if not (code is int):
+    return showUnreadable(
+      label
+      0,
+      "ExecMainCode=" + (got.get("ExecMainCode") ?: "")
+      "ExecMainCode is not a number"
+    )
+  exit_status = int.parse(got.get("ExecMainStatus") ?: "")
+  if not (exit_status is int):
+    return showUnreadable(
+      label
+      0,
+      "ExecMainStatus=" + (got.get("ExecMainStatus") ?: "")
+      "ExecMainStatus is not a number"
+    )
+  loaded = load == "loaded"
+  Status(
+    label: label
+    loaded: loaded
+    running: main_pid > 0
+    state: if loaded or main_pid > 0: active + " (" + sub + ")" else: ""
+    pid: if main_pid > 0: main_pid else: null
+    last_exit: if code == 1: exit_status else: null
+    runs: null
+  )
+
+fn showUnreadable(label: str, n: int, line: str, why: str) -> IoError:
+  where = if n == 0: (if line == "": "" else: f' "${line}":') else: f' line ${n}, "${line}":'
+  OtherIoError(message: f'systemctl --user show ${label}.service:${where} ${why}')

@@ -1,0 +1,221 @@
+// The values an IN loops over or tests (sqlite3FindInIndex). A list's
+// values, and the rows of most queries, go into an ephemeral index
+// (IN_INDEX_EPH). A query that is only a column of one table is read where
+// it is (isCandidateForInOpt): its rowids (IN_INDEX_ROWID), or an index on
+// the column (IN_INDEX_INDEX_ASC or _DESC). A loop (IN_INDEX_LOOP) takes
+// only a UNIQUE index, since it must see each value once; a membership test
+// (IN_INDEX_MEMBERSHIP, expr.lsc's inQuery) takes any.
+//
+// Not here yet: a row value's IN, and a WITHOUT ROWID table's indexes.
+
+import schema
+import parse
+import value
+import ops
+import parse.{Ast}
+
+// Where an IN loop's values are: a cursor, read by its rowid or its first
+// column, whose order is descending when `desc`.
+struct InSource:
+  cursor: int
+  rowid: bool
+  desc: bool
+
+fn inLoopSource(mut g: G, a: ATerm) -> InSource | GenError:
+  if a.sel < 0: return InSource(cursor: inValues(mut g, a)!, rowid: false, desc: false)
+  x = a.lhs
+  cand = inCandidate(mut g, a.sel)
+  if cand is InCandidate:
+    found = inOpen(mut g, x, cand, true)!
+    if found is InSource: return found
+  // The query is planned as if it ran once (nQueryLoop is 0).
+  saved = g.query_loop
+  now g.query_loop = 0
+  x_aff = exprAffinity(mut g, x)
+  x_coll = exprCollation(mut g, x)!
+  filled = inSetFill(mut g, a.sel, x_aff, x_coll, false)
+  now g.query_loop = saved
+  InSource(cursor: filled!.cursor, rowid: false, desc: false)
+
+// A query that is a table's columns and nothing more: no WITH, compound,
+// WHERE, GROUP BY, HAVING, aggregate or LIMIT; one table in FROM, not a
+// view or a query; each result a column of that table; and no ORDER BY term
+// that names an outer column, so that the query reads no outer row.
+// `columns` gives each result's column, -1 for the rowid and the INTEGER
+// PRIMARY KEY.
+struct InCandidate:
+  table: schema.Table
+  columns: List<int>
+
+fn inCandidate(mut g: G, sel: int) -> InCandidate | null:
+  ast = g.ast
+  if ast.kid(sel, 0) >= 0: return null
+  core = ast.kid(sel, 1)
+  if ast.kind(core) != parse.nkSelectCore(): return null
+  if (
+    ast.kid(core, 2) >= 0
+    or ast.kid(core, 3) >= 0
+    or ast.kid(core, 4) >= 0
+    or ast.kid(core, 7) >= 0
+  ):
+    return null
+  order = ast.kid(core, 6)
+  if order >= 0 and hasAgg(g, order): return null
+  from = ast.kid(core, 1)
+  if from < 0 or ast.count(from) != 1: return null
+  item = ast.kid(from, 0)
+  if ast.kind(item) != parse.nkTableRef(): return null
+  db = ast.kid(item, 0)
+  name = ast.name(ast.kid(item, 1))
+  main_view = g.views.length() > 0 and not g.view_temp
+  in_db = if db >= 0: schema.foldName(ast.name(db)) elif main_view: "main" else: ""
+  found = if:
+    | in_db == "temp": schema.findTemp(g.s, name)
+    | in_db == "main": schema.findMain(g.s, name)
+    | in_db == "": schema.findTable(g.s, name)
+    | else: null
+  t = found ?: return null
+  if schema.isView(t) or t.root < 1 or t.without_rowid: return null
+  alias = ast.kid(item, 2)
+  src = Source(
+    name: if alias >= 0: ast.name(alias) else: name
+    table: t
+    cursor: -1
+    regs: -1
+    aliased: alias >= 0
+    late: false
+    enames: []
+    temp_view: false
+  )
+  mut cols: List<int> = []
+  let ok = true
+  saved_ref = g.ref_depth
+  pushScope(mut g, [src])
+  d = depth(g)
+  for rc in ast.kidsFrom(ast.kid(core, 0), 0):
+    if ast.kind(rc) == parse.nkStar():
+      let c = 0
+      for col in t.columns:
+        now cols.push(if c == t.rowid_alias: -1 else: c)
+        now c = c.add(1, saturate)
+      continue
+    e = ast.kid(rc, 0)
+    if ast.kind(e) != parse.nkColumn():
+      now ok = false
+      break
+    r = lookupName(mut g, e)
+    if r is ColRef and r.depth == d:
+      now cols.push(if r.column == t.rowid_alias: -1 else: r.column)
+    else:
+      now ok = false
+      break
+  if ok and order >= 0:
+    mut aliases: List<str> = []
+    for rc in ast.kidsFrom(ast.kid(core, 0), 0):
+      if ast.kind(rc) == parse.nkResultColumn() and ast.kid(rc, 1) >= 0:
+        now aliases.push(schema.foldName(ast.name(ast.kid(rc, 1))))
+    outer = orderReadsOuter(mut g, order, d, aliases)
+    if outer: now ok = false
+  popScope(mut g)
+  now g.ref_depth = saved_ref
+  if not ok or cols.length() != 1: return null
+  InCandidate(table: t, columns: cols)
+
+// Whether an ORDER BY names a column of an enclosing query, which makes the
+// IN correlated (EP_VarSelect, which isCandidateForInOpt refuses). An
+// unqualified name that is one of the query's `aliases` is that result,
+// or the table's column, never an outer one (lookupName's NC_UEList). A
+// subquery with a FROM of its own counts as reading one when it names any
+// column, as its names are not looked up here.
+fn orderReadsOuter(mut g: G, i: int, d: int, aliases: List<str>) -> bool:
+  ast = g.ast
+  k = ast.kind(i)
+  if k == parse.nkColumn():
+    if ast.count(i) == 1:
+      key = schema.foldName(ast.name(ast.kid(i, 0)))
+      for a in aliases:
+        if a == key: return false
+    r = lookupName(mut g, i)
+    if r is ColRef: return r.depth < d
+    // An outer query's alias, which the engine refuses, or no such name:
+    // the IN query's own coding gives the error.
+    return true
+  if isSubquery(k) and holdsKind(ast, i, parse.nkFrom()): return holdsKind(ast, i, parse.nkColumn())
+  for c in ast.kidsFrom(i, 0):
+    if c < 0: continue
+    found = orderReadsOuter(mut g, c, d, aliases)
+    if found: return true
+  false
+
+// Whether node `i`, or a node under it, is of kind `kind`.
+fn holdsKind(ast: Ast, i: int, kind: int) -> bool:
+  if ast.kind(i) == kind: return true
+  for c in ast.kidsFrom(i, 0):
+    if c >= 0 and holdsKind(ast, c, kind): return true
+  false
+
+// The affinity of a candidate's column; the rowid's is INTEGER.
+fn inColumnAffinity(cand: InCandidate) -> int:
+  c = cand.table.columns.get(cand.columns.get(0) ?: -1)
+  if c is schema.Column: return c.affinity
+  value.affInteger()
+
+// Whether comparing `x` with column `col` of `t` takes the column's own
+// affinity, or none, so that the column's entries need no conversion.
+fn inAffinityOk(mut g: G, x: int, t: schema.Table, col: int) -> bool:
+  idx_aff = (t.columns.get(col) ?: return false).affinity
+  cmp = pairAffinity(exprAffinity(mut g, x), idx_aff)
+  if cmp == value.affBlob() or cmp == value.affText(): return true
+  idx_aff >= value.affNumeric()
+
+// The cursor on the rowids or an index of a candidate's table, opened
+// once, that holds the values x is compared with; null where no index
+// fits. `unique`: for a loop.
+fn inOpen(mut g: G, x: int, cand: InCandidate, unique: bool) -> InSource | null | GenError:
+  t = cand.table
+  col = cand.columns.get(0) ?: -1
+  db = if schema.isTempSchema(t): 1 else: 0
+  if col < 0:
+    cur = newCursor(mut g)
+    built = newLabel(mut g)
+    once_n = newOnce(mut g)
+    op(mut g, ops.opOnce(), once_n, built, 0)
+    emit(mut g, ops.opOpenRead(), cur, t.root, db, ops.P4Int(v: t.columns.length()), 0)
+    explainLine(mut g, false, f'USING ROWID SEARCH ON TABLE ${t.name} FOR IN-OPERATOR')
+    place(mut g, built)
+    return InSource(cursor: cur, rowid: true, desc: false)
+  aff_ok = inAffinityOk(mut g, x, t, col)
+  if not aff_ok: return null
+  ix = inIndex(mut g, x, t, col, unique)!
+  if ix is schema.Index:
+    cur = newCursor(mut g)
+    built = newLabel(mut g)
+    once_n = newOnce(mut g)
+    op(mut g, ops.opOnce(), once_n, built, 0)
+    explainLine(mut g, false, f'USING INDEX ${ix.name} FOR IN-OPERATOR')
+    emit(mut g, ops.opOpenRead(), cur, ix.root, db, ops.P4Key(v: indexKeyInfo(ix)), 0)
+    place(mut g, built)
+    return InSource(cursor: cur, rowid: false, desc: ix.desc.get(0) ?: false)
+  null
+
+// The first index of `t` whose first key is column `col`, not partial, in
+// the collation that comparing `x` with the column uses
+// (sqlite3BinaryCompareCollSeq), or null. With `unique`, column `col` must
+// be its only key, and UNIQUE.
+fn inIndex(
+  mut g: G
+  x: int
+  t: schema.Table
+  col: int
+  unique: bool
+) -> schema.Index | null | GenError:
+  xc = exprCollation(mut g, x)!
+  column = t.columns.get(col) ?: return null
+  want = if xc.code >= 0: xc.code else: normalColl(collationCode(column.collation))
+  for ix in schema.indexesOf(g.s, t):
+    if ix.where_node >= 0: continue
+    if unique and (ix.columns.length() != 1 or not ix.unique): continue
+    if (ix.columns.get(0) ?: -2) != col: continue
+    if normalColl(collationCode(ix.colls.get(0) ?: "")) != want: continue
+    return ix
+  null

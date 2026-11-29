@@ -1,0 +1,234 @@
+import jobs
+
+// The core's longest stall while a compaction's snapshot is built:
+// for each job count given (default 500,000 and 1,200,000),
+// a state of that many completed jobs, then
+// 1. the parts alone: the one-shot State.snapshot() the core ran before,
+//    against the chunked build's steps (startSnapshot, each step of
+//    `chunk` jobs, take), each of which is one core call; and
+// 2. a real JobsCore and log writer in a temporary folder, compacting
+//    with ServeConfig.snapshot_chunk 0 (before) and `chunk` (after),
+//    while a prober task enqueues through the core every millisecond:
+//    its slowest answer is the core's longest stall.
+// Run it on a build host: `lsc run lib/jobs/harness/snapbench/ --
+// [chunk] [jobs...]`.
+
+fn jobOf(id: int) -> jobs.Job:
+  jobs.Job(
+    id: id
+    kind: "noop"
+    queue: "default"
+    args: "{}"
+    state: .completed
+    attempt: 1
+    max_attempts: 3
+    timeout_ms: 60_000
+    created_ms: 1000
+    due_ms: 1000
+    attempted_ms: 1000
+    finished_ms: 1000
+  )
+
+fn stateOf(n: int) -> jobs.State:
+  mut st = jobs.emptyState()
+  let id = 1
+  while id <= n:
+    now st.apply(jobs.Enqueued(job: jobOf(id)), 0)
+    now id = id.add(1, saturate)
+  st
+
+// An enqueue, its lease and its end, as a client's and a worker's calls
+// make. (A lease of a job the build has not reached costs the same note,
+// but on a finished job its apply alone takes hundreds of ms at a million
+// jobs, with or without a build, which would hide the build's own cost.)
+fn commitOf(id: int) -> List<jobs.Change>:
+  [
+    jobs.Enqueued(job: jobs.Job(...jobOf(id), state: .available, attempt: 0, finished_ms: null))
+    jobs.Leased(id: id, token_hash: "h", worker: "w", at_ms: 2000)
+    jobs.Ended(id: id, state: .completed, due_ms: 2000, attempt: 1, at_ms: 2000)
+  ]
+
+fn withCommit(st: jobs.State, cs: List<jobs.Change>) -> jobs.State:
+  mut s = st
+  for c in cs:
+    now s.apply(c, 0)
+  s
+
+fn argInt[args](i: int, fallback: int) -> int:
+  a = args.list().get(i) ?: return fallback
+  v = int.parse(a) catch fallback
+  v
+
+fn benchOne[log, clock](n: int, chunk: int):
+  st = stateOf(n)
+  // Before: the core's one call.
+  t0 = clock.monoMs()
+  one = st.snapshot()
+  oneshot = clock.monoMs().sub(t0, saturate)
+  // After: the same records over many calls, a change noted and applied
+  // between each, as commits are.
+  // The core's state is its own, as the server's is: one commit first,
+  // through a function whose locals end with it, so `cur` shares no map
+  // with `st` (else its first commit in the loop copies them, a cost of
+  // this bench's bindings, not of a build).
+  extra = n.add(1, saturate)
+  let cur = withCommit(st, commitOf(extra))
+  t1 = clock.monoMs()
+  mut b = jobs.startSnapshot(cur)
+  started = clock.monoMs().sub(t1, saturate)
+  let worst_step = 0
+  let worst_commit = 0
+  let worst_note = 0
+  let worst_at = 0
+  let steps = 0
+  let id = n.add(2, saturate)
+  while not b.done():
+    s0 = clock.monoMs()
+    now b.step(cur, chunk)
+    now worst_step = worst_step.max(clock.monoMs().sub(s0, saturate))
+    now steps = steps.add(1, saturate)
+    cs = commitOf(id)
+    c0 = clock.monoMs()
+    now b.note(cur, cs)
+    now worst_note = worst_note.max(clock.monoMs().sub(c0, saturate))
+    mut s = cur
+    now cur = jobs.emptyState()
+    for c in cs:
+      now s.apply(c, 0)
+    now cur = s
+    commit_ms = clock.monoMs().sub(c0, saturate)
+    if commit_ms > worst_commit: now worst_at = steps
+    now worst_commit = worst_commit.max(commit_ms)
+    now id = id.add(1, saturate)
+  t2 = clock.monoMs()
+  got = now b.take()
+  took = clock.monoMs().sub(t2, saturate)
+  longest = started.max(worst_step).max(worst_commit).max(took)
+  same = if got.length() == one.length().add(1, saturate):
+    "the one-shot's count and the warm-up job"
+  else:
+    "COUNT DIFFERS"
+  _ <= log.out(
+    f'${n} jobs: before, one call of ${oneshot} ms; after, chunks of ${chunk}: start ${started} ms, ${steps} steps, the slowest ${worst_step} ms, the slowest commit during it ${worst_commit} ms (at step ${worst_at}; its note at most ${worst_note} ms), take ${took} ms: longest stall ${longest} ms (${got.length()} records, ${same})'
+  )
+
+fn configOf(dir: str, chunk: int in 0..10_000_000) -> jobs.ServeConfig:
+  jobs.ServeConfig(
+    state_dir: dir
+    worker_port: 8496
+    forge_port: 8497
+    credentials_dir: dir
+    repo: "acme/lang"
+    branch: "main"
+    followers: []
+    callers: []
+    kinds: []
+    notices_queue: "host/worker-1"
+    package_owner: "jobs-owner"
+    enqueues_per_minute: 1_000_000
+    snapshot_chunk: chunk
+  )
+
+// Enqueues through the core about every millisecond until `stop`
+// closes, as a client would: the slowest call's wait, and how many calls.
+fn probe[clock](core: jobs.JobsCore, stop: Channel<bool>) -> (int, int):
+  let worst = 0
+  let calls = 0
+  kind = jobs.Kind(name: "noop", timeout_ms: 60_000, max_attempts: 3)
+  // The first commit copies the state the core was set up with, once (it
+  // shares its maps with the caller's), before any compaction: not timed.
+  _ <= core.enqueueOne(
+    "probe"
+    "jobs-owner"
+    jobs.EnqueueRequest(kind: "noop")
+    kind
+    2000
+    clock.monoMs()
+  )
+  while true:
+    t0 = clock.monoMs()
+    _ <= core.enqueueOne("probe", "jobs-owner", jobs.EnqueueRequest(kind: "noop"), kind, 2000, t0)
+    now worst = worst.max(clock.monoMs().sub(t0, saturate))
+    now calls = calls.add(1, saturate)
+    s <= stop.receive(timeout_ms: 1)
+    if s is TimedOutError: continue
+    break
+  (worst, calls)
+
+// One compaction of `st` through a real core and writer in `dir`: the
+// core's slowest answer to the prober while it ran, how many answers,
+// and how long the compaction took.
+fn coreRun[log, fs, task, clock](
+  dir: str
+  n: int
+  chunk: int in 0..10_000_000
+) -> (int, int, int) | IoError:
+  await fs.makeDirs(dir)!
+  o <= jobs.openLog(dir, 1000, 0)
+  if o is jobs.LogError: return OtherIoError(message: o.message)
+  opened = o!
+  core = jobs.JobsCore()
+  // Its own state, which nothing else shares, as the server's core's.
+  await core.setUp(configOf(dir, chunk), stateOf(n), opened.writer)
+  kick = Channel<bool>(capacity: 1)
+  await core.useSnapshotKick(kick)
+  stop = Channel<bool>(capacity: 1)
+  w = opened.writer
+  mut stopper = w
+  let result: (int, int, int) | IoError = OtherIoError(message: "no compaction")
+  tasks.all:
+    h = task w.run(opened.replayed.good_bytes)
+    loop = task jobs.snapshotLoop(core, kick)
+    p = task probe(core, stop)
+    await clock.sleepMs(50)
+    t0 = clock.monoMs()
+    sent <= core.compactLog(70_000_000, clock.monoMs())
+    if ch := sent:
+      if ch is Channel<jobs.Synced | IoError>:
+        done <= ch.receive()
+        if done is IoError:
+          now result = done
+        else:
+          now result = (0, 0, clock.monoMs().sub(t0, saturate))
+    let closing = stop
+    now closing.close()
+    let closing_kick = kick
+    now closing_kick.close()
+    now stopper.stop()
+    probed <= p
+    (worst, calls) = probed
+    if result is (int, int, int):
+      (_, _, took) = result
+      now result = (worst, calls, took)
+    _ <= h
+    await loop
+  _ <= fs.removeTree(dir)
+  result
+
+fn benchCore[log, fs, task, clock](root: str, n: int, chunk: int in 0..10_000_000):
+  before <= coreRun(root + "/before", n, 0)
+  after <= coreRun(root + "/after", n, chunk)
+  if before is IoError or after is IoError:
+    _ <= log.out(f'${n} jobs: a core run failed')
+    return
+  (bw, bc, bt) = before
+  (aw, ac, at) = after
+  _ <= log.out(
+    f'${n} jobs, a real core: before (one-shot), the slowest answer ${bw} ms over ${bc} probes, compaction ${bt} ms; after (chunks of ${chunk}), the slowest answer ${aw} ms over ${ac} probes, compaction ${at} ms'
+  )
+
+fn main[args, log, fs, clock, task]() -> null | IoError:
+  chunk = argInt(0, 10_000).clamp(1, 10_000_000)
+  let mut ns: List<int> = []
+  let i = 1
+  while i < args.list().length():
+    now ns.push(argInt(i, 0).max(1))
+    now i = i.add(1, saturate)
+  if ns.length() == 0: now ns = [500_000, 1_200_000]
+  made <= fs.makeTempDir("jobs-snapbench-")
+  root = made!
+  for n in ns:
+    await benchOne(n, chunk)
+    await benchCore[fs.under(root), task, clock, log](root, n, chunk)
+  _ <= fs.removeTree(root)
+  null

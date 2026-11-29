@@ -1,0 +1,497 @@
+// wal_mode_test: WAL mode end to end, through the api, the VM, the paged
+// Btree and the pager over tests/deps/fault's three files (docs/wal.md,
+// "Tests", item 2).
+//
+// 1. A script of PRAGMA journal_mode, wal_checkpoint and
+//    wal_autocheckpoint, with writes between, gives what SQLite 3.54.0's
+//    shell gives on a new file, statement by statement (recorded Oct 12
+//    2026). The files are checked at four points: page 1's versions, and
+//    the -wal's size.
+// 2. A fresh connection over the files of a session not yet checkpointed
+//    reads its rows from the log, and leaves WAL mode on.
+// 3. The power goes at each operation of a WAL commit and of the close's
+//    checkpoint after it: a fresh connection reads the rows from before or
+//    from after, whole by integrity_check, and from after once the commit
+//    has returned.
+import sqlite/api
+import sqlite/btree
+import sqlite/os
+import sqlite/pager
+import check
+import fault
+import registry
+
+pub fn run[log, fs.read]() -> check.Counts:
+  await runWith(false)
+
+// The same cases with each connection's index on a -shm file through
+// FileShm: the ranged flush, the direct reads and writes, and a recovery
+// into the file at each open. Each connection has a registry of its own and
+// a new, empty -shm, as a first connection after a restart does; the cases
+// run one connection at a time.
+pub fn runFileShm[log, fs.read]() -> check.Counts:
+  await runWith(true)
+
+fn runWith[log, fs.read](file_shm: bool) -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  d = fault.newDisk()
+  c0 <= crossingCases(counts, d, file_shm)
+  now counts = c0
+  c1 <= tailCases(counts, d, file_shm)
+  now counts = c1
+  now counts <= scriptCases(counts, d, true, file_shm)
+  now counts <= scriptCases(counts, d, false, file_shm)
+  now counts <= reopenCases(counts, d, file_shm)
+  now counts <= crashCases(
+    counts
+    d
+    "an insert"
+    "INSERT INTO t VALUES(11, 'row 11 with some text to make it longer')"
+    "11|66|1; wal; ok"
+    true
+    file_shm
+  )
+  // Every row grows past a page: a commit of many frames, padded.
+  await crashCases(
+    counts
+    d
+    "an update, psow=0",
+    "UPDATE t SET b = b || '" + xs(500) + "'"
+    "10|55|0; wal; ok"
+    false
+    file_shm
+  )
+
+fn options() -> pager.Options:
+  pager.Options(
+    memory: false
+    no_sync: false
+    full_sync: true
+    seed: 11
+    cache_pages: 8
+    omit_journal: false
+    read_only: false
+  )
+
+fn openOn(
+  db: os.File
+  journal: os.File
+  log: os.File
+  file_shm: bool
+) -> api.Database | api.SqlError:
+  pg = if file_shm:
+    fileShmPager(db, journal, log)
+  else:
+    pager.openWithLog(db, journal, log, options(), 4096)
+  opened = btree.openPaged(pg)
+  if opened is btree.Rc: return api.errorOf(opened.code, api.errorText(opened.code))
+  api.openOn(opened)
+
+// A pager whose index is a new, empty -shm through FileShm, over a
+// registry of its own. The -shm is file 0 of a Disk of its own: FileShm
+// needs a File whose copies are one file, as a descriptor's are (the
+// registry and the connection each hold a copy), which a MemFile value is
+// not.
+fn fileShmPager(db: os.File, journal: os.File, log: os.File) -> pager.Pager:
+  t = registry.table(registry.newRegistry()) as os.LockTable
+  shared = os.sharedFile(db, os.NoRanges() as os.RangeLocks, t, "db") as os.File
+  shm = (
+    os.fileTableShm(
+      t
+      "db",
+      fault.database(fault.newDisk()) as os.File,
+      os.NoRanges() as os.RangeLocks
+    )
+    as os.Shm
+  )
+  pager.openWithShm(shared, journal, log, shm, options(), 4096)
+
+// The files as a unix file has them, with SQLITE_IOCAP_POWERSAFE_OVERWRITE.
+fn open(d: fault.Disk, file_shm: bool) -> api.Database | api.SqlError:
+  openWith(d, true, file_shm)
+
+// Without it, the log pads each commit to the 512-byte sector (psow=0).
+fn openWith(d: fault.Disk, psow: bool, file_shm: bool) -> api.Database | api.SqlError:
+  db = if psow: fault.powersafe(fault.database(d)) else: fault.database(d)
+  openOn(db as os.File, fault.journal(d) as os.File, fault.log(d) as os.File, file_shm)
+
+fn errText(e: api.SqlError) -> str:
+  f'error ${api.errorCode(e)}: ${api.errorMessage(e)}'
+
+// The rows as the shell's list mode prints them: columns joined by "|",
+// rows by " ".
+fn rowsText(r: api.Rows | api.SqlError) -> str:
+  if r is api.SqlError: return errText(r)
+  let out = ""
+  for row in r.rows:
+    let s = ""
+    let i = 0
+    while i < row.length():
+      t = row.text(i) ?: ""
+      now s = if i == 0: t else: s + "|" + t
+      now i = i.add(1, saturate)
+    now out = if out == "": s else: out + " " + s
+  out
+
+struct Step:
+  sql: str
+  want: str
+  // What the shell gives with `psow=0`, where it differs: the commit's
+  // last frame is written again up to the sector's end.
+  padded: str | null
+
+// The script, and the 3.54.0 shell's output for each statement on a new
+// file ("" for none). Its error at BEGIN's checkpoint is SQLITE_LOCKED.
+fn script() -> List<Step>:
+  [
+    Step(sql: "PRAGMA journal_mode=wal", want: "wal", padded: null)
+    Step(sql: "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)", want: "", padded: null)
+    Step(sql: "INSERT INTO t VALUES(1, 'one')", want: "", padded: null)
+    Step(sql: "INSERT INTO t VALUES(2, 'two')", want: "", padded: null)
+    Step(sql: "PRAGMA wal_checkpoint", want: "0|4|4", padded: "0|7|7")
+    Step(sql: "SELECT * FROM t", want: "1|one 2|two", padded: null)
+    Step(sql: "PRAGMA wal_checkpoint(TRUNCATE)", want: "0|0|0", padded: null)
+    Step(sql: "INSERT INTO t VALUES(3, 'three')", want: "", padded: null)
+    Step(sql: "PRAGMA wal_checkpoint(PASSIVE)", want: "0|1|1", padded: "0|2|2")
+    Step(sql: "PRAGMA wal_autocheckpoint", want: "1000", padded: null)
+    Step(sql: "PRAGMA wal_autocheckpoint=2", want: "2", padded: null)
+    Step(sql: "INSERT INTO t VALUES(4, 'four')", want: "", padded: null)
+    Step(sql: "PRAGMA wal_checkpoint", want: "0|1|1", padded: "0|2|2")
+    Step(sql: "INSERT INTO t VALUES(5, 'five')", want: "", padded: null)
+    Step(sql: "INSERT INTO t VALUES(6, 'six')", want: "", padded: null)
+    Step(sql: "PRAGMA wal_checkpoint(FULL)", want: "0|2|2", padded: null)
+    Step(sql: "PRAGMA wal_checkpoint(RESTART)", want: "0|2|2", padded: null)
+    Step(sql: "INSERT INTO t VALUES(7, 'seven')", want: "", padded: null)
+    Step(sql: "PRAGMA wal_checkpoint", want: "0|1|1", padded: "0|2|2")
+    Step(sql: "PRAGMA wal_autocheckpoint=0", want: "0", padded: null)
+    Step(sql: "INSERT INTO t VALUES(8, 'eight')", want: "", padded: null)
+    Step(sql: "INSERT INTO t VALUES(9, 'nine')", want: "", padded: null)
+    // NOOP copies nothing, and gives the counts.
+    Step(sql: "PRAGMA wal_checkpoint(noop)", want: "0|2|0", padded: "0|4|0")
+    Step(sql: "PRAGMA wal_checkpoint(nonsense)", want: "0|2|2", padded: "0|4|4")
+    Step(sql: "PRAGMA wal_autocheckpoint=-5", want: "0", padded: null)
+    Step(sql: "BEGIN", want: "", padded: null)
+    Step(sql: "INSERT INTO t VALUES(10, 'ten')", want: "", padded: null)
+    Step(sql: "PRAGMA wal_checkpoint", want: "error 6: database table is locked", padded: null)
+    Step(sql: "PRAGMA journal_mode=truncate", want: "wal", padded: null)
+    Step(sql: "COMMIT", want: "", padded: null)
+    Step(sql: "PRAGMA journal_mode", want: "wal", padded: null)
+    Step(sql: "PRAGMA journal_mode=persist", want: "persist", padded: null)
+    Step(sql: "SELECT count(*), sum(a) FROM t", want: "10|55", padded: null)
+    Step(sql: "PRAGMA wal_checkpoint", want: "0|-1|-1", padded: null)
+    Step(sql: "PRAGMA journal_mode=wal", want: "wal", padded: null)
+    Step(sql: "INSERT INTO t VALUES(11, 'eleven')", want: "", padded: null)
+    Step(sql: "PRAGMA wal_checkpoint", want: "0|1|1", padded: "0|2|2")
+    Step(sql: "PRAGMA journal_mode=memory", want: "memory", padded: null)
+    Step(sql: "PRAGMA journal_mode=wal", want: "wal", padded: null)
+    Step(sql: "PRAGMA journal_mode=truncate", want: "truncate", padded: null)
+    Step(sql: "PRAGMA integrity_check", want: "ok", padded: null)
+    Step(sql: "SELECT count(*), sum(a) FROM t", want: "11|66", padded: null)
+  ]
+
+// Bytes 18 and 19 of the database file, and the -wal's size.
+fn filesText(d: fault.Disk) -> str:
+  db <= d.image(0)
+  lg <= d.image(2)
+  mut f = db
+  r = now f.read(18, 2)
+  v = if r is os.Read: f'${r.data.get(0) ?: uint8(0)} ${r.data.get(1) ?: uint8(0)}' else: "?"
+  mut l = lg
+  n = now l.size()
+  s = if n is int: n.text() else: "?"
+  f'versions ${v}, -wal ${s} bytes'
+
+fn scriptCases[log](
+  counts0: check.Counts
+  d: fault.Disk
+  psow: bool
+  file_shm: bool
+) -> check.Counts:
+  let counts = counts0
+  suite = if psow: "wal mode" else: "wal mode, psow=0"
+  await d.reset(os.memFile(), os.memFile())
+  opened = openWith(d, psow, file_shm)
+  if opened is api.SqlError:
+    return check.tally(counts, check.same(suite, "open", errText(opened), "a database").await)
+  mut db = opened
+  let i = 0
+  for st in script():
+    now i = i.add(1, saturate)
+    got = rowsText(now db.query(st.sql, []))
+    p = st.padded
+    want_rows = if not psow and p is str: p else: st.want
+    now counts = check.tally(counts, check.same(suite, f'${i}: ${st.sql}', got, want_rows).await)
+    // The files at four points: in WAL mode with frames, after TRUNCATE,
+    // out of WAL mode, and back in it.
+    let want = ""
+    if i == 4:
+      now want = (if psow: "versions 2 2, -wal 16512 bytes" else: "versions 2 2, -wal 28872 bytes")
+    if i == 7: now want = "versions 2 2, -wal 0 bytes"
+    if i == 32: now want = "versions 1 1, -wal 0 bytes"
+    if i == 36:
+      now want = (if psow: "versions 2 2, -wal 4152 bytes" else: "versions 2 2, -wal 8272 bytes")
+    if want != "":
+      files <= filesText(d)
+      now counts = check.tally(counts, check.same(suite, f'files after ${i}', files, want).await)
+  now db.close()
+  ended <= filesText(d)
+  check.tally(
+    counts
+    check.same(suite, "files after close", ended, "versions 1 1, -wal 0 bytes").await
+  )
+
+// Ten rows in WAL mode with autocheckpoint off: the files before the close,
+// with every commit still in the log.
+fn walImages(d: fault.Disk, file_shm: bool) -> List<os.MemFile> | str:
+  await d.reset(os.memFile(), os.memFile())
+  opened = open(d, file_shm)
+  if opened is api.SqlError: return "open " + errText(opened)
+  mut db = opened
+  let sql = "PRAGMA wal_autocheckpoint=0; PRAGMA journal_mode=wal; CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);"
+  let i = 1
+  while i <= 10:
+    now sql = (
+      sql
+      + " INSERT INTO t VALUES("
+      + i.text()
+      + ", 'row "
+      + i.text()
+      + " with some text to make it longer');"
+    )
+    now i = i.add(1, saturate)
+  e = now db.exec(sql)
+  if e is api.SqlError: return "make " + errText(e)
+  db_img <= d.image(0)
+  jr_img <= d.image(1)
+  lg_img <= d.image(2)
+  now db.close()
+  [db_img, jr_img, lg_img]
+
+fn summary(mut db: api.Database) -> str:
+  q = now db.query(
+    "SELECT count(*), sum(a), min(b) = 'row 1 with some text to make it longer' FROM t",
+    []
+  )
+  m = now db.query("PRAGMA journal_mode", [])
+  ic = now db.query("PRAGMA integrity_check", [])
+  rowsText(q) + "; " + rowsText(m) + "; " + rowsText(ic)
+
+fn reopenCases[log](counts0: check.Counts, d: fault.Disk, file_shm: bool) -> check.Counts:
+  let counts = counts0
+  imgs <= walImages(d, file_shm)
+  if imgs is str: return check.tally(counts, check.same("wal mode", "reopen", imgs, "images").await)
+  db_img = imgs.get(0) ?: os.memFile()
+  jr_img = imgs.get(1) ?: os.memFile()
+  lg_img = imgs.get(2) ?: os.memFile()
+  // The database file alone holds no table: every commit is in the log.
+  mut dbf = db_img
+  n = now dbf.size()
+  size = if n is int: n.text() else: "?"
+  now counts = check.tally(
+    counts
+    check.same("wal mode", "database file before the checkpoint", size, "4096").await
+  )
+  await d.resetWithLog(db_img, jr_img, lg_img)
+  opened = open(d, file_shm)
+  if opened is api.SqlError:
+    return check.tally(
+      counts
+      check.same("wal mode", "reopen", errText(opened), "a database").await
+    )
+  mut db = opened
+  got = summary(mut db)
+  now counts = check.tally(
+    counts
+    check.same("wal mode", "reopened from the log", got, "10|55|1; wal; ok").await
+  )
+  now db.close()
+  files <= filesText(d)
+  check.tally(
+    counts
+    check.same(
+      "wal mode"
+      "files after the reopened close"
+      files
+      "versions 2 2, -wal 0 bytes"
+    ).await
+  )
+
+// One more row in WAL mode, with the power going at operation n of it.
+fn crashCases[log](
+  counts0: check.Counts
+  d: fault.Disk
+  label: str
+  sql: str
+  new: str
+  psow: bool
+  file_shm: bool
+) -> check.Counts:
+  let counts = counts0
+  imgs <= walImages(d, file_shm)
+  if imgs is str: return check.tally(counts, check.same("wal mode", "crash", imgs, "images").await)
+  db_img = imgs.get(0) ?: os.memFile()
+  jr_img = imgs.get(1) ?: os.memFile()
+  lg_img = imgs.get(2) ?: os.memFile()
+  old = "10|55|1; wal; ok"
+  let n = 1
+  let runs = 0
+  let olds = 0
+  let bad = ""
+  while n < 200:
+    await d.resetWithLog(db_img, jr_img, lg_img)
+    opened = openWith(d, psow, file_shm)
+    if opened is api.SqlError:
+      now bad = "open " + errText(opened)
+      break
+    mut db = opened
+    start <= d.count()
+    await d.crashAt(start.add(n, saturate))
+    e = now db.exec(sql)
+    // The close's checkpoint and the -wal's truncation count too.
+    now db.close()
+    end <= d.count()
+    if end < start.add(n, saturate): break
+    let seed = 1
+    while seed <= 4:
+      a <= d.afterCrash(0, seed)
+      b <= d.afterCrash(1, seed)
+      c <= d.afterCrash(2, seed)
+      await d.resetWithLog(a, b, c)
+      fresh = openWith(d, psow, file_shm)
+      got = if fresh is api.SqlError: "open " + errText(fresh) else: summaryOf(fresh)
+      if got == old: now olds = olds.add(1, saturate)
+      // A commit whose call returned with no error must last.
+      if got != new and (got != old or e == null):
+        now bad = f'operation ${n}, seed ${seed}, error ${e != null}: ${got}'
+      now runs = runs.add(1, saturate)
+      now seed = seed.add(1, saturate)
+    if bad != "": break
+    now n = n.add(1, saturate)
+  _ <= log.out(
+    f'wal mode: ${label}: crash at each of ${n.sub(1, saturate)} operations, ${runs} runs, ${olds} read back the old state'
+  )
+  check.tally(counts, check.same("wal mode", "crash loop, " + label, bad, "").await)
+
+// n x's.
+fn xs(n: int) -> str:
+  let s = ""
+  while s.length() < n:
+    now s = s + "x"
+  s
+
+fn summaryOf(db0: api.Database) -> str:
+  mut db = db0
+  s = summary(mut db)
+  now db.close()
+  s
+
+// The crossing in (docs/wal.md, "Tests", item 5.1): the database and -wal
+// that SQLite 3.54.0 left with no checkpoint (tests/testdata/files/
+// wal-1024.sql), read through the api. Then wal_checkpoint(TRUNCATE)
+// leaves the database file that SQLite's own checkpoint gave, byte for
+// byte. The answers are the 3.54.0 shell's on the same two files.
+fn crossingCases[log, fs.read](
+  counts0: check.Counts
+  d: fault.Disk
+  file_shm: bool
+) -> check.Counts:
+  let counts = counts0
+  db_bytes <= loadBytes("lib/sqlite/tests/testdata/files/wal-1024.db.hex")
+  lg_bytes <= loadBytes("lib/sqlite/tests/testdata/files/wal-1024.wal.hex")
+  ckpt <= loadBytes("lib/sqlite/tests/testdata/files/wal-1024.ckpt.hex")
+  if db_bytes is str:
+    return check.tally(counts, check.same("wal mode", "fixture", db_bytes, "loaded").await)
+  if lg_bytes is str:
+    return check.tally(counts, check.same("wal mode", "fixture", lg_bytes, "loaded").await)
+  if ckpt is str:
+    return check.tally(counts, check.same("wal mode", "fixture", ckpt, "loaded").await)
+  await d.resetWithLog(memOf(db_bytes), os.memFile(), memOf(lg_bytes))
+  opened = open(d, file_shm)
+  if opened is api.SqlError:
+    return check.tally(
+      counts
+      check.same("wal mode", "crossing: open", errText(opened), "a database").await
+    )
+  mut db = opened
+  for st in crossingScript():
+    got = rowsText(now db.query(st.sql, []))
+    now counts = check.tally(
+      counts
+      check.same("wal mode", "crossing: " + st.sql, got, st.want).await
+    )
+  img <= d.image(0)
+  mut f = img
+  n = now f.size()
+  r = if n is int: now f.read(0, n) else: n
+  got_db = if r is os.Read: r.data.hex() else: "?"
+  now counts = check.tally(
+    counts
+    check.same("wal mode", "crossing: the database after TRUNCATE", got_db, ckpt.hex()).await
+  )
+  now db.close()
+  counts
+
+// A log whose last frame holds page 1, with 1024-byte pages (tests/testdata/
+// files/wal-tail-1024.sql): the open reads page 1 at 4096 bytes from a
+// frame of 1024, and gets the page, then zeros, as sqlite3WalReadFrame
+// gives it. The answers are the 3.54.0 shell's on the same two files.
+fn tailCases[log, fs.read](counts0: check.Counts, d: fault.Disk, file_shm: bool) -> check.Counts:
+  let counts = counts0
+  db_bytes <= loadBytes("lib/sqlite/tests/testdata/files/wal-tail-1024.db.hex")
+  lg_bytes <= loadBytes("lib/sqlite/tests/testdata/files/wal-tail-1024.wal.hex")
+  if db_bytes is str:
+    return check.tally(counts, check.same("wal mode", "fixture", db_bytes, "loaded").await)
+  if lg_bytes is str:
+    return check.tally(counts, check.same("wal mode", "fixture", lg_bytes, "loaded").await)
+  await d.resetWithLog(memOf(db_bytes), os.memFile(), memOf(lg_bytes))
+  opened = open(d, file_shm)
+  if opened is api.SqlError:
+    return check.tally(
+      counts
+      check.same("wal mode", "page 1 in the last frame: open", errText(opened), "a database").await
+    )
+  mut db = opened
+  for st in tailScript():
+    got = rowsText(now db.query(st.sql, []))
+    now counts = check.tally(
+      counts
+      check.same("wal mode", "page 1 in the last frame: " + st.sql, got, st.want).await
+    )
+  now db.close()
+  counts
+
+fn tailScript() -> List<Step>:
+  [
+    Step(sql: "PRAGMA user_version", want: "7", padded: null)
+    Step(sql: "PRAGMA page_size", want: "1024", padded: null)
+    Step(sql: "SELECT a FROM t", want: "1", padded: null)
+    Step(sql: "PRAGMA integrity_check", want: "ok", padded: null)
+  ]
+
+fn crossingScript() -> List<Step>:
+  [
+    Step(sql: "PRAGMA journal_mode", want: "wal", padded: null)
+    Step(
+      sql: "SELECT count(*), sum(a), min(b), max(b) FROM t"
+      want: "32|640|new 0003 |row 0038 0000000000000000000000000000000000000000"
+      padded: null
+    )
+    Step(
+      sql: "SELECT a, b FROM t WHERE b >= 'new 0030' AND b < 'new 0040' ORDER BY b"
+      want: "33|new 0033  36|new 0036  39|new 0039 "
+      padded: null
+    )
+    Step(sql: "PRAGMA integrity_check", want: "ok", padded: null)
+    Step(sql: "PRAGMA wal_checkpoint(TRUNCATE)", want: "0|0|0", padded: null)
+  ]
+
+// A file kept as `xxd -p` hex text, as bytes.
+fn loadBytes[fs.read](path: str) -> Bytes | str:
+  text <= fs.readTextStrict(path)
+  if text is IoError: return path + ": " + text.message
+  Bytes.fromHex(text.replace("\n", "")) ?: path + ": not hex"
+
+fn memOf(b: Bytes) -> os.MemFile:
+  mut f = os.memFile()
+  w = now f.write(0, b)
+  f

@@ -1,0 +1,705 @@
+// Partial indexes in the planner: expr.c's sqlite3ExprCompare and
+// sqlite3ExprImpliesExpr between a term of a statement's WHERE and the
+// WHERE of a partial index, which is in the index's own tree and names its
+// table's columns; where.c's whereUsablePartialIndex (each conjunct of the
+// index's WHERE implied by some term, the planner's part),
+// wherePartIdxExpr (the columns the index's WHERE fixes, for covering) and
+// whereApplyPartialIndexConstraints (the terms the index's rows already
+// meet).
+//
+// The two trees are compared as SQLite's parser leaves an expression:
+// `x IN (v)` of one constant is `x = +v`, `x IS NULL` and its kin are
+// ISNULL or NOTNULL, a NOT of BETWEEN, IN or LIKE is a NOT above it, LIKE
+// is a function, `-+x` is `-x`, and a column is its table and column
+// however it is named. A bound parameter never matches: SQLite compares
+// its value when it prepares again on a bind, which this port does not.
+
+import schema
+import parse
+import tokenize
+import plan
+import value
+import parse.{Ast}
+
+// A partial index the planner may use: its number among plan's indexes,
+// its table's place in the scope, which the terms' columns resolve to, and
+// the conjuncts of its WHERE, nodes of its own tree.
+struct PartIndex:
+  index: int
+  source: int
+  ix: schema.Index
+  table: schema.Table
+  conjuncts: List<int>
+
+// How one tree's nodes are read: the statement's, whose names resolve
+// through the scopes, or a partial index's, whose names are its table's.
+struct XSide:
+  query: bool
+  ast: Ast
+  table: schema.Table
+
+// A node to compare, as `mode` says: the node; the node without its NOT
+// (a NOT BETWEEN, NOT IN or NOT LIKE seen under the NOT it stands for); or
+// `+node`, the + that parse.y puts on the one value of `x IN (v)`.
+struct XRef:
+  node: int
+  mode: int
+
+fn xPlain() -> int:
+  0
+
+fn xBare() -> int:
+  1
+
+fn xPlus() -> int:
+  2
+
+// A node as SQLite's tree has it: its operator, then what sqlite3ExprCompare
+// looks at.
+struct XE:
+  op: int
+  sub: int  // cxBinary's operator, cxFunction's DISTINCT, cxInt's value
+  tok: str  // a literal's text, or a function's, collation's or type's name
+  kids: List<XRef>
+  cursor: int  // cxColumn: its table's place in the scope, -1 for the index's table, or -2
+  column: int  // cxColumn: -1 for the rowid and its alias
+  commuted: bool  // EP_Commuted
+
+fn cxNever() -> int:
+  0  // equal to nothing: a subquery, RAISE, a window
+
+fn cxColumn() -> int:
+  1
+
+fn cxInt() -> int:
+  2  // an integer that fits 32 bits (EP_IntValue)
+
+fn cxBigInt() -> int:
+  3
+
+fn cxFloat() -> int:
+  4
+
+fn cxString() -> int:
+  5
+
+fn cxBlob() -> int:
+  6
+
+fn cxNull() -> int:
+  7
+
+fn cxTrue() -> int:
+  8  // TRUE or FALSE (TK_TRUEFALSE)
+
+fn cxVariable() -> int:
+  9
+
+fn cxFunction() -> int:
+  10
+
+fn cxCollate() -> int:
+  11
+
+fn cxCast() -> int:
+  12
+
+fn cxNot() -> int:
+  13
+
+fn cxUplus() -> int:
+  14
+
+fn cxUminus() -> int:
+  15
+
+fn cxBitnot() -> int:
+  16
+
+fn cxIsNull() -> int:
+  17
+
+fn cxNotNull() -> int:
+  18
+
+fn cxBetween() -> int:
+  19
+
+fn cxIn() -> int:
+  20
+
+fn cxInSelect() -> int:
+  21  // IN (SELECT) or IN table: never equal, but its left side counts for NOT NULL
+
+fn cxCase() -> int:
+  22
+
+fn cxVector() -> int:
+  23
+
+fn cxBinary() -> int:
+  24
+
+fn cxNone() -> int:
+  25  // an absent part, as a CASE with no operand has
+
+fn cxTruth() -> int:
+  26  // x IS TRUE and its kin (TK_TRUTH); sub is IS or IS NOT
+
+fn xe(op: int, sub: int, tok: str, kids: List<XRef>) -> XE:
+  XE(op: op, sub: sub, tok: tok, kids: kids, cursor: -2, column: -2, commuted: false)
+
+fn plainRefs(nodes: List<int>) -> List<XRef>:
+  mut out: List<XRef> = []
+  for n in nodes:
+    now out.push(XRef(node: n, mode: xPlain()))
+  out
+
+fn querySide(g: G) -> XSide:
+  XSide(query: true, ast: g.ast, table: noTable())
+
+fn indexSide(p: PartIndex) -> XSide:
+  XSide(query: false, ast: p.ix.ast, table: p.table)
+
+fn noTable() -> schema.Table:
+  schema.Table(
+    name: ""
+    root: 0
+    columns: []
+    rowid_alias: -1
+    without_rowid: false
+    checks: []
+    ast: Ast(text: "", nodes: [], kids: [], root: -1)
+    sql: ""
+    view: -1
+    strict: false
+    autoinc: false
+    vtab: 0
+  )
+
+// ---------------------------------------------------------------------
+// Reading a node
+
+fn xView(mut g: G, sd: XSide, r: XRef) -> XE:
+  e = r.node
+  if e < 0: return xe(cxNone(), 0, "", [])
+  if r.mode == xPlus(): return xe(cxUplus(), 0, "", [XRef(node: e, mode: xPlain())])
+  ast = sd.ast
+  k = ast.kind(e)
+  f = ast.flags(e)
+  negatable = (
+    k == parse.nkBetween()
+    or k == parse.nkInList()
+    or k == parse.nkInSelect()
+    or k == parse.nkInTable()
+    or k == parse.nkLike()
+  )
+  if negatable and f.bitAnd(parse.notFlag()) != 0 and r.mode == xPlain():
+    return xe(cxNot(), 0, "", [XRef(node: e, mode: xBare())])
+  if:
+    | k == parse.nkColumn(): columnView(mut g, sd, e)
+    | k == parse.nkNumber(): numberView(ast, e)
+    | k == parse.nkString(): xe(cxString(), 0, ast.name(e), [])
+    | k == parse.nkBlob(): xe(cxBlob(), 0, ast.span(e), [])
+    | k == parse.nkNull(): xe(cxNull(), 0, "", [])
+    | k == parse.nkCtime(): xe(cxFunction(), 0, schema.foldName(ast.span(e)), [])
+    | k == parse.nkVariable(): xe(cxVariable(), 0, ast.span(e), [])
+    | k == parse.nkUnary(): unaryView(mut g, sd, e)
+    | k == parse.nkBinary(): binaryView(mut g, sd, e)
+    | k == parse.nkNullTest(): nullTestView(ast, ast.kid(e, 0), f == 1)
+    | k == parse.nkBetween(): xe(cxBetween(), 0, "", plainRefs(ast.kidsFrom(e, 0)))
+    | k == parse.nkInList(): inListView(ast, e)
+    | k == parse.nkInSelect() or k == parse.nkInTable():
+      xe(cxInSelect(), 0, "", plainRefs([ast.kid(e, 0)]))
+    | k == parse.nkLike(): likeView(ast, e)
+    | k == parse.nkFunction(): functionView(ast, e)
+    | k == parse.nkCase(): xe(cxCase(), 0, "", plainRefs(ast.kidsFrom(e, 0)))
+    | k == parse.nkCast(): xe(cxCast(), 0, ast.span(ast.kid(e, 1)), plainRefs([ast.kid(e, 0)]))
+    | k == parse.nkCollate():
+      xe(cxCollate(), 0, schema.foldName(ast.name(ast.kid(e, 1))), plainRefs([ast.kid(e, 0)]))
+    | k == parse.nkVector(): xe(cxVector(), 0, "", plainRefs(ast.kidsFrom(e, 0)))
+    | else: xe(cxNever(), 0, "", [])
+
+// A literal number: an integer that fits 32 bits by its value
+// (EP_IntValue), any other by its text, digit separators taken out
+// (sqlite3DequoteNumber).
+fn numberView(ast: Ast, e: int) -> XE:
+  text = joinWith(ast.numberText(e).split("_"), "")
+  // `x IN ()` folded is TK_TRUEFALSE, which compares by its token.
+  if ast.flags(e).bitAnd(parse.numTrueFalse()) != 0:
+    return xe(cxTrue(), 0, if text == "1": "true" else: "false", [])
+  if ast.flags(e).bitAnd(1) != 0: return xe(cxFloat(), 0, text, [])
+  v = getInt32(text)
+  if v is int: return xe(cxInt(), v, text, [])
+  xe(cxBigInt(), 0, text, [])
+
+// A unary + or - over a +x takes its place (parse.y's `PLUS|MINUS expr`).
+fn unaryView(mut g: G, sd: XSide, e: int) -> XE:
+  ast = sd.ast
+  t = ast.flags(e)
+  operand = ast.kid(e, 0)
+  if t == tokenize.tkNot(): return xe(cxNot(), 0, "", plainRefs([operand]))
+  if t == tokenize.tkBitnot(): return xe(cxBitnot(), 0, "", plainRefs([operand]))
+  op = if t == tokenize.tkMinus(): cxUminus() else: cxUplus()
+  inner = xView(mut g, sd, XRef(node: operand, mode: xPlain()))
+  if inner.op == cxUplus(): return xe(op, 0, "", inner.kids)
+  xe(op, 0, "", plainRefs([operand]))
+
+// IS and IS NOT DISTINCT FROM are IS, their negations IS NOT; with NULL on
+// the right they are ISNULL and NOTNULL (sqlite3PExprIs), and with a TRUE
+// or FALSE word there, under any COLLATE, TK_TRUTH (resolveExprStep).
+fn binaryView(mut g: G, sd: XSide, e: int) -> XE:
+  ast = sd.ast
+  o = ast.flags(e)
+  l = ast.kid(e, 0)
+  r = ast.kid(e, 1)
+  same = o == parse.opIs() or o == parse.opIsNotDistinct()
+  differ = o == parse.opIsNot() or o == parse.opIsDistinct()
+  if (same or differ) and ast.kind(r) == parse.nkNull(): return nullTestView(ast, l, same)
+  sub = if same: parse.opIs() elif differ: parse.opIsNot() else: o
+  if same or differ:
+    rv = xView(mut g, sd, XRef(node: skipCollate(ast, r), mode: xPlain()))
+    if rv.op == cxTrue(): return xe(cxTruth(), sub, "", plainRefs([l, r]))
+  xe(cxBinary(), sub, "", plainRefs([l, r]))
+
+// ISNULL or NOTNULL of `x`; of a literal under any unary + and -, the
+// integer 0 or 1 it is at once (sqlite3PExprIsNull).
+fn nullTestView(ast: Ast, x: int, is_null: bool) -> XE:
+  let p = x
+  while (
+    ast.kind(p) == parse.nkUnary()
+    and (ast.flags(p) == tokenize.tkPlus() or ast.flags(p) == tokenize.tkMinus())
+  ):
+    now p = ast.kid(p, 0)
+  k = ast.kind(p)
+  if k == parse.nkNumber() or k == parse.nkString() or k == parse.nkBlob():
+    v = if is_null: 0 else: 1
+    return xe(cxInt(), v, v.text(), [])
+  xe(if is_null: cxIsNull() else: cxNotNull(), 0, "", plainRefs([x]))
+
+// `x IN (v)` of one constant value is `x = +v`, as baseTerm takes it.
+fn inListView(ast: Ast, e: int) -> XE:
+  lhs = ast.kid(e, 0)
+  vals = ast.kidsFrom(e, 1)
+  v = vals.get(0) ?: -1
+  if (
+    vals.length() == 1
+    and ast.kind(lhs) != parse.nkVector()
+    and ast.kind(v) != parse.nkCollate()
+    and constantNode(ast, v)
+  ):
+    return xe(
+      cxBinary()
+      parse.opEq()
+      "",
+      [XRef(node: lhs, mode: xPlain()), XRef(node: v, mode: xPlus())]
+    )
+  if vals.length() == 0: return xe(cxNever(), 0, "", [])
+  mut kids: List<XRef> = [XRef(node: lhs, mode: xPlain())]
+  for x in vals:
+    now kids.push(XRef(node: x, mode: xPlain()))
+  xe(cxIn(), 0, "", kids)
+
+// `x LIKE y ESCAPE z` is like(y, x, z).
+fn likeView(ast: Ast, e: int) -> XE:
+  code = ast.flags(e).bitAnd(parse.notFlag().bitNot())
+  name = if:
+    | code == parse.likeGlob(): "glob"
+    | code == parse.likeRegexp(): "regexp"
+    | code == parse.likeMatch(): "match"
+    | else: "like"
+  mut args: List<int> = [ast.kid(e, 1), ast.kid(e, 0)]
+  if ast.kid(e, 2) >= 0: now args.push(ast.kid(e, 2))
+  xe(cxFunction(), 0, name, plainRefs(args))
+
+// A function: its name without case, DISTINCT, and its arguments. One with
+// an ORDER BY, a FILTER or an OVER matches nothing.
+fn functionView(ast: Ast, e: int) -> XE:
+  if ast.kid(e, 2) >= 0 or ast.kid(e, 3) >= 0 or ast.kid(e, 4) >= 0: return xe(cxNever(), 0, "", [])
+  args = ast.kid(e, 1)
+  nodes = if args >= 0: ast.kidsFrom(args, 0) else: []
+  xe(
+    cxFunction()
+    ast.flags(e).bitAnd(1)
+    schema.foldName(ast.name(ast.kid(e, 0)))
+    plainRefs(nodes)
+  )
+
+// A name: a column, through an alias in a WHERE; else TRUE, FALSE or a
+// double-quoted string, as it was resolved.
+fn columnView(mut g: G, sd: XSide, e: int) -> XE:
+  ast = sd.ast
+  n = ast.count(e)
+  if sd.query:
+    r = lookupName(mut g, e)
+    if r is ColRef:
+      if r.source < 0: return xe(cxNever(), 0, "", [])
+      col = if r.column < 0 or r.column == r.table.rowid_alias: -1 else: r.column
+      cur = if r.depth == depth(g): r.source else: -2
+      return XE(
+        op: cxColumn()
+        sub: 0
+        tok: ""
+        kids: []
+        cursor: cur
+        column: col
+        commuted: false
+      )
+    if r is AliasRef:
+      was = useAliases(mut g, r.depth, false)
+      v = xView(mut g, sd, XRef(node: r.expr, mode: xPlain()))
+      useAliases(mut g, r.depth, was)
+      return v
+    return literalName(ast, e)
+  t = sd.table
+  c = columnOfKey(t, schema.foldName(ast.name(ast.kid(e, n.sub(1, saturate)))))
+  if c == -2: return literalName(ast, e)
+  col = if c < 0 or c == t.rowid_alias: -1 else: c
+  XE(op: cxColumn(), sub: 0, tok: "", kids: [], cursor: -1, column: col, commuted: false)
+
+fn literalName(ast: Ast, e: int) -> XE:
+  if ast.count(e) != 1: return xe(cxNever(), 0, "", [])
+  word = schema.foldName(ast.span(e))
+  if word == "true" or word == "false": return xe(cxTrue(), 0, ast.span(e), [])
+  if ast.span(e).startsWith("\""): return xe(cxString(), 0, ast.name(e), [])
+  xe(cxNever(), 0, "", [])
+
+// A term as its WhereTerm's pExpr: a comparison as the analysis left it,
+// commuted or not, the one value of `x IN (v)` under a +; an IN an OR
+// made; else the term's own expression, under any COLLATE at its top.
+// `x IS TRUE` is TK_TRUTH, which the analysis leaves no comparison, so its
+// own expression gives it.
+// null for a term that matches nothing.
+fn termView(mut g: G, a: ATerm) -> XE | null:
+  // Not here yet: a table-valued function's argument term implying a partial
+  // index's WHERE, as `json_each(t.j)` implies `t.j IS NOT NULL`.
+  if a.vnull or a.always_false or a.tvf >= 0:
+    return null
+  s = a.shape
+  if (s >= aoEq() and s <= aoGe()) or s == aoIs():
+    sub = if:
+      | s == aoEq(): parse.opEq()
+      | s == aoGt(): parse.opGt()
+      | s == aoLe(): parse.opLe()
+      | s == aoLt(): parse.opLt()
+      | s == aoGe(): parse.opGe()
+      | else: parse.opIs()
+    rhs = XRef(node: a.rhs, mode: if a.rhs_plus: xPlus() else: xPlain())
+    return XE(
+      op: cxBinary()
+      sub: sub
+      tok: ""
+      kids: [XRef(node: a.lhs, mode: xPlain()), rhs]
+      cursor: -2
+      column: -2
+      commuted: a.commuted
+    )
+  if a.node >= 0:
+    return xView(mut g, querySide(g), XRef(node: skipCollate(g.ast, a.node), mode: xPlain()))
+  if s == aoIn() and a.in_coll < 0 and a.sel < 0 and a.items.length() > 0:
+    mut kids: List<XRef> = [XRef(node: a.lhs, mode: xPlain())]
+    for x in a.items:
+      now kids.push(XRef(node: x, mode: xPlain()))
+    return xe(cxIn(), 0, "", kids)
+  null
+
+// ---------------------------------------------------------------------
+// sqlite3ExprCompare
+
+// Whether `a`, of the statement's tree, is `b`, of the index's: a column
+// of the index's table is the statement's column of the table at `itab`
+// in the scope; with `itab` -1 no column is.
+fn sameX(mut g: G, a: XE, b: XE, sd: XSide, itab: int) -> bool:
+  op = a.op
+  if op == cxVariable() or op != b.op or a.commuted != b.commuted: return false
+  if op == cxNever() or op == cxInSelect(): return false
+  if op == cxNull() or op == cxNone(): return true
+  if op == cxInt(): return a.sub == b.sub
+  if op == cxBigInt() or op == cxFloat() or op == cxString() or op == cxBlob() or op == cxTrue():
+    return a.tok == b.tok
+  if op == cxColumn(): return itab >= 0 and a.cursor == itab and a.column == b.column
+  if (op == cxFunction() or op == cxCollate() or op == cxCast()) and a.tok != b.tok: return false
+  if (op == cxFunction() or op == cxBinary() or op == cxTruth()) and a.sub != b.sub: return false
+  if a.kids.length() != b.kids.length(): return false
+  qs = querySide(g)
+  let i = 0
+  while i < a.kids.length():
+    ka = a.kids.get(i) ?: return false
+    kb = b.kids.get(i) ?: return false
+    va = xView(mut g, qs, ka)
+    vb = xView(mut g, sd, kb)
+    same = sameX(mut g, va, vb, sd, itab)
+    if not same: return false
+    now i = i.add(1, saturate)
+  true
+
+// ---------------------------------------------------------------------
+// sqlite3ExprImpliesExpr
+
+// Whether `a`, of the statement's tree, can be true only when the index's
+// node `p` is: it is `p`; `p` is an OR one side of which it implies; `p`
+// is `x NOT NULL` and `a` can be true only when x is not NULL; or `a` is
+// an IIF whose condition implies `p`.
+fn impliesX(mut g: G, a: XE, sd: XSide, p: XRef, itab: int) -> bool:
+  pe = xView(mut g, sd, p)
+  same = sameX(mut g, a, pe, sd, itab)
+  if same: return true
+  if pe.op == cxBinary() and pe.sub == parse.opOr():
+    left = impliesX(mut g, a, sd, pe.kids.get(0) ?: XRef(node: -1, mode: 0), itab)
+    if left: return true
+    right = impliesX(mut g, a, sd, pe.kids.get(1) ?: XRef(node: -1, mode: 0), itab)
+    if right: return true
+  if pe.op == cxNotNull():
+    nn = impliesNotNull(mut g, a, sd, pe.kids.get(0) ?: XRef(node: -1, mode: 0), itab, false)
+    if nn: return true
+  cond = iifCondition(mut g, a)
+  if cond is XRef:
+    inner = xView(mut g, querySide(g), cond)
+    return impliesX(mut g, inner, sd, p, itab)
+  false
+
+// exprImpliesNotNull: whether `a` can be true (or, once `seen_not`, not
+// NULL) only when the index's node `nn` is not NULL.
+fn impliesNotNull(mut g: G, a: XE, sd: XSide, nn: XRef, itab: int, seen_not: bool) -> bool:
+  ne = xView(mut g, sd, nn)
+  same = sameX(mut g, a, ne, sd, itab)
+  if same: return ne.op != cxNull()
+  qs = querySide(g)
+  op = a.op
+  k0 = a.kids.get(0) ?: XRef(node: -1, mode: 0)
+  if op == cxIn() or op == cxInSelect():
+    if seen_not and op == cxInSelect(): return false
+    kid = xView(mut g, qs, k0)
+    return impliesNotNull(mut g, kid, sd, nn, itab, true)
+  if op == cxBetween():
+    if seen_not: return false
+    lo_kid = xView(mut g, qs, a.kids.get(1) ?: k0)
+    lo = impliesNotNull(mut g, lo_kid, sd, nn, itab, true)
+    if lo: return true
+    hi_kid = xView(mut g, qs, a.kids.get(2) ?: k0)
+    hi = impliesNotNull(mut g, hi_kid, sd, nn, itab, true)
+    if hi: return true
+    kid = xView(mut g, qs, k0)
+    return impliesNotNull(mut g, kid, sd, nn, itab, true)
+  if op == cxTruth():
+    if seen_not or a.sub != parse.opIs(): return false
+    kid = xView(mut g, qs, k0)
+    return impliesNotNull(mut g, kid, sd, nn, itab, true)
+  if op == cxBinary():
+    s = a.sub
+    k1 = a.kids.get(1) ?: k0
+    compares = (
+      s == parse.opEq()
+      or s == parse.opNe()
+      or s == parse.opLt()
+      or s == parse.opLe()
+      or s == parse.opGt()
+      or s == parse.opGe()
+      or s == parse.opPlus()
+      or s == parse.opMinus()
+      or s == parse.opBitOr()
+      or s == parse.opLshift()
+      or s == parse.opRshift()
+      or s == parse.opConcat()
+    )
+    arith = (
+      s == parse.opStar()
+      or s == parse.opRem()
+      or s == parse.opBitAnd()
+      or s == parse.opSlash()
+    )
+    if not compares and not arith: return false
+    sn = seen_not or compares
+    right_kid = xView(mut g, qs, k1)
+    right = impliesNotNull(mut g, right_kid, sd, nn, itab, sn)
+    if right: return true
+    kid = xView(mut g, qs, k0)
+    return impliesNotNull(mut g, kid, sd, nn, itab, sn)
+  if op == cxCollate() or op == cxUplus() or op == cxUminus():
+    kid = xView(mut g, qs, k0)
+    return impliesNotNull(mut g, kid, sd, nn, itab, seen_not)
+  if op == cxBitnot() or op == cxNot():
+    kid = xView(mut g, qs, k0)
+    return impliesNotNull(mut g, kid, sd, nn, itab, true)
+  false
+
+// sqlite3ExprIsIIF: `CASE WHEN x THEN y END`, with an ELSE that is never
+// true or none, or iif(x, y) and iif(x, y, z) with such a z: x, its
+// condition.
+fn iifCondition(mut g: G, a: XE) -> XRef | null:
+  qs = querySide(g)
+  if a.op == cxCase() and a.kids.length() == 4:
+    operand = xView(mut g, qs, a.kids.get(0) ?: XRef(node: -1, mode: 0))
+    if operand.op != cxNone(): return null
+    other = xView(mut g, qs, a.kids.get(1) ?: XRef(node: -1, mode: 0))
+    never = notTrue(mut g, other)
+    if other.op == cxNone() or never: return a.kids.get(2)
+    return null
+  if a.op == cxFunction() and (a.tok == "iif" or a.tok == "if"):
+    if a.kids.length() == 2: return a.kids.get(0)
+    if a.kids.length() == 3:
+      third = xView(mut g, qs, a.kids.get(2) ?: XRef(node: -1, mode: 0))
+      never = notTrue(mut g, third)
+      if never: return a.kids.get(0)
+  null
+
+// sqlite3ExprIsNotTrue: NULL, FALSE, or an integer that is 0.
+fn notTrue(mut g: G, x: XE) -> bool:
+  if x.op == cxNull(): return true
+  if x.op == cxTrue(): return schema.foldName(x.tok) == "false"
+  if x.op == cxInt(): return x.sub == 0
+  if x.op == cxUplus() or x.op == cxUminus():
+    inner = xView(mut g, querySide(g), x.kids.get(0) ?: XRef(node: -1, mode: 0))
+    return inner.op == cxInt() and inner.sub == 0
+  false
+
+// ---------------------------------------------------------------------
+// The planner's part
+
+// The conjuncts of a partial index's WHERE, split at AND as
+// whereUsablePartialIndex walks it.
+fn conjunctsOf(ast: Ast, e: int, mut out: List<int>):
+  if ast.kind(e) == parse.nkBinary() and ast.flags(e) == parse.opAnd():
+    conjunctsOf(ast, ast.kid(e, 0), mut out)
+    conjunctsOf(ast, ast.kid(e, 1), mut out)
+    return
+  now out.push(e)
+
+// The partial indexes among `ixs`; `scope_of` gives each of plan's tables
+// its place among the scope's `sources`.
+fn partsOf(ixs: Indexes, scope_of: List<int>, sources: List<Source>) -> List<PartIndex>:
+  mut out: List<PartIndex> = []
+  let i = 0
+  for ix in ixs.indexes:
+    info = ixs.infos.get(i)
+    if ix.where_node >= 0 and info is plan.Index:
+      s = scope_of.get(info.source) ?: info.source
+      src = sources.get(s)
+      if src is Source:
+        mut conj: List<int> = []
+        conjunctsOf(ix.ast, ix.where_node, mut conj)
+        now out.push(PartIndex(index: i, source: s, ix: ix, table: src.table, conjuncts: conj))
+    now i = i.add(1, saturate)
+  out
+
+// The conjuncts of `parts` that term `a` implies, as whereUsablePartialIndex
+// asks of each term: sqlite3ExprImpliesExpr at the index's table, and not
+// at no table (a term that would imply it of any table). The planner
+// checks the term's joins and TERM_VNULL.
+fn termImplies(mut g: G, a: ATerm, parts: List<PartIndex>) -> List<plan.Implied>:
+  mut out: List<plan.Implied> = []
+  if parts.length() == 0: return out
+  te = termView(mut g, a)
+  if not (te is XE): return out
+  x = te ?: return out
+  for p in parts:
+    sd = indexSide(p)
+    let k = 0
+    for c in p.conjuncts:
+      r = XRef(node: c, mode: xPlain())
+      at_table = impliesX(mut g, x, sd, r, p.source)
+      if at_table:
+        anywhere = impliesX(mut g, x, sd, r, -1)
+        if not anywhere: now out.push(plan.Implied(index: p.index, part: k))
+      now k = k.add(1, saturate)
+  out
+
+// whereApplyPartialIndexConstraints: the terms not yet coded that are
+// a conjunct of the WHERE of `ix`, which drives a loop over the table at
+// `itab`, need no test.
+fn applyPartial(
+  mut g: G
+  ts: List<ATerm>
+  mut coded: List<bool>
+  ix: schema.Index
+  t: schema.Table
+  itab: int
+):
+  if ix.where_node < 0: return
+  mut conj: List<int> = []
+  conjunctsOf(ix.ast, ix.where_node, mut conj)
+  sd = XSide(query: false, ast: ix.ast, table: t)
+  for c in conj:
+    pe = xView(mut g, sd, XRef(node: c, mode: xPlain()))
+    let j = 0
+    for a in ts:
+      if not (coded.get(j) ?: true) and not a.virtual:
+        te = termView(mut g, a)
+        if te is XE:
+          same = sameX(mut g, te, pe, sd, itab)
+          if same: put(mut coded, j, true)
+      now j = j.add(1, saturate)
+
+// wherePartIdxExpr: the columns the WHERE of `ix` fixes, as bits, so that
+// an index without them can still cover the statement. At an AND it goes
+// down the right side and takes the left as one conjunct. A conjunct counts
+// when it is `column = constant` or `column IS constant` (no NULL, TRUE or
+// FALSE) of a column with an affinity of TEXT or above, compared under
+// BINARY.
+fn fixedColumns(ix: schema.Index, t: schema.Table) -> int:
+  if ix.where_node < 0: return 0
+  fixedIn(ix.ast, ix.where_node, t)
+
+fn fixedIn(ast: Ast, e: int, t: schema.Table) -> int:
+  if ast.kind(e) == parse.nkBinary() and ast.flags(e) == parse.opAnd():
+    return fixedIn(ast, ast.kid(e, 1), t).bitOr(fixedColumn(ast, ast.kid(e, 0), t))
+  fixedColumn(ast, e, t)
+
+fn fixedColumn(ast: Ast, e: int, t: schema.Table) -> int:
+  let l = -1
+  let r = -1
+  k = ast.kind(e)
+  f = ast.flags(e)
+  is_form = f == parse.opIs() or f == parse.opIsNotDistinct()
+  if (
+    k == parse.nkBinary()
+    and (
+      f == parse.opEq()
+      or (
+        is_form
+        and ast.kind(ast.kid(e, 1)) != parse.nkNull()
+        and not indexTruthWord(ast, t, ast.kid(e, 1))
+      )
+    )
+  ):
+    now l = ast.kid(e, 0)
+    now r = ast.kid(e, 1)
+  elif k == parse.nkInList() and f.bitAnd(parse.notFlag()) == 0 and ast.count(e) == 2:
+    v = ast.kid(e, 1)
+    if (
+      ast.kind(ast.kid(e, 0)) != parse.nkVector()
+      and ast.kind(v) != parse.nkCollate()
+      and constantNode(ast, v)
+    ):
+      now l = ast.kid(e, 0)
+      now r = v
+  if l < 0 or ast.kind(l) != parse.nkColumn() or not constantNode(ast, r): return 0
+  c = columnOfKey(t, schema.foldName(ast.name(ast.kid(l, ast.count(l).sub(1, saturate)))))
+  if c < 0 or c == t.rowid_alias or c >= 63: return 0
+  col = t.columns.get(c) ?: return 0
+  if col.affinity < value.affText(): return 0
+  // sqlite3BinaryCompareCollSeq: a COLLATE on the right, else the column's.
+  coll = rightCollation(ast, r) ?: col.collation
+  if coll != "" and schema.foldName(coll) != "binary": return 0
+  1.shiftLeft(c, wrap)
+
+// A TRUE or FALSE word under any COLLATE that names no column of `t`.
+fn indexTruthWord(ast: Ast, t: schema.Table, e: int) -> bool:
+  r = skipCollate(ast, e)
+  if ast.kind(r) != parse.nkColumn() or ast.count(r) != 1: return false
+  word = schema.foldName(ast.span(r))
+  if word != "true" and word != "false": return false
+  columnOfKey(t, word) == -2
+
+// The collation a COLLATE in `e` gives it, the leftmost first, as
+// sqlite3ExprCollSeq looks down an expression with EP_Collate; null for
+// none. A subquery's are its own.
+fn rightCollation(ast: Ast, e: int) -> str | null:
+  if e < 0: return null
+  k = ast.kind(e)
+  if k == parse.nkCollate(): return ast.name(ast.kid(e, 1))
+  if isSubquery(k): return null
+  for kid in ast.kidsFrom(e, 0):
+    c = rightCollation(ast, kid)
+    if c is str: return c
+  null

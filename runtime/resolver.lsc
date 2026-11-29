@@ -1,0 +1,1246 @@
+// resolver: the name lookup behind src/runtime-io.c's TCP connect, in
+// LightScript, on Linux and arm64 macOS, in place of the C library's getaddrinfo(3) and
+// freeaddrinfo(3). `lsc_getaddrinfo` and
+// `lsc_freeaddrinfo` keep those signatures and `struct addrinfo`, and
+// `runtime::emit_program_with_io` renames the io text's two calls to them.
+// It is a unit of its own, after `io`: the checker's cost for each call
+// grows with the unit, and in one unit with io.lsc it added 759 M
+// instructions to `lsc ir`, against 364 M alone. The C runs it on a
+// system stack, as it ran the C library's.
+//
+// A host is looked up as the C library looks it up with /etc/nsswitch.conf's
+// `hosts: files dns`:
+// 1. a numeric IPv4 or IPv6 address is that address;
+// 2. else each /etc/hosts line that names the host gives its address;
+// 3. else DNS. For each name that /etc/resolv.conf's `search` (or
+//    `domain`) and `ndots` make of the host, in turn, until one has
+//    addresses: an A query, then an AAAA query, over UDP to each
+//    `nameserver` in turn, `attempts` times, each waiting as glibc waits,
+//    `timeout` seconds at first; over TCP when an answer is truncated.
+//    With `options use-vc`, glibc's word, or `usevc`, the BSD resolver's,
+//    each query goes over TCP from the first, to each `nameserver` in turn
+//    once, as glibc's res_send asks with RES_USEVC.
+// The addresses are then ordered by RFC 6724's rules 1 and 6, as glibc
+// orders them: a destination that the kernel has no route to goes last,
+// then by precedence (::1, then other IPv6, then IPv4); else they keep
+// their order.
+//
+// What the C library did that this does not (docs/m8-runtime.md): NSS
+// modules other than files and dns (mDNS for `.local`, LDAP, systemd's
+// `myhostname`); inet_aton(3)'s short, octal and hexadecimal IPv4 forms;
+// IPv6 scope IDs (`fe80::1%eth0`); service names; resolv.conf's `rotate`,
+// `edns0`, `single-request` and `no-aaaa`; the LOCALDOMAIN,
+// RES_OPTIONS and HOSTALIASES variables; /etc/gai.conf; and RFC 6724's
+// rules 2 to 5 and 7 to 9, which need each destination's source address.
+// As musl does, any A or AAAA record in an answer counts, whatever its
+// owner name; glibc checks each name against the CNAME chain.
+
+@extern("lsc_sys_read")
+fn systemRead(fd: int32, data: Addr, length: uint64) -> int
+
+@extern("lsc_sys_write")
+fn systemWrite(fd: int32, data: Addr, length: uint64) -> int
+
+@extern("lsc_sys_openat")
+fn systemOpenat(dir: int32, path: Addr, flags: int32, mode: int32) -> int
+
+@extern("lsc_sys_close")
+fn systemClose(fd: int32) -> int
+
+@extern("lsc_sys_getrandom")
+fn systemRandom(data: Addr, length: uint64, flags: uint32) -> int
+
+@extern("lsc_sys_poll")
+fn systemPoll(fds: Addr, count: uint64, timeout: int32) -> int
+
+@extern("lsc_sys_clock_gettime")
+fn systemClock(clock: int32, time: Addr) -> int
+
+// The built-in waits' clock (runtime/linux.lsc), for the limit and the
+// waits on a server: 0, or -1 when it could not be read.
+@extern("lsc.wait_clock_read")
+fn waitClockRead(time: Addr) -> int32
+
+// Whether a read of `waitClockRead`'s clock failed during this thread's
+// lookup, which runs on the one thread from `getAddressInfoBy`'s start to
+// its end.
+fn clockLost() -> Addr:
+  rt.threadLocal(uint64, "lsc.resolver.clock_lost", 0)
+
+// Whether this thread's lookup has a limit (`getAddressInfoBy`): only such
+// a lookup treats a clock that can't be read as past its limit. A lookup
+// with none waits on each server as it did before, a failed read counting
+// as time 0, so an untimed connect or send resolves as it did.
+fn lookupTimed() -> Addr:
+  rt.threadLocal(uint64, "lsc.resolver.timed", 0)
+
+fn timed() -> bool:
+  lookupTimed().loadAligned(uint64) != 0
+
+@extern("lsc_sys_socket")
+fn systemSocket(family: int32, kind: int32, protocol: int32) -> int
+
+@extern("lsc_sys_connect")
+fn systemConnect(fd: int32, address: Addr, length: uint32) -> int
+
+@extern("lsc_sys_uname")
+fn systemNames(names: Addr) -> int
+
+// The most addresses one lookup gives. glibc has no limit; a 512-byte UDP
+// answer holds at most 30 A records.
+fn mostAddresses() -> int:
+  64
+
+// SOCK_NONBLOCK, the same on every target: runtime/darwin.lsc's socket
+// takes Linux's type bits.
+fn nonBlocking() -> int32:
+  2048
+
+// SOCK_CLOEXEC, the same on every target, as SOCK_NONBLOCK is.
+fn closeOnExec() -> int32:
+  524288
+
+// The values that differ between Linux and macOS, macOS's from xnu's
+// bsd/sys/fcntl.h, errno.h and socket.h and Libc's include/_time.h.
+// O_CLOEXEC, for openat.
+@target("linux-x86_64", "linux-arm64")
+fn fileCloseOnExec() -> int32:
+  524288
+
+@target("macos-arm64")
+fn fileCloseOnExec() -> int32:
+  16777216
+
+// AT_FDCWD.
+@target("linux-x86_64", "linux-arm64")
+fn here() -> int32:
+  -100
+
+@target("macos-arm64")
+fn here() -> int32:
+  -2
+
+// AF_INET6. AF_INET is 2 on both.
+@target("linux-x86_64", "linux-arm64")
+fn inet6() -> int:
+  10
+
+@target("macos-arm64")
+fn inet6() -> int:
+  30
+
+// CLOCK_MONOTONIC.
+@target("linux-x86_64", "linux-arm64")
+fn monotonicClock() -> int32:
+  1
+
+@target("macos-arm64")
+fn monotonicClock() -> int32:
+  6
+
+// EAGAIN, negated.
+@target("linux-x86_64", "linux-arm64")
+fn again() -> int:
+  -11
+
+@target("macos-arm64")
+fn again() -> int:
+  -35
+
+// EINPROGRESS, negated.
+@target("linux-x86_64", "linux-arm64")
+fn inProgress() -> int:
+  -115
+
+@target("macos-arm64")
+fn inProgress() -> int:
+  -36
+
+// A socket address's first two bytes: Linux's 16-bit family, or macOS's
+// length byte, then its family byte.
+@target("linux-x86_64", "linux-arm64")
+fn storeFamily(address: Addr, family: int, length: int):
+  address.store(uint16, family.to(uint16, wrap))
+
+@target("macos-arm64")
+fn storeFamily(address: Addr, family: int, length: int):
+  address.store(uint8, length.to(uint8, wrap))
+  address.offset(1).store(uint8, family.to(uint8, wrap))
+
+// `struct addrinfo`'s ai_addr and ai_canonname: Linux has the address
+// first, at 24; macOS has the name first (Libinfo's netdb.h).
+@target("linux-x86_64", "linux-arm64")
+fn addressAt() -> int:
+  24
+
+@target("macos-arm64")
+fn addressAt() -> int:
+  32
+
+@target("linux-x86_64", "linux-arm64")
+fn canonicalAt() -> int:
+  32
+
+@target("macos-arm64")
+fn canonicalAt() -> int:
+  24
+
+fn lengthOf(text: Addr) -> int:
+  let length = 0
+  while text.offset(length).load(uint8) != 0:
+    now length = length.add(1, wrap)
+  length
+
+// The whole file at `path` in a new buffer, with its length in `size`;
+// null when it cannot be opened or read, or the budget is spent.
+fn readFile(path: Addr, size: Addr) -> Addr:
+  // AT_FDCWD.
+  opened = systemOpenat(here(), path, fileCloseOnExec(), 0)
+  if opened < 0: return rt.null()
+  fd = opened.to(int32, wrap)
+  let capacity = 4096
+  let buffer = rt.alloc(4096, rt.null())
+  let done = 0
+  while not buffer.isNull():
+    if done == capacity:
+      larger = rt.alloc(capacity.mul(2, wrap).to(uint64, wrap), rt.null())
+      if not larger.isNull(): rt.copy(rt.data(larger), rt.data(buffer), done.to(uint64, wrap))
+      rt.release(buffer)
+      now buffer = larger
+      now capacity = capacity.mul(2, wrap)
+      continue
+    count = systemRead(fd, rt.data(buffer).offset(done), capacity.sub(done, wrap).to(uint64, wrap))
+    if count > 0:
+      now done = done.add(count, wrap)
+    elif count != -4:
+      if count < 0:
+        rt.release(buffer)
+        now buffer = rt.null()
+      break
+  systemClose(fd)
+  size.store(int, done)
+  buffer
+
+// What a lookup's DNS queries came to.
+fn answered() -> int:
+  0
+
+fn noSuchName() -> int:
+  1
+
+fn serverFailure() -> int:
+  2
+
+fn silence() -> int:
+  3
+
+// getaddrinfo(3) for `host` and the decimal port `port_text`, or 0 with
+// none: 0 with the list in `out`, or a negative EAI_* number. `hints`
+// may give a family, 0, 2 (AF_INET) or `inet6` (AF_INET6), a socket type, 1
+// (SOCK_STREAM, the io C's) or 2 (SOCK_DGRAM), and the flags
+// AI_NUMERICHOST (4) and AI_NUMERICSERV (1024). Null hints are a stream.
+@export("lsc_getaddrinfo")
+fn getAddressInfo(host: Addr, port_text: Addr, hints: Addr, out: Addr) -> int32:
+  getAddressInfoBy(host, port_text, hints, out, -1)
+
+// Whether this thread's last timed lookup (`getAddressInfoBy`) met a read
+// of the clock that failed, found addresses or not: 1 or 0. A timed
+// connect, on the same thread just after its lookup, gives the clock's
+// error then (runtime/streams.lsc, `tcpLookUp`), so a failure the lookup
+// saw is never lost to a later good read.
+@export("lsc_getaddrinfo_clock_lost")
+fn lookupClockLost() -> int32:
+  if timed() and clockLost().loadAligned(uint64) != 0: int32(1) else: int32(0)
+
+// `lsc_getaddrinfo`, which waits for DNS no later than `limit`, a
+// time on `clockMs`'s clock, or -1 for no limit: a timed `net.connect`'s
+// deadline (runtime/streams.lsc, `tcpLookUp`). A lookup that reaches the
+// limit gives up as one that no server answers does, EAI_AGAIN (-3).
+@export("lsc_getaddrinfo_by")
+fn getAddressInfoBy(host: Addr, port_text: Addr, hints: Addr, out: Addr, limit: int) -> int32:
+  let flags = 0
+  let family = 0
+  let kind = 1
+  if not hints.isNull():
+    now flags = int(hints.load(int32))
+    now family = int(hints.offset(4).load(int32))
+    now kind = int(hints.offset(8).load(int32))
+  // EAI_BADFLAGS, EAI_FAMILY, EAI_SOCKTYPE, EAI_SERVICE.
+  if flags.bitAnd(-1029) != 0:
+    return -1
+  if family != 0 and family != 2 and family != inet6(): return -6
+  if kind != 1 and kind != 2: return -7
+  port = portOf(port_text)
+  if port < 0: return -8
+  // EAI_NONAME.
+  if host.isNull():
+    return -2
+  length = lengthOf(host)
+  if length == 0: return -2
+  // The count, then `mostAddresses` entries of 24 bytes: the family, then
+  // the address's 4 or 16 bytes.
+  found = rt.frame(uint64, 200)
+  let status = -2
+  clockLost().storeAligned(uint64, 0)
+  lookupTimed().storeAligned(uint64, if limit >= 0: uint64(1) else: uint64(0))
+  if not numeric(host, length, family, found):
+    if flags.bitAnd(4) != 0: return -2
+    hostsFile(host, length, family, found)
+    if found.load(int) == 0: now status = lookUp(host, length, family, found, limit)
+  count = found.load(int)
+  // A timed lookup that found nothing and stopped asking when a read of
+  // the clock failed (`ask`) gave up for want of a clock, not of a name:
+  // EAI_SYSTEM (-11), which a connect gives as the clock's error
+  // (runtime/streams.lsc, `tcpLookUp`). Addresses found before it are
+  // given.
+  if count == 0 and timed() and clockLost().loadAligned(uint64) != 0:
+    return -11
+  if count == 0: return status.to(int32, wrap)
+  if count > 1: order(found, port)
+  listOf(found, kind, port, out).to(int32, wrap)
+
+// freeaddrinfo(3): the list's buffer, whose address is the word 16 bytes
+// before the first entry.
+@export("lsc_freeaddrinfo")
+fn freeAddressInfo(list: Addr):
+  if list.isNull(): return
+  rt.release(rt.address(list.word().sub(16, wrap)).load(Addr))
+
+// The decimal port in `text`, 0 for none, or -1.
+fn portOf(text: Addr) -> int:
+  if text.isNull(): return 0
+  let at = 0
+  let port = 0
+  while text.offset(at).load(uint8) != 0:
+    digit = text.offset(at).load(uint8)
+    if digit < 48 or digit > 57 or at >= 5: return -1
+    now port = port.mul(10, wrap).add(int(digit).sub(48, wrap), wrap)
+    now at = at.add(1, wrap)
+  if at == 0 or port > 65535: return -1
+  port
+
+// Whether `host` is a numeric address. If it is, and `family` takes it, it
+// goes into `found`.
+fn numeric(host: Addr, length: int, family: int, found: Addr) -> bool:
+  address = rt.scratch(uint8, 16)
+  if parseFour(host, length, address):
+    if family != inet6(): addFound(found, 2, address)
+    return true
+  if parseSixteen(host, length, address):
+    if family != 2: addFound(found, inet6(), address)
+    return true
+  false
+
+fn addFound(found: Addr, family: int, address: Addr):
+  count = found.load(int)
+  if count >= mostAddresses(): return
+  entry = found.offset(count.mul(24, wrap).add(8, wrap))
+  entry.store(int, family)
+  rt.copy(entry.offset(8), address, if family == 2: uint64(4) else: uint64(16))
+  found.store(int, count.add(1, wrap))
+
+fn isDigit(byte: uint8) -> bool:
+  byte >= 48 and byte <= 57
+
+// Space, or a tab, line feed, vertical tab, form feed or carriage return.
+fn isBlank(byte: uint8) -> bool:
+  byte == 32 or (byte >= 9 and byte <= 13)
+
+fn lowerCase(byte: uint8) -> uint8:
+  if byte >= 65 and byte <= 90: byte.add(32, wrap) else: byte
+
+// A hexadecimal digit's value, or -1.
+fn hexValue(byte: uint8) -> int:
+  if isDigit(byte): return int(byte).sub(48, wrap)
+  lower = lowerCase(byte)
+  if lower >= 97 and lower <= 102: return int(lower).sub(87, wrap)
+  -1
+
+// Whether `text`, `length` bytes, is an IPv4 address as inet_pton(3) takes
+// one: four numbers from 0 to 255, with no leading zero, between dots. Its
+// 4 bytes go to `out`.
+fn parseFour(text: Addr, length: int, out: Addr) -> bool:
+  let at = 0
+  let part = 0
+  while part < 4:
+    first = at
+    let value = 0
+    while at < length and at.sub(first, wrap) < 4 and isDigit(text.offset(at).load(uint8)):
+      now value = value.mul(10, wrap).add(int(text.offset(at).load(uint8)).sub(48, wrap), wrap)
+      now at = at.add(1, wrap)
+    digits = at.sub(first, wrap)
+    if digits == 0 or digits > 3 or value > 255: return false
+    if digits > 1 and text.offset(first).load(uint8) == 48: return false
+    out.offset(part).store(uint8, value.to(uint8, wrap))
+    now part = part.add(1, wrap)
+    if part < 4:
+      if at >= length or text.offset(at).load(uint8) != 46: return false
+      now at = at.add(1, wrap)
+  at == length
+
+// Whether `text`, `length` bytes, is an IPv6 address as inet_pton(3) takes
+// one: up to eight groups of 1 to 4 hexadecimal digits between colons,
+// one `::` for one or more zero groups, and an IPv4 address as the last 4
+// bytes. Its 16 bytes go to `out`.
+fn parseSixteen(text: Addr, length: int, out: Addr) -> bool:
+  out.store(uint64, 0)
+  out.offset(8).store(uint64, 0)
+  let at = 0
+  if length > 0 and text.load(uint8) == 58:
+    if length < 2 or text.offset(1).load(uint8) != 58: return false
+    now at = 1
+  let filled = 0
+  let gap = -1
+  let group = 0
+  let digits = 0
+  let token = at
+  let dotted = false
+  while at < length:
+    byte = text.offset(at).load(uint8)
+    now at = at.add(1, wrap)
+    value = hexValue(byte)
+    if value >= 0:
+      now group = group.shiftLeft(4, wrap).bitOr(value)
+      now digits = digits.add(1, wrap)
+      if digits > 4: return false
+      continue
+    if byte == 58:
+      now token = at
+      if digits == 0:
+        if gap >= 0: return false
+        now gap = filled
+        continue
+      if at >= length or filled > 14: return false
+      out.offset(filled).store(uint8, group.shiftRight(8).to(uint8, wrap))
+      out.offset(filled.add(1, wrap)).store(uint8, group.bitAnd(255).to(uint8, wrap))
+      now filled = filled.add(2, wrap)
+      now group = 0
+      now digits = 0
+      continue
+    if (
+      byte == 46
+      and filled <= 12
+      and parseFour(text.offset(token), length.sub(token, wrap), out.offset(filled))
+    ):
+      now filled = filled.add(4, wrap)
+      now digits = 0
+      now dotted = true
+      break
+    return false
+  if digits > 0:
+    if filled > 14: return false
+    out.offset(filled).store(uint8, group.shiftRight(8).to(uint8, wrap))
+    out.offset(filled.add(1, wrap)).store(uint8, group.bitAnd(255).to(uint8, wrap))
+    now filled = filled.add(2, wrap)
+  if gap >= 0:
+    // `::` stands for at least one group.
+    if filled == 16:
+      return false
+    moved = filled.sub(gap, wrap)
+    let step = 1
+    while step <= moved:
+      from = gap.add(moved, wrap).sub(step, wrap)
+      out.offset(16.sub(step, wrap)).store(uint8, out.offset(from).load(uint8))
+      out.offset(from).store(uint8, 0)
+      now step = step.add(1, wrap)
+    now filled = 16
+  filled == 16 and (dotted or at == length)
+
+// Each address that an /etc/hosts line naming `host` gives, of `family`
+// (0 for both), into `found`. As glibc's files module does: every line,
+// with the names' case ignored, and from `#` to the end a comment.
+fn hostsFile(host: Addr, length: int, family: int, found: Addr):
+  bytes = rt.frame(int, 1)
+  buffer = readFile(rt.external(uint8, 11, "lsc.io.hosts"), bytes)
+  if buffer.isNull(): return
+  size = bytes.load(int)
+  data = rt.data(buffer)
+  address = rt.scratch(uint8, 16)
+  let line = 0
+  while line < size:
+    let end = line
+    while end < size and data.offset(end).load(uint8) != 10 and data.offset(end).load(uint8) != 35:
+      now end = end.add(1, wrap)
+    let next = end
+    while next < size and data.offset(next).load(uint8) != 10:
+      now next = next.add(1, wrap)
+    // The address, then the names.
+    let at = line
+    while at < end and isBlank(data.offset(at).load(uint8)):
+      now at = at.add(1, wrap)
+    first = at
+    while at < end and not isBlank(data.offset(at).load(uint8)):
+      now at = at.add(1, wrap)
+    last = at
+    let named = false
+    while at < end and not named:
+      while at < end and isBlank(data.offset(at).load(uint8)):
+        now at = at.add(1, wrap)
+      name = at
+      while at < end and not isBlank(data.offset(at).load(uint8)):
+        now at = at.add(1, wrap)
+      if at.sub(name, wrap) == length and sameName(data.offset(name), host, length):
+        now named = true
+    if named and last > first:
+      if parseFour(data.offset(first), last.sub(first, wrap), address):
+        if family != inet6(): addFound(found, 2, address)
+      elif parseSixteen(data.offset(first), last.sub(first, wrap), address):
+        if family != 2: addFound(found, inet6(), address)
+    now line = next.add(1, wrap)
+  rt.release(buffer)
+
+// Whether `length` bytes at `a` and at `b` are the same, with ASCII
+// letters' case ignored.
+fn sameName(a: Addr, b: Addr, length: int) -> bool:
+  let at = 0
+  while at < length:
+    if lowerCase(a.offset(at).load(uint8)) != lowerCase(b.offset(at).load(uint8)): return false
+    now at = at.add(1, wrap)
+  true
+
+// DNS for `host`: 0, or EAI_AGAIN (-3) when no server answered or a server
+// failed, else EAI_NONAME (-2). As glibc's res_search: a name with a final
+// dot is asked as it is, and only so. Else a name with `ndots` dots or
+// more is asked as it is first, then with each search domain after it;
+// one with fewer is asked with each search domain, then as it is. No
+// answer from any server ends the search.
+fn lookUp(host: Addr, length: int, family: int, found: Addr, limit: int) -> int:
+  conf = rt.frame(uint64, 28)
+  names = rt.frame(uint8, 256)
+  configure(conf, names)
+  wire = rt.scratch(uint8, 256)
+  let dots = 0
+  let at = 0
+  while at < length:
+    if host.offset(at).load(uint8) == 46: now dots = dots.add(1, wrap)
+    now at = at.add(1, wrap)
+  whole = host.offset(length.sub(1, wrap)).load(uint8) == 46
+  let failed = false
+  let asked = false
+  if whole or dots >= conf.offset(8).load(int):
+    now asked = true
+    outcome = askName(conf, host, length, rt.null(), 0, family, found, wire, limit)
+    if found.load(int) > 0: return 0
+    if outcome == silence(): return -3
+    if outcome == serverFailure(): now failed = true
+  if whole: return (if failed: -3 else: -2)
+  let index = 0
+  while index < conf.offset(32).load(int):
+    entry = conf.offset(index.mul(16, wrap).add(48, wrap))
+    domain = names.offset(entry.load(int))
+    outcome = askName(
+      conf
+      host
+      length
+      domain
+      entry.offset(8).load(int)
+      family
+      found
+      wire
+      limit
+    )
+    if found.load(int) > 0: return 0
+    if outcome == silence(): return -3
+    if outcome == serverFailure(): now failed = true
+    now index = index.add(1, wrap)
+  if not asked:
+    outcome = askName(conf, host, length, rt.null(), 0, family, found, wire, limit)
+    if found.load(int) > 0: return 0
+    if outcome == silence(): return -3
+    if outcome == serverFailure(): now failed = true
+  if failed: -3 else: -2
+
+// The A query, then the AAAA query, for `host` with `domain` after it,
+// unless `family` asks for one only. A name that does not exist, or no
+// answer, ends it.
+fn askName(
+  conf: Addr
+  host: Addr
+  length: int
+  domain: Addr
+  domain_length: int
+  family: int
+  found: Addr
+  wire: Addr
+  limit: int
+) -> int:
+  size = wireName(host, length, domain, domain_length, wire)
+  if size < 0: return noSuchName()
+  if family == inet6(): return ask(conf, wire, size, 28, found, limit)
+  first = ask(conf, wire, size, 1, found, limit)
+  if family == 2 or first == noSuchName() or first == silence(): return first
+  second = ask(conf, wire, size, 28, found, limit)
+  if second == answered(): first else: second
+
+// One query, of `record` type for the name `wire`, `size` bytes, as
+// res_send makes it: to each server in turn, `attempts` times. A server
+// that fails (SERVFAIL, NOTIMP, REFUSED, FORMERR) or cannot be reached is
+// not asked again. With `options use-vc` (`configure`), each server is
+// asked over TCP from the first, and once, as res_send asks it with
+// RES_USEVC: one that gives no answer is not asked again either. At
+// `limit` (`getAddressInfoBy`) it asks no more, and no wait goes past it.
+fn ask(conf: Addr, wire: Addr, size: int, record: int, found: Addr, limit: int) -> int:
+  // The two-byte length that TCP needs, then the message: the header with
+  // a random ID and recursion desired, then the one question, class IN.
+  query = rt.frame(uint8, 288)
+  message = query.offset(2)
+  if systemRandom(message, 2, 0) != 2:
+    // Without getrandom, the ID is the clock's nanoseconds, as glibc's
+    // res_mkquery takes every ID from the clock.
+    time = rt.scratch(int, 2)
+    systemClock(monotonicClock(), time)
+    nanos = time.offset(8).load(int)
+    message.store(uint8, nanos.to(uint8, wrap))
+    message.offset(1).store(uint8, nanos.shiftRight(8).to(uint8, wrap))
+  message.offset(2).store(uint8, 1)
+  message.offset(5).store(uint8, 1)
+  rt.copy(message.offset(12), wire, size.to(uint64, wrap))
+  end = size.add(12, wrap)
+  message.offset(end.add(1, wrap)).store(uint8, record.to(uint8, wrap))
+  message.offset(end.add(3, wrap)).store(uint8, 1)
+  total = end.add(4, wrap)
+  query.store(uint8, total.shiftRight(8).to(uint8, wrap))
+  query.offset(1).store(uint8, total.bitAnd(255).to(uint8, wrap))
+  answer = rt.scratch(uint8, 512)
+  servers = conf.load(int)
+  let failed = 0
+  let gone = 0
+  let attempt = 0
+  while attempt < conf.offset(24).load(int):
+    let index = 0
+    while index < servers:
+      bit = 1.shiftLeft(index, wrap)
+      // In a timed lookup, a read of the clock that failed in an earlier
+      // wait asks no more.
+      if timed() and clockLost().loadAligned(uint64) != 0:
+        return silence()
+      if failed.bitOr(gone).bitAnd(bit) == 0:
+        // A clock that can't be read is past the limit: the
+        // timed connect then fails with the clock's error
+        // (runtime/streams.lsc, `tcpLookUp`).
+        if limit >= 0:
+          current = clockMs()
+          if current < 0 or current >= limit: return silence()
+        server = conf.offset(index.mul(24, wrap).add(144, wrap))
+        wait = waitFor(conf, attempt)
+        if conf.offset(216).load(int) != 0:
+          outcome = overTcp(server, query, total, record, found, wait, limit)
+          if outcome == answered() or outcome == noSuchName(): return outcome
+          if outcome == serverFailure():
+            now failed = failed.bitOr(bit)
+          else:
+            now gone = gone.bitOr(bit)
+        else:
+          got = exchange(server, message, total, answer, wait, limit)
+          if got > 0:
+            code = int(answer.offset(3).load(uint8)).bitAnd(15)
+            if int(answer.offset(2).load(uint8)).bitAnd(2) != 0:
+              outcome = overTcp(server, query, total, record, found, wait, limit)
+              if outcome == answered() or outcome == noSuchName(): return outcome
+              now failed = failed.bitOr(bit)
+            elif code == 0:
+              collect(answer, got, total, record, found)
+              return answered()
+            elif code == 3:
+              return noSuchName()
+            else:
+              now failed = failed.bitOr(bit)
+          elif got == -2:
+            now gone = gone.bitOr(bit)
+      now index = index.add(1, wrap)
+    now attempt = attempt.add(1, wrap)
+  // As res_search: a failure lets the search go on to the next name; no
+  // answer at all ends it.
+  if failed != 0:
+    serverFailure()
+  else:
+    silence()
+
+// How long to wait for an answer on try `attempt`, in milliseconds: as
+// res_send, `timeout` seconds doubled on each try after the first and
+// shared by the servers, and at least a second.
+fn waitFor(conf: Addr, attempt: int) -> int:
+  let seconds = conf.offset(16).load(int).shiftLeft(attempt, wrap)
+  servers = conf.load(int)
+  if attempt > 0 and servers > 0: now seconds = seconds / servers
+  if seconds < 1: now seconds = 1
+  seconds.mul(1000, wrap)
+
+// `wait` milliseconds from now, but no later than `limit`, or -1 for none.
+// Where the clock can't be read, in a timed lookup 0, which has passed, so
+// no wait is guessed; in an untimed one `wait` from time 0, as before.
+fn deadlineOf(wait: int, limit: int) -> int:
+  let current = clockMs()
+  // A timed lookup's failed read has passed its limit; an untimed one
+  // counts it as time 0, as before.
+  if current < 0 and timed():
+    return 0
+  if current < 0: now current = 0
+  deadline = current.add(wait, wrap)
+  if limit >= 0 and limit < deadline: limit else: deadline
+
+// The monotonic clock in milliseconds, or -1 when it could not be read,
+// which `clockLost` then records.
+fn clockMs() -> int:
+  time = rt.scratch(int, 2)
+  if waitClockRead(time) != 0:
+    clockLost().storeAligned(uint64, 1)
+    return -1
+  time.load(int).mul(1000, wrap).add(time.offset(8).load(int) / 1000000, wrap)
+
+// poll(2) on `fd` for `events` until `deadline`: the events that came, 0
+// when the time ran out, or a negated error number.
+fn waitOn(fd: int32, events: int, deadline: int) -> int:
+  slot = rt.scratch(uint64, 1)
+  while true:
+    // In a timed lookup a clock that can't be read ends the wait, as its
+    // end does; an untimed one counts it as time 0, as before.
+    let current = clockMs()
+    if current < 0 and timed(): return 0
+    if current < 0: now current = 0
+    left = deadline.sub(current, wrap)
+    if left <= 0: return 0
+    slot.store(int32, fd)
+    slot.offset(4).store(uint32, events.to(uint32, wrap))
+    got = systemPoll(slot, 1, left.to(int32, wrap))
+    if got == -4: continue
+    if got <= 0: return got
+    return int(slot.offset(6).load(uint8)).bitOr(int(slot.offset(7).load(uint8)).shiftLeft(8, wrap))
+  0
+
+// `server`'s socket address, with the DNS port, into `out`'s 32 bytes: its
+// length.
+fn serverAddress(server: Addr, out: Addr) -> uint32:
+  socketAddress(server, rt.setting(int, "lsc.io.dns_port"), out)
+
+// A `struct sockaddr_in` or `sockaddr_in6` for an entry, the family then
+// the address's bytes 8 bytes on, and `port`, into `out`'s 32 bytes: its
+// length.
+fn socketAddress(entry: Addr, port: int, out: Addr) -> uint32:
+  out.store(uint64, 0)
+  out.offset(8).store(uint64, 0)
+  out.offset(16).store(uint64, 0)
+  out.offset(24).store(uint64, 0)
+  family = entry.load(int)
+  storeFamily(out, family, if family == 2: 16 else: 28)
+  out.offset(2).store(uint8, port.shiftRight(8).to(uint8, wrap))
+  out.offset(3).store(uint8, port.bitAnd(255).to(uint8, wrap))
+  if family == 2:
+    rt.copy(out.offset(4), entry.offset(8), 4)
+    return 16
+  rt.copy(out.offset(8), entry.offset(8), 16)
+  28
+
+// One exchange over UDP with `server`: the answer's length in `answer`'s
+// 512 bytes; -1 when none came in `wait` milliseconds, or by `limit`
+// (`deadlineOf`); -2 when the server
+// cannot be reached. The socket is connected, so the kernel takes only
+// the server's datagrams, and a datagram that is not the answer is
+// skipped, as res_send skips it.
+fn exchange(server: Addr, message: Addr, total: int, answer: Addr, wait: int, limit: int) -> int:
+  address = rt.scratch(uint64, 4)
+  size = serverAddress(server, address)
+  opened = systemSocket(
+    server.load(int).to(int32, wrap)
+    nonBlocking().add(2, wrap).add(closeOnExec(), wrap)
+    0
+  )
+  if opened < 0: return -2
+  fd = opened.to(int32, wrap)
+  if (
+    systemConnect(fd, address, size) < 0
+    or systemWrite(fd, message, total.to(uint64, wrap)) != total
+  ):
+    systemClose(fd)
+    return -2
+  deadline = deadlineOf(wait, limit)
+  let got = -1
+  while waitOn(fd, 1, deadline) > 0:
+    count = systemRead(fd, answer, 512)
+    if count == again() or count == -4: continue
+    if count < 0:
+      now got = -2
+      break
+    if answers(answer, count, message, total):
+      now got = count
+      break
+  systemClose(fd)
+  got
+
+// The query over TCP, which RFC 1035 section 4.2.2 frames with a two-byte
+// length: what the answer came to, `answered`, `noSuchName`, or
+// `serverFailure` for any other code, or -1 when it did not come.
+fn overTcp(
+  server: Addr
+  query: Addr
+  total: int
+  record: int
+  found: Addr
+  wait: int
+  limit: int
+) -> int:
+  address = rt.scratch(uint64, 4)
+  size = serverAddress(server, address)
+  opened = systemSocket(
+    server.load(int).to(int32, wrap)
+    nonBlocking().add(1, wrap).add(closeOnExec(), wrap)
+    0
+  )
+  if opened < 0: return -1
+  fd = opened.to(int32, wrap)
+  deadline = deadlineOf(wait, limit)
+  let connected = systemConnect(fd, address, size)
+  // EINPROGRESS: done when the socket can be written, unless with an
+  // error or a hang-up.
+  if connected == inProgress():
+    events = waitOn(fd, 4, deadline)
+    now connected = if events > 0 and events.bitAnd(24) == 0: 0 else: -1
+  let outcome = -1
+  length = rt.scratch(uint8, 2)
+  if (
+    connected == 0
+    and sendAll(fd, query, total.add(2, wrap), deadline)
+    and receiveAll(fd, length, 2, deadline)
+  ):
+    expected = int(length.load(uint8)).shiftLeft(8, wrap).bitOr(int(length.offset(1).load(uint8)))
+    buffer = if expected >= total: rt.alloc(expected.to(uint64, wrap), rt.null()) else: rt.null()
+    if not buffer.isNull():
+      answer = rt.data(buffer)
+      if (
+        receiveAll(fd, answer, expected, deadline)
+        and answers(answer, expected, query.offset(2), total)
+      ):
+        code = int(answer.offset(3).load(uint8)).bitAnd(15)
+        if code == 0:
+          collect(answer, expected, total, record, found)
+          now outcome = answered()
+        elif code == 3:
+          now outcome = noSuchName()
+        else:
+          now outcome = serverFailure()
+      rt.release(buffer)
+  systemClose(fd)
+  outcome
+
+// `n` bytes from `data` to the socket `fd` by `deadline`: whether they
+// went.
+fn sendAll(fd: int32, data: Addr, n: int, deadline: int) -> bool:
+  let done = 0
+  while done < n:
+    sent = systemWrite(fd, data.offset(done), n.sub(done, wrap).to(uint64, wrap))
+    if sent > 0:
+      now done = done.add(sent, wrap)
+    elif sent == again():
+      if waitOn(fd, 4, deadline) <= 0: return false
+    elif sent != -4:
+      return false
+  true
+
+// `n` bytes from the socket `fd` into `data` by `deadline`: whether they
+// came.
+fn receiveAll(fd: int32, data: Addr, n: int, deadline: int) -> bool:
+  let done = 0
+  while done < n:
+    count = systemRead(fd, data.offset(done), n.sub(done, wrap).to(uint64, wrap))
+    if count > 0:
+      now done = done.add(count, wrap)
+    elif count == again():
+      if waitOn(fd, 1, deadline) <= 0: return false
+    elif count != -4:
+      return false
+  true
+
+// Whether `answer`, `count` bytes, answers `message`, `total` bytes: the
+// same ID, a response to a standard query, and the same one question,
+// with its name's case ignored. A length byte is 63 at most, below the
+// letters, so the case rule leaves it be.
+fn answers(answer: Addr, count: int, message: Addr, total: int) -> bool:
+  if count < total: return false
+  if (
+    answer.load(uint8) != message.load(uint8)
+    or answer.offset(1).load(uint8) != message.offset(1).load(uint8)
+  ):
+    return false
+  // QR set, and the opcode 0 (QUERY).
+  if int(answer.offset(2).load(uint8)).bitAnd(248) != 128:
+    return false
+  if answer.offset(4).load(uint8) != 0 or answer.offset(5).load(uint8) != 1: return false
+  sameName(answer.offset(12), message.offset(12), total.sub(12, wrap))
+
+// A two-byte number, high byte first, at `at`.
+fn word16(data: Addr, at: int) -> int:
+  int(
+    data.offset(at).load(uint8)
+  ).shiftLeft(8, wrap).bitOr(int(data.offset(at.add(1, wrap)).load(uint8)))
+
+// Each address the answer section of `answer`, `count` bytes, gives as a
+// `record` (1, A, or 28, AAAA) of class IN, into `found`. The question,
+// `total` bytes with the header, is the one asked.
+fn collect(answer: Addr, count: int, total: int, record: int, found: Addr):
+  records = word16(answer, 6)
+  width = if record == 1: 4 else: 16
+  family = if record == 1: 2 else: inet6()
+  let at = total
+  let index = 0
+  while index < records:
+    now at = afterName(answer, count, at)
+    if at < 0 or at.add(10, wrap) > count: return
+    start = at.add(10, wrap)
+    length = word16(answer, at.add(8, wrap))
+    if start.add(length, wrap) > count: return
+    if word16(answer, at) == record and word16(answer, at.add(2, wrap)) == 1 and length == width:
+      addFound(found, family, answer.offset(start))
+    now at = start.add(length, wrap)
+    now index = index.add(1, wrap)
+
+// The offset after the name at `start` in `answer`, `count` bytes: its
+// labels end with a zero byte or a two-byte pointer. -1 when it runs past
+// the end or a length byte is not one.
+fn afterName(answer: Addr, count: int, start: int) -> int:
+  let at = start
+  while at < count:
+    length = int(answer.offset(at).load(uint8))
+    if length == 0: return at.add(1, wrap)
+    if length >= 192: return (if at.add(2, wrap) <= count: at.add(2, wrap) else: -1)
+    if length >= 64: return -1
+    now at = at.add(length.add(1, wrap), wrap)
+  -1
+
+// The DNS form of `host`, then `domain` unless it is null, into `out`:
+// each label after its length, then a zero byte. Its length, or -1 for a
+// name that DNS cannot carry: an empty label, one of more than 63 bytes,
+// or more than 255 bytes in all.
+fn wireName(host: Addr, length: int, domain: Addr, domain_length: int, out: Addr) -> int:
+  let at = labels(host, length, out, 0)
+  if at >= 0 and not domain.isNull(): now at = labels(domain, domain_length, out, at)
+  if at < 0: return -1
+  out.offset(at).store(uint8, 0)
+  at.add(1, wrap)
+
+// The labels of `text`, `length` bytes, into `out` from `start`: the
+// offset after them, or -1. A final dot only marks a name whole, so `.`
+// alone, the root, has none.
+fn labels(text: Addr, length: int, out: Addr, start: int) -> int:
+  let end = length
+  if end > 0 and text.offset(end.sub(1, wrap)).load(uint8) == 46: now end = end.sub(1, wrap)
+  let at = start
+  if end == 0: return at
+  let first = 0
+  while first <= end:
+    let last = first
+    while last < end and text.offset(last).load(uint8) != 46:
+      now last = last.add(1, wrap)
+    size = last.sub(first, wrap)
+    if size == 0 or size > 63 or at.add(size, wrap).add(1, wrap) > 254: return -1
+    out.offset(at).store(uint8, size.to(uint8, wrap))
+    rt.copy(out.offset(at.add(1, wrap)), text.offset(first), size.to(uint64, wrap))
+    now at = at.add(size, wrap).add(1, wrap)
+    now first = last.add(1, wrap)
+  at
+
+// /etc/resolv.conf into `conf`, as glibc's res_init reads it, with the
+// search domains' bytes in `names`. `conf`, in words: the servers' count,
+// `ndots` (1 unless set), `timeout` in seconds (5), `attempts` (2), the
+// search domains' count and their bytes' count; from byte 48, 6 search
+// domains, each its offset in `names` and its length; from byte 144, 3
+// servers of 24 bytes, each the family, then the address; at byte 216, 1
+// where `options use-vc` asks for TCP (`setOption`), else 0. A line starts
+// with its keyword; `#` or `;` first makes it a comment. With no server,
+// the server is 127.0.0.1; with no `search` or `domain` line, the search
+// domain is the host name's after its first dot.
+fn configure(conf: Addr, names: Addr):
+  conf.offset(8).store(int, 1)
+  conf.offset(16).store(int, 5)
+  conf.offset(24).store(int, 2)
+  let searched = false
+  bytes = rt.frame(int, 1)
+  buffer = readFile(rt.external(uint8, 17, "lsc.io.resolv_conf"), bytes)
+  if not buffer.isNull():
+    data = rt.data(buffer)
+    size = bytes.load(int)
+    let line = 0
+    while line < size:
+      let end = line
+      while end < size and data.offset(end).load(uint8) != 10:
+        now end = end.add(1, wrap)
+      if matchWord(data, line, end, nameserverWord(), 10):
+        at = skipBlanks(data, line.add(10, wrap), end)
+        addServer(conf, data.offset(at), tokenEnd(data, at, end).sub(at, wrap))
+      elif (
+        matchWord(data, line, end, domainWord(), 6)
+        or matchWord(data, line, end, searchWord(), 6)
+      ):
+        now searched = true
+        conf.offset(32).store(int, 0)
+        conf.offset(40).store(int, 0)
+        many = data.offset(line).load(uint8) == 115
+        let at = skipBlanks(data, line.add(6, wrap), end)
+        while at < end:
+          last = tokenEnd(data, at, end)
+          addDomain(conf, names, data.offset(at), last.sub(at, wrap))
+          now at = if many: skipBlanks(data, last, end) else: end
+      elif matchWord(data, line, end, optionsWord(), 7):
+        let at = skipBlanks(data, line.add(7, wrap), end)
+        while at < end:
+          last = tokenEnd(data, at, end)
+          setOption(conf, data, at, last)
+          now at = skipBlanks(data, last, end)
+      now line = end.add(1, wrap)
+    rt.release(buffer)
+  if conf.load(int) == 0:
+    conf.store(int, 1)
+    conf.offset(144).store(int, 2)
+    conf.offset(152).store(uint32, 16777343)
+  if not searched: localDomain(conf, names)
+
+// Whether the line from `at` to `end` in `data` starts with `word`,
+// `length` bytes, then a space or a tab.
+fn matchWord(data: Addr, at: int, end: int, word: Addr, length: int) -> bool:
+  if at.add(length, wrap) >= end: return false
+  let index = 0
+  while index < length:
+    if data.offset(at.add(index, wrap)).load(uint8) != word.offset(index).load(uint8): return false
+    now index = index.add(1, wrap)
+  after = data.offset(at.add(length, wrap)).load(uint8)
+  after == 32 or after == 9
+
+fn skipBlanks(data: Addr, start: int, end: int) -> int:
+  let at = start
+  while at < end and isBlank(data.offset(at).load(uint8)):
+    now at = at.add(1, wrap)
+  at
+
+fn tokenEnd(data: Addr, start: int, end: int) -> int:
+  let at = start
+  while at < end and not isBlank(data.offset(at).load(uint8)):
+    now at = at.add(1, wrap)
+  at
+
+// A `nameserver` line's address, the first 3 only, as glibc keeps them.
+fn addServer(conf: Addr, text: Addr, length: int):
+  count = conf.load(int)
+  if count >= 3: return
+  server = conf.offset(count.mul(24, wrap).add(144, wrap))
+  if parseFour(text, length, server.offset(8)):
+    server.store(int, 2)
+  elif parseSixteen(text, length, server.offset(8)):
+    server.store(int, inet6())
+  else:
+    return
+  conf.store(int, count.add(1, wrap))
+
+// A search domain, while 6 fit in 256 bytes, as glibc kept them before 2.26.
+fn addDomain(conf: Addr, names: Addr, text: Addr, length: int):
+  count = conf.offset(32).load(int)
+  used = conf.offset(40).load(int)
+  if count >= 6 or length == 0 or used.add(length, wrap) > 256: return
+  rt.copy(names.offset(used), text, length.to(uint64, wrap))
+  entry = conf.offset(count.mul(16, wrap).add(48, wrap))
+  entry.store(int, used)
+  entry.offset(8).store(int, length)
+  conf.offset(32).store(int, count.add(1, wrap))
+  conf.offset(40).store(int, used.add(length, wrap))
+
+// An `options` word: `ndots:n` (15 at most), `timeout:n` (30) or
+// `attempts:n` (5, and here 1 at least), each `n` read as atoi(3) reads
+// it; or `use-vc`, glibc's word for RES_USEVC, or `usevc`, the BSD
+// resolver's, either of which has each query go over TCP (`ask`). As
+// glibc's res_setoptions, a word is known by how it starts. Other options
+// are ignored.
+fn setOption(conf: Addr, data: Addr, at: int, end: int):
+  if startsWith(data, at, end, useVcWord(), 6) or startsWith(data, at, end, usevcWord(), 5):
+    conf.offset(216).store(int, 1)
+    return
+  let slot = -1
+  let width = 0
+  let most = 0
+  if startsWith(data, at, end, ndotsWord(), 6):
+    now slot = 8
+    now width = 6
+    now most = 15
+  elif startsWith(data, at, end, timeoutWord(), 8):
+    now slot = 16
+    now width = 8
+    now most = 30
+  elif startsWith(data, at, end, attemptsWord(), 9):
+    now slot = 24
+    now width = 9
+    now most = 5
+  if slot < 0: return
+  let value = 0
+  let digit = at.add(width, wrap)
+  while digit < end and isDigit(data.offset(digit).load(uint8)) and value <= most:
+    now value = value.mul(10, wrap).add(int(data.offset(digit).load(uint8)).sub(48, wrap), wrap)
+    now digit = digit.add(1, wrap)
+  if value > most: now value = most
+  if slot == 24 and value < 1: now value = 1
+  conf.offset(slot).store(int, value)
+
+fn startsWith(data: Addr, at: int, end: int, word: Addr, length: int) -> bool:
+  if at.add(length, wrap) > end: return false
+  let index = 0
+  while index < length:
+    if data.offset(at.add(index, wrap)).load(uint8) != word.offset(index).load(uint8): return false
+    now index = index.add(1, wrap)
+  true
+
+// The host name's domain, after its first dot, as the search domain:
+// uname(2)'s `nodename`, 65 bytes at byte 65.
+fn localDomain(conf: Addr, names: Addr):
+  system = rt.scratch(uint8, 390)
+  if systemNames(system) != 0: return
+  node = system.offset(65)
+  let at = 0
+  while at < 64 and node.offset(at).load(uint8) != 0 and node.offset(at).load(uint8) != 46:
+    now at = at.add(1, wrap)
+  if at >= 64 or node.offset(at).load(uint8) != 46: return
+  first = at.add(1, wrap)
+  let last = first
+  while last < 65 and node.offset(last).load(uint8) != 0:
+    now last = last.add(1, wrap)
+  addDomain(conf, names, node.offset(first), last.sub(first, wrap))
+
+// "nameserver"
+fn nameserverWord() -> Addr:
+  rt.table(uint8, [110, 97, 109, 101, 115, 101, 114, 118, 101, 114])
+
+// "domain"
+fn domainWord() -> Addr:
+  rt.table(uint8, [100, 111, 109, 97, 105, 110])
+
+// "search"
+fn searchWord() -> Addr:
+  rt.table(uint8, [115, 101, 97, 114, 99, 104])
+
+// "options"
+fn optionsWord() -> Addr:
+  rt.table(uint8, [111, 112, 116, 105, 111, 110, 115])
+
+// "ndots:"
+fn ndotsWord() -> Addr:
+  rt.table(uint8, [110, 100, 111, 116, 115, 58])
+
+// "timeout:"
+fn timeoutWord() -> Addr:
+  rt.table(uint8, [116, 105, 109, 101, 111, 117, 116, 58])
+
+// "attempts:"
+fn attemptsWord() -> Addr:
+  rt.table(uint8, [97, 116, 116, 101, 109, 112, 116, 115, 58])
+
+// "use-vc"
+fn useVcWord() -> Addr:
+  rt.table(uint8, [117, 115, 101, 45, 118, 99])
+
+// "usevc"
+fn usevcWord() -> Addr:
+  rt.table(uint8, [117, 115, 101, 118, 99])
+
+// The addresses in `found` ordered by RFC 6724's rules 1 and 6, as glibc's
+// sort applies them: a destination that a UDP socket cannot connect to
+// (no route) after one it can, then the higher precedence first; else
+// they keep their order.
+fn order(found: Addr, port: int):
+  count = found.load(int)
+  ranks = rt.scratch(int, 64)
+  let index = 0
+  while index < count:
+    entry = found.offset(index.mul(24, wrap).add(8, wrap))
+    reach = if reachable(entry, port): 100 else: 0
+    ranks.offset(index.mul(8, wrap)).store(int, reach.add(precedence(entry), wrap))
+    now index = index.add(1, wrap)
+  held = rt.scratch(uint64, 3)
+  now index = 1
+  while index < count:
+    rank = ranks.offset(index.mul(8, wrap)).load(int)
+    rt.copy(held, found.offset(index.mul(24, wrap).add(8, wrap)), 24)
+    let at = index
+    while at > 0 and ranks.offset(at.sub(1, wrap).mul(8, wrap)).load(int) < rank:
+      ranks.offset(at.mul(8, wrap)).store(int, ranks.offset(at.sub(1, wrap).mul(8, wrap)).load(int))
+      rt.copy(
+        found.offset(at.mul(24, wrap).add(8, wrap))
+        found.offset(at.mul(24, wrap).sub(16, wrap))
+        24
+      )
+      now at = at.sub(1, wrap)
+    ranks.offset(at.mul(8, wrap)).store(int, rank)
+    rt.copy(found.offset(at.mul(24, wrap).add(8, wrap)), held, 24)
+    now index = index.add(1, wrap)
+
+// Whether a UDP socket connects to the entry's address: the kernel has a
+// route to it. No datagram is sent.
+fn reachable(entry: Addr, port: int) -> bool:
+  address = rt.scratch(uint64, 4)
+  size = socketAddress(entry, port, address)
+  opened = systemSocket(entry.load(int).to(int32, wrap), closeOnExec().add(2, wrap), 0)
+  if opened < 0: return false
+  fd = opened.to(int32, wrap)
+  connected = systemConnect(fd, address, size)
+  systemClose(fd)
+  connected == 0
+
+// The precedence in RFC 6724's default policy table (section 2.1).
+fn precedence(entry: Addr) -> int:
+  if entry.load(int) == 2: return 35
+  address = entry.offset(8)
+  first = address.load(uint8)
+  second = address.offset(1).load(uint8)
+  zeros = leadingZeros(address)
+  if zeros == 15 and address.offset(15).load(uint8) == 1: return 50
+  if (
+    zeros >= 10
+    and address.offset(10).load(uint8) == 255
+    and address.offset(11).load(uint8) == 255
+  ):
+    return 35
+  if first == 32 and second == 2: return 30
+  if (
+    first == 32
+    and second == 1
+    and address.offset(2).load(uint8) == 0
+    and address.offset(3).load(uint8) == 0
+  ):
+    return 5
+  if first.bitAnd(254) == 252: return 3
+  if zeros >= 12: return 1
+  if first == 254 and second.bitAnd(192) == 192: return 1
+  if first == 63 and second == 254: return 1
+  40
+
+// How many of the address's first bytes are zero.
+fn leadingZeros(address: Addr) -> int:
+  let at = 0
+  while at < 16 and address.offset(at).load(uint8) == 0:
+    now at = at.add(1, wrap)
+  at
+
+// The list getaddrinfo(3) gives, in one buffer: the buffer's address, 8
+// bytes of padding, then one 80-byte entry an address, `struct addrinfo`'s
+// 48 bytes and its socket address's 32. Its address goes to `out`.
+fn listOf(found: Addr, kind: int, port: int, out: Addr) -> int:
+  count = found.load(int)
+  buffer = rt.alloc(count.mul(80, wrap).add(16, wrap).to(uint64, wrap), rt.null())
+  // EAI_MEMORY.
+  if buffer.isNull():
+    return -10
+  data = rt.data(buffer)
+  data.store(Addr, buffer)
+  data.offset(8).store(uint64, 0)
+  let index = 0
+  while index < count:
+    entry = found.offset(index.mul(24, wrap).add(8, wrap))
+    node = data.offset(index.mul(80, wrap).add(16, wrap))
+    socket = node.offset(48)
+    node.store(int32, 0)
+    node.offset(4).store(int32, entry.load(int).to(int32, wrap))
+    node.offset(8).store(int32, kind.to(int32, wrap))
+    // IPPROTO_TCP or IPPROTO_UDP.
+    node.offset(12).store(int32, if kind == 1: int32(6) else: int32(17))
+    node.offset(16).store(uint32, socketAddress(entry, port, socket))
+    node.offset(20).store(uint32, 0)
+    node.offset(addressAt()).store(Addr, socket)
+    node.offset(canonicalAt()).store(Addr, rt.null())
+    node.offset(40).store(Addr, if index.add(1, wrap) < count: node.offset(80) else: rt.null())
+    now index = index.add(1, wrap)
+  out.store(Addr, data.offset(16))
+  0

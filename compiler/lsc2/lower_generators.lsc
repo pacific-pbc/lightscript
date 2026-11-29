@@ -1,0 +1,1044 @@
+// Generators on the typed path (N9). Calling a
+// function that returns `Seq<T>` runs none of its body: it
+// makes the sequence's state, which holds a copy of each
+// argument, and returns the sequence. Each call of the
+// sequence's `next` runs the body on to its next `yield`. The
+// end of the body or a bare `return` ends the sequence; so
+// does an error that `!` passes on, which is its last item.
+//
+// A `Seq<T>` is 24 bytes, as layout.lsc lays it out: its `next`
+// function's address, its state's buffer (where the Rust lsc keeps its
+// drop function), and its state's address. The state is the data of a
+// heap buffer (heap.lsc's `alloc`): a state number, the address of the
+// body's frame, then each argument, in whole words, in order, each
+// retained as any place that holds a value retains what it holds. Where
+// the program narrows a capability, a word for each runtime capability
+// the generator holds follows (lower_io.lsc, `carriedNames`): its own
+// copy of the narrowings it was called with (`ownedCapability`), as the
+// Rust lsc's constructor copies each with `lsc.cap.clone`, since the
+// sequence can outlive the frames that hold them. The buffer counts the
+// sequence's references, as a list's does (`stateBuffer`), and its last
+// release releases the arguments, the copies, what the `yield` it stopped
+// at left held, and the frame (`lowerGeneratorDrops`). The body's places
+// release what they hold as a function's do (lower_frees.lsc, `frees`).
+// The frame is the data of another heap buffer, made on the first
+// `next`: the body's areas, then a word for each of its values from
+// `genFirst` on. Each `yield` saves there the values live at its resume,
+// and `next` loads those again as it resumes there (`savedAtYields`). The Rust lsc keeps the state on the reader's stack and also saves
+// only what lives across a `yield`; lsc2 keeps both on the heap. The
+// output is the same.
+//
+// The sequence's function is made as the program is lowered
+// (lower_equality.lsc's `madeFunction`, kind "generator", whose `ty` is
+// the generator's function index). `next(state, out)` returns 1 with the
+// item at `out`, or 0 once the sequence has ended. State 0 has not
+// started, -1 has ended, and k resumes after the body's k-th `yield`.
+//
+// An `Iterator<T>` is laid out as a `Seq<T>` is, as the Rust lsc's is
+// (`iterator_value`). A sequence `as Iterator<T>` is itself. A struct
+// that implements `Iterator<T>` is copied into a heap buffer, its state,
+// and its function is made function "iterator" (`ty` the struct, `of`
+// its `T`), which calls the struct's own `next` on the state. `for` over
+// such a struct calls the same function on a copy of the struct in a
+// frame area.
+
+import codegen
+
+// The generator whose body is being walked: its item type, the label
+// after each `yield` and the label of the block that saves its values and
+// returns 1, each by state less 1, the label that returns 0, and the
+// `yield`s that leave loops running.
+struct GenState:
+  item: int
+  resumes: List<int>
+  saves: List<int>
+  finish: int
+  suspensions: List<Suspension>
+
+// A `yield` that leaves places held: its state number, each binding and
+// copy that a loop reads (`holdSlot`, `holdLoop`, lower_frees.lsc): the
+// value that holds it, or, once the body is lowered, that value's offset
+// in the frame, where each `yield` saves it; and the copies that the
+// nodes being walked pinned (`pin`), in frame areas.
+struct Suspension:
+  state: int
+  held: List<HeldSlot>
+  pins: List<Pin>
+
+// The values of a sequence's function that hold its state's address,
+// the item's address and its frame's address. The body's own slots
+// follow them (bind.lsc gives a generator's parameters slots from
+// `genFirst` on).
+fn genState() -> int:
+  0
+
+fn genOut() -> int:
+  1
+
+fn genFrame() -> int:
+  2
+
+fn genFirst() -> int:
+  3
+
+// Whether `func`, whose result is of kind `kind`, is a generator: one that
+// returns a `Seq` and yields. An instance of a generic function whose
+// result is a type parameter returns the `Seq` it was given, as
+// `identity<Seq<int>>` does, and is no generator (instances.lsc). A
+// closure's `yield` is the closure's own.
+fn isGenerator(program: Program, func: Func, kind: str) -> bool:
+  if kind != "Seq": return false
+  mut stack = [func.body]
+  while stack.length() > 0:
+    at = now stack.pop() ?: break
+    node = program.nodes.get(at) ?: continue
+    if node.kind == "yield": return true
+    if node.kind == "closure": continue
+    for kid in node.kids:
+      now stack.push(kid)
+  false
+
+// The item type of sequence type `ty`.
+fn seqItemOf(facts: TypeFacts, ty: int) -> int:
+  part = facts.env.parts(ty).get(0) ?: return tyNever()
+  part.ty
+
+// The type of the items that `for` reads from a value of type `ty`: a
+// sequence's or an `Iterator`'s, or, of a struct that implements
+// `Iterator<T>`, its `T`. -1 for a generic struct, whose `T` lsc2 does
+// not substitute here yet.
+fn iteratorItemOf(facts: TypeFacts, ty: int) -> int:
+  t = facts.env.info(ty)
+  if t.kind != "adt": return seqItemOf(facts, ty)
+  if t.parts.length() > 0: return -1
+  items = facts.env.iterator_items.get(t.name) ?: return -1
+  first = items.get(0) ?: return -1
+  first.ty
+
+// The bytes of a state: its number and its frame's address, then each
+// parameter of `types` in whole words, then a word for each of the
+// `carried` capability values.
+fn stateBytes(facts: TypeFacts, types: List<int>, carried: int) -> int:
+  let bytes = 16
+  for ty in types:
+    now bytes = bytes.add(captureBytes(facts, ty), saturate)
+  bytes.add(carried.mul(8, saturate), saturate)
+
+// The first of generator `func`'s capability values among its own
+// function's parameters, where it takes any (lower_io.lsc,
+// `carriedCount`): after its others and its result's address, as
+// `lowerFunctionAt` takes them. Its sequence's function has the same
+// slots from `genFirst()` on (bind.lsc).
+fn capabilitiesAt(l: Lowering, facts: TypeFacts, func: int) -> int:
+  let at = (l.params.get(func) ?: []).length()
+  if isAggregate(facts, l.returns.get(func) ?: tyNever()): now at = at.add(1, saturate)
+  if takesFault(facts, func): now at = at.add(1, saturate)
+  at
+
+// Generator `index`'s own function, whose parameters are values 0 on and
+// whose result's address follows them: it makes the state, copies each
+// argument into it, and then each capability value it holds, and fills
+// the sequence.
+fn lowerGeneratorCall(mut l: Lowering, facts: TypeFacts, index: int) -> null | codegen.CodegenError:
+  types = l.params.get(index) ?: []
+  carried = l.carries.get(index) ?: []
+  buffer = now l.value()
+  now l.add(
+    codegen.Call(
+      dst: buffer
+      callee: l.helpers.add(allocHelper(), saturate)
+      args: [lit(stateBytes(facts, types, carried.length()))]
+    )
+  )
+  state = temp(mut l, "+", buffer, lit(headerBytes()))
+  now l.add(codegen.Store(addr: state, offset: 0, value: lit(0), width: 8))
+  now l.add(codegen.Store(addr: state, offset: 8, value: lit(0), width: 8))
+  let offset = 16
+  let i = 0
+  for ty in types:
+    storeInto(mut l, facts, state, offset, ty, i, ty)!
+    keepUnless(mut l, facts, false, state, offset, ty)
+    now offset = offset.add(captureBytes(facts, ty), saturate)
+    now i = i.add(1, saturate)
+  let slot = capabilitiesAt(l, facts, index)
+  for name in carried:
+    mark = l.values
+    owned = ownedCapability(mut l, name, slot)
+    now l.add(codegen.Store(addr: state, offset: offset, value: owned, width: 8))
+    now l.release(mark)
+    now offset = offset.add(8, saturate)
+    now slot = slot.add(1, saturate)
+  code = now l.value()
+  now l.add(codegen.FuncAddr(dst: code, callee: madeFunction(mut l, "generator", index)))
+  // The state counts its references (`stateBuffer`); its last release
+  // runs `generator.drops` (`lowerGeneratorDrops`), made after the
+  // sequence's function, whose loops it reads (`Lowering.suspended`).
+  if l.frees:
+    drops = now l.value()
+    now l.add(codegen.FuncAddr(dst: drops, callee: madeFunction(mut l, "generator.drops", index)))
+    now l.add(codegen.Store(addr: buffer, offset: 16, value: drops, width: 8))
+  now l.add(codegen.Store(addr: l.sret, offset: 0, value: code, width: 8))
+  now l.add(codegen.Store(addr: l.sret, offset: 8, value: buffer, width: 8))
+  now l.add(codegen.Store(addr: l.sret, offset: 16, value: state, width: 8))
+  now l.add(codegen.Return(value: l.sret))
+  null
+
+// The value of capability `name` at `value`, as a generator's state holds
+// it: a copy of the narrowings it links that the state owns (made
+// function "cap.copy", `lowerCapabilityCopy`), which is null for the
+// whole capability. A `mem` value is the whole one, null, as it is
+// (lower.lsc refuses a generator that holds `mem` where the program
+// splits it).
+fn ownedCapability(mut l: Lowering, name: str, value: codegen.Operand) -> codegen.Operand:
+  if plainCapability(name) == "mem" or name == maskName(): return value
+  copiedCapability(mut l, value)
+
+// A copy of the chain of narrowings at `value` that its holder owns (made
+// function "cap.copy", `lowerCapabilityCopy`): null for null, and a
+// literal, null or `main`'s mask, as it is.
+fn copiedCapability(mut l: Lowering, value: codegen.Operand) -> codegen.Operand:
+  if value is codegen.Lit: return value
+  copy = now l.value()
+  now l.add(codegen.Call(dst: copy, callee: madeFunction(mut l, "cap.copy", -1), args: [value]))
+  copy
+
+// Made function `index`, "cap.copy": `copy(link)`, a copy of the chain of
+// narrowings from `link` (lower_io.lsc, `lowerCapabilities`), as the
+// Rust lsc's `lsc.cap.clone` copies one. Each link of the copy is
+// the data of a 32-byte heap buffer of its own: the next link's
+// copy at 0, the narrowing's text at 8, a String's 16 bytes, which
+// the copy retains, and its port at 24. Null, the whole
+// capability, copies to null. `releaseCapability` releases a copy.
+fn lowerCapabilityCopy(mut l: Lowering, index: int) -> null | codegen.CodegenError:
+  params = 1
+  startMade(mut l, index, params)
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  // The copy's first link, its last one so far, the link being copied, a
+  // new buffer, its data, and a word of the link.
+  first = now l.value()
+  last = now l.value()
+  at = now l.value()
+  buffer = now l.value()
+  link = now l.value()
+  word = now l.value()
+  walk = now l.fresh()
+  linked = now l.fresh()
+  next = now l.fresh()
+  done = now l.fresh()
+  // An odd value is a mask of optional capabilities, no link: it copies
+  // as it is (lower_optional.lsc).
+  plain = now l.fresh()
+  now l.add(codegen.Arith(dst: word, op: "&", a: 0, b: lit(1)))
+  now l.add(codegen.Branch(cond: word, label: plain, when: false))
+  now l.add(codegen.Return(value: 0))
+  now l.add(codegen.Place(label: plain))
+  now l.add(codegen.Copy(dst: first, src: lit(0)))
+  now l.add(codegen.Copy(dst: last, src: lit(0)))
+  now l.add(codegen.Copy(dst: at, src: 0))
+  now l.add(codegen.Place(label: walk))
+  now l.add(codegen.Branch(cond: at, label: done, when: false))
+  now l.add(
+    codegen.Call(dst: buffer, callee: l.helpers.add(allocHelper(), saturate), args: [lit(32)])
+  )
+  now l.add(codegen.Arith(dst: link, op: "+", a: buffer, b: lit(headerBytes())))
+  now l.add(codegen.Store(addr: link, offset: 0, value: lit(0), width: 8))
+  for at_word in [8, 16, 24]:
+    now l.add(codegen.Load(dst: word, addr: at, offset: at_word, width: 8, signed: false))
+    now l.add(codegen.Store(addr: link, offset: at_word, value: word, width: 8))
+  // A `log.into` link's words at 8 and 16 are two
+  // channel handles, which the copy counts; any other link's word at 8
+  // is its text's buffer, which it retains.
+  logged = now l.value()
+  texted = now l.fresh()
+  copied = now l.fresh()
+  now l.add(codegen.Compare(dst: logged, op: "==", a: word, b: lit(logIntoMark())))
+  now l.add(codegen.Branch(cond: logged, label: texted, when: false))
+  for handle_at in [8, 16]:
+    now l.add(codegen.Load(dst: word, addr: link, offset: handle_at, width: 8, signed: false))
+    countHandle(mut l, word, 1)
+  now l.add(codegen.Jump(label: copied))
+  now l.add(codegen.Place(label: texted))
+  now l.add(codegen.Load(dst: word, addr: link, offset: 8, width: 8, signed: false))
+  countBuffer(mut l, word, 1)
+  now l.add(codegen.Place(label: copied))
+  now l.add(codegen.Branch(cond: last, label: linked, when: true))
+  now l.add(codegen.Copy(dst: first, src: link))
+  now l.add(codegen.Jump(label: next))
+  now l.add(codegen.Place(label: linked))
+  now l.add(codegen.Store(addr: last, offset: 0, value: link, width: 8))
+  now l.add(codegen.Place(label: next))
+  now l.add(codegen.Copy(dst: last, src: link))
+  now l.add(codegen.Load(dst: at, addr: at, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Jump(label: walk))
+  now l.add(codegen.Place(label: done))
+  now l.add(codegen.Return(value: first))
+  finishMade(mut l, index, params, enter)
+
+// Releases the copy of a chain of narrowings in the word at `addr` plus
+// `offset` (`lowerCapabilityCopy`): each link's text, then the link's
+// buffer.
+fn releaseCapability(mut l: Lowering, addr: codegen.Operand, offset: int):
+  mark = l.values
+  at = now l.value()
+  next = now l.value()
+  word = now l.value()
+  walk = now l.fresh()
+  done = now l.fresh()
+  now l.add(codegen.Load(dst: at, addr: addr, offset: offset, width: 8, signed: false))
+  // A mask of optional capabilities, odd, holds nothing to release
+  // (lower_optional.lsc).
+  now l.add(codegen.Arith(dst: word, op: "&", a: at, b: lit(1)))
+  now l.add(codegen.Branch(cond: word, label: done, when: true))
+  now l.add(codegen.Place(label: walk))
+  now l.add(codegen.Branch(cond: at, label: done, when: false))
+  now l.add(codegen.Load(dst: next, addr: at, offset: 0, width: 8, signed: false))
+  // A `log.into` link's copy holds two counted
+  // channel handles (`lowerCapabilityCopy`), any other its text.
+  logged = now l.value()
+  texted = now l.fresh()
+  freed = now l.fresh()
+  now l.add(codegen.Load(dst: word, addr: at, offset: 24, width: 8, signed: false))
+  now l.add(codegen.Compare(dst: logged, op: "==", a: word, b: lit(logIntoMark())))
+  now l.add(codegen.Branch(cond: logged, label: texted, when: false))
+  for handle_at in [8, 16]:
+    now l.add(codegen.Load(dst: word, addr: at, offset: handle_at, width: 8, signed: false))
+    countHandle(mut l, word, -1)
+  now l.add(codegen.Jump(label: freed))
+  now l.add(codegen.Place(label: texted))
+  now l.add(codegen.Load(dst: word, addr: at, offset: 8, width: 8, signed: false))
+  releaseBuffer(mut l, word)
+  now l.add(codegen.Place(label: freed))
+  releaseBuffer(mut l, temp(mut l, "-", at, lit(headerBytes())))
+  now l.add(codegen.Copy(dst: at, src: next))
+  now l.add(codegen.Jump(label: walk))
+  now l.add(codegen.Place(label: done))
+  now l.release(mark)
+
+// Generator `func`'s sequence function, made function `index`. It starts
+// at the dispatch, which follows the body, as do the code that saves the
+// values and the code that loads them again: the count of values and the
+// size of the areas are known once the body is walked.
+fn lowerGeneratorBody(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  func: int
+) -> null | codegen.CodegenError:
+  types = l.params.get(func) ?: []
+  item = seqItemOf(facts, l.returns.get(func) ?: tyNever())
+  body = l.bodies.get(func) ?: -1
+  slots = l.checked.frames.get(func) ?: genFirst().add(types.length(), saturate)
+  // The capability values it holds, where it takes any: each in its
+  // slot, which the first `next` loads from the state, so the body's
+  // calls pass them (lower_io.lsc, `passedCapabilities`).
+  carried = (l.carries.get(func) ?: []).length()
+  caps_at = genFirst().add(capabilitiesAt(l, facts, func), saturate)
+  if carried > 0:
+    now l.caps = heldCapabilities(l.holds.get(func) ?: [], carried, caps_at, l.env_values)
+  now l.func = index
+  // The body's bindings are released as its block ends (`endBlock`), as
+  // its sequence ends there (`endSequence`).
+  now l.body = -1
+  now l.result = item
+  now l.area = 0
+  now l.sret = -1
+  now l.work = -1
+  now l.owned = Map<int, bool>()
+  now l.held = []
+  now l.pins = []
+  now l.counted = Map<int, bool>()
+  now l.slots = slots
+  now l.values = slots
+  now l.most = slots
+  now l.kept = slots
+  startUnwinding(mut l, true)
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: 2, values: 0, kept: 0, noinline: false))
+  start = now l.fresh()
+  dispatch = now l.fresh()
+  finish = now l.fresh()
+  now l.gen = GenState(item: item, resumes: [], saves: [], finish: finish, suspensions: [])
+  now l.add(codegen.Jump(label: dispatch))
+  now l.add(codegen.Place(label: start))
+  // The body's value, which no code reads, as a loop's body's (`loopBody`,
+  // lower_lists.lsc): new, or made its own as its block ended (`endBlock`).
+  frame = bodyFrame(l)
+  ended = lowerNode(mut l, frame, body)!
+  discardFresh(mut l, body, ended)
+  endSequence(mut l)
+  gen = l.gen ?: return codegen.missing("a generator's state")
+  resumes = gen.resumes
+  saves = gen.saves
+  now l.gen = null
+  saved = l.most
+  areas = l.area.mul(8, saturate)
+  kept = savedAtYields(l.ops, enter, saved, dispatch, start, finish, gen)
+  // Where each `yield` that leaves places held saves them.
+  mut suspensions: List<Suspension> = []
+  for s in gen.suspensions:
+    mut held: List<HeldSlot> = []
+    for h in s.held:
+      at = areas.add(h.slot.sub(genFirst(), saturate).mul(8, saturate), saturate)
+      now held.push(HeldSlot(slot: at, ty: h.ty))
+    now suspensions.push(Suspension(state: s.state, held: held, pins: s.pins))
+  mut suspended = l.suspended
+  now l.suspended = Map<int, List<Suspension>>()
+  now suspended[func] = suspensions
+  now l.suspended = suspended
+  // At each `yield`: its values into the frame, and the item is there.
+  let y = 0
+  while y < saves.length():
+    save = saves.get(y) ?: break
+    now l.add(codegen.Place(label: save))
+    for v in kept.get(y) ?: []:
+      at = areas.add(v.sub(genFirst(), saturate).mul(8, saturate), saturate)
+      now l.add(codegen.Store(addr: genFrame(), offset: at, value: v, width: 8))
+    now l.add(codegen.Return(value: lit(1)))
+    now y = y.add(1, saturate)
+  // The dispatch on the state number, to the block that loads that
+  // state's values again.
+  now l.add(codegen.Place(label: dispatch))
+  now l.values = saved
+  number = now l.value()
+  now l.add(codegen.Load(dst: number, addr: genState(), offset: 0, width: 8, signed: true))
+  first = now l.fresh()
+  now l.add(codegen.Branch(cond: compared(mut l, "==", number, lit(0)), label: first, when: true))
+  now l.add(codegen.Branch(cond: compared(mut l, "<", number, lit(0)), label: finish, when: true))
+  now l.add(codegen.Load(dst: genFrame(), addr: genState(), offset: 8, width: 8, signed: false))
+  mut restores: List<int> = []
+  let k = 1
+  for resume in resumes:
+    restore = now l.fresh()
+    now restores.push(restore)
+    now l.add(
+      codegen.Branch(cond: compared(mut l, "==", number, lit(k)), label: restore, when: true)
+    )
+    now k = k.add(1, saturate)
+  now l.add(codegen.Jump(label: finish))
+  // Each state's values from the frame, then on after its `yield`.
+  now y = 0
+  while y < resumes.length():
+    resume = resumes.get(y) ?: break
+    restore = restores.get(y) ?: break
+    now l.add(codegen.Place(label: restore))
+    for v in kept.get(y) ?: []:
+      at = areas.add(v.sub(genFirst(), saturate).mul(8, saturate), saturate)
+      now l.add(codegen.Load(dst: v, addr: genFrame(), offset: at, width: 8, signed: false))
+    now l.add(codegen.Jump(label: resume))
+    now y = y.add(1, saturate)
+  // The first `next`: the frame, and each argument and capability value
+  // from the state.
+  now l.add(codegen.Place(label: first))
+  bytes = areas.add(saved.sub(genFirst(), saturate).mul(8, saturate), saturate)
+  buffer = now l.value()
+  now l.add(
+    codegen.Call(
+      dst: buffer
+      callee: l.helpers.add(allocHelper(), saturate)
+      args: [lit(if bytes > 0: bytes else: 8)]
+    )
+  )
+  now l.add(codegen.Arith(dst: genFrame(), op: "+", a: buffer, b: lit(headerBytes())))
+  now l.add(codegen.Store(addr: genState(), offset: 8, value: genFrame(), width: 8))
+  let offset = 16
+  let i = 0
+  for ty in types:
+    mark = l.values
+    value = loadFrom(mut l, facts, genState(), offset, ty)
+    now l.add(codegen.Copy(dst: genFirst().add(i, saturate), src: value))
+    now l.release(mark)
+    now offset = offset.add(captureBytes(facts, ty), saturate)
+    now i = i.add(1, saturate)
+  let c = 0
+  while c < carried:
+    slot = caps_at.add(c, saturate)
+    now l.add(codegen.Load(dst: slot, addr: genState(), offset: offset, width: 8, signed: false))
+    now offset = offset.add(8, saturate)
+    now c = c.add(1, saturate)
+  now l.add(codegen.Jump(label: start))
+  now l.add(codegen.Place(label: finish))
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, 2, enter)
+
+// The values each `yield` of `gen` saves and its resume loads again, by
+// state less 1, each list in value order: those from `genFirst` on, below
+// `saved`, that are live at its resume, and the bindings and loop copies
+// that its `Suspension` holds, which the drop function reads from the
+// frame whether or not the body reads them again.
+// Liveness (`codegen.liveIntoLabels`) runs on a view of the sequence
+// function's ops, from its `Enter` at `enter` to the end of its body, in
+// which each `yield`'s jump to its save block goes to its own resume
+// instead, so a value that lasts from one resume to a later `yield` is
+// live at the first, as both must save it; the jump to `dispatch` goes to
+// `start`, where the body starts; and `finish` is placed, with a
+// `Return`. Where liveness has no answer (a label the view does not
+// place, or a function past its budget), each `yield` saves every value
+// from `genFirst` on, as before.
+fn savedAtYields(
+  ops: List<codegen.Op>
+  enter: int
+  saved: int
+  dispatch: int
+  start: int
+  finish: int
+  gen: GenState
+) -> List<List<int>>:
+  mut jumps = Map<int, int>()
+  let i = 0
+  while i < gen.saves.length():
+    save = gen.saves.get(i) ?: break
+    resume = gen.resumes.get(i) ?: break
+    now jumps[save] = resume
+    now i = i.add(1, saturate)
+  entry: codegen.Op = codegen.Enter(index: 0, params: 2, values: saved, kept: 0, noinline: false)
+  mut view: List<codegen.Op> = [entry]
+  let at = enter.add(1, saturate)
+  while at < ops.length():
+    op = ops.get(at) ?: break
+    let taken: codegen.Op = op
+    if op is codegen.Jump:
+      if to := jumps.get(op.label):
+        now taken = codegen.Jump(label: to)
+      elif op.label == dispatch:
+        now taken = codegen.Jump(label: start)
+    now view.push(taken)
+    now at = at.add(1, saturate)
+  now view.push(codegen.Place(label: finish))
+  now view.push(codegen.Return(value: lit(0)))
+  let found: List<List<int>> = []
+  let known = false
+  if got := codegen.liveIntoLabels(view, 0, gen.resumes):
+    now found = got
+    now known = true
+  first = genFirst()
+  mut kept: List<List<int>> = []
+  let y = 0
+  while y < gen.resumes.length():
+    state = y.add(1, saturate)
+    mut marks: List<bool> = []
+    while marks.length() < saved:
+      now marks.push(false)
+    at_resume = found.get(y)
+    if not known or at_resume is null:
+      let w = first
+      while w >= 0 and w < marks.length():
+        now marks[w] = true
+        now w = w.add(1, saturate)
+    else:
+      for v in at_resume:
+        if v >= first and v >= 0 and v < marks.length(): now marks[v] = true
+    for s in gen.suspensions:
+      if s.state == state:
+        for h in s.held:
+          j = h.slot
+          if j >= first and j >= 0 and j < marks.length(): now marks[j] = true
+    mut values: List<int> = []
+    let u = first
+    while u >= 0 and u < marks.length():
+      if marks[u]: now values.push(u)
+      now u = u.add(1, saturate)
+    now kept.push(values)
+    now y = y.add(1, saturate)
+  kept
+
+// The end of the sequence: a bare `return`, or the end of the body.
+fn endSequence(mut l: Lowering):
+  gen = l.gen ?: return
+  now l.add(codegen.Store(addr: genState(), offset: 0, value: lit(-1), width: 8))
+  now l.add(codegen.Jump(label: gen.finish))
+
+// The error `value`, of type `from`, that `!` passes on in a generator:
+// the sequence's last item, retained unless node `value_id`'s value is
+// new, as `yield`'s item is, and as a function's `!` returns it
+// (lower_typed.lsc, `returnValueOf`): a box that `coerce` made of an
+// error member has its one reference already (lower_families.lsc,
+// `keepConverted`). Until Nov 13 2026 the item retained a box made of a
+// member in a binding too, and kept 4 blocks live per pass
+// (our probe, tests/compiler_lsc2_n9/frees-family-bangs.lsc).
+fn errorItem(
+  mut l: Lowering
+  facts: TypeFacts
+  gen: GenState
+  value: codegen.Operand
+  from: int
+  value_id: int
+  bubble: int
+) -> null | codegen.CodegenError:
+  if bubble >= 0 and boxesError(facts, from, gen.item):
+    // L3.3: an error struct that a family boxes takes the `!`'s location
+    // first (lower_traces.lsc, `boxesError`).
+    own = tracedCopy(mut l, facts, bubble, value, from, not isFresh(l, value_id))!
+    storeInto(mut l, facts, genOut(), 0, gen.item, own, from)!
+    if not isFresh(l, value_id):
+      countRefs(mut l, facts, genOut(), gen.item, 1)
+      releaseBoxes(mut l, facts, genOut(), own, from, gen.item)
+    countRefs(mut l, facts, own, from, -1)
+  else:
+    storeInto(mut l, facts, genOut(), 0, gen.item, value, from)!
+    keepConverted(mut l, facts, isFresh(l, value_id), genOut(), 0, gen.item, value, from)
+    // L3.3: the `!` adds its location (lower_traces.lsc).
+    traceBubble(mut l, facts, bubble, genOut(), gen.item)!
+  // The tasks of the task blocks it leaves run to their end first,
+  // as a generator's `return` waits for them. S1-13 keeps RC2's wait for a
+  // generator's `!`, and
+  // stops none of them.
+  joinTasks(mut l, 0)
+  now l.add(codegen.Store(addr: genState(), offset: 0, value: lit(-1), width: 8))
+  releaseSequence(mut l)
+  now l.add(codegen.Return(value: lit(1)))
+  null
+
+// `yield e`: the item, retained unless it is new, then the state number
+// after it, and a jump to its own block that saves the values live at its
+// resume (`savedAtYields`).
+fn lowerYield(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  gen = l.gen ?: return codegen.missing("the generator around a `yield`")
+  value_id = node.kids.get(0) ?: -1
+  from = typeOfNode(facts, l.nodes, value_id) ?: gen.item
+  mark = l.values
+  value = lowerNode(mut l, f, value_id)!
+  storeInto(mut l, facts, genOut(), 0, gen.item, value, from)!
+  // An error member boxed as its family (lower_families.lsc).
+  keepConverted(mut l, facts, isFresh(l, value_id), genOut(), 0, gen.item, value, from)
+  now l.release(mark)
+  resume = now l.fresh()
+  save = now l.fresh()
+  mut resumes = gen.resumes
+  now resumes.push(resume)
+  mut saves = gen.saves
+  now saves.push(save)
+  mut suspensions = gen.suspensions
+  if l.held.length() > 0 or l.pins.length() > 0:
+    now suspensions.push(Suspension(state: resumes.length(), held: l.held, pins: l.pins))
+  now l.gen = GenState(
+    item: gen.item
+    resumes: resumes
+    saves: saves
+    finish: gen.finish
+    suspensions: suspensions
+  )
+  now l.add(codegen.Store(addr: genState(), offset: 0, value: lit(resumes.length()), width: 8))
+  now l.add(codegen.Jump(label: save))
+  now l.add(codegen.Place(label: resume))
+  nothing()
+
+// The sequence at `seq`'s function and state, and an area for its item:
+// three new temporaries.
+struct Reading:
+  code: int
+  state: int
+  out: int
+
+// The reading of the value of type `ty` at `seq`, whose items are of type
+// `item`: a sequence's or an `Iterator`'s own, or, of a struct, made
+// function "iterator" on the struct, or on a copy that holds references
+// of its own unless the struct is new (`fresh`).
+fn reading(
+  mut l: Lowering
+  facts: TypeFacts
+  seq: codegen.Operand
+  ty: int
+  item: int
+  fresh: bool
+) -> Reading:
+  code = now l.value()
+  state = now l.value()
+  if kindOf(facts, ty) == "adt":
+    now l.add(codegen.FuncAddr(dst: code, callee: madeEntry(mut l, "iterator", ty, item, -1)))
+    if fresh:
+      now l.add(codegen.Copy(dst: state, src: seq))
+    else:
+      copy = areaFor(mut l, facts, ty)
+      now l.add(codegen.CopyBytes(to: copy, from: seq, bytes: lit(sizeOf(facts, ty))))
+      countRefs(mut l, facts, copy, ty, 1)
+      now l.add(codegen.Copy(dst: state, src: copy))
+  else:
+    now l.add(codegen.Load(dst: code, addr: seq, offset: 0, width: 8, signed: false))
+    now l.add(codegen.Load(dst: state, addr: seq, offset: 16, width: 8, signed: false))
+  out = now l.value()
+  area(mut l, out, sizeOf(facts, item))
+  Reading(code: code, state: state, out: out)
+
+// The next item into `r.out`: a new temporary that is 1, or 0 at the end.
+fn nextItem(mut l: Lowering, r: Reading) -> int:
+  more = now l.value()
+  now l.add(codegen.CallAddr(dst: more, target: r.code, args: [r.state, r.out]))
+  more
+
+// `for x in s` of a sequence, an `Iterator` or a struct that implements
+// one: `next` until the end. `x` is each item: its value, or, for an
+// aggregate, its address in the item's area; for `for k, v in pairs`,
+// each part of the pair is. An item holds references of its own, which
+// `yield` or the struct's `next` gave it, so `x` is held as a block's
+// binding is (`holdSlot`): the pass's end releases it, as do `break`,
+// `continue` and a return. The loop's copy of a sequence, or of a
+// struct's state (`reading`), holds references of its own too, which the
+// loop's end releases, also in a generator (`holdLoop`).
+fn seqFor(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+  into: Collecting | null
+) -> codegen.Operand | codegen.CodegenError:
+  iter_id = node.kids.get(0) ?: -1
+  ty = facts.types.get(iter_id) ?: tyNever()
+  item = iteratorItemOf(facts, ty)
+  if item < 0:
+    return codegen.CodegenError(
+      message: gapText(f'lsc2 has no `for` over a `${facts.env.text(ty)}` yet')
+    )
+  mark = l.values
+  seq = lowerNode(mut l, f, iter_id)!
+  fresh = isFresh(l, iter_id)
+  struct_state = kindOf(facts, ty) == "adt"
+  // The loop reads a copy of a sequence that holds a reference of its own
+  // to the state, as `lowerFor` reads a list's, so a change of the binding
+  // in the body leaves the loop's alone.
+  let source = seq
+  let copy = -1
+  if not struct_state:
+    now copy = areaFor(mut l, facts, ty)
+    now l.add(codegen.CopyBytes(to: copy, from: seq, bytes: lit(sizeOf(facts, ty))))
+    if not fresh and l.frees: countRefs(mut l, facts, copy, ty, 1)
+    now source = copy
+  r = reading(mut l, facts, source, ty, item, fresh)
+  kept = r.out.add(1, saturate)
+  held = l.held.length()
+  holdLoop(mut l, facts, if struct_state: r.state else: copy, ty)
+  bound = l.held.length()
+  top = now l.fresh()
+  end = now l.fresh()
+  now l.add(codegen.Place(label: top))
+  safePoint(mut l)
+  more = nextItem(mut l, r)
+  // S1-13: a resume whose code stopped at a wait gives the end; the loop
+  // stops after it, before it uses the item (lower_cancel.lsc).
+  if l.unwind and mayUnwindResume(l, facts, node):
+    resumeCheck(mut l, facts, more, r.out, item)
+  now l.add(codegen.Branch(cond: more, label: end, when: false))
+  now l.release(kept)
+  if (l.paths.get(id) ?: []).length() == 0:
+    now l.add(codegen.Copy(dst: l.slotOf(id), src: loadFrom(mut l, facts, r.out, 0, item)))
+    holdSlot(mut l, facts, true, l.slotOf(id), item)
+  else:
+    shape = facts.shapes.get(item) ?: return codegen.missing("the layout of a pair")
+    let i = 0
+    for part in shape.types:
+      offset = shape.offsets.get(i) ?: 0
+      slot = l.slotOf(id).add(i, saturate)
+      now l.add(codegen.Copy(dst: slot, src: loadFrom(mut l, facts, r.out, offset, part)))
+      holdSlot(mut l, facts, true, slot, part)
+      now i = i.add(1, saturate)
+  now l.release(kept)
+  inner = Frame(
+    top: top
+    end: end
+    held: bound
+    pins: l.pins.length()
+    task_scopes: l.task_scopes.length()
+    facts: l.facts
+  )
+  loopBody(mut l, inner, facts, node.kids.get(1) ?: -1, into)!
+  now l.release(kept)
+  releaseHeads(mut l, bound)
+  now l.held = l.held.slice(0, bound) ?: []
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: end))
+  releaseHeads(mut l, held)
+  now l.held = l.held.slice(0, held) ?: []
+  now l.release(mark)
+  nothing()
+
+// Whether method node `id` is `s.next()` of a sequence or an `Iterator`,
+// or `s.collect()` of a sequence (`lowerGeneratorMethod`), or such a `?.`
+// call: its result holds references of its own, the item's, which
+// `yield` or a struct's `next` gave it, or a new list's.
+fn givesItems(l: Lowering, facts: TypeFacts | null, id: int) -> bool:
+  if facts is TypeFacts:
+    node = l.nodes.get(id) ?: return false
+    if node.kids.length() != 1 or l.checked.callees.has(id): return false
+    k = kindOf(facts, methodReceiverType(facts, node) ?: tyNever())
+    if node.text == "next": return k == "Seq" or k == "Iterator"
+    return node.text == "collect" and k == "Seq"
+  false
+
+// `s.next()` of a sequence or an `Iterator`, and `s.collect()` of a
+// sequence; null for another method.
+fn lowerGeneratorMethod(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  receiver = node.kids.get(0) ?: -1
+  seq_ty = facts.types.get(receiver) ?: return null
+  k = kindOf(facts, seq_ty)
+  if (k != "Seq" and k != "Iterator") or node.kids.length() != 1: return null
+  if node.text != "next" and node.text != "collect": return null
+  if node.text == "collect" and k != "Seq": return null
+  item = seqItemOf(facts, seq_ty)
+  ty = facts.types.get(id) ?: tyNever()
+  result = areaFor(mut l, facts, ty)
+  seq = lowerNode(mut l, f, receiver)!
+  r = reading(mut l, facts, seq, seq_ty, item, false)
+  if node.text == "next":
+    // The item, or `End`, as the union `T | End`.
+    more = nextItem(mut l, r)
+    ended = now l.fresh()
+    join = now l.fresh()
+    now l.add(codegen.Branch(cond: more, label: ended, when: false))
+    storeInto(mut l, facts, result, 0, ty, loadFrom(mut l, facts, r.out, 0, item), item)!
+    now l.add(codegen.Jump(label: join))
+    now l.add(codegen.Place(label: ended))
+    storeInto(mut l, facts, result, 0, ty, nothing(), tyEnd())!
+    now l.add(codegen.Place(label: join))
+    now l.release(result.add(1, saturate))
+    return result
+  // `collect`: each item pushed on a new list, which takes the reference
+  // the item holds.
+  kept = r.out.add(1, saturate)
+  top = now l.fresh()
+  end = now l.fresh()
+  now l.add(codegen.Place(label: top))
+  safePoint(mut l)
+  more = nextItem(mut l, r)
+  now l.add(codegen.Branch(cond: more, label: end, when: false))
+  now l.release(kept)
+  pushOn(mut l, facts, result, ty, loadFrom(mut l, facts, r.out, 0, item), item, true)!
+  now l.release(kept)
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: end))
+  now l.release(result.add(1, saturate))
+  result
+
+// `x as Iterator<T>`: an `Iterator` value of `x`'s.
+fn lowerIteratorAs(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError:
+  target = facts.types.get(id) ?: tyNever()
+  value_id = node.kids.get(0) ?: -1
+  source = facts.types.get(value_id) ?: target
+  v = areaFor(mut l, facts, target)
+  value = lowerNode(mut l, f, value_id)!
+  iteratorInto(mut l, facts, v, value, source, target, isFresh(l, value_id))!
+  now l.release(v.add(1, saturate))
+  v
+
+// Value `value`, of type `source`, into the 24 bytes at `into` as an
+// `Iterator` of `target`: a sequence's or an `Iterator`'s bytes as they
+// are, a union's as its member's, and a struct's in a new state, which a
+// new value, if `fresh`, gives its references; any other is retained.
+fn iteratorInto(
+  mut l: Lowering
+  facts: TypeFacts
+  into: codegen.Operand
+  value: codegen.Operand
+  source: int
+  target: int
+  fresh: bool
+) -> null | codegen.CodegenError:
+  k = kindOf(facts, source)
+  if k == "Seq" or k == "Iterator":
+    now l.add(codegen.CopyBytes(to: into, from: value, bytes: lit(24)))
+    return null
+  mark = l.values
+  if k == "union":
+    end = now l.fresh()
+    let i = 0
+    for member in facts.env.parts(source):
+      next = now l.fresh()
+      tag = tagOf(mut l, value)
+      now l.add(codegen.Compare(dst: tag, op: "!=", a: tag, b: lit(i)))
+      now l.add(codegen.Branch(cond: tag, label: next, when: true))
+      now l.release(mark)
+      inner = loadFrom(mut l, facts, value, 8, member.ty)
+      iteratorInto(mut l, facts, into, inner, member.ty, target, fresh)!
+      now l.release(mark)
+      now l.add(codegen.Jump(label: end))
+      now l.add(codegen.Place(label: next))
+      now i = i.add(1, saturate)
+    now l.add(codegen.Place(label: end))
+    return null
+  if k != "adt" or facts.env.info(source).parts.length() > 0:
+    return codegen.CodegenError(
+      message: gapText(f'lsc2 has no `as` of a `${facts.env.text(source)}` as an `Iterator` yet')
+    )
+  buffer = now l.value()
+  now l.add(
+    codegen.Call(
+      dst: buffer
+      callee: l.helpers.add(allocHelper(), saturate)
+      args: [lit(sizeOf(facts, source))]
+    )
+  )
+  storeInto(mut l, facts, buffer, headerBytes(), source, value, source)!
+  keepUnless(mut l, facts, fresh, buffer, headerBytes(), source)
+  state = temp(mut l, "+", buffer, lit(headerBytes()))
+  code = now l.value()
+  made = madeEntry(mut l, "iterator", source, seqItemOf(facts, target), -1)
+  now l.add(codegen.FuncAddr(dst: code, callee: made))
+  now l.add(codegen.Store(addr: into, offset: 0, value: code, width: 8))
+  now l.add(codegen.Store(addr: into, offset: 8, value: lit(0), width: 8))
+  now l.add(codegen.Store(addr: into, offset: 16, value: state, width: 8))
+  now l.release(mark)
+  null
+
+// Made function `index`, `made`, of kind "iterator": `next(state, out)`
+// of struct type `made.ty`, whose items are of type `made.of`. It calls
+// the struct's own `next` with the struct at `state` as `mut self`, and
+// returns 0 for `End`, or 1 with the item at `out`.
+fn lowerIteratorNext(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  made: Made
+) -> null | codegen.CodegenError:
+  source = made.ty
+  item = made.of
+  full = implementationName(facts, source, "next")
+  callee = l.functions.get(full) ?: return codegen.missing(f'function `${full}`')
+  ret = l.returns.get(callee) ?: tyNever()
+  if kindOf(facts, ret) != "union":
+    return codegen.CodegenError(
+      message: gapText(
+        f'lsc2 has no `next` of a `${facts.env.text(source)}` that returns a `${facts.env.text(ret)}` yet'
+      )
+    )
+  now l.func = index
+  now l.area = 0
+  now l.sret = -1
+  now l.work = -1
+  now l.gen = null
+  now l.owned = Map<int, bool>()
+  now l.slots = 2
+  now l.values = 2
+  now l.most = 2
+  now l.kept = 2
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: 2, values: 0, kept: 0, noinline: false))
+  got = called(mut l, facts, callee, lit(0), [0], ret, ret, -1, [])!
+  ended = now l.fresh()
+  tag = tagOf(mut l, got)
+  end_tag = memberIndex(facts, ret, tyEnd())
+  now l.add(
+    codegen.Branch(cond: compared(mut l, "==", tag, lit(end_tag)), label: ended, when: true)
+  )
+  value = itemOfNext(mut l, facts, got, ret, item)!
+  storeInto(mut l, facts, 1, 0, item, value, item)!
+  now l.add(codegen.Return(value: lit(1)))
+  now l.add(codegen.Place(label: ended))
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, 2, enter)
+
+// The item in `next`'s result `got`, of union type `ret`, which is no
+// `End`, as a value of type `item`.
+fn itemOfNext(
+  mut l: Lowering
+  facts: TypeFacts
+  got: codegen.Operand
+  ret: int
+  item: int
+) -> codegen.Operand | codegen.CodegenError:
+  if kindOf(facts, item) == "union": return retagged(mut l, facts, got, ret, item)
+  for member in facts.env.parts(ret):
+    if kindOf(facts, member.ty) == "End": continue
+    loaded = loadFrom(mut l, facts, got, 8, member.ty)
+    return coerce(mut l, facts, loaded, member.ty, item)
+  codegen.missing(f'an item in a `${facts.env.text(ret)}`')
+
+// The state's buffer of the sequence or `Iterator` at `addr`: its word 8,
+// which a generator's call fills (`lowerGeneratorCall`), or 0, which
+// counts nothing, for a struct's `Iterator` (`iteratorInto`).
+fn stateBuffer(mut l: Lowering, addr: codegen.Operand) -> codegen.Operand:
+  buffer = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: addr, offset: 8, width: 8, signed: false))
+  buffer
+
+// The ops of made function `index`: `generator.drops(buffer)` for
+// generator function `func`, whose state is at `buffer`'s data. heap.lsc's
+// `release` calls it as the state's last reference goes, before it frees
+// the block: each argument in the state releases what it holds, and
+// each capability value's copy goes; then, if a `next` made the frame,
+// what the last `yield` left held (`Suspension`): each pin's copy, binding
+// and loop copy, so a secret that one held is zeroed; then the
+// frame. A sequence that ended released them as it ended
+// (`releaseSequence`, lower_frees.lsc), and its state, -1, matches no
+// `yield`.
+fn lowerGeneratorDrops(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  func: int
+) -> null | codegen.CodegenError:
+  types = l.params.get(func) ?: []
+  params = 1
+  startMade(mut l, index, params)
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  now l.dropping = 0
+  state = headerBytes()
+  let offset = state.add(16, saturate)
+  for ty in types:
+    mark = l.values
+    releaseRefs(mut l, facts, offsetOf(mut l, 0, offset), ty)
+    now l.release(mark)
+    now offset = offset.add(captureBytes(facts, ty), saturate)
+  // Each capability value's copy (`ownedCapability`); a `mem` value is
+  // null.
+  for name in l.carries.get(func) ?: []:
+    if plainCapability(name) != "mem": releaseCapability(mut l, 0, offset)
+    now offset = offset.add(8, saturate)
+  frame = now l.value()
+  now l.add(
+    codegen.Load(dst: frame, addr: 0, offset: state.add(8, saturate), width: 8, signed: false)
+  )
+  done = now l.fresh()
+  now l.add(codegen.Branch(cond: compared(mut l, "==", frame, lit(0)), label: done, when: true))
+  // A sequence that a `yield` left with places held: each pin's copy, in
+  // its frame area, then each binding and loop copy, whose value the
+  // frame saved, releases what it holds, last first, as their ends would.
+  suspensions = l.suspended.get(func) ?: []
+  if suspensions.length() > 0:
+    number = now l.value()
+    now l.add(codegen.Load(dst: number, addr: 0, offset: state, width: 8, signed: true))
+    for s in suspensions:
+      mark = l.values
+      next = now l.fresh()
+      now l.add(
+        codegen.Branch(cond: compared(mut l, "!=", number, lit(s.state)), label: next, when: true)
+      )
+      now l.release(mark)
+      let j = s.pins.length()
+      while j > 0:
+        now j = j.sub(1, saturate)
+        p = s.pins.get(j) ?: break
+        addr = temp(mut l, "+", frame, lit(p.at.mul(8, saturate)))
+        releasePinAt(mut l, facts, addr, p.ty)
+        now l.release(mark)
+      let i = s.held.length()
+      while i > 0:
+        now i = i.sub(1, saturate)
+        h = s.held.get(i) ?: break
+        copy = now l.value()
+        now l.add(codegen.Load(dst: copy, addr: frame, offset: h.slot, width: 8, signed: false))
+        releaseHeld(mut l, facts, HeldSlot(slot: copy, ty: h.ty))
+        now l.release(mark)
+      now l.add(codegen.Place(label: next))
+  releaseBuffer(mut l, temp(mut l, "-", frame, lit(headerBytes())))
+  now l.add(codegen.Place(label: done))
+  now l.add(codegen.Return(value: lit(0)))
+  now l.dropping = -1
+  finishMade(mut l, index, params, enter)

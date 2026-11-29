@@ -1,0 +1,1913 @@
+// The resident build server: `lsc server run <name>` keeps the last build it made,
+// with its words, and builds a client's `lsc build` again from it, so an
+// edit build redoes only what the edit reached.
+//
+// Its name (server_name.lsc) holds the checkout, the lsc, the working
+// folder and the whole environment, so it serves only builds whose
+// environment and folder are its own: a process can't take another's. The
+// client that starts it passes on both. Its standard output and error are
+// files beside its socket, and each reply gives the byte range each grew
+// by during that build, which the client copies to its own.
+//
+// The wire, one connection a build:
+// - the request: `lsc-server 1\n`, then the build's words, each ended by a
+//   NUL byte (no word holds one), then `\n`;
+// - the reply: `<status> <out from> <out to> <err from> <err to>\n`, or
+//   `busy\n` when a build is running, or `refused <why>\n`.
+//
+// Limits, each with the harm it prevents and what happens when it is hit:
+// - 10 minutes with no request: a server held idle keeps gigabytes
+//  (6.7 GB for a large program idle after a build, and up to 13.7 GiB at a build's
+//   peak by its fifth: a server runs with heap trims off). It exits; the next build starts another.
+// - 64 MiB of output in either file: the server can't cut its own files,
+//   so they would grow without end. It exits after the build that passed
+//   it; the next build starts another, with new files.
+// - 1 MiB of request: a request is a build's words; past that it is no
+//   client of ours. The connection is refused.
+// - Admission: a client starts a server only where the host's
+//   MemAvailable is at least twice its expected peak (the largest a
+//   server of its name has recorded in `<name>.peak`, never under 7 GiB,
+//   so 14 GiB
+//   free), after this user's idle servers give way. Build hosts
+//   run many builds at once, each with its own checkout and so its own server; a
+//   server started where memory is short would push the host into swap
+//   or its OOM killer (Nov 26). When hit, the build runs
+//   in a child, as with no server, and budget.log gets one line, names
+//   and numbers only. The budget, a quarter of RAM across the user's
+//   servers, applies too, first (`serverMakeRoom`), but never to a user's
+//   only server (`serverBudgetFits`). An explicit
+//   `LSC_SERVER=on` or `verify` skips this check, as it skips the CI
+//   rules.
+// - `LSC_SERVER_RECYCLE_BUILDS` builds (default 5): each reset leaves
+//   about 1 GB more resident, as the blocks it forgets that share a page with a
+//   live block can't go back (a bench host, Nov 26: 4.2, 5.3, 6.1, 7.0 GB
+//   after builds 1 to 4). Unbounded, a server would grow until the
+//   budget made it exit, holding gigabytes it never uses. It exits after
+//   its reply and reset; a build during the reset finds it busy and
+//   builds in a child, and the next one starts a new server, which
+//   serves it cold (`serverRecycleWhy`).
+
+// The wire's first line.
+fn serverWireHead() -> str:
+  "lsc-server 1\n"
+
+// The idle limit, in milliseconds.
+fn serverIdleMs() -> int:
+  600000
+
+// How often an idle server wakes to look whether its lsc was replaced
+// (`serverIdleStopOf`), in milliseconds: `LSC_SERVER_TICK_MS`, a whole
+// number from 1 to the idle limit, for lsc's own tests; else a minute.
+// The harm it prevents: a server of another checkout, which no new client
+// of its own asks, held its gigabytes on the old lsc until its idle limit
+// after an upgrade. When it is hit: the server stops within a tick of the
+// upgrade, and its next client starts a server on the new lsc.
+fn serverTickMs[env]() -> int:
+  given = env.getRaw("LSC_SERVER_TICK_MS")?.textLossy() ?: ""
+  parsed = int.parse(given)
+  if parsed is int:
+    if parsed >= 1 and parsed <= serverIdleMs(): return parsed
+  60000
+
+// How long a server waits idle before it stops, in milliseconds:
+// `LSC_SERVER_IDLE_MS`, a whole number from 1 to `serverIdleMs`, for lsc's
+// own tests of when idle time begins; else `serverIdleMs`.
+fn serverIdleLimitMs[env]() -> int:
+  given = env.getRaw("LSC_SERVER_IDLE_MS")?.textLossy() ?: ""
+  parsed = int.parse(given)
+  if parsed is int:
+    if parsed >= 1 and parsed <= serverIdleMs(): return parsed
+  serverIdleMs()
+
+// Why an idle server stops at a tick (`serverTickMs`): "replaced" where
+// its lsc was replaced (`serverReplacedOf`, `serverMovedOf`), "idle" where
+// it has been idle `idle_ms` of its `limit`, else "".
+fn serverIdleStopOf(idle_ms: int, limit: int, replaced: bool) -> str:
+  if replaced: return "replaced"
+  if idle_ms >= limit: return "idle"
+  ""
+
+// The output limit, in bytes.
+fn serverOutputLimit() -> int:
+  67108864
+
+// The request limit, in bytes.
+fn serverRequestLimit() -> int:
+  1048576
+
+// The paths of server `name` in its folder `dir`.
+struct ServerPaths:
+  socket: str
+  lock: str
+  out: str
+  err: str
+  // What it holds, for `lsc server status` and the memory budget, as
+  // `serverStateText` writes it. Never its environment.
+  state: str
+  // Present while a build runs, so a client builds its own instead of
+  // waiting: one build at a time.
+  busy: str
+  // The largest peak resident bytes a server of this name has reached,
+  // which the server writes as it grows and a client reads before it
+  // starts the next one, so the budget and admission know it across
+  // recycles (`serverPeakToRecord`, `serverExpectedPeakOf`).
+  peak: str
+  // The served builds the servers of this name have run, for the
+  // shadow's sample (`serverShadowCountNext`).
+  shadows: str
+
+fn serverPathsOf(dir: str, name: str) -> ServerPaths:
+  ServerPaths(
+    socket: f'${dir}/${name}.sock'
+    lock: f'${dir}/${name}.lock'
+    out: f'${dir}/${name}.out'
+    err: f'${dir}/${name}.err'
+    state: f'${dir}/${name}.state'
+    busy: f'${dir}/${name}.busy'
+    peak: f'${dir}/${name}.peak'
+    shadows: f'${dir}/${name}.shadows'
+  )
+
+// A request's bytes for the build's words `all`, and whether the client's
+// standard error is a terminal, for the build's summary line (timings.lsc,
+// `summaryTerminal`), which `wrappedRun` tells its child by
+// `LSC_STDERR_TERMINAL`.
+fn serverRequestOf(all: List<str>, terminal: bool = false) -> Bytes:
+  let text = serverWireHead() + (if terminal: "t" else: "-") + "\n"
+  for word in all:
+    now text = text + word + "\u{0}"
+  (text + "\n").bytes()
+
+// A request: the build's words, and whether the client's standard error is
+// a terminal.
+struct ServerRequest:
+  words: List<str>
+  terminal: bool
+
+// The request `request` holds, or null where it is not one.
+fn serverRequestRead(request: Bytes) -> ServerRequest | null:
+  text = request.text()
+  if text is not str: return null
+  rest = text.stripPrefix(serverWireHead()) ?: return null
+  terminal = rest.startsWith("t\n")
+  if not terminal and not rest.startsWith("-\n"): return null
+  words = serverRequestWords(rest.slice(2, rest.length()) ?: "") ?: return null
+  ServerRequest(words: words, terminal: terminal)
+
+// The build's words of a request's body, or null where it is not one.
+fn serverRequestWords(rest: str) -> List<str> | null:
+  body = rest.stripSuffix("\n") ?: return null
+  if body == "": return []
+  words = body.split("\u{0}")
+  // Each word ends with a NUL, so the last piece is empty.
+  if (words.last() ?: "x") != "":
+    return null
+  words.slice(0, words.length().sub(1, saturate)) ?: null
+
+// A reply, as the client reads it.
+struct ServerReply:
+  status: int
+  out_from: int
+  out_to: int
+  err_from: int
+  err_to: int
+  // "busy" or "refused <why>" where the server built nothing.
+  not_built: str = ""
+
+fn serverReplyText(r: ServerReply) -> str:
+  if r.not_built != "": return r.not_built + "\n"
+  f'${r.status} ${r.out_from} ${r.out_to} ${r.err_from} ${r.err_to}\n'
+
+fn serverReplyOf(text: str) -> ServerReply | null:
+  line = text.stripSuffix("\n") ?: return null
+  if line == "busy" or line.startsWith("refused ") or line == "stopped" or line.startsWith("vars "):
+    return ServerReply(status: 0, out_from: 0, out_to: 0, err_from: 0, err_to: 0, not_built: line)
+  parts = line.split(" ")
+  if parts.length() != 5: return null
+  mut n: List<int> = []
+  for part in parts:
+    v = int.parse(part)
+    if v is not int: return null
+    now n.push(v)
+  ServerReply(
+    status: n.get(0) ?: 0
+    out_from: n.get(1) ?: 0
+    out_to: n.get(2) ?: 0
+    err_from: n.get(3) ?: 0
+    err_to: n.get(4) ?: 0
+  )
+
+// The user's server folder, as both sides find it (server_name.lsc,
+// `serverDirOf`), made 0700 where missing, or why neither side may use
+// it (`serverDirRefusedOf`).
+fn serverDir[env, fs.read, fs.write, proc]() -> str | IoError:
+  ids = proc.selfIds()
+  dir = serverDirOf(
+    env.getRaw("XDG_RUNTIME_DIR")?.textLossy() ?: "",
+    env.getRaw("TMPDIR")?.textLossy() ?: ""
+    ids.uid
+  )
+  made <= fs.makeDirs(dir, mode: 0o700)
+  if made is IoError: return made
+  // Read without following a link, so a link put there is refused, never
+  // gone through, whatever made the folder.
+  info <= fs.info(dir, follow: false)
+  if info is IoError: return info
+  refused = serverDirRefusedOf(info, ids.uid)
+  if refused != "": return PermissionError(message: f'${dir}: ${refused}')
+  dir
+
+// The size of the file at `path`, or 0 where it can't be read.
+fn serverFileSize[fs.read](path: str) -> int:
+  info <= fs.info(path)
+  if info is IoError: return 0
+  info.size
+
+// What a served command's result exits with, as `main` would: its status,
+// 0 for null, and for an error its message on standard error and its
+// status (2 for a usage, 1 for any other).
+fn serverStatusOf[log](result: int in 0..255 | null | Usage | IoError | LayoutError) -> int:
+  if result is int: return result
+  if result is null: return 0
+  if result is Usage:
+    _ <= log.err(result.message)
+    return 2
+  if result is IoError:
+    _ <= log.err(f'error: ${result.message}')
+    return 1
+  _ <= log.err(f'error: ${result.message}')
+  1
+
+// `lsc server run <name>`: serves builds until it has been idle
+// `serverIdleLimitMs` (checked each `serverTickMs`), its output passes
+// `serverOutputLimit`, or another server holds its name's lock. It takes
+// the lock before anything else and holds it for its life, so two
+// servers never run for one name; it binds only while it holds it.
+fn serverRun[
+  args
+  clock
+  env
+  fs.read
+  fs.write
+  listen
+  log
+  mem
+  net
+  proc
+  random
+  signals
+  stdio
+  task
+](name: str, compile_root: str) -> int in 0..255:
+  found <= serverDir()
+  if found is IoError:
+    _ <= log.err(f'lsc server: ${found.message}')
+    return 1
+  paths = serverPathsOf(found, name)
+  held <= serverTakeOwnLock(paths.lock)
+  if held is IoError:
+    _ <= log.err(f'lsc server: ${paths.lock}: ${held.message}')
+    return 1
+  // Another server holds the name: it serves, and this one binds nothing.
+  if held is null:
+    return 0
+  _ <= fs.remove(paths.socket)
+  _ <= fs.remove(paths.busy)
+  // SIGHUP, SIGINT and SIGTERM end the server at once, by their default
+  // actions. `main` holds `signals`, so lsc2 takes them as events from its
+  // start, and `mainCommand` gives them back only after this dispatch
+  // (main.lsc): a server that had served no build yet took a unit's stop
+  // signal as an event nobody read, and outlived its systemd unit until the
+  // stop timeout, which failed the step (a CI step on Nov 26). A signal mid-build ends the build with the server: its
+  // client then builds in a child, as for any server that stops. No
+  // cleanup runs on the signal: lsc2's `main` holds `signals`, so the
+  // runtime's exit list runs only when `main` returns. The socket, state
+  // and busy mark stay, and the kernel drops the lock with the process, so
+  // `lsc server status` (which goes by the lock) shows none, the next client
+  // drops the busy mark, and the next server removes the socket before it
+  // binds.
+  signals.stop()
+  // The lsc file this server runs, by its identity (cache.lsc,
+  // `identityOf`: path, inode, size, mtime), for the churn note and to see
+  // an lsc replaced under it (`serverReplacedOf`).
+  exe = args.executable() ?: ""
+  started_lsc <= identityOf(exe)
+  // Whether `lsc update`'s `current` named this server's version folder
+  // at its start (`serverOnCurrent`): only then does `current` moving off
+  // it later mean an update replaced it.
+  started_on_current <= serverOnCurrent(exe)
+  listening <= listen.unix(paths.socket)
+  if listening is IoError:
+    _ <= log.err(f'lsc server: ${paths.socket}: ${listening.message}')
+    return 1
+  uid = proc.selfIds().uid
+  await serverWriteState(paths.state, false)
+  // Its start line, with what it holds and the budget, for the alerts
+  // that watch servers' memory (Nov 25).
+  started <= mem.resident()
+  rss = if started is IoError: 0 else: started.bytes
+  budget_got <= serverBudget()
+  budget = if budget_got is int: budget_got else: 0
+  _ <= log.err(
+    f'lsc server: ${name} started, resident ${rss / 1048576} MiB, the user\'s budget ${budget / 1048576} MiB'
+  )
+  let mut kept: List<KeptBuild> = []
+  // The words the kept build was built from: a request with other words
+  // (another program, target or flag) builds with no prior, since the
+  // link patch compares units and places alone (link_patch.lsc).
+  let kept_words: List<str> = []
+  // The builds this server has run, for recycling (`serverRecycleWhy`).
+  let builds = 0
+  // The client refused a rate that does not read before it started this
+  // server (`serverClient`).
+  shadow_got = serverShadowEveryOf(env.getRaw("LSC_SERVER_SHADOW_EVERY")?.textLossy() ?: "")
+  shadow_every = if shadow_got is int: shadow_got else: serverShadowEvery()
+  // The client refused malformed settings before it started this server
+  // (`serverClient`), so these read.
+  recycle_got = serverRecycle()
+  recycle = if recycle_got is ServerRecycle: recycle_got else: serverRecycleDefault()
+  let accept_errors = 0
+  verify_all = lscSwitchMode("LSC_SERVER") == "verify"
+  tick = serverTickMs()
+  idle_limit = serverIdleLimitMs()
+  let last_ms = clock.monoMs()
+  // Whether the last pass served a request: the idle time then begins as
+  // the server comes back to wait, so a long build's time never counts as
+  // idle (tests/compiler_lsc2_server.rs holds a build past the limit).
+  let served = false
+  while true:
+    if served:
+      now last_ms = clock.monoMs()
+      now served = false
+    accepted <= listening.accept(timeout_ms: tick)
+    if accepted is TimedOutError:
+      // At each tick an idle server looks whether its lsc was replaced, so
+      // one that no client of its own asks (another checkout's) stops then
+      // too, and whether it has been idle its whole limit.
+      ticked_lsc <= identityOf(exe)
+      ticked_current <= serverOnCurrent(exe)
+      replaced_now = (
+        serverReplacedOf(started_lsc, ticked_lsc)
+        or serverMovedOf(started_on_current, ticked_current)
+      )
+      why = serverIdleStopOf(clock.monoMs().sub(last_ms, saturate), idle_limit, replaced_now)
+      if why == "replaced":
+        _ <= log.err(f'lsc server: ${name} stops: its lsc was replaced')
+        break
+      if why == "idle": break
+      continue
+    if accepted is IoError:
+      // An accept that keeps failing would spin: after 100 in a row the
+      // server exits, as if idle.
+      now accept_errors = accept_errors.add(1, saturate)
+      if accept_errors >= 100: break
+      continue
+    now accept_errors = 0
+    now served = true
+    conn = accepted
+    peer = conn.peer()
+    if peer is IoError or peer.uid != uid:
+      await serverAnswer(conn, "refused another user")
+      continue
+    read <= serverReadRequest(conn)
+    request = if read is Bytes: serverRequestRead(read) else: null
+    if request is null:
+      await serverAnswer(conn, "refused not a request")
+      continue
+    words = request.words
+    // A new client's question: which variables this server runs under,
+    // each with its value's keyed digest, never the value (`serverChurn`).
+    // Its own lsc is part of the answer, as `<lsc>`, so a server that
+    // differs only in its lsc says so. A server whose lsc was replaced
+    // can serve no client started after the upgrade, as each runs the new
+    // lsc: it says so and stops, as `lsc server stop` would, so it does not
+    // hold its gigabytes until its idle limit beside the new lsc's server
+    // (a second server for one checkout doubles the user's memory).
+    // Replaced is either kind of upgrade: a file installed over its own
+    // path (`serverReplacedOf`), or `lsc update`'s `current` symlink moved
+    // off the version folder it named when this server started, which an
+    // update never writes over (docs/update.md, "One compiler per build").
+    // A server started from a version `current` did not name (a pin
+    // upgrade's validation, or `previous`) is never counted as moved.
+    if words == ["server", "vars"]:
+      key <= serverKey(found)
+      now_lsc <= identityOf(exe)
+      on_current <= serverOnCurrent(exe)
+      replaced = (
+        serverReplacedOf(started_lsc, now_lsc)
+        or serverMovedOf(started_on_current, on_current)
+      )
+      entries = [...env.list(), serverLscEntry(started_lsc)]
+      line = if key is Bytes: serverVarsLine(key, entries) else: ""
+      await serverAnswer(conn, "vars " + line + (if replaced: " " + serverReplacedMark() else: ""))
+      if replaced:
+        _ <= log.err(f'lsc server: ${name} stops: its lsc was replaced')
+        break
+      continue
+    // `lsc server stop`'s request: the server answers and exits.
+    if words == ["server", "stop"]:
+      await serverAnswer(conn, "stopped")
+      break
+    _ <= fs.writeText(paths.busy, "")
+    await serverWriteState(paths.state, true)
+    // `LSC_SERVER_TEST_HOLD_MS=<n>`: a test of a client stopped mid-build
+    // holds the build n ms once busy, so a fast host can't finish it before
+    // the test's signal lands (tests/compiler_lsc2_server.rs). Unset, no
+    // wait.
+    hold = int.parse(env.getRaw("LSC_SERVER_TEST_HOLD_MS")?.textLossy() ?: "")
+    if hold is int and hold > 0 and hold <= 60000: await clock.sleepMs(hold)
+    out_from <= serverFileSize(paths.out)
+    err_from <= serverFileSize(paths.err)
+    // The build's list: the kept one for the same words, whose last is the
+    // prior; a fresh, empty one for other words (another program, flag or
+    // output), which has none. The kept build is dropped only after the
+    // reply either way, as freeing it takes seconds.
+    let mut building: List<KeptBuild> = []
+    // Never filled here: only a command child leaves its old program for
+    // after its status (driver.lsc, `asideLeftForAfter`), and the server is
+    // none.
+    let mut left: List<LeftAside> = []
+    if words == kept_words: now building = kept
+    now kept_words = words
+    // The client's terminal, for the build's summary line, which
+    // `wrappedRun` tells its child the same way.
+    let result: int in 0..255 | null | Usage | IoError | LayoutError = null
+    if request.terminal:
+      ran <= mainCommand[
+        args
+        clock
+        env.with(["LSC_STDERR_TERMINAL=1"])
+        fs.read
+        fs.write
+        listen
+        log
+        mem
+        net
+        proc
+        random
+        signals
+        stdio
+        task
+      ](null, mut building, mut left, compile_root, words)
+      now result = ran
+    else:
+      ran <= mainCommand[
+        args
+        clock
+        env.with(["LSC_STDERR_TERMINAL="])
+        fs.read
+        fs.write
+        listen
+        log
+        mem
+        net
+        proc
+        random
+        signals
+        stdio
+        task
+      ](null, mut building, mut left, compile_root, words)
+      now result = ran
+    got_status <= serverStatusOf(result)
+    let status = got_status
+    // The shadow: each build under `verify`, before the reply, so the
+    // client hears of a difference; every 20th otherwise, after it, still
+    // busy, so no client waits on it. It compares with the program as the
+    // reply left it, read now, so a later write of `-o` can't count.
+    let shadow_due = false
+    if status == 0 and (words.get(0) ?: "") == "build":
+      // Counted across the servers of this name in `<name>.shadows`, as
+      // servers recycle after 5 builds: a count per process would never
+      // reach 20 (`serverShadowCountNext`). One server holds the name's
+      // lock at a time, so the read and the write meet no other writer.
+      counted <= fs.readTextStrict(paths.shadows)
+      count = serverShadowCountNext(if counted is str: counted else: "")
+      _ <= fs.writeText(paths.shadows, f'${count}\n')
+      now shadow_due = verify_all or (shadow_every > 0 and count % shadow_every == 0)
+    let served_program = Bytes()
+    if shadow_due:
+      program <= fs.readBytes(serverOutputOf(words))
+      if program is Bytes: now served_program = program
+    let shadow_why = ""
+    if shadow_due and verify_all:
+      why <= serverShadow(words, found, name, served_program)
+      now shadow_why = why
+      await serverShadowLog(found, name, why)
+      if why != "":
+        _ <= log.err(
+          f'lsc server: this build may be stale: ${why}; build again with LSC_SERVER=off'
+        )
+        now status = 1
+    out_to <= serverFileSize(paths.out)
+    err_to <= serverFileSize(paths.err)
+    _ <= conn.write(
+      serverReplyText(
+        ServerReply(
+          status: status
+          out_from: out_from
+          out_to: out_to
+          err_from: err_from
+          err_to: err_to
+        )
+      ).bytes()
+    )
+    now conn.close()
+    if shadow_due and not verify_all:
+      why <= serverShadow(words, found, name, served_program)
+      now shadow_why = why
+      await serverShadowLog(found, name, why)
+    // The last build is all the next one reads (its link and kept
+    // state), so the ones before it are dropped, after the reply: freeing
+    // a build's state (gigabytes for a large program) takes seconds, which a client
+    // must not wait on (a bench host, Nov 26: dropping it before the build
+    // made each served build about 2 s slower than a fresh child's).
+    last = building.last()
+    now kept = []
+    now building = []
+    if l := last: now kept.push(l)
+    // Then the dropped builds' freed blocks are forgotten, so the next
+    // build's blocks come from new memory, side by side, as a fresh
+    // child's do, not from theirs, scattered over gigabytes: served
+    // builds took 11% more cycles for the same instructions, with 1.78
+    // times a child's dTLB misses (heap.lsc, `freshStartOps`). Still busy, after the reply, so no client waits on
+    // it: 4 to 8.5 s for a large tool (a bench host, Nov 26).
+    _ = mem.freshStart()
+    now builds = builds.add(1, saturate)
+    // The largest peak this server's name has reached, for the budget and
+    // admission: a server serves every program built from its folder, so
+    // a later build may peak above its first (`serverPeakToRecord`).
+    after_reset <= mem.resident()
+    if after_reset is ResidentMemory:
+      recorded <= fs.readTextStrict(paths.peak)
+      grown = serverPeakToRecord(if recorded is str: recorded else: "", after_reset.peakBytes)
+      if grown != "": _ <= fs.writeText(paths.peak, grown)
+    recycle_why = serverRecycleWhy(builds, recycle)
+    _ <= fs.remove(paths.busy)
+    await serverWriteState(paths.state, false)
+    // A difference drops what the server holds: it exits, and the next
+    // build starts from disk, today's path.
+    if shadow_why != "":
+      _ <= log.err(f'lsc server: ${name} exits: its shadow found ${shadow_why}')
+      break
+    if serverOutputPassed(out_to, err_to): break
+    if recycle_why != "":
+      _ <= log.err(f'lsc server: ${name} exits to recycle: ${recycle_why}')
+      break
+    // Over the budget, the others idle longest exit first, unless the
+    // busy ones alone leave too little room; if that is not enough, this
+    // server drops its build and exits.
+    now_held <= mem.resident()
+    own = if now_held is IoError: 0 else: now_held.bytes
+    room <= serverMakeRoom(found, own, name)
+    if not room:
+      _ <= log.err(f'lsc server: ${name} exits: the user\'s servers pass the budget')
+      break
+  _ <= fs.remove(paths.socket)
+  _ <= fs.remove(paths.state)
+  now listening.close()
+  0
+
+// A request off `conn`, up to `serverRequestLimit` bytes and its closing
+// newline, or an IoError.
+fn serverReadRequest(conn: Stream) -> Bytes | IoError:
+  let mut got = Bytes()
+  while got.length() < serverRequestLimit():
+    piece <= conn.read(max: 65536, timeout_ms: 10000)
+    if piece is IoError: return piece
+    if piece is null: return got
+    now got = got + piece
+    if got.endsWith("\n".bytes()): return got
+  InvalidDataError(message: "the request passes its limit")
+
+// The commands a server serves: `lsc build`. The others run as they do
+// today.
+fn serverServes(all: List<str>) -> bool:
+  (
+    // `lsc check` keeps no state until a later stage, so serving it would cost a
+    // server's memory for no gain (a decision of Nov 26).
+    (all.get(0) ?: "")
+    == "build"
+  )
+
+// How long a client waits for a server it started to bind, in ms. Harm:
+// a server that never comes up would hold the build. When hit, the client
+// builds today's way.
+fn serverStartWaitMs() -> int:
+  5000
+
+// `all` built by this user's server for this checkout, folder and
+// environment: the status to exit with, having printed what the server's
+// build printed; or null where no server serves it, so the caller builds
+// it today's way (`wrappedRun`). A server that is busy, refused, can't be
+// reached or started, or stops mid-build, is null too: a server costs
+// speed only, never a failed build. The environment is never logged or
+// written: only its keyed digest names the server (server_name.lsc).
+fn serverClient[args, clock, env, fs.read, fs.write, log, net, proc, random, signals, stdio](
+  all: List<str>
+) -> int in 0..255 | null:
+  if not serverServes(all): return null
+  place <= serverPlace()
+  refused = serverRefusedOf(place)
+  if refused != "":
+    // Off by rule (CI, our runners, macOS, no checkout, `LSC_SERVER=off`):
+    // no server was wanted, so nothing is said, unless `LSC_SERVER=on` or
+    // `verify` asked for one.
+    if place.mode == "on" or place.mode == "verify":
+      return await serverNotServed(refused)
+    return null
+  // A recycle setting it can't read: no server, and the build says why,
+  // never the default in its place.
+  recycle_set = serverRecycle()
+  if recycle_set is str:
+    _ <= log.err(f'lsc: no build server: ${recycle_set}')
+    return null
+  shadow_set = serverShadowEveryOf(env.getRaw("LSC_SERVER_SHADOW_EVERY")?.textLossy() ?: "")
+  if shadow_set is str:
+    _ <= log.err(f'lsc: no build server: ${shadow_set}')
+    return null
+  found <= serverDir()
+  if found is IoError:
+    // The folder is another user's, a link, or open to others: no server,
+    // and the build says why, as a shared /tmp can be anyone's
+    // (a decision of Nov 26).
+    _ <= log.err(f'lsc: no build server: ${found.message}')
+    return null
+  key <= serverKey(found)
+  if key is IoError: return await serverNotServed(f'the server key does not read: ${key.message}')
+  identity <= ownIdentity()
+  if identity == "": return await serverNotServed("this lsc's identity does not read")
+  cwd = env.cwd()
+  if cwd is not str: return await serverNotServed("the working folder does not read")
+  name = serverNameOf(key, place.checkout, identity, cwd, env.list())
+  paths = serverPathsOf(found, name)
+  // A busy mark counts only while its server lives (holds its lock): a
+  // server killed or dead mid-build leaves the mark, which the next
+  // client removes, so the checkout gets a server again.
+  busy <= fs.exists(paths.busy)
+  if busy is bool and busy:
+    live <= serverLockHeld(paths.lock)
+    if live:
+      return await serverNotServed(
+        "its server is busy, building or still resetting from its last build"
+      )
+    _ <= fs.remove(paths.busy)
+  connected <= net.unix(paths.socket, timeout_ms: 200)
+  let conn: Stream | null = null
+  if connected is Stream:
+    now conn = connected
+  else:
+    // An lsc replaced while it ran (an install renamed the next one over
+    // it) would start a server of the new one, which then builds for this
+    // older client: it builds in a child of its own instead
+    // (home.lsc, `ownFileReplaced`).
+    if ownFileReplaced().await:
+      return await serverNotServed("this lsc was replaced while it ran")
+    // A server starts only where the host has room for it (the header's
+    // admission limit), and where it fits the user's budget, after asking
+    // the server idle longest to exit.
+    recorded <= fs.readTextStrict(paths.peak)
+    expected = serverExpectedPeakOf(if recorded is str: recorded else: "")
+    // Admission as far as it can be known before any ask: where even all
+    // of this user's idle servers' exits would leave the host short, or
+    // where admission would need more than its 8 asks after the budget's,
+    // no server is asked to exit.
+    could <= serverAdmitBeforeAsks(found, name, place.mode, expected)
+    if not could:
+      return await serverNotServed(
+        f'the host has no room for a server; ${serverLogPath(found)} says why'
+      )
+    room <= serverMakeRoomAsking(found, expected, name)
+    if not room.fits:
+      return await serverNotServed(
+        f'this user\'s servers are over the memory budget; ${serverLogPath(found)} says why'
+      )
+    // Then the host's room (the header's admission limit), after the
+    // budget's asks, with this user's idle servers giving way first;
+    // where the budget's asks stopped a server, its memory may still be
+    // coming back (`serverAdmit`).
+    admitted <= serverAdmit(found, paths, name, place.mode, room.asked > 0)
+    if not admitted:
+      return await serverNotServed(
+        f'the host has no room for a server; ${serverLogPath(found)} says why'
+      )
+    started <= serverStart(paths, name)
+    if started is Stream:
+      now conn = started
+      await serverChurn(found, name, key)
+  stream = conn ?: return await serverNotServed("its server did not start")
+  ids = proc.selfIds()
+  peer = stream.peer()
+  if peer is IoError or peer.uid != ids.uid:
+    now stream.close()
+    return await serverNotServed("its socket is not this user's")
+  sent <= stream.write(serverRequestOf(all, stdio.error.isTerminal()))
+  if sent is IoError:
+    now stream.close()
+    return await serverNotServed(f'its server took no request: ${sent.message}')
+  waited <= serverWaitReply(stream, serverBuildWaitMs())
+  now stream.close()
+  // A signal to the client (Ctrl-C) stops the served build as it stops a
+  // child: the server is killed, its warm state lost (a later stage may
+  // cancel the build and keep the server), and the client exits as the
+  // signal says. Past the wait's limit, the server is
+  // killed too, and the client builds today's way.
+  if waited is ServerWaitStopped:
+    await serverKill(found, name)
+    if waited.signal != "": return signalStatus(waited.signal)
+    return await serverNotServed("its server passed the build's wait limit and was stopped")
+  reply = waited ?: return await serverNotServed("its server gave no reply")
+  if reply.not_built != "": return await serverNotServed(f'its server answered ${reply.not_built}')
+  said_out <= serverRange(paths.out, reply.out_from, reply.out_to)
+  said_err <= serverRange(paths.err, reply.err_from, reply.err_to)
+  // As `wrappedRun` relays its child's: a stand-aside is the user's error.
+  await relayResult(reply.status, said_out, said_err)
+
+// Says on standard error, in one line, why a build that wanted a server
+// builds in a child, where `serverNoticeShown` says to, and gives null, the
+// caller's sign to build it so. Harm it prevents: a server that silently
+// stops serving, which a person at a terminal, or a bench run under
+// `LSC_SERVER_LOG=1`, loses without seeing it.
+fn serverNotServed[env, log, stdio](why: str) -> null:
+  if serverNoticeShown(stdio.error.isTerminal(), env.getRaw("LSC_SERVER_LOG")?.textLossy() ?: ""):
+    _ <= log.err(f'lsc: this build is not served (${why}); it builds in a child')
+  null
+
+// Whether the not-served notice is printed: where standard error is a
+// terminal (`terminal`), or `LSC_SERVER_LOG` (`log_set`) is set and not
+// "0". Harm it prevents: a build whose output a program captures, as a
+// test of a build tool does, got this extra line and failed (Nov 28).
+// Where it is hit: the build runs in a child as before,
+// and says nothing.
+fn serverNoticeShown(terminal: bool, log_set: str) -> bool:
+  terminal or (log_set != "" and log_set != "0")
+
+// Starts server `name` where no one holds its lock (a held lock is a live
+// server, perhaps still binding, so the client builds its own), then
+// waits for its socket: the connection, or null.
+fn serverStart[args, clock, env, fs.read, fs.write, net, proc](
+  paths: ServerPaths
+  name: str
+) -> Stream | null:
+  live <= serverLockHeld(paths.lock)
+  if live: return null
+  self = args.executable() ?: return null
+  cwd = env.cwd()
+  if cwd is not str: return null
+  started <= proc.start(
+    self
+    args: ["server", "run", name]
+    inherit: true
+    // `LSC_SERVER_BUILD` tells its builds to keep and patch the link
+    // (driver.lsc). `LSC_HEAP_TRIM=0`: a server reuses its heap build
+    // after build, and a trim gives back the pages the next build faults
+    // in again. Patched saves of a large tool, a bench host, Nov 26: with trims, a served build took about 1.9 M page faults
+    // against a child's 0.77 M and was 1.5 s slower; without, 0.35 to
+    // 0.46 M, and 0.70 s faster. The server holds its peak meanwhile,
+    // which the budget counts (its resident size, untrimmed).
+    env: ["LSC_COMPILER=lsc2", "LSC_SERVER_BUILD=1", "LSC_HEAP_TRIM=0"]
+    cwd: cwd
+    stdin: "/dev/null"
+    stdout: paths.out
+    stderr: paths.err
+    append: true
+    detach: true
+    session: true
+  )
+  if started is IoError: return null
+  began = clock.monoMs()
+  while clock.monoMs().sub(began, saturate) < serverStartWaitMs():
+    connected <= net.unix(paths.socket, timeout_ms: 200)
+    if connected is Stream: return connected
+    await clock.sleepMs(20)
+  null
+
+// How long a client waits for a served build, in ms. Harm: a server that
+// hangs would hold the build for ever. When hit, the client kills the
+// server and builds today's way.
+fn serverBuildWaitMs() -> int:
+  1800000
+
+// Why a client stopped waiting for its reply: a signal it took (its name),
+// or "" where the wait's limit passed.
+struct ServerWaitStopped:
+  signal: str
+
+// The reply off `stream`, polling, so a signal to the client or the
+// limit `limit_ms` stops the wait; null where the server stopped before it
+// answered.
+fn serverWaitReply[clock, signals](
+  stream: Stream
+  limit_ms: int
+) -> ServerReply | ServerWaitStopped | null:
+  began = clock.monoMs()
+  let mut got = Bytes()
+  while got.length() < 4096:
+    piece <= stream.read(max: 4096, timeout_ms: 50)
+    if piece is TimedOutError:
+      sig <= signals.next(timeout_ms: 0)
+      if name := sig:
+        if name is str: return ServerWaitStopped(signal: name)
+      if clock.monoMs().sub(began, saturate) > limit_ms: return ServerWaitStopped(signal: "")
+      continue
+    if piece is IoError or piece is null: return null
+    now got = got + piece
+    if got.endsWith("\n".bytes()):
+      text = got.text()
+      if text is not str: return null
+      return serverReplyOf(text)
+  null
+
+// The reply off `stream` within `limit_ms`, for a short answer (stop,
+// vars); null where none came.
+fn serverReadReply(stream: Stream, limit_ms: int = 10000) -> ServerReply | null:
+  let mut got = Bytes()
+  while got.length() < 1048576:
+    piece <= stream.read(max: 65536, timeout_ms: limit_ms)
+    if piece is IoError or piece is null: return null
+    now got = got + piece
+    if got.endsWith("\n".bytes()):
+      text = got.text()
+      if text is not str: return null
+      return serverReplyOf(text)
+  null
+
+// Bytes `from` to `to` of the server's output file `path`, as text.
+fn serverRange[fs.read](path: str, from: int, to: int) -> str:
+  if to <= from: return ""
+  read <= fs.readBytes(path)
+  if read is IoError: return ""
+  piece = read.slice(from, to) ?: return ""
+  piece.textLossy()
+
+// What a server's state file holds: its pid, the time of its last
+// request (ms since the epoch) and its working folder, one a line. Never
+// its environment, which holds secrets.
+fn serverStateText(
+  pid: int
+  last_ms: int
+  cwd: str
+  rss: int
+  peak: int
+  busy: bool
+  identity: str
+) -> str:
+  f'${pid}\n${last_ms}\n${cwd}\n${rss}\n${peak}\n${if busy: "busy" else: "idle"}\n${identity}\n'
+
+// One server as its state file gives it.
+struct ServerState:
+  name: str
+  pid: int
+  last_ms: int
+  cwd: str
+  // Its resident bytes and its peak, as it last wrote them.
+  rss: int = 0
+  peak: int = 0
+  busy: bool = false
+  // Its process identity (`h.identity`, linux:<boot id>:<number>), which
+  // `serverKill` attaches by, so a pid reused since is not signalled
+  // where attach works; "" where the server could not read its own.
+  identity: str = ""
+
+fn serverStateOf(name: str, text: str) -> ServerState | null:
+  lines = text.split("\n")
+  pid = int.parse(lines.get(0) ?: "")
+  last = int.parse(lines.get(1) ?: "")
+  if pid is not int or last is not int: return null
+  rss = int.parse(lines.get(3) ?: "")
+  peak = int.parse(lines.get(4) ?: "")
+  ServerState(
+    name: name
+    pid: pid
+    last_ms: last
+    cwd: lines.get(2) ?: ""
+    rss: if rss is int: rss else: 0
+    peak: if peak is int: peak else: 0
+    busy: (lines.get(5) ?: "") == "busy"
+    identity: lines.get(6) ?: ""
+  )
+
+fn serverWriteState[clock, env, fs.write, mem, proc](path: str, busy: bool) -> null:
+  cwd = env.cwd()
+  resident <= mem.resident()
+  rss = if resident is IoError: 0 else: resident.bytes
+  peak = if resident is IoError: 0 else: resident.peakBytes
+  pid = proc.selfPid()
+  // Its own identity, read through its own pidfd each time (one /proc
+  // read), for `serverKill`.
+  let identity = ""
+  own <= proc.attach(pid, identity: null)
+  if own is proc.Handle:
+    let mut h = own
+    now identity = h.identity
+    now h.close()
+  text = serverStateText(pid, clock.nowMs(), if cwd is str: cwd else: "", rss, peak, busy, identity)
+  // Written beside it, then renamed over it, so `lsc server status` and a
+  // client's budget never read it half written: a torn read lists no
+  // server, and the server's reset after each reply made the window
+  // long enough for the tests to meet it.
+  wrote <= fs.writeText(path + ".new", text)
+  if wrote is IoError: return null
+  _ <= fs.rename(path + ".new", path)
+  null
+
+// The user's live servers: each whose lock is held, with its state.
+fn serverList[env, fs.read, fs.write, proc]() -> List<ServerState>:
+  mut out: List<ServerState> = []
+  found <= serverDir()
+  if found is IoError: return out
+  listed <= fs.list(found)
+  if listed is IoError: return out
+  for file in listed.sorted():
+    name = file.stripSuffix(".state") ?: continue
+    paths = serverPathsOf(found, name)
+    live <= serverLockHeld(paths.lock)
+    if not live: continue
+    text <= fs.readTextStrict(paths.state)
+    if text is IoError: continue
+    if state := serverStateOf(name, text): now out.push(state)
+  out
+
+// `lsc server status`: one line a live server of this user, its name,
+// pid, idle seconds, resident and peak bytes, busy or idle, and working
+// folder, then, where a build here would not be served, why; or `lsc server stop [--all]`:
+// asks this folder's servers, or with `--all` every one, to exit.
+fn serverCommand[clock, env, fs.read, fs.write, log, net, proc](all: List<str>) -> int in 0..255:
+  verb = all.get(1) ?: ""
+  servers <= serverList()
+  if verb == "status":
+    if servers.isEmpty(): _ <= log.out("lsc server: none running")
+    now_ms = clock.nowMs()
+    for s in servers:
+      idle = now_ms.sub(s.last_ms, saturate) / 1000
+      _ <= log.out(
+        f'${s.name} pid ${s.pid} idle ${idle} s resident ${s.rss} peak ${s.peak} ${if s.busy: "busy" else: "idle"} ${s.cwd}'
+      )
+    // Why a build here would not be served, where one would not: now
+    // that the server is on by default, so a user can see it is off.
+    place <= serverPlace()
+    refused = serverRefusedOf(place)
+    if refused != "": _ <= log.out(f'lsc server: a build here is not served: ${refused}')
+    return 0
+  if verb == "stop":
+    every = (all.get(2) ?: "") == "--all"
+    cwd = env.cwd()
+    here = if cwd is str: cwd else: ""
+    found <= serverDir()
+    if found is IoError:
+      _ <= log.err(f'lsc server: ${found.message}')
+      return 1
+    let stopped = 0
+    for s in servers:
+      if not every and s.cwd != here: continue
+      paths = serverPathsOf(found, s.name)
+      conn <= net.unix(paths.socket, timeout_ms: 1000)
+      if conn is IoError: continue
+      _ <= conn.write(serverRequestOf(["server", "stop"]))
+      answered <= serverReadReply(conn)
+      now conn.close()
+      if answered is ServerReply: now stopped = stopped.add(1, saturate)
+    _ <= log.out(f'lsc server: stopped ${stopped}')
+    return 0
+  _ <= log.err("usage: lsc server status | lsc server stop [--all]")
+  2
+
+// The most all of a user's servers may hold together (decided Nov 25): `LSC_SERVER_MEMORY`,
+// bytes with an optional `M` or `G`, else a quarter of the host's memory.
+// Harm it prevents: idle servers holding gigabytes past what the host can
+// spare beside the other builds on the host. When a server would pass it, the ones
+// idle longest exit until it fits, unless the busy ones alone leave too
+// little room; where it still does not fit, this one drops its build and
+// exits; a client that can't fit starts none, and builds today's way.
+fn serverBudget[env]() -> int | str:
+  given = env.getRaw("LSC_SERVER_MEMORY")?.textLossy() ?: ""
+  if given != "":
+    // A value it can't read is refused by name, never replaced by the
+    // default in silence.
+    parsed = (
+      serverMemoryOf(given)
+      ?: return f'LSC_SERVER_MEMORY=${given} is not a size: write bytes, or a number with M or G, as 16G'
+    )
+    return parsed
+  host <= env.memory()
+  if host is IoError: return f'the host\'s memory does not read: ${host.message}'
+  host.totalBytes / 4
+
+fn serverMemoryOf(text: str) -> int | null:
+  let scale = 1
+  let digits = text
+  if text.endsWith("G"):
+    now scale = 1073741824
+    now digits = text.slice(0, text.length().sub(1, saturate)) ?: ""
+  elif text.endsWith("M"):
+    now scale = 1048576
+    now digits = text.slice(0, text.length().sub(1, saturate)) ?: ""
+  n = int.parse(digits)
+  if n is not int or n < 0: return null
+  n.mul(scale, saturate)
+
+// When a server exits to start afresh (the header's limits): after
+// `builds` builds; 0 turns it off. By build count alone: a bound on
+// resident bytes against a peak misfires either way, as a server serves
+// every program built from its folder. Against its first build's peak, a
+// small program built first makes it recycle after every large build;
+// against its largest peak (the process's own, which resident bytes never
+// pass) it never fires.
+struct ServerRecycle:
+  builds: int
+
+// 5 builds: a server's resident bytes grow about 1 GB a build, so at 5
+// it holds about 7 GB after its reset and peaks near 11 GB in a build
+// for a large tool, where 10 builds peaked at 13.7 GB with no faster saves
+// (a 20-save mix, a bench host, Nov 26: median 20.76 s at 5, 20.64 s at
+// 10, against a child's 21.45 s).
+fn serverRecycleDefault() -> ServerRecycle:
+  ServerRecycle(builds: 5)
+
+// The recycle setting, `LSC_SERVER_RECYCLE_BUILDS`, a whole number, 0
+// for off, else its default; a value it can't read is refused by name,
+// never replaced by the default in silence.
+fn serverRecycle[env]() -> ServerRecycle | str:
+  base = serverRecycleDefault()
+  builds = serverRecycleCountOf(
+    "LSC_SERVER_RECYCLE_BUILDS",
+    env.getRaw("LSC_SERVER_RECYCLE_BUILDS")?.textLossy() ?: ""
+    base.builds
+  )
+  if builds is str: return builds
+  ServerRecycle(builds: builds)
+
+// Setting `name`'s value `given`: a whole number of 0 or more, else
+// `fallback` where unset, else why it does not read.
+fn serverRecycleCountOf(name: str, given: str, fallback: int) -> int | str:
+  if given == "": return fallback
+  n = int.parse(given)
+  if n is int and n >= 0: return n
+  f'${name}=${given} is not a whole number: write one, or 0 for no limit'
+
+// Why a server exits to recycle after its `builds`th build's reset, or
+// "". The count needs no memory read, so it bounds a server whose read
+// fails too.
+fn serverRecycleWhy(builds: int, settings: ServerRecycle) -> str:
+  if settings.builds > 0 and builds >= settings.builds: return f'${builds} builds'
+  ""
+
+// The `<name>.peak` text to write where `peak`, a build's peak resident
+// bytes, passes the largest recorded so far (`recorded`, the file's text,
+// "" for none), else "": the file keeps the largest peak a server of that
+// name has reached, for both start checks, the budget's and
+// admission's (`serverExpectedPeakOf`).
+fn serverPeakToRecord(recorded: str, peak: int) -> str:
+  was = int.parse(recorded.trim())
+  if was is int and was >= peak: return ""
+  if peak <= 0: return ""
+  f'${peak}\n'
+
+// What a new server is expected to hold at its peak, for both checks
+// before it starts, the budget's (`serverMakeRoomAsking`) and
+// admission's (`serverAdmit`): the largest peak a server of this name has
+// recorded in `<name>.peak` (`recorded`, the file's text, "" for none),
+// but never under 7 GiB, a little over a first build's measured peak for
+// a large program (7.1 GB, in a mix of the large program's builds) and a large tool (5.3 GB). The floor: a
+// server serves every program built from its folder, so a small
+// program's peak says nothing of the next build's, which may be the large program's;
+// a larger recorded peak raises it. The budget needs it beside the other
+// servers; admission asks for twice it free: 14 GiB at the floor. One
+// figure for both: the budget's
+// 6.2 GB was the large program's peak with trims on, and with the heap reset
+// after each build its peak measured 7.1 GB.
+fn serverExpectedPeakOf(recorded: str) -> int:
+  floor = 7516192768
+  n = int.parse(recorded.trim())
+  if n is int and n > floor: return n
+  floor
+
+// Why a server may not start with `available` bytes of MemAvailable and
+// `expected` its peak, or "": it needs twice its peak available.
+fn serverAdmitWhy(available: int, expected: int) -> str:
+  need = expected.mul(2, saturate)
+  if available >= need: return ""
+  f'MemAvailable ${available / 1048576} MiB is under twice the expected peak, ${need / 1048576} MiB'
+
+// Admission's decision for a client in mode `mode` (`LSC_SERVER`'s value,
+// "" for unset), with the host's MemAvailable `available` (or why it does
+// not read) and the program's `<name>.peak` text `recorded` ("" where
+// there is none): why a server may not start, or "". Only the default
+// checks: an explicit `on` or `verify` asks for a server, as it does in
+// CI (server_start.lsc). The user's budget still bounds it beside the
+// user's other servers, but not a user's only server (`serverBudgetFits`),
+// which there only its recycle and idle exit bound. Memory that does not
+// read refuses: admission fails closed.
+fn serverAdmitWhyOf(mode: str, available: int | str, recorded: str) -> str:
+  if mode != "": return ""
+  if available is str: return f'the host\'s memory does not read: ${available}'
+  serverAdmitWhy(available, serverExpectedPeakOf(recorded))
+
+// Which of this user's idle servers (`idle`, each with its resident
+// bytes) to ask to exit so a server fits, with `available` bytes of
+// MemAvailable and `expected` its peak: their names, idlest first, the
+// fewest whose resident bytes cover what is short, and none where
+// nothing is short; or why it refuses without asking any, where even all
+// of them would not cover it, or where more than `serverAdmitAsksMost()`
+// would be needed. Busy servers and `except` are never asked.
+fn serverAdmitPlanOf(
+  available: int
+  expected: int
+  idle: List<ServerState>
+  except: str
+) -> List<str> | str:
+  short = expected.mul(2, saturate).sub(available, saturate)
+  if short <= 0: return []
+  mut left: List<ServerState> = []
+  for s in idle:
+    if not s.busy and s.name != except: now left.push(s)
+  sorted = left.sortedBy(s => s.last_ms)
+  mut names: List<str> = []
+  let freed = 0
+  for s in sorted:
+    if freed >= short: break
+    now names.push(s.name)
+    now freed = freed.add(s.rss, saturate)
+  if freed < short:
+    return f'MemAvailable ${available / 1048576} MiB is under twice the expected peak, ${expected.mul(2, saturate) / 1048576} MiB, and this user\'s idle servers hold ${freed / 1048576} MiB'
+  if names.length() > serverAdmitAsksMost():
+    return f'room for a server needs ${names.length()} of this user\'s idle servers to exit, more than ${serverAdmitAsksMost()}'
+  names
+
+// Whether admission could pass at all, before the budget asks any
+// server to exit, for a client in mode `mode` with the host's
+// MemAvailable `available` (or why it does not read), `expected` its
+// peak and this user's live servers `servers` but `except`: why not, or
+// "". Only the default checks, as admission does (`serverAdmitWhyOf`);
+// memory that does not read refuses. It refuses where every idle
+// server's resident bytes, the most any asks could free, still leave the
+// host short. And it plans the budget's asks and admission's as one:
+// both stop idle servers idlest first, so the budget (`budget`,
+// or why it does not read) stops the first few, those it needs to fit
+// `expected` beside the others, and admission asks only those after
+// them that it needs for twice `expected` free, counting the budget's
+// stops as freed. Where those after them are more than
+// `serverAdmitAsksMost()`, admission would refuse, so this refuses
+// first. Harm it prevents: the budget's asks stopped warm idle servers,
+// then admission refused and the build ran in a child anyway.
+fn serverAdmitCouldOf(
+  mode: str
+  available: int | str
+  expected: int
+  servers: List<ServerState>
+  except: str
+  budget: int | str
+) -> str:
+  if mode != "": return ""
+  if available is str: return f'the host\'s memory does not read: ${available}'
+  mut left: List<ServerState> = []
+  let idle = 0
+  let held = 0
+  let others = 0
+  for s in servers:
+    if s.name == except: continue
+    now held = held.add(s.rss, saturate)
+    now others = others.add(1, saturate)
+    if not s.busy:
+      now left.push(s)
+      now idle = idle.add(s.rss, saturate)
+  need = expected.mul(2, saturate)
+  if available.add(idle, saturate) < need:
+    return f'MemAvailable ${available / 1048576} MiB with this user\'s idle servers\' ${idle / 1048576} MiB is under twice the expected peak, ${need / 1048576} MiB'
+  sorted = left.sortedBy(s => s.last_ms)
+  // The budget's stops: the fewest idlest that make `expected` fit, as
+  // `serverBudgetFits` counts it (the only server fits). Where even all of
+  // them don't, the budget refuses on its own, asking none. A budget that
+  // does not read is the budget's to refuse, by name.
+  if budget is str:
+    return ""
+  let budget_stops = 0
+  if budget is int:
+    let freed = 0
+    let remaining = others
+    for s in sorted:
+      if serverBudgetFits(held.sub(freed, saturate), remaining, expected, budget): break
+      now freed = freed.add(s.rss, saturate)
+      now budget_stops = budget_stops.add(1, saturate)
+      now remaining = remaining.sub(1, saturate)
+    if not serverBudgetFits(held.sub(freed, saturate), remaining, expected, budget): return ""
+  // Admission's: the fewest idlest, the budget's stops among them, that
+  // leave twice `expected` free.
+  let stops = 0
+  let got = available
+  for s in sorted:
+    if got >= need: break
+    now got = got.add(s.rss, saturate)
+    now stops = stops.add(1, saturate)
+  own = stops.sub(budget_stops, saturate)
+  if own > serverAdmitAsksMost():
+    return f'room for a server needs ${stops} of this user\'s idle servers to exit, ${own} of them after the budget\'s, more than admission\'s ${serverAdmitAsksMost()}'
+  ""
+
+// `serverAdmitCouldOf` on the host's MemAvailable, this user's live
+// servers and the budget, read once: true where admission could pass. Where it could
+// not, budget.log gets one line, and no server is asked to exit.
+fn serverAdmitBeforeAsks[clock, env, fs.read, fs.write, proc](
+  dir: str
+  name: str
+  mode: str
+  expected: int
+) -> bool:
+  if mode != "": return true
+  host <= env.memory()
+  available: int | str = if host is IoError: host.message else: host.availableBytes
+  servers <= serverList()
+  budget <= serverBudget()
+  why = serverAdmitCouldOf(mode, available, expected, servers, name, budget)
+  if why == "": return true
+  await serverBudgetLog(dir, f'no server for ${name}: ${why}; no server was asked to exit')
+  false
+
+// The most idle servers one admission asks to exit: 8. Harm: a client
+// that ends many of this user's warm servers (many builds may run as one
+// user) for one build. When hit, it asks none and refuses.
+fn serverAdmitAsksMost() -> int:
+  8
+
+// How long admission and the budget wait, in 50 ms steps: for an asked
+// server to release its lock, having answered (`serverAwaitExit`); and
+// admission then for MemAvailable to show room. A server answers
+// "stopped" and then leaves its loop, which drops its lock, and exits,
+// and the kernel frees its memory at the exit, so the lock can go free
+// before the memory comes back (docs/file-lock.md): admission waits on
+// the lock to know the ask landed, then reads MemAvailable until it
+// shows room; the budget waits on the lock before it lists the servers
+// again, so it never counts one that is leaving.
+// Harm: a client that waits on a server that never exits, or on memory
+// that never comes back. When hit, it refuses and asks no more: a
+// client's build runs in a child, and a server checking after its build
+// exits.
+fn serverAdmitWaitMs() -> int:
+  5000
+
+// What admission read: MemAvailable, or why it does not read, and why a
+// server may not start then, or "".
+struct ServerAdmitRead:
+  available: int | str
+  why: str
+
+// MemAvailable read for admission (`serverAdmitWhyOf`) every 50 ms until
+// it shows room or `wait_ms` passes; with `wait_ms` 0, once. Memory that
+// does not read ends the wait: it refuses at once.
+fn serverAdmitRead[clock, env](mode: str, text: str, wait_ms: int) -> ServerAdmitRead:
+  let waited = 0
+  while true:
+    host <= env.memory()
+    available: int | str = if host is IoError: host.message else: host.availableBytes
+    why = serverAdmitWhyOf(mode, available, text)
+    if why == "" or available is str or waited >= wait_ms:
+      return ServerAdmitRead(available: available, why: why)
+    await clock.sleepMs(50)
+    now waited = waited.add(50, saturate)
+  ServerAdmitRead(available: 0, why: "")
+
+// Admission (the header's limit) for server `name` in `dir`, in mode
+// `mode`: true where it may start. Where the host's MemAvailable is
+// short, it asks only the fewest of this user's idle servers, idlest
+// first, whose resident bytes cover the shortfall (`serverAdmitPlanOf`),
+// one at a time, each time waiting up to `serverAdmitWaitMs` for that
+// server to release its lock, and it stops at an ask that fails; then it
+// reads MemAvailable until it shows room, within the same bound. Where
+// the budget's asks just stopped a server (`budget_stopped`), it first
+// reads MemAvailable within that bound too, so it plans from memory
+// that has come back. Where the plan, an ask, a wait or the last reading
+// refuses, budget.log gets one line, names and numbers only, and the
+// build runs in a child.
+fn serverAdmit[clock, env, fs.read, fs.write, net, proc](
+  dir: str
+  paths: ServerPaths
+  name: str
+  mode: str
+  budget_stopped: bool
+) -> bool:
+  recorded <= fs.readTextStrict(paths.peak)
+  text = if recorded is str: recorded else: ""
+  first <= serverAdmitRead(mode, text, if budget_stopped: serverAdmitWaitMs() else: 0)
+  available = first.available
+  why = first.why
+  if why == "": return true
+  if available is str:
+    await serverBudgetLog(dir, f'no server for ${name}: ${why}')
+    return false
+  servers <= serverList()
+  plan = serverAdmitPlanOf(available, serverExpectedPeakOf(text), servers, name)
+  if plan is str:
+    await serverBudgetLog(dir, f'no server for ${name}: ${plan}')
+    return false
+  for asked in plan:
+    answered <= serverAskStop(dir, asked)
+    if not answered:
+      await serverBudgetLog(
+        dir
+        f'no server for ${name}: ${why}; ${asked} did not answer an ask to exit'
+      )
+      return false
+    exited <= serverAwaitExit(dir, asked)
+    if not exited:
+      await serverBudgetLog(
+        dir
+        f'no server for ${name}: ${why}; ${asked} did not exit within ${serverAdmitWaitMs()} ms'
+      )
+      return false
+  last <= serverAdmitRead(mode, text, serverAdmitWaitMs())
+  if last.why == "": return true
+  await serverBudgetLog(
+    dir
+    f'no server for ${name}: ${last.why}, ${serverAdmitWaitMs()} ms after ${plan.length()} idle servers exited'
+  )
+  false
+
+// Waits up to `serverAdmitWaitMs`, in 50 ms steps, for server `name` in
+// `dir`, asked to exit and having answered, to release its lock: true
+// where it did. A server drops its lock as it leaves its loop, so a
+// listing after this no longer counts it. Where `fs.lockHeld` says the
+// lock is free, the client takes it with `fs.tryLock` and drops it at
+// once, and counts the server gone only when that take succeeds
+// (`serverLockFree`). Harm the read alone did: `fs.lockHeld` reads
+// /proc/locks, which the kernel hands out in pieces, so a read made while
+// other processes take and drop locks can skip the server's line and say
+// "free" while it still holds it. The client then listed the server
+// again, asked it a second time, and logged "did not answer an ask to
+// exit" for a server that had answered and stayed
+// (tests/compiler_lsc2_server.rs,
+// `a_server_that_answers_but_keeps_its_lock_stops_the_asks`, red on busy
+// CI hosts, Nov 27 2026). The take answers it with no such race. Its cost:
+// for the instant the client holds the lock, a new server of that name
+// starting then finds it held and tries again (`serverTakeOwnLock`); the
+// read first keeps the take to the moment the lock already looks free.
+fn serverAwaitExit[clock, fs.read, fs.write](dir: str, name: str) -> bool:
+  lock = serverPathsOf(dir, name).lock
+  let waited = 0
+  while waited < serverAdmitWaitMs():
+    still <= fs.lockHeld(lock)
+    if still is bool and not still:
+      free <= serverLockFree(lock)
+      if free: return true
+    await clock.sleepMs(50)
+    now waited = waited.add(50, saturate)
+  false
+
+// Whether the lock at `lock` is free: taken with `fs.tryLock` and
+// dropped at once. True where the take succeeds or no lock file is left;
+// false where another open holds it, or the take fails (`serverAwaitExit`,
+// `serverLockHeldOf`).
+fn serverLockFree[fs.write](lock: str) -> bool:
+  taken <= fs.tryLock(lock)
+  if taken is IoError: return false
+  if held := taken:
+    now held.close()
+    return true
+  false
+
+// A starting server's take of its name's lock at `lock` (`serverRun`):
+// the lock, or null where another server holds it. A client confirming a
+// free read takes the same lock for an instant (`serverLockFree`), so a
+// server starting in that instant would read the client as a server and
+// bind nothing. So a take that finds it held tries again, every
+// `serverOwnLockStepMs`, up to `serverOwnLockTries` times. Harm the single
+// take did: a new server lost to a client's listing, and its client built
+// in a child (Nov 27). When a real server holds the
+// name, this one gives up after the last try, about 200 ms later than it
+// did, and binds nothing, as before.
+fn serverTakeOwnLock[clock, fs.write](lock: str) -> FileLock | null | IoError:
+  let tries = 0
+  while true:
+    taken <= fs.tryLock(lock)
+    if taken is IoError: return taken
+    if got := taken: return got
+    now tries = tries.add(1, saturate)
+    if tries >= serverOwnLockTries(): return null
+    await clock.sleepMs(serverOwnLockStepMs())
+  null
+
+// How many takes a starting server makes of its own lock, and how long it
+// waits between them (`serverTakeOwnLock`): 10, 20 ms apart, so about
+// 200 ms, which a client's take of a few microseconds never fills.
+fn serverOwnLockTries() -> int:
+  10
+
+fn serverOwnLockStepMs() -> int:
+  20
+
+// Whether the lock at `lock` is held: `fs.lockHeld`'s `true` as it reads,
+// and its `false`, or its error, confirmed with a take dropped at once
+// (`serverLockHeldOf`). A read of /proc/locks can miss a held lock while
+// other processes take and drop theirs (docs/file-lock.md, "Whether a lock
+// is held"), and each caller acts on "free": a busy mark removed from a
+// live server (`serverClient`), a second server started (`serverStart`),
+// a live server left out of the budget and `lsc server status`
+// (`serverList`, which runs on every build, so it takes on every build
+// that finds a stale lock).
+fn serverLockHeld[fs.read, fs.write](lock: str) -> bool:
+  read <= fs.lockHeld(lock)
+  held <= serverLockHeldOf(read, lock)
+  held
+
+// `serverLockHeld`'s answer from `read`, `fs.lockHeld`'s: `true` as it
+// reads; a `false` or an error confirmed with `serverLockFree`. The take
+// is `fs.tryLock`, which never waits: a live server holding the lock makes
+// it fail at once, and a failed take, whatever its error, reads as held.
+// For the instant the lock is held here, a new server of that name
+// starting then finds it held and tries again (`serverTakeOwnLock`); the
+// read first keeps the take to the moment the lock already looks free.
+fn serverLockHeldOf[fs.write](read: bool | IoError, lock: str) -> bool:
+  if read is bool and read: return true
+  free <= serverLockFree(lock)
+  not free
+
+// The budget's next step, for `need` more bytes beside this user's live
+// servers `servers` but `except`, under `budget`: whether it fits; else
+// the server to ask to exit, the idle one idle longest, or "" where none
+// is left to ask, or where `need` would not fit even with every idle one
+// gone (the busy ones alone leave too little), and it refuses; with what
+// the others hold, for the log. Refusing before any ask keeps a warm
+// server from being stopped for a build that would not fit anyway,
+// as admission's plan does
+// (`serverAdmitPlanOf`).
+struct ServerRoomStep:
+  fits: bool
+  ask: str
+  held: int
+  // What the busy servers but `except` hold, and whether it refused
+  // with an idle server left that it did not ask, since the busy ones
+  // alone leave too little room (`serverBusyRefusedLine`).
+  busy: int = 0
+  skipped: bool = false
+
+fn serverRoomStepOf(
+  servers: List<ServerState>
+  need: int
+  budget: int
+  except: str
+) -> ServerRoomStep:
+  let held = 0
+  let others = 0
+  let busy = 0
+  let busy_count = 0
+  for s in servers:
+    if s.name == except: continue
+    now held = held.add(s.rss, saturate)
+    now others = others.add(1, saturate)
+    if s.busy:
+      now busy = busy.add(s.rss, saturate)
+      now busy_count = busy_count.add(1, saturate)
+  if serverBudgetFits(held, others, need, budget):
+    return ServerRoomStep(fits: true, ask: "", held: held)
+  idlest = serverIdlest(servers, except)
+  // With no busy server beside it, asking the idle ones to exit leaves it
+  // the only one, which the budget lets through.
+  if not serverBudgetFits(busy, busy_count, need, budget):
+    skipped = idlest is ServerState
+    return ServerRoomStep(fits: false, ask: "", held: held, busy: busy, skipped: skipped)
+  ask = if idlest is ServerState: idlest.name else: ""
+  ServerRoomStep(fits: false, ask: ask, held: held, busy: busy)
+
+// Whether `need` more bytes fit `budget` beside `others` other servers of
+// this user holding `held`: always where there are none. The budget's harm
+// is one user's many servers each holding gigabytes; a user's only server
+// is bounded by its recycle after `serverRecycle` builds and its idle exit,
+// and, in the default mode, by admission (MemAvailable at least twice its
+// peak, at its start). An explicit `LSC_SERVER=on` or `verify` skips
+// admission, as it asked for a server, so there only the recycle and the
+// idle exit bound it. Without this, a program whose peak passes a quarter of RAM (a large program's
+// 13 GiB on a 32 GB host) got its server stopped after a few builds, and
+// its recorded peak, larger than the whole budget, refused every later
+// start.
+fn serverBudgetFits(held: int, others: int, need: int, budget: int) -> bool:
+  others == 0 or held.add(need, saturate) <= budget
+
+// budget.log's line where the budget refuses without asking an idle
+// server, since the busy ones alone leave too little room: its own text,
+// so the nightly can count how often that happens (Nov 27).
+fn serverBusyRefusedLine(busy: int, need: int, budget: int) -> str:
+  f'no room, no idle server asked: the busy servers hold ${busy / 1048576} MiB, ${need / 1048576} MiB more is needed, the budget is ${budget / 1048576} MiB'
+
+// The idle server, of `servers` and not named `except`, idle longest, or
+// null.
+fn serverIdlest(servers: List<ServerState>, except: str) -> ServerState | null:
+  let found: ServerState | null = null
+  for s in servers:
+    if s.busy or s.name == except: continue
+    if f := found: (if s.last_ms < f.last_ms: now found = s) else: now found = s
+  found
+
+// Asks server `name` in `dir` to exit, and waits for its answer.
+fn serverAskStop[net](dir: str, name: str) -> bool:
+  paths = serverPathsOf(dir, name)
+  conn <= net.unix(paths.socket, timeout_ms: 1000)
+  if conn is IoError: return false
+  _ <= conn.write(serverRequestOf(["server", "stop"]))
+  answered <= serverReadReply(conn)
+  now conn.close()
+  answered is ServerReply
+
+// Whether `need` more bytes fit the budget beside the user's live servers
+// but `except`, asking the server idle longest to exit, and waiting for
+// it to (`serverAwaitExit`), until they do, none is left to ask, or the
+// busy ones alone leave too little room
+// (`serverRoomStepOf`); it stops at an ask that fails or a server that
+// does not exit in time.
+fn serverMakeRoom[clock, env, fs.read, fs.write, net, proc](
+  dir: str
+  need: int
+  except: str
+) -> bool:
+  room <= serverMakeRoomAsking(dir, need, except)
+  room.fits
+
+// What the budget's asks did: whether `need` fits, and how many servers
+// they asked to exit, which admission reads to know that memory may be
+// coming back (`serverAdmit`).
+struct ServerRoom:
+  fits: bool
+  asked: int
+
+// `serverMakeRoom`, with the count of servers it asked to exit.
+fn serverMakeRoomAsking[clock, env, fs.read, fs.write, net, proc](
+  dir: str
+  need: int
+  except: str
+) -> ServerRoom:
+  got <= serverBudget()
+  if got is str:
+    await serverBudgetLog(dir, got)
+    return ServerRoom(fits: false, asked: 0)
+  budget = got
+  // At most 64 asks: each makes a server exit or fails, so more would
+  // mean servers start as fast as they are asked to stop. Harm: a client
+  // that loops for ever. When hit, it starts none.
+  let tries = 0
+  while tries < 64:
+    servers <= serverList()
+    step = serverRoomStepOf(servers, need, budget, except)
+    if step.fits: return ServerRoom(fits: true, asked: tries)
+    if step.skipped:
+      await serverBudgetLog(dir, serverBusyRefusedLine(step.busy, need, budget))
+      return ServerRoom(fits: false, asked: tries)
+    if step.ask == "":
+      refused <= serverBudgetRefused(dir, step.held, need, budget)
+      return ServerRoom(fits: refused, asked: tries)
+    answered <= serverAskStop(dir, step.ask)
+    if not answered:
+      await serverBudgetLog(dir, f'no room: ${step.ask} did not answer an ask to exit')
+      return ServerRoom(fits: false, asked: tries)
+    now tries = tries.add(1, saturate)
+    exited <= serverAwaitExit(dir, step.ask)
+    if not exited:
+      await serverBudgetLog(
+        dir
+        f'no room: ${step.ask} did not exit within ${serverAdmitWaitMs()} ms'
+      )
+      return ServerRoom(fits: false, asked: tries)
+  // The client then says budget.log says why: so it does.
+  await serverBudgetLog(dir, f'no room: ${tries} servers asked to exit, the most it asks')
+  ServerRoom(fits: false, asked: tries)
+
+// `entries`' names, each with its value's keyed digest (16 hex digits of
+// the HMAC under the user's key), as `name=digest` pairs joined by
+// spaces: what tells two servers' environments apart without a value.
+// The volatile and client-only names are left out, as the server's name
+// leaves them.
+fn serverVarsLine(key: Bytes, entries: List<str>) -> str:
+  mut pairs: List<str> = []
+  for entry in entries:
+    cut = entry.indexOf("=") ?: continue
+    name = entry.slice(0, cut) ?: continue
+    if serverVolatileNames().contains(name) or serverAddedNames().contains(name): continue
+    if serverClientNames().contains(name): continue
+    value = entry.slice(cut.add(1, saturate), entry.length()) ?: ""
+    digest = hmac.sha256(key, value.bytes()).hex()
+    now pairs.push(f'${name}=${digest.slice(0, 16) ?: digest}')
+  pairs.sorted().join(" ")
+
+// The names whose digests differ between two `serverVarsLine`s, or that
+// one has and the other lacks, sorted.
+fn serverVarsDiffer(ours: str, theirs: str) -> List<str>:
+  mut a = Map<str, str>()
+  mut b = Map<str, str>()
+  for pair in ours.split(" "):
+    cut = pair.indexOf("=") ?: continue
+    now a[pair.slice(0, cut) ?: ""] = pair.slice(cut.add(1, saturate), pair.length()) ?: ""
+  for pair in theirs.split(" "):
+    cut = pair.indexOf("=") ?: continue
+    now b[pair.slice(0, cut) ?: ""] = pair.slice(cut.add(1, saturate), pair.length()) ?: ""
+  mut names: List<str> = []
+  for name, digest in a:
+    if (b.get(name) ?: "") != digest: now names.push(name)
+  for name, _ in b:
+    if not a.has(name): now names.push(name)
+  names.sorted()
+
+// The `<lsc>` entry a vars line carries beside the environment: the
+// identity of the lsc file a server or client runs. Its name holds `<`,
+// which no variable's name in our environments does.
+fn serverLscEntry(identity: str) -> str:
+  f'<lsc>=${identity}'
+
+// Where `exe` sits in an `lsc update` root, `<root>/versions/<v>/...`:
+// the root and the version folder, or null for an lsc elsewhere
+// (docs/update.md, "Layout").
+struct ServerVersionPlace:
+  root: str
+  version: str
+
+fn serverVersionPlaceOf(exe: str) -> ServerVersionPlace | null:
+  at = exe.lastIndexOf("/versions/") ?: return null
+  root = exe.slice(0, at) ?: return null
+  rest = exe.slice(at.add(10, saturate), exe.length()) ?: return null
+  cut = rest.indexOf("/") ?: return null
+  if cut == 0 or root == "": return null
+  name = rest.slice(0, cut) ?: return null
+  ServerVersionPlace(root: root, version: f'${root}/versions/${name}')
+
+// Whether an update moved `current` off a server's version folder: it
+// was on it at the server's start and is not now. A server that started
+// off it (a pin upgrade's validation, or `previous`) never was.
+fn serverMovedOf(started_on: bool, now_on: bool) -> bool:
+  started_on and not now_on
+
+// Whether `exe` runs from the version folder `lsc update`'s `current`
+// names now. An lsc outside an update root, or a `current` or folder that
+// does not resolve, is not on it. A server that was on it at its start
+// and is not now was replaced by an update.
+fn serverOnCurrent[fs.read](exe: str) -> bool:
+  place = serverVersionPlaceOf(exe) ?: return false
+  current <= fs.realPath(place.root + "/current")
+  if current is IoError: return false
+  own <= fs.realPath(place.version)
+  if own is IoError: return false
+  current == own
+
+// The mark a server's vars answer ends with when its lsc file was
+// replaced, so it stops.
+fn serverReplacedMark() -> str:
+  "<replaced>=1"
+
+// Whether the lsc file a server started from was replaced: its identity
+// now differs from the one at its start. An identity that does not read
+// ("") at either time is no evidence, so it is not replaced.
+fn serverReplacedOf(started: str, now_identity: str) -> bool:
+  started != "" and now_identity != "" and started != now_identity
+
+// What a churn line says after "server <name> beside <other>, ": the
+// variables the two differ in, `the lsc` where their lsc files differ, and
+// that the other stops where its lsc was replaced; never a value.
+fn serverChurnWhat(ours: str, theirs: str) -> str:
+  replaced = theirs.endsWith(" " + serverReplacedMark()) or theirs == serverReplacedMark()
+  plain = (
+    theirs.stripSuffix(" " + serverReplacedMark())
+    ?: (if theirs == serverReplacedMark(): "" else: theirs)
+  )
+  mut parts: List<str> = []
+  for n in serverVarsDiffer(ours, plain):
+    now parts.push(if n == "<lsc>": "the lsc" else: n)
+  said = if parts.length() == 0:
+    "which differs in nothing it can name"
+  else:
+    f'which differs in ${parts.join(" ")}'
+  if replaced: return said + "; its lsc was replaced, so it stops"
+  said
+
+// After a client starts server `name`, a line in the user's `churn.log`
+// for each other live server of the same working folder: the names of the
+// variables their environments differ in, `the lsc` where their lsc files
+// differ, and that the other stops where its lsc was replaced, never a
+// value (decided Nov 25). A name that turns up on every call (a session
+// id, a temporary path) belongs in `serverVolatileNames`, with the log's
+// line as the evidence.
+fn serverChurn[args, clock, env, fs.read, fs.write, net, proc](
+  dir: str
+  name: str
+  key: Bytes
+) -> null:
+  cwd = env.cwd()
+  here = if cwd is str: cwd else: ""
+  own_lsc <= identityOf(args.executable() ?: "")
+  ours = serverVarsLine(key, [...env.list(), serverLscEntry(own_lsc)])
+  servers <= serverList()
+  for s in servers:
+    if s.name == name or s.cwd != here: continue
+    paths = serverPathsOf(dir, s.name)
+    conn <= net.unix(paths.socket, timeout_ms: 1000)
+    if conn is IoError: continue
+    _ <= conn.write(serverRequestOf(["server", "vars"]))
+    reply <= serverReadReply(conn)
+    now conn.close()
+    r = reply ?: continue
+    theirs = r.not_built.stripPrefix("vars ") ?: continue
+    line = f'${clock.nowMs()} ${here}: server ${name} beside ${s.name}, ${serverChurnWhat(ours, theirs)}\n'
+    _ <= fs.appendText(dir + "/churn.log", line)
+  null
+
+// How many served builds a shadow checks: every 20th, or each under
+// `LSC_SERVER=verify` (every build, sampled).
+fn serverShadowEvery() -> int:
+  20
+
+// The shadow's rate: `LSC_SERVER_SHADOW_EVERY`, a whole number of 1 or
+// more, which only the server's tests set (two recycled servers' shadow,
+// tests/compiler_lsc2_server.rs), else every 20th (`serverShadowEvery`)
+// where unset; any other value is refused by name, as the client checks
+// before it asks a server (`serverClient`), never replaced in silence.
+fn serverShadowEveryOf(given: str) -> int | str:
+  if given == "": return serverShadowEvery()
+  n = int.parse(given)
+  if n is int and n >= 1: return n
+  f'LSC_SERVER_SHADOW_EVERY=${given} is not a whole number of 1 or more'
+
+// The next served build's number in its name's `<name>.shadows` count
+// (`counted`, the file's text, "" for none): one more than the count, so
+// the shadow's 1-in-20 holds across recycled servers of that name.
+fn serverShadowCountNext(counted: str) -> int:
+  was = int.parse(counted.trim())
+  if was is int and was >= 0: return was.add(1, saturate)
+  1
+
+// The shadow's limit, in ms. Harm: a child that hangs would hold the
+// server. When hit, the shadow is a failure, logged as one.
+fn serverShadowMs() -> int:
+  1800000
+
+// The shadow's limit: `serverShadowMs`, or `LSC_SERVER_SHADOW_TEST_MS`, a
+// whole number of 1 to that many ms, the tests' alone: a test of a shadow
+// that runs past its limit sets it short (tests/compiler_lsc2_server.rs).
+fn serverShadowLimitMs[env]() -> int:
+  given = int.parse(env.getRaw("LSC_SERVER_SHADOW_TEST_MS")?.textLossy() ?: "")
+  if given is int and given >= 1 and given <= serverShadowMs(): return given
+  serverShadowMs()
+
+// `words` with its output, `-o <out>`, put at `to`, and its warnings
+// file, `--warnings-to <file>`, beside it at `<to>.warnings`, so the
+// shadow writes nothing of the user's: the served build wrote both
+// already, and a shadow that wrote them again would replace them after
+// the reply, under any build the user started meanwhile. Null for a build with no `-o`, which the shadow
+// leaves alone.
+fn serverShadowWords(words: List<str>, to: str) -> List<str> | null:
+  mut out: List<str> = []
+  let found = false
+  let i = 0
+  while i < words.length():
+    word = words.get(i) ?: ""
+    if word == "-o" and i.add(1, saturate) < words.length():
+      now out.push("-o")
+      now out.push(to)
+      now found = true
+      now i = i.add(2, saturate)
+      continue
+    if word == "--warnings-to" and i.add(1, saturate) < words.length():
+      now out.push("--warnings-to")
+      now out.push(to + ".warnings")
+      now i = i.add(2, saturate)
+      continue
+    now out.push(word)
+    now i = i.add(1, saturate)
+  if not found or (words.get(0) ?: "") != "build": return null
+  out
+
+// The output path of `words` (`-o <out>`), or "".
+fn serverOutputOf(words: List<str>) -> str:
+  let i = 0
+  while i < words.length():
+    if (words.get(i) ?: "") == "-o": return words.get(i.add(1, saturate)) ?: ""
+    now i = i.add(1, saturate)
+  ""
+
+// The served build `words` built again in a child lsc, with no server
+// and under the caches' verify modes, so it re-derives every entry rather
+// than taking one, and its program compared byte for byte with the
+// served one: "" where they match, else why not. The oracle is a cold
+// build's bytes.
+fn serverShadow[args, env, fs.read, fs.write, proc](
+  words: List<str>
+  dir: str
+  name: str
+  served: Bytes
+) -> str:
+  to = f'${dir}/${name}.shadow'
+  shadow_words = serverShadowWords(words, to) ?: return ""
+  // `LSC_SERVER_SHADOW_TEST=differ`: a test of what a mismatch does
+  // (tests/compiler_lsc2_server.rs) makes the shadow report one.
+  test_mode = env.getRaw("LSC_SERVER_SHADOW_TEST")?.textLossy() ?: ""
+  if test_mode == "differ": return "the shadow was told to differ (LSC_SERVER_SHADOW_TEST)"
+  self = args.executable() ?: return "no executable to run the shadow with"
+  // `LSC_CHILD_TEST_HOLD=shadow` (fix_on_build.lsc, `fixChildHeld`): the
+  // shadow is `/bin/sleep 120`, for the tests of its tie and its limit.
+  held = fixChildHeld("shadow")
+  cwd = env.cwd()
+  // Started tied (fix_on_build.lsc, `fixChildTied`), so a server killed
+  // while its shadow runs takes the shadow with it, and waited for with
+  // the shadow's limit, as `proc.output` waited before, which has no
+  // tie.
+  started <= proc.start(
+    if held: "/bin/sleep" else: self
+    args: if held: ["120"] else: shadow_words
+    inherit: true
+    tied: fixChildTied()
+    env: [
+      "LSC_SERVER=off"
+      "LSC_LOWER_CACHE=verify"
+      "LSC_ENCODE_CACHE=verify"
+      "LSC_CHECK_CACHE=verify"
+      "LSC_LINK_CACHE=verify"
+    ]
+    unset: ["LSC_SERVER_BUILD"]
+    cwd: if cwd is str: cwd else: "."
+    stdin: "/dev/null"
+    stdout: "/dev/null"
+    stderr: "/dev/null"
+  )
+  if started is IoError: return f'the shadow did not run: ${started.message}'
+  status <= started.wait(timeout_ms: serverShadowLimitMs())
+  if status is IoError:
+    now started.kill()
+    _ <= started.wait(timeout_ms: 5000)
+    return f'the shadow did not finish: ${status.message}'
+  if status != 0: return f'the shadow build exited ${status}'
+  shadowed <= fs.readBytes(to)
+  _ <= fs.remove(to)
+  _ <= fs.remove(to + ".warnings")
+  if served.length() == 0: return "the served program did not read"
+  if shadowed is IoError: return f'the shadow program does not read: ${shadowed.message}'
+  if served != shadowed: return "the served program differs from the shadow's"
+  ""
+
+// A line in the user's `shadow.log` for each shadow: `ok`, or why not,
+// with the time, the server and its working folder, never its
+// environment. The count of lines that are not `ok` is the number to
+// watch: it must be 0 (Nov 25).
+fn serverShadowLog[clock, env, fs.write](dir: str, name: str, why: str) -> null:
+  cwd = env.cwd()
+  here = if cwd is str: cwd else: ""
+  _ <= fs.appendText(
+    dir + "/shadow.log"
+    f'${clock.nowMs()} ${name} ${here}: ${if why == "": "ok" else: why}\n'
+  )
+  null
+
+// Answers `conn` with `text` (a reply that built nothing) and closes it.
+fn serverAnswer(conn: Stream, text: str) -> null:
+  _ <= conn.write((text + "\n").bytes())
+  now conn.close()
+  null
+
+// Kills server `name` by the pid and identity its state file gives:
+// attach refuses a pid that is another process now, and the pidfd keeps
+// the signal on that one process. Where the pidfd can't be had for
+// another reason (a kernel before Linux 6.9, which has no pidfs, or a
+// sandbox that refuses the /proc reads `proc.attach` needs), kill(1) by
+// the same pid, which can hit a reused pid if the
+// server died moments before. A state file with no identity (the server
+// could not read its own) is attached by pid alone, with the same gap.
+fn serverKill[fs.read, proc](dir: str, name: str) -> null:
+  paths = serverPathsOf(dir, name)
+  text <= fs.readTextStrict(paths.state)
+  if text is IoError: return null
+  state = serverStateOf(name, text) ?: return null
+  held <= proc.attach(state.pid, identity: if state.identity == "": null else: state.identity)
+  if held is proc.Handle:
+    // Sent, or failed because the process is gone: either way, done.
+    _ = proc.sendSignal(held, "kill")
+    return null
+  if held is NotFoundError: return null
+  // An identity not in identity form (a torn or edited state file), or a
+  // pid outside 1 to 2147483647: nothing ties the pid to the server, and
+  // kill(1) by it could hit another process, or with 0 or -1 a whole
+  // group.
+  if held is InvalidError:
+    return null
+  _ <= proc.output("/bin/kill", args: ["-KILL", state.pid.text()], timeout_ms: 10000)
+  null
+
+// The variables `serverStart` adds to a server's environment beside the
+// client's, which `serverVarsLine` leaves out, so the churn log never
+// names them.
+fn serverAddedNames() -> List<str>:
+  ["LSC_COMPILER", "LSC_SERVER_BUILD", "LSC_HEAP_TRIM"]
+
+// A line in the user's `budget.log` where the budget keeps a server from
+// starting or makes one exit, so a host where no server ever fits says
+// so; and false.
+fn serverBudgetRefused[clock, fs.write](dir: str, held: int, need: int, budget: int) -> bool:
+  await serverBudgetLog(
+    dir
+    f'no room: the servers hold ${held / 1048576} MiB, ${need / 1048576} MiB more is needed, the budget is ${budget / 1048576} MiB'
+  )
+  false
+
+fn serverBudgetLog[clock, fs.write](dir: str, line: str) -> null:
+  _ <= fs.appendText(serverLogPath(dir), f'${clock.nowMs()} ${line}\n')
+  null
+
+// budget.log in the servers' folder `dir`, where the budget and admission
+// write why they refused.
+fn serverLogPath(dir: str) -> str:
+  dir + "/budget.log"
+
+// Whether a server's output files, at `out` and `err` bytes, have passed
+// `serverOutputLimit`, so it exits after this build.
+fn serverOutputPassed(out: int, err: int) -> bool:
+  out > serverOutputLimit() or err > serverOutputLimit()

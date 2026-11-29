@@ -1,0 +1,666 @@
+// `print(v)` of a value that holds data on the
+// typed path: a list, a map, a tuple, a struct, a union or
+// `Bytes`, with each String inside it quoted. Each struct and
+// union type gets a made function, `show.T(v, acc)`, that
+// appends the value's form to the text at `acc`, so a recursive
+// type recurses through it; `quote(acc, s)` appends a String in
+// quotes. The text is 16 bytes, as a `Bytes` value is, grown by
+// heap.lsc's `grow`, and `print` writes it as one line.
+
+import codegen
+
+// Whether `print` of a value of type `ty` writes its form: any type but a
+// String, an integer, a bool and a float, which print as they are.
+fn printsForm(facts: TypeFacts, ty: int) -> bool:
+  k = kindOf(facts, ty)
+  // M27: a count with a unit prints the unit, `3 mb`.
+  if k == "int" and facts.env.unitOf(ty) != "":
+    return true
+  not (k == "String" or k == "int" or k == "bool" or k == "float")
+
+// `print(x)` of such a value: its form, then a line feed. A union that is
+// the whole value prints its String member as it is.
+fn printForm(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  arg: int
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  ty = facts.types.get(arg) ?: tyNever()
+  value = lowerNode(mut l, f, arg)!
+  at = addressOf(mut l, facts, value, ty)
+  acc = areaFor(mut l, facts, tyBytes())
+  if kindOf(facts, ty) == "union":
+    showUnion(mut l, facts, ty, at, acc, true)!
+  else:
+    showValue(mut l, facts, ty, at, acc, false)!
+  text = stringPiece(mut l, acc)
+  now l.add(codegen.PrintBytes(addr: text.data, length: text.length))
+  now l.release(mark)
+  nothing()
+
+// `debugText(x)` (S1-27): the line `print(x)` writes, without its line
+// feed, as a new String. A String that is the whole value, or
+// the String member of a union that is, is written as it is;
+// a number or a bool as `print` writes it; any other value in
+// its form. The form is built in a text of its own, then
+// copied into the String, and the text's buffer is released.
+fn lowerDebugText(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  arg: int
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  ty = facts.types.get(arg) ?: tyNever()
+  value = lowerNode(mut l, f, arg)!
+  if not printsForm(facts, ty):
+    p = piece(mut l, facts, value, ty)!
+    return settle(mut l, mark, joined(mut l, facts, [p]))
+  at = addressOf(mut l, facts, value, ty)
+  acc = areaFor(mut l, facts, tyBytes())
+  if kindOf(facts, ty) == "union":
+    showUnion(mut l, facts, ty, at, acc, true)!
+  else:
+    showValue(mut l, facts, ty, at, acc, false)!
+  made = joined(mut l, facts, [stringPiece(mut l, acc)])
+  buffer = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: acc, offset: 0, width: 8, signed: false))
+  releaseBuffer(mut l, buffer)
+  settle(mut l, mark, made)
+
+// Appends the `length` bytes at `data` to the text at `acc`. A text that
+// would pass the longest String, 2^31 - 1 bytes, stops the program first,
+// with one line that names the cause, as `repeat` past it does: its length
+// is a 32-bit word, so past the limit the grow would give a String longer
+// than the language allows and, from 2^32 bytes on, wrap its length
+// (`growOps`), all with no error.
+fn showBytes(mut l: Lowering, acc: codegen.Operand, data: codegen.Operand, length: codegen.Operand):
+  mark = l.values
+  total = temp(mut l, "+", stringLength(mut l, acc), length)
+  past = compared(mut l, ">u", total, lit(2147483647))
+  stopWithLine(mut l, past, "print: the form would be longer than 2147483647 bytes")
+  slot = now l.value()
+  now l.add(
+    codegen.Call(
+      dst: slot
+      callee: l.helpers.add(growHelper(), saturate)
+      args: [acc, lit(1), length]
+    )
+  )
+  now l.add(codegen.CopyBytes(to: slot, from: data, bytes: length))
+  now l.release(mark)
+
+// Appends `text`, a data item, to the text at `acc`.
+fn showText(mut l: Lowering, acc: codegen.Operand, text: str):
+  mark = l.values
+  bytes = text.bytes()
+  index = dataIndex(l)
+  mut data = l.data
+  now l.data = []
+  now data.push(bytes)
+  now l.data = data
+  at = now l.value()
+  now l.add(codegen.DataAddr(dst: at, index: index))
+  showBytes(mut l, acc, at, lit(bytes.length()))
+  now l.release(mark)
+
+// Appends hex digit `nibble`, 0 to 15, in lowercase.
+fn showDigit(mut l: Lowering, acc: codegen.Operand, nibble: codegen.Operand):
+  mark = l.values
+  at = now l.value()
+  now l.add(codegen.DataAddr(dst: at, index: hexData()))
+  now l.add(codegen.Arith(dst: at, op: "+", a: at, b: nibble))
+  showBytes(mut l, acc, at, lit(1))
+  now l.release(mark)
+
+// The name a struct prints under: its own, without a module's path, so
+// `geo::Point` prints as `Point`, as the Rust lsc cut at the last `::`.
+fn shownName(name: str) -> str:
+  let at = name.length()
+  while at > 1:
+    if (name.slice(at.sub(2, saturate), at) ?: "") == "::": break
+    now at = at.sub(1, saturate)
+  if at <= 1: return name
+  name.slice(at, name.length()) ?: name
+
+// Appends the form of the value of type `ty` at `at`. `own` holds only in
+// `show.T` itself: a struct or union inside another value calls its own
+// `show.T`. A String here is part of a larger value, so it is quoted.
+fn showValue(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  at: codegen.Operand
+  acc: codegen.Operand
+  own: bool
+) -> null | codegen.CodegenError:
+  k = kindOf(facts, ty)
+  mark = l.values
+  if k == "null":
+    showText(mut l, acc, "null")
+  elif k == "End":
+    showText(mut l, acc, "End")
+  elif k == "unit":
+    showText(mut l, acc, "()")
+  elif k == "int" or k == "bool" or k == "float":
+    for p in pieces(mut l, facts, loadFrom(mut l, facts, at, 0, ty), ty)!:
+      showBytes(mut l, acc, p.data, p.length)
+  elif k == "String":
+    v = now l.value()
+    callee = madeFunction(mut l, "quote", tyString())
+    now l.add(codegen.Call(dst: v, callee: callee, args: [acc, at]))
+  elif k == "Bytes":
+    showText(mut l, acc, "Bytes(")
+    showHex(mut l, acc, at)
+    showText(mut l, acc, ")")
+  elif k == "List":
+    showList(mut l, facts, ty, at, acc)!
+  elif k == "Map":
+    showMap(mut l, facts, ty, at, acc)!
+  elif k == "Set":
+    showSet(mut l, facts, ty, at, acc)!
+  elif k == "tuple":
+    shape = facts.shapes.get(ty) ?: return codegen.missing("the layout of a tuple")
+    showText(mut l, acc, "(")
+    let i = 0
+    for part in shape.types:
+      if i > 0: showText(mut l, acc, ", ")
+      showValue(mut l, facts, part, offsetOf(mut l, at, shape.offsets.get(i) ?: 0), acc, false)!
+      now l.release(mark)
+      now i = i.add(1, saturate)
+    showText(mut l, acc, ")")
+  // A `Secret` is `(secret)`, whatever it holds: its value is never read
+  // here.
+  elif k == "adt" and isSecret(facts.env.info(ty).name):
+    showText(mut l, acc, "(secret)")
+  elif (k == "adt" or k == "union") and not own:
+    v = now l.value()
+    callee = madeFunction(mut l, "show", ty)
+    now l.add(codegen.Call(dst: v, callee: callee, args: [at, acc]))
+  elif k == "adt" and caseTypeOf(facts.env, ty) is CaseType:
+    showCase(mut l, facts, ty, at, acc)!
+  elif k == "adt":
+    shape = facts.shapes.get(ty) ?: return codegen.missing(f'the layout of `${facts.env.text(ty)}`')
+    showText(mut l, acc, shownName(facts.env.info(ty).name) + "(")
+    let i = 0
+    for field in shape.types:
+      if i > 0: showText(mut l, acc, ", ")
+      showText(mut l, acc, (shape.names.get(i) ?: "") + ": ")
+      showValue(mut l, facts, field, offsetOf(mut l, at, shape.offsets.get(i) ?: 0), acc, false)!
+      now l.release(mark)
+      now i = i.add(1, saturate)
+    showText(mut l, acc, ")")
+  elif k == "union":
+    showUnion(mut l, facts, ty, at, acc, false)!
+  elif facts.env.familyOf(ty) != null:
+    // An error family prints the member it holds (lower_families.lsc).
+    familyShow(mut l, facts, ty, at, acc)!
+  else:
+    return codegen.CodegenError(
+      message: gapText(f'lsc2 cannot print a `${facts.env.text(ty)}` yet')
+    )
+  now l.release(mark)
+  null
+
+// Appends the member that the union of type `ty` at `at` holds. When
+// `whole`, the union is the whole value printed, so a String member is
+// written as it is.
+fn showUnion(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  at: codegen.Operand
+  acc: codegen.Operand
+  whole: bool
+) -> null | codegen.CodegenError:
+  mark = l.values
+  tag = tagOf(mut l, at)
+  end = now l.fresh()
+  let i = 0
+  for part in facts.env.parts(ty):
+    turn = l.values
+    next = now l.fresh()
+    other = compared(mut l, "!=", tag, lit(i))
+    now l.add(codegen.Branch(cond: other, label: next, when: true))
+    member = if sizeOf(facts, part.ty) != 0: offsetOf(mut l, at, 8) else: at
+    if whole and kindOf(facts, part.ty) == "String":
+      p = stringPiece(mut l, member)
+      showBytes(mut l, acc, p.data, p.length)
+    else:
+      showValue(mut l, facts, part.ty, member, acc, false)!
+    now l.add(codegen.Jump(label: end))
+    now l.add(codegen.Place(label: next))
+    now l.release(turn)
+    now i = i.add(1, saturate)
+  now l.add(codegen.Place(label: end))
+  now l.release(mark)
+  null
+
+// Appends `[a, b]`: each element of the list of type `ty` at `at`.
+fn showList(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  at: codegen.Operand
+  acc: codegen.Operand
+) -> null | codegen.CodegenError:
+  mark = l.values
+  element = listElementOf(facts, ty)
+  showText(mut l, acc, "[")
+  buffer = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: at, offset: 0, width: 8, signed: false))
+  length = now l.value()
+  now l.add(codegen.Load(dst: length, addr: at, offset: 8, width: 8, signed: false))
+  index = now l.value()
+  now l.add(codegen.Copy(dst: index, src: lit(0)))
+  top = now l.fresh()
+  item = now l.fresh()
+  done = now l.fresh()
+  now l.add(codegen.Place(label: top))
+  more = compared(mut l, "<u", index, length)
+  now l.add(codegen.Branch(cond: more, label: done, when: false))
+  now l.add(codegen.Branch(cond: index, label: item, when: false))
+  showText(mut l, acc, ", ")
+  now l.add(codegen.Place(label: item))
+  showValue(
+    mut l
+    facts
+    element
+    elementAt(mut l, buffer, index, sizeOf(facts, element))
+    acc
+    false
+  )!
+  now l.release(index.add(1, saturate))
+  now l.add(codegen.Arith(dst: index, op: "+", a: index, b: lit(1)))
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: done))
+  showText(mut l, acc, "]")
+  now l.release(mark)
+  null
+
+// Appends `{k: v, ...}`: each entry of the map of type `ty` at `at`, in
+// the order of its slots, which is the order the keys went in.
+fn showMap(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  at: codegen.Operand
+  acc: codegen.Operand
+) -> null | codegen.CodegenError:
+  mark = l.values
+  showText(mut l, acc, "{")
+  map = now l.value()
+  now l.add(codegen.Load(dst: map, addr: at, offset: 0, width: 8, signed: false))
+  used = mapCall(mut l, "lsc_map_used", [map])!
+  index = mapCall(mut l, "lsc_map_next_live", [map, lit(0)])!
+  first = now l.value()
+  now l.add(codegen.Copy(dst: first, src: lit(1)))
+  top = now l.fresh()
+  item = now l.fresh()
+  done = now l.fresh()
+  now l.add(codegen.Place(label: top))
+  turn = l.values
+  more = compared(mut l, "<u", index, used)
+  now l.add(codegen.Branch(cond: more, label: done, when: false))
+  now l.add(codegen.Branch(cond: first, label: item, when: true))
+  showText(mut l, acc, ", ")
+  now l.add(codegen.Place(label: item))
+  now l.add(codegen.Copy(dst: first, src: lit(0)))
+  key = mapCall(mut l, "lsc_map_key_at", [map, index])!
+  showValue(mut l, facts, mapPart(facts, ty, 0), key, acc, false)!
+  showText(mut l, acc, ": ")
+  value = mapCall(mut l, "lsc_map_value_at", [map, index])!
+  showValue(mut l, facts, mapPart(facts, ty, 1), value, acc, false)!
+  next = temp(mut l, "+", index, lit(1))
+  found = mapCall(mut l, "lsc_map_next_live", [map, next])!
+  now l.add(codegen.Copy(dst: index, src: found))
+  now l.release(turn)
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: done))
+  showText(mut l, acc, "}")
+  now l.release(mark)
+  null
+
+// Appends `Set{1, 2}`: each element of the set of type `ty` at `at`, in
+// insertion order (stdlib S1-07).
+fn showSet(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  at: codegen.Operand
+  acc: codegen.Operand
+) -> null | codegen.CodegenError:
+  mark = l.values
+  showText(mut l, acc, "Set{")
+  set = now l.value()
+  now l.add(codegen.Load(dst: set, addr: at, offset: 0, width: 8, signed: false))
+  first = now l.value()
+  now l.add(codegen.Copy(dst: first, src: lit(1)))
+  walk = walkEntries(mut l, set)
+  item = now l.fresh()
+  now l.add(codegen.Branch(cond: first, label: item, when: true))
+  showText(mut l, acc, ", ")
+  now l.add(codegen.Place(label: item))
+  now l.add(codegen.Copy(dst: first, src: lit(0)))
+  showValue(mut l, facts, mapPart(facts, ty, 0), offsetOf(mut l, walk.entry, 8), acc, false)!
+  now l.release(walk.entry.add(1, saturate))
+  endWalk(mut l, walk)
+  showText(mut l, acc, "}")
+  now l.release(mark)
+  null
+
+// Appends the bytes of the `Bytes` at `at`, two lowercase hex digits each.
+fn showHex(mut l: Lowering, acc: codegen.Operand, at: codegen.Operand):
+  mark = l.values
+  p = stringPiece(mut l, at)
+  index = now l.value()
+  now l.add(codegen.Copy(dst: index, src: lit(0)))
+  top = now l.fresh()
+  done = now l.fresh()
+  now l.add(codegen.Place(label: top))
+  more = compared(mut l, "<u", index, p.length)
+  now l.add(codegen.Branch(cond: more, label: done, when: false))
+  byte = temp(mut l, "+", p.data, index)
+  now l.add(codegen.Load(dst: byte, addr: byte, offset: 0, width: 1, signed: false))
+  high = temp(mut l, ">>", byte, lit(4))
+  showDigit(mut l, acc, high)
+  now l.add(codegen.Arith(dst: byte, op: "&", a: byte, b: lit(15)))
+  showDigit(mut l, acc, byte)
+  now l.release(byte)
+  now l.add(codegen.Arith(dst: index, op: "+", a: index, b: lit(1)))
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: done))
+  now l.release(mark)
+
+// Appends `code`, below 2^16, in lowercase hex with no leading zeros.
+fn showCode(mut l: Lowering, acc: codegen.Operand, code: codegen.Operand):
+  mark = l.values
+  shift = now l.value()
+  now l.add(codegen.Copy(dst: shift, src: lit(12)))
+  lead = now l.fresh()
+  digits = now l.fresh()
+  done = now l.fresh()
+  part = now l.value()
+  now l.add(codegen.Place(label: lead))
+  now l.add(codegen.Branch(cond: shift, label: digits, when: false))
+  now l.add(codegen.Arith(dst: part, op: ">>", a: code, b: shift))
+  now l.add(codegen.Branch(cond: part, label: digits, when: true))
+  now l.add(codegen.Arith(dst: shift, op: "-", a: shift, b: lit(4)))
+  now l.add(codegen.Jump(label: lead))
+  now l.add(codegen.Place(label: digits))
+  now l.add(codegen.Arith(dst: part, op: ">>", a: code, b: shift))
+  now l.add(codegen.Arith(dst: part, op: "&", a: part, b: lit(15)))
+  showDigit(mut l, acc, part)
+  now l.add(codegen.Branch(cond: shift, label: done, when: false))
+  now l.add(codegen.Arith(dst: shift, op: "-", a: shift, b: lit(4)))
+  now l.add(codegen.Jump(label: digits))
+  now l.add(codegen.Place(label: done))
+  now l.release(mark)
+
+// `quote(acc, s)`'s body: appends the String at `s` in quotes. `"`, `\`,
+// the line feed, tab and carriage return are escaped; every other C0
+// control, DEL, C1 control and bidi override or isolate is written
+// `\u{1b}`, as source spells it; and a `${` is written `\${`
+// (docs/p4-audit.md's set).
+fn quoteBody(mut l: Lowering, acc: codegen.Operand, s: codegen.Operand):
+  p = stringPiece(mut l, s)
+  index = now l.value()
+  now l.add(codegen.Copy(dst: index, src: lit(0)))
+  start = now l.value()
+  now l.add(codegen.Copy(dst: start, src: lit(0)))
+  // The code a `\u{...}` writes, and where the text goes on after it.
+  code = now l.value()
+  after = now l.value()
+  showText(mut l, acc, "\"")
+  top = now l.fresh()
+  unicode = now l.fresh()
+  flush = now l.fresh()
+  now l.add(codegen.Place(label: top))
+  mark = l.values
+  more = compared(mut l, "<u", index, p.length)
+  now l.add(codegen.Branch(cond: more, label: flush, when: false))
+  byte = temp(mut l, "+", p.data, index)
+  now l.add(codegen.Load(dst: byte, addr: byte, offset: 0, width: 1, signed: false))
+  next = temp(mut l, "+", index, lit(1))
+  test = now l.value()
+  escapes = ["\\\"", "\\\\", "\\n", "\\t", "\\r"]
+  let e = 0
+  for c in [34, 92, 10, 9, 13]:
+    other = now l.fresh()
+    now l.add(codegen.Compare(dst: test, op: "!=", a: byte, b: lit(c)))
+    now l.add(codegen.Branch(cond: test, label: other, when: true))
+    showRun(mut l, acc, p.data, start, index)
+    showText(mut l, acc, escapes.get(e) ?: "")
+    now e = e.add(1, saturate)
+    now l.add(codegen.Copy(dst: start, src: next))
+    now l.add(codegen.Copy(dst: index, src: next))
+    now l.add(codegen.Jump(label: top))
+    now l.add(codegen.Place(label: other))
+  // `${`: a `\` before the `$`, which stays in the run.
+  not_dollar = now l.fresh()
+  now l.add(codegen.Compare(dst: test, op: "!=", a: byte, b: lit(36)))
+  now l.add(codegen.Branch(cond: test, label: not_dollar, when: true))
+  now l.add(codegen.Copy(dst: index, src: next))
+  now l.add(codegen.Compare(dst: test, op: "<u", a: next, b: p.length))
+  now l.add(codegen.Branch(cond: test, label: top, when: false))
+  peekAt(mut l, test, p.data, next, 0)
+  now l.add(codegen.Compare(dst: test, op: "!=", a: test, b: lit(123)))
+  now l.add(codegen.Branch(cond: test, label: top, when: true))
+  // `index` is `next` now: the run ends before the `$`.
+  showRun(mut l, acc, p.data, start, temp(mut l, "-", next, lit(1)))
+  showText(mut l, acc, "\\")
+  now l.add(codegen.Arith(dst: start, op: "-", a: next, b: lit(1)))
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: not_dollar))
+  // A C0 control or DEL.
+  not_control = now l.fresh()
+  now l.add(codegen.Copy(dst: code, src: byte))
+  now l.add(codegen.Copy(dst: after, src: next))
+  now l.add(codegen.Compare(dst: test, op: "<u", a: byte, b: lit(32)))
+  now l.add(codegen.Branch(cond: test, label: unicode, when: true))
+  now l.add(codegen.Compare(dst: test, op: "==", a: byte, b: lit(127)))
+  now l.add(codegen.Branch(cond: test, label: unicode, when: true))
+  // A C1 control: `c2` and 80 to 9f.
+  not_c1 = now l.fresh()
+  plain = now l.fresh()
+  now l.add(codegen.Compare(dst: test, op: "!=", a: byte, b: lit(194)))
+  now l.add(codegen.Branch(cond: test, label: not_c1, when: true))
+  now l.add(codegen.Compare(dst: test, op: "<u", a: next, b: p.length))
+  now l.add(codegen.Branch(cond: test, label: plain, when: false))
+  peekAt(mut l, code, p.data, next, 0)
+  now l.add(codegen.Arith(dst: test, op: "-", a: code, b: lit(128)))
+  now l.add(codegen.Compare(dst: test, op: "<u", a: test, b: lit(32)))
+  now l.add(codegen.Arith(dst: after, op: "+", a: next, b: lit(1)))
+  now l.add(codegen.Branch(cond: test, label: unicode, when: true))
+  now l.add(codegen.Jump(label: plain))
+  now l.add(codegen.Place(label: not_c1))
+  // A bidi override or isolate: `e2`, then 80 aa to ae or 81 a6 to a9.
+  now l.add(codegen.Compare(dst: test, op: "!=", a: byte, b: lit(226)))
+  now l.add(codegen.Branch(cond: test, label: plain, when: true))
+  now l.add(codegen.Arith(dst: after, op: "+", a: next, b: lit(1)))
+  now l.add(codegen.Compare(dst: test, op: "<u", a: after, b: p.length))
+  now l.add(codegen.Branch(cond: test, label: plain, when: false))
+  middle = now l.value()
+  peekAt(mut l, middle, p.data, next, 0)
+  peekAt(mut l, code, p.data, next, 1)
+  isolate = now l.fresh()
+  now l.add(codegen.Compare(dst: test, op: "!=", a: middle, b: lit(128)))
+  now l.add(codegen.Branch(cond: test, label: isolate, when: true))
+  now l.add(codegen.Arith(dst: test, op: "-", a: code, b: lit(170)))
+  now l.add(codegen.Compare(dst: test, op: "<u", a: test, b: lit(5)))
+  now l.add(codegen.Branch(cond: test, label: plain, when: false))
+  now l.add(codegen.Arith(dst: code, op: "+", a: code, b: lit(8064)))
+  now l.add(codegen.Arith(dst: after, op: "+", a: next, b: lit(2)))
+  now l.add(codegen.Jump(label: unicode))
+  now l.add(codegen.Place(label: isolate))
+  now l.add(codegen.Compare(dst: test, op: "!=", a: middle, b: lit(129)))
+  now l.add(codegen.Branch(cond: test, label: plain, when: true))
+  now l.add(codegen.Arith(dst: test, op: "-", a: code, b: lit(166)))
+  now l.add(codegen.Compare(dst: test, op: "<u", a: test, b: lit(4)))
+  now l.add(codegen.Branch(cond: test, label: plain, when: false))
+  now l.add(codegen.Arith(dst: code, op: "+", a: code, b: lit(8128)))
+  now l.add(codegen.Arith(dst: after, op: "+", a: next, b: lit(2)))
+  now l.add(codegen.Jump(label: unicode))
+  now l.add(codegen.Place(label: plain))
+  now l.add(codegen.Copy(dst: index, src: next))
+  now l.add(codegen.Jump(label: top))
+  // `\u{code}`, and the text goes on at `after`.
+  now l.add(codegen.Place(label: unicode))
+  showRun(mut l, acc, p.data, start, index)
+  showText(mut l, acc, "\\u{")
+  showCode(mut l, acc, code)
+  showText(mut l, acc, "}")
+  now l.add(codegen.Copy(dst: start, src: after))
+  now l.add(codegen.Copy(dst: index, src: after))
+  now l.add(codegen.Jump(label: top))
+  now l.release(mark)
+  now l.add(codegen.Place(label: flush))
+  showRun(mut l, acc, p.data, start, p.length)
+  showText(mut l, acc, "\"")
+
+// Loads byte `data` + `at` + `offset` into `dst`.
+fn peekAt(mut l: Lowering, dst: int, data: codegen.Operand, at: codegen.Operand, offset: int):
+  now l.add(codegen.Arith(dst: dst, op: "+", a: data, b: at))
+  now l.add(codegen.Load(dst: dst, addr: dst, offset: offset, width: 1, signed: false))
+
+// Appends the bytes of `data` from `from` up to `to`.
+fn showRun(
+  mut l: Lowering
+  acc: codegen.Operand
+  data: codegen.Operand
+  from: codegen.Operand
+  to: codegen.Operand
+):
+  mark = l.values
+  at = temp(mut l, "+", data, from)
+  length = temp(mut l, "-", to, from)
+  showBytes(mut l, acc, at, length)
+  now l.release(mark)
+
+// The ops of made function `index`: `show.T(v, acc)` for struct or union
+// type `made.ty`, or `quote(acc, s)`. For a field of the error `main`
+// returns (heap.lsc, `mainFieldMades`), `show.T` is of any type, and
+// `show.whole` writes a union as the whole value printed.
+fn lowerShowMade(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  made: Made
+) -> null | codegen.CodegenError:
+  now l.func = index
+  now l.area = 0
+  now l.sret = -1
+  now l.work = -1
+  now l.owned = Map<int, bool>()
+  now l.slots = 2
+  now l.values = 2
+  now l.most = 2
+  now l.kept = 2
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: 2, values: 0, kept: 0, noinline: false))
+  if made.kind == "quote":
+    quoteBody(mut l, 0, 1)
+  elif made.kind == "show.whole":
+    showUnion(mut l, facts, made.ty, 0, 1, true)!
+  else:
+    showValue(mut l, facts, made.ty, 0, 1, true)!
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, 2, enter)
+
+// Whether a `print`, a `debugText` or a `log.debug` of `program`, or the
+// report of the error its `main` returns, writes the form of a value that
+// holds a map, which reads the map's slots through the maps unit. A local
+// named `log` counts too: the exports are then only unused. So does
+// `log?.debug(m)` of an optional `log?`, which writes as `log.debug(m)`
+// where `log` is present (lower_optional.lsc, `lowerOptionalCapabilityCall`).
+// Before, only a method node counted, so a program whose only form of a
+// map was that call was refused: "found no label for the runtime export
+// `lsc_map_used`" (optional-capability-debug-map.lsc).
+fn printsMap(program: Program, facts: TypeFacts) -> bool:
+  // The report of the error `main` returns writes each field as `print`
+  // does (heap.lsc, `mainFieldOps`), a map's too.
+  for func in program.funcs:
+    if func.name != "main": continue
+    sig = facts.sigs.get(func.name) ?: continue
+    mut seen: List<int> = []
+    held = holdsMap(facts, sig.ret.ty, mut seen)
+    if held: return true
+  for node in program.nodes:
+    let shown = -1
+    if node.kind == "call" and (node.text == "print" or node.text == "debugText"):
+      now shown = node.kids.get(0) ?: -1
+    elif (node.kind == "method" or node.kind == "optional-method-call") and node.text == "debug":
+      receiver = program.nodes.get(node.kids.get(0) ?: -1) ?: continue
+      if receiver.kind == "name" and receiver.text == "log": now shown = node.kids.get(1) ?: -1
+    if shown < 0: continue
+    ty = facts.types.get(shown) ?: continue
+    mut seen: List<int> = []
+    held = holdsMap(facts, ty, mut seen)
+    if held: return true
+  false
+
+// Whether a value of type `ty` holds a map, in itself or in a part. A
+// set's form reads its buffer itself (`showSet`), but its element may hold
+// a map.
+fn holdsMap(facts: TypeFacts, ty: int, mut seen: List<int>) -> bool:
+  if seen.contains(ty): return false
+  now seen.push(ty)
+  k = kindOf(facts, ty)
+  if k == "Map": return true
+  if k == "List" or k == "Set": return holdsMap(facts, listElementOf(facts, ty), mut seen)
+  if k == "union":
+    for part in facts.env.parts(ty):
+      held = holdsMap(facts, part.ty, mut seen)
+      if held: return true
+  if k == "adt" or k == "tuple":
+    shape = facts.shapes.get(ty) ?: return false
+    for part in shape.types:
+      held = holdsMap(facts, part, mut seen)
+      if held: return true
+  false
+
+// The maps unit's exports that print a map.
+fn showMapExports() -> List<str>:
+  ["lsc_map_used", "lsc_map_next_live", "lsc_map_key_at", "lsc_map_value_at"]
+
+// Appends a case's form, its type and its name, `Effect.read`, as a
+// program writes it (cases.lsc): the holder of type `ty` at `at` holds the
+// case's number.
+fn showCase(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  at: codegen.Operand
+  acc: codegen.Operand
+) -> null | codegen.CodegenError:
+  cases = (
+    caseTypeOf(facts.env, ty)
+    ?: return codegen.missing(f'the cases of `${facts.env.text(ty)}`')
+  )
+  shape = facts.shapes.get(ty) ?: return codegen.missing(f'the layout of `${facts.env.text(ty)}`')
+  mark = l.values
+  number = loadFrom(
+    mut l
+    facts
+    offsetOf(mut l, at, shape.offsets.get(0) ?: 0)
+    0,
+    shape.types.get(0) ?: tyNever()
+  )
+  end = now l.fresh()
+  owner = shownName(cases.owner)
+  let i = 0
+  for name in cases.names:
+    turn = l.values
+    next = now l.fresh()
+    other = compared(mut l, "!=", number, lit(i))
+    now l.add(codegen.Branch(cond: other, label: next, when: true))
+    showText(mut l, acc, owner + "." + name)
+    now l.add(codegen.Jump(label: end))
+    now l.add(codegen.Place(label: next))
+    now l.release(turn)
+    now i = i.add(1, saturate)
+  now l.add(codegen.Place(label: end))
+  now l.release(mark)
+  null

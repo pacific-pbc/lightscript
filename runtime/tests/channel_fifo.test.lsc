@@ -1,0 +1,531 @@
+// A channel's waiting senders and receivers are served in the order they
+// came, and the change that serves one hands it its result
+// (runtime/channels.lsc, `sendLocked`, `receiveLocked`): a send gives its
+// value straight to the oldest waiting receiver, and a receive refills
+// the place it freed from the oldest waiting sender. A served waiter
+// keeps its result past its deadline or a stop; a waiter that leaves
+// unserved leaves its FIFO; `close` serves every waiter "closed".
+//
+// Each test that depends on which task waits first runs itself again as a
+// child on one CPU worker (LSC_CPU_WORKERS=1), as channel_turns.test.lsc
+// does: there `task f()` puts `f` in the worker's next slot, and the
+// parent's `await clock.sleepMs(1)` gives the worker to it, so `f` runs to
+// its wait before the parent goes on. On macOS, which has no /proc, they
+// skip. The code for node (`cfwInPlace`) is written but has never run: the
+// file does not build for node.
+// Native only, because the file does not build for node:
+// `lsc test --target node` stops at
+// `a select arm on a Watch: not yet on the node target`
+// (`cfwSelectWatching`, one of the file's own helpers); that gap is a
+// known issue. This targets line lifts when it is fixed; the in-place node
+// paths above are untested until then.
+// targets: native
+import lsc/testing.{expect, TestFailure}
+
+fn cfwOneWorker[env]() -> bool:
+  (env.get("LSC_CPU_WORKERS") catch null) == "1"
+
+fn cfwUnderNode(comm: str) -> bool:
+  name = comm.trim()
+  name == "node" or name == "node-MainThread"
+
+// Whether an order test runs here: on one worker, or under node.
+fn cfwInPlace[env, fs]() -> bool:
+  if cfwOneWorker(): return true
+  comm <= fs.readTextStrict("/proc/self/comm")
+  if comm is IoError: return false
+  cfwUnderNode(comm)
+
+// Runs this test program again on one worker, with `--name` the test's
+// name, and expects it to pass; or does nothing where it can't.
+fn cfwAgain[env, fs, proc](name: str) -> null | TestFailure:
+  comm <= fs.readTextStrict("/proc/self/comm")
+  if comm is IoError: return null
+  if cfwUnderNode(comm): return null
+  got <= proc.output(
+    "/proc/self/exe"
+    args: ["--name", name]
+    inherit: true
+    env: ["LSC_CPU_WORKERS=1"]
+    timeout_ms: 60000
+  )
+  if got is IoError: return expect(false, f'${name}: ${got.message}')
+  expect(
+    got.status == 0
+    f'${name} on one worker: ${got.stdout.textLossy()}${got.stderr.textLossy()}'
+  )
+
+fn cfwSend(ch: Channel<int>, v: int) -> bool:
+  sent <= ch.send(v)
+  sent is null
+
+// The value received, or -1 once the channel is closed.
+fn cfwReceive(ch: Channel<int>) -> int:
+  v <= ch.receive()
+  v ?: -1
+
+fn cfwReceiveInto(ch: Channel<int>, out: Channel<int>, id: int in 0..100) -> int:
+  v <= ch.receive()
+  _ <= out.send(id.mul(1000, saturate).add(v ?: -1, saturate))
+  id
+
+// 1 for a value, 0 for a close, 2 for a timeout.
+fn cfwTimed[clock](ch: Channel<int>, ms: int in 0..1000, out: Channel<int>) -> int:
+  got <= ch.receive(timeout_ms: ms)
+  if got is int:
+    _ <= out.send(got)
+    return 1
+  if got is TimedOutError: return 2
+  0
+
+// Senders 0 to 5 wait in that order on a full channel; the receives get
+// the value that filled it, then theirs in the same order. Before, each
+// receive woke every sender to race for the place, so the order was the
+// scheduler's, not theirs.
+it "waiting senders are served in the order they came" [env, fs, proc, task, clock]:
+  if not cfwInPlace().await:
+    again <= cfwAgain("waiting senders are served in the order they came")
+    again!
+    return null
+  ch = Channel<int>(capacity: 1)
+  _ <= ch.send(100)
+  mut senders: List<Task<bool>> = []
+  let i = 0
+  while i < 6:
+    now senders.push(task cfwSend(ch, i))
+    await clock.sleepMs(1)
+    now i = i + 1
+  mut got: List<int> = []
+  now i = 0
+  while i < 7:
+    v <= ch.receive()
+    now got.push(v ?: -1)
+    now i = i + 1
+  let all_sent = true
+  for h in senders:
+    r <= h
+    if not r: now all_sent = false
+  expect(all_sent, "every sender's value went in")!
+  expect(
+    got == [100, 0, 1, 2, 3, 4, 5]
+    f'received ${got.map(x => x.text()).join(", ")}, not 100, 0, 1, 2, 3, 4, 5'
+  )!
+
+// Receivers 0 to 5 wait in that order on an empty channel; sends 0 to 5
+// go to them in the same order, each straight to the oldest receiver.
+it "waiting receivers are served in the order they came" [env, fs, proc, task, clock]:
+  if not cfwInPlace().await:
+    again <= cfwAgain("waiting receivers are served in the order they came")
+    again!
+    return null
+  ch = Channel<int>(capacity: 1)
+  out = Channel<int>(capacity: 6)
+  mut receivers: List<Task<int>> = []
+  let i = 0
+  while i < 6:
+    now receivers.push(task cfwReceiveInto(ch, out, i))
+    await clock.sleepMs(1)
+    now i = i + 1
+  now i = 0
+  while i < 6:
+    _ <= ch.send(i)
+    now i = i + 1
+  for h in receivers:
+    await h
+  now out.close()
+  let mismatched = 0
+  let seen = 0
+  while r <:= out.receive():
+    if r / 1000 != r % 1000: now mismatched = mismatched.add(1, saturate)
+    now seen = seen.add(1, saturate)
+  expect(seen == 6, f'${seen} receivers reported, not 6')!
+  expect(mismatched == 0, f'${mismatched} receivers got a value meant for another')!
+
+// A timed receive that a send serves keeps the value, though its deadline
+// passes before it runs again: the value is received once, by it, and the
+// channel holds nothing after. One that times out unserved leaves the
+// FIFO, so a later send goes to the ring, not to it.
+it "a timed receive served before its deadline keeps the value" [env, fs, proc, task, clock]:
+  if not cfwOneWorker():
+    again <= cfwAgain("a timed receive served before its deadline keeps the value")
+    again!
+    return null
+  ch = Channel<int>(capacity: 1)
+  out = Channel<int>(capacity: 2)
+  r = task cfwTimed(ch, 5, out)
+  await clock.sleepMs(1)
+  _ <= ch.send(41)
+  // Past the receiver's deadline before it runs again: the parent never
+  // waits here, so the receiver runs at the preempting tick at the
+  // earliest (10 ms).
+  start = clock.monoMs()
+  while clock.monoMs() - start < 30:
+    pass
+  how <= r
+  left <= ch.tryReceive()
+  now out.close()
+  given <= out.receive()
+  // Where the host is slow enough (QEMU) that the deadline passed before
+  // the send, the receive timed out unserved and the value is in the
+  // ring. Either way it is received exactly once.
+  if how == 1:
+    expect(given == 41 and left == null, "the served receive has 41, and the channel nothing")!
+  else:
+    expect(how == 2, f'the receive gave ${how}, not a value (1) or a timeout (2)')!
+    expect(given == null and left == 41, "the unserved receive has nothing, and the channel 41")!
+
+  late = Channel<int>(capacity: 1)
+  sink = Channel<int>(capacity: 1)
+  t = task cfwTimed(late, 2, sink)
+  how2 <= t
+  expect(how2 == 2, f'the unserved receive gave ${how2}, not a timeout (2)')!
+  _ <= late.send(9)
+  after <= late.tryReceive()
+  expect(after == 9, "a send after the timeout goes to the ring")!
+
+// A stop of a served receiver: its receive had taken the value, which is
+// dropped as the task stops (`lsc doc tasks`, item 7), so the value is
+// neither left in the channel nor received twice. A stop of a served
+// sender: its value went in. A stop of an unserved one of each: it leaves
+// its FIFO, and the next change doesn't serve it.
+it "a stop leaves a served waiter's result and an unserved one's FIFO" [env, fs, proc, task, clock]:
+  if not cfwOneWorker():
+    again <= cfwAgain("a stop leaves a served waiter's result and an unserved one's FIFO")
+    again!
+    return null
+  a = Channel<int>(capacity: 1)
+  rh = task cfwReceive(a)
+  await clock.sleepMs(1)
+  _ <= a.send(7)
+  rr <= rh.cancel()
+  expect(rr is CancelledError or rr == 7, "the served receiver stopped or kept 7")!
+  left <= a.tryReceive()
+  expect(left == null, "the value handed to the stopped receiver is not in the channel")!
+
+  b = Channel<int>(capacity: 1)
+  _ <= b.send(100)
+  sh = task cfwSend(b, 8)
+  await clock.sleepMs(1)
+  first <= b.receive()
+  sr <= sh.cancel()
+  expect(sr is CancelledError or sr == true, "the served sender stopped or finished")!
+  second <= b.tryReceive()
+  third <= b.tryReceive()
+  expect(
+    first == 100 and second == 8 and third == null
+    "b gives 100, then the stopped sender's 8, then nothing"
+  )!
+
+  c = Channel<int>(capacity: 1)
+  _ <= c.send(100)
+  uh = task cfwSend(c, 9)
+  await clock.sleepMs(1)
+  ur <= uh.cancel()
+  expect(ur is CancelledError, "the unserved sender stopped")!
+  c1 <= c.receive()
+  c2 <= c.tryReceive()
+  expect(
+    c1 == 100 and c2 == null
+    "c gives 100, then nothing: the stopped sender's 9 must not go in"
+  )!
+
+  d = Channel<int>(capacity: 1)
+  vh = task cfwReceive(d)
+  await clock.sleepMs(1)
+  vr <= vh.cancel()
+  expect(vr is CancelledError, "the unserved receiver stopped")!
+  _ <= d.send(5)
+  d1 <= d.tryReceive()
+  expect(d1 == 5, "a send after the stop goes to the ring, not to the stopped receiver")!
+
+// Close serves every waiter: senders waiting on a full channel get
+// `ChannelClosed` and keep their values, receivers waiting on an empty one
+// get null. One channel's senders and receivers can't wait at once (it
+// can't be full and empty), so it takes two, closed one after the other
+// while all six wait.
+it "close serves the waiters on both sides" [env, fs, proc, task, clock]:
+  if not cfwOneWorker():
+    again <= cfwAgain("close serves the waiters on both sides")
+    again!
+    return null
+  full = Channel<int>(capacity: 1)
+  empty = Channel<int>(capacity: 1)
+  _ <= full.send(100)
+  mut senders: List<Task<bool>> = []
+  mut receivers: List<Task<int>> = []
+  let i = 0
+  while i < 3:
+    now senders.push(task cfwSend(full, i))
+    now receivers.push(task cfwReceive(empty))
+    await clock.sleepMs(1)
+    now i = i + 1
+  now full.close()
+  now empty.close()
+  let refused = 0
+  for h in senders:
+    r <= h
+    if not r: now refused = refused + 1
+  let nulls = 0
+  for h in receivers:
+    r <= h
+    if r == -1: now nulls = nulls + 1
+  expect(refused == 3, f'${refused} of 3 waiting senders were refused by the close')!
+  expect(nulls == 3, f'${nulls} of 3 waiting receivers got null from the close')!
+  kept <= full.receive()
+  gone <= full.receive()
+  expect(kept == 100 and gone == null, "the full channel gives its one value, then null")!
+
+// Sends zeros until the channel closes or the task is asked to stop.
+fn cfwZeros(ch: Channel<int>) -> int:
+  let n = 0
+  while n >= 0:
+    sent <= ch.send(0)
+    if sent is ChannelClosed: return n
+    now n = n.add(1, saturate)
+  n
+
+// A sender of zeros waits on a full channel of capacity 1, then a sender of
+// a single 1, then another sender of zeros; the zero senders send again as
+// soon as they can. Served in arrival order, the 1 comes second. Before, it
+// failed on arm64 under QEMU on one worker, and passed on x86_64, where the
+// zero senders don't wait again soon enough to starve it (its hang check
+// measures the starvation on several workers). It holds the bound: a
+// waiting sender is served within a few receives.
+it "a sender that waits is not starved by senders that never stop" [env, fs, proc, task, clock]:
+  if not cfwOneWorker():
+    again <= cfwAgain("a sender that waits is not starved by senders that never stop")
+    again!
+    return null
+  ch = Channel<int>(capacity: 1)
+  z0 = task cfwZeros(ch)
+  await clock.sleepMs(1)
+  s = task cfwSend(ch, 1)
+  await clock.sleepMs(1)
+  z1 = task cfwZeros(ch)
+  await clock.sleepMs(1)
+  let taken = 0
+  let found = false
+  while taken < 10000 and not found:
+    v <= ch.receive()
+    if v == 1: now found = true
+    now taken = taken + 1
+  _ <= z0.cancel()
+  _ <= z1.cancel()
+  now ch.close()
+  sent <= s
+  expect(found and sent, f'the 1 had not come after ${taken} receives')!
+  expect(taken < 100, f'the 1 came only after ${taken} receives')!
+
+// One `select` receive, then the value it got, or -1 at the close.
+fn cfwSelectOne(ch: Channel<int>) -> int:
+  let got = -2
+  select:
+    v <= ch.receive():
+      now got = v ?: -1
+  got
+
+// Receives until the close: how many values came.
+fn cfwDrain(ch: Channel<int>) -> int:
+  let n = 0
+  while v <:= ch.receive():
+    now n = n.add(1, saturate)
+  n
+
+// A select waits on a channel first, then a plain receiver that waits
+// again after each value. Sends 1 to 10 come one at a time. The select's
+// arm queues in the channel's FIFO, so the first value is its. With the
+// select out of the FIFO, each send went to the plain receiver, queued
+// again by then, and the select, never woken, got only the close's null.
+it "a waiting select takes its turn beside plain receivers" [env, fs, proc, task, clock]:
+  if not cfwOneWorker():
+    again <= cfwAgain("a waiting select takes its turn beside plain receivers")
+    again!
+    return null
+  ch = Channel<int>(capacity: 1)
+  sel = task cfwSelectOne(ch)
+  await clock.sleepMs(1)
+  plain = task cfwDrain(ch)
+  await clock.sleepMs(1)
+  let i = 1
+  while i <= 10:
+    _ <= ch.send(i)
+    await clock.sleepMs(1)
+    now i = i + 1
+  now ch.close()
+  got <= sel
+  drained <= plain
+  expect(got == 1, f'the select got ${got}, not the first value (1)')!
+  expect(drained == 9, f'the plain receiver got ${drained} values, not 9')!
+
+// One `select` of a receive and a Watch's next change: the value, -1 at
+// the close, or -3 for a change (none comes here).
+fn cfwSelectWatching(ch: Channel<int>, w: Watch) -> int:
+  let got = -2
+  select:
+    v <= ch.receive():
+      now got = v ?: -1
+    e <= w.next():
+      now got = -3
+  got
+
+// As the test above, with a Watch's arm in the select, which wakes it every
+// 10 ms to look: the first send comes after 35 ms, three such wakes. Each
+// wake that serves none of its arms keeps the select's place in the
+// channel's FIFO, so the first value is still its. Before that fix, each
+// wake took the select out of the FIFO and queued it again at the end,
+// behind the plain receiver, which got the 1.
+it "a waiting select keeps its turn across wakes that serve none of its arms" [
+  env
+  fs
+  proc
+  task
+  clock
+]:
+  if not cfwOneWorker():
+    again <= cfwAgain("a waiting select keeps its turn across wakes that serve none of its arms")
+    again!
+    return null
+  made <= fs.makeTempDir("cfw-watch-")
+  dir = made!
+  started <= fs.watch(dir)
+  w = started!
+  ch = Channel<int>(capacity: 1)
+  sel = task cfwSelectWatching(ch, w)
+  await clock.sleepMs(1)
+  plain = task cfwDrain(ch)
+  await clock.sleepMs(35)
+  let i = 1
+  while i <= 10:
+    _ <= ch.send(i)
+    await clock.sleepMs(1)
+    now i = i + 1
+  now ch.close()
+  got <= sel
+  drained <= plain
+  now w.close()
+  _ <= fs.removeTree(dir)
+  expect(got == 1, f'the select got ${got}, not the first value (1)')!
+  expect(drained == 9, f'the plain receiver got ${drained} values, not 9')!
+
+// A select on a channel and a Watch, parked for 35 ms, so it has woken
+// for the Watch's look at least 3 times with nothing served, keeping its
+// place each time, is cancelled. The cancel returns, and the select's
+// waiter has left the channel's FIFO: a later send goes to the ring, and
+// a plain receive gets it.
+it "a select parked in place stops when cancelled and leaves no waiter" [
+  env
+  fs
+  proc
+  task
+  clock
+]:
+  if not cfwOneWorker():
+    again <= cfwAgain("a select parked in place stops when cancelled and leaves no waiter")
+    again!
+    return null
+  made <= fs.makeTempDir("cfw-stop-")
+  dir = made!
+  started <= fs.watch(dir)
+  w = started!
+  ch = Channel<int>(capacity: 1)
+  sel = task cfwSelectWatching(ch, w)
+  await clock.sleepMs(35)
+  r <= sel.cancel()
+  _ <= ch.send(5)
+  got <= ch.tryReceive()
+  now w.close()
+  _ <= fs.removeTree(dir)
+  expect(r is CancelledError, "the parked select stopped")!
+  expect(got == 5, "a send after the stop goes to the ring, not to the stopped select")!
+
+fn cfwFilled(n: int in 0..100000) -> List<int>:
+  mut xs: List<int> = []
+  let i = 0
+  while i < 8192:
+    now xs.push(n)
+    now i = i + 1
+  xs
+
+fn cfwProduce(ch: Channel<List<int>>, count: int in 0..100000):
+  let n = 0
+  while n < count:
+    _ <= ch.send(cfwFilled(n))
+    now n = n + 1
+  now ch.close()
+
+// Receives lists until the close: the count of those whose 8,192 elements
+// all equal their position in the stream.
+fn cfwConsume(ch: Channel<List<int>>) -> int:
+  let good = 0
+  let at = 0
+  while xs <:= ch.receive():
+    at_now = at
+    if xs.length() == 8192 and xs.all(x => x == at_now): now good = good.add(1, saturate)
+    now at = at.add(1, saturate)
+  good
+
+fn cfwTakeOne(ch: Channel<List<int>>) -> int:
+  xs <= ch.receive()
+  if xs is List<int>: return xs.length()
+  -1
+
+// Lists of 64 KiB, an element type whose drop frees a buffer, go through
+// both hand-offs: a producer that outruns its consumer on a channel of
+// capacity 1 waits, and each receive refills from it; a consumer that
+// waits is handed each send. Then lists handed to receivers that are
+// stopped before they run, which drop them. 4,000 lists kept would be
+// 256 MiB, and a list dropped twice would break the heap or a later
+// list's contents; the resident size may grow by at most 48 MiB.
+it "a handed-off value is dropped once and not kept" [env, fs, proc, task, clock, mem]:
+  if not cfwOneWorker():
+    again <= cfwAgain("a handed-off value is dropped once and not kept")
+    again!
+    return null
+  warm = Channel<List<int>>(capacity: 1)
+  wp = task cfwProduce(warm, 100)
+  wc <= cfwConsume(warm)
+  await wp
+  expect(wc == 100, "the warm-up lists arrived whole")!
+  before <= mem.resident()
+  if before is IoError: return null
+
+  refills = Channel<List<int>>(capacity: 1)
+  p = task cfwProduce(refills, 2000)
+  good <= cfwConsume(refills)
+  await p
+  expect(good == 2000, f'${good} of 2,000 refilled lists arrived whole and in order')!
+
+  handed = Channel<List<int>>(capacity: 1)
+  c = task cfwConsume(handed)
+  let n = 0
+  while n < 2000:
+    _ <= handed.send(cfwFilled(n))
+    now n = n + 1
+  now handed.close()
+  good2 <= c
+  expect(good2 == 2000, f'${good2} of 2,000 handed lists arrived whole and in order')!
+
+  // Each value goes to a receiver that is stopped, or on a slow host has
+  // already run on (QEMU): either way it is taken exactly once.
+  let settled = 0
+  now n = 0
+  while n < 300:
+    ch = Channel<List<int>>(capacity: 1)
+    h = task cfwTakeOne(ch)
+    await clock.sleepMs(1)
+    _ <= ch.send(cfwFilled(n))
+    r <= h.cancel()
+    left <= ch.tryReceive()
+    if (r is CancelledError or r == 8192) and left == null: now settled = settled + 1
+    now n = n + 1
+  expect(settled == 300, f'${settled} of 300 handed lists were taken exactly once')!
+
+  after <= mem.resident()
+  if after is IoError: return null
+  grew = after.bytes.sub(before.bytes, saturate)
+  expect(grew < 50331648, f'resident memory grew ${grew} bytes over 4,300 lists of 64 KiB')!
+
+it "the FIFO tests know node's main thread by either name":
+  expect(cfwUnderNode("node\n"), "node 22")!
+  expect(cfwUnderNode("node-MainThread\n"), "node v26.4.0")!
+  expect(not cfwUnderNode("channel_fifo\n"), "a native test program")!

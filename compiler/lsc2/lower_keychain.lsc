@@ -1,0 +1,331 @@
+// S2-05: `keychain.get`, `keychain.set` and `keychain.remove`, natively on
+// arm64 macOS (refusals.lsc, `keychainRefusal`, refuses them everywhere
+// else), as the Rust lsc lowered them before its sources went on
+// Nov 10 (14f0e75ac9). Each call fills a packet for the keychain
+// unit (runtime/keychain.lsc lists its offsets) in the task's frame
+// and hands it, with the operation's entry, to `lsc_keychain_call`,
+// which queues a copy for the unit's own thread (a thread of
+// libSystem's, the only one that calls Apple's code; `_start`
+// starts it first, `Code.first`) and waits until the thread has run
+// the entry, or until the task is asked to stop.
+//
+// 1. The service, the account and the secret cross by pointers into the
+//    caller's Strings and Bytes, which the call pins (lower_frees.lsc,
+//    `readsKid`); the unit copies them before the call queues.
+// 2. The entry gives a status: 0, errSecItemNotFound (-25300), or a
+//    failure, for which it writes the `IoError`'s message (UTF-8) and kind
+//    into the packet.
+// 3. A found secret is a copy in a mapping of the unit's, which this code
+//    copies into a new `Bytes`, then zeroes and unmaps through
+//    `lsc_keychain_release`, on the task's worker
+//   (`lsc_system_call_worker`).
+//
+// The unit is Apple's code's one way in, until it has its own exports: its
+// `@extern`s that no unit exports, and its `rt.external`s, are imports
+// that dyld binds (compiler/macho, `importing`), each on the exact list
+// `keychainImport` holds, so the exception cannot grow unseen
+// (tests/keychain.rs, tests/no_c.rs). Each import is an 8-byte data item
+// that dyld writes the symbol's address into (`importWord`): a function's
+// call loads it and calls through it (`importThunk`), as C calls through
+// its GOT, and a constant's address is the word itself's value.
+
+import codegen
+
+// The library that has symbol `symbol`, which runtime/keychain.lsc
+// declares, where a build for `target` imports it; else null. Only arm64
+// macOS imports, and only these: CoreFoundation's and Security's, and
+// the three pthread calls that start the unit's thread, which are
+// libSystem's.
+fn keychainImport(symbol: str, target: str) -> str | null:
+  if target != "arm64-macos": return null
+  if coreFoundationImports().contains(symbol): return coreFoundation()
+  if securityImports().contains(symbol): return securityFramework()
+  if symbol == "pthread_create" or symbol == "pthread_detach" or symbol == "pthread_sigmask":
+    return "/usr/lib/libSystem.B.dylib"
+  null
+
+fn coreFoundation() -> str:
+  "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+
+fn securityFramework() -> str:
+  "/System/Library/Frameworks/Security.framework/Versions/A/Security"
+
+fn coreFoundationImports() -> List<str>:
+  [
+    "CFDictionaryCreateMutable"
+    "CFDictionarySetValue"
+    "CFStringCreateWithBytes"
+    "CFStringGetCString"
+    "CFDataCreate"
+    "CFDataGetBytePtr"
+    "CFDataGetLength"
+    "CFRelease"
+    "kCFTypeDictionaryKeyCallBacks"
+    "kCFTypeDictionaryValueCallBacks"
+    "kCFBooleanTrue"
+  ]
+
+fn securityImports() -> List<str>:
+  [
+    "SecItemCopyMatching"
+    "SecItemAdd"
+    "SecItemUpdate"
+    "SecItemDelete"
+    "SecCopyErrorMessageString"
+    "SecKeychainSetUserInteractionAllowed"
+    "kSecClass"
+    "kSecClassGenericPassword"
+    "kSecAttrService"
+    "kSecAttrAccount"
+    "kSecReturnData"
+    "kSecMatchLimit"
+    "kSecMatchLimitOne"
+    "kSecValueData"
+    "kSecUseAuthenticationUI"
+    "kSecUseAuthenticationUIFail"
+  ]
+
+// The data item of import `symbol`'s word is named by this, then the
+// symbol (`importWord`, `codeImports`).
+fn importPrefix() -> str:
+  "lsc2.import."
+
+// The address of import `symbol`'s word: a data item of 8 zero bytes,
+// one for each symbol, which `linkUnit` (units.lsc) joins across the
+// unit's functions by its name, and dyld fills as it loads the program.
+fn importWord(mut l: Lowering, symbol: str) -> int:
+  key = importPrefix() + symbol
+  let index = l.named.get(key) ?: -1
+  if index < 0:
+    now index = dataIndex(l)
+    mut data = l.data
+    now l.data = []
+    now data.push(zeroBytes(8))
+    now l.data = data
+    mut named = l.named
+    now l.named = Map<str, int>()
+    now named[key] = index
+    now l.named = named
+  v = now l.value()
+  now l.add(codegen.DataAddr(dst: v, index: index))
+  v
+
+// `rt.external(T, "symbol")` of an import: the symbol's address, which
+// its word holds once dyld has bound it.
+fn importAddress(mut l: Lowering, symbol: str) -> int:
+  word = importWord(mut l, symbol)
+  v = now l.value()
+  now l.add(codegen.Load(dst: v, addr: word, offset: 0, width: 8, signed: false))
+  v
+
+// The body of `@extern` function `symbol`, an import with `params`
+// parameters, which arrive as values 0 to `params`: a call through its
+// word with each of them, as AAPCS64 passes them (target_arm64.lsc's own
+// calls do too, and Apple's ABI wants an argument narrower than 32 bits
+// extended, which each of lsc2's values already is), and its result. A C
+// function leaves the bits of a result narrower than 64 unset above it,
+// so a narrower result is extended as its type is (`resultExtension`).
+fn importThunk(mut l: Lowering, facts: TypeFacts, symbol: str, params: int):
+  word = importWord(mut l, symbol)
+  target = now l.value()
+  now l.add(codegen.Load(dst: target, addr: word, offset: 0, width: 8, signed: false))
+  mut args: List<codegen.Operand> = []
+  let i = 0
+  while i < params:
+    now args.push(i)
+    now i = i.add(1, saturate)
+  result = now l.value()
+  now l.add(codegen.CallAddr(dst: result, target: target, args: args))
+  extension = resultExtension(facts, l.result)
+  if extension != "": now l.add(codegen.Unary(dst: result, op: extension, a: result))
+  now l.add(codegen.Return(value: result))
+
+// The extension a C result of type `ty` takes: `sx32` for an `int32`,
+// `zx32` for a `uint32`, and so on; "" for a 64-bit one, an `Addr` or none.
+fn resultExtension(facts: TypeFacts, ty: int) -> str:
+  t = facts.env.info(ty)
+  if t.kind != "int" or t.bits >= 64: return ""
+  if t.bits == 32: return (if t.signed: "sx32" else: "zx32")
+  if t.bits == 16: return (if t.signed: "sx16" else: "zx16")
+  if t.signed: "sx8" else: "zx8"
+
+// Each import that the linked program's data `named` holds
+// (`importWord`), by its item, for `Code.imports`, in the order of their
+// items, so a build is the same each time.
+fn codeImports(named: Map<str, int>, target: str) -> List<codegen.Import>:
+  mut out: List<codegen.Import> = []
+  prefix = importPrefix()
+  for key, item in named:
+    if not key.startsWith(prefix): continue
+    symbol = key.slice(prefix.length(), key.length()) ?: continue
+    library = keychainImport(symbol, target) ?: continue
+    now out.push(codegen.Import(item: item, name: symbol, library: library))
+  out.sortedBy(one => one.item)
+
+// The entry of the keychain unit that operation `op` runs, or null for
+// an operation that is not the keychain's.
+fn keychainEntry(op: str) -> str | null:
+  if op == "KeychainGet": return "lsc_keychain_get"
+  if op == "KeychainSet": return "lsc_keychain_set"
+  if op == "KeychainRemove": return "lsc_keychain_remove"
+  null
+
+// The exports a keychain operation `op` needs besides its entry
+// (`capabilityExports`): the call, which waits for the unit's thread; the
+// thread's start, which `_start` calls first; and for `get`, the release
+// of the found secret's copy, on the task's worker.
+fn keychainExports(op: str) -> List<str>:
+  if keychainEntry(op) == null: return []
+  mut out = ["lsc_keychain_call", "lsc_keychain_start"]
+  if op == "KeychainGet":
+    now out.push("lsc_keychain_release")
+    now out.push("lsc_system_call_worker")
+  out
+
+// The packet's bytes: the call's fields
+// to 352, then the unit's four words.
+fn keychainPacketBytes() -> int:
+  384
+
+// errSecItemNotFound: `get` gives null, `remove` false.
+fn keychainNotFound() -> int:
+  -25300
+
+// `keychain.get(service, account)`, `keychain.set(service, account,
+// secret)` or `keychain.remove(service, account)`, `node`, of type `ty`,
+// whose entry is function `entry`: the packet's fields 0 to 40, each
+// operand's bytes and their count; the call; then the status at 48 picks
+// the result. On 0: `get`'s secret, a new `Bytes` of the count at 72 from
+// the bytes at 64, after which the copy is released; `set`'s null;
+// `remove`'s true. On errSecItemNotFound: `get`'s null, `remove`'s false;
+// `set` adds a missing item, so there it is a failure, which its entry
+// describes. On any other status: an `IoError` of the kind at 80 with the
+// message of the count at 88 from 96, and no path.
+fn lowerKeychain(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  ty: int
+  node: Node
+  op: str
+  entry: int
+) -> codegen.Operand | codegen.CodegenError:
+  call = (
+    l.exports.get("lsc_keychain_call")
+    ?: return codegen.missing("the runtime export `lsc_keychain_call`")
+  )
+  mark = l.values
+  operands = lowerOperands(mut l, f, node.kids.slice(1, node.kids.length()) ?: [])!
+  packet = now l.value()
+  area(mut l, packet, keychainPacketBytes())
+  let field = 0
+  for operand in operands:
+    now l.add(
+      codegen.Store(addr: packet, offset: field, value: bytesData(mut l, operand), width: 8)
+    )
+    now l.add(
+      codegen.Store(
+        addr: packet
+        offset: field.add(8, saturate)
+        value: lengthOf(mut l, operand)
+        width: 8
+      )
+    )
+    now field = field.add(16, saturate)
+  target = now l.value()
+  now l.add(codegen.FuncAddr(dst: target, callee: entry))
+  scratch = now l.value()
+  now l.add(codegen.Call(dst: scratch, callee: call, args: [target, packet]))
+  status = now l.value()
+  now l.add(codegen.Load(dst: status, addr: packet, offset: 48, width: 8, signed: true))
+  let refusal = tyNever()
+  for part in facts.env.parts(ty):
+    if facts.env.text(part.ty) == "IoError": now refusal = part.ty
+  if not isIoError(facts.env, refusal):
+    return codegen.missing("the `IoError` of a keychain operation's result")
+  v = now l.value()
+  failure = now l.fresh()
+  missing = now l.fresh()
+  end = now l.fresh()
+  // errSecSuccess: the secret, nothing, or true.
+  succeeded = compared(mut l, "!=", status, lit(0))
+  now l.add(codegen.Branch(cond: succeeded, label: missing, when: true))
+  if op == "KeychainGet":
+    found = now l.value()
+    now l.add(codegen.Load(dst: found, addr: packet, offset: 64, width: 8, signed: false))
+    count = now l.value()
+    now l.add(codegen.Load(dst: count, addr: packet, offset: 72, width: 8, signed: false))
+    secret = copiedSeq(mut l, facts, tyBytes(), found, count)
+    keychainRelease(mut l, packet)!
+    now l.add(codegen.Copy(dst: v, src: coerce(mut l, facts, secret, tyBytes(), ty)!))
+  elif op == "KeychainSet":
+    now l.add(codegen.Copy(dst: v, src: coerce(mut l, facts, nothing(), tyNull(), ty)!))
+  else:
+    now l.add(codegen.Copy(dst: v, src: coerce(mut l, facts, lit(1), tyBool(), ty)!))
+  now l.release(v.add(1, saturate))
+  now l.add(codegen.Jump(label: end))
+  // errSecItemNotFound: null from `get` and false from `remove`.
+  now l.add(codegen.Place(label: missing))
+  if op != "KeychainSet":
+    other = compared(mut l, "!=", status, lit(keychainNotFound()))
+    now l.add(codegen.Branch(cond: other, label: failure, when: true))
+    if op == "KeychainGet":
+      now l.add(codegen.Copy(dst: v, src: coerce(mut l, facts, nothing(), tyNull(), ty)!))
+    else:
+      now l.add(codegen.Copy(dst: v, src: coerce(mut l, facts, lit(0), tyBool(), ty)!))
+    now l.release(v.add(1, saturate))
+    now l.add(codegen.Jump(label: end))
+  // Any other status: the entry's message and kind, with no path.
+  now l.add(codegen.Place(label: failure))
+  text = offsetOf(mut l, packet, 96)
+  length = now l.value()
+  now l.add(codegen.Load(dst: length, addr: packet, offset: 88, width: 8, signed: false))
+  message = copiedSeq(mut l, facts, tyString(), text, length)
+  code = now l.value()
+  now l.add(codegen.Load(dst: code, addr: packet, offset: 80, width: 8, signed: true))
+  e = ioErrorValue(mut l, facts, message, code, null, refusal)!
+  now l.add(codegen.Copy(dst: v, src: coerce(mut l, facts, e, refusal, ty)!))
+  now l.release(v.add(1, saturate))
+  now l.add(codegen.Place(label: end))
+  settle(mut l, mark, v)
+
+// A new String or Bytes (`ty`) of the `length` bytes at `from`, as the
+// Rust lsc's `lsc.string` makes one: a buffer of its own (`lowerDmaCopyIn`).
+fn copiedSeq(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  from: codegen.Operand
+  length: codegen.Operand
+) -> int:
+  buffer = now l.value()
+  now l.add(
+    codegen.Call(dst: buffer, callee: l.helpers.add(allocHelper(), saturate), args: [length])
+  )
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: length, width: 8))
+  data = computed(mut l, "+", buffer, lit(headerBytes()))
+  now l.add(codegen.CopyBytes(to: data, from: from, bytes: length))
+  seq = areaFor(mut l, facts, ty)
+  now l.add(codegen.Store(addr: seq, offset: 0, value: buffer, width: 8))
+  now l.add(codegen.Store(addr: seq, offset: 8, value: length, width: 8))
+  seq
+
+// The found secret's copy, zeroed and unmapped by the unit's
+// `lsc_keychain_release` on the task's worker, as
+// `call void @lsc_system_call_worker(ptr @lsc_keychain_release, ptr %packet)`
+// does: two system calls, no foreign code.
+fn keychainRelease(mut l: Lowering, packet: codegen.Operand) -> null | codegen.CodegenError:
+  release = (
+    l.exports.get("lsc_keychain_release")
+    ?: return codegen.missing("the runtime export `lsc_keychain_release`")
+  )
+  worker = (
+    l.exports.get("lsc_system_call_worker")
+    ?: return codegen.missing("the runtime export `lsc_system_call_worker`")
+  )
+  mark = l.values
+  callback = now l.value()
+  now l.add(codegen.FuncAddr(dst: callback, callee: release))
+  now l.add(codegen.Call(dst: callback, callee: worker, args: [callback, packet]))
+  now l.release(mark)
+  null

@@ -1,0 +1,749 @@
+// A static ELF64 executable for Linux, on x86_64 or arm64: no interpreter,
+// no dynamic section, no symbols (but for lsc2's `--no-traps` and
+// `--symbols`, `withSymbols`) and no relocations. The file is:
+//
+//   0x0     the ELF header, 64 bytes
+//   0x40    three program headers, 56 bytes each
+//   0xe8    8 zeros, so the text starts on 16 bytes
+//   0xf0    the text (code)
+//   ...     zeros to the next page boundary
+//   page    the data
+//   ...     the section names, then zeros to an 8-byte boundary
+//   ...     four section headers: none, .text, .data and .shstrtab (up
+//           to six with thread-local storage, as below)
+//
+// No two sections share a name: Valgrind (3.22) reads a second `.data`
+// as a mapping it can't make sense of and then drops the whole symbol
+// table, so callgrind, memcheck and ctgrind name no function.
+//
+// The first PT_LOAD maps the headers and the text, read and execute, at
+// 0x400000; the second maps the data, read and write, at its file offset
+// above 0x400000. Each starts on a page boundary in the file and in
+// memory: 4 KiB on x86_64, 64 KiB on arm64. The third program header,
+// PT_GNU_STACK, asks for a stack that is read and write but not execute,
+// as GNU ld's always does: without it, kernels before 5.8 make the stack,
+// and every readable mapping, executable. The section headers are not
+// needed to run the file; they let readelf and objdump name and
+// disassemble its parts.
+//
+// A program with thread-local storage (`Tls`) has five program headers,
+// 280 bytes, so its text starts at 0x160, after 8 zeros at 0x158. They are
+// PT_PHDR, which the gABI puts before every PT_LOAD; the two PT_LOADs;
+// PT_TLS; and PT_GNU_STACK. PT_PHDR says where the program headers are in
+// memory, 0x400040, so that a runtime that finds them through AT_PHDR can
+// compute its load bias from it. PT_TLS points at the initial image of
+// every thread's block, inside the data: a thread's block starts as a copy
+// of it. Its section headers split the data around the image: `.data`
+// before it, `.tdata` (SHF_TLS) for it and `.data1` after it, each of
+// `.data` and `.data1` only when it has bytes. `.data1` is the gABI's
+// other name for initialized, writable data, with `.data`'s type and
+// flags. strip and objcopy rebuild PT_TLS from the
+// SHF_TLS sections in it, so without `.tdata` they leave it empty, and the
+// stripped program faults.
+
+pub error struct ElfError:
+  message: str
+
+// The unwind tables of an x86_64 executable (compiler/codegen,
+// unwind_x86.lsc): `.eh_frame`'s bytes, which describe each function's
+// frame for a debugger or profiler that unwinds the stack (gdb, perf's
+// `--call-graph=dwarf`, libunwind), and `.eh_frame_hdr`'s, its sorted
+// lookup table. They go right after the data, `.eh_frame` from
+// `unwindFrameOffset` and `.eh_frame_hdr` just after it, in the data's
+// PT_LOAD, each with a section header of its own, so a tool finds them
+// by name and the addresses their entries hold are mapped. The program
+// itself never reads them. There is no PT_GNU_EH_FRAME: another program
+// header would move every program's text (`textOffset`), and nothing in
+// an lsc program looks its tables up through the program headers.
+pub struct Unwind:
+  frame: Bytes
+  hdr: Bytes
+
+type Size = int in 0..2147483647
+
+// A page size a machine's segments align to, from 4 KiB to 64 KiB.
+// `executableFor` refuses one that is not a power of two, as the gABI
+// does a segment's alignment.
+type Page = int in 4096..65536
+
+// The machine an executable runs on: its ELF number, `e_machine`, and the
+// page size its loadable segments align to.
+pub struct Machine:
+  number: uint16
+  page: Page
+
+// x86_64 Linux: EM_X86_64, 4 KiB pages.
+pub fn x86Linux() -> Machine:
+  Machine(number: 62, page: 4096)
+
+// arm64 Linux: EM_AARCH64. Its kernels may use 4, 16 or 64 KiB pages, so
+// the segments align to 64 KiB, the largest, as ld.lld and GNU ld do.
+pub fn arm64Linux() -> Machine:
+  Machine(number: 183, page: 65536)
+
+// Where the parts of an executable go. Each `addr` is a virtual address,
+// each `offset` a file offset.
+pub struct Layout:
+  text_offset: int in 0..4096
+  text_addr: int in 0..8589934592
+  text_size: Size
+  data_offset: int in 0..4295032832
+  data_addr: int in 0..8589934592
+  data_size: Size
+
+// `n` rounded up to a multiple of `page`.
+fn alignPage(n: int in 0..4294967295, page: Page) -> int in 0..4295032832:
+  past = n + page - 1
+  aligned = past - past % page
+  // `aligned` is never below 0, as `past` is at least `page - 1`; this
+  // says so to the checker, which does not relate `past % page` to `past`.
+  if aligned < 0:
+    return 0
+  aligned
+
+// Whether `page` is a power of two.
+fn isPowerOfTwo(page: Page) -> bool:
+  page.bitAnd(page - 1) == 0
+
+// `n` rounded up to a multiple of 8.
+fn align8(n: int in 0..17179869184) -> int in 0..17179869184:
+  (n + 7) / 8 * 8
+
+// `n` rounded up to a multiple of 16.
+fn align16(n: int in 0..4096) -> int in 0..4096:
+  (n + 15) / 16 * 16
+
+// The thread-local storage of a program, for PT_TLS: the initial image of
+// each thread's block is `size` bytes from byte `offset` of the data, which
+// is a multiple of `align`, a power of two.
+pub struct Tls:
+  offset: Size
+  size: Size
+  align: int in 1..4096
+
+// How many program headers an executable has: two PT_LOADs and
+// PT_GNU_STACK, and PT_PHDR and PT_TLS with thread-local storage.
+fn headerCount(tls: Tls | null) -> int in 3..5:
+  if tls is Tls: 5 else: 3
+
+// The layout of an x86_64 executable with `text_size` bytes of code and
+// `data_size` bytes of data. A code generator places its data labels from
+// it, before `x86_64.link`: a label at `data_addr + k - text_addr` is the
+// data's byte k.
+pub fn layout(text_size: Size, data_size: Size) -> Layout:
+  layoutFor(x86Linux(), text_size, data_size)
+
+// The layout of an executable for `machine`, with no thread-local storage.
+pub fn layoutFor(machine: Machine, text_size: Size, data_size: Size) -> Layout:
+  layoutWith(machine, text_size, data_size, null)
+
+// Where the text starts in the file, and above 0x400000 in memory, with
+// thread-local storage `tls` or none: after the ELF header and three
+// program headers, 232 bytes, padded to 240 for the text's 16-byte
+// alignment, or five, 344 bytes, padded to 352. 0x400000 is where the
+// first segment loads, as with GNU ld; it is a multiple of every page. A
+// code generator that aligns code to the address learns it here, before
+// it encodes (compiler/codegen/target_x86_64.lsc, `alignCode`).
+pub fn textOffset(tls: Tls | null) -> int in 0..4096:
+  align16(64 + headerCount(tls) * 56)
+
+// The layout of an executable for `machine`, with thread-local storage
+// `tls` or none. The data starts on the first page boundary after the
+// text, in the file and in memory.
+pub fn layoutWith(machine: Machine, text_size: Size, data_size: Size, tls: Tls | null) -> Layout:
+  text_offset = textOffset(tls)
+  data_offset = alignPage(text_offset + text_size, machine.page)
+  Layout(
+    text_offset: text_offset
+    text_addr: 0x400000 + text_offset
+    text_size: text_size
+    data_offset: data_offset
+    data_addr: 0x400000 + data_offset
+    data_size: data_size
+  )
+
+// Where `.eh_frame` starts in the file of an executable laid out as `l`:
+// the first 8-byte boundary after the data. Its address is 0x400000 more,
+// as the data's is. `.eh_frame_hdr` starts right after it, on 4 bytes.
+pub fn unwindFrameOffset(l: Layout) -> int in 0..17179869184:
+  align8(l.data_offset + l.data_size)
+
+// Where `.eh_frame_hdr` starts in the file, for `.eh_frame` of `frame`
+// bytes in an executable laid out as `l`.
+pub fn unwindHdrOffset(l: Layout, frame: Size) -> int in 0..19327352835:
+  (unwindFrameOffset(l) + frame + 3) / 4 * 4
+
+// One program header.
+struct Segment:
+  kind: uint32
+  flags: uint32
+  offset: int in 0..4295032832
+  addr: int in 0..8589934592
+  size: int in 0..4295032832
+  align: uint64
+
+fn pushSegment(mut out: Bytes, s: Segment):
+  now out.pushU32Le(s.kind)
+  now out.pushU32Le(s.flags)
+  now out.pushU64Le(uint64(s.offset))
+  now out.pushU64Le(uint64(s.addr))  // p_vaddr
+  now out.pushU64Le(uint64(s.addr))  // p_paddr
+  now out.pushU64Le(uint64(s.size))  // p_filesz
+  now out.pushU64Le(uint64(s.size))  // p_memsz
+  now out.pushU64Le(s.align)
+
+// A PT_LOAD of `size` bytes from `offset` in the file to `addr`, aligned to
+// `page`.
+fn load(
+  flags: uint32
+  offset: int in 0..4295032832
+  addr: int in 0..8589934592
+  size: int in 0..4295032832
+  page: Page
+) -> Segment:
+  Segment(kind: 1, flags: flags, offset: offset, addr: addr, size: size, align: uint64(page))
+
+// One section header.
+struct Section:
+  name: uint32
+  kind: uint32
+  flags: uint64
+  addr: int in 0..8589934592
+  offset: int in 0..8589934592
+  size: int in 0..4295032832
+  align: uint64
+
+fn pushSection(mut out: Bytes, s: Section):
+  now out.pushU32Le(s.name)
+  now out.pushU32Le(s.kind)
+  now out.pushU64Le(s.flags)
+  now out.pushU64Le(uint64(s.addr))
+  now out.pushU64Le(uint64(s.offset))
+  now out.pushU64Le(uint64(s.size))
+  now out.pushU32Le(0)  // sh_link
+  now out.pushU32Le(0)  // sh_info
+  now out.pushU64Le(s.align)
+  now out.pushU64Le(0)  // sh_entsize
+
+// The section-name table: each name's offset is its section's `name`.
+fn sectionNames(thread_local: bool) -> Bytes:
+  // "\0.text\0.data\0.shstrtab\0": .text at 1, .data at 7, .shstrtab at 13;
+  // then ".tdata\0" at 23 and ".data1\0" at 30 with thread-local storage.
+  mut names = Bytes.withCapacity(40)
+  now names.push(0)
+  for name in [".text", ".data", ".shstrtab"]:
+    now names.append(name.bytes())
+    now names.push(0)
+  if thread_local:
+    for name in [".tdata", ".data1"]:
+      now names.append(name.bytes())
+      now names.push(0)
+  names
+
+// The section headers between the null one and `.shstrtab`'s: `.text`,
+// then `.data`, or with thread-local storage `tls` (whose PT_TLS is
+// `thread`) the data before the image (`.data`), `.tdata` and the data
+// after it (`.data1`).
+fn loadedSections(l: Layout, tls: Tls | null, thread: Segment | null) -> List<Section> | ElfError:
+  // .text: SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR.
+  mut out: List<Section> = [
+    Section(
+      name: 1
+      kind: 1
+      flags: 6
+      addr: l.text_addr
+      offset: l.text_offset
+      size: l.text_size
+      align: 16
+    )
+  ]
+  if tls is Tls:
+    if thread is Segment:
+      // .data before the image: SHT_PROGBITS, SHF_WRITE | SHF_ALLOC.
+      if tls.offset > 0:
+        now out.push(
+          Section(
+            name: 7
+            kind: 1
+            flags: 3
+            addr: l.data_addr
+            offset: l.data_offset
+            size: tls.offset
+            align: 8
+          )
+        )
+      // .tdata: SHT_PROGBITS, SHF_WRITE | SHF_ALLOC | SHF_TLS, where PT_TLS
+      // is.
+      now out.push(
+        Section(
+          name: 23
+          kind: 1
+          flags: 0x403
+          addr: thread.addr
+          offset: thread.offset
+          size: thread.size
+          align: uint64(tls.align)
+        )
+      )
+      // .data1, the data after the image, which `tlsSegment` keeps within
+      // the data: SHT_PROGBITS, SHF_WRITE | SHF_ALLOC, as `.data`, under a
+      // name of its own.
+      start = tls.offset + tls.size
+      rest = l.data_size - start
+      if rest > 0:
+        offset = l.data_offset + start
+        addr = l.data_addr + start
+        // Below these, as the data is; this says so to the checker.
+        if offset > 8589934592:
+          return ElfError(message: "the data after the TLS image lies past 8 GiB")
+        if addr > 8589934592:
+          return ElfError(message: "the data after the TLS image lies past 8 GiB")
+        let align: uint64 = 1
+        if start % 8 == 0: now align = 8
+        now out.push(
+          Section(name: 30, kind: 1, flags: 3, addr: addr, offset: offset, size: rest, align: align)
+        )
+      return out
+  // .data: SHT_PROGBITS, SHF_WRITE | SHF_ALLOC.
+  now out.push(
+    Section(
+      name: 7
+      kind: 1
+      flags: 3
+      addr: l.data_addr
+      offset: l.data_offset
+      size: l.data_size
+      align: 8
+    )
+  )
+  out
+
+fn padTo(mut out: Bytes, size: int):
+  while out.length() < size:
+    now out.push(0)
+
+// The x86_64 executable file: `text` runs from its byte `entry`, and `data`
+// follows in its own segment, as `layout` places them.
+pub fn executable(text: Bytes, data: Bytes, entry: Size) -> Bytes | ElfError:
+  executableFor(x86Linux(), text, data, entry)
+
+// The executable file for `machine`, with no thread-local storage, laid
+// out as `layoutFor` places it.
+pub fn executableFor(machine: Machine, text: Bytes, data: Bytes, entry: Size) -> Bytes | ElfError:
+  executableWith(machine, text, data, entry, null)
+
+// The PT_TLS of `tls` in an executable laid out as `l`, or why it has
+// none: an alignment that is not a power of two, or an image that does not
+// start on it or lies outside the data.
+fn tlsSegment(l: Layout, tls: Tls) -> Segment | ElfError:
+  if tls.align.bitAnd(tls.align - 1) != 0:
+    return ElfError(message: f'the TLS alignment ${tls.align} is not a power of two')
+  if tls.offset % tls.align != 0:
+    return ElfError(message: f'the TLS image at ${tls.offset} is not on ${tls.align} bytes')
+  if tls.offset + tls.size > l.data_size:
+    return ElfError(
+      message: f'the TLS image of ${tls.size} bytes at ${tls.offset} lies outside the ${l.data_size} bytes of data'
+    )
+  offset = l.data_offset + tls.offset
+  addr = l.data_addr + tls.offset
+  // Within the data, which `layoutWith` keeps below these; this says so
+  // to the checker, which does not relate `offset` to `l.data_size`.
+  if offset > 4295032832:
+    return ElfError(message: "the TLS image lies past 4 GiB")
+  if addr > 8589934592: return ElfError(message: "the TLS image lies past 8 GiB")
+  // PF_R: the image, which a thread's start copies.
+  Segment(kind: 7, flags: 4, offset: offset, addr: addr, size: tls.size, align: uint64(tls.align))
+
+// The executable file for `machine`, laid out as `layoutWith` places it,
+// with a PT_PHDR and a PT_TLS for thread-local storage `tls`, if any.
+pub fn executableWith(
+  machine: Machine
+  text: Bytes
+  data: Bytes
+  entry: Size
+  tls: Tls | null
+  unwind: Unwind | null = null
+) -> Bytes | ElfError:
+  if not isPowerOfTwo(machine.page):
+    return ElfError(message: f'the page size ${machine.page} is not a power of two')
+  if entry >= text.length():
+    return ElfError(
+      message: f'the entry point ${entry} is outside the ${text.length()} bytes of text'
+    )
+  l = layoutWith(machine, text.length(), data.length(), tls)
+  let thread: Segment | null = null
+  if tls is Tls: now thread = (tlsSegment(l, tls))!
+  phnum = headerCount(tls)
+  mut names = sectionNames(thread is Segment)
+  mut loaded = (loadedSections(l, tls, thread))!
+  // The data's end in the file, past the unwind tables where there are
+  // some: the data's PT_LOAD maps them too.
+  let data_end: int in 0..6442516479 = l.data_offset + l.data_size
+  let frame_offset: int in 0..2147483647 = 0
+  let hdr_offset: int in 0..2147483647 = 0
+  if unwind is Unwind:
+    frame_size = unwind.frame.length()
+    hdr_size = unwind.hdr.length()
+    if frame_size > 2147483647 or hdr_size > 2147483647:
+      return ElfError(message: "the unwind tables are 2 GiB or more")
+    fo = unwindFrameOffset(l)
+    ho = unwindHdrOffset(l, frame_size)
+    end = ho.add(hdr_size, saturate)
+    if fo > 2147483647 or ho > 2147483647 or end > 2147483647:
+      return ElfError(message: "the unwind tables lie past 2 GiB")
+    now frame_offset = fo
+    now hdr_offset = ho
+    now data_end = end
+    // .eh_frame and .eh_frame_hdr: SHT_PROGBITS, SHF_ALLOC.
+    frame_name = uint32(names.length())
+    now names.append(".eh_frame".bytes())
+    now names.push(0)
+    hdr_name = uint32(names.length())
+    now names.append(".eh_frame_hdr".bytes())
+    now names.push(0)
+    now loaded.push(
+      Section(
+        name: frame_name
+        kind: 1
+        flags: 2
+        addr: 0x400000 + frame_offset
+        offset: frame_offset
+        size: frame_size
+        align: 8
+      )
+    )
+    now loaded.push(
+      Section(
+        name: hdr_name
+        kind: 1
+        flags: 2
+        addr: 0x400000 + hdr_offset
+        offset: hdr_offset
+        size: hdr_size
+        align: 4
+      )
+    )
+  // The null section, the loaded ones and `.shstrtab`, which is last: 4 to
+  // 8, with the two unwind tables. The bound says so to the checker.
+  shnum = loaded.length() + 2
+  if shnum > 64: return ElfError(message: f'${shnum} section headers is more than 64')
+  names_offset = data_end
+  sections_offset = align8(names_offset + names.length())
+  mut out = Bytes.withCapacity(sections_offset + shnum * 64)
+  // e_ident: the magic, 64-bit, little-endian, version 1, the System V
+  // ABI, then padding to 16 bytes.
+  ident: List<uint8> = [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]
+  for byte in ident:
+    now out.push(byte)
+  padTo(mut out, 16)
+  now out.pushU16Le(2)  // e_type: ET_EXEC
+  now out.pushU16Le(machine.number)  // e_machine
+  now out.pushU32Le(1)  // e_version
+  now out.pushU64Le(uint64(l.text_addr + entry))  // e_entry
+  now out.pushU64Le(64)  // e_phoff
+  now out.pushU64Le(uint64(sections_offset))  // e_shoff
+  now out.pushU32Le(0)  // e_flags
+  now out.pushU16Le(64)  // e_ehsize
+  now out.pushU16Le(56)  // e_phentsize
+  now out.pushU16Le(uint16(phnum))  // e_phnum
+  now out.pushU16Le(64)  // e_shentsize
+  now out.pushU16Le(uint16(shnum))  // e_shnum
+  now out.pushU16Le(uint16(shnum - 1))  // e_shstrndx
+  // PT_PHDR, PF_R: the program headers, which the first PT_LOAD maps.
+  if thread is Segment:
+    pushSegment(
+      mut out
+      Segment(kind: 6, flags: 4, offset: 64, addr: 0x400040, size: phnum * 56, align: 8)
+    )
+  // PF_R | PF_X for the headers and the text; PF_R | PF_W for the data.
+  pushSegment(mut out, load(5, 0, 0x400000, l.text_offset + l.text_size, machine.page))
+  data_span = data_end - l.data_offset
+  if data_span < 0 or data_span > 4295032832:
+    return ElfError(message: "the data and the unwind tables are 4 GiB or more")
+  pushSegment(mut out, load(6, l.data_offset, l.data_addr, data_span, machine.page))
+  if thread is Segment: pushSegment(mut out, thread)
+  // PT_GNU_STACK, PF_R | PF_W: the stack is not executable. GNU ld gives
+  // it no offset, address or size, and an alignment of 16.
+  pushSegment(mut out, Segment(kind: 0x6474e551, flags: 6, offset: 0, addr: 0, size: 0, align: 16))
+  padTo(mut out, l.text_offset)
+  now out.append(text)
+  padTo(mut out, l.data_offset)
+  now out.append(data)
+  if unwind is Unwind:
+    padTo(mut out, frame_offset)
+    now out.append(unwind.frame)
+    padTo(mut out, hdr_offset)
+    now out.append(unwind.hdr)
+  now out.append(names)
+  padTo(mut out, sections_offset)
+  pushSection(mut out, Section(name: 0, kind: 0, flags: 0, addr: 0, offset: 0, size: 0, align: 0))
+  for section in loaded:
+    pushSection(mut out, section)
+  // .shstrtab: SHT_STRTAB.
+  pushSection(
+    mut out
+    Section(
+      name: 13
+      kind: 3
+      flags: 0
+      addr: 0
+      offset: names_offset
+      size: names.length()
+      align: 1
+    )
+  )
+  out
+
+// A file offset or size this package reads back from an executable it
+// wrote: below 4 GiB, as every one it writes is.
+type Offset = int in 0..4294967295
+
+// The little-endian 64-bit word at byte `at` of `image`, or null where it
+// lies outside or is 4 GiB or more.
+fn offsetAt(image: Bytes, at: int) -> Offset | null:
+  low = image.u32Le(at) ?: return null
+  high = image.u32Le(at.add(4, saturate)) ?: return null
+  if high != 0: return null
+  int(low)
+
+// The 16-bit field at byte `at` of `image`, or null where it lies outside.
+fn fieldAt(image: Bytes, at: int) -> int in 0..65535 | null:
+  field = image.u16Le(at) ?: return null
+  int(field)
+
+// `image`, an executable that `executableWith` wrote, with `region` as a
+// section `name` after its loaded segments: in no PT_LOAD, so the loader
+// never maps it, and named in the section headers, so readelf, objdump and
+// lsc2 (compiler/lsc2/home.lsc) find it. A release lsc2 carries its own
+// files there, `.lsc_home`. The file is `image` up to its section-name
+// table, then zeros to 16 bytes and `region`, then the table with `name`
+// added, zeros to 8 bytes, and the section headers: `image`'s, then
+// `name`'s, SHT_PROGBITS with no flags and no address, then the table's,
+// which stays the last (`e_shstrndx`). Every byte the loader maps keeps
+// its place, and its value but for the ELF header's `e_shoff`, `e_shnum`
+// and `e_shstrndx`, which no loader reads, so the program runs as `image`
+// does. An image that already has a section `name`, or that is not laid
+// out as `executableWith` lays one out, is an error.
+pub fn withSection(image: Bytes, name: str, region: Bytes) -> Bytes | ElfError:
+  bad = ElfError(message: "the executable is not one compiler/elf wrote")
+  magic = image.slice(0, 4) ?: return bad
+  if magic != Bytes([0x7f, 0x45, 0x4c, 0x46]): return bad
+  phoff = offsetAt(image, 0x20) ?: return bad
+  shoff = offsetAt(image, 0x28) ?: return bad
+  phnum = fieldAt(image, 0x38) ?: return bad
+  shnum = fieldAt(image, 0x3c) ?: return bad
+  strndx = fieldAt(image, 0x3e) ?: return bad
+  // The section-name table is the last section, and the section headers
+  // end the file.
+  if shnum < 2 or shnum > 64 or strndx != shnum - 1:
+    return bad
+  if shoff + shnum * 64 != image.length(): return bad
+  table = shoff + strndx * 64
+  names_offset = offsetAt(image, table + 0x18) ?: return bad
+  names_size = offsetAt(image, table + 0x20) ?: return bad
+  if names_offset + names_size > shoff: return bad
+  // Every loaded segment ends before the table.
+  let i = 0
+  while i < phnum:
+    at = phoff + i * 56
+    kind = image.u32Le(at) ?: return bad
+    if kind == 1:
+      offset = offsetAt(image, at + 8) ?: return bad
+      size = offsetAt(image, at + 32) ?: return bad
+      if offset + size > names_offset: return bad
+    now i = i + 1
+  names = image.slice(names_offset, names_offset + names_size) ?: return bad
+  mut wanted = name.bytes()
+  now wanted.push(0)
+  now i = 0
+  while i < shnum:
+    named = image.u32Le(shoff + i * 64) ?: return bad
+    if names.slice(int(named), int(named) + wanted.length()) == wanted:
+      return ElfError(message: f'the executable already has a section `${name}`')
+    now i = i + 1
+  if region.length() > 0x7fffffff: return ElfError(message: "the section is 2 GiB or more")
+  region_offset = (names_offset + 15) / 16 * 16
+  new_names = names + wanted
+  new_names_offset = region_offset + region.length()
+  new_shoff = align8(new_names_offset + new_names.length())
+  if new_shoff > 4294967295: return ElfError(message: "the executable would be 4 GiB or more")
+  mut out = Bytes.withCapacity(new_shoff + (shnum + 1) * 64)
+  now out.append(image.slice(0, 0x28) ?: return bad)
+  now out.pushU64Le(uint64(new_shoff))  // e_shoff
+  now out.append(image.slice(0x30, 0x3c) ?: return bad)
+  now out.pushU16Le(uint16(shnum + 1))  // e_shnum
+  now out.pushU16Le(uint16(shnum))  // e_shstrndx: the table, one later
+  now out.append(image.slice(0x40, names_offset) ?: return bad)
+  padTo(mut out, region_offset)
+  now out.append(region)
+  now out.append(new_names)
+  padTo(mut out, new_shoff)
+  // The section headers before the table's, as they were.
+  now out.append(image.slice(shoff, table) ?: return bad)
+  // `name`: SHT_PROGBITS, not SHF_ALLOC, so nothing maps it.
+  pushSection(
+    mut out
+    Section(
+      name: uint32(names_size)
+      kind: 1
+      flags: 0
+      addr: 0
+      offset: region_offset
+      size: region.length()
+      align: 16
+    )
+  )
+  // The table's, at its new place and size.
+  now out.append(image.slice(table, table + 0x18) ?: return bad)
+  now out.pushU64Le(uint64(new_names_offset))
+  now out.pushU64Le(uint64(new_names.length()))
+  now out.append(image.slice(table + 0x28, table + 64) ?: return bad)
+  out
+
+// A function in the text, for a symbol table (`withSymbols`): its name,
+// and its first byte and its size, in bytes from the text's start.
+pub struct Symbol:
+  name: str
+  offset: int
+  size: int
+
+// One section header, as `pushSection` writes one, with its `sh_link`,
+// `sh_info` and `sh_entsize`.
+fn pushLinked(mut out: Bytes, s: Section, link: uint32, info: uint32, entsize: uint64):
+  now out.pushU32Le(s.name)
+  now out.pushU32Le(s.kind)
+  now out.pushU64Le(s.flags)
+  now out.pushU64Le(uint64(s.addr))
+  now out.pushU64Le(uint64(s.offset))
+  now out.pushU64Le(uint64(s.size))
+  now out.pushU32Le(link)
+  now out.pushU32Le(info)
+  now out.pushU64Le(s.align)
+  now out.pushU64Le(entsize)
+
+// `image`, an executable that `executableWith` wrote, with a symbol table
+// of `symbols`, each a local STT_FUNC in `.text` (section 1) at the text's
+// address and its offset, so readelf lists each and llvm-objdump names
+// and disassembles each one from its first byte. lsc2 writes one under
+// `--no-traps` or `--symbols` (compiler/lsc2/no_traps.lsc), and a test
+// scans each function's bytes from it (tests/compiler_lsc2_no_traps.rs). As in
+// `withSection`, the table goes after the loaded segments, in no PT_LOAD:
+// the file is `image` up to its section-name table, then zeros to 8 bytes,
+// `.symtab`, `.strtab` and the name table with their two names added,
+// zeros to 8 bytes, and the section headers: `image`'s, then `.symtab`'s
+// and `.strtab`'s, then the name table's, which stays the last
+// (`e_shstrndx`). Every byte the loader maps keeps its place, and its
+// value but for the ELF header's `e_shoff`, `e_shnum` and `e_shstrndx`,
+// which no loader reads, so the program runs as `image` does. A symbol
+// outside the text, or an image not laid out as `executableWith` lays one
+// out, is an error.
+pub fn withSymbols(image: Bytes, symbols: List<Symbol>) -> Bytes | ElfError:
+  bad = ElfError(message: "the executable is not one compiler/elf wrote")
+  magic = image.slice(0, 4) ?: return bad
+  if magic != Bytes([0x7f, 0x45, 0x4c, 0x46]): return bad
+  shoff = offsetAt(image, 0x28) ?: return bad
+  shnum = fieldAt(image, 0x3c) ?: return bad
+  strndx = fieldAt(image, 0x3e) ?: return bad
+  // The null section, `.text` and the name table at least, and two more
+  // to come.
+  if shnum < 3 or shnum > 62 or strndx != shnum - 1:
+    return bad
+  if shoff + shnum * 64 != image.length(): return bad
+  // `.text`, section 1: SHT_PROGBITS with SHF_EXECINSTR.
+  text = shoff + 64
+  text_kind = image.u32Le(text + 4) ?: return bad
+  text_flags = offsetAt(image, text + 8) ?: return bad
+  text_addr = offsetAt(image, text + 0x10) ?: return bad
+  text_size = offsetAt(image, text + 0x20) ?: return bad
+  if text_kind != 1 or text_flags.bitAnd(4) == 0: return bad
+  table = shoff + strndx * 64
+  names_offset = offsetAt(image, table + 0x18) ?: return bad
+  names_size = offsetAt(image, table + 0x20) ?: return bad
+  if names_offset + names_size > shoff or names_size > 65535: return bad
+  names = image.slice(names_offset, names_offset + names_size) ?: return bad
+  // The symbols, after the null one, and their names, after an empty one.
+  mut strings = Bytes.withCapacity(4096)
+  now strings.push(0)
+  mut entries = Bytes.withCapacity(4096)
+  padTo(mut entries, 24)
+  for symbol in symbols:
+    end = symbol.offset.add(symbol.size, saturate)
+    if symbol.offset < 0 or symbol.size < 0 or end > text_size:
+      return ElfError(message: f'the symbol `${symbol.name}` lies outside the text')
+    name = (
+      strings.length().to(uint32, checked)
+      ?: return ElfError(message: "the symbol names are 4 GiB or more")
+    )
+    value = text_addr.add(symbol.offset, saturate).to(uint64, checked) ?: return bad
+    now entries.pushU32Le(name)  // st_name
+    now entries.push(2)  // st_info: STB_LOCAL, STT_FUNC
+    now entries.push(0)  // st_other
+    now entries.pushU16Le(1)  // st_shndx: .text
+    now entries.pushU64Le(value)  // st_value
+    now entries.pushU64Le(uint64(symbol.size))  // st_size
+    now strings.append(symbol.name.bytes())
+    now strings.push(0)
+  if entries.length() > 0x7fffffff or strings.length() > 0x7fffffff:
+    return ElfError(message: "the symbol table is 2 GiB or more")
+  // sh_info: one past the last local symbol, the null one counted.
+  locals = symbols.length().add(1, saturate).to(uint32, checked) ?: return bad
+  symtab_offset = (names_offset + 7) / 8 * 8
+  strtab_offset = symtab_offset + entries.length()
+  new_names_offset = strtab_offset + strings.length()
+  mut added = ".symtab".bytes()
+  now added.push(0)
+  now added.append(".strtab".bytes())
+  now added.push(0)
+  new_names = names + added
+  new_shoff = align8(new_names_offset + new_names.length())
+  if new_shoff > 4294967295: return ElfError(message: "the executable would be 4 GiB or more")
+  mut out = Bytes.withCapacity(new_shoff + (shnum + 2) * 64)
+  now out.append(image.slice(0, 0x28) ?: return bad)
+  now out.pushU64Le(uint64(new_shoff))  // e_shoff
+  now out.append(image.slice(0x30, 0x3c) ?: return bad)
+  now out.pushU16Le(uint16(shnum + 2))  // e_shnum
+  now out.pushU16Le(uint16(shnum + 1))  // e_shstrndx: the table, two later
+  now out.append(image.slice(0x40, names_offset) ?: return bad)
+  padTo(mut out, symtab_offset)
+  now out.append(entries)
+  now out.append(strings)
+  now out.append(new_names)
+  padTo(mut out, new_shoff)
+  // The section headers before the table's, as they were.
+  now out.append(image.slice(shoff, table) ?: return bad)
+  // `.symtab`: SHT_SYMTAB, 24 bytes a symbol, whose names are in
+  // `.strtab`, the next section.
+  pushLinked(
+    mut out
+    Section(
+      name: uint32(names_size)
+      kind: 2
+      flags: 0
+      addr: 0
+      offset: symtab_offset
+      size: entries.length()
+      align: 8
+    )
+    uint32(shnum)
+    locals
+    24
+  )
+  // `.strtab`: SHT_STRTAB.
+  pushSection(
+    mut out
+    Section(
+      name: uint32(names_size + 8)
+      kind: 3
+      flags: 0
+      addr: 0
+      offset: strtab_offset
+      size: strings.length()
+      align: 1
+    )
+  )
+  // The table's, at its new place and size.
+  now out.append(image.slice(table, table + 0x18) ?: return bad)
+  now out.pushU64Le(uint64(new_names_offset))
+  now out.pushU64Le(uint64(new_names.length()))
+  now out.append(image.slice(table + 0x28, table + 64) ?: return bad)
+  out

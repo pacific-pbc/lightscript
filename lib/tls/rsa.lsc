@@ -1,0 +1,277 @@
+// RSA signature checks for TLS 1.3 (docs/l8-tls.md, part 6a): RSASSA-PSS
+// with SHA-256 and MGF1-SHA-256, the CertificateVerify scheme
+// rsa_pss_rsae_sha256 (RFC 8446, section 4.2.3), and RSASSA-PKCS1-v1_5
+// with SHA-256, SHA-384 and SHA-512, which signs certificates (RFC 8017,
+// sections 8.1.2 and 8.2.2). The keys are a certificate's
+// SubjectPublicKeyInfo, rsaEncryption (RFC 3279, section 2.3.1), read as
+// DER and nothing looser.
+//
+// The policy, for every key and every check:
+//
+// 1. the modulus has 2048 to 4096 bits, and is odd;
+// 2. the exponent is odd, at least 3 and below 2^33, as ring and BoringSSL
+//    require: a check costs a squaring for each bit of the exponent, and
+//    a multiplication for each set bit, so with e = 65537 one RSA-4096
+//    check takes near 0.8 ms natively and 72 ms on node, and the worst
+//    the bound lets in, e = 2^33 - 1, about 3.5 times that: near 0.25 s
+//    on node for RSA-4096, when idle (docs/l8-tls.md measures them).
+//    Part 5's budget of 100 signature checks for one chain is sized from
+//    the native figure; on node, a chain built to use the whole budget
+//    with such keys could take about 25 s (docs/l8-tls.md, Risks);
+// 3. a signature has exactly the modulus's length in bytes, and its value
+//    is below the modulus (RFC 8017, 5.2.2 and 8.2.2).
+//
+// PKCS#1 v1.5 checks by encoding: it builds the one EM that RFC 8017's
+// EMSA-PKCS1-v1_5 gives for the message, and compares it with the
+// signature's, byte for byte. It never reads the padding. The DigestInfo
+// is the one with NULL parameters (RFC 8017, 9.2, note 1), so a signature
+// that leaves them out is refused. Every input here is public, so nothing
+// here needs constant time.
+import bigint
+
+// The fewest and most bits a key's modulus may have.
+fn rsaMinBits() -> int:
+  2048
+
+fn rsaMaxBits() -> int:
+  4096
+
+// An RSA public key (RFC 8017, 3.1) that meets the policy above.
+pub struct RsaPublicKey:
+  modulus: bigint.BigInt
+  exponent: bigint.BigInt
+  // The modulus's bits, 2048 to 4096.
+  bits: int in 0..4096
+  // The modulus's length in bytes, k in RFC 8017.
+  size: int in 0..512
+
+// The RSA key of a certificate's SubjectPublicKeyInfo, in DER: an
+// AlgorithmIdentifier of rsaEncryption with NULL parameters, and a BIT
+// STRING that holds RSAPublicKey (RFC 8017, A.1.1). A key that is not DER,
+// not RSA, or outside the policy is TlsError bad_certificate (42).
+pub fn rsaPublicKey(spki: Bytes) -> RsaPublicKey | TlsError:
+  rsaPublicKeyWithin(spki, rsaMinBits())
+
+// Whether `signature` is `key`'s signature of `message` under the TLS
+// SignatureScheme `scheme` (RFC 8446, 4.2.3): rsa_pkcs1_sha256 (0x0401),
+// rsa_pkcs1_sha384 (0x0501), rsa_pkcs1_sha512 (0x0601) or
+// rsa_pss_rsae_sha256 (0x0804). Any other scheme, or a key outside the
+// policy, is false. It takes every one of them, so the caller says which
+// may sign what: rsa_pkcs1_* signs certificates only, and a
+// CertificateVerify takes only 0x0804 (RFC 8446, section 4.4.3).
+// signature.lsc's `verifyCertificateVerify`, which lsc/tls_client calls,
+// enforces it.
+pub fn verifyRsa(key: RsaPublicKey, scheme: int, message: Bytes, signature: Bytes) -> bool:
+  rsaVerifyWithin(key, scheme, message, signature, rsaMinBits())
+
+// `rsaPublicKey` with a modulus of `min_bits` or more. Only the public
+// function above, with 2048, and tests/l8_tls.rs's test-only entry, with
+// 1024 for RFC 8448's key, call it.
+fn rsaPublicKeyWithin(spki: Bytes, min_bits: int) -> RsaPublicKey | TlsError:
+  end = spki.length()
+  (body, body_end) = rsaDerElement(spki, 0, end, 0x30)!
+  if body_end != end: return rsaRefused("bytes after the SubjectPublicKeyInfo")
+  (alg, alg_end) = rsaDerElement(spki, body, body_end, 0x30)!
+  if (spki.slice(body, alg_end) ?: Bytes.withCapacity(0)) != rsaEncryptionAlgorithm():
+    return rsaRefused("the key is not rsaEncryption with NULL parameters")
+  (bit_string, bit_string_end) = rsaDerElement(spki, alg_end, body_end, 0x03)!
+  if bit_string_end != body_end: return rsaRefused("bytes after the subjectPublicKey")
+  // A BIT STRING's first byte counts the unused bits of its last byte.
+  if bit_string >= bit_string_end or spki.get(bit_string) != uint8(0):
+    return rsaRefused("the subjectPublicKey has unused bits")
+  (key, key_end) = rsaDerElement(spki, bit_string.add(1, saturate), bit_string_end, 0x30)!
+  if key_end != bit_string_end: return rsaRefused("bytes after the RSAPublicKey")
+  (n_at, n_end) = rsaDerElement(spki, key, key_end, 0x02)!
+  (e_at, e_end) = rsaDerElement(spki, n_end, key_end, 0x02)!
+  if e_end != key_end: return rsaRefused("bytes after the publicExponent")
+  modulus = rsaDerPositive(spki, n_at, n_end)!
+  exponent = rsaDerPositive(spki, e_at, e_end)!
+  bits = modulus.bitLength()
+  size = modulus.byteLength()
+  if bits < 0 or bits > 4096 or size < 0 or size > 512:
+    return rsaRefused(f'the modulus has ${bits} bits: ${min_bits} to ${rsaMaxBits()} are allowed')
+  made = RsaPublicKey(modulus: modulus, exponent: exponent, bits: bits, size: size)
+  why = rsaKeyRefusal(made, min_bits)
+  if why is str: return rsaRefused(why)
+  made
+
+// `verifyRsa` for a key whose modulus has `min_bits` or more.
+fn rsaVerifyWithin(
+  key: RsaPublicKey
+  scheme: int
+  message: Bytes
+  signature: Bytes
+  min_bits: int
+) -> bool:
+  if rsaKeyRefusal(key, min_bits) is str: return false
+  if scheme == 0x0804: return rsaPssSha256(key, message, signature)
+  prefix = rsaDigestInfo(scheme) ?: return false
+  em = rsaPublicOp(key, signature) ?: return false
+  em == rsaPkcs1Encoding(key.size, prefix, rsaHash(scheme, message))
+
+// Why `key` is outside the policy, or null.
+fn rsaKeyRefusal(key: RsaPublicKey, min_bits: int) -> str | null:
+  bits = key.modulus.bitLength()
+  if bits < min_bits or bits > rsaMaxBits():
+    return f'the modulus has ${bits} bits: ${min_bits} to ${rsaMaxBits()} are allowed'
+  if key.modulus.sign() <= 0 or not key.modulus.isOdd(): return "the modulus is not odd"
+  if bits != key.bits or key.size != key.modulus.byteLength():
+    return "the key's sizes do not match its modulus"
+  e = key.exponent
+  if e.sign() <= 0 or not e.isOdd() or e.bitLength() < 2 or e.bitLength() > 33:
+    return "the exponent must be odd, at least 3 and below 2^33"
+  null
+
+// RSAVP1 (RFC 8017, 5.2.2) of a signature of exactly k bytes whose value
+// is below the modulus, as k bytes: s^e mod n. Null for a signature that
+// is not one.
+fn rsaPublicOp(key: RsaPublicKey, signature: Bytes) -> Bytes | null:
+  if signature.length() != key.size: return null
+  s = bigint.fromBytes(signature)
+  if s.compare(key.modulus) >= 0: return null
+  m = s.modPow(key.exponent, key.modulus)
+  if m is bigint.BigIntError: return null
+  out = m.toBytes(key.size)
+  if out is bigint.BigIntError: return null
+  out
+
+// The DER DigestInfo of RFC 8017, 9.2, note 1, before the hash, for a
+// PKCS#1 v1.5 scheme, or null.
+fn rsaDigestInfo(scheme: int) -> Bytes | null:
+  if scheme == 0x0401: return Bytes.fromHex("3031300d060960864801650304020105000420")
+  if scheme == 0x0501: return Bytes.fromHex("3041300d060960864801650304020205000430")
+  if scheme == 0x0601: return Bytes.fromHex("3051300d060960864801650304020305000440")
+  null
+
+// The hash of `message` that `scheme` names.
+fn rsaHash(scheme: int, message: Bytes) -> Bytes:
+  if scheme == 0x0501: return hash.sha384(message).finish()
+  if scheme == 0x0601: return hash.sha512(message).finish()
+  hash.sha256(message).finish()
+
+// EMSA-PKCS1-v1_5 (RFC 8017, 9.2) in `k` bytes: 00 01, then FF bytes, 00,
+// the DigestInfo prefix and the hash. A key of 2048 bits or more leaves
+// far more than the 8 FF bytes the RFC asks for.
+fn rsaPkcs1Encoding(k: int, prefix: Bytes, digest: Bytes) -> Bytes:
+  mut out = Bytes.withCapacity(k)
+  now out.push(uint8(0))
+  now out.push(uint8(1))
+  fill = k.sub(prefix.length(), saturate).sub(digest.length(), saturate).sub(3, saturate)
+  let i = 0
+  while i < fill:
+    now out.push(uint8(0xff))
+    now i = i + 1
+  now out.push(uint8(0))
+  now out.append(prefix)
+  now out.append(digest)
+  out
+
+// EMSA-PSS-VERIFY (RFC 8017, 9.1.2) with SHA-256, MGF1-SHA-256 and a salt
+// of 32 bytes, as rsa_pss_rsae_sha256 has it (RFC 8446, 4.2.3).
+fn rsaPssSha256(key: RsaPublicKey, message: Bytes, signature: Bytes) -> bool:
+  m = rsaPublicOp(key, signature) ?: return false
+  em_bits = key.bits - 1
+  em_len = (em_bits + 7) / 8
+  // emLen is k, or k - 1 when the modulus's bits are one past a whole
+  // byte; then m's top byte must be zero, as I2OSP(m, emLen) requires.
+  skip = key.size - em_len
+  if skip < 0 or skip > 1: return false
+  if skip == 1 and m.get(0) != uint8(0): return false
+  em = m.slice(skip, m.length()) ?: return false
+  h_len = 32
+  s_len = 32
+  if em_len < h_len + s_len + 2 or em.length() != em_len: return false
+  if em.get(em_len - 1) != uint8(0xbc): return false
+  db_len = em_len - h_len - 1
+  masked = em.slice(0, db_len) ?: return false
+  h = em.slice(db_len, em_len - 1) ?: return false
+  // The top 8 * emLen - emBits bits of the encoding are zero.
+  zero_bits = int32((8 * em_len - em_bits).max(0).min(7))
+  top = masked.get(0) ?: return false
+  if zero_bits > int32(0) and top.shiftRight(int32(8) - zero_bits) != uint8(0): return false
+  mask = rsaMgf1Sha256(h, db_len)
+  mut db = Bytes.withCapacity(db_len)
+  let i = 0
+  while i < db_len:
+    now db.push((masked.get(i) ?: uint8(0)).bitXor(mask.get(i) ?: uint8(0)))
+    now i = i + 1
+  first = (db.get(0) ?: uint8(0)).bitAnd(uint8(0xff).shiftRight(zero_bits))
+  now db.set(0, first)
+  // DB is PS, zero bytes, then 01 and the salt.
+  ps_len = em_len - h_len - s_len - 2
+  let j = 0
+  while j < ps_len:
+    if db.get(j) != uint8(0): return false
+    now j = j + 1
+  if db.get(ps_len) != uint8(1): return false
+  salt = db.slice(db_len - s_len, db_len) ?: return false
+  mut prime = Bytes.withCapacity(8 + h_len + s_len)
+  let z = 0
+  while z < 8:
+    now prime.push(uint8(0))
+    now z = z + 1
+  now prime.append(hash.sha256(message).finish())
+  now prime.append(salt)
+  hash.sha256(prime).finish() == h
+
+// MGF1 with SHA-256 (RFC 8017, B.2.1): `length` bytes from `seed`.
+fn rsaMgf1Sha256(seed: Bytes, length: int in 0..512) -> Bytes:
+  mut out = Bytes.withCapacity(length + 32)
+  let counter: uint32 = 0
+  while out.length() < length and counter < 0xffffffff:
+    mut block = hash.sha256(seed)
+    now block.update(Bytes.fromU32Be(counter))
+    now out.append(block.finish())
+    now counter = counter + 1
+  out.slice(0, length) ?: out
+
+// rsaEncryption's AlgorithmIdentifier, whole: SEQUENCE { OID
+// 1.2.840.113549.1.1.1, NULL }.
+fn rsaEncryptionAlgorithm() -> Bytes:
+  Bytes.fromHex("300d06092a864886f70d0101010500") ?: Bytes.withCapacity(0)
+
+// A refused key: bad_certificate (42).
+fn rsaRefused(message: str) -> TlsError:
+  TlsError(alert: 42, message: "RSA key: " + message)
+
+// The DER element of `b` at `at`, which ends by `end`, with the tag `tag`:
+// the offsets where its contents start and end. A length takes one, two
+// or three bytes and is minimal (X.690, 10.1); the indefinite form, and
+// a length past `end`, are refused. A key of 4096 bits needs no element
+// of 64 KiB, so a fourth length byte is refused too.
+fn rsaDerElement(b: Bytes, at: int, end: int, tag: int) -> (int, int) | TlsError:
+  if at < 0 or end > b.length() or at.add(2, saturate) > end:
+    return rsaRefused("the DER ends early")
+  if int(b.get(at) ?: uint8(0)) != tag: return rsaRefused(f'expected DER tag ${tag}')
+  first = int(b.get(at.add(1, saturate)) ?: uint8(0))
+  let length = 0
+  let start = at.add(2, saturate)
+  if first < 0x80:
+    now length = first
+  elif first == 0x81:
+    now length = int(b.get(at.add(2, saturate)) ?: uint8(0))
+    if length < 0x80: return rsaRefused("a DER length is not minimal")
+    now start = at.add(3, saturate)
+  elif first == 0x82:
+    high = int(b.get(at.add(2, saturate)) ?: uint8(0))
+    low = int(b.get(at.add(3, saturate)) ?: uint8(0))
+    now length = high * 256 + low
+    if length < 0x100: return rsaRefused("a DER length is not minimal")
+    now start = at.add(4, saturate)
+  else:
+    return rsaRefused("a DER length is indefinite or too long")
+  stop = start.add(length, saturate)
+  if stop > end: return rsaRefused("the DER ends early")
+  (start, stop)
+
+// The INTEGER contents of `b` from `at` to `end`, which must be positive
+// and minimal: no leading 00 byte unless the next byte's top bit is set,
+// and no top bit set in the first byte, which would make it negative.
+fn rsaDerPositive(b: Bytes, at: int, end: int) -> bigint.BigInt | TlsError:
+  if at >= end: return rsaRefused("an INTEGER is empty")
+  first = b.get(at) ?: uint8(0)
+  if first >= uint8(0x80): return rsaRefused("an INTEGER is negative")
+  if first == uint8(0) and at.add(1, saturate) < end:
+    next = b.get(at.add(1, saturate)) ?: uint8(0)
+    if next < uint8(0x80): return rsaRefused("an INTEGER is not minimal")
+  bigint.fromBytes(b.slice(at, end) ?: Bytes.withCapacity(0))

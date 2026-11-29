@@ -1,0 +1,862 @@
+// The dispatcher of the standard's section 4.2, for the stdio surface: the
+// `catalog`, `call_read`, `call_sensitive` and `call_write` tools, typed
+// problems (section 4.4), idempotency keys, and the fields of each call's
+// log record (section 5).
+
+import json
+
+// One problem. `got` is the JSON type that arrived, never the value; an
+// `unknown_field` problem has none.
+pub struct Problem:
+  path: str
+  catalog: str
+  code: str
+  expected: str
+  got: str
+  hint: str
+
+fn problemJson(p: Problem) -> str:
+  mut parts: List<str> = [jkv("path", jq(p.path))]
+  if p.catalog != "": now parts.push(jkv("catalog", jq(p.catalog)))
+  now parts.push(jkv("code", jq(p.code)))
+  now parts.push(jkv("expected", jq(p.expected)))
+  if p.got != "": now parts.push(jkv("got", jq(p.got)))
+  if p.hint != "": now parts.push(jkv("hint", jq(p.hint)))
+  jobj(parts)
+
+pub fn problemLimit() -> int:
+  100
+
+// An RFC 9457 problem document with the standard's `operation` and
+// `problems` members.
+pub fn problemDoc(
+  slug: str
+  title: str
+  status: int
+  operation: str
+  problems: List<Problem>
+  extra: str
+) -> str:
+  mut items: List<str> = []
+  let count = 0
+  for p in problems:
+    if count < problemLimit(): now items.push(problemJson(p))
+    now count = count.add(1, saturate)
+  mut parts: List<str> = [
+    jkv("type", jq("https://pacific.dev/problems/" + slug))
+    jkv("title", jq(title))
+    jkv("status", status.text())
+  ]
+  if operation != "": now parts.push(jkv("operation", jq(operation)))
+  now parts.push(jkv("problems", jarr(items)))
+  if extra != "": now parts.push(extra)
+  now parts.push(jkv("more", count.sub(items.length(), saturate).atLeast(0).text()))
+  jobj(parts)
+
+// RFC 6901: `~` is `~0` and `/` is `~1` in a pointer segment.
+pub fn pointer(key: str) -> str:
+  "/" + key.replace("~", "~0").replace("/", "~1")
+
+// Near names within edit distance 2, at most 3, from a search that stops
+// after 10,000 comparisons (section 4.2 item 3.1).
+pub fn didYouMean(asked: str, candidates: List<str>) -> List<str>:
+  mut out: List<str> = []
+  if asked.length() > 128: return out
+  let comparisons = 0
+  for candidate in candidates:
+    if comparisons >= 10000 or out.length() >= 3: break
+    now comparisons = comparisons.add(1, saturate)
+    if candidate.length().sub(asked.length(), saturate).absInt() > 2: continue
+    if editDistance(asked, candidate) <= 2: now out.push(candidate)
+  out
+
+pub fn nearHint(asked: str, candidates: List<str>, otherwise: str) -> str:
+  near = didYouMean(asked, candidates)
+  first = near.get(0) ?: return otherwise
+  "Did you mean `" + first + "`?"
+
+// What one call adds to its log record (section 5.1). Absent values are
+// empty strings and lists.
+pub struct Record:
+  op: str
+  asked: str
+  outcome: str
+  error_type: str
+  problems: List<str>
+  shape: List<str>
+  unknown: List<str>
+  validate_only: bool
+  cost: int
+  page: str
+  catalog_read: str
+
+pub fn emptyRecord() -> Record:
+  Record(
+    op: "unknown"
+    asked: ""
+    outcome: "ok"
+    error_type: ""
+    problems: []
+    shape: []
+    unknown: []
+    validate_only: false
+    cost: 1
+    page: ""
+    catalog_read: ""
+  )
+
+pub struct CallResult:
+  structured: str
+  is_error: bool
+  record: Record
+
+fn problemRecords(problems: List<Problem>) -> List<str>:
+  mut out: List<str> = []
+  for p in problems:
+    if out.length() >= problemLimit(): break
+    mut parts: List<str> = []
+    if p.catalog != "": now parts.push(jkv("catalog", jq(p.catalog)))
+    now parts.push(jkv("code", jq(p.code)))
+    now out.push(jobj(parts))
+  out
+
+pub fn failed(structured: str, record: Record, problems: List<Problem>) -> CallResult:
+  CallResult(
+    structured: structured
+    is_error: true
+    record: Record(
+      op: record.op
+      asked: record.asked
+      outcome: "problem"
+      error_type: ""
+      problems: problemRecords(problems)
+      shape: record.shape
+      unknown: record.unknown
+      validate_only: record.validate_only
+      cost: record.cost
+      page: ""
+      catalog_read: ""
+    )
+  )
+
+pub fn invalid(operation: str, problems: List<Problem>, record: Record) -> CallResult:
+  failed(
+    problemDoc("invalid-request", "Invalid request", 422, operation, problems, "")
+    record
+    problems
+  )
+
+// The shape of an argument object (section 5.2 item 3): each JSON Pointer
+// with its JSON type. Known field names stay; any other name is `(other)`;
+// list indices and keys below a known field are `*` and `(other)`. The set
+// is deduplicated as it is built, so it shows no count. The walk is
+// bounded: at most `shapeItemLimit()` items of each container and
+// `shapeNodeLimit()` nodes in all, to a depth of 16.
+fn shapeItemLimit() -> int:
+  64
+
+fn shapeNodeLimit() -> int:
+  1024
+
+pub struct Shape:
+  shape: List<str>
+  unknown: List<str>
+
+// `unknown` holds an unknown name only if it matches `[a-z][a-z0-9_]{0,39}`
+// and is within edit distance 2 of a known field (section 5.2 item 4). The
+// second test, five distinct principals, can never pass on stdio, where
+// there is one principal. Only the first `shapeItemLimit()` unknown names
+// are tested; the rest are `(other)`.
+pub fn shapeOf(doc: json.Doc, node: int | null, known: List<str>) -> Shape:
+  mut seen = Map<str, bool>()
+  mut unknown = Map<str, bool>()
+  // The containers still to walk, below known fields: node, pointer, depth.
+  mut stack_nodes: List<int> = []
+  mut stack_at: List<str> = []
+  mut stack_depth: List<int> = []
+  let tested = 0
+  if node is int:
+    if doc.kind(node) == "object":
+      keys = doc.keys(node)
+      items = doc.items(node)
+      let i = 0
+      while i < keys.length() and i < items.length():
+        key = keys[i]
+        item = items[i]
+        now i = i.add(1, saturate)
+        if hasText(known, key):
+          now seen[pointer(key) + ":" + doc.kind(item)] = true
+          now stack_nodes.push(item)
+          now stack_at.push(pointer(key))
+          now stack_depth.push(1)
+          continue
+        now seen["/(other):" + doc.kind(item)] = true
+        let near = false
+        if tested < shapeItemLimit():
+          now tested = tested.add(1, saturate)
+          now near = isShortWord(key) and didYouMean(key, known).length() > 0
+        now unknown[(if near: key else: "(other)")] = true
+    else:
+      now seen[":" + doc.kind(node)] = true
+  let visited = 0
+  while visited < shapeNodeLimit():
+    current = now stack_nodes.pop() ?: break
+    at = now stack_at.pop() ?: break
+    depth = now stack_depth.pop() ?: break
+    kind = doc.kind(current)
+    if depth > 16 or (kind != "list" and kind != "object"): continue
+    child_at = if kind == "list": at + "/*" else: at + "/(other)"
+    let n = 0
+    for item in doc.items(current):
+      if n >= shapeItemLimit() or visited >= shapeNodeLimit(): break
+      now n = n.add(1, saturate)
+      now visited = visited.add(1, saturate)
+      now seen[child_at + ":" + doc.kind(item)] = true
+      now stack_nodes.push(item)
+      now stack_at.push(child_at)
+      now stack_depth.push(depth.add(1, saturate))
+  Shape(shape: seen.keys().sortedBy(x => x), unknown: unknown.keys().sortedBy(x => x))
+
+pub fn fieldNames(fields: List<Field>) -> List<str>:
+  mut out: List<str> = []
+  for field in fields:
+    now out.push(field.name)
+  out
+
+// The fields of a tool's own input: an object of these names, each of one
+// JSON kind. Anything else is a problem.
+struct ToolInput:
+  problems: List<Problem>
+  strings: Map<str, str>
+  ints: Map<str, int>
+  bools: Map<str, bool>
+  args: int | null
+
+fn readToolInput(doc: json.Doc, node: int | null, tool: str, fields: List<(str, str)>) -> ToolInput:
+  mut problems: List<Problem> = []
+  mut strings = Map<str, str>()
+  mut ints = Map<str, int>()
+  mut bools = Map<str, bool>()
+  let args: int | null = null
+  mut names: List<str> = []
+  for name, _ in fields:
+    now names.push(name)
+  if node is int:
+    if doc.kind(node) != "object":
+      now problems.push(
+        Problem(
+          path: ""
+          catalog: ""
+          code: "wrong_type"
+          expected: "an object"
+          got: doc.kind(node)
+          hint: "Send the tool's arguments as a JSON object."
+        )
+      )
+    else:
+      keys = doc.keys(node)
+      items = doc.items(node)
+      let i = 0
+      while i < keys.length() and i < items.length():
+        key = keys[i]
+        item = items[i]
+        now i = i.add(1, saturate)
+        let expected = ""
+        for name, kind in fields:
+          if name == key: now expected = kind
+        if expected == "":
+          now problems.push(
+            Problem(
+              path: pointer(key)
+              catalog: ""
+              code: "unknown_field"
+              expected: "no field of this name"
+              got: ""
+              hint: if problems.length() < problemLimit():
+                nearHint(key, names, "The fields of `" + tool + "` are in its inputSchema.")
+              else:
+                "The fields of `" + tool + "` are in its inputSchema."
+            )
+          )
+          continue
+        got = doc.kind(item)
+        if expected == "object":
+          now args = item
+          continue
+        if expected == "string" and got == "string":
+          value = doc.string(item)
+          if value is str: now strings[key] = value
+          continue
+        if expected == "bool" and got == "bool":
+          value = doc.bool(item)
+          if value is bool: now bools[key] = value
+          continue
+        if expected == "int":
+          value = doc.int(item)
+          if value is int:
+            now ints[key] = value
+            continue
+        words = if:
+          | expected == "int": "an integer"
+          | expected == "bool": "true or false"
+          | else: "a string"
+        now problems.push(
+          Problem(
+            path: pointer(key)
+            catalog: ""
+            code: "wrong_type"
+            expected: words
+            got: got
+            hint: "Send `" + key + "` as " + words + "."
+          )
+        )
+  ToolInput(problems: problems, strings: strings, ints: ints, bools: bools, args: args)
+
+fn allPaths(catalog: Catalog) -> List<str>:
+  mut out: List<str> = []
+  for path in catalog.nodes:
+    if path != "": now out.push(path)
+  out
+
+fn unknownPathResult(
+  record: Record
+  slug: str
+  title: str
+  code: str
+  expected: str
+  candidates: List<str>
+  asked: str
+  operation: str
+) -> CallResult:
+  near = didYouMean(asked, candidates)
+  hint = if near.length() > 0:
+    "Did you mean `" + (near.get(0) ?: "") + "`?"
+  else:
+    "Read `catalog` with no path for the root."
+  problems = [
+    Problem(path: "/path", catalog: "", code: code, expected: expected, got: "string", hint: hint)
+  ]
+  failed(
+    problemDoc(slug, title, 404, operation, problems, jkv("did_you_mean", jstrs(near)))
+    record
+    problems
+  )
+
+// The unknown operation name the log keeps: a near miss of a real one (a
+// typo), never other text, which may be anything the caller typed.
+fn loggedAsked(asked: str, ops: List<Op>) -> str:
+  mut op_paths: List<str> = []
+  for op in ops:
+    now op_paths.push(op.path)
+  if isPathSyntax(asked) and didYouMean(asked, op_paths).length() > 0: asked else: "(other)"
+
+// `catalog`: a budgeted read of one node (section 2.3).
+fn catalogTool(server: Server, doc: json.Doc, node: int | null) -> CallResult:
+  input = readToolInput(
+    doc
+    node
+    "catalog",
+    [("path", "string"), ("budget", "int"), ("depth", "int"), ("after", "string")]
+  )
+  shape = shapeOf(doc, node, ["path", "budget", "depth", "after"])
+  let record = emptyRecord()
+  now record = Record(
+    op: "catalog"
+    asked: ""
+    outcome: "ok"
+    error_type: ""
+    problems: []
+    shape: shape.shape
+    unknown: shape.unknown
+    validate_only: false
+    cost: 1
+    page: ""
+    catalog_read: ""
+  )
+  mut problems = input.problems
+  budget = input.ints.get("budget") ?: 2000
+  depth = input.ints.get("depth") ?: 8
+  if budget < 200 or budget > 20000:
+    now problems.push(
+      Problem(
+        path: "/budget"
+        catalog: ""
+        code: "out_of_range"
+        expected: "an integer from 200 to 20000"
+        got: "number"
+        hint: "Send a budget from 200 to 20000 tokens; 2000 is the default."
+      )
+    )
+  if depth < 1 or depth > 8:
+    now problems.push(
+      Problem(
+        path: "/depth"
+        catalog: ""
+        code: "out_of_range"
+        expected: "an integer from 1 to 8"
+        got: "number"
+        hint: "Send a depth from 1 to 8, or leave it out."
+      )
+    )
+  raw_path = input.strings.get("path") ?: ""
+  path = stripAlias(raw_path)
+  if path != "" and not isPathSyntax(path):
+    now problems.push(
+      Problem(
+        path: "/path"
+        catalog: ""
+        code: "invalid_path"
+        expected: "a dotted Catalog path, such as " + server.example_path
+        got: "string"
+        hint: "Use dotted names of letters, digits and `_`, at most 128 bytes."
+      )
+    )
+  if problems.length() > 0: return invalid("catalog", problems, record)
+  target = server.catalog.node(path)
+  if target is null:
+    return unknownPathResult(
+      record
+      "unknown-path"
+      "Unknown Catalog path"
+      "unknown_path"
+      "a path that catalog lists"
+      allPaths(server.catalog)
+      path
+      "catalog"
+    )
+  after = input.strings.get("after")
+  if after is str:
+    if not hasText(target.children, after):
+      problems2 = [
+        Problem(
+          path: "/after"
+          catalog: ""
+          code: "unknown_child"
+          expected: "a child path of the node read"
+          got: "string"
+          hint: "Copy `after` from the cut's `expand` call."
+        )
+      ]
+      return invalid("catalog", problems2, record)
+  rendered = renderCatalog(
+    server.catalog
+    target
+    CatalogRead(path: path, budget: budget, depth: depth, after: after)
+  )
+  read = jobj(
+    [
+      jkv("path", jq(path))
+      jkv("budget", budget.text())
+      jkv("tokens", rendered.tokens.text())
+      jkv("cuts", rendered.cuts.text())
+    ]
+  )
+  // One unit per 1,000 tokens returned, at least 1 (section 7.1 item 3).
+  cost = rendered.tokens.add(999, saturate) / 1000
+  CallResult(
+    structured: rendered.json
+    is_error: false
+    record: Record(
+      op: "catalog"
+      asked: ""
+      outcome: "ok"
+      error_type: ""
+      problems: []
+      shape: record.shape
+      unknown: record.unknown
+      validate_only: false
+      cost: cost.atLeast(1)
+      page: ""
+      catalog_read: read
+    )
+  )
+
+// A `call_read` or `call_sensitive` call that resolved to an operation and
+// came through the right tool. The app decodes `args`, checks them with
+// `checkArgs`, runs the operation, and sends `finishCall`'s line. `record`
+// holds what the call log keeps so far.
+pub struct Call:
+  id: str
+  call_id: str
+  started: int
+  now_ms: int
+  client: str
+  bytes_in: int
+  op: Op
+  doc: json.Doc
+  args: int | null
+  validate_only: bool
+  record: Record
+
+// What `resolveCall` found: a finished result (a problem), or the op.
+struct Resolved:
+  result: CallResult | null
+  op: Op | null
+  args: int | null
+  validate_only: bool
+  record: Record
+
+fn ended(result: CallResult) -> Resolved:
+  Resolved(result: result, op: null, args: null, validate_only: false, record: result.record)
+
+// `call_read` and `call_sensitive`: resolve the path and check the tool
+// (section 4.2, items 3 to 6). Decoding and running are the app's.
+fn resolveCall(server: Server, tool: str, doc: json.Doc, node: int | null) -> Resolved:
+  input = readToolInput(
+    doc
+    node
+    tool,
+    [("path", "string"), ("args", "object"), ("validate_only", "bool")]
+  )
+  let record = emptyRecord()
+  validate_only = input.bools.get("validate_only") ?: false
+  mut problems = input.problems
+  raw = input.strings.get("path")
+  if raw is null:
+    if problems.length() == 0:
+      now problems.push(
+        Problem(
+          path: "/path"
+          catalog: ""
+          code: "missing_field"
+          expected: "an operation path, such as " + server.example_path
+          got: ""
+          hint: "Send `path`; read `catalog` for the operation paths."
+        )
+      )
+  if problems.length() > 0:
+    now record = Record(
+      op: "unknown"
+      asked: ""
+      outcome: "problem"
+      error_type: ""
+      problems: []
+      shape: []
+      unknown: []
+      validate_only: validate_only
+      cost: 1
+      page: ""
+      catalog_read: ""
+    )
+    return ended(invalid("", problems, record))
+  path = stripAlias(raw ?: "")
+  found = findOp(server.ops, path)
+  if found is null:
+    now record = Record(
+      op: "unknown"
+      asked: loggedAsked(path, server.ops)
+      outcome: "problem"
+      error_type: ""
+      problems: []
+      shape: []
+      unknown: []
+      validate_only: validate_only
+      cost: 1
+      page: ""
+      catalog_read: ""
+    )
+    mut op_paths: List<str> = []
+    for op in server.ops:
+      now op_paths.push(op.path)
+    return ended(
+      unknownPathResult(
+        record
+        "unknown-operation"
+        "Unknown operation"
+        "unknown_operation"
+        "an operation path that catalog lists"
+        op_paths
+        path
+        ""
+      )
+    )
+  op = found
+  shape = shapeOf(doc, input.args, fieldNames(op.input))
+  now record = Record(
+    op: op.path
+    asked: ""
+    outcome: "ok"
+    error_type: ""
+    problems: []
+    shape: shape.shape
+    unknown: shape.unknown
+    validate_only: validate_only
+    cost: if validate_only: 1 else: op.cost
+    page: ""
+    catalog_read: ""
+  )
+  right = toolFor(op.effects)
+  if right != tool:
+    wrong = [
+      Problem(
+        path: "/path"
+        catalog: op.path
+        code: "wrong_tool"
+        expected: "a call through " + right
+        got: ""
+        hint: "Call `" + op.path + "` with " + right + "; its effects are " + op.effects + "."
+      )
+    ]
+    return ended(
+      failed(
+        problemDoc("wrong-tool", "Wrong tool for this operation", 400, op.path, wrong, "")
+        record
+        wrong
+      )
+    )
+  Resolved(result: null, op: op, args: input.args, validate_only: validate_only, record: record)
+
+// The problem for a write call with no idempotency key, unless the
+// decoder already found one at that argument.
+fn keyProblems(call: Call, problems: List<Problem>) -> List<Problem>:
+  mut out = problems
+  if not needsKey(call.op): return out
+  if idempotencyKey(call.op, call.doc, call.args) is str: return out
+  at = "/args/" + call.op.idempotency_key
+  for p in problems:
+    if p.path == at: return out
+  now out.push(
+    Problem(
+      path: at
+      catalog: call.op.path + ".input." + call.op.idempotency_key
+      code: "missing_field"
+      expected: "a non-empty string: your key for a safe retry"
+      got: ""
+      hint: (
+        "`"
+        + call.op.path
+        + "` is not idempotent: send `"
+        + call.op.idempotency_key
+        + "`, and send the same key when you retry."
+      )
+    )
+  )
+  out
+
+// A `write` or `destructive` operation that is not idempotent needs an
+// idempotency key in its args.
+fn needsKey(op: Op) -> bool:
+  toolFor(op.effects) == "call_write" and not op.idempotent and op.idempotency_key != ""
+
+// The idempotency key in `args`, or null when it is absent or not a
+// non-empty string.
+fn idempotencyKey(op: Op, doc: json.Doc, args: int | null) -> str | null:
+  if op.idempotency_key == "": return null
+  node = args ?: return null
+  if doc.kind(node) != "object": return null
+  value = doc.getString(node, op.idempotency_key)
+  if value is str:
+    if value != "": return value
+  null
+
+// One kept result of a write call, under its operation path and key.
+pub struct Kept:
+  args: str
+  result: CallResult
+
+// The results of write calls by idempotency key, kept in memory for the
+// process lifetime (design open question 5). A host that serves write
+// operations asks `replay` before it runs a call, and `keep`s the result
+// after.
+pub struct IdempotencyStore:
+  mut kept: Map<str, Kept>
+
+  // The first result again for a repeat key with the same args, an
+  // `idempotency_conflict` problem for a repeat key with other args, or
+  // null to run the call.
+  fn replay(self, call: Call) -> CallResult | null:
+    slot = storeSlot(call) ?: return null
+    found = self.kept.get(slot) ?: return null
+    args = argsText(call)
+    if found.args == args: return found.result
+    conflict = [
+      Problem(
+        path: "/args/" + call.op.idempotency_key
+        catalog: call.op.path + ".input." + call.op.idempotency_key
+        code: "idempotency_conflict"
+        expected: "a new key, or the same args as the first call with this key"
+        got: "string"
+        hint: "This key was used with other args. Send a new key for a new request."
+      )
+    ]
+    failed(
+      problemDoc(
+        "idempotency-conflict"
+        "Idempotency key reused with other arguments"
+        409
+        call.op.path
+        conflict
+        ""
+      )
+      call.record
+      conflict
+    )
+
+  // Keeps `result` under the call's key. A problem (bad args) or a
+  // validate_only call is not kept, so a corrected retry runs.
+  fn keep(mut self, call: Call, result: CallResult):
+    if call.validate_only or result.record.outcome == "problem": return
+    slot = storeSlot(call) ?: return
+    mut kept = self.kept
+    now self.kept = Map<str, Kept>()
+    now kept[slot] = Kept(args: argsText(call), result: result)
+    now self.kept = kept
+
+pub fn idempotencyStore() -> IdempotencyStore:
+  IdempotencyStore(kept: Map<str, Kept>())
+
+fn storeSlot(call: Call) -> str | null:
+  if not needsKey(call.op): return null
+  key = idempotencyKey(call.op, call.doc, call.args) ?: return null
+  call.op.path + "\n" + key
+
+// The call's args in canonical (JCS) form, or "" when they cannot be.
+fn argsText(call: Call) -> str:
+  node = call.args ?: return ""
+  text = json.jcs(call.doc, node)
+  if text is str: text else: ""
+
+// What `checkArgs` found: a finished result (problems, or a validate_only
+// answer), or the position a cursor holds (null with no cursor).
+pub struct Checked:
+  result: CallResult | null
+  position: int | str | null
+
+// Adds the cursor's problem, if any, to the decoder's problems; then
+// answers a call with problems, or a validate_only call (section 4.2, items
+// 7 to 9). `filters` is the canonical (JCS) text of the filters that the
+// cursor binds.
+pub fn checkArgs(
+  server: Server
+  call: Call
+  problems: List<Problem>
+  cursor: str | null
+  filters: str
+) -> Checked:
+  mut arg_problems = keyProblems(call, problems)
+  let position: int | str | null = null
+  if cursor is str:
+    check = openCursor(server.key, call.op.path, filters, cursor, call.now_ms)
+    if check.code != "":
+      hint = if:
+        | check.code == "cursor_expired": "Start again without `cursor`."
+        | check.code == "cursor_mismatch":
+          "Send the same filters as the page that gave the cursor, or start again without `cursor`."
+        | else:
+          "Send next_cursor exactly as a page of this operation gave it, or start again without `cursor`."
+      now arg_problems.push(
+        Problem(
+          path: "/args/cursor"
+          catalog: call.op.path + ".input.cursor"
+          code: check.code
+          expected: "a next_cursor of this operation"
+          got: "string"
+          hint: hint
+        )
+      )
+    now position = check.position
+  if arg_problems.length() > 0:
+    return Checked(result: invalid(call.op.path, arg_problems, call.record), position: null)
+  if call.validate_only:
+    return Checked(
+      result: CallResult(structured: "{\"valid\":true}", is_error: false, record: call.record)
+      position: null
+    )
+  Checked(result: null, position: position)
+
+// A result the operation computed, as JSON text.
+pub fn okResult(call: Call, structured: str) -> CallResult:
+  CallResult(structured: structured, is_error: false, record: call.record)
+
+// An error member of the operation's result: `{"type", "reason"}`.
+pub fn errorResult(call: Call, name: str, reason: str) -> CallResult:
+  errorMember(call, name, [jkv("reason", jq(reason))])
+
+/// Where a page starts, as an operation that cuts its own pages gets it
+/// (standard, section 8.5 item 7).
+pub struct PageRequest:
+  /// The position the incoming cursor holds, as the page before gave it in
+  /// `Page.after`; null on the first page.
+  after: int | str | null
+  /// The most items the page may hold: the caller's `page_size`.
+  size: int
+
+/// One page that an operation cut itself: at most `PageRequest.size`
+/// items, and the position the next page starts after. The dispatch signs
+/// that position into `next_cursor`; the operation never sees a cursor.
+pub struct Page<T>:
+  items: List<T>
+  /// A surrogate, such as the last item's row id, never a sort key that
+  /// holds personal data; null when no item follows. The cursor is signed,
+  /// not encrypted, and A2's redaction does not apply to it: a caller can
+  /// read this value, so it holds only an id that the caller already has.
+  after: int | str | null
+
+// One page of `rows` (each a JSON value as text) from `position`, with a
+// signed next_cursor when more rows follow (section 8.5). The operation
+// returned its whole list, so the position is a row index.
+pub fn pageResult(
+  server: Server
+  call: Call
+  rows: List<str>
+  position: int | str | null
+  page_size: int
+  filters: str
+) -> CallResult:
+  let start = 0
+  if position is int: now start = position.atLeast(0)
+  if position is str:
+    return errorResult(
+      call
+      "InternalError"
+      "the cursor holds a String position, and this operation cuts no pages"
+    )
+  mut page: List<str> = []
+  let i = start
+  while i < rows.length() and page.length() < page_size:
+    now page.push(rows.get(i) ?: "")
+    now i = i.add(1, saturate)
+  let after: int | null = null
+  if i < rows.length(): now after = i
+  cutResult(server, call, page, after, page_size, filters)
+
+// A page that the operation cut itself (`Page<T>`): `rows` are its items,
+// each a JSON value as text, and `after` is the position the next page
+// starts after, or null at the end. More rows than `page_size` break the
+// promise of `page_max`, so they are an InternalError, not a long page.
+pub fn cutResult(
+  server: Server
+  call: Call
+  rows: List<str>
+  after: int | str | null
+  page_size: int
+  filters: str
+) -> CallResult:
+  if rows.length() > page_size:
+    return errorResult(call, "InternalError", "the operation returned more items than page_size")
+  let next = "null"
+  if after is int or after is str:
+    made = makeCursor(server.key, call.op.path, filters, after, call.now_ms)
+    if made is null: return errorResult(call, "CursorRefused", "the cursor cannot be encoded")
+    // A cursor is base64url text that the server made: sent unredacted.
+    now next = jqRaw(made)
+  page_record = jobj(
+    [jkv("form", jq("cursor")), jkv("size", page_size.text()), jkv("next", jbool(after != null))]
+  )
+  CallResult(
+    structured: jobj([jkv("items", jarr(rows)), jkv("next_cursor", next)])
+    is_error: false
+    record: Record(
+      op: call.op.path
+      asked: ""
+      outcome: "ok"
+      error_type: ""
+      problems: []
+      shape: call.record.shape
+      unknown: call.record.unknown
+      validate_only: false
+      cost: call.record.cost
+      page: page_record
+      catalog_read: ""
+    )
+  )

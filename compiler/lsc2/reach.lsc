@@ -1,0 +1,1243 @@
+// `--reached-only`: a native build binds, lowers and encodes only the
+// functions it reaches. `lsc test` and
+// `lsc run --dev` pass it to their build child (run.lsc, `nativeWords`), so a
+// test that imports a module of 200k lines lowers the few functions it
+// calls, not all of them: a large program's tests import such a module, and a
+// build of one held about 1.6 GiB in lower for code it never ran.
+//
+// The cut comes after the checker, which still checks every body, so every
+// type error and warning stays; before instantiate, so generic instances
+// only a dropped function called go too (build.lsc, compile.lsc). A dropped
+// function leaves `functions` and `funcs`, and nothing else: its nodes stay
+// as they are, so every walk of all the nodes (lower.lsc's `narrowsIn`,
+// `envValues`, `splitsMemory`, lower_io.lsc's `capabilityExports`) gives
+// what it gives a whole build. A program that narrows a capability only in
+// a dropped function still lowers as one that narrows, so each function's
+// carried values match the checker's `capability_passes`; blanking the
+// dropped bodies, as bare metal does (bare_check.lsc, `bareLive`), broke
+// that (a release tool's end-to-end test, Nov 21). What the checker noted
+// at a dropped function's nodes, which nothing lowers, goes from its
+// `capability_passes` and `capability_masks` (`withoutFunctions`), so
+// lower_io.lsc's `unpassedCapability` asks only after nodes it lowers.
+//
+// The walk keeps more than it must, never less: each `call` follows its
+// text and the checker's function; each method the checker's function
+// where the program has it, and otherwise every `T.m` of that name (an
+// interface's method, a bound's in a generic body). Beside `main`, the
+// roots are what the lowering reaches without a call node: each struct
+// field's default, the methods it calls by type (`equals`,
+// `hash`, `compare`, `text`, `next`, `new`), each method of an interface a
+// reached `x as I` boxes, the functions it looks up by name, and each
+// `rt.function`'s. `reachCheck` then reads what is left: a call the checker
+// resolved to a function the cut dropped is an error that names it, never a
+// call bind would leave unbound.
+//
+// A service is cut as a function is: the walk
+// reaches it where a reached node names it: its constructor `S()`, or any
+// node whose type is the service or a union that holds it (a handle passed
+// in, as a large program's function taking a `rooms: NoteRooms` handle does,
+// `S | null` with `p?.m()`, a value passed to a generic body or boxed
+// `as I`; a service implements no interface and takes no type parameter,
+// parser.lsc's `serviceDecl`); and then goes through every node under it,
+// its fields' values and its methods. The cut keeps only those services
+// in `Program.services`, so `withServices` (lower_services.lsc) makes the
+// constructor and methods of those alone. Nothing makes a service without
+// `S()`: its runner starts in its constructor (runtime/services.lsc), and
+// nothing finds one by name. A service the walk misses fails the build
+// loudly: lowering finds no label for its method (`reachedHint` names the
+// kill switches). `LSC_REACHED_SERVICES=off` (`reachedServicesWanted`)
+// turns this part alone off: every service is a root, whole, as before,
+// and the rest of the cut stays. `--reached-only`'s check (reach_check.lsc) still seeds
+// each service whole (`reachSeeds`), so every library service's methods
+// are checked as before.
+
+import codegen
+
+// The methods the lowering calls by a type's name, with no node of their
+// own: lower_equality.lsc, lower_maps.lsc, lower_order.lsc,
+// lower_interfaces.lsc (`text` in an interpolation), lower_generators.lsc
+// and lower_cancel.lsc (`next`), and a struct's `new`.
+fn reachTypeMethods() -> List<str>:
+  ["equals", "hash", "compare", "text", "next", "new"]
+
+// The functions the lowering looks up by name (lower_runtime.lsc,
+// `stackContains` and the others; lower.lsc, `main`).
+fn reachNamedRoots() -> List<str>:
+  ["main", "stackContains", "stackFreeList", "handleDrop", "removeRegister"]
+
+// The method of function name `name` (`S.m` gives `m`), or "" for a free
+// function.
+fn reachMethodOf(name: str) -> str:
+  parts = name.split(".")
+  if parts.length() < 2: return ""
+  parts.get(parts.length().sub(1, saturate)) ?: ""
+
+// The type of function name `name` (`S.m` gives `S`), or "" for a free
+// function.
+fn reachTypeOf(name: str) -> str:
+  parts = name.split(".")
+  if parts.length() < 2: return ""
+  mut kept: List<str> = []
+  let i = 0
+  while i < parts.length().sub(1, saturate):
+    now kept.push(parts.get(i) ?: "")
+    now i = i.add(1, saturate)
+  joinTexts(kept, ".")
+
+// A method node's name as the receiver's type names it: a library handle's
+// method `link` renamed carries its module (`hasher::add` gives `add`).
+fn reachMethodText(text: str) -> str:
+  parts = text.split("::")
+  parts.get(parts.length().sub(1, saturate)) ?: text
+
+// A function the walk can reach: its name and its node.
+struct ReachFn:
+  name: str
+  node: int
+  // A service's entry (`reachServiceFns`), at the service's node.
+  service: bool = false
+
+// The program's functions by name, by method and by type, which the walk
+// reads.
+struct ReachIndex:
+  by_name: Map<str, int>
+  by_method: Map<str, List<int>>
+  by_type: Map<str, List<int>>
+  // The services by name, in the cut's index only (`reachServiceFns`):
+  // empty in `--reached-only`'s check, whose walk then reads no types.
+  served: Map<str, int> = Map<str, int>()
+  // Each `T.new` by `T`, so a call's `T(...)` finds its `new` without
+  // building the text `T.new` at each call node (`reachFromBusy`).
+  by_new: Map<str, int> = Map<str, int>()
+
+fn reachIndex(program: Program) -> ReachIndex:
+  reachIndexOf(reachFns(program.funcs).concat(reachServiceFns(program)))
+
+// Each of `funcs` as the walk names it.
+fn reachFns(funcs: List<Func>) -> List<ReachFn>:
+  mut out: List<ReachFn> = []
+  for func in funcs:
+    now out.push(ReachFn(name: func.name, node: func.node))
+  out
+
+// Each service of `program` as the cut's walk names it: by its
+// constructor's name, which `withServices` gives it, at the service's node.
+fn reachServiceFns(program: Program) -> List<ReachFn>:
+  mut out: List<ReachFn> = []
+  for sid in program.services:
+    s = program.nodes.get(sid) ?: continue
+    now out.push(ReachFn(name: s.text, node: sid, service: true))
+  out
+
+// Each service type `ty` is, or holds as a union member, as `index` names
+// it, onto `out`.
+fn reachServicesOf(env: Env, index: ReachIndex, ty: int, mut out: List<int>):
+  // The kind alone first (`Env.kind`): the walk asks this of every typed
+  // node, and most are neither a service nor a union, so it copies no
+  // `TypeInfo` for them.
+  k = env.kind(ty)
+  if k == "service":
+    if f := index.served.get(env.info(ty).name): now out.push(f)
+    return
+  if k != "union": return
+  for member in env.members(ty):
+    if env.kind(member.ty) == "service":
+      if f := index.served.get(env.info(member.ty).name): now out.push(f)
+
+// The services of `program` that `reached` holds, in their order.
+fn reachedServices(program: Program, reached: Map<int, bool>) -> List<int>:
+  mut out: List<int> = []
+  for sid in program.services:
+    if reached.has(sid): now out.push(sid)
+  out
+
+fn reachIndexOf(funcs: List<ReachFn>) -> ReachIndex:
+  mut by_name = Map<str, int>()
+  mut by_method = Map<str, List<int>>()
+  mut by_type = Map<str, List<int>>()
+  mut served = Map<str, int>()
+  mut by_new = Map<str, int>()
+  for func in funcs:
+    now by_name[func.name] = func.node
+    if func.name.endsWith(".new"):
+      now by_new[func.name.slice(0, func.name.length().sub(4, saturate)) ?: ""] = func.node
+    if func.service:
+      now served[func.name] = func.node
+      continue
+    method = reachMethodOf(func.name)
+    if method != "":
+      mut named = by_method.get(method) ?: []
+      now named.push(func.node)
+      now by_method[method] = named
+      owner = reachTypeOf(func.name)
+      mut owned = by_type.get(owner) ?: []
+      now owned.push(func.node)
+      now by_type[owner] = owned
+  ReachIndex(
+    by_name: by_name
+    by_method: by_method
+    by_type: by_type
+    served: served
+    by_new: by_new
+  )
+
+// What the walk reads of the checker's output: a build's `Typed`
+// (`reachFactsOf`), or the typer's tables while `--reached-only`'s check
+// runs (reach_check.lsc, which finds the bodies to check with the same
+// walk).
+struct ReachFacts:
+  env: Env
+  sigs: Map<str, Sig>
+  types: Map<int, int>
+  calls: Map<int, CallInstance>
+  methods: Map<int, str>
+  // `types` as a list by node id, -1 where a node has none
+  // (`reachDenseTypes`), made once a walk, so the walk's per-node type
+  // reads index a list rather than hash a map (`reachTypeAt`); empty, or
+  // past its end, reads `types`. Only the `--reached-only` cut makes it,
+  // as `Budgets.dense_types` says (`reachDenseWanted`); every other walk
+  // (`unreachedFunctions`, `reachedSkipCompare`, the reach digests) reads
+  // the map, as before.
+  dense_types: List<int> = []
+  // Whether the walk notes, for each function it walks from, whether its
+  // nodes hold anything instantiate acts on (`reachInstanceEvent`), for
+  // the cut's `quiet` (`ReachedBuild.quiet`); then `calls_at` marks each
+  // node `calls` holds, by node id, and `generic` names each generic
+  // function, by its signature's type parameters.
+  noting: bool = false
+  calls_at: List<int> = []
+  generic: Map<str, bool> = Map<str, bool>()
+  // `methodsByType(sigs)`, made once a walk, so an `x as I` reads its
+  // interface's methods from it (`methodNamesIn`) rather than scanning
+  // every signature (`methodNames`); null reads them as `methodNames` does.
+  by_type: Map<str, List<str>> | null = null
+
+// With `noting` nodes (the program's node count), the walk notes instance
+// events (`ReachFacts.noting`).
+fn reachFactsOf(typed: Typed, nodes: int = 0, noting: int = 0) -> ReachFacts:
+  let mut calls_at: List<int> = []
+  mut generic = Map<str, bool>()
+  if noting > 0:
+    now calls_at = [0].repeat(noting)
+    for at, _ in typed.calls:
+      if at >= 0 and at < calls_at.length(): now calls_at[at] = 1
+    for name, sig in typed.sigs:
+      if sig.type_params.length() > 0: now generic[name] = true
+  ReachFacts(
+    noting: noting > 0
+    calls_at: calls_at
+    generic: generic
+    env: typed.env
+    sigs: typed.sigs
+    types: typed.types
+    calls: typed.calls
+    methods: typed.methods
+    by_type: methodsByType(typed.sigs)
+    dense_types: reachDenseTypes(typed.types, nodes)
+  )
+
+// `types` as a list of `nodes` entries by node id, -1 where a node has
+// none; empty where `nodes` is 0 (the dense list off). A key past `nodes`
+// stays in the map alone (`reachTypeAt` reads it there).
+fn reachDenseTypes(types: Map<int, int>, nodes: int) -> List<int>:
+  if nodes <= 0: return []
+  mut out = [-1].repeat(nodes)
+  for id, ty in types:
+    if id >= 0 and id < out.length(): now out[id] = ty
+  out
+
+// The type the checker gave node `id`, or null: from the dense list where
+// it covers `id`, else from the map.
+fn reachTypeAt(facts: ReachFacts, id: int) -> int | null:
+  if id >= 0 and id < facts.dense_types.length():
+    ty = facts.dense_types.get(id) ?: -1
+    if ty >= 0: return ty
+    return null
+  facts.types.get(id)
+
+// The function nodes that the nodes under `root` reach, as the walk takes
+// them (the file's head).
+fn reachFrom(program: Program, typed: ReachFacts, index: ReachIndex, root: int) -> List<int>:
+  mut busy = Map<int, bool>()
+  reachFromBusy(program, typed, index, root, mut busy)
+
+// Whether node `at`, of kind `k` and text `text`, is one instantiate acts
+// on (instances.lsc, `instantiateWithin`): an `x as I` or an
+// interpolation, which may box (`boxed`), or a node the checker resolved
+// a call at whose function is generic, or a method call through an
+// interface bound (`concreteBounds` may make it a generic method's). With
+// `calls_at` short of `at`, any node `calls` holds counts.
+fn reachInstanceEvent(typed: ReachFacts, at: int, k: str, text: str) -> bool:
+  if k == "interface-as" or (k == "call" and text == "$interpolate"): return true
+  if at >= 0 and at < typed.calls_at.length():
+    if (typed.calls_at.get(at) ?: 1) == 0: return false
+  call = typed.calls.get(at) ?: return false
+  if typed.generic.has(call.name): return true
+  if at >= typed.calls_at.length(): return true
+  if k == "method" or k == "optional-method-call":
+    return (typed.methods.get(at) ?: "").startsWith("Interface|")
+  false
+
+// `reachFrom`, and where `typed.noting`, `busy[root]` set when a node
+// under `root` is one instantiate acts on (`reachInstanceEvent`).
+fn reachFromBusy(
+  program: Program
+  typed: ReachFacts
+  index: ReachIndex
+  root: int
+  mut busy: Map<int, bool>
+) -> List<int>:
+  let noted = not typed.noting
+  mut out: List<int> = []
+  // A service's methods come with it: `withServices` makes them all.
+  served = program.nodes.get(root) ?: noNode()
+  if served.kind == "service":
+    for kid in served.kids:
+      if (program.nodes.get(kid) ?: noNode()).kind == "fn": now out.push(kid)
+  mut stack = [root]
+  while stack.length() > 0:
+    at = now stack.pop() ?: break
+    node = program.nodes.get(at) ?: continue
+    k = node.kind
+    if not noted and reachInstanceEvent(typed, at, k, node.text):
+      now busy[root] = true
+      now noted = true
+    // A node whose type is a service, or a union that holds one, reaches
+    // it: a handle passed in, `S | null` with `p?.m()`, a value a caller
+    // passes to a generic body or boxes `as I`. No service value is
+    // without such a node in the code that uses it.
+    if index.served.length() > 0:
+      if ty := reachTypeAt(typed, at): reachServicesOf(typed.env, index, ty, mut out)
+    if k == "call":
+      if f := index.by_name.get(node.text): now out.push(f)
+      // The resolved function, where it is not the call's own name, found
+      // just above.
+      if call := typed.calls.get(at):
+        if call.name != node.text:
+          if f := index.by_name.get(call.name): now out.push(f)
+      if f := index.by_new.get(node.text): now out.push(f)
+    elif k == "method" or k == "optional-method-call":
+      // Exact only on a struct's or service's own receiver: through an
+      // interface, a bound or a union, every `T.m` of the name may run.
+      receiver = reachTypeAt(typed, node.kids.get(0) ?: -1) ?: -1
+      kind = if receiver >= 0: typed.env.kind(receiver) else: ""
+      let exact = false
+      if call := typed.calls.get(at):
+        if f := index.by_name.get(call.name):
+          now out.push(f)
+          now exact = (kind == "adt" or kind == "service") or not call.name.contains(".")
+      if resolved := typed.methods.get(at):
+        if f := index.by_name.get(resolved): now out.push(f)
+      if not exact:
+        for f in index.by_method.get(reachMethodText(node.text)) ?: []:
+          now out.push(f)
+      // `rt.function(f)` names a function by a name node (lower_runtime.lsc).
+      if node.text == "function":
+        named = program.nodes.get(node.kids.get(1) ?: -1) ?: noNode()
+        if named.kind == "name":
+          if f := index.by_name.get(named.text): now out.push(f)
+    elif k == "interface-as":
+      // Each of the interface's methods of each type the value may be
+      // (lower_interfaces.lsc builds the table by name; instances.lsc,
+      // `boxed`, does the same for generic structs).
+      if target := reachTypeAt(typed, at):
+        methods = methodNamesIn(typed.env, typed.sigs, typed.by_type, target)
+        // A type parameter's value, as in a generic body, or a generic
+        // struct's, is boxed as the types instantiate gives it, after the
+        // cut: there every `T.m` of each of the interface's methods stays.
+        let open = true
+        if source := reachTypeAt(typed, node.kids.get(0) ?: -1):
+          now open = false
+          for member in typed.env.members(source):
+            t = typed.env.info(member.ty)
+            if t.kind != "adt" or t.parts.length() > 0: now open = true
+            for method in methods:
+              if f := index.by_name.get(t.name + "." + method): now out.push(f)
+        if open:
+          for method in methods:
+            for f in index.by_method.get(method) ?: []:
+              now out.push(f)
+    for kid in node.kids:
+      if kid >= 0: now stack.push(kid)
+  out
+
+// What `--reached-only` leaves of a build: the program with only the
+// functions it reaches, and the checker's facts without what it noted at
+// the dropped functions' nodes (the file's head).
+struct ReachedBuild:
+  program: Program
+  typed: Typed
+  // The kept functions, by node, whose nodes hold nothing instantiate acts
+  // on, as the cut's walk saw them (`reachInstanceEvent`): instantiate
+  // need not walk their bodies (instances.lsc, `instantiateWithin`).
+  // Empty where the cut noted none (`LSC_INSTANTIATE_QUIET=off`, a whole
+  // build): every body is walked.
+  quiet: Map<int, bool> = Map<int, bool>()
+  // Each function's owner name, by node (`reachOwnersOf`), as
+  // `withoutFunctions` made it for its own `goneAlone`, so the services'
+  // `goneAlone` after it (`reachedWithServices`) reads it rather than
+  // making it again. Empty where the cut dropped nothing.
+  owners: Map<int, str> = Map<int, str>()
+
+// `program` with only the functions its build reaches (the file's head),
+// for `--reached-only`.
+// With `services` false (`LSC_REACHED_SERVICES=off`), every service is a
+// root, whole, and stays.
+// With `skip` false (`LSC_REACHED_SKIP=off`), the cut walks every kept
+// function's nodes to find what a dropped one shares, as before
+// (`goneAlone`).
+fn reachedLive(
+  program: Program
+  typed: Typed
+  services: bool = true
+  skip: bool = true
+  dense: bool = false
+  quiet: bool = false
+) -> ReachedBuild:
+  mut busy = Map<int, bool>()
+  reached = reachedNodesBusy(program, typed, services, dense, quiet, mut busy)
+  mut dropped = Map<int, bool>()
+  for func in program.funcs:
+    if not reached.has(func.node): now dropped[func.node] = true
+  cut = withoutFunctions(program, typed, dropped, skip)
+  if not services: return reachedQuiet(cut, reached, busy, quiet)
+  reachedQuiet(reachedWithServices(program, cut, reached, skip), reached, busy, quiet)
+
+// `cut` with its `quiet` functions where `noted`: each kept function the
+// walk reached and found no instance event under (`reachFromBusy`).
+fn reachedQuiet(
+  cut: ReachedBuild
+  reached: Map<int, bool>
+  busy: Map<int, bool>
+  noted: bool
+) -> ReachedBuild:
+  if not noted: return cut
+  mut quiet = Map<int, bool>()
+  for func in cut.program.funcs:
+    if reached.has(func.node) and not busy.has(func.node): now quiet[func.node] = true
+  ReachedBuild(...cut, quiet: quiet)
+
+// The nodes the walk reaches from its roots (the file's head), each
+// function's among them: what `reachedLive` keeps.
+fn reachedNodes(
+  program: Program
+  typed: Typed
+  services: bool = true
+  dense: bool = false
+) -> Map<int, bool>:
+  mut busy = Map<int, bool>()
+  reachedNodesBusy(program, typed, services, dense, false, mut busy)
+
+// `reachedNodes`, noting `busy` where `quiet` (`reachFromBusy`).
+fn reachedNodesBusy(
+  program: Program
+  typed: Typed
+  services: bool
+  dense: bool
+  quiet: bool
+  mut busy: Map<int, bool>
+) -> Map<int, bool>:
+  nodes = program.nodes.length()
+  facts = reachFactsOf(typed, if dense: nodes else: 0, if quiet: nodes else: 0)
+  index = if services: reachIndex(program) else: reachIndexOf(reachFns(program.funcs))
+  reachClosedBusy(
+    program
+    facts
+    index
+    reachSeedsOf(program, program, facts, index, reachFns(program.funcs), not services)
+    mut busy
+  )
+
+// The functions of a whole build's `program` that nothing reaches, by
+// node (`Func.node`, which each generic instance keeps): those
+// `--reached-only` would leave out. A whole build lowers them all, and
+// one whose frame is past the whole `--stack` budget is a warning there,
+// not the error a reached one is (units.lsc, `lowerDone`).
+// Every service is a root, whole, as with `LSC_REACHED_SERVICES=off`, so
+// no function a whole build could run is taken for one nothing reaches.
+fn unreachedFunctions(program: Program, typed: Typed) -> Map<int, bool>:
+  reached = reachedNodes(program, typed, false)
+  mut out = Map<int, bool>()
+  for func in program.funcs:
+    if not reached.has(func.node): now out[func.node] = true
+  out
+
+// `cut` with only the services of `program` that `reached` holds, so
+// `withServices` makes those alone; and, as `withoutFunctions` does for a
+// dropped function, what the checker noted at a node under a dropped
+// service alone goes from `capability_passes` and `capability_masks`,
+// since nothing lowers it (lower_io.lsc, `unpassedCapability`).
+fn reachedWithServices(
+  program: Program
+  cut: ReachedBuild
+  reached: Map<int, bool>
+  skip: bool = true
+) -> ReachedBuild:
+  kept_services = reachedServices(program, reached)
+  if kept_services.length() == program.services.length(): return cut
+  mut gone_roots: List<Func> = []
+  mut kept_roots = cut.program.funcs
+  for sid in program.services:
+    s = program.nodes.get(sid) ?: continue
+    root = Func(
+      name: s.text
+      line: s.line
+      col: s.col
+      log: false
+      params: []
+      ret: s.text
+      ret_node: -1
+      body: sid
+      node: sid
+    )
+    if reached.has(sid): now kept_roots.push(root) else: now gone_roots.push(root)
+  pruned = reachNotesWithout(
+    cut.typed
+    goneAlone(program, kept_roots, gone_roots, skip, cut.owners)
+  )
+  ReachedBuild(
+    program: Program(...cut.program, services: kept_services)
+    typed: pruned
+    owners: cut.owners
+  )
+
+// `reachedLive` of a build whose check skipped the bodies of the functions `skipped` holds, by node
+// (reach_check.lsc): each leaves the program, as a dropped function does, but joins the walk's
+// index, so a function the build reaches whose body the checker never checked is an error that
+// names it rather than a function the cut leaves out silently.
+fn reachedLiveChecked(
+  program: Program
+  typed: Typed
+  skipped: Map<int, bool>
+  services: bool = true
+  skip: bool = true
+  dense: bool = false
+  quiet: bool = false
+) -> ReachedBuild | codegen.CodegenError:
+  if skipped.length() == 0: return reachedLive(program, typed, services, skip, dense, quiet)
+  inputs = reachCutInputs(program, typed, skipped, services, dense, quiet)
+  mut busy = Map<int, bool>()
+  reached = reachClosedBusy(inputs.checked, inputs.facts, inputs.index, inputs.seeds, mut busy)
+  reachCutFinish(inputs, typed, reached, busy, services, skip, quiet)
+
+// `reachedLiveChecked`, the build's cut, with its walk as `tasks` says,
+// `LSC_REACHED_TASKS`'s mode (`reachedTasksMode`): "off" walks one
+// function at a time; "on" walks in waves of tasks (`reachClosedTasked`);
+// "verify" walks both ways and is an error where they reach other
+// functions or find other ones busy (`reachClosedDiffer`). With nothing
+// skipped it is `reachedLive`'s cut, whatever `tasks` says.
+fn reachedCutIn[task](
+  program: Program
+  typed: Typed
+  skipped: Map<int, bool>
+  services: bool
+  skip: bool
+  dense: bool
+  quiet: bool
+  tasks: str
+) -> ReachedBuild | codegen.CodegenError:
+  inputs = reachCutInputs(program, typed, skipped, services, dense, quiet)
+  if tasks == "off":
+    mut busy = Map<int, bool>()
+    reached = reachClosedBusy(inputs.checked, inputs.facts, inputs.index, inputs.seeds, mut busy)
+    return reachCutFinish(inputs, typed, reached, busy, services, skip, quiet)
+  walked <= reachClosedTasked(inputs.checked, inputs.facts, inputs.index, inputs.seeds)
+  if tasks == "verify":
+    mut one_busy = Map<int, bool>()
+    one = reachClosedBusy(inputs.checked, inputs.facts, inputs.index, inputs.seeds, mut one_busy)
+    differs = reachClosedDiffer(inputs.checked, one, walked.reached, one_busy, walked.busy)
+    if differs != "": return codegen.CodegenError(message: differs)
+  reachCutFinish(inputs, typed, walked.reached, walked.busy, services, skip, quiet)
+
+// What the cut's walk reads and what the cut is made from
+// (`reachCutInputs`): the program without the skipped functions
+// (`checked`), the walk's facts, index and roots, and the kept and the
+// skipped functions.
+struct ReachCutInputs:
+  checked: Program
+  facts: ReachFacts
+  index: ReachIndex
+  seeds: List<int>
+  kept_funcs: List<Func>
+  unchecked: List<Func>
+
+// The walk's inputs for the cut of `program` with `skipped`'s bodies
+// unchecked (`reachedLiveChecked`). With nothing skipped, `checked` is
+// `program` itself and the index is `reachedLive`'s.
+fn reachCutInputs(
+  program: Program
+  typed: Typed
+  skipped: Map<int, bool>
+  services: bool
+  dense: bool
+  quiet: bool
+) -> ReachCutInputs:
+  mut kept_funcs: List<Func> = []
+  mut unchecked: List<Func> = []
+  // Each leaves the program as a dropped function does, so it is one of
+  // `Program.reach_dropped` too (`withoutFunctions`).
+  mut gone_names = program.reach_dropped
+  for func in program.funcs:
+    if skipped.has(func.node):
+      now unchecked.push(func)
+      now gone_names[func.name] = true
+    else:
+      now kept_funcs.push(func)
+  checked = if skipped.length() == 0:
+    program
+  else:
+    mut functions: List<int> = []
+    for f in program.functions:
+      if not skipped.has(f): now functions.push(f)
+    Program(...program, functions: functions, funcs: kept_funcs, reach_dropped: gone_names)
+  facts = reachFactsOf(
+    typed
+    if dense: checked.nodes.length() else: 0
+    if quiet: checked.nodes.length() else: 0
+  )
+  fns = reachFns(kept_funcs)
+  served = if services: reachServiceFns(checked) else: []
+  index = reachIndexOf(fns.concat(reachFns(unchecked)).concat(served))
+  ReachCutInputs(
+    checked: checked
+    facts: facts
+    index: index
+    seeds: reachSeedsOf(checked, checked, facts, index, fns, not services)
+    kept_funcs: kept_funcs
+    unchecked: unchecked
+  )
+
+// The cut from its walk's `reached` and `busy`: an error where the walk
+// reached a skipped function, else the program without what it did not
+// reach (`reachedLiveChecked`).
+fn reachCutFinish(
+  inputs: ReachCutInputs
+  typed: Typed
+  reached: Map<int, bool>
+  busy: Map<int, bool>
+  services: bool
+  skip: bool
+  quiet: bool
+) -> ReachedBuild | codegen.CodegenError:
+  checked = inputs.checked
+  for func in inputs.unchecked:
+    if reached.has(func.node):
+      // The kept function whose walk reaches it, else a root's.
+      let by = "a root of the walk"
+      for kept in inputs.kept_funcs:
+        if (
+          reached.has(kept.node)
+          and reachFrom(checked, inputs.facts, inputs.index, kept.node).contains(func.node)
+        ):
+          now by = f'`${kept.name}`'
+          break
+      return codegen.CodegenError(
+        message: f'--reached-only reached `${func.name}`, whose body its check skipped, through ${by} (reach_check.lsc, `reachedCheck`; LSC_REACHED_ONLY=off checks and builds every function)'
+      )
+  mut dropped = Map<int, bool>()
+  for func in inputs.kept_funcs:
+    if not reached.has(func.node): now dropped[func.node] = true
+  cut = withoutFunctions(checked, typed, dropped, skip)
+  if not services: return reachedQuiet(cut, reached, busy, quiet)
+  reachedQuiet(reachedWithServices(checked, cut, reached, skip), reached, busy, quiet)
+
+// The walk's roots (the file's head) among `funcs`: the functions the
+// lowering looks up by name or calls by a type's name, a bare-metal
+// program's `osMain` and `[irq]` handlers, the hidden stream
+// module's, each `@export` or `@extern` one (read in `annotated`, the
+// program with its annotations), each service whole and what each field
+// default calls. `--reached-only`'s check (reach_check.lsc) seeds each
+// service whole, so it checks every library service's methods; the cut
+// (`reachedLive`) does not, and reaches a service where a node names it.
+fn reachSeeds(
+  program: Program
+  annotated: Program
+  typed: ReachFacts
+  index: ReachIndex
+  funcs: List<ReachFn>
+) -> List<int>:
+  reachSeedsOf(program, annotated, typed, index, funcs, true)
+
+// `reachSeeds`, with each service whole only where `services` holds.
+fn reachSeedsOf(
+  program: Program
+  annotated: Program
+  typed: ReachFacts
+  index: ReachIndex
+  funcs: List<ReachFn>
+  services: bool
+) -> List<int>:
+  mut pending: List<int> = []
+  for name in reachNamedRoots():
+    if f := index.by_name.get(name): now pending.push(f)
+  // A bare-metal program starts at `osMain` (bare.lsc, `bareEntryName`),
+  // which the lowering looks up by name where a hosted one looks up `main`
+  // (lower.lsc). Before, the cut dropped it too.
+  if program.bare:
+    if f := index.by_name.get(bareEntryName()): now pending.push(f)
+  // On bare metal, each `[irq]` handler the program defines (bare.lsc,
+  // `bareHandlerFunctions`: `onIrq`, `onSync`, `onSError` and `osCore`):
+  // the boot stub calls it by its symbol, and no program code calls it.
+  // Only `--target aarch64-none` lets a function hold `irq` (targets.lsc,
+  // `bareMetalOnlyRoots`), so a hosted build seeds none. Before, the cut
+  // dropped each one and the bare image's link failed with "found no label
+  // for a function".
+  for pair in bareHandlerFunctions(program):
+    (at, _) = pair
+    if func := program.funcs.get(at): now pending.push(func.node)
+  for func in funcs:
+    method = reachMethodOf(func.name)
+    if method != "" and reachTypeMethods().contains(method):
+      now pending.push(func.node)
+    elif func.name.startsWith(streamPrefix()):
+      now pending.push(func.node)
+    elif exportSymbol(annotated, func.node) is str:
+      now pending.push(func.node)
+    elif externSymbol(annotated, func.node) is str:
+      now pending.push(func.node)
+  // Each service whole: its methods, and what its fields' values call.
+  for held in (if services: program.services else: []):
+    node = program.nodes.get(held) ?: continue
+    for f in index.by_type.get(node.text) ?: []:
+      now pending.push(f)
+    for f in reachFrom(program, typed, index, held):
+      now pending.push(f)
+  for _, value in program.defaults:
+    for f in reachFrom(program, typed, index, value):
+      now pending.push(f)
+  pending
+
+// Every function the walk reaches from `pending`, by its node.
+fn reachClosed(
+  program: Program
+  typed: ReachFacts
+  index: ReachIndex
+  given: List<int>
+) -> Map<int, bool>:
+  mut busy = Map<int, bool>()
+  reachClosedBusy(program, typed, index, given, mut busy)
+
+// `reachClosed`, with `busy` as `reachFromBusy` notes it for each function
+// walked.
+fn reachClosedBusy(
+  program: Program
+  typed: ReachFacts
+  index: ReachIndex
+  given: List<int>
+  mut busy: Map<int, bool>
+) -> Map<int, bool>:
+  mut pending = given
+  mut reached = Map<int, bool>()
+  while pending.length() > 0:
+    f = now pending.pop() ?: break
+    if reached.has(f): continue
+    now reached[f] = true
+    for next in reachFromBusy(program, typed, index, f, mut busy):
+      if not reached.has(next): now pending.push(next)
+  reached
+
+// `LSC_REACHED_TASKS`: "on" walks the build's cut in waves of tasks
+// (`reachClosedTasked`); "off", its kill switch, walks one function at a
+// time, as before (`reachClosedBusy`); "verify" walks both ways and fails
+// where they differ (`reachedCutIn`). Unset, it is "verify" where
+// `fixInCiOf` reads a CI (`CI` set to anything but `false` or empty, or
+// JENKINS_URL, TF_BUILD or TEAMCITY_VERSION set) and "on" everywhere
+// else, our runners and lane hosts included, as `LSC_CHECK_OWNERS` is
+// (`checkOwnersModeOf`): `fixInCi` also counts the runners' own
+// jobs, whose builds would then pay the walk twice.
+fn reachedTasksMode[env]() -> str:
+  checkOwnersModeOf(
+    lscSwitchMode("LSC_REACHED_TASKS")
+    fixInCiOf(
+      fixVariable("CI")
+      fixVariable("JENKINS_URL")
+      fixVariable("TF_BUILD")
+      fixVariable("TEAMCITY_VERSION")
+    )
+  )
+
+// What the cut's walk found: the functions it reached and the ones under
+// which it found a node instantiate acts on, by node (`reachFromBusy`).
+struct ReachClosed:
+  reached: Map<int, bool>
+  busy: Map<int, bool>
+
+// What one batch of a wave of the cut's walk found (`reachBatch`): each
+// root's callees, in the roots' order, and the roots it found busy.
+struct ReachBatch:
+  next: List<int>
+  busy: List<int>
+
+// `reachFromBusy` of each of `roots`. It reads `program`, `typed` and
+// `index` alone, and notes busy only the root it walks, from that root's
+// own nodes: it follows each node's kids, never a callee. So a root's busy
+// note does not flow from what it calls, and is the same whichever batch
+// walks it, in whatever order.
+fn reachBatch(
+  program: Program
+  typed: ReachFacts
+  index: ReachIndex
+  roots: List<int>
+) -> ReachBatch:
+  mut busy = Map<int, bool>()
+  mut next: List<int> = []
+  mut found: List<int> = []
+  for f in roots:
+    for g in reachFromBusy(program, typed, index, f, mut busy):
+      now next.push(g)
+    if busy.has(f): now found.push(f)
+  ReachBatch(next: next, busy: found)
+
+// A wave of fewer functions than this is walked in line: in one measured
+// build only its first two and last six of 23 waves are, each in well
+// under a millisecond.
+fn reachWaveInline() -> int:
+  64
+
+// How many batches a wave in tasks is cut into: more than the cores, so a
+// batch that holds a big function does not hold up the wave.
+fn reachWaveCuts() -> int:
+  32
+
+// `items` cut into at most `count` runs, in order, as even as they go.
+fn reachWaveParts(items: List<int>, count: int) -> List<List<int>>:
+  mut out: List<List<int>> = []
+  total = items.length()
+  if total == 0 or count < 1: return out
+  let at = 0
+  let i = 0
+  while i < count and at < total:
+    let size = total / count
+    if i < total % count: now size = size.add(1, saturate)
+    if size > 0:
+      now out.push(items.slice(at, at.add(size, saturate)) ?: [])
+      now at = at.add(size, saturate)
+    now i = i.add(1, saturate)
+  out
+
+// `reachClosedBusy` in waves: the functions first reached in one wave are
+// walked in the next, a wide wave's in tasks (`reachBatch`). It reaches
+// the same functions, the closure of `given` under `reachFromBusy` in any
+// order, and finds the same ones busy, each root's note coming from its
+// own walk alone. The batches are merged in order, so the maps are the
+// same every run.
+fn reachClosedTasked[task](
+  program: Program
+  typed: ReachFacts
+  index: ReachIndex
+  given: List<int>
+  cuts: int = reachWaveCuts()
+  inline: int = reachWaveInline()
+) -> ReachClosed:
+  mut reached = Map<int, bool>()
+  mut busy = Map<int, bool>()
+  let mut wave: List<int> = []
+  for f in given:
+    if not reached.has(f):
+      now reached[f] = true
+      now wave.push(f)
+  while wave.length() > 0:
+    let mut batches: List<ReachBatch> = []
+    if wave.length() < inline:
+      now batches.push(reachBatch(program, typed, index, wave))
+    else:
+      mut runs: List<Task<ReachBatch>> = []
+      for part in reachWaveParts(wave, cuts):
+        now runs.push(task reachBatch(program, typed, index, part))
+      got <= runs
+      now batches = got
+    mut next: List<int> = []
+    for b in batches:
+      for f in b.busy:
+        now busy[f] = true
+      for g in b.next:
+        if not reached.has(g):
+          now reached[g] = true
+          now next.push(g)
+    now wave = next
+  ReachClosed(reached: reached, busy: busy)
+
+// Where the cut's walk one function at a time (`one`, `one_busy`) and in
+// waves (`waves`, `waves_busy`) differ, as `LSC_REACHED_TASKS=verify`'s
+// error, or "".
+fn reachClosedDiffer(
+  program: Program
+  one: Map<int, bool>
+  waves: Map<int, bool>
+  one_busy: Map<int, bool>
+  waves_busy: Map<int, bool>
+) -> str:
+  let what = "reached"
+  let at = reachKeysDiffer(one, waves) ?: -1
+  if at < 0:
+    now what = "found busy"
+    now at = reachKeysDiffer(one_busy, waves_busy) ?: -1
+  if at < 0: return ""
+  node = program.nodes.get(at) ?: noNode()
+  f'LSC_REACHED_TASKS=verify: the cut\'s walk in waves and one function at a time ${what} different functions, at node ${at} (`${node.kind}` `${node.text}`, line ${node.line}); LSC_REACHED_TASKS=off walks one function at a time (reach.lsc, `reachClosedTasked`)'
+
+// `program` without the functions whose nodes `dropped` holds: each leaves
+// `functions` and `funcs`, its nodes stay, and `typed` loses what the
+// checker noted at a node under it alone.
+fn withoutFunctions(
+  program: Program
+  typed: Typed
+  dropped: Map<int, bool>
+  skip: bool = true
+) -> ReachedBuild:
+  if dropped.length() == 0: return ReachedBuild(program: program, typed: typed)
+  mut functions: List<int> = []
+  for f in program.functions:
+    if not dropped.has(f): now functions.push(f)
+  mut funcs: List<Func> = []
+  for func in program.funcs:
+    if not dropped.has(func.node): now funcs.push(func)
+  mut gone_funcs: List<Func> = []
+  mut gone_names = program.reach_dropped
+  for func in program.funcs:
+    if dropped.has(func.node):
+      now gone_funcs.push(func)
+      now gone_names[func.name] = true
+  owners = if skip: reachOwnersOf(program.funcs) else: Map<int, str>()
+  // A node under a kept function stays noted, even where it is under a
+  // dropped one too (`goneAlone`).
+  pruned = reachNotesWithout(typed, goneAlone(program, funcs, gone_funcs, skip, owners))
+  ReachedBuild(
+    program: Program(...program, functions: functions, funcs: funcs, reach_dropped: gone_names)
+    typed: pruned
+    owners: owners
+  )
+
+// `typed` without what the checker noted at the nodes `gone` holds, in
+// `capability_passes` and `capability_masks`. It looks up each note's node
+// in `gone` where the notes are fewer than `gone`'s nodes, as they are on
+// a big program's cut, else each of `gone`'s nodes in the notes: the same
+// maps either way.
+fn reachNotesWithout(typed: Typed, gone: Map<int, bool>) -> Typed:
+  mut passes = typed.capability_passes
+  mut masks = typed.capability_masks
+  if passes.length().add(masks.length(), saturate) < gone.length():
+    for id in typed.capability_passes.keys():
+      if gone.has(id): now passes.remove(id)
+    for id in typed.capability_masks.keys():
+      if gone.has(id): now masks.remove(id)
+  else:
+    for id, _ in gone:
+      if passes.has(id): now passes.remove(id)
+      if masks.has(id): now masks.remove(id)
+  Typed(...typed, capability_passes: passes, capability_masks: masks)
+
+// The nodes under `gone`'s roots that none of `kept`'s has under it too:
+// what the checker noted at them goes with the cut, since nothing lowers
+// them (lower_io.lsc, `unpassedCapability`), and a kept root's stays.
+//
+// A node is under two roots one way: a parameter's default that runs at
+// run time is the body of a hidden function, `f$x$default`, whose result
+// is the parameter's own type node (modules.lsc, `runtimeDefaults`), so
+// that node and what is under it are under `f` and under `f$x$default`.
+// A field's default shares its field's type node the same way, but a
+// struct is no root, and a service's method may have no such default.
+// A generator that a `for` runs in place shares no node with it: the
+// loop runs a copy of the body (inline.lsc, `fuseGenerators`). A census
+// of a large real-world program, lsc2 and a large tool's test build on Nov 26 found
+// every node under two roots to be such a type node, of a function and
+// its own default.
+//
+// So with `skip` the walk goes under `gone`'s roots, and under only the
+// kept roots that may share a node with one of them (`reachSharers`),
+// not under every kept function: on a large real-world program, a walk of about 1.6 million
+// nodes, done twice. Without it (`LSC_REACHED_SKIP=off`), every kept
+// root's nodes are walked, as before. `LSC_REACHED_ONLY=verify` builds
+// the cut both ways and fails where they differ (`reachedSkipCompare`).
+//
+// `owners` holds roots' owner names by node where the caller made them
+// (`reachOwnersOf`); a root it lacks is named here. Where no kept root
+// may share a node, as on most cuts, every node under `gone` goes.
+fn goneAlone(
+  program: Program
+  kept: List<Func>
+  gone: List<Func>
+  skip: bool
+  owners: Map<int, str> = Map<int, str>()
+) -> Map<int, bool>:
+  mut out = Map<int, bool>()
+  if gone.length() == 0: return out
+  under = reachNodesUnder(program, gone)
+  sharing = if skip: reachSharers(kept, gone, owners) else: kept
+  if sharing.length() == 0: return under
+  held = reachNodesUnder(program, sharing)
+  for id, _ in under:
+    if not held.has(id): now out[id] = true
+  out
+
+// The roots of `kept` that may share a node with a root of `gone`
+// (`goneAlone`): by name, a hidden default and its owner, either way
+// round (`f` and `f$x$default`, a method `T.m` and `T$m$x$default`),
+// which `reachOwnerName` gives one name. One that goes in and shares
+// nothing costs its walk, never a wrong cut.
+// `known` holds owner names by node where the caller made them.
+fn reachSharers(
+  kept: List<Func>
+  gone: List<Func>
+  known: Map<int, str> = Map<int, str>()
+) -> List<Func>:
+  mut owners = Map<str, bool>()
+  for func in gone:
+    now owners[known.get(func.node) ?: reachOwnerName(func.name)] = true
+  mut out: List<Func> = []
+  for func in kept:
+    if owners.has(known.get(func.node) ?: reachOwnerName(func.name)): now out.push(func)
+  out
+
+// Each of `funcs`' owner names (`reachOwnerName`), by its node.
+fn reachOwnersOf(funcs: List<Func>) -> Map<int, str>:
+  mut out = Map<int, str>()
+  for func in funcs:
+    now out[func.node] = reachOwnerName(func.name)
+  out
+
+// `name` with `.` as `$` and a hidden default's `$x$default` off: the
+// name of what owns the default, else `name` with `.` as `$`. A name that
+// does not end in "default" has no such last part, so it is only that
+// replace, and nothing where it holds no `.`.
+fn reachOwnerName(name: str) -> str:
+  if not name.endsWith("default"): return (if name.contains("."): name.replace(".", "$") else: name)
+  parts = name.replace(".", "$").split("$")
+  n = parts.length()
+  if n < 3 or parts.get(n - 1) != "default": return parts.join("$")
+  mut out: List<str> = []
+  for i in 0.until(n - 2):
+    now out.push(parts.get(i) ?: "")
+  out.join("$")
+
+// Under `LSC_REACHED_ONLY=verify`, the cut with `skip` and without it
+// (`goneAlone`), compared: an error where what the checker noted differs,
+// naming a node one keeps and the other drops, so a way two roots share a
+// node that `reachSharers` does not know fails the build that has it.
+fn reachedSkipCompare(
+  program: Program
+  typed: Typed
+  skipped: Map<int, bool>
+  services: bool = true
+) -> null | codegen.CodegenError:
+  skipping = reachedLiveChecked(program, typed, skipped, services, true)
+  walking = reachedLiveChecked(program, typed, skipped, services, false)
+  if skipping is codegen.CodegenError: return skipping
+  if walking is codegen.CodegenError: return walking
+  passes = reachKeysDiffer(skipping.typed.capability_passes, walking.typed.capability_passes)
+  masks = reachKeysDiffer(skipping.typed.capability_masks, walking.typed.capability_masks)
+  at = passes ?: masks ?: return null
+  node = program.nodes.get(at) ?: noNode()
+  codegen.CodegenError(
+    message: f'--reached-only cut the capability notes differently with and without LSC_REACHED_SKIP, at node ${at} (`${node.kind}`, line ${node.line}): two functions share a node in a way reach.lsc does not know (`reachSharers`); LSC_REACHED_SKIP=off walks every kept function'
+  )
+
+// A key that one of `a` and `b` holds and the other does not, or null.
+fn reachKeysDiffer<V>(a: Map<int, V>, b: Map<int, V>) -> int | null:
+  for id, _ in a:
+    if not b.has(id): return id
+  for id, _ in b:
+    if not a.has(id): return id
+  null
+
+// The nodes under each of `funcs`, its own node and its parameters' too.
+fn reachNodesUnder(program: Program, funcs: List<Func>) -> Map<int, bool>:
+  mut seen = Map<int, bool>()
+  for func in funcs:
+    mut stack = [func.node]
+    while stack.length() > 0:
+      at = now stack.pop() ?: break
+      if seen.has(at): continue
+      now seen[at] = true
+      node = program.nodes.get(at) ?: continue
+      for kid in node.kids:
+        if kid >= 0 and not seen.has(kid): now stack.push(kid)
+  seen
+
+// What `reachedLive` left, read again: a call or method that the checker
+// resolved to a function of `whole` that `live` no longer has is an error
+// that names it, never a call bind leaves unbound (bind.lsc binds a
+// method only where its function is there).
+fn reachCheck(whole: Program, live: Program, typed: Typed) -> null | codegen.CodegenError:
+  mut had = Map<str, bool>()
+  for func in whole.funcs:
+    now had[func.name] = true
+  mut has = Map<str, bool>()
+  for func in live.funcs:
+    now has[func.name] = true
+  for func in live.funcs:
+    mut stack = [func.node]
+    while stack.length() > 0:
+      at = now stack.pop() ?: break
+      node = live.nodes.get(at) ?: continue
+      k = node.kind
+      if k == "call" or k == "method" or k == "optional-method-call":
+        if call := typed.calls.get(at):
+          if had.has(call.name) and not has.has(call.name):
+            return codegen.CodegenError(
+              message: f'--reached-only dropped `${call.name}`, which `${func.name}` calls (reach.lsc, `reachedLive`; LSC_REACHED_ONLY=off builds every function)'
+            )
+        if k == "call" and had.has(node.text) and not has.has(node.text):
+          return codegen.CodegenError(
+            message: f'--reached-only dropped `${node.text}`, which `${func.name}` calls (reach.lsc, `reachedLive`; LSC_REACHED_ONLY=off builds every function)'
+          )
+      for kid in node.kids:
+        if kid >= 0: now stack.push(kid)
+  null
+
+// A lowering error of a build that passed `--reached-only`: one that
+// found no function's label names the cut and its kill switch, so a root
+// the walk missed says how to build on while it is fixed.
+fn reachedHint(failed: codegen.CodegenError, reached: bool) -> codegen.CodegenError:
+  if not reached or not failed.message.startsWith("lsc2 found no label for"): return failed
+  codegen.CodegenError(
+    message: (
+      failed.message
+      + "; this build passed --reached-only, which lowers only what it reaches (reach.lsc), and LSC_REACHED_ONLY=off builds every function"
+      + "; LSC_REACHED_SERVICES=off keeps every service and the rest of the cut whole"
+    )
+  )
+
+// `--reached-only`'s word (heap.lsc, `Budgets.reached`).
+fn reachedOnlyFlag() -> str:
+  "--reached-only"
+
+// Whether `lsc test` and `lsc run --dev` pass `--reached-only` to their build
+// child: yes, unless `LSC_REACHED_ONLY` is `off`, the kill switch for one
+// run. `reachedOnlyCut` reads it
+// for every build given the flag.
+fn reachedOnlyWanted[env]() -> bool:
+  raw = env.getRaw("LSC_REACHED_ONLY") ?: return reachedOnlyFrom(null)
+  text = raw.text()
+  if text is str: return reachedOnlyFrom(text)
+  reachedOnlyFrom(null)
+
+// Whether a build given `--reached-only` `count` times cuts to what it
+// reaches: once, unless `LSC_REACHED_ONLY` is `off`. The kill switch wins
+// over the flag, in `lsc build` (driver.lsc) and in lsc2's entry point
+// (main.lsc), which a build child runs with the variable it inherits: a
+// switch a flag can beat is no kill switch. So
+// the hints that say `LSC_REACHED_ONLY=off` builds every function hold
+// for every build.
+fn reachedOnlyCut[env](count: int) -> bool:
+  count == 1 and reachedOnlyWanted()
+
+// Whether `LSC_REACHED_ONLY` is `verify`: a `--reached-only` build then
+// checks every body and compares the reached check with it
+// (reach_check.lsc). Both build paths read it: `lsc build`'s (driver.lsc) and
+// lsc2's entry point (main.lsc), which a test's build child runs with the
+// variable it inherits; `lsc test` then builds each test, with no run
+// cache hit (tester.lsc).
+fn reachedOnlyVerify[env]() -> bool:
+  raw = env.getRaw("LSC_REACHED_ONLY") ?: return false
+  text = raw.text()
+  if text is str: return text == "verify"
+  false
+
+// Whether step 1 of the reached check is the walk (reach_check.lsc,
+// `reachedWalk`): on unless
+// `LSC_REACHED_WALK=off`, the kill switch, which brings discovery back. A
+// build child reads it, since it inherits the variable.
+fn reachedWalkOn[env]() -> bool:
+  raw = env.getRaw("LSC_REACHED_WALK") ?: return true
+  text = raw.text()
+  if text is str: return text != "off"
+  true
+
+// Which check a `--reached-only` build runs (reach_check.lsc,
+// `reachedAutoShare`): "auto", the default, takes the cached full check
+// when the walk reaches at least the share of library bodies where the
+// reached check's uncached pass costs as much as the cached full check,
+// and the reached check below it; "reached" always runs the reached check,
+// as before (the kill switch); "full" always takes the cached full check.
+// Either way, a full check that refuses sends the build to the reached
+// check, so what a build reports is what the reached check reports. A
+// build child reads it, since it inherits the variable.
+fn reachedCheckMode[env]() -> str:
+  raw = env.getRaw("LSC_REACHED_CHECK") ?: return "auto"
+  text = raw.text()
+  if text is str:
+    if text == "reached" or text == "full": return text
+  "auto"
+
+// The key words of a mode other than "auto" (`reachedCheckMode`), in the
+// run key and the build key, so a build of one forced mode is never reused
+// for another: the cached full check's `looks_inside` is exact where the
+// reached check's is conservative. Auto, which may take either check, adds
+// none and shares main's cut key, which is safe since a conservative
+// `looks_inside` lowers correctly (reach_check.lsc, `reachedCompare`).
+fn reachedCheckKeyWords(mode: str) -> List<str>:
+  if mode == "auto": return []
+  [f'LSC_REACHED_CHECK=${mode}']
+
+// `LSC_REACHED_WALK=off`'s words, in the run key (run.lsc,
+// `runReachedKeyWords`).
+fn reachedWalkOff() -> str:
+  "LSC_REACHED_WALK=off"
+
+// Whether a `--reached-only` cut drops the services no reached node
+// names: yes, unless `LSC_REACHED_SERVICES` is `off`, the services cut's
+// own kill switch, which keeps every
+// service and leaves the rest of the cut on. The build child reads it
+// (main.lsc, driver.lsc), and the run key carries it (run.lsc).
+fn reachedServicesWanted[env]() -> bool:
+  raw = env.getRaw("LSC_REACHED_SERVICES") ?: return reachedOnlyFrom(null)
+  text = raw.text()
+  if text is str: return reachedOnlyFrom(text)
+  reachedOnlyFrom(null)
+
+// Whether the cut walks only the nodes it must (reach.lsc, `goneAlone`):
+// yes, unless `LSC_REACHED_SKIP` is `off`, its kill switch. The build
+// child reads it (main.lsc, driver.lsc); the output is the same either
+// way, so no key holds it.
+fn reachedSkipWanted[env]() -> bool:
+  raw = env.getRaw("LSC_REACHED_SKIP") ?: return true
+  text = raw.text()
+  if text is str: return text != "off"
+  true
+
+// Whether the `--reached-only` cut's walk reads node types from a list by
+// node id (`reachDenseTypes`): yes, unless `LSC_DENSE_TYPES` is `off`, its
+// kill switch, which reads the map as before. Other walks read the map
+// either way (`reachedLive`'s `dense` is false unless the cut passes it). The build child reads it
+// (main.lsc, driver.lsc); the walk reaches the same nodes either way, so
+// no key holds it.
+fn reachDenseWanted[env]() -> bool:
+  raw = env.getRaw("LSC_DENSE_TYPES") ?: return true
+  text = raw.text()
+  if text is str: return text != "off"
+  true
+
+// Whether the cut's call check runs (`reachCheck`): `LSC_REACH_CHECK=on`
+// or `off` says; `auto`, or unset, runs it in CI, as fix-on-build reads
+// it (fix_on_build.lsc, `fixInCiOf`: `CI` set to anything but `false` or
+// empty, or Jenkins', Azure Pipelines' or TeamCity's own variable), and
+// under `LSC_REACHED_ONLY=verify`, and skips it in other edit builds,
+// where bind refuses a call to a dropped function itself (bind.lsc,
+// `droppedCallee`). The build child reads it (main.lsc, driver.lsc).
+fn reachCheckWanted[env]() -> bool:
+  in_ci = fixInCiOf(
+    fixVariable("CI")
+    fixVariable("JENKINS_URL")
+    fixVariable("TF_BUILD")
+    fixVariable("TEAMCITY_VERSION")
+  )
+  reachCheckWantedOf(fixVariable("LSC_REACH_CHECK"), in_ci, reachedOnlyVerify())
+
+// `reachCheckWanted` of `mode` (`LSC_REACH_CHECK`), `ci` (whether the
+// environment is a CI's, `fixInCiOf`) and `verify`
+// (`LSC_REACHED_ONLY=verify`).
+fn reachCheckWantedOf(mode: str, ci: bool, verify: bool) -> bool:
+  if mode == "on": return true
+  if mode == "off": return false
+  ci or verify
+
+// `LSC_REACHED_SERVICES=off`'s words, in the run key and the hint.
+fn reachedServicesOff() -> str:
+  "LSC_REACHED_SERVICES=off"
+
+// `reachedOnlyWanted` of `LSC_REACHED_ONLY`'s value, null where it is
+// unset or not text: only `off` turns the cut off.
+fn reachedOnlyFrom(value: str | null) -> bool:
+  if given := value: return given != "off"
+  true

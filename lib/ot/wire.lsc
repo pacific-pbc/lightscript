@@ -1,0 +1,527 @@
+// The wire reader (docs/ot.md, "The wire reader"): a message's text,
+// `{"ops": [{"body","replica_key","sig"}, ...]}`, read into a `Message`. It
+// counts the message's bytes before it parses, reads each op's body under
+// its own byte cap, checks every field at the boundary, and stops at the
+// first fault. Its refusals record nothing, and name no ids.
+
+import json
+
+fn unreadable(message: str) -> OtError:
+  OtError(kind: "unreadable", message: message)
+
+// The deepest a value may sit in a message: the root is at depth 0, and a
+// value at depth 65 is refused (docs/ot.md, The wire reader, item 3.3: no
+// value is deeper than 64).
+pub fn maxDepth() -> int:
+  64
+
+// Whether no value at or below `node`, which sits at `depth`, is deeper
+// than `limit`.
+fn withinDepth(doc: json.Doc, node: int, depth: int, limit: int) -> bool:
+  if depth > limit: return false
+  kind = doc.kind(node)
+  if kind == "list" or kind == "object":
+    for child in doc.items(node):
+      if not withinDepth(doc, child, depth.add(1, saturate), limit): return false
+  true
+
+// The deepest a value may sit below an op body's `prov`: the body's `prov`
+// is at depth 4 of a message, so a message that carries it stays within
+// `maxDepth()`.
+pub fn maxProvDepth() -> int:
+  maxDepth().sub(4, saturate)
+
+fn badProv(message: str) -> OtError:
+  OtError(kind: "bad-prov", message: message)
+
+// An op body's `prov` (The wire reader, item 2.4.9): an object of 1 to
+// `maxProvKeys()` members, no value more than `maxProvDepth()` below it,
+// every number in it a count, and its JCS text at most `maxProvBytes()`;
+// else `bad-prov`. The value is its JCS text: lsc/ot reads nothing else in
+// it. On the wire, the message's depth check comes first, so the depth
+// check here guards a client's edit, and a side's `signed` body in a
+// shared author `ForkProof`, whose cap is one level deeper
+// (`maxAuthorForkDepth()`).
+fn readProv(doc: json.Doc, node: int) -> str | OtError:
+  if doc.kind(node) != "object": return badProv("prov is an object")
+  count = doc.len(node)
+  if count == 0: return badProv("prov has no members; a body with no prov leaves the field out")
+  if count > maxProvKeys():
+    return badProv("prov has " + count.text() + " members; the limit is " + maxProvKeys().text())
+  if docDepth(doc, node) > maxProvDepth():
+    return badProv("prov nests deeper than " + maxProvDepth().text())
+  if not opaqueNumbers(doc, node):
+    return badProv("a number in prov is not an integer from 0 to 2^53 - 1")
+  text = json.jcs(doc, node)
+  if text is json.JsonError: return badProv("prov has no JCS text: " + clip(text.message))
+  size = text.bytes().length()
+  if size > maxProvBytes():
+    return badProv("prov is " + size.text() + " bytes; the limit is " + maxProvBytes().text())
+  text
+
+// A `prov` for a client's edit, as JSON text: its JCS text, by the checks of
+// the wire reader, else `bad-prov`. The note layer writes the text; lsc/ot
+// gives it no meaning.
+pub fn provText(text: str) -> str | OtError:
+  doc = json.parseStrict(text)
+  if doc is json.JsonError: return badProv("prov is not JSON: " + clip(doc.message))
+  readProv(doc, doc.root())
+
+fn wireString(doc: json.Doc, node: int, key: str) -> str | null:
+  child = doc.get(node, key) ?: return null
+  if doc.kind(child) != "string": return null
+  value = doc.string(child)
+  if value is json.JsonError: return null
+  value
+
+// A JSON integer from 0 to 2^53 - 1, digits only.
+fn wireCount(doc: json.Doc, node: int, key: str) -> int | null:
+  child = doc.get(node, key) ?: return null
+  if doc.kind(child) != "number": return null
+  otCount(doc.text(child))
+
+// A name field: `[a-z0-9_-]{1,64}`, else `kind`.
+fn wireName(doc: json.Doc, node: int, key: str, kind: str) -> str | OtError:
+  value = (
+    wireString(doc, node, key)
+    ?: return OtError(kind: kind, message: key + " is not a string")
+  )
+  if not isName(value): return badName(kind, key, value)
+  value
+
+// The canonical bytes of an op body, `opPrefix()` and its JCS text, count
+// toward the 256 KiB cap. A body that has no JCS text, such as one with a
+// number out of range, counts its own text; its field checks then refuse it.
+fn bodySize(doc: json.Doc, body: int) -> int:
+  canonical = json.jcs(doc, body)
+  if canonical is str: return opPrefix().bytes().length().add(canonical.bytes().length(), saturate)
+  opPrefix().bytes().length().add(doc.text(body).bytes().length(), saturate)
+
+// The fields an op body may have (docs/ot.md, Messages, item 2): the nine,
+// or the nine and `prov`.
+fn bodyFieldsAre(doc: json.Doc, body: int) -> bool:
+  fields = doc.keys(body).sortedBy(key => key)
+  nine = ["after", "author", "base", "base_head", "batch_size", "doc", "id", "op", "time"]
+  fields == nine or
+  fields ==
+  ["after", "author", "base", "base_head", "batch_size", "doc", "id", "op", "prov", "time"]
+
+// The fields in the order of The wire reader, items 2.4.4 to 2.4.9, and of
+// the reference's `read_body`: the names, `base` (`bad-component`), then
+// `base_head` and `after` (`unreadable`), `batch_size`, `time`, `op` and
+// `prov`. So a body with a bad `base` and a bad `after` is `bad-component`.
+fn readBody(doc: json.Doc, body: int) -> Body | OtError:
+  author = wireName(doc, body, "author", "bad-author")!
+  note = wireName(doc, body, "doc", "bad-doc")!
+  id = wireName(doc, body, "id", "bad-id")!
+  base = (
+    wireCount(doc, body, "base")
+    ?: return OtError(kind: "bad-component", message: "base is not 0 to 2^53 - 1")
+  )
+  base_head = wireString(doc, body, "base_head") ?: ""
+  if not isHex(base_head): return unreadable("base_head is 64 lowercase hex digits")
+  after_node = doc.get(body, "after") ?: return unreadable("a body has an after")
+  let after: str | null = null
+  if not doc.isNull(after_node):
+    digest = wireString(doc, body, "after") ?: ""
+    if not isHex(digest): return unreadable("after is null or 64 lowercase hex digits")
+    now after = digest
+  batch_size = (
+    wireCount(doc, body, "batch_size")
+    ?: return OtError(kind: "bad-component", message: "batch_size is not 0 to 2^53 - 1")
+  )
+  if batch_size < 1 or batch_size > maxBatchOps():
+    return OtError(kind: "bad-component", message: "batch_size is 1 to " + maxBatchOps().text())
+  time = (
+    wireCount(doc, body, "time")
+    ?: return OtError(kind: "bad-component", message: "time is not 0 to 2^53 - 1")
+  )
+  op_node = doc.get(body, "op") ?: return unreadable("a body has an op")
+  op = parseOp(doc, op_node)!
+  let prov: str | null = null
+  prov_node = doc.get(body, "prov")
+  if prov_node is int: now prov = readProv(doc, prov_node)!
+  Body(
+    after: after
+    author: author
+    base: base
+    base_head: base_head
+    batch_size: batch_size
+    doc: note
+    id: id
+    op: op
+    prov: prov
+    time: time
+  )
+
+// Reads a message from its wire text.
+pub fn readMessage(text: str) -> Message | OtError:
+  // The JSON profile (docs/ot.md, "Messages"): UTF-8, RFC 8259, no byte
+  // order mark, no duplicate member name, nesting at most 64 deep.
+  raw = text.bytes()
+  if otByte(raw, 0) == 239 and otByte(raw, 1) == 187 and otByte(raw, 2) == 191:
+    return unreadable("the message starts with a byte order mark")
+  size = raw.length()
+  if size > maxMessageBytes():
+    return unreadable(
+      "the message is " + size.text() + " bytes; the limit is " + maxMessageBytes().text()
+    )
+  // `parseStrict` refuses a duplicate member name anywhere, and nesting past
+  // lib/json's own cap of 512; the reader then caps nesting at 64.
+  doc = json.parseStrict(text)
+  if doc is json.JsonError: return unreadable("the message is not JSON: " + clip(doc.message))
+  root = doc.root()
+  if not withinDepth(doc, root, 0, maxDepth()):
+    return unreadable("the message nests deeper than " + maxDepth().text())
+  if doc.kind(root) != "object": return unreadable("a message is an object")
+  if doc.keys(root) != ["ops"]: return unreadable("a message has one member, ops")
+  list = doc.get(root, "ops") ?: return unreadable("a message has ops")
+  if doc.kind(list) != "list": return unreadable("ops is a list")
+  count = doc.len(list)
+  if count == 0: return OtError(kind: "empty-batch", message: "a batch with no ops")
+  if count > maxBatchOps():
+    return OtError(
+      kind: "batch-too-large"
+      message: "the batch has " + count.text() + " ops; the limit is " + maxBatchOps().text()
+    )
+  mut bodies: List<Body> = []
+  mut ops: List<BatchOp> = []
+  for item in doc.items(list):
+    if doc.kind(item) != "object": return unreadable("a signed op is an object")
+    if doc.keys(item).sortedBy(key => key) != ["body", "replica_key", "sig"]:
+      return unreadable("a signed op is {\"body\",\"replica_key\",\"sig\"}")
+    sig = wireString(doc, item, "sig") ?: return unreadable("sig is a string")
+    replica_key = wireString(doc, item, "replica_key") ?: ""
+    if not isHex(replica_key): return unreadable("replica_key is 64 lowercase hex digits")
+    body = doc.get(item, "body") ?: return unreadable("a signed op has a body")
+    // The body's shape is checked before its bytes are counted, so that the
+    // count reads nine or ten fields; both faults are `unreadable`.
+    if doc.kind(body) != "object":
+      return unreadable("a body is an object")
+    if not bodyFieldsAre(doc, body):
+      return unreadable("a body has the fields of docs/ot.md, Messages")
+    body_size = bodySize(doc, body)
+    if body_size > maxBodyBytes():
+      return unreadable(
+        "an op body is " + body_size.text() + " bytes; the limit is " + maxBodyBytes().text()
+      )
+    read = readBody(doc, body)!
+    now bodies.push(read)
+    now ops.push(
+      BatchOp(
+        id: read.id
+        op: read.op
+        prov: read.prov
+        time: read.time
+        replica_key: replica_key
+        sig: sig
+      )
+    )
+  first = bodies.get(0) ?: return OtError(kind: "empty-batch", message: "a batch with no ops")
+  let before: str | null = null
+  for body in bodies:
+    shared = (
+      body.author == first.author
+      and body.base == first.base
+      and body.base_head == first.base_head
+      and body.doc == first.doc
+      and body.batch_size == count
+    )
+    if not shared or body.after != before: return unreadable("the ops do not form one whole batch")
+    now before = bodyDigest(body)
+  Message(
+    author: first.author
+    base: first.base
+    base_head: first.base_head
+    doc: first.doc
+    ops: ops
+  )
+
+// The most bytes of a shared proof's text (docs/ot.md, Signed heads, item
+// 9.5): the wire reader's 1 MiB message cap, so that a server that signs
+// many rotations cannot make a receiver check an unbounded chain.
+pub fn maxSharedProofBytes() -> int:
+  maxMessageBytes()
+
+// The most bytes of a side's `chain` in a shared author `ForkProof`, as
+// compact JCS text (docs/ot.md, Signing, item 6.7.5): the 1 MiB cap of a
+// shared proof, which bounds the signature checks on one chain.
+pub fn maxChainBytes() -> int:
+  maxSharedProofBytes()
+
+fn proofString(doc: json.Doc, node: int, key: str) -> str | OtError:
+  wireString(doc, node, key) ?: unreadable(key + " is a string")
+
+fn proofKey(doc: json.Doc, node: int, key: str) -> str | OtError:
+  value = proofString(doc, node, key)!
+  if not isHex(value): return unreadable(key + " is 64 lowercase hex digits")
+  value
+
+// A statement's or a rotation's `doc`: `[a-z0-9_-]{1,64}`, else `unreadable`,
+// as the reference's `name_member`.
+fn proofName(doc: json.Doc, node: int, key: str) -> str | OtError:
+  value = wireString(doc, node, key) ?: ""
+  if not isName(value): return unreadable(key + " is [a-z0-9_-]{1,64}")
+  value
+
+// A count in a proof, from 0 to 2^53 - 1, digits only; else `bad-component`,
+// as the reference's `uint_member` and the wire reader's field rule (The
+// wire reader, item 3.4).
+fn proofCount(doc: json.Doc, node: int, key: str) -> int | OtError:
+  (
+    wireCount(doc, node, key)
+    ?: OtError(kind: "bad-component", message: key + " is not 0 to 2^53 - 1")
+  )
+
+// A head in a proof, its members in the reference's order: `doc`,
+// `revision`, `head`, `server_key`, `sig`.
+fn proofStatement(doc: json.Doc, node: int) -> HeadStatement | OtError:
+  if (
+    doc.kind(node) != "object"
+    or doc.keys(node).sortedBy(key => key) != ["doc", "head", "revision", "server_key", "sig"]
+  ):
+    return unreadable("a head statement is {\"doc\",\"head\",\"revision\",\"server_key\",\"sig\"}")
+  HeadStatement(
+    doc: proofName(doc, node, "doc")!
+    revision: proofCount(doc, node, "revision")!
+    head: proofKey(doc, node, "head")!
+    server_key: proofKey(doc, node, "server_key")!
+    sig: proofString(doc, node, "sig")!
+  )
+
+// A rotation in a proof, its members in the reference's order: `doc`,
+// `revision`, `new_key`, `server_key`, `sig`.
+fn proofRotation(doc: json.Doc, node: int) -> Rotation | OtError:
+  if (
+    doc.kind(node) != "object"
+    or doc.keys(node).sortedBy(key => key) != ["doc", "new_key", "revision", "server_key", "sig"]
+  ):
+    return unreadable("a rotation is {\"doc\",\"new_key\",\"revision\",\"server_key\",\"sig\"}")
+  Rotation(
+    doc: proofName(doc, node, "doc")!
+    revision: proofCount(doc, node, "revision")!
+    new_key: proofKey(doc, node, "new_key")!
+    server_key: proofKey(doc, node, "server_key")!
+    sig: proofString(doc, node, "sig")!
+  )
+
+// Reads a shared proof from its wire text (docs/ot.md, Signed heads, item
+// 8.4), `{"a","b","chain","kind"}` under the JSON profile: `kind` is
+// `server-fork` (`a` and `b` are heads), `rotation-then-head` (`a` is a
+// rotation, `b` a head) or `two-rotations` (both rotations); `chain` is the
+// signed rotations in order from the genesis key. It counts bytes before it
+// parses: a text over `maxSharedProofBytes()` is `unreadable`, as is a
+// missing or extra member, or any other fault. Each `sig` is read as a
+// string and judged by the `StatementVerifier`, as in `readMessage`; a
+// `doc` other than the receiver's note fails in `checkSharedProof`. The
+// proof's stored record is empty: a receiver never trusts one.
+pub fn readSharedProof(text: str) -> SharedProof | OtError:
+  // The cap comes first, as in the reference's `read_shared_proof`:
+  // `length()` counts UTF-8 bytes, so an oversized text is refused before
+  // it is parsed. Natively the count makes no copy of the text. On node,
+  // `$strLen` encodes a text over 65,536 UTF-16 units to UTF-8 once to
+  // count it, so that one copy comes before the cap.
+  size = text.length()
+  if size > maxSharedProofBytes():
+    return unreadable(
+      "the shared proof is " + size.text() + " bytes; the limit is " + maxSharedProofBytes().text()
+    )
+  raw = (text.slice(0, 3) ?: "").bytes()
+  if otByte(raw, 0) == 239 and otByte(raw, 1) == 187 and otByte(raw, 2) == 191:
+    return unreadable("the shared proof starts with a byte order mark")
+  doc = json.parseStrict(text)
+  if doc is json.JsonError: return unreadable("the shared proof is not JSON: " + clip(doc.message))
+  root = doc.root()
+  if not withinDepth(doc, root, 0, maxDepth()):
+    return unreadable("the shared proof nests deeper than " + maxDepth().text())
+  if (
+    doc.kind(root) != "object"
+    or doc.keys(root).sortedBy(key => key) != ["a", "b", "chain", "kind"]
+  ):
+    return unreadable("a shared proof is {\"a\",\"b\",\"chain\",\"kind\"}")
+  chain_node = doc.get(root, "chain") ?: return unreadable("a shared proof has a chain")
+  if doc.kind(chain_node) != "list": return unreadable("chain is a list")
+  mut chain: List<Rotation> = []
+  for item in doc.items(chain_node):
+    now chain.push(proofRotation(doc, item)!)
+  a = doc.get(root, "a") ?: return unreadable("a shared proof has an a")
+  b = doc.get(root, "b") ?: return unreadable("a shared proof has a b")
+  kind = proofString(doc, root, "kind")!
+  record = KeyRecord(ranges: [], forgotten: [])
+  if kind == "server-fork":
+    proof = ServerForkProof(a: proofStatement(doc, a)!, b: proofStatement(doc, b)!, record: record)
+    return SharedProof(proof: proof, chain: chain)
+  if kind == "rotation-then-head":
+    proof = RotationForkProof(
+      kind: kind
+      rotation: proofRotation(doc, a)!
+      head: proofStatement(doc, b)!
+      other: null
+      record: record
+    )
+    return SharedProof(proof: proof, chain: chain)
+  if kind == "two-rotations":
+    proof = RotationForkProof(
+      kind: kind
+      rotation: proofRotation(doc, a)!
+      head: null
+      other: proofRotation(doc, b)!
+      record: record
+    )
+    return SharedProof(proof: proof, chain: chain)
+  unreadable("kind is server-fork, rotation-then-head or two-rotations")
+
+// The most bytes of a shared author `ForkProof`'s text, counted before it
+// is parsed (docs/ot.md, Signing, item 6.8): 4 MiB, which holds two sides
+// of one entry each, however large.
+pub fn maxAuthorForkBytes() -> int:
+  4_194_304
+
+// The deepest a value may sit in a shared author `ForkProof` (docs/ot.md,
+// Signing, item 6.7.3): 65, one level past `maxDepth()`, since an entry's
+// body sits one level deeper in a proof than a body sits in a message. The
+// root is at 0 in both:
+// 1. a message: `ops` 1, the signed op 2, its body 3, the body's `prov` 4;
+// 2. a proof: a side 1, `entries` 2, the entry 3, its body 4, `prov` 5.
+// So a `prov` `maxProvDepth()` deep, which a message carries at
+// 4 + 60 = 64, sits at 5 + 60 = 65 in a proof's entry, as does a value of
+// the body's `op` at 64 of its message. A side's `signed` body sits at 3,
+// as in a message, and `readProv` holds each `prov` to `maxProvDepth()`.
+pub fn maxAuthorForkDepth() -> int:
+  maxProvDepth().add(5, saturate)
+
+// Whether `node` is an object with exactly the members `want`, sorted.
+fn membersAre(doc: json.Doc, node: int, want: List<str>) -> bool:
+  doc.kind(node) == "object" and doc.keys(node).sortedBy(key => key) == want
+
+// An op body in a proof, by the checks of the wire reader: its nine or ten
+// fields, its 256 KiB cap, then each field.
+fn proofBody(doc: json.Doc, node: int) -> Body | OtError:
+  if doc.kind(node) != "object" or not bodyFieldsAre(doc, node):
+    return unreadable("a body has the fields of docs/ot.md, Messages")
+  size = bodySize(doc, node)
+  if size > maxBodyBytes():
+    return unreadable(
+      "an op body is " + size.text() + " bytes; the limit is " + maxBodyBytes().text()
+    )
+  readBody(doc, node)
+
+// A signed op in a proof: `{"body","replica_key","sig"}`, read in the
+// reference's order: `sig`, `replica_key`, then the body. Its `sig` is read
+// as a string and judged by the `Verifier`, as in `readMessage`.
+fn proofSigned(doc: json.Doc, node: int) -> SignedOp | OtError:
+  if not membersAre(doc, node, ["body", "replica_key", "sig"]):
+    return unreadable("a signed op is {\"body\",\"replica_key\",\"sig\"}")
+  sig = proofString(doc, node, "sig")!
+  replica_key = proofKey(doc, node, "replica_key")!
+  body = doc.get(node, "body") ?: return unreadable("a signed op has a body")
+  SignedOp(body: proofBody(doc, body)!, replica_key: replica_key, sig: sig)
+
+// A log entry in a proof: `{"body","hash","op","prev","revision"}`. Its
+// `op` is read in normal form, but not held to the component and insert
+// limits (Signing, item 6.7.4): a transformed op can pass them.
+fn proofEntry(doc: json.Doc, node: int) -> LoggedEntry | OtError:
+  if not membersAre(doc, node, ["body", "hash", "op", "prev", "revision"]):
+    return unreadable("a log entry is {\"body\",\"hash\",\"op\",\"prev\",\"revision\"}")
+  body = doc.get(node, "body") ?: return unreadable("a log entry has a body")
+  op = doc.get(node, "op") ?: return unreadable("a log entry has an op")
+  LoggedEntry(
+    body: proofBody(doc, body)!
+    hash: proofKey(doc, node, "hash")!
+    op: parseLoggedOp(doc, op)!
+    prev: proofKey(doc, node, "prev")!
+    revision: proofCount(doc, node, "revision")!
+  )
+
+// The bytes of a chain as compact JCS text. A chain that has no JCS text,
+// such as one with a number out of range, counts its own text; the rotation
+// checks then refuse it.
+fn chainSize(doc: json.Doc, chain: int) -> int:
+  canonical = json.jcs(doc, chain)
+  if canonical is str: return canonical.length()
+  doc.text(chain).length()
+
+// A shared side: `{"chain","entries","signed","statement"}`, read in the
+// reference's order: the shape, the chain's 1 MiB cap (Signing, item
+// 6.7.5), the chain's rotations, `signed`, the entries, then the statement.
+fn proofSide(doc: json.Doc, node: int) -> SharedSide | OtError:
+  if not membersAre(doc, node, ["chain", "entries", "signed", "statement"]):
+    return unreadable(
+      "a side of an author proof is {\"chain\",\"entries\",\"signed\",\"statement\"}"
+    )
+  chain_node = doc.get(node, "chain") ?: return unreadable("a side has a chain")
+  entries_node = doc.get(node, "entries") ?: return unreadable("a side has entries")
+  if doc.kind(chain_node) != "list" or doc.kind(entries_node) != "list":
+    return unreadable("chain and entries are lists")
+  if chainSize(doc, chain_node) > maxChainBytes(): return unreadable("the chain is over 1 MiB")
+  mut chain: List<Rotation> = []
+  for item in doc.items(chain_node):
+    now chain.push(proofRotation(doc, item)!)
+  signed_node = doc.get(node, "signed") ?: return unreadable("a side has a signed op")
+  signed = proofSigned(doc, signed_node)!
+  mut entries: List<LoggedEntry> = []
+  for item in doc.items(entries_node):
+    now entries.push(proofEntry(doc, item)!)
+  statement_node = doc.get(node, "statement") ?: return unreadable("a side has a statement")
+  statement = proofStatement(doc, statement_node)!
+  SharedSide(
+    chain: chain
+    side: AcceptedBody(signed: signed, entries: entries, statement: statement)
+  )
+
+// Reads a shared author `ForkProof` from its text (docs/ot.md, Signing,
+// item 6.7): `{"a","b","kind"}`, `kind` `author-fork`, under the JSON
+// profile, with values nested at most `maxAuthorForkDepth()` deep, not
+// `maxDepth()`. The bytes are counted before they are parsed: a text over
+// `maxAuthorForkBytes()` is `unreadable`, as is a missing or extra member
+// of the proof, a side, an entry, a statement or a rotation. It checks
+// nothing about acceptance: that is `verifyAuthorFork`.
+pub fn readAuthorFork(text: str) -> AuthorForkProof | OtError:
+  // `length()` counts UTF-8 bytes: natively with no copy of the text, and
+  // on node with one UTF-8 encoding of a text over 65,536 UTF-16 units
+  // (`$strLen`).
+  if text.length() > maxAuthorForkBytes():
+    return unreadable("the proof is over 4 MiB")
+  raw = (text.slice(0, 3) ?: "").bytes()
+  if otByte(raw, 0) == 239 and otByte(raw, 1) == 187 and otByte(raw, 2) == 191:
+    return unreadable("the proof starts with a byte order mark")
+  doc = json.parseStrict(text)
+  if doc is json.JsonError: return unreadable("the proof is not JSON: " + clip(doc.message))
+  root = doc.root()
+  if not withinDepth(doc, root, 0, maxAuthorForkDepth()):
+    return unreadable("the proof nests deeper than " + maxAuthorForkDepth().text())
+  if not membersAre(doc, root, ["a", "b", "kind"]):
+    return unreadable("an author proof is {\"a\",\"b\",\"kind\"}")
+  if proofString(doc, root, "kind")! != "author-fork": return unreadable("kind is author-fork")
+  a = doc.get(root, "a") ?: return unreadable("an author proof has an a")
+  b = doc.get(root, "b") ?: return unreadable("an author proof has a b")
+  AuthorForkProof(a: proofSide(doc, a)!, b: proofSide(doc, b)!)
+
+// Whether a shared author fork's text holds for a receiver of the note
+// `doc` (`readAuthorFork`, then `verifyAuthorFork`): null, or the fault.
+// A text the reader refuses is `unreadable`.
+pub fn verifyAuthorForkText(
+  doc: str
+  text: str
+  genesis_key: str
+  forgotten: List<str>
+  verifier: Verifier
+  statements: StatementVerifier
+) -> null | VerifyError:
+  proof = readAuthorFork(text)
+  if proof is OtError: return VerifyError(kind: proof.kind, message: proof.message)
+  verifyAuthorFork(doc, genesis_key, forgotten, proof, verifier, statements)
+
+// Whether a shared proof's text holds for a receiver of the note `doc`
+// (`checkSharedProof`). A text that `readSharedProof` refuses, one over
+// 1 MiB included, proves nothing.
+pub fn checkSharedProofText(
+  doc: str
+  text: str
+  genesis_key: str
+  forgotten: List<str>
+  verifier: StatementVerifier
+) -> bool:
+  shared = readSharedProof(text)
+  if shared is OtError: return false
+  checkSharedProof(doc, shared, genesis_key, forgotten, verifier)

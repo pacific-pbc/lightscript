@@ -1,0 +1,363 @@
+// lsc2's checker: the range loops, `for i in a.until(b):`, `for i in a.through(b):`, `for i in
+// xs.indices():` (and a list comprehension's head of each), and
+// `n.times():`. The checker reads each as the `for` loop it is: `i`'s
+// range runs from `a`'s least value to `b`'s greatest less 1 (`through`:
+// to `b`'s greatest), `indices` and `a.until(xs.length())` with `a` at
+// least 0 give `i` the fact `i < xs.length()` while `xs` is unchanged, and
+// other counters in the body are bounded by the passes the ends allow.
+// Each back end then writes the counting loop (lower_ranges.lsc,
+// js_gen.lsc `rangeFor`): `next = a`, `end = b`, then `while next < end:`
+// with `i = next` and `now next = next + 1` before the body, so `continue`
+// goes on to the next integer; `through` keeps a `going` flag and never
+// computes `end + 1`.
+
+// What a range head gives its loop: the element's type, the loop name's
+// declared type and range, the list `i` indexes while it is unchanged
+// (`list`, a binding id, or -1), and the most passes the ends allow
+// (-1 where an end has no range or the count overflows `int128`; 0 for a
+// range with no passes).
+struct RangeHead:
+  element: int
+  part: Declared
+  list: int
+  passes: int128
+  seq: int
+  // Whether the range is always empty: its body is then dead flow, as
+  // the body of `while i < n:` is where `i < n` cannot hold.
+  dead: bool = false
+
+// The method a range head resolved to (`Typer.noteResolved`), which the
+// back ends read: "RangeUntil", "RangeThrough" or "RangeIndices"; and
+// "RangeTimes", which inline.lsc marks on the `for` it writes for a
+// `times` block (noted "Times").
+fn isRangeMethod(resolved: str) -> bool:
+  (
+    resolved == "RangeUntil"
+    or resolved == "RangeThrough"
+    or resolved == "RangeIndices"
+    or resolved == "RangeTimes"
+  )
+
+// The help that names the range loop, for a range used as a value.
+fn rangeValueHelp(method: str) -> str:
+  if method == "indices":
+    return "a range is a `for` head for now: write `for i in xs.indices():`, or `[for i in xs.indices(): ...]` for a list"
+  f'a range is a `for` head for now: write `for i in a.${method}(b):`, or `[for i in a.${method}(b): ...]` for a list'
+
+// Whether integer type `ty` is one a range counts over: not 128 bits
+// wide, which the back ends do not count in yet.
+fn rangeWidthOk(ty: int) -> bool:
+  ty != (intTypeId("int128") ?: -2) and ty != (intTypeId("uint128") ?: -2)
+
+// The most passes of a range whose start's checked range is `lo_range`
+// and whose end's is `hi_range`: the end's greatest less the start's
+// least (plus 1 when `inclusive`), at least 0, in `int128` with
+// `checked`, as typer_counters.lsc's `counterLoop` counts a `while`
+// loop's; -1 where an end has no range or the count overflows `int128`;
+// 0 for a range with no passes.
+fn rangePasses(lo_range: RangeSet, hi_range: RangeSet, inclusive: bool) -> int128:
+  if lo_range.isEmpty() or hi_range.isEmpty(): return -1.to(int128, wrap)
+  lo = (lo_range.min() ?: return -1.to(int128, wrap)).toI128() ?: return -1.to(int128, wrap)
+  hi = (hi_range.max() ?: return -1.to(int128, wrap)).toI128() ?: return -1.to(int128, wrap)
+  let span = hi.sub(lo, checked) ?: return -1.to(int128, wrap)
+  if inclusive: now span = span.add(1.to(int128, wrap), checked) ?: return -1.to(int128, wrap)
+  if span < 0.to(int128, wrap): return 0.to(int128, wrap)
+  span
+
+// The binding id of the list `xs` that `b`, a range's end, is the
+// length of: `xs.length()` of a named list, or a constant that holds one
+// (typer_proofs.lsc, `listLengthIn`); -1 for any other end.
+fn rangeLengthOf(self: Typer, env: Env, b: int) -> int:
+  self.listLengthIn(env, b, self.flow)
+
+// Whether the list binding `name` stays as it is through every pass of
+// `body`, so a range's end read once still bounds `xs[i]` on the next
+// pass: a `mut` list where nothing in the body changes it (no `now xs...`
+// or index write, no `mut xs` argument; loop_exits.lsc,
+// `changesOrLeaves`, read for changes alone), and a `let` one that
+// `unchangedIn` (typer_counters.lsc) finds unchanged and nothing
+// changes either. `unchangedIn` itself refuses every `mut` binding, as
+// the counter bounds that read it need.
+fn rangeListUnchanged(self: Typer, name: str, body: int) -> bool:
+  local = self.lookup(name) ?: return false
+  if changesOrLeaves(self.program, body, [name], 0, true): return false
+  if local.mut_value: return true
+  self.unchangedIn(name, body)
+
+// The name of binding `id`, or "".
+fn rangeBindingName(self: Typer, id: int) -> str:
+  let i = self.bindings.length()
+  while i > 0:
+    now i = i - 1
+    b = self.bindings.get(i) ?: break
+    if b.id == id: return b.name
+  ""
+
+// The error for a range's end `arg` of type `ty`, which is no integer.
+fn rangeEndError(self: Typer, env: Env, arg: int, m: str, ty: int) -> Diagnostic:
+  withHelp(
+    self.at(arg, f'`${m}` counts to an integer, found `${env.text(ty)}`')
+    f'write `for i in a.${m}(b):` with `a` and `b` integers of one type'
+  )
+
+// The range head that `iter`, a `for` head's or a comprehension's
+// iterable, is, checked; null where it is no range (it is then checked as
+// any iterable is). `body` is the loop's body or the comprehension's
+// item: the list fact holds only when it changes no list it names.
+fn rangeHead(mut self: Typer, mut env: Env, iter: int, body: int) -> RangeHead | Diagnostic | null:
+  n = self.nodeAt(iter)
+  if n.kind != "method": return null
+  m = n.text
+  ranged = (m == "until" or m == "through") and n.kids.length() == 2
+  indexed = m == "indices" and n.kids.length() == 1
+  if not ranged and not indexed: return null
+  receiver = self.kid(iter, 0)
+  if ranged and self.kindAt(self.kid(iter, 1)) == "trailing-block": return null
+  probed = now self.probeExpr(mut env, receiver, -1)
+  // The receiver's own error, which the method's check would give too.
+  if probed is Diagnostic:
+    return probed
+  if indexed and env.kind(probed.ty) != "List": return null
+  if ranged and not env.isInt(probed.ty): return null
+  // A built-in method wins over the program's own function of its name,
+  // and a call that reached that function is an error that says so, as
+  // for any method call (typer_methods.lsc; `builtinWins`), never a
+  // silent switch to the range.
+  if self.ownFunctionOrder(env, probed.ty, m) == "wins":
+    takes = now self.ownFunctionTakes(mut env, receiver, m, probed.ty)
+    if takes:
+      return self.builtinWins(
+        env
+        iter
+        receiver
+        m,
+        n.kids.slice(1, n.kids.length()) ?: []
+        probed.ty
+      )
+  if indexed:
+    pushReceiver(mut self, valueFrame(env))
+    listed = now self.expr(mut env, receiver, -1)
+    popReceiver(mut self)
+    listed!
+    element = tyInt()
+    part = env.declared(element, rangeInts(0, 2147483646))
+    let list = -1
+    r = self.nodeAt(receiver)
+    if r.kind == "name":
+      if local := self.lookup(r.text):
+        if env.kind(local.ty) == "List" and self.rangeListUnchanged(r.text, body):
+          now list = local.id
+    seq = now env.seq(part)
+    now self.record(iter, seq, rangeEmpty())
+    now self.noteResolved(iter, "RangeIndices")
+    return RangeHead(
+      element: element
+      part: part
+      list: list
+      passes: 2147483647.to(int128, wrap)
+      seq: seq
+    )
+  if not env.isInt(probed.ty): return null
+  arg = self.kid(iter, 1)
+  // A literal end takes the other end's type, as a literal operand does.
+  let a: Typing | null = null
+  let b: Typing | null = null
+  if self.literalLike(receiver) and not self.literalLike(arg):
+    tb = (now self.expr(mut env, arg, -1))!
+    if not env.isInt(tb.ty): return self.rangeEndError(env, arg, m, tb.ty)
+    now b = tb
+    now a = (now self.expr(mut env, receiver, tb.ty))!
+  else:
+    pushReceiver(mut self, valueFrame(env))
+    started = now self.expr(mut env, receiver, -1)
+    popReceiver(mut self)
+    ta = started!
+    now a = ta
+    now b = (now self.expr(mut env, arg, if self.literalLike(arg): ta.ty else: -1))!
+  ta = a ?: return aside("a range's start without its type")
+  tb = b ?: return aside("a range's end without its type")
+  if not env.isInt(tb.ty): return self.rangeEndError(env, arg, m, tb.ty)
+  if ta.ty != tb.ty:
+    return withHelp(
+      self.at(
+        iter
+        f'`${m}` counts over integers of one type, and these are `${env.text(ta.ty)}` and `${env.text(tb.ty)}`'
+      )
+      f'convert one end, as in `a.${m}(b.to(${env.text(ta.ty)}, saturate))` or `int(a)`'
+    )
+  element = ta.ty
+  if not rangeWidthOk(element):
+    return self.at(
+      iter
+      gapText(
+        f'a range over `${env.text(element)}` is not built yet: count with `let i`, `while i < n:` and `now i = i + 1`'
+      )
+    )
+  if env.unitOf(element) != "":
+    return self.at(
+      iter
+      f'`${m}` counts plain integers, and this one has the unit `${env.unitOf(element)}`'
+    )
+  full = env.full(element)
+  start = if ta.range.isEmpty(): full else: ta.range
+  stop = if tb.range.isEmpty(): full else: tb.range
+  through = m == "through"
+  lo = start.min() ?: return aside("a range's start without a least value")
+  let hi = stop.max() ?: return aside("a range's end without a greatest value")
+  if not through: now hi = hi.sub(boundOf(1))
+  let range = full.atLeast(lo).atMost(hi)
+  // A range that is always empty never runs its body, which is dead
+  // flow; its name still takes a type.
+  dead = range.isEmpty()
+  if dead: now range = full.atLeast(lo).atMost(lo)
+  part = env.declared(element, range)
+  let list = -1
+  if not through and not lo.below(boundZero()):
+    held = self.rangeLengthOf(env, arg)
+    if held >= 0:
+      name = self.rangeBindingName(held)
+      if name != "" and self.rangeListUnchanged(name, body): now list = held
+  seq = now env.seq(part)
+  now self.record(iter, seq, rangeEmpty())
+  now self.noteResolved(iter, if through: "RangeThrough" else: "RangeUntil")
+  passes = rangePasses(start, stop, through)
+  RangeHead(element: element, part: part, list: list, passes: passes, seq: seq, dead: dead)
+
+// `for i in <range>:` (`rangeHead`), node `id`, with its body.
+fn rangeLoop(
+  mut self: Typer
+  mut env: Env
+  id: int
+  head: RangeHead
+  names: List<str>
+) -> null | Diagnostic:
+  if names.length() != 1:
+    return withHelp(
+      self.at(id, "a range gives one integer at a time, so its `for` takes one name")
+      "write `for i in a.until(b):`; for each element and its index, write `for i, x in xs.enumerate():`"
+    )
+  body = self.kid(id, 1)
+  now self.loopPasses(
+    mut env
+    id
+    names
+    head.seq,
+    [head.part]
+    body
+    ""
+    head.passes
+    head.list
+    head.dead
+  )
+
+// The fact `i < xs.length()` for the loop name `name` of a range head
+// whose list is binding `list`, in the flow, where `list` is one.
+fn rangeListFact(mut self: Typer, name: str, list: int):
+  if list < 0: return
+  local = self.lookup(name) ?: return
+  mut flow = self.flow
+  now self.flow = deadFlow()
+  now flow.addFact(IndexFact(list: list, local: local.id, constant: boundZero(), inclusive: false))
+  now self.flow = flow
+
+// `n.times(): ...`, the statement `id`, on an integer receiver of type
+// `rt`: its block runs `n` times, none for `n` of 0 or less. The block
+// takes no parameter; `return` and `!` in it leave the
+// function that wrote it; `break` and `continue` are an error, as in an
+// `.each` block. Null for a receiver that is no integer.
+fn builtinTimes(
+  mut self: Typer
+  mut env: Env
+  id: int
+  receiver: int
+  method: str
+  args: List<int>
+  marked: bool
+  rt: int
+) -> Typing | Diagnostic | null:
+  if method != "times" or not env.isInt(rt): return null
+  given = args.get(0) ?: -1
+  if args.length() != 1 or self.kindAt(given) != "trailing-block":
+    return withHelp(
+      self.at(id, "`times` takes a block, as in `n.times(): ...`, which runs `n` times")
+      f'to multiply, name the overflow as an argument: `x.mul(y, checked)` yields `${env.text(rt)} | null`; the other modes are `wrap` and `saturate`'
+    )
+  self.immutableMethod(id, marked)!
+  params = self.program.names.get(given) ?: []
+  if params.length() != 0:
+    return withHelp(
+      self.at(given, f'the block of `times` takes no parameter, found ${params.length()}')
+      "for the count, write `for i in 0.until(n):`"
+    )
+  if self.each_statement != id:
+    return withHelp(
+      self.at(id, "`n.times()` gives no value, so it is a statement of its own")
+      "write `n.times():` on a line of its own, or loop with `for i in 0.until(n):`"
+    )
+  if not rangeWidthOk(rt):
+    return self.at(
+      id
+      gapText(
+        f'`times` on `${env.text(rt)}` is not built yet: count with `let i`, `while i < n:` and `now i = i + 1`'
+      )
+    )
+  pushReceiver(mut self, valueFrame(env))
+  counted = now self.expr(mut env, receiver, -1)
+  popReceiver(mut self)
+  t = counted!
+  full = env.full(t.ty)
+  count = if t.range.isEmpty(): full else: t.range
+  passes = rangePasses(rangeInts(0, 0), count, false)
+  mut block_params = self.block_params
+  now self.block_params = Map<int, List<Declared>>()
+  now block_params[given] = []
+  now self.block_params = block_params
+  now self.record(given, tyUnit(), rangeEmpty())
+  pushReceiver(mut self, hiddenFrame(env, "the block of `times`"))
+  mut scopes = self.block_scopes
+  now self.block_scopes = []
+  now scopes.push(self.depth.add(1, saturate))
+  now self.block_scopes = scopes
+  mark = now self.enterLoop()
+  seq = now env.seq(env.plain(t.ty))
+  checked = now self.loopPasses(
+    mut env
+    given,
+    []
+    seq,
+    []
+    self.kid(given, 0)
+    timesHead()
+    passes,
+    -1
+  )
+  now self.typerLeaveLoop(mark, checked is Diagnostic)
+  mut opened = self.block_scopes
+  now self.block_scopes = []
+  now opened.pop()
+  now self.block_scopes = opened
+  popReceiver(mut self)
+  checked!
+  now self.noteResolved(id, "Times")
+  Typing(ty: tyUnit(), range: rangeEmpty())
+
+// The `each` mark of a `times` block's loop frame, whose `break` or
+// `continue` is an error (`eachEarlyExit`).
+fn timesHead() -> str:
+  "times:for i in 0.until(n):"
+
+// A range method used as a value, as `0.until(5).map(...)`, which is not
+// built yet: the error that names the `for` form; null for any other
+// method.
+fn rangeValueUse(self: Typer, env: Env, id: int, method: str, rt: int) -> Diagnostic | null:
+  if env.isInt(rt) and (method == "until" or method == "through"):
+    return withHelp(
+      self.at(id, f'`${method}` makes a range, which is only a `for` head for now')
+      rangeValueHelp(method)
+    )
+  if env.kind(rt) == "List" and method == "indices":
+    return withHelp(
+      self.at(id, "`indices` makes a range, which is only a `for` head for now")
+      rangeValueHelp(method)
+    )
+  null

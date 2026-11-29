@@ -1,0 +1,1265 @@
+// The tape contains values only; object keys are source spans on their values.
+// `at` is a byte offset; `path` names the value where it failed, as
+// `$.items[3].name` (`""` where there is no document, as for `number(x)`).
+pub error struct JsonError:
+  at: int
+  message: str
+  path: str
+
+// An error of the scanner, before `parse` adds its path.
+fn jsonError(at: int, message: str) -> JsonError:
+  JsonError(at: at, message: message, path: "")
+
+// `e` with the path of its offset in `source`, a JSON text that is valid
+// up to `e.at` (`jsonPathAt`).
+fn jsonPlaced(source: str, e: JsonError) -> JsonError:
+  JsonError(at: e.at, message: e.message, path: jsonPathAt(source, e.at))
+
+// A value on the tape. `parent` is the node of the container that holds
+// it (-1 for the root), and `slot` its index there, so that an error's
+// path is found from the node up, in steps of its depth.
+struct JsonNode:
+  tag: int
+  start: int
+  end: int
+  next: int
+  count: int
+  key_start: int
+  key_end: int
+  parent: int
+  slot: int
+
+// An open container: its node, the parse's state in it and how many
+// values it holds so far (`jsonTape`). The rest of what its close writes
+// is in its node already.
+struct JsonFrame:
+  node: int
+  object: bool
+  state: int
+  count: int
+
+// The byte at `at`, or 0 past the end. The scanners' per-byte loops read
+// `int(bytes.get(at) ?: 0)` in place instead: a call of this function from
+// a large caller keeps its checked entry, whose
+// stack check, a thread-local read, cost a third
+// of a parse (the friction log's Runtime 4).
+fn jsonByte(bytes: Bytes, at: int) -> int:
+  int(bytes.get(at) ?: 0)
+
+// A byte offset into a text: never negative, so `bytes[at]` under `at <
+// bytes.length()` is proven in bounds and has no run-time check.
+type JsonAt = int in 0..int.max
+
+// A scanner's result as a `JsonAt`. The scanners return an offset at or
+// after their start, never negative; this says so to the checker.
+fn jsonAt(at: int) -> JsonAt:
+  if at >= 0: at else: 0
+
+// The scanners below step their indexes with `wrap`: each index starts
+// inside the text and stays at or under a few bytes past its end, bounded
+// by memory and so far under 2^63, and each `sub` is of an index at least
+// 1, so none can overflow, and `saturate`'s overflow branch is pure cost.
+// `jsonHex4`'s value is at most 0xffff. `jsonTape` and `jsonRawFits` step
+// a `JsonAt` with plain `+`, which the checker proves from their `at < n`
+// tests. Depth steps keep `saturate`: the compiler's bounds proofs use it.
+
+// The tests are written out, not a call of a `bool` function such as
+// `jsonDigit`, here and in the other per-byte loops: the head of an `if`
+// or a `while` branches on each comparison, where a call's `bool` is made
+// as a value and then tested (jsonbench, callgrind, Nov 14).
+fn jsonSkipSpace(bytes: Bytes, start: int) -> int:
+  let at = start
+  while at < bytes.length():
+    c = int(bytes.get(at) ?: 0)
+    if c != 32 and c != 9 and c != 10 and c != 13: return at
+    now at = at.add(1, wrap)
+  at
+
+fn jsonDigit(c: int) -> bool:
+  c >= 48 and c <= 57
+
+fn jsonHex4(bytes: Bytes, start: int) -> int | JsonError:
+  let value = 0
+  let i = 0
+  while i < 4:
+    at = start.add(i, wrap)
+    c = jsonByte(bytes, at)
+    digit = if:
+      | c >= 48 and c <= 57: c - 48
+      | c >= 65 and c <= 70: c - 55
+      | c >= 97 and c <= 102: c - 87
+      | else: return jsonError(at, "expected four hexadecimal digits after `\\u`")
+    now value = value.mul(16, wrap).add(digit, wrap)
+    now i = i + 1
+  value
+
+// The escape whose backslash is at `backslash`, checked: the byte after
+// it. `jsonScanString` takes a one-letter escape itself, with no call:
+// jsonbench's text has three in 30 bytes.
+fn jsonScanEscape(bytes: Bytes, backslash: int) -> int | JsonError:
+  at = backslash.add(1, wrap)
+  if at >= bytes.length(): return jsonError(at, "unterminated string")
+  escaped = jsonByte(bytes, at)
+  if escaped == 117:
+    code = jsonHex4(bytes, at.add(1, wrap))!
+    after = at.add(5, wrap)
+    if code >= 55296 and code <= 56319:
+      if jsonByte(bytes, after) != 92 or jsonByte(bytes, after.add(1, wrap)) != 117:
+        return jsonError(backslash, "high surrogate needs a low surrogate")
+      low = jsonHex4(bytes, after.add(2, wrap))!
+      if low < 56320 or low > 57343: return jsonError(after, "expected a low surrogate")
+      return after.add(6, wrap)
+    if code >= 56320 and code <= 57343: return jsonError(backslash, "lone low surrogate")
+    return after
+  if (
+    escaped != 34
+    and escaped != 92
+    and escaped != 47
+    and escaped != 98
+    and escaped != 102
+    and escaped != 110
+    and escaped != 114
+    and escaped != 116
+  ):
+    return jsonError(at, "invalid string escape")
+  at.add(1, wrap)
+
+// The offset after the run of digits from `start` (`jsonSkipSpace` says
+// why the test is written out).
+fn jsonDigitsEnd(bytes: Bytes, start: int) -> int:
+  let at = start
+  while at < bytes.length():
+    c = int(bytes.get(at) ?: 0)
+    if c < 48 or c > 57: return at
+    now at = at.add(1, wrap)
+  at
+
+fn jsonScanNumber(bytes: Bytes, start: int) -> int | JsonError:
+  let at = start
+  if jsonByte(bytes, at) == 45: now at = at.add(1, wrap)
+  c = jsonByte(bytes, at)
+  if c < 48 or c > 57: return jsonError(at, "expected a digit")
+  if c == 48:
+    now at = at.add(1, wrap)
+    zero_next = jsonByte(bytes, at)
+    if zero_next >= 48 and zero_next <= 57: return jsonError(at, "leading zero in number")
+  else:
+    now at = jsonDigitsEnd(bytes, at.add(1, wrap))
+  if jsonByte(bytes, at) == 46:
+    now at = at.add(1, wrap)
+    fraction = jsonByte(bytes, at)
+    if fraction < 48 or fraction > 57: return jsonError(at, "expected a digit after decimal point")
+    now at = jsonDigitsEnd(bytes, at.add(1, wrap))
+  exponent = jsonByte(bytes, at)
+  if exponent == 69 or exponent == 101:
+    now at = at.add(1, wrap)
+    sign = jsonByte(bytes, at)
+    if sign == 43 or sign == 45: now at = at.add(1, wrap)
+    power = jsonByte(bytes, at)
+    if power < 48 or power > 57: return jsonError(at, "expected an exponent digit")
+    now at = jsonDigitsEnd(bytes, at.add(1, wrap))
+  at
+
+// Whether `text` is one JSON value, with only whitespace around it, that
+// opens no more than `limit` containers one inside another: exactly when
+// `parse` accepts it and `JsonWriter.raw` (writer.lsc) finds it within its
+// depth limit, for a `limit` of at most 512 (parse's own limit). It runs
+// `jsonTape`'s steps in the same order, with the same scanners, and keeps
+// no tape: only whether each open container around the innermost is an
+// object, since a container's state is always "after a value" again once
+// one inside it closes. `raw` writes a text it
+// accepts at once and sends any other through `parse`, so every error it
+// gives is parse's or its own depth check's. jsonbench writes five raw
+// values a line, and parsing each built a document (a compact copy, a node
+// list and its growth) only to check it and drop it.
+fn jsonRawFits(text: str, limit: int) -> bool:
+  bytes = text.bytes()
+  n = bytes.length()
+  // Whether the container at depth i + 1 is an object, for each one
+  // around the innermost: bit i of `object_bits` for i under 63, and
+  // `objects[i - 63]` past that, written over in place as depth falls and
+  // rises again. A value nested at most 64 deep, as every one jsonbench
+  // writes is, takes no list, so no allocation, growth or free: they were
+  // 173,502 allocations a jsonbench run, with a growth and a free each
+  // (callgrind, Nov 24).
+  mut objects: List<bool> = []
+  let object_bits = 0
+  let depth = 0
+  let object = false
+  let state = 0
+  let at: JsonAt = if jsonByte(bytes, 0) <= 32: jsonAt(jsonSkipSpace(bytes, 0)) else: 0
+  let need_value = true
+  while true:
+    if need_value:
+      // At the text's end no value starts: `jsonByte`'s 0 took the
+      // literal branch's `false`. Each read below is then under `at < n`
+      // (or `i < n`), which the checker proves, with no bounds check, as
+      // in `jsonTape`.
+      if at >= n:
+        return false
+      c = int(bytes[at])
+      if c == 91 or c == 123:
+        if depth >= limit: return false
+        if depth > 0:
+          slot = depth.sub(1, saturate)
+          if slot < 63:
+            bit = 1.shiftLeft(slot, wrap)
+            now object_bits = if object:
+              object_bits.bitOr(bit)
+            else:
+              object_bits.bitAnd(bit.bitNot())
+          else:
+            deep = slot.sub(63, saturate)
+            if deep < objects.length(): now objects[deep] = object else: now objects.push(object)
+        now depth = depth.add(1, saturate)
+        now object = c == 123
+        now state = 0
+        now at = at + 1
+      else:
+        if c == 34:
+          // `jsonTape`'s scan of a plain string, with no call. `ended` is
+          // the byte that ended the scan, or 0 at the text's end.
+          let value_end = at + 1
+          let ended = 0
+          while value_end < n:
+            v = int(bytes[value_end])
+            if v == 34 or v == 92 or v < 32:
+              now ended = v
+              break
+            now value_end = value_end + 1
+          if ended == 34:
+            now at = value_end + 1
+          else:
+            // The bytes before `value_end` are plain: resume there.
+            scanned = jsonScanString(bytes, value_end - 1)
+            if scanned is JsonError: return false
+            now at = jsonAt(scanned)
+        elif c == 45 or (c >= 48 and c <= 57):
+          // `jsonTape`'s scan of an integer or a fraction, with no call.
+          // `ended` is the byte at `number_end`, or 0 at the text's end.
+          let number_end = at
+          let first = c
+          if c == 45:
+            now number_end = at + 1
+            now first = jsonByte(bytes, number_end)
+          let simple = false
+          let ended = 0
+          if first >= 49 and first <= 57:
+            now number_end = number_end + 1
+            while number_end < n:
+              d = int(bytes[number_end])
+              if d < 48 or d > 57:
+                now ended = d
+                break
+              now number_end = number_end + 1
+            now simple = true
+          elif first == 48:
+            now number_end = number_end + 1
+            now ended = jsonByte(bytes, number_end)
+            now simple = ended < 48 or ended > 57
+          if simple and ended == 46:
+            fraction = jsonByte(bytes, number_end + 1)
+            if fraction >= 48 and fraction <= 57:
+              now number_end = number_end + 2
+              now ended = 0
+              while number_end < n:
+                d = int(bytes[number_end])
+                if d < 48 or d > 57:
+                  now ended = d
+                  break
+                now number_end = number_end + 1
+            else:
+              now simple = false
+          if simple and (ended == 69 or ended == 101): now simple = false
+          if simple:
+            now at = number_end
+          else:
+            scanned = jsonScanNumber(bytes, at)
+            if scanned is JsonError: return false
+            now at = jsonAt(scanned)
+        else:
+          // `jsonTape`'s 4-byte test of a literal; any other text, a
+          // literal cut short included, is one parse rejects.
+          word = bytes.u32Le(at) ?: 0
+          if (c == 110 and word == 0x6c6c756e) or (c == 116 and word == 0x65757274):
+            now at = at + 4
+          elif c == 102 and word == 0x736c6166 and jsonByte(bytes, at + 4) == 101:
+            now at = at + 5
+          else:
+            return false
+        now state = 1
+      now need_value = false
+    else:
+      // At the text's end, as after every value jsonbench writes, there
+      // is no space to skip, and no container closes.
+      if at >= n:
+        return depth == 0 and at == n
+      let c = int(bytes[at])
+      if c <= 32:
+        now at = jsonAt(jsonSkipSpace(bytes, at))
+        if at >= n: return depth == 0 and at == n
+        now c = int(bytes[at])
+      // `at < n` here, so a value at depth 0 has bytes after it.
+      if depth == 0:
+        return false
+      close = if object: 125 else: 93
+      if c == close and state != 2:
+        now at = at + 1
+        now depth = depth.sub(1, saturate)
+        if depth > 0:
+          slot = depth.sub(1, saturate)
+          if slot < 63:
+            now object = object_bits.bitAnd(1.shiftLeft(slot, wrap)) != 0
+          else:
+            deep = slot.sub(63, saturate)
+            if deep < objects.length(): now object = objects[deep]
+        now state = 1
+        continue
+      if state == 1:
+        if c != 44: return false
+        now at = at + 1
+        now state = 2
+        continue
+      if object:
+        if c != 34: return false
+        let key_scan = at + 1
+        let ended = 0
+        while key_scan < n:
+          k = int(bytes[key_scan])
+          if k == 34 or k == 92 or k < 32:
+            now ended = k
+            break
+          now key_scan = key_scan + 1
+        if ended == 34:
+          now at = key_scan + 1
+        else:
+          key_end = jsonScanString(bytes, key_scan - 1)
+          if key_end is JsonError: return false
+          now at = jsonAt(key_end)
+        if jsonByte(bytes, at) <= 32: now at = jsonAt(jsonSkipSpace(bytes, at))
+        if at >= n or int(bytes[at]) != 58: return false
+        now at = at + 1
+        if jsonByte(bytes, at) <= 32: now at = jsonAt(jsonSkipSpace(bytes, at))
+      now need_value = true
+  false
+
+// `jsonRawFits` that also refuses a text in which an object repeats a key,
+// as `parseStrict` (and `json.decode`) does: one pass that builds no
+// document, for `json.Raw.of` and `json.encode` of a `json.Raw`
+// (typed.lsc, `TypedOut.outRaw`). Its scan is `jsonRawFits`'s, step for
+// step, but that a string longer than 16 bytes goes on four bytes at a
+// time natively (`jsonScanString`; on JS a byte at a time, scan.js.lsc),
+// as a `json.Raw`'s text often holds long ones,
+// with each open object's keys in a `JsonKeySet`, which takes a
+// plain key's FNV-1a hash as the scan reads its bytes and decodes no key
+// but an escaped one, so builds no per-key string. It is its own function
+// so `jsonRawFits`, `JsonWriter.raw`'s hot path, is as it was.
+fn jsonRawFitsUnique(text: str, limit: int) -> bool:
+  mut keyset = jsonKeySet()
+  jsonRawFitsUniqueWith(text, limit, mut keyset)
+
+// `jsonRawFitsUnique` with its keys in `keyset`, which a test presets (its
+// `collide`) and reads after (`gave_up`, `compares`), and `Raw.of` reads
+// after (`deepest`).
+fn jsonRawFitsUniqueWith(text: str, limit: int, mut keyset: JsonKeySet) -> bool:
+  scanned = jsonRawScanUnique(text, limit, mut keyset)
+  if not scanned or not keyset.gave_up: return scanned
+  // Too many clashes in one object: the exact walk decides the keys, the
+  // scan having found the rest (one value, within `limit`) good.
+  parsed = parse(text)
+  if parsed is JsonError: return false
+  jsonUniqueKeys(parsed) is Doc
+
+// `jsonRawFitsUnique`'s scan, its keys in `keyset`, which may give up
+// (`JsonKeySet.gave_up`).
+fn jsonRawScanUnique(text: str, limit: int, mut keyset: JsonKeySet) -> bool:
+  bytes = text.bytes()
+  n = bytes.length()
+  // `objects[i]` is whether the container at depth i + 1 is an object,
+  // for each one around the innermost; written over in place as depth
+  // falls and rises again.
+  mut objects: List<bool> = []
+  let depth = 0
+  let object = false
+  let state = 0
+  let at: JsonAt = if jsonByte(bytes, 0) <= 32: jsonAt(jsonSkipSpace(bytes, 0)) else: 0
+  let need_value = true
+  while true:
+    if need_value:
+      // At the text's end no value starts: `jsonByte`'s 0 took the
+      // literal branch's `false`. Each read below is then under `at < n`
+      // (or `i < n`), which the checker proves, with no bounds check, as
+      // in `jsonTape`.
+      if at >= n:
+        return false
+      c = int(bytes[at])
+      if c == 91 or c == 123:
+        if depth >= limit: return false
+        if depth > 0:
+          slot = depth.sub(1, saturate)
+          if slot < objects.length(): now objects[slot] = object else: now objects.push(object)
+        now depth = depth.add(1, saturate)
+        if depth > keyset.deepest: now keyset.deepest = depth
+        now object = c == 123
+        if object: now keyset.open()
+        now state = 0
+        now at = at + 1
+      else:
+        if c == 34:
+          // `jsonTape`'s scan of a plain string, with no call. `ended` is
+          // the byte that ended the scan, or 0 at the text's end.
+          let value_end = at + 1
+          let ended = 0
+          // Past 16 plain bytes, a long string, as a payload's text often
+          // is, goes on in `jsonScanString` from there (four bytes at a time
+          // natively; a byte at a time on JS, scan.js.lsc).
+          long_at = at + 17
+          while value_end < n:
+            v = int(bytes[value_end])
+            if v == 34 or v == 92 or v < 32:
+              now ended = v
+              break
+            now value_end = value_end + 1
+            if value_end >= long_at: break
+          if ended == 34:
+            now at = value_end + 1
+          else:
+            // The bytes before `value_end` are plain: resume there.
+            scanned = jsonScanString(bytes, value_end - 1)
+            if scanned is JsonError: return false
+            now at = jsonAt(scanned)
+        elif c == 45 or (c >= 48 and c <= 57):
+          // `jsonTape`'s scan of an integer or a fraction, with no call.
+          // `ended` is the byte at `number_end`, or 0 at the text's end.
+          let number_end = at
+          let first = c
+          if c == 45:
+            now number_end = at + 1
+            now first = jsonByte(bytes, number_end)
+          let simple = false
+          let ended = 0
+          if first >= 49 and first <= 57:
+            now number_end = number_end + 1
+            while number_end < n:
+              d = int(bytes[number_end])
+              if d < 48 or d > 57:
+                now ended = d
+                break
+              now number_end = number_end + 1
+            now simple = true
+          elif first == 48:
+            now number_end = number_end + 1
+            now ended = jsonByte(bytes, number_end)
+            now simple = ended < 48 or ended > 57
+          if simple and ended == 46:
+            fraction = jsonByte(bytes, number_end + 1)
+            if fraction >= 48 and fraction <= 57:
+              now number_end = number_end + 2
+              now ended = 0
+              while number_end < n:
+                d = int(bytes[number_end])
+                if d < 48 or d > 57:
+                  now ended = d
+                  break
+                now number_end = number_end + 1
+            else:
+              now simple = false
+          if simple and (ended == 69 or ended == 101): now simple = false
+          if simple:
+            now at = number_end
+          else:
+            scanned = jsonScanNumber(bytes, at)
+            if scanned is JsonError: return false
+            now at = jsonAt(scanned)
+        else:
+          // `jsonTape`'s 4-byte test of a literal; any other text, a
+          // literal cut short included, is one parse rejects.
+          word = bytes.u32Le(at) ?: 0
+          if (c == 110 and word == 0x6c6c756e) or (c == 116 and word == 0x65757274):
+            now at = at + 4
+          elif c == 102 and word == 0x736c6166 and jsonByte(bytes, at + 4) == 101:
+            now at = at + 5
+          else:
+            return false
+        now state = 1
+      now need_value = false
+    else:
+      // At the text's end, as after every value jsonbench writes, there
+      // is no space to skip, and no container closes.
+      if at >= n:
+        return depth == 0 and at == n
+      let c = int(bytes[at])
+      if c <= 32:
+        now at = jsonAt(jsonSkipSpace(bytes, at))
+        if at >= n: return depth == 0 and at == n
+        now c = int(bytes[at])
+      // `at < n` here, so a value at depth 0 has bytes after it.
+      if depth == 0:
+        return false
+      close = if object: 125 else: 93
+      if c == close and state != 2:
+        if object: now keyset.close()
+        now at = at + 1
+        now depth = depth.sub(1, saturate)
+        if depth > 0:
+          slot = depth.sub(1, saturate)
+          if slot < objects.length(): now object = objects[slot]
+        now state = 1
+        continue
+      if state == 1:
+        if c != 44: return false
+        now at = at + 1
+        now state = 2
+        continue
+      if object:
+        if c != 34: return false
+        key_at = at
+        let plain = true
+        let key_scan = at + 1
+        let ended = 0
+        // FNV-1a of a plain key's bytes, read once.
+        let hashed = jsonKeyHashStart()
+        while key_scan < n:
+          k = int(bytes[key_scan])
+          if k == 34 or k == 92 or k < 32:
+            now ended = k
+            break
+          now hashed = hashed.bitXor(k).mul(1099511628211, wrap)
+          now key_scan = key_scan + 1
+        if ended == 34:
+          now at = key_scan + 1
+        else:
+          key_end = jsonScanString(bytes, key_scan - 1)
+          if key_end is JsonError: return false
+          now at = jsonAt(key_end)
+          now plain = false
+        added = now keyset.add(text, hashed, key_at, at, plain)
+        if not added: return false
+        if jsonByte(bytes, at) <= 32: now at = jsonAt(jsonSkipSpace(bytes, at))
+        if at >= n or int(bytes[at]) != 58: return false
+        now at = at + 1
+        if jsonByte(bytes, at) <= 32: now at = jsonAt(jsonSkipSpace(bytes, at))
+      now need_value = true
+  false
+
+// The keys of the objects `jsonRawFitsUnique` has open: each key's hash
+// (FNV-1a over its bytes, its escapes decoded) and where its bytes are in
+// the text (`start` to `end`, or, for an escaped key, its decoded text in
+// `decoded`, at index `-1 - start`), on one stack, each object's first at
+// `marks`. A key is compared with its object's earlier keys by hash, and
+// by its text only where two hashes are equal, so two keys are a repeat
+// only where their texts are. From its 32nd key an object's keys go to
+// `wide` too, by hash mixed with level, each place to the index of the
+// first key that took it, so a wide object's check stays linear. An entry
+// belongs to the object whose keys hold its index: an object takes no
+// place another holds, and a close removes only its own (an index at or
+// past its mark), so a child's key whose mixed hash meets a parent's
+// never takes the parent's entry away.
+struct JsonKeySet:
+  hashes: List<int>
+  starts: List<int>
+  ends: List<int>
+  decoded: List<str>
+  marks: List<int>
+  mapped: List<bool>
+  wide: Map<int, int>
+  // Each open object's clashes: hash matches whose texts differed. Past
+  // `jsonKeyClashLimit` in one object, the set gives up (`gave_up`) and
+  // `jsonRawFitsUnique` decides by `parseStrict`'s exact walk, so keys
+  // crafted to share a hash (FNV-1a is not keyed) can't make the check
+  // quadratic. `compares` counts the key texts compared, for tests.
+  clashes: List<int> = []
+  gave_up: bool = false
+  compares: int = 0
+  // For tests: each key whose text starts with it hashes to 0, as keys
+  // crafted to collide would (`jsonRepeatsCounted`'s `collide`).
+  collide: str = ""
+  // The steps its scans of an object's earlier keys took, for tests.
+  steps: int = 0
+  // The deepest the scan's containers nested: 0 for a scalar, 1 for a
+  // flat list or object (`Raw.of` keeps it, so encode need not scan
+  // again: `TypedOut.outRaw`).
+  deepest: int = 0
+
+  // An object opens.
+  fn open(mut self):
+    now self.marks.push(self.hashes.length())
+    now self.mapped.push(false)
+    now self.clashes.push(0)
+
+  // The innermost open object closes: its keys go.
+  fn close(mut self):
+    mark = (now self.marks.pop()) ?: 0
+    was_mapped = (now self.mapped.pop()) ?: false
+    _ = now self.clashes.pop()
+    level = self.marks.length().add(1, saturate)
+    while self.hashes.length() > mark:
+      h = (now self.hashes.pop()) ?: 0
+      _ = now self.starts.pop()
+      _ = now self.ends.pop()
+      // Only an entry this object put there: one whose index is below
+      // `mark` is an outer object's.
+      place = jsonKeyLevel(h, level)
+      if was_mapped and (self.wide.get(place) ?: -1) >= mark:
+        mut wide = self.wide
+        now self.wide = Map<int, int>()
+        now wide.remove(place)
+        now self.wide = wide
+
+  // The key whose quoted text is `key_at` to `at` in `text`, `plain`
+  // where it has no escape, joins the innermost open object: false where
+  // that object has it already. `hashed` is a plain key's hash, which the
+  // scan took as it read it; an escaped key's is taken here.
+  fn add(mut self, text: str, hashed: int, key_at: int, at: int, plain: bool) -> bool:
+    if self.gave_up: return true
+    let h = hashed
+    let start = key_at.add(1, saturate)
+    let end = at.sub(1, saturate)
+    if not plain:
+      now h = jsonKeyHashStart()
+      decoded = jsonDecode(text, key_at, at)
+      for c in decoded.bytes():
+        now h = h.bitXor(int(c)).mul(1099511628211, wrap)
+      now start = 0.sub(self.decoded.length().add(1, saturate), saturate)
+      now end = 0
+      now self.decoded.push(decoded)
+    if self.collide != "" and self.keyText(text, start, end).startsWith(self.collide): now h = 0
+    mark = self.marks.last() ?: 0
+    level = self.marks.length()
+    count = self.hashes.length().sub(mark, saturate)
+    mapped = self.mapped.last() ?: false
+    place = jsonKeyLevel(h, level)
+    if mapped and not self.wide.has(place):
+      mut wide = self.wide
+      now self.wide = Map<int, int>()
+      now wide[place] = self.hashes.length()
+      now self.wide = wide
+    elif mapped:
+      // The same place: the same key, another with its hash, or an outer
+      // object's key whose mixed hash meets it. The text decides, first
+      // against the member the place names where it is this object's, so
+      // a repeat costs one comparison; the place stays its first key's.
+      first = self.wide.get(place) ?: -1
+      if first >= mark:
+        now self.compares = self.compares.add(1, saturate)
+        if (
+          self.keyText(text, self.starts.get(first) ?: 0, self.ends.get(first) ?: 0)
+          == self.keyText(text, start, end)
+        ):
+          return false
+        now self.clash()
+      else:
+        // An outer object's place: no key of this object to compare, but
+        // a scan follows, so it counts as a clash too, and crafted keys
+        // meeting a parent's places can't make the scans quadratic either.
+        now self.clash()
+      found = now self.repeats(text, h, start, end, mark, first)
+      if found: return false
+    else:
+      found = now self.repeats(text, h, start, end, mark, -1)
+      if found: return false
+      if count >= 31:
+        mut wide = self.wide
+        now self.wide = Map<int, int>()
+        let i = mark
+        while i < self.hashes.length():
+          earlier = jsonKeyLevel(self.hashes.get(i) ?: 0, level)
+          if not wide.has(earlier): now wide[earlier] = i
+          now i = i.add(1, saturate)
+        if not wide.has(place): now wide[place] = self.hashes.length()
+        now self.wide = wide
+        _ = now self.mapped.pop()
+        now self.mapped.push(true)
+    if self.gave_up: return true
+    now self.hashes.push(h)
+    now self.starts.push(start)
+    now self.ends.push(end)
+    true
+
+  // Whether a key of the innermost object since `mark`, but `skip`, has
+  // hash `h` and the same text as the key at `start` to `end`. Each match
+  // whose text differs is a clash; past the limit it stops, the set
+  // having given up.
+  fn repeats(mut self, text: str, h: int, start: int, end: int, mark: int, skip: int) -> bool:
+    let i = mark
+    while i < self.hashes.length() and not self.gave_up:
+      now self.steps = self.steps.add(1, saturate)
+      if (self.hashes.get(i) ?: 0) == h and i != skip:
+        now self.compares = self.compares.add(1, saturate)
+        if (
+          self.keyText(text, self.starts.get(i) ?: 0, self.ends.get(i) ?: 0)
+          == self.keyText(text, start, end)
+        ):
+          return true
+        now self.clash()
+      now i = i.add(1, saturate)
+    false
+
+  // A hash match whose texts differ, in the innermost object.
+  fn clash(mut self):
+    at = self.clashes.length().sub(1, saturate)
+    count = (self.clashes.get(at) ?: 0).add(1, saturate)
+    mut clashes = self.clashes
+    now self.clashes = []
+    if at >= 0 and at < clashes.length(): now clashes[at] = count
+    now self.clashes = clashes
+    if count > jsonKeyClashLimit(): now self.gave_up = true
+
+  // A key's text: its bytes, or its decoded text for an escaped one.
+  fn keyText(self, text: str, start: int, end: int) -> str:
+    if start < 0: return self.decoded.get(0.sub(start, saturate).sub(1, saturate)) ?: ""
+    text.slice(start, end) ?: ""
+
+fn jsonKeySet() -> JsonKeySet:
+  JsonKeySet(
+    hashes: []
+    starts: []
+    ends: []
+    decoded: []
+    marks: []
+    mapped: []
+    wide: Map<int, int>()
+  )
+
+// FNV-1a's offset basis, 0xcbf29ce484222325, as an int.
+fn jsonKeyHashStart() -> int:
+  -3750763034362895579
+
+// A key's place in `JsonKeySet.wide`: its hash, mixed with its object's
+// level, so an object's keys and its parent's never meet.
+fn jsonKeyLevel(h: int, level: int) -> int:
+  h.bitXor(level.mul(-7046029254386353131, wrap))
+
+// A parse error's `path` names the value it was reading, from the text
+// before `at`: `[1, 2,]` fails at `$[2]`.
+//
+// The source is compacted once, first: a text alone
+// in its block is itself, at no cost, and a piece of another text, such as
+// a split's line, which shares its text, is copied once. The scan,
+// its errors' paths and every read after (`source.bytes()`) then share its
+// bytes rather than copying a piece each time.
+pub fn parse(text: str) -> Doc | JsonError:
+  source = text.compact()
+  parsed = jsonTape(source)
+  if parsed is JsonError: return jsonPlaced(source, parsed)
+  parsed
+
+// The innermost open container lives in the `top` locals (`top` is its
+// node, -1 when none is open) and `frames` holds only those around it, so
+// a value in a container reads and changes locals: no frame is popped and
+// pushed again for each value, and a list or object pushes one frame only
+// when another opens inside it. Its close writes its node whole from them,
+// with no read of the node first. (jsonbench's parse, callgrind: frames'
+// pop and push were a fifth of jsonTape's own instructions, and reading a
+// node back to change three of its fields cost as much as writing it.)
+// `frames` never shrinks: its first `depth` frames are the open ones, a
+// close reads its frame where it is and lowers `depth`, and an open writes
+// over a frame an earlier close left before it grows the list. (jsonbench,
+// callgrind: a `pop` copied the frame out through an optional value three
+// times, about 110 instructions a close.)
+// `at` is a `JsonAt`, and the end of the text is tested once where a
+// token starts (`at >= n`) rather than at each read: its hot reads are
+// then `bytes[i]` under `i < n` (the cold reads keep `jsonByte`), which the
+// checker proves, with no bounds check, and its plain `+` steps are proven
+// too.
+// `ended` keeps the byte that ended a scan, so it is not read again. At the
+// text's end each path gives the error `jsonByte`'s 0 gave. Its count steps
+// wrap: the node count is bounded by memory, so far under 2^63.
+// `saturate`'s overflow branch cost about 9 instructions a node (jsonbench,
+// Nov 24).
+// `depth` keeps `saturate`: the compiler proves `frames[depth]` in bounds
+// from it.
+fn jsonTape(text: str) -> Doc | JsonError:
+  bytes = text.bytes()
+  n = bytes.length()
+  mut nodes: List<JsonNode> = []
+  // Room for a node every 8 bytes, plus 4, at most 64: a typical
+  // short document's nodes, such as a jsonbench line's, fit in one buffer,
+  // where they grew from 4 to 8 to 16, an allocation and a copy each
+  // (jsonbench: 3 of jsonTape's 4 list growths a parse, which together
+  // cost 175M of its 2,425M instructions, Nov 24), and the room it leaves
+  // unused is at most 64 nodes, 4,608 bytes, whatever the size.
+  now nodes.reserve(n.shiftRight(3).add(4, saturate).min(64))
+  mut frames: List<JsonFrame> = []
+  let depth = 0
+  let top = -1
+  let top_object = false
+  let top_state = 0
+  let top_count = 0
+  let at: JsonAt = if jsonByte(bytes, 0) <= 32: jsonAt(jsonSkipSpace(bytes, 0)) else: 0
+  let need_value = true
+  let key_start = 0
+  let key_end = 0
+  while true:
+    if need_value:
+      // At the text's end, `jsonByte`'s 0 would take the literal branch's
+      // error; each read below is then under `at < n`, which the checker
+      // proves, so it has no bounds check.
+      if at >= n:
+        return jsonError(at, "expected a JSON value")
+      start = at
+      c = int(bytes[at])
+      let tag = 0
+      if c == 34:
+        now tag = 3
+        // A string with no escape or control byte is scanned here; any
+        // other goes to `jsonScanString`, which resumes after the last
+        // plain byte. Each call of a scanner costs its entry, stack check
+        // and union result, 45 instructions for a string and 89 for a
+        // number, more than most of jsonbench's values cost to scan
+        // (callgrind, Nov 24). `ended` is the byte that ended the scan, or
+        // 0 at the text's end, so the closing quote is not read again.
+        let value_end = at + 1
+        let ended = 0
+        while value_end < n:
+          v = int(bytes[value_end])
+          if v == 34 or v == 92 or v < 32:
+            now ended = v
+            break
+          now value_end = value_end + 1
+        if ended == 34:
+          now at = value_end + 1
+        else:
+          // The bytes before `value_end` are plain: resume there.
+          now at = jsonAt(jsonScanString(bytes, value_end - 1)!)
+      else:
+        if c == 91 or c == 123:
+          if top >= 0 and depth >= 511: return jsonError(at, "nesting depth exceeds 512")
+          now tag = if c == 91: 4 else: 5
+          now at = at + 1
+        else:
+          if c == 45 or (c >= 48 and c <= 57):
+            now tag = 2
+            // An integer, or one with a fraction, with no exponent, is
+            // scanned here (the string's case above says why); any other
+            // number, an invalid one included, goes to `jsonScanNumber`
+            // from its start again, which names what is wrong. `ended` is
+            // the byte at `number_end`, or 0 at the text's end.
+            let number_end = at
+            let first = c
+            if c == 45:
+              now number_end = at + 1
+              now first = jsonByte(bytes, number_end)
+            let simple = false
+            let ended = 0
+            if first >= 49 and first <= 57:
+              now number_end = number_end + 1
+              while number_end < n:
+                d = int(bytes[number_end])
+                if d < 48 or d > 57:
+                  now ended = d
+                  break
+                now number_end = number_end + 1
+              now simple = true
+            elif first == 48:
+              now number_end = number_end + 1
+              now ended = jsonByte(bytes, number_end)
+              now simple = ended < 48 or ended > 57
+            if simple and ended == 46:
+              fraction = jsonByte(bytes, number_end + 1)
+              if fraction >= 48 and fraction <= 57:
+                now number_end = number_end + 2
+                now ended = 0
+                while number_end < n:
+                  d = int(bytes[number_end])
+                  if d < 48 or d > 57:
+                    now ended = d
+                    break
+                  now number_end = number_end + 1
+              else:
+                now simple = false
+            if simple and (ended == 69 or ended == 101): now simple = false
+            if simple: now at = number_end else: now at = jsonAt(jsonScanNumber(bytes, at)!)
+          else:
+            // `null`, `true` and `false` by their first 4 bytes at once
+            // (little-endian); any other text takes the byte loop, which
+            // names the byte that differs.
+            word = bytes.u32Le(at) ?: 0
+            if c == 110 and word == 0x6c6c756e:
+              now at = at + 4
+            elif c == 116 and word == 0x65757274:
+              now tag = 1
+              now at = at + 4
+            elif c == 102 and word == 0x736c6166 and jsonByte(bytes, at + 4) == 101:
+              now tag = 1
+              now at = at + 5
+            else:
+              literal = if:
+                | c == 110: "null"
+                | c == 116: "true"
+                | c == 102: "false"
+                | else: return jsonError(at, "expected a JSON value")
+              target = literal.bytes()
+              let i = 0
+              while i < target.length():
+                position = at.add(i, wrap)
+                if position >= n or jsonByte(bytes, position) != jsonByte(target, i):
+                  return jsonError(position, "invalid JSON literal")
+                now i = i + 1
+              now tag = if c == 110: 0 else: 1
+              now at = at + target.length()
+      index = nodes.length()
+      slot = if top >= 0: top_count else: 0
+      if top >= 0:
+        now top_state = 1
+        now top_count = top_count.add(1, wrap)
+      now nodes.push(
+        JsonNode(
+          tag: tag
+          start: start
+          end: at
+          next: index.add(1, wrap)
+          count: 0
+          key_start: key_start
+          key_end: key_end
+          parent: top
+          slot: slot
+        )
+      )
+      if tag == 4 or tag == 5:
+        if top >= 0:
+          // The literal at each write, not a `frame` binding written in:
+          // each builds in the frame's slot (lsc2's `pushesInPlace`,
+          // `assignsInPlace`), where a binding's area was copied in word
+          // by word, each load waiting on its store (perf, Nov 24).
+          if depth < frames.length():
+            now frames[
+              depth
+            ] = JsonFrame(node: top, object: top_object, state: top_state, count: top_count)
+          else:
+            now frames.push(
+              JsonFrame(node: top, object: top_object, state: top_state, count: top_count)
+            )
+          now depth = depth.add(1, saturate)
+        now top = index
+        now top_object = tag == 5
+        now top_state = 0
+        now top_count = 0
+      now key_start = 0
+      now key_end = 0
+      now need_value = false
+    else:
+      if at < n and int(bytes[at]) <= 32: now at = jsonAt(jsonSkipSpace(bytes, at))
+      if top < 0:
+        if at != n: return jsonError(at, "unexpected text after JSON value")
+        return Doc(source: text, nodes: nodes)
+      if at >= n:
+        // At the text's end: the errors a 0 byte would give below.
+        message = if:
+          | top_state == 1 and top_object: "expected `,` or `}` after an object value"
+          | top_state == 1: "expected `,` or `]` after a list item"
+          | top_object: "expected an object key string"
+          | else: "expected a JSON value"
+        return jsonError(at, message)
+      close = if top_object: 125 else: 93
+      c = int(bytes[at])
+      if c == close and top_state != 2:
+        now at = at + 1
+        // Its start, key, parent and slot are as its open wrote them, read
+        // back here rather than carried in locals and in each frame: every
+        // open and close copied them, and with lsc2's register work the
+        // loop's spills of them showed too (jsonbench, Nov 24).
+        if top < nodes.length():
+          opened = nodes[top].start
+          opened_key_start = nodes[top].key_start
+          opened_key_end = nodes[top].key_end
+          parent = nodes[top].parent
+          parent_slot = nodes[top].slot
+          now nodes[
+            top
+          ] = JsonNode(
+            tag: if top_object: 5 else: 4
+            start: opened
+            end: at
+            next: nodes.length()
+            count: top_count
+            key_start: opened_key_start
+            key_end: opened_key_end
+            parent: parent
+            slot: parent_slot
+          )
+        // The outermost container's close has no frame to read.
+        // `depth` never passes the frames' count, so a close with a frame
+        // always reads one.
+        if depth > 0:
+          now depth = depth.sub(1, saturate)
+          // Field by field: a whole frame read is copied twice first.
+          if depth < frames.length():
+            now top = frames[depth].node
+            now top_object = frames[depth].object
+            now top_state = frames[depth].state
+            now top_count = frames[depth].count
+        else:
+          now top = -1
+        continue
+      if top_state == 1:
+        if c != 44:
+          message = if top_object:
+            "expected `,` or `}` after an object value"
+          else:
+            "expected `,` or `]` after a list item"
+          return jsonError(at, message)
+        now at = at + 1
+        now top_state = 2
+        continue
+      if top_object:
+        if c != 34: return jsonError(at, "expected an object key string")
+        now key_start = at
+        // As a string value's scan, above.
+        let key_scan = at + 1
+        let ended = 0
+        while key_scan < n:
+          k = int(bytes[key_scan])
+          if k == 34 or k == 92 or k < 32:
+            now ended = k
+            break
+          now key_scan = key_scan + 1
+        if ended == 34:
+          now key_end = key_scan + 1
+        else:
+          now key_end = jsonAt(jsonScanString(bytes, key_scan - 1)!)
+        now at = key_end
+        if at < n and int(bytes[at]) <= 32: now at = jsonAt(jsonSkipSpace(bytes, at))
+        if at >= n: return jsonError(at, "expected `:` after an object key")
+        if int(bytes[at]) != 58: return jsonError(at, "expected `:` after an object key")
+        now at = at + 1
+        if at < n and int(bytes[at]) <= 32: now at = jsonAt(jsonSkipSpace(bytes, at))
+      now need_value = true
+  jsonError(at, "expected a JSON value")
+
+// String values are always UTF-8. This byte entry point preserves an invalid
+// input's position instead of losing it at the String conversion boundary.
+pub fn parseBytes(bytes: Bytes) -> Doc | JsonError:
+  checked = jsonUtf8(bytes)
+  if checked is JsonError:
+    // The bytes before the fault are UTF-8, so they hold its path.
+    head = bytes.slice(0, checked.at)?.text()
+    return jsonPlaced(if head is str: head else: "", checked)
+  parse(checked)
+
+// The text of `bytes`, or where it stops being UTF-8.
+// Its steps wrap, as the scanners' do: `at` is under the length and moves by
+// a width of at most 4, and `i` counts to that width, so none can overflow.
+fn jsonUtf8(bytes: Bytes) -> str | JsonError:
+  let at = 0
+  while at < bytes.length():
+    c = int(bytes.get(at) ?: 0)
+    let width = 1
+    if c >= 128:
+      now width = if:
+        | c >= 194 and c <= 223: 2
+        | c >= 224 and c <= 239: 3
+        | c >= 240 and c <= 244: 4
+        | else: return jsonError(at, "invalid UTF-8")
+      second = jsonByte(bytes, at.add(1, wrap))
+      if (
+        (c == 224 and second < 160)
+        or (c == 237 and second >= 160)
+        or (c == 240 and second < 144)
+        or (c == 244 and second >= 144)
+      ):
+        return jsonError(at, "invalid UTF-8")
+      let i = 1
+      while i < width:
+        position = at.add(i, wrap)
+        if position >= bytes.length(): return jsonError(at, "invalid UTF-8")
+        tail = jsonByte(bytes, position)
+        if tail < 128 or tail > 191: return jsonError(position, "invalid UTF-8")
+        now i = i.add(1, wrap)
+    now at = at.add(width, wrap)
+  decoded = bytes.text()
+  if decoded is Utf8Error: return jsonError(0, "invalid UTF-8")
+  decoded
+
+// The node of each member whose key its object has had before, in the order
+// of the tape: every repeat, which typed decode reports (typed.lsc), and
+// `jsonUniqueKeys` (`parseStrict`) refuses. Two keys are a repeat where
+// their texts, escapes decoded, are equal. Each key is compared by an
+// FNV-1a hash of its bytes (`jsonKeyHash`), which decodes no key but an
+// escaped one, with its object's earlier keys, and by text only where two
+// hashes are equal; from an object's 32nd key through a map of hash to
+// member too, which keeps a wide object's check linear, a repeat costing
+// one text comparison. Keys crafted to share a hash can't make it
+// quadratic: past `jsonKeyClashLimit` such clashes an object is walked by
+// decoded text (`jsonRepeatsCounted`). A decode of a large text
+// with a `json.Raw` in it checks every object inside the raw value this
+// way, so this builds no string per key (a decoded `String` and a map
+// entry for each key were most of a large decode).
+// The per-object lists are reused from object to object.
+fn jsonRepeatedKeys(doc: Doc) -> List<int>:
+  (repeats, _, _) = jsonRepeatsCounted(doc, "")
+  repeats
+
+// How many hash matches whose texts differ one object may meet before its
+// walk compares its keys by their decoded texts alone: a bound on the
+// text comparisons a crafted set of colliding keys can cost (FNV-1a is
+// not keyed), so the check stays linear on any input.
+fn jsonKeyClashLimit() -> int:
+  16
+
+// `jsonRepeatedKeys`'s walk, how many key texts it compared, and how many
+// steps its scans of an object's earlier keys took. With
+// `collide`, every key whose text starts with it hashes to 0, as keys
+// crafted to collide would; tests use it to reach each clash branch and
+// hold the walk to a bound (lib/json/rawfits.test.lsc).
+//
+// In an object, a key whose hash meets an earlier key's is compared by
+// text: in a wide object first with the member `wide` names for that hash,
+// so a repeat costs one comparison, then, where that text differs, with
+// each earlier key of the same hash. Each such differing match is a
+// clash; past `jsonKeyClashLimit` the object's keys go to a map of their
+// decoded texts (`exact`), main's old walk, for the rest of it.
+fn jsonRepeatsCounted(doc: Doc, collide: str) -> (List<int>, int, int):
+  jsonRepeatsIn(doc, collide, 0, -1, false)
+
+// `jsonRepeatsCounted` over the nodes from `from` up to `to` (-1 for the
+// end of the tape): every object among them, or with `single`, only the
+// object at `from`, whose members alone it checks (typed decode checks the
+// objects it must, not the whole document: typed.lsc, `TypedSink.scanObject`
+// and `scanTree`). The members it reports are the same as the whole walk
+// finds for those objects.
+fn jsonRepeatsIn(doc: Doc, collide: str, from: int, to: int, single: bool) -> (List<int>, int, int):
+  mut repeats: List<int> = []
+  source = doc.source
+  bytes = source.bytes()
+  nodes = doc.nodes
+  n = nodes.length()
+  stop = if to >= 0 and to < n: to else: n
+  limit = jsonKeyClashLimit()
+  // The object's earlier keys: their hashes and members, the first
+  // `used` of each list.
+  mut hashes: List<int> = []
+  mut members: List<int> = []
+  let mut wide = Map<int, int>()
+  let mut exact = Map<str, int>()
+  let compares = 0
+  let steps = 0
+  let index = if from > 0: from else: 0
+  while index < n:
+    if index >= stop: break
+    if nodes[index].tag == 5:
+      end = nodes[index].next
+      let used = 0
+      let mapped = false
+      let exacting = false
+      let clashes = 0
+      let child = index.add(1, wrap)
+      while child >= 0 and child < end and child < n:
+        ks = nodes[child].key_start
+        ke = nodes[child].key_end
+        let repeat = false
+        let h = 0
+        if exacting:
+          key = jsonDecode(source, ks, ke)
+          if exact.has(key): now repeat = true else: now exact[key] = child
+        else:
+          now h = jsonKeyHash(bytes, source, ks, ke)
+          if collide != "":
+            plain = source.slice(ks.add(1, saturate), ke.sub(1, saturate)) ?: ""
+            if plain.startsWith(collide): now h = 0
+          if mapped and not wide.has(h):
+            now wide[h] = child
+          else:
+            // A hash met: the text decides.
+            first = if mapped: wide.get(h) ?: -1 else: -1
+            if first >= 0:
+              now compares = compares.add(1, wrap)
+              if jsonKeysEqual(doc, first, child):
+                now repeat = true
+              else:
+                now clashes = clashes.add(1, wrap)
+            let i = 0
+            while i < used and not repeat and clashes <= limit:
+              now steps = steps.add(1, wrap)
+              if (hashes.get(i) ?: 0) == h and (members.get(i) ?: 0) != first:
+                now compares = compares.add(1, wrap)
+                if jsonKeysEqual(doc, members.get(i) ?: 0, child):
+                  now repeat = true
+                else:
+                  now clashes = clashes.add(1, wrap)
+              now i = i.add(1, wrap)
+            if not repeat and clashes > limit:
+              // Too many clashes: the rest by text.
+              now exact = Map<str, int>()
+              let j = 0
+              while j < used:
+                m = members.get(j) ?: 0
+                item = nodes.get(m)
+                if item is JsonNode: now exact[jsonDecode(source, item.key_start, item.key_end)] = m
+                now j = j.add(1, wrap)
+              now exacting = true
+              key = jsonDecode(source, ks, ke)
+              if exact.has(key): now repeat = true else: now exact[key] = child
+        if repeat:
+          now repeats.push(child)
+        elif not exacting:
+          if used >= 0 and used < hashes.length() and used < members.length():
+            now hashes[used] = h
+            now members[used] = child
+          else:
+            now hashes.push(h)
+            now members.push(child)
+          now used = used.add(1, wrap)
+          // From the 32nd key, a map of hash to its first member too.
+          if not mapped and used >= 32:
+            let j = 0
+            while j < used:
+              hj = hashes.get(j) ?: 0
+              if not wide.has(hj): now wide[hj] = members.get(j) ?: 0
+              now j = j.add(1, wrap)
+            now mapped = true
+        now child = nodes[child].next
+      if mapped: now wide = Map<int, int>()
+      if exacting: now exact = Map<str, int>()
+    if single: break
+    now index = index.add(1, wrap)
+  (repeats, compares, steps)
+
+// FNV-1a over the key whose quoted text is `start` to `end` in `source`
+// (`bytes`): its bytes, or, where it has an escape, its decoded text's,
+// so equal keys have equal hashes.
+fn jsonKeyHash(bytes: Bytes, source: str, start: int, end: int) -> int:
+  let h = jsonKeyHashStart()
+  let at = start.add(1, saturate)
+  limit = end.sub(1, saturate)
+  while at < limit:
+    c = jsonByte(bytes, at)
+    if c == 92:
+      now h = jsonKeyHashStart()
+      for d in jsonDecode(source, start, end).bytes():
+        now h = h.bitXor(int(d)).mul(1099511628211, wrap)
+      return h
+    now h = h.bitXor(c).mul(1099511628211, wrap)
+    now at = at.add(1, saturate)
+  h
+
+// Whether members `a` and `b` of `doc` have the same key, escapes decoded.
+fn jsonKeysEqual(doc: Doc, a: int, b: int) -> bool:
+  x = doc.nodes.get(a) ?: return false
+  y = doc.nodes.get(b) ?: return false
+  jsonDecode(doc.source, x.key_start, x.key_end) == jsonDecode(doc.source, y.key_start, y.key_end)
+
+// An outer object precedes its nested objects on the tape but can repeat a key
+// later in the text, so the error is the repeat with the smallest offset.
+fn jsonUniqueKeys(doc: Doc) -> Doc | JsonError:
+  let first = -1
+  let first_at = 0
+  for child in jsonRepeatedKeys(doc):
+    item = doc.nodes.get(child) ?: continue
+    if first < 0 or item.key_start < first_at:
+      now first = child
+      now first_at = item.key_start
+  if first < 0: return doc
+  item = doc.nodes.get(first) ?: return doc
+  JsonError(
+    at: item.key_start
+    message: "duplicate object key: " + quote(jsonDecode(doc.source, item.key_start, item.key_end))
+    path: jsonPathOf(doc, first)
+  )
+
+// Like parse, but a repeated key in one object is an error, as I-JSON (RFC 7493) requires.
+pub fn parseStrict(text: str) -> Doc | JsonError:
+  jsonUniqueKeys(parse(text)!)
+
+pub fn parseBytesStrict(bytes: Bytes) -> Doc | JsonError:
+  jsonUniqueKeys(parseBytes(bytes)!)

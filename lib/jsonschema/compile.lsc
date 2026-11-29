@@ -1,0 +1,457 @@
+import json
+import regex
+
+// The compiler: a schema's JSON read into a list of `SchemaNode`s, one per
+// schema (the root is node 0). A node names its sub-schemas, and a `$ref`'s
+// target, by index, so a recursive schema is a loop of indexes, not of
+// values.
+
+// One schema, as `validate` reads it. A keyword the schema does not use
+// keeps its default here.
+pub struct SchemaNode:
+  // Where the schema is in its document: `""` for the root, then
+  // `/properties/a`, `/$defs/name`, ...
+  pointer: str
+  // The schema `false`: nothing is valid.
+  never: bool = false
+  ref: int = -1
+  has_type: bool = false
+  types: List<str> = []
+  has_enum: bool = false
+  enum_vals: List<int> = []
+  has_const: bool = false
+  const_val: int = -1
+  required: List<str> = []
+  props: Map<str, int> = Map<str, int>()
+  // `additionalProperties`: 0 absent, 1 `true`, 2 `false`, 3 a schema.
+  add_mode: int = 0
+  add_node: int = -1
+  // `prefixItems`: the schema of each leading item. `items_node` then
+  // applies to the items after them.
+  prefix: List<int> = []
+  items_node: int = -1
+  // `propertyNames`: the schema each key, as a string, must meet.
+  names_node: int = -1
+  min_items: int = -1
+  max_items: int = -1
+  // The bounds, as nodes of the schema's document (-1: none): they are
+  // compared with an instance's number as its text states it.
+  minimum: int = -1
+  maximum: int = -1
+  ex_min: int = -1
+  ex_max: int = -1
+  min_length: int = -1
+  max_length: int = -1
+  pattern: regex.Regex | null = null
+  pattern_src: str = ""
+  // `pattern` read as plain items, where it has that shape (literal.lsc).
+  lite: Lite | null = null
+  format: str = ""
+  one_of: List<int> = []
+  any_of: List<int> = []
+  all_of: List<int> = []
+  // What `ok` reads, derived from the fields above when the node is done.
+  // `type_mask` has a bit per kind (see `typeBit`, and `tagBit` in fast.lsc) and bit 64 for `integer`.
+  type_mask: int = 0
+  // `enum` when every value is a string: the strings, as keys.
+  enum_all_str: bool = false
+  enum_strs: Set<str> = Set<str>()
+  // The same strings as bytes, for a comparison with an instance's text
+  // as the document writes it.
+  enum_needles: List<Bytes> = []
+  // The properties in schema order: each name's bytes (empty and unused
+  // for a name with a backslash) and its `plan` entry, so a member at
+  // position k is first tried against property k.
+  prop_needles: List<Bytes> = []
+  prop_plan: List<int> = []
+  // `format`: 0 none (or ignored), 1 `date`, 2 `date-time`.
+  format_code: int = 0
+  // Each name `properties` or `required` names, to its property schema's
+  // node plus 1 (0: none) and 2^24 times its bit in the required set plus
+  // 1 (0: not required); `req_all` is the mask of every required bit.
+  plan: Map<str, int> = Map<str, int>()
+  plan_bits: bool = true
+  req_all: int = 0
+  // 1: the node checks only `type`; 2: it checks nothing; 3: only a string's
+  // `minLength`, `maxLength`, `pattern` and `format`; 4: only a string's
+  // `enum` of strings; 5: only a number's bounds (and `integer`); 0: anything
+  // else.
+  fast_mode: int = 0
+  // The node has `minLength`, `maxLength`, `pattern` or a format `ok` reads.
+  reads_text: bool = false
+
+// The compiler's working state: the schema's document, the nodes so far,
+// and the node of each schema pointer already begun.
+struct Builder:
+  doc: json.Doc
+  mut nodes: List<SchemaNode>
+  mut seen: Map<str, int>
+
+fn fault(pointer: str, key: str, message: str) -> SchemaError:
+  SchemaError(message: message, pointer: pointer + "/" + escapeKey(key))
+
+// A key as one pointer step: `~` is `~0` and `/` is `~1`.
+fn escapeKey(key: str) -> str:
+  key.replace("~", "~0").replace("/", "~1")
+
+fn unescapeKey(step: str) -> str:
+  step.replace("~1", "/").replace("~0", "~")
+
+fn isTypeName(s: str) -> bool:
+  ["null", "boolean", "number", "integer", "string", "array", "object"].contains(s)
+
+// A keyword's value as a count: a whole number that is not negative.
+fn countOf(b: Builder, di: int, pointer: str, key: str) -> int | SchemaError:
+  n = b.doc.int(di)
+  if n is json.JsonError or b.doc.kind(di) != "number":
+    return fault(pointer, key, key + " must be a whole number")
+  if n < 0: return fault(pointer, key, key + " must not be negative")
+  n
+
+// A keyword's value as a number node: a number that reads as a finite
+// float64.
+fn numberOf(b: Builder, di: int, pointer: str, key: str) -> int | SchemaError:
+  if b.doc.kind(di) != "number": return fault(pointer, key, key + " must be a number")
+  f = b.doc.float(di)
+  if f is json.JsonError: return fault(pointer, key, key + " is out of range")
+  di
+
+// The assertion and applicator keywords that `validate` does not enforce:
+// a schema using one is refused, not read as if it were not there.
+fn isUnsupported(key: str) -> bool:
+  [
+    "not"
+    "multipleOf"
+    "uniqueItems"
+    "minProperties"
+    "maxProperties"
+    "contains"
+    "minContains"
+    "maxContains"
+    "if"
+    "then"
+    "else"
+    "dependentRequired"
+    "dependentSchemas"
+    "dependencies"
+    "unevaluatedItems"
+    "unevaluatedProperties"
+    "patternProperties"
+    "additionalItems"
+    "contentSchema"
+    "$dynamicRef"
+    "$recursiveRef"
+  ].contains(key)
+
+// The nodes of a keyword whose value is a non-empty list of schemas.
+fn schemaList(mut b: Builder, di: int, pointer: str, key: str) -> List<int> | SchemaError:
+  if b.doc.kind(di) != "list" or b.doc.len(di) == 0:
+    return fault(pointer, key, key + " must be a non-empty list of schemas")
+  mut out: List<int> = []
+  let k = 0
+  for item in b.doc.items(di):
+    sub = buildNode(mut b, item, pointer + "/" + escapeKey(key) + "/" + k.text())!
+    now out.push(sub)
+    now k = k.add(1, saturate)
+  out
+
+// The schema node `ref` names, begun if it was not yet. Only a local
+// pointer into this document resolves.
+fn resolveRef(mut b: Builder, ref: str, pointer: str) -> int | SchemaError:
+  if not ref.startsWith("#"):
+    return fault(pointer, "$ref", "remote $ref " + ref + " is not supported")
+  rest = ref.slice(1, ref.length()) ?: ""
+  if rest == "": return buildNode(mut b, b.doc.root(), "")
+  if not rest.startsWith("/"): return fault(pointer, "$ref", "$ref " + ref + " names no schema")
+  let cur = b.doc.root()
+  let norm = ""
+  let first = true
+  for raw in rest.split("/"):
+    if first:
+      now first = false
+      continue
+    step = unescapeKey(raw)
+    now norm = norm + "/" + escapeKey(step)
+    kind = b.doc.kind(cur)
+    if kind == "object":
+      next = (
+        b.doc.get(cur, step)
+        ?: return fault(pointer, "$ref", "$ref " + ref + " names no schema")
+      )
+      now cur = next
+    elif kind == "list":
+      at = int.parse(step)
+      if at is ParseError or at < 0:
+        return fault(pointer, "$ref", "$ref " + ref + " names no schema")
+      next = (
+        b.doc.items(cur).get(at)
+        ?: return fault(pointer, "$ref", "$ref " + ref + " names no schema")
+      )
+      now cur = next
+    else:
+      return fault(pointer, "$ref", "$ref " + ref + " names no schema")
+  buildNode(mut b, cur, norm)
+
+// Node `di` of the schema document as a schema at `pointer`; its index.
+fn buildNode(mut b: Builder, di: int, pointer: str) -> int | SchemaError:
+  known = b.seen.get(pointer)
+  if known is int: return known
+  slot = b.nodes.length()
+  now b.nodes.push(SchemaNode(pointer: pointer))
+  mut seen = b.seen
+  now seen[pointer] = slot
+  now b.seen = seen
+  mut n = SchemaNode(pointer: pointer)
+  kind = b.doc.kind(di)
+  if kind == "bool":
+    now n.never = not (b.doc.bool(di) catch true)
+  elif kind != "object":
+    return SchemaError(message: "a schema is an object or a boolean", pointer: pointer)
+  if kind == "object":
+    for m in b.doc.members(di):
+      (key, vi) = m
+      vk = b.doc.kind(vi)
+      if isUnsupported(key): return fault(pointer, key, "the keyword " + key + " is not supported")
+      if key == "$ref":
+        if vk != "string": return fault(pointer, key, "$ref must be a string")
+        target = b.doc.string(vi) catch ""
+        now n.ref = resolveRef(mut b, target, pointer)!
+      elif key == "type":
+        mut names: List<str> = []
+        if vk == "string":
+          now names.push(b.doc.string(vi) catch "")
+        elif vk == "list":
+          for t in b.doc.items(vi):
+            if b.doc.kind(t) != "string": return fault(pointer, key, "type names must be strings")
+            now names.push(b.doc.string(t) catch "")
+        else:
+          return fault(pointer, key, "type must be a string or a list of strings")
+        for name in names:
+          if not isTypeName(name): return fault(pointer, key, "unknown type " + name)
+        now n.has_type = true
+        now n.types = names
+      elif key == "enum":
+        if vk != "list": return fault(pointer, key, "enum must be a list")
+        now n.has_enum = true
+        now n.enum_vals = b.doc.items(vi)
+        mut strs = Set<str>()
+        let all_str = true
+        for e in n.enum_vals:
+          if b.doc.kind(e) == "string":
+            now strs.add(b.doc.string(e) catch "")
+          else:
+            now all_str = false
+        now n.enum_all_str = all_str
+        mut needles: List<Bytes> = []
+        for e in n.enum_vals:
+          if b.doc.kind(e) == "string": now needles.push((b.doc.string(e) catch "").bytes())
+        now n.enum_needles = needles
+        now n.enum_strs = strs
+      elif key == "const":
+        now n.has_const = true
+        now n.const_val = vi
+      elif key == "required":
+        if vk != "list": return fault(pointer, key, "required must be a list of strings")
+        mut names: List<str> = []
+        for t in b.doc.items(vi):
+          if b.doc.kind(t) != "string":
+            return fault(pointer, key, "required must be a list of strings")
+          now names.push(b.doc.string(t) catch "")
+        now n.required = names
+      elif key == "properties":
+        if vk != "object": return fault(pointer, key, "properties must be an object")
+        mut props = Map<str, int>()
+        for pm in b.doc.members(vi):
+          (name, pi) = pm
+          sub = buildNode(mut b, pi, pointer + "/properties/" + escapeKey(name))!
+          now props[name] = sub
+        now n.props = props
+      elif key == "additionalProperties":
+        if vk == "bool":
+          now n.add_mode = (if b.doc.bool(vi) catch true: 1 else: 2)
+        elif vk == "object":
+          now n.add_mode = 3
+          now n.add_node = buildNode(mut b, vi, pointer + "/additionalProperties")!
+        else:
+          return fault(pointer, key, "additionalProperties must be a bool or a schema")
+      elif key == "prefixItems":
+        now n.prefix = schemaList(mut b, vi, pointer, key)!
+      elif key == "propertyNames":
+        if vk != "object" and vk != "bool":
+          return fault(pointer, key, "propertyNames must be a schema")
+        now n.names_node = buildNode(mut b, vi, pointer + "/propertyNames")!
+      elif key == "items":
+        if vk != "object" and vk != "bool": return fault(pointer, key, "items must be a schema")
+        now n.items_node = buildNode(mut b, vi, pointer + "/items")!
+      elif key == "minItems":
+        now n.min_items = countOf(b, vi, pointer, key)!
+      elif key == "maxItems":
+        now n.max_items = countOf(b, vi, pointer, key)!
+      elif key == "minLength":
+        now n.min_length = countOf(b, vi, pointer, key)!
+      elif key == "maxLength":
+        now n.max_length = countOf(b, vi, pointer, key)!
+      elif key == "minimum":
+        now n.minimum = numberOf(b, vi, pointer, key)!
+      elif key == "maximum":
+        now n.maximum = numberOf(b, vi, pointer, key)!
+      elif key == "exclusiveMinimum":
+        now n.ex_min = numberOf(b, vi, pointer, key)!
+      elif key == "exclusiveMaximum":
+        now n.ex_max = numberOf(b, vi, pointer, key)!
+      elif key == "pattern":
+        if vk != "string": return fault(pointer, key, "pattern must be a string")
+        src = b.doc.string(vi) catch ""
+        re = regex.compile(src)
+        if re is regex.RegexError:
+          return fault(pointer, key, "pattern does not compile: " + re.message)
+        now n.pattern = re
+        now n.pattern_src = src
+        now n.lite = lite(src)
+      elif key == "format":
+        if vk != "string": return fault(pointer, key, "format must be a string")
+        now n.format = b.doc.string(vi) catch ""
+      elif key == "oneOf":
+        now n.one_of = schemaList(mut b, vi, pointer, key)!
+      elif key == "anyOf":
+        now n.any_of = schemaList(mut b, vi, pointer, key)!
+      elif key == "allOf":
+        now n.all_of = schemaList(mut b, vi, pointer, key)!
+  finishNode(mut n)
+  mut nodes = b.nodes
+  if slot < nodes.length(): now nodes[slot] = n
+  now b.nodes = nodes
+  slot
+
+// The index of a node on a cycle of edges that read none of the instance
+// (`$ref`, `oneOf`, `anyOf`, `allOf`), or -1 when there is none: such a
+// cycle would never end in `validate`.
+fn findLoop(nodes: List<SchemaNode>) -> int:
+  mut state: List<int> = []
+  for _ in nodes:
+    now state.push(0)
+  for i in nodes.indices():
+    found = visit(nodes, i, mut state)
+    if found >= 0: return found
+  -1
+
+// Depth-first from node `i`; state 1 is on the path, 2 is done. -1 when no
+// cycle is found below it.
+fn visit(nodes: List<SchemaNode>, i: int, mut state: List<int>) -> int:
+  s = state.get(i) ?: return -1
+  if s == 2: return -1
+  node = nodes.get(i) ?: return -1
+  if s == 1: return i
+  if i >= 0 and i < state.length(): now state[i] = 1
+  mut edges: List<int> = [...node.one_of, ...node.any_of, ...node.all_of]
+  if node.ref >= 0: now edges.push(node.ref)
+  for e in edges:
+    found = visit(nodes, e, mut state)
+    if found >= 0: return found
+  if i >= 0 and i < state.length(): now state[i] = 2
+  -1
+
+// The kind bit of a type name, as `ok` tests it.
+fn typeBit(name: str) -> int:
+  if name == "string": return 8
+  if name == "number": return 4
+  if name == "integer": return 64
+  if name == "boolean": return 2
+  if name == "null": return 1
+  if name == "array": return 16
+  if name == "object": return 32
+  0
+
+// The fields `ok` reads, from the ones the keywords wrote.
+fn finishNode(mut n: SchemaNode):
+  if n.has_type:
+    let mask = 0
+    for t in n.types:
+      now mask = mask.bitOr(typeBit(t))
+    now n.type_mask = mask
+  if n.format == "date": now n.format_code = 1
+  if n.format == "date-time": now n.format_code = 2
+  mut plan = Map<str, int>()
+  for name in n.props.keys():
+    now plan[name] = (n.props.get(name) ?: -1).add(1, saturate)
+  now n.plan_bits = n.required.length() <= 60
+  let bit = 0
+  let all = 0
+  if n.plan_bits:
+    for r in n.required:
+      cur = plan.get(r) ?: 0
+      if cur < 16_777_216:
+        now bit = bit.add(1, saturate)
+        now plan[r] = cur.add(bit.mul(16_777_216, saturate), saturate)
+        now all = all.bitOr(1.shiftLeft(bit - 1, wrap))
+  now n.plan = plan
+  mut needles: List<Bytes> = []
+  mut plans: List<int> = []
+  for name in n.props.keys():
+    now needles.push(if name.contains("\\"): "".bytes() else: name.bytes())
+    now plans.push(if name.contains("\\"): -1 else: plan.get(name) ?: -1)
+  now n.prop_needles = needles
+  now n.prop_plan = plans
+  now n.req_all = all
+  now n.reads_text = (
+    n.min_length >= 0
+    or n.max_length >= 0
+    or n.pattern is regex.Regex
+    or n.format_code != 0
+  )
+  plain = (
+    not n.never
+    and n.ref < 0
+    and not n.has_enum
+    and not n.has_const
+    and n.required.length() == 0
+    and n.props.length() == 0
+    and n.add_mode == 0
+    and n.items_node < 0
+    and n.min_items < 0
+    and n.max_items < 0
+    and n.minimum < 0
+    and n.maximum < 0
+    and n.ex_min < 0
+    and n.ex_max < 0
+    and n.prefix.length() == 0
+    and n.names_node < 0
+    and not n.reads_text
+    and n.one_of.length() == 0
+    and n.any_of.length() == 0
+    and n.all_of.length() == 0
+  )
+  if plain and n.has_type and n.type_mask.bitAnd(64) == 0: now n.fast_mode = 1
+  if plain and not n.has_type: now n.fast_mode = 2
+  // The modes 3 to 5 have one kind of value they accept, and the keywords
+  // of that kind alone.
+  bare = (
+    not n.never
+    and n.ref < 0
+    and not n.has_const
+    and n.required.length() == 0
+    and n.props.length() == 0
+    and n.add_mode == 0
+    and n.items_node < 0
+    and n.min_items < 0
+    and n.max_items < 0
+    and n.prefix.length() == 0
+    and n.names_node < 0
+    and n.one_of.length() == 0
+    and n.any_of.length() == 0
+    and n.all_of.length() == 0
+    and n.has_type
+  )
+  no_bounds = n.minimum < 0 and n.maximum < 0 and n.ex_min < 0 and n.ex_max < 0
+  if bare and no_bounds and not n.has_enum and n.reads_text and n.type_mask == 8:
+    now n.fast_mode = 3
+  if bare and no_bounds and n.has_enum and n.enum_all_str and not n.reads_text and n.type_mask == 8:
+    now n.fast_mode = 4
+  if (
+    bare
+    and not n.has_enum
+    and not n.reads_text
+    and (n.type_mask == 4 or n.type_mask == 64)
+    and not no_bounds
+  ):
+    now n.fast_mode = 5

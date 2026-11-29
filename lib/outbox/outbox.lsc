@@ -1,0 +1,446 @@
+// lsc/outbox: sends that must happen once, kept as intents under an
+// idempotency key until the far side has them.
+//
+// Every program that sends something it can't take back (a reply to a
+// chat, a write to a vendor's API, a mail) writes the same steps: record
+// the intent before the request leaves, keep one attempt in flight per
+// group so a group's sends arrive in order, retry with backoff while the
+// far side is slow, mark an attempt whose answer never came as uncertain
+// (the far side may have it), settle it as sent or failed, and refuse a
+// second, different send under a key already taken. This package is those
+// steps once, as a value with pure methods: the caller holds an
+// `Outbox<T>` (in a service, or a `let`), makes the request itself, and
+// tells the outbox what came back. It does no I/O and holds no
+// capability, so its rules are tested without a network or a clock.
+//
+// Keys: `offer` takes an entry under its key once. The same key with the
+// same group and fingerprint again is a replay (`.same`: a resent form, a
+// retried request) and changes nothing; the same key with another group or
+// fingerprint is a conflict (`.conflict`), never a second send. The caller picks the
+// fingerprint: what makes two requests the same request, such as the
+// sha256 of its body, or the text and the sender. A pruned entry's key,
+// group and fingerprint are remembered (the newest `remember_max` of
+// them), so a replay after its entry is pruned is still `.same`; past that
+// window, or in a fresh outbox after a stop (`close` hands over entries,
+// not `remembered`; a caller that spools keeps `remembered` itself), a key
+// reads as new. A caller whose keys must hold for longer
+// keeps them in its own store (the durable intent log, next).
+//
+// Order: a group (a chat, a page, a payee) sends its entries oldest first,
+// one at a time. `claimDue` hands out each group's oldest unsent entry
+// once it is due, and marks the group busy until `release`; a group whose
+// send hangs never holds another group's.
+//
+// Uncertain: `markAttempt` before the request leaves sets `uncertain`,
+// remembering what it was before; `settle` then puts back what the
+// attempt's answer says. A definite
+// answer (`Accepted`, `Refused`) leaves what earlier attempts left open,
+// `NoAnswer` adds its own `maybe`, and `Cut` (a stop cut the attempt short)
+// leaves it set. An entry still sending when the program stops is uncertain if
+// any attempt may have reached the far side; the caller decides what that
+// means (Note shows it as "Needs attention" and never sends it again).
+//
+// Supersede: `supersede(group, by_key, now_ms)` retires what a group has
+// queued for a newer entry (see the method).
+//
+// Durable: events.lsc turns every change into a plain event a caller can
+// keep in a log, and `foldEvents` replays them through these same methods.
+//
+// The retry policy (`Policy`) is lsc/retry's backoff before each next
+// attempt, and how long an entry keeps trying before it is settled as
+// failed.
+
+import retry
+
+// Where an entry is: still to send, sent (the far side has it; kept until
+// the caller prunes it, such as once a read shows it), or failed (with
+// `reason`; never sent again by the outbox).
+pub type Phase = .sending | .sent | .failed
+
+// One send under its idempotency key. `payload` is what the caller sends;
+// the outbox never reads it.
+pub struct Entry<T>:
+  key: str
+  group: str
+  // What makes two offers under one key the same request.
+  fingerprint: str
+  payload: T
+  queued_at: int
+  attempts: int = 0
+  // When the next attempt is due (ms, the caller's clock).
+  next_at: int = 0
+  phase: Phase = .sending
+  reason: str = ""
+  settled_at: int = 0
+  // A refusal's code (`Refused.status`); 0 for any other end.
+  status: int = 0
+  // An attempt ended without a definite answer, or never ended, so the
+  // far side may already have it.
+  uncertain: bool = false
+  // An attempt is marked (`markAttempt`) and not yet settled; `was_uncertain`
+  // is `uncertain` from before it, which `settle` reads.
+  marked: bool = false
+  was_uncertain: bool = false
+  // Names the marked attempt (`markAttempt`'s `attempt_id`), so a replay of
+  // a log can tell an attempt whose process lives from one that died
+  // (events.lsc). "" when the caller names none.
+  attempt_id: str = ""
+  // Set by `supersede` on an entry that was in flight: the key that
+  // replaced it. `settle` then ends it as failed, whatever the answer,
+  // unless the far side accepted it (then it is sent, and this stays so the
+  // caller sees that the newer entry follows a send that landed).
+  superseded_by: str = ""
+
+// What `offer` did: took it (`.queued`), already holds it (`.same`),
+// holds another request under that key (`.conflict`), or is closed
+// (`.closed`: nothing was taken).
+pub type Offered = .queued | .same | .conflict | .closed
+
+// What one attempt came back with.
+// `Accepted`: the far side has it.
+pub struct Accepted {}
+
+// `Refused`: a definite no; final. `status` is the caller's code for it
+// (an HTTP status, say), kept on the entry; 0 means none, as on an entry
+// that was not refused.
+pub struct Refused:
+  status: int
+  reason: str
+
+// `NoAnswer`: no definite answer (a timeout, a 5xx, a dropped
+// connection). `maybe` says whether the far side may have it. Retried
+// with backoff until the policy's patience runs out.
+pub struct NoAnswer:
+  maybe: bool = true
+
+// `Cut`: the attempt was cut short (a stop): counted and left uncertain,
+// with no new wait, so a later pass tries it again at once.
+pub struct Cut {}
+
+pub type Outcome = Accepted | Refused | NoAnswer | Cut
+
+// The retry policy: the wait after each failed attempt (`backoff`, lsc/retry's
+// one policy), and how long after it was queued an entry keeps trying
+// (`patience_ms`) before `NoAnswer` settles it as failed with `gave_up`.
+// `uncertain_reason`, when set, is the reason any entry that fails while
+// uncertain ends with, in place of the refusal's or `gave_up`: the far side
+// may have it, so the reason must never say "send it again".
+//
+// `patience_ms` is at most a week, lsc/retry's own cap on a wait: an entry
+// meant to keep trying longer than that belongs in a durable intent log,
+// not in memory; a larger value does not compile.
+pub struct Policy:
+  backoff: retry.Backoff
+  patience_ms: int in 0..604_800_000
+  gave_up: str
+  uncertain_reason: str = ""
+
+  // The wait after `attempts` failed attempts (lsc/retry `waitMs`).
+  fn waitMs(self, attempts: int) -> int:
+    self.backoff.waitMs(attempts)
+
+  // The reason a failure ends with: `reason`, or `uncertain_reason` when
+  // the entry is uncertain and one is set.
+  fn failReason(self, reason: str, uncertain: bool) -> str:
+    if uncertain and self.uncertain_reason != "": return self.uncertain_reason
+    reason
+
+// What `settle` did: the entry as it now stands, and whether this outcome
+// ended it (sent or failed), for the caller's one result event.
+pub struct Settled<T>:
+  entry: Entry<T>
+  final: bool
+
+// `settleAttempt` found that the attempt it was given is not the entry's
+// current one: the entry is gone, settled, or marked with another attempt
+// (the attempt died and the key was claimed again). Nothing was changed.
+pub struct Stale:
+  key: str
+  attempt_id: str
+
+// A pruned entry's key, as `offer` still answers for it.
+pub struct Remembered:
+  key: str
+  group: str
+  fingerprint: str
+
+// The outbox: its entries oldest first, whether it takes more, the groups
+// with an attempt claimed, and the newest pruned keys (at most
+// `remember_max`; the oldest is forgotten first).
+pub struct Outbox<T>:
+  entries: List<Entry<T>> = []
+  open: bool = true
+  busy: List<str> = []
+  remembered: List<Remembered> = []
+  remember_max: int in 0..1_000_000 = 4096
+
+  // What a key already answers: `.same`, `.conflict`, or null when it is
+  // free (neither held nor remembered).
+  fn taken(self, key: str, group: str, fingerprint: str) -> Offered | null:
+    for existing in self.entries:
+      if existing.key != key: continue
+      if existing.group == group and existing.fingerprint == fingerprint: return .same
+      return .conflict
+    for r in self.remembered:
+      if r.key != key: continue
+      if r.group == group and r.fingerprint == fingerprint: return .same
+      return .conflict
+    null
+
+  // Takes `e` under its key, unless that key is taken (held, or pruned and
+  // remembered) or the outbox is closed. The key check comes first, so a
+  // replay after a close is still `.same`.
+  fn offer(mut self, e: Entry<T>) -> Offered:
+    if seen := self.taken(e.key, e.group, e.fingerprint): return seen
+    if not self.open: return .closed
+    now self.entries.push(e)
+    .queued
+
+  // Keeps `e` as it is (a refusal shown in place, a row brought back from
+  // a spool), unless its key is taken or the outbox is closed (so an entry
+  // is in `close`'s list or was refused, never neither). A kept `.sending`
+  // entry joins the send order; a settled one with no `settled_at` is
+  // stamped `now_ms`, so `prune` keeps it for `keep_ms` from here.
+  fn keep(mut self, e: Entry<T>, now_ms: int) -> bool:
+    if not self.open: return false
+    if self.taken(e.key, e.group, e.fingerprint) != null: return false
+    if e.phase != .sending and e.settled_at == 0:
+      now self.entries.push(Entry(...e, settled_at: now_ms))
+    else:
+      now self.entries.push(e)
+    true
+
+  // The entry under `key`.
+  fn get(self, key: str) -> Entry<T> | null:
+    for e in self.entries:
+      if e.key == key: return e
+    null
+
+  // A group's entries, oldest first.
+  fn group(self, group: str) -> List<Entry<T>>:
+    mut found: List<Entry<T>> = []
+    for e in self.entries:
+      if e.group == group: now found.push(e)
+    found
+
+  // How many entries are still to send.
+  fn unsent(self) -> int:
+    let count = 0
+    for e in self.entries:
+      if e.phase == .sending: now count = count.add(1, saturate)
+    count
+
+  // Each group's oldest unsent entry, when it is due at `now_ms`, claimed
+  // or not. For callers that send one pass at a time with no workers.
+  fn due(self, now_ms: int) -> List<Entry<T>>:
+    mut found: List<Entry<T>> = []
+    mut seen: List<str> = []
+    for e in self.entries:
+      if e.phase != .sending or seen.contains(e.group): continue
+      now seen.push(e.group)
+      if e.next_at <= now_ms: now found.push(e)
+    found
+
+  // As `due`, leaving out groups with an attempt claimed, and claiming
+  // each group it returns until `release`.
+  fn claimDue(mut self, now_ms: int) -> List<Entry<T>>:
+    mut found: List<Entry<T>> = []
+    mut seen: List<str> = []
+    for e in self.entries:
+      if e.phase != .sending or seen.contains(e.group): continue
+      now seen.push(e.group)
+      if self.busy.contains(e.group): continue
+      if e.next_at <= now_ms:
+        now found.push(e)
+        now self.busy.push(e.group)
+    found
+
+  // The group's attempt is over: its next entry may be claimed.
+  fn release(mut self, group: str):
+    mut kept: List<str> = []
+    for g in self.busy:
+      if g != group: now kept.push(g)
+    now self.busy = kept
+
+  // An attempt for `key` is starting: until it settles, the far side may
+  // get it, so it is uncertain from here.
+  // `attempt_id` names the attempt for a durable log (events.lsc).
+  fn markAttempt(mut self, key: str, attempt_id: str = ""):
+    mut next: List<Entry<T>> = []
+    for e in self.entries:
+      if e.key == key and e.phase == .sending:
+        // An earlier mark never settled already left `uncertain` true.
+        now next.push(
+          Entry(
+            ...e
+            uncertain: true
+            marked: true
+            was_uncertain: e.uncertain
+            attempt_id: attempt_id
+          )
+        )
+      else:
+        now next.push(e)
+    now self.entries = next
+
+  // Records what an attempt for `key` came back with at `now_ms`. What
+  // earlier attempts left uncertain is read from the entry itself (from
+  // before `markAttempt`, when the attempt was marked). Null when the key
+  // is gone or no longer sending.
+  fn settle(mut self, key: str, outcome: Outcome, now_ms: int, policy: Policy) -> Settled<T> | null:
+    held = self.get(key) ?: return null
+    if held.phase != .sending: return null
+    before = if held.marked: held.was_uncertain else: held.uncertain
+    current = Entry(...held, marked: false, was_uncertain: false)
+    attempts = current.attempts.add(1, saturate)
+    let settled = Settled(entry: current, final: false)
+    if outcome:
+      | is Cut:
+        now settled = Settled(
+          entry: Entry(...current, attempts: attempts, uncertain: true)
+          final: false
+        )
+      | is Accepted:
+        now settled = Settled(
+          entry: Entry(
+            ...current
+            attempts: attempts
+            phase: .sent
+            settled_at: now_ms
+            uncertain: before
+          )
+          final: true
+        )
+      | is Refused:
+        now settled = Settled(
+          entry: Entry(
+            ...current
+            attempts: attempts
+            phase: .failed
+            reason: policy.failReason(outcome.reason, before)
+            settled_at: now_ms
+            status: outcome.status
+            uncertain: before
+          )
+          final: true
+        )
+      | is NoAnswer:
+        uncertain = before or outcome.maybe
+        if now_ms.sub(current.queued_at, saturate) >= policy.patience_ms:
+          now settled = Settled(
+            entry: Entry(
+              ...current
+              attempts: attempts
+              phase: .failed
+              reason: policy.failReason(policy.gave_up, uncertain)
+              settled_at: now_ms
+              uncertain: uncertain
+            )
+            final: true
+          )
+        else:
+          now settled = Settled(
+            entry: Entry(
+              ...current
+              attempts: attempts
+              next_at: now_ms.add(policy.waitMs(attempts), saturate)
+              uncertain: uncertain
+            )
+            final: false
+          )
+    if held.superseded_by != "" and not (outcome is Accepted):
+      now settled = Settled(
+        entry: Entry(
+          ...settled.entry
+          phase: .failed
+          reason: "superseded by " + held.superseded_by
+          settled_at: now_ms
+        )
+        final: true
+      )
+    now self.put(settled.entry)
+    settled
+
+  // `settle`, only when `key` is marked with `attempt_id` and sending: the
+  // attempt that made the request is the one that settles it. Any other
+  // case (a repeated settle, or one from an attempt that was replaced by a
+  // newer one) changes nothing and is `Stale`.
+  fn settleAttempt(
+    mut self
+    key: str
+    attempt_id: str
+    outcome: Outcome
+    now_ms: int
+    policy: Policy
+  ) -> Settled<T> | Stale:
+    stale = Stale(key: key, attempt_id: attempt_id)
+    held = self.get(key) ?: return stale
+    if held.phase != .sending or not held.marked or held.attempt_id != attempt_id: return stale
+    r = now self.settle(key, outcome, now_ms, policy)
+    r ?: stale
+
+  // A newer entry, `by_key`, is about to replace what `group` has queued.
+  // Every unsent entry of the group that is not in flight is settled as
+  // failed, with reason "superseded by <by_key>" (`settled_at` `now_ms`,
+  // status 0, `uncertain` as it was). An entry in flight (marked) can't be
+  // taken back: it gets `superseded_by`, and `settle` ends it as failed
+  // with that reason whatever its answer (no retry, even on `NoAnswer`),
+  // unless the answer is `Accepted`: it landed, so it is sent. The caller
+  // then offers the newer entry. Order: the group's one-at-a-time rule holds
+  // it back, so `claimDue` hands it out only once the in-flight entry has
+  // settled and its group is released, and a stale send never lands after
+  // a newer one.
+  fn supersede(mut self, group: str, by_key: str, now_ms: int):
+    mut next: List<Entry<T>> = []
+    for e in self.entries:
+      if e.group != group or e.phase != .sending:
+        now next.push(e)
+      elif e.marked:
+        now next.push(Entry(...e, superseded_by: by_key))
+      else:
+        now next.push(
+          Entry(
+            ...e
+            phase: .failed
+            reason: "superseded by " + by_key
+            settled_at: now_ms
+            status: 0
+          )
+        )
+    now self.entries = next
+
+  // Replaces the entry under `e.key`, if held.
+  fn put(mut self, e: Entry<T>):
+    mut next: List<Entry<T>> = []
+    for existing in self.entries:
+      if existing.key == e.key: now next.push(e) else: now next.push(existing)
+    now self.entries = next
+
+  // Drops settled entries: a sent one whose key a read now shows
+  // (`shown`), and any settled more than `keep_ms` before `now_ms`.
+  // Unsent ones always stay. Each dropped key is remembered, so a replay
+  // of it is still `.same` (Keys, above).
+  fn prune(mut self, shown: List<str>, now_ms: int, keep_ms: int):
+    mut next: List<Entry<T>> = []
+    mut gone: List<Remembered> = []
+    for e in self.entries:
+      if e.phase != .sending:
+        if (
+          (e.phase == .sent and shown.contains(e.key))
+          or now_ms.sub(e.settled_at, saturate) > keep_ms
+        ):
+          now gone.push(Remembered(key: e.key, group: e.group, fingerprint: e.fingerprint))
+          continue
+      now next.push(e)
+    now self.entries = next
+    if gone.length() == 0: return
+    all = self.remembered.concat(gone)
+    over = all.length() - self.remember_max
+    now self.remembered = if over > 0: all.slice(over, all.length()) ?: [] else: all
+
+  // Takes no more entries, and gives every entry held, in one step, so an
+  // entry is either in the list or was refused `.closed`, never neither
+  // (a stop's spool).
+  fn close(mut self) -> List<Entry<T>>:
+    now self.open = false
+    self.entries

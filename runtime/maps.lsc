@@ -1,0 +1,1988 @@
+// M15 insertion-ordered copy-on-write maps, M22's keyed hasher and M26's
+// structural `==` work stack, in place of src/runtime-maps.c
+// (docs/runtime-in-lightscript.md). Every buffer, nested values included,
+// comes from the process budget.
+//
+// A map buffer's data is 16 words: key size, value size, key kind (0 for a
+// text or byte string key, which hashes its bytes), value offset, entry
+// stride, the key clone, key drop, value clone and value drop callbacks,
+// the hash and equals callbacks (null for a key compared by its bytes),
+// then length, used, capacity, the entries buffer and the index buffer,
+// then the growth record and the growth's other index buffer, both null
+// except while a large map grows (`growth`). lsc2's own drop of a map
+// releases the entries, index, record and other index buffers by these
+// words (compiler/lsc2/lower_maps.lsc, `lowerMapCounts`), as `dropMap`
+// does.
+// An entry is its hash (0 once removed), the key at 8, then the value. The
+// index has `2 * capacity` words: 0 for empty, `deleted()` for a removed
+// entry, else the entry's position plus one in the low 32 bits and the
+// high 32 bits of its hash above them (`indexWord`), so that a probe
+// passes another key's slot without loading its entry.
+
+// One word from the system's generator: runtime/capabilities.lsc's, and on
+// bare metal runtime/freestanding.lsc's.
+@extern("lsc.random_word")
+fn randomWord() -> uint32
+
+// Stops the program as an exhausted budget does: `lsc.must(null)` never
+// returns.
+fn fail():
+  while true:
+    rt.must(rt.null())
+
+// The index mark of a removed entry. Its low half is no position plus
+// one: a map holds at most 2^31 - 1 keys (`mapPut`), and its entries
+// buffer, removed entries included, at most 2^31 (`maxCapacity`), so a
+// position plus one is at most 2^31.
+fn deleted() -> uint64:
+  0xffffffffffffffff
+
+// The index word of the entry at `position` with `hash`.
+fn indexWord(hash: uint64, position: uint64) -> uint64:
+  hash.bitAnd(0xffffffff00000000).bitOr(position.add(1, wrap))
+
+// The position of the entry an index word names, neither 0 nor
+// `deleted()`.
+fn wordPosition(word: uint64) -> uint64:
+  word.bitAnd(0xffffffff).sub(1, wrap)
+
+// The most entries, removed ones included, a map's entries buffer holds:
+// 2^31, so a position plus one fits an index word's low half.
+fn maxCapacity() -> uint64:
+  0x80000000
+
+// The largest buffer the allocator takes, in bytes.
+fn maxBytes() -> uint64:
+  9223372036854775759
+
+// `bytes` on from `base`.
+fn at(base: Addr, bytes: uint64) -> Addr:
+  base.offset(bytes.to(int, wrap))
+
+// `count * size` bytes, or a stop when that is too large.
+fn byteSize(count: uint64, size: uint64) -> uint64:
+  if size != 0 and count > maxBytes() / size: fail()
+  count.mul(size, wrap)
+
+// A buffer's room of `bytes`, raised from 1 MiB up so that the block, its
+// 40-byte header with it, fills whole 4 KiB pages: `rt.extend` moves only
+// such a block (compiler/lsc2/heap.lsc, `extendOps`), as heap.lsc's
+// `pagedCapacityOps` sizes a string's (used by lower_strings.lsc's
+// `appendRestOps`). Under 4 KiB more, for a block of 1 MiB or more.
+fn pagedBytes(bytes: uint64) -> uint64:
+  if bytes < 1048536 or bytes > maxBytes().sub(4136, wrap): return bytes
+  bytes.add(4135, wrap).bitAnd(0xfffffffffffff000).sub(40, wrap)
+
+// `size` rounded up to a whole number of words.
+fn aligned(size: uint64) -> uint64:
+  if size > maxBytes().sub(7, wrap): fail()
+  size.add(7, wrap).bitAnd(0xfffffffffffffff8)
+
+// The hasher's state is 7 words: v0, v1, v2, v3, the bytes fed so far,
+// the tail not yet hashed, and its length in bytes.
+
+// `count` SipHash rounds on the state at `h`. Each rotation left by k is
+// written out as `v.shiftLeft(k, wrap).bitOr(v.shiftRight(64 - k))` with
+// both counts literal, so that lsc2 makes each shift one instruction
+// (compiler/lsc2/lower_typed.lsc, `literalShift`). A count passed in, as
+// to a `rotate(v, k)` helper, costs a compare and a select per shift.
+fn sipRounds(h: Addr, count: int):
+  let v0 = h.load(uint64)
+  let v1 = h.offset(8).load(uint64)
+  let v2 = h.offset(16).load(uint64)
+  let v3 = h.offset(24).load(uint64)
+  let i = 0
+  while i < count:
+    now v0 = v0.add(v1, wrap)
+    now v1 = v1.shiftLeft(13, wrap).bitOr(v1.shiftRight(51)).bitXor(v0)
+    now v0 = v0.shiftLeft(32, wrap).bitOr(v0.shiftRight(32))
+    now v2 = v2.add(v3, wrap)
+    now v3 = v3.shiftLeft(16, wrap).bitOr(v3.shiftRight(48)).bitXor(v2)
+    now v0 = v0.add(v3, wrap)
+    now v3 = v3.shiftLeft(21, wrap).bitOr(v3.shiftRight(43)).bitXor(v0)
+    now v2 = v2.add(v1, wrap)
+    now v1 = v1.shiftLeft(17, wrap).bitOr(v1.shiftRight(47)).bitXor(v2)
+    now v2 = v2.shiftLeft(32, wrap).bitOr(v2.shiftRight(32))
+    now i = i + 1
+  h.store(uint64, v0)
+  h.offset(8).store(uint64, v1)
+  h.offset(16).store(uint64, v2)
+  h.offset(24).store(uint64, v3)
+
+// One message word: SipHash-1-3's one round. Native maps and the
+// `Hasher` hash with SipHash-1-3, as Rust's std `HashMap` does; node's
+// hasher stays SipHash-2-4. No program sees the value: a `Hasher` has only
+// `add` and cannot escape, the seed is drawn per process, and a map walks
+// its entries in insertion order (docs/m22-interfaces.md, item 8, which
+// also weighs the flooding margin).
+fn hashWord(h: Addr, word: uint64):
+  h.offset(24).store(uint64, h.offset(24).load(uint64).bitXor(word))
+  sipRounds(h, 1)
+  h.store(uint64, h.load(uint64).bitXor(word))
+
+@export("lsc_hasher_init_seed")
+fn hasherInitSeed(state: Addr, k0: uint64, k1: uint64):
+  state.store(uint64, k0.bitXor(0x736f6d6570736575))
+  state.offset(8).store(uint64, k1.bitXor(0x646f72616e646f6d))
+  state.offset(16).store(uint64, k0.bitXor(0x6c7967656e657261))
+  state.offset(24).store(uint64, k1.bitXor(0x7465646279746573))
+  state.offset(32).store(uint64, 0)
+  state.offset(40).store(uint64, 0)
+  state.offset(48).store(uint64, 0)
+
+// The process's one seed, shared by every map, secret on hosted targets
+// (from the system's generator); on bare metal (none-arm64)
+// runtime/freestanding.lsc derives it from the heap's layout, so it is not
+// secret there (docs/m22-interfaces.md, item 8). A state word (0
+// unset, 1 being drawn, 2 ready), the two key words, then SipHash-1-3's
+// four state words under that key once an 8-byte key's hash has taken its
+// first word, the key's length, which is the same for every such key
+// (`wordKeyStart`).
+fn seed() -> Addr:
+  rt.cell(uint64, 7)
+
+fn randomWord64() -> uint64:
+  high = uint64(randomWord())
+  high.shiftLeft(32, wrap).bitOr(uint64(randomWord()))
+
+// The seed, drawn once, before any caller can read either word.
+fn readySeed() -> Addr:
+  cell = seed()
+  if cell.loadAcquire(uint64) != 2:
+    if cell.compareSwap(uint64, 0, 1):
+      k0 = randomWord64()
+      k1 = randomWord64()
+      cell.offset(8).store(uint64, k0)
+      cell.offset(16).store(uint64, k1)
+      wordKeyStart(cell.offset(24), k0, k1)
+      cell.storeRelease(uint64, 2)
+    while cell.loadAcquire(uint64) != 2:
+      continue
+  cell
+
+@export("lsc_hasher_init")
+fn hasherInit(state: Addr):
+  cell = readySeed()
+  hasherInitSeed(state, cell.offset(8).load(uint64), cell.offset(16).load(uint64))
+
+// SipHash-1-3's state under the key `k0`, `k1`, once it has taken an
+// 8-byte key's first message word, the key's length, 8, in one round:
+// four words at `state` (`wordKeyHashFrom`).
+fn wordKeyStart(state: Addr, k0: uint64, k1: uint64):
+  state.store(uint64, k0.bitXor(0x736f6d6570736575))
+  state.offset(8).store(uint64, k1.bitXor(0x646f72616e646f6d))
+  state.offset(16).store(uint64, k0.bitXor(0x6c7967656e657261))
+  state.offset(24).store(uint64, k1.bitXor(0x7465646279746573).bitXor(8))
+  sipRounds(state, 1)
+  state.store(uint64, state.load(uint64).bitXor(8))
+
+// The map's own hash of an 8-byte key compared by its bytes: SipHash-1-3,
+// as Rust's std `HashMap` uses, of the 16 bytes that `hasherAdd` of the
+// key would feed (its length, 8, then the key), under the key whose state
+// `wordKeyStart` left at `start`: the value `hasherAdd` and
+// `hasherFinish` give the same key (`hashWord`). The state stays in
+// locals, after the length word's round, which `wordKeyStart` took once:
+// a map with `int` keys hashes each key it looks up, sets or removes
+// (lsc2's check of a large program hashed 4.9 million keys, a sixth of
+// its instructions). One round takes the key's word, one the last word
+// (no tail, 16 bytes fed: 16 shifted left by 56), and three finish.
+// tests/compiler_lsc2_map_hash.rs checks it against a SipHash-1-3 of its
+// own.
+fn wordKeyHashFrom(start: Addr, key: uint64) -> uint64:
+  let v0 = start.load(uint64)
+  let v1 = start.offset(8).load(uint64)
+  let v2 = start.offset(16).load(uint64)
+  let v3 = start.offset(24).load(uint64)
+  // The key's word.
+  now v3 = v3.bitXor(key)
+  now v0 = v0.add(v1, wrap)
+  now v1 = v1.shiftLeft(13, wrap).bitOr(v1.shiftRight(51)).bitXor(v0)
+  now v0 = v0.shiftLeft(32, wrap).bitOr(v0.shiftRight(32))
+  now v2 = v2.add(v3, wrap)
+  now v3 = v3.shiftLeft(16, wrap).bitOr(v3.shiftRight(48)).bitXor(v2)
+  now v0 = v0.add(v3, wrap)
+  now v3 = v3.shiftLeft(21, wrap).bitOr(v3.shiftRight(43)).bitXor(v0)
+  now v2 = v2.add(v1, wrap)
+  now v1 = v1.shiftLeft(17, wrap).bitOr(v1.shiftRight(47)).bitXor(v2)
+  now v2 = v2.shiftLeft(32, wrap).bitOr(v2.shiftRight(32))
+  now v0 = v0.bitXor(key)
+  // The last word: no tail, and 16 bytes fed.
+  now v3 = v3.bitXor(0x1000000000000000)
+  now v0 = v0.add(v1, wrap)
+  now v1 = v1.shiftLeft(13, wrap).bitOr(v1.shiftRight(51)).bitXor(v0)
+  now v0 = v0.shiftLeft(32, wrap).bitOr(v0.shiftRight(32))
+  now v2 = v2.add(v3, wrap)
+  now v3 = v3.shiftLeft(16, wrap).bitOr(v3.shiftRight(48)).bitXor(v2)
+  now v0 = v0.add(v3, wrap)
+  now v3 = v3.shiftLeft(21, wrap).bitOr(v3.shiftRight(43)).bitXor(v0)
+  now v2 = v2.add(v1, wrap)
+  now v1 = v1.shiftLeft(17, wrap).bitOr(v1.shiftRight(47)).bitXor(v2)
+  now v2 = v2.shiftLeft(32, wrap).bitOr(v2.shiftRight(32))
+  now v0 = v0.bitXor(0x1000000000000000)
+  now v2 = v2.bitXor(255)
+  // Three finishing rounds, written out: as a loop they cost a counter, a
+  // branch and a copy per rotation (callgrind, map_int, Nov 13).
+  now v0 = v0.add(v1, wrap)
+  now v1 = v1.shiftLeft(13, wrap).bitOr(v1.shiftRight(51)).bitXor(v0)
+  now v0 = v0.shiftLeft(32, wrap).bitOr(v0.shiftRight(32))
+  now v2 = v2.add(v3, wrap)
+  now v3 = v3.shiftLeft(16, wrap).bitOr(v3.shiftRight(48)).bitXor(v2)
+  now v0 = v0.add(v3, wrap)
+  now v3 = v3.shiftLeft(21, wrap).bitOr(v3.shiftRight(43)).bitXor(v0)
+  now v2 = v2.add(v1, wrap)
+  now v1 = v1.shiftLeft(17, wrap).bitOr(v1.shiftRight(47)).bitXor(v2)
+  now v2 = v2.shiftLeft(32, wrap).bitOr(v2.shiftRight(32))
+  now v0 = v0.add(v1, wrap)
+  now v1 = v1.shiftLeft(13, wrap).bitOr(v1.shiftRight(51)).bitXor(v0)
+  now v0 = v0.shiftLeft(32, wrap).bitOr(v0.shiftRight(32))
+  now v2 = v2.add(v3, wrap)
+  now v3 = v3.shiftLeft(16, wrap).bitOr(v3.shiftRight(48)).bitXor(v2)
+  now v0 = v0.add(v3, wrap)
+  now v3 = v3.shiftLeft(21, wrap).bitOr(v3.shiftRight(43)).bitXor(v0)
+  now v2 = v2.add(v1, wrap)
+  now v1 = v1.shiftLeft(17, wrap).bitOr(v1.shiftRight(47)).bitXor(v2)
+  now v2 = v2.shiftLeft(32, wrap).bitOr(v2.shiftRight(32))
+  now v0 = v0.add(v1, wrap)
+  now v1 = v1.shiftLeft(13, wrap).bitOr(v1.shiftRight(51)).bitXor(v0)
+  now v0 = v0.shiftLeft(32, wrap).bitOr(v0.shiftRight(32))
+  now v2 = v2.add(v3, wrap)
+  now v3 = v3.shiftLeft(16, wrap).bitOr(v3.shiftRight(48)).bitXor(v2)
+  now v0 = v0.add(v3, wrap)
+  now v3 = v3.shiftLeft(21, wrap).bitOr(v3.shiftRight(43)).bitXor(v0)
+  now v2 = v2.add(v1, wrap)
+  now v1 = v1.shiftLeft(17, wrap).bitOr(v1.shiftRight(47)).bitXor(v2)
+  now v2 = v2.shiftLeft(32, wrap).bitOr(v2.shiftRight(32))
+  v0.bitXor(v1).bitXor(v2).bitXor(v3)
+
+fn hashByte(h: Addr, byte: uint8):
+  filled = h.offset(48).load(uint64)
+  tail = h.offset(40).load(uint64).bitOr(uint64(byte).shiftLeft(filled.mul(8, wrap), wrap))
+  h.offset(32).store(uint64, h.offset(32).load(uint64).add(1, wrap))
+  if filled < 7:
+    h.offset(40).store(uint64, tail)
+    h.offset(48).store(uint64, filled.add(1, wrap))
+    return
+  hashWord(h, tail)
+  h.offset(40).store(uint64, 0)
+  h.offset(48).store(uint64, 0)
+
+// Each add feeds its length first, so fields ["ab", "c"] cannot hash like
+// ["a", "bc"]. Structs feed their logical fields, never padding bytes.
+// With no byte waiting in the tail, the length and each whole word of the
+// data go to the rounds as one little-endian word: the bytes, in the order
+// `hashByte` would feed them, in an eighth of the steps. The rest, under 8
+// bytes, becomes the waiting tail in one step: the word and length that
+// `hashByte` would leave from an empty tail, read as at most a 4-, a 2- and
+// a 1-byte load, never past the data. Every target is little-endian.
+// tests/compiler_lsc2_map_hash.rs checks both paths' hashes against
+// SipHash-1-3 of the bytes `hashByte` would feed.
+@export("lsc_hasher_add")
+fn hasherAdd(state: Addr, data: Addr, length: uint64):
+  let from = data
+  let fed: uint64 = 0
+  if state.offset(48).load(uint64) == 0:
+    hashWord(state, length)
+    while length.sub(fed, wrap) >= 8:
+      hashWord(state, from.load(uint64))
+      now from = from.offset(8)
+      now fed = fed.add(8, wrap)
+    rest = length.sub(fed, wrap)
+    state.offset(32).store(uint64, state.offset(32).load(uint64).add(length.add(8, wrap), wrap))
+    state.offset(40).store(uint64, tailWord(from, rest))
+    state.offset(48).store(uint64, rest)
+  else:
+    let i: int in 0..8 = 0
+    while i < 8:
+      hashByte(state, length.shiftRight(i * 8).to(uint8, wrap))
+      now i = i + 1
+    while fed < length:
+      hashByte(state, from.load(uint8))
+      now from = from.offset(1)
+      now fed = fed.add(1, wrap)
+
+@export("lsc_hasher_finish")
+fn hasherFinish(state: Addr) -> uint64:
+  fed = state.offset(32).load(uint64)
+  hashWord(state, state.offset(40).load(uint64).bitOr(fed.shiftLeft(56, wrap)))
+  state.offset(16).store(uint64, state.offset(16).load(uint64).bitXor(255))
+  sipRounds(state, 3)
+  v01 = state.load(uint64).bitXor(state.offset(8).load(uint64))
+  v01.bitXor(state.offset(16).load(uint64)).bitXor(state.offset(24).load(uint64))
+
+// The `rest` bytes, under 8, at `from` as one little-endian word, read as
+// at most a 4-, a 2- and a 1-byte load, never past them.
+fn tailWord(from: Addr, rest: uint64) -> uint64:
+  let tail: uint64 = 0
+  let got: uint64 = 0
+  if rest.bitAnd(4) != 0:
+    now tail = uint64(from.load(uint32))
+    now got = 4
+  if rest.bitAnd(2) != 0:
+    part = uint64(at(from, got).load(uint16))
+    now tail = tail.bitOr(part.shiftLeft(got.mul(8, wrap), wrap))
+    now got = got.add(2, wrap)
+  if rest.bitAnd(1) != 0:
+    part = uint64(at(from, got).load(uint8))
+    now tail = tail.bitOr(part.shiftLeft(got.mul(8, wrap), wrap))
+  tail
+
+// The hasher's hash of one `hasherAdd` of `length` bytes at `data` onto a
+// fresh state under the process's seed, as `hasherInit`, `hasherAdd` and
+// `hasherFinish` give it: a key compared by its bytes that is no text
+// (`otherKeyHash`). A text key's is `textHash`, the same value.
+fn bytesHash(data: Addr, length: uint64) -> uint64:
+  // Once the seed is drawn, without `readySeed`'s call (`wordStart`).
+  let cell = seed()
+  if cell.loadAcquire(uint64) != 2: now cell = readySeed()
+  bytesHashKeyed(cell.offset(8).load(uint64), cell.offset(16).load(uint64), data, length)
+
+// `bytesHash` under the key `k0`, `k1`: SipHash-1-3 of the length as one
+// little-endian word, then the bytes, with the state in locals, where
+// `hasherAdd` and `hasherFinish` call `sipRounds` per word and store the
+// state each time. The message words are the length, each whole word of
+// the data, then the last word: the 0 to 7 bytes left, as `tailWord`
+// reads them, under the count of bytes fed, `length + 8`, shifted left by
+// 56, as `hasherFinish` makes it. The rounds are written out as in
+// `wordKeyHashFrom`. tests/compiler_lsc2_map_hash.rs checks it against
+// SipHash-1-3 on the same cases as `hasherAdd`.
+fn bytesHashKeyed(k0: uint64, k1: uint64, data: Addr, length: uint64) -> uint64:
+  let v0 = k0.bitXor(0x736f6d6570736575)
+  let v1 = k1.bitXor(0x646f72616e646f6d)
+  let v2 = k0.bitXor(0x6c7967656e657261)
+  let v3 = k1.bitXor(0x7465646279746573)
+  let from = data
+  let left = length
+  let m = length
+  let last = false
+  while true:
+    // One round on the message word `m`.
+    now v3 = v3.bitXor(m)
+    now v0 = v0.add(v1, wrap)
+    now v1 = v1.shiftLeft(13, wrap).bitOr(v1.shiftRight(51)).bitXor(v0)
+    now v0 = v0.shiftLeft(32, wrap).bitOr(v0.shiftRight(32))
+    now v2 = v2.add(v3, wrap)
+    now v3 = v3.shiftLeft(16, wrap).bitOr(v3.shiftRight(48)).bitXor(v2)
+    now v0 = v0.add(v3, wrap)
+    now v3 = v3.shiftLeft(21, wrap).bitOr(v3.shiftRight(43)).bitXor(v0)
+    now v2 = v2.add(v1, wrap)
+    now v1 = v1.shiftLeft(17, wrap).bitOr(v1.shiftRight(47)).bitXor(v2)
+    now v2 = v2.shiftLeft(32, wrap).bitOr(v2.shiftRight(32))
+    now v0 = v0.bitXor(m)
+    if last: break
+    if left >= 8:
+      now m = from.load(uint64)
+      now from = from.offset(8)
+      now left = left.sub(8, wrap)
+    else:
+      // `tailWord`, written out, as its call cost a text key's hash 40
+      // instructions (long_label, callgrind, Nov 15): from 4 bytes on, two
+      // 4-byte loads that may overlap, else bytes 0, `left / 2` and `left -
+      // 1`, each shifted to its place, so that a byte read twice is or'ed
+      // in at its own place again; never a load past the bytes.
+      let tail: uint64 = 0
+      if left >= 4:
+        high = left.sub(4, wrap)
+        upper = uint64(at(from, high).load(uint32)).shiftLeft(high.mul(8, wrap), wrap)
+        now tail = uint64(from.load(uint32)).bitOr(upper)
+      elif left != 0:
+        middle = left.shiftRight(1)
+        end = left.sub(1, wrap)
+        second = uint64(at(from, middle).load(uint8)).shiftLeft(middle.mul(8, wrap), wrap)
+        third = uint64(at(from, end).load(uint8)).shiftLeft(end.mul(8, wrap), wrap)
+        now tail = uint64(from.load(uint8)).bitOr(second).bitOr(third)
+      now m = tail.bitOr(length.add(8, wrap).shiftLeft(56, wrap))
+      now last = true
+  now v2 = v2.bitXor(255)
+  // Three finishing rounds, written out.
+  now v0 = v0.add(v1, wrap)
+  now v1 = v1.shiftLeft(13, wrap).bitOr(v1.shiftRight(51)).bitXor(v0)
+  now v0 = v0.shiftLeft(32, wrap).bitOr(v0.shiftRight(32))
+  now v2 = v2.add(v3, wrap)
+  now v3 = v3.shiftLeft(16, wrap).bitOr(v3.shiftRight(48)).bitXor(v2)
+  now v0 = v0.add(v3, wrap)
+  now v3 = v3.shiftLeft(21, wrap).bitOr(v3.shiftRight(43)).bitXor(v0)
+  now v2 = v2.add(v1, wrap)
+  now v1 = v1.shiftLeft(17, wrap).bitOr(v1.shiftRight(47)).bitXor(v2)
+  now v2 = v2.shiftLeft(32, wrap).bitOr(v2.shiftRight(32))
+  now v0 = v0.add(v1, wrap)
+  now v1 = v1.shiftLeft(13, wrap).bitOr(v1.shiftRight(51)).bitXor(v0)
+  now v0 = v0.shiftLeft(32, wrap).bitOr(v0.shiftRight(32))
+  now v2 = v2.add(v3, wrap)
+  now v3 = v3.shiftLeft(16, wrap).bitOr(v3.shiftRight(48)).bitXor(v2)
+  now v0 = v0.add(v3, wrap)
+  now v3 = v3.shiftLeft(21, wrap).bitOr(v3.shiftRight(43)).bitXor(v0)
+  now v2 = v2.add(v1, wrap)
+  now v1 = v1.shiftLeft(17, wrap).bitOr(v1.shiftRight(47)).bitXor(v2)
+  now v2 = v2.shiftLeft(32, wrap).bitOr(v2.shiftRight(32))
+  now v0 = v0.add(v1, wrap)
+  now v1 = v1.shiftLeft(13, wrap).bitOr(v1.shiftRight(51)).bitXor(v0)
+  now v0 = v0.shiftLeft(32, wrap).bitOr(v0.shiftRight(32))
+  now v2 = v2.add(v3, wrap)
+  now v3 = v3.shiftLeft(16, wrap).bitOr(v3.shiftRight(48)).bitXor(v2)
+  now v0 = v0.add(v3, wrap)
+  now v3 = v3.shiftLeft(21, wrap).bitOr(v3.shiftRight(43)).bitXor(v0)
+  now v2 = v2.add(v1, wrap)
+  now v1 = v1.shiftLeft(17, wrap).bitOr(v1.shiftRight(47)).bitXor(v2)
+  now v2 = v2.shiftLeft(32, wrap).bitOr(v2.shiftRight(32))
+  v0.bitXor(v1).bitXor(v2).bitXor(v3)
+
+fn keySize(map: Addr) -> uint64:
+  map.load(uint64)
+
+fn valueSize(map: Addr) -> uint64:
+  map.offset(8).load(uint64)
+
+fn keyKind(map: Addr) -> uint64:
+  map.offset(16).load(uint64)
+
+fn valueOffset(map: Addr) -> uint64:
+  map.offset(24).load(uint64)
+
+fn stride(map: Addr) -> uint64:
+  map.offset(32).load(uint64)
+
+fn keyClone(map: Addr) -> Addr:
+  map.offset(40).load(Addr)
+
+fn keyDrop(map: Addr) -> Addr:
+  map.offset(48).load(Addr)
+
+fn valueClone(map: Addr) -> Addr:
+  map.offset(56).load(Addr)
+
+fn valueDrop(map: Addr) -> Addr:
+  map.offset(64).load(Addr)
+
+fn keyHash(map: Addr) -> Addr:
+  map.offset(72).load(Addr)
+
+fn keyEquals(map: Addr) -> Addr:
+  map.offset(80).load(Addr)
+
+fn mapLength(map: Addr) -> uint64:
+  map.offset(88).load(uint64)
+
+fn setMapLength(map: Addr, length: uint64):
+  map.offset(88).store(uint64, length)
+
+fn mapUsed(map: Addr) -> uint64:
+  map.offset(96).load(uint64)
+
+fn setMapUsed(map: Addr, used: uint64):
+  map.offset(96).store(uint64, used)
+
+fn mapCapacity(map: Addr) -> uint64:
+  map.offset(104).load(uint64)
+
+fn mapEntries(map: Addr) -> Addr:
+  map.offset(112).load(Addr)
+
+fn mapIndex(map: Addr) -> Addr:
+  map.offset(120).load(Addr)
+
+// The growth record of a large map that is growing a step at a time,
+// or null. A map of `incrementalFrom` entries or more that fills
+// its entries buffer, with no removed entry, moves the buffer whole to
+// twice its room (`rt.extend`, no copy) and then builds its new index over
+// later inserts, so that no one insert pays for the whole index: at
+// 1,048,576 entries that rebuild stalled one insert about 50 ms. Two
+// phases, each a bounded step after each insert, replace or removal
+// (`growthStep`):
+// 1. Clearing: the new index, which the allocator gives uncleared, is
+//    zeroed `clearStep` words a step. The map still probes and fills the
+//    old index, which has room: it holds the old capacity's entries in
+//    twice as many slots, and the phase ends after a small fraction of
+//    that capacity of inserts.
+// 2. Moving: the new index is the map's own, and the old one is the
+//    record's. Each step indexes `moveStep` of the entries the old index
+//    held, by position, into the new one. A lookup that misses the new
+//    index probes the old one (`oldWord`), and a removal marks both, so
+//    that no old word names a removed entry.
+// The record's words: the phase (1 or 2, or 3 or 4 for a compaction,
+// below), the capacity of the other index
+// (the new one while clearing, the old one while moving), the progress
+// (words cleared, or entries moved), and the entries to move. While
+// clearing, `mapCapacity` is still the old index's, which is the entries
+// buffer's old room; the map has used past it already, so a put's test of
+// a full buffer (`mapUsed == mapCapacity`) waits for the new room, which
+// `mapCapacity` gives from the moving phase on. (A shrink after a
+// compaction, below, runs the same phases into a smaller index: there the
+// old capacity is the larger, and the test of a full buffer reads the
+// smaller one from the moving phase on.) The other
+// index buffer is the map's word at 136 (`otherIndex`), beside the record
+// at 128, so that a drop that releases the map's buffer words releases it
+// with no test (`dropMap`, and lsc2's own). Both are freed when the last
+// entry has moved.
+//
+// The same record carries a compaction: a large map with removed entries
+// builds a fresh index the same way, of the same capacity or of
+// twice it when at least half its entries are live, and moves its live
+// entries down over the holes as it fills it. Phase 3 clears the index, as
+// phase 1 does. Phase 4 then reads `moveStep` positions a step; each live
+// entry is copied down to the write position, its old place made a hole,
+// and the entry indexed in the new index at its new position (one appended
+// since phase 4 began is in the new index already, and is repointed
+// there). Every position between the write and read positions is a hole,
+// which every walk skips already, so the insertion order, lookups and
+// walks hold at each step. A lookup that misses the new index probes the
+// old one, as in phase 2: an entry not yet moved is found there, and an
+// old word that names a moved entry's old place finds a hole, or another
+// entry moved there since, whose key differs. When the read position meets
+// the end, the map's used count drops to the write position and the old
+// index is freed; a map that has shrunk well below the size of compacting
+// in steps is then rebuilt smaller at once, which costs only its few live
+// entries, and a map whose index is more than twice what its live entries
+// need builds a smaller one in steps (phases 1 and 2). Compaction starts
+// when an insert finds the map fifteen sixteenths used with a hole
+// (`maybeCompact`), or when removals leave as many holes as entries
+// (`mapRemove`), in place of the rebuild that did all of it in one insert
+// or removal: one pass over the entries, as that rebuild made. The
+// record's fifth word is the write position.
+fn growth(map: Addr) -> Addr:
+  map.offset(128).load(Addr)
+
+// The growth's other index buffer (`growth`), or null.
+fn otherIndex(map: Addr) -> Addr:
+  map.offset(136).load(Addr)
+
+// The fewest entries whose growth goes a step at a time. A growth in
+// steps needs a fresh index block while the old one still answers, where
+// the whole rebuild extends the old block in place (`rebuild`), so it
+// faults in about one index's worth of new pages more: at 65,536,
+// map_int's 200,000 inserts took 3,705 minor faults to 2,935 and 24 ms
+// to 21, and at 131,072 about 22.5 ms, while at 262,144 they took 21, as
+// before (a bench host, Nov 22). The whole rebuild below it costs at most
+// about 2.1 ms (at 131,072 entries, the same host), and above it the stall
+// grew to 37 ms at 1,048,576.
+fn incrementalFrom() -> uint64:
+  262144
+
+// The index words one clearing step zeroes: 64 KiB, a few microseconds.
+fn clearStep() -> uint64:
+  8192
+
+// The entries one moving step indexes. While entries move, an insert of a
+// new key probes the old index too and misses, so the move is kept short:
+// at 64 a step it ends after about 1/128 of the doubled map's room, a few
+// microseconds a step. At 4 a step, map_int's 200,000 inserts took 25 ms
+// to the whole rebuild's 20 (a bench host, Nov 22).
+fn moveStep() -> uint64:
+  64
+
+// The entry at position `i`.
+fn entryAt(map: Addr, i: uint64) -> Addr:
+  at(rt.data(mapEntries(map)), i.mul(stride(map), wrap))
+
+// The index word at `slot`.
+fn indexAt(map: Addr, slot: uint64) -> Addr:
+  at(rt.data(mapIndex(map)), slot.mul(8, wrap))
+
+// `count` bytes from `source` to `target`: one word as one load and
+// store, as an `int` key or value is, else a copy.
+fn storeBytes(target: Addr, source: Addr, count: uint64):
+  if count == 8:
+    target.store(uint64, source.load(uint64))
+    return
+  rt.copy(target, source, count)
+
+// Whether `count` bytes at `a` and `b` are the same. From 8 bytes on, a
+// word at a time, and the last word read ending at `count`, overlapping
+// words already compared, so no load goes past either side's bytes.
+// A map calls it only once two keys' whole hashes agree, so
+// tests/compiler_lsc2_map_hash.rs's probe calls it directly: equal bytes,
+// and one byte changed at each position, for each length to 40, from
+// aligned and unaligned starts.
+fn sameBytes(a: Addr, b: Addr, count: uint64) -> bool:
+  let i: uint64 = 0
+  if count >= 8:
+    last = count.sub(8, wrap)
+    while i < last:
+      if at(a, i).load(uint64) != at(b, i).load(uint64): return false
+      now i = i.add(8, wrap)
+    return at(a, last).load(uint64) == at(b, last).load(uint64)
+  while i < count:
+    if at(a, i).load(uint8) != at(b, i).load(uint8): return false
+    now i = i.add(1, wrap)
+  true
+
+// The data of the text key whose buffer is `buffer` and second word
+// `word`, which `textHash` checks.
+fn keyData(buffer: Addr, word: uint64) -> Addr:
+  rt.data(buffer).offset(word.shiftRight(32).to(int, wrap))
+
+// The hash of the key at `key`, never 0, which marks a removed entry.
+fn hashKey(map: Addr, key: Addr) -> uint64:
+  // An 8-byte key compared by its bytes, as an `int` key: the map's own
+  // SipHash-1-3, without the hasher's frame, which this function would
+  // zero on every call (`wordKeyHashFrom`). A remove of such a map takes
+  // this path, and its lookups and sets call `wordHash` directly
+  // (`wordGet`, `wordPut`), so its keys always agree.
+  if wordKeys(map):
+    return wordHash(wordStart(), key.load(uint64))
+  // A text or `Bytes` key: its sets and lookups call `textHash` directly
+  // (`textPut`, `textValue`), and a remove takes it here.
+  if textKeys(map):
+    return textHash(key.load(Addr), key.offset(8).load(uint64))
+  otherKeyHash(map, key)
+
+// Whether `map`'s keys are texts or `Bytes` compared by their bytes (key
+// kind 0): a buffer and a second word, `(offset << 32) |
+// length`. This reads only the hash callback, as `wordKeys` does: lsc2
+// passes an equals callback only with a hash one. `textHash` hashes such
+// a key and `findText` probes for it, a call each, where `hashKey` and
+// `find` took six calls between them (`otherKeyHash`, `bytesHash`, a
+// length check, `holds`, `sameKey`, `sameBytes`): a `Set<String>` add
+// spent 752 instructions an insert, half of long_label's
+// (bench/efficiency/long_label.lsc, callgrind, Nov 15).
+fn textKeys(map: Addr) -> bool:
+  keyHash(map).isNull() and keyKind(map) == 0
+
+// The hash of the text key whose buffer is `buffer` and second word
+// `word`, never 0: `bytesHash` of its bytes, the value `otherKeyHash`
+// gave it and a `Hasher`'s one `add` of them gives, with `bytesHash`'s
+// seed guard written out, so that the hash costs one call
+// (`bytesHashKeyed`). A text key's second word is `(offset << 32) |
+// length`, each at most 2147483647; a `Bytes` key's is the same word. A
+// word with a larger offset or length is no text, so it stops the program:
+// each key a map holds was hashed here first, so `findText` reads a held
+// key's word unchecked.
+fn textHash(buffer: Addr, word: uint64) -> uint64:
+  if word.bitAnd(0x8000000080000000) != 0: fail()
+  length = word.bitAnd(0xffffffff)
+  let cell = seed()
+  if cell.loadAcquire(uint64) != 2: now cell = readySeed()
+  data = if length != 0: keyData(buffer, word) else: rt.null()
+  hash = bytesHashKeyed(cell.offset(8).load(uint64), cell.offset(16).load(uint64), data, length)
+  if hash != 0: hash else: 1
+
+// `hashKey` of a `wordKeys` map's key `key`, under the state at `start`
+// (`wordStart`): never 0, which marks a removed entry.
+fn wordHash(start: Addr, key: uint64) -> uint64:
+  word = wordKeyHashFrom(start, key)
+  if word != 0: word else: 1
+
+// The state `wordKeyHashFrom` starts from, under the process's seed,
+// drawn first if no map has drawn it. A lookup and a set (`wordGet`,
+// `wordPut`) write it out as a condition and a copy, so that a lookup or
+// a set of an `int` key makes one call to hash it: through a function of
+// its own, as `wordKeyHash` was, the second call's frame and saved
+// registers cost about 15 instructions a key (map_int, callgrind, Nov
+// 21).
+fn wordStart() -> Addr:
+  cell = seed()
+  if cell.loadAcquire(uint64) == 2: return cell.offset(24)
+  readySeed().offset(24)
+
+// The hash the key type's own `hash` gives `key`, through a `Hasher` in
+// this function's frame, so that `otherKeyHash`'s other paths zero none.
+fn callbackKeyHash(hash: Addr, key: Addr) -> uint64:
+  hasher = rt.frame(uint64, 7)
+  hasherInit(hasher)
+  hash.call(unit, key, hasher)
+  hasherFinish(hasher)
+
+// `hashKey` of a key that is neither `wordKeys`' nor `textKeys`': a key
+// with a hash callback through the public `Hasher`'s state, and one
+// compared by its bytes in locals (`bytesHash`), with the value the
+// hasher would give.
+fn otherKeyHash(map: Addr, key: Addr) -> uint64:
+  hash = keyHash(map)
+  let result: uint64 = 0
+  if not hash.isNull():
+    now result = callbackKeyHash(hash, key)
+  else:
+    now result = bytesHash(key, keySize(map))
+  if result != 0: result else: 1
+
+// Whether the keys at `left` and `right` are the same, in a map that
+// `find` probes itself: neither `wordKeys`' nor `textKeys`' (`findWord`,
+// `findText`).
+fn sameKey(map: Addr, left: Addr, right: Addr) -> bool:
+  equals = keyEquals(map)
+  if not equals.isNull(): return equals.call(uint64, left, right) != 0
+  // An 8-byte key, as an `int` key, is one word: `hashKey` reads it so
+  // too.
+  size = keySize(map)
+  if size == 8: return left.load(uint64) == right.load(uint64)
+  sameBytes(left, right, size)
+
+// Whether the entry at `entry` holds `key` with `hash`.
+fn holds(map: Addr, entry: Addr, key: Addr, hash: uint64) -> bool:
+  entry.load(uint64) == hash and sameKey(map, entry.offset(8), key)
+
+// The index slot of `key`: its own, or else the first removed slot on its
+// probe path, or else the empty slot that ends the path.
+fn find(map: Addr, key: Addr, hash: uint64) -> uint64:
+  if wordKeys(map): return findWord(map, key.load(uint64), hash)
+  if textKeys(map): return findText(map, key.load(Addr), key.offset(8).load(uint64), hash)
+  mask = mapCapacity(map).mul(2, wrap).sub(1, wrap)
+  let slot = hash.bitAnd(mask)
+  let first_deleted = deleted()
+  while true:
+    entry = indexAt(map, slot).load(uint64)
+    if entry == 0: return (if first_deleted == deleted(): slot else: first_deleted)
+    if entry == deleted():
+      if first_deleted == deleted(): now first_deleted = slot
+    elif (
+      entry.bitXor(hash).shiftRight(32) == 0
+      and holds(map, entryAt(map, wordPosition(entry)), key, hash)
+    ):
+      return slot
+    now slot = slot.add(1, wrap).bitAnd(mask)
+  slot
+
+// `find` in the index whose data is `index`, of `mask + 1` slots: the
+// old index while a growth moves it (`oldSlot`). It repeats `find`'s,
+// `findWord`'s and `findText`'s probes rather than serve them, whose one
+// extra call a probe cost map_int and map_string about a tenth of their
+// time (a bench host, Nov 22).
+fn findIn(map: Addr, index: Addr, mask: uint64, key: Addr, hash: uint64) -> uint64:
+  if wordKeys(map): return findWordIn(map, index, mask, key.load(uint64), hash)
+  if textKeys(map):
+    return findTextIn(map, index, mask, key.load(Addr), key.offset(8).load(uint64), hash)
+  let slot = hash.bitAnd(mask)
+  let first_deleted = deleted()
+  while true:
+    entry = at(index, slot.mul(8, wrap)).load(uint64)
+    if entry == 0: return (if first_deleted == deleted(): slot else: first_deleted)
+    if entry == deleted():
+      if first_deleted == deleted(): now first_deleted = slot
+    elif (
+      entry.bitXor(hash).shiftRight(32) == 0
+      and holds(map, entryAt(map, wordPosition(entry)), key, hash)
+    ):
+      return slot
+    now slot = slot.add(1, wrap).bitAnd(mask)
+  slot
+
+// Whether `map`'s keys are 8 bytes compared by their bytes, as `int` keys
+// are: `hashKey` hashes them in locals and `find` compares them as words.
+// This reads only the hash callback: a map with no hash callback has no
+// equals callback either, as lsc2's one maker of maps passes both or
+// neither (compiler/lsc2/lower_maps.lsc, `emptyMap`). A caller that passed
+// an equals without a hash would have it skipped for 8-byte keys.
+fn wordKeys(map: Addr) -> bool:
+  keyHash(map).isNull() and keyKind(map) != 0 and keySize(map) == 8
+
+// `find` for `wordKeys`: the same probe, with the key compared as one word
+// in the loop rather than through `holds` and `sameKey`'s calls. Equal
+// words are equal keys, so the entry's hash need not be read.
+fn findWord(map: Addr, key: uint64, hash: uint64) -> uint64:
+  mask = mapCapacity(map).mul(2, wrap).sub(1, wrap)
+  index = rt.data(mapIndex(map))
+  entries = rt.data(mapEntries(map))
+  size = stride(map)
+  let slot = hash.bitAnd(mask)
+  let first_deleted = deleted()
+  while true:
+    word = at(index, slot.mul(8, wrap)).load(uint64)
+    if word == 0: return (if first_deleted == deleted(): slot else: first_deleted)
+    if word == deleted():
+      if first_deleted == deleted(): now first_deleted = slot
+    elif word.bitXor(hash).shiftRight(32) == 0:
+      if at(entries, wordPosition(word).mul(size, wrap)).offset(8).load(uint64) == key: return slot
+    now slot = slot.add(1, wrap).bitAnd(mask)
+  slot
+
+// `findWord` in the index whose data is `index`, of `mask + 1` slots.
+fn findWordIn(map: Addr, index: Addr, mask: uint64, key: uint64, hash: uint64) -> uint64:
+  entries = rt.data(mapEntries(map))
+  size = stride(map)
+  let slot = hash.bitAnd(mask)
+  let first_deleted = deleted()
+  while true:
+    word = at(index, slot.mul(8, wrap)).load(uint64)
+    if word == 0: return (if first_deleted == deleted(): slot else: first_deleted)
+    if word == deleted():
+      if first_deleted == deleted(): now first_deleted = slot
+    elif word.bitXor(hash).shiftRight(32) == 0:
+      if at(entries, wordPosition(word).mul(size, wrap)).offset(8).load(uint64) == key: return slot
+    now slot = slot.add(1, wrap).bitAnd(mask)
+  slot
+
+// `find` for `textKeys`: the slot of the text key whose buffer is
+// `buffer` and second word `word`, which `textHash` checked, with hash
+// `hash`. The same probe, with the key compared in the loop: the entry's
+// whole hash first, then the same buffer with the same word (one text, or
+// the same piece of it), else the same length and bytes. The bytes go a
+// word at a time with the last word read ending at the length, overlapping
+// words already compared; under 8 bytes, as two 4-byte words that overlap,
+// or under 4, bytes 0, `count / 2` and `count - 1`, so no load goes past
+// either key's bytes. sameKey's call through `sameBytes` cost about 140
+// instructions an equal key (long_label, Nov 15).
+// tests/compiler_lsc2_map_hash.rs's probe calls it with another key's
+// hash, so that the bytes or the length alone must tell the keys apart.
+fn findText(map: Addr, buffer: Addr, word: uint64, hash: uint64) -> uint64:
+  mask = mapCapacity(map).mul(2, wrap).sub(1, wrap)
+  index = rt.data(mapIndex(map))
+  entries = rt.data(mapEntries(map))
+  size = stride(map)
+  count = word.bitAnd(0xffffffff)
+  let slot = hash.bitAnd(mask)
+  let first_deleted = deleted()
+  while true:
+    found = at(index, slot.mul(8, wrap)).load(uint64)
+    if found == 0: return (if first_deleted == deleted(): slot else: first_deleted)
+    if found == deleted():
+      if first_deleted == deleted(): now first_deleted = slot
+    elif found.bitXor(hash).shiftRight(32) == 0:
+      entry = at(entries, wordPosition(found).mul(size, wrap))
+      held_word = entry.offset(16).load(uint64)
+      if entry.load(uint64) == hash and held_word.bitAnd(0xffffffff) == count:
+        held = entry.offset(8).load(Addr)
+        if count == 0 or (held_word == word and held.same(buffer)): return slot
+        a = keyData(held, held_word)
+        b = keyData(buffer, word)
+        let same = true
+        if count >= 8:
+          last = count.sub(8, wrap)
+          let i: uint64 = 0
+          while i < last:
+            if at(a, i).load(uint64) != at(b, i).load(uint64):
+              now same = false
+              break
+            now i = i.add(8, wrap)
+          if same: now same = at(a, last).load(uint64) == at(b, last).load(uint64)
+        elif count >= 4:
+          end = count.sub(4, wrap)
+          now same = (
+            a.load(uint32) == b.load(uint32)
+            and at(a, end).load(uint32) == at(b, end).load(uint32)
+          )
+        else:
+          middle = count.shiftRight(1)
+          end = count.sub(1, wrap)
+          now same = (
+            a.load(uint8) == b.load(uint8)
+            and at(a, middle).load(uint8) == at(b, middle).load(uint8)
+            and at(a, end).load(uint8) == at(b, end).load(uint8)
+          )
+        if same: return slot
+    now slot = slot.add(1, wrap).bitAnd(mask)
+  slot
+
+// `findText` in the index whose data is `index`, of `mask + 1` slots.
+fn findTextIn(
+  map: Addr
+  index: Addr
+  mask: uint64
+  buffer: Addr
+  word: uint64
+  hash: uint64
+) -> uint64:
+  entries = rt.data(mapEntries(map))
+  size = stride(map)
+  count = word.bitAnd(0xffffffff)
+  let slot = hash.bitAnd(mask)
+  let first_deleted = deleted()
+  while true:
+    found = at(index, slot.mul(8, wrap)).load(uint64)
+    if found == 0: return (if first_deleted == deleted(): slot else: first_deleted)
+    if found == deleted():
+      if first_deleted == deleted(): now first_deleted = slot
+    elif found.bitXor(hash).shiftRight(32) == 0:
+      entry = at(entries, wordPosition(found).mul(size, wrap))
+      held_word = entry.offset(16).load(uint64)
+      if entry.load(uint64) == hash and held_word.bitAnd(0xffffffff) == count:
+        held = entry.offset(8).load(Addr)
+        if count == 0 or (held_word == word and held.same(buffer)): return slot
+        a = keyData(held, held_word)
+        b = keyData(buffer, word)
+        let same = true
+        if count >= 8:
+          last = count.sub(8, wrap)
+          let i: uint64 = 0
+          while i < last:
+            if at(a, i).load(uint64) != at(b, i).load(uint64):
+              now same = false
+              break
+            now i = i.add(8, wrap)
+          if same: now same = at(a, last).load(uint64) == at(b, last).load(uint64)
+        elif count >= 4:
+          end = count.sub(4, wrap)
+          now same = (
+            a.load(uint32) == b.load(uint32)
+            and at(a, end).load(uint32) == at(b, end).load(uint32)
+          )
+        else:
+          middle = count.shiftRight(1)
+          end = count.sub(1, wrap)
+          now same = (
+            a.load(uint8) == b.load(uint8)
+            and at(a, middle).load(uint8) == at(b, middle).load(uint8)
+            and at(a, end).load(uint8) == at(b, end).load(uint8)
+          )
+        if same: return slot
+    now slot = slot.add(1, wrap).bitAnd(mask)
+  slot
+
+// While a growth or a compaction moves entries (`growth`, phase 2 or 4),
+// the old index's slot
+// of the key at `key` with `hash` when it names a live entry, or
+// `deleted()`: an entry not yet moved is found there. A removed entry's
+// hash is 0, and a removal marks its word in the old index too, so no slot
+// found here names one; the hash is read again all the same, since
+// `findWordIn` compares only the key.
+fn oldSlot(map: Addr, key: Addr, hash: uint64) -> uint64:
+  record = growth(map)
+  if record.isNull(): return deleted()
+  data = rt.data(record)
+  phase = data.load(uint64)
+  if phase != 2 and phase != 4: return deleted()
+  index = rt.data(otherIndex(map))
+  mask = data.offset(8).load(uint64).mul(2, wrap).sub(1, wrap)
+  slot = findIn(map, index, mask, key, hash)
+  word = at(index, slot.mul(8, wrap)).load(uint64)
+  if word == 0 or word == deleted(): return deleted()
+  if entryAt(map, wordPosition(word)).load(uint64) == 0: return deleted()
+  slot
+
+// `oldSlot`'s index word, or 0 where it finds none.
+fn oldWord(map: Addr, key: Addr, hash: uint64) -> uint64:
+  slot = oldSlot(map, key, hash)
+  if slot == deleted(): return 0
+  at(rt.data(otherIndex(map)), slot.mul(8, wrap)).load(uint64)
+
+// The value of a key the map's own index lacks, found in the old index
+// while a growth moves it, or null: a lookup's miss, apart from its probe
+// so that the probe stays small.
+fn oldValue(map: Addr, key: Addr, hash: uint64) -> Addr:
+  word = oldWord(map, key, hash)
+  if word == 0: return rt.null()
+  at(entryAt(map, wordPosition(word)), valueOffset(map))
+
+// `mapGet` for `wordKeys`: the value of the key at `key` in the map
+// `buffer`, or null, hashing and probing in one call. Through `hashKey`
+// and `find`, whose frames serve every kind of key, map_int's lookups
+// spent about 90 instructions a lookup in those two calls alone, beside
+// the hash's 90 (callgrind, Nov 14). lsc2 calls it in `mapGet`'s place
+// for an 8-byte integer key, as `int`'s, which `emptyMap` gives kind 1,
+// 8 bytes and no hash or equals function (compiler/lsc2/lower_maps.lsc,
+// `wordKey`), so that a lookup makes no call to `mapGet` and its test of the key's
+// kind: 35 instructions of map_int's 330 a lookup (callgrind, Nov 21).
+@export("lsc_map_get_word")
+fn wordGet(buffer: Addr, word_key: Addr) -> Addr:
+  if buffer.isNull(): return rt.null()
+  map = rt.data(buffer)
+  if mapLength(map) == 0: return rt.null()
+  key = word_key.load(uint64)
+  // `wordStart`, written out (see there).
+  cell = seed()
+  let start = cell.offset(24)
+  if cell.loadAcquire(uint64) != 2: now start = readySeed().offset(24)
+  hash = wordHash(start, key)
+  mask = mapCapacity(map).mul(2, wrap).sub(1, wrap)
+  index = rt.data(mapIndex(map))
+  entries = rt.data(mapEntries(map))
+  size = stride(map)
+  let slot = hash.bitAnd(mask)
+  while true:
+    word = at(index, slot.mul(8, wrap)).load(uint64)
+    if word == 0:
+      if growth(map).isNull(): return rt.null()
+      return oldValue(map, word_key, hash)
+    if word != deleted() and word.bitXor(hash).shiftRight(32) == 0:
+      entry = at(entries, wordPosition(word).mul(size, wrap))
+      if entry.offset(8).load(uint64) == key: return at(entry, valueOffset(map))
+    now slot = slot.add(1, wrap).bitAnd(mask)
+  rt.null()
+
+// `mapGet` for `textKeys`: the value of the text key at `key`, or null,
+// with one call to hash it and one to probe (`textHash`, `findText`),
+// without `hashKey`'s and `find`'s frames, as `wordGet` does for its
+// keys.
+fn textValue(map: Addr, key: Addr) -> Addr:
+  text = key.load(Addr)
+  word = key.offset(8).load(uint64)
+  hash = textHash(text, word)
+  entry = indexAt(map, findText(map, text, word, hash)).load(uint64)
+  if entry == 0 or entry == deleted():
+    if growth(map).isNull(): return rt.null()
+    return oldValue(map, key, hash)
+  at(entryAt(map, wordPosition(entry)), valueOffset(map))
+
+fn clearIndex(map: Addr):
+  index = rt.data(mapIndex(map))
+  words = mapCapacity(map).mul(2, wrap)
+  let i: uint64 = 0
+  while i < words:
+    at(index, i.mul(8, wrap)).store(uint64, 0)
+    now i = i.add(1, wrap)
+
+// Records the entry at position `entry` in the index.
+fn indexEntry(map: Addr, entry: uint64, hash: uint64):
+  mask = mapCapacity(map).mul(2, wrap).sub(1, wrap)
+  let slot = hash.bitAnd(mask)
+  while indexAt(map, slot).load(uint64) != 0:
+    now slot = slot.add(1, wrap).bitAnd(mask)
+  indexAt(map, slot).store(uint64, indexWord(hash, entry))
+
+// M26: the drain of `lsc.release` calls this with its pending list. Keys
+// and values link their buffers into it, so a deep value drops
+// iteratively.
+fn dropMap(map: Addr, count: uint64, pending: Addr):
+  key_drop = keyDrop(map)
+  value_drop = valueDrop(map)
+  let i: uint64 = 0
+  while i < mapUsed(map):
+    entry = entryAt(map, i)
+    if entry.load(uint64) != 0:
+      if not key_drop.isNull(): key_drop.call(unit, entry.offset(8), 1, pending)
+      if not value_drop.isNull(): value_drop.call(unit, at(entry, valueOffset(map)), 1, pending)
+    now i = i.add(1, wrap)
+  rt.releaseInto(mapEntries(map), pending)
+  rt.releaseInto(mapIndex(map), pending)
+  rt.releaseInto(growth(map), pending)
+  rt.releaseInto(otherIndex(map), pending)
+
+@export("lsc_map_new")
+fn mapNew(
+  key_size: uint64
+  value_size: uint64
+  key_kind: uint64
+  key_clone: Addr
+  key_drop: Addr
+  value_clone: Addr
+  value_drop: Addr
+  hash: Addr
+  equals: Addr
+) -> Addr:
+  buffer = rt.must(rt.alloc(144, rt.function(dropMap)))
+  map = rt.data(buffer)
+  value_offset = aligned(key_size).add(8, wrap)
+  value_bytes = aligned(value_size)
+  if value_offset > maxBytes().sub(value_bytes, wrap): fail()
+  map.store(uint64, key_size)
+  map.offset(8).store(uint64, value_size)
+  map.offset(16).store(uint64, key_kind)
+  map.offset(24).store(uint64, value_offset)
+  map.offset(32).store(uint64, value_offset.add(value_bytes, wrap))
+  map.offset(40).store(Addr, key_clone)
+  map.offset(48).store(Addr, key_drop)
+  map.offset(56).store(Addr, value_clone)
+  map.offset(64).store(Addr, value_drop)
+  map.offset(72).store(Addr, hash)
+  map.offset(80).store(Addr, equals)
+  setMapLength(map, 0)
+  setMapUsed(map, 0)
+  map.offset(104).store(uint64, 0)
+  map.offset(112).store(Addr, rt.null())
+  map.offset(120).store(Addr, rt.null())
+  map.offset(128).store(Addr, rt.null())
+  map.offset(136).store(Addr, rt.null())
+  rt.setLength(buffer, 1)
+  buffer
+
+// Rebuilds in insertion order. Ownership moves into the new raw buffers:
+// only `dropMap` releases keys and values.
+fn rebuild(map: Addr, capacity: uint64):
+  // A growth in progress ends first, so that the rebuild reads one index.
+  finishGrowth(map)
+  old_entries = mapEntries(map)
+  old_index = mapIndex(map)
+  size = stride(map)
+  used = mapUsed(map)
+  entry_bytes = pagedBytes(byteSize(capacity, size))
+  index_bytes = pagedBytes(byteSize(capacity, 16))
+  // A map that grows with no removed entry keeps its entries where they
+  // are: their block moves whole to a larger mapping, with no copy and no
+  // page fault for the entries it holds, and the index's block so too,
+  // cleared and filled again in the pages it had. A copy to new blocks
+  // touches each page anew: 200,000 inserts of an `int` key took 4,848
+  // page faults to Rust's 2,256 (bench/efficiency/map_int.lsc, a CI
+  // host, Nov 14). `rt.extend` moves only a block of 1 MiB or more on whole
+  // pages (`pagedBytes`), and none at all under a `--memory` budget or the
+  // checked heap; there, as for a smaller map, the blocks are new.
+  if not old_entries.isNull() and used == mapLength(map) and capacity > mapCapacity(map):
+    moved = rt.extend(old_entries, entry_bytes)
+    if not moved.isNull():
+      map.offset(112).store(Addr, moved)
+      index = rt.extend(old_index, index_bytes)
+      if index.isNull():
+        map.offset(120).store(Addr, rt.must(rt.alloc(index_bytes, rt.null())))
+        rt.release(old_index)
+      else:
+        map.offset(120).store(Addr, index)
+      map.offset(104).store(uint64, capacity)
+      clearIndex(map)
+      let k: uint64 = 0
+      while k < used:
+        indexEntry(map, k, entryAt(map, k).load(uint64))
+        now k = k.add(1, wrap)
+      return
+  old_data = if old_entries.isNull(): rt.null() else: rt.data(old_entries)
+  map.offset(112).store(Addr, rt.must(rt.alloc(entry_bytes, rt.null())))
+  map.offset(120).store(Addr, rt.must(rt.alloc(index_bytes, rt.null())))
+  map.offset(104).store(uint64, capacity)
+  clearIndex(map)
+  // With no removed entry, the entries move as one block and keep their
+  // positions: one copy, then the index from their hashes. 200,000
+  // inserts of an `int` key spent most of their time copying entry by
+  // entry at each growth (bench/efficiency/map_int.lsc, Nov 13).
+  if not old_data.isNull() and used == mapLength(map):
+    rt.copy(entryAt(map, 0), old_data, used.mul(size, wrap))
+    let j: uint64 = 0
+    while j < used:
+      indexEntry(map, j, entryAt(map, j).load(uint64))
+      now j = j.add(1, wrap)
+    rt.release(old_entries)
+    rt.release(old_index)
+    return
+  let next: uint64 = 0
+  let i: uint64 = 0
+  while i < mapUsed(map):
+    entry = at(old_data, i.mul(size, wrap))
+    hash = entry.load(uint64)
+    if hash != 0:
+      rt.copy(entryAt(map, next), entry, size)
+      indexEntry(map, next, hash)
+      now next = next.add(1, wrap)
+    now i = i.add(1, wrap)
+  setMapUsed(map, next)
+  rt.release(old_entries)
+  rt.release(old_index)
+
+// Starts a growth a step at a time (`growth`) of the full map to twice
+// its capacity, or says it cannot: a small map, one with removed entries
+// (whose positions a rebuild changes), or one growing already. Then
+// `rebuild` grows it at once, as before. The entries keep their positions:
+// their block moves whole to a larger mapping (`rt.extend`), or where it
+// cannot (under a `--memory` budget or the checked heap) they are copied
+// to a new block in one copy, which still spares that insert the index's
+// rebuild, and lets the checked heap test the steps.
+fn startGrowth(map: Addr) -> bool:
+  capacity = mapCapacity(map)
+  if capacity < incrementalFrom() or capacity >= maxCapacity(): return false
+  if mapUsed(map) != mapLength(map) or not growth(map).isNull(): return false
+  fresh = capacity.mul(2, wrap)
+  extendEntries(map, fresh)
+  startIndex(map, fresh, 1)
+  true
+
+// Gives the entries buffer room for `capacity` entries, keeping their
+// positions: the block moves whole to a larger mapping (`rt.extend`), or
+// where it cannot (under a `--memory` budget or the checked heap) the
+// entries are copied to a new block in one copy.
+fn extendEntries(map: Addr, capacity: uint64):
+  entry_bytes = pagedBytes(byteSize(capacity, stride(map)))
+  old_entries = mapEntries(map)
+  // A buffer that kept its room through a compaction that shrank the
+  // index, in a build where `rt.shrink` cannot cut it (`trimEntries`),
+  // may hold this capacity already (its header's byte capacity,
+  // runtime/heap.lsc's word 8).
+  if old_entries.offset(8).loadAligned(uint64) >= entry_bytes:
+    return
+  moved = rt.extend(old_entries, entry_bytes)
+  if moved.isNull():
+    copy = rt.must(rt.alloc(entry_bytes, rt.null()))
+    rt.copy(rt.data(copy), rt.data(old_entries), mapUsed(map).mul(stride(map), wrap))
+    rt.release(old_entries)
+    map.offset(112).store(Addr, copy)
+  else:
+    map.offset(112).store(Addr, moved)
+
+// Starts building a fresh index of `capacity` a step at a time, clearing
+// it first: phase 1 for a growth (then phase 2), phase 3 for a compaction
+// (then phase 4).
+fn startIndex(map: Addr, capacity: uint64, phase: uint64):
+  index = rt.must(rt.alloc(pagedBytes(byteSize(capacity, 16)), rt.null()))
+  record = rt.must(rt.alloc(40, rt.null()))
+  data = rt.data(record)
+  data.store(uint64, phase)
+  data.offset(8).store(uint64, capacity)
+  data.offset(16).store(uint64, 0)
+  data.offset(24).store(uint64, 0)
+  data.offset(32).store(uint64, 0)
+  map.offset(128).store(Addr, record)
+  map.offset(136).store(Addr, index)
+
+// Starts a compaction (`growth`, phases 3 and 4) of a large map with no
+// growth or compaction in progress. Its fresh index keeps the map's
+// capacity, or doubles it for an insert's compaction (`grows`) when at
+// least half the entries are live, as the whole rebuild doubled such a
+// map, so that a map churned near that size compacts as seldom as it did;
+// a removal never grows a map. The capacity stays during the move, as the
+// move's inserts still append past the used entries; a map left with an
+// index more than twice what its live entries need shrinks it afterwards
+// (`compactStep`).
+fn startCompaction(map: Addr, grows: bool):
+  capacity = mapCapacity(map)
+  let fresh = capacity
+  if grows and mapLength(map).mul(2, wrap) >= capacity and capacity < maxCapacity():
+    now fresh = capacity.mul(2, wrap)
+    extendEntries(map, fresh)
+  startIndex(map, fresh, 3)
+
+// After an insert into a large map with no growth or compaction in
+// progress: starts a compaction when the map is fifteen sixteenths used
+// and holds a hole, while a sixteenth of its room is left for the
+// compaction's steps, which need about a sixtieth; so the holes are gone
+// before it fills, and it grows a step at a time. A map with no removed
+// entry, as most are, pays one compare. Removals start one only when the
+// holes reach the live entries (`mapRemove`), so a map that only drains
+// is not compacted to make room it won't use.
+fn maybeCompact(map: Addr):
+  used = mapUsed(map)
+  if used == mapLength(map): return
+  capacity = mapCapacity(map)
+  if capacity < incrementalFrom(): return
+  if used.mul(16, wrap) >= capacity.mul(15, wrap): startCompaction(map, true)
+
+// Moves an entry's word in the map's own index from position `from` to
+// position `to`: the word on its probe path that names `from`.
+fn repoint(map: Addr, hash: uint64, from: uint64, to: uint64):
+  mask = mapCapacity(map).mul(2, wrap).sub(1, wrap)
+  let slot = hash.bitAnd(mask)
+  while true:
+    word = indexAt(map, slot).load(uint64)
+    if word == 0: return
+    if word != deleted() and wordPosition(word) == from:
+      indexAt(map, slot).store(uint64, indexWord(hash, to))
+      return
+    now slot = slot.add(1, wrap).bitAnd(mask)
+
+// One step of a compaction's move (`growth`, phase 4): `moveStep`
+// positions read; each live entry copied down to the write position, its
+// old place made a hole, and its word put in the new index at its new
+// position. At the end, the map's used count drops to the write position
+// and the old index and the record are freed; then a map that shrank below
+// half the size of compacting in steps is rebuilt smaller at once, and a
+// larger one whose index is more than twice what its live entries need
+// starts a smaller index in steps (phases 1 and 2).
+fn compactStep(map: Addr):
+  record = growth(map)
+  data = rt.data(record)
+  let from = data.offset(16).load(uint64)
+  end = data.offset(24).load(uint64)
+  let to = data.offset(32).load(uint64)
+  used = mapUsed(map)
+  size = stride(map)
+  let n: uint64 = 0
+  while n < moveStep() and from < used:
+    entry = entryAt(map, from)
+    hash = entry.load(uint64)
+    if hash != 0:
+      if from != to:
+        rt.copy(entryAt(map, to), entry, size)
+        entry.store(uint64, 0)
+      if from < end: indexEntry(map, to, hash) elif from != to: repoint(map, hash, from, to)
+      now to = to.add(1, wrap)
+    now from = from.add(1, wrap)
+    now n = n.add(1, wrap)
+  if from < used:
+    data.offset(16).store(uint64, from)
+    data.offset(32).store(uint64, to)
+    return
+  setMapUsed(map, to)
+  rt.release(otherIndex(map))
+  rt.release(record)
+  map.offset(128).store(Addr, rt.null())
+  map.offset(136).store(Addr, rt.null())
+  // A map that drained: below half of `incrementalFrom`, rebuilt smaller at
+  // once, entries buffer and all, which costs only its few live entries;
+  // else, with an index more than twice what its live entries need, a
+  // smaller index built a step at a time with the entries where they are
+  // (phases 1 and 2), now that no hole is left, whose last step gives back
+  // the entries buffer's room past the smaller index's (`trimEntries`);
+  // else that room, if the buffer kept room from before.
+  length = mapLength(map)
+  capacity = mapCapacity(map)
+  smaller = capacityFor(length.mul(2, wrap))
+  if length < incrementalFrom() / 2 and smaller < capacity:
+    rebuild(map, smaller)
+  elif smaller < capacity and smaller >= incrementalFrom():
+    startIndex(map, smaller, 1)
+  else:
+    trimEntries(map)
+
+// Gives back the entries buffer's room past what `mapCapacity` entries
+// need, once it holds half again that or more (a shrink of the index
+// leaves twice), with no copy: the buffer's tail
+// pages are unmapped in place (`rt.shrink`; heap.lsc, `shrinkOps`), as
+// the entries before `mapUsed` stay where they are. Called when a growth's
+// or a compaction's last step leaves the map with no record, so nothing
+// reads past `mapUsed` and no insert appends past `mapCapacity` before the
+// next growth, which extends the buffer again (`extendEntries`). A map
+// that rose to a million entries and drained to a quarter of that kept a
+// buffer for the million (24 MB for a `Map<int, int>`, against the 12 MB
+// its smaller index needs) until it drained below half of `incrementalFrom`, as a service's
+// map that spikes would for good. A buffer under 1 MiB, or a build where
+// blocks don't move (`rt.extend`'s cases: a `--memory` budget, a checked
+// heap, a target without mremap), keeps its room, as before.
+fn trimEntries(map: Addr):
+  want = pagedBytes(byteSize(mapCapacity(map), stride(map)))
+  entries = mapEntries(map)
+  have = entries.offset(8).loadAligned(uint64)
+  // Twice the room, less the pages' rounding: half again or more.
+  if have.sub(want, wrap) < want / 2:
+    return
+  // Null where the buffer can't be cut down: it keeps its room, and the
+  // function ends either way.
+  if rt.shrink(entries, want).isNull():
+    return
+
+// One bounded step of a growth (`growth`): `clearStep` words of the new
+// index zeroed, or `moveStep` entries indexed into it. The step that
+// clears the last words makes the new index the map's own, and the step
+// that moves the last entry frees the old index and the record.
+fn growthStep(map: Addr):
+  record = growth(map)
+  data = rt.data(record)
+  phase = data.load(uint64)
+  if phase == 4:
+    compactStep(map)
+    return
+  done = data.offset(16).load(uint64)
+  if phase == 1 or phase == 3:
+    fresh = otherIndex(map)
+    capacity = data.offset(8).load(uint64)
+    words = capacity.mul(2, wrap)
+    let stop = done.add(clearStep(), wrap)
+    if stop > words: now stop = words
+    index = rt.data(fresh)
+    let i = done
+    while i < stop:
+      at(index, i.mul(8, wrap)).store(uint64, 0)
+      now i = i.add(1, wrap)
+    if stop < words:
+      data.offset(16).store(uint64, stop)
+      return
+    map.offset(136).store(Addr, mapIndex(map))
+    data.offset(8).store(uint64, mapCapacity(map))
+    map.offset(120).store(Addr, fresh)
+    map.offset(104).store(uint64, capacity)
+    data.store(uint64, if phase == 1: 2 else: 4)
+    data.offset(16).store(uint64, 0)
+    data.offset(24).store(uint64, mapUsed(map))
+    data.offset(32).store(uint64, 0)
+    return
+  end = data.offset(24).load(uint64)
+  let stop = done.add(moveStep(), wrap)
+  if stop > end: now stop = end
+  let j = done
+  while j < stop:
+    hash = entryAt(map, j).load(uint64)
+    if hash != 0: indexEntry(map, j, hash)
+    now j = j.add(1, wrap)
+  if stop < end:
+    data.offset(16).store(uint64, stop)
+    return
+  rt.release(otherIndex(map))
+  rt.release(record)
+  map.offset(128).store(Addr, rt.null())
+  map.offset(136).store(Addr, rt.null())
+  // A shrink after a compaction (`compactStep`) leaves the entries buffer
+  // room for the old capacity; a growth leaves none to give back.
+  trimEntries(map)
+
+// Every step of a growth in progress, at once: before a rebuild, a
+// static mark or an emptying, which read only the map's own index.
+fn finishGrowth(map: Addr):
+  while not growth(map).isNull():
+    growthStep(map)
+
+// `finishGrowth` of the map buffer `buffer`, or nothing for null: lsc2
+// calls it before it marks a kept constant's map static
+// (compiler/lsc2/lower_constants.lsc, `markMapBuffers`), so that a static
+// map holds one index and no growth record, as `mapStatic` does for the
+// Rust lsc's marks.
+@export("lsc_map_finish_growth")
+fn mapFinishGrowth(buffer: Addr):
+  if buffer.isNull(): return
+  finishGrowth(rt.data(buffer))
+
+// The smallest capacity from 8 up, doubling, that is at least `count`, or
+// `maxCapacity`. Callers ask for a map's length, under 2^31, or twice it.
+fn capacityFor(count: uint64) -> uint64:
+  let capacity: uint64 = 8
+  while capacity < count and capacity < maxCapacity():
+    now capacity = capacity.mul(2, wrap)
+  capacity
+
+// The map in `slot`, copied first if another owner shares it. The count
+// word's bit 63 is the allocator's provenance bit (runtime/sequences.lsc's
+// `lsc.unique`), masked off before the exact count is read.
+fn writable(slot: Addr) -> Addr:
+  buffer = slot.load(Addr)
+  map = rt.data(buffer)
+  if buffer.loadAcquire(uint64).bitAnd(0x7fffffffffffffff) == 1: return map
+  copy_buffer = mapNew(
+    keySize(map)
+    valueSize(map)
+    keyKind(map)
+    keyClone(map)
+    keyDrop(map)
+    valueClone(map)
+    valueDrop(map)
+    keyHash(map)
+    keyEquals(map)
+  )
+  copy = rt.data(copy_buffer)
+  if mapLength(map) != 0: copyEntries(map, copy)
+  slot.store(Addr, copy_buffer)
+  rt.release(buffer)
+  copy
+
+// Fills the empty map `copy` with clones of `map`'s live entries.
+fn copyEntries(map: Addr, copy: Addr):
+  live = mapLength(map)
+  if (
+    growth(map).isNull()
+    and mapCapacity(map) != 0
+    and mapUsed(map).sub(live, wrap) <= live
+    and mapCapacity(map) <= capacityFor(live.mul(2, wrap))
+    and keyClone(map).isNull()
+    and valueClone(map).isNull()
+  ):
+    cloneWhole(map, copy)
+    return
+  rebuild(copy, capacityFor(mapLength(map)))
+  size = stride(copy)
+  key_clone = keyClone(copy)
+  value_clone = valueClone(copy)
+  let i: uint64 = 0
+  while i < mapUsed(map):
+    old = entryAt(map, i)
+    hash = old.load(uint64)
+    if hash != 0:
+      used = mapUsed(copy)
+      entry = entryAt(copy, used)
+      rt.copy(entry, old, size)
+      if not key_clone.isNull(): key_clone.call(unit, entry.offset(8), 1)
+      if not value_clone.isNull(): value_clone.call(unit, at(entry, valueOffset(copy)), 1)
+      indexEntry(copy, used, hash)
+      setMapUsed(copy, used.add(1, wrap))
+    now i = i.add(1, wrap)
+  setMapLength(copy, mapLength(map))
+
+// `copyEntries` of a map with no growth in progress, no more removed
+// entries than live ones, a capacity no larger than twice its live entries
+// need (`capacityFor`), and no clone callbacks: its entries and its index
+// copied as they are, holes and removed marks too, at its own capacity,
+// with no entry put in the index again. The same positions, so the index's
+// words name the same entries, and the copy has the holes the map had.
+// lsc2 gives the maps unit no clone callbacks: it retains the entries
+// itself before the copy (compiler/lsc2/lower_maps.lsc, `mapclones.T` in
+// `changeMap`), and its entry walks skip a hole's zero first word, so a
+// copied hole is never read. A map with callbacks, a sparser one (more
+// holes than entries, which only a map under 16 used can have outside a
+// growth: `mapRemove` compacts the rest), or one reserved past twice its
+// entries (`mapReserve`) is copied entry by entry, at the size its entries
+// need. A copy-on-write copy of a large table re-indexed every entry
+// before: a profile of one large build showed about 175 ms in
+// maps.indexEntry.
+fn cloneWhole(map: Addr, copy: Addr):
+  capacity = mapCapacity(map)
+  size = stride(copy)
+  used = mapUsed(map)
+  entries = rt.must(rt.alloc(pagedBytes(byteSize(capacity, size)), rt.null()))
+  rt.copy(rt.data(entries), rt.data(mapEntries(map)), used.mul(size, wrap))
+  index = rt.must(rt.alloc(pagedBytes(byteSize(capacity, 16)), rt.null()))
+  rt.copy(rt.data(index), rt.data(mapIndex(map)), capacity.mul(16, wrap))
+  copy.offset(112).store(Addr, entries)
+  copy.offset(120).store(Addr, index)
+  copy.offset(104).store(uint64, capacity)
+  setMapUsed(copy, used)
+  setMapLength(copy, mapLength(map))
+
+@export("lsc_map_length")
+fn mapCount(buffer: Addr) -> uint64:
+  if buffer.isNull(): 0 else: mapLength(rt.data(buffer))
+
+@export("lsc_map_get")
+fn mapGet(buffer: Addr, key: Addr) -> Addr:
+  if buffer.isNull(): return rt.null()
+  map = rt.data(buffer)
+  if mapLength(map) == 0: return rt.null()
+  // `wordKeys`, written out as the condition so that each test is a
+  // branch: called, its `and`s made a 0 or 1 that the caller tested
+  // again, about 20 instructions a lookup (map_int, Nov 21).
+  if keyHash(map).isNull() and keyKind(map) != 0 and keySize(map) == 8:
+    return wordGet(buffer, key)
+  if textKeys(map): return textValue(map, key)
+  hash = hashKey(map, key)
+  entry = indexAt(map, find(map, key, hash)).load(uint64)
+  if entry == 0 or entry == deleted():
+    if growth(map).isNull(): return rt.null()
+    return oldValue(map, key, hash)
+  at(entryAt(map, wordPosition(entry)), valueOffset(map))
+
+// Sets the key at `key` to the value at `value`, and says whether the key
+// was there: 1 when it replaced that key's value, whose bytes it first
+// copies to `old` (unless `old` is null), and 0 when it added the entry.
+// lsc2 counts what a map's entries hold itself
+// (compiler/lsc2/lower_maps.lsc, `setEntry`), so it must know whether the
+// map kept its own key and what the old value held. It once asked
+// `lsc_map_get` first, then called `lsc_map_set`, so each insert hashed
+// the key and probed twice, and a set's `add` three times
+// (bench/efficiency/long_label.lsc measures long labels).
+@export("lsc_map_put")
+fn mapPut(slot: Addr, key: Addr, value: Addr, old: Addr) -> uint64:
+  // A `wordKeys` map's put is `wordPut`'s, which lsc2 calls itself for an
+  // `int` key. The test reads only what a copy keeps, so it may come
+  // before `writable`. It is written out, as in `mapGet`, so that each
+  // part is a branch.
+  shared = rt.data(slot.load(Addr))
+  if keyHash(shared).isNull() and keyKind(shared) != 0 and keySize(shared) == 8:
+    return wordPut(slot, key, value, old)
+  // A map no other owner shares, as most are, without `writable`'s call,
+  // as `textPut` does.
+  buffer = slot.load(Addr)
+  map = if references(buffer) == 1: rt.data(buffer) else: writable(slot)
+  hash = hashKey(map, key)
+  if mapCapacity(map) == 0: rebuild(map, 8)
+  let position = find(map, key, hash)
+  let existing = indexAt(map, position).load(uint64)
+  if (existing == 0 or existing == deleted()) and not growth(map).isNull():
+    now existing = oldWord(map, key, hash)
+  if existing != 0 and existing != deleted():
+    stored = at(entryAt(map, wordPosition(existing)), valueOffset(map))
+    if not old.isNull(): rt.copy(old, stored, valueSize(map))
+    // Outside a release: `lsc.drop_now` drains its own pending list.
+    rt.dropNow(keyDrop(map), key, 1)
+    rt.dropNow(valueDrop(map), stored, 1)
+    rt.copy(stored, value, valueSize(map))
+    if not growth(map).isNull(): growthStep(map)
+    return 1
+  length = mapLength(map)
+  if length >= 2147483647: fail()
+  capacity = mapCapacity(map)
+  if mapUsed(map) == capacity:
+    // At `maxCapacity`, `length` is below it (the test above), so the
+    // rebuild drops at least one removed entry. With few removed entries
+    // there, each insert that fills the buffer rebuilds it whole, O(n);
+    // only a map of tens of GB reaches that. `mapSet` once doubled the
+    // buffer to 2^32 entries there instead.
+    grows = length >= capacity / 2 and capacity < maxCapacity()
+    if not (grows and startGrowth(map)):
+      rebuild(map, if grows: capacity.mul(2, wrap) else: capacity)
+      now position = find(map, key, hash)
+  used = mapUsed(map)
+  entry = entryAt(map, used)
+  entry.store(uint64, hash)
+  storeBytes(entry.offset(8), key, keySize(map))
+  storeBytes(at(entry, valueOffset(map)), value, valueSize(map))
+  indexAt(map, position).store(uint64, indexWord(hash, used))
+  setMapUsed(map, used.add(1, wrap))
+  setMapLength(map, length.add(1, wrap))
+  if not growth(map).isNull(): growthStep(map) else: maybeCompact(map)
+  0
+
+// `mapPut` for `wordKeys`, which lsc2 calls in its place for an 8-byte
+// integer key (compiler/lsc2/lower_maps.lsc, `wordKey`), as `textPut` is
+// for a text: it hashes and probes with a call each (`wordKeyHashFrom`,
+// `findWord`) and stores the key as one word, without `mapPut`'s test of
+// the key's kind and its selects between the two kinds' calls, about 20
+// instructions of map_int's 500 a set (callgrind, Nov 21). Only an
+// 8-byte key is read as a word: a `bool` or narrow integer key is
+// shorter, and may end its list's bytes (`Set(list)`, lower_maps.lsc).
+@export("lsc_map_put_word")
+fn wordPut(slot: Addr, key: Addr, value: Addr, old: Addr) -> uint64:
+  // `writable`'s test written out, as in `textPut`.
+  buffer = slot.load(Addr)
+  map = if references(buffer) == 1: rt.data(buffer) else: writable(slot)
+  word = key.load(uint64)
+  // `wordStart`, written out (see there).
+  cell = seed()
+  let start = cell.offset(24)
+  if cell.loadAcquire(uint64) != 2: now start = readySeed().offset(24)
+  hash = wordHash(start, word)
+  if mapCapacity(map) == 0: rebuild(map, 8)
+  let position = findWord(map, word, hash)
+  let existing = indexAt(map, position).load(uint64)
+  if (existing == 0 or existing == deleted()) and not growth(map).isNull():
+    now existing = oldWord(map, key, hash)
+  if existing != 0 and existing != deleted():
+    stored = at(entryAt(map, wordPosition(existing)), valueOffset(map))
+    if not old.isNull(): rt.copy(old, stored, valueSize(map))
+    // As in `mapPut`.
+    rt.dropNow(keyDrop(map), key, 1)
+    rt.dropNow(valueDrop(map), stored, 1)
+    rt.copy(stored, value, valueSize(map))
+    if not growth(map).isNull(): growthStep(map)
+    return 1
+  length = mapLength(map)
+  if length >= 2147483647: fail()
+  capacity = mapCapacity(map)
+  if mapUsed(map) == capacity:
+    // As in `mapPut`.
+    grows = length >= capacity / 2 and capacity < maxCapacity()
+    if not (grows and startGrowth(map)):
+      rebuild(map, if grows: capacity.mul(2, wrap) else: capacity)
+      now position = findWord(map, word, hash)
+  used = mapUsed(map)
+  entry = entryAt(map, used)
+  entry.store(uint64, hash)
+  entry.offset(8).store(uint64, word)
+  storeBytes(at(entry, valueOffset(map)), value, valueSize(map))
+  indexAt(map, position).store(uint64, indexWord(hash, used))
+  setMapUsed(map, used.add(1, wrap))
+  setMapLength(map, length.add(1, wrap))
+  if not growth(map).isNull(): growthStep(map) else: maybeCompact(map)
+  0
+
+// `mapPut` for a map of `textKeys`, which lsc2 calls in its place for a
+// `String` or `Bytes` key (compiler/lsc2/lower_maps.lsc, `putSymbol`): it
+// hashes and probes with a call each (`textHash`, `findText`) and stores
+// the key's two words as two words. Through `mapPut`, whose path serves
+// every kind of key, its frame, selects and copies and `writable`'s call
+// cost a `Set<String>` add about 155 instructions of the 752 (long_label,
+// callgrind, Nov 15). A set's
+// value is empty, so a set's repeated add copies nothing.
+@export("lsc_map_put_text")
+fn textPut(slot: Addr, key: Addr, value: Addr, old: Addr) -> uint64:
+  // `writable`'s test written out, without its call: a map that only
+  // `slot` holds changes in place.
+  buffer = slot.load(Addr)
+  map = if references(buffer) == 1: rt.data(buffer) else: writable(slot)
+  text = key.load(Addr)
+  word = key.offset(8).load(uint64)
+  hash = textHash(text, word)
+  if mapCapacity(map) == 0: rebuild(map, 8)
+  let position = findText(map, text, word, hash)
+  let existing = indexAt(map, position).load(uint64)
+  if (existing == 0 or existing == deleted()) and not growth(map).isNull():
+    now existing = oldWord(map, key, hash)
+  value_size = valueSize(map)
+  if existing != 0 and existing != deleted():
+    stored = at(entryAt(map, wordPosition(existing)), valueOffset(map))
+    if value_size != 0:
+      if not old.isNull(): rt.copy(old, stored, value_size)
+      // Outside a release: `lsc.drop_now` drains its own pending list.
+      rt.dropNow(valueDrop(map), stored, 1)
+      storeBytes(stored, value, value_size)
+    rt.dropNow(keyDrop(map), key, 1)
+    if not growth(map).isNull(): growthStep(map)
+    return 1
+  length = mapLength(map)
+  if length >= 2147483647: fail()
+  capacity = mapCapacity(map)
+  if mapUsed(map) == capacity:
+    // As in `mapPut`.
+    grows = length >= capacity / 2 and capacity < maxCapacity()
+    if not (grows and startGrowth(map)):
+      rebuild(map, if grows: capacity.mul(2, wrap) else: capacity)
+      now position = findText(map, text, word, hash)
+  used = mapUsed(map)
+  entry = entryAt(map, used)
+  entry.store(uint64, hash)
+  entry.offset(8).store(Addr, text)
+  entry.offset(16).store(uint64, word)
+  if value_size != 0: storeBytes(at(entry, valueOffset(map)), value, value_size)
+  indexAt(map, position).store(uint64, indexWord(hash, used))
+  setMapUsed(map, used.add(1, wrap))
+  setMapLength(map, length.add(1, wrap))
+  if not growth(map).isNull(): growthStep(map) else: maybeCompact(map)
+  0
+
+@export("lsc_map_remove")
+fn mapRemove(slot: Addr, key: Addr, out: Addr) -> uint64:
+  if slot.load(Addr).isNull(): return 0
+  shared = rt.data(slot.load(Addr))
+  if mapLength(shared) == 0: return 0
+  hash = hashKey(shared, key)
+  let found = indexAt(shared, find(shared, key, hash)).load(uint64)
+  if (found == 0 or found == deleted()) and not growth(shared).isNull():
+    now found = oldWord(shared, key, hash)
+  if found == 0 or found == deleted(): return 0
+  map = writable(slot)
+  // The entry's word in the map's own index, and while a growth moves it
+  // in the old one too, which must not name a removed entry (`oldSlot`).
+  index = indexAt(map, find(map, key, hash))
+  let word = index.load(uint64)
+  if word != 0 and word != deleted(): index.store(uint64, deleted())
+  old = oldSlot(map, key, hash)
+  if old != deleted():
+    held = at(rt.data(otherIndex(map)), old.mul(8, wrap))
+    if word == 0 or word == deleted(): now word = held.load(uint64)
+    held.store(uint64, deleted())
+  entry = entryAt(map, wordPosition(word))
+  rt.copy(out, at(entry, valueOffset(map)), valueSize(map))
+  rt.dropNow(keyDrop(map), entry.offset(8), 1)
+  entry.store(uint64, 0)
+  length = mapLength(map).sub(1, wrap)
+  setMapLength(map, length)
+  used = mapUsed(map)
+  if length == 0:
+    finishGrowth(map)
+    setMapUsed(map, 0)
+    clearIndex(map)
+  elif not growth(map).isNull():
+    growthStep(map)
+  elif used >= 16 and used.sub(length, wrap) >= length:
+    (
+      // As many holes as entries: a large map compacts a step at a time
+      // (`growth`, phases 3 and 4) at its capacity, and its index shrinks to
+      // fit its live entries afterwards (`compactStep`); a small one
+      // rebuilds at once, shrinking its index too, so sparse churn stays
+      // O(1).
+      if mapCapacity(map) >= incrementalFrom():
+        startCompaction(map, false)
+      else:
+        rebuild(map, capacityFor(length.mul(2, wrap)))
+    )
+  1
+
+// The capacity the map in `map` has once any growth or compaction in
+// progress ends: while one clears its fresh index (phase 1 or 3),
+// `mapCapacity` is still the old index's, and the record's second word is
+// the one it is heading to (`growth`); from the moving phase on,
+// `mapCapacity` is the new one already.
+fn endingCapacity(map: Addr) -> uint64:
+  record = growth(map)
+  if record.isNull(): return mapCapacity(map)
+  data = rt.data(record)
+  phase = data.load(uint64)
+  if phase == 1 or phase == 3: return data.offset(8).load(uint64)
+  mapCapacity(map)
+
+// `now m.reserve(n)`: gives the map in `slot` room for `additional` more
+// entries past the ones its entries buffer holds, removed ones included,
+// as Rust's `HashMap::reserve` does: that many inserts of new keys then
+// find the entries buffer and the index with room, as `mapPut` grows only
+// a full buffer. A large map with removed entries may still compact as
+// those inserts fill it (`maybeCompact`), as it would have without the
+// reserve. Contents and insertion order stay as they were: a map rebuilt
+// with removed entries is compacted in the rebuild, which keeps their
+// order (`rebuild`). A map with the room already, counting the room a
+// growth in progress is heading to (`endingCapacity`), or `additional` of
+// 0 or less, changes nothing, but a map another place holds is still
+// copied first (`writable`), as lsc2's copy-on-write step has retained its
+// entries for that copy (compiler/lsc2/lower_maps.lsc, `changeMap`). A
+// null map stays null. A reserve past what a map can hold (2^31 - 1
+// entries) stops the program (`fail`), as `mapPut` does at that length.
+@export("lsc_map_reserve")
+fn mapReserve(slot: Addr, additional: int):
+  if slot.load(Addr).isNull(): return
+  map = writable(slot)
+  if additional <= 0: return
+  room = additional.to(uint64, wrap)
+  if room > uint64(2147483647).sub(mapLength(map), wrap): fail()
+  capacity = capacityFor(mapUsed(map).add(room, saturate))
+  if capacity <= endingCapacity(map): return
+  rebuild(map, capacity)
+
+@export("lsc_map_list")
+fn mapList(buffer: Addr, values: uint64) -> Addr:
+  if buffer.isNull(): return rt.null()
+  map = rt.data(buffer)
+  length = mapLength(map)
+  if length == 0: return rt.null()
+  size = if values != 0: valueSize(map) else: keySize(map)
+  from: uint64 = if values != 0: valueOffset(map) else: 8
+  clone = if values != 0: valueClone(map) else: keyClone(map)
+  list = rt.must(
+    rt.alloc(byteSize(length, size), if values != 0: valueDrop(map) else: keyDrop(map))
+  )
+  data = rt.data(list)
+  let next: uint64 = 0
+  let i: uint64 = 0
+  while i < mapUsed(map):
+    entry = entryAt(map, i)
+    if entry.load(uint64) != 0:
+      rt.copy(at(data, next.mul(size, wrap)), at(entry, from), size)
+      now next = next.add(1, wrap)
+    now i = i.add(1, wrap)
+  if not clone.isNull(): clone.call(unit, data, length)
+  rt.setLength(list, length)
+  list
+
+// M26 map equality walks the live entries of one map in insertion order.
+@export("lsc_map_used")
+fn mapUsedCount(buffer: Addr) -> uint64:
+  if buffer.isNull(): 0 else: mapUsed(rt.data(buffer))
+
+// The first live entry at or after `from`, or `used` if none is left.
+@export("lsc_map_next_live")
+fn mapNextLive(buffer: Addr, from: uint64) -> uint64:
+  map = rt.data(buffer)
+  let i = from
+  while i < mapUsed(map) and entryAt(map, i).load(uint64) == 0:
+    now i = i.add(1, wrap)
+  i
+
+@export("lsc_map_key_at")
+fn mapKeyAt(buffer: Addr, i: uint64) -> Addr:
+  entryAt(rt.data(buffer), i).offset(8)
+
+@export("lsc_map_value_at")
+fn mapValueAt(buffer: Addr, i: uint64) -> Addr:
+  map = rt.data(buffer)
+  at(entryAt(map, i), valueOffset(map))
+
+// runtime/heap.lsc's.
+@extern("lsc.mark_static")
+fn markStatic(buffer: Addr) -> bool
+
+// Makes a computed constant's kept map or set static (heap.lsc,
+// `lsc.mark_static`): its buffer, then its entries' and its index's, which
+// only it holds. False when the map is empty (null) or static already, so
+// the caller need not walk its entries. The caller marks the keys and the
+// values, whose types it knows (compiler/lsc2/lower_constants.lsc).
+@export("lsc.map_static")
+fn mapStatic(buffer: Addr) -> bool:
+  if not markStatic(buffer): return false
+  map = rt.data(buffer)
+  finishGrowth(map)
+  markStatic(mapEntries(map))
+  markStatic(mapIndex(map))
+  true
+
+// M26 structural `==`. The walk keeps one cursor frame per open list or
+// map in a work record, not in native recursion. Generated step functions
+// read the top frame, advance or pop it, then compare one element.
+//
+// The first 8 frames live in the work record itself, which the caller
+// allocates on its stack, and spill to an arena buffer only past them. The
+// pair set starts only after the walk has opened 64 elements or entries: at
+// most that many pushes skip it, so the bound on shared structure still
+// holds, and a small value never allocates. The generated `WORK` type in the
+// Rust lsc's equality code mirrors this layout, and the caller zeroes every
+// word before the inline frames.
+//
+// The work record: the frames (the inline ones, or a spilled buffer's
+// data) at 0, their count at 8 and capacity at 16; the pair set buffer at
+// 24, its count at 32 and capacity at 40; the elements and entries opened
+// so far, up to 64, at 48; the spilled frame buffer, or null, at 56; and 8
+// inline frames from 64. A frame is 5 words: step function, a, b, next and
+// length. A pair is 3 words: a, b and length, with a null `a` for an empty
+// slot.
+
+// The count word of `buffer`, its provenance bit masked off.
+fn references(buffer: Addr) -> uint64:
+  buffer.loadAcquire(uint64).bitAnd(0x7fffffffffffffff)
+
+fn pairSlot(a: Addr, b: Addr, length: uint64, mask: uint64) -> uint64:
+  let h = a.word().shiftRight(3).mul(0x9e3779b97f4a7c15, wrap)
+  now h = h.bitXor(b.word().shiftRight(3).mul(0xc2b2ae3d27d4eb4f, wrap))
+  now h = h.bitXor(length.mul(0x165667b19e3779f9, wrap))
+  h.bitXor(h.shiftRight(29)).bitAnd(mask)
+
+fn pairAt(pairs: Addr, slot: uint64) -> Addr:
+  at(pairs, slot.mul(24, wrap))
+
+fn insertPair(pairs: Addr, mask: uint64, a: Addr, b: Addr, length: uint64):
+  let slot = pairSlot(a, b, length, mask)
+  while not pairAt(pairs, slot).load(Addr).isNull():
+    now slot = slot.add(1, wrap).bitAnd(mask)
+  pair = pairAt(pairs, slot)
+  pair.store(Addr, a)
+  pair.offset(8).store(Addr, b)
+  pair.offset(16).store(uint64, length)
+
+fn growPairs(work: Addr):
+  old_capacity = work.offset(40).load(uint64)
+  capacity: uint64 = if old_capacity != 0: old_capacity.mul(2, wrap) else: 64
+  buffer = rt.must(rt.alloc(byteSize(capacity, 24), rt.null()))
+  pairs = rt.data(buffer)
+  let i: uint64 = 0
+  while i < capacity.mul(3, wrap):
+    at(pairs, i.mul(8, wrap)).store(uint64, 0)
+    now i = i.add(1, wrap)
+  old = work.offset(24).load(Addr)
+  if not old.isNull():
+    old_pairs = rt.data(old)
+    now i = 0
+    while i < old_capacity:
+      pair = pairAt(old_pairs, i)
+      if not pair.load(Addr).isNull():
+        insertPair(
+          pairs
+          capacity.sub(1, wrap)
+          pair.load(Addr)
+          pair.offset(8).load(Addr)
+          pair.offset(16).load(uint64)
+        )
+      now i = i.add(1, wrap)
+    rt.release(old)
+  work.offset(24).store(Addr, buffer)
+  work.offset(40).store(uint64, capacity)
+
+// Whether the pair was compared already or is still open; else adds it. A
+// remembered pair that turns out unequal ends the whole walk with false,
+// so a skip never changes the answer.
+fn seen(work: Addr, a: Addr, b: Addr, length: uint64) -> bool:
+  capacity = work.offset(40).load(uint64)
+  if capacity != 0:
+    pairs = rt.data(work.offset(24).load(Addr))
+    mask = capacity.sub(1, wrap)
+    let slot = pairSlot(a, b, length, mask)
+    while not pairAt(pairs, slot).load(Addr).isNull():
+      pair = pairAt(pairs, slot)
+      if (
+        pair.load(Addr).same(a)
+        and pair.offset(8).load(Addr).same(b)
+        and pair.offset(16).load(uint64) == length
+      ):
+        return true
+      now slot = slot.add(1, wrap).bitAnd(mask)
+  count = work.offset(32).load(uint64)
+  if count.add(1, wrap).mul(2, wrap) > capacity: growPairs(work)
+  insertPair(
+    rt.data(work.offset(24).load(Addr))
+    work.offset(40).load(uint64).sub(1, wrap)
+    a
+    b
+    length
+  )
+  work.offset(32).store(uint64, count.add(1, wrap))
+  false
+
+// Room for one more frame: first the inline frames, then a doubled arena
+// buffer.
+fn growFrames(work: Addr, count: uint64, capacity: uint64):
+  if capacity == 0:
+    work.store(Addr, work.offset(64))
+    work.offset(16).store(uint64, 8)
+    return
+  grown = capacity.mul(2, wrap)
+  buffer = rt.must(rt.alloc(byteSize(grown, 40), rt.null()))
+  rt.copy(rt.data(buffer), work.load(Addr), count.mul(40, wrap))
+  heap = work.offset(56).load(Addr)
+  if not heap.isNull(): rt.release(heap)
+  work.offset(56).store(Addr, buffer)
+  work.store(Addr, rt.data(buffer))
+  work.offset(16).store(uint64, grown)
+
+// Opens a cursor over `length` elements or entries of two buffers. Once 64
+// elements are open, a pair goes into the set only when either buffer is
+// shared (more than one reference).
+@export("lsc_eq_push")
+fn eqPush(work: Addr, step: Addr, a: Addr, b: Addr, length: uint64):
+  opened = work.offset(48).load(uint64)
+  if opened < 64:
+    work.offset(48).store(uint64, opened.add(length, wrap))
+  elif (references(a) > 1 or references(b) > 1) and seen(work, a, b, length):
+    return
+  count = work.offset(8).load(uint64)
+  capacity = work.offset(16).load(uint64)
+  if count == capacity: growFrames(work, count, capacity)
+  frame = at(work.load(Addr), count.mul(40, wrap))
+  work.offset(8).store(uint64, count.add(1, wrap))
+  frame.store(Addr, step)
+  frame.offset(8).store(Addr, a)
+  frame.offset(16).store(Addr, b)
+  frame.offset(24).store(uint64, 0)
+  frame.offset(32).store(uint64, length)
+
+@export("lsc_eq_top")
+fn eqTop(work: Addr) -> Addr:
+  at(work.load(Addr), work.offset(8).load(uint64).sub(1, wrap).mul(40, wrap))
+
+@export("lsc_eq_pop")
+fn eqPop(work: Addr):
+  work.offset(8).store(uint64, work.offset(8).load(uint64).sub(1, wrap))
+
+// Runs the open frames until none is left or one comparison fails, then
+// frees the work buffers. `ok` is the result of the inline part of the
+// walk.
+@export("lsc_eq_finish")
+fn eqFinish(work: Addr, ok: uint64) -> uint64:
+  let result = ok
+  while result != 0 and work.offset(8).load(uint64) != 0:
+    now result = eqTop(work).load(Addr).call(uint64, work)
+  heap = work.offset(56).load(Addr)
+  if not heap.isNull(): rt.release(heap)
+  pairs = work.offset(24).load(Addr)
+  if not pairs.isNull(): rt.release(pairs)
+  result

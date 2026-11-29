@@ -1,0 +1,164 @@
+// Reading the schema from sqlite_schema (root 1), as sqlite3InitOne and
+// sqlite3InitCallback do: each row's CREATE statement is parsed again and
+// becomes a table, a view, an index or a trigger. OP_ParseSchema reads it
+// all again after a CREATE, where SQLite reads only the new rows. The TEMP
+// views come from the temp database's root 1 (sqlite_temp_schema).
+
+import btree
+import record
+import schema
+import parse
+import gen
+import value.{Value, SqlNull}
+
+// The rows of root 1 of `bt`.
+fn schemaRows(mut bt: btree.Btree) -> List<List<Value>> | EngineError:
+  cursor = now bt.tableCursor(1, false)
+  if cursor is btree.Rc: return rcError(cursor.code)
+  mut rows: List<List<Value>> = []
+  let more = now bt.first(cursor)
+  while true:
+    if more is btree.Rc:
+      now bt.closeCursor(cursor)
+      return rcError(more.code)
+    if not more: break
+    n = now bt.payloadSize(cursor)
+    if n is btree.Rc:
+      now bt.closeCursor(cursor)
+      return rcError(n.code)
+    data = now bt.payload(cursor, 0, n)
+    if data is btree.Rc:
+      now bt.closeCursor(cursor)
+      return rcError(data.code)
+    values = record.decodeRecord(data)
+    if values == null:
+      now bt.closeCursor(cursor)
+      return rcError(11)
+    now rows.push(values ?: [])
+    now more = now bt.next(cursor)
+  now bt.closeCursor(cursor)
+  rows
+
+// The TEMP views, from the temp database's sqlite_temp_schema.
+fn loadTemp(mut temp: btree.Btree) -> Map<str, schema.Table> | EngineError:
+  rows = schemaRows(mut temp)!
+  mut views = Map<str, schema.Table>()
+  for row in rows:
+    name = textOf(row.get(1) ?: SqlNull())
+    sql = textOf(row.get(4) ?: SqlNull())
+    tree = parse.parse(sql)
+    if tree is parse.SyntaxError: return malformed(name, tree.message)
+    v = schema.viewFromCreate(tree, tree.kid(tree.root, 0), sql)
+    now views[schema.foldName(v.name)] = v
+  views
+
+// `s` with the TEMP views `views`.
+fn withTemp(s: schema.Schema, views: Map<str, schema.Table>) -> schema.Schema:
+  schema.Schema(
+    tables: s.tables
+    indexes: s.indexes
+    triggers: s.triggers
+    temp_tables: views
+    cookie: s.cookie
+    file_format: s.file_format
+  )
+
+// `s` in schema format `f`, as OP_SetCookie sets Schema.file_format.
+fn withFormat(s: schema.Schema, f: int) -> schema.Schema:
+  schema.Schema(
+    tables: s.tables
+    indexes: s.indexes
+    triggers: s.triggers
+    temp_tables: s.temp_tables
+    cookie: s.cookie
+    file_format: f
+  )
+
+fn loadSchema(mut bt: btree.Btree) -> schema.Schema | EngineError:
+  // sqlite3InitOne: the schema format, 1 for a file that has none yet.
+  // Below 4, each index ignores DESC (formatDesc).
+  let format = bt.getMeta(2)
+  if format == 0: now format = 1
+  rows = schemaRows(mut bt)!
+  base = schema.newSchema()
+  mut tables = base.tables
+  mut indexes = base.indexes
+  mut triggers = base.triggers
+  // The constraints' indexes, waiting for their rows to give their roots.
+  mut pending = Map<str, schema.Index>()
+  for row in rows:
+    kind = textOf(row.get(0) ?: SqlNull())
+    name = textOf(row.get(1) ?: SqlNull())
+    root = intValue(row.get(3) ?: SqlNull())
+    sql = textOf(row.get(4) ?: SqlNull())
+    if kind == "table":
+      tree = parse.parse(sql)
+      if tree is parse.SyntaxError: return malformed(name, tree.message)
+      t = schema.tableFromCreate(tree, tree.kid(tree.root, 0), root, sql)
+      if t is schema.SchemaError: return malformed(name, t.message)
+      autos = schema.autoIndexes(tree, tree.kid(tree.root, 0), t)
+      if autos is schema.SchemaError: return malformed(name, autos.message)
+      checked = gen.checkTable(t, true)
+      if checked is gen.GenError: return malformed(name, checked.message)
+      now tables[schema.foldName(t.name)] = t
+      for ix in autos:
+        now pending[schema.foldName(ix.name)] = schema.formatDesc(ix, format)
+    elif kind == "view":
+      tree = parse.parse(sql)
+      if tree is parse.SyntaxError: return malformed(name, tree.message)
+      v = schema.viewFromCreate(tree, tree.kid(tree.root, 0), sql)
+      now tables[schema.foldName(v.name)] = v
+    elif kind == "trigger":
+      tree = parse.parse(sql)
+      if tree is parse.SyntaxError: return malformed(name, tree.message)
+      tr = schema.triggerFromCreate(tree, tree.kid(tree.root, 0), sql)
+      now triggers[schema.foldName(tr.name)] = tr
+    elif kind == "index" and sql == "":
+      auto = pending.get(schema.foldName(name)) ?: return malformed(name, "orphan index")
+      now indexes[
+        schema.foldName(name)
+      ] = schema.Index(
+        name: auto.name
+        table: auto.table
+        root: root
+        columns: auto.columns
+        colls: auto.colls
+        desc: auto.desc
+        unique: auto.unique
+        origin: auto.origin
+        where_node: auto.where_node
+        ast: auto.ast
+      )
+    elif kind == "index" and sql != "":
+      tree = parse.parse(sql)
+      if tree is parse.SyntaxError: return malformed(name, tree.message)
+      node = tree.kid(tree.root, 0)
+      table_name = tree.name(tree.kid(node, 1))
+      t = (
+        tables.get(schema.foldName(table_name))
+        ?: return malformed(name, f'no such table: ${table_name}')
+      )
+      ix = schema.indexFromCreate(tree, node, t, root, true)
+      if ix is schema.SchemaError: return malformed(name, ix.message)
+      if ix.where_node >= 0:
+        part = gen.checkPartial(t, tree, ix.where_node, true)
+        if part is gen.GenError: return malformed(name, part.message)
+      now indexes[schema.foldName(ix.name)] = schema.formatDesc(ix, format)
+  schema.Schema(
+    tables: tables
+    indexes: indexes
+    triggers: triggers
+    temp_tables: Map<str, schema.Table>()
+    cookie: bt.getMeta(1)
+    file_format: format
+  )
+
+fn malformed(name: str, why: str) -> EngineError:
+  EngineError(code: 11, message: f'malformed database schema (${name}) - ${why}')
+
+// A text value's text; "" for NULL or bytes that are not UTF-8.
+fn textOf(v: Value) -> str:
+  b = valueBytes(v)
+  t = b.text()
+  if t is str: return t
+  ""

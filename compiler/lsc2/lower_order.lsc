@@ -1,0 +1,434 @@
+// `Order` on the typed path:
+// `compare`, and `sorted`, `sortedWith` and `sortedBy`.
+//
+// `compare` gives -1, 0 or 1: an integer by its sign, a `bool` as 0 and
+// 1, a float by the total order (lower_floats.lsc), a `String` or `Bytes`
+// by its bytes and then its length (heap.lsc's `compare`), and a tuple or
+// a struct that derives `Order` by its parts left to right, the first
+// that differs deciding. A struct's own `compare` is called as a leaf.
+//
+// The sorts are the Rust lsc's stable bottom-up merge sort into a new buffer
+// that holds a reference to each element; the list sorted is not
+// changed. Each pass merges runs of `width` elements into a scratch
+// buffer, and copies it back. `sortedBy` first maps the list to its keys
+// (lower_closures.lsc's `mapped`), each evaluated once, and moves the
+// keys with the elements. Where places release (lower_frees.lsc), the
+// scratch buffers go after the sort, and the keys' buffer with what they
+// hold.
+
+import codegen
+
+// -1, 0 or 1 as the value of type `ty` at `a` comes before, is level with
+// or comes after the one at `b`.
+fn compareAt(
+  mut l: Lowering
+  facts: TypeFacts
+  ty: int
+  a: codegen.Operand
+  b: codegen.Operand
+) -> codegen.Operand | codegen.CodegenError:
+  t = facts.env.info(ty)
+  k = t.kind
+  mark = l.values
+  // A 128-bit integer by its words (lower_int128.lsc).
+  if isInt128Info(t):
+    return settle(mut l, mark, int128Order(mut l, facts, ty, a, b))
+  if k == "int" or k == "bool":
+    x = loadFrom(mut l, facts, a, 0, ty)
+    y = loadFrom(mut l, facts, b, 0, ty)
+    signed = k == "int" and t.signed
+    above = compared(mut l, if signed: ">" else: ">u", x, y)
+    below = compared(mut l, if signed: "<" else: "<u", x, y)
+    return settle(mut l, mark, computed(mut l, "-", above, below))
+  if k == "float":
+    x = loadFrom(mut l, facts, a, 0, ty)
+    y = loadFrom(mut l, facts, b, 0, ty)
+    return settle(mut l, mark, totalCompare(mut l, x, y, isWideFloat(facts, ty)))
+  if k == "String" or k == "Bytes":
+    x = stringPiece(mut l, a)
+    y = stringPiece(mut l, b)
+    v = now l.value()
+    now l.add(
+      codegen.Call(
+        dst: v
+        callee: l.helpers.add(compareHelper(), saturate)
+        args: [x.data, x.length, y.data, y.length]
+      )
+    )
+    return settle(mut l, mark, v)
+  if k == "adt":
+    if not facts.env.isDerivedMethod(ty, "compare"):
+      // A struct's own `compare`, or a generic struct's instance of it.
+      name = implementationName(facts, ty, "compare")
+      callee = l.functions.get(name) ?: return codegen.missing(f'`${name}`')
+      v = now l.value()
+      now l.add(codegen.Call(dst: v, callee: callee, args: [a, b]))
+      return settle(mut l, mark, v)
+  if k == "adt" or k == "tuple":
+    shape = facts.shapes.get(ty) ?: return codegen.missing(f'the layout of `${t.text}`')
+    result = now l.value()
+    now l.add(codegen.Copy(dst: result, src: lit(0)))
+    let i = 0
+    for part in shape.types:
+      turn = l.values
+      offset = shape.offsets.get(i) ?: 0
+      c = compareAt(mut l, facts, part, offsetOf(mut l, a, offset), offsetOf(mut l, b, offset))!
+      tied = compared(mut l, "==", result, lit(0))
+      now l.add(codegen.Select(dst: result, cond: tied, a: c, b: result))
+      now l.release(turn)
+      now i = i.add(1, saturate)
+    return settle(mut l, mark, result)
+  codegen.CodegenError(message: gapText(f'lsc2 has no `compare` of a `${t.text}` yet'))
+
+// Whether `a.compare(b)`, with no callee of the program's, of a receiver
+// of type `ty` is `lowerOrderMethod`'s: an integer, a bool, a String,
+// `Bytes`, a tuple, or a struct or an enum (`compareAt`). It reads both
+// operands and keeps neither, so `readsKid` (lower_frees.lsc) pins a new
+// one by this same test.
+fn ordersBuiltIn(facts: TypeFacts, ty: int) -> bool:
+  k = kindOf(facts, ty)
+  k == "int" or k == "bool" or k == "String" or k == "Bytes" or k == "tuple" or k == "adt"
+
+// `a.compare(b)` of a type whose `Order` is built in or derived; null for
+// another method, or for a struct's own `compare`, which is a call.
+fn lowerOrderMethod(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  if node.text != "compare" or node.kids.length() != 2: return null
+  if l.checked.callees.has(id): return null
+  receiver_id = node.kids.get(0) ?: -1
+  other_id = node.kids.get(1) ?: -1
+  ty = facts.types.get(receiver_id) ?: return null
+  if not ordersBuiltIn(facts, ty): return null
+  mark = l.values
+  operands = lowerOperands(mut l, f, [receiver_id, other_id])!
+  other_ty = typeOfNode(facts, l.nodes, other_id) ?: ty
+  other = coerce(mut l, facts, operands.get(1) ?: nothing(), other_ty, ty)!
+  a = addressOf(mut l, facts, operands.get(0) ?: nothing(), ty)
+  b = addressOf(mut l, facts, other, ty)
+  settle(mut l, mark, compareAt(mut l, facts, ty, a, b)!)
+
+// The 16 bytes of a new list of `length` elements of type `element`, a
+// copy of those in `source`, each holding a reference of its own.
+fn sortedCopy(
+  mut l: Lowering
+  facts: TypeFacts
+  source: codegen.Operand
+  length: codegen.Operand
+  element: int
+  list_ty: int
+) -> int:
+  size = sizeOf(facts, element)
+  bytes = computed(mut l, "*", length, lit(size))
+  buffer = now l.value()
+  now l.add(
+    codegen.Call(dst: buffer, callee: l.helpers.add(allocHelper(), saturate), args: [bytes])
+  )
+  now l.add(
+    codegen.CopyBytes(
+      to: computed(mut l, "+", buffer, lit(headerBytes()))
+      from: computed(mut l, "+", source, lit(headerBytes()))
+      bytes: bytes
+    )
+  )
+  now l.add(codegen.Store(addr: buffer, offset: 32, value: length, width: 8))
+  v = areaFor(mut l, facts, list_ty)
+  now l.add(codegen.Store(addr: v, offset: 0, value: buffer, width: 8))
+  now l.add(codegen.Store(addr: v, offset: 8, value: length, width: 8))
+  if holdsBuffer(facts, element):
+    retainCopies(mut l, facts, v, element, lit(0), lit(1), lit(0))
+    setDrops(mut l, facts, buffer, element)
+  v
+
+// A merge sort's buffer: its data, a scratch buffer's data of the same
+// size, and the size of each element.
+struct SortBuffer:
+  data: codegen.Operand
+  // A value of its own (`sortScratch` allocates into it).
+  scratch: int
+  size: int
+
+// `buffer`'s data, and a value that `sortMerge` allocates its scratch
+// buffer into only once it finds the list out of order (`sortScratch`), so
+// a list already in order allocates no scratch.
+fn sortBuffer(mut l: Lowering, buffer: codegen.Operand, size: int) -> SortBuffer:
+  data = computed(mut l, "+", buffer, lit(headerBytes()))
+  scratch = now l.value()
+  SortBuffer(data: data, scratch: scratch, size: size)
+
+// The scratch buffer of each of `buffers`, `length` elements of its size,
+// allocated into its `scratch` value, which then points past the header.
+fn sortScratch(mut l: Lowering, buffers: List<SortBuffer>, length: codegen.Operand):
+  for buffer in buffers:
+    mark = l.values
+    bytes = computed(mut l, "*", length, lit(buffer.size))
+    now l.add(
+      codegen.Call(
+        dst: buffer.scratch
+        callee: l.helpers.add(allocHelper(), saturate)
+        args: [bytes]
+      )
+    )
+    now l.add(codegen.Arith(dst: buffer.scratch, op: "+", a: buffer.scratch, b: lit(headerBytes())))
+    now l.release(mark)
+
+// How a merge sort orders two elements: by the `Order` of `ty`, of the
+// elements themselves or of their keys in `keys`, or by the comparator
+// closure whose code and environment are `code` and `environment`.
+struct SortOrder:
+  kind: str
+  ty: int
+  keys: codegen.Operand
+  code: codegen.Operand
+  environment: codegen.Operand
+  params: List<int>
+
+// 1 when element `left` of `buffers`' first sorts no later than element
+// `right`, by `order`.
+fn inOrder(
+  mut l: Lowering
+  facts: TypeFacts
+  buffers: List<SortBuffer>
+  order: SortOrder
+  left: codegen.Operand
+  right: codegen.Operand
+) -> codegen.Operand | codegen.CodegenError:
+  mark = l.values
+  first = buffers.get(0) ?: return codegen.missing("a sort's buffer")
+  if order.kind == "with":
+    mut passed: List<codegen.Operand> = [order.environment]
+    // The boxes that `coerce` makes of the two elements, which go once the
+    // comparator returns (lower_families.lsc, `releaseArgumentBoxes`).
+    mut boxes: List<ArgumentBox> = []
+    let i = 0
+    for index in [left, right]:
+      at = elementAt(mut l, computed(mut l, "-", first.data, lit(headerBytes())), index, first.size)
+      value = loadFrom(mut l, facts, at, 0, order.ty)
+      to = order.params.get(i) ?: order.ty
+      converted = coerce(mut l, facts, value, order.ty, to)!
+      if frees(l) and coercionBoxes(facts, order.ty, to):
+        now boxes.push(ArgumentBox(converted: converted, source: value, from: order.ty, to: to))
+      now passed.push(converted)
+      now i = i.add(1, saturate)
+    ordering = now l.value()
+    now l.add(codegen.CallAddr(dst: ordering, target: order.code, args: passed))
+    releaseArgumentBoxes(mut l, facts, boxes)
+    return settle(mut l, mark, compared(mut l, "<=", ordering, lit(0)))
+  data = if order.kind == "by": order.keys else: first.data
+  size = sizeOf(facts, order.ty)
+  base = computed(mut l, "-", data, lit(headerBytes()))
+  a = elementAt(mut l, base, left, size)
+  b = elementAt(mut l, base, right, size)
+  c = compareAt(mut l, facts, order.ty, a, b)!
+  settle(mut l, mark, compared(mut l, "<=", c, lit(0)))
+
+// The Rust lsc's `sort_merge`: a bottom-up merge sort over `buffers`, `length`
+// elements each, which move together. A tie takes the left run's element
+// first, so the sort is stable.
+fn sortMerge(
+  mut l: Lowering
+  facts: TypeFacts
+  buffers: List<SortBuffer>
+  length: codegen.Operand
+  order: SortOrder
+) -> null | codegen.CodegenError:
+  mark = l.values
+  width = now l.value()
+  base = now l.value()
+  left = now l.value()
+  right = now l.value()
+  output = now l.value()
+  selected = now l.value()
+  middle = now l.value()
+  end = now l.value()
+  now l.add(codegen.Copy(dst: width, src: lit(1)))
+  sweep = now l.fresh()
+  pair = now l.fresh()
+  merge = now l.fresh()
+  inspect_right = now l.fresh()
+  compare = now l.fresh()
+  take_left = now l.fresh()
+  take_right = now l.fresh()
+  store = now l.fresh()
+  pair_end = now l.fresh()
+  sweep_end = now l.fresh()
+  done = now l.fresh()
+  // Past the frees of the scratch buffers: where a list already in order
+  // goes, having allocated none.
+  finished = now l.fresh()
+  out_of_order = now l.fresh()
+  // A list already in order (each element no later than the next) is left
+  // as it is: one pass of `length - 1` compares in place of the merges'
+  // n log n, and on a list out of order the pass stops at the first pair
+  // that is. A folder's names from fs.list, sorted again by the program
+  // (an assort driver), paid every merge (Nov 25 2026).
+  scan = now l.fresh()
+  scanned = l.values
+  now l.add(codegen.Copy(dst: right, src: lit(1)))
+  now l.add(codegen.Place(label: scan))
+  now l.add(
+    codegen.Branch(cond: compared(mut l, "<u", right, length), label: finished, when: false)
+  )
+  now l.release(scanned)
+  now l.add(codegen.Arith(dst: left, op: "-", a: right, b: lit(1)))
+  in_order = inOrder(mut l, facts, buffers, order, left, right)!
+  now l.add(codegen.Branch(cond: in_order, label: out_of_order, when: false))
+  now l.release(scanned)
+  now l.add(codegen.Arith(dst: right, op: "+", a: right, b: lit(1)))
+  now l.add(codegen.Jump(label: scan))
+  now l.add(codegen.Place(label: out_of_order))
+  sortScratch(mut l, buffers, length)
+  now l.add(codegen.Place(label: sweep))
+  turn = l.values
+  now l.add(codegen.Branch(cond: compared(mut l, "<u", width, length), label: done, when: false))
+  now l.release(turn)
+  now l.add(codegen.Copy(dst: base, src: lit(0)))
+  now l.add(codegen.Place(label: pair))
+  now l.add(
+    codegen.Branch(cond: compared(mut l, "<u", base, length), label: sweep_end, when: false)
+  )
+  now l.release(turn)
+  // middle = min(base + width, length); end = min(middle + width, length)
+  now l.add(codegen.Arith(dst: middle, op: "+", a: base, b: width))
+  inside = compared(mut l, "<u", middle, length)
+  now l.add(codegen.Select(dst: middle, cond: inside, a: middle, b: length))
+  now l.add(codegen.Arith(dst: end, op: "+", a: middle, b: width))
+  now l.add(codegen.Compare(dst: inside, op: "<u", a: end, b: length))
+  now l.add(codegen.Select(dst: end, cond: inside, a: end, b: length))
+  now l.release(turn)
+  now l.add(codegen.Copy(dst: left, src: base))
+  now l.add(codegen.Copy(dst: right, src: middle))
+  now l.add(codegen.Copy(dst: output, src: base))
+  now l.add(codegen.Place(label: merge))
+  now l.add(codegen.Branch(cond: compared(mut l, "<u", output, end), label: pair_end, when: false))
+  now l.release(turn)
+  now l.add(
+    codegen.Branch(cond: compared(mut l, "<u", left, middle), label: take_right, when: false)
+  )
+  now l.release(turn)
+  now l.add(codegen.Place(label: inspect_right))
+  now l.add(codegen.Branch(cond: compared(mut l, "<u", right, end), label: take_left, when: false))
+  now l.release(turn)
+  now l.add(codegen.Place(label: compare))
+  ordered = inOrder(mut l, facts, buffers, order, left, right)!
+  now l.add(codegen.Branch(cond: ordered, label: take_right, when: false))
+  now l.release(turn)
+  now l.add(codegen.Place(label: take_left))
+  now l.add(codegen.Copy(dst: selected, src: left))
+  now l.add(codegen.Arith(dst: left, op: "+", a: left, b: lit(1)))
+  now l.add(codegen.Jump(label: store))
+  now l.add(codegen.Place(label: take_right))
+  now l.add(codegen.Copy(dst: selected, src: right))
+  now l.add(codegen.Arith(dst: right, op: "+", a: right, b: lit(1)))
+  now l.add(codegen.Place(label: store))
+  for buffer in buffers:
+    from = elementAt(
+      mut l
+      computed(mut l, "-", buffer.data, lit(headerBytes()))
+      selected
+      buffer.size
+    )
+    to = elementAt(
+      mut l
+      computed(mut l, "-", buffer.scratch, lit(headerBytes()))
+      output
+      buffer.size
+    )
+    now l.add(codegen.CopyBytes(to: to, from: from, bytes: lit(buffer.size)))
+    now l.release(turn)
+  now l.add(codegen.Arith(dst: output, op: "+", a: output, b: lit(1)))
+  now l.add(codegen.Jump(label: merge))
+  now l.add(codegen.Place(label: pair_end))
+  now l.add(codegen.Copy(dst: base, src: end))
+  now l.add(codegen.Jump(label: pair))
+  now l.add(codegen.Place(label: sweep_end))
+  for buffer in buffers:
+    bytes = computed(mut l, "*", length, lit(buffer.size))
+    now l.add(codegen.CopyBytes(to: buffer.data, from: buffer.scratch, bytes: bytes))
+    now l.release(turn)
+  now l.add(codegen.Arith(dst: width, op: "*", a: width, b: lit(2)))
+  now l.add(codegen.Jump(label: sweep))
+  now l.add(codegen.Place(label: done))
+  if frees(l):
+    for buffer in buffers:
+      releaseBuffer(mut l, computed(mut l, "-", buffer.scratch, lit(headerBytes())))
+  now l.add(codegen.Place(label: finished))
+  now l.release(mark)
+  null
+
+// `xs.sorted()`, `xs.sortedWith(cmp)` and `xs.sortedBy(key)`: a sorted copy of
+// the list; null for another method. The list is evaluated first, then the
+// closure.
+fn lowerSort(
+  mut l: Lowering
+  f: Frame
+  facts: TypeFacts
+  id: int
+  node: Node
+) -> codegen.Operand | codegen.CodegenError | null:
+  m = node.text
+  arity = node.kids.length().sub(1, saturate)
+  sorted = m == "sorted" and arity == 0
+  compared = m == "sortedWith" and arity == 1
+  by = m == "sortedBy" and arity == 1
+  if not sorted and not compared and not by: return null
+  if l.checked.callees.has(id): return null
+  list_id = node.kids.get(0) ?: -1
+  list_ty = facts.types.get(list_id) ?: return null
+  if kindOf(facts, list_ty) != "List": return null
+  element = listElementOf(facts, list_ty)
+  ty = facts.types.get(id) ?: list_ty
+  mark = l.values
+  list = lowerNode(mut l, f, list_id)!
+  let order = SortOrder(
+    kind: "sorted"
+    ty: element
+    keys: nothing()
+    code: nothing()
+    environment: nothing()
+    params: []
+  )
+  let keys_buffer: codegen.Operand = nothing()
+  let key = element
+  if compared or by:
+    closure_id = node.kids.get(1) ?: -1
+    closure_ty = facts.types.get(closure_id) ?: tyNever()
+    frame = frameOfClosure(facts, closure_ty)!
+    closure = lowerNode(mut l, f, closure_id)!
+    if by:
+      now key = frame.result
+      now keys_buffer = mapped(mut l, facts, list, closure, element, key, frame)!
+      now order = SortOrder(...order, kind: "by", ty: key)
+    else:
+      code = now l.value()
+      environment = now l.value()
+      now l.add(codegen.Load(dst: code, addr: closure, offset: 0, width: 8, signed: false))
+      now l.add(codegen.Load(dst: environment, addr: closure, offset: 8, width: 8, signed: false))
+      now order = SortOrder(
+        ...order
+        kind: "with"
+        code: code
+        environment: environment
+        params: frame.params
+      )
+  source = now l.value()
+  length = now l.value()
+  now l.add(codegen.Load(dst: source, addr: list, offset: 0, width: 8, signed: false))
+  now l.add(codegen.Load(dst: length, addr: list, offset: 8, width: 8, signed: false))
+  v = sortedCopy(mut l, facts, source, length, element, ty)
+  buffer = now l.value()
+  now l.add(codegen.Load(dst: buffer, addr: v, offset: 0, width: 8, signed: false))
+  mut buffers = [sortBuffer(mut l, buffer, sizeOf(facts, element))]
+  if by:
+    keys = sortBuffer(mut l, keys_buffer, sizeOf(facts, key))
+    now buffers.push(keys)
+    now order = SortOrder(...order, keys: keys.data)
+  sortMerge(mut l, facts, buffers, length, order)!
+  // The keys with what they hold (`sortMerge` frees the scratch buffers).
+  if frees(l) and by:
+    releaseBuffer(mut l, keys_buffer)
+  settle(mut l, mark, v)

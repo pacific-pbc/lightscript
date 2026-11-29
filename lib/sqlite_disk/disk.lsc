@@ -1,0 +1,1021 @@
+// disk: a database file and its rollback journal on a real file system,
+// over lightscript's FileHandle (docs/file-layer.md, "os"). It is a
+// package of its own because it needs `fs`, and a package's capabilities
+// must be used by every program that imports it: `lsc/sqlite` stays
+// pure, so a program with only in-memory databases grants it nothing.
+// Until lightscript's native FileHandle lands, it runs on `--target node`
+// only (lightscript docs/file-handle.md, "Native").
+import sqlite/api
+import sqlite/btree
+import sqlite/os
+import sqlite/pager
+
+// SQLite's open flags (sqlite3.h).
+pub fn openReadOnly() -> int:
+  0x1
+
+pub fn openReadWrite() -> int:
+  0x2
+
+pub fn openCreate() -> int:
+  0x4
+
+pub fn openNoFollow() -> int:
+  0x1000000
+
+// SQLITE_OPEN_WAL's bit, which SQLite gives only to the VFS. Here it asks
+// openFiles for path + "-wal" though the database is not in WAL mode, so
+// that `PRAGMA journal_mode=WAL` can be set (OpenOptions.wal).
+pub fn openWal() -> int:
+  0x80000
+
+// A database file, its journal and its -wal file, as `openFiles` gives
+// them. A read-only database whose journal is missing has an empty
+// in-memory journal instead, which is never hot. One whose journal is
+// there but does not open has an Unopened journal, which is hot over a
+// database that is not empty.
+pub struct Files:
+  db: UnixFile
+  journal: os.File
+  // path + "-wal" when has_log; otherwise an empty in-memory file.
+  log: os.File
+  has_log: bool
+  // Opened read-only: asked for, or a read-write open the file system
+  // refused (unixOpen's fallback). The pager's read_only option.
+  read_only: bool
+  // The -wal opened read-only, where read-write was refused (openLog):
+  // sqlite3WalOpen's WAL_RDONLY.
+  log_read_only: bool
+  // The database file was made by this open: disk.vacuumInto removes an
+  // empty one when the copy fails.
+  db_created: bool
+  // The journal was made by this open. One that was there already may be
+  // another connection's, so only a journal made here may be removed.
+  journal_created: bool
+  // The same for the -wal.
+  log_created: bool
+
+// One open file, os_unix.c's unixFile over a FileHandle. Its lock level is
+// its own, for one connection per file in a process. With the lock
+// registry, openDatabase wraps it in an os.SharedFile, which takes the
+// locks instead (docs/file-layer.md, "The lock registry").
+pub struct UnixFile impl os.File:
+  h: FileHandle
+  mut level: int in 0..4
+
+  // unixRead: n bytes, the part past the end of the file zero-filled,
+  // which is SQLITE_IOERR_SHORT_READ.
+  fn read(mut self, offset: int, n: int) -> os.Read | os.Rc:
+    if offset < 0 or n < 0: return os.Rc(code: 266)
+    got <= self.h.readAt(offset, n)
+    if got is IoError: return os.Rc(code: ioCode(got, 266))
+    if got.length() >= n: return os.Read(data: got, short: false)
+    mut out = got
+    while out.length() < n:
+      now out.push(uint8(0))
+    os.Read(data: out, short: true)
+
+  fn write(mut self, offset: int, data: Bytes) -> null | os.Rc:
+    if offset < 0: return os.Rc(code: 778)
+    w <= self.h.writeAt(offset, data)
+    if w is IoError: return os.Rc(code: ioCode(w, 778))
+    null
+
+  fn truncate(mut self, size: int) -> null | os.Rc:
+    if size < 0: return os.Rc(code: 1546)
+    t <= self.h.truncate(size)
+    if t is IoError: return os.Rc(code: ioCode(t, 1546))
+    null
+
+  // unixSync: SQLITE_SYNC_FULL is F_FULLFSYNC on macOS.
+  fn sync(mut self, flags: int) -> null | os.Rc:
+    full = flags.bitAnd(0xf) == os.syncFull()
+    s <= self.h.sync(full: full)
+    if s is IoError: return os.Rc(code: ioCode(s, 1034))
+    null
+
+  fn size(mut self) -> int | os.Rc:
+    s <= self.h.size()
+    if s is IoError: return os.Rc(code: ioCode(s, 1802))
+    s
+
+  fn lock(mut self, level: int) -> null | os.Rc:
+    mut locks = HandleLocks(h: self.h)
+    got = os.posixLock(mut locks, self.level, level)
+    if got is os.LockFailure:
+      now self.level = got.level.max(0).min(4)
+      return got.rc
+    now self.level = got.max(0).min(4)
+    null
+
+  fn unlock(mut self, level: int) -> null | os.Rc:
+    mut locks = HandleLocks(h: self.h)
+    got = os.posixUnlock(mut locks, self.level, level)
+    if got is os.LockFailure:
+      now self.level = got.level.max(0).min(4)
+      return got.rc
+    now self.level = got.max(0).min(4)
+    null
+
+  // unixCheckReservedLock. A FileHandle has no F_GETLK, so this tries a
+  // read lock on RESERVED_BYTE and drops it again, as winCheckReservedLock
+  // does: only a write lock there, which is another process's RESERVED,
+  // refuses it. The probe can make that process's own RESERVED attempt
+  // see SQLITE_BUSY for its moment, which its busy handler retries.
+  fn checkReservedLock(mut self) -> bool | os.Rc:
+    if self.level > os.sharedLock(): return true
+    got <= self.h.lock(os.reservedByte(), 1, shared: true)
+    if got is IoError: return os.Rc(code: 3594)
+    if not got: return true
+    u <= self.h.unlock(os.reservedByte(), 1)
+    if u is IoError: return os.Rc(code: 3594)
+    false
+
+  fn sectorSize(self) -> int:
+    os.defaultSectorSize()
+
+  // SQLITE_POWERSAFE_OVERWRITE is on by default in unix builds.
+  fn characteristics(self) -> int:
+    os.iocapPowersafeOverwrite()
+
+  // unixClose: the locks go first.
+  fn close(mut self):
+    if self.level > os.noLock(): u = now self.unlock(os.noLock())
+    now self.h.close()
+
+// The byte-range locks of one FileHandle, for posixLock and posixUnlock.
+struct HandleLocks impl os.RangeLocks:
+  h: FileHandle
+
+  fn lockRange(mut self, start: int, length: int, shared: bool) -> bool | os.Rc:
+    got <= self.h.lock(start, length, shared: shared)
+    if got is IoError: return os.Rc(code: 3850)
+    got
+
+  fn unlockRange(mut self, start: int, length: int) -> null | os.Rc:
+    u <= self.h.unlock(start, length)
+    if u is IoError: return os.Rc(code: 2058)
+    null
+
+// Whether a connection's -shm and -wal handles still have their names
+// (os.ShmNames): unlinked once another process's last close removed them.
+// A handle whose check fails counts as unlinked. openDatabase sends on
+// `opened` once its own check after the first read has passed; from then
+// on a refusal is SQLITE_CANTOPEN, before it SQLITE_BUSY, which the open
+// retries.
+struct HandleNames impl os.ShmNames:
+  shm: FileHandle
+  wal: FileHandle | null
+  opened: Channel<bool>
+  mut done: bool
+
+  fn refusal(mut self) -> int:
+    if not self.done:
+      got <= self.opened.tryReceive()
+      if got is bool: now self.done = true
+    s <= self.shm.linked()
+    let named = s is bool and s
+    w = self.wal
+    if named and w is FileHandle:
+      l <= w.linked()
+      now named = l is bool and l
+    if named: return 0
+    if self.done: 14 else: 5
+
+// A journal that exists but does not open: a directory, a link, or a file
+// this process can't read. Every call gives SQLITE_CANTOPEN, so the
+// pager's hasHotJournal takes it as hot, as pager.c does when it can't
+// open the journal to read its first byte.
+struct Unopened impl os.File:
+  fn read(mut self, offset: int, n: int) -> os.Read | os.Rc:
+    os.Rc(code: 14)
+
+  fn write(mut self, offset: int, data: Bytes) -> null | os.Rc:
+    os.Rc(code: 14)
+
+  fn truncate(mut self, size: int) -> null | os.Rc:
+    os.Rc(code: 14)
+
+  fn sync(mut self, flags: int) -> null | os.Rc:
+    os.Rc(code: 14)
+
+  fn size(mut self) -> int | os.Rc:
+    os.Rc(code: 14)
+
+  fn lock(mut self, level: int) -> null | os.Rc:
+    os.Rc(code: 14)
+
+  fn unlock(mut self, level: int) -> null | os.Rc:
+    null
+
+  fn checkReservedLock(mut self) -> bool | os.Rc:
+    false
+
+  fn sectorSize(self) -> int:
+    os.defaultSectorSize()
+
+  fn characteristics(self) -> int:
+    0
+
+  fn close(mut self):
+    return
+
+// An IoError as SQLite's code for the operation: SQLITE_IOERR_NOMEM for a
+// result the memory budget refused, the operation's own code otherwise.
+fn ioCode(e: IoError, code: int) -> int:
+  if e.message == "out of memory budget": return 3082
+  code
+
+// fs.open, with its options written out, as the checker requires.
+fn handleOf[fs](path: str, write: bool, create: bool, no_follow: bool) -> FileHandle | IoError:
+  if not write:
+    r <= fs.open(path, write: false, create: false, noFollow: no_follow)
+    return r
+  if create:
+    r <= fs.open(path, write: true, create: true, noFollow: no_follow)
+    return r
+  r <= fs.open(path, write: true, create: false, noFollow: no_follow)
+  r
+
+// A path that exists: opened as asked, else created. created says which.
+struct Opened:
+  h: FileHandle
+  created: bool
+
+fn openOrCreate[fs](path: str, create: bool, no_follow: bool) -> Opened | IoError:
+  first <= handleOf(path, true, false, no_follow)
+  if first is FileHandle: return Opened(h: first, created: false)
+  if not create or first.message != "not found": return first
+  made <= handleOf(path, true, true, no_follow)
+  if made is IoError: return made
+  Opened(h: made, created: true)
+
+// The directory holding path, for fs.syncDir.
+fn directoryOf(path: str) -> str:
+  at = path.lastIndexOf("/")
+  if at is null: return "."
+  if at == 0: return "/"
+  path.slice(0, at) ?: "."
+
+// path + "-wal", as Files holds it.
+struct Log:
+  file: os.File
+  has: bool
+  created: bool
+  // Opened read-only, where read-write was refused.
+  read_only: bool
+
+fn noLog() -> Log:
+  Log(file: os.memFile() as os.File, has: false, created: false, read_only: false)
+
+// path + "-wal": opened if it is there, as pagerOpenWalIfPresent finds it,
+// read-write for every connection, as sqlite3WalOpen opens it (wal.c
+// 1757). Where that is refused, any connection falls back to read-only, as
+// unixOpen does (os_unix.c 6685-6700), and Log.read_only says so: the Wal
+// then refuses checkpoints and writes (WAL_RDONLY). A 0-byte one that
+// opens only read-only takes the database's mode first, as robust_open
+// gives it (fitLog). A directory there is SQLITE_CANTOPEN (14), as is a
+// -wal that opens in neither mode. One beside an empty database is stale,
+// and removed first (dropStale).
+// Otherwise, created if the database's header says WAL (bytes 18 and 19
+// are 2), where SQLite creates it at the first read, or if `want` asks
+// (openWal); else none. A read-only connection creates it too, as
+// sqlite3WalOpen opens it READWRITE|CREATE for every connection, so that
+// every connection here reads one -wal. Where the directory refuses
+// (EACCES), in either mode, that is SQLITE_READONLY_DIRECTORY (1544), which
+// SQLite gives at the first read (os_unix.c 6680-6684); another error is
+// SQLITE_CANTOPEN (14). A link at its path is never followed.
+fn openLog[fs](path: str, mut db: UnixFile, want: bool) -> Log | os.Rc:
+  log_path = path + "-wal"
+  stale <= dropStale(log_path, mut db)
+  if stale is os.Rc: return stale
+  found <= handleOf(log_path, true, false, true)
+  if found is FileHandle:
+    mode <= dbMode(db.h)
+    if mode is int: await fitEmpty(log_path, found, mode)
+    return Log(
+      file: UnixFile(h: found, level: 0) as os.File
+      has: true
+      created: false
+      read_only: false
+    )
+  if found.message != "not found":
+    if found.message == "is a directory": return os.Rc(code: 14)
+    again <= handleOf(log_path, false, false, true)
+    if again is IoError: return os.Rc(code: 14)
+    mode <= dbMode(db.h)
+    if mode is os.Rc: return mode
+    fit <= fitLog(log_path, again, mode)
+    if fit is FileHandle:
+      mut a = UnixFile(h: again, level: 0)
+      now a.close()
+      return Log(
+        file: UnixFile(h: fit, level: 0) as os.File
+        has: true
+        created: false
+        read_only: false
+      )
+    return Log(
+      file: UnixFile(h: again, level: 0) as os.File
+      has: true
+      created: false
+      read_only: true
+    )
+  let make = want
+  if not make:
+    hdr <= now db.read(0, 20)
+    if hdr is os.Read:
+      now make = (
+        (hdr.data.get(18) ?: uint8(0)) == uint8(2)
+        and (hdr.data.get(19) ?: uint8(0)) == uint8(2)
+      )
+  if not make: return noLog()
+  mode <= dbMode(db.h)
+  if mode is os.Rc: return mode
+  made <= openCompanion(log_path, mode)
+  if made is IoError: return os.Rc(code: if made.message == "permission denied": 1544 else: 14)
+  Log(
+    file: UnixFile(h: made.h, level: 0) as os.File
+    has: true
+    created: made.created
+    read_only: false
+  )
+
+// pagerOpenWalIfPresent (pager.c 3404-3410): a -wal beside an empty
+// database is stale, so SQLite deletes it, and a failed unlink is
+// SQLITE_IOERR_DELETE (2570), as for a directory there. A 0-byte file is
+// not there to SQLite (unixAccess, os_unix.c 6891-6894), and is kept: it
+// may be another connection's empty -wal (openWal). A link is kept too.
+// The -wal is looked at before the database: frames reach a -wal only
+// after page 1 reaches the database (journal_mode=WAL writes it), so a live
+// -wal is never seen here beside an empty database.
+fn dropStale[fs](log_path: str, mut db: UnixFile) -> null | os.Rc:
+  i <= fs.info(log_path)
+  if i is IoError or i.kind == "link" or (i.kind == "file" and i.size == 0): return null
+  n <= now db.size()
+  if n is os.Rc: return n
+  if n > 0: return null
+  gone <= fs.remove(log_path)
+  if gone is IoError and gone.message != "not found": return os.Rc(code: 2570)
+  null
+
+// findCreateFileMode and robust_open (os_unix.c): a journal or -wal takes
+// the database's permission bits. One this open creates is created with
+// them, never at fs.open's 0644 less the umask first, so no other local
+// user can open it in between and keep a handle to the old pages a journal
+// holds or the new pages a -wal holds (both are kept, never deleted); one
+// that is there and empty with other bits gets the database's, as
+// robust_open fchmods it on every open, which also fixes those an earlier
+// lsc/sqlite_disk made at 0644. The bits come from the database's open
+// handle (fstat), so a database reached through a link gives its own. A
+// database whose bits can't be read refuses the open, SQLITE_IOERR_FSTAT
+// (1802), as findCreateFileMode does. A chmod that fails leaves the file as
+// it is and the open goes on, as robust_open ignores a failed fchmod.
+// SQLite also gives companions the database's owner when it runs as root;
+// this does not chown, so one root creates stays root's.
+fn dbMode(h: FileHandle) -> int | os.Rc:
+  info <= h.info()
+  if info is IoError: return os.Rc(code: 1802)
+  info.mode.bitAnd(0o777)
+
+// The companion at `path` (a journal or -wal), opened read-write, never
+// through a link: created with `mode` where it is missing, else given
+// `mode` where it is empty and has other bits (`dbMode`).
+fn openCompanion[fs](path: str, mode: int) -> Opened | IoError:
+  first <= handleOf(path, true, false, true)
+  if first is FileHandle:
+    await fitEmpty(path, first, mode)
+    return Opened(h: first, created: false)
+  if first.message != "not found": return first
+  made <= fs.writeBytes(path, Bytes.withCapacity(0), createNew: true, mode: mode.bitOr(0o600))
+  created = made is null
+  if made is IoError and not made.message.contains("exists"): return made
+  opened <= handleOf(path, true, false, true)
+  if opened is IoError: return opened
+  // Created with the owner's read and write added, so this open gets a
+  // read-write handle, as open(O_CREAT) gives its creator; now the
+  // database's exact bits.
+  if created:
+    _ <= fs.chmod(path, mode: mode)
+  else:
+    await fitEmpty(path, opened, mode)
+  Opened(h: opened, created: created)
+
+// robust_open's fchmod: an empty companion with bits other than `mode`
+// gets `mode`.
+fn fitEmpty[fs](path: str, h: FileHandle, mode: int):
+  info <= h.info()
+  if info is IoError or info.size != 0 or info.mode.bitAnd(0o777) == mode: return
+  _ <= fs.chmod(path, mode: mode)
+
+// robust_open (os_unix.c 857-866): a 0-byte file it opens with a mode
+// other than the database's (findCreateFileMode) is given that mode. So a
+// 0-byte -wal that was refused read-write, such as one the engine left
+// empty at 0444, opens read-write again here. SQLite's own open of it
+// stays read-only, and its next open is read-write (strace of the 3.54.0
+// shell, 11:19 UTC Oct 13 2026). `mode` is the database's (dbMode, from its
+// open handle, so a database reached through a link gives its own, as
+// findCreateFileMode's stat follows it). Null where the -wal keeps its mode.
+fn fitLog[fs](log_path: str, h: FileHandle, mode: int) -> FileHandle | null:
+  li <= h.info()
+  if li is IoError or li.size != 0 or li.mode.bitAnd(0o777) == mode: return null
+  c <= fs.chmod(log_path, mode: mode)
+  if c is IoError: return null
+  rw <= handleOf(log_path, true, false, true)
+  if rw is IoError: return null
+  rw
+
+// The database file at path, its journal, path + "-journal", and its
+// -wal file, with SQLite's open flags (SQLITE_OPEN_READONLY or _READWRITE,
+// and _CREATE and _NOFOLLOW), and openWal. The journal is opened, or
+// created, now, and kept: it is truncated at each commit, never deleted
+// (journal_mode=TRUNCATE). The -wal is opened as openLog says, and kept:
+// out of WAL mode it is cut to nothing, never deleted (docs/wal.md). A
+// link at the journal's or the -wal's path is never followed. If any file
+// is created, the directory is synced once, so that the names last. As
+// unixSync does, a directory that can't be synced is not an error: some
+// systems can't.
+//
+// As unixOpen does, a read-write open the file system refuses is tried
+// again read-only, and Files.read_only says so. A read-only database
+// opens its journal read-only if it is there, and its -wal as openLog
+// says: read-write, else read-only (Files.log_read_only), for every
+// connection. If the journal can't be opened for writing, the database is
+// opened read-only too. SQLite would open that database read-write and
+// fail its first write with SQLITE_CANTOPEN; here the first write is
+// SQLITE_READONLY.
+//
+// SQLITE_CANTOPEN (14) for a database that can't be opened, or a -wal
+// that is there and opens in neither mode, and SQLITE_CANTOPEN_SYMLINK
+// (1550) for a link at the database's path under _NOFOLLOW. SQLite also
+// refuses a link on the way to it (unixFullPathname); the FileHandle
+// resolves those, so they are followed here.
+pub fn openFiles[fs](path: str, flags: int) -> Files | os.Rc:
+  no_follow = flags.bitAnd(openNoFollow()) != 0
+  want_log = flags.bitAnd(openWal()) != 0
+  journal_path = path + "-journal"
+  if flags.bitAnd(openReadWrite()) != 0:
+    create = flags.bitAnd(openCreate()) != 0
+    db <= openOrCreate(path, create, no_follow)
+    if db is Opened:
+      mode <= dbMode(db.h)
+      if mode is os.Rc:
+        mut dc = UnixFile(h: db.h, level: 0)
+        now dc.close()
+        return mode
+      j <= openCompanion(journal_path, mode)
+      if j is Opened:
+        mut df = UnixFile(h: db.h, level: 0)
+        lg <= openLog(path, mut df, want_log)
+        if lg is os.Rc:
+          mut jf = UnixFile(h: j.h, level: 0)
+          now jf.close()
+          now df.close()
+          return lg
+        if db.created or j.created or lg.created: s <= fs.syncDir(directoryOf(path))
+        return Files(
+          db: df
+          journal: UnixFile(h: j.h, level: 0) as os.File
+          log: lg.file
+          has_log: lg.has
+          read_only: false
+          log_read_only: lg.read_only
+          db_created: db.created
+          journal_created: j.created
+          log_created: lg.created
+        )
+      mut a = UnixFile(h: db.h, level: 0)
+      now a.close()
+    elif db.message == "is a symbolic link":
+      return os.Rc(code: 1550)
+    elif db.message == "is a directory" or db.message == "not found":
+      return os.Rc(code: 14)
+  ro <= handleOf(path, false, false, no_follow)
+  if ro is IoError:
+    if ro.message == "is a symbolic link": return os.Rc(code: 1550)
+    return os.Rc(code: 14)
+  mut rf = UnixFile(h: ro, level: 0)
+  rl <= openLog(path, mut rf, false)
+  if rl is os.Rc:
+    now rf.close()
+    return rl
+  jr <= handleOf(journal_path, false, false, true)
+  if jr is FileHandle:
+    return Files(
+      db: rf
+      journal: UnixFile(h: jr, level: 0) as os.File
+      log: rl.file
+      has_log: rl.has
+      read_only: true
+      log_read_only: rl.read_only
+      db_created: false
+      journal_created: false
+      log_created: rl.created
+    )
+  // No journal: an empty one in memory. One that is there but does not
+  // open: Unopened, which the pager takes as hot.
+  journal = if jr.message == "not found": os.memFile() as os.File else: Unopened() as os.File
+  Files(
+    db: rf
+    journal: journal
+    log: rl.file
+    has_log: rl.has
+    read_only: true
+    log_read_only: rl.read_only
+    db_created: false
+    journal_created: false
+    log_created: rl.created
+  )
+
+// How openDatabase opens a file: sqlite3_open_v2's flags. A struct has no
+// field defaults, so options() gives them, and a caller sets fields on a
+// `mut` binding: `mut o = disk.options()`, then `now o.read_only = true`.
+// A field added later breaks no caller (docs/api.md, "Files").
+pub struct OpenOptions:
+  // SQLITE_OPEN_READONLY; otherwise SQLITE_OPEN_READWRITE, which falls
+  // back to read-only where the file system refuses writing.
+  mut read_only: bool
+  // SQLITE_OPEN_CREATE: a missing file is created. Read-write only.
+  mut create: bool
+  // SQLITE_OPEN_NOFOLLOW: a symbolic link at the path is refused.
+  mut no_follow: bool
+  // Ours (openWal): open, or create, path + "-wal" now, so that
+  // `PRAGMA journal_mode=WAL` can be set. Without it, a database not in WAL
+  // mode keeps its rollback journal, and `journal_mode=WAL` gives the mode
+  // it has. A database in WAL mode opens its -wal either way.
+  mut wal: bool
+  // The process's lock registry (registry.table), or null for none. Every
+  // connection to a file in one process must name the same one, as
+  // SQLite's connections share one unixInodeInfo; with none, two
+  // connections here to one file do not exclude each other.
+  mut locks: os.LockTable | null
+  // What the busy handler sleeps with (busy_timeout): an
+  // os.ChannelSleeper to a task the caller started with
+  // registry.sleepLoop, one per connection. The connection closes it at
+  // its close, and the open does if it fails; the caller then waits for
+  // the task. With none, a lock that is not granted is SQLITE_BUSY at
+  // once, whatever the timeout.
+  mut sleeper: os.Sleeper | null
+  // Ours, as SQLite's `readonly_shm` is a URI parameter: a read-only
+  // connection, with `locks`, that joins another process's wal-index
+  // through the real -shm, as `sqlite3 -readonly` does: the database
+  // read-only, the -shm read-write, SQLite's own protocol over it. For
+  // reading a WAL database a live program writes, such as Mail's Envelope
+  // Index. Where a read-write connection here already holds the file's
+  // in-process index, it joins that instead; a read-only connection here
+  // with an unpinned in-process index makes the open SQLITE_BUSY until it
+  // closes. A read-only connection without the option joins the real -shm
+  // where this process already has it, if it has a sleeper; without one,
+  // the open is SQLITE_MISUSE.
+  mut shared_index: bool
+  // Ours: how long, in ms, a shared_index open that meets SQLITE_BUSY
+  // tries again (os.busyDelay's steps), 5000 by default; 0 or less tries
+  // once. A connection's busy_timeout can only be set by PRAGMA after the
+  // open, so a caller with a shorter limit for its first read gives it
+  // here.
+  mut open_busy_ms: int
+  // A test seam: wraps the connection's Shm (os.ShmWrap), for tests that
+  // act between the Wal's calls (lib/sqlite/tests/xproc_test). Null in
+  // every other open.
+  mut shm_wrap: os.ShmWrap | null
+  // Whether triggers fire (SQLITE_DBCONFIG_ENABLE_TRIGGER). False by default,
+  // unlike SQLite's default: a trigger planted in a file from elsewhere must
+  // not run on our first write, so a caller opts in for a database it made
+  // itself: `mut o = disk.options()`, then `now o.triggers = true`. With
+  // false, an INSERT, UPDATE or DELETE on a table that has a trigger the
+  // statement would fire is refused ("triggers are not supported yet:
+  // name") and no trigger runs, as before triggers fired. Reads are not
+  // affected (docs/api.md, "Triggers").
+  mut triggers: bool
+
+// sqlite3_open's defaults: read-write, created if missing, links followed.
+pub fn options() -> OpenOptions:
+  OpenOptions(
+    read_only: false
+    create: true
+    no_follow: false
+    wal: false
+    locks: null
+    sleeper: null
+    shared_index: false
+    open_busy_ms: 5000
+    shm_wrap: null
+    triggers: false
+  )
+
+// Whether an open joins the real -shm: `shared_index`, read-only or
+// read-write.
+fn joinsShm(o: OpenOptions) -> bool:
+  o.shared_index
+
+// sqlite3_open_v2 on a file: the database at `path`, with its journal at
+// path + "-journal" and its -wal file (openFiles), its pager
+// (synchronous=FULL, a cache of 500 pages, SQLite's 2000 KiB at 4096-byte
+// pages) and its paged Btree, under an api.Database. The schema is read
+// now, so a file that is not a database is NotADatabase here, where SQLite
+// would say so at the first statement. The Database carries the files'
+// authority, so its calls list no capability. It is not named `open`,
+// because a module's own `open` would hide `fs.open` in this module.
+// random() and randomblob() are seeded from the OS (randomSeed), so each
+// connection gives its own sequence. A sleeper in `o` goes to the
+// connection, which closes it at its close; a failed open closes it here.
+//
+// SQLite seeds the journal's nonce from sqlite3_randomness. Here the seed
+// comes from the path and the file's size, and the pager varies it per
+// transaction. The nonce guards against stale
+// records after a crash; here none can lie in the counted range, since a
+// journal is truncated at each commit and its record count is written only
+// after its records are synced (docs/file-layer.md, "pager", item 3).
+pub fn openDatabase[fs, random](path: str, o: OpenOptions) -> api.Database | api.SqlError:
+  first <= openFiled(path, o)
+  let d = first
+  // A shared_index open meets another process's first connection: the
+  // moment between its DMS write lock and its step down after the truncate
+  // (SQLITE_BUSY), or its recovery (SQLITE_BUSY_RECOVERY). As SQLite's busy
+  // handler does for a reader, the open is tried again, sleeping as
+  // sqliteDefaultBusyCallback does, for up to 5 seconds, or o.open_busy_ms.
+  // The bound: a truncate or a recovery takes milliseconds, so 5 s spent
+  // means something else holds the file, and the caller gets the
+  // SQLITE_BUSY (or BUSY_RECOVERY) to retry or report, with its sleeper
+  // closed, as any failed open leaves it. The bound is the option, as the
+  // connection's busy_timeout can only be set by PRAGMA after the open.
+  let tries = 0
+  while joinsShm(o) and d is api.SqlError and isBusy(api.errorCode(d)):
+    pause = os.busyDelay(tries, o.open_busy_ms)
+    s0 = o.sleeper
+    if pause <= 0 or not (s0 is os.Sleeper): break
+    mut z0 = s0
+    slept = now z0.sleep(pause)
+    if not slept: break
+    now tries = tries.add(1, saturate)
+    again <= openFiled(path, o)
+    now d = again
+  if d is api.SqlError:
+    s = o.sleeper
+    if s is os.Sleeper:
+      mut z = s
+      now z.close()
+  d
+
+fn openFiled[fs, random](path: str, o: OpenOptions) -> api.Database | api.SqlError:
+  // Joining the real -shm needs the registry and a sleeper: wal.c's retry
+  // sleeps against another process (Wal.beginReadSleeping). Without them,
+  // SQLITE_MISUSE. A read-write connection may join too.
+  joins = joinsShm(o)
+  if joins and (o.locks == null or o.sleeper == null): return api.errorOf(21, api.errorText(21))
+  // The seed is drawn before any file opens, so a failed draw
+  // (SQLITE_IOERR) leaves nothing open.
+  seed <= randomSeed()
+  if seed is IoError: return api.errorOf(10, api.errorText(10))
+  let flags = if o.read_only: openReadOnly() else: openReadWrite()
+  if not o.read_only and o.create: now flags = flags.bitOr(openCreate())
+  if o.no_follow: now flags = flags.bitOr(openNoFollow())
+  if o.wal: now flags = flags.bitOr(openWal())
+  table = o.locks
+  let before = ""
+  if table is os.LockTable:
+    k <= keyBefore(path, o.no_follow)
+    if k is os.Rc: return api.errorOf(k.code, api.errorText(k.code))
+    now before = k
+  files <= openFiles(path, flags)
+  if files is os.Rc: return api.errorOf(files.code, api.errorText(files.code))
+  mut db_file = files.db
+  size <= now db_file.size()
+  n = if size is int: size else: 0
+  opts = pager.Options(
+    memory: false
+    no_sync: false
+    full_sync: true
+    seed: seedOf(path, n)
+    cache_pages: 500
+    omit_journal: false
+    read_only: files.read_only
+  )
+  let main = db_file as os.File
+  // With the registry, the process's wal-index for the file, so that its
+  // connections here share WAL mode (docs/wal.md, "The shared index").
+  let shm = os.NoShm() as os.Shm
+  let shared = false
+  // The real -shm this connection maps, if any, for the check after the
+  // first read (below).
+  let real_shm: FileHandle | null = null
+  // HandleNames' signal that the open has finished (below).
+  let names_opened = Channel<bool>(capacity: 1)
+  if table is os.LockTable:
+    key <= fileKey(path)
+    if key is os.Rc:
+      refused <= refuseOpen(path, files, key.code)
+      return refused
+    // Another file at the path than before the open: it was renamed or
+    // replaced in between, and the key would not be the opened file's.
+    if before != "" and key != before:
+      moved <= refuseOpen(path, files, 14)
+      return moved
+    ranges = HandleLocks(h: db_file.h) as os.RangeLocks
+    now main = os.sharedFile(db_file as os.File, ranges, table, key) as os.File
+    now shm = os.tableShm(table, key, ranges) as os.Shm
+    now shared = true
+    if (files.read_only or joins) and files.has_log:
+      mut t = table
+      kind = now t.shmKind(key)
+      // A read-write connection on the real -shm beside this process's
+      // in-process index (a connection here without shared_index):
+      // SQLITE_BUSY, so the registry never holds two kinds of node for one
+      // file.
+      if joins and not files.read_only and (kind == "pinned" or kind == "unpinned"):
+        busy_rw <= refuseShared(path, files, 5)
+        return busy_rw
+      if joins and kind == "unpinned":
+        busy <= refuseShared(path, files, 5)
+        return busy
+      // A read-only connection without the option joins the real -shm
+      // this process has, and so needs a sleeper, as shared_index does:
+      // wal.c's retry sleeps against another process's writer.
+      if kind == "file" and not joins and o.sleeper == null:
+        bare <= refuseShared(path, files, 21)
+        return bare
+      if kind == "file" or (joins and kind == "none"):
+        real <= openShm(path, db_file.h)
+        if real is os.Rc:
+          refused <= refuseShared(path, files, real.code)
+          return refused
+        // The -wal and -shm opened must be the files at their paths now: a
+        // writer that quit and started again in between would leave this
+        // connection on an unlinked -wal beside a new -shm. SQLITE_BUSY,
+        // which the caller retries.
+        shm_same <= samePath(real, path + "-shm")
+        let same = shm_same
+        lf = files.log
+        if same and lf is UnixFile:
+          wal_same <= samePath(lf.h, path + "-wal")
+          now same = wal_same
+        if not same:
+          let shm_h = real
+          now shm_h.close()
+          moved <= refuseShared(path, files, 5)
+          return moved
+        now real_shm = real
+        let wal_h: FileHandle | null = null
+        lw = files.log
+        if lw is UnixFile: now wal_h = lw.h
+        now shm = (
+          os.fileTableShmNamed(
+            table
+            key,
+            UnixFile(h: real, level: 0) as os.File,
+            HandleLocks(h: real) as os.RangeLocks,
+            HandleNames(shm: real, wal: wal_h, opened: names_opened, done: false) as os.ShmNames
+          )
+          as os.Shm
+        )
+  wrap = o.shm_wrap
+  if wrap is os.ShmWrap:
+    mut wr = wrap
+    now shm = now wr.wrap(shm)
+  mut pg = if not files.has_log:
+    pager.open(main, files.journal, opts, 4096)
+  elif shared:
+    pager.openWithShm(main, files.journal, files.log, shm, opts, 4096)
+  else:
+    pager.openWithLog(main, files.journal, files.log, opts, 4096)
+  if files.log_read_only: now pg.markLogReadOnly()
+  // The sleeper before the first read, which openPaged makes: wal.c's
+  // retry sleeps (Wal.beginReadSleeping) need it from the start.
+  // Until the open succeeds, the pager sleeps through one whose close does
+  // nothing: an open that fails closes its pager, and the caller's sleeper
+  // must outlive that, for openDatabase's retry (shared_index) and for the
+  // caller, who closes it. The connection takes the real one below.
+  s1 = o.sleeper
+  if s1 is os.Sleeper: now pg.setSleeper(KeptSleeper(inner: s1) as os.Sleeper)
+  opened = btree.openPaged(pg)
+  if opened is btree.Rc: return api.errorOf(opened.code, api.errorText(opened.code))
+  mut bt = opened
+  // Over the real -shm, the -wal and -shm are checked against their paths
+  // again now that the first read holds SHARED, which keeps a writer's
+  // last close from removing them: a writer that quit and started again
+  // between the opens and that read would have left this connection on
+  // unlinked files, mapped as the first connection. SQLITE_BUSY, which
+  // openDatabase retries for a shared_index open. The check comes before
+  // the connection takes the caller's sleeper, so that closing it here
+  // leaves that sleeper open for the retry.
+  rs = real_shm
+  if rs is FileHandle:
+    again_shm <= samePath(rs, path + "-shm")
+    let still = again_shm
+    lf2 = files.log
+    if still and lf2 is UnixFile:
+      again_wal <= samePath(lf2.h, path + "-wal")
+      now still = again_wal
+    if not still:
+      now bt.close()
+      return api.errorOf(5, api.errorText(5))
+  // The open has finished: a refused map from now on is SQLITE_CANTOPEN.
+  sent_open <= names_opened.trySend(true)
+  now bt.setSleeper(o.sleeper)
+  d = api.openOn(bt)
+  if d is api.SqlError: return d
+  mut db = d
+  now db.seed(seed)
+  if o.triggers: now db.setTriggers(true)
+  db
+
+// Whether the handle is the file at path now (device and inode).
+fn samePath[fs](h: FileHandle, path: str) -> bool:
+  held <= h.info()
+  there <= fs.info(path)
+  if held is IoError or there is IoError: return false
+  held.device == there.device and held.inode == there.inode
+
+// path + "-shm", read-write, never through a link: created with the
+// database's permission bits where missing, as unixOpenSharedMemory does,
+// and given them where it is empty with other bits (openCompanion).
+// SQLITE_CANTOPEN where it can't be opened read-write: the engine does not
+// port SQLite's fallback to a read-only -shm.
+fn openShm[fs](path: str, db: FileHandle) -> FileHandle | os.Rc:
+  mode <= dbMode(db)
+  if mode is os.Rc: return mode
+  made <= openCompanion(path + "-shm", mode)
+  if made is IoError: return os.Rc(code: 14)
+  made.h
+
+// A sleeper whose close leaves the one it wraps open.
+struct KeptSleeper impl os.Sleeper:
+  mut inner: os.Sleeper
+
+  fn sleep(mut self, ms: int) -> bool:
+    r = now self.inner.sleep(ms)
+    r
+
+  fn close(mut self):
+    return
+
+// SQLITE_BUSY and its extended codes (BUSY_RECOVERY, BUSY_SNAPSHOT).
+fn isBusy(code: int) -> bool:
+  code.bitAnd(0xff) == 5
+
+// 44 bytes from the OS for Database.seed, as os_unix.c's unixRandomness
+// reads them from /dev/urandom for sqlite3_randomness. A failed draw is
+// its IoError (lightscript's random draws give one since L3.2).
+pub fn randomSeed[random]() -> Bytes | IoError:
+  return random.bytes(44).await
+
+// The lock registry's key for the file at path: its device and inode, as
+// unixInodeInfo's key is, so that two paths to one file share it. A
+// FileHandle has no fstat, so the path is read again just after the open,
+// with fs.info, which does not follow a link at the path itself (and
+// fs.realPath is not on node). So a link there is SQLITE_CANTOPEN, as is
+// a path gone by then: a key from the link would not exclude a
+// connection to the file it names.
+fn fileKey[fs](path: str) -> str | os.Rc:
+  i <= fs.info(path)
+  if i is IoError: return os.Rc(code: 14)
+  if i.kind != "file": return os.Rc(code: 14)
+  f'${i.device}:${i.inode}'
+
+// The key of the file at path before the open, so that what fileKey
+// refuses after it is refused before anything is opened or made: a link,
+// SQLITE_CANTOPEN_SYMLINK (1550) under no_follow as openFiles has it, and
+// SQLITE_CANTOPEN otherwise; anything else but a file, SQLITE_CANTOPEN.
+// "" when the path can't be read, as when there is no file yet for the
+// open to make: openFiles then decides, and the key after the open is
+// the only one.
+fn keyBefore[fs](path: str, no_follow: bool) -> str | os.Rc:
+  i <= fs.info(path)
+  if i is IoError: return ""
+  if i.kind == "link" and no_follow: return os.Rc(code: 1550)
+  if i.kind != "file": return os.Rc(code: 14)
+  f'${i.device}:${i.inode}'
+
+// An open refused after openFiles: its files closed, and the journal and
+// the -wal each removed if this open made it and it is still empty, as
+// vacuumInto removes the one it made.
+fn refuseOpen[fs](path: str, files: Files, code: int) -> api.SqlError:
+  r <= refuseFiles(path, files, code, true)
+  r
+
+// A refused open over another process's live WAL database (shared_index,
+// or a join of the real -shm): the files close, and a -wal this open made
+// stays, as SQLite deletes a -wal only at a last close that holds
+// EXCLUSIVE. By now another process may have opened it, and a writer
+// that started meanwhile may be writing it.
+fn refuseShared[fs](path: str, files: Files, code: int) -> api.SqlError:
+  r <= refuseFiles(path, files, code, false)
+  r
+
+fn refuseFiles[fs](path: str, files: Files, code: int, drop_log: bool) -> api.SqlError:
+  mut d = files.db
+  mut j = files.journal
+  mut l = files.log
+  now d.close()
+  now j.close()
+  now l.close()
+  journal = path + "-journal"
+  i <= fs.info(journal)
+  if files.journal_created and i is FileInfo and i.size == 0: gone <= fs.remove(journal)
+  log = path + "-wal"
+  li <= fs.info(log)
+  if drop_log and files.log_created and li is FileInfo and li.size == 0: lgone <= fs.remove(log)
+  api.errorOf(code, api.errorText(code))
+
+// FNV-1a over the path's bytes, then the size.
+fn seedOf(path: str, size: int) -> int:
+  let h = uint64(0xcbf29ce4).shiftLeft(32, wrap).bitOr(uint64(0x84222325))
+  b = path.bytes()
+  let i = 0
+  while i < b.length():
+    now h = h.bitXor(uint64(b.get(i) ?: uint8(0))).mul(uint64(0x100000001b3), wrap)
+    now i = i.add(1, saturate)
+  now h = h.bitXor(size.to(uint64, wrap)).mul(uint64(0x100000001b3), wrap)
+  h.to(int, wrap)
+
+// VACUUM INTO the file at path (sqlite3RunVacuum with an output name): a
+// new file, or an empty one, that the copy of `db` is committed into.
+// Inside a transaction it fails first, and opens nothing. The output's
+// journal, if this call made it, is removed once the output is closed,
+// empty after the commit, the rollback or a refusal: SQLite deletes a
+// DELETE-mode journal at the commit, and makes none for a refusal. A
+// journal that was there already is left, empty, as it may be another
+// connection's: two engine processes never unlink each other's journal
+// (docs/file-layer.md, "What the language decides", item 3.1).
+//
+// The output's -wal is removed, once empty, if this call made it (beside a
+// WAL database, which the copy then refuses). A stale one, with frames
+// beside an empty output, is removed by the open (openLog), as SQLite
+// deletes it when its ATTACH opens the output (pagerOpenWalIfPresent), so
+// its frames never land over the copy.
+//
+// An output this call made is removed if the copy fails while it is still
+// empty. So a database that the engine does not copy yet (an auto-vacuum
+// one, or one with an index on expressions; SQLite copies both) leaves no
+// 0-byte file.
+pub fn vacuumInto[fs](mut db: api.Database, path: str) -> null | api.SqlError:
+  refused = db.vacuumRefused()
+  if refused is api.SqlError: return refused
+  files <= openFiles(path, openReadWrite().bitOr(openCreate()))
+  if files is os.Rc: return api.errorOf(files.code, api.errorText(files.code))
+  r <= copyInto(mut db, path, files)
+  wal_path = path + "-wal"
+  journal = path + "-journal"
+  i <= fs.info(journal)
+  if files.journal_created and i is FileInfo and i.size == 0: gone <= fs.remove(journal)
+  li <= fs.info(wal_path)
+  if files.log_created and li is FileInfo and li.size == 0: made <= fs.remove(wal_path)
+  if r is api.SqlError and files.db_created:
+    di <= fs.info(path)
+    if di is FileInfo and di.size == 0: dgone <= fs.remove(path)
+  r
+
+// The copy, in SQLite's order. Its ATTACH reads the output's schema, so a
+// file with bytes that is not a database is SQLITE_NOTADB; one that is,
+// or whose size can't be read, is then SQLITE_ERROR with "output file
+// already exists". An empty file opened read-only fails at the copy's
+// first write, SQLITE_READONLY.
+fn copyInto(mut db: api.Database, path: str, files: Files) -> null | api.SqlError:
+  mut out_file = files.db
+  mut j = files.journal
+  mut lg = files.log
+  size <= now out_file.size()
+  if size is os.Rc:
+    now out_file.close()
+    now j.close()
+    now lg.close()
+    return api.errorOf(1, "output file already exists")
+  if size == 0 and files.read_only:
+    now out_file.close()
+    now j.close()
+    now lg.close()
+    return api.errorOf(8, api.errorText(8))
+  opts = pager.Options(
+    memory: false
+    no_sync: false
+    full_sync: true
+    seed: seedOf(path, 0)
+    cache_pages: 500
+    omit_journal: false
+    read_only: files.read_only
+  )
+  // The output's -wal goes to its pager, which owns it from here: a WAL
+  // database opens in WAL mode, and a stale -wal beside an empty output
+  // is cut to nothing (pagerOpenWalIfPresent).
+  mut pg = if files.has_log:
+    pager.openWithLog(out_file as os.File, j, lg, opts, 4096)
+  else:
+    pager.open(out_file as os.File, j, opts, 4096)
+  if files.log_read_only: now pg.markLogReadOnly()
+  if not files.has_log: now lg.close()
+  opened = btree.openPaged(pg)
+  if opened is btree.Rc: return api.errorOf(opened.code, api.errorText(opened.code))
+  if size != 0:
+    attached = api.openOn(opened)
+    if attached is api.SqlError: return attached
+    mut a = attached
+    now a.close()
+    return api.errorOf(1, "output file already exists")
+  mut into = opened
+  r = now db.vacuumInto(into)
+  if r is api.SqlError:
+    now into.close()
+    return r
+  mut done = r
+  now done.close()
+  null

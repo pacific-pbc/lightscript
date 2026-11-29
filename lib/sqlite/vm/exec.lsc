@@ -1,0 +1,1484 @@
+// The interpreter: vdbe.c's sqlite3VdbeExec, over our opcodes (ops). Each
+// opcode keeps the operands of SQLite's opcode of the same name; where it
+// differs, ops says so.
+//
+// exec runs from run.pc until a row is ready or the program halts. Every
+// piece of state it changes is a `mut` local of step's, passed in.
+
+import ops
+import schema
+import value
+import record
+import btree
+import func
+import value.{Value, SqlNull, SqlBlob, SqlInt, SqlReal, SqlText}
+
+// Why the program stopped: code 0 is a normal halt; else SQLite's code and
+// message, and the conflict action (2 ABORT, 1 ROLLBACK, 3 FAIL).
+struct Stop:
+  code: int
+  message: str
+  action: int
+
+fn stopCode(code: int) -> Stop:
+  Stop(code: code, message: errorText(code), action: 2)
+
+fn corrupt() -> Stop:
+  stopCode(11)
+
+fn reg(regs: List<Value>, i: int) -> Value:
+  regs.get(i) ?: SqlNull()
+
+// OP_TypeCheck over the registers from `p1`: "" when each value, given its
+// column's affinity, is NULL or of the column's STRICT type, else the
+// error (SQLITE_CONSTRAINT_DATATYPE). An INT fits a REAL column, as
+// storeAffinity leaves it.
+fn typeCheck(mut regs: List<Value>, p1: int, p3: int, t: ops.P4Table) -> str:
+  one = p3 >= 2
+  let i = if one: p3.sub(2, saturate) else: 0
+  end = if one: i.add(1, saturate) else: t.columns.length()
+  let r = p1
+  while i < end:
+    col_gen = t.generated.get(i) ?: 0
+    if not one and col_gen == schema.genVirtual():
+      pass
+    elif not one and p3 == 1 and col_gen == schema.genStored():
+      now r = r.add(1, saturate)
+    else:
+      v = storeAffinity(reg(regs, r), t.affinities.get(i) ?: value.affBlob())
+      ty = t.types.get(i) ?: schema.ctAny()
+      let typed_ok = true
+      if v is SqlNull or ty == schema.ctAny():
+        pass
+      elif ty == 2:
+        now typed_ok = v is SqlBlob
+      elif ty == 3 or ty == 4:
+        now typed_ok = v is SqlInt
+      elif ty == 5:
+        now typed_ok = v is SqlInt or v is SqlReal
+      elif ty == 6:
+        now typed_ok = v is SqlText
+      if not typed_ok:
+        return f'cannot store ${storedTypeName(v)} value in ${schema.strictName(ty)} column ${t.name}.${t.columns.get(i) ?: ""}'
+      put(mut regs, r, v)
+      now r = r.add(1, saturate)
+    now i = i.add(1, saturate)
+  ""
+
+// vdbeMemTypeName.
+fn storedTypeName(v: Value) -> str:
+  if v is SqlInt: return "INT"
+  if v is SqlReal: return "REAL"
+  if v is SqlText: return "TEXT"
+  if v is SqlBlob: return "BLOB"
+  "NULL"
+
+// The bit, in a Bloom filter of `n` bits, of the `k` registers from
+// `from` (filterHash): an integer adds its value and a real its integer
+// part, while all text adds one number and all blobs another, so that keys
+// that compare equal, under any affinity or collation, share the bit.
+fn filterBit(regs: List<Value>, from: int, k: int, m: int) -> int:
+  let h = 0
+  let i = 0
+  while i < k:
+    v = reg(regs, from.add(i, saturate))
+    if v is SqlInt:
+      now h = h.add(v.v, wrap)
+    elif v is SqlReal:
+      now h = h.add(realToInt(v.v), wrap)
+    elif v is SqlText:
+      now h = h.add(4095, wrap)
+    elif v is SqlBlob:
+      now h = h.add(4109, wrap)
+    now i = i.add(1, saturate)
+  if m <= 0: return 0
+  let r = h % m
+  if r < 0: now r = r.add(m, saturate)
+  r
+
+// Registers from..from+n-1.
+fn regRange(regs: List<Value>, from: int, n: int) -> List<Value>:
+  mut out: List<Value> = []
+  let i = 0
+  while i < n:
+    now out.push(regs.get(from.add(i, saturate)) ?: SqlNull())
+    now i = i.add(1, saturate)
+  out
+
+fn p4Int(p: ops.P4) -> int:
+  if p is ops.P4Int: return p.v
+  0
+
+fn p4Key(p: ops.P4) -> record.KeyInfo:
+  if p is ops.P4Key: return p.v
+  noKeyInfo()
+
+fn p4Text(p: ops.P4) -> str:
+  if p is ops.P4Str: return p.v
+  ""
+
+// A program's ops, one list per operand, which the loop reads: an int from
+// a list costs nothing to copy, where an Op's P4 holds references.
+pub struct Split:
+  codes: List<int>
+  p1: List<int>
+  p2: List<int>
+  p3: List<int>
+  p4: List<ops.P4>
+  p5: List<int>
+  // It has OP_Transaction, OP_AutoCommit, OP_Checkpoint, OP_Vacuum or
+  // OP_JournalMode (Vdbe.bIsReader, as resolveP2Values sets it, vdbeaux.c
+  // 885-914). sqlite3VdbeHalt ends no transaction for a program without
+  // one (vdbeaux.c 3356).
+  reader: bool
+
+// A program's ops split into one list a field, for the loop. A caller
+// that runs one program many times (the api's Statement and statement
+// cache) keeps it and starts each run with startSplit.
+pub fn splitOf(p: ops.Program) -> Split:
+  split(p)
+
+fn split(p: ops.Program) -> Split:
+  mut codes: List<int> = []
+  mut p1: List<int> = []
+  mut p2: List<int> = []
+  mut p3: List<int> = []
+  mut p4: List<ops.P4> = []
+  mut p5: List<int> = []
+  let reader = false
+  for op in p.ops:
+    now codes.push(op.code)
+    now p1.push(op.p1)
+    now p2.push(op.p2)
+    now p3.push(op.p3)
+    now p4.push(op.p4)
+    now p5.push(op.p5)
+    c = op.code
+    if (
+      c == ops.opTransaction()
+      or c == ops.opAutoCommit()
+      or c == ops.opCheckpoint()
+      or c == ops.opVacuum()
+      or c == ops.opJournalMode()
+    ):
+      now reader = true
+  Split(codes: codes, p1: p1, p2: p2, p3: p3, p4: p4, p5: p5, reader: reader)
+
+// A cursor that has moved: its cached row is stale, and it has a row again.
+fn moved(vc: VCursor) -> VCursor:
+  mut v = vc
+  now v.cache_at = -1
+  now v.null_row = false
+  now v.cleared = false
+  now v.sure_at = -1
+  v
+
+// A cursor that has landed on an entry, with `writes` the connection's
+// write count.
+fn landed(vc: VCursor, writes: int) -> VCursor:
+  mut v = moved(vc)
+  now v.sure_at = writes
+  v
+
+fn exec(
+  mut db: Db
+  mut run: Run
+  mut main: btree.Btree
+  mut temp: btree.Btree
+  mut ctx: func.Context
+  mut regs: List<Value>
+  mut subs: Map<int, int>
+  mut curs: List<VCursor>
+  mut infos: List<record.KeyInfo>
+  mut rows: List<Bytes>
+  mut hdrs: List<List<int>>
+  mut sorters: List<Sorter>
+  mut scans: List<null | func.JsonEachCursor | PragmaScan>
+  mut accs: Map<int, func.Acc>
+  mut once: List<bool>
+) -> Row | Stop | Reprepare:
+  ops_of = run.split
+  codes = ops_of.codes
+  p1s = ops_of.p1
+  p2s = ops_of.p2
+  p3s = ops_of.p3
+  p4s = ops_of.p4
+  p5s = ops_of.p5
+  let pc = run.pc
+  // A progress handler is set: count each op (nVmStep++) and ask it at the
+  // jumps SQLite checks (check_for_interrupt). With none, the loop pays
+  // one test of this local per op.
+  watch = db.progress_ops > 0
+  while true:
+    code = (
+      codes.get(pc)
+      ?: return Stop(code: 1, message: f'internal error: no op at ${pc}', action: 2)
+    )
+    if watch: now run.vm_steps = run.vm_steps.add(1, saturate)
+    p1 = p1s.get(pc) ?: 0
+    p2 = p2s.get(pc) ?: 0
+    p3 = p3s.get(pc) ?: 0
+    p5 = p5s.get(pc) ?: 0
+    let next = pc.add(1, saturate)
+    if code == ops.opColumn():
+      vc = curs.get(p1) ?: return corrupt()
+      // The values in the record, or -1 for a null row. A column past the
+      // end of the record is NULL.
+      let n_cols = if vc.null_row: -1 else: vc.n_cols
+      if n_cols >= 0 and vc.cache_at != run.cache_ctr:
+        loaded = loadRow(
+          mut main
+          mut temp
+          sorters
+          mut curs
+          mut rows
+          mut hdrs
+          p1
+          run.cache_ctr
+          db.writes
+        )
+        if loaded is Stop: return loaded
+        now n_cols = loaded
+      if p2 < n_cols:
+        cells = hdrs.get(p1) ?: return corrupt()
+        k = p2.add(p2, saturate)
+        t = cells.get(k) ?: return corrupt()
+        at = cells.get(k.add(1, saturate)) ?: return corrupt()
+        row = rows.get(p1) ?: return corrupt()
+        got = record.readValue(row, t, at) ?: return corrupt()
+        putReg(mut regs, mut subs, p3, got)
+      else:
+        putReg(mut regs, mut subs, p3, SqlNull())
+    elif code == ops.opNext() or code == ops.opPrev():
+      vc = curs.get(p1) ?: return corrupt()
+      if vc.kind == curSorter():
+        mut s = sorters.get(vc.sorter) ?: return corrupt()
+        now s.pos = s.pos.add(1, saturate)
+        more = s.pos < s.rows.length()
+        put(mut sorters, vc.sorter, s)
+        put(mut curs, p1, moved(vc))
+        if more:
+          now next = p2
+          if watch:
+            stopped = progressStop(mut db, mut run)
+            if stopped: return interrupted()
+      elif not vc.cleared:
+        more = if code == ops.opNext():
+          btNext(mut main, mut temp, vc)
+        else:
+          btPrev(mut main, mut temp, vc)
+        if more is btree.Rc: return stopCode(more.code)
+        put(mut curs, p1, if more: landed(vc, db.writes) else: moved(vc))
+        if more:
+          now next = p2
+          if watch:
+            stopped = progressStop(mut db, mut run)
+            if stopped: return interrupted()
+      // A cursor OP_NullRow cleared has no next row (sqlite3BtreeClearCursor).
+    elif code >= ops.opEq() and code <= ops.opGe():
+      lhs = reg(regs, p3)
+      rhs = reg(regs, p1)
+      let result = 2
+      if lhs is SqlNull or rhs is SqlNull:
+        (
+          if p5.bitAnd(ops.nullEq()) != 0:
+            both = lhs is SqlNull and rhs is SqlNull
+            now result = if code == ops.opEq():
+              (if both: 1 else: 0)
+            elif code == ops.opNe():
+              (if both: 0 else: 1)
+            else:
+              0
+          elif p5.bitAnd(ops.storeP2()) == 0 and p5.bitAnd(ops.jumpIfNull()) != 0:
+            now result = 1
+        )
+      else:
+        // Two integers compare as integers under any affinity or collation.
+        let c = 0
+        if lhs is SqlInt and rhs is SqlInt:
+          now c = (if lhs.v < rhs.v: -1 elif lhs.v > rhs.v: 1 else: 0)
+        else:
+          now c = compareUnder(p5.bitAnd(ops.affMask()), lhs, rhs, p4Int(p4s.get(pc) ?: ops.NoP4()))
+        t = if:
+          | code == ops.opEq(): c == 0
+          | code == ops.opNe(): c != 0
+          | code == ops.opLt(): c < 0
+          | code == ops.opLe(): (c <= 0)
+          | code == ops.opGt(): c > 0
+          | else: c >= 0
+        now result = if t: 1 else: 0
+      if p5.bitAnd(ops.storeP2()) != 0:
+        putReg(mut regs, mut subs, p2, if result == 2: SqlNull() else: SqlInt(v: result))
+      elif result == 1:
+        now next = p2
+    elif code == ops.opResultRow():
+      // The caller may write between steps (OP_ResultRow bumps cacheCtr).
+      now run.cache_ctr = run.cache_ctr.add(1, saturate)
+      now run.pc = next
+      return Row(values: regRange(regs, p1, p2))
+    elif code == ops.opGoto():
+      now next = p2
+      if watch:
+        stopped = progressStop(mut db, mut run)
+        if stopped: return interrupted()
+    elif code == ops.opInteger():
+      putReg(mut regs, mut subs, p2, SqlInt(v: p1))
+    elif code == ops.opCopy():
+      // P5 0x0002 clears the subtype too.
+      let i = 0
+      while i <= p3:
+        copyReg(mut regs, mut subs, p1.add(i, saturate), p2.add(i, saturate), p5.bitAnd(2) == 0)
+        now i = i.add(1, saturate)
+    elif code == ops.opSCopy():
+      copyReg(mut regs, mut subs, p1, p2, true)
+    elif code >= ops.opAdd() and code <= ops.opRemainder():
+      putReg(mut regs, mut subs, p3, arith(code, reg(regs, p1), reg(regs, p2)))
+    elif code == ops.opIf():
+      if truth(reg(regs, p1), p3) == 1: now next = p2
+    elif code == ops.opIfNot():
+      if truth(reg(regs, p1), if p3 != 0: 0 else: 1) == 0: now next = p2
+    elif code == ops.opIsTrue():
+      // x IS TRUE and its kin: p1's truth, p3 for NULL, inverted when P4 is 1.
+      t = truth(reg(regs, p1), p3)
+      putReg(mut regs, mut subs, p2, SqlInt(v: t.bitXor(p4Int(p4s.get(pc) ?: ops.NoP4()))))
+    elif code == ops.opIsNull():
+      if reg(regs, p1) is SqlNull: now next = p2
+    elif code == ops.opNotNull():
+      if not (reg(regs, p1) is SqlNull): now next = p2
+    elif code == ops.opAnd() or code == ops.opOr():
+      putReg(mut regs, mut subs, p3, logic(code == ops.opAnd(), reg(regs, p1), reg(regs, p2)))
+    elif code == ops.opNot():
+      putReg(mut regs, mut subs, p2, logicalNot(reg(regs, p1)))
+    elif code == ops.opNull():
+      let i = p2
+      last = p3.max(p2)
+      while i <= last:
+        putReg(mut regs, mut subs, i, SqlNull())
+        if accs.length() > 0: now accs.remove(i)
+        now i = i.add(1, saturate)
+    elif code == ops.opFunction():
+      p4 = p4s.get(pc) ?: ops.NoP4()
+      if p4 is ops.P4Func:
+        if func.needsCollation(p4.f): now ctx.collation = p4.coll
+        if subs.length() > 0 or ctx.arg_subtypes.length() > 0:
+          now ctx.arg_subtypes = subRange(subs, p2, p1)
+        now ctx.pure_ctx = p5
+        r = func.call(p4.f, mut ctx, regRange(regs, p2, p1))
+        if r is func.FuncError: return Stop(code: r.code, message: r.message, action: 2)
+        putReg(mut regs, mut subs, p3, r)
+        if ctx.result_subtype != 0: now subs[p3] = ctx.result_subtype
+    elif code == ops.opAggStep():
+      p4 = p4s.get(pc) ?: ops.NoP4()
+      if p4 is ops.P4Func:
+        if func.needsCollation(p4.f): now ctx.collation = p4.coll
+        // Out of the map for the step, so that the step changes the only
+        // copy: group_concat appends to the text in place, where a copy the
+        // map still shared would copy all the text at each row.
+        mut acc = accs.get(p3) ?: func.newAcc(p4.f)
+        now accs.remove(p3)
+        if subs.length() > 0 or ctx.arg_subtypes.length() > 0:
+          now ctx.arg_subtypes = subRange(subs, p2, p1)
+        r = func.step(p4.f, mut ctx, mut acc, regRange(regs, p2, p1))
+        if r is func.FuncError: return Stop(code: r.code, message: r.message, action: 2)
+        now accs[p3] = acc
+        // p5: a register for "this row was not the new min or max" (regHit).
+        if p5 > 0:
+          putReg(mut regs, mut subs, p5, SqlInt(v: if acc.hit: 0 else: 1))
+    elif code == ops.opAggFinal():
+      p4 = p4s.get(pc) ?: ops.NoP4()
+      if p4 is ops.P4Func:
+        if func.needsCollation(p4.f): now ctx.collation = p4.coll
+        acc = accs.get(p1) ?: func.newAcc(p4.f)
+        r = func.final(p4.f, mut ctx, acc)
+        if r is func.FuncError: return Stop(code: r.code, message: r.message, action: 2)
+        now accs.remove(p1)
+        putReg(mut regs, mut subs, p1, r)
+        if ctx.result_subtype != 0: now subs[p1] = ctx.result_subtype
+    elif code == ops.opRewind() or code == ops.opLast():
+      vc = curs.get(p1) ?: return corrupt()
+      if vc.kind == curSorter():
+        return Stop(code: 1, message: "internal error: Rewind on a sorter", action: 2)
+      some = if code == ops.opRewind():
+        btFirst(mut main, mut temp, vc)
+      else:
+        btLast(mut main, mut temp, vc)
+      if some is btree.Rc: return stopCode(some.code)
+      put(mut curs, p1, if some: landed(vc, db.writes) else: moved(vc))
+      if not some: now next = p2
+    elif code == ops.opRowid():
+      vc = curs.get(p1) ?: return corrupt()
+      if vc.null_row:
+        putReg(mut regs, mut subs, p2, SqlNull())
+      elif vc.kind == curVtab():
+        scan = scans.get(vc.sorter) ?: return corrupt()
+        // pragmaVtabRowid: the rows count from 1.
+        putReg(
+          mut regs
+          mut subs
+          p2
+          SqlInt(v: if scan is PragmaScan: scan.pos.add(1, saturate) else: func.jsonEachRowid(scan))
+        )
+      elif vc.kind == curTable():
+        let gone: bool | btree.Rc = false
+        if vc.sure_at != db.writes: now gone = btMoved(mut main, mut temp, vc)
+        if gone is btree.Rc: return stopCode(gone.code)
+        if gone:
+          putReg(mut regs, mut subs, p2, SqlNull())
+        else:
+          r = btRowid(mut main, mut temp, vc)
+          if r is btree.Rc: return stopCode(r.code)
+          putReg(mut regs, mut subs, p2, SqlInt(v: r))
+      else:
+        r = indexRowid(
+          mut main
+          mut temp
+          sorters
+          mut curs
+          mut rows
+          mut hdrs
+          p1
+          run.cache_ctr
+          db.writes
+        )
+        if r is Stop: return r
+        putReg(mut regs, mut subs, p2, r)
+    elif code == ops.opIdxRowid():
+      r = indexRowid(
+        mut main
+        mut temp
+        sorters
+        mut curs
+        mut rows
+        mut hdrs
+        p1
+        run.cache_ctr
+        db.writes
+      )
+      if r is Stop: return r
+      putReg(mut regs, mut subs, p2, r)
+    elif code == ops.opSeekRowid() or code == ops.opNotExists():
+      vc = curs.get(p1) ?: return corrupt()
+      let key = reg(regs, p3)
+      if not (key is SqlInt): now key = applyAffinity(key, value.affNumeric())
+      if key is SqlInt:
+        r = btTableMoveto(mut main, mut temp, vc, key.v)
+        if r is btree.Rc: return stopCode(r.code)
+        put(mut curs, p1, if r == 0: landed(vc, db.writes) else: moved(vc))
+        if r != 0: now next = p2
+      else:
+        now next = p2
+    elif code == ops.opInt64():
+      putReg(mut regs, mut subs, p2, SqlInt(v: p4Int(p4s.get(pc) ?: ops.NoP4())))
+    elif code == ops.opReal():
+      p4 = p4s.get(pc) ?: ops.NoP4()
+      if p4 is ops.P4Real: putReg(mut regs, mut subs, p2, SqlReal(v: p4.v))
+    elif code == ops.opString8():
+      p4 = p4s.get(pc) ?: ops.NoP4()
+      if p4 is ops.P4Bytes:
+        putReg(mut regs, mut subs, p2, SqlText(v: p4.v))
+      elif p4 is ops.P4Str:
+        putReg(mut regs, mut subs, p2, SqlText(v: p4.v.bytes()))
+    elif code == ops.opBlob():
+      p4 = p4s.get(pc) ?: ops.NoP4()
+      if p4 is ops.P4Bytes: putReg(mut regs, mut subs, p2, SqlBlob(v: p4.v))
+    elif code == ops.opFilterAdd() or code == ops.opFilter():
+      bit = filterBit(regs, p3, p4Int(p4s.get(pc) ?: ops.NoP4()), p5.mul(64, saturate))
+      at = p1.add(bit.shiftRight(6), saturate)
+      mask = 1.shiftLeft(bit.bitAnd(63), wrap)
+      held = reg(regs, at)
+      word = if held is SqlInt: held.v else: 0
+      if code == ops.opFilter():
+        (if word.bitAnd(mask) == 0: now next = p2)
+      else:
+        putReg(mut regs, mut subs, at, SqlInt(v: word.bitOr(mask)))
+    elif code == ops.opVariable():
+      putReg(mut regs, mut subs, p2, run.params.get(p1.sub(1, saturate)) ?: SqlNull())
+    elif code == ops.opMove():
+      let i = 0
+      while i < p3:
+        copyReg(mut regs, mut subs, p1.add(i, saturate), p2.add(i, saturate), true)
+        putReg(mut regs, mut subs, p1.add(i, saturate), SqlNull())
+        now i = i.add(1, saturate)
+    elif code == ops.opConcat():
+      a = reg(regs, p1)
+      b = reg(regs, p2)
+      // Past SQLITE_LIMIT_LENGTH, "string or blob too big", checked before
+      // the text is built, as vdbe.c's OP_Concat checks pIn1->n + pIn2->n.
+      if concatLength(a, b) > func.lengthLimit():
+        return stopCode(18)
+      putReg(mut regs, mut subs, p3, concat(a, b))
+    elif code >= ops.opBitAnd() and code <= ops.opShiftRight():
+      putReg(mut regs, mut subs, p3, bits(code, reg(regs, p1), reg(regs, p2)))
+    elif code == ops.opBitNot():
+      putReg(mut regs, mut subs, p2, complement(reg(regs, p1)))
+    elif code == ops.opOnce():
+      if once.get(p1) ?: false: now next = p2 else: put(mut once, p1, true)
+    elif code == ops.opGosub():
+      putReg(mut regs, mut subs, p1, SqlInt(v: next))
+      now next = p2
+    elif code == ops.opReturn():
+      r = reg(regs, p1)
+      if r is SqlInt: now next = r.v
+    elif code == ops.opIfPos():
+      r = reg(regs, p1)
+      if r is SqlInt and r.v > 0:
+        putReg(mut regs, mut subs, p1, SqlInt(v: r.v.sub(p3, saturate)))
+        now next = p2
+    elif code == ops.opDecrJumpZero():
+      r = reg(regs, p1)
+      if r is SqlInt:
+        d = r.v.sub(1, saturate)
+        putReg(mut regs, mut subs, p1, SqlInt(v: d))
+        if d == 0: now next = p2
+    elif code == ops.opOffsetLimit():
+      lim = reg(regs, p1)
+      off = reg(regs, p3)
+      x = if lim is SqlInt: lim.v else: 0
+      o = if off is SqlInt and off.v > 0: off.v else: 0
+      sum = if x > 0: x.add(o, checked) else: null
+      putReg(mut regs, mut subs, p2, SqlInt(v: sum ?: -1))
+    elif code == ops.opMustBeInt():
+      r = applyAffinity(reg(regs, p1), value.affNumeric())
+      if r is SqlInt:
+        putReg(mut regs, mut subs, p1, r)
+      elif p2 == 0:
+        return Stop(code: 20, message: "datatype mismatch", action: 2)
+      else:
+        now next = p2
+    elif code == ops.opCast():
+      // A cast to TEXT keeps the subtype, as sqlite3VdbeMemCast leaves
+      // MEM_Subtype there; every other cast sets the type and clears it.
+      kept = if p2 == value.affText(): subs.get(p1) ?: 0 else: 0
+      putReg(mut regs, mut subs, p1, cast(reg(regs, p1), p2))
+      if kept != 0: now subs[p1] = kept
+    elif code == ops.opRealAffinity():
+      putReg(mut regs, mut subs, p1, realAffinity(reg(regs, p1)))
+    elif code == ops.opAffinity():
+      aff = p4Text(p4s.get(pc) ?: ops.NoP4()).bytes()
+      let i = 0
+      while i < p2:
+        a = int(aff.get(i) ?: uint8(0x41))
+        // applyAffinity keeps the subtype.
+        put(mut regs, p1.add(i, saturate), storeAffinity(reg(regs, p1.add(i, saturate)), a))
+        now i = i.add(1, saturate)
+    elif code == ops.opTypeCheck():
+      p4 = p4s.get(pc) ?: ops.NoP4()
+      if p4 is ops.P4Table:
+        bad = typeCheck(mut regs, p1, p3, p4)
+        if bad != "": return Stop(code: 3091, message: bad, action: 2)
+    elif code == ops.opMakeRecord():
+      aff = p4Text(p4s.get(pc) ?: ops.NoP4()).bytes()
+      mut values: List<Value> = []
+      let i = 0
+      while i < p2:
+        r = p1.add(i, saturate)
+        let v = reg(regs, r)
+        if aff.length() > 0:
+          now v = applyAffinity(v, int(aff.get(i) ?: uint8(0x41)))
+          // As in OP_Affinity, the register keeps its subtype.
+          put(mut regs, r, v)
+        now values.push(v)
+        now i = i.add(1, saturate)
+      // In the least schema format the program has opened to write
+      // (minWriteFileFormat): below 4, 0 and 1 take serial type 1.
+      putReg(mut regs, mut subs, p3, SqlBlob(v: record.encodeRecordIn(values, run.min_format)))
+    elif code == ops.opNullRow():
+      vc = curs.get(p1) ?: return corrupt()
+      mut v = vc
+      now v.null_row = true
+      now v.cleared = true
+      now v.cache_at = -1
+      put(mut curs, p1, v)
+    elif code == ops.opIfNullRow():
+      vc = curs.get(p1)
+      if not (vc is VCursor) or vc.kind == curClosed() or vc.null_row:
+        putReg(mut regs, mut subs, p3, SqlNull())
+        now next = p2
+    elif (
+      code == ops.opSeekGE()
+      or code == ops.opSeekGT()
+      or code == ops.opSeekLE()
+      or code == ops.opSeekLT()
+    ):
+      vc = curs.get(p1) ?: return corrupt()
+      info = infos.get(p1) ?: noKeyInfo()
+      // A table's key is one register, the rowid; an index's is P4 of them.
+      n_key = if vc.kind == curTable(): 1 else: p4Int(p4s.get(pc) ?: ops.NoP4())
+      r = seek(mut main, mut temp, vc, info, code, regRange(regs, p3, n_key))
+      if r is Stop: return r
+      put(mut curs, p1, if r: moved(vc) else: landed(vc, db.writes))
+      if r: now next = p2
+    elif code >= ops.opIdxGE() and code <= ops.opIdxLT():
+      vc = curs.get(p1) ?: return corrupt()
+      if vc.cache_at != run.cache_ctr:
+        loaded = loadRow(
+          mut main
+          mut temp
+          sorters
+          mut curs
+          mut rows
+          mut hdrs
+          p1
+          run.cache_ctr
+          db.writes
+        )
+        if loaded is Stop: return loaded
+      key = regRange(regs, p3, p4Int(p4s.get(pc) ?: ops.NoP4()))
+      default_rc = if code == ops.opIdxGT() or code == ops.opIdxLE(): -1 else: 0
+      row = rows.get(p1) ?: return corrupt()
+      k = record.compareKey(row, key, key.length(), default_rc, infos.get(p1) ?: noKeyInfo())
+      if k.corrupt: return corrupt()
+      jump = if:
+        | code == ops.opIdxGE() or code == ops.opIdxGT(): k.rc >= 0
+        | else: k.rc < 0
+      if jump: now next = p2
+    elif code == ops.opFound() or code == ops.opNotFound() or code == ops.opNoConflict():
+      vc = curs.get(p1) ?: return corrupt()
+      n = p4Int(p4s.get(pc) ?: ops.NoP4())
+      let key: List<Value> = []
+      if n > 0:
+        now key = regRange(regs, p3, n)
+      else:
+        r = reg(regs, p3)
+        if r is SqlBlob: now key = record.decodeRecord(r.v) ?: return corrupt()
+      let has_null = false
+      for k in key:
+        if k is SqlNull: now has_null = true
+      let found = false
+      if not (code == ops.opNoConflict() and has_null):
+        mut probe = vmKey(key, key.length(), 0, infos.get(p1) ?: noKeyInfo())
+        r = btIndexMoveto(mut main, mut temp, vc, mut probe)
+        if r is btree.Rc: return stopCode(r.code)
+        if probe.corrupt(): return corrupt()
+        now found = r == 0
+        put(mut curs, p1, moved(vc))
+      if code == ops.opFound():
+        if found: now next = p2
+      elif not found:
+        now next = p2
+    elif code == ops.opSorterOpen():
+      v = VCursor(
+        kind: curSorter()
+        c: btree.Cursor(id: -1)
+        temp: false
+        root: 0
+        eph: false
+        null_row: true
+        cleared: false
+        seq: 0
+        sorter: sorters.length()
+        cache_at: -1
+        n_cols: 0
+        sure_at: -1
+      )
+      put(mut infos, p1, p4Key(p4s.get(pc) ?: ops.NoP4()))
+      now sorters.push(Sorter(rows: [], pos: 0, info: p4Key(p4s.get(pc) ?: ops.NoP4())))
+      put(mut curs, p1, v)
+    elif code == ops.opSorterInsert():
+      vc = curs.get(p1) ?: return corrupt()
+      r = reg(regs, p2)
+      if r is SqlBlob:
+        values = record.decodeRecord(r.v) ?: return corrupt()
+        mut s = sorters.get(vc.sorter) ?: return corrupt()
+        put(mut sorters, vc.sorter, Sorter(rows: [], pos: 0, info: s.info))
+        // Out of s first: a list held twice is copied by the push.
+        mut sorted = s.rows
+        now s.rows = []
+        now sorted.push(SortRow(key: values, rec: r.v))
+        now s.rows = sorted
+        put(mut sorters, vc.sorter, s)
+    elif code == ops.opSorterSort():
+      vc = curs.get(p1) ?: return corrupt()
+      mut s = sorters.get(vc.sorter) ?: return corrupt()
+      info = s.info
+      now s.rows = s.rows.sortedWith((a, b) => compareRows(a.key, b.key, info))
+      now s.pos = 0
+      empty = s.rows.length() == 0
+      put(mut sorters, vc.sorter, s)
+      put(mut curs, p1, moved(vc))
+      if empty: now next = p2
+    elif code == ops.opSorterNext():
+      vc = curs.get(p1) ?: return corrupt()
+      mut s = sorters.get(vc.sorter) ?: return corrupt()
+      now s.pos = s.pos.add(1, saturate)
+      more = s.pos < s.rows.length()
+      put(mut sorters, vc.sorter, s)
+      put(mut curs, p1, moved(vc))
+      if more:
+        now next = p2
+        if watch:
+          stopped = progressStop(mut db, mut run)
+          if stopped: return interrupted()
+    elif code == ops.opVOpen():
+      v = VCursor(
+        kind: curVtab()
+        c: btree.Cursor(id: -1)
+        temp: false
+        root: p4Int(p4s.get(pc) ?: ops.NoP4())
+        eph: false
+        null_row: true
+        cleared: false
+        seq: 0
+        sorter: scans.length()
+        cache_at: -1
+        n_cols: 0
+        sure_at: -1
+      )
+      now scans.push(null)
+      put(mut curs, p1, v)
+    elif code == ops.opVFilter():
+      vc = curs.get(p1) ?: return corrupt()
+      idx = reg(regs, p3)
+      argc = reg(regs, p3.add(1, saturate))
+      n = if argc is SqlInt: argc.v else: 0
+      mut args: List<Value> = []
+      let i = 0
+      while i < n:
+        now args.push(reg(regs, p3.add(2, saturate).add(i, saturate)))
+        now i = i.add(1, saturate)
+      got = vtabFilter(
+        mut db
+        mut main
+        mut temp
+        mut ctx
+        vc.root
+        if idx is SqlInt: idx.v else: 0
+        args
+      )
+      if got is Stop: return got
+      // A pragma table's PRAGMA that failed before its first row fails here.
+      if got is PragmaScan and got.rows.length() == 0:
+        e = got.end
+        if e is Stop: return e
+      put(mut scans, vc.sorter, got)
+      put(mut curs, p1, moved(vc))
+      if vtabEof(got): now next = p2
+    elif code == ops.opVColumn():
+      vc = curs.get(p1) ?: return corrupt()
+      let v: Value = SqlNull()
+      // json_each's value column keeps JSON_SUBTYPE in the register.
+      let st = 0
+      if not vc.null_row:
+        sc = scans.get(vc.sorter) ?: return corrupt()
+        if sc is PragmaScan:
+          now v = pragmaColumn(sc, p2)
+        else:
+          mut scan = sc
+          got = func.jsonEachColumn(mut scan, p2)
+          if got is func.FuncError: return Stop(code: got.code, message: got.message, action: 2)
+          now st = func.jsonEachSubtype(scan, p2)
+          put(mut scans, vc.sorter, scan)
+          now v = got
+      putReg(mut regs, mut subs, p3, v)
+      if st != 0: now subs[p3] = st
+    elif code == ops.opVNext():
+      vc = curs.get(p1) ?: return corrupt()
+      // A cursor OP_NullRow set has no next row (OP_VNext).
+      if not vc.null_row:
+        sc = scans.get(vc.sorter) ?: return corrupt()
+        if sc is PragmaScan:
+          mut ps = sc
+          now ps.pos = ps.pos.add(1, saturate)
+          put(mut scans, vc.sorter, ps)
+          // The error that ended the PRAGMA comes after its last row.
+          e = ps.end
+          if ps.pos < ps.rows.length(): now next = p2 elif e is Stop: return e
+        else:
+          mut scan = sc
+          stepped = func.jsonEachNext(mut scan)
+          if stepped is func.FuncError:
+            return Stop(code: stepped.code, message: stepped.message, action: 2)
+          put(mut scans, vc.sorter, scan)
+          if not func.jsonEachEof(scan): now next = p2
+      if watch:
+        stopped = progressStop(mut db, mut run)
+        if stopped: return interrupted()
+    elif code == ops.opSequence():
+      vc = curs.get(p1) ?: return corrupt()
+      putReg(mut regs, mut subs, p2, SqlInt(v: vc.seq))
+      mut v = vc
+      now v.seq = vc.seq.add(1, saturate)
+      put(mut curs, p1, v)
+    elif code == ops.opInsert():
+      vc = curs.get(p1) ?: return corrupt()
+      data = reg(regs, p2)
+      rowid = reg(regs, p3)
+      if not (rowid is SqlInt): return corrupt()
+      bytes = if data is SqlBlob: data.v else: valueBytes(data)
+      r = btTableInsert(mut main, mut temp, vc, rowid.v, bytes)
+      if r is btree.Rc: return stopCode(r.code)
+      now run.cache_ctr = run.cache_ctr.add(1, saturate)
+      now db.writes = db.writes.add(1, saturate)
+      put(mut curs, p1, moved(vc))
+      if p5.bitAnd(ops.nChange()) != 0: now run.changes = run.changes.add(1, saturate)
+      if p5.bitAnd(ops.triggerChange()) != 0:
+        now run.trigger_changes = run.trigger_changes.add(1, saturate)
+      if p5.bitAnd(ops.lastRowid()) != 0:
+        now db.last_rowid = rowid.v
+        now ctx.last_insert_rowid = rowid.v
+    elif code == ops.opIdxInsert():
+      vc = curs.get(p1) ?: return corrupt()
+      data = reg(regs, p2)
+      if not (data is SqlBlob): return corrupt()
+      values = record.decodeRecord(data.v) ?: return corrupt()
+      mut place = vmKey(values, values.length(), 0, infos.get(p1) ?: noKeyInfo())
+      r = btIndexInsert(mut main, mut temp, vc, data.v, mut place)
+      if r is btree.Rc: return stopCode(r.code)
+      now run.cache_ctr = run.cache_ctr.add(1, saturate)
+      now db.writes = db.writes.add(1, saturate)
+      put(mut curs, p1, moved(vc))
+    elif code == ops.opDelete():
+      vc = curs.get(p1) ?: return corrupt()
+      r = btDelete(mut main, mut temp, vc, p5.bitAnd(ops.savePosition()) != 0)
+      if r is btree.Rc: return stopCode(r.code)
+      now run.cache_ctr = run.cache_ctr.add(1, saturate)
+      now db.writes = db.writes.add(1, saturate)
+      put(mut curs, p1, moved(vc))
+      if p5.bitAnd(ops.nChange()) != 0: now run.changes = run.changes.add(1, saturate)
+      if p5.bitAnd(ops.triggerChange()) != 0:
+        now run.trigger_changes = run.trigger_changes.add(1, saturate)
+    elif code == ops.opIdxDelete():
+      vc = curs.get(p1) ?: return corrupt()
+      key = regRange(regs, p2, p3)
+      mut probe = vmKey(key, key.length(), 0, infos.get(p1) ?: noKeyInfo())
+      r = btIndexMoveto(mut main, mut temp, vc, mut probe)
+      if r is btree.Rc: return stopCode(r.code)
+      if r == 0:
+        d = btDelete(mut main, mut temp, vc, false)
+        if d is btree.Rc: return stopCode(d.code)
+        now run.cache_ctr = run.cache_ctr.add(1, saturate)
+        now db.writes = db.writes.add(1, saturate)
+      put(mut curs, p1, moved(vc))
+    elif code == ops.opNewRowid():
+      vc = curs.get(p1) ?: return corrupt()
+      some = btLast(mut main, mut temp, vc)
+      if some is btree.Rc: return stopCode(some.code)
+      let id = 1
+      if some:
+        last = btRowid(mut main, mut temp, vc)
+        if last is btree.Rc: return stopCode(last.code)
+        if last == 9223372036854775807: return stopCode(13)
+        now id = last.add(1, saturate)
+      // AUTOINCREMENT: P3 holds the largest rowid the table ever had; the
+      // new one is above it, and at the largest rowid the table is full.
+      if p3 > 0:
+        ctr = intValue(reg(regs, p3))
+        if ctr == 9223372036854775807: return stopCode(13)
+        if id < ctr.add(1, saturate): now id = ctr.add(1, saturate)
+        putReg(mut regs, mut subs, p3, SqlInt(v: id))
+      put(mut curs, p1, moved(vc))
+      putReg(mut regs, mut subs, p2, SqlInt(v: id))
+    elif code == ops.opOpenRead() or code == ops.opOpenWrite():
+      old = curs.get(p1) ?: return corrupt()
+      btClose(mut main, mut temp, old)
+      root = if p5.bitAnd(ops.p2IsReg()) != 0: intValue(reg(regs, p2)) else: p2
+      write = code == ops.opOpenWrite()
+      // P3 1 is the temp database.
+      in_temp = p3 == 1
+      // OP_OpenWrite lowers minWriteFileFormat to the database's schema
+      // format. The temp database's first CREATE makes it 4.
+      if write and not in_temp:
+        now run.min_format = run.min_format.min(db.schema.file_format)
+      p4 = p4s.get(pc) ?: ops.NoP4()
+      if p4 is ops.P4Key:
+        order = (VmOrder(info: p4.v) as btree.KeyOrder)
+        c = if in_temp:
+          now temp.indexCursor(root, write, order)
+        else:
+          now main.indexCursor(root, write, order)
+        if c is btree.Rc: return stopCode(c.code)
+        put(mut curs, p1, openCursor(curIndex(), c, in_temp, root, false))
+        put(mut infos, p1, p4.v)
+      else:
+        c = if in_temp: now temp.tableCursor(root, write) else: now main.tableCursor(root, write)
+        if c is btree.Rc: return stopCode(c.code)
+        put(mut curs, p1, openCursor(curTable(), c, in_temp, root, false))
+        put(mut infos, p1, noKeyInfo())
+    elif code == ops.opOpenEphemeral():
+      old = curs.get(p1) ?: return corrupt()
+      btClose(mut main, mut temp, old)
+      p4 = p4s.get(pc) ?: ops.NoP4()
+      is_index = p4 is ops.P4Key
+      root = now temp.createTable(not is_index)
+      if root is btree.Rc: return stopCode(root.code)
+      info = p4Key(p4)
+      if is_index:
+        c = now temp.indexCursor(root, true, (VmOrder(info: info) as btree.KeyOrder))
+        if c is btree.Rc: return stopCode(c.code)
+        put(mut curs, p1, openCursor(curIndex(), c, true, root, true))
+        put(mut infos, p1, info)
+      else:
+        c = now temp.tableCursor(root, true)
+        if c is btree.Rc: return stopCode(c.code)
+        put(mut curs, p1, openCursor(curTable(), c, true, root, true))
+        put(mut infos, p1, info)
+    elif code == ops.opOpenDup():
+      // Cursor p1 on the ephemeral table of cursor p2 (OP_OpenDup). p2
+      // keeps the table: closing p1 does not drop it.
+      orig = curs.get(p2) ?: return corrupt()
+      if not orig.eph: return corrupt()
+      old = curs.get(p1) ?: return corrupt()
+      btClose(mut main, mut temp, old)
+      info = infos.get(p2) ?: noKeyInfo()
+      if orig.kind == curIndex():
+        c = now temp.indexCursor(orig.root, true, (VmOrder(info: info) as btree.KeyOrder))
+        if c is btree.Rc: return stopCode(c.code)
+        put(mut curs, p1, openCursor(curIndex(), c, true, orig.root, false))
+      else:
+        c = now temp.tableCursor(orig.root, true)
+        if c is btree.Rc: return stopCode(c.code)
+        put(mut curs, p1, openCursor(curTable(), c, true, orig.root, false))
+      put(mut infos, p1, info)
+    elif code == ops.opClose():
+      vc = curs.get(p1) ?: return corrupt()
+      btClose(mut main, mut temp, vc)
+      put(mut curs, p1, closedCursor())
+    elif code == ops.opCount():
+      vc = curs.get(p1) ?: return corrupt()
+      n = btCount(mut main, mut temp, vc)
+      if n is btree.Rc: return stopCode(n.code)
+      putReg(mut regs, mut subs, p2, SqlInt(v: n))
+    elif code == ops.opInit():
+      now next = p2
+    elif code == ops.opTransaction() and p1 == 1:
+      // Database 1 holds only TEMP views here. The connection's own temp
+      // btree keeps their schema rows, and no other connection reads it, so
+      // its transaction takes no lock: a SELECT of a TEMP view's own query
+      // reads beside another connection's EXCLUSIVE on main, as in 3.54.0.
+      pass
+    elif code == ops.opTransaction():
+      // p2 2 (BEGIN EXCLUSIVE) takes EXCLUSIVE in rollback mode
+      // (sqlite3BtreeBeginTrans with wrflag 2).
+      write = p2 != 0
+      began = now main.beginTransWith(write, p2 == 2)
+      if began is btree.Rc: return stopCode(began.code)
+      if write and not run.wrote:
+        now run.wrote = true
+        now db.writers = db.writers.add(1, saturate)
+        // The statement savepoint, only for a statement that may abort
+        // after some of several writes (usesStmtJournal), in a transaction
+        // or with another statement active (db->nVdbeRead>1). With one
+        // open, a page the statement frees is written at commit all the
+        // same (sqlite3PagerDontWrite does nothing), so its bytes differ.
+        if run.program.stmt_journal and (not db.autocommit or db.active > 1):
+          now run.savepoint = 1
+          sp = now main.savepoint(btree.Begin(), 1)
+          if sp is btree.Rc: return stopCode(sp.code)
+      // p5: check the schema cookie (sqlite3FinishCoding sets it; BEGIN and
+      // the header PRAGMAs leave it 0).
+      if p5 != 0 and (p3 != db.schema.cookie or main.getMeta(1) != db.schema.cookie):
+        reloaded = reloadIfChanged(mut db, mut main)
+        if reloaded is EngineError:
+          return Stop(code: reloaded.code, message: reloaded.message, action: 2)
+        now run.pc = 0
+        return Reprepare()
+    elif code == ops.opAutoCommit():
+      want = p1 != 0
+      if want == db.autocommit:
+        msg = if not want:
+          "cannot start a transaction within a transaction"
+        elif p2 != 0:
+          "cannot rollback - no transaction is active"
+        else:
+          "cannot commit - no transaction is active"
+        return Stop(code: 1, message: msg, action: 2)
+      if p2 != 0:
+        rollbackAll(mut db, mut main, 516)
+      elif want:
+        if db.writers > 0:
+          return Stop(
+            code: 5
+            message: "cannot commit transaction - SQL statements in progress"
+            action: 2
+          )
+        c = now main.commit()
+        if c is btree.Rc:
+          // SQLITE_BUSY itself, not an extended code, keeps the transaction,
+          // to COMMIT again (OP_AutoCommit puts autoCommit back); any other
+          // error rolls it back (sqlite3VdbeHalt, then sqlite3RollbackAll
+          // with SQLITE_OK).
+          if c.code == 5:
+            return stopCode(c.code)
+          rollbackAll(mut db, mut main, 0)
+          return Stop(code: c.code, message: errorText(c.code), action: 1)
+        now db.autocommit = true
+      else:
+        now db.trans_cookie = main.getMeta(1)
+        now db.autocommit = false
+      return Stop(code: 0, message: "", action: 2)
+    elif code == ops.opHalt():
+      if p1 == 0: return Stop(code: 0, message: "", action: 2)
+      // P3, when it is a register: the message (RAISE's expression).
+      msg = if p3 > 0:
+        raised = reg(regs, p3)
+        if raised is SqlNull: "" else: textOf(raised)
+      else:
+        p4Text(p4s.get(pc) ?: ops.NoP4())
+      return Stop(code: p1, message: if msg == "": errorText(p1.bitAnd(255)) else: msg, action: p2)
+    elif code == ops.opHaltIfNull():
+      if reg(regs, p3) is SqlNull:
+        msg = p4Text(p4s.get(pc) ?: ops.NoP4())
+        return Stop(
+          code: p1
+          message: if msg == "": errorText(p1.bitAnd(255)) else: msg
+          action: p2
+        )
+    elif code == ops.opCreateBtree():
+      root = now main.createTable(p3 == 1)
+      if root is btree.Rc: return stopCode(root.code)
+      putReg(mut regs, mut subs, p2, SqlInt(v: root))
+    elif code == ops.opDestroy():
+      // A tree another running statement reads stays (SQLITE_LOCKED).
+      if db.active > 1:
+        return Stop(code: 6, message: "database table is locked", action: 2)
+      r = now main.dropTable(p1)
+      if r is btree.Rc: return stopCode(r.code)
+      now db.writes = db.writes.add(1, saturate)
+    elif code == ops.opClear():
+      n = now main.clearTable(p1)
+      if n is btree.Rc: return stopCode(n.code)
+      if p3 == 1: now run.changes = run.changes.add(n, saturate)
+      if p3 == 2: now run.trigger_changes = run.trigger_changes.add(n, saturate)
+      now run.cache_ctr = run.cache_ctr.add(1, saturate)
+      now db.writes = db.writes.add(1, saturate)
+    elif code == ops.opCompare():
+      info = p4Key(p4s.get(pc) ?: ops.NoP4())
+      n = info.colls.length()
+      putReg(
+        mut regs
+        mut subs
+        p3
+        SqlInt(v: compareRows(regRange(regs, p1, n), regRange(regs, p2, n), info))
+      )
+    elif code == ops.opParseSchema():
+      // P1 1 reads the temp database's schema; 0 reads main's.
+      if p1 == 1:
+        views = loadTemp(mut temp)
+        if views is EngineError: return Stop(code: views.code, message: views.message, action: 2)
+        setSchema(mut db, withTemp(db.schema, views))
+      else:
+        loaded = loadSchema(mut main)
+        if loaded is EngineError: return Stop(code: loaded.code, message: loaded.message, action: 2)
+        setSchema(mut db, withTemp(loaded, db.schema.temp_tables))
+    elif code == ops.opReadCookie():
+      putReg(mut regs, mut subs, p2, SqlInt(v: main.getMeta(p3)))
+    elif code == ops.opSetCookie():
+      r = now main.updateMeta(p2, p3)
+      if r is btree.Rc: return stopCode(r.code)
+      // Meta 2, the schema format, holds for the rest of the program.
+      if p2 == 2:
+        setSchema(mut db, withFormat(db.schema, p3))
+    elif code == ops.opJournalMode():
+      // vdbe.c: a change into or out of WAL waits for no transaction and no
+      // other statement reading.
+      old = main.journalMode()
+      want = main.journalModeFor(p3)
+      if want != old and (old == 5 or want == 5) and (not db.autocommit or db.active > 1):
+        way = if want == 5: "into" else: "out of"
+        return Stop(
+          code: 1
+          message: f'cannot change ${way} wal mode from within a transaction'
+          action: 2
+        )
+      mode = now main.setJournalMode(want)
+      if mode is btree.Rc: return stopCode(mode.code)
+      putReg(mut regs, mut subs, p2, SqlText(v: journalModeName(mode).bytes()))
+    elif code == ops.opCheckpoint():
+      // sqlite3Checkpoint over main: SQLITE_BUSY is busy 1, and any other
+      // error stops the statement.
+      // P2 4 is NOOP, SQLITE_CHECKPOINT_NOOP (-1); see pragma.lsc.
+      c = now main.checkpoint(if p2 == 4: -1 else: p2)
+      let res = [0, -1, -1]
+      if c is btree.Rc:
+        if c.code != 5: return stopCode(c.code)
+        now res = [1, -1, -1]
+      else:
+        now res = c
+      putReg(mut regs, mut subs, p3, SqlInt(v: res.get(0) ?: 0))
+      putReg(mut regs, mut subs, p3.add(1, saturate), SqlInt(v: res.get(1) ?: -1))
+      putReg(mut regs, mut subs, p3.add(2, saturate), SqlInt(v: res.get(2) ?: -1))
+    elif code == ops.opSetting():
+      if p1 == ops.settingCaseSensitiveLike():
+        now ctx.case_sensitive_like = p3 != 0
+      else:
+        v = setting(mut db, mut main, p1, p3, p5)
+        if v is Stop: return v
+        if p2 > 0: putReg(mut regs, mut subs, p2, v)
+    elif code == ops.opIntegrityCk():
+      p4 = p4s.get(pc) ?: ops.NoP4()
+      roots = if p4 is ops.P4Ints: p4.v else: []
+      left = reg(regs, p1)
+      mx = if left is SqlInt: left.v.add(1, saturate) else: 1
+      found = now main.integrityCheck(roots, mx)
+      if found is btree.Rc: return stopCode(found.code)
+      putReg(mut regs, mut subs, p1.add(1, saturate), SqlNull())
+      let i = 0
+      for n in found.counts:
+        putReg(mut regs, mut subs, p3.add(i, saturate), SqlInt(v: n))
+        now i = i.add(1, saturate)
+      if found.n_err > 0:
+        putReg(mut regs, mut subs, p1, SqlInt(v: mx.sub(found.n_err, saturate)))
+        putReg(mut regs, mut subs, p1.add(1, saturate), SqlText(v: found.message.bytes()))
+    elif code == ops.opAddImm():
+      // sqlite3VdbeMemIntegerify, then P2 added as a u64.
+      putReg(mut regs, mut subs, p1, SqlInt(v: intValue(reg(regs, p1)).add(p2, wrap)))
+    elif code == ops.opMemMax():
+      a = intValue(reg(regs, p1))
+      b = intValue(reg(regs, p2))
+      putReg(mut regs, mut subs, p2, SqlInt(v: b))
+      putReg(mut regs, mut subs, p1, SqlInt(v: a.max(b)))
+    elif code == ops.opVacuum():
+      v = vacuumOp(mut db, mut main, p2 > 0, reg(regs, p2))
+      if v is EngineError: return Stop(code: v.code, message: v.message, action: 2)
+    elif code == ops.opPagecount():
+      putReg(mut regs, mut subs, p2, SqlInt(v: main.lastPage()))
+    elif code == ops.opIfNotZero():
+      r = reg(regs, p1)
+      v = if r is SqlInt: r.v else: 0
+      if v != 0:
+        if v > 0: putReg(mut regs, mut subs, p1, SqlInt(v: v.sub(1, saturate)))
+        now next = p2
+    elif code == ops.opIsType():
+      // The type of column P3 of cursor P1, from its record header, or of
+      // register P3 when P1 is -1; past the record, the type P4 names.
+      let mask = 0
+      if p1 >= 0:
+        vc = curs.get(p1) ?: return corrupt()
+        let n_cols = if vc.null_row: -1 else: vc.n_cols
+        if n_cols >= 0 and vc.cache_at != run.cache_ctr:
+          loaded = loadRow(
+            mut main
+            mut temp
+            sorters
+            mut curs
+            mut rows
+            mut hdrs
+            p1
+            run.cache_ctr
+            db.writes
+          )
+          if loaded is Stop: return loaded
+          now n_cols = loaded
+        if p3 < n_cols:
+          cells = hdrs.get(p1) ?: return corrupt()
+          t = cells.get(p3.add(p3, saturate)) ?: return corrupt()
+          now mask = serialTypeMask(t)
+        else:
+          dflt = p4Int(p4s.get(pc) ?: ops.NoP4()).max(1).min(5)
+          now mask = 1.shiftLeft(dflt.sub(1, saturate), wrap)
+      else:
+        now mask = valueTypeMask(reg(regs, p3))
+      if mask.bitAnd(p5) != 0: now next = p2
+    elif code == ops.opNoop() or code == ops.opExplain():
+      pass
+    else:
+      return Stop(
+        code: 1
+        message: f'internal error: opcode ${ops.opName(code)} is not built'
+        action: 2
+      )
+    now pc = next
+  Stop(code: 1, message: "unreachable", action: 2)
+
+fn openCursor(kind: int, c: btree.Cursor, temp: bool, root: int, eph: bool) -> VCursor:
+  VCursor(
+    kind: kind
+    c: c
+    temp: temp
+    root: root
+    eph: eph
+    null_row: false
+    cleared: false
+    seq: 0
+    sorter: -1
+    cache_at: -1
+    n_cols: 0
+    sure_at: -1
+  )
+
+// Reads cursor i's current entry into rows[i] and hdrs[i]: the number of
+// values in it; or -1, with the cursor given a null row, when that entry
+// was deleted through another cursor (sqlite3VdbeHandleMovedCursor).
+fn loadRow(
+  mut main: btree.Btree
+  mut temp: btree.Btree
+  sorters: List<Sorter>
+  mut curs: List<VCursor>
+  mut rows: List<Bytes>
+  mut hdrs: List<List<int>>
+  i: int
+  ctr: int
+  writes: int
+) -> int | Stop:
+  vc = curs.get(i) ?: return corrupt()
+  got = entryRecord(mut main, mut temp, sorters, vc, writes)
+  if got is Stop: return got
+  mut v = vc
+  if got is Bytes:
+    // The cursor's cells, taken out of hdrs so they are written in place.
+    mut cells = hdrs.get(i) ?: []
+    put(mut hdrs, i, [])
+    n = record.readHeaderInto(got, mut cells)
+    put(mut hdrs, i, cells)
+    if n < 0: return corrupt()
+    put(mut rows, i, got)
+    now v.cache_at = ctr
+    now v.n_cols = n
+    put(mut curs, i, v)
+    return n
+  now v.null_row = true
+  put(mut curs, i, v)
+  -1
+
+// The record of a cursor's current entry, or null when the entry is gone.
+// A cursor that landed on its entry with no write since needs no asking.
+fn entryRecord(
+  mut main: btree.Btree
+  mut temp: btree.Btree
+  sorters: List<Sorter>
+  vc: VCursor
+  writes: int
+) -> Bytes | Stop | null:
+  if vc.kind == curSorter():
+    s = sorters.get(vc.sorter) ?: return corrupt()
+    r = s.rows.get(s.pos) ?: return stopCode(21)
+    return r.rec
+  if vc.sure_at != writes:
+    gone = btMoved(mut main, mut temp, vc)
+    if gone is btree.Rc: return stopCode(gone.code)
+    if gone: return null
+  got = btRecord(mut main, mut temp, vc)
+  if got is btree.Rc: return stopCode(got.code)
+  got
+
+// The rowid at the end of an index cursor's entry (OP_IdxRowid).
+fn indexRowid(
+  mut main: btree.Btree
+  mut temp: btree.Btree
+  sorters: List<Sorter>
+  mut curs: List<VCursor>
+  mut rows: List<Bytes>
+  mut hdrs: List<List<int>>
+  i: int
+  ctr: int
+  writes: int
+) -> Value | Stop:
+  vc = curs.get(i) ?: return corrupt()
+  if vc.null_row: return SqlNull()
+  let n = vc.n_cols
+  if vc.cache_at != ctr:
+    loaded = loadRow(mut main, mut temp, sorters, mut curs, mut rows, mut hdrs, i, ctr, writes)
+    if loaded is Stop: return loaded
+    if loaded < 0: return SqlNull()
+    now n = loaded
+  if n <= 0: return corrupt()
+  cells = hdrs.get(i) ?: return corrupt()
+  k = n.sub(1, saturate).mul(2, saturate)
+  t = cells.get(k) ?: return corrupt()
+  at = cells.get(k.add(1, saturate)) ?: return corrupt()
+  row = rows.get(i) ?: return corrupt()
+  got = record.readValue(row, t, at) ?: return corrupt()
+  if not (got is SqlInt): return corrupt()
+  got
+
+// OP_SeekGE, SeekGT, SeekLE and SeekLT: true when no entry qualifies (jump).
+// On a table cursor the key is one rowid; on an index cursor, the first
+// key.length() fields.
+fn seek(
+  mut main: btree.Btree
+  mut temp: btree.Btree
+  vc: VCursor
+  info: record.KeyInfo
+  code: int
+  key: List<Value>
+) -> bool | Stop:
+  let res = 0
+  if vc.kind == curTable():
+    let target = key.get(0) ?: SqlNull()
+    if not (target is SqlInt): now target = applyAffinity(target, value.affNumeric())
+    let rowid = 0
+    let exact_code = code
+    if target is SqlInt:
+      now rowid = target.v
+    elif target is SqlReal:
+      // A real key between two integers: seek the integer side that keeps
+      // the comparison (OP_SeekGE's handling of a non-integer key).
+      r = target.v
+      if r.isNan(): return true
+      i = realToInt(r)
+      now rowid = i
+      if i.to(float64, nearest) != r:
+        (
+          if r > i.to(float64, nearest):
+            (
+              if code == ops.opSeekGE():
+                now exact_code = ops.opSeekGT()
+              elif code == ops.opSeekLT():
+                now exact_code = ops.opSeekLE()
+            )
+          else:
+            (
+              if code == ops.opSeekGT():
+                now exact_code = ops.opSeekGE()
+              elif code == ops.opSeekLE():
+                now exact_code = ops.opSeekLT()
+            )
+        )
+    else:
+      // NULL finds nothing, and neither does text or a blob for SeekGE or
+      // SeekGT, since every rowid is less. For SeekLT and SeekLE, the
+      // last row is the first one found.
+      if target is SqlNull or code == ops.opSeekGE() or code == ops.opSeekGT():
+        return true
+      some = btLast(mut main, mut temp, vc)
+      if some is btree.Rc: return stopCode(some.code)
+      return not some
+    m = btTableMoveto(mut main, mut temp, vc, rowid)
+    if m is btree.Rc: return stopCode(m.code)
+    now res = m
+    return afterSeek(mut main, mut temp, vc, exact_code, res)
+  default_rc = if code == ops.opSeekGT() or code == ops.opSeekLE(): -1 else: 1
+  mut probe = vmKey(key, key.length(), default_rc, info)
+  m = btIndexMoveto(mut main, mut temp, vc, mut probe)
+  if m is btree.Rc: return stopCode(m.code)
+  if probe.corrupt(): return corrupt()
+  now res = m
+  afterSeek(mut main, mut temp, vc, code, res)
+
+fn afterSeek(
+  mut main: btree.Btree
+  mut temp: btree.Btree
+  vc: VCursor
+  code: int
+  res: int
+) -> bool | Stop:
+  if code == ops.opSeekGE() or code == ops.opSeekGT():
+    if res < 0 or (res == 0 and code == ops.opSeekGT()):
+      more = btNext(mut main, mut temp, vc)
+      if more is btree.Rc: return stopCode(more.code)
+      return not more
+    return false
+  if res > 0 or (res == 0 and code == ops.opSeekLT()):
+    more = btPrev(mut main, mut temp, vc)
+    if more is btree.Rc: return stopCode(more.code)
+    return not more
+  btEof(main, temp, vc)
+
+// xs[i] = v, when i is in range.
+fn put<T>(mut xs: List<T>, i: int, v: T):
+  if i >= 0 and i < xs.length(): now xs[i] = v
+
+// put, and the register loses its subtype (MEM_Subtype): every write
+// but a copy clears it in SQLite. subs holds the registers that have one.
+fn putReg(mut regs: List<Value>, mut subs: Map<int, int>, i: int, v: Value):
+  put(mut regs, i, v)
+  if subs.length() > 0: now subs.remove(i)
+
+// OP_Copy, OP_SCopy and OP_Move: register to takes register from's value,
+// and its subtype if keep.
+fn copyReg(mut regs: List<Value>, mut subs: Map<int, int>, from: int, to: int, keep: bool):
+  put(mut regs, to, reg(regs, from))
+  if subs.length() == 0: return
+  s = if keep: subs.get(from) ?: 0 else: 0
+  if s != 0: now subs[to] = s else: now subs.remove(to)
+
+// The subtypes of n registers from `from`, 0 for none; [] where no
+// register has one.
+fn subRange(subs: Map<int, int>, from: int, n: int) -> List<int>:
+  mut out: List<int> = []
+  if subs.length() == 0: return out
+  let i = 0
+  while i < n:
+    now out.push(subs.get(from.add(i, saturate)) ?: 0)
+    now i = i.add(1, saturate)
+  out
+
+// sqlite3JournalModename.
+fn journalModeName(mode: int) -> str:
+  if:
+    | mode == 1: "persist"
+    | mode == 2: "off"
+    | mode == 3: "truncate"
+    | mode == 4: "memory"
+    | mode == 5: "wal"
+    | else: "delete"
+
+// OP_Setting: what sqlite3Pragma does to the connection for busy_timeout,
+// synchronous, cache_size, locking_mode, the flag PRAGMAs and mmap_size.
+fn setting(mut db: Db, mut main: btree.Btree, which: int, v: int, p5: int) -> Value | Stop:
+  set = p5.bitAnd(1) != 0
+  if which == ops.settingBusyTimeout():
+    // sqlite3_busy_timeout: 0 or less turns the wait off.
+    if set:
+      now db.busy_timeout = v.max(0)
+      now main.setBusyTimeout(db.busy_timeout)
+    return SqlInt(v: db.busy_timeout)
+  if which == ops.settingSynchronous():
+    if set:
+      if not db.autocommit:
+        return Stop(
+          code: 1
+          message: "Safety level may not be changed inside a transaction"
+          action: 2
+        )
+      now db.safety_level = v
+      setPagerFlags(mut db, mut main)
+    return SqlInt(v: db.safety_level.sub(1, saturate))
+  if which == ops.settingCacheSize():
+    if set:
+      now db.cache_size = v
+      now main.setCacheSize(v)
+    return SqlInt(v: db.cache_size)
+  if which == ops.settingLockingMode():
+    // A plain `PRAGMA locking_mode` asks for the connection's default; any
+    // other form sets or asks the main database's pager, and without a
+    // schema name it sets the default too.
+    named = p5.bitAnd(2) != 0
+    let mode = db.lock_mode
+    if named or v >= 0:
+      if not named: now db.lock_mode = v
+      now mode = now main.lockingMode(v)
+    return SqlText(v: (if mode == 1: "exclusive" else: "normal").bytes())
+  if which == ops.settingFlag():
+    if set:
+      now db.flags = if p5.bitAnd(2) != 0: db.flags.bitOr(v) else: db.flags.bitAnd(v.bitNot())
+      setPagerFlags(mut db, mut main)
+      now main.setCellSizeCheck(db.flags.bitAnd(ops.flagCellSizeCheck()) != 0)
+    return SqlInt(v: if db.flags.bitAnd(v) != 0: 1 else: 0)
+  if which == ops.settingPageSize():
+    // PRAGMA page_size: pragma.c ignores what sqlite3BtreeSetPageSize
+    // returns, since a page size that no longer changes is no error.
+    if set:
+      r = now main.setPageSize(v, 0, false)
+    return SqlInt(v: main.pageSize())
+  if which == ops.settingMmapSize():
+    // SQLITE_FCNTL_MMAP_SIZE answers NOTFOUND without a file: no row. With
+    // one, memory mapping is always off here.
+    if main.filename() == "":
+      return SqlNull()
+    return SqlInt(v: 0)
+  if which == ops.settingWalAutocheckpoint():
+    if set: now main.setAutocheckpoint(v)
+    return SqlInt(v: main.autocheckpoint())
+  Stop(code: 1, message: f'internal error: setting ${which}', action: 2)
+
+// setAllPagerFlags: only outside a transaction. Cache spill is always on.
+fn setPagerFlags(mut db: Db, mut main: btree.Btree):
+  if not db.autocommit: return
+  full = if db.flags.bitAnd(ops.flagFullFsync()) != 0: 0x08 else: 0
+  now main.setPagerFlags(db.safety_level.bitOr(full).bitOr(0x20))
+
+// OP_IsType's bits: 0x01 INTEGER, 0x02 FLOAT, 0x04 TEXT, 0x08 BLOB, 0x10 NULL.
+fn serialTypeMask(t: int) -> int:
+  if t >= 12: return (if t.bitAnd(1) == 1: 0x04 else: 0x08)
+  if t == 7: return 0x02
+  if t == 0 or t == 10 or t == 11: return 0x10
+  0x01
+
+fn valueTypeMask(v: Value) -> int:
+  if:
+    | v is SqlInt: 0x01
+    | v is SqlReal: 0x02
+    | v is SqlText: 0x04
+    | v is SqlBlob: 0x08
+    | else: 0x10

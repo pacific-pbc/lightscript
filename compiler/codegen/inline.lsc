@@ -1,0 +1,1114 @@
+// Inlining of small leaf functions, on ops. A call
+// of a leaf becomes a copy of the leaf's ops in its caller, so a helper
+// such as SHA-512's `rotate` costs no call, no frame and no trip of its
+// arguments and result through the stack.
+//
+// A leaf is a function that:
+// 1. has no `Call`, `CallAddr`, print op, `Asm` or `FrameAddr`, once the
+//    leaves it calls are inlined into it;
+// 2. is not marked `noinline` (`Enter.noinline`, a runtime unit's
+//    `@noinline`);
+// 3. has at most `leafLimit()` ops after its `Enter`, its own inlined
+//    calls included, and ends with a `Return`.
+// A function is never inlined into itself. The leaves are found callees
+// first, so a function whose only calls are of leaves can be one too.
+//
+// A stub is a function that would be a leaf but for its calls (`isStub`):
+// a wrapper such as runtime/tasks.lsc's `schedulerLock`, or
+// runtime/heap.lsc's `mutexLock`, an atomic swap with a futex wait behind
+// it. It has at most `stubLimit()` ops, its inlined calls included, and
+// calls neither itself nor a function with an `Asm` op. It is copied as a
+// leaf is, its calls with it, into a caller that takes stubs
+// (`takesStubs`). A call writes the red zone below rsp, where values
+// from `Enter.kept` on live, so the caller's `Enter.kept` is raised past
+// the copy's values that the stub kept across its calls (`grown`).
+//
+// A stub goes only where the heap's stop names the same function (L3.4,
+// compiler/lsc2/heap.lsc, `stopSiteOps`): where the program has sites
+// (`Code.sites`), the stub and its caller are both of site 0, functions
+// that are not the program's own. The stop reads the return address in
+// the function that called `alloc`, and, when that function's site is 0,
+// the one in its caller. `alloc` reads its frame pointer with an `Asm`
+// op, so no stub calls it, and a return address that a copy moves from a
+// stub into its caller moves between two functions of site 0. Without
+// sites, the stop reads no return address.
+//
+// At each call of a leaf, the leaf's values are renumbered past the
+// caller's own, its parameters are copied from the call's arguments (or,
+// for one the leaf never writes, read as the argument itself:
+// `takenArguments`), its
+// labels become fresh ones from `Code.labels` on, and each `Return`
+// becomes a copy to the call's result and a jump to a label after the
+// copied ops (none after the last op). Each call's values are dead once
+// its result is copied, so all of a caller's calls share one block of
+// values past its own: its `Enter.values` grows by its largest leaf's,
+// not by their sum. The new values are past `Enter.kept`, which holds
+// for a leaf: no call is among its copied ops. A stub's are (below); and
+// `grownHoisted`'s hoist may raise `kept` past them, where it moves ops
+// out of a loop with a safe point.
+//
+// Where a call passes a literal to a leaf that runs straight through, the
+// copy works out what the literal makes constant (`literalsFolded`): a rotate helper such as SHA-512's `rotr64`, called with a
+// literal count, keeps its two shifts by immediates and loses the compare
+// and selects that guard a count past the width.
+//
+// compiler/lsc2 runs this on a program's linked ops, before it makes the
+// checked entries and their adapters (stacks.lsc, `checkedEntries`).
+// So no leaf is inlined into an entry, whose frame no stack check covers,
+// and each checked function's bound counts the values it gained
+// (stacks.lsc, `frameBytes`). Code whose entries are made
+// (`Code.entries`) is refused, so that order is no comment's to keep.
+//
+// Each op kind has its own arm in `leafOp` and in `renumbered`, with no
+// `else`: a new kind is a compile error here until it says whether a leaf
+// may have it and which of its fields are values and labels.
+//
+// Separate compilation: a function's ops now depend on the ops of the
+// leaves it calls, in any unit, so leaves are inlined across units and a
+// cached object must be keyed on them. lsc2 keeps no object per module
+// yet: `lsc2 run`'s cache keys a whole build, the compiler and runtime/
+// included (run.lsc). The Rust lsc's object cache keys
+// a module on its text and its imports' API hashes, which a body
+// edit leaves as they are. When lsc2 keeps objects so keyed,
+// each module's key must also take, for each function of another
+// module that it calls, that function's ops as this pass copies
+// them, or that it is no leaf; the runtime's leaves, such as
+// ed25519.lsc's `rotate`, are in the compiler's key.
+
+// The most ops a leaf has after its `Enter`.
+fn leafLimit() -> int:
+  24
+
+// The most ops a stub has after its `Enter` (`isStub`).
+fn stubLimit() -> int:
+  12
+
+// Function `index`'s ops in a list of ops: its `Enter` at `start`, and
+// its last op before `end`.
+pub struct FuncOps:
+  index: int
+  start: int
+  end: int
+
+// The next label that no op uses yet.
+struct Labels:
+  next: int
+
+// What `findLeaves` found: each leaf's ops as a caller copies them, its
+// `Enter` first, by function index, stubs (`isStub`) among them; which of
+// them are stubs; and the ops, with its calls of leaves inlined, of each
+// function it worked out, which are written as they are.
+pub struct Found:
+  leaves: Map<int, List<Op>>
+  stubs: Map<int, bool>
+  bodies: Map<int, List<Op>>
+
+// `code` with each call of a leaf replaced by the leaf's ops, and
+// `Code.labels` raised past the labels that the copies take; or an error
+// for code whose checked entries are made.
+pub fn inlineLeaves(code: Code) -> Code | CodegenError:
+  plan = inlinePlan(code)!
+  run = inlinedOps(plan, code.ops, 0, code.ops.length(), plan.labels)
+  Code(...code, ops: run.ops, labels: run.labels)
+
+// What inlining a program's leaves works out before it copies the other
+// functions (`inlinePlan`): the leaves and the functions `findLeaves`
+// worked out (`Found`), the first label that no op and none of those
+// uses, and how many labels one copy of each leaf takes, by index
+// (`inlineCall`). The other functions can then be copied in runs of whole
+// functions, each in a task of its own (compiler/lsc2, `linkPlanned`):
+// each run's labels start where the runs before it end (`inlineLabels`),
+// so the labels, and the ops, are those of one run over all the ops.
+// `sites` is `Code.sites`, which says which functions take stubs.
+// `safe_point` is the safe point's function index, or -1 for none: each
+// function that `inlinedOps` copies a leaf into (not one `findLeaves`
+// worked out) has its loops' invariant ops run before them again
+// (`grownHoisted`, with hoist.lsc's `hoistInvariants`), which with it may
+// take a loop with a safe point.
+pub struct InlinePlan:
+  found: Found
+  labels: int
+  copies: Map<int, int>
+  sites: List<int>
+  safe_point: int = -1
+
+// A run of ops with its leaves inlined (`inlinedOps`), and the first label
+// after the ones its copies took.
+pub struct InlinedOps:
+  ops: List<Op>
+  labels: int
+
+// `InlinePlan` for `code`, or an error for code whose checked entries are
+// made.
+pub fn inlinePlan(code: Code) -> InlinePlan | CodegenError:
+  if code.entries:
+    return CodegenError(
+      message: "lsc2 inlines leaves only before it makes the checked entries, so each entry's bound counts its body's values"
+    )
+  scan = funcScanOf(code.ops)
+  mut labels = Labels(next: code.labels)
+  found = findLeaves(code.ops, scan, code.sites, mut labels)
+  mut copies = Map<int, int>()
+  for index, leaf in found.leaves:
+    now copies[index] = copyLabels(leaf)
+  InlinePlan(found: found, labels: labels.next, copies: copies, sites: code.sites)
+
+// How many labels a copy of `leaf` takes: those `inlineCall` takes for a
+// call that fits it.
+fn copyLabels(leaf: List<Op>) -> int:
+  head = enterOf(leaf.get(0)) ?: return 0
+  mut args: List<Operand> = []
+  while args.length() < head.params:
+    now args.push(Lit(value: 0))
+  mut labels = Labels(next: 0)
+  mut out: List<Op> = []
+  taken = inlineCall(Call(dst: 0, callee: -1, args: args), leaf, 0, mut labels, mut out)
+  if taken < 0: return 0
+  labels.next
+
+// How many labels `inlinedOps` takes for ops `first` to `end` of `ops`.
+pub fn inlineLabels(plan: InlinePlan, ops: List<Op>, first: int, end: int) -> int:
+  let count = 0
+  let index = -1
+  let open = false
+  let stubs = false
+  let at = runStart(first)
+  while at < end:
+    op = ops.get(at) ?: break
+    if op is Enter:
+      now index = op.index
+      now open = not worked(plan.found, op.index)
+      now stubs = takesStubs(plan.sites, op.index)
+    elif open and op is Call and op.callee != index:
+      if leaf := plan.found.leaves.get(op.callee):
+        if argsFit(op, leaf) and (stubs or not plan.found.stubs.has(op.callee)):
+          now count = count.add(plan.copies.get(op.callee) ?: 0, saturate)
+    now at = at.add(1, saturate)
+  count
+
+// Where a run of ops `first` to `end` starts its walk: at `first`, read by
+// index, not from op 0. `inlinedRuns` (lsc2's units.lsc) gives each of its
+// tasks a run of the program's ops, and a walk from op 0 that skipped the
+// ops before `first` made the runs' work grow with their count times the
+// program's ops: on a large program's edit build, the skipping alone was
+// most of the build's CPU.
+fn runStart(first: int) -> int:
+  if first > 0: first else: 0
+
+// Ops `first` to `end` of `ops`, whole functions from 0 or from an
+// `Enter` on, with each call of a leaf replaced by the leaf's ops, the
+// copies' labels from `labels` on. A function that `findLeaves` worked out
+// is its ops as it worked them out; ops before the first `Enter`, if any,
+// stay as they are.
+// The leaves are a binding of their own, taken once: `plan.found.leaves`
+// passed to `inlinedOp` beside its `mut` arguments would be a copy for each
+// op, which adds one to the map's count and drops it again (lsc2's
+// lower.lsc, `pinned`), and every run's task would do so on the same count.
+pub fn inlinedOps(plan: InlinePlan, ops: List<Op>, first: int, end: int, labels: int) -> InlinedOps:
+  leaves = plan.found.leaves
+  stubs = plan.found.stubs
+  mut out: List<Op> = []
+  mut fresh = Labels(next: labels)
+  let enter = Enter(index: -1, params: 0, values: 0, kept: 0, noinline: false)
+  let at_enter = -1
+  let block = Taken(values: 0, kept: 0)
+  let takes = false
+  // Whether an `Enter` came, and whether its function's ops are copied
+  // here rather than worked out.
+  let seen = false
+  let open = false
+  let at = runStart(first)
+  while at < end:
+    op = ops.get(at) ?: break
+    if op is Enter:
+      if open: grownHoisted(mut out, at_enter, enter, block, plan.safe_point)
+      now seen = true
+      now open = not worked(plan.found, op.index)
+      if open:
+        now enter = op
+        now at_enter = out.length()
+        now block = Taken(values: 0, kept: 0)
+        now takes = takesStubs(plan.sites, op.index)
+        now out.push(op)
+      else:
+        for worked_op in plan.found.bodies.get(op.index) ?: []:
+          now out.push(worked_op)
+    elif open:
+      taken = inlinedOp(op, enter, leaves, stubs, takes, mut fresh, mut out)
+      now block = widest(block, taken)
+    elif not seen:
+      now out.push(op)
+    now at = at.add(1, saturate)
+  if open: grownHoisted(mut out, at_enter, enter, block, plan.safe_point)
+  InlinedOps(ops: out, labels: fresh.next)
+
+// Whether `findLeaves` worked out the ops of function `index`.
+fn worked(found: Found, index: int) -> bool:
+  (found.bodies.get(index) ?: []).length() > 0
+
+// Each function of `ops`, in order (`FuncOps`), and those whose ops hold
+// an `Asm` op, for `isStub`: one walk of the ops. `findLeaves` read each
+// function's ops a second time, by index, for the `Asm` ops: about 21 ms
+// of an edit build of a large program on the main thread.
+pub struct FuncScan:
+  funcs: List<FuncOps>
+  asm: Map<int, bool>
+
+pub fn funcScanOf(ops: List<Op>) -> FuncScan:
+  mut out: List<FuncOps> = []
+  mut asm = Map<int, bool>()
+  let at = 0
+  let start = -1
+  let index = -1
+  for op in ops:
+    if op is Enter:
+      if start >= 0: now out.push(FuncOps(index: index, start: start, end: at))
+      now start = at
+      now index = op.index
+    elif op is Asm and start >= 0:
+      now asm[index] = true
+    now at = at.add(1, saturate)
+  if start >= 0: now out.push(FuncOps(index: index, start: start, end: at))
+  FuncScan(funcs: out, asm: asm)
+
+// Whether function `f` may be a leaf once the leaves it calls are inlined:
+// not `noinline`, at most `leafLimit()` ops after its `Enter`, the last a
+// `Return`, and no op but a `Call` that a leaf may not have.
+pub fn mayBeLeaf(ops: List<Op>, f: FuncOps) -> bool:
+  enter = enterOf(ops.get(f.start)) ?: return false
+  if enter.noinline: return false
+  if f.end.sub(f.start, saturate).sub(1, saturate) > leafLimit(): return false
+  last = ops.get(f.end.sub(1, saturate)) ?: return false
+  if not (last is Return): return false
+  let i = f.start.add(1, saturate)
+  while i < f.end:
+    op = ops.get(i) ?: return false
+    if not leafOp(op): return false
+    now i = i.add(1, saturate)
+  true
+
+// `op` if it is an `Enter`, else null.
+fn enterOf(op: Op | null) -> Enter | null:
+  if op is Enter: return op
+  null
+
+// Whether a leaf may have `op`, a call of another leaf aside: any op but
+// a call, a print, an `Asm`, a `FrameAddr`, an `Enter` or a `StackCheck`,
+// which only a checked entry has. A `Call` may be of a leaf, which
+// `isLeaf` checks once those are inlined.
+fn leafOp(op: Op) -> bool:
+  if op:
+    | is Enter: false
+    | is Return: true
+    | is Copy: true
+    | is Arith: true
+    | is Compare: true
+    | is Checked: true
+    | is Unary: true
+    | is FloatArith: true
+    | is FloatCompare: true
+    | is FloatConvert: true
+    | is Select: true
+    | is Place: true
+    | is Jump: true
+    | is Branch: true
+    | is Call: true
+    | is Load: true
+    | is Store: true
+    | is LoadAcquire: true
+    | is StoreRelease: true
+    | is CompareSwap: true
+    | is AtomicUpdate: true
+    | is FrameAddr: false
+    | is DataAddr: true
+    | is ThreadAddr: true
+    | is FuncAddr: true
+    | is CallAddr: false
+    | is CopyBytes: true
+    | is EqualBytes: true
+    | is Syscall: true
+    | is Asm: false
+    | is PrintString: false
+    | is PrintBytes: false
+    | is PrintInt: false
+    | is PrintBool: false
+    | is StackCheck: false
+
+// `findLeaves` of `ops` from first free label `labels`, for a check of
+// another walk's leaves (compiler/lsc2/lower_forms.lsc,
+// `formLeafDifference`): `scan` may name functions with an `Asm` op whose
+// ops `ops` leaves out.
+pub fn foundOf(ops: List<Op>, scan: FuncScan, sites: List<int>, labels: int) -> Found:
+  mut next = Labels(next: labels)
+  findLeaves(ops, scan, sites, mut next)
+
+// The leaves among `scan.funcs`, callees first: a function that may be a
+// leaf (`mayBeLeaf`) is worked out after each such function it calls, and
+// is a leaf if no call is left in it once those that are leaves are
+// inlined, and it still has at most `leafLimit()` ops. A call back into a
+// function still being worked out, on a cycle of calls, stays a call, so
+// no function on a cycle is a leaf.
+fn findLeaves(ops: List<Op>, scan: FuncScan, sites: List<int>, mut labels: Labels) -> Found:
+  mut leaves = Map<int, List<Op>>()
+  mut stubs = Map<int, bool>()
+  mut bodies = Map<int, List<Op>>()
+  mut maybe = Map<int, FuncOps>()
+  funcs = scan.funcs
+  asm = scan.asm
+  for f in funcs:
+    if mayBeLeaf(ops, f): now maybe[f.index] = f
+  // 1 while a function is being worked out, 2 once it is.
+  mut phase = Map<int, int>()
+  for root in funcs:
+    if not maybe.has(root.index) or phase.has(root.index): continue
+    now phase[root.index] = 1
+    mut stack: List<FuncOps> = [root]
+    while stack.length() > 0:
+      f = stack.get(stack.length().sub(1, saturate)) ?: break
+      next = unworkedCallee(ops, f, maybe, phase)
+      if next is FuncOps:
+        now phase[next.index] = 1
+        now stack.push(next)
+        continue
+      mut body: List<Op> = []
+      inlineInto(ops, f, leaves, stubs, takesStubs(sites, f.index), mut labels, mut body)
+      now bodies[f.index] = body
+      if isLeaf(body):
+        now leaves[f.index] = body
+      elif takesStubs(sites, f.index) and isStub(body, f.index, asm):
+        now leaves[f.index] = body
+        now stubs[f.index] = true
+      now phase[f.index] = 2
+      now stack.pop()
+  Found(leaves: leaves, stubs: stubs, bodies: bodies)
+
+// The first function that `f` calls that may be a leaf and is not yet
+// being worked out, or null.
+fn unworkedCallee(
+  ops: List<Op>
+  f: FuncOps
+  maybe: Map<int, FuncOps>
+  phase: Map<int, int>
+) -> FuncOps | null:
+  let i = f.start.add(1, saturate)
+  while i < f.end:
+    op = ops.get(i) ?: break
+    if op is Call and op.callee != f.index and not phase.has(op.callee):
+      if callee := maybe.get(op.callee): return callee
+    now i = i.add(1, saturate)
+  null
+
+// Whether `body`, a function's ops with its `Enter` first and its calls
+// of leaves inlined, is a leaf's: no call is left, and at most
+// `leafLimit()` ops follow the `Enter`.
+fn isLeaf(body: List<Op>) -> bool:
+  if body.length().sub(1, saturate) > leafLimit(): return false
+  for op in body:
+    if op is Call: return false
+  true
+
+// Function `f`'s ops onto `out`, each call of one of `leaves` replaced by
+// the leaf's ops (`inlineCall`), a stub's only where `takes`, and its
+// `Enter` grown for the copies (`grown`).
+fn inlineInto(
+  ops: List<Op>
+  f: FuncOps
+  leaves: Map<int, List<Op>>
+  stubs: Map<int, bool>
+  takes: bool
+  mut labels: Labels
+  mut out: List<Op>
+):
+  enter = enterOf(ops.get(f.start)) ?: return
+  at_enter = out.length()
+  now out.push(enter)
+  let block = Taken(values: 0, kept: 0)
+  let i = f.start.add(1, saturate)
+  while i < f.end:
+    op = ops.get(i) ?: break
+    now i = i.add(1, saturate)
+    taken = inlinedOp(op, enter, leaves, stubs, takes, mut labels, mut out)
+    now block = widest(block, taken)
+  grown(mut out, at_enter, enter, block)
+
+// What the copies in a function take past its own values, from its
+// `Enter.values` on: `values` of them, the most that one copy takes, and
+// of those the first `kept`, the most that a stub's copy keeps across its
+// calls (`keptBy`).
+struct Taken:
+  values: int
+  kept: int
+
+// The larger of `a` and `b`'s values, and of their kept values.
+fn widest(a: Taken, b: Taken) -> Taken:
+  Taken(
+    values: if b.values > a.values: b.values else: a.values
+    kept: if b.kept > a.kept: b.kept else: a.kept
+  )
+
+// Op `op` of the function that `enter` enters, onto `out`: a call of one
+// of `leaves` (not of the function itself) as the leaf's ops
+// (`inlineCall`), where the leaf is no stub or the function `takes` stubs,
+// and any other op as it is. Gives what the copy takes past the
+// function's own values, or none.
+fn inlinedOp(
+  op: Op
+  enter: Enter
+  leaves: Map<int, List<Op>>
+  stubs: Map<int, bool>
+  takes: bool
+  mut labels: Labels
+  mut out: List<Op>
+) -> Taken:
+  if op is Call and op.callee != enter.index:
+    if leaf := leaves.get(op.callee):
+      stub = stubs.has(op.callee)
+      if takes or not stub:
+        taken = inlineCall(op, leaf, enter.values, mut labels, mut out)
+        if taken >= 0: return Taken(values: taken, kept: if stub: keptBy(leaf) else: 0)
+  now out.push(op)
+  Taken(values: 0, kept: 0)
+
+// The function whose `Enter`, `enter`, is at place `at` of `out`, with
+// its `Enter.values` raised by `block.values`, the most values that a copy
+// of one of its leaves takes, and its `Enter.kept` raised, where a stub's
+// copy keeps values across its calls, to `enter.values + block.kept`, so
+// that those values have slots below rbp rather than in the red zone that
+// the calls write.
+fn grown(mut out: List<Op>, at: int, enter: Enter, block: Taken):
+  if block.values > 0 and at >= 0 and at < out.length():
+    let kept = enter.kept
+    reach = enter.values.add(block.kept, saturate)
+    if block.kept > 0 and reach > kept: now kept = reach
+    now out[at] = Enter(...enter, values: enter.values.add(block.values, saturate), kept: kept)
+
+// `grown`, then, where a leaf was copied in (`block.values` > 0), the
+// function's loops' invariant ops run before them (hoist.lsc): a test the
+// copy brought in may read only what the loop never writes, as a tag test
+// of a parameter does. It takes no labels, so `inlineLabels` stays exact.
+fn grownHoisted(mut out: List<Op>, at: int, enter: Enter, block: Taken, safe_point: int):
+  grown(mut out, at, enter, block)
+  if block.values <= 0: return
+  head = enterOf(out.get(at)) ?: return
+  body = out.drop(at)
+  hoisted = hoistInvariants(body, safe_point, head.values, head.kept)
+  if hoisted.values == head.values and hoisted.ops.length() == body.length(): return
+  while out.length() > at:
+    _ = now out.pop()
+  now out.reserve(hoisted.ops.length())
+  now out.push(Enter(...head, values: hoisted.values, kept: hoisted.kept))
+  for op in hoisted.ops.drop(1):
+    now out.push(op)
+
+// The values of a stub, `leaf`, whose `Enter` is first, that its calls
+// may find live, counted from its first: those below its `Enter.kept`, and
+// its parameters, which a target gives slots of their own (target_x86_64
+// and target_arm64, `shapeOf`) and a copy gives values of the caller's.
+fn keptBy(leaf: List<Op>) -> int:
+  head = enterOf(leaf.get(0)) ?: return 0
+  if head.params > head.kept: head.params else: head.kept
+
+// Whether function `index` takes stubs (`isStub`): every function where
+// the program has no sites, else one of site 0, which is not the program's
+// own.
+fn takesStubs(sites: List<int>, index: int) -> bool:
+  sites.length() == 0 or (sites.get(index) ?: 0) == 0
+
+// Whether `body`, the ops of function `index` with its `Enter` first and
+// its calls of leaves and stubs inlined, is a stub's: it has a call left,
+// and at most `stubLimit()` ops follow its `Enter`, and no call is of
+// itself or of a function in `asm`, those with an `Asm` op. The other ops
+// are a leaf's (`mayBeLeaf`).
+fn isStub(body: List<Op>, index: int, asm: Map<int, bool>) -> bool:
+  if body.length().sub(1, saturate) > stubLimit(): return false
+  let calls = 0
+  for op in body:
+    if op is Call:
+      if op.callee == index or asm.has(op.callee): return false
+      now calls = calls.add(1, saturate)
+  calls > 0
+
+// Whether `call` passes `leaf` as many arguments as it has parameters, so
+// that `inlineCall` copies it.
+fn argsFit(call: Call, leaf: List<Op>) -> bool:
+  head = enterOf(leaf.get(0)) ?: return false
+  call.args.length() == head.params
+
+// The ops of `leaf`, whose `Enter` is first, in place of `call`, onto
+// `out`: its values from `base` on, its parameters copied from the call's
+// arguments, its labels fresh from `labels`, and each `Return` a copy to
+// the call's result, then a jump past the copied ops where it is not the
+// last op; for a straight leaf given a literal, with what the literal
+// makes constant worked out (`literalsFolded`). Gives how many values the
+// copy takes from `base` on, or -1, with nothing written, where the
+// call's arguments are not the leaf's parameters.
+fn inlineCall(call: Call, leaf: List<Op>, base: int, mut labels: Labels, mut out: List<Op>) -> int:
+  if not argsFit(call, leaf): return -1
+  head = enterOf(leaf.get(0)) ?: return -1
+  size = if head.values > head.params: head.values else: head.params
+  if literalArgument(call.args) and straightLeaf(leaf) and not anyCall(leaf):
+    mut copied: List<Op> = []
+    copiedLeaf(call, leaf, base, mut labels, mut copied)
+    for op in literalsFolded(copied, base, size):
+      now out.push(op)
+    return size
+  copiedLeaf(call, leaf, base, mut labels, mut out)
+  size
+
+// The ops `inlineCall` writes for `call` of `leaf`, onto `out`: a
+// parameter that takes its argument (`takenArguments`) gets no `Copy`, and
+// the copy's ops read the argument in its place.
+fn copiedLeaf(call: Call, leaf: List<Op>, base: int, mut labels: Labels, mut out: List<Op>):
+  in_place = takenArguments(call, leaf, base)
+  let p = 0
+  for arg in call.args:
+    if not in_place.has(p): now out.push(Copy(dst: base.add(p, saturate), src: arg))
+    now p = p.add(1, saturate)
+  last = leaf.length().sub(1, saturate)
+  // The label after the copy, for a `Return` before the last op.
+  let after = -1
+  let k = 1
+  while k < last:
+    if leaf.get(k) is Return:
+      now after = labels.next
+      now labels.next = labels.next.add(1, saturate)
+      break
+    now k = k.add(1, saturate)
+  mut fresh = Map<int, int>()
+  now k = 1
+  while k <= last:
+    op = leaf.get(k) ?: break
+    if op is Return:
+      // A call that keeps gives no result (ops.lsc, `Call.keeps`): its
+      // `dst` is never written.
+      if not call.keeps:
+        now out.push(Copy(dst: call.dst, src: shifted(op.value, base, in_place)))
+      if k < last: now out.push(Jump(label: after))
+    else:
+      now out.push(renumbered(op, base, in_place, mut fresh, mut labels))
+    now k = k.add(1, saturate)
+  if after >= 0: now out.push(Place(label: after))
+
+// The parameters of `leaf`, whose `Enter` is first, that read `call`'s
+// argument itself in a copy whose values start at `base`, each by its
+// number in the leaf with the argument it reads: the copy then has no `Copy` of the argument to the
+// parameter, a register-to-register move at nearly every site of a helper
+// such as `jsonByte(bytes, at)`. A parameter takes its argument only where
+// that reads the same value at each of the copy's reads:
+// 1. the argument is a value, not a literal: a literal keeps its `Copy`,
+//    which `literalsFolded` works out from, and not every operand of every
+//    op takes a literal;
+// 2. the leaf never writes the parameter (`writtenBy`), so each read of it
+//    is of the argument as the call passed it;
+// 3. the copy's own ops never write the argument: no value of the copy,
+//    `base` to `base + size`, is the argument. A caller's values are below
+//    `base` (its `Enter.values`), so this refuses only a caller whose
+//    numbers reach into the copy's. The `Copy` of a `Return` to the call's
+//    result may write the argument (`now x = f(x)`), but no op of the copy
+//    runs after it;
+// 4. the leaf has no call, so it is no stub (`isStub`): a stub's calls
+//    write the red zone below rsp, where a caller's value past its
+//    `Enter.kept` lives, and `grown` keeps only the copy's own parameters
+//    across them (`keptBy`).
+// `--inline off` copies no leaf, so it turns this off with the rest.
+fn takenArguments(call: Call, leaf: List<Op>, base: int) -> Map<int, Operand>:
+  mut in_place = Map<int, Operand>()
+  head = enterOf(leaf.get(0)) ?: return in_place
+  if anyCall(leaf): return in_place
+  size = if head.values > head.params: head.values else: head.params
+  end = base.add(size, saturate)
+  mut written = Map<int, bool>()
+  for op in leaf.drop(1):
+    for dst in writtenBy(op):
+      now written[dst] = true
+  let p = 0
+  for arg in call.args:
+    if arg is int and not written.has(p) and (arg < base or arg >= end): now in_place[p] = arg
+    now p = p.add(1, saturate)
+  in_place
+
+// Whether `ops` has a call: a stub's copy (`isStub`) is not worked out for
+// its literal arguments, as a leaf's is (`literalsFolded`).
+fn anyCall(ops: List<Op>) -> bool:
+  for op in ops:
+    if op is Call: return true
+  false
+
+// Whether any of `args` is a literal.
+fn literalArgument(args: List<Operand>) -> bool:
+  for arg in args:
+    if arg is Lit: return true
+  false
+
+// Whether `leaf`, whose `Enter` is first, runs straight through: no label,
+// jump or branch, and its one `Return` last. Its ops then run in order,
+// so a value written once is written before any op reads it.
+fn straightLeaf(leaf: List<Op>) -> bool:
+  last = leaf.length().sub(1, saturate)
+  let k = 1
+  while k <= last:
+    op = leaf.get(k) ?: return false
+    if op is Place or op is Jump or op is Branch: return false
+    if op is Return and k < last: return false
+    now k = k.add(1, saturate)
+  leaf.get(last) is Return
+
+// `ops`, one copy of a straight leaf (`straightLeaf`) whose values are
+// `base` to `base + size`, with what its literal arguments make constant
+// worked out: a rotate helper's count reaches its shifts as
+// a literal, which each target takes as an immediate, and the compare and
+// selects that guard a count past the width go. The ops run in order, so
+// each read is of the last write before it. An op that writes one of the
+// copy's values with a constant, a `Copy` of a literal or an `Arith`,
+// `Compare` or `Unary` of literals (`constantOf`), goes, and the ops after
+// it read the literal in its place (`literalsIn`) until something writes
+// the value again. An op outside the ones worked out (`takesLiterals`),
+// such as a division, a saturating or checked op, a shift by a count past
+// 63 and any float op, stays as the leaf has it: it reads the value, and
+// gets a `Copy` of the literal to it just before it. A `Select` on a
+// literal is a `Copy` of the side it picks, and a `Copy` of a value to
+// itself goes. Every label count stays as it was, so `copyLabels`, which
+// copies the leaf with literal arguments, still counts each copy's labels.
+// A value past the copy's, such as the call's result, is always written.
+fn literalsFolded(ops: List<Op>, base: int, size: int) -> List<Op>:
+  end = base.add(size, saturate)
+  // Each value's constant, while the last op that wrote it gave one.
+  mut known = Map<int, int>()
+  // The values of `known` whose op went, which no op has written since.
+  mut unwritten = Map<int, bool>()
+  mut out: List<Op> = []
+  for op in ops:
+    given = literalsIn(op, known)
+    kept = if takesLiterals(given): given else: op
+    for read in valuesRead(kept):
+      if unwritten.has(read):
+        now out.push(Copy(dst: read, src: Lit(value: known.get(read) ?: 0)))
+        now unwritten.remove(read)
+    folded = selectFolded(kept)
+    if folded is Copy:
+      src = folded.src
+      if src is int and src == folded.dst: continue
+    for dst in writtenBy(folded):
+      now known.remove(dst)
+      now unwritten.remove(dst)
+    if dst := soleDst(folded):
+      if dst >= base and dst < end:
+        if value := constantOf(folded):
+          now known[dst] = value
+          now unwritten[dst] = true
+          continue
+    now out.push(folded)
+  out
+
+// `op` reading literal `known[v]` in place of each value `v` that `known`
+// holds, where it reads a value as an `Arith`, `Compare`, `Unary`,
+// `Select`, `Copy` or `Return` operand. Any other op is as it was.
+fn literalsIn(op: Op, known: Map<int, int>) -> Op:
+  if op:
+    | is Copy: Copy(dst: op.dst, src: literalOf(op.src, known))
+    | is Arith: Arith(...op, a: literalOf(op.a, known), b: literalOf(op.b, known))
+    | is Compare: Compare(...op, a: literalOf(op.a, known), b: literalOf(op.b, known))
+    | is Unary: Unary(...op, a: literalOf(op.a, known))
+    | is Select:
+      Select(
+        dst: op.dst
+        cond: literalOf(op.cond, known)
+        a: literalOf(op.a, known)
+        b: literalOf(op.b, known)
+      )
+    | is Return: Return(value: literalOf(op.value, known))
+    | else: op
+
+// `operand`, or the literal `known` holds for it.
+fn literalOf(operand: Operand, known: Map<int, int>) -> Operand:
+  if operand is Lit: return operand
+  if value := known.get(operand): return Lit(value: value)
+  operand
+
+// `op`, a `Select` on a literal as a `Copy` of the side it picks.
+fn selectFolded(op: Op) -> Op:
+  if op is Select:
+    cond = op.cond
+    if cond is Lit: return Copy(dst: op.dst, src: if cond.value != 0: op.a else: op.b)
+  op
+
+// The one value `op` writes, for the ops `literalsFolded` may fold; else
+// null.
+fn soleDst(op: Op) -> int | null:
+  if op:
+    | is Copy: op.dst
+    | is Arith: op.dst
+    | is Compare: op.dst
+    | is Unary: op.dst
+    | else: null
+
+// What `op` makes of literals: a `Copy` of one, or an `Arith`, `Compare`
+// or `Unary` of them, worked out as compiler/codegen/ops.lsc defines each
+// op; else null.
+fn constantOf(op: Op) -> int | null:
+  if op is Copy:
+    src = op.src
+    if src is Lit: return src.value
+    return null
+  if op is Arith:
+    a = op.a
+    b = op.b
+    if a is Lit and b is Lit: return arithOf(op.op, a.value, b.value)
+    return null
+  if op is Compare:
+    a = op.a
+    b = op.b
+    if a is Lit and b is Lit:
+      holds = comparedOf(op.op, a.value, b.value) ?: return null
+      return if holds: 1 else: 0
+    return null
+  if op is Unary:
+    a = op.a
+    if a is Lit: return unaryOf(op.op, a.value)
+    return null
+  null
+
+// Whether `literalsFolded` may keep the literals `literalsIn` put in `op`:
+// a `Copy`, `Select` or `Return`, and an `Arith`, `Compare` or `Unary`
+// whose op `arithOf`, `comparedOf` or `unaryOf` works out, so the one
+// evaluator for each op also says which ops it folds. Any other op, such
+// as a division, a saturating op or a shift by a literal past 63, stays
+// as the leaf has it.
+fn takesLiterals(op: Op) -> bool:
+  if op:
+    | is Copy: true
+    | is Select: true
+    | is Return: true
+    | is Arith:
+      b = op.b
+      count = if b is Lit: b.value else: 0
+      arithOf(op.op, 0, count) is int
+    | is Compare: comparedOf(op.op, 0, 0) is bool
+    // 1, not 0: `ctznz` of 0 is undefined, so `unaryOf` gives null there
+    // though it folds every other number; `not` gives null for both.
+    | is Unary:
+      unaryOf(op.op, 1) is int
+    | else: false
+
+// `a` `op` `b` as an `Arith` gives it, for the ops that can't trap or
+// saturate: `+`, `-` and `*`, which wrap, `&`, `|` and `^`, and `<<`, `>>`
+// and `>>>` by a count from 0 to 63. Null for the others: `/`, `%`, `/u`
+// and `%u`, whose maker rules out a divisor of 0 and `int`'s minimum over
+// -1, `+sat`, `-sat`, `rotl` and `rotl32`, and a shift by a count past 63 or below
+// 0, which the targets count mod 64.
+fn arithOf(op: str, a: int, b: int) -> int | null:
+  if op == "+": return a.add(b, wrap)
+  if op == "-": return a.sub(b, wrap)
+  if op == "*": return a.mul(b, wrap)
+  if op == "&": return a.bitAnd(b)
+  if op == "|": return a.bitOr(b)
+  if op == "^": return a.bitXor(b)
+  if b < 0 or b > 63: return null
+  if op == "<<": return a.shiftLeft(b, wrap)
+  if op == ">>": return a.shiftRight(b)
+  if op == ">>>":
+    if b == 0: return a
+    return a.shiftRight(b).bitAnd(intMaxWord().shiftRight(b.sub(1, saturate)))
+  null
+
+// Whether `a` `op` `b` holds, as a `Compare` gives it; null for an op it
+// does not know.
+fn comparedOf(op: str, a: int, b: int) -> bool | null:
+  if op == "==": return a == b
+  if op == "!=": return a != b
+  if op == "<": return a < b
+  if op == "<=": return a <= b
+  if op == ">": return a > b
+  if op == ">=": return a >= b
+  // Unsigned: each with its top bit flipped compares as signed.
+  ua = a.bitXor(intMinWord())
+  ub = b.bitXor(intMinWord())
+  if op == "<u": return ua < ub
+  if op == "<=u": return ua <= ub
+  if op == ">u": return ua > ub
+  if op == ">=u": return ua >= ub
+  null
+
+// `a` as a `Unary` makes it: negated, which wraps, its low 8, 16 or 32
+// bits extended with zeros or with copies of their top bit, or its
+// trailing or leading 0 bits (64 for 0). Null for `not`, and for `ctznz`
+// of 0.
+fn unaryOf(op: str, a: int) -> int | null:
+  if op == "-": return (0).sub(a, wrap)
+  if op == "ctz": return a.trailingZeros()
+  // `ctznz` of 0 is undefined (ops.lsc), so it is never folded there.
+  if op == "ctznz":
+    return (if a == 0: null else: a.trailingZeros())
+  if op == "clz": return a.leadingZeros()
+  if op == "zx8": return a.bitAnd(255)
+  if op == "zx16": return a.bitAnd(65535)
+  if op == "zx32": return a.bitAnd(4294967295)
+  if op == "sx8": return a.shiftLeft(56, wrap).shiftRight(56)
+  if op == "sx16": return a.shiftLeft(48, wrap).shiftRight(48)
+  if op == "sx32": return a.shiftLeft(32, wrap).shiftRight(32)
+  null
+
+// `int`'s maximum and minimum, as words.
+fn intMaxWord() -> int:
+  9223372036854775807
+
+fn intMinWord() -> int:
+  intMaxWord().bitXor(-1)
+
+// The values `op` reads, each of which must be written before it
+// (`literalsFolded`).
+fn valuesRead(op: Op) -> List<int>:
+  if op:
+    | is Enter: []
+    | is Return: valuesOf([op.value])
+    | is Copy: valuesOf([op.src])
+    | is Arith: valuesOf([op.a, op.b])
+    | is Compare: valuesOf([op.a, op.b])
+    | is Checked: valuesOf([op.a, op.b])
+    | is Unary: valuesOf([op.a])
+    | is FloatArith: valuesOf([op.a, op.b])
+    | is FloatCompare: valuesOf([op.a, op.b])
+    | is FloatConvert: valuesOf([op.a])
+    | is Select: valuesOf([op.cond, op.a, op.b])
+    | is Place: []
+    | is Jump: []
+    | is Branch: valuesOf([op.cond])
+    | is Load: valuesOf([op.addr])
+    | is Store: valuesOf([op.addr, op.value])
+    | is LoadAcquire: valuesOf([op.addr])
+    | is StoreRelease: valuesOf([op.addr, op.value])
+    | is CompareSwap: valuesOf([op.addr, op.expected, op.new])
+    | is AtomicUpdate: valuesOf([op.addr, op.value])
+    | is DataAddr: []
+    | is ThreadAddr: []
+    | is FuncAddr: []
+    | is CopyBytes: valuesOf([op.to, op.from, op.bytes])
+    | is EqualBytes: valuesOf([op.a, op.b, op.bytes])
+    | is Syscall: valuesOf(op.args)
+    | is Call: valuesOf(op.args)
+    | is CallAddr: valuesOf([op.target, ...op.args])
+    | is FrameAddr: []
+    | is Asm:
+      mut uses: List<Operand> = []
+      for given in op.uses:
+        now uses.push(given.value)
+      valuesOf(uses)
+    | is PrintString: []
+    | is PrintBytes: valuesOf([op.addr, op.length])
+    | is PrintInt: valuesOf([op.value])
+    | is PrintBool: valuesOf([op.value])
+    | is StackCheck: []
+
+// The values among `operands`, literals left out.
+fn valuesOf(operands: List<Operand>) -> List<int>:
+  mut out: List<int> = []
+  for operand in operands:
+    if operand is int: now out.push(operand)
+  out
+
+// The values `op` writes.
+fn writtenBy(op: Op) -> List<int>:
+  if op:
+    | is Enter: []
+    | is Return: []
+    | is Copy: [op.dst]
+    | is Arith: [op.dst]
+    | is Compare: [op.dst]
+    | is Checked: [op.dst, op.flag]
+    | is Unary: [op.dst]
+    | is FloatArith: [op.dst]
+    | is FloatCompare: [op.dst]
+    | is FloatConvert: [op.dst]
+    | is Select: [op.dst]
+    | is Place: []
+    | is Jump: []
+    | is Branch: []
+    | is Load: [op.dst]
+    | is Store: []
+    | is LoadAcquire: [op.dst]
+    | is StoreRelease: []
+    | is CompareSwap: [op.dst]
+    | is AtomicUpdate: [op.dst]
+    | is DataAddr: [op.dst]
+    | is ThreadAddr: [op.dst]
+    | is FuncAddr: [op.dst]
+    | is CopyBytes: []
+    | is EqualBytes: [op.dst]
+    | is Syscall: [op.dst]
+    | is Call: (if op.keeps: [] else: [op.dst])
+    | is CallAddr: [op.dst]
+    | is FrameAddr: [op.dst]
+    | is Asm:
+      mut dsts: List<int> = []
+      for taken in op.results:
+        now dsts.push(taken.dst)
+      dsts
+    | is PrintString: []
+    | is PrintBytes: []
+    | is PrintInt: []
+    | is PrintBool: []
+    | is StackCheck: []
+
+// `operand` of a leaf as a copy of it reads it: a parameter that takes its
+// argument (`takenArguments`) as that argument, `in_place`, and any other
+// value's number moved up by `base`.
+fn shifted(operand: Operand, base: int, in_place: Map<int, Operand>) -> Operand:
+  if operand is Lit: return operand
+  if taken := in_place.get(operand): return taken
+  operand.add(base, saturate)
+
+// Label `label` of a leaf as one copy of it numbers it: fresh from
+// `labels` the first time `fresh` meets it.
+fn freshLabel(label: int, mut fresh: Map<int, int>, mut labels: Labels) -> int:
+  if known := fresh.get(label): return known
+  made = labels.next
+  now fresh[label] = made
+  now labels.next = labels.next.add(1, saturate)
+  made
+
+// Op `op` of a leaf as a copy of it in a caller has it: each value moved
+// up by `base`, or the argument a parameter takes (`in_place`,
+// `takenArguments`), and each label fresh (`freshLabel`). A leaf has no call,
+// print, `Asm`, `FrameAddr` or `Enter`, and its `Return`s become copies
+// (`inlineCall`), but each of those is moved too, so that no op keeps a
+// number of the leaf's own if `leafOp` lets more in.
+fn renumbered(
+  op: Op
+  base: int
+  in_place: Map<int, Operand>
+  mut fresh: Map<int, int>
+  mut labels: Labels
+) -> Op:
+  if op:
+    | is Enter: op
+    | is Return: Return(value: shifted(op.value, base, in_place))
+    | is Copy: Copy(dst: op.dst.add(base, saturate), src: shifted(op.src, base, in_place))
+    | is Arith:
+      Arith(
+        ...op
+        dst: op.dst.add(base, saturate)
+        a: shifted(op.a, base, in_place)
+        b: shifted(op.b, base, in_place)
+      )
+    | is Compare:
+      Compare(
+        ...op
+        dst: op.dst.add(base, saturate)
+        a: shifted(op.a, base, in_place)
+        b: shifted(op.b, base, in_place)
+      )
+    | is Checked:
+      Checked(
+        ...op
+        dst: op.dst.add(base, saturate)
+        flag: op.flag.add(base, saturate)
+        a: shifted(op.a, base, in_place)
+        b: shifted(op.b, base, in_place)
+      )
+    | is Unary: Unary(...op, dst: op.dst.add(base, saturate), a: shifted(op.a, base, in_place))
+    | is FloatArith:
+      FloatArith(
+        ...op
+        dst: op.dst.add(base, saturate)
+        a: shifted(op.a, base, in_place)
+        b: shifted(op.b, base, in_place)
+      )
+    | is FloatCompare:
+      FloatCompare(
+        ...op
+        dst: op.dst.add(base, saturate)
+        a: shifted(op.a, base, in_place)
+        b: shifted(op.b, base, in_place)
+      )
+    | is FloatConvert:
+      FloatConvert(...op, dst: op.dst.add(base, saturate), a: shifted(op.a, base, in_place))
+    | is Select:
+      Select(
+        dst: op.dst.add(base, saturate)
+        cond: shifted(op.cond, base, in_place)
+        a: shifted(op.a, base, in_place)
+        b: shifted(op.b, base, in_place)
+      )
+    | is Place: Place(label: freshLabel(op.label, mut fresh, mut labels))
+    | is Jump: Jump(...op, label: freshLabel(op.label, mut fresh, mut labels))
+    | is Branch:
+      Branch(
+        ...op
+        cond: shifted(op.cond, base, in_place)
+        label: freshLabel(op.label, mut fresh, mut labels)
+      )
+    | is Load: Load(...op, dst: op.dst.add(base, saturate), addr: shifted(op.addr, base, in_place))
+    | is Store:
+      Store(...op, addr: shifted(op.addr, base, in_place), value: shifted(op.value, base, in_place))
+    | is LoadAcquire:
+      LoadAcquire(...op, dst: op.dst.add(base, saturate), addr: shifted(op.addr, base, in_place))
+    | is StoreRelease:
+      StoreRelease(
+        ...op
+        addr: shifted(op.addr, base, in_place)
+        value: shifted(op.value, base, in_place)
+      )
+    | is CompareSwap:
+      CompareSwap(
+        ...op
+        dst: op.dst.add(base, saturate)
+        addr: shifted(op.addr, base, in_place)
+        expected: shifted(op.expected, base, in_place)
+        new: shifted(op.new, base, in_place)
+      )
+    | is AtomicUpdate:
+      AtomicUpdate(
+        ...op
+        dst: op.dst.add(base, saturate)
+        addr: shifted(op.addr, base, in_place)
+        value: shifted(op.value, base, in_place)
+      )
+    | is DataAddr: DataAddr(...op, dst: op.dst.add(base, saturate))
+    | is ThreadAddr: ThreadAddr(...op, dst: op.dst.add(base, saturate))
+    | is FuncAddr: FuncAddr(...op, dst: op.dst.add(base, saturate))
+    | is CopyBytes:
+      CopyBytes(
+        to: shifted(op.to, base, in_place)
+        from: shifted(op.from, base, in_place)
+        bytes: shifted(op.bytes, base, in_place)
+      )
+    | is EqualBytes:
+      EqualBytes(
+        dst: op.dst.add(base, saturate)
+        a: shifted(op.a, base, in_place)
+        b: shifted(op.b, base, in_place)
+        bytes: shifted(op.bytes, base, in_place)
+      )
+    | is Syscall:
+      Syscall(...op, dst: op.dst.add(base, saturate), args: allShifted(op.args, base, in_place))
+    | is Call:
+      Call(...op, dst: op.dst.add(base, saturate), args: allShifted(op.args, base, in_place))
+    | is CallAddr:
+      CallAddr(
+        dst: op.dst.add(base, saturate)
+        target: shifted(op.target, base, in_place)
+        args: allShifted(op.args, base, in_place)
+      )
+    | is FrameAddr: FrameAddr(...op, dst: op.dst.add(base, saturate))
+    | is Asm:
+      mut uses: List<AsmUse> = []
+      for given in op.uses:
+        now uses.push(AsmUse(register: given.register, value: shifted(given.value, base, in_place)))
+      mut results: List<AsmResult> = []
+      for taken in op.results:
+        now results.push(AsmResult(dst: taken.dst.add(base, saturate), register: taken.register))
+      Asm(...op, uses: uses, results: results)
+    | is PrintString: op
+    | is PrintBytes:
+      PrintBytes(addr: shifted(op.addr, base, in_place), length: shifted(op.length, base, in_place))
+    | is PrintInt: PrintInt(value: shifted(op.value, base, in_place))
+    | is PrintBool: PrintBool(value: shifted(op.value, base, in_place))
+    | is StackCheck: op
+
+// Each of `operands` as a copy of the leaf reads it (`shifted`): moved
+// up by `base`, or the argument a parameter takes (`in_place`).
+fn allShifted(operands: List<Operand>, base: int, in_place: Map<int, Operand>) -> List<Operand>:
+  mut out: List<Operand> = []
+  for operand in operands:
+    now out.push(shifted(operand, base, in_place))
+  out

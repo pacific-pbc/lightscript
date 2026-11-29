@@ -1,0 +1,156 @@
+import jobs
+
+// Where a lease's core time goes as finished jobs pile up. For each size
+// n, a state of n completed jobs and some waiting ones, then the slowest
+// and mean cost of each model call a worker's round makes, in µs:
+// 1. plain: fetch with its Leased applied, startRun with Started, finishRun
+//    with Ended, and an Enqueued, on a state the caller owns alone;
+// 2. aliased: the same round's Leased on a state another name still holds
+//    (snapbench's withCommit did this), so a write copies it;
+// 3. keyed: every finished job shares one coalesce key, as a trigger kind
+//    that fires all day does, and the round enqueues and fetches that key;
+// 4. prune: pruneJobs over n finals, none old enough, as the timer calls
+//    it once a minute, against pruneJobsByWalk, the walk it replaced; and
+//    pruneJobs once all are old.
+
+fn kind() -> jobs.Kind:
+  jobs.Kind(name: "noop", timeout_ms: 60_000, max_attempts: 3)
+
+fn doneJob(id: int, key: str | null) -> jobs.Job:
+  jobs.Job(
+    id: id
+    kind: "noop"
+    queue: "default"
+    args: "{}"
+    state: .completed
+    attempt: 1
+    max_attempts: 3
+    timeout_ms: 60_000
+    created_ms: 1000
+    due_ms: 1000
+    attempted_ms: 1000
+    finished_ms: 1000
+    unique_key: key
+    unique_preset: if key != null: .coalesce else: null
+  )
+
+fn stateOf(n: int, key: str | null) -> jobs.State:
+  mut st = jobs.emptyState()
+  let id = 1
+  while id <= n:
+    now st.apply(jobs.Enqueued(job: doneJob(id, key)), 0)
+    now id = id.add(1, saturate)
+  st
+
+fn applyAll(st: jobs.State, cs: List<jobs.Change>) -> jobs.State:
+  mut s = st
+  for c in cs:
+    now s.apply(c, 0)
+  s
+
+struct Tally:
+  worst_us: int = 0
+  sum_us: int = 0
+  calls: int = 0
+
+fn add(t: Tally, us: int) -> Tally:
+  Tally(
+    worst_us: t.worst_us.max(us)
+    sum_us: t.sum_us.add(us, saturate)
+    calls: t.calls.add(1, saturate)
+  )
+
+fn show(t: Tally) -> str:
+  mean = if t.calls > 0: t.sum_us / t.calls else: 0
+  f'worst ${t.worst_us} us, mean ${mean} us over ${t.calls}'
+
+fn us[clock](t0: int) -> int:
+  clock.monoNs().sub(t0, saturate) / 1000
+
+fn req(key: str | null) -> jobs.EnqueueRequest:
+  if k := key: return jobs.EnqueueRequest(kind: "noop", unique: jobs.Unique(key: k))
+  jobs.EnqueueRequest(kind: "noop")
+
+// `rounds` worker rounds on `st`: enqueue, fetch, start, finish, each
+// model call and its apply timed together.
+fn rounds[log, clock](label: str, n: int, st0: jobs.State, key: str | null, rounds: int):
+  let mut st = st0
+  let enq = Tally()
+  let fetch = Tally()
+  let start = Tally()
+  let fin = Tally()
+  let r = 0
+  while r < rounds:
+    let t = clock.monoNs()
+    e = jobs.enqueueJob(st, req(key), kind(), 2000)
+    for c in e.changes:
+      now st.apply(c, 0)
+    now enq = add(enq, us(t))
+    now t = clock.monoNs()
+    f = jobs.fetchJobs(st, "w", ["default"], ["noop"], ["h"], 2000)
+    for c in f.changes:
+      now st.apply(c, 0)
+    now fetch = add(fetch, us(t))
+    for j in f.jobs:
+      now t = clock.monoNs()
+      b = jobs.startRun(st, j.id, "h", 2000)
+      for c in b.changes:
+        now st.apply(c, 0)
+      now start = add(start, us(t))
+      now t = clock.monoNs()
+      d = jobs.finishRun(st, j.id, "h", jobs.Done(), 2000, 0)
+      for c in d.changes:
+        now st.apply(c, 0)
+      now fin = add(fin, us(t))
+    now r = r + 1
+  _ <= log.out(
+    f'${label} n=${n}: enqueue ${show(enq)}; fetch+Leased ${show(fetch)}; start ${show(start)}; finish ${show(fin)}'
+  )
+
+fn aliased[log, clock](n: int, st0: jobs.State):
+  e = jobs.enqueueJob(st0, req(null), kind(), 2000)
+  base = applyAll(st0, e.changes)
+  f = jobs.fetchJobs(base, "w", ["default"], ["noop"], ["h"], 2000)
+  keep = base
+  t = clock.monoNs()
+  mut st = base
+  for c in f.changes:
+    now st.apply(c, 0)
+  took = us(t)
+  _ <= log.out(
+    f'aliased n=${n}: one Leased applied while another name holds the state: ${took} us (kept ${keep.jobs.length()} jobs)'
+  )
+
+fn prune[log, clock](n: int, st: jobs.State):
+  let t = clock.monoNs()
+  cs = jobs.pruneJobs(st, 2000)
+  took = us(t)
+  now t = clock.monoNs()
+  ws = jobs.pruneJobsByWalk(st, 2000)
+  walked = us(t)
+  _ <= log.out(
+    f'prune n=${n}, ${st.finals.length()} finals, none old: pruneJobs ${took} us (${cs.length()} records); the walk it replaces ${walked} us (${ws.length()} records)'
+  )
+  // A day later every job is old: the cost is then the jobs pruned.
+  now t = clock.monoNs()
+  all = jobs.pruneJobs(st, 2000 + jobs.keepDoneMs())
+  _ <= log.out(f'prune n=${n}, all old: pruneJobs ${us(t)} us, ${all.length()} records')
+
+fn sizes[args]() -> List<int>:
+  given = [for a in args.list(): if n := (int.parse(a) catch null): n]
+  if given.length() > 0: return given
+  [200_000, 1_200_000]
+
+fn main[args, log, clock]():
+  for n in sizes():
+    st = stateOf(n, null)
+    await rounds("plain", n, st, null, if n > 300_000: 200 else: 500)
+    await aliased(n, st)
+    await prune(n, st)
+  // One key held by k finished jobs: its list grows by one concat a job,
+  // so the build alone is O(k^2); smaller sizes show the per-call growth.
+  for k in [5_000, 20_000]:
+    let t = clock.monoNs()
+    kst = stateOf(k, "k")
+    _ <= log.out(f'keyed build k=${k}: ${us(t) / 1000} ms')
+    await rounds("keyed", k, kst, "k", 200)

@@ -1,0 +1,635 @@
+// Loop unswitching on the typed tree: a `while` loop whose body tests a
+// union binding that cannot change while the loop runs, as
+//
+//   while i < count:
+//     c = u
+//     if c is S0: now total = total.add(1, saturate)
+//     now i = i + 1
+//
+// tests it once, before the loop, and runs one of two copies of the
+// loop, each without the test: the copy for `true` holds the `if`'s
+// then-block in its place, the copy for `false` its else-block, or a
+// `pass`. bench/efficiency/value_copy.lsc's copyN loops took 17 ms per
+// 10M passes on a CI host with the test, 8 ms unswitched by hand.
+//
+// The loop's place takes an `if` node marked `unswitchMark()`, which
+// lower_regions.lsc's `regionNode` takes in the `while`'s place, as it
+// takes a block call's `inlined` node; the copies are new nodes at the
+// end of the program's, with the facts of the nodes they copy
+// (inline.lsc, `Inliner.copy`), so each narrowed read inside the kept
+// arm reads its member as before. The hoisted test cannot fail and
+// changes nothing: it reads the tag of an initialized binding, so it may
+// run where the loop then runs no pass.
+//
+// A loop is unswitched (`unswitchPlan`) only when all of these hold, and
+// is left as it is otherwise:
+//
+// 1. It is a `while` loop in a program function's own body, outside
+//    closures, tasks, block calls' regions and fused generators, in a
+//    function that is no generator and no `gpu` function.
+// 2. It holds at most `unswitchLimit()` nodes, and none of: a closure, a
+//    task, a `.then`, a `yield`, a `mut` argument, a wait, a `:=`, a
+//    `select`, `tasks`, `cpu` or `asm` block, a block call or its region,
+//    a list built by a `for`, or a call with rest arguments.
+// 3. A statement of its body's own block is an `if` whose head is `x is
+//    T`, `x is not T`, or `not` of one, whose `T` is a plain type, and
+//    which has no `elif` (an else-block of one `if` is refused too).
+// 4. `x` is read as its declared type, a union, and it is either (a) a
+//    parameter not taken `mut`, or a plain statement `decl` (not `let`,
+//    not `mut`) of the function outside the loop, or (b) bound by a
+//    plain `decl` earlier in the same body block whose value is a bare
+//    name of kind (a), read as its declared type, the same as `x`'s:
+//    then the hoisted test reads that name.
+// 5. No node of the loop assigns either name or calls a changing method
+//    on it.
+//
+// The first such `if` of a body is the one unswitched: one per loop.
+// Loops nested inside are unswitched first, each on its own. So:
+//
+// - `unswitchLimit()` counts the loop's nodes as they are after its inner
+//   loops were unswitched, each of which doubled its own nodes: whether
+//   an outer loop qualifies depends on whether its inner loops did.
+// - An outer loop never unswitches on the test an inner loop hoisted into
+//   its body (tests/programs/loop-unswitch.lsc, `nested`): the hoisted
+//   test reads a copy of the name node, which has no entry in the
+//   checker's `named`, so `unswitchBinding` finds no binding and
+//   `unswitchPlan` passes that statement over. The outer loop is still
+//   unswitched on a later `if` of its own that qualifies
+//   (tests/programs/loop-unswitch-shapes.lsc, `nestedAfter`), and on an
+//   earlier one (`nestedBoth`); with none, as in `nested`, it is left as
+//   it is. Passing over the hoisted test fails closed; it is only a
+//   missed chance.
+//
+// Item 4 does not ask, as lower_invariants.lsc does, whether the binding
+// holds a `mut` field (`holdsMutField`): a `mut` field changed in the
+// loop can change the field's value but never which member of the union
+// the binding holds, and the hoisted test reads only that tag.
+//
+// Each unswitched loop leaves nodes that no node holds in the program's
+// node list, as `fuse` does (inline.lsc), and `unswitch` takes their
+// capability passes away:
+//
+// - the original loop's head and body, at their own ids, below the base
+//   program's length (the `while` node's own id is the marked `if`'s,
+//   which stays held): `regionNodes` lines the typed program up with the
+//   base program by node id, so they keep their ids;
+// - in each of the two copies of the loop, appended after the base
+//   program's ids, the copied `if`, its head and the arm that copy does
+//   not keep (`unswitchedCopy` copies the whole loop, then puts the kept
+//   arm in the `if`'s place);
+// - in the hoisted test, also appended, the copied name node that the
+//   copy of the source name replaces;
+// - where an outer loop is unswitched around an inner loop that already
+//   was (tests/programs/loop-unswitch-shapes.lsc, `nestedBoth`), the
+//   outer loop's head and body subtrees as they stood (the first item;
+//   the outer `while`'s own id stays held, as the marked `if`), so also
+//   the inner loop's marked `if` (at the inner `while`'s own id), its
+//   hoisted test, its two blocks and both its copies, appended: the
+//   outer loop's two copies each hold a copy of all of them. An unheld
+//   marked `if` still satisfies `isUnswitched`, so a scan of the whole
+//   node list for marks (`holdsRegions`) sees it.
+//
+// A pass that scans every node of the program, held or not (lower_*.lsc's
+// "does the program use X" scans), sees them; each of their kinds is also
+// in a held node (the hoisted test is a copy of the `if`'s head, and each
+// arm is kept in one of the two copies), so a scan that asks whether a
+// kind appears answers as it would without them. A scan that counts
+// nodes, or that expects unheld nodes only below the base program's
+// length, would not: check each new pass of that kind against this.
+
+// The most nodes a `while` loop may hold, its head included, to be
+// unswitched: each copy doubles them. Inner loops already unswitched
+// count with both their copies (the header).
+fn unswitchLimit() -> int:
+  200
+
+// The mark on an `if` node that `unswitchLoops` made in a `while` loop's
+// place (`regionNode`, `holdsRegions`).
+fn unswitchMark() -> Bytes:
+  "while".bytes()
+
+fn isUnswitched(n: Node) -> bool:
+  unswitchedNode(n.kind, n.data)
+
+// `isUnswitched` of a node with this kind and data, for a reader that
+// reads them in place (lower_regions.lsc, `regionNode`).
+fn unswitchedNode(kind: str, data: Bytes) -> bool:
+  kind == "if" and data == unswitchMark()
+
+// What `unswitchPlan` found: the index of the `if` among the body's
+// statements, its `is` node, and the name node the hoisted test reads.
+struct UnswitchPlan:
+  at: int
+  test: int
+  source: int
+
+// Node kinds that a loop to unswitch may not hold (item 2 of the header).
+fn unswitchRefused() -> List<str>:
+  [
+    "closure"
+    "task"
+    "then"
+    "then-bubble"
+    "yield"
+    "mut-arg"
+    "wait"
+    "await"
+    "wait-bind"
+    "walrus"
+    "select"
+    "select-arm"
+    "tasks"
+    "cpu"
+    "asm"
+    "service"
+    "inlined"
+    "inlined-block"
+    "trailing-block"
+    "collection-for"
+  ]
+
+// Node kinds whose insides `unswitchWalk` leaves alone.
+fn unswitchSkipped(k: str) -> bool:
+  (
+    k == "closure"
+    or k == "task"
+    or k == "then"
+    or k == "inlined"
+    or k == "inlined-block"
+    or k == "trailing-block"
+    or k == "service"
+    or k == "select"
+    or k == "tasks"
+    or k == "cpu"
+    or k == "asm"
+  )
+
+// The binding that name node `id` reads, as the checker resolved it.
+fn unswitchBinding(typed: Typed, id: int) -> LocalInfo | null:
+  local = typed.named.get(id) ?: return null
+  typed.locals.get(local)
+
+// Whether name node `id`, read as its declared type, a union, reads a
+// binding of item 4's kind (a): a parameter of the function not taken
+// `mut` (`params`), or a plain statement `decl` of its own (`decls`) that
+// is not inside the loop (`inside`).
+fn unswitchInvariant(
+  typed: Typed
+  nodes: List<Node>
+  params: Map<int, bool>
+  decls: Map<int, bool>
+  inside: Map<int, bool>
+  id: int
+) -> bool:
+  n = nodes.get(id) ?: return false
+  if n.kind != "name": return false
+  info = unswitchBinding(typed, id) ?: return false
+  if (typed.types.get(id) ?: -1) != info.declared: return false
+  if typed.env.kind(info.declared) != "union": return false
+  b = nodes.get(info.node) ?: return false
+  if b.text != n.text: return false
+  if params.has(info.node): return b.kind == "param" and b.value == 0
+  decls.has(info.node) and not inside.has(info.node) and b.kind == "decl" and b.value == 0
+
+// The name node the hoisted test of `is` value `id` reads, or
+// -1: `id` itself for kind (a), or for kind (b) the value of its `decl`,
+// which must be among `stmts` before index `at`.
+fn unswitchSource(
+  typed: Typed
+  nodes: List<Node>
+  params: Map<int, bool>
+  decls: Map<int, bool>
+  inside: Map<int, bool>
+  stmts: List<int>
+  at: int
+  id: int
+) -> int:
+  if unswitchInvariant(typed, nodes, params, decls, inside, id): return id
+  n = nodes.get(id) ?: return -1
+  if n.kind != "name": return -1
+  info = unswitchBinding(typed, id) ?: return -1
+  if (typed.types.get(id) ?: -1) != info.declared: return -1
+  let found = false
+  let i = 0
+  for s in stmts:
+    if i >= at: break
+    if s == info.node: now found = true
+    now i = i.add(1, saturate)
+  if not found: return -1
+  d = nodes.get(info.node) ?: return -1
+  if d.kind != "decl" or d.value != 0 or d.text != n.text or d.kids.length() != 2: return -1
+  value = d.kids.get(1) ?: return -1
+  if not unswitchInvariant(typed, nodes, params, decls, inside, value): return -1
+  source = unswitchBinding(typed, value) ?: return -1
+  if source.declared != info.declared: return -1
+  value
+
+// Whether node `id` and every node under it is a `type` node.
+fn plainTypeNode(nodes: List<Node>, id: int) -> bool:
+  n = nodes.get(id) ?: return false
+  if n.kind != "type": return false
+  for k in n.kids:
+    if not plainTypeNode(nodes, k): return false
+  true
+
+// Whether a node of the loop, among `ids`, assigns binding `name` or
+// calls a changing method on it (inline.lsc, `fusesLoopBody`).
+fn unswitchWrites(nodes: List<Node>, ids: List<int>, name: str) -> bool:
+  writes = ["assign", "coalesce-assign", "index-assign", "mut-arg"]
+  for id in ids:
+    n = nodes.get(id) ?: continue
+    if writes.contains(n.kind) and n.text == name: return true
+    if n.kind == "now" and callsOn(nodes, id, name): return true
+  false
+
+// How `while` loop `loop` may be unswitched (the header's items 2 to 5),
+// or null to leave it as it is.
+fn unswitchPlan(
+  typed: Typed
+  nodes: List<Node>
+  params: Map<int, bool>
+  decls: Map<int, bool>
+  loop: int
+) -> UnswitchPlan | null:
+  w = nodes.get(loop) ?: return null
+  if w.kind != "while" or w.kids.length() != 2: return null
+  body_id = w.kids.get(1) ?: return null
+  body = nodes.get(body_id) ?: return null
+  if body.kind != "block": return null
+  refused = unswitchRefused()
+  mut ids: List<int> = []
+  mut inside = Map<int, bool>()
+  mut stack = [loop]
+  while stack.length() > 0:
+    at = now stack.pop() ?: break
+    if at < 0: continue
+    n = nodes.get(at) ?: return null
+    if refused.contains(n.kind) or typed.rest_lists.has(at): return null
+    now ids.push(at)
+    now inside[at] = true
+    if ids.length() > unswitchLimit(): return null
+    for k in n.kids:
+      now stack.push(k)
+  let index = 0
+  for s in body.kids:
+    at = index
+    now index = index.add(1, saturate)
+    branch = nodes.get(s) ?: continue
+    if branch.kind != "if" or branch.kids.length() != 3: continue
+    then_id = branch.kids.get(1) ?: continue
+    if (nodes.get(then_id) ?: noNode()).kind != "block": continue
+    other_id = branch.kids.get(2) ?: continue
+    if other_id >= 0:
+      other = nodes.get(other_id) ?: continue
+      if other.kind != "block": continue
+      // An `elif`, or an else-block of one `if`.
+      if other.kids.length() == 1 and (nodes.get(other.kids.get(0) ?: -1) ?: noNode()).kind == "if":
+        continue
+    let test = branch.kids.get(0) ?: continue
+    head = nodes.get(test) ?: continue
+    if head.kind == "not":
+      if head.kids.length() != 1: continue
+      now test = head.kids.get(0) ?: continue
+    t = nodes.get(test) ?: continue
+    if t.kind != "is" or t.kids.length() != 2 or (t.value != 0 and t.value != 1): continue
+    if not plainTypeNode(nodes, t.kids.get(1) ?: -1): continue
+    name_id = t.kids.get(0) ?: continue
+    source = unswitchSource(typed, nodes, params, decls, inside, body.kids, at, name_id)
+    if source < 0: continue
+    name = (nodes.get(name_id) ?: noNode()).text
+    source_name = (nodes.get(source) ?: noNode()).text
+    if unswitchWrites(nodes, ids, name) or unswitchWrites(nodes, ids, source_name): continue
+    return UnswitchPlan(at: at, test: test, source: source)
+  null
+
+// A copy of `while` loop `loop` whose body's statement `at`, an `if`,
+// is its arm `arm` (1 its then-block, 2 its else-block) or, with no
+// else-block, a `pass`.
+fn unswitchedCopy(mut x: Inliner, mut env: Env, loop: int, at: int, arm: int) -> int:
+  copied = now x.copy(mut env, loop, asWritten())
+  w = x.nodes.get(copied) ?: return copied
+  body_id = w.kids.get(1) ?: return copied
+  body = x.nodes.get(body_id) ?: return copied
+  stmt = body.kids.get(at) ?: return copied
+  branch = x.nodes.get(stmt) ?: return copied
+  let kept = branch.kids.get(arm) ?: -1
+  if kept < 0: now kept = now x.made("unit", branch, "", 0, [], tyUnit())
+  mut kids = body.kids
+  if at >= 0 and at < kids.length(): now kids[at] = kept
+  now x.put(body_id, Node(...body, kids: kids))
+  copied
+
+// `while` loop `loop` unswitched as `plan` says: in its place, an `if`
+// on a copy of the test that reads `plan.source`, whose arms are a block
+// of each of the two copies of the loop (`unswitchedCopy`). The nodes no
+// node holds now pass no capability (inline.lsc, `fuse`).
+fn unswitch(mut x: Inliner, mut env: Env, loop: int, plan: UnswitchPlan):
+  w = x.nodes.get(loop) ?: return
+  body = x.nodes.get(w.kids.get(1) ?: -1) ?: return
+  branch = x.nodes.get(body.kids.get(plan.at) ?: -1) ?: return
+  first_new = x.nodes.length()
+  mut unheld: List<int> = []
+  for k in w.kids:
+    subtreeIds(x.nodes, k, mut unheld)
+  r = asWritten()
+  cond = now x.copy(mut env, branch.kids.get(0) ?: -1, r)
+  let test = cond
+  head = x.nodes.get(cond) ?: return
+  if head.kind == "not": now test = head.kids.get(0) ?: -1
+  t = x.nodes.get(test) ?: return
+  source = now x.copy(mut env, plan.source, r)
+  now x.put(test, Node(...t, kids: [source, t.kids.get(1) ?: -1]))
+  yes = unswitchedCopy(mut x, mut env, loop, plan.at, 1)
+  no = unswitchedCopy(mut x, mut env, loop, plan.at, 2)
+  ty = x.types.get(loop) ?: -1
+  yes_block = now x.made("block", w, "", 0, [yes], ty)
+  no_block = now x.made("block", w, "", 0, [no], ty)
+  now x.put(
+    loop
+    Node(
+      kind: "if"
+      line: w.line
+      col: w.col
+      text: ""
+      value: 0
+      data: unswitchMark()
+      kids: [cond, yes_block, no_block]
+    )
+  )
+  let id = first_new
+  while id < x.nodes.length():
+    now unheld.push(id)
+    now id = id.add(1, saturate)
+  mut held: List<int> = []
+  subtreeIds(x.nodes, loop, mut held)
+  mut kept = Map<int, bool>()
+  for h in held:
+    now kept[h] = true
+  mut passes = x.passes
+  now x.passes = Map<int, List<int>>()
+  mut masks = x.masks
+  now x.masks = Map<int, List<int>>()
+  mut checks = x.checks
+  now x.checks = Map<int, List<int>>()
+  mut sources = x.sources
+  now x.sources = Map<int, List<int>>()
+  for at in unheld:
+    if kept.has(at): continue
+    now passes.remove(at)
+    now masks.remove(at)
+    now checks.remove(at)
+    now sources.remove(at)
+  now x.sources = sources
+  now x.passes = passes
+  now x.masks = masks
+  now x.checks = checks
+
+// The plain statement `decl`s under node `id`, outside closures and
+// tasks: each `decl` whose parent is a block, into `out`.
+fn statementDecls(nodes: List<Node>, id: int, mut out: Map<int, bool>):
+  n = nodes.get(id) ?: return
+  if n.kind == "closure" or n.kind == "task": return
+  for k in n.kids:
+    if n.kind == "block" and (nodes.get(k) ?: noNode()).kind == "decl": now out[k] = true
+    statementDecls(nodes, k, mut out)
+
+// `unswitch` on each `while` loop under node `id` that `unswitchPlan`
+// admits, inner loops first, outside closures, tasks and regions: how
+// many it unswitched.
+fn unswitchWalk(
+  mut x: Inliner
+  mut env: Env
+  typed: Typed
+  params: Map<int, bool>
+  decls: Map<int, bool>
+  id: int
+) -> int:
+  n = x.nodes.get(id) ?: return 0
+  if unswitchSkipped(n.kind): return 0
+  let made = 0
+  for k in n.kids:
+    now made = made.add(unswitchWalk(mut x, mut env, typed, params, decls, k), saturate)
+  if n.kind == "while":
+    plan = unswitchPlan(typed, x.nodes, params, decls, id)
+    if plan is UnswitchPlan:
+      unswitch(mut x, mut env, id, plan)
+      now made = made.add(1, saturate)
+  made
+
+// `typed` with each `while` loop that the
+// header admits unswitched, for the native target, after
+// `fuseGenerators`; `typed` itself where none is.
+//
+// Which functions hold a loop it admits is found first, in batches of
+// functions, each in a task (`unswitchCandidates`), and only those are
+// walked and unswitched, one after another in the program's order, as
+// before (`unswitchLoopsIn`). The rest are no different: a function's
+// loops are planned on its own nodes, which only its own unswitching
+// changes, so in a function where no loop is admitted as the program
+// stands, the walk unswitches none, and walking it changed nothing. The
+// walk of every function took about 60 ms of an edit build of a large program on
+// the main thread, where it unswitched one loop of 307.
+fn unswitchLoops[task](typed: Typed) -> Typed:
+  let any = false
+  for n in typed.env.program.nodes:
+    if n.kind == "while":
+      now any = true
+      break
+  if not any: return typed
+  // Each accessor as its closure, as `fuseGenerators` starts, for
+  // `withRegions` to line the two programs up.
+  program = accessorClosures(typed.env.program, typed)
+  candidates <= unswitchCandidates(program, typed)
+  if candidates.length() == 0: return typed
+  unswitchLoopsIn(typed, program, candidates)
+
+// How many batches `unswitchCandidates` cuts the functions into, at most.
+fn unswitchBatches() -> int in 1..64:
+  16
+
+// The functions of `program` that hold a loop `unswitchLoopsIn` would
+// unswitch (`unswitchCandidatesOf`), in the program's order, found in at
+// most `unswitchBatches()` batches of its functions, each in a task.
+fn unswitchCandidates[task](program: Program, typed: Typed) -> List<int>:
+  fids = program.functions
+  // Functions per batch: the length over the batches, rounded up.
+  batches = unswitchBatches()
+  let per = fids.length() / batches
+  if fids.length() % batches > 0: now per = per.add(1, saturate)
+  if per < 1: return []
+  mut finding: List<Task<List<int>>> = []
+  let from = 0
+  while from < fids.length():
+    let to = from.add(per, saturate)
+    if to > fids.length(): now to = fids.length()
+    batch = fids.slice(from, to) ?: []
+    now finding.push(task unswitchCandidatesOf(program, typed, batch))
+    now from = to
+  found <= finding
+  mut out: List<int> = []
+  for each in found:
+    for fid in each:
+      now out.push(fid)
+  out
+
+// The functions of `fids` that hold a `while` loop that `unswitchPlan`
+// admits as `program` stands, where `unswitchWalk` would look
+// (`unswitchAdmits`): those `unswitchLoopsIn` walks, in order. A function
+// with no `while` the walk would reach (`unswitchReachesWhile`), most of
+// them, is passed over before its scope is made: its generator check,
+// parameters and statement `decl`s were about 0.25 s of CPU of T2C's
+// prepare (Nov 25), for functions `unswitchAdmits` then refused.
+fn unswitchCandidatesOf(program: Program, typed: Typed, fids: List<int>) -> List<int>:
+  mut out: List<int> = []
+  for fid in fids:
+    body = functionBody(program.nodes, fid)
+    if body < 0 or not unswitchReachesWhile(program.nodes, body): continue
+    scope = unswitchScopeOf(program, typed, fid) ?: continue
+    if unswitchAdmits(program.nodes, typed, scope.params, scope.decls, scope.body):
+      now out.push(fid)
+  out
+
+// What `unswitchWalk` walks in one function: its body, its parameters
+// and the plain statement `decl`s of its body (`unswitchScopeOf`).
+struct UnswitchScope:
+  body: int
+  params: Map<int, bool>
+  decls: Map<int, bool>
+
+// The scope of function `fid` of `program`; null for a function the walk
+// skips (a `gpu` function, a generator, one with no body).
+// `unswitchCandidatesOf` and `unswitchLoopsIn` both take a function's
+// scope from here, so the two skip the same functions.
+fn unswitchScopeOf(program: Program, typed: Typed, fid: int) -> UnswitchScope | null:
+  f = program.nodes.get(fid) ?: return null
+  // A `gpu` function's body is a kernel's (lower_gpu.lsc).
+  if f.value == 1:
+    return null
+  if sig := typed.sigs.get(f.text):
+    if sig.gpu: return null
+  body = functionBody(program.nodes, fid)
+  if body < 0 or yieldCount(program.nodes, body) > 0: return null
+  mut params = Map<int, bool>()
+  for k in f.kids:
+    if (program.nodes.get(k) ?: noNode()).kind == "param": now params[k] = true
+  mut decls = Map<int, bool>()
+  statementDecls(program.nodes, body, mut decls)
+  UnswitchScope(body: body, params: params, decls: decls)
+
+// Whether a `while` loop under node `id` is one `unswitchWalk` would
+// reach, as `unswitchAdmits` looks: none under a kind it skips
+// (`unswitchSkipped`). Where there is none, `unswitchAdmits` is false.
+fn unswitchReachesWhile(nodes: List<Node>, id: int) -> bool:
+  n = nodes.get(id) ?: return false
+  if unswitchSkipped(n.kind): return false
+  if n.kind == "while": return true
+  for k in n.kids:
+    if unswitchReachesWhile(nodes, k): return true
+  false
+
+// Whether a `while` loop under node `id` that `unswitchWalk` would reach
+// has a plan (`unswitchPlan`), on `nodes` as they stand.
+fn unswitchAdmits(
+  nodes: List<Node>
+  typed: Typed
+  params: Map<int, bool>
+  decls: Map<int, bool>
+  id: int
+) -> bool:
+  n = nodes.get(id) ?: return false
+  if unswitchSkipped(n.kind): return false
+  for k in n.kids:
+    if unswitchAdmits(nodes, typed, params, decls, k): return true
+  n.kind == "while" and unswitchPlan(typed, nodes, params, decls, id) is UnswitchPlan
+
+// `unswitchLoops` of the functions `fids` of `program`, `typed`'s program
+// with each accessor its closure: each walked in order, each `while` loop
+// the header admits unswitched; `typed` itself where none is.
+fn unswitchLoopsIn(typed: Typed, program: Program, fids: List<int>) -> Typed:
+  mut env = typed.env
+  mut x = Inliner(
+    blocks: Map<str, int>()
+    sigs: typed.sigs
+    rest_lists: typed.rest_lists
+    nodes: program.nodes
+    names: program.names
+    more: program.more
+    types: typed.types
+    ranges: typed.ranges
+    methods: typed.methods
+    traps: typed.overflow_traps
+    case_types: typed.case_types
+    optional: typed.optional_results
+    roots: typed.assignment_roots
+    place_receivers: typed.place_receivers
+    case_values: typed.case_values
+    calls: typed.calls
+    passes: typed.capability_passes
+    masks: typed.capability_masks
+    checks: typed.capability_checks
+    sources: typed.capability_sources
+    closures: typed.closures
+    block_params: typed.block_params
+    waits: typed.wait_handles
+    bubbles: typed.await_bubbles
+    narrowings: typed.narrowing_ids
+    builtin_names: typed.builtin_names
+    inline_types: typed.inline_types
+    inline_args: typed.inline_args
+    next_region: 0
+    region_base: 0
+    section_module: -2
+    section_start: 0
+    sections: []
+    chain: []
+    chains: Map<int, List<str>>()
+    copies: 0
+    blocks_copied: 0
+    function: ""
+    refused: ""
+    gens: Map<str, int>()
+    labeled: Map<int, bool>()
+  )
+  let made = 0
+  for fid in fids:
+    scope = unswitchScopeOf(program, typed, fid) ?: continue
+    now x.enterSection(slotModuleOf(program, fid))
+    now made = made.add(
+      unswitchWalk(mut x, mut env, typed, scope.params, scope.decls, scope.body)
+      saturate
+    )
+  now x.closeSection()
+  if made == 0 or x.refused != "": return typed
+  unswitched = Program(
+    ...program
+    nodes: x.nodes
+    appended_sections: program.appended_sections.concat(x.sections)
+    names: x.names
+    more: x.more
+  )
+  Typed(
+    ...typed
+    env: Env(...env, program: unswitched)
+    types: x.types
+    ranges: x.ranges
+    methods: x.methods
+    overflow_traps: x.traps
+    case_types: x.case_types
+    optional_results: x.optional
+    assignment_roots: x.roots
+    place_receivers: x.place_receivers
+    case_values: x.case_values
+    calls: x.calls
+    capability_passes: x.passes
+    capability_masks: x.masks
+    capability_checks: x.checks
+    capability_sources: x.sources
+    closures: x.closures
+    block_params: x.block_params
+    wait_handles: x.waits
+    await_bubbles: x.bubbles
+    narrowing_ids: x.narrowings
+    builtin_names: x.builtin_names
+    inline_types: x.inline_types
+    inline_args: x.inline_args
+  )

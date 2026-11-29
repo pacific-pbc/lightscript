@@ -1,0 +1,184 @@
+// The bare-metal arm64 `Image` of `--target aarch64-none`: the boot
+// stub (runtime/boot-aarch64.s), then the program's code, the stub's
+// read-only data and the program's data, laid out from the load address
+// as the Rust lsc's src/aarch64-none.ld laid them out, and written
+// flat. The stub's text begins with the 64-byte Linux arm64 header,
+// whose `image_size` covers the stub's bss too, which the file leaves
+// out:
+//
+//   0x40200000   the stub's text: the header, then its code (`_start`)
+//   16 bytes on  the program's code, which starts at `lsc.entry`'s call
+//   16 bytes on  the stub's read-only data (its messages)
+//   page         the program's data
+//   its align    the stub's bss: its stacks, its table and its words,
+//                then the program's zeroed items (bare.lsc,
+//                `bareZeroed`), which it zeroes, `__bss_start` to
+//                `__bss_end`
+//
+// The stub calls the program's `lsc.entry`, and the runtime's units call
+// the stub's routines and read its words (bare.lsc, `bareStubFunctions`,
+// `bareStubData`): each side's references to the other are filled here.
+import arm64
+import codegen
+
+// The address the image is linked at and QEMU `virt -kernel` loads it at:
+// 2 MiB into RAM, as the Rust lsc's src/aarch64-none.ld had it. The stub
+// refuses to run elsewhere.
+fn imageBase() -> int in 0..281474976710655:
+  0x40200000
+
+// `n` rounded up to a multiple of `align`, a power of two of at least 1.
+fn alignUp(n: int, align: int) -> int:
+  if align <= 1: return n
+  rest = n % align
+  if rest == 0: return n
+  n.add(align.sub(rest, saturate), saturate)
+
+// The image of `code`, whose arm64 code and data are `image`, with `stub`
+// the boot stub's text; or the scan's refusal of its code (bare_scan.lsc).
+fn bareImageBytes(
+  code: codegen.Code
+  image: codegen.Arm64Image
+  stub: str
+) -> Bytes | codegen.CodegenError:
+  if stub == "":
+    return codegen.CodegenError(
+      message: "lsc2 found no runtime/boot-aarch64.s, the bare-metal image's boot stub: reinstall lsc"
+    )
+  assembled = arm64.assemble(stub)
+  if assembled is arm64.AsmError: return stubError(assembled)
+  base = imageBase()
+  program_at = alignUp(base.add(assembled.text.length(), saturate), 16)
+  rodata_at = alignUp(
+    program_at.add(image.code.length(), saturate)
+    if assembled.rodata_align > 16: assembled.rodata_align else: 16
+  )
+  data_at = alignUp(rodata_at.add(assembled.rodata.length(), saturate), 4096)
+  bss_at = alignUp(
+    data_at.add(image.data.length(), saturate)
+    if assembled.bss_align > 16: assembled.bss_align else: 16
+  )
+  // The program's own zeroed items (bare.lsc, `bareZeroed`), each on its
+  // alignment, after the stub's bss and inside `__bss_start` to
+  // `__bss_end`, so the stub zeroes them and `image_size` covers them, as
+  // src/aarch64-none.ld's `.bss` held both.
+  // In `bareZeroed`'s order, so the layout follows the items alone.
+  let bss_end = bss_at.add(assembled.bss_size, saturate)
+  mut linked = Map<str, bool>()
+  for pair in code.stub_data:
+    (_, symbol) = pair
+    now linked[symbol] = true
+  mut zeroed_at = Map<str, int>()
+  for item in bareZeroed():
+    if linked.has(item.symbol):
+      placed_at = alignUp(bss_end, item.align)
+      now zeroed_at[item.symbol] = placed_at
+      now bss_end = placed_at.add(item.bytes, saturate)
+  program_addr = address(program_at) ?: return tooBig()
+  rodata_addr = address(rodata_at) ?: return tooBig()
+  bss_addr = address(bss_at) ?: return tooBig()
+  _ = address(bss_end) ?: return tooBig()
+  at = arm64.AsmAddresses(text: base, rodata: rodata_addr, bss: bss_addr)
+  mut stub_at = Map<str, int>()
+  for symbol in assembled.symbols:
+    now stub_at[symbol.name] = arm64.asmSymbolAddress(symbol, at)
+  // The image's bounds, as aarch64-none.ld defined them.
+  now stub_at["__image_start"] = base
+  now stub_at["__image_end"] = bss_end
+  // The program's labels: the stub's words and routines where the stub
+  // has them, the image's bounds, the program's zeroed items, and the
+  // data's from the page it starts on.
+  mut labels = image.labels
+  mut stub_items = Map<int, bool>()
+  for pair in code.stub_data:
+    (index, symbol) = pair
+    label = image.items.get(index) ?: return codegen.missing(f'the data item of `${symbol}`')
+    address = zeroed_at.get(symbol) ?: stub_at.get(symbol) ?: return noStubSymbol(symbol)
+    placed = now labels.place(label, address.sub(program_at, saturate))
+    if placed is arm64.LabelError: return labelError(placed)
+    now stub_items[label.id] = true
+  data_base = data_at.sub(program_at, saturate)
+  for pair in image.placements:
+    (label, offset) = pair
+    if stub_items.has(label.id): continue
+    placed = now labels.place(label, data_base.add(offset, saturate))
+    if placed is arm64.LabelError: return labelError(placed)
+  let k = 0
+  for name in code.stub_functions:
+    label = (
+      image.entries.get(code.stub_from.add(k, saturate))
+      ?: return codegen.missing(f'the stub routine `${name}`')
+    )
+    address = stub_at.get(name) ?: return noStubSymbol(name)
+    placed = now labels.place(label, address.sub(program_at, saturate))
+    if placed is arm64.LabelError: return labelError(placed)
+    now k = k.add(1, saturate)
+  mut program = image.code
+  linked_program = arm64.link(mut program, labels, program_addr)
+  if linked_program is arm64.LabelError: return labelError(linked_program)
+  // The program's code, the stub's left out, holds nothing that only a
+  // hosted program runs (bare_scan.lsc).
+  entries = bareEntries(image.entries, labels, program.length())
+  bareScanRefusal(program, entries, code.names)!
+  entry_label = image.entries.get(code.main) ?: return codegen.missing("`lsc.entry`")
+  entry = labels.offset(entry_label) ?: return codegen.missing("`lsc.entry`'s place")
+  // The stub's references: `lsc.entry`, and the layout's bounds, as
+  // aarch64-none.ld defined them.
+  mut externals = Map<str, int>()
+  now externals["lsc.entry"] = program_at.add(entry, saturate)
+  now externals["__image_start"] = base
+  now externals["__image_end"] = bss_end
+  now externals["__image_size"] = alignUp(bss_end.sub(base, saturate), 4096)
+  now externals["__bss_start"] = bss_at
+  now externals["__bss_end"] = bss_end
+  // The program's zeroed items, which the stub's weak `lscbare_os_tables`
+  // then names; and each `[irq]` handler the program defines, in place of
+  // the stub's weak default of its symbol (`Code.bare_handlers`).
+  for symbol, placed_at in zeroed_at:
+    now externals[symbol] = placed_at
+  for pair in code.bare_handlers:
+    (index, thunk) = pair
+    handler = image.entries.get(index) ?: return codegen.missing(f'the handler of `${thunk}`')
+    offset = (
+      labels.offset(handler)
+      ?: return codegen.missing(f'the place of the handler of `${thunk}`')
+    )
+    now externals[thunk] = program_at.add(offset, saturate)
+  linked_stub = arm64.linkAssembled(assembled, at, externals)
+  if linked_stub is arm64.AsmError: return stubError(linked_stub)
+  // The file: each part at its address less the base, with zeros between.
+  mut out = Bytes.withCapacity(data_at.sub(base, saturate).add(image.data.length(), saturate))
+  now out.append(linked_stub.text)
+  padTo(mut out, program_at.sub(base, saturate))
+  now out.append(program)
+  padTo(mut out, rodata_at.sub(base, saturate))
+  now out.append(linked_stub.rodata)
+  padTo(mut out, data_at.sub(base, saturate))
+  now out.append(image.data)
+  out
+
+// `n` as an address an arm64 label or section may take, or null past 2^48.
+fn address(n: int) -> int in 0..281474976710655 | null:
+  if n < 0: return null
+  if n > 281474976710655: return null
+  n
+
+fn tooBig() -> codegen.CodegenError:
+  codegen.CodegenError(message: "the bare-metal image is too big to link: it would pass 2^48 bytes")
+
+// Zeros at the end of `out` up to `length` bytes.
+fn padTo(mut out: Bytes, length: int):
+  while out.length() < length:
+    now out.push(0)
+
+fn stubError(e: arm64.AsmError) -> codegen.CodegenError:
+  where = if e.line > 0: f'runtime/boot-aarch64.s:${e.line}: ' else: "runtime/boot-aarch64.s: "
+  codegen.CodegenError(message: f'${where}${e.message}')
+
+fn noStubSymbol(symbol: str) -> codegen.CodegenError:
+  codegen.CodegenError(
+    message: f'runtime/boot-aarch64.s defines no `${symbol}`, which the runtime calls'
+  )
+
+fn labelError(e: arm64.LabelError) -> codegen.CodegenError:
+  codegen.CodegenError(message: f'lsc2 could not link the bare-metal image: ${e.message}')

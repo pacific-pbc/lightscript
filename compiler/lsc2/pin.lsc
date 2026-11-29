@@ -1,0 +1,1193 @@
+// `lsc2 pin upgrade`: what `lsc pin upgrade` prints and does (ported from
+// the Rust lsc's pin upgrade code, since deleted, whose items the notes
+// "the Rust lsc's `X`" below name; docs/update.md, "Project pins"), the
+// one command that writes a project's `lightscript.pin`. It reads and
+// checks a release as `lsc2 update` does (update.lsc), puts it in
+// `versions/<commit>` without moving `current`, runs the pin's own
+// `validate` command with `LSC` set to that binary, and rewrites the pin
+// with one rename only when the validation exits 0. It never runs git.
+import lscinstall
+
+// `lsc pin`'s usage (the Rust lsc's `USAGE`), byte for byte.
+fn pinUsage() -> str:
+  lines = [
+    "usage:"
+    "  lsc pin upgrade [--to <commit>] [--dry-run] [--no-validate] [--target <triple>] [--keep-tables]"
+    "                  [--forge-token-stdin]"
+    "      upgrade the nearest lightscript.pin, from the working folder up, to the promoted"
+    "      lsc release, or to <commit>. It runs every lsc update check, puts the release in"
+    "      versions/<commit> under the lsc update root (current does not move), prints the"
+    "      change, runs the pin's `validate = [\"<command>\", ...]` line in the pin's folder"
+    "      with LSC set to the new lsc, and rewrites the pin only when that exits 0."
+    "  --dry-run      run every check and print the change; write nothing"
+    "  --no-validate  rewrite the pin with no validation; a bare commit-line pin needs it"
+    "  --target <triple>  the target of a single `lsc_sha256` line (Note's pin), when lsc"
+    "                 cannot tell it from the pinned release, or the value is \"commit-only\""
+    "  --keep-tables  upgrade a pin with a table lsc does not read, such as [vendored],"
+    "                 and keep it as it is: update it yourself, in the same change"
+    "  --forge-token-stdin  read the forge token from standard input, for the recorded"
+    "                 forge only, instead of a token file"
+    "<commit> is 8 to 40 lowercase hex, or a tag `lsc-<8 hex>`. It never commits. The"
+    "environment is lsc update's (`lsc update --help`). docs/update.md, \"Project pins\","
+    "has the design."
+  ]
+  joinTexts(lines, "\n")
+
+// The `lsc_sha256` value of a pin whose lsc was built locally, with no
+// release sha256 to name (Note's pin documents it).
+fn pinCommitOnly() -> str:
+  "commit-only"
+
+// The release targets `--target` may name (Rust triples; `pinTargetOf`
+// maps Note's `<arch>-<os>` spelling to them).
+fn pinReleaseTargets() -> List<str>:
+  [
+    "aarch64-apple-darwin"
+    "x86_64-apple-darwin"
+    "x86_64-unknown-linux-gnu"
+    "aarch64-unknown-linux-gnu"
+  ]
+
+// The flags of `lsc pin upgrade`, past `--to`.
+struct PinOptions:
+  dry_run: bool
+  no_validate: bool
+  keep_tables: bool
+  // `--target`: the target of a single `lsc_sha256` line.
+  target: str | null
+
+// `lsc2 pin ...` (the Rust lsc's `command`).
+fn pinTool[args, clock, env, fs.read, fs.write, log, proc, random, stdio](
+  given: List<str>
+) -> int in 0..255:
+  usage = pinUsage()
+  sub = given.get(0) ?: return await updateFailed(f'lsc pin: name a command\n${usage}')
+  if sub == "--help" or sub == "-h":
+    _ <= log.out(usage)
+    return 0
+  if sub != "upgrade":
+    return await updateFailed(f'lsc pin: unknown command `${lscinstall.shown(sub)}`\n${usage}')
+  let wanted: UpdateWanted | null = null
+  let dry_run = false
+  let no_validate = false
+  let keep_tables = false
+  let target: str | null = null
+  let token_stdin = false
+  let i = 1
+  while i < given.length():
+    arg = given.get(i) ?: ""
+    now i = i.add(1, saturate)
+    let flag = arg
+    let joined = ""
+    let has_joined = false
+    cut = arg.cut("=")
+    if cut is (str, str):
+      (before, after) = cut
+      if before.startsWith("--"):
+        now flag = before
+        now joined = after
+        now has_joined = true
+    if has_joined and flag != "--to" and flag != "--target":
+      return await updateFailed(
+        f'lsc pin upgrade: `${lscinstall.shown(flag)}` takes no value\n${usage}'
+      )
+    if flag == "--help" or flag == "-h":
+      _ <= log.out(usage)
+      return 0
+    elif flag == "--dry-run":
+      now dry_run = true
+    elif flag == "--no-validate":
+      now no_validate = true
+    elif flag == "--keep-tables":
+      now keep_tables = true
+    elif flag == "--forge-token-stdin":
+      now token_stdin = true
+    elif flag == "--target":
+      let text = joined
+      if not has_joined:
+        now text = (
+          given.get(i)
+          ?: return await updateFailed(f'lsc pin upgrade: --target takes a target triple\n${usage}')
+        )
+        now i = i.add(1, saturate)
+      triple = pinTargetOf(text)
+      if not pinReleaseTargets().contains(triple):
+        return await updateFailed(
+          f'lsc pin upgrade: --target `${lscinstall.shown(text)}` is not one of ${joinTexts(pinReleaseTargets(), ", ")}'
+        )
+      if target is str: return await updateFailed("lsc pin upgrade: --target is given twice")
+      now target = triple
+    elif flag == "--to":
+      let text = joined
+      if not has_joined:
+        now text = (
+          given.get(i)
+          ?: return await updateFailed(f'lsc pin upgrade: --to takes a commit\n${usage}')
+        )
+        now i = i.add(1, saturate)
+      parsed = updateWanted(text, "lsc pin upgrade: --to")
+      if parsed is UpdateError: return await updateFailed(parsed.message)
+      if wanted is UpdateWanted: return await updateFailed("lsc pin upgrade: --to is given twice")
+      now wanted = parsed
+    else:
+      return await updateFailed(
+        f'lsc pin upgrade: unknown argument `${lscinstall.shown(arg)}`\n${usage}'
+      )
+  umask <= updateUmask()
+  if umask is UpdateError: return await updateFailed(umask.message)
+  read_config <= updateConfig(umask)
+  if read_config is UpdateError: return await updateFailed(read_config.message)
+  let config = read_config
+  if token_stdin:
+    token <= updateStdinToken()
+    if token is UpdateError: return await updateFailed(token.message)
+    now config = UpdateConfig(...config, token_given: token)
+  options = PinOptions(
+    dry_run: dry_run
+    no_validate: no_validate
+    keep_tables: keep_tables
+    target: target
+  )
+  upgraded <= pinUpgrade(config, wanted, options)
+  await updateEnded(upgraded)
+
+fn pinUpgrade[clock, env, fs.read, fs.write, log, proc, random](
+  config: UpdateConfig
+  wanted: UpdateWanted | null
+  options: PinOptions
+) -> null | UpdateError:
+  here = env.cwd()
+  if here is IoError:
+    return UpdateError(message: f'cannot read the working folder: ${updateReason(here)}')
+  path <= updateFindPin(here)
+  if path is null:
+    return UpdateError(message: f'lsc pin upgrade: no lightscript.pin in ${here} or above')
+  pin <= pinRead(path)
+  if pin is UpdateError: return pin
+  // Refused before any network read: a real run would refuse it anyway.
+  if pin.validate is null and not options.no_validate and not options.dry_run:
+    return UpdateError(message: pinNeedsValidate(pin))
+  if pin.tables.length() > 0 and not options.keep_tables and not options.dry_run:
+    return UpdateError(message: pinNeedsKeepTables(pin))
+  if options.target is str and not (pin.shape == "keys" and pin.sha is PinField):
+    return UpdateError(
+      message: f'lsc pin upgrade: --target names the target of a single `lsc_sha256` line, and ${pin.path} has none'
+    )
+  forge <= updateOpenForge(config)
+  if forge is UpdateError: return forge
+  upgraded <= pinUpgradeWith(config, forge, pin, wanted, options)
+  _ <= fs.removeTree(forge.scratch)
+  upgraded
+
+fn pinUpgradeWith[clock, env, fs.read, fs.write, log, proc, random](
+  config: UpdateConfig
+  forge: UpdateForge
+  pin: ProjectPin
+  wanted: UpdateWanted | null
+  options: PinOptions
+) -> null | UpdateError:
+  release <= updateReadRelease(forge, wanted)
+  if release is UpdateError: return release
+  manifest = release.manifest
+  // A real run validates, and then the pin may say so ("identity lines").
+  validates = pin.validate is List<str> and not options.no_validate
+  today = pinUtcDate(clock.nowMs() / 1000)
+  edits <= pinEdits(pin, forge, release, validates, options.target, today)
+  if edits is UpdateError: return edits
+  asset = updateTrustedAsset(release)
+  if asset is UpdateError: return asset
+  _ <= log.out(f'pin: ${pin.path}')
+  how = if release.promoted: "promoted" else: "named by --to"
+  _ <= log.out(
+    f'release: ${manifest.tag} (${how}), lsc ${manifest.version}, on main at ${release.main}'
+  )
+  for edit in edits:
+    _ <= log.out(f'${edit.what}: ${lscinstall.shown(edit.old)} -> ${edit.new}')
+  if pin.shape == "bare" or (pin.shape == "keys" and pin.sha is null):
+    _ <= log.out("sha256: the pin names none")
+  for what in pinKeptCommitOnly(pin):
+    _ <= log.out(
+      f'${what}: kept "${pinCommitOnly()}" as the pin wrote it; the project skips its sha256 check'
+    )
+  identity_kept = pin.verified_target is PinField or pin.verified_on is PinField
+  if not validates and identity_kept:
+    _ <= log.out(
+      "verified_target and verified_on: kept, since no validation runs; the project's CI checks the new lsc"
+    )
+  applied = pinApply(pin, edits)
+  if applied.changed.length() == 0:
+    _ <= log.out(f'nothing to change: the pin names ${manifest.tag} already')
+    return null
+  _ <= log.out(f'the lines that change in ${pin.path}:')
+  for change in applied.changed:
+    _ <= log.out(f'  line ${change.number}: - ${lscinstall.shown(change.old)}')
+    _ <= log.out(f'  line ${change.number}: + ${lscinstall.shown(change.new)}')
+  target = lscinstall.hostTarget() ?: ""
+  if options.dry_run:
+    dir <= lscinstall.scratchDir("update-pin-dry-run")
+    if dir is lscinstall.InstallError: return updateFrom(dir)
+    fetched <= updateFetchChecked(forge, release, asset, dir)
+    _ <= fs.removeTree(dir)
+    if fetched is UpdateError: return fetched
+    if pin.tables.length() > 0 and not options.keep_tables:
+      _ <= log.out(f'a real run refuses this pin: ${pinNeedsKeepTables(pin)}')
+    argv = pin.validate
+    if options.no_validate:
+      _ <= log.out("validation: none (--no-validate)")
+    elif argv is List<str>:
+      _ <= log.out(f'validation, in a real run: `${pinShownArgv(argv)}` in ${pinDir(pin)}')
+    else:
+      _ <= log.out(f'a real run refuses this pin: ${pinNeedsValidate(pin)}')
+    _ <= log.out(
+      f'dry run: lsc ${manifest.version} (${manifest.tag}) for ${target} passed every check: on main, ${updateVouch(release)}, size, sha256, header, --version and the smoke test; nothing was written'
+    )
+    return null
+  root = config.root
+  folder <= pinPutVersion(root, forge, release, asset)
+  if folder is UpdateError: return folder
+  lsc = lscinstall.join(folder, "lsc")
+  _ <= log.out(
+    f'put lsc ${manifest.version} (${manifest.tag}) for ${target} in ${folder}; current did not move'
+  )
+  argv = pin.validate
+  let validated: null | UpdateError = null
+  if options.no_validate:
+    _ <= log.out("validation: none (--no-validate)")
+  elif argv is List<str>:
+    ran <= pinValidate(argv, pinDir(pin), lsc)
+    now validated = ran
+  else:
+    now validated = UpdateError(message: pinNeedsValidate(pin))
+  first = (edits.get(0) ?: PinEdit(what: "", line: 0, start: 0, end: 0, old: "", new: "")).old
+  if validated is UpdateError:
+    await lscinstall.appendLog(
+      root
+      config.umask
+      f'pin upgrade of ${pin.path} to ${manifest.commit} failed its validation'
+    )
+    again <= pinMigrateLine(lsc, pinDir(pin), first)
+    return UpdateError(
+      message: f'${validated.message}\na release with a break fails validation on code not yet migrated: run ${again}, then `lsc pin upgrade` again'
+    )
+  wrote <= pinWrite(pin, applied.text)
+  if wrote is UpdateError: return wrote
+  if pin.tables.length() > 0:
+    mut names: List<str> = []
+    for name in pin.tables:
+      now names.push(f'[${name}]')
+    _ <= log.out(
+      f'kept as they were (--keep-tables): ${joinTexts(names, ", ")}; update them in the same change as the pin'
+    )
+  await lscinstall.appendLog(
+    root
+    config.umask
+    f'pin upgrade wrote ${pin.path}: ${lscinstall.shown(first)} -> ${manifest.commit}'
+  )
+  _ <= log.out(
+    f'wrote ${pin.path}: ${lscinstall.shown(first)} -> ${manifest.commit}; lsc pin upgrade does not commit it'
+  )
+  migrate <= pinMigrateLine(lsc, pinDir(pin), first)
+  _ <= log.out(f'then run ${migrate}, which makes the migrations since the old pin once')
+  null
+
+// The release in `versions/<commit>`, under the lock (the Rust lsc's
+// `upgrade`). The lock is released before the validation, which may run
+// long: a version folder never changes once written.
+fn pinPutVersion[clock, env, fs.read, fs.write, log, proc, random](
+  root: str
+  forge: UpdateForge
+  release: UpdateRelease
+  asset: lscinstall.Asset
+) -> str | UpdateError:
+  opened <= lscinstall.makeRoot(root, forge.config.umask)
+  if opened is lscinstall.InstallError: return updateFrom(opened)
+  held <= lscinstall.lock(root)
+  if held is lscinstall.InstallError: return updateFrom(held)
+  cleaned <= lscinstall.cleanStaging(root)
+  if cleaned is lscinstall.InstallError: return updateFrom(cleaned)
+  folder <= updatePutVersion(root, forge, release, asset)
+  if folder is UpdateError:
+    await lscinstall.appendLog(root, forge.config.umask, f'pin upgrade failed: ${folder.message}')
+    return folder
+  await lscinstall.appendLog(
+    root
+    forge.config.umask
+    f'pin upgrade put ${release.manifest.commit} in versions/'
+  )
+  now held.close()
+  folder
+
+// Runs the pin's validation in `dir`, with no shell, `LSC` set to `lsc`,
+// and its output in a private file. A failure gives its last lines and how
+// it ended.
+fn pinValidate[env, fs.read, fs.write, log, proc, random](
+  argv: List<str>
+  dir: str
+  lsc: str
+) -> null | UpdateError:
+  shown_argv = pinShownArgv(argv)
+  _ <= log.out(f'validation: `${shown_argv}` in ${dir}, with LSC=${lsc}')
+  // A relative path with a `/` is the pin folder's; a bare name is found on PATH.
+  let program = argv.get(0) ?: ""
+  if not program.startsWith("/") and program.contains("/"):
+    now program = lscinstall.join(dir, program)
+  scratch <= lscinstall.scratchDir("update-validate")
+  if scratch is lscinstall.InstallError: return updateFrom(scratch)
+  ran <= pinValidateIn(program, argv, dir, lsc, scratch, shown_argv)
+  _ <= fs.removeTree(scratch)
+  ran
+
+fn pinValidateIn[env, fs.read, fs.write, log, proc](
+  program: str
+  argv: List<str>
+  dir: str
+  lsc: str
+  scratch: str
+  shown_argv: str
+) -> null | UpdateError:
+  output = lscinstall.join(scratch, "output")
+  rest = argv.slice(1, argv.length()) ?: []
+  started <= proc.start(
+    program
+    args: rest
+    inherit: true
+    env: [f'LSC=${lsc}']
+    cwd: dir
+    stdin: "/dev/null"
+    stdout: output
+    stderr: output
+    append: true
+  )
+  if started is IoError:
+    return UpdateError(
+      message: f'cannot run the validation `${shown_argv}`: ${started.message}; lightscript.pin is unchanged'
+    )
+  child = started
+  status <= child.wait()
+  if status is IoError:
+    return UpdateError(
+      message: f'cannot run the validation `${shown_argv}`: ${status.message}; lightscript.pin is unchanged'
+    )
+  if status == 0:
+    _ <= log.out("validation passed: exit code 0")
+    return null
+  text <= lscinstall.tail(output)
+  lines = lscinstall.lines(text)
+  from = lines.length().sub(20, saturate).max(0)
+  last = lines.slice(from, lines.length()) ?: lines
+  let message = ""
+  if last.length() == 0:
+    now message = "the validation printed nothing\n"
+  else:
+    now message = f'the validation\'s last ${last.length()} lines:\n'
+    for line in last:
+      now message = message + f'| ${lscinstall.shown(line)}\n'
+  now message = (
+    message
+    + f'the validation `${shown_argv}` failed with exit code ${status}; lightscript.pin is unchanged'
+  )
+  UpdateError(message: message)
+
+fn pinShownArgv(argv: List<str>) -> str:
+  mut parts: List<str> = []
+  for arg in argv:
+    now parts.push(lscinstall.shown(arg))
+  joinTexts(parts, " ")
+
+// One value in the pin: its line (from 0), its key, and the bytes of the
+// value within the line.
+struct PinField:
+  line: int
+  key: str
+  start: int
+  end: int
+
+// One value to rewrite.
+struct PinEdit:
+  // What the value is, such as `commit` or `sha256 x86_64-linux`.
+  what: str
+  line: int
+  start: int
+  end: int
+  old: str
+  new: str
+
+// A `lightscript.pin`, read whole. Its shape is one of the three
+// (docs/update.md, "Project pins", item 3): `bare`, one bare commit line;
+// `keys`, `commit = "<hex>"` and `lsc_sha256 = "<hex>"` when given (`sha`);
+// or `table`, `commit = "<hex>"` and an `[lsc_sha256]` table with one row
+// per target (`rows`).
+struct ProjectPin:
+  path: str
+  text: str
+  // The file's mode bits, which the rewrite keeps.
+  mode: int
+  shape: str
+  sha: PinField | null
+  rows: List<PinField>
+  commit: PinField
+  validate: List<str> | null
+  // The identity lines a pin may carry beside `commit` (docs/update.md,
+  // "Project pins"): `version_output = "lsc <version>"`, rewritten to the
+  // new release's; `verified_target`, which the new release must have;
+  // and `verified_on`, a UTC date.
+  version_output: PinField | null
+  verified_target: PinField | null
+  verified_on: PinField | null
+  // The tables lsc does not read, such as Note's `[vendored]`, in order.
+  tables: List<str>
+
+fn pinRead[fs.read](path: str) -> ProjectPin | UpdateError:
+  meta <= fs.info(path)
+  if meta is IoError: return UpdateError(message: f'cannot read ${path}: ${updateReason(meta)}')
+  if meta.kind != "file":
+    return UpdateError(
+      message: f'${path} is not a regular file (a symlink is refused): lsc pin upgrade rewrites the pin with one rename'
+    )
+  // lsc2's `fs.chmod` sets only the permission bits, so a pin with a
+  // set-user-ID, set-group-ID or sticky bit, which Rust keeps, is refused
+  // here, before any download, not after the validation. It is a gap of
+  // lsc2's own (`gapText`).
+  if meta.mode.bitAnd(0o7000) != 0:
+    return UpdateError(
+      message: gapText(
+        f'${path} has a set-user-ID, set-group-ID or sticky bit, which lsc2 pin upgrade cannot keep yet: clear it with `chmod`, and run it again'
+      )
+    )
+  // At most one byte past the limit is read, as Rust's `take` reads.
+  opened <= fs.open(path, noFollow: true)
+  if opened is IoError: return UpdateError(message: f'cannot read ${path}: ${updateReason(opened)}')
+  file = opened
+  bytes <= file.readAt(0, 1048577)
+  now file.close()
+  if bytes is IoError: return UpdateError(message: f'cannot read ${path}: ${updateReason(bytes)}')
+  if bytes.length() > 1048576: return UpdateError(message: f'${path} is larger than 1048576 bytes')
+  text = bytes.text()
+  if text is Utf8Error: return UpdateError(message: f'${path} is not UTF-8')
+  parsed = pinParse(path, text, meta.mode.bitAnd(0o7777))
+  if parsed is UpdateError: return UpdateError(message: f'${path}: ${parsed.message}')
+  parsed
+
+fn pinDir(pin: ProjectPin) -> str:
+  updateParent(pin.path) ?: "."
+
+// The `lsc migrate` that brings the pin's project from the `old` pin to
+// `lsc` (the Rust lsc's `migrate_line`): from the project's
+// lightscript.migrated when it has one, else from the old commit. lsc pin
+// upgrade never writes a source itself.
+fn pinMigrateLine[fs.read](lsc: str, dir: str, old: str) -> str:
+  record <= updateMigrateRecord(dir)
+  bytes = old.bytes()
+  let n = 0
+  while n < 8 and n < bytes.length() and pinLowerHex(int(bytes.get(n) ?: 0)):
+    now n = n.add(1, saturate)
+  hex = old.slice(0, n) ?: ""
+  from = if record is str or n < 8: "" else: f' --from ${hex}'
+  f'`${lsc} migrate${from}` in ${dir}'
+
+// `0`-`9` or `a`-`f`.
+fn pinLowerHex(b: int) -> bool:
+  (b >= 0x30 and b <= 0x39) or (b >= 0x61 and b <= 0x66)
+
+fn pinValue(pin: ProjectPin, field: PinField) -> str:
+  line = pinLines(pin.text).get(field.line) ?: ""
+  line.slice(field.start, field.end) ?: ""
+
+// Why a pin with no `validate` line is refused, and what to do.
+fn pinNeedsValidate(pin: ProjectPin) -> str:
+  if pin.shape == "bare":
+    return f'lsc pin upgrade: ${pin.path} is a bare commit line, which has no room for a `validate` line. Run lsc pin upgrade --no-validate to upgrade it with no validation, or first rewrite the pin as\n  commit = "${pinValue(pin, pin.commit)}"\n  validate = ["<command>", "<argument>"]\n(docs/update.md, "Project pins")'
+  f'lsc pin upgrade: ${pin.path} has no `validate` line, so lsc cannot test the new lsc on the project first. Add one above the first table, such as `validate = ["cargo", "test"]`: it runs in the pin\'s folder with LSC set to the new lsc. Or run lsc pin upgrade --no-validate.'
+
+// Each sha256 value the pin writes as "commit-only", which lsc keeps: the
+// project's way of skipping the sha256 check of its lsc.
+fn pinKeptCommitOnly(pin: ProjectPin) -> List<str>:
+  mut out: List<str> = []
+  sha = pin.sha
+  if pin.shape == "keys" and sha is PinField:
+    if pinValue(pin, sha) == pinCommitOnly(): now out.push("lsc_sha256")
+  if pin.shape == "table":
+    for row in pin.rows:
+      if pinValue(pin, row) == pinCommitOnly():
+        now out.push(f'[lsc_sha256] row `${lscinstall.shown(row.key)}`')
+  out
+
+// Why a pin with a table lsc does not read is refused, and what to do.
+fn pinNeedsKeepTables(pin: ProjectPin) -> str:
+  mut named: List<str> = []
+  for name in pin.tables:
+    now named.push(f'[${name}]')
+  names = joinTexts(named, ", ")
+  vendored = if pin.tables.contains("vendored"):
+    " [vendored] holds the digests of copies of lightscript files at `commit`: they go stale when `commit` moves. Re-copy each [vendored] path from lightscript at the new commit and update its digest in the same change (Note's tests/pin.rs checks both when LIGHTSCRIPT_DIR is set)."
+  else:
+    ""
+  f'lsc pin upgrade: ${pin.path} has ${names}, which lsc pin upgrade does not read or update.${vendored} Run it with --keep-tables to upgrade the pin and keep ${names} as it is.'
+
+fn pinEdit(pin: ProjectPin, what: str, field: PinField, new: str) -> PinEdit:
+  PinEdit(
+    what: what
+    line: field.line
+    start: field.start
+    end: field.end
+    old: pinValue(pin, field)
+    new: new
+  )
+
+// The new commit, and a new sha256 for each target the pin names. A target
+// that the release lacks is refused: no line is ever dropped. The identity
+// lines follow: `version_output` always; `verified_target` and
+// `verified_on` only when `validates`, since only then does the pin's own
+// validation run the new lsc, on this machine, today.
+fn pinEdits[env, fs.read, fs.write, proc, random](
+  pin: ProjectPin
+  forge: UpdateForge
+  release: UpdateRelease
+  validates: bool
+  named_target: str | null
+  today: str
+) -> List<PinEdit> | UpdateError:
+  mut edits: List<PinEdit> = [pinEdit(pin, "commit", pin.commit, release.manifest.commit)]
+  sha = pin.sha
+  if pin.shape == "keys" and sha is PinField:
+    value = pinValue(pin, sha)
+    let target: str | null = named_target
+    if target is null and value != pinCommitOnly():
+      // "commit-only" is kept as written (`pinKeptCommitOnly`), so it needs
+      // no target; --target still checks one.
+      found <= pinHashedTarget(forge, release, pinValue(pin, pin.commit), value)
+      if found is UpdateError:
+        return UpdateError(
+          message: f'${pin.path}, line ${sha.line.add(1, saturate)}: ${found.message}'
+        )
+      now target = found
+    if target is str:
+      new = pinNewSha256(release, target)
+      if new is UpdateError:
+        return UpdateError(
+          message: f'${new.message}: ${pin.path}\'s `lsc_sha256` is for ${target}, and lsc pin upgrade drops no target'
+        )
+      if value != pinCommitOnly(): now edits.push(pinEdit(pin, f'sha256 ${target}', sha, new))
+  if pin.shape == "table":
+    for row in pin.rows:
+      target = pinTargetOf(row.key)
+      new = pinNewSha256(release, target)
+      if new is UpdateError:
+        return UpdateError(
+          message: f'${new.message}: ${pin.path}\'s [lsc_sha256] row `${lscinstall.shown(row.key)}` names it, and lsc pin upgrade drops no target'
+        )
+      what = if target == row.key: f'sha256 ${target}' else: f'sha256 ${row.key} (${target})'
+      if pinValue(pin, row) != pinCommitOnly(): now edits.push(pinEdit(pin, what, row, new))
+  version_output = pin.version_output
+  if version_output is PinField:
+    now edits.push(
+      pinEdit(pin, "version_output", version_output, f'lsc ${release.manifest.version}')
+    )
+  verified_target = pin.verified_target
+  if verified_target is PinField:
+    named = pinValue(pin, verified_target)
+    checked = pinNewSha256(release, named)
+    if checked is UpdateError:
+      return UpdateError(
+        message: f'${checked.message}: ${pin.path}\'s `verified_target` names it, and lsc pin upgrade drops no target'
+      )
+    if validates:
+      here = lscinstall.hostTarget()
+      if here is null:
+        return UpdateError(
+          message: "lsc pin upgrade: this lsc was built for a target lsc update does not know"
+        )
+      now edits.push(pinEdit(pin, "verified_target", verified_target, here))
+  verified_on = pin.verified_on
+  if verified_on is PinField and validates:
+    now edits.push(pinEdit(pin, "verified_on", verified_on, today))
+  edits
+
+// One line that an upgrade changes: its number, and its old and new text.
+struct PinChange:
+  number: int
+  old: str
+  new: str
+
+struct PinApplied:
+  text: str
+  changed: List<PinChange>
+
+// The pin's text with `edits` made, and each line that changes. Every
+// other byte is kept.
+fn pinApply(pin: ProjectPin, edits: List<PinEdit>) -> PinApplied:
+  let text = ""
+  mut changed: List<PinChange> = []
+  let index = 0
+  for line in pinLines(pin.text):
+    let mut here: List<PinEdit> = []
+    for edit in edits:
+      if edit.line == index: now here.push(edit)
+    // From the last value in the line to the first, so each edit's bytes
+    // still hold.
+    let new = line
+    let left = here.length()
+    while left > 0:
+      now left = left.sub(1, saturate)
+      let latest = -1
+      let pick = 0
+      let k = 0
+      while k < here.length():
+        candidate = here.get(k) ?: PinEdit(what: "", line: 0, start: -1, end: 0, old: "", new: "")
+        if candidate.start > latest:
+          now latest = candidate.start
+          now pick = k
+        now k = k.add(1, saturate)
+      edit = here.get(pick) ?: break
+      now new = (new.slice(0, edit.start) ?: new) + edit.new + (new.slice(edit.end) ?: "")
+      mut rest: List<PinEdit> = []
+      let j = 0
+      while j < here.length():
+        if j != pick: now rest.push(here.get(j) ?: edit)
+        now j = j.add(1, saturate)
+      now here = rest
+    now index = index.add(1, saturate)
+    if new != line:
+      now changed.push(PinChange(number: index, old: pinContent(line), new: pinContent(new)))
+    now text = text + new
+  PinApplied(text: text, changed: changed)
+
+// Writes `text` over the pin with one rename: a temporary file in the
+// pin's folder with the pin's mode, synced, then renamed. A pin that
+// changed since lsc read it is left alone. The folder is synced after the
+// rename, so the rename lasts through a crash; as in Rust, a failure of
+// that sync fails nothing, since the pin has its new bytes by then.
+fn pinWrite[fs.read, fs.write, random](pin: ProjectPin, text: str) -> null | UpdateError:
+  now_bytes <= fs.readBytes(pin.path)
+  if now_bytes is IoError:
+    return UpdateError(message: f'cannot read ${pin.path}: ${updateReason(now_bytes)}')
+  if now_bytes != pin.text.bytes():
+    return UpdateError(
+      message: f'${pin.path} changed while lsc pin upgrade ran, so it did not write it; run it again'
+    )
+  dir = pinDir(pin)
+  salt <= lscinstall.randomHex(16)
+  if salt is lscinstall.InstallError: return updateFrom(salt)
+  temp = lscinstall.join(dir, f'.lightscript.pin.${salt}')
+  wrote <= pinWriteTemp(temp, text, pin.mode, pin.path)
+  if wrote is IoError:
+    _ <= fs.remove(temp)
+    return UpdateError(
+      message: f'cannot write ${pin.path}: ${updateReason(wrote)}; it keeps its bytes'
+    )
+  _ <= fs.syncDir(dir)
+  null
+
+// `text` in the new file `temp`, mode 0600 and then the pin's `mode`,
+// synced, then renamed over `path`.
+// The handle is opened while the file is still 0600, as Rust keeps the
+// descriptor it wrote with, so a read-only pin mode does not stop the sync.
+fn pinWriteTemp[fs.read, fs.write](temp: str, text: str, mode: int, path: str) -> null | IoError:
+  wrote <= fs.writeText(temp, text, createNew: true, mode: 0o600)
+  if wrote is IoError: return wrote
+  opened <= fs.open(temp, write: true, create: false, noFollow: true)
+  if opened is IoError: return opened
+  file = opened
+  moded <= fs.chmod(temp, mode: mode.bitAnd(0o777))
+  if moded is IoError:
+    now file.close()
+    return moded
+  synced <= file.sync()
+  now file.close()
+  if synced is IoError: return synced
+  moved <= fs.rename(temp, path)
+  moved
+
+// `seconds` since 1970 as a UTC calendar date, `YYYY-MM-DD` (the proleptic
+// Gregorian calendar, from days since 1970-01-01).
+fn pinUtcDate(seconds: int) -> str:
+  days = seconds.max(0).min(253402300799) / 86400 + 719468
+  era = days / 146097
+  day_of_era = days - era * 146097
+  year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+  day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+  month_index = (5 * day_of_year + 2) / 153
+  day = day_of_year - (153 * month_index + 2) / 5 + 1
+  month = if month_index < 10: month_index + 3 else: month_index - 9
+  year = year_of_era + era * 400 + (if month <= 2: 1 else: 0)
+  f'${pinPadded(year, 4)}-${pinPadded(month, 2)}-${pinPadded(day, 2)}'
+
+// `n` in decimal, with 0s in front to `width` digits.
+fn pinPadded(n: int, width: int) -> str:
+  let text = n.text()
+  while text.length() < width:
+    now text = "0" + text
+  text
+
+// The new release's sha256 for `target`, once it is vouched for
+// (`updateTrusted`).
+fn pinNewSha256(release: UpdateRelease, target: str) -> str | UpdateError:
+  asset = lscinstall.assetFor(release.manifest, target)
+  if asset is lscinstall.InstallError: return updateFrom(asset)
+  trusted = updateTrusted(release, asset)
+  if trusted is UpdateError: return trusted
+  trusted.sha256
+
+// The release target a `[lsc_sha256]` row names: a Rust target triple, or
+// `<arch>-<os>` as Rust's `std::env::consts` names them (Note's pin).
+fn pinTargetOf(key: str) -> str:
+  if key == "x86_64-linux": return "x86_64-unknown-linux-gnu"
+  if key == "aarch64-linux": return "aarch64-unknown-linux-gnu"
+  if key == "x86_64-macos": return "x86_64-apple-darwin"
+  if key == "aarch64-macos": return "aarch64-apple-darwin"
+  key
+
+// The one target whose asset, in the pinned release, has the sha256 `sha`:
+// from that release's manifest on main, else from its own hash file,
+// release-hashes/lsc/<tag>.sha256, else from its lines in the whole
+// release hash list; their assets are `lsc-<target>`. None, or
+// more than one, is refused.
+fn pinHashedTarget[env, fs.read, fs.write, proc, random](
+  forge: UpdateForge
+  release: UpdateRelease
+  commit: str
+  sha: str
+) -> str | UpdateError:
+  if commit.length() < 8:
+    return UpdateError(
+      message: f'the commit `${commit}` is shorter than 8 hex, so lsc cannot name its release'
+    )
+  tag = "lsc-" + (commit.slice(0, 8) ?: commit)
+  path = f'release-hashes/releases/${tag}.json'
+  mut found: List<str> = []
+  let from = path
+  bytes <= updateGetOptional(
+    forge
+    updateRaw(forge, path, release.main)
+    "the pinned release's manifest"
+  )
+  if bytes is UpdateError: return bytes
+  if bytes is Bytes:
+    old = updateParseManifest(bytes, false)
+    if old is UpdateError: return UpdateError(message: f'${path}: ${old.message}')
+    if not old.commit.startsWith(commit):
+      return UpdateError(message: f'${path} is the manifest of ${old.commit}, not ${commit}')
+    for entry in old.targets:
+      asset = entry.asset
+      if asset is lscinstall.Asset and asset.sha256 == sha: now found.push(entry.target)
+  else:
+    // A release from before its manifest was on main: its own hash file,
+    // else the whole list (`updateMaxHashList` says when that ends).
+    own <= updateTagHashes(forge, release.main, tag)
+    if own is UpdateError: return own
+    let chosen: UpdateHashes | null = null
+    if own is UpdateHashes:
+      now chosen = own
+    else:
+      whole <= updateWholeHashList(forge, release.main)
+      if whole is UpdateError: return whole
+      now chosen = whole
+    hashes = chosen ?: return UpdateError(message: f'no hash lines for ${tag} on main')
+    for line in hashes.lines:
+      target = line.asset.stripPrefix("lsc-")
+      if line.tag == tag and line.sha256 == sha and target is str and not found.contains(target):
+        now found.push(target)
+    now from = hashes.name
+  if found.length() == 1: return found.get(0) ?: ""
+  if found.length() == 0:
+    return UpdateError(
+      message: f'lsc pin upgrade cannot tell which target `lsc_sha256` is for: ${sha} is the sha256 of no ${tag} asset in ${from}. Name it with --target <triple>, or rewrite it as an [lsc_sha256] table with one row per target, such as "x86_64-linux" = "<sha256>", and run it again'
+    )
+  UpdateError(
+    message: f'lsc pin upgrade cannot tell which target `lsc_sha256` is for: ${from} gives ${sha} to ${joinTexts(found, " and ")}. Name it with --target <triple>, or rewrite it as an [lsc_sha256] table with one row per target, and run it again'
+  )
+
+// The lines of `text` with their line ends, as Rust's
+// `str::split_inclusive('\n')` gives them.
+fn pinLines(text: str) -> List<str>:
+  mut out: List<str> = []
+  pieces = text.split("\n")
+  let i = 0
+  while i < pieces.length():
+    piece = pieces.get(i) ?: ""
+    now i = i.add(1, saturate)
+    if i < pieces.length(): now out.push(piece + "\n") elif piece != "": now out.push(piece)
+  out
+
+// A line without its line ending.
+fn pinContent(line: str) -> str:
+  bare = line.stripSuffix("\n") ?: line
+  bare.stripSuffix("\r") ?: bare
+
+// Reads the pin's shape, its commit and its `validate` line. It reads the
+// part of TOML that pins use; a line it cannot read at the top level or in
+// `[lsc_sha256]` is refused, and other tables are kept unread.
+fn pinParse(path: str, text: str, mode: int) -> ProjectPin | UpdateError:
+  let table: str | null = null
+  let has_table = false
+  let bare: PinField | null = null
+  let commit: PinField | null = null
+  let sha: PinField | null = null
+  mut rows: List<PinField> = []
+  let validate: List<str> | null = null
+  let version_output: PinField | null = null
+  let verified_target: PinField | null = null
+  let verified_on: PinField | null = null
+  mut tables: List<str> = []
+  // The first line that is a key or a table header.
+  let keyed = 0
+  let index = -1
+  for raw in pinLines(text):
+    now index = index.add(1, saturate)
+    number = index.add(1, saturate)
+    line = pinContent(raw)
+    trimmed = line.trim()
+    if trimmed == "" or trimmed.startsWith("#"): continue
+    if trimmed.startsWith("["):
+      name = pinHeader(trimmed)
+      if name is null:
+        return UpdateError(message: f'line ${number} is a table header lsc cannot read')
+      if name == "lsc_sha256":
+        if has_table: return UpdateError(message: f'line ${number} is a second [lsc_sha256] table')
+        now has_table = true
+      elif not tables.contains(name):
+        now tables.push(name)
+      now table = name
+      if keyed == 0: now keyed = number
+      continue
+    words = ((trimmed.split("#")).get(0) ?: "").trim()
+    if table is null and words.length() == 40 and lscinstall.isHex(words):
+      if bare is PinField:
+        return UpdateError(message: f'line ${number} is a second bare commit line')
+      start = line.indexOf(words) ?: 0
+      now bare = PinField(line: index, key: "commit", start: start, end: start.add(40, saturate))
+      continue
+    keyed_at = pinKeyOf(line)
+    if keyed_at is null:
+      if table is null or table == "lsc_sha256":
+        return UpdateError(
+          message: f'line ${number} is not `key = value`, a table header or a comment'
+        )
+      continue
+    key = keyed_at.key
+    at = keyed_at.at
+    if keyed == 0: now keyed = number
+    if table is null:
+      if key == "validate":
+        if validate is List<str>:
+          return UpdateError(message: f'line ${number}: `validate` is given twice')
+        listed = pinStringList(line.slice(at) ?: "")
+        if listed is UpdateError: return UpdateError(message: f'line ${number}: ${listed.message}')
+        now validate = listed
+        continue
+      known = (
+        key == "commit"
+        or key == "lsc_sha256"
+        or key == "version_output"
+        or key == "verified_target"
+        or key == "verified_on"
+      )
+      if not known: continue
+      given = if key == "commit":
+        commit
+      elif key == "lsc_sha256":
+        sha
+      elif key == "version_output":
+        version_output
+      elif key == "verified_target":
+        verified_target
+      else:
+        verified_on
+      if given is PinField: return UpdateError(message: f'line ${number}: `${key}` is given twice')
+      field = pinStringField(line, index, key, at)
+      if field is UpdateError: return UpdateError(message: f'line ${number}: ${field.message}')
+      if key == "commit":
+        now commit = field
+      elif key == "lsc_sha256":
+        now sha = field
+      elif key == "version_output":
+        now version_output = field
+      elif key == "verified_target":
+        now verified_target = field
+      else:
+        now verified_on = field
+    elif table == "lsc_sha256":
+      if key == "validate":
+        return UpdateError(
+          message: f'line ${number}: `validate` is in the [lsc_sha256] table; put it above the first table'
+        )
+      for row in rows:
+        if row.key == key:
+          return UpdateError(
+            message: f'line ${number}: the [lsc_sha256] row `${lscinstall.shown(key)}` is given twice'
+          )
+      field = pinStringField(line, index, key, at)
+      if field is UpdateError: return UpdateError(message: f'line ${number}: ${field.message}')
+      now rows.push(field)
+  lines = pinLines(text)
+  if bare is PinField:
+    if keyed > 0:
+      return UpdateError(
+        message: f'a pin with a bare commit line holds nothing else, and line ${keyed} is a key or a table; write the commit as `commit = "<hex>"`'
+      )
+    return ProjectPin(
+      path: path
+      text: text
+      mode: mode
+      shape: "bare"
+      sha: null
+      rows: []
+      commit: bare
+      validate: null
+      version_output: version_output
+      verified_target: verified_target
+      verified_on: verified_on
+      tables: tables
+    )
+  if commit is null:
+    return UpdateError(
+      message: "names no commit: no bare commit line, and no `commit = \"<hex>\"` line"
+    )
+  hex = pinFieldText(lines, commit)
+  if not lscinstall.isHex(hex) or hex.length() < 7 or hex.length() > 40:
+    return UpdateError(
+      message: f'line ${commit.line.add(1, saturate)}: `commit` is not 7 to 40 lowercase hex'
+    )
+  if sha is PinField:
+    if has_table:
+      return UpdateError(message: "has both an `lsc_sha256` line and an [lsc_sha256] table")
+    sha_hex = pinFieldText(lines, sha)
+    if sha_hex != pinCommitOnly() and (not lscinstall.isHex(sha_hex) or sha_hex.length() != 64):
+      return UpdateError(
+        message: f'line ${sha.line.add(1, saturate)}: `lsc_sha256` is not 64 lowercase hex, nor "${pinCommitOnly()}"'
+      )
+  if version_output is PinField and not pinFieldText(lines, version_output).startsWith("lsc "):
+    return UpdateError(
+      message: f'line ${version_output.line.add(1, saturate)}: `version_output` does not start with `lsc `'
+    )
+  if verified_target is PinField and pinFieldText(lines, verified_target) == "":
+    return UpdateError(
+      message: f'line ${verified_target.line.add(1, saturate)}: `verified_target` is empty'
+    )
+  ProjectPin(
+    path: path
+    text: text
+    mode: mode
+    shape: if has_table: "table" else: "keys"
+    sha: if has_table: null else: sha
+    rows: rows
+    commit: commit
+    validate: validate
+    version_output: version_output
+    verified_target: verified_target
+    verified_on: verified_on
+    tables: tables
+  )
+
+fn pinFieldText(lines: List<str>, field: PinField) -> str:
+  line = lines.get(field.line) ?: ""
+  line.slice(field.start, field.end) ?: ""
+
+// The name of a table header, `[name]` or `["name"]`. An array of tables,
+// `[[name]]`, gives its whole header, which names no table lsc reads.
+fn pinHeader(line: str) -> str | null:
+  if line.startsWith("[["): return line
+  inner = line.stripPrefix("[") ?: return null
+  end = inner.indexOf("]") ?: return null
+  after = (inner.slice(end.add(1, saturate)) ?: "").trim()
+  if not (after == "" or after.startsWith("#")): return null
+  let name = (inner.slice(0, end) ?: "").trim()
+  if name.startsWith("\"") and name.endsWith("\"") and name.length() >= 2:
+    now name = name.slice(1, name.length().sub(1, saturate)) ?: name
+  if name == "": return null
+  name
+
+// A line's key, bare or in double quotes, and the byte after its `=`.
+struct PinKey:
+  key: str
+  at: int
+
+fn pinKeyOf(line: str) -> PinKey | null:
+  trimmed = line.trimStart()
+  lead = line.length().sub(trimmed.length(), saturate)
+  let key = ""
+  let after = 0
+  if trimmed.startsWith("\""):
+    rest = trimmed.slice(1) ?: ""
+    end = pinFirstOf(rest, "\"", "\\") ?: return null
+    if (rest.slice(end) ?: "").startsWith("\\"): return null
+    now key = rest.slice(0, end) ?: ""
+    now after = lead.add(end, saturate).add(2, saturate)
+  else:
+    let end = 0
+    bytes = trimmed.bytes()
+    while end < bytes.length():
+      b = bytes.get(end) ?: 0
+      if not (b.isAsciiAlphanumeric() or b == 0x5f or b == 0x2d): break
+      now end = end.add(1, saturate)
+    if end == 0: return null
+    now key = trimmed.slice(0, end) ?: ""
+    now after = lead.add(end, saturate)
+  rest = line.slice(after) ?: ""
+  space = rest.length().sub(rest.trimStart().length(), saturate)
+  if not rest.trimStart().startsWith("="): return null
+  PinKey(key: key, at: after.add(space, saturate).add(1, saturate))
+
+// The first of `a` and `b` in `text`, as a byte offset.
+fn pinFirstOf(text: str, a: str, b: str) -> int | null:
+  first = text.indexOf(a)
+  second = text.indexOf(b)
+  if first is null: return second
+  if second is null: return first
+  first.min(second)
+
+// A `key = "<value>"` line's value, with no escape in it, and nothing after
+// it but a comment.
+fn pinStringField(line: str, index: int, key: str, at: int) -> PinField | UpdateError:
+  rest = line.slice(at) ?: ""
+  start = at.add(rest.length().sub(rest.trimStart().length(), saturate), saturate).add(1, saturate)
+  if not rest.trimStart().startsWith("\""):
+    return UpdateError(message: f'`${lscinstall.shown(key)}` is not a string in double quotes')
+  length = pinFirstOf(line.slice(start) ?: "", "\"", "\\")
+  if length is null: return UpdateError(message: f'`${lscinstall.shown(key)}` has no closing quote')
+  end = start.add(length, saturate)
+  if (line.slice(end) ?: "").startsWith("\\"):
+    return UpdateError(message: f'`${lscinstall.shown(key)}` holds a backslash')
+  after = (line.slice(end.add(1, saturate)) ?: "").trim()
+  if not (after == "" or after.startsWith("#")):
+    return UpdateError(message: f'`${lscinstall.shown(key)}` has more after its string')
+  PinField(line: index, key: key, start: start, end: end)
+
+fn pinValidateShape() -> str:
+  "`validate` must be a list of strings on one line, such as `validate = [\"cargo\", \"test\"]`"
+
+// The `validate` list: TOML strings, basic or literal, on one line.
+fn pinStringList(text: str) -> List<str> | UpdateError:
+  chars = text.trimStart().chars()
+  let i = 0
+  if (chars.get(0) ?: "") != "[": return UpdateError(message: pinValidateShape())
+  now i = 1
+  mut items: List<str> = []
+  let closed = false
+  while not closed:
+    now i = pinSkipSpaces(chars, i)
+    c = chars.get(i) ?: ""
+    now i = i.add(1, saturate)
+    if c == "]":
+      now closed = true
+      break
+    elif c == "\"":
+      read = pinBasicString(chars, i)
+      if read is UpdateError: return read
+      now items.push(read.text)
+      now i = read.next
+    elif c == "'":
+      let item = ""
+      let ended = false
+      while not ended:
+        d = chars.get(i)
+        if d is null: return UpdateError(message: "a string in `validate` has no closing quote")
+        now i = i.add(1, saturate)
+        if d == "'": now ended = true else: now item = item + d
+      now items.push(item)
+    else:
+      return UpdateError(message: pinValidateShape())
+    now i = pinSkipSpaces(chars, i)
+    sep = chars.get(i) ?: ""
+    now i = i.add(1, saturate)
+    if sep == "]":
+      now closed = true
+    elif sep != ",":
+      return UpdateError(message: pinValidateShape())
+  after = joinTexts(chars.slice(i.min(chars.length()), chars.length()) ?: [], "").trim()
+  if not (after == "" or after.startsWith("#")): return UpdateError(message: pinValidateShape())
+  if (items.get(0) ?: "") == "": return UpdateError(message: "`validate` names no command")
+  for item in items:
+    if item.contains("\u{0}"): return UpdateError(message: "`validate` holds a NUL")
+  items
+
+fn pinSkipSpaces(chars: List<str>, from: int) -> int:
+  let i = from
+  while (chars.get(i) ?: "") == " " or (chars.get(i) ?: "") == "\t":
+    now i = i.add(1, saturate)
+  i
+
+struct PinRead:
+  text: str
+  next: int
+
+// The rest of a TOML basic string, after its opening quote at `from`.
+fn pinBasicString(chars: List<str>, from: int) -> PinRead | UpdateError:
+  unclosed = "a string in `validate` has no closing quote"
+  let out = ""
+  let i = from
+  while true:
+    c = chars.get(i) ?: return UpdateError(message: unclosed)
+    now i = i.add(1, saturate)
+    if c == "\"": return PinRead(text: out, next: i)
+    if c != "\\":
+      now out = out + c
+      continue
+    escape = chars.get(i) ?: return UpdateError(message: unclosed)
+    now i = i.add(1, saturate)
+    if escape == "\"":
+      now out = out + "\""
+    elif escape == "\\":
+      now out = out + "\\"
+    elif escape == "n":
+      now out = out + "\n"
+    elif escape == "t":
+      now out = out + "\t"
+    elif escape == "r":
+      now out = out + "\r"
+    elif escape == "b":
+      now out = out + pinScalar(8)
+    elif escape == "f":
+      now out = out + pinScalar(12)
+    elif escape == "u" or escape == "U":
+      count = if escape == "u": 4 else: 8
+      let digits = ""
+      let taken = 0
+      while taken < count:
+        d = chars.get(i)
+        if d is null: break
+        now digits = digits + d
+        now i = i.add(1, saturate)
+        now taken = taken.add(1, saturate)
+      point = pinHexValue(digits)
+      if point is null or (point >= 0xd800 and point <= 0xdfff) or point > 0x10ffff:
+        return UpdateError(message: f'`\\${escape}${digits}` in `validate` is not a character')
+      now out = out + pinScalar(point)
+    else:
+      return UpdateError(message: f'`\\${escape}` in `validate` is not a TOML escape')
+  UpdateError(message: unclosed)
+
+// `digits` as hex, as Rust's `u32::from_str_radix(digits, 16)` reads them:
+// a `+` may lead, and at least one digit must follow.
+fn pinHexValue(digits: str) -> int | null:
+  body = digits.stripPrefix("+") ?: digits
+  if body == "": return null
+  let value = 0
+  for b in body.bytes():
+    let d = -1
+    if b >= 0x30 and b <= 0x39: now d = int(b) - 0x30
+    if b >= 0x61 and b <= 0x66: now d = int(b) - 0x61 + 10
+    if b >= 0x41 and b <= 0x46: now d = int(b) - 0x41 + 10
+    if d < 0: return null
+    now value = value.mul(16, saturate).add(d, saturate)
+    if value > 0xffffffff: return null
+  value
+
+// The character `point` as UTF-8 text.
+fn pinScalar(point: int) -> str:
+  mut bytes = Bytes()
+  if point < 0x80:
+    now bytes.push(point.to(uint8, wrap))
+  elif point < 0x800:
+    now bytes.push((0xc0 + point / 64).to(uint8, wrap))
+    now bytes.push((0x80 + point % 64).to(uint8, wrap))
+  elif point < 0x10000:
+    now bytes.push((0xe0 + point / 4096).to(uint8, wrap))
+    now bytes.push((0x80 + point / 64 % 64).to(uint8, wrap))
+    now bytes.push((0x80 + point % 64).to(uint8, wrap))
+  else:
+    now bytes.push((0xf0 + point / 262144).to(uint8, wrap))
+    now bytes.push((0x80 + point / 4096 % 64).to(uint8, wrap))
+    now bytes.push((0x80 + point / 64 % 64).to(uint8, wrap))
+    now bytes.push((0x80 + point % 64).to(uint8, wrap))
+  bytes.textLossy()

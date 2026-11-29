@@ -1,0 +1,508 @@
+// A buffered Reader over a Stream (stdlib S1-16; docs/reference.md,
+// "Streams"), written once for both targets. lsc links this module into
+// every program that calls a `reader()` method or names the type `Reader`
+// (compiler/lsc2/modules.lsc, `hiddenModules`), and the checker turns
+// `s.reader()` on a Stream into a call of `reader` and each Reader method
+// into a call of the method here: `r.readLine()` into
+// `readLine`, and `r.readLine(timeout_ms: t, max_bytes: n)` into
+// `readLineWith` and a `Labels`, which the parser builds from the labels
+// in the order they are written, so that their values run in that order
+// (as the Rust lsc's src/parser.rs built it, `reader_args`).
+//
+// A Reader is a handle, as its Stream is: a copy reads the same bytes, so
+// a line that one copy has read is gone for every copy. The bytes read
+// and not yet given live in a channel of one slot, `cell`, which each
+// call empties at its start and fills again before it returns, whatever
+// it returns; two tasks that read one Reader at once take turns. Every
+// wait for the Stream goes through `fill`, which keeps what it read when
+// it gives an error, so a call that times out loses no byte.
+//
+// A call is never stopped part way (S1-13): the functions of this module
+// make no stop check of their own (src/codegen.rs and src/jsgen.rs,
+// `modules::runs_to_its_end`), so a task asked to stop runs on to the
+// call's end, and stops at its caller's check after the call. Its waits
+// give up at the stop, as every wait does: the wait for the Reader's turn
+// gives `null`, and a read of the Stream an `IoError`. So `take` gives the
+// cell back whatever stops it, and a stop of the task that holds the turn
+// leaves the Reader to the next call. `stopping()` tells a stop from a
+// failure: a read that a stop ended, or one that ended as the stop came,
+// keeps its bytes for the next call, and the call gives `stopped()`, which
+// no caller reads, since each stops after the call.
+//
+// The bytes are one buffer and an offset, never split ahead of a call: a
+// call looks for its own delimiter in the bytes not yet given, from where
+// the last search for that delimiter stopped, so a program that mixes
+// delimiters (`readUntil(61)`, then `readLine()`) searches each byte
+// about once. A search copies a window of the buffer at a time, sized from
+// the last piece and doubled while it finds nothing, so that a call costs
+// about its piece's length, not the buffer's.
+//
+// One deadline, `timeout_ms` from the call, bounds a whole call: each read
+// of the Stream waits only for what is left of it. A call that waits for
+// its turn while another task reads the same Reader waits for that read
+// however long it takes, a channel's `receive` having no deadline yet
+// (S1-12), and then has what is left of its own. `lines` takes its
+// deadline from its first item. A deadline that has passed gives
+// `TimedOutError` once the call has read the Stream once, so
+// `timeout_ms: 0` takes a line that has already come and waits for none.
+//
+// The checker lets the functions of this module use `clock` without the
+// caller holding it (`check/capabilities.rs`): a deadline is part of the
+// read, as a timed `s.read`'s is. A call of a Reader method needs `<=`
+// outside this module, and none in it (`check/stream_reader.rs`, `waits`).
+// Every diagnostic this module could raise would point into a user's file,
+// so it must check with no warning: tests/stream_reader.rs checks that.
+
+// The default caps: a line, or a piece before a delimiter, of at most
+// 1 MiB, as lsc/catalog_server's LineReader allows; at most 16 MiB for
+// `readAll` and `readText`, as `proc.output` keeps of each stream.
+fn lineCap() -> int:
+  1048576
+
+fn allCap() -> int:
+  16777216
+
+// The most bytes one read asks of the Stream, the most `s.read` gives.
+fn readSize() -> int:
+  65536
+
+// The bytes read: those before `at` are given, the rest are not. No
+// `searched` begins between `at` and `scanned`, where the last search for
+// it stopped, having found none.
+struct Buffered:
+  bytes: Bytes
+  at: int
+  searched: Bytes
+  scanned: int
+  // The length of the last piece given, which sizes the next search's
+  // first window.
+  last: int
+  // The Stream gave its end; no call reads it again.
+  ended: bool
+  // A piece over its cap was refused before its delimiter came: the bytes
+  // up to and with the next `skip` are dropped, or, for an empty `skip`,
+  // every byte to the Stream's end, so the next call starts after it.
+  skip: Bytes | null
+
+// A call's labels, each `null` when left out (src/parser.rs,
+// `reader_args`).
+pub struct Labels:
+  max_bytes: int | null
+  timeout_ms: int | null
+
+// What one call reads: the bytes before the next `split`, all of them for
+// an empty one, at most `limit` of them. An error names the cap the call
+// was given, `cap`, and `what` it reads. When the Stream ends with no
+// `split` after the last bytes, `partial` gives them, as a last line with
+// no line end is given; without it, the call is an error that keeps them.
+struct Want:
+  split: Bytes
+  limit: int
+  cap: int
+  what: str
+  partial: bool
+
+pub struct Reader:
+  stream: Stream
+  cell: Channel<Buffered>
+
+  // The next line, without its `\n` or `\r\n`; a last line with no line
+  // end too, then `End`. Text is strict UTF-8: a line that is not is an
+  // `InvalidDataError`, as `fs.readText` gives for a file
+  // (`strictText`); reading text never gives a `Utf8Error`. The `Lossy`
+  // methods put U+FFFD in place of each bad sequence, as `b.textLossy()`
+  // does (S1-02).
+  fn readLine(self) -> str | End | IoError:
+    self.readLineWith(unlabeled())
+
+  fn readLineWith(self, labels: Labels) -> str | End | IoError:
+    line = self.lineBytes(labels)
+    if line is Bytes: return strictText(line)
+    line
+
+  fn readLineLossy(self) -> str | End | IoError:
+    self.readLineLossyWith(unlabeled())
+
+  fn readLineLossyWith(self, labels: Labels) -> str | End | IoError:
+    line = self.lineBytes(labels)
+    if line is Bytes: return line.textLossy()
+    line
+
+  // The next line's bytes, without its `\n` or `\r\n`.
+  fn lineBytes(self, labels: Labels) -> Bytes | End | IoError:
+    cap = labels.max_bytes ?: lineCap()
+    // `\r` before the `\n` is not the line's, so the piece may have one
+    // byte over the cap.
+    piece = self.take(
+      Want(split: newline(), limit: cap.add(1, saturate), cap: cap, what: "a line", partial: true)
+      labels
+    )
+    if piece is Bytes:
+      mut line = piece
+      n = line.length()
+      if n > 0 and line.get(n.sub(1, saturate)) == 13: now line.truncate(n.sub(1, saturate))
+      if line.length() > cap: return tooLarge("a line", cap)
+      return line
+    piece
+
+  // The bytes before the next `delimiter`, which is dropped. When the
+  // Stream ends before a delimiter, the bytes after the last one are an
+  // `ClosedError`, and stay for `readAll`.
+  fn readUntil(self, delimiter: uint8 | Bytes) -> Bytes | End | IoError:
+    self.readUntilWith(delimiter, unlabeled())
+
+  fn readUntilWith(self, delimiter: uint8 | Bytes, labels: Labels) -> Bytes | End | IoError:
+    d = bytesOf(delimiter)
+    if d.length() == 0: return InvalidError(message: "the delimiter is empty")
+    cap = labels.max_bytes ?: lineCap()
+    self.take(Want(split: d, limit: cap, cap: cap, what: "a piece", partial: false), labels)
+
+  // Every byte up to the Stream's end.
+  fn readAll(self) -> Bytes | IoError:
+    self.readAllWith(unlabeled())
+
+  fn readAllWith(self, labels: Labels) -> Bytes | IoError:
+    cap = labels.max_bytes ?: allCap()
+    want = Want(
+      split: Bytes.withCapacity(0)
+      limit: cap
+      cap: cap
+      what: "the rest of the stream"
+      partial: true
+    )
+    all = self.take(want, labels)
+    if all is End: return Bytes.withCapacity(0)
+    all
+
+  // Every byte up to the Stream's end, as strict UTF-8 text.
+  fn readText(self) -> str | IoError:
+    self.readTextWith(unlabeled())
+
+  fn readTextWith(self, labels: Labels) -> str | IoError:
+    all = self.readAllWith(labels)
+    if all is IoError: return all
+    strictText(all)
+
+  fn readTextLossy(self) -> str | IoError:
+    self.readTextLossyWith(unlabeled())
+
+  fn readTextLossyWith(self, labels: Labels) -> str | IoError:
+    all = self.readAllWith(labels)
+    if all is IoError: return all
+    all.textLossy()
+
+  // Each line, as `readLine` gives it, until `End`; an error is the last
+  // item. A struct, not a generator: a generator's frame would add its
+  // size to every checked frame of the program (codegen/stacks.rs,
+  // `inline_bytes`).
+  fn lines(self) -> Lines:
+    self.linesWith(unlabeled())
+
+  fn linesWith(self, labels: Labels) -> Lines:
+    Lines(reader: self, labels: labels, start: null, done: false)
+
+  // One call: `want`, with `cell` emptied for it and filled again after.
+  // A cap or deadline below 0 reads nothing. The deadline counts from
+  // here, before the call has its turn.
+  fn take(self, want: Want, labels: Labels) -> Bytes | End | IoError:
+    if want.cap < 0: return InvalidError(message: "max_bytes is below 0")
+    timeout_ms = labels.timeout_ms
+    if timeout_ms is int and timeout_ms < 0: return InvalidError(message: "timeout_ms is below 0")
+    start = startOf(timeout_ms)
+    held <= self.cell.receive()
+    // A task asked to stop while another task reads gives up its wait for
+    // the turn: the cell is that task's to fill.
+    if held == null:
+      return stopped()
+    mut state = held ?: fresh()
+    if stopping():
+      _ <= self.cell.send(state)
+      return stopped()
+    let value: Bytes | End | IoError = End
+    piece = buffered(mut state, want.split, want.limit)
+    if piece is Bytes:
+      now value = piece
+    else:
+      now value = fill(self.stream, mut state, want, timeout_ms, start)
+    _ <= self.cell.send(state)
+    value
+
+// `r.lines()` and `r.lines(max_bytes: n, timeout_ms: t)`: each line, as
+// `readLine` gives it, until `End`, which ends the loop. An error is the
+// last item. The deadline counts from the first item's read, and bounds
+// the whole loop.
+pub struct Lines impl Iterator<str | IoError>:
+  reader: Reader
+  labels: Labels
+  start: int | null
+  done: bool
+
+  fn next(mut self) -> str | IoError | End:
+    if self.done: return End
+    let left: int | null = null
+    timeout = self.labels.timeout_ms
+    if timeout is int and timeout < 0:
+      // The read refuses it, as `invalid`.
+      now left = timeout
+    elif timeout is int:
+      begun = self.start ?: startOf(timeout)
+      now self.start = begun
+      gone = remaining(begun, timeout) ?: 0
+      if gone is IoError:
+        // A line that has come, or the end, still comes; a wait
+        // gives the clock's error.
+        got = self.reader.readLineWith(Labels(max_bytes: self.labels.max_bytes, timeout_ms: 0))
+        if got is str: return got
+        now self.done = true
+        if got is TimedOutError: return gone
+        return got
+      now left = if gone < 0: 0 else: gone
+    line = self.reader.readLineWith(Labels(max_bytes: self.labels.max_bytes, timeout_ms: left))
+    if line is str: return line
+    now self.done = true
+    line
+
+// `s.reader()`: a Reader with nothing read yet.
+pub fn reader(s: Stream) -> Reader:
+  cell = Channel<Buffered>(capacity: 1)
+  _ <= cell.send(fresh())
+  Reader(stream: s, cell: cell)
+
+fn fresh() -> Buffered:
+  Buffered(
+    bytes: Bytes.withCapacity(0)
+    at: 0
+    searched: Bytes.withCapacity(0)
+    scanned: 0
+    last: 0
+    ended: false
+    skip: null
+  )
+
+fn unlabeled() -> Labels:
+  Labels(max_bytes: null, timeout_ms: null)
+
+fn newline() -> Bytes:
+  mut one = Bytes.withCapacity(1)
+  now one.push(10)
+  one
+
+fn bytesOf(delimiter: uint8 | Bytes) -> Bytes:
+  if delimiter is Bytes: return delimiter
+  mut one = Bytes.withCapacity(1)
+  now one.push(delimiter)
+  one
+
+// `bytes` as strict UTF-8 text, or for bytes that are not UTF-8 an
+// `InvalidDataError`, "invalid UTF-8 at byte <n>", where `n`
+// counts the bytes before the first bad sequence (`Utf8Error.validUpTo`),
+// as `fs.readText` gives it for a file.
+fn strictText(bytes: Bytes) -> str | IoError:
+  text = bytes.text()
+  if text is Utf8Error: return InvalidDataError(message: f'invalid UTF-8 at byte ${text.validUpTo}')
+  text
+
+fn tooLarge(what: str, cap: int) -> IoError:
+  TooLargeError(message: f'${what} is over ${cap} bytes')
+
+fn timedOut() -> IoError:
+  TimedOutError()
+
+// What a call gives when its task was asked to stop: no caller reads it,
+// since each stops at its check after the call.
+fn stopped() -> IoError:
+  OtherIoError(message: "stopped")
+
+// Whether the task was asked to stop (S1-13). Both backends replace each
+// call of this function with their own read of the request (src/codegen.rs
+// and src/jsgen.rs, `modules::STREAM_STOPPING`); this body is what a
+// compiler without stops gives.
+fn stopping() -> bool:
+  false
+
+// A `clock.monoNs()` reading for a deadline, or 0 for none.
+fn startOf[clock](timeout_ms: int | null) -> int:
+  if timeout_ms is null: return 0
+  clock.monoNs()
+
+// The milliseconds left of `timeout_ms` from `start`; 0 or less once the
+// deadline has passed, and null for no deadline. `monoNs` answers 0
+// for a clock that could not be read (no real reading is 0), so a deadline
+// over 0 with either reading 0 is the clock's error, never a guessed time
+// left; one of 0 or less needs no clock.
+fn remaining[clock](start: int, timeout_ms: int | null) -> int | null | IoError:
+  if timeout_ms is null: return null
+  if timeout_ms <= 0: return timeout_ms
+  current = clock.monoNs()
+  if start == 0 or current == 0:
+    return OtherIoError(message: "the monotonic clock could not be read")
+  elapsed = current.sub(start, saturate) / 1000000
+  timeout_ms.sub(elapsed, saturate)
+
+// The bytes `want` asks for, read from `s` as needed; `st` keeps the rest
+// for the next call. A piece over `want.limit` is
+// `TooLargeError`, and it is dropped, up to and with its
+// delimiter, or to the Stream's end for a whole read: while that comes,
+// the Reader keeps no more of it than a delimiter's length.
+fn fill[clock](
+  s: Stream
+  mut st: Buffered
+  want: Want
+  timeout_ms: int | null
+  start: int
+) -> Bytes | End | IoError:
+  split = want.split
+  k = split.length()
+  // The last `keep` bytes may begin a delimiter: they are not yet known to
+  // be the piece's. An empty `split` has no delimiter to begin.
+  keep = if k > 0: k.sub(1, saturate) else: 0
+  let reads = 0
+  // The clock's error, once a read of the clock has failed: it
+  // stands for the rest of the call, whatever a later read gives.
+  let lost: IoError | null = null
+  while true:
+    // A refused piece is dropped first, through its own delimiter.
+    skip = st.skip
+    let dropping = false
+    if skip is Bytes:
+      through = dropped(mut st, skip)
+      if through: now st.skip = null else: now dropping = true
+    if dropping and st.ended:
+      // The refused piece ran to the Stream's end.
+      now st.skip = null
+      now st.at = st.bytes.length()
+      return End
+    if not dropping:
+      if k > 0:
+        found = search(mut st, split)
+        if found is int:
+          piece = st.bytes.slice(st.at, found) ?: Bytes.withCapacity(0)
+          now st.at = found.add(k, saturate)
+          now st.last = piece.length()
+          if piece.length() > want.limit: return tooLarge(want.what, want.cap)
+          return piece
+      unread = st.bytes.length().sub(st.at, saturate)
+      if unread.sub(keep, saturate) > want.limit:
+        // Over the cap with no delimiter yet: the rest of the piece is
+        // dropped as it comes.
+        now st.at = st.bytes.length().sub(keep, saturate)
+        now st.skip = split
+        return tooLarge(want.what, want.cap)
+      if st.ended:
+        if unread == 0: return End
+        if not want.partial: return ClosedError(message: "the stream ended before the delimiter")
+        rest = st.bytes.slice(st.at, st.bytes.length()) ?: Bytes.withCapacity(0)
+        now st.at = st.bytes.length()
+        return rest
+    left = remaining(start, timeout_ms)
+    if left is IoError and lost == null:
+      now lost = left
+      // The read that follows still takes what has come.
+      now reads = 0
+    if lost is IoError and reads > 0: return lost
+    if left is int and left <= 0 and reads > 0: return timedOut()
+    // Where the clock can't be read, one more read takes what has
+    // come, waiting for nothing, and then the call gives the clock's error.
+    let wait: int | null = null
+    if left is int: now wait = (if left < 0: 0 else: left)
+    if lost is IoError: now wait = 0
+    chunk = readSome(s, wait)
+    now reads = reads.add(1, saturate)
+    if chunk is TimedOutError and lost is IoError: return lost
+    if chunk is IoError: return chunk
+    if chunk is null: now st.ended = true else: added(mut st, chunk)
+    // What a read gave as the task's stop came stays for the next call.
+    if stopping():
+      return stopped()
+  End
+
+// A piece that `st` holds, before the next `split` in the first window
+// that `search` would look at, of at most `limit` bytes, with no refused
+// piece to drop first, or null. A call that needs no read takes it
+// without `fill`, whose stack bound is large enough that a call of it in
+// every read would need a new stack segment each time.
+fn buffered(mut st: Buffered, split: Bytes, limit: int) -> Bytes | null:
+  k = split.length()
+  if k == 0 or st.skip is Bytes: return null
+  n = st.bytes.length()
+  let end = st.at.add(st.last.add(k, saturate).mul(2, saturate).add(64, saturate), saturate)
+  if end > n: now end = n
+  mut window = st.bytes.slice(st.at, end) ?: Bytes.withCapacity(0)
+  found = window.indexOf(split)
+  if found is null: return null
+  if found > limit: return null
+  now window.truncate(found)
+  now st.at = st.at.add(found, saturate).add(k, saturate)
+  now st.last = found
+  window
+
+// One read of `s`, bounded by `left` milliseconds when it is not null.
+fn readSome(s: Stream, left: int | null) -> Bytes | null | IoError:
+  if left is int:
+    timed <= s.read(max: readSize(), timeout_ms: left)
+    return timed
+  chunk <= s.read(max: readSize())
+  chunk
+
+// Drops a refused piece's bytes: through the next `skip`, which is
+// dropped too (true), or else all but the last bytes, which may begin one
+// (false). An empty `skip` drops every byte: the piece runs to the end.
+fn dropped(mut st: Buffered, skip: Bytes) -> bool:
+  k = skip.length()
+  if k > 0:
+    found = search(mut st, skip)
+    if found is int:
+      now st.at = found.add(k, saturate)
+      return true
+  keep = if k > 0: k.sub(1, saturate) else: 0
+  from = st.bytes.length().sub(keep, saturate)
+  if from > st.at: now st.at = from
+  false
+
+// The offset of the first `d` in the bytes not yet given, or null. A
+// search that finds none notes where it stopped, so that the next one for
+// `d` starts there. Each window is a copy of part of the buffer, about
+// twice the last piece to begin with, and twice the one before while none
+// holds `d`; one that ends inside a `d` overlaps the next by `d`'s length
+// less one.
+fn search(mut st: Buffered, d: Bytes) -> int | null:
+  k = d.length()
+  n = st.bytes.length()
+  let from = st.at
+  if st.scanned > from and st.searched == d: now from = st.scanned
+  begun = from
+  let size = st.last.add(k, saturate).mul(2, saturate)
+  if size < 64: now size = 64
+  if size < k.mul(2, saturate): now size = k.mul(2, saturate)
+  while from.add(k, saturate) <= n:
+    end = if from.add(size, saturate) < n: from.add(size, saturate) else: n
+    found = if from == 0 and end == n:
+      st.bytes.indexOf(d)
+    else:
+      (st.bytes.slice(from, end) ?: Bytes.withCapacity(0)).indexOf(d)
+    if found is int: return from.add(found, saturate)
+    if end == n: break
+    now from = end.sub(k.sub(1, saturate), saturate)
+    now size = size.mul(2, saturate)
+  // No `d` begins before the last `k - 1` bytes.
+  last = n.sub(k.sub(1, saturate), saturate)
+  now st.searched = d
+  now st.scanned = if last > begun: last else: begun
+  null
+
+// `chunk` read after the bytes not yet given. Those given are let go
+// first, so that the buffer holds only what is to come, and it is taken
+// out of `st` while it grows, so that it grows in place.
+fn added(mut st: Buffered, chunk: Bytes):
+  n = st.bytes.length()
+  at = st.at
+  now st.scanned = if st.scanned > at: st.scanned.sub(at, saturate) else: 0
+  now st.at = 0
+  if at >= n:
+    now st.bytes = chunk
+    return
+  let mut bytes = st.bytes
+  now st.bytes = Bytes.withCapacity(0)
+  if at > 0: now bytes = bytes.slice(at, n) ?: Bytes.withCapacity(0)
+  now bytes.append(chunk)
+  now st.bytes = bytes

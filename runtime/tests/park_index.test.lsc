@@ -1,0 +1,573 @@
+// The parked index (runtime/tasks.lsc, `parkedFirst`, `park`,
+// `notifyLocked`): a task parked on one key waits in its key's bucket, one
+// parked in a `select` on the select list, and a notify walks the key's
+// bucket and the select list merged by park sequence, newest first, so it
+// wakes the same tasks in the same order as the one list of all parked
+// tasks did. Unparks (a stop, a deadline, a timed wait's wake) leave the
+// doubly linked lists without a walk.
+//
+// The order test runs itself again as a child on one CPU worker
+// (LSC_CPU_WORKERS=1), as channel_fifo.test.lsc does, once with the index
+// and once with LSC_PARK_INDEX=0 (one bucket, as before the index). There
+// `task f()` puts `f` in the worker's next slot and the parent's
+// `await clock.sleepMs(1)` gives the worker to it, so `f` runs to its wait
+// before the parent goes on. The child also sets LSC_SHARE_STARTED=0: the
+// tick's hand-off of started tasks (runtime/tasks.lsc, `shareWaiting`)
+// moves tasks that wait a whole tick to the shared queue, which the worker
+// takes in turn with its own, so the 1,053 runs' order, which outlasts
+// ticks, would mix after the wakes (it did on a CI host). It sets
+// LSC_MIGRATE_CHAOS=0 too: the chaos runs send every ready task to the
+// shared queue, which the one-worker order can't survive. The tick's
+// preemption stays on, and no switch turns it off: docs/reference.md,
+// scheduling item 5, "A task in a loop that never waits gives way to a
+// task that waits for its worker after 10 to 20 ms, and goes to the back
+// of that worker's queue". A parent whose closes outlast a tick on a
+// loaded host (CI's full runtime/tests runs) so yields at a loop head, and
+// the waiters woken by then run before it goes on. What the park table
+// promises is the wakes' order (runtime/tasks.lsc, `notifyLocked` "wakes
+// the same tasks in the same order as the one list"), not when each runs;
+// so the order check takes each waiter's group from when it ran, and
+// checks each group's order exactly (`pkiExpected`). On macOS, which has
+// no /proc, it skips.
+// Native only, because the file does not build for node:
+// `lsc test --target node` stops at
+// `:= binding on a Channel<int> | null value: not yet on the node target`
+// (`pkiOrder`'s `elif ch := chans.get(...)`). That gap is a known issue.
+// This targets line lifts when the gap closes; the file's own node skip
+// (`pkiUnderNode`) is untested until then.
+// targets: native
+import lsc/testing.{expect, TestFailure}
+
+fn pkiOneWorker[env]() -> bool:
+  (env.get("LSC_CPU_WORKERS") catch null) == "1"
+
+fn pkiUnderNode(comm: str) -> bool:
+  name = comm.trim()
+  name == "node" or name == "node-MainThread"
+
+// Runs this test program again on one worker, with `--name` the test's
+// name and `index` the LSC_PARK_INDEX value, and expects it to pass; or
+// does nothing where it can't.
+fn pkiAgain[env, fs, proc](name: str, index: str) -> null | TestFailure:
+  comm <= fs.readTextStrict("/proc/self/comm")
+  if comm is IoError: return null
+  if pkiUnderNode(comm): return null
+  got <= proc.output(
+    "/proc/self/exe"
+    args: ["--name", name]
+    inherit: true
+    env: [
+      "LSC_CPU_WORKERS=1"
+      "LSC_SHARE_STARTED=0"
+      "LSC_MIGRATE_CHAOS=0"
+      f'LSC_PARK_INDEX=${index}'
+    ]
+    timeout_ms: 120000
+  )
+  if got is IoError: return expect(false, f'${name}: ${got.message}')
+  expect(
+    got.status == 0
+    f'${name} on one worker, LSC_PARK_INDEX=${index}: ${got.stdout.textLossy()}${got.stderr.textLossy()}'
+  )
+
+// A one-key waiter: it receives on its own channel (the receive parks on
+// its own waiter's address), then gives the monotonic clock as it runs
+// again. A channel send would not do for the record: one channel operation
+// in each 64 on a worker yields before it (`taskChannelTurn`), which put
+// that waiter at the queue's end before it logged.
+fn pkiReceive[clock](ch: Channel<int>) -> int:
+  _ <= ch.receive()
+  clock.monoNs()
+
+// A select waiter over two channels, then the clock.
+fn pkiSelect[clock](x: Channel<int>, y: Channel<int>) -> int:
+  select:
+    v <= x.receive():
+      pass
+    v <= y.receive():
+      pass
+  clock.monoNs()
+
+const pki_receivers = 1000
+const pki_select_base = 100000
+const pki_early = 20
+
+// Whether spawn `s` is a select waiter: every 20th, from the 7th.
+fn pkiIsSelect(s: int) -> bool:
+  s % 20 == 7
+
+struct PkiRun:
+  id: int
+  at: int
+
+// 1,000 receivers on distinct keys (the table grows from 64 buckets to
+// 1,024 as they park, and many share a bucket) and 53
+// selects over channels x and y wait, spawned interleaved. The parent then
+// closes the receivers' channels in a mixed order (k * 389 mod 1,000), x
+// halfway, and y last. Each close notifies once per waiter it serves:
+// a receiver's close wakes it alone, and x's close serves the selects in
+// the order they queued on x, which is their spawn order; y's close finds
+// them gone. So the wakes W come in close order. The parent wakes each with
+// `makeNext`: the newest woken holds the worker's next slot and each it
+// displaces goes to the queue's end, so the waiters run as W's last, then
+// W's others in order. Each runs again once, after the closes began,
+// except receivers 0 to 19, which the parent woke as the table grew.
+fn pkiOrder[clock, task]() -> null | TestFailure:
+  x = Channel<int>(capacity: 1)
+  y = Channel<int>(capacity: 1)
+  mut chans: List<Channel<int>> = []
+  let i = 0
+  while i < pki_receivers:
+    now chans.push(Channel<int>(capacity: 1))
+    now i = i + 1
+  mut hs: List<Task<int>> = []
+  mut ids: List<int> = []
+  mut selects: List<int> = []
+  let receivers = 0
+  let s = 0
+  while receivers < pki_receivers:
+    if pkiIsSelect(s):
+      id = pki_select_base + selects.length()
+      now selects.push(id)
+      now ids.push(id)
+      now hs.push(task pkiSelect(x, y))
+    elif ch := chans.get(receivers):
+      now ids.push(receivers)
+      now hs.push(task pkiReceive(ch))
+      now receivers = receivers + 1
+      // Notifies before the first doubling (at 65 tasks in buckets) and
+      // between the later ones: receivers 0 to 9 and 10 to 19 wake here,
+      // and run in the next sleep.
+      if receivers == 31 or receivers == 201:
+        let e = if receivers == 31: 0 else: 10
+        stop = e + 10
+        while e < stop:
+          if early_ch := chans.get(e): now early_ch.close()
+          now e = e + 1
+    await clock.sleepMs(1)
+    now s = s.add(1, saturate)
+  mut wakes: List<int> = []
+  // Right after each close: the clock, and how many wakes were made by
+  // then (`pkiExpected`). The parent yields only at a loop head, and no
+  // loop runs between a close and its mark, so a waiter that ran during
+  // the closes ran after the mark of the last wake made before it ran.
+  // x's selects go into `wakes` before x closes, for the same reason.
+  mut marks: List<int> = []
+  mut marked: List<int> = []
+  started = clock.monoNs()
+  let k = 0
+  while k < pki_receivers:
+    if k == pki_receivers / 2:
+      for id in selects:
+        now wakes.push(id)
+      made = wakes.length()
+      now x.close()
+      now marks.push(clock.monoNs())
+      now marked.push(made)
+    r = (k * 389) % pki_receivers
+    if r >= pki_early:
+      made = wakes.length() + 1
+      if ch := chans.get(r): now ch.close()
+      now marks.push(clock.monoNs())
+      now marked.push(made)
+      now wakes.push(r)
+    now k = k + 1
+  now y.close()
+  mut runs: List<PkiRun> = []
+  let early = 0
+  let n = 0
+  for h in hs:
+    at <= h
+    id = ids.get(n) ?: -1
+    if (id >= 0 and id < pki_early) != (at < started): now early = early + 1
+    now runs.push(PkiRun(id: id, at: at))
+    now n = n + 1
+  expect(early == 0, f'${early} waiters ran again on the wrong side of the closes')!
+  ran = runs.filter(r => r.id >= pki_early).sortedBy(r => r.at)
+  logged = ran.map(r => r.id)
+  expected = pkiExpected(wakes, ran.map(r => r.at), marks, marked)
+  let first_diff = -1
+  let d = 0
+  while d < expected.length() and first_diff < 0:
+    if expected.get(d) != logged.get(d): now first_diff = d
+    now d = d + 1
+  let near = ""
+  if first_diff >= 0:
+    lo = if first_diff > 5: first_diff - 5 else: 0
+    now near = f'; ${pkiTurns(ran.map(r => r.at), marks, marked)} turns ran waiters; ran from ${lo}: ${(logged.slice(lo, lo + 40) ?: []).map(v => v.text()).join(",")}; expected: ${(expected.slice(lo, lo + 40) ?: []).map(v => v.text()).join(",")}'
+  expect(
+    logged.length() == expected.length() and first_diff < 0
+    f'${wakes.length()} waiters; first difference at ${first_diff}: ran ${logged.get(first_diff) ?: -1}, expected ${expected.get(first_diff) ?: -1}${near}'
+  )
+
+// How many wakes were made when a waiter that ran at `at` ran: the count
+// at the last mark before it, or every wake if it ran after the closes
+// (`pkiOrder`'s marks).
+fn pkiMadeBy(at: int, marks: List<int>, marked: List<int>, all: int) -> int:
+  let made = 0
+  let m = 0
+  while m < marks.length():
+    if (marks.get(m) ?: 0) < at: now made = marked.get(m) ?: made else: return made
+    now m = m + 1
+  all
+
+// The order the waiters woken after `started` run in, from the wakes W in
+// notify order. With one worker each wake takes the next slot and the one
+// it displaces goes to the queue's end, so a group run at one go runs as
+// its newest wake, then its others in order. The waiters run at one go
+// after the closes, as W's last and then W's others; or, where the tick's
+// preemption (runtime/tasks.lsc, `preemptTick`) had the parent yield at a
+// turn's loop head because it ran a whole 10 ms tick while they waited,
+// also there: the wakes made since the last such yield, newest first, then
+// the parent from the queue's end. Each waiter's run time says which group
+// it ran in (`pkiMadeBy`); in each group the order is exact.
+fn pkiExpected(wakes: List<int>, ats: List<int>, marks: List<int>, marked: List<int>) -> List<int>:
+  mut cuts: List<int> = []
+  for at in ats:
+    made = pkiMadeBy(at, marks, marked, wakes.length())
+    if made >(cuts.get(cuts.length() - 1) ?: 0): now cuts.push(made)
+  mut expected: List<int> = []
+  let from = 0
+  for cut in cuts:
+    if newest := wakes.get(cut - 1): now expected.push(newest)
+    let w = from
+    while w + 1 < cut:
+      if v := wakes.get(w): now expected.push(v)
+      now w = w + 1
+    now from = cut
+  expected
+
+// How many groups the waiters ran in (`pkiExpected`), for a failure's
+// message.
+fn pkiTurns(ats: List<int>, marks: List<int>, marked: List<int>) -> int:
+  let turns = 0
+  let last = -1
+  for at in ats:
+    made = pkiMadeBy(at, marks, marked, 1000000)
+    if made != last:
+      now turns = turns + 1
+      now last = made
+  turns
+
+it "each waiter wakes once, in its notify's order, across the table's growth" [
+  env
+  fs
+  proc
+  task
+  clock
+]:
+  if not pkiOneWorker():
+    on <= pkiAgain("each waiter wakes once, in its notify's order, across the table's growth", "1")
+    on!
+    off <= pkiAgain("each waiter wakes once, in its notify's order, across the table's growth", "0")
+    off!
+    return null
+  got <= pkiOrder()
+  got!
+
+// A task that waits on its own channel and finishes when it closes: its
+// finish is one notify on its task (runtime/tasks.lsc, `finishLocked`),
+// the key every waiter on it shares.
+fn pkiGate(ch: Channel<int>) -> int:
+  _ <= ch.receive()
+  0
+
+// A one-key waiter on a gate task's finish, then the clock.
+fn pkiAwait[clock](g: Task<int>) -> int:
+  _ <= g
+  clock.monoNs()
+
+// A select waiter over a gate task's finish and a channel, then the clock.
+fn pkiSelectGate[clock](g: Task<int>, y: Channel<int>) -> int:
+  select:
+    r <= g:
+      pass
+    v <= y.receive():
+      // Not taken: y closes after both gates finish.
+      _ <= g
+  clock.monoNs()
+
+// The run order of one notify's wakes `wakes` (in wake order): the
+// newest woken holds the worker's next slot and each it displaces goes to
+// the queue's end, so the last runs first, then the others in order.
+fn pkiRunOrder(wakes: List<int>) -> List<int>:
+  mut out: List<int> = []
+  if last := wakes.get(wakes.length() - 1): now out.push(last)
+  let w = 0
+  while w + 1 < wakes.length():
+    if v := wakes.get(w): now out.push(v)
+    now w = w + 1
+  out
+
+// Checks that the waiters `ids` (in park order) with run times `ats` ran
+// in the order one notify that wakes them newest park first gives.
+fn pkiCheckShared(what: str, ids: List<int>, ats: List<int>) -> null | TestFailure:
+  mut runs: List<PkiRun> = []
+  let n = 0
+  for id in ids:
+    now runs.push(PkiRun(id: id, at: ats.get(n) ?: -1))
+    now n = n + 1
+  ran = runs.sortedBy(r => r.at).map(r => r.id)
+  mut newest_first: List<int> = []
+  let i = ids.length() - 1
+  while i >= 0:
+    if v := ids.get(i): now newest_first.push(v)
+    now i = i - 1
+  expected = pkiRunOrder(newest_first)
+  let first_diff = -1
+  let d = 0
+  while d < expected.length() and first_diff < 0:
+    if expected.get(d) != ran.get(d): now first_diff = d
+    now d = d + 1
+  expect(
+    ran.length() == expected.length() and first_diff < 0
+    f'${what}: ${ids.length()} waiters on one task; first difference at ${first_diff}; ran: ${ran.map(v => v.text()).join(",")}; expected: ${expected.map(v => v.text()).join(",")}'
+  )
+
+// Shared keys: one-key waiters (`_ <= g`) and select waiters (`select` over
+// `g` and a channel) on the same gate task, spawned interleaved with 1,000
+// receivers on distinct keys, so the gate's waiters spread over many
+// buckets' worth of parks and across the table's doublings (64 to 2,048
+// buckets). Gate a's waiters park while the first 300 receivers do, and a
+// finishes then, between doublings; gate b's park through the rest and
+// b finishes after them all. Each finish is one notify that must wake its
+// gate's one-key and select waiters merged newest park first, as the
+// single list did: a wrong merge (bucket before select list, oldest first,
+// a flipped sequence test) runs them in another order.
+fn pkiShared[clock, task]() -> null | TestFailure:
+  y = Channel<int>(capacity: 1)
+  a_ch = Channel<int>(capacity: 1)
+  b_ch = Channel<int>(capacity: 1)
+  a = task pkiGate(a_ch)
+  await clock.sleepMs(1)
+  b = task pkiGate(b_ch)
+  await clock.sleepMs(1)
+  mut chans: List<Channel<int>> = []
+  mut fillers: List<Task<int>> = []
+  mut a_ids: List<int> = []
+  mut a_hs: List<Task<int>> = []
+  mut b_ids: List<int> = []
+  mut b_hs: List<Task<int>> = []
+  let receivers = 0
+  let s = 0
+  while receivers < pki_receivers:
+    gate = if receivers < 300: a else: b
+    kind = s % 10
+    if kind == 3 or kind == 6:
+      h = if kind == 3: task pkiAwait(gate) else: task pkiSelectGate(gate, y)
+      if receivers < 300:
+        now a_ids.push(s)
+        now a_hs.push(h)
+      else:
+        now b_ids.push(s)
+        now b_hs.push(h)
+    else:
+      ch = Channel<int>(capacity: 1)
+      now chans.push(ch)
+      now fillers.push(task pkiReceive(ch))
+      now receivers = receivers + 1
+      if receivers == 300:
+        await clock.sleepMs(1)
+        now a_ch.close()
+    await clock.sleepMs(1)
+    now s = s.add(1, saturate)
+  now b_ch.close()
+  await clock.sleepMs(1)
+  mut a_ats: List<int> = []
+  for h in a_hs:
+    at <= h
+    now a_ats.push(at)
+  mut b_ats: List<int> = []
+  for h in b_hs:
+    at <= h
+    now b_ats.push(at)
+  for ch in chans:
+    now ch.close()
+  now y.close()
+  for h in fillers:
+    _ <= h
+  _ <= a
+  _ <= b
+  pkiCheckShared("gate a", a_ids, a_ats)!
+  pkiCheckShared("gate b", b_ids, b_ats)
+
+it "one notify wakes one-key and select waiters on a shared key, newest park first" [
+  env
+  fs
+  proc
+  task
+  clock
+]:
+  if not pkiOneWorker():
+    on <= pkiAgain(
+      "one notify wakes one-key and select waiters on a shared key, newest park first"
+      "1"
+    )
+    on!
+    off <= pkiAgain(
+      "one notify wakes one-key and select waiters on a shared key, newest park first"
+      "0"
+    )
+    off!
+    return null
+  got <= pkiShared()
+  got!
+
+// The no-select path (runtime/tasks.lsc, `notifyLocked`, "No select
+// parked"): several one-key waiters (`_ <= g`) on one gate task, spawned
+// in runs of 1 to 4 between receivers on distinct keys (so consecutive
+// matches sit next to each other in the bucket, and other keys' tasks
+// share it), with no select parked anywhere. Gate c's waiters park while
+// the first 400 receivers do (64 to 512 buckets); c finishes then, and its
+// notify must wake them newest park first and leave the bucket whole for
+// gate d's waiters, which park through the remaining receivers and wake at
+// d's finish. Then every receiver still wakes once at its close.
+fn pkiOneKeyOnly[clock, task]() -> null | TestFailure:
+  c_ch = Channel<int>(capacity: 1)
+  d_ch = Channel<int>(capacity: 1)
+  c = task pkiGate(c_ch)
+  await clock.sleepMs(1)
+  d = task pkiGate(d_ch)
+  await clock.sleepMs(1)
+  mut chans: List<Channel<int>> = []
+  mut fillers: List<Task<int>> = []
+  mut c_ids: List<int> = []
+  mut c_hs: List<Task<int>> = []
+  mut d_ids: List<int> = []
+  mut d_hs: List<Task<int>> = []
+  let receivers = 0
+  let s = 0
+  while receivers < pki_receivers:
+    // Runs of (s % 4) + 1 gate waiters after every fifth receiver.
+    if receivers % 5 == 4 and s % 7 < (s % 4) + 1:
+      (
+        if receivers < 400:
+          now c_ids.push(s)
+          now c_hs.push(task pkiAwait(c))
+        else:
+          now d_ids.push(s)
+          now d_hs.push(task pkiAwait(d))
+      )
+    else:
+      ch = Channel<int>(capacity: 1)
+      now chans.push(ch)
+      now fillers.push(task pkiReceive(ch))
+      now receivers = receivers + 1
+      if receivers == 400:
+        await clock.sleepMs(1)
+        now c_ch.close()
+    await clock.sleepMs(1)
+    now s = s.add(1, saturate)
+  now d_ch.close()
+  await clock.sleepMs(1)
+  mut c_ats: List<int> = []
+  for h in c_hs:
+    at <= h
+    now c_ats.push(at)
+  mut d_ats: List<int> = []
+  for h in d_hs:
+    at <= h
+    now d_ats.push(at)
+  for ch in chans:
+    now ch.close()
+  let wrong = 0
+  for h in fillers:
+    at <= h
+    if at <= 0: now wrong = wrong + 1
+  _ <= c
+  _ <= d
+  expect(
+    c_ids.length() > 20 and d_ids.length() > 20
+    f'only ${c_ids.length()} and ${d_ids.length()} gate waiters'
+  )!
+  expect(wrong == 0, f'${wrong} receivers did not wake')!
+  pkiCheckShared("gate c, no select parked", c_ids, c_ats)!
+  pkiCheckShared("gate d, no select parked", d_ids, d_ats)
+
+it "with no select parked, one notify wakes a key's waiters newest park first" [
+  env
+  fs
+  proc
+  task
+  clock
+]:
+  if not pkiOneWorker():
+    on <= pkiAgain("with no select parked, one notify wakes a key's waiters newest park first", "1")
+    on!
+    off <= pkiAgain(
+      "with no select parked, one notify wakes a key's waiters newest park first"
+      "0"
+    )
+    off!
+    return null
+  got <= pkiOneKeyOnly()
+  got!
+
+// 1 for a value, 0 for a close, 2 for a timeout.
+fn pkiTimed[clock](ch: Channel<int>, ms: int in 0..100000) -> int:
+  got <= ch.receive(timeout_ms: ms)
+  if got is int: return 1
+  if got is TimedOutError: return 2
+  0
+
+fn pkiPlain(ch: Channel<int>) -> int:
+  got <= ch.receive()
+  if got is int: 1 else: 0
+
+// Each way off the parked lists, interleaved, on the default workers: 100
+// timed waits that a close wakes (the wake takes them off the timed list,
+// `untime`), 100 whose deadline passes (`expireTimed` takes them off both),
+// 100 plain waits that a stop takes off (`unparkLocked`) and 100 that a
+// close wakes. Each ends as its way says, once.
+it "stops, deadlines and wakes each take a task off its lists once" [task, clock]:
+  mut closed_timed: List<Channel<int>> = []
+  mut closed_plain: List<Channel<int>> = []
+  mut lapsing: List<Channel<int>> = []
+  mut stopped: List<Channel<int>> = []
+  mut h_closed_timed: List<Task<int>> = []
+  mut h_lapsing: List<Task<int>> = []
+  mut h_stopped: List<Task<int>> = []
+  mut h_closed_plain: List<Task<int>> = []
+  let i = 0
+  while i < 100:
+    a = Channel<int>(capacity: 1)
+    b = Channel<int>(capacity: 1)
+    c = Channel<int>(capacity: 1)
+    e = Channel<int>(capacity: 1)
+    now closed_timed.push(a)
+    now lapsing.push(b)
+    now stopped.push(c)
+    now closed_plain.push(e)
+    now h_closed_timed.push(task pkiTimed(a, 100000))
+    now h_lapsing.push(task pkiTimed(b, 20))
+    now h_stopped.push(task pkiPlain(c))
+    now h_closed_plain.push(task pkiPlain(e))
+    now i = i + 1
+  await clock.sleepMs(100)
+  for ch in closed_timed:
+    now ch.close()
+  for ch in closed_plain:
+    now ch.close()
+  let wrong = 0
+  for h in h_closed_timed:
+    r <= h
+    if r != 0: now wrong = wrong + 1
+  for h in h_lapsing:
+    r <= h
+    if r != 2: now wrong = wrong + 1
+  for h in h_closed_plain:
+    r <= h
+    if r != 0: now wrong = wrong + 1
+  let not_stopped = 0
+  for h in h_stopped:
+    r <= h.cancel()
+    if not (r is CancelledError): now not_stopped = not_stopped + 1
+  expect(wrong == 0, f'${wrong} of 300 woken or lapsed waits ended the wrong way')!
+  expect(not_stopped == 0, f'${not_stopped} of 100 stopped waits did not stop')!
+  // The stopped tasks' channels still work, and nothing waits on them.
+  let left = 0
+  for ch in stopped:
+    _ <= ch.send(1)
+    got <= ch.tryReceive()
+    if got != 1: now left = left + 1
+  expect(left == 0, f'${left} stopped waiters still took a value')!

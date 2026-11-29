@@ -1,0 +1,566 @@
+// generate-time-zones: writes the time zones lsc embeds, from a tzdata
+// release, already read: the tool reads each zone's slim TZif file (RFC
+// 8536) with `time.parseZone`. Two files:
+// 1. lib/tzdata/data.lsc, every zone and link (`tzdata.zone(name)`): the
+//    names from `tzdata.zi` (its `Z` lines are zones, its `L` lines
+//    links), each zone as one compact string, which `tzdata.zone(name)` finds by a hash of
+//    the name and decodes for the zone asked for alone
+//    (lib/tzdata/tzdata.lsc, `embeddedZone`);
+// 2. with `--time`, lib/time/zonedata.lsc, the 10 zones lsc/time embeds
+//    (`time.zone(name)`), each as a literal, one function a zone, so a
+//    call decodes and parses nothing.
+// A maintainer tool: no build runs it, and normal builds use the
+// checked-in files.
+//
+// Usage, from the repository root, with tzdata's `tzdata.zi` and the
+// `zic` of the same release's tzcode, built from its tarball: another
+// `zic` can compile a zone otherwise (glibc 2.39's put America/Ojinaga on
+// CDT from 2022-10-30, where tzdata 2026f has CST). Write to a scratch
+// file and compare: a redirect empties its file even when the tool
+// refuses. Then `--check` reads every name back
+// through the new files' `tzdata.zone` and `time.zone` and compares each,
+// field by field, with its TZif file, and each lsc/tzdata zone with the
+// compiled file beside tzdata.zi, which the release's own build wrote, at
+// each of its transitions. An lsc reads the lib/ it carries, so `--check`
+// runs on an lsc built in this checkout (README.md, "Use"), which reads
+// the checkout's lib/.
+//   curl -sSfLO https://data.iana.org/time-zones/releases/tzcode2026f.tar.gz
+//   curl -sSfLO https://data.iana.org/time-zones/releases/tzdata2026f.tar.gz
+//   mkdir /tmp/tz && tar -xzf tzcode2026f.tar.gz -C /tmp/tz && tar -xzf tzdata2026f.tar.gz -C /tmp/tz
+//   make -C /tmp/tz zic
+//   /tmp/tz/zic -b slim -d /tmp/zones /usr/share/zoneinfo/tzdata.zi
+//   lsc run tools/generate-time-zones.lsc -- /tmp/zones /usr/share/zoneinfo/tzdata.zi > /tmp/data.lsc
+//   lsc run tools/generate-time-zones.lsc -- --time /tmp/zones /usr/share/zoneinfo/tzdata.zi > /tmp/zonedata.lsc
+//   cp /tmp/data.lsc lib/tzdata/data.lsc
+//   cp /tmp/zonedata.lsc lib/time/zonedata.lsc
+//   lsc build compiler/lsc2 -o stage1
+//   ./stage1 run tools/generate-time-zones.lsc -- --check /tmp/zones /usr/share/zoneinfo/tzdata.zi
+//
+// The checked-in files are tzdata 2026f as Ubuntu 24.04 installs it
+// (/usr/share/zoneinfo/tzdata.zi of tzdata 2026f-0ubuntu0.24.04.1, on
+// a CI host: rearguard form, with backzone's zones), so tests/time_zones.rs
+// checks every embedded zone against the `zdump` and GNU `date` of each
+// build host whose tzdata is that release. Each file's header names the
+// release and tzdata.zi's sha256. To move to a new release, rerun the tool
+// and its `--check` on a host whose tzdata has it.
+//
+// `-b slim` leaves out the 32-bit data and the transitions that the
+// footer's rule gives, so a zone holds only the transitions before its
+// rule takes over. The files are written as `lsc fmt` lays them out, so
+// they need no formatting.
+import lsc/sha256
+import lsc/time
+import lsc/tzdata
+
+fn usageText() -> str:
+  "usage: lsc run tools/generate-time-zones.lsc -- [--check | --time] <zic -b slim output directory> <tzdata.zi>"
+
+error struct ToolError:
+  message: str
+
+// A link's name and the zone it ends at.
+struct Link:
+  name: str
+  zone: str
+
+// tzdata.zi's names: its release, its zones (`Z name ...`) and its links
+// (`L target link`).
+struct Names:
+  version: str
+  zones: List<str>
+  links: List<Link>
+
+fn namesOf(zi: str) -> Names | ToolError:
+  lines = zi.split("\n")
+  first = lines.get(0) ?: ""
+  if not first.startsWith("# version "):
+    return ToolError(message: "the tzdata.zi file does not start with `# version`: " + first)
+  mut zones: List<str> = []
+  mut targets = Map<str, str>()
+  for line in lines:
+    words = line.split(" ")
+    if words.get(0) == "Z":
+      now zones.push(words.get(1) ?: "")
+    elif words.get(0) == "L":
+      now targets[words.get(2) ?: ""] = words.get(1) ?: ""
+  mut links: List<Link> = []
+  for link, target in targets.entries():
+    // A link may name another link; follow it to its zone, at most as
+    // many steps as there are links.
+    let end = target
+    let steps = 0
+    while targets.has(end) and steps <= targets.length():
+      now end = targets.get(end) ?: end
+      now steps = steps.add(1, saturate)
+    if not zones.contains(end):
+      return ToolError(message: "the link `" + link + "` names no zone: " + target)
+    now links.push(Link(name: link, zone: end))
+  Names(version: first.slice(10) ?: "", zones: zones.sorted(), links: links.sortedBy(l => l.name))
+
+// The 90 characters of the table's numbers: the printable ASCII from `!`
+// to `}` but `"` and `\`, which a string literal escapes, and `$`, which
+// a plain one refuses before `{`. Each number is written in base 45, least
+// significant digit first: a digit `d` of 0 to 44 is the character at
+// `d + 45` when more digits follow and at `d` for the last
+// (lib/tzdata/tzdata.lsc's `tableNumbers` reads them).
+fn digitText(d: int in 0..89) -> str:
+  code = if d < 1: 33 elif d < 2: 35 elif d < 57: d + 35 else: d + 36
+  text = code.codePointText()
+  if text is OutOfRange: "!" else: text
+
+fn number(n: int) -> str:
+  let rest = n.max(0)
+  let out = ""
+  while rest >= 45:
+    now out = out + digitText(rest % 45 + 45)
+    now rest = rest / 45
+  out + digitText(rest.min(44))
+
+// A signed number as an unsigned one: 0, -1, 1, -2, 2 ... are 0, 1, 2,
+// 3, 4 ... (lib/tzdata/tzdata.lsc's `signedNumber` reads it back).
+fn zigzag(n: int) -> int:
+  if n >= 0: n.mul(2, saturate) else: 0.sub(n, saturate).mul(2, saturate).sub(1, saturate)
+
+// A transition's distance from the one before it (from 0 for the first),
+// in the largest of hours, minutes and seconds that divides it: the
+// signed count times 3, plus 0 for hours, 1 for minutes, 2 for seconds.
+// lib/tzdata/tzdata.lsc's `decodedZone` reads a step as under 2^36, so
+// every product it makes stays under 2^53, a JavaScript number on node; a
+// larger one is refused (none in tzdata comes near: the largest is a first
+// transition in seconds, about 2^34).
+fn step(seconds: int) -> str | ToolError:
+  let n = zigzag(seconds).mul(3, saturate).add(2, saturate)
+  if seconds % 3600 == 0:
+    now n = zigzag(seconds / 3600).mul(3, saturate)
+  elif seconds % 60 == 0:
+    now n = zigzag(seconds / 60).mul(3, saturate).add(1, saturate)
+  if n >= 68719476736:
+    return ToolError(
+      message: "a transition is too far from the one before it: " + seconds.text() + " s"
+    )
+  number(n)
+
+// tzdata's abbreviations are letters, digits, `+` and `-`; anything else,
+// which the table's `,` and ` ` could not hold, is refused.
+fn abbreviation(text: str) -> str | ToolError:
+  safe = c => c.isAsciiAlphanumeric() or c == char'+' or c == char'-'
+  if text.length() == 0 or not text.codePoints().all(safe):
+    return ToolError(message: "an abbreviation is not letters, digits, `+` and `-`: " + text)
+  text
+
+// `zone` as the table's string: five fields split by ` `: each local
+// time type's offset and daylight saving flag (the signed offset times 2,
+// plus 1 for daylight saving time); the types' abbreviations, split by
+// `,`; each transition's step and type; the footer's rule, its 13 parts
+// signed, or nothing; and its two abbreviations, split by `,`, or
+// nothing.
+fn encoded(zone: time.Zone) -> str | ToolError:
+  let types = ""
+  for i, offset in zone.offsets.enumerate():
+    dst = zone.dsts.get(i) ?: false
+    flag = if dst: 1 else: 0
+    now types = types + number(zigzag(offset).mul(2, saturate).add(flag, saturate))
+  mut names: List<str> = []
+  for a in zone.abbreviations:
+    now names.push(abbreviation(a)!)
+  let transitions = ""
+  let before = 0
+  for i, t in zone.times.enumerate():
+    now transitions = transitions + step(t.sub(before, saturate))! + number(zone.kinds.get(i) ?: 0)
+    now before = t
+  let rule = ""
+  for part in zone.rule:
+    now rule = rule + number(zigzag(part))
+  mut rule_names: List<str> = []
+  for a in zone.rule_names:
+    now rule_names.push(abbreviation(a)!)
+  [types, names.join(","), transitions, rule, rule_names.join(",")].join(" ")
+
+// `n` in decimal, with 0s before it to `width` digits, so that text order
+// is number order.
+fn padded(n: int, width: int) -> str:
+  let text = n.text()
+  while text.length() < width:
+    now text = "0" + text
+  text
+
+fn quote(text: str) -> str:
+  "\"" + text + "\""
+
+// The bucket, 0 to 255, that holds `name`: lib/tzdata/tzdata.lsc's
+// `nameBucket`, which
+// this must match (`--check` reads every name back through it).
+fn nameBucket(name: str) -> int:
+  let h = 0
+  for point in name.codePoints():
+    now h = (h * 31 + int(point)) % 65521
+  h % 256
+
+// A bucket's number and its text.
+struct Bucket:
+  k: int
+  text: str
+
+// An entry of a bucket: `~name record`.
+struct Entry:
+  k: int
+  text: str
+
+// The lines of `embeddedBucket`'s body for `buckets`, a run of the
+// buckets with names, in order, at `indent`: a binary search by `<` on
+// `k`, down to runs of at most 2. A bucket that holds no name is the empty
+// text. Each run returns; the last, at the function's end, gives `""` as
+// its value (`last`).
+fn bucketLines(buckets: List<Bucket>, indent: str, last: bool) -> List<str>:
+  if buckets.length() <= 2:
+    mut lines: List<str> = []
+    for b in buckets:
+      // As `lsc fmt` lays it out: on one line where that fits in 100
+      // columns.
+      flat = indent + "if k == " + b.k.text() + ": return " + quote(b.text)
+      if flat.length() <= 100:
+        now lines.push(flat)
+      else:
+        now lines.push(indent + "if k == " + b.k.text() + ":")
+        now lines.push(indent + "  return " + quote(b.text))
+    now lines.push(indent + (if last: "\"\"" else: "return \"\""))
+    return lines
+  middle = buckets.length() / 2
+  left = buckets.slice(0, middle) ?: []
+  right = buckets.slice(middle) ?: []
+  pivot = (right.get(0) ?: Bucket(k: 0, text: "")).k
+  head = [indent + "if k < " + pivot.text() + ":"]
+  head.concat(bucketLines(left, indent + "  ", false)).concat(bucketLines(right, indent, last))
+
+fn generate[fs.read, log](
+  directory: str
+  names: Names
+  zi: str
+) -> null | ToolError | IoError | ParseError:
+  // Every zone is read and encoded before anything is written, so a
+  // refusal writes nothing. Each name is an entry `~name record` in its
+  // bucket, a link's record `>` and its zone's name.
+  mut entries: List<Link> = []
+  for name in names.zones:
+    now entries.push(Link(name: name, zone: name))
+  for link in names.links:
+    now entries.push(link)
+  mut texts: List<Entry> = []
+  for entry in entries.sortedBy(e => e.name):
+    // tzdata's names are letters, digits, `/`, `_`, `-`, `+` and `.`: never
+    // the ` ` and `~` that split the entries.
+    if entry.name.contains(" ") or entry.name.contains("~"):
+      return ToolError(message: "a name holds ` ` or `~`: " + entry.name)
+    let record = ">" + entry.zone
+    if entry.zone == entry.name:
+      file <= fs.readBytes(directory + "/" + entry.name)
+      if file is IoError: return file
+      now record = encoded(time.parseZone(entry.name, file)!)!
+    now texts.push(Entry(k: nameBucket(entry.name), text: "~" + entry.name + " " + record))
+  // In a bucket, the shorter entries first (links, then the zones with the
+  // fewest transitions), by name where two are as long: `indexOf` passes
+  // over every entry before the one it finds, which on node is a walk in
+  // JavaScript.
+  ordered = texts.sortedBy(e => padded(e.k, 3) + padded(e.text.length(), 9) + e.text)
+  mut buckets: List<Bucket> = []
+  for entry in ordered:
+    if (buckets.last() ?: Bucket(k: -1, text: "")).k == entry.k:
+      last = now buckets.pop() ?: Bucket(k: entry.k, text: "")
+      now buckets.push(Bucket(k: entry.k, text: last.text + entry.text))
+    else:
+      now buckets.push(Bucket(k: entry.k, text: entry.text))
+  sorted = entries.map(e => e.name).sorted()
+  mut lines = [
+    "// Generated by tools/generate-time-zones.lsc from tzdata " + names.version + ", compiled with"
+    "// `zic -b slim` and read with `time.parseZone`, from the tzdata.zi whose sha256 is",
+    "// " + sha256.sha256Text(zi) + "."
+    "// Do not edit: run the tool (see its header)."
+    ""
+    "// The tzdata release of the embedded zones."
+    "fn embeddedVersion() -> str:",
+    "  " + quote(names.version)
+    ""
+    "// Every embedded zone's and link's name, in byte order, split by ` `."
+    "fn embeddedNames() -> str:",
+    "  " + quote(sorted.join(" "))
+    ""
+    "// Bucket `k` of the names whose `nameBucket` is `k`, each `~name record`,"
+    "// the record as `decodedZone` reads it, or for a link `>` and its zone's"
+    "// name, then `~`; the empty text for any other `k`."
+    "fn embeddedBucket(k: int) -> str:"
+  ]
+  for line in bucketLines(buckets.map(b => Bucket(k: b.k, text: b.text + "~")), "  ", true):
+    now lines.push(line)
+  for line in lines:
+    _ <= log.out(line)
+  null
+
+// lsc/time's 10 zones, in the order `embeddedNames` lists them. `UTC`
+// stands for `Etc/UTC` too (zone.lsc's `embeddedName`).
+fn fewZones() -> List<str>:
+  [
+    "UTC"
+    "America/New_York"
+    "America/Chicago"
+    "America/Denver"
+    "America/Los_Angeles"
+    "Europe/London"
+    "Europe/Berlin"
+    "Asia/Tokyo"
+    "Asia/Kolkata"
+    "Australia/Sydney"
+  ]
+
+// The function that gives the zone `name`: `America/New_York`'s is
+// `zoneAmericaNewYork`, `UTC`'s `zoneUtc`.
+fn functionName(name: str) -> str:
+  let out = "zone"
+  for part in name.split("/"):
+    for word in part.split("_"):
+      now out = out + word.takeChars(1).upper() + (word.slice(1) ?: "").lower()
+  out
+
+// `text` in double quotes. tzdata's abbreviations are letters, digits,
+// `+` and `-`, which need no escape; anything else is refused.
+fn quoted(text: str) -> str | ToolError:
+  safe = c => c.isAsciiAlphanumeric() or c == char'+' or c == char'-'
+  if text.length() == 0 or not text.codePoints().all(safe):
+    return ToolError(message: "an abbreviation is not letters, digits, `+` and `-`: " + text)
+  "\"" + text + "\""
+
+// The lines of `label: [items]` at `indent`, as `lsc fmt` lays them out:
+// on one line where that fits in 100 columns, else an item a line, with
+// a comma after an item only where the next starts with `-`.
+fn listLines(indent: str, label: str, items: List<str>) -> List<str>:
+  flat = indent + label + ": [" + items.join(", ") + "]"
+  if flat.length() <= 100: return [flat]
+  mut lines = [indent + label + ": ["]
+  for i, item in items.enumerate():
+    next = items.get(i.add(1, saturate)) ?: ""
+    now lines.push(indent + "  " + item + (if next.startsWith("-"): "," else: ""))
+  now lines.push(indent + "]")
+  lines
+
+fn intItems(xs: List<int>) -> List<str>:
+  xs.map(x => x.text())
+
+// The function that gives `zone`, with the name its caller passes.
+fn literalLines(zone: time.Zone) -> List<str> | ToolError:
+  // functionName keeps every character but `/` and `_`: `Etc/GMT+5` would
+  // make `zoneEtcGmt+5`, which is not an identifier.
+  plain = c => c.isAsciiAlphanumeric() or c == char'/' or c == char'_'
+  if not zone.name.codePoints().all(plain):
+    return ToolError(
+      message: "a zone name has a character a function name cannot hold: " + zone.name
+    )
+  mut abbreviations: List<str> = []
+  for a in zone.abbreviations:
+    now abbreviations.push(quoted(a)!)
+  mut rule_names: List<str> = []
+  for a in zone.rule_names:
+    now rule_names.push(quoted(a)!)
+  mut lines = [
+    "// `" + zone.name + "`.",
+    "fn " + functionName(zone.name) + "(name: str) -> Zone:"
+    "  Zone("
+    "    name: name"
+  ]
+  for line in listLines("    ", "times", intItems(zone.times)):
+    now lines.push(line)
+  for line in listLines("    ", "kinds", intItems(zone.kinds)):
+    now lines.push(line)
+  for line in listLines("    ", "offsets", intItems(zone.offsets)):
+    now lines.push(line)
+  for line in listLines("    ", "dsts", zone.dsts.map(d => if d: "true" else: "false")):
+    now lines.push(line)
+  for line in listLines("    ", "abbreviations", abbreviations):
+    now lines.push(line)
+  for line in listLines("    ", "rule", intItems(zone.rule)):
+    now lines.push(line)
+  for line in listLines("    ", "rule_names", rule_names):
+    now lines.push(line)
+  now lines.push("  )")
+  lines
+
+// lib/time/zonedata.lsc: lsc/time's 10 zones, each a function that
+// builds its `Zone` from literals.
+fn generateTime[fs.read, log](
+  directory: str
+  version: str
+) -> null | ToolError | IoError | ParseError:
+  // Every zone is read before anything is written, so a refusal writes
+  // nothing.
+  mut bodies: List<List<str>> = []
+  for name in fewZones():
+    data <= fs.readBytes(directory + "/" + name)
+    if data is IoError: return data
+    zone = time.parseZone(name, data)!
+    now bodies.push(literalLines(zone)!)
+  mut lines = [
+    "// Generated by tools/generate-time-zones.lsc from tzdata " + version + ", compiled with"
+    "// `zic -b slim` and read with `time.parseZone`. Do not edit: run the tool (see"
+    "// its header)."
+    ""
+    "// The tzdata release of the embedded zones."
+    "fn embeddedVersion() -> str:",
+    "  \"" + version + "\""
+    ""
+    "// The embedded zones' names."
+    "fn embeddedNames() -> List<str>:"
+    "  ["
+  ]
+  for name in fewZones():
+    now lines.push("    \"" + name + "\"")
+  now lines.push("  ]")
+  now lines.push("")
+  now lines.push("// The embedded zone `key`, one of `embeddedNames`, with the name `name`; or")
+  now lines.push("// null for any other key.")
+  now lines.push("fn embeddedZone(key: str, name: str) -> Zone | null:")
+  now lines.push("  if key:")
+  for name in fewZones():
+    now lines.push("    | == \"" + name + "\": " + functionName(name) + "(name)")
+  now lines.push("    | else: null")
+  for body in bodies:
+    now lines.push("")
+    for line in body:
+      now lines.push(line)
+  for line in lines:
+    _ <= log.out(line)
+  null
+
+// Whether `got` is `want`, field by field, with the name `name`.
+fn sameZone(name: str, got: time.Zone, want: time.Zone) -> bool:
+  (
+    got.name == name
+    and got.times == want.times
+    and got.kinds == want.kinds
+    and got.offsets == want.offsets
+    and got.dsts == want.dsts
+    and got.abbreviations == want.abbreviations
+    and got.rule == want.rule
+    and got.rule_names == want.rule_names
+  )
+
+// Whether `got` and `want` give the same civil time at Unix second
+// `seconds`: offset, abbreviation and daylight saving flag.
+fn sameCivil(got: time.Zone, want: time.Zone, seconds: int) -> bool:
+  ms = seconds.mul(1000, saturate)
+  g = time.civil(ms, got)
+  w = time.civil(ms, want)
+  g.offset_seconds == w.offset_seconds and g.abbreviation == w.abbreviation and g.dst == w.dst
+
+// Each name's lsc/tzdata zone against the compiled file beside tzdata.zi
+// (`installed`, as /usr/share/zoneinfo holds the files its tzdata package
+// compiled), at each of that file's transitions and the second before:
+// the same offset, abbreviation and flag. It catches a `zic` whose zone
+// differs from the release's own build at one of that build's
+// transitions or the second before (a fat build, as Ubuntu installs,
+// lists them to 2037); a difference only between them, or after its last
+// transition, it does not see. glibc 2.39's `zic` put America/Ojinaga on
+// CDT from 2022-10-30 where tzdata 2026f has CST. A name with no file
+// there (Debian and
+// Ubuntu leave some links to tzdata-legacy) is counted and passed over.
+fn checkInstalled[fs.read](
+  installed: str
+  pairs: List<Link>
+) -> int | ToolError | IoError | ParseError:
+  let missing = 0
+  for pair in pairs:
+    data <= fs.readBytes(installed + "/" + pair.name)
+    if data is IoError:
+      if data is NotFoundError:
+        now missing = missing.add(1, saturate)
+        continue
+      return data
+    want = time.parseZone(pair.name, data)!
+    got = tzdata.zone(pair.name)!
+    for t in want.times:
+      for seconds in [t.sub(1, saturate), t]:
+        if not sameCivil(got, want, seconds):
+          return ToolError(
+            message: (
+              "`"
+              + pair.name
+              + "` at "
+              + seconds.text()
+              + " is not "
+              + installed
+              + "/"
+              + pair.name
+              + "'s civil time"
+            )
+          )
+  missing
+
+// Each name's embedded zone, through `tzdata.zone`, and lsc/time's 10
+// through `time.zone`, against `time.parseZone` of its zone's TZif file:
+// the same fields, with the name asked for.
+fn check[fs.read, log](
+  directory: str
+  names: Names
+  installed: str
+) -> null | ToolError | IoError | ParseError:
+  for embedded in [tzdata.version(), time.zoneDataVersion()]:
+    if embedded != names.version:
+      return ToolError(message: "lsc embeds tzdata " + embedded + ", tzdata.zi is " + names.version)
+  mut pairs: List<Link> = []
+  for name in names.zones:
+    now pairs.push(Link(name: name, zone: name))
+  for link in names.links:
+    now pairs.push(link)
+  if tzdata.names() != pairs.map(p => p.name).sorted():
+    return ToolError(message: "tzdata.names() is not tzdata.zi's zones and links")
+  for pair in pairs:
+    data <= fs.readBytes(directory + "/" + pair.zone)
+    if data is IoError: return data
+    want = time.parseZone(pair.name, data)!
+    if not sameZone(pair.name, tzdata.zone(pair.name)!, want):
+      return ToolError(message: "`" + pair.name + "` is not its TZif file's zone in lsc/tzdata")
+  for name in fewZones():
+    data <= fs.readBytes(directory + "/" + name)
+    if data is IoError: return data
+    if not sameZone(name, time.zone(name)!, time.parseZone(name, data)!):
+      return ToolError(message: "`" + name + "` is not its TZif file's zone in lsc/time")
+  missing <= checkInstalled(installed, pairs)
+  if missing is not int: return missing
+  _ <= log.out(
+    (
+      "checked "
+      + pairs.length().text()
+      + " names in lsc/tzdata and "
+      + fewZones().length().text()
+      + " in lsc/time, tzdata "
+      + names.version
+      + "; against "
+      + installed
+      + "'s compiled files at each transition: "
+      + pairs.length().sub(missing, saturate).text()
+      + " names ("
+      + missing.text()
+      + " have no file there)"
+    )
+  )
+  null
+
+fn main[fs.read, log, args]() -> null | ToolError | IoError | ParseError:
+  given = args.list()
+  mode = given.get(0) ?: ""
+  flagged = mode == "--check" or mode == "--time"
+  rest = if flagged: given.slice(1) ?: [] else: given
+  if rest.length() != 2: return ToolError(message: usageText())
+  directory = rest.get(0) ?: ""
+  zi_path = rest.get(1) ?: ""
+  zi <= fs.readTextStrict(zi_path)
+  if zi is IoError: return zi
+  names = namesOf(zi)!
+  if mode == "--check":
+    // The compiled files tzdata.zi was installed with sit beside it.
+    slash = zi_path.lastIndexOf("/")
+    installed = if slash is int: zi_path.slice(0, slash) ?: "." else: "."
+    checked <= check(directory, names, installed)
+    return checked
+  if mode == "--time":
+    few <= generateTime(directory, names.version)
+    return few
+  written <= generate(directory, names, zi)
+  written

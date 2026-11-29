@@ -1,0 +1,476 @@
+// lsc/outbox's `Queue`: a page's sends that must happen once, kept while
+// the page is offline and sent when it is back online, pure.
+//
+// A page that sends what the user wrote (a chat message, a form) shows the
+// send at once as waiting, keeps it in its storage so a reload does not
+// lose it, and posts it when the network allows, once. `Queue` is those
+// steps over `Outbox<Post>`: it adds its owner, whether the page is
+// online, a policy, and the text a page keeps in one storage value. lsc/page's queue.lsc
+// does the I/O (`page.loadQueue`, `page.saveQueue`, `page.post`); this
+// file does none, so its rules are tested without a browser.
+//
+// 1. `enqueue` takes a send under its idempotency key (the outbox's
+//    `offer`: a replay of the key is `.same`, another request under it
+//    `.conflict`). It refuses with a `QueueError`, keeping nothing of the
+//    send, when the queue's text would pass `saved_max_units`, a
+//    thirty-second of one storage value, even with every sent send dropped (7).
+// 2. `waiting()` is what the page shows as not sent yet, whether offline
+//    or in flight; `sent()` what the server took; `failed()` what will not
+//    be sent.
+// 3. `claim(now_ms)` hands out each group's oldest due send, one at a time
+//    a group, and marks it as attempted (uncertain from here), only while
+//    the page is online. Offline, it hands out nothing, so no attempt and
+//    no patience is spent.
+// 4. `settle(key, outcome, now_ms)` records the answer of a send in flight
+//    and frees its group; for any other key it changes nothing.
+//    `outcomeOf(status)` reads an HTTP status as an outcome.
+// 5. `setOnline(true, now_ms)` makes every waiting send due at once: the
+//    waits it had were for a network that was not there.
+// 6. `encode()` and `restore(text, owner, ...)` are the storage value,
+//    which `encode` refuses only past what one value holds
+//    (`value_max_units`): the cap, `saved_max_units`, is `enqueue`'s alone,
+//    so a queue saved under a larger cap (a release before a lower one)
+//    still saves and drains, and only refuses new sends until it is under
+//    the cap again. The queue keeps the text it last encoded beside the
+//    outbox it encodes (`Encoded`), so the save after an enqueue writes the
+//    text the enqueue measured, and a save of a queue just read back, or
+//    changed in nothing, writes the text read: each encodes once. The
+//    methods that change the queue drop the kept text, and a change made
+//    to `box` directly is caught by comparing it with the kept outbox. A
+//    send in flight when the page went away is restored unmarked and
+//    uncertain (the server may have it), and is sent again under the same
+//    key, which the server's idempotency check answers. The value records
+//    its owner, the app's signed-in user; a value saved under another
+//    owner is `Dropped`, with its count, never restored or posted.
+// 7. The queue tidies itself, so sends already sent never fill a page's
+//    storage value: `enqueue` and `settle` drop sent sends older than
+//    `keep_ms` (10 minutes by default), and `enqueue` drops every sent
+//    send before it refuses one for room. A failed send stays, with the
+//    text that never reached the server, until the app drops it
+//    (`dismiss(key)`, or `prune`). A dropped send's key stays remembered
+//    (the newest `page_remember_max`, 128), so a replay of it is still
+//    `.same`. A fingerprint is 32 hex digits of the SHA-256 of the path
+//    and body, so the body is kept once.
+
+import json
+import retry
+
+// One send: a JSON body posted to a path of the page's own origin.
+pub struct Post:
+  path: str
+  body: str
+
+// Why the queue could not take a send or be read back.
+pub error struct QueueError:
+  message: str
+
+// The most UTF-16 units the queue's text may be. The whole text is
+// encoded once for each enqueue and its save (an app saves after each
+// enqueue and settle), on the page's thread, so the cap bounds that cost:
+// at 131,072 units, a thirty-second of one value of lsc/page's `storage`
+// (4,194,304 units, on IndexedDB). On quiet hosts with Chrome's CPU
+// slowed 4 times, as on a mid-tier phone, an enqueue and its save at this
+// cap took 33 to 44 ms (60 to 64 ms when each encoded the whole text),
+// under the 100 ms budget; at twice it (262,144), the cap before it, they
+// took 112 to 131 ms when each encoded (tests/dom_queue.rs,
+// `measure_a_save_at_the_cap_in_chrome`, measures both).
+pub const saved_max_units = 131_072
+
+// The most UTF-16 units one value of lsc/page's `storage` holds, on
+// IndexedDB, and so the most `encode` writes (6).
+pub const value_max_units = 4_194_304
+
+// How many pruned keys a page's queue remembers: few enough that their
+// text stays a small part of one storage value.
+pub const page_remember_max = 128
+
+// What makes two sends under one key the same request: 32 hex digits of
+// the SHA-256 of the path and body.
+pub fn fingerprintOf(post: Post) -> str:
+  hash.sha256((post.path + "\n" + post.body).bytes()).finish().hex().takeChars(32)
+
+// What a page keeps in one storage value: the entries, oldest first, and
+// the keys the outbox remembers after a prune.
+pub struct Saved:
+  version: int in 1..1 = 1
+  // Whose sends these are: the app's signed-in user (`Queue.owner`).
+  owner: str
+  // The queue's `keep_ms`, so a read back keeps the app's window.
+  keep_ms: int in 0..604_800_000 = 600_000
+  entries: List<Entry<Post>>
+  remembered: List<Remembered> = []
+
+// `restore` found a queue saved under another owner: it holds `count`
+// sends not sent yet (and `settled` sent or failed ones), none of them
+// ever posted for this owner; `queue` is an empty queue for the owner
+// asked for. lsc/page's `loadQueue` removes the saved value too.
+pub struct Dropped:
+  count: int
+  settled: int
+  queue: Queue
+
+// A policy for a page's sends: retry after 1 s, doubling to 30 s, and keep
+// trying for a week of the page's clock, since a send queued offline may
+// wait a long time for the network. Attempts are spent only online (3).
+pub fn pagePolicy() -> Policy:
+  Policy(
+    backoff: retry.Backoff(first_ms: 1000, max_ms: 30_000)
+    patience_ms: 604_800_000
+    gave_up: "not sent: no answer for a week"
+    uncertain_reason: "may have been sent: check before sending again"
+  )
+
+// An HTTP status as an attempt's outcome: 2xx accepted; 408, 425, 500 to 599
+// and 0 (no status) no answer, the server may have it; 429 no answer, not
+// taken; any other a refusal with that status.
+pub fn outcomeOf(status: int) -> Outcome:
+  if status >= 200 and status <= 299: return Accepted()
+  if status == 429: return NoAnswer(maybe: false)
+  if status == 0 or status == 408 or status == 425 or (status >= 500 and status <= 599):
+    return NoAnswer(maybe: true)
+  Refused(status: status, reason: f'refused with status ${status}')
+
+// The text `encode` gave for a queue, with what it encodes (its owner,
+// `keep_ms` and outbox) and its length in UTF-16 units. A queue keeps the
+// last one (`Queue.encoded`) and gives its text again only while it is
+// equal to the queue as it is, so a queue changed in any way, its outbox
+// written directly included, is encoded again.
+pub struct Encoded:
+  owner: str
+  keep_ms: int
+  box: Outbox<Post>
+  text: str
+  units: int
+
+// A page's queue: whose sends it holds (`owner`, the app's signed-in
+// user, which the storage value records), the outbox, whether the page is
+// online, the policy, and how long a sent send stays shown before the
+// queue drops it.
+pub struct Queue:
+  owner: str
+  box: Outbox<Post>
+  online: bool
+  policy: Policy
+  keep_ms: int in 0..604_800_000 = 600_000
+  // The text last encoded for it (6), or null; `encode` reads it only while
+  // it is equal to the queue as it is.
+  encoded: Encoded | null = null
+
+  // Drops the sent sends that were sent more than `keep_ms` before
+  // `now_ms` (all of them for a `keep_ms` under 0), remembering their keys;
+  // a failed send stays.
+  fn dropSent(mut self, now_ms: int, keep_ms: int):
+    mut old: List<str> = []
+    for e in self.box.entries:
+      if e.phase == .sent and now_ms.sub(e.settled_at, saturate) > keep_ms: now old.push(e.key)
+    if old.length() == 0: return
+    now self.encoded = null
+    // `prune` drops a sent send whose key it is shown, and any settled
+    // send older than its window, which here is longer than any can be.
+    now self.box.prune(old, now_ms, now_ms.add(1, saturate))
+
+  // Drops sent sends older than `keep_ms` (7).
+  fn tidy(mut self, now_ms: int):
+    now self.dropSent(now_ms, self.keep_ms)
+
+  // Drops the send under `key` once it is settled (sent or failed), as an
+  // app does once it has shown a failed send to the user, remembering its
+  // key. False, changing nothing, when it is gone or still to send.
+  fn dismiss(mut self, key: str) -> bool:
+    held = self.box.get(key) ?: return false
+    if held.phase == .sending: return false
+    mut kept: List<Entry<Post>> = []
+    for e in self.box.entries:
+      if e.key != key: now kept.push(e)
+    all = self.box.remembered.concat(
+      [Remembered(key: held.key, group: held.group, fingerprint: held.fingerprint)]
+    )
+    over = all.length() - self.box.remember_max
+    remembered = if over > 0: all.slice(over, all.length()) ?: [] else: all
+    now self.box = Outbox(...self.box, entries: kept, remembered: remembered)
+    now self.encoded = null
+    true
+
+  // Takes a send under `key`, in `group` (a chat, a form), queued at
+  // `now_ms` and due at once. Its fingerprint is its path and body's
+  // (`fingerprintOf`), so the same key with another body is a conflict,
+  // never a second send. It tidies first (7); when the queue's text would
+  // pass `saved_max_units`, it drops every sent send and tries again,
+  // and refuses only if it still does not fit, keeping the queue as it was
+  // after that first tidy, its kept text (`encoded`) too.
+  fn enqueue(mut self, key: str, group: str, post: Post, now_ms: int) -> Offered | QueueError:
+    now self.tidy(now_ms)
+    before = self.box
+    kept = self.encoded
+    got = now self.box.offer(
+      Entry(
+        key: key
+        group: group
+        fingerprint: fingerprintOf(post)
+        payload: post
+        queued_at: now_ms
+        next_at: now_ms
+      )
+    )
+    if got != .queued: return got
+    full = now self.roomless()
+    if full is QueueError:
+      now self.dropSent(now_ms, -1)
+      why = now self.roomless()
+      if why is QueueError:
+        now self.box = before
+        now self.encoded = kept
+        return why
+    got
+
+  // Why the queue has no room for what it holds: its text does not encode,
+  // or passes `saved_max_units`; null when it has room. The text it
+  // encodes stays kept (`encoded`), for the save that follows.
+  fn roomless(mut self) -> QueueError | null:
+    made = self.measured()
+    if made is QueueError: return made
+    now self.encoded = made
+    if made.units > saved_max_units:
+      return QueueError(
+        message: f'the queue is full: its text would be ${made.units} UTF-16 units, over the queue cap of ${saved_max_units} (`saved_max_units`, a thirty-second of one storage value)'
+      )
+    null
+
+  // The kept text while it is the queue's as it is, or the queue encoded
+  // anew; a text past what one value holds is a `QueueError`.
+  fn measured(self) -> Encoded | QueueError:
+    kept = self.encoded
+    if (
+      kept is Encoded
+      and kept.owner == self.owner
+      and kept.keep_ms == self.keep_ms
+      and kept.box == self.box
+    ):
+      return kept
+    encodeQueue(self.owner, self.keep_ms, self.box)
+
+  // The sends not sent yet, oldest first: queued, waiting for the network
+  // or a retry, or in flight.
+  fn waiting(self) -> List<Entry<Post>>:
+    mut found: List<Entry<Post>> = []
+    for e in self.box.entries:
+      if e.phase == .sending: now found.push(e)
+    found
+
+  // The sends that will not be sent, with their `reason`.
+  fn failed(self) -> List<Entry<Post>>:
+    mut found: List<Entry<Post>> = []
+    for e in self.box.entries:
+      if e.phase == .failed: now found.push(e)
+    found
+
+  // The sends the server took, kept until a prune.
+  fn sent(self) -> List<Entry<Post>>:
+    mut found: List<Entry<Post>> = []
+    for e in self.box.entries:
+      if e.phase == .sent: now found.push(e)
+    found
+
+  // The send under `key`, in any phase.
+  fn get(self, key: str) -> Entry<Post> | null:
+    self.box.get(key)
+
+  // Whether the page is online, and when it comes back, every waiting
+  // send not in flight due at `now_ms`.
+  fn setOnline(mut self, online: bool, now_ms: int):
+    now self.online = online
+    if not online: return
+    mut next: List<Entry<Post>> = []
+    for e in self.box.entries:
+      if e.phase == .sending and not e.marked and e.next_at > now_ms:
+        now next.push(Entry(...e, next_at: now_ms))
+      else:
+        now next.push(e)
+    now self.box = Outbox(...self.box, entries: next)
+    now self.encoded = null
+
+  // Each group's oldest send due at `now_ms`, marked as attempted, while
+  // the page is online; none offline. The caller posts each and settles it.
+  fn claim(mut self, now_ms: int) -> List<Entry<Post>>:
+    if not self.online: return []
+    claimed = now self.box.claimDue(now_ms)
+    if claimed.length() != 0: now self.encoded = null
+    mut out: List<Entry<Post>> = []
+    for e in claimed:
+      now self.box.markAttempt(e.key)
+      now out.push(self.box.get(e.key) ?: e)
+    out
+
+  // What the attempt for `key` came back with, at `now_ms`; its group's
+  // next send may then be claimed. Null, changing nothing, when `key` is
+  // gone, settled or not in flight (a repeated or late settle), so its
+  // group stays as it is and one send at a time a group holds.
+  fn settle(mut self, key: str, outcome: Outcome, now_ms: int) -> Settled<Post> | null:
+    held = self.box.get(key) ?: return null
+    if not held.marked: return null
+    r = now self.box.settle(key, outcome, now_ms, self.policy)
+    if r == null: return null
+    now self.encoded = null
+    now self.box.release(held.group)
+    now self.tidy(now_ms)
+    r
+
+  // When the next claim could hand out a send: the earliest `next_at` of a
+  // group's oldest waiting send whose group is free, or null when none
+  // waits or the page is offline. A page sets a timer for it.
+  fn nextAt(self) -> int | null:
+    if not self.online: return null
+    let best: int | null = null
+    mut seen: List<str> = []
+    for e in self.box.entries:
+      if e.phase != .sending or seen.contains(e.group): continue
+      now seen.push(e.group)
+      if self.box.busy.contains(e.group): continue
+      b = best ?: e.next_at
+      now best = if e.next_at < b: e.next_at else: b
+    best
+
+  // Drops sends settled more than `keep_ms` before `now_ms`, and sent ones
+  // whose key a read now shows (`shown`); their keys stay remembered.
+  fn prune(mut self, shown: List<str>, now_ms: int, keep_ms: int):
+    now self.box.prune(shown, now_ms, keep_ms)
+    now self.encoded = null
+
+  // What `encode` gives, and the text kept (`encoded`), so a save after it
+  // and the next read back over this queue (`restore`'s `known`) encode
+  // nothing more. A page calls it before each save (lsc/page's queue.lsc).
+  fn keep(mut self) -> str | QueueError:
+    made = self.measured()
+    if made is QueueError: return made
+    now self.encoded = made
+    made.text
+
+  // The queue as one storage value, or why it passes what one value holds
+  // (`value_max_units`; the cap is `enqueue`'s: 6). The kept text, while it
+  // is the queue's, is given without encoding again.
+  fn encode(self) -> str | QueueError:
+    made = self.measured()
+    if made is QueueError: return made
+    made.text
+
+// `owner`'s queue of `box`, kept for `keep_ms`, as one storage value, or why
+// it passes what one value holds.
+fn encodeQueue(
+  owner: str
+  keep_ms: int in 0..604_800_000
+  box: Outbox<Post>
+) -> Encoded | QueueError:
+  codec = json.codec<Saved>()
+  text = codec.encode(
+    Saved(owner: owner, keep_ms: keep_ms, entries: box.entries, remembered: box.remembered)
+  )
+  if text is json.JsonError:
+    return QueueError(message: f'the queue could not be written: ${text.message}')
+  units = text.utf16Count()
+  if units > value_max_units:
+    return QueueError(
+      message: f'the queue could not be saved: its text is ${units} UTF-16 units, over the ${value_max_units} one storage value holds'
+    )
+  Encoded(owner: owner, keep_ms: keep_ms, box: box, text: text, units: units)
+
+// An empty queue for `owner`, the app's signed-in user; an empty owner
+// (the user is not known yet) is refused, since a queue saved under "" would
+// drain under whoever is next unknown.
+pub fn emptyQueue(owner: str, online: bool, policy: Policy) -> Queue | QueueError:
+  if owner == "": return unknownOwner()
+  freshQueue(owner, online, policy)
+
+// Whether `q` is as `restore` leaves a queue it reads: its outbox open,
+// with no group busy, no send marked in flight and the page's
+// `remember_max`.
+fn readBack(q: Queue) -> bool:
+  if not q.box.open or q.box.busy.length() != 0 or q.box.remember_max != page_remember_max:
+    return false
+  for e in q.box.entries:
+    if e.marked: return false
+  true
+
+fn freshQueue(owner: str, online: bool, policy: Policy) -> Queue:
+  Queue(owner: owner, box: Outbox(remember_max: page_remember_max), online: online, policy: policy)
+
+fn unknownOwner() -> QueueError:
+  QueueError(
+    message: "who is signed in is not known: a queue takes a non-empty owner, so load, save and send nothing until it is"
+  )
+
+// A queue read back from `text`, the storage value `encode` wrote, for
+// `owner`, or an empty one for null (nothing saved yet). A send that was
+// in flight is unmarked and uncertain, due as it was; no group is busy. A
+// value saved under another owner is never restored: it is `Dropped`, with
+// how many sends it held, so a queue never drains under the next person
+// to sign in. An empty `owner` is refused, as `emptyQueue` refuses it, and
+// nothing is read.
+//
+// `known`, a queue the caller holds, saves the decode when `text` is its
+// own storage value and it is as a read back leaves one (`readBack`: no
+// send in flight, no group busy): the queue read back is then `known`
+// itself, with `online` and `policy`, and its text kept. Its own value is
+// the text it kept (`encoded`) while that is its own, at no cost, which a
+// `keep()` before each save makes so; or else one encode of it, about a
+// quarter of a decode, which is spent too when the text turns out to be
+// another tab's. So a page that reads its queue again before each claim,
+// to see what another tab or a sign-out changed, decodes only when the
+// text changed.
+pub fn restore(
+  text: str | null
+  owner: str
+  online: bool
+  policy: Policy
+  known: Queue | null = null
+) -> Queue | Dropped | QueueError:
+  if owner == "": return unknownOwner()
+  t = text ?: return freshQueue(owner, online, policy)
+  if known is Queue and known.owner == owner and readBack(known):
+    mine = known.measured()
+    if mine is Encoded and mine.text == t:
+      return Queue(...known, online: online, policy: policy, encoded: mine)
+  codec = json.codec<Saved>()
+  saved = codec.decode(t)
+  if saved is json.DecodeError:
+    return QueueError(message: f'the saved queue could not be read: ${saved.message}')
+  if saved.owner != owner:
+    let waiting = 0
+    for e in saved.entries:
+      if e.phase == .sending: now waiting = waiting.add(1, saturate)
+    return Dropped(
+      count: waiting
+      settled: saved.entries.length() - waiting
+      queue: freshQueue(owner, online, policy)
+    )
+  let marked = false
+  for e in saved.entries:
+    if e.marked: now marked = true
+  mut entries: List<Entry<Post>> = []
+  if marked:
+    for e in saved.entries:
+      if e.marked:
+        now entries.push(Entry(...e, marked: false, was_uncertain: false, uncertain: true))
+      else:
+        now entries.push(e)
+  box = Outbox(
+    entries: if marked: entries else: saved.entries
+    remembered: saved.remembered
+    remember_max: page_remember_max
+  )
+  // With no send restored unmarked, `t` is this queue's storage value as it
+  // is, kept so a save before any change writes it without encoding (6).
+  kept: (
+    Encoded
+    | null
+  ) = if marked:
+    null
+  else:
+    Encoded(owner: owner, keep_ms: saved.keep_ms, box: box, text: t, units: t.utf16Count())
+  Queue(
+    owner: owner
+    box: box
+    online: online
+    policy: policy
+    keep_ms: saved.keep_ms
+    encoded: kept
+  )

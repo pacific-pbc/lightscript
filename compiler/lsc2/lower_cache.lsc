@@ -1,0 +1,4287 @@
+// The lowering cache: each module's lowering, kept between builds, so an
+// edit build lowers again only the modules whose key changed.
+//
+// The program's own functions are lowered in jobs, each from the state
+// its stage began with (lower_jobs.lsc), so a job is a function of that
+// state, the program and the checker's facts alone, and returns only what
+// it added (`JobDone`). With the cache, each run of one module's
+// functions (`ModuleRun`) is a job of its own, and its `JobDone` is kept
+// under a key that holds everything the job reads: the global digest G,
+// once per build, and the module's local digest L(M) (`lowerRunKeys`). A hit
+// is the bytes a fresh job returns for those inputs, once the
+// merge places its callees where this build has them (lower_jobs.lsc,
+// `mergeJob`). The join merges the kept and the fresh `JobDone`s in order,
+// as it merges any split's (`mergeJob`), so the ops are the serial
+// walk's.
+//
+// An entry sits in the build cache's directory beside its executables
+// (cache.lsc) under its key, with its meta file's first line
+// `lowerCacheVersion()`; it is one `JobDone` in the format
+// `encodeJobDone` writes. One that does not decode whole is a miss, never
+// an error. `LSC_LOWER_CACHE=off` builds without it, and `=verify`
+// lowers every module fresh too and fails the build where a kept entry
+// differs, or where it compared fewer than it kept (`LowerReuse`,
+// `keepRuns`); any other value but `on` is refused (`lowerCacheMode`).
+//
+// A module run's key holds, besides G and the run's head, the nodes its
+// functions reach (`runClosure`: each function's `fn` node, body, return
+// type and parameter types, and every node under them in the module's slot,
+// with each node past the slots those reach, as `digNodesFacts` follows
+// them), the shape of each such node's parent outside them, and, for each
+// struct type the run reaches, whether the program has the methods the
+// lowering looks up by the type's name and what a caller reads of them
+// (`digBuiltNames`). A module's runs are cut where the file of a
+// function changes (`moduleRuns`), then at 16 functions. So an edit to one
+// file of a module moves the keys of that file's runs and of the runs that
+// reach what it changed, not of the module's other files (the edit-build
+// work of Nov 27). `LSC_LOWER_KEY=slot` keys each run by its module's
+// whole slot, as before (`lowerKeyReach`).
+//
+// Under the reach key, a run's key holds its own part (the nodes it
+// reaches in its slot) and its outer part apart, and the own part's digest
+// is kept between builds for each run whose module's link and check were
+// kept (lower_key_memo.lsc): a warm build works out the outer part alone
+// for those. `LSC_LOWER_KEY_MEMO=off` works out every key whole; the keys
+// are the same either way.
+
+import codegen
+
+// What a build reuses of the lowering cache: whether it is on, whether it
+// checks each hit against a fresh lowering (`verify`), each run of a
+// module's functions with its key and its kept `JobDone` (null for a
+// miss), and the lowering's start state, which the keys were made from.
+// `lowerParts` lowers from `start` rather than build it again.
+struct LowerReuse:
+  on: bool
+  verify: bool
+  runs: List<ModuleRun>
+  keys: List<str>
+  kept: List<JobDone | null>
+  // Whether the lowering's `TypeFacts` become static before its jobs
+  // start (keep_static.lsc; `LSC_KEEP_FACTS_STATIC`, `keepFactsStatic`).
+  keep_static: bool = true
+  // Under `verify` with types by name: each run's types, as its key holds
+  // them, by run; each run is lowered again with only those
+  // (`unreachedFacts`), and a run that lowers other code so fails the
+  // build, naming it (`guardedRuns`).
+  reach: List<List<int>> = []
+  // For tests alone, `LSC_TEST_LOWER_SPLIT_FAIL` (lower.lsc,
+  // `lowerSplitTestFail`): the split lowering fails and lowers again as one
+  // job (`retryAsOneJob`).
+  test_split_fail: bool = false
+
+fn noReuse() -> LowerReuse:
+  no_runs: List<ModuleRun> = []
+  no_keys: List<str> = []
+  no_kept: List<JobDone | null> = []
+  LowerReuse(on: false, verify: false, runs: no_runs, keys: no_keys, kept: no_kept)
+
+// A run of one module's functions, contiguous in `Program.funcs`: from
+// `first` to `end`, in module `module` (an index of
+// `Program.module_bases`), whose nodes are from `nodes` to `nodes_end`.
+// A module's own functions are one run; its services' methods, which
+// `instantiate` puts after every module's functions, are another.
+struct ModuleRun:
+  module: int
+  first: int
+  end: int
+  nodes: int
+  nodes_end: int
+
+// Where each module's nodes are: module `i`'s from `bases[i]` to
+// `bases[i + 1]`, the last one's to `end`. The nodes from `end` on were
+// made after the modules were linked (the link walk's, the passes', the
+// codecs' and the instances'): each belongs to the module of the section
+// that holds it (`Program.appended_sections`, `slotModuleOf`), to the
+// instances' own section (`instancesSection`), which G leaves out unless
+// `held`, or, as the codecs' do, to none (`noModuleRanges`).
+struct ModuleSpans:
+  bases: List<int>
+  end: int
+
+// The module whose slot holds node `id`, or -1 where none does.
+fn moduleOf(spans: ModuleSpans, id: int) -> int:
+  if id < 0 or id >= spans.end: return -1
+  let low = 0
+  let high = spans.bases.length()
+  // The last base at or before `id`.
+  while high.sub(low, saturate) > 1:
+    mid = low.add(high.sub(low, saturate) / 2, saturate)
+    if (spans.bases.get(mid) ?: 0) <= id: now low = mid else: now high = mid
+  if high == 0: return -1
+  if (spans.bases.get(low) ?: 0) > id: return -1
+  low
+
+// The end of module `module`'s slot.
+fn moduleEnd(spans: ModuleSpans, module: int) -> int:
+  spans.bases.get(module.add(1, saturate)) ?: spans.end
+
+// The module whose slot holds all of `func`'s nodes, its `fn` node, body,
+// return type and parameter types, or -1. An instance (instances.lsc)
+// keeps its generic's `fn` node, which can be another module's, and has a
+// body past the last slot, so it is in no module's run; it gets an
+// instance run of its own (lower_instance_runs.lsc, `instanceRuns`), or is
+// lowered fresh under `LSC_LOWER_INSTANCE_RUNS=off`.
+fn funcModule(spans: ModuleSpans, func: Func) -> int:
+  module = moduleOf(spans, func.node)
+  if module < 0 or moduleOf(spans, func.body) != module: return -1
+  if func.ret_node >= 0 and moduleOf(spans, func.ret_node) != module: return -1
+  for p in func.params:
+    if p.type_node >= 0 and moduleOf(spans, p.type_node) != module: return -1
+  module
+
+// The index in `Program.file_starts` of the file that holds line `line`:
+// the last start at or below it (check_cache.lsc, `checkFileStarts`).
+fn fileIndexOfLine(program: Program, line: int) -> int:
+  csFirstAtLeast(program.file_starts, line.add(1, saturate)).sub(1, saturate)
+
+// The runs of `program.funcs` whose functions are each in one module's
+// slot, in order. A function past every slot (an instance) is in none.
+// With `by_file` (`LSC_LOWER_KEY=reach`), a run also ends wherever the
+// file of `func.node` changes, so an edit to one file of a module moves
+// no other file's run (the edit-build work of Nov 27). A function whose
+// node has no line stays with the file before it, as `checkFileStarts`
+// keeps a node of no line.
+fn moduleRuns(program: Program, spans: ModuleSpans, by_file: bool = false) -> List<ModuleRun>:
+  mut runs: List<ModuleRun> = []
+  let first = 0
+  let current = -1
+  let current_file = -1
+  let i = 0
+  for func in program.funcs:
+    module = funcModule(spans, func)
+    let file = -1
+    if by_file and module >= 0:
+      line = (program.nodes.get(func.node) ?: noNode()).line
+      if line > 0: now file = fileIndexOfLine(program, line)
+    cut = module != current or (file >= 0 and current_file >= 0 and file != current_file)
+    if cut:
+      if current >= 0:
+        now runs.push(
+          ModuleRun(
+            module: current
+            first: first
+            end: i
+            nodes: spans.bases.get(current) ?: 0
+            nodes_end: moduleEnd(spans, current)
+          )
+        )
+      now first = i
+      now current = module
+      now current_file = file
+    elif current_file < 0:
+      now current_file = file
+    now i = i.add(1, saturate)
+  if current >= 0:
+    now runs.push(
+      ModuleRun(
+        module: current
+        first: first
+        end: i
+        nodes: spans.bases.get(current) ?: 0
+        nodes_end: moduleEnd(spans, current)
+      )
+    )
+  runs
+
+// The most functions one run holds (`chunkRuns`). On an edit build of
+// a large program, 16 took 0.07 s off against 0.03 s for 64 and 0.04 s for 8
+// (Nov 13 2026, 11 interleaved pairs each on a CI host).
+fn runFunctions() -> int:
+  16
+
+// `runs`, each cut into runs of at most `most` functions, in order, each
+// with its module and slot. A run is a job of its own and an entry of its
+// own, so a large module is lowered on a miss, and read back and decoded
+// on a hit, in several tasks at once rather than one. In an edit build of
+// a large program, the largest module's entry (1.4 MB) took about 0.15 s to decode
+// alone after every other run's was done (Nov 13 2026). A
+// job lowers any stretch of whole functions from the stage's start state,
+// as `lowerJobs` splits a stage, and each piece's key holds its own
+// functions (`localDigest`) and the nodes they reach (`runClosure`), or,
+// under `LSC_LOWER_KEY=slot`, its module's whole slot (`localParts`), so
+// every piece's key holds what its job reads. Runs are cut at files first
+// (`moduleRuns`) under the reach key, so a function added to one file moves
+// no later file's chunks.
+fn chunkRuns(runs: List<ModuleRun>, most: int) -> List<ModuleRun>:
+  let size = most
+  if size < 1: now size = 1
+  mut out: List<ModuleRun> = []
+  for run in runs:
+    if run.end <= run.first:
+      now out.push(run)
+      continue
+    let first = run.first
+    while first < run.end:
+      end = first.add(size, saturate).min(run.end)
+      now out.push(ModuleRun(...run, first: first, end: end))
+      now first = end
+  out
+
+// The first bytes of an entry, then its format's version.
+fn lowerCacheMagic() -> str:
+  "lsc2 lower\n"
+
+// 5: a `Jump` holds its `cold_next` (units_cache.lsc, `putOp`).
+// 6: a `Load` writes `stable` (units_cache.lsc, format 12).
+// 7: a `JobDone` ends with where its callees were (lower_jobs.lsc,
+//    `JobCallees`: the bases, its stage's start and its callees' names),
+//    or none.
+// 8: and what it read of each callee (`JobCallees.facts`).
+// 9: and the names of the types it holds (`JobDone.types`).
+// 10: and an instance run's walk (`JobDone.walk`).
+// 11: and a module run's slot then (`JobDone.at`).
+// 12: an op may be an `EqualBytes`, tag 35 (units_cache.lsc, `putOp`).
+// 13: and each part's own facts for its inlined form (`JobDone.forms`,
+//     lower_forms.lsc).
+fn lowerCacheFormat() -> int:
+  13
+
+// The first line of each entry's meta file, so no entry of another kind
+// is ever read as one.
+fn lowerCacheVersion() -> str:
+  "lsc2-lower-cache 1"
+
+// Each String that `done` holds, once, in the order first met.
+fn jobNamesOf(done: JobDone) -> List<str>:
+  mut seen = Map<str, bool>()
+  mut out: List<str> = []
+  mut texts: List<str> = []
+  for ops in done.parts:
+    for op in ops:
+      for text in opNames(op):
+        now texts.push(text)
+  for _, symbol in done.symbols:
+    now texts.push(symbol)
+  for _, symbol in done.thread_symbols:
+    now texts.push(symbol)
+  for m in done.made:
+    now texts.push(m.kind)
+  for text in done.traces:
+    now texts.push(text)
+  for text in texts:
+    if not seen.has(text):
+      now seen[text] = true
+      now out.push(text)
+  out
+
+// An entry: `lowerCacheMagic`, `lowerCacheFormat`, the names (each String
+// `done` holds, once), then `done`'s fields in order, each as
+// units_cache.lsc writes its kind: each part's ops, the label count, the
+// data items, the symbols by index, the thread-local items and their
+// symbols, the made functions (kind, type, of, entry), the trace texts,
+// and `whole`, `suspended` (each suspension's state, its held slots and
+// its pins), `passed` and `tasked`, each Map in its order.
+fn encodeJobDone(done: JobDone) -> Bytes:
+  table = jobNamesOf(done)
+  mut at = Map<str, int>()
+  let i = 0
+  for name in table:
+    now at[name] = i
+    now i = i.add(1, saturate)
+  mut out = Bytes.withCapacity(65536)
+  now out.append(lowerCacheMagic().bytes())
+  putInt(mut out, lowerCacheFormat())
+  putInt(mut out, table.length())
+  for name in table:
+    putBytes(mut out, name.bytes())
+  putInt(mut out, done.parts.length())
+  for ops in done.parts:
+    putInt(mut out, ops.length())
+    for op in ops:
+      putOp(mut out, at, op)
+  putInt(mut out, done.labels)
+  putByteLists(mut out, done.data)
+  putSymbols(mut out, at, done.symbols)
+  putByteLists(mut out, done.tls)
+  putSymbols(mut out, at, done.thread_symbols)
+  putInt(mut out, done.made.length())
+  for m in done.made:
+    putName(mut out, at, m.kind)
+    putInt(mut out, m.ty)
+    putInt(mut out, m.of)
+    putInt(mut out, m.entry)
+  putNames(mut out, at, done.traces)
+  putInt(mut out, done.whole.length())
+  for func, held in done.whole:
+    putInt(mut out, func)
+    putOperands(mut out, held)
+  putInt(mut out, done.suspended.length())
+  for func, suspensions in done.suspended:
+    putInt(mut out, func)
+    putInt(mut out, suspensions.length())
+    for s in suspensions:
+      putInt(mut out, s.state)
+      putInt(mut out, s.held.length())
+      for slot in s.held:
+        putInt(mut out, slot.slot)
+        putInt(mut out, slot.ty)
+      putInt(mut out, s.pins.length())
+      for pin in s.pins:
+        putInt(mut out, pin.at)
+        putInt(mut out, pin.ty)
+  putInt(mut out, done.passed.length())
+  for id, yes in done.passed:
+    putInt(mut out, id)
+    putBool(mut out, yes)
+  putInt(mut out, done.tasked.length())
+  for call, count in done.tasked:
+    putInt(mut out, call)
+    putInt(mut out, count)
+  // Format 7: where its callees were (lower_jobs.lsc, `JobCallees`), or
+  // none.
+  if callees := done.callees:
+    putBool(mut out, true)
+    putInt(mut out, callees.funcs)
+    putInt(mut out, callees.helpers)
+    putInt(mut out, callees.made_base)
+    then = callees.start
+    putInt(mut out, then.labels)
+    putInt(mut out, then.data)
+    putInt(mut out, then.tls)
+    putInt(mut out, then.made)
+    putInt(mut out, then.traces)
+    putInt(mut out, callees.names.length())
+    for index, name in callees.names:
+      putInt(mut out, index)
+      putBytes(mut out, name.bytes())
+    // Format 8: what it read of each callee.
+    putInt(mut out, callees.facts.length())
+    for index, read in callees.facts:
+      putInt(mut out, index)
+      putBytes(mut out, read)
+  else:
+    putBool(mut out, false)
+  // Format 9: the name of each type id it holds (`JobDone.types`).
+  putInt(mut out, done.types.length())
+  for ty, name in done.types:
+    putInt(mut out, ty)
+    putBytes(mut out, name.bytes())
+  // Format 10: an instance run's walk (`JobDone.walk`).
+  digInts(mut out, done.walk)
+  // Format 11: a module run's slot then (`JobDone.at`).
+  digInts(mut out, done.at)
+  // Format 13: each part's own facts (`JobDone.forms`).
+  putForms(mut out, at, done.forms)
+  out
+
+fn putSymbols(mut out: Bytes, at: Map<str, int>, symbols: Map<int, str>):
+  putInt(mut out, symbols.length())
+  for index, symbol in symbols:
+    putInt(mut out, index)
+    putName(mut out, at, symbol)
+
+fn takeSymbols(mut r: UnitReader) -> Map<int, str>:
+  n = takeCount(mut r)
+  mut out = Map<int, str>()
+  let i = 0
+  while i < n and not r.bad:
+    index = takeInt(mut r)
+    now out[index] = takeName(mut r)
+    now i = i.add(1, saturate)
+  out
+
+// The `JobDone` an entry holds, as `encodeJobDone` wrote it, or null where
+// it is not one whole entry of this format.
+fn decodeJobDone(data: Bytes) -> JobDone | null:
+  magic = lowerCacheMagic().bytes()
+  head = data.slice(0, magic.length()) ?: return null
+  if head != magic: return null
+  no_names: List<str> = []
+  mut r = UnitReader(
+    data: data
+    at: magic.length()
+    names: no_names
+    bad: false
+    types_from: -1
+    type_map: []
+    refused: ""
+  )
+  format = takeInt(mut r)
+  if format != lowerCacheFormat(): return null
+  // Each list is sized once from its count (`takeCount`, at most the
+  // bytes left), rather than grown push by push.
+  name_count = takeCount(mut r)
+  mut names: List<str> = []
+  now names.reserve(name_count)
+  while names.length() < name_count and not r.bad:
+    bytes = takeBytes(mut r)
+    text = bytes.text()
+    if text is str: now names.push(text) else: return null
+  now r.names = names
+  part_count = takeCount(mut r)
+  mut parts: List<List<codegen.Op>> = []
+  now parts.reserve(part_count)
+  while parts.length() < part_count and not r.bad:
+    op_count = takeCount(mut r)
+    mut ops: List<codegen.Op> = []
+    now ops.reserve(op_count)
+    while ops.length() < op_count and not r.bad:
+      now ops.push(takeOp(mut r))
+    now parts.push(ops)
+  labels = takeInt(mut r)
+  items = takeByteLists(mut r)
+  symbols = takeSymbols(mut r)
+  tls = takeByteLists(mut r)
+  thread_symbols = takeSymbols(mut r)
+  made_count = takeCount(mut r)
+  mut made: List<Made> = []
+  now made.reserve(made_count)
+  while made.length() < made_count and not r.bad:
+    kind = takeName(mut r)
+    ty = takeInt(mut r)
+    of = takeInt(mut r)
+    now made.push(Made(kind: kind, ty: ty, of: of, entry: takeInt(mut r)))
+  traces = takeNames(mut r)
+  whole_count = takeCount(mut r)
+  mut whole = Map<int, List<codegen.Operand>>()
+  let i = 0
+  while i < whole_count and not r.bad:
+    func = takeInt(mut r)
+    now whole[func] = takeOperands(mut r)
+    now i = i.add(1, saturate)
+  suspended_count = takeCount(mut r)
+  mut suspended = Map<int, List<Suspension>>()
+  now i = 0
+  while i < suspended_count and not r.bad:
+    func = takeInt(mut r)
+    count = takeCount(mut r)
+    mut suspensions: List<Suspension> = []
+    while suspensions.length() < count and not r.bad:
+      state = takeInt(mut r)
+      held_count = takeCount(mut r)
+      mut held: List<HeldSlot> = []
+      while held.length() < held_count and not r.bad:
+        slot = takeInt(mut r)
+        now held.push(HeldSlot(slot: slot, ty: takeInt(mut r)))
+      pin_count = takeCount(mut r)
+      mut pins: List<Pin> = []
+      while pins.length() < pin_count and not r.bad:
+        pin_at = takeInt(mut r)
+        now pins.push(Pin(at: pin_at, ty: takeInt(mut r)))
+      now suspensions.push(Suspension(state: state, held: held, pins: pins))
+    now suspended[func] = suspensions
+    now i = i.add(1, saturate)
+  passed_count = takeCount(mut r)
+  mut passed = Map<int, bool>()
+  now i = 0
+  while i < passed_count and not r.bad:
+    id = takeInt(mut r)
+    now passed[id] = takeBool(mut r)
+    now i = i.add(1, saturate)
+  tasked_count = takeCount(mut r)
+  mut tasked = Map<int, int>()
+  now i = 0
+  while i < tasked_count and not r.bad:
+    call = takeInt(mut r)
+    now tasked[call] = takeInt(mut r)
+    now i = i.add(1, saturate)
+  let callees: JobCallees | null = null
+  has_callees = takeBool(mut r)
+  if has_callees:
+    callee_funcs = takeInt(mut r)
+    callee_helpers = takeInt(mut r)
+    callee_made_base = takeInt(mut r)
+    then = StageStart(
+      labels: takeInt(mut r)
+      data: takeInt(mut r)
+      tls: takeInt(mut r)
+      made: takeInt(mut r)
+      traces: takeInt(mut r)
+    )
+    callee_count = takeCount(mut r)
+    mut callee_names = Map<int, str>()
+    now i = 0
+    while i < callee_count and not r.bad:
+      index = takeInt(mut r)
+      now callee_names[index] = takeBytes(mut r).textLossy()
+      now i = i.add(1, saturate)
+    facts_count = takeCount(mut r)
+    mut callee_facts = Map<int, Bytes>()
+    now i = 0
+    while i < facts_count and not r.bad:
+      index = takeInt(mut r)
+      now callee_facts[index] = takeBytes(mut r)
+      now i = i.add(1, saturate)
+    now callees = JobCallees(
+      funcs: callee_funcs
+      helpers: callee_helpers
+      made_base: callee_made_base
+      start: then
+      names: callee_names
+      facts: callee_facts
+    )
+  type_count = takeCount(mut r)
+  mut types = Map<int, str>()
+  let ti = 0
+  while ti < type_count and not r.bad:
+    ty = takeInt(mut r)
+    now types[ty] = takeBytes(mut r).textLossy()
+    now ti = ti.add(1, saturate)
+  walk_count = takeCount(mut r)
+  mut walk: List<int> = []
+  let wi = 0
+  while wi < walk_count and not r.bad:
+    now walk.push(takeInt(mut r))
+    now wi = wi.add(1, saturate)
+  at_count = takeCount(mut r)
+  mut at: List<int> = []
+  let ai = 0
+  while ai < at_count and not r.bad:
+    now at.push(takeInt(mut r))
+    now ai = ai.add(1, saturate)
+  forms = takeForms(mut r)
+  // A label count no entry of this size could hold makes it a miss, so a
+  // damaged one never sizes the merge.
+  if labels < 0 or labels > data.length():
+    return null
+  if r.bad or r.at != data.length(): return null
+  JobDone(
+    parts: parts
+    labels: labels
+    data: items
+    symbols: symbols
+    tls: tls
+    thread_symbols: thread_symbols
+    made: made
+    traces: traces
+    whole: whole
+    suspended: suspended
+    passed: passed
+    tasked: tasked
+    callees: callees
+    types: types
+    walk: walk
+    at: at
+    forms: forms
+  )
+
+// The first field of each key; a new version keys every module afresh.
+// 17: a reach run's key holds its own part and its outer part apart
+// (lower_key_memo.lsc), and a closure's frame names its types.
+// 18: a closure's frame writes its types by id (`digClosureFrame`), and
+// the memo keeps each frame type's id with its name (format 2).
+fn lowerKeyVersion() -> str:
+  "lsc2 lower cache key 18"
+
+// The keys of `runs`: each the sha256 of the key's version, lsc2's
+// identity `own` (build_cache.lsc, `ownIdentity`), G (`globalDigest`)
+// and the run's local digest L(M) (`localDigest`). `l` is the lowering
+// as its first stage begins, which every job starts from. G's parts
+// (`globalParts`) and each run's local digest are each a task of their
+// own, all at once.
+struct RunKeys:
+  keys: List<str>
+  // How long the slowest of G's parts and of the local digests took, and
+  // all of them together, for the cache's log.
+  global_ms: int
+  local_ms: int
+  total_ms: int
+  // G's parts, each by the first bytes of its digest, for the cache's log
+  // (`globalPartsText`): two builds' lines name the part that moved.
+  parts: str
+  // The build's types by what they are, as the keys wrote them, or off
+  // (lower_types_key.lsc).
+  names: TypeNames = noTypeNames()
+  // Each run's types, as its key holds them (`runReachedTypeIds`), by id.
+  reach: List<List<int>> = []
+  // How long naming the types took (`typeNamesOf`), for the cache's log.
+  names_ms: int = 0
+  // How long making the key presence view took (key_presence.lsc), and,
+  // under `LSC_KEY_PRESENCE=verify`, what its check found wrong, or "".
+  presence_ms: int = 0
+  presence_refusal: str = ""
+  // Each run's walk, an instance run's (lower_instance_runs.lsc), else
+  // empty.
+  walks: List<List<int>> = []
+  // Each module run's slot and the slots' end (`slotAt`), where the keys
+  // write node ids by where they sit (not `strict`), else empty.
+  ats: List<List<int>> = []
+  // The keys' memo (lower_key_memo.lsc): each run's memo to keep, or
+  // null; how many reach pieces took their own part from a memo, and how
+  // many were worked out whole; the µs those taken had cost fresh; and
+  // under `verify`, the first run whose memo gave another key, or "".
+  memo_keep: List<KeyMemo | null> = []
+  // Each run's reach piece took (under `verify`, compared) its memo, and
+  // why it did not ("" for a run with no reach piece).
+  memo_used: List<bool> = []
+  memo_why: List<str> = []
+  memo_hits: int = 0
+  memo_misses: int = 0
+  memo_saved_us: int = 0
+  memo_differs: str = ""
+  // Each run's module key (`moduleRunKey`), where `LSC_MODULE_KEYS` is not
+  // off, else none; and how many runs took today's key as their module
+  // key, as a key that writes node ids or a module's whole slot does.
+  module_keys: List<str> = []
+  // Each run's `waitsPart`, its first eight bytes in hex ("" for a run on
+  // today's key), for the cache's log.
+  module_waits: List<str> = []
+  module_fallbacks: int = 0
+  // How long the module keys' own work took past the other key tasks: the
+  // wait for the slots' reads, and each run's `waitsPart`.
+  module_ms: int = 0
+
+fn lowerRunKeys[clock, task](
+  own: str
+  l: Lowering
+  program: Program
+  facts: TypeFacts
+  spans: ModuleSpans
+  runs: List<ModuleRun>
+  strict: bool
+  held: bool = false
+  types_on: bool = false
+  // Whether a run's key holds what its functions reach, not its module's
+  // whole slot (`LSC_LOWER_KEY=reach`; `runClosure`).
+  reached: bool = false
+  // `LSC_KEY_PRESENCE`'s mode (key_presence.lsc, `keyPresenceMode`):
+  // "on" and "verify" make the view the key tasks read by, "off" reads
+  // every map.
+  presence_mode: str = "off"
+  // The keys' memo (lower_key_memo.lsc): its mode, and each run's memo
+  // read back (null for none) and whether its module's key part is known
+  // (`moduleKeyDigest`), so a fresh one is kept.
+  memo_mode: str = "off"
+  memos: List<KeyMemo | null> = []
+  memo_keyed: List<bool> = []
+  // `LSC_MODULE_KEYS`'s mode (`moduleKeysMode`): other than "off", each
+  // run's module key too (`RunKeys.module_keys`).
+  module_mode: str = "off"
+) -> RunKeys:
+  mut parts: List<Task<Timed>> = []
+  // G writes a node id where it sits (check_state.lsc, `csPutNode`).
+  where = CsCtx(relative: true, layout: checkLayoutOf(program))
+  // Each type by what it is, not by its id (lower_types_key.lsc), unless
+  // `LSC_LOWER_TYPES=ids` (`types_on` off) or `LSC_LOWER_RELOCATE=off`
+  // (`strict`), which write ids, as before.
+  named_at = clock.monoMs()
+  named = if types_on and not strict: typeNamesOf(facts.env, where) else: noTypeNames()
+  names <= withTypeFacts(named, facts, where, defaultLowerJobs())
+  names_ms = clock.monoMs().sub(named_at, saturate)
+  // Which sparse maps hold each node, made once from the final maps before
+  // the key tasks read them (key_presence.lsc).
+  presence_at = clock.monoMs()
+  presence = if presence_mode == "off": KeyPresence() else: keyPresenceOf(l, program, facts)
+  presence_ms = clock.monoMs().sub(presence_at, saturate)
+  for part in globalParts(program, spans, held):
+    now parts.push(
+      task timedGlobal(l, program, facts, spans, part, where, strict, held, names, presence)
+    )
+  pieces = localParts(runs, reached)
+  mut handles: List<Task<Timed>> = []
+  for piece in pieces:
+    now handles.push(
+      task timedLocal(
+        l
+        program
+        facts
+        runs
+        piece
+        spans.end
+        where
+        strict
+        held
+        names
+        reached
+        presence
+        memo_mode,
+        memos.get(piece.run) ?: null,
+        memo_keyed.get(piece.run) ?: false
+      )
+    )
+  // The module keys (`moduleKeysOn`): what each module slot's nodes read
+  // of `Waiting` by name, once a slot, beside the other pieces.
+  module_on = module_mode != "off" and reached and not strict
+  mut slot_order: List<str> = []
+  mut slot_handles: List<Task<WaitReads>> = []
+  if module_on:
+    mut slotted = Map<str, bool>()
+    for run in runs:
+      if isInstanceRun(run): continue
+      slot = slotName(run)
+      if slotted.has(slot): continue
+      now slotted[slot] = true
+      now slot_order.push(slot)
+      now slot_handles.push(task slotWaitReads(program, facts, run.nodes, run.nodes_end))
+  globals <= parts
+  locals <= handles
+  slots_at = clock.monoMs()
+  slot_reads_got <= slot_handles
+  let module_ms = clock.monoMs().sub(slots_at, saturate)
+  mut slot_reads = Map<str, WaitReads>()
+  let si = 0
+  for slot in slot_order:
+    now slot_reads[slot] = slot_reads_got.get(si) ?: noWaitReads()
+    now si = si.add(1, saturate)
+  // The view against the maps as the keys leave them (`keyPresenceCheck`).
+  presence_refusal = if presence_mode == "verify":
+    keyPresenceCheck(presence, l, program, facts)
+  else:
+    ""
+  let global_ms = 0
+  let local_ms = 0
+  let total_ms = 0
+  mut joined = Bytes.withCapacity(1024)
+  mut module_joined = Bytes.withCapacity(1024)
+  for part in globals:
+    putBytes(mut joined, part.digest)
+    putBytes(mut module_joined, part.module_digest ?: part.digest)
+    now global_ms = global_ms.max(part.ms)
+    now total_ms = total_ms.add(part.ms, saturate)
+  g = hash.sha256(joined).finish()
+  // G as the module keys hold it: its first part without the stretches
+  // that leave it (`keptStretchesDigest`).
+  g_module = hash.sha256(module_joined).finish()
+  parts_text = globalPartsText(globals)
+  // Each run's head, and each slot's node stretches in order, which
+  // `localParts` digests once for all the runs of that slot.
+  no_digests: List<Bytes> = []
+  mut heads = Map<int, Bytes>()
+  mut slot_nodes = Map<str, List<Bytes>>()
+  no_ints: List<int> = []
+  mut head_types = Map<int, List<int>>()
+  mut head_walks = Map<int, List<int>>()
+  mut slot_types = Map<str, List<int>>()
+  mut reaches = Map<int, Bytes>()
+  mut outers = Map<int, Bytes>()
+  mut reach_types = Map<int, List<int>>()
+  mut keeps = Map<int, KeyMemo>()
+  mut used = Map<int, bool>()
+  mut whys = Map<int, str>()
+  // What each run's outer part (a reach piece's) or walk (an instance
+  // run's head's) reads of `Waiting` by name, for the module keys.
+  mut piece_reads = Map<int, List<WaitReads>>()
+  let memo_hits = 0
+  let memo_misses = 0
+  let memo_saved_us = 0
+  let memo_differs = ""
+  let at = 0
+  for piece in pieces:
+    local = locals.get(at) ?: break
+    now local_ms = local_ms.max(local.ms)
+    now total_ms = total_ms.add(local.ms, saturate)
+    if piece.first < 0:
+      no_reads: List<WaitReads> = []
+      mut got_reads = piece_reads.get(piece.run) ?: no_reads
+      now got_reads.push(local.wait_reads)
+      now piece_reads[piece.run] = got_reads
+    if piece.first == -2:
+      now reaches[piece.run] = local.digest
+      now outers[piece.run] = local.outer
+      now reach_types[piece.run] = local.types
+      now whys[piece.run] = local.why
+      if local.memo_hit:
+        now used[piece.run] = true
+        now memo_hits = memo_hits.add(1, saturate)
+        now memo_saved_us = memo_saved_us.add(local.saved_us, saturate)
+      else:
+        now memo_misses = memo_misses.add(1, saturate)
+      if keep := local.keep: now keeps[piece.run] = keep
+      if memo_differs == "" and local.differs != "":
+        run_name = program.funcs.get((runs.get(piece.run) ?: noRun()).first)?.name ?: ""
+        now memo_differs = f'the run of ${moduleNameOf(run_name)} from ${shortRunName(run_name)}: ${local.differs}'
+    elif piece.first < 0:
+      now heads[piece.run] = local.digest
+      now head_types[piece.run] = local.types
+      now head_walks[piece.run] = local.walk
+    elif run := runs.get(piece.run):
+      slot = slotName(run)
+      mut stretches = slot_nodes.get(slot) ?: no_digests
+      now stretches.push(local.digest)
+      now slot_nodes[slot] = stretches
+      now slot_types[slot] = (slot_types.get(slot) ?: no_ints).concat(local.types)
+    now at = at.add(1, saturate)
+  // A run's key: the version, `own`, G, the run's head, then its slot's
+  // stretches, as a run that is its module's only one always had.
+  mut keys: List<str> = []
+  // Each run's types (its head's and its slot's), for `verify`'s guard
+  // (`unreachedFacts`) and the record of what each run reads.
+  mut reach: List<List<int>> = []
+  mut walks: List<List<int>> = []
+  mut ats: List<List<int>> = []
+  mut memo_keep: List<KeyMemo | null> = []
+  mut memo_used: List<bool> = []
+  mut memo_why: List<str> = []
+  mut module_keys: List<str> = []
+  mut module_waits: List<str> = []
+  // Each method name a waiting function answers to, once a build, so a
+  // run's reads are answered without a walk of every waiting name.
+  waiting_methods = if module_on: waitingMethodNames(l.waiting.names) else: Map<str, bool>()
+  let module_fallbacks = 0
+  let r = 0
+  for run in runs:
+    now memo_keep.push(keeps.get(r) ?: null)
+    now memo_used.push(used.has(r))
+    now memo_why.push(whys.get(r) ?: "")
+    now walks.push(head_walks.get(r) ?: no_ints)
+    now ats.push(if strict: no_ints else: slotAt(run, spans.end))
+    now reach.push(
+      (
+        head_types.get(r)
+        ?: no_ints
+      ).concat(
+        if reached: reach_types.get(r) ?: no_ints else: slot_types.get(slotName(run)) ?: no_ints
+      )
+    )
+    mut out = Bytes.withCapacity(1024)
+    digText(mut out, lowerKeyVersion())
+    digText(mut out, own)
+    putBytes(mut out, g)
+    if head := heads.get(r): putBytes(mut out, head)
+    if reached:
+      (if closure := reaches.get(r): putBytes(mut out, closure))
+      (if outer := outers.get(r): putBytes(mut out, outer))
+    else:
+      for stretch in slot_nodes.get(slotName(run)) ?: no_digests:
+        putBytes(mut out, stretch)
+    key = hash.sha256(out).finish().hex()
+    now keys.push(key)
+    if module_mode != "off":
+      if module_on:
+        no_reads: List<WaitReads> = []
+        mut reads = piece_reads.get(r) ?: no_reads
+        if not isInstanceRun(run): now reads.push(slot_reads.get(slotName(run)) ?: noWaitReads())
+        waits_at = clock.monoMs()
+        waits = waitsPart(l, reads, runHoldsMain(l, run), waiting_methods)
+        now module_ms = module_ms.add(clock.monoMs().sub(waits_at, saturate), saturate)
+        now module_waits.push((waits.slice(0, 8) ?: waits).hex())
+        now module_keys.push(
+          moduleRunKey(own, g_module, heads.get(r), reaches.get(r), outers.get(r), waits)
+        )
+      else:
+        // Under `LSC_LOWER_KEY=slot` or with node ids as they are
+        // (`LSC_LOWER_RELOCATE=off`), no run has a module key of its own:
+        // its key is today's, counted.
+        now module_keys.push(key)
+        now module_waits.push("")
+        now module_fallbacks = module_fallbacks.add(1, saturate)
+    now r = r.add(1, saturate)
+  RunKeys(
+    keys: keys
+    global_ms: global_ms
+    local_ms: local_ms
+    total_ms: total_ms
+    parts: parts_text
+    names: names
+    reach: reach
+    walks: walks
+    ats: ats
+    names_ms: names_ms
+    presence_ms: presence_ms
+    presence_refusal: presence_refusal
+    memo_keep: memo_keep
+    memo_used: memo_used
+    memo_why: memo_why
+    memo_hits: memo_hits
+    memo_misses: memo_misses
+    memo_saved_us: memo_saved_us
+    memo_differs: memo_differs
+    module_keys: module_keys
+    module_waits: module_waits
+    module_fallbacks: module_fallbacks
+    module_ms: module_ms
+  )
+
+// `LSC_MODULE_KEYS`'s mode (the switch lightscript/module-keys): as set,
+// or, unset, `off` everywhere, CI included, while verify's op difference
+// on main is found and fixed (`moduleKeysModeOf`); once the containment ends (switches.jsonl, lightscript/module-keys), unset is
+// `verify` again wherever a build fails as in CI (fix_on_build.lsc,
+// `fixInCi`) and `off` elsewhere, until it is switched on.
+// Under `verify` today's key decides reuse and each run's module key
+// (`moduleRunKey`) is checked beside it (`moduleKeysVerify`); under `on` the
+// module key decides. `main` refused any other value before any work
+// (lsc_switches.lsc).
+fn moduleKeysMode[env]() -> str:
+  raw = env.getRaw("LSC_MODULE_KEYS")
+  moduleKeysModeOf(if r := raw: r.textLossy() else: "", fixInCi())
+
+// `moduleKeysMode` of the switch's text (empty where unset) and whether a
+// build here fails as in CI (`fixInCi`). Unset is off everywhere while
+// verify's op difference on main (ci::core serveSavedOf, "its data") is
+// found and fixed; set `verify` to run it. Verify returns as the CI
+// default when the containment ends (switches.jsonl's row).
+fn moduleKeysModeOf(text: str, in_ci: bool) -> str:
+  if text == "on" or text == "off" or text == "verify": return text
+  _ = in_ci
+  "off"
+
+// The module keys' version, their first field (`moduleRunKey`): a new
+// one keys every run's module key afresh.
+fn lowerModuleKeyVersion() -> str:
+  "lsc2 lower module key 1"
+
+// A run's module key (`LSC_MODULE_KEYS`): today's key (`lowerRunKeys`)
+// with G as the module keys hold it (`g_module`, without what leaves it:
+// `GMark.moved`), and with what the run reads of what left it: its
+// reads of `Waiting` by name (`digWaitReads`), of every node it lowers
+// (its module slot's, `slotWaitReads`, and its outer part's or walk's,
+// `Timed.wait_reads`), and, for `main`'s run, whether `main` waits. An edit
+// that makes a function wait moves G's names but no other run's module
+// key, unless the run reads that name.
+fn moduleRunKey(
+  own: str
+  g_module: Bytes
+  head: Bytes | null
+  closure: Bytes | null
+  outer: Bytes | null
+  waits: Bytes
+) -> str:
+  mut out = Bytes.withCapacity(1024)
+  digText(mut out, lowerModuleKeyVersion())
+  digText(mut out, own)
+  putBytes(mut out, g_module)
+  if h := head: putBytes(mut out, h)
+  if c := closure: putBytes(mut out, c)
+  if o := outer: putBytes(mut out, o)
+  putBytes(mut out, waits)
+  hash.sha256(out).finish().hex()
+
+// The part of a run's module key that holds what it reads of what left
+// G (`moduleRunKey`): its reads by name with their answers
+// (`digWaitReads`) and, for `main`'s run, whether `main` waits. It holds
+// names and answers alone, no node id, line or index of the joined
+// program, so a module that sits elsewhere in another program gets the
+// same part (tests/compiler_lsc2_lower_cache.rs, the log's `lowering
+// module keys waits` lines).
+fn waitsPart(
+  l: Lowering
+  reads: List<WaitReads>
+  holds_main: bool
+  waiting_methods: Map<str, bool>
+) -> Bytes:
+  mut out = Bytes.withCapacity(256)
+  digWaitReads(mut out, l, reads, waiting_methods)
+  putBool(mut out, holds_main)
+  if holds_main: putBool(mut out, l.waiting.functions.has(l.functions.get("main") ?: -1))
+  hash.sha256(out).finish()
+
+// What `reads` ask of `l`'s `Waiting` (lower_cancel.lsc, `readsWait`):
+// each name read, once and in order, with whether a function of that
+// method name waits, then whether a generator's code waits, where read.
+fn digWaitReads(
+  mut out: Bytes
+  l: Lowering
+  reads: List<WaitReads>
+  waiting_methods: Map<str, bool>
+):
+  mut names: List<str> = []
+  let generators = false
+  for one in reads:
+    for name in one.names:
+      if not names.contains(name): now names.push(name)
+    if one.generators: now generators = true
+  sorted = names.sorted()
+  putInt(mut out, sorted.length())
+  for name in sorted:
+    digText(mut out, name)
+    // `waitsAs`, from `waitingMethodNames`: a name with a `.` is never a
+    // method's, but is asked the long way.
+    answer = if name.contains("."): waitsAs(l.waiting.names, name) else: waiting_methods.has(name)
+    putBool(mut out, answer)
+  putBool(mut out, generators)
+  if generators: putBool(mut out, l.waiting.generators)
+
+// The method names that `waitsAs(names, m)` answers true for, where `m`
+// holds no `.`: each name, and the part of each after its last `.`.
+fn waitingMethodNames(names: List<str>) -> Map<str, bool>:
+  mut out = Map<str, bool>()
+  for name in names:
+    now out[name] = true
+    parts = name.split(".")
+    if parts.length() > 1:
+      if last := parts.last(): now out[last] = true
+  out
+
+// What the nodes `from` to `end` of a module's slot read of `Waiting` by
+// name (lower_cancel.lsc, `nodeWaitReads`): every one of its runs holds
+// them, as its nodes are among them.
+fn slotWaitReads(program: Program, facts: TypeFacts, from: int, end: int) -> WaitReads:
+  mut ids: List<int> = []
+  let id = from
+  while id < end:
+    if node := program.nodes.get(id):
+      if readsWaitKind(node.kind): now ids.push(id)
+    now id = id.add(1, saturate)
+  waitReadsOf(program, facts, ids)
+
+// Whether `run` lowers `main`, whose run holds whether it waits under the
+// module keys.
+fn runHoldsMain(l: Lowering, run: ModuleRun) -> bool:
+  if isInstanceRun(run): return false
+  main = l.functions.get("main") ?: return false
+  main >= run.first and main < run.end
+
+// G's parts (`globalParts`) as the cache's log gives them: the first four
+// bytes of each table part's digest, then of one digest of the stretches
+// of nodes after the modules, with their count.
+fn globalPartsText(parts: List<Timed>) -> str:
+  names = ["flags and start", "per type", "env types", "env"]
+  mut shown: List<str> = []
+  mut after = Bytes.withCapacity(1024)
+  let stretches = 0
+  let at = 0
+  for part in parts:
+    if name := names.get(at):
+      mut subs: List<str> = []
+      for mark in part.subs:
+        now subs.push(f'${mark.name} ${mark.digest}')
+      inner = if subs.length() > 0: f' (${joinTexts(subs, ", ")})' else: ""
+      now shown.push(f'${name} ${(part.digest.slice(0, 4) ?: part.digest).hex()}${inner}')
+    else:
+      putBytes(mut after, part.digest)
+      now stretches = stretches.add(1, saturate)
+    now at = at.add(1, saturate)
+  digest = hash.sha256(after).finish()
+  now shown.push(f'after the modules ${(digest.slice(0, 4) ?: digest).hex()} in ${stretches}')
+  joinTexts(shown, ", ")
+
+// The slot of `run`'s module, which runs of one module share.
+fn slotName(run: ModuleRun) -> str:
+  f'${run.nodes}-${run.nodes_end}'
+
+// A digest and how long it took.
+struct Timed:
+  digest: Bytes
+  ms: int
+  // An instance run's walk (lower_instance_runs.lsc), from its head piece.
+  walk: List<int> = []
+  // The types a run's piece reaches (`runReachedTypeIds`), where the keys
+  // name types; none for G's parts.
+  types: List<int> = []
+  // The sub-digests of G's first part (`GMark`), for the cache's log only.
+  subs: List<GMark> = []
+  // A reach piece's outer part's digest, and its memo's work
+  // (lower_key_memo.lsc, `ReachKey`): `digest` is its own part's.
+  outer: Bytes = Bytes.withCapacity(0)
+  memo_hit: bool = false
+  saved_us: int = 0
+  keep: KeyMemo | null = null
+  differs: str = ""
+  // Why a reach piece's memo was not taken (lower_key_memo.lsc,
+  // `ReachKey.why`).
+  why: str = ""
+  // A part of G as the module keys hold it (`keptStretchesDigest`), its
+  // `digest` where none is set.
+  module_digest: Bytes | null = null
+  // What a run's piece reads of `Waiting` by name (lower_cancel.lsc,
+  // `WaitReads`): a reach piece's, of the nodes past the slots its outer
+  // part reaches; an instance run's head's, of its walk.
+  wait_reads: WaitReads = noWaitReads()
+
+// Where a stretch of G's first part starts in its bytes, by name, and,
+// once `globalDigest` has finished it, the first four bytes of that
+// stretch's digest: the cache's log names which of the flags and the
+// start moved between two builds (cross-program reuse). The key's bytes
+// are G's part as before.
+struct GMark:
+  name: str
+  at: int
+  digest: str = ""
+  // Whether the stretch leaves G under the module keys
+  // (`keptStretchesDigest`).
+  moved: bool = false
+
+fn timedGlobal[clock](
+  l: Lowering
+  program: Program
+  facts: TypeFacts
+  spans: ModuleSpans
+  part: GlobalPart
+  where: CsCtx
+  strict: bool
+  held: bool
+  names: TypeNames
+  presence: KeyPresence = KeyPresence()
+) -> Timed:
+  started = clock.monoMs()
+  mut marks: List<GMark> = []
+  mut module_part: List<Bytes> = []
+  digest = globalDigest(
+    l
+    program
+    facts
+    spans
+    part
+    where
+    strict
+    held
+    names
+    mut marks
+    mut module_part
+    presence
+  )
+  Timed(
+    digest: digest
+    ms: clock.monoMs().sub(started, saturate)
+    subs: marks
+    module_digest: module_part.get(0) ?: digest
+  )
+
+// A piece of one run's local digest that one task digests: the run's
+// head and functions (`first` -1, `localDigest`), or its slot's nodes
+// `first` to `end` (`digNodesFacts`), so a large module's nodes are
+// digested by several tasks at once.
+struct LocalPart:
+  run: int
+  first: int
+  end: int
+
+// The pieces of `runs`' local digests, in order: each run's head, then,
+// where `reached` (`LSC_LOWER_KEY=reach`), one piece of the nodes the run's
+// functions reach (`runClosure`), or, else, for the first run of each slot
+// (`slotName`), the slot's nodes in stretches of 8192 from its start. Every
+// run of that slot takes those stretches into its key (`lowerRunKeys`), so
+// a module that `chunkRuns` cut into several runs, or whose services'
+// methods are a run of their own, has its nodes digested once, not once a
+// run.
+fn localParts(runs: List<ModuleRun>, reached: bool = false) -> List<LocalPart>:
+  mut parts: List<LocalPart> = []
+  mut digested = Map<str, bool>()
+  let r = 0
+  for run in runs:
+    now parts.push(LocalPart(run: r, first: -1, end: -1))
+    if reached:
+      // Under `LSC_LOWER_KEY=reach`, a module run's own reach, not its
+      // slot (`runClosure`); an instance run's key holds its walk.
+      if not isInstanceRun(run) and run.end > run.first:
+        now parts.push(LocalPart(run: r, first: -2, end: -2))
+      now r = r.add(1, saturate)
+      continue
+    slot = slotName(run)
+    if not digested.has(slot):
+      now digested[slot] = true
+      let first = run.nodes
+      while first < run.nodes_end:
+        end = first.add(8192, saturate).min(run.nodes_end)
+        now parts.push(LocalPart(run: r, first: first, end: end))
+        now first = end
+    now r = r.add(1, saturate)
+  parts
+
+// The sha256 of `piece`, and how long it took.
+fn timedLocal[clock](
+  l: Lowering
+  program: Program
+  facts: TypeFacts
+  runs: List<ModuleRun>
+  piece: LocalPart
+  after: int
+  reach: CsCtx
+  strict: bool
+  held: bool
+  names: TypeNames
+  reached: bool = false
+  presence: KeyPresence = KeyPresence()
+  memo_mode: str = "off"
+  memo: KeyMemo | null = null
+  memo_keyed: bool = false
+) -> Timed:
+  started = clock.monoMs()
+  mut out = Bytes.withCapacity(65536)
+  no_types: List<int> = []
+  let types = no_types
+  let walk = no_types
+  if piece.first == -2:
+    // A run's reach (`runClosure`): its own part and its outer part, with
+    // the methods its types are looked up by (`digBuiltNames`), from the
+    // keys' memo where it holds (lower_key_memo.lsc, `reachKey`).
+    run = runs.get(piece.run) ?: noRun()
+    got = reachKey(
+      l
+      program
+      facts
+      run
+      after
+      reach
+      strict
+      held
+      names
+      presence
+      memo
+      memo_mode
+      memo_keyed
+    )
+    return Timed(
+      digest: got.own
+      ms: clock.monoMs().sub(started, saturate)
+      types: got.types
+      outer: got.outer
+      // Under `verify`, a memo that held and was compared.
+      memo_hit: got.hit or (memo_mode == "verify" and got.usable)
+      saved_us: got.saved_us
+      keep: if got.usable: null else: got.keep
+      differs: got.differs
+      why: got.why
+      wait_reads: got.wait_reads
+    )
+  if piece.first < 0:
+    run = runs.get(piece.run) ?: noRun()
+    if isInstanceRun(run):
+      now walk = instanceWalk(program, run)
+      now types = digInstanceRun(mut out, l, program, facts, run, walk, names, reach, presence)
+    elif run.end > run.first:
+      now types = localDigest(mut out, l, program, facts, run, strict, names, reach)
+      if reached: now types = types.concat(digBuiltNames(mut out, l, facts, names, reach, types))
+  else:
+    now types = digNodesFacts(
+      mut out
+      l
+      program
+      facts
+      piece.first
+      piece.end
+      true
+      after
+      exactCs()
+      reach
+      strict
+      held
+      names
+      nodePlacesOf(runs.get(piece.run) ?: noRun(), after, strict)
+      presence: presence
+    )
+  digest = hash.sha256(out).finish()
+  Timed(
+    digest: digest
+    ms: clock.monoMs().sub(started, saturate)
+    types: types
+    walk: walk
+    // An instance run's reads are of its walk, the nodes it lowers.
+    wait_reads: if walk.length() > 0: waitReadsOf(program, facts, walk) else: noWaitReads()
+  )
+
+// The digest's writers: each field as units_cache.lsc writes its kind
+// (`putInt`, `putBytes`), so no two lists of fields give the same bytes.
+fn digText(mut out: Bytes, text: str):
+  putBytes(mut out, text.bytes())
+
+fn digTexts(mut out: Bytes, texts: List<str>):
+  putInt(mut out, texts.length())
+  for text in texts:
+    digText(mut out, text)
+
+fn digInts(mut out: Bytes, ints: List<int>):
+  putInt(mut out, ints.length())
+  for n in ints:
+    putInt(mut out, n)
+
+fn digBools(mut out: Bytes, bools: List<bool>):
+  putInt(mut out, bools.length())
+  for b in bools:
+    putBool(mut out, b)
+
+fn digIntSet(mut out: Bytes, items: Map<int, bool>):
+  putInt(mut out, items.length())
+  for k, v in items:
+    putInt(mut out, k)
+    putBool(mut out, v)
+
+fn digTextMap(mut out: Bytes, items: Map<str, int>):
+  putInt(mut out, items.length())
+  for k, v in items:
+    digText(mut out, k)
+    putInt(mut out, v)
+
+fn digTextLists(mut out: Bytes, items: Map<str, List<str>>):
+  putInt(mut out, items.length())
+  for k, v in items:
+    digText(mut out, k)
+    digTexts(mut out, v)
+
+// `digNode` with its kids by their places (`NodePlaces`), and its line by
+// its file's (`fileLine`): the line `placeText` renders, so a module whose
+// file starts at another line, in another program or past another module's
+// line slot, keeps its key (cross-program reuse).
+fn digNodeAt(mut out: Bytes, n: Node, np: NodePlaces, reach: CsCtx, places: SourcePlaces):
+  digText(mut out, n.kind)
+  putInt(mut out, fileLine(places, n.line))
+  putInt(mut out, n.col)
+  digText(mut out, n.text)
+  putInt(mut out, n.value)
+  putBytes(mut out, n.data)
+  putNodePlaces(mut out, np, reach, n.kids)
+
+fn digNode(mut out: Bytes, n: Node):
+  digText(mut out, n.kind)
+  putInt(mut out, n.line)
+  putInt(mut out, n.col)
+  digText(mut out, n.text)
+  putInt(mut out, n.value)
+  putBytes(mut out, n.data)
+  digInts(mut out, n.kids)
+
+// `digNode` with its line by its file's (`fileLine`), for a run that is
+// not `strict`: an instance's run (lower_instance_runs.lsc) and the nodes
+// a run reaches past the slots.
+fn digNodeInFile(mut out: Bytes, n: Node, places: SourcePlaces):
+  digNode(mut out, Node(...n, line: fileLine(places, n.line)))
+
+// Line `line` of the joined program as a line of its file: its offset from
+// the first line of the file `placeIndexOf` finds, which is all that
+// `placeText` renders of it (`path:line`, with the file's path, which the
+// key holds by `digPlace`). A line in no file stays as it is. The lowered
+// bytes read a node's line only there and in a lowering error's place, and
+// a job that fails gives no `JobDone` to keep, so the key may hold the
+// file's line rather than the program's (cross-program reuse).
+fn fileLine(places: SourcePlaces, line: int) -> int:
+  at = placeIndexOf(places, line)
+  if at < 0: return line
+  start = places.starts.get(at) ?: return line
+  line.sub(start, saturate)
+
+fn digBound(mut out: Bytes, b: Bound):
+  putBool(mut out, b.negative)
+  digText(mut out, b.magnitude.text())
+  putBool(mut out, b.infinite)
+
+// A declared type, its text as `where` writes it (`digTypeText`): a
+// closure variable in it, as a closure type's parameter is, by its
+// literal's module.
+fn digDeclared(mut out: Bytes, where: CsCtx, d: Declared):
+  putInt(mut out, d.ty)
+  putInt(mut out, d.range.pieces.length())
+  for piece in d.range.pieces:
+    digBound(mut out, piece.lo)
+    digBound(mut out, piece.hi)
+  digTypeText(mut out, where, d.text)
+
+fn digDeclareds(mut out: Bytes, where: CsCtx, ds: List<Declared>):
+  putInt(mut out, ds.length())
+  for d in ds:
+    digDeclared(mut out, where, d)
+
+fn digFields(mut out: Bytes, where: CsCtx, fields: List<FieldInfo>):
+  putInt(mut out, fields.length())
+  for f in fields:
+    digText(mut out, f.name)
+    digDeclared(mut out, where, f.declared)
+    putBool(mut out, f.mutable)
+
+// A type as G holds it: its literal's node, for a closure's type, and each
+// closure variable in its name and text, by the literal's module
+// (`digClosureAt`, `digTypeText`). Each reader of a closure type holds its
+// literal where it sits, its frame and whether it waits
+// (`digReachedClosures`), so a statement above a closure in its own
+// function moves only the keys of the runs that read it.
+fn digTypeInfo(mut out: Bytes, where: CsCtx, t: TypeInfo):
+  digText(mut out, t.kind)
+  digTypeText(mut out, where, t.name)
+  putBool(mut out, t.signed)
+  putInt(mut out, t.bits)
+  digDeclareds(mut out, where, t.parts)
+  putBool(mut out, t.is_error)
+  digClosureAt(mut out, where, t.closure)
+  digTypeText(mut out, where, t.text)
+  putBool(mut out, t.params)
+  digText(mut out, t.unit)
+
+// Closure literal `id`, as G holds it: relative (`where`), by its module
+// alone where it is in one, else where it sits (`csPutNode`: past the
+// slots, an instance's, which G holds with the instance); exactly, as it
+// is. A negative id, which names no literal, as it is.
+fn digClosureAt(mut out: Bytes, where: CsCtx, id: int):
+  layout = where.layout
+  if not where.relative or id < 0 or id >= layout.end or layout.bases.length() == 0:
+    csPutNode(mut out, where, id)
+    return
+  k = csModuleAt(layout.bases, id)
+  // By its module's import path where the layout names modules so
+  // (reads.lsc, `readsWhere`); the lowering's keys' layouts don't.
+  if layout.prefixes.length() > 0:
+    now out.push(uint8(4))
+    csText(mut out, layout.prefixes.get(k) ?: "")
+    return
+  now out.push(uint8(3))
+  putInt(mut out, k)
+
+// A type's name or text, as G holds it: relative (`where`), each closure
+// variable in it (`closure<id>`, check_state.lsc's `closureVariableEnd`)
+// by its literal's module (`digClosureAt`), each stretch of text with
+// its length and each literal after a 1, and a 0 at the end, as
+// `csTypeText` writes them; exactly, as it is.
+fn digTypeText(mut out: Bytes, where: CsCtx, text: str):
+  if not where.relative or not text.contains("closure"):
+    digText(mut out, text)
+    return
+  bytes = text.bytes()
+  let from = 0
+  let at = 0
+  while at < bytes.length():
+    end = closureVariableEnd(bytes, at)
+    if end < 0:
+      now at = at.add(1, saturate)
+      continue
+    putBytes(mut out, bytes.slice(from, at) ?: Bytes.withCapacity(0))
+    let id = 0
+    let k = at.add(7, saturate)
+    while k < end:
+      now id = id.mul(10, saturate).add(int(bytes.get(k) ?: 48).sub(48, saturate), saturate)
+      now k = k.add(1, saturate)
+    now out.push(uint8(1))
+    digClosureAt(mut out, where, id)
+    now at = end
+    now from = end
+  putBytes(mut out, bytes.slice(from, bytes.length()) ?: Bytes.withCapacity(0))
+  now out.push(uint8(0))
+
+// A signature as G holds it: without its line and column, which no job
+// reads (only the checker's messages do, typer_signatures.lsc), so a line
+// added above a function moves no other module's key.
+fn digSig(mut out: Bytes, where: CsCtx, s: Sig):
+  digText(mut out, s.name)
+  digTexts(mut out, s.type_params)
+  digDeclareds(mut out, where, s.params)
+  digTexts(mut out, s.names)
+  digBools(mut out, s.mutables)
+  digDeclared(mut out, where, s.ret)
+  digTexts(mut out, s.capabilities)
+  putBool(mut out, s.gpu)
+  putBool(mut out, s.rest)
+  // Each bound's node, where it sits.
+  csPutNodes(mut out, where, s.bounds)
+
+fn digClosureFrame(mut out: Bytes, frame: ClosureFrame):
+  digInts(mut out, frame.params)
+  putInt(mut out, frame.result)
+  digInts(mut out, frame.captures)
+  putInt(mut out, frame.slots)
+  digInts(mut out, frame.outer)
+  digInts(mut out, frame.inner)
+  // The capability values the closure carries.
+  putInt(mut out, frame.caps)
+  putInt(mut out, frame.mems)
+
+fn digKernel(mut out: Bytes, k: Kernel):
+  putBool(mut out, k.faulting)
+  putInt(mut out, k.guards.length())
+  for g in k.guards:
+    putInt(mut out, g.param)
+    digTexts(mut out, g.path)
+    digText(mut out, g.test)
+    putInt(mut out, g.bound)
+    putBool(mut out, g.signed)
+
+fn digService(
+  mut out: Bytes
+  s: ServiceState
+  names: TypeNames = noTypeNames()
+  np: NodePlaces = absoluteNodes()
+  reach: CsCtx = exactCs()
+):
+  putNodePlace(mut out, np, reach, s.node)
+  // Its fields' declaration nodes, by their places too: written as they
+  // were, a service's run missed whenever an earlier module grew past its
+  // slot.
+  putNodePlaces(mut out, np, reach, s.fields)
+  if names.on: putTypes(mut out, names, s.types) else: digInts(mut out, s.types)
+  digInts(mut out, s.offsets)
+  putInt(mut out, s.bytes)
+  putBool(mut out, s.constructor)
+
+// How a module run's key writes a node id: one in its slot by its offset
+// from the slot's start, one past the slots by its offset from their end,
+// and another module's where it sits (check_state.lsc, `csPutNode`); so
+// an edit that grows a module past its slot's spare room, which moves
+// every later slot and the passes' sections, moves no key of a run that
+// reaches none of that module's nodes. A kept run's node ids are placed
+// to match (lower_instance_runs.lsc, `placedSlot`). Off (`absoluteNodes`)
+// with `LSC_LOWER_RELOCATE=off` (`strict`; `LSC_LOWER_TYPES=ids` leaves
+// it on), and for G's own tables: each id as it is, as before.
+struct NodePlaces:
+  on: bool
+  base: int
+  slot_end: int
+  after: int
+
+fn absoluteNodes() -> NodePlaces:
+  NodePlaces(on: false, base: 0, slot_end: 0, after: 0)
+
+// The node places of `run`'s slot, with the slots ending at `after`, or
+// none where `strict`.
+fn nodePlacesOf(run: ModuleRun, after: int, strict: bool) -> NodePlaces:
+  if strict or run.nodes < 0: return absoluteNodes()
+  NodePlaces(on: true, base: run.nodes, slot_end: run.nodes_end, after: after)
+
+fn putNodePlace(mut out: Bytes, np: NodePlaces, reach: CsCtx, id: int):
+  if not np.on or id < 0:
+    putInt(mut out, id)
+  elif id >= np.base and id < np.slot_end:
+    now out.push(uint8(0))
+    putInt(mut out, id.sub(np.base, saturate))
+  elif id >= np.after:
+    now out.push(uint8(1))
+    putInt(mut out, id.sub(np.after, saturate))
+  else:
+    now out.push(uint8(2))
+    csPutNode(mut out, reach, id)
+
+fn putNodePlaces(mut out: Bytes, np: NodePlaces, reach: CsCtx, ids: List<int>):
+  putInt(mut out, ids.length())
+  for id in ids:
+    putNodePlace(mut out, np, reach, id)
+
+// A function's signature; with node places on (`np.on`), its lines by its
+// file's (`fileLine`), as lower_traces.lsc renders `func.line`.
+fn digFunc(
+  mut out: Bytes
+  f: Func
+  np: NodePlaces = absoluteNodes()
+  reach: CsCtx = exactCs()
+  places: SourcePlaces = noPlaces()
+):
+  digText(mut out, f.name)
+  putInt(mut out, if np.on: fileLine(places, f.line) else: f.line)
+  putInt(mut out, f.col)
+  putBool(mut out, f.log)
+  putInt(mut out, f.params.length())
+  for p in f.params:
+    digText(mut out, p.name)
+    putInt(mut out, if np.on: fileLine(places, p.line) else: p.line)
+    putInt(mut out, p.col)
+    digText(mut out, p.ty)
+    putNodePlace(mut out, np, reach, p.type_node)
+  digText(mut out, f.ret)
+  putNodePlace(mut out, np, reach, f.ret_node)
+  putNodePlace(mut out, np, reach, f.body)
+  putNodePlace(mut out, np, reach, f.node)
+
+// What a job can read of node `id`, `n`, in `l`, `program` and `facts`:
+// the node, and its entry in each table keyed by node (the audit, at the
+// end of this file). The caller reads `n` once, for its own use too. Each present entry is its table's tag byte, then its
+// value; a missing one writes nothing; 255 ends the node. Most nodes have
+// few entries, so this keeps the bytes that sha256 reads down.
+//
+// `exact` writes the node as it is, for a module's L; else, for G, its
+// shape (`digNodeShape`): without its line and column, and a name made
+// from a place by its stem; and without a field's or closure's value,
+// the parser's expression id (parser.lsc, `add`), which no job reads: an
+// instance's copy keeps its generic's, so a statement above a generic
+// moved G. An instance is in no module's run; its own run's key writes
+// its nodes exactly (lower_instance_runs.lsc, `digInstanceRun`).
+//
+// Each type the node's entries name goes in `met` (`noteType`), for the
+// closure types they reach (`digReachedClosures`).
+fn digNodeFacts(
+  mut out: Bytes
+  mut met: Map<int, bool>
+  l: Lowering
+  program: Program
+  facts: TypeFacts
+  id: int
+  n: Node
+  exact: bool
+  where: CsCtx
+  reach: CsCtx
+  strict: bool
+  type_names: TypeNames = noTypeNames()
+  // For an instance's run (lower_instance_runs.lsc): each node of its walk
+  // by its place in the walk, which a node id that another instance moved
+  // does not change; empty for a module's run.
+  local: Map<int, int> = Map<int, int>()
+  // A module run's node places (`NodePlaces`), or as they are.
+  np: NodePlaces = absoluteNodes()
+  // Which sparse maps hold this node (key_presence.lsc), so a map is read
+  // only where it may; the default, empty `KeyPresence()`, reads every map,
+  // as slot mode's callers and the tests that pass none rely on.
+  presence: KeyPresence = KeyPresence()
+):
+  if exact and np.on:
+    digNodeAt(mut out, n, np, reach, l.traces.places)
+  elif exact and not strict:
+    digNodeInFile(mut out, n, l.traces.places)
+  elif exact:
+    digNode(mut out, n)
+  elif n.kind == "field" or n.kind == "closure":
+    digNodeShape(mut out, Node(...n, value: 0), np, reach)
+  else:
+    digNodeShape(mut out, n, np, reach)
+  if names := (if keyHas(presence, id, kpNames()): program.names.get(id) else: null):
+    now out.push(uint8(1))
+    digNodeNames(mut out, n.kind, names, exact)
+  if more := (if keyHas(presence, id, kpMore()): program.more.get(id) else: null):
+    now out.push(uint8(2))
+    if exact: digTexts(mut out, more) else: digNames(mut out, more)
+  if t := (if keyHas(presence, id, kpCheckedTypes()): l.checked.types.get(id) else: null):
+    now out.push(uint8(3))
+    digText(mut out, t)
+  digIntAt(mut out, (if keyHas(presence, id, kpSlots()): l.checked.slots.get(id) else: null), 4)
+  callee = (if keyHas(presence, id, kpCallees()): l.checked.callees.get(id) else: null)
+  if strict:
+    digIntAt(mut out, callee, 5)
+  elif callee is int:
+    now out.push(uint8(5))
+    digCallee(mut out, l, program, facts, reach, callee, type_names, mut met)
+  digIntAt(
+    mut out,
+    (if keyHas(presence, id, kpConstants()): l.checked.constants.get(id) else: null)
+    6
+  )
+  ty = facts.types.get(id)
+  digTypeAt(mut out, type_names, ty, 7)
+  declared = (if keyHas(presence, id, kpDeclared()): facts.declared.get(id) else: null)
+  digTypeAt(mut out, type_names, declared, 8)
+  tested = (if keyHas(presence, id, kpTests()): facts.tests.get(id) else: null)
+  digTypeAt(mut out, type_names, tested, 9)
+  if conforming := (if keyHas(presence, id, kpConforming()): facts.conforming.get(id) else: null):
+    now out.push(uint8(10))
+    digBools(mut out, conforming)
+  if frame := (if keyHas(presence, id, kpClosures()): facts.closures.get(id) else: null):
+    now out.push(uint8(11))
+    digClosureFrame(mut out, frame)
+  optional = (if keyHas(presence, id, kpOptional()): facts.optional.get(id) else: null)
+  digTypeAt(mut out, type_names, optional, 12)
+  digBoolAt(
+    mut out,
+    (if keyHas(presence, id, kpWaitHandles()): facts.wait_handles.get(id) else: null)
+    13
+  )
+  if passes := (if keyHas(presence, id, kpPasses()): facts.capability_passes.get(id) else: null):
+    now out.push(uint8(14))
+    digInts(mut out, passes)
+  if sources := (if keyHas(presence, id, kpSources()): facts.capability_sources.get(id) else: null):
+    now out.push(uint8(15))
+    digInts(mut out, sources)
+  if method := (if keyHas(presence, id, kpMethods()): facts.methods.get(id) else: null):
+    now out.push(uint8(16))
+    digText(mut out, method)
+  // The struct type `now x.f = v` changes `x` as: a type, by name where the
+  // build names types.
+  root_ty = (if keyHas(presence, id, kpRoots()): facts.assignment_roots.get(id) else: null)
+  digTypeAt(mut out, type_names, root_ty, 17)
+  digIntAt(mut out, (if keyHas(presence, id, kpStrings()): l.strings.get(id) else: null), 18)
+  parent = l.parents.get(id) ?: -1
+  if parent >= 0:
+    now out.push(uint8(19))
+    if local.length() == 0:
+      putNodePlace(mut out, np, reach, parent)
+    elif at := local.get(parent):
+      now out.push(uint8(1))
+      putInt(mut out, at)
+    else:
+      now out.push(uint8(0))
+      csPutNode(mut out, reach, parent)
+  digBoolAt(
+    mut out,
+    (if keyHas(presence, id, kpWaitingClosures()): l.waiting.closures.get(id) else: null)
+    20
+  )
+  // a block call's region (`inlined`) and its block (`inlined-block`),
+  // lowered by lower_regions.lsc.
+  digIntAt(
+    mut out,
+    (if keyHas(presence, id, kpInlineArgs()): facts.inline_args.get(id) else: null)
+    21
+  )
+  block_params_read = (
+    if keyHas(presence, id, kpBlockParams()): facts.block_params.get(id) else: null
+  )
+  if params := block_params_read:
+    now out.push(uint8(22))
+    if type_names.on:
+      digDeclaredsNamed(mut out, type_names, where, params)
+    else:
+      digDeclareds(mut out, where, params)
+  if caps := (if keyHas(presence, id, kpRegionCaps()): facts.region_caps.get(id) else: null):
+    now out.push(uint8(23))
+    digTexts(mut out, caps)
+  // F4b: an `as` that narrows in a generic body (`narrowing_ids`).
+  digBoolAt(
+    mut out,
+    (if keyHas(presence, id, kpNarrowing()): facts.narrowing_ids.get(id) else: null)
+    24
+  )
+  // Optional capabilities: a call's mask and a check's bits
+  // (lower_optional.lsc).
+  if masks := (if keyHas(presence, id, kpMasks()): facts.capability_masks.get(id) else: null):
+    now out.push(uint8(25))
+    digInts(mut out, masks)
+  if checks := (if keyHas(presence, id, kpChecks()): facts.capability_checks.get(id) else: null):
+    now out.push(uint8(26))
+    digInts(mut out, checks)
+  // A test program's trapping sum and the line it writes
+  // (lower_typed.lsc, `trappedArith`).
+  if trap := (if keyHas(presence, id, kpTraps()): facts.overflow_traps.get(id) else: null):
+    now out.push(uint8(27))
+    digText(mut out, trap)
+  // The types this node names, for the run's types (reads.lsc).
+  // `noteNodeTypes`, of the entries read above rather than read again.
+  if ty is int:
+    noteType(mut met, ty)
+  if declared is int: noteType(mut met, declared)
+  if tested is int: noteType(mut met, tested)
+  if optional is int: noteType(mut met, optional)
+  if root_ty is int: noteType(mut met, root_ty)
+  if params_noted := block_params_read:
+    for p in params_noted:
+      noteType(mut met, p.ty)
+  now out.push(uint8(255))
+
+// The nodes `first` to `end` with their entries (`digNodeFacts`), and
+// each node's owner (`Traces.owners`, the function its location names)
+// where it is not the node before's.
+//
+// `exact`, for a module's L: each node as it is, with the file and first line its line
+// renders through (`placeText`, where its owner records it), where it is not the node
+// before's; then each node past every slot (from `after` on) that these nodes reach through
+// their kids, and the nodes under it, each with its id and what G's shape leaves out of it
+// (`digNodeExact`). Those are nodes the passes after the link append, as far as this
+// module's nodes reach them: the link's copies of defaults and spreads (`expandSpreads`),
+// the rest lists (`gatherRestArguments`), each case literal's number and field
+// (`caseLiterals`), the block calls' and fused loops' copies (`inlineBlocks`,
+// `fuseGenerators`) and loop unswitching's (`unswitchLoops`); the codecs, also past the
+// slots, belong to no module, nor do the instances (`instantiate`, in their own section).
+// An inlined block function keeps its source's lines; a default's copy takes the call's
+// place (`copyLiteralAt`). Else, for G's nodes past the slots, those of no module
+// (`noModuleRanges`): each node's shape, with no place. So a line added in one module moves
+// only its own L and the L of each module that inlines what it moved. A reached node in a
+// module's section (`Program.appended_sections`), which G does not hold, goes in whole: its
+// entries and its owner too, so a statement that moves the ids of its module's appended
+// nodes moves no other module's key unless that module reaches them. So does
+// one of the instances' section, which G leaves out unless `held` (`noModuleRanges`). For
+// one of no module, G holds its shape, its entries and its owner, so L adds only the rest.
+fn digNodesFacts(
+  mut out: Bytes
+  l: Lowering
+  program: Program
+  facts: TypeFacts
+  first: int
+  end: int
+  exact: bool
+  after: int
+  where: CsCtx
+  reach: CsCtx
+  strict: bool
+  held: bool = false
+  names: TypeNames = noTypeNames()
+  // Where its node ids sit (`NodePlaces`), or as they are.
+  np: NodePlaces = absoluteNodes()
+  // Where `listed`, the nodes are `ids`, ascending, each written with its
+  // id (`putNodePlace`), and `first` and `end` are not read (a run's reach
+  // under `LSC_LOWER_KEY=reach`, `runClosure`).
+  ids: List<int> = []
+  listed: bool = false
+  // Which sparse maps hold each node (key_presence.lsc).
+  presence: KeyPresence = KeyPresence()
+) -> List<int>:
+  if listed:
+    putInt(mut out, ids.length())
+  elif np.on:
+    putInt(mut out, first.sub(np.base, saturate))
+    putInt(mut out, end.sub(np.base, saturate))
+  else:
+    putInt(mut out, first)
+    putInt(mut out, end)
+  places = l.traces.places
+  mut met = Map<int, bool>()
+  let owner = ""
+  let place = -2
+  let place_line = -1
+  let place_at = -1
+  mut reached: List<int> = []
+  mut seen = Map<int, bool>()
+  let step = 0
+  total = if listed: ids.length() else: end.sub(first, saturate)
+  while step < total:
+    id = if listed: (ids.get(step) ?: first) else: first.add(step, saturate)
+    n = program.nodes.get(id) ?: noNode()
+    if listed: putNodePlace(mut out, np, reach, id)
+    digNodeFacts(
+      mut out
+      mut met
+      l
+      program
+      facts
+      id
+      n
+      exact
+      where
+      reach
+      strict
+      names
+      np: np
+      presence: presence
+    )
+    named = l.traces.owners.get(id) ?: ""
+    if named != owner:
+      now out.push(uint8(1))
+      digText(mut out, named)
+      now owner = named
+    else:
+      now out.push(uint8(0))
+    if exact:
+      if n.line != place_line:
+        now place_line = n.line
+        at = placeIndexOf(places, n.line)
+        if at != place:
+          now place = at
+          now out.push(uint8(2))
+          digPlace(mut out, places, at, not strict)
+      for k in n.kids:
+        if k >= after and not seen.has(k):
+          now seen[k] = true
+          now reached.push(k)
+    now step = step.add(1, saturate)
+  // A listed node's parent outside the list: its shape, as `parentsOf`
+  // finds it (the last node that lists it), which a job reads of the
+  // node's place (`holdTemporary`) and of a method's service.
+  if listed:
+    mut member = Map<int, bool>()
+    for id in ids:
+      now member[id] = true
+    for id in ids:
+      parent = l.parents.get(id) ?: -1
+      if parent < 0 or member.has(parent): continue
+      now out.push(uint8(5))
+      putNodePlace(mut out, np, reach, id)
+      putNodePlace(mut out, np, reach, parent)
+      shape = program.nodes.get(parent) ?: noNode()
+      digText(mut out, shape.kind)
+      digText(mut out, shape.text)
+      putInt(mut out, shape.value)
+      putInt(mut out, shape.kids.length())
+    now out.push(uint8(255))
+  if not exact:
+    digReachedClosures(mut out, l, facts, met, reach, names)
+    no_types: List<int> = []
+    if not names.on: return no_types
+    types = runReachedTypeIds(facts, met.keys())
+    digReachedTypes(mut out, facts, names, reach, types)
+    return types
+  // The nodes past the slots that these reach, in the order met, each
+  // with its file where it is not the node before's (a copy keeps its
+  // source's lines, so most are).
+  putInt(mut out, reached.length())
+  now place = -2
+  now place_line = -1
+  let i = 0
+  while i < reached.length():
+    at = reached.get(i) ?: break
+    now i = i.add(1, saturate)
+    putNodePlace(mut out, np, reach, at)
+    n = program.nodes.get(at) ?: noNode()
+    module = slotModuleOf(program, at)
+    if module >= 0 or (module == instancesSection() and not held):
+      now out.push(uint8(3))
+      digNodeFacts(
+        mut out
+        mut met
+        l
+        program
+        facts
+        at
+        n
+        true
+        where
+        reach
+        strict
+        names
+        np: np
+        presence: presence
+      )
+      digText(mut out, l.traces.owners.get(at) ?: "")
+    else:
+      now out.push(uint8(4))
+      digNodeExact(
+        mut out
+        program
+        at
+        if strict: n else: Node(...n, line: fileLine(places, n.line))
+      )
+    if n.line != place_line:
+      now place_line = n.line
+      now place_at = placeIndexOf(places, n.line)
+    if place_at != place:
+      now place = place_at
+      now out.push(uint8(2))
+      digPlace(mut out, places, place_at, not strict)
+    else:
+      now out.push(uint8(0))
+    for k in n.kids:
+      if k >= after and not seen.has(k):
+        now seen[k] = true
+        now reached.push(k)
+  putInt(mut out, -1)
+  digReachedClosures(mut out, l, facts, met, reach, names)
+  no_types: List<int> = []
+  if not names.on: return no_types
+  types = runReachedTypeIds(facts, met.keys())
+  digReachedTypes(mut out, facts, names, reach, types)
+  types
+
+// The nodes that run `run`'s functions reach inside its slot, ascending:
+// each function's `fn` node, its body (`Lowering.bodies` and
+// `Func.body`), return type and parameter types, and every node under
+// them through kids that sits in the slot. A kid past the slots (from
+// `after` on: the link's and the passes' copies, as a call's rewritten
+// argument list) is followed too, and so are its kids, since they hold
+// the slot's nodes that the rewrite points back to; `digNodesFacts` writes
+// those past the slots as it does for a whole slot. Only the slot's nodes
+// are listed. This is what `LSC_LOWER_KEY=reach` writes in place of the
+// slot's stretches (the edit-build work of Nov 27).
+fn runClosure(l: Lowering, program: Program, run: ModuleRun, after: int) -> List<int>:
+  mut seen = Map<int, bool>()
+  mut stack: List<int> = []
+  mut listed = Map<int, bool>()
+  let f = run.first
+  while f < run.end:
+    func = program.funcs.get(f) ?: break
+    mut roots = [func.node, func.body, l.bodies.get(f) ?: -1, func.ret_node]
+    for p in func.params:
+      now roots.push(p.type_node)
+    for root in roots:
+      if root >= run.nodes and root < run.nodes_end and not seen.has(root):
+        now seen[root] = true
+        now listed[root] = true
+        now stack.push(root)
+    now f = f.add(1, saturate)
+  while stack.length() > 0:
+    id = now stack.pop() ?: break
+    n = program.nodes.get(id) ?: noNode()
+    for k in n.kids:
+      if seen.has(k): continue
+      in_slot = k >= run.nodes and k < run.nodes_end
+      if in_slot or k >= after:
+        now seen[k] = true
+        if in_slot: now listed[k] = true
+        now stack.push(k)
+  listed.keys().sorted()
+
+// The methods the lowering looks up by a type's name, `Type.next`
+// and the rest (`l.functions.get(implementationName(...))`: lower_cancel.lsc,
+// `mayUnwindResume`; lower_generators.lsc, `lowerIteratorNext`;
+// lower_equality.lsc; lower_maps.lsc; lower_order.lsc;
+// lower_interfaces.lsc, `text`).
+fn builtMethodNames() -> List<str>:
+  ["next", "hash", "equals", "compare", "text"]
+
+// For each struct type in `types`, whether the program has each method
+// the lowering looks up by the type's name (`builtMethodNames`), and
+// if so what a caller reads of it (`calleeFactsNamed`): a method added,
+// removed or made to wait changes the key of a run that reaches the type,
+// though no node of the run names it. The types its facts name are
+// returned, for their declarations (`digReachedTypes`).
+fn digBuiltNames(
+  mut out: Bytes
+  l: Lowering
+  facts: TypeFacts
+  names: TypeNames
+  where: CsCtx
+  types: List<int>
+) -> List<int>:
+  mut met = Map<int, bool>()
+  for ty in types:
+    if kindOf(facts, ty) != "adt": continue
+    now out.push(uint8(6))
+    putType(mut out, names, ty)
+    for suffix in builtMethodNames():
+      name = implementationName(facts, ty, suffix)
+      if index := l.functions.get(name):
+        putBool(mut out, true)
+        calleeFactsNamed(mut out, l, index, names, mut met)
+      else:
+        putBool(mut out, false)
+  // The runtime's own functions that the lowering looks up by name, which
+  // exist only where the program reaches their units.
+  for name in [
+    "stackContains"
+    "stackFreeList"
+    "handleDrop"
+    "removeRegister",
+    streamPrefix() + "newRegistry",
+    streamPrefix() + "flushAtExit"
+    sha256FoldName()
+  ]:
+    putBool(mut out, l.functions.has(name))
+  no_types: List<int> = []
+  if met.length() == 0: return no_types
+  more = runReachedTypeIds(facts, met.keys())
+  digReachedTypes(mut out, facts, names, where, more)
+  more
+
+// The closure types that the types in `met` reach (`closureTypesOf`),
+// each with its literal where it sits (`reach`, relative: a statement in
+// another function of its module moves no key), its frame
+// (`closureFrameOf`: the literal's, or a block call's copy's by type, or
+// none) and whether it waits (`Waiting.closures`): what the lowering
+// reads of a closure through its type (lower_closures.lsc,
+// `frameOfClosure`, `capturesAny`; lower_cancel.lsc, `closureWaits`). A
+// module's L holds these for the closure types its nodes name, and G's
+// stretches after the modules for those an instance's nodes name, so a
+// statement above a closure in its own function moves only the keys of
+// the runs whose nodes reach its type.
+fn digReachedClosures(
+  mut out: Bytes
+  l: Lowering
+  facts: TypeFacts
+  met: Map<int, bool>
+  reach: CsCtx
+  names: TypeNames = noTypeNames()
+):
+  closures = closureTypesOf(facts, met)
+  digText(mut out, "closures")
+  putInt(mut out, closures.length())
+  for ty in closures:
+    putType(mut out, names, ty)
+    literal = facts.env.info(ty).closure
+    csPutNode(mut out, reach, literal)
+    if frame := facts.closures.get(literal):
+      now out.push(uint8(1))
+      if names.on: digFrameNamed(mut out, names, frame) else: digClosureFrame(mut out, frame)
+    elif copied := facts.copied_closures.get(ty):
+      now out.push(uint8(2))
+      if names.on: digFrameNamed(mut out, names, copied) else: digClosureFrame(mut out, copied)
+    else:
+      now out.push(uint8(0))
+    putBool(mut out, l.waiting.closures.has(literal))
+
+// The closure types that the types in `met` reach, in the order met, each
+// once: a closure type itself, and those in each type's parts (a list's
+// element, a union's members, a struct's type arguments, a closure's
+// parameters and result), its shape's fields (`TypeFacts.shapes`) and a
+// closure's captures, as a layout, a count or a release of a value of the
+// type reads them.
+fn closureTypesOf(facts: TypeFacts, met: Map<int, bool>) -> List<int>:
+  mut out: List<int> = []
+  mut seen = Map<int, bool>()
+  mut stack: List<int> = []
+  for first, _ in met:
+    now stack.push(first)
+    while stack.length() > 0:
+      ty = now stack.pop() ?: break
+      if ty < 0 or seen.has(ty): continue
+      now seen[ty] = true
+      info = facts.env.info(ty)
+      if info.kind == "closure":
+        now out.push(ty)
+        if frame := closureFrameOf(facts, ty):
+          for capture in frame.captures:
+            now stack.push(capture)
+      for part in info.parts:
+        now stack.push(part.ty)
+      if shape := facts.shapes.get(ty):
+        for field in shape.types:
+          now stack.push(field)
+  out
+
+// What G's shape of node `id` past the slots, of no module, leaves out
+// (`digNodeFacts` without `exact`): its line and column, and its text,
+// names and side table's texts as they are; 255 ends it. G holds the
+// node's shape, every entry keyed by it and its owner, so a module's L
+// adds only this for each such node it reaches, three lookups rather than
+// every table's.
+fn digNodeExact(mut out: Bytes, program: Program, id: int, n: Node):
+  putInt(mut out, n.line)
+  putInt(mut out, n.col)
+  digText(mut out, n.text)
+  if names := program.names.get(id):
+    now out.push(uint8(1))
+    digTexts(mut out, names)
+  if more := program.more.get(id):
+    now out.push(uint8(2))
+    digTexts(mut out, more)
+  now out.push(uint8(255))
+
+// The index of the file of `places` that line `line` of the joined program
+// is in, as `placeText` finds it: the last that starts at or before it,
+// or -1. The starts ascend, as the modules' and their files' lines do.
+fn placeIndexOf(places: SourcePlaces, line: int) -> int:
+  starts = places.starts
+  let lo = 0
+  let hi = starts.length()
+  while lo < hi:
+    mid = lo.add(hi, saturate) / 2
+    if (starts.get(mid) ?: 0) <= line: now lo = mid.add(1, saturate) else: now hi = mid
+  lo.sub(1, saturate)
+
+// Whether `places`' first lines ascend, as `placeIndexOf` takes them.
+fn startsAscend(places: SourcePlaces) -> bool:
+  let before = -1
+  for start in places.starts:
+    if start < before: return false
+    now before = start
+  true
+
+// The file `at` of `places` and its first line, which `placeText` reads
+// to render a line in it; for -1, none. Where the nodes' lines are their
+// files' (`in_file`, `fileLine`), the first line is in none of them, so it
+// is left out: `placeText` renders only the line's offset from it.
+fn digPlace(mut out: Bytes, places: SourcePlaces, at: int, in_file: bool = false):
+  if at < 0:
+    digText(mut out, "")
+    putInt(mut out, -1)
+    return
+  digText(mut out, places.files.get(at) ?: "")
+  if not in_file: putInt(mut out, places.starts.get(at) ?: -1)
+
+// A node's shape, as G holds a node past the slots: `digNode` without its
+// line and column, and with a name made from a place by its stem
+// (`placeNameStem`), apart from a program's own text, which it writes as
+// it is (`heldAsWritten`).
+fn digNodeShape(
+  mut out: Bytes
+  n: Node
+  np: NodePlaces = absoluteNodes()
+  reach: CsCtx = exactCs()
+):
+  digText(mut out, n.kind)
+  if heldAsWritten(n.kind): digText(mut out, n.text) else: digName(mut out, n.text)
+  putInt(mut out, n.value)
+  putBytes(mut out, n.data)
+  putNodePlaces(mut out, np, reach, n.kids)
+
+// A name or a side table's text, as G holds it: one made from a place
+// (`$it12_5`) by its stem, and a place (`12:5`, `isLineCol`) by its form
+// alone.
+fn digName(mut out: Bytes, name: str):
+  if isLineCol(name):
+    digText(mut out, "line:col")
+    return
+  digText(mut out, placeNameStem(name) ?: name)
+
+fn digNames(mut out: Bytes, names: List<str>):
+  putInt(mut out, names.length())
+  for name in names:
+    digName(mut out, name)
+
+// A node's names, as `digNodeFacts` writes them: exactly for a module's L
+// (`exact`) or where they are a program's own text (`heldAsWritten`),
+// else each by `digName`.
+fn digNodeNames(mut out: Bytes, kind: str, names: List<str>, exact: bool):
+  if exact or heldAsWritten(kind): digTexts(mut out, names) else: digNames(mut out, names)
+
+// A node's entry in a table keyed by node, `value`, as `digNodeFacts`
+// looks it up: its tag byte, then the value; nothing when it is missing.
+// The caller passes the entry, not the table: a table that a field path
+// such as `facts.declared` names, passed after `mut out`, is a copy that
+// holds a reference (lower.lsc, `pinned`), and the jobs that digest
+// nodes in parallel would each add one to the same count and drop it
+// again, for every node.
+fn digIntAt(mut out: Bytes, value: int | null, tag: int in 1..254):
+  if value is int:
+    now out.push(uint8(tag))
+    putInt(mut out, value)
+
+fn digBoolAt(mut out: Bytes, value: bool | null, tag: int in 1..254):
+  if value is bool:
+    now out.push(uint8(tag))
+    putBool(mut out, value)
+
+// The head of L(M), the local digest of `run`: its module, its slot, its
+// functions' indices and what a job reads of each (`Program.funcs`,
+// `Checked.frames`, `Lowering.bodies`, `TypeFacts.services`). The rest
+// of L(M) is the nodes the run reaches with their entries (`runClosure`),
+// or, under `LSC_LOWER_KEY=slot`, each node of its module's slot
+// (`localParts`, `digNodesFacts`). Its ids and lines are as they
+// are: S0 keeps them where an edit to another module leaves them
+// (modules.lsc, `moduleSlot`).
+//
+// Where not `strict`, its functions by their count, not their indices,
+// and each with its facts (`calleeFacts`), which G held for every
+// function before: a function added before the run moves its indices,
+// and its kept ops are placed where this build has them
+// (lower_jobs.lsc, `JobCallees`).
+fn localDigest(
+  mut out: Bytes
+  l: Lowering
+  program: Program
+  facts: TypeFacts
+  run: ModuleRun
+  strict: bool
+  names: TypeNames = noTypeNames()
+  where: CsCtx = exactCs()
+) -> List<int>:
+  digText(mut out, "run")
+  mut met = Map<int, bool>()
+  putInt(mut out, run.module)
+  if strict:
+    putInt(mut out, run.first)
+    putInt(mut out, run.end)
+  else:
+    putInt(mut out, run.end.sub(run.first, saturate))
+  // Its slot: where it is, or with node places only its size
+  // (`NodePlaces`).
+  np = nodePlacesOf(run, program.linked_nodes, strict)
+  if np.on:
+    putInt(mut out, run.nodes_end.sub(run.nodes, saturate))
+  else:
+    putInt(mut out, run.nodes)
+    putInt(mut out, run.nodes_end)
+  let f = run.first
+  while f < run.end:
+    digFunc(mut out, program.funcs.get(f) ?: break, np, where, l.traces.places)
+    if not strict:
+      if names.on:
+        calleeFactsNamed(mut out, l, f, names, mut met)
+      else:
+        calleeFactsInto(mut out, l, f)
+      if k := facts.kernels.get(f):
+        putBool(mut out, true)
+        digKernel(mut out, k)
+      else:
+        putBool(mut out, false)
+    putInt(mut out, l.checked.frames.get(f) ?: -1)
+    putNodePlace(mut out, np, where, l.bodies.get(f) ?: -1)
+    if s := facts.services.get(f):
+      putBool(mut out, true)
+      digService(mut out, s, names, np, where)
+      for ty in s.types:
+        noteType(mut met, ty)
+    else:
+      putBool(mut out, false)
+    // Which of its `decl`s borrow their field's place, which its callees'
+    // write summaries decide, wherever they are (borrow_fields.lsc).
+    digInts(mut out, borrowedDecls(l, program, f))
+    now f = f.add(1, saturate)
+  // The types the run's own functions' facts name, by what they are
+  // (lower_types_key.lsc).
+  no_types: List<int> = []
+  if not names.on: return no_types
+  types = runReachedTypeIds(facts, met.keys())
+  digReachedTypes(mut out, facts, names, where, types)
+  types
+
+// The nodes under `root` in `nodes`, each with its kids as their offsets
+// from `root` and without its line and column, so the digest of a
+// declaration does not move with its module or with a line added above it:
+// `Env` reads these declarations' shapes (`isFamily`, `fields`,
+// `aliasTarget`), never their places.
+fn digTree(mut out: Bytes, nodes: List<Node>, root: int):
+  mut stack = [root]
+  let count = 0
+  while stack.length() > 0:
+    id = now stack.pop() ?: break
+    n = nodes.get(id) ?: noNode()
+    digText(mut out, n.kind)
+    if heldAsWritten(n.kind): digText(mut out, n.text) else: digName(mut out, n.text)
+    putInt(mut out, n.value)
+    putBytes(mut out, n.data)
+    putInt(mut out, n.kids.length())
+    for kid in n.kids:
+      putInt(mut out, kid.sub(root, saturate))
+      now stack.push(kid)
+    now count = count.add(1, saturate)
+    // A tree is never this large; a cycle would be.
+    if count > nodes.length():
+      break
+
+// A part of G that one task digests: where `first` is -1, its `kind`'s
+// tables (`globalDigest`), else the nodes `first` to `end` after the
+// modules.
+struct GlobalPart:
+  first: int
+  end: int
+  kind: int
+
+// G's parts: the flags, the start and the callees' facts; the tables by
+// type; Env's types; the rest of Env; and the nodes after the modules that
+// belong to no module (`noModuleRanges`, the instances' only where
+// `held`) in stretches of at most 8192.
+fn globalParts(program: Program, spans: ModuleSpans, held: bool = false) -> List<GlobalPart>:
+  mut parts: List<GlobalPart> = []
+  let kind = 0
+  while kind < 4:
+    now parts.push(GlobalPart(first: -1, end: -1, kind: kind))
+    now kind = kind.add(1, saturate)
+  for range in noModuleRanges(program, spans.end, held):
+    (from, to) = range
+    let first = from
+    while first < to:
+      end = first.add(8192, saturate).min(to)
+      now parts.push(GlobalPart(first: first, end: end, kind: -1))
+      now first = end
+  parts
+
+// The runs of nodes from `end`, where the last slot ends, on that no
+// module's section holds (`Program.appended_sections`, in id order): the
+// codecs' and those of any pass that makes nodes for no module's code. G
+// holds these; a module's L, the rest it reaches (`digNodesFacts`). Not
+// the instances' section (`instancesSection`), nor what passes append
+// for the instances' code, unless `held` (`lowerInstancesInG`): an
+// instance is lowered in its own run (lower_instance_runs.lsc), or
+// afresh under `LSC_LOWER_INSTANCE_RUNS=off`, and a module's run reads
+// an instance only as its callee, by name with its facts (`digCallee`),
+// and whole where its nodes reach one of their nodes (`digNodesFacts`).
+// So an edit to a generic's body moves no other module's key.
+fn noModuleRanges(program: Program, end: int, held: bool = false) -> List<(int, int)>:
+  mut out: List<(int, int)> = []
+  let at = end
+  for section in program.appended_sections:
+    if section.module < 0 and (held or section.module != instancesSection()): continue
+    if section.start > at: now out.push((at, section.start))
+    if section.end > at: now at = section.end
+  if program.nodes.length() > at: now out.push((at, program.nodes.length()))
+  out
+
+// G, the global digest: everything a job reads that belongs to no
+// module, once per build (the audit, at the end of this file): the build's
+// flags and the lowering's start state, every function's facts that a
+// caller reads, the checker's types, every per-type table, the closure
+// frames that closure types name, the declarations `Env` reads by node,
+// and every node made after linking for no module's code, with its
+// entries (`noModuleRanges`).
+fn globalDigest(
+  l: Lowering
+  program: Program
+  facts: TypeFacts
+  spans: ModuleSpans
+  part: GlobalPart
+  where: CsCtx
+  strict: bool
+  held: bool
+  names: TypeNames
+  mut marks: List<GMark>
+  // G's first part without its `moved` stretches, as the module keys hold
+  // it (`keptStretchesDigest`); nothing for another part, which they hold
+  // as it is.
+  mut module_part: List<Bytes>
+  presence: KeyPresence = KeyPresence()
+) -> Bytes:
+  mut out = Bytes.withCapacity(262144)
+  if part.first >= 0:
+    // The nodes made after linking for no module's code, each with its
+    // entries: the codecs, and the instances' section only where `held`
+    // (`noModuleRanges`).
+    digText(mut out, "after the modules")
+    _ = digNodesFacts(
+      mut out
+      l
+      program
+      facts
+      part.first
+      part.end
+      false
+      spans.end
+      where
+      where
+      strict
+      held
+      names
+      // The passes' sections by their offsets from the slots' end.
+      if strict:
+        absoluteNodes()
+      else:
+        NodePlaces(on: true, base: spans.end, slot_end: program.nodes.length(), after: spans.end)
+      presence: presence
+    )
+    return hash.sha256(out).finish()
+  // By type, unless `LSC_LOWER_TYPES=ids` or `LSC_LOWER_RELOCATE=off`: each
+  // run holds the types it reaches by what they are (`digReachedTypes`), so
+  // G holds none of the tables by type id and a type interned in one module
+  // moves no other run's key (lower_types_key.lsc).
+  if part.kind == 1:
+    if names.on: digText(mut out, "per type: each run's") else: digPerType(mut out, where, facts)
+    return hash.sha256(out).finish()
+  if part.kind == 2:
+    if names.on:
+      digText(mut out, "env types: each run's")
+    else:
+      digEnvTypes(mut out, where, facts.env)
+    return hash.sha256(out).finish()
+  if part.kind == 3:
+    digEnv(mut out, where, facts.env, names)
+    return hash.sha256(out).finish()
+  now marks.push(GMark(name: "target", at: out.length()))
+  digText(mut out, "flags")
+  digText(mut out, l.target)
+  now marks.push(GMark(name: "budgets", at: out.length()))
+  putInt(mut out, l.budgets.memory)
+  putInt(mut out, l.budgets.stack)
+  putInt(mut out, l.budgets.lower_jobs)
+  // Not `l.budgets.traps` or `l.budgets.symbols`: `--no-traps`,
+  // `--plant-trap` and `--symbols` act on the linked ops, after every
+  // module is lowered (no_traps.lsc). But `--checked-heap` changes the
+  // count operations each function writes, and `--plant-heap-bug`
+  // `main`'s ops (checked_heap.lsc).
+  // `LSC_REUSE_VALUES=off` lowers other ops (lower.lsc,
+  // `reuseValuesWanted`), only where it is set, so every other digest
+  // stays.
+  now marks.push(GMark(name: "switches", at: out.length()))
+  for word in reuseValuesKeyWords(l.budgets.reuse_values):
+    digText(mut out, word)
+  for word in branchValuesKeyWords(l.budgets.branch_values):
+    digText(mut out, word)
+  for word in branchEqualKeyWords(l.budgets.branch_equal):
+    digText(mut out, word)
+  // `LSC_ZERO_AREAS=on` lowers other ops (lower.lsc, `zeroAreasWanted`),
+  // only where it is set, so every other digest stays.
+  for word in zeroAreasKeyWords(l.budgets.zero_areas):
+    digText(mut out, word)
+  // `LSC_APPEND_CHAINS=off` lowers other ops (lower.lsc,
+  // `appendChainsWanted`), only where it is set, so every other digest
+  // stays.
+  for word in appendChainsKeyWords(l.budgets.append_chains):
+    digText(mut out, word)
+  // `LSC_RUNTIME_FIRST=off` makes the heap's helpers read other code
+  // bounds (units.lsc, `runtimeFirstWanted`), only where it is set.
+  for word in runtimeFirstKeyWords(l.budgets.runtime_first):
+    digText(mut out, word)
+  // `LSC_BORROW_FIELDS` other than `on` (lower.lsc, `borrowFieldsWanted`).
+  for word in borrowFieldsKeyWords(l.budgets.borrow_fields):
+    digText(mut out, word)
+  // `LSC_BORROW_ELEMENTS` other than `on` (lower.lsc, `borrowElementsWanted`).
+  for word in borrowElementsKeyWords(l.budgets.borrow_elements):
+    digText(mut out, word)
+  // `LSC_BORROW_CHAINED` other than `on` (lower.lsc, `borrowChainedWanted`).
+  for word in borrowChainedKeyWords(l.budgets.borrow_chained):
+    digText(mut out, word)
+  // `LSC_LOWER_FORMS` other than `off` keeps each part's facts
+  // (lower_forms.lsc), only where it is on, so every other digest stays,
+  // and an entry kept with none is never read where they are checked.
+  if l.budgets.lower_forms != "off":
+    digText(mut out, "lower forms")
+  now marks.push(GMark(name: "heap", at: out.length()))
+  putBool(mut out, l.budgets.heap.on)
+  putBool(mut out, l.budgets.heap.widen)
+  putInt(mut out, l.budgets.heap.seed)
+  digText(mut out, l.budgets.heap.plant)
+  // `--text-offset` moves the texts each function makes (text_offset.lsc),
+  // only where it is given, so every other digest stays.
+  now marks.push(GMark(name: "tests", at: out.length()))
+  if l.budgets.text_offset != 0:
+    digText(mut out, "text offset")
+    putInt(mut out, l.budgets.text_offset)
+  // The test-only `--test-resolver`, which sets two of the resolver unit's
+  // constants (lower_io.lsc, `takeTestResolver`), only where it is given,
+  // so every other digest stays.
+  if l.budgets.dns_port != 0:
+    digText(mut out, "test resolver")
+    digText(mut out, l.budgets.resolv_conf)
+    putInt(mut out, l.budgets.dns_port)
+  // The test-only `--test-clock-hook`, which sets the runtime's test hooks'
+  // setting (lower_io.lsc, `settingValue`), only where it is given, so
+  // every other digest stays.
+  if l.budgets.clock_hook:
+    digText(mut out, "clock hook")
+  // `strict` (`LSC_LOWER_RELOCATE=off`) holds every function's index, as
+  // before a kept run's callees could move; else none: a kept run is
+  // placed where this build has its callees (lower_jobs.lsc,
+  // `JobCallees`), its key holds its nodes' callees by name with their
+  // facts (`digCallee`), and the read checks the rest
+  // (`relocateRefusal`).
+  now marks.push(GMark(name: "helpers and types", at: out.length()))
+  if strict: putInt(mut out, l.helpers)
+  // Types by what they are (lower_types_key.lsc), or by id.
+  if names.on:
+    digText(mut out, "types by name")
+  now marks.push(GMark(name: "frees", at: out.length()))
+  putBool(mut out, l.frees)
+  now marks.push(GMark(name: "carried", at: out.length()))
+  putBool(mut out, l.carried)
+  now marks.push(GMark(name: "runtime unit", at: out.length()))
+  putBool(mut out, program.runtime_unit)
+  now marks.push(GMark(name: "prod", at: out.length()))
+  putBool(mut out, program.prod)
+  now marks.push(GMark(name: "fix", at: out.length()))
+  putBool(mut out, program.fix)
+  putBool(mut out, program.fix_bridge)
+  now marks.push(GMark(name: "splits memory", at: out.length()))
+  putBool(mut out, splitsMemory(program))
+  // `env` is a value only where the program makes an `env.with`
+  // (lower_io.lsc, `envValues`): its mark goes in only then, so every
+  // other digest stays.
+  now marks.push(GMark(name: "env values", at: out.length()))
+  values = envValues(program)
+  if values == 1: digText(mut out, "env values")
+  // a `log.into`'s `log` values, which no digest without one holds.
+  if values > 1:
+    digText(mut out, f'env values ${values}')
+  // `--grant`: `main`'s links (lower_io.lsc, `grantLinks`), and
+  // whether every function carries capability values (`l.carried`), only
+  // where there are some, so every other digest stays.
+  now marks.push(GMark(name: "grants", at: out.length()))
+  if program.launch_grants.length() > 0:
+    digText(mut out, "launch grants")
+    putInt(mut out, program.launch_grants.length())
+    for grant in program.launch_grants:
+      digText(mut out, grant.capability)
+      putBool(mut out, grant.text is str)
+      digText(mut out, grant.text ?: "")
+      putInt(mut out, grant.port)
+  now marks.push(GMark(name: "exports", at: out.length()))
+  if strict:
+    digTextMap(mut out, l.exports)
+    digTextMap(mut out, l.functions)
+    putInt(mut out, program.funcs.length())
+  else:
+    // The runtime's exports by name: a lowering asks for one by name and
+    // takes another path where it is missing (lower.lsc, `printExport`).
+    putInt(mut out, l.exports.length())
+    for name, _ in l.exports:
+      digText(mut out, name)
+  now marks.push(GMark(name: "labels", at: out.length()))
+  digText(mut out, "start")
+  putInt(mut out, l.labels)
+  now marks.push(GMark(name: "data", at: out.length()))
+  putByteLists(mut out, l.data)
+  now marks.push(GMark(name: "tls", at: out.length()))
+  putByteLists(mut out, l.tls)
+  now marks.push(GMark(name: "named", at: out.length()))
+  digTextMap(mut out, l.named)
+  now marks.push(GMark(name: "threads", at: out.length()))
+  digTextMap(mut out, l.threads)
+  now marks.push(GMark(name: "made", at: out.length()))
+  putInt(mut out, l.made.length())
+  for m in l.made:
+    digText(mut out, m.kind)
+    if names.on and madeTypeKind(m.kind):
+      putType(mut out, names, m.ty)
+      putType(mut out, names, m.of)
+    else:
+      putInt(mut out, m.ty)
+      putInt(mut out, m.of)
+    putInt(mut out, m.entry)
+  now marks.push(GMark(name: "traces", at: out.length()))
+  digTexts(mut out, l.traces.texts)
+  digTextMap(mut out, l.traces.ids)
+  now marks.push(GMark(name: "kinds", at: out.length()))
+  putInt(mut out, l.whole.length())
+  putInt(mut out, l.suspended.length())
+  putInt(mut out, l.passed.length())
+  putInt(mut out, l.tasked.length())
+  now marks.push(GMark(name: "waiting", at: out.length()))
+  digText(mut out, "waiting")
+  // Whether each function waits is its callers' (`calleeFacts`); but
+  // whether any does, which every function reads (lower_cancel.lsc,
+  // `unwinds`), and whether `main` does, which its root reads (lower.lsc,
+  // `stopped`), are every run's. Whether any function waits stays in G
+  // under the module keys (`LSC_MODULE_KEYS`): every function on the typed
+  // path reads it, and it moves only where a program goes from no code
+  // that waits to some, as a program flag would.
+  if strict:
+    digIntSet(mut out, l.waiting.functions)
+  else:
+    putBool(mut out, l.waiting.functions.length() > 0)
+  // Whether `main` waits leaves G under the module keys for `main`'s run
+  // (`moduleRunKey`); its reader is the root lowered after the runs
+  // (lower.lsc, `stopped`).
+  now marks.push(GMark(name: "main waits", at: out.length(), moved: true))
+  if not strict: putBool(mut out, l.waiting.functions.has(l.functions.get("main") ?: -1))
+  // Of the closure literals that wait, only whether there are any, which
+  // every function reads (lower_cancel.lsc, `unwinds`): each reader of a
+  // closure type holds whether its literal waits (`digReachedClosures`),
+  // and each module's L its own literals' (`digNodeFacts`). It stays in
+  // G under the module keys, as whether any function waits does.
+  now marks.push(GMark(name: "closures wait", at: out.length()))
+  putBool(mut out, l.waiting.closures.length() > 0)
+  // The names of the functions that wait, and whether a generator's code
+  // can, which an interface's call and a resume read by name
+  // (lower_cancel.lsc, `WaitReads`). Under the module keys they leave G:
+  // each run holds what it reads of them (`digWaitReads`).
+  now marks.push(GMark(name: "waiting names", at: out.length(), moved: true))
+  digTexts(mut out, l.waiting.names)
+  now marks.push(GMark(name: "generators", at: out.length(), moved: true))
+  putBool(mut out, l.waiting.generators)
+  // Not `l.traces.places`, every file's first line: a job renders only
+  // the lines of the nodes it lowers, so each node's file and first line
+  // are in its module's L (`digNodesFacts`), and a line added to one
+  // module's file moves no other module's key.
+  now marks.push(GMark(name: "builtins", at: out.length()))
+  digText(mut out, "traces")
+  if strict: putInt(mut out, l.traces.owners.length())
+  // The builtin functions by index, but where not `strict` by name, as
+  // each node's callee is (`digCallee`), whose name says whether it is one
+  // (lower_traces.lsc, `builtinPrefix`).
+  if strict:
+    digIntSet(mut out, l.traces.builtin)
+  else:
+    putInt(mut out, l.traces.builtin.length())
+    for f, _ in l.traces.builtin:
+      if func := program.funcs.get(f): digText(mut out, func.name) else: digText(mut out, "")
+  now marks.push(GMark(name: "callees", at: out.length()))
+  digText(mut out, "callees")
+  let f = 0
+  while strict and f < program.funcs.length():
+    putInt(mut out, l.returns.get(f) ?: -1)
+    digInts(mut out, l.params.get(f) ?: [])
+    digBools(mut out, l.takes.get(f) ?: [])
+    digBools(mut out, l.owns.get(f) ?: [])
+    digTexts(mut out, l.carries.get(f) ?: [])
+    digTexts(mut out, l.holds.get(f) ?: [])
+    if k := facts.kernels.get(f):
+      putBool(mut out, true)
+      digKernel(mut out, k)
+    else:
+      putBool(mut out, false)
+    now f = f.add(1, saturate)
+  // The checked signatures and whether the program looks inside an
+  // interface value, which an interface value's table reads
+  // (lower_interfaces.lsc, `heldTargets`, `markerEntry`).
+  now marks.push(GMark(name: "sigs", at: out.length()))
+  digText(mut out, "sigs")
+  putBool(mut out, facts.looks_inside)
+  if strict: putInt(mut out, facts.sigs.length())
+  for name, sig in facts.sigs:
+    // A plain function's signature is its callers' (`digCallee`); a
+    // method's stays, as an interface value's table reads it for every
+    // method of a type, called or not; and `main`'s, which the report of
+    // the error it returns reads (lower_show.lsc, `printsMap`). A plain
+    // generic's instance is a plain function too, though its name's type
+    // arguments may hold a `.` (`gen::firstOf<5@0.0:...>`, instances.lsc,
+    // `instanceName`): unless `held`, only a `.` outside them makes a
+    // method (`namesMethod`), so a new instance moves no other run's key.
+    plain = if held: not name.contains(".") else: not namesMethod(name)
+    // Nor one that `--reached-only` left out (`Program.reach_dropped`),
+    // which no run calls: else every edit to the reached set, or to a
+    // signature left out, moved every run's key.
+    lowered = l.functions.has(name) or program.reach_dropped.has(name)
+    if not strict and lowered and plain and name != "main": continue
+    digText(mut out, name)
+    if names.on: digSigNamed(mut out, names, where, sig) else: digSig(mut out, where, sig)
+  // The slots' end and the program's node count, as they are only where
+  // node ids are (`strict`); else the count past the slots alone, which
+  // an edit that grows a module past its slot's spare room moves not.
+  // Under the module keys the count leaves G: each node past the slots
+  // that a run reaches is in its outer part by its offset, and a key that
+  // writes ids is no module key (`moduleRunKey`).
+  now marks.push(GMark(name: "ends", at: out.length(), moved: true))
+  if strict:
+    putInt(mut out, spans.end)
+    putInt(mut out, program.nodes.length())
+  else:
+    putInt(mut out, program.nodes.length().sub(spans.end, saturate))
+  markDigests(out, mut marks)
+  now module_part.push(keptStretchesDigest(out, marks))
+  hash.sha256(out).finish()
+
+// Gives each of `marks` the first four bytes of the digest of its stretch
+// of `out`, from its start to the next one's, or to the end.
+fn markDigests(out: Bytes, mut marks: List<GMark>):
+  let at = 0
+  while at < marks.length():
+    mark = marks.get(at) ?: break
+    next = marks.get(at.add(1, saturate))
+    end = if next is GMark: next.at else: out.length()
+    piece = out.slice(mark.at, end) ?: Bytes.withCapacity(0)
+    digest = hash.sha256(piece).finish()
+    now marks[at] = GMark(...mark, digest: (digest.slice(0, 4) ?: digest).hex())
+    now at = at.add(1, saturate)
+
+// The digest of `out` without the stretches of `marks` that are `moved`:
+// G's first part as the module keys hold it (`LSC_MODULE_KEYS`).
+fn keptStretchesDigest(out: Bytes, marks: List<GMark>) -> Bytes:
+  mut kept = Bytes.withCapacity(out.length())
+  let from = 0
+  let at = 0
+  while at < marks.length():
+    mark = marks.get(at) ?: break
+    next = marks.get(at.add(1, saturate))
+    end = if next is GMark: next.at else: out.length()
+    if mark.moved:
+      putBytes(mut kept, out.slice(from, mark.at) ?: Bytes.withCapacity(0))
+      now from = end
+    now at = at.add(1, saturate)
+  putBytes(mut kept, out.slice(from, out.length()) ?: Bytes.withCapacity(0))
+  hash.sha256(kept).finish()
+
+// Whether `name` is a method's, `T.m` or `Box<int>.get`: a `.` outside
+// its type arguments' `<` and `>`, where a plain generic's instance may
+// hold one (instances.lsc, `instanceName`, its arguments' ranges).
+fn namesMethod(name: str) -> bool:
+  let depth = 0
+  for b in name.bytes():
+    if b == uint8(60):
+      now depth = depth.add(1, saturate)
+    elif b == uint8(62):
+      now depth = depth.sub(1, saturate)
+    elif b == uint8(46) and depth <= 0:
+      return true
+  false
+
+// G's tables by type: each type's shape, `==` and interface table. Not
+// the frames of closure types, which a caller in another module reads
+// (lower_closures.lsc, `frameOfClosure`, `capturesAny`; lower_cancel.lsc,
+// `closureWaits`), nor those of the copies in block calls' regions, by
+// type (bind.lsc, `bindClosure`): each run whose nodes reach a closure
+// type holds its frame (`digReachedClosures`).
+fn digPerType(mut out: Bytes, where: CsCtx, facts: TypeFacts):
+  digText(mut out, "per type")
+  putInt(mut out, facts.shapes.length())
+  for ty, shape in facts.shapes:
+    putInt(mut out, ty)
+    putInt(mut out, shape.layout.size)
+    putInt(mut out, shape.layout.align)
+    digTexts(mut out, shape.names)
+    digInts(mut out, shape.types)
+    digInts(mut out, shape.offsets)
+    putInt(mut out, shape.trace)
+  digIntSet(mut out, facts.equals)
+  putInt(mut out, facts.interfaces.length())
+  for ty, table in facts.interfaces:
+    putInt(mut out, ty)
+    digFields(mut out, where, table.fields)
+    digTexts(mut out, table.methods)
+    putInt(mut out, table.sigs.length())
+    for sig in table.sigs:
+      digSig(mut out, where, sig)
+
+// Env's types (`TypeInfo`), the first part of what a job reads of it.
+fn digEnvTypes(mut out: Bytes, where: CsCtx, env: Env):
+  digText(mut out, "env types")
+  putInt(mut out, env.types.length())
+  for t in env.types:
+    digTypeInfo(mut out, where, t)
+
+// The rest of what a job reads of the checker's `Env`: every table by type
+// or name (its types are `digEnvTypes`'s), and the declarations it reads by
+// node (`isFamily`, an interface's `fields`, `aliasTarget`), each as a tree
+// that does not move with its module (`digTree`).
+fn digEnv(mut out: Bytes, where: CsCtx, env: Env, names: TypeNames = noTypeNames()):
+  digText(mut out, "env")
+  // Each type's kind, by id: unless `LSC_LOWER_TYPES=ids` or
+  // `LSC_LOWER_RELOCATE=off`, each run holds the kinds of the types it
+  // reaches (`digReachedTypes`, by name).
+  if not names.on:
+    digTexts(mut out, env.kinds)
+  // Not `interned`'s keys: each is its type's (`Env.addType`,
+  // `csInternKey`), which `digEnvTypes` holds with its closure's literal by
+  // its module; a key holds that literal's node id (`typeKey`), so a
+  // statement above a closure moved G. The check's digest leaves them out
+  // too (`csPutEnv`). Unless `LSC_LOWER_TYPES=ids` or
+  // `LSC_LOWER_RELOCATE=off`, not even its values: each is a type's id,
+  // which each run holds by name where it reaches the type.
+  if not names.on:
+    putInt(mut out, env.interned.length())
+    for _, v in env.interned:
+      putInt(mut out, v)
+  // The declarations: unless `LSC_LOWER_TYPES=ids` or
+  // `LSC_LOWER_RELOCATE=off`, each run holds the declaration of each type it
+  // reaches, by name (lower_types_key.lsc, `digDefinition`), so a field
+  // added to a struct moves only those runs.
+  if not names.on:
+    putInt(mut out, env.definitions.length())
+    // Not each definition's line and column: only the checker's messages
+    // read them.
+    for d in env.definitions:
+      digText(mut out, d.name)
+      digTexts(mut out, d.params)
+      digFields(mut out, where, d.fields)
+    digTextMap(mut out, env.definition_at)
+  digTexts(mut out, env.interfaces)
+  digTextLists(mut out, env.implementations)
+  // F4a: each struct's implemented interface instances, and whether any
+  // interface takes type parameters; `invariant_params` follows from the
+  // definitions: G's with `LSC_LOWER_TYPES=ids`, else each run's
+  // (`digDefinition`).
+  putInt(mut out, env.implemented.length())
+  for name, instances in env.implemented:
+    digText(mut out, name)
+    if names.on: putTypes(mut out, names, instances) else: digInts(mut out, instances)
+  digBools(mut out, [env.generic_interfaces])
+  putInt(mut out, env.iterator_items.length())
+  for name, items in env.iterator_items:
+    digText(mut out, name)
+    if names.on:
+      digDeclaredsNamed(mut out, names, where, items)
+    else:
+      digDeclareds(mut out, where, items)
+  digTextLists(mut out, env.derived)
+  digTexts(mut out, env.services)
+  digTexts(mut out, env.errors)
+  digTexts(mut out, env.builtin_errors)
+  // By type: unless `LSC_LOWER_TYPES=ids` or `LSC_LOWER_RELOCATE=off`, each
+  // run's, by name, at each struct it reaches (`digTypeFacts`).
+  if not names.on:
+    putInt(mut out, env.field_cache.length())
+    for ty, fields in env.field_cache:
+      putInt(mut out, ty)
+      digFields(mut out, where, fields)
+  // Not the checker's seven memos of walks over a type's graph
+  // (`stored_types` to `plain_types`): each holds an answer that follows
+  // from the types and the definitions above, and only the checker reads
+  // them (typer_expressions.lsc, `expr`, `requireMapKeys`;
+  // typer_program.lsc, `holdsTask`, `holdsSeq`, `storageType`;
+  // typer_names.lsc, `plainOnce`), never a job. They fill in the order
+  // the checker asks, so a statement above a closure, which asks the same
+  // questions in another order, moved G.
+  m = env.measures
+  digTextPairs(mut out, m.shown)
+  putInt(mut out, m.products.length())
+  for name, powers in m.products:
+    digText(mut out, name)
+    putInt(mut out, powers.length())
+    for p in powers:
+      digText(mut out, p.base)
+      putInt(mut out, p.power)
+  digTextPairs(mut out, m.by_key)
+  digTextPairs(mut out, m.dimensions)
+  putInt(mut out, m.sizes.length())
+  for name, size in m.sizes:
+    digText(mut out, name)
+    digText(mut out, size.text())
+  digTextMap(mut out, m.places)
+  putInt(mut out, env.cases.length())
+  for name, c in env.cases:
+    digText(mut out, name)
+    digText(mut out, c.owner)
+    digText(mut out, c.holder)
+    digTexts(mut out, c.names)
+  putBool(mut out, env.casts)
+  putBool(mut out, env.program.runtime_unit)
+  // The interfaces' and the aliases' declarations, which `Env` reads by
+  // node from the checker's program (types.lsc, `isFamily`, `fields`,
+  // `resolveInner`, `aliasTarget`), by name.
+  putInt(mut out, env.interface_nodes.length())
+  for name, node in env.interface_nodes:
+    digText(mut out, name)
+    digTree(mut out, env.program.nodes, node)
+  putInt(mut out, env.aliases.length())
+  for name, node in env.aliases:
+    digText(mut out, name)
+    digTree(mut out, env.program.nodes, node)
+
+fn digTextPairs(mut out: Bytes, items: Map<str, str>):
+  putInt(mut out, items.length())
+  for k, v in items:
+    digText(mut out, k)
+    digText(mut out, v)
+
+// A stretch of `Program.funcs` that one job lowers: run `run` of
+// `LowerReuse.runs`, or, where `run` is -1, functions in no module's run
+// (the instances, and any function whose nodes span two modules,
+// `funcModule`), lowered afresh in every build.
+struct Stretch:
+  first: int
+  end: int
+  run: int
+
+// `program`'s functions as stretches, in order: each of `runs`, and the
+// functions between them in pieces of at most `piece` functions.
+fn stretchesOf(program: Program, runs: List<ModuleRun>, piece: int) -> List<Stretch>:
+  stretchesIn(program.funcs.length(), runs, piece)
+
+// `stretchesOf` for a program of `total` functions.
+fn stretchesIn(total: int, runs: List<ModuleRun>, piece: int) -> List<Stretch>:
+  mut out: List<Stretch> = []
+  let at = 0
+  let r = 0
+  while at < total:
+    next = runs.get(r)
+    if next is ModuleRun and next.first == at:
+      now out.push(Stretch(first: next.first, end: next.end, run: r))
+      now at = next.end
+      now r = r.add(1, saturate)
+      continue
+    let end = total
+    if next is ModuleRun: now end = next.first
+    if end.sub(at, saturate) > piece: now end = at.add(piece, saturate)
+    if end <= at: now end = at.add(1, saturate)
+    now out.push(Stretch(first: at, end: end, run: -1))
+    now at = end
+  out
+
+// The most pieces the functions in no run are cut into: the instances,
+// where `LSC_LOWER_INSTANCE_RUNS=off` or keys write types or callees by id;
+// else only the few left in no run. Each job takes counts of the shared
+// `Env` and `TypeFacts` as it lowers, so more jobs side by side cost CPU:
+// on T2C, 16 pieces cost about 5 s of user CPU over one, and 8 about 1.4 s
+// less than 16, with the same lower time on 8 CPUs.
+fn instancePieces() -> int:
+  8
+
+// How many pieces of the instances `lowerReusing` makes with `jobs` jobs:
+// no more than `instancePieces()`.
+fn instanceJobs(jobs: int) -> int:
+  if jobs > instancePieces(): return instancePieces()
+  jobs
+
+// The most functions in one stretch of the instances that `lowerReusing`
+// cuts, with `jobs` jobs: `freePiece` at `instanceJobs(jobs)`.
+fn instancePiece(total: int, runs: List<ModuleRun>, jobs: int) -> int:
+  freePiece(total, runs, instanceJobs(jobs))
+
+// The most functions in one stretch of the functions in no run (the instances, where
+// `LSC_LOWER_INSTANCE_RUNS=off` or keys write types or callees by id; else only the few left in no
+// run), for a program of `total` functions in `runs` and `jobs` jobs: about `jobs` pieces of their
+// own count, not of the program's. By the program's count (25,689 / 16 on T2C) every instance fell
+// in one stretch, which one task lowered alone for about 1.6 s while the other workers waited.
+fn freePiece(total: int, runs: List<ModuleRun>, jobs: int) -> int:
+  let free = total
+  for run in runs:
+    now free = free.sub(run.end.sub(run.first, saturate), saturate)
+  let piece = free
+  if jobs > 1: now piece = free.add(jobs.sub(1, saturate), saturate) / jobs
+  if piece < 1: now piece = 1
+  piece
+
+// The program's own functions lowered into `l` and `parts`, as
+// `lowerJobs` lowers them, with each of `reuse.runs` a job of its own:
+// its kept `JobDone` where `reuse.kept` has one whole that it can place
+// here (`reuseFor` leaves out one `relocateRefusal` refused), else lowered from
+// `l` as the stage began, each in a task of its own, as are the pieces of
+// the functions in no run. The `JobDone`s merge in order (`mergeJob`), as
+// any split's do, so the ops are the serial walk's. What each run lowered
+// afresh is given back, by run, to keep; null for one taken from the
+// cache.
+fn lowerReusing[task](
+  mut l: Lowering
+  mut parts: List<OpsPart>
+  program: Program
+  facts: TypeFacts
+  reuse: LowerReuse
+  jobs: int
+) -> List<JobDone | null> | codegen.CodegenError:
+  stretches = stretchesOf(
+    program
+    reuse.runs
+    instancePiece(program.funcs.length(), reuse.runs, jobs)
+  )
+  start = stageStart(l)
+  base = l
+  // Each stretch's kept `JobDone`, or a task that lowers it.
+  mut kept: List<JobDone | null> = []
+  let missed = 0
+  for s in stretches:
+    let found: JobDone | null = null
+    if s.run >= 0:
+      if done := reuse.kept.get(s.run) ?: null:
+        if done.parts.length() == s.end.sub(s.first, saturate): now found = done
+    now kept.push(found)
+    if found == null: now missed = missed.add(1, saturate)
+  // Every job retains and releases the buffers `facts` holds, and 8 to 16
+  // workers contending on their count words cost seconds of CPU on a
+  // large program (T2C). So before more than one job starts, they become
+  // static, and retain and release skip them (keep_static.lsc, which says
+  // why it is a builtin and not a `mem` operation). The mark is safe while
+  // other threads touch the same counts: this function holds `facts`, the
+  // same buffers as `l.facts`, for the whole walk, so no count reaches 0
+  // during it; a retain after a buffer's store keeps both static bits, a
+  // retain or release before it is overwritten, and a release after it
+  // leaves a huge count that is never freed (a leak of a value meant to
+  // live, never a free). A marked buffer is never freed, and a later write
+  // under it copies first. `LSC_KEEP_FACTS_STATIC=off` is the kill switch.
+  if reuse.keep_static and missed > 1:
+    lsc2KeepStatic(facts)
+  mut handles: List<Task<JobDone | codegen.CodegenError>> = []
+  let at_kept = 0
+  for s in stretches:
+    if (kept.get(at_kept) ?: null) == null:
+      job = LowerJob(first: s.first, end: s.end, made: false, wave: 0)
+      now handles.push(task lowerJob(base, program, facts, job, start))
+    now at_kept = at_kept.add(1, saturate)
+  lowered <= handles
+  // A failure fails the stage: the first, in order.
+  for one in lowered:
+    if one is codegen.CodegenError: return one
+  // `verify`'s guard: each run lowered again with only the types its key
+  // holds gives the same code, or the build fails naming the run.
+  if reuse.reach.length() > 0:
+    guarded <= guardedRuns(base, program, facts, reuse, stretches, kept, lowered, start)
+    if failed := guarded: return failed
+  mut fresh: List<JobDone | null> = []
+  for _ in reuse.runs:
+    now fresh.push(null)
+  let at = 0
+  let i = 0
+  for s in stretches:
+    let done: JobDone | null = kept.get(i) ?: null
+    if done == null:
+      one = lowered.get(at) ?: return codegen.missing("a lowered stretch")
+      now at = at.add(1, saturate)
+      if one is JobDone:
+        now done = one
+        j = s.run
+        if j >= 0 and j < fresh.length(): now fresh[j] = one
+    took = done ?: return codegen.missing("a lowered stretch")
+    mergeJob(mut l, mut parts, took, start, program.funcs.length())
+    now i = i.add(1, saturate)
+  fresh
+
+// `verify`'s guard on the key's types (lower_types_key.lsc): each run in
+// `stretches` lowered afresh (`lowered`, in order, as `lowerReusing` gives
+// them), lowered again with only the types `reuse.reach` gives it
+// (`unreachedFacts`), in a task each. A run that then fails, or lowers
+// other code, reads a type its key does not hold: an error names the run
+// and what it says, so a stale read is loud even where the bytes would
+// match today. Null where every run matches.
+fn guardedRuns[task](
+  base: Lowering
+  program: Program
+  facts: TypeFacts
+  reuse: LowerReuse
+  stretches: List<Stretch>
+  kept: List<JobDone | null>
+  lowered: List<JobDone | codegen.CodegenError>
+  start: StageStart
+) -> codegen.CodegenError | null:
+  builtins = lsc2TypeCount()
+  mut handles: List<Task<JobDone | codegen.CodegenError>> = []
+  mut checked: List<(int, int)> = []
+  let at = 0
+  let i = 0
+  for s in stretches:
+    if (kept.get(i) ?: null) == null:
+      if s.run >= 0:
+        if reach := reuse.reach.get(s.run):
+          only = unreachedFacts(facts, reach, builtins)
+          job = LowerJob(first: s.first, end: s.end, made: false, wave: 0)
+          now handles.push(task lowerJob(Lowering(...base, facts: only), program, only, job, start))
+          now checked.push((at, s.first))
+      now at = at.add(1, saturate)
+    now i = i.add(1, saturate)
+  again <= handles
+  let k = 0
+  for pair in checked:
+    (index, first) = pair
+    let fname = ""
+    if func := program.funcs.get(first): now fname = func.name
+    name = moduleNameOf(fname)
+    one = again.get(k) ?: break
+    now k = k.add(1, saturate)
+    fresh = lowered.get(index) ?: continue
+    if fresh is codegen.CodegenError: continue
+    if failed := guardVerdict(name, fresh, one): return failed
+  null
+
+// `guardedRuns`' verdict on the run of module `name`: its fresh lowering
+// `fresh`, and `again`, lowered with only its key's types. Null where they
+// agree; else the error that fails the build, naming the module.
+fn guardVerdict(
+  name: str
+  fresh: JobDone
+  again: JobDone | codegen.CodegenError
+) -> codegen.CodegenError | null:
+  if again is codegen.CodegenError:
+    return codegen.CodegenError(
+      message: f'${keyGuardPrefix()} that the module `${name}` reads (LSC_LOWER_CACHE=verify, types by name): lowered with only its key\'s types, it fails: ${again.message}'
+    )
+  if encodeJobDone(again) != encodeJobDone(fresh):
+    return codegen.CodegenError(
+      message: f'${keyGuardPrefix()} that the module `${name}` reads (LSC_LOWER_CACHE=verify, types by name): lowered with only its key\'s types, it gives other code: ${keptDifference(encodeJobDone(again), fresh)}'
+    )
+  null
+
+// How `LSC_LOWER_CACHE` asks a build to use the lowering cache: "off" builds without it, "verify"
+// lowers every module afresh too and fails the build where a kept entry differs, and "on", or
+// nothing, uses it. Any other value is refused by `main` before any work (lsc_switches.lsc), so a
+// misspelt `verify` never builds unchecked. Both "off" and "verify" skip the build cache's lookup
+// of the executable, which a build with the cache may have made, so the build reaches the
+// lowering; "off" skips its store too (build_cache.lsc, `cachedBuild`). `LSC_BUILD_CACHE=off`
+// turns this cache off with the rest, and the value is still checked.
+fn lowerCacheMode[env]() -> str:
+  mode = lscSwitchMode("LSC_LOWER_CACHE")
+  if mode == "": "on" else: mode
+
+// Whether the lowering cache's G holds the instances' nodes, and what passes append
+// for their code, as before the cache held them: `LSC_LOWER_INSTANCES_IN_G=on`, the
+// kill switch, holds them; off, or nothing, leaves them out (`noModuleRanges`), so an
+// edit to a generic's body keeps the other modules' runs. Any other value is refused
+// by `main` before any work (lsc_switches.lsc). The two modes' G differ, so neither
+// reads the other's entries.
+fn lowerInstancesInG[env]() -> bool:
+  instancesInGMode(lscSwitchMode("LSC_LOWER_INSTANCES_IN_G"))
+
+// `LSC_LOWER_INSTANCES_IN_G`'s value `mode` as `lowerInstancesInG` reads
+// it.
+fn instancesInGMode(mode: str) -> bool:
+  mode == "on"
+
+// Whether the lowering cache writes each type by what it is, not by its
+// id (lower_types_key.lsc): `names`, or nothing, does, so an edit that
+// interns a type keeps the runs that don't reach it, and a kept run's type
+// ids are placed where this build has the same types (`placedTypes`);
+// `LSC_LOWER_TYPES=ids`, the kill switch, writes ids, as before;
+// `LSC_LOWER_RELOCATE=off` writes ids too (`lowerRunKeys`). Any other value
+// is refused by `main` before any work (lsc_switches.lsc).
+fn lowerTypesByName[env]() -> bool:
+  typesMode(lscSwitchMode("LSC_LOWER_TYPES"))
+
+// `LSC_LOWER_TYPES`'s value `mode` as `lowerTypesByName` reads it.
+fn typesMode(mode: str) -> bool:
+  mode != "ids"
+
+// Whether the generic instances get lowering runs of their own
+// (lower_instance_runs.lsc): `on`, or nothing, does; `off`, the kill
+// switch, lowers them afresh in every build, as before. Any other value is
+// refused by `main` before any work (lsc_switches.lsc).
+fn lowerInstanceRuns[env]() -> bool:
+  instanceRunsMode(lscSwitchMode("LSC_LOWER_INSTANCE_RUNS"))
+
+// `LSC_LOWER_INSTANCE_RUNS`'s value `mode` as `lowerInstanceRuns` reads it.
+fn instanceRunsMode(mode: str) -> bool:
+  mode != "off"
+
+// Whether a lowering run's key holds what its functions reach, and a
+// module's runs are cut at its files (the edit-build work of Nov 27):
+// `reach`, or nothing, does; `LSC_LOWER_KEY=slot`, the kill switch, keys
+// each run by its module's whole slot and cuts no run at a file, as
+// before. Any other value is refused by `main` before any work
+// (lsc_switches.lsc). Both modes lower the same ops; their keys differ.
+fn lowerKeyReach[env]() -> bool:
+  keyMode(lscSwitchMode("LSC_LOWER_KEY"))
+
+// `LSC_LOWER_KEY`'s value `mode` as `lowerKeyReach` reads it.
+fn keyMode(mode: str) -> bool:
+  mode != "slot"
+
+// Whether a kept run's callees are placed where this build has them
+// (lower_jobs.lsc, `JobCallees`): on, or nothing, places them;
+// `LSC_LOWER_RELOCATE=off`, the kill switch, merges a kept run's indices as they
+// are, as before. Any other value is refused by `main` before any work
+// (lsc_switches.lsc), so a misspelt `off` never leaves it on. With the switch on,
+// the keys hold no function's index (`globalDigest`); off keys every index, as
+// before this step (`strict`), so the two modes never read each other's entries.
+fn lowerRelocate[env]() -> bool:
+  relocateMode(lscSwitchMode("LSC_LOWER_RELOCATE"))
+
+// `LSC_LOWER_RELOCATE`'s value `mode` as `lowerRelocate` reads it.
+fn relocateMode(mode: str) -> bool:
+  mode != "off"
+
+// A kept entry's `JobDone` as a build reads it: with its callees where
+// `relocate` is on, else without them, so it merges as it was lowered.
+fn keptFor(done: JobDone | null, relocate: bool) -> JobDone | null:
+  d = done ?: return null
+  if relocate: return d
+  JobDone(...d, callees: null)
+
+// A kept run as the lowering `l` takes it (`keptFor`), or none where it
+// can't be placed there, with why (`relocateRefusal`).
+struct GatedRun:
+  done: JobDone | null
+  refused: str
+
+// With `relocate` on, the key holds no function's index (`globalDigest`),
+// so a kept run with no callees, whose indices could have moved (one of
+// whose callees' names leads to another function, `jobCalleesOf`), is
+// lowered again too.
+fn gateKept(
+  l: Lowering
+  done: JobDone | null
+  relocate: bool
+  walk: List<int> = []
+  at: List<int> = []
+) -> GatedRun:
+  found = keptFor(done, relocate) ?: return GatedRun(done: null, refused: "")
+  // An instance run's node ids where this build's walk has them, and a
+  // module run's where this build has its slot (lower_instance_runs.lsc).
+  walked = placedNodes(found, walk)
+  if walked is str: return GatedRun(done: null, refused: walked)
+  slotted = placedSlot(walked, at)
+  if slotted is str: return GatedRun(done: null, refused: slotted)
+  kept = slotted
+  // Its type ids where this build has the same types (lower_types_key.lsc).
+  typed = placedTypes(kept, l.type_names)
+  if typed is str: return GatedRun(done: null, refused: typed)
+  d = typed
+  if relocate and d.callees == null: return GatedRun(done: null, refused: "it kept no callees")
+  why = relocateRefusal(l, d, stageStart(l))
+  if why != "": return GatedRun(done: null, refused: why)
+  GatedRun(done: d, refused: "")
+
+// `program`'s module spans (`ModuleSpans`): S0's bases, and the end of
+// the last module's slot.
+fn moduleSpansOf(program: Program) -> ModuleSpans:
+  ModuleSpans(bases: program.module_bases, end: program.linked_nodes)
+
+// What `cachedLowerPlanned` takes from the lowering cache: the reuse for
+// the lowering and the start its keys were made from; whether each run's
+// entry was read and decoded whole; under `verify`, each such entry's
+// bytes, or null, which `keepRuns` compares; and each run's module's
+// name, as the log gives it. Outside `verify` no bytes are kept: holding
+// every entry's through the lowering took about 30 MB more on a large program.
+struct Reusing:
+  reuse: LowerReuse
+  start: LoweringStart | null
+  had: List<bool>
+  entries: List<Bytes | null>
+  names: List<str>
+  // Each run's walk, an instance run's, which its fresh entry keeps
+  // (`JobDone.walk`).
+  walks: List<List<int>> = []
+  // Each module run's slot then (`JobDone.at`), likewise.
+  ats: List<List<int>> = []
+  // Each run's key in the keys' memo, or "" (lower_key_memo.lsc), which
+  // the prune keeps with the lowering's.
+  memo_keys: List<str> = []
+  // Under `LSC_MODULE_KEYS=verify`, what the module keys found beside
+  // today's (`moduleKeysVerify`), which `keepRuns` finishes.
+  module_check: ModuleKeysCheck = ModuleKeysCheck()
+  // Each run's first function's name, for the module keys' log.
+  run_firsts: List<str> = []
+
+fn noReusing() -> Reusing:
+  no_had: List<bool> = []
+  no_entries: List<Bytes | null> = []
+  no_names: List<str> = []
+  Reusing(reuse: noReuse(), start: null, had: no_had, entries: no_entries, names: no_names)
+
+// The name the log gives the module that holds function `name`: its
+// linked prefix, as `model` or `lsc::regex`, or `(root)`.
+fn moduleNameOf(name: str) -> str:
+  prefix = modulePrefixOf(name)
+  if prefix == "": return "(root)"
+  prefix.slice(0, prefix.length().sub(2, saturate)) ?: prefix
+
+// What `reuseFor` takes of each run's entry (`gateEntries`): the kept
+// `JobDone` it merges, or none; whether the entry counts as read, which
+// `keepRuns` stores the fresh run by; its bytes, under verify; the hits
+// and their functions; and a log line for each run `relocateRefusal`
+// refused.
+struct GatedEntries:
+  kept: List<JobDone | null>
+  had: List<bool>
+  entries: List<Bytes | null>
+  hits: int
+  kept_funcs: int
+  refused: List<str>
+
+// Each of `read`, the entries of `runs` (named `names`), as the lowering
+// `l` takes it: under verify none is merged and each read one counts as
+// read; otherwise one that `gateKept` refuses is none, counts as a miss
+// and is not read, so the fresh run is stored, and says why.
+fn gateEntries(
+  l: Lowering
+  read: List<LoweredEntry>
+  runs: List<ModuleRun>
+  names: List<str>
+  verify: bool
+  relocate: bool
+  walks: List<List<int>> = []
+  ats: List<List<int>> = []
+) -> GatedEntries:
+  mut kept: List<JobDone | null> = []
+  mut had: List<bool> = []
+  mut entries: List<Bytes | null> = []
+  mut refused: List<str> = []
+  let hits = 0
+  let kept_funcs = 0
+  let ri = 0
+  for entry in read:
+    no_walk: List<int> = []
+    gated = gateKept(
+      l
+      if verify: null else: entry.done
+      relocate,
+      walks.get(ri) ?: no_walk,
+      ats.get(ri) ?: no_walk
+    )
+    let read_one = entry.done != null
+    if gated.refused != "":
+      now read_one = false
+      now refused.push(f'lowering cache refused ${names.get(ri) ?: ""}: ${gated.refused}')
+    if read_one and entry.done is JobDone:
+      now hits = hits.add(1, saturate)
+      if run := runs.get(ri):
+        now kept_funcs = kept_funcs.add(run.end.sub(run.first, saturate), saturate)
+    now had.push(read_one)
+    now entries.push(entry.bytes)
+    now kept.push(gated.done)
+    now ri = ri.add(1, saturate)
+  GatedEntries(
+    kept: kept
+    had: had
+    entries: entries
+    hits: hits
+    kept_funcs: kept_funcs
+    refused: refused
+  )
+
+// Whether `kept`, a kept entry's bytes, holds what lowering its run again
+// gave, `fresh`, encoded as `bytes`: the same bytes, or, where its
+// callees moved since it was stored, the same once each is placed where
+// this build has it (`relocatedJob`), as the merge places them, so
+// `LSC_LOWER_CACHE=verify` checks a relocated hit too.
+fn keptMatches(
+  kept: Bytes | null
+  fresh: JobDone
+  bytes: Bytes
+  names: TypeNames = noTypeNames()
+) -> bool:
+  k = kept ?: return false
+  if k == bytes: return true
+  read = decodeJobDone(k) ?: return false
+  // Its node ids where this build's walk has them, and its type ids by
+  // name, as the read places them.
+  walked = placedNodes(read, fresh.walk)
+  if walked is str: return false
+  slotted = placedSlot(walked, fresh.at)
+  if slotted is str: return false
+  typed = placedTypes(slotted, names)
+  if typed is str: return false
+  old = typed
+  placed = relocatedJob(old, fresh.callees) ?: return false
+  encodeJobDone(placed) == bytes
+
+// Where kept entry `kept` first differs from `fresh`, for verify's error:
+// the field, and in the ops the function's place in the run, the op's and
+// its kind, with its callee or label where it has one.
+fn keptDifference(kept: Bytes | null, fresh: JobDone) -> str:
+  k = kept ?: return "no entry"
+  old = decodeJobDone(k) ?: return "an entry that does not decode"
+  placed = relocatedJob(old, fresh.callees) ?: old
+  if placed.parts.length() != fresh.parts.length():
+    return f'${placed.parts.length()} functions kept, ${fresh.parts.length()} lowered'
+  let f = 0
+  for ops in placed.parts:
+    again = fresh.parts.get(f) ?: []
+    if ops.length() != again.length():
+      return f'function ${f} of the run: ${ops.length()} ops kept, ${again.length()} lowered'
+    let i = 0
+    for op in ops:
+      other = again.get(i) ?: op
+      if (
+        encodeJobDone(JobDone(...noJob(), parts: [[op]]))
+        != encodeJobDone(JobDone(...noJob(), parts: [[other]]))
+      ):
+        return f'function ${f} of the run, op ${i}: kept ${opShape(op)}, lowered ${opShape(other)}'
+      now i = i.add(1, saturate)
+    now f = f.add(1, saturate)
+  fields = [
+    ("forms", JobDone(...noJob(), forms: placed.forms), JobDone(...noJob(), forms: fresh.forms)),
+    (
+      "labels",
+      JobDone(...noJob(), labels: placed.labels),
+      JobDone(...noJob(), labels: fresh.labels),
+    ),
+    (
+      "data",
+      JobDone(...noJob(), data: placed.data, symbols: placed.symbols),
+      JobDone(...noJob(), data: fresh.data, symbols: fresh.symbols),
+    ),
+    (
+      "thread items",
+      JobDone(...noJob(), tls: placed.tls, thread_symbols: placed.thread_symbols),
+      JobDone(...noJob(), tls: fresh.tls, thread_symbols: fresh.thread_symbols),
+    ),
+    (
+      "made functions",
+      JobDone(...noJob(), made: placed.made),
+      JobDone(...noJob(), made: fresh.made),
+    ),
+    (
+      "traces",
+      JobDone(...noJob(), traces: placed.traces),
+      JobDone(...noJob(), traces: fresh.traces),
+    ),
+    ("whole", JobDone(...noJob(), whole: placed.whole), JobDone(...noJob(), whole: fresh.whole)),
+    (
+      "suspended",
+      JobDone(...noJob(), suspended: placed.suspended),
+      JobDone(...noJob(), suspended: fresh.suspended),
+    ),
+    (
+      "passed",
+      JobDone(...noJob(), passed: placed.passed),
+      JobDone(...noJob(), passed: fresh.passed),
+    ),
+    (
+      "tasked",
+      JobDone(...noJob(), tasked: placed.tasked),
+      JobDone(...noJob(), tasked: fresh.tasked),
+    ),
+    (
+      "callees",
+      JobDone(...noJob(), callees: placed.callees),
+      JobDone(...noJob(), callees: fresh.callees),
+    )
+  ]
+  for field in fields:
+    (name, a, b) = field
+    if encodeJobDone(a) != encodeJobDone(b): return f'its ${name}'
+  "nowhere found"
+
+// An empty `JobDone`, which `keptDifference` fills one field at a time.
+fn noJob() -> JobDone:
+  JobDone(
+    parts: []
+    labels: 0
+    data: []
+    symbols: Map<int, str>()
+    tls: []
+    thread_symbols: Map<int, str>()
+    made: []
+    traces: []
+    whole: Map<int, List<codegen.Operand>>()
+    suspended: Map<int, List<Suspension>>()
+    passed: Map<int, bool>()
+    tasked: Map<int, int>()
+  )
+
+// An op's kind, with its callee or label where it has one.
+fn opShape(op: codegen.Op) -> str:
+  if op is codegen.Call:
+    mut args: List<str> = []
+    for arg in op.args:
+      if arg is codegen.Lit: now args.push(f'#${arg.value}') else: now args.push(f'v${arg}')
+    return f'Call ${op.callee} (${joinTexts(args, " ")})'
+  if op is codegen.FuncAddr: return f'FuncAddr ${op.callee}'
+  if op is codegen.Place: return f'Place ${op.label}'
+  if op is codegen.Jump: return f'Jump ${op.label}'
+  if op is codegen.Branch: return f'Branch ${op.label}'
+  if op is codegen.DataAddr: return f'DataAddr ${op.index}'
+  if op is codegen.CallAddr: return "CallAddr"
+  if op is codegen.Enter: return f'Enter ${op.index}'
+  "another op"
+
+// Kept job `old` with its callees where `now`, this build's lowering of
+// the same run, has them: each program function by its name, a unit's by
+// its offset from the first unit function and a helper or made function by
+// its offset from the first helper (lower_jobs.lsc, `movedFunction`), in
+// its ops, its `suspended`, its `whole` and the functions its made functions
+// are made for (`placedMade`); and with `now`'s callees.
+// None where either has no callees.
+fn relocatedJob(old: JobDone, now_callees: JobCallees | null) -> JobDone | null:
+  then = old.callees ?: return null
+  now_at = now_callees ?: return null
+  mut by_name = Map<str, int>()
+  for index, name in now_at.names:
+    now by_name[name] = index
+  mut moved = Map<int, int>()
+  for index, name in then.names:
+    now moved[index] = by_name.get(name) ?: index
+  mut parts: List<List<codegen.Op>> = []
+  for ops in old.parts:
+    mut placed: List<codegen.Op> = []
+    for op in ops:
+      if op is codegen.Call:
+        callee = movedFunction(
+          op.callee
+          moved
+          then.funcs
+          now_at.funcs
+          then.helpers
+          now_at.helpers
+        )
+        now placed.push(codegen.Call(...op, callee: callee))
+      elif op is codegen.FuncAddr:
+        callee = movedFunction(
+          op.callee
+          moved
+          then.funcs
+          now_at.funcs
+          then.helpers
+          now_at.helpers
+        )
+        now placed.push(codegen.FuncAddr(...op, callee: callee))
+      elif op is codegen.Enter:
+        index = movedFunction(
+          op.index
+          moved
+          then.funcs
+          now_at.funcs
+          then.helpers
+          now_at.helpers
+        )
+        now placed.push(codegen.Enter(...op, index: index))
+      else:
+        now placed.push(op)
+    now parts.push(placed)
+  mut suspended = Map<int, List<Suspension>>()
+  for func, held in old.suspended:
+    now suspended[
+      movedFunction(func, moved, then.funcs, now_at.funcs, then.helpers, now_at.helpers)
+    ] = held
+  mut whole = Map<int, List<codegen.Operand>>()
+  for func, held in old.whole:
+    now whole[
+      movedFunction(func, moved, then.funcs, now_at.funcs, then.helpers, now_at.helpers)
+    ] = held
+  mut made: List<Made> = []
+  for m in old.made:
+    now made.push(placedMade(m, moved, then.funcs, now_at.funcs, then.helpers, now_at.helpers))
+  JobDone(...old, parts: parts, suspended: suspended, whole: whole, made: made, callees: now_at)
+
+// Function `name` without its module, for the cache's log: the module is
+// cut from the part before an instance's `<`, and its type arguments stay
+// as they are (`util::map<m::Point>` is `map<m::Point>`).
+fn shortRunName(name: str) -> str:
+  parts = name.split("<")
+  head = parts.get(0) ?: name
+  pieces = head.split("::")
+  short = pieces.get(pieces.length().sub(1, saturate)) ?: head
+  if parts.length() < 2: return short
+  rest = name.slice(head.length(), name.length()) ?: ""
+  short + rest
+
+// The lowering cache's part of a build at `cache`: each module run's key
+// and its kept entry, read in tasks, with the start state they were keyed
+// from. With `LSC_BUILD_CACHE_LOG=1`, the times, G's parts
+// (`globalPartsText`), each run that `relocateRefusal` refused
+// (`lowering cache refused <module>: <why>`) and each module's hit or
+// miss go on standard error, one line each: `lowering cache hit
+// <module>` or `lowering cache miss <module>` (a module hits when each of
+// its runs does), then one `lowering cache run miss <module> <first
+// function>` for each run that missed.
+fn reuseFor[clock, fs.read, fs.write, log, task](
+  cache: UnitCache
+  program: Program
+  bindings: Bindings
+  done: List<UnitDone>
+  target: str
+  budgets: Budgets
+  places: SourcePlaces
+) -> Reusing | codegen.CodegenError:
+  if cache.dir == "" or cache.lower == "off": return noReusing()
+  // Each module's L holds its nodes' files by `placeIndexOf`, a search
+  // that takes the files' first lines in ascending order. Where they are
+  // not, it could name another file than `placeText` renders, and a kept
+  // run would replay a stale `file:line`; so that build reuses and keeps
+  // nothing (it lowers every run, as with the cache off), and says so.
+  if not startsAscend(places):
+    await unitsCacheLog(cache, "lowering cache skipped: the files' first lines do not ascend")
+    return noReusing()
+  spans = moduleSpansOf(program)
+  // The reach key needs types by name and relocated node places, as the
+  // instance runs do; under `LSC_LOWER_KEY=slot` or without those, a run
+  // is keyed by its module's whole slot and runs are cut at 16 alone.
+  reached = cache.key_reach and cache.types_by_name and cache.relocate
+  module_runs = chunkRuns(moduleRuns(program, spans, reached), runFunctions())
+  // The instances' own runs (lower_instance_runs.lsc), unless
+  // `LSC_LOWER_INSTANCE_RUNS=off` or the keys write types or functions by
+  // id, which an instance's run can't be placed by.
+  no_runs: List<ModuleRun> = []
+  instance_runs = (
+    if cache.instance_runs and cache.types_by_name and cache.relocate:
+      instanceRuns(program, spans, runFunctions())
+    else:
+      no_runs
+  )
+  runs = runsInOrder(module_runs, instance_runs)
+  if runs.length() == 0: return noReusing()
+  started = clock.monoMs()
+  slots = unitSlotsOf(program, done)!
+  start <= startLowering(program, bindings.checked, bindings, target, budgets, slots, places)
+  begun = clock.monoMs()
+  // The keys' memo (lower_key_memo.lsc): each reach run's memo key, where
+  // its module's link and check were kept this build, and its memo read
+  // back.
+  memo_mode = if reached: cache.key_memo else: "off"
+  memo_read <= keyMemosFor(cache, target, memo_mode, start.l, program, spans, runs)
+  memo_ms = clock.monoMs().sub(begun, saturate)
+  // `LSC_LOWER_RELOCATE=off` keys every function's index, as before.
+  keyed_runs <= lowerRunKeys(
+    cache.own
+    start.l
+    program
+    bindings.facts
+    spans
+    runs,
+    not cache.relocate
+    cache.instances_in_g
+    cache.types_by_name
+    reached
+    cache.key_presence
+    memo_mode
+    memo_read.memos
+    memo_read.keyed
+    cache.module_keys
+  )
+  if keyed_runs.memo_differs != "":
+    return codegen.CodegenError(
+      message: f'lsc2\'s lowering keys\' memo gave another key for ${keyed_runs.memo_differs} (LSC_LOWER_KEY_MEMO=verify; lower_key_memo.lsc)'
+    )
+  if keyed_runs.presence_refusal != "":
+    return codegen.CodegenError(
+      message: f'lsc2: the lowering keys\' presence view is wrong: ${keyed_runs.presence_refusal} (key_presence.lsc); LSC_KEY_PRESENCE=off reads every map'
+    )
+  // Under `LSC_MODULE_KEYS=on` the module keys decide reuse; else today's
+  // keys do, and under `verify` the module keys are checked beside them
+  // (`moduleKeysVerify`).
+  module_mode = cache.module_keys
+  keys = if module_mode == "on": keyed_runs.module_keys else: keyed_runs.keys
+  keyed = clock.monoMs()
+  // Each job, and each kept job's read, writes and places types by the
+  // names the keys used (lower_jobs.lsc, `calleeFacts`; `placedTypes`).
+  l_named = Lowering(...start.l, type_names: keyed_runs.names)
+  verify = cache.lower == "verify"
+  mut handles: List<Task<LoweredEntry>> = []
+  for key in keys:
+    now handles.push(task readLowered(cache.dir, key, verify, cache.read))
+  // The memos' pack, kept again beside the reads where a memo is new or a
+  // memo went unread (lower_key_memo.lsc, `keyMemoPackAfter`).
+  pack_bytes = if memo_read.pack == "": null else: keyMemoPackAfter(memo_read, keyed_runs.memo_keep)
+  let memo_stored = 0
+  mut memo_stores: List<Task<str | IoError>> = []
+  if bytes := pack_bytes:
+    no_warnings: List<str> = []
+    now memo_stored = bytes.length()
+    now memo_stores.push(
+      task cacheStore(cache.dir, memo_read.pack, bytes, no_warnings, keyMemoVersion())
+    )
+  read <= handles
+  memo_results <= memo_stores
+  for one in memo_results:
+    if one is IoError: await unitsCacheLog(cache, f'lowering key memo not stored: ${one.message}')
+  mut names: List<str> = []
+  mut run_firsts: List<str> = []
+  for run in runs:
+    let first = ""
+    if func := program.funcs.get(run.first): now first = func.name
+    now names.push(if isInstanceRun(run): "(instances)" else: moduleNameOf(first))
+    now run_firsts.push(first)
+  gated = gateEntries(
+    l_named
+    read
+    runs
+    names
+    verify
+    cache.relocate
+    keyed_runs.walks
+    keyed_runs.ats
+  )
+  for line in gated.refused:
+    await unitsCacheLog(cache, line)
+  kept = gated.kept
+  had = gated.had
+  entries = gated.entries
+  hits = gated.hits
+  kept_funcs = gated.kept_funcs
+  let checking = ModuleKeysCheck()
+  if module_mode == "verify":
+    now checking <= moduleKeysVerify(cache, keys, keyed_runs.module_keys, had)
+    now checking = ModuleKeysCheck(
+      ...checking
+      fallbacks: keyed_runs.module_fallbacks
+      fail: cache.module_keys_fail
+    )
+    // One line a new-key-only hit, with its module and first function,
+    // which `keepRuns` compares with the fresh lowering.
+    let at_new = 0
+    for entry in checking.entries:
+      if entry is Bytes:
+        if run := runs.get(at_new):
+          let new_first = ""
+          if func := program.funcs.get(run.first): now new_first = func.name
+          await unitsCacheLog(
+            cache
+            f'lowering module keys new-key-only hit ${names.get(at_new) ?: ""} ${shortRunName(new_first)}'
+          )
+      now at_new = at_new.add(1, saturate)
+  await unitsCacheLog(
+    cache
+    f'lowering cache start ${begun.sub(started, saturate)} ms, keys ${keyed.sub(begun, saturate)} ms (presence view ${keyed_runs.presence_ms} ms, slowest part of G ${keyed_runs.global_ms} ms, the slowest module ${keyed_runs.local_ms} ms, CPU ${keyed_runs.total_ms} ms), read ${clock.monoMs().sub(keyed, saturate)} ms, ${hits} of ${runs.length()} runs kept (${kept_funcs} of ${program.funcs.length()} functions; ${program.nodes.length().sub(spans.end, saturate)} of ${program.nodes.length()} nodes after the modules); key memo ${memo_mode}: ${keyed_runs.memo_hits} hits, ${keyed_runs.memo_misses} misses (${memo_read.keyed.count(k => k)} runs keyed, ${memo_read.held} in the pack, ${memo_stored} bytes stored, ${memo_ms} ms to read), ${keyed_runs.memo_saved_us / 1000} ms CPU saved'
+  )
+  await unitsCacheLog(cache, f'lowering cache G: ${keyed_runs.parts}')
+  if keyed_runs.names.on:
+    n = keyed_runs.names
+    await unitsCacheLog(
+      cache
+      f'lowering cache types: ${n.names.length()} by name, ${n.ambiguous.length()} by id (a name two share), named in ${keyed_runs.names_ms} ms'
+    )
+  // One line a module, in order: a module hits where each of its runs did.
+  mut missed = Map<int, bool>()
+  mut order: List<int> = []
+  let i = 0
+  for run in runs:
+    if not missed.has(run.module):
+      now missed[run.module] = false
+      now order.push(i)
+    if not (had.get(i) ?: false): now missed[run.module] = true
+    now i = i.add(1, saturate)
+  for at in order:
+    run = runs.get(at) ?: continue
+    name = names.get(at) ?: ""
+    if missed.get(run.module) ?: true:
+      await unitsCacheLog(cache, f'lowering cache miss ${name}')
+    else:
+      await unitsCacheLog(cache, f'lowering cache hit ${name}')
+  // One line a run that missed, in order, with its module and its first
+  // function (`lowering cache run miss m base`): which run missed, not how
+  // many.
+  let at_run = 0
+  for run in runs:
+    if not (had.get(at_run) ?: false):
+      let first_name = ""
+      if func := program.funcs.get(run.first): now first_name = func.name
+      short = shortRunName(first_name)
+      await unitsCacheLog(cache, f'lowering cache run miss ${names.get(at_run) ?: ""} ${short}')
+    now at_run = at_run.add(1, saturate)
+  // One line a module run that did not take its memo (lower_key_memo.lsc),
+  // with its module and first function: `unkeyed` where its module's link
+  // or check was not kept this build, so no memo was read for it, else
+  // `miss` and why.
+  let at_memo = 0
+  for run in runs:
+    keyed_memo = memo_read.keyed.get(at_memo) ?: false
+    why = keyed_runs.memo_why.get(at_memo) ?: ""
+    reached_run = not isInstanceRun(run) and run.end > run.first
+    if memo_mode != "off" and reached_run and not (keyed_runs.memo_used.get(at_memo) ?: false):
+      let memo_first = ""
+      if func := program.funcs.get(run.first): now memo_first = func.name
+      said = if keyed_memo:
+        f'miss ${names.get(at_memo) ?: ""} ${shortRunName(memo_first)}: ${why}'
+      else:
+        f'unkeyed ${names.get(at_memo) ?: ""} ${shortRunName(memo_first)}'
+      await unitsCacheLog(cache, f'lowering key memo ${said}')
+    now at_memo = at_memo.add(1, saturate)
+  // Under the module keys, one line a run with its `waitsPart`
+  // (`lowering module keys waits <module> <first function> <hex>`): a module
+  // that sits elsewhere in another program gives the same.
+  if module_mode != "off":
+    await unitsCacheLog(
+      cache
+      f'lowering module keys mode ${module_mode}: ${keyed_runs.module_ms} ms past the other key tasks, ${keyed_runs.module_fallbacks} runs on today\'s key'
+    )
+    let at_waits = 0
+    for run in runs:
+      waits = keyed_runs.module_waits.get(at_waits) ?: ""
+      if waits != "":
+        await unitsCacheLog(
+          cache
+          f'lowering module keys waits ${names.get(at_waits) ?: ""} ${shortRunName(run_firsts.get(at_waits) ?: "")} ${waits}'
+        )
+      now at_waits = at_waits.add(1, saturate)
+  Reusing(
+    reuse: keptReuse(cache, verify, runs, keys, kept, keyed_runs.reach)
+    start: LoweringStart(...start, l: l_named)
+    had: had
+    entries: entries
+    names: names
+    walks: keyed_runs.walks
+    ats: keyed_runs.ats
+    memo_keys: if memo_read.pack == "": [] else: [memo_read.pack]
+    module_check: checking
+    run_firsts: run_firsts
+  )
+
+// What `LSC_MODULE_KEYS=verify` found of each run: its module key, and
+// the entry its module key names where today's key missed and it hit (a
+// new-key-only hit, which `keepRuns` compares with the fresh lowering),
+// and whether its module key must name today's key's entry after the
+// build (`moduleAliasVersion`). And how many runs only the module key
+// hit, how many only today's key hit (lost reuse), and how many have
+// today's key as their module key (`RunKeys.module_fallbacks`); whether
+// an op difference fails the build (`fixInCi`). A new-key-only hit left
+// uncompared is logged and left out of the compared count; it fails
+// nothing.
+struct ModuleKeysCheck:
+  on: bool = false
+  keys: List<str> = []
+  entries: List<Bytes | null> = []
+  aliases: List<bool> = []
+  new_only: int = 0
+  lost: int = 0
+  fallbacks: int = 0
+  fail: bool = false
+
+// The module keys' verify line after the build (`keepRuns`): its
+// new-key-only hits and how many of them were compared with a fresh
+// lowering, its op differences, its lost reuse and its runs on today's key.
+fn moduleVerifySaid(check: ModuleKeysCheck, compared: int, differs: int) -> str:
+  f'${check.new_only} new-key-only hits (${compared} compared), ${differs} op differences, ${check.lost} lost reuse, ${check.fallbacks} runs on today\'s key'
+
+// Why `LSC_MODULE_KEYS=verify` fails the build, or "": where it fails
+// (`ModuleKeysCheck.fail`, `fixInCi`), a new-key-only hit whose entry
+// holds other code than its fresh lowering (`differs`). A new-key-only hit
+// left uncompared, as after a split lowering that failed and lowered again
+// as one job, which keeps no fresh runs to compare (lower.lsc,
+// `lowerPartsReusing`, `retryAsOneJob`), fails nothing: verify never uses
+// it, and `moduleVerifyUncompared` logs it, out of the compared count the
+// switch's exit rule reads.
+fn moduleVerifyRefusal(check: ModuleKeysCheck, differs: List<str>) -> str:
+  if not check.fail: return ""
+  if differs.length() > 0:
+    return f'lsc2\'s lowering module keys kept other code than lowering the run again gives (LSC_MODULE_KEYS=verify): ${differs.get(0) ?: ""}'
+  ""
+
+// The line for the new-key-only hits left uncompared, or "" where every
+// one was compared (`moduleVerifyRefusal`).
+fn moduleVerifyUncompared(check: ModuleKeysCheck, compared: int) -> str:
+  if compared >= check.new_only: return ""
+  f'lowering module keys uncompared: ${check.new_only.sub(compared, saturate)} of ${check.new_only} new-key-only hits had no fresh lowering to compare (the lowering ran as one job, after a split that failed); they are not counted as compared'
+
+// Under `verify` a run's module key holds no entry of its own: its
+// entry is a small one that names the today's key whose entry it reuses
+// (`moduleKeysVerify`), stored with this version, which no lowering read
+// takes for an entry. Under `on` the module key holds the entry itself,
+// as today's key does now.
+fn moduleAliasVersion() -> str:
+  "lsc2-lower-module-key 1"
+
+// The cache key under which `module_key`'s entry is kept: a digest of its
+// own, never a lowering entry's key, so the entry can never take a
+// lowering entry's place, as where a run's module key is today's key
+// (`RunKeys.module_fallbacks`: `LSC_LOWER_RELOCATE=off`, `LSC_LOWER_KEY=slot`).
+fn moduleAliasKey(module_key: str) -> str:
+  mut out = Bytes.withCapacity(128)
+  digText(mut out, moduleAliasVersion())
+  digText(mut out, module_key)
+  hash.sha256(out).finish().hex()
+
+// The today's key that `module_key`'s entry names (`moduleAliasVersion`),
+// or "" where there is none.
+fn readModuleAlias[fs.read, fs.write](dir: str, module_key: str, layer: str = "") -> str:
+  hit <= cacheHit(dir, moduleAliasKey(module_key), moduleAliasVersion(), read: layer)
+  found = hit ?: return ""
+  bytes <= fs.readBytes(found.program)
+  if bytes is Bytes:
+    text = bytes.textLossy()
+    if text.length() == 64: return text
+  ""
+
+// The module keys checked beside today's keys `keys` (`LSC_MODULE_KEYS=verify`):
+// each run's module key names, through its entry (`readModuleAlias`), the
+// today's key it was last stored beside. Where that is another key than
+// today's and its entry reads back whole, the module key hits; where
+// today's key missed, it is a new-key-only hit, kept to compare with the
+// fresh lowering (`keepRuns`). Where today's key hit (`had`) and the
+// module key did not, the reuse is lost. Every run whose module key does
+// not name today's key is named again after the build.
+fn moduleKeysVerify[fs.read, fs.write, task](
+  cache: UnitCache
+  keys: List<str>
+  module_keys: List<str>
+  had: List<bool>
+) -> ModuleKeysCheck:
+  mut alias_reads: List<Task<str>> = []
+  for module_key in module_keys:
+    now alias_reads.push(task readModuleAlias(cache.dir, module_key, cache.read))
+  named <= alias_reads
+  // The entries the module keys name where today's key differs.
+  mut entry_at: List<int> = []
+  mut entry_reads: List<Task<LoweredEntry>> = []
+  let i = 0
+  for name in named:
+    if name != "" and name != (keys.get(i) ?: ""):
+      now entry_at.push(i)
+      now entry_reads.push(task readLowered(cache.dir, name, true, cache.read))
+    now i = i.add(1, saturate)
+  read <= entry_reads
+  mut found = Map<int, Bytes>()
+  let at = 0
+  for one in read:
+    if one.done is JobDone:
+      if bytes := one.bytes: now found[entry_at.get(at) ?: -1] = bytes
+    now at = at.add(1, saturate)
+  mut entries: List<Bytes | null> = []
+  mut aliases: List<bool> = []
+  let new_only = 0
+  let lost = 0
+  now i = 0
+  for name in named:
+    today = keys.get(i) ?: ""
+    today_hit = had.get(i) ?: false
+    module_hit = if name == today: today_hit else: found.has(i)
+    let entry: Bytes | null = null
+    if module_hit and not today_hit:
+      now new_only = new_only.add(1, saturate)
+      now entry = found.get(i) ?: null
+    if today_hit and not module_hit: now lost = lost.add(1, saturate)
+    now entries.push(entry)
+    now aliases.push(name != today)
+    now i = i.add(1, saturate)
+  ModuleKeysCheck(
+    on: true
+    keys: module_keys
+    entries: entries
+    aliases: aliases
+    new_only: new_only
+    lost: lost
+  )
+
+// The `LowerReuse` of a build that uses the lowering cache `cache`, with
+// its runs, their keys and what it kept of them, and its switches:
+// `verify`, and `cache.keep_static` (`LSC_KEEP_FACTS_STATIC`, through
+// build_cache.lsc's `unitCacheModes`).
+fn keptReuse(
+  cache: UnitCache
+  verify: bool
+  runs: List<ModuleRun>
+  keys: List<str>
+  kept: List<JobDone | null>
+  reach: List<List<int>> = []
+) -> LowerReuse:
+  LowerReuse(
+    on: true
+    verify: verify
+    runs: runs
+    keys: keys
+    kept: kept
+    keep_static: cache.keep_static
+    reach: if verify: reach else: []
+    test_split_fail: cache.test_split_fail
+  )
+
+// A kept run read back: what its entry decodes to, and under `verify` its
+// bytes, or null for both where there is no whole entry that decodes.
+struct LoweredEntry:
+  bytes: Bytes | null
+  done: JobDone | null
+
+// The entry under `key` in the cache at `dir`, else in the read layer
+// `layer`, decoded (cache.lsc, `cacheHit`; `decodeJobDone`), with its bytes
+// where `keep_bytes`.
+fn readLowered[fs.read, fs.write](
+  dir: str
+  key: str
+  keep_bytes: bool
+  layer: str = ""
+) -> LoweredEntry:
+  hit <= cacheHit(dir, key, lowerCacheVersion(), read: layer)
+  found = hit ?: return LoweredEntry(bytes: null, done: null)
+  bytes <= fs.readBytes(found.program)
+  if bytes is Bytes:
+    done = decodeJobDone(bytes)
+    if done is JobDone: return LoweredEntry(bytes: if keep_bytes: bytes else: null, done: done)
+  LoweredEntry(bytes: null, done: null)
+
+// What `cachedLowerPlanned` keeps of a lowering that reused `reusing`:
+// each run that `runs` lowered afresh, stored under its key where the
+// cache had no whole entry, each in a task of its own. Under `verify`,
+// every run was lowered afresh, and one whose kept entry differs from it
+// fails the build, naming its module, as does a lowering that compared
+// fewer runs than the cache kept: one that ran as one job, as after a
+// split that failed (lower.lsc, `lowerPartsReusing`), keeps no runs.
+fn keepRuns[clock, fs.read, fs.write, log, task](
+  cache: UnitCache
+  program: Program
+  reusing: Reusing
+  runs: List<JobDone | null>
+) -> null | codegen.CodegenError:
+  started = clock.monoMs()
+  // Each fresh run's entry, and the runs with none kept, to store. Under
+  // verify a kept entry that differs fails the build before any store.
+  mut stores: List<int> = []
+  mut encoded: List<Bytes> = []
+  // Under `LSC_MODULE_KEYS=verify`, each new-key-only hit whose entry
+  // differs from the fresh lowering, as the log says it.
+  mut module_differs: List<str> = []
+  let module_compared = 0
+  let checked = 0
+  let i = 0
+  for fresh in runs:
+    if lowered := fresh:
+      // With the name of each type id it holds (lower_types_key.lsc).
+      names = (reusing.start?.l)?.type_names ?: noTypeNames()
+      no_walk: List<int> = []
+      done = JobDone(
+        ...withTypeNames(lowered, names)
+        walk: reusing.walks.get(i) ?: no_walk
+        at: reusing.ats.get(i) ?: no_walk
+      )
+      bytes = encodeJobDone(done)
+      // A new-key-only hit (`moduleKeysVerify`): the entry its module key
+      // names must hold what lowering the run again gave.
+      if module_entry := reusing.module_check.entries.get(i) ?: null:
+        now module_compared = module_compared.add(1, saturate)
+        if not keptMatches(module_entry, done, bytes, names):
+          name = reusing.names.get(i) ?: ""
+          first = shortRunName(reusing.run_firsts.get(i) ?: "")
+          now module_differs.push(
+            f'lowering module keys op difference ${name} ${first}: ${keptDifference(module_entry, done)}'
+          )
+      if reusing.reuse.verify and (reusing.had.get(i) ?: false):
+        kept = reusing.entries.get(i) ?: null
+        if not keptMatches(kept, done, bytes, names):
+          name = reusing.names.get(i) ?: ""
+          where = keptDifference(kept, done)
+          return codegen.CodegenError(
+            message: f'lsc2\'s lowering cache kept other code for the module `${name}` than lowering it again gives (LSC_LOWER_CACHE=verify): ${where}'
+          )
+        now checked = checked.add(1, saturate)
+      else:
+        // A run with no whole entry, or, outside verify, one whose entry
+        // decoded but did not fit its run, which only a damaged one does,
+        // or that `relocateRefusal` refused (`reuseFor`): the fresh run is
+        // stored, replacing it.
+        now stores.push(i)
+        now encoded.push(bytes)
+    now i = i.add(1, saturate)
+  check = reusing.module_check
+  if check.on:
+    for line in module_differs:
+      await unitsCacheLog(cache, line)
+    await unitsCacheLog(
+      cache
+      f'lowering module keys verify: ${moduleVerifySaid(check, module_compared, module_differs.length())}'
+    )
+    uncompared = moduleVerifyUncompared(check, module_compared)
+    if uncompared != "": await unitsCacheLog(cache, uncompared)
+    refused = moduleVerifyRefusal(check, module_differs)
+    if refused != "": return codegen.CodegenError(message: refused)
+  if reusing.reuse.verify:
+    kept_runs = reusing.had.count(h => h)
+    if checked < kept_runs:
+      return codegen.CodegenError(
+        message: f'LSC_LOWER_CACHE=verify compared ${checked} of the ${kept_runs} module runs lsc2\'s lowering cache kept: the lowering ran as one job, after a split that failed, which keeps no runs to compare'
+      )
+  mut handles: List<Task<str | IoError>> = []
+  let stored = 0
+  let at = 0
+  for bytes in encoded:
+    key = reusing.reuse.keys.get(stores.get(at) ?: -1) ?: ""
+    no_warnings: List<str> = []
+    now handles.push(task cacheStore(cache.dir, key, bytes, no_warnings, lowerCacheVersion()))
+    now stored = stored.add(bytes.length(), saturate)
+    now at = at.add(1, saturate)
+  // Each module key that does not name today's key, named again where
+  // today's key holds an entry now: kept or stored above.
+  mut alias_stores: List<Task<str | IoError>> = []
+  if check.on:
+    let r = 0
+    for wants in check.aliases:
+      has_entry = (reusing.had.get(r) ?: false) or ((runs.get(r) ?: null) is JobDone)
+      if wants and has_entry:
+        module_key = check.keys.get(r) ?: ""
+        today = reusing.reuse.keys.get(r) ?: ""
+        no_warnings: List<str> = []
+        if module_key != "" and today != "":
+          now alias_stores.push(
+            task cacheStore(
+              cache.dir
+              moduleAliasKey(module_key)
+              today.bytes()
+              no_warnings
+              moduleAliasVersion()
+            )
+          )
+      now r = r.add(1, saturate)
+  results <= handles
+  for one in results:
+    if one is IoError: await unitsCacheLog(cache, f'lowering not stored: ${one.message}')
+  aliased <= alias_stores
+  for one in aliased:
+    if one is IoError: await unitsCacheLog(cache, f'lowering module key not stored: ${one.message}')
+  if reusing.reuse.verify:
+    await unitsCacheLog(cache, f'lowering cache verify: ${checked} kept runs match')
+  await unitsCacheLog(
+    cache
+    f'lowering cache store of ${handles.length()} runs, ${stored} bytes ${clock.monoMs().sub(started, saturate)} ms'
+  )
+  null
+// The audit: each field of the state a job reads, and which part of the
+// key holds it. `L` is the module's own digest (`localDigest`: its
+// functions, by their count, or by index with `LSC_LOWER_RELOCATE=off`,
+// and its slot's nodes, with every entry keyed by node); `G` is the
+// build's (`globalDigest`); `L G` is both: L at the module's own nodes or
+// functions and at the nodes of a module's section past the last slot that
+// they reach (`digNodesFacts`), G at every node past the last slot of no
+// module (`noModuleRanges`) and in the tables by type, name or callee;
+// `scratch` is a job's own, which `startFunction` resets for each function
+// or the job builds from the stage's start (in G) and `mergeJob`
+// renumbers; and `none` is a field no job reads.
+// tests/compiler_lsc2_lower_cache.rs fails while a field of these structs
+// has no line here, so a new field is classified before it can reach a job
+// unkeyed. Where unsure, G.
+//
+// audit Lowering.nodes: L G (program.nodes)
+// audit Lowering.checked: L G (Checked, below)
+// audit Lowering.strings: L G (a printed literal's index among the whole program's, by node; G at every node past the last slot of no module (`noModuleRanges`); L at the module sections' nodes its nodes reach)
+// audit Lowering.facts: L G (TypeFacts, below)
+// audit Lowering.helpers: G (with `LSC_LOWER_RELOCATE=off`; else none: a kept job's helper and made-function callees are placed by their offset from the first helper, and its count of helpers checked on read, `relocateRefusal`)
+// audit Lowering.data: G (the start's items; a job's own are renumbered at the merge)
+// audit Lowering.data_first: G (0 at the stage's start, whose `data` the digest holds; a job sets it to that count, `start.data`)
+// audit Lowering.paths: L G (program.names)
+// audit Lowering.returns: L G (read at the callee: L at each node's callee and the run's own functions, by name (`digCallee`), with a kept job's other callees' checked on read (`JobCallees.facts`); G with `LSC_LOWER_RELOCATE=off`)
+// audit Lowering.params: L G (read at the callee, as `returns`)
+// audit Lowering.takes: L G (read at the callee, as `returns`)
+// audit Lowering.owns: L G (read at the callee, as `returns`)
+// audit Lowering.func: scratch
+// audit Lowering.result: scratch
+// audit Lowering.area: scratch
+// audit Lowering.sret: scratch
+// audit Lowering.into_sret: scratch
+// audit Lowering.sret_built: scratch
+// audit Lowering.ops: scratch (taken out as each function ends)
+// audit Lowering.labels: G (the start's count; a job's own are renumbered)
+// audit Lowering.slots: scratch
+// audit Lowering.values: scratch
+// audit Lowering.most: scratch
+// audit Lowering.kept: scratch
+// audit Lowering.owned: scratch
+// audit Lowering.frees: G
+// audit Lowering.ending: scratch (from the function's name, L, and the build's target and budgets, G)
+// audit Lowering.held: scratch
+// audit Lowering.pins: scratch
+// audit Lowering.counted: scratch
+// audit Lowering.parents: L G (by node: walked up from the function's own nodes and the nodes past the last slot that they reach: L holds those of a module's section, G those of no module (`noModuleRanges`))
+// audit Lowering.temps: scratch
+// audit Lowering.body: scratch
+// audit Lowering.stmt: scratch
+// audit Lowering.at: scratch
+// audit Lowering.functions: G (other functions' indexes, by name, with `LSC_LOWER_RELOCATE=off`; else a kept job's callees by name, placed at the merge (`JobCallees`), each checked to be a function on read)
+// audit Lowering.target: G
+// audit Lowering.budgets: G
+// audit Lowering.exports: G (with `LSC_LOWER_RELOCATE=off`, by index; else by name, and their indices placed as a kept job's callees)
+// audit Lowering.made: G (the start's; a job's own are renumbered)
+// audit Lowering.made_at: G (the start's; a job's own are renumbered)
+// audit Lowering.work: scratch
+// audit Lowering.workless: scratch
+// audit Lowering.dropping: scratch
+// audit Lowering.get_or: scratch
+// audit Lowering.get_into: scratch
+// audit Lowering.null_take: scratch
+// audit Lowering.borrow_get: scratch
+// audit Lowering.borrow_given: scratch
+// audit Lowering.borrow_check: scratch
+// audit Lowering.borrow_slot: scratch
+// audit Lowering.in_place: scratch
+// audit Lowering.substitutes: scratch
+// audit Lowering.invariants: scratch
+// audit Lowering.bases: scratch
+// audit Lowering.bodies: L (the function's own; the made functions' wave reads others, outside the jobs kept)
+// audit Lowering.gen: scratch
+// audit Lowering.suspended: G (the start's; a job's own are merged)
+// audit Lowering.named: G (the start's; a job's own are merged)
+// audit Lowering.given: scratch
+// audit Lowering.threads: G (the start's; a job's own are merged)
+// audit Lowering.tls: G (the start's; a job's own are renumbered)
+// audit Lowering.task_scopes: scratch
+// audit Lowering.hands_up: scratch
+// audit Lowering.waiting: L G (Waiting, below)
+// audit Lowering.borrow_fields: L (each function's borrowing `decl`s, by offset: `borrowedDecls` in `localDigest`)
+// audit Lowering.unwind: scratch
+// audit Lowering.stopping: scratch
+// audit Lowering.bubble_sites: scratch
+// audit Lowering.stop_exits: scratch
+// audit Lowering.stop_placed: scratch
+// audit Lowering.taken_out: scratch
+// audit Lowering.stop_take: scratch (a refusal is never kept)
+// audit Lowering.carried: G
+// audit Lowering.carries: L G (read at the callee, as `returns`)
+// audit Lowering.holds: L G (read at the callee, as `returns`)
+// audit Lowering.splits: G (splitsMemory's scan of the whole program)
+// audit Lowering.env_values: G (envValues's scan of the whole program)
+// audit Lowering.caps: scratch
+// audit Lowering.whole: G (the start's; a job's own are merged)
+// audit Lowering.explicit: scratch
+// audit Lowering.passed: G (the start's; a job's own are merged)
+// audit Lowering.traces: L G (Traces, below)
+// audit Lowering.tasked: G (the start's; a job's own are merged)
+// audit Lowering.type_names: G (the build's types by what they are, `typeNamesOf`; the keys write types by them, and G holds whether they are on, `LSC_LOWER_TYPES`)
+// audit Lowering.program_lines: G (Program.runtime_unit; a refused lowering's place, and a refusal is never kept)
+// audit Lowering.permit_call: scratch
+// audit Lowering.permit_passes: scratch
+// audit Lowering.no_yield: scratch
+// audit Lowering.form_leaves: none (the merge writes it, after the jobs: lower_jobs.lsc, `keepFormLeaves`)
+// audit Lowering.form_gaps: none (the merge writes it, after the jobs: lower_jobs.lsc, `keepFormLeaves`)
+// audit Lowering.region: scratch (lower_jobs.lsc resets it for each function; a region opens and closes inside one)
+// audit Lowering.regions: scratch (as Lowering.region; each view is built from the region's nodes, in L G)
+// audit Lowering.shared: scratch (as Lowering.region: a region's plan is made as it opens and ends with it)
+// audit Lowering.sharing: scratch (set only while a shared block's one copy is walked, inside its region)
+// audit Checked.types: L G (by node)
+// audit Checked.slots: L G (by node)
+// audit Checked.callees: L G (by node; by the callee's name and facts (`digCallee`) but with `LSC_LOWER_RELOCATE=off`)
+// audit Checked.frames: L (the function's own)
+// audit Checked.constants: L G (by node)
+// audit TypeFacts.env: G (Env, below)
+// audit TypeFacts.types: L G (by node)
+// audit TypeFacts.declared: L G (by node)
+// audit TypeFacts.tests: L G (by node)
+// audit TypeFacts.conforming: L G (by node)
+// audit TypeFacts.shapes: L G (G with `LSC_LOWER_TYPES=ids`; else by name at each type a run reaches, `digReachedTypes`)
+// audit TypeFacts.closures: L G (by node; and by type, at each closure type a module's nodes or an instance's reach, `digReachedClosures`)
+// audit TypeFacts.equals: L G (G with `LSC_LOWER_TYPES=ids`; else by name at each type a run reaches, `digReachedTypes`)
+// audit TypeFacts.interfaces: L G (G with `LSC_LOWER_TYPES=ids`; else by name at each type a run reaches, `digReachedTypes`)
+// audit TypeFacts.optional: L G (by node)
+// audit TypeFacts.wait_handles: L G (by node)
+// audit TypeFacts.kernels: L G (read at the callee: L at each node's callee and the run's own functions; G with `LSC_LOWER_RELOCATE=off`)
+// audit TypeFacts.services: L (the function's own)
+// audit TypeFacts.capability_passes: L G (by node)
+// audit TypeFacts.capability_masks: L G (by node)
+// audit TypeFacts.capability_checks: L G (by node)
+// audit TypeFacts.capability_sources: L G (by node)
+// audit TypeFacts.methods: L G (by node)
+// audit TypeFacts.overflow_traps: L G (by node, with its stop line)
+// audit TypeFacts.assignment_roots: L G (by node)
+// audit TypeFacts.sigs: L G (by name, without lines; G a method's, which an interface value's table reads, and `main`'s, and with `LSC_LOWER_RELOCATE=off` every one; L a plain function's at each node that calls it (`digCallee`))
+// audit TypeFacts.looks_inside: G
+// audit TypeFacts.copied_closures: L G (by type, at each closure type a module's nodes or an instance's reach, `digReachedClosures`)
+// audit TypeFacts.inline_args: L G (by node)
+// audit TypeFacts.block_params: L G (by node)
+// audit TypeFacts.region_caps: L G (by node)
+// audit TypeFacts.narrowing_ids: L G (by node)
+// audit Waiting.functions: L G (read at the callee, as `Lowering.returns`; G its emptiness and `main`'s, and with `LSC_LOWER_RELOCATE=off` every one; under the module keys `main`'s at `main`'s run, `moduleRunKey`)
+// audit Waiting.closures: L G (by node; by type, at each closure type a module's nodes or an instance's reach, `digReachedClosures`; G its emptiness)
+// audit Waiting.names: G (under the module keys, L: each run's reads by name, `digWaitReads`)
+// audit Waiting.generators: G (under the module keys, L: each run that resumes a sequence, `digWaitReads`)
+// audit Traces.places: L (each node's file and first line, as its job renders it)
+// audit Traces.owners: L G (by node; G at every node past the last slot of no module (`noModuleRanges`), and its length with `LSC_LOWER_RELOCATE=off`; L at the module sections' nodes its nodes reach)
+// audit Traces.builtin: G (read at the callee; by name but with `LSC_LOWER_RELOCATE=off`)
+// audit Traces.texts: G (the start's; a job's own are renumbered)
+// audit Traces.ids: G (the start's; a job's own are renumbered)
+// audit Program.funcs: L G (the module's own: L their count, and with `LSC_LOWER_RELOCATE=off` their indices; G their count and each function's index by name only with `LSC_LOWER_RELOCATE=off`; else L each node's callee by name, `digCallee`)
+// audit Program.nodes: L G (by node; G the interface and alias declarations Env reads, and splitsMemory's scan; G not a field's or closure's expression id, `digNodeFacts`)
+// audit Program.names: L G (by node)
+// audit Program.more: L G (by node)
+// audit Program.imports: none
+// audit Program.scopes: none
+// audit Program.aliases: G (the declarations, through Env)
+// audit Program.structs: none
+// audit Program.interfaces: none (the declarations Env reads are through Env.interface_nodes)
+// audit Program.services: none (withServices reads it before the jobs)
+// audit Program.functions: none
+// audit Program.consts: none
+// audit Program.const_uses: none (the checker's; each literal is a node, in L or G)
+// audit Program.codec_functions: none (through Traces.owners, by node, and the sites made after the jobs; a node or JS build's source map)
+// audit Program.codec_types: none (the checker's: each JSON codec's type, held to its structs' bounds)
+// audit Program.codec_origins: none (the checker's: where an error in a codec's line a model rule derives is reported)
+// audit Program.arrows: none (the parser's notes, which only a build's warnings and `lsc fix` read)
+// audit Program.defaults: none
+// audit Program.items: none
+// audit Program.public: none
+// audit Program.runtime_unit: G
+// audit Program.bare: none (the checker's: whether a program needs `main`; the lowering reads its target, in G)
+// audit Program.packages: none
+// audit Program.fix_elsewhere: none (the checker's: the help of a refused method call names such a package's own checkout)
+// audit Program.prod: G
+// audit Program.stamps: none (the typer's: `build.get` reads its stamp through TypeFacts.methods, by node, in L and G)
+// audit Program.launch_grants: G (`main`'s links, lower_io.lsc's `grantLinks`, and whether they narrow, `grantsNarrow`)
+// audit Program.target: none (the checker's: which capability roots it refuses)
+// audit Program.callable: none (a callable is a JS build, `node_build.lsc`'s `nodeModuleFor`; native lowering never reads it, and the check cache's digest holds it, beside `target`)
+// audit Program.fix: G
+// audit Program.fix_bridge: G (beside `fix`: under `lsc fix --errors-only` a sure encode's `String` test stays a warning)
+// audit Program.fix_kept_modules: none (the checker's: the modules lsc fix carries and does not write, typer_errors.lsc `fixWrites`)
+// audit Program.set_aside: none (the checker's: `lsc fix` sets aside a function's body, and it lowers nothing)
+// audit Program.bodiless_waits: none (the checker's, beside `set_aside`)
+// audit Program.takers: none
+// audit Program.call_labels: none
+// audit Program.reordered: none
+// audit Program.filled_owners: none (the typer's: the linker wrote each default into its call's nodes, in L or G)
+// audit Program.filled_left_out: none (the typer's, as filled_owners)
+// audit Program.granted: none
+// audit Program.withheld: none (the typer's: it reaches lowering only as each check's and call's facts, capability_checks and capability_masks, in L)
+// audit Program.package_warnings: none (printed with the warnings; no job reads it)
+// audit Program.tests: none
+// audit Program.imported: none
+// audit Program.units: none
+// audit Program.spelling: none
+// audit Program.module_bases: L (no job reads it; each run's slot, start and end, is in its own digest)
+// audit Program.linked_nodes: G (where the last slot ends)
+// audit Program.appended_sections: L G (which nodes past the slots G holds, `globalParts`, the instances' section only under `LSC_LOWER_INSTANCES_IN_G=on`, and which a module's L takes whole, `digNodesFacts`; no job reads it)
+// audit Program.files: none (the checker's: the file its refusal of `dom` names)
+// audit Program.file_starts: none (the checker's, with Program.files)
+// audit Program.trap_files: none (the checker's: it makes TypeFacts.overflow_traps, which the key holds by node)
+// audit Program.prod_test_files: none (the checker's: a help line on its errors, which no lowering reads)
+// audit Program.computed_const: none (the linker's: a computed constant is a hidden function, among Program.functions, by node)
+// audit Program.module_lines: none (the typer's: an accessor's parameter counts its line from its module's first, and the run keys hold that name)
+// audit Program.module_ids: none (the typer's: an accessor's parameter and a spread helper start with their module's tag, and the run keys hold those names)
+// audit Program.module_prefixes: none (the check cache's node regions name modules by it, `nodeRegionsOf`; lowering reads the linked names)
+// audit Program.chain_sites: none (the typer's: only proofError reads it, for a missing wait's help)
+// audit Program.env_values: none (the typer's; lowering scans the program itself, Lowering.env_values)
+// audit Program.reach_dropped: G (`globalDigest` leaves these names' signatures out of G, as it does a lowered function's; `reachCheck` where it runs (`LSC_REACH_CHECK`), and bind otherwise (bind.lsc, `droppedCallee`), refuse kept code that calls one, so no job reads it)
+// audit Program.link_keys: none (the link's keys, which the check cache's content reuse (check_digest_reuse.lsc) and the lowering keys' memo's key (lower_key_memo.lsc, `moduleKeyDigest`) read; no job reads them)
+// audit Program.link_after: none (what the link wrote after the modules' links, which the check cache's content reuse and the lowering keys' memo's key read; no job reads it)
+// audit Env.program: L G (Program, above)
+// audit Env.types: L G (G with `LSC_LOWER_TYPES=ids`; else by name at each type a run reaches, `digReachedTypes`)
+// audit Env.kinds: L G (G with `LSC_LOWER_TYPES=ids`; else by name at each type a run reaches, `digReachedTypes`)
+// audit Env.closure_ids: L G (each type's `TypeInfo.closure`, which Env.types holds by its module; where it sits at each reader, `digReachedClosures`)
+// audit Env.interned: L G (G its values with `LSC_LOWER_TYPES=ids`; else by name at each type a run reaches, `digReachedTypes`; each key is its type's, `csInternKey`)
+// audit Env.definitions: L G (G with `LSC_LOWER_TYPES=ids`; else each run holds the declaration of each type it reaches, by name, `digDefinition`)
+// audit Env.definition_at: L G (G with `LSC_LOWER_TYPES=ids`; else each run holds the declaration of each type it reaches, by name, `digDefinition`)
+// audit Env.aliases: G
+// audit Env.interfaces: G
+// audit Env.interface_nodes: G (with each declaration's tree)
+// audit Env.implementations: G
+// audit Env.implemented: G
+// audit Env.struct_bounds: none (the checker's: a struct's bounds give lowering nothing)
+// audit Env.generic_interfaces: G
+// audit Env.invariant_params: L G (derived from Env.definitions: G with `LSC_LOWER_TYPES=ids`, else each run's reached declarations)
+// audit Env.iterator_items: G
+// audit Env.derived: G
+// audit Env.services: G
+// audit Env.errors: G
+// audit Env.builtin_errors: G
+// audit Env.field_cache: L G (G with `LSC_LOWER_TYPES=ids`; else by name at each type a run reaches, `digReachedTypes`)
+// audit Env.stored_types: none (a memo only the checker reads, `digEnv`)
+// audit Env.key_types: none (a memo only the checker reads, `digEnv`)
+// audit Env.fitting_keys: none (a memo only the checker reads, `digEnv`)
+// audit Env.seq_types: none (a memo only the checker reads, `digEnv`)
+// audit Env.task_types: none (a memo only the checker reads, `digEnv`)
+// audit Env.storage_types: none (a memo only the checker reads, `digEnv`)
+// audit Env.plain_types: none (a memo only the checker reads, `digEnv`)
+// audit Env.measures: G
+// audit Env.cases: G
+// audit Env.casts: G
+// audit Env.notes: none (only the checker's membersRead, missBegin and missEnd and check_cache.lsc's checkJob read it, on a job's own Env; off elsewhere and in no delta)

@@ -1,0 +1,295 @@
+// Packs and indexes built by hand, each with its checksum made again, so
+// that a check past the checksum is what refuses it (or takes it): forward
+// and chained REF_DELTA bases, a thin pack, a duplicate object, lengths
+// that lie, an OFS_DELTA distance that would overflow, and an index's
+// 64-bit offsets, fan-out and order.
+
+import git
+import gzip
+import sha1
+
+// A whole object's entry.
+fn whole(kind: git.Kind, data: Bytes) -> Bytes:
+  mut out = git.entryHeader(git.codeOfKind(kind), data.length())
+  now out.append(gzip.zlib(data, 6))
+  out
+
+// An entry whose header says `size` but whose zlib data is `data`.
+fn lying(code: int in 1..7, size: int, data: Bytes) -> Bytes:
+  mut out = git.entryHeader(code, size)
+  now out.append(gzip.zlib(data, 6))
+  out
+
+// An OFS_DELTA entry, `distance` bytes after its base's start.
+fn ofs(distance: int, delta: Bytes) -> Bytes:
+  mut out = git.entryHeader(git.ofs_delta, delta.length())
+  now out.append(ofsDistance(distance))
+  now out.append(gzip.zlib(delta, 6))
+  out
+
+// A REF_DELTA entry on the object whose id is `base`.
+fn ref(base: Bytes, delta: Bytes) -> Bytes:
+  mut out = git.entryHeader(git.ref_delta, delta.length())
+  now out.append(base)
+  now out.append(gzip.zlib(delta, 6))
+  out
+
+// An OFS_DELTA distance as git writes it: seven bits a byte, most
+// significant first, each byte but the last with its top bit set and one
+// taken off the bits that follow.
+fn ofsDistance(distance: int) -> Bytes:
+  mut bytes: List<int> = [distance.bitAnd(0x7f)]
+  let d = distance.shiftRight(7)
+  let steps = 0
+  while d > 0 and steps < 10:
+    now d = d - 1
+    now bytes.push(0x80.bitOr(d.bitAnd(0x7f)))
+    now d = d.shiftRight(7)
+    now steps = steps + 1
+  mut out = Bytes()
+  let i = bytes.length() - 1
+  while i >= 0:
+    now out.push(uint8((bytes.get(i) ?: 0).max(0).min(255)))
+    now i = i - 1
+  out
+
+// A delta that ignores its base, of `base_length` bytes, and inserts
+// `result` (at most 127 bytes, one instruction).
+fn insertDelta(base_length: int, result: Bytes) -> Bytes:
+  mut out = sizeVarint(base_length)
+  now out.append(sizeVarint(result.length()))
+  now out.push(uint8(result.length().max(1).min(127)))
+  now out.append(result)
+  out
+
+fn sizeVarint(n: int) -> Bytes:
+  mut out = Bytes()
+  let v = n.max(0)
+  let steps = 0
+  while v >= 0x80 and steps < 10:
+    now out.push(uint8(v.bitAnd(0x7f).bitOr(0x80)))
+    now v = v.shiftRight(7)
+    now steps = steps + 1
+  now out.push(uint8(v.min(0x7f)))
+  out
+
+// A pack of `entries` that says it holds `count` objects, with its SHA-1.
+fn packOf(entries: List<Bytes>, count: int) -> Bytes:
+  mut out = "PACK".bytes()
+  now out.pushU32Be(uint32(2))
+  now out.pushU32Be(count.to(uint32, saturate))
+  for e in entries:
+    now out.append(e)
+  now out.append(sha1.sha1(out))
+  out
+
+// `b` with `bytes` written over it at `at`, and its last 20 bytes made
+// again as the SHA-1 of the rest.
+fn patched(b: Bytes, at: int, bytes: Bytes) -> Bytes:
+  mut out = b.slice(0, at) ?: Bytes()
+  now out.append(bytes)
+  now out.append(b.slice(at.add(bytes.length(), saturate), b.length() - 20) ?: Bytes())
+  now out.append(sha1.sha1(out))
+  out
+
+// `b` with `bytes` put in before its last 40 bytes (an index's two
+// checksums), and its last 20 made again as the SHA-1 of the rest.
+fn grown(b: Bytes, bytes: Bytes) -> Bytes:
+  mut out = b.slice(0, b.length() - 40) ?: Bytes()
+  now out.append(bytes)
+  now out.append(b.slice(b.length() - 40, b.length() - 20) ?: Bytes())
+  now out.append(sha1.sha1(out))
+  out
+
+fn idsOf(index: git.PackIndex) -> List<str>:
+  [for e in index.entries: e.id.hex()].sorted()
+
+fn hostilePacks() -> null | TestFailure:
+  a = "the base object, long enough to matter\n".bytes()
+  b = "the first delta's result\n".bytes()
+  c = "the second delta's result\n".bytes()
+  id_a = git.objectId(.blob, a)
+  id_b = git.objectId(.blob, b)
+  id_c = git.objectId(.blob, c)
+  // A REF_DELTA before its base.
+  forward = git.indexPack(packOf([ref(id_a, insertDelta(a.length(), b)), whole(.blob, a)], 2), 1000)
+  if forward is git.PackIndex:
+    expect(idsOf(forward) == [id_a.hex(), id_b.hex()].sorted(), "a forward REF_DELTA's ids")!
+  else:
+    return TestFailure(message: "a forward REF_DELTA: " + debugText(forward))
+  // A REF_DELTA whose base is an OFS_DELTA that comes after it.
+  first = whole(.blob, a)
+  second = ref(id_b, insertDelta(b.length(), c))
+  third = ofs(first.length() + second.length(), insertDelta(a.length(), b))
+  chained = git.indexPack(packOf([first, second, third], 3), 1000)
+  if chained is git.PackIndex:
+    expect(
+      idsOf(chained) == [id_a.hex(), id_b.hex(), id_c.hex()].sorted()
+      "a REF_DELTA on a later delta: its ids"
+    )!
+  else:
+    return TestFailure(message: "a REF_DELTA on a later delta: " + debugText(chained))
+  // A thin pack: the base is not in it.
+  thin = packOf([ref(id_c, insertDelta(c.length(), b))], 1)
+  expect(git.indexPack(thin, 1000) is ParseError, "a thin pack is refused")!
+  // The same object twice.
+  twice = packOf([whole(.blob, a), whole(.blob, a)], 2)
+  expect(git.indexPack(twice, 1000) is ParseError, "a duplicate object is refused")!
+  // A header longer, or shorter, than the bytes.
+  expect(git.indexPack(packOf([lying(3, 99, a)], 1), 1000) is ParseError, "a length too long")!
+  // Inflating past the header's length is refused as too large: the
+  // `TooLargeError` of `gzip.unzlibAt`, an `IoError`.
+  expect(git.indexPack(packOf([lying(3, 3, a)], 1), 1000) is IoError, "a length too short")!
+  // A count that is not the entries'.
+  expect(git.indexPack(packOf([whole(.blob, a)], 2), 1000) is ParseError, "a count too high")!
+  expect(
+    git.indexPack(packOf([whole(.blob, a), whole(.blob, b)], 1), 1000) is ParseError
+    "a count too low"
+  )!
+  // A delta whose base length is not its base's.
+  wrong_base = packOf([whole(.blob, a), ref(id_a, insertDelta(a.length() + 1, b))], 2)
+  expect(git.indexPack(wrong_base, 1000) is ParseError, "a delta on a base of another length")!
+  // A delta whose result would be 2 GiB, past what a `Bytes` holds, is
+  // refused before anything is copied, even under a caller's limit of
+  // 2 GiB.
+  mut big_base = Bytes()
+  while big_base.length() < 65536:
+    now big_base.push(uint8(0x61))
+  mut huge = hex("8080048080808008")
+  let k = 0
+  while k < 32768:
+    now huge.push(uint8(0x80))
+    now k = k + 1
+  expect(git.applyDelta(big_base, huge, 2147483648) is ParseError, "a 2 GiB delta result")!
+  expect(
+    git.decodeObject("blob 2147483600\u{0}".bytes(), 2147483648) is ParseError
+    "an object length past object_limit"
+  )!
+  // An object over the caller's limit.
+  expect(git.indexPack(packOf([whole(.blob, a)], 1), 10) is ParseError, "over max_object_bytes")!
+  // An OFS_DELTA distance whose bytes would wrap to 128, a real base's
+  // distance from offset 140. A stored (level 0) zlib stream of 115 bytes
+  // is 126 bytes, after a two-byte entry header: the base entry is 128
+  // bytes, at offset 12.
+  mut filler = Bytes()
+  while filler.length() < 115:
+    now filler.push(uint8(0x78))
+  mut base_entry = git.entryHeader(git.codeOfKind(.blob), 115)
+  now base_entry.append(gzip.zlib(filler, 0))
+  expect(base_entry.length() == 128, f'the stored base entry is ${base_entry.length()} bytes')!
+  // A delta that fits the 115-byte base, so only the distance is wrong.
+  wrap_delta = insertDelta(115, b)
+  mut wrap = git.entryHeader(git.ofs_delta, wrap_delta.length())
+  now wrap.append(hex("fefefefefefefeff8000"))
+  now wrap.append(gzip.zlib(wrap_delta, 6))
+  wrapped = packOf([base_entry, wrap], 2)
+  expect(git.indexPack(wrapped, 1000) is ParseError, "an OFS_DELTA distance that overflows")!
+  null
+
+fn hostileHeaders() -> null | TestFailure:
+  tree = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n"
+  // 50,000 continuation lines: linear now, and about 2.5 GB of copying
+  // when each line copied the value so far.
+  people = "author A <a@x> 1700000000 +0000\ncommitter C <c@x> 1700000000 +0000\n"
+  mut data = (tree + people + "gpgsig a").bytes()
+  let i = 0
+  while i < 50000:
+    now data.append("\n b".bytes())
+    now i = i + 1
+  now data.append("\n\nmessage\n".bytes())
+  c = git.parseCommit(data)
+  if c is git.Commit:
+    expect((c.headed.first("gpgsig") ?: Bytes()).length() == 1 + 50000 * 2, "a long gpgsig")!
+    expect(
+      (git.encodeCommit(c, git.object_limit) catch Bytes()) == data
+      "a long gpgsig written again"
+    )!
+  else:
+    return TestFailure(message: "a long gpgsig: " + debugText(c))
+  // A `parent` after `committer` is kept, but names no parent, as in git.
+  late = (tree + people + "parent ce013625030ba8dba906f756967f9e9ca394464a\n\nm\n").bytes()
+  lc = git.parseCommit(late)
+  if lc is git.Commit:
+    expect(lc.parents().length() == 0, "a late parent header names no parent")!
+    expect(
+      (git.encodeCommit(lc, git.object_limit) catch Bytes()) == late
+      "a late parent header written again"
+    )!
+  else:
+    return TestFailure(message: "a late parent header: " + debugText(lc))
+  two = (
+    tree
+    + "parent ce013625030ba8dba906f756967f9e9ca394464a\n"
+    + "parent e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\n"
+    + people
+    + "\nm\n"
+  ).bytes()
+  tc = git.parseCommit(two)
+  expect(tc is git.Commit and tc.parents().length() == 2, "two parents after tree")!
+  // An author in Latin-1 is kept as its bytes.
+  mut latin = (tree + "author Ren").bytes()
+  now latin.push(uint8(0xe9))
+  now latin.append(" <r@x> 1700000000 +0100\ncommitter C <c@x> 1700000000 +0100\n\nm\n".bytes())
+  l = git.parseCommit(latin)
+  if l is git.Commit:
+    expect(l.author().get(3) == uint8(0xe9) and l.author().length() == 27, "a Latin-1 author")!
+    expect(
+      (git.encodeCommit(l, git.object_limit) catch Bytes()) == latin
+      "a Latin-1 commit written again"
+    )!
+  else:
+    return TestFailure(message: "a Latin-1 commit: " + debugText(l))
+  null
+
+fn hostileIndexes() -> null | TestFailure:
+  // Offsets past 2 GiB go in the 64-bit table, and back.
+  big = 5000000000
+  entries = [
+    git.IndexEntry(id: hex("1100000000000000000000000000000000000000"), offset: 12, crc: uint32(1))
+    git.IndexEntry(id: hex("2200000000000000000000000000000000000000"), offset: big, crc: uint32(2))
+  ]
+  checksum = hex("3300000000000000000000000000000000000000")
+  idx = (git.encodeIndex(entries, checksum, git.object_limit) catch Bytes())
+  parsed = git.parseIndex(idx)
+  if parsed is git.PackIndex:
+    expect((parsed.entries.get(1)?.offset ?: 0) == big, "a 64-bit offset")!
+    expect(
+      (git.encodeIndex(parsed.entries, parsed.pack_checksum, git.object_limit) catch Bytes()) == idx
+      "a 64-bit index again"
+    )!
+  else:
+    return TestFailure(message: "a 64-bit index: " + debugText(parsed))
+  // Header 8, fan-out 1024, then 2 ids, 2 CRCs, 2 offsets: the large
+  // table starts at 8 + 1024 + 2 * 28.
+  large_at = 8 + 1024 + 2 * 28
+  expect(
+    git.parseIndex(patched(idx, large_at, hex("ffffffffffffffff"))) is ParseError
+    "a 64-bit offset past int"
+  )!
+  // The second offset names large entry 1, which the table lacks.
+  second_offset = 8 + 1024 + 2 * 24 + 4
+  expect(
+    git.parseIndex(patched(idx, second_offset, hex("80000001"))) is ParseError
+    "a large offset the table lacks"
+  )!
+  // Fan-out entry 0x11 says 0 ids start with 0x11 or less.
+  expect(
+    git.parseIndex(patched(idx, 8 + 0x11 * 4, hex("00000000"))) is ParseError
+    "a fan-out that miscounts"
+  )!
+  // The two ids swapped: out of order.
+  mut swapped = hex("2200000000000000000000000000000000000000")
+  now swapped.append(hex("1100000000000000000000000000000000000000"))
+  expect(git.parseIndex(patched(idx, 8 + 1024, swapped)) is ParseError, "ids out of order")!
+  // A table of large offsets longer than git takes: a second one for
+  // this index of two objects, and one for an empty index.
+  none: List<git.IndexEntry> = []
+  empty = (git.encodeIndex(none, checksum, git.object_limit) catch Bytes())
+  expect(git.parseIndex(empty) is git.PackIndex, "an empty index")!
+  for (what, b) in [("two objects", idx), ("no objects", empty)]:
+    r = git.parseIndex(grown(b, hex("0000000000000000")))
+    if r is ParseError:
+      expect(r.message.contains("large offsets, more than"), f'${what}: ${r.message}')!
+    else:
+      return TestFailure(message: f'an index of ${what} with a large offset too many was taken')
+  null

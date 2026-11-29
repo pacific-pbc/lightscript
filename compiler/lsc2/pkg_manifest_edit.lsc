@@ -1,0 +1,450 @@
+// The edits `lsc pkg add` and `lsc pkg update` make to a
+// package.lsc.
+//
+// `lsc fmt` does not format a manifest yet, so these edits keep the file's
+// own style: they add or replace only their own bytes, and every other
+// byte stays as it was. Each edit is checked by parsing the result: the
+// new manifest must equal the old one with exactly the change made.
+
+// The registry `lsc pkg add` writes
+// into a manifest that names none.
+fn pkgDefaultRegistry() -> str:
+  "https://pkg.lightscript.org"
+
+// A field of a constructor: its name's token, `at`, and its value's
+// tokens, `start` up to `end`.
+struct PkgEditField:
+  name: str
+  at: int
+  start: int
+  end: int
+
+// One item of a list: its
+// first token and its last.
+struct PkgEditItem:
+  first: int
+  last: int
+
+// Text to insert at byte offset `at` of the source.
+struct PkgEditInsert:
+  at: int
+  text: str
+
+// A manifest's tokens, and where its `Package(...)` is: `open` and `close`
+// are its `(` and `)`; `line_starts` the byte offset where each line
+// starts.
+struct PkgEditDoc:
+  source: str
+  bytes: Bytes
+  tokens: List<Token>
+  open: int
+  close: int
+  line_starts: List<int>
+  // The lexer's end of file, which stands for any token past the last.
+  end: Token
+
+// `source` with one more dependency, `Dep(name: …, pkg: …, version: …,
+// grant: […])`, at the end of `deps:`, and with `registry:` set to
+// `registry` when the manifest names
+// none and `registry` is given.
+fn pkgEditAddDep(
+  source: str
+  name: str
+  pkg: str
+  version: str
+  grant: List<str>
+  registry: str | null
+) -> str | CompileError:
+  before = parseManifest(source)
+  if before is Diagnostic: return CompileError(message: before.message)
+  dep = f'Dep(name: "${name}", pkg: "${pkg}", version: "${version}", grant: [${joinTexts(grant, ", ")}])'
+  doc = pkgEditRead(source)!
+  let registry_field: str | null = null
+  if before.registry is null:
+    if url := registry: now registry_field = f'registry: "${url}"'
+  mut edits: List<PkgEditInsert> = []
+  if deps := pkgEditField(doc, "deps"):
+    open = deps.start
+    if pkgEditToken(doc, open).kind != "[": return CompileError(message: "`deps` is not a list")
+    for e in pkgEditAppendItem(doc, open, pkgEditCloseOf(doc, open), dep):
+      now edits.push(e)
+    // `registry:` goes just before `deps:`.
+    if field := registry_field:
+      for e in pkgEditInsertFieldBefore(doc, field, deps):
+        now edits.push(e)
+  else:
+    mut fields: List<str> = []
+    if field := registry_field: now fields.push(field)
+    now fields.push(f'deps: [${dep}]')
+    for e in pkgEditAppendFields(doc, fields):
+      now edits.push(e)
+  after = pkgEditApply(source, edits)
+  mut deps_expected = before.deps
+  now deps_expected.push(
+    ManifestDep(name: name, path: "", grant: grant, line: 0, col: 0, pkg: pkg, version: version)
+  )
+  let registry_expected = before.registry
+  if registry_expected is null: now registry_expected = registry
+  pkgEditCheck(after, Manifest(...before, deps: deps_expected, registry: registry_expected))!
+  after
+
+// `source` with the `version:` of the dependency named `name` set to
+// `version`, and
+// nothing else changed.
+fn pkgEditSetDepVersion(source: str, name: str, version: str) -> str | CompileError:
+  before = parseManifest(source)
+  if before is Diagnostic: return CompileError(message: before.message)
+  doc = pkgEditRead(source)!
+  deps = pkgEditField(doc, "deps") ?: return CompileError(message: "package.lsc has no `deps`")
+  open = deps.start
+  close = pkgEditCloseOf(doc, open)
+  let found: PkgEditField | null = null
+  for item in pkgEditItems(doc, open, close):
+    fields = pkgEditFieldsOf(doc, item.first.add(2, saturate), item.last)
+    let named = false
+    for f in fields:
+      if f.name == "name":
+        now named = pkgEditStringIs(pkgEditToken(doc, f.start), name)
+        break
+    if named:
+      for f in fields:
+        if f.name == "version":
+          now found = f
+          break
+      break
+  field = (
+    found
+    ?: return CompileError(message: f'package.lsc has no registry dependency named `${name}`')
+  )
+  token = pkgEditToken(doc, field.start)
+  if token.kind != "string":
+    return CompileError(message: f'the `version` of `${name}` is not a plain string')
+  old = token.data.text()
+  let plain = false
+  if old is str:
+    now plain = token.text == "\"" + old + "\"" and field.end.sub(field.start, saturate) == 1
+  if not plain:
+    return CompileError(message: f'the `version` of `${name}` is not written as a plain string')
+  at = pkgEditTokenOffset(doc, field.start)
+  bytes = source.bytes()
+  after = (
+    sliceText(bytes, 0, at)
+    + f'"${version}"'
+    + sliceText(bytes, at.add(token.text.length(), saturate), bytes.length())
+  )
+  mut deps_expected: List<ManifestDep> = []
+  for d in before.deps:
+    if d.name == name and d.pkg != "":
+      now deps_expected.push(ManifestDep(...d, version: version))
+    else:
+      now deps_expected.push(d)
+  pkgEditCheck(after, Manifest(...before, deps: deps_expected))!
+  after
+
+// Whether `t` is a string token whose text, after its escapes, is `text`.
+fn pkgEditStringIs(t: Token, text: str) -> bool:
+  if t.kind != "string": return false
+  decoded = t.data.text()
+  decoded is str and decoded == text
+
+// The edits applied, from the last offset back, so each offset still
+// points into the original text; of two at one offset, the one given
+// first goes in first, so the other ends up before it, as a stable sort
+// from the last offset back leaves them.
+fn pkgEditApply(source: str, edits: List<PkgEditInsert>) -> str:
+  let out = source
+  mut applied: List<int> = []
+  while applied.length() < edits.length():
+    let best = -1
+    let best_at = -1
+    let i = 0
+    for e in edits:
+      if not applied.contains(i) and e.at > best_at:
+        now best = i
+        now best_at = e.at
+      now i = i.add(1, saturate)
+    if best < 0: break
+    now applied.push(best)
+    edit = edits.get(best) ?: break
+    bytes = out.bytes()
+    now out = sliceText(bytes, 0, edit.at) + edit.text + sliceText(bytes, edit.at, bytes.length())
+  out
+
+// The edited text must parse to exactly the expected manifest, positions
+// aside: an edit never changes
+// anything it did not mean to.
+fn pkgEditCheck(after: str, expected: Manifest) -> null | CompileError:
+  got = parseManifest(after)
+  if got is Diagnostic: return CompileError(message: f'the edit would not parse: ${got.message}')
+  if pkgEditUnplaced(got) != pkgEditUnplaced(expected):
+    return CompileError(message: "the edit would change more than it means to")
+  null
+
+// `m` with no positions.
+fn pkgEditUnplaced(m: Manifest) -> Manifest:
+  mut deps: List<ManifestDep> = []
+  for d in m.deps:
+    now deps.push(ManifestDep(...d, line: 0, col: 0))
+  mut accept: List<PkgAccept> = []
+  for a in m.accept:
+    now accept.push(PkgAccept(...a, line: 0, col: 0))
+  Manifest(...m, deps: deps, accept: accept)
+
+// The manifest's tokens, and
+// where its `Package(...)` is.
+fn pkgEditRead(source: str) -> PkgEditDoc | CompileError:
+  lexed = lex(source)
+  if lexed is Diagnostic: return CompileError(message: lexed.message)
+  mut tokens: List<Token> = []
+  for t in lexed:
+    if t.kind != "eof": now tokens.push(t)
+  // The lexer ends every file with its end of file, which stands for a
+  // token past the last: the Rust lsc never reads one there.
+  last = (
+    lexed.get(lexed.length().sub(1, saturate))
+    ?: return CompileError(message: "package.lsc has no `Package(...)`")
+  )
+  end = Token(...last, kind: "eof", text: "", first: false)
+  let open = -1
+  let i = 0
+  while i.add(1, saturate) < tokens.length():
+    a = tokens.get(i) ?: break
+    b = tokens.get(i.add(1, saturate)) ?: break
+    if a.kind == "name" and a.text == "Package" and b.kind == "(":
+      now open = i.add(1, saturate)
+      break
+    now i = i.add(1, saturate)
+  if open < 0: return CompileError(message: "package.lsc has no `Package(...)`")
+  bytes = source.bytes()
+  mut starts: List<int> = [0]
+  let j = 0
+  while j < bytes.length():
+    if byteAt(bytes, j) == 10: now starts.push(j.add(1, saturate))
+    now j = j.add(1, saturate)
+  doc = PkgEditDoc(
+    source: source
+    bytes: bytes
+    tokens: tokens
+    open: open
+    close: 0
+    line_starts: starts
+    end: end
+  )
+  PkgEditDoc(...doc, close: pkgEditCloseOf(doc, open))
+
+// The token at `i`, or an end of file past the last.
+fn pkgEditToken(doc: PkgEditDoc, i: int) -> Token:
+  if t := doc.tokens.get(i): return t
+  doc.end
+
+// Whether a token of `kind` opens a bracket.
+fn pkgEditOpens(kind: str) -> bool:
+  kind == "(" or kind == "[" or kind == "{"
+
+// The byte offset of the place at `line`:`col`: lines count from 1, and
+// a column counts characters.
+fn pkgEditOffset(doc: PkgEditDoc, line: int, col: int) -> int:
+  start = doc.line_starts.get(line.sub(1, saturate)) ?: 0
+  n = doc.bytes.length()
+  wanted = col.sub(1, saturate)
+  let at = start
+  let seen = 0
+  while at < n:
+    if seen == wanted: return at
+    now at = at.add(1, saturate)
+    // A UTF-8 character's continuation bytes are 0b10xxxxxx.
+    while at < n and byteAt(doc.bytes, at) >= 128 and byteAt(doc.bytes, at) < 192:
+      now at = at.add(1, saturate)
+    now seen = seen.add(1, saturate)
+  n
+
+// The byte offset of the token at `i`.
+fn pkgEditTokenOffset(doc: PkgEditDoc, i: int) -> int:
+  t = pkgEditToken(doc, i)
+  pkgEditOffset(doc, t.line, t.col)
+
+// The byte offset where the line
+// of the token at `i` starts.
+fn pkgEditLineStart(doc: PkgEditDoc, i: int) -> int:
+  doc.line_starts.get(pkgEditToken(doc, i).line.sub(1, saturate)) ?: 0
+
+// The byte offset just
+// after the token at `i`.
+fn pkgEditEndOf(doc: PkgEditDoc, i: int) -> int:
+  pkgEditTokenOffset(doc, i).add(pkgEditToken(doc, i).text.length(), saturate)
+
+// The indent of the token
+// at `i`, as spaces.
+fn pkgEditIndent(doc: PkgEditDoc, i: int) -> str:
+  " ".repeat(pkgEditToken(doc, i).col.sub(1, saturate))
+
+// The token that closes
+// the bracket at `open`.
+fn pkgEditCloseOf(doc: PkgEditDoc, open: int) -> int:
+  let depth = 0
+  let i = open
+  while i < doc.tokens.length():
+    kind = pkgEditToken(doc, i).kind
+    if pkgEditOpens(kind):
+      now depth = depth.add(1, saturate)
+    elif kind == ")" or kind == "]" or kind == "}":
+      now depth = depth.sub(1, saturate)
+      if depth == 0: return i
+    now i = i.add(1, saturate)
+  doc.tokens.length()
+
+// Whether a comma separates items at the top level of `start` up to
+// `end`.
+fn pkgEditCommas(doc: PkgEditDoc, start: int, end: int) -> bool:
+  let i = start
+  while i < end:
+    kind = pkgEditToken(doc, i).kind
+    if pkgEditOpens(kind):
+      now i = pkgEditCloseOf(doc, i).add(1, saturate)
+    elif kind == ",":
+      return true
+    else:
+      now i = i.add(1, saturate)
+  false
+
+// The fields of a constructor whose
+// tokens are `start` up to `end`.
+fn pkgEditFieldsOf(doc: PkgEditDoc, start: int, end: int) -> List<PkgEditField>:
+  mut fields: List<PkgEditField> = []
+  let open_field: PkgEditField | null = null
+  let i = start
+  while i < end:
+    t = pkgEditToken(doc, i)
+    if t.kind == "name" and pkgEditToken(doc, i.add(1, saturate)).kind == ":":
+      if f := open_field: now fields.push(PkgEditField(...f, end: pkgEditValueEnd(doc, f.start, i)))
+      now open_field = PkgEditField(name: t.text, at: i, start: i.add(2, saturate), end: end)
+      now i = i.add(2, saturate)
+      continue
+    if pkgEditOpens(t.kind):
+      now i = pkgEditCloseOf(doc, i).add(1, saturate)
+    else:
+      now i = i.add(1, saturate)
+  if f := open_field: now fields.push(PkgEditField(...f, end: pkgEditValueEnd(doc, f.start, end)))
+  fields
+
+// The end of a value that runs up
+// to `next`, without its commas.
+fn pkgEditValueEnd(doc: PkgEditDoc, start: int, next: int) -> int:
+  let at = next
+  while at > start and pkgEditToken(doc, at.sub(1, saturate)).kind == ",":
+    now at = at.sub(1, saturate)
+  at
+
+// The field `name` of
+// `Package(...)`, or null.
+fn pkgEditField(doc: PkgEditDoc, name: str) -> PkgEditField | null:
+  for f in pkgEditFieldsOf(doc, doc.open.add(1, saturate), doc.close):
+    if f.name == name: return f
+  null
+
+// The items of the list `[` at
+// `open` to `]` at `close`.
+fn pkgEditItems(doc: PkgEditDoc, open: int, close: int) -> List<PkgEditItem>:
+  mut items: List<PkgEditItem> = []
+  let i = open.add(1, saturate)
+  while i < close:
+    t = pkgEditToken(doc, i)
+    if t.kind == ",":
+      now i = i.add(1, saturate)
+      continue
+    let end = i
+    if t.kind == "name" and pkgEditToken(doc, i.add(1, saturate)).kind == "(":
+      now end = pkgEditCloseOf(doc, i.add(1, saturate))
+    elif pkgEditOpens(t.kind):
+      now end = pkgEditCloseOf(doc, i)
+    now items.push(PkgEditItem(first: i, last: end))
+    now i = end.add(1, saturate)
+  items
+
+// One more item at the end of the list `open` to `close`, in the list's
+// own style: a new line at the items' indent when each item has its own
+// line, else `, item`
+// before the `]`.
+fn pkgEditAppendItem(doc: PkgEditDoc, open: int, close: int, item: str) -> List<PkgEditInsert>:
+  items = pkgEditItems(doc, open, close)
+  closing = pkgEditToken(doc, close)
+  trailing = pkgEditToken(doc, close.sub(1, saturate)).kind == ","
+  commas = pkgEditCommas(doc, open.add(1, saturate), close)
+  at_close = pkgEditTokenOffset(doc, close)
+  first = items.get(0) ?: return pkgEditAppendToEmpty(doc, close, item)
+  last = items.get(items.length().sub(1, saturate)) ?: first
+  if not pkgEditToken(doc, first.first).first:
+    text = if trailing: f' ${item},' else: f', ${item}'
+    return [PkgEditInsert(at: at_close, text: text)]
+  indent = pkgEditIndent(doc, first.first)
+  mut edits: List<PkgEditInsert> = []
+  if commas and not trailing:
+    now edits.push(PkgEditInsert(at: pkgEditEndOf(doc, last.last), text: ","))
+  comma = if trailing: "," else: ""
+  if closing.first:
+    now edits.push(
+      PkgEditInsert(at: pkgEditLineStart(doc, close), text: f'${indent}${item}${comma}\n')
+    )
+  else:
+    now edits.push(PkgEditInsert(at: at_close, text: f'\n${indent}${item}${comma}'))
+  edits
+
+// The item of an empty list: `[]`, or `[` and `]` on lines of their own.
+fn pkgEditAppendToEmpty(doc: PkgEditDoc, close: int, item: str) -> List<PkgEditInsert>:
+  if pkgEditToken(doc, close).first:
+    indent = pkgEditIndent(doc, close) + "  "
+    return [PkgEditInsert(at: pkgEditLineStart(doc, close), text: f'${indent}${item}\n')]
+  [PkgEditInsert(at: pkgEditTokenOffset(doc, close), text: item)]
+
+// One more field in `Package(...)`, just before the field `before`, in
+// the constructor's
+// own style.
+fn pkgEditInsertFieldBefore(
+  doc: PkgEditDoc
+  field: str
+  before: PkgEditField
+) -> List<PkgEditInsert>:
+  commas = pkgEditCommas(doc, doc.open.add(1, saturate), doc.close)
+  if pkgEditToken(doc, before.at).first:
+    comma = if commas: "," else: ""
+    return [
+      PkgEditInsert(
+        at: pkgEditLineStart(doc, before.at)
+        text: f'${pkgEditIndent(doc, before.at)}${field}${comma}\n'
+      )
+    ]
+  [PkgEditInsert(at: pkgEditTokenOffset(doc, before.at), text: f'${field}, ')]
+
+// More fields at the end of `Package(...)`, in the constructor's own
+// style: each on its own line when
+// the fields are, else `, field`.
+fn pkgEditAppendFields(doc: PkgEditDoc, new: List<str>) -> List<PkgEditInsert>:
+  fields = pkgEditFieldsOf(doc, doc.open.add(1, saturate), doc.close)
+  close = doc.close
+  commas = pkgEditCommas(doc, doc.open.add(1, saturate), close)
+  trailing = pkgEditToken(doc, close.sub(1, saturate)).kind == ","
+  at_close = pkgEditTokenOffset(doc, close)
+  joined = joinTexts(new, ", ")
+  first = fields.get(0) ?: return [PkgEditInsert(at: at_close, text: joined)]
+  last = fields.get(fields.length().sub(1, saturate)) ?: first
+  if not pkgEditToken(doc, first.at).first:
+    text = if trailing: f' ${joined},' else: f', ${joined}'
+    return [PkgEditInsert(at: at_close, text: text)]
+  indent = pkgEditIndent(doc, first.at)
+  mut edits: List<PkgEditInsert> = []
+  if commas and not trailing:
+    now edits.push(PkgEditInsert(at: pkgEditEndOf(doc, last.end.sub(1, saturate)), text: ","))
+  mut lines: List<str> = []
+  let i = 0
+  for f in new:
+    more = i.add(1, saturate) < new.length()
+    comma = if (commas and more) or trailing: "," else: ""
+    now lines.push(f'${indent}${f}${comma}')
+    now i = i.add(1, saturate)
+  if pkgEditToken(doc, close).first:
+    now edits.push(
+      PkgEditInsert(at: pkgEditLineStart(doc, close), text: joinTexts(lines, "\n") + "\n")
+    )
+  else:
+    now edits.push(PkgEditInsert(at: at_close, text: "\n" + joinTexts(lines, "\n")))
+  edits

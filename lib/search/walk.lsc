@@ -1,0 +1,638 @@
+// The directory walk: a sorted, depth-first listing under a root.
+
+// An error of the walk or the search itself: the entry cap, a symbolic-link
+// loop under `strict`, or a pattern that does not compile.
+pub error struct SearchError:
+  path: str
+  message: str
+
+pub struct WalkOptions:
+  // The deepest entry listed: 1 lists the root's own entries only. -1 has
+  // no limit.
+  max_depth: int
+  // Follow symbolic links to directories and files. Off by default.
+  follow_links: bool
+  // List names that start with `.`. Off by default.
+  hidden: bool
+  // Skip what `.gitignore` files ignore. On by default.
+  gitignore: bool
+  // gitignore-style globs. A file is listed only when it matches one of
+  // `include` (if any are given); `exclude` drops files and whole
+  // directories. A glob without `/` matches the name at any depth.
+  include: List<str>
+  exclude: List<str>
+  // The most entries the walk may visit, skipped ones included.
+  max_entries: int
+  // Return the first error reading an entry, instead of skipping it.
+  strict: bool
+
+// The defaults: no depth limit, links not followed, hidden names skipped,
+// `.gitignore` respected, at most 1,000,000 entries visited.
+pub fn walkOptions() -> WalkOptions:
+  WalkOptions(
+    max_depth: -1
+    follow_links: false
+    hidden: false
+    gitignore: true
+    include: []
+    exclude: []
+    max_entries: 1000000
+    strict: false
+  )
+
+// One listed entry.
+pub struct Entry:
+  // The root, `/`, and the relative path; the root itself for a file root.
+  path: str
+  // The path below the root, with `/` between components.
+  relative: str
+  // `file`, `dir`, `link` (a link not followed, or a broken one), `loop` (a
+  // followed link that leads back to a directory above it; not entered),
+  // `socket` or `other`.
+  kind: str
+  // 1 for the root's own entries.
+  depth: int
+  // True when the entry is a symbolic link that was followed.
+  link: bool
+  // The size in bytes from `fs.info`; for a followed link, the link's own.
+  size: int
+
+// One directory being listed: its names and the next one to visit.
+struct WalkFrame:
+  relative: str
+  depth: int
+  names: List<str>
+  next: int
+  rules: List<IgnoreRule>
+  // The fingerprints of this directory and those above it, kept only when
+  // links are followed, and the number of links followed to reach it.
+  prints: List<str>
+  links: int
+
+fn walkJoin(root: str, relative: str) -> str:
+  if relative == "": return root
+  if root.endsWith("/"): return root + relative
+  root + "/" + relative
+
+fn walkName(path: str) -> str:
+  at = path.lastIndexOf("/") ?: return path
+  path.slice(at.add(1, saturate), path.length()) ?: path
+
+// The rules that `include` and `exclude` give, as gitignore lines at the
+// root.
+fn walkGlobs(globs: List<str>) -> List<IgnoreRule> | SearchError:
+  mut rules: List<IgnoreRule> = []
+  for text in globs:
+    rule = ignoreRule(text, "")
+    if rule == null:
+      checked = glob(text)
+      if checked is GlobError:
+        return SearchError(
+          path: text
+          message: "bad glob at byte " + checked.at.text() + ": " + checked.message
+        )
+      return SearchError(path: text, message: "empty glob")
+    now rules.push(rule)
+  rules
+
+// A directory's identity, as far as `fs` can tell: each entry's name, kind,
+// size and mode. It does not use `fs.info`'s device and inode numbers yet,
+// so two directories with the same entries look the same (see the doc's
+// gaps).
+// A name that is not UTF-8 (`walkUnnamed()`) counts by its bytes, in hex,
+// as `fs.listRaw` gives them in the same order, so two such names never
+// look alike.
+fn walkPrint[fs.read](path: str, names: List<str>) -> str:
+  let out = ""
+  mut unnamed: List<str> = []
+  if names.contains(walkUnnamed()):
+    raw <= fs.listRaw(path)
+    if raw is List<Bytes>:
+      for b in raw:
+        if b.text() is Utf8Error: now unnamed.push(b.hex())
+  let u = 0
+  for name in names:
+    if name == walkUnnamed():
+      now out = out + "/" + (unnamed.get(u) ?: "?") + "\n"
+      now u = u.add(1, saturate)
+      continue
+    info <= fs.info(walkJoin(path, name))
+    if info is IoError:
+      now out = out + name + "?\n"
+    else:
+      now out = (
+        out
+        + name
+        + ":"
+        + info.kind
+        + ":"
+        + info.size.text()
+        + ":"
+        + info.mode.text()
+        + "\n"
+      )
+  out
+
+// The rules for a directory: those above it, then its own `.gitignore`.
+// `names` is its listing: without a `.gitignore` there, nothing is read.
+fn walkRules[fs.read](
+  path: str
+  relative: str
+  names: List<str>
+  above: List<IgnoreRule>
+  on: bool
+) -> List<IgnoreRule>:
+  if not on or not walkHasIgnore(names): return above
+  // A pattern with bytes that are not UTF-8 is read with one U+FFFD for
+  // each maximal subpart of a bad sequence, so it never matches the name
+  // with those bytes (the walk passes over a name that is not UTF-8, or
+  // under `strict` fails at it).
+  // Outside a bracket class that U+FFFD matches only a real U+FFFD in a
+  // name; inside one, as in `[a\xff]` or `[!\xff]`, the class can still
+  // match names that hold none.
+  text <= walkIgnoreText(walkJoin(path, ".gitignore"))
+  if text is null: return above
+  above.concat(ignoreRules(text, relative))
+
+// The text of the `.gitignore` at `path`, or null when there is none to
+// use. It is opened without following a link at its name, as git does
+// since 2.32, so a `.gitignore` that is a symbolic link is skipped: a link
+// to a file outside the tree (a credential file, say) never decides what a
+// walk lists. `fs.open` opens only a regular file, without blocking
+// (docs/file-handle.md, "Opening"), so a folder, FIFO or other special
+// file named `.gitignore` is skipped too. It is read in one `readAt` of
+// the size the handle's fstat gives, whose buffer is allocated fallibly:
+// a `.gitignore` too large for the memory budget is skipped, as
+// `fs.readTextLossy` skipped it, instead of growing a buffer that could
+// stop the process. Bytes written past that size after the fstat are not
+// read.
+fn walkIgnoreText[fs.read](path: str) -> str | null:
+  handle <= fs.open(path, noFollow: true)
+  if handle is IoError: return null
+  info <= handle.info()
+  if info is IoError:
+    now handle.close()
+    return null
+  bytes <= handle.readAt(0, info.size)
+  now handle.close()
+  if bytes is IoError: return null
+  bytes.textLossy()
+
+// Whether a listing may hold the `.gitignore`: one named so, in any case,
+// since on a file system that ignores case `.GitIgnore` is read as it.
+fn walkHasIgnore(names: List<str>) -> bool:
+  if names.contains(".gitignore"): return true
+  for name in names:
+    if name.length() == 10 and name.lower() == ".gitignore": return true
+  false
+
+// The fixed inputs of one walk, shared by its steps and tasks.
+struct WalkPlan:
+  root: str
+  options: WalkOptions
+  includes: List<IgnoreRule>
+  excludes: List<IgnoreRule>
+
+// One name of a directory, after its `fs.info`: the entry it lists, or
+// null when the rules skip it; whether the walk goes into it, with the
+// names, fingerprints and link count its own frame starts with; or the
+// error that stops a strict walk.
+struct WalkStep:
+  entry: Entry | null
+  deeper: bool
+  children: List<str>
+  prints: List<str>
+  links: int
+  failure: IoError | SearchError | null
+
+fn walkSkipped() -> WalkStep:
+  WalkStep(entry: null, deeper: false, children: [], prints: [], links: 0, failure: null)
+
+fn walkFailed(failure: IoError | SearchError) -> WalkStep:
+  WalkStep(entry: null, deeper: false, children: [], prints: [], links: 0, failure: failure)
+
+// `dir`'s names, from `fs.listRaw`, sorted by bytes, with `walkUnnamed()`
+// in place of each that is not UTF-8. Such a name names no entry a call
+// can reach, so the walk passes over it, as it skips an entry it cannot
+// read, and counts it toward `max_entries` as it counts that one; under
+// `strict` it is an `InvalidDataError` naming `dir`, as `fs.list` gives
+// it. `fs.list` fails the whole folder at such a name, which would leave
+// out its other entries too.
+fn walkNames[fs.read](dir: str, strict: bool) -> List<str> | IoError:
+  raw <= fs.listRaw(dir)
+  if raw is IoError: return raw
+  mut out: List<str> = []
+  for b in raw:
+    name = b.text()
+    if name is str:
+      now out.push(name)
+    elif strict:
+      return InvalidDataError(message: "a name is not UTF-8", path: dir)
+    else:
+      now out.push(walkUnnamed())
+  out
+
+// The place of a name that is not UTF-8 among a walk's names: "/", which
+// no entry's name can be. The walk counts it and never looks it up.
+fn walkUnnamed() -> str:
+  "/"
+
+// Whether stepping into `info` can wait for I/O: a directory the walk may
+// go into is listed, and a link that is followed is listed or read.
+fn walkStepWaits(options: WalkOptions, frame: WalkFrame, info: FileInfo) -> bool:
+  if info.kind == "link": return options.follow_links
+  depth = frame.depth.add(1, saturate)
+  info.kind == "dir" and (options.max_depth < 0 or depth < options.max_depth)
+
+// The step for `name` in `frame`, whose `fs.info` is `info`: the rules,
+// and for a directory the walk goes into, its listing, and its
+// fingerprint when links are followed.
+fn walkStep[fs.read](plan: WalkPlan, frame: WalkFrame, name: str, info: FileInfo) -> WalkStep:
+  options = plan.options
+  relative = if frame.relative == "": name else: frame.relative + "/" + name
+  path = walkJoin(plan.root, relative)
+  depth = frame.depth.add(1, saturate)
+  let kind = info.kind
+  let followed = false
+  let children: List<str> = []
+  // A linked directory with a name that is not UTF-8, which a strict walk
+  // fails at only if it goes in, as at any other directory's (the
+  // `InvalidDataError` comes from a listing that worked).
+  let unnamed: IoError | null = null
+  if kind == "link" and options.follow_links:
+    listed <= walkNames(path, options.strict)
+    if listed is List<str>:
+      now kind = "dir"
+      now followed = true
+      now children = listed
+    elif listed is InvalidDataError:
+      now kind = "dir"
+      now followed = true
+      now unnamed = listed
+    else:
+      if listed.message == "not a directory":
+        now kind = "file"
+        now followed = true
+  is_dir = kind == "dir"
+  if options.gitignore and ignoreDecision(frame.rules, relative, name, is_dir) == 1:
+    return walkSkipped()
+  if ignoreDecision(plan.excludes, relative, name, is_dir) == 1: return walkSkipped()
+  if (
+    kind == "file"
+    and plan.includes.length() > 0
+    and ignoreDecision(plan.includes, relative, name, false) != 1
+  ):
+    return walkSkipped()
+  let deeper = is_dir and (options.max_depth < 0 or depth < options.max_depth)
+  let fingerprints = frame.prints
+  if deeper and unnamed is IoError: return walkFailed(unnamed)
+  if deeper:
+    if not followed:
+      listed <= walkNames(path, options.strict)
+      if listed is IoError:
+        if options.strict: return walkFailed(listed)
+        now deeper = false
+      else:
+        now children = listed
+  if deeper and options.follow_links:
+    fingerprint <= walkPrint(path, children)
+    // Without a followed link on the path there can be no loop. With
+    // one, a directory that looks like one above it is the loop's
+    // return, whether it is the link itself or a real directory beneath.
+    on_link = followed or frame.links > 0
+    if on_link and (frame.links >= 32 or frame.prints.contains(fingerprint)):
+      if options.strict:
+        return walkFailed(
+          SearchError(path: path, message: "a symbolic link leads back to a directory above it")
+        )
+      now kind = "loop"
+      now deeper = false
+    mut more = fingerprints
+    now more.push(fingerprint)
+    now fingerprints = more
+  WalkStep(
+    entry: Entry(
+      path: path
+      relative: relative
+      kind: kind
+      depth: depth
+      link: followed
+      size: info.size
+    )
+    deeper: deeper
+    children: children
+    prints: fingerprints
+    links: if followed: frame.links.add(1, saturate) else: frame.links
+    failure: null
+  )
+
+// The frame for the directory that `step` goes into, with its rules.
+fn walkInto[fs.read](plan: WalkPlan, frame: WalkFrame, step: WalkStep, entry: Entry) -> WalkFrame:
+  own <= walkRules(entry.path, entry.relative, step.children, frame.rules, plan.options.gitignore)
+  WalkFrame(
+    relative: entry.relative
+    depth: entry.depth
+    names: step.children
+    next: 0
+    rules: own
+    prints: step.prints
+    links: step.links
+  )
+
+fn walkTooMany(root: str, max_entries: int) -> SearchError:
+  SearchError(
+    path: root
+    message: "the walk visited more than " + max_entries.text() + " entries; raise max_entries"
+  )
+
+// Every entry under `root`, sorted by bytes within each directory, each
+// directory before its contents. A root that cannot be read is an IoError;
+// an entry that cannot be read is skipped, unless `options.strict`. More
+// than `options.max_entries` visits is a SearchError.
+//
+// Directories are walked at once, in tasks, and their entries put back in
+// this order, so the result is the one-by-one walk's (`walkInOrder`). The
+// one-by-one walk stops at its first strict error or at the entry cap; so
+// that the tasks stop too, they count their visits together, and once
+// the count passes the cap a walk that is not strict has its answer, the
+// cap's error. A strict walk then walks again one by one, unless an
+// error came first in walk order, to find which came first.
+pub fn walk[fs.read, task](root: str, options: WalkOptions) -> List<Entry> | IoError | SearchError:
+  includes = walkGlobs(options.include)!
+  excludes = walkGlobs(options.exclude)!
+  top <= fs.info(root)!
+  // A file root lists itself; a link root is always followed, as rg does.
+  names <= walkNames(root, options.strict)
+  if names is IoError:
+    // An `InvalidDataError` comes only from a listing that worked, so a
+    // linked root is a directory then, and a strict walk fails.
+    if top.kind == "dir" or names is InvalidDataError:
+      return names
+    return [
+      Entry(
+        path: root
+        relative: walkName(root)
+        kind: "file"
+        depth: 0
+        link: top.kind == "link"
+        size: top.size
+      )
+    ]
+  rules <= walkRules(root, "", names, [], options.gitignore)
+  mut prints: List<str> = []
+  if options.follow_links:
+    first <= walkPrint(root, names)
+    now prints.push(first)
+  plan = WalkPlan(root: root, options: options, includes: includes, excludes: excludes)
+  frame = WalkFrame(
+    relative: ""
+    depth: 0
+    names: names
+    next: 0
+    rules: rules
+    prints: prints
+    links: 0
+  )
+  budget = WalkBudget()
+  part <= walkDir(plan, budget, frame)
+  // The parts before a strict error, in walk order, are whole, so its
+  // visit count is the one-by-one walk's.
+  failure = part.failure
+  if failure != null and part.visits > options.max_entries:
+    return walkTooMany(root, options.max_entries)
+  if failure is IoError: return failure
+  if failure is SearchError: return failure
+  if part.over:
+    if not options.strict: return walkTooMany(root, options.max_entries)
+    again <= walkInOrder(plan, frame)
+    return again
+  part.entries
+
+// The walk one entry at a time, in order, with an explicit stack of
+// directory frames: the reference that `walkDir`'s tasks give the same
+// answer as.
+fn walkInOrder[fs.read](plan: WalkPlan, root: WalkFrame) -> List<Entry> | IoError | SearchError:
+  options = plan.options
+  mut out: List<Entry> = []
+  mut stack: List<WalkFrame> = []
+  now stack.push(root)
+  let visited = 0
+  while stack.length() > 0:
+    frame = now stack.pop() ?: break
+    name = frame.names.get(frame.next) ?: continue
+    now stack.push(
+      WalkFrame(
+        relative: frame.relative
+        depth: frame.depth
+        names: frame.names
+        next: frame.next.add(1, saturate)
+        rules: frame.rules
+        prints: frame.prints
+        links: frame.links
+      )
+    )
+    now visited = visited.add(1, saturate)
+    if visited > options.max_entries: return walkTooMany(plan.root, options.max_entries)
+    if name == walkUnnamed(): continue
+    if not options.hidden and name.startsWith("."): continue
+    relative = if frame.relative == "": name else: frame.relative + "/" + name
+    info <= fs.info(walkJoin(plan.root, relative))
+    if info is IoError:
+      if options.strict: return info
+      continue
+    step <= walkStep(plan, frame, name, info)
+    failure = step.failure
+    if failure is IoError: return failure
+    if failure is SearchError: return failure
+    entry = step.entry ?: continue
+    now out.push(entry)
+    if step.deeper:
+      inner <= walkInto(plan, frame, step, entry)
+      now stack.push(inner)
+  out
+
+// The entries that the walk visits, counted across its tasks, and the
+// directories walked in tasks of their own at the moment.
+service WalkBudget:
+  let visited: int = 0
+  let running: int = 0
+
+  // Counts `n` more visits, and gives the count so far.
+  fn visit(n: int) -> int:
+    now visited = visited.add(n, saturate)
+    visited
+
+  // True, counting one more, when fewer than `walkTasks()` directories are
+  // walked in tasks; else false, and the caller walks it in place.
+  fn start() -> bool:
+    if running >= walkTasks(): return false
+    now running = running.add(1, saturate)
+    true
+
+  // One directory's task is done.
+  fn stop() -> int:
+    now running = running.sub(1, saturate)
+    running
+
+// The most directories walked in tasks at once, so that the tasks alive,
+// each with its stack, do not grow with the size of the tree.
+fn walkTasks() -> int:
+  64
+
+// What the walk of one directory's contents found: its entries in walk
+// order and the visits it made, up to and including the strict error that
+// stopped it, if any. `over` is true when the walk's tasks together passed
+// the entry cap, and this part stopped there.
+struct WalkPart:
+  entries: List<Entry>
+  visits: int
+  failure: IoError | SearchError | null
+  over: bool
+
+// A name of a directory, as `walkDir` finds it: `step` is the step taken
+// at once, `branch` a directory walked in place, or `task` the index of the
+// task that walks it; with none of them, the name is skipped, or `failure`
+// is its strict error.
+struct WalkSlot:
+  step: WalkStep | null
+  branch: WalkBranch | null
+  task: int
+  failure: IoError | null
+
+// The step that a task takes for a directory or a followed link, and the
+// walk of what it leads to.
+struct WalkBranch:
+  step: WalkStep
+  part: WalkPart
+
+fn walkPartEmpty() -> WalkPart:
+  WalkPart(entries: [], visits: 0, failure: null, over: false)
+
+// The walk of `frame`'s names and everything under them, with each
+// directory under it walked in a task of its own; the result is in walk
+// order, as `walkInOrder` gives it.
+fn walkDir[fs.read, task](plan: WalkPlan, budget: WalkBudget, frame: WalkFrame) -> WalkPart:
+  options = plan.options
+  names = frame.names
+  visited <= budget.visit(names.length())
+  if visited > options.max_entries:
+    return WalkPart(entries: [], visits: 0, failure: null, over: true)
+  infos <= walkInfos(plan, frame)
+  mut slots: List<WalkSlot> = []
+  mut branches: List<Task<WalkBranch>> = []
+  let i = 0
+  while i < names.length():
+    name = names.get(i) ?: break
+    // An IoError stays in `found`, for a strict walk to report.
+    found = infos.get(i)
+    now i = i.add(1, saturate)
+    if found is FileInfo:
+      if walkStepWaits(options, frame, found):
+        started <= budget.start()
+        if started:
+          now slots.push(WalkSlot(step: null, branch: null, task: branches.length(), failure: null))
+          now branches.push(task walkBranchTask(plan, budget, frame, name, found))
+        else:
+          walked <= walkBranch(plan, budget, frame, name, found)
+          now slots.push(WalkSlot(step: null, branch: walked, task: -1, failure: null))
+      else:
+        step <= walkStep(plan, frame, name, found)
+        now slots.push(WalkSlot(step: step, branch: null, task: -1, failure: null))
+    elif found is IoError:
+      now slots.push(WalkSlot(step: null, branch: null, task: -1, failure: found))
+    else:
+      now slots.push(WalkSlot(step: null, branch: null, task: -1, failure: null))
+  taken <= branches
+  mut out: List<Entry> = []
+  let visits = 0
+  for slot in slots:
+    now visits = visits.add(1, saturate)
+    let step = slot.step
+    let below = walkPartEmpty()
+    branch = slot.branch ?: taken.get(slot.task)
+    if branch != null:
+      now step = branch.step
+      now below = branch.part
+    if step == null:
+      if options.strict and slot.failure is IoError:
+        return WalkPart(entries: out, visits: visits, failure: slot.failure, over: false)
+      continue
+    if step.failure != null:
+      return WalkPart(entries: out, visits: visits, failure: step.failure, over: false)
+    entry = step.entry ?: continue
+    now out.push(entry)
+    for inner in below.entries:
+      now out.push(inner)
+    now visits = visits.add(below.visits, saturate)
+    if below.over or below.failure != null:
+      return WalkPart(entries: out, visits: visits, failure: below.failure, over: below.over)
+  WalkPart(entries: out, visits: visits, failure: null, over: false)
+
+// `walkBranch` in a task that `budget.start()` counted.
+fn walkBranchTask[fs.read, task](
+  plan: WalkPlan
+  budget: WalkBudget
+  frame: WalkFrame
+  name: str
+  info: FileInfo
+) -> WalkBranch:
+  branch <= walkBranch(plan, budget, frame, name, info)
+  await budget.stop()
+  branch
+
+// The step for a directory or a followed link, and, when the walk goes
+// into it, the walk of its contents.
+fn walkBranch[fs.read, task](
+  plan: WalkPlan
+  budget: WalkBudget
+  frame: WalkFrame
+  name: str
+  info: FileInfo
+) -> WalkBranch:
+  step <= walkStep(plan, frame, name, info)
+  entry = step.entry
+  if entry == null or not step.deeper: return WalkBranch(step: step, part: walkPartEmpty())
+  inner <= walkInto(plan, frame, step, entry)
+  part <= walkDir(plan, budget, inner)
+  WalkBranch(step: step, part: part)
+
+// `fs.info` of each of `frame`'s names, in order, eight names to a task,
+// or more in a large directory, so that it starts at most 16 tasks; null
+// for a hidden name that the walk skips.
+fn walkInfos[fs.read, task](plan: WalkPlan, frame: WalkFrame) -> List<FileInfo | IoError | null>:
+  names = frame.names
+  if names.length() <= 8:
+    alone <= walkInfoRun(plan, frame, 0, names.length())
+    return alone
+  size = (names.length().add(15, saturate) / 16).max(8)
+  mut runs: List<Task<List<FileInfo | IoError | null>>> = []
+  let from = 0
+  while from < names.length():
+    to = from.add(size, saturate).min(names.length())
+    now runs.push(task walkInfoRun(plan, frame, from, to))
+    now from = to
+  got <= runs
+  mut out: List<FileInfo | IoError | null> = []
+  for run in got:
+    for info in run:
+      now out.push(info)
+  out
+
+fn walkInfoRun[fs.read](
+  plan: WalkPlan
+  frame: WalkFrame
+  from: int
+  to: int
+) -> List<FileInfo | IoError | null>:
+  mut out: List<FileInfo | IoError | null> = []
+  let i = from
+  while i < to:
+    name = frame.names.get(i) ?: break
+    now i = i.add(1, saturate)
+    if name == walkUnnamed() or (not plan.options.hidden and name.startsWith(".")):
+      now out.push(null)
+      continue
+    relative = if frame.relative == "": name else: frame.relative + "/" + name
+    info <= fs.info(walkJoin(plan.root, relative))
+    now out.push(info)
+  out

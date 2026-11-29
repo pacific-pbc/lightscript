@@ -1,0 +1,357 @@
+// launchd: user agents in the `gui/<uid>` domain, driven with launchctl.
+
+import plist
+
+// How many times `install` tries `launchctl bootstrap` before it gives up.
+// Public so a caller's preview of an install names the same count
+// (an installer's `--print` preview).
+pub const bootstrap_tries = 4
+
+// How many `launchctl print` runs `install` and `remove` make while launchd
+// still tears a booted-out job down. The package holds no clock, so it
+// waits by asking. On the Mac mini at a load of about 140 on 18 cores, one
+// print took 87 ms of wall time (200 in 17.4 s), so 1000 is about 90 s
+// there. On an idle Mac a print takes a few ms, so 1000 is several seconds.
+// launchd's default ExitTimeOut, between its SIGTERM and its SIGKILL, is
+// "system-defined" (launchd.plist(5), Darwin 27), so this is not sized to
+// it. The jobs installed through this package (small periodic watchers)
+// exit within milliseconds of the SIGTERM: one watcher's `run`, booted out
+// while running, was inactive 2 ms later (launchd's log on a Mac mini). A
+// job slow to stop on an idle Mac can outlast the wait: install then fails,
+// saying the job is still loaded, and remove keeps its plist.
+const unload_polls = 1000
+
+// How many `launchctl print` runs `install` makes between two bootstrap
+// tries, as one installing job sleeps a second there: about a second.
+const retry_polls = 200
+
+fn domainOf(m: Launchd) -> str:
+  "gui/" + m.uid.text()
+
+fn launchctl[proc](m: Launchd, args: List<str>) -> ProcessOutput | IoError:
+  await run(m.tool, args, ["LC_ALL=C"], m.timeout_ms)
+
+// The plist `install` writes for `spec`, in plutil's key order, or why a
+// Mac can't run it as written: `check`'s refusals but one (a line end in
+// an argument, which launchd takes and systemd can't: `checkFor`), and a Spec with
+// `credentials` (launchd imports none: a Mac job reads its secret from the
+// keychain or OpenBao) or a `time_zone` (StartCalendarInterval has none,
+// so the job would run in the Mac's own zone at another hour). It leaves
+// out `max_run_s`, `jitter_s` and `catch_up`, which launchd has no key for
+// and whose loss costs only a bound, a spread or a catch-up after
+// power-off. A job with a Linux unit and a Mac plist builds its two Specs
+// apart.
+pub fn launchdPlist(spec: Spec) -> plist.Value | SpecError:
+  checkFor(spec, line_ends_in_args: true)!
+  if spec.credentials.length() > 0:
+    return SpecError(
+      message: f'launchd imports no credentials (${spec.credentials.join(", ")}): a Mac job reads its secret from the keychain or OpenBao, so its Spec sets no credentials'
+    )
+  if zone := spec.time_zone:
+    return SpecError(
+      message: f'launchd has no time zone for a calendar time: it would run in the zone the Mac is set to, not ${zone}, so a Mac job sets no time_zone'
+    )
+  plistValue(spec)
+
+// The plist for `spec`, in plutil's key order, unchecked: it leaves out
+// what launchd has no key for, `credentials` and `time_zone` included.
+// Only `launchdPlist` calls it, after its checks; it is not part of
+// the API.
+fn plistValue(spec: Spec) -> plist.Value:
+  mut entries = Map<str, plist.Value>()
+  if spec.environment.length() > 0:
+    let vars: plist.Value = plist.Dict(entries: Map<str, plist.Value>())
+    for (name, value) in spec.environment:
+      now vars = plist.setPath(vars, [name], value) catch vars
+    now entries["EnvironmentVariables"] = vars
+  if spec.keep_alive: now entries["KeepAlive"] = true
+  now entries["Label"] = spec.label
+  if spec.low_priority_io: now entries["LowPriorityIO"] = true
+  if n := spec.nice: now entries["Nice"] = n
+  mut argv: List<plist.Value> = [spec.program]
+  for a in spec.args:
+    now argv.push(a)
+  if t := spec.process_type: now entries["ProcessType"] = processTypeName(t)
+  now entries["ProgramArguments"] = plist.Array(items: argv)
+  if spec.run_at_load: now entries["RunAtLoad"] = true
+  if p := spec.stderr: now entries["StandardErrorPath"] = p
+  if p := spec.stdout: now entries["StandardOutPath"] = p
+  if spec.calendar.length() == 1:
+    now entries["StartCalendarInterval"] = calendarDict(spec.calendar.get(0) ?: Calendar())
+  elif spec.calendar.length() > 1:
+    mut times: List<plist.Value> = []
+    for c in spec.calendar:
+      now times.push(calendarDict(c))
+    now entries["StartCalendarInterval"] = plist.Array(items: times)
+  if n := spec.every_s: now entries["StartInterval"] = n
+  if n := spec.restart_wait_s: now entries["ThrottleInterval"] = n
+  if p := spec.working_dir: now entries["WorkingDirectory"] = p
+  plist.Dict(entries: entries)
+
+// `t` as launchd's `ProcessType` names it.
+fn processTypeName(t: ProcessType) -> str:
+  if t == .standard: return "Standard"
+  if t == .adaptive: return "Adaptive"
+  "Interactive"
+
+fn calendarDict(c: Calendar) -> plist.Value:
+  mut entries = Map<str, plist.Value>()
+  if n := c.day: now entries["Day"] = n
+  if n := c.hour: now entries["Hour"] = n
+  if n := c.minute: now entries["Minute"] = n
+  if n := c.month: now entries["Month"] = n
+  if n := c.weekday: now entries["Weekday"] = n
+  plist.Dict(entries: entries)
+
+fn installLaunchd[proc, fs.write](m: Launchd, spec: Spec) -> null | IoError | SpecError:
+  // `launchdPlist`'s check refuses what plist.write refuses (U+FFFE and U+FFFF); this
+  // is the backstop, before anything is made, written or run.
+  text = plist.write(launchdPlist(spec)!)
+  if text is plist.WriteError: return SpecError(message: text.message)
+  await makeDir(m.dir)!
+  path = pathOf(m, spec.label)
+  await fs.writeAtomic(path, text, mode: fileMode(spec))!
+  domain = domainOf(m)
+  job = domain + "/" + spec.label
+  enabled <= launchctl(m, ["enable", job])
+  e = enabled!
+  if e.status != 0: return failed(m.tool, ["enable", job], e)
+  // A copy loaded before is unloaded first, so the new plist takes effect;
+  // bootout fails when none is loaded, which is fine. bootout can return
+  // before launchd has finished with a running job, and a bootstrap then
+  // fails with "5: Input/output error": wait until it is gone, and try
+  // again after another wait.
+  await bootoutAndWait(m, job)!
+  let tries = 0
+  let why: IoError = OtherIoError(message: "launchctl bootstrap was not tried")
+  while tries < bootstrap_tries:
+    if tries > 0: await pause(m, job)!
+    now tries = tries + 1
+    boot <= launchctl(m, ["bootstrap", domain, path])
+    b = boot!
+    if b.status == 0: return null
+    now why = failed(m.tool, ["bootstrap", domain, path], b)
+  why
+
+fn removeLaunchd[proc, fs.write](m: Launchd, label: str) -> null | IoError:
+  job = domainOf(m) + "/" + label
+  await bootoutAndWait(m, job)!
+  // A missing agents folder is made first, as install makes it, so a
+  // grant of it (grantOf) reads a plist that isn't there as nothing to
+  // delete.
+  await makeDir(m.dir)!
+  await removeIfThere(pathOf(m, label))!
+  null
+
+// Unloads `job` and waits until launchd no longer lists it. A bootout that
+// failed is the likely reason a job is still there, so its own words go
+// with the wait's error. Exit 3, "No such process", is a job that was not
+// loaded, which the wait then finds gone.
+fn bootoutAndWait[proc](m: Launchd, job: str) -> null | IoError:
+  out <= launchctl(m, ["bootout", job])
+  o = out!
+  gone <= waitUnloaded(m, job)
+  if gone is IoError:
+    if o.status == 0: return gone
+    return OtherIoError(message: gone.message + "; " + failed(m.tool, ["bootout", job], o).message)
+  null
+
+// Waits about a second before another bootstrap try, by asking launchd
+// about `job` `retry_polls` times: the job may be listed (a teardown, or
+// a copy another program loaded) or not. Any other answer is an IoError.
+fn pause[proc](m: Launchd, job: str) -> null | IoError:
+  let polls = 0
+  while polls < retry_polls:
+    now polls = polls + 1
+    out <= launchctl(m, ["print", job])
+    o = out!
+    if o.status != 0 and o.status != 113: return failed(m.tool, ["print", job], o)
+  null
+
+// Waits until launchd no longer lists `job`: `launchctl print` exits 113.
+fn waitUnloaded[proc](m: Launchd, job: str) -> null | IoError:
+  let polls = 0
+  while polls < unload_polls:
+    now polls = polls + 1
+    out <= launchctl(m, ["print", job])
+    o = out!
+    if o.status == 113: return null
+    if o.status != 0: return failed(m.tool, ["print", job], o)
+  OtherIoError(
+    message: f'${job} is still loaded after launchctl bootout and ${unload_polls} checks'
+  )
+
+fn statusLaunchd[proc](m: Launchd, label: str) -> Status | IoError:
+  job = domainOf(m) + "/" + label
+  out <= launchctl(m, ["print", job])
+  o = out!
+  if o.status == 113:
+    return Status(
+      label: label
+      loaded: false
+      running: false
+      state: ""
+      pid: null
+      last_exit: null
+      runs: null
+    )
+  if o.status != 0: return failed(m.tool, ["print", job], o)
+  text = o.stdout.text()
+  if text is Utf8Error:
+    return OtherIoError(message: f'launchctl print ${job}: its answer is not UTF-8')
+  readLaunchdPrint(label, text)
+
+fn kickLaunchd[proc](m: Launchd, label: str) -> null | IoError:
+  job = domainOf(m) + "/" + label
+  out <= launchctl(m, ["kickstart", "-k", job])
+  o = out!
+  if o.status != 0: return failed(m.tool, ["kickstart", "-k", job], o)
+  null
+
+fn startLaunchd[proc, clock](
+  m: Launchd
+  label: str
+  timeout_ms: int in 1..604800000
+) -> Status | IoError:
+  deadline = clock.monoMs().add(timeout_ms, saturate)
+  job = domainOf(m) + "/" + label
+  let wait_ms = first_wait_ms
+  let seen <= statusLaunchd(m, label)!
+  // A run already going, or starting, may have read what the caller has
+  // since changed: let it end, then start one of our own. kickstart
+  // without -k would join it.
+  while not between(seen):
+    if clock.monoMs() >= deadline:
+      return startTimedOut(label, timeout_ms, "the run already going", printText(seen))
+    now wait_ms <= nap(wait_ms, deadline)
+    now seen <= statusLaunchd(m, label)!
+  let before = seen.runs ?: 0
+  out <= launchctl(m, ["kickstart", job])
+  o = out!
+  if o.status != 0: return failed(m.tool, ["kickstart", job], o)
+  now wait_ms = first_wait_ms
+  let last = before
+  let unloaded = false
+  now seen <= statusLaunchd(m, label)!
+  // A higher count says a run began after the read above; back to "not
+  // running", it is done. Any other state ("running", "spawn scheduled",
+  // "xpcproxy" while launchd starts it) is a run not yet ended.
+  while (seen.runs ?: 0) <= before or not between(seen):
+    runs = seen.runs ?: 0
+    // A reload (an install's bootout and bootstrap) ends the run kickstarted
+    // above, and launchd counts the reloaded job from 0 again. It shows as a
+    // read with the job not loaded (bootout done, bootstrap not yet), or as
+    // a loaded count below the last one. Every run of the reloaded job
+    // began after the caller's change, so any counts; when none has begun,
+    // kickstart it again. Harm prevented: waiting for the old count to come
+    // back, which holds the caller to its whole timeout (lsc/jobs' lsc-fleet
+    // job 1249 waited out its 20-minute budget on Nov 27 after a 6:14 AM ET
+    // install mid-run).
+    if not seen.loaded:
+      now unloaded = true
+    elif unloaded or runs < last:
+      now unloaded = false
+      now before = 0
+      if runs == 0 and between(seen):
+        again <= launchctl(m, ["kickstart", job])
+        a = again!
+        if a.status != 0: return failed(m.tool, ["kickstart", job], a)
+        now wait_ms = first_wait_ms
+    if seen.loaded: now last = runs
+    if clock.monoMs() >= deadline:
+      return startTimedOut(label, timeout_ms, "the run it started", printText(seen))
+    now wait_ms <= nap(wait_ms, deadline)
+    now seen <= statusLaunchd(m, label)!
+  seen
+
+// Whether launchd has the job between runs: its own word "not running",
+// or not loaded at all (kickstart then answers 113, which `start` gives).
+// "running", "spawn scheduled" and "xpcproxy" are a run going or starting.
+fn between(s: Status) -> bool:
+  not s.loaded or s.state == "not running"
+
+fn printText(s: Status) -> str:
+  runs = if r := s.runs: r.text() else: "none"
+  f'${if s.state == "": "not loaded" else: s.state}, runs ${runs}'
+
+// The Status in `text`, what `launchctl print gui/<uid>/<label>` printed.
+// It has no machine format (Apple says it is not an API), so this reads
+// only the job's own top-level lines, one tab in, and only four of them:
+// `state` (required), `pid`, `last exit code` ("0", "78: EX_CONFIG",
+// "(never exited)") and `runs`. Lines in nested blocks (`state = active`
+// of a coalition) are skipped. A first line that does not name the job,
+// no closing `}`, no `state`, a value of those four it cannot read, or one
+// of them twice is an IoError naming the line, never a Status of zeros.
+pub fn readLaunchdPrint(label: str, text: str) -> Status | IoError:
+  let header = false
+  let closed = false
+  let state: str | null = null
+  let pid: int | null = null
+  let saw_pid = false
+  let last_exit: int | null = null
+  let saw_exit = false
+  let runs: int | null = null
+  let n = 0
+  for line in text.split("\n"):
+    now n = n.add(1, saturate)
+    blank = line.trim() == ""
+    if closed:
+      if not blank: return unreadable(label, n, line, "text after the job's closing }")
+      continue
+    if not header:
+      if blank: continue
+      if not line.endsWith("/" + label + " = {"):
+        return unreadable(label, n, line, "the first line does not name the job")
+      now header = true
+      continue
+    if line == "}":
+      now closed = true
+      continue
+    if blank: continue
+    top = (
+      line.stripPrefix("\t")
+      ?: return unreadable(label, n, line, "a line outside the job's block")
+    )
+    if top.startsWith("\t"): continue
+    pair = top.cut(" = ") ?: continue
+    (key, value) = pair
+    if key == "state":
+      if state != null: return unreadable(label, n, line, "a second state line")
+      if value.trim() == "": return unreadable(label, n, line, "the state is empty")
+      now state = value
+    elif key == "pid":
+      if saw_pid: return unreadable(label, n, line, "a second pid line")
+      now saw_pid = true
+      got = int.parse(value)
+      if not (got is int) or got < 1:
+        return unreadable(label, n, line, "the pid is not a process id")
+      now pid = got
+    elif key == "last exit code":
+      if saw_exit: return unreadable(label, n, line, "a second last exit code line")
+      now saw_exit = true
+      if value != "(never exited)":
+        (head, _) = value.cut(":") ?: (value, "")
+        got = int.parse(head)
+        if not (got is int): return unreadable(label, n, line, "the last exit code is not a number")
+        now last_exit = got
+    elif key == "runs":
+      if runs != null: return unreadable(label, n, line, "a second runs line")
+      got = int.parse(value)
+      if not (got is int) or got < 0: return unreadable(label, n, line, "runs is not a count")
+      now runs = got
+  if not header: return unreadable(label, 0, "", "the answer is empty")
+  if not closed: return unreadable(label, n, "", "the job's block has no closing }")
+  s = state ?: return unreadable(label, 0, "", "there is no state line")
+  Status(
+    label: label
+    loaded: true
+    running: s == "running"
+    state: s
+    pid: pid
+    last_exit: last_exit
+    runs: runs
+  )
+
+fn unreadable(label: str, n: int, line: str, why: str) -> IoError:
+  where = if n == 0: "" else: f' line ${n}, "${line.replace("\t", "\\t")}":'
+  OtherIoError(message: f'launchctl print of ${label}:${where} ${why}')

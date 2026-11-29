@@ -1,0 +1,2253 @@
+import value
+
+// The query planner (where.c), for tables without sqlite_stat1 or
+// sqlite_stat4 data. For each table of a join it lists the loops that could
+// visit it (whereLoopAddBtree): a full scan, a rowid lookup or range, a
+// scan of an index's keys and range, or an automatic index. Each loop gets
+// SQLite's estimate of its rows and cost, in LogEst units (ten times the
+// base-2 logarithm). Then it picks the cheapest order of loops
+// (wherePathSolver). When the query has an ORDER BY, it counts the cost of
+// sorting, unless the loops already deliver the rows in that order.
+//
+// gen describes the query's terms as whereexpr.c's exprAnalyze leaves
+// them, and turns the levels into loops (wherecode.c).
+//
+// An OR whose terms each have an index or rowid lookup gets a loop that
+// runs each term as a WHERE of its own (whereLoopAddOr, WHERE_MULTI_OR).
+// A partial index is tried when each conjunct of its WHERE is implied by
+// a term of the WHERE being planned (whereUsablePartialIndex); gen finds
+// which terms imply which conjuncts.
+//
+// Not here yet: GROUP BY order, the two-pass scan for NULLS FIRST and
+// NULLS LAST, and a FROM query's own ORDER BY.
+
+// ---------------------------------------------------------------------
+// LogEst arithmetic (util.c)
+
+// sqlite3LogEst: about 10 * log2(n).
+pub fn logEst(n: int) -> int:
+  if n < 2: return 0
+  let x = n
+  let y = 40
+  if x < 8:
+    while x < 8:
+      now y = y.sub(10, saturate)
+      now x = x.mul(2, saturate)
+  else:
+    while x > 255:
+      now y = y.add(40, saturate)
+      now x = x.shiftRight(4)
+    while x > 15:
+      now y = y.add(10, saturate)
+      now x = x.shiftRight(1)
+  logEstFrac(x.bitAnd(7)).add(y, saturate).sub(10, saturate)
+
+fn logEstFrac(i: int) -> int:
+  if:
+    | i == 1: 2
+    | i == 2: 3
+    | i == 3: 5
+    | i == 4: 6
+    | i == 5: 7
+    | i == 6: 8
+    | i == 7: 9
+    | else: 0
+
+// sqlite3LogEstAdd: the LogEst of the sum of two.
+pub fn logEstAdd(a: int, b: int) -> int:
+  if a >= b: return logEstAddTo(a, a.sub(b, saturate))
+  logEstAddTo(b, b.sub(a, saturate))
+
+fn logEstAddTo(hi: int, d: int) -> int:
+  if d > 49: return hi
+  if d > 31: return hi.add(1, saturate)
+  bump = if:
+    | d <= 1: 10
+    | d <= 3: 9
+    | d <= 5: 8
+    | d <= 8: 7
+    | d <= 11: 6
+    | d <= 14: 5
+    | d <= 18: 4
+    | d <= 24: 3
+    | else: 2
+  hi.add(bump, saturate)
+
+// where.c's estLog: the LogEst of log2(N), for a LogEst N.
+pub fn estLog(n: int) -> int:
+  if n <= 10: return 0
+  logEst(n).sub(33, saturate)
+
+// ---------------------------------------------------------------------
+// Operators (whereInt.h's WO_*) and loop flags (WHERE_*).
+
+pub fn woIn() -> int:
+  0x1
+
+pub fn woEq() -> int:
+  0x2
+
+pub fn woGt() -> int:
+  0x4
+
+pub fn woLe() -> int:
+  0x8
+
+pub fn woLt() -> int:
+  0x10
+
+pub fn woGe() -> int:
+  0x20
+
+pub fn woIs() -> int:
+  0x80
+
+pub fn woIsNull() -> int:
+  0x100
+
+pub fn woOr() -> int:
+  0x200
+
+pub fn woAnd() -> int:
+  0x400
+
+pub fn woEquiv() -> int:
+  0x800
+
+pub fn woAll() -> int:
+  0x3fff
+
+pub fn woSingle() -> int:
+  0x1ff
+
+pub fn whereColumnEq() -> int:
+  0x1
+
+pub fn whereColumnRange() -> int:
+  0x2
+
+pub fn whereColumnIn() -> int:
+  0x4
+
+pub fn whereColumnNull() -> int:
+  0x8
+
+pub fn whereConstraint() -> int:
+  0xf
+
+pub fn whereTopLimit() -> int:
+  0x10
+
+pub fn whereBtmLimit() -> int:
+  0x20
+
+pub fn whereIdxOnly() -> int:
+  0x40
+
+pub fn whereIpk() -> int:
+  0x100
+
+pub fn whereIndexed() -> int:
+  0x200
+
+pub fn whereVirtualTable() -> int:
+  0x400
+
+pub fn whereOneRow() -> int:
+  0x1000
+
+pub fn whereMultiOr() -> int:
+  0x2000
+
+pub fn whereAutoIndex() -> int:
+  0x4000
+
+pub fn whereUnqWanted() -> int:
+  0x10000
+
+pub fn whereTransCons() -> int:
+  0x200000
+
+// What a DISTINCT needs (WHERE_DISTINCT_*): nothing, as the rows are
+// unique; or a test against the row before, as equal rows come together.
+pub fn distinctUnique() -> int:
+  1
+
+pub fn distinctOrdered() -> int:
+  2
+
+// wherePathSatisfiesOrderBy's modes (WHERE_GROUPBY, WHERE_DISTINCTBY,
+// WHERE_ORDERBY_LIMIT).
+fn obGroupBy() -> int:
+  1
+
+fn obDistinctBy() -> int:
+  2
+
+fn obLimit() -> int:
+  4
+
+// ---------------------------------------------------------------------
+// The query, as gen describes it.
+
+// A column of a table of the join that an expression reads.
+pub struct Ref:
+  source: int
+  column: int
+
+// One term of the WHERE clause (a WhereTerm), with what exprAnalyze found.
+// A cursor is a table of the join (0 up), another query's table (64 up),
+// or -1.
+pub struct Term:
+  op: int  // eOperator: wo* bits, or 0
+  left: int  // leftCursor
+  column: int  // leftColumn; -1 is the rowid
+  prereq_right: int
+  prereq_all: int
+  virtual: bool  // TERM_VIRTUAL: added by the analysis
+  vnull: bool  // TERM_VNULL: `x > NULL` from `x IS NOT NULL`
+  parent: int  // iParent, or -1
+  outer_on: bool  // from a LEFT JOIN's ON (EP_OuterON)
+  join: int  // that LEFT JOIN's table
+  aff: int  // the comparison's affinity (comparisonAffinity)
+  coll: int  // its collation (sqlite3ExprCompareCollSeq)
+  n_in: int  // an IN list's length
+  in_select: bool  // an IN (SELECT)
+  rhs: int  // the right side's cursor when it is a column, else -1
+  rhs_column: int
+  rhs_bare: bool  // the right side is a column with no COLLATE
+  rhs_small: bool  // the right side is an integer from -1 to 1
+  ob_aff_ok: bool  // the right side's affinity is none or the left's
+  refs: List<Ref>  // the columns of the join's tables it reads, outside subqueries
+  indexable: int  // an OR: the tables a lookup by each of its terms might serve (WhereOrInfo.indexable)
+  clause: List<Term>  // an OR: its terms; a term of an OR that is an AND: the AND's terms
+  clause_base: int  // the terms of `clause` before the analysis's (nBase)
+  // The conjuncts of partial indexes' WHERE it implies (whereUsablePartialIndex).
+  implies: List<Implied>
+
+// A conjunct, numbered `part`, of the WHERE of partial index `index`.
+pub struct Implied:
+  index: int
+  part: int
+
+// A table of the join (a SrcItem and its Table).
+pub struct Table:
+  ident: int  // the same for two uses of one table
+  row_est: int  // nRowLogEst
+  sz_row: int  // szTabRow
+  rowid_alias: int  // its INTEGER PRIMARY KEY column, or -1
+  left: bool  // the right table of a LEFT JOIN
+  outer: bool  // JT_OUTER
+  cross: bool  // JT_CROSS
+  auto_ok: bool  // an automatic index may be built on it
+  ephemeral: bool  // a view or a query in FROM
+  indexed_by: bool
+  not_indexed: bool
+  affs: List<int>  // its columns' affinities
+  // A built-in virtual table's best-index: 1 jsonEachBestIndex, 2
+  // pragmaVtabBestIndex; or 0. Its HIDDEN columns are from `hidden` on,
+  // `n_hidden` of them.
+  vtab: int
+  hidden: int
+  n_hidden: int
+
+// An index of a table of the join, in its table's pIndex order.
+pub struct Index:
+  source: int
+  columns: List<int>  // the key columns (aiColumn), as the table numbers them
+  colls: List<int>
+  desc: List<bool>
+  not_null: List<bool>  // each key column's NOT NULL
+  affs: List<int>
+  unique: bool
+  uniq_not_null: bool
+  partial: bool
+  n_part: int  // a partial index's conjuncts
+  covering: bool  // the query reads no column it lacks, or its WHERE fixes (wherePartIdxExpr)
+  sz_row: int  // szIdxRow
+  forced: bool  // its table's INDEXED BY names it
+
+// An ORDER BY term, or a result column for DISTINCT.
+pub struct OrderTerm:
+  source: int  // a table of the join when the term is its column, else -1
+  column: int  // -1 is the rowid
+  coll: int
+  desc: bool
+  bignull: bool
+  mask: int  // the tables it reads
+  constant: bool
+
+pub struct Query:
+  tables: List<Table>
+  indexes: List<Index>
+  terms: List<Term>
+  n_base: int  // the terms the WHERE gave, before the analysis's
+  order: List<OrderTerm>
+  result: List<OrderTerm>
+  want_distinct: bool
+  n_result: int
+  query_loop: int  // pParse->nQueryLoop
+  n_level: int  // the tables to plan, the first of `tables`; the rest are an OR term's tables not yet open
+  limit: int  // a constant LIMIT's LogEst, which a sort's cost weighs (WHERE_USE_LIMIT), or -1
+
+// One loop of the plan, outermost first.
+pub struct Level:
+  source: int
+  flags: int
+  index: int  // into Query.indexes, or -1
+  terms: List<int>  // the terms it uses (aLTerm): equalities, then the range
+  n_eq: int
+  n_btm: int
+  n_top: int
+  rev: bool  // scan it backwards
+  idx_num: int  // a virtual table's plan number (idxNum)
+  omit: int  // the terms of `terms` a virtual table enforces, as bits (omitMask)
+
+pub struct Plan:
+  levels: List<Level>
+  n_ob_sat: int  // the ORDER BY terms the loops deliver
+  n_row_out: int
+  distinct: int
+  distinct_by: bool  // the result set stood in for the ORDER BY
+
+// ---------------------------------------------------------------------
+// The planner's own state.
+
+struct WLoop:
+  tab: int
+  mask: int
+  prereq: int
+  flags: int
+  index: int
+  terms: List<int>
+  n_eq: int
+  n_btm: int
+  n_top: int
+  sort_idx: int
+  setup: int
+  run: int
+  out: int
+  sz_idx: int
+  idx_num: int
+  omit: int
+  ordered: int  // a virtual table's ORDER BY terms it delivers (isOrdered)
+
+// An index as a probe sees it: the key columns, then the rowid. The rowid
+// table itself is the probe `ipk`, of one column.
+struct Probe:
+  ipk: bool
+  index: int
+  columns: List<int>  // normalized: the rowid and its alias are -1
+  raw: List<int>  // as aiColumn has them
+  n_key: int
+  affs: List<int>
+  colls: List<int>
+  desc: List<bool>
+  not_null: List<bool>
+  unique: bool
+  uniq_not_null: bool
+  row_est: List<int>
+  sz_row: int
+  covering: bool
+  partial: bool
+  n_part: int
+  forced: bool
+
+// While an OR's terms are tried (`collecting`, pBuilder->pOrSet), `q` is
+// one term's WHERE: its own `own` terms, then the terms of the WHERE around
+// it (pOuter), and a loop adds only its prerequisites and costs to
+// `or_set`.
+struct Builder:
+  q: Query
+  order: List<OrderTerm>
+  mut loops: List<WLoop>
+  mut limit: int
+  mut stop: bool
+  mut sort_idx: int  // pNew->iSortIdx, which carries over between tables
+  mut star_done: bool
+  mut star_used: bool
+  top: List<Term>  // the WHERE's terms (pWInfo->sWC)
+  own: int
+  collecting: bool
+  mut or_set: List<OrCost>
+
+// A WhereOrCost.
+struct OrCost:
+  prereq: int
+  run: int
+  out: int
+
+struct Hit:
+  term: int
+  equiv: int
+
+fn termAt(q: Query, i: int) -> Term:
+  (
+    q.terms.get(i)
+    ?: Term(
+      op: 0
+      left: -1
+      column: -2
+      prereq_right: -1
+      prereq_all: -1
+      virtual: true
+      vnull: false
+      parent: -1
+      outer_on: false
+      join: -1
+      aff: 0
+      coll: 0
+      n_in: 0
+      in_select: false
+      rhs: -1
+      rhs_column: -2
+      rhs_bare: false
+      rhs_small: false
+      ob_aff_ok: false
+      refs: []
+      indexable: 0
+      clause: []
+      clause_base: 0
+      implies: []
+    )
+  )
+
+fn bit(i: int) -> int:
+  if i < 0 or i > 63: return 0
+  1.shiftLeft(i, wrap)
+
+fn intAt(xs: List<int>, i: int) -> int:
+  xs.get(i) ?: 0
+
+fn boolAt(xs: List<bool>, i: int) -> bool:
+  xs.get(i) ?: false
+
+fn contains(xs: List<int>, v: int) -> bool:
+  for x in xs:
+    if x == v: return true
+  false
+
+// xs[i] = v, when i is in range.
+fn put<T>(mut xs: List<T>, i: int, v: T):
+  if i >= 0 and i < xs.length(): now xs[i] = v
+
+// sqlite3IndexAffinityOk: whether a comparison of affinity `aff` can use
+// a column of affinity `col_aff`.
+pub fn affinityOk(aff: int, col_aff: int) -> bool:
+  if aff < value.affText(): return true
+  if aff == value.affText(): return col_aff == value.affText()
+  col_aff >= value.affNumeric()
+
+// ---------------------------------------------------------------------
+// Finding terms (whereScanInit and whereScanNext): the terms that compare
+// column `col` of cursor `cur` by one of the operators `op_mask`, and
+// through `x = y` terms (WO_EQUIV) those that compare a column equal to it,
+// up to ten deep. For an index's column (`check`), the comparison must
+// suit the column's affinity and collation.
+
+fn scanTerms(
+  q: Query
+  cur: int
+  col: int
+  op_mask: int
+  check: bool
+  idx_aff: int
+  idx_coll: int
+) -> List<Hit>:
+  mut hits: List<Hit> = []
+  mut curs: List<int> = [cur]
+  mut cols: List<int> = [col]
+  let equiv = 1
+  while true:
+    c_cur = curs.get(equiv.sub(1, saturate)) ?: break
+    c_col = cols.get(equiv.sub(1, saturate)) ?: break
+    let k = 0
+    for t in q.terms:
+      if t.left == c_cur and t.column == c_col and (equiv <= 1 or not t.outer_on):
+        if (
+          t.op.bitAnd(woEquiv()) != 0
+          and curs.length() < 11
+          and t.rhs >= 0
+          and not hasPair(curs, cols, t.rhs, t.rhs_column)
+        ):
+          now curs.push(t.rhs)
+          now cols.push(t.rhs_column)
+        if (
+          t.op.bitAnd(op_mask) != 0
+          and termSuits(t, check, idx_aff, idx_coll)
+          and not selfEquality(t, cur, col)
+        ):
+          now hits.push(Hit(term: k, equiv: equiv))
+      now k = k.add(1, saturate)
+    if equiv >= curs.length(): break
+    now equiv = equiv.add(1, saturate)
+  hits
+
+fn hasPair(curs: List<int>, cols: List<int>, c: int, col: int) -> bool:
+  let i = 0
+  for x in curs:
+    if x == c and intAt(cols, i) == col: return true
+    now i = i.add(1, saturate)
+  false
+
+fn termSuits(t: Term, check: bool, idx_aff: int, idx_coll: int) -> bool:
+  if not check or t.op.bitAnd(woIsNull()) != 0: return true
+  if not affinityOk(t.aff, idx_aff): return false
+  t.coll == idx_coll
+
+// `x = x`, through the equivalences, finds nothing.
+fn selfEquality(t: Term, cur: int, col: int) -> bool:
+  t.op.bitAnd(woEq().bitOr(woIs())) != 0 and t.rhs_bare and t.rhs == cur and t.rhs_column == col
+
+// sqlite3WhereFindTerm: the first matching term whose right side reads no
+// table of `not_ready`, preferring one that reads no table at all and is an
+// equality; or -1.
+fn findTerm(
+  q: Query
+  cur: int
+  col: int
+  not_ready: int
+  op_mask: int
+  check: bool
+  idx_aff: int
+  idx_coll: int
+) -> int:
+  eq_ops = op_mask.bitAnd(woEq().bitOr(woIs()))
+  let found = -1
+  for h in scanTerms(q, cur, col, op_mask, check, idx_aff, idx_coll):
+    t = termAt(q, h.term)
+    if t.prereq_right.bitAnd(not_ready) == 0:
+      if t.prereq_right == 0 and t.op.bitAnd(eq_ops) != 0: return h.term
+      if found < 0: now found = h.term
+  found
+
+// ---------------------------------------------------------------------
+// The probes of a table: its rowid, then its indexes.
+
+fn tableAt(q: Query, s: int) -> Table:
+  (
+    q.tables.get(s)
+    ?: Table(
+      ident: -1
+      row_est: 200
+      sz_row: 1
+      rowid_alias: -1
+      left: false
+      outer: false
+      cross: false
+      auto_ok: false
+      ephemeral: false
+      indexed_by: false
+      not_indexed: false
+      affs: []
+      vtab: 0
+      hidden: 0
+      n_hidden: 0
+    )
+  )
+
+fn normColumn(tab: Table, c: int) -> int:
+  if c == tab.rowid_alias: return -1
+  c
+
+// sqlite3DefaultRowEst: the rows an index holds, then the rows that equal
+// a key on its first 1, 2, ... columns: 10, 9, 8, 7, 6, then 5; 1 for a
+// whole key of a UNIQUE index.
+fn defaultRowEst(tab_rows: int, n_key: int, unique: bool, partial: bool) -> List<int>:
+  let x = tab_rows.max(99)
+  if partial: now x = x.sub(10, saturate)
+  mut a: List<int> = [x]
+  let i = 1
+  while i <= n_key:
+    est = if:
+      | i == 1: 33
+      | i == 2: 32
+      | i == 3: 30
+      | i == 4: 28
+      | i == 5: 26
+      | else: 23
+    now a.push(if unique and i == n_key: 0 else: est)
+    now i = i.add(1, saturate)
+  now a.push(0)
+  a
+
+fn ipkProbe(tab: Table) -> Probe:
+  Probe(
+    ipk: true
+    index: -1
+    columns: [-1]
+    raw: [-1]
+    n_key: 1
+    affs: [0]
+    colls: [0]
+    desc: [false]
+    not_null: [true]
+    unique: true
+    uniq_not_null: false
+    row_est: [tab.row_est, 0]
+    sz_row: 3
+    covering: false
+    partial: false
+    n_part: 0
+    forced: false
+  )
+
+fn indexProbe(tab: Table, i: int, ix: Index) -> Probe:
+  mut columns: List<int> = []
+  mut raw: List<int> = []
+  for c in ix.columns:
+    now columns.push(normColumn(tab, c))
+    now raw.push(c)
+  now columns.push(-1)
+  now raw.push(-1)
+  mut desc: List<bool> = []
+  for d in ix.desc:
+    now desc.push(d)
+  now desc.push(false)
+  mut not_null: List<bool> = []
+  for nn in ix.not_null:
+    now not_null.push(nn)
+  now not_null.push(true)
+  n_key = ix.columns.length()
+  Probe(
+    ipk: false
+    index: i
+    columns: columns
+    raw: raw
+    n_key: n_key
+    affs: ix.affs
+    colls: ix.colls
+    desc: desc
+    not_null: not_null
+    unique: ix.unique
+    uniq_not_null: ix.uniq_not_null
+    row_est: defaultRowEst(tab.row_est, n_key, ix.unique, ix.partial)
+    sz_row: ix.sz_row
+    covering: ix.covering
+    partial: ix.partial
+    n_part: ix.n_part
+    forced: ix.forced
+  )
+
+// The probes whereLoopAddBtree tries, in order: INDEXED BY's index alone;
+// or the rowid, then (unless NOT INDEXED) each index.
+fn probesOf(q: Query, s: int) -> List<Probe>:
+  tab = tableAt(q, s)
+  mut out: List<Probe> = []
+  if tab.indexed_by:
+    let i = 0
+    for ix in q.indexes:
+      if ix.source == s and ix.forced: now out.push(indexProbe(tab, i, ix))
+      now i = i.add(1, saturate)
+    return out
+  now out.push(ipkProbe(tab))
+  if tab.not_indexed: return out
+  let i = 0
+  for ix in q.indexes:
+    if ix.source == s: now out.push(indexProbe(tab, i, ix))
+    now i = i.add(1, saturate)
+  out
+
+// indexMightHelpWithOrderBy
+fn mightHelpOrder(order: List<OrderTerm>, p: Probe, s: int) -> bool:
+  for o in order:
+    if o.source == s:
+      if o.column < 0: return true
+      let j = 0
+      while j < p.n_key:
+        if o.column == intAt(p.raw, j): return true
+        now j = j.add(1, saturate)
+  false
+
+// constraintCompatibleWithOuterJoin, for a LEFT JOIN's table: only its own
+// ON terms.
+fn fitsOuterJoin(t: Term, s: int) -> bool:
+  t.outer_on and t.join == s
+
+// columnIsGoodIndexCandidate: not the first column of an index.
+fn goodCandidate(q: Query, s: int, col: int) -> bool:
+  for ix in q.indexes:
+    if ix.source == s:
+      let j = 0
+      for c in ix.columns:
+        if c == col:
+          if j == 0: return false
+          break
+        now j = j.add(1, saturate)
+  true
+
+// termCanDriveIndex: whether an automatic index on its column could serve
+// term `t`.
+fn canDriveIndex(q: Query, t: Term, s: int, not_ready: int) -> bool:
+  tab = tableAt(q, s)
+  if t.left != s: return false
+  if t.op.bitAnd(woEq().bitOr(woIs())) == 0: return false
+  if tab.left and not fitsOuterJoin(t, s): return false
+  if t.prereq_right.bitAnd(not_ready) != 0: return false
+  if t.column < 0: return false
+  if not affinityOk(t.aff, intAt(tab.affs, t.column)): return false
+  goodCandidate(q, s, t.column)
+
+pub fn termCanDriveIndex(q: Query, term: int, s: int, not_ready: int) -> bool:
+  canDriveIndex(q, termAt(q, term), s, not_ready)
+
+// sqlite3ExprCoveredByIndex: every column of table `s` that the term reads
+// is in the index (a subquery is not looked into).
+fn coveredByIndex(t: Term, s: int, p: Probe) -> bool:
+  for r in t.refs:
+    if r.source == s and r.column >= 0 and not contains(p.raw, r.column): return false
+  true
+
+// ---------------------------------------------------------------------
+// Estimates
+
+// whereLoopOutputAdjust: each term the loop doesn't use but can test keeps
+// 15/16 of its rows; and with an equality among them, a quarter of the
+// table at most (half, against -1, 0 or 1).
+fn outputAdjust(b: Builder, prereq: int, mask: int, used: List<int>, out: int, n_row: int) -> int:
+  q = b.q
+  if q.tables.length() <= 1 and b.order.length() == 0: return out
+  not_allowed = prereq.bitOr(mask).bitNot()
+  let n_out = out
+  let reduce = 0
+  let i = 0
+  while i < q.n_base:
+    t = termAt(q, i)
+    if t.prereq_all.bitAnd(not_allowed) == 0 and t.prereq_all.bitAnd(mask) != 0 and not t.virtual:
+      let in_loop = false
+      for x in used:
+        if x == i or termAt(q, x).parent == i: now in_loop = true
+      if not in_loop:
+        now n_out = n_out.sub(1, saturate)
+        if t.op.bitAnd(woEq().bitOr(woIs())) != 0:
+          k = if t.rhs_small: 10 else: 20
+          if reduce < k: now reduce = k
+    now i = i.add(1, saturate)
+  cap = n_row.sub(reduce, saturate)
+  if n_out > cap: return cap
+  n_out
+
+// whereRangeScanEst without statistics: a quarter of the rows for each
+// bound (but `x > NULL`), and a quarter again for both.
+fn rangeScanEst(q: Query, lower: int, upper: int, n_out0: int) -> int:
+  let n_new = n_out0
+  if lower >= 0 and not termAt(q, lower).vnull: now n_new = n_new.sub(20, saturate)
+  if upper >= 0 and not termAt(q, upper).vnull: now n_new = n_new.sub(20, saturate)
+  if lower >= 0 and upper >= 0: now n_new = n_new.sub(20, saturate)
+  let n_out = n_out0
+  if lower >= 0: now n_out = n_out.sub(1, saturate)
+  if upper >= 0: now n_out = n_out.sub(1, saturate)
+  if n_new < 10: now n_new = 10
+  if n_new < n_out: now n_out = n_new
+  n_out
+
+// ---------------------------------------------------------------------
+// The loop list (whereLoopInsert)
+
+// whereLoopCheaperProperSubset
+fn cheaperSubset(x: WLoop, y: WLoop) -> bool:
+  if x.run > y.run and x.out > y.out: return false
+  if x.n_eq < y.n_eq and x.index == y.index: return true
+  if x.terms.length() >= y.terms.length(): return false
+  for t in x.terms:
+    if not contains(y.terms, t): return false
+  if x.flags.bitAnd(whereIdxOnly()) != 0 and y.flags.bitAnd(whereIdxOnly()) == 0: return false
+  true
+
+// whereLoopAdjustCost: cheaper than a loop that uses a subset of its
+// terms, and dearer than one that uses more.
+fn adjustCost(loops: List<WLoop>, t0: WLoop) -> WLoop:
+  if t0.flags.bitAnd(whereIndexed()) == 0: return t0
+  let run = t0.run
+  let out = t0.out
+  for p in loops:
+    if p.tab == t0.tab and p.flags.bitAnd(whereIndexed()) != 0:
+      t = withCost(t0, run, out)
+      if cheaperSubset(p, t):
+        now run = p.run.min(run)
+        now out = p.out.sub(1, saturate).min(out)
+      elif cheaperSubset(t, p):
+        now run = p.run.max(run)
+        now out = p.out.add(1, saturate).max(out)
+  withCost(t0, run, out)
+
+fn withCost(t: WLoop, run: int, out: int) -> WLoop:
+  WLoop(
+    tab: t.tab
+    mask: t.mask
+    prereq: t.prereq
+    flags: t.flags
+    index: t.index
+    terms: t.terms
+    n_eq: t.n_eq
+    n_btm: t.n_btm
+    n_top: t.n_top
+    sort_idx: t.sort_idx
+    setup: t.setup
+    run: run
+    out: out
+    sz_idx: t.sz_idx
+    idx_num: t.idx_num
+    omit: t.omit
+    ordered: t.ordered
+  )
+
+// whereLoopFindLesser: from `start`, a loop the template should replace;
+// the list's length to add it; or -1 when a loop there is better.
+fn findLesser(loops: List<WLoop>, start: int, t: WLoop) -> int:
+  let i = start
+  while i < loops.length():
+    p = loops.get(i) ?: break
+    if p.tab == t.tab and p.sort_idx == t.sort_idx:
+      if (
+        p.flags.bitAnd(whereAutoIndex()) != 0
+        and t.flags.bitAnd(whereIndexed()) != 0
+        and t.flags.bitAnd(whereColumnEq()) != 0
+        and p.prereq.bitAnd(t.prereq) == t.prereq
+      ):
+        return i
+      if (
+        p.prereq.bitAnd(t.prereq) == p.prereq
+        and p.setup <= t.setup
+        and p.run <= t.run
+        and p.out <= t.out
+      ):
+        return -1
+      if p.prereq.bitAnd(t.prereq) == t.prereq and p.run >= t.run and p.out >= t.out: return i
+    now i = i.add(1, saturate)
+  loops.length()
+
+fn insertLoop(mut b: Builder, t0: WLoop):
+  if b.limit <= 0:
+    now b.stop = true
+    if b.collecting: now b.or_set = []
+    return
+  now b.limit = b.limit.sub(1, saturate)
+  let mut loops = b.loops
+  now b.loops = []
+  t = adjustCost(loops, t0)
+  if b.collecting:
+    now b.loops = loops
+    if t.terms.length() > 0: now b.or_set = orInsert(b.or_set, t.prereq, t.run, t.out)
+    return
+  k = findLesser(loops, 0, t)
+  if k >= 0:
+    if k >= loops.length():
+      now loops.push(t)
+    else:
+      // Drop the later loops the template also beats.
+      let j = k.add(1, saturate)
+      while j < loops.length():
+        m = findLesser(loops, j, t)
+        if m < 0 or m >= loops.length(): break
+        mut kept: List<WLoop> = []
+        let i = 0
+        for w in loops:
+          if i != m: now kept.push(w)
+          now i = i.add(1, saturate)
+        now loops = kept
+        now j = m
+      put(mut loops, k, t)
+  now b.loops = loops
+
+// whereOrInsert: the set keeps the three cheapest entries seen. An entry
+// that needs no more and costs no more takes the place of one; one that a
+// kept entry beats is dropped. When the set is full, the new entry takes
+// the place of the cheapest, if it is cheaper still, as SQLite has it.
+fn orInsert(set: List<OrCost>, prereq: int, run: int, out: int) -> List<OrCost>:
+  mut s: List<OrCost> = []
+  for p in set:
+    now s.push(p)
+  let i = 0
+  for p in set:
+    if run <= p.run and prereq.bitAnd(p.prereq) == prereq:
+      put(mut s, i, OrCost(prereq: prereq, run: run, out: p.out.min(out)))
+      return s
+    if p.run <= run and p.prereq.bitAnd(prereq) == p.prereq: return set
+    now i = i.add(1, saturate)
+  if s.length() < 3:
+    now s.push(OrCost(prereq: prereq, run: run, out: out))
+    return s
+  let k = 0
+  let j = 1
+  while j < s.length():
+    if (
+      (s.get(k) ?: OrCost(prereq: 0, run: 0, out: 0)).run
+      >(s.get(j) ?: OrCost(prereq: 0, run: 0, out: 0)).run
+    ):
+      now k = j
+    now j = j.add(1, saturate)
+  pk = s.get(k) ?: return set
+  if pk.run <= run: return set
+  put(mut s, k, OrCost(prereq: prereq, run: run, out: pk.out.min(out)))
+  s
+
+// ---------------------------------------------------------------------
+// The loops of one table (whereLoopAddBtree)
+
+fn newLoop(
+  s: int
+  prereq: int
+  flags: int
+  index: int
+  terms: List<int>
+  n_eq: int
+  n_btm: int
+  n_top: int
+  sort_idx: int
+  setup: int
+  run: int
+  out: int
+  sz_idx: int
+) -> WLoop:
+  WLoop(
+    tab: s
+    mask: bit(s)
+    prereq: prereq
+    flags: flags
+    index: index
+    terms: terms
+    n_eq: n_eq
+    n_btm: n_btm
+    n_top: n_top
+    sort_idx: sort_idx
+    setup: setup
+    run: run
+    out: out
+    sz_idx: sz_idx
+    idx_num: 0
+    omit: 0
+    ordered: 0
+  )
+
+fn addBtree(mut b: Builder, s: int, m_prereq: int):
+  q = b.q
+  tab = tableAt(q, s)
+  self = bit(s)
+  let r_size = tab.row_est
+  // Automatic indexes, one loop for each term that could drive one; none
+  // while an OR's terms are tried.
+  if tab.auto_ok and not b.collecting and not tab.indexed_by and not tab.not_indexed:
+    r_log = estLog(r_size)
+    let k = 0
+    for t in q.terms:
+      if b.stop: return
+      if t.prereq_right.bitAnd(self) == 0 and canDriveIndex(q, t, s, 0):
+        let setup = r_log.add(r_size, saturate)
+        now setup = if tab.ephemeral: setup.sub(25, saturate) else: setup.add(28, saturate)
+        if setup < 0: now setup = 0
+        insertLoop(
+          mut b
+          newLoop(
+            s
+            m_prereq.bitOr(t.prereq_right)
+            whereAutoIndex(),
+            -1,
+            [k]
+            1
+            0
+            0
+            b.sort_idx
+            setup
+            logEstAdd(r_log, 43)
+            43
+            0
+          )
+        )
+      now k = k.add(1, saturate)
+  let sort_idx = 1
+  for p in probesOf(q, s):
+    if b.stop: return
+    if p.partial and not usablePartial(b, s, p.index, p.n_part):
+      now sort_idx = sort_idx.add(1, saturate)
+      continue
+    now r_size = intAt(p.row_est, 0)
+    now b.sort_idx = 0
+    helps = mightHelpOrder(b.order, p, s)
+    let flags = 0
+    if p.ipk:
+      now flags = whereIpk()
+      now b.sort_idx = if helps: sort_idx else: 0
+      run = r_size.add(16, saturate)
+      out = outputAdjust(b, m_prereq, self, [], r_size, r_size)
+      insertLoop(mut b, newLoop(s, m_prereq, flags, -1, [], 0, 0, 0, b.sort_idx, 0, run, out, 0))
+    else:
+      now flags = if p.covering: whereIdxOnly().bitOr(whereIndexed()) else: whereIndexed()
+      if helps or p.partial or tab.indexed_by or (p.covering and p.sz_row < tab.sz_row):
+        now b.sort_idx = if helps: sort_idx else: 0
+        let run = r_size.add(1, saturate).add(scaledIdxCost(p.sz_row, tab.sz_row), saturate)
+        if not p.covering:
+          let n_lookup = r_size.add(16, saturate)
+          for t in b.top:
+            if not coveredByIndex(t, s, p): break
+            now n_lookup = n_lookup.sub(1, saturate)
+            if t.op.bitAnd(woEq().bitOr(woIs())) != 0: now n_lookup = n_lookup.sub(19, saturate)
+          now run = logEstAdd(run, n_lookup)
+        out = outputAdjust(b, m_prereq, self, [], r_size, r_size)
+        insertLoop(
+          mut b
+          newLoop(s, m_prereq, flags, p.index, [], 0, 0, 0, b.sort_idx, 0, run, out, p.sz_row)
+        )
+    start = newLoop(s, m_prereq, flags, p.index, [], 0, 0, 0, b.sort_idx, 0, 0, r_size, p.sz_row)
+    addBtreeIndex(mut b, s, p, start, 0)
+    now sort_idx = sort_idx.add(1, saturate)
+
+// whereUsablePartialIndex: each conjunct of the WHERE of partial index
+// `index`, on table `s`, is implied by a term of the WHERE being planned
+// (an OR term's own, while its terms are tried), not TERM_VNULL, of the
+// table's LEFT JOIN when it is that join's right table, and not from
+// another LEFT JOIN's ON.
+fn usablePartial(b: Builder, s: int, index: int, n_part: int) -> bool:
+  q = b.q
+  tab = tableAt(q, s)
+  let k = 0
+  while k < n_part:
+    let found = false
+    let i = 0
+    while i < b.own and not found:
+      t = termAt(q, i)
+      if not t.vnull and (not t.outer_on or t.join == s) and (not tab.outer or t.outer_on):
+        for m in t.implies:
+          if m.index == index and m.part == k: now found = true
+      now i = i.add(1, saturate)
+    if not found: return false
+    now k = k.add(1, saturate)
+  true
+
+// (15 * szIdxRow) / szTabRow
+fn scaledIdxCost(sz_idx: int, sz_tab: int) -> int:
+  if sz_tab <= 0: return 0
+  sz_idx.mul(15, saturate) / sz_tab
+
+// whereLoopAddBtreeIndex: the loops that use one more column of probe `p`
+// than `cur` does, as an equality, an IN, IS NULL, or a range's bound.
+fn addBtreeIndex(mut b: Builder, s: int, p: Probe, cur: WLoop, n_in_mul: int):
+  q = b.q
+  tab = tableAt(q, s)
+  self = bit(s)
+  all_ops = woEq().bitOr(
+    woIn()
+  ).bitOr(woGt()).bitOr(woGe()).bitOr(woLt()).bitOr(woLe()).bitOr(woIsNull()).bitOr(woIs())
+  op_mask = if cur.flags.bitAnd(whereBtmLimit()) != 0: woLt().bitOr(woLe()) else: all_ops
+  j = cur.n_eq
+  col = intAt(p.columns, j)
+  check = col >= 0
+  aff = if check: intAt(p.affs, j) else: 0
+  coll = if check: intAt(p.colls, j) else: 0
+  r_size = intAt(p.row_est, 0)
+  r_log = estLog(r_size)
+  for h in scanTerms(q, s, col, op_mask, check, aff, coll):
+    if b.stop: return
+    t = termAt(q, h.term)
+    e_op = t.op
+    if (e_op == woIsNull() or t.vnull) and boolAt(p.not_null, j): continue
+    if t.prereq_right.bitAnd(self) != 0: continue
+    if tab.left and not fitsOuterJoin(t, s): continue
+    let flags = cur.flags
+    let n_eq = cur.n_eq
+    let n_btm = cur.n_btm
+    let n_top = cur.n_top
+    mut terms: List<int> = []
+    for x in cur.terms:
+      now terms.push(x)
+    now terms.push(h.term)
+    prereq = cur.prereq.bitOr(t.prereq_right).bitAnd(self.bitNot())
+    let n_in = 0
+    let btm = -1
+    let top = -1
+    if e_op.bitAnd(woIn()) != 0:
+      if t.in_select: now n_in = 46 elif t.n_in > 0: now n_in = logEst(t.n_in)
+      now flags = flags.bitOr(whereColumnIn())
+    elif e_op.bitAnd(woEq().bitOr(woIs())) != 0:
+      i_col = intAt(p.raw, j)
+      now flags = flags.bitOr(whereColumnEq())
+      if i_col == -1 or (i_col >= 0 and n_in_mul == 0 and j == p.n_key.sub(1, saturate)):
+        if (
+          i_col == -1
+          or p.uniq_not_null
+          or (p.n_key == 1 and p.unique and e_op.bitAnd(woEq()) != 0)
+        ):
+          now flags = flags.bitOr(whereOneRow())
+        else:
+          now flags = flags.bitOr(whereUnqWanted())
+      if h.equiv > 1: now flags = flags.bitOr(whereTransCons())
+    elif e_op.bitAnd(woIsNull()) != 0:
+      now flags = flags.bitOr(whereColumnNull())
+    elif e_op.bitAnd(woGt().bitOr(woGe())) != 0:
+      now flags = flags.bitOr(whereColumnRange()).bitOr(whereBtmLimit())
+      now n_btm = 1
+      now btm = h.term
+    else:
+      now flags = flags.bitOr(whereColumnRange()).bitOr(whereTopLimit())
+      now n_top = 1
+      now top = h.term
+      if flags.bitAnd(whereBtmLimit()) != 0: now btm = intAt(terms, terms.length().sub(2, saturate))
+    let out = cur.out
+    if flags.bitAnd(whereColumnRange()) != 0:
+      now out = rangeScanEst(q, btm, top, out)
+    else:
+      now n_eq = n_eq.add(1, saturate)
+      now out = out.add(
+        intAt(p.row_est, n_eq).sub(intAt(p.row_est, n_eq.sub(1, saturate)), saturate)
+        saturate
+      )
+      if e_op.bitAnd(woIsNull()) != 0: now out = out.add(10, saturate)
+    let cost_idx = if p.ipk:
+      out.add(16, saturate)
+    else:
+      out.add(1, saturate).add(scaledIdxCost(p.sz_row, tab.sz_row), saturate)
+    now cost_idx = logEstAdd(r_log, cost_idx)
+    let run = cost_idx
+    if flags.bitAnd(whereIdxOnly().bitOr(whereIpk())) == 0:
+      now run = logEstAdd(run, out.add(16, saturate))
+    out_unadjusted = out
+    now run = run.add(n_in_mul, saturate).add(n_in, saturate)
+    now out = out.add(n_in_mul, saturate).add(n_in, saturate)
+    adjusted = outputAdjust(b, prereq, self, terms, out, r_size)
+    insertLoop(
+      mut b
+      newLoop(
+        s
+        prereq
+        flags
+        p.index
+        terms
+        n_eq
+        n_btm
+        n_top
+        b.sort_idx
+        0
+        run
+        adjusted
+        p.sz_row
+      )
+    )
+    next_out = if flags.bitAnd(whereColumnRange()) != 0: cur.out else: out_unadjusted
+    if flags.bitAnd(whereTopLimit()) == 0 and n_eq < p.columns.length():
+      deeper = newLoop(
+        s
+        prereq
+        flags
+        p.index
+        terms
+        n_eq
+        n_btm
+        n_top
+        b.sort_idx
+        0
+        0
+        next_out
+        p.sz_row
+      )
+      addBtreeIndex(mut b, s, p, deeper, n_in_mul.add(n_in, saturate))
+
+// whereLoopAddAll: each table's loops, left to right. A table to the right
+// of a LEFT or CROSS JOIN must come after every table to its left.
+// ---------------------------------------------------------------------
+// The loops of a built-in virtual table (whereLoopAddVirtual)
+
+// A constraint a module's best-index sees (sqlite3_index_constraint).
+struct VCons:
+  term: int  // iTermOffset
+  column: int
+  op: int  // SQLITE_INDEX_CONSTRAINT_*: woEq() and the ranges as they are, 71 IS NULL, 72 IS
+  usable: bool
+
+// What a module's best-index gives (sqlite3_index_info's outputs).
+struct VBest:
+  ok: bool  // false for SQLITE_CONSTRAINT: no plan
+  idx_num: int
+  argv: List<int>  // each constraint's argvIndex, or 0
+  omit: List<bool>
+  order_consumed: bool
+  run: int  // estimatedCost, as sqlite3LogEstFromDouble has it
+  out: int  // estimatedRows, as a LogEst
+
+// What one try of the module gives the tries after it: the plan's
+// prerequisites (mPrereq when it has none) and whether it uses an IN.
+struct VTry:
+  prereq: int
+  uses_in: bool
+
+// The unsigned order of two masks (Bitmask is a u64).
+fn maskLess(a: int, b: int) -> bool:
+  top = 1.shiftLeft(63, wrap)
+  a.bitXor(top) < b.bitXor(top)
+
+// jsonEachBestIndex, for json_each and json_tree: an = on the hidden json
+// column (8) is plan 1, with the root (9) too plan 3; with none, plan 0 at
+// a cost that keeps the planner off it. A json or root constraint that may
+// not be used, with no usable = beside it, is no plan.
+fn jsonBestIndex(cons: List<VCons>, order: List<OrderTerm>) -> VBest:
+  let json_at = -1
+  let root_at = -1
+  let unusable = 0
+  let idx_mask = 0
+  mut argv: List<int> = []
+  mut omit: List<bool> = []
+  let i = 0
+  for c in cons:
+    now argv.push(0)
+    now omit.push(false)
+    if c.column >= 8:
+      m = bit(c.column.sub(8, saturate))
+      if not c.usable:
+        now unusable = unusable.bitOr(m)
+      elif c.op == woEq():
+        if c.column == 8: now json_at = i else: now root_at = i
+        now idx_mask = idx_mask.bitOr(m)
+    now i = i.add(1, saturate)
+  first = order.get(0)
+  consumed = first is OrderTerm and first.column < 0 and not first.desc
+  // SQLITE_BIG_DBL / 2, and 25 rows, the defaults whereLoopAddVirtualOne sets.
+  let best = VBest(
+    ok: true
+    idx_num: 0
+    argv: argv
+    omit: omit
+    order_consumed: consumed
+    run: 3280
+    out: logEst(25)
+  )
+  if unusable.bitAnd(idx_mask.bitNot()) != 0:
+    return VBest(
+      ok: false
+      idx_num: 0
+      argv: argv
+      omit: omit
+      order_consumed: false
+      run: 0
+      out: 0
+    )
+  if json_at < 0: return best
+  put(mut argv, json_at, 1)
+  put(mut omit, json_at, true)
+  let idx_num = 1
+  if root_at >= 0:
+    put(mut argv, root_at, 2)
+    put(mut omit, root_at, true)
+    now idx_num = 3
+  VBest(
+    ok: true
+    idx_num: idx_num
+    argv: argv
+    omit: omit
+    order_consumed: consumed
+    run: 0
+    out: logEst(25)
+  )
+
+// pragmaVtabBestIndex: the last = on the first HIDDEN column (the arg, or
+// the schema when there is no arg) is argument 1, and the last = on the
+// second argument 2, at a cost of 20 and 20 rows; with none, a cost and
+// rows of 2147483647 that keep the planner off it. A table with no HIDDEN
+// column costs 1. An = on a HIDDEN column that may not be used is no plan.
+fn pragmaBestIndex(cons: List<VCons>, hidden: int, n_hidden: int) -> VBest:
+  mut argv: List<int> = []
+  mut omit: List<bool> = []
+  for c in cons:
+    now argv.push(0)
+    now omit.push(false)
+  if n_hidden == 0:
+    return VBest(
+      ok: true
+      idx_num: 0
+      argv: argv
+      omit: omit
+      order_consumed: false
+      run: 0
+      out: logEst(25)
+    )
+  let first = -1
+  let second = -1
+  let i = 0
+  for c in cons:
+    if c.column >= hidden and c.op == woEq():
+      if not c.usable:
+        return VBest(
+          ok: false
+          idx_num: 0
+          argv: argv
+          omit: omit
+          order_consumed: false
+          run: 0
+          out: 0
+        )
+      if c.column == hidden: now first = i else: now second = i
+    now i = i.add(1, saturate)
+  // sqlite3LogEstFromDouble(2147483647.0) is 310.
+  if first < 0:
+    return VBest(
+      ok: true
+      idx_num: 0
+      argv: argv
+      omit: omit
+      order_consumed: false
+      run: 310
+      out: logEst(2147483647)
+    )
+  put(mut argv, first, 1)
+  put(mut omit, first, true)
+  if second >= 0:
+    put(mut argv, second, 2)
+    put(mut omit, second, true)
+  VBest(
+    ok: true
+    idx_num: 0
+    argv: argv
+    omit: omit
+    order_consumed: false
+    run: logEst(20)
+    out: logEst(20)
+  )
+
+// whereLoopAddVirtualOne: the module's plan when only the constraints
+// whose right sides read no table outside `m_usable`, by no operator in
+// `m_exclude`, may be used.
+fn addVirtualOne(
+  mut b: Builder
+  s: int
+  m_prereq: int
+  m_usable: int
+  m_exclude: int
+  cons0: List<VCons>
+  order: List<OrderTerm>
+) -> VTry:
+  q = b.q
+  mut cons: List<VCons> = []
+  for c in cons0:
+    t = termAt(q, c.term)
+    usable = t.prereq_right.bitAnd(m_usable) == t.prereq_right and t.op.bitAnd(m_exclude) == 0
+    now cons.push(VCons(term: c.term, column: c.column, op: c.op, usable: usable))
+  tab = tableAt(q, s)
+  best = if tab.vtab == 2:
+    pragmaBestIndex(cons, tab.hidden, tab.n_hidden)
+  else:
+    jsonBestIndex(cons, order)
+  if not best.ok: return VTry(prereq: m_prereq, uses_in: false)
+  mut terms: List<int> = []
+  for c in cons:
+    now terms.push(-1)
+  let prereq = m_prereq
+  let omit = 0
+  let uses_in = false
+  let consumed = best.order_consumed
+  let mx = -1
+  let i = 0
+  for c in cons:
+    k = intAt(best.argv, i).sub(1, saturate)
+    if k >= 0:
+      t = termAt(q, c.term)
+      now prereq = prereq.bitOr(t.prereq_right)
+      put(mut terms, k, c.term)
+      if k > mx: now mx = k
+      if boolAt(best.omit, i) and i < 16: now omit = omit.bitOr(bit(k))
+      // An IN's values come in no order of the module's (whereLoopAddVirtualOne).
+      if t.op.bitAnd(woIn()) != 0:
+        now consumed = false
+        now uses_in = true
+    now i = i.add(1, saturate)
+  mut used: List<int> = []
+  let j = 0
+  while j <= mx:
+    now used.push(intAt(terms, j))
+    now j = j.add(1, saturate)
+  insertLoop(
+    mut b
+    WLoop(
+      tab: s
+      mask: bit(s)
+      prereq: prereq
+      flags: whereVirtualTable()
+      index: -1
+      terms: used
+      n_eq: 0
+      n_btm: 0
+      n_top: 0
+      sort_idx: b.sort_idx
+      setup: 0
+      run: best.run
+      out: best.out
+      sz_idx: 0
+      idx_num: best.idx_num
+      omit: omit
+      ordered: if consumed: order.length() else: 0
+    )
+  )
+  VTry(prereq: prereq, uses_in: uses_in)
+
+// whereLoopAddVirtual: the module is asked first with every constraint
+// usable; then, if that plan needs another table or an IN, once for each
+// set of tables the constraints read, and with none, so that some plan
+// needs no other table and no IN. Tables in `m_unusable` (right of an
+// outer or cross join) are never offered.
+fn addVirtual(mut b: Builder, s: int, m_prereq: int, m_unusable: int):
+  q = b.q
+  tab = tableAt(q, s)
+  // allocateIndexInfo: the terms on the table's columns, a LEFT JOIN's
+  // own ON terms alone at its right table; an IN is offered as =. While an
+  // OR term's terms are tried, the WHERE around it counts too (pOuter).
+  mut cons: List<VCons> = []
+  let i = 0
+  for t in q.terms:
+    if (
+      t.left == s
+      and t.prereq_right.bitAnd(m_unusable) == 0
+      and t.op.bitAnd(woEquiv().bitNot()) != 0
+      and not t.vnull
+      and (not tab.left or fitsOuterJoin(t, s))
+    ):
+      o = t.op.bitAnd(woAll())
+      code = if:
+        | o == woIn(): woEq()
+        | o.bitAnd(woIsNull().bitOr(woIs())) != 0: (if o == woIsNull(): 71 else: 72)
+        | else: o.bitAnd(0xff)
+      now cons.push(VCons(term: i, column: t.column, op: code, usable: false))
+    now i = i.add(1, saturate)
+  // The ORDER BY, when each term is a column of this table, constants aside.
+  let mut order: List<OrderTerm> = []
+  for o in b.order:
+    if not o.constant:
+      if o.bignull or o.source != s or (o.column >= 0 and o.coll != value.collBinary()):
+        now order = []
+        break
+      now order.push(o)
+  all = -1
+  first = addVirtualOne(mut b, s, m_prereq, all, 0, cons, order)
+  m_best = first.prereq.bitAnd(m_prereq.bitNot())
+  if b.stop or (m_best == 0 and not first.uses_in): return
+  let seen_zero = false
+  let seen_zero_no_in = false
+  let m_best_no_in = 0
+  if first.uses_in:
+    r = addVirtualOne(mut b, s, m_prereq, all, woIn(), cons, order)
+    now m_best_no_in = r.prereq.bitAnd(m_prereq.bitNot())
+    if m_best_no_in == 0:
+      now seen_zero = true
+      now seen_zero_no_in = true
+  // Once for each distinct set of tables a constraint reads, smallest first.
+  let m_prev = 0
+  while not b.stop:
+    let m_next = all
+    for c in cons:
+      m_this = termAt(q, c.term).prereq_right.bitAnd(m_prereq.bitNot())
+      if maskLess(m_prev, m_this) and maskLess(m_this, m_next): now m_next = m_this
+    now m_prev = m_next
+    if m_next == all: break
+    if m_next != m_best and m_next != m_best_no_in:
+      r = addVirtualOne(mut b, s, m_prereq, m_next.bitOr(m_prereq), 0, cons, order)
+      if r.prereq == m_prereq:
+        now seen_zero = true
+        if not r.uses_in: now seen_zero_no_in = true
+  if not b.stop and not seen_zero:
+    r = addVirtualOne(mut b, s, m_prereq, m_prereq, 0, cons, order)
+    if not r.uses_in: now seen_zero_no_in = true
+  if not b.stop and not seen_zero_no_in:
+    addVirtualOne(mut b, s, m_prereq, m_prereq, woIn(), cons, order)
+
+fn addAll(mut b: Builder):
+  q = b.q
+  let prereq = 0
+  let prior = 0
+  let right_cross = false
+  now b.limit = 20000
+  let s = 0
+  for tab in q.tables:
+    if s >= q.n_level: break
+    now b.limit = b.limit.add(1000, saturate)
+    now b.stop = false
+    if tab.outer or tab.cross:
+      if tab.cross: now right_cross = true
+      now prereq = prereq.bitOr(prior)
+    elif not right_cross:
+      now prereq = 0
+    // A virtual table may not take a constraint from a table right of an
+    // outer or cross join after it.
+    let unusable = 0
+    if tab.vtab > 0:
+      let k = s.add(1, saturate)
+      while k < q.n_level:
+        later = tableAt(q, k)
+        if later.outer or later.cross: now unusable = unusable.bitOr(bit(k))
+        now k = k.add(1, saturate)
+      addVirtual(mut b, s, prereq, unusable)
+    else:
+      addBtree(mut b, s, prereq)
+    if not b.stop: addOr(mut b, s, prereq, unusable)
+    now prior = prior.bitOr(bit(s))
+    now s = s.add(1, saturate)
+
+// whereLoopAddOr: for each OR of the WHERE whose terms might each be looked
+// up in table `s`, the loops that run each term as a WHERE of its own: a
+// term that is an AND is its own terms, and another term of `s` is itself
+// alone; the WHERE around it follows. Each term's loops with a lookup give
+// up to three costs, and the OR's costs are their sums, one from each term,
+// the three cheapest kept. An OR with a term that has no lookup gets no
+// loop. A virtual table's terms ask its module (whereLoopAddVirtual), with
+// the tables in `m_unusable` not offered. True when the planner's limit is
+// reached (SQLITE_DONE).
+fn addOr(mut b: Builder, s: int, m_prereq: int, m_unusable: int) -> bool:
+  tab = tableAt(b.q, s)
+  q = b.q
+  self = bit(s)
+  let done = false
+  let i = 0
+  while i < b.own and not done:
+    t = termAt(q, i)
+    if t.op.bitAnd(woOr()) != 0 and t.indexable.bitAnd(self) != 0:
+      // The terms share one copy of the builder's limit (sSubBuild).
+      let limit = b.limit
+      let mut sum: List<OrCost> = []
+      let once = true
+      for ot in t.clause:
+        let mut terms: List<Term> = []
+        let n_base = 1
+        if ot.op.bitAnd(woAnd()) != 0:
+          now terms = ot.clause
+          now n_base = ot.clause_base
+        elif ot.left == s:
+          now terms = [ot]
+        else:
+          continue
+        own = terms.length()
+        for x in q.terms:
+          now terms.push(x)
+        sub_q = Query(
+          tables: q.tables
+          indexes: q.indexes
+          terms: terms
+          n_base: n_base
+          order: q.order
+          result: q.result
+          want_distinct: q.want_distinct
+          n_result: q.n_result
+          query_loop: q.query_loop
+          n_level: q.n_level
+          limit: q.limit
+        )
+        mut sb = Builder(
+          q: sub_q
+          order: b.order
+          loops: b.loops
+          limit: limit
+          stop: false
+          sort_idx: b.sort_idx
+          star_done: b.star_done
+          star_used: b.star_used
+          top: b.top
+          own: own
+          collecting: true
+          or_set: []
+        )
+        if tab.vtab > 0:
+          addVirtual(mut sb, s, m_prereq, m_unusable)
+        else:
+          addBtree(mut sb, s, m_prereq)
+        now done = sb.stop
+        if not done: now done = addOr(mut sb, s, m_prereq, m_unusable)
+        now limit = sb.limit
+        cur = sb.or_set
+        if cur.length() == 0:
+          now sum = []
+          break
+        if once:
+          now sum = cur
+          now once = false
+        else:
+          prev = sum
+          now sum = []
+          for p in prev:
+            for c in cur:
+              now sum = orInsert(
+                sum
+                p.prereq.bitOr(c.prereq)
+                logEstAdd(p.run, c.run)
+                logEstAdd(p.out, c.out)
+              )
+      now b.sort_idx = 0
+      for c in sum:
+        if done: break
+        // One more than the sum, so that the OR never costs the same as its
+        // dearest term's loop.
+        insertLoop(
+          mut b
+          WLoop(
+            tab: s
+            mask: self
+            prereq: c.prereq
+            flags: whereMultiOr()
+            index: -1
+            terms: [i]
+            n_eq: 0
+            n_btm: 0
+            n_top: 0
+            sort_idx: 0
+            setup: 0
+            run: c.run.add(1, saturate)
+            out: c.out
+            sz_idx: 0
+            idx_num: 0
+            omit: 0
+            ordered: 0
+          )
+        )
+        now done = b.stop
+    now i = i.add(1, saturate)
+  done
+
+// ---------------------------------------------------------------------
+// Order (wherePathSatisfiesOrderBy)
+
+struct Ordered:
+  n: int  // the ORDER BY terms delivered; -1 for not known yet
+  rev: int  // the loops to run backwards
+
+fn loopAt(b: Builder, i: int) -> WLoop:
+  b.loops.get(i) ?: newLoop(-1, -1, 0, -1, [], 0, 0, 0, 0, 0, 0, 0, 0)
+
+fn indexAt(q: Query, i: int) -> Index | null:
+  q.indexes.get(i)
+
+// How many of `order`'s terms the loops `path`, then loop `last`, deliver
+// in order: N; 0; or -1 while later loops could still add some.
+fn satisfiesOrder(
+  b: Builder
+  order: List<OrderTerm>
+  own: bool
+  path: List<int>
+  flags: int
+  n_loop: int
+  last: int
+) -> Ordered:
+  q = b.q
+  n_order = order.length()
+  if n_order > 63: return Ordered(n: 0, rev: 0)
+  let order_distinct = true
+  ob_done = bit(n_order).sub(1, wrap)
+  let ob_sat = 0
+  let distinct_mask = 0
+  let ready = 0
+  let rev_mask = 0
+  let eq_mask = woEq().bitOr(woIs()).bitOr(woIsNull())
+  if flags.bitAnd(obLimit()) != 0: now eq_mask = eq_mask.bitOr(woIn())
+  let i_loop = 0
+  let prev_mask = 0
+  while order_distinct and ob_sat != ob_done and i_loop <= n_loop:
+    if i_loop > 0: now ready = ready.bitOr(prev_mask)
+    w = loopAt(b, if i_loop < n_loop: intAt(path, i_loop) else: last)
+    now prev_mask = w.mask
+    if i_loop < n_loop and flags.bitAnd(obLimit()) != 0:
+      now i_loop = i_loop.add(1, saturate)
+      continue
+    s = w.tab
+    // A virtual table delivers the whole ORDER BY, when it said so, or ends
+    // the order there. `own` is whether `order` is the one it was shown.
+    if w.flags.bitAnd(whereVirtualTable()) != 0:
+      if w.ordered > 0 and own: now ob_sat = ob_done else: now order_distinct = false
+      break
+    // Terms the WHERE fixes to one value by the loops so far.
+    let i = 0
+    for o in order:
+      if ob_sat.bitAnd(bit(i)) == 0 and o.source == s:
+        k = findTerm(q, s, o.column, ready.bitNot(), eq_mask, false, 0, 0)
+        if k >= 0:
+          t = termAt(q, k)
+          let ok = true
+          if t.op == woIn() and not contains(w.terms, k): now ok = false
+          if ok and t.op.bitAnd(woEq().bitOr(woIs())) != 0 and o.column >= 0:
+            if t.coll != o.coll or not t.ob_aff_ok: now ok = false
+          if ok: now ob_sat = ob_sat.bitOr(bit(i))
+      now i = i.add(1, saturate)
+    if w.flags.bitAnd(whereOneRow()) == 0:
+      let n_column = 1
+      let n_key = 0
+      let ix_cols: List<int> = []
+      let ix_colls: List<int> = []
+      let ix_desc: List<bool> = []
+      let ix_not_null: List<bool> = []
+      let has_index = false
+      tab = tableAt(q, s)
+      if w.flags.bitAnd(whereIpk()) == 0:
+        found = indexAt(q, w.index)
+        if not (found is Index): return Ordered(n: 0, rev: rev_mask)
+        ix = found ?: return Ordered(n: 0, rev: rev_mask)
+        now n_key = ix.columns.length()
+        now n_column = n_key.add(1, saturate)
+        now ix_cols = ix.columns
+        now ix_colls = ix.colls
+        now ix_desc = ix.desc
+        now ix_not_null = ix.not_null
+        now has_index = true
+        now order_distinct = ix.unique
+      let rev = false
+      let rev_set = false
+      let distinct_columns = false
+      let j = 0
+      while j < n_column:
+        if j < w.n_eq:
+          e_op = termAt(q, intAt(w.terms, j)).op
+          if e_op.bitAnd(eq_mask) != 0:
+            if e_op.bitAnd(woIsNull().bitOr(woIs())) != 0: now order_distinct = false
+            now j = j.add(1, saturate)
+            continue
+        let i_column = -1
+        let rev_idx = false
+        if has_index and j < n_key:
+          now i_column = normColumn(tab, intAt(ix_cols, j))
+          now rev_idx = boolAt(ix_desc, j)
+        if order_distinct and i_column >= 0 and j >= w.n_eq and not boolAt(ix_not_null, j):
+          now order_distinct = false
+        let is_match = false
+        let mi = -1
+        let once = true
+        let oi = 0
+        while once and oi < n_order:
+          o = order.get(oi) ?: break
+          if ob_sat.bitAnd(bit(oi)) == 0:
+            if flags.bitAnd(obGroupBy().bitOr(obDistinctBy())) == 0: now once = false
+            if (
+              o.source == s
+              and o.column == i_column
+              and (i_column == -1 or o.coll == intAt(ix_colls, j))
+            ):
+              now is_match = true
+              now mi = oi
+              break
+          now oi = oi.add(1, saturate)
+        matched = order.get(mi)
+        if is_match and flags.bitAnd(obGroupBy()) == 0 and matched is OrderTerm:
+          if rev_set:
+            (if (rev != rev_idx) != matched.desc: now is_match = false)
+          else:
+            now rev = rev_idx != matched.desc
+            if rev: now rev_mask = rev_mask.bitOr(bit(i_loop))
+            now rev_set = true
+        // NULLS FIRST on DESC or NULLS LAST on ASC takes a two-pass scan,
+        // which is not here yet.
+        if is_match and matched is OrderTerm and matched.bignull:
+          now is_match = false
+        if is_match:
+          if i_column == -1: now distinct_columns = true
+          now ob_sat = ob_sat.bitOr(bit(mi))
+        else:
+          if j == 0 or j < n_key: now order_distinct = false
+          break
+        now j = j.add(1, saturate)
+      if distinct_columns: now order_distinct = true
+    if order_distinct:
+      now distinct_mask = distinct_mask.bitOr(w.mask)
+      let i2 = 0
+      for o in order:
+        if (
+          ob_sat.bitAnd(bit(i2)) == 0
+          and (o.mask != 0 or o.constant)
+          and o.mask.bitAnd(distinct_mask.bitNot()) == 0
+        ):
+          now ob_sat = ob_sat.bitOr(bit(i2))
+        now i2 = i2.add(1, saturate)
+    now i_loop = i_loop.add(1, saturate)
+  if ob_sat == ob_done: return Ordered(n: n_order, rev: rev_mask)
+  if not order_distinct:
+    let i = n_order.sub(1, saturate)
+    while i > 0:
+      m = bit(i).sub(1, wrap)
+      if ob_sat.bitAnd(m) == m: return Ordered(n: i, rev: rev_mask)
+      now i = i.sub(1, saturate)
+    return Ordered(n: 0, rev: rev_mask)
+  Ordered(n: -1, rev: rev_mask)
+
+// whereSortingCost: sorting N rows costs about N log N, more for wider
+// rows, less when a prefix of the ORDER BY is already in order. Under a
+// constant LIMIT, the sort keeps no more rows than that, but each costs
+// more (OP_IdxInsert, not OP_SorterInsert).
+fn sortingCost(q: Query, n_row0: int, n_order: int, n_sorted: int, want_distinct: bool) -> int:
+  n_col = logEst(q.n_result.add(59, saturate) / 30)
+  let cost = n_row0.add(n_col, saturate)
+  if n_sorted > 0 and n_order > 0:
+    part = n_order.sub(n_sorted, saturate).mul(100, saturate) / n_order
+    now cost = cost.add(logEst(part), saturate).sub(66, saturate)
+  let n_row = n_row0
+  if q.limit >= 0:
+    now cost = cost.add(10, saturate)
+    if n_sorted != 0: now cost = cost.add(6, saturate)
+    if q.limit < n_row: now n_row = q.limit
+  elif want_distinct and n_row > 10:
+    now n_row = n_row.sub(10, saturate)
+  cost.add(estLog(n_row), saturate)
+
+// ---------------------------------------------------------------------
+// The join order (wherePathSolver)
+
+struct Path:
+  mask: int
+  rev: int
+  n_row: int
+  cost: int
+  unsort: int
+  ordered: int
+  loops: List<int>
+
+struct Solution:
+  path: Path
+  n_ob_sat: int
+  rev: int
+  distinct: int
+
+// computeMxChoice, with the star-query heuristic: a fact table joined to
+// three or more dimension tables makes each dimension's scan cost a little
+// more than the fact table's dearest loop.
+fn mxChoice(mut b: Builder, n_loop: int) -> int:
+  q = b.q
+  if n_loop >= 4 and not b.star_done:
+    now b.star_done = true
+    mut loops = b.loops
+    now b.loops = []
+    let start = 0
+    let self_join = 0
+    let f = 0
+    while f < n_loop:
+      m = bit(f)
+      fact = tableAt(q, f)
+      if fact.outer or fact.cross:
+        if f.add(3, saturate) > n_loop: break
+        while (
+          start < loops.length()
+          and (loops.get(start) ?: newLoop(n_loop, 0, 0, -1, [], 0, 0, 0, 0, 0, 0, 0, 0)).tab <= f
+        ):
+          now start = start.add(1, saturate)
+      let n_dep = 0
+      let seen = 0
+      let i = start
+      while i < loops.length():
+        w = loops.get(i) ?: break
+        wt = tableAt(q, w.tab)
+        if wt.outer or wt.cross: break
+        if w.prereq.bitAnd(m) != 0 and w.mask.bitAnd(seen) == 0 and w.mask.bitAnd(self_join) == 0:
+          if wt.ident == fact.ident:
+            now self_join = self_join.bitOr(m)
+          else:
+            now n_dep = n_dep.add(1, saturate)
+            now seen = seen.bitOr(w.mask)
+        now i = i.add(1, saturate)
+      if n_dep > 2:
+        now b.star_used = true
+        let mx_run = -32768
+        now i = start
+        while i < loops.length():
+          w = loops.get(i) ?: break
+          if w.tab > f: break
+          if w.tab == f and w.run > mx_run: now mx_run = w.run
+          now i = i.add(1, saturate)
+        if mx_run < 32767: now mx_run = mx_run.add(1, saturate)
+        now i = start
+        while i < loops.length():
+          w = loops.get(i) ?: break
+          if w.mask.bitAnd(seen) != 0 and w.terms.length() == 0 and w.run < mx_run:
+            put(mut loops, i, withCost(w, mx_run, w.out))
+          now i = i.add(1, saturate)
+      now f = f.add(1, saturate)
+    now b.loops = loops
+  if b.star_used: return 18
+  12
+
+// whereLoopIsNoBetter: of two loops that cost the same, the one through
+// the narrower index wins.
+fn noBetter(cand: WLoop, base: WLoop) -> bool:
+  if cand.flags.bitAnd(whereIndexed()) == 0 or base.flags.bitAnd(whereIndexed()) == 0: return true
+  not (cand.sz_idx < base.sz_idx)
+
+fn solve(mut b: Builder, n_row_est: int, distinct_by: bool, distinct0: int) -> Solution:
+  q = b.q
+  n_loop = q.n_level
+  mx = if:
+    | n_loop <= 1: 1
+    | n_loop == 2: 5
+    | else: mxChoice(mut b, n_loop)
+  n_order = if b.order.length() == 0 or n_row_est == 0: 0 else: b.order.length()
+  ob_flags = if distinct_by: obDistinctBy() else: 0
+  mut sort_cost: List<int> = []
+  let i = 0
+  while i < n_order:
+    now sort_cost.push(0)
+    now i = i.add(1, saturate)
+  first_ordered = if n_order == 0: 0 elif n_loop > 0: -1 else: n_order
+  let mut from: List<Path> = [
+    Path(
+      mask: 0
+      rev: 0
+      n_row: q.query_loop.min(48)
+      cost: 0
+      unsort: 0
+      ordered: first_ordered
+      loops: []
+    )
+  ]
+  let i_loop = 0
+  while i_loop < n_loop:
+    mut to: List<Path> = []
+    let mx_i = 0
+    let mx_cost = 0
+    let mx_unsort = 0
+    for pf in from:
+      let li = 0
+      for w in b.loops:
+        skip = (
+          w.prereq.bitAnd(pf.mask.bitNot()) != 0
+          or w.mask.bitAnd(pf.mask) != 0
+          or (w.flags.bitAnd(whereAutoIndex()) != 0 and pf.n_row < 3)
+        )
+        if not skip:
+          let unsort = w.run.add(pf.n_row, saturate)
+          if w.setup != 0: now unsort = logEstAdd(w.setup, unsort)
+          now unsort = logEstAdd(unsort, pf.unsort)
+          n_out = pf.n_row.add(w.out, saturate)
+          mask_new = pf.mask.bitOr(w.mask)
+          let ordered = pf.ordered
+          let rev = pf.rev
+          if ordered < 0:
+            o = satisfiesOrder(b, b.order, true, pf.loops, ob_flags, i_loop, li)
+            now ordered = o.n
+            now rev = o.rev
+          let cost = unsort
+          if ordered >= 0 and ordered < n_order:
+            if intAt(sort_cost, ordered) == 0:
+              put(
+                mut sort_cost
+                ordered
+                sortingCost(q, n_row_est, n_order, ordered, q.want_distinct)
+              )
+            now cost = logEstAdd(unsort, intAt(sort_cost, ordered)).add(3, saturate)
+          else:
+            now unsort = unsort.sub(2, saturate)
+          let jj = -1
+          let k = 0
+          for pt in to:
+            if (
+              jj < 0
+              and pt.mask == mask_new
+              and ((pt.ordered < 0) == (ordered < 0) or i_loop == n_loop.sub(1, saturate))
+            ):
+              now jj = k
+            now k = k.add(1, saturate)
+          let keep = true
+          if jj < 0:
+            (
+              if (
+                to.length() >= mx
+                and (cost > mx_cost or (cost == mx_cost and unsort >= mx_unsort))
+              ):
+                now keep = false
+              elif to.length() < mx:
+                now jj = to.length()
+              else:
+                now jj = mx_i
+            )
+          else:
+            pt = to.get(jj) ?: pf
+            if (
+              pt.cost < cost
+              or (pt.cost == cost and pt.n_row < n_out)
+              or (pt.cost == cost and pt.n_row == n_out and pt.unsort < unsort)
+              or (
+                pt.cost == cost
+                and pt.n_row == n_out
+                and pt.unsort == unsort
+                and noBetter(w, loopAt(b, intAt(pt.loops, i_loop)))
+              )
+            ):
+              now keep = false
+          if keep:
+            mut path_loops: List<int> = []
+            for x in pf.loops:
+              now path_loops.push(x)
+            now path_loops.push(li)
+            np = Path(
+              mask: mask_new
+              rev: rev
+              n_row: n_out
+              cost: cost
+              unsort: unsort
+              ordered: ordered
+              loops: path_loops
+            )
+            if jj >= to.length(): now to.push(np) else: put(mut to, jj, np)
+            if to.length() >= mx:
+              now mx_i = 0
+              first = to.get(0) ?: np
+              now mx_cost = first.cost
+              now mx_unsort = first.n_row
+              let x = 1
+              while x < mx:
+                pt = to.get(x) ?: break
+                if pt.cost > mx_cost or (pt.cost == mx_cost and pt.unsort > mx_unsort):
+                  now mx_cost = pt.cost
+                  now mx_unsort = pt.unsort
+                  now mx_i = x
+                now x = x.add(1, saturate)
+        now li = li.add(1, saturate)
+    now from = to
+    now i_loop = i_loop.add(1, saturate)
+  best = from.get(0) ?: Path(mask: 0, rev: 0, n_row: 0, cost: 0, unsort: 0, ordered: 0, loops: [])
+  let distinct = distinct0
+  if q.want_distinct and not distinct_by and distinct == 0 and n_row_est != 0 and n_loop > 0:
+    o = satisfiesOrder(
+      b
+      q.result
+      false
+      best.loops
+      obDistinctBy()
+      n_loop.sub(1, saturate)
+      intAt(best.loops, n_loop.sub(1, saturate))
+    )
+    if o.n == q.result.length(): now distinct = distinctOrdered()
+  let n_ob_sat = 0
+  let rev_mask = 0
+  if b.order.length() > 0:
+    now n_ob_sat = best.ordered
+    if distinct_by:
+      (if best.ordered == b.order.length(): now distinct = distinctOrdered())
+    else:
+      now rev_mask = best.rev
+      if n_ob_sat <= 0:
+        now n_ob_sat = 0
+        if n_loop > 0:
+          last = loopAt(b, intAt(best.loops, n_loop.sub(1, saturate)))
+          ipk_in = whereIpk().bitOr(whereColumnIn())
+          if last.flags.bitAnd(whereOneRow()) == 0 and last.flags.bitAnd(ipk_in) != ipk_in:
+            prefix = prefixOf(best.loops, n_loop.sub(1, saturate))
+            o = satisfiesOrder(
+              b
+              b.order
+              true
+              prefix
+              obLimit()
+              n_loop.sub(1, saturate)
+              intAt(best.loops, n_loop.sub(1, saturate))
+            )
+            if o.n == b.order.length(): now rev_mask = o.rev
+  Solution(path: best, n_ob_sat: n_ob_sat, rev: rev_mask, distinct: distinct)
+
+fn prefixOf(xs: List<int>, n: int) -> List<int>:
+  mut out: List<int> = []
+  for x in xs:
+    if out.length() >= n: break
+    now out.push(x)
+  out
+
+// whereInterstageHeuristic: a table the first solution reaches through an
+// equality, IN or IS NULL keeps to such a loop in the second, which
+// counts the ORDER BY; up to the first table it scans.
+fn interstage(mut b: Builder, path: List<int>):
+  let mut loops = b.loops
+  now b.loops = []
+  for li in path:
+    p = loops.get(li) ?: break
+    if p.flags.bitAnd(whereColumnEq().bitOr(whereColumnNull()).bitOr(whereColumnIn())) == 0: break
+    let i = 0
+    while i < loops.length():
+      w = loops.get(i) ?: break
+      if w.tab == p.tab and w.flags.bitAnd(whereConstraint().bitOr(whereAutoIndex())) == 0:
+        put(
+          mut loops
+          i
+          WLoop(
+            tab: w.tab
+            mask: w.mask
+            prereq: -1
+            flags: w.flags
+            index: w.index
+            terms: w.terms
+            n_eq: w.n_eq
+            n_btm: w.n_btm
+            n_top: w.n_top
+            sort_idx: w.sort_idx
+            setup: w.setup
+            run: w.run
+            out: w.out
+            sz_idx: w.sz_idx
+            idx_num: w.idx_num
+            omit: w.omit
+            ordered: w.ordered
+          )
+        )
+      now i = i.add(1, saturate)
+  now b.loops = loops
+
+// ---------------------------------------------------------------------
+// One table, by its rowid or a UNIQUE index's whole key (whereShortCut).
+
+fn shortCut(q: Query) -> Level | null:
+  tab = tableAt(q, 0)
+  if tab.vtab > 0 or tab.indexed_by or tab.not_indexed: return null
+  for h in scanTerms(q, 0, -1, woEq().bitOr(woIs()), false, 0, 0):
+    if termAt(q, h.term).prereq_right == 0:
+      return Level(
+        source: 0
+        flags: whereColumnEq().bitOr(whereIpk()).bitOr(whereOneRow())
+        index: -1
+        terms: [h.term]
+        n_eq: 1
+        n_btm: 0
+        n_top: 0
+        rev: false
+        idx_num: 0
+        omit: 0
+      )
+  let i = 0
+  for ix in q.indexes:
+    if ix.source == 0 and ix.unique and not ix.partial and ix.columns.length() <= 3:
+      op_mask = if ix.uniq_not_null: woEq().bitOr(woIs()) else: woEq()
+      mut terms: List<int> = []
+      let j = 0
+      for c in ix.columns:
+        col = normColumn(tab, c)
+        let found = -1
+        for h in scanTerms(q, 0, col, op_mask, col >= 0, intAt(ix.affs, j), intAt(ix.colls, j)):
+          if found < 0 and termAt(q, h.term).prereq_right == 0: now found = h.term
+        if found < 0: break
+        now terms.push(found)
+        now j = j.add(1, saturate)
+      if terms.length() == ix.columns.length():
+        let flags = whereColumnEq().bitOr(whereOneRow()).bitOr(whereIndexed())
+        if ix.covering: now flags = flags.bitOr(whereIdxOnly())
+        return Level(
+          source: 0
+          flags: flags
+          index: i
+          terms: terms
+          n_eq: terms.length()
+          n_btm: 0
+          n_top: 0
+          rev: false
+          idx_num: 0
+          omit: 0
+        )
+    now i = i.add(1, saturate)
+  null
+
+// isDistinctRedundant: one table, and the result holds its rowid, or every
+// column of a UNIQUE index that the WHERE does not fix, none of them NULL.
+fn distinctRedundant(q: Query) -> bool:
+  if q.tables.length() != 1: return false
+  tab = tableAt(q, 0)
+  for r in q.result:
+    if r.source == 0 and r.column < 0: return true
+  for ix in q.indexes:
+    if ix.source == 0 and ix.unique and not ix.partial:
+      let ok = true
+      let j = 0
+      for c in ix.columns:
+        col = normColumn(tab, c)
+        if findTerm(q, 0, col, -1, woEq(), col >= 0, intAt(ix.affs, j), intAt(ix.colls, j)) < 0:
+          let in_result = false
+          for r in q.result:
+            if (
+              r.source == 0
+              and r.column == c
+              and c != tab.rowid_alias
+              and r.coll == intAt(ix.colls, j)
+            ):
+              now in_result = true
+          if not in_result or not boolAt(ix.not_null, j):
+            now ok = false
+            break
+        now j = j.add(1, saturate)
+      if ok: return true
+  false
+
+// ---------------------------------------------------------------------
+// sqlite3WhereBegin's planning.
+
+pub fn plan(q0: Query) -> Plan:
+  let q = q0
+  // An ORDER BY of 64 terms or more is not looked at.
+  if q.order.length() >= 64:
+    now q = Query(
+      tables: q.tables
+      indexes: q.indexes
+      terms: q.terms
+      n_base: q.n_base
+      order: []
+      result: q.result
+      want_distinct: false
+      n_result: q.n_result
+      query_loop: q.query_loop
+      n_level: q.n_level
+      limit: q.limit
+    )
+  let order = q.order
+  let distinct_by = false
+  let distinct = 0
+  if q.want_distinct:
+    if distinctRedundant(q):
+      now distinct = distinctUnique()
+    elif order.length() == 0:
+      now distinct_by = true
+      now order = q.result
+  n = q.n_level
+  if n == 0:
+    return Plan(
+      levels: []
+      n_ob_sat: order.length()
+      n_row_out: 0
+      distinct: if q.want_distinct: distinctUnique() else: 0
+      distinct_by: distinct_by
+    )
+  if n == 1:
+    sc = shortCut(q)
+    if sc is Level:
+      return Plan(
+        levels: [sc]
+        n_ob_sat: order.length()
+        n_row_out: 1
+        distinct: if q.want_distinct: distinctUnique() else: distinct
+        distinct_by: distinct_by
+      )
+  mut b = Builder(
+    q: q
+    order: order
+    loops: []
+    limit: 0
+    stop: false
+    sort_idx: 0
+    star_done: false
+    star_used: false
+    top: q.terms
+    own: q.terms.length()
+    collecting: false
+    or_set: []
+  )
+  addAll(mut b)
+  let sol = solve(mut b, 0, distinct_by, distinct)
+  if order.length() > 0:
+    interstage(mut b, sol.path.loops)
+    est = if sol.path.n_row < 0: 1 else: sol.path.n_row.add(1, saturate)
+    now sol = solve(mut b, est, distinct_by, distinct)
+  let n_row_out = sol.path.n_row
+  if q.want_distinct: now n_row_out = n_row_out.sub(30, saturate)
+  mut levels: List<Level> = []
+  let i = 0
+  for li in sol.path.loops:
+    w = loopAt(b, li)
+    now levels.push(
+      Level(
+        source: w.tab
+        flags: w.flags
+        index: w.index
+        terms: w.terms
+        n_eq: w.n_eq
+        n_btm: w.n_btm
+        n_top: w.n_top
+        rev: sol.rev.bitAnd(bit(i)) != 0
+        idx_num: w.idx_num
+        omit: w.omit
+      )
+    )
+    now i = i.add(1, saturate)
+  Plan(
+    levels: levels
+    n_ob_sat: sol.n_ob_sat
+    n_row_out: n_row_out
+    distinct: sol.distinct
+    distinct_by: distinct_by
+  )

@@ -1,0 +1,577 @@
+// Two cleanups of one function's ops before its loops are unrolled:
+//
+// 1. `selectDiamonds`: an `if` that only picks one of two operands for a
+//    value,
+//
+//      Branch(c, L1, when); Copy(r, a); Jump(L2); Place(L1); Copy(r, b);
+//      Place(L2)
+//
+//    with no other jump to `L1` or `L2`, becomes `Select(r, c, ...)`: no
+//    branch, so a small function such as `fn pass(u: U) -> int: if u is
+//    Other: 0 else: 1` is straight-line ops, and a loop it is inlined
+//    into keeps one block where `hoistInvariants` can see the whole test.
+//
+// 2. `hoistInvariants`: loop-invariant code motion. In a loop shaped as
+//    unroll.lsc's header says (no call but the safe point, no other loop
+//    inside, jumps only forward but the back edge), but of up to
+//    `hoistLimit()` ops rather than unroll's `unrollLimit()`, an op that
+//    computes a value from operands that the loop never writes is run
+//    once, before the loop, into a new value, and in the loop the op
+//    becomes a `Copy` of that value. The ops moved are an `Arith` that
+//    cannot trap (no division), a `Compare`, a `Select`, a `Unary`, and a
+//    `stable` `Load` (ops.lsc: a union's tag) in a loop that stores
+//    nothing, where the load is in the loop's straight start (below). A
+//    `Copy` of such an operand is not moved: later reads read what it
+//    copied (below). So a tag test of a parameter inside a leaf
+//    that inline.lsc copied into a loop, as bench/efficiency/
+//    value_copy.lsc's callN loops have, runs once per loop.
+//
+//    Each op is moved whole, with its operands as they are before the
+//    loop. An op other than a load needs no proof that it runs on every
+//    pass: none of those ops can fail, and its new value is written only
+//    before the loop. A stable load moves only from the loop's straight
+//    start: the ops from its top that every pass that starts runs, before
+//    any branch, jump or return outside the safe point and any label a
+//    jump reaches; and only when its address, through the copies the
+//    loop makes of it, is a parameter of the function that no op writes.
+//    That parameter holds the union the caller passed (lsc2's lowering
+//    marks only a union's tag load stable: ops.lsc), readable for the
+//    whole call, so reading it before the loop is good even where the loop
+//    then runs no pass, and whichever pass (lowering's or link time's)
+//    asks. Any other address, as one computed before the loop or in it,
+//    keeps its load: it may be good only on the passes that run. In the
+//    straight start the load runs on every pass that starts, and its
+//    memory does not change across the safe point's call (ops.lsc).
+//
+//    Inside one block (between two labels, a label only the op
+//    before it reaches continuing the block), a later read of the value
+//    an op moved wrote, or a `Copy` of an invariant operand wrote, reads
+//    the new value (or that operand) instead. Then each such `Copy` in
+//    the loop whose value no path reads before it is written again is
+//    dropped (`deadAfter`). So the values the loop leaves are those it
+//    left before.
+//
+//    The new values live across the safe point's call, so the function's
+//    `kept` rises to cover them where the loop has one (`Hoisted.kept`).
+//    The ops before the loop are placed where the loop is entered: before
+//    its `top`, or before the `Jump` into a rotated loop's test right
+//    before it. A loop that any other jump enters, from outside, is left
+//    as it is (a safe point's call out of line jumps back in: that is
+//    the loop's own).
+//
+// compiler/lsc2 runs both on the ops of each function it lowers from a
+// `fn`, before unroll.lsc (lower.lsc, `lowerFunctionCode`), and
+// `hoistInvariants` again at link time (inline.lsc, `grownHoisted`) on
+// each function that `inlinedOps` copies a leaf into, where the copy of
+// the leaf's test first meets the loop; a function that `findLeaves`
+// works out as a possible leaf is copied as it worked it out, without
+// this pass.
+
+// What `hoistInvariants` gives: the ops, and the function's count of
+// values (`Enter.values`), raised by the new values taken, and its
+// `Enter.kept`, raised past them where a loop that took some has a safe
+// point.
+pub struct Hoisted:
+  ops: List<Op>
+  values: int
+  kept: int
+
+// The most ops in a loop that `hoistInvariants` looks at, its labels, its
+// safe point and its back edge aside.
+fn hoistLimit() -> int:
+  256
+
+// The most ops one function may have for `selectDiamonds` and
+// `hoistInvariants` to look at it. Each walk is linear in the ops but
+// `deadAfter`, which visits at most `deadLimit()` ops for each `Copy` a
+// loop may no longer need.
+fn hoistOpsLimit() -> int:
+  100000
+
+// How many ops read each label: `Jump`s and `Branch`es to it.
+fn labelUses(ops: List<Op>) -> Map<int, int>:
+  mut uses = Map<int, int>()
+  for op in ops:
+    target = targetOf(op)
+    if target >= 0: now uses[target] = (uses.get(target) ?: 0).add(1, saturate)
+  uses
+
+// `ops` with each diamond that only picks a value made a `Select`.
+pub fn selectDiamonds(ops: List<Op>) -> List<Op>:
+  if ops.length() > hoistOpsLimit(): return ops
+  uses = labelUses(ops)
+  mut out: List<Op> = []
+  let at = 0
+  let changed = false
+  while at < ops.length():
+    op = ops.get(at) ?: break
+    if picked := diamondAt(ops, uses, at):
+      now out.push(picked)
+      now at = at.add(6, saturate)
+      now changed = true
+    else:
+      now out.push(op)
+      now at = at.add(1, saturate)
+  if changed: out else: ops
+
+// The `Select` that the six ops at `at` make, if they are a diamond that
+// only picks a value, else null.
+fn diamondAt(ops: List<Op>, uses: Map<int, int>, at: int) -> Select | null:
+  branch = ops.get(at) ?: return null
+  if not (branch is Branch): return null
+  first = ops.get(at.add(1, saturate)) ?: return null
+  jump = ops.get(at.add(2, saturate)) ?: return null
+  other = ops.get(at.add(3, saturate)) ?: return null
+  second = ops.get(at.add(4, saturate)) ?: return null
+  join = ops.get(at.add(5, saturate)) ?: return null
+  if not (first is Copy) or not (second is Copy): return null
+  if not (jump is Jump) or not (other is Place) or not (join is Place): return null
+  if other.label != branch.label or jump.label != join.label: return null
+  if other.label == join.label: return null
+  if (uses.get(other.label) ?: 0) != 1 or (uses.get(join.label) ?: 0) != 1: return null
+  if first.dst != second.dst: return null
+  r = first.dst
+  cond = branch.cond
+  if not (cond is int): return null
+  // The select reads its operands before it writes `r`; the diamond's
+  // second copy would read `r` after the first, which it never runs.
+  if cond == r or sameValue(first.src, r) or sameValue(second.src, r):
+    return null
+  // Taken (to `other`) when `cond` is `when`: then `r` is `second.src`.
+  if branch.when:
+    return Select(dst: r, cond: cond, a: second.src, b: first.src)
+  Select(dst: r, cond: cond, a: first.src, b: second.src)
+
+// A loop that `hoistInvariants` looks at: where its hoisted ops go
+// (`start`: its top, or the `Jump` into it right before), the indexes of
+// its top's `Place` and of its back edge, and whether it holds a call
+// (the safe point's).
+struct HoistLoop:
+  start: int
+  top: int
+  back: int
+  calls: bool
+
+// `ops`, one function's, with each loop's invariant ops run before it, its new values from `values` on. `safe_point` is the
+// safe point's function index, or -1 where the program has none, so a
+// loop with a safe point is left as it is.
+pub fn hoistInvariants(ops: List<Op>, safe_point: int, values: int, kept: int) -> Hoisted:
+  same = Hoisted(ops: ops, values: values, kept: kept)
+  if ops.length() > hoistOpsLimit(): return same
+  places = placesOf(ops)
+  loops = hoistLoops(ops, places, safe_point)
+  if loops.length() == 0: return same
+  // Most loops have no op to move (at link time, nearly all those that
+  // `grownHoisted` passes): then the walk below would write the ops as
+  // they are, so they are given as they are without it.
+  if not anyMovable(ops, loops):
+    return same
+  uses = labelUses(ops)
+  params = unwrittenParams(ops)
+  mut out: List<Op> = []
+  // The indexes in `out` of the `Copy`s that a loop may no longer need.
+  mut copies = Map<int, bool>()
+  let next = values
+  let raise = false
+  let k = 0
+  let at = 0
+  while at < ops.length():
+    loop = loops.get(k)
+    if loop is HoistLoop and loop.start == at:
+      took = hoistLoop(mut out, mut copies, ops, places, uses, params, safe_point, loop, next)
+      if took > next and loop.calls: now raise = true
+      now next = took
+      now at = loop.back.add(1, saturate)
+      now k = k.add(1, saturate)
+    else:
+      op = ops.get(at) ?: break
+      now out.push(op)
+      now at = at.add(1, saturate)
+  if next == values and copies.length() == 0: return same
+  // Drop each such `Copy` whose value no op reads before it is written
+  // again: inline.lsc's copies of different leaves share their values, so
+  // another copy, after the loop, may read the same value it wrote first.
+  out_places = placesOf(out)
+  mut kept_ops: List<Op> = []
+  let i = 0
+  for op in out:
+    let keep = true
+    if copies.has(i):
+      if op is Copy:
+        if deadAfter(out, out_places, i, op.dst): now keep = false
+    if keep: now kept_ops.push(op)
+    now i = i.add(1, saturate)
+  Hoisted(ops: kept_ops, values: next, kept: if raise and next > kept: next else: kept)
+
+// The loops of `ops` that `hoistInvariants` looks at, in the order of
+// their tops: each label and the last jump back to it, as unroll.lsc's
+// `loopsOf` finds them, that crosses no other loop and holds only ops
+// unroll.lsc's `unrollOp` takes, safe points aside. Unlike unroll's, a
+// loop may have up to `hoistLimit()` ops and any number of safe points,
+// with no path that misses one refused; and it is entered only at its top
+// (or by a `Jump` right before it into the loop).
+fn hoistLoops(ops: List<Op>, places: Map<int, int>, safe_point: int) -> List<HoistLoop>:
+  none: List<HoistLoop> = []
+  // Each loop's back edge first, so a function with no loop costs one
+  // walk; then each op that jumps or branches, by the label it goes to.
+  mut backs = Map<int, int>()
+  let at = 0
+  for op in ops:
+    target = targetOf(op)
+    if target >= 0 and not resumes(ops, at, safe_point):
+      top = places.get(target) ?: -1
+      if top >= 0 and top < at: now backs[top] = at
+    now at = at.add(1, saturate)
+  if backs.length() == 0 or backs.length() > unrollLoopsLimit(): return none
+  mut low = Map<int, int>()
+  mut second = Map<int, int>()
+  mut high = Map<int, int>()
+  now at = 0
+  for op in ops:
+    target = targetOf(op)
+    if target >= 0 and not resumes(ops, at, safe_point):
+      if not low.has(target):
+        now low[target] = at
+      elif not second.has(target):
+        now second[target] = at
+      now high[target] = at
+    now at = at.add(1, saturate)
+  sources = Sources(low: low, next: second, high: high)
+  mut tops: List<int> = []
+  now at = 0
+  for op in ops:
+    if op is Place and backs.has(at): now tops.push(at)
+    now at = at.add(1, saturate)
+  mut found: List<HoistLoop> = []
+  let i = 0
+  while i < tops.length():
+    top = tops.get(i) ?: break
+    back = backs.get(top) ?: break
+    if not crossed(tops, backs, i, top, back):
+      if loop := hoistable(ops, places, sources, top, back, safe_point): now found.push(loop)
+    now i = i.add(1, saturate)
+  found
+
+// Where the jumps and branches to each label are, a safe point's jump
+// back aside (`resumes`), by label: the first, the second and the last.
+// That is all `hoistable` needs to tell whether jumps from outside enter
+// a loop, without a list for each label.
+struct Sources:
+  low: Map<int, int>
+  next: Map<int, int>
+  high: Map<int, int>
+
+// The loop from `top` to `back` if `hoistInvariants` may change it, else
+// null.
+fn hoistable(
+  ops: List<Op>
+  places: Map<int, int>
+  sources: Sources
+  top: int
+  back: int
+  safe_point: int
+) -> HoistLoop | null:
+  let calls = false
+  let count = 0
+  let at = top.add(1, saturate)
+  while at < back:
+    length = safePointLength(ops, places, at, back, safe_point)
+    if length > 0:
+      now calls = true
+      now at = at.add(length, saturate)
+    else:
+      op = ops.get(at) ?: return null
+      if not unrollOp(op): return null
+      target = targetOf(op)
+      if target >= 0:
+        place = places.get(target) ?: return null
+        if place > top and place <= at: return null
+      if not (op is Place): now count = count.add(1, saturate)
+      if count > hoistLimit(): return null
+      now at = at.add(1, saturate)
+  // Entered only at its top, or by the `Jump` right before it.
+  let start = top
+  before = ops.get(top.sub(1, saturate))
+  entering = top > 0 and before is Jump
+  now at = top
+  while at <= back:
+    op = ops.get(at) ?: return null
+    if op is Place:
+      if low := sources.low.get(op.label):
+        high = sources.high.get(op.label) ?: low
+        if high > back: return null
+        if low < top:
+          // Only the `Jump` right before the top may enter from outside.
+          if not entering or low != top.sub(1, saturate):
+            return null
+          second = sources.next.get(op.label) ?: top
+          if second < top: return null
+          now start = low
+    now at = at.add(1, saturate)
+  HoistLoop(start: start, top: top, back: back, calls: calls)
+
+// Whether some loop of `loops` has an op that `hoistLoop` might move or
+// read through: one `invariantOp` could take with nothing held, taking any
+// stable `Load` as from a parameter. Where none has, `hoistLoop` holds
+// nothing, so it reads each op as it is, moves none and keeps no `Copy`:
+// it writes the loop as it was.
+fn anyMovable(ops: List<Op>, loops: List<HoistLoop>) -> bool:
+  none = Map<int, bool>()
+  for loop in loops:
+    mut written = Map<int, bool>()
+    let at = loop.top
+    while at <= loop.back:
+      op = ops.get(at) ?: break
+      for w in writtenBy(op):
+        now written[w] = true
+      now at = at.add(1, saturate)
+    now at = loop.top
+    while at <= loop.back:
+      op = ops.get(at) ?: break
+      if invariantKind(op, true, none, true) and readsUnwritten(op, written): return true
+      now at = at.add(1, saturate)
+  false
+
+// Writes `loop` of `ops` into `out` with its invariant ops run before it
+// (`hoistInvariants`), their new values from `next` on, and gives the
+// first value after them. Each `Copy` the loop may no longer need goes
+// into `copies`, by its index in `out`. `places` and `uses` are
+// `placesOf` and `labelUses` of `ops`.
+fn hoistLoop(
+  mut out: List<Op>
+  mut copies: Map<int, bool>
+  ops: List<Op>
+  places: Map<int, int>
+  uses: Map<int, int>
+  params: Map<int, bool>
+  safe_point: int
+  loop: HoistLoop
+  next: int
+) -> int:
+  // What the loop writes, and whether it stores.
+  mut written = Map<int, bool>()
+  let stores = false
+  let at = loop.top
+  while at <= loop.back:
+    op = ops.get(at) ?: break
+    for w in writtenBy(op):
+      now written[w] = true
+    if op is Store or op is CopyBytes: now stores = true
+    now at = at.add(1, saturate)
+  mut before: List<Op> = []
+  mut body: List<Op> = []
+  // The body's `Copy`s that may go, by their index in `body`.
+  mut maybe: List<int> = []
+  // In the current block, what each value holds where a hoisted op or a
+  // `Copy` of an invariant operand wrote it: that operand.
+  let mut held = Map<int, Operand>()
+  let fresh = next
+  // Whether every op so far, from the loop's top, runs on every pass that
+  // starts: no branch, jump or return outside the safe point, and no label
+  // that a jump reaches, has come yet. A stable load moves only while it
+  // holds (`invariantOp`).
+  let straight = true
+  now at = loop.start
+  while at <= loop.back:
+    op = ops.get(at) ?: break
+    if at < loop.top:
+      now body.push(op)
+      now at = at.add(1, saturate)
+      continue
+    length = if at > loop.top: safePointLength(ops, places, at, loop.back, safe_point) else: 0
+    if length > 0:
+      // The safe point stays as it is (unroll.lsc reads its shape).
+      let j = 0
+      while j < length:
+        sp = ops.get(at.add(j, saturate)) ?: break
+        if sp is Place: now held = Map<int, Operand>()
+        for w in writtenBy(sp):
+          now held.remove(w)
+        now body.push(sp)
+        now j = j.add(1, saturate)
+      now at = at.add(length, saturate)
+      continue
+    if op is Place:
+      if at > loop.top and not continues(ops, uses, at, op.label): now straight = false
+      // A label that only the op before it reaches, falling or jumping
+      // there (a copied leaf's `return`), continues the block.
+      if not continues(ops, uses, at, op.label):
+        now held = Map<int, Operand>()
+      now body.push(op)
+      now at = at.add(1, saturate)
+      continue
+    read = readingHeld(op, held)
+    if invariantOp(read, written, not stores and straight, params):
+      (
+        if read is Copy:
+          now held[read.dst] = read.src
+          now maybe.push(body.length())
+          now body.push(read)
+        else:
+          dst = writtenBy(read).get(0) ?: -1
+          now before.push(writing(read, fresh))
+          now held[dst] = fresh
+          now maybe.push(body.length())
+          now body.push(Copy(dst: dst, src: fresh))
+          now fresh = fresh.add(1, saturate)
+      )
+    else:
+      for w in writtenBy(read):
+        now held.remove(w)
+      now body.push(read)
+    if op is Branch or op is Jump or op is Return: now straight = false
+    now at = at.add(1, saturate)
+  for op in before:
+    now out.push(op)
+  base = out.length()
+  for i in maybe:
+    now copies[base.add(i, saturate)] = true
+  for op in body:
+    now out.push(op)
+  fresh
+
+// The most ops `deadAfter` visits before it takes a value as live.
+fn deadLimit() -> int:
+  20000
+
+// Whether no path from the op after `at` in `ops` reads value `v` before
+// an op writes it (a `Return` ends a path), so the write at `at` may go.
+// `places` is `placesOf(ops)`.
+fn deadAfter(ops: List<Op>, places: Map<int, int>, at: int, v: int) -> bool:
+  mut seen = Map<int, bool>()
+  mut work: List<int> = [at.add(1, saturate)]
+  while work.length() > 0:
+    let i = now work.pop() ?: break
+    while true:
+      if seen.has(i): break
+      if seen.length() > deadLimit(): return false
+      now seen[i] = true
+      op = ops.get(i) ?: break
+      for r in valuesRead(op):
+        if r == v: return false
+      if writtenBy(op).contains(v): break
+      if op is Return: break
+      if op is Jump:
+        now i = places.get(op.label) ?: return false
+        continue
+      if op is Branch: now work.push(places.get(op.label) ?: return false)
+      now i = i.add(1, saturate)
+  true
+
+// Whether the label `label`, placed at `at`, is reached only from the op
+// before it: no jump goes there, or only a `Jump` right before it.
+fn continues(ops: List<Op>, uses: Map<int, int>, at: int, label: int) -> bool:
+  count = uses.get(label) ?: 0
+  if count == 0: return true
+  if count != 1 or at < 1: return false
+  before = ops.get(at - 1) ?: return false
+  before is Jump and before.label == label
+
+// Whether `op`, its reads as `readingHeld` gives them, may run before the
+// loop: one of the header's kinds, every operand a literal or a value the
+// loop never writes (a hoisted op's new value among them), and not
+// writing an operand of its own.
+//
+// A stable `Load` moves only where `loads` says it may (the loop stores
+// nothing, and the load is in the loop's straight start: `hoistLoop`), and
+// only when its address, through the copies `readingHeld` follows, is one
+// of `params`: a parameter no op of the function writes, whose union the
+// caller passed and which stays readable for the whole call.
+fn invariantOp(op: Op, written: Map<int, bool>, loads: bool, params: Map<int, bool>) -> bool:
+  invariantKind(op, loads, params, false) and readsUnwritten(op, written)
+
+// Whether `op` is of a kind `invariantOp` moves: a stable `Load` where
+// `loads` says it may and its address is one of `params`, or, with
+// `any_param`, a stable `Load` whatever its address (`anyMovable`'s
+// wider test); any other kind as `movableKind` says.
+fn invariantKind(op: Op, loads: bool, params: Map<int, bool>, any_param: bool) -> bool:
+  if op is Load: return op.stable and (any_param or (loads and isParam(op.addr, params)))
+  movableKind(op)
+
+// Whether `op` is of a kind `invariantOp` moves, a `Load` aside. A `Copy`
+// of a literal stays: a later read keeps its value, not the literal, as
+// each target takes every operand of every op as a value.
+fn movableKind(op: Op) -> bool:
+  if op:
+    | is Copy: op.src is int
+    | is Arith: not dividing(op.op)
+    | is Compare: true
+    | is Select: true
+    | is Unary: true
+    | else: false
+
+// Whether `op` writes one value, and reads only literals and values that
+// `written`, a loop's, does not hold, its own value not among them.
+fn readsUnwritten(op: Op, written: Map<int, bool>) -> bool:
+  dsts = writtenBy(op)
+  if dsts.length() != 1: return false
+  dst = dsts.get(0) ?: return false
+  for v in valuesRead(op):
+    if written.has(v) or v == dst: return false
+  true
+
+// Whether operand `a` is one of `params` (`unwrittenParams`).
+fn isParam(a: Operand, params: Map<int, bool>) -> bool:
+  a is int and params.has(a)
+
+// The parameters of the function whose ops are `ops` (its first `Enter`'s
+// first values) that no op writes: each holds what the caller passed for
+// the whole call.
+fn unwrittenParams(ops: List<Op>) -> Map<int, bool>:
+  mut out = Map<int, bool>()
+  let count = 0
+  for op in ops:
+    if op is Enter:
+      now count = op.params
+      break
+  let v = 0
+  while v < count:
+    now out[v] = true
+    now v = v.add(1, saturate)
+  for op in ops:
+    if op is Enter: continue
+    for w in writtenBy(op):
+      now out.remove(w)
+  out
+
+// Whether `Arith`'s `op` divides, which a hoisted op may not: its
+// divisor is proved not 0 only where the loop has it.
+fn dividing(op: str) -> bool:
+  op == "/" or op == "%" or op == "/u" or op == "%u"
+
+// `op` with each value it reads that `held` maps replaced by what it holds.
+fn readingHeld(op: Op, held: Map<int, Operand>) -> Op:
+  if held.length() == 0: return op
+  if op:
+    | is Return: Return(value: heldOperand(op.value, held))
+    | is Copy: Copy(...op, src: heldOperand(op.src, held))
+    | is Arith: Arith(...op, a: heldOperand(op.a, held), b: heldOperand(op.b, held))
+    | is Compare: Compare(...op, a: heldOperand(op.a, held), b: heldOperand(op.b, held))
+    | is Checked: Checked(...op, a: heldOperand(op.a, held), b: heldOperand(op.b, held))
+    | is Unary: Unary(...op, a: heldOperand(op.a, held))
+    | is Select:
+      Select(
+        ...op
+        cond: heldOperand(op.cond, held)
+        a: heldOperand(op.a, held)
+        b: heldOperand(op.b, held)
+      )
+    | is Branch: Branch(...op, cond: heldOperand(op.cond, held))
+    | is Load: Load(...op, addr: heldOperand(op.addr, held))
+    | is Store: Store(...op, addr: heldOperand(op.addr, held), value: heldOperand(op.value, held))
+    | else: op
+
+fn heldOperand(a: Operand, held: Map<int, Operand>) -> Operand:
+  if a is int:
+    if found := held.get(a): return found
+  a
+
+// `op`, one `invariantOp` takes, writing value `dst` instead.
+fn writing(op: Op, dst: int) -> Op:
+  if op:
+    | is Arith: Arith(...op, dst: dst)
+    | is Compare: Compare(...op, dst: dst)
+    | is Select: Select(...op, dst: dst)
+    | is Unary: Unary(...op, dst: dst)
+    | is Load: Load(...op, dst: dst)
+    | else: op

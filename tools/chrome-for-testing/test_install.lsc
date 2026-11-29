@@ -1,0 +1,425 @@
+// Tests for tools/chrome-for-testing/install.lsc, with small fake Chrome zips served from
+// file:// URLs (CFT_URL) and caches under a temp folder (--root), so they fetch nothing and need
+// no sudo. Linux only, as the installer is: elsewhere it says it skipped and exits 0. Every
+// build and CI host has curl; on CI (`CI` or `LSC_CI_HOME` set) a host without it fails, and
+// elsewhere it skips. `lsc test tools` runs it (the tools test gives LSC), as did
+// tests/chrome_for_testing_install.rs once; from the repository's root:
+//
+//   lsc test tools/chrome-for-testing
+//
+// It builds install.lsc once with the lsc that LSC names (`lsc` on the PATH without it), then
+// runs that program for each check. Exits 0 when every check passes.
+
+import lsc/gzip
+
+struct Ran:
+  status: int
+  out: str
+  err: str
+
+// One file or folder of a zip: `mode` is its Unix mode with the type bits, as 0o100755.
+struct Entry:
+  name: str
+  mode: int
+  data: Bytes
+  deflate: bool
+
+fn u16(n: int) -> uint16:
+  n.to(uint16, wrap)
+
+fn u32(n: int) -> uint32:
+  n.to(uint32, wrap)
+
+// A zip of `entries`, as zip(1) writes one on Linux: each entry's local header and data, then
+// the central directory with each one's Unix mode, then its end record.
+fn zipOf(entries: List<Entry>) -> Bytes:
+  mut out = Bytes()
+  mut central = Bytes()
+  for e in entries:
+    offset = out.length()
+    packed = if e.deflate: gzip.deflate(e.data, 6) else: e.data
+    method = if e.deflate: 8 else: 0
+    crc = gzip.crc32(e.data)
+    name = e.name.bytes()
+    now out.pushU32Le(u32(0x04034b50))
+    now out.pushU16Le(u16(20))
+    now out.pushU16Le(u16(0))
+    now out.pushU16Le(u16(method))
+    now out.pushU32Le(u32(0))
+    now out.pushU32Le(crc)
+    now out.pushU32Le(u32(packed.length()))
+    now out.pushU32Le(u32(e.data.length()))
+    now out.pushU16Le(u16(name.length()))
+    now out.pushU16Le(u16(0))
+    now out.append(name)
+    now out.append(packed)
+    now central.pushU32Le(u32(0x02014b50))
+    // Made by Unix (3), zip 3.0; needs 2.0.
+    now central.pushU16Le(u16(0x031e))
+    now central.pushU16Le(u16(20))
+    now central.pushU16Le(u16(0))
+    now central.pushU16Le(u16(method))
+    now central.pushU32Le(u32(0))
+    now central.pushU32Le(crc)
+    now central.pushU32Le(u32(packed.length()))
+    now central.pushU32Le(u32(e.data.length()))
+    now central.pushU16Le(u16(name.length()))
+    now central.pushU16Le(u16(0))
+    now central.pushU16Le(u16(0))
+    now central.pushU16Le(u16(0))
+    now central.pushU16Le(u16(0))
+    now central.pushU32Le(u32(e.mode).shiftLeft(16, wrap))
+    now central.pushU32Le(u32(offset))
+    now central.append(name)
+  at = out.length()
+  now out.append(central)
+  now out.pushU32Le(u32(0x06054b50))
+  now out.pushU32Le(u32(0))
+  now out.pushU16Le(u16(entries.length()))
+  now out.pushU16Le(u16(entries.length()))
+  now out.pushU32Le(u32(central.length()))
+  now out.pushU32Le(u32(at))
+  now out.pushU16Le(u16(0))
+  out
+
+// What a fake Chrome of `version` runs: it prints the version as Chrome for Testing's does, with
+// its trailing space.
+fn chromeScript(version: str) -> str:
+  f'#!/bin/sh\necho \'Google Chrome for Testing ${version} \'\n'
+
+// A chrome-linux64.zip whose chrome prints `version`, deflated, plus a deb.deps of mode 600,
+// stored, as in the real one.
+fn chromeZip(version: str) -> Bytes:
+  zipOf(
+    [
+      Entry(name: "chrome-linux64/", mode: 0o040755, data: Bytes(), deflate: false)
+      Entry(
+        name: "chrome-linux64/chrome"
+        mode: 0o100755
+        data: chromeScript(version).bytes()
+        deflate: true
+      )
+      Entry(
+        name: "chrome-linux64/deb.deps"
+        mode: 0o100600
+        data: "libnss3\n".bytes()
+        deflate: false
+      )
+    ]
+  )
+
+fn sha(b: Bytes) -> str:
+  hash.sha256(b).finish().hex()
+
+// A fake Chrome of `version` at `<dir>/chrome`, as an older install left it.
+fn fakeChrome[fs](dir: str, version: str) -> null | IoError:
+  await fs.makeDirs(dir)!
+  await fs.writeText(dir + "/chrome", chromeScript(version))!
+  await fs.chmod(dir + "/chrome", mode: 0o755)!
+  null
+
+fn there[fs](path: str) -> bool:
+  found <= fs.exists(path)
+  found is bool and found
+
+fn kindOf[fs](path: str) -> str:
+  info <= fs.info(path)
+  if info is FileInfo: return info.kind
+  "missing"
+
+fn modeOf[fs](path: str) -> int:
+  info <= fs.info(path)
+  if info is FileInfo: return info.mode
+  -1
+
+fn linkOf[fs](path: str) -> str:
+  target <= fs.readLink(path)
+  target catch ""
+
+// Whether a part-unpacked folder is left anywhere under `root`.
+fn partLeft[fs](root: str) -> bool:
+  for entry in fs.walk(root):
+    if entry is DirEntry and entry.name.startsWith(".part-"): return true
+  false
+
+fn lastLine(s: str) -> str:
+  lines = s.trimEnd().split("\n")
+  lines.get(lines.length() - 1) ?: ""
+
+// Runs `cmd` to its end with this program's environment less the CFT_* variables, plus `env`.
+fn runWith[proc, env](cmd: List<str>, vars: List<str>) -> Ran:
+  path = cmd.get(0) ?: ""
+  rest: List<str> = cmd.slice(1, cmd.length()) ?: []
+  o <= proc.output(
+    path
+    args: rest
+    inherit: true
+    unset: ["CFT_VERSION", "CFT_SHA256", "CFT_URL", "CFT_UNZIP"]
+    env: vars
+    timeout_ms: 300_000
+  )
+  if o is IoError: return Ran(status: -1, out: "", err: f'${path}: ${o.message}')
+  Ran(status: o.status, out: o.stdout.textLossy(), err: o.stderr.textLossy())
+
+// install.lsc's program `install` run with `argv`, and the variables of `base` that `vars`
+// doesn't replace.
+fn runInstall[proc, env](install: str, base: List<str>, vars: List<str>, argv: List<str>) -> Ran:
+  await runWith([install, ...argv], withVars(base, vars))
+
+// `base` with each variable that `over` sets replaced by its value there.
+fn withVars(base: List<str>, over: List<str>) -> List<str>:
+  names = [for v in over: v.split("=").get(0) ?: v]
+  kept = base.filter(v => not names.contains(v.split("=").get(0) ?: v))
+  [...kept, ...over]
+
+// Prints `ok` or `FAIL` and the check's name, and on a failure the last lines the run printed.
+fn check[log](ok: bool, name: str, r: Ran) -> bool:
+  if ok:
+    _ <= log.out("ok   " + name)
+    return true
+  _ <= log.out("FAIL " + name)
+  lines = (r.err + r.out).trimEnd().split("\n")
+  from = (lines.length() - 8).max(0)
+  for line in lines.slice(from, lines.length()) ?: []:
+    _ <= log.out("     out: " + line)
+  false
+
+// Whether this is CI (`CI` or `LSC_CI_HOME` set), where a host without
+// curl fails the test rather than skipping it.
+fn onCi[env]() -> bool:
+  (env.getRaw("CI") is Bytes) or (env.getRaw("LSC_CI_HOME") is Bytes)
+
+fn main[env, fs, proc, clock, log, task]() -> int in 0..255:
+  if env.platform != "linux":
+    _ <= log.out("skipped: tools/chrome-for-testing/install.lsc is for Linux hosts")
+    return 0
+  // Every build and CI host has curl: on CI a host without it fails.
+  // unzip is optional: install.lsc unpacks with its own zip reader.
+  curl <= runWith(["/bin/sh", "-c", "command -v curl"], [])
+  if curl.status != 0:
+    if onCi():
+      _ <= log.err(
+        "test_install.lsc: tools/chrome-for-testing/install.lsc needs curl on PATH, and this is CI (`CI` or `LSC_CI_HOME` is set): install it on this host (`sudo apt-get install -y curl`)"
+      )
+      return 1
+    _ <= log.out("skipped: tools/chrome-for-testing/install.lsc needs curl")
+    return 0
+  made <= fs.makeTempDir("cft-test-")
+  if made is IoError:
+    _ <= log.err("test_install.lsc: a temp folder: " + made.message)
+    return 1
+  // install.lsc prints the root with links resolved.
+  real <= fs.realPath(made)
+  t = real catch made
+  code <= checks(t, env.getRaw("LSC")?.textLossy() ?: "lsc")
+  _ <= fs.removeTree(t)
+  code
+
+fn checks[env, fs, proc, clock, log, task](t: str, lsc: str) -> int in 0..255:
+  install = t + "/install"
+  built <= runWith([lsc, "build", "tools/chrome-for-testing/install.lsc", "-o", install], [])
+  if built.status != 0:
+    _ <= log.err(
+      f'test_install.lsc: ${lsc} build tools/chrome-for-testing/install.lsc failed (${built.status}):\n${built.err}${built.out}'
+    )
+    return 1
+  a = chromeZip("1.2.3.4")
+  b = chromeZip("1.2.3.5")
+  for (path, zip) in [(t + "/a.zip", a), (t + "/b.zip", b)]:
+    wrote <= fs.writeBytes(path, zip)
+    if wrote is IoError:
+      _ <= log.err(f'test_install.lsc: ${path}: ${wrote.message}')
+      return 1
+  base = ["CFT_VERSION=1.2.3.4", "CFT_SHA256=" + sha(a), f'CFT_URL=file://${t}/a.zip']
+  missing = f'CFT_URL=file://${t}/missing.zip'
+  mut oks: List<bool> = []
+
+  // A fresh cache: fetched, checked, unpacked under its version and linked.
+  let r = t + "/r1"
+  let ran <= runInstall(install, base, [], ["--root", r])
+  want = f'${r}/chrome-linux64/chrome: Google Chrome for Testing 1.2.3.4 (installed)'
+  let ok = ran.status == 0 and lastLine(ran.out) == want
+  now oks.push(check(ok, "a fresh cache: installed, and the last line names the Chrome", ran).await)
+  now ok = (
+    kindOf(r + "/chrome-linux64").await == "link"
+    and linkOf(r + "/chrome-linux64").await == "1.2.3.4/chrome-linux64"
+  )
+  now oks.push(check(ok, "<root>/chrome-linux64 links to <version>/chrome-linux64", ran).await)
+  now ok = (
+    modeOf(r + "/1.2.3.4/chrome-linux64/chrome").await == 0o755
+    and modeOf(r + "/1.2.3.4/chrome-linux64/deb.deps").await == 0o600
+  )
+  now oks.push(check(ok, "the zip's file modes are kept", ran).await)
+  now oks.push(check(not partLeft(r).await, "no part-unpacked folder is left", ran).await)
+
+  // Again: nothing fetched (the URL is gone).
+  now ran <= runInstall(install, base, [missing], ["--root", r])
+  now ok = (
+    ran.status == 0
+    and ran.out.trimEnd().endsWith("(already there)")
+    and not ran.err.contains("fetching")
+  )
+  now oks.push(check(ok, "the pinned build in place: nothing fetched", ran).await)
+
+  // The link removed, the build still in the cache: linked again with no fetch.
+  _ <= fs.remove(r + "/chrome-linux64")
+  now ran <= runInstall(install, base, [missing], ["--root", r])
+  now ok = (
+    ran.status == 0
+    and kindOf(r + "/chrome-linux64").await == "link"
+    and not ran.err.contains("fetching")
+  )
+  now oks.push(check(ok, "a cached build is linked without a fetch", ran).await)
+
+  // A new pin: the new build goes in beside the old, which stays in the cache.
+  pin_b = ["CFT_VERSION=1.2.3.5", "CFT_SHA256=" + sha(b), f'CFT_URL=file://${t}/b.zip']
+  now ran <= runInstall(install, base, pin_b, ["--root", r])
+  now ok = (
+    ran.status == 0
+    and linkOf(r + "/chrome-linux64").await == "1.2.3.5/chrome-linux64"
+    and there(r + "/1.2.3.4/chrome-linux64/chrome").await
+  )
+  now oks.push(check(ok, "a new pin: linked to the new build, and the old one kept", ran).await)
+
+  // A part-unpacked folder left by a run that was killed: removed under the lock.
+  _ <= fs.makeDirs(r + "/1.2.3.9/.part-1/chrome-linux64")
+  now ran <= runInstall(install, base, [missing], ["--root", r])
+  now ok = ran.status == 0 and not there(r + "/1.2.3.9/.part-1").await
+  now oks.push(check(ok, "a killed run's part-unpacked folder is removed", ran).await)
+
+  // A download whose sha256 is not the pin: refused, naming the host, and nothing installed.
+  now r = t + "/r2"
+  now ran <= runInstall(install, base, ["CFT_SHA256=" + sha(b)], ["--root", r])
+  now ok = (
+    ran.status == 1
+    and ran.err.contains("not the pinned")
+    and ran.err.contains("chrome-for-testing on ")
+    and not there(r + "/chrome-linux64").await
+    and not there(r + "/1.2.3.4/chrome-linux64").await
+    and not partLeft(r).await
+  )
+  now oks.push(
+    check(
+      ok
+      "a sha256 that is not the pin: refused on the named host, nothing installed"
+      ran
+    ).await
+  )
+
+  // An older install as a plain folder: moved into the cache under its own version, not deleted.
+  now r = t + "/r3"
+  _ <= fakeChrome(r + "/chrome-linux64", "1.0.0.0")
+  now ran <= runInstall(install, base, [], ["--root", r])
+  old <= runWith([r + "/1.0.0.0/chrome-linux64/chrome"], [])
+  now ok = (
+    ran.status == 0
+    and kindOf(r + "/chrome-linux64").await == "link"
+    and old.out.contains("1.0.0.0")
+  )
+  now oks.push(
+    check(
+      ok
+      "an older plain folder moves to <root>/<its version>/, and the link takes its place"
+      ran
+    ).await
+  )
+
+  // A plain folder that is the pinned version: left as it is.
+  now r = t + "/r4"
+  _ <= fakeChrome(r + "/chrome-linux64", "1.2.3.4")
+  now ran <= runInstall(install, base, [missing], ["--root", r])
+  now ok = (
+    ran.status == 0
+    and kindOf(r + "/chrome-linux64").await == "dir"
+    and ran.out.trimEnd().endsWith("(already there)")
+  )
+  now oks.push(check(ok, "a plain folder of the pinned version stays", ran).await)
+
+  // Without unzip: install.lsc's own zip reader, keeping the modes.
+  now r = t + "/r5"
+  now ran <= runInstall(install, base, ["CFT_UNZIP=lsc"], ["--root", r])
+  now ok = (
+    ran.status == 0
+    and modeOf(r + "/1.2.3.4/chrome-linux64/chrome").await == 0o755
+    and modeOf(r + "/1.2.3.4/chrome-linux64/deb.deps").await == 0o600
+    and lastLine(ran.out).endsWith("(installed)")
+  )
+  now oks.push(
+    check(ok, "unpacked by install.lsc's zip reader when there is no unzip, modes kept", ran).await
+  )
+
+  // A zip whose entry leads out of the folder: refused by the reader, and nothing written.
+  now r = t + "/r6"
+  evil = zipOf(
+    [
+      Entry(name: "chrome-linux64/../../evil", mode: 0o100755, data: "x".bytes(), deflate: false)
+      Entry(
+        name: "chrome-linux64/chrome"
+        mode: 0o100755
+        data: chromeScript("1.2.3.4").bytes()
+        deflate: true
+      )
+    ]
+  )
+  _ <= fs.writeBytes(t + "/evil.zip", evil)
+  now ran <= runInstall(
+    install
+    base,
+    ["CFT_UNZIP=lsc", "CFT_SHA256=" + sha(evil), f'CFT_URL=file://${t}/evil.zip'],
+    ["--root", r]
+  )
+  now ok = (
+    ran.status == 1
+    and ran.err.contains("leads out")
+    and not there(r + "/evil").await
+    and not there(r + "/chrome-linux64").await
+  )
+  now oks.push(
+    check(ok, "a zip entry that leads out of the folder: refused, nothing written", ran).await
+  )
+
+  // Two runs at once on one cache: they take turns, and both leave the pinned Chrome.
+  now r = t + "/r7"
+  root = r
+  [
+    one
+    two
+  ] <= [
+    task runWith([install, "--root", root], base)
+    task runWith([install, "--root", root], base)
+  ]
+  fetches = [one, two].filter(x => x.err.contains("fetching")).length()
+  now ok = one.status == 0 and two.status == 0 and fetches == 1
+  now oks.push(
+    check(
+      ok
+      "two runs at once: one fetches, both succeed"
+      Ran(status: two.status, out: one.out + two.out, err: one.err + two.err)
+    ).await
+  )
+
+  // The temp folder of a run killed 3 hours ago is swept at the next fetch; a fresh one stays.
+  now r = t + "/r8"
+  tmp = t + "/tmp"
+  _ <= fs.makeDirs(tmp + "/cft-install-stale")
+  _ <= fs.makeDirs(tmp + "/cft-install-fresh")
+  _ <= fs.setModifiedMs(tmp + "/cft-install-stale", clock.nowMs() - 10_800_000)
+  now ran <= runInstall(install, base, ["TMPDIR=" + tmp], ["--root", r])
+  now ok = (
+    ran.status == 0
+    and not there(tmp + "/cft-install-stale").await
+    and there(tmp + "/cft-install-fresh").await
+  )
+  now oks.push(check(ok, "a killed run's stale temp folder is swept at the next fetch", ran).await)
+
+  // --root ~/x is the home's x.
+  now ran <= runInstall(install, base, [f'HOME=${t}/home'], ["--root", "~/cft"])
+  now ok = ran.status == 0 and kindOf(t + "/home/cft/chrome-linux64").await == "link"
+  now oks.push(check(ok, "--root ~/<dir> is under the home folder", ran).await)
+
+  now ran <= runInstall(install, base, [], ["--nope"])
+  now oks.push(check(ran.status == 2, "an unknown option: usage, exit 2", ran).await)
+
+  passed = oks.filter(x => x).length()
+  _ <= log.out(f'${passed}/${oks.length()} passed')
+  if passed == oks.length(): 0 else: 1

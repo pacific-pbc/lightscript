@@ -1,0 +1,1416 @@
+// The typed path's releases (N9): where a place that holds
+// references ends or takes another value, its references go to the
+// stopgap heap's `release` (heap.lsc, `releaseOps`), which frees a buffer
+// whose count reaches zero unless a unit gave it a drop callback, as the
+// Rust lsc's places release theirs.
+//
+// lsc2's places count as lower_lists.lsc says: each binding, field and
+// element holds one reference to each String's, list's, `Bytes`' and
+// map's buffer and closure's environment its value holds. So the
+// releases are:
+// 1. a binding that a statement of a block declares, at the block's end.
+//    A block's value that holds a buffer may be that binding's, so it
+//    first takes references of its own, unless it is new (`endBlock`);
+// 2. every such binding of the function as it returns, by `return` or
+//    `!`, but the one whose references the result takes (`movesOut`),
+//    and each parameter that the function owns, until its move
+//   (lower_moves.lsc);
+// 3. a binding's old value, as `now` gives it a new one;
+// 4. every binding that a loop's body declared, as `break` or `continue`
+//    leaves it (`leaveLoop`): no value leaves with them;
+// 5. the elements of a list buffer, as the buffer is freed (`lowerDrops`),
+//    when lsc2 made the buffer with its `drops.T` (`setDrops`), the
+//    captures of a closure's environment, as it is freed
+//   (`lowerClosureDrops`, lower_closures.lsc), and what a map's entries
+//    hold, as the map is freed (`adoptMap`), as a set
+//    replaces a value, or as `remove` drops a key (lower_maps.lsc);
+// 6. the list, map or sequence that a `for` loop reads, which the loop
+//    holds (`holdLoop`), at the loop's end, or as 2. says when the
+//    function returns (`lowerFor`, `mapFor`, `seqFor`);
+// 7. the copy of a binding's value that an operand pins, as a later
+//    operand may change the binding, as the node that reads it ends, as
+//    `break` or `continue` leaves its loop, or as 2. says when the
+//    function returns (`releasePins`). The node's value first takes
+//    references of its own, as it may read what the copy holds
+//   (`ownResult`).
+// 8. a new value that no place takes: a call's argument, a builtin
+//    method's receiver, an operand of `+`, a closure's argument, a closure that `map`,
+//    `sortedBy` or an invoke only calls, and the like, as the node
+//    that reads it ends (`holdTemporary`), and a statement's value that
+//    no code reads (`discardFresh`). An `if` with an `else` gives a value
+//    of its own (`ownBranch`), so its readers release it too; a branch's
+//    new value, where the `if` gives none, is released (`branchValue`).
+// 9. what a sequence's state holds: its arguments, and the bindings,
+//    loop copies and pins that its last `yield` left in scope, in its
+//    frame, as the state's last reference goes (`lowerGeneratorDrops`,
+//    lower_generators.lsc). A generator's body releases as a function's
+//    does, and its end, a `return`, a `!` or a stop releases what 2.
+//    says (`releaseSequence`).
+// Elsewhere a place keeps its references: the elements of a list buffer
+// made without `drops.T`, such as a runtime unit's. A count that stays high
+// costs memory; one that fell below its holders would free a buffer that
+// a place still reads.
+
+import codegen
+
+// A binding whose place holds references: its slot, whose value is its
+// area's address (a map binding's: the map), and its type.
+struct HeldSlot:
+  slot: int
+  ty: int
+  // Under `LSC_BORROW_FIELDS=check`, the field read that a binding the
+  // rule would borrow copied, checked before its release
+  // (borrow_fields.lsc, `checkField`); -1 otherwise.
+  field: int = -1
+  // For an element local's copy, the frame word that holds the element's
+  // address, 0 where the fallback was taken (borrow_fields.lsc,
+  // `checkElement`); -1 otherwise.
+  element_at: int = -1
+
+// Whether the function's places release what they hold: on the typed
+// path, outside the runtime's units, which release by hand. A generator's
+// do too, as the end of its sequence or the release of its state does
+// (`releaseSequence`, `lowerGeneratorDrops`).
+fn frees(l: Lowering) -> bool:
+  l.frees
+
+// After a `decl` filled `slot`: the binding is held, when the decl is a
+// `statement` of a block, which `l.stmt` names as the decl begins. A decl
+// inside an expression, such as `x :=` after `and`, may not run, and then
+// its slot holds no address.
+fn holdSlot(mut l: Lowering, facts: TypeFacts, statement: bool, slot: int, ty: int):
+  if not frees(l) or not statement or not holdsBuffer(facts, ty): return
+  mut held = l.held
+  now l.held = []
+  now held.push(HeldSlot(slot: slot, ty: ty))
+  now l.held = held
+
+// Whether node `id` is a static literal: a plain String literal, whose
+// buffer is a data item that no release frees, or an `if` with an `else`
+// (or `elif`s) whose every arm is one, as `lib/json`'s `if state == 3: ","
+// else: ""` (lib/json/writer.lsc:235). Such an `if` gives one of the data
+// items, a value of its own that needs no retain and no release. An arm
+// with anything else, an interpolation, a call, a `+`, a name or a
+// `return`, makes the `if` not static, so it is lowered and released as
+// before.
+fn staticLiteral(l: Lowering, id: int) -> bool:
+  node = l.nodes.get(id) ?: return false
+  if node.kind == "string": return true
+  if node.kind == "block":
+    return node.kids.length() == 1 and staticLiteral(l, node.kids.get(0) ?: -1)
+  if node.kind != "if" or node.kids.length() != 3: return false
+  staticLiteral(l, node.kids.get(1) ?: -1) and staticLiteral(l, node.kids.get(2) ?: -1)
+
+// Whether `decl` statement `id`, of type `declared`, whose value `value_id`
+// is of type `value_ty`, binds a static literal (`staticLiteral`) to a
+// plain binding: nothing can give the binding another value, so it holds
+// no reference to release at its block's end or as the function returns.
+// A `let` or `mut` binding may take a value that holds references, so it
+// is held as before.
+fn bindsStatic(
+  l: Lowering
+  facts: TypeFacts
+  id: int
+  value_id: int
+  declared: int
+  value_ty: int
+) -> bool:
+  if not frees(l) or declared != value_ty: return false
+  if kindOf(facts, declared) != "String": return false
+  decl = l.nodes.get(id) ?: return false
+  if decl.value != 0: return false
+  staticLiteral(l, value_id)
+
+// The copy that a `for` loop reads, at `slot`, is held, as a binding is
+// (`holdSlot`): the loop owns the copy's references, and its end, a
+// `break` or `continue` (`leaveLoop`), a return, or the release of a
+// sequence whose `yield` left it running (`lowerGeneratorDrops`) releases
+// them.
+fn holdLoop(mut l: Lowering, facts: TypeFacts, slot: int, ty: int):
+  if not frees(l) or not holdsBuffer(facts, ty): return
+  mut held = l.held
+  now l.held = []
+  now held.push(HeldSlot(slot: slot, ty: ty))
+  now l.held = held
+
+// As a generator's sequence ends early, by a return, a `!` or a stop
+// (lower_cancel.lsc): the releases of the bindings and loop copies that
+// it holds (`holdSlot`, `holdLoop`) and of the copies that the nodes
+// being walked pinned, last first, as `releaseAll` releases a function's.
+// The sequence's result is its item, which holds references of its own.
+fn releaseSequence(mut l: Lowering):
+  facts = l.facts
+  if facts is null or l.gen is null or not frees(l): return
+  let i = l.held.length()
+  while i > 0:
+    now i = i.sub(1, saturate)
+    h = l.held.get(i) ?: break
+    releaseHeld(mut l, facts, h)
+  let j = l.pins.length()
+  while j > 0:
+    now j = j.sub(1, saturate)
+    p = l.pins.get(j) ?: break
+    releasePin(mut l, facts, p)
+
+// Releases the reference to `buffer`, which may be null (heap.lsc,
+// `releaseOps`). In a drops function (`Lowering.dropping`), a buffer that
+// has a drops function of its own waits on the draining release's
+// pending list rather than drain inside this one (`releaseIntoOps`).
+fn releaseBuffer(mut l: Lowering, buffer: codegen.Operand):
+  mark = l.values
+  done = now l.value()
+  if l.dropping >= 0:
+    into = l.helpers.add(releaseIntoHelper(), saturate)
+    dropped: codegen.Operand = l.dropping
+    now l.add(codegen.Call(dst: done, callee: into, args: [buffer, dropped]))
+  else:
+    callee = l.helpers.add(releaseHelper(), saturate)
+    now l.add(codegen.Call(dst: done, callee: callee, args: [buffer]))
+  now l.release(mark)
+
+// Releases each buffer that the value of type `ty` at `addr` holds in its
+// own bytes, as `countRefs` counts them. A struct or tuple whose release
+// takes at least `outlinedReleases()` buffer releases calls its
+// `release.T` (`lowerRelease`), made once, rather than releasing each
+// in place: on Nov 14, a large program's `reserveLocal` released
+// one 90-word struct in place at each of its stop exits, 4,796 calls in
+// all. A drops function's releases wait on the draining release's list
+// (`releaseBuffer`), so its own stay in place.
+fn releaseRefs(mut l: Lowering, facts: TypeFacts, addr: codegen.Operand, ty: int):
+  if not holdsBuffer(facts, ty): return
+  k = kindOf(facts, ty)
+  outline = l.frees and l.dropping < 0 and (k == "adt" or k == "tuple")
+  if outline and releaseCount(facts, ty, outlinedReleases()) >= outlinedReleases():
+    mark = l.values
+    done = now l.value()
+    now l.add(codegen.Call(dst: done, callee: madeFunction(mut l, "release", ty), args: [addr]))
+    now l.release(mark)
+    return
+  releaseInPlace(mut l, facts, addr, ty)
+
+// The fewest buffer releases that a struct's or tuple's release takes for
+// `releaseRefs` to call its `release.T`. A release in place is an
+// address, a load and a call; the call of `release.T` is one address and
+// a call, but adds the function's body once, and a call and return at
+// run time to every release. Measured on a large program (`--no-traps`, x86,
+// Nov 14): from 2, 3, 4 and 8 releases it is 11.78, 11.83, 11.87 and
+// 11.99 MB, against 12.63 MB in place; from 4 keeps 90% of the most
+// saving while a struct of two or three buffers, common in loops, still
+// releases in place with no call.
+fn outlinedReleases() -> int:
+  4
+
+// How many buffer releases the release of a value of type `ty` takes: one
+// for a buffer, handle, closure's environment or interface value's
+// payload; one for a union, however many of its parts hold one; and for
+// a struct or tuple, one for an error struct's trace and its fields'.
+// The count is at most `most`: a count below `most` is exact, and `most`
+// means at least `most`. Each field counts only up to what is left of
+// `most`, and counting stops once it reaches `most`, so a count stops
+// after `most` buffer releases however deep the fields nest.
+fn releaseCount(facts: TypeFacts, ty: int, most: int) -> int:
+  if most <= 0: return 0
+  if not holdsBuffer(facts, ty): return 0
+  k = kindOf(facts, ty)
+  if k == "adt" or k == "tuple":
+    shape = facts.shapes.get(ty) ?: return 1
+    let n = if shape.trace >= 0: 1 else: 0
+    for field in shape.types:
+      if n >= most: return most
+      now n = n.add(releaseCount(facts, field, most.sub(n, saturate)), saturate)
+    if n >= most: return most
+    return n
+  1
+
+// The ops of made function `index`: `release.T(addr)`, which releases
+// what the value of struct or tuple type `ty` at `addr` holds, in place,
+// as `releaseRefs` would (`releaseInPlace`).
+fn lowerRelease(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  ty: int
+) -> null | codegen.CodegenError:
+  params = 1
+  now l.func = index
+  now l.area = 0
+  now l.sret = -1
+  now l.work = -1
+  now l.gen = null
+  now l.owned = Map<int, bool>()
+  now l.slots = params
+  now l.values = params
+  now l.most = params
+  now l.kept = params
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  now l.dropping = -1
+  releaseInPlace(mut l, facts, 0, ty)
+  now l.add(codegen.Return(value: lit(0)))
+  finishMade(mut l, index, params, enter)
+
+// `releaseRefs`, in place: each of the value's own releases here. A
+// struct's or tuple's field that holds no buffer takes no op, not even
+// its address.
+fn releaseInPlace(mut l: Lowering, facts: TypeFacts, addr: codegen.Operand, ty: int):
+  if not holdsBuffer(facts, ty): return
+  mark = l.values
+  k = kindOf(facts, ty)
+  if isHandle(k):
+    handle = now l.value()
+    now l.add(codegen.Load(dst: handle, addr: addr, offset: 0, width: 8, signed: false))
+    countHandle(mut l, handle, -1)
+  elif ["List", "Bytes", "String", "Map", "Set", "Ed25519Key"].contains(k):
+    buffer = now l.value()
+    now l.add(codegen.Load(dst: buffer, addr: addr, offset: 0, width: 8, signed: false))
+    releaseBuffer(mut l, buffer)
+  elif k == "Seq" or k == "Iterator":
+    releaseBuffer(mut l, stateBuffer(mut l, addr))
+  elif k == "closure":
+    environment = now l.value()
+    now l.add(codegen.Load(dst: environment, addr: addr, offset: 8, width: 8, signed: false))
+    releaseBuffer(mut l, environment)
+  elif k == "interface":
+    // An interface value's payload, whose `drops.T` releases what its
+    // value holds as it is freed (lower_interfaces.lsc, `boxInto`;
+    // lower_families.lsc, `boxedMember`).
+    payload = now l.value()
+    now l.add(codegen.Load(dst: payload, addr: addr, offset: 0, width: 8, signed: false))
+    releaseBuffer(mut l, payload)
+  elif k == "adt" or k == "tuple":
+    shape = facts.shapes.get(ty) ?: return
+    let i = 0
+    for field in shape.types:
+      offset = shape.offsets.get(i) ?: 0
+      now i = i.add(1, saturate)
+      if not holdsBuffer(facts, field): continue
+      releaseRefs(mut l, facts, offsetOf(mut l, addr, offset), field)
+      now l.release(mark)
+    // L3.3: an error struct's trace, after its fields (lower_traces.lsc).
+    if shape.trace >= 0:
+      trace = now l.value()
+      now l.add(codegen.Load(dst: trace, addr: addr, offset: shape.trace, width: 8, signed: false))
+      releaseBuffer(mut l, trace)
+      now l.release(mark)
+  else:
+    let i = 0
+    for part in facts.env.parts(ty):
+      if holdsBuffer(facts, part.ty):
+        skip = now l.fresh()
+        tag = tagOf(mut l, addr)
+        now l.add(codegen.Compare(dst: tag, op: "!=", a: tag, b: lit(i)))
+        now l.add(codegen.Branch(cond: tag, label: skip, when: true))
+        releaseRefs(mut l, facts, offsetOf(mut l, addr, 8), part.ty)
+        now l.add(codegen.Place(label: skip))
+        now l.release(mark)
+      now i = i.add(1, saturate)
+  now l.release(mark)
+
+// Releases what binding `h` holds: a map binding's slot is the map, and a
+// handle's binding's is the handle (`isHandle`).
+fn releaseHeld(mut l: Lowering, facts: TypeFacts, h: HeldSlot):
+  if h.field >= 0: checkField(mut l, facts, h)
+  if selfCounted(facts, h.ty):
+    countSelf(mut l, facts, h.slot, h.ty, -1)
+    return
+  releaseRefs(mut l, facts, h.slot, h.ty)
+
+// At the end of block `id`, whose statements are `kids`, whose value is
+// `value` and whose bindings are `l.held` from `start` on: their
+// releases, last first. A value that holds a buffer and is not new may
+// be one of them, so it takes references of its own first (`ownResult`).
+// The function's body keeps its bindings for `returnValue`.
+fn endBlock(
+  mut l: Lowering
+  id: int
+  kids: List<int>
+  start: int
+  value: codegen.Operand
+) -> codegen.Operand:
+  if id == l.body or l.held.length() <= start: return value
+  let owned = value
+  facts = l.facts
+  if facts is TypeFacts:
+    last = kids.get(kids.length().sub(1, saturate)) ?: -1
+    if not valueFree(l, facts, last): now owned = ownResult(mut l, facts, last, value)
+    let i = l.held.length()
+    while i > start:
+      now i = i.sub(1, saturate)
+      h = l.held.get(i) ?: break
+      releaseHeld(mut l, facts, h)
+  now l.held = l.held.slice(0, start) ?: []
+  owned
+
+// As `break` or `continue` leaves the loop of frame `f`: the releases of
+// the copies that the operands of the nodes being walked in its body
+// pinned, and of the bindings that its body declared and that are still
+// in scope, last first. `l.pins` and `l.held` keep them, for the code
+// after the jump.
+// In a generator too, `break` and `continue` release the copy that a
+// `for` variable whose field changes holds (lower_lists.lsc, `lowerFor`),
+// as the pass's end does.
+fn leaveLoop(mut l: Lowering, f: Frame):
+  facts = l.facts
+  if not frees(l): return
+  if facts is TypeFacts:
+    let j = l.pins.length()
+    while j > f.pins:
+      now j = j.sub(1, saturate)
+      p = l.pins.get(j) ?: break
+      releasePin(mut l, facts, p)
+    let i = l.held.length()
+    while i > f.held:
+      now i = i.sub(1, saturate)
+      h = l.held.get(i) ?: break
+      releaseHeld(mut l, facts, h)
+
+// The bindings that the `:=` of head `id` of an `if` or a `while` makes,
+// as `lowerWalrus` binds them (lower_lists.lsc): each name's slot, and
+// its type. The checker takes a `:=` only as the whole head or as the
+// left side of `and`, so it runs whenever the head does.
+fn headBindings(l: Lowering, facts: TypeFacts, id: int) -> List<HeldSlot>:
+  node = l.nodes.get(id) ?: return []
+  if node.kind == "binary" and node.text == "and":
+    return headBindings(l, facts, node.kids.get(0) ?: -1)
+  if node.kind != "walrus": return []
+  original = facts.types.get(node.kids.get(0) ?: -1) ?: tyNever()
+  first = l.slotOf(id)
+  if node.text == "name": return [HeldSlot(slot: first, ty: original)]
+  inner = nonNull(facts.env, original)
+  names = l.paths.get(id) ?: []
+  mut out: List<HeldSlot> = []
+  if node.text == "fields":
+    shape = facts.shapes.get(inner) ?: return []
+    let i = 0
+    for name in names:
+      let found = 0
+      for field in shape.names:
+        if field == name: break
+        now found = found.add(1, saturate)
+      ty = shape.types.get(found) ?: tyNever()
+      now out.push(HeldSlot(slot: first.add(i, saturate), ty: ty))
+      now i = i.add(1, saturate)
+    return out
+  rest = node.text == "items-rest"
+  items = if rest: names.length().sub(1, saturate) else: names.length()
+  element = listElementOf(facts, inner)
+  let i = 0
+  while i < items:
+    now out.push(HeldSlot(slot: first.add(i, saturate), ty: element))
+    now i = i.add(1, saturate)
+  if rest: now out.push(HeldSlot(slot: first.add(items, saturate), ty: inner))
+  out
+
+// As head `cond_id` of `if`, `while` or list literal `if` item `id`
+// begins: each binding that its `:=` makes, whose place holds references,
+// gets an area of its own, zeroed, or, for a map, a key or a handle, a
+// zeroed slot, and is held from there on, as a
+// block's bindings are. A pattern binds only when it matches (`bindValue`
+// gives each binding an area then), so a binding that it leaves releases
+// nothing. The `if` releases them as it ends (`releaseHeads`), unless its
+// value holds a buffer and is not new, so it may be theirs (`valueFree`,
+// `isFresh`), and then they keep their references; an `if` with an
+// `else` gives a value of its own (`ownBranch`), as a list literal's item
+// does as it is pushed (`pushOn`). A `while` releases them as each pass
+// ends and as the loop ends; `break`, `continue` and a return, as they
+// release a block's bindings. Whether any is held.
+fn holdHeads(mut l: Lowering, id: int, cond_id: int) -> bool:
+  facts = l.facts
+  if not frees(l) or facts is null: return false
+  item = (l.nodes.get(id) ?: noNode()).kind == "collection-if"
+  if not item and not valueFree(l, facts, id) and not isFresh(l, id): return false
+  let any = false
+  for h in headBindings(l, facts, cond_id):
+    let hold = false
+    if isAggregate(facts, h.ty) and holdsBuffer(facts, h.ty):
+      area(mut l, h.slot, sizeOf(facts, h.ty))
+      now hold = true
+    elif selfCounted(facts, h.ty):
+      // A map, a key or a handle is its slot: zero, so a pattern that
+      // does not match releases nothing (a service or a channel
+      // taken out of a list that a later `now` replaced was freed under
+      // the binding).
+      now l.add(codegen.Copy(dst: h.slot, src: lit(0)))
+      now hold = true
+    if hold:
+      mut held = l.held
+      now l.held = []
+      now held.push(h)
+      now l.held = held
+      now any = true
+  any
+
+// The releases of the bindings that `l.held` holds from `start` on, last
+// first, which `holdHeads` held. `l.held` keeps them.
+fn releaseHeads(mut l: Lowering, start: int):
+  facts = l.facts
+  if facts is null: return
+  let i = l.held.length()
+  while i > start:
+    now i = i.sub(1, saturate)
+    h = l.held.get(i) ?: break
+    releaseHeld(mut l, facts, h)
+
+// Whether node `id`'s value holds no reference that a binding of its block
+// may hold: a statement's, or a value whose type holds no buffer.
+fn valueFree(l: Lowering, facts: TypeFacts, id: int) -> bool:
+  node = l.nodes.get(id) ?: return true
+  statements = ["decl", "assign", "coalesce-assign", "while", "for", "return", "break", "continue"]
+  if statements.contains(node.kind): return true
+  not holdsBuffer(facts, facts.types.get(id) ?: tyUnit())
+
+// As the function returns node `value_id`'s value: the releases of every
+// binding it holds, but the one whose references the result took, and of
+// every copy that an operand of a node being walked pinned, which the
+// code ran before it reached the return.
+// The program's `main` leaves the bindings that hold plain data
+// unreleased (`Lowering.ending`, `exitFree`): the process ends as it
+// returns, so freeing them would only take time, as rustc's and Go's
+// linkers leave their data to the exit (lsc2's own build left about
+// 80 ms of releases on an edit build of a large program's critical path, Nov 13).
+// Only where the program has made no secret's buffer (`secretsOffset`,
+// heap.lsc): a secret's release zeroes it (lower_crypto.lsc,
+// "crypto.secret"), and a `Bytes` or a String that shares its buffer does
+// not say it holds one, so once one is made `main` releases everything,
+// as before, and every secret is zeroed before the process ends. And
+// only for the root task's call of `main` (`enterMain`).
+fn releaseAll(mut l: Lowering, facts: TypeFacts, value_id: int):
+  if not frees(l): return
+  moved = movedSlot(l, facts, value_id)
+  mut releasing: List<HeldSlot> = []
+  let i = l.held.length()
+  while i > 0:
+    now i = i.sub(1, saturate)
+    h = l.held.get(i) ?: break
+    if h.slot != moved: now releasing.push(h)
+  if not l.ending:
+    for h in releasing:
+      releaseHeld(mut l, facts, h)
+  else:
+    leaveMain(mut l, facts, releasing)
+  let j = l.pins.length()
+  while j > 0:
+    now j = j.sub(1, saturate)
+    p = l.pins.get(j) ?: break
+    releasePin(mut l, facts, p)
+
+// `releaseAll`'s releases of `releasing` as `main` returns: one call of
+// `main` fewer in flight (`enterMain`), whose count before is 1 only for
+// the root task's call, and the releases of plain data skipped only there
+// and only where the program made no secret (`secretsOffset`).
+fn leaveMain(mut l: Lowering, facts: TypeFacts, releasing: List<HeldSlot>):
+  mark = l.values
+  inflight = now l.value()
+  addr = mainsAddr(mut l)
+  now l.add(codegen.AtomicUpdate(dst: inflight, op: "+", addr: addr, value: lit(-1), width: 8))
+  let skips = false
+  for h in releasing:
+    if exitFree(facts, h.ty) or not selfCounted(facts, h.ty): now skips = true
+  if skips:
+    full = now l.fresh()
+    end = now l.fresh()
+    nested = now l.value()
+    now l.add(codegen.Compare(dst: nested, op: "!=", a: inflight, b: lit(1)))
+    now l.add(codegen.Branch(cond: nested, label: full, when: true))
+    cell = now l.value()
+    now l.add(codegen.DataAddr(dst: cell, index: heapCell()))
+    live = now l.value()
+    now l.add(codegen.Load(dst: live, addr: cell, offset: secretsOffset(), width: 8, signed: false))
+    now l.add(codegen.Branch(cond: live, label: full, when: true))
+    now l.release(mark)
+    for h in releasing:
+      releaseAtExit(mut l, facts, h)
+    now l.add(codegen.Jump(label: end))
+    now l.add(codegen.Place(label: full))
+    for h in releasing:
+      releaseHeld(mut l, facts, h)
+    now l.add(codegen.Place(label: end))
+  else:
+    now l.release(mark)
+    for h in releasing:
+      releaseHeld(mut l, facts, h)
+
+// Whether `func`, being lowered, is the program's `main`, whose return
+// ends the process: the root task's, after which only the Writers' flush,
+// the exit status, the cleanups and exit_group(2) run (heap.lsc,
+// `rootOps`, `startRest`), none of which reads what `main`'s bindings
+// hold. Not on bare metal, whose `osMain` returns to the boot stub, nor
+// under `--checked-heap`, whose leak check after `main` counts every
+// buffer still held, nor under a `--memory` budget, where the Writers'
+// flush after `main` may need room that what `main` held would take. A
+// program may call `main` itself: only the return of the one call in
+// flight, the root task's, ends the process (`enterMain`).
+fn endsProcess(l: Lowering, func: Func) -> bool:
+  l.frees and endsProcessFor(func.name, l.target, l.budgets)
+
+// `endsProcess` for a function named `name`, in a build for `target` with
+// `budgets`, on the typed path.
+fn endsProcessFor(name: str, target: str, budgets: Budgets) -> bool:
+  if name != "main" or target == bareTarget(): return false
+  not budgets.heap.on and budgets.memory == budgetBytes()
+
+// At `main`'s entry: one more call of `main` in flight, in the heap
+// cell's word (heap.lsc, `mainsOffset`), which each return takes back
+// (`leaveMain`). A return leaves plain data unreleased only where it is
+// the one call in flight, so a call of `main` from the program's own code
+// releases as any function's does. A stop that unwinds `main` takes
+// nothing back, which only makes a later return release in full.
+fn enterMain(mut l: Lowering):
+  mark = l.values
+  addr = mainsAddr(mut l)
+  old = now l.value()
+  now l.add(codegen.AtomicUpdate(dst: old, op: "+", addr: addr, value: lit(1), width: 8))
+  now l.release(mark)
+
+// The address of the heap cell's count of `main`'s calls in flight.
+fn mainsAddr(mut l: Lowering) -> codegen.Operand:
+  cell = now l.value()
+  now l.add(codegen.DataAddr(dst: cell, index: heapCell()))
+  offsetOf(mut l, cell, mainsOffset())
+
+// `releaseHeld` as `main` returns (`endsProcess`): only what binding `h`
+// holds that is not plain data (`exitFree`), a struct's or a tuple's
+// fields one by one, so a handle in a field is still released.
+fn releaseAtExit(mut l: Lowering, facts: TypeFacts, h: HeldSlot):
+  if exitFree(facts, h.ty): return
+  if selfCounted(facts, h.ty):
+    releaseHeld(mut l, facts, h)
+    return
+  releaseUnplain(mut l, facts, h.slot, h.ty)
+
+// Releases what the value of type `ty` at `addr` holds that is not plain
+// data (`exitFree`): a struct's or a tuple's fields one by one, and any
+// other value whole.
+fn releaseUnplain(mut l: Lowering, facts: TypeFacts, addr: codegen.Operand, ty: int):
+  if exitFree(facts, ty): return
+  k = kindOf(facts, ty)
+  shape = facts.shapes.get(ty)
+  if (k == "adt" or k == "tuple") and shape is Shape:
+    mark = l.values
+    let i = 0
+    for field in shape.types:
+      offset = shape.offsets.get(i) ?: 0
+      now i = i.add(1, saturate)
+      if not exitFree(facts, field):
+        releaseUnplain(mut l, facts, offsetOf(mut l, addr, offset), field)
+        now l.release(mark)
+    return
+  releaseRefs(mut l, facts, addr, ty)
+
+// Whether a value of type `ty` holds only plain data, whose release
+// does nothing but free memory: Strings, `Bytes`, lists, maps and sets,
+// and structs, tuples and unions of those (`exitPlainType`). A secret's
+// buffer is a `Bytes` whose release also zeroes it; `releaseAll` leaves
+// nothing unreleased once the program has made one.
+fn exitFree(facts: TypeFacts, ty: int) -> bool:
+  exitPlainType(facts.env, facts.shapes, ty)
+
+// `exitFree` of type `ty` in `env`, whose structs and tuples `shapes` lay
+// out (layout.lsc, `shapes`). Never a handle (a stream, a process, a task,
+// a channel, a lock, a service; `isHandle`), whose last release closes or
+// stops something, nor a closure's environment, an interface value's
+// payload, a sequence or an `Ed25519Key`, whose releases run code of their
+// own.
+fn exitPlainType(env: Env, shapes: Map<int, Shape>, ty: int) -> bool:
+  mut seen = Map<int, bool>()
+  exitPlainIn(env, shapes, ty, mut seen)
+
+// `exitPlainType`, where `seen` holds the types being walked, so a recursive
+// type ends: each of its own fields is judged where it is first met.
+fn exitPlainIn(env: Env, shapes: Map<int, Shape>, ty: int, mut seen: Map<int, bool>) -> bool:
+  if seen.has(ty): return true
+  now seen[ty] = true
+  k = env.kind(ty)
+  if ["List", "Bytes", "String", "Map", "Set", "union"].contains(k):
+    for part in env.parts(ty):
+      plain = exitPlainIn(env, shapes, part.ty, mut seen)
+      if not plain: return false
+    return true
+  if k == "adt" or k == "tuple":
+    shape = shapes.get(ty) ?: return false
+    for field in shape.types:
+      plain = exitPlainIn(env, shapes, field, mut seen)
+      if not plain: return false
+    return true
+  // Every other kind that holds a buffer (`holdsBuffer`, lower_lists.lsc)
+  // is not plain; the rest, integers, floats, bools and the like, hold
+  // none.
+  holders = ["Ed25519Key", "Task", "Channel", "Seq", "Iterator", "closure", "interface"]
+  not holders.contains(k) and not isHandle(k)
+
+// A copy that `pinned` made of a binding's value (lower.lsc), which holds
+// a reference to each buffer it holds: the frame area word it starts at,
+// and its type. A map's copy is the map, in its own word.
+struct Pin:
+  at: int
+  ty: int
+
+// After `pinned` filled frame area word `at` on with a copy of type `ty`:
+// the copy is held until the node being walked ends.
+fn pin(mut l: Lowering, facts: TypeFacts, at: int, ty: int):
+  if not frees(l) or not holdsBuffer(facts, ty): return
+  mut pins = l.pins
+  now l.pins = []
+  now pins.push(Pin(at: at, ty: ty))
+  now l.pins = pins
+
+// As the node whose operands pinned `l.pins` from `start` on ends: their
+// releases, last first. The node's own `value` stays in its temporary
+// through the release calls.
+fn releasePins(mut l: Lowering, facts: TypeFacts | null, start: int, value: codegen.Operand):
+  if l.pins.length() <= start: return
+  if facts is TypeFacts:
+    mark = l.values
+    if value is int and value >= mark: now l.values = value.add(1, saturate)
+    let i = l.pins.length()
+    while i > start:
+      now i = i.sub(1, saturate)
+      p = l.pins.get(i) ?: break
+      releasePin(mut l, facts, p)
+    now l.release(mark)
+  now l.pins = l.pins.slice(0, start) ?: []
+
+// As node `id` ends with pins of its own: its `value`, with references of
+// its own, unless it is new. `xs.get(i)` gives a copy of an element's
+// bytes, which may read a buffer that only the pin of `xs` still holds,
+// once `i` changed `xs`. The node is then new, to `isFresh`, until it is
+// lowered again (`uncount`).
+fn ownResult(
+  mut l: Lowering
+  facts: TypeFacts | null
+  id: int
+  value: codegen.Operand
+) -> codegen.Operand:
+  if facts is TypeFacts:
+    return ownResultAs(mut l, facts, id, value, typeOfNode(facts, l.nodes, id) ?: tyNever())
+  value
+
+// `ownResult` of node `id`'s `value` as a value of type `ty`: also the
+// element that `xs.get(i) ?: fallback` gives as the whole's type, where
+// the `get` node's own is `T | null` (lower_lists.lsc, `getOrElement`).
+fn ownResultAs(
+  mut l: Lowering
+  facts: TypeFacts
+  id: int
+  value: codegen.Operand
+  ty: int
+) -> codegen.Operand:
+  if isFresh(l, id) or not holdsBuffer(facts, ty): return value
+  mut counted = l.counted
+  now l.counted = Map<int, bool>()
+  now counted[id] = true
+  now l.counted = counted
+  if isAggregate(facts, ty):
+    copy = areaFor(mut l, facts, ty)
+    size = codegen.Lit(value: sizeOf(facts, ty))
+    now l.add(codegen.CopyBytes(to: copy, from: value, bytes: size))
+    countRefs(mut l, facts, copy, ty, 1)
+    return copy
+  v = now l.value()
+  now l.add(codegen.Copy(dst: v, src: value))
+  countSelf(mut l, facts, v, ty, 1)
+  v
+
+// Node `id`, no longer new to `isFresh` as `ownResult` made it.
+fn uncount(mut l: Lowering, id: int):
+  mut counted = l.counted
+  now l.counted = Map<int, bool>()
+  now counted.remove(id)
+  now l.counted = counted
+
+// The release of what copy `p` holds. Its area's address comes again with
+// no words, which `codegen.FrameAddr` would zero; a generator's is in its
+// frame on the heap (`area`, lower_typed.lsc).
+fn releasePin(mut l: Lowering, facts: TypeFacts, p: Pin):
+  mark = l.values
+  addr = now l.value()
+  if l.gen is GenState:
+    now l.add(codegen.Arith(dst: addr, op: "+", a: genFrame(), b: lit(p.at.mul(8, saturate))))
+  else:
+    now l.add(codegen.FrameAddr(dst: addr, at: p.at, words: 0))
+  releasePinAt(mut l, facts, addr, p.ty)
+  now l.release(mark)
+
+// The release of what a pin's copy of type `ty` holds, at `addr`: also
+// a sequence's, from its saved frame (`lowerGeneratorDrops`,
+// lower_generators.lsc).
+fn releasePinAt(mut l: Lowering, facts: TypeFacts, addr: int, ty: int):
+  mark = l.values
+  if ty < 0:
+    // A task's handle that only a wait holds (lower_cancel.lsc,
+    // `pinWaited`).
+    handle = now l.value()
+    now l.add(codegen.Load(dst: handle, addr: addr, offset: 0, width: 8, signed: false))
+    countHandle(mut l, handle, -1)
+  elif isMapKind(kindOf(facts, ty)):
+    map = now l.value()
+    now l.add(codegen.Load(dst: map, addr: addr, offset: 0, width: 8, signed: false))
+    releaseBuffer(mut l, map)
+  else:
+    releaseRefs(mut l, facts, addr, ty)
+  now l.release(mark)
+
+// The slot of the binding whose references a result of node `id` takes,
+// as `movesOut` finds it, or -1.
+fn movedSlot(l: Lowering, facts: TypeFacts, id: int) -> int:
+  node = l.nodes.get(id) ?: return -1
+  if node.kind == "block":
+    return movedSlot(l, facts, node.kids.get(node.kids.length().sub(1, saturate)) ?: -1)
+  if node.kind == "name" and movesOut(l, facts, id): return l.slotOf(id)
+  -1
+
+// The ops of made function `index`: `drops.T(buffer)` for element type
+// `ty`, where each element of the list buffer `buffer` releases what it
+// holds. heap.lsc's `release` calls it as the buffer's last reference
+// goes, before it frees the block (`setDrops`, lower_lists.lsc), as the
+// Rust lsc's drop callbacks run. A map buffer's is
+// `mapdrops.T` (lower_maps.lsc, `lowerMapCounts`).
+fn lowerDrops(
+  mut l: Lowering
+  facts: TypeFacts
+  index: int
+  ty: int
+) -> null | codegen.CodegenError:
+  params = 1
+  now l.func = index
+  now l.area = 0
+  now l.sret = -1
+  now l.work = -1
+  now l.gen = null
+  now l.owned = Map<int, bool>()
+  now l.slots = params
+  now l.values = params
+  now l.most = params
+  now l.kept = params
+  enter = l.ops.length()
+  now l.add(codegen.Enter(index: index, params: params, values: 0, kept: 0, noinline: false))
+  now l.dropping = 0
+  // A list of Strings or of `Bytes` hands its buffer to heap.lsc's
+  // `dropBlocks`, which frees the elements only it holds with no call
+  // (`dropBlocksOps`). It is called here, not through the buffer's drops
+  // word: a call through an address adds nothing to a bound
+  // (stacks.lsc), so this made function's entry checks the bound of the
+  // helper's chain (`dropBlocks`, `releaseInto`, `release`,
+  // `releaseLast`), which a helper's address would leave unchecked.
+  k = kindOf(facts, ty)
+  if k == "String" or k == "Bytes":
+    buffer: codegen.Operand = 0
+    done = now l.value()
+    blocks = l.helpers.add(dropBlocksHelper(), saturate)
+    now l.add(codegen.Call(dst: done, callee: blocks, args: [buffer]))
+    now l.add(codegen.Return(value: lit(0)))
+    now l.dropping = -1
+    return finishMade(mut l, index, params, enter)
+  length = now l.value()
+  now l.add(codegen.Load(dst: length, addr: 0, offset: 32, width: 8, signed: false))
+  done = now l.fresh()
+  top = now l.fresh()
+  at = now l.value()
+  now l.add(codegen.Copy(dst: at, src: lit(0)))
+  now l.add(codegen.Place(label: top))
+  more = compared(mut l, "<u", at, length)
+  now l.add(codegen.Branch(cond: more, label: done, when: false))
+  releaseRefs(mut l, facts, elementAt(mut l, 0, at, sizeOf(facts, ty)), ty)
+  now l.release(at.add(1, saturate))
+  now l.add(codegen.Arith(dst: at, op: "+", a: at, b: lit(1)))
+  now l.add(codegen.Jump(label: top))
+  now l.add(codegen.Place(label: done))
+  now l.add(codegen.Return(value: lit(0)))
+  now l.dropping = -1
+  finishMade(mut l, index, params, enter)
+
+// Each node's parent: the node whose kids list it, or -1. A new value's
+// parent decides whether a place takes its references (`holdTemporary`).
+fn parentsOf(nodes: List<Node>) -> List<int>:
+  mut parents: List<int> = []
+  for _ in nodes:
+    now parents.push(-1)
+  let i = 0
+  for node in nodes:
+    for kid in node.kids:
+      if 0 <= kid and kid < parents.length(): now parents[kid] = i
+    now i = i.add(1, saturate)
+  parents
+
+// Whether node `parent` reads the value of its kid `kid`, of type `ty`,
+// and no place takes the value's references: an argument of a call of
+// the program's functions, of a closure or of a service's method, whose
+// parameters hold none (`movesOut`), but not a `gpu` kernel's. A service
+// method's caller waits until the runner is done with the request, which
+// `invoke` answers and releases nothing of (lower_services.lsc;
+// runtime/services.lsc, `serviceCall`), so the pin releases a new
+// argument after the method ends, as the Rust lsc's `service_call` held
+// each; before, nothing did, and a long-running server kept every presence report
+// (frees-service-args.lsc). The receiver and each argument of a method
+// through an interface value's table. The receiver of a builtin method of
+// a list, `Bytes` or a map that reads it, the needle of a list's
+// `contains` and `indexOf`, the source that `Bytes`'s `append` and
+// `setBytes` copy (lower_bytes.lsc,
+// `bytesEdit`), the receiver of S2-10's `b.base64()` and of `Bytes`'
+// `hex`, `text`, `textLossy`, `varint` and fixed-width reads, both
+// operands of `equalSecret`, the list that
+// `Bytes(xs)` copies, the sequence that `next()` or `collect()` reads
+// (`givesItems`), the receiver of a handle's method, a closure that a
+// builtin method of a list only calls (`map`, `sortedBy` and the like), the
+// closure that an invoke calls, the base of a field, a `?.f` or an index,
+// the subject of a pipe-case `if` and the right side of its compare cases
+// (`| == v`, `| < v` and the rest), an operand of a comparison or
+// of a String's or `Bytes`' `+`, the operands of a built-in or derived
+// `compare` or `equals`, what a `Hasher` is fed, the value that `is` or
+// `fits` tests, the pairs that `Map(pairs)` copies and
+// the key that a map's `get`, `has` or `remove` looks up (lower_maps.lsc), the
+// list that `Set(xs)` copies, a set's receiver and operands but the
+// element that `add` moves into it, the list that `unique` reads, what
+// `print` prints, a part of an interpolation, a String whose `length` a
+// method gives, or that `text` or `to` gives back, whose value takes
+// references of its own (`ownResult`), each String that a strings unit's
+// export reads (`textCallAt`, lower_strings.lsc), and a String argument
+// that a builtin method only reads (`readsStringArgument`): `join`'s
+// separator, what `pushUtf8` appends, and the text that
+// `Bytes.fromHex`, `Bytes.fromBase64`, `Bytes.fromBase64Url`, an integer
+// type's `parse` and a float type's `fromText` read. Not a String that
+// `bytes` gives back: its `Bytes` takes the String's references
+// (`isFresh`). An argument of a capability operation, such as
+// `log.out(a + b)` (lower_io.lsc, `callsCapability`).
+// A `?.` call reads its arguments as the method call does, but not its
+// receiver: `lowerOptionalCall` (lower_typed.lsc) lowers the arguments
+// and the call only where the receiver is not null, so their pins are
+// released there, while the receiver runs on both paths: its copy holds
+// the references, by a pin of the `?.` call's own.
+fn readsKid(l: Lowering, facts: TypeFacts, parent: int, kid: int, ty: int) -> bool:
+  node = l.nodes.get(parent) ?: return false
+  k = node.kind
+  first = node.kids.get(0) ?: -1
+  if k == "optional-method-call" and kid == first: return false
+  // A method through an interface value's table reads its receiver and
+  // each argument, as lsc's `interface_method` holds each for the call, so
+  // the pin of a new one releases it once the call returns. No callee owns
+  // one: a method owns no parameter (lower_moves.lsc, `ownedOf`), and a
+  // table's entry passes each argument on to the type's own method
+  // (lower_interfaces.lsc, `dynamicCall`). An implementation that keeps
+  // one, in a field of `mut self` or in a list, retains it as any place
+  // does, and a generator's sequence keeps a retained copy
+  // (lower_generators.lsc), so the pin's release leaves the kept copy its
+  // own reference. Before, only the receiver and an interface value were
+  // pinned, so every other new argument leaked: a struct with one new
+  // String 1 block a call, an error member 3, as a daemon that hands its
+  // errors to an interface (our probes, Nov 13 2026;
+  // frees-new-table-args.lsc). So does a `?.` call through a table, for
+  // its arguments: `lowerOptionalCall` lowers it as a method call, but its
+  // node here is still the `?.` call's, and its receiver is the `?.`
+  // call's own, above.
+  if (k == "method" or k == "optional-method-call") and throughTable(l, l.facts, parent):
+    return true
+  // A look inside an interface value reads it (lower_interfaces.lsc,
+  // `readInside`): its result takes references of its own before the pin
+  // goes (`ownResult`).
+  if (k == "interface-as" or k == "is") and kid == first and kindOf(facts, ty) == "interface":
+    return true
+  // `v is T` and `v fits I` read their value, of any type, and give a
+  // bool (lower_typed.lsc: the tag test, `familyTest`, `insideTest` and
+  // `conformanceTest`), so the pin of a new one releases it as the test
+  // ends. Before, only an interface value was pinned, so a call's new union
+  // leaked what it held, and so did the copy of an error member that
+  // `minBy` and `find` make to add their place to its trace, with the
+  // trace (lower_traces.lsc, `tracedValue`): 3 blocks a test of
+  // `xs.minBy(f) is NotFoundError` (our probes, Nov 13 2026;
+  // frees-new-tests.lsc).
+  if (k == "is" or k == "fits") and kid == first:
+    return true
+  // A narrowing in a call's capability list reads its operands, as
+  // `fs.under(p)`'s path and `env.with(entries)`'s list: its
+  // link in the frame holds their words, not a reference, for the call
+  // alone (lower_io.lsc, `lowerCapabilities`), so the pin of a new one is
+  // released once the call, the `capabilities` node, ends. A task's call
+  // carries them in its packet, which keeps references of its own. Before,
+  // no pin held them, so each new one leaked (frees-env-with.lsc).
+  if k == "capability":
+    return true
+  if k == "call" or k == "method" or k == "optional-method-call":
+    // lsc2's `lsc2KeepStatic(x)` reads `x` (keep_static.lsc), whatever
+    // function of the name the program declares.
+    if k == "call" and isKeepStaticCall(facts, parent):
+      return true
+    if callee := l.checked.callees.get(parent): return not facts.kernels.has(callee)
+    if k == "call":
+      if l.checked.slots.has(parent):
+        return kindOf(facts, facts.declared.get(parent) ?: tyNever()) == "closure"
+      if (node.text == "print" or node.text == "$interpolate" or node.text == "debugText"):
+        return true
+      return (node.text == "Map" or node.text == "Set" or node.text == "Bytes") and kid == first
+    // A capability operation reads its arguments, as the Rust lsc's
+    // `capability_operation` releases each after the call. So does one on
+    // an optional capability, `fs?.writeText(p, a + b)`, whose arguments
+    // run only where it is present, inside its method node under the `?.`
+    // node's id (lower_optional.lsc, `lowerOptionalCapabilityCall`), so
+    // their pins are released there; `node` is a method or a `?.` call
+    // here, as a plain call returned above. Before, only a method node
+    // matched, so each new argument of a `?.` operation stayed: 1 block a
+    // call (our probes, Nov 14 2026;
+    // frees-optional-capabilities.lsc).
+    if kid != first and callsCapability(l, node):
+      return true
+    // A `crypto` engine reads its arguments, each held
+    // for the call and released after (lower_crypto.lsc).
+    if k == "method" and kid != first and readsCryptoOperands(l, facts, node):
+      return true
+    // `h.writeAt(offset, bytes)` reads its
+    // bytes; the files unit keeps none of
+    // them (lower_io.lsc, `lowerFileMethod`).
+    if (
+      node.text == "writeAt"
+      and kid == (node.kids.get(2) ?: -1)
+      and kindOf(facts, facts.types.get(first) ?: tyNever()) == "FileHandle"
+    ):
+      return true
+    // A `Stream`'s `write`, timed or not, reads its bytes: the streams
+    // unit lends them to the request only while the caller waits
+    // (runtime/streams.lsc, `streamWrite`), so bytes made for the call, as
+    // `c.write(answer(n), timeout_ms: t)`, are released after it. They
+    // leaked before, one block a write: 190 bytes a request in one server.
+    if (
+      node.text == "write"
+      and kid == (node.kids.get(1) ?: -1)
+      and kindOf(facts, facts.types.get(first) ?: tyNever()) == "Stream"
+    ):
+      return true
+    // A `DirHandle`'s method reads its name: the files unit copies it into
+    // a C string and keeps none of it (runtime/files.lsc, `cString`), so a
+    // name made for the call, as `d.infoAt(a + b)`, is released after it.
+    if kid != first and kindOf(facts, facts.types.get(first) ?: tyNever()) == "DirHandle":
+      return true
+    if givesItems(l, l.facts, parent): return kid == first
+    // `e.trace()` reads its receiver (lower_traces.lsc, `lowerTraceList`).
+    if facts.methods.get(parent) == "ErrorTrace":
+      return kid == first
+    if textCallAt(facts, l.nodes, node) != null: return true
+    // `xs.contains(x)` and `xs.indexOf(x)` read their needle: `listSearch`
+    // compares it with each element and keeps none of it
+    // (lower_list_methods.lsc), so the pin of a new one releases it as the
+    // search ends, as `==` releases a new operand. Before, only the list
+    // was pinned: a new String needle leaked 1 block a search
+    // (our probes, Nov 13 2026; frees-new-searches.lsc).
+    receiver_ty = methodReceiverType(facts, node) ?: tyNever()
+    receiver_kind = kindOf(facts, receiver_ty)
+    if kid != first and receiver_kind == "List" and ["contains", "indexOf"].contains(node.text):
+      return true
+    // `a.compare(b)` and `a.equals(b)` of a type whose `Order` or `Key` is
+    // built in or derived (lower_order.lsc, `lowerOrderMethod`;
+    // lower_equality.lsc, `lowerEqualsMethod`), and the derived `x.hash(mut
+    // h)` and a `Hasher`'s `h.add(x)` (lower_maps.lsc, `lowerHashMethod`),
+    // read their operands and keep none of them: they give a number or a
+    // bool, or feed the hasher's state. So the pin of a new operand
+    // releases it as the method ends, as `<` and `==` release theirs. A
+    // type's own `compare`, `equals` or `hash` is a call of the program's
+    // function, above. Before, neither operand was pinned, but the
+    // receiver of a list's, `Bytes`' or a map's `equals`: `compare` of two
+    // new Strings leaked 2 blocks (our probes, Nov 13 2026;
+    // frees-new-compares.lsc). Each matches only the receivers its lowering
+    // takes, by that lowering's own test (`ordersBuiltIn`, `equalsBuiltIn`,
+    // and the derived `hash` that `lowerHashMethod` checks), not by its
+    // name and its two kids, so a later builtin method of one of these
+    // names, which might keep its argument, is pinned only once its
+    // lowering is named here. `?.`'s
+    // receiver is without null here, as its lowering types it
+    // (lower_typed.lsc, `lowerOptionalCall`).
+    if node.kids.length() == 2:
+      if node.text == "compare" and ordersBuiltIn(facts, receiver_ty): return true
+      if node.text == "equals" and equalsBuiltIn(facts, receiver_ty): return true
+      if node.text == "hash" and facts.env.isDerivedMethod(receiver_ty, "hash"): return true
+    if node.text == "add" and receiver_kind == "Hasher": return true
+    if kid != first and kindOf(facts, facts.types.get(first) ?: tyNever()) == "Map":
+      return ["get", "has", "remove", "lookup", "getOr", "reserve"].contains(node.text)
+    // A set's `add` takes its element; its other methods read their
+    // operands (stdlib S1-07, lower_maps.lsc).
+    if kindOf(facts, facts.types.get(first) ?: tyNever()) == "Set":
+      if kid != first:
+        return ["has", "remove", "union", "intersection", "difference"].contains(node.text)
+      return [
+        "has"
+        "length"
+        "isEmpty"
+        "toList"
+        "union"
+        "intersection"
+        "difference"
+      ].contains(node.text)
+    rk = kindOf(facts, ty)
+    // A String's `length` reads it, and its `text()` and `to(String in
+    // lo..hi)` give it back, or null (lower_strings.lsc, `lowerSeqMethod`,
+    // `stringTo`): the pin of a new one releases it as the method ends,
+    // after the method's value took references of its own (`ownResult`,
+    // lower.lsc's `lowerNodeWith`). Before, that value was the String's
+    // own but not new, so the place it filled retained it and nothing
+    // released the String's first reference: 1 block a call
+    // (our probes, Nov 13 2026; frees-new-given-back.lsc).
+    // `s.bytes()` gives its `Bytes` a reference of its own: a new
+    // String's, which it takes, one more count of a borrowed String's, or
+    // a copy (lower_bytes.lsc, `textBytes`), so the `Bytes`
+    // is new (lower_lists.lsc, `freshIn`) and it pins nothing.
+    //
+    // Here, past the rules above that read a String argument
+    // (a capability's, the strings unit's, a map's or a set's), a String
+    // argument is pinned only where the method only reads it
+    // (`readsStringArgument`), and every other is decided here too, so no
+    // rule below, which reads another kind of value, pins one. Before,
+    // this return pinned no argument, so each such new String leaked.
+    if rk == "String":
+      if kid == first: return ["length", "text", "to"].contains(node.text)
+      return readsStringArgument(l, facts, parent, node)
+    if rk == "closure":
+      return (
+        kid != first
+        and (
+          [
+            "map"
+            "parallelMap"
+            "$parallelMap:limit"
+            "sortedWith"
+            "sortedBy"
+            "fold"
+            "flatMap"
+            "minBy"
+            "maxBy"
+          ].contains(node.text)
+          or isPredicateMethod(node.text)
+        )
+      )
+    if kindOf(facts, facts.types.get(first) ?: tyNever()) == "Bytes":
+      if node.text == "append": return kid == (node.kids.get(1) ?: -1)
+      if node.text == "setBytes": return kid == (node.kids.get(2) ?: -1)
+      // S2-10: `b.base64()` and `b.base64Url()` read their receiver.
+      if base64CallOf(node.text) is Base64Call:
+        return kid == first
+      // `b.hex()`, `b.text()`, `b.textLossy()`, `b.varint(at)` and a
+      // fixed-width read such as `b.u32Be(at)` read their receiver, and
+      // `a.equalSecret(b)` both its operands (lower_bytes.lsc), so a new
+      // buffer there, such as a `crypto` engine's secret
+      // (lower_crypto.lsc), is released after the call, and zeroed.
+      if bytesReadAt(facts, node) is Codec:
+        return kid == first
+      if call := bytesCallAt(facts, l.nodes, node):
+        if call.symbol == "lsc.bytes.equal_secret": return true
+        reads = [
+          "lsc.bytes.hex"
+          "lsc.bytes.valid_utf8"
+          "lsc.bytes.lossy_text"
+          "lsc.bytes.varint"
+        ]
+        if reads.contains(call.symbol): return kid == first
+    // A `Stream`'s, a `Listener`'s, a `Process`', a `Watch`'s, a
+    // `FileHandle`'s or a `Cleanup`'s method reads its receiver
+    // (lower_io.lsc, `lowerHandleMethod`).
+    if (
+      kid == first
+      and (
+        rk == "Stream"
+        or rk == "Listener"
+        or rk == "Process"
+        or rk == "Watch"
+        or rk == "FileHandle"
+        or rk == "DirHandle"
+        or rk == "Cleanup"
+      )
+    ):
+      return true
+    // `xs.concat(ys)` and `xs.zip(ys)` read their other list, whose
+    // elements the new list copies (lower_list_reshape.lsc). `xs.join(sep)`
+    // reads its separator too, a String, which `readsStringArgument` pins
+    // above; its list is the receiver, below.
+    if (
+      ["concat", "zip"].contains(node.text)
+      and kindOf(facts, facts.types.get(first) ?: tyNever()) == "List"
+    ):
+      return true
+    if kid != first or (rk != "List" and rk != "Bytes" and rk != "Map"): return false
+    return [
+      "length"
+      "get"
+      "contains"
+      "has"
+      "slice"
+      "concat"
+      "map"
+      "parallelMap"
+      "$parallelMap:limit"
+      "sorted"
+      "sortedWith"
+      "sortedBy"
+      "keys"
+      "values"
+      "entries"
+      "equals"
+      "join"
+      "indexOf"
+      "first"
+      "last"
+      "isEmpty"
+      "filter"
+      "find"
+      "findIndex"
+      "any"
+      "all"
+      "count"
+      "lookup"
+      "getOr"
+      "fold"
+      "sum"
+      "min"
+      "max"
+      "enumerate"
+      "zip"
+      "reversed"
+      "take"
+      "drop"
+      "repeat"
+      "unique"
+      "flatten"
+      "flatMap"
+      "minBy"
+      "maxBy"
+    ].contains(node.text)
+  if k == "invoke": return kindOf(facts, facts.types.get(first) ?: tyNever()) == "closure"
+  if k == "field" or k == "optional-field" or k == "index": return kid == first
+  if k == "pipe-if": return node.value == 1 and kid == first
+  // A pipe case's compare (`| == v`, `| < v` and the rest) reads its
+  // right side as the binary operator reads its operands, and releases it
+  // after the compare (`lowerPipeIf`, lower_typed.lsc).
+  if k == "case":
+    return node.text == "compare" and kid == first
+  if k == "binary" and node.text == "+":
+    operand = kindOf(facts, ty)
+    return operand == "String" or operand == "Bytes"
+  k == "binary" and ["==", "!=", "<", "<=", ">", ">="].contains(node.text)
+
+// Whether builtin method call `node`, number `id`, only reads its String
+// argument, so that `readsKid` pins a new one and the pin releases it as
+// the method ends. Each of these keeps no reference to the String: it
+// gives nothing (`pushUtf8`), a new value, a number, or a `ParseError`
+// whose message is a literal. `xs.join(sep)`, `?.` too, matched by the
+// test `makesText` uses (`listJoinCall`), copies the
+// separator's bytes between the elements (lower_list_methods.lsc,
+// `listJoin`). `now b.pushUtf8(s)` appends the String's bytes as `append`
+// does a `Bytes`' (lower_bytes.lsc, `bytesEdit`; runtime/bytes.lsc,
+// `append`): pinned, the String is no longer new to `isFresh`, so
+// `bytesEdit` retains it across the call and releases it after, as it
+// does a binding's, where nothing released a new one before.
+// `Bytes.fromHex(s)`, `Bytes.fromBase64(s)` and `Bytes.fromBase64Url(s)`,
+// with `pad:` or `lenient:` or not (`bytesCallAt`), decode the text into
+// a new buffer (runtime/bytes.lsc, `fromHex`, `decodeBase64`).
+// `int.parse(s)`, another integer type's `parse`, with `radix:` or not,
+// and `float64.fromText(s)` and `float32.fromText(s)`, or `parse`, their
+// old spelling, as the checker resolved them (typer_values.lsc), read its
+// digits (lower_floats.lsc, `intParse`, `intParseRadix`, `floatParse`;
+// runtime/numbers.lsc). Before, `readsKid` gave every String argument the
+// receiver's answer and pinned none, so each of these leaked a new
+// String, 1 block a call (our
+// probes, Nov 13 2026; frees-new-string-inputs.lsc). Any other String
+// argument is not pinned: one that the method keeps, as a list's `push`
+// and `insert` and a channel's `send` keep theirs, and a literal, which
+// `build.get` and `text(fill:)` take and which is no new value.
+fn readsStringArgument(l: Lowering, facts: TypeFacts, id: int, node: Node) -> bool:
+  if listJoinCall(l, facts, id, node): return true
+  if call := bytesCallAt(facts, l.nodes, node):
+    if node.text == "pushUtf8": return true
+    return call.symbol == "lsc.bytes.from_hex" or call.symbol == "lsc.bytes.from_base64"
+  resolved = facts.methods.get(id) ?: ""
+  (
+    resolved == "IntParse"
+    or resolved.startsWith("IntParseRadix|")
+    or resolved.startsWith("FloatParse|")
+  )
+
+// After node `id` gave `value`: a new value that its parent only reads
+// (`readsKid`) is a temporary, whose references a pin holds, as
+// `pinned`'s copies do: the parent releases it as it ends
+// (`releasePins`), or `break`, `continue` or a return does. The node is
+// then no longer new to `isFresh`, so code that reads it afterwards takes
+// references of its own. A task's or a channel's handle is
+// lower_tasks.lsc's to count, but for a channel that a map's `getOr`
+// reads as its fallback (`isMapFallback`); a `Stream`'s, a `Listener`'s
+// or a `Process`' is pinned as a map is.
+fn holdTemporary(mut l: Lowering, facts: TypeFacts | null, id: int, value: codegen.Operand):
+  if not frees(l): return
+  if facts is TypeFacts:
+    ty = typeOfNode(facts, l.nodes, id) ?: return
+    if not holdsBuffer(facts, ty) or not isFresh(l, id): return
+    // A literal's buffer is a data item, which no release frees, nor an
+    // `if` of such literals' (`staticLiteral`).
+    if staticLiteral(l, id):
+      return
+    k = kindOf(facts, ty)
+    parent = l.parents.get(id) ?: return
+    if k == "Task": return
+    if k == "Channel" and not isMapFallback(l, facts, parent, id): return
+    if not readsKid(l, facts, parent, id, ty): return
+    mark = l.values
+    at = l.area
+    if isAggregate(facts, ty):
+      copy = areaFor(mut l, facts, ty)
+      size = codegen.Lit(value: sizeOf(facts, ty))
+      now l.add(codegen.CopyBytes(to: copy, from: value, bytes: size))
+    elif isMapKind(k) or k == "Ed25519Key" or isHandle(k):
+      word = now l.value()
+      area(mut l, word, 8)
+      now l.add(codegen.Store(addr: word, offset: 0, value: value, width: 8))
+    else:
+      return
+    now l.release(mark)
+    pin(mut l, facts, at, ty)
+    mut temps = l.temps
+    now l.temps = Map<int, bool>()
+    now temps[id] = true
+    now l.temps = temps
+
+// Whether node `kid` is the fallback of node `parent`, a map's builtin
+// `getOr` (lower_maps.lsc, `mapGetOr`). A new channel's handle there is
+// held by a pin, as a `Stream`'s is: no code in lower_tasks.lsc releases
+// it, so it leaked, whether or not the key was there
+// (tests/compiler_lsc2_n9/channel-fallbacks.lsc). A map holds no task.
+// Where the key is absent, the call's result takes a reference of its own
+// before the pin goes (`ownResult`). Another reader of a new channel, such
+// as a call's argument in `f(Channel<int>(capacity: 1))`, still keeps it.
+// So is `m?.getOr(k, fallback)`'s, of a `Map<K, V> | null`, by its receiver's
+// type without null (`methodReceiverType`): where `m` is not null,
+// `lowerOptionalCall` (lower_typed.lsc) lowers the fallback inside its own
+// method node, whose id is the `?.` call's, so its parent here is the `?.`
+// call, and its pin is released there, as the method call's is (`readsKid`);
+// where `m` is null, no fallback is made. Before, only a method node
+// matched, so each new fallback channel of a `?.` call leaked: 4 blocks a
+// pass of a key there and one absent (our probes, Nov 13 2026;
+// optional-calls-like-methods.lsc).
+fn isMapFallback(l: Lowering, facts: TypeFacts, parent: int, kid: int) -> bool:
+  node = l.nodes.get(parent) ?: return false
+  if node.kind != "method" and node.kind != "optional-method-call": return false
+  if node.text != "getOr" or node.kids.length() != 3: return false
+  if l.checked.callees.has(parent): return false
+  if kindOf(facts, methodReceiverType(facts, node) ?: tyNever()) != "Map": return false
+  kid == (node.kids.get(2) ?: -1)
+
+// Node `id`, no longer a temporary as `holdTemporary` made it, as it is
+// lowered again.
+fn untemp(mut l: Lowering, id: int):
+  mut temps = l.temps
+  now l.temps = Map<int, bool>()
+  now temps.remove(id)
+  now l.temps = temps
+
+// After statement `id`, whose value `value` no code reads: a new value's
+// references are released, a new task's or channel's handle as any
+// holder's (`countSelf`). A block's value is its last statement's; a
+// `task` statement's handle is `discardTask`'s.
+fn discardFresh(mut l: Lowering, id: int, value: codegen.Operand):
+  if not frees(l): return
+  node = l.nodes.get(id) ?: return
+  if node.kind == "block":
+    discardFresh(mut l, node.kids.get(node.kids.length().sub(1, saturate)) ?: -1, value)
+    return
+  if node.kind == "task": return
+  facts = l.facts
+  if facts is TypeFacts:
+    ty = typeOfNode(facts, l.nodes, id) ?: return
+    if not holdsBuffer(facts, ty) or not isFresh(l, id) or staticLiteral(l, id): return
+    if selfCounted(facts, ty):
+      countSelf(mut l, facts, value, ty, -1)
+      return
+    releaseRefs(mut l, facts, value, ty)
+
+// The value `value` that branch `branch` of `if` node `id` gave, as the
+// `if`'s type: a value of its own, as an `if` with an `else` is new to
+// `isFresh`. A branch's value that is not new, such as a binding's, takes
+// references of its own, in a copy that a later change of the binding
+// leaves as it is.
+fn ownBranch(mut l: Lowering, id: int, branch: int, value: codegen.Operand) -> codegen.Operand:
+  facts = l.facts
+  if facts is TypeFacts:
+    if not takesOwn(l, facts, id, branch): return value
+    ty = typeOfNode(facts, l.nodes, id) ?: return value
+    if isAggregate(facts, ty):
+      copy = areaFor(mut l, facts, ty)
+      size = codegen.Lit(value: sizeOf(facts, ty))
+      now l.add(codegen.CopyBytes(to: copy, from: value, bytes: size))
+      countRefs(mut l, facts, copy, ty, 1)
+      return copy
+    if selfCounted(facts, ty):
+      v = now l.value()
+      now l.add(codegen.Copy(dst: v, src: value))
+      countSelf(mut l, facts, v, ty, 1)
+      return v
+  value
+
+// Whether `ownBranch` gives the value of branch `branch` of node `id`
+// references of its own: `id` gives a value of its own, the branch's
+// value is not new, and both types hold a buffer. An aggregate's then
+// goes into a copy at once (lower_lists.lsc, `getOrElement`, counts on
+// that).
+fn takesOwn(l: Lowering, facts: TypeFacts, id: int, branch: int) -> bool:
+  // A `decl` that borrows its element takes nothing from either side
+  // (borrow_fields.lsc, element locals; `Lowering.borrow_get`).
+  if l.borrow_get == id:
+    return false
+  if not isFresh(l, id) or isFresh(l, branch): return false
+  ty = typeOfNode(facts, l.nodes, id) ?: return false
+  if not holdsBuffer(facts, ty): return false
+  holdsBuffer(facts, typeOfNode(facts, l.nodes, branch) ?: tyNever())
+
+// `ownBranch` of `converted`, which `coerce` made from `value`, branch
+// `branch`'s value of type `from`, as node `id`'s type `to`. Where that
+// boxed an error member (lower_families.lsc, `coercionBoxes`), `converted`
+// is a new area, and it takes its references as a place keeps a boxed
+// value (`keepConverted`), with no copy: retained whole, as `ownBranch`
+// retains a copy, its box held one reference too many, and a new member's
+// box what the member holds (our probe, Nov 13 2026).
+fn ownConverted(
+  mut l: Lowering
+  id: int
+  branch: int
+  converted: codegen.Operand
+  value: codegen.Operand
+  from: int
+  to: int
+) -> codegen.Operand:
+  facts = l.facts
+  if facts is TypeFacts:
+    if isFresh(l, id) and coercionBoxes(facts, from, to):
+      keepConverted(mut l, facts, isFresh(l, branch), converted, 0, to, value, from)
+      return converted
+  ownBranch(mut l, id, branch, converted)
+
+// Branch `branch`'s value `value`, fitted to node `id`'s type (`fitTo`),
+// of its own (`ownConverted`).
+fn ownFitted(
+  mut l: Lowering
+  id: int
+  branch: int
+  value: codegen.Operand
+) -> codegen.Operand | codegen.CodegenError:
+  fitted = fitTo(mut l, value, branch, id)!
+  facts = l.facts
+  if facts is TypeFacts:
+    if from := typeOfNode(facts, l.nodes, branch):
+      if to := typeOfNode(facts, l.nodes, id):
+        return ownConverted(mut l, id, branch, fitted, value, from, to)
+  ownBranch(mut l, id, branch, fitted)
+
+// The value of branch `branch` of `if` node `id`, as the `if`'s type, of
+// its own (`ownFitted`). An `if` with no `else` has no value, nor has
+// one whose type holds no buffer, so no code reads the branch's value: a
+// new one is released (`discardFresh`), such as a block's that ends with
+// a binding (`endBlock`), and so is the handle of a `task` statement that
+// ends the branch (`discardTask`), as in a task block.
+fn branchValue(
+  mut l: Lowering
+  f: Frame
+  id: int
+  branch: int
+) -> codegen.Operand | codegen.CodegenError:
+  value = lowerNode(mut l, f, branch)!
+  facts = l.facts
+  if facts is TypeFacts:
+    node = l.nodes.get(id) ?: noNode()
+    let unread = node.kind == "if" and node.kids.length() <= 2
+    if ty := typeOfNode(facts, l.nodes, id): now unread = not holdsBuffer(facts, ty)
+    if unread:
+      discardTask(mut l, branch, value)
+      discardFresh(mut l, branch, value)
+  ownFitted(mut l, id, branch, value)

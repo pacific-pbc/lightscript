@@ -1,0 +1,795 @@
+// The binary reader: `decode` turns a module's bytes into a `Module`, or a
+// `DecodeError` at the byte offset where they stop being a WebAssembly 2.0
+// module (https://webassembly.github.io/spec/core/binary/). It checks the
+// encoding only: the sections, their order and sizes, the LEB128 integers,
+// the UTF-8 names and every opcode and immediate. Whether the indexes and
+// types agree is `validate`'s job. SIMD (v128 and the 0xfd opcodes),
+// threads and memory64 are refused by name.
+
+pub error struct DecodeError:
+  message: str
+  offset: int
+
+// A cursor over the module's bytes, bounded by `limit`: the end of the
+// section or function body being read, or of the module.
+struct Cursor:
+  bytes: Bytes
+  mut pos: int in 0..2147483647
+  mut limit: int in 0..2147483647
+  // Whether a function body used `memory.init` or `data.drop`, which need
+  // a data count section.
+  mut uses_data_index: bool
+  // The first malformation a body reader found (`bad`), and where.
+  mut failed: bool = false
+  mut fail_message: str = ""
+  mut fail_at: int = 0
+
+  fn fail(self, message: str) -> DecodeError:
+    DecodeError(message: message, offset: self.pos)
+
+  fn atEnd(self) -> bool:
+    self.pos >= self.limit
+
+  fn byte(mut self) -> int in 0..255 | DecodeError:
+    p = self.pos
+    if p >= self.limit: return self.fail("unexpected end of section or function")
+    b = self.bytes.get(p) ?: return self.fail("unexpected end")
+    now self.pos = p + 1
+    int(b)
+
+  // An unsigned LEB128 of at most 32 bits.
+  fn u32(mut self) -> int | DecodeError:
+    let result = 0
+    let count = 0
+    while count < 5:
+      b = now self.byte()!
+      if count == 4:
+        if b >= 0x80: return self.fail("integer representation too long")
+        if b > 0x0f: return self.fail("integer too large")
+      now result = result.bitOr(b.bitAnd(0x7f).shiftLeft(count * 7, wrap))
+      if b < 0x80: return result
+      now count = count + 1
+    self.fail("integer representation too long")
+
+  // `count` bytes.
+  fn take(mut self, count: int) -> Bytes | DecodeError:
+    p = self.pos
+    left = self.limit - p
+    if count < 0 or count > left: return self.fail("unexpected end of section or function")
+    end = p + count
+    if end > 2147483647: return self.fail("unexpected end")
+    out = self.bytes.slice(p, end) ?: return self.fail("unexpected end")
+    now self.pos = end
+    out
+
+  // Narrows the limit to the next `size` bytes, and gives the old limit,
+  // to put back with `now r.limit = outer` once they are read.
+  fn enter(mut self, size: int, message: str) -> int in 0..2147483647 | DecodeError:
+    p = self.pos
+    outer = self.limit
+    left = outer - p
+    if size < 0 or size > left: return self.fail(message)
+    end = p + size
+    if end > 2147483647: return self.fail(message)
+    now self.limit = end
+    outer
+
+  // A length-prefixed UTF-8 name.
+  fn name(mut self) -> str | DecodeError:
+    count = now self.u32()!
+    raw = now self.take(count)!
+    text = raw.text()
+    if text is Utf8Error: return self.fail("malformed UTF-8 encoding")
+    text
+
+  // A vector's length, at most the bytes left (each item takes one or
+  // more), so a huge count fails here rather than in an allocation.
+  fn count(mut self) -> int | DecodeError:
+    n = now self.u32()!
+    if n > self.limit - self.pos: return self.fail("unexpected end of section or function")
+    n
+
+  fn valType(mut self) -> int | DecodeError:
+    b = now self.byte()!
+    if b:
+      | == i32_type: b
+      | == i64_type: b
+      | == f32_type: b
+      | == f64_type: b
+      | == funcref_type: b
+      | == externref_type: b
+      | == v128_type: self.fail("v128 (SIMD) is not supported")
+      | else: self.fail("malformed value type")
+
+  fn refType(mut self) -> int | DecodeError:
+    b = now self.byte()!
+    if b == funcref_type or b == externref_type: return b
+    self.fail("malformed reference type")
+
+  fn limits(mut self) -> SizeLimits | DecodeError:
+    flag = now self.byte()!
+    if flag:
+      | == 0: SizeLimits(min: now self.u32()!, max: null)
+      | == 1:
+        low = now self.u32()!
+        SizeLimits(min: low, max: now self.u32()!)
+      // Flags 2 and 3 (shared memory, from threads) are past 2.0, and refused
+      // as the 2.0 reference refuses them.
+      | else:
+        self.fail("integer too large")
+
+  fn tableType(mut self) -> TableType | DecodeError:
+    elem = now self.refType()!
+    TableType(elem: elem, limits: now self.limits()!)
+
+  fn globalType(mut self) -> GlobalType | DecodeError:
+    value = now self.valType()!
+    m = now self.byte()!
+    if m > 1: return self.fail("malformed mutability")
+    GlobalType(value: value, mutable: m == 1)
+
+  // The body readers below give a plain value and, at the first
+  // malformation, record it (`bad`) instead of returning a `DecodeError`:
+  // a union return per byte cost about half of decoding (a profile of
+  // main's decode, Nov 15). The first malformation is preserved while
+  // the instruction may continue reading (what a reader gives then may be
+  // a stand-in, such as -1 from `next`, or an ordinary value); `expr`
+  // stops before the next instruction and `failure` returns the recorded
+  // error, as an early return did.
+  fn bad(mut self, message: str, at: int):
+    if not self.failed:
+      now self.failed = true
+      now self.fail_message = message
+      now self.fail_at = at
+
+  // The first malformation recorded, as a `DecodeError`.
+  fn failure(self) -> DecodeError:
+    DecodeError(message: self.fail_message, offset: self.fail_at)
+
+  // The next byte, or -1 at the limit.
+  fn next(mut self, bytes: Bytes) -> int in -1..255:
+    p = self.pos
+    if p >= self.limit or p >= bytes.length():
+      now self.bad("unexpected end of section or function", p)
+      return -1
+    now self.pos = p + 1
+    int(bytes[p])
+
+  // An unsigned LEB128 of at most 32 bits, as `u32` reads it; 0 when it
+  // is malformed.
+  fn leb32(mut self, bytes: Bytes) -> int:
+    // Most are one byte: an index or a small count.
+    p = self.pos
+    if p < self.limit and p < bytes.length():
+      first = int(bytes[p])
+      if first < 0x80:
+        now self.pos = p + 1
+        return first
+    let result = 0
+    let count = 0
+    while count < 5:
+      b = now self.next(bytes)
+      if b < 0: return 0
+      if count == 4:
+        if b >= 0x80:
+          now self.bad("integer representation too long", self.pos)
+          return 0
+        if b > 0x0f:
+          now self.bad("integer too large", self.pos)
+          return 0
+      now result = result.bitOr(b.bitAnd(0x7f).shiftLeft(count * 7, wrap))
+      if b < 0x80: return result
+      now count = count + 1
+    now self.bad("integer representation too long", self.pos)
+    0
+
+  // A signed LEB128 of `bits` bits (32, 33 or 64), sign-extended to an
+  // int; 0 when it is malformed: more than its width's bytes, or bits
+  // past the value's width that don't repeat its sign bit.
+  fn lebSigned(mut self, bytes: Bytes, bits: int in 32..64) -> int:
+    most: int in 5..10 = if bits > 35: 10 else: 5
+    let result = 0
+    let count = 0
+    while count < 10:
+      b = now self.next(bytes)
+      if b < 0: return 0
+      shift = count * 7
+      if count == most - 1:
+        if b >= 0x80:
+          now self.bad("integer representation too long", self.pos)
+          return 0
+        used = bits - shift
+        if used >= 1 and used <= 7:
+          top = b.bitAnd(0x7f).shiftRight(used - 1)
+          all = 1.shiftLeft(8 - used, wrap).sub(1, wrap)
+          if top != 0 and top != all:
+            now self.bad("integer too large", self.pos)
+            return 0
+      now result = result.bitOr(b.bitAnd(0x7f).shiftLeft(shift, wrap))
+      if b < 0x80:
+        width = shift + 7
+        if width < 64 and b.bitAnd(0x40) != 0:
+          now result = result.bitOr((-1).shiftLeft(width, wrap))
+        return result
+      now count = count + 1
+    now self.bad("integer representation too long", self.pos)
+    0
+
+  // A vector's length, at most the bytes left, as `count` reads it.
+  fn leb32Count(mut self, bytes: Bytes) -> int:
+    n = now self.leb32(bytes)
+    if n > self.limit - self.pos:
+      now self.bad("unexpected end of section or function", self.pos)
+      return 0
+    n
+
+  // A value type, as `valType` reads it; 0 when malformed.
+  fn nextValType(mut self, bytes: Bytes) -> int:
+    b = now self.next(bytes)
+    if b < 0: return 0
+    if (
+      b == i32_type
+      or b == i64_type
+      or b == f32_type
+      or b == f64_type
+      or b == funcref_type
+      or b == externref_type
+    ):
+      return b
+    if b == v128_type:
+      now self.bad("v128 (SIMD) is not supported", self.pos)
+    else:
+      now self.bad("malformed value type", self.pos)
+    0
+
+  fn nextRefType(mut self, bytes: Bytes) -> int:
+    b = now self.next(bytes)
+    if b < 0: return 0
+    if b == funcref_type or b == externref_type: return b
+    now self.bad("malformed reference type", self.pos)
+    0
+
+  fn nextZero(mut self, bytes: Bytes):
+    b = now self.next(bytes)
+    if b > 0: now self.bad("zero byte expected", self.pos)
+
+  // A block type: empty, one value type, or a type index.
+  fn blockType(mut self, bytes: Bytes) -> int:
+    p = self.pos
+    if p >= self.limit:
+      now self.bad("unexpected end of section or function", p)
+      return empty_block
+    if p >= bytes.length():
+      now self.bad("unexpected end of section or function", p)
+      return empty_block
+    b = int(bytes[p])
+    if b == 0x40:
+      now self.pos = p + 1
+      return empty_block
+    if (
+      b == i32_type
+      or b == i64_type
+      or b == f32_type
+      or b == f64_type
+      or b == funcref_type
+      or b == externref_type
+    ):
+      now self.pos = p + 1
+      return -b
+    if b == v128_type:
+      now self.bad("v128 (SIMD) is not supported", p)
+      return empty_block
+    index = now self.lebSigned(bytes, 33)
+    if self.failed: return empty_block
+    if index < 0:
+      now self.bad("malformed block type", self.pos)
+      return empty_block
+    index
+
+  // Instructions up to the `end` that closes them, appended to `out` in
+  // the flat form `opImmediates` describes, that `end` included; false,
+  // with the malformation recorded, when they are malformed.
+  fn expr(mut self, mut out: List<int64>) -> bool:
+    // Bound once, so each read is an index proved in bounds.
+    bytes = self.bytes
+    // Each open block: 1 for an `if` that may still take an `else`, 0
+    // otherwise.
+    mut open: List<int> = []
+    while not self.failed:
+      start = self.pos
+      op = now self.next(bytes)
+      if op < 0: return false
+      // The most common first: local.get to global.set and the numeric
+      // operations.
+      if op >= 0x20 and op <= 0x24:
+        now out.push(int64(op))
+        now out.push(int64(now self.leb32(bytes)))
+      elif op >= 0x45 and op <= 0xc4:
+        now out.push(int64(op))
+      elif op >= 0x28 and op <= 0x3e:
+        now out.push(int64(op))
+        align = now self.leb32(bytes)
+        // An alignment of 2**32 or more: the flags past bit 5 name a
+        // memory in later versions, and none here.
+        if align >= 32 and not self.failed:
+          now self.bad("malformed memop flags", start)
+        now out.push(int64(align))
+        now out.push(int64(now self.leb32(bytes)))
+      elif op == 0x02 or op == 0x03 or op == 0x04:
+        now out.push(int64(op))
+        now out.push(int64(now self.blockType(bytes)))
+        now open.push(if op == 0x04: 1 else: 0)
+      elif op == 0x05:
+        last = open.length() - 1
+        if last < 0 or (open.get(last) ?: 0) != 1:
+          now self.bad("illegal opcode", start)
+          return false
+        if last >= 0 and last < open.length(): now open[last] = 0
+        now out.push(int64(op))
+      elif op == 0x0b:
+        now out.push(int64(op))
+        if open.length() == 0: return not self.failed
+        _ = now open.pop()
+      else:
+        now self.plainOp(bytes, mut out, op, start)
+    false
+
+  fn index(mut self, bytes: Bytes, mut out: List<int64>):
+    now out.push(int64(now self.leb32(bytes)))
+
+  // Any instruction `expr` doesn't read itself: all but a block, `else`,
+  // `end`, `local.get` to `global.set`, a load or store and a numeric
+  // operation. So the control, call and parametric instructions,
+  // `table.get` and `table.set`, `memory.size` and `memory.grow`, the
+  // four constants, the reference instructions and the 0xfc ones.
+  fn plainOp(mut self, bytes: Bytes, mut out: List<int64>, op: int in 0..255, start: int):
+    if op:
+      | == 0x00: now out.push(int64(op))
+      | == 0x01: now out.push(int64(op))
+      | == 0x0c:
+        now out.push(int64(op))
+        now self.index(bytes, mut out)
+      | == 0x0d:
+        now out.push(int64(op))
+        now self.index(bytes, mut out)
+      | == 0x0e:
+        now out.push(int64(op))
+        n = now self.leb32Count(bytes)
+        now out.push(int64(n))
+        let i = 0
+        while i < n and not self.failed:
+          now self.index(bytes, mut out)
+          now i = i + 1
+        now self.index(bytes, mut out)
+      | == 0x0f: now out.push(int64(op))
+      | == 0x10:
+        now out.push(int64(op))
+        now self.index(bytes, mut out)
+      | == 0x11:
+        now out.push(int64(op))
+        now self.index(bytes, mut out)
+        now self.index(bytes, mut out)
+      | == 0x1a: now out.push(int64(op))
+      | == 0x1b: now out.push(int64(op))
+      | == 0x1c:
+        now out.push(int64(op))
+        n = now self.leb32Count(bytes)
+        now out.push(int64(n))
+        let i = 0
+        while i < n and not self.failed:
+          now out.push(int64(now self.nextValType(bytes)))
+          now i = i + 1
+      | == 0x25:
+        now out.push(int64(op))
+        now self.index(bytes, mut out)
+      | == 0x26:
+        now out.push(int64(op))
+        now self.index(bytes, mut out)
+      | == 0x3f:
+        now out.push(int64(op))
+        now self.nextZero(bytes)
+        now out.push(0)
+      | == 0x40:
+        now out.push(int64(op))
+        now self.nextZero(bytes)
+        now out.push(0)
+      | == 0x41:
+        now out.push(int64(op))
+        now out.push(int64(now self.lebSigned(bytes, 32)))
+      | == 0x42:
+        now out.push(int64(op))
+        now out.push(int64(now self.lebSigned(bytes, 64)))
+      | == 0x43:
+        now out.push(int64(op))
+        now out.push(int64(now self.fixed(bytes, 4)))
+      | == 0x44:
+        now out.push(int64(op))
+        now out.push(now self.fixed(bytes, 8))
+      | == 0xd0:
+        now out.push(int64(op))
+        now out.push(int64(now self.nextRefType(bytes)))
+      | == 0xd1: now out.push(int64(op))
+      | == 0xd2:
+        now out.push(int64(op))
+        now self.index(bytes, mut out)
+      | == 0xfc: now self.prefixedOp(bytes, mut out, start)
+      | == 0xfd: now self.bad("SIMD (0xfd) is not supported", start)
+      | else: now self.bad("illegal opcode", start)
+
+  // `count` bytes, little-endian, as an f32's or f64's bits.
+  fn fixed(mut self, bytes: Bytes, count: int in 4..8) -> int64:
+    p = self.pos
+    if count > self.limit - p:
+      now self.bad("unexpected end of section or function", p)
+      return 0
+    end = p + count
+    if end > 2147483647:
+      now self.bad("unexpected end", p)
+      return 0
+    raw = bytes.slice(p, end) ?: Bytes()
+    now self.pos = end
+    if count == 4: return int64(raw.u32Le(0) ?: 0)
+    (raw.u64Le(0) ?: 0).to(int64, wrap)
+
+  fn prefixedOp(mut self, bytes: Bytes, mut out: List<int64>, start: int):
+    sub = now self.leb32(bytes)
+    if self.failed: return
+    if sub > 17:
+      now self.bad("illegal opcode", start)
+      return
+    now out.push(int64(prefix_fc + sub))
+    if sub:
+      | == 8:
+        now self.uses_data_index = true
+        now self.index(bytes, mut out)
+        now self.nextZero(bytes)
+        now out.push(0)
+      | == 9:
+        now self.uses_data_index = true
+        now self.index(bytes, mut out)
+      | == 10:
+        now self.nextZero(bytes)
+        now self.nextZero(bytes)
+        now out.push(0)
+        now out.push(0)
+      | == 11:
+        now self.nextZero(bytes)
+        now out.push(0)
+      | == 12:
+        now self.index(bytes, mut out)
+        now self.index(bytes, mut out)
+      | == 13: now self.index(bytes, mut out)
+      | == 14:
+        now self.index(bytes, mut out)
+        now self.index(bytes, mut out)
+      | == 15: now self.index(bytes, mut out)
+      | == 16: now self.index(bytes, mut out)
+      | == 17: now self.index(bytes, mut out)
+      | else: pass
+
+  fn constExpr(mut self) -> ConstExpr | DecodeError:
+    mut code: List<int64> = []
+    ok = now self.expr(mut code)
+    if not ok: return self.failure()
+    ConstExpr(code: code)
+
+// Where each section may come: the known ids in their required order, 0
+// for a custom section (anywhere), -1 for an unknown id.
+fn sectionRank(id: int) -> int:
+  if id:
+    | == 0: 0
+    | == 1: 1
+    | == 2: 2
+    | == 3: 3
+    | == 4: 4
+    | == 5: 5
+    | == 6: 6
+    | == 7: 7
+    | == 8: 8
+    | == 9: 9
+    | == 12: 10
+    | == 10: 11
+    | == 11: 12
+    | else: -1
+
+// The module whose binary encoding is `bytes`.
+pub fn decode(bytes: Bytes) -> Module | DecodeError:
+  mut r = Cursor(bytes: bytes, pos: 0, limit: bytes.length(), uses_data_index: false)
+  magic = now r.take(4) catch return DecodeError(message: "unexpected end", offset: 0)
+  if magic != Bytes([0x00, 0x61, 0x73, 0x6d]):
+    return DecodeError(message: "magic header not detected", offset: 0)
+  version = now r.take(4) catch return DecodeError(message: "unexpected end", offset: 4)
+  if version != Bytes([0x01, 0x00, 0x00, 0x00]):
+    return DecodeError(message: "unknown binary version", offset: 4)
+  mut m = Module(
+    types: []
+    imports: []
+    funcs: []
+    tables: []
+    memories: []
+    globals: []
+    exports: []
+    start: null
+    elems: []
+    datas: []
+    data_count: null
+    customs: []
+  )
+  // The type index of each function the function section declares; the
+  // code section gives their bodies.
+  mut func_types: List<int> = []
+  let code_count: int | null = null
+  let last_rank = 0
+  while not r.atEnd():
+    id_at = r.pos
+    id = now r.byte()!
+    rank = sectionRank(id)
+    if rank < 0: return DecodeError(message: "malformed section id", offset: id_at)
+    size = now r.u32()!
+    end = r.pos.add(size, saturate)
+    if rank > 0:
+      if rank <= last_rank:
+        return DecodeError(message: "unexpected content after last section", offset: id_at)
+      now last_rank = rank
+    whole = now r.enter(size, "length out of bounds")!
+    if id:
+      | == 0:
+        name = now r.name()!
+        rest = now r.take(r.limit - r.pos)!
+        now m.customs.push(CustomSection(name: name, bytes: rest))
+      | == 1: readTypes(mut r, mut m)!
+      | == 2: readImports(mut r, mut m)!
+      | == 3:
+        n = now r.count()!
+        let i = 0
+        while i < n:
+          now func_types.push(now r.u32()!)
+          now i = i + 1
+      | == 4:
+        n = now r.count()!
+        let i = 0
+        while i < n:
+          now m.tables.push(now r.tableType()!)
+          now i = i + 1
+      | == 5:
+        n = now r.count()!
+        let i = 0
+        while i < n:
+          now m.memories.push(now r.limits()!)
+          now i = i + 1
+      | == 6:
+        n = now r.count()!
+        let i = 0
+        while i < n:
+          t = now r.globalType()!
+          now m.globals.push(Global(type: t, init: now r.constExpr()!))
+          now i = i + 1
+      | == 7: readExports(mut r, mut m)!
+      | == 8: now m.start = now r.u32()!
+      | == 9: readElems(mut r, mut m)!
+      | == 12: now m.data_count = now r.u32()!
+      | == 10:
+        n = now r.count()!
+        if n != func_types.length():
+          return r.fail("function and code section have inconsistent lengths")
+        now code_count = n
+        let i = 0
+        while i < n:
+          now m.funcs.push(readBody(mut r, func_types.get(i) ?: 0)!)
+          now i = i + 1
+      | == 11: readDatas(mut r, mut m)!
+      | else: pass
+    if r.pos != end: return r.fail("section size mismatch")
+    now r.limit = whole
+  if code_count == null and func_types.length() > 0:
+    return r.fail("function and code section have inconsistent lengths")
+  dc = m.data_count
+  if dc is int and dc != m.datas.length():
+    return r.fail("data count and data section have inconsistent lengths")
+  if dc == null and r.uses_data_index: return r.fail("data count section required")
+  m
+
+fn readTypes(mut r: Cursor, mut m: Module) -> null | DecodeError:
+  n = now r.count()!
+  let i = 0
+  while i < n:
+    form = now r.byte()!
+    if form != 0x60: return r.fail("integer representation too long")
+    mut params: List<int> = []
+    np = now r.count()!
+    let j = 0
+    while j < np:
+      now params.push(now r.valType()!)
+      now j = j + 1
+    mut results: List<int> = []
+    nr = now r.count()!
+    let k = 0
+    while k < nr:
+      now results.push(now r.valType()!)
+      now k = k + 1
+    now m.types.push(FuncType(params: params, results: results))
+    now i = i + 1
+  null
+
+fn readImports(mut r: Cursor, mut m: Module) -> null | DecodeError:
+  n = now r.count()!
+  let i = 0
+  while i < n:
+    module = now r.name()!
+    name = now r.name()!
+    kind = now r.byte()!
+    base = Import(module: module, name: name, kind: kind)
+    if kind:
+      | == 0: now m.imports.push(Import(...base, type_index: now r.u32()!))
+      | == 1: now m.imports.push(Import(...base, table: now r.tableType()!))
+      | == 2: now m.imports.push(Import(...base, memory: now r.limits()!))
+      | == 3: now m.imports.push(Import(...base, global: now r.globalType()!))
+      | else: return r.fail("malformed import kind")
+    now i = i + 1
+  null
+
+fn readExports(mut r: Cursor, mut m: Module) -> null | DecodeError:
+  n = now r.count()!
+  let i = 0
+  while i < n:
+    name = now r.name()!
+    kind = now r.byte()!
+    if kind > 3: return r.fail("malformed export kind")
+    now m.exports.push(Export(name: name, kind: kind, index: now r.u32()!))
+    now i = i + 1
+  null
+
+// `ref.func f` as a constant expression.
+fn funcRefExpr(f: int) -> ConstExpr:
+  ConstExpr(code: [0xd2, int64(f), 0x0b])
+
+fn readFuncIndexes(mut r: Cursor) -> List<ConstExpr> | DecodeError:
+  n = now r.count()!
+  mut items: List<ConstExpr> = []
+  let i = 0
+  while i < n:
+    now items.push(funcRefExpr(now r.u32()!))
+    now i = i + 1
+  items
+
+fn readExprs(mut r: Cursor) -> List<ConstExpr> | DecodeError:
+  n = now r.count()!
+  mut items: List<ConstExpr> = []
+  let i = 0
+  while i < n:
+    now items.push(now r.constExpr()!)
+    now i = i + 1
+  items
+
+fn elemKind(mut r: Cursor) -> null | DecodeError:
+  k = now r.byte()!
+  if k != 0: return r.fail("malformed element kind")
+  null
+
+fn readElems(mut r: Cursor, mut m: Module) -> null | DecodeError:
+  n = now r.count()!
+  let i = 0
+  while i < n:
+    flags = now r.u32()!
+    none = ConstExpr(code: [])
+    if flags:
+      | == 0:
+        offset = now r.constExpr()!
+        items = readFuncIndexes(mut r)!
+        now m.elems.push(
+          ElemSegment(mode: active_mode, table: 0, offset: offset, elem: funcref_type, items: items)
+        )
+      | == 1:
+        elemKind(mut r)!
+        items = readFuncIndexes(mut r)!
+        now m.elems.push(
+          ElemSegment(mode: passive_mode, table: 0, offset: none, elem: funcref_type, items: items)
+        )
+      | == 2:
+        table = now r.u32()!
+        offset = now r.constExpr()!
+        elemKind(mut r)!
+        items = readFuncIndexes(mut r)!
+        now m.elems.push(
+          ElemSegment(
+            mode: active_mode
+            table: table
+            offset: offset
+            elem: funcref_type
+            items: items
+          )
+        )
+      | == 3:
+        elemKind(mut r)!
+        items = readFuncIndexes(mut r)!
+        now m.elems.push(
+          ElemSegment(
+            mode: declarative_mode
+            table: 0
+            offset: none
+            elem: funcref_type
+            items: items
+          )
+        )
+      | == 4:
+        offset = now r.constExpr()!
+        items = readExprs(mut r)!
+        now m.elems.push(
+          ElemSegment(mode: active_mode, table: 0, offset: offset, elem: funcref_type, items: items)
+        )
+      | == 5:
+        t = now r.refType()!
+        items = readExprs(mut r)!
+        now m.elems.push(
+          ElemSegment(mode: passive_mode, table: 0, offset: none, elem: t, items: items)
+        )
+      | == 6:
+        table = now r.u32()!
+        offset = now r.constExpr()!
+        t = now r.refType()!
+        items = readExprs(mut r)!
+        now m.elems.push(
+          ElemSegment(mode: active_mode, table: table, offset: offset, elem: t, items: items)
+        )
+      | == 7:
+        t = now r.refType()!
+        items = readExprs(mut r)!
+        now m.elems.push(
+          ElemSegment(mode: declarative_mode, table: 0, offset: none, elem: t, items: items)
+        )
+      | else: return r.fail("malformed elements segment kind")
+    now i = i + 1
+  null
+
+fn readDatas(mut r: Cursor, mut m: Module) -> null | DecodeError:
+  n = now r.count()!
+  let i = 0
+  while i < n:
+    flags = now r.u32()!
+    none = ConstExpr(code: [])
+    if flags:
+      | == 0:
+        offset = now r.constExpr()!
+        size = now r.u32()!
+        bytes = now r.take(size)!
+        now m.datas.push(DataSegment(mode: active_mode, memory: 0, offset: offset, bytes: bytes))
+      | == 1:
+        size = now r.u32()!
+        bytes = now r.take(size)!
+        now m.datas.push(DataSegment(mode: passive_mode, memory: 0, offset: none, bytes: bytes))
+      | == 2:
+        memory = now r.u32()!
+        offset = now r.constExpr()!
+        size = now r.u32()!
+        bytes = now r.take(size)!
+        now m.datas.push(
+          DataSegment(mode: active_mode, memory: memory, offset: offset, bytes: bytes)
+        )
+      | else: return r.fail("malformed data segment kind")
+    now i = i + 1
+  null
+
+// The most locals a function may declare: the spec's u32 limit.
+const most_locals = 4_294_967_295
+
+fn readBody(mut r: Cursor, type_index: int) -> Func | DecodeError:
+  size = now r.u32()!
+  end = r.pos.add(size, saturate)
+  outer = now r.enter(size, "unexpected end of section or function")!
+  mut locals: List<LocalRun> = []
+  let total = 0
+  runs = now r.count()!
+  let i = 0
+  while i < runs:
+    count = now r.u32()!
+    now total = total.add(count, saturate)
+    if total > most_locals: return r.fail("too many locals")
+    now locals.push(LocalRun(count: count, type: now r.valType()!))
+    now i = i + 1
+  at = r.pos
+  mut code: List<int64> = []
+  ok = now r.expr(mut code)
+  if not ok: return r.failure()
+  if r.pos != end: return r.fail("section size mismatch")
+  now r.limit = outer
+  Func(type_index: type_index, locals: locals, code: code, offset: at)

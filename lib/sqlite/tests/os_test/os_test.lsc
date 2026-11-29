@@ -1,0 +1,776 @@
+// os_test: the os layer. MemFile reads and writes like a file: zeros in
+// gaps, short reads past the end, truncation that forgets the tail. The
+// lock protocol (unixLock and posixUnlock) takes the byte ranges SQLite
+// takes, and yields SQLITE_BUSY where another process's locks conflict.
+import sqlite/os
+import check
+
+pub fn run[log]() -> check.Counts:
+  let counts = check.Counts(passed: 0, failed: 0)
+  now counts <= memFileCases(counts)
+  now counts <= lockCases(counts)
+  now counts <= inodeCases(counts)
+  now counts <= shmCases(counts)
+  now counts <= pinCases(counts)
+  counts
+
+fn same[log](counts: check.Counts, name: str, got: str, want: str) -> check.Counts:
+  check.tally(counts, check.same("os", name, got, want).await)
+
+fn readText(mut f: os.MemFile, offset: int, n: int) -> str:
+  r = now f.read(offset, n)
+  if r is os.Rc: return "rc " + r.code.text()
+  r.data.hex() + (if r.short: " short" else: "")
+
+fn sizeText(mut f: os.MemFile) -> str:
+  s = now f.size()
+  if s is os.Rc: return "rc " + s.code.text()
+  s.text()
+
+fn bytesOf(n: int, b: int in 0..255) -> Bytes:
+  mut out = Bytes.withCapacity(n)
+  while out.length() < n:
+    now out.push(uint8(b))
+  out
+
+fn memFileCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  mut f = os.memFile()
+  now counts <= same(counts, "memfile: empty size", sizeText(mut f), "0")
+  now counts <= same(
+    counts
+    "memfile: read of an empty file"
+    readText(mut f, 0, 4)
+    "00000000 short"
+  )
+  put(mut f, 2, "ab".bytes())
+  now counts <= same(
+    counts
+    "memfile: a write past the end leaves zeros"
+    readText(mut f, 0, 4)
+    "00006162"
+  )
+  now counts <= same(counts, "memfile: size after write", sizeText(mut f), "4")
+  now counts <= same(
+    counts
+    "memfile: a read past the end is short"
+    readText(mut f, 3, 3)
+    "620000 short"
+  )
+  // Across a chunk boundary: 4094..4098.
+  put(mut f, 4094, "wxyz".bytes())
+  now counts <= same(
+    counts
+    "memfile: across chunks"
+    readText(mut f, 4093, 6)
+    "007778797a00 short"
+  )
+  now counts <= same(counts, "memfile: size across chunks", sizeText(mut f), "4098")
+  // A page-sized write over the boundary, then an overwrite inside it.
+  put(mut f, 4000, bytesOf(200, 0x11))
+  put(mut f, 4090, "!".bytes())
+  now counts <= same(counts, "memfile: overwrite inside", readText(mut f, 4089, 3), "112111")
+  now counts <= same(counts, "memfile: size unchanged by overwrite", sizeText(mut f), "4200")
+  // Truncation forgets the tail: a later extension reads zeros there.
+  resize(mut f, 4095)
+  now counts <= same(counts, "memfile: size after truncate", sizeText(mut f), "4095")
+  put(mut f, 4200, "q".bytes())
+  now counts <= same(
+    counts
+    "memfile: the truncated tail reads as zeros"
+    readText(mut f, 4093, 4)
+    "11110000"
+  )
+  now counts <= same(counts, "memfile: and the next chunk too", readText(mut f, 4096, 2), "0000")
+  resize(mut f, 0)
+  now counts <= same(counts, "memfile: truncate to 0", readText(mut f, 0, 2), "0000 short")
+  // Growing by truncate, as ftruncate does.
+  resize(mut f, 10)
+  now counts <= same(
+    counts
+    "memfile: truncate grows",
+    sizeText(mut f) + " " + readText(mut f, 8, 2)
+    "10 0000"
+  )
+  r = now f.read(-1, 2)
+  now counts <= same(
+    counts
+    "memfile: a negative offset"
+    if r is os.Rc: r.code.text() else: "read"
+    "266"
+  )
+  counts
+
+// Another process's locks on the same file, and ours, as POSIX keeps them.
+struct Range:
+  start: int
+  length: int
+  shared: bool
+
+struct FakeLocks impl os.RangeLocks:
+  mut ours: List<Range>
+  theirs: List<Range>
+  mut calls: List<str>
+  // Every call fails with SQLITE_IOERR, as a lock call the OS refuses.
+  failing: bool
+
+  fn lockRange(mut self, start: int, length: int, shared: bool) -> bool | os.Rc:
+    mut cs = self.calls
+    now self.calls = []
+    now cs.push((if shared: "r" else: "w") + name(start, length))
+    now self.calls = cs
+    if self.failing: return os.Rc(code: 10)
+    for t in self.theirs:
+      if overlaps(t, start, length) and not (shared and t.shared): return false
+    mut keep = cut(self.ours, start, length)
+    now keep.push(Range(start: start, length: length, shared: shared))
+    now self.ours = keep
+    true
+
+  fn unlockRange(mut self, start: int, length: int) -> null | os.Rc:
+    mut cs = self.calls
+    now self.calls = []
+    now cs.push("u" + name(start, length))
+    now self.calls = cs
+    if self.failing: return os.Rc(code: 10)
+    now self.ours = cut(self.ours, start, length)
+    null
+
+fn overlaps(r: Range, start: int, length: int) -> bool:
+  r.start < start.add(length, saturate) and start < r.start.add(r.length, saturate)
+
+// The ranges with [start, start+length) taken out of them.
+fn cut(rs: List<Range>, start: int, length: int) -> List<Range>:
+  end = start.add(length, saturate)
+  mut out: List<Range> = []
+  for r in rs:
+    rend = r.start.add(r.length, saturate)
+    if not overlaps(r, start, length):
+      now out.push(r)
+      continue
+    if r.start < start:
+      now out.push(Range(start: r.start, length: start.sub(r.start, saturate), shared: r.shared))
+    if rend > end:
+      now out.push(Range(start: end, length: rend.sub(end, saturate), shared: r.shared))
+  out
+
+// P for PENDING_BYTE, R for RESERVED_BYTE, S for the shared range, and
+// the whole lock area as A.
+fn name(start: int, length: int) -> str:
+  if start == os.pendingByte() and length == 1: return "P"
+  if start == os.pendingByte() and length == 2: return "PR"
+  if start == os.reservedByte() and length == 1: return "R"
+  if start == os.sharedFirst() and length == os.sharedSize(): return "S"
+  if start == os.pendingByte() and length == os.sharedSize().add(2, saturate): return "A"
+  start.text() + "+" + length.text()
+
+fn oursText(f: FakeLocks) -> str:
+  let out = ""
+  for r in f.ours:
+    if out != "": now out = out + " "
+    now out = out + (if r.shared: "r" else: "w") + name(r.start, r.length)
+  out
+
+fn fake(theirs: List<Range>) -> FakeLocks:
+  FakeLocks(ours: [], theirs: theirs, calls: [], failing: false)
+
+fn failingFake() -> FakeLocks:
+  FakeLocks(ours: [], theirs: [], calls: [], failing: true)
+
+fn stepText(r: int | os.LockFailure) -> str:
+  if r is os.LockFailure: return "rc " + r.rc.code.text() + " at " + r.level.text()
+  r.text()
+
+fn callsText(mut f: FakeLocks) -> str:
+  let out = ""
+  for c in f.calls:
+    if out != "": now out = out + " "
+    now out = out + c
+  now f.calls = []
+  out
+
+fn lockCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  // The whole climb, alone: SHARED, RESERVED, EXCLUSIVE, then back down.
+  mut f = fake([])
+  now counts <= same(counts, "lock: shared", stepText(os.posixLock(mut f, 0, 1)), "1")
+  now counts <= same(
+    counts
+    "lock: shared takes P, then S, then drops P"
+    callsText(mut f)
+    "rP rS uP"
+  )
+  now counts <= same(counts, "lock: shared holds a read lock on S", oursText(f), "rS")
+  now counts <= same(counts, "lock: reserved", stepText(os.posixLock(mut f, 1, 2)), "2")
+  now counts <= same(counts, "lock: reserved write-locks R", callsText(mut f), "wR")
+  now counts <= same(counts, "lock: exclusive", stepText(os.posixLock(mut f, 2, 4)), "4")
+  now counts <= same(
+    counts
+    "lock: exclusive from reserved takes P, then S"
+    callsText(mut f)
+    "wP wS"
+  )
+  now counts <= same(counts, "lock: exclusive holds", oursText(f), "wR wP wS")
+  now counts <= same(counts, "unlock: to shared", stepText(os.posixUnlock(mut f, 4, 1)), "1")
+  now counts <= same(
+    counts
+    "unlock: to shared re-reads S, drops P and R"
+    callsText(mut f)
+    "rS uPR"
+  )
+  now counts <= same(counts, "unlock: shared holds", oursText(f), "rS")
+  now counts <= same(counts, "unlock: to none", stepText(os.posixUnlock(mut f, 1, 0)), "0")
+  now counts <= same(counts, "unlock: to none drops the whole area", callsText(mut f), "uA")
+  now counts <= same(counts, "unlock: nothing held", oursText(f), "")
+  // Exclusive straight from shared, as a hot-journal rollback asks: no P.
+  mut g = fake([])
+  skip(os.posixLock(mut g, 0, 1))
+  skipText(callsText(mut g))
+  now counts <= same(
+    counts
+    "lock: exclusive from shared"
+    stepText(os.posixLock(mut g, 1, 4))
+    "4"
+  )
+  now counts <= same(counts, "lock: exclusive from shared skips P", callsText(mut g), "wS")
+  // Another process reading: we read too, but can't write.
+  reader = Range(start: os.sharedFirst(), length: os.sharedSize(), shared: true)
+  mut h = fake([reader])
+  now counts <= same(
+    counts
+    "busy: shared beside a reader"
+    stepText(os.posixLock(mut h, 0, 1))
+    "1"
+  )
+  now counts <= same(
+    counts
+    "busy: reserved beside a reader"
+    stepText(os.posixLock(mut h, 1, 2))
+    "2"
+  )
+  now counts <= same(
+    counts
+    "busy: exclusive beside a reader is busy, left at pending"
+    stepText(os.posixLock(mut h, 2, 4))
+    "rc 5 at 3"
+  )
+  now counts <= same(
+    counts
+    "busy: retry from pending is busy again"
+    stepText(os.posixLock(mut h, 3, 4))
+    "rc 5 at 3"
+  )
+  skipText(callsText(mut h))
+  now counts <= same(
+    counts
+    "busy: the retry takes only S",
+    stepText(os.posixLock(mut h, 3, 4)) + " " + callsText(mut h)
+    "rc 5 at 3 wS"
+  )
+  // Another process writing (RESERVED): we read, but can't reserve.
+  writer = Range(start: os.reservedByte(), length: 1, shared: false)
+  mut w = fake([writer])
+  now counts <= same(
+    counts
+    "busy: shared beside a writer"
+    stepText(os.posixLock(mut w, 0, 1))
+    "1"
+  )
+  now counts <= same(
+    counts
+    "busy: reserved beside a writer"
+    stepText(os.posixLock(mut w, 1, 2))
+    "rc 5 at 1"
+  )
+  // Another process at PENDING: no new reader starts.
+  pending = Range(start: os.pendingByte(), length: 1, shared: false)
+  mut p = fake([pending])
+  now counts <= same(
+    counts
+    "busy: shared beside a pending writer"
+    stepText(os.posixLock(mut p, 0, 1))
+    "rc 5 at 0"
+  )
+  now counts <= same(counts, "busy: nothing is left held", oursText(p), "")
+  // Another process EXCLUSIVE: the shared range is write-locked.
+  excl = Range(start: os.sharedFirst(), length: os.sharedSize(), shared: false)
+  mut x = fake([excl])
+  now counts <= same(
+    counts
+    "busy: shared beside an exclusive"
+    stepText(os.posixLock(mut x, 0, 1))
+    "rc 5 at 0"
+  )
+  now counts <= same(
+    counts
+    "busy: P was dropped again",
+    callsText(mut x) + " / " + oursText(x)
+    "rP rS uP / "
+  )
+  // Misuse: reserved without shared, and pending asked for directly.
+  mut m = fake([])
+  now counts <= same(
+    counts
+    "misuse: reserved from none"
+    stepText(os.posixLock(mut m, 0, 2))
+    "rc 15 at 0"
+  )
+  now counts <= same(
+    counts
+    "misuse: pending asked for"
+    stepText(os.posixLock(mut m, 1, 3))
+    "rc 15 at 1"
+  )
+  counts
+
+// os.inodeLock and inodeUnlock: unixLock and posixUnlock with unixInodeInfo's
+// counts, for connections here, against no other process. Each step names
+// the connection's level and the inode's level and readers after it; only
+// a move of the inode's level reaches the OS.
+fn inodeText(mut f: FakeLocks, s: os.InodeStep) -> str:
+  rc = s.rc
+  head = if rc is os.Rc: "rc " + rc.code.text() + " at " else: ""
+  calls = callsText(mut f)
+  head +
+  s.level.text() +
+  " inode " +
+  s.inode.level.text() +
+  "/" +
+  s.inode.shared.text() +
+  (if calls == "": "" else: " " + calls)
+
+fn inodeCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  mut f = fake([])
+  a1 = os.inodeLock(mut f, os.noInode(), 0, 1)
+  now counts <= same(
+    counts
+    "inode: the first reader locks"
+    inodeText(mut f, a1)
+    "1 inode 1/1 rP rS uP"
+  )
+  b1 = os.inodeLock(mut f, a1.inode, 0, 1)
+  now counts <= same(
+    counts
+    "inode: a second reader only counts"
+    inodeText(mut f, b1)
+    "1 inode 1/2"
+  )
+  a2 = os.inodeLock(mut f, b1.inode, 1, 2)
+  now counts <= same(
+    counts
+    "inode: reserved beside a reader here"
+    inodeText(mut f, a2)
+    "2 inode 2/2 wR"
+  )
+  b2 = os.inodeLock(mut f, a2.inode, 1, 2)
+  now counts <= same(
+    counts
+    "inode: a second writer here is busy"
+    inodeText(mut f, b2)
+    "rc 5 at 1 inode 2/2"
+  )
+  a4 = os.inodeLock(mut f, a2.inode, 2, 4)
+  now counts <= same(
+    counts
+    "inode: exclusive beside a reader here is busy at pending"
+    inodeText(mut f, a4)
+    "rc 5 at 3 inode 3/2 wP"
+  )
+  c1 = os.inodeLock(mut f, a4.inode, 0, 1)
+  now counts <= same(
+    counts
+    "inode: a new reader beside pending is busy"
+    inodeText(mut f, c1)
+    "rc 5 at 0 inode 3/2"
+  )
+  a4b = os.inodeLock(mut f, a4.inode, 3, 4)
+  now counts <= same(
+    counts
+    "inode: the retry from pending is busy, with no OS call"
+    inodeText(mut f, a4b)
+    "rc 5 at 3 inode 3/2"
+  )
+  b0 = os.inodeUnlock(mut f, a4b.inode, 1, 0)
+  now counts <= same(
+    counts
+    "inode: the reader goes, and the OS locks stay"
+    inodeText(mut f, b0)
+    "0 inode 3/1"
+  )
+  a4c = os.inodeLock(mut f, b0.inode, 3, 4)
+  now counts <= same(counts, "inode: exclusive once alone", inodeText(mut f, a4c), "4 inode 4/1 wS")
+  a0 = os.inodeUnlock(mut f, a4c.inode, 4, 0)
+  now counts <= same(
+    counts
+    "inode: the last one unlocks the file",
+    inodeText(mut f, a0) + " / " + oursText(f)
+    "0 inode 0/0 uPR uA / "
+  )
+  // Down to SHARED beside another reader, and EXCLUSIVE from SHARED, as a
+  // hot-journal rollback asks: busy, with no PENDING taken.
+  mut g = fake([])
+  r1 = os.inodeLock(mut g, os.noInode(), 0, 1)
+  r2 = os.inodeLock(mut g, r1.inode, 0, 1)
+  w2 = os.inodeLock(mut g, r2.inode, 1, 2)
+  skipText(callsText(mut g))
+  w1 = os.inodeUnlock(mut g, w2.inode, 2, 1)
+  now counts <= same(
+    counts
+    "inode: reserved back to shared"
+    inodeText(mut g, w1)
+    "1 inode 1/2 rS uPR"
+  )
+  x = os.inodeLock(mut g, w1.inode, 1, 4)
+  now counts <= same(
+    counts
+    "inode: exclusive from shared beside a reader here"
+    inodeText(mut g, x)
+    "rc 5 at 1 inode 1/2"
+  )
+  // A reader leaves beside a writer here: the inode keeps RESERVED.
+  w3 = os.inodeLock(mut g, w1.inode, 1, 2)
+  skipText(callsText(mut g))
+  // A writer leaves beside a reader: only PENDING and RESERVED go.
+  wn = os.inodeUnlock(mut g, w3.inode, 2, 0)
+  now counts <= same(
+    counts
+    "inode: a writer leaves beside a reader"
+    inodeText(mut g, wn)
+    "0 inode 1/1 uPR"
+  )
+  o0 = os.inodeUnlock(mut g, w3.inode, 1, 0)
+  now counts <= same(
+    counts
+    "inode: a reader leaves beside a writer"
+    inodeText(mut g, o0)
+    "0 inode 2/1"
+  )
+  // Another process's RESERVED refuses ours, here as for one connection.
+  res = Range(start: os.reservedByte(), length: 1, shared: false)
+  mut h = fake([res])
+  h1 = os.inodeLock(mut h, os.noInode(), 0, 1)
+  h2 = os.inodeLock(mut h, h1.inode, 1, 2)
+  skipText(callsText(mut h))
+  now counts <= same(
+    counts
+    "inode: another process's writer"
+    inodeText(mut h, h2)
+    "rc 5 at 1 inode 1/1"
+  )
+  // EXCLUSIVE from RESERVED, beside a reader here, while another process
+  // takes SHARED and so holds PENDING for its moment: busy at RESERVED.
+  pend = Range(start: os.pendingByte(), length: 1, shared: true)
+  mut q = fake([pend])
+  q1 = os.inodeLock(mut q, os.noInode(), 0, 1)
+  skipText(callsText(mut q))
+  q2 = os.inodeLock(mut q, q1.inode, 0, 1)
+  q3 = os.inodeLock(mut q, q2.inode, 1, 2)
+  skipText(callsText(mut q))
+  q4 = os.inodeLock(mut q, q3.inode, 2, 4)
+  now counts <= same(
+    counts
+    "inode: exclusive beside a reader, PENDING refused"
+    inodeText(mut q, q4)
+    "rc 5 at 2 inode 2/2 wP"
+  )
+  // EXCLUSIVE alone, beside another process's reader: PENDING, then busy.
+  rd = Range(start: os.sharedFirst(), length: os.sharedSize(), shared: true)
+  mut s = fake([rd])
+  s1 = os.inodeLock(mut s, os.noInode(), 0, 1)
+  s2 = os.inodeLock(mut s, s1.inode, 1, 2)
+  skipText(callsText(mut s))
+  s4 = os.inodeLock(mut s, s2.inode, 2, 4)
+  now counts <= same(
+    counts
+    "inode: exclusive beside another process's reader"
+    inodeText(mut s, s4)
+    "rc 5 at 3 inode 3/1 wP wS"
+  )
+  // Calls the OS fails: SQLITE_IOERR_LOCK, _RDLOCK and _UNLOCK.
+  mut e = failingFake()
+  e1 = os.inodeLock(mut e, os.noInode(), 0, 1)
+  now counts <= same(
+    counts
+    "inode: a failed lock"
+    inodeText(mut e, e1)
+    "rc 3850 at 0 inode 0/0 rP"
+  )
+  e2 = os.inodeLock(mut e, os.Inode(level: 2, shared: 2), 2, 4)
+  now counts <= same(
+    counts
+    "inode: a failed PENDING beside a reader"
+    inodeText(mut e, e2)
+    "rc 3850 at 2 inode 2/2 wP"
+  )
+  e3 = os.inodeUnlock(mut e, os.Inode(level: 2, shared: 1), 2, 1)
+  now counts <= same(
+    counts
+    "inode: a failed unlock to shared"
+    inodeText(mut e, e3)
+    "rc 2314 at 2 inode 2/1 rS"
+  )
+  e4 = os.inodeUnlock(mut e, os.Inode(level: 2, shared: 2), 2, 0)
+  now counts <= same(
+    counts
+    "inode: a failed unlock to none"
+    inodeText(mut e, e4)
+    "rc 2058 at 2 inode 2/2 uPR"
+  )
+  e5 = os.inodeUnlock(mut e, os.Inode(level: 1, shared: 1), 1, 0)
+  now counts <= same(
+    counts
+    "inode: a failed last unlock"
+    inodeText(mut e, e5)
+    "rc 2058 at 0 inode 0/0 uA"
+  )
+  // inodeCheckReserved: a writer here, another process's, or none.
+  mut c = fake([res])
+  now counts <= same(
+    counts
+    "reserved: a writer here",
+    reservedText(os.inodeCheckReserved(mut c, os.Inode(level: 2, shared: 1))) + callsText(mut c)
+    "true"
+  )
+  now counts <= same(
+    counts
+    "reserved: another process's writer",
+    (
+      reservedText(os.inodeCheckReserved(mut c, os.Inode(level: 1, shared: 1)))
+      + " "
+      + callsText(mut c)
+    )
+    "true rR"
+  )
+  mut n = fake([])
+  now counts <= same(
+    counts
+    "reserved: none",
+    (
+      reservedText(os.inodeCheckReserved(mut n, os.Inode(level: 1, shared: 2)))
+      + " "
+      + callsText(mut n)
+      + " / "
+      + oursText(n)
+    )
+    "false rR uR / "
+  )
+  now counts <= same(
+    counts
+    "reserved: a failed probe",
+    reservedText(os.inodeCheckReserved(mut e, os.noInode())) + " " + callsText(mut e)
+    "rc 3594 rR"
+  )
+  counts
+
+fn reservedText(r: bool | os.Rc) -> str:
+  if r is os.Rc: return "rc " + r.code.text()
+  r.text()
+
+fn put(mut f: os.MemFile, at: int, b: Bytes):
+  r = now f.write(at, b)
+
+fn resize(mut f: os.MemFile, size: int):
+  r = now f.truncate(size)
+
+fn skip(r: int | os.LockFailure):
+  pass
+
+fn skipText(s: str):
+  pass
+
+// The eight locks' counts, then the step's error if any.
+fn shmText(s: os.ShmStep) -> str:
+  let out = ""
+  for n in s.node.locks:
+    now out = out + (if out == "": "" else: " ") + n.text()
+  rc = s.rc
+  if rc is os.Rc: return out + " rc " + rc.code.text()
+  out
+
+fn shmBlockText(r: (os.ShmNode, Bytes | null), at: int, n: int) -> str:
+  (node, b) = r
+  if b == null: return f'${node.blocks.length()} blocks, null'
+  f'${node.blocks.length()} blocks, ' +
+  (b.slice(at, at.add(n, saturate)) ?: Bytes.withCapacity(0)).hex()
+
+fn shmWriteText(r: os.ShmNode | os.Rc) -> str:
+  if r is os.Rc: return "rc " + r.code.text()
+  "ok"
+
+// os.shmNodeLock, Open, Close, Region and Write: unixShmLock's counts
+// for connections in one process, and the index's blocks.
+fn shmCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  sh = os.shmLock().bitOr(os.shmShared())
+  ex = os.shmLock().bitOr(os.shmExclusive())
+  ush = os.shmUnlock().bitOr(os.shmShared())
+  uex = os.shmUnlock().bitOr(os.shmExclusive())
+  (a, n1) = os.shmNodeOpen(os.newShmNode(), true)
+  (b, n2) = os.shmNodeOpen(n1, false)
+  now counts <= same(
+    counts
+    "shm: two connections, one pinned"
+    f'${a} ${b} pins ${n2.pins}'
+    "1 2 pins 1"
+  )
+  s1 = os.shmNodeLock(n2, a, 3, 1, sh)
+  s2 = os.shmNodeLock(s1.node, b, 3, 1, sh)
+  now counts <= same(counts, "shm: SHARED twice counts two", shmText(s2), "0 0 0 2 0 0 0 0")
+  s3 = os.shmNodeLock(s2.node, a, 3, 1, sh)
+  now counts <= same(
+    counts
+    "shm: SHARED held already is not counted again"
+    shmText(s3)
+    "0 0 0 2 0 0 0 0"
+  )
+  s4 = os.shmNodeLock(s3.node, a, 0, 2, ex)
+  now counts <= same(counts, "shm: EXCLUSIVE on two locks", shmText(s4), "-1 -1 0 2 0 0 0 0")
+  s5 = os.shmNodeLock(s4.node, b, 1, 1, sh)
+  now counts <= same(
+    counts
+    "shm: SHARED beside EXCLUSIVE is busy"
+    shmText(s5)
+    "-1 -1 0 2 0 0 0 0 rc 5"
+  )
+  s6 = os.shmNodeLock(s5.node, b, 1, 2, ex)
+  now counts <= same(
+    counts
+    "shm: EXCLUSIVE beside EXCLUSIVE is busy"
+    shmText(s6)
+    "-1 -1 0 2 0 0 0 0 rc 5"
+  )
+  s7 = os.shmNodeLock(s6.node, b, 2, 1, uex)
+  now counts <= same(
+    counts
+    "shm: an unlock of a lock not held does nothing"
+    shmText(s7)
+    "-1 -1 0 2 0 0 0 0"
+  )
+  s8 = os.shmNodeLock(s7.node, a, 3, 1, ush)
+  now counts <= same(
+    counts
+    "shm: a SHARED unlock beside another counts one fewer"
+    shmText(s8)
+    "-1 -1 0 1 0 0 0 0"
+  )
+  s9 = os.shmNodeLock(s8.node, b, 3, 1, ush)
+  now counts <= same(counts, "shm: the last SHARED unlock", shmText(s9), "-1 -1 0 0 0 0 0 0")
+  s10 = os.shmNodeLock(s9.node, b, 3, 1, ex)
+  s11 = os.shmNodeLock(s10.node, a, 3, 1, sh)
+  now counts <= same(
+    counts
+    "shm: SHARED beside another's EXCLUSIVE"
+    shmText(s11)
+    "-1 -1 0 -1 0 0 0 0 rc 5"
+  )
+  now counts <= same(
+    counts
+    "shm: an unknown connection"
+    shmText(os.shmNodeLock(s11.node, 9, 0, 1, sh))
+    "-1 -1 0 -1 0 0 0 0 rc 5130"
+  )
+  now counts <= same(
+    counts
+    "shm: a range past the eighth lock"
+    shmText(os.shmNodeLock(s11.node, a, 7, 2, ex))
+    "-1 -1 0 -1 0 0 0 0 rc 5130"
+  )
+  c1 = os.shmNodeClose(s11.node, a)
+  now counts <= same(
+    counts
+    "shm: a connection's close drops its locks and its pin",
+    shmText(os.ShmStep(node: c1, rc: null)) + f' pins ${c1.pins}, ${c1.conns.length()} mapped'
+    "0 0 0 -1 0 0 0 0 pins 0, 1 mapped"
+  )
+  c2 = os.shmNodeLock(c1, b, 0, 2, ex)
+  now counts <= same(counts, "shm: then another takes them", shmText(c2), "-1 -1 0 -1 0 0 0 0")
+  c3 = os.shmNodeClose(c2.node, b)
+  now counts <= same(
+    counts
+    "shm: the last close",
+    shmText(os.ShmStep(node: c3, rc: null)) + f' ${c3.conns.length()} mapped'
+    "0 0 0 0 0 0 0 0 0 mapped"
+  )
+  // Blocks: made zeroed under extend, written in place.
+  r0 = os.shmNodeRegion(c3, 0, false)
+  now counts <= same(
+    counts
+    "shm: no block without extend"
+    shmBlockText(r0, 0, 4)
+    "0 blocks, null"
+  )
+  (m1, g1) = os.shmNodeRegion(c3, 1, true)
+  now counts <= same(
+    counts
+    "shm: block 1 makes block 0 too"
+    shmBlockText((m1, g1), 32764, 4)
+    "2 blocks, 00000000"
+  )
+  w1 = os.shmNodeWrite(m1, 1, 32760, bytesOf(8, 7))
+  w2 = os.shmNodeWrite(m1, 1, 32766, bytesOf(4, 7))
+  w3 = os.shmNodeWrite(m1, 2, 0, bytesOf(4, 7))
+  now counts <= same(
+    counts
+    "shm: writes past a block's end, or to no block",
+    shmWriteText(w2) + " " + shmWriteText(w3)
+    "rc 5386 rc 5386"
+  )
+  if w1 is os.Rc: return await same(counts, "shm: a write", "rc " + w1.code.text(), "ok")
+  w4 = os.shmNodeWrite(w1, 1, 100, bytesOf(2, 9))
+  if w4 is os.Rc: return await same(counts, "shm: a write", "rc " + w4.code.text(), "ok")
+  now counts <= same(
+    counts
+    "shm: an 8-byte write and a 2-byte write",
+    (
+      shmBlockText(os.shmNodeRegion(w4, 1, false), 32756, 12)
+      + " "
+      + shmBlockText(os.shmNodeRegion(w4, 1, false), 99, 4)
+    )
+    "2 blocks, 000000000707070707070707 2 blocks, 00090900"
+  )
+  counts
+
+// os.pinLock and unpinLock: the pin is a write lock on the shared range,
+// and unpinning goes back to the locks of the inode's level.
+fn pinCases[log](start: check.Counts) -> check.Counts:
+  let counts = start
+  mut f = fake([])
+  p = os.pinLock(mut f)
+  now counts <= same(
+    counts
+    "pin: a write lock on S",
+    rcText(p) + " " + callsText(mut f) + " / " + oursText(f)
+    "ok wS / wS"
+  )
+  levels = [0, 1, 2, 3, 4]
+  wants = ["uPR uA / ", "rS uPR / rS", "rS uPR wR / rS wR", "rS uPR wR wP / rS wR wP", " / wS"]
+  let i = 0
+  for level in levels:
+    if level < 0 or level > 4: continue
+    mut g = fake([])
+    q = os.pinLock(mut g)
+    skipText(callsText(mut g))
+    u = os.unpinLock(mut g, os.Inode(level: level, shared: 1))
+    now counts <= same(
+      counts
+      f'unpin: at level ${level}',
+      rcText(u) + " " + callsText(mut g) + " / " + oursText(g),
+      "ok " + (wants.get(i) ?: "")
+    )
+    now i = i.add(1, saturate)
+  rd = Range(start: os.sharedFirst(), length: os.sharedSize(), shared: true)
+  mut h = fake([rd])
+  now counts <= same(
+    counts
+    "pin: beside another process's reader",
+    rcText(os.pinLock(mut h)) + " / " + oursText(h)
+    "rc 5 / "
+  )
+  mut e = failingFake()
+  now counts <= same(counts, "pin: a failed lock", rcText(os.pinLock(mut e)), "rc 3850")
+  counts
+
+fn rcText(r: null | os.Rc) -> str:
+  if r is os.Rc: return "rc " + r.code.text()
+  "ok"

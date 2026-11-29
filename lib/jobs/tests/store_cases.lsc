@@ -1,0 +1,875 @@
+import jobs
+
+// The log store's tests, the crash tests among them: the log cut at every
+// byte of its last record, and damaged in each record, replays to the last
+// whole record, never to a state that was not synced; a crash at each step of
+// a compaction replays to a whole log. Each case works in a folder of its own
+// under one temporary folder.
+
+fn noop() -> jobs.Kind:
+  jobs.Kind(name: "noop", timeout_ms: 60_000, max_attempts: 3)
+
+// A short history as records: a Began, then two jobs, the first leased,
+// started and done.
+fn history() -> List<jobs.Change>:
+  s0 = jobs.emptyState()
+  mut cs: List<jobs.Change> = [jobs.Began(version: jobs.logVersion(), next_id: 1, at_ms: 1000)]
+  e1 = jobs.enqueueJob(
+    s0
+    jobs.EnqueueRequest(kind: "noop", unique: jobs.Unique(key: "a"))
+    noop()
+    1000
+  )
+  s1 = applied(s0, e1.changes, 0)
+  e2 = jobs.enqueueJob(s1, jobs.EnqueueRequest(kind: "noop", run_at_ms: 9000), noop(), 1100)
+  s2 = applied(s1, e2.changes, 0)
+  f = jobs.fetchJobs(s2, "w", ["default"], ["noop"], ["h"], 1200)
+  s3 = applied(s2, f.changes, 0)
+  b = jobs.startRun(s3, e1.id, "h", 1300)
+  s4 = applied(s3, b.changes, 0)
+  d = jobs.finishRun(s4, e1.id, "h", jobs.Done(), 1400, 0)
+  for c in e1.changes.concat(e2.changes).concat(f.changes).concat(b.changes).concat(d.changes):
+    now cs.push(c)
+  cs
+
+// The lines of `cs`, and where each starts in their text.
+fn linesOf(cs: List<jobs.Change>) -> (str, List<int>):
+  let text = ""
+  mut starts: List<int> = []
+  for c in cs:
+    now starts.push(text.length())
+    line = jobs.encodeLine(c) catch ""
+    now text = text + line
+  (text, starts)
+
+fn storeCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  lineCases(mut run)
+  await cutCases(mut run, root)!
+  await headerCases(mut run, root)!
+  await headerWrittenCases(mut run, root)!
+  await multiChunkCases(mut run, root)!
+  await damageCases(mut run, root)!
+  await writerCases(mut run, root)!
+  await compactCases(mut run, root)!
+  await failCases(mut run, root)!
+  await encodeFailCases(mut run, root)!
+  await drainCases(mut run, root)!
+  await dueCases(mut run, root)!
+  await fullCases(mut run, root)!
+  await tailCases(mut run, root)!
+  await laterTailCases(mut run, root)!
+  await twoCompactionCases(mut run, root)!
+  await stopDuringCases(mut run, root)!
+  await brokenDuringCases(mut run, root)!
+  null
+
+fn lineCases(mut run: Run):
+  c = jobs.Started(id: 7, at_ms: 1234)
+  line = jobs.encodeLine(c) catch ""
+  check(mut run, line.endsWith("\n"), "a line ends with a line end")
+  body = (line.slice(0, line.length() - 1) ?: "").bytes()
+  back = jobs.decodeLine(body)
+  check(mut run, back == c, "a line reads back as its record")
+  flipped = line.replace("1234", "1235")
+  check(
+    mut run,
+    jobs.decodeLine((flipped.slice(0, flipped.length() - 1) ?: "").bytes()) == null
+    "a changed record fails its sum"
+  )
+  check(mut run, jobs.decodeLine("not a record".bytes()) == null, "a line with no sum is damaged")
+  check(mut run, jobs.decodeLine("".bytes()) == null, "an empty line is damaged")
+
+// A fresh folder `name` under `root` with the log's bytes `b`.
+fn logIn[fs](root: str, name: str, b: Bytes) -> str | IoError:
+  dir = root + "/" + name
+  await fs.makeDirs(dir)!
+  await fs.writeBytes(dir + "/" + jobs.logName(), b)!
+  dir
+
+fn cutCases[fs](mut run: Run, root: str) -> null | IoError:
+  cs = history()
+  (text, starts) = linesOf(cs)
+  all = text.bytes()
+  n = cs.length()
+  last = starts.last() ?: 0
+  want_before = applied(jobs.emptyState(), cs.slice(0, n - 1) ?: [], 0)
+  want_all = applied(jobs.emptyState(), cs, 0)
+  let cut = last
+  let bad = 0
+  while cut <= all.length():
+    dir <= logIn(root, f'cut-${cut}', all.slice(0, cut) ?: all)
+    path = dir! + "/" + jobs.logName()
+    r <= jobs.replayLog(path, cut, 0)
+    if r is jobs.Replayed:
+      whole = cut == all.length()
+      want_records = if whole: n else: n - 1
+      want_good = if whole: all.length() else: last
+      ok = (
+        r.records == want_records
+        and r.good_bytes == want_good
+        and r.dropped_bytes == cut.sub(want_good, saturate)
+      )
+      same_state = if whole: r.state.jobs == want_all.jobs else: r.state.jobs == want_before.jobs
+      if not ok or not same_state: now bad = bad.add(1, saturate)
+      size <= fs.info(path)
+      if size!.size != want_good: now bad = bad.add(1, saturate)
+      if r.dropped_bytes > 0:
+        (
+          if r.kept_in == "":
+            now bad = bad.add(1, saturate)
+          else:
+            kept <= fs.readBytes(r.kept_in)
+            if kept! != (all.slice(want_good, cut) ?: Bytes()): now bad = bad.add(1, saturate)
+        )
+    else:
+      now bad = bad.add(1, saturate)
+    now cut = cut + 1
+  same(
+    mut run
+    bad
+    0
+    f'the log cut at each of the ${all.length().sub(last, saturate).add(1, saturate)} bytes of its last record replays to the last whole record'
+  )
+  null
+
+// A line with its sum, as lsc/store's log writes it.
+fn summed(text: str) -> str:
+  f'${(hash.sha256(text.bytes()).finish().slice(0, 8) ?: Bytes()).hex()} ${text}\n'
+
+// A log that lsc/store's log wrote (its header first, then the same
+// records) replays as the records alone, so this build still reads it
+// after a later one wrote it (a rollback); another
+// format's header is no record, and is refused.
+fn headerCases[fs](mut run: Run, root: str) -> null | IoError:
+  cs = history()
+  (text, _) = linesOf(cs)
+  header = summed("{\"store_log\":1,\"format\":\"lsc/jobs\",\"version\":1}")
+  all = (header + text).bytes()
+  dir <= logIn(root, "headed", all)
+  r <= jobs.replayLog(dir! + "/" + jobs.logName(), 1, 0)
+  want = applied(jobs.emptyState(), cs, 0)
+  let ok = false
+  if r is jobs.Replayed:
+    now ok = (
+      r.records == cs.length()
+      and r.good_bytes == all.length()
+      and r.dropped_bytes == 0
+      and r.state.jobs == want.jobs
+    )
+  check(mut run, ok, "a log with lsc/store's header replays its records")
+  other = summed("{\"store_log\":1,\"format\":\"other\",\"version\":1}")
+  odir <= logIn(root, "other-header", (other + text).bytes())
+  o <= jobs.replayLog(odir! + "/" + jobs.logName(), 1, 0)
+  check(mut run, o is jobs.LogError, "another format's header is refused")
+  twice <= logIn(root, "two-headers", (header + header + text).bytes())
+  t <= jobs.replayLog(twice! + "/" + jobs.logName(), 1, 0)
+  check(mut run, t is jobs.LogError, "a second header is no record, and is refused")
+  await refusedHeader(
+    mut run
+    root
+    text
+    "{\"store_log\":2,\"format\":\"lsc/jobs\",\"version\":1}"
+    "another-store-log"
+  )!
+  await refusedHeader(
+    mut run
+    root
+    text
+    "{\"store_log\":1,\"format\":\"lsc/jobs\",\"version\":2}"
+    "a-newer-version"
+  )!
+  null
+
+// A log whose header is `body` before the records `text`: refused, and
+// left as it is.
+fn refusedHeader[fs](mut run: Run, root: str, text: str, body: str, what: str) -> null | IoError:
+  dir <= logIn(root, "header-" + what, (summed(body) + text).bytes())
+  path = dir! + "/" + jobs.logName()
+  before <= fs.readBytes(path)
+  r <= jobs.replayLog(path, 1, 0)
+  after <= fs.readBytes(path)
+  check(
+    mut run,
+    r is jobs.LogError and after! == before!,
+    "a header of " + what + " is refused, the log left as it is"
+  )
+  null
+
+// The first line of the log at `dir`, with its line end.
+fn firstLine[fs](dir: str) -> str | IoError:
+  text <= fs.readTextStrict(dir + "/" + jobs.logName())
+  t = text!
+  at = t.indexOf("\n") ?: return t
+  t.slice(0, at.add(1, saturate)) ?: t
+
+// lib/jobs writes lsc/store's header, the very line lsc/store's replay skips
+// (headerCases' literal), at the head of a new log, after a compaction,
+// and after a compactLater: a rollback to the
+// build before the move reads every log this one writes.
+fn headerWrittenCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  want = summed("{\"store_log\":1,\"format\":\"lsc/jobs\",\"version\":1}")
+  dir = root + "/header-written"
+  await fs.makeDirs(dir)!
+  opened <= jobs.openLog(dir, 1000, 0)
+  o = opened catch return OtherIoError(message: "openLog failed")
+  fresh <= firstLine(dir)
+  sameText(mut run, fresh!, want, "a new log starts with lsc/store's header")
+  cs = history()
+  want_state = applied(jobs.emptyState(), cs, 0)
+  w = o.writer
+  mut stopper = w
+  h = task w.run(o.replayed.good_bytes)
+  r <= w.submit(cs.slice(1) ?: [])
+  if not (r is jobs.Full or r is jobs.Stopped): _ <= r.receive()
+  c <= w.compact(want_state.snapshot())
+  let compacted = false
+  if not (c is jobs.Full or c is jobs.Stopped):
+    got <= c.receive()
+    now compacted = got is jobs.Synced
+  after_compact <= firstLine(dir)
+  let later_done = false
+  l <= w.compactLater()
+  if l is jobs.CompactLater:
+    _ <= l.snapshot.send(want_state.snapshot())
+    got <= l.reply.receive()
+    now later_done = got is jobs.Synced
+  after_later <= firstLine(dir)
+  now stopper.stop()
+  _ <= h
+  check(mut run, compacted, "the compaction is synced")
+  sameText(mut run, after_compact!, want, "a compacted log starts with lsc/store's header")
+  check(mut run, later_done, "the compactLater is synced")
+  sameText(mut run, after_later!, want, "so does one compacted by compactLater")
+  back <= jobs.openLog(dir, 2000, 0)
+  b = back catch return OtherIoError(message: "openLog failed")
+  check(mut run, b.replayed.state.jobs == want_state.jobs, "and it replays to the same jobs")
+  null
+
+// A state of `n` waiting jobs.
+fn manyJobs(n: int) -> jobs.State:
+  mut st = jobs.emptyState()
+  let i = 0
+  while i < n:
+    e = jobs.enqueueJob(
+      st
+      jobs.EnqueueRequest(kind: "noop", unique: jobs.Unique(key: f'k${i}'))
+      noop()
+      1000
+    )
+    for c in e.changes:
+      now st.apply(c, 0)
+    now i = i.add(1, saturate)
+  st
+
+// A snapshot of more than two of carryBridges' 5,000-record chunks, through
+// compact and through compactLater, replays to exactly its state: no record
+// dropped or repeated at a chunk boundary.
+fn multiChunkCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  want = manyJobs(12_001)
+  snap = want.snapshot()
+  check(mut run, snap.length() > 10_000, "the snapshot spans more than two chunks")
+  for how in ["compact", "later"]:
+    dir = root + "/many-" + how
+    await fs.makeDirs(dir)!
+    opened <= jobs.openLog(dir, 1000, 0)
+    o = opened catch return OtherIoError(message: "openLog failed")
+    w = o.writer
+    mut stopper = w
+    h = task w.run(o.replayed.good_bytes)
+    let ok = false
+    if how == "compact":
+      c <= w.compact(snap)
+      if not (c is jobs.Full or c is jobs.Stopped):
+        got <= c.receive()
+        now ok = got is jobs.Synced
+    else:
+      l <= w.compactLater()
+      if l is jobs.CompactLater:
+        _ <= l.snapshot.send(snap)
+        got <= l.reply.receive()
+        now ok = got is jobs.Synced
+    now stopper.stop()
+    _ <= h
+    check(mut run, ok, how + ": the compaction of 12,001 jobs is synced")
+    back <= jobs.openLog(dir, 2000, 0)
+    b = back catch return OtherIoError(message: "openLog failed")
+    same(mut run, b.replayed.records, snap.length(), how + ": every record replays once")
+    check(
+      mut run,
+      b.replayed.state.jobs == want.jobs and b.replayed.state.next_id == want.next_id,
+      how + ": and to exactly the state"
+    )
+  null
+
+fn damageCases[fs](mut run: Run, root: str) -> null | IoError:
+  cs = history()
+  (text, starts) = linesOf(cs)
+  all = text.bytes()
+  let bad = 0
+  let k = 0
+  while k < starts.length():
+    at = starts.get(k) ?: 0
+    // Damage the record two ways: a digit of its sum (the JSON still
+    // reads, so only the sum catches it), and a byte of its JSON past the
+    // sum and the space.
+    for off in [0, 20]:
+      hit = at.add(off, saturate)
+      mut b = all
+      if hit >= 0 and hit < b.length(): now b[hit] = (if b[hit] == 48: 49 else: 48)
+      dir <= logIn(root, f'damage-${k}-${off}', b)
+      path = dir! + "/" + jobs.logName()
+      r <= jobs.replayLog(path, k, 0)
+      if k == 0:
+        // A damaged Began is refused, and the log left as it is: a cut to
+        // nothing would restart the ids at 1.
+        left <= fs.readBytes(path)
+        if not (r is jobs.LogError) or left! != b: now bad = bad.add(1, saturate)
+      elif r is jobs.Replayed:
+        want = applied(jobs.emptyState(), cs.slice(0, k) ?: [], 0)
+        if r.records != k or r.good_bytes != at or r.state.jobs != want.jobs:
+          now bad = bad.add(1, saturate)
+        if r.kept_in == "":
+          now bad = bad.add(1, saturate)
+        else:
+          kept <= fs.readBytes(r.kept_in)
+          if kept! != (b.slice(at) ?: Bytes()): now bad = bad.add(1, saturate)
+      else:
+        now bad = bad.add(1, saturate)
+    now k = k + 1
+  same(
+    mut run
+    bad
+    0
+    f'a log damaged in each of its ${starts.length()} records replays to the record before and keeps the rest, or, for its Began, is refused and left as it is'
+  )
+  // A newer log's Began is refused and left as it is.
+  newer = jobs.encodeLine(jobs.Began(version: 999, next_id: 1, at_ms: 0)) catch ""
+  ndir <= logIn(root, "newer", newer.bytes())
+  r <= jobs.replayLog(ndir! + "/" + jobs.logName(), 0, 0)
+  check(mut run, r is jobs.LogError, "a log of a newer version is refused")
+  // A whole line (its sum matches) whose record this package can't read is
+  // refused, and the log left as it is: a newer lsc/jobs wrote it.
+  body = "{\"op\":\"future\",\"x\":1}"
+  sum = (hash.sha256(body.bytes()).finish().slice(0, 8) ?: Bytes()).hex()
+  (good_text, _) = linesOf(cs.slice(0, 2) ?: [])
+  unknown = (good_text + sum + " " + body + "\n").bytes() + all
+  udir <= logIn(root, "unknown", unknown)
+  upath = udir! + "/" + jobs.logName()
+  ur <= jobs.replayLog(upath, 0, 0)
+  uleft <= fs.readBytes(upath)
+  check(
+    mut run,
+    ur is jobs.LogError and uleft! == unknown
+    "a whole line of an unknown record is refused, and the log left as it is"
+  )
+  // An empty log has no Began: refused.
+  edir <= logIn(root, "empty", Bytes())
+  er <= jobs.replayLog(edir! + "/" + jobs.logName(), 0, 0)
+  check(mut run, er is jobs.LogError, "an empty log is refused")
+  null
+
+fn writerCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  dir = root + "/writer"
+  await fs.makeDirs(dir)!
+  opened <= jobs.openLog(dir, 1000, 0)
+  o = opened catch return OtherIoError(message: "openLog failed")
+  same(mut run, o.replayed.records, 1, "a new log holds its Began")
+  cs = history()
+  rest = cs.slice(1) ?: []
+  w = o.writer
+  // Three batches waiting before the writer starts share one sync.
+  r1 <= w.submit(rest.slice(0, 2) ?: [])
+  r2 <= w.submit(rest.slice(2, 3) ?: [])
+  r3 <= w.submit(rest.slice(3) ?: [])
+  mut stopper = w
+  h = task w.run(o.replayed.good_bytes)
+  let batches = 0
+  for r in [r1, r2, r3]:
+    if r is jobs.Full or r is jobs.Stopped:
+      check(mut run, false, "a submit to an empty queue is taken")
+    else:
+      got <= r.receive()
+      if got is jobs.Synced:
+        now batches = got.batches
+      else:
+        check(mut run, false, "a batch is synced")
+  same(mut run, batches, 3, "three batches waiting share one write and sync")
+  now stopper.stop()
+  ended <= h
+  check(mut run, ended == null, "the writer ends cleanly once stopped")
+  again <= jobs.openLog(dir, 2000, 0)
+  back = again catch return OtherIoError(message: "openLog failed")
+  want = applied(jobs.emptyState(), cs, 0)
+  same(mut run, back.replayed.records, cs.length(), "the log holds every record")
+  check(mut run, back.replayed.state.jobs == want.jobs, "and replays to the same jobs")
+  null
+
+// The log after a compaction that stopped at `stop`, replayed: its state
+// must be the state before, whole.
+fn compactCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  cs = history()
+  want = applied(jobs.emptyState(), cs, 0)
+  let stop = 0
+  let bad = 0
+  while stop <= 4:
+    dir = root + f'/compact-${stop}'
+    await fs.makeDirs(dir)!
+    opened <= jobs.openLog(dir, 1000, 0, limit_bytes: 200)
+    o = opened catch return OtherIoError(message: "openLog failed")
+    w = o.writer
+    mut stopper = w
+    h = task w.run(o.replayed.good_bytes, fault: jobs.StoreFault(compact_stop: stop))
+    r <= w.submit(cs.slice(1) ?: [])
+    let due = false
+    if r is jobs.Full or r is jobs.Stopped:
+      now bad = bad.add(1, saturate)
+    else:
+      got <= r.receive()
+      if got is jobs.Synced: now due = got.compact_due else: now bad = bad.add(1, saturate)
+    if not due: now bad = bad.add(1, saturate)
+    c <= w.compact(want.snapshot())
+    let compacted = false
+    if c is jobs.Full or c is jobs.Stopped:
+      now bad = bad.add(1, saturate)
+    else:
+      got <= c.receive()
+      now compacted = got is jobs.Synced
+    // After a whole compaction the writer appends to the new log.
+    if stop == 0:
+      more <= w.submit([jobs.Switched(name: "lsc-fleet", on: false, at_ms: 2000)])
+      if more is jobs.Full or more is jobs.Stopped:
+        now bad = bad.add(1, saturate)
+      else:
+        got <= more.receive()
+        if not (got is jobs.Synced): now bad = bad.add(1, saturate)
+    now stopper.stop()
+    _ <= h
+    if compacted != (stop == 0): now bad = bad.add(1, saturate)
+    back <= jobs.openLog(dir, 3000, 0)
+    b = back catch return OtherIoError(message: "openLog failed after a compaction")
+    if b.replayed.state.jobs != want.jobs or b.replayed.state.next_id != want.next_id:
+      now bad = bad.add(1, saturate)
+    if b.replayed.dropped_bytes != 0: now bad = bad.add(1, saturate)
+    left <= fs.exists(dir + "/" + jobs.logName() + ".compact")
+    if left!: now bad = bad.add(1, saturate)
+    if stop == 0 and b.replayed.state.off.length() != 1: now bad = bad.add(1, saturate)
+    now stop = stop + 1
+  same(
+    mut run
+    bad
+    0
+    "a compaction stopped at each step (none, half written, written, synced, renamed) replays to a whole log"
+  )
+  null
+
+// A batch that does not encode breaks the log: it and every later one are
+// Stopped (so the server applies neither), run gives the break back (so
+// the server exits and its restart replays), and the log holds nothing of
+// them.
+fn encodeFailCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  dir = root + "/encode-fail"
+  await fs.makeDirs(dir)!
+  opened <= jobs.openLog(dir, 1000, 0)
+  o = opened catch return OtherIoError(message: "openLog failed")
+  w = jobs.LogWriter(...o.writer, fail_encode: true)
+  h = task w.run(o.replayed.good_bytes)
+  first <= w.submit(history().slice(1, 2) ?: [])
+  later <= w.submit(history().slice(2, 3) ?: [])
+  ended <= h
+  check(mut run, first is jobs.Stopped, "a batch that does not encode is Stopped")
+  check(mut run, later is jobs.Stopped, "and so is every later one")
+  check(mut run, ended is IoError, "the writer's run gives the break back")
+  back <= jobs.openLog(dir, 2000, 0)
+  b = back catch return OtherIoError(message: "openLog failed")
+  same(mut run, b.replayed.records, 1, "the log holds nothing past its Began")
+  // A batch lsc/store refuses (a test's empty text) breaks the log the
+  // same way, naming lsc/store's refusal.
+  rdir = root + "/refused-batch"
+  await fs.makeDirs(rdir)!
+  ropened <= jobs.openLog(rdir, 1000, 0)
+  ro = ropened catch return OtherIoError(message: "openLog failed")
+  rw = jobs.LogWriter(...ro.writer, bad_text: true)
+  rh = task rw.run(ro.replayed.good_bytes)
+  refused <= rw.submit(history().slice(1, 2) ?: [])
+  rended <= rh
+  check(
+    mut run,
+    refused is jobs.Stopped and refused.message.contains("lsc/store refused a batch")
+    "a batch lsc/store refuses is Stopped, naming the refusal"
+  )
+  check(mut run, rended is IoError, "and the writer's run gives the break back")
+  rback <= jobs.openLog(rdir, 2000, 0)
+  rb = rback catch return OtherIoError(message: "openLog failed")
+  same(mut run, rb.replayed.records, 1, "the log holds nothing past its Began")
+  null
+
+fn failCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  dir = root + "/fail"
+  await fs.makeDirs(dir)!
+  opened <= jobs.openLog(dir, 1000, 0)
+  o = opened catch return OtherIoError(message: "openLog failed")
+  w = o.writer
+  mut stopper = w
+  h = task w.run(o.replayed.good_bytes, fault: jobs.StoreFault(sync_fail: true))
+  r1 <= w.submit(history().slice(1, 2) ?: [])
+  let failed = 0
+  if r1 is jobs.Full or r1 is jobs.Stopped:
+    check(mut run, false, "a submit is taken")
+  else:
+    got <= r1.receive()
+    if got is IoError: now failed = failed + 1
+  r2 <= w.submit(history().slice(2, 3) ?: [])
+  if r2 is jobs.Full or r2 is jobs.Stopped:
+    check(mut run, false, "a submit is taken")
+  else:
+    got <= r2.receive()
+    if got is IoError: now failed = failed + 1
+  same(mut run, failed, 2, "a failed sync answers its batch and every later one with the error")
+  now stopper.stop()
+  ended <= h
+  check(mut run, ended is IoError, "and the writer ends with it")
+  back <= jobs.openLog(dir, 2000, 0)
+  b = back catch return OtherIoError(message: "openLog failed")
+  same(mut run, b.replayed.records, 1, "the log holds nothing past its Began")
+  null
+
+// A batch, a compaction and a batch handed in together, before the writer
+// starts, so one drain takes all three: the first batch goes before the
+// snapshot and the second after it, into the new log, so none is lost to
+// the rename.
+fn drainCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  dir = root + "/drain"
+  await fs.makeDirs(dir)!
+  opened <= jobs.openLog(dir, 1000, 0)
+  o = opened catch return OtherIoError(message: "openLog failed")
+  cs = history()
+  first = cs.slice(1, 3) ?: []
+  second = cs.slice(3) ?: []
+  w = o.writer
+  before = applied(o.replayed.state, first, 0)
+  r1 <= w.submit(first)
+  rc <= w.compact(before.snapshot())
+  r2 <= w.submit(second)
+  mut stopper = w
+  h = task w.run(o.replayed.good_bytes)
+  let synced = 0
+  for r in [r1, rc, r2]:
+    if r is jobs.Full or r is jobs.Stopped:
+      pass
+    else:
+      got <= r.receive()
+      if got is jobs.Synced: now synced = synced + 1
+  same(mut run, synced, 3, "a batch, a compaction and a batch in one drain are each synced")
+  now stopper.stop()
+  _ <= h
+  back <= jobs.openLog(dir, 2000, 0)
+  b = back catch return OtherIoError(message: "openLog failed")
+  want = applied(jobs.emptyState(), cs, 0)
+  check(
+    mut run,
+    b.replayed.state.jobs == want.jobs
+    "the batch after the compaction is in the new log"
+  )
+  null
+
+// compact_due is said on each reply while the log is past its limit and no
+// compaction has run, and not once one has, until the log is twice the
+// compacted size.
+fn dueCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  dir = root + "/due"
+  await fs.makeDirs(dir)!
+  opened <= jobs.openLog(dir, 1000, 0, limit_bytes: 300)
+  o = opened catch return OtherIoError(message: "openLog failed")
+  cs = history()
+  w = o.writer
+  mut stopper = w
+  h = task w.run(o.replayed.good_bytes)
+  mut dues: List<bool> = []
+  let st = o.replayed.state
+  for c in cs.slice(1) ?: []:
+    now st = applied(st, [c], 0)
+    r <= w.submit([c])
+    if r is jobs.Full or r is jobs.Stopped:
+      now dues.push(false)
+    else:
+      got <= r.receive()
+      if got is jobs.Synced: now dues.push(got.compact_due) else: now dues.push(false)
+  check(
+    mut run,
+    dues.length() >= 2 and dues.all(d => d)
+    "each reply past the limit asks for a compaction"
+  )
+  c <= w.compact(st.snapshot())
+  if c is jobs.Full or c is jobs.Stopped:
+    check(mut run, false, "a compaction is taken")
+  else:
+    _ <= c.receive()
+  small <= w.submit([jobs.Switched(name: "x", on: false, at_ms: 0)])
+  if small is jobs.Full or small is jobs.Stopped:
+    check(mut run, false, "a batch is taken")
+  else:
+    got <= small.receive()
+    check(
+      mut run,
+      got is jobs.Synced and not got.compact_due
+      "after a compaction, a small batch asks for none"
+    )
+  now stopper.stop()
+  _ <= h
+  null
+
+// Full when `queue_capacity` batches wait, Stopped after stop(); neither
+// is taken. A failed write stops the log as a failed sync does.
+fn fullCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  dir = root + "/full"
+  await fs.makeDirs(dir)!
+  opened <= jobs.openLog(dir, 1000, 0, queue_capacity: 1)
+  o = opened catch return OtherIoError(message: "openLog failed")
+  w = o.writer
+  cs = history()
+  r1 <= w.submit(cs.slice(1, 2) ?: [])
+  r2 <= w.submit(cs.slice(2, 3) ?: [])
+  check(
+    mut run,
+    not (r1 is jobs.Full) and r2 is jobs.Full
+    "a batch past the queue's capacity is refused, Full"
+  )
+  mut stopper = w
+  h = task w.run(o.replayed.good_bytes)
+  if r1 is jobs.Full or r1 is jobs.Stopped: pass else: _ <= r1.receive()
+  now stopper.stop()
+  _ <= h
+  r3 <= w.submit(cs.slice(2, 3) ?: [])
+  check(mut run, r3 is jobs.Stopped, "a batch after stop() is refused, Stopped")
+  back <= jobs.openLog(dir, 2000, 0)
+  b = back catch return OtherIoError(message: "openLog failed")
+  same(mut run, b.replayed.records, 2, "the log holds the Began and the one batch taken")
+
+  wdir = root + "/write-fail"
+  await fs.makeDirs(wdir)!
+  wopened <= jobs.openLog(wdir, 1000, 0)
+  wo = wopened catch return OtherIoError(message: "openLog failed")
+  ww = wo.writer
+  mut wstop = ww
+  wh = task ww.run(wo.replayed.good_bytes, fault: jobs.StoreFault(write_fail: true))
+  wr <= ww.submit(cs.slice(1, 2) ?: [])
+  let failed = false
+  if wr is jobs.Full or wr is jobs.Stopped:
+    pass
+  else:
+    got <= wr.receive()
+    now failed = got is IoError
+  check(mut run, failed, "a failed write answers its batch with the error")
+  now wstop.stop()
+  wended <= wh
+  check(mut run, wended is IoError, "and the writer ends with it")
+  wback <= jobs.openLog(wdir, 2000, 0)
+  wb = wback catch return OtherIoError(message: "openLog failed")
+  same(mut run, wb.replayed.records, 1, "the log holds nothing past its Began")
+  null
+
+// An item's reply: "synced", "due" (Synced with compact_due), "error",
+// or "refused" (Full or Stopped at the hand-in).
+fn awaitReply(r: Channel<jobs.Synced | IoError> | jobs.Full | jobs.Stopped) -> str:
+  if r is jobs.Full or r is jobs.Stopped: return "refused"
+  got <= r.receive()
+  if got is jobs.Synced:
+    if got.compact_due: return "due"
+    return "synced"
+  "error"
+
+// A batch, a compaction and a batch handed in before the writer starts
+// (one drain takes all three), with the compaction stopped at each step:
+// the second batch is written to the old log while the snapshot is
+// written, then copied after it. Whatever the step, the log replays to
+// every record, both batches are synced, no `.compact` is left after the
+// reopen, and only a whole compaction answers Synced.
+fn tailCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  cs = history()
+  first = cs.slice(1, 3) ?: []
+  second = cs.slice(3) ?: []
+  want = applied(jobs.emptyState(), cs, 0)
+  let stop = 0
+  let bad = 0
+  while stop <= 4:
+    dir = root + f'/tail-${stop}'
+    await fs.makeDirs(dir)!
+    opened <= jobs.openLog(dir, 1000, 0)
+    o = opened catch return OtherIoError(message: "openLog failed")
+    w = o.writer
+    before = applied(o.replayed.state, first, 0)
+    r1 <= w.submit(first)
+    rc <= w.compact(before.snapshot())
+    r2 <= w.submit(second)
+    mut stopper = w
+    h = task w.run(o.replayed.good_bytes, fault: jobs.StoreFault(compact_stop: stop))
+    a1 <= awaitReply(r1)
+    ac <= awaitReply(rc)
+    a2 <= awaitReply(r2)
+    if a1 != "synced" or a2 != "synced": now bad = bad.add(1, saturate)
+    if (ac == "synced") != (stop == 0): now bad = bad.add(1, saturate)
+    now stopper.stop()
+    _ <= h
+    back <= jobs.openLog(dir, 2000, 0)
+    b = back catch return OtherIoError(message: "openLog failed after a stopped compaction")
+    if b.replayed.state.jobs != want.jobs or b.replayed.dropped_bytes != 0:
+      now bad = bad.add(1, saturate)
+    left <= fs.exists(dir + "/" + jobs.logName() + ".compact")
+    if left!: now bad = bad.add(1, saturate)
+    now stop = stop.add(1, saturate)
+  same(
+    mut run
+    bad
+    0
+    "a batch written during the snapshot is kept, with the compaction stopped at each step"
+  )
+  null
+
+// tailCases with the snapshot sent later (compactLater), as the server's
+// chunked build does: the compaction is placed between the two batches,
+// the snapshot comes once the writer has taken the second, and the second
+// is the tail, whatever step the compaction stops at. A build abandoned
+// (its channel closed with nothing sent) fails the compaction, and the
+// log replays whole.
+fn laterTailCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  cs = history()
+  first = cs.slice(1, 3) ?: []
+  second = cs.slice(3) ?: []
+  want = applied(jobs.emptyState(), cs, 0)
+  let stop = 0
+  let bad = 0
+  while stop <= 5:
+    dir = root + f'/later-${stop}'
+    await fs.makeDirs(dir)!
+    opened <= jobs.openLog(dir, 1000, 0)
+    o = opened catch return OtherIoError(message: "openLog failed")
+    w = o.writer
+    before = applied(o.replayed.state, first, 0)
+    r1 <= w.submit(first)
+    later <= w.compactLater()
+    if later is jobs.Full or later is jobs.Stopped:
+      return OtherIoError(message: "compactLater refused")
+    r2 <= w.submit(second)
+    mut stopper = w
+    // Step 5 is the abandoned build; 0 to 4 are tailCases' steps.
+    fault = jobs.StoreFault(compact_stop: if stop <= 4: stop else: 0)
+    h = task w.run(o.replayed.good_bytes, fault: fault)
+    a2 <= awaitReply(r2)
+    if stop == 5:
+      let closing = later.snapshot
+      now closing.close()
+    else:
+      _ <= later.snapshot.send(before.snapshot())
+    a1 <= awaitReply(r1)
+    ac <= awaitReply(later.reply)
+    if a1 != "synced" or a2 != "synced": now bad = bad.add(1, saturate)
+    if (ac == "synced") != (stop == 0): now bad = bad.add(1, saturate)
+    now stopper.stop()
+    _ <= h
+    back <= jobs.openLog(dir, 2000, 0)
+    b = back catch return OtherIoError(message: "openLog failed after a stopped compaction")
+    if b.replayed.state.jobs != want.jobs or b.replayed.dropped_bytes != 0:
+      now bad = bad.add(1, saturate)
+    left <= fs.exists(dir + "/" + jobs.logName() + ".compact")
+    if left!: now bad = bad.add(1, saturate)
+    now stop = stop.add(1, saturate)
+  same(
+    mut run
+    bad
+    0
+    "a snapshot sent later keeps the batch written during its build, stopped at each step or abandoned"
+  )
+  null
+
+// Two compactions handed in together: the second, while the first's
+// snapshot is being written, compacts nothing and its reply says one is
+// still due; the first completes.
+fn twoCompactionCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  dir = root + "/two"
+  await fs.makeDirs(dir)!
+  opened <= jobs.openLog(dir, 1000, 0)
+  o = opened catch return OtherIoError(message: "openLog failed")
+  cs = history()
+  first = cs.slice(1) ?: []
+  w = o.writer
+  st = applied(o.replayed.state, first, 0)
+  r1 <= w.submit(first)
+  c1 <= w.compact(st.snapshot())
+  c2 <= w.compact(st.snapshot())
+  mut stopper = w
+  h = task w.run(o.replayed.good_bytes)
+  a1 <= awaitReply(r1)
+  ac1 <= awaitReply(c1)
+  ac2 <= awaitReply(c2)
+  now stopper.stop()
+  _ <= h
+  check(mut run, a1 == "synced" and ac1 == "synced", "the first compaction completes: " + ac1)
+  same(
+    mut run
+    if ac2 == "due": 1 else: 0
+    1
+    "a second one during it says a compaction is still due"
+  )
+  null
+
+// stop() before the writer starts, with a batch, a compaction and a batch
+// waiting: all three are answered, the compaction finishes before run
+// ends, and the log replays whole.
+fn stopDuringCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  dir = root + "/stopdur"
+  await fs.makeDirs(dir)!
+  opened <= jobs.openLog(dir, 1000, 0)
+  o = opened catch return OtherIoError(message: "openLog failed")
+  cs = history()
+  first = cs.slice(1, 3) ?: []
+  second = cs.slice(3) ?: []
+  w = o.writer
+  before = applied(o.replayed.state, first, 0)
+  r1 <= w.submit(first)
+  rc <= w.compact(before.snapshot())
+  r2 <= w.submit(second)
+  mut stopper = w
+  now stopper.stop()
+  h = task w.run(o.replayed.good_bytes)
+  a1 <= awaitReply(r1)
+  ac <= awaitReply(rc)
+  a2 <= awaitReply(r2)
+  ended <= h
+  check(
+    mut run,
+    a1 == "synced" and ac == "synced" and a2 == "synced" and ended == null
+    f'stopped before it starts, the writer answers all three and finishes the compaction: ${a1} ${ac} ${a2}'
+  )
+  back <= jobs.openLog(dir, 2000, 0)
+  b = back catch return OtherIoError(message: "openLog failed")
+  want = applied(jobs.emptyState(), cs, 0)
+  check(mut run, b.replayed.state.jobs == want.jobs, "and the log replays whole")
+  null
+
+// A batch that fails while a snapshot is being written breaks the log:
+// that batch's reply and the compaction's are the error, and the log
+// keeps nothing of the failed batch.
+fn brokenDuringCases[fs, task, clock](mut run: Run, root: str) -> null | IoError:
+  dir = root + "/brokendur"
+  await fs.makeDirs(dir)!
+  opened <= jobs.openLog(dir, 1000, 0)
+  o = opened catch return OtherIoError(message: "openLog failed")
+  cs = history()
+  w = o.writer
+  rc <= w.compact(o.replayed.state.snapshot())
+  r1 <= w.submit(cs.slice(1, 2) ?: [])
+  mut stopper = w
+  h = task w.run(o.replayed.good_bytes, fault: jobs.StoreFault(sync_fail: true))
+  ac <= awaitReply(rc)
+  a1 <= awaitReply(r1)
+  now stopper.stop()
+  ended <= h
+  check(
+    mut run,
+    ac == "error" and a1 == "error" and ended is IoError
+    f'a batch failing during a snapshot answers it and the compaction with the error: ${ac} ${a1}'
+  )
+  back <= jobs.openLog(dir, 2000, 0)
+  b = back catch return OtherIoError(message: "openLog failed")
+  same(mut run, b.replayed.records, 1, "and the log holds nothing past its Began")
+  null

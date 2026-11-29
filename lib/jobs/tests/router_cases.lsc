@@ -1,0 +1,524 @@
+import http
+import jobs
+import web
+
+// The jobs server on lsc/web's router (serve.lsc's header) against the
+// hand router it replaced (`ServeConfig.router` "old", JOBS_ROUTER=old):
+// 1. their route tables agree on every door, method and path below
+//    (`routeName` and `handRoute`);
+// 2. a reply's bytes through lsc/web (`webReply`, `web.encodeReply`) are
+//    the hand router's (`replyBytes`) for each status, method and
+//    keep-alive;
+// 3. end to end, two servers with the same config, one on each router,
+//    get the same raw requests in the same order on all three doors, and
+//    every answer's bytes (status line, headers, body) are the same. The
+//    two servers' leases are random and their clocks a few ms apart, so
+//    each answer's `"lease":"..."` value and the digits after a `_ms":`
+//    are masked before the compare, in both alike (`masked`); nothing else
+//    is.
+// The admin socket's peer check runs before either router, the same code
+// on both, and refuses a uid other than the server's, which a test
+// running as one user can't connect as; the live check on the server's host shows
+// it.
+
+// Each door's (method, path) pairs: every route, each with the wrong
+// method, HEAD, near misses (a trailing slash, a percent-escape, a case
+// change, a longer path) and none.
+fn routePairs() -> List<(jobs.Door, str, str)>:
+  mut out: List<(jobs.Door, str, str)> = []
+  worker = ["/v1/fetch", "/v1/start", "/v1/beat", "/v1/started", "/v1/end", "/v1/enqueue"]
+  admin = ["/v1/jobs", "/v1/triggers", "/v1/cancel", "/v1/retry", "/v1/ping"]
+  near = ["/", "", "/forge", "/forge/", "/Forge", "/forge/x", "/v1", "/v1/", "/v2/fetch", "*"]
+  methods = ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "post"]
+  mut paths: List<str> = []
+  for p in worker.concat(admin).concat(near):
+    now paths.push(p)
+    now paths.push(p + "/")
+    now paths.push(p + "/x")
+    // A percent-escape of an `e`, where the path has one.
+    if p.contains("e"):
+      now paths.push(p.replace("e", "%65"))
+    now paths.push(p.upper())
+    now paths.push("/" + p)
+  doors: List<jobs.Door> = [.worker, .forge, .admin]
+  for d in doors:
+    for m in methods:
+      for p in paths:
+        now out.push((d, m, p))
+  out
+
+fn routeTableCases(mut run: Run):
+  routers = jobs.doorRouters()
+  let differ = 0
+  let named = 0
+  for c in routePairs():
+    (d, m, p) = c
+    typed = jobs.routeName(routers, d, m, p)
+    hand = jobs.handRoute(d, m, p)
+    if typed != "": now named = named + 1
+    if typed != hand:
+      now differ = differ + 1
+      check(mut run, false, f'${d} ${m} ${p}: lsc/web routes "${typed}", the hand router "${hand}"')
+  same(mut run, differ, 0, "route pairs the two routers name differently")
+  // 6 worker routes, 1 forge, 6 admin, each named only for its own method
+  // and exact path.
+  same(mut run, named, 13, "route pairs named (each route once)")
+
+fn replyBytesCases(mut run: Run):
+  bodies = ["{}", "{\"proto\":2,\"error\":\"no such route: /x\"}", "\"ignored: a push\"", ""]
+  let pairs = 0
+  for status in [200, 202, 400, 401, 403, 404, 405, 409, 413, 429, 500, 503]:
+    for method in ["GET", "HEAD", "POST", "DELETE"]:
+      for body in bodies:
+        for keep in [true, false]:
+          hand = jobs.replyBytes(method, status, body)
+          typed = jobs.webReplyBytes(method, status, body, keep)
+          now pairs = pairs.add(1, saturate)
+          if typed != hand:
+            check(
+              mut run
+              false
+              f'${status} ${method} keep_alive ${keep}: lsc/web wrote ${typed.textLossy()}, the hand router ${hand.textLossy()}'
+            )
+  same(mut run, pairs, 384, "reply byte pairs compared")
+
+// JOBS_ROUTER's word (`routerOf`): unset or "" is lsc/web's, and only
+// "web" and "old" start (`checkConfig`), so a typo'd drop-in stops the
+// start rather than run a router nobody chose.
+fn routerConfigCases(mut run: Run):
+  sameText(mut run, jobs.routerOf(null), "web", "JOBS_ROUTER unset")
+  sameText(mut run, jobs.routerOf(""), "web", "JOBS_ROUTER empty")
+  sameText(mut run, jobs.routerOf("old"), "old", "JOBS_ROUTER=old")
+  sameText(mut run, jobs.routerOf("hand"), "hand", "JOBS_ROUTER=hand, kept for the check")
+  base = serveConfig("/tmp/x", "/tmp/c", 8001, 8002, null)
+  for word in ["web", "old"]:
+    ok = jobs.checkConfig(jobs.ServeConfig(...base, router: word))
+    check(mut run, ok == null, f'router "${word}" starts')
+  for word in ["hand", "Old", "x"]:
+    bad = jobs.checkConfig(jobs.ServeConfig(...base, router: word))
+    got = if bad is InvalidError: bad.message else: "no refusal"
+    sameText(
+      mut run
+      got
+      f'router is "${word}": web or old (JOBS_ROUTER)'
+      f'router "${word}" is refused'
+    )
+
+// The log line of a connection that gave no request is the hand
+// router's on lsc/web's path: each refused or cut-short request is read
+// both ways on loopback, the hand router's way (`http.readRequest` with
+// the door's limits, its line written as serve.lsc's `handConnection`
+// writes it) and lsc/web's (`web.connectionWith` with the door's hooked
+// limits, then `jobs.endedLine`).
+fn endedLineCases[net, listen](mut run: Run) -> null | IoError:
+  l <= listen.tcp(Port(0))
+  let open = l!
+  cases = [
+    ("a body past 64 KiB", "POST /v1/fetch HTTP/1.1\r\nHost: x\r\nContent-Length: 70000\r\n\r\n"),
+    ("a malformed request line", "POST /v1/fetch\r\nHost: x\r\n\r\n"),
+    ("HTTP/2.0", "POST /v1/fetch HTTP/2.0\r\nHost: x\r\nContent-Length: 0\r\n\r\n"),
+    (
+      "a transfer coding not chunked",
+      "POST /v1/fetch HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n",
+    ),
+    ("a client that sent nothing", "")
+  ]
+  for c in cases:
+    (what, text) = c
+    hand <= readHand(open, text)
+    typed <= readTyped(open, text)
+    sameText(mut run, typed, hand, "the log line for " + what)
+    check(mut run, what == "a client that sent nothing" or hand != "", what + " gives a line")
+  now open.close()
+  null
+
+fn connected[net](l: Listener, text: str) -> (Stream, Stream) | IoError:
+  c <= net.connect("127.0.0.1", l.port(), timeout_ms: 5000)
+  let client = c!
+  s <= l.accept()
+  server = s!
+  if text != "": await client.write(text.bytes())!
+  now client.close()
+  (client, server)
+
+fn readHand[net](l: Listener, text: str) -> str:
+  got <= connected(l, text)
+  if got is IoError: return "connect: " + got.message
+  (_, s) = got
+  let server = s
+  r <= http.readRequest(server, Bytes(), jobs.requestLimits(.worker, false))
+  now server.close()
+  if r is http.RequestError: return f'worker refused: ${r.status} ${r.message}'
+  if r is IoError: return f'worker read: ${r.message}'
+  if r is null: return ""
+  "a request"
+
+fn readTyped[net](l: Listener, text: str) -> str:
+  got <= connected(l, text)
+  if got is IoError: return "connect: " + got.message
+  (_, s) = got
+  mut conn = web.connectionWith(s, jobs.requestLimits(.worker, true))
+  req <= (now conn.next())
+  now conn.close()
+  if req != null: return "a request"
+  jobs.endedLine(.worker, conn.ended)
+
+// ---- end to end ---------------------------------------------------------------
+
+// One raw request, as a client would send it.
+struct Raw:
+  door: jobs.Door
+  bytes: Bytes
+  what: str
+
+fn raw(door: jobs.Door, what: str, head: str, body: str) -> Raw:
+  Raw(door: door, bytes: (head + "\r\n" + body).bytes(), what: what)
+
+// A request with a Content-Length for `body`, after `headers` (each with
+// its own "\r\n").
+fn post(door: jobs.Door, what: str, method: str, target: str, headers: str, body: str) -> Raw:
+  raw(
+    door
+    what
+    f'${method} ${target} HTTP/1.1\r\nHost: 127.0.0.1\r\n${headers}Content-Length: ${body.bytes().length()}\r\n'
+    body
+  )
+
+// A push to main of the repository the test servers follow (serve_cases'
+// `serveConfig`).
+fn pushEvent() -> str:
+  repo = serveConfig("/x", "/c", 8001, 8002, null).repo
+  "{\"ref\": \"refs/heads/main\", \"repository\": {\"full_name\": \"" + repo + "\"}}"
+
+fn bearer(token: str) -> str:
+  "Authorization: Bearer " + token + "\r\n"
+
+fn jsonType() -> str:
+  "Content-Type: application/json\r\n"
+
+// `n` in lower-case hex, as a chunk's size line.
+fn hexOf(n: int) -> str:
+  digits = "0123456789abcdef"
+  if n == 0: return "0"
+  let out = ""
+  let v = n
+  while v > 0:
+    d = v % 16
+    now out = (digits.slice(d, d + 1) ?: "") + out
+    now v = v / 16
+  out
+
+fn fetchWire(proto: int, queue: str, wait_ms: int) -> str:
+  f'{"proto":${proto},"queues":["${queue}"],"kinds":["unit","noop"],"max":4,"wait_ms":${wait_ms}}'
+
+fn leaseWire(id: int) -> str:
+  f'{"proto":1,"id":${id},"lease":"not-the-lease"}'
+
+// The recorded corpus, in the order it is sent: each door's routes with
+// good and bad requests, lsc/http's own refusals and HTTP/1.0 and
+// keep-alive clients.
+fn corpus() -> List<Raw>:
+  w: jobs.Door = .worker
+  f: jobs.Door = .forge
+  a: jobs.Door = .admin
+  wt = bearer(worker_token)
+  et = bearer(enq_token)
+  ct = jsonType()
+  release = "X-Forgejo-Event: release\r\n"
+  big = "x".repeat(70_000)
+  fw = fetchWire(1, "host/test", 0)
+  [
+    // The worker port.
+    post(w, "GET fetch", "GET", "/v1/fetch", wt, "")
+    raw(w, "HEAD fetch", "HEAD /v1/fetch HTTP/1.1\r\nHost: 127.0.0.1\r\n" + wt, "")
+    post(w, "fetch, no token", "POST", "/v1/fetch", ct, fetchWire(1, "host/test", 0))
+    post(
+      w
+      "fetch, unknown token"
+      "POST"
+      "/v1/fetch",
+      ct + bearer("x-unknown-0123456789")
+      fetchWire(1, "host/test", 0)
+    )
+    post(w, "no such route", "POST", "/v1/nope", ct + wt, "{}")
+    post(w, "trailing slash", "POST", "/v1/fetch/", ct + wt, fetchWire(1, "host/test", 0))
+    post(w, "percent-escape", "POST", "/v1/f%65tch", ct + wt, fetchWire(1, "host/test", 0))
+    post(w, "forge on the worker port", "POST", "/forge", ct + release + wt, "{}")
+    post(w, "fetch, nothing waiting", "POST", "/v1/fetch", ct + wt, fetchWire(1, "host/test", 0))
+    post(w, "fetch with a query", "POST", "/v1/fetch?x=1", ct + wt, fetchWire(1, "host/test", 0))
+    post(w, "fetch, bad JSON", "POST", "/v1/fetch", ct + wt, "{not json")
+    post(w, "fetch, versions apart", "POST", "/v1/fetch", ct + wt, fetchWire(3, "host/test", 0))
+    post(
+      w
+      "fetch, another host's queue"
+      "POST"
+      "/v1/fetch",
+      ct + wt
+      fetchWire(1, "host/mac", 0)
+    )
+    post(
+      w
+      "enqueue"
+      "POST"
+      "/v1/enqueue",
+      ct + et
+      "{\"proto\":1,\"kind\":\"noop\",\"queue\":\"bench\"}"
+    )
+    post(
+      w
+      "enqueue, a worker's token"
+      "POST"
+      "/v1/enqueue",
+      ct + wt
+      "{\"proto\":1,\"kind\":\"noop\",\"queue\":\"bench\"}"
+    )
+    post(
+      w
+      "enqueue, a kind not the token's"
+      "POST"
+      "/v1/enqueue",
+      ct + et
+      "{\"proto\":1,\"kind\":\"other\",\"queue\":\"bench\"}"
+    )
+    post(w, "fetch, the job", "POST", "/v1/fetch", ct + wt, fetchWire(1, "bench", 0))
+    post(w, "start, wrong lease", "POST", "/v1/start", ct + wt, leaseWire(1))
+    post(w, "started, wrong lease", "POST", "/v1/started", ct + wt, leaseWire(1))
+    post(w, "beat, wrong lease", "POST", "/v1/beat", ct + wt, leaseWire(1))
+    post(
+      w
+      "end, wrong lease"
+      "POST"
+      "/v1/end",
+      ct + wt
+      "{\"proto\":1,\"id\":1,\"lease\":\"x\",\"outcome\":{\"kind\":\"done\"}}"
+    )
+    post(w, "beat, no such job", "POST", "/v1/beat", ct + wt, leaseWire(99_999))
+    post(w, "beat, bad JSON", "POST", "/v1/beat", ct + wt, "[]")
+    // Content-Length alone, so the server refuses before any body is sent
+    // and closes with nothing unread (unread bytes would reset the
+    // connection, losing the answer at random).
+    raw(
+      w
+      "a body past 64 KiB",
+      "POST /v1/fetch HTTP/1.1\r\nHost: x\r\n" + ct + wt + "Content-Length: 70000\r\n"
+      ""
+    )
+    raw(w, "a malformed request line", "POST /v1/fetch\r\nHost: x\r\n", "")
+    raw(w, "HTTP/2.0", "POST /v1/fetch HTTP/2.0\r\nHost: x\r\nContent-Length: 0\r\n", "")
+    raw(
+      w
+      "a transfer coding not chunked"
+      "POST /v1/fetch HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n"
+      ""
+    )
+    raw(
+      w
+      "a chunked fetch",
+      "POST /v1/fetch HTTP/1.1\r\nHost: x\r\n" + ct + wt + "Transfer-Encoding: chunked\r\n"
+      f'${hexOf(fw.bytes().length())}\r\n${fw}\r\n0\r\n\r\n'
+    )
+    raw(
+      w
+      "HTTP/1.0 fetch",
+      "POST /v1/fetch HTTP/1.0\r\n" + ct + wt + f'Content-Length: ${fw.bytes().length()}\r\n'
+      fw
+    )
+    post(
+      w
+      "keep-alive fetch"
+      "POST"
+      "/v1/fetch",
+      ct + wt + "Connection: keep-alive\r\n"
+      fetchWire(1, "host/test", 0)
+    )
+    post(
+      w
+      "Connection: close fetch"
+      "POST"
+      "/v1/fetch",
+      ct + wt + "Connection: close\r\n"
+      fetchWire(1, "host/test", 0)
+    )
+    post(
+      w
+      "a browser's Origin"
+      "POST"
+      "/v1/fetch",
+      ct + wt + "Origin: https://example.com\r\n"
+      fetchWire(1, "host/test", 0)
+    )
+    post(
+      w
+      "a text body"
+      "POST"
+      "/v1/fetch",
+      "Content-Type: text/plain\r\n" + wt
+      fetchWire(1, "host/test", 0)
+    )
+    // The forge port.
+    post(f, "a release", "POST", "/forge", ct + release, releaseEvent())
+    post(f, "a push", "POST", "/forge", ct + "X-Forgejo-Event: push\r\n", pushEvent())
+    post(f, "a gitea event", "POST", "/forge", ct + "X-Gitea-Event: release\r\n", releaseEvent())
+    post(f, "no event", "POST", "/forge", ct, "{}")
+    post(f, "GET /forge", "GET", "/forge", "", "")
+    post(f, "/forge/x", "POST", "/forge/x", ct + release, releaseEvent())
+    post(f, "/forge with a query", "POST", "/forge?x=1", ct + release, releaseEvent())
+    post(
+      f
+      "a worker route on the forge port"
+      "POST"
+      "/v1/fetch",
+      ct + wt
+      fetchWire(1, "host/test", 0)
+    )
+    post(
+      f
+      "a 70 KB push"
+      "POST"
+      "/forge",
+      ct + "X-Forgejo-Event: push\r\n",
+      "{\"pad\":\"" + big + "\"}"
+    )
+    // The admin socket.
+    post(a, "ls", "GET", "/v1/jobs", "", "")
+    post(a, "ls, a filter", "GET", "/v1/jobs?state=available&kind=noop&limit=1", "", "")
+    post(a, "ls, a bad limit", "GET", "/v1/jobs?limit=x", "", "")
+    post(a, "triggers", "GET", "/v1/triggers", "", "")
+    raw(a, "HEAD ls", "HEAD /v1/jobs HTTP/1.1\r\nHost: x\r\n", "")
+    // HEAD on a GET route: lsc/web's router answers it by default; here
+    // it is the hand router's 404 (`routeName`).
+    raw(a, "HEAD triggers", "HEAD /v1/triggers HTTP/1.1\r\nHost: x\r\n", "")
+    post(a, "POST ls", "POST", "/v1/jobs", ct, "{}")
+    post(a, "DELETE triggers", "DELETE", "/v1/triggers", "", "")
+    post(a, "cancel, no such job", "POST", "/v1/cancel", ct, "{\"proto\":1,\"id\":99999}")
+    post(a, "cancel, bad JSON", "POST", "/v1/cancel", ct, "{")
+    post(a, "retry, no such job", "POST", "/v1/retry", ct, "{\"proto\":1,\"id\":99999}")
+    post(a, "ping, unknown host", "POST", "/v1/ping", ct, "{\"proto\":1,\"host\":\"nowhere\"}")
+    post(a, "ping, bad JSON", "POST", "/v1/ping", ct, "3")
+    post(
+      a
+      "switch, unknown follower"
+      "POST"
+      "/v1/triggers"
+      ct
+      "{\"proto\":1,\"name\":\"none\",\"on\":false}"
+    )
+    post(
+      a
+      "switch off"
+      "POST"
+      "/v1/triggers"
+      ct
+      "{\"proto\":1,\"name\":\"unit-a\",\"on\":false}"
+    )
+    post(a, "switch all on", "POST", "/v1/triggers", ct, "{\"proto\":1,\"name\":\"*\",\"on\":true}")
+    post(a, "triggers after", "GET", "/v1/triggers", "", "")
+    post(a, "no such route", "GET", "/nope", "", "")
+    post(a, "a worker route on admin", "POST", "/v1/fetch", ct + wt, fetchWire(1, "host/test", 0))
+    post(a, "ls after", "GET", "/v1/jobs", "", "")
+    post(a, "cancel job 2", "POST", "/v1/cancel", ct, "{\"proto\":1,\"id\":2}")
+    post(a, "retry job 2", "POST", "/v1/retry", ct, "{\"proto\":1,\"id\":2}")
+  ]
+
+// Sends `r` on a fresh connection to its door and reads the answer to the
+// end (the server closes after one answer).
+fn rawExchange[net](r: Raw, wp: int in 1..65535, fp: int in 1..65535, sock: str) -> Bytes | IoError:
+  let conn: Stream | IoError = OtherIoError(message: "not connected")
+  if r.door == .admin:
+    now conn <= net.unix(sock, timeout_ms: 5000)
+  elif r.door == .forge:
+    now conn <= net.connect("127.0.0.1", Port(fp), timeout_ms: 5000)
+  else:
+    now conn <= net.connect("127.0.0.1", Port(wp), timeout_ms: 5000)
+  let s = conn!
+  wrote <= s.write(r.bytes)
+  if wrote is IoError:
+    now s.close()
+    return wrote
+  rd = s.reader()
+  got <= rd.readAll()
+  now s.close()
+  got
+
+// `text` with each `"lease":"..."` value and the digits after each `_ms":`
+// replaced by `#`.
+pub fn masked(text: str) -> str:
+  let out = text
+  for marker in ["\"lease\":\"", "_ms\":"]:
+    let done = ""
+    let rest = out
+    while true:
+      at = rest.indexOf(marker) ?: break
+      start = at + marker.length()
+      now done = done + (rest.slice(0, start) ?: "")
+      now rest = rest.slice(start, rest.length()) ?: ""
+      let n = 0
+      if marker.endsWith("\""):
+        while n < rest.length() and (rest.slice(n, n + 1) ?: "") != "\"":
+          now n = n + 1
+      else:
+        while n < rest.length() and "-0123456789".contains(rest.slice(n, n + 1) ?: "x"):
+          now n = n + 1
+      now done = done + "#"
+      now rest = rest.slice(n, rest.length()) ?: ""
+    now out = done + rest
+  out
+
+// The config of a server on `router` in its own folder under `root`.
+fn configOn[fs, random, listen](root: str, creds: str, router: str) -> jobs.ServeConfig | IoError:
+  dir = root + "/" + router
+  await fs.makeDirs(dir + "/run")!
+  picked <= servePorts(0)
+  wp = picked!
+  jobs.ServeConfig(...serveConfig(dir, creds, wp, wp.add(1, saturate), null), router: router)
+
+fn sockOf(c: jobs.ServeConfig) -> str:
+  c.state_dir + "/admin.sock"
+
+fn routerCases[fs, clock, random, listen, net, task, log](
+  mut run: Run
+  root: str
+) -> null | IoError:
+  routeTableCases(mut run)
+  replyBytesCases(mut run)
+  routerConfigCases(mut run)
+  await endedLineCases(mut run)!
+  creds = root + "/creds"
+  await fs.makeDirs(creds)!
+  await fs.writeText(creds + "/worker-test", worker_token + "\n", mode: 0o600)!
+  await fs.writeText(creds + "/enq-test", enq_token, mode: 0o600)!
+  made_web <= configOn(root, creds, "web")
+  cw = made_web!
+  made_old <= configOn(root, creds, "old")
+  co = made_old!
+  hw = task jobs.serve(cw)
+  ho = task jobs.serve(co)
+  if not ready(cw.worker_port).await or not ready(co.worker_port).await:
+    _ <= hw.cancel()
+    _ <= ho.cancel()
+    return OtherIoError(message: "a server took no connection in 20 s")
+  // Wait out RunOnStart's trigger on both, so each log starts alike.
+  await clock.sleepMs(300)
+  let compared = 0
+  let differ = 0
+  let exact = 0
+  for r in corpus():
+    tw <= rawExchange(r, cw.worker_port, cw.forge_port, sockOf(cw))
+    to <= rawExchange(r, co.worker_port, co.forge_port, sockOf(co))
+    a = if tw is IoError: "IoError: " + tw.message else: tw.textLossy()
+    b = if to is IoError: "IoError: " + to.message else: to.textLossy()
+    now compared = compared + 1
+    if a == b: now exact = exact + 1
+    if masked(a) != masked(b):
+      now differ = differ + 1
+      check(mut run, false, f'${r.door} ${r.what}: lsc/web answered ${a}; the hand router ${b}')
+    elif a == "" or a.startsWith("IoError"):
+      check(mut run, false, f'${r.door} ${r.what}: no answer from either: ${a}')
+  _ <= hw.cancel()
+  _ <= ho.cancel()
+  same(mut run, differ, 0, "corpus answers that differ")
+  same(mut run, compared, corpus().length(), "corpus requests sent to both")
+  // Most answers carry no lease and no time: all but the fetch that got a
+  // job and admin's job lists match unmasked.
+  check(mut run, exact >= compared - 6, f'${exact} of ${compared} answers byte-equal unmasked')
+  null

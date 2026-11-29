@@ -1,0 +1,98 @@
+# lib/json on the JS target: what parsing costs and what to do
+
+A read of Nov 24 2026, with the decisions taken on it at the end.
+
+Main at 5e62571e1b6, host lsc 77d5f764, node v26.4.0 (V8 14.6). Host: a CI build host, 4 reserved cores, host load 23 to 60 (busy). Every ratio below was measured in one session on that host. Input: jsonbench's 10 MiB, 86,751 lines (gen.py, the same line as compare's `jsonInput`). The harness and its logs are under "Harness" below.
+
+## Headline
+
+| jsonbench parse step, one pass over all lines | median of 7 (ms) |
+|---|---|
+| lsc, `--target node --main` | **767** (750 to 778) |
+| `JSON.parse`, same node, first pass | 90 (70 to 99, 3 processes) |
+| `JSON.parse`, warm passes | 57.3 (57.3 to 57.8, 3 processes) |
+| lsc native, same host | 37 |
+
+So **ours / JSON.parse = 8.5x (first pass), 13x (warm)**. Parse and write: 2,216 ms against 92 for `JSON.parse` plus `JSON.stringify` (24x, but different work). Native lsc is 20x faster than the node build and 1.5x faster than node's own `JSON.parse`.
+
+## 1. What the parse loop becomes in JS
+
+- **Ints are BigInt.** An `int` parameter, return value or struct field is a `bigint`. Only a `let` local the checker bounds within ±2^53 becomes a `number` (compiler/lsc2/js_int_locals.lsc:1-16; the rule is `safe()` at js_gen.lsc:623-634 with `jsIntRepr` at js_gen.lsc:8015 and `jsFitsNumber` at js.lsc:139-148). In `jsonTape`, `at` (`JsonAt = int in 0..int.max`, parse.lsc:56) and all of `top*`, `depth`, `tag` and `key_end` are BigInts. The byte loops' `value_end` and `number_end` are numbers. Each token converts between the two (`$BigInt(...)`, `$Number(...)`).
+- **Each `JsonNode` is 9 BigInts in a `$Struct`** (a private-field brand, jsgen-runtime.js:323), so a node allocates up to 9 BigInts. GC is 13% of the profile.
+- **`.add(k, wrap)`** lowers to `$bigAsIntN(64, …)` (js_gen.lsc:4214-4221). lib/json uses `wrap` on purpose for native, so those steps stay BigInt.
+- **Every byte read is a call chain.** `bytes[i]` was `$bytesAt` when this was measured; a build that ships now reads the typed array directly (js_gen.lsc `indexRead`), and a test or `--dev` build keeps `$bytesAt`. `$bytesAt` calls `$bytesGet`, then `$bytesRecord` (a private-field `in` check), then `$bytesFits` (a `typeof` check and a bigint-to-number conversion), then reads `rec.buf.u8[at]` (jsgen-runtime-bytes.js:450-485). That is 3 to 4 calls a byte, even where the checker proved `i < n`. `u32Le` goes through `$bytesReadInt` (jsgen-runtime-bytes.js:648). The bounds checks are not elided.
+- **Strings are UTF-16, offsets are UTF-8.** `text.bytes()` runs TextEncoder on every parse (`$stringBytes`, jsgen-runtime-bytes.js:200; a line is over the 64-unit hand path). Measured with decomp (Harness item 4): 80 to 120 ms of its 736 ms parse. `compact()` is the identity on JS (js_gen.lsc:4336). Reading a key or raw text afterwards is `$strSlice`, which calls `$unitIndex` to walk byte offsets back to UTF-16 (jsgen-runtime-strings.js:112, 203). That is why parse plus keys plus raw costs 1,246 ms against 736 for parse alone.
+- **`Doc(nodes: nodes)` copies the whole node list** through `$listCopy` (js_gen.lsc:787, `copyValue`).
+- **Profile** (whole jsonbench run, 3,685 ms): `jsonTape` self 19%, GC 13%, byte reads (`$bytesFits`, `$bytesGet`, `recordOf`, `$bytesReadInt`) about 16%, TextEncoder 6.5%, `$listCopy` 4.4%, `$bytesMake` 4.4%.
+
+## 2. Is the BigInt representation the cost? Yes
+
+I wrote a hand JS tape scanner with the same validation, the same 9 fields a node and byte offsets kept as it goes (jstape.mjs; no TextEncoder). Median of 7:
+
+| layout | parse (ms) | vs JSON.parse |
+|---|---|---|
+| plain objects of numbers | **73** (first pass 110) | 1.3x |
+| the same objects with BigInt fields (as lsc builds them) | 340 to 600 | 6 to 10x |
+| `JSON.parse` | 57 to 58 | 1x |
+
+One lib-only change does not get us there. Variant B (scratch, not for landing) typed `JsonAt`, the tape fields and the scanner indexes as `int in 0..2^53-1`. `lsc test lib/json` passed on native and node, and the outputs were identical. It made node **slower**: 1,007 ms against 791. A range-typed alias still crosses function and field boundaries as a BigInt, and the extra `jsonAt` clamps added conversions. Native was unchanged (38 against 40 ms, the medians of run 3's alternating rounds).
+
+The idiom that works is lsc/regex's: `int32` everywhere hot (docs/l2-regex.md item 5). For lib/json that means rewriting about 120 field reads across doc, location, typed and writer (variant C stopped there).
+
+## 3. Could lib/json use the host's JSON.parse? Not for `Doc`
+
+JSON.parse loses things our decoding needs:
+
+- **Spans and raw text.** `Doc` is a tape of byte spans. `doc.text(i)` (jsonbench writes it for every member), `doc.at(i)`, key spans, `jsonRawFits` and error paths all need offsets. JSON.parse gives none. Re-serialising does not restore the source: `-12.50` becomes `-12.5`, escapes change, and big ints lose digits.
+- **Duplicate keys.** JSON.parse keeps the last value silently. `parseStrict` and typed decode's `jsonRepeatedKeys` (parse.lsc:707; typed.lsc:686) need every repeat.
+- **Big ints and precision.** `getInt` reads int64 digits exactly; JSON.parse gives a double, wrong above 2^53. The reviver's `context.source` restores primitives' text but costs 400 ms, 7x plain JSON.parse, and gives no container offsets.
+- **Errors.** V8's message and UTF-16 position differ from ours and vary by V8 version. There is no path and no 512 depth limit. This is fixable: on failure, rerun our parser for the exact error.
+- **UTF-8 validation.** Unchanged. A JS string is already decoded, and `parseBytes` validates in LightScript first. JSON.parse does accept lone-surrogate escapes (`"\ud800"`), which we reject.
+
+**How a JS-only path would be selected.** Twin files (`parse.js.lsc` beside `parse.native.lsc`, chosen by `buildsFor`, targets.lsc:156-175; lib/wasm/cost.js.lsc is an example) choose the code. But a `.js.lsc` file cannot call a JS global: `js.Value` exists only at a library's export boundary (js.lsc:1575, 1872), and `@extern` is only for runtime units: catalog.lsc refuses it in a program or library on every target (runtime_check.lsc:536-540, 672-673; catalog.lsc:1510-1515). So it needs an **intrinsic**: a built-in that the JS backend lowers to a carried runtime helper, as string methods are (js_gen.lsc:4290-4340), and native lowers to the LightScript code.
+
+**Estimated speedup:**
+
+- JSON.parse feeding a BigInt-field `Doc`: at most 1.3 to 2x. Building the nodes alone costs 270 to 500 ms.
+- A **JS tape intrinsic** (jstape.mjs's scanner, the same messages and offsets) with number-represented nodes: parse 767 to about 80 to 110 ms, **7 to 10x**, about 1.5x JSON.parse. With today's BigInt fields: only 1.3 to 2.2x.
+
+## Recommendation
+
+1. Don't route `Doc` through JSON.parse. It breaks raw text, duplicate keys, int64 and errors, and the node building that remains eats most of the gain. At most, use it as a fast path for typed `decode<T>` when T has no int64 fields and no repeat check, falling back to our parser on any error. That is narrow; I would skip it.
+2. Biggest lever, compiler-wide: **number-represented tape**. Either let range types that fit 2^53 (or `int32` fields) cross params, returns and fields as `number`, or rewrite lib/json's tape to `int32` as lsc/regex did. Upper bound from the prototype: about 5 to 8x on parse.
+3. Cheap compiler wins for every program on JS:
+   - Lower a proven-in-bounds `bytes[i]` to a hoisted `u8[i]` (js_gen.lsc:5507).
+   - Skip `$listCopy` when a `mut` local is moved into a returned struct.
+   - Expected 20 to 30% of parse between them (estimate).
+4. If the lead wants the most on node soon: a `jsonTape` intrinsic in the carried runtime that scans the UTF-16 string directly (this also drops the TextEncoder pass). It is gated on item 2's number fields for most of its gain.
+
+Unverified: everything in item 3 and the intrinsic figures are estimates from the prototype, not from lsc builds. No bench host was used (one busy CI host only, but ratios same-session).
+
+## Decisions (Nov 24)
+
+The decisions on this read:
+
+1. **No `JSON.parse` for `Doc`,** including the narrow typed-decode fast path in Recommendation item 1. Recorded here so it isn't proposed again.
+2. **Number-represented ints** (range types that fit 2^53, or `int32`, kept as `number` across params, returns and fields): a separate decision later, not now. Don't start a lib/json `int32` rewrite.
+3. **Two cheap JS-backend wins are approved,** as separate PRs, each with a JS-target jsonbench before and after and the node test suite, and program output byte-identical on both targets:
+   - (a) a proven-in-bounds `bytes[i]` becomes a direct read of the backing `Uint8Array`, hoisted out of loops where it is loop-invariant;
+   - (b) skip `$listCopy` when a `mut` local list moves into a returned struct (it is dead after the move).
+4. **The `jsonTape` intrinsic waits for item 2.** Item 2 is built, and the intrinsic is not planned: JS jsonbench work stopped on Nov 24.
+
+## Harness
+
+Each run was one job on an isolated CI build host, from a scratch commit of main 5e62571e1b6 that carried the harness; the scratch commit was never pushed. What is committed:
+
+- [js-json-parse/run1.log](js-json-parse/run1.log), [run2.log](js-json-parse/run2.log) and [run3.log](js-json-parse/run3.log): the three runs' output as the job brought it back, with host, lane and private tool names replaced.
+- [js-json-parse/decomp/main.lsc.txt](js-json-parse/decomp/main.lsc.txt): item 4's program, kept as a reference, as `lsc fmt` writes it (that changed only its layout). It is a `.txt` so no check takes it for one of the tree's programs: it does not build here (its `json` is the extracted package below), and as `main.lsc` it was the one file `lsc fix --write-baseline flag-catch --check` could not measure; copy it to `main.lsc` beside that package to build it. It was built as a package whose `package.lsc` gave it one path dependency, `json`, on main's `lib/json` at 5e62571e1b6 extracted beside it, with capabilities `args`, `fs`, `clock` and `log`: `lsc build --target node --main . -o decomp.mjs` in its folder. Its manifest and lock are not committed, as a package under docs/ would be locked and checked with the repository's own.
+- [js-json-parse/variant-b.patch](js-json-parse/variant-b.patch): variant B (section 2) against that `lib/json`.
+- [bench/js-json-parse/jp.mjs](../../bench/js-json-parse/jp.mjs) and [jstape.mjs](../../bench/js-json-parse/jstape.mjs): the JS baselines, kept under bench/ with the other code LightScript is measured against.
+
+The three driver scripts were shell and the input generator Python, which this repo does not commit, so here is what each did:
+
+1. **Input.** jsonbench's line, the same as compare's `jsonInput`, written 86,751 times, one a line (10 MiB): `{"id":<i>,"nested":[[1,2],{"ok":true,"nil":null}],"text":"line\nquote\"slash\\ café 😀","value":-12.5,"small":1e-7}` for `i` from 0.
+2. **Run 1** ([run1.log](js-json-parse/run1.log)). `lsc build --target node --main lib/json/tests/benchmark -o jb.mjs` and `lsc build lib/json/tests/benchmark -o jb-native`, with the host's lsc 77d5f764 and `LSC_DIAGNOSTICS_LOG=off`. Then 7 rounds of `node jb.mjs in.jsonl o-node.jsonl` and `./jb-native in.jsonl o-native.jsonl`, each round's `parse_ms` and `parse_write_ms` with the host's load; a `cmp` of the two outputs; `node jp.mjs in.jsonl 7` three times; `node decomp.mjs in.jsonl 5` (decomp built as jsonbench was); and one `node --cpu-prof jb.mjs ...` profile, summed by self time per function.
+3. **jp.mjs** `<in> <reps>` times `JSON.parse`, `JSON.parse` plus `JSON.stringify`, `TextEncoder` alone and `JSON.parse` with a reviver reading `context.source`, each over all lines, first pass and the median of the warm passes, in one node process.
+4. **decomp** ([main.lsc.txt](js-json-parse/decomp/main.lsc.txt)), built for node, times one pass of each step separately: `line.bytes()`, `line.compact()`, `json.parse`, parse plus every key and raw member text, and parse plus `getInt("id")` (section 1's 80 to 120 ms and 1,246 ms).
+5. **Run 2** ([run2.log](js-json-parse/run2.log)). `node jstape.mjs in.jsonl 7` three times, then three jsonbench runs. jstape.mjs is section 2's prototype: a hand JS tape scanner over the UTF-16 string, keeping UTF-8 byte offsets as it goes, with jsonTape's validation (strings, escapes, control bytes, numbers, literals, nesting) and 9 fields a node, in three layouts (objects of numbers, objects of BigInts, one `Int32Array`).
+6. **Run 3** ([run3.log](js-json-parse/run3.log)). Variant B built for node and natively; `lsc test lib/json` and `lsc test --target node lib/json` on it; 7 rounds alternating main's and variant B's jsonbench on each target; a `cmp` of all four outputs; one profile of variant B on node.

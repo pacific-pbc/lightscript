@@ -1,0 +1,662 @@
+// `lsc fix --fluent [--check] <source>...`: the opt-in rewrites of hand-written loops onto the List
+// helpers, as `--prod` makes its opt-in rewrite. It checks the program as
+// `lsc check --dev --lib` does, finds each place a rule of `flRules`
+// matches (fix_fluent_rules.lsc), checks the program again with every
+// rewrite, and drops each rewrite that does not check the same: one that
+// brings an error or a warning, changes the rewritten binding's type, or
+// whose call does not reach the built-in method. A rewrite keeps the type
+// its declaration writes, as in `out: List<String> = xs.map(...)`, where
+// the program checks the same only with it.
+//
+// It makes only the fluent rewrites, not plain `lsc fix`'s, so plain
+// `lsc fix` and `lsc fix --check` are as they were. With `--check` it
+// writes nothing, prints a note for each place it would rewrite and each
+// place it leaves, with the condition that place fails, and exits 3 only
+// when it would rewrite one, so a CI check that runs it goes green once
+// every rewrite is made.
+
+// How `lsc fix --fluent` checks the program again with its rewrites:
+// `mode` is "lone" for one file checked alone, "unlinked" for the files of
+// one module checked with no link, and "linked" for a program of modules;
+// `dir` is the root package's folder, `set` its package set, and `loaded`
+// the program as the loader read it.
+struct FlBase:
+  mode: str
+  path: str
+  dir: str
+  set: PackageSet | null
+  loaded: Loaded | null
+  overrides: OverrideList
+  target: str
+
+// A check of the program with rewrites: the program the checker read, its
+// types, and its files where it has several.
+struct FlChecked:
+  program: Program
+  typed: Typed
+  loaded: Loaded | null
+
+// What a check of some rewrites found: whether they all hold, and else the
+// index of the rewrite to drop (-1 where no one rewrite is to blame) and
+// why.
+struct FlVerdict:
+  ok: bool
+  culprit: int
+  reason: str
+
+// `lsc fix --fluent`, for `fixTool` (fix.lsc): `given` is the command's
+// words, as the log names them, `paths` its sources, `deps` its `--dep`
+// folders and `target` the target the program is checked for.
+fn fluentTool[args, clock, env, fs.read, fs.write, log, task](
+  given: List<str>
+  paths: List<str>
+  deps: List<(str, str)>
+  target: str
+  check: bool
+  exit_changed: bool
+  mut notes: DiagNotes
+) -> int in 0..255:
+  path = paths.get(0) ?: ""
+  mut cache = noCheckCache()
+  now notes.compile_trace = compileBegin(notes.compile_root, "fix_check")
+  now notes.compile_cache = "off"
+  checked <= checkedFor(paths, false, [], [], true, deps, false, target, mut cache)
+  // Later rewrite/write outcomes are not this original compiler result.
+  if checked is null:
+    now notes.compile_result = "stands_aside"
+  elif checked is CheckedSource:
+    now notes.compile_result = "success"
+  else:
+    now notes.compile_result = "error"
+  if checked is null: return standsAside()
+  if checked is IoError:
+    message <= unreadable(path, checked)
+    return await noted(mut notes, message, false)
+  if checked is CompileError:
+    _ <= log.err(
+      "lsc fix --fluent: the program does not check, so it rewrites no loop: fix the error below, then run it again"
+    )
+    now notes.fix_command = fixCommandOf(deps, paths, target: target)
+    fluent_dep_folders <= fixDepFolders(paths, deps)
+    now notes.fix_dep_dirs = fluent_dep_folders
+    now notes.fix_roots = paths
+    return await noted(mut notes, checked.message, true)
+  found = checked
+  // The program's files, its own read as they are on disk, and the nodes
+  // of its own modules: the root package's, which the rules may rewrite.
+  mut files: List<FlFile> = []
+  mut owned: List<(int, int)> = []
+  program = found.program
+  if loaded := found.loaded:
+    texts = fxFileTexts(loaded)
+    let at = 0
+    for unit in loaded.units:
+      for file in unit.files:
+        let own = unit.package == ""
+        let text = texts.get(at) ?: ""
+        if own:
+          read <= fs.readTextStrict(file)
+          if read is str: now text = read else: now own = false
+        now files.push(flFile(file, text, own))
+        now at = at.add(1, saturate)
+    if program.module_bases.length() == 0:
+      now owned.push((0, program.nodes.length()))
+    else:
+      let index = 0
+      for unit in loaded.units:
+        if unit.package == "":
+          from = program.module_bases.get(index) ?: 0
+          to = program.module_bases.get(index.add(1, saturate)) ?: program.linked_nodes
+          now owned.push((from, if to < program.linked_nodes: to else: program.linked_nodes))
+        now index = index.add(1, saturate)
+  else:
+    read <= fs.readTextStrict(path)
+    text = if read is str: read else: found.source
+    now files.push(flFile(path, text, true))
+    now owned.push((0, program.nodes.length()))
+  tree = flTree(program, found.typed, files, found.loaded)
+  scanned = flScan(tree, owned)
+  // Each rewrite, checked again with the others.
+  mut rewrites: List<FlPlace> = []
+  for place in scanned:
+    if place.reason == "": now rewrites.push(place)
+  let places = scanned
+  if rewrites.length() > 0:
+    base <= flBase(paths, deps, target, found)
+    let texts: List<str> = []
+    if loaded := found.loaded: now texts = fxFileTexts(loaded) else: now texts = [found.source]
+    let mut settled: List<FlPlace> = []
+    if base is str:
+      for place in rewrites:
+        now settled.push(FlPlace(...place, reason: base, edit: null))
+    else:
+      before = flWarnings(program, found.typed)
+      kept <= flSettle(base, texts, rewrites, before, notes.compile_root)
+      now settled = kept
+    mut merged: List<FlPlace> = []
+    for place in scanned:
+      if place.reason != "":
+        now merged.push(place)
+        continue
+      for done in settled:
+        if done.node == place.node: now merged.push(done)
+    now places = merged
+  if check:
+    await flPrintNotes(files, places)
+    await flPrintCounts(places, true)
+    for place in places:
+      if place.reason == "": return 3
+    return 0
+  // Write each file that has rewrites, then the log and the counts.
+  // With `LSC_FIX_LOG=off` (fix_report.lsc, `fxLogOff`), as for `lsc fix`,
+  // there is no log and no project root to look for: each edit is printed.
+  log_off = fxLogOff()
+  let log_dir = ""
+  if not log_off: now log_dir <= fxLogDir(given)
+  mut report = fixReport(false, false, false, log_dir, 0, log_off)
+  let failed = false
+  let changed = false
+  // The rewrites written, which the count names as its edits: the file's
+  // diff, which `fxNoteFile` counts, can show one rewrite as several.
+  let made = 0
+  let index = 0
+  for file in files:
+    mut edits: List<FlEdit> = []
+    for place in places:
+      if place.reason == "" and place.file == index:
+        if edit := place.edit: now edits.push(edit)
+    now index = index.add(1, saturate)
+    if edits.length() == 0: continue
+    rewritten = flApplyLines(file.text, edits)
+    // A file `lsc fmt` leaves as it is stays formatted.
+    let output = rewritten
+    was = format(file.text)
+    if was is str and was == file.text:
+      formatted = format(rewritten)
+      if formatted is str: now output = formatted
+    shown = shownPath(file.path)
+    // Each rewrite's rule wrote its lines of the file as read; the format
+    // after them is no rule's, so the log names each rule on the edits it
+    // wrote.
+    mut rules = FixRules(...fixRules([]), track: true)
+    now rules.atFiles([(shown, file.text)])
+    for place in places:
+      if place.reason != "" or place.file != index.sub(1, saturate): continue
+      written = place.edit ?: continue
+      let line = written.first
+      while line <= written.last:
+        now rules.spotAt(place.rule, shown, line)
+        now line = line.add(1, saturate)
+    now rules.atFiles([(shown, rewritten)])
+    fxKeepRuleNotes(mut report, mut rules)
+    replaced <= fxReplaceFile(report, file.path, output)
+    if failure := replaced:
+      _ <= log.err(f'lsc fix --fluent: ${failure}')
+      now failed = true
+      continue
+    await fxNoteFile(mut report, shown, "fixed", file.text, output, true, false)
+    now made = made.add(edits.length(), saturate)
+    now changed = true
+  now report.edits = made
+  mut summary: List<str> = []
+  for rule in flRules():
+    let count = 0
+    for place in places:
+      if place.rule == rule.name and place.reason == "": now count = count.add(1, saturate)
+    if count > 0:
+      now summary.push(f'lsc fix: ${rule.name} at ${fxPlural(count, "place")}: ${rule.summary}')
+  await fxFinishWith(report, given, deps, summary)
+  await flPrintCounts(places, false)
+  if failed: return 1
+  if changed and exit_changed: return 3
+  0
+
+// The note of each place, in the order of its file and line, as `lsc fix
+// --fluent --check` prints them.
+fn flPrintNotes[log](files: List<FlFile>, places: List<FlPlace>) -> null:
+  mut keys: List<int> = []
+  let i = 0
+  for place in places:
+    at = place.file.mul(10000000, saturate).add(place.line, saturate)
+    now keys.push(at.mul(100000, saturate).add(i, saturate))
+    now i = i.add(1, saturate)
+  for key in keys.sorted():
+    place = places.get(key % 100000) ?: continue
+    file = files.get(place.file) ?: continue
+    shown = shownPath(file.path)
+    if place.reason == "":
+      _ <= log.err(f'${shown}:${place.line}: note: this loop could be `${place.call}`')
+    else:
+      _ <= log.err(
+        f'${shown}:${place.line}: note: this loop could be `${place.call}` but ${place.reason}'
+      )
+  null
+
+// The counts by rule: the places it rewrote, or would, and the places it
+// found but left.
+fn flPrintCounts[log](places: List<FlPlace>, check: bool) -> null:
+  let any_left = false
+  for rule in flRules():
+    let rewritten = 0
+    let left = 0
+    for place in places:
+      if place.rule != rule.name: continue
+      if place.reason == "":
+        now rewritten = rewritten.add(1, saturate)
+      else:
+        now left = left.add(1, saturate)
+    if left > 0: now any_left = true
+    made = if check: "would be rewritten" else: "rewritten"
+    _ <= log.err(f'lsc fix --fluent: ${rule.name}: ${rewritten} ${made}, ${left} left')
+  if any_left and not check:
+    _ <= log.err("lsc fix --fluent: `lsc fix --fluent --check` names each place it left and why")
+  null
+
+// The program's warnings, as `lsc check` gives them: the gpu subset's, the
+// naming ones and the unused capabilities'.
+fn flWarnings(program: Program, typed: Typed) -> List<Diagnostic>:
+  mut out = gpuWarnings(program, typed)
+  for w in typed.naming ?: namingWarnings(program, typed):
+    now out.push(w)
+  for w in typed.unused_capabilities:
+    now out.push(w)
+  for w in coalesceWarningsOf(program, typed):
+    now out.push(w)
+  out
+
+// How to check the program `found` again, which `paths` named: its root
+// folder and package set as the loader settled them; a String where lsc2
+// cannot load it again.
+fn flBase[args, env, fs.read, log, task](
+  paths: List<str>
+  deps: List<(str, str)>
+  target: str
+  found: CheckedSource
+) -> FlBase | str:
+  path = paths.get(0) ?: ""
+  loaded = found.loaded
+  if loaded is null:
+    overrides <= readOverrides(path)
+    return FlBase(
+      mode: "lone"
+      path: path
+      dir: parentDir(path)
+      set: null
+      loaded: null
+      overrides: overrides
+      target: target
+    )
+  mode = if found.linked is null: "unlinked" else: "linked"
+  if paths.length() == 1:
+    directory <= linkedDirectory(path)
+    if not directory:
+      overrides <= readOverrides(path)
+      return FlBase(
+        mode: mode
+        path: path
+        dir: parentDir(path)
+        set: null
+        loaded: loaded
+        overrides: overrides
+        target: target
+      )
+    again <= loadDirectoryFor(path, deps, false, target, true)
+    if again is LoadedDirectory:
+      overrides <= readOverridesIn(path)
+      return FlBase(
+        mode: mode
+        path: path
+        dir: path
+        set: again.set
+        loaded: loaded
+        overrides: overrides
+        target: target
+      )
+    return "`lsc fix` could not load the program again to check it with the rewrite"
+  again <= loadSourcesFor(paths, deps, false, false, target, true)
+  if again is LoadedDirectory:
+    overrides <= readOverridesIn(again.root)
+    return FlBase(
+      mode: mode
+      path: path
+      dir: again.root
+      set: again.set
+      loaded: loaded
+      overrides: overrides
+      target: target
+    )
+  "`lsc fix` could not load the program again to check it with the rewrite"
+
+// The program of `base` checked again with each file's text in `texts`, in
+// the order of its files: the checked program, its error, or why lsc2
+// cannot check it so.
+fn flCheck[args, fs.read, task, env](
+  base: FlBase
+  texts: List<str>
+) -> FlChecked | Diagnostic | str:
+  if base.mode == "lone":
+    parsed = syntax(texts.get(0) ?: "")
+    if parsed is Diagnostic: return parsed
+    program = Program(
+      ...parsed
+      prod: false
+      stamps: []
+      target: base.target
+      files: [base.path]
+      file_starts: [1]
+    )
+    if program.imports.length() > 0 or hiddenModules([program]).length() > 0 or linksAlone(program):
+      return "lsc would link the program another way"
+    ruled = testFileRules(program, [shownPath(base.path)], [1])
+    if ruled is Diagnostic: return ruled
+    typed <= typeCheckFor(program, base.overrides, true, "on")
+    if typed is Diagnostic: return typed
+    return FlChecked(program: program, typed: typed, loaded: null)
+  original = base.loaded ?: return "`lsc fix` lost the program's files"
+  loaded = fxWithTexts(original, texts)
+  parsed = syntax((loaded.units.get(0) ?: noModuleUnit()).text)
+  if parsed is Diagnostic: return parsed
+  program = Program(
+    ...parsed
+    prod: false
+    stamps: []
+    target: base.target
+    files: loaded.files
+    file_starts: loaded.starts
+  )
+  if base.mode == "unlinked":
+    if (
+      program.imports.length() > 0
+      or hiddenModules([program]).length() > 0
+      or linksAlone(program)
+      or linksBare(program, loaded.files.length())
+    ):
+      return "lsc would link the program another way"
+    ruled = testFileRules(program, loaded.files, loaded.starts)
+    if ruled is Diagnostic: return ruled
+    typed <= typeCheckFor(program, base.overrides, true, "on")
+    if typed is Diagnostic: return typed
+    return FlChecked(program: program, typed: typed, loaded: loaded)
+  ruled = testFileRules(program, loaded.files, loaded.starts)
+  if ruled is Diagnostic: return ruled
+  linking <= linkLoaded(base.dir, loaded, program, base.set)
+  if linking is Diagnostic:
+    if isAside(linking): return linking.message
+    return linking
+  if linking is CompileError: return linking.message
+  root = linking
+  typed <= checkLinkedRoot(loaded, root, program, base.set, true)
+  if typed is CompileError: return typed.message
+  if typed is Diagnostic:
+    if isAside(typed): return typed.message
+    return typed
+  FlChecked(program: root.linked.program, typed: typed, loaded: loaded)
+
+// `text` with each of `edits`, which hold apart, made: each replaces whole
+// lines.
+fn flApplyLines(text: str, edits: List<FlEdit>) -> str:
+  lines = fxInclusiveLines(text)
+  mut keys: List<int> = []
+  let i = 0
+  for edit in edits:
+    now keys.push(edit.first.mul(100000, saturate).add(i, saturate))
+    now i = i.add(1, saturate)
+  let out = ""
+  let line = 1
+  for key in keys.sorted():
+    edit = edits.get(key % 100000) ?: continue
+    while line < edit.first:
+      now out = out + (lines.get(line.sub(1, saturate)) ?: "")
+      now line = line.add(1, saturate)
+    let added = edit.lines
+    last = lines.get(edit.last.sub(1, saturate)) ?: "\n"
+    if not last.endsWith("\n") and added.endsWith("\n"):
+      now added = added.slice(0, added.length().sub(1, saturate)) ?: added
+    now out = out + added
+    now line = edit.last.add(1, saturate)
+  while line <= lines.length():
+    now out = out + (lines.get(line.sub(1, saturate)) ?: "")
+    now line = line.add(1, saturate)
+  out
+
+// The line breaks in `text`.
+fn flBreaks(text: str) -> int:
+  text.split("\n").length().sub(1, saturate)
+
+// `rewrites`, each dropped with why where the program does not check the
+// same with it: checked all at once, then without each rewrite an error
+// or a new warning is in, then one by one where none is to blame. A
+// rewrite that does not check is tried once more with its edit that keeps
+// the type its declaration writes (`FlPlace.typed`), where it has one, so
+// that type is dropped only where the call's own type is the same.
+fn flSettle[args, clock, env, fs.read, fs.write, task](
+  base: FlBase
+  texts: List<str>
+  rewrites: List<FlPlace>
+  before: List<Diagnostic>
+  compile_root: str = ""
+) -> List<FlPlace>:
+  // Rewrites whose lines meet another's are left.
+  let mut reasons: List<str> = []
+  for place in rewrites:
+    let reason = "has no edit"
+    if edit := place.edit:
+      now reason = ""
+      for other in rewrites:
+        if other.node == place.node: continue
+        theirs = other.edit ?: continue
+        meets = theirs.file == edit.file and theirs.first <= edit.last and edit.first <= theirs.last
+        if meets and other.node < place.node: now reason = "meets another rewrite's lines"
+    now reasons.push(reason)
+  // Each round drops a rewrite or makes one keep its written type.
+  let current = rewrites
+  let rounds = 0
+  while rounds <= rewrites.length().mul(2, saturate):
+    now rounds = rounds.add(1, saturate)
+    mut trying: List<int> = []
+    let i = 0
+    for reason in reasons:
+      if reason == "": now trying.push(i)
+      now i = i.add(1, saturate)
+    if trying.length() == 0: break
+    verdict <= flTry(base, texts, current, trying, before, compile_root)
+    if verdict.ok: break
+    if verdict.culprit >= 0:
+      at = trying.get(verdict.culprit) ?: break
+      if retyped := flRetyped(current, at):
+        now current = retyped
+        continue
+      now reasons = flWith(reasons, at, verdict.reason)
+      continue
+    // No one rewrite is to blame: keep each that checks with those kept.
+    mut kept: List<int> = []
+    for one in trying:
+      mut with_one = kept
+      now with_one.push(one)
+      alone <= flTry(base, texts, current, with_one, before, compile_root)
+      if alone.ok:
+        now kept.push(one)
+        continue
+      if retyped := flRetyped(current, one):
+        again <= flTry(base, texts, retyped, with_one, before, compile_root)
+        if again.ok:
+          now current = retyped
+          now kept.push(one)
+          continue
+        now reasons = flWith(reasons, one, again.reason)
+        continue
+      now reasons = flWith(reasons, one, alone.reason)
+    break
+  mut out: List<FlPlace> = []
+  let j = 0
+  for place in current:
+    reason = reasons.get(j) ?: ""
+    now j = j.add(1, saturate)
+    if reason == "":
+      now out.push(place)
+    else:
+      now out.push(FlPlace(...place, reason: reason, edit: null))
+  out
+
+// `places` with place `at` making the edit that keeps the type its
+// declaration writes, or null where it has none.
+fn flRetyped(places: List<FlPlace>, at: int) -> List<FlPlace> | null:
+  place = places.get(at) ?: return null
+  typed = place.typed ?: return null
+  mut out: List<FlPlace> = []
+  let i = 0
+  for p in places:
+    now out.push(if i == at: FlPlace(...p, edit: typed, typed: null) else: p)
+    now i = i.add(1, saturate)
+  out
+
+// `texts` with `text` at `at`.
+fn flWith(texts: List<str>, at: int, text: str) -> List<str>:
+  mut out: List<str> = []
+  let i = 0
+  for t in texts:
+    now out.push(if i == at: text else: t)
+    now i = i.add(1, saturate)
+  out
+
+// The rewrites `chosen` (indexes into `rewrites`) checked together, as
+// `flSettle` checks them.
+fn flTry[args, clock, env, fs.read, fs.write, task](
+  base: FlBase
+  texts: List<str>
+  rewrites: List<FlPlace>
+  chosen: List<int>
+  before: List<Diagnostic>
+  compile_root: str = ""
+) -> FlVerdict:
+  // Each file's text with its rewrites, and where each rewrite's lines are
+  // once they are all made.
+  mut new_texts: List<str> = []
+  let file = 0
+  for text in texts:
+    mut edits: List<FlEdit> = []
+    for i in chosen:
+      place = rewrites.get(i) ?: continue
+      if edit := place.edit:
+        if edit.file == file: now edits.push(edit)
+    now new_texts.push(if edits.length() > 0: flApplyLines(text, edits) else: text)
+    now file = file.add(1, saturate)
+  // Each file's first line in the program's text once rewritten.
+  mut starts: List<int> = []
+  let next_line = 1
+  for text in new_texts:
+    now starts.push(next_line)
+    now next_line = next_line.add(sourceLines(text), saturate)
+  mut spans: List<(int, int)> = []
+  for i in chosen:
+    place = rewrites.get(i) ?: continue
+    edit = place.edit ?: continue
+    let shift = 0
+    for j in chosen:
+      other = rewrites.get(j) ?: continue
+      if theirs := other.edit:
+        if theirs.file == edit.file and theirs.first < edit.first:
+          grown = flBreaks(
+            theirs.lines
+          ).sub(theirs.last.sub(theirs.first, saturate).add(1, saturate), saturate)
+          now shift = shift.add(grown, saturate)
+    first = edit.first.add(shift, saturate)
+    last = first.add(flBreaks(edit.lines), saturate).sub(1, saturate)
+    start = if base.mode == "lone": 1 else: starts.get(edit.file) ?: 1
+    now spans.push(
+      (start.add(first, saturate).sub(1, saturate), start.add(last, saturate).sub(1, saturate))
+    )
+  // Each candidate source group is submitted separately. Rejected edits
+  // emit no diagnostics rows, so their ledger count is zero even where
+  // the checker refused them; the original check owns printed errors.
+  compile_trace = compileBegin(compile_root, "fix_recheck")
+  checked <= flCheck(base, new_texts)
+  let compile_result = "error"
+  if checked is FlChecked:
+    now compile_result = "success"
+  elif checked is Diagnostic and isAside(checked):
+    now compile_result = "stands_aside"
+  await compileFinish(compile_trace, "off", compile_result, 0)
+  if checked is str:
+    return FlVerdict(ok: false, culprit: -1, reason: f'does not check once rewritten: ${checked}')
+  if checked is Diagnostic:
+    message = checked.message.split("\n").get(0) ?: checked.message
+    return FlVerdict(
+      ok: false
+      culprit: flSpanAt(spans, checked.line)
+      reason: f'does not check once rewritten: ${message}'
+    )
+  // Each rewritten binding keeps its type, and each call reaches the
+  // built-in method.
+  mut declared = Map<str, int>()
+  let id = 0
+  for n in checked.program.nodes:
+    if n.kind == "decl": now declared[f'${n.text}@${n.line}'] = id
+    now id = id.add(1, saturate)
+  mut by_node = Map<int, int>()
+  for binding, info in checked.typed.locals:
+    now by_node[info.node] = binding
+  let k = 0
+  for i in chosen:
+    place = rewrites.get(i) ?: continue
+    edit = place.edit ?: continue
+    (first, last) = spans.get(k) ?: (0, 0)
+    now k = k.add(1, saturate)
+    let decl = -1
+    let line = first
+    while line <= last and decl < 0:
+      now decl = declared.get(f'${edit.name}@${line}') ?: -1
+      now line = line.add(1, saturate)
+    if decl < 0:
+      return FlVerdict(
+        ok: false
+        culprit: k.sub(1, saturate)
+        reason: "is not where `lsc fix` wrote it once rewritten"
+      )
+    call = (checked.program.nodes.get(decl) ?: noNode()).kids.get(1) ?: -1
+    resolved = checked.typed.methods.get(call) ?: ""
+    want = if edit.helper == "flatMap":
+      "FlatMap"
+    elif edit.helper == "map":
+      "Map"
+    else:
+      "ListPickBy|" + edit.helper
+    if resolved != want:
+      return FlVerdict(
+        ok: false
+        culprit: k.sub(1, saturate)
+        reason: f'would call a `${edit.helper}` other than the built-in method'
+      )
+    binding = by_node.get(decl) ?: -1
+    info = checked.typed.locals.get(binding) ?: continue
+    now_type = checked.typed.env.text(info.declared)
+    if now_type != place.shown_type:
+      return FlVerdict(
+        ok: false
+        culprit: k.sub(1, saturate)
+        reason: f'would make `${edit.name}` a `${now_type}`, not a `${place.shown_type}`'
+      )
+  // No new warning.
+  mut counts = Map<str, int>()
+  for w in before:
+    now counts[w.message] = (counts.get(w.message) ?: 0).add(1, saturate)
+  for w in flWarnings(checked.program, checked.typed):
+    have = counts.get(w.message) ?: 0
+    if have > 0:
+      now counts[w.message] = have.sub(1, saturate)
+      continue
+    return FlVerdict(
+      ok: false
+      culprit: flSpanAt(spans, w.line)
+      reason: f'brings a new warning once rewritten: ${w.message}'
+    )
+  FlVerdict(ok: true, culprit: -1, reason: "")
+
+// The index of the span of `spans` that holds line `line`, or -1.
+fn flSpanAt(spans: List<(int, int)>, line: int) -> int:
+  let i = 0
+  for span in spans:
+    (first, last) = span
+    if line >= first and line <= last: return i
+    now i = i.add(1, saturate)
+  -1

@@ -1,0 +1,449 @@
+// crypto: the native `crypto` namespace (docs/l8-tls.md, "The `crypto`
+// namespace"): the primitives whose secrets need code that runs in
+// constant time, which a package cannot write (docs/l8-tls.md, "Constant
+// time", option B). This file holds the boundary and the entries;
+// runtime/crypto-x25519.lsc holds X25519 (RFC 7748),
+// runtime/crypto-chacha20.lsc ChaCha20-Poly1305 (RFC 8439),
+// runtime/crypto-aes.lsc AES-128-GCM (FIPS 197, NIST SP 800-38D), and
+// AES-128-CBC, AES-256-CBC (SP 800-38A) and Fernet's tokens on them, and
+// runtime/crypto-p256.lsc ECDSA on P-256 with SHA-256 (FIPS 186-5, RFC
+// 6979) and ECDH on P-256 (SEC 1), and runtime/crypto-rsa.lsc RSASSA-PKCS1-v1_5 with SHA-256 (RFC
+// 8017, RS256). The unit is the six files, joined (compiler/lsc2/units.lsc),
+// and lsc2 links it beside a program that calls a `crypto` engine, whose
+// code names an `lsc_crypto_*` entry (compiler/lsc2/lower_crypto.lsc,
+// `cryptoExports`).
+//
+// The checks of lengths and the error texts run before the entries, in
+// compiler/lsc2/carried/crypto.lsc, which both targets compile: an entry meets only a key,
+// a nonce or a scalar of the right length and an algorithm it has.
+//
+// The boundary (docs/bindings.md), as runtime/ed25519.lsc keeps it:
+// 1. Each entry takes one packet, and the generated code runs it through
+//    `lsc_system_call`, on a system stack.
+// 2. No entry allocates, suspends, waits or takes a lock.
+// 3. Every input crosses by a pointer into the caller's `Bytes`, which the
+//    caller holds for the call, and the output goes to a buffer the caller
+//    made of the right length. No entry keeps a pointer after it returns.
+// 4. Each entry runs its step in a frame of its own (`@noinline`), then
+//    zeroes the 8,192 bytes below its own frame (`wipeBelow`): every
+//    secret the step derives (the clamped scalar, the ladder's points, the
+//    key stream, the one-time key, the MAC state, AES's round keys and
+//    GHASH's key and state, P-256's private key limbs, nonce, its
+//    inverse, the HMAC-DRBG state and ECDH's shared point, and RSA's DRBG state, a product's
+//    working limbs and `rsaCongruent`'s remainder) lives in the step's
+//    frames; RSA's numbers,
+//    which outgrow them, live in a workspace in the output's secret
+//    buffer, which its step zeroes (runtime/crypto-rsa.lsc, "Memory"). The
+//    wipe then zeroes each register a call may change, where the step may
+//    leave a secret: the general ones, xmm0 to xmm15 on x86_64, and on
+//    arm64 v0 to v7, v16 to v31 and the upper halves of v8 to v15, whose
+//    lower halves (d8 to d15) a call keeps. A call gives the rest back as
+//    its caller had them. lsc2, which builds the unit, reserves x18 on
+//    Linux arm64 here as everywhere. tests/compiler_lsc2_secrets.rs
+//    checks the stack and the registers after each entry, as lsc2 builds
+//    the unit, for x86_64 and arm64 (its stack probe). The caller's
+//    key and scalar `Bytes` are only read, and a `Bytes` cannot be wiped:
+//    it may be shared.
+//
+// Constant time: no step takes a branch or a memory index from a secret.
+// Each choice from a secret is a mask that passes through a volatile store
+// and load (`hiddenMask`, `hiddenMask64`), as Monocypher's `volatile` mask
+// does, so that the compiler cannot see it is 0 or -1 and turn it into a
+// branch. tests/compiler_lsc2_secrets.rs guards both: it runs every entry,
+// as lsc2 builds the unit, under Valgrind with the secrets marked
+// undefined (ctgrind, `the_units_as_lsc2_builds_them_pass_ctgrind_on_x86_64_*`),
+// which reports any branch or memory index that a secret reaches, with a
+// negative control in code that only one entry calls, for each entry
+// (`feCswap` for x25519, `chachaSeal` for seal, `aesGcmOpen` for open,
+// `pkcs7Valid` for cbc, `montMul` for p256 and `rsaSelect` for rsa); and
+// it reads `hiddenMask`
+// and `hiddenMask64` in the built program for their volatile store and
+// load (`check_mask`).
+//
+// Both targets are little-endian, so a `load(uint32)` of 4 bytes is
+// Monocypher's `load32_le`.
+
+// -b as a mask, 0 or -1, through a volatile store and load: Monocypher's
+// `volatile i32 mask = -b`, so that the compiler cannot know which of the
+// two it is and branch on it.
+fn hiddenMask(b: int) -> int32:
+  // The store below writes the slot before the load reads it.
+  cell = rt.scratch(int32, 1)
+  cell.storeVolatile(int32, int32(0).sub(b.to(int32, wrap), wrap))
+  cell.loadVolatile(int32)
+
+// -b as a 64-bit mask, as `hiddenMask`.
+fn hiddenMask64(b: uint64) -> uint64:
+  // The store below writes the slot before the load reads it.
+  cell = rt.scratch(uint64, 1)
+  cell.storeVolatile(uint64, uint64(0).sub(b, wrap))
+  cell.loadVolatile(uint64)
+
+// 1 if the 16 bytes at a and at b are equal, else 0. Every byte of both is
+// read, with no branch: Monocypher's `crypto_verify16`. The answer is
+// public: it is the verdict the entry hands back. It keeps code of its
+// own; the ctgrind run of tests/compiler_lsc2_secrets.rs checks it, as it
+// checks every step, for a branch from a secret.
+@noinline
+fn tagsEqual(a: Addr, b: Addr) -> uint64:
+  d0 = a.load(uint64).bitXor(b.load(uint64))
+  d1 = a.offset(8).load(uint64).bitXor(b.offset(8).load(uint64))
+  difference = d0.bitOr(d1)
+  half = difference.shiftRight(32).bitOr(difference.bitAnd(4294967295))
+  // half - 1 borrows from bit 32 only when half is 0.
+  half.sub(1, wrap).shiftRight(32).bitAnd(1)
+
+// ---------------------------------------------------------------------
+// The entries (item 4). An X25519 packet: the scalar, the u-coordinate,
+// the result's 32 bytes, then the verdict, an int64 word: 1 if the result
+// is not all zero. A seal or open packet: the algorithm (1 for
+// ChaCha20-Poly1305 with a 32-byte key, 2 for AES-128-GCM with a 16-byte
+// one), the key, the 12-byte nonce, the AAD and its length, the input and
+// its length, the output, then the verdict: 1 when sealed, or when the tag
+// matched. A sealed output is the input's length plus 16; an opened one,
+// the input's length less the 16-byte tag.
+
+@noinline
+fn x25519Step(packet: Addr):
+  scalar = packet.load(Addr)
+  u = packet.offset(8).load(Addr)
+  out = packet.offset(16).load(Addr)
+  // Written whole by the copy, then clamped in place.
+  e = rt.scratch(uint8, 32)
+  rt.copy(e, scalar, 32)
+  clamp(e)
+  scalarmult(out, e, u)
+  packet.offset(24).store(int, nonzero32(out))
+
+@noinline
+fn sealStep(packet: Addr):
+  algorithm = packet.load(int)
+  key = packet.offset(8).load(Addr)
+  nonce = packet.offset(16).load(Addr)
+  aad = packet.offset(24).load(Addr)
+  aad_size = packet.offset(32).load(int)
+  input = packet.offset(40).load(Addr)
+  size = packet.offset(48).load(int)
+  out = packet.offset(56).load(Addr)
+  let sealed = 0
+  // compiler/lsc2/carried/crypto.lsc checks the lengths; the step checks them again, so
+  // that no packet can run a counter past 2^32 - 1. ChaCha20-Poly1305:
+  // at most 2^38 - 64 bytes (RFC 8439, section 2.8), and as many of AAD,
+  // which no `Bytes` reaches in practice. AES-128-GCM: at most 2^36 - 32
+  // bytes of text and 2^61 - 1 of AAD (SP 800-38D, section 5.2.1.1).
+  if (
+    algorithm == 1
+    and aad_size >= 0
+    and aad_size <= 274877906880
+    and size >= 0
+    and size <= 274877906880
+  ):
+    chachaSeal(key, nonce, aad, aad_size, input, size, out)
+    now sealed = 1
+  if (
+    algorithm == 2
+    and aad_size >= 0
+    and aad_size <= 2305843009213693951
+    and size >= 0
+    and size <= 68719476704
+  ):
+    aesGcmSeal(key, nonce, aad, aad_size, input, size, out)
+    now sealed = 1
+  packet.offset(64).store(int, sealed)
+
+@noinline
+fn openStep(packet: Addr):
+  algorithm = packet.load(int)
+  key = packet.offset(8).load(Addr)
+  nonce = packet.offset(16).load(Addr)
+  aad = packet.offset(24).load(Addr)
+  aad_size = packet.offset(32).load(int)
+  input = packet.offset(40).load(Addr)
+  size = packet.offset(48).load(int).sub(16, wrap)
+  out = packet.offset(56).load(Addr)
+  let opened = 0
+  if (
+    algorithm == 1
+    and aad_size >= 0
+    and aad_size <= 274877906880
+    and size >= 0
+    and size <= 274877906880
+  ):
+    now opened = chachaOpen(key, nonce, aad, aad_size, input, size, out)
+  if (
+    algorithm == 2
+    and aad_size >= 0
+    and aad_size <= 2305843009213693951
+    and size >= 0
+    and size <= 68719476704
+  ):
+    now opened = aesGcmOpen(key, nonce, aad, aad_size, input, size, out)
+  packet.offset(64).store(int, opened)
+
+// An AES-CBC packet (runtime/crypto-aes.lsc, "CBC"): the op, the key and
+// its length, the IV, the input and its length, the output, then the
+// verdict and the output's length. Op 1 encrypts and op 2 decrypts with
+// PKCS #7's padding, under a key of 16 bytes (AES-128) or 32 (AES-256)
+// and a 16-byte IV; op 3 opens a Fernet token, its base64url decoded,
+// and op 4 seals one, with the 25-byte head (the version, the time and
+// the IV) in the IV's place, each under a 32-byte key; op 5 loads a
+// Fernet key, 32 bytes, from its 44 characters of text, the input, with
+// no key and no IV. The output is made for the longest result: the input
+// rounded down to a block and one block more for op 1, the input for op
+// 2, the input less 57 for op 3, 57 more than op 1's for op 4, and 32
+// for op 5. The verdict is 1 when the output is written: always for ops
+// 1 and 4, when the padding holds for op 2, when the tag matches and the
+// padding holds for op 3, and when the text is a key for op 5.
+// compiler/lsc2/carried/crypto.lsc checks every length. The step checks
+// again those the packet holds, the key's and the input's, for each op;
+// the IV's (16 bytes, or 25 for op 4's head) is the hidden module's check
+// alone, and the output's length is the lowering's (lower_crypto.lsc,
+// `cryptoCbc`), which makes it from the op and the input's length.
+@noinline
+fn cbcStep(packet: Addr):
+  op = packet.load(int)
+  key = packet.offset(8).load(Addr)
+  key_size = packet.offset(16).load(int)
+  iv = packet.offset(24).load(Addr)
+  input = packet.offset(32).load(Addr)
+  size = packet.offset(40).load(int)
+  out = packet.offset(48).load(Addr)
+  length = packet.offset(64)
+  length.store(int, 0)
+  let verdict = uint64(0)
+  if size >= 0 and size <= 2147483647:
+    // A key of 4 or 8 words, AES-128's or AES-256's.
+    words = key_size.shiftRight(2)
+    aes = key_size == 16 or key_size == 32
+    blocks = size >= 16 and size.bitAnd(15) == 0
+    if op == 1 and aes:
+      length.store(int, aesCbcEncrypt(out, key, words, iv, input, size))
+      now verdict = 1
+    if op == 2 and aes and blocks:
+      now verdict = aesCbcDecrypt(out, key, words, iv, input, size, length, 1)
+    if op == 3 and key_size == 32 and size >= 73 and size.sub(57, wrap).bitAnd(15) == 0:
+      now verdict = fernetOpen(out, key, input, size, length)
+    if op == 4 and key_size == 32:
+      length.store(int, fernetSeal(out, key, iv, input, size))
+      now verdict = 1
+    if op == 5:
+      now verdict = fernetLoadKey(out, input, size)
+      length.store(int, 32)
+  packet.offset(56).store(int, verdict.to(int, wrap))
+
+// A P-256 packet: the op, the key (a 32-byte scalar for ops 1, 2 and 5,
+// a 65-byte point for op 4), the message and its length (op 3: the
+// private key to load, 32 bytes or 43 base64url characters; op 5: the
+// peer's 65-byte point), the signature and its length (op 4: 64, or 0 to
+// check the point only), the output (65 bytes for op 1, 64 for op 2, 32
+// for ops 3 and 5, none for op 4), then the verdict: 1 when the private
+// key is in [1, n - 1] and the output is written, when the point, and the
+// signature if one is given, check out, or, for op 5 (ECDH), when the key
+// is in range, the peer's point is on the curve and the shared point is
+// not at infinity (runtime/crypto-p256.lsc, `p256Ecdh`).
+// compiler/lsc2/carried/crypto.lsc checks every length.
+@noinline
+fn p256Step(packet: Addr):
+  op = packet.load(int)
+  key = packet.offset(8).load(Addr)
+  message = packet.offset(16).load(Addr)
+  size = packet.offset(24).load(int)
+  signature = packet.offset(32).load(Addr)
+  signed = packet.offset(40).load(int)
+  out = packet.offset(48).load(Addr)
+  let verdict = uint64(0)
+  if size >= 0:
+    if op == 1: now verdict = p256Public(out, key)
+    if op == 2: now verdict = p256SignDigest(out, key, message, size)
+    if op == 3: now verdict = p256LoadKey(out, message, size)
+    if op == 4: now verdict = p256VerifyDigest(key, message, size, signature, signed)
+    if op == 5 and size == 65: now verdict = p256Ecdh(out, key, message)
+  packet.offset(56).store(int, verdict.to(int, wrap))
+
+// An RSA packet (runtime/crypto-rsa.lsc): the op, the key and its
+// length, the message and its length, the layout or signature and its
+// length, the output, then the verdict and the result's length. Op 1
+// signs with a private key's PKCS #1 DER, whose 72-byte layout places
+// its fields, and writes the k-byte signature, then uses the rest of the
+// output as its workspace; op 2 checks a k-byte signature with a packed
+// public key, k + 8 bytes, and uses the output's first 10 k bytes as
+// its workspace, with no result in it; op 3 decodes the base64 runs
+// the layout places in the key, a PEM's text; op 4 copies the 8-byte layout's one run of the key. The lowering
+// makes the output ten times the key's length and 16,400 bytes more
+// (lower_crypto.lsc, `cryptoRsa`): ops 2 to 4 need at most ten times it,
+// and op 1 at most 32 k + 8 bytes, 16,392 for a 4096-bit key, whatever
+// the key's DER, however short its INTEGERs. The verdict is 1 when the
+// signature is made and passes the checks, when the signature checks
+// out, when the text is base64, and when the run is inside the key.
+// compiler/lsc2/carried/crypto.lsc makes every layout; the step checks
+// each against the key's length again.
+@noinline
+fn rsaStep(packet: Addr):
+  op = packet.load(int)
+  key = packet.offset(8).load(Addr)
+  key_size = packet.offset(16).load(int)
+  message = packet.offset(24).load(Addr)
+  size = packet.offset(32).load(int)
+  layout = packet.offset(40).load(Addr)
+  signed = packet.offset(48).load(int)
+  out = packet.offset(56).load(Addr)
+  length = packet.offset(72)
+  length.store(int, 0)
+  let verdict = uint64(0)
+  if size >= 0 and key_size >= 0 and signed >= 0:
+    if op == 1 and signed == 72:
+      k = rsaLayoutValid(layout, key_size)
+      if k > 0:
+        now verdict = rsaSign(out, key, layout, k, message, size)
+        length.store(int, k)
+    if op == 2:
+      k = rsaModulusBytes(key_size)
+      if k > 0 and signed == k: now verdict = rsaVerify(out, key, k, message, size, layout)
+    if op == 3 and signed.bitAnd(7) == 0:
+      now verdict = rsaBase64(out, key, key_size, layout, signed.shiftRight(3), length)
+    if op == 4 and signed == 8:
+      from = rsaWord(layout)
+      count = rsaWord(layout.offset(4))
+      if from >= 0 and count >= 0 and from <= key_size and count <= key_size.sub(from, wrap):
+        rt.copy(out, key.offset(from), count.to(uint64, wrap))
+        length.store(int, count)
+        now verdict = 1
+  packet.offset(64).store(int, verdict.to(int, wrap))
+
+// Zeroes the 8,192 bytes below the stack pointer, the frames the step
+// just used, and then each register, or upper half of one, that a call
+// may change (item 4), as runtime/ed25519.lsc's `wipeBelow` does. The
+// block moves the stack pointer down over the frames first and back
+// after, as a frame of its own would, so that a signal handler meanwhile
+// runs below them, and Valgrind sees writes into the stack, not below it.
+@target("linux-x86_64", "macos-x86_64")
+fn wipeBelow():
+  asm x86_64:
+    "subq $8192, %rsp"
+    "movq %rsp, %rdi"
+    "movl $1024, %ecx"
+    "xorl %eax, %eax"
+    "rep stosq"
+    "addq $8192, %rsp"
+    "xorl %edx, %edx"
+    "xorl %esi, %esi"
+    "xorl %edi, %edi"
+    "xorl %r8d, %r8d"
+    "xorl %r9d, %r9d"
+    "xorl %r10d, %r10d"
+    "xorl %r11d, %r11d"
+    "pxor %xmm0, %xmm0"
+    "pxor %xmm1, %xmm1"
+    "pxor %xmm2, %xmm2"
+    "pxor %xmm3, %xmm3"
+    "pxor %xmm4, %xmm4"
+    "pxor %xmm5, %xmm5"
+    "pxor %xmm6, %xmm6"
+    "pxor %xmm7, %xmm7"
+    "pxor %xmm8, %xmm8"
+    "pxor %xmm9, %xmm9"
+    "pxor %xmm10, %xmm10"
+    "pxor %xmm11, %xmm11"
+    "pxor %xmm12, %xmm12"
+    "pxor %xmm13, %xmm13"
+    "pxor %xmm14, %xmm14"
+    "pxor %xmm15, %xmm15"
+    clobber rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, memory
+    clobber xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13
+    clobber xmm14, xmm15
+
+@target("linux-arm64", "macos-arm64")
+fn wipeBelow():
+  asm arm64:
+    "sub sp, sp, #8192"
+    "mov x10, sp"
+    "add x9, sp, #8192"
+    "1:"
+    "stp xzr, xzr, [x10], #16"
+    "cmp x10, x9"
+    "b.lo 1b"
+    "add sp, sp, #8192"
+    "mov x0, xzr"
+    "mov x1, xzr"
+    "mov x2, xzr"
+    "mov x3, xzr"
+    "mov x4, xzr"
+    "mov x5, xzr"
+    "mov x6, xzr"
+    "mov x7, xzr"
+    "mov x8, xzr"
+    "mov x9, xzr"
+    "mov x10, xzr"
+    "mov x11, xzr"
+    "mov x12, xzr"
+    "mov x13, xzr"
+    "mov x14, xzr"
+    "mov x15, xzr"
+    "mov x16, xzr"
+    "mov x17, xzr"
+    "movi v0.16b, #0"
+    "movi v1.16b, #0"
+    "movi v2.16b, #0"
+    "movi v3.16b, #0"
+    "movi v4.16b, #0"
+    "movi v5.16b, #0"
+    "movi v6.16b, #0"
+    "movi v7.16b, #0"
+    "mov v8.d[1], xzr"
+    "mov v9.d[1], xzr"
+    "mov v10.d[1], xzr"
+    "mov v11.d[1], xzr"
+    "mov v12.d[1], xzr"
+    "mov v13.d[1], xzr"
+    "mov v14.d[1], xzr"
+    "mov v15.d[1], xzr"
+    "movi v16.16b, #0"
+    "movi v17.16b, #0"
+    "movi v18.16b, #0"
+    "movi v19.16b, #0"
+    "movi v20.16b, #0"
+    "movi v21.16b, #0"
+    "movi v22.16b, #0"
+    "movi v23.16b, #0"
+    "movi v24.16b, #0"
+    "movi v25.16b, #0"
+    "movi v26.16b, #0"
+    "movi v27.16b, #0"
+    "movi v28.16b, #0"
+    "movi v29.16b, #0"
+    "movi v30.16b, #0"
+    "movi v31.16b, #0"
+    clobber x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17
+    clobber cc, memory
+    clobber v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15
+    clobber v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31
+
+@export("lsc_crypto_x25519")
+fn x25519Entry(packet: Addr):
+  x25519Step(packet)
+  wipeBelow()
+
+@export("lsc_crypto_seal")
+fn sealEntry(packet: Addr):
+  sealStep(packet)
+  wipeBelow()
+
+@export("lsc_crypto_open")
+fn openEntry(packet: Addr):
+  openStep(packet)
+  wipeBelow()
+
+@export("lsc_crypto_cbc")
+fn cbcEntry(packet: Addr):
+  cbcStep(packet)
+  wipeBelow()
+
+@export("lsc_crypto_p256")
+fn p256Entry(packet: Addr):
+  p256Step(packet)
+  wipeBelow()
+
+@export("lsc_crypto_rsa")
+fn rsaEntry(packet: Addr):
+  rsaStep(packet)
+  wipeBelow()

@@ -1,0 +1,82 @@
+// The large-write half of a mail daemon's refused-start precheck test.
+// Exercise the production exchange, not a copy of its deadline logic. A
+// whole HTTP request is encoded before the measured I/O interval: encoding
+// 64 MiB under CI load may itself exhaust a 2 s whole-call deadline, in
+// which case send correctly returns before connecting, proving no write.
+// The typed GET whole-call deadline remains in that daemon's test.
+//
+// lsc test lib/web/deadline/test_deadline.lsc
+// targets: native
+
+import http
+import web
+
+error struct DeadlineTestFailure:
+  message: str
+
+fn deadlineCheck(ok: bool, what: str) -> null | DeadlineTestFailure:
+  if ok: null else: DeadlineTestFailure(message: what)
+
+// Send a byte-received acknowledgement, then do not read another byte
+// until the client has ended. Drain after release to count what reached
+// the socket: less than the request proves the timeout was in the write,
+// not a later wait for a response. No sleep or peer-close races the client.
+fn deadlinePeer(peer: Stream, reached: Channel<bool>, release: Channel<bool>) -> int | IoError:
+  first <= peer.read(max: 1, timeout_ms: 5000)
+  ok = first is Bytes and first.length() == 1
+  _ <= reached.send(ok)
+  if not ok:
+    now peer.close()
+    return OtherIoError(message: "stalled write peer received no request byte")
+  _ <= release.receive()
+  let count = 1
+  while true:
+    got <= peer.read(max: 65536, timeout_ms: 5000)
+    if got is IoError:
+      now peer.close()
+      return got
+    if got == null: break
+    now count = count.add(got.length(), saturate)
+  now peer.close()
+  count
+
+// The same production function send calls after connecting. Preparation
+// happens before either the peer or the measured I/O interval starts.
+fn main[net, listen, clock, task]() -> null | IoError | http.HttpError | DeadlineTestFailure:
+  body = "x".repeat(64 * 1024 * 1024).bytes()
+  request = http.request("POST", "127.0.0.1", "/v1/big").withBody(body)
+  encoded = http.encodeRequest(request)!
+  listener <= listen.tcp(Port(0))!
+  connected <= net.connect("127.0.0.1", listener.port(), timeout_ms: 5000)
+  if connected is IoError:
+    now listener.close()
+    return connected
+  accepted <= listener.accept(timeout_ms: 5000)
+  now listener.close()
+  if accepted is IoError:
+    now connected.close()
+    return accepted
+  reached = Channel<bool>(capacity: 1)
+  release = Channel<bool>(capacity: 1)
+  peer = task deadlinePeer(accepted, reached, release)
+  started = clock.monoNs()
+  client = task web.exchange(connected, encoded, "POST", 30000, started.add(2000000000, saturate))
+  received <= reached.receive(timeout_ms: 5000)
+  answer <= client
+  elapsed = clock.monoNs().sub(started, saturate) / 1000000
+  // exchange does not own the stream; send normally closes it here.
+  now connected.close()
+  _ <= release.send(true)
+  drained <= peer
+  deadlineCheck(received is bool and received, "peer acknowledged a request byte")!
+  count = drained!
+  deadlineCheck(
+    count > 0 and count < encoded.length()
+    f'write was incomplete: ${count} of ${encoded.length()} bytes'
+  )!
+  deadlineCheck(
+    answer is web.SendFailed and answer.message == "timed out" and answer.reached
+    "the production exchange cancelled a reached peer at its deadline"
+  )!
+  deadlineCheck(elapsed >= 1900 and elapsed < 6000, f'write deadline took ${elapsed} ms')!
+  null

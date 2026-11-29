@@ -1,0 +1,1629 @@
+// The loops of a WHERE clause (where.c's sqlite3WhereBegin and
+// sqlite3WhereEnd, wherecode.c's sqlite3WhereCodeOneLoopStart): the terms
+// analyzed (analyze.lsc), the tables and indexes described to plan, and
+// each level of plan's join order coded as SQLite codes it: a rowid
+// lookup, IN or range, an index's keys and range with an IN loop for each
+// IN, forwards or backwards, whose values inindex.lsc finds; a full scan;
+// or an automatic index built for the loop. Each term is tested at the
+// first level where every table it reads is open, unless the level's
+// lookup enforces it (disableTerm).
+// An OR whose terms each have a lookup can be a level of its own
+// (multior.lsc). Not here yet: the deferred seek (an index level looks its
+// row up at once, and applyCovers drops the lookup where the index has
+// every column read), and testing a later level's Bloom filter early
+// (filterPullDown).
+
+import plan
+import schema
+import value
+import ops
+import parse
+import func
+import tokenize
+import record
+
+// What a statement asks of its loops (sqlite3WhereBegin's pOrderBy,
+// pResultSet and WHERE_WANT_DISTINCT), and the columns it reads of each
+// table (SrcItem.colUsed).
+struct Want:
+  order: List<plan.OrderTerm>
+  result: List<plan.OrderTerm>
+  distinct: bool
+  n_result: int
+  // For each table, the columns read, as bits (bit 63 for the 64th on); -1 for all.
+  col_used: List<int>
+  limit: int  // a constant LIMIT's LogEst (SF_FixedLimit), or -1
+
+// DELETE's and UPDATE's: no order, and every column.
+fn wantAll(n: int) -> Want:
+  mut used: List<int> = []
+  let i = 0
+  while i < n:
+    now used.push(-1)
+    now i = i.add(1, saturate)
+  Want(order: [], result: [], distinct: false, n_result: 0, col_used: used, limit: -1)
+
+// The loops opened, outermost first, and what the plan delivers: the
+// ORDER BY terms already in order, and pParse->nQueryLoop to restore.
+struct Where:
+  loops: List<Loop>
+  n_ob_sat: int
+  saved_query_loop: int
+  // The first level finds at most one row, by its rowid or a UNIQUE index
+  // (WHERE_ONEROW): what sqlite3WhereBegin makes ONEPASS_SINGLE for DELETE
+  // and UPDATE.
+  one_row: bool
+
+// ---------------------------------------------------------------------
+// The tables and indexes as plan sees them.
+
+// The indexes the planner may choose from: those of the join's tables. A
+// table NOT INDEXED offers none, and one with INDEXED BY only the index it
+// names. The planner tries a partial index only when the statement's WHERE
+// implies the index's (whereUsablePartialIndex).
+struct Indexes:
+  infos: List<plan.Index>
+  indexes: List<schema.Index>
+
+fn indexesFor(g: G, sources: List<Source>, joins: Joins, want: Want) -> Indexes | GenError:
+  mut infos: List<plan.Index> = []
+  mut indexes: List<schema.Index> = []
+  let s = 0
+  for src in sources:
+    tableIndexes(g, src, s, joins, want, s, mut infos, mut indexes)!
+    now s = s.add(1, saturate)
+  Indexes(infos: infos, indexes: indexes)
+
+// The indexes of table `s`, numbered `at` for plan.
+fn tableIndexes(
+  g: G
+  src: Source
+  s: int
+  joins: Joins
+  want: Want
+  at: int
+  mut infos: List<plan.Index>
+  mut indexes: List<schema.Index>
+) -> null | GenError:
+  t = src.table
+  bare = joins.not_indexed.bitAnd(1.shiftLeft(s, wrap)) != 0
+  named = schema.foldName(joins.indexed_by.get(s) ?: "")
+  used = want.col_used.get(s) ?: -1
+  if src.regs < 0 and t.root > 1 and t.view < 0 and not t.without_rowid and not bare:
+    for ix in schema.indexesOf(g.s, t):
+      // An index on expressions is planned around: the WHERE is not matched
+      // against its expressions (whereIndexExprTrans).
+      if schema.onExprs(ix):
+        continue
+      forced = named != "" and schema.foldName(ix.name) == named
+      if named == "" or forced:
+        now infos.push(indexInfo(t, ix, at, used, forced))
+        now indexes.push(ix)
+  null
+
+// An index as plan.Index: its columns' collations, affinities
+// (sqlite3IndexAffinityStr) and NOT NULL, whether it holds every column
+// the statement reads (colNotIdxed) but those its WHERE fixes
+// (wherePartIdxExpr), the conjuncts of that WHERE, and its row size
+// (estimateIndexWidth).
+fn indexInfo(t: schema.Table, ix: schema.Index, s: int, used: int, forced: bool) -> plan.Index:
+  mut colls: List<int> = []
+  mut affs: List<int> = []
+  mut not_null: List<bool> = []
+  let uniq_nn = ix.unique
+  let in_index = 0
+  let width = 1
+  let j = 0
+  for c in ix.columns:
+    now colls.push(normalColl(collationCode(ix.colls.get(j) ?: "")))
+    now affs.push(keyColumnAffinity(t, c))
+    col = t.columns.get(c)
+    nn = if col is schema.Column: col.not_null else: true
+    now not_null.push(nn)
+    if c >= 0 and c != t.rowid_alias and not nn: now uniq_nn = false
+    virtual = col is schema.Column and col.generated == schema.genVirtual()
+    if c >= 0 and c < 63 and not virtual: now in_index = in_index.bitOr(1.shiftLeft(c, wrap))
+    now width = width.add(
+      if col is schema.Column: value.typeSizeEst(col.type_name) else: 1
+      saturate
+    )
+    now j = j.add(1, saturate)
+  // The rowid after the key columns, as sqlite3IndexAffinityStr has it.
+  now affs.push(keyColumnAffinity(t, -1))
+  not_indexed = in_index.bitNot()
+  covering = used != -1 and used.bitAnd(not_indexed).bitAnd(fixedColumns(ix, t).bitNot()) == 0
+  mut conj: List<int> = []
+  if ix.where_node >= 0: conjunctsOf(ix.ast, ix.where_node, mut conj)
+  plan.Index(
+    source: s
+    columns: ix.columns
+    colls: colls
+    desc: ix.desc
+    not_null: not_null
+    affs: affs
+    unique: ix.unique
+    uniq_not_null: uniq_nn
+    partial: ix.where_node >= 0
+    n_part: conj.length()
+    covering: covering
+    sz_row: plan.logEst(width.mul(4, saturate))
+    forced: forced
+  )
+
+// The affinity an index column has in sqlite3IndexAffinityStr: its
+// table's, the rowid's INTEGER, none as BLOB, and INTEGER and REAL as
+// NUMERIC.
+fn keyColumnAffinity(t: schema.Table, c: int) -> int:
+  let aff = value.affInteger()
+  if c >= 0:
+    col = t.columns.get(c)
+    now aff = if col is schema.Column: col.affinity else: value.affBlob()
+  if aff < value.affBlob(): return value.affBlob()
+  if aff > value.affNumeric(): return value.affNumeric()
+  aff
+
+// The join's tables as plan.Table.
+fn planTables(sources: List<Source>, joins: Joins) -> List<plan.Table>:
+  mut out: List<plan.Table> = []
+  let s = 0
+  for src in sources:
+    now out.push(planTable(src, s, joins))
+    now s = s.add(1, saturate)
+  out
+
+// Table `s` as plan.Table.
+fn planTable(src: Source, s: int, joins: Joins) -> plan.Table:
+  t = src.table
+  b = 1.shiftLeft(s, wrap)
+  named = joins.indexed_by.get(s) ?: ""
+  bare = joins.not_indexed.bitAnd(b) != 0
+  // Two uses of one table are the same table; each query in FROM is its own.
+  ident = if t.root > 0: t.root else: 0 - 1 - s
+  let width = if t.rowid_alias < 0: 1 else: 0
+  mut affs: List<int> = []
+  for c in t.columns:
+    now width = width.add(value.typeSizeEst(c.type_name), saturate)
+    now affs.push(c.affinity)
+  ephemeral = t.root < 0
+  // A WITHOUT ROWID table, a virtual table, and a query in FROM that
+  // reads an outer row get no automatic index.
+  auto_ok = (
+    src.regs < 0
+    and t.root != -2
+    and not (t.without_rowid and t.root > 0)
+    and named == ""
+    and not bare
+    and t.vtab == 0
+  )
+  let best = 0
+  if t.vtab > 0: now best = (if schema.pragmaOf(t.vtab) is schema.PragmaTable: 2 else: 1)
+  plan.Table(
+    ident: ident
+    row_est: 200
+    sz_row: if ephemeral: 1 else: plan.logEst(width.mul(4, saturate))
+    rowid_alias: t.rowid_alias
+    left: joins.left.bitAnd(b) != 0
+    outer: joins.outer.bitAnd(b) != 0
+    cross: joins.cross.bitAnd(b) != 0
+    auto_ok: auto_ok
+    ephemeral: ephemeral
+    indexed_by: named != ""
+    not_indexed: bare
+    affs: affs
+    vtab: best
+    hidden: schema.hiddenFrom(t)
+    n_hidden: t.columns.length().sub(schema.hiddenFrom(t), saturate)
+  )
+
+// The index of table `t` named `name` (sqlite3IndexedByLookup), or null.
+fn indexNamed(g: G, t: schema.Table, name: str) -> schema.Index | null:
+  want = schema.foldName(name)
+  for ix in schema.indexesOf(g.s, t):
+    if schema.foldName(ix.name) == want: return ix
+  null
+
+// An INDEXED BY must name one of its table's indexes.
+fn checkIndexedBy(g: G, t: schema.Table, name: str) -> null | GenError:
+  if indexNamed(g, t, name) == null: return fail(f'no such index: ${name}')
+  null
+
+fn normalColl(code: int) -> int:
+  if code < 0: return value.collBinary()
+  code
+
+// ---------------------------------------------------------------------
+// The loops
+
+fn openLoops(
+  mut g: G
+  sources: List<Source>
+  where: int
+  done: int
+  want: Want
+) -> Where | GenError:
+  sc = g.scopes.get(depth(g))
+  joins = if sc is Scope: sc.joins else: noJoins()
+  n = sources.length()
+  if n > 64: return fail("at most 64 tables in a join")
+  all = if n >= 64: -1 else: 1.shiftLeft(n, wrap).sub(1, wrap)
+  checkWidths(mut g, where)!
+  for on in joins.on:
+    checkWidths(mut g, on)!
+  // The WHERE's terms, then each ON clause's, as sqlite3ProcessJoin adds
+  // them; a LEFT JOIN's are its own (EP_OuterON). A parenthesized join's
+  // ON terms (Joins.nested) come before the WHERE's: flattenSubquery ANDs
+  // the subquery's WHERE before the query's.
+  let mut ts: List<ATerm> = []
+  mut nodes: List<int> = []
+  splitTerms(g, where, false, mut nodes)
+  let o = 0
+  let placed = false
+  for on in joins.on:
+    if o == joins.nested:
+      for e in nodes:
+        now ts.push(baseTerm(g, e, false, -1))
+      now placed = true
+    lj = joins.on_left.get(o) ?: -1
+    mut parts: List<int> = []
+    splitTerms(g, on, false, mut parts)
+    for e in parts:
+      // A LEFT JOIN's ON term may not read a table to its right
+      // (selectCheckOnClausesExpr).
+      if lj >= 0:
+        m = maskOf(mut g, e, all)!
+        if m.shiftRight(lj.add(1, saturate)) != 0:
+          return fail("ON clause references tables to its right")
+      now ts.push(baseTerm(g, e, lj >= 0, lj))
+    now o = o.add(1, saturate)
+  if not placed:
+    for e in nodes:
+      now ts.push(baseTerm(g, e, false, -1))
+  // An argument of a function left of an outer join may not read the
+  // join's right table or any table after it (sqlite3SelectCheckOnClauses,
+  // at resolve time: every function, before an argument becomes a term).
+  let f = 0
+  while f < n:
+    args = joins.args.get(f) ?: -1
+    let k = f.add(1, saturate)
+    while k < n and joins.outer.bitAnd(1.shiftLeft(k, wrap)) == 0:
+      now k = k.add(1, saturate)
+    if args >= 0 and k < n:
+      for arg in g.ast.kidsFrom(args, 0):
+        m = maskOf(mut g, arg, all)!
+        if m.shiftRight(k) != 0:
+          return fail("table-function argument references tables to its right")
+    now f = f.add(1, saturate)
+  // Each table-valued function's arguments, as terms on its hidden
+  // columns in turn (sqlite3WhereTabFuncArgs).
+  let s = 0
+  for src in sources:
+    args = joins.args.get(s) ?: -1
+    if args >= 0:
+      let col = schema.hiddenFrom(src.table)
+      let j = 0
+      for arg in g.ast.kidsFrom(args, 0):
+        if col >= src.table.columns.length():
+          return fail(f'too many arguments on ${src.table.name}() - max ${j}')
+        now ts.push(argTerm(arg, s, col, joins.left.bitAnd(1.shiftLeft(s, wrap)) != 0))
+        now col = col.add(1, saturate)
+        now j = j.add(1, saturate)
+    now s = s.add(1, saturate)
+  n_base = ts.length()
+  analyzeClause(mut g, mut ts, true, all)!
+  ixs = indexesFor(g, sources, joins, want)!
+  pterms = planTerms(mut g, ts, partsOf(ixs, identity(n), sources))!
+  q = plan.Query(
+    tables: planTables(sources, joins)
+    indexes: ixs.infos
+    terms: pterms
+    n_base: n_base
+    order: want.order
+    result: want.result
+    want_distinct: want.distinct
+    n_result: want.n_result
+    query_loop: g.query_loop
+    n_level: n
+    limit: want.limit
+  )
+  p = plan.plan(q)
+  if p.levels.length() < n: return fail("no query solution")
+  if n == 0: explainLine(mut g, false, "SCAN CONSTANT ROW")
+  saved_ql = g.query_loop
+  now g.query_loop = g.query_loop.add(p.n_row_out, saturate)
+  // The index cursors, opened in level order.
+  mut ics: List<int> = []
+  for lv in p.levels:
+    ix = ixs.indexes.get(lv.index)
+    if ix is schema.Index and lv.flags.bitAnd(plan.whereAutoIndex()) == 0:
+      ic = newCursor(mut g)
+      emit(mut g, ops.opOpenRead(), ic, ix.root, 0, ops.P4Key(v: indexKeyInfo(ix)), 0)
+      now ics.push(ic)
+    else:
+      now ics.push(-1)
+  mut coded: List<bool> = []
+  mut nchild: List<int> = []
+  for a in ts:
+    now coded.push(false)
+    now nchild.push(a.n_child)
+  // A term that reads no table, tested once before the loops (the
+  // constant WHERE of sqlite3WhereBegin); one that isn't deterministic is
+  // tested in the first loop.
+  let i = 0
+  while i < n_base:
+    a = ts.get(i) ?: break
+    if (
+      not a.virtual
+      and a.prereq_all == 0
+      and (n == 0 or a.always_false or deterministicExpr(g, a.node))
+    ):
+      if a.always_false: op(mut g, ops.opGoto(), 0, done, 0) else: termIfFalse(mut g, a, done)!
+      put(mut coded, i, true)
+    now i = i.add(1, saturate)
+  mut loops: List<Loop> = []
+  mut brks: List<int> = []
+  let ready = 0
+  let li = 0
+  for lv in p.levels:
+    src = sources.get(lv.source) ?: return fail("internal error: no source")
+    sb = 1.shiftLeft(lv.source, wrap)
+    is_left = joins.left.bitAnd(sb) != 0
+    not_ready = all.bitAnd(ready.bitOr(sb).bitNot())
+    brk = newLabel(mut g)
+    now brks.push(brk)
+    // An empty table ends the loops out to the nearest LEFT JOIN.
+    let halt = brk
+    let k = li
+    while k > 0:
+      lk = p.levels.get(k) ?: break
+      if joins.left.bitAnd(1.shiftLeft(lk.source, wrap)) != 0: break
+      now k = k.sub(1, saturate)
+    now halt = brks.get(k) ?: brk
+    level = Level(
+      src: src
+      lv: lv
+      brk: brk
+      halt: halt
+      is_left: is_left
+      not_ready: not_ready
+      ready: ready.bitOr(sb)
+    )
+    shown = joins.shown.get(lv.source) ?: src.name
+    // An automatic index is built before the loop, and its LEFT JOIN flag.
+    let auto = AutoIndex(
+      cursor: -1
+      partial: false
+      filter: -1
+      terms: []
+      columns: []
+      colls: []
+      fill_from: 0
+      fill_to: 0
+    )
+    if lv.flags.bitAnd(plan.whereAutoIndex()) != 0:
+      now auto = buildAutoIndex(mut g, ts, q, level, want, shown)!
+    ix = ixs.indexes.get(lv.index)
+    ix_cols = if lv.flags.bitAnd(plan.whereAutoIndex()) != 0:
+      auto.columns
+    elif ix is schema.Index:
+      ix.columns
+    else:
+      []
+    multi_or = lv.flags.bitAnd(plan.whereMultiOr()) != 0
+    shown_level = if lv.flags.bitAnd(plan.whereAutoIndex()) != 0:
+      autoLevel(level, auto.terms.length())
+    else:
+      level
+    if not multi_or:
+      explainScan(
+        mut g
+        shown_level
+        shown
+        if ix is schema.Index: ix.name else: ""
+        ix_cols
+        auto.partial
+      )
+    found = if is_left: newReg(mut g) else: -1
+    if is_left: op(mut g, ops.opInteger(), 0, found, 0)
+    first_loop = loops.length()
+    let mut level_loops: List<Loop> = []
+    if multi_or:
+      mut later: List<int> = []
+      let j = li.add(1, saturate)
+      while j < p.levels.length():
+        now later.push((p.levels.get(j) ?: lv).source)
+        now j = j.add(1, saturate)
+      ctx = OrCtx(
+        sources: sources
+        joins: joins
+        want: want
+        all: all
+        scope_of: identity(n)
+        later: later
+      )
+      now level_loops = [orLoop(mut g, ts, mut coded, mut nchild, level, ctx)!]
+    else:
+      now level_loops = levelLoops(
+        mut g
+        ts
+        mut coded
+        mut nchild
+        level
+        ixs,
+        ics.get(li) ?: -1
+        auto
+      )!
+      // The terms that a partial index's rows all meet are coded, except at
+      // the right table of a LEFT JOIN (whereApplyPartialIndexConstraints).
+      if ix is schema.Index and lv.flags.bitAnd(plan.whereAutoIndex()) == 0 and not is_left:
+        applyPartial(mut g, ts, mut coded, ix, src.table, lv.source)
+    for lp in level_loops:
+      now loops.push(lp)
+    inner = loops.get(loops.length().sub(1, saturate)) ?: return fail("internal error: no loop")
+    cont = inner.cont
+    // At a LEFT JOIN's table its ON terms come first; then the match is
+    // recorded, and the other terms, which judge its NULL row too.
+    if is_left:
+      codeFilters(mut g, ts, mut coded, n_base, ready.bitOr(sb), true, cont)!
+      first = newLabel(mut g)
+      place(mut g, first)
+      op(mut g, ops.opInteger(), 1, found, 0)
+      outer = loops.get(first_loop) ?: return fail("internal error: no loop")
+      mut nulls: List<int> = [src.cursor]
+      if inner.cursor != src.cursor and not inner.gosub: now nulls.push(inner.cursor)
+      // And each IN's cursor, so that its loop ends after the NULL row.
+      for il in level_loops:
+        if il.step >= 0 and il.cursor != src.cursor and il.cursor != inner.cursor:
+          now nulls.push(il.cursor)
+      put(
+        mut loops
+        first_loop
+        Loop(
+          cursor: outer.cursor
+          step: outer.step
+          top: outer.top
+          cont: outer.cont
+          done: outer.done
+          found: found
+          first: first
+          nulls: nulls
+          guard: outer.guard
+          gosub: outer.gosub
+        )
+      )
+    codeFilters(mut g, ts, mut coded, n_base, ready.bitOr(sb), false, cont)!
+    now ready = ready.bitOr(sb)
+    now li = li.add(1, saturate)
+  first = p.levels.get(0)
+  one_row = if first is plan.Level: first.flags.bitAnd(plan.whereOneRow()) != 0 else: false
+  Where(loops: loops, n_ob_sat: p.n_ob_sat, saved_query_loop: saved_ql, one_row: one_row)
+
+// resolveExprStep checks each comparison's and BETWEEN's widths as it
+// walks the WHERE, then each ON clause, before the planner takes a term,
+// so a term the planner codes itself, as a seek key, is checked too. A
+// subquery checks its own when it is coded.
+fn checkWidths(mut g: G, e: int) -> null | GenError:
+  if e < 0: return null
+  ast = g.ast
+  k = ast.kind(e)
+  if k == parse.nkSubquery() or k == parse.nkExists(): return null
+  if k == parse.nkInSelect(): return checkWidths(mut g, ast.kid(e, 0))
+  if k == parse.nkBinary() and comparison(ast.flags(e)).code != 0:
+    // x IS TRUE is TK_TRUTH, which resolveExprStep does not check.
+    tr = truthTest(mut g, e)
+    if not (tr is Truth): sameSize(mut g, e, ast.kid(e, 0), ast.kid(e, 1))!
+  if k == parse.nkBetween():
+    sameSize(mut g, e, ast.kid(e, 0), ast.kid(e, 1))!
+    sameSize(mut g, e, ast.kid(e, 0), ast.kid(e, 2))!
+  for kid in ast.kidsFrom(e, 0):
+    checkWidths(mut g, kid)!
+  null
+
+// Whether term `a` is EP_OuterON: a LEFT JOIN's ON term, every node of
+// which sqlite3SetJoinExpr marks, or a WHERE term of a query whose WHERE
+// flattenSubquery marks (G.query_on).
+fn termOn(g: G, a: ATerm) -> bool:
+  a.outer_on or (g.query_on.where and a.join < 0)
+
+// A term as a jump to `label` when it is false or NULL. No literal in an
+// EP_OuterON term is always true or false, wherever the term is coded.
+fn termIfFalse(mut g: G, a: ATerm, label: int) -> null | GenError:
+  saved = g.outer_on
+  now g.outer_on = termOn(g, a)
+  r = ifFalse(mut g, a.node, label, true)
+  now g.outer_on = saved
+  r
+
+// Expression `e` of term `a`, such as its right side as a key, into
+// `target`, under the term's EP_OuterON.
+fn termExpr(mut g: G, a: ATerm, e: int, target: int) -> null | GenError:
+  saved = g.outer_on
+  now g.outer_on = termOn(g, a)
+  r = expr(mut g, e, target)
+  now g.outer_on = saved
+  r
+
+// The same, into a register of its own or the one that holds it.
+fn termReg(mut g: G, a: ATerm, e: int) -> int | GenError:
+  saved = g.outer_on
+  now g.outer_on = termOn(g, a)
+  r = exprReg(mut g, e)
+  now g.outer_on = saved
+  r
+
+// The tests of the terms whose tables are all open (`ready`), not yet
+// coded: at a LEFT JOIN's table before its match is recorded
+// (`on_only`), its own ON terms only.
+fn codeFilters(
+  mut g: G
+  ts: List<ATerm>
+  mut coded: List<bool>
+  n_base: int
+  ready: int
+  on_only: bool
+  cont: int
+) -> null | GenError:
+  let j = 0
+  while j < n_base:
+    a = ts.get(j) ?: break
+    if (
+      not a.virtual
+      and not (coded.get(j) ?: true)
+      and a.prereq_all.bitAnd(ready.bitNot()) == 0
+      and (a.outer_on or not on_only)
+    ):
+      if a.always_false:
+        op(mut g, ops.opGoto(), 0, cont, 0)
+      elif a.tvf >= 0:
+        argFilter(mut g, a, cont)!
+      else:
+        termIfFalse(mut g, a, cont)!
+      put(mut coded, j, true)
+    now j = j.add(1, saturate)
+  null
+
+// A table-valued function's argument its module left to the loop, tested
+// as `hidden = +arg` is: the hidden column against the argument, under the
+// column's affinity alone, since `+arg` has none.
+fn argFilter(mut g: G, a: ATerm, cont: int) -> null | GenError:
+  sc = g.scopes.get(depth(g))
+  if not (sc is Scope): return fail("internal error: no scope")
+  scope = sc ?: return fail("internal error: no scope")
+  src = scope.sources.get(a.tvf) ?: return fail("internal error: no source")
+  r_col = newReg(mut g)
+  emitColumn(mut g, src, a.column, r_col)!
+  r_arg = termReg(mut g, a, a.rhs)!
+  coll = normalColl(termColl(mut g, a)!)
+  c = src.table.columns.get(a.column)
+  aff = pairAffinity(0, if c is schema.Column: c.affinity else: 0)
+  emit(mut g, ops.opNe(), r_arg, cont, r_col, ops.P4Int(v: coll), aff.bitOr(ops.jumpIfNull()))
+  null
+
+// exprIsDeterministic: no subquery, and no function that isn't constant.
+fn deterministicExpr(g: G, e: int) -> bool:
+  if e < 0: return true
+  if not deterministicHere(g, e): return false
+  for kid in g.ast.kidsFrom(e, 0):
+    if not deterministicExpr(g, kid): return false
+  true
+
+// deterministicExpr's test of node `e` alone, not its kids: not a
+// subquery, and not a call of a function that isn't deterministic.
+fn deterministicHere(g: G, e: int) -> bool:
+  if e < 0: return true
+  ast = g.ast
+  k = ast.kind(e)
+  if (
+    k == parse.nkSubquery()
+    or k == parse.nkExists()
+    or k == parse.nkInSelect()
+    or k == parse.nkInTable()
+  ):
+    return false
+  if k == parse.nkFunction():
+    f = findFunction(g, e)
+    if f is GenError or not func.deterministic(f): return false
+  true
+
+// sqlite3ExprIsTableConstant: `e` reads no table of any scope but table `s`
+// of this one, and is deterministic.
+fn tableConstant(mut g: G, e: int, s: int) -> bool:
+  if e < 0: return true
+  ast = g.ast
+  k = ast.kind(e)
+  if (
+    k == parse.nkSubquery()
+    or k == parse.nkExists()
+    or k == parse.nkInSelect()
+    or k == parse.nkInTable()
+  ):
+    return false
+  if k == parse.nkColumn():
+    r = lookupName(mut g, e)
+    if r is GenError:
+      // TRUE, FALSE, or a string in double quotes.
+      word = schema.foldName(ast.span(e))
+      return (
+        ast.count(e) == 1
+        and (ast.span(e).startsWith("\"") or word == "true" or word == "false")
+      )
+    if r is AliasRef:
+      was = useAliases(mut g, r.depth, false)
+      c = tableConstant(mut g, r.expr, s)
+      useAliases(mut g, r.depth, was)
+      return c
+    return r.depth == depth(g) and r.source == s
+  if k == parse.nkFunction():
+    f = findFunction(g, e)
+    if f is GenError or not func.deterministic(f): return false
+  for kid in ast.kidsFrom(e, 0):
+    c = tableConstant(mut g, kid, s)
+    if not c: return false
+  true
+
+// The loops' ends, innermost first (sqlite3WhereEnd). After a level that
+// is a LEFT JOIN's table, if no row matched, its cursors give NULL and
+// the loop body runs once more from the match, as a subroutine when it is
+// one.
+fn closeLoops(mut g: G, w: Where):
+  let i = w.loops.length().sub(1, saturate)
+  while i >= 0:
+    lp = w.loops.get(i) ?: break
+    place(mut g, lp.cont)
+    if lp.step >= 0 and lp.guard >= 0:
+      past = newLabel(mut g)
+      op(mut g, ops.opIfNullRow(), lp.cursor, past, lp.guard)
+      op(mut g, lp.step, lp.cursor, lp.top, 0)
+      place(mut g, past)
+    elif lp.step >= 0:
+      op(mut g, lp.step, lp.cursor, lp.top, 0)
+    if lp.done != lp.cont: place(mut g, lp.done)
+    if lp.found >= 0:
+      matched = newLabel(mut g)
+      op(mut g, ops.opIfPos(), lp.found, matched, 0)
+      for c in lp.nulls:
+        op(mut g, ops.opNullRow(), c, 0, 0)
+      if lp.gosub:
+        op(mut g, ops.opGosub(), lp.cursor, lp.first, 0)
+      else:
+        op(mut g, ops.opGoto(), 0, lp.first, 0)
+      place(mut g, matched)
+    now i = i.sub(1, saturate)
+  now g.query_loop = w.saved_query_loop
+
+// disableTerm: a term the level's lookup enforces needs no test of its
+// own, nor does its parent once each of its children is enforced. Not at
+// a LEFT JOIN's table, but for its ON terms, nor before every table the
+// term reads is open.
+fn disableTerm(
+  ts: List<ATerm>
+  mut coded: List<bool>
+  mut nchild: List<int>
+  t0: int
+  level: Level
+):
+  let t = t0
+  while t >= 0:
+    a = ts.get(t) ?: return
+    if coded.get(t) ?: true: return
+    if level.is_left and not a.outer_on: return
+    if a.prereq_all.bitAnd(level.not_ready) != 0: return
+    put(mut coded, t, true)
+    if a.parent < 0: return
+    p = a.parent
+    c = (nchild.get(p) ?: 1).sub(1, saturate)
+    put(mut nchild, p, c)
+    if c != 0: return
+    now t = p
+
+// One level of the plan, as codeOneLoopStart sees it.
+struct Level:
+  src: Source
+  lv: plan.Level
+  brk: int  // past the level, and its IN loops (addrBrk)
+  halt: int  // where an empty table ends (addrHalt)
+  is_left: bool
+  not_ready: int  // the tables not yet open, this one aside
+  ready: int
+
+// The loops of one level, outermost first: a loop for each IN, then its
+// own loop.
+fn levelLoops(
+  mut g: G
+  ts: List<ATerm>
+  mut coded: List<bool>
+  mut nchild: List<int>
+  level: Level
+  ixs: Indexes
+  ic: int
+  auto: AutoIndex
+) -> List<Loop> | GenError:
+  lv = level.lv
+  f = lv.flags
+  cur = level.src.cursor
+  mut loops: List<Loop> = []
+  if f.bitAnd(plan.whereVirtualTable()) != 0:
+    return vtabLoops(mut g, ts, mut coded, mut nchild, level)
+  if (
+    f.bitAnd(plan.whereIpk()) != 0
+    and f.bitAnd(plan.whereColumnIn().bitOr(plan.whereColumnEq())) != 0
+  ):
+    // The rowid equal to a value, or to each value of an IN.
+    t = lv.terms.get(0) ?: return fail("internal error: no term")
+    a = ts.get(t) ?: return fail("internal error: no term")
+    miss = if a.shape == aoIn(): newLabel(mut g) else: level.brk
+    r = newReg(mut g)
+    if a.shape == aoIn():
+      now loops.push(inLoop(mut g, a, r, lv.rev, level.brk, -1)!)
+    else:
+      eqValue(mut g, a, r)!
+    if f.bitAnd(plan.whereTransCons()) == 0 or a.op.bitAnd(plan.woEquiv()) == 0:
+      disableTerm(ts, mut coded, mut nchild, t, level)
+    op(mut g, ops.opSeekRowid(), cur, miss, r)
+    now loops.push(
+      Loop(
+        cursor: cur
+        step: -1
+        top: 0
+        cont: miss
+        done: miss
+        found: -1
+        first: 0
+        nulls: []
+        guard: -1
+        gosub: false
+      )
+    )
+    return loops
+  if f.bitAnd(plan.whereIpk()) != 0 and f.bitAnd(plan.whereColumnRange()) != 0:
+    now loops.push(rowidRangeLoop(mut g, ts, mut coded, mut nchild, level)!)
+    return loops
+  if f.bitAnd(plan.whereIndexed().bitOr(plan.whereAutoIndex())) != 0:
+    let desc = IdxDesc(cursor: ic, columns: [], desc: [], affs: [], unique: false)
+    if f.bitAnd(plan.whereAutoIndex()) != 0:
+      mut affs: List<int> = []
+      for c in auto.columns:
+        now affs.push(keyColumnAffinity(level.src.table, c))
+      mut descs: List<bool> = []
+      for c in auto.columns:
+        now descs.push(false)
+      now desc = IdxDesc(
+        cursor: auto.cursor
+        columns: auto.columns
+        desc: descs
+        affs: affs
+        unique: false
+      )
+    else:
+      ix = ixs.indexes.get(lv.index) ?: return fail("internal error: no index")
+      info = ixs.infos.get(lv.index) ?: return fail("internal error: no index")
+      now desc = IdxDesc(
+        cursor: ic
+        columns: ix.columns
+        desc: ix.desc
+        affs: info.affs
+        unique: ix.unique
+      )
+    return indexLoops(mut g, ts, mut coded, mut nchild, level, desc, auto)
+  // Every row (case 6), forwards or backwards.
+  start = if lv.rev: ops.opLast() else: ops.opRewind()
+  op(mut g, start, cur, level.halt, 0)
+  top = addr(g)
+  now loops.push(
+    Loop(
+      cursor: cur
+      step: if lv.rev: ops.opPrev() else: ops.opNext()
+      top: top
+      cont: newLabel(mut g)
+      done: level.brk
+      found: -1
+      first: 0
+      nulls: []
+      guard: -1
+      gosub: false
+    )
+  )
+  loops
+
+// A virtual table's scan (codeOneLoopStart's case 1): each constraint the
+// module took coded into the argument registers, an IN's values by a loop
+// of its own; then the plan number and the count, and VFilter, which jumps
+// past the loop, or to an IN's next value, when there is no row. VNext ends
+// the loop. A constraint the module enforces needs no test of its own.
+fn vtabLoops(
+  mut g: G
+  ts: List<ATerm>
+  mut coded: List<bool>
+  mut nchild: List<int>
+  level: Level
+) -> List<Loop> | GenError:
+  lv = level.lv
+  cur = level.src.cursor
+  n = lv.terms.length()
+  base = newRegs(mut g, n.add(2, saturate))
+  mut loops: List<Loop> = []
+  let not_found = level.brk
+  let j = 0
+  for t in lv.terms:
+    a = ts.get(t) ?: return fail("internal error: no term")
+    target = base.add(2, saturate).add(j, saturate)
+    if a.shape == aoIn():
+      il = inLoop(mut g, a, target, lv.rev, level.brk, -1)!
+      now loops.push(il)
+      now not_found = il.cont
+    else:
+      termExpr(mut g, a, a.rhs, target)!
+    now j = j.add(1, saturate)
+  op(mut g, ops.opInteger(), lv.idx_num, base, 0)
+  op(mut g, ops.opInteger(), n, base.add(1, saturate), 0)
+  emit(mut g, ops.opVFilter(), cur, not_found, base, ops.P4Str(v: ""), 0)
+  now loops.push(
+    Loop(
+      cursor: cur
+      step: ops.opVNext()
+      top: addr(g)
+      cont: newLabel(mut g)
+      done: level.brk
+      found: -1
+      first: 0
+      nulls: []
+      guard: -1
+      gosub: false
+    )
+  )
+  // Not here yet: an IN term that the module does not omit (16th or later)
+  // also gets a test of its column against the IN's current value
+  // (codeOneLoopStart); here only its filter tests the column against the
+  // whole list.
+  let k = 0
+  for t in lv.terms:
+    if k < 16 and lv.omit.shiftRight(k).bitAnd(1) != 0:
+      disableTerm(ts, mut coded, mut nchild, t, level)
+    now k = k.add(1, saturate)
+  loops
+
+// An IN's loop (codeEqualityTerm): its values, where inLoopSource finds
+// them, in order or backwards, each into `target`; a NULL value is
+// skipped. A `guard`ed loop steps only when its cursor is not on a NULL
+// row. Its values are coded under the term's EP_OuterON.
+fn inLoop(mut g: G, a: ATerm, target: int, rev0: bool, in_done: int, guard: int) -> Loop | GenError:
+  saved = g.outer_on
+  now g.outer_on = termOn(g, a)
+  r = inLoopOf(mut g, a, target, rev0, in_done, guard)
+  now g.outer_on = saved
+  r
+
+fn inLoopOf(
+  mut g: G
+  a: ATerm
+  target: int
+  rev0: bool
+  in_done: int
+  guard: int
+) -> Loop | GenError:
+  src = inLoopSource(mut g, a)!
+  rev = if src.desc: not rev0 else: rev0
+  in_cont = newLabel(mut g)
+  op(mut g, if rev: ops.opLast() else: ops.opRewind(), src.cursor, in_done, 0)
+  top = if src.rowid:
+    op(mut g, ops.opRowid(), src.cursor, target, 0)
+  else:
+    op(mut g, ops.opColumn(), src.cursor, 0, target)
+  op(mut g, ops.opIsNull(), target, in_cont, 0)
+  Loop(
+    cursor: src.cursor
+    step: if rev: ops.opPrev() else: ops.opNext()
+    top: top
+    cont: in_cont
+    done: in_done
+    found: -1
+    first: 0
+    nulls: []
+    guard: guard
+    gosub: false
+  )
+
+// A range of rowids (case 2): a seek to the start, or the first or last
+// row; then each row until its rowid passes the end, which is worked out
+// once, before the loop, and compared as a number. Backwards, the bounds
+// change places.
+fn rowidRangeLoop(
+  mut g: G
+  ts: List<ATerm>
+  mut coded: List<bool>
+  mut nchild: List<int>
+  level: Level
+) -> Loop | GenError:
+  lv = level.lv
+  cur = level.src.cursor
+  let j = 0
+  let start = -1
+  let end = -1
+  if lv.flags.bitAnd(plan.whereBtmLimit()) != 0:
+    now start = lv.terms.get(j) ?: -1
+    now j = j.add(1, saturate)
+  if lv.flags.bitAnd(plan.whereTopLimit()) != 0: now end = lv.terms.get(j) ?: -1
+  if lv.rev:
+    x = start
+    now start = end
+    now end = x
+  if start >= 0:
+    a = ts.get(start) ?: return fail("internal error: no term")
+    r = termReg(mut g, a, a.rhs)!
+    disableTerm(ts, mut coded, mut nchild, start, level)
+    seek = if:
+      | a.shape == aoGt(): ops.opSeekGT()
+      | a.shape == aoLe(): ops.opSeekLE()
+      | a.shape == aoLt(): ops.opSeekLT()
+      | else: ops.opSeekGE()
+    op(mut g, seek, cur, level.brk, r)
+  else:
+    op(mut g, if lv.rev: ops.opLast() else: ops.opRewind(), cur, level.halt, 0)
+  let test_op = -1
+  let end_reg = -1
+  if end >= 0:
+    a = ts.get(end) ?: return fail("internal error: no term")
+    now end_reg = newReg(mut g)
+    termExpr(mut g, a, a.rhs, end_reg)!
+    strict = a.shape == aoLt() or a.shape == aoGt()
+    now test_op = if:
+      | strict and lv.rev: ops.opLe()
+      | strict: ops.opGe()
+      | lv.rev: ops.opLt()
+      | else: ops.opGt()
+    disableTerm(ts, mut coded, mut nchild, end, level)
+  top = addr(g)
+  if test_op >= 0:
+    rowid = newReg(mut g)
+    op(mut g, ops.opRowid(), cur, rowid, 0)
+    emit(
+      mut g
+      test_op
+      end_reg
+      level.brk
+      rowid
+      ops.P4Int(v: value.collBinary())
+      value.affNumeric().bitOr(ops.jumpIfNull())
+    )
+  Loop(
+    cursor: cur
+    step: if lv.rev: ops.opPrev() else: ops.opNext()
+    top: top
+    cont: newLabel(mut g)
+    done: level.brk
+    found: -1
+    first: 0
+    nulls: []
+    guard: -1
+    gosub: false
+  )
+
+// An index as a level reads it.
+struct IdxDesc:
+  cursor: int
+  columns: List<int>  // the key columns as the table numbers them (aiColumn)
+  desc: List<bool>
+  affs: List<int>  // sqlite3IndexAffinityStr
+  unique: bool
+
+// An index level (case 3, WHERE_INDEXED): the equality keys in registers,
+// with a loop for each IN; then the range's start, or past the NULLs when
+// only its end bounds it; a seek; at each entry a test of the end; and the
+// row looked up by rowid.
+fn indexLoops(
+  mut g: G
+  ts: List<ATerm>
+  mut coded: List<bool>
+  mut nchild: List<int>
+  level: Level
+  ix: IdxDesc
+  auto: AutoIndex
+) -> List<Loop> | GenError:
+  lv = level.lv
+  t = level.src.table
+  let f = lv.flags
+  let terms = lv.terms
+  let n_eq = lv.n_eq
+  // An automatic index is looked up by all its keys (constructAutomaticIndex
+  // makes its loop WHERE_COLUMN_EQ).
+  if f.bitAnd(plan.whereAutoIndex()) != 0:
+    now f = plan.whereColumnEq().bitOr(
+      plan.whereIdxOnly()
+    ).bitOr(plan.whereIndexed()).bitOr(plan.whereAutoIndex())
+    now terms = auto.terms
+    now n_eq = auto.terms.length()
+  rev = lv.rev
+  n_key = ix.columns.length()
+  let j = n_eq
+  let range_start = -1
+  let range_end = -1
+  let seek_past_null = false
+  let stop_at_null = false
+  if f.bitAnd(plan.whereBtmLimit()) != 0:
+    now range_start = terms.get(j) ?: -1
+    now j = j.add(1, saturate)
+  if f.bitAnd(plan.whereTopLimit()) != 0:
+    now range_end = terms.get(j) ?: -1
+    if range_start < 0:
+      c = ix.columns.get(n_eq) ?: -1
+      col = t.columns.get(c)
+      if c >= 0 and col is schema.Column and not col.not_null: now seek_past_null = true
+  // The column after the equalities, read against its order, swaps the
+  // range's ends.
+  col_desc = if n_eq < n_key: ix.desc.get(n_eq) ?: false else: false
+  if rev != col_desc:
+    x = range_start
+    now range_start = range_end
+    now range_end = x
+    y = seek_past_null
+    now seek_past_null = stop_at_null
+    now stop_at_null = y
+  // codeAllEqualityTerms
+  mut loops: List<Loop> = []
+  n_extra = if range_start >= 0 or range_end >= 0 or seek_past_null or stop_at_null: 1 else: 0
+  base = newRegs(mut g, n_eq.add(n_extra, saturate).max(1))
+  mut aff: List<int> = []
+  for a0 in ix.affs:
+    now aff.push(a0)
+  let k = 0
+  while k < n_eq:
+    tk = terms.get(k) ?: return fail("internal error: no term")
+    a = ts.get(tk) ?: return fail("internal error: no term")
+    reg = base.add(k, saturate)
+    if a.shape == aoIn():
+      in_rev = if ix.desc.get(k) ?: false: not rev else: rev
+      // The level's first loop ends at its break; an inner one at the next
+      // value of the loop around it.
+      in_done = if loops.length() == 0: level.brk else: newLabel(mut g)
+      // At a LEFT JOIN's table, the NULL row clears its cursor, and then a
+      // loop after the first key doesn't step (sqlite3WhereEnd's OP_IfNullRow).
+      now loops.push(
+        inLoop(mut g, a, reg, in_rev, in_done, if level.is_left and k > 0: base else: -1)!
+      )
+    else:
+      eqValue(mut g, a, reg)!
+    if f.bitAnd(plan.whereTransCons()) == 0 or a.op.bitAnd(plan.woEquiv()) == 0:
+      disableTerm(ts, mut coded, mut nchild, tk, level)
+    if a.shape != aoIn() and a.shape != aoIsNull():
+      if not a.is_op:
+        nullable = canBeNullExpr(mut g, a.rhs)
+        if nullable: op(mut g, ops.opIsNull(), reg, level.brk, 0)
+      put(mut aff, k, keyAff(mut g, a, aff.get(k) ?: value.affBlob()))
+    // An IN (SELECT)'s values have the comparison's affinity already, from
+    // the ephemeral index, or need none.
+    elif a.shape == aoIn() and a.sel >= 0:
+      put(mut aff, k, value.affBlob())
+    now k = k.add(1, saturate)
+  end_aff = aff.get(n_eq) ?: value.affBlob()
+  // The loop's next entry (addrNxt): past the index loop, into the
+  // innermost IN's next value; with no IN, the level's break.
+  nxt = if loops.length() > 0: newLabel(mut g) else: level.brk
+  let start_eq = true
+  if range_start >= 0:
+    a = ts.get(range_start) ?: return fail("internal error: no term")
+    now start_eq = a.op.bitAnd(plan.woLe().bitOr(plan.woGe())) != 0
+  let end_eq = true
+  if range_end >= 0:
+    a = ts.get(range_end) ?: return fail("internal error: no term")
+    now end_eq = a.op.bitAnd(plan.woLe().bitOr(plan.woGe())) != 0
+  let start_constraints = range_start >= 0 or n_eq > 0
+  let n_constraint = n_eq
+  reg = base.add(n_eq, saturate)
+  if range_start >= 0:
+    a = ts.get(range_start) ?: return fail("internal error: no term")
+    if a.vnull:
+      op(mut g, ops.opNull(), 0, reg, 0)
+    else:
+      termExpr(mut g, a, a.rhs, reg)!
+      nullable = canBeNullExpr(mut g, a.rhs)
+      if nullable: op(mut g, ops.opIsNull(), reg, nxt, 0)
+      put(mut aff, n_eq, keyAff(mut g, a, aff.get(n_eq) ?: value.affBlob()))
+    now n_constraint = n_constraint.add(1, saturate)
+    disableTerm(ts, mut coded, mut nchild, range_start, level)
+    now seek_past_null = false
+  elif seek_past_null:
+    now start_eq = false
+    op(mut g, ops.opNull(), 0, reg, 0)
+    now start_constraints = true
+    now n_constraint = n_constraint.add(1, saturate)
+  applyAffinity(mut g, base, n_constraint.sub(if seek_past_null: 1 else: 0, saturate), aff)
+  // An automatic index's Bloom filter rules out most keys before the seek.
+  if f.bitAnd(plan.whereAutoIndex()) != 0 and auto.filter >= 0:
+    emit(mut g, ops.opFilter(), auto.filter, nxt, base, ops.P4Int(v: n_eq), filterRegs())
+  ri = if rev: 1 else: 0
+  ei = if start_eq: 2 else: 0
+  start_op = if:
+    | not start_constraints and rev: ops.opLast()
+    | not start_constraints: ops.opRewind()
+    | ei + ri == 0: ops.opSeekGT()
+    | ei + ri == 1: ops.opSeekLT()
+    | ei + ri == 2: ops.opSeekGE()
+    | else: ops.opSeekLE()
+  emit(mut g, start_op, ix.cursor, nxt, base, ops.P4Int(v: n_constraint), 0)
+  now n_constraint = n_eq
+  if range_end >= 0:
+    a = ts.get(range_end) ?: return fail("internal error: no term")
+    if a.vnull:
+      op(mut g, ops.opNull(), 0, reg, 0)
+    else:
+      termExpr(mut g, a, a.rhs, reg)!
+      nullable = canBeNullExpr(mut g, a.rhs)
+      if nullable: op(mut g, ops.opIsNull(), reg, nxt, 0)
+      end_key_aff = keyAff(mut g, a, end_aff)
+      applyAffinity(mut g, reg, 1, [end_key_aff])
+    now n_constraint = n_constraint.add(1, saturate)
+    disableTerm(ts, mut coded, mut nchild, range_end, level)
+  elif stop_at_null:
+    op(mut g, ops.opNull(), 0, reg, 0)
+    now end_eq = false
+    now n_constraint = n_constraint.add(1, saturate)
+  top = addr(g)
+  if n_constraint > 0:
+    end_op = if:
+      | rev and end_eq: ops.opIdxLT()
+      | rev: ops.opIdxLE()
+      | end_eq: ops.opIdxGT()
+      | else: ops.opIdxGE()
+    emit(mut g, end_op, ix.cursor, nxt, base, ops.P4Int(v: n_constraint), 0)
+  // The row, by the entry's rowid; applyCovers drops the lookup when the
+  // index holds every column read.
+  rowid = newReg(mut g)
+  op(mut g, ops.opIdxRowid(), ix.cursor, rowid, 0)
+  cont = newLabel(mut g)
+  seek_at = op(mut g, ops.opSeekRowid(), level.src.cursor, cont, rowid)
+  mut covers = g.covers
+  now g.covers = []
+  now covers.push(
+    Cover(
+      table_cursor: level.src.cursor
+      index_cursor: ix.cursor
+      seek_at: seek_at
+      columns: storageColumns(level.src.table, ix.columns)
+      skip_from: auto.fill_from
+      skip_to: auto.fill_to
+    )
+  )
+  now g.covers = covers
+  // A UNIQUE index's whole key finds one row (WHERE_ONEROW, or
+  // whereLoopIsOneRow under IN loops).
+  let one_row = f.bitAnd(plan.whereOneRow()) != 0
+  if loops.length() > 0 and ix.unique and n_eq == n_key and f.bitAnd(plan.whereAutoIndex()) == 0:
+    let any_is = false
+    let m = 0
+    while m < n_eq:
+      a = ts.get(terms.get(m) ?: -1)
+      if a is ATerm and (a.shape == aoIs() or a.shape == aoIsNull()): now any_is = true
+      now m = m.add(1, saturate)
+    if not any_is: now one_row = true
+  step = if:
+    | one_row: -1
+    | rev: ops.opPrev()
+    | else: ops.opNext()
+  // The index loop's next entry: its own step, then (nxt) the next IN value.
+  now loops.push(
+    Loop(
+      cursor: ix.cursor
+      step: step
+      top: top
+      cont: cont
+      done: nxt
+      found: -1
+      first: 0
+      nulls: []
+      guard: -1
+      gosub: false
+    )
+  )
+  loops
+
+// An equality key's value (codeEqualityTerm): the right side, or the NULL
+// of `x IS NULL`.
+fn eqValue(mut g: G, a: ATerm, reg: int) -> null | GenError:
+  if a.shape == aoIsNull(): op(mut g, ops.opNull(), 0, reg, 0) else: termExpr(mut g, a, a.rhs, reg)!
+  null
+
+// The affinity a key compared with an index column of affinity `col_aff`
+// takes (codeAllEqualityTerms, updateRangeAffinityStr): none where the
+// comparison takes none, or where the value needs no change.
+fn keyAff(mut g: G, a: ATerm, col_aff: int) -> int:
+  rhs_aff = rhsAffinity(mut g, a)
+  if pairAffinity(rhs_aff, col_aff) == value.affBlob(): return value.affBlob()
+  no_change = needsNoAffinityChange(mut g, a.rhs, col_aff)
+  if no_change: return value.affBlob()
+  col_aff
+
+// sqlite3ExprNeedsNoAffinityChange
+fn needsNoAffinityChange(mut g: G, e: int, aff: int) -> bool:
+  if aff == value.affBlob(): return true
+  if e < 0: return false
+  ast = g.ast
+  let x = e
+  let minus = false
+  while (
+    ast.kind(x) == parse.nkUnary()
+    and (ast.flags(x) == tokenize.tkPlus() or ast.flags(x) == tokenize.tkMinus())
+  ):
+    if ast.flags(x) == tokenize.tkMinus(): now minus = true
+    now x = ast.kid(x, 0)
+  k = ast.kind(x)
+  if k == parse.nkNumber(): return aff >= value.affNumeric()
+  if k == parse.nkString(): return not minus and aff == value.affText()
+  if k == parse.nkBlob(): return not minus
+  if k == parse.nkColumn():
+    c = colOf(mut g, x, false)
+    return c is Col and aff >= value.affNumeric() and c.column < 0
+  false
+
+// codeApplyAffinity: OP_Affinity over the registers from `base`, the
+// affinities at either end that change nothing left off.
+fn applyAffinity(mut g: G, base: int, n0: int, affs: List<int>):
+  let n = n0.min(affs.length())
+  let from = 0
+  while n > 0 and (affs.get(from) ?: value.affBlob()) <= value.affBlob():
+    now n = n.sub(1, saturate)
+    now from = from.add(1, saturate)
+  while (
+    n > 1
+    and (affs.get(from.add(n, saturate).sub(1, saturate)) ?: value.affBlob()) <= value.affBlob()
+  ):
+    now n = n.sub(1, saturate)
+  if n <= 0: return
+  mut b = Bytes.withCapacity(n)
+  let i = 0
+  while i < n:
+    a = affs.get(from.add(i, saturate)) ?: value.affBlob()
+    now b.push(uint8(a.max(0).min(255)))
+    now i = i.add(1, saturate)
+  text = b.text()
+  if text is str:
+    emit(mut g, ops.opAffinity(), base.add(from, saturate), n, 0, ops.P4Str(v: text), 0)
+
+// An automatic index (constructAutomaticIndex): its cursor, the terms
+// that are its keys, its columns (the keys', then those the statement
+// reads, then the rowid) and the keys' collations, the Bloom filter of
+// its keys, and where the code that fills it lies, which reads the table
+// itself. It holds only the rows that pass the terms that read no other
+// table (a partial index), and `partial` says whether there are any.
+struct AutoIndex:
+  cursor: int
+  partial: bool
+  filter: int  // the register of the Bloom filter
+  terms: List<int>
+  columns: List<int>
+  colls: List<int>
+  fill_from: int
+  fill_to: int
+
+// The registers of an automatic index's Bloom filter, 64 bits to each.
+fn filterRegs() -> int:
+  16
+
+// An automatic index's level as constructAutomaticIndex leaves it, which
+// sqlite3WhereExplainOneScan and the Bloom filter's line read: looked up by
+// all its `n` keys (WHERE_COLUMN_EQ), with no range.
+fn autoLevel(level: Level, n: int) -> Level:
+  lv = level.lv
+  f = plan.whereColumnEq().bitOr(
+    plan.whereIdxOnly()
+  ).bitOr(plan.whereIndexed()).bitOr(plan.whereAutoIndex())
+  shown = plan.Level(
+    source: lv.source
+    flags: f
+    index: lv.index
+    terms: lv.terms
+    n_eq: n
+    n_btm: 0
+    n_top: 0
+    rev: lv.rev
+    idx_num: lv.idx_num
+    omit: lv.omit
+  )
+  Level(
+    src: level.src
+    lv: shown
+    brk: level.brk
+    halt: level.halt
+    is_left: level.is_left
+    not_ready: level.not_ready
+    ready: level.ready
+  )
+
+fn buildAutoIndex(
+  mut g: G
+  ts: List<ATerm>
+  q: plan.Query
+  level: Level
+  want: Want
+  shown: str
+) -> AutoIndex | GenError:
+  src = level.src
+  s = level.lv.source
+  t = src.table
+  // The keys: each term that can drive the index, one to a column, in
+  // the terms' order; under the comparison's collation.
+  mut terms: List<int> = []
+  mut columns: List<int> = []
+  mut colls: List<int> = []
+  let key_cols = 0
+  let i = 0
+  for a in ts:
+    if plan.termCanDriveIndex(q, i, s, level.not_ready.bitOr(1.shiftLeft(s, wrap))):
+      cm = 1.shiftLeft(a.column.min(63), wrap)
+      if key_cols.bitAnd(cm) == 0:
+        now key_cols = key_cols.bitOr(cm)
+        now terms.push(i)
+        now columns.push(a.column)
+        now colls.push(normalColl(termColl(mut g, a)!))
+    now i = i.add(1, saturate)
+  // Then every other column read, so that the index covers the table.
+  used = if t.root < 0: -1 else: want.col_used.get(s) ?: -1
+  extra = used.bitAnd(key_cols.bitNot().bitOr(1.shiftLeft(63, wrap)))
+  n_col = t.columns.length()
+  let c = 0
+  while c < n_col.min(63):
+    if extra.bitAnd(1.shiftLeft(c, wrap)) != 0:
+      now columns.push(c)
+      now colls.push(value.collBinary())
+    now c = c.add(1, saturate)
+  if used.bitAnd(1.shiftLeft(63, wrap)) != 0:
+    now c = 63
+    while c < n_col:
+      now columns.push(c)
+      now colls.push(value.collBinary())
+      now c = c.add(1, saturate)
+  ac = newCursor(mut g)
+  fill_from = addr(g)
+  built = newLabel(mut g)
+  once_n = newOnce(mut g)
+  op(mut g, ops.opOnce(), once_n, built, 0)
+  mut key_colls: List<int> = []
+  mut flags: List<int> = []
+  for x in colls:
+    now key_colls.push(x)
+    now flags.push(0)
+  now key_colls.push(value.collBinary())
+  now flags.push(0)
+  n = columns.length()
+  emit(
+    mut g
+    ops.opOpenEphemeral()
+    ac
+    n.add(1, saturate)
+    0
+    ops.P4Key(v: record.KeyInfo(colls: key_colls, sort_flags: flags))
+    0
+  )
+  // The Bloom filter: 1024 bits in 16 registers, cleared. A key under a
+  // collation other than BINARY has none (tag-202607231411).
+  let bloom = true
+  let bi = 0
+  while bi < terms.length():
+    if (colls.get(bi) ?: value.collBinary()) != value.collBinary(): now bloom = false
+    now bi = bi.add(1, saturate)
+  if bloom: explainBloom(mut g, autoLevel(level, terms.length()), shown, columns)
+  filter = if bloom: newRegs(mut g, filterRegs()) else: -1
+  if bloom: op(mut g, ops.opNull(), 0, filter, filter.add(filterRegs(), saturate).sub(1, saturate))
+  filled = newLabel(mut g)
+  op(mut g, ops.opRewind(), src.cursor, if level.is_left: filled else: level.halt, 0)
+  fill_top = addr(g)
+  // The partial index's terms (sqlite3ExprIsSingleTableConstraint): at a
+  // LEFT JOIN's table, its own ON terms; elsewhere, none from an ON of a
+  // LEFT JOIN.
+  skip = newLabel(mut g)
+  let partial = false
+  for a in ts:
+    own = if level.is_left: a.outer_on and a.join == s else: not a.outer_on
+    if not a.virtual and own and a.node >= 0:
+      single = tableConstant(mut g, a.node, s)
+      if single:
+        termIfFalse(mut g, a, skip)!
+        now partial = true
+  r = newRegs(mut g, n.add(1, saturate))
+  let k = 0
+  for col in columns:
+    kc = t.columns.get(col)
+    if kc is schema.Column and kc.generated == schema.genVirtual():
+      virtualColumn(mut g, t, src.cursor, col, r.add(k, saturate))!
+    else:
+      op(mut g, ops.opColumn(), src.cursor, schema.storageOf(t, col), r.add(k, saturate))
+    now k = k.add(1, saturate)
+  op(mut g, ops.opRowid(), src.cursor, r.add(n, saturate), 0)
+  rec = newReg(mut g)
+  op(mut g, ops.opMakeRecord(), r, n.add(1, saturate), rec)
+  if bloom: emit(mut g, ops.opFilterAdd(), filter, 0, r, ops.P4Int(v: terms.length()), filterRegs())
+  op(mut g, ops.opIdxInsert(), ac, rec, 0)
+  place(mut g, skip)
+  op(mut g, ops.opNext(), src.cursor, fill_top, 0)
+  place(mut g, filled)
+  place(mut g, built)
+  AutoIndex(
+    cursor: ac
+    partial: partial
+    filter: filter
+    terms: terms
+    columns: columns
+    colls: colls
+    fill_from: fill_from
+    fill_to: addr(g)
+  )
+
+// An ephemeral index of an IN's values, in the IN's collation, each with
+// the IN's affinity (sqlite3CodeRhsOfIN for a list). Equal values are one
+// entry. It is filled once, unless a value reads a table.
+fn inValues(mut g: G, a: ATerm) -> int | GenError:
+  eph = newCursor(mut g)
+  built = newLabel(mut g)
+  once_n = newOnce(mut g)
+  once_at = op(mut g, ops.opOnce(), once_n, built, 0)
+  coll = if a.in_coll >= 0: a.in_coll else: normalColl(exprCollation(mut g, a.lhs)!.code)
+  info = record.KeyInfo(colls: [coll], sort_flags: [0])
+  emit(mut g, ops.opOpenEphemeral(), eph, 1, 0, ops.P4Key(v: info), 0)
+  let aff = exprAffinity(mut g, a.lhs)
+  if aff <= value.affNone():
+    now aff = value.affBlob()
+  elif aff == value.affReal():
+    now aff = value.affNumeric()
+  aff_text = affChar(aff)
+  saved = g.ref_depth
+  now g.ref_depth = 1000000
+  for item in a.items:
+    r = exprReg(mut g, item)!
+    rec = newReg(mut g)
+    emit(mut g, ops.opMakeRecord(), r, 1, rec, ops.P4Str(v: aff_text), 0)
+    op(mut g, ops.opIdxInsert(), eph, rec, 0)
+  reads = g.ref_depth <= depth(g)
+  now g.ref_depth = saved.min(g.ref_depth)
+  if reads or a.prereq_right != 0: noop(mut g, once_at)
+  place(mut g, built)
+  eph
+
+// ---------------------------------------------------------------------
+// Covering indexes (sqlite3WhereEnd's WHERE_IDX_ONLY translation). Once the
+// statement is compiled, an index level whose table cursor is read only
+// for columns the index holds, and for the rowid, reads them from the index
+// instead, and its lookup of the table row goes. Every op of the program
+// on the table cursor is checked (but those that fill an automatic index,
+// from `skip_from` to `skip_to`), so a read anywhere else (a correlated
+// subquery, a second pass) keeps the lookup.
+struct Cover:
+  table_cursor: int
+  index_cursor: int
+  seek_at: int  // the SeekRowid that finds the table row
+  columns: List<int>  // the index's columns, by their places in the record (storageOf)
+  skip_from: int
+  skip_to: int
+
+fn applyCovers(mut g: G):
+  for cv in g.covers:
+    if covered(g, cv):
+      mut code = g.code
+      now g.code = []
+      let at = 0
+      while at < code.length():
+        o = code.get(at) ?: break
+        outside = at < cv.skip_from or at >= cv.skip_to
+        if outside and cursorOp(o.code) and o.p1 == cv.table_cursor:
+          if o.code == ops.opColumn():
+            j = position(cv.columns, o.p2)
+            put(
+              mut code
+              at
+              ops.Op(code: o.code, p1: cv.index_cursor, p2: j, p3: o.p3, p4: o.p4, p5: o.p5)
+            )
+          elif o.code == ops.opIfNullRow():
+            put(
+              mut code
+              at
+              ops.Op(code: o.code, p1: cv.index_cursor, p2: o.p2, p3: o.p3, p4: o.p4, p5: o.p5)
+            )
+          elif o.code == ops.opRowid():
+            put(
+              mut code
+              at
+              ops.Op(
+                code: ops.opIdxRowid()
+                p1: cv.index_cursor
+                p2: o.p2
+                p3: o.p3
+                p4: o.p4
+                p5: o.p5
+              )
+            )
+          elif at == cv.seek_at:
+            put(
+              mut code
+              at
+              ops.Op(code: ops.opNoop(), p1: 0, p2: 0, p3: 0, p4: ops.NoP4(), p5: 0)
+            )
+        now at = at.add(1, saturate)
+      now g.code = code
+
+// Whether every op on the table cursor is one the index can stand in for.
+fn covered(g: G, cv: Cover) -> bool:
+  let at = 0
+  for o in g.code:
+    if (at < cv.skip_from or at >= cv.skip_to) and cursorOp(o.code) and o.p1 == cv.table_cursor:
+      c = o.code
+      ok = if:
+        | (
+          c == ops.opOpenRead()
+          or c == ops.opClose()
+          or c == ops.opNullRow()
+          or c == ops.opIfNullRow()
+        ):
+          true
+        | c == ops.opColumn(): o.p4 is ops.NoP4 and position(cv.columns, o.p2) >= 0
+        | c == ops.opRowid(): true
+        | c == ops.opSeekRowid(): at == cv.seek_at
+        | else: false
+      if not ok: return false
+    now at = at.add(1, saturate)
+  true
+
+// An index's columns by their places in the record (storageOf), as the
+// table's OP_Column reads them.
+fn storageColumns(t: schema.Table, columns: List<int>) -> List<int>:
+  mut out: List<int> = []
+  for c in columns:
+    now out.push(schema.storageOf(t, c))
+  out
+
+// Where `v` is in `xs`, or -1.
+fn position(xs: List<int>, v: int) -> int:
+  let i = 0
+  for x in xs:
+    if x == v: return i
+    now i = i.add(1, saturate)
+  -1
+
+// The ops whose p1 is a cursor.
+fn cursorOp(c: int) -> bool:
+  (
+    c == ops.opColumn()
+    or c == ops.opRowid()
+    or c == ops.opSeekRowid()
+    or c == ops.opNotExists()
+    or c == ops.opNext()
+    or c == ops.opPrev()
+    or c == ops.opRewind()
+    or c == ops.opLast()
+    or c == ops.opNullRow()
+    or c == ops.opOpenRead()
+    or c == ops.opOpenWrite()
+    or c == ops.opOpenEphemeral()
+    or c == ops.opOpenDup()
+    or c == ops.opClose()
+    or c == ops.opNewRowid()
+    or c == ops.opInsert()
+    or c == ops.opIdxInsert()
+    or c == ops.opDelete()
+    or c == ops.opIdxDelete()
+    or c == ops.opFound()
+    or c == ops.opNotFound()
+    or c == ops.opNoConflict()
+    or c == ops.opSeekGE()
+    or c == ops.opSeekGT()
+    or c == ops.opSeekLE()
+    or c == ops.opSeekLT()
+    or c == ops.opIdxGE()
+    or c == ops.opIdxGT()
+    or c == ops.opIdxLE()
+    or c == ops.opIdxLT()
+    or c == ops.opIdxRowid()
+    or c == ops.opSequence()
+    or c == ops.opCount()
+    or c == ops.opIsType()
+    or c == ops.opSorterOpen()
+    or c == ops.opSorterInsert()
+    or c == ops.opSorterSort()
+    or c == ops.opSorterNext()
+    or c == ops.opIfNullRow()
+  )
+
+// 0, 1, ... n - 1.
+fn identity(n: int) -> List<int>:
+  mut out: List<int> = []
+  let i = 0
+  while i < n:
+    now out.push(i)
+    now i = i.add(1, saturate)
+  out

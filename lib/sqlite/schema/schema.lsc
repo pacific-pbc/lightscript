@@ -1,0 +1,979 @@
+// The schema: tables, their columns and indexes, as SQLite's build.c makes
+// them from CREATE statements. Each table and index keeps the tree of the
+// statement that made it, so defaults, CHECKs and partial-index WHERE
+// clauses are compiled from their own nodes.
+//
+// Names compare as SQLite compares them: ASCII letters without case.
+import parse
+import value
+
+pub struct Column:
+  name: str
+  key: str  // foldName(name), what lookups compare
+  type_name: str  // as declared and dequoted; "" for none
+  affinity: int
+  not_null: bool
+  default_node: int  // the DEFAULT clause's nkDefault node, or -1
+  collation: str  // "" for BINARY
+  primary_key: bool
+  generated: int  // 0, genVirtual() or genStored() (COLFLAG_VIRTUAL, COLFLAG_STORED)
+  gen_node: int  // a generated column's AS expression in the table's tree, or -1
+
+pub struct Index:
+  name: str
+  table: str
+  root: int
+  columns: List<int>  // column positions; -1 is the rowid, exprKey() an expression
+  colls: List<str>
+  desc: List<bool>
+  unique: bool
+  origin: str  // "c" CREATE INDEX, "u" UNIQUE, "pk" PRIMARY KEY
+  where_node: int  // a partial index's WHERE, or -1
+  ast: parse.Ast
+
+pub struct Table:
+  name: str
+  root: int
+  columns: List<Column>
+  rowid_alias: int  // the INTEGER PRIMARY KEY column, or -1
+  without_rowid: bool
+  checks: List<int>  // nkCheck nodes
+  ast: parse.Ast
+  sql: str  // as sqlite_schema holds it; "" for sqlite_schema itself
+  view: int  // a view's nkCreateView node in ast, or -1
+  strict: bool  // STRICT (TF_Strict)
+  autoinc: bool  // AUTOINCREMENT on the INTEGER PRIMARY KEY (TF_Autoincrement)
+  vtab: int  // a built-in eponymous virtual table's module (moduleJsonEach() up), or 0
+
+// The objects of main, and the TEMP views of the connection, which live in
+// its temp database (sqlite_temp_schema) and survive a reload of main's.
+pub struct Schema:
+  tables: Map<str, Table>
+  indexes: Map<str, Index>
+  triggers: Map<str, Trigger>
+  temp_tables: Map<str, Table>
+  cookie: int
+  // The schema format, header offset 44 (Schema.file_format): 1 for a file
+  // that has none yet. Below 4, an index ignores DESC (formatDesc) and a
+  // record stores 0 and 1 as serial type 1.
+  file_format: int
+
+pub error struct SchemaError:
+  message: str
+
+// A fresh schema, which holds only sqlite_schema (root 1).
+pub fn newSchema() -> Schema:
+  mut tables = Map<str, Table>()
+  now tables["sqlite_schema"] = schemaTable()
+  Schema(
+    tables: tables
+    indexes: Map<str, Index>()
+    triggers: Map<str, Trigger>()
+    temp_tables: Map<str, Table>()
+    cookie: 0
+    file_format: 4
+  )
+
+fn schemaTable() -> Table:
+  text = "CREATE TABLE sqlite_schema(type text, name text, tbl_name text, rootpage integer, sql text)"
+  tree = parse.parse(text)
+  ast = if tree is parse.Ast: tree else: parse.Ast(text: "", nodes: [], kids: [], root: -1)
+  cols = ["type", "name", "tbl_name", "rootpage", "sql"]
+  // As table_info shows them: sqlite3AddColumn keeps a standard type name in
+  // capitals (see standardType).
+  types = ["TEXT", "TEXT", "TEXT", "INT", "TEXT"]
+  let mut columns: List<Column> = []
+  let k = 0
+  while k < cols.length():
+    t = types.get(k) ?: ""
+    name = cols.get(k) ?: ""
+    now columns.push(
+      Column(
+        name: name
+        key: foldName(name)
+        type_name: t
+        affinity: value.typeAffinity(t)
+        not_null: false
+        default_node: -1
+        collation: ""
+        primary_key: false
+        generated: 0
+        gen_node: -1
+      )
+    )
+    now k = k.add(1, saturate)
+  Table(
+    name: "sqlite_schema"
+    root: 1
+    columns: columns
+    rowid_alias: -1
+    without_rowid: false
+    checks: []
+    ast: ast
+    sql: ""
+    view: -1
+    strict: false
+    autoinc: false
+    vtab: 0
+  )
+
+// Whether two names are the same with A to Z folded, as sqlite3StrICmp
+// compares them: foldName(a) == foldName(b), without making either.
+pub fn sameName(a: str, b: str) -> bool:
+  if a == b: return true
+  x = a.bytes()
+  y = b.bytes()
+  if x.length() != y.length(): return false
+  let i = 0
+  while i < x.length():
+    p = x.get(i) ?: uint8(0)
+    q = y.get(i) ?: uint8(0)
+    if p != q and foldByte(p) != foldByte(q): return false
+    now i = i + 1
+  true
+
+fn foldByte(c: uint8) -> uint8:
+  if c >= uint8(0x41) and c <= uint8(0x5a): return c.add(uint8(0x20), wrap)
+  c
+
+// SQLite's case folding for names: A to Z only.
+pub fn foldName(s: str) -> str:
+  b = s.bytes()
+  mut out = Bytes.withCapacity(b.length())
+  let i = 0
+  while i < b.length():
+    c = b.get(i) ?: uint8(0)
+    if c >= uint8(0x41) and c <= uint8(0x5a):
+      now out.push(c.add(uint8(0x20), wrap))
+    else:
+      now out.push(c)
+    now i = i + 1
+  t = out.text()
+  if t is str: return t
+  s
+
+// A table or view by name, as sqlite3FindTable finds one unqualified:
+// TEMP first, then main, where sqlite_master and sqlite_schema name main's
+// schema table; then sqlite_temp_master and sqlite_temp_schema, the temp
+// database's.
+pub fn findTable(s: Schema, name: str) -> Table | null:
+  key = foldName(name)
+  t = s.temp_tables.get(key)
+  if t != null: return t
+  m = findMain(s, name)
+  if m != null: return m
+  if key == "sqlite_temp_master" or key == "sqlite_temp_schema": return tempSchemaTable(s)
+  null
+
+pub fn findMain(s: Schema, name: str) -> Table | null:
+  key = foldName(name)
+  if key == "sqlite_master": return s.tables.get("sqlite_schema")
+  s.tables.get(key)
+
+// A TEMP view by name.
+pub fn findTempView(s: Schema, name: str) -> Table | null:
+  s.temp_tables.get(foldName(name))
+
+// temp.name: a TEMP view, or the temp database's schema table, which
+// sqlite_master, sqlite_schema, sqlite_temp_master and sqlite_temp_schema
+// all name there (sqlite3FindTable with zDatabase "temp").
+pub fn findTemp(s: Schema, name: str) -> Table | null:
+  key = foldName(name)
+  t = s.temp_tables.get(key)
+  if t != null: return t
+  if (
+    key == "sqlite_master"
+    or key == "sqlite_schema"
+    or key == "sqlite_temp_master"
+    or key == "sqlite_temp_schema"
+  ):
+    return tempSchemaTable(s)
+  null
+
+// The temp database's schema table, its root 1: main's, under the name
+// SQLite gives it, sqlite_temp_master (LEGACY_TEMP_SCHEMA_TABLE). The temp
+// database holds only the TEMP views' rows.
+pub fn tempSchemaTable(s: Schema) -> Table:
+  t = s.tables.get("sqlite_schema") ?: schemaTable()
+  Table(
+    name: "sqlite_temp_master"
+    root: 1
+    columns: t.columns
+    rowid_alias: -1
+    without_rowid: false
+    checks: []
+    ast: t.ast
+    sql: ""
+    view: -1
+    strict: false
+    autoinc: false
+    vtab: 0
+  )
+
+// Whether `t` is the temp database's schema table.
+pub fn isTempSchema(t: Table) -> bool:
+  t.root == 1 and t.name == "sqlite_temp_master"
+
+// The name SQLite gives `t` in its messages: sqlite_master or
+// sqlite_temp_master for a schema table (sqlite3IsReadOnly,
+// sqlite3DropTable and sqlite3CreateIndex), else its own.
+pub fn messageName(t: Table) -> str:
+  if isTempSchema(t): return "sqlite_temp_master"
+  if t.root == 1: return "sqlite_master"
+  t.name
+
+pub fn findIndex(s: Schema, name: str) -> Index | null:
+  s.indexes.get(foldName(name))
+
+// The position of the column `name` in `t`, or -1.
+pub fn columnIndex(t: Table, name: str) -> int:
+  columnIndexKey(t, foldName(name))
+
+// columnIndex for a name already folded.
+pub fn columnIndexKey(t: Table, key: str) -> int:
+  let k = 0
+  for c in t.columns:
+    if c.key == key: return k
+    now k = k.add(1, saturate)
+  -1
+
+// The indexes of table `t`, in the order SQLite keeps them: newest first
+// (sqlite3CreateIndex puts each new index at the head of the list), which
+// is the order an INSERT checks their constraints in.
+pub fn indexesOf(s: Schema, t: Table) -> List<Index>:
+  mut out: List<Index> = []
+  key = foldName(t.name)
+  for entry in s.indexes.values():
+    if foldName(entry.table) == key: now out.push(entry)
+  out.sortedBy(x => x.root.mul(-1, saturate))
+
+// Whether a `DEFAULT (expr)` is constant, as sqlite3AddDefaultValue asks
+// sqlite3ExprIsConstantOrFunction before any name resolves: no name but
+// an unquoted TRUE or FALSE, no subquery, RAISE, window or FILTER, and no
+// parameter but in a schema being read, where it is NULL. Functions,
+// even unknown ones, are constant if their arguments are.
+fn defaultConstant(ast: parse.Ast, e: int, reading: bool) -> bool:
+  if e < 0: return true
+  k = ast.kind(e)
+  if k == parse.nkColumn():
+    word = foldName(ast.span(e))
+    return ast.count(e) == 1 and (word == "true" or word == "false")
+  if k == parse.nkVariable(): return reading
+  if k == parse.nkFunction() and (ast.kid(e, 3) >= 0 or ast.kid(e, 4) >= 0): return false
+  if (
+    k == parse.nkSubquery()
+    or k == parse.nkExists()
+    or k == parse.nkInSelect()
+    or k == parse.nkInTable()
+    or k == parse.nkRaise()
+  ):
+    return false
+  for kid in ast.kidsFrom(e, 0):
+    kk = ast.kind(kid)
+    if kk != parse.nkName() and kk != parse.nkType() and not defaultConstant(ast, kid, reading):
+      return false
+  true
+
+// A table from its CREATE TABLE tree (sqlite3StartTable, sqlite3AddColumn,
+// sqlite3AddPrimaryKey and sqlite3EndTable): columns with their declared
+// types and affinities, the INTEGER PRIMARY KEY that aliases the rowid, and
+// WITHOUT ROWID. CREATE TABLE ... AS SELECT is the code generator's.
+pub fn tableFromCreate(ast: parse.Ast, node: int, root: int, sql: str) -> Table | SchemaError:
+  name = ast.name(ast.kid(ast.kid(node, 0), 1))
+  cols = ast.kid(node, 1)
+  if cols < 0: return SchemaError(message: f'no columns in ${name}')
+  let mut columns: List<Column> = []
+  let pk_columns: List<int> = []
+  let pk_desc = false
+  let pk_count = 0
+  mut checks: List<int> = []
+  let autoinc = false
+  for def in ast.kidsFrom(cols, 0):
+    col_name = ast.name(ast.kid(def, 0))
+    if columnIndexIn(columns, col_name) >= 0:
+      return SchemaError(message: f'duplicate column name: ${col_name}')
+    type_node = ast.kid(def, 1)
+    type_name = if type_node >= 0:
+      standardType(parse.dequote(stripGenerated(ast.span(type_node))))
+    else:
+      ""
+    affinity = if type_name == "": value.affBlob() else: value.typeAffinity(type_name)
+    let not_null = false
+    let default_node = -1
+    let collation = ""
+    let primary = false
+    let generated = 0
+    let gen_node = -1
+    for c in ast.kidsFrom(def, 2):
+      k = ast.kind(c)
+      if k == parse.nkNullCons() and ast.flags(c).bitAnd(1) == 1:
+        now not_null = true
+      elif k == parse.nkDefault():
+        // Only `DEFAULT (expr)` can fail; the other forms are literals.
+        if ast.flags(c) == 1 and not defaultConstant(ast, ast.kid(c, 0), root > 0):
+          return SchemaError(message: f'default value of column [${col_name}] is not constant')
+        if generated > 0: return SchemaError(message: "cannot use DEFAULT on a generated column")
+        now default_node = c
+      elif k == parse.nkGenerated():
+        // sqlite3AddGenerated: VIRTUAL unless the word says STORED.
+        if default_node >= 0 or generated > 0:
+          return SchemaError(message: f'error in generated column "${col_name}"')
+        ty = ast.kid(c, 1)
+        word = if ty >= 0: foldName(ast.span(ty)) else: "virtual"
+        if word == "virtual":
+          now generated = genVirtual()
+        elif word == "stored":
+          now generated = genStored()
+        else:
+          return SchemaError(message: f'error in generated column "${col_name}"')
+        if primary:
+          return SchemaError(message: "generated columns cannot be part of the PRIMARY KEY")
+        now gen_node = ast.kid(c, 0)
+      elif k == parse.nkCollateCons():
+        now collation = ast.name(ast.kid(c, 0))
+      elif k == parse.nkReferences():
+        // sqlite3CreateForeignKey, for a column's REFERENCES.
+        to_cols = ast.kid(c, 1)
+        if to_cols >= 0 and ast.count(to_cols) != 1:
+          return SchemaError(
+            message: f'foreign key on ${col_name} should reference only one column of table ${ast.span(ast.kid(c, 0))}'
+          )
+      elif k == parse.nkCheck():
+        now checks.push(c)
+      elif k == parse.nkPrimaryKey():
+        if pk_count > 0:
+          return SchemaError(message: f'table "${name}" has more than one primary key')
+        if generated > 0:
+          return SchemaError(message: "generated columns cannot be part of the PRIMARY KEY")
+        now primary = true
+        now pk_count = 1
+        now pk_columns = [columns.length()]
+        now pk_desc = ast.flags(c).bitAnd(2) == 2
+        // sqlite3AddPrimaryKey: AUTOINCREMENT only on an INTEGER PRIMARY KEY,
+        // which a column constraint written DESC is not.
+        if ast.flags(c).bitAnd(4) != 0:
+          if foldName(type_name) != "integer" or pk_desc:
+            return SchemaError(message: autoincrementOnly())
+          now autoinc = true
+    now columns.push(
+      Column(
+        name: col_name
+        key: foldName(col_name)
+        type_name: type_name
+        affinity: affinity
+        not_null: not_null
+        default_node: default_node
+        collation: collation
+        primary_key: primary
+        generated: generated
+        gen_node: gen_node
+      )
+    )
+  constraints = ast.kid(node, 2)
+  if constraints >= 0:
+    for c in ast.kidsFrom(constraints, 0):
+      k = ast.kind(c)
+      if k == parse.nkCheck():
+        now checks.push(c)
+      elif k == parse.nkForeignKey():
+        // sqlite3CreateForeignKey, for FOREIGN KEY (columns) REFERENCES.
+        from = ast.kid(c, 0)
+        to_cols = ast.kid(ast.kid(c, 1), 1)
+        if to_cols >= 0 and ast.count(to_cols) != ast.count(from):
+          return SchemaError(
+            message: "number of columns in foreign key does not match the number of columns in the referenced table"
+          )
+        for f in ast.kidsFrom(from, 0):
+          if columnIndexIn(columns, ast.name(f)) < 0:
+            return SchemaError(
+              message: f'unknown column "${ast.name(f)}" in foreign key definition'
+            )
+      elif k == parse.nkTablePrimaryKey():
+        if pk_count > 0:
+          return SchemaError(message: f'table "${name}" has more than one primary key')
+        now pk_count = 1
+        // sqlite3AddPrimaryKey marks each named column, and refuses a
+        // generated one, before sqlite3CreateIndex refuses an expression.
+        for term in ast.kidsFrom(ast.kid(c, 0), 0):
+          made = columns.get(pkTermColumn(ast, columns, term))
+          if made is Column and made.generated > 0:
+            return SchemaError(message: "generated columns cannot be part of the PRIMARY KEY")
+        if ast.flags(c).bitAnd(4) != 0:
+          terms = ast.kidsFrom(ast.kid(c, 0), 0)
+          one = if terms.length() == 1: pkTermColumn(ast, columns, terms.get(0) ?: -1) else: -1
+          col = columns.get(one)
+          if not (col is Column and foldName(col.type_name) == "integer"):
+            return SchemaError(message: autoincrementOnly())
+          now autoinc = true
+        mut positions: List<int> = []
+        for term in ast.kidsFrom(ast.kid(c, 0), 0):
+          col = pkTermColumn(ast, columns, term)
+          if col < 0:
+            return SchemaError(
+              message: f'expressions prohibited in PRIMARY KEY and UNIQUE constraints'
+            )
+          now positions.push(col)
+          now columns = markPrimary(columns, col)
+        now pk_columns = positions
+  let without_rowid = false
+  let strict = false
+  options = ast.kid(node, 3)
+  if options >= 0:
+    for o in ast.kidsFrom(options, 0):
+      if ast.flags(o).bitAnd(1) == 1: now without_rowid = true else: now strict = true
+  // An INTEGER PRIMARY KEY on one column aliases the rowid, unless it is a
+  // column constraint written DESC (sqlite3AddPrimaryKey).
+  let rowid_alias = -1
+  if pk_columns.length() == 1 and not without_rowid:
+    p = pk_columns.get(0) ?: -1
+    col = columns.get(p)
+    if col is Column and foldName(col.type_name) == "integer" and not pk_desc: now rowid_alias = p
+  if strict: now columns = strictColumns(name, columns, rowid_alias)!
+  if without_rowid and autoinc:
+    return SchemaError(message: "AUTOINCREMENT not allowed on WITHOUT ROWID tables")
+  if without_rowid and pk_count == 0:
+    return SchemaError(message: f'PRIMARY KEY missing on table ${name}')
+  Table(
+    name: name
+    root: root
+    columns: columns
+    rowid_alias: rowid_alias
+    without_rowid: without_rowid
+    checks: checks
+    ast: ast
+    sql: sql
+    view: -1
+    strict: strict
+    autoinc: autoinc
+    vtab: 0
+  )
+
+fn autoincrementOnly() -> str:
+  "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY"
+
+// sqlite3EndTable for a STRICT table: each column must be declared with
+// one of the standard types. ANY keeps what it is given (BLOB affinity),
+// and a PRIMARY KEY that is not the rowid is NOT NULL.
+fn strictColumns(name: str, columns: List<Column>, rowid_alias: int) -> List<Column> | SchemaError:
+  mut out: List<Column> = []
+  let k = 0
+  for c in columns:
+    ct = strictType(c.type_name)
+    if ct == 0 and c.type_name == "":
+      return SchemaError(message: f'missing datatype for ${name}.${c.name}')
+    if ct == 0:
+      return SchemaError(message: f'unknown datatype for ${name}.${c.name}: "${c.type_name}"')
+    aff = if ct == ctAny(): value.affBlob() else: c.affinity
+    nn = c.not_null or (c.primary_key and k != rowid_alias)
+    now out.push(
+      Column(
+        name: c.name
+        key: c.key
+        type_name: c.type_name
+        affinity: aff
+        not_null: nn
+        default_node: c.default_node
+        collation: c.collation
+        primary_key: c.primary_key
+        generated: c.generated
+        gen_node: c.gen_node
+      )
+    )
+    now k = k.add(1, saturate)
+  out
+
+// A STRICT column's type (sqlite3StdType, COLTYPE_*): 1 ANY, 2 BLOB,
+// 3 INT, 4 INTEGER, 5 REAL, 6 TEXT; 0 for any other.
+pub fn strictType(t: str) -> int:
+  u = foldName(t)
+  if u == "any": return ctAny()
+  if u == "blob": return 2
+  if u == "int": return 3
+  if u == "integer": return 4
+  if u == "real": return 5
+  if u == "text": return 6
+  0
+
+pub fn ctAny() -> int:
+  1
+
+// sqlite3StdType: a strictType's name.
+pub fn strictName(ct: int) -> str:
+  names = ["ANY", "BLOB", "INT", "INTEGER", "REAL", "TEXT"]
+  names.get(ct.sub(1, saturate)) ?: ""
+
+// Column.generated (COLFLAG_VIRTUAL and COLFLAG_STORED).
+pub fn genVirtual() -> int:
+  1
+
+pub fn genStored() -> int:
+  2
+
+// sqlite3TableColumnToStorage: a column's place among the values a row
+// holds, which a VIRTUAL column is not. VIRTUAL columns follow, in order,
+// where the registers that hold a row being written keep their values.
+pub fn storageOf(t: Table, col: int) -> int:
+  if col < 0: return col
+  let n = 0
+  let i = 0
+  for c in t.columns:
+    if i == col:
+      if c.generated == genVirtual(): return nStored(t).add(i, saturate).sub(n, saturate)
+      return n
+    if c.generated != genVirtual(): now n = n.add(1, saturate)
+    now i = i.add(1, saturate)
+  col
+
+// How many values a row holds: the columns that are not VIRTUAL (nNVCol).
+pub fn nStored(t: Table) -> int:
+  let n = 0
+  for c in t.columns:
+    if c.generated != genVirtual(): now n = n.add(1, saturate)
+  n
+
+pub fn hasGenerated(t: Table) -> bool:
+  for c in t.columns:
+    if c.generated > 0: return true
+  false
+
+// sqlite3AddColumn keeps a declared type that is one of the standard names
+// (ANY, BLOB, INT, INTEGER, REAL, TEXT) as that name in capitals, which is
+// how table_info shows it; any other type as written.
+fn standardType(t: str) -> str:
+  u = foldName(t)
+  if u == "any" or u == "blob" or u == "int" or u == "integer" or u == "real" or u == "text":
+    return t.upper()
+  t
+
+// sqlite3AddColumn: GENERATED and ALWAYS are fallback names, so the type
+// of `b INT GENERATED ALWAYS AS (...)` reads as "INT GENERATED ALWAYS". A
+// type of 16 bytes or more that ends in "always" loses it, and then a
+// "generated" before it, each with the spaces in front. Neither needs to
+// start a word.
+fn stripGenerated(t: str) -> str:
+  b = t.bytes()
+  let n = b.length()
+  if n < 16 or not foldName(t).endsWith("always"): return t
+  now n = n.sub(6, saturate)
+  while n > 0 and typeSpace(b.get(n.sub(1, saturate)) ?: uint8(0)):
+    now n = n.sub(1, saturate)
+  if n >= 9 and foldName(t.slice(n.sub(9, saturate), n) ?: "") == "generated":
+    now n = n.sub(9, saturate)
+    while n > 0 and typeSpace(b.get(n.sub(1, saturate)) ?: uint8(0)):
+      now n = n.sub(1, saturate)
+  t.slice(0, n) ?: t
+
+// sqlite3Isspace.
+fn typeSpace(c: uint8) -> bool:
+  c == uint8(32) or (c >= uint8(9) and c <= uint8(13))
+
+// The indexes a table's PRIMARY KEY (unless it is the rowid) and UNIQUE
+// constraints need, in the order SQLite makes them as it reads the
+// statement (sqlite3AddPrimaryKey, sqlite3CreateIndex): column
+// constraints first, then table constraints. Each is
+// sqlite_autoindex_<table>_<n>, root 0 until the schema row gives one.
+// One that repeats an earlier index's columns and collations is not made
+// again; a PRIMARY KEY that repeats a UNIQUE takes that index over.
+pub fn autoIndexes(ast: parse.Ast, node: int, t: Table) -> List<Index> | SchemaError:
+  let mut out: List<Index> = []
+  cols = ast.kid(node, 1)
+  if cols >= 0:
+    let col = 0
+    for def in ast.kidsFrom(cols, 0):
+      for c in ast.kidsFrom(def, 2):
+        k = ast.kind(c)
+        if k != parse.nkPrimaryKey() and k != parse.nkUniqueCons(): continue
+        checkConflict(ast.flags(c))!
+        pk = k == parse.nkPrimaryKey()
+        if pk and col == t.rowid_alias: continue
+        column = t.columns.get(col) ?: return SchemaError(message: "internal error: no column")
+        // The INTEGER PRIMARY KEY is the rowid: -1, as indexFromCreate has it.
+        at = if col == t.rowid_alias: -1 else: col
+        now out = addAuto(
+          out
+          t,
+          [at],
+          [column.collation],
+          [pk and ast.flags(c).bitAnd(2) == 2]
+          pk
+        )
+      now col = col.add(1, saturate)
+  constraints = ast.kid(node, 2)
+  if constraints >= 0:
+    for c in ast.kidsFrom(constraints, 0):
+      k = ast.kind(c)
+      if k != parse.nkTablePrimaryKey() and k != parse.nkTableUnique(): continue
+      checkConflict(ast.flags(c))!
+      pk = k == parse.nkTablePrimaryKey()
+      mut columns: List<int> = []
+      mut colls: List<str> = []
+      mut desc: List<bool> = []
+      for term in ast.kidsFrom(ast.kid(c, 0), 0):
+        let e = ast.kid(term, 0)
+        let coll = ""
+        if ast.kind(e) == parse.nkCollate():
+          now coll = ast.name(ast.kid(e, 1))
+          now e = ast.kid(e, 0)
+        if ast.kind(e) != parse.nkColumn():
+          return SchemaError(
+            message: "expressions prohibited in PRIMARY KEY and UNIQUE constraints"
+          )
+        p = columnIndex(t, ast.name(ast.kid(e, ast.count(e).sub(1, saturate))))
+        column = t.columns.get(p) ?: return SchemaError(message: f'no such column: ${ast.span(e)}')
+        now columns.push(if p == t.rowid_alias: -1 else: p)
+        now colls.push(if coll == "": column.collation else: coll)
+        now desc.push(ast.flags(term).bitAnd(2) == 2)
+      if pk and columns.length() == 1 and (columns.get(0) ?: -2) == -1: continue
+      now out = addAuto(out, t, columns, colls, desc, pk)
+  out
+
+fn checkConflict(flags: int) -> null | SchemaError:
+  code = flags.shiftRight(3)
+  if code != parse.conflictNone() and code != parse.conflictAbort():
+    return SchemaError(message: "ON CONFLICT clauses are not supported yet")
+  null
+
+fn addAuto(
+  out: List<Index>
+  t: Table
+  columns: List<int>
+  colls: List<str>
+  desc: List<bool>
+  pk: bool
+) -> List<Index>:
+  mut list = out
+  let i = 0
+  for ix in out:
+    if sameInts(ix.columns, columns) and sameColls(ix.colls, colls):
+      if pk:
+        if i < list.length():
+          now list[
+            i
+          ] = Index(
+            name: ix.name
+            table: ix.table
+            root: ix.root
+            columns: ix.columns
+            colls: ix.colls
+            desc: ix.desc
+            unique: true
+            origin: "pk"
+            where_node: -1
+            ast: ix.ast
+          )
+      return list
+    now i = i.add(1, saturate)
+  n = out.length().add(1, saturate)
+  now list.push(
+    Index(
+      name: f'sqlite_autoindex_${t.name}_${n}'
+      table: t.name
+      root: 0
+      columns: columns
+      colls: colls
+      desc: desc
+      unique: true
+      origin: if pk: "pk" else: "u"
+      where_node: -1
+      ast: t.ast
+    )
+  )
+  list
+
+fn sameInts(a: List<int>, b: List<int>) -> bool:
+  if a.length() != b.length(): return false
+  let i = 0
+  for x in a:
+    if x != (b.get(i) ?: -3): return false
+    now i = i.add(1, saturate)
+  true
+
+fn sameColls(a: List<str>, b: List<str>) -> bool:
+  if a.length() != b.length(): return false
+  let i = 0
+  for x in a:
+    y = b.get(i) ?: ""
+    if not sameName(if x == "": "binary" else: x, if y == "": "binary" else: y): return false
+    now i = i.add(1, saturate)
+  true
+
+// A view from its CREATE VIEW tree. Its columns are its query's, which
+// the code generator works out where the view is used, as SQLite's
+// sqlite3ViewGetColumnNames does.
+pub fn viewFromCreate(ast: parse.Ast, node: int, sql: str) -> Table:
+  name = ast.name(ast.kid(ast.kid(node, 0), 1))
+  Table(
+    name: name
+    root: 0
+    columns: []
+    rowid_alias: -1
+    without_rowid: true
+    checks: []
+    ast: ast
+    sql: sql
+    view: node
+    strict: false
+    autoinc: false
+    vtab: 0
+  )
+
+pub fn isView(t: Table) -> bool:
+  t.view >= 0
+
+fn columnIndexIn(columns: List<Column>, name: str) -> int:
+  let k = 0
+  for c in columns:
+    if sameName(c.name, name): return k
+    now k = k.add(1, saturate)
+  -1
+
+// The column a table PRIMARY KEY term names, through a COLLATE, or -1 for
+// an expression.
+fn pkTermColumn(ast: parse.Ast, columns: List<Column>, term: int) -> int:
+  let e = ast.kid(term, 0)
+  if ast.kind(e) == parse.nkCollate(): now e = ast.kid(e, 0)
+  if ast.kind(e) != parse.nkColumn(): return -1
+  columnIndexIn(columns, ast.name(ast.kid(e, ast.count(e).sub(1, saturate))))
+
+fn markPrimary(columns: List<Column>, p: int) -> List<Column>:
+  mut out: List<Column> = []
+  let k = 0
+  for c in columns:
+    if k == p:
+      now out.push(
+        Column(
+          name: c.name
+          key: c.key
+          type_name: c.type_name
+          affinity: c.affinity
+          not_null: c.not_null
+          default_node: c.default_node
+          collation: c.collation
+          primary_key: true
+          generated: c.generated
+          gen_node: c.gen_node
+        )
+      )
+    else:
+      now out.push(c)
+    now k = k.add(1, saturate)
+  out
+
+// An index key that is an expression (XN_EXPR), in Index.columns.
+pub fn exprKey() -> int:
+  -2
+
+// Whether `ix` has a key that is an expression. The engine reads a file
+// that has such an index, plans around the index, and does not write its
+// table.
+pub fn onExprs(ix: Index) -> bool:
+  ix.columns.contains(exprKey())
+
+// sqlite3CreateIndex's sortOrderMask: below schema format 4 an index
+// ignores DESC, as files of formats 1 to 3 hold no descending index. It
+// applies to CREATE INDEX, to the PRIMARY KEY and UNIQUE indexes, and to
+// each read of the schema.
+pub fn formatDesc(ix: Index, file_format: int) -> Index:
+  if file_format >= 4: return ix
+  mut desc: List<bool> = []
+  for d in ix.desc:
+    now desc.push(false)
+  Index(
+    name: ix.name
+    table: ix.table
+    root: ix.root
+    columns: ix.columns
+    colls: ix.colls
+    desc: desc
+    unique: ix.unique
+    origin: ix.origin
+    where_node: ix.where_node
+    ast: ix.ast
+  )
+
+// An index from its CREATE INDEX tree, on table `t`.
+// With `exprs`, a key that is an expression is exprKey(), its collation
+// its COLLATE or BINARY (sqlite3CreateIndex); else it is an error.
+pub fn indexFromCreate(
+  ast: parse.Ast
+  node: int
+  t: Table
+  root: int
+  exprs: bool
+) -> Index | SchemaError:
+  name = ast.name(ast.kid(ast.kid(node, 0), 1))
+  mut columns: List<int> = []
+  mut colls: List<str> = []
+  mut desc: List<bool> = []
+  for term in ast.kidsFrom(ast.kid(node, 2), 0):
+    let e = ast.kid(term, 0)
+    let coll = ""
+    if ast.kind(e) == parse.nkCollate():
+      now coll = ast.name(ast.kid(e, 1))
+      now e = ast.kid(e, 0)
+    if ast.kind(e) != parse.nkColumn() or ast.count(e) != 1:
+      if not exprs: return SchemaError(message: "indexes on expressions are not supported yet")
+      now columns.push(exprKey())
+      now colls.push(coll)
+      now desc.push(ast.flags(term).bitAnd(2) == 2)
+      continue
+    col = columnIndex(t, ast.name(ast.kid(e, 0)))
+    if col < 0: return SchemaError(message: f'no such column: ${ast.name(ast.kid(e, 0))}')
+    if coll == "":
+      c = t.columns.get(col)
+      if c is Column: now coll = c.collation
+    now columns.push(if col == t.rowid_alias: -1 else: col)
+    now colls.push(coll)
+    now desc.push(ast.flags(term).bitAnd(2) == 2)
+  Index(
+    name: name
+    table: t.name
+    root: root
+    columns: columns
+    colls: colls
+    desc: desc
+    unique: ast.flags(node).bitAnd(1) == 1
+    origin: "c"
+    where_node: ast.kid(node, 3)
+    ast: ast
+  )
+
+// A trigger, from its CREATE TRIGGER tree: when it fires (time 1 BEFORE,
+// 2 AFTER, 3 INSTEAD OF; event 1 DELETE, 2 INSERT, 3 UPDATE, 4 UPDATE OF),
+// on which table, and its tree, with its node.
+pub struct Trigger:
+  // The database that holds the trigger (0 main, 1 temp, 2 on attached), as
+  // SQLite's Trigger.pSchema: what gen/trigger.lsc's running-trigger key
+  // tells same-named triggers apart by. Only main's are loaded today.
+  db: int
+  name: str
+  table: str
+  time: int
+  event: int
+  sql: str
+  ast: parse.Ast
+  node: int
+
+pub fn triggerFromCreate(ast: parse.Ast, node: int, sql: str) -> Trigger:
+  flags = ast.flags(node)
+  time = flags.shiftRight(2).bitAnd(3)
+  Trigger(
+    db: 0
+    name: ast.name(ast.kid(ast.kid(node, 0), 1))
+    table: ast.name(ast.kid(ast.kid(node, 2), 1))
+    time: if time == 0: 1 else: time
+    event: flags.shiftRight(4).bitAnd(7)
+    sql: sql
+    ast: ast
+    node: node
+  )
+
+pub fn findTrigger(s: Schema, name: str) -> Trigger | null:
+  s.triggers.get(foldName(name))
+
+// The triggers on `t`.
+pub fn triggersOf(s: Schema, t: Table) -> List<Trigger>:
+  mut out: List<Trigger> = []
+  key = foldName(t.name)
+  for entry in s.triggers.values():
+    if foldName(entry.table) == key: now out.push(entry)
+  out
+
+// ---------------------------------------------------------------------
+// Built-in eponymous virtual tables (sqlite3VtabEponymousTableInit): a
+// module's own table, which a name finds when no table of the schema has
+// it. Each is read-only, and its HIDDEN columns come last.
+
+pub fn moduleJsonEach() -> int:
+  1
+
+pub fn moduleJsonTree() -> int:
+  2
+
+// The module named `name`, in any case (db->aModule's hash), or 0. A
+// pragma table's module is made when it is first named
+// (sqlite3PragmaVtabRegister).
+pub fn moduleNamed(name: str) -> int:
+  key = foldName(name)
+  if key == "json_each": return moduleJsonEach()
+  if key == "json_tree": return moduleJsonTree()
+  if key.startsWith("pragma_"): return pragmaModule(key.slice(7, key.length()) ?: "")
+  0
+
+// The table of module `m`, from the CREATE TABLE its xConnect declares:
+// json_each and json_tree have key, value, type, atom, id, parent, fullkey
+// and path, then the HIDDEN json and root (JEACH_JSON, JEACH_ROOT), each
+// with no type. A HIDDEN column's affinity is NUMERIC: sqlite3AddColumn
+// takes it from the type "HIDDEN" before the word is cut out. A pragma
+// table has the PRAGMA's result columns, then the HIDDEN arg if the PRAGMA
+// takes a value (PragFlg_Result1) and the HIDDEN schema if it takes a
+// schema name (pragmaVtabConnect).
+pub fn moduleTable(m: int) -> Table:
+  let name = if m == moduleJsonTree(): "json_tree" else: "json_each"
+  let mut names: List<str> = [
+    "key"
+    "value"
+    "type"
+    "atom"
+    "id"
+    "parent"
+    "fullkey"
+    "path"
+    "json"
+    "root"
+  ]
+  p = pragmaOf(m)
+  if p is PragmaTable:
+    now name = "pragma_" + p.name
+    now names = if p.columns.length() == 0: [p.name] else: p.columns
+    if p.flags.bitAnd(pragFlgResult1()) != 0: now names.push("arg")
+    if p.flags.bitAnd(pragFlgSchemaOpt().bitOr(pragFlgSchemaReq())) != 0: now names.push("schema")
+  hidden = hiddenOf(m)
+  mut columns: List<Column> = []
+  for c in names:
+    aff = if columns.length() >= hidden: value.affNumeric() else: value.affBlob()
+    now columns.push(
+      Column(
+        name: c
+        key: foldName(c)
+        type_name: ""
+        affinity: aff
+        not_null: false
+        default_node: -1
+        collation: ""
+        primary_key: false
+        generated: 0
+        gen_node: -1
+      )
+    )
+  Table(
+    name: name
+    root: 0
+    columns: columns
+    rowid_alias: -1
+    without_rowid: false
+    checks: []
+    ast: parse.Ast(text: "", nodes: [], kids: [], root: -1)
+    sql: ""
+    view: -1
+    strict: false
+    autoinc: false
+    vtab: m
+  )
+
+// The first HIDDEN column of a virtual table; the column count for any
+// other table.
+pub fn hiddenFrom(t: Table) -> int:
+  if t.vtab > 0: return hiddenOf(t.vtab)
+  t.columns.length()
+
+// The first HIDDEN column of module `m`'s table (PragmaVtab's iHidden).
+fn hiddenOf(m: int) -> int:
+  p = pragmaOf(m)
+  if p is PragmaTable: return p.columns.length().max(1)
+  8
+
+// Whether column `col` of `t` is HIDDEN (COLFLAG_HIDDEN): left out of `*`.
+// Only a virtual table has such columns.
+pub fn isHidden(t: Table, col: int) -> bool:
+  t.vtab > 0 and col >= hiddenFrom(t)
